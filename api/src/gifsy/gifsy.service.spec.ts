@@ -774,6 +774,32 @@ describe('GifsyService', () => {
       expect(mockPrisma.client.update).not.toHaveBeenCalled();
     });
 
+    it('kycGovRegistrationDoc: PATCH merges + echoes it; absent → OFF; non-boolean → 400', async () => {
+      const stored = { walletModule: true };
+      mockPrisma.client.findFirst.mockResolvedValue({
+        id: 'bajaj', internalName: 'Bajaj', status: 'ACTIVE', onboardedAt: new Date('2026-01-01'),
+        branding: {}, features: stored,
+      });
+      mockPrisma.client.update.mockImplementation(async ({ data }) => ({
+        id: 'bajaj', internalName: 'Bajaj', status: 'ACTIVE', onboardedAt: new Date('2026-01-01'),
+        branding: {}, features: data.features ?? stored,
+      }));
+      const on = await service.updateClient(gifsy, 'bajaj', { features: { kycGovRegistrationDoc: true } });
+      expect(mockPrisma.client.update.mock.calls[0][0].data.features).toEqual({ ...stored, kycGovRegistrationDoc: true });
+      expect((on.features as Record<string, unknown>).kycGovRegistrationDoc).toBe(true);
+
+      const off = await service.updateClient(gifsy, 'bajaj', { status: 'ACTIVE' });
+      expect((off.features as Record<string, unknown>).kycGovRegistrationDoc).toBe(false);
+
+      mockPrisma.client.update.mockClear();
+      for (const v of ['true', 1, null]) {
+        await expect(
+          service.updateClient(gifsy, 'bajaj', { features: { kycGovRegistrationDoc: v } } as never),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      }
+      expect(mockPrisma.client.update).not.toHaveBeenCalled();
+    });
+
     it('requireLocation (location gate): PATCH merges + echoes it; absent → ON (default since 2026-11-21); explicit false → OFF; non-boolean → 400', async () => {
       const stored = { walletModule: true, outletMasterGeo: true };
       mockPrisma.client.findFirst.mockResolvedValue({

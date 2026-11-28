@@ -45,6 +45,11 @@ export interface FeatureFlags {
   // SO Declaration KYCs still go through the managers. Bajaj-only; runtime behaviour flag, NOT a
   // console module toggle (excluded from FeatureKey below). Default OFF; Deoleo stays OFF.
   gifsyRejectFastTrack: boolean;
+  // KYC Government Registration Document choice: when ON, reps pick GST Certificate (default) / FSSAI / Trade /
+  // Shop & Establishment / Udyam / Others; PAN becomes compulsory (SO Declaration: optional). Runtime behaviour flag,
+  // NOT a console module toggle (excluded from FeatureKey below). Default OFF; Deoleo stays OFF.
+  // See docs/plans/KYC-GOV-REGISTRATION-DESIGN.md.
+  kycGovRegistrationDoc: boolean;
   // Location gate ("no location, no use"): when ON, a sales rep cannot start or submit a KYC or a visibility
   // capture until the site's location permission is granted AND a real GPS fix arrives; the API also refuses a
   // submission without a fix. Runtime behaviour flag, NOT a console module toggle (excluded from FeatureKey below).
@@ -121,7 +126,7 @@ export interface FeatureFlags {
 // The gifsy-console module toggles. Excludes `partnerApp` (nested) and
 // `kycAddressProofWaiver` (a runtime KYC behaviour flag set via clients.features, not a
 // console module) so the console's exhaustive feature Records stay to the module set.
-export type FeatureKey = keyof Omit<FeatureFlags, 'partnerApp' | 'kycAddressProofWaiver' | 'soDeclarationKyc' | 'outletMasterGeo' | 'allowPayoutWithoutPan' | 'gifsyRejectFastTrack' | 'requireLocation'>;
+export type FeatureKey = keyof Omit<FeatureFlags, 'partnerApp' | 'kycAddressProofWaiver' | 'soDeclarationKyc' | 'outletMasterGeo' | 'allowPayoutWithoutPan' | 'gifsyRejectFastTrack' | 'requireLocation' | 'kycGovRegistrationDoc'>;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Branding

@@ -65,6 +65,7 @@ export function normalizeFeatures(raw: unknown): FeatureFlags {
     outletMasterGeo:         bool(f.outletMasterGeo,         d.outletMasterGeo),
     allowPayoutWithoutPan:   bool(f.allowPayoutWithoutPan,   d.allowPayoutWithoutPan),
     gifsyRejectFastTrack:    bool(f.gifsyRejectFastTrack,    d.gifsyRejectFastTrack),
+    kycGovRegistrationDoc:   bool(f.kycGovRegistrationDoc,   d.kycGovRegistrationDoc),
     // Default ON (owner 2026-11-21): only an explicit false turns it off — the shared helper, never `bool(...)`.
     requireLocation:         isLocationRequired(f),
     campaignEnrollmentForm:  bool(f.campaignEnrollmentForm,  d.campaignEnrollmentForm),

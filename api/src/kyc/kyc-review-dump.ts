@@ -131,6 +131,7 @@ export interface KycReviewDumpEntry {
   fields: Record<KycFieldKey, KycReviewDumpFieldState>;
   /** GIFSY-reject fast-track marker → the "Routing" cell (absent/null = routed normally → blank). */
   fastTrack?: KycFastTrack | null;
+  govRegistration?: import('../common/gov-registration').GovRegistrationSummary | null; // KYC-GOV-REGISTRATION §4.6
 }
 
 /**
@@ -242,6 +243,7 @@ export interface RejectedKycRow {
   upiId?: string;
   /** GIFSY-reject fast-track marker → the trailing "Routing" cell (absent/null = blank). */
   fastTrack?: KycFastTrack | null;
+  govRegistration?: import('../common/gov-registration').GovRegistrationSummary | null; // KYC-GOV-REGISTRATION §4.6
 }
 
 /** Identity / outcome columns (left block). */
