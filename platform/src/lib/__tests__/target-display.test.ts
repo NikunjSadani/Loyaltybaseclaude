@@ -191,7 +191,7 @@ describe('TD3 — "to go" / "✓ Achieved" status', () => {
   });
 });
 
-describe('round-11 — relative float-noise tolerance (eps = 1e-9 x max(1,|t|)); SAME table as the other helper', () => {
+describe('round-11/12 — relative float-noise tolerance (eps = 1e-12 x max(1,|t|)); SAME table as the other helper', () => {
   // [achieved, target, unit, met, pct]
   const CASES: Array<[number, number, string | undefined, boolean, number]> = [
     [9.9995, 10, 'L', false, 99],
@@ -205,6 +205,9 @@ describe('round-11 — relative float-noise tolerance (eps = 1e-9 x max(1,|t|));
     [2.07 + 3.12, 5.19, 'L', true, 100],
     [2000, 1000, 'INR', true, 200],
     [1.15, 1, undefined, true, 115],
+    // round-12: ₹1,245.8 cr − ₹1 and ₹100 cr − 1 paisa are REAL shortfalls (tolerance ≈ ₹0.012 / ₹0.001)
+    [12_458_000_000 - 1, 12_458_000_000, 'INR', false, 99],
+    [1e9 - 0.01, 1e9, 'INR', false, 99],
   ];
   it.each(CASES)('%s of %s (%s) → met %s, %s%%', (a, t, unit, met, pct) => {
     expect(isTargetMet(a, t)).toBe(met);
@@ -217,6 +220,7 @@ describe('round-11 — relative float-noise tolerance (eps = 1e-9 x max(1,|t|));
     let sum = 0;
     for (let i = 0; i < 20000; i++) sum += 622_900.01;
     const t = 622_900.01 * 20000;
+    expect(Math.abs(sum - t) / t).toBeLessThan(1e-12); // measured: ~3.0e-13 relative
     expect(isTargetMet(sum, t)).toBe(true);
     expect(displayPct(sum, t)).toBe(100);
   });

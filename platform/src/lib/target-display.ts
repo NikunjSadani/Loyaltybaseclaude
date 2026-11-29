@@ -18,7 +18,7 @@
  * PURE display — never feeds stored values, API math or payouts. Charts / axis labels keep their compact
  * ₹5.2K style (lib/format-inr) — but never in the same row as these full figures.
  *
- * MET / SHORT and the % use a RELATIVE float-noise tolerance (round-11): eps(t) = 1e-9 × max(1, |t|);
+ * MET / SHORT and the % use a RELATIVE float-noise tolerance (round-11/12): eps(t) = 1e-12 × max(1, |t|);
  * met ⇔ achieved ≥ target − eps. Binary / summation noise (a ₹1,245.8 crore total off by 0.0002 = 1.6e-14
  * relative) is met, while any real shortfall — uploads store unrounded Excel values, so 9.9995 of 10 L or ₹99.995
  * of ₹100 are real — stays SHORT (99%). The unit never affects met / %; it is used only for DISPLAY rounding (₹
@@ -81,8 +81,8 @@ export const EMPTY = '—';
 
 const isNum = (n: number | null | undefined): n is number => n !== null && n !== undefined && Number.isFinite(n);
 
-/** Relative float-noise tolerance (round-11): 1e-9 of the target's magnitude (at least 1e-9). */
-const REL_EPS = 1e-9;
+/** Relative float-noise tolerance (round-11): 1e-12 of the target's magnitude (at least 1e-12). */
+const REL_EPS = 1e-12;
 const epsOf = (t: number) => REL_EPS * Math.max(1, Math.abs(t));
 
 /** True when BOTH values are present and the achievement meets a real (> 0) target within float noise only:
@@ -199,7 +199,7 @@ export function displayPct(achieved: number | null | undefined, target: number |
   const a = Number(achieved ?? 0);
   if (!Number.isFinite(t) || !Number.isFinite(a) || t <= 0) return 0;
   const r = (a / t) * 100;
-  // "+ tiny" (1e-9 relative of the ratio) only absorbs binary noise in the division (1.15 / 1 x 100 =
+  // "+ tiny" (1e-12 relative of the ratio) only absorbs binary noise in the division (1.15 / 1 x 100 =
   // 114.999...); the min(99, ...) below means it can never lift a shortfall to 100.
   const raw = Math.floor(r + epsOf(r));
   const p = isMet(a, t) ? Math.max(100, raw) : Math.min(99, raw);
