@@ -1138,7 +1138,7 @@ function TargetAchievementCard({ outletCode }: { outletCode: string }) {
   const others  = cols.filter((c) => c.code !== primary?.code);
   const pk      = primary ? kpis[primary.code] : undefined;
   // Display-only (lib/target-display): % floored from exact values — never 100 while short.
-  const pPct    = primary && pk?.target ? displayPct(pk.achieved ?? 0, pk.target, primary.unit) : 0;
+  const pPct    = primary && pk?.target ? displayPct(pk.achieved ?? 0, pk.target) : 0;
   // A KPI with NO target this month (null / ≤ 0 — e.g. Bajaj SAMT's NON ADHO eligibility-gate KPI) has
   // nothing to be behind on: it renders a neutral grey "₹2.8K so far" (or "—" with no sales data) — no
   // "/–", no % pill, no bar. A red "0%" read as "you have done nothing" (owner 2026-11-15).
@@ -1197,7 +1197,7 @@ function TargetAchievementCard({ outletCode }: { outletCode: string }) {
                   </div>
                 );
               }
-              const pp = k?.target ? displayPct(k.achieved ?? 0, k.target, c.unit) : 0;
+              const pp = k?.target ? displayPct(k.achieved ?? 0, k.target) : 0;
               return (
                 <div key={c.code} className="border-l-[3px] border-gray-200 pl-2">
                   <p className="text-[11px] font-semibold text-gray-600 truncate leading-tight">{c.name}</p>

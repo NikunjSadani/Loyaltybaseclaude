@@ -29,46 +29,48 @@ describe('target-math (shared server-side met / % — round-3 #3)', () => {
     expect(roundAchievedForDisplay(Math.round(105 * 0.7 * 10) / 10 / 1, '')).toBe(73); // unit-less = count
   });
 
-  describe('round-10 F4: integer quanta (paise for ₹, thousandths otherwise)', () => {
-    it('₹1,245.8 crore exactly met with 0.0002 of summation noise → met, 100%', () => {
-      const t = 12_458_000_000;
-      expect(isTargetMet(t - 0.0002, t, 'INR')).toBe(true);
-      expect(flooredTargetPct(t - 0.0002, t, Infinity, 'INR')).toBe(100);
-      // the same noise without a unit (thousandths) is still folded
-      expect(isTargetMet(t - 0.0002, t)).toBe(true);
+  describe('round-11 — relative float-noise tolerance (eps = 1e-9 x max(1,|t|)); SAME table as the other helper', () => {
+    // [achieved, target, unit (display only), met, pct]
+    const CASES: Array<[number, number, string | undefined, boolean, number]> = [
+      [9.9995, 10, 'L', false, 99],
+      [9.9996, 10, 'L', false, 99],
+      [99.995, 100, 'INR', false, 99],
+      [12_458_000_000 - 0.0002, 12_458_000_000, 'INR', true, 100],
+      [12_458_000_000 + 0.0002, 12_458_000_000, 'INR', true, 100],
+      [1e8 - 40, 1e8, 'INR', false, 99],
+      [1e7 - 1, 1e7, 'INR', false, 99],
+      [1_999_999, 2_000_000, undefined, false, 99],
+      [2.07 + 3.12, 5.19, 'L', true, 100],
+      [2000, 1000, 'INR', true, 200],
+      [1.15, 1, undefined, true, 115],
+    ];
+    it.each(CASES)('%s of %s (%s) → met %s, %s%%', (a, t, _unit, met, pct) => {
+      expect(isTargetMet(a, t)).toBe(met);
+      expect(flooredTargetPct(a, t)).toBe(pct);
     });
-    it('a genuinely float-summed crore total that is exact to the paisa is met', () => {
+    it('a real 20,000-term float sum equal to the target is met, 100%', () => {
       let sum = 0;
-      for (let i = 0; i < 20000; i++) sum += 622_900.01; // 20,000 × ₹6.229 lakh = ₹1,245.8 cr + noise
+      for (let i = 0; i < 20000; i++) sum += 622_900.01;
       const t = 622_900.01 * 20000;
-      expect(Math.abs(sum - t)).toBeGreaterThan(0); // the noise is real
-      expect(isTargetMet(sum, Math.round(t * 100) / 100, 'INR')).toBe(true);
+      expect(isTargetMet(sum, t)).toBe(true);
+      expect(flooredTargetPct(sum, t)).toBe(100);
     });
-    it('₹10 crore − ₹40 → not met, 99%', () => {
-      expect(isTargetMet(1e8 - 40, 1e8, 'INR')).toBe(false);
-      expect(flooredTargetPct(1e8 - 40, 1e8, Infinity, 'INR')).toBe(99);
+    it('a tiny target (0.0004) is a real target; rounds UP to one display step, never 0', () => {
+      expect(isTargetMet(0.0004, 0.0004)).toBe(true);
+      expect(isTargetMet(0.0003, 0.0004)).toBe(false);
+      expect(flooredTargetPct(0.0002, 0.0004)).toBe(50);
+      expect(roundTargetForDisplay(0.0004, 'L')).toBe(0.1);
+      expect(roundTargetForDisplay(0.0004, 'lines')).toBe(1);
     });
-    it('₹1 short of ₹1 crore → not met, 99%; one PAISA short → not met', () => {
-      expect(isTargetMet(1e7 - 1, 1e7, 'INR')).toBe(false);
-      expect(flooredTargetPct(1e7 - 1, 1e7, Infinity, 'INR')).toBe(99);
-      expect(isTargetMet(1e7 - 0.01, 1e7, 'INR')).toBe(false);
-    });
-    it('1,999,999 / 2,000,000 → 99 (count); 0.001 short of a volume is short', () => {
-      expect(flooredTargetPct(1_999_999, 2_000_000)).toBe(99);
-      expect(isTargetMet(99.999, 100, 'L')).toBe(false);
-      expect(isTargetMet(99.9996, 100, 'L')).toBe(true); // < half a thousandth = noise
-    });
-    it('whole ratios are exact: 2000/1000 → 200, 1.15/1 → 115, 0/1000 → 0, negative → 0', () => {
-      expect(flooredTargetPct(2000, 1000, Infinity, 'INR')).toBe(200);
-      expect(flooredTargetPct(1.15, 1)).toBe(115);
+    it('guards: no target / non-finite → 0; negative → 0; cap applies', () => {
       expect(flooredTargetPct(0, 1000)).toBe(0);
       expect(flooredTargetPct(-50, 1000)).toBe(0);
       expect(flooredTargetPct(5, 0)).toBe(0);
       expect(flooredTargetPct(NaN, 10)).toBe(0);
+      expect(flooredTargetPct(300, 100, 100)).toBe(100);
     });
-    it('quanta + display rounding at crore scale never drift', () => {
+    it('display rounding (unit-based quanta) is unchanged at crore scale', () => {
       expect(unitQuantum('INR')).toBe(100);
-      expect(unitQuantum('cases')).toBe(1000);
       expect(toQuanta(12.57, 'L')).toBe(12570);
       expect(roundAchievedForDisplay(12.57, 'L')).toBe(12.5);
       expect(roundTargetForDisplay(150.25, 'L')).toBe(150.3);

@@ -141,7 +141,7 @@ function ParamCard({
 }) {
   const clientName = useClientConfig().branding.displayName;
   // Display-only (lib/target-display, owner 2026-11-27): floored % / ceil "to go" / whole numbers from exact values.
-  const p          = displayPct(achieved, param.target, param.unit);
+  const p          = displayPct(achieved, param.target);
   const col        = pctColor(p);
   const bar        = pctBarColor(p);
   // INR-unit KPIs read as money — "₹10,414" (whole rupees, Indian grouping); every other unit
@@ -443,11 +443,11 @@ export default function PartnerTargetsPage() {
 
   const monthlyTargetPct = useMemo(() => {
     if (!primaryParam) return 0;
-    return displayPct(achievementMap[primaryParam.id] ?? 0, primaryParam.target, primaryParam.unit);
+    return displayPct(achievementMap[primaryParam.id] ?? 0, primaryParam.target);
   }, [primaryParam, achievementMap]);
 
   const unlockedCount = useMemo(
-    () => params.filter(p => displayPct(achievementMap[p.id] ?? 0, p.target, p.unit) >= 100).length,
+    () => params.filter(p => displayPct(achievementMap[p.id] ?? 0, p.target) >= 100).length,
     [params, achievementMap],
   );
 
@@ -667,7 +667,7 @@ export default function PartnerTargetsPage() {
                           }
                           // No sales record → "—" with no "(0%)" (round-5 #3).
                           const p = k.target && k.target > 0 && k.achieved !== null && k.achieved !== undefined
-                            ? displayPct(k.achieved, k.target, k.unit) : null;
+                            ? displayPct(k.achieved, k.target) : null;
                           // No target for this outlet → the neutral "so far" formatting (every tenant).
                           // round-9 #4: a cell WITH a target shows the shared pair ("5/10 cases", or "No sales yet ·
                           // target X" with no data); without a target → the neutral "so far" figure / "—".

@@ -190,7 +190,7 @@ export class OffersPartnerService {
         kpiCode,
         kpiName: meta.label || kpiCode,
         unit: meta.unit ?? '',
-        ...computeProgress(target, achieved, meta.unit),
+        ...computeProgress(target, achieved),
         ...(anyTargeted && untargetedAch > 0 ? { untargetedAchieved: untargetedAch } : {}),
       };
     };

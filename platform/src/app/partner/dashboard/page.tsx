@@ -202,7 +202,7 @@ function PerformanceChart({ primary }: { primary: AggKpi | null }) {
   const target      = primary?.target   ?? 0;
   const unit        = primary?.unit ?? ''; // empty unit = the count rule, never a fake 'cases' (round-7 #4)
   // Display-only (owner 2026-11-27): same exact-value % / "to go" as the Target Achievement tiles.
-  const achievePct  = displayPct(achieved, target, unit);
+  const achievePct  = displayPct(achieved, target);
   const chartStatus = targetStatus(target, achieved, unit);
   const remaining   = chartStatus.kind === 'short' ? chartStatus.toGo : 0;
   const gap         = timePct - achievePct;
@@ -464,10 +464,10 @@ function PerformanceCard({
   const deltaUp = chg.delta !== null && chg.delta >= 0;
 
   const thisHasTarget = thisRow.target !== null && thisRow.target > 0;
-  const thisPct       = thisHasTarget && cmp.current !== null ? displayPct(cmp.current, thisRow.target ?? 0, unit) : null;
+  const thisPct       = thisHasTarget && cmp.current !== null ? displayPct(cmp.current, thisRow.target ?? 0) : null;
 
   const lastHasTarget = lastRow.target !== null && lastRow.target > 0;
-  const lastPct       = lastHasTarget && cmp.previous !== null ? displayPct(cmp.previous, lastRow.target ?? 0, unit) : null;
+  const lastPct       = lastHasTarget && cmp.previous !== null ? displayPct(cmp.previous, lastRow.target ?? 0) : null;
   const lastMet       = lastHasTarget && (lastPct ?? 0) >= 100;
   const lastNoData    = cmp.previous === null;
   // Target + achievement as MET PAIRS (round-7 #1): exact equal figures once met; last month's verdict states the
@@ -581,7 +581,7 @@ function TargetAchievementCard({ aggKpis }: { aggKpis: AggKpi[] }) {
   // Same pick as the page's hero (pickTargetedPrimary) so the footer and the hero name the same KPI.
   const primary       = pickTargetedPrimary(aggKpis);
   // Display-only (lib/target-display, owner 2026-11-27): floored %, ceil "to go", "✓ Achieved" from exact values.
-  const primaryPct    = primary ? displayPct(primary.achieved, primary.target, primary.unit) : 0;
+  const primaryPct    = primary ? displayPct(primary.achieved, primary.target) : 0;
   // No sales data at all → noData ("No sales yet"), never "target met" / a full "to go" (audit #3).
   const primaryStatus = primary ? targetStatus(primary.target, primary.hasAchieved === false ? null : primary.achieved, primary.unit) : null;
   const primaryLeft   = primaryStatus?.kind === 'short' ? primaryStatus.toGo : 0;
@@ -643,7 +643,7 @@ function TargetAchievementCard({ aggKpis }: { aggKpis: AggKpi[] }) {
             );
           }
           // displayPct() guards target===0 → 0 (never NaN/Infinity); floored, never 100 while short.
-          const p         = displayPct(k.achieved, k.target, k.unit);
+          const p         = displayPct(k.achieved, k.target);
           // Paired achieved/target, whole numbers: achievement rounded DOWN, target rounded UP (owner
           // 2026-11-27) — ₹ for INR units; en-IN grouped with the unit suffix otherwise.
           // A met KPI shows its exact figures (owner 2026-11-27 #3); otherwise ach ↓ / target ↑.
@@ -727,7 +727,7 @@ function kpiView(primary: AggKpi | null, daysLeft: number, timePct: number) {
   // or a full-target "to go" (audit #3).
   const achieved: number | null = primary && primary.hasAchieved !== false ? primary.achieved : null;
   const target      = primary?.target   ?? 0;
-  const achievedPct = displayPct(achieved, target, primary?.unit ?? '');
+  const achievedPct = displayPct(achieved, target);
   const unit        = primary?.unit ?? ''; // empty unit = the count rule, never a fake 'cases' (round-7 #4)
   // Display-only (owner 2026-11-27): the SAME exact-value status the tiles use — "to go" = ceil(target − achieved).
   const tStatus     = targetStatus(target, achieved, unit);
@@ -1011,7 +1011,7 @@ function MTHero({
   const mtRemaining = mtStatus?.kind === 'short' ? mtStatus.toGo : 0;
 
   const kpiRows = scored.map((k) => {
-    const achievedPct = displayPct(k.achieved, k.target, k.unit);
+    const achievedPct = displayPct(k.achieved, k.target);
     const gap         = timePct - achievedPct;
     const isMet       = k.target > 0 && achievedPct >= 100;
     const noData      = k.hasAchieved === false; // no sales yet → neutral, never "critical" red

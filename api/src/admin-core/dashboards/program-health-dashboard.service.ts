@@ -400,7 +400,7 @@ export class ProgramHealthDashboardService {
         : anyTargeted ? (a.hasT ? a.t : null) : a.t + a.u;
       const untargetedAchieved = anyTargeted && a?.hasU && a.u !== 0 ? a.u : undefined;
       // pct: the shared floored, snapped % (never 100 while short); null with no target or no data.
-      const pct = target > 0 && achieved !== null ? flooredTargetPct(achieved, target, undefined, k.unit) : null;
+      const pct = target > 0 && achieved !== null ? flooredTargetPct(achieved, target) : null;
       return {
         kpiCode: k.code,
         kpiName: k.label,

@@ -57,8 +57,8 @@ function pctColor(pct: number | null): string {
 
 /** This month's own achieved/target as a whole-number percent (floored — never 100 while short, never below
  *  0: the shared lib/target-display rule, owner 2026-11-27); null when there is no target. */
-function monthPct(p: TargetTrendPoint, unit?: string | null): number | null {
-  return p.target > 0 && p.achieved !== null ? displayPct(p.achieved, p.target, unit) : null;
+function monthPct(p: TargetTrendPoint): number | null {
+  return p.target > 0 && p.achieved !== null ? displayPct(p.achieved, p.target) : null;
 }
 
 /**
@@ -67,13 +67,13 @@ function monthPct(p: TargetTrendPoint, unit?: string | null): number | null {
  * (mean achieved / mean target over the months with both; pct = that pair's floored %). Buckets with no month
  * are all-null (rendered as "—"). PURE — exported for unit testing.
  */
-export function deriveOutletTrendBuckets(trend: TargetTrendPoint[], unit?: string | null): {
+export function deriveOutletTrendBuckets(trend: TargetTrendPoint[]): {
   current: OutletTrendBucket; lastMonth: OutletTrendBucket; last3Months: OutletTrendBucket;
 } {
   const n = trend.length;
   const EMPTY: OutletTrendBucket = { achieved: null, target: null, pct: null };
   const bucketOf = (p?: TargetTrendPoint): OutletTrendBucket =>
-    p ? { achieved: p.achieved, target: p.target, pct: monthPct(p, unit) } : EMPTY;
+    p ? { achieved: p.achieved, target: p.target, pct: monthPct(p) } : EMPTY;
 
   const current = bucketOf(trend[n - 1]);
   const lastMonth = bucketOf(trend[n - 2]);
@@ -94,7 +94,7 @@ export function deriveOutletTrendBuckets(trend: TargetTrendPoint[], unit?: strin
     // round-10 F1: the % is the SHOWN pair's own floored % (displayPct of the averaged achievement vs the averaged
     // target) — never a mean of monthly %s, which can contradict the figures beside it.
     const pairPct = meanAchieved !== null && meanTarget !== null && meanTarget > 0
-      ? displayPct(meanAchieved, meanTarget, unit) : null;
+      ? displayPct(meanAchieved, meanTarget) : null;
     last3Months = { achieved: meanAchieved, target: meanTarget, pct: pairPct };
   }
   return { current, lastMonth, last3Months };
@@ -148,7 +148,7 @@ export function OutletTrendComparisonCard({ outletCode }: { outletCode: string }
   }, [outletCode, kpi]);
 
   const unit = trend?.unit ?? '';
-  const buckets = useMemo(() => deriveOutletTrendBuckets(trend?.trend ?? [], trend?.unit ?? ''), [trend]);
+  const buckets = useMemo(() => deriveOutletTrendBuckets(trend?.trend ?? []), [trend]);
 
   const columns = useMemo(
     () => [

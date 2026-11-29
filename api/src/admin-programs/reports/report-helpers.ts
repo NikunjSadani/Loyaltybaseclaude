@@ -427,15 +427,12 @@ export function targetVsSalesHeaderKeys(kpiDefs: TargetVsSalesKpiDef[]): string[
 
 /**
  * Pace % for one KPI cell — the shared floored WHOLE % computed from the VALUES only (round-10 F8): achieved vs
- * target in integer quanta (₹ paise / thousandths), so it can never round up (₹1 short of ₹1 crore → 99). No
+ * target with the float-noise-only tolerance, so it can never round up (₹1 short of ₹1 crore → 99). No
  * ratio fallback: a cell missing its target or achievement is blank (''), never a % rebuilt from a rounded ratio.
  */
-export function paceCellPct(
-  k: { target: number | null; achieved: number | null } | undefined,
-  unit?: string | null,
-): number | '' {
+export function paceCellPct(k: { target: number | null; achieved: number | null } | undefined): number | '' {
   if (!k || k.target === null || !(k.target > 0) || k.achieved === null) return '';
-  return flooredTargetPct(k.achieved, k.target, undefined, unit);
+  return flooredTargetPct(k.achieved, k.target);
 }
 
 /**
@@ -503,7 +500,7 @@ export function buildTargetVsSalesRows(
         row[tHdr] = k && k.target !== null ? k.target : '';
         row[aHdr] = k && k.achieved !== null ? k.achieved : '';
         // round-9 #1 / round-10 F8: the % from the VALUES only (no ratio fallback — it could round up).
-        row[pHdr] = k && k.pace !== null ? paceCellPct(k, def.unit) : '';
+        row[pHdr] = k && k.pace !== null ? paceCellPct(k) : '';
       }
       rows.push(row);
     }

@@ -148,8 +148,9 @@ describe('buildTargetVsSalesRows', () => {
   });
 
   it('round-10 F8: paceCellPct never falls back to a ratio — missing values → blank; ₹40 short of ₹10 cr → 99', () => {
-    expect(paceCellPct({ target: 1e8, achieved: 1e8 - 40 }, 'INR')).toBe(99);
-    expect(paceCellPct({ target: 1e8, achieved: 1e8 }, 'INR')).toBe(100);
+    expect(paceCellPct({ target: 1e8, achieved: 1e8 - 40 })).toBe(99);
+    expect(paceCellPct({ target: 1e8, achieved: 1e8 })).toBe(100);
+    expect(paceCellPct({ target: 10, achieved: 9.9995 })).toBe(99); // round-11: a real shortfall never rounds up
     expect(paceCellPct({ target: null, achieved: 5 })).toBe('');
     expect(paceCellPct({ target: 0, achieved: 5 })).toBe('');
     expect(paceCellPct({ target: 10, achieved: null })).toBe('');

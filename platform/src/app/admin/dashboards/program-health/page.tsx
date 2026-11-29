@@ -117,8 +117,8 @@ function monthLabel(m: string): string {
 
 /** Target-achievement % on this admin view — the SAME rule as every sales / partner screen (round-5 sweep):
  *  floored from the snapped exact values, never 100 while short; no target → null ("—"). */
-function kpiPct(achieved: number | null, target: number, unit?: string | null): number | null {
-  return target > 0 && achieved !== null ? displayPct(achieved, target, unit) : null;
+function kpiPct(achieved: number | null, target: number): number | null {
+  return target > 0 && achieved !== null ? displayPct(achieved, target) : null;
 }
 
 function pctColor(pct: number): string {
@@ -309,7 +309,7 @@ export default function AdminProgramHealthDashboardPage() {
 
   const { scope, activation, participation, pointsEconomy, targetAchievement, redemptions } = data;
   const primaryPct = targetAchievement.primary
-    ? kpiPct(targetAchievement.primary.achieved, targetAchievement.primary.target, targetAchievement.primary.unit) : null;
+    ? kpiPct(targetAchievement.primary.achieved, targetAchievement.primary.target) : null;
   const tw = (key: string) => isTenantWideMetric(program, data.notProgramScoped, key);
   const funnelStages = [
     { stage: 'Registered', count: activation.registered },
@@ -439,7 +439,7 @@ export default function AdminProgramHealthDashboardPage() {
                 {targetAchievement.kpis.map((k, i) => {
                   const barW = (Math.max(0, k.achieved ?? 0) / kpiBarMax) * 100;
                   const targetTick = (k.target / kpiBarMax) * 100;
-                  const kp = kpiPct(k.achieved, k.target, k.unit);
+                  const kp = kpiPct(k.achieved, k.target);
                   const color = kp !== null ? pctColor(kp) : '#9ca3af';
                   return (
                     <tr key={k.kpiCode} className={`border-b border-gray-50 ${i % 2 === 0 ? '' : 'bg-gray-50/40'}`}>

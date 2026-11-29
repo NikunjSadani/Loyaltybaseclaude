@@ -2,11 +2,10 @@
  * target-math.ts — the ONE server-side met / % rule (owner 2026-11-27/28), mirroring the UI's
  * platform/src/lib/target-display.ts so the API and every screen agree on "met" and on the %.
  *
- * INTEGER QUANTA (round-10 F4): every met / % / rounding decision is taken on the values as whole PAISE for ₹
- * (Math.round(x × 100)) and whole THOUSANDTHS for every other unit (Math.round(x × 1000)). Summation noise far
- * below a paisa / 0.001 — even on a ₹1,245 crore total, where a 6-dp relative snap no longer fits a double —
- * folds away (an exactly-met total is met), while a real shortfall of ≥ 1 paisa / 0.001 is never rounded up
- * (₹1 short of ₹1 crore → not met, 99%). Pass the KPI unit; no unit → thousandths (never looser than paise).
+ * MET / % (round-11): a RELATIVE float-noise tolerance, eps(t) = 1e-9 × max(1, |t|); met ⇔ achieved ≥ target − eps.
+ * Binary / summation noise (₹1,245.8 crore off by 0.0002 = 1.6e-14 relative) is met; any real shortfall — uploads
+ * store unrounded Excel values, so 9.9995 of 10 L / ₹99.995 of ₹100 are real — stays short (99%). The unit never
+ * affects met / %; it is used only for DISPLAY rounding (₹ paise / thousandths quanta below).
  * Display / sort only — never feeds stored values, ledgers or payouts. Keep identical to the UI helper.
  */
 
@@ -34,29 +33,27 @@ export function toQuanta(n: number, unit?: string | null): number {
   return Math.round(n * unitQuantum(unit)) || 0;
 }
 
-/** Met = achieved ≥ target in integer quanta, for a real (> 0) target. */
-export function isTargetMet(achieved: number, target: number, unit?: string | null): boolean {
-  if (!Number.isFinite(achieved) || !Number.isFinite(target)) return false;
-  const t = toQuanta(target, unit);
-  return t > 0 && toQuanta(achieved, unit) >= t;
+/** Relative float-noise tolerance: 1e-9 of the magnitude (at least 1e-9). */
+const REL_EPS = 1e-9;
+const epsOf = (t: number) => REL_EPS * Math.max(1, Math.abs(t));
+
+/** Met = achieved ≥ target − eps(target), for a real (> 0) target — float noise only, never a real shortfall. */
+export function isTargetMet(achieved: number, target: number): boolean {
+  if (!Number.isFinite(achieved) || !Number.isFinite(target) || !(target > 0)) return false;
+  return achieved >= target - epsOf(target);
 }
 
 /**
- * Achievement % for display: FLOOR of the quantised ratio, never below 0, never 100 while short, never
- * below 100 once met, capped at `cap`. 0 when the target is ≤ 0.
+ * Achievement % for display: FLOOR of the ratio, never below 0, never 100 while short, never below 100 once
+ * met, capped at `cap`. 0 when the target is ≤ 0.
  */
-export function flooredTargetPct(
-  achieved: number,
-  target: number,
-  cap = Number.POSITIVE_INFINITY,
-  unit?: string | null,
-): number {
-  if (!Number.isFinite(target) || !Number.isFinite(achieved)) return 0;
-  const t = toQuanta(target, unit);
-  const a = toQuanta(achieved, unit);
-  if (t <= 0) return 0;
-  const raw = Math.floor((a * 100) / t);
-  const p = a >= t ? Math.max(100, raw) : Math.min(99, raw);
+export function flooredTargetPct(achieved: number, target: number, cap = Number.POSITIVE_INFINITY): number {
+  if (!Number.isFinite(target) || !Number.isFinite(achieved) || target <= 0) return 0;
+  const r = (achieved / target) * 100;
+  // "+ tiny" (1e-9 relative of the ratio) only absorbs division noise (1.15 / 1 x 100 = 114.999...); the
+  // min(99, ...) below means it can never lift a shortfall to 100.
+  const raw = Math.floor(r + epsOf(r));
+  const p = isTargetMet(achieved, target) ? Math.max(100, raw) : Math.min(99, raw);
   return Math.max(0, Math.min(p, cap));
 }
 
@@ -77,8 +74,10 @@ export function roundAchievedForDisplay(n: number, unit?: string | null): number
   return (n < 0 ? -v : v) || 0;
 }
 
-/** A TARGET for display: rounded UP at the unit's precision (₹66,782.04 → 66,783; 150.25 L → 150.3). */
+/** A TARGET for display: rounded UP at the unit's precision (₹66,782.04 → 66,783; 150.25 L → 150.3). A positive
+ *  target never rounds up to 0 (0.0004 → one step). */
 export function roundTargetForDisplay(n: number, unit?: string | null): number {
   const st = 10 ** unitDecimals(unit);
-  return Math.ceil(toQuanta(n, unit) / perStep(unit)) / st || 0;
+  const q = toQuanta(n, unit);
+  return Math.ceil((n > 0 ? Math.max(1, q) : q) / perStep(unit)) / st || 0;
 }

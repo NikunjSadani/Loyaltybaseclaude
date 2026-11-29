@@ -85,7 +85,7 @@ export function outletMatches(t: TileSegment, o: OutletSeg): boolean {
  * netting below zero) reads as 0. `unlocked` <=> achieved >= target, and pct is FLOORED + clamped to
  * [0, 100] so the bar can never show 100% while the reward is still locked (199/200 -> 99, not 100).
  */
-export function computeProgress(target: number | null, achievedRaw: number | null, unit?: string | null) {
+export function computeProgress(target: number | null, achievedRaw: number | null) {
   // null = no counted outlet reported a value → stays null ("No sales yet", never a stated 0 / full "to go").
   if (achievedRaw === null) return { target, achieved: null, pct: null, unlocked: false };
   // SIGNED, like every other screen (round-4 #6): net returns stay negative so the "to go" includes them;
@@ -93,8 +93,8 @@ export function computeProgress(target: number | null, achievedRaw: number | nul
   const achieved = Number.isFinite(achievedRaw) ? achievedRaw : 0;
   const hasTarget = target !== null && target > 0;
   // Shared snapped met / floored % (common/target-math) — 5.19 summed from parts never reads 99 while met.
-  const unlocked = hasTarget && isTargetMet(achieved, target as number, unit);
-  const pct = !hasTarget ? null : flooredTargetPct(achieved, target as number, 100, unit);
+  const unlocked = hasTarget && isTargetMet(achieved, target as number);
+  const pct = !hasTarget ? null : flooredTargetPct(achieved, target as number, 100);
   return { target, achieved, pct, unlocked };
 }
 

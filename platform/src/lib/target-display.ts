@@ -18,11 +18,12 @@
  * PURE display — never feeds stored values, API math or payouts. Charts / axis labels keep their compact
  * ₹5.2K style (lib/format-inr) — but never in the same row as these full figures.
  *
- * MET / SHORT, the % and every rounding are decided on INTEGER QUANTA (round-10 F4): ₹ values in whole PAISE
- * (Math.round(x × 100)), every other unit in THOUSANDTHS (Math.round(x × 1000)). Summation noise far below a paisa
- * / 0.001 — even on a ₹1,245 crore total — folds away (an exactly-met total is met), while a real shortfall of
- * ≥ 1 paisa / 0.001 is never rounded up (₹1 short of ₹1 crore → 99%, "₹1 to go"). The SAME rule lives in the
- * API's common/target-math.ts — keep them identical. Achievements round toward zero (−₹1,500.40 → −₹1,500).
+ * MET / SHORT and the % use a RELATIVE float-noise tolerance (round-11): eps(t) = 1e-9 × max(1, |t|);
+ * met ⇔ achieved ≥ target − eps. Binary / summation noise (a ₹1,245.8 crore total off by 0.0002 = 1.6e-14
+ * relative) is met, while any real shortfall — uploads store unrounded Excel values, so 9.9995 of 10 L or ₹99.995
+ * of ₹100 are real — stays SHORT (99%). The unit never affects met / %; it is used only for DISPLAY rounding (₹
+ * paise / thousandths quanta below). The SAME rule lives in the API's common/target-math.ts — keep them identical.
+ * Achievements round toward zero (−₹1,500.40 → −₹1,500).
  */
 import { isInrUnit } from './format-inr';
 
@@ -58,7 +59,9 @@ const toQ = (n: number, unit?: string | null) => Math.round(n * unitQuantum(unit
 /** Integer quanta → a figure rounded UP / DOWN at `dp` display decimals (integer division — no float drift). */
 const qCeil = (q: number, dp: number, unit?: string | null) => (Math.ceil(q / (unitQuantum(unit) / step(dp))) / step(dp)) || 0;
 const qFloor = (q: number, dp: number, unit?: string | null) => (Math.floor(q / (unitQuantum(unit) / step(dp))) / step(dp)) || 0;
-const ceilAt = (n: number, dp: number, unit?: string | null) => qCeil(toQ(n, unit), dp, unit);
+/** Rounded UP at `dp`: a positive value never rounds up to 0 (a 0.0004 target shows one step, not "0"). */
+const ceilAt = (n: number, dp: number, unit?: string | null) =>
+  qCeil(n > 0 ? Math.max(1, toQ(n, unit)) : toQ(n, unit), dp, unit);
 const floorAt = (n: number, dp: number, unit?: string | null) => qFloor(toQ(n, unit), dp, unit);
 /** An ACHIEVEMENT rounded "down" = toward zero: −₹0.40 → ₹0, −₹1,500.40 → −₹1,500 (never away from zero). */
 const towardZeroAt = (n: number, dp: number, unit?: string | null) =>
@@ -78,19 +81,21 @@ export const EMPTY = '—';
 
 const isNum = (n: number | null | undefined): n is number => n !== null && n !== undefined && Number.isFinite(n);
 
-/** True when BOTH values are present and the achievement meets a real (> 0) target — compared in integer quanta
- *  (paise for ₹, thousandths otherwise): a summed exactly-met total is met; ₹99.99 of ₹100 / 99.999 L of 100 L
- *  is not. */
-function isMet(achieved: number | null | undefined, target: number | null | undefined, unit?: string | null): boolean {
-  if (!isNum(achieved) || !isNum(target)) return false;
-  const t = toQ(target, unit);
-  return t > 0 && toQ(achieved, unit) >= t;
+/** Relative float-noise tolerance (round-11): 1e-9 of the target's magnitude (at least 1e-9). */
+const REL_EPS = 1e-9;
+const epsOf = (t: number) => REL_EPS * Math.max(1, Math.abs(t));
+
+/** True when BOTH values are present and the achievement meets a real (> 0) target within float noise only:
+ *  a summed exactly-met total is met; 9.9995 of 10 / ₹99.995 of ₹100 is not. */
+function isMet(achieved: number | null | undefined, target: number | null | undefined): boolean {
+  if (!isNum(achieved) || !isNum(target) || !(target > 0)) return false;
+  return achieved >= target - epsOf(target);
 }
 
-/** Exported met check — the SAME quantised rule as the API's `isTargetMet` (common/target-math). Pass the KPI
- *  unit (₹ → paise; else thousandths). Use this for every "met" count on the frontend. */
-export function isTargetMet(achieved: number | null | undefined, target: number | null | undefined, unit?: string | null): boolean {
-  return isMet(achieved, target, unit);
+/** Exported met check — the SAME rule as the API's `isTargetMet` (common/target-math). Use this for every "met"
+ *  count on the frontend. */
+export function isTargetMet(achieved: number | null | undefined, target: number | null | undefined): boolean {
+  return isMet(achieved, target);
 }
 
 /** The exact value, up to 2 decimals (`₹66,782.04`, `12.57`, `₹500`). */
@@ -104,7 +109,7 @@ function fmtExact(n: number, unit?: string | null): string {
  */
 export function fmtTarget(target: number | null | undefined, unit?: string | null, achieved?: number | null): string {
   if (!isNum(target)) return EMPTY;
-  if (isMet(achieved, target, unit)) return fmtExact(target, unit);
+  if (isMet(achieved, target)) return fmtExact(target, unit);
   const dp = unitDecimals(unit);
   return withUnit(ceilAt(target, dp, unit), isInrUnit(unit), dp);
 }
@@ -115,7 +120,7 @@ export function fmtTarget(target: number | null | undefined, unit?: string | nul
  */
 export function fmtAchieved(achieved: number | null | undefined, unit?: string | null, target?: number | null): string {
   if (!isNum(achieved)) return EMPTY;
-  if (isMet(achieved, target, unit)) return fmtExact(achieved, unit);
+  if (isMet(achieved, target)) return fmtExact(achieved, unit);
   const dp = unitDecimals(unit);
   return withUnit(towardZeroAt(achieved, dp, unit), isInrUnit(unit), dp);
 }
@@ -184,22 +189,20 @@ export function fmtSoFar(achieved: number | null | undefined, unit?: string | nu
 }
 
 /**
- * Achievement % for display: FLOOR of the quantised ratio, capped at 999. 0 when there is no target.
- * Never 100 unless achievement ≥ target in quanta (99.99% → 99%); a met target is never below 100.
+ * Achievement % for display: FLOOR of the ratio, capped at 999. 0 when there is no target.
+ * Never 100 unless met (within float noise only — 99.995% → 99%); a met target is never below 100.
  * Negative achievement (net returns) shows 0%, never a negative % (the "to go" line still counts it).
- * Pass the KPI unit (₹ → paise; else thousandths) — the same rule as the API's `flooredTargetPct`.
+ * The SAME rule as the API's `flooredTargetPct`.
  */
-export function displayPct(achieved: number | null | undefined, target: number | null | undefined, unit?: string | null): number {
-  const tn = Number(target);
-  const an = Number(achieved ?? 0);
-  if (!Number.isFinite(tn) || !Number.isFinite(an)) return 0;
-  const t = toQ(tn, unit);
-  const a = toQ(an, unit);
-  if (t <= 0) return 0;
-  // Integer quanta: a × 100 / t is exact whenever the true ratio is whole (2000/1000 → 200, 1.15/1 → 115), and
-  // the min(99, …) below means a real shortfall can never be lifted to 100.
-  const raw = Math.floor((a * 100) / t);
-  const p = a >= t ? Math.max(100, raw) : Math.min(99, raw);
+export function displayPct(achieved: number | null | undefined, target: number | null | undefined): number {
+  const t = Number(target);
+  const a = Number(achieved ?? 0);
+  if (!Number.isFinite(t) || !Number.isFinite(a) || t <= 0) return 0;
+  const r = (a / t) * 100;
+  // "+ tiny" (1e-9 relative of the ratio) only absorbs binary noise in the division (1.15 / 1 x 100 =
+  // 114.999...); the min(99, ...) below means it can never lift a shortfall to 100.
+  const raw = Math.floor(r + epsOf(r));
+  const p = isMet(a, t) ? Math.max(100, raw) : Math.min(99, raw);
   return Math.max(0, Math.min(p, 999));
 }
 
@@ -244,19 +247,19 @@ export function targetStatus(
   achieved: number | null | undefined,
   unit?: string | null,
 ): TargetStatus {
-  if (target === null || target === undefined || !Number.isFinite(Number(target))) return { kind: 'none' };
-  const t = toQ(Number(target), unit);
-  if (t <= 0) return { kind: 'none' };
+  const t = Number(target);
+  if (target === null || target === undefined || !Number.isFinite(t) || t <= 0) return { kind: 'none' };
   if (achieved === null || achieved === undefined || !Number.isFinite(Number(achieved))) {
     return { kind: 'noData', label: 'No sales yet' };
   }
-  const a = toQ(Number(achieved), unit); // integer quanta: met only when a ≥ t (a real paisa / 0.001 short stays short)
+  const a = Number(achieved); // met only within float noise (relative eps): 9.9995 of 10 stays short
   const dp = unitDecimals(unit);
-  if (a < t) {
-    const toGo = Math.max(1 / step(dp), qCeil(t - a, dp, unit));
+  if (!isMet(a, t)) {
+    // Never "0 to go" while short: at least one display step, even when the shown pair rounds to equal figures.
+    const toGo = Math.max(1 / step(dp), ceilAt(t - a, dp, unit));
     return { kind: 'short', toGo, label: `${amountPhrase(toGo, unit)} to go` };
   }
-  const over = qFloor(a - t, dp, unit);
+  const over = Math.max(0, floorAt(a - t, dp, unit));
   return {
     kind: 'achieved',
     over,

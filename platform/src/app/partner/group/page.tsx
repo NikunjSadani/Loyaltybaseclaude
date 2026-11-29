@@ -169,7 +169,7 @@ function fmtKpiPct(k: KpiCell): string {
   // No sales data yet → nothing (never a stated 0%, never a big "—"): the pair line beside it already says
   // "No sales yet · target X" once (round-9 #7).
   if (k.achieved == null || !Number.isFinite(k.achieved)) return '';
-  return `${displayPct(k.achieved ?? 0, k.target, k.unit)}%`;
+  return `${displayPct(k.achieved ?? 0, k.target)}%`;
 }
 
 /* ─── Wallet: consolidated totals card ──────────────────────────────────────────

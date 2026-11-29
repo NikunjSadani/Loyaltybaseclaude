@@ -96,6 +96,18 @@ describe('LB — Leaderboard API wiring', () => {
     expect(screen.getAllByText('99').length).toBeGreaterThan(0); // bare count → whole, rounded down
   });
 
+  it('round-11 F-D: a null score stays null — shown "—" and ranked LAST, never Number(null) = 0', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ success: true, data: {
+      leaderboard: [
+        { rank: 1, partnerId: 'p1', partnerName: 'No Score Shop', score: null, rankChange: 0 },
+        { rank: 2, partnerId: 'p2', partnerName: 'Negative Shop', score: -5, rankChange: 0 },
+      ], unit: null, pagination: { page: 1, limit: 50, total: 2, pages: 1 } } }) }));
+    render(<LeaderboardPage />);
+    await screen.findAllByText('No Score Shop');
+    const values = screen.getAllByTestId('lb-kpi-value').map((e) => e.textContent);
+    expect(values).toEqual(['-5', '—']); // -5 ranks above the null score; the null reads "—", not "0"
+  });
+
   // QUARANTINE (launch CD gate / A-1): pre-existing TDD-red spec for an unbuilt/changed feature. Un-skip when that feature ships. See docs/plans/reconcile/baseline-red-snapshot.txt
   it.skip('LB3: keeps showing data when fetch fails (graceful fallback)', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Network error')));

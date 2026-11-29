@@ -113,13 +113,13 @@ describe('deriveOutletTrendBuckets', () => {
     const met = deriveOutletTrendBuckets([
       { month: '2026-01', target: 1000, achieved: 2000 },
       { month: '2026-02', target: 10, achieved: 5 },
-    ] as never, 'INR');
+    ] as never);
     expect(met.last3Months).toMatchObject({ achieved: 1002.5, target: 505, pct: 198 });
     // (0/1000, 300/100): avg 150 / avg 550 = 27.27% → 27 (a mean of 0% and 300% would say 150).
     const short = deriveOutletTrendBuckets([
       { month: '2026-01', target: 1000, achieved: 0 },
       { month: '2026-02', target: 100, achieved: 300 },
-    ] as never, 'INR');
+    ] as never);
     expect(short.last3Months).toMatchObject({ achieved: 150, target: 550, pct: 27 });
     // No month with both → no pair, no %.
     expect(deriveOutletTrendBuckets([{ month: '2026-01', target: 100, achieved: null }] as never).last3Months.pct).toBeNull();
@@ -140,10 +140,11 @@ describe('deriveOutletTrendBuckets', () => {
     expect(b.current).toEqual({ achieved: 220000, target: 200000, pct: 110 });
     expect(b.lastMonth).toEqual({ achieved: 180000, target: 200000, pct: 90 });
     // mean achieved (80k+180k+220k)/3 = 160000; mean target (100k+200k+200k)/3 = 166666.67;
-    // round-10 F1: the % is the SHOWN pair's own floored % — 1,60,000 / 1,66,667 → 95 (never a mean of monthly %s).
+    // round-10 F1: the % is the pair's own floored % on the EXACT averages — 160000 / 166666.67 = 96% (round-11:
+    // float-noise tolerance only), never a mean of monthly %s (93).
     expect(b.last3Months.achieved).toBe(160000);
     expect(Math.round(b.last3Months.target as number)).toBe(166667);
-    expect(b.last3Months.pct).toBe(95);
+    expect(b.last3Months.pct).toBe(96);
   });
 
   it('OT2: a month with no target yields a null % (and is excluded from the 3-month mean pct)', () => {
@@ -191,7 +192,7 @@ describe('OutletTrendComparisonCard', () => {
     // Percentages
     expect(await screen.findByText('110%')).toBeInTheDocument();
     expect(await screen.findByText('90%')).toBeInTheDocument();
-    expect(await screen.findByText('95%')).toBeInTheDocument(); // the shown pair's % (round-10 F1)
+    expect(await screen.findByText('96%')).toBeInTheDocument(); // the pair's % (round-10 F1)
   });
 
   it('OT4: the % cells are colour-coded by band', async () => {
@@ -199,7 +200,7 @@ describe('OutletTrendComparisonCard', () => {
     expect(await screen.findByText('110%')).toBeInTheDocument();
     expect((await screen.findByText('110%')).className).toMatch(/text-emerald-600/); // ≥100
     expect((await screen.findByText('90%')).className).toMatch(/text-amber-600/);     // ≥80
-    expect((await screen.findByText('95%')).className).toMatch(/text-amber-600/);     // ≥80
+    expect((await screen.findByText('96%')).className).toMatch(/text-amber-600/);     // ≥80
   });
 
   it('OT5: self-hides when the outlet has no target this month', async () => {

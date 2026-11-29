@@ -135,9 +135,9 @@ describe('TD3 — "to go" / "✓ Achieved" status', () => {
     expect(displayPct(99.995, 100)).toBe(99);
     expect(fmtAchieved(99.995, 'L', 100)).toBe('99.9'); // short → rounded down, not the exact "100"
     expect(fmtTarget(100, 'L', 99.995)).toBe('100');
-    // ₹: one PAISA short is short (round-10 F4 — paise quanta; a half-paisa gap is below the quantum).
-    expect(targetStatus(66782.04, 66782.03, 'INR')).toMatchObject({ kind: 'short', label: '₹1 to go' });
-    expect(displayPct(66782.03, 66782.04, 'INR')).toBe(99);
+    // ₹: even a half-paisa real shortfall is short (round-11: relative float-noise tolerance only).
+    expect(targetStatus(66782.04, 66782.035, 'INR')).toMatchObject({ kind: 'short', label: '₹1 to go' });
+    expect(displayPct(66782.035, 66782.04)).toBe(99);
     expect(targetStatus(100, 100, 'L')).toMatchObject({ kind: 'achieved', label: '✓ Achieved' });
     expect(displayPct(100.001, 100)).toBe(100);
   });
@@ -191,41 +191,49 @@ describe('TD3 — "to go" / "✓ Achieved" status', () => {
   });
 });
 
-describe('round-10 F4 — integer quanta (paise for ₹, thousandths otherwise) — SAME specs as api target-math', () => {
-  it('₹1,245.8 crore exactly met with 0.0002 of noise → met, 100%, exact pair, "✓ Achieved"', () => {
-    const t = 12_458_000_000;
-    expect(isTargetMet(t - 0.0002, t, 'INR')).toBe(true);
-    expect(displayPct(t - 0.0002, t, 'INR')).toBe(100);
-    expect(targetStatus(t, t - 0.0002, 'INR')).toMatchObject({ kind: 'achieved', label: '✓ Achieved' });
-    expect(formatTargetPair(t - 0.0002, t, 'INR')).toEqual({ achieved: '₹12,45,80,00,000', target: '₹12,45,80,00,000' });
+describe('round-11 — relative float-noise tolerance (eps = 1e-9 x max(1,|t|)); SAME table as the other helper', () => {
+  // [achieved, target, unit, met, pct]
+  const CASES: Array<[number, number, string | undefined, boolean, number]> = [
+    [9.9995, 10, 'L', false, 99],
+    [9.9996, 10, 'L', false, 99],
+    [99.995, 100, 'INR', false, 99],
+    [12_458_000_000 - 0.0002, 12_458_000_000, 'INR', true, 100],
+    [12_458_000_000 + 0.0002, 12_458_000_000, 'INR', true, 100],
+    [1e8 - 40, 1e8, 'INR', false, 99],
+    [1e7 - 1, 1e7, 'INR', false, 99],
+    [1_999_999, 2_000_000, undefined, false, 99],
+    [2.07 + 3.12, 5.19, 'L', true, 100],
+    [2000, 1000, 'INR', true, 200],
+    [1.15, 1, undefined, true, 115],
+  ];
+  it.each(CASES)('%s of %s (%s) → met %s, %s%%', (a, t, unit, met, pct) => {
+    expect(isTargetMet(a, t)).toBe(met);
+    expect(displayPct(a, t)).toBe(pct);
+    // the verdict never depends on a unit argument: status agrees with or without one
+    expect(targetStatus(t, a, unit).kind).toBe(met ? 'achieved' : 'short');
+    expect(targetStatus(t, a).kind).toBe(met ? 'achieved' : 'short');
   });
-  it('a genuinely float-summed crore total exact to the paisa is met', () => {
+  it('a real 20,000-term float sum equal to the target is met, 100%', () => {
     let sum = 0;
     for (let i = 0; i < 20000; i++) sum += 622_900.01;
-    const t = Math.round(622_900.01 * 20000 * 100) / 100;
-    expect(isTargetMet(sum, t, 'INR')).toBe(true);
-    expect(displayPct(sum, t, 'INR')).toBe(100);
+    const t = 622_900.01 * 20000;
+    expect(isTargetMet(sum, t)).toBe(true);
+    expect(displayPct(sum, t)).toBe(100);
   });
-  it('₹10 crore − ₹40 → not met, 99%, "₹40 to go"', () => {
-    expect(isTargetMet(1e8 - 40, 1e8, 'INR')).toBe(false);
-    expect(displayPct(1e8 - 40, 1e8, 'INR')).toBe(99);
-    expect(targetStatus(1e8, 1e8 - 40, 'INR')).toMatchObject({ kind: 'short', label: '₹40 to go' });
-  });
-  it('₹1 short of ₹1 crore → not met, 99%, "₹1 to go"; one paisa short → still short ("₹1 to go")', () => {
-    expect(isTargetMet(1e7 - 1, 1e7, 'INR')).toBe(false);
-    expect(displayPct(1e7 - 1, 1e7, 'INR')).toBe(99);
+  it('short while the shown pair rounds to equal figures → still a non-zero "to go" (one display step)', () => {
+    expect(formatTargetPair(9.9995, 10, 'L', { withUnit: false })).toEqual({ achieved: '10', target: '10' });
+    expect(targetStatus(10, 9.9995, 'L')).toMatchObject({ kind: 'short', label: '0.1 L to go' });
+    expect(targetStatus(100, 99.995, 'INR')).toMatchObject({ kind: 'short', label: '₹1 to go' });
     expect(targetStatus(1e7, 1e7 - 1, 'INR')).toMatchObject({ kind: 'short', label: '₹1 to go' });
-    expect(targetStatus(1e7, 1e7 - 0.01, 'INR')).toMatchObject({ kind: 'short', label: '₹1 to go' });
   });
-  it('1,999,999 / 2,000,000 → 99; 0.001 L short is short; < half a thousandth is noise', () => {
-    expect(displayPct(1_999_999, 2_000_000)).toBe(99);
-    expect(isTargetMet(99.999, 100, 'L')).toBe(false);
-    expect(targetStatus(100, 99.999, 'L')).toMatchObject({ kind: 'short', label: '0.1 L to go' });
-    expect(isTargetMet(99.9996, 100, 'L')).toBe(true);
+  it('a tiny target (0.0004) is a REAL target: never "—", status not none, rounds UP to one step', () => {
+    expect(targetStatus(0.0004, 0, 'L').kind).toBe('short');
+    expect(fmtTarget(0.0004, 'L')).toBe('0.1');
+    expect(fmtTarget(0.0004, 'cases')).not.toBe('—');
+    expect(displayPct(0.0002, 0.0004)).toBe(50);
+    expect(isTargetMet(0.0004, 0.0004)).toBe(true);
   });
-  it('whole ratios exact (2000/1000 → 200, 1.15/1 → 115); crore display rounding never drifts', () => {
-    expect(displayPct(2000, 1000, 'INR')).toBe(200);
-    expect(displayPct(1.15, 1)).toBe(115);
+  it('display rounding is unchanged: crore figures exact, volumes 1 dp', () => {
     expect(fmtTarget(12_458_000_000.0001, 'INR')).toBe('₹12,45,80,00,000');
     expect(fmtAchieved(12.57, 'L')).toBe('12.5');
     expect(fmtTarget(150.25, 'L')).toBe('150.3');

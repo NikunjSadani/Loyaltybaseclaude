@@ -22,7 +22,8 @@ interface Partner {
   district: string;
   state: string;
   primaryKpiLabel: string;
-  primaryKpiValue: number;
+  /** null = the snapshot carried no score for this partner — shown "—", ranked last (never coerced to 0). */
+  primaryKpiValue: number | null;
   change: number;
   isMe?: boolean;
 }
@@ -47,7 +48,7 @@ interface ApiLeaderboardEntry {
   rank: number;
   partnerId: string;
   partnerName: string;
-  score: number;
+  score: number | string | null;
   rankChange: number | null;
 }
 
@@ -61,7 +62,8 @@ function mapApiLeaderboard(
     district:        '',
     state:           '',
     primaryKpiLabel: 'Score',
-    primaryKpiValue: Number(e.score), // a Decimal may arrive as a string from an older API
+    // A Decimal may arrive as a string from an older API; null / non-numeric stays null (round-11 F-D — never Number(null) = 0).
+    primaryKpiValue: e.score === null || e.score === undefined || e.score === '' || !Number.isFinite(Number(e.score)) ? null : Number(e.score),
     change:          e.rankChange ?? 0,
     isMe:            currentPartnerId !== null && e.partnerId === currentPartnerId,
   }));
@@ -75,7 +77,7 @@ export default function LeaderboardPage() {
   const [partners, setPartners] = useState<Partner[]>([]);
   // The score's unit from the API (round-9 #8): 'INR' → ₹ whole, '%' → 1 decimal, null → a whole count.
   const [scoreUnit, setScoreUnit] = useState<string | null>(null);
-  const fmtScore = (v: number) => fmtLeaderboardScore(v, scoreUnit);
+  const fmtScore = (v: number | null) => fmtLeaderboardScore(v, scoreUnit);
   const fmtGap = (v: number) => fmtLeaderboardGap(v, scoreUnit);
   const [loading, setLoading] = useState(true);
   // When API data is loaded, state/district are not available — disable those scope tabs
@@ -109,14 +111,16 @@ export default function LeaderboardPage() {
     // Re-rank after filter — sorted by ABSOLUTE primary KPI value (highest = rank 1)
     return list
       .slice()
-      .sort((a, b) => b.primaryKpiValue - a.primaryKpiValue)
+      // Highest first; a null score ranks LAST (never treated as 0).
+      .sort((a, b) => (b.primaryKpiValue ?? Number.NEGATIVE_INFINITY) - (a.primaryKpiValue ?? Number.NEGATIVE_INFINITY) || 0)
       .map((p, i) => ({ ...p, rank: i + 1 }));
   }, [scope, partners]);
 
   const myEntry = filtered.find((e) => e.isMe);
   const top3 = filtered.slice(0, 3);
   const nextRankEntry = myEntry && myEntry.rank > 1 ? filtered[myEntry.rank - 2] : null;
-  const kpiGapToNext  = nextRankEntry ? nextRankEntry.primaryKpiValue - myEntry!.primaryKpiValue : null;
+  const kpiGapToNext  = nextRankEntry && nextRankEntry.primaryKpiValue !== null && myEntry!.primaryKpiValue !== null
+    ? nextRankEntry.primaryKpiValue - myEntry!.primaryKpiValue : null;
 
   // Wait for the authenticated features before applying the gate, so an enabled
   // tenant never flashes the "not available" state while /partner/me is in flight.

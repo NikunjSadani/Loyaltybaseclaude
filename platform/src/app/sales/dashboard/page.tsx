@@ -126,7 +126,7 @@ function TargetSummaryCard({ targets, role }: { targets: SalesTargets; role: Sal
   // first FLAGGED primary that has a target, else the first KPI with one — same pick as the partner side.
   const primaryKpi    = kpis.find((k) => k.isPrimary && k.target > 0) ?? withTarget[0] ?? null;
   // Display-only (lib/target-display, owner 2026-11-27): floored %, ceil "to go" from exact values.
-  const primaryPct    = primaryKpi && primaryKpi.target > 0 ? displayPct(primaryKpi.achieved, primaryKpi.target, kpiUnitLabel(primaryKpi)) : 0;
+  const primaryPct    = primaryKpi && primaryKpi.target > 0 ? displayPct(primaryKpi.achieved, primaryKpi.target) : 0;
   const primaryStatus = primaryKpi ? targetStatus(primaryKpi.target, primaryKpi.achieved, kpiUnitLabel(primaryKpi)) : null;
   const primaryLeft   = primaryStatus?.kind === 'short' ? primaryStatus.toGo : 0;
   const noSalesYet    = primaryStatus?.kind === 'noData';
@@ -173,7 +173,7 @@ function TargetSummaryCard({ targets, role }: { targets: SalesTargets; role: Sal
           ) : (
             <>
               {kpis.map((k) => {
-                const p   = k.target > 0 ? displayPct(k.achieved, k.target, kpiUnitLabel(k)) : 0;
+                const p   = k.target > 0 ? displayPct(k.achieved, k.target) : 0;
                 const bar = pctBarColor(p);
                 // Whole numbers (owner 2026-11-27): achievement rounded DOWN, target UP, ₹ for INR KPIs;
                 // OUTLET_COUNT KPIs count outlets (never ₹).

@@ -162,7 +162,7 @@ function AchCell({ achieved, target, unit }: { achieved: number | null; target: 
       </td>
     );
   }
-  const p      = displayPct(achieved ?? 0, target, unit);
+  const p      = displayPct(achieved ?? 0, target);
   const cls    = pctBg(p);
   // No sales data → neutral cell, no % pill (the status line says "No sales yet") — round-3 #2.
   const noData = achieved === null || achieved === undefined;
@@ -472,7 +472,7 @@ export default function SalesOutletsPage() {
               // OUTLET_COUNT: "0 outlets met" only when data was imported — none at all → null (round-6 #6).
               if (k.achieved !== null && k.achieved !== undefined) totals[p.code].hasT = true;
               // Same snapped met rule as the API (round-4 #4) — a float-summed exactly-met value counts as met.
-              if (isTargetMet(k.achieved ?? 0, t, p.unit)) totals[p.code].achieved += 1;
+              if (isTargetMet(k.achieved ?? 0, t)) totals[p.code].achieved += 1;
             }
           } else {
             const tt = totals[p.code];
@@ -781,7 +781,7 @@ export default function SalesOutletsPage() {
                             ? (tt.hasT ? tt.achieved : null)
                             : tt.anyTargeted ? (tt.hasT ? tt.achieved : null) : (tt.hasT || tt.hasU ? tt.achieved + tt.untargeted : null);
                           const untargeted = !isCount && tt.anyTargeted && tt.hasU ? tt.untargeted : 0;
-                          const pp  = displayPct(achieved, target, isCount ? 'outlets' : p.unit);
+                          const pp  = displayPct(achieved, target);
                           return (
                             <td key={p.code} className="px-3 py-2.5">
                               <p className="text-[10px] font-bold text-gray-700">
@@ -844,7 +844,7 @@ export default function SalesOutletsPage() {
                 const kpiParams = params.filter((p) => p.code !== svParam?.code);
 
                 const svK    = svParam ? kpis[svParam.code] : undefined;
-                const svPct  = svParam && svK?.target ? displayPct(svK.achieved ?? 0, svK.target, svParam.unit) : 0;
+                const svPct  = svParam && svK?.target ? displayPct(svK.achieved ?? 0, svK.target) : 0;
                 // Colored pace strip whenever this outlet has a primary target (any KYC status); gray otherwise.
                 // No target OR no sales data → neutral grey strip (never a red "behind" strip for "No sales yet").
                 const stripClass = svK?.target && svK.achieved !== null && svK.achieved !== undefined ? paceStrip(svPct, period) : 'bg-gray-100';
@@ -919,7 +919,7 @@ export default function SalesOutletsPage() {
                           <div className="border-t border-gray-200 px-4 pt-2.5 pb-3 grid grid-cols-2 gap-x-3 gap-y-3">
                             {kpiParams.map((p) => {
                               const k = kpis[p.code];
-                              const pp = k?.target ? displayPct(k.achieved ?? 0, k.target, p.unit) : 0;
+                              const pp = k?.target ? displayPct(k.achieved ?? 0, k.target) : 0;
                               return (
                                 <div key={p.code} className="border-l-[3px] border-gray-200 pl-2">
                                   <p className="text-[11px] font-semibold text-gray-600 truncate leading-tight">{p.name}</p>
