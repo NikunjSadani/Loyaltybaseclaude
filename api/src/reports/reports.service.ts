@@ -12,7 +12,13 @@ import {
   visibilityStatusRow,
   visibilityStatusWhere,
 } from '../exports/kinds/batch1/visibility-status';
-import { KYC_STATUS_OUTLET_SELECT, kycStatusFlags, kycStatusRows } from '../exports/kinds/batch1/kyc-status';
+import {
+  kycStatusFlags,
+  kycStatusOutletPage,
+  kycStatusRows,
+  type KycStatusRow,
+} from '../exports/kinds/batch1/kyc-status';
+import { BATCH1_PAGE_SIZE } from '../exports/kinds/batch1/common';
 import { UsageReportQueryDto } from './dto/usage-report.dto';
 import { buildUsageReport, pageOfUsageReport, resolveUsageParams } from './usage/usage-report';
 import { LocationComplianceQueryDto } from './dto/location-compliance.dto';
@@ -491,22 +497,31 @@ export class ReportsService {
    * (deactivatedAt set), Parked / Not Interested (kycIntent) — so every outlet's real
    * state is reflected and none is silently dropped.
    *
-   * ONE tenant-scoped `outlet.findMany` with the owner partner's latest submission
-   * included (mirrors the dashboard's `kycSubmissions orderBy createdAt desc take 1`) —
-   * NO N+1, one query for the whole tenant (~2,989 outlets for Deoleo, like outletMaster).
+   * Keyset pages of ≤ 2,000 tenant-scoped outlets (`kycStatusOutletPage`, the export kind's
+   * reader) with the owner partner's latest submission included (mirrors the dashboard's
+   * `kycSubmissions orderBy createdAt desc take 1`); per page a fixed number of batched
+   * lookups — NO N+1 and no tenant-wide IN lists (dual audit A9).
    */
   async kycStatus(user: JwtPayload, _q: ReportRangeQueryDto): Promise<ReportResult> {
     // JSON format only — `format=xlsx` is the `kyc-status` export kind (exports/kinds/batch1/kyc-status.ts), routed
     // by the controller; both use kycStatusRows. No date filter: a full outlet snapshot (dateFrom/dateTo ignored).
-    const outlets = await this.prisma.outlet.findMany({
-      where: { clientId: user.clientId, deletedAt: null },
-      select: KYC_STATUS_OUTLET_SELECT,
-      orderBy: [{ outletCode: 'asc' }, { id: 'asc' }],
-    });
-    // "Routing" key only for a gifsyRejectFastTrack tenant (Bajaj); the two Government Registration Document keys only
-    // for a kycGovRegistrationDoc tenant (one registration-document query); every other tenant's rows are unchanged.
+    // "Routing" key only for a gifsyRejectFastTrack tenant (Bajaj); the three Government Registration Document keys
+    // (approved Type + Registration No. + Pending re-KYC) only for a kycGovRegistrationDoc tenant; every other tenant's
+    // rows are unchanged.
     const { routing, govReg } = await kycStatusFlags(this.prisma, user.clientId);
-    const data = await kycStatusRows(this.prisma, user.clientId, outlets, 0, { routing, govReg });
+    // Dual audit A9: paged exactly like the `kyc-status` export kind (keyset pages of ≤ 2,000 outlets), so every
+    // per-page lookup (rejecters, routing markers, approved registration ids + documents) stays bounded — no
+    // tenant-wide IN lists. Rows are identical to the single-read version (S.No continues across pages).
+    const data: KycStatusRow[] = [];
+    let after: { outletCode: string; id: string } | null = null;
+    for (;;) {
+      const outlets = await kycStatusOutletPage(this.prisma, user.clientId, after, BATCH1_PAGE_SIZE);
+      if (outlets.length === 0) break;
+      const last = outlets[outlets.length - 1];
+      after = { outletCode: last.outletCode, id: last.id };
+      data.push(...(await kycStatusRows(this.prisma, user.clientId, outlets, data.length, { routing, govReg })));
+      if (outlets.length < BATCH1_PAGE_SIZE) break;
+    }
     return this.toJson({ data, recordCount: data.length });
   }
 }

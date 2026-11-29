@@ -5,13 +5,17 @@
  * Why: the latest submission may be a PENDING re-KYC (e.g. GST → FSSAI) whose document is not live yet, while the
  * "GST" / "PAN" columns show the live partner values. The registration columns therefore read the outlet partner's
  * latest LIVE-APPROVED submission (APPROVED, or an approved KYC Gifsy re-opened — RE_KYC_REQUIRED), and an in-progress
- * re-KYC is described in ONE trailing "Pending re-KYC" column instead (e.g. "FSSAI License (awaiting Gifsy)").
+ * re-KYC is described in ONE trailing "Pending re-KYC" column instead (e.g. "FSSAI License (Awaiting Gifsy Approval)").
  *
- * Scale: ONE query per export page (≤ 2,000 outlets) for the approved submissions + their registration documents.
+ * Scale (dual audit A9): per page of ≤ 2,000 partners, ONE `DISTINCT ON` query returns only the latest approved
+ * submission id per partner (never every historical submission), then ONE documents query. Both "latest" and
+ * "approved" are tenant-scoped through the PARTNER (A8) so a Gifsy / migration-created approved submission is never
+ * mistaken for a pending one.
  */
-import type { KycDocumentType, Prisma } from '@prisma/client';
+import { Prisma, type KycDocumentType } from '@prisma/client';
 import { GOV_REG_DOC_TYPES, govRegistrationFromDocs } from '../../../common/gov-registration';
 import { LIVE_APPROVED_KYC_STATUSES } from '../../../common/group-gstin';
+import { rungDisplayLabel } from '../../../common/hierarchy-labels';
 
 /** The trailing column (and kyc-status JSON key) — flag-ON tenants only. */
 export const GOV_REG_PENDING_HEADER = 'Pending re-KYC';
@@ -31,43 +35,64 @@ export interface ApprovedRegistration {
   docs: ApprovedRegDoc[];
 }
 
-type SubmissionReader = { kycSubmission: Pick<Prisma.TransactionClient['kycSubmission'], 'findMany'> };
+type RawReader = { $queryRaw: Prisma.TransactionClient['$queryRaw'] };
+type DocReader = { kycDocument: Pick<Prisma.TransactionClient['kycDocument'], 'findMany'> };
 
 /**
- * partnerId → its latest LIVE-APPROVED submission (createdAt desc, id desc) + that submission's registration documents,
- * in ONE query. Partners with no approved submission are absent from the map.
+ * partnerId → its latest submission id (createdAt desc, id desc), tenant-scoped through the PARTNER; `approvedOnly`
+ * keeps only live-approved ones. ONE `DISTINCT ON` query (one row per partner). Partners without one are absent.
  */
+export async function latestSubmissionIdsByPartner(
+  prisma: RawReader,
+  clientId: string,
+  partnerIds: string[],
+  opts: { approvedOnly?: boolean } = {},
+): Promise<Map<string, string>> {
+  const ids = [...new Set((partnerIds ?? []).filter((p): p is string => typeof p === 'string' && p.length > 0))];
+  const out = new Map<string, string>();
+  if (ids.length === 0) return out;
+  const statusFilter = opts.approvedOnly
+    ? Prisma.sql`AND s."status"::text IN (${Prisma.join([...LIVE_APPROVED_KYC_STATUSES])})`
+    : Prisma.empty;
+  const rows = await prisma.$queryRaw<Array<{ id: string; partnerId: string }>>(Prisma.sql`
+    SELECT DISTINCT ON (s."partnerId") s."id", s."partnerId"
+      FROM "kyc_submissions" s
+      JOIN "channel_partners" p ON p."id" = s."partnerId"
+     WHERE p."clientId" = ${clientId}
+       ${statusFilter}
+       AND s."partnerId" IN (${Prisma.join(ids)})
+     ORDER BY s."partnerId", s."createdAt" DESC, s."id" DESC`);
+  for (const r of rows ?? []) if (r.partnerId && !out.has(r.partnerId)) out.set(r.partnerId, r.id);
+  return out;
+}
+
+/** submissionId → its registration documents (newest first, WITH the document id for links), ONE query. */
+export async function loadRegDocsById(prisma: DocReader, submissionIds: string[]): Promise<Map<string, ApprovedRegDoc[]>> {
+  const ids = [...new Set((submissionIds ?? []).filter((x): x is string => typeof x === 'string' && x.length > 0))];
+  const out = new Map<string, ApprovedRegDoc[]>();
+  for (const id of ids) out.set(id, []);
+  if (ids.length === 0) return out;
+  const rows = await prisma.kycDocument.findMany({
+    where: { kycSubmissionId: { in: ids }, documentType: { in: GOV_REG_PRISMA_TYPES } },
+    select: { id: true, kycSubmissionId: true, documentType: true, metadata: true, createdAt: true },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+  });
+  for (const r of rows ?? []) {
+    out.get(r.kycSubmissionId)?.push({ id: r.id, documentType: r.documentType, metadata: r.metadata, createdAt: r.createdAt });
+  }
+  return out;
+}
+
+/** partnerId → latest live-approved submission + its registration documents: TWO batched queries for the page. */
 export async function loadApprovedGovRegistration(
-  prisma: SubmissionReader,
+  prisma: RawReader & DocReader,
   clientId: string,
   partnerIds: string[],
 ): Promise<Map<string, ApprovedRegistration>> {
-  const ids = [...new Set((partnerIds ?? []).filter((p): p is string => typeof p === 'string' && p.length > 0))];
+  const approvedIds = await latestSubmissionIdsByPartner(prisma, clientId, partnerIds, { approvedOnly: true });
+  const docs = await loadRegDocsById(prisma, [...approvedIds.values()]);
   const out = new Map<string, ApprovedRegistration>();
-  if (ids.length === 0) return out;
-  const rows = await prisma.kycSubmission.findMany({
-    where: {
-      partnerId: { in: ids },
-      status: { in: [...LIVE_APPROVED_KYC_STATUSES] },
-      partner: { clientId },
-    },
-    distinct: ['partnerId'],
-    orderBy: [{ partnerId: 'asc' }, { createdAt: 'desc' }, { id: 'desc' }],
-    select: {
-      id: true,
-      partnerId: true,
-      documents: {
-        where: { documentType: { in: GOV_REG_PRISMA_TYPES } },
-        select: { id: true, documentType: true, metadata: true, createdAt: true },
-        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      },
-    },
-  });
-  // `distinct` already keeps the newest per partner; first-wins here keeps that true for any reader.
-  for (const r of rows ?? []) {
-    if (!r.partnerId || out.has(r.partnerId)) continue;
-    out.set(r.partnerId, { submissionId: r.id, docs: (r.documents ?? []) as ApprovedRegDoc[] });
-  }
+  for (const [partnerId, submissionId] of approvedIds) out.set(partnerId, { submissionId, docs: docs.get(submissionId) ?? [] });
   return out;
 }
 
@@ -88,32 +113,46 @@ export function approvedGovRegCells(
   return { doc: docs[0], label: s.label ?? '', number: s.number ?? '' };
 }
 
-/** Who a pending submission is waiting for — the same stages as the Outlet Master "Profile Status" labels. */
-const PENDING_STAGE: Readonly<Record<string, string>> = {
-  SUBMITTED: 'awaiting SO',
-  UNDER_REVIEW: 'awaiting SO',
-  PENDING_PENNY_DROP: 'awaiting SO',
-  PENDING_AGREEMENT: 'awaiting SO',
-  PENDING_SO_APPROVAL: 'awaiting SO',
-  PENDING_ASM_APPROVAL: 'awaiting ASM',
-  PENDING_RSM_APPROVAL: 'awaiting RSM',
-  PENDING_GIFSY: 'awaiting Gifsy',
-  RE_UPLOAD_REQUIRED: 'resubmission required',
-  RESUBMISSION_REQUIRED: 'resubmission required',
-};
+/**
+ * The stage a pending submission is in — the Outlet Master "Profile Status" wording ("Awaiting … Approval",
+ * "Resubmission Required"), with the tenant's hierarchy display label for the sales rung (Bajaj RSM → "SM") — A7.
+ */
+function pendingStage(status: string, clientId: string): string | null {
+  const awaiting = (rung: string) => `Awaiting ${rungDisplayLabel(clientId, rung)} Approval`;
+  switch (status) {
+    case 'SUBMITTED':
+    case 'UNDER_REVIEW':
+    case 'PENDING_PENNY_DROP':
+    case 'PENDING_AGREEMENT':
+    case 'PENDING_SO_APPROVAL':
+      return awaiting('SO');
+    case 'PENDING_ASM_APPROVAL':
+      return awaiting('ASM');
+    case 'PENDING_RSM_APPROVAL':
+      return awaiting('RSM');
+    case 'PENDING_GIFSY':
+      return 'Awaiting Gifsy Approval';
+    case 'RE_UPLOAD_REQUIRED':
+    case 'RESUBMISSION_REQUIRED':
+      return 'Resubmission Required';
+    default:
+      return null;
+  }
+}
 
 /**
  * "Pending re-KYC" cell: blank unless the outlet HAS an approved KYC and its LATEST submission is a different one that
- * is still in progress; then "<registration document of that submission> (<stage>)", e.g. "FSSAI License (awaiting
- * Gifsy)". A pending submission without a registration document reads "Re-KYC (<stage>)".
+ * is still in progress; then "<registration document of that submission> (<stage>)", e.g. "FSSAI License (Awaiting
+ * Gifsy Approval)". A pending submission without a registration document reads "Re-KYC (<stage>)".
  */
 export function govRegPendingNote(
   latest: { id: string; status: string } | undefined,
   approved: ApprovedRegistration | undefined,
   latestRegDocs: { documentType: string; metadata?: unknown; createdAt?: Date | string }[] | undefined,
+  clientId: string,
 ): string {
   if (!latest || !approved || latest.id === approved.submissionId) return '';
-  const stage = PENDING_STAGE[latest.status];
+  const stage = pendingStage(latest.status, clientId);
   if (!stage) return '';
   const label = govRegistrationFromDocs(latestRegDocs ?? [], null).label ?? 'Re-KYC';
   return `${label} (${stage})`;

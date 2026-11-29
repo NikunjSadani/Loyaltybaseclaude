@@ -147,17 +147,6 @@ function fakePrisma(db: FakeData) {
           docTypes: a.select.documents?.where?.documentType?.in,
           histTypes: a.select.statusHistory?.where?.toStatus?.in,
         };
-        if (w.status) {
-          // Government Registration Document: latest APPROVED submission per partner (distinct partnerId), tenant via partner.
-          const pids = new Set(w.partnerId!.in);
-          const seen = new Set<string>();
-          return db.submissions
-            .filter((s) => s.partnerId && pids.has(s.partnerId) && w.status!.in.includes(s.status))
-            .filter((s) => db.outlets.some((o) => o.partnerId === s.partnerId && o.clientId === w.partner!.clientId))
-            .sort((x, y) => cmp(x.partnerId!, y.partnerId!) || y.createdAt.getTime() - x.createdAt.getTime() || cmp(y.id, x.id))
-            .filter((s) => (seen.has(s.partnerId!) ? false : (seen.add(s.partnerId!), true)))
-            .map((s) => ({ id: s.id, partnerId: s.partnerId, documents: subOut(s, opts).documents }));
-        }
         if (w.id) {
           const ids = new Set(w.id.in);
           return db.submissions.filter((s) => ids.has(s.id)).map((s) => subOut(s, opts));
@@ -190,18 +179,34 @@ function fakePrisma(db: FakeData) {
           .map((s) => ({ userId: s.userId, employeeCode: s.employeeCode, user: { name: s.name, phone: s.phone } }));
       },
     },
+    kycDocument: {
+      findMany: async (a: { where: { kycSubmissionId: { in: string[] }; documentType: { in: string[] } } }) => {
+        log('kycDocument.findMany', a);
+        return db.submissions
+          .filter((s) => a.where.kycSubmissionId.in.includes(s.id))
+          .flatMap((s) => s.documents.filter((d) => a.where.documentType.in.includes(d.documentType)).map((d) => ({ ...d, kycSubmissionId: s.id, metadata: d.metadata ?? null })))
+          .sort((x, y) => y.createdAt.getTime() - x.createdAt.getTime() || cmp(y.id, x.id));
+      },
+    },
     $queryRaw: async (sql: Prisma.Sql) => {
       log('$queryRaw', sql);
       expect(sql.sql).toContain('DISTINCT ON');
-      const [clientId, ...partnerIds] = sql.values as string[];
-      const pids = new Set(partnerIds);
+      // Partner-scoped variants (flag ON — A8/A9): tenant via the partner's outlets; the approved one also filters status.
+      const partnerScoped = sql.sql.includes('channel_partners');
+      const vals = sql.values as string[];
+      const statuses: string[] | null = sql.sql.includes('"status"') ? vals.filter((v) => v === 'APPROVED' || v === 'RE_KYC_REQUIRED') : null;
+      const [clientId, ...rest] = vals;
+      const pids = new Set(statuses ? rest.filter((v) => !statuses.includes(v)) : rest);
+      const ownedBy = (pid: string) => db.outlets.some((o) => o.partnerId === pid && o.clientId === clientId);
       const latest = new Map<string, SubRec>();
       for (const s of db.submissions) {
-        if (!s.partnerId || !pids.has(s.partnerId) || userById.get(s.userId)?.clientId !== clientId) continue;
+        if (!s.partnerId || !pids.has(s.partnerId)) continue;
+        if (partnerScoped ? !ownedBy(s.partnerId) : userById.get(s.userId)?.clientId !== clientId) continue;
+        if (statuses && !statuses.includes(s.status)) continue;
         const cur = latest.get(s.partnerId);
         if (!cur || s.createdAt > cur.createdAt || (+s.createdAt === +cur.createdAt && s.id > cur.id)) latest.set(s.partnerId, s);
       }
-      return [...latest.values()].map((s) => ({ id: s.id }));
+      return [...latest.values()].map((s) => ({ id: s.id, partnerId: s.partnerId }));
     },
   };
 }
@@ -817,7 +822,7 @@ describe('outlet-master — Government Registration Document (kycGovRegistration
     expect(cell('A007', 'Government Registration Document Type')).toBe('GST Certificate');
     expect(cell('A007', 'Registration No.')).toBe('27PQRST6789K1Z2');
     expect(cell('A007', 'GST')).toBe('27PQRST6789K1Z2'); // consistent with the live GSTIN column
-    expect(cell('A007', 'Pending re-KYC')).toBe('FSSAI License (awaiting Gifsy)');
+    expect(cell('A007', 'Pending re-KYC')).toBe('FSSAI License (Awaiting Gifsy Approval)');
     // Nothing pending → blank note; legacy (nothing) → all blank.
     expect(cell('A001', 'Pending re-KYC')).toBe('');
     expect(cell('A006', 'Pending re-KYC')).toBe('');
@@ -827,10 +832,30 @@ describe('outlet-master — Government Registration Document (kycGovRegistration
       cell('A008', 'Government Registration Document'), cell('A008', 'Government Registration Document Type'),
       cell('A008', 'Registration No.'), cell('A008', 'Pending re-KYC'),
     ]).toEqual(['', '', '', '']);
-    // Batched: ONE approved-submission query per page, tenant-scoped through the partner.
-    const approvedCalls = (prisma.calls['kycSubmission.findMany'] as Array<{ where: Record<string, unknown> }>).filter((c) => 'status' in c.where);
-    expect(approvedCalls).toHaveLength(1);
-    expect(approvedCalls[0].where).toMatchObject({ status: { in: ['APPROVED', 'RE_KYC_REQUIRED'] }, partner: { clientId: 'bajaj' } });
+    // Batched: ONE latest-approved id query (DISTINCT ON, tenant via the partner) + ONE documents query per page.
+    const raw = prisma.calls['$queryRaw'] as Prisma.Sql[];
+    const approvedRaw = raw.filter((q) => q.sql.includes('"status"'));
+    expect(approvedRaw).toHaveLength(1);
+    expect(approvedRaw[0].sql).toContain('channel_partners');
+    expect(approvedRaw[0].values[0]).toBe('bajaj');
+    expect(prisma.calls['kycDocument.findMany']).toHaveLength(1);
+  });
+
+  it('A8: flag ON — "latest" is scoped by the PARTNER like "approved": a Gifsy-created approved submission is not "pending"', async () => {
+    const db = govDb(true);
+    db.users.push({ id: 'u_gifsy', clientId: 'gifsy', name: 'Gifsy Ops', phone: '0' });
+    db.outlets.push(outletRec('bajaj', 'o9', 'A009', { partnerId: 'p9', partner: { ownerName: 'O', phone: null, gstNumber: null, panNumber: 'ABCDE1234F' } }));
+    db.submissions.push(sub('s9a', 'p9', [d('dF9a', 'GOVREG_FSSAI_LICENSE', '2026-03-01T00:00:00Z', { govRegistrationNumber: '22222222222222' })], '2026-03-01T00:00:00Z', 'PENDING_GIFSY'));
+    // A newer APPROVED submission created by a Gifsy / migration user (not a tenant user).
+    db.submissions.push({ ...sub('s9b', 'p9', [d('dF9b', 'GOVREG_FSSAI_LICENSE', '2026-05-01T00:00:00Z', { govRegistrationNumber: '33333333333333' })], '2026-05-01T00:00:00Z'), userId: 'u_gifsy' });
+    const { buffer, prisma } = await both(db, 'bajaj');
+    const rows = readBack(buffer).rows['Outlet Master'];
+    const h = rows[0] as string[];
+    const r = rows.find((x) => x[h.indexOf('Outlet Code')] === 'A009')!;
+    expect(r[h.indexOf('Pending re-KYC')] ?? '').toBe('');
+    expect(r[h.indexOf('Registration No.')]).toBe('33333333333333');
+    const latestRaw = (prisma.calls['$queryRaw'] as Prisma.Sql[]).filter((q) => !q.sql.includes('"status"'));
+    expect(latestRaw.every((q) => q.sql.includes('channel_partners'))).toBe(true);
   });
 
   it('flag OFF: byte-identical to the old builder (GOVREG_* docs never read, original 3-type query)', async () => {

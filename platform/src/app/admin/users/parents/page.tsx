@@ -22,10 +22,14 @@
  *   POST /api/admin/parents/:id/deactivate          → { id, deactivated }   (400 if it has children)
  *   POST /api/admin/outlets/:outletCode/ungroup     → { outletCode, ungrouped } (400 if a detail is shared)
  *   POST /api/kyc/parents/:id/gst-registration-type (GIFSY_ADMIN + kyc:gifsy_approve, `kycGovRegistrationDoc` tenants)
- *        { gstRegistrationType: 'REGULAR' | 'COMPOSITE' } → { parentId, gstRegistrationType, previous, message,
- *        appliesFrom?, updatedChildren[] } — `updatedChildren` = the no-own-GSTIN children moved to the parent's type
- *        in the same save (owner decision 2026-11-29); `unregisteredChildren` = the no-GSTIN Unregistered children
- *        NOT changed (invoiced without GST). Both listed, as separate groups, in an alert box after Save.
+ *        { gstRegistrationType: 'REGULAR' | 'COMPOSITE' } → { parentId, gstRegistrationType, previous, message, headline,
+ *        appliesFrom?, updatedChildren[], invalidGstinChildren[], panMismatchChildren[], unregisteredChildren[],
+ *        noTypeChildren[] } — `updatedChildren` = the children moved to the parent's type in the same save (owner
+ *        decision 2026-11-29); the other four = children NOT changed (malformed own GSTIN, PAN ≠ group PAN,
+ *        Unregistered, no type). The green status line shows `headline` only (no lists — `message` carries them for
+ *        API callers); every list is shown once, grouped with counts, in the amber box.
+ *   GET  /api/admin/parents also carries `gstAttention` per GSTIN parent (flag ON): the persistent
+ *        "N outlets need attention" line under the control (same selection helper as the save).
  *        — Government Registration Document (owner decision 2026-11-28): children of a GST-registered group are
  *        invoiced on the group GSTIN, which needs the parent's type. Refusals are shown verbatim.
  *
@@ -75,6 +79,12 @@ interface ParentRow {
   parentTypeEditable?: boolean;
   // Why the parent's type can't be set here (shown whenever the control is hidden).
   parentTypeNotEditableReason?: string | null;
+  // Dual audit A13 (flag ON, parent with a valid GSTIN): the children a type save does NOT change but that are invoiced
+  // without / off the group GST — the persistent "N outlets need attention" line. Absent key = not sent.
+  gstAttention?: {
+    count: number;
+    invalidGstin?: unknown[]; panMismatch?: unknown[]; unregistered?: unknown[]; noType?: unknown[];
+  };
 }
 
 type ParentGstType = 'REGULAR' | 'COMPOSITE';
@@ -133,60 +143,162 @@ function appliesFromText(v: unknown): string | null {
   return `Applies from ${when}.`;
 }
 
-/** One child whose GST Registration Type followed the parent on Save (owner decision 2026-11-29 "Update children too"). */
-interface ChildTypeChange {
+/**
+ * One child of the group as the server lists it (POST gst-registration-type response + the list's `gstAttention`).
+ * `kycNote`: null = live approved; "KYC not approved yet"; or the actual status label (e.g. "Suspended") — A12.
+ */
+interface GroupChild {
   partnerId: string;
   outletCode: string;
   outletName?: string | null;
-  previous: 'REGULAR' | 'COMPOSITE' | 'UNREGISTERED';
-  gstRegistrationType: 'REGULAR' | 'COMPOSITE' | 'UNREGISTERED';
+  gstRegistrationType?: string | null;
+  previous?: string | null;
   kycApproved?: boolean;
   kycStatus?: string | null;
+  kycNote?: string | null;
+  gstinMasked?: string;
 }
 
-/** A no-GSTIN Unregistered child — not changed by the save; invoiced without GST (no silent pass-through). */
-interface UnregisteredChild {
-  partnerId: string;
-  outletCode: string;
-  outletName?: string | null;
-  gstRegistrationType: 'UNREGISTERED';
-  kycApproved?: boolean;
-  kycStatus?: string | null;
-}
-const UNREGISTERED_GROUP_HEADING = 'Not changed, invoiced without GST (no GSTIN of their own, Unregistered)';
+/** The NOT-changed groups (dual audit A2/A3/A6 + Unregistered) — same wording as the API (common/group-children.ts). */
+const ATTENTION_GROUPS = [
+  ['invalidGstin', 'Not changed — GSTIN on file looks invalid (invoiced on its own GSTIN)'],
+  ['panMismatch', "Not changed — PAN differs from the group GSTIN's PAN (already flagged at invoicing)"],
+  ['unregistered', 'Not changed, invoiced without GST (no GSTIN of their own, Unregistered)'],
+  ['noType', 'No GST type set — invoiced without GST until set'],
+] as const;
+type AttentionKey = (typeof ATTENTION_GROUPS)[number][0];
+type ChildLists = { changed: GroupChild[] } & Record<AttentionKey, GroupChild[]>;
 
-function ParentGstTypeControl({ parent, onSaved }: { parent: ParentRow; onSaved: (t: ParentGstType) => void }) {
+const asList = (v: unknown): GroupChild[] => (Array.isArray(v) ? (v as GroupChild[]) : []);
+const attentionTotal = (l: ChildLists) => ATTENTION_GROUPS.reduce((n, [k]) => n + l[k].length, 0);
+
+/** "(KYC not approved yet)" / "(Suspended)" — one wording (A12); older payloads without `kycNote` fall back. */
+function kycNoteText(c: GroupChild): string | null {
+  if (typeof c.kycNote === 'string' && c.kycNote) return c.kycNote;
+  if (c.kycNote === undefined && c.kycApproved === false) return 'KYC not approved yet';
+  return null;
+}
+
+function ChildItem({ c, testId, showTypes }: { c: GroupChild; testId: string; showTypes?: boolean }) {
+  const note = kycNoteText(c);
+  const label = (t?: string | null) => (t ? GROUP_TYPE_LABELS[t as keyof typeof GROUP_TYPE_LABELS] ?? t : '');
+  return (
+    <li data-testid={testId}>
+      <span className="font-mono">{c.outletCode}</span>
+      {c.outletName ? ` · ${c.outletName}` : ''}
+      {showTypes && <>: {label(c.previous)} → {label(c.gstRegistrationType)}</>}
+      {c.gstinMasked && <>{' '}<span className="font-mono">&apos;{c.gstinMasked}&apos;</span></>}
+      {note && <>{' '}<span className="text-amber-700">({note})</span></>}
+    </li>
+  );
+}
+
+/**
+ * The child lists, grouped with a heading + count each, in a height-capped scroll area (A11). Only the one-line
+ * `summary` is a live region (role="status"), so a screen reader announces the counts, not every outlet.
+ */
+function ChildGroups({ lists, testId, summaryTestId }: { lists: ChildLists; testId: string; summaryTestId: string }) {
+  const changed = lists.changed.length;
+  const attention = attentionTotal(lists);
+  const n = (k: number) => `${k} child outlet${k === 1 ? '' : 's'}`;
+  return (
+    <div data-testid={testId} className="basis-full rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-amber-900">
+      <p data-testid={summaryTestId} role="status" className="flex items-start gap-1 font-medium">
+        <AlertTriangle className="w-3.5 h-3.5 mt-px shrink-0" />
+        {[changed ? `${n(changed)} updated` : null, attention ? `${n(attention)} need attention` : null].filter(Boolean).join(' · ')}
+      </p>
+      <div className="mt-1 max-h-64 overflow-y-auto pr-1" data-testid={`${testId}-scroll`}>
+        {changed > 0 && (
+          <section data-testid="parent-gst-group-changed">
+            <h4 className="mt-1 font-semibold">Changed to follow the parent ({changed})</h4>
+            <ul className="mt-0.5 ml-5 list-disc space-y-0.5">
+              {lists.changed.map((c) => <ChildItem key={c.partnerId} c={c} testId="parent-gst-type-child" showTypes />)}
+            </ul>
+          </section>
+        )}
+        {ATTENTION_GROUPS.map(([k, heading]) => lists[k].length > 0 && (
+          <section key={k} data-testid={`parent-gst-group-${k}`}>
+            <h4 className="mt-2 font-semibold">{heading} ({lists[k].length})</h4>
+            <ul className="mt-0.5 ml-5 list-disc space-y-0.5">
+              {lists[k].map((c) => <ChildItem key={c.partnerId} c={c} testId={`parent-gst-${k}-child`} />)}
+            </ul>
+          </section>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** The persistent "N outlets need attention" line under the control (A13) — collapsed until opened. */
+function ParentGstAttention({ parent }: { parent: ParentRow }) {
+  const a = parent.gstAttention;
+  if (!a || !(a.count > 0)) return null;
+  const lists: ChildLists = {
+    changed: [],
+    invalidGstin: asList(a.invalidGstin), panMismatch: asList(a.panMismatch),
+    unregistered: asList(a.unregistered), noType: asList(a.noType),
+  };
+  return (
+    <details data-testid="parent-gst-attention" className="text-xs">
+      <summary className="cursor-pointer select-none font-medium text-amber-800">
+        {a.count} outlet{a.count === 1 ? '' : 's'} need{a.count === 1 ? 's' : ''} attention
+      </summary>
+      <div className="mt-1">
+        <ChildGroups lists={lists} testId="parent-gst-attention-groups" summaryTestId="parent-gst-attention-summary" />
+      </div>
+    </details>
+  );
+}
+
+/** The save response → the lists (missing keys → empty). */
+function listsFromSave(res: Record<string, unknown> | null | undefined): ChildLists {
+  return {
+    changed: asList(res?.updatedChildren),
+    invalidGstin: asList(res?.invalidGstinChildren),
+    panMismatch: asList(res?.panMismatchChildren),
+    unregistered: asList(res?.unregisteredChildren),
+    noType: asList(res?.noTypeChildren),
+  };
+}
+
+function ParentGstTypeControl({ parent, onSaved }: {
+  parent: ParentRow;
+  onSaved: (t: ParentGstType, attention: ParentRow['gstAttention']) => void;
+}) {
   const raw = hasGroupSignals(parent) ? parent.groupGstRegistrationType : parent.gstRegistrationType;
   const current = raw === 'REGULAR' || raw === 'COMPOSITE' ? raw : null;
   const [value, setValue] = useState<ParentGstType | ''>(current ?? '');
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState('');
-  // The server's confirmation after a save (+ when it applies from), shown until the next save attempt.
+  // The server's SHORT confirmation (A10: never the child lists) + when it applies from, until the next save attempt.
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
-  // The children the server moved to the parent's type in that save — listed loudly (no silent pass-through).
-  const [changedKids, setChangedKids] = useState<ChildTypeChange[]>([]);
-  // No-GSTIN Unregistered children — NOT changed by the save, invoiced without GST; listed as their own group.
-  const [unregKids, setUnregKids] = useState<UnregisteredChild[]>([]);
+  // Every child list of that save (changed + not-changed groups) — shown once, in the amber box only.
+  const [lists, setLists] = useState<ChildLists | null>(null);
   useEffect(() => { setValue(current ?? ''); }, [current]);
 
   const save = async () => {
     if (!value || saving) return;
-    setSaving(true); setErr(''); setSavedMsg(null); setChangedKids([]); setUnregKids([]);
+    setSaving(true); setErr(''); setSavedMsg(null); setLists(null);
     try {
-      const res = await apiJson<{
+      const res = await apiJson<Record<string, unknown> & {
         parentId: string; gstRegistrationType: ParentGstType; previous?: string | null;
-        message?: string | null; appliesFrom?: string | null; updatedChildren?: ChildTypeChange[] | null;
-        unregisteredChildren?: UnregisteredChild[] | null;
+        headline?: string | null; appliesFrom?: string | null;
       }>(
         `/api/kyc/parents/${encodeURIComponent(parent.id)}/gst-registration-type`,
         { method: 'POST', body: JSON.stringify({ gstRegistrationType: value }) },
       );
-      const msg = typeof res?.message === 'string' && res.message.trim() ? res.message.trim() : null;
+      // A10: the status line is the server's `headline` (no lists); `message` (with lists) is for API callers only.
+      const head = typeof res?.headline === 'string' && res.headline.trim()
+        ? res.headline.trim()
+        : `GST Registration Type set to ${PARENT_GST_TYPE_LABELS[res?.gstRegistrationType ?? value]}.`;
       const applies = appliesFromText(res?.appliesFrom);
-      setSavedMsg([msg, applies].filter(Boolean).join(' ') || null);
-      setChangedKids(Array.isArray(res?.updatedChildren) ? res.updatedChildren : []);
-      setUnregKids(Array.isArray(res?.unregisteredChildren) ? res.unregisteredChildren : []);
-      onSaved(res?.gstRegistrationType ?? value);
+      setSavedMsg([head, applies].filter(Boolean).join(' '));
+      const l = listsFromSave(res);
+      setLists(l.changed.length + attentionTotal(l) > 0 ? l : null);
+      onSaved(res?.gstRegistrationType ?? value, {
+        count: attentionTotal(l),
+        invalidGstin: l.invalidGstin, panMismatch: l.panMismatch, unregistered: l.unregistered, noType: l.noType,
+      });
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Could not save the GST Registration Type.');
     } finally {
@@ -229,50 +341,7 @@ function ParentGstTypeControl({ parent, onSaved }: { parent: ParentRow; onSaved:
           <CheckCircle2 className="w-3.5 h-3.5 mt-px shrink-0" />{savedMsg}
         </span>
       )}
-      {(changedKids.length > 0 || unregKids.length > 0) && (
-        <div
-          data-testid="parent-gst-type-children"
-          role="alert"
-          className="basis-full rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-amber-900"
-        >
-          {changedKids.length > 0 && (
-            <>
-              <p className="flex items-start gap-1 font-medium">
-                <AlertTriangle className="w-3.5 h-3.5 mt-px shrink-0" />
-                {changedKids.length} child outlet{changedKids.length === 1 ? '' : 's'} without {changedKids.length === 1 ? 'its' : 'their'} own GSTIN{' '}
-                {changedKids.length === 1 ? 'was' : 'were'} changed to follow the parent:
-              </p>
-              <ul className="mt-1 ml-5 list-disc space-y-0.5">
-                {changedKids.map((c) => (
-                  <li key={c.partnerId} data-testid="parent-gst-type-child">
-                    <span className="font-mono">{c.outletCode}</span>
-                    {c.outletName ? ` · ${c.outletName}` : ''}: {GROUP_TYPE_LABELS[c.previous] ?? c.previous} →{' '}
-                    {GROUP_TYPE_LABELS[c.gstRegistrationType] ?? c.gstRegistrationType}
-                    {c.kycApproved === false && <span className="ml-1 text-amber-700">(KYC not approved yet)</span>}
-                  </li>
-                ))}
-              </ul>
-            </>
-          )}
-          {unregKids.length > 0 && (
-            <div data-testid="parent-gst-type-unregistered" className={changedKids.length > 0 ? 'mt-2' : ''}>
-              <p className="flex items-start gap-1 font-medium">
-                <AlertTriangle className="w-3.5 h-3.5 mt-px shrink-0" />
-                {UNREGISTERED_GROUP_HEADING} — {unregKids.length} child outlet{unregKids.length === 1 ? '' : 's'}:
-              </p>
-              <ul className="mt-1 ml-5 list-disc space-y-0.5">
-                {unregKids.map((c) => (
-                  <li key={c.partnerId} data-testid="parent-gst-type-unregistered-child">
-                    <span className="font-mono">{c.outletCode}</span>
-                    {c.outletName ? ` · ${c.outletName}` : ''}
-                    {c.kycApproved === false && <span className="ml-1 text-amber-700">(KYC not approved yet)</span>}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-        </div>
-      )}
+      {lists && <ChildGroups lists={lists} testId="parent-gst-type-children" summaryTestId="parent-gst-type-children-summary" />}
       {err && (
         <span data-testid="parent-gst-type-error" role="alert" className="basis-full flex items-start gap-1 text-red-600">
           <XCircle className="w-3.5 h-3.5 mt-px shrink-0" />{err}
@@ -902,12 +971,14 @@ export default function AdminParentsPage() {
     if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'center' });
   }, [govRegOn, anchorId, loading, parents]);
 
-  const onParentGstTypeSaved = (p: ParentRow, t: ParentGstType) => {
+  const onParentGstTypeSaved = (p: ParentRow, t: ParentGstType, attention: ParentRow['gstAttention']) => {
     setParents((cur) => cur.map((x) => (x.id === p.id
       ? {
           ...x,
           gstRegistrationType: t,
           ...(hasGroupSignals(x) ? { groupGstRegistrationType: t, groupTypeSource: 'PARENT' as const } : {}),
+          // A13: the save's fresh not-changed lists replace the row's attention line (it was read before the save).
+          ...('gstAttention' in x && attention ? { gstAttention: attention } : {}),
         }
       : x)));
     showToast(`GST Registration Type set to ${PARENT_GST_TYPE_LABELS[t]} for ${p.businessName || p.partnerCode}.`);
@@ -1122,7 +1193,7 @@ export default function AdminParentsPage() {
                         </td>
                       </tr>
                       {govRegOn && parentHasGstin(p) &&
-                        (parentTypeMissing(p) || groupTypeSetByMember(p) || canSetParentGstType) && (
+                        (parentTypeMissing(p) || groupTypeSetByMember(p) || canSetParentGstType || (p.gstAttention?.count ?? 0) > 0) && (
                         <tr data-testid={`parent-gst-row-${p.id}`}>
                           <td colSpan={8} className={`px-4 pb-3 pt-0 ${parentTypeMissing(p) ? 'bg-amber-50/60' : 'bg-white'}`}>
                             <div className="flex flex-col gap-1.5 pl-9">
@@ -1142,13 +1213,14 @@ export default function AdminParentsPage() {
                                 </span>
                               )}
                               {canSetParentGstType && parentTypeEditableHere(p) && (
-                                <ParentGstTypeControl parent={p} onSaved={(t) => onParentGstTypeSaved(p, t)} />
+                                <ParentGstTypeControl parent={p} onSaved={(t, a) => onParentGstTypeSaved(p, t, a)} />
                               )}
                               {canSetParentGstType && !parentTypeEditableHere(p) && p.parentTypeNotEditableReason && (
                                 <span data-testid="parent-gst-type-not-editable" className="text-xs text-gray-500">
                                   {p.parentTypeNotEditableReason}
                                 </span>
                               )}
+                              <ParentGstAttention parent={p} />
                             </div>
                           </td>
                         </tr>

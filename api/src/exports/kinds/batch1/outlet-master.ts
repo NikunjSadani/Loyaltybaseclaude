@@ -1,10 +1,10 @@
 /**
- * Outlet Master (57 columns, +2 geo columns for an `outletMasterGeo` tenant, +2 Government Registration Document
- * columns with "GST Certificate" renamed and a trailing "Pending re-KYC" column for a `kycGovRegistrationDoc` tenant —
- * those registration columns read the latest APPROVED submission, see gov-reg-approved.ts) as a background export — kind
- * `outlet-master`, served by `GET /v1/admin/reports/outlet-master` (moved from ReportsService.outletMaster, which
- * crashed prod with a heap OOM on 2026-11-13). Output is cell-for-cell what the old builder produced (parity spec:
- * outlet-master.spec.ts).
+ * Outlet Master (57 columns; +2 geo columns for an `outletMasterGeo` tenant; for a `kycGovRegistrationDoc` tenant +3:
+ * "GST Certificate" renamed in place to "Government Registration Document", "Government Registration Document Type" +
+ * "Registration No." right after it, and a trailing "Pending re-KYC" — those registration columns show APPROVED values
+ * only, see gov-reg-approved.ts) as a background export — kind `outlet-master`, served by
+ * `GET /v1/admin/reports/outlet-master` (moved from ReportsService.outletMaster, which crashed prod with a heap OOM on
+ * 2026-11-13). Flag-OFF output is cell-for-cell what the old builder produced (parity spec: outlet-master.spec.ts).
  *
  * Reads, per page of ≤ 2,000 outlets (keyset on outletCode, id) — nothing tenant-wide is held:
  *  - the page's outlets (+ partner, parent code, outlet type);
@@ -12,7 +12,9 @@
  *  - the sales chain from a lazily filled id → SalesUser map (each sales user is read once per export, ~1,050 rows at
  *    most for a tenant), walked the same 8 nodes deep the old nested select reached;
  *  - the LATEST KYC submission of each of the page's partners (`DISTINCT ON`, one row per partner — was every
- *    submission ever), with only the three document types the columns show and only the PENDING_GIFSY / APPROVED
+ *    submission ever; tenant-scoped through the submitter, or through the PARTNER for a kycGovRegistrationDoc tenant,
+ *    the same scope as its latest-APPROVED lookup), with only the three document types the columns show (flag ON: + the
+ *    registration types) and only the PENDING_GIFSY / APPROVED
  *    status-history rows the approval columns read (was the full history incl. every `metadata` JSON);
  *  - the enrolling / approving sales users of those submissions (cached by userId across pages);
  * then writes the page's rows (signed document links minted per row) before reading the next page.
@@ -31,6 +33,7 @@ import {
   GOV_REG_PENDING_HEADER,
   approvedGovRegCells,
   govRegPendingNote,
+  latestSubmissionIdsByPartner,
   loadApprovedGovRegistration,
 } from './gov-reg-approved';
 import { istDateKey } from '../../../common/ist-date';
@@ -436,7 +439,12 @@ async function runOutletMaster(
 
     // Latest KYC submission per partner of this page.
     const partnerIds = [...new Set(outlets.map((o) => o.partnerId).filter((p): p is string => !!p))];
-    const subIds = await latestSubmissionIds(ctx, partnerIds);
+    // Dual audit A8: flag ON → "latest" is tenant-scoped through the PARTNER, exactly like "approved" below, so a
+    // Gifsy / migration-created submission counts for both (never a false "Pending re-KYC"). Flag OFF (Deoleo) →
+    // the original submitter-scoped query, unchanged (parity spec).
+    const subIds = govReg
+      ? [...(await latestSubmissionIdsByPartner(prisma, clientId, partnerIds)).values()]
+      : await latestSubmissionIds(ctx, partnerIds);
     const subs: SubmissionRow[] = !subIds.length
       ? []
       : govReg
@@ -540,6 +548,7 @@ async function runOutletMaster(
           sub,
           approved,
           sub?.documents.filter((d) => isGovRegType(d.documentType)),
+          clientId,
         );
       }
       row['Deactivated At'] = dateOnly(o.deactivatedAt);

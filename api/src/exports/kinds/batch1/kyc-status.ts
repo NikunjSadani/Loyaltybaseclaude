@@ -18,12 +18,14 @@ import {
   loadKycFastTrackMap,
 } from '../../../kyc/kyc-fast-track.helper';
 import { GOV_REG_EXPORT_HEADERS, isGovRegistrationEnabled } from '../../../common/gov-registration';
-import { loadGovRegistrationDocs } from '../../../kyc/gov-registration-scope';
 import {
   GOV_REG_PENDING_HEADER,
   approvedGovRegCells,
   govRegPendingNote,
-  loadApprovedGovRegistration,
+  latestSubmissionIdsByPartner,
+  loadRegDocsById,
+  type ApprovedRegDoc,
+  type ApprovedRegistration,
 } from './gov-reg-approved';
 import type { ExportKindDef } from '../../export-kinds';
 import { BATCH1_PAGE_SIZE } from './common';
@@ -144,19 +146,22 @@ export async function kycStatusRows(
 ): Promise<KycStatusRow[]> {
   // Registration columns (kycGovRegistrationDoc tenants only): the LATEST submissions' registration documents (for the
   // Pending re-KYC note) in ONE query, and each partner's latest APPROVED submission + its documents (the values) in ONE.
-  const govRegDocsById = opts.govReg
-    ? await loadGovRegistrationDocs(
-        prisma,
-        outlets.map((o) => o.partner?.kycSubmissions[0]?.id).filter((v): v is string => !!v),
-      )
-    : null;
-  const approvedByPartner = opts.govReg
-    ? await loadApprovedGovRegistration(
-        prisma,
-        clientId,
-        outlets.map((o) => o.partnerId).filter((v): v is string => !!v),
-      )
-    : null;
+  // Dual audit A9: the latest APPROVED id per partner from ONE DISTINCT ON query (never the whole history), then ONE
+  // documents query covering both the latest and the approved submissions of the page.
+  let govRegDocsById: Map<string, ApprovedRegDoc[]> | null = null;
+  let approvedByPartner: Map<string, ApprovedRegistration> | null = null;
+  if (opts.govReg) {
+    const approvedIds = await latestSubmissionIdsByPartner(
+      prisma,
+      clientId,
+      outlets.map((o) => o.partnerId).filter((v): v is string => !!v),
+      { approvedOnly: true },
+    );
+    const latestIds = outlets.map((o) => o.partner?.kycSubmissions[0]?.id).filter((v): v is string => !!v);
+    govRegDocsById = await loadRegDocsById(prisma, [...latestIds, ...approvedIds.values()]);
+    approvedByPartner = new Map();
+    for (const [pid, sid] of approvedIds) approvedByPartner.set(pid, { submissionId: sid, docs: govRegDocsById.get(sid) ?? [] });
+  }
   // Routing column (gifsyRejectFastTrack tenants only): the page's fast-track markers in ONE query.
   const fastTrackById = opts.routing
     ? await loadKycFastTrackMap(
@@ -241,7 +246,7 @@ export async function kycStatusRows(
       const g = approvedGovRegCells(approved, !!sub, o.partner?.gstNumber ?? null);
       row[GOV_REG_EXPORT_HEADERS.type] = g.label;
       row[GOV_REG_EXPORT_HEADERS.number] = g.number;
-      row[GOV_REG_PENDING_HEADER] = govRegPendingNote(sub, approved, sub ? govRegDocsById.get(sub.id) : undefined);
+      row[GOV_REG_PENDING_HEADER] = govRegPendingNote(sub, approved, sub ? govRegDocsById.get(sub.id) : undefined, clientId);
     }
     return row;
   });

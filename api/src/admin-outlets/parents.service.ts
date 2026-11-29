@@ -17,6 +17,7 @@ import {
 import { deriveKycStatus } from './admin-outlets.service';
 import { isGovRegistrationEnabled } from '../common/gov-registration';
 import { resolveGroupGstinMany, validGstinOrNull } from '../common/group-gstin';
+import { attentionCount, classifyGroupChildren, loadGroupChildren, type GroupChildRow } from '../common/group-children';
 
 const parentsLogger = new Logger('ParentsService');
 import { CreateParentDto } from './dto/admin-parents.dto';
@@ -85,14 +86,19 @@ export class ParentsService {
     // Round 5: these reads must never fail the Owner Groups list for ANY tenant (Deoleo incl.) — on an error the list
     // is returned WITHOUT the flag-ON group keys and the failure is logged at ERROR level.
     let groups: Awaited<ReturnType<typeof resolveGroupGstinMany>> | null = null;
+    // Dual audit A13: the persistent "N outlets need attention" read — the SAME selection helper the parent-type save
+    // uses (common/group-children.ts), ONE batched children read for the whole list.
+    let kids: Awaited<ReturnType<typeof loadGroupChildren>> | null = null;
     try {
       const features = (await this.prisma.client.findUnique({ where: { id: clientId }, select: { features: true } }))
         ?.features;
       if (isGovRegistrationEnabled(features)) {
         groups = await resolveGroupGstinMany(this.prisma, clientId, parents.map((p) => p.id));
+        kids = await loadGroupChildren(this.prisma, clientId, parents.map((p) => p.id));
       }
     } catch (e) {
       groups = null;
+      kids = null;
       parentsLogger.error(
         `listParents: Government Registration Document group signals unavailable for ${clientId} — list returned without them: ${String(e)}`,
       );
@@ -105,6 +111,7 @@ export class ParentsService {
           childOutletCount: p._count.childOutlets,
           pendingApproval: hasDetails && p.onboardedAt == null,
           ...(groups ? groupTypeSignals(p, groups.get(p.id) ?? null) : {}),
+          ...(groups && kids ? groupAttention(p, groups.get(p.id) ?? null, kids.get(p.id) ?? []) : {}),
         };
       }),
     };
@@ -540,6 +547,23 @@ export class ParentsService {
 
     return { id: parent.id, deactivated: true };
   }
+}
+
+/**
+ * Dual audit A13 — the children of a GST-registered group that a parent-type save does NOT change but that are invoiced
+ * without (or off) the group GST: Unregistered, no type, malformed own GSTIN, PAN ≠ the group GSTIN's PAN. Same
+ * classification as the save (classifyGroupChildren, with the group's current type). Only for a parent with a valid
+ * GSTIN (no group GSTIN → nothing to compare against); key absent otherwise.
+ */
+function groupAttention(
+  p: { gstNumber: string | null },
+  g: { pan: string; registrationType: 'REGULAR' | 'COMPOSITE' | null } | null,
+  rows: GroupChildRow[],
+): { gstAttention: ReturnType<typeof classifyGroupChildren> & { count: number } } | Record<string, never> {
+  const parentGstin = validGstinOrNull(p.gstNumber);
+  if (!parentGstin) return {};
+  const c = classifyGroupChildren(rows, { picked: null, groupPan: g?.pan ?? parentGstin.slice(2, 12) });
+  return { gstAttention: { ...c, count: attentionCount(c) } }; // picked null → toChange is always empty
 }
 
 /**
