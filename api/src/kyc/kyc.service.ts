@@ -6281,6 +6281,154 @@ export class KycService {
 
   async gstDetails(user: JwtPayload, id: string, dto: GstDetailsDto) {
     if (!isGifsyOperator(user)) throw new ForbiddenException('Forbidden — Gifsy Admin only');
+    // Government Registration Document (dual audit A5): a flag-ON tenant's GROUPED outlet goes to the locked
+    // transactional version; everything else (every flag-OFF tenant, incl. Deoleo) runs the 417fa905 code below,
+    // VERBATIM. The routing costs ONE extra read (gstDetailsNeedsGroupLock).
+    if (await this.gstDetailsNeedsGroupLock(user, id)) return this.gstDetailsGovRegLocked(user, id, dto);
+
+    const { entityType, gstRegistrationType, gstLegalName, gstStatus } = dto;
+
+    // Load submission — tenant-scoped. Also resolve the outlet's owner-GROUP (parentId) so the
+    // group-classification lock below can enforce one-per-org.
+    const submission = await this.prisma.kycSubmission.findFirst({
+      where: { id, ...this.kycTenantFilter(user) },
+      include: {
+        partner: {
+          select: {
+            id: true,
+            clientId: true,
+            // §6.5: the live GSTIN (the Government Registration Document guard's fallback when nothing is staged).
+            gstNumber: true,
+            outlets: {
+              where: { deletedAt: null },
+              orderBy: [{ isPrimary: 'desc' }, { createdAt: 'asc' }],
+              take: 1,
+              select: { parentId: true },
+            },
+          },
+        },
+      },
+    });
+
+    if (!submission) throw new NotFoundException('KYC submission not found');
+    if (!submission.partner) throw new NotFoundException('No ChannelPartner linked to this submission');
+
+    // C4: GROUP-CLASSIFICATION LOCK — a grouped outlet under an approved group classification may
+    // only carry the group's (entityType, gstRegistrationType). This backstops the FE lock+prefill
+    // so a direct API call / stale-prefill race can't set a divergent pair (one registration/entity
+    // type per organization). No group or no approved classification yet → nothing to lock.
+    const gstLockParentId = submission.partner.outlets?.[0]?.parentId ?? null;
+    // Government Registration Document (flag ON): the SAME review state the approval gates use (departure-aware lock
+    // parent, self-excluding group GSTIN, the exact allowed GST Registration Types). Flag OFF → the lock as today.
+    const state = await this.govRegReviewState(this.prisma, {
+      clientId: submission.partner.clientId,
+      partnerId: submission.partner.id,
+      parentId: gstLockParentId,
+      proposedPartner: submission.proposedPartner,
+      liveGstNumber: submission.partner.gstNumber,
+    });
+    if (!state.on) {
+      // C4 unchanged for flag-OFF tenants.
+      const lock = state.lock;
+      if (lock && (entityType !== lock.entityType || gstRegistrationType !== lock.gstRegistrationType)) {
+        throw new BadRequestException(
+          'Classification is locked to the group — one registration/entity type per organization.',
+        );
+      }
+    } else {
+      // §6.5 + owner 2026-11-28 + audits: Entity Type stays locked to the group; the GST Registration Type must be one
+      // of `state.allowed` (own GSTIN → Regular/Composition, a Regular/Composition group lock binds, no GSTIN
+      // anywhere → Unregistered).
+      if (state.lock && entityType !== state.lock.entityType) {
+        throw new BadRequestException(
+          'Classification is locked to the group — one registration/entity type per organization.',
+        );
+      }
+      if (state.allowed && !state.allowed.includes(gstRegistrationType)) {
+        if (!state.ownGstin && !state.groupGstin) throw new BadRequestException(GOV_REG_NO_GSTIN_UNREGISTERED_MESSAGE);
+        if (state.ownGstin && gstRegistrationType === 'UNREGISTERED') {
+          throw new BadRequestException(GOV_REG_GSTIN_NEEDS_REGULAR_MESSAGE);
+        }
+        throw new BadRequestException(
+          'Classification is locked to the group — one registration/entity type per organization.',
+        );
+      }
+    }
+
+    // Persist entityType + gstRegistrationType on the partner.
+    await this.prisma.channelPartner.update({
+      where: { id: submission.partner.id },
+      data: { entityType, gstRegistrationType },
+    });
+
+    // If gstLegalName or gstStatus supplied, store in KycVerificationItem.evidence
+    // for GST_VALIDATION (upsert so this is safe to call before or after field verify).
+    if (gstLegalName !== undefined || gstStatus !== undefined) {
+      const evidenceUpdate: Record<string, string | undefined> = {};
+      if (gstLegalName !== undefined) evidenceUpdate.legalName = gstLegalName;
+      if (gstStatus !== undefined) evidenceUpdate.status = gstStatus;
+
+      await this.prisma.kycVerificationItem.upsert({
+        where: {
+          kycSubmissionId_fieldKey: { kycSubmissionId: id, fieldKey: 'GST_VALIDATION' },
+        },
+        create: {
+          kycSubmissionId: id,
+          fieldKey: 'GST_VALIDATION',
+          decision: 'PENDING',
+          evidence: evidenceUpdate,
+        },
+        update: {
+          evidence: evidenceUpdate,
+        },
+      });
+    }
+
+    return {
+      message: 'GST details captured successfully',
+      submissionId: id,
+      partnerId: submission.partner.id,
+      entityType,
+      gstRegistrationType,
+    };
+  }
+
+  /**
+   * gstDetails routing (ONE raw read): the record's tenant flag (`clients.features`, the partner's tenant — the same
+   * source KycService.govRegFlagFor reads) and the outlet's group (primary live outlet's parentId, the same rule the
+   * original body uses), tenant-scoped like kycTenantFilter. true only for flag ON + grouped. Record not found → false
+   * (the original path then 404s exactly as before). A DB error → the same 503 as a failed flag read.
+   */
+  private async gstDetailsNeedsGroupLock(user: JwtPayload, id: string): Promise<boolean> {
+    const scope = platformWide(user) ? Prisma.empty : Prisma.sql`AND u."clientId" = ${user.clientId}`;
+    let rows: Array<{ features: unknown; parentId: string | null }> | undefined;
+    try {
+      rows = await this.prisma.$queryRaw<Array<{ features: unknown; parentId: string | null }>>(Prisma.sql`
+        SELECT c."features" AS "features",
+               (SELECT o."parentId" FROM "outlets" o
+                 WHERE o."partnerId" = s."partnerId" AND o."deletedAt" IS NULL
+                 ORDER BY o."isPrimary" DESC, o."createdAt" ASC LIMIT 1) AS "parentId"
+          FROM "kyc_submissions" s
+          JOIN "users" u ON u."id" = s."userId"
+          JOIN "channel_partners" p ON p."id" = s."partnerId"
+          JOIN "clients" c ON c."id" = p."clientId"
+         WHERE s."id" = ${id} ${scope}
+         LIMIT 1`);
+    } catch (e) {
+      this.logger.warn(`gstDetails routing read failed (${id}): ${String(e)}`);
+      throw new ServiceUnavailableException(GOV_REG_FLAG_READ_FAILED_MESSAGE);
+    }
+    const r = Array.isArray(rows) ? rows[0] : undefined;
+    return !!r && !!r.parentId && isGovRegistrationEnabled(r.features);
+  }
+
+  /**
+   * gstDetails for a flag-ON tenant's GROUPED outlet (dual audit A5): validates + writes under the SAME group-
+   * classification lock the parent-type save and the approvals take, as the FIRST statement of one transaction (one
+   * key, one global order: group lock → partner rows → no lock cycle). Reached only via gstDetailsNeedsGroupLock.
+   */
+  private async gstDetailsGovRegLocked(user: JwtPayload, id: string, dto: GstDetailsDto) {
+    if (!isGifsyOperator(user)) throw new ForbiddenException('Forbidden — Gifsy Admin only');
 
     // Load submission — tenant-scoped. Also resolve the outlet's owner-GROUP (parentId) so the
     // group-classification lock below can enforce one-per-org.

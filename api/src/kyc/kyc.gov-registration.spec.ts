@@ -1055,7 +1055,11 @@ describe('KycService — Government Registration Document (Lane B)', () => {
     });
 
     // ── Dual audit A5: gstDetails serializes with the parent-type save on the SAME group lock ──
+    /** The ONE routing read (gstDetailsNeedsGroupLock): the record tenant's features + the outlet's group. */
+    const route = (features: Record<string, unknown>, parentId: string | null) =>
+      mockPrisma.$queryRaw.mockResolvedValueOnce([{ features, parentId }]);
     it('A5: grouped + flag ON → takes the group lock FIRST, then validates and writes inside that one transaction', async () => {
+      route(ON, 'grp-1');
       seed({ outlets: [{ parentId: 'grp-1' }] });
       const gg = await import('../common/group-gstin');
       const order: string[] = [];
@@ -1078,6 +1082,7 @@ describe('KycService — Government Registration Document (Lane B)', () => {
 
     it('A5 lock order: gstDetails and the parent-type save take the SAME single key as their first statement (no deadlock)', async () => {
       // gstDetails
+      route(ON, 'par-1');
       seed({ outlets: [{ parentId: 'par-1' }] });
       const gg = await import('../common/group-gstin');
       const ggSpy = jest.spyOn(gg, 'resolveGroupGstin').mockResolvedValue({
@@ -1108,7 +1113,8 @@ describe('KycService — Government Registration Document (Lane B)', () => {
       ggSpy.mockRestore();
     });
 
-    it('A5: ungrouped (or flag OFF) → no lock, no transaction (unchanged path)', async () => {
+    it('A5: ungrouped (or flag OFF) → no lock, no transaction: the ORIGINAL body after ONE routing read', async () => {
+      route(ON, null);
       seed({});
       await expect(
         service.gstDetails(gifsy, 's1', { entityType: 'INDIVIDUAL', gstRegistrationType: 'UNREGISTERED' } as never),
@@ -1116,11 +1122,31 @@ describe('KycService — Government Registration Document (Lane B)', () => {
       expect(mockPrisma.$transaction).not.toHaveBeenCalled();
       expect(mockPrisma.channelPartner.update).toHaveBeenCalled();
       setFlag(OFF);
+      mockPrisma.$queryRaw.mockClear();
+      route(OFF, 'grp-1');
       seed({ outlets: [{ parentId: 'grp-1' }] });
       await expect(
         service.gstDetails(gifsy, 's1', { entityType: 'INDIVIDUAL', gstRegistrationType: 'REGULAR' } as never),
       ).resolves.toBeDefined();
       expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+      expect(mockPrisma.$queryRaw).toHaveBeenCalledTimes(1); // the only added read for a flag-OFF tenant
+      const sql = (mockPrisma.$queryRaw.mock.calls[0][0] as { sql: string }).sql;
+      expect(sql).toContain('"clients"');
+      expect(sql).not.toContain('clientId" = '); // un-assumed Gifsy → not tenant-pinned (same as kycTenantFilter)
+    });
+
+    it('A5 routing: a pinned caller is tenant-scoped; a DB error is the flag-read 503', async () => {
+      const pinned = { ...gifsy, assumed: true } as JwtPayload;
+      route(OFF, null);
+      seed({});
+      await service.gstDetails(pinned, 's1', { entityType: 'INDIVIDUAL', gstRegistrationType: 'UNREGISTERED' } as never);
+      const q = mockPrisma.$queryRaw.mock.calls[0][0] as { sql: string; values: unknown[] };
+      expect(q.sql).toContain('u."clientId" = ');
+      expect(q.values).toEqual(['s1', 'bajaj']);
+      mockPrisma.$queryRaw.mockRejectedValueOnce(new Error('db down'));
+      await expect(
+        service.gstDetails(gifsy, 's1', { entityType: 'INDIVIDUAL', gstRegistrationType: 'UNREGISTERED' } as never),
+      ).rejects.toThrow("Couldn't load KYC settings — retry");
     });
   });
 
