@@ -163,6 +163,19 @@ describe('OffersAdminService', () => {
     expect(mockPrisma.offerTile.create).not.toHaveBeenCalled();
   });
 
+  it('3b. an ACHIEVEMENT-ONLY kpiCode → 400 with a clear message (create + update); a normal KPI is accepted', async () => {
+    mockPrisma.kpiDef.findFirst.mockResolvedValue({ code: 'BSC CASES', achievementOnly: true });
+    const create = service.create(admin, { ...body, kpiCode: 'BSC CASES' });
+    await expect(create).rejects.toBeInstanceOf(BadRequestException);
+    await expect(create).rejects.toThrow("KPI BSC CASES is achievement-only and can't be shown to partners");
+    mockPrisma.offerTile.findFirst.mockResolvedValue(row());
+    await expect(service.update(admin, 't1', { kpiCode: 'BSC CASES' })).rejects.toThrow(/achievement-only/);
+    expect(mockPrisma.offerTile.create).not.toHaveBeenCalled();
+    expect(mockPrisma.offerTile.update).not.toHaveBeenCalled();
+    mockPrisma.kpiDef.findFirst.mockResolvedValue({ code: 'ADHO50', achievementOnly: false });
+    await expect(service.create(admin, body)).resolves.toBeDefined();
+  });
+
   it('4. outletTypeCodes outside the tenant set → 400', async () => {
     await expect(service.create(admin, { ...body, outletTypeCodes: ['RETAILER'] })).rejects.toThrow(/outlet type/i);
     expect(tenantSettings.getOutletTypes).toHaveBeenCalledWith('bajaj');
@@ -353,6 +366,23 @@ describe('OffersAdminService', () => {
     expect(mockPrisma.offerTile.create).not.toHaveBeenCalled();
   });
 
+  it('9c2. copyMonth: a source linked to an ACHIEVEMENT-ONLY KPI → the copy gets kpiCode=null + reported', async () => {
+    mockPrisma.offerTile.findMany
+      .mockResolvedValueOnce([row({ id: 's1', kpiCode: 'BSC CASES' }), row({ id: 's2', kpiCode: 'ADHO50' })])
+      .mockResolvedValueOnce([]);
+    mockPrisma.kpiDef.findMany.mockResolvedValue([
+      { code: 'BSC CASES', achievementOnly: true },
+      { code: 'ADHO50', achievementOnly: false },
+    ]);
+    let n = 0;
+    mockPrisma.offerTile.create.mockImplementation(async ({ data }) => row({ ...data, id: `c${++n}` }));
+    const res = await service.copyMonth(admin, { fromMonth: '2026-10', toMonth: '2026-11' });
+    expect(mockPrisma.offerTile.create.mock.calls.map((c) => c[0].data.kpiCode)).toEqual([null, 'ADHO50']);
+    expect(res.kpiCleared).toEqual(['c1']);
+    // round-3 #7: the reason is reported — this one is achievement-only, not missing.
+    expect(res.kpiClearedReasons).toEqual({ c1: 'ACHIEVEMENT_ONLY' });
+  });
+
   it('9c. copyMonth: dead KPI → copy gets kpiCode=null + reported; unknown outlet type → kept + reported', async () => {
     mockPrisma.offerTile.findMany
       .mockResolvedValueOnce([
@@ -367,7 +397,7 @@ describe('OffersAdminService', () => {
     const res = await service.copyMonth(admin, { fromMonth: '2026-10', toMonth: '2026-11' });
     expect(mockPrisma.kpiDef.findMany).toHaveBeenCalledWith({
       where: { clientId: 'bajaj', code: { in: ['GONE', 'ADHO50'] }, enabled: true },
-      select: { code: true },
+      select: { code: true, achievementOnly: true },
     });
     const datas = mockPrisma.offerTile.create.mock.calls.map((c) => c[0].data);
     expect(datas.map((d) => d.kpiCode)).toEqual([null, 'ADHO50', null]);
@@ -375,6 +405,7 @@ describe('OffersAdminService', () => {
     expect(datas[1].outletTypeCodes).toEqual(['RETIRED', 'SSS']);
     expect(datas.every((d) => d.isActive === false)).toBe(true);
     expect(res.kpiCleared).toEqual(['c1']);
+    expect(res.kpiClearedReasons).toEqual({ c1: 'MISSING' }); // GONE → no longer exists / disabled
     expect(res.unknownOutletTypes).toEqual(['c2']);
     expect(mockPrisma.auditLog.create).toHaveBeenCalledWith({
       data: expect.objectContaining({

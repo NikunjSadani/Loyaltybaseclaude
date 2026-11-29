@@ -58,6 +58,14 @@ describe('offers.helpers', () => {
     expect(outletMatches(all, { programName: null, outletTypeCode: null, zone: null, state: null })).toBe(true);
   });
 
+  it('round-3 #3: a float-summed exactly-met total unlocks at 100 (2.07 + 3.12 vs 5.19)', () => {
+    expect(computeProgress(5.19, 2.07 + 3.12)).toMatchObject({ pct: 100, unlocked: true });
+  });
+
+  it('re-audit #5: computeProgress keeps NO data as null — never coerced to 0', () => {
+    expect(computeProgress(200, null)).toEqual({ target: 200, achieved: null, pct: null, unlocked: false });
+  });
+
   it('computeProgress: target 0/absent → pct null, not unlocked; ≥100% → unlocked', () => {
     expect(computeProgress(null, 5)).toEqual({ target: null, achieved: 5, pct: null, unlocked: false });
     expect(computeProgress(0, 5)).toEqual({ target: 0, achieved: 5, pct: null, unlocked: false });
@@ -65,13 +73,13 @@ describe('offers.helpers', () => {
     expect(computeProgress(200, 200)).toMatchObject({ pct: 100, unlocked: true });
   });
 
-  it('computeProgress: pct never reads 100 while locked; clamped to [0,100]; negative achieved → 0', () => {
+  it('computeProgress: pct never reads 100 while locked; clamped to [0,100]; negative achieved stays SIGNED (round-4 #6), % clamped at 0', () => {
     expect(computeProgress(200, 199)).toMatchObject({ pct: 99, unlocked: false }); // round() said 100
     expect(computeProgress(1000, 999.9)).toMatchObject({ pct: 99, unlocked: false });
     expect(computeProgress(3, 2)).toMatchObject({ pct: 66, unlocked: false }); // floor, not round
     expect(computeProgress(200, 260)).toEqual({ target: 200, achieved: 260, pct: 100, unlocked: true });
-    expect(computeProgress(200, -50)).toEqual({ target: 200, achieved: 0, pct: 0, unlocked: false });
-    expect(computeProgress(null, -50)).toEqual({ target: null, achieved: 0, pct: null, unlocked: false });
+    expect(computeProgress(200, -50)).toEqual({ target: 200, achieved: -50, pct: 0, unlocked: false });
+    expect(computeProgress(null, -50)).toEqual({ target: null, achieved: -50, pct: null, unlocked: false });
     expect(computeProgress(200, Number.NaN)).toMatchObject({ achieved: 0, pct: 0 });
   });
 

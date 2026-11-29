@@ -81,7 +81,7 @@ function identity(outletType: string, v2: boolean) {
   };
 }
 
-type Kpi = { code: string; name: string; target: number; achieved: number; unit: string };
+type Kpi = { code: string; name: string; target: number; achieved: number | null; unit: string };
 type TrendResp = { kpiName: string | null; unit: string | null; trend: Array<{ month: string; target: number | null; achieved: number | null }> };
 
 /** Fetch stub: targets + wallet + trend. NOTE: it intentionally has NO /partner/me branch —
@@ -138,7 +138,8 @@ describe('PDV2 — partnerDashboardV2 ON', () => {
 
     // To-go banner from the hero's primary KPI (800 − 400 = 400 cases). Exact text so it
     // can't be confused with the OFF-mode chart footer ("… to go · N days left").
-    expect(await screen.findByText('400 cases to go')).toBeInTheDocument();
+    // (The Target Achievement card's tile now carries the same "to go" line — owner 2026-11-27 — so ≥ 1.)
+    expect((await screen.findAllByText('400 cases to go')).length).toBeGreaterThan(0);
 
     // Enlarged wallet points (500 → the points <p> carries text-3xl).
     expect((await screen.findByText('500')).className).toContain('text-3xl');
@@ -181,7 +182,97 @@ describe('PDV2 — to-go banner uses the SAME exact remaining>0 condition in all
     vi.stubGlobal('fetch', stubFetch({ kpi: { code: 'SV', name: 'Secondary Volume', target: 1000, achieved: 996, unit: 'cases' }, walletPts: 100, trend: boundaryTrend }));
     render(<PartnerDashboardPage />);
 
-    expect(await screen.findByText('4 cases to go')).toBeInTheDocument();
+    expect((await screen.findAllByText('4 cases to go')).length).toBeGreaterThan(0);
+  });
+});
+
+describe('re-audit 2026-11-28 — heroes / chart badge', () => {
+  it('#8 flag OFF (Deoleo): the SSS hero keeps its original "<n> remaining" line', async () => {
+    identityRef.current = identity('SSS', false);
+    vi.stubGlobal('fetch', stubFetch({ kpi: { code: 'SV', name: 'Secondary Volume', target: 800, achieved: 400, unit: 'cases' }, walletPts: 0, trend: CASES_TREND }));
+    render(<PartnerDashboardPage />);
+    expect((await screen.findByTestId('hero-remaining')).textContent).toBe('400 cases remaining');
+  });
+
+  it('#8 flag ON: no "remaining" line — the amount is stated once, in the to-go pill', async () => {
+    identityRef.current = identity('SSS', true);
+    vi.stubGlobal('fetch', stubFetch({ kpi: { code: 'SV', name: 'Secondary Volume', target: 800, achieved: 400, unit: 'cases' }, walletPts: 0, trend: CASES_TREND }));
+    render(<PartnerDashboardPage />);
+    expect((await screen.findAllByText('400 cases to go')).length).toBeGreaterThan(0);
+    expect(screen.queryByTestId('hero-remaining')).not.toBeInTheDocument();
+  });
+
+  it('#5 MT hero (SSS_TOT): no sales data → no full-target "to go" pill', async () => {
+    identityRef.current = identity('SSS_TOT', true);
+    vi.stubGlobal('fetch', stubFetch({ kpi: { code: 'SV', name: 'Secondary Volume', target: 800, achieved: null, unit: 'cases' }, walletPts: 0, trend: CASES_TREND }));
+    render(<PartnerDashboardPage />);
+    // (the v2 Target Achievement card now shows the same pair line — round-8 #6)
+    expect((await screen.findAllByText(/No sales yet · target 800 cases/)).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/800 cases to go/)).not.toBeInTheDocument();
+  });
+
+  it('round-3 #2/#4 + round-9 #3/#7: no sales data → hero states "No sales yet · target X" ONCE, no big "—", neutral badge', async () => {
+    identityRef.current = identity('SSS', true);
+    vi.stubGlobal('fetch', stubFetch({ kpi: { code: 'SV', name: 'Secondary Volume', target: 800, achieved: null, unit: 'cases' }, walletPts: 0, trend: CASES_TREND }));
+    const { container } = render(<PartnerDashboardPage />);
+    const hero = await screen.findByTestId('hero-no-sales');
+    expect(hero.textContent).toBe('No sales yet · target 800 cases');
+    // No big "—" figure and no "of X" line in the hero any more.
+    expect(container.querySelector('p.text-3xl')).toBeNull();
+    expect(screen.queryByText(/^of 800 cases$/)).not.toBeInTheDocument();
+    expect(container.innerHTML).not.toMatch(/bg-red-400\/25/);
+  });
+
+  it('round-5 #4: no sales data → the hero shows NO big %, no days-left pill and no bar', async () => {
+    identityRef.current = identity('SSS', true);
+    vi.stubGlobal('fetch', stubFetch({ kpi: { code: 'SV', name: 'Secondary Volume', target: 800, achieved: null, unit: 'cases' }, walletPts: 0, trend: CASES_TREND }));
+    render(<PartnerDashboardPage />);
+    const noSales = await screen.findByTestId('hero-no-sales');
+    const hero = noSales.closest('a') as HTMLElement;
+    expect(hero.textContent).not.toMatch(/%|days? left|Last day/);
+    expect(hero.querySelector('[class~="h-2"][class~="rounded-full"]')).toBeNull();
+  });
+
+  it('round-5 #4: MT rows with no sales data show no %, no pill, no bar', async () => {
+    identityRef.current = identity('SSS_TOT', false);
+    vi.stubGlobal('fetch', stubFetch({ kpi: { code: 'SV', name: 'Secondary Volume', target: 800, achieved: null, unit: 'cases' }, walletPts: 0, trend: CASES_TREND }));
+    render(<PartnerDashboardPage />);
+    const line = await screen.findByText(/No sales yet · target 800 cases/);
+    const row = line.parentElement as HTMLElement;
+    expect(row.textContent).not.toMatch(/%|d left|Last day/);
+  });
+
+  it('round-3 #2: MT rows with no sales data are neutral — never a red "critical" badge', async () => {
+    identityRef.current = identity('SSS_TOT', false);
+    vi.stubGlobal('fetch', stubFetch({ kpi: { code: 'SV', name: 'Secondary Volume', target: 800, achieved: null, unit: 'cases' }, walletPts: 0, trend: CASES_TREND }));
+    const { container } = render(<PartnerDashboardPage />);
+    // (the v2 Target Achievement card now shows the same pair line — round-8 #6)
+    expect((await screen.findAllByText(/No sales yet · target 800 cases/)).length).toBeGreaterThan(0);
+    expect(container.innerHTML).not.toMatch(/bg-red-400\/25/);
+  });
+
+  it('round-6 #8: a MET primary states the surplus — "✓ Achieved · +200 cases over 🎉"', async () => {
+    identityRef.current = identity('SSS', false);
+    vi.stubGlobal('fetch', stubFetch({ kpi: { code: 'SV', name: 'Secondary Volume', target: 800, achieved: 1000, unit: 'cases' }, walletPts: 0, trend: CASES_TREND }));
+    render(<PartnerDashboardPage />);
+    expect((await screen.findByTestId('hero-achieved')).textContent).toBe('✓ Achieved · +200 cases over 🎉');
+  });
+
+  it('round-7 #5: a MET MT row shows the exact pair + "✓ Achieved · +X over"', async () => {
+    identityRef.current = identity('SSS_TOT', false);
+    vi.stubGlobal('fetch', stubFetch({ kpi: { code: 'SV', name: 'Secondary Volume', target: 800, achieved: 1000, unit: 'cases' }, walletPts: 0, trend: CASES_TREND }));
+    render(<PartnerDashboardPage />);
+    expect((await screen.findByTestId('mt-achieved-SV')).textContent).toBe('✓ Achieved · +200 cases over');
+    expect(screen.getByText('1,000 of 800 cases')).toBeInTheDocument();
+  });
+
+  it('#7 flag OFF chart badge: "No sales yet" uses the neutral style, never green', async () => {
+    identityRef.current = identity('WHOLESALER', false);
+    vi.stubGlobal('fetch', stubFetch({ kpi: { code: 'SV', name: 'Secondary Volume', target: 800, achieved: null, unit: 'cases' }, walletPts: 0, trend: CASES_TREND }));
+    render(<PartnerDashboardPage />);
+    const badge = (await screen.findByText(/No sales yet · \d+ days? left/)).closest('div')!;
+    expect(badge.className).toContain('text-gray-600');
+    expect(badge.className).not.toContain('emerald');
   });
 });
 
@@ -215,12 +306,12 @@ describe('PDV2 — computeMonthComparison (pure math)', () => {
     expect(cmp).toEqual({ current: 300, previous: 0, delta: 300, pctChange: null });
   });
 
-  it('null achieved coerces to 0; empty series → current null', () => {
+  it('round-5 #5: null achieved stays null ("No sales yet"), never coerced to 0; empty series → current null', () => {
     expect(computeMonthComparison([]).current).toBeNull();
     const cmp = computeMonthComparison([
       { month: '2026-09', target: 1000, achieved: null },
       { month: '2026-10', target: 1000, achieved: null },
     ]);
-    expect(cmp).toEqual({ current: 0, previous: 0, delta: 0, pctChange: null });
+    expect(cmp).toEqual({ current: null, previous: null, delta: null, pctChange: null });
   });
 });

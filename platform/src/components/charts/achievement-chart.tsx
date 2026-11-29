@@ -13,6 +13,7 @@ import {
 } from 'recharts';
 import type { MonthlyPoint, YoYPoint } from '@/lib/target-trend';
 import { hasData } from '@/lib/target-trend';
+import { displayPct, fmtAchievedWithUnit, fmtTargetWithUnit, formatTargetPair } from '@/lib/target-display';
 
 export type ChartView = 'monthly' | 'yoy';
 
@@ -27,16 +28,22 @@ function fmtTick(v: number): string {
   if (Math.abs(v) >= 1000) return `${(v / 1000).toFixed(v % 1000 === 0 ? 0 : 1)}k`;
   return `${v}`;
 }
-function fmtVal(v: number | null, unit: string): string {
-  if (v == null) return '—';
-  return `${Number.isInteger(v) ? v : v.toFixed(1)}${unit ? ` ${unit}` : ''}`;
+/** Tooltip value under the shared target display rules (round-6 #2): ₹ Indian grouping, volumes 1 dp, counts
+ *  whole; an ACHIEVEMENT rounds toward zero (null → "No sales yet"), a TARGET rounds up (≤ 0 / null → "—"). */
+function fmtVal(v: number | null, unit: string, kind: 'achieved' | 'target' = 'achieved'): string {
+  if (kind === 'target') return v == null || !(v > 0) ? '—' : fmtTargetWithUnit(v, unit);
+  return v == null ? 'No sales yet' : fmtAchievedWithUnit(v, unit);
 }
 
-function MonthlyTooltip({ active, payload, label, unit }: TooltipProps & { unit: string }) {
+export function MonthlyTooltip({ active, payload, label, unit }: TooltipProps & { unit: string }) {
   if (!active || !payload?.length) return null;
   const target = payload.find((p) => p.name === 'Target')?.value ?? 0;
-  const achieved = payload.find((p) => p.name === 'Achieved')?.value ?? 0;
-  const pct = (target as number) > 0 ? Math.round(((achieved as number) / (target as number)) * 100) : 0;
+  const achievedRaw = payload.find((p) => p.name === 'Achieved')?.value;
+  // No sales data → "No sales yet", never a red 0%; otherwise the shared floored, snapped % (round-5 #9).
+  const noData = achievedRaw === null || achievedRaw === undefined;
+  const pct = displayPct(achievedRaw ?? 0, target as number);
+  // Target + achievement as a MET PAIR (round-7 #1): exact equal figures once met.
+  const pair = formatTargetPair(achievedRaw ?? null, target as number, unit);
   return (
     <div className="bg-white border border-gray-200 rounded-lg p-3 shadow-lg text-xs">
       <p className="font-semibold text-gray-800 mb-2">{label}</p>
@@ -44,25 +51,33 @@ function MonthlyTooltip({ active, payload, label, unit }: TooltipProps & { unit:
         <div key={entry.name} className="flex items-center gap-2 mb-1">
           <div className="w-2 h-2 rounded-full" style={{ backgroundColor: entry.color }} />
           <span className="text-gray-600">{entry.name}:</span>
-          <span className="font-medium">{fmtVal(entry.value, unit)}</span>
+          <span className="font-medium">
+            {entry.name === 'Target' ? pair.target : entry.name === 'Achieved' ? pair.achieved : fmtVal(entry.value, unit)}
+          </span>
         </div>
       ))}
       {(target as number) > 0 && (
-        <div className="mt-2 pt-2 border-t border-gray-100">
-          <span className={`font-semibold ${pct >= 100 ? 'text-green-600' : pct >= 85 ? 'text-amber-600' : 'text-red-600'}`}>
-            {pct}% achievement
-          </span>
+        <div className="mt-2 pt-2 border-t border-gray-100" data-testid="chart-tooltip-pct">
+          {noData ? (
+            <span className="font-semibold text-gray-500">No sales yet</span>
+          ) : (
+            <span className={`font-semibold ${pct >= 100 ? 'text-green-600' : pct >= 85 ? 'text-amber-600' : 'text-red-600'}`}>
+              {pct}% achievement
+            </span>
+          )}
         </div>
       )}
     </div>
   );
 }
 
-function YoYTooltip({ active, payload, label, unit, labels }: TooltipProps & { unit: string; labels: { prev: string; cur: string } }) {
+export function YoYTooltip({ active, payload, label, unit, labels }: TooltipProps & { unit: string; labels: { prev: string; cur: string } }) {
   if (!active || !payload?.length) return null;
   const target = payload.find((p) => p.name === 'Target')?.value;
   const fy25 = payload.find((p) => p.name === labels.prev)?.value;
   const fy26 = payload.find((p) => p.name === labels.cur)?.value;
+  // The current-year figure pairs with the target (round-7 #1): exact equal figures once met.
+  const pair = formatTargetPair(fy26 ?? null, (target ?? null) as number | null, unit);
   return (
     <div className="bg-white border border-gray-200 rounded-lg p-3 shadow-lg text-xs">
       <p className="font-semibold text-gray-800 mb-2">{label}</p>
@@ -70,7 +85,7 @@ function YoYTooltip({ active, payload, label, unit, labels }: TooltipProps & { u
         <div className="flex items-center gap-2 mb-1">
           <div className="w-2 h-2 rounded-full bg-gray-300" />
           <span className="text-gray-600">Target:</span>
-          <span className="font-medium">{fmtVal(target, unit)}</span>
+          <span className="font-medium">{pair.target}</span>
         </div>
       )}
       {fy25 != null && (
@@ -84,7 +99,7 @@ function YoYTooltip({ active, payload, label, unit, labels }: TooltipProps & { u
         <div className="flex items-center gap-2 mb-1">
           <div className="w-2 h-2 rounded-full bg-[var(--brand-primary)]" />
           <span className="text-gray-600">{labels.cur}:</span>
-          <span className="font-medium">{fmtVal(fy26, unit)}</span>
+          <span className="font-medium">{pair.achieved}</span>
         </div>
       )}
       {fy25 != null && fy26 != null && (fy25 as number) > 0 && (

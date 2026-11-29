@@ -113,6 +113,180 @@ describe('Sales outlets — targets visible for ALL outlets (WS2)', () => {
     expect(row?.textContent).toContain('1 approved outlets');
   });
 
+  it('display rules (owner 2026-11-27): target up / achievement down, floored %, "to go" / "✓ Achieved"', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/sales/outlets')) return Promise.resolve({ json: () => Promise.resolve(OUTLETS) });
+      return Promise.resolve({ json: () => Promise.resolve({ success: true, data: {
+        kpiColumns: [{ code: 'TOT', name: 'Total', unit: 'INR', isPrimary: true }],
+        rows: [
+          { outletCode: 'OUT-001', kpis: { TOT: { target: 66782.04, achieved: 65999.1, pace: null } } },
+          { outletCode: 'OUT-002', kpis: { TOT: { target: 100, achieved: 250.9, pace: null } } },
+        ],
+      } }) });
+    });
+    render(<OutletsPage />);
+    const row1 = within((await screen.findByText('Verma Traders')).closest('tr') as HTMLElement);
+    expect(row1.getByText('₹65,999', { exact: false })).toBeInTheDocument();
+    expect(row1.getByText('/₹66,783')).toBeInTheDocument();
+    expect(row1.getAllByText('98%').length).toBeGreaterThan(0); // KPI cell (+ the row's overall % pill)
+    expect(row1.queryByText('99%')).not.toBeInTheDocument();
+    expect(row1.getByText('₹783 to go')).toBeInTheDocument();
+    const row2 = within((await screen.findByText('Patel Kirana')).closest('tr') as HTMLElement);
+    expect(row2.getByText('✓ Achieved · +₹150 over')).toBeInTheDocument();
+    // A met KPI shows its EXACT figures (owner #3) → ₹250.9 /₹100; the short row never shows decimals.
+    expect(row2.getByText('₹250.9', { exact: false })).toBeInTheDocument();
+    expect(((await screen.findByText('Verma Traders')).closest('tr') as HTMLElement).textContent).not.toMatch(/\d\.\d/);
+  });
+
+  it('audit #2/#6/#7: team total targeted-only (+X apart); overall % never 100 while a KPI is short; no-target cell "—"', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/sales/outlets')) {
+        return Promise.resolve({ json: () => Promise.resolve({ success: true, data: { outlets: [
+          { ...OUTLETS.data.outlets[0] },
+          { ...OUTLETS.data.outlets[1], id: 'o-2', outletCode: 'OUT-003', name: 'Shah Stores', kycStatus: 'APPROVED' },
+        ] } }) });
+      }
+      return Promise.resolve({ json: () => Promise.resolve({ success: true, data: {
+        kpiColumns: [
+          { code: 'GATE', name: 'Gate', unit: 'INR', isPrimary: true },
+          { code: 'SALES', name: 'Sales', unit: 'INR', isPrimary: false },
+          { code: 'LINES', name: 'Lines', unit: 'lines', isPrimary: false },
+        ],
+        rows: [
+          // Verma: primary GATE has no target → overall = mean(SALES 150%, LINES 60%) = 105 → capped 99.
+          { outletCode: 'OUT-001', kpis: {
+            GATE: { target: null, achieved: 400, pace: null },
+            SALES: { target: 1000, achieved: 1500, pace: null },
+            LINES: { target: 10, achieved: 6, pace: null },
+          } },
+          // Shah: no SALES target, ₹2,000 sales → kept OUT of the team "vs target" total, shown apart.
+          { outletCode: 'OUT-003', kpis: { SALES: { target: null, achieved: 2000, pace: null } } },
+        ],
+      } }) });
+    });
+    render(<OutletsPage />);
+    const row = (await screen.findByText('Verma Traders')).closest('tr') as HTMLElement;
+    expect(row.textContent).toContain('99%');
+    expect(row.textContent).not.toMatch(/105%|100%/);
+    const noTgt = within(row).getAllByTestId('ach-cell-no-target')[0];
+    expect(noTgt.textContent).toBe('₹400 /—');
+    expect(noTgt.textContent).not.toMatch(/%/);
+    const total = (await screen.findByText('Team Total')).closest('tr') as HTMLElement;
+    expect(total.textContent).toContain('₹1,500/₹1,000');
+    expect(within(total).getByTestId('team-total-untargeted-SALES').textContent).toBe('+₹2,000 from outlets without a target');
+  });
+
+  it('re-audit #4: CARDS view + Team Total — a no-target KPI shows "—", never a red 0% pill', async () => {
+    Object.defineProperty(window, 'innerWidth', { writable: true, configurable: true, value: 375 });
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/sales/outlets')) return Promise.resolve({ json: () => Promise.resolve(OUTLETS) });
+      return Promise.resolve({ json: () => Promise.resolve({ success: true, data: {
+          kpiColumns: [
+            { code: 'SALES', name: 'Sales', unit: 'INR', isPrimary: true },
+            { code: 'GATE', name: 'Gate', unit: 'INR', isPrimary: false },
+          ],
+          rows: [{ outletCode: 'OUT-001', kpis: {
+            SALES: { target: null, achieved: 900, pace: null },
+            GATE: { target: null, achieved: 400, pace: null },
+          } }],
+      } }) });
+    });
+    render(<OutletsPage />);
+    const tile = await screen.findAllByTestId('kpi-tile-figures-GATE');
+    expect(tile[0].textContent).toBe('₹400 /—');
+    expect(screen.queryByTestId('kpi-tile-pct-GATE')).not.toBeInTheDocument();
+    const primary = screen.getAllByTestId('kpi-primary-row')[0];
+    expect(primary.textContent).toContain('₹900 /—');
+    expect(primary.textContent).not.toMatch(/%/);
+  });
+
+  it('re-audit #4: Team Total for a KPI no outlet has a target → "—", no 0% pill', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/sales/outlets')) return Promise.resolve({ json: () => Promise.resolve(OUTLETS) });
+      return Promise.resolve({ json: () => Promise.resolve({ success: true, data: {
+          kpiColumns: [
+            { code: 'SALES', name: 'Sales', unit: 'INR', isPrimary: true },
+            { code: 'GATE', name: 'Gate', unit: 'INR', isPrimary: false },
+          ],
+          rows: [{ outletCode: 'OUT-001', kpis: {
+            SALES: { target: null, achieved: 900, pace: null },
+            GATE: { target: null, achieved: 400, pace: null },
+          } }],
+      } }) });
+    });
+    render(<OutletsPage />);
+    const total = (await screen.findByText('Team Total')).closest('tr') as HTMLElement;
+    expect(within(total).queryByTestId('team-total-pct-GATE')).not.toBeInTheDocument();
+    expect(total.textContent).toContain('₹400/—');
+    expect(total.textContent).not.toMatch(/0%/);
+  });
+
+  it('round-3 #2: a targeted KPI with NO sales data → neutral cell, no red pill (table)', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/sales/outlets')) return Promise.resolve({ json: () => Promise.resolve(OUTLETS) });
+      return Promise.resolve({ json: () => Promise.resolve({ success: true, data: {
+        kpiColumns: [{ code: 'SALES', name: 'Sales', unit: 'INR', isPrimary: true }],
+        rows: [{ outletCode: 'OUT-001', kpis: { SALES: { target: 1000, achieved: null, pace: null } } }],
+      } }) });
+    });
+    render(<OutletsPage />);
+    const row = (await screen.findByText('Verma Traders')).closest('tr') as HTMLElement;
+    const cell = within(row).getAllByText('No sales yet')[0].closest('td') as HTMLElement;
+    expect(cell.className).not.toMatch(/rose|red/);
+    expect(cell.textContent).not.toMatch(/%/);
+  });
+
+  it('round-4 #4: Team Total OUTLET_COUNT met check uses the snapped rule (5.1899999… of 5.19 = met)', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/sales/outlets')) return Promise.resolve({ json: () => Promise.resolve(OUTLETS) });
+      return Promise.resolve({ json: () => Promise.resolve({ success: true, data: {
+        kpiColumns: [{ code: 'CNT', name: 'Hit', unit: 'outlets', isPrimary: true, rollup: 'OUTLET_COUNT' }],
+        rows: [{ outletCode: 'OUT-001', kpis: { CNT: { target: 5.19, achieved: 2.07 + 3.12, pace: null } } }],
+      } }) });
+    });
+    render(<OutletsPage />);
+    const total = (await screen.findByText('Team Total')).closest('tr') as HTMLElement;
+    expect(total.textContent).toContain('1/1 outlets');
+    expect(total.textContent).toContain('100%');
+  });
+
+  it('round-5 #2: overall % badge → "—" (neutral) when the outlet has no sales data; never 0%', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/sales/outlets')) return Promise.resolve({ json: () => Promise.resolve(OUTLETS) });
+      return Promise.resolve({ json: () => Promise.resolve({ success: true, data: {
+        kpiColumns: [{ code: 'SALES', name: 'Sales', unit: 'INR', isPrimary: true }],
+        rows: [{ outletCode: 'OUT-001', kpis: { SALES: { target: 1000, achieved: null, pace: null } } }],
+      } }) });
+    });
+    render(<OutletsPage />);
+    const row = (await screen.findByText('Verma Traders')).closest('tr') as HTMLElement;
+    const badge = within(row).getByTestId('outlet-overall-pct');
+    // round-8 #4: targeted but no data → "No sales yet" (a no-target outlet keeps "—").
+    expect(badge.textContent).toBe('No sales yet');
+    expect(badge.className).toContain('text-gray-500');
+  });
+
+  it('round-6 #4/#9: no sales data → Team Total has no % pill; card primary row has no empty bar', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/sales/outlets')) return Promise.resolve({ json: () => Promise.resolve(OUTLETS) });
+      return Promise.resolve({ json: () => Promise.resolve({ success: true, data: {
+        kpiColumns: [{ code: 'SALES', name: 'Sales', unit: 'INR', isPrimary: true }],
+        rows: [{ outletCode: 'OUT-001', kpis: { SALES: { target: 1000, achieved: null, pace: null } } }],
+      } }) });
+    });
+    const { unmount } = render(<OutletsPage />);
+    const total = (await screen.findByText('Team Total')).closest('tr') as HTMLElement;
+    expect(within(total).queryByTestId('team-total-pct-SALES')).not.toBeInTheDocument();
+    // round-9 #3: the shared pair line — never "— / ₹1,000".
+    expect(within(total).getByText('No sales yet · target ₹1,000')).toBeInTheDocument();
+    expect(total.textContent).not.toMatch(/—\s*\//);
+    unmount();
+    Object.defineProperty(window, 'innerWidth', { writable: true, configurable: true, value: 375 });
+    render(<OutletsPage />);
+    const primary = (await screen.findAllByTestId('kpi-primary-row'))[0].parentElement as HTMLElement;
+    expect(primary.querySelector('[class~="h-1.5"]')).toBeNull();
+  });
+
   it('shows a footnote explaining the total counts approved & active outlets only', async () => {
     render(<OutletsPage />);
     await waitFor(() => {

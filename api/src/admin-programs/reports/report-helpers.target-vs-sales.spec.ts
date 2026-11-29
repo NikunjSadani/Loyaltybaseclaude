@@ -127,13 +127,31 @@ describe('buildTargetVsSalesRows', () => {
             outletName: 'Alpha',
             outletType: 'RETAIL',
             month: '2026-01',
-            kpis: [{ code: 'MONTH_TGT', target: 8, achieved: 7, pace: 7 / 8 }], // 0.875 → 87.5
+            kpis: [{ code: 'MONTH_TGT', target: 8, achieved: 7, pace: 7 / 8 }], // 0.875 → 87 (floored)
           },
         ],
       },
     ];
     const { rows } = buildTargetVsSalesRows(['2026-01'], KPIS, pace);
-    expect(rows[0]['Month Target Pace %']).toBe(87.5);
+    expect(rows[0]['Month Target Pace %']).toBe(87); // round-6 #7: the shared floored whole %
+  });
+
+  it('round-8 #2: Pace % uses the met-clamped helper — 0.99995 → 99 (never 100 while short), 1 → 100', () => {
+    const pace: PaceMonthResult[] = [{ month: '2026-01', outlets: [
+      { outletCode: 'O1', outletName: 'A', outletType: 'SSS', month: '2026-01', kpis: [{ code: 'MONTH_TGT', target: 100000, achieved: 99995, pace: 0.99995 }] },
+      { outletCode: 'O2', outletName: 'B', outletType: 'SSS', month: '2026-01', kpis: [{ code: 'MONTH_TGT', target: 100, achieved: 100, pace: 1 }] },
+    ] }];
+    const { rows } = buildTargetVsSalesRows(['2026-01'], KPIS, pace);
+    expect(rows[0]['Month Target Pace %']).toBe(99);
+    expect(rows[1]['Month Target Pace %']).toBe(100);
+  });
+
+  it('round-9 #1: Pace % from the VALUES — ₹1 short of ₹1 crore reads 99, never a rounded-ratio 100', () => {
+    const pace: PaceMonthResult[] = [{ month: '2026-01', outlets: [
+      { outletCode: 'O1', outletName: 'A', outletType: 'SSS', month: '2026-01', kpis: [{ code: 'MONTH_TGT', target: 10_000_000, achieved: 9_999_999, pace: 0.9999999 }] },
+    ] }];
+    const { rows } = buildTargetVsSalesRows(['2026-01'], KPIS, pace);
+    expect(rows[0]['Month Target Pace %']).toBe(99);
   });
 
   it('orders rows by outletCode then month; every row carries the identical key set', () => {

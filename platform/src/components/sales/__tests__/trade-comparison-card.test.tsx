@@ -89,9 +89,9 @@ describe('TradeComparisonCard', () => {
   it('TC1: renders the KPI name, ₹ monthly sales, and target-met pct', async () => {
     render(<TradeComparisonCard outletType="SSS" />);
     await waitFor(() => expect(screen.getAllByText('Primary Sales').length).toBeGreaterThan(0));
-    expect(await screen.findByText('₹1.2L')).toBeInTheDocument();  // current (1,20,000 → compact lakhs)
-    expect(await screen.findByText('₹90K')).toBeInTheDocument();   // last month (90,000 → compact thousands)
-    expect(await screen.findByText('₹1L')).toBeInTheDocument();    // last 3 months avg (1,00,000 → compact lakhs)
+    expect(await screen.findByText('₹1,20,000')).toBeInTheDocument();  // current — full Indian grouping on this CARD (round-4 #5)
+    expect(await screen.findByText('₹90,000')).toBeInTheDocument();   // last month
+    expect(await screen.findByText('₹1,00,000')).toBeInTheDocument();    // last 3 months avg
     expect(await screen.findByText('80%')).toBeInTheDocument();
     expect(await screen.findByText('60%')).toBeInTheDocument();
     expect(await screen.findByText('70%')).toBeInTheDocument();
@@ -104,6 +104,107 @@ describe('TradeComparisonCard', () => {
     expect(await screen.findByText('6/10')).toBeInTheDocument();  // last-month ratio
     // last3Months carries null achieved/withTarget → no ratio rendered, only the 70% pct.
     expect(screen.queryByText('7/10')).not.toBeInTheDocument();
+  });
+
+  it('round-3 #6 / round-4 #5: the "+X no target" line hides only when it DISPLAYS as 0 (₹1.7 → "+₹1", ₹0.7 hidden)', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/sales/team-view')) return Promise.resolve({ ok: true, json: () => Promise.resolve(TEAM_VIEW) });
+      if (url.includes('/api/sales/trade-comparison')) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ ...COMPARISON, data: { ...COMPARISON.data, buckets: {
+          current:     { ...COMPARISON.data.buckets.current, monthlySaleUntargeted: 1.7 },
+          lastMonth:   { ...COMPARISON.data.buckets.lastMonth, monthlySaleUntargeted: 0.7 },
+          last3Months: { ...COMPARISON.data.buckets.last3Months, monthlySaleUntargeted: 0 },
+        } } }) });
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: {} }) });
+    });
+    render(<TradeComparisonCard outletType="SSS" />);
+    expect((await screen.findByTestId('trade-untargeted-current')).textContent).toBe('+₹1 no target');
+    expect(screen.queryByTestId('trade-untargeted-lastMonth')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('trade-untargeted-last3Months')).not.toBeInTheDocument();
+  });
+
+  it('round-5 #7: an exactly-met month shows the met PAIR (equal exact figures); target 0 → "—"', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/sales/team-view')) return Promise.resolve({ ok: true, json: () => Promise.resolve(TEAM_VIEW) });
+      if (url.includes('/api/sales/trade-comparison')) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ ...COMPARISON, data: { ...COMPARISON.data, buckets: {
+          current:     { ...COMPARISON.data.buckets.current, monthlySale: 66782.04, monthlyTarget: 66782.04 },
+          lastMonth:   { ...COMPARISON.data.buckets.lastMonth, monthlySale: 500, monthlyTarget: 0 },
+          last3Months: COMPARISON.data.buckets.last3Months,
+        } } }) });
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: {} }) });
+    });
+    render(<TradeComparisonCard outletType="SSS" />);
+    expect((await screen.findAllByText('₹66,782.04')).length).toBe(2); // achievement AND target, exact
+    expect(screen.queryByText('₹66,783')).not.toBeInTheDocument();
+    expect(screen.queryByText('₹0')).not.toBeInTheDocument();
+    expect(screen.getAllByText('—').length).toBeGreaterThan(0);
+  });
+
+  it('round-6 #6: targets but no achievement imported → "No sales yet" (not "—" / "0/10")', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/sales/team-view')) return Promise.resolve({ ok: true, json: () => Promise.resolve(TEAM_VIEW) });
+      if (url.includes('/api/sales/trade-comparison')) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ ...COMPARISON, data: { ...COMPARISON.data, buckets: {
+          ...COMPARISON.data.buckets,
+          current: { ...COMPARISON.data.buckets.current, targetMet: { achieved: null, withTarget: 10, pct: null } },
+        } } }) });
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: {} }) });
+    });
+    render(<TradeComparisonCard outletType="SSS" />);
+    expect(await screen.findByTestId('trade-no-sales')).toHaveTextContent('No sales yet');
+    expect(screen.queryByText('0/10')).not.toBeInTheDocument();
+  });
+
+  it('round-7 #2: a bucket with no sale data → "No sales yet" (never ₹0)', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/sales/team-view')) return Promise.resolve({ ok: true, json: () => Promise.resolve(TEAM_VIEW) });
+      if (url.includes('/api/sales/trade-comparison')) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ ...COMPARISON, data: { ...COMPARISON.data, buckets: {
+          ...COMPARISON.data.buckets,
+          lastMonth: { ...COMPARISON.data.buckets.lastMonth, monthlySale: null },
+        } } }) });
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: {} }) });
+    });
+    render(<TradeComparisonCard outletType="SSS" />);
+    expect(await screen.findByTestId('trade-sale-no-data-lastMonth')).toHaveTextContent('No sales yet');
+  });
+
+  it('round-8 #1: only TARGETS (no sales yet anywhere) → the card still shows, with "No sales yet" next to the target', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/sales/team-view')) return Promise.resolve({ ok: true, json: () => Promise.resolve(TEAM_VIEW) });
+      if (url.includes('/api/sales/trade-comparison')) {
+        const nb = { monthlySale: null, monthlySaleUntargeted: 0, monthlyTarget: 200000, targetMet: { achieved: null, withTarget: 10, pct: null } };
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ ...COMPARISON, data: { ...COMPARISON.data, buckets: {
+          current: nb, lastMonth: nb, last3Months: { ...nb, targetMet: { achieved: null, withTarget: null, pct: null } },
+        } } }) });
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: {} }) });
+    });
+    render(<TradeComparisonCard outletType="SSS" />);
+    expect(await screen.findByTestId('trade-sale-no-data-current')).toHaveTextContent('No sales yet');
+    expect(screen.getAllByText('₹2,00,000').length).toBeGreaterThan(0);
+  });
+
+  it('round-9 #6: the pct-only 3-month bucket with the API no-data signal → "No sales yet" (not "—")', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/sales/team-view')) return Promise.resolve({ ok: true, json: () => Promise.resolve(TEAM_VIEW) });
+      if (url.includes('/api/sales/trade-comparison')) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ ...COMPARISON, data: { ...COMPARISON.data, buckets: {
+          ...COMPARISON.data.buckets,
+          last3Months: { ...COMPARISON.data.buckets.last3Months, monthlySale: null,
+            targetMet: { achieved: null, withTarget: null, pct: null, noData: true } },
+        } } }) });
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: {} }) });
+    });
+    render(<TradeComparisonCard outletType="SSS" />);
+    expect((await screen.findAllByTestId('trade-no-sales')).length).toBe(1);
+    // Without the signal (no targets at all) the pct-only cell stays "—".
   });
 
   it('TC3: renders the three column headers', async () => {
@@ -129,7 +230,7 @@ describe('TradeComparisonCard', () => {
   it('TC5: a failed refetch after a type change clears stale data and shows the error (no wrong bucket)', async () => {
     const { rerender } = render(<TradeComparisonCard outletType="SSS" />);
     // First load succeeds — RLP numbers on screen (compact ₹).
-    expect(await screen.findByText('₹1.2L')).toBeInTheDocument();
+    expect(await screen.findByText('₹1,20,000')).toBeInTheDocument();
 
     // Backend now errors for the comparison; switch the outlet type → refetch.
     fetchMock.mockImplementation((url: string) => {
@@ -145,8 +246,8 @@ describe('TradeComparisonCard', () => {
 
     // The error state shows and the previous (RLP) numbers are GONE — never shown under the new type.
     expect(await screen.findByText(/Couldn.t load the comparison/i)).toBeInTheDocument();
-    expect(screen.queryByText('₹1.2L')).not.toBeInTheDocument();
-    expect(screen.queryByText('₹90K')).not.toBeInTheDocument();
+    expect(screen.queryByText('₹1,20,000')).not.toBeInTheDocument();
+    expect(screen.queryByText('₹90,000')).not.toBeInTheDocument();
   });
 
   it('TC6: the KPI dropdown lists the response KPIs and defaults to the primary', async () => {
@@ -172,7 +273,7 @@ describe('TradeComparisonCard', () => {
     });
 
     render(<TradeComparisonCard outletType="SSS" />);
-    expect(await screen.findByText('₹1.2L')).toBeInTheDocument();
+    expect(await screen.findByText('₹1,20,000')).toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText('KPI'), { target: { value: 'VOL' } });
 
@@ -182,7 +283,7 @@ describe('TradeComparisonCard', () => {
     expect(await screen.findByText('450 Litre')).toBeInTheDocument();
     // The request carried ?kpi=VOL, and the old ₹ figure is gone.
     expect(fetchMock.mock.calls.some(([u]) => typeof u === 'string' && u.includes('kpi=VOL'))).toBe(true);
-    expect(screen.queryByText('₹1.2L')).not.toBeInTheDocument();
+    expect(screen.queryByText('₹1,20,000')).not.toBeInTheDocument();
   });
 
   it('TC8: the card header reads "Trend Comparison"', async () => {
@@ -194,9 +295,9 @@ describe('TradeComparisonCard', () => {
     render(<TradeComparisonCard outletType="SSS" />);
     expect(await screen.findByText('Achievement')).toBeInTheDocument();
     expect(await screen.findByText('Target')).toBeInTheDocument();
-    // Target values (distinct from the achievement figures) — current ₹2L / last mo ₹1.6L / 3-mo ₹1.8L.
-    expect(await screen.findByText('₹2L')).toBeInTheDocument();
-    expect(await screen.findByText('₹1.6L')).toBeInTheDocument();
-    expect(await screen.findByText('₹1.8L')).toBeInTheDocument();
+    // Target values (distinct from the achievement figures) — current ₹2,00,000 / last mo ₹1,60,000 / 3-mo ₹1,80,000.
+    expect(await screen.findByText('₹2,00,000')).toBeInTheDocument();
+    expect(await screen.findByText('₹1,60,000')).toBeInTheDocument();
+    expect(await screen.findByText('₹1,80,000')).toBeInTheDocument();
   });
 });

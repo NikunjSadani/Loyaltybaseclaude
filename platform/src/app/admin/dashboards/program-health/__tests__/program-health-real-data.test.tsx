@@ -101,12 +101,25 @@ afterEach(() => {
 });
 
 describe('Admin Program Health Dashboard — real data', () => {
+  it('round-6 #1: a KPI with NO sales data → neutral "No sales yet", no % (never 0%)', async () => {
+    const noData = JSON.parse(JSON.stringify(PAYLOAD));
+    noData.targetAchievement.primary = { ...noData.targetAchievement.primary, achieved: null, pct: null };
+    noData.targetAchievement.kpis[0] = { ...noData.targetAchievement.kpis[0], achieved: null, pct: null };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve(noData) }));
+    render(<ProgramHealthPage />);
+    expect(await screen.findByTestId('primary-kpi-no-sales')).toHaveTextContent('No sales yet');
+    expect(await screen.findByTestId('primary-kpi-pct')).toHaveTextContent('—');
+    expect(screen.getByTestId('ph-kpi-achieved-VOL')).toHaveTextContent('No sales yet');
+  });
+
   it('RD1: renders the HERO primary-KPI achievement % from the payload', async () => {
     mockFetchOk();
     render(<ProgramHealthPage />);
     // the primary KPI % is unique to the hero big stat
     const pct = await screen.findByTestId('primary-kpi-pct');
-    expect(pct).toHaveTextContent('72.5%');
+    // Round-5 sweep: the shared floored whole % (72.5 → 72%), same as every sales / partner screen.
+    expect(pct).toHaveTextContent('72%');
+    expect(pct.textContent).not.toContain('72.5');
     // achieved / target proves the rollup numbers came from the payload
     expect(await screen.findByTestId('primary-kpi-achieved')).toHaveTextContent('14,500');
   });

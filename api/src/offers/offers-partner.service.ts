@@ -6,7 +6,7 @@ import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { resolveActivePartnerId } from '../common/partner-group.helper';
 import { resolveTenantFeatures } from '../common/tenant-features.helper';
 import { istDateKey, istMonthKey } from '../common/ist-date';
-import { NAMES_KEY } from '../targets/targets.helpers';
+import { NAMES_KEY, isSalesVisibleKpi } from '../targets/targets.helpers';
 import { kpiOutletPredicate } from '../sales/outlet-kpi-scope.helper';
 import type { AppliesToOutletFacets } from '../common/applies-to/applies-to';
 import {
@@ -135,12 +135,16 @@ export class OffersPartnerService {
             outletTypes: true,
             programs: true,
             subPrograms: true,
+            achievementOnly: true,
           },
         }),
       ]);
       for (const r of targetRows) targetsByOutlet.set(r.outletCode, (r.targetValues ?? {}) as Record<string, unknown>);
       for (const r of salesRows) achievedByOutlet.set(r.outletCode, (r.kpiValues ?? {}) as Record<string, unknown>);
       for (const k of kpiRows) {
+        // Owner 2026-11-27: an achievement-only KPI is never shown to a partner — a tile still linked to one
+        // (saved before the rule) keeps showing, just WITHOUT its KPI block (no meta → progress null below).
+        if (!isSalesVisibleKpi(k)) continue;
         kpiMeta.set(k.code, { label: k.label, unit: k.unit });
         const pred = kpiOutletPredicate(k);
         if (pred) kpiScopePred.set(k.code, pred);
@@ -150,7 +154,7 @@ export class OffersPartnerService {
     const progressFor = (kpiCode: string, codes: string[]) => {
       if (kpiCode === NAMES_KEY) return null; // never a KPI
       const meta = kpiMeta.get(kpiCode);
-      if (!meta) return null; // KPI deleted or disabled since the tile was saved → no progress
+      if (!meta) return null; // KPI deleted / disabled / achievement-only → no progress block
       // Owner rule (every reader honours KPI scope): only the segment outlets where the KPI APPLIES
       // contribute. If it applies to none of them there is no progress to show. Unscoped KPI → all
       // segment outlets, exactly as before (Deoleo byte-identical).
@@ -159,18 +163,35 @@ export class OffersPartnerService {
         codes = codes.filter((c) => inScope(facetsByCode.get(c) ?? {}));
         if (codes.length === 0) return null;
       }
+      // Owner 2026-11-27 (same rule as the partner dashboard / group / sales cards): the "vs target"
+      // achieved counts ONLY segment outlets that HAVE a target (> 0) for the KPI — sales at an outlet
+      // without that target never fill another outlet's target; they are reported apart as
+      // `untargetedAchieved`. No outlet has a target → every outlet's sales, as before.
       let target: number | null = null;
-      let achieved = 0;
+      let targetedAch = 0;
+      let untargetedAch = 0;
+      let anyTargeted = false;
+      let hasTargetedData = false;
+      let hasAnyData = false;
       for (const c of codes) {
         const t = kpiNumber(targetsByOutlet.get(c)?.[kpiCode]);
         if (t !== null) target = (target ?? 0) + t;
-        achieved += kpiNumber(achievedByOutlet.get(c)?.[kpiCode]) ?? 0;
+        const raw = kpiNumber(achievedByOutlet.get(c)?.[kpiCode]);
+        const a = raw ?? 0;
+        if (raw !== null) hasAnyData = true;
+        if (t !== null && t > 0) { anyTargeted = true; targetedAch += a; if (raw !== null) hasTargetedData = true; }
+        else { untargetedAch += a; }
       }
+      // No counted outlet reported a value → null ("No sales yet"), never a stated 0 (re-audit #5).
+      const achieved = anyTargeted
+        ? (hasTargetedData ? targetedAch : null)
+        : (hasAnyData ? targetedAch + untargetedAch : null);
       return {
         kpiCode,
         kpiName: meta.label || kpiCode,
         unit: meta.unit ?? '',
         ...computeProgress(target, achieved),
+        ...(anyTargeted && untargetedAch > 0 ? { untargetedAchieved: untargetedAch } : {}),
       };
     };
 

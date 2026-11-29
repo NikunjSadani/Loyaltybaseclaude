@@ -10,7 +10,11 @@ interface SalesEntry {
   userId:         string;   // opaque stable key for the list (not displayed)
   name:           string;
   territory:      string;
-  achievementPct: number;
+  /** null = nothing to score — `status` NO_TARGET ("—") / NO_DATA ("No sales yet"); ranked last (round-7 #3). */
+  achievementPct: number | null;
+  status?: 'OK' | 'NO_TARGET' | 'NO_DATA';
+  /** Caller's row: exact % gap to the rep above (ceil 0.1); null = tied / top. */
+  gapToNextPct?: number | null;
   activeOutlets:  number;
   change:         number;   // rank vs last month (+ve = moved up)
   isMe?:          boolean;
@@ -54,6 +58,12 @@ function pctBg(p: number) {
 }
 
 /* ─── Page ───────────────────────────────────────────────────────────────────── */
+
+/** A rep's % — "—" with no target, "No sales yet" with targets but no data (round-7 #3); never a stated 0%. */
+function pctText(e: { achievementPct: number | null; status?: string }): string {
+  if (e.achievementPct !== null) return `${e.achievementPct}%`;
+  return e.status === 'NO_DATA' ? 'No sales yet' : '—';
+}
 
 export default function SalesLeaderboardPage() {
   // `scope` is the tab id to request. null = first load → fetch with no scope param,
@@ -102,7 +112,13 @@ export default function SalesLeaderboardPage() {
 
   const myEntry   = ranked.find((e) => e.isMe);
   const nextEntry = myEntry && myEntry.rank > 1 ? ranked[myEntry.rank - 2] : null;
-  const ptsGap    = nextEntry ? nextEntry.achievementPct - myEntry!.achievementPct : null;
+  // The API's EXACT gap (ceil to 0.1, so gaining it really reaches #N) — never a difference of floored %s,
+  // which read "+0%" / hid real gaps (round-4 #7). Older payload without the field → the old difference.
+  const ptsGap    = nextEntry
+    ? (myEntry!.gapToNextPct !== undefined
+      ? myEntry!.gapToNextPct
+      : nextEntry.achievementPct !== null && myEntry!.achievementPct !== null ? nextEntry.achievementPct - myEntry!.achievementPct : null)
+    : null;
 
   return (
     <div className="space-y-4 fade-in">
@@ -152,13 +168,13 @@ export default function SalesLeaderboardPage() {
             </div>
             {ptsGap !== null && ptsGap > 0 && (
               <p className="text-xs text-amber-300 font-semibold mt-1 tabular-nums">
-                +{ptsGap}% to reach #{myEntry.rank - 1}
+                +{ptsGap.toLocaleString('en-IN', { maximumFractionDigits: 1 })}% to reach #{myEntry.rank - 1}
               </p>
             )}
           </div>
           <div className="text-right flex-shrink-0">
-            <p className={`text-3xl font-black tabular-nums ${myEntry.achievementPct >= 100 ? 'text-emerald-300' : 'text-white'}`}>
-              {myEntry.achievementPct}%
+            <p className={`text-3xl font-black tabular-nums ${myEntry.achievementPct !== null && myEntry.achievementPct >= 100 ? 'text-emerald-300' : myEntry.achievementPct === null ? 'text-white/60' : 'text-white'}`}>
+              {pctText(myEntry)}
             </p>
             <p className="text-[11px] text-white/40">achievement</p>
           </div>
@@ -190,8 +206,8 @@ export default function SalesLeaderboardPage() {
                 {entry.name.split(' ')[0]}
               </p>
               <p className="text-[10px] text-gray-400 truncate mt-0.5">{entry.territory}</p>
-              <p className={`text-sm font-black tabular-nums mt-1 ${pctColor(entry.achievementPct)}`}>
-                {entry.achievementPct}%
+              <p className={`text-sm font-black tabular-nums mt-1 ${entry.achievementPct === null ? 'text-gray-400' : pctColor(entry.achievementPct)}`}>
+                {pctText(entry)}
               </p>
             </div>
           ))}
@@ -249,8 +265,8 @@ export default function SalesLeaderboardPage() {
                   <p className="text-[10px] text-gray-400">outlets</p>
                 </div>
                 <div className="text-right">
-                  <span className={`text-xs font-bold tabular-nums px-2 py-0.5 rounded-full ${pctBg(entry.achievementPct)}`}>
-                    {entry.achievementPct}%
+                  <span className={`text-xs font-bold tabular-nums px-2 py-0.5 rounded-full ${entry.achievementPct === null ? 'bg-gray-100 text-gray-500' : pctBg(entry.achievementPct)}`} data-testid={`lb-pct-${entry.userId}`}>
+                    {pctText(entry)}
                   </span>
                 </div>
                 <div className="w-10 flex justify-center">

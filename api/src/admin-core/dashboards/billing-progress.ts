@@ -21,6 +21,7 @@
  * Queries: ≈9, all parallel, none per outlet (Bajaj ≈ 6.5k outlets aggregates in memory).
  */
 import { BadRequestException } from '@nestjs/common';
+import { flooredTargetPct, isTargetMet, snap6 } from '../../common/target-math';
 import type { Prisma } from '@prisma/client';
 import type { PrismaService } from '../../prisma/prisma.service';
 import { istDateKey, istMonthKey } from '../../common/ist-date';
@@ -56,18 +57,19 @@ export const BILLING_LIST_KEYS: readonly BillingListKey[] = [
 ];
 
 /**
- * True when `achieved` meets `target` — the platform's float-noise convention (platform/src/lib/pace.ts
- * `remainingOf`): an ABSOLUTE 0.005 snap on the remaining amount, never relative to the target.
+ * True when `achieved` meets `target` — the SHARED snapped rule (common/target-math `isTargetMet`, round-6 #7):
+ * the same "met" every sales / partner screen uses (99.995 of 100 is NOT met; a float-summed exact total is).
  */
 export function isMet(target: number, achieved: number): boolean {
-  return target - achieved < 0.005;
+  return isTargetMet(achieved, target);
 }
 
 /** Bucket for an outlet WITH a positive target. pct is never rounded before bucketing. */
 export function bucketOf(target: number, achieved: number): BillingBucketKey {
   if (!(achieved > 0)) return 'NOT_STARTED'; // none, zero, or net-negative after returns
   if (isMet(target, achieved)) return 'ACHIEVED';
-  const pct = (achieved / target) * 100;
+  // Snapped to 6 dp before bucketing (round-8 #5): an exact 40 / 100 never falls to the band below on float noise.
+  const pct = snap6((achieved / target) * 100);
   if (pct < 20) return 'P0_20';
   if (pct < 40) return 'P20_40';
   if (pct < 60) return 'P40_60';
@@ -91,10 +93,13 @@ export function floorPct1(rawPct: number): number {
  * reads 0.0%, and float noise at a band edge can't print a value from the neighbouring band.
  */
 export function displayPct(target: number, achieved: number, bucket: BillingBucketKey): number {
-  const raw = (achieved / target) * 100;
-  const floored = floorPct1(raw);
+  // The shared floored, snapped WHOLE % (round-6 #7 — same helper as every screen), kept inside the bucket's
+  // whole-number band so it can never contradict the bucket cell (Achieved → ≥ 100; others ≤ the band top).
+  const floored = flooredTargetPct(achieved, target);
   const b = BILLING_BUCKETS.find((x) => x.key === bucket)!;
-  const v = Math.min(b.hi, Math.max(b.lo, floored));
+  const lo = bucket === 'ACHIEVED' ? 100 : 0;
+  const hi = Number.isFinite(b.hi) ? Math.floor(b.hi) : Infinity;
+  const v = Math.min(hi, Math.max(lo, floored));
   return Object.is(v, -0) ? 0 : v;
 }
 

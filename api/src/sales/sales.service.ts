@@ -1,4 +1,5 @@
 import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { flooredTargetPct, isTargetMet, snap6 } from '../common/target-math';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { isReKycActionable } from '../common/kyc-rekyc.helper';
@@ -23,7 +24,7 @@ import { loadSalesHierarchy, type SalesHierarchyNode } from './sales-hierarchy.l
 import { kpisForScopeFilter, primaryKpiFor } from './sales-kpi-type.helper';
 import { AppliesToOutletFacets, appliesToFilter, kpiAppliesTo } from '../common/applies-to/applies-to';
 import { kpiOutletPredicate, scopedKpiPredicates } from './outlet-kpi-scope.helper';
-import { kpiCodeKeys, currentMonthKey } from '../targets/targets.helpers';
+import { kpiCodeKeys, currentMonthKey, salesVisibleKpis, achievementOnlyCodes } from '../targets/targets.helpers';
 import { TenantService } from '../tenant/tenant.service';
 import { TenantSettingsService } from '../tenant/tenant-settings.service';
 // READ-ONLY reuse of the visibility window-key math (pure helper, no DI) — the VISIBILITY
@@ -97,17 +98,25 @@ const OUTLET_FILTER_MEMBER_SELECT = {
  * (platform/src/app/sales/leaderboard/page.tsx) consumes. Entries are returned
  * already sorted best-first; the FE assigns rank by array order.
  */
+export type LeaderboardStatus = 'OK' | 'NO_TARGET' | 'NO_DATA';
+
 export interface SalesEntry {
   /** Opaque, stable per-row key (the peer's login user id) — the FE keys the rankings list on this
    *  so identically-named peers in a large cohort can't collide on a React key. Not displayed. */
   userId: string;
   name: string;
   territory: string;
-  achievementPct: number;
+  /** null = nothing to score (`status` NO_TARGET / NO_DATA) — rendered neutral, ranked last (round-7 #3). */
+  achievementPct: number | null;
+  status: LeaderboardStatus;
   activeOutlets: number;
   /** previous-month rank − current-month rank (+ve = moved up vs last month). */
   change: number;
   isMe?: boolean;
+  /** Caller's row only: the EXACT percentage-point gap to the rep ranked just above, rounded UP to 0.1 so that
+   *  gaining it really reaches them (round-4 #7). null when there is no one above, or the two are tied on
+   *  the exact ratio (rank decided by the tie-break only). */
+  gapToNextPct?: number | null;
 }
 
 /** One leaderboard tab = an ancestor manager up the caller's reporting chain (or the national-head
@@ -192,7 +201,12 @@ export function aggregateTargetMet(
     withTarget = 0,
     achieved = 0,
     achievedSum = 0,
-    targetSum = 0;
+    targetSum = 0,
+    untargetedSum = 0,
+    anyTargeted = false,
+    hasMetData = false,
+    hasTargetedSale = false,
+    hasAnySale = false;
   for (const sid of subtree) {
     for (const o of outletsByUser.get(sid) ?? []) {
       if (seen.has(o.id)) continue;
@@ -205,21 +219,41 @@ export function aggregateTargetMet(
       if (valueInScope && !valueInScope(o)) continue; // KPI not applicable here → no value
       // monthly-sale sum: the KPI's achievement over every passing outlet (trade-comparison only).
       // targetSum pairs the ₹ TARGET over the SAME outlet set (Achievement vs Target headline rows).
+      // Owner 2026-11-27: the "vs target" sale counts ONLY outlets with a target (> 0); sales elsewhere are
+      // kept apart in untargetedSum (folded back in below when NO outlet has a target — a plain total).
       if (o.code) {
-        achievedSum += aMap.get(o.code) ?? 0;
-        targetSum += tMap.get(o.code) ?? 0;
+        const t = tMap.get(o.code) ?? 0;
+        targetSum += t;
+        const has = aMap.has(o.code);
+        if (has) hasAnySale = true;
+        if (t > 0) { anyTargeted = true; achievedSum += aMap.get(o.code) ?? 0; if (has) hasTargetedSale = true; }
+        else untargetedSum += aMap.get(o.code) ?? 0;
       }
       if (approved && o.code) {
         const t = tMap.get(o.code) ?? 0;
         if (t > 0) {
           withTarget++;
-          if ((aMap.get(o.code) ?? 0) >= t) achieved++;
+          if (aMap.has(o.code)) hasMetData = true;
+          if (isTargetMet(aMap.get(o.code) ?? 0, t)) achieved++;
         }
       }
     }
   }
-  const pct = withTarget > 0 ? Math.round((100 * achieved) / withTarget) : null;
-  return { outlets, kycDone, kycPending, withTarget, achieved, pct, achievedSum, targetSum };
+  // Floored (owner 2026-11-27 display rule): never reads 100% while an outlet is still short.
+  // No achievement data imported for ANY targeted outlet → "no data" (achieved/pct null), never "0 met" (round-6 #6).
+  const noData = withTarget > 0 && !hasMetData;
+  const pct = withTarget > 0 && !noData ? Math.floor((100 * achieved) / withTarget) : null;
+  if (!anyTargeted) { achievedSum += untargetedSum; untargetedSum = 0; }
+  // The sale figure is null when no data was imported for the outlets it covers (round-7 #2) — "No sales yet",
+  // never a stated ₹0. Targeted → targeted outlets' data; no outlet targeted → any outlet's data.
+  const saleHasData = anyTargeted ? hasTargetedSale : hasAnySale;
+  return {
+    outlets, kycDone, kycPending, withTarget,
+    achieved: noData ? null : achieved,
+    pct,
+    achievedSum: saleHasData ? achievedSum : (null as number | null),
+    targetSum, untargetedSum, anyTargeted,
+  };
 }
 
 /**
@@ -237,6 +271,25 @@ export function aggregateTargetMet(
  * member-detail and member-outlets routes additionally enforce the hierarchy
  * ownership / cross-tenant IDOR guard via isSelfOrDescendant().
  */
+/**
+ * A displayed average of target percents (owner 2026-11-27 rule, same as the FE outletOverallPct): FLOORED
+ * mean, and never 100 while ANY component is still short (< 100) — [100, 99.6→99] reads 99, never 100.
+ * Empty → null.
+ */
+export function flooredScore(pcts: number[]): number | null {
+  if (!pcts.length) return null;
+  const mean = Math.floor(pcts.reduce((a, b) => a + b, 0) / pcts.length);
+  return pcts.every((p) => p >= 100) ? mean : Math.min(99, mean);
+}
+
+/** Why a team-view % is (or is not) shown (round-9 #2). */
+export type ScoreStatus = 'OK' | 'NO_TARGET' | 'NO_DATA';
+/** pct present → OK; outlets have a target but no data → NO_DATA ("No sales yet"); no target → NO_TARGET ("—"). */
+export function scoreStatusOf(pct: number | null, withTarget: number): ScoreStatus {
+  if (pct !== null) return 'OK';
+  return withTarget > 0 ? 'NO_DATA' : 'NO_TARGET';
+}
+
 @Injectable()
 export class SalesService {
   constructor(
@@ -504,11 +557,12 @@ export class SalesService {
     // ── 3. Primary KPI + current-month target/achieved maps, ONCE. ────────────
     // Same DETERMINISTIC primary pick (isPrimary, else first by code) and current
     // month as getLeaderboard, so team targets reconcile with the leaderboard.
-    const kpiDefs = await this.prisma.kpiDef.findMany({
+    // Achievement-only KPIs are never a sales surface's primary (salesVisibleKpis — owner 2026-11-27).
+    const kpiDefs = salesVisibleKpis(await this.prisma.kpiDef.findMany({
       where: { clientId },
-      select: { code: true, isPrimary: true, ...KPI_SCOPE_SELECT },
+      select: { code: true, isPrimary: true, achievementOnly: true, ...KPI_SCOPE_SELECT },
       orderBy: { code: 'asc' },
-    });
+    }));
     const primaryDef = kpiDefs.find((k) => k.isPrimary) ?? kpiDefs[0];
     const primaryCode = primaryDef?.code ?? null;
     // APPLIES-TO (D7, mirrors getLeaderboard): outlets where the tenant primary is OUT of scope are
@@ -570,11 +624,14 @@ export class SalesService {
       // codes (the counts above stay all-inclusive).
       let targetValue = 0;
       let achieved = 0;
+      // Achievement counts TARGETED outlets only (target > 0) — untargeted sales never fill another outlet's
+      // target; % floored, never below 0 (owner 2026-11-27 rule, re-audit 2026-11-28 consumer sweep).
       for (const code of activeCodes) {
-        targetValue += targetMap.get(code) ?? 0;
-        achieved += achMap.get(code) ?? 0;
+        const t = targetMap.get(code) ?? 0;
+        targetValue += t;
+        if (t > 0) achieved += achMap.get(code) ?? 0;
       }
-      const targetPct = targetValue > 0 ? Math.round((100 * achieved) / targetValue) : 0;
+      const targetPct = targetValue > 0 ? flooredTargetPct(achieved, targetValue) : 0; // snapped (5.19 vs 5.19 → 100)
 
       result.set(memberId, { outlets: outletIds.size, kycDone, kycPending, targetValue, targetPct });
     }
@@ -624,11 +681,12 @@ export class SalesService {
     });
 
     // KPI catalogue → the KPI filter options + the metric. Enabled only, configured order.
-    const allKpiDefs = await this.prisma.kpiDef.findMany({
+    // Achievement-only KPIs never reach a sales surface (no tile / dropdown / overview score).
+    const allKpiDefs = salesVisibleKpis(await this.prisma.kpiDef.findMany({
       where: { clientId: user.clientId, enabled: true },
-      select: { code: true, label: true, isPrimary: true, order: true, ...KPI_SCOPE_SELECT },
+      select: { code: true, label: true, isPrimary: true, order: true, achievementOnly: true, ...KPI_SCOPE_SELECT },
       orderBy: [{ order: 'asc' }, { code: 'asc' }],
-    });
+    }));
     const typeF = opts.outletType && opts.outletType !== 'ALL' ? opts.outletType : null;
     const progF = opts.program && opts.program !== 'ALL' ? opts.program : null;
     // APPLIES-TO D7: the KPI list honours the outletType AND program filters (fixes the KPI list
@@ -784,7 +842,7 @@ export class SalesService {
           if (approvedVisOutletIds.has(o.id)) num++; // current-window APPROVED capture
         }
       }
-      const pct = den > 0 ? Math.round((100 * num) / den) : null;
+      const pct = den > 0 ? Math.floor((100 * num) / den) : null; // floored like every target % (owner 2026-11-27)
       return { num, den, pct };
     };
 
@@ -798,24 +856,30 @@ export class SalesService {
       const ovMembers = directReports.map((m) => {
         const subtree = memberSubtrees.get(m.id) ?? new Set<string>();
         const kpiPercents: Record<string, number | null> = {};
+        // round-9 #2: why a % is null — NO_TARGET ("—") vs NO_DATA ("No sales yet").
+        const kpiStatuses: Record<string, ScoreStatus> = {};
         let counts: ReturnType<typeof aggregate> | null = null;
         for (const code of codes) {
           const [tMap, aMap] = kpiMaps!.get(code) ?? [EMPTY, EMPTY];
           const agg = aggregate(subtree, tMap, aMap, code);
           kpiPercents[code] = agg.pct;
+          kpiStatuses[code] = scoreStatusOf(agg.pct, agg.withTarget);
           if (!counts) counts = agg; // outlets/kyc counts are identical across KPIs
         }
         if (!counts) counts = aggregate(subtree, EMPTY, EMPTY); // zero-KPI tenant
         // VISIBILITY pseudo-KPI column (enabled tenants only) — appended AFTER the real KPIs so it
         // folds into the simple-average score below like any other non-null percent.
-        if (visibilityEnabled) kpiPercents['VISIBILITY'] = visAggregate(subtree).pct;
+        if (visibilityEnabled) {
+          kpiPercents['VISIBILITY'] = visAggregate(subtree).pct;
+          kpiStatuses['VISIBILITY'] = kpiPercents['VISIBILITY'] === null ? 'NO_TARGET' : 'OK';
+        }
         const scoreCodes = visibilityEnabled ? [...codes, 'VISIBILITY'] : codes;
         const nonNull = scoreCodes
           .map((c) => kpiPercents[c])
           .filter((v): v is number => v !== null);
-        const score = nonNull.length
-          ? Math.round(nonNull.reduce((a, b) => a + b, 0) / nonNull.length)
-          : null;
+        const score = flooredScore(nonNull);
+        const scoreStatus: ScoreStatus = score !== null ? 'OK'
+          : Object.values(kpiStatuses).includes('NO_DATA') ? 'NO_DATA' : 'NO_TARGET';
         return {
           id: m.id,
           name: m.user.name,
@@ -827,7 +891,9 @@ export class SalesService {
           kycPending: counts.kycPending,
           kycDone: counts.kycDone,
           kpiPercents,
+          kpiStatuses,
           score,
+          scoreStatus,
         };
       });
 
@@ -843,9 +909,9 @@ export class SalesService {
       const memberScores = ovMembers
         .map((m) => m.score)
         .filter((v): v is number => v !== null);
-      const avgScore = memberScores.length
-        ? Math.round(memberScores.reduce((a, b) => a + b, 0) / memberScores.length)
-        : null;
+      const avgScore = flooredScore(memberScores);
+      const avgScoreStatus: ScoreStatus = avgScore !== null ? 'OK'
+        : ovMembers.some((m) => m.scoreStatus === 'NO_DATA') ? 'NO_DATA' : 'NO_TARGET';
 
       return {
         mode: 'OVERVIEW',
@@ -859,6 +925,7 @@ export class SalesService {
           kycDone: rootAgg.kycDone,
           kycPending: rootAgg.kycPending,
           avgScore,
+          avgScoreStatus,
         },
         members: ovMembers,
         filterOptions,
@@ -928,7 +995,10 @@ export class SalesService {
 
     // ── SINGLE-KPI mode (shape unchanged; only `mode` is added for clean FE branching). ──────
     const sum = aggregate(rootSubtree, targetMap, achMap, kpiCode);
-    const summary = { outlets: sum.outlets, kycDone: sum.kycDone, kycPending: sum.kycPending, avgTargetPct: sum.pct };
+    const summary = {
+      outlets: sum.outlets, kycDone: sum.kycDone, kycPending: sum.kycPending, avgTargetPct: sum.pct,
+      avgTargetStatus: scoreStatusOf(sum.pct, sum.withTarget),
+    };
 
     const members = directReports.map((m) => {
       const agg = aggregate(memberSubtrees.get(m.id) ?? new Set<string>(), targetMap, achMap, kpiCode);
@@ -946,6 +1016,7 @@ export class SalesService {
         outletsAchieved: agg.achieved,
         outletsWithTarget: agg.withTarget,
         achievedPct: agg.pct,
+        achievedStatus: scoreStatusOf(agg.pct, agg.withTarget),
       };
     });
 
@@ -1095,11 +1166,12 @@ export class SalesService {
 
     // KPI catalogue for the requested outlet type. `unit` is carried so the FE dropdown can format
     // each KPI's values (INR → compact ₹, else the unit suffix).
-    const kpiDefs = await this.prisma.kpiDef.findMany({
+    // Achievement-only KPIs are never selectable / scored here (nor the primary fallback).
+    const kpiDefs = salesVisibleKpis(await this.prisma.kpiDef.findMany({
       where: { clientId: user.clientId, enabled: true },
-      select: { code: true, label: true, unit: true, isPrimary: true, order: true, ...KPI_SCOPE_SELECT },
+      select: { code: true, label: true, unit: true, isPrimary: true, order: true, achievementOnly: true, ...KPI_SCOPE_SELECT },
       orderBy: [{ order: 'asc' }, { code: 'asc' }],
-    });
+    }));
     const typeF = opts.outletType && opts.outletType !== 'ALL' ? opts.outletType : null;
     const progF = opts.program && opts.program !== 'ALL' ? opts.program : null;
     // The KPI set applicable to this view filter (outlet type AND program — APPLIES-TO D7), resolved
@@ -1117,12 +1189,14 @@ export class SalesService {
 
     const emptyBucket = () => ({
       monthlySale: 0,
+      monthlySaleUntargeted: 0,
       monthlyTarget: 0,
       targetMet: { achieved: 0 as number | null, withTarget: 0 as number | null, pct: null as number | null },
     });
     // last3Months mirrors the populated path: only the averaged ratio, so achieved/withTarget = null.
     const emptyLast3 = () => ({
       monthlySale: 0,
+      monthlySaleUntargeted: 0,
       monthlyTarget: 0,
       targetMet: { achieved: null as number | null, withTarget: null as number | null, pct: null as number | null },
     });
@@ -1168,8 +1242,14 @@ export class SalesService {
         const agg = aggregateTargetMet(rootSubtree, tMap, aMap, outletsByUser, passes, valueInScope);
         return {
           month: m,
+          // Targeted outlets only (owner 2026-11-27); sales at outlets without a target reported apart.
           monthlySale: agg.achievedSum,
+          monthlySaleUntargeted: agg.untargetedSum,
           monthlyTarget: agg.targetSum,
+          // For the 3-month average (round-3 #6): the STRICT targeted-only split for every month, so a month with
+          // no target never mixes its whole sale into the "vs target" average.
+          strictTargeted: agg.anyTargeted ? agg.achievedSum : null,
+          strictUntargeted: agg.anyTargeted ? agg.untargetedSum : (agg.achievedSum ?? 0),
           targetMet: { achieved: agg.achieved, withTarget: agg.withTarget, pct: agg.pct },
         };
       }),
@@ -1177,7 +1257,7 @@ export class SalesService {
     const byMonth = new Map(perMonth.map((p) => [p.month, p]));
     const bucketOf = (m: string) => {
       const p = byMonth.get(m)!;
-      return { monthlySale: p.monthlySale, monthlyTarget: p.monthlyTarget, targetMet: p.targetMet };
+      return { monthlySale: p.monthlySale, monthlySaleUntargeted: p.monthlySaleUntargeted, monthlyTarget: p.monthlyTarget, targetMet: p.targetMet };
     };
 
     // last3Months: monthlySale = mean of the 3 monthly sums; targetMet.pct = mean of the NON-NULL
@@ -1185,16 +1265,31 @@ export class SalesService {
     // the 3-month bucket exposes ONLY the averaged ratio (per spec); a mean of counts would not
     // reconcile with the averaged pct, so there is no honest single count to show for the window.
     const avg = (ns: number[]) => (ns.length ? ns.reduce((a, b) => a + b, 0) / ns.length : 0);
+    const both = perMonth.filter((p) => p.monthlyTarget > 0 && p.strictTargeted !== null);
     const nonNullPcts = perMonth
       .map((p) => p.targetMet.pct)
       .filter((v): v is number => v !== null);
     const last3Months = {
-      monthlySale: Math.round(avg(perMonth.map((p) => p.monthlySale))),
-      monthlyTarget: Math.round(avg(perMonth.map((p) => p.monthlyTarget))),
+      // One consistent rule across the 3 months: targeted-only sale per month (untargeted apart) — never a mix
+      // of targeted-only months and whole-sale months (round-3 #6).
+      // round-7 #2: sale AND target averaged over the SAME months — those with both a target and sales data (the
+      // outlet card's rule); none → null ("No sales yet"). EXACT averages: the card's formatter rounds them after
+      // its met check (never pre-rounded here).
+      monthlySale: both.length ? avg(both.map((p) => p.strictTargeted as number)) : null,
+      monthlySaleUntargeted: avg(perMonth.map((p) => p.strictUntargeted)),
+      // No month has both a target and data → the average of the TARGETED months' targets (round-8 #3), so the
+      // card shows the real target next to "No sales yet" instead of "—".
+      monthlyTarget: both.length
+        ? avg(both.map((p) => p.monthlyTarget))
+        : avg(perMonth.filter((p) => p.monthlyTarget > 0).map((p) => p.monthlyTarget)),
       targetMet: {
         achieved: null as number | null,
         withTarget: null as number | null,
-        pct: nonNullPcts.length ? Math.round(avg(nonNullPcts)) : null,
+        // Floored like every other target % (owner 2026-11-27) — a 99.7 average never reads 100.
+        pct: nonNullPcts.length ? Math.floor(avg(nonNullPcts)) : null,
+        // round-9 #6: explicit no-data signal for the pct-only bucket — some month had targeted outlets but no
+        // month had sales data → the card says "No sales yet" (like the other columns), never a bare "—".
+        noData: nonNullPcts.length === 0 && perMonth.some((p) => (p.targetMet.withTarget ?? 0) > 0),
       },
     };
 
@@ -1645,14 +1740,18 @@ export class SalesService {
     const month = this.reportMonth(period);
 
     const whereBase = { clientId: user.clientId, outletCode: { in: outletCodes } };
-    const [targetRows, achRows, kpiRows] = await Promise.all([
+    const [targetRows, achRows, allKpiRows] = await Promise.all([
       this.prisma.outletTarget.findMany({ where: { ...whereBase, month }, select: { outletCode: true, targetValues: true } }),
       this.prisma.outletSalesRecord.findMany({ where: { ...whereBase, month }, select: { outletCode: true, kpiValues: true } }),
       this.prisma.kpiDef.findMany({
         where: { clientId: user.clientId },
-        select: { code: true, label: true, unit: true, isPrimary: true, order: true, rollup: true, ...KPI_SCOPE_SELECT },
+        select: { code: true, label: true, unit: true, isPrimary: true, order: true, rollup: true, achievementOnly: true, ...KPI_SCOPE_SELECT },
       }),
     ]);
+    // Achievement-only KPIs (KpiDef.achievementOnly) never surface on a sales card — their stored keys are
+    // dropped below; a key with NO KpiDef still surfaces exactly as before.
+    const hiddenCodes = achievementOnlyCodes(allKpiRows);
+    const kpiRows = salesVisibleKpis(allKpiRows);
 
     // Per-outlet target/achieved maps — needed because the OUTLET_COUNT roll-up compares each
     // outlet's own target vs achieved, not just the tenant-wide sum.
@@ -1680,30 +1779,58 @@ export class SalesService {
     const codes = new Set<string>();
     // Restrict the KPI columns to the type's set ONLY when a type filter is active; with no filter,
     // keep the prior behaviour (any code present in the data surfaces, even one with no KpiDef).
-    for (const [oc, tv] of targetByOutlet) for (const c of kpiCodeKeys(tv)) if ((!typeF || allowedCodes.has(c)) && inScope(oc, c)) codes.add(c);
-    for (const [oc, kv] of achByOutlet) for (const c of kpiCodeKeys(kv)) if ((!typeF || allowedCodes.has(c)) && inScope(oc, c)) codes.add(c);
+    for (const [oc, tv] of targetByOutlet) for (const c of kpiCodeKeys(tv)) if (!hiddenCodes.has(c) && (!typeF || allowedCodes.has(c)) && inScope(oc, c)) codes.add(c);
+    for (const [oc, kv] of achByOutlet) for (const c of kpiCodeKeys(kv)) if (!hiddenCodes.has(c) && (!typeF || allowedCodes.has(c)) && inScope(oc, c)) codes.add(c);
 
     const kpis = [...codes].map((code) => {
       const meta = kpiMeta.get(code);
       const rollup = meta?.rollup === 'OUTLET_COUNT' ? 'OUTLET_COUNT' : 'SUM';
       let target = 0;
-      let achieved = 0;
+      let achieved: number | null = 0;
+      let untargetedAchieved: number | undefined;
       if (rollup === 'OUTLET_COUNT') {
         // Denominator = outlets that have a target for this KPI; numerator = those whose
         // achieved met/exceeded it. (The card then reads "X / Y outlets · Z%".)
+        let hasCountData = false;
         for (const oc of allOutletCodes) {
           if (!inScope(oc, code)) continue;
           const t = Number(targetByOutlet.get(oc)?.[code]) || 0;
           if (t <= 0) continue;
           target += 1;
-          if ((Number(achByOutlet.get(oc)?.[code]) || 0) >= t) achieved += 1;
+          const raw = achByOutlet.get(oc)?.[code];
+          if (raw !== undefined && raw !== null) hasCountData = true;
+          if (isTargetMet(Number(raw) || 0, t)) achieved += 1;
         }
+        // No achievement imported for any targeted outlet → null ("no data"), not "0 outlets met" (round-6 #6).
+        if (target > 0 && !hasCountData) achieved = null;
       } else {
-        // SUM — numerically identical to the prior sum-across-outlets behavior.
+        // SUM (owner 2026-11-27, same rule as the partner dashboard + group view): the "vs target" achieved
+        // counts ONLY outlets that have a target (> 0) for this KPI — sales at an outlet WITHOUT that target
+        // must not fill another outlet's target. Those sales are reported apart as `untargetedAchieved`. A KPI
+        // NO outlet has a target for sums every outlet's sales (a plain "so far" figure). No outlet reported a
+        // value at all → achieved = null ("No sales yet"), never a stated 0.
+        let tA = 0, uA = 0, anyTargeted = false, hasT = false, hasU = false;
         for (const oc of allOutletCodes) {
           if (!inScope(oc, code)) continue;
-          target +=Number(targetByOutlet.get(oc)?.[code]) || 0;
-          achieved += Number(achByOutlet.get(oc)?.[code]) || 0;
+          const t = Number(targetByOutlet.get(oc)?.[code]) || 0;
+          const raw = achByOutlet.get(oc)?.[code];
+          const has = raw !== undefined && raw !== null && Number.isFinite(Number(raw));
+          const a = has ? Number(raw) : 0;
+          if (t > 0) {
+            anyTargeted = true;
+            target += t;
+            tA += a;
+            hasT = hasT || has;
+          } else {
+            uA += a;
+            hasU = hasU || has;
+          }
+        }
+        if (anyTargeted) {
+          achieved = hasT ? tA : null;
+          if (hasU && uA !== 0) untargetedAchieved = uA;
+        } else {
+          achieved = hasT || hasU ? tA + uA : null;
         }
       }
       return {
@@ -1715,7 +1842,8 @@ export class SalesService {
         rollup,
         target,
         achieved,
-        pace: target > 0 ? achieved / target : null,
+        ...(untargetedAchieved !== undefined ? { untargetedAchieved } : {}),
+        pace: target > 0 && achieved !== null ? achieved / target : null,
       };
       // Configured KpiDef.order first; isPrimary + name as tiebreakers so tenants that never
       // set an order (all 0 — e.g. Deoleo) keep the prior primary-then-name order byte-identical.
@@ -1831,14 +1959,17 @@ export class SalesService {
     const month = this.reportMonth(period);
 
     const whereBase = { clientId, outletCode: { in: outletCodes }, month };
-    const [targetRows, achRows, kpiRows] = await Promise.all([
+    const [targetRows, achRows, allKpiRows] = await Promise.all([
       this.prisma.outletTarget.findMany({ where: whereBase, select: { outletCode: true, targetValues: true } }),
       this.prisma.outletSalesRecord.findMany({ where: whereBase, select: { outletCode: true, kpiValues: true } }),
       this.prisma.kpiDef.findMany({
         where: { clientId },
-        select: { code: true, label: true, unit: true, isPrimary: true, order: true, rollup: true, ...KPI_SCOPE_SELECT },
+        select: { code: true, label: true, unit: true, isPrimary: true, order: true, rollup: true, achievementOnly: true, ...KPI_SCOPE_SELECT },
       }),
     ]);
+    // Achievement-only KPIs: no column and no cell on the sales outlet tables (owner 2026-11-27).
+    const hiddenCodes = achievementOnlyCodes(allKpiRows);
+    const kpiRows = salesVisibleKpis(allKpiRows);
     // D6 multi-outlet table: an (outlet, KPI) cell where the KPI is out of the outlet's scope is "—"
     // (all-null). Unscoped KPIs have no predicate → every cell is read exactly as before.
     const kpiPred = new Map(kpiRows.map((k) => [k.code, kpiOutletPredicate(k)] as const));
@@ -1856,6 +1987,7 @@ export class SalesService {
       const kv = aIdx.get(code) ?? {};
       const kpis: Record<string, { target: number | null; achieved: number | null; pace: number | null }> = {};
       for (const c of new Set([...kpiCodeKeys(tv), ...kpiCodeKeys(kv)])) {
+        if (hiddenCodes.has(c)) continue;
         const pred = kpiPred.get(c);
         if (pred && !pred(facets?.get(code) ?? {})) {
           kpis[c] = { target: null, achieved: null, pace: null }; // KPI not applicable → "—"
@@ -1883,9 +2015,10 @@ export class SalesService {
     return months;
   }
 
-  /** An all-zero 6-month trend (no outlets in scope / no program match). */
+  /** An empty 6-month trend (no outlets in scope / no program match): target 0, achieved null (no sales data
+   *  — never a stated 0; round-5 #6). */
   private emptyTrend(latestMonth: string) {
-    return this.monthsEndingAt(latestMonth).map((month) => ({ month, target: 0, achieved: 0 }));
+    return this.monthsEndingAt(latestMonth).map((month) => ({ month, target: 0, achieved: null as number | null }));
   }
 
   /**
@@ -1935,22 +2068,48 @@ export class SalesService {
           if (t > 0) tByOutlet.set(r.outletCode, t);
         }
         const aByOutlet = new Map<string, number>();
-        for (const r of aRows) if (r.month === mo) aByOutlet.set(r.outletCode, valOf(r.kpiValues, kpiCode));
+        for (const r of aRows) {
+          if (r.month !== mo) continue;
+          const raw = ((r.kpiValues ?? {}) as Record<string, unknown>)[kpiCode];
+          if (raw === undefined || raw === null) continue; // no value for this KPI → "no data", not 0
+          aByOutlet.set(r.outletCode, valOf(r.kpiValues, kpiCode));
+        }
         let target = 0;
-        let achieved = 0;
+        let achieved: number | null = 0;
+        let hasData = false;
         for (const [oc, t] of tByOutlet) {
           target += 1;
-          if ((aByOutlet.get(oc) ?? 0) >= t) achieved += 1;
+          if (aByOutlet.has(oc)) hasData = true;
+          if (isTargetMet(aByOutlet.get(oc) ?? 0, t)) achieved += 1;
         }
+        // No data imported for any targeted outlet → null, never "0 outlets met" (round-6 #6).
+        if (target > 0 && !hasData) achieved = null;
         return { month: mo, target, achieved };
       });
     }
 
-    return months.map((mo) => ({
-      month: mo,
-      target:   tRows.filter((r) => r.month === mo).reduce((s, r) => s + valOf(r.targetValues, kpiCode), 0),
-      achieved: aRows.filter((r) => r.month === mo).reduce((s, r) => s + valOf(r.kpiValues, kpiCode), 0),
-    }));
+    // SUM (owner 2026-11-27, same rule as getTargets): achieved counts ONLY outlets with a target (> 0) for
+    // the KPI that month; a month in which NO outlet has a target sums every outlet's sales ("so far").
+    return months.map((mo) => {
+      const targeted = new Set<string>();
+      let target = 0;
+      for (const r of tRows) {
+        if (r.month !== mo) continue;
+        const t = valOf(r.targetValues, kpiCode);
+        target += t;
+        if (t > 0) targeted.add(r.outletCode);
+      }
+      // No counted outlet reported a value this month → achieved = null ("No sales yet", never a stated 0).
+      let achieved: number | null = null;
+      for (const r of aRows) {
+        if (r.month !== mo) continue;
+        if (!(targeted.size === 0 || targeted.has(r.outletCode))) continue;
+        const raw = ((r.kpiValues ?? {}) as Record<string, unknown>)[kpiCode];
+        if (raw === undefined || raw === null || !Number.isFinite(Number(raw))) continue;
+        achieved = (achieved ?? 0) + Number(raw);
+      }
+      return { month: mo, target, achieved };
+    });
   }
 
   /**
@@ -1973,10 +2132,11 @@ export class SalesService {
     outletType?: string,
   ) {
     const month = this.reportMonth();
-    const kpiRows = await this.prisma.kpiDef.findMany({
+    // Achievement-only KPIs are never trended on a sales chart (a request for one → the default KPI).
+    const kpiRows = salesVisibleKpis(await this.prisma.kpiDef.findMany({
       where: { clientId: user.clientId },
-      select: { code: true, label: true, unit: true, isPrimary: true, order: true, rollup: true, ...KPI_SCOPE_SELECT },
-    });
+      select: { code: true, label: true, unit: true, isPrimary: true, order: true, rollup: true, achievementOnly: true, ...KPI_SCOPE_SELECT },
+    }));
     // A single-outlet view is a RAW per-outlet series → force SUM (and ignore program + outletType).
     const singleOutlet = !!outlet;
     // Per-type/program KPI SET for the DASHBOARD view: trend only a KPI applicable to the requested
@@ -2209,11 +2369,12 @@ export class SalesService {
     // ── 5. The primary KPI (isPrimary, else the first KpiDef). ────────────────
     // orderBy code so the pick is DETERMINISTIC even if a tenant mis-configures
     // more than one isPrimary KpiDef (otherwise `find` would depend on row order).
-    const kpiDefs = await this.prisma.kpiDef.findMany({
+    // Achievement-only KPIs are never the leaderboard primary (salesVisibleKpis — owner 2026-11-27).
+    const kpiDefs = salesVisibleKpis(await this.prisma.kpiDef.findMany({
       where: { clientId: user.clientId },
-      select: { code: true, isPrimary: true, ...KPI_SCOPE_SELECT },
+      select: { code: true, isPrimary: true, achievementOnly: true, ...KPI_SCOPE_SELECT },
       orderBy: { code: 'asc' },
-    });
+    }));
     const primaryDef = kpiDefs.find((k) => k.isPrimary) ?? kpiDefs[0];
     const primaryCode = primaryDef?.code ?? null;
     // APPLIES-TO D7: the leaderboard keeps the TENANT primary but skips outlets where it is out of
@@ -2271,16 +2432,33 @@ export class SalesService {
       return codes.size;
     };
 
-    // round(100 * achieved / target), or 0 when target sum is 0 (never /0).
+    // Achievement summed over TARGETED outlets only (an outlet with a target > 0 for the primary KPI) —
+    // sales at an outlet without that target never fill another outlet's target (owner 2026-11-27, same rule
+    // as getTargets). `ratio` = the EXACT achieved ÷ target (ranking sorts on it, so 99.9% never ties 99.0%);
+    // `pct` = floor(100 × ratio), never below 0 (display). 0 / no target when the target sum is 0 (never /0).
     const pctFor = (
       candidateId: string,
       targets: Map<string, number>,
       ach: Map<string, number>,
-    ): { pct: number; hasTarget: boolean } => {
+    ): { pct: number | null; ratio: number; hasTarget: boolean; status: LeaderboardStatus } => {
+      // round-7 #3: no target → pct null + NO_TARGET; targets but no data imported → pct null + NO_DATA. Both
+      // rank LAST (ratio −∞) and render neutral ("—" / "No sales yet") — never a stated 0%.
       const sumTarget = sumSubtree(candidateId, targets);
-      if (sumTarget === 0) return { pct: 0, hasTarget: false };
-      const sumAchieved = sumSubtree(candidateId, ach);
-      return { pct: Math.round((100 * sumAchieved) / sumTarget), hasTarget: true };
+      if (sumTarget === 0) return { pct: null, ratio: Number.NEGATIVE_INFINITY, hasTarget: false, status: 'NO_TARGET' };
+      const subtreeIds = descendantSalesUserIds(candidateId, edges);
+      let sumAchieved = 0;
+      let hasData = false;
+      for (const sid of subtreeIds) {
+        for (const code of scoredCodesByUser.get(sid) ?? []) {
+          if ((targets.get(code) ?? 0) > 0) {
+            if (ach.has(code)) hasData = true;
+            sumAchieved += ach.get(code) ?? 0;
+          }
+        }
+      }
+      if (!hasData) return { pct: null, ratio: Number.NEGATIVE_INFINITY, hasTarget: true, status: 'NO_DATA' };
+      const ratio = snap6(sumAchieved) / snap6(sumTarget);
+      return { pct: flooredTargetPct(sumAchieved, sumTarget), ratio, hasTarget: true, status: 'OK' };
     };
 
     // ── 7. Build current + previous rankings over the SAME population. ────────
@@ -2288,10 +2466,14 @@ export class SalesService {
       userId: string;
       name: string;
       territory: string;
-      achievementPct: number;
+      achievementPct: number | null;
+      status: LeaderboardStatus;
+      /** Exact ratios — the SORT keys (display stays floored). */
+      currRatio: number;
+      prevRatio: number;
       activeOutlets: number;
       hadPrevTarget: boolean;
-      prevPct: number;
+      prevPct: number | null;
       isMe: boolean;
     };
 
@@ -2304,6 +2486,9 @@ export class SalesService {
         // ZNM ancestor name (owner's zone proxy); fall back to the rep's own region/zone.
         territory: znmTerritory(c.id) || c.region || c.zone || '',
         achievementPct: curr.pct,
+        status: curr.status,
+        currRatio: curr.ratio,
+        prevRatio: prev.ratio,
         activeOutlets: subtreeOutletCount(c.id),
         hadPrevTarget: prev.hasTarget,
         prevPct: prev.pct,
@@ -2311,16 +2496,18 @@ export class SalesService {
       };
     });
 
-    // Ranking comparator (shared by both months): achievementPct desc,
+    // Ranking comparator (shared by both months): EXACT achievement ratio desc (re-audit #9 — never the
+    // floored display %),
     // tie-break activeOutlets desc, then name asc.
+    // Ratios may be −∞ (nothing to score) — compare explicitly so two −∞ never yield NaN; those rank last.
     const byScore = (a: { pct: number; activeOutlets: number; name: string }, b: typeof a) =>
-      b.pct - a.pct || b.activeOutlets - a.activeOutlets || a.name.localeCompare(b.name);
+      (a.pct === b.pct ? 0 : b.pct > a.pct ? 1 : -1) || b.activeOutlets - a.activeOutlets || a.name.localeCompare(b.name);
 
     // Current-month rank: 1-based position in the sorted population.
     const currentSorted = [...computed].sort((a, b) =>
       byScore(
-        { pct: a.achievementPct, activeOutlets: a.activeOutlets, name: a.name },
-        { pct: b.achievementPct, activeOutlets: b.activeOutlets, name: b.name },
+        { pct: a.currRatio, activeOutlets: a.activeOutlets, name: a.name },
+        { pct: b.currRatio, activeOutlets: b.activeOutlets, name: b.name },
       ),
     );
     const currRankByUser = new Map<string, number>();
@@ -2331,26 +2518,36 @@ export class SalesService {
     // identical, only the score changes).
     const previousSorted = [...computed].sort((a, b) =>
       byScore(
-        { pct: a.prevPct, activeOutlets: a.activeOutlets, name: a.name },
-        { pct: b.prevPct, activeOutlets: b.activeOutlets, name: b.name },
+        { pct: a.prevRatio, activeOutlets: a.activeOutlets, name: a.name },
+        { pct: b.prevRatio, activeOutlets: b.activeOutlets, name: b.name },
       ),
     );
     const prevRankByUser = new Map<string, number>();
     previousSorted.forEach((c, i) => prevRankByUser.set(c.userId, i + 1));
 
     // ── 8. Map to SalesEntry[], already sorted best-first, with `change`. ─────
-    const entries: SalesEntry[] = currentSorted.map((c) => {
+    const entries: SalesEntry[] = currentSorted.map((c, i) => {
       const currRank = currRankByUser.get(c.userId)!;
       // No prior-month target data in the subtree → change = 0.
-      const change = c.hadPrevTarget ? prevRankByUser.get(c.userId)! - currRank : 0;
+      // No rank change unless BOTH months were scored (round-8 #7): last month NO_TARGET / NO_DATA → change 0.
+      const change = c.hadPrevTarget && c.prevPct !== null && c.achievementPct !== null
+        ? prevRankByUser.get(c.userId)! - currRank : 0;
+      const above = i > 0 ? currentSorted[i - 1] : null;
+      // Exact gap in % points, ceil to 0.1 (snapped so binary noise never adds a phantom 0.1); tied → null.
+      // Only between two SCORED reps (a no-target / no-data rep has no meaningful gap — round-7 #3).
+      const scored = !!above && Number.isFinite(above.currRatio) && Number.isFinite(c.currRatio);
+      const rawGap = scored ? snap6((above!.currRatio - c.currRatio) * 100) : 0;
+      const gapToNextPct = c.isMe && above && rawGap > 0 ? Math.ceil(snap6(rawGap * 10)) / 10 : c.isMe ? null : undefined;
       return {
         userId: c.userId,
         name: c.name,
         territory: c.territory,
         achievementPct: c.achievementPct,
+        status: c.status,
         activeOutlets: c.activeOutlets,
         change,
         isMe: c.isMe,
+        ...(gapToNextPct !== undefined ? { gapToNextPct } : {}),
       };
     });
 
@@ -2388,9 +2585,14 @@ export class SalesService {
       if (!kpiCodeKeys(obj).includes(primaryCode)) return 0;
       return Number(obj[primaryCode]) || 0;
     };
+    // Only rows that CARRY the KPI enter the map, so `map.has(code)` means "data was imported" (round-6 #6:
+    // "0 outlets met" vs "no data" are distinguishable). Sums are unchanged (an absent KPI contributed 0).
     const accumulate = (rows: { outletCode: string; v: unknown }[]): Map<string, number> => {
       const m = new Map<string, number>();
-      for (const r of rows) m.set(r.outletCode, (m.get(r.outletCode) ?? 0) + primaryOf(r.v));
+      for (const r of rows) {
+        if (!kpiCodeKeys((r.v ?? {}) as Record<string, unknown>).includes(primaryCode)) continue;
+        m.set(r.outletCode, (m.get(r.outletCode) ?? 0) + primaryOf(r.v));
+      }
       return m;
     };
     return [

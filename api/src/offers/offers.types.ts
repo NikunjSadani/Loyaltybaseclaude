@@ -43,7 +43,10 @@ export interface OfferProgress {
   kpiName: string;
   unit: string;
   target: number | null;
-  achieved: number;
+  /** null ⇒ no counted outlet reported a value this month ("No sales yet"). */
+  achieved: number | null;
+  /** Sales at matching outlets WITHOUT this KPI's target — never part of achieved / pct (shown apart). */
+  untargetedAchieved?: number;
   pct: number | null;
   unlocked: boolean;
 }

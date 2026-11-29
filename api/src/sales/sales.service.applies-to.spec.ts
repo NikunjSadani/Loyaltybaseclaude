@@ -299,10 +299,10 @@ describe('SalesService — APPLIES-TO scope', () => {
     it('trade-comparison: monthly sale / target / target-met exclude the out-of-scope outlet', async () => {
       primeTeam(legacy);
       const res: any = await service.getTradeComparison(caller, {});
-      expect(res.buckets.current).toEqual({ monthlySale: 100, monthlyTarget: 100, targetMet: { achieved: 1, withTarget: 1, pct: 100 } });
+      expect(res.buckets.current).toEqual({ monthlySale: 100, monthlySaleUntargeted: 0, monthlyTarget: 100, targetMet: { achieved: 1, withTarget: 1, pct: 100 } });
       primeTeam(open);
       const un: any = await service.getTradeComparison(caller, {});
-      expect(un.buckets.current).toEqual({ monthlySale: 100, monthlyTarget: 200, targetMet: { achieved: 1, withTarget: 2, pct: 50 } });
+      expect(un.buckets.current).toEqual({ monthlySale: 100, monthlySaleUntargeted: 0, monthlyTarget: 200, targetMet: { achieved: 1, withTarget: 2, pct: 50 } });
     });
 
     function primeHero(kpis: unknown[]) {

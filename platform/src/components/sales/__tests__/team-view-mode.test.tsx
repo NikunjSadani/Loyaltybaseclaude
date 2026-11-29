@@ -124,6 +124,56 @@ describe('TeamViewScreen — OVERVIEW vs SINGLE', () => {
     expect(await screen.findByText('72%')).toBeInTheDocument();
   });
 
+  it('round-6 #6: targets but no achievement imported → "No sales yet", never "0/5 hit target"', async () => {
+    currentSearch = 'kpi=PRIMARY_SALES';
+    stubFetch({ ...SINGLE_PAYLOAD, members: [{ ...SINGLE_PAYLOAD.members[0], outletsAchieved: null, achievedPct: null }] });
+    render(<TeamViewScreen />);
+    expect(await screen.findByTestId('team-member-no-sales')).toHaveTextContent('No sales yet');
+    expect(screen.queryByText(/hit target/)).not.toBeInTheDocument();
+  });
+
+  it('round-9 #2: OVERVIEW — a null KPI / score / average says "No sales yet" for NO_DATA and "—" for NO_TARGET', async () => {
+    stubFetch({
+      ...OVERVIEW_PAYLOAD,
+      summary: { ...OVERVIEW_PAYLOAD.summary, avgScore: null, avgScoreStatus: 'NO_DATA' },
+      members: [
+        { ...OVERVIEW_PAYLOAD.members[0], kpiPercents: { PRIMARY_SALES: null, SECONDARY_SALES: null },
+          kpiStatuses: { PRIMARY_SALES: 'NO_DATA', SECONDARY_SALES: 'NO_TARGET' }, score: null, scoreStatus: 'NO_DATA' },
+        { ...OVERVIEW_PAYLOAD.members[1], kpiPercents: { PRIMARY_SALES: null, SECONDARY_SALES: null },
+          kpiStatuses: { PRIMARY_SALES: 'NO_TARGET', SECONDARY_SALES: 'NO_TARGET' }, score: null, scoreStatus: 'NO_TARGET' },
+      ],
+    });
+    render(<TeamViewScreen />);
+    expect((await screen.findByTestId('team-kpi-chip-m-low-PRIMARY_SALES')).textContent).toBe('No sales yet');
+    expect(screen.getByTestId('team-kpi-chip-m-low-SECONDARY_SALES').textContent).toBe('—');
+    expect(screen.getByTestId('team-kpi-chip-m-high-PRIMARY_SALES').textContent).toBe('—');
+    // Score badges: Zoe (targets, no data) → "No sales yet"; Amy (no targets) → "—". Never a red 0%.
+    const zoe = screen.getByText('Zoe Low').parentElement as HTMLElement;
+    const amy = screen.getByText('Amy High').parentElement as HTMLElement;
+    expect(zoe.textContent).toContain('No sales yet');
+    expect(amy.textContent).not.toContain('No sales yet');
+    expect(amy.textContent).toContain('—');
+    expect(document.body.textContent).not.toMatch(/0%/);
+    // Avg Score card follows its status.
+    const avg = screen.getByText('Avg Score').parentElement as HTMLElement;
+    expect(avg.textContent).toContain('No sales yet');
+  });
+
+  it('round-9 #2/#7: SINGLE — NO_DATA badge says "No sales yet" once (no repeat in the meta line); avg follows status', async () => {
+    currentSearch = 'kpi=PRIMARY_SALES';
+    stubFetch({ ...SINGLE_PAYLOAD,
+      summary: { ...SINGLE_PAYLOAD.summary, avgTargetPct: null, avgTargetStatus: 'NO_TARGET' },
+      members: [{ ...SINGLE_PAYLOAD.members[0], outletsAchieved: null, achievedPct: null, achievedStatus: 'NO_DATA' }] });
+    render(<TeamViewScreen />);
+    const name = await screen.findByText('Zoe Low');
+    expect((name.parentElement as HTMLElement).textContent).toContain('No sales yet');
+    expect(screen.queryByTestId('team-member-no-sales')).not.toBeInTheDocument();
+    expect(screen.getAllByText('No sales yet')).toHaveLength(1);
+    const avg = screen.getByText('Avg Target').parentElement as HTMLElement;
+    expect(avg.textContent).toContain('—');
+    expect(avg.textContent).not.toContain('No sales yet');
+  });
+
   it('MV4: KPI Pill lists Overview first; default selection = Overview', async () => {
     stubFetch(OVERVIEW_PAYLOAD);
     render(<TeamViewScreen />);

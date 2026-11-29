@@ -5,7 +5,7 @@ import { TenantSettingsService } from '../tenant/tenant-settings.service';
 import { TenantService } from '../tenant/tenant.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { resolveGroupParentByPhone } from '../common/partner-group.helper';
-import { kpiCodeKeys, NAMES_KEY } from '../targets/targets.helpers';
+import { kpiCodeKeys, NAMES_KEY, salesVisibleKpis, achievementOnlyCodes } from '../targets/targets.helpers';
 import { ListPartnerTargetsQueryDto } from './dto/partner.dto';
 import { GroupVisibilityQueryDto } from './dto/group.dto';
 import { istMonthKey, istDateKey } from '../common/ist-date';
@@ -289,7 +289,7 @@ export class GroupService {
 
     const whereBase = { clientId, month, outletCode: { in: outletCodes } };
 
-    const [targetRows, achievementRows, kpiRows] = await Promise.all([
+    const [targetRows, achievementRows, allKpiRows] = await Promise.all([
       this.prisma.outletTarget.findMany({
         where: whereBase,
         select: { outletCode: true, outletName: true, targetValues: true },
@@ -301,11 +301,15 @@ export class GroupService {
       this.prisma.kpiDef.findMany({
         where: { clientId },
         select: {
-          code: true, label: true, unit: true, isPrimary: true, order: true, enabled: true,
+          code: true, label: true, unit: true, isPrimary: true, order: true, enabled: true, achievementOnly: true,
           outletType: true, outletTypes: true, programs: true, subPrograms: true,
         },
       }),
     ]);
+    // Achievement-only KPIs are never shown to a partner — no row, no group total, no primary fallback
+    // (owner 2026-11-27). A stored code with NO KpiDef still surfaces as before.
+    const hiddenCodes = achievementOnlyCodes(allKpiRows);
+    const kpiRows = salesVisibleKpis(allKpiRows);
     // D6 primary fallback considers ENABLED KPIs only (a disabled KPI must never become an outlet's
     // primary). Labels / units / flags still resolve over every KpiDef, exactly as before.
     const enabledKpiRows = kpiRows.filter((k) => k.enabled !== false);
@@ -323,11 +327,18 @@ export class GroupService {
 
     const allOutletCodes = new Set([...targetIndex.keys(), ...achievementIndex.keys()]);
 
-    // Group total accumulator per KPI code — sum of each outlet's target/achieved. `hasTarget`/
-    // `hasAchieved` distinguish a genuine 0 sum from "no rows on that side" (→ null, not a fake 0).
+    // Group total accumulator per KPI code. `hasTarget`/`hasAchieved` distinguish a genuine 0 sum from
+    // "no rows on that side" (→ null, not a fake 0). The "vs target" achievement sums ONLY outlets that
+    // have a target (> 0) for the KPI — sales at an outlet without that target must not fill another
+    // outlet's target (owner 2026-11-27; same rule as the partner dashboard). Those sales are kept apart in
+    // `untargeted` and surfaced as `untargetedAchieved`. A KPI NO outlet has a target for sums every
+    // outlet's achieved (a plain "so far" figure), exactly as before.
     const groupAccum = new Map<
       string,
-      { target: number; achieved: number; hasTarget: boolean; hasAchieved: boolean }
+      {
+        target: number; achieved: number; hasTarget: boolean; hasAchieved: boolean;
+        anyTargeted: boolean; untargeted: number; hasUntargeted: boolean;
+      }
     >();
 
     const outletResults = [...allOutletCodes].sort().map((outletCode) => {
@@ -342,6 +353,7 @@ export class GroupService {
       const facets = facetsByCode.get(outletCode) ?? {};
       const allKpiCodes = new Set(
         [...kpiCodeKeys(targetValues), ...kpiCodeKeys(kpiValues)].filter((code) => {
+          if (hiddenCodes.has(code)) return false;
           const def = kpiDefByCode.get(code);
           return !def || kpiAppliesToOutlet(def, facets); // D6: hide an out-of-scope KPI
         }),
@@ -356,14 +368,24 @@ export class GroupService {
         if (target !== null && target !== 0 && achieved !== null) pace = achieved / target;
 
         // Accumulate group totals (only numeric values count — a missing side stays "absent").
-        const acc = groupAccum.get(code) ?? { target: 0, achieved: 0, hasTarget: false, hasAchieved: false };
+        const acc = groupAccum.get(code) ?? {
+          target: 0, achieved: 0, hasTarget: false, hasAchieved: false,
+          anyTargeted: false, untargeted: 0, hasUntargeted: false,
+        };
+        const targeted = typeof target === 'number' && target > 0;
         if (typeof target === 'number') {
           acc.target += target;
           acc.hasTarget = true;
+          if (targeted) acc.anyTargeted = true;
         }
         if (typeof achieved === 'number') {
-          acc.achieved += achieved;
-          acc.hasAchieved = true;
+          if (targeted) {
+            acc.achieved += achieved;
+            acc.hasAchieved = true;
+          } else {
+            acc.untargeted += achieved;
+            acc.hasUntargeted = true;
+          }
         }
         groupAccum.set(code, acc);
 
@@ -389,10 +411,16 @@ export class GroupService {
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([code, acc]) => {
         const target = acc.hasTarget ? acc.target : null;
-        const achieved = acc.hasAchieved ? acc.achieved : null;
+        // Targeted → targeted-outlets-only achievement; no outlet targeted → every outlet's sales ("so far").
+        const achieved = acc.anyTargeted
+          ? (acc.hasAchieved ? acc.achieved : null)
+          : (acc.hasAchieved || acc.hasUntargeted ? acc.achieved + acc.untargeted : null);
         let pace: number | null = null;
         if (target !== null && target !== 0 && achieved !== null) pace = achieved / target;
+        const untargeted =
+          acc.anyTargeted && acc.hasUntargeted && acc.untargeted !== 0 ? { untargetedAchieved: acc.untargeted } : {};
         return {
+          ...untargeted,
           code,
           name: kpiLabel.get(code) || code,
           target,

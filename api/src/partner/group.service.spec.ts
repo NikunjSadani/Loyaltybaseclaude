@@ -432,6 +432,44 @@ describe('GroupService.getTargetsRollup', () => {
     expect(outletWhere).toEqual({ parentId: 'parent1', clientId: 'deoleo', deletedAt: null });
   });
 
+  it('group "vs target" totals sum achievement over TARGETED outlets only; untargeted sales reported apart (owner 2026-11-27)', async () => {
+    mockPrisma.channelPartner.findFirst
+      .mockResolvedValueOnce({ id: 'parent1' })
+      .mockResolvedValueOnce({ groupId: 'parent1' })
+      .mockResolvedValueOnce({ businessName: 'Group HQ', ownerName: 'Big Boss' });
+    mockPrisma.outlet.findMany.mockResolvedValueOnce([
+      { outletCode: 'OUT-1', outletType: { code: 'RETAIL' } },
+      { outletCode: 'OUT-2', outletType: { code: 'RETAIL' } },
+      { outletCode: 'OUT-3', outletType: { code: 'RETAIL' } },
+    ]);
+    // SALES: OUT-1 targeted (1,000 / 500); OUT-2 has NO target (2,000 sales); OUT-3 target 0 (300 sales).
+    // GATE: no outlet has a target → plain "so far" sum, no untargeted split.
+    mockPrisma.outletTarget.findMany.mockResolvedValueOnce([
+      { outletCode: 'OUT-1', outletName: 'A', targetValues: { SALES: 1000 } },
+      { outletCode: 'OUT-3', outletName: 'C', targetValues: { SALES: 0 } },
+    ]);
+    mockPrisma.outletSalesRecord.findMany.mockResolvedValueOnce([
+      { outletCode: 'OUT-1', kpiValues: { SALES: 500, GATE: 10 } },
+      { outletCode: 'OUT-2', kpiValues: { SALES: 2000, GATE: 20 } },
+      { outletCode: 'OUT-3', kpiValues: { SALES: 300 } },
+    ]);
+    mockPrisma.kpiDef.findMany.mockResolvedValueOnce([
+      { code: 'SALES', label: 'Sales', unit: 'INR', isPrimary: true },
+      { code: 'GATE', label: 'Gate', unit: 'INR', isPrimary: false },
+    ]);
+
+    const result = await makeService().getTargetsRollup(user, { period: '2026-05' });
+    if (!result.available) throw new Error('unreachable');
+    const sales = result.kpiTotals.find((k: any) => k.code === 'SALES')!;
+    expect(sales).toMatchObject({ target: 1000, achieved: 500, pace: 0.5, untargetedAchieved: 2300 });
+    const gate = result.kpiTotals.find((k: any) => k.code === 'GATE')!;
+    expect(gate).toMatchObject({ target: null, achieved: 30, pace: null });
+    expect(gate).not.toHaveProperty('untargetedAchieved');
+    // Per-outlet rows are unchanged (each outlet's own raw figures).
+    expect(result.outlets.find((o: any) => o.outletCode === 'OUT-2')!.kpis.find((k: any) => k.code === 'SALES'))
+      .toMatchObject({ target: null, achieved: 2000 });
+  });
+
   it('defaults to the most-recent month with target data when no period is given', async () => {
     mockPrisma.channelPartner.findFirst
       .mockResolvedValueOnce({ id: 'parent1' })
@@ -784,5 +822,58 @@ describe('GroupService.getTargetsRollup — APPLIES-TO KPI scope', () => {
     if (!r.available) throw new Error('unreachable');
     const two = r.outlets.find((o: any) => o.outletCode === 'OUT-2')!;
     expect(two.kpis.map((k: any) => [k.code, k.isPrimary])).toEqual([['B', true]]);
+  });
+});
+
+// Achievement-only KPIs are never shown to a partner (owner, platform-wide, 2026-11-27).
+describe('GroupService.getTargetsRollup — achievement-only KPIs hidden', () => {
+  const u = { outletType: null, outletTypes: [], programs: [], subPrograms: [] };
+  function prime(kpis: unknown[]) {
+    mockPrisma.channelPartner.findFirst
+      .mockResolvedValueOnce({ id: 'parent1' })
+      .mockResolvedValueOnce({ groupId: 'parent1' })
+      .mockResolvedValueOnce({ businessName: 'HQ', ownerName: 'Boss' });
+    mockPrisma.outlet.findMany.mockResolvedValueOnce([
+      { outletCode: 'OUT-1', programName: 'RLP', programCategory: null, outletType: { code: 'SSS' } },
+      { outletCode: 'OUT-2', programName: 'BSC', programCategory: null, outletType: { code: 'SSS' } },
+    ]);
+    mockPrisma.outletTarget.findMany.mockResolvedValueOnce([
+      { outletCode: 'OUT-1', outletName: 'One', targetValues: { PRI: 100, B: 10 } },
+      { outletCode: 'OUT-2', outletName: 'Two', targetValues: { PRI: 200, B: 20 } },
+    ]);
+    mockPrisma.outletSalesRecord.findMany.mockResolvedValueOnce([
+      { outletCode: 'OUT-1', kpiValues: { PRI: 50, 'FB1 CASES': 4 } },
+      { outletCode: 'OUT-2', kpiValues: { 'FB1 CASES': 6 } },
+    ]);
+    mockPrisma.kpiDef.findMany.mockResolvedValueOnce(kpis);
+  }
+  const cases = { code: 'FB1 CASES', label: 'FB1 Cases', unit: 'cases', isPrimary: false, order: 0, enabled: true, ...u };
+
+  it('drops the achievement-only KPI from every outlet row, the group totals and the primary fallback', async () => {
+    prime([
+      { code: 'PRI', label: 'Pri', unit: '', isPrimary: true, order: 1, enabled: true, ...u, programs: ['RLP'] },
+      { ...cases, achievementOnly: true },
+      { code: 'B', label: 'B', unit: '', isPrimary: false, order: 2, enabled: true, ...u },
+    ]);
+    const r: any = await makeService().getTargetsRollup(user, { period: '2026-05' });
+    if (!r.available) throw new Error('unreachable');
+    const one = r.outlets.find((o: any) => o.outletCode === 'OUT-1')!;
+    const two = r.outlets.find((o: any) => o.outletCode === 'OUT-2')!;
+    expect(one.kpis.map((k: any) => [k.code, k.isPrimary])).toEqual([['PRI', true], ['B', false]]);
+    expect(two.kpis.map((k: any) => [k.code, k.isPrimary])).toEqual([['B', true]]); // never FB1 CASES (order 0)
+    expect(r.kpiTotals.map((k: any) => k.code)).toEqual(['B', 'PRI']);
+  });
+
+  it('no achievement-only KPI (Deoleo-like) → the same KPI shows everywhere, as before', async () => {
+    prime([
+      { code: 'PRI', label: 'Pri', unit: '', isPrimary: true, order: 1, enabled: true, ...u, programs: ['RLP'] },
+      { ...cases, achievementOnly: false },
+      { code: 'B', label: 'B', unit: '', isPrimary: false, order: 2, enabled: true, ...u },
+    ]);
+    const r: any = await makeService().getTargetsRollup(user, { period: '2026-05' });
+    if (!r.available) throw new Error('unreachable');
+    const two = r.outlets.find((o: any) => o.outletCode === 'OUT-2')!;
+    expect(two.kpis.map((k: any) => [k.code, k.isPrimary])).toEqual([['B', false], ['FB1 CASES', true]]);
+    expect(r.kpiTotals.map((k: any) => k.code)).toEqual(['B', 'FB1 CASES', 'PRI']);
   });
 });

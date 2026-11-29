@@ -15,6 +15,13 @@ import { api, type ApiResponse } from '@/lib/api-client';
 /** Sentinel KPI value selecting the all-KPI OVERVIEW mode (the default). */
 export const OVERVIEW_KPI = 'OVERVIEW';
 
+/** Why a team-view % is null — NO_TARGET ("—") vs NO_DATA ("No sales yet"); OK when shown (round-9 #2). */
+export type TeamScoreStatus = 'OK' | 'NO_TARGET' | 'NO_DATA';
+/** The text for a null team-view %. */
+export function noScoreText(status?: TeamScoreStatus): string {
+  return status === 'NO_DATA' ? 'No sales yet' : '—';
+}
+
 export interface TeamViewKpi {
   code: string;
   label: string;
@@ -40,8 +47,11 @@ export interface OverviewMember {
   kycPending: number;
   /** Achievement % per KPI code; null = no targeted outlets for that KPI. */
   kpiPercents: Record<string, number | null>;
+  /** Why a % is null (round-9 #2): NO_TARGET → "—", NO_DATA → "No sales yet". Optional for older payloads. */
+  kpiStatuses?: Record<string, TeamScoreStatus>;
   /** Overall score across KPIs; null = nothing to score. */
   score: number | null;
+  scoreStatus?: TeamScoreStatus;
 }
 
 export interface OverviewResponse {
@@ -49,7 +59,7 @@ export interface OverviewResponse {
   member: { id: string; name: string; roleLabel: string } | null;
   /** Ordered KPI columns to render in each member's grid. */
   kpis: TeamViewKpi[];
-  summary: { outlets: number; kycDone: number; kycPending: number; avgScore: number | null };
+  summary: { outlets: number; kycDone: number; kycPending: number; avgScore: number | null; avgScoreStatus?: TeamScoreStatus };
   members: OverviewMember[];
   filterOptions: TeamFilterOptions;
 }
@@ -67,16 +77,18 @@ export interface TeamViewMember {
   outlets: number;
   kycDone: number;
   kycPending: number;
-  outletsAchieved: number;
+  /** null = targets exist but no achievement was imported yet ("No sales yet"), not "0 met". */
+  outletsAchieved: number | null;
   outletsWithTarget: number;
   /** % of (KYC-approved, filtered, with-a-target) outlets that hit the KPI target; null = no targeted outlets. */
   achievedPct: number | null;
+  achievedStatus?: TeamScoreStatus;
 }
 
 export interface SingleResponse {
   mode: 'SINGLE';
   member: { id: string; name: string; roleLabel: string; role: string; level: number } | null;
-  summary: { outlets: number; kycDone: number; kycPending: number; avgTargetPct: number | null };
+  summary: { outlets: number; kycDone: number; kycPending: number; avgTargetPct: number | null; avgTargetStatus?: TeamScoreStatus };
   members: TeamViewMember[];
   filterOptions: TeamFilterOptions;
   kpiCode: string | null;

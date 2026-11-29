@@ -19,12 +19,14 @@ import {
 } from '@/lib/banner';
 import { formatPoints } from '@/lib/utils';
 import { formatSignedPoints, negativeBalanceNote } from '@/lib/wallet-negative';
-import { formatInrCompact, formatCompact, isInrUnit, formatKpiAmount, formatKpiSoFar } from '@/lib/format-inr';
+import { formatInrCompact, isInrUnit } from '@/lib/format-inr';
+import { fmtAchieved, fmtAchievedWithUnit, fmtTarget, fmtTargetWithUnit, fmtSoFar, displayPct, targetStatus, hasDisplayedAmount, formatTargetPair, formatPairLine } from '@/lib/target-display';
+import { TargetStatusLine } from '@/components/target-status-line';
 import type { PayoutLedgerEntry } from '@/types';
-import { buildCasesToGoMsg, classifyPaceGap, fmtKpiNum, fmtRemaining, remainingOf } from '@/lib/pace';
+import { classifyPaceGap } from '@/lib/pace';
 import { getGifsySettings } from '@/lib/gifsy-settings';
 import type { OutletType } from '@/lib/partner-session';
-import { pct, pctColor, pctBarColor, currentPeriod } from '@/lib/targets';
+import { pctColor, pctBarColor, currentPeriod } from '@/lib/targets';
 import { loadPortalSchemes, statusOf } from '@/app/partner/schemes/portal-api';
 import { formatLastUpdated, getLastSalesUploadDate } from '@/lib/sales-upload-utils';
 import { authHeader } from '@/lib/api-client';
@@ -77,37 +79,6 @@ interface AggKpi {
   untargetedAchieved?: number;
 }
 
-/**
- * FLAG-OFF aggregation (partnerDashboardV2 OFF — Deoleo): each KPI's target + achieved summed across ALL
- * outlets (null → 0). Exactly the pre-v2-aggregation code; do not change without the owner (Deoleo is live).
- */
-function aggregateKpisPlain(outlets: ReadonlyArray<{ kpis: ApiKpi[] }>): AggKpi[] {
-  const order: string[] = [];
-  const byCode = new Map<string, AggKpi>();
-  for (const outlet of outlets) {
-    for (const k of outlet.kpis) {
-      const existing = byCode.get(k.code);
-      if (existing) {
-        existing.target   += k.target   ?? 0;
-        existing.achieved += k.achieved ?? 0;
-        existing.isPrimary = existing.isPrimary || k.isPrimary;
-        existing.hasAchieved = existing.hasAchieved || (k.achieved !== null && k.achieved !== undefined);
-      } else {
-        order.push(k.code);
-        byCode.set(k.code, {
-          code:      k.code,
-          name:      k.name,
-          unit:      k.unit ?? 'cases',
-          isPrimary: k.isPrimary,
-          target:    k.target   ?? 0,
-          achieved:  k.achieved ?? 0,
-          hasAchieved: k.achieved !== null && k.achieved !== undefined,
-        });
-      }
-    }
-  }
-  return order.map(c => byCode.get(c)!);
-}
 
 /**
  * partnerDashboardV2 primary KPI: the first FLAGGED-primary KPI that HAS a target (> 0), else the first KPI
@@ -122,7 +93,8 @@ function pickTargetedPrimary(aggKpis: AggKpi[]): AggKpi | null {
  *  (net returns ≤ 0 are not surfaced as a confusing negative "extra"). */
 function positiveUntargeted(k: AggKpi | null | undefined): number | null {
   const u = k?.untargetedAchieved;
-  return u !== undefined && u >= 0.5 ? u : null;
+  // Same threshold as every "+X" line: shown only when it would DISPLAY as non-zero (never "+₹0").
+  return u !== undefined && hasDisplayedAmount(u, k?.unit) ? u : null;
 }
 
 /**
@@ -140,7 +112,7 @@ function aggregateKpisAcrossOutlets(outlets: ReadonlyArray<{ kpis: ApiKpi[] }>):
       let a = acc.get(k.code);
       if (!a) {
         order.push(k.code);
-        a = { code: k.code, name: k.name, unit: k.unit ?? 'cases', isPrimary: k.isPrimary, target: 0, achieved: 0,
+        a = { code: k.code, name: k.name, unit: k.unit ?? '', isPrimary: k.isPrimary, target: 0, achieved: 0,
               hasAchieved: false, tT: 0, tA: 0, uA: 0, uHas: false };
         acc.set(k.code, a);
       }
@@ -224,17 +196,23 @@ function PerformanceChart({ primary }: { primary: AggKpi | null }) {
   const series    = buildChartSeries(trend?.trend ?? []);
   const chartUnit = trend?.unit ?? primary?.unit ?? '';
 
-  // Cases-to-go badge derived from the REAL primary KPI (achieved/target/unit).
-  const achieved    = primary?.achieved ?? 0;
+  // Cases-to-go badge derived from the REAL primary KPI (achieved/target/unit). No sales data at all
+  // (hasAchieved false) → null → "No sales yet", never a full-target "to go" (audit #3).
+  const achieved    = primary && primary.hasAchieved !== false ? primary.achieved : null;
   const target      = primary?.target   ?? 0;
-  const remaining   = remainingOf(target, achieved);
-  const unit        = primary?.unit ?? 'cases';
-  const achievePct  = pct(achieved, target);
+  const unit        = primary?.unit ?? ''; // empty unit = the count rule, never a fake 'cases' (round-7 #4)
+  // Display-only (owner 2026-11-27): same exact-value % / "to go" as the Target Achievement tiles.
+  const achievePct  = displayPct(achieved, target);
+  const chartStatus = targetStatus(target, achieved, unit);
+  const remaining   = chartStatus.kind === 'short' ? chartStatus.toGo : 0;
   const gap         = timePct - achievePct;
 
   // Badge colour: green when target met or on-pace; amber/red via configurable threshold
-  const paceStatus  = remaining === 0 ? 'green' : classifyPaceGap(gap, timePct, getGifsySettings().paceAmberThreshold ?? 10);
-  const badgeClass  = paceStatus === 'green' ? 'bg-emerald-50 text-emerald-700'
+  // No sales data → the neutral / pending style (never a green "No sales yet") — same as the card footer.
+  const paceStatus  = chartStatus.kind === 'noData' ? 'neutral'
+                    : remaining === 0 ? 'green' : classifyPaceGap(gap, timePct, getGifsySettings().paceAmberThreshold ?? 10);
+  const badgeClass  = paceStatus === 'neutral' ? 'bg-gray-50 text-gray-600'
+                    : paceStatus === 'green' ? 'bg-emerald-50 text-emerald-700'
                     : paceStatus === 'amber' ? 'bg-amber-50 text-amber-700'
                     : 'bg-red-50 text-red-600';
 
@@ -272,7 +250,7 @@ function PerformanceChart({ primary }: { primary: AggKpi | null }) {
         {chartView === 'monthly' && primary && (
           <div className={`mx-2 mb-1 mt-2 rounded-lg px-3 py-1.5 flex items-center gap-2 text-[10px] font-semibold ${badgeClass}`}>
             <TrendingUp className="h-3 w-3 shrink-0" />
-            {buildCasesToGoMsg(remaining, unit, daysLeft)}
+            {chartStatus.kind === 'none' ? 'No target' : chartStatus.label} · {daysLeft} {daysLeft === 1 ? 'day' : 'days'} left
           </div>
         )}
       </CardContent>
@@ -301,8 +279,9 @@ export function computeMonthComparison(
   const n = trend.length;
   const cur  = n >= 1 ? trend[n - 1] : null;
   const prev = n >= 2 ? trend[n - 2] : null;
-  const current  = cur  ? (pick(cur)  ?? 0) : null;
-  const previous = prev ? (pick(prev) ?? 0) : null;
+  // A month with NO sales data stays null ("No sales yet") — never coerced to ₹0 / 0% (round-5 #5).
+  const current  = cur  ? (pick(cur)  ?? null) : null;
+  const previous = prev ? (pick(prev) ?? null) : null;
   const delta = current !== null && previous !== null ? current - previous : null;
   const pctChange =
     delta !== null && previous !== null && previous > 0
@@ -327,10 +306,9 @@ export function computeSalesChange(trend: TrendPoint[]): MonthComparison & { tot
   return { ...computeMonthComparison(trend, (p) => p.achievedAll), totalSalesLabel };
 }
 
-/** Format a KPI value the way the hero does: compact ₹ for INR units, else points + unit suffix. */
-function fmtKpiValue(value: number, unit: string): string {
-  return isInrUnit(unit) ? formatInrCompact(value) : `${formatPoints(value)} ${unit}`;
-}
+/** A KPI figure on the Performance card — the standard full-figure target display rules (round-5 #5): an
+ *  achievement rounded toward zero, a target rounded up, at the unit's precision, Indian grouping. */
+const fmtKpiValue = (value: number, unit: string) => fmtAchievedWithUnit(value, unit);
 
 /* ─── Performance card (partnerDashboardV2) ───────────────────────────────────
    ONE merged card replacing the former "Achievement · This month vs last" +
@@ -453,7 +431,7 @@ function PerformanceCard({
     return () => { cancelled = true; };
   }, [hasPayoutActivity, lastKey]);
 
-  const unit = trend?.unit ?? primary?.unit ?? 'cases';
+  const unit = trend?.unit ?? primary?.unit ?? '';
   const rows = trend?.trend ?? [];
   // Achieved (both months) + the change delta — the exact figures the old comparison card showed.
   const cmp  = computeMonthComparison(rows);
@@ -486,11 +464,17 @@ function PerformanceCard({
   const deltaUp = chg.delta !== null && chg.delta >= 0;
 
   const thisHasTarget = thisRow.target !== null && thisRow.target > 0;
-  const thisPct       = thisHasTarget ? pct(cmp.current ?? 0, thisRow.target ?? 0) : null;
+  const thisPct       = thisHasTarget && cmp.current !== null ? displayPct(cmp.current, thisRow.target ?? 0) : null;
 
   const lastHasTarget = lastRow.target !== null && lastRow.target > 0;
-  const lastPct       = lastHasTarget ? pct(cmp.previous ?? 0, lastRow.target ?? 0) : null;
+  const lastPct       = lastHasTarget && cmp.previous !== null ? displayPct(cmp.previous, lastRow.target ?? 0) : null;
   const lastMet       = lastHasTarget && (lastPct ?? 0) >= 100;
+  const lastNoData    = cmp.previous === null;
+  // Target + achievement as MET PAIRS (round-7 #1): exact equal figures once met; last month's verdict states the
+  // surplus ("✓ Achieved · +X over") like every tile.
+  const thisPair      = formatTargetPair(cmp.current, thisRow.target, unit);
+  const lastPair      = formatTargetPair(cmp.previous, lastRow.target, unit);
+  const lastStatus    = lastHasTarget ? targetStatus(lastRow.target, cmp.previous, unit) : null;
 
   return (
     <Card>
@@ -506,10 +490,12 @@ function PerformanceCard({
           <div className="flex-1 min-w-0 rounded-xl px-3 py-2.5" style={{ backgroundColor: 'var(--brand-primary-light)' }}>
             <p className="text-[10px] font-semibold uppercase tracking-wide text-gray-500">This month · so far</p>
             <p className="text-lg font-extrabold text-[var(--brand-primary-dark)] mt-0.5 truncate">
-              {cmp.current === null ? '—' : fmtKpiValue(cmp.current, unit)}
+              {cmp.current === null ? 'No sales yet' : thisHasTarget ? thisPair.achieved : fmtKpiValue(cmp.current, unit)}
             </p>
             <p className="text-[11px] text-gray-500 mt-0.5">
-              {thisHasTarget ? `${thisPct}% of ${fmtKpiValue(thisRow.target ?? 0, unit)} target` : 'No target'}
+              {!thisHasTarget ? 'No target'
+                : thisPct === null ? `Target ${thisPair.target}`
+                : `${thisPct}% of ${thisPair.target} target`}
             </p>
           </div>
 
@@ -517,10 +503,11 @@ function PerformanceCard({
           <div className="flex-1 min-w-0 rounded-xl bg-gray-50 px-3 py-2.5">
             <p className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">Last month · {monthKeyShort(lastKey)}</p>
             <p className="text-lg font-extrabold text-gray-700 mt-0.5 truncate">
-              {cmp.previous === null ? '—' : fmtKpiValue(cmp.previous, unit)}
+              {cmp.previous === null ? 'No sales yet' : lastHasTarget ? lastPair.achieved : fmtKpiValue(cmp.previous, unit)}
             </p>
-            <p className={`text-[11px] mt-0.5 font-semibold ${lastHasTarget ? (lastMet ? 'text-emerald-600' : 'text-amber-600') : 'text-gray-400'}`}>
-              {lastHasTarget ? (lastMet ? '✓ target met' : 'below target') : 'No target set'}
+            <p className={`text-[11px] mt-0.5 font-semibold ${lastHasTarget && !lastNoData ? (lastMet ? 'text-emerald-600' : 'text-amber-600') : 'text-gray-400'}`}>
+              {!lastHasTarget ? 'No target set' : lastNoData ? 'No sales recorded'
+                : lastMet ? (lastStatus?.kind === 'achieved' ? lastStatus.label : '✓ Achieved') : 'below target'}
             </p>
             {(hasPointsActivity || hasPayoutActivity) && (
               <div className="mt-1.5 space-y-0.5">
@@ -593,9 +580,15 @@ function TargetAchievementCard({ aggKpis }: { aggKpis: AggKpi[] }) {
   // fall back to the first KPI that HAS a target; with none at all, the footer is a neutral note.
   // Same pick as the page's hero (pickTargetedPrimary) so the footer and the hero name the same KPI.
   const primary       = pickTargetedPrimary(aggKpis);
-  const primaryPct    = primary ? pct(primary.achieved, primary.target) : 0;
-  const primaryLeft   = primary ? remainingOf(primary.target, primary.achieved) : 0;
+  // Display-only (lib/target-display, owner 2026-11-27): floored %, ceil "to go", "✓ Achieved" from exact values.
+  const primaryPct    = primary ? displayPct(primary.achieved, primary.target) : 0;
+  // No sales data at all → noData ("No sales yet"), never "target met" / a full "to go" (audit #3).
+  const primaryStatus = primary ? targetStatus(primary.target, primary.hasAchieved === false ? null : primary.achieved, primary.unit) : null;
+  const primaryLeft   = primaryStatus?.kind === 'short' ? primaryStatus.toGo : 0;
+  const primaryNoData = primaryStatus?.kind === 'noData';
   const paceStatus    = !primary
+    ? 'neutral'
+    : primaryNoData
     ? 'neutral'
     : primaryLeft === 0
       ? 'green'
@@ -604,9 +597,14 @@ function TargetAchievementCard({ aggKpis }: { aggKpis: AggKpi[] }) {
   const paceTextColor = paceStatus === 'neutral' ? 'text-gray-600' : paceStatus === 'green' ? 'text-emerald-700' : paceStatus === 'amber' ? 'text-amber-700' : 'text-red-600';
   const footerText    = !primary
     ? 'No targets set this month'
+    : primaryNoData
+    ? `No sales yet · ${daysLeft} ${daysLeft === 1 ? 'day' : 'days'} left`
     : primaryLeft === 0
-      ? `${primary.name} target met 🎉`
-      : buildCasesToGoMsg(primaryLeft, primary.unit, daysLeft);
+      // Met → the surplus is stated (round-6 #8), like every secondary tile.
+      ? `${primary.name}: ${primaryStatus?.kind === 'achieved' ? primaryStatus.label : '✓ Achieved'} 🎉`
+      // The primary's "₹X to go" amount is stated ONCE on this screen — in the hero's to-go pill (audit #2) —
+      // so the footer gives only the pace verdict + days left.
+      : `${paceStatus === 'green' ? 'On track' : 'Behind pace'} · ${daysLeft} ${daysLeft === 1 ? 'day' : 'days'} left`;
 
   return (
     <Card data-testid="target-achievement-card">
@@ -635,7 +633,7 @@ function TargetAchievementCard({ aggKpis }: { aggKpis: AggKpi[] }) {
           if (!hasTarget) {
             // No sales data yet (every outlet's achieved was null) → "—", never a stated zero (shared helper:
             // compact ₹ / en-IN + unit; tiny |v| < 0.5 → 0, never "-₹0").
-            const soFar = formatKpiSoFar(k.hasAchieved === false ? null : k.achieved, k.unit);
+            const soFar = fmtSoFar(k.hasAchieved === false ? null : k.achieved, k.unit);
             return (
               <div key={k.code} className="flex items-center gap-2" data-testid={`kpi-no-target-${k.code}`}>
                 <p className="text-xs font-medium text-gray-700 flex-1 truncate">{k.name}</p>
@@ -643,27 +641,37 @@ function TargetAchievementCard({ aggKpis }: { aggKpis: AggKpi[] }) {
               </div>
             );
           }
-          // pct() already guards target===0 → 0 (never NaN/Infinity).
-          const p         = pct(k.achieved, k.target);
-          // Paired achieved/target: compact ₹ for INR units; en-IN grouped with the unit suffix otherwise
-          // (same rules as the sales card).
-          const paired = isInrKpi
-            ? `${formatCompact(k.achieved)}/${formatCompact(k.target)}`
-            : `${fmtKpiNum(k.achieved, k.unit)}/${fmtKpiNum(k.target, k.unit)}${k.unit ? ` ${k.unit}` : ''}`;
+          // displayPct() guards target===0 → 0 (never NaN/Infinity); floored, never 100 while short.
+          const p         = displayPct(k.achieved, k.target);
+          // Paired achieved/target, whole numbers: achievement rounded DOWN, target rounded UP (owner
+          // 2026-11-27) — ₹ for INR units; en-IN grouped with the unit suffix otherwise.
+          // A met KPI shows its exact figures (owner 2026-11-27 #3); otherwise ach ↓ / target ↑.
+          const ach    = k.hasAchieved === false ? null : k.achieved; // no sales data → "—", never a stated 0
+          // The shared pair line (round-8 #6): no data → "No sales yet · target X", never "—/X".
+          const paired = formatPairLine(ach, k.target, k.unit);
           return (
             <div key={k.code} className="space-y-1">
-              <div className="flex items-center gap-2">
-                <p className="text-xs font-medium text-gray-700 flex-1 truncate">{k.name}</p>
-                <span className={`text-[11px] font-bold shrink-0 ${pctColor(p)}`}>
-                  {paired} · {p}%
+              {/* flex-wrap: at 360 px the figures drop below the KPI name instead of truncating it. */}
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5" data-testid={`kpi-row-${k.code}`}>
+                <p className="text-xs font-medium text-gray-700 flex-1 min-w-[7rem]">{k.name}</p>
+                {/* No sales data → neutral grey, no % / bar (round-4 #3); "No sales yet" is stated below / in the footer. */}
+                <span className={`text-[11px] font-bold shrink-0 ${ach === null ? 'text-gray-500' : pctColor(p)}`}>
+                  {ach === null ? paired : `${paired} · ${p}%`}
                 </span>
               </div>
-              <div className="h-1.5 bg-gray-100 rounded-full overflow-hidden">
-                <div className={`h-full rounded-full transition-all ${pctBarColor(p)}`} style={{ width: `${Math.min(p, 100)}%` }} />
-              </div>
+              {ach !== null && (
+                <div className="h-1.5 bg-gray-100 rounded-full overflow-hidden">
+                  <div className={`h-full rounded-full transition-all ${pctBarColor(p)}`} style={{ width: `${Math.max(0, Math.min(p, 100))}%` }} />
+                </div>
+              )}
+              {/* One "to go" per KPI per screen: the primary's lives in the hero pill (audit #2). */}
+              {k.code !== primary?.code && (
+                <TargetStatusLine target={k.target} achieved={ach} unit={k.unit}
+                  testId={`kpi-status-${k.code}`} />
+              )}
               {positiveUntargeted(k) !== null && (
                 <p className="text-[10px] text-gray-500" data-testid={`kpi-untargeted-${k.code}`}>
-                  +{formatKpiAmount(positiveUntargeted(k)!, k.unit)} so far at outlets without this target
+                  +{fmtAchievedWithUnit(positiveUntargeted(k)!, k.unit)} so far at outlets without this target
                 </p>
               )}
             </div>
@@ -714,16 +722,23 @@ function QuickActions({ outletType }: { outletType: OutletType }) {
 /* ─── Shared single-KPI computation (pace-gap status from real data) ──────── */
 
 function kpiView(primary: AggKpi | null, daysLeft: number, timePct: number) {
-  const achieved    = primary?.achieved ?? 0;
+  // No sales data at all (hasAchieved false) → null: the hero shows "—" + "No sales yet", never a stated 0
+  // or a full-target "to go" (audit #3).
+  const achieved: number | null = primary && primary.hasAchieved !== false ? primary.achieved : null;
   const target      = primary?.target   ?? 0;
-  const achievedPct = pct(achieved, target);
-  const remaining   = remainingOf(target, achieved);
-  const unit        = primary?.unit ?? 'cases';
+  const achievedPct = displayPct(achieved, target);
+  const unit        = primary?.unit ?? ''; // empty unit = the count rule, never a fake 'cases' (round-7 #4)
+  // Display-only (owner 2026-11-27): the SAME exact-value status the tiles use — "to go" = ceil(target − achieved).
+  const tStatus     = targetStatus(target, achieved, unit);
+  const remaining   = tStatus.kind === 'short' ? tStatus.toGo : 0;
+  const toGoLabel   = tStatus.kind === 'short' ? tStatus.label : '';
+  const noSalesYet  = tStatus.kind === 'noData';
 
   const paceGap    = timePct - achievedPct;
   const isMet      = target > 0 && achievedPct >= 100;
-  const isCritical = !isMet && (paceGap > 20 || (daysLeft <= 3 && paceGap > 5));
-  const isAtRisk   = !isMet && !isCritical && paceGap > 5;
+  // No sales data → neutral / pending (never "critical" red) — re-audit round 3 #2.
+  const isCritical = !isMet && !noSalesYet && (paceGap > 20 || (daysLeft <= 3 && paceGap > 5));
+  const isAtRisk   = !isMet && !noSalesYet && !isCritical && paceGap > 5;
 
   const urgencyBadge = isCritical
     ? 'bg-red-400/25 text-red-200'
@@ -733,7 +748,9 @@ function kpiView(primary: AggKpi | null, daysLeft: number, timePct: number) {
 
   const status: KpiStatus = isMet ? 'MET' : isCritical ? 'FAILED' : isAtRisk ? 'AT_RISK' : 'ON_TRACK';
 
-  return { achieved, target, achievedPct, remaining, unit, isMet, urgencyBadge, status };
+  // Met → the SAME status line the secondary tiles use: "✓ Achieved · +X over" (round-6 #8).
+  const achievedLabel = tStatus.kind === 'achieved' ? tStatus.label : '';
+  return { achieved, target, achievedPct, remaining, toGoLabel, achievedLabel, noSalesYet, unit, isMet, urgencyBadge, status };
 }
 
 /* ─── v2 hero pieces (partnerDashboardV2 only) ───────────────────────────── */
@@ -758,7 +775,7 @@ function NeutralSoFarZone({ kpi, lastUpdatedLabel }: { kpi: AggKpi; lastUpdatedL
         </span>
       </div>
       <p className="text-3xl font-extrabold text-white leading-none">
-        {formatKpiSoFar(kpi.hasAchieved === false ? null : kpi.achieved, kpi.unit)}
+        {fmtSoFar(kpi.hasAchieved === false ? null : kpi.achieved, kpi.unit)}
       </p>
       <p className="text-[11px] text-white/60 mt-2">No targets set this month</p>
     </Link>
@@ -771,7 +788,7 @@ function HeroUntargetedLine({ kpi }: { kpi: AggKpi | null }) {
   if (u === null || !kpi) return null;
   return (
     <p className="text-[11px] text-white/60 mt-2" data-testid={`hero-untargeted-${kpi.code}`}>
-      +{formatKpiAmount(u, kpi.unit)} so far at outlets without this target
+      +{fmtAchievedWithUnit(u, kpi.unit)} so far at outlets without this target
     </p>
   );
 }
@@ -799,7 +816,7 @@ function WholesalerHero({
     <div className="rounded-2xl overflow-hidden"
       style={{ background: 'linear-gradient(135deg, var(--brand-primary) 0%, var(--brand-primary-dark) 50%, var(--brand-primary-dark) 100%)' }}>
 
-      {v2 && soFarKpi ? <NeutralSoFarZone kpi={soFarKpi} lastUpdatedLabel={lastUpdatedLabel} /> : (
+      {soFarKpi ? <NeutralSoFarZone kpi={soFarKpi} lastUpdatedLabel={lastUpdatedLabel} /> : (
       /* ── Zone 1: KPI (entire zone tappable → targets page) ──────────── */
       <Link href="/partner/targets" className="block px-4 pt-4 pb-4 active:opacity-80 transition-opacity">
 
@@ -819,12 +836,18 @@ function WholesalerHero({
         {/* Hero row: achieved (left) + % and days left (right) */}
         <div className="flex items-end justify-between mb-2.5">
           <div>
-            <p className="text-3xl font-extrabold text-white leading-none">{fmtKpiNum(v.achieved, v.unit)} <span className="text-lg font-bold text-white/70">{v.unit}</span></p>
-            <p className="text-[11px] text-white/50 mt-1">of {fmtKpiNum(v.target, v.unit)} {v.unit}</p>
+            {/* No sales data → the shared pair line ONCE ("No sales yet · target X"), never a big "—" (round-9 #3/#7). */}
+            {v.noSalesYet && v.target > 0 ? (
+              <p className="text-base font-bold text-white/80" data-testid="hero-no-sales">{formatPairLine(null, v.target, v.unit)}</p>
+            ) : (<>
+            <p className="text-3xl font-extrabold text-white leading-none">{fmtAchieved(v.achieved, v.unit, v.target)}{!isInrUnit(v.unit) && v.achieved !== null && <> <span className="text-lg font-bold text-white/70">{v.unit}</span></>}</p>
+            <p className="text-[11px] text-white/50 mt-1">of {v.target > 0 ? fmtTargetWithUnit(v.target, v.unit, v.achieved) : '—'}</p>
+            </>)}
           </div>
           <div className="text-right">
-            <p className="text-3xl font-extrabold text-white/90 leading-none">{v.achievedPct}%</p>
-            {!v.isMet && (
+            {/* No sales data → no big %, no days-left pill, no bar — only "No sales yet" (round-5 #4). */}
+            {!v.noSalesYet && <p className="text-3xl font-extrabold text-white/90 leading-none">{v.achievedPct}%</p>}
+            {!v.isMet && !v.noSalesYet && (
               <span className={`inline-block mt-1 text-[10px] font-bold px-2 py-0.5 rounded-full ${v.urgencyBadge}`}>
                 {daysLeft === 0 ? 'Last day' : `${daysLeft} day${daysLeft !== 1 ? 's' : ''} left`}
               </span>
@@ -832,21 +855,21 @@ function WholesalerHero({
           </div>
         </div>
 
-        <ProgressBar pct={v.achievedPct} status={v.status} />
+        {!v.noSalesYet && <ProgressBar pct={v.achievedPct} status={v.status} />}
 
         {v2 && v.remaining > 0 && (
           <div className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-white/20 px-3 py-1 text-xs font-bold text-white">
-            <Target className="h-3.5 w-3.5" /> {fmtRemaining(v.remaining)} {v.unit} to go
+            <Target className="h-3.5 w-3.5" /> {v.toGoLabel}
           </div>
         )}
 
         {v.isMet ? (
-          <p className="text-[11px] text-emerald-300 font-semibold mt-2">Target achieved 🎉</p>
+          <p className="text-[11px] text-emerald-300 font-semibold mt-2" data-testid="hero-achieved">{v.achievedLabel || '✓ Achieved'} 🎉</p>
         ) : v.target === 0 ? (
           <p className="text-[11px] text-white/40 mt-2">No targets yet</p>
         ) : null}
 
-        {v2 && <HeroUntargetedLine kpi={primary} />}
+        <HeroUntargetedLine kpi={primary} />
       </Link>
       )}
 
@@ -899,7 +922,7 @@ function RetailerHero({
     <div className="rounded-2xl overflow-hidden"
       style={{ background: 'linear-gradient(135deg, var(--brand-primary) 0%, var(--brand-primary-dark) 50%, var(--brand-primary-dark) 100%)' }}>
 
-      {v2 && soFarKpi ? <NeutralSoFarZone kpi={soFarKpi} lastUpdatedLabel={lastUpdatedLabel} /> : (
+      {soFarKpi ? <NeutralSoFarZone kpi={soFarKpi} lastUpdatedLabel={lastUpdatedLabel} /> : (
       /* ── Zone 1: KPI (entire zone tappable → targets page) ──────────── */
       <Link href="/partner/targets" className="block px-4 pt-4 pb-4 active:opacity-80 transition-opacity">
 
@@ -919,14 +942,20 @@ function RetailerHero({
         {/* Hero row: achieved (left) + % with urgency badge (right) */}
         <div className="flex items-end justify-between mb-2.5">
           <div>
+            {/* No sales data → the shared pair line ONCE, never a big "—" (round-9 #3/#7). */}
+            {v.noSalesYet && v.target > 0 ? (
+              <p className="text-base font-bold text-white/80" data-testid="hero-no-sales">{formatPairLine(null, v.target, v.unit)}</p>
+            ) : (<>
             <p className="text-3xl font-extrabold text-white leading-none">
-              {fmtKpiNum(v.achieved, v.unit)} <span className="text-lg font-bold text-white/70">{v.unit}</span>
+              {fmtAchieved(v.achieved, v.unit, v.target)}{!isInrUnit(v.unit) && v.achieved !== null && <> <span className="text-lg font-bold text-white/70">{v.unit}</span></>}
             </p>
-            <p className="text-[11px] text-white/50 mt-1">of {fmtKpiNum(v.target, v.unit)} {v.unit}</p>
+            <p className="text-[11px] text-white/50 mt-1">of {v.target > 0 ? fmtTargetWithUnit(v.target, v.unit, v.achieved) : '—'}</p>
+            </>)}
           </div>
           <div className="text-right">
-            <p className="text-3xl font-extrabold text-white/90 leading-none">{v.achievedPct}%</p>
-            {!v.isMet && (
+            {/* No sales data → no big %, no days-left pill, no bar — only "No sales yet" (round-5 #4). */}
+            {!v.noSalesYet && <p className="text-3xl font-extrabold text-white/90 leading-none">{v.achievedPct}%</p>}
+            {!v.isMet && !v.noSalesYet && (
               <span className={`inline-block mt-1 text-[10px] font-bold px-2 py-0.5 rounded-full ${v.urgencyBadge}`}>
                 {daysLeft === 0 ? 'Last day' : `${daysLeft} day${daysLeft !== 1 ? 's' : ''} left`}
               </span>
@@ -934,23 +963,25 @@ function RetailerHero({
           </div>
         </div>
 
-        <ProgressBar pct={v.achievedPct} status={v.status} />
+        {!v.noSalesYet && <ProgressBar pct={v.achievedPct} status={v.status} />}
 
         {v2 && v.remaining > 0 && (
           <div className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-white/20 px-3 py-1 text-xs font-bold text-white">
-            <Target className="h-3.5 w-3.5" /> {fmtRemaining(v.remaining)} {v.unit} to go
+            <Target className="h-3.5 w-3.5" /> {v.toGoLabel}
           </div>
         )}
 
         {v.isMet ? (
-          <p className="text-[11px] text-emerald-300 font-semibold mt-2">Target achieved 🎉</p>
+          <p className="text-[11px] text-emerald-300 font-semibold mt-2" data-testid="hero-achieved">{v.achievedLabel || '✓ Achieved'} 🎉</p>
         ) : v.target === 0 ? (
           <p className="text-[11px] text-white/40 mt-2">No targets yet</p>
-        ) : v.remaining > 0 ? (
-          <p className="text-[11px] text-white/50 mt-2">{fmtRemaining(v.remaining)} {v.unit} remaining</p>
+        ) : v.noSalesYet ? null : !v2 && v.remaining > 0 ? (
+          // Flag OFF (Deoleo): the original "<n> remaining" line stays (re-audit #8). v2 states the amount once,
+          // in the to-go pill above, so it gets no second line.
+          <p className="text-[11px] text-white/50 mt-2" data-testid="hero-remaining">{v.toGoLabel.replace(/ to go$/, ' remaining')}</p>
         ) : null}
 
-        {v2 && <HeroUntargetedLine kpi={primary} />}
+        <HeroUntargetedLine kpi={primary} />
       </Link>
       )}
     </div>
@@ -967,17 +998,24 @@ function MTHero({
   const { daysLeft, timePct } = computePace();
   // v2: a target-less KPI is never scored — it is a neutral "so far" row, excluded from metCount/allMet, and
   // never the "to go" primary. Flag OFF → every KPI scored exactly as before.
-  const scored      = v2 ? aggKpis.filter(k => k.target > 0) : aggKpis;
-  const soFarKpis   = v2 ? aggKpis.filter(k => !(k.target > 0)) : [];
-  const mtPrimary   = v2 ? pickTargetedPrimary(aggKpis) : (aggKpis.find(k => k.isPrimary) ?? aggKpis[0] ?? null);
-  const mtRemaining = mtPrimary ? remainingOf(mtPrimary.target, mtPrimary.achieved) : 0;
+  // Number rules apply to EVERY tenant (owner 2026-11-28): a target-less KPI is never scored as 0% — it is a
+  // neutral "so far" row, never counted in met/allMet, never the "to go" primary.
+  const scored      = aggKpis.filter(k => k.target > 0);
+  const soFarKpis   = aggKpis.filter(k => !(k.target > 0));
+  const mtPrimary   = pickTargetedPrimary(aggKpis);
+  // No sales data → noData (no "to go" pill), never a full-target "to go" (re-audit #5).
+  const mtStatus    = mtPrimary
+    ? targetStatus(mtPrimary.target, mtPrimary.hasAchieved === false ? null : mtPrimary.achieved, mtPrimary.unit)
+    : null;
+  const mtRemaining = mtStatus?.kind === 'short' ? mtStatus.toGo : 0;
 
   const kpiRows = scored.map((k) => {
-    const achievedPct = pct(k.achieved, k.target);
+    const achievedPct = displayPct(k.achieved, k.target);
     const gap         = timePct - achievedPct;
     const isMet       = k.target > 0 && achievedPct >= 100;
-    const isCritical  = !isMet && (gap > 20 || (daysLeft <= 3 && gap > 5));
-    const isAtRisk    = !isMet && !isCritical && gap > 5;
+    const noData      = k.hasAchieved === false; // no sales yet → neutral, never "critical" red
+    const isCritical  = !isMet && !noData && (gap > 20 || (daysLeft <= 3 && gap > 5));
+    const isAtRisk    = !isMet && !noData && !isCritical && gap > 5;
     return { kpi: k, achievedPct, isMet, isCritical, isAtRisk };
   });
 
@@ -1024,18 +1062,32 @@ function MTHero({
                 <div key={kpi.code} className="space-y-1.5">
                   <div className="flex items-center justify-between">
                     <p className="text-xs font-semibold text-white/90">{kpi.name}</p>
-                    <div className="flex items-center gap-2">
-                      <p className="text-xs font-bold text-white">{achievedPct}%</p>
-                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${badge}`}>
-                        {isMet ? '✓ Met' : daysLeft === 0 ? 'Last day' : `${daysLeft}d left`}
-                      </span>
-                    </div>
+                    {/* No sales data → no %, no days-left pill, no bar (round-5 #4); the line below says "No sales yet". */}
+                    {kpi.hasAchieved !== false && (
+                      <div className="flex items-center gap-2">
+                        <p className="text-xs font-bold text-white">{achievedPct}%</p>
+                        <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${badge}`}>
+                          {isMet ? '✓ Met' : daysLeft === 0 ? 'Last day' : `${daysLeft}d left`}
+                        </span>
+                      </div>
+                    )}
                   </div>
-                  <ProgressBar pct={achievedPct} status={status} />
-                  <p className="text-[10px] text-white/50">{fmtKpiNum(kpi.achieved, kpi.unit)} of {fmtKpiNum(kpi.target, kpi.unit)} {kpi.unit}</p>
-                  {v2 && positiveUntargeted(kpi) !== null && (
+                  {kpi.hasAchieved !== false && <ProgressBar pct={achievedPct} status={status} />}
+                  <p className="text-[10px] text-white/50">
+                    {kpi.hasAchieved === false
+                      ? `No sales yet · target ${fmtTargetWithUnit(kpi.target, kpi.unit)}`
+                      : `${fmtAchieved(kpi.achieved, kpi.unit, kpi.target)} of ${fmtTargetWithUnit(kpi.target, kpi.unit, kpi.achieved)}`}
+                  </p>
+                  {/* Met → the exact pair above + the stated surplus, like every tile (round-7 #5). */}
+                  {isMet && kpi.hasAchieved !== false && (() => {
+                    const st = targetStatus(kpi.target, kpi.achieved, kpi.unit);
+                    return st.kind === 'achieved' ? (
+                      <p className="text-[10px] font-semibold text-emerald-300" data-testid={`mt-achieved-${kpi.code}`}>{st.label}</p>
+                    ) : null;
+                  })()}
+                  {positiveUntargeted(kpi) !== null && (
                     <p className="text-[10px] text-white/60" data-testid={`mt-untargeted-${kpi.code}`}>
-                      +{formatKpiAmount(positiveUntargeted(kpi)!, kpi.unit)} so far at outlets without this target
+                      +{fmtAchievedWithUnit(positiveUntargeted(kpi)!, kpi.unit)} so far at outlets without this target
                     </p>
                   )}
                 </div>
@@ -1051,7 +1103,7 @@ function MTHero({
               <div key={kpi.code} className="flex items-center justify-between" data-testid={`mt-no-target-${kpi.code}`}>
                 <p className="text-xs font-semibold text-white/80">{kpi.name}</p>
                 <p className="text-xs font-semibold text-white/70">
-                  {formatKpiSoFar(kpi.hasAchieved === false ? null : kpi.achieved, kpi.unit)}
+                  {fmtSoFar(kpi.hasAchieved === false ? null : kpi.achieved, kpi.unit)}
                 </p>
               </div>
             ))}
@@ -1060,7 +1112,7 @@ function MTHero({
 
         {v2 && mtPrimary && mtRemaining > 0 && (
           <div className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-white/20 px-3 py-1 text-xs font-bold text-white">
-            <Target className="h-3.5 w-3.5" /> {fmtRemaining(mtRemaining)} {mtPrimary.unit} to go
+            <Target className="h-3.5 w-3.5" /> {mtStatus?.kind === 'short' ? mtStatus.label : ''}
           </div>
         )}
 
@@ -1173,8 +1225,9 @@ export default function PartnerDashboard() {
   // Aggregate each KPI across the partner's outlets. v2 (Bajaj): targeted-outlets-only target + achieved,
   // untargeted sales carried apart. Flag OFF (Deoleo): the plain sums across every outlet, exactly as before.
   const aggKpis = React.useMemo(
-    () => (v2 ? aggregateKpisAcrossOutlets(targetOutlets) : aggregateKpisPlain(targetOutlets)),
-    [v2, targetOutlets],
+    // Number rules apply to EVERY tenant (owner 2026-11-28): targeted-outlets-only, untargeted shown apart.
+    () => aggregateKpisAcrossOutlets(targetOutlets),
+    [targetOutlets],
   );
 
   // Touch / swipe state
@@ -1285,10 +1338,11 @@ export default function PartnerDashboard() {
 
   // Flag OFF: the flagged-primary KPI, else the first (as before). v2: the first primary/KPI that HAS a
   // target; none → the hero shows a neutral "so far" for the would-be primary (soFarKpi) instead of a red 0%.
-  const primary  = v2
-    ? pickTargetedPrimary(aggKpis)
-    : (aggKpis.find(k => k.isPrimary) ?? aggKpis[0] ?? null);
-  const soFarKpi = v2 && !primary ? (aggKpis.find(k => k.isPrimary) ?? aggKpis[0] ?? null) : null;
+  // Every tenant (owner 2026-11-28 — number rules): the headline is the first primary/KPI that HAS a target.
+  const primary  = pickTargetedPrimary(aggKpis);
+  // EVERY tenant (owner 2026-11-28): no KPI targeted → the neutral "so far" hero with the real sales — never a
+  // "0%" / "of —" hero that hides them.
+  const soFarKpi = !primary ? (aggKpis.find(k => k.isPrimary) ?? aggKpis[0] ?? null) : null;
 
   // AUTHORITATIVE outlet type from /partner/me (identity). Fall back to 'SSS' only
   // once identity has genuinely resolved with no outlet type. This is the fix: a

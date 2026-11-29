@@ -139,7 +139,18 @@ describe('Target Achievement card', () => {
 
     // Footer — remaining on the PRIMARY KPI (1000 − 500 = 500 cases) + days-left. Reuses the
     // hero's remaining math + computePace().daysLeft, so it never disagrees with the hero.
-    expect(inCard.getByText(/500 cases to go · \d+ days? left/)).toBeInTheDocument();
+    // Footer = pace verdict + days left; the primary's "500 cases to go" amount is stated ONCE on the screen
+    // (the hero pill), never again in the card (audit #2).
+    expect(inCard.getByText(/^(On track|Behind pace) · \d+ days? left$/)).toBeInTheDocument();
+    expect(screen.getAllByText(/500 cases to go/)).toHaveLength(1);
+    // Per-tile status line (owner 2026-11-27): "N cases to go" while short, "✓ Achieved" when met.
+    expect(inCard.queryByTestId('kpi-status-MONTH')).not.toBeInTheDocument();
+    // 360 px: rows wrap (figures drop below the name) — the KPI name is never truncated (audit #5).
+    expect(inCard.getByTestId('kpi-row-ADHO').className).toContain('flex-wrap');
+    expect(inCard.getByText('ADHO TARGET').className).not.toContain('truncate');
+    expect(inCard.getByTestId('kpi-status-ADHO').textContent).toBe('✓ Achieved');
+    expect(inCard.getByTestId('kpi-status-NONADHO').textContent).toBe('20 cases to go');
+    expect(inCard.getByTestId('kpi-status-LINES').textContent).toBe('6 cases to go');
 
     // Placement: the card sits BELOW the Performance card in document order.
     const perf = await screen.findByText('Performance');
@@ -164,8 +175,8 @@ describe('Target Achievement card', () => {
     expect(inCard.getByText('No Target KPI')).toBeInTheDocument();
     expect(inCard.getByText('0 cases so far')).toBeInTheDocument();
     expect(inCard.getByText('NON ADHO')).toBeInTheDocument();
-    expect(inCard.getByText('₹2.8K so far')).toBeInTheDocument();
-    expect(inCard.getByText('-₹1.5K so far')).toBeInTheDocument();
+    expect(inCard.getByText('₹2,755 so far')).toBeInTheDocument();
+    expect(inCard.getByText('-₹1,500 so far')).toBeInTheDocument();
     // No percentage / dash pairing for target-less rows, and no NaN/Infinity anywhere.
     expect(inCard.queryByText(/— · 0%/)).not.toBeInTheDocument();
     expect(within(inCard.getByTestId('kpi-no-target-NONADHO')).queryByText(/%/)).not.toBeInTheDocument();
@@ -189,7 +200,8 @@ describe('Target Achievement card', () => {
     const card = await screen.findByTestId('target-achievement-card', {}, { timeout: 15000 });
     const inCard = within(card);
     expect(inCard.queryByText(/NON ADHO target met/)).not.toBeInTheDocument();
-    expect(inCard.getByText(/1 SKU to go · \d+ days? left/)).toBeInTheDocument();
+    expect(inCard.getByText(/^(On track|Behind pace) · \d+ days? left$/)).toBeInTheDocument();
+    expect(screen.getAllByText(/1 SKU to go/)).toHaveLength(1); // once — the hero pill
     expect(await within(inCard.getByTestId('kpi-no-target-FB')).findByText('—')).toBeInTheDocument();
   }, 20000);
 
@@ -212,14 +224,70 @@ describe('Target Achievement card', () => {
     const card = await screen.findByTestId('target-achievement-card', {}, { timeout: 15000 });
     const inCard = within(card);
     // Targeted-only: 500/1,000 = 50% — NOT (500+2,000)/1,000 = 250%.
-    expect(inCard.getByText('500/1K · 50%')).toBeInTheDocument();
+    expect(inCard.getByText('₹500/₹1,000 · 50%')).toBeInTheDocument();
     expect(inCard.queryByText(/250%/)).not.toBeInTheDocument();
-    expect(await within(inCard.getByTestId('kpi-untargeted-NONADHO')).findByText(/\+₹2K\s+so far at outlets without this target/)).toBeInTheDocument();
+    expect(await within(inCard.getByTestId('kpi-untargeted-NONADHO')).findByText(/\+₹2,000\s+so far at outlets without this target/)).toBeInTheDocument();
     // Both shops have the Lines target → summed exactly as before (4+6 of 8+8).
-    expect(inCard.getByText('10/16 SKU · 63%')).toBeInTheDocument();
+    expect(inCard.getByText('10/16 SKU · 62%')).toBeInTheDocument(); // 62.5% floored (owner 2026-11-27)
     expect(inCard.queryByTestId('kpi-untargeted-LINES')).not.toBeInTheDocument();
     // No outlet has a target → all sales summed as "so far".
     expect(inCard.getByText('₹400 so far')).toBeInTheDocument();
+  }, 20000);
+
+  it('whole numbers (target up / achievement down), floored %, "to go" / "over" (owner 2026-11-27)', async () => {
+    identityRef.current = identity();
+    const kpis: ApiKpi[] = [
+      { code: 'TOTAL', name: 'Total',  target: 66782.04, achieved: 65999.1, unit: 'INR',   isPrimary: true  },
+      { code: 'NEAR',  name: 'Near',   target: 10000,    achieved: 9999.5,  unit: 'INR',   isPrimary: false },
+      { code: 'OVER',  name: 'Over',   target: 100,      achieved: 250.9,   unit: 'INR',   isPrimary: false },
+      { code: 'NEG',   name: 'Neg',    target: 1000,     achieved: -50.5,   unit: 'INR',   isPrimary: false },
+    ];
+    vi.stubGlobal('fetch', stubFetch({ kpis, trend: TREND }));
+    render(<PartnerDashboardPage />);
+
+    const card = await screen.findByTestId('target-achievement-card', {}, { timeout: 15000 });
+    const inCard = within(card);
+    expect(inCard.getByText('₹65,999/₹66,783 · 98%')).toBeInTheDocument();
+    expect(inCard.getByText('₹9,999/₹10,000 · 99%')).toBeInTheDocument(); // never 100% while short
+    expect(inCard.queryByTestId('kpi-status-TOTAL')).not.toBeInTheDocument(); // primary → hero pill only
+    expect(screen.getAllByText(/₹783 to go/)).toHaveLength(1);
+    expect(inCard.getByTestId('kpi-status-NEAR').textContent).toBe('₹1 to go');
+    expect(inCard.getByTestId('kpi-status-OVER').textContent).toBe('✓ Achieved · +₹150 over');
+    expect(inCard.getByTestId('kpi-status-NEG').textContent).toBe('₹1,051 to go');
+    // A MET KPI shows its exact figures (owner #3); short ones never show decimals.
+    expect(inCard.getByText('₹250.9/₹100 · 250%')).toBeInTheDocument();
+    expect(card.textContent?.replace('₹250.9', '')).not.toMatch(/\d\.\d/);
+  }, 20000);
+
+  it('audit #3: a targeted primary with NO sales data → hero "—" + "No sales yet", no "to go" pill; tile "No sales yet"', async () => {
+    identityRef.current = identity();
+    const kpis: ApiKpi[] = [
+      { code: 'MONTH', name: 'Month Target', target: 1000, achieved: null, unit: 'cases', isPrimary: true },
+      { code: 'LINES', name: 'Lines',        target: 10,   achieved: null, unit: 'lines', isPrimary: false },
+    ];
+    vi.stubGlobal('fetch', stubFetch({ kpis, trend: TREND }));
+    render(<PartnerDashboardPage />);
+    const card = await screen.findByTestId('target-achievement-card', {}, { timeout: 15000 });
+    expect(await screen.findByTestId('hero-no-sales')).toHaveTextContent('No sales yet');
+    expect(document.body.textContent).not.toMatch(/1,000 cases to go|10 lines to go|target met/);
+    // round-9 #7: "No sales yet" is stated ONCE per KPI — by the pair line; the status line adds nothing.
+    expect(within(card).queryByTestId('kpi-status-LINES')).toBeNull();
+    expect(within(card).getAllByText(/No sales yet/).filter((e) => /lines/.test(e.textContent ?? ''))).toHaveLength(1);
+    // round-4 #3: no sales → neutral grey "—/1,000 cases", no % / bar.
+    // round-8 #6: the shared pair line — never "—/1,000 cases".
+    const row = within(card).getByText('No sales yet · target 1,000 cases');
+    expect(row.className).toContain('text-gray-500');
+    expect(within(card).getByText(/^No sales yet · \d+ days? left$/)).toBeInTheDocument(); // footer
+  }, 20000);
+
+  it('round-6 #8: a MET primary → the card footer states the surplus', async () => {
+    identityRef.current = identity();
+    vi.stubGlobal('fetch', stubFetch({ kpis: [
+      { code: 'MONTH', name: 'Month Target', target: 1000, achieved: 1250, unit: 'cases', isPrimary: true },
+    ], trend: TREND }));
+    render(<PartnerDashboardPage />);
+    const card = await screen.findByTestId('target-achievement-card', {}, { timeout: 15000 });
+    expect(within(card).getByText('Month Target: ✓ Achieved · +250 cases over 🎉')).toBeInTheDocument();
   }, 20000);
 
   it('footer is a neutral note when NO KPI has a target', async () => {

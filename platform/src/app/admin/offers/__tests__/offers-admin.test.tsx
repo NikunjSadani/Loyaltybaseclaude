@@ -323,7 +323,7 @@ describe('OffersAdminPage', () => {
       ];
       return Promise.resolve({
         success: true,
-        data: { created: 2, skipped: 0, kpiCleared: ['c1', 'c2'], unknownOutletTypes: ['c2'], tiles: [] },
+        data: { created: 2, skipped: 0, kpiCleared: ['c1', 'c2'], kpiClearedReasons: { c1: 'MISSING', c2: 'ACHIEVEMENT_ONLY' }, unknownOutletTypes: ['c2'], tiles: [] },
       });
     });
     renderPage();
@@ -334,7 +334,9 @@ describe('OffersAdminPage', () => {
     fireEvent.click(within(modal).getByTestId('confirm-copy'));
 
     const panel = await screen.findByTestId('copy-warnings');
-    expect(panel).toHaveTextContent('2 copies had their target link removed');
+    // round-3 #7: one line per reason, each honest about WHY the KPI was cleared.
+    expect(panel).toHaveTextContent('1 copy had its target link removed (the KPI no longer exists or is disabled)');
+    expect(panel).toHaveTextContent('1 copy had its target link removed (the KPI is achievement-only, so it is never shown to partners)');
     expect(panel).toHaveTextContent('1 copy has outlet types that no longer exist — fix before publishing.');
     await screen.findByText(/Copy two/);
     const rows = await screen.findAllByTestId('offer-row');

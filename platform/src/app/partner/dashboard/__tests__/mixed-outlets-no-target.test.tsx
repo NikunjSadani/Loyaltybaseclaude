@@ -107,15 +107,15 @@ describe('partnerDashboardV2 ON', () => {
 
     const hero = await heroZone();
     expect(hero).toHaveTextContent('Monthly Sales');
-    expect(hero).toHaveTextContent(/500\s*INR/);
-    expect(hero).toHaveTextContent('of 1,000 INR');
+    expect(hero).toHaveTextContent('₹500');
+    expect(hero).toHaveTextContent('of ₹1,000');
     expect(hero).toHaveTextContent('50%');
     expect(hero).not.toHaveTextContent('250%');
-    expect(await within(hero).findByTestId('hero-untargeted-SALES')).toHaveTextContent('+₹2K so far at outlets without this target');
+    expect(await within(hero).findByTestId('hero-untargeted-SALES')).toHaveTextContent('+₹2,000 so far at outlets without this target');
 
     const card = await screen.findByTestId('target-achievement-card', {}, { timeout: 15000 });
-    expect(await within(card).findByText('500/1K · 50%')).toBeInTheDocument();
-    expect(await within(card).findByTestId('kpi-untargeted-SALES')).toHaveTextContent('+₹2K so far at outlets without this target');
+    expect(await within(card).findByText('₹500/₹1,000 · 50%')).toBeInTheDocument();
+    expect(await within(card).findByTestId('kpi-untargeted-SALES')).toHaveTextContent('+₹2,000 so far at outlets without this target');
     // The Performance card trends the SAME KPI (the API then applies the same targeted-only rule).
     await waitFor(() => expect(fetchFn.mock.calls.some(([u]) => String(u).includes('/api/partner/targets/trend') && String(u).includes('kpi=SALES'))).toBe(true));
   }, 20000);
@@ -126,12 +126,12 @@ describe('partnerDashboardV2 ON', () => {
     render(<PartnerDashboardPage />);
 
     const hero = await heroZone();
-    expect(hero).toHaveTextContent('of 1,000 INR');
+    expect(hero).toHaveTextContent('of ₹1,000');
     expect(hero).toHaveTextContent('50%');
     expect(screen.queryByTestId('hero-untargeted-SALES')).not.toBeInTheDocument();
     const card = await screen.findByTestId('target-achievement-card', {}, { timeout: 15000 });
-    expect(await within(card).findByText('500/1K · 50%')).toBeInTheDocument();
-    expect(await within(card).findByText('10/16 SKU · 63%')).toBeInTheDocument();
+    expect(await within(card).findByText('₹500/₹1,000 · 50%')).toBeInTheDocument();
+    expect(await within(card).findByText('10/16 SKU · 62%')).toBeInTheDocument();
     expect(within(card).queryByTestId('kpi-untargeted-SALES')).not.toBeInTheDocument();
   }, 20000);
 
@@ -150,7 +150,7 @@ describe('partnerDashboardV2 ON', () => {
     expect(hero).not.toHaveTextContent('NON ADHO');
     expect(hero).not.toHaveTextContent('of 0');
     const card = await screen.findByTestId('target-achievement-card', {}, { timeout: 15000 });
-    expect(await within(card.querySelector('[data-testid="kpi-no-target-NONADHO"]') as HTMLElement).findByText('₹2.8K so far')).toBeInTheDocument();
+    expect(await within(card.querySelector('[data-testid="kpi-no-target-NONADHO"]') as HTMLElement).findByText('₹2,755 so far')).toBeInTheDocument();
   }, 20000);
 
   it('MX4: no KPI has a target → neutral "so far" hero, no %, bar or red', async () => {
@@ -163,7 +163,7 @@ describe('partnerDashboardV2 ON', () => {
 
     const hero = await screen.findByTestId('hero-no-target', {}, { timeout: 15000 });
     expect(hero).toHaveTextContent('NON ADHO');
-    expect(hero).toHaveTextContent('₹2.8K so far');
+    expect(hero).toHaveTextContent('₹2,755 so far');
     expect(hero).toHaveTextContent('No targets set this month');
     expect(hero.textContent).not.toMatch(/%|of 0|to go|remaining|days? left/);
     const card = await screen.findByTestId('target-achievement-card', {}, { timeout: 15000 });
@@ -185,31 +185,32 @@ describe('partnerDashboardV2 ON', () => {
     render(<PartnerDashboardPage />);
 
     const row = await screen.findByTestId('mt-no-target-NONADHO', {}, { timeout: 15000 });
-    expect(row).toHaveTextContent('₹2.8K so far');
+    expect(row).toHaveTextContent('₹2,755 so far');
     expect(row.textContent).not.toMatch(/%|Met|left/);
-    expect(await screen.findByTestId('mt-untargeted-SALES')).toHaveTextContent('+₹2K so far at outlets without this target');
+    expect(await screen.findByTestId('mt-untargeted-SALES')).toHaveTextContent('+₹2,000 so far at outlets without this target');
     // Both TARGETED KPIs are met (Sales on the targeted outlet only: 1,000/1,000) → all met.
     expect(await screen.findByText('All targets achieved 🎉')).toBeInTheDocument();
   }, 20000);
 });
 
-describe('partnerDashboardV2 OFF (Deoleo — unchanged)', () => {
-  it('OFF1: mixed outlets → plain sums in the hero, no "+X" line, no card', async () => {
+describe('partnerDashboardV2 OFF (Deoleo) — the NUMBER rules apply to every tenant (owner 2026-11-28)', () => {
+  it('OFF1: mixed outlets → targeted-only figure in the hero (₹500 of ₹1,000 · 50%), untargeted shown apart; no v2 card', async () => {
     identityRef.current = identity(false);
     const fetchFn = stubFetch([SHOP_A, SHOP_B]);
     render(<PartnerDashboardPage />);
 
     const hero = await heroZone();
-    expect(hero).toHaveTextContent(/2,500\s*INR/);
-    expect(hero).toHaveTextContent('of 1,000 INR');
-    expect(hero).toHaveTextContent('250%');
-    expect(document.body.textContent).not.toMatch(/outlets without this target|so far/);
+    expect(hero).toHaveTextContent('₹500');
+    expect(hero).toHaveTextContent('of ₹1,000');
+    expect(hero).toHaveTextContent('50%');
+    expect(hero).not.toHaveTextContent('250%');
+    expect(await within(hero).findByTestId('hero-untargeted-SALES')).toHaveTextContent('+₹2,000 so far at outlets without this target');
+    // The Target Achievement card stays a v2 LAYOUT feature.
     expect(screen.queryByTestId('target-achievement-card')).not.toBeInTheDocument();
-    // The trend request fires in its own effect after the hero renders — wait for it (load flake 2026-11-16).
     await waitFor(() => expect(fetchFn.mock.calls.some(([u]) => String(u).includes('kpi=SALES'))).toBe(true));
   }, 20000);
 
-  it('OFF2: target-less flagged primary → the old "0 of 0 · 0%" + "No targets yet" hero', async () => {
+  it('OFF2: a target-less flagged primary is never the headline — the first KPI with a target is', async () => {
     identityRef.current = identity(false, 'SSS');
     stubFetch([[
       { code: 'NONADHO', name: 'NON ADHO', target: null, achieved: 2755, unit: 'INR', isPrimary: true  },
@@ -218,15 +219,24 @@ describe('partnerDashboardV2 OFF (Deoleo — unchanged)', () => {
     render(<PartnerDashboardPage />);
 
     const hero = await heroZone();
-    expect(hero).toHaveTextContent('NON ADHO');
-    expect(hero).toHaveTextContent(/2,755\s*INR/);
-    expect(hero).toHaveTextContent('of 0 INR');
-    expect(hero).toHaveTextContent('0%');
-    expect(hero).toHaveTextContent('No targets yet');
-    expect(screen.queryByTestId('hero-no-target')).not.toBeInTheDocument();
+    expect(hero).toHaveTextContent('Lines');
+    expect(hero).toHaveTextContent('50%');
+    expect(hero).not.toHaveTextContent('of ₹0');
+    expect(screen.queryByTestId('hero-no-target')).not.toBeInTheDocument(); // neutral so-far zone = v2 layout
   }, 20000);
 
-  it('OFF3: MT hero scores the target-less KPI (0%) → never "All targets achieved"', async () => {
+  it('round-4 #2: OFF4 — no KPI has a target → the neutral "so far" hero with the real sales (every tenant)', async () => {
+    identityRef.current = identity(false, 'SSS');
+    stubFetch([[
+      { code: 'NONADHO', name: 'NON ADHO', target: null, achieved: 2755.12, unit: 'INR', isPrimary: true },
+    ]]);
+    render(<PartnerDashboardPage />);
+    const hero = await screen.findByTestId('hero-no-target', {}, { timeout: 15000 });
+    expect(hero).toHaveTextContent('₹2,755 so far');
+    expect(hero.textContent).not.toMatch(/%|of —/);
+  }, 20000);
+
+  it('OFF3: MT hero never scores a target-less KPI as 0% — neutral "so far" row; met KPI → "All targets achieved"', async () => {
     identityRef.current = identity(false, 'SSS_TOT');
     stubFetch([[
       { code: 'LINES',   name: 'Lines',    target: 8,    achieved: 8,    unit: 'SKU', isPrimary: true  },
@@ -234,8 +244,8 @@ describe('partnerDashboardV2 OFF (Deoleo — unchanged)', () => {
     ]]);
     render(<PartnerDashboardPage />);
 
-    expect(await screen.findByText('2,755 of 0 INR', {}, { timeout: 15000 })).toBeInTheDocument();
-    expect(screen.queryByTestId('mt-no-target-NONADHO')).not.toBeInTheDocument();
-    expect(screen.queryByText('All targets achieved 🎉')).not.toBeInTheDocument();
+    expect(await screen.findByTestId('mt-no-target-NONADHO', {}, { timeout: 15000 })).toHaveTextContent('₹2,755 so far');
+    expect(screen.queryByText(/of ₹0/)).not.toBeInTheDocument();
+    expect(await screen.findByText('All targets achieved 🎉')).toBeInTheDocument();
   }, 20000);
 });

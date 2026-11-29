@@ -28,6 +28,7 @@ import {
 } from './offers.types';
 import { CopyMonthDto, CreateOfferTileDto, UpdateOfferTileDto } from './dto/offers.dto';
 import { intersectAppliesTo, isUnscoped, kpiAppliesTo } from '../common/applies-to/applies-to';
+import { isSalesVisibleKpi } from '../targets/targets.helpers';
 
 const ENTITY = 'OFFER_TILE';
 
@@ -148,9 +149,13 @@ export class OffersAdminService {
     if (check.kpi && input.kpiCode) {
       const kpi = await this.prisma.kpiDef.findFirst({
         where: { clientId, code: input.kpiCode, enabled: true },
-        select: { code: true },
+        select: { code: true, achievementOnly: true },
       });
       if (!kpi) throw new BadRequestException('Unknown KPI');
+      // Owner 2026-11-27: achievement-only KPIs are never shown to partners — an offer can't link one.
+      if (!isSalesVisibleKpi(kpi)) {
+        throw new BadRequestException(`KPI ${kpi.code} is achievement-only and can't be shown to partners`);
+      }
     }
     if (check.outletTypes && input.outletTypeCodes.length > 0) {
       const allowed = new Set(
@@ -379,21 +384,22 @@ export class OffersAdminService {
       // Tenant masters, read once: ENABLED KPI codes + enabled outlet-type codes.
       const pending = sources.filter((s) => !copied.has(s.id));
       const wantKpis = [...new Set(pending.map((s) => s.kpiCode).filter((c): c is string => !!c))];
-      const liveKpis = new Set(
-        wantKpis.length === 0
-          ? []
-          : (
-              await tx.kpiDef.findMany({
-                where: { clientId, code: { in: wantKpis }, enabled: true },
-                select: { code: true },
-              })
-            ).map((k) => k.code),
-      );
+      const kpiRows = wantKpis.length === 0
+        ? []
+        : await tx.kpiDef.findMany({
+            where: { clientId, code: { in: wantKpis }, enabled: true },
+            select: { code: true, achievementOnly: true },
+          });
+      // An achievement-only KPI can't be shown to partners → the copy's KPI is cleared + reported (kpiCleared),
+      // with the REASON so the admin message is honest (round-3 #7): ACHIEVEMENT_ONLY vs MISSING (deleted/disabled).
+      const liveKpis = new Set(kpiRows.filter(isSalesVisibleKpi).map((k) => k.code));
+      const achievementOnlyKpis = new Set(kpiRows.filter((k) => !isSalesVisibleKpi(k)).map((k) => k.code));
       const needTypes = pending.some((s) => s.outletTypeCodes.length > 0);
       const liveTypes = needTypes
         ? new Set((await this.tenantSettings.getOutletTypes(clientId)).map((t) => t.code.toUpperCase()))
         : new Set<string>();
       const kpiCleared: string[] = [];
+      const kpiClearedReasons: Record<string, 'MISSING' | 'ACHIEVEMENT_ONLY'> = {};
       const unknownOutletTypes: string[] = [];
 
       const createdRows: OfferTile[] = [];
@@ -432,7 +438,10 @@ export class OffersAdminService {
           },
         });
         createdRows.push(row);
-        if (kpiDead) kpiCleared.push(row.id);
+        if (kpiDead) {
+          kpiCleared.push(row.id);
+          kpiClearedReasons[row.id] = achievementOnlyKpis.has(s.kpiCode as string) ? 'ACHIEVEMENT_ONLY' : 'MISSING';
+        }
         if (typesDead) unknownOutletTypes.push(row.id);
       }
 
@@ -449,6 +458,7 @@ export class OffersAdminService {
             createdIds: createdRows.map((r) => r.id),
             skipped,
             kpiCleared,
+            kpiClearedReasons,
             unknownOutletTypes,
           },
         },
@@ -458,6 +468,7 @@ export class OffersAdminService {
         created: createdRows.length,
         skipped,
         kpiCleared,
+        kpiClearedReasons,
         unknownOutletTypes,
         tiles: createdRows.map(toAdminView),
       };

@@ -12,9 +12,11 @@ import { KYCStatus } from '@/types';
 import { kycHrefFor, kycFiledViaNote } from '@/lib/sales-kyc-link';
 import { KycCardLink } from '@/components/sales/KycCardLink';
 import {
-  pct, pctBg, pctBarColor, PERIODS, CURRENT_MONTH,
+  pctBg, pctBarColor, PERIODS, CURRENT_MONTH,
   getPrimaryParam,
 } from '@/lib/targets';
+import { fmtAchieved, fmtTarget, fmtTargetWithUnit, displayPct, formatPairLine } from '@/lib/target-display';
+import { TargetStatusLine } from '@/components/target-status-line';
 import { kycOrderRank } from '@/lib/kyc-order';
 import { istDateKey } from '@/lib/ist-date';
 import { useOutletTypeLabels } from '@/lib/platform/use-outlet-type-labels';
@@ -48,22 +50,34 @@ type OutletKpis = Record<string, { target: number | null; achieved: number | nul
 function kpiPct(kpis: OutletKpis, code: string | null): number | null {
   if (!code) return null;
   const k = kpis[code];
-  if (k && k.target && k.target > 0) return pct(k.achieved ?? 0, k.target);
-  return null;
+  if (k && k.target && k.target > 0 && k.achieved !== null && k.achieved !== undefined) return displayPct(k.achieved, k.target);
+  return null; // no target or no sales data → sorted last
 }
 
 /** Overall achievement % for an outlet = its primary KPI's pct, else the avg of KPIs with a target. */
-function outletOverallPct(kpis: OutletKpis, primaryCode: string | null): number {
+function outletOverallPct(kpis: OutletKpis, primaryCode: string | null): number | null {
+  // null = nothing to score (no target at all, or no sales data) → badge "—", sorted LAST (round-5 #2).
+  const has = (k: { achieved: number | null } | undefined) => !!k && k.achieved !== null && k.achieved !== undefined;
   if (primaryCode) {
     const k = kpis[primaryCode];
-    if (k && k.target && k.target > 0) return pct(k.achieved ?? 0, k.target);
+    if (k && k.target && k.target > 0) return has(k) ? displayPct(k.achieved ?? 0, k.target) : null;
   }
-  const withTarget = Object.values(kpis).filter((k) => k.target && k.target > 0);
-  if (withTarget.length === 0) return 0;
-  return Math.round(withTarget.reduce((s, k) => s + pct(k.achieved ?? 0, k.target ?? 0), 0) / withTarget.length);
+  const withTarget = Object.values(kpis).filter((k) => k.target && k.target > 0 && has(k));
+  if (withTarget.length === 0) return null;
+  // Floored mean (owner 2026-11-27) — and never 100 while ANY KPI is still short (audit #6).
+  const pcts = withTarget.map((k) => displayPct(k.achieved ?? 0, k.target ?? 0));
+  const mean = Math.floor(pcts.reduce((a, b) => a + b, 0) / pcts.length);
+  return pcts.every((x) => x >= 100) ? mean : Math.min(99, mean);
 }
 
-const fmtNum = (n: number | null) => (n === null ? '–' : n.toLocaleString('en-IN'));
+/** Ascending by a nullable %, nulls (nothing to score) LAST. */
+function byPctNullsLast(pa: number | null, pb: number | null): number {
+  if (pa === null && pb === null) return 0;
+  if (pa === null) return 1;
+  if (pb === null) return -1;
+  return pa - pb;
+}
+
 
 /* (member + outlet data wired to /api/sales/team/[memberId] and /api/sales/team/[memberId]/outlets) */
 
@@ -233,7 +247,8 @@ export default function MemberOutletsPage() {
           if (pa !== pb) return pa - pb;
           return a.name.localeCompare(b.name);
         }
-        return outletOverallPct(kpisFor(a), primaryCode) - outletOverallPct(kpisFor(b), primaryCode);
+        return byPctNullsLast(outletOverallPct(kpisFor(a), primaryCode), outletOverallPct(kpisFor(b), primaryCode))
+          || a.name.localeCompare(b.name);
       }
       return a.name.localeCompare(b.name);
     });
@@ -458,7 +473,7 @@ export default function MemberOutletsPage() {
                     {visibleOutlets.map((outlet) => {
                       const isApproved = outlet.kycStatus === KYCStatus.APPROVED;
                       const kpis = kpisFor(outlet);
-                      const avgPct = isApproved ? outletOverallPct(kpis, primaryCode) : 0;
+                      const avgPct = isApproved ? outletOverallPct(kpis, primaryCode) : null;
                       return (
                         <tr
                           key={outlet.id}
@@ -472,8 +487,9 @@ export default function MemberOutletsPage() {
                                   {kycBadge[outlet.kycStatus].label}
                                 </Badge>
                                 {isApproved && Object.keys(kpis).length > 0 && (
-                                  <span className={`text-[9px] font-bold px-1 py-0.5 rounded-full ${pctBg(avgPct)}`}>
-                                    {avgPct}%
+                                  <span className={`text-[9px] font-bold px-1 py-0.5 rounded-full ${avgPct === null ? 'bg-gray-100 text-gray-500' : pctBg(avgPct)}`} data-testid="outlet-overall-pct">
+                                    {avgPct !== null ? `${avgPct}%`
+                                      : Object.values(kpis).some((k) => (k.target ?? 0) > 0) ? 'No sales yet' : '—'}
                                   </span>
                                 )}
                               </div>
@@ -489,21 +505,40 @@ export default function MemberOutletsPage() {
                             if (achieved === null && target === null) {
                               return (
                                 <td key={p.code} className="px-3 py-2.5 text-center">
-                                  <span className="text-[10px] text-gray-300">–</span>
+                                  <span className="text-[10px] text-gray-300">—</span>
                                 </td>
                               );
                             }
-                            const pp     = target ? pct(achieved ?? 0, target) : 0;
-                            const cellBg = pp >= 100 ? 'bg-emerald-50' : pp >= 80 ? 'bg-amber-50' : pp >= 60 ? 'bg-orange-50' : 'bg-rose-50';
+                            // No target for this KPI here → a neutral figure with "—", never a red "0%" pill (audit #7).
+                            if (!(target !== null && target > 0)) {
+                              return (
+                                <td key={p.code} className="px-3 py-2.5 min-w-[96px]" data-testid="ach-cell-no-target">
+                                  <span className="text-xs font-semibold text-gray-500">
+                                    {fmtAchieved(achieved, p.unit)}<span className="text-[10px] font-normal text-gray-400"> /—</span>
+                                  </span>
+                                </td>
+                              );
+                            }
+                            // Display-only (lib/target-display, owner 2026-11-27).
+                            const pp     = displayPct(achieved ?? 0, target);
+                            // No sales data → neutral cell, no % pill ("No sales yet" below) — round-3 #2.
+                            const noData = achieved === null;
+                            const cellBg = noData ? '' : pp >= 100 ? 'bg-emerald-50' : pp >= 80 ? 'bg-amber-50' : pp >= 60 ? 'bg-orange-50' : 'bg-rose-50';
                             return (
                               <td key={p.code} className={`px-3 py-2.5 min-w-[96px] ${cellBg}`}>
                                 <div className="flex items-baseline justify-between gap-1">
-                                  <span className="text-xs font-semibold text-gray-800">
-                                    {fmtNum(achieved)}
-                                    <span className="text-[10px] font-normal text-gray-400"> /{fmtNum(target)}</span>
-                                  </span>
-                                  <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full whitespace-nowrap ${pctBg(pp)}`}>{pp}%</span>
+                                  {/* No sales data → the shared pair line, ONCE (round-9 #3/#7). */}
+                                  {noData ? (
+                                    <span className="text-xs font-semibold text-gray-400">{formatPairLine(null, target, p.unit)}</span>
+                                  ) : (
+                                    <span className="text-xs font-semibold text-gray-800">
+                                      {fmtAchieved(achieved, p.unit, target)}
+                                      <span className="text-[10px] font-normal text-gray-400"> /{fmtTarget(target, p.unit, achieved)}</span>
+                                    </span>
+                                  )}
+                                  {!noData && <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full whitespace-nowrap ${pctBg(pp)}`}>{pp}%</span>}
                                 </div>
+                                <TargetStatusLine target={target} achieved={achieved} unit={p.unit} className="mt-0.5" />
                               </td>
                             );
                           })}
@@ -544,9 +579,10 @@ export default function MemberOutletsPage() {
                 const kpiParams  = params2.filter((p) => p.code !== svParam?.code);
 
                 const svK        = svParam ? kpis[svParam.code] : undefined;
-                const svPct      = svParam && svK?.target ? pct(svK.achieved ?? 0, svK.target) : 0;
+                const svPct      = svParam && svK?.target ? displayPct(svK.achieved ?? 0, svK.target) : 0;
                 // Colored pace strip whenever this outlet has a primary target (any KYC status); gray otherwise.
-                const stripClass = svK?.target ? paceStrip(svPct, period) : 'bg-gray-100';
+                // No target OR no sales data → neutral grey strip (never a red "behind" strip for "No sales yet").
+                const stripClass = svK?.target && svK.achieved !== null && svK.achieved !== undefined ? paceStrip(svPct, period) : 'bg-gray-100';
 
                 return (
                   <KycCardLink
@@ -590,18 +626,29 @@ export default function MemberOutletsPage() {
                         {/* Monthly Target progress bar */}
                         {svParam && svK && (
                           <div className="px-4 pt-2 pb-2.5 border-t border-gray-200">
-                            <div className="flex items-center justify-between mb-1">
-                              <span className="text-[11px] font-semibold text-gray-600">{svParam.name}</span>
-                              <div className="flex items-center gap-1.5">
+                            {/* flex-wrap: at 360 px the figures drop below the KPI name instead of squeezing it. */}
+                            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 mb-1" data-testid="kpi-primary-row">
+                              <span className="text-[11px] font-semibold text-gray-600 min-w-0">{svParam.name}</span>
+                              <div className="flex items-center gap-1.5 ml-auto">
                                 <span className="text-[14px] font-bold text-gray-800">
-                                  {fmtNum(svK.achieved)}<span className="text-[12px] text-gray-400 font-normal"> /{fmtNum(svK.target)}{svParam.unit ? ` ${svParam.unit}` : ''}</span>
+                                  {(svK.achieved) === null || (svK.achieved) === undefined
+                                    ? <span className="text-[13px] font-semibold text-gray-400">{formatPairLine(null, svK.target, svParam.unit)}</span>
+                                    : <>{fmtAchieved(svK.achieved, svParam.unit, svK.target)}<span className="text-[12px] text-gray-400 font-normal"> /{(svK.target ?? 0) > 0 ? fmtTargetWithUnit(svK.target, svParam.unit, svK.achieved) : '—'}</span></>}
                                 </span>
-                                <span className={`text-[11px] font-bold px-1.5 py-0.5 rounded-full ${pctBg(svPct)}`}>{svPct}%</span>
+                                {/* No target → "—", never a red 0% pill (re-audit #4). */}
+                                {(svK.target ?? 0) > 0 && svK.achieved !== null && svK.achieved !== undefined && (
+                                  <span className={`text-[11px] font-bold px-1.5 py-0.5 rounded-full ${pctBg(svPct)}`}>{svPct}%</span>
+                                )}
                               </div>
                             </div>
-                            <div className="h-1.5 bg-gray-100 rounded-full overflow-hidden">
-                              <div className={`h-full rounded-full ${pctBarColor(svPct)}`} style={{ width: `${Math.min(svPct, 100)}%` }} />
-                            </div>
+                            {/* No target or no sales data → no empty grey bar (round-6 #9). */}
+                            {(svK.target ?? 0) > 0 && svK.achieved !== null && svK.achieved !== undefined && (
+                              <div className="h-1.5 bg-gray-100 rounded-full overflow-hidden">
+                                <div className={`h-full rounded-full ${pctBarColor(svPct)}`} style={{ width: `${Math.max(0, Math.min(svPct, 100))}%` }} />
+                              </div>
+                            )}
+                            <TargetStatusLine target={svK.target} achieved={svK.achieved} unit={svParam.unit} variant="primary"
+                              className="mt-1.5" testId={`outlet-kpi-status-${outlet.outletCode}-${svParam.code}`} />
                           </div>
                         )}
 
@@ -610,17 +657,27 @@ export default function MemberOutletsPage() {
                           <div className="border-t border-gray-200 px-4 pt-2.5 pb-3 grid grid-cols-2 gap-x-3 gap-y-3">
                             {kpiParams.map((p) => {
                               const k  = kpis[p.code];
-                              const pp = k?.target ? pct(k.achieved ?? 0, k.target) : 0;
+                              const pp = k?.target ? displayPct(k.achieved ?? 0, k.target) : 0;
                               return (
                                 <div key={p.code} className="border-l-[3px] border-gray-200 pl-2">
                                   <p className="text-[11px] font-semibold text-gray-600 truncate leading-tight">{p.name}</p>
-                                  <div className="flex items-center justify-between mt-0.5">
-                                    <p className="text-[15px] font-bold text-gray-900 leading-tight">
-                                      {fmtNum(k?.achieved ?? null)}
-                                      <span className="text-[12px] font-semibold text-gray-500"> /{fmtNum(k?.target ?? null)}</span>
+                                  <div className="flex flex-wrap items-center justify-between gap-x-1 gap-y-0.5 mt-0.5" data-testid={`kpi-tile-figures-${p.code}`}>
+                                    <p className="text-[15px] font-bold text-gray-900 leading-tight min-w-0">
+                                      {/* No sales data → the shared pair line "No sales yet · target X" (round-8 #6), never "—/X". */}
+                                      {(k?.achieved) === null || (k?.achieved) === undefined
+                                        ? <span className="text-[13px] font-semibold text-gray-400">{formatPairLine(null, k?.target ?? null, p.unit)}</span>
+                                        : <>
+                                      {fmtAchieved(k?.achieved ?? null, p.unit, k?.target)}
+                                      <span className="text-[12px] font-semibold text-gray-500"> /{(k?.target ?? 0) > 0 ? fmtTarget(k?.target ?? null, p.unit, k?.achieved) : '—'}</span>
+                                        </>}
                                     </p>
-                                    <span className={`text-[12px] font-bold px-1.5 py-0.5 rounded-full ${pctBg(pp)}`}>{pp}%</span>
+                                    {/* No target → "—", never a red 0% pill (re-audit #4). */}
+                                    {(k?.target ?? 0) > 0 && k?.achieved !== null && k?.achieved !== undefined && (
+                                      <span className={`text-[12px] font-bold px-1.5 py-0.5 rounded-full ${pctBg(pp)}`} data-testid={`kpi-tile-pct-${p.code}`}>{pp}%</span>
+                                    )}
                                   </div>
+                                  <TargetStatusLine target={k?.target} achieved={k?.achieved} unit={p.unit} className="mt-0.5"
+                                    testId={`outlet-kpi-status-${outlet.outletCode}-${p.code}`} />
                                 </div>
                               );
                             })}

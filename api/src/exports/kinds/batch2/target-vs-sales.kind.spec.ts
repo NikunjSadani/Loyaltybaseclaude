@@ -211,7 +211,7 @@ describe('target-vs-sales export kind — unchanged columns (parity with the old
     // Foreign tenant and out-of-range outlets never appear.
     expect(new Set(sheet.slice(1).map((r) => r[0]))).toEqual(new Set(['a1', 'B2', 'b10', 'DEL']));
     expect(sheet.find((r) => r[0] === 'DEL')?.[1]).toBe("'+Deleted shop");
-    expect(sheet.find((r) => r[0] === 'b10' && r[MONTH_COL] === '2026-01')?.slice(FIRST_KPI_COL, FIRST_KPI_COL + 3)).toEqual([100, 87.53, 87.5]);
+    expect(sheet.find((r) => r[0] === 'b10' && r[MONTH_COL] === '2026-01')?.slice(FIRST_KPI_COL, FIRST_KPI_COL + 3)).toEqual([100, 87.53, 87]); // Pace % = the shared floored whole % (round-6 #7)
   }, XLSX_TIMEOUT);
 
   it('parity: APPLIES-TO scoped tenant (out-of-scope KPI blank) and duplicate KPI labels', async () => {
@@ -600,21 +600,21 @@ describe('target-vs-sales — hand-computed buckets + Pace %, and more card ⇔ 
   const VOL_PACE = 17;
   const TOTAL_PACE = 20;
 
-  /** Every value hand-computed from the card's rules (BILLING_BUCKETS, isMet ±0.005, floor to 1 dp). */
+  /** Every value hand-computed from the card's rules (BILLING_BUCKETS, the shared snapped isTargetMet, floored whole %, never < 0). */
   const HAND: Array<{ code: string; t: number | null; a: number | null; type?: string; band: string; pace: number | ''; volPace: number | '' }> = [
     { code: 'H01', t: 100, a: 0, band: 'Not started', pace: 0, volPace: 0 },
-    { code: 'H02', t: 100, a: -5, band: 'Not started', pace: -5, volPace: -5 },
-    { code: 'H03', t: 100, a: 19.95, band: 'Under 20%', pace: 19.9, volPace: 19.9 },
-    { code: 'H04', t: 100, a: 19.96, band: 'Under 20%', pace: 19.9, volPace: 19.9 },
+    { code: 'H02', t: 100, a: -5, band: 'Not started', pace: 0, volPace: 0 }, // never below 0 (round-6 #7)
+    { code: 'H03', t: 100, a: 19.95, band: 'Under 20%', pace: 19, volPace: 19 },
+    { code: 'H04', t: 100, a: 19.96, band: 'Under 20%', pace: 19, volPace: 19 },
     { code: 'H05', t: 100, a: 20, band: '20–39%', pace: 20, volPace: 20 },
     { code: 'H06', t: 100, a: 29, band: '20–39%', pace: 29, volPace: 29 }, // 29/100 is 28.999… in binary — still 29.0
-    { code: 'H07', t: 100, a: 39.96, band: '20–39%', pace: 39.9, volPace: 39.9 },
-    { code: 'H08', t: 100, a: 99.96, band: '80–99%', pace: 99.9, volPace: 99.9 },
-    { code: 'H09', t: 100, a: 99.996, band: 'Achieved (100%+)', pace: 100, volPace: 99.9 }, // met within 0.005
+    { code: 'H07', t: 100, a: 39.96, band: '20–39%', pace: 39, volPace: 39 },
+    { code: 'H08', t: 100, a: 99.96, band: '80–99%', pace: 99, volPace: 99 },
+    { code: 'H09', t: 100, a: 99.996, band: '80–99%', pace: 99, volPace: 99 }, // round-6 #7: shared met rule — still short
     { code: 'H10', t: 100, a: 100, band: 'Achieved (100%+)', pace: 100, volPace: 100 },
     { code: 'H11', t: 100, a: 250, band: 'Achieved (100%+)', pace: 250, volPace: 250 },
-    { code: 'H12', t: 1_000_000, a: 999_999.99, band: '80–99%', pace: 99.9, volPace: 99.9 }, // 0.01 short → not met
-    { code: 'H13', t: 1_000_000, a: 199_960, band: 'Under 20%', pace: 19.9, volPace: 19.9 },
+    { code: 'H12', t: 1_000_000, a: 999_999.99, band: '80–99%', pace: 99, volPace: 99 }, // 0.01 short → not met
+    { code: 'H13', t: 1_000_000, a: 199_960, band: 'Under 20%', pace: 19, volPace: 19 },
     { code: 'H14', t: 0, a: 50, band: 'No target', pace: '', volPace: '' },
     { code: 'H15', t: null, a: 30, band: 'No target', pace: '', volPace: '' },
     { code: 'H16', t: 100, a: 50, type: 'WHOLESALE', band: 'Not covered by the KPI target', pace: '', volPace: 50 },

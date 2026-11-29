@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { flooredTargetPct } from '../../common/target-math';
 import { Prisma, KycStatus, PointsLedgerType, PayoutMode, RedemptionStatus } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { TenantService } from '../../tenant/tenant.service';
@@ -356,45 +357,57 @@ export class ProgramHealthDashboardService {
       }),
     ]);
 
-    const targetSum = new Map<string, number>(); // kpiCode → Σ target
-    const achievedSum = new Map<string, number>(); // kpiCode → Σ achieved
-
-    const accumulate = (
-      rows: { outletCode: string; values: unknown }[],
-      into: Map<string, number>,
-    ) => {
-      for (const r of rows) {
-        if (!addressableCodes.has(r.outletCode)) continue; // only addressable outlets
-        const vals = (r.values ?? {}) as Record<string, unknown>;
-        for (const code of kpiCodeKeys(vals)) {
-          if (!inScope(r.outletCode, code)) continue; // KPI not applicable to this outlet
-          const v = vals[code];
-          if (typeof v === 'number' && Number.isFinite(v)) {
-            into.set(code, (into.get(code) ?? 0) + v);
-          }
-        }
+    // Owner 2026-11-28 (same rule as every sales / partner screen): the "vs target" achievement sums ONLY
+    // outlets that have a target (> 0) for the KPI; sales at other outlets are reported apart
+    // (`untargetedAchieved`). A KPI no outlet has a target for sums every outlet ("so far"). No outlet reported a
+    // value → achieved = null ("No sales yet"), never a stated 0.
+    const targetByOutlet = new Map<string, Map<string, number>>(); // kpiCode → outletCode → target
+    const targetSum = new Map<string, number>();
+    for (const r of targetRows) {
+      if (!addressableCodes.has(r.outletCode)) continue; // only addressable outlets
+      const vals = (r.targetValues ?? {}) as Record<string, unknown>;
+      for (const code of kpiCodeKeys(vals)) {
+        if (!inScope(r.outletCode, code)) continue; // KPI not applicable to this outlet
+        const v = vals[code];
+        if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+        targetSum.set(code, (targetSum.get(code) ?? 0) + v);
+        const m = targetByOutlet.get(code) ?? new Map<string, number>();
+        m.set(r.outletCode, (m.get(r.outletCode) ?? 0) + v);
+        targetByOutlet.set(code, m);
       }
-    };
-    accumulate(
-      targetRows.map((r) => ({ outletCode: r.outletCode, values: r.targetValues })),
-      targetSum,
-    );
-    accumulate(
-      salesRows.map((r) => ({ outletCode: r.outletCode, values: r.kpiValues })),
-      achievedSum,
-    );
+    }
+    const acc = new Map<string, { t: number; u: number; hasT: boolean; hasU: boolean }>();
+    for (const r of salesRows) {
+      if (!addressableCodes.has(r.outletCode)) continue;
+      const vals = (r.kpiValues ?? {}) as Record<string, unknown>;
+      for (const code of kpiCodeKeys(vals)) {
+        if (!inScope(r.outletCode, code)) continue;
+        const v = vals[code];
+        if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+        const a = acc.get(code) ?? { t: 0, u: 0, hasT: false, hasU: false };
+        if ((targetByOutlet.get(code)?.get(r.outletCode) ?? 0) > 0) { a.t += v; a.hasT = true; }
+        else { a.u += v; a.hasU = true; }
+        acc.set(code, a);
+      }
+    }
 
     const kpis = kpiDefs.map((k) => {
       const target = targetSum.get(k.code) ?? 0;
-      const achieved = achievedSum.get(k.code) ?? 0;
-      // pct is null when there is no positive target (can't divide by ≤0).
-      const pct = target > 0 ? ProgramHealthDashboardService.round1((achieved / target) * 100) : null;
+      const a = acc.get(k.code);
+      const anyTargeted = [...(targetByOutlet.get(k.code)?.values() ?? [])].some((t) => t > 0);
+      const achieved: number | null = !a
+        ? null
+        : anyTargeted ? (a.hasT ? a.t : null) : a.t + a.u;
+      const untargetedAchieved = anyTargeted && a?.hasU && a.u !== 0 ? a.u : undefined;
+      // pct: the shared floored, snapped % (never 100 while short); null with no target or no data.
+      const pct = target > 0 && achieved !== null ? flooredTargetPct(achieved, target) : null;
       return {
         kpiCode: k.code,
         kpiName: k.label,
         unit: k.unit ?? '',
         target,
         achieved,
+        ...(untargetedAchieved !== undefined ? { untargetedAchieved } : {}),
         pct,
         isPrimary: k.isPrimary,
       };

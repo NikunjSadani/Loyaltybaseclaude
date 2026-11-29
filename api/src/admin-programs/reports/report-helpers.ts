@@ -10,6 +10,7 @@
  */
 
 import { istDateKey, istMonthKey } from '../../common/ist-date';
+import { flooredTargetPct } from '../../common/target-math';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Points Ledger (R1)
@@ -424,9 +425,11 @@ export function targetVsSalesHeaderKeys(kpiDefs: TargetVsSalesKpiDef[]): string[
   return keys;
 }
 
-/** pace ratio → percentage rounded to 1 decimal (e.g. 0.8753 → 87.5). */
+/** pace ratio → the shared floored, snapped WHOLE % (round-6 #7, same rule as every screen): 0.8753 → 87,
+ *  0.9999 → 99 (never a rounded-up 100), never below 0. */
 function paceToPct(pace: number): number {
-  return Math.round(pace * 1000) / 10;
+  // The shared met-clamped helper (round-8 #2): a pace of 1 reads 100; anything short is capped at 99.
+  return flooredTargetPct(pace, 1);
 }
 
 /**
@@ -493,7 +496,11 @@ export function buildTargetVsSalesRows(
         // data at all; a real 0 stays 0.
         row[tHdr] = k && k.target !== null ? k.target : '';
         row[aHdr] = k && k.achieved !== null ? k.achieved : '';
-        row[pHdr] = k && k.pace !== null ? paceToPct(k.pace) : '';
+        // round-9 #1: the % from the VALUES (flooredTargetPct snaps achieved vs target directly), so ₹1 short of
+        // a large target never reads 100 through a rounded ratio; the ratio is only a fallback.
+        row[pHdr] = k && k.pace !== null
+          ? (k.target !== null && k.target > 0 && k.achieved !== null ? flooredTargetPct(k.achieved, k.target) : paceToPct(k.pace))
+          : '';
       }
       rows.push(row);
     }

@@ -25,6 +25,8 @@ import { Layers, Lock, ArrowLeft, Target, Eye, Trophy, ArrowUp, ArrowDown, Minus
 import { Spinner } from '@/components/ui/spinner';
 import { formatPoints } from '@/lib/utils';
 import { api } from '@/lib/api-client';
+import { fmtAchieved, fmtAchievedWithUnit, fmtTarget, displayPct, hasDisplayedAmount, formatPairLine } from '@/lib/target-display';
+import { TargetStatusLine } from '@/components/target-status-line';
 import { VISIBILITY_STATUS_WORDS, visibilityStatusLabel, type VisibilityCaptureStatus } from '@/lib/visibility-types';
 
 /* ─── API contracts ───────────────────────────────────────────────────────────── */
@@ -74,6 +76,8 @@ interface KpiCell {
   pace:      number | null;   // ratio (achieved ÷ target); null → "—"
   unit:      string;
   isPrimary: boolean;
+  /** Group totals only: sales at child outlets WITHOUT this KPI's target — kept out of achieved/% (shown apart). */
+  untargetedAchieved?: number;
 }
 
 type GroupTargets =
@@ -147,16 +151,22 @@ function fmtInr(n: number | null): string {
   return `₹${n.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`;
 }
 
-/** A numeric KPI value (target / achieved). null / non-finite → "—". */
-function fmtKpi(n: number | null | undefined): string {
-  if (n == null || !Number.isFinite(n)) return '—';
-  return n.toLocaleString('en-IN', { maximumFractionDigits: 2 });
+/** KPI achievement (rounded DOWN) / target (rounded UP) — whole numbers, ₹ for INR (owner 2026-11-27). null → "—". */
+function fmtKpiAch(k: KpiCell): string {
+  return k.achieved == null || !Number.isFinite(k.achieved) ? '—' : fmtAchieved(k.achieved, k.unit, k.target);
+}
+function fmtKpiTgt(k: KpiCell): string {
+  // No target (null / ≤ 0) → "—", never a stated "₹0" target (round-3 #5).
+  return k.target == null || !Number.isFinite(k.target) || k.target <= 0 ? '—' : fmtTarget(k.target, k.unit, k.achieved);
 }
 
-/** pace is a ratio (achieved ÷ target). Render as a whole-number %; null → "—". */
-function fmtPace(pace: number | null | undefined): string {
-  if (pace == null || !Number.isFinite(pace)) return '—';
-  return `${Math.round(pace * 100)}%`;
+/** Achievement % from the EXACT achieved ÷ target (floored; never 100 while short). No target → "—". */
+function fmtKpiPct(k: KpiCell): string {
+  if (k.target == null || !Number.isFinite(k.target) || k.target <= 0) return '—';
+  // No sales data yet → nothing (never a stated 0%, never a big "—"): the pair line beside it already says
+  // "No sales yet · target X" once (round-9 #7).
+  if (k.achieved == null || !Number.isFinite(k.achieved)) return '';
+  return `${displayPct(k.achieved ?? 0, k.target)}%`;
 }
 
 /* ─── Wallet: consolidated totals card ──────────────────────────────────────────
@@ -325,17 +335,26 @@ function KpiTotalChip({ kpi }: { kpi: KpiCell }) {
         kpi.isPrimary ? 'border-[var(--brand-primary)]/30 bg-[var(--brand-primary)]/[0.04]' : 'border-gray-100 bg-gray-50/60'
       }`}
     >
-      <p className="text-[10px] text-gray-500 uppercase tracking-wide inline-flex items-center gap-1 truncate">
+      <p className="text-[10px] text-gray-500 uppercase tracking-wide inline-flex items-center gap-1 break-words">
         {kpi.isPrimary && <Star className="h-2.5 w-2.5 fill-[var(--brand-primary)] text-[var(--brand-primary)]" />}
         {kpi.name}
         {kpi.unit ? ` (${kpi.unit})` : ''}
       </p>
-      <div className="flex items-baseline gap-2 mt-1">
-        <p className="text-lg font-extrabold text-gray-900 leading-none">{fmtPace(kpi.pace)}</p>
-        <p className="text-[11px] text-gray-400">
-          {fmtKpi(kpi.achieved)} / {fmtKpi(kpi.target)}
+      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 mt-1" data-testid={`group-kpi-figures-${kpi.code}`}>
+        {fmtKpiPct(kpi) && <p className="text-lg font-extrabold text-gray-900 leading-none">{fmtKpiPct(kpi)}</p>}
+        <p className="text-[11px] text-gray-400 min-w-0">
+          {formatPairLine(kpi.achieved, kpi.target, kpi.unit, ' / ')}
         </p>
       </div>
+      <TargetStatusLine target={kpi.target} achieved={kpi.achieved} unit={kpi.unit} className="mt-1"
+        testId={`group-kpi-status-${kpi.code}`} />
+      {/* Sales at outlets WITHOUT this target — never part of the figure / % above (owner 2026-11-27). */}
+      {/* Same threshold as every "+X" line: only when it would DISPLAY as non-zero — never "+₹0" (audit #8). */}
+      {hasDisplayedAmount(kpi.untargetedAchieved, kpi.unit) && (
+        <p className="text-[10px] text-gray-500 mt-0.5" data-testid={`group-kpi-untargeted-${kpi.code}`}>
+          +{fmtAchievedWithUnit(kpi.untargetedAchieved, kpi.unit)} from outlets without a target
+        </p>
+      )}
     </div>
   );
 }
@@ -352,15 +371,20 @@ function TargetOutletRow({ outlet }: { outlet: { outletCode: string; outletName:
       ) : (
         <div className="mt-2 space-y-1.5">
           {outlet.kpis.map((k) => (
-            <div key={k.code} className="flex items-center justify-between gap-2 text-xs">
-              <span className="text-gray-600 truncate inline-flex items-center gap-1 min-w-0">
-                {k.isPrimary && <Star className="h-2.5 w-2.5 shrink-0 fill-amber-400 text-amber-400" />}
-                <span className="truncate">{k.name}{k.unit ? ` (${k.unit})` : ''}</span>
-              </span>
-              <span className="shrink-0 text-gray-500 tabular-nums">
-                {fmtKpi(k.achieved)} / {fmtKpi(k.target)}
-                <span className="ml-2 font-semibold text-gray-900">{fmtPace(k.pace)}</span>
-              </span>
+            <div key={k.code}>
+              {/* flex-wrap: at 360 px the figures drop below the KPI name instead of truncating it. */}
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-xs" data-testid={`group-outlet-kpi-row-${k.code}`}>
+                <span className="text-gray-600 inline-flex items-center gap-1 min-w-[7rem] flex-1">
+                  {k.isPrimary && <Star className="h-2.5 w-2.5 shrink-0 fill-amber-400 text-amber-400" />}
+                  <span>{k.name}{k.unit ? ` (${k.unit})` : ''}</span>
+                </span>
+                <span className="shrink-0 ml-auto text-gray-500 tabular-nums">
+                  {formatPairLine(k.achieved, k.target, k.unit, ' / ')}
+                  {fmtKpiPct(k) && <span className="ml-2 font-semibold text-gray-900">{fmtKpiPct(k)}</span>}
+                </span>
+              </div>
+              <TargetStatusLine target={k.target} achieved={k.achieved} unit={k.unit} className="text-right"
+                testId={`group-outlet-kpi-status-${outlet.outletCode}-${k.code}`} />
             </div>
           ))}
         </div>
@@ -637,7 +661,8 @@ function LeaderboardSection({ state }: { state: Loadable<GroupLeaderboard> }) {
               </span>
               <div className="min-w-0 flex-1">
                 <p className="text-sm font-semibold text-gray-900 truncate">{e.partnerName}</p>
-                <p className="text-[11px] text-gray-400 mt-0.5">Score {e.score?.toLocaleString('en-IN')}</p>
+                {/* Same achievement formatting as the partner leaderboard (round-6 #9): rounded toward zero, no decimals. */}
+                <p className="text-[11px] text-gray-400 mt-0.5" data-testid="group-lb-score">Score {e.score === null || e.score === undefined ? '—' : fmtAchieved(e.score, null)}</p>
               </div>
               <RankChange change={e.rankChange} />
             </div>

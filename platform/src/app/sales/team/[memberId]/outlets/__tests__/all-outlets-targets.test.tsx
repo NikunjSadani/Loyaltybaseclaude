@@ -84,6 +84,98 @@ describe('Member outlets — targets visible for ALL outlets (WS2)', () => {
     expect(cells.getByText('50%')).toBeInTheDocument();
   });
 
+  it('display rules (owner 2026-11-27): target up / achievement down, floored %, "to go" / "✓ Achieved"', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/outlet-targets')) {
+        return Promise.resolve({ json: () => Promise.resolve({ success: true, data: {
+          kpiColumns: [{ code: 'TOT', name: 'Total', unit: 'INR', isPrimary: true }],
+          rows: [
+            { outletCode: 'OUT-001', kpis: { TOT: { target: 66782.04, achieved: 65999.1, pace: null } } },
+            { outletCode: 'OUT-002', kpis: { TOT: { target: 100, achieved: 250.9, pace: null } } },
+          ],
+        } }) });
+      }
+      if (url.includes('/outlets')) return Promise.resolve({ json: () => Promise.resolve(OUTLETS) });
+      return Promise.resolve({ json: () => Promise.resolve(MEMBER) });
+    });
+    render(<MemberOutletsPage />);
+    const row1 = within((await screen.findByText('Verma Traders')).closest('tr') as HTMLElement);
+    expect(row1.getByText('₹65,999', { exact: false })).toBeInTheDocument();
+    expect(row1.getByText('/₹66,783')).toBeInTheDocument();
+    expect(row1.getAllByText('98%').length).toBeGreaterThan(0); // KPI cell (+ the row's overall % pill)
+    expect(row1.queryByText('99%')).not.toBeInTheDocument();
+    expect(row1.getByText('₹783 to go')).toBeInTheDocument();
+    const row2 = within((await screen.findByText('Patel Kirana')).closest('tr') as HTMLElement);
+    expect(row2.getByText('✓ Achieved · +₹150 over')).toBeInTheDocument();
+    // A met KPI shows its EXACT figures (owner #3) → ₹250.9 /₹100; the short row never shows decimals.
+    expect(row2.getByText('₹250.9', { exact: false })).toBeInTheDocument();
+    expect(((await screen.findByText('Verma Traders')).closest('tr') as HTMLElement).textContent).not.toMatch(/\d\.\d/);
+  });
+
+  it('audit #6/#7: overall % never 100 while a KPI is short; a no-target cell shows "—", no red 0% pill', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/outlet-targets')) {
+        return Promise.resolve({ json: () => Promise.resolve({ success: true, data: {
+          kpiColumns: [
+            { code: 'GATE', name: 'Gate', unit: 'INR', isPrimary: true },
+            { code: 'SALES', name: 'Sales', unit: 'INR', isPrimary: false },
+            { code: 'LINES', name: 'Lines', unit: 'lines', isPrimary: false },
+          ],
+          rows: [{ outletCode: 'OUT-001', kpis: {
+            GATE: { target: null, achieved: 400, pace: null },
+            SALES: { target: 1000, achieved: 1500, pace: null },
+            LINES: { target: 10, achieved: 6, pace: null },
+          } }],
+        } }) });
+      }
+      if (url.includes('/outlets')) return Promise.resolve({ json: () => Promise.resolve(OUTLETS) });
+      return Promise.resolve({ json: () => Promise.resolve(MEMBER) });
+    });
+    render(<MemberOutletsPage />);
+    const row = (await screen.findByText('Verma Traders')).closest('tr') as HTMLElement;
+    expect(row.textContent).toContain('99%');
+    expect(row.textContent).not.toMatch(/105%|100%/);
+    const noTgt = within(row).getByTestId('ach-cell-no-target');
+    expect(noTgt.textContent).toBe('₹400 /—');
+  });
+
+  it('re-audit #4: CARDS view — a no-target KPI shows "—", never a red 0% pill', async () => {
+    Object.defineProperty(window, 'innerWidth', { writable: true, configurable: true, value: 375 });
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/outlet-targets')) return Promise.resolve({ json: () => Promise.resolve({ success: true, data: {
+          kpiColumns: [
+            { code: 'SALES', name: 'Sales', unit: 'INR', isPrimary: true },
+            { code: 'GATE', name: 'Gate', unit: 'INR', isPrimary: false },
+          ],
+          rows: [{ outletCode: 'OUT-001', kpis: {
+            SALES: { target: null, achieved: 900, pace: null },
+            GATE: { target: null, achieved: 400, pace: null },
+          } }],
+      } }) });
+      if (url.includes('/outlets')) return Promise.resolve({ json: () => Promise.resolve(OUTLETS) });
+      return Promise.resolve({ json: () => Promise.resolve(MEMBER) });
+    });
+    render(<MemberOutletsPage />);
+    const tile = await screen.findAllByTestId('kpi-tile-figures-GATE');
+    expect(tile[0].textContent).toBe('₹400 /—');
+    expect(screen.queryByTestId('kpi-tile-pct-GATE')).not.toBeInTheDocument();
+    expect(screen.getAllByTestId('kpi-primary-row')[0].textContent).not.toMatch(/%/);
+  });
+
+  it('round-5 #2: overall % badge → "—" when there is no sales data', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/outlet-targets')) return Promise.resolve({ json: () => Promise.resolve({ success: true, data: {
+        kpiColumns: [{ code: 'SALES', name: 'Sales', unit: 'INR', isPrimary: true }],
+        rows: [{ outletCode: 'OUT-001', kpis: { SALES: { target: 1000, achieved: null, pace: null } } }],
+      } }) });
+      if (url.includes('/outlets')) return Promise.resolve({ json: () => Promise.resolve(OUTLETS) });
+      return Promise.resolve({ json: () => Promise.resolve(MEMBER) });
+    });
+    render(<MemberOutletsPage />);
+    const row = (await screen.findByText('Verma Traders')).closest('tr') as HTMLElement;
+    expect(within(row).getByTestId('outlet-overall-pct').textContent).toBe('No sales yet'); // round-8 #4
+  });
+
   it('still renders the APPROVED outlet numbers', async () => {
     render(<MemberOutletsPage />);
     const nameCell = await screen.findByText('Verma Traders');

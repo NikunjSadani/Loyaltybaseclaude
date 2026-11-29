@@ -22,7 +22,7 @@ import { Spinner } from '@/components/ui/spinner';
 import { fetchTradeComparison, type TradeComparisonResult, type TradeComparisonBucket, type TradeComparisonKpi } from '@/lib/sales-trade-comparison';
 import { fetchTeamView } from '@/lib/sales-team';
 import { swr, peekCached, DASHBOARD_REUSE_MS, DASH_PREFIX } from '@/lib/session-cache';
-import { formatInrCompact, formatCompact, isInrUnit } from '@/lib/format-inr';
+import { fmtAchievedWithUnit, formatTargetPair, hasDisplayedAmount } from '@/lib/target-display';
 
 interface MemberOption { id: string; name: string; roleLabel: string }
 
@@ -34,15 +34,6 @@ function pctColor(pct: number | null): string {
   return 'text-red-500';
 }
 
-/**
- * Format a monthly-sale value by the SELECTED KPI's unit (reusing the shared formatters): an INR
- * unit → compact ₹ (K/L/Cr); any other unit → the compact magnitude with the unit suffix; no unit →
- * the compact magnitude alone.
- */
-function formatByUnit(value: number, unit?: string | null): string {
-  if (isInrUnit(unit)) return formatInrCompact(value);
-  return `${formatCompact(value)}${unit ? ` ${unit}` : ''}`;
-}
 
 /** Shared select styling (mirrors the dashboard trend-filter pills). */
 function FilterSelect({
@@ -67,15 +58,21 @@ function FilterSelect({
 
 /** One "Target met" cell: ratio (current/lastMonth) above the pct, or pct-only (last3Months). */
 function TargetMetCell({ bucket, pctOnly }: { bucket: TradeComparisonBucket; pctOnly: boolean }) {
-  const { achieved, withTarget, pct } = bucket.targetMet;
+  const { achieved, withTarget, pct, noData } = bucket.targetMet;
   return (
     <div className="flex flex-col items-center">
       {!pctOnly && achieved !== null && withTarget !== null && (
         <span className="text-[10px] text-gray-400 leading-none">{achieved}/{withTarget}</span>
       )}
-      <span className={`text-sm font-bold leading-tight ${pctColor(pct)}`}>
-        {pct === null ? '—' : `${pct}%`}
-      </span>
+      {/* Targets exist but no achievement was imported → neutral "No sales yet", not "—" / 0% (round-6 #6). */}
+      {/* round-9 #6: the pct-only 3-month bucket carries an explicit `noData` signal (no counts to infer from). */}
+      {pct === null && (noData === true || (achieved === null && (withTarget ?? 0) > 0)) ? (
+        <span className="text-[11px] font-semibold text-gray-400 leading-tight" data-testid="trade-no-sales">No sales yet</span>
+      ) : (
+        <span className={`text-sm font-bold leading-tight ${pctColor(pct)}`}>
+          {pct === null ? '—' : `${pct}%`}
+        </span>
+      )}
     </div>
   );
 }
@@ -152,11 +149,15 @@ export function TradeComparisonCard({ outletType }: { outletType: string }) {
     [],
   );
 
+  // Show the card whenever there is anything real to show (round-8 #1): sales, TARGETS (so "No sales yet" sits next
+  // to a real target), untargeted sales, or a target-met ratio — never hide targets behind an empty state.
+  const anyBucket = (f: (b: TradeComparisonBucket) => boolean) =>
+    !!data && [data.buckets.current, data.buckets.lastMonth, data.buckets.last3Months].some(f);
   const hasAnyData =
     !!data &&
-    (data.buckets.current.monthlySale > 0 ||
-      data.buckets.lastMonth.monthlySale > 0 ||
-      data.buckets.last3Months.monthlySale > 0 ||
+    (anyBucket((b) => (b.monthlySale ?? 0) > 0) ||
+      anyBucket((b) => (b.monthlyTarget ?? 0) > 0) ||
+      anyBucket((b) => (b.monthlySaleUntargeted ?? 0) > 0) ||
       data.buckets.current.targetMet.pct !== null ||
       data.buckets.lastMonth.targetMet.pct !== null);
 
@@ -216,7 +217,21 @@ export function TradeComparisonCard({ outletType }: { outletType: string }) {
                 <div key={c.key} className="text-sm font-bold text-gray-800 text-center">
                   {/* Formatted by the selected KPI's unit — INR → compact ₹ (K/L/Cr) so lakhs/crores
                       don't overflow the card; any other unit → compact value + unit suffix. */}
-                  {formatByUnit(data.buckets[c.key].monthlySale, data.kpiUnit)}
+                  {/* A CARD of target-vs-achievement figures (round-4 #5) → the standard target display rules:
+                      achievement rounded DOWN, target UP, full Indian grouping — not the chart-only compact K/L/Cr. */}
+                  {/* A PAIR with the target below (round-5 #7): an exactly-met month shows equal exact figures. */}
+                  {/* The shared met PAIR (round-7 #1/#2): no data → "No sales yet"; exact equal figures once met. */}
+                  {data.buckets[c.key].monthlySale === null
+                    ? <span className="text-xs font-semibold text-gray-400" data-testid={`trade-sale-no-data-${c.key}`}>No sales yet</span>
+                    : formatTargetPair(data.buckets[c.key].monthlySale, data.buckets[c.key].monthlyTarget, data.kpiUnit).achieved}
+                  {/* Sales at outlets WITHOUT a target — never in the figure above (owner 2026-11-27). Same
+                      compact style as this row, so no short / full mix in one row. */}
+                  {/* Hidden only when it would DISPLAY as 0 (same rule as every "+X" line) — round-3 #6. */}
+                  {hasDisplayedAmount(data.buckets[c.key].monthlySaleUntargeted, data.kpiUnit) && (
+                    <div className="text-[9px] font-medium text-gray-500 leading-tight" data-testid={`trade-untargeted-${c.key}`}>
+                      +{fmtAchievedWithUnit(data.buckets[c.key].monthlySaleUntargeted, data.kpiUnit)} no target
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
@@ -227,7 +242,8 @@ export function TradeComparisonCard({ outletType }: { outletType: string }) {
               <div className="text-[11px] font-medium text-gray-600">Target</div>
               {columns.map((c) => (
                 <div key={c.key} className="text-sm font-bold text-gray-800 text-center">
-                  {formatByUnit(data.buckets[c.key].monthlyTarget, data.kpiUnit)}
+                  {/* No target → "—", never a stated "₹0" target (round-5 #7). */}
+                  {formatTargetPair(data.buckets[c.key].monthlySale, data.buckets[c.key].monthlyTarget, data.kpiUnit).target}
                 </div>
               ))}
             </div>

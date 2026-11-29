@@ -34,8 +34,14 @@ import { OfferForm } from './_components/offer-form';
 
 const EMPTY_SEGMENTS: OfferSegmentOptions = { programNames: [], zones: [], states: [] };
 
-const copyWarningKpi = (n: number) =>
-  `${n} ${n === 1 ? 'copy' : 'copies'} had ${n === 1 ? 'its' : 'their'} target link removed (the KPI no longer exists), so no progress bar will show.`;
+/** Copy-month KPI warning with the RIGHT reason (round-3 #7): the KPI no longer exists / is disabled, or it is
+ *  achievement-only (never shown to partners). */
+const copyWarningKpi = (n: number, reason: 'MISSING' | 'ACHIEVEMENT_ONLY' = 'MISSING') =>
+  `${n} ${n === 1 ? 'copy' : 'copies'} had ${n === 1 ? 'its' : 'their'} target link removed (${
+    reason === 'ACHIEVEMENT_ONLY'
+      ? 'the KPI is achievement-only, so it is never shown to partners'
+      : 'the KPI no longer exists or is disabled'
+  }), so no progress bar will show.`;
 const copyWarningTypes = (n: number) =>
   `${n} ${n === 1 ? 'copy has' : 'copies have'} outlet types that no longer exist — fix before publishing.`;
 
@@ -101,7 +107,7 @@ export default function OffersAdminPage() {
   const listSeq = useRef(0);
   // Last copy's warnings (ids are the NEW draft copies), kept for the month they were copied into.
   const [copyResult, setCopyResult] = useState<{
-    month: string; kpiCleared: string[]; unknownOutletTypes: string[];
+    month: string; kpiCleared: string[]; kpiClearedReasons: Record<string, 'MISSING' | 'ACHIEVEMENT_ONLY'>; unknownOutletTypes: string[];
   } | null>(null);
   const copySeq = useRef(0);
   const [busy, setBusy] = useState(false);
@@ -213,8 +219,9 @@ export default function OffersAdminPage() {
     toast.success(`Created ${r.data?.created ?? 0}, skipped ${r.data?.skipped ?? 0} (already copied)`);
     const kpiCleared = Array.isArray(r.data?.kpiCleared) ? r.data.kpiCleared : [];
     const unknownOutletTypes = Array.isArray(r.data?.unknownOutletTypes) ? r.data.unknownOutletTypes : [];
+    const kpiClearedReasons = r.data?.kpiClearedReasons ?? {};
     setCopyResult(
-      kpiCleared.length || unknownOutletTypes.length ? { month, kpiCleared, unknownOutletTypes } : null,
+      kpiCleared.length || unknownOutletTypes.length ? { month, kpiCleared, kpiClearedReasons, unknownOutletTypes } : null,
     );
     void load(month);
   }
@@ -254,9 +261,17 @@ export default function OffersAdminPage() {
         <div role="status" data-testid="copy-warnings"
           className="flex items-start justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
           <ul className="list-disc space-y-0.5 pl-4">
-            {copyResult.kpiCleared.length > 0 && (
-              <li>{copyWarningKpi(copyResult.kpiCleared.length)}</li>
-            )}
+            {(() => {
+              // One line per reason, each with its own count (an unknown reason reads as MISSING).
+              const achOnly = copyResult.kpiCleared.filter((id) => copyResult.kpiClearedReasons[id] === 'ACHIEVEMENT_ONLY').length;
+              const missing = copyResult.kpiCleared.length - achOnly;
+              return (
+                <>
+                  {missing > 0 && <li>{copyWarningKpi(missing, 'MISSING')}</li>}
+                  {achOnly > 0 && <li>{copyWarningKpi(achOnly, 'ACHIEVEMENT_ONLY')}</li>}
+                </>
+              );
+            })()}
             {copyResult.unknownOutletTypes.length > 0 && (
               <li>{copyWarningTypes(copyResult.unknownOutletTypes.length)}</li>
             )}

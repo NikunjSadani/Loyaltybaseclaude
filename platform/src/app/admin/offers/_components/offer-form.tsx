@@ -360,7 +360,15 @@ export function OfferForm({
             <label htmlFor="offer-kpi" className={LABEL}>Show this outlet&apos;s progress on</label>
             <select id="offer-kpi" className={INPUT} value={f.kpiCode} onChange={(e) => set('kpiCode', e.target.value)}>
               <option value="">None</option>
-              {kpis.map((k) => <option key={k.code} value={k.code}>{k.label}</option>)}
+              {/* Achievement-only KPIs are never shown to partners → not offered here; one an existing offer already
+                  links stays visible (labelled) so the admin can change it — saving it is refused by the API. */}
+              {kpis
+                .filter((k) => !k.achievementOnly || k.code === f.kpiCode)
+                .map((k) => (
+                  <option key={k.code} value={k.code}>
+                    {k.achievementOnly ? `${k.label} (achievement-only — change it)` : k.label}
+                  </option>
+                ))}
               {f.kpiCode && !kpi && <option value={f.kpiCode}>{f.kpiCode}</option>}
             </select>
             {kpiScopeWarning && (

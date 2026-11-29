@@ -73,6 +73,33 @@ describe('Sales Leaderboard — API wiring (dynamic tabs)', () => {
     expect(mockFetch).toHaveBeenCalledWith('/api/sales/leaderboard');
   });
 
+  it('round-4 #7: "+X% to reach #N" uses the API EXACT gap (99.9 vs 99.0 → "+0.9%"), hidden when tied', async () => {
+    const mk = (gap: number | null) => ({ ...body, data: { ...body.data, entries: [
+      { ...entries[0], achievementPct: 99 },
+      { ...entries[1], achievementPct: 99, gapToNextPct: gap },
+    ] } });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(resolve(mk(0.9))));
+    const { unmount } = render(<SalesLeaderboardPage />);
+    expect(await screen.findByText('+0.9% to reach #1')).toBeInTheDocument();
+    unmount();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(resolve(mk(null))));
+    render(<SalesLeaderboardPage />);
+    await screen.findAllByText('Anita Rep');
+    expect(screen.queryByText(/to reach #1/)).not.toBeInTheDocument();
+  });
+
+  it('round-7 #3: a rep with no target → "—", no data → "No sales yet" (neutral, never 0%)', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(resolve({ ...body, data: { ...body.data, entries: [
+      entries[0],
+      { ...entries[1], achievementPct: null, status: 'NO_DATA' },
+      { ...entries[2], achievementPct: null, status: 'NO_TARGET' },
+    ] } })));
+    render(<SalesLeaderboardPage />);
+    expect((await screen.findByTestId('lb-pct-u-anita')).textContent).toBe('No sales yet');
+    expect(screen.getByTestId('lb-pct-u-charlie').textContent).toBe('—');
+    expect(screen.getByTestId('lb-pct-u-charlie').className).toContain('text-gray-500');
+  });
+
   it('SLB2: renders the API rows once fetch resolves', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(resolve(body)));
     render(<SalesLeaderboardPage />);
