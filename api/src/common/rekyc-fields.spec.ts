@@ -49,6 +49,29 @@ describe('allowedDocTypes', () => {
     expect(set!.has('CANCELLED_CHEQUE')).toBe(false);
   });
 
+  it('gstCertificate flagged → ALL six Government Registration Document types (GST + 5 GOVREG_*)', () => {
+    const set = allowedDocTypes({ gstCertificate: true })!;
+    expect([...set].sort()).toEqual(
+      [
+        'GST_CERTIFICATE',
+        'GOVREG_FSSAI_LICENSE',
+        'GOVREG_TRADE_LICENSE',
+        'GOVREG_SHOP_ESTABLISHMENT',
+        'GOVREG_UDYAM_CERTIFICATE',
+        'GOVREG_OTHER',
+      ].sort(),
+    );
+    // the address-proof SHOP_ESTABLISHMENT is NOT the registration GOVREG_SHOP_ESTABLISHMENT
+    expect(set.has('SHOP_ESTABLISHMENT')).toBe(false);
+  });
+
+  it('gstCertificate NOT flagged → no GOVREG_* allowed (they are carried forward)', () => {
+    const set = allowedDocTypes({ addressProof: true })!;
+    expect([...set]).toEqual(['SHOP_ESTABLISHMENT']);
+    expect(set.has('GOVREG_FSSAI_LICENSE')).toBe(false);
+    expect(set.has('GOVREG_SHOP_ESTABLISHMENT')).toBe(false);
+  });
+
   it('a text-only flag yields an EMPTY set (no doc types allowed → all docs skipped)', () => {
     const set = allowedDocTypes({ mobileNumber: true });
     expect(set).not.toBeNull();

@@ -21,6 +21,7 @@ import { getGifsySettings }       from '@/lib/gifsy-settings';
 import { jsonToSheetSafe }        from '@/lib/xlsx-safe';
 import { downloadBlob }           from '@/lib/download';
 import { DeductionsPanel }        from './_components/deductions-panel';
+import { InvoiceGstFlags, readInvoiceGstFlags, type InvoiceGstFlag } from '@/components/admin/invoice-gst-flags';
 import {
   ACK_ORDER,
   BeforeYouConfirm,
@@ -217,6 +218,8 @@ interface SavedBatch {
   skipped: SkippedRow[];
   /** The "Before you confirm" boxes ticked for this confirm (their checkbox text), shown on the done screen. */
   acceptedLabels: string[];
+  /** §14-3: visibility invoices raised at confirm WITHOUT GST (or not raised) because the group GSTIN couldn't be used. */
+  invoiceGstFlags: InvoiceGstFlag[];
 }
 
 /** Human-readable explanation for a server-side skip reason. */
@@ -644,6 +647,8 @@ export default function CreditsPayoutsUploadPage() {
       pointsDeductedTotal:  Math.abs(Number(cd.pointsDeductedTotal ?? 0)),
       skipped:             Array.isArray(cd.skipped) ? (cd.skipped as SkippedRow[]) : [],
       acceptedLabels,
+      // Present only when a visibility invoice went out without GST although the outlet is grouped (absent → []).
+      invoiceGstFlags:     readInvoiceGstFlags(cd.invoiceGstFlags),
     });
     setSaved(true);
     setStep('done');
@@ -1018,7 +1023,7 @@ export default function CreditsPayoutsUploadPage() {
       {/* Done */}
       {step === 'done' && savedBatch && (
         <div className="bg-white rounded-xl border border-emerald-200 p-6 text-center space-y-3">
-          {savedBatch.skipped.length > 0
+          {savedBatch.skipped.length > 0 || savedBatch.invoiceGstFlags.length > 0
             ? <AlertTriangle className="w-10 h-10 text-amber-500 mx-auto" />
             : <CheckCircle className="w-10 h-10 text-emerald-500 mx-auto" />}
           <div>
@@ -1044,6 +1049,8 @@ export default function CreditsPayoutsUploadPage() {
                 ` · ${savedBatch.pointsDeductedRows} deduction${savedBatch.pointsDeductedRows !== 1 ? 's' : ''} · ${savedBatch.pointsDeductedTotal.toLocaleString('en-IN')} pts deducted`}
             </p>
           </div>
+
+          <InvoiceGstFlags flags={savedBatch.invoiceGstFlags} />
 
           {savedBatch.acceptedLabels.length > 0 && (
             <div className="bg-gray-50 border border-gray-200 rounded-xl px-4 py-3 text-left" data-testid="credits-accepted">

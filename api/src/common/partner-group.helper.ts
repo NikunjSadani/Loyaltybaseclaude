@@ -372,6 +372,11 @@ export interface CarryForwardDoc {
   fileName: string | null;
   mimeType: string | null;
   fileSizeBytes: number | null;
+  /**
+   * The source row's `KycDocument.metadata` (decision 17, KYC-GOV-REGISTRATION-DESIGN.md §6.3 — carry-forward copies
+   * metadata for ALL document types). Null when the row has none (every GST certificate / cheque today).
+   */
+  metadata: Prisma.JsonValue | null;
 }
 
 /** The group source's approved GST certificate + cancelled cheque, for child carry-forward. */
@@ -405,13 +410,22 @@ export async function resolveGroupCarryForwardDocs(
       documents: {
         where: { documentType: { in: ['GST_CERTIFICATE', 'CANCELLED_CHEQUE'] } },
         orderBy: { createdAt: 'desc' },
-        select: { documentType: true, fileUrl: true, fileKey: true, fileName: true, mimeType: true, fileSizeBytes: true },
+        select: { documentType: true, fileUrl: true, fileKey: true, fileName: true, mimeType: true, fileSizeBytes: true, metadata: true },
       },
     },
   });
   const pick = (type: 'GST_CERTIFICATE' | 'CANCELLED_CHEQUE'): CarryForwardDoc | null => {
     const d = sub?.documents.find((x) => x.documentType === type);
-    return d ? { fileUrl: d.fileUrl, fileKey: d.fileKey, fileName: d.fileName, mimeType: d.mimeType, fileSizeBytes: d.fileSizeBytes } : null;
+    return d
+      ? {
+          fileUrl: d.fileUrl,
+          fileKey: d.fileKey,
+          fileName: d.fileName,
+          mimeType: d.mimeType,
+          fileSizeBytes: d.fileSizeBytes,
+          metadata: d.metadata ?? null,
+        }
+      : null;
   };
   return { gstCertificate: pick('GST_CERTIFICATE'), cancelledCheque: pick('CANCELLED_CHEQUE') };
 }

@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { formatPeriodLabel } from '@/lib/invoice';
 import { GstReleaseWarnings, type GenerateWarning } from '@/components/invoices/gst-release-warnings';
+import { InvoiceGstFlags, type InvoiceGstFlag } from '@/components/admin/invoice-gst-flags';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 interface SkippedOutlet {
@@ -39,6 +40,8 @@ interface GenerateResult {
   skipped: SkippedOutlet[];
   /** B-M3: released GST that no longer matches a regenerated invoice (shown loudly). */
   warnings?: GenerateWarning[];
+  /** §14-3: invoiced WITHOUT GST because the group GSTIN couldn't be used (only present when any). */
+  gstFlags?: InvoiceGstFlag[];
   message?: string;
 }
 
@@ -76,6 +79,7 @@ export default function InvoiceUploadPage() {
         generated: json.data?.generated ?? 0,
         skipped: json.data?.skipped ?? [],
         warnings: json.data?.warnings ?? [],
+        gstFlags: json.data?.gstFlags,
       });
     } catch (err) {
       setGenError(err instanceof Error ? err.message : 'Generation failed');
@@ -167,6 +171,7 @@ export default function InvoiceUploadPage() {
           </div>
 
           <GstReleaseWarnings warnings={result.warnings} />
+          <InvoiceGstFlags flags={result.gstFlags} />
           {result.skipped.length > 0 && (
             <div className="w-full bg-amber-50 border border-amber-200 rounded-lg p-3 text-left">
               <p className="text-[11px] font-semibold text-amber-700 mb-1">

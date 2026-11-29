@@ -24,6 +24,7 @@
  */
 
 import type { VisibilityInvoice } from '@/lib/invoice';
+import { placeOfSupplyLine, type PlaceOfSupplySnapshot } from './place-of-supply';
 
 const GREEN = [22, 163, 74] as const;   // #16a34a
 const DARK  = [26, 26, 46] as const;   // #1A1A2E
@@ -42,8 +43,10 @@ function setTextColor(doc: InstanceType<typeof import('jspdf')['jsPDF']>, rgb: R
   doc.setTextColor(rgb[0], rgb[1], rgb[2]);
 }
 
-export async function generateVisibilityInvoicePDF(inv: VisibilityInvoice): Promise<void> {
+/** D3: `placeOfSupply` / `placeOfSupplyStateCode` are set only for an invoice issued on a GROUP GSTIN. */
+export async function generateVisibilityInvoicePDF(inv: VisibilityInvoice & PlaceOfSupplySnapshot): Promise<void> {
   const { jsPDF } = await import('jspdf');
+  const posLine = placeOfSupplyLine(inv);
 
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
 
@@ -145,12 +148,20 @@ export async function generateVisibilityInvoicePDF(inv: VisibilityInvoice): Prom
     doc.text(`GSTIN: ${inv.gstNumber}`, M, y);
     y += 4.5;
   }
+  // D3: the GROUP GSTIN's registered state (the outlet address above stays the outlet's own state).
+  if (posLine) {
+    setTextColor(doc, GRAY);
+    doc.setFontSize(8);
+    doc.text(posLine, M, y);
+    y += 4.5;
+  }
 
   // Billed To — right column (reset y to same start)
   const rightX = M + colW + 8;
   let rightY = y - (
     4.5 * (inv.panNumber ? 1 : 0) +
     4.5 * (inv.gstNumber ? 1 : 0) +
+    4.5 * (posLine ? 1 : 0) +
     4.5 * 2 + 5 + 5 + 4.5
   );
 

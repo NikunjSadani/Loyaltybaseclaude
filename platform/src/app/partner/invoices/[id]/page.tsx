@@ -34,6 +34,7 @@ import { Spinner } from '@/components/ui/spinner';
 import { api, authHeader } from '@/lib/api-client';
 import { formatINR, paiseToRupees } from '@/lib/money';
 import { formatPeriodLabel } from '@/lib/invoice';
+import { placeOfSupplyLine } from '@/components/invoice/place-of-supply';
 
 // ── Backend shape ─────────────────────────────────────────────────────────────
 interface BackendInvoice {
@@ -66,6 +67,9 @@ interface BackendInvoice {
     ifscCode: string;
     sacCode: string;
     description: string;
+    /** D3: only on an invoice issued on a GROUP GSTIN (that GSTIN's registered state). */
+    placeOfSupply?: string | null;
+    placeOfSupplyStateCode?: string | null;
     recipient: {
       legalName: string;
       gstin: string | null;
@@ -106,6 +110,11 @@ interface InvoiceDisplay {
   // Meta
   sacCode: string;
   description: string;
+  /** D3: "Place of supply: <state> (<code>)" — only for a GROUP-GSTIN invoice; null otherwise. */
+  placeOfSupplyLine: string | null;
+  /** D3 raw values, passed through to the PDF (absent on a non-GROUP invoice). */
+  placeOfSupply: string | null;
+  placeOfSupplyStateCode: string | null;
 }
 
 function mapBackend(b: BackendInvoice): InvoiceDisplay {
@@ -133,6 +142,9 @@ function mapBackend(b: BackendInvoice): InvoiceDisplay {
     totalPaise:           b.totalPaise,
     sacCode:              b.snapshot.sacCode,
     description:          b.snapshot.description,
+    placeOfSupplyLine:  placeOfSupplyLine(b.snapshot),
+    placeOfSupply:      b.snapshot.placeOfSupply ?? null,
+    placeOfSupplyStateCode: b.snapshot.placeOfSupplyStateCode ?? null,
   };
 }
 
@@ -315,6 +327,9 @@ export default function PartnerInvoiceDetailPage({
         uploadBatchId:        '',
         sacCode:              '998361',
         description:          inv.description,
+        // D3: only set for a GROUP-GSTIN invoice (null → the PDF prints no place-of-supply line).
+        placeOfSupply:          inv.placeOfSupply,
+        placeOfSupplyStateCode: inv.placeOfSupplyStateCode,
       } as Parameters<typeof generateVisibilityInvoicePDF>[0]);
     } catch (err) {
       console.error('PDF generation failed', err);
@@ -468,6 +483,9 @@ export default function PartnerInvoiceDetailPage({
             )}
             {inv.retailerGstin && (
               <p className="text-[11px] font-mono text-gray-500">GSTIN: {inv.retailerGstin}</p>
+            )}
+            {inv.placeOfSupplyLine && (
+              <p className="text-[11px] text-gray-500" data-testid="invoice-place-of-supply">{inv.placeOfSupplyLine}</p>
             )}
           </div>
           <div>

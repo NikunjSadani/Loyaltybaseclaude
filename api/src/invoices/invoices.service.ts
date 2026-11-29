@@ -25,6 +25,29 @@ import {
 import { resolveActivePartnerId } from '../common/partner-group.helper';
 import { formatINR } from '../common/money';
 import { lockInvoiceMonths } from './invoice-lock';
+import {
+  createInvoiceGstResolver,
+  gstSourceSnapshotKeys,
+  recordInvoiceGstFlags,
+  type InvoiceGstFlagItem,
+  type InvoiceGstinSource,
+} from './invoice-gst-identity';
+
+/**
+ * KYC-GOV-REGISTRATION-DESIGN.md §9 / §14-3: an outlet that could NOT be invoiced on its group's GSTIN and was
+ * therefore invoiced WITHOUT GST (a real loss — a Composition outlet without GST is normal and never listed). Listed
+ * loudly in the generation result AND an `INVOICE_GST_FLAGS` audit row (owner rule "no silent pass-through"); the key
+ * is only present when the list is non-empty (only possible for a tenant with `kycGovRegistrationDoc` ON).
+ */
+export type InvoiceGstFlag = InvoiceGstFlagItem;
+
+/**
+ * The REGULAR-without-GSTIN skip (today's rule) — but NOT for a flagged outlet: owner §14-3 / D2, a grouped outlet
+ * whose group GSTIN cannot be used is invoiced WITHOUT GST and flagged, never silently dropped.
+ */
+function skipsAsRegularWithoutGstin(id: { gstRegistrationType: string | null; gstNumber: string | null; flagReason: string | null }): boolean {
+  return id.gstRegistrationType === 'REGULAR' && !id.gstNumber && !id.flagReason;
+}
 
 /**
  * Self-bill visibility invoicing service (P6.7).
@@ -138,6 +161,8 @@ export class InvoicesService {
         name: true,
         state: true,
         partnerId: true,
+        // §9.3: the group (parent outlet) a non-GST child may be invoiced on.
+        parentId: true,
         partner: {
           select: {
             id: true,
@@ -169,6 +194,12 @@ export class InvoicesService {
     const skipped: { outletCode: string; reason: string }[] = [];
     // B-M3: a regenerated invoice whose GST no longer matches an ALREADY-RELEASED reimbursement (loud, never silent).
     const warnings: { outletCode: string; reason: string }[] = [];
+    // §14-3: invoiced WITHOUT GST because the group GSTIN could not be used (flag-ON tenants only).
+    const gstFlags: InvoiceGstFlag[] = [];
+    // §9.3: one resolver per run (flag read once, group GSTIN memoized per parent).
+    const resolveGst = createInvoiceGstResolver(db);
+    // D1b freeze lookups for every GROUPED outlet in ONE query (flag-ON tenants only; no-op otherwise).
+    await resolveGst.prefetchFreeze(clientId, period, outlets.filter((o) => o.parentId).map((o) => o.outletCode));
     let generated = 0;
 
     // Existing count for this (clientId, period) — used for sequential invoice number.
@@ -214,14 +245,24 @@ export class InvoicesService {
         continue;
       }
 
-      // REGULAR retailers must have gstNumber.
-      if (partner.gstRegistrationType === 'REGULAR' && !partner.gstNumber) {
+      // §9.2: the GST identity this invoice is issued on (own GSTIN, or the group's for a non-GST child).
+      // D1b: a grouped outlet's month already invoiced → that invoice's GSTIN / type is reused.
+      const gstId = await resolveGst(clientId, partner, outletDb.parentId, { outletCode, period });
+
+      // REGULAR retailers must have gstNumber (a flagged group outlet is invoiced without GST instead — below).
+      if (skipsAsRegularWithoutGstin(gstId)) {
         skipped.push({ outletCode, reason: 'REGULAR GST retailer missing gstNumber' });
         continue;
       }
+      // §14-3: issued without GST although grouped — listed loudly (never silent) once the invoice is written.
+      const flagIfIssued = (invoiceNumber?: string) => {
+        if (gstId.flagReason) {
+          gstFlags.push({ outletCode, reason: `Invoiced without GST — ${gstId.flagReason}`, ...(invoiceNumber ? { invoiceNumber } : {}) });
+        }
+      };
 
       // ── Compute GST ──────────────────────────────────────────────────────
-      const gst = computeGST(basePaise, partner.gstRegistrationType, partner.gstNumber);
+      const gst = computeGST(basePaise, gstId.gstRegistrationType, gstId.gstNumber);
 
       // ── Build snapshot (frozen at generation time) ────────────────────────
       const snapshot = {
@@ -231,16 +272,18 @@ export class InvoicesService {
         partnerName: partner.ownerName,
         mobile: partner.phone,
         retailerState: outletDb.state,
-        retailerGstin: partner.gstNumber ?? null,
+        retailerGstin: gstId.gstNumber ?? null,
         panNumber: partner.panNumber,
         entityType: partner.entityType ?? null,
-        gstRegistrationType: partner.gstRegistrationType ?? null,
+        gstRegistrationType: gstId.gstRegistrationType ?? null,
         bankName: partner.bankName ?? null,
         accountNumber: partner.bankAccountNumber ?? null,
         ifscCode: partner.ifscCode ?? null,
         recipient: TECH_GIFSY,
         sacCode: TECH_GIFSY.sacCode,
         description,
+        // ONLY when GROUP-sourced (absent otherwise → OWN / NONE snapshots unchanged).
+        ...gstSourceSnapshotKeys(gstId),
       };
 
       // ── Line items (single line: visibility services) ─────────────────────
@@ -317,6 +360,7 @@ export class InvoicesService {
             await this.ensureHeldReimbursement(db, clientId, created.id, partner.id, outletCode, gst.gstPaise);
           }
           generated += 1;
+          flagIfIssued(invoiceNumber);
           persisted = true;
         } catch (err: unknown) {
           const isP2002 =
@@ -374,6 +418,7 @@ export class InvoicesService {
               if (warning) warnings.push({ outletCode, reason: warning });
             }
             generated += 1;
+            flagIfIssued();
           } else {
             skipped.push({
               outletCode,
@@ -385,7 +430,10 @@ export class InvoicesService {
       }
     }
 
-    return { generated, skipped, warnings };
+    // Audit C: durable record of the flags (same transaction; nothing written for a clean / flag-OFF run).
+    await recordInvoiceGstFlags(db, { clientId, source: 'GENERATE', entityId: `${clientId}:${period}`, period, actorId: user.sub, flags: gstFlags });
+    // `gstFlags` only when non-empty — every flag-OFF / ungrouped run returns exactly today's keys.
+    return { generated, skipped, warnings, ...(gstFlags.length > 0 ? { gstFlags } : {}) };
   }
 
   /**
@@ -493,9 +541,16 @@ export class InvoicesService {
   async generateForBatch(
     tx: Prisma.TransactionClient,
     params: { clientId: string; period: string; batchId: string; visibilityFieldIds: string[] },
-  ): Promise<{ generated: number; linked: number; skipped: { outletCode: string; reason: string }[] }> {
+  ): Promise<{
+    generated: number;
+    linked: number;
+    skipped: { outletCode: string; reason: string }[];
+    /** §14-3 — only present when non-empty (flag-ON tenants only). */
+    gstFlags?: InvoiceGstFlag[];
+  }> {
     const { clientId, period, batchId, visibilityFieldIds } = params;
     const skipped: { outletCode: string; reason: string }[] = [];
+    const gstFlags: InvoiceGstFlag[] = [];
     if (visibilityFieldIds.length === 0) return { generated: 0, linked: 0, skipped };
     // Same per-(client, month) invoice lock as the manual run and the payout cancellation (audit fix 2026-11-26).
     await lockInvoiceMonths(tx, clientId, [period]);
@@ -528,6 +583,8 @@ export class InvoicesService {
         outletCode: true,
         name: true,
         state: true,
+        // §9.3: the group (parent outlet) a non-GST child may be invoiced on.
+        parentId: true,
         partner: {
           select: {
             id: true,
@@ -547,6 +604,10 @@ export class InvoicesService {
       },
     });
     const outletDbMap = new Map(outlets.map((o) => [o.outletCode, o]));
+    // §9.3: one resolver per confirm transaction (flag read once, group GSTIN memoized per parent).
+    const resolveGst = createInvoiceGstResolver(tx);
+    // D1b freeze lookups for every GROUPED outlet in ONE query (flag-ON tenants only; no-op otherwise).
+    await resolveGst.prefetchFreeze(clientId, period, outlets.filter((o) => o.parentId).map((o) => o.outletCode));
 
     let existingCount = await tx.autoInvoice.count({ where: { clientId, period } });
     const periodLabel = formatPeriodLabel(period);
@@ -583,7 +644,10 @@ export class InvoicesService {
         skipped.push({ outletCode, reason: 'Partner missing businessName and ownerName' });
         continue;
       }
-      if (partner.gstRegistrationType === 'REGULAR' && !partner.gstNumber) {
+      // §9.2: the GST identity this invoice is issued on (own GSTIN, or the group's for a non-GST child).
+      // D1b: a grouped outlet's month already invoiced → that invoice's GSTIN / type is reused.
+      const gstId = await resolveGst(clientId, partner, outletDb.parentId, { outletCode, period });
+      if (skipsAsRegularWithoutGstin(gstId)) {
         skipped.push({ outletCode, reason: 'REGULAR GST retailer missing gstNumber' });
         continue;
       }
@@ -601,10 +665,14 @@ export class InvoicesService {
           data: { autoInvoiceId: existing.id },
         });
         linked += 1;
+        // Audit C: these payouts now sit on an invoice issued without GST (frozen month, D1b) — re-flag them.
+        if (gstId.flagReason) {
+          gstFlags.push({ outletCode, reason: `Linked to this month's existing invoice issued without GST — ${gstId.flagReason}` });
+        }
         continue;
       }
 
-      const gst = computeGST(info.basePaise, partner.gstRegistrationType, partner.gstNumber);
+      const gst = computeGST(info.basePaise, gstId.gstRegistrationType, gstId.gstNumber);
       const snapshot = {
         outletCode,
         outletName: outletDb.name,
@@ -612,16 +680,18 @@ export class InvoicesService {
         partnerName: partner.ownerName,
         mobile: partner.phone,
         retailerState: outletDb.state,
-        retailerGstin: partner.gstNumber ?? null,
+        retailerGstin: gstId.gstNumber ?? null,
         panNumber: partner.panNumber,
         entityType: partner.entityType ?? null,
-        gstRegistrationType: partner.gstRegistrationType ?? null,
+        gstRegistrationType: gstId.gstRegistrationType ?? null,
         bankName: partner.bankName ?? null,
         accountNumber: partner.bankAccountNumber ?? null,
         ifscCode: partner.ifscCode ?? null,
         recipient: TECH_GIFSY,
         sacCode: TECH_GIFSY.sacCode,
         description,
+        // ONLY when GROUP-sourced (absent otherwise → OWN / NONE snapshots unchanged).
+        ...gstSourceSnapshotKeys(gstId),
       };
       const lineItems = [
         { description, sacCode: TECH_GIFSY.sacCode, amountPaise: Number(info.basePaise) },
@@ -669,9 +739,13 @@ export class InvoicesService {
         data: { autoInvoiceId: created.id },
       });
       generated += 1;
+      // §14-3: issued without GST although grouped — listed loudly (never silent).
+      if (gstId.flagReason) gstFlags.push({ outletCode, reason: `Invoiced without GST — ${gstId.flagReason}`, invoiceNumber });
     }
 
-    return { generated, linked, skipped };
+    // Audit C: durable record of the flags in the confirm transaction (nothing written for a clean / flag-OFF batch).
+    await recordInvoiceGstFlags(tx, { clientId, source: 'CONFIRM', entityId: batchId, period, flags: gstFlags });
+    return { generated, linked, skipped, ...(gstFlags.length > 0 ? { gstFlags } : {}) };
   }
 
   // ── createTdsInvoice (GROSS-UP: at-threshold TDS invoice, design D9) ─────────
@@ -725,6 +799,14 @@ export class InvoicesService {
        * self-documenting number + the recovery ledger, so no read depends on the tuple.
        */
       isAnchor: boolean;
+      /**
+       * §9.3: where `gstNumber` came from (the caller resolved it via invoice-gst-identity). Only 'GROUP' changes the
+       * snapshot (adds `retailerGstinSource` + `retailerGstinSourcePartnerId`); absent / OWN / NONE → unchanged.
+       */
+      gstinSource?: InvoiceGstinSource;
+      gstinSourcePartnerId?: string | null;
+      /** §14-3 / D1b: the reason this TDS invoice goes out without the group GSTIN (stored as `retailerGstinFlag`). */
+      gstinFlagReason?: string | null;
     },
   ): Promise<{ invoiceId: string; gstPaise: bigint; gstApplicable: boolean }> {
     const { clientId, period, panNumber, fyLabel, bodyPaise, seq, isAnchor } = params;
@@ -749,6 +831,13 @@ export class InvoicesService {
       recipient: TECH_GIFSY,
       sacCode: TECH_GIFSY.sacCode,
       description,
+      // GROUP → source + place of supply (D3, from the GSTIN); flagged → retailerGstinFlag. Otherwise nothing.
+      ...gstSourceSnapshotKeys({
+        gstinSource: params.gstinSource ?? 'OWN',
+        gstinSourcePartnerId: params.gstinSourcePartnerId ?? null,
+        gstNumber: params.gstNumber,
+        flagReason: params.gstinFlagReason ?? null,
+      }),
     };
     const lineItems = [
       { description, sacCode: TECH_GIFSY.sacCode, amountPaise: Number(bodyPaise) },

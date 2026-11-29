@@ -398,6 +398,11 @@ export interface TenantDigest {
   heldBalances?: SectionResult<HeldBalancesSection>;
   /** Client fund — present only for clients with a fund set-up (or when the section failed to load). */
   fund?: SectionResult<FundSection>;
+  /**
+   * "Invoices without GST" (KYC-GOV-REGISTRATION §14-3): outlets invoiced without GST in the window because a
+   * group-GSTIN check failed — present only when there were any (or when the section failed to load).
+   */
+  invoiceGstFlags?: SectionResult<import('./invoice-gst-flags-digest').InvoiceGstFlagsSection>;
   messages: SectionResult<MessagesSection>;
   /** Present ONLY for tenants with the visibilityEnabled setting ON. */
   visibility?: SectionResult<VisibilitySection>;

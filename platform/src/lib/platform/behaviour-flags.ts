@@ -13,7 +13,7 @@
 import type { FeatureFlags } from './client-config';
 import { isLocationRequired } from '@/lib/location-required';
 
-export type BehaviourFlagKey = keyof Pick<FeatureFlags, 'outletMasterGeo' | 'soDeclarationKyc' | 'allowPayoutWithoutPan' | 'gifsyRejectFastTrack' | 'requireLocation'>;
+export type BehaviourFlagKey = keyof Pick<FeatureFlags, 'outletMasterGeo' | 'soDeclarationKyc' | 'allowPayoutWithoutPan' | 'gifsyRejectFastTrack' | 'requireLocation' | 'kycGovRegistrationDoc'>;
 
 export interface BehaviourFlagConfirmCopy { title: string; points: string[]; confirmLabel: string }
 
@@ -109,6 +109,30 @@ export const BEHAVIOUR_FLAG_META: Record<BehaviourFlagKey, BehaviourFlagMeta> = 
     // explicit emergency off.
     defaultOn: true,
     offNote: 'Emergency off — KYC and visibility photos can then be submitted without a phone location (no location check for them)',
+  },
+  // KYC-GOV-REGISTRATION-DESIGN.md §3 (owner 2026-11-28). Default OFF; confirm both ways (decision 16).
+  kycGovRegistrationDoc: {
+    label: 'Government Registration Document choice in KYC',
+    description:
+      "Reps pick the outlet's Government Registration Document: GST Certificate (default), FSSAI License, Trade License, Shop & Establishment, Udyam Certificate or Others. The GST number is asked only for a GST Certificate; other documents need their registration number. PAN becomes compulsory (SO Declaration: optional). Existing approved outlets are not affected.",
+    confirmOn: {
+      title: 'Turn on Government Registration Document choice?',
+      points: [
+        'New KYCs and re-KYCs can use FSSAI / Trade / Shop & Establishment / Udyam / Others instead of a GST Certificate.',
+        'PAN becomes compulsory (SO Declaration: optional).',
+        'Already-approved outlets are not changed.',
+      ],
+      confirmLabel: 'Yes, turn on',
+    },
+    confirmOff: {
+      title: 'Turn off Government Registration Document choice for {tenant}?',
+      points: [
+        "New KYCs and re-KYCs go back to GST Certificate only; the 'GSTIN required' setting applies again.",
+        "Outlets already approved with a non-GST document keep it, but their next re-KYC will need a GST Certificate (and a GSTIN if 'GSTIN required' is on).",
+        'Exports go back to the GST Certificate column.',
+      ],
+      confirmLabel: 'Yes, turn off',
+    },
   },
 };
 

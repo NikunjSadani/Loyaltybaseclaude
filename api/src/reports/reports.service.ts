@@ -12,7 +12,7 @@ import {
   visibilityStatusRow,
   visibilityStatusWhere,
 } from '../exports/kinds/batch1/visibility-status';
-import { KYC_STATUS_OUTLET_SELECT, kycStatusRows, kycStatusRoutingEnabled } from '../exports/kinds/batch1/kyc-status';
+import { KYC_STATUS_OUTLET_SELECT, kycStatusFlags, kycStatusRows } from '../exports/kinds/batch1/kyc-status';
 import { UsageReportQueryDto } from './dto/usage-report.dto';
 import { buildUsageReport, pageOfUsageReport, resolveUsageParams } from './usage/usage-report';
 import { LocationComplianceQueryDto } from './dto/location-compliance.dto';
@@ -503,9 +503,10 @@ export class ReportsService {
       select: KYC_STATUS_OUTLET_SELECT,
       orderBy: [{ outletCode: 'asc' }, { id: 'asc' }],
     });
-    // "Routing" column only for a gifsyRejectFastTrack tenant (Bajaj); every other tenant's rows are unchanged.
-    const routing = await kycStatusRoutingEnabled(this.prisma, user.clientId);
-    const data = await kycStatusRows(this.prisma, user.clientId, outlets, 0, { routing });
+    // "Routing" key only for a gifsyRejectFastTrack tenant (Bajaj); the two Government Registration Document keys only
+    // for a kycGovRegistrationDoc tenant (one registration-document query); every other tenant's rows are unchanged.
+    const { routing, govReg } = await kycStatusFlags(this.prisma, user.clientId);
+    const data = await kycStatusRows(this.prisma, user.clientId, outlets, 0, { routing, govReg });
     return this.toJson({ data, recordCount: data.length });
   }
 }

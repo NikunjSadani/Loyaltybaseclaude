@@ -41,6 +41,8 @@ import { UpiCaptureMethodBadge, asUpiCaptureMethod } from '@/components/kyc/upi-
 import type { UpiCaptureMethod } from '@/components/bank-or-upi-section'
 import { UploadTruncationNote, TRUNCATION_NEXT } from '@/components/admin/UploadTruncationNote'
 import { FAST_TRACK_HEADLINE, FAST_TRACK_QUEUE_BADGE, fastTrackPreviousText, parseFastTrack, type KycFastTrack } from '@/lib/kyc-fast-track'
+import { govRegFieldLabel, govRegSubline, parseGovRegistration, type GovRegistrationView } from '@/lib/kyc-doc-label'
+import { GOV_REG_HEADING } from '@/lib/gov-registration'
 
 // ─── Local types ──────────────────────────────────────────────────────────────
 
@@ -99,6 +101,15 @@ interface KycApprovalEntry {
   // GIFSY-reject fast-track (Bajaj flag): this resubmission skipped manager approval. Normalised to
   // null when absent (older API / normal submission) → nothing rendered.
   fastTrack?: KycFastTrack | null
+  // Government Registration Document summary — ONLY for a kycGovRegistrationDoc tenant's row (per-row tenant flag);
+  // normalised to null when absent → every label renders exactly as before.
+  govRegistration?: GovRegistrationView | null
+  // Why the KYC is held although every field is approved (from the latest verify response, or the queue entry's
+  // `registrationHoldMessage`). null/absent = not held.
+  holdMessage?: string | null
+  // True only when a verify response in THIS session reported the KYC actually APPROVED. The queue holds
+  // PENDING_GIFSY rows only, so a row loaded with every field approved is HELD by definition.
+  approvedNow?: boolean
 }
 
 /** Dry-run preview response (apply=false). */
@@ -160,6 +171,10 @@ interface KycVerifyFieldResponse {
   approvedCount: number
   rejectedFields: KycFieldKey[]
   outcome: string
+  // Held approvals (all fields may be APPROVED but the KYC is NOT approved yet):
+  classificationRequired?: boolean
+  classificationMessage?: string | null
+  registrationMessage?: string | null
 }
 
 // ─── Constants ────────────────────────────────────────────────────────────────
@@ -185,6 +200,15 @@ const FIELD_LABELS: Record<KycFieldKey, string> = {
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
+
+/** Field label for a row: the Government Registration Document renames apply only when the row carries the summary. */
+function textOrNull(v: unknown): string | null {
+  return typeof v === 'string' && v.trim() ? v.trim() : null
+}
+
+function fieldLabel(key: KycFieldKey, gr?: GovRegistrationView | null): string {
+  return govRegFieldLabel(key, gr, FIELD_LABELS[key])
+}
 
 function isTerminal(d: KycFieldDecision): boolean {
   return d === 'APPROVED' || d === 'REJECTED'
@@ -258,14 +282,14 @@ function FastTrackBadge() {
   )
 }
 
-function FieldDots({ fields }: { fields: Record<KycFieldKey, KycFieldState> }) {
+function FieldDots({ fields, govRegistration }: { fields: Record<KycFieldKey, KycFieldState>; govRegistration?: GovRegistrationView | null }) {
   return (
     <span className="flex gap-0.5">
       {FIELD_ORDER.map(k => {
         const d = fields[k].decision
         const color =
           d === 'APPROVED' ? 'bg-green-500' : d === 'REJECTED' ? 'bg-red-500' : 'bg-gray-300'
-        return <span key={k} className={`inline-block h-2 w-2 rounded-full ${color}`} title={FIELD_LABELS[k]} />
+        return <span key={k} className={`inline-block h-2 w-2 rounded-full ${color}`} title={fieldLabel(k, govRegistration)} />
       })}
     </span>
   )
@@ -334,6 +358,10 @@ export default function KycApprovalsPage() {
           ...e,
           fields: { ...defaultFields(), ...e.fields },
           fastTrack: parseFastTrack((e as { fastTrack?: unknown }).fastTrack),
+          govRegistration: parseGovRegistration((e as { govRegistration?: unknown }).govRegistration),
+          holdMessage: textOrNull((e as { registrationHoldMessage?: unknown }).registrationHoldMessage) ??
+            textOrNull((e as { holdMessage?: unknown }).holdMessage),
+          approvedNow: false,
         }))
         setEntries(normalised)
         if (normalised.length > 0) setSelectedId(normalised[0].submissionId)
@@ -436,12 +464,19 @@ export default function KycApprovalsPage() {
         // Unwrap { success, data: KycVerifyFieldResponse }
         const result = await unwrapJson<KycVerifyFieldResponse>(res)
 
-        // Reflect the returned field decision (authoritative from backend)
+        // Reflect the returned field decision (authoritative from backend) + any HOLD: the backend may keep the KYC at
+        // PENDING_GIFSY (classification unset / wrong, registration-number clash) even when every field is approved.
+        const holdMessage = textOrNull(result.registrationMessage) ?? textOrNull(result.classificationMessage) ??
+          (result.classificationRequired
+            ? 'set & save Entity Type and GST Registration Type on the KYC detail page.'
+            : null)
         setEntries(prev =>
           prev.map(e => {
             if (e.submissionId !== submissionId) return e
             return {
               ...e,
+              holdMessage,
+              approvedNow: result.derivedStatus === 'APPROVED',
               fields: {
                 ...e.fields,
                 [key]: { decision: result.fieldDecision, remark: remark ?? undefined, source: 'PORTAL' as const },
@@ -736,7 +771,7 @@ export default function KycApprovalsPage() {
                   )}
                   {e.fastTrack && <FastTrackBadge />}
                 </div>
-                <FieldDots fields={e.fields} />
+                <FieldDots fields={e.fields} govRegistration={e.govRegistration} />
               </button>
             )
           })}
@@ -878,7 +913,13 @@ export default function KycApprovalsPage() {
                       [
                         { url: selected.documents.boardPhotoUrl,      label: 'Board Photo' },
                         { url: selected.documents.ownerPhotoUrl,      label: 'Owner Photo' },
-                        { url: selected.documents.gstCertificateUrl,  label: 'GST Certificate' },
+                        {
+                          url: selected.documents.gstCertificateUrl,
+                          // Flag-ON row: the GST Certificate OR the newest registration document of another type.
+                          label: selected.govRegistration
+                            ? (selected.govRegistration.label ?? GOV_REG_HEADING)
+                            : 'GST Certificate',
+                        },
                         { url: selected.documents.addressDocUrl,      label: 'Address Document' },
                         { url: selected.documents.selfDeclarationUrl, label: 'Self-Declaration' },
                         { url: selected.documents.chequeUrl,          label: 'Cancelled Cheque' },
@@ -937,7 +978,18 @@ export default function KycApprovalsPage() {
                     <div key={key} className="py-3 flex flex-col gap-2 sm:flex-row sm:items-start sm:gap-4">
                       {/* Label + chip */}
                       <div className="sm:w-52 shrink-0">
-                        <p className="text-sm font-medium text-gray-700">{FIELD_LABELS[key]}</p>
+                        <p className="text-sm font-medium text-gray-700">{fieldLabel(key, selected.govRegistration)}</p>
+                        {key === 'GST_DOCUMENT' && selected.govRegistration &&
+                          (govRegSubline(selected.govRegistration) || selected.govRegistration.inherited) && (
+                          <p data-testid="govreg-field-subline" className="text-xs text-gray-500 mt-0.5">
+                            {govRegSubline(selected.govRegistration)}
+                            {selected.govRegistration.inherited && (
+                              <span className="ml-1 text-emerald-700 font-medium">
+                                {govRegSubline(selected.govRegistration) ? '· ' : ''}Inherited from group
+                              </span>
+                            )}
+                          </p>
+                        )}
                         <div className="mt-1">
                           <DecisionChip decision={fieldState.decision} source={fieldState.source} />
                         </div>
@@ -1002,7 +1054,13 @@ export default function KycApprovalsPage() {
             </Card>
 
             {/* Completion banner */}
-            <CompletionBanner fields={selected.fields} />
+            <CompletionBanner
+              fields={selected.fields}
+              govRegistration={selected.govRegistration}
+              holdMessage={selected.holdMessage}
+              approvedNow={selected.approvedNow === true}
+              submissionId={selected.submissionId}
+            />
 
           </div>
         ) : (
@@ -1139,7 +1197,14 @@ function CommitFailureTable({ rows }: { rows: CommitFailureRow[] }) {
 
 // ─── Completion banner ────────────────────────────────────────────────────────
 
-function CompletionBanner({ fields }: { fields: Record<KycFieldKey, KycFieldState> }) {
+function CompletionBanner({ fields, govRegistration, holdMessage, approvedNow = false, submissionId }: {
+  fields: Record<KycFieldKey, KycFieldState>
+  govRegistration?: GovRegistrationView | null
+  holdMessage?: string | null
+  /** A verify response in this session reported the KYC APPROVED. */
+  approvedNow?: boolean
+  submissionId?: string
+}) {
   const terminalCount = FIELD_ORDER.filter(k => isTerminal(fields[k].decision)).length
   const total = FIELD_ORDER.length
   const allTerminal = terminalCount === total
@@ -1149,6 +1214,43 @@ function CompletionBanner({ fields }: { fields: Record<KycFieldKey, KycFieldStat
     return (
       <div className="rounded-lg bg-gray-100 border border-gray-200 px-4 py-3 text-sm text-gray-600">
         {terminalCount} of {total} fields reviewed
+      </div>
+    )
+  }
+
+  if (rejectedKeys.length === 0 && holdMessage) {
+    // Every field approved but the backend HELD the KYC — never claim credentials were created.
+    return (
+      <div
+        data-testid="completion-held"
+        role="alert"
+        className="rounded-lg bg-amber-50 border border-amber-200 px-4 py-3 text-sm text-amber-800 flex items-center gap-2"
+      >
+        <AlertTriangle className="h-4 w-4 shrink-0" />
+        Not approved yet: {holdMessage}
+      </div>
+    )
+  }
+
+  if (rejectedKeys.length === 0 && !approvedNow) {
+    // A PENDING_GIFSY row (the queue holds nothing else) with every field approved is HELD — never claim credentials
+    // were created. Point the reviewer at the detail page, where the classification / registration reason is shown.
+    return (
+      <div
+        data-testid="completion-held"
+        role="alert"
+        className="rounded-lg bg-amber-50 border border-amber-200 px-4 py-3 text-sm text-amber-800 flex items-center gap-2"
+      >
+        <AlertTriangle className="h-4 w-4 shrink-0" />
+        <span>
+          Not approved yet —{' '}
+          {submissionId ? (
+            <Link href={`/admin/kyc/${encodeURIComponent(submissionId)}`} className="font-semibold underline underline-offset-2">
+              open the KYC detail page
+            </Link>
+          ) : 'open the KYC detail page'}{' '}
+          to see why
+        </span>
       </div>
     )
   }
@@ -1167,7 +1269,7 @@ function CompletionBanner({ fields }: { fields: Record<KycFieldKey, KycFieldStat
       <RefreshCw className="h-4 w-4 shrink-0" />
       Sent back to sales for re-share:{' '}
       <span className="font-semibold">
-        {rejectedKeys.map(k => FIELD_LABELS[k]).join(', ')}
+        {rejectedKeys.map(k => fieldLabel(k, govRegistration)).join(', ')}
       </span>
     </div>
   )

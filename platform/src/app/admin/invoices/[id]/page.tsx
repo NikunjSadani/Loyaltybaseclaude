@@ -33,6 +33,7 @@ import { Spinner } from '@/components/ui/spinner';
 import { api, authHeader } from '@/lib/api-client';
 import { formatINR } from '@/lib/money';
 import { formatPeriodLabel } from '@/lib/invoice';
+import { placeOfSupplyLine } from '@/components/invoice/place-of-supply';
 import { useAdminSession } from '@/lib/admin-session';
 
 // ── Backend shape (raw AutoInvoice; snapshot frozen at generation time) ─────────
@@ -65,6 +66,9 @@ interface BackendInvoice {
     gstRegistrationType?: string | null;
     sacCode: string;
     description: string;
+    /** D3: only on an invoice issued on a GROUP GSTIN (that GSTIN's registered state). */
+    placeOfSupply?: string | null;
+    placeOfSupplyStateCode?: string | null;
     recipient: {
       legalName: string;
       gstin: string | null;
@@ -109,6 +113,8 @@ interface InvoiceDisplay {
   // Meta
   sacCode: string;
   description: string;
+  /** D3: "Place of supply: <state> (<code>)" — only for a GROUP-GSTIN invoice; null otherwise. */
+  placeOfSupplyLine: string | null;
 }
 
 function mapBackend(b: BackendInvoice): InvoiceDisplay {
@@ -140,6 +146,7 @@ function mapBackend(b: BackendInvoice): InvoiceDisplay {
     totalPaise:          b.totalPaise,
     sacCode:             b.snapshot.sacCode,
     description:         b.snapshot.description,
+    placeOfSupplyLine: placeOfSupplyLine(b.snapshot),
   };
 }
 
@@ -322,6 +329,9 @@ export default function AdminInvoiceDetailPage({
             )}
             {inv.retailerGstin && (
               <p className="text-[11px] font-mono text-gray-500">GSTIN: {inv.retailerGstin}</p>
+            )}
+            {inv.placeOfSupplyLine && (
+              <p className="text-[11px] text-gray-500" data-testid="invoice-place-of-supply">{inv.placeOfSupplyLine}</p>
             )}
           </div>
           <div>

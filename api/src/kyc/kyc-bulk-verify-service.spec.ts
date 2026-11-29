@@ -118,6 +118,8 @@ const mockPrisma = {
   user: { update: jest.fn() },
   wallet: { findFirst: jest.fn(), create: jest.fn() },
   outlet: { findUnique: jest.fn(), update: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
+  // Government Registration Document approval gates read the record tenant's flag (none here → OFF).
+  client: { findMany: jest.fn().mockResolvedValue([]), findUnique: jest.fn().mockResolvedValue(null) },
   $transaction: jest.fn(async (cb: (tx: typeof mockTx) => unknown) => cb(mockTx)),
 };
 

@@ -21,6 +21,7 @@ import { TenantService } from '../tenant/tenant.service';
 import { TenantSettingsService } from '../tenant/tenant-settings.service';
 import { sniffFileType } from '../common/file-signature';
 import { isLocationRequired, LOCATION_REQUIRED_FEATURE } from '../common/location-gate.helper';
+import { isGovRegistrationEnabled } from '../common/gov-registration';
 import {
   BRANDING_ASSET_MIME,
   brandingAssetRouteUrl,
@@ -152,6 +153,8 @@ function consoleFeatures(features: Record<string, unknown>) {
     allowPayoutWithoutPan: !!features.allowPayoutWithoutPan,
     // Bajaj: a KYC resubmitted after a GIFSY rejection (post-manager-approval) skips the managers.
     gifsyRejectFastTrack: !!features.gifsyRejectFastTrack,
+    // KYC Government Registration Document choice (KYC-GOV-REGISTRATION-DESIGN.md §3). ON iff stored === true.
+    kycGovRegistrationDoc: isGovRegistrationEnabled(features),
     // "No location, no use" for sales-rep KYC + visibility capture (LOCATION-GATE.md). DEFAULT ON (owner
     // 2026-11-21): absent key → ON; only an explicit false (console emergency off) is OFF.
     requireLocation: isLocationRequired(features),
@@ -170,6 +173,7 @@ const BOOLEAN_FEATURE_KEYS = [
   'hubbleVoucherEnabled', 'rlpBscView', 'catalogueMrpSlash', 'partnerDashboardV2', 'captureBankAtRedemption',
   'offerTiles', 'salesImport', 'outletMasterGeo', 'soDeclarationKyc', 'kycAddressProofWaiver',
   'allowPayoutWithoutPan', 'gifsyRejectFastTrack', 'requireLocation', 'wholesalerPayoutInclActivation', 'helpVideos',
+  'kycGovRegistrationDoc',
 ] as const;
 
 /**

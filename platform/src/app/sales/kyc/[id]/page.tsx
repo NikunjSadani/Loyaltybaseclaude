@@ -40,7 +40,8 @@ import { UpiCaptureMethodBadge, effectiveUpiCaptureMethod } from '@/components/k
 import type { UpiCaptureMethod } from '@/components/bank-or-upi-section';
 import { REMOVED_RAIL_NOTICE, asPayoutRail, isRemovalConsistent, type PayoutRail } from '@/lib/payout-rail';
 import { FAST_TRACK_SALES_NOTE, FAST_TRACK_SKIPPED_SUBLABEL, parseFastTrack, type KycFastTrack } from '@/lib/kyc-fast-track';
-import { kycDocDisplayLabel } from '@/lib/kyc-doc-label';
+import { govRegSubline, kycDocDisplayLabel, parseGovRegistration, type GovRegistrationView } from '@/lib/kyc-doc-label';
+import { GOV_REG_HEADING } from '@/lib/gov-registration';
 
 /* ─── Types ──────────────────────────────────────────────────────────────────── */
 
@@ -120,6 +121,8 @@ interface KYCDetail {
   // GIFSY-reject fast-track (Bajaj flag gifsyRejectFastTrack): this resubmission went straight to
   // GIFSY, skipping manager approval. null/absent = normal flow (nothing extra rendered).
   fastTrack?: KycFastTrack | null;
+  // Government Registration Document summary — present ONLY for a kycGovRegistrationDoc tenant (null → not rendered).
+  govRegistration?: GovRegistrationView | null;
 }
 
 /** The declaration snapshot persisted at submission (SO_DECLARATION only). */
@@ -1496,6 +1499,8 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
           asmSignatureViewUrl: (s.asmSignatureViewUrl as string | null | undefined) ?? null,
           // GIFSY-reject fast-track: manager approval was skipped (drives the timeline + note).
           fastTrack:       parseFastTrack(s.fastTrack),
+          // Government Registration Document (flag-ON tenants only; absent key → null → today's rendering).
+          govRegistration: parseGovRegistration(s.govRegistration),
         });
       }
     } catch {
@@ -1804,8 +1809,8 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
           <div className="min-w-0">
             <p className="text-sm font-semibold text-amber-800">Re-KYC requested</p>
             <p className="text-xs text-amber-700 mt-0.5">
-              The following {flaggedLabels(kyc.reKycFlags).length === 1 ? 'field needs' : 'fields need'} re-capture:{' '}
-              <span className="font-medium">{flaggedLabels(kyc.reKycFlags).join(', ')}</span>
+              The following {flaggedLabels(kyc.reKycFlags, { govReg: !!kyc.govRegistration }).length === 1 ? 'field needs' : 'fields need'} re-capture:{' '}
+              <span className="font-medium">{flaggedLabels(kyc.reKycFlags, { govReg: !!kyc.govRegistration }).join(', ')}</span>
             </p>
             {reKycRemarks(kyc.reKycFlags) && (
               <p className="text-xs text-amber-700 mt-1 italic">{reKycRemarks(kyc.reKycFlags)}</p>
@@ -2121,6 +2126,17 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
                     <span data-testid="kyc-store-gst" className="text-sm font-mono text-gray-800">
                       <ProposedFieldValue change={kyc.proposedChanges?.gstNumber}>{kyc.gstNumber}</ProposedFieldValue>
                       <VerifiedOnParentBadge verified={kyc.parentVerified?.gstNumber} />
+                    </span>
+                  </div>
+                )}
+                {kyc.govRegistration && (
+                  <div className="flex items-center gap-2" data-testid="kyc-store-govreg">
+                    <span className="text-xs text-gray-400">{GOV_REG_HEADING}</span>
+                    <span className="text-sm text-gray-800">
+                      {govRegSubline(kyc.govRegistration) ?? '—'}
+                      {kyc.govRegistration.inherited && (
+                        <span className="ml-1.5 text-[10px] font-semibold text-emerald-700">Inherited from group</span>
+                      )}
                     </span>
                   </div>
                 )}

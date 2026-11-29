@@ -11,7 +11,7 @@
  */
 
 import { KycFieldKey } from '@prisma/client';
-import { KYC_FIELD_ORDER, kycFieldDecisionHeader, kycFieldRemarkHeader } from './kyc-review-dump';
+import { KYC_FIELD_ORDER, kycFieldDecisionHeader, kycFieldHeaderLabels, kycFieldRemarkHeader } from './kyc-review-dump';
 
 // ─── Public types ─────────────────────────────────────────────────────────────
 
@@ -44,6 +44,39 @@ export interface KycVerifyParseResult {
     fieldsSet: number;
     errors: number;
   };
+}
+
+// ─── Header aliases (new + old field labels) ────────────────────────────────────
+
+function cellText(row: Record<string, unknown>, header: string): string {
+  const v = row[header];
+  return v == null ? '' : String(v).trim();
+}
+
+/**
+ * The Decision/Remark of one field from whichever of its header labels the sheet carries (`labels` = new first, then
+ * old). The first label with a non-blank decision wins; its remark is that label's remark (falling back to the other
+ * label's remark when blank, so a remark typed in the old column next to a decision in the new one is not dropped).
+ * Two non-blank decisions that differ (case-insensitive, APPROVE ≡ APPROVED, REJECT ≡ REJECTED) → `conflict`.
+ */
+function pickFieldColumns(
+  row: Record<string, unknown>,
+  labels: string[],
+): { conflict: true } | { conflict: false; label: string; rawDecision: string; rawRemark: string } {
+  const cols = labels.map((label) => ({
+    label,
+    decision: cellText(row, kycFieldDecisionHeader(label)),
+    remark: cellText(row, kycFieldRemarkHeader(label)),
+  }));
+  const withDecision = cols.filter((c) => c.decision !== '');
+  const canon = (d: string) => {
+    const u = d.toUpperCase();
+    return u === 'APPROVED' ? 'APPROVE' : u === 'REJECTED' ? 'REJECT' : u;
+  };
+  if (withDecision.length > 1 && new Set(withDecision.map((c) => canon(c.decision))).size > 1) return { conflict: true };
+  const chosen = withDecision[0] ?? cols[0];
+  const rawRemark = chosen.remark || (cols.find((c) => c.remark !== '')?.remark ?? '');
+  return { conflict: false, label: chosen.label, rawDecision: chosen.decision, rawRemark };
 }
 
 // ─── Parser ───────────────────────────────────────────────────────────────────
@@ -87,9 +120,17 @@ export function parseKycApprovalSheet(
     const fieldUpdates: Partial<Record<KycFieldKey, KycFieldUpdate>> = {};
     const fieldErrors: string[] = [];
 
-    for (const { key, label } of KYC_FIELD_ORDER) {
-      const rawDecision = ((row[kycFieldDecisionHeader(label)] ?? '') as string).trim();
-      const rawRemark = ((row[kycFieldRemarkHeader(label)] ?? '') as string).trim();
+    for (const { key } of KYC_FIELD_ORDER) {
+      // Government Registration Document (KYC-GOV-REGISTRATION-DESIGN.md §10, decision 13): a flag-ON dump renames
+      // GST_DOCUMENT → "Government Registration Document" and GST_VALIDATION → "PAN Check". Accept BOTH the new and the
+      // old header; when both carry a non-blank decision they must agree, else the whole row is an error (never guess).
+      const labels = kycFieldHeaderLabels(key); // [new, old] or [label]
+      const picked = pickFieldColumns(row, labels);
+      if (picked.conflict) {
+        fieldErrors.push(`Conflicting decisions for ${labels[0]} (${labels[1]}) in the old and new columns`);
+        continue;
+      }
+      const { label, rawDecision, rawRemark } = picked;
 
       if (rawDecision === '') continue; // blank → skip this field (merge semantics)
 

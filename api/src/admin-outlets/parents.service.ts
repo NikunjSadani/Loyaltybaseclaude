@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { ChannelPartner, KycStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { TenantSettingsService } from '../tenant/tenant-settings.service';
@@ -15,6 +15,10 @@ import {
   type UniquenessPolicy,
 } from '../common/partner-group.helper';
 import { deriveKycStatus } from './admin-outlets.service';
+import { isGovRegistrationEnabled } from '../common/gov-registration';
+import { resolveGroupGstinMany, validGstinOrNull } from '../common/group-gstin';
+
+const parentsLogger = new Logger('ParentsService');
 import { CreateParentDto } from './dto/admin-parents.dto';
 
 /** "" / whitespace → null so blank inputs don't persist empty strings. */
@@ -63,6 +67,9 @@ export class ParentsService {
         ownerName: true,
         phone: true,
         gstNumber: true,
+        // Parent's own GST Registration Type — Gifsy sets it on the parent when no child holds the parent's
+        // GSTIN (owner decision 2026-11-28); the Owner Groups screen shows/edits it.
+        gstRegistrationType: true,
         panNumber: true,
         bankAccountNumber: true,
         upiId: true,
@@ -72,6 +79,24 @@ export class ParentsService {
       },
       orderBy: { createdAt: 'desc' },
     });
+    // Government Registration Document (flag-ON tenants only; flag OFF → rows unchanged): the server-computed
+    // group-level GST Registration Type per parent, from the shared group-GSTIN rules (resolveGroupGstinMany —
+    // ONE batched read for the whole list, no N+1). Lane C drives the badge / edit control from these keys.
+    // Round 5: these reads must never fail the Owner Groups list for ANY tenant (Deoleo incl.) — on an error the list
+    // is returned WITHOUT the flag-ON group keys and the failure is logged at ERROR level.
+    let groups: Awaited<ReturnType<typeof resolveGroupGstinMany>> | null = null;
+    try {
+      const features = (await this.prisma.client.findUnique({ where: { id: clientId }, select: { features: true } }))
+        ?.features;
+      if (isGovRegistrationEnabled(features)) {
+        groups = await resolveGroupGstinMany(this.prisma, clientId, parents.map((p) => p.id));
+      }
+    } catch (e) {
+      groups = null;
+      parentsLogger.error(
+        `listParents: Government Registration Document group signals unavailable for ${clientId} — list returned without them: ${String(e)}`,
+      );
+    }
     return {
       parents: parents.map((p) => {
         const hasDetails = !!(p.gstNumber || p.panNumber || p.bankAccountNumber || p.upiId);
@@ -79,6 +104,7 @@ export class ParentsService {
           ...p,
           childOutletCount: p._count.childOutlets,
           pendingApproval: hasDetails && p.onboardedAt == null,
+          ...(groups ? groupTypeSignals(p, groups.get(p.id) ?? null) : {}),
         };
       }),
     };
@@ -514,4 +540,44 @@ export class ParentsService {
 
     return { id: parent.id, deactivated: true };
   }
+}
+
+/**
+ * Owner decision 2026-11-28 (parent type) — the group-level signals one parent row carries (flag-ON tenants):
+ *  - `groupGstRegistrationType`: the group's Regular / Composition (null = not set yet);
+ *  - `groupTypeSource`: 'MEMBER' (the first outlet approved holding the group GSTIN set it) | 'PARENT' (Gifsy set it
+ *    on the parent) | null;
+ *  - `parentTypeEditable`: whether KycService.setParentGstRegistrationType would accept a change now — false when a
+ *    MEMBER already set the group type, or the parent has no valid GSTIN, or is not approved + active;
+ *  - `parentTypeNotEditableReason`: plain-words why not (null when editable) — never a silently disabled control.
+ */
+function groupTypeSignals(
+  p: { id: string; gstNumber: string | null; onboardedAt: Date | null; isActive: boolean },
+  g: { registrationType: 'REGULAR' | 'COMPOSITE' | null; registrationTypeSourcePartnerId: string | null } | null,
+): {
+  groupGstRegistrationType: 'REGULAR' | 'COMPOSITE' | null;
+  groupTypeSource: 'MEMBER' | 'PARENT' | null;
+  parentTypeEditable: boolean;
+  parentTypeNotEditableReason: string | null;
+} {
+  const type = g?.registrationType ?? null;
+  const source: 'MEMBER' | 'PARENT' | null = !type
+    ? null
+    : g?.registrationTypeSourcePartnerId === p.id
+      ? 'PARENT'
+      : 'MEMBER';
+  const reason =
+    source === 'MEMBER'
+      ? "The group's type is set by the first outlet approved with the group GSTIN — the parent follows it."
+      : !validGstinOrNull(p.gstNumber)
+        ? 'The parent has no valid GSTIN.'
+        : p.onboardedAt == null || !p.isActive
+          ? "The parent isn't approved and active yet."
+          : null;
+  return {
+    groupGstRegistrationType: type,
+    groupTypeSource: source,
+    parentTypeEditable: reason == null,
+    parentTypeNotEditableReason: reason,
+  };
 }

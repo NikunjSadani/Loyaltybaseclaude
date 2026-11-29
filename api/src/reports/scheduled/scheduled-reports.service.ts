@@ -1,5 +1,6 @@
 import { internalSecretConfigured } from '../../common/internal-call';
 import { heldDigestFigures } from '../../wallet/held-opening-balances/held-balance-facts';
+import { invoiceGstFlagsDigest } from './invoice-gst-flags-digest';
 import { TdsService } from '../../tds/tds.service';
 import { FundService, type FundAlertOutcome, type FundDigestFigures } from '../../fund/fund.service';
 
@@ -585,6 +586,10 @@ export class ScheduledReportsService {
           },
         };
       }
+      // Invoices without GST (KYC-GOV-REGISTRATION §14-3): only tenants with any in the window get the section.
+      const gstFlags = await section('invoiceGstFlags', c, () => invoiceGstFlagsDigest(this.prisma, c, window));
+      if (!gstFlags.ok) digest.invoiceGstFlags = gstFlags;
+      else if (gstFlags.data) digest.invoiceGstFlags = { ok: true, data: gstFlags.data };
       if (t.visibility) digest.visibility = await section('visibility', c, () => this.visibility(c, window, t.visibilityPhoto, nowMs));
       // Every tenant (DEFAULT ON since 2026-11-21). An emergency-off tenant still loads it so its location history
       // is not hidden; the renderer shows it for them only when there was activity, with a "switched off" note.

@@ -18,6 +18,8 @@
  * by a wizard key directly.
  */
 
+import { GOV_REG_DOC_TYPES, GOV_REG_HEADING } from './gov-registration';
+
 export type ReKycFlagKey =
   | 'outletName'
   | 'ownerName'
@@ -192,15 +194,29 @@ export function isWizardFieldEditable(flags: ReKycFlags, wizardKey: string): boo
   return isWizardFieldFlagged(flags, wizardKey);
 }
 
-/** Human labels of the flagged fields (approver highlight + wizard summary). */
-export function flaggedLabels(flags: ReKycFlags): string[] {
-  return flaggedKeys(flags).map((k) => REKYC_FIELDS[k].label);
+/**
+ * Human labels of the flagged fields (approver highlight + wizard summary).
+ * `opts.govReg` = the record's tenant has `kycGovRegistrationDoc` ON (review screens: the server's `govRegistration`
+ * key is present; capture wizard: the tenant feature) → `gstCertificate` reads "Government Registration Document".
+ * Omitted / false → exactly today's labels (flag-OFF tenants, incl. Deoleo).
+ */
+export function flaggedLabels(flags: ReKycFlags, opts?: { govReg?: boolean }): string[] {
+  return flaggedKeys(flags).map((k) =>
+    opts?.govReg === true && k === 'gstCertificate' ? GOV_REG_HEADING : REKYC_FIELDS[k].label,
+  );
 }
 
 /** Prisma DocumentType values whose flag is set — to badge flagged document tabs/rows in the reviewer. */
 export function flaggedDocTypes(flags: ReKycFlags): string[] {
   const types = new Set<string>();
   for (const k of flaggedKeys(flags)) {
+    // Government Registration Document (KYC-GOV-REGISTRATION-DESIGN.md §8.2): `gstCertificate` governs the
+    // registration document of every type, so a flagged FSSAI / Udyam / … doc is badged too. Flag-OFF tenants never
+    // hold GOVREG_* docs, so their badges are unchanged.
+    if (k === 'gstCertificate') {
+      for (const t of GOV_REG_DOC_TYPES) types.add(t);
+      continue;
+    }
     const t = REKYC_FIELDS[k].docType;
     if (t) types.add(t);
   }

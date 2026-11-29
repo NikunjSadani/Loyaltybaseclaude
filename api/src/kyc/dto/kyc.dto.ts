@@ -15,8 +15,10 @@ import {
   Length,
   ValidateIf,
   Max,
+  MaxLength,
 } from 'class-validator';
 import { KYC_LIST_MAX_LIMIT } from '../../common/validators/page-size';
+import { GOV_REG_DOC_TYPES, type GovRegistrationDocType } from '../../common/gov-registration';
 import { KycStatus, KycDocumentType, KycFieldKey, EntityType, GstRegistrationType } from '@prisma/client';
 
 // ─── Geo capture sub-schema ───────────────────────────────────────────────────
@@ -74,6 +76,25 @@ export class KycDocumentDto {
 export class UploadKycDocumentDto {
   @IsEnum(KycDocumentType, { message: 'Invalid documentType' })
   documentType!: KycDocumentType;
+}
+
+// ─── Government Registration Document (per-tenant flag `kycGovRegistrationDoc`) ───
+// KYC-GOV-REGISTRATION-DESIGN.md §4.4. Shape-only here; every format / requirement / uniqueness rule is enforced in
+// KycService.create (server authoritative). The document itself rides in `documents[]` with `type` = this `type`.
+// A flag-OFF tenant sending this object gets a 400 from the service (§5.1).
+export class GovRegistrationDto {
+  @IsIn(GOV_REG_DOC_TYPES as readonly string[], { message: 'Invalid Government Registration Document type' })
+  type!: GovRegistrationDocType;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  number?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  name?: string;
 }
 
 // ─── Full KYC submission schema ───────────────────────────────────────────────
@@ -255,6 +276,12 @@ export class CreateKycDto {
   @ValidateNested()
   @Type(() => SoDeclarationDto)
   declaration?: SoDeclarationDto;
+
+  // Government Registration Document choice (flag-ON tenants only; §4.4 / §5).
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => GovRegistrationDto)
+  govRegistration?: GovRegistrationDto;
 }
 
 // PATCH /v1/kyc/:id — admin (GIFSY) status/notes update
@@ -403,6 +430,13 @@ export class ReKycDto {
   @IsArray()
   @IsEnum(KycFieldKey, { each: true, message: 'Invalid fieldKey in fieldKeys' })
   fieldKeys?: KycFieldKey[];
+}
+
+// POST /v1/kyc/parents/:parentId/gst-registration-type — owner decision 2026-11-28 (parent type): Gifsy sets the
+// PARENT's Regular / Composition when the group's GSTIN is the parent's and no member holds it with a type.
+export class ParentGstRegistrationTypeDto {
+  @IsIn(['REGULAR', 'COMPOSITE'], { message: 'gstRegistrationType must be REGULAR or COMPOSITE' })
+  gstRegistrationType!: 'REGULAR' | 'COMPOSITE';
 }
 
 // POST /v1/kyc/:id/gst-details — capture entityType + gstRegistrationType (Task 3.4e, Gifsy-only)
