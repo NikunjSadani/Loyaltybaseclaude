@@ -27,6 +27,7 @@ import { formatPoints } from '@/lib/utils';
 import { api } from '@/lib/api-client';
 import { fmtAchieved, fmtAchievedWithUnit, fmtTarget, displayPct, hasDisplayedAmount, formatPairLine } from '@/lib/target-display';
 import { TargetStatusLine } from '@/components/target-status-line';
+import { fmtLeaderboardScore } from '@/lib/leaderboard-score';
 import { VISIBILITY_STATUS_WORDS, visibilityStatusLabel, type VisibilityCaptureStatus } from '@/lib/visibility-types';
 
 /* ─── API contracts ───────────────────────────────────────────────────────────── */
@@ -132,6 +133,8 @@ type GroupLeaderboard =
       parent:   { businessName: string | null; ownerName: string | null };
       snapshot: { snapshotDate: string; periodStartDate: string; periodEndDate: string } | null;
       entries:  LeaderboardEntry[];
+      /** The score's display unit from the board type (round-10 F3): 'INR' | '%' | null (count). */
+      unit?: string | null;
     };
 
 /** A section's async state: still fetching, or resolved to its payload. */
@@ -166,7 +169,7 @@ function fmtKpiPct(k: KpiCell): string {
   // No sales data yet → nothing (never a stated 0%, never a big "—"): the pair line beside it already says
   // "No sales yet · target X" once (round-9 #7).
   if (k.achieved == null || !Number.isFinite(k.achieved)) return '';
-  return `${displayPct(k.achieved ?? 0, k.target)}%`;
+  return `${displayPct(k.achieved ?? 0, k.target, k.unit)}%`;
 }
 
 /* ─── Wallet: consolidated totals card ──────────────────────────────────────────
@@ -662,7 +665,7 @@ function LeaderboardSection({ state }: { state: Loadable<GroupLeaderboard> }) {
               <div className="min-w-0 flex-1">
                 <p className="text-sm font-semibold text-gray-900 truncate">{e.partnerName}</p>
                 {/* Same achievement formatting as the partner leaderboard (round-6 #9): rounded toward zero, no decimals. */}
-                <p className="text-[11px] text-gray-400 mt-0.5" data-testid="group-lb-score">Score {e.score === null || e.score === undefined ? '—' : fmtAchieved(e.score, null)}</p>
+                <p className="text-[11px] text-gray-400 mt-0.5" data-testid="group-lb-score">Score {fmtLeaderboardScore(e.score, state.unit)}</p>
               </div>
               <RankChange change={e.rankChange} />
             </div>

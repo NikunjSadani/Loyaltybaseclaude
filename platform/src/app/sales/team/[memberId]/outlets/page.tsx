@@ -520,7 +520,7 @@ export default function MemberOutletsPage() {
                               );
                             }
                             // Display-only (lib/target-display, owner 2026-11-27).
-                            const pp     = displayPct(achieved ?? 0, target);
+                            const pp     = displayPct(achieved ?? 0, target, p.unit);
                             // No sales data → neutral cell, no % pill ("No sales yet" below) — round-3 #2.
                             const noData = achieved === null;
                             const cellBg = noData ? '' : pp >= 100 ? 'bg-emerald-50' : pp >= 80 ? 'bg-amber-50' : pp >= 60 ? 'bg-orange-50' : 'bg-rose-50';
@@ -579,7 +579,7 @@ export default function MemberOutletsPage() {
                 const kpiParams  = params2.filter((p) => p.code !== svParam?.code);
 
                 const svK        = svParam ? kpis[svParam.code] : undefined;
-                const svPct      = svParam && svK?.target ? displayPct(svK.achieved ?? 0, svK.target) : 0;
+                const svPct      = svParam && svK?.target ? displayPct(svK.achieved ?? 0, svK.target, svParam.unit) : 0;
                 // Colored pace strip whenever this outlet has a primary target (any KYC status); gray otherwise.
                 // No target OR no sales data → neutral grey strip (never a red "behind" strip for "No sales yet").
                 const stripClass = svK?.target && svK.achieved !== null && svK.achieved !== undefined ? paceStrip(svPct, period) : 'bg-gray-100';
@@ -657,7 +657,7 @@ export default function MemberOutletsPage() {
                           <div className="border-t border-gray-200 px-4 pt-2.5 pb-3 grid grid-cols-2 gap-x-3 gap-y-3">
                             {kpiParams.map((p) => {
                               const k  = kpis[p.code];
-                              const pp = k?.target ? displayPct(k.achieved ?? 0, k.target) : 0;
+                              const pp = k?.target ? displayPct(k.achieved ?? 0, k.target, p.unit) : 0;
                               return (
                                 <div key={p.code} className="border-l-[3px] border-gray-200 pl-2">
                                   <p className="text-[11px] font-semibold text-gray-600 truncate leading-tight">{p.name}</p>

@@ -94,6 +94,13 @@ describe('LeaderboardService', () => {
       mockPrisma.channelPartner.findFirst.mockResolvedValue(null);
       const res = await service.list(partner, {});
       expect(res.unit).toBe('INR');
+      // a Decimal score is handed back as a NUMBER (its JSON would otherwise be a string → "—" in the app)
+      mockPrisma.leaderboardEntry.findMany.mockResolvedValueOnce([
+        { rank: 1, partnerId: 'cp1', score: { toString: () => '123.45', valueOf: () => 123.45 }, rankChange: 0, partner: null },
+      ]);
+      mockPrisma.leaderboardEntry.count.mockResolvedValueOnce(1);
+      const res2 = await service.list(partner, {});
+      expect(res2.leaderboard[0].score).toBe(123.45);
       expect(leaderboardScoreUnit('GROWTH_PERCENTAGE')).toBe('%');
       expect(leaderboardScoreUnit('POINTS_EARNED')).toBeNull();
       expect(leaderboardScoreUnit('REDEMPTION_COUNT')).toBeNull();

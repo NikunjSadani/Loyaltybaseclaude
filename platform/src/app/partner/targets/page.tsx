@@ -141,7 +141,7 @@ function ParamCard({
 }) {
   const clientName = useClientConfig().branding.displayName;
   // Display-only (lib/target-display, owner 2026-11-27): floored % / ceil "to go" / whole numbers from exact values.
-  const p          = displayPct(achieved, param.target);
+  const p          = displayPct(achieved, param.target, param.unit);
   const col        = pctColor(p);
   const bar        = pctBarColor(p);
   // INR-unit KPIs read as money — "₹10,414" (whole rupees, Indian grouping); every other unit
@@ -443,11 +443,11 @@ export default function PartnerTargetsPage() {
 
   const monthlyTargetPct = useMemo(() => {
     if (!primaryParam) return 0;
-    return displayPct(achievementMap[primaryParam.id] ?? 0, primaryParam.target);
+    return displayPct(achievementMap[primaryParam.id] ?? 0, primaryParam.target, primaryParam.unit);
   }, [primaryParam, achievementMap]);
 
   const unlockedCount = useMemo(
-    () => params.filter(p => displayPct(achievementMap[p.id] ?? 0, p.target) >= 100).length,
+    () => params.filter(p => displayPct(achievementMap[p.id] ?? 0, p.target, p.unit) >= 100).length,
     [params, achievementMap],
   );
 
@@ -547,7 +547,8 @@ export default function PartnerTargetsPage() {
               NO_DATA:  {
                 bg:        'linear-gradient(135deg, #4b5563 0%, #374151 100%)',
                 Icon:      Target,
-                chip:      { bg: 'bg-white/15',      text: 'text-white/80',   label: 'No sales yet' },
+                // round-10 F6: "No sales yet" is said on the KPI cards — the hero shows no chip, just "N days left".
+                chip:      { bg: 'bg-white/15',      text: 'text-white/80',   label: '' },
                 strip:     'bg-white/15 text-white/80',
                 stripIcon: Target,
               },
@@ -575,10 +576,13 @@ export default function PartnerTargetsPage() {
                       </p>
                     )}
                   </div>
-                  <span className={`flex items-center gap-1 text-[10px] font-bold px-2.5 py-1 rounded-full shrink-0 ${cfg.chip.bg} ${cfg.chip.text}`}>
-                    <Icon className="h-3 w-3" />
-                    {cfg.chip.label}
-                  </span>
+                  {cfg.chip.label && (
+                    <span className={`flex items-center gap-1 text-[10px] font-bold px-2.5 py-1 rounded-full shrink-0 ${cfg.chip.bg} ${cfg.chip.text}`}
+                      data-testid="hero-state-chip">
+                      <Icon className="h-3 w-3" />
+                      {cfg.chip.label}
+                    </span>
+                  )}
                 </div>
 
                 <div className="px-5 pt-4 pb-4 flex items-end justify-between gap-4">
@@ -588,19 +592,19 @@ export default function PartnerTargetsPage() {
                     </p>
                     <p className="text-white/60 text-xs mt-1.5 font-medium">targets hit this month</p>
                   </div>
-                  <div className="text-right pb-1">
-                    {/* No data → no big "—" %; "No sales yet" once, small (round-9 #7). */}
-                    {primaryNoData
-                      ? (allNoData ? null : <p className="text-sm font-semibold text-white/70" data-testid="hero-primary-pct">No sales yet</p>)
-                      : <p className="text-2xl font-extrabold text-white/90" data-testid="hero-primary-pct">{monthlyTargetPct}%</p>}
-                    <p className="text-white/50 text-[10px] mt-0.5">{primaryParam?.label ?? 'primary target'}</p>
-                  </div>
+                  {/* Primary has no data → nothing here (round-10 F6): its card below says "No sales yet" once. */}
+                  {!primaryNoData && (
+                    <div className="text-right pb-1">
+                      <p className="text-2xl font-extrabold text-white/90" data-testid="hero-primary-pct">{monthlyTargetPct}%</p>
+                      <p className="text-white/50 text-[10px] mt-0.5">{primaryParam?.label ?? 'primary target'}</p>
+                    </div>
+                  )}
                 </div>
 
                 <div className={`mx-3 mb-3 rounded-xl px-3 py-2.5 flex items-center gap-2 text-[11px] font-bold ${cfg.strip}`}>
                   <StripIcon className="h-3.5 w-3.5 shrink-0" />
                   {cardState === 'NO_DATA'
-                    ? `${daysLeft} ${dWord} left` // the chip already says "No sales yet" — stated once (round-9 #7)
+                    ? `${daysLeft} ${dWord} left` // "No sales yet" lives on the KPI cards — stated once (round-10 F6)
                     : cardState === 'ALL_MET'
                     ? `All targets achieved! Incentive being verified by ${clientName}.`
                     : `${notHit} target${notHit !== 1 ? 's' : ''} still to close · ${daysLeft} ${dWord} left`}
@@ -663,7 +667,7 @@ export default function PartnerTargetsPage() {
                           }
                           // No sales record → "—" with no "(0%)" (round-5 #3).
                           const p = k.target && k.target > 0 && k.achieved !== null && k.achieved !== undefined
-                            ? displayPct(k.achieved, k.target) : null;
+                            ? displayPct(k.achieved, k.target, k.unit) : null;
                           // No target for this outlet → the neutral "so far" formatting (every tenant).
                           // round-9 #4: a cell WITH a target shows the shared pair ("5/10 cases", or "No sales yet ·
                           // target X" with no data); without a target → the neutral "so far" figure / "—".

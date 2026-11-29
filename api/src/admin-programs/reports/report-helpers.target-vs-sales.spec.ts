@@ -3,6 +3,7 @@
 
 import {
   buildTargetVsSalesRows,
+  paceCellPct,
   PaceMonthResult,
   targetVsSalesHeaderKeys,
   targetVsSalesMonthList,
@@ -144,6 +145,15 @@ describe('buildTargetVsSalesRows', () => {
     const { rows } = buildTargetVsSalesRows(['2026-01'], KPIS, pace);
     expect(rows[0]['Month Target Pace %']).toBe(99);
     expect(rows[1]['Month Target Pace %']).toBe(100);
+  });
+
+  it('round-10 F8: paceCellPct never falls back to a ratio — missing values → blank; ₹40 short of ₹10 cr → 99', () => {
+    expect(paceCellPct({ target: 1e8, achieved: 1e8 - 40 }, 'INR')).toBe(99);
+    expect(paceCellPct({ target: 1e8, achieved: 1e8 }, 'INR')).toBe(100);
+    expect(paceCellPct({ target: null, achieved: 5 })).toBe('');
+    expect(paceCellPct({ target: 0, achieved: 5 })).toBe('');
+    expect(paceCellPct({ target: 10, achieved: null })).toBe('');
+    expect(paceCellPct(undefined)).toBe('');
   });
 
   it('round-9 #1: Pace % from the VALUES — ₹1 short of ₹1 crore reads 99, never a rounded-ratio 100', () => {

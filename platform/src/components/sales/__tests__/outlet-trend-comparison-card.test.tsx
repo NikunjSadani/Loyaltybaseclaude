@@ -108,14 +108,31 @@ describe('deriveOutletTrendBuckets', () => {
     expect(noTarget.last3Months).toMatchObject({ achieved: null, target: null, pct: null });
   });
 
-  it('re-audit sweep: the 3-month % is a FLOORED mean, never 100 while a month is short', () => {
+  it('round-10 F1: the 3-month % is the SHOWN pair floored % — never a mean of monthly %s', () => {
+    // (2000/1000, 5/10): avg 1002.5 / avg 505 = 198.5% → met, 198 (a mean of 200% and 50% would say 125).
+    const met = deriveOutletTrendBuckets([
+      { month: '2026-01', target: 1000, achieved: 2000 },
+      { month: '2026-02', target: 10, achieved: 5 },
+    ] as never, 'INR');
+    expect(met.last3Months).toMatchObject({ achieved: 1002.5, target: 505, pct: 198 });
+    // (0/1000, 300/100): avg 150 / avg 550 = 27.27% → 27 (a mean of 0% and 300% would say 150).
+    const short = deriveOutletTrendBuckets([
+      { month: '2026-01', target: 1000, achieved: 0 },
+      { month: '2026-02', target: 100, achieved: 300 },
+    ] as never, 'INR');
+    expect(short.last3Months).toMatchObject({ achieved: 150, target: 550, pct: 27 });
+    // No month with both → no pair, no %.
+    expect(deriveOutletTrendBuckets([{ month: '2026-01', target: 100, achieved: null }] as never).last3Months.pct).toBeNull();
+  });
+
+  it('re-audit sweep: the 3-month % is FLOORED, never 100 while the pair is short', () => {
     const b = deriveOutletTrendBuckets([
       { month: '2026-01', target: 100, achieved: 100 },
       { month: '2026-02', target: 100, achieved: 100 },
       { month: '2026-03', target: 100, achieved: 99.9 },
     ] as never);
     expect(b.current.pct).toBe(99);
-    expect(b.last3Months.pct).toBe(99); // mean(100,100,99)=99.67 → 99, never rounded to 100
+    expect(b.last3Months.pct).toBe(99); // pair 99.97/100 → 99, never rounded to 100
   });
 
   it('OT1: current = last month, lastMonth = second-to-last, last3Months = mean of last 3', () => {
@@ -123,10 +140,10 @@ describe('deriveOutletTrendBuckets', () => {
     expect(b.current).toEqual({ achieved: 220000, target: 200000, pct: 110 });
     expect(b.lastMonth).toEqual({ achieved: 180000, target: 200000, pct: 90 });
     // mean achieved (80k+180k+220k)/3 = 160000; mean target (100k+200k+200k)/3 = 166666.67;
-    // mean of non-null pcts [80,90,110] = 93.33 → 93.
+    // round-10 F1: the % is the SHOWN pair's own floored % — 1,60,000 / 1,66,667 → 95 (never a mean of monthly %s).
     expect(b.last3Months.achieved).toBe(160000);
     expect(Math.round(b.last3Months.target as number)).toBe(166667);
-    expect(b.last3Months.pct).toBe(93);
+    expect(b.last3Months.pct).toBe(95);
   });
 
   it('OT2: a month with no target yields a null % (and is excluded from the 3-month mean pct)', () => {
@@ -174,7 +191,7 @@ describe('OutletTrendComparisonCard', () => {
     // Percentages
     expect(await screen.findByText('110%')).toBeInTheDocument();
     expect(await screen.findByText('90%')).toBeInTheDocument();
-    expect(await screen.findByText('93%')).toBeInTheDocument();
+    expect(await screen.findByText('95%')).toBeInTheDocument(); // the shown pair's % (round-10 F1)
   });
 
   it('OT4: the % cells are colour-coded by band', async () => {
@@ -182,7 +199,7 @@ describe('OutletTrendComparisonCard', () => {
     expect(await screen.findByText('110%')).toBeInTheDocument();
     expect((await screen.findByText('110%')).className).toMatch(/text-emerald-600/); // ≥100
     expect((await screen.findByText('90%')).className).toMatch(/text-amber-600/);     // ≥80
-    expect((await screen.findByText('93%')).className).toMatch(/text-amber-600/);     // ≥80
+    expect((await screen.findByText('95%')).className).toMatch(/text-amber-600/);     // ≥80
   });
 
   it('OT5: self-hides when the outlet has no target this month', async () => {

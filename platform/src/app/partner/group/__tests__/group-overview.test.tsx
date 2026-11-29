@@ -383,6 +383,20 @@ describe('GO Visibility — per-outlet capture status (read-only, flag-gated)', 
 /* ─── Leaderboard section ───────────────────────────────────────────────────── */
 
 describe('GO Leaderboard — group shops with tenant-wide rank (read-only)', () => {
+  it('round-10 F3: the score is formatted by the API unit — ₹ whole for SALES_VALUE, 1 decimal + % for growth', async () => {
+    stubFetch(AVAILABLE_PAYLOAD, { leaderboard: { ...LEADERBOARD_PAYLOAD, unit: 'INR', entries: [
+      { ...LEADERBOARD_PAYLOAD.entries[0], score: 123456.78 },
+    ] } });
+    const { unmount } = render(<GroupOverviewPage />);
+    expect((await screen.findByTestId('group-lb-score')).textContent).toBe('Score ₹1,23,456');
+    unmount();
+    stubFetch(AVAILABLE_PAYLOAD, { leaderboard: { ...LEADERBOARD_PAYLOAD, unit: '%', entries: [
+      { ...LEADERBOARD_PAYLOAD.entries[0], score: '12.37' }, // an older API's Decimal-as-string still reads
+    ] } });
+    render(<GroupOverviewPage />);
+    expect((await screen.findByTestId('group-lb-score')).textContent).toBe('Score 12.3%');
+  });
+
   it('round-6 #9: Score uses the partner-leaderboard formatter (rounded toward zero, no decimals)', async () => {
     stubFetch(AVAILABLE_PAYLOAD, { leaderboard: { ...LEADERBOARD_PAYLOAD, entries: [
       { ...LEADERBOARD_PAYLOAD.entries[0], score: 8500.7 },

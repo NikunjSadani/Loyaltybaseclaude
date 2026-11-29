@@ -266,7 +266,7 @@ describe('re-audit 2026-11-28 — heroes / chart badge', () => {
     expect(screen.getByText('1,000 of 800 cases')).toBeInTheDocument();
   });
 
-  it('#7 flag OFF chart badge: "No sales yet" uses the neutral style, never green', async () => {
+  it('#7 flag OFF chart badge: "No sales yet" uses the neutral style, never green (the chart card has no KPI row, so its badge says it once)', async () => {
     identityRef.current = identity('WHOLESALER', false);
     vi.stubGlobal('fetch', stubFetch({ kpi: { code: 'SV', name: 'Secondary Volume', target: 800, achieved: null, unit: 'cases' }, walletPts: 0, trend: CASES_TREND }));
     render(<PartnerDashboardPage />);

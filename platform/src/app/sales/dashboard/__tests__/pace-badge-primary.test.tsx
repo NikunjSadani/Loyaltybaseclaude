@@ -110,8 +110,9 @@ describe('Target Achievement pace badge — primary-metric driven', () => {
       return Promise.resolve({ json: () => Promise.resolve({ success: true, data: { submissions: [] } }) });
     });
     render(<SalesDashboardPage />);
-    const noSales = await screen.findByText(/No sales yet · 5 days left/);
-    expect(noSales.textContent).toBe('No sales yet · 5 days left');
+    // round-10 F6: the pace line gives only the days left — the primary's ROW says "No sales yet · target X" once.
+    const noSales = await screen.findByText(/^5 days left$/);
+    expect(screen.queryByText(/No sales yet · 5 days left/)).not.toBeInTheDocument();
     // re-audit #7: neutral / pending style, never green or red.
     expect(noSales.closest('div')!.className).toContain('text-gray-600');
     expect(screen.queryByText(/150 Litre to go|target met/)).not.toBeInTheDocument();
@@ -159,9 +160,11 @@ describe('Target Achievement pace badge — primary-metric driven', () => {
     render(<SalesDashboardPage />);
     expect((await screen.findByText(/80 Litre to go/)).textContent).toMatch(/80 Litre to go · 5 days left/);
     expect(screen.queryByText(/target met/)).not.toBeInTheDocument();
-    // re-audit #4: the target-less Gate row is neutral "₹2,755 /—" — never "₹2,755/₹0 · 0%" in red.
+    // re-audit #4 + round-10 F7: the target-less Gate row is the neutral "₹2,755 so far" like every screen —
+    // never "₹2,755 /—" or "₹2,755/₹0 · 0%" in red.
     const gate = screen.getByTestId('sales-kpi-row-GATE');
-    expect(gate.textContent).toContain('₹2,755 /—');
+    expect(gate.textContent).toContain('₹2,755 so far');
+    expect(gate.textContent).not.toContain('/—');
     expect(gate.textContent).not.toMatch(/0%|₹0/);
   });
 });

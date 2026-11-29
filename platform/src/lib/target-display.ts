@@ -18,9 +18,11 @@
  * PURE display — never feeds stored values, API math or payouts. Charts / axis labels keep their compact
  * ₹5.2K style (lib/format-inr) — but never in the same row as these full figures.
  *
- * MET / SHORT and the % are decided on the values snapped to 6 decimals (audit 2026-11-27/28): real figures
- * (≤ 3 dp) are untouched — 99.995 L of 100 L is short (99%, "0.1 L to go") — while binary noise of any size
- * (a summed exactly-met total) is removed. Achievements round toward zero (−₹1,500.40 → −₹1,500).
+ * MET / SHORT, the % and every rounding are decided on INTEGER QUANTA (round-10 F4): ₹ values in whole PAISE
+ * (Math.round(x × 100)), every other unit in THOUSANDTHS (Math.round(x × 1000)). Summation noise far below a paisa
+ * / 0.001 — even on a ₹1,245 crore total — folds away (an exactly-met total is met), while a real shortfall of
+ * ≥ 1 paisa / 0.001 is never rounded up (₹1 short of ₹1 crore → 99%, "₹1 to go"). The SAME rule lives in the
+ * API's common/target-math.ts — keep them identical. Achievements round toward zero (−₹1,500.40 → −₹1,500).
  */
 import { isInrUnit } from './format-inr';
 
@@ -46,16 +48,21 @@ export function unitDecimals(unit?: string | null): number {
 }
 
 const step = (dp: number) => 10 ** dp;
-/**
- * Snap to 6 decimals — removes binary noise of ANY magnitude (a sum of 2,000 one-decimal values drifts by
- * ~1e-11; 12.57 × 10 = 125.69999…) while never touching a real value: stored figures carry at most 3 decimals,
- * so 99.995 stays 99.995 (short of 100). Used for every met / short / % decision AND before ceil / floor.
- */
-const snap = (n: number) => Math.round(n * 1e6) / 1e6 || 0;
-const ceilAt = (n: number, dp: number) => (Math.ceil(snap(n * step(dp))) / step(dp)) || 0;
-const floorAt = (n: number, dp: number) => (Math.floor(snap(n * step(dp))) / step(dp)) || 0;
+/** Quanta per unit: ₹ → 100 (paise), everything else → 1000 (thousandths). Mirrors api common/target-math. */
+export function unitQuantum(unit?: string | null): number {
+  return isInrUnit(unit) ? 100 : 1000;
+}
+/** A value as an INTEGER count of quanta — the ONE noise fold: binary / summation noise below half a quantum
+ *  disappears (12.57 × 1000 → 12570; ₹1,245.8 cr ± 0.0002 → the same paise). Folds −0 → 0. */
+const toQ = (n: number, unit?: string | null) => Math.round(n * unitQuantum(unit)) || 0;
+/** Integer quanta → a figure rounded UP / DOWN at `dp` display decimals (integer division — no float drift). */
+const qCeil = (q: number, dp: number, unit?: string | null) => (Math.ceil(q / (unitQuantum(unit) / step(dp))) / step(dp)) || 0;
+const qFloor = (q: number, dp: number, unit?: string | null) => (Math.floor(q / (unitQuantum(unit) / step(dp))) / step(dp)) || 0;
+const ceilAt = (n: number, dp: number, unit?: string | null) => qCeil(toQ(n, unit), dp, unit);
+const floorAt = (n: number, dp: number, unit?: string | null) => qFloor(toQ(n, unit), dp, unit);
 /** An ACHIEVEMENT rounded "down" = toward zero: −₹0.40 → ₹0, −₹1,500.40 → −₹1,500 (never away from zero). */
-const towardZeroAt = (n: number, dp: number) => (n < 0 ? -floorAt(-n, dp) : floorAt(n, dp)) || 0;
+const towardZeroAt = (n: number, dp: number, unit?: string | null) =>
+  (n < 0 ? -floorAt(-n, dp, unit) : floorAt(n, dp, unit)) || 0;
 
 const group = (n: number, dp = 0) => (n || 0).toLocaleString('en-IN', { maximumFractionDigits: dp });
 
@@ -71,16 +78,19 @@ export const EMPTY = '—';
 
 const isNum = (n: number | null | undefined): n is number => n !== null && n !== undefined && Number.isFinite(n);
 
-/** True when BOTH values are present and the achievement meets a real (> 0) target — compared after the
- *  6-dp noise snap (a summed exactly-met total is met; 99.995 of 100 is not). */
-function isMet(achieved: number | null | undefined, target: number | null | undefined): boolean {
-  return isNum(achieved) && isNum(target) && snap(target) > 0 && snap(achieved) >= snap(target);
+/** True when BOTH values are present and the achievement meets a real (> 0) target — compared in integer quanta
+ *  (paise for ₹, thousandths otherwise): a summed exactly-met total is met; ₹99.99 of ₹100 / 99.999 L of 100 L
+ *  is not. */
+function isMet(achieved: number | null | undefined, target: number | null | undefined, unit?: string | null): boolean {
+  if (!isNum(achieved) || !isNum(target)) return false;
+  const t = toQ(target, unit);
+  return t > 0 && toQ(achieved, unit) >= t;
 }
 
-/** Exported met check — the SAME snapped rule as the API's `isTargetMet` (common/target-math): achieved ≥ a
- *  real (> 0) target after the 6-dp noise snap. Use this for every "met" count on the frontend. */
-export function isTargetMet(achieved: number | null | undefined, target: number | null | undefined): boolean {
-  return isMet(achieved, target);
+/** Exported met check — the SAME quantised rule as the API's `isTargetMet` (common/target-math). Pass the KPI
+ *  unit (₹ → paise; else thousandths). Use this for every "met" count on the frontend. */
+export function isTargetMet(achieved: number | null | undefined, target: number | null | undefined, unit?: string | null): boolean {
+  return isMet(achieved, target, unit);
 }
 
 /** The exact value, up to 2 decimals (`₹66,782.04`, `12.57`, `₹500`). */
@@ -94,9 +104,9 @@ function fmtExact(n: number, unit?: string | null): string {
  */
 export function fmtTarget(target: number | null | undefined, unit?: string | null, achieved?: number | null): string {
   if (!isNum(target)) return EMPTY;
-  if (isMet(achieved, target)) return fmtExact(target, unit);
+  if (isMet(achieved, target, unit)) return fmtExact(target, unit);
   const dp = unitDecimals(unit);
-  return withUnit(ceilAt(target, dp), isInrUnit(unit), dp);
+  return withUnit(ceilAt(target, dp, unit), isInrUnit(unit), dp);
 }
 
 /**
@@ -105,9 +115,9 @@ export function fmtTarget(target: number | null | undefined, unit?: string | nul
  */
 export function fmtAchieved(achieved: number | null | undefined, unit?: string | null, target?: number | null): string {
   if (!isNum(achieved)) return EMPTY;
-  if (isMet(achieved, target)) return fmtExact(achieved, unit);
+  if (isMet(achieved, target, unit)) return fmtExact(achieved, unit);
   const dp = unitDecimals(unit);
-  return withUnit(towardZeroAt(achieved, dp), isInrUnit(unit), dp);
+  return withUnit(towardZeroAt(achieved, dp, unit), isInrUnit(unit), dp);
 }
 
 /** Achievement with its unit suffix for non-INR units (`1,234 cases`, `₹65,999`). */
@@ -164,7 +174,7 @@ export function formatPairLine(
 /** True when a POSITIVE amount would display as a non-zero figure at the unit's precision (rounded down):
  *  the one threshold for every "+X from outlets without a target" line — never a "+₹0" / "+0 cases". */
 export function hasDisplayedAmount(n: number | null | undefined, unit?: string | null): boolean {
-  return isNum(n) && n > 0 && floorAt(n, unitDecimals(unit)) > 0;
+  return isNum(n) && n > 0 && floorAt(n, unitDecimals(unit), unit) > 0;
 }
 
 /** Neutral "so far" for a KPI with NO target — rounded down: `₹2,755 so far`, `12.3 cases so far`. No data → `—`. */
@@ -174,17 +184,21 @@ export function fmtSoFar(achieved: number | null | undefined, unit?: string | nu
 }
 
 /**
- * Achievement % for display: FLOOR of the exact ratio, capped at 999. 0 when there is no target.
- * Never 100 unless exact achievement ≥ exact target (99.99% → 99%); a met target is never below 100.
+ * Achievement % for display: FLOOR of the quantised ratio, capped at 999. 0 when there is no target.
+ * Never 100 unless achievement ≥ target in quanta (99.99% → 99%); a met target is never below 100.
  * Negative achievement (net returns) shows 0%, never a negative % (the "to go" line still counts it).
+ * Pass the KPI unit (₹ → paise; else thousandths) — the same rule as the API's `flooredTargetPct`.
  */
-export function displayPct(achieved: number | null | undefined, target: number | null | undefined): number {
-  const t = snap(Number(target));
-  const a = snap(Number(achieved ?? 0));
-  if (!Number.isFinite(t) || !Number.isFinite(a) || t <= 0) return 0;
-  // Met is decided on the snapped values; the ratio is snapped too (1.15 / 1 * 100 = 114.999…), and the
-  // min(99, …) below means a real shortfall can never be lifted to 100.
-  const raw = Math.floor(snap((a / t) * 100));
+export function displayPct(achieved: number | null | undefined, target: number | null | undefined, unit?: string | null): number {
+  const tn = Number(target);
+  const an = Number(achieved ?? 0);
+  if (!Number.isFinite(tn) || !Number.isFinite(an)) return 0;
+  const t = toQ(tn, unit);
+  const a = toQ(an, unit);
+  if (t <= 0) return 0;
+  // Integer quanta: a × 100 / t is exact whenever the true ratio is whole (2000/1000 → 200, 1.15/1 → 115), and
+  // the min(99, …) below means a real shortfall can never be lifted to 100.
+  const raw = Math.floor((a * 100) / t);
   const p = a >= t ? Math.max(100, raw) : Math.min(99, raw);
   return Math.max(0, Math.min(p, 999));
 }
@@ -230,18 +244,19 @@ export function targetStatus(
   achieved: number | null | undefined,
   unit?: string | null,
 ): TargetStatus {
-  const t = snap(Number(target));
-  if (target === null || target === undefined || !Number.isFinite(t) || t <= 0) return { kind: 'none' };
+  if (target === null || target === undefined || !Number.isFinite(Number(target))) return { kind: 'none' };
+  const t = toQ(Number(target), unit);
+  if (t <= 0) return { kind: 'none' };
   if (achieved === null || achieved === undefined || !Number.isFinite(Number(achieved))) {
     return { kind: 'noData', label: 'No sales yet' };
   }
-  const a = snap(Number(achieved)); // met only when a ≥ t (6-dp noise snap only — 99.995 < 100 stays short)
+  const a = toQ(Number(achieved), unit); // integer quanta: met only when a ≥ t (a real paisa / 0.001 short stays short)
   const dp = unitDecimals(unit);
   if (a < t) {
-    const toGo = Math.max(1 / step(dp), ceilAt(t - a, dp));
+    const toGo = Math.max(1 / step(dp), qCeil(t - a, dp, unit));
     return { kind: 'short', toGo, label: `${amountPhrase(toGo, unit)} to go` };
   }
-  const over = floorAt(a - t, dp);
+  const over = qFloor(a - t, dp, unit);
   return {
     kind: 'achieved',
     over,

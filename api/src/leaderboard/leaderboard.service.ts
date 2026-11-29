@@ -75,7 +75,8 @@ export class LeaderboardService {
       rank: e.rank,
       partnerId: e.partnerId,
       partnerName: e.partner?.businessName ?? 'Unknown',
-      score: e.score,
+      // Decimal → number (a Prisma Decimal serialises as a STRING, which the app's number formatter shows as "—").
+      score: e.score === null || e.score === undefined ? null : Number(e.score),
       rankChange: e.rankChange,
     }));
 

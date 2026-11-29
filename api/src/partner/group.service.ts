@@ -5,6 +5,7 @@ import { TenantSettingsService } from '../tenant/tenant-settings.service';
 import { TenantService } from '../tenant/tenant.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { resolveGroupParentByPhone } from '../common/partner-group.helper';
+import { leaderboardScoreUnit } from '../leaderboard/leaderboard.service';
 import { kpiCodeKeys, NAMES_KEY, salesVisibleKpis, achievementOnlyCodes } from '../targets/targets.helpers';
 import { ListPartnerTargetsQueryDto } from './dto/partner.dto';
 import { GroupVisibilityQueryDto } from './dto/group.dto';
@@ -655,10 +656,11 @@ export class GroupService {
     const snapshot = await this.prisma.leaderboardSnapshot.findFirst({
       where: { isPublished: true, config: { clientId } },
       orderBy: { snapshotDate: 'desc' },
+      include: { config: { select: { leaderboardType: true } } },
     });
 
     if (!snapshot) {
-      return { available: true as const, parent: parentInfo, snapshot: null, entries: [] };
+      return { available: true as const, parent: parentInfo, snapshot: null, entries: [], unit: null };
     }
 
     const entries = groupPartnerIds.length
@@ -673,7 +675,8 @@ export class GroupService {
       rank: e.rank, // tenant-wide rank
       partnerId: e.partnerId,
       partnerName: e.partner?.businessName ?? 'Unknown',
-      score: e.score,
+      // Decimal → number (a Prisma Decimal serialises as a STRING, which the app's number formatter shows as "—").
+      score: e.score === null || e.score === undefined ? null : Number(e.score),
       rankChange: e.rankChange,
     }));
 
@@ -686,6 +689,8 @@ export class GroupService {
         periodEndDate: snapshot.periodEndDate,
       },
       entries: rankedEntries,
+      // round-10 F3: the score's display unit from the board type — the SAME rule as /v1/leaderboard.
+      unit: leaderboardScoreUnit(snapshot.config?.leaderboardType),
     };
   }
 }

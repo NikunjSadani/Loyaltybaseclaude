@@ -14,7 +14,7 @@ import { Spinner } from '@/components/ui/spinner';
 import { KYCStatus } from '@/types';
 import { kycTaskHrefFor } from '@/lib/sales-kyc-link';
 import { pctBarColor } from '@/lib/targets';
-import { fmtAchieved, fmtAchievedWithUnit, fmtTarget, displayPct, targetStatus, hasDisplayedAmount, formatPairLine } from '@/lib/target-display';
+import { fmtAchieved, fmtAchievedWithUnit, fmtTarget, displayPct, targetStatus, hasDisplayedAmount, formatPairLine, fmtSoFar } from '@/lib/target-display';
 import { TargetStatusLine } from '@/components/target-status-line';
 import { type SalesRole, getRole, canEnroll, hasTeamView } from '@/lib/sales-role';
 import { classifyPaceGap } from '@/lib/pace';
@@ -126,7 +126,7 @@ function TargetSummaryCard({ targets, role }: { targets: SalesTargets; role: Sal
   // first FLAGGED primary that has a target, else the first KPI with one — same pick as the partner side.
   const primaryKpi    = kpis.find((k) => k.isPrimary && k.target > 0) ?? withTarget[0] ?? null;
   // Display-only (lib/target-display, owner 2026-11-27): floored %, ceil "to go" from exact values.
-  const primaryPct    = primaryKpi && primaryKpi.target > 0 ? displayPct(primaryKpi.achieved, primaryKpi.target) : 0;
+  const primaryPct    = primaryKpi && primaryKpi.target > 0 ? displayPct(primaryKpi.achieved, primaryKpi.target, kpiUnitLabel(primaryKpi)) : 0;
   const primaryStatus = primaryKpi ? targetStatus(primaryKpi.target, primaryKpi.achieved, kpiUnitLabel(primaryKpi)) : null;
   const primaryLeft   = primaryStatus?.kind === 'short' ? primaryStatus.toGo : 0;
   const noSalesYet    = primaryStatus?.kind === 'noData';
@@ -138,8 +138,9 @@ function TargetSummaryCard({ targets, role }: { targets: SalesTargets; role: Sal
     : classifyPaceGap(timePct - primaryPct, timePct, getGifsySettings().paceAmberThreshold ?? 10);
   const paceBg        = paceStatus === 'neutral' ? 'bg-gray-50' : paceStatus === 'green' ? 'bg-emerald-50' : paceStatus === 'amber' ? 'bg-amber-50' : 'bg-red-50';
   const paceTextColor = paceStatus === 'neutral' ? 'text-gray-600' : paceStatus === 'green' ? 'text-emerald-700' : paceStatus === 'amber' ? 'text-amber-700' : 'text-red-600';
+  // round-10 F6: the primary's ROW already says "No sales yet · target X" — the pace line gives only the days left.
   const paceText      = noSalesYet
-    ? `No sales yet · ${daysLeft} ${daysLeft === 1 ? 'day' : 'days'} left`
+    ? `${daysLeft} ${daysLeft === 1 ? 'day' : 'days'} left`
     : primaryLeft === 0
     // Met → the surplus is stated (round-6 #8), like every secondary tile.
     ? `${primaryKpi?.name ?? 'Primary'}: ${primaryStatus?.kind === 'achieved' ? primaryStatus.label : '✓ Achieved'} 🎉`
@@ -172,7 +173,7 @@ function TargetSummaryCard({ targets, role }: { targets: SalesTargets; role: Sal
           ) : (
             <>
               {kpis.map((k) => {
-                const p   = k.target > 0 ? displayPct(k.achieved, k.target) : 0;
+                const p   = k.target > 0 ? displayPct(k.achieved, k.target, kpiUnitLabel(k)) : 0;
                 const bar = pctBarColor(p);
                 // Whole numbers (owner 2026-11-27): achievement rounded DOWN, target UP, ₹ for INR KPIs;
                 // OUTLET_COUNT KPIs count outlets (never ₹).
@@ -186,11 +187,12 @@ function TargetSummaryCard({ targets, role }: { targets: SalesTargets; role: Sal
                         {k.name}
                       </p>
                       <span className={`text-[11px] font-bold shrink-0 ml-auto ${!(k.target > 0) || k.achieved === null ? 'text-gray-500' : p >= 100 ? 'text-emerald-600' : p >= 80 ? 'text-amber-600' : p >= 60 ? 'text-orange-500' : 'text-red-500'}`}>
-                        {/* No target → neutral "₹2,755 /—" with no % / bar, never a red "₹2,755/₹0 · 0%" (re-audit #4). */}
+                        {/* No target → the neutral "so far" figure like every screen (round-10 F7): "₹2,755 so far" /
+                            "—", no % / bar — never "₹2,755 /—" or a red "₹2,755/₹0 · 0%". */}
                         {k.target > 0
                           // The shared pair line (round-8 #6): no data → "No sales yet · target X".
                           ? `${formatPairLine(k.achieved, k.target, unit)}${k.achieved === null ? '' : ` · ${p}%`}`
-                          : `${fmtAchievedWithUnit(k.achieved, unit)} /—`}
+                          : fmtSoFar(k.achieved, unit)}
                       </span>
                     </div>
                     {/* No target or no sales data → no empty grey bar (round-6 #9). */}

@@ -31,6 +31,7 @@ import { fetchTargetTrend, type TargetTrendResult, type TargetTrendPoint } from 
 import { istMonthKey } from '@/lib/ist-date';
 import { getOutletTargets } from '@/lib/cached-reads';
 import { displayPct, formatTargetPair } from '@/lib/target-display';
+import { BreakableFigure, FIGURE_CELL_CLASS } from '@/components/ui/breakable-figure';
 
 /* Minimal shapes of the outlet-targets response (same fields the detail page reads) — used ONLY
  * for the show/hide gate + the KPI dropdown options. */
@@ -56,23 +57,23 @@ function pctColor(pct: number | null): string {
 
 /** This month's own achieved/target as a whole-number percent (floored — never 100 while short, never below
  *  0: the shared lib/target-display rule, owner 2026-11-27); null when there is no target. */
-function monthPct(p: TargetTrendPoint): number | null {
-  return p.target > 0 && p.achieved !== null ? displayPct(p.achieved, p.target) : null;
+function monthPct(p: TargetTrendPoint, unit?: string | null): number | null {
+  return p.target > 0 && p.achieved !== null ? displayPct(p.achieved, p.target, unit) : null;
 }
 
 /**
  * Derive the three comparison buckets from a chronological per-month trend series.
  * current = last month, lastMonth = second-to-last, last3Months = mean of the last ≤3 months
- * (mean achieved / mean target; pct = mean of the non-null monthly pcts). Buckets with no month
+ * (mean achieved / mean target over the months with both; pct = that pair's floored %). Buckets with no month
  * are all-null (rendered as "—"). PURE — exported for unit testing.
  */
-export function deriveOutletTrendBuckets(trend: TargetTrendPoint[]): {
+export function deriveOutletTrendBuckets(trend: TargetTrendPoint[], unit?: string | null): {
   current: OutletTrendBucket; lastMonth: OutletTrendBucket; last3Months: OutletTrendBucket;
 } {
   const n = trend.length;
   const EMPTY: OutletTrendBucket = { achieved: null, target: null, pct: null };
   const bucketOf = (p?: TargetTrendPoint): OutletTrendBucket =>
-    p ? { achieved: p.achieved, target: p.target, pct: monthPct(p) } : EMPTY;
+    p ? { achieved: p.achieved, target: p.target, pct: monthPct(p, unit) } : EMPTY;
 
   const current = bucketOf(trend[n - 1]);
   const lastMonth = bucketOf(trend[n - 2]);
@@ -90,11 +91,11 @@ export function deriveOutletTrendBuckets(trend: TargetTrendPoint[]): {
     const meanTarget = both.length
       ? both.reduce((s, p) => s + p.target, 0) / both.length
       : targeted.length ? targeted.reduce((s, p) => s + p.target, 0) / targeted.length : null;
-    const pcts = last3.map(monthPct).filter((v): v is number => v !== null);
-    // Floored mean, never 100 while any month is short (same rule as every target average, owner 2026-11-27).
-    const meanRaw = pcts.length ? Math.floor(pcts.reduce((s, v) => s + v, 0) / pcts.length) : null;
-    const meanPct = meanRaw === null ? null : pcts.every((v) => v >= 100) ? meanRaw : Math.min(99, meanRaw);
-    last3Months = { achieved: meanAchieved, target: meanTarget, pct: meanPct };
+    // round-10 F1: the % is the SHOWN pair's own floored % (displayPct of the averaged achievement vs the averaged
+    // target) — never a mean of monthly %s, which can contradict the figures beside it.
+    const pairPct = meanAchieved !== null && meanTarget !== null && meanTarget > 0
+      ? displayPct(meanAchieved, meanTarget, unit) : null;
+    last3Months = { achieved: meanAchieved, target: meanTarget, pct: pairPct };
   }
   return { current, lastMonth, last3Months };
 }
@@ -146,8 +147,8 @@ export function OutletTrendComparisonCard({ outletCode }: { outletCode: string }
     return () => { cancelled = true; };
   }, [outletCode, kpi]);
 
-  const buckets = useMemo(() => deriveOutletTrendBuckets(trend?.trend ?? []), [trend]);
   const unit = trend?.unit ?? '';
+  const buckets = useMemo(() => deriveOutletTrendBuckets(trend?.trend ?? [], trend?.unit ?? ''), [trend]);
 
   const columns = useMemo(
     () => [
@@ -212,13 +213,14 @@ export function OutletTrendComparisonCard({ outletCode }: { outletCode: string }
                 const v = buckets[c.key].achieved;
                 // Standard target display (round-5 #6): achievement ↓ / target ↑ as a PAIR (exact once met).
                 return (
-                  <div key={c.key} className="text-sm font-bold text-gray-800 text-center">
+                  // Exact figures that wrap at digit groups at 375 px instead of overflowing (round-10 F2).
+                  <div key={c.key} className={FIGURE_CELL_CLASS}>
                     {/* Target present but no data → "No sales yet" (round-7 #6); no bucket at all → "—". */}
                     {v === null
                       ? ((buckets[c.key].target ?? 0) > 0
                         ? <span className="text-xs font-semibold text-gray-400" data-testid={`otc-no-sales-${c.key}`}>No sales yet</span>
                         : '—')
-                      : formatTargetPair(v, buckets[c.key].target, unit).achieved}
+                      : <BreakableFigure text={formatTargetPair(v, buckets[c.key].target, unit).achieved} />}
                   </div>
                 );
               })}
@@ -230,8 +232,8 @@ export function OutletTrendComparisonCard({ outletCode }: { outletCode: string }
               {columns.map((c) => {
                 const v = buckets[c.key].target;
                 return (
-                  <div key={c.key} className="text-sm font-bold text-gray-800 text-center">
-                    {formatTargetPair(buckets[c.key].achieved, v, unit).target}
+                  <div key={c.key} className={FIGURE_CELL_CLASS}>
+                    <BreakableFigure text={formatTargetPair(buckets[c.key].achieved, v, unit).target} />
                   </div>
                 );
               })}

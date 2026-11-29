@@ -117,8 +117,8 @@ function monthLabel(m: string): string {
 
 /** Target-achievement % on this admin view — the SAME rule as every sales / partner screen (round-5 sweep):
  *  floored from the snapped exact values, never 100 while short; no target → null ("—"). */
-function kpiPct(achieved: number | null, target: number): number | null {
-  return target > 0 && achieved !== null ? displayPct(achieved, target) : null;
+function kpiPct(achieved: number | null, target: number, unit?: string | null): number | null {
+  return target > 0 && achieved !== null ? displayPct(achieved, target, unit) : null;
 }
 
 function pctColor(pct: number): string {
@@ -309,7 +309,7 @@ export default function AdminProgramHealthDashboardPage() {
 
   const { scope, activation, participation, pointsEconomy, targetAchievement, redemptions } = data;
   const primaryPct = targetAchievement.primary
-    ? kpiPct(targetAchievement.primary.achieved, targetAchievement.primary.target) : null;
+    ? kpiPct(targetAchievement.primary.achieved, targetAchievement.primary.target, targetAchievement.primary.unit) : null;
   const tw = (key: string) => isTenantWideMetric(program, data.notProgramScoped, key);
   const funnelStages = [
     { stage: 'Registered', count: activation.registered },
@@ -379,8 +379,11 @@ export default function AdminProgramHealthDashboardPage() {
                     Primary KPI · {targetAchievement.primary.kpiName}
                   </p>
                   <p className="text-4xl font-bold mt-1 text-gray-900" data-testid="primary-kpi-achieved">
+                    {/* round-10 F5: "No sales yet" only when there IS a target; no target + no data → "—". */}
                     {targetAchievement.primary.achieved === null
-                      ? <span className="text-gray-400" data-testid="primary-kpi-no-sales">No sales yet</span>
+                      ? (targetAchievement.primary.target > 0
+                        ? <span className="text-gray-400" data-testid="primary-kpi-no-sales">No sales yet</span>
+                        : <span className="text-gray-400" data-testid="primary-kpi-no-target">—</span>)
                       : fmtAchieved(targetAchievement.primary.achieved, targetAchievement.primary.unit, targetAchievement.primary.target)}
                     <span className="text-lg font-medium text-gray-400">
                       {' '}/ {targetAchievement.primary.target > 0
@@ -436,7 +439,7 @@ export default function AdminProgramHealthDashboardPage() {
                 {targetAchievement.kpis.map((k, i) => {
                   const barW = (Math.max(0, k.achieved ?? 0) / kpiBarMax) * 100;
                   const targetTick = (k.target / kpiBarMax) * 100;
-                  const kp = kpiPct(k.achieved, k.target);
+                  const kp = kpiPct(k.achieved, k.target, k.unit);
                   const color = kp !== null ? pctColor(kp) : '#9ca3af';
                   return (
                     <tr key={k.kpiCode} className={`border-b border-gray-50 ${i % 2 === 0 ? '' : 'bg-gray-50/40'}`}>
@@ -449,7 +452,10 @@ export default function AdminProgramHealthDashboardPage() {
                       </td>
                       <td className="py-2.5 text-right text-gray-500 text-xs">{k.target > 0 ? fmtTarget(k.target, k.unit, k.achieved) : '—'}</td>
                       <td className="py-2.5 text-right text-gray-700 text-xs font-semibold" data-testid={`ph-kpi-achieved-${k.kpiCode}`}>
-                        {k.achieved === null ? <span className="font-normal text-gray-400">No sales yet</span> : fmtAchieved(k.achieved, k.unit, k.target)}
+                        {/* round-10 F5: no target (sum 0 / null) + no data → "—", never "No sales yet". */}
+                        {k.achieved === null
+                          ? <span className="font-normal text-gray-400">{(k.target ?? 0) > 0 ? 'No sales yet' : '—'}</span>
+                          : fmtAchieved(k.achieved, k.unit, k.target)}
                         {hasDisplayedAmount(k.untargetedAchieved, k.unit) && (
                           <span className="block text-[10px] font-normal text-gray-400">
                             +{fmtAchievedWithUnit(k.untargetedAchieved, k.unit)} from outlets without a target

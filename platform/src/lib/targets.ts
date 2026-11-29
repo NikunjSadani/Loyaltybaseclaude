@@ -185,11 +185,6 @@ export function getPrimarySchemeTarget<T extends { targetValue: number }>(
 
 /* ─── Helpers ────────────────────────────────────────────────────────────────── */
 
-export function pct(achieved: number, target: number): number {
-  if (target === 0) return 0;
-  return Math.min(Math.round((achieved / target) * 100), 999);
-}
-
 // Green = target hit or exceeded (≥100%). Below target uses amber/orange/red.
 export function pctColor(p: number): string {
   if (p >= 100) return 'text-emerald-600';
@@ -302,34 +297,6 @@ export const XSR_OUTLETS: Record<string, string[]> = {
   xsr3: ['o8', 'o9', 'o10'],
   xsr4: ['o11', 'o12', 'o13'],
 };
-
-/**
- * Aggregate outlet achievements across multiple outlets for a given set of
- * target params.
- *
- * Each outlet contributes param.target to the denominator (every outlet in
- * the same geo is held to the same per-outlet target from the resolved
- * GeoTargetConfig). Achieved values are summed from OUTLET_ACHIEVEMENTS.
- *
- * Returns a map of paramId → { achieved, target, pct }.
- */
-export function computeParamAchievements(
-  outletIds: string[],
-  params: TargetParam[],
-): Record<string, { achieved: number; target: number; pct: number }> {
-  const result: Record<string, { achieved: number; target: number; pct: number }> = {};
-  for (const param of params) {
-    let achieved    = 0;
-    let totalTarget = 0;
-    for (const id of outletIds) {
-      const oa = OUTLET_ACHIEVEMENTS[id];
-      achieved    += oa?.achievements[param.id] ?? 0;
-      totalTarget += param.target;
-    }
-    result[param.id] = { achieved, target: totalTarget, pct: pct(achieved, totalTarget) };
-  }
-  return result;
-}
 
 /** Month period options for the sales/target views — the last 12 months ending at
  *  the CURRENT month, newest first. Generated at load (NOT a stale hardcoded list)

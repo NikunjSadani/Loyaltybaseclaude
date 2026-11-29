@@ -570,7 +570,7 @@ export class SalesService {
     // Achievement-only KPIs are never a sales surface's primary (salesVisibleKpis — owner 2026-11-27).
     const kpiDefs = salesVisibleKpis(await this.prisma.kpiDef.findMany({
       where: { clientId },
-      select: { code: true, isPrimary: true, achievementOnly: true, ...KPI_SCOPE_SELECT },
+      select: { code: true, isPrimary: true, achievementOnly: true, unit: true, ...KPI_SCOPE_SELECT },
       orderBy: { code: 'asc' },
     }));
     const primaryDef = kpiDefs.find((k) => k.isPrimary) ?? kpiDefs[0];
@@ -641,7 +641,7 @@ export class SalesService {
         targetValue += t;
         if (t > 0) achieved += achMap.get(code) ?? 0;
       }
-      const targetPct = targetValue > 0 ? flooredTargetPct(achieved, targetValue) : 0; // snapped (5.19 vs 5.19 → 100)
+      const targetPct = targetValue > 0 ? flooredTargetPct(achieved, targetValue, undefined, primaryDef?.unit) : 0; // quantised (5.19 vs 5.19 → 100)
 
       result.set(memberId, { outlets: outletIds.size, kycDone, kycPending, targetValue, targetPct });
     }

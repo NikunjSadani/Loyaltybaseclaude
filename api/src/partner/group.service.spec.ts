@@ -698,6 +698,7 @@ describe('GroupService.getLeaderboardRollup', () => {
       parent: { businessName: 'HQ', ownerName: 'Boss' },
       snapshot: null,
       entries: [],
+      unit: null,
     });
     expect(mockPrisma.leaderboardEntry.findMany).not.toHaveBeenCalled();
   });
@@ -713,9 +714,11 @@ describe('GroupService.getLeaderboardRollup', () => {
       snapshotDate: new Date('2026-07-01T00:00:00Z'),
       periodStartDate: new Date('2026-06-01T00:00:00Z'),
       periodEndDate: new Date('2026-06-30T00:00:00Z'),
+      config: { leaderboardType: 'SALES_VALUE' },
     });
     mockPrisma.leaderboardEntry.findMany.mockResolvedValueOnce([
-      { rank: 3, partnerId: 'cp1', score: 900, rankChange: 1, partner: { id: 'cp1', businessName: 'Shop One' } },
+      // A Prisma Decimal arrives as an object whose JSON is a STRING — the service must hand back a number.
+      { rank: 3, partnerId: 'cp1', score: { toString: () => '900', valueOf: () => 900 }, rankChange: 1, partner: { id: 'cp1', businessName: 'Shop One' } },
       { rank: 7, partnerId: 'cp2', score: 400, rankChange: -2, partner: { id: 'cp2', businessName: 'Shop Two' } },
     ]);
 
@@ -727,6 +730,8 @@ describe('GroupService.getLeaderboardRollup', () => {
       { rank: 3, partnerId: 'cp1', partnerName: 'Shop One', score: 900, rankChange: 1 },
       { rank: 7, partnerId: 'cp2', partnerName: 'Shop Two', score: 400, rankChange: -2 },
     ]);
+    // round-10 F3: the score unit from the board type (same rule as /v1/leaderboard).
+    expect(result).toMatchObject({ unit: 'INR' });
 
     // The entry read filters BOTH by the published snapshot AND the group's partner ids.
     const entryWhere = mockPrisma.leaderboardEntry.findMany.mock.calls[0][0].where;

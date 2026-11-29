@@ -370,7 +370,7 @@ export function PaceView({ month, unitByCode = {} }: {
                 // Same helpers as the sales screens (round-5 #10): % floored from the snapped exact values; no
                 // target or no sales data → "—".
                 const pctVal = k && k.target != null && k.target > 0 && k.achieved != null
-                  ? displayPct(k.achieved, k.target) : null;
+                  ? displayPct(k.achieved, k.target, unitByCode[code]) : null;
                 const pctColor =
                   pctVal === null  ? 'text-gray-400' :
                   pctVal >= 100    ? 'text-emerald-600 font-semibold' :

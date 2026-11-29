@@ -203,8 +203,10 @@ describe('TradeComparisonCard', () => {
       return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: {} }) });
     });
     render(<TradeComparisonCard outletType="SSS" />);
-    expect((await screen.findAllByTestId('trade-no-sales')).length).toBe(1);
-    // Without the signal (no targets at all) the pct-only cell stays "—".
+    // round-10 F6: said ONCE per column — the 3-month Achievement cell says "No sales yet", so its WoA cell is "—".
+    expect(await screen.findByTestId('trade-sale-no-data-last3Months')).toHaveTextContent('No sales yet');
+    expect(screen.queryAllByTestId('trade-no-sales')).toHaveLength(0);
+    expect(screen.getByTestId('trade-no-sales-dash').textContent).toBe('—');
   });
 
   it('TC3: renders the three column headers', async () => {

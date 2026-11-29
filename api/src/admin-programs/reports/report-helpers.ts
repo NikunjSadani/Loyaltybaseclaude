@@ -425,11 +425,17 @@ export function targetVsSalesHeaderKeys(kpiDefs: TargetVsSalesKpiDef[]): string[
   return keys;
 }
 
-/** pace ratio → the shared floored, snapped WHOLE % (round-6 #7, same rule as every screen): 0.8753 → 87,
- *  0.9999 → 99 (never a rounded-up 100), never below 0. */
-function paceToPct(pace: number): number {
-  // The shared met-clamped helper (round-8 #2): a pace of 1 reads 100; anything short is capped at 99.
-  return flooredTargetPct(pace, 1);
+/**
+ * Pace % for one KPI cell — the shared floored WHOLE % computed from the VALUES only (round-10 F8): achieved vs
+ * target in integer quanta (₹ paise / thousandths), so it can never round up (₹1 short of ₹1 crore → 99). No
+ * ratio fallback: a cell missing its target or achievement is blank (''), never a % rebuilt from a rounded ratio.
+ */
+export function paceCellPct(
+  k: { target: number | null; achieved: number | null } | undefined,
+  unit?: string | null,
+): number | '' {
+  if (!k || k.target === null || !(k.target > 0) || k.achieved === null) return '';
+  return flooredTargetPct(k.achieved, k.target, undefined, unit);
 }
 
 /**
@@ -496,11 +502,8 @@ export function buildTargetVsSalesRows(
         // data at all; a real 0 stays 0.
         row[tHdr] = k && k.target !== null ? k.target : '';
         row[aHdr] = k && k.achieved !== null ? k.achieved : '';
-        // round-9 #1: the % from the VALUES (flooredTargetPct snaps achieved vs target directly), so ₹1 short of
-        // a large target never reads 100 through a rounded ratio; the ratio is only a fallback.
-        row[pHdr] = k && k.pace !== null
-          ? (k.target !== null && k.target > 0 && k.achieved !== null ? flooredTargetPct(k.achieved, k.target) : paceToPct(k.pace))
-          : '';
+        // round-9 #1 / round-10 F8: the % from the VALUES only (no ratio fallback — it could round up).
+        row[pHdr] = k && k.pace !== null ? paceCellPct(k, def.unit) : '';
       }
       rows.push(row);
     }

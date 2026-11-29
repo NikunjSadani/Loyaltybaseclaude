@@ -41,7 +41,7 @@ export function MonthlyTooltip({ active, payload, label, unit }: TooltipProps & 
   const achievedRaw = payload.find((p) => p.name === 'Achieved')?.value;
   // No sales data → "No sales yet", never a red 0%; otherwise the shared floored, snapped % (round-5 #9).
   const noData = achievedRaw === null || achievedRaw === undefined;
-  const pct = displayPct(achievedRaw ?? 0, target as number);
+  const pct = displayPct(achievedRaw ?? 0, target as number, unit);
   // Target + achievement as a MET PAIR (round-7 #1): exact equal figures once met.
   const pair = formatTargetPair(achievedRaw ?? null, target as number, unit);
   return (

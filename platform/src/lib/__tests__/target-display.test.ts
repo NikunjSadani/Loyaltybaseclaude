@@ -135,8 +135,9 @@ describe('TD3 — "to go" / "✓ Achieved" status', () => {
     expect(displayPct(99.995, 100)).toBe(99);
     expect(fmtAchieved(99.995, 'L', 100)).toBe('99.9'); // short → rounded down, not the exact "100"
     expect(fmtTarget(100, 'L', 99.995)).toBe('100');
-    expect(targetStatus(66782.04, 66782.035, 'INR')).toMatchObject({ kind: 'short', label: '₹1 to go' });
-    expect(displayPct(66782.035, 66782.04)).toBe(99);
+    // ₹: one PAISA short is short (round-10 F4 — paise quanta; a half-paisa gap is below the quantum).
+    expect(targetStatus(66782.04, 66782.03, 'INR')).toMatchObject({ kind: 'short', label: '₹1 to go' });
+    expect(displayPct(66782.03, 66782.04, 'INR')).toBe(99);
     expect(targetStatus(100, 100, 'L')).toMatchObject({ kind: 'achieved', label: '✓ Achieved' });
     expect(displayPct(100.001, 100)).toBe(100);
   });
@@ -187,5 +188,46 @@ describe('TD3 — "to go" / "✓ Achieved" status', () => {
     expect(formatTargetPair(null, 100, 'INR')).toEqual({ achieved: 'No sales yet', target: '₹100' });
     expect(formatTargetPair(500, 0, 'INR')).toEqual({ achieved: '₹500', target: '—' });
     expect(formatTargetPair(12.57, 150.25, 'Litre', { withUnit: false })).toEqual({ achieved: '12.5', target: '150.3' });
+  });
+});
+
+describe('round-10 F4 — integer quanta (paise for ₹, thousandths otherwise) — SAME specs as api target-math', () => {
+  it('₹1,245.8 crore exactly met with 0.0002 of noise → met, 100%, exact pair, "✓ Achieved"', () => {
+    const t = 12_458_000_000;
+    expect(isTargetMet(t - 0.0002, t, 'INR')).toBe(true);
+    expect(displayPct(t - 0.0002, t, 'INR')).toBe(100);
+    expect(targetStatus(t, t - 0.0002, 'INR')).toMatchObject({ kind: 'achieved', label: '✓ Achieved' });
+    expect(formatTargetPair(t - 0.0002, t, 'INR')).toEqual({ achieved: '₹12,45,80,00,000', target: '₹12,45,80,00,000' });
+  });
+  it('a genuinely float-summed crore total exact to the paisa is met', () => {
+    let sum = 0;
+    for (let i = 0; i < 20000; i++) sum += 622_900.01;
+    const t = Math.round(622_900.01 * 20000 * 100) / 100;
+    expect(isTargetMet(sum, t, 'INR')).toBe(true);
+    expect(displayPct(sum, t, 'INR')).toBe(100);
+  });
+  it('₹10 crore − ₹40 → not met, 99%, "₹40 to go"', () => {
+    expect(isTargetMet(1e8 - 40, 1e8, 'INR')).toBe(false);
+    expect(displayPct(1e8 - 40, 1e8, 'INR')).toBe(99);
+    expect(targetStatus(1e8, 1e8 - 40, 'INR')).toMatchObject({ kind: 'short', label: '₹40 to go' });
+  });
+  it('₹1 short of ₹1 crore → not met, 99%, "₹1 to go"; one paisa short → still short ("₹1 to go")', () => {
+    expect(isTargetMet(1e7 - 1, 1e7, 'INR')).toBe(false);
+    expect(displayPct(1e7 - 1, 1e7, 'INR')).toBe(99);
+    expect(targetStatus(1e7, 1e7 - 1, 'INR')).toMatchObject({ kind: 'short', label: '₹1 to go' });
+    expect(targetStatus(1e7, 1e7 - 0.01, 'INR')).toMatchObject({ kind: 'short', label: '₹1 to go' });
+  });
+  it('1,999,999 / 2,000,000 → 99; 0.001 L short is short; < half a thousandth is noise', () => {
+    expect(displayPct(1_999_999, 2_000_000)).toBe(99);
+    expect(isTargetMet(99.999, 100, 'L')).toBe(false);
+    expect(targetStatus(100, 99.999, 'L')).toMatchObject({ kind: 'short', label: '0.1 L to go' });
+    expect(isTargetMet(99.9996, 100, 'L')).toBe(true);
+  });
+  it('whole ratios exact (2000/1000 → 200, 1.15/1 → 115); crore display rounding never drifts', () => {
+    expect(displayPct(2000, 1000, 'INR')).toBe(200);
+    expect(displayPct(1.15, 1)).toBe(115);
+    expect(fmtTarget(12_458_000_000.0001, 'INR')).toBe('₹12,45,80,00,000');
+    expect(fmtAchieved(12.57, 'L')).toBe('12.5');
+    expect(fmtTarget(150.25, 'L')).toBe('150.3');
   });
 });

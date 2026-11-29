@@ -4,7 +4,7 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { Trophy, Medal, ArrowLeft, TrendingUp, MapPin, Globe, Map } from 'lucide-react';
 import Link from 'next/link';
 // Achievement figures follow the shared target display rules (round-5 sweep): rounded toward zero, no decimals.
-import { fmtAchieved, fmtTarget } from '@/lib/target-display';
+import { fmtLeaderboardScore, fmtLeaderboardGap } from '@/lib/leaderboard-score';
 import { useTenantFeatures } from '@/lib/tenant-features';
 import { authHeader } from '@/lib/api-client';
 
@@ -61,7 +61,7 @@ function mapApiLeaderboard(
     district:        '',
     state:           '',
     primaryKpiLabel: 'Score',
-    primaryKpiValue: e.score,
+    primaryKpiValue: Number(e.score), // a Decimal may arrive as a string from an older API
     change:          e.rankChange ?? 0,
     isMe:            currentPartnerId !== null && e.partnerId === currentPartnerId,
   }));
@@ -75,8 +75,8 @@ export default function LeaderboardPage() {
   const [partners, setPartners] = useState<Partner[]>([]);
   // The score's unit from the API (round-9 #8): 'INR' → ₹ whole, '%' → 1 decimal, null → a whole count.
   const [scoreUnit, setScoreUnit] = useState<string | null>(null);
-  const fmtScore = (v: number) => `${fmtAchieved(v, scoreUnit)}${scoreUnit === '%' ? '%' : ''}`;
-  const fmtGap = (v: number) => `${fmtTarget(v, scoreUnit)}${scoreUnit === '%' ? ' pts' : ''}`;
+  const fmtScore = (v: number) => fmtLeaderboardScore(v, scoreUnit);
+  const fmtGap = (v: number) => fmtLeaderboardGap(v, scoreUnit);
   const [loading, setLoading] = useState(true);
   // When API data is loaded, state/district are not available — disable those scope tabs
   const [hasLocationData, setHasLocationData] = useState(false);

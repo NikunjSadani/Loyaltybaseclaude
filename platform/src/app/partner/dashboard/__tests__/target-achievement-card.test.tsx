@@ -277,7 +277,10 @@ describe('Target Achievement card', () => {
     // round-8 #6: the shared pair line — never "—/1,000 cases".
     const row = within(card).getByText('No sales yet · target 1,000 cases');
     expect(row.className).toContain('text-gray-500');
-    expect(within(card).getByText(/^No sales yet · \d+ days? left$/)).toBeInTheDocument(); // footer
+    // round-10 F6: the footer gives only the days left — "No sales yet" is said once, on the row.
+    expect(within(card).getByText(/^\d+ days? left$/)).toBeInTheDocument(); // footer
+    expect(within(card).queryByText(/^No sales yet · \d+ days? left$/)).not.toBeInTheDocument();
+    expect(within(card).getAllByText(/No sales yet/).filter((e) => /1,000 cases/.test(e.textContent ?? ''))).toHaveLength(1);
   }, 20000);
 
   it('round-6 #8: a MET primary → the card footer states the surplus', async () => {

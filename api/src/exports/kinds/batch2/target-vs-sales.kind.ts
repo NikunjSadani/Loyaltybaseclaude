@@ -345,7 +345,7 @@ export async function runTargetVsSales(
             pct =
               bucketKey && bucketKpi && def.code === bucketKpi.code
                 ? displayPct(billingKpiValue(targetValues, def.code), billingKpiValue(kpiValues, def.code), bucketKey)
-                : flooredTargetPct(achieved as number, target as number);
+                : flooredTargetPct(achieved as number, target as number, undefined, def.unit);
           }
           kpiRow[pHdr] = pct;
         }
