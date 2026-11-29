@@ -19,7 +19,6 @@ import {
   DEFAULT_GUIDE_POSM_TYPES,
   GUIDE_CONFLICT_MESSAGE,
   GUIDE_CURRENT_MONTH_NEEDS_COPY,
-  GUIDE_OFF_CLIENT_NOTE,
   GUIDE_SWITCH_GIFSY_ONLY,
 } from '@/lib/visibility-guide-types';
 
@@ -53,7 +52,7 @@ vi.mock('@/lib/visibility', () => ({
 }));
 vi.mock('@/components/visibility/VisibilityCaptureForm', () => ({ compressImage }));
 
-import { VisibilityGuideEditor } from '../VisibilityGuideEditor';
+import { GUIDE_OFF_CLIENT_NOTE, VisibilityGuideEditor } from '../VisibilityGuideEditor';
 
 const T1 = '2026-11-29T10:00:00.000Z';
 

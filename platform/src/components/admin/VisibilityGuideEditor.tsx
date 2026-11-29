@@ -40,7 +40,6 @@ import {
   DEFAULT_GUIDE_POSM_TYPES,
   GUIDE_CONFLICT_MESSAGE,
   GUIDE_CURRENT_MONTH_NEEDS_COPY,
-  GUIDE_OFF_CLIENT_NOTE,
   GUIDE_SWITCH_GIFSY_ONLY,
   type GuideOverview,
   type GuideVersionDetail,
@@ -62,6 +61,9 @@ import {
 import { useUnsavedGuideGuard } from './VisibilityGuideEditorGuard';
 
 export type GuideEditorAudience = 'gifsy' | 'client';
+
+/** The client-admin off-state copy (owner decision 2026-11-29). */
+export const GUIDE_OFF_CLIENT_NOTE = "The guide is off — reps don't see it. You can still prepare it here.";
 
 /** The first month >= current with no version yet (a sensible default for "new version"). */
 function firstFreeMonth(versions: GuideVersionSummary[], currentMonth: string): string {

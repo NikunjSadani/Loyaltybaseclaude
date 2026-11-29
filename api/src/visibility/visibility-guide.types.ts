@@ -220,6 +220,11 @@ export interface GuideResolution {
 
 /** 409 body message when `expectedUpdatedAt` does not match (§2 Concurrency). */
 export const GUIDE_CONFLICT_MESSAGE = 'Someone else just changed this guide — reload';
+/** D-F2 — 400 for a version starting THIS month with no copy source (it would go live empty at once). */
+export const GUIDE_CURRENT_MONTH_NEEDS_COPY =
+  'A version that starts this month must copy an existing version (it goes live immediately).';
+/** Owner decision 2026-11-29 — 403 on PUT /settings for anyone but a Gifsy operator. */
+export const GUIDE_SWITCH_GIFSY_ONLY = 'Only Gifsy can switch the guide on or off.';
 
 export interface GuideVersionSummary {
   id: string;

@@ -28,6 +28,8 @@ import {
 import {
   DEFAULT_GUIDE_POSM_TYPES,
   GUIDE_CONFLICT_MESSAGE,
+  GUIDE_CURRENT_MONTH_NEEDS_COPY,
+  GUIDE_SWITCH_GIFSY_ONLY,
   GuideAuditEntityType,
   GuideCampaign,
   GuideCampaignInput,
@@ -170,11 +172,8 @@ function stableJson(v: unknown): string {
   return JSON.stringify(v ?? null);
 }
 
-/** D-F2 — refusal for a current-month version with nothing copied (it would replace the live rule with an empty one). */
-export const GUIDE_CURRENT_MONTH_NEEDS_COPY =
-  'A version that starts this month must copy an existing version (it goes live immediately).';
-/** Owner decision 2026-11-29 — only Gifsy switches the guide on/off. */
-export const GUIDE_SWITCH_GIFSY_ONLY = 'Only Gifsy can switch the guide on or off.';
+// D-F2 / owner 2026-11-29 refusal texts live in the shared contract (mirrored to the platform); re-exported here.
+export { GUIDE_CURRENT_MONTH_NEEDS_COPY, GUIDE_SWITCH_GIFSY_ONLY };
 
 /** Trim, collapse spaces, drop empties and normalised duplicates (first spelling kept). */
 function cleanValues(values: string[] | undefined): string[] {

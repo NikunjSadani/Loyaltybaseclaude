@@ -17,6 +17,7 @@ import { StorageService } from '../storage/storage.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { KYC_FIELD_KEYS } from './kyc-verification.helper';
 import { SalesService } from '../sales/sales.service';
+import { VisibilityGuideService } from '../visibility/visibility-guide.service';
 
 jest.mock('../common/reward-account.helper', () => ({
   ensureOutletAccount: jest.fn().mockResolvedValue('acc-x'),
@@ -2069,6 +2070,8 @@ describe('SalesService existingKyc.govRegistration', () => {
         { provide: PrismaService, useValue: sp },
         { provide: TenantService, useValue: tenant },
         { provide: TenantSettingsService, useValue: { getEffectiveSettings: jest.fn().mockResolvedValue({}) } },
+        // SalesService's 4th dependency (Visibility Guide — /sales/me hint only); mocked as "no guide".
+        { provide: VisibilityGuideService, useValue: { isGuideEnabled: jest.fn().mockResolvedValue(false) } },
       ],
     }).compile();
     sales = module.get(SalesService);
