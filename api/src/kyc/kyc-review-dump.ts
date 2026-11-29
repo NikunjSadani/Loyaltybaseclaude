@@ -17,6 +17,11 @@ import { KycFieldKey, KycFieldDecision, KycFieldSource } from '@prisma/client';
 import { KYC_FIELD_KEYS } from './kyc-verification.helper';
 import type { XlsxCell } from '../common/xlsx-stream';
 import { KYC_ROUTING_HEADER, kycRoutingLabel, type KycFastTrack } from './kyc-fast-track.helper';
+import {
+  GOV_REG_EXPORT_HEADERS,
+  GOV_REG_FIELD_LABELS,
+  type GovRegistrationSummary,
+} from '../common/gov-registration';
 
 // ─── Field order (7, fixed) — key + the human label used in the column header ───
 const FIELD_LABELS: Record<KycFieldKey, string> = {
@@ -33,6 +38,46 @@ export const KYC_FIELD_ORDER: { key: KycFieldKey; label: string }[] = KYC_FIELD_
   key,
   label: FIELD_LABELS[key],
 }));
+
+/**
+ * Government Registration Document (KYC-GOV-REGISTRATION-DESIGN.md §10, decisions 13/14): when ANY tenant in the
+ * export's scope has `kycGovRegistrationDoc` ON, two field labels are renamed for EVERY row of the file — GST_DOCUMENT →
+ * "Government Registration Document", GST_VALIDATION → "PAN Check". Field keys and values are unchanged; a flag-OFF-only
+ * scope (Deoleo) keeps exactly KYC_FIELD_ORDER.
+ */
+const GOVREG_FIELD_LABEL_OVERRIDES: Partial<Record<KycFieldKey, string>> = {
+  GST_DOCUMENT: GOV_REG_FIELD_LABELS.GST_DOCUMENT,
+  GST_VALIDATION: GOV_REG_FIELD_LABELS.PAN_CHECK,
+};
+
+export const KYC_FIELD_ORDER_GOVREG: { key: KycFieldKey; label: string }[] = KYC_FIELD_ORDER.map(({ key, label }) => ({
+  key,
+  label: GOVREG_FIELD_LABEL_OVERRIDES[key] ?? label,
+}));
+
+/** The field order + labels for a dump: `govReg` (a flag-ON tenant in scope) → the renamed labels. */
+export function kycFieldOrder(govReg = false): { key: KycFieldKey; label: string }[] {
+  return govReg ? KYC_FIELD_ORDER_GOVREG : KYC_FIELD_ORDER;
+}
+
+/**
+ * Every header label a field may carry in an uploaded sheet, NEW first then OLD (deduped) — the bulk-verify parser
+ * accepts both so a file exported before / after the flag flip (or by an older export) still round-trips (§10).
+ */
+export function kycFieldHeaderLabels(key: KycFieldKey): string[] {
+  const legacy = FIELD_LABELS[key];
+  const renamed = GOVREG_FIELD_LABEL_OVERRIDES[key];
+  return renamed && renamed !== legacy ? [renamed, legacy] : [legacy];
+}
+
+/** The two trailing flag-ON registration columns (review dump, rejected export). */
+export const KYC_DUMP_GOVREG_HEADERS = [GOV_REG_EXPORT_HEADERS.type, GOV_REG_EXPORT_HEADERS.number] as const;
+
+/** The two trailing registration cells: display label + number; '' for a legacy / absent summary. */
+export function govRegistrationCells(g: GovRegistrationSummary | null | undefined): XlsxCell[] {
+  if (!g || g.type == null) return ['', ''];
+  return [g.label ?? '', g.number ?? ''];
+}
 
 /** Decision column header for a field label. MUST match the bulk-verify parser. */
 export function kycFieldDecisionHeader(label: string): string {
@@ -88,8 +133,13 @@ export const KYC_DUMP_TOTAL_COLUMN_COUNT = 40;
  * then ONE trailing read-only "Routing" column is APPENDED after every original column (41), so the 40 established
  * columns keep their positions; the bulk-verify parser keys cells by header label, so both shapes round-trip.
  */
-export function kycDumpTotalColumnCount(routing: boolean): number {
-  return KYC_DUMP_TOTAL_COLUMN_COUNT + (routing ? 1 : 0);
+export function kycDumpTotalColumnCount(routing: boolean, govReg = false): number {
+  return KYC_DUMP_TOTAL_COLUMN_COUNT + (routing ? 1 : 0) + (govReg ? KYC_DUMP_GOVREG_HEADERS.length : 0);
+}
+
+/** The 6 document headers; `govReg` → the first ("GST Certificate") becomes "Government Registration Document". */
+function kycDumpDocHeaders(govReg: boolean): string[] {
+  return KYC_DUMP_DOC_HEADERS.map((h) => (govReg && h === 'GST Certificate' ? GOV_REG_EXPORT_HEADERS.doc : h));
 }
 
 export interface KycReviewDumpFieldState {
@@ -131,20 +181,25 @@ export interface KycReviewDumpEntry {
   fields: Record<KycFieldKey, KycReviewDumpFieldState>;
   /** GIFSY-reject fast-track marker → the "Routing" cell (absent/null = routed normally → blank). */
   fastTrack?: KycFastTrack | null;
+  govRegistration?: import('../common/gov-registration').GovRegistrationSummary | null; // KYC-GOV-REGISTRATION §4.6
 }
 
 /**
  * The header strings in order: 20 context + 6 document + 14 per-field Decision/Remark (40), plus a trailing "Routing"
  * ONLY when `routing` (a gifsyRejectFastTrack tenant is in scope). Default false → the established 40 columns.
  */
-export function kycReviewDumpHeaders(routing = false): string[] {
+export function kycReviewDumpHeaders(routing = false, govReg = false): string[] {
   const perFieldHeaders: string[] = [];
-  for (const { label } of KYC_FIELD_ORDER) {
+  for (const { label } of kycFieldOrder(govReg)) {
     perFieldHeaders.push(kycFieldDecisionHeader(label));
     perFieldHeaders.push(kycFieldRemarkHeader(label));
   }
-  const headers = [...KYC_DUMP_CONTEXT_HEADERS, ...KYC_DUMP_DOC_HEADERS, ...perFieldHeaders];
-  return routing ? [...headers, KYC_ROUTING_HEADER] : headers;
+  const headers = [...KYC_DUMP_CONTEXT_HEADERS, ...kycDumpDocHeaders(govReg), ...perFieldHeaders];
+  if (routing) headers.push(KYC_ROUTING_HEADER);
+  // Government Registration Document (§10): `govReg` = a kycGovRegistrationDoc tenant is in scope → the doc header +
+  // two field labels are renamed above and TWO trailing columns are appended after everything (Routing included).
+  if (govReg) headers.push(...KYC_DUMP_GOVREG_HEADERS);
+  return headers;
 }
 
 /** Column widths (characters): header length + 2, at least 14. */
@@ -157,7 +212,7 @@ export function kycDumpColumnWidths(headers: readonly string[]): number[] {
  * a field Decision is '' for PENDING, 'APPROVE'/'REJECT' for terminal states (reflecting prior Excel/portal work so
  * re-export is a faithful round-trip). Written by the `kyc-review-dump` export kind (exports/kinds/batch1/kyc-dumps.ts).
  */
-export function kycReviewDumpCells(e: KycReviewDumpEntry, routing = false): XlsxCell[] {
+export function kycReviewDumpCells(e: KycReviewDumpEntry, routing = false, govReg = false): XlsxCell[] {
   const link = (url?: string): XlsxCell => (url ? { __hyperlink: true, text: 'Open', target: url } : '');
   const row: XlsxCell[] = [
     e.submissionId,
@@ -196,6 +251,7 @@ export function kycReviewDumpCells(e: KycReviewDumpEntry, routing = false): Xlsx
     row.push(decision === 'REJECT' ? fs.remark || 'Rejected (no remark on file)' : (fs.remark ?? ''));
   }
   if (routing) row.push(kycRoutingLabel(e.fastTrack));
+  if (govReg) row.push(...govRegistrationCells(e.govRegistration));
   return row;
 }
 
@@ -242,6 +298,7 @@ export interface RejectedKycRow {
   upiId?: string;
   /** GIFSY-reject fast-track marker → the trailing "Routing" cell (absent/null = blank). */
   fastTrack?: KycFastTrack | null;
+  govRegistration?: import('../common/gov-registration').GovRegistrationSummary | null; // KYC-GOV-REGISTRATION §4.6
 }
 
 /** Identity / outcome columns (left block). */
@@ -292,20 +349,23 @@ function verdictLabel(d: KycFieldDecision): string {
  * The rejected-outlets header strings in order: identity + per-field Verdict/Remark + KYC values, plus a trailing
  * "Routing" ONLY when `routing` (a gifsyRejectFastTrack tenant is in the export's scope).
  */
-export function rejectedKycHeaders(routing = false): string[] {
+export function rejectedKycHeaders(routing = false, govReg = false): string[] {
   const perFieldHeaders: string[] = [];
-  for (const { label } of KYC_FIELD_ORDER) {
+  for (const { label } of kycFieldOrder(govReg)) {
     perFieldHeaders.push(rejectedFieldVerdictHeader(label));
     perFieldHeaders.push(rejectedFieldRemarkHeader(label));
   }
   const headers = [...REJECTED_KYC_IDENTITY_HEADERS, ...perFieldHeaders, ...REJECTED_KYC_VALUE_HEADERS];
-  return routing ? [...headers, KYC_ROUTING_HEADER] : headers;
+  if (routing) headers.push(KYC_ROUTING_HEADER);
+  // Government Registration Document (§10 + §14-2): same field-label renames as the review dump + two trailing columns.
+  if (govReg) headers.push(...KYC_DUMP_GOVREG_HEADERS);
+  return headers;
 }
 
 /** One rejected-outlets row (written by the `kyc-rejected` export kind). */
-export function rejectedKycCells(r: RejectedKycRow, routing = false): XlsxCell[] {
-  // Comma-joined human list of the fields the admin rejected.
-  const rejectedFields = KYC_FIELD_ORDER.filter(({ key }) => r.fields[key]?.decision === 'REJECTED')
+export function rejectedKycCells(r: RejectedKycRow, routing = false, govReg = false): XlsxCell[] {
+  // Comma-joined human list of the fields the admin rejected (flag-ON scope → the renamed labels, §14-2).
+  const rejectedFields = kycFieldOrder(govReg).filter(({ key }) => r.fields[key]?.decision === 'REJECTED')
     .map(({ label }) => label)
     .join(', ');
   const row: XlsxCell[] = [
@@ -340,5 +400,6 @@ export function rejectedKycCells(r: RejectedKycRow, routing = false): XlsxCell[]
     r.slaAgeHrs != null ? String(r.slaAgeHrs) : '',
   );
   if (routing) row.push(kycRoutingLabel(r.fastTrack));
+  if (govReg) row.push(...govRegistrationCells(r.govRegistration));
   return row;
 }

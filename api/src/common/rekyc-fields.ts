@@ -16,6 +16,8 @@
  * STORE_BOARD_PHOTO, CANCELLED_CHEQUE, SELF_DECLARATION.
  */
 
+import { GOV_REG_DOC_TYPES } from './gov-registration';
+
 export type ReKycFlagKey =
   | 'outletName'
   | 'ownerName'
@@ -141,11 +143,21 @@ export function flaggedDtoFields(flags: ReKycFlags): string[] {
  */
 export function allowedDocTypes(flags: ReKycFlags): Set<string> | null {
   if (!hasReKycFlags(flags)) return null;
-  return new Set(
-    flaggedKeys(flags)
-      .map((k) => REKYC_FIELDS[k].docType)
-      .filter((t): t is string => !!t),
-  );
+  const out = new Set<string>();
+  for (const k of flaggedKeys(flags)) {
+    // Government Registration Document (KYC-GOV-REGISTRATION-DESIGN.md §6.4): the `gstCertificate` flag governs the
+    // registration document of EVERY type (GST + the five GOVREG_*), so a flagged rep may switch / re-upload any of
+    // them and carry-forward excludes all six. Inert for flag-OFF tenants — the server rejects GOVREG_* there (§5.1).
+    for (const t of docTypesForFlag(k)) out.add(t);
+  }
+  return out;
+}
+
+/** The document types a flag key governs (gstCertificate → all six registration types). */
+function docTypesForFlag(k: ReKycFlagKey): readonly string[] {
+  if (k === 'gstCertificate') return GOV_REG_DOC_TYPES;
+  const t = REKYC_FIELDS[k].docType;
+  return t ? [t] : [];
 }
 
 /** Normalise a stored/incoming scalar for lock comparison (null/''/undefined collapse). */

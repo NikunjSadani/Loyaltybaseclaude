@@ -14,7 +14,7 @@ import { istDateKey } from '../../../common/ist-date';
 import { isKycInFlight, isReKycPending } from '../../../common/kyc-rekyc.helper';
 import { rungIdHeader, rungNameHeader, rungPhoneHeader } from '../../../common/hierarchy-labels';
 import { mintDocViewToken } from '../../../kyc/doc-view-token';
-import { OUTLET_MASTER_KIND, profileStatus, salesApproverHistoryRow as liveSalesApproverHistoryRow } from './outlet-master';
+import { OUTLET_MASTER_KIND, outletMasterHeaders, profileStatus, salesApproverHistoryRow as liveSalesApproverHistoryRow } from './outlet-master';
 import { expectSameWorkbook, fakeModuleRef, readBack, runKindToBuffer, seeded } from './parity-testkit-spec';
 
 // ─── Fake database ─────────────────────────────────────────────────────────────────────────────────────────
@@ -43,7 +43,7 @@ interface SubRec {
   boardPhotoLng: Prisma.Decimal | null;
   paymentLat: Prisma.Decimal | null;
   paymentLng: Prisma.Decimal | null;
-  documents: { id: string; documentType: string; createdAt: Date }[];
+  documents: { id: string; documentType: string; createdAt: Date; metadata?: Prisma.JsonValue }[];
   statusHistory: { id: string; toStatus: string; changedByUserId: string | null; createdAt: Date; metadata: Prisma.JsonValue }[];
 }
 interface OutletRec {
@@ -87,7 +87,7 @@ function fakePrisma(db: FakeData) {
     const docs = s.documents
       .filter((d) => !opts.docTypes || opts.docTypes.includes(d.documentType))
       .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || cmp(b.id, a.id))
-      .map((d) => ({ id: d.id, documentType: d.documentType, createdAt: d.createdAt }));
+      .map((d) => ({ id: d.id, documentType: d.documentType, createdAt: d.createdAt, ...(d.metadata !== undefined ? { metadata: d.metadata } : {}) }));
     const hist = s.statusHistory
       .filter((h) => !opts.histTypes || opts.histTypes.includes(h.toStatus))
       .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || cmp(a.id, b.id))
@@ -730,5 +730,143 @@ describe('outlet-master export kind', () => {
     // A normal manager hand-off is unaffected.
     const mgr = { toStatus: 'PENDING_GIFSY', changedByUserId: 'asm-1', createdAt: new Date(now - 7_200_000), metadata: { stage: 'FIRST_APPROVER' } };
     expect(liveSalesApproverHistoryRow([mgr, gifsyApproved])?.changedByUserId).toBe('asm-1');
+  });
+});
+
+// ─── Government Registration Document columns (KYC-GOV-REGISTRATION-DESIGN.md §10, decisions 10/15/20) ──────────
+
+describe('outlet-master — Government Registration Document (kycGovRegistrationDoc)', () => {
+  beforeEach(() => {
+    jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-13T06:00:00Z'));
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  const sub = (id: string, partnerId: string, docs: SubRec['documents'], createdAt = '2026-05-01T00:00:00Z'): SubRec => ({
+    id, partnerId, userId: 'u1', status: 'APPROVED', submittedAt: null, createdAt: new Date(createdAt), approvedAt: null,
+    rejectionReason: null, reviewerNotes: null, boardPhotoLat: null, boardPhotoLng: null, paymentLat: null,
+    paymentLng: null, documents: docs, statusHistory: [],
+  });
+  const d = (id: string, documentType: string, at: string, metadata?: Prisma.JsonValue) => ({
+    id, documentType, createdAt: new Date(at), ...(metadata !== undefined ? { metadata } : {}),
+  });
+
+  /** One tenant with: FSSAI, Others (name, no number), GST (doc), legacy GST (GSTIN, no doc), legacy (nothing), re-KYC switch. */
+  function govDb(on: boolean): FakeData {
+    const db = emptyDb();
+    db.features.bajaj = on ? { kycGovRegistrationDoc: true } : {};
+    db.users.push({ id: 'u1', clientId: 'bajaj', name: 'Rep', phone: '6' });
+    const partner = (gstNumber: string | null) => ({ ownerName: 'O', phone: null, gstNumber, panNumber: 'ABCDE1234F' });
+    db.outlets.push(outletRec('bajaj', 'o1', 'A001', { partnerId: 'p1', partner: partner(null) }));
+    db.outlets.push(outletRec('bajaj', 'o2', 'A002', { partnerId: 'p2', partner: partner(null) }));
+    db.outlets.push(outletRec('bajaj', 'o3', 'A003', { partnerId: 'p3', partner: partner('27ABCDE1234F1ZK') }));
+    db.outlets.push(outletRec('bajaj', 'o4', 'A004', { partnerId: 'p4', partner: partner('29ABCDE1234F1ZK') }));
+    db.outlets.push(outletRec('bajaj', 'o5', 'A005', { partnerId: 'p5', partner: partner(null) }));
+    db.outlets.push(outletRec('bajaj', 'o6', 'A006', { partnerId: 'p6', partner: partner(null) }));
+    db.submissions.push(sub('s1', 'p1', [
+      d('dF', 'GOVREG_FSSAI_LICENSE', '2026-05-01T00:00:00Z', { govRegistrationNumber: '12345678901234' }),
+      d('dA1', 'SHOP_ESTABLISHMENT', '2026-05-01T00:00:00Z'),
+    ]));
+    db.submissions.push(sub('s2', 'p2', [
+      d('dO', 'GOVREG_OTHER', '2026-05-01T00:00:00Z', { govRegistrationName: 'Pollution NOC' }),
+    ]));
+    db.submissions.push(sub('s3', 'p3', [d('dG', 'GST_CERTIFICATE', '2026-05-01T00:00:00Z')]));
+    db.submissions.push(sub('s4', 'p4', [d('dS', 'SELF_DECLARATION', '2026-05-01T00:00:00Z')]));
+    // o5: no submission at all. o6: an OLD submission with GST, the LATEST with a newer Trade License.
+    db.submissions.push(sub('s6a', 'p6', [d('dG6', 'GST_CERTIFICATE', '2026-01-01T00:00:00Z')], '2026-01-01T00:00:00Z'));
+    db.submissions.push(sub('s6b', 'p6', [
+      d('dT6', 'GOVREG_TRADE_LICENSE', '2026-06-01T00:00:00Z', { govRegistrationNumber: 'TL/2026/77' }),
+    ], '2026-06-01T00:00:00Z'));
+    return db;
+  }
+
+  it('flag OFF: byte-identical to the old builder (GOVREG_* docs never read, original 3-type query)', async () => {
+    const db = govDb(false);
+    const { old, buffer, prisma } = await both(db, 'bajaj');
+    const got = expectSameWorkbook(buffer, old);
+    const h = got.rows['Outlet Master'][0] as string[];
+    expect(h).toContain('GST Certificate');
+    expect(h).not.toContain('Government Registration Document');
+    expect(h).not.toContain('Registration No.');
+    for (const c of prisma.calls['kycSubmission.findMany'] as Array<{ select: Record<string, any> }>) {
+      expect(c.select.documents.where).toEqual({ documentType: { in: ['GST_CERTIFICATE', 'SHOP_ESTABLISHMENT', 'SELF_DECLARATION'] } });
+      expect(c.select.documents.select).toEqual({ id: true, documentType: true });
+    }
+  });
+
+  it('flag ON: "GST Certificate" renamed in place, Type + Registration No. right after it, everything else unchanged', async () => {
+    const db = govDb(true);
+    const { old, buffer } = await both(db, 'bajaj');
+    const rows = readBack(buffer).rows['Outlet Master'];
+    const oldRows = readBack(old).rows['Outlet Master'];
+    const h = rows[0] as string[];
+    const oh = oldRows[0] as string[];
+    const at = oh.indexOf('GST Certificate');
+    expect(h).toHaveLength(oh.length + 2);
+    expect(h.slice(at, at + 3)).toEqual(['Government Registration Document', 'Government Registration Document Type', 'Registration No.']);
+    expect(h.slice(0, at)).toEqual(oh.slice(0, at));
+    expect(h.slice(at + 3)).toEqual(oh.slice(at + 1));
+    expect(h[at + 3]).toBe('Address Proof');
+    // Every non-registration cell equals the old builder's.
+    for (let r = 1; r < rows.length; r++) {
+      oh.forEach((name, c) => {
+        if (name === 'GST Certificate') return;
+        expect(rows[r][h.indexOf(name)] ?? '').toEqual(oldRows[r][c] ?? '');
+      });
+    }
+  });
+
+  it('flag ON: per-row link / type / number — non-GST from metadata, GST from the GSTIN, legacy blanks, latest submission wins', async () => {
+    const db = govDb(true);
+    const { buffer, prisma } = await both(db, 'bajaj');
+    const rows = readBack(buffer).rows['Outlet Master'];
+    const h = rows[0] as string[];
+    const by = (code: string) => rows.find((r) => r[h.indexOf('Outlet Code')] === code)!;
+    const cell = (code: string, col: string) => String(by(code)[h.indexOf(col)] ?? '');
+    const tokenSub = (link: string) =>
+      (new JwtService({}).verify(link.split('token=')[1], { secret: SECRET }) as { sub: string }).sub;
+
+    // FSSAI: link to the FSSAI doc, its label, its metadata number; Address Proof untouched.
+    expect(tokenSub(cell('A001', 'Government Registration Document'))).toBe('dF');
+    expect(cell('A001', 'Government Registration Document Type')).toBe('FSSAI License');
+    expect(cell('A001', 'Registration No.')).toBe('12345678901234');
+    expect(tokenSub(cell('A001', 'Address Proof'))).toBe('dA1');
+    // Others: "Others — <name>", no number.
+    expect(cell('A002', 'Government Registration Document Type')).toBe('Others — Pollution NOC');
+    expect(cell('A002', 'Registration No.')).toBe('');
+    // GST cert: type GST, number = the partner's GSTIN.
+    expect(tokenSub(cell('A003', 'Government Registration Document'))).toBe('dG');
+    expect(cell('A003', 'Government Registration Document Type')).toBe('GST Certificate');
+    expect(cell('A003', 'Registration No.')).toBe('27ABCDE1234F1ZK');
+    // Legacy with a GSTIN but no registration doc on the latest submission → GST + GSTIN, no link.
+    expect(cell('A004', 'Government Registration Document')).toBe('');
+    expect(cell('A004', 'Government Registration Document Type')).toBe('GST Certificate');
+    expect(cell('A004', 'Registration No.')).toBe('29ABCDE1234F1ZK');
+    // Legacy without anything → blanks.
+    expect(cell('A005', 'Government Registration Document')).toBe('');
+    expect(cell('A005', 'Government Registration Document Type')).toBe('');
+    expect(cell('A005', 'Registration No.')).toBe('');
+    // Latest submission's Trade License, not the older GST cert.
+    expect(tokenSub(cell('A006', 'Government Registration Document'))).toBe('dT6');
+    expect(cell('A006', 'Government Registration Document Type')).toBe('Trade License');
+    expect(cell('A006', 'Registration No.')).toBe('TL/2026/77');
+    // ON query: the registration types are read with metadata (still only the latest submissions).
+    for (const c of prisma.calls['kycSubmission.findMany'] as Array<{ where: Record<string, unknown>; select: Record<string, any> }>) {
+      expect(c.where).toHaveProperty('id');
+      expect(c.select.documents.where.documentType.in).toEqual([
+        'GST_CERTIFICATE', 'SHOP_ESTABLISHMENT', 'SELF_DECLARATION', 'GOVREG_FSSAI_LICENSE', 'GOVREG_TRADE_LICENSE',
+        'GOVREG_SHOP_ESTABLISHMENT', 'GOVREG_UDYAM_CERTIFICATE', 'GOVREG_OTHER',
+      ]);
+      expect(c.select.documents.select).toEqual({ id: true, documentType: true, metadata: true, createdAt: true });
+    }
+  });
+
+  it('outletMasterHeaders: geo + govReg together keep both insert positions', () => {
+    const h = outletMasterHeaders(true, 'bajaj', true);
+    expect(h.indexOf('Latitude')).toBe(h.indexOf('Metro') + 1);
+    const at = h.indexOf('Government Registration Document');
+    expect(h.slice(at, at + 4)).toEqual([
+      'Government Registration Document', 'Government Registration Document Type', 'Registration No.', 'Address Proof',
+    ]);
+    expect(outletMasterHeaders(false, 'deoleo')).toEqual(outletMasterHeaders(false, 'deoleo', false));
   });
 });

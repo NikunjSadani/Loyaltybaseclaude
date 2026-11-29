@@ -10,6 +10,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import {
   NOT_INTERESTED_BLOCKING_KYC_STATUSES,
@@ -134,6 +135,39 @@ import {
   resolveReKycPayout,
   resolveUpiCaptureMethod,
 } from '../common/payout-rail.helper';
+// Government Registration Document (per-tenant flag `kycGovRegistrationDoc`; KYC-GOV-REGISTRATION-DESIGN.md §5–§8).
+import {
+  GOV_REG_DOC_TYPES,
+  GOV_REG_LABELS,
+  GOV_REG_META_NAME,
+  GOV_REG_META_NUMBER,
+  GOV_REG_NUMBER_REQUIRED,
+  PAN_REGEX,
+  govRegistrationFromDocs,
+  govRegNameError,
+  govRegNumberError,
+  isGovRegistrationEnabled,
+  isGovRegType,
+  isNonGstGovRegType,
+  maskGovRegNumber,
+  normalizeGovRegNumber,
+  type GovRegistrationDocType,
+  type GovRegistrationSummary,
+} from '../common/gov-registration';
+import {
+  APPROVED_GSTIN_META_KEY,
+  resolveGroupGstin,
+  validGstinOrNull,
+  type GroupGstin,
+} from '../common/group-gstin';
+import { resolveInvoiceGstIdentity } from '../invoices/invoice-gst-identity';
+import { govRegistrationInScope, loadGovRegistrationDocs, loadGovRegistrationFlags } from './gov-registration-scope';
+import {
+  assertGovRegistrationUnique,
+  govRegAcceptedSubmissionWhere,
+  govRegistrationHolderMessage,
+  type GovRegUniquenessArgs,
+} from './gov-registration-uniqueness';
 import { StorageService } from '../storage/storage.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { platformWide, isGifsyOperator } from '../common/tenant-scope';
@@ -154,10 +188,12 @@ import {
 import {
   ConsentKycDto,
   CreateKycDto,
+  KycDocumentDto,
   FirstApproveKycDto,
   GstDetailsDto,
   ListKycQueryDto,
   NotInterestedKycDto,
+  ParentGstRegistrationTypeDto,
   RejectKycDto,
   ReKycDto,
   UpdateKycDto,
@@ -190,6 +226,169 @@ const KYC_FIELD_TO_REKYCFLAGS: Record<KycFieldKey, string[]> = {
   BOARD_PHOTO: ['storeBoardPhoto'],
   OWNER_PHOTO: ['ownerPhoto'],
 };
+
+// ─── Government Registration Document (KYC-GOV-REGISTRATION-DESIGN.md) ───────
+/** §6.2 (decision 7): flag-ON tenants — rejecting GST_DOCUMENT also reopens the GSTIN + PAN (the doc type may change). */
+const GOV_REG_GST_DOCUMENT_REKYC_FLAGS = ['gstCertificate', 'gstNumber', 'panNumber'];
+/** The six registration types as the Prisma enum (typed — tsc fails if a literal is missing from the enum). */
+const GOV_REG_PRISMA_TYPES: KycDocumentType[] = [...GOV_REG_DOC_TYPES];
+/** §5.1 — a flag-OFF tenant sending the registration choice or a GOVREG_* document. */
+export const GOV_REG_NOT_ENABLED_MESSAGE = 'This document type is not enabled for this tenant.';
+const GOV_REG_CHOOSE_TYPE_MESSAGE = 'Choose the Government Registration Document type.';
+const GOV_REG_ONLY_ONE_MESSAGE = 'Only one Government Registration Document can be uploaded.';
+const GOV_REG_GST_ONLY_MESSAGE = 'GST number is only for a GST Certificate — clear it or choose GST Certificate.';
+const GOV_REG_SWITCH_MESSAGE =
+  'Changing between a GST Certificate and another document needs the GST details reopened — ask the reviewer to reject the Government Registration Document.';
+const GOV_REG_PAN_REQUIRED_MESSAGE = 'PAN is required.';
+const GOV_REG_PAN_FORMAT_MESSAGE = 'PAN must be 5 letters, 4 digits and 1 letter (e.g. ABCDE1234F).';
+const GOV_REG_NO_GSTIN_UNREGISTERED_MESSAGE = 'This outlet has no GSTIN — GST Registration Type must be Unregistered.';
+const GOV_REG_NO_GSTIN_ANYWHERE_MESSAGE =
+  'This outlet has no GSTIN and the group has none — set GST Registration Type to Unregistered.';
+const GOV_REG_GSTIN_NEEDS_REGULAR_MESSAGE =
+  'This outlet has a GSTIN — GST Registration Type must be Regular or Composition.';
+const GOV_REG_TYPE_LABELS: Record<GstRegistrationType, string> = {
+  REGULAR: 'Regular',
+  COMPOSITE: 'Composition',
+  UNREGISTERED: 'Unregistered',
+};
+const govRegAllowedTypesMessage = (allowed: GstRegistrationType[]): string =>
+  `GST Registration Type must be ${allowed.map((t) => GOV_REG_TYPE_LABELS[t] ?? t).join(' or ')} for this outlet — set it before approving.`;
+export const GOV_REG_PARENT_TYPE_MISSING_MESSAGE = (parentCode: string): string =>
+  `Parent ${parentCode}'s GST Registration Type isn't set — Gifsy must set Regular/Composition on the parent before children can be invoiced with GST.`;
+export const GOV_REG_FLAG_READ_FAILED_MESSAGE = "Couldn't load KYC settings — retry";
+export const GOV_REG_LOCK_RETRY_MESSAGE =
+  'Please retry — another KYC with the same registration number was being saved at the same moment.';
+const GOV_REG_GSTIN_NOT_UNREGISTERED_MESSAGE =
+  'This outlet has a GSTIN — set GST Registration Type to Regular or Composition before approving.';
+const govRegUploadMessage = (t: GovRegistrationDocType): string =>
+  `Upload the Government Registration Document (${GOV_REG_LABELS[t]}).`;
+const govRegMismatchMessage = (t: GovRegistrationDocType): string =>
+  `The uploaded document does not match the selected type (${GOV_REG_LABELS[t]}).`;
+const govRegPanMismatchMessage = (derived: string): string => `PAN must match the PAN inside the GSTIN (${derived}).`;
+
+/** The create()-time decision for the registration document (flag-ON tenants only). */
+interface GovRegPlan {
+  /** Effective registration type of THIS submission (null = legacy / none chosen and none carried). */
+  type: GovRegistrationDocType | null;
+  /** E(gstCertificate) — the type/number/name/document are editable this submission. */
+  editable: boolean;
+  /** The incoming registration document (created INSIDE the create transaction). */
+  incomingDoc: KycDocumentDto | null;
+  /** Normalized non-GST registration number (metadata), when provided. */
+  number: string | null;
+  /** Others document name (trimmed), when provided. */
+  name: string | null;
+  /** The live partner's stored GSTIN (re-KYC) — rule 10 stages an explicit clear when non-blank. */
+  storedGstNumber: string | null;
+  /**
+   * Locked re-KYC (!editable): the accepted prior registration document, copied INSIDE the create transaction (after
+   * the number's lock + re-check, audit #6) instead of by the post-tx carry loop. Null otherwise.
+   */
+  carriedDoc: GovRegCarriedDoc | null;
+}
+
+/** A prior registration document row carried forward (with its metadata, §6.3). */
+interface GovRegCarriedDoc {
+  documentType: KycDocumentType;
+  metadata: Prisma.JsonValue | null;
+  fileUrl: string;
+  fileKey: string;
+  fileName: string | null;
+  mimeType: string | null;
+  fileSizeBytes: number | null;
+}
+
+/** A partner's Government Registration Document review state (KycService.govRegReviewState). */
+interface GovRegReviewState {
+  on: boolean;
+  /** The lock parent: the outlet's parentId, or null on a group departure (flag ON). */
+  effectiveParentId: string | null;
+  ownGstin: string | null;
+  groupGstin: GroupGstin | null;
+  lock: { entityType: EntityType; gstRegistrationType: GstRegistrationType; sourcePartnerId: string } | null;
+  /** Flag ON: the exact allowed GST Registration Types now; null when flag OFF. */
+  allowed: GstRegistrationType[] | null;
+}
+
+/** Proposal keys (§6.1): `gstNumber: null` present = CLEAR at approval; a staged `gstRegistrationType`. */
+function proposedGovRegKeys(proposed: Prisma.JsonValue | null | undefined): {
+  clearsGst: boolean;
+  gstRegistrationType: GstRegistrationType | null;
+} {
+  if (!proposed || typeof proposed !== 'object' || Array.isArray(proposed)) {
+    return { clearsGst: false, gstRegistrationType: null };
+  }
+  const p = proposed as Record<string, unknown>;
+  const t = p.gstRegistrationType;
+  return {
+    clearsGst: 'gstNumber' in p && p.gstNumber === null,
+    gstRegistrationType:
+      typeof t === 'string' && (Object.values(GstRegistrationType) as string[]).includes(t)
+        ? (t as GstRegistrationType)
+        : null,
+  };
+}
+
+/** Effective GSTIN for a submission: a present proposed key wins (null = cleared), else the live partner's. */
+function effectiveGstinOf(
+  proposed: Prisma.JsonValue | null | undefined,
+  liveGstNumber: string | null | undefined,
+): string | null {
+  if (proposed && typeof proposed === 'object' && !Array.isArray(proposed)) {
+    const p = proposed as Record<string, unknown>;
+    if ('gstNumber' in p) {
+      if (p.gstNumber === null) return null;
+      const g = normalizeIdentityValue('gst', typeof p.gstNumber === 'string' ? p.gstNumber : null);
+      if (g) return g;
+    }
+  }
+  return normalizeIdentityValue('gst', liveGstNumber ?? null);
+}
+
+/**
+ * The Outlet.reKycFlags a rejected / re-KYC'd field sets (KYC_FIELD_TO_REKYCFLAGS). §6.2 (decision 7): with the
+ * RECORD tenant's Government Registration Document flag ON, GST_DOCUMENT → gstCertificate + gstNumber + panNumber
+ * (the document type may change, which needs the GST details reopened); OFF → gstCertificate only (unchanged). The
+ * caller reads the flag once per request (only when GST_DOCUMENT is involved) and passes it.
+ */
+function reKycFlagsForField(fieldKey: KycFieldKey, govRegOn: boolean): string[] {
+  if (fieldKey === 'GST_DOCUMENT' && govRegOn) return GOV_REG_GST_DOCUMENT_REKYC_FLAGS;
+  return KYC_FIELD_TO_REKYCFLAGS[fieldKey] ?? [];
+}
+
+/** Round 3 #4: a lock conflict (40P01 deadlock / serialization) on the registration-number lock → a clear 409. */
+async function withGovRegLockRetry<T>(p: Promise<T>): Promise<T> {
+  try {
+    return await p;
+  } catch (e) {
+    if (isLockConflictError(e)) throw new ConflictException(GOV_REG_LOCK_RETRY_MESSAGE);
+    throw e;
+  }
+}
+
+/** Masks the D1 `approvedGstin` on status-history metadata (§8.4); the input array is returned when nothing changes. */
+function maskApprovedGstinInHistory<T extends { metadata?: Prisma.JsonValue | null }>(rows: T[]): T[] {
+  if (!Array.isArray(rows)) return rows;
+  let changed = false;
+  const out = rows.map((h) => {
+    const m = h?.metadata;
+    if (!m || typeof m !== 'object' || Array.isArray(m)) return h;
+    const v = (m as Record<string, unknown>)[APPROVED_GSTIN_META_KEY];
+    if (typeof v !== 'string') return h;
+    changed = true;
+    return { ...h, metadata: { ...(m as Record<string, unknown>), [APPROVED_GSTIN_META_KEY]: maskGovRegNumber(v) } };
+  });
+  return changed ? out : rows;
+}
+
+/** Masks `documents[].metadata.govRegistrationNumber` for masked readers (§8.4). Other metadata untouched. */
+function maskGovRegDocMetadata<T extends { metadata?: Prisma.JsonValue | null }>(doc: T, masked: boolean): T {
+  const m = doc.metadata;
+  if (!masked || !m || typeof m !== 'object' || Array.isArray(m)) return doc;
+  const meta = m as Record<string, unknown>;
+  if (typeof meta[GOV_REG_META_NUMBER] !== 'string') return doc;
+  return { ...doc, metadata: { ...meta, [GOV_REG_META_NUMBER]: maskGovRegNumber(meta[GOV_REG_META_NUMBER] as string) } };
+}
 
 // ─── KYC event routing → bell-feed subject + (optional) config-driven paid channel ──
 // `eventKey` present → the event has a per-tenant SMS/WhatsApp contract (notify() routes it
@@ -943,7 +1142,9 @@ export class KycService {
       businessName: pick('businessName'),
       ownerName: pick('ownerName'),
       phone: pick('phone'),
-      gstNumber: pick('gstNumber'),
+      // §6.1: a PRESENT `gstNumber: null` is an explicit CLEAR (flag-ON re-KYC to a non-GST registration document)
+      // → shown as cleared ("<old> → —"). Legacy proposals never carry null → pick() exactly as before.
+      gstNumber: 'gstNumber' in prop && prop.gstNumber === null ? null : pick('gstNumber'),
       panNumber: pick('panNumber'),
       bankName: pick('bankName'),
       bankAccountNumber: pick('bankAccountNumber'),
@@ -1888,6 +2089,214 @@ export class KycService {
   }
 
   // ─── POST /v1/kyc ────────────────────────────────────────────────────────────
+  /**
+   * Government Registration Document — the create()-time rules (flag-ON tenants only; KYC-GOV-REGISTRATION-DESIGN.md
+   * §5.2 STANDARD / §5.4 SO Declaration). Every check runs BEFORE any write. Returns the plan + the (possibly
+   * PAN-derived) text. `canProvide` = the existing E(f) (editable this submission).
+   */
+  private async planGovRegistration(args: {
+    user: JwtPayload;
+    dto: CreateKycDto;
+    isSoDeclaration: boolean;
+    partnerId: string | null;
+    canProvide: (field: string) => boolean;
+    text: Record<string, unknown>;
+  }): Promise<{ plan: GovRegPlan; text: Record<string, unknown> }> {
+    const { user, dto, isSoDeclaration, partnerId, canProvide: E } = args;
+    let text = args.text;
+    const standard = !isSoDeclaration;
+    const editable = E('gstCertificate');
+
+    // Re-KYC: the PRIOR registration state — the live GSTIN + the registration document of the last ACCEPTED
+    // submission (audit #5) — decides the carried type (rule 1), the GST ↔ non-GST switch (rule 8) and the rule-10
+    // GSTIN clear. "Accepted" = APPROVED / RE_KYC_REQUIRED (an approved KYC Gifsy re-opened), or a bounced
+    // continuation (RE_UPLOAD_REQUIRED / RESUBMISSION_REQUIRED) whose GST_DOCUMENT the reviewer APPROVED — so a
+    // rejected / abandoned FSSAI attempt can never clear a live GSTIN, while a reviewer-approved switch survives a
+    // bounce on an unrelated field. Never accepted (first KYC still in review) → the latest submission.
+    let priorType: GovRegistrationDocType | null = null;
+    let priorNumber: string | null = null;
+    let priorName: string | null = null;
+    let storedGstNumber: string | null = null;
+    let carriedDoc: GovRegCarriedDoc | null = null;
+    if (partnerId) {
+      const docSelect = {
+        documents: {
+          where: { documentType: { in: GOV_REG_PRISMA_TYPES } },
+          orderBy: [{ createdAt: 'desc' as const }, { id: 'desc' as const }],
+          select: {
+            documentType: true,
+            metadata: true,
+            createdAt: true,
+            fileUrl: true,
+            fileKey: true,
+            fileName: true,
+            mimeType: true,
+            fileSizeBytes: true,
+          },
+        },
+      };
+      const [livePartner, accepted] = await Promise.all([
+        this.prisma.channelPartner.findUnique({ where: { id: partnerId }, select: { gstNumber: true } }),
+        this.prisma.kycSubmission.findFirst({
+          where: { partnerId, ...govRegAcceptedSubmissionWhere() },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          select: docSelect,
+        }),
+      ]);
+      const prior =
+        accepted ??
+        (await this.prisma.kycSubmission.findFirst({
+          where: { partnerId },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          select: docSelect,
+        }));
+      storedGstNumber = normalizeIdentityValue('gst', livePartner?.gstNumber ?? null);
+      const priorDocs = prior?.documents ?? [];
+      const summary = govRegistrationFromDocs(priorDocs, storedGstNumber);
+      priorType = summary.type;
+      priorNumber = summary.isGst ? null : summary.number;
+      priorName = summary.name;
+      carriedDoc = priorDocs.find((d) => d.documentType === summary.type) ?? null;
+    }
+
+    let type: GovRegistrationDocType | null;
+    let carried: GovRegCarriedDoc | null = null;
+    let incomingDoc: KycDocumentDto | null = null;
+    let number: string | null = null;
+    let name: string | null = null;
+
+    if (!editable) {
+      // Rule 1: the registration document is LOCKED this re-KYC — any incoming choice / registration document is
+      // ignored (the post-tx loop drops non-allowed document types and carries the prior one forward WITH its
+      // metadata, §6.3). The effective type is the carried one; legacy (none) → nothing demanded.
+      if (dto.govRegistration != null) {
+        this.logger.warn(
+          `re-KYC lock: ignored Government Registration Document choice on partner ${partnerId} (document not flagged)`,
+        );
+      }
+      type = priorType;
+      number = priorNumber;
+      name = priorName;
+      carried = carriedDoc;
+    } else {
+      const gr = dto.govRegistration ?? null;
+      const regDocs = (dto.documents ?? []).filter((d) => isGovRegType(d?.type));
+      if (!gr) {
+        // STANDARD: the choice is compulsory. SO Declaration: optional — absent means the default (GST Certificate),
+        // so a GOVREG_* upload without a choice is refused rather than guessed.
+        if (standard || regDocs.some((d) => isNonGstGovRegType(d.type))) {
+          throw new BadRequestException(GOV_REG_CHOOSE_TYPE_MESSAGE);
+        }
+        type = 'GST_CERTIFICATE';
+      } else {
+        if (!isGovRegType(gr.type)) throw new BadRequestException(GOV_REG_CHOOSE_TYPE_MESSAGE);
+        type = gr.type;
+      }
+      // Rule 2 — exactly one registration document, of the selected type (missing → checked after the group
+      // carry-forward in create(), because an inherited group GST certificate needs no upload).
+      if (regDocs.length > 1) throw new BadRequestException(GOV_REG_ONLY_ONE_MESSAGE);
+      if (regDocs.length === 1 && regDocs[0].type !== type) {
+        throw new BadRequestException(govRegMismatchMessage(type));
+      }
+      incomingDoc = regDocs[0] ?? null;
+      // Tenant-safety (same guard as the post-tx document loop), checked BEFORE any write because this row is
+      // created inside the create transaction.
+      if (incomingDoc?.fileKey && !incomingDoc.fileKey.startsWith(`kyc/${user.clientId}/`)) {
+        throw new BadRequestException('Invalid document reference');
+      }
+      if (type !== 'GST_CERTIFICATE') {
+        // Rules 4 / 5 (and §5.4: optional in the SO variant, but whatever is provided must be valid).
+        number = normalizeGovRegNumber(gr?.number);
+        const numberErr = govRegNumberError(type, number, standard && GOV_REG_NUMBER_REQUIRED.has(type));
+        if (numberErr) throw new BadRequestException(numberErr);
+        if (type === 'GOVREG_OTHER') {
+          const rawName = typeof gr?.name === 'string' ? gr.name : null;
+          const nameErr = govRegNameError(rawName, standard);
+          if (nameErr) throw new BadRequestException(nameErr);
+          name = rawName && rawName.trim() ? rawName.trim() : null;
+        }
+        // The number / name live in the document's metadata — without the document they cannot be saved. Refuse
+        // loudly rather than silently dropping what the rep typed (SO variant; STANDARD already demands the upload).
+        if (!incomingDoc && (number || name)) throw new BadRequestException(govRegUploadMessage(type));
+      }
+    }
+
+    // Rule 8 — GST ↔ non-GST switch on a re-KYC needs the GST details (gstNumber) reopened.
+    if (partnerId && editable && priorType && type) {
+      const priorIsGst = priorType === 'GST_CERTIFICATE';
+      const nowIsGst = type === 'GST_CERTIFICATE';
+      if (priorIsGst !== nowIsGst && !E('gstNumber')) throw new BadRequestException(GOV_REG_SWITCH_MESSAGE);
+    }
+
+    // Rules 3 / 4 — the GSTIN belongs to a GST Certificate only.
+    const gstin = normalizeIdentityValue('gst', text.gstNumber as string | null | undefined);
+    if (type === 'GST_CERTIFICATE') {
+      if (standard && E('gstNumber') && !gstin) {
+        throw new BadRequestException('A GSTIN is required to submit KYC for this outlet.');
+      }
+      if (gstin) {
+        const derived = gstin.slice(2, 12);
+        const pan = normalizeIdentityValue('pan', text.panNumber as string | null | undefined);
+        if (pan && pan !== derived && (E('panNumber') || E('gstNumber'))) {
+          throw new BadRequestException(govRegPanMismatchMessage(derived));
+        }
+        // A blank PAN is filled from the GSTIN — only when the PAN is editable (a locked PAN is never rewritten).
+        if (!pan && E('panNumber')) text = { ...text, panNumber: derived };
+      }
+    } else if (type && E('gstNumber') && gstin) {
+      throw new BadRequestException(GOV_REG_GST_ONLY_MESSAGE);
+    }
+
+    // Rule 6 — PAN compulsory (STANDARD) / optional-but-valid (SO). A locked PAN is never demanded (decision 8).
+    if (E('panNumber')) {
+      const pan = normalizeIdentityValue('pan', text.panNumber as string | null | undefined);
+      if (!pan) {
+        if (standard) throw new BadRequestException(GOV_REG_PAN_REQUIRED_MESSAGE);
+      } else if (!PAN_REGEX.test(pan)) {
+        throw new BadRequestException(GOV_REG_PAN_FORMAT_MESSAGE);
+      }
+    }
+
+    return { plan: { type, editable, incomingDoc, number, name, storedGstNumber, carriedDoc: carried }, text };
+  }
+
+  /**
+   * §5.2 rule 10 (re-KYC, non-GST registration document): the keys staged on `proposedPartner`. `gstNumber: null`
+   * (explicit CLEAR, §6.1) when the live partner holds a GSTIN; `gstRegistrationType: 'UNREGISTERED'` unless the
+   * outlet stays grouped under a group GSTIN (then the group classification lock governs and invoicing uses the
+   * group GSTIN, §9).
+   */
+  private async govRegReKycStaging(
+    tx: Prisma.TransactionClient,
+    clientId: string,
+    partnerId: string | null,
+    effectiveParentId: string | null,
+    plan: GovRegPlan | null,
+  ): Promise<Record<string, unknown>> {
+    const out: Record<string, unknown> = {};
+    const clearing = !!plan?.storedGstNumber;
+    if (clearing) out.gstNumber = null;
+    // Self-reference (audit): a child CLEARING its own GSTIN can never be its group's GSTIN source.
+    const groupGstin = effectiveParentId
+      ? await this.groupGstinFor(tx, clientId, effectiveParentId, clearing ? partnerId : null)
+      : null;
+    if (!groupGstin) out.gstRegistrationType = 'UNREGISTERED';
+    return out;
+  }
+
+  /** fileUrl / fileKey for an incoming document — the SAME rules as the post-tx document loop in create(). */
+  private resolveIncomingDocFile(doc: KycDocumentDto, submissionId: string): { fileUrl: string; fileKey: string } {
+    if (doc.fileKey) {
+      // Tenant prefix already validated in planGovRegistration (before any write).
+      return { fileKey: doc.fileKey, fileUrl: this.storage.publicUrl(doc.fileKey) };
+    }
+    if (doc.dataUrl) return { fileUrl: doc.dataUrl, fileKey: `kyc/${submissionId}/${doc.type}/${Date.now()}` };
+    return {
+      fileUrl: `pending://kyc/${submissionId}/${doc.type}`,
+      fileKey: `kyc/${submissionId}/${doc.type}/${Date.now()}`,
+    };
+  }
+
   async create(user: JwtPayload, dto: CreateKycDto) {
     // ── BAJAJ ENROLL GATE (owner 2026-10-27): only an ISR or SO may enroll a new outlet ──
     // For the Bajaj tenant a sales MANAGER (ASM and above) is an APPROVER only, never an
@@ -1948,6 +2357,17 @@ export class KycService {
     });
     const outletMasterGeoEnabled =
       (geoClient?.features as Record<string, unknown> | null)?.outletMasterGeo === true;
+    // ── GOVERNMENT REGISTRATION DOCUMENT (features.kycGovRegistrationDoc; KYC-GOV-REGISTRATION-DESIGN.md §5) ──
+    // Read from the SAME uncached features row (no extra query, no fail-open cache). OFF (every tenant incl. Deoleo):
+    // the flow is byte-identical, and a body carrying the registration choice or any GOVREG_* document is refused
+    // (§5.1) — a crafted request can never write a registration document to a flag-OFF tenant.
+    const govRegOn = isGovRegistrationEnabled(geoClient?.features);
+    if (
+      !govRegOn &&
+      (dto.govRegistration != null || (dto.documents ?? []).some((d) => isNonGstGovRegType(d?.type)))
+    ) {
+      throw new BadRequestException(GOV_REG_NOT_ENABLED_MESSAGE);
+    }
     // ── LOCATION GATE ("no location, no use" — features.requireLocation, sales reps only; LOCATION-GATE.md) ──
     // DEFAULT ON for every tenant (owner 2026-11-21); explicit `false` (console emergency off) → nothing here runs.
     // ON → a rep's KYC without a valid board-photo
@@ -2266,7 +2686,24 @@ export class KycService {
     // SO Declaration (Bajaj) makes GST optional by design — skip the compulsory-GSTIN throw for
     // this variant ONLY (the `!isSoDeclaration` short-circuit also avoids the uncached DB read).
     // STANDARD enforcement is unchanged for every tenant.
+    // Government Registration Document tenants (flag ON) REPLACE this check with §5.2 rule 3 (a GSTIN is required iff
+    // the GST Certificate is the chosen document) — `kycGstinRequired` is ignored for them (decision 9). The plan also
+    // derives a blank PAN from the GSTIN, so it runs BEFORE partnerDetails is built from `text`.
+    let govRegPlan: GovRegPlan | null = null;
+    if (govRegOn) {
+      const planned = await this.planGovRegistration({
+        user,
+        dto,
+        isSoDeclaration,
+        partnerId: outlet.partnerId ?? null,
+        canProvide,
+        text,
+      });
+      govRegPlan = planned.plan;
+      text = planned.text;
+    }
     if (
+      !govRegOn &&
       !isSoDeclaration &&
       canProvide('gstNumber') &&
       !normalizeIdentityValue('gst', text.gstNumber as string | null | undefined) &&
@@ -2473,8 +2910,25 @@ export class KycService {
     // Written onto the new child ChannelPartner at create so a grouped child inherits+locks the group's
     // classification immediately (the reviewer only picks for the FIRST/ungrouped member). Null otherwise.
     let groupClassification: { entityType: EntityType; gstRegistrationType: GstRegistrationType } | null = null;
+    // Flag ON (audit round 2 #5): the SAME review state the approval gates use, so a new child is never born into a
+    // guaranteed hold (own GSTIN under an UNREGISTERED lock → left for the reviewer to pick Regular/Composition; no
+    // GSTIN anywhere → Unregistered, never a Regular/Composition lock).
+    let govRegCreateState: GovRegReviewState | null = null;
     if (outlet.parentId && !outlet.partnerId) {
-      const gc = await resolveGroupClassification(this.prisma, user.clientId, outlet.parentId);
+      let gc: { entityType: EntityType; gstRegistrationType: GstRegistrationType } | null;
+      if (govRegOn) {
+        govRegCreateState = await this.govRegReviewState(this.prisma, {
+          clientId: user.clientId,
+          partnerId: null,
+          parentId: outlet.parentId,
+          proposedPartner: null,
+          liveGstNumber: partnerDetails.gstNumber ?? null,
+          govRegOn: true,
+        });
+        gc = govRegCreateState.lock;
+      } else {
+        gc = (await this.groupClassificationLock(this.prisma, user.clientId, outlet.parentId, false)).lock;
+      }
       if (gc) groupClassification = { entityType: gc.entityType, gstRegistrationType: gc.gstRegistrationType };
       const providedTypes = new Set(
         (dto.documents ?? []).filter((d) => d.type).map((d) => d.type as KycDocumentType),
@@ -2587,6 +3041,36 @@ export class KycService {
       }
     }
 
+    // Government Registration Document — §5.2 rule 2 "missing upload" (STANDARD, editable). Decided HERE, after the
+    // group carry-forward above, because a grouped child keeping the group's GSTIN inherits the GST certificate
+    // (groupCarryGstCert) and needs no upload (§7). Still before any write.
+    if (
+      govRegPlan &&
+      govRegPlan.editable &&
+      !isSoDeclaration &&
+      govRegPlan.type &&
+      !govRegPlan.incomingDoc &&
+      !(govRegPlan.type === 'GST_CERTIFICATE' && groupCarryGstCert)
+    ) {
+      throw new BadRequestException(govRegUploadMessage(govRegPlan.type));
+    }
+    // §5.2 rule 10 (new partner): a non-GST registration document defaults the GST Registration Type to UNREGISTERED
+    // (the group lock still wins when one exists). Null for GST / flag OFF → the existing defaults apply unchanged.
+    const govRegNonGst = !!govRegPlan?.type && govRegPlan.type !== 'GST_CERTIFICATE';
+    const govRegDefaultGstRegType: GstRegistrationType | null = govRegNonGst ? 'UNREGISTERED' : null;
+    // Grouped new child, flag ON: the single allowed type; else Unregistered when allowed and this is a non-GST /
+    // SO-default owner; else unset (the reviewer picks). `undefined` = not computed → the existing default expression.
+    let govRegCreateGstRegType: GstRegistrationType | null | undefined;
+    if (govRegCreateState?.on && govRegCreateState.allowed) {
+      const allowed = govRegCreateState.allowed;
+      govRegCreateGstRegType =
+        allowed.length === 1
+          ? allowed[0]
+          : (govRegNonGst || soDefaultGstRegType) && allowed.includes('UNREGISTERED')
+            ? 'UNREGISTERED'
+            : null;
+    }
+
     // 2. The submission is SAVED as DRAFT here and NOT yet routed to an approver.
     //    Routing (→ the approver bucket) is deferred to consent(), AFTER the outlet
     //    owner verifies the consent OTP — the OTP sent to the outlet's own phone is the
@@ -2663,6 +3147,29 @@ export class KycService {
       });
       if (violation) throw new BadRequestException(violation.message);
 
+      // 3a-0b. GOVERNMENT REGISTRATION NUMBER UNIQUENESS (flag ON; §5.3). Advisory lock + check here, and the
+      //   registration KycDocument row is created later in THIS transaction (3c-b) — so two concurrent creates of
+      //   the same (tenant, type, number) serialize and the second sees the first's row. Same group (and this
+      //   outlet's own partner) may share; a departure is validated standalone (effectiveParentId = null).
+      // Also for a CARRIED (locked) registration number (audit #6): re-validated under the same lock — standalone on a
+      // group departure (effectiveParentId = null) — and its row is copied inside this transaction (3c-b).
+      if (
+        (govRegPlan?.incomingDoc || govRegPlan?.carriedDoc) &&
+        govRegPlan.number &&
+        govRegPlan.type &&
+        govRegPlan.type !== 'GST_CERTIFICATE'
+      ) {
+        await withGovRegLockRetry(assertGovRegistrationUnique(tx, {
+          clientId: user.clientId,
+          type: govRegPlan.type,
+          number: govRegPlan.number,
+          // Others: name + number together (owner decision; blank name = its own bucket).
+          name: govRegPlan.name,
+          exceptPartnerId: outlet.partnerId ?? null,
+          effectiveGroupId: effectiveParentId,
+        }));
+      }
+
       // 3a. Resolve-or-create the ChannelPartner that OWNS this outlet.
       let partnerId: string;
       // PROPOSED (new) identity/payout + OUTLET ADDRESS patch for a re-KYC draft, staged on this
@@ -2713,6 +3220,11 @@ export class KycService {
           city: text.city as string,
           state: text.state as string,
           pincode: text.pincode as string,
+          // Government Registration Document (flag ON, §5.2 rule 10 + §6.1): a NON-GST document stages an explicit
+          // GSTIN CLEAR (`gstNumber: null` — legacy proposals never carry null) when the live partner has one, and
+          // GST Registration Type UNREGISTERED unless the outlet is grouped under a group GSTIN (the group lock
+          // governs; invoiced on the group GSTIN). Applied ONLY at approval. Absent for GST / flag OFF.
+          ...(govRegNonGst ? await this.govRegReKycStaging(tx, user.clientId, outlet.partnerId ?? null, effectiveParentId, govRegPlan) : {}),
         } as unknown as Prisma.InputJsonValue;
       } else {
         // Partner-less (brand-new) outlet → resolve the owner login, then create the partner.
@@ -2828,7 +3340,11 @@ export class KycService {
           // SO Declaration no-PAN/no-GST owners default to INDIVIDUAL/UNREGISTERED — the group lock
           // still takes precedence when one exists; both default to null for STANDARD (unchanged).
           entityType: groupClassification?.entityType ?? soDefaultEntityType,
-          gstRegistrationType: groupClassification?.gstRegistrationType ?? soDefaultGstRegType,
+          // Government Registration Document (flag ON): a non-GST document → UNREGISTERED unless the group locks it.
+          gstRegistrationType:
+            govRegCreateGstRegType !== undefined
+              ? govRegCreateGstRegType
+              : (groupClassification?.gstRegistrationType ?? govRegDefaultGstRegType ?? soDefaultGstRegType),
           // Set the DERIVED group key inline at CREATE so a grouped-before-KYC sibling enters
           // already-grouped — excluded from the (clientId,gst/pan) partial-unique index
           // (WHERE groupId IS NULL) with NO NULL window (the outlets trigger would otherwise
@@ -2880,6 +3396,51 @@ export class KycService {
         geoFenceAccuracyM,
         geoLockMs,
       });
+
+      // 3c-b. GOVERNMENT REGISTRATION DOCUMENT row (flag ON, §5.3) — created INSIDE this transaction (the only
+      //   document that moves into the tx) so the uniqueness lock/check above and this row commit atomically.
+      //   Metadata = the normalized number / Others name (absent keys omitted; GST Certificate → none). The post-tx
+      //   document loop skips this exact object.
+      if (govRegPlan?.incomingDoc) {
+        const regDoc = govRegPlan.incomingDoc;
+        const file = this.resolveIncomingDocFile(regDoc, created.id);
+        const meta: Record<string, string> = {};
+        if (govRegPlan.type && govRegPlan.type !== 'GST_CERTIFICATE') {
+          if (govRegPlan.number) meta[GOV_REG_META_NUMBER] = govRegPlan.number;
+          if (govRegPlan.type === 'GOVREG_OTHER' && govRegPlan.name) meta[GOV_REG_META_NAME] = govRegPlan.name;
+        }
+        await tx.kycDocument.create({
+          data: {
+            kycSubmissionId: created.id,
+            documentType: regDoc.type as KycDocumentType,
+            fileUrl: file.fileUrl,
+            fileKey: file.fileKey,
+            fileName: regDoc.fileName ?? null,
+            mimeType: regDoc.mimeType ?? null,
+            fileSizeBytes: regDoc.fileSizeBytes ?? null,
+            status: 'PENDING',
+            ...(Object.keys(meta).length ? { metadata: meta as Prisma.InputJsonValue } : {}),
+          },
+        });
+      }
+      // Locked re-KYC: the accepted prior registration document, WITH its metadata (§6.3), inside this transaction
+      // (audit #6) — the post-tx carry loop skips registration types for flag-ON tenants.
+      if (govRegPlan?.carriedDoc) {
+        const c = govRegPlan.carriedDoc;
+        await tx.kycDocument.create({
+          data: {
+            kycSubmissionId: created.id,
+            documentType: c.documentType,
+            fileUrl: c.fileUrl,
+            fileKey: c.fileKey,
+            fileName: c.fileName,
+            mimeType: c.mimeType,
+            fileSizeBytes: c.fileSizeBytes,
+            status: 'PENDING',
+            metadata: (c.metadata ?? undefined) as Prisma.InputJsonValue | undefined,
+          },
+        });
+      }
 
       // 3d. C6 — pre-seed APPROVED GROUP_INHERITED verification items for the group-shareable fields
       //     already vetted on the group's APPROVED source. Runs AFTER the submission row exists (FK)
@@ -2949,6 +3510,9 @@ export class KycService {
       for (const d of prior?.documents ?? []) {
         if (d.documentType === 'SIGNATURE') continue; // signature is always re-collected below
         if (allowedDocs.has(d.documentType)) continue; // flagged → the rep provides a new one
+        // Flag ON: registration documents are carried inside the create transaction from the ACCEPTED prior
+        // (planGovRegistration / audit #5–#6), never from this latest-any-status submission.
+        if (govRegOn && isGovRegType(d.documentType)) continue;
         if (carried.has(d.documentType)) continue; // one (latest) per type
         carried.add(d.documentType);
         docPromises.push(
@@ -2962,6 +3526,9 @@ export class KycService {
               mimeType: d.mimeType,
               fileSizeBytes: d.fileSizeBytes,
               status: 'PENDING',
+              // Decision 17 (owner-approved platform-wide, §6.3): carry the document's metadata for ALL types — a
+              // registration number (GOVREG_*) and a Bajaj imported OTHER's `label` survive the re-KYC. Null → omitted.
+              metadata: (d.metadata ?? undefined) as Prisma.InputJsonValue | undefined,
             },
           }),
         );
@@ -2971,6 +3538,8 @@ export class KycService {
     if (dto.documents?.length) {
       for (const doc of dto.documents) {
         if (!doc.type) continue;
+        // Government Registration Document (flag ON): already created inside the create transaction (3c-b).
+        if (govRegPlan?.incomingDoc && doc === govRegPlan.incomingDoc) continue;
 
         // Non-flagged types are carried forward from the prior submission above — ignore any
         // incoming (untrusted) doc of that type on a re-KYC resubmit.
@@ -3053,6 +3622,8 @@ export class KycService {
             mimeType: groupCarryGstCert.mimeType,
             fileSizeBytes: groupCarryGstCert.fileSizeBytes,
             status: 'PENDING',
+            // Decision 17: metadata travels with the carried document (null → omitted).
+            metadata: (groupCarryGstCert.metadata ?? undefined) as Prisma.InputJsonValue | undefined,
           },
         }),
       );
@@ -3069,6 +3640,7 @@ export class KycService {
             mimeType: groupCarryCheque.mimeType,
             fileSizeBytes: groupCarryCheque.fileSizeBytes,
             status: 'PENDING',
+            metadata: (groupCarryCheque.metadata ?? undefined) as Prisma.InputJsonValue | undefined,
           },
         }),
       );
@@ -3488,7 +4060,9 @@ export class KycService {
     for (const d of submission.documents) {
       const viewUrl = remaining > 0 ? await this.resolveDocumentViewUrl(d, remaining) : null;
       if (viewUrl) remaining -= viewUrl.length;
-      documents.push({ ...d, viewUrl });
+      // §8.4 (decision 18): a registration number in the document metadata is masked exactly like the GSTIN for
+      // masked readers. Documents without that key (every Deoleo document) pass through unchanged.
+      documents.push({ ...maskGovRegDocMetadata(d, masked), viewUrl });
     }
 
     // Surface the outlet's re-KYC request (20 booleans + remarks, or null) at the
@@ -3599,8 +4173,61 @@ export class KycService {
     // FE must prefill + lock the gst-details form to (one registration/entity type per organization).
     // Null classificationLock ⇒ no parent, or the group has no approved classification yet ⇒ FE lets
     // the Gifsy admin pick freely. Reuses `parentIdForVerify` (the primary outlet's group parentId).
-    const classificationLock = parentIdForVerify && submission.partner
-      ? await resolveGroupClassification(this.prisma, submission.partner.clientId, parentIdForVerify)
+    // Government Registration Document flag of the RECORD's tenant — read STRICTLY (audit round 2 #6): a failed read is
+    // a 503, never a silent "OFF" that would drop the key / signals.
+    const govRegOn = await this.strictGovRegFlag(user, submission.partner?.clientId ?? null);
+    // The record tenant's display name (flag ON only) — the un-assumed Gifsy notice says "Assume <client> first".
+    // UI: an all-fields-approved submission held at PENDING_GIFSY because another outlet holds its registration
+    // number → the SAME message verifyField returns (`registrationMessage`), recomputed on load WITHOUT locks.
+    let registrationHoldMessage: string | null = null;
+    if (
+      govRegOn &&
+      submission.status === 'PENDING_GIFSY' &&
+      evaluateSubmission(submission.verificationItems, submission).next === 'APPROVED'
+    ) {
+      const db = this.prisma as unknown as Prisma.TransactionClient;
+      const args = await this.govRegUniquenessArgsAtApproval(db, submission);
+      registrationHoldMessage = args ? await govRegistrationHolderMessage(db, args) : null;
+    }
+    let clientName: string | null = null;
+    if (govRegOn && submission.partner?.clientId) {
+      const c = await this.prisma.client.findUnique({
+        where: { id: submission.partner.clientId },
+        select: { internalName: true, branding: true },
+      });
+      const display = ((c?.branding ?? {}) as Record<string, unknown>).displayName;
+      clientName = (typeof display === 'string' && display.trim()) || c?.internalName || submission.partner.clientId;
+    }
+    // Flag ON: departure-aware lock + the exact allowed GST Registration Types (UI audit A) for EVERY outlet (grouped
+    // or not); flag OFF: the lock exactly as before (grouped outlets only).
+    const classification =
+      submission.partner && (parentIdForVerify || govRegOn)
+        ? await this.classificationForReview(this.prisma, {
+            clientId: submission.partner.clientId,
+            partnerId: submission.partnerId,
+            parentId: parentIdForVerify,
+            proposedPartner: submission.proposedPartner,
+            liveGstNumber: submission.partner.gstNumber ?? null,
+            govRegOn,
+          })
+        : null;
+    const classificationLock = classification?.lock ?? null;
+    // Owner D2 (parent type): the group GSTIN is the PARENT's and nobody (parent incl.) has set Regular/Composition
+    // → LOUD: children cannot be invoiced with GST until Gifsy sets it on the parent.
+    const gg = classification?.state.on ? classification.state.groupGstin : null;
+    // UI audit B: only a child WITHOUT its own valid GSTIN — an own-GSTIN child sets the group type itself.
+    const parentTypeMissing =
+      !!gg &&
+      !gg.registrationType &&
+      gg.sourcePartnerId === classification?.state.effectiveParentId &&
+      !validGstinOrNull(classification?.state.ownGstin ?? null);
+    const parentCode = parentTypeMissing
+      ? ((
+          await this.prisma.channelPartner.findFirst({
+            where: { id: gg!.sourcePartnerId },
+            select: { partnerCode: true, businessName: true },
+          })
+        )?.partnerCode ?? gg!.sourcePartnerId)
       : null;
 
     // ── Wave-4: group-leave-via-re-KYC preview flag ──────────────────────────
@@ -3673,6 +4300,12 @@ export class KycService {
     // D2: whether the record's tenant shows the fast-track marker (partner.clientId; else the caller's scope).
     const fastTrackOn = await this.fastTrackInScope(user, submission.partner?.clientId ?? null);
 
+    // Government Registration Document summary (§4.5 / §6.7) — ONLY when the record's tenant has the flag ON (key
+    // absent otherwise → flag-OFF JSON byte-identical). Number masked for masked readers (§8.4).
+    const govRegistration = govRegOn
+      ? await this.govRegistrationForDetail(submission, detailOutlets[0]?.parentId ?? null, masked)
+      : null;
+
     return {
       submission: {
         ...submission,
@@ -3695,8 +4328,133 @@ export class KycService {
         // skipped the managers at consent, else null. Derived from the already-loaded status history (no query).
         // D2: the key exists ONLY for a flag-on tenant (decided by the RECORD's tenant) — flag-off JSON unchanged.
         ...(fastTrackOn ? { fastTrack: fastTrackFromHistory(submission.statusHistory) } : {}),
+        ...(govRegOn ? { govRegistration } : {}),
+        // UI audit A (flag ON only): the exact GST Registration Types gstDetails / approval accept now + whether a
+        // group GSTIN exists. Present for grouped AND ungrouped outlets (classificationLock is null when unlocked).
+        ...(govRegOn && classification?.signals ? { govRegClassification: classification.signals } : {}),
+        ...(govRegOn && clientName ? { clientName } : {}),
+        ...(registrationHoldMessage ? { registrationHoldMessage } : {}),
+        ...(parentTypeMissing
+          ? {
+              parentRegistrationTypeMissing: true,
+              parentRegistrationTypeMessage: GOV_REG_PARENT_TYPE_MISSING_MESSAGE(parentCode ?? ''),
+            }
+          : {}),
+        // D1 record (`statusHistory[].metadata.approvedGstin`) is masked like the GSTIN for masked readers (§8.4).
+        // Rows without it (every flag-OFF row) pass through unchanged — the same array when nothing needs masking.
+        ...(masked && Array.isArray(submission.statusHistory)
+          ? { statusHistory: maskApprovedGstinInHistory(submission.statusHistory) }
+          : {}),
       },
     };
+  }
+
+  /**
+   * §6.7 getOne summary. Docs = this submission's documents; GST number = the EFFECTIVE GSTIN (staged proposal
+   * first, `gstNumber: null` = cleared). `inherited` = a GST certificate whose fileKey equals the group source's
+   * approved certificate (carried at create). `invoiceGstinSource` = OWN (own GSTIN) / GROUP (no own GSTIN, grouped
+   * under a group GSTIN — §6.5 grouped case) / NONE.
+   */
+  private async govRegistrationForDetail(
+    submission: {
+      partnerId: string | null;
+      proposedPartner: Prisma.JsonValue | null;
+      documents: { documentType: string; metadata: Prisma.JsonValue | null; createdAt: Date; fileKey: string }[];
+      partner: {
+        clientId: string;
+        gstNumber: string | null;
+        gstRegistrationType?: string | null;
+        panNumber?: string | null;
+      } | null;
+    },
+    parentId: string | null,
+    masked: boolean,
+  ): Promise<GovRegistrationSummary> {
+    const gstin = effectiveGstinOf(submission.proposedPartner, submission.partner?.gstNumber ?? null);
+    const base = govRegistrationFromDocs(submission.documents, gstin);
+    const clientId = submission.partner?.clientId ?? null;
+    let inherited = false;
+    // Audit #7: GROUP only when the invoice resolver would really invoice on the group GSTIN (Lane D's
+    // resolveInvoiceGstIdentity, fed this partner's EFFECTIVE values and the self-excluding group GSTIN).
+    const invoiceGstinSource = clientId
+      ? await this.invoiceGstinSourceFor(this.prisma, {
+          clientId,
+          partnerId: submission.partnerId,
+          parentId,
+          proposedPartner: submission.proposedPartner,
+          liveGstNumber: submission.partner?.gstNumber ?? null,
+          liveType: submission.partner?.gstRegistrationType ?? null,
+          livePan: submission.partner?.panNumber ?? null,
+        })
+      : gstin
+        ? 'OWN'
+        : 'NONE';
+    if (clientId && parentId) {
+      if (base.type === 'GST_CERTIFICATE') {
+        const identity = await resolveGroupIdentity(this.prisma, clientId, parentId);
+        const src = identity?.sourcePartnerId
+          ? await resolveGroupCarryForwardDocs(this.prisma, clientId, identity.sourcePartnerId)
+          : null;
+        const srcKey = src?.gstCertificate?.fileKey ?? null;
+        inherited =
+          !!srcKey && submission.documents.some((d) => d.documentType === 'GST_CERTIFICATE' && d.fileKey === srcKey);
+      }
+    }
+    const summary = govRegistrationFromDocs(submission.documents, gstin, { inherited, invoiceGstinSource });
+    return masked ? { ...summary, number: maskGovRegNumber(summary.number) } : summary;
+  }
+
+  /**
+   * Audit #7 — the invoice-GSTIN source a reviewer is shown, decided by Lane D's resolveInvoiceGstIdentity (imported,
+   * not duplicated) over the partner's EFFECTIVE post-approval values: own GSTIN (staged first, null = cleared), GST
+   * Registration Type (staged first) and PAN (staged first). The group GSTIN is pre-resolved with the self-exclusion
+   * rule (groupGstinFor) and handed to the resolver through its per-run cache, so GROUP is reported only when the
+   * invoice run would really use the group GSTIN (Regular/Composition + PAN = the GSTIN's PAN); else NONE.
+   */
+  private async invoiceGstinSourceFor(
+    db: Parameters<typeof resolveGroupGstin>[0],
+    a: {
+      clientId: string;
+      partnerId: string | null;
+      parentId: string | null;
+      proposedPartner: Prisma.JsonValue | null | undefined;
+      liveGstNumber: string | null;
+      liveType: string | null;
+      livePan: string | null;
+    },
+    groupCache?: Map<string, GroupGstin | null>,
+  ): Promise<GovRegistrationSummary['invoiceGstinSource']> {
+    const gstin = effectiveGstinOf(a.proposedPartner, a.liveGstNumber);
+    if (gstin) return 'OWN';
+    if (!a.parentId) return 'NONE';
+    const staged = proposedGovRegKeys(a.proposedPartner);
+    const prop =
+      a.proposedPartner && typeof a.proposedPartner === 'object' && !Array.isArray(a.proposedPartner)
+        ? (a.proposedPartner as Record<string, unknown>)
+        : {};
+    const pan =
+      typeof prop.panNumber === 'string' && prop.panNumber.trim() ? (prop.panNumber as string) : a.livePan;
+    const key = a.clientId + '|' + a.parentId;
+    const excluded = staged.clearsGst ? a.partnerId : null;
+    // A self-excluding lookup is per partner; a plain one is shareable across rows (groupCache).
+    let g: GroupGstin | null;
+    if (!excluded && groupCache?.has(key)) {
+      g = groupCache.get(key) ?? null;
+    } else {
+      g = await this.groupGstinFor(db, a.clientId, a.parentId, excluded);
+      if (!excluded) groupCache?.set(key, g);
+    }
+    const id = await resolveInvoiceGstIdentity(
+      db,
+      {
+        clientId: a.clientId,
+        featureOn: true,
+        partner: { gstNumber: null, gstRegistrationType: staged.gstRegistrationType ?? a.liveType, panNumber: pan },
+        outletParentId: a.parentId,
+      },
+      new Map([[key, g]]),
+    );
+    return id.gstinSource;
   }
 
   /**
@@ -4288,12 +5046,29 @@ export class KycService {
       // explicit approve action has nothing to lose. When classification is set (or a lock filled it),
       // this proceeds to applyBridgeOutcome exactly as before → APPROVED.
       let classificationRequired = false;
+      // §6.6 hold reason (flag ON only) — surfaced as `classificationMessage` so the hold is never silent.
+      let govRegHold: string | null = null;
+      // Round 3 #3: a registration-number clash at the final approval HOLDS too (the reviewer's decision persists).
+      let registrationHold: string | null = null;
       if (bridgeResult.next === 'APPROVED') {
-        const classified = await this.ensureGroupClassification(tx, submission);
-        if (!classified) {
+        // Round 3 #6: ONE tenant-flag read for this request, before the gates write anything; passed down.
+        const govRegOn = submission.partner ? await this.govRegFlagFor(submission.partner.clientId) : false;
+        // §6.1: the staged GST Registration Type counts (in memory) before the gate, exactly as applyBridgeOutcome.
+        this.applyStagedGovRegClassification(submission);
+        const classified = await this.ensureGroupClassification(tx, submission, govRegOn);
+        // §6.6 (flag ON): a GSTIN outlet still set to UNREGISTERED holds here like an unset classification (the
+        // reviewer fixes the GST Registration Type) — never a throw that would roll back the field decision above.
+        govRegHold = classified ? await this.govRegApprovalBlock(submission, govRegOn, tx) : null;
+        if (classified && !govRegHold && govRegOn) {
+          // Non-authoritative pre-check (no lock — the authoritative locked re-check runs inside applyBridgeOutcome in
+          // the global lock order): another outlet already holds this registration number → hold, name the holder.
+          const args = await this.govRegUniquenessArgsAtApproval(tx, submission);
+          registrationHold = args ? await govRegistrationHolderMessage(tx, args) : null;
+        }
+        if (!classified || govRegHold) {
           classificationRequired = true; // hold at PENDING_GIFSY; do NOT throw, do NOT transition
-        } else {
-          applied = await this.applyBridgeOutcome(tx, submission, bridgeResult, 'PORTAL', user.sub, now);
+        } else if (!registrationHold) {
+          applied = await this.applyBridgeOutcome(tx, submission, bridgeResult, 'PORTAL', user.sub, now, govRegOn);
         }
       } else if (bridgeResult.next !== 'PENDING_GIFSY') {
         // RE_UPLOAD_REQUIRED (a rejected field) — unchanged.
@@ -4307,6 +5082,8 @@ export class KycService {
         bridgeResult,
         applied,
         classificationRequired,
+        govRegHold,
+        registrationHold,
       };
     });
 
@@ -4324,11 +5101,17 @@ export class KycService {
       // When held for classification the submission STAYS PENDING_GIFSY (not transitioned to APPROVED),
       // so report the real status; `classificationRequired` tells the FE to point the reviewer at the
       // Classification section. The 7-field grid is still complete (approvedCount reflects that).
-      derivedStatus: result.classificationRequired ? 'PENDING_GIFSY' : result.bridgeResult.next,
+      derivedStatus:
+        result.classificationRequired || result.registrationHold ? 'PENDING_GIFSY' : result.bridgeResult.next,
       approvedCount: result.bridgeResult.approvedCount,
       rejectedFields: result.bridgeResult.rejectedFields,
       outcome: result.applied.outcome,
       classificationRequired: result.classificationRequired,
+      // §6.6 (flag-ON tenants only): WHY the approval is held — key absent otherwise (flag-OFF JSON unchanged).
+      ...(result.govRegHold ? { classificationMessage: result.govRegHold } : {}),
+      // Round 3 #3 (flag-ON tenants only): held because another outlet holds the registration number — key absent
+      // otherwise. The reviewer's field decision is kept; the submission stays PENDING_GIFSY.
+      ...(result.registrationHold ? { registrationMessage: result.registrationHold } : {}),
     };
   }
 
@@ -5185,6 +5968,13 @@ export class KycService {
         );
       }
 
+      // Round 3 #6: the flag (it widens GST_DOCUMENT's flags) is read ONCE, only when GST_DOCUMENT is requested,
+      // BEFORE any write — a read failure is a clear 503 with nothing written.
+      const govRegOnReKyc =
+        fieldKeys?.includes('GST_DOCUMENT') && submission.partner?.clientId
+          ? await this.govRegFlagFor(submission.partner.clientId)
+          : false;
+
       // Flip status → RE_KYC_REQUIRED.
       await tx.kycSubmission.update({
         where: { id },
@@ -5195,7 +5985,8 @@ export class KycService {
       if (fieldKeys?.length && primaryOutlet) {
         const flagsUpdate: Record<string, boolean> = {};
         for (const fk of fieldKeys) {
-          for (const flag of KYC_FIELD_TO_REKYCFLAGS[fk] ?? []) {
+          // §6.2: the record tenant's Government Registration Document flag widens GST_DOCUMENT (one read, only then).
+          for (const flag of reKycFlagsForField(fk, govRegOnReKyc)) {
             flagsUpdate[flag] = true;
           }
         }
@@ -5268,6 +6059,108 @@ export class KycService {
    * here to determine TDS applicability and invoice category. Do NOT build invoice
    * computation in this task — leave this comment as the integration point.
    */
+  /**
+   * POST /v1/kyc/parents/:parentId/gst-registration-type (owner decision 2026-11-28, parent type). Gifsy sets the
+   * PARENT's Regular / Composition — the group type source when the group GSTIN is the parent's and no member holds
+   * it with a type (resolveGroupGstin falls back to it). Refused loudly when: the tenant flag is OFF; the parent is
+   * missing / out of scope; the parent has no valid GSTIN; or a member already set a DIFFERENT group type (the parent
+   * follows the first outlet approved holding its GSTIN — D2). Writes ChannelPartner.gstRegistrationType + an audit
+   * row in one transaction.
+   */
+  async setParentGstRegistrationType(
+    user: JwtPayload,
+    parentId: string,
+    dto: ParentGstRegistrationTypeDto,
+  ): Promise<{
+    parentId: string;
+    gstRegistrationType: 'REGULAR' | 'COMPOSITE';
+    previous: GstRegistrationType | null;
+    message: string;
+    appliesFrom?: string;
+  }> {
+    if (!isGifsyOperator(user)) throw new ForbiddenException('Forbidden — Gifsy Admin only');
+    const picked = dto.gstRegistrationType;
+    if (picked !== 'REGULAR' && picked !== 'COMPOSITE') {
+      throw new BadRequestException('gstRegistrationType must be REGULAR or COMPOSITE');
+    }
+    const parent = await this.prisma.channelPartner.findFirst({
+      where: { id: parentId, isParent: true, deletedAt: null, ...(platformWide(user) ? {} : { clientId: user.clientId }) },
+      select: {
+        id: true, clientId: true, gstNumber: true, gstRegistrationType: true, partnerCode: true,
+        onboardedAt: true, isActive: true,
+      },
+    });
+    if (!parent) throw new NotFoundException('Parent not found');
+    const code = parent.partnerCode ?? parent.id;
+    if (!(await this.govRegFlagFor(parent.clientId))) throw new BadRequestException(GOV_REG_NOT_ENABLED_MESSAGE);
+    if (!validGstinOrNull(parent.gstNumber)) {
+      throw new BadRequestException(
+        `Parent ${code} has no valid GSTIN — a GST Registration Type can only be set on a parent with a GSTIN.`,
+      );
+    }
+    // Round 3 #5: the group GSTIN only ever comes from an APPROVED, ACTIVE parent — on any other parent the type
+    // would silently never take effect, so refuse and say why.
+    if (parent.onboardedAt == null || parent.isActive !== true) {
+      throw new BadRequestException(
+        `Parent ${code} isn't approved and active yet — its GST Registration Type would not be used for invoicing until it is. Approve / activate the parent first.`,
+      );
+    }
+    const previous = parent.gstRegistrationType ?? null;
+    const period = istDateKey(new Date()).slice(0, 7);
+    let issuedThisMonth = 0;
+    await this.prisma.$transaction(async (tx) => {
+      // Round 3 #5: serialize with group approvals (the same group-classification lock) and RE-RESOLVE under it.
+      await acquireGroupClassificationLock(tx, parent.clientId, parent.id);
+      const g = await resolveGroupGstin(tx, parent.clientId, parent.id);
+      if (g?.registrationType && g.registrationTypeSourcePartnerId && g.registrationTypeSourcePartnerId !== parent.id) {
+        throw new BadRequestException(
+          `The group's GST Registration Type is already ${GOV_REG_TYPE_LABELS[g.registrationType]} (set by the first outlet approved with the group GSTIN) — the parent follows it.`,
+        );
+      }
+      await tx.channelPartner.update({ where: { id: parent.id }, data: { gstRegistrationType: picked } });
+      await tx.auditLog.create({
+        data: {
+          action: 'UPDATE',
+          entityType: 'CHANNEL_PARTNER',
+          entityId: parent.id,
+          actorId: user.sub,
+          oldValues: { gstRegistrationType: previous },
+          newValues: { gstRegistrationType: picked },
+          metadata: { reason: 'Parent GST Registration Type (Government Registration Document, owner decision 2026-11-28)' },
+        },
+      });
+      // Already-issued invoices this month for the group's children keep their snapshot type — say so (no silent
+      // pass-through); the change still applies.
+      const children = await tx.outlet.findMany({
+        where: { clientId: parent.clientId, parentId: parent.id, deletedAt: null },
+        select: { outletCode: true },
+      });
+      const codes = (children ?? []).map((o) => o.outletCode).filter((c): c is string => !!c);
+      issuedThisMonth = codes.length
+        ? await tx.autoInvoice.count({
+            where: { clientId: parent.clientId, period, outletCode: { in: codes }, voidedAt: null },
+          })
+        : 0;
+    });
+    const label = GOV_REG_TYPE_LABELS[picked];
+    if (issuedThisMonth > 0) {
+      const appliesFrom = "next invoices; this month's issued invoices keep their type";
+      return {
+        parentId: parent.id,
+        gstRegistrationType: picked,
+        previous,
+        appliesFrom,
+        message: `Parent ${code} GST Registration Type set to ${label}. Applies from the next invoices — this month's ${issuedThisMonth} issued invoice(s) for the group keep their type.`,
+      };
+    }
+    return {
+      parentId: parent.id,
+      gstRegistrationType: picked,
+      previous,
+      message: `Parent ${code} GST Registration Type set to ${label}.`,
+    };
+  }
+
   async gstDetails(user: JwtPayload, id: string, dto: GstDetailsDto) {
     if (!isGifsyOperator(user)) throw new ForbiddenException('Forbidden — Gifsy Admin only');
 
@@ -5282,6 +6175,8 @@ export class KycService {
           select: {
             id: true,
             clientId: true,
+            // §6.5: the live GSTIN (the Government Registration Document guard's fallback when nothing is staged).
+            gstNumber: true,
             outlets: {
               where: { deletedAt: null },
               orderBy: [{ isPrimary: 'desc' }, { createdAt: 'asc' }],
@@ -5301,9 +6196,37 @@ export class KycService {
     // so a direct API call / stale-prefill race can't set a divergent pair (one registration/entity
     // type per organization). No group or no approved classification yet → nothing to lock.
     const gstLockParentId = submission.partner.outlets?.[0]?.parentId ?? null;
-    if (gstLockParentId) {
-      const lock = await resolveGroupClassification(this.prisma, submission.partner.clientId, gstLockParentId);
+    // Government Registration Document (flag ON): the SAME review state the approval gates use (departure-aware lock
+    // parent, self-excluding group GSTIN, the exact allowed GST Registration Types). Flag OFF → the lock as today.
+    const state = await this.govRegReviewState(this.prisma, {
+      clientId: submission.partner.clientId,
+      partnerId: submission.partner.id,
+      parentId: gstLockParentId,
+      proposedPartner: submission.proposedPartner,
+      liveGstNumber: submission.partner.gstNumber,
+    });
+    if (!state.on) {
+      // C4 unchanged for flag-OFF tenants.
+      const lock = state.lock;
       if (lock && (entityType !== lock.entityType || gstRegistrationType !== lock.gstRegistrationType)) {
+        throw new BadRequestException(
+          'Classification is locked to the group — one registration/entity type per organization.',
+        );
+      }
+    } else {
+      // §6.5 + owner 2026-11-28 + audits: Entity Type stays locked to the group; the GST Registration Type must be one
+      // of `state.allowed` (own GSTIN → Regular/Composition, a Regular/Composition group lock binds, no GSTIN
+      // anywhere → Unregistered).
+      if (state.lock && entityType !== state.lock.entityType) {
+        throw new BadRequestException(
+          'Classification is locked to the group — one registration/entity type per organization.',
+        );
+      }
+      if (state.allowed && !state.allowed.includes(gstRegistrationType)) {
+        if (!state.ownGstin && !state.groupGstin) throw new BadRequestException(GOV_REG_NO_GSTIN_UNREGISTERED_MESSAGE);
+        if (state.ownGstin && gstRegistrationType === 'UNREGISTERED') {
+          throw new BadRequestException(GOV_REG_GSTIN_NEEDS_REGULAR_MESSAGE);
+        }
         throw new BadRequestException(
           'Classification is locked to the group — one registration/entity type per organization.',
         );
@@ -5535,6 +6458,346 @@ export class KycService {
   }
 
   /**
+   * §6.1 — a re-KYC that switched to a non-GST registration document stages `gstRegistrationType` on its proposal;
+   * apply it to the IN-MEMORY partner before the classification gates (the re-KYC apply persists it). Idempotent;
+   * a no-op for every legacy proposal (the key is never staged there) and for brand-new KYCs (no proposal).
+   */
+  private applyStagedGovRegClassification(submission: {
+    proposedPartner?: Prisma.JsonValue | null;
+    partner: { gstRegistrationType: GstRegistrationType | null } | null;
+  }): void {
+    if (!submission.partner || !submission.proposedPartner) return;
+    const staged = proposedGovRegKeys(submission.proposedPartner).gstRegistrationType;
+    if (staged) submission.partner.gstRegistrationType = staged;
+  }
+
+  /**
+   * The approval gate (flag ON only; flag OFF → always null): the message when the outlet's current GST Registration
+   * Type is not in govRegReviewState's `allowed` set — §6.6 (a GSTIN outlet set to UNREGISTERED), the audit's "no
+   * GSTIN anywhere" Regular/Composition, or any other type the group / GSTIN rules reject now; else null. `govRegOn`
+   * = the caller's single flag read for this request (round 3 #6); read here only when absent.
+   */
+  private async govRegApprovalBlock(
+    submission: {
+    partnerId?: string | null;
+    proposedPartner?: Prisma.JsonValue | null;
+    partner: {
+      clientId: string;
+      gstRegistrationType: GstRegistrationType | null;
+      outlets?: Array<{ parentId: string | null }>;
+    } | null;
+    },
+    govRegOn?: boolean,
+    // Round 4: the APPROVAL transaction client — every read of the gate sees the transaction's own writes / locks.
+    db: Prisma.TransactionClient | PrismaService = this.prisma,
+  ): Promise<string | null> {
+    const partner = submission.partner;
+    if (!partner || partner.gstRegistrationType == null) return null; // unset → the classification gate asks
+    if (govRegOn === false) return null;
+    const current = partner.gstRegistrationType;
+    const state = await this.govRegReviewState(db, {
+      clientId: partner.clientId,
+      partnerId: submission.partnerId ?? null,
+      parentId: partner.outlets?.[0]?.parentId ?? null,
+      proposedPartner: submission.proposedPartner,
+      liveGstNumber: (partner as unknown as { gstNumber?: string | null }).gstNumber ?? null,
+      govRegOn,
+    });
+    if (!state.on || !state.allowed || state.allowed.includes(current)) return null;
+    // (a) §6.6 — a GSTIN outlet cannot be approved as UNREGISTERED.
+    if (state.ownGstin && current === 'UNREGISTERED') return GOV_REG_GSTIN_NOT_UNREGISTERED_MESSAGE;
+    // (b) audit — Regular/Composition with NO GSTIN anywhere (self excluded while cleared; departure = ungrouped).
+    if (!state.ownGstin && !state.groupGstin) return GOV_REG_NO_GSTIN_ANYWHERE_MESSAGE;
+    // (c) any other type the group / GSTIN rules do not accept right now.
+    return govRegAllowedTypesMessage(state.allowed);
+  }
+
+  /**
+   * Audit round 2 #4 / round 3 #3–#4 (flag ON, inside the approval tx; READS ONLY): the uniqueness args for the
+   * submission's newest non-GST registration document with a number (Others: + name), with the authoritative
+   * departure rule (a departing outlet is checked standalone). Null when there is nothing to check. The caller runs
+   * the locked check (applyBridgeOutcome, after the identity locks) or the unlocked pre-check (verifyField hold).
+   */
+  private async govRegUniquenessArgsAtApproval(
+    tx: Prisma.TransactionClient,
+    submission: {
+      id: string;
+      partnerId: string | null;
+      proposedPartner?: Prisma.JsonValue | null;
+      partner: { clientId: string; outlets: Array<{ parentId: string | null }> } | null;
+    },
+  ): Promise<GovRegUniquenessArgs | null> {
+    const partner = submission.partner;
+    if (!partner || !submission.partnerId) return null;
+    const docs = (await loadGovRegistrationDocs(tx, [submission.id])).get(submission.id) ?? [];
+    const newest = docs[0]; // newest first
+    if (!newest || !isNonGstGovRegType(newest.documentType)) return null;
+    const meta = newest.metadata as Record<string, unknown> | null;
+    const number = normalizeGovRegNumber(
+      typeof meta?.[GOV_REG_META_NUMBER] === 'string' ? (meta[GOV_REG_META_NUMBER] as string) : null,
+    );
+    if (!number) return null;
+    const name = typeof meta?.[GOV_REG_META_NAME] === 'string' ? (meta[GOV_REG_META_NAME] as string) : null;
+    let groupId = partner.outlets[0]?.parentId ?? null;
+    const prop = submission.proposedPartner;
+    if (groupId && prop && typeof prop === 'object' && !Array.isArray(prop)) {
+      const pan = (prop as Record<string, unknown>).panNumber as string | null | undefined;
+      if (await this.isGroupDeparture(tx, partner.clientId, groupId, pan, submission.partnerId)) groupId = null;
+    }
+    return {
+      clientId: partner.clientId,
+      type: newest.documentType as GovRegistrationDocType,
+      number,
+      name,
+      exceptPartnerId: submission.partnerId,
+      effectiveGroupId: groupId,
+    };
+  }
+
+  /**
+   * Round 3 #2/#6: the tenant's Government Registration Document flag from a FRESH, uncached `client.features` read
+   * (the same source create() uses). Unknown / inactive client → its stored value (absent → OFF), never an error; a
+   * genuine DB error → a clear 503 "Couldn't load KYC settings — retry" (never a silent OFF).
+   */
+  private async govRegFlagFor(clientId: string): Promise<boolean> {
+    try {
+      const c = await this.prisma.client.findUnique({ where: { id: clientId }, select: { features: true } });
+      return isGovRegistrationEnabled(c?.features);
+    } catch (e) {
+      this.logger.warn(`kycGovRegistrationDoc flag read failed (${clientId}): ${String(e)}`);
+      throw new ServiceUnavailableException(GOV_REG_FLAG_READ_FAILED_MESSAGE);
+    }
+  }
+
+  /**
+   * The record tenant's Government Registration Document flag, read STRICTLY (audit round 2 #6 / round 3 #2): a FRESH
+   * `client.features` read (govRegFlagFor — never the cached / throwing TenantService.resolveClient); only a genuine
+   * DB error is a 503. Scope: the record's tenant; else a tenant-pinned caller's; else (un-assumed Gifsy, no record
+   * tenant) whether ANY tenant has it.
+   */
+  private async strictGovRegFlag(user: JwtPayload, recordClientId: string | null): Promise<boolean> {
+    const clientId = recordClientId || (platformWide(user) ? null : user.clientId);
+    if (clientId) return this.govRegFlagFor(clientId);
+    try {
+      const clients = await this.prisma.client.findMany({ select: { features: true } });
+      return Array.isArray(clients) && clients.some((c) => isGovRegistrationEnabled(c.features));
+    } catch (e) {
+      this.logger.warn(`kycGovRegistrationDoc flag read failed (${clientId ?? 'all tenants'}): ${String(e)}`);
+      throw new ServiceUnavailableException(GOV_REG_FLAG_READ_FAILED_MESSAGE);
+    }
+  }
+
+  /**
+   * THE review state of a partner (flag ON) — one function behind gstDetails, ensureGroupClassification, the approval
+   * block, getOne's classification signals and the create default (audit round 2 #1/#5 + UI audit A):
+   *  - lock parent = the outlet's parentId, or NULL on a group departure (staged PAN ≠ group PAN — the same
+   *    isGroupDeparture rule PAN/GST/bank/phone use at approval);
+   *  - own effective GSTIN (staged first, null = cleared) + the group GSTIN with self excluded while being cleared;
+   *  - the (GSTIN-following, D2) group classification lock;
+   *  - `allowed` = the EXACT GST Registration Types gstDetails / approval accept now:
+   *      own GSTIN            → the lock's type when it is Regular/Composition, else Regular or Composition;
+   *      no own, group GSTIN  → the lock's type, else any of the three;
+   *      no GSTIN anywhere    → Unregistered only.
+   * Flag OFF → `{ on: false, lock: <today's lock> }`, nothing else resolved.
+   */
+  private async govRegReviewState(
+    db: Parameters<typeof resolveGroupClassification>[0] &
+      Parameters<typeof resolveGroupGstin>[0] &
+      Parameters<KycService['isGroupDeparture']>[0],
+    a: {
+      clientId: string;
+      partnerId: string | null;
+      parentId: string | null;
+      proposedPartner: Prisma.JsonValue | null | undefined;
+      liveGstNumber: string | null | undefined;
+      govRegOn?: boolean;
+    },
+  ): Promise<GovRegReviewState> {
+    const on = a.govRegOn ?? (await this.govRegFlagFor(a.clientId));
+    if (!on) {
+      const lock = a.parentId ? (await this.groupClassificationLock(db, a.clientId, a.parentId, false)).lock : null;
+      return { on: false, effectiveParentId: a.parentId, ownGstin: null, groupGstin: null, lock, allowed: null };
+    }
+    let effectiveParentId = a.parentId;
+    const prop = a.proposedPartner;
+    if (effectiveParentId && a.partnerId && prop && typeof prop === 'object' && !Array.isArray(prop)) {
+      const pan = (prop as Record<string, unknown>).panNumber as string | null | undefined;
+      if (await this.isGroupDeparture(db, a.clientId, effectiveParentId, pan, a.partnerId)) effectiveParentId = null;
+    }
+    const ctx = await this.govRegReviewContext(db, { ...a, parentId: effectiveParentId, govRegOn: true });
+    const lock = effectiveParentId
+      ? (await this.groupClassificationLock(db, a.clientId, effectiveParentId, true, ctx.groupGstin)).lock
+      : null;
+    const lockType = lock?.gstRegistrationType ?? null;
+    let allowed: GstRegistrationType[];
+    if (ctx.ownGstin) {
+      allowed = lockType && lockType !== 'UNREGISTERED' ? [lockType] : ['REGULAR', 'COMPOSITE'];
+    } else if (!ctx.groupGstin) {
+      allowed = ['UNREGISTERED'];
+    } else {
+      allowed = lockType ? [lockType] : ['REGULAR', 'COMPOSITE', 'UNREGISTERED'];
+    }
+    return { on: true, effectiveParentId, ownGstin: ctx.ownGstin, groupGstin: ctx.groupGstin, lock, allowed };
+  }
+
+  /**
+   * The GST Registration Type ensureGroupClassification writes. Flag OFF → the lock's type (today). Flag ON → the
+   * current type when allowed; else the single allowed value only when it is the GROUP LOCK's own type (one-per-org,
+   * as today) or nothing is set yet; otherwise the reviewer's pick is KEPT so the approval block refuses it loudly
+   * (never a silent rewrite of a reviewed type, e.g. REGULAR with no GSTIN anywhere).
+   */
+  private imposedGstType(state: GovRegReviewState, current: GstRegistrationType | null): GstRegistrationType | null {
+    if (!state.on) return state.lock?.gstRegistrationType ?? current;
+    const allowed = state.allowed ?? [];
+    if (current && allowed.includes(current)) return current;
+    if (allowed.length !== 1) return current;
+    return current == null || state.lock?.gstRegistrationType === allowed[0] ? allowed[0] : current;
+  }
+
+  /**
+   * The group GSTIN for an outlet UNDER REVIEW (audit 2026-11-28 "self-reference"): the shared `resolveGroupGstin`
+   * (single source of truth — its source ordering is not changed here) with `excludePartnerId` = the outlet itself
+   * when its own GSTIN is being CLEARED by a staged `gstNumber: null`, i.e. "the group after this approval": a child
+   * can never keep itself Regular on a GSTIN it is removing.
+   */
+  private async groupGstinFor(
+    db: Parameters<typeof resolveGroupGstin>[0],
+    clientId: string,
+    parentId: string,
+    excludePartnerId: string | null,
+  ): Promise<GroupGstin | null> {
+    return resolveGroupGstin(db, clientId, parentId, excludePartnerId ? { excludePartnerId } : {});
+  }
+
+  /**
+   * The GST context of a partner under review (flag ON): its own effective GSTIN (staged proposal first, null =
+   * cleared) and its group GSTIN evaluated with its OWN staged state (self excluded as a source while being cleared).
+   * Flag OFF → `{ on: false }` with nothing resolved.
+   */
+  private async govRegReviewContext(
+    db: Parameters<typeof resolveGroupGstin>[0],
+    args: {
+      clientId: string;
+      partnerId: string | null;
+      parentId: string | null;
+      proposedPartner: Prisma.JsonValue | null | undefined;
+      liveGstNumber: string | null | undefined;
+      govRegOn?: boolean;
+    },
+  ): Promise<{ on: boolean; ownGstin: string | null; groupGstin: GroupGstin | null }> {
+    const on =
+      args.govRegOn ?? (await loadGovRegistrationFlags(this.prisma, [args.clientId])).get(args.clientId) === true;
+    if (!on) return { on: false, ownGstin: null, groupGstin: null };
+    const ownGstin = effectiveGstinOf(args.proposedPartner, args.liveGstNumber ?? null);
+    const excluded = proposedGovRegKeys(args.proposedPartner).clearsGst ? args.partnerId : null;
+    const groupGstin = args.parentId ? await this.groupGstinFor(db, args.clientId, args.parentId, excluded) : null;
+    return { on: true, ownGstin, groupGstin };
+  }
+
+  /**
+   * getOne's classification signals (audit #1 + UI audit A). Flag OFF → `{ lock: <today's lock>, signals: null }`.
+   * Flag ON → the departure-aware GSTIN-following lock, and `signals` = the exact allowed GST Registration Types +
+   * whether a group GSTIN exists (self excluded while being cleared, departure honoured) — the admin UI relies ONLY
+   * on these. On the lock object (when there is one) the same two keys are added, plus the legacy override markers:
+   * `ownGstinOverride` (own GSTIN under an UNREGISTERED lock) / `noGstinOverride` (no GSTIN anywhere under a
+   * Regular/Composition lock).
+   */
+  private async classificationForReview(
+    db: Parameters<typeof resolveGroupClassification>[0] &
+      Parameters<typeof resolveGroupGstin>[0] &
+      Parameters<KycService['isGroupDeparture']>[0],
+    a: {
+      clientId: string;
+      partnerId: string | null;
+      parentId: string | null;
+      proposedPartner: Prisma.JsonValue | null | undefined;
+      liveGstNumber: string | null;
+      govRegOn: boolean;
+    },
+  ): Promise<{
+    lock:
+      | (NonNullable<Awaited<ReturnType<typeof resolveGroupClassification>>> & {
+          ownGstinOverride?: true;
+          noGstinOverride?: true;
+          allowedGstRegistrationTypes?: GstRegistrationType[];
+          groupGstinExists?: boolean;
+        })
+      | null;
+    signals: { allowedGstRegistrationTypes: GstRegistrationType[]; groupGstinExists: boolean; entityTypeLocked: EntityType | null } | null;
+    state: GovRegReviewState;
+  }> {
+    const state = await this.govRegReviewState(db, a);
+    if (!state.on) return { lock: state.lock, signals: null, state };
+    const allowed = state.allowed ?? [];
+    const groupGstinExists = !!state.groupGstin;
+    const signals = { allowedGstRegistrationTypes: allowed, groupGstinExists, entityTypeLocked: state.lock?.entityType ?? null };
+    const lock = state.lock;
+    if (!lock) return { lock: null, signals, state };
+    const markers =
+      lock.gstRegistrationType === 'UNREGISTERED' && state.ownGstin
+        ? { ownGstinOverride: true as const }
+        : !state.ownGstin && !state.groupGstin && lock.gstRegistrationType !== 'UNREGISTERED'
+          ? { noGstinOverride: true as const }
+          : {};
+    return {
+      lock: { ...lock, ...markers, allowedGstRegistrationTypes: allowed, groupGstinExists },
+      signals,
+      state,
+    };
+  }
+
+  /**
+   * The group's classification LOCK. Flag OFF (every tenant incl. Deoleo) → exactly `resolveGroupClassification`.
+   * Flag ON (owner D1/D2, 2026-11-28): the lock FOLLOWS THE GROUP GSTIN from the shared `resolveGroupGstin` (the
+   * parent's valid GSTIN first, else the member whose GSTIN was APPROVED FIRST). Its `registrationType` (set by the
+   * first outlet approved holding that GSTIN with Regular/Composition) is the lock's type; a group GSTIN with no type
+   * yet imposes no Regular/Composition (UNREGISTERED). No group GSTIN → `resolveGroupClassification` as today.
+   * `govRegOn` may be passed when already known;
+   * `groupGstin` (already resolved with the reviewed partner's own staged state) may be passed to reuse it.
+   */
+  private async groupClassificationLock(
+    db: Parameters<typeof resolveGroupClassification>[0] & Parameters<typeof resolveGroupGstin>[0],
+    clientId: string,
+    parentId: string,
+    govRegOn?: boolean,
+    groupGstin?: GroupGstin | null,
+  ): Promise<{ lock: Awaited<ReturnType<typeof resolveGroupClassification>>; govRegOn: boolean }> {
+    const base = await resolveGroupClassification(db, clientId, parentId);
+    const on = govRegOn ?? (await loadGovRegistrationFlags(this.prisma, [clientId])).get(clientId) === true;
+    if (!on) return { lock: base, govRegOn: false };
+    const g = groupGstin !== undefined ? groupGstin : await resolveGroupGstin(db, clientId, parentId);
+    if (!g) return { lock: base, govRegOn: true };
+    // Owner D2: the group's Regular / Composition is `registrationType` — set by the FIRST outlet approved holding the
+    // group's GSTIN — never the GSTIN source partner's own column. The Entity Type comes from that same outlet
+    // (else the existing lock's).
+    if (g.registrationType) {
+      const typeSrc = g.registrationTypeSourcePartnerId
+        ? await db.channelPartner.findFirst({
+            where: { id: g.registrationTypeSourcePartnerId, clientId },
+            select: { entityType: true },
+          })
+        : null;
+      const entityType = typeSrc?.entityType ?? base?.entityType ?? null;
+      if (!entityType) return { lock: base, govRegOn: true };
+      return {
+        lock: {
+          entityType,
+          gstRegistrationType: g.registrationType,
+          sourcePartnerId: g.registrationTypeSourcePartnerId ?? g.sourcePartnerId,
+        },
+        govRegOn: true,
+      };
+    }
+    // A group GSTIN without a registration type yet → NO Regular/Composition lock: an existing Regular/Composition
+    // lock (e.g. a legacy sibling's) is downgraded to UNREGISTERED (non-GST children default Unregistered; Lane D
+    // flags them), while an own-GSTIN child may still pick Regular/Composition (govRegReviewState) and so set it.
+    if (base && base.gstRegistrationType !== 'UNREGISTERED') {
+      return { lock: { ...base, gstRegistrationType: 'UNREGISTERED' }, govRegOn: true };
+    }
+    return { lock: base, govRegOn: true };
+  }
+
+  /**
    * Resolve the owner-group's APPROVED classification lock and ENFORCE one-per-org on the partner:
    *  - partner classification NULL          → fill it from the lock;
    *  - partner classification DIVERGES       → OVERWRITE to the lock (first-approved-wins — the group
@@ -5550,13 +6813,18 @@ export class KycService {
     tx: Prisma.TransactionClient,
     submission: {
       partnerId: string | null;
+      // Government Registration Document (flag ON): the staged proposal + live GSTIN decide "own GSTIN wins".
+      proposedPartner?: Prisma.JsonValue | null;
       partner: {
         clientId: string;
         entityType: EntityType | null;
         gstRegistrationType: GstRegistrationType | null;
+        gstNumber?: string | null;
         outlets: Array<{ parentId: string | null }>;
       } | null;
     },
+    // Round 3 #6: the caller's single flag read (read here when absent).
+    govRegOn?: boolean,
   ): Promise<boolean> {
     const partner = submission.partner;
     if (!partner) return true; // null partner → the gate no-ops (defense-in-depth)
@@ -5568,17 +6836,33 @@ export class KycService {
       // releases at commit; the second txn then reads the first's committed lock and converges.
       // ONLY for a grouped child (real parentId) — ungrouped stays lock-free.
       await acquireGroupClassificationLock(tx, partner.clientId, lockParentId);
-      const lock = await resolveGroupClassification(tx, partner.clientId, lockParentId);
+      // The shared review state (flag ON: departure-aware lock parent, self-excluding group GSTIN, allowed types;
+      // flag OFF: today's lock). A departing outlet has no group lock (audit round 2 #1).
+      const state = await this.govRegReviewState(tx, {
+        clientId: partner.clientId,
+        partnerId: submission.partnerId,
+        parentId: lockParentId,
+        proposedPartner: submission.proposedPartner,
+        liveGstNumber: partner.gstNumber ?? null,
+        govRegOn,
+      });
+      const lock = state.lock;
+      // Flag ON: only a SINGLE allowed type is ever imposed (own GSTIN keeps its Regular/Composition pick; no GSTIN
+      // anywhere → Unregistered, never a Regular/Composition lock — audit #4); flag OFF: the lock's type as today.
+      const targetType = lock ? this.imposedGstType(state, partner.gstRegistrationType) : null;
       if (
         lock &&
-        (partner.entityType !== lock.entityType || partner.gstRegistrationType !== lock.gstRegistrationType)
+        (partner.entityType !== lock.entityType || (targetType != null && partner.gstRegistrationType !== targetType))
       ) {
         await tx.channelPartner.update({
           where: { id: submission.partnerId },
-          data: { entityType: lock.entityType, gstRegistrationType: lock.gstRegistrationType },
+          data: {
+            entityType: lock.entityType,
+            ...(targetType != null ? { gstRegistrationType: targetType } : {}),
+          },
         });
         partner.entityType = lock.entityType;
-        partner.gstRegistrationType = lock.gstRegistrationType;
+        if (targetType != null) partner.gstRegistrationType = targetType;
       }
     }
     return partner.entityType != null && partner.gstRegistrationType != null;
@@ -5635,6 +6919,8 @@ export class KycService {
     source: KycFieldSource,
     actorId: string,
     now: Date,
+    // Round 3 #6: the caller's single flag read for this request (verifyField) — read here when absent.
+    govRegOnIn?: boolean,
   ): Promise<{ outcome: 'approved' | 'reupload' | 'recorded' | 'skipped'; notification?: CommitNotifyIntent; heldPartner?: HeldPartnerRef }> {
     const submissionId = submission.id;
     const sourceLabel = source === 'EXCEL' ? 'EXCEL_BULK' : 'PORTAL';
@@ -5646,8 +6932,32 @@ export class KycService {
       // terminal-approve choke point — approve() and the bulk path reach APPROVED only through here and
       // THROW if still unclassified with no lock. verifyField pre-checks the SAME helper BEFORE calling
       // this so it can hold at PENDING_GIFSY without rolling back the just-committed field decision.
-      await this.ensureGroupClassification(tx, submission);
+      // Government Registration Document (§6.1): a staged GST Registration Type (re-KYC to a non-GST document) is
+      // applied BEFORE the gates — in memory here, persisted by the re-KYC apply's channelPartner.update below — so
+      // the classification gate and the group lock see the post-approval value. Legacy proposals never stage it.
+      // Round 3 #6: the tenant's Government Registration Document flag is read ONCE per approval, here, BEFORE any
+      // write of this branch (a read failure → a clear 503, nothing written); every gate below reuses it.
+      const govRegOn = submission.partner
+        ? (govRegOnIn ?? (await this.govRegFlagFor(submission.partner.clientId)))
+        : false;
+      this.applyStagedGovRegClassification(submission);
+      await this.ensureGroupClassification(tx, submission, govRegOn);
       this.assertClassificationSet(submission.partner);
+      // §6.6 (flag ON): an outlet whose effective GSTIN is present cannot be approved as UNREGISTERED.
+      const govRegBlock = await this.govRegApprovalBlock(submission, govRegOn, tx);
+      if (govRegBlock) throw new BadRequestException(govRegBlock);
+      // Owner D1: the GSTIN this approval makes live (staged proposal first, null = cleared / none), recorded on the
+      // APPROVED status-history row for flag-ON tenants. `undefined` = flag OFF → nothing recorded (rows unchanged).
+      let approvedGstinRecord: string | null | undefined;
+      // Audit round 2 #4 / round 3 #4: the registration number is re-validated at approval with the authoritative
+      // departure rule (standalone when departing). The args are resolved here (reads only); the LOCKED check runs
+      // after the re-KYC apply's identity locks — one global lock order: partner row → identity → registration no.
+      let govRegUniqArgs: GovRegUniquenessArgs | null = null;
+      if (govRegOn && submission.partner) {
+        const live = (submission.partner as unknown as { gstNumber?: string | null }).gstNumber ?? null;
+        approvedGstinRecord = validGstinOrNull(effectiveGstinOf(submission.proposedPartner, live));
+        govRegUniqArgs = await this.govRegUniquenessArgsAtApproval(tx, submission);
+      }
 
       // Conditional flip — race hardening (§6 NIT #5): only one concurrent writer
       // can win; count===0 means we lost the race → skip side-effects.
@@ -5707,6 +7017,8 @@ export class KycService {
         const lockedPayout = lockedRows?.[0];
         if (!lockedPayout) throw new NotFoundException('Outlet not found');
         const rawProposed = submission.proposedPartner as Record<string, unknown>;
+        // Government Registration Document staged keys (§6.1) — both false/null for every legacy proposal.
+        const govRegStaged = proposedGovRegKeys(submission.proposedPartner);
         // FIX 2 ("changed, not just vanished"): a routing value the draft CARRIED from the live partner
         // (a LOCKED field completing the staged rail — recorded as proposal.payoutCarried at create)
         // that now DIFFERS on the locked row means the outlet's payout details changed after this KYC
@@ -5830,8 +7142,16 @@ export class KycService {
             businessName: asStr(proposed.businessName),
             ownerName: asStr(proposed.ownerName),
             phone: asStr(proposed.phone),
-            gstNumber: normalizeIdentityValue('gst', asStr(proposed.gstNumber)) ?? undefined,
+            // §6.1: a PRESENT `gstNumber: null` (staged only by a flag-ON re-KYC to a non-GST registration
+            // document) CLEARS the GSTIN; legacy proposals never contain null → unchanged ("absent = untouched").
+            gstNumber: govRegStaged.clearsGst
+              ? null
+              : (normalizeIdentityValue('gst', asStr(proposed.gstNumber)) ?? undefined),
             panNumber: normalizeIdentityValue('pan', asStr(proposed.panNumber)) ?? undefined,
+            // §6.1: the staged GST Registration Type, AFTER the group lock (the in-memory value the gates checked).
+            ...(govRegStaged.gstRegistrationType && submission.partner.gstRegistrationType
+              ? { gstRegistrationType: submission.partner.gstRegistrationType }
+              : {}),
             bankName: asStr(proposed.bankName),
             bankAccountNumber: normalizeIdentityValue('bank', asStr(proposed.bankAccountNumber)) ?? undefined,
             bankAccountHolder: asStr(proposed.bankAccountHolder),
@@ -5949,6 +7269,10 @@ export class KycService {
           await tx.outlet.update({ where: { id: primaryOutletId }, data: { parentId: null } });
         }
       }
+
+      // Round 3 #4: the authoritative registration-number check, AFTER the identity locks (global lock order). A clash
+      // throws the §5.3 400 → the whole approval tx rolls back (status flip, identity, address — nothing approved).
+      if (govRegUniqArgs) await withGovRegLockRetry(assertGovRegistrationUnique(tx, govRegUniqArgs));
 
       // Activate the OUTLET OWNER — NOT the submitter. For sales-assisted KYC the
       // submitter (submission.userId) is the REP, whose login must stay as-is;
@@ -6134,7 +7458,13 @@ export class KycService {
             source === 'EXCEL'
               ? 'Bulk Excel approval — all 7 fields APPROVED'
               : 'Portal single-record approval — all 7 fields APPROVED',
-          metadata: { stage: 'GIFSY', source: sourceLabel },
+          metadata: {
+            stage: 'GIFSY',
+            source: sourceLabel,
+            // Owner D1 (flag-ON tenants only): the EFFECTIVE GSTIN this approval made live (null = none) — the durable
+            // record group-gstin.ts reads to order a group's GSTIN sources by approval. Absent for flag-OFF tenants.
+            ...(approvedGstinRecord !== undefined ? { [APPROVED_GSTIN_META_KEY]: approvedGstinRecord } : {}),
+          },
         },
       });
       await tx.auditLog.create({
@@ -6193,6 +7523,13 @@ export class KycService {
         );
       }
 
+      // Round 3 #6: the flag (it widens GST_DOCUMENT's flags) is read ONCE, only when GST_DOCUMENT was rejected, and
+      // BEFORE the status flip — a read failure is a clear 503 with nothing written.
+      const govRegOnReject =
+        bridgeResult.rejectedFields.includes('GST_DOCUMENT') && submission.partner
+          ? await this.govRegFlagFor(submission.partner.clientId)
+          : false;
+
       // Conditional flip — race hardening; count===0 means a concurrent writer won.
       const { count } = await tx.kycSubmission.updateMany({
         where: { id: submissionId, status: 'PENDING_GIFSY' },
@@ -6205,7 +7542,8 @@ export class KycService {
       // Build the reKycFlags update: set all booleans for the rejected fields.
       const flagsUpdate: Record<string, boolean> = {};
       for (const rejectedField of bridgeResult.rejectedFields) {
-        for (const flag of KYC_FIELD_TO_REKYCFLAGS[rejectedField] ?? []) {
+        // §6.2: flag-ON record tenant → rejecting GST_DOCUMENT also reopens gstNumber + panNumber.
+        for (const flag of reKycFlagsForField(rejectedField, govRegOnReject)) {
           flagsUpdate[flag] = true;
         }
       }
@@ -6389,6 +7727,8 @@ export class KycService {
             phone: true,
             gstNumber: true,
             panNumber: true,
+            // Government Registration Document (§6.7 / audit #7): the invoice-GSTIN source needs the type.
+            gstRegistrationType: true,
             bankName: true,
             bankAccountNumber: true,
             bankAccountHolder: true,
@@ -6405,6 +7745,8 @@ export class KycService {
               take: 1,
               select: {
                 outletCode: true,
+                // Government Registration Document (§6.7): the group key for the GROUP invoice-GSTIN source.
+                parentId: true,
                 // VPA safeguard: the re-KYC flags filter a LEGACY draft's locked payout echoes in the overlay
                 // (effectiveProposedPayout) exactly as the approval apply does.
                 reKycFlags: true,
@@ -6434,6 +7776,50 @@ export class KycService {
     const fastTrackById = (await this.fastTrackInScope(user))
       ? await loadKycFastTrackMap(this.prisma, submissions.map((s) => s.id))
       : null;
+
+    // Government Registration Document (§4.5 / §6.7): the key per row, decided by THAT row's tenant flag — one
+    // flags query + one documents query for the whole queue (+ one group-GSTIN resolve per distinct group of a
+    // flag-ON row without its own GSTIN). Rows of flag-OFF tenants carry no key (byte-identical).
+    const govRegByRow = await this.govRegistrationForRows(
+      submissions.map((s) => ({
+        id: s.id,
+        clientId: s.user.clientId,
+        proposedPartner: s.proposedPartner,
+        liveGstNumber: s.partner?.gstNumber ?? null,
+        parentId: s.partner?.outlets[0]?.parentId ?? null,
+        partnerId: s.partnerId,
+        liveType: s.partner?.gstRegistrationType ?? null,
+        livePan: s.partner?.panNumber ?? null,
+        verificationItems: s.verificationItems,
+      })),
+      { perRowFlag: true },
+    );
+    // Round 5: `registrationHoldMessage` (the verifyField / getOne text) for rows that are all-fields-approved yet held
+    // at PENDING_GIFSY because another outlet holds their registration number. Cheap by construction: only flag-ON
+    // rows whose summary has a non-GST number AND every required field APPROVED are checked (a fully approved row
+    // normally leaves the queue, so these are exactly the held rows); no locks. The classification-hold message is NOT
+    // computed here — it needs the full per-row group review state (several group lookups per row); it stays on getOne.
+    const registrationHoldById = new Map<string, string>();
+    for (const s of submissions) {
+      const g = govRegByRow.get(s.id);
+      const number = g && g.type && !g.isGst ? normalizeGovRegNumber(g.number) : null;
+      if (!g?.type || !number || evaluateSubmission(s.verificationItems, s).next !== 'APPROVED') continue;
+      let groupId = s.partner?.outlets[0]?.parentId ?? null;
+      const prop = s.proposedPartner;
+      if (groupId && s.partnerId && prop && typeof prop === 'object' && !Array.isArray(prop)) {
+        const pan = (prop as Record<string, unknown>).panNumber as string | null | undefined;
+        if (await this.isGroupDeparture(this.prisma, s.user.clientId, groupId, pan, s.partnerId)) groupId = null;
+      }
+      const msg = await govRegistrationHolderMessage(this.prisma as unknown as Prisma.TransactionClient, {
+        clientId: s.user.clientId,
+        type: g.type,
+        number,
+        name: g.name,
+        exceptPartnerId: s.partnerId,
+        effectiveGroupId: groupId,
+      });
+      if (msg) registrationHoldById.set(s.id, msg);
+    }
 
     const entries = submissions.map((s) => {
       // Overlay the re-KYC PROPOSED values (stage-at-approval) so the queue shows what's UNDER
@@ -6484,6 +7870,8 @@ export class KycService {
         fields: this.dumpFieldStates(s.verificationItems),
         // { previousSubmissionId, previousRejectedAt } when resubmitted straight to Gifsy, else null.
         ...(fastTrackById ? { fastTrack: fastTrackById.get(s.id) ?? null } : {}),
+        ...(govRegByRow.has(s.id) ? { govRegistration: govRegByRow.get(s.id) ?? null } : {}),
+        ...(registrationHoldById.has(s.id) ? { registrationHoldMessage: registrationHoldById.get(s.id) } : {}),
       };
     });
 
@@ -6518,6 +7906,8 @@ export class KycService {
             phone: true,
             gstNumber: true,
             panNumber: true,
+            // Government Registration Document (§6.7 / audit #7): the invoice-GSTIN source needs the type.
+            gstRegistrationType: true,
             bankName: true,
             bankAccountNumber: true,
             bankAccountHolder: true,
@@ -6533,6 +7923,8 @@ export class KycService {
               take: 1,
               select: {
                 outletCode: true,
+                // Government Registration Document (§6.7): the group key for the invoice-GSTIN source.
+                parentId: true,
                 // VPA safeguard: the re-KYC flags filter a LEGACY draft's locked payout echoes in the overlay
                 // (effectiveProposedPayout) exactly as the approval apply does.
                 reKycFlags: true,
@@ -6548,7 +7940,8 @@ export class KycService {
             },
           },
         },
-        documents: { select: { documentType: true, fileUrl: true, fileKey: true, fileName: true } },
+        // createdAt: resolveDumpDocuments picks the NEWEST Government Registration Document (§6.7).
+        documents: { select: { documentType: true, fileUrl: true, fileKey: true, fileName: true, createdAt: true } },
         verificationItems: { select: { fieldKey: true, decision: true, remark: true, source: true } },
       },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
@@ -6560,6 +7953,25 @@ export class KycService {
     // D2: only when a tenant in the caller's scope has gifsyRejectFastTrack ON (else no query, no key).
     const fastTrackById = (await this.fastTrackInScope(user))
       ? await loadKycFastTrackMap(this.prisma, submissions.map((s) => s.id))
+      : null;
+
+    // Government Registration Document (§6.7): when ANY tenant in the caller's scope has the flag ON (decision 14 —
+    // the export then shows the new columns for every row), every entry carries its summary; else no key at all.
+    const govRegByRow = (await govRegistrationInScope(this.prisma, this.tenant, user))
+      ? await this.govRegistrationForRows(
+          submissions.map((s) => ({
+            id: s.id,
+            clientId: s.user.clientId,
+            proposedPartner: s.proposedPartner,
+            liveGstNumber: s.partner?.gstNumber ?? null,
+            parentId: s.partner?.outlets[0]?.parentId ?? null,
+            partnerId: s.partnerId,
+            liveType: s.partner?.gstRegistrationType ?? null,
+            livePan: s.partner?.panNumber ?? null,
+            verificationItems: s.verificationItems,
+          })),
+          { perRowFlag: false },
+        )
       : null;
 
     const entries: KycReviewDumpEntry[] = [];
@@ -6605,6 +8017,7 @@ export class KycService {
         documents: await this.resolveDumpDocuments(s.documents),
         fields: this.dumpFieldStates(s.verificationItems),
         ...(fastTrackById ? { fastTrack: fastTrackById.get(s.id) ?? null } : {}),
+        ...(govRegByRow ? { govRegistration: govRegByRow.get(s.id) ?? null } : {}),
       });
     }
 
@@ -6640,7 +8053,8 @@ export class KycService {
       where: after ? { AND: [base, kycExportAfter(after)] } : base,
       take,
       include: {
-        user: { select: { name: true, phone: true } },
+        // clientId: the row's tenant (Government Registration Document group lookups, §6.7).
+        user: { select: { name: true, phone: true, clientId: true } },
         partner: {
           select: {
             businessName: true,
@@ -6648,6 +8062,8 @@ export class KycService {
             phone: true,
             gstNumber: true,
             panNumber: true,
+            // Government Registration Document (§6.7 / audit #7): the invoice-GSTIN source needs the type.
+            gstRegistrationType: true,
             bankName: true,
             bankAccountNumber: true,
             bankAccountHolder: true,
@@ -6663,6 +8079,8 @@ export class KycService {
               take: 1,
               select: {
                 outletCode: true,
+                // Government Registration Document (§6.7): the group key for the invoice-GSTIN source.
+                parentId: true,
                 // VPA safeguard: the re-KYC flags filter a LEGACY draft's locked payout echoes in the overlay
                 // (effectiveProposedPayout) exactly as the approval apply does.
                 reKycFlags: true,
@@ -6702,6 +8120,24 @@ export class KycService {
     // D2: only when a tenant in the caller's scope has gifsyRejectFastTrack ON (else no query, no key).
     const fastTrackById = (await this.fastTrackInScope(user))
       ? await loadKycFastTrackMap(this.prisma, submissions.map((s) => s.id))
+      : null;
+
+    // Government Registration Document (§6.7) — same scope rule as the review dump.
+    const govRegByRow = (await govRegistrationInScope(this.prisma, this.tenant, user))
+      ? await this.govRegistrationForRows(
+          submissions.map((s) => ({
+            id: s.id,
+            clientId: s.user.clientId,
+            proposedPartner: s.proposedPartner,
+            liveGstNumber: s.partner?.gstNumber ?? null,
+            parentId: s.partner?.outlets[0]?.parentId ?? null,
+            partnerId: s.partnerId,
+            liveType: s.partner?.gstRegistrationType ?? null,
+            livePan: s.partner?.panNumber ?? null,
+            verificationItems: s.verificationItems,
+          })),
+          { perRowFlag: false },
+        )
       : null;
 
     const rows: RejectedKycRow[] = submissions.map((s) => {
@@ -6751,6 +8187,7 @@ export class KycService {
         ifscCode: p?.ifscCode ?? undefined,
         upiId: p?.upiId ?? undefined,
         ...(fastTrackById ? { fastTrack: fastTrackById.get(s.id) ?? null } : {}),
+        ...(govRegByRow ? { govRegistration: govRegByRow.get(s.id) ?? null } : {}),
       };
     });
 
@@ -6763,6 +8200,68 @@ export class KycService {
    * row must resolve its label against ITS OWN tenant's config. Tenants with no displayName
    * contribute an empty inner map ⇒ `labelFor` falls back to the original name ⇒ byte-identical.
    */
+  /**
+   * §6.7 — Government Registration Document summaries for a page of rows (review queue / dump / rejected export):
+   * ONE flags query (only with `perRowFlag` — the queue decides per row by that row's tenant) + ONE documents query.
+   * `inherited` = the GST_DOCUMENT item was seeded GROUP_INHERITED at create (no extra query). `invoiceGstinSource`:
+   * OWN with an own effective GSTIN; with `resolveGroup`, GROUP when grouped under a group GSTIN (one resolve per
+   * distinct group); else NONE. Unmasked — these readers are Gifsy operators (the exports follow GSTIN, §8.4).
+   */
+  private async govRegistrationForRows(
+    rows: {
+      id: string;
+      clientId: string | null;
+      proposedPartner: Prisma.JsonValue | null;
+      liveGstNumber: string | null;
+      parentId: string | null;
+      partnerId: string | null;
+      liveType: string | null;
+      livePan: string | null;
+      verificationItems: { fieldKey: KycFieldKey; source: string | null }[];
+    }[],
+    opts: { perRowFlag: boolean },
+  ): Promise<Map<string, GovRegistrationSummary>> {
+    const out = new Map<string, GovRegistrationSummary>();
+    let target = rows;
+    if (opts.perRowFlag) {
+      const flags = await loadGovRegistrationFlags(
+        this.prisma,
+        rows.map((r) => r.clientId).filter((c): c is string => !!c),
+      );
+      target = rows.filter((r) => !!r.clientId && flags.get(r.clientId) === true);
+    }
+    if (target.length === 0) return out;
+    const docsById = await loadGovRegistrationDocs(this.prisma, target.map((r) => r.id));
+    const groupGstinCache = new Map<string, GroupGstin | null>();
+    for (const r of target) {
+      const gstin = effectiveGstinOf(r.proposedPartner, r.liveGstNumber);
+      const docs = docsById.get(r.id) ?? [];
+      // Audit #7: the invoice resolver's real answer (one group lookup per distinct group, self-exclusion per row).
+      const invoiceGstinSource: GovRegistrationSummary['invoiceGstinSource'] = r.clientId
+        ? await this.invoiceGstinSourceFor(
+            this.prisma,
+            {
+              clientId: r.clientId,
+              partnerId: r.partnerId,
+              parentId: r.parentId,
+              proposedPartner: r.proposedPartner,
+              liveGstNumber: r.liveGstNumber,
+              liveType: r.liveType,
+              livePan: r.livePan,
+            },
+            groupGstinCache,
+          )
+        : gstin
+          ? 'OWN'
+          : 'NONE';
+      const isGstType = govRegistrationFromDocs(docs, gstin).type === 'GST_CERTIFICATE';
+      const inherited =
+        isGstType && r.verificationItems.some((i) => i.fieldKey === 'GST_DOCUMENT' && i.source === 'GROUP_INHERITED');
+      out.set(r.id, govRegistrationFromDocs(docs, gstin, { inherited, invoiceGstinSource }));
+    }
+    return out;
+  }
+
   private async loadTypeDisplayByClient(clientIds: (string | null | undefined)[]): Promise<Map<string, Map<string, string>>> {
     const distinct = Array.from(new Set(clientIds.filter((c): c is string => !!c)));
     const byClient = new Map<string, Map<string, string>>();
@@ -6802,7 +8301,7 @@ export class KycService {
    * the IAM/signing layer (or a per-doc redirect endpoint). Fails CLOSED meanwhile.
    */
   private async resolveDumpDocuments(
-    docs: { documentType: string; fileUrl: string; fileKey: string; fileName: string | null }[],
+    docs: { documentType: string; fileUrl: string; fileKey: string; fileName: string | null; createdAt?: Date }[],
   ): Promise<KycReviewDumpEntry['documents']> {
     const sign = async (
       d?: { fileUrl: string; fileKey: string },
@@ -6827,8 +8326,17 @@ export class KycService {
     const legacyBoard = others.find((d) => /board|store/i.test(d.fileName ?? ''));
     const legacyDecl = others.find((d) => d !== legacyBoard && /declar|self/i.test(d.fileName ?? ''));
 
+    // Government Registration Document (§6.7): the GST certificate column = GST_CERTIFICATE ?? the NEWEST GOVREG_*
+    // document. Flag-OFF tenants never hold a GOVREG_* row (§5.1) → identical output.
+    const newestGovReg = docs
+      .filter((d) => isNonGstGovRegType(d.documentType))
+      .reduce<(typeof docs)[number] | undefined>(
+        (best, d) => (!best || (d.createdAt?.getTime() ?? 0) >= (best.createdAt?.getTime() ?? 0) ? d : best),
+        undefined,
+      );
+
     return {
-      gstCertificateUrl: await sign(byType('GST_CERTIFICATE')),
+      gstCertificateUrl: await sign(byType('GST_CERTIFICATE') ?? newestGovReg),
       addressDocUrl: await sign(byType('SHOP_ESTABLISHMENT') ?? byType('TRADE_LICENSE')),
       selfDeclarationUrl: await sign(byType('SELF_DECLARATION') ?? legacyDecl),
       boardPhotoUrl: await sign(byType('STORE_BOARD_PHOTO') ?? legacyBoard),

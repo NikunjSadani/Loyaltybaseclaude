@@ -35,6 +35,16 @@ import { resolveTenantFeatures } from '../common/tenant-features.helper';
 import { pickDeliveryDefaults } from '../partner/delivery-defaults.helper';
 import { mapBounded } from '../common/map-bounded';
 import { NOT_INTERESTED_IN_FLIGHT_STATUSES } from '../kyc/kyc-not-interested.constants';
+import {
+  govRegistrationFromDocs,
+  isGovRegistrationEnabled,
+  type GovRegistrationDocType,
+} from '../common/gov-registration';
+import { loadGovRegistrationDocs } from '../kyc/gov-registration-scope';
+import { govRegAcceptedSubmissionWhere } from '../kyc/gov-registration-uniqueness';
+
+/** The re-entry statuses existingKyc is built for (mirrors the RE_ENTRY list in buildOutlets). */
+const GOV_REG_RE_ENTRY_STATUSES: string[] = ['DRAFT', 'REJECTED', 'RE_UPLOAD_REQUIRED', 'RESUBMISSION_REQUIRED', 'RE_KYC_REQUIRED'];
 
 /**
  * Relation filter that FULLY hides admin-PARKED outlets from sales reps: an outlet whose
@@ -2689,6 +2699,66 @@ export class SalesService {
       }),
     );
 
+    // Government Registration Document (KYC-GOV-REGISTRATION-DESIGN.md §4.5 / §6.7): the re-entry pre-fill source for
+    // the registration type / number / name — ONLY for a flag-ON tenant (one features read, fail-soft → OFF; then one
+    // documents query for the re-entry rows' latest submissions). Flag OFF → no key on existingKyc (byte-identical).
+    //  - the flag is read STRICTLY (audit round 2 #6) and only when a re-entry row exists: a failed read is a 503
+    //    "Couldn't load KYC settings — retry", never a silent OFF that would drop the pre-fill;
+    //  - the pre-fill source is the partner's LAST ACCEPTED submission (the same rule as KycService.planGovRegistration
+    //    — UI audit B), falling back to its latest submission.
+    const reEntryPartners = filtered
+      .map((a) => a.outlet!)
+      .filter((o) => {
+        const latest = o.partner?.kycSubmissions[0] ?? null;
+        return (
+          !!o.partner &&
+          (isReKycActionable(o.reKycFlags, latest?.status) ||
+            (!!latest && GOV_REG_RE_ENTRY_STATUSES.includes(latest.status)))
+        );
+      })
+      .map((o) => o.partner!);
+    // Round 3 #2 + UI audit A: a FRESH, uncached client.features read (the same source KycService.create uses; an
+    // unknown / inactive client = its stored value, absent → OFF). A genuine DB error never 503s the whole list (it
+    // would break every tenant's reps): the re-entry rows are marked `existingKyc.govRegistrationUnavailable: true`
+    // and the form blocks with Retry.
+    let govRegOn = false;
+    let govRegUnavailable = false;
+    if (reEntryPartners.length > 0) {
+      try {
+        const c = await this.prisma.client.findUnique({ where: { id: clientId }, select: { features: true } });
+        govRegOn = isGovRegistrationEnabled(c?.features);
+      } catch {
+        govRegUnavailable = true;
+      }
+    }
+    let govRegSourceSubmission: Map<string, string> | null = null; // partnerId → the pre-fill submission id
+    let govRegDocsBySubmission: Awaited<ReturnType<typeof loadGovRegistrationDocs>> | null = null;
+    if (govRegOn) {
+      // Round 4: the pre-fill reads fail like the flag read — the list is still returned and the re-entry rows are
+      // marked `govRegistrationUnavailable` (the form blocks with Retry), never a failed list.
+      try {
+        const accepted = await this.prisma.kycSubmission.findMany({
+          where: { partnerId: { in: reEntryPartners.map((p) => p.id) }, ...govRegAcceptedSubmissionWhere() },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          select: { id: true, partnerId: true },
+        });
+        const source = new Map<string, string>();
+        for (const s of accepted ?? []) {
+          if (s.partnerId && !source.has(s.partnerId)) source.set(s.partnerId, s.id);
+        }
+        for (const p of reEntryPartners) {
+          const latestId = p.kycSubmissions[0]?.id;
+          if (!source.has(p.id) && latestId) source.set(p.id, latestId);
+        }
+        govRegDocsBySubmission = await loadGovRegistrationDocs(this.prisma, [...source.values()]);
+        govRegSourceSubmission = source;
+      } catch {
+        govRegSourceSubmission = null;
+        govRegDocsBySubmission = null;
+        govRegUnavailable = true;
+      }
+    }
+
     return (
       filtered
         .map((a) => {
@@ -2759,6 +2829,34 @@ export class SalesService {
                       : partner.bankAccountNumber?.trim()
                         ? ('bank' as const)
                         : null,
+                  // Flag-ON tenants only: the latest submission's registration document ({type, number, name}, FULL
+                  // values like gstNumber here); none + a GSTIN → GST Certificate; none + no GSTIN → null (legacy).
+                  ...(govRegUnavailable ? { govRegistrationUnavailable: true as const } : {}),
+                  ...(govRegDocsBySubmission
+                    ? {
+                        // { type, number, name, priorGstness } — legacy (no prior registration doc AND no GSTIN) →
+                        // type null + priorGstness null, so the form offers every type (UI audit B). priorGstness
+                        // matches the server's GST ↔ non-GST switch rule (rule 8 skips a legacy prior).
+                        govRegistration: ((): {
+                          type: GovRegistrationDocType | null;
+                          number: string | null;
+                          name: string | null;
+                          priorGstness: 'GST' | 'NON_GST' | null;
+                        } => {
+                          const sourceId = govRegSourceSubmission?.get(partner.id);
+                          const g = govRegistrationFromDocs(
+                            (sourceId ? govRegDocsBySubmission.get(sourceId) : undefined) ?? [],
+                            partner.gstNumber ?? null,
+                          );
+                          return {
+                            type: g.type,
+                            number: g.number,
+                            name: g.name,
+                            priorGstness: g.type == null ? null : g.isGst ? 'GST' : 'NON_GST',
+                          };
+                        })(),
+                      }
+                    : {}),
                 }
               : null;
 

@@ -3697,6 +3697,249 @@ describe('CreditsService', () => {
       expect(mockTx.creditPayoutDownload.create.mock.calls[0][0].data.totalAmountPaise).toBe(BigInt(11000000));
     });
 
+    // ── KYC-GOV-REGISTRATION-DESIGN.md §9.3 / §11.4-8: the TDS invoice paths use the group-GSTIN resolver ──────
+    describe('§11.4-8 TDS invoice on the GROUP GSTIN (kycGovRegistrationDoc)', () => {
+      /** A grouped, non-GST REGULAR child (PAN ABCDE1234F) whose parent holds `parentGstin`. */
+      function groupedChild() {
+        const o = bankOutlet('INDIVIDUAL', 'REGULAR', null) as any;
+        o.parentId = 'PARENT';
+        o.partner.panNumber = 'ABCDE1234F';
+        return o;
+      }
+      async function grossUpPaid(opts: {
+        flagOn: boolean;
+        parentGstin: string | null;
+        /** D2: the group's type (set by an approved outlet holding the group GSTIN); null = not set yet. */
+        groupType?: 'REGULAR' | 'COMPOSITE' | null;
+        amountPaise?: bigint;
+        /** D1b: an earlier invoice of O1 for the month (its snapshot = the frozen identity). */
+        earlier?: Record<string, unknown>;
+        /** The child's OWN GSTIN (e.g. a re-KYC approved mid-month). */
+        ownGstin?: string;
+      }) {
+        const groupType = opts.groupType === undefined ? 'REGULAR' : opts.groupType;
+        const members = opts.parentGstin && groupType
+          ? [{ id: 'm-gst', gstNumber: opts.parentGstin, gstRegistrationType: groupType, kycSubmissions: [{ approvedAt: new Date('2026-01-01') }] }]
+          : [];
+        const extra = {
+          client: { findUnique: jest.fn(async () => ({ features: opts.flagOn ? { kycGovRegistrationDoc: true } : {} })) },
+          findFirst: jest.fn(async () => (opts.parentGstin ? { id: 'PARENT-P', gstNumber: opts.parentGstin, partnerCode: 'PAR-001', gstRegistrationType: null } : null)),
+          freeze: jest.fn(async (_a?: any) => (opts.earlier ? { snapshot: opts.earlier } : null)),
+          // D1b batched freeze lookup (where.outletCode.in) vs the plan's prior-TDS-invoice read (where.invoiceKind).
+          freezeMany: jest.fn(async (a?: any) =>
+            a?.where?.outletCode?.in ? (opts.earlier ? a.where.outletCode.in.map((outletCode: string) => ({ outletCode, snapshot: opts.earlier })) : []) : [],
+          ),
+          auditFindMany: jest.fn(async (_a?: any) => [] as any[]),
+        };
+        // resolveGroupGstin's member read (where.outlets) vs the plan's PAN read on the same delegate.
+        const membersOr = (fallback: (a: any) => unknown) => async (a: any) => (a?.where?.outlets ? members : fallback(a));
+        const prevTxFindMany = mockTx.channelPartner.findMany.getMockImplementation();
+        const prevPrismaFindMany = mockPrisma.channelPartner.findMany.getMockImplementation();
+        const prevPrismaFindFirst = mockPrisma.channelPartner.findFirst;
+        (mockTx as any).client = extra.client;
+        (mockTx.channelPartner as any).findFirst = extra.findFirst;
+        (mockTx.autoInvoice as any).findFirst = extra.freeze;
+        (mockPrisma as any).client = extra.client;
+        (mockPrisma.channelPartner as any).findFirst = extra.findFirst;
+        const prevPrismaAutoInvoice = (mockPrisma as any).autoInvoice;
+        (mockPrisma as any).autoInvoice = { ...(prevPrismaAutoInvoice ?? {}), findFirst: extra.freeze, findMany: extra.freezeMany };
+        (mockTx.auditLog as any).findMany = extra.auditFindMany;
+        try {
+          mockPrisma.creditField.findMany.mockResolvedValue([{ id: 'f-vis' }]);
+          mockPrisma.creditPayoutEntry.findMany.mockResolvedValue([visEntry(opts.amountPaise ?? 11000000n, 'GROSS_UP')]);
+          mockPrisma.outlet.findMany.mockResolvedValue([opts.ownGstin ? (() => { const o = groupedChild(); o.partner.gstNumber = opts.ownGstin; return o; })() : groupedChild()]);
+          mockTx.creditPayoutEntry.findMany.mockResolvedValue([]);
+          mockTx.outlet.findMany.mockResolvedValue([{ outletCode: 'O1', clientId: 'deoleo', partnerId: 'p1' }]);
+          mockTx.channelPartner.findMany.mockImplementation(membersOr(() => [{ id: 'p1', panNumber: 'ABCDE1234F' }]) as never);
+          mockPrisma.channelPartner.findMany.mockImplementation(membersOr(() => []) as never);
+          mockTx.tdsRecoveryEntry.findMany.mockResolvedValue([]);
+          mockTx.autoInvoice.findMany.mockImplementation(extra.freezeMany as never);
+          mockPrisma.creditPayoutDownload.count.mockResolvedValue(0);
+          mockTx.creditPayoutDownload.create.mockResolvedValue({ id: 'd1', downloadCode: 'PD-2026-05-777' });
+          const download = (await service.createPayoutDownload(gifsy, { period: '2026-05', groupType: PayoutGroupType.SEPARATE, fieldId: 'f-vis', fieldName: 'Visibility' })) as any;
+          const res = await payNow('2026-05');
+          return { res, extra, download };
+        } finally {
+          delete (mockTx as any).client;
+          delete (mockTx.channelPartner as any).findFirst;
+          delete (mockTx.autoInvoice as any).findFirst;
+          delete (mockTx.auditLog as any).findMany;
+          mockTx.autoInvoice.findMany.mockReset().mockResolvedValue([]);
+          delete (mockPrisma as any).client;
+          (mockPrisma.channelPartner as any).findFirst = prevPrismaFindFirst;
+          if (prevPrismaAutoInvoice === undefined) delete (mockPrisma as any).autoInvoice;
+          else (mockPrisma as any).autoInvoice = prevPrismaAutoInvoice;
+          if (prevTxFindMany) mockTx.channelPartner.findMany.mockImplementation(prevTxFindMany);
+          else mockTx.channelPartner.findMany.mockReset().mockResolvedValue([]);
+          if (prevPrismaFindMany) mockPrisma.channelPartner.findMany.mockImplementation(prevPrismaFindMany);
+          else mockPrisma.channelPartner.findMany.mockReset();
+        }
+      }
+      const paidFlagAudits = () =>
+        mockTx.auditLog.create.mock.calls.map((c: any[]) => c[0].data).filter((d: any) => d.entityType === 'INVOICE_GST_FLAGS');
+
+      it('ON + group GSTIN with the same PAN → the TDS invoice is issued on the GROUP GSTIN with the source keys', async () => {
+        const { res } = await grossUpPaid({ flagOn: true, parentGstin: '27ABCDE1234F1Z5' });
+        expect(mockInvoicesService.createTdsInvoice).toHaveBeenCalledWith(
+          mockTx,
+          expect.objectContaining({
+            panNumber: 'ABCDE1234F', gstNumber: '27ABCDE1234F1Z5', gstRegistrationType: 'REGULAR',
+            gstinSource: 'GROUP', gstinSourcePartnerId: 'PARENT-P', businessName: 'A Ent',
+          }),
+        );
+        expect(res.gstFlags).toBeUndefined();
+      });
+
+      it('ON + group GSTIN with a DIFFERENT PAN → issued without GST and FLAGGED in the paid result', async () => {
+        const { res } = await grossUpPaid({ flagOn: true, parentGstin: '27PQRST6789K1Z5' });
+        const args = (mockInvoicesService.createTdsInvoice.mock.calls as any[])[0][1];
+        expect(args.gstNumber).toBeNull();
+        expect('gstinSource' in args).toBe(false);
+        expect(res.gstFlags).toEqual([{ outletCode: 'O1', reason: expect.stringMatching(/^TDS invoice issued without GST — .*does not match/) }]);
+        // The loss reason is stored on the TDS invoice snapshot (D1b re-flag) …
+        expect(args.gstinFlagReason).toMatch(/does not match/);
+        // … and durably on an INVOICE_GST_FLAGS audit row keyed by the payout file (audit C).
+        expect(paidFlagAudits()).toEqual([
+          expect.objectContaining({ action: 'EXPORT', entityId: 'd1', actorId: null, metadata: { clientId: 'deoleo', source: 'PAID', period: '2026-05', flags: res.gstFlags!.map((f: any) => ({ ...f, period: '2026-05', invoiceKind: 'TDS' })) } }),
+        ]);
+      });
+
+      it('owner 2026-11-28: PARENT-sourced group GSTIN with no type → TDS invoice without GST, flagged "Gifsy must set it on the parent"', async () => {
+        const { res } = await grossUpPaid({ flagOn: true, parentGstin: '27ABCDE1234F1Z5', groupType: null });
+        const args = (mockInvoicesService.createTdsInvoice.mock.calls as any[])[0][1];
+        expect(args.gstNumber).toBeNull();
+        expect(res.gstFlags).toEqual([{ outletCode: 'O1', reason: "TDS invoice issued without GST — Parent PAR-001's GST Registration Type isn't set — Gifsy must set Regular/Composition on the parent" }]);
+      });
+
+      it('A: a COMPOSITION group → the TDS invoice carries the group GSTIN as Composition (no GST) and is NOT flagged', async () => {
+        const { res, download } = await grossUpPaid({ flagOn: true, parentGstin: '27ABCDE1234F1Z5', groupType: 'COMPOSITE' });
+        expect(mockInvoicesService.createTdsInvoice).toHaveBeenCalledWith(mockTx, expect.objectContaining({ gstNumber: '27ABCDE1234F1Z5', gstRegistrationType: 'COMPOSITE', gstinSource: 'GROUP' }));
+        expect(res.gstFlags).toBeUndefined();
+        expect('invoiceGstFlags' in download).toBe(false);
+        expect(paidFlagAudits()).toHaveLength(0);
+      });
+
+      it('D1b: the TDS invoice of an outlet + month already invoiced reuses THAT GSTIN (never a second GSTIN in the month)', async () => {
+        await grossUpPaid({
+          flagOn: true, parentGstin: '27ABCDE1234F1Z5',
+          earlier: { retailerGstin: '19ABCDE1234F1Z5', gstRegistrationType: 'REGULAR', retailerGstinSource: 'GROUP', retailerGstinSourcePartnerId: 'OLD-SRC' },
+        });
+        expect(mockInvoicesService.createTdsInvoice).toHaveBeenCalledWith(
+          mockTx,
+          expect.objectContaining({ gstNumber: '19ABCDE1234F1Z5', gstinSource: 'GROUP', gstinSourcePartnerId: 'OLD-SRC' }),
+        );
+      });
+
+      it('round 3 money #1 — own GSTIN wins at PAID: month first invoiced on the group GSTIN, own REGULAR 27… approved since → TDS invoice on the OWN GSTIN, no source / flag', async () => {
+        const { res } = await grossUpPaid({
+          flagOn: true, parentGstin: '19ABCDE1234F1Z5', ownGstin: '27ABCDE1234F1Z5',
+          earlier: { retailerGstin: '19ABCDE1234F1Z5', gstRegistrationType: 'REGULAR', retailerGstinSource: 'GROUP', retailerGstinSourcePartnerId: 'PARENT-P' },
+        });
+        const args = (mockInvoicesService.createTdsInvoice.mock.calls as any[])[0][1];
+        expect([args.gstNumber, args.gstRegistrationType]).toEqual(['27ABCDE1234F1Z5', 'REGULAR']);
+        expect('gstinSource' in args || 'gstinFlagReason' in args).toBe(false);
+        expect(res.gstFlags).toBeUndefined();
+      });
+      it('round 2 item 4: TDS at PAID on a frozen GROUP GSTIN whose PAN ≠ the payee PAN snapshot → no GSTIN, no GST, flagged', async () => {
+        const { res } = await grossUpPaid({
+          flagOn: true, parentGstin: '27ABCDE1234F1Z5',
+          earlier: { retailerGstin: '19PQRST6789K1Z5', gstRegistrationType: 'REGULAR', retailerGstinSource: 'GROUP', retailerGstinSourcePartnerId: 'OLD-SRC' },
+        });
+        const args = (mockInvoicesService.createTdsInvoice.mock.calls as any[])[0][1];
+        // Body ₹1,111 (111100 paise) with NO GSTIN → no GST on it.
+        expect([args.bodyPaise, args.gstNumber, 'gstinSource' in args]).toEqual([111100n, null, false]);
+        expect(res.gstFlags).toEqual([{ outletCode: 'O1', reason: expect.stringMatching(/^TDS invoice issued without GST — the PAN being invoiced \(…234F\) does not match the PAN inside the GSTIN this month's invoices use \(…789K\)/) }]);
+      });
+
+      it('round 2 items 1+7: a flagged first invoice of the month is NOT frozen at PAID; the freeze read is ONE batched query', async () => {
+        const { extra } = await grossUpPaid({ flagOn: true, parentGstin: '27ABCDE1234F1Z5', earlier: { retailerGstin: null, gstRegistrationType: 'REGULAR', retailerGstinFlag: 'old reason' } });
+        expect(mockInvoicesService.createTdsInvoice).toHaveBeenCalledWith(mockTx, expect.objectContaining({ gstNumber: '27ABCDE1234F1Z5', gstinSource: 'GROUP' }));
+        expect(extra.freeze).not.toHaveBeenCalled(); // never a per-outlet findFirst
+        expect(extra.freezeMany.mock.calls.filter((c: any[]) => c[0]?.where?.outletCode?.in)).toHaveLength(2); // download (prisma) + paid (tx)
+      });
+
+      it('D: a flagged outlet whose PAN stays BELOW the 194C threshold gets no TDS invoice → never listed at the download or when paid', async () => {
+        const { res, download } = await grossUpPaid({ flagOn: true, parentGstin: '27PQRST6789K1Z5', amountPaise: 2000000n }); // ₹20,000
+        expect(mockInvoicesService.createTdsInvoice).not.toHaveBeenCalled();
+        expect('invoiceGstFlags' in download).toBe(false);
+        expect(gstFlagAudits()).toHaveLength(0);
+        expect(res.gstFlags).toBeUndefined();
+        expect(paidFlagAudits()).toHaveLength(0);
+      });
+
+      const gstFlagAudits = () =>
+        mockTx.auditLog.create.mock.calls.map((c: any[]) => c[0].data).filter((d: any) => d.entityType === 'PAYOUT_DOWNLOAD_INVOICE_GST_FLAGS');
+
+      it('bank download: a flagged 194C GROSS-UP outlet is listed under invoiceGstFlags (service result + audit row → summary JSON)', async () => {
+        const { download } = await grossUpPaid({ flagOn: true, parentGstin: '27PQRST6789K1Z5' });
+        const expected = [{ outletCode: 'O1', reason: expect.stringMatching(/^TDS invoice \(raised when paid\) will be issued without GST — .*does not match/) }];
+        expect(download.invoiceGstFlags).toEqual(expected);
+        const audits = gstFlagAudits();
+        expect(audits).toHaveLength(1);
+        expect(audits[0]).toMatchObject({ action: 'EXPORT', entityId: 'd1', actorId: gifsy.sub, metadata: { clientId: 'deoleo', downloadCode: expect.any(String), period: '2026-05', flags: expected } });
+
+        // The payout screen's JSON summary (GET …/payout-downloads/:id/summary) carries the same list.
+        mockPrisma.creditPayoutDownload.findFirst.mockResolvedValueOnce({ id: 'd1', downloadCode: 'PD-2026-05-777', period: '2026-05', downloadedAt: new Date('2026-05-31T00:00:00Z'), createdAt: new Date('2026-05-31T00:00:00Z') });
+        const findMany = jest.fn(async (_a: any) => [{ entityType: 'PAYOUT_DOWNLOAD_INVOICE_GST_FLAGS', metadata: JSON.parse(JSON.stringify(audits[0].metadata)) }]);
+        (mockPrisma as any).auditLog = { findMany };
+        try {
+          const summary = await service.payoutDownloadSummary(gifsy, { id: 'd1' });
+          expect(summary?.invoiceGstFlags).toEqual([{ outletCode: 'O1', reason: download.invoiceGstFlags[0].reason }]);
+          expect(findMany.mock.calls[0][0].where.entityType.in).toContain('PAYOUT_DOWNLOAD_INVOICE_GST_FLAGS');
+        } finally {
+          delete (mockPrisma as any).auditLog;
+        }
+      });
+
+      it('bank download: matched group GSTIN or flag OFF → no invoiceGstFlags key, no audit row; summary JSON keys unchanged', async () => {
+        for (const opts of [{ flagOn: true, parentGstin: '27ABCDE1234F1Z5' }, { flagOn: false, parentGstin: '27PQRST6789K1Z5' }]) {
+          mockTx.auditLog.create.mockClear();
+          const { download } = await grossUpPaid(opts);
+          expect('invoiceGstFlags' in download).toBe(false);
+          expect(gstFlagAudits()).toHaveLength(0);
+        }
+        mockPrisma.creditPayoutDownload.findFirst.mockResolvedValueOnce({ id: 'd1', downloadCode: 'PD-1', period: '2026-05', downloadedAt: new Date('2026-05-31T00:00:00Z'), createdAt: new Date('2026-05-31T00:00:00Z') });
+        (mockPrisma as any).auditLog = { findMany: jest.fn(async () => []) };
+        try {
+          const summary = await service.payoutDownloadSummary(gifsy, { id: 'd1' });
+          expect(Object.keys(summary!).sort()).toEqual(['createdAt', 'downloadCode', 'downloadId', 'period', 'reversalHeld', 'tdsAdjustments', 'tdsCreditApplied']);
+        } finally {
+          delete (mockPrisma as any).auditLog;
+        }
+      });
+
+      it('OFF → today’s args exactly (no group lookup, no source keys, no gstFlags)', async () => {
+        const { res, extra } = await grossUpPaid({ flagOn: false, parentGstin: '27ABCDE1234F1Z5' });
+        const args = (mockInvoicesService.createTdsInvoice.mock.calls as any[])[0][1];
+        expect(args.gstNumber).toBeNull();
+        expect(args.gstRegistrationType).toBe('REGULAR');
+        expect('gstinSource' in args).toBe(false);
+        expect('gstinSourcePartnerId' in args).toBe(false);
+        expect(extra.findFirst).not.toHaveBeenCalled();
+        expect(Object.keys(res).sort()).toEqual(['invoices', 'recoveryRows']);
+      });
+    });
+
+    it('§14-3: the confirm response lists invoiceGstFlags ONLY when invoice-at-confirm flagged an outlet', async () => {
+      mockTenantSettings.resolveTdsPolicy.mockResolvedValue({ section: 'SEC_194C', methodology: 'DEDUCT' });
+      mockPrisma.creditField.findMany.mockResolvedValue([{ id: 'f-vis' }]);
+      const batch = () => ({
+        id: 'b1', status: 'PENDING_CONFIRM', period: '2026-05', uploadedBy: 'admin1',
+        totalOutlets: 1, totalPoints: 0, totalPayoutPaise: BigInt(0),
+        rows: [{ outletId: 'O1', outletName: 'A', fieldId: 'f-vis', fieldName: 'Visibility', amount: 10000, narration: '', awardType: 'PAYOUT', status: 'OK' }],
+      });
+      mockPrisma.creditBatch.findFirst.mockResolvedValue(batch());
+      const flags = [{ outletCode: 'O1', reason: 'Invoiced without GST — x' }];
+      (mockInvoicesService.generateForBatch as jest.Mock).mockResolvedValueOnce({ generated: 1, linked: 0, skipped: [], gstFlags: flags });
+      const on = (await service.confirmBatch(admin, 'b1')) as any;
+      expect(on.invoiceGstFlags).toEqual(flags);
+
+      mockPrisma.creditBatch.findFirst.mockResolvedValue(batch());
+      mockInvoicesService.generateForBatch.mockResolvedValueOnce({ generated: 1, linked: 0, skipped: [] });
+      const off = (await service.confirmBatch(admin, 'b1')) as any;
+      expect('invoiceGstFlags' in off).toBe(false);
+    });
+
     it('FIX-1: monthly-incremental — period-2 top-up raises only the DELTA; the two bodies sum to grossUp(full base)', async () => {
       // Period 2 pays another ₹1,10,000 (cumulative ₹2,20,000). Period-1 already invoiced 111100
       // (recovery ledger). dueNow = grossUp(₹2.2L, 1/99) = 222200; delta = 222200 − 111100 = 111100.

@@ -9,6 +9,8 @@
  */
 import { loadHolidaySet } from '../../../common/holiday-calendar';
 import { KycService, type KycExportCursor } from '../../../kyc/kyc.service';
+import { govRegistrationInScope } from '../../../kyc/gov-registration-scope';
+import { TenantService } from '../../../tenant/tenant.service';
 import {
   kycDumpColumnWidths,
   kycReviewDumpCells,
@@ -16,10 +18,21 @@ import {
   rejectedKycCells,
   rejectedKycHeaders,
 } from '../../../kyc/kyc-review-dump';
-import type { ExportKindDef } from '../../export-kinds';
+import type { ExportKindDef, ExportRunContext } from '../../export-kinds';
 import { BATCH1_PAGE_SIZE } from './common';
 
 type NoParams = Record<string, never>;
+
+/**
+ * Government Registration Document layout switch (KYC-GOV-REGISTRATION-DESIGN.md §10, decisions 13/14): true iff a
+ * `kycGovRegistrationDoc` tenant is in the requester's scope (an un-assumed Gifsy owner: ANY tenant). Then the whole
+ * file uses the renamed doc/field headers + two trailing columns; a flag-OFF-only scope (Deoleo) is byte-identical.
+ * Fails CLOSED (false) on a read error — never changes a flag-OFF file.
+ */
+function govRegInScope(ctx: ExportRunContext): Promise<boolean> {
+  const tenant = ctx.moduleRef.get(TenantService, { strict: false });
+  return govRegistrationInScope(ctx.prisma, tenant, ctx.user);
+}
 
 /** Gifsy-only, like both endpoints: @Roles('GIFSY_ADMIN') + @RequirePermission('kyc:read'). */
 const KYC_DUMP_ACCESS = { roles: ['GIFSY_ADMIN'], permission: 'kyc:read' } as const;
@@ -42,12 +55,13 @@ export const KYC_REVIEW_DUMP_KIND: ExportKindDef<NoParams> = {
     // Trailing "Routing" column ONLY when a gifsyRejectFastTrack tenant is in the requester's scope (Bajaj); a
     // flag-off-only scope (Deoleo) gets exactly the established 40 columns.
     const routing = await kyc.fastTrackInScope(ctx.user);
-    const headers = kycReviewDumpHeaders(routing);
+    const govReg = await govRegInScope(ctx);
+    const headers = kycReviewDumpHeaders(routing, govReg);
     const sheet = await out.addSheet('KYC Review Dump', headers, { widths: kycDumpColumnWidths(headers) });
     let after: KycExportCursor | null = null;
     do {
       const page = await kyc.reviewDumpPage(ctx.user, after, BATCH1_PAGE_SIZE);
-      for (const e of page.entries) await sheet.addRow(kycReviewDumpCells(e, routing));
+      for (const e of page.entries) await sheet.addRow(kycReviewDumpCells(e, routing, govReg));
       after = page.next;
     } while (after);
     return { rowCount: sheet.rowCount };
@@ -70,12 +84,13 @@ export const KYC_REJECTED_KIND: ExportKindDef<NoParams> = {
     const holidays = await loadHolidaySet(ctx.prisma);
     // Trailing "Routing" column ONLY when a gifsyRejectFastTrack tenant is in the requester's scope.
     const routing = await kyc.fastTrackInScope(ctx.user);
-    const headers = rejectedKycHeaders(routing);
+    const govReg = await govRegInScope(ctx); // same renames + trailing columns as the review dump (§14-2)
+    const headers = rejectedKycHeaders(routing, govReg);
     const sheet = await out.addSheet('Rejected Outlets', headers, { widths: kycDumpColumnWidths(headers) });
     let after: KycExportCursor | null = null;
     do {
       const page = await kyc.rejectedExportPage(ctx.user, after, BATCH1_PAGE_SIZE, holidays);
-      for (const r of page.rows) await sheet.addRow(rejectedKycCells(r, routing));
+      for (const r of page.rows) await sheet.addRow(rejectedKycCells(r, routing, govReg));
       after = page.next;
     } while (after);
     return { rowCount: sheet.rowCount };

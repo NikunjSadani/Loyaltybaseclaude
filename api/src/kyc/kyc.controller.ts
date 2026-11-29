@@ -32,6 +32,7 @@ import {
   GstDetailsDto,
   ListKycQueryDto,
   NotInterestedKycDto,
+  ParentGstRegistrationTypeDto,
   RejectKycDto,
   ReKycDto,
   SendConsentOtpDto,
@@ -352,6 +353,22 @@ export class KycController {
     @Body() dto: ReKycDto,
   ) {
     return this.kyc.reKyc(user, id, dto);
+  }
+
+  /**
+   * POST /v1/kyc/parents/:parentId/gst-registration-type — Government Registration Document, owner decision
+   * 2026-11-28 (parent type). Gifsy sets REGULAR / COMPOSITE on a PARENT whose GSTIN is the group's invoicing GSTIN
+   * and that no member holds with a type. Body: { gstRegistrationType: 'REGULAR' | 'COMPOSITE' }. Audit-logged.
+   */
+  @Post('parents/:parentId/gst-registration-type')
+  @Roles('GIFSY_ADMIN')
+  @RequirePermission('kyc:gifsy_approve')
+  setParentGstRegistrationType(
+    @CurrentUser() user: JwtPayload,
+    @Param('parentId') parentId: string,
+    @Body() dto: ParentGstRegistrationTypeDto,
+  ) {
+    return this.kyc.setParentGstRegistrationType(user, parentId, dto);
   }
 
   /**

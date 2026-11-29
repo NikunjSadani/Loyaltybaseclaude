@@ -132,6 +132,13 @@ enum KycDocumentType {
   // The dual-signed SO Declaration PDF (SO Declaration KYC variant). See SO-DECLARATION-KYC.md.
   SO_DECLARATION
   OTHER
+  // Government Registration Document (per-tenant flag kycGovRegistrationDoc). Never address-proof types.
+  // Number/name live in KycDocument.metadata. See KYC-GOV-REGISTRATION-DESIGN.md.
+  GOVREG_FSSAI_LICENSE
+  GOVREG_UDYAM_CERTIFICATE
+  GOVREG_TRADE_LICENSE
+  GOVREG_SHOP_ESTABLISHMENT
+  GOVREG_OTHER
 }
 
 enum KycDocumentStatus {

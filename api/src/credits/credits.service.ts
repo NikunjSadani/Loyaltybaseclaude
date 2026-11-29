@@ -36,7 +36,13 @@ export const CREDIT_BATCH_CONFIRM_ENTITY = 'CREDIT_BATCH_CONFIRM';
 /** Marker metadata.kind of a POINTS reversal that UNDOES an upload deduction (UPLOAD-NEGATIVE-DEDUCTIONS-DESIGN.md §6). */
 export const DEDUCTION_UNDO_MARKER_KIND = 'UPLOAD_DEDUCTION_UNDO';
 import { TenantSettingsService } from '../tenant/tenant-settings.service';
-import { InvoicesService } from '../invoices/invoices.service';
+import { InvoicesService, type InvoiceGstFlag } from '../invoices/invoices.service';
+import {
+  createInvoiceGstResolver,
+  recordInvoiceGstFlags,
+  type InvoiceGstinSource,
+  type InvoiceGstResolver,
+} from '../invoices/invoice-gst-identity';
 import {
   deriveFrozenSection,
   computeDeduction,
@@ -186,6 +192,32 @@ interface PartnerTaxInfo {
   ifscCode: string | null;
   outletName: string;
   retailerState: string | null;
+  /**
+   * KYC-GOV-REGISTRATION-DESIGN.md §9.3: `gstNumber` / `gstRegistrationType` above are the RESOLVED invoice identity
+   * (a non-GST group child → its group's GSTIN). Set only when the resolver says so — absent on every OWN / NONE row.
+   */
+  gstinSource?: InvoiceGstinSource;
+  gstinSourcePartnerId?: string | null;
+  /** §14-3: the group GSTIN could not be used — the TDS invoice is issued without GST and listed loudly. */
+  gstFlagReason?: string;
+}
+
+/** §9.3: the resolved GST identity fields of a PartnerTaxInfo (keys only when they carry information). */
+async function resolvedTaxGst(
+  resolve: InvoiceGstResolver,
+  clientId: string,
+  partner: { gstNumber: string | null; gstRegistrationType: string | null; panNumber: string | null },
+  outletParentId: string | null | undefined,
+  /** D1b: the outlet + month of the TDS invoice — an already-invoiced month reuses its GSTIN / type. */
+  freeze?: { outletCode: string; period: string },
+): Promise<Pick<PartnerTaxInfo, 'gstNumber' | 'gstRegistrationType' | 'gstinSource' | 'gstinSourcePartnerId' | 'gstFlagReason'>> {
+  const id = await resolve(clientId, partner, outletParentId, freeze);
+  return {
+    gstNumber: id.gstNumber ?? null,
+    gstRegistrationType: id.gstRegistrationType ?? null,
+    ...(id.gstinSource === 'GROUP' ? { gstinSource: 'GROUP' as const, gstinSourcePartnerId: id.gstinSourcePartnerId } : {}),
+    ...(id.flagReason ? { gstFlagReason: id.flagReason } : {}),
+  };
 }
 
 /** Policy round B: one payout entry whose TDS an earlier TDS credit (partly) covered in a bank download. */
@@ -223,6 +255,30 @@ export interface PayoutDownloadSummary {
   reversalHeld: { count: number; paise: number; entries: ReversalHeldEntry[] };
   tdsCreditApplied: { count: number; paise: number; lines: TdsCreditAppliedLine[] };
   tdsAdjustments: { count: number; paise: number; lines: TdsAdjustmentLine[] };
+  /**
+   * KYC-GOV-REGISTRATION-DESIGN.md §14-3: outlets in this file that cannot be invoiced on their group's GSTIN (their
+   * TDS invoice goes out without GST). Present only when non-empty (flag-ON tenants only).
+   */
+  invoiceGstFlags?: InvoiceGstFlag[];
+}
+
+/**
+ * §14-3 for a bank download: the artefact write's own flags + every PREDICTED TDS invoice (audit D — the PAID-basis
+ * plan for this file's 194C payouts, i.e. only PANs that cross the threshold) whose representative outlet is flagged:
+ * that TDS invoice will be issued without GST when the payouts are paid. One item per outlet (first reason kept).
+ */
+function downloadInvoiceGstFlags(
+  artefactFlags: InvoiceGstFlag[] | undefined,
+  predictedTds: Array<{ representative: { outletCode: string; gstFlagReason?: string } }>,
+): InvoiceGstFlag[] {
+  const out = new Map<string, InvoiceGstFlag>();
+  for (const f of artefactFlags ?? []) if (!out.has(f.outletCode)) out.set(f.outletCode, f);
+  for (const gi of predictedTds) {
+    const rep = gi.representative;
+    if (!rep.gstFlagReason || out.has(rep.outletCode)) continue;
+    out.set(rep.outletCode, { outletCode: rep.outletCode, reason: `TDS invoice (raised when paid) will be issued without GST — ${rep.gstFlagReason}` });
+  }
+  return [...out.values()];
 }
 
 /** Paise-number view of a plan's per-entry TDS adjustment → the two call-out lists (credit / hand-back). */
@@ -1422,14 +1478,21 @@ export class CreditsService {
     period: string,
     plan: PayoutTdsPlan,
     downloadId: string,
-  ): Promise<{ invoices: number; recoveryRows: number }> {
+  ): Promise<{ invoices: number; recoveryRows: number; gstFlags?: InvoiceGstFlag[] }> {
     let recoveryRows = 0;
+    // §14-3: TDS invoices issued WITHOUT GST because the group GSTIN could not be used — returned loudly.
+    const gstFlags: InvoiceGstFlag[] = [];
+    // §9.3: one resolver for this write (a bearing client's representative is resolved under THAT client's flag).
+    const resolveGst = plan.grossUpInvoices.length > 0 ? createInvoiceGstResolver(tx) : null;
     // FIX-1: GROSS-UP monthly TOP-UP TDS invoices for the DELTA + the DELTA pro-rata recovery ledger.
     for (const gi of plan.grossUpInvoices) {
       // Audit fix 2026-11-26: the TDS invoice belongs to a client that BEARS the recovery — never to a client that owes
       // none of it (e.g. a DEDUCT payout of client B that tipped the PAN's combined base over the threshold for client A's
       // gross-up payouts must not put A's invoice in B's lists). The paying client keeps it when it bears a share.
-      const { invoiceClientId, rep } = await this.tdsInvoiceOwner(tx, clientId, gi);
+      const { invoiceClientId, rep } = await this.tdsInvoiceOwner(tx, clientId, gi, resolveGst!);
+      if (rep.gstFlagReason) {
+        gstFlags.push({ outletCode: rep.outletCode, reason: `TDS invoice issued without GST — ${rep.gstFlagReason}` });
+      }
       const inv = await this.invoicesService.createTdsInvoice(tx, {
         clientId: invoiceClientId,
         period,
@@ -1451,6 +1514,10 @@ export class CreditsService {
         bankName: rep.bankName,
         accountNumber: rep.accountNumber,
         ifscCode: rep.ifscCode,
+        // §9.3: GROUP-sourced GSTIN → the snapshot names its source (absent otherwise → unchanged args).
+        ...(rep.gstinSource === 'GROUP' ? { gstinSource: rep.gstinSource, gstinSourcePartnerId: rep.gstinSourcePartnerId ?? null } : {}),
+        // §14-3 / D1b: the loss reason is stored on the snapshot (only when flagged).
+        ...(rep.gstFlagReason ? { gstinFlagReason: rep.gstFlagReason } : {}),
       });
       if (gi.recovery.length > 0) {
         await tx.tdsRecoveryEntry.createMany({
@@ -1490,7 +1557,7 @@ export class CreditsService {
       });
       recoveryRows += plan.noPanRecovery.length;
     }
-    return { invoices: plan.grossUpInvoices.length, recoveryRows };
+    return { invoices: plan.grossUpInvoices.length, recoveryRows, ...(gstFlags.length > 0 ? { gstFlags } : {}) };
   }
 
   /**
@@ -1502,6 +1569,7 @@ export class CreditsService {
     tx: Prisma.TransactionClient,
     payingClientId: string,
     gi: PayoutTdsPlan['grossUpInvoices'][number],
+    resolveGst: InvoiceGstResolver,
   ): Promise<{ invoiceClientId: string; rep: PayoutTdsPlan['grossUpInvoices'][number]['representative'] }> {
     const bearers = gi.recovery.filter((r) => r.tenantSharePaise > 0n);
     if (bearers.length === 0 || bearers.some((r) => r.clientId === payingClientId)) {
@@ -1513,27 +1581,38 @@ export class CreditsService {
       orderBy: { outletCode: 'asc' },
       select: {
         outletCode: true, name: true, state: true,
+        // §9.3: the group a non-GST child of the bearing client may be invoiced on.
+        parentId: true,
         partner: { select: { id: true, entityType: true, gstNumber: true, gstRegistrationType: true, businessName: true, ownerName: true, phone: true, bankName: true, bankAccountNumber: true, ifscCode: true } },
       },
     });
     if (!o?.partner) {
       // Never put the bearing client's invoice under the paying client: without an outlet of its own the invoice still
-      // goes to the bearing client, named by PAN only (no other client's outlet / partner details).
+      // goes to the bearing client, named by PAN only (no other client's outlet / partner details) — and never on the
+      // paying client's group GSTIN either (the GST identity fields are dropped with the rest).
       this.logger.warn(`[tds] no ${owner} outlet found for PAN …${gi.panNumber.slice(-4)} — TDS invoice issued without an outlet representative`);
+      const { gstinSource: _s, gstinSourcePartnerId: _sp, gstFlagReason: _f, ...repBase } = gi.representative;
       return {
         invoiceClientId: owner,
-        rep: { ...gi.representative, partnerId: gi.representative.partnerId, outletCode: '', outletName: '', businessName: null, ownerName: null, phone: null, bankName: null, accountNumber: null, ifscCode: null, retailerState: null, gstNumber: null },
+        rep: { ...repBase, partnerId: gi.representative.partnerId, outletCode: '', outletName: '', businessName: null, ownerName: null, phone: null, bankName: null, accountNumber: null, ifscCode: null, retailerState: null, gstNumber: null },
       };
     }
     const p = o.partner;
+    // §9.3: resolved under the BEARING client's own flag + group (the invoice PAN is the one checked against the GSTIN).
+    const gstId = await resolvedTaxGst(
+      resolveGst,
+      owner,
+      { gstNumber: p.gstNumber ?? null, gstRegistrationType: p.gstRegistrationType ?? null, panNumber: gi.panNumber },
+      o.parentId,
+      { outletCode: o.outletCode, period: gi.period },
+    );
     return {
       invoiceClientId: owner,
       rep: {
         partnerId: p.id,
         panNumber: gi.panNumber,
         entityType: p.entityType ?? null,
-        gstNumber: p.gstNumber ?? null,
-        gstRegistrationType: p.gstRegistrationType ?? null,
+        ...gstId,
         businessName: p.businessName ?? null,
         ownerName: p.ownerName ?? null,
         phone: p.phone ?? null,
@@ -1572,7 +1651,7 @@ export class CreditsService {
         payeePan: string | null;
       }>;
     },
-  ): Promise<{ invoices: number; recoveryRows: number }> {
+  ): Promise<{ invoices: number; recoveryRows: number; gstFlags?: InvoiceGstFlag[] }> {
     const { clientId, period } = params;
     const candidates = params.paidEntries.filter((e) => e.tdsSection === TdsSection.SEC_194C && e.tdsMethodology != null);
     if (candidates.length === 0) return { invoices: 0, recoveryRows: 0 };
@@ -1598,23 +1677,38 @@ export class CreditsService {
         outletCode: true,
         name: true,
         state: true,
+        // §9.3: the group a non-GST child may be invoiced on.
+        parentId: true,
         partner: {
           select: {
             id: true, entityType: true, gstNumber: true, gstRegistrationType: true, businessName: true, ownerName: true,
-            phone: true, bankName: true, bankAccountNumber: true, ifscCode: true,
+            phone: true, bankName: true, bankAccountNumber: true, ifscCode: true, panNumber: true,
           },
         },
       },
     });
     const outletTaxMap = new Map<string, PartnerTaxInfo>();
+    // §9.3: one resolver for this paying run (flag read once, group GSTIN memoized per parent).
+    const resolveGst = createInvoiceGstResolver(tx);
+    // D1b freeze lookups for every GROUPED outlet in ONE query (flag-ON tenants only; no-op otherwise).
+    await resolveGst.prefetchFreeze(clientId, period, (outlets ?? []).filter((o) => o.parentId).map((o) => o.outletCode));
     for (const o of outlets ?? []) {
       const p = o.partner;
+      const invoicePan = pans.get(o.outletCode) ?? null;
+      // Audit E: the PAN checked against the group GSTIN is the payee PAN SNAPSHOT taken at the bank file — the same
+      // source the download used (and the PAN the TDS invoice is issued on). No PAN → no TDS invoice → no match.
+      const gstId = await resolvedTaxGst(
+        resolveGst,
+        clientId,
+        { gstNumber: p?.gstNumber ?? null, gstRegistrationType: p?.gstRegistrationType ?? null, panNumber: invoicePan },
+        o.parentId,
+        { outletCode: o.outletCode, period },
+      );
       outletTaxMap.set(o.outletCode, {
         partnerId: p?.id ?? '',
-        panNumber: pans.get(o.outletCode) ?? null,
+        panNumber: invoicePan,
         entityType: p?.entityType ?? null,
-        gstNumber: p?.gstNumber ?? null,
-        gstRegistrationType: p?.gstRegistrationType ?? null,
+        ...gstId,
         businessName: p?.businessName ?? null,
         ownerName: p?.ownerName ?? null,
         phone: p?.phone ?? null,
@@ -1642,7 +1736,10 @@ export class CreditsService {
       basis: 'PAID',
       excludeEntryIds: params.paidEntries.map((e) => e.id),
     });
-    return this.writeGrossUpArtefacts(tx, clientId, period, plan, params.downloadId);
+    const written = await this.writeGrossUpArtefacts(tx, clientId, period, plan, params.downloadId);
+    // Audit C: durable record of TDS invoices issued without GST on this paying run (same transaction).
+    await recordInvoiceGstFlags(tx, { clientId, source: 'PAID', entityId: params.downloadId, period, flags: written.gstFlags ?? [] });
+    return written;
   }
 
   /**
@@ -2393,6 +2490,9 @@ export class CreditsService {
     const deductedByPartner = new Map<string, { points: number; fields: string[]; reasons: string[]; balanceAfter: number }>();
     let pointsCredited = 0; // count of credited rows
     let pointsCreditedTotal = 0; // sum of credited points
+    // §14-3 (KYC-GOV-REGISTRATION-DESIGN.md): visibility invoices issued at confirm WITHOUT GST because the outlet's
+    // group GSTIN could not be used — returned loudly (key present only when any; flag-ON tenants only).
+    let invoiceGstFlags: InvoiceGstFlag[] = [];
     // Collected for the best-effort PUSH "points earned" trigger AFTER commit. We
     // sum per partner so a partner credited under several fields gets one push.
     const creditedByPartner = new Map<string, number>();
@@ -2519,12 +2619,13 @@ export class CreditsService {
         // same tx. Idempotent (pre-checks the unique tuple; never a P2002-in-tx). Only
         // VISIBILITY entries are invoiced (INCENTIVE payouts are benefits-in-kind, not services).
         if (visibilityFieldIds.size > 0) {
-          await this.invoicesService.generateForBatch(tx, {
+          const inv = await this.invoicesService.generateForBatch(tx, {
             clientId: user.clientId,
             period: batch.period,
             batchId: id,
             visibilityFieldIds: [...visibilityFieldIds],
           });
+          invoiceGstFlags = inv?.gstFlags ?? [];
         }
       }
 
@@ -2841,6 +2942,8 @@ export class CreditsService {
             deductions: deductionsApplied,
           }
         : {}),
+      // §14-3: only when a visibility invoice went out without GST although the outlet is grouped.
+      ...(invoiceGstFlags.length > 0 ? { invoiceGstFlags } : {}),
     };
   }
 
@@ -3863,16 +3966,29 @@ export class CreditsService {
       }));
 
     const outletTaxMap = new Map<string, PartnerTaxInfo>();
+    // §9.3: one resolver for this bank-file plan (flag read once, group GSTIN memoized per parent). Reads only.
+    const resolveGst = createInvoiceGstResolver(this.prisma);
+    // D1b freeze lookups for every GROUPED payable outlet in ONE query (flag-ON tenants only; no-op otherwise).
+    await resolveGst.prefetchFreeze(user.clientId, period, payableCodes.filter((c) => outletDbMap.get(c)?.parentId));
     for (const code of payableCodes) {
       const o = outletDbMap.get(code);
       const p = o?.partner;
       if (!p) continue; // payable ⇒ partner present, but keep the guard for the type
+      // Audit E: the PAN checked against the group GSTIN = the payee PAN SNAPSHOT this file records (the same key
+      // the PAID hook reads back), never a different normalisation of the live PAN.
+      const payee = r194RetailerKey(user.clientId, code, { partnerId: p.id, panNumber: p.panNumber ?? null });
+      const gstId = await resolvedTaxGst(
+        resolveGst,
+        user.clientId,
+        { gstNumber: p.gstNumber ?? null, gstRegistrationType: p.gstRegistrationType ?? null, panNumber: payee.hasPan ? payee.key : null },
+        o!.parentId,
+        { outletCode: code, period },
+      );
       outletTaxMap.set(code, {
         partnerId: p.id,
         panNumber: p.panNumber ?? null,
         entityType: p.entityType ?? null,
-        gstNumber: p.gstNumber ?? null,
-        gstRegistrationType: p.gstRegistrationType ?? null,
+        ...gstId,
         businessName: p.businessName ?? null,
         ownerName: p.ownerName ?? null,
         phone: p.phone ?? null,
@@ -3965,7 +4081,7 @@ export class CreditsService {
     // $transaction, behind the per-PAN advisory locks acquired FIRST — so two concurrent
     // downloads for the same PAN serialize and cannot both under-deduct / mis-attribute recovery.
     const entryById = new Map(entries.map((e) => [e.id, e]));
-    const { rec: download, deductionByOutlet, fullyWithheldCodes, tdsCreditApplied, tdsAdjustments } = await this.prisma.$transaction(
+    const { rec: download, deductionByOutlet, fullyWithheldCodes, tdsCreditApplied, tdsAdjustments, invoiceGstFlags } = await this.prisma.$transaction(
       async (tx) => {
         // A-M3: all advisory locks in ONE round-trip (sorted → deadlock-safe ordering).
         await lockAdvisoryKeys(tx, sortedLockKeys);
@@ -4129,7 +4245,44 @@ export class CreditsService {
         // Owner 2026-11-25 ("TDS invoice only on success"): the 194C GROSS-UP TDS invoice + recovery and the 194C
         // no-PAN recovery are NOT written at the bank file any more — they are raised when the payout is PAID
         // (uploadUtr → recordGrossUpOnPaid). The DOWNLOAD-basis plan never contains them (defensive no-op).
-        await this.writeGrossUpArtefacts(tx, user.clientId, period, tdsPlan, rec.id);
+        const artefacts = await this.writeGrossUpArtefacts(tx, user.clientId, period, tdsPlan, rec.id);
+
+        // KYC-GOV-REGISTRATION-DESIGN.md §14-3 (no silent pass-through): grouped outlets in this file that cannot be
+        // invoiced on their group's GSTIN. (a) anything the artefact write flagged (defensive — it writes nothing at
+        // the bank file today); (b) every outlet with a 194C GROSS-UP payout in this file whose resolved identity was
+        // flagged — its TDS invoice (raised when the payout is PAID) will be issued without GST. Other outlets get no
+        // TDS invoice, so they are not listed. Recorded on the download's audit trail → the summary JSON reads it.
+        // Audit D: only outlets that will ACTUALLY get a TDS invoice — predicted with the exact PAID-basis plan the
+        // paying hook runs (these entries treated as paid), so a PAN below the 194C threshold is never listed. Runs
+        // (reads only) just when a flagged 194C outlet is in the file.
+        const tds194c = engineEntries.filter((e) => e.tdsSection === TdsSection.SEC_194C);
+        let predictedTds: PayoutTdsPlan['grossUpInvoices'] = [];
+        if (tds194c.some((e) => e.tdsMethodology === TdsMethodology.GROSS_UP && outletTaxMap.get(e.outletId)?.gstFlagReason)) {
+          const predicted = await this.buildPayoutTdsPlan(tx, {
+            clientId: user.clientId,
+            period,
+            engineEntries: tds194c,
+            outletTaxMap,
+            runAt,
+            currentMethodology: TdsMethodology.GROSS_UP,
+            importedCountFrom: null,
+            basis: 'PAID',
+            excludeEntryIds: tds194c.map((e) => e.id),
+          });
+          predictedTds = predicted.grossUpInvoices;
+        }
+        const invoiceGstFlags = downloadInvoiceGstFlags(artefacts?.gstFlags, predictedTds);
+        if (invoiceGstFlags.length > 0) {
+          await tx.auditLog.create({
+            data: {
+              action: 'EXPORT',
+              entityType: 'PAYOUT_DOWNLOAD_INVOICE_GST_FLAGS',
+              entityId: rec.id,
+              actorId: user.sub,
+              metadata: auditJson({ clientId: user.clientId, downloadCode, period, flags: invoiceGstFlags }),
+            },
+          });
+        }
 
         // A-H2: an outlet whose WHOLE payout was withheld as TDS is not a bank line (a ₹0 line would be
         // sent to the bank and later "credited ₹0"). Settle its entries here without the bank — guarded
@@ -4218,6 +4371,7 @@ export class CreditsService {
           fullyWithheldCodes,
           tdsCreditApplied: adj.credit,
           tdsAdjustments: adj.adjustments,
+          invoiceGstFlags,
         };
       },
       { timeout: 180_000, maxWait: 20_000 },
@@ -4371,6 +4525,8 @@ export class CreditsService {
       reversalHeld,
       tdsCreditApplied,
       tdsAdjustments,
+      // §14-3: only when an outlet in this file cannot be invoiced on its group's GSTIN (flag-ON tenants only).
+      ...(invoiceGstFlags.length > 0 ? { invoiceGstFlags } : {}),
     };
   }
 
@@ -4404,7 +4560,7 @@ export class CreditsService {
     const audits = await this.prisma.auditLog.findMany({
       where: {
         entityId: rec.id,
-        entityType: { in: ['PAYOUT_DOWNLOAD_REVERSAL_HOLD', 'TDS_CREDIT_APPLIED', 'TDS_REVERSAL_ADJUSTMENT'] },
+        entityType: { in: ['PAYOUT_DOWNLOAD_REVERSAL_HOLD', 'TDS_CREDIT_APPLIED', 'TDS_REVERSAL_ADJUSTMENT', 'PAYOUT_DOWNLOAD_INVOICE_GST_FLAGS'] },
       },
       select: { entityType: true, metadata: true },
     });
@@ -4413,6 +4569,7 @@ export class CreditsService {
     const held = (meta('PAYOUT_DOWNLOAD_REVERSAL_HOLD')?.entries ?? []) as ReversalHeldEntry[];
     const credit = (meta('TDS_CREDIT_APPLIED')?.lines ?? []) as TdsCreditAppliedLine[];
     const adjustments = (meta('TDS_REVERSAL_ADJUSTMENT')?.lines ?? []) as TdsAdjustmentLine[];
+    const gstFlags = (meta('PAYOUT_DOWNLOAD_INVOICE_GST_FLAGS')?.flags ?? []) as InvoiceGstFlag[];
     return {
       downloadId: rec.id,
       downloadCode: rec.downloadCode,
@@ -4429,6 +4586,8 @@ export class CreditsService {
         paise: adjustments.reduce((n, c) => n + Number(c.handBackPaise), 0),
         lines: adjustments,
       },
+      // §14-3: only when the download flagged an outlet (absent → the summary JSON is unchanged).
+      ...(gstFlags.length > 0 ? { invoiceGstFlags: gstFlags } : {}),
     };
   }
 
@@ -4675,7 +4834,8 @@ export class CreditsService {
     // Policy round B: every entry this apply flips to FAILED (TDS credit applications on them are released).
     const failedEntryIdsAll: string[] = [];
     const tdsCreditReleased: ReleasedApplication[] = [];
-    let grossUpOnPaid: { invoices: number; recoveryRows: number } = { invoices: 0, recoveryRows: 0 };
+    // `gstFlags` (§14-3) rides along inside `tdsRaisedOnPaid` — present only when a TDS invoice went out without GST.
+    let grossUpOnPaid: { invoices: number; recoveryRows: number; gstFlags?: InvoiceGstFlag[] } = { invoices: 0, recoveryRows: 0 };
 
     // Bulk money mutation over uploaded rows — raise the interactive-tx timeout (default 5s) so the ATOMIC transaction survives a full-tenant batch; must stay all-or-nothing (do NOT chunk — would risk partial/double credit).
     await this.prisma.$transaction(async (tx) => {

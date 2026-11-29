@@ -14,6 +14,8 @@ import {
   kycDumpTotalColumnCount,
   KYC_FIELD_ORDER,
   kycFieldDecisionHeader,
+  kycFieldOrder,
+  govRegistrationCells,
   rejectedFieldVerdictHeader,
   rejectedFieldRemarkHeader,
   KycReviewDumpEntry,
@@ -301,5 +303,93 @@ describe('Rejected outlets layout (rejectedKycCells)', () => {
     const a = parse(await generateRejectedKycExcel([row()])).rows;
     const b = parse(await generateRejectedKycExcel([row()])).rows;
     expect(a).toEqual(b);
+  });
+});
+
+// ─── Government Registration Document (KYC-GOV-REGISTRATION-DESIGN.md §10) — pure layout ─────────────────────────
+
+describe('Government Registration Document layout (govReg flag in scope)', () => {
+  const fssai = {
+    type: 'GOVREG_FSSAI_LICENSE' as const, label: 'FSSAI License', number: '12345678901234', name: null, isGst: false,
+    inherited: false, invoiceGstinSource: 'NONE' as const,
+  };
+
+  it('govReg=false (default) is exactly the established headers/cells, even when the entry carries a summary', () => {
+    for (const routing of [false, true]) {
+      expect(kycReviewDumpHeaders(routing, false)).toEqual(kycReviewDumpHeaders(routing));
+      expect(kycReviewDumpCells(entry({ govRegistration: fssai }), routing, false)).toEqual(kycReviewDumpCells(entry(), routing));
+      expect(rejectedKycHeaders(routing, false)).toEqual(rejectedKycHeaders(routing));
+    }
+    expect(kycDumpTotalColumnCount(false, false)).toBe(40);
+    expect(kycFieldOrder(false)).toBe(KYC_FIELD_ORDER);
+  });
+
+  it('govReg=true: doc header renamed in place, two field labels renamed, 2 trailing columns (after Routing)', () => {
+    const h = kycReviewDumpHeaders(true, true);
+    expect(h).toHaveLength(kycDumpTotalColumnCount(true, true));
+    expect(kycDumpTotalColumnCount(true, true)).toBe(43);
+    expect(kycDumpTotalColumnCount(false, true)).toBe(42);
+    expect(h[20]).toBe('Government Registration Document');
+    expect(h).toContain(kycFieldDecisionHeader('Government Registration Document'));
+    expect(h).toContain(kycFieldDecisionHeader('PAN Check'));
+    expect(h).not.toContain(kycFieldDecisionHeader('GST Document'));
+    expect(h).not.toContain(kycFieldDecisionHeader('GST Validation'));
+    expect(h.slice(-3)).toEqual(['Routing', 'Government Registration Document Type', 'Registration No.']);
+    // Every other header keeps its text + position.
+    const old = kycReviewDumpHeaders(true);
+    const renamed = new Set([20, ...old.map((x, i) => (/^(GST Document|GST Validation) — /.test(x) ? i : -1)).filter((i) => i >= 0)]);
+    old.forEach((x, i) => { if (!renamed.has(i)) expect(h[i]).toBe(x); });
+  });
+
+  it('govReg=true cells: label + number; Others without a number; legacy/absent → blanks; established cells unchanged', () => {
+    const cells = kycReviewDumpCells(entry({ govRegistration: fssai }), false, true);
+    expect(cells).toHaveLength(42);
+    expect(cells.slice(-2)).toEqual(['FSSAI License', '12345678901234']);
+    expect(cells.slice(0, 40)).toEqual(kycReviewDumpCells(entry(), false));
+    const others = { ...fssai, type: 'GOVREG_OTHER' as const, label: 'Others — NOC', number: null, name: 'NOC' };
+    expect(kycReviewDumpCells(entry({ govRegistration: others }), false, true).slice(-2)).toEqual(['Others — NOC', '']);
+    const legacy = { ...fssai, type: null, label: null, number: null };
+    expect(kycReviewDumpCells(entry({ govRegistration: legacy }), false, true).slice(-2)).toEqual(['', '']);
+    expect(kycReviewDumpCells(entry({ govRegistration: null }), false, true).slice(-2)).toEqual(['', '']);
+    expect(kycReviewDumpCells(entry(), false, true).slice(-2)).toEqual(['', '']);
+    expect(govRegistrationCells(undefined)).toEqual(['', '']);
+  });
+
+  it('govReg=true file round-trips: re-imported decisions land on GST_DOCUMENT / GST_VALIDATION', async () => {
+    const f = allPending();
+    f.GST_DOCUMENT = { decision: 'REJECTED', remark: 'expired licence' };
+    f.GST_VALIDATION = { decision: 'APPROVED' };
+    const e = entry({ fields: f, govRegistration: fssai });
+    const buf = await viaStream('KYC Review Dump', kycReviewDumpHeaders(false, true), [kycReviewDumpCells(e, false, true)]);
+    const wb = XLSX.read(buf, { type: 'buffer' });
+    const raw = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets[wb.SheetNames[0]], { defval: '', raw: false });
+    const res = parseKycApprovalSheet(raw, new Set(['KYC-1']));
+    expect(res.errors).toEqual([]);
+    expect(res.updates[0].fields.GST_DOCUMENT).toEqual({ decision: 'REJECTED', remark: 'expired licence' });
+    expect(res.updates[0].fields.GST_VALIDATION).toEqual({ decision: 'APPROVED' });
+  });
+
+  it('rejected export govReg=true: renamed Verdict/Remark headers + Rejected Fields list + 2 trailing cells', () => {
+    const f = {} as RejectedKycRow['fields'];
+    for (const { key } of KYC_FIELD_ORDER) f[key] = { decision: 'APPROVED' };
+    f.GST_DOCUMENT = { decision: 'REJECTED', remark: 'x' };
+    f.GST_VALIDATION = { decision: 'REJECTED', remark: 'y' };
+    const r: RejectedKycRow = {
+      outletCode: 'O', outletName: 'N', ownerName: 'W', mobile: '9', salesRep: 'R', submittedDate: '', rejectedDate: '',
+      rejectedBy: '', rejectionReason: '', fields: f, gstNumber: '', panNumber: '', address: '', city: '', state: '',
+      pincode: '', govRegistration: fssai,
+    };
+    const h = rejectedKycHeaders(false, true);
+    expect(h).toContain(rejectedFieldVerdictHeader('Government Registration Document'));
+    expect(h).toContain(rejectedFieldRemarkHeader('PAN Check'));
+    expect(h).not.toContain(rejectedFieldVerdictHeader('GST Document'));
+    expect(h.slice(-2)).toEqual(['Government Registration Document Type', 'Registration No.']);
+    const cells = rejectedKycCells(r, false, true);
+    expect(cells).toHaveLength(h.length);
+    expect(cells[9]).toBe('PAN Check, Government Registration Document');
+    expect(cells.slice(-2)).toEqual(['FSSAI License', '12345678901234']);
+    // OFF: the established list + no trailing cells
+    expect(rejectedKycCells(r)[9]).toBe('GST Validation, GST Document');
+    expect(rejectedKycCells(r)).toHaveLength(rejectedKycHeaders().length);
   });
 });
