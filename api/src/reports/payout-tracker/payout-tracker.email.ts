@@ -6,8 +6,8 @@
  *    Each table is wrapped in an overflow-x:auto div so phones scroll sideways (Outlook desktop ignores it).
  *  - text: plain-text fallback with the same headline and pipe-separated tables.
  *
- * Formatting: counts / ₹ = Indian digit grouping, no decimals; ratios (fractions) = whole %; score = 2-decimal %
- * (0.84321 → '84.32%'); null / non-finite → '–'. ALL dynamic text is HTML-escaped.
+ * Formatting: counts / ₹ = Indian digit grouping, no decimals; ratios (fractions) = 1-decimal %, rounded DOWN
+ * (fmtPct1 / floorPct); score = 2 decimals (0.84321 → '0.84'); null / non-finite → '–'. ALL dynamic text is HTML-escaped.
  */
 import { clientNoteTexts, type NotBillingLine, type RlpLine, type TrackerInput, type TrackerSummary } from './payout-tracker.types';
 import {
@@ -15,6 +15,7 @@ import {
   BODY_TEXT,
   COLOUR_KEY_INTRO,
   colourKeyLines,
+  floorPct,
   HEADER_TEXT,
   isTotalLabel,
   ragBand,
@@ -83,10 +84,11 @@ export function fmtPct(f: number | null | undefined): string {
   return `${Math.round(f * 100)}%`;
 }
 
-/** Fraction → 1-decimal % for the value-coloured ratio columns: 0.996 → '99.6%' (owner 2026-11-27). */
+/** Fraction → 1-decimal % for the value-coloured ratio columns, ROUNDED DOWN (floorPct — owner 2026-11-29):
+ *  0.996 → '99.6%', 0.99951 → '99.9%' (never '100.0%' while short), 1 → '100.0%'. */
 export function fmtPct1(f: number | null | undefined): string {
   if (f === null || f === undefined || !Number.isFinite(f)) return DASH;
-  return `${(Math.round(f * 1000) / 10).toFixed(1)}%`;
+  return `${(Math.round(floorPct(f) * 1000) / 10).toFixed(1)}%`;
 }
 
 /** Score (weighted 0–1) → 2 decimals: 0.84321 → '0.84' — the same as the Excel Summary (not a %, so it isn't

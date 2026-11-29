@@ -27,8 +27,9 @@ import {
   BAND_STYLE,
   HEADER_TEXT,
   isTotalLabel,
+  floorPct,
   outletSheetSection,
-  RAG_ROUND_DECIMALS,
+  pctFloorExcel,
   ragBand,
   SCALE2_COLORS,
   SCALE3_COLORS,
@@ -119,7 +120,9 @@ function setCell(cell: ExcelJS.Cell, v: Cellish, fmt: string | null): void {
     return;
   }
   if (typeof v === 'number') {
-    cell.value = v;
+    // 1-decimal % cells STORE the floored fraction (numFmt can't round down): 0.99951 → 0.999 shows "99.9%",
+    // never "100.0%" while short (owner 2026-11-29). Same value the email prints and the RAG band uses.
+    cell.value = fmt === FMT.PCT1 ? floorPct(v) : v;
     if (fmt) cell.numFmt = fmt;
     return;
   }
@@ -226,11 +229,12 @@ export function colLetter(n: number): string {
   return s;
 }
 
-/** Expression for one RAG band, relative to the range's top-left cell; blanks (null ratios) never match. The value
- *  is ROUNDed to the printed precision first (same as ragBand), so the colour always agrees with the shown number. */
+/** Expression for one RAG band, relative to the range's top-left cell; blanks (null ratios) never match. The cell
+ *  already stores the floored fraction (setCell), and the formula floors again with pctFloorExcel — the exact twin
+ *  of floorPct/ragBand — so the band matches the shown number even if a user pastes an unfloored value in. */
 export function ragFormula(cell: string, rule: RagRule, band: Band): string {
   const { green: g, amber: a } = rule;
-  const x = `ROUND(${cell},${RAG_ROUND_DECIMALS})`;
+  const x = pctFloorExcel(cell);
   const cond = rule.higherIsBetter
     ? { green: `${x}>=${g}`, amber: `${x}>=${a},${x}<${g}`, red: `${x}<${a}` }
     : { green: `${x}<=${g}`, amber: `${x}>${g},${x}<=${a}`, red: `${x}>${a}` };

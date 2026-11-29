@@ -15,8 +15,10 @@ import {
 import {
   BAND_STYLE,
   COLOUR_KEY_INTRO,
+  floorPct,
   HEADER_TEXT,
   outletSheetSection,
+  ragBand,
   SECTION_FILL,
   summarySection,
   VALUE_RULES,
@@ -497,7 +499,7 @@ describe('writeTrackerWorkbook — visual formatting', () => {
     const ach = byRef.get(`G${north}:G${north}`)!; // Ach %
     expect(ach).toBeDefined();
     expect(ach.rules.map((r) => r.type)).toEqual(['expression', 'expression', 'expression']);
-    const x = `ROUND(G${north},3)`; // banded on the value rounded to the printed 1-decimal %
+    const x = `INT(ROUND(G${north}*1000000,0)/1000)/1000`; // banded on the value FLOORED to the printed 1-decimal %
     expect(ach.rules[0].formulae![0]).toBe(`AND(ISNUMBER(G${north}),${x}>=1)`);
     expect(ach.rules[1].formulae![0]).toBe(`AND(ISNUMBER(G${north}),${x}>=0.9,${x}<1)`);
     expect(ach.rules[2].formulae![0]).toBe(`AND(ISNUMBER(G${north}),${x}<0.9)`);
@@ -531,8 +533,9 @@ describe('writeTrackerWorkbook — visual formatting', () => {
     // not-billing: Retail % (E) / WS % (G), lower is better, over North..South; counts plain
     const nbT = findRow(ws, '2. Zone Summary - Outlets Not yet Started Billing');
     const nbcf = byRef.get(`E${nbT + 2}:E${nbT + 3}`)!;
-    expect(nbcf.rules[0].formulae![0]).toBe(`AND(ISNUMBER(E${nbT + 2}),ROUND(E${nbT + 2},3)<=0.1)`);
-    expect(nbcf.rules[2].formulae![0]).toBe(`AND(ISNUMBER(E${nbT + 2}),ROUND(E${nbT + 2},3)>0.25)`);
+    const e = `INT(ROUND(E${nbT + 2}*1000000,0)/1000)/1000`;
+    expect(nbcf.rules[0].formulae![0]).toBe(`AND(ISNUMBER(E${nbT + 2}),${e}<=0.1)`);
+    expect(nbcf.rules[2].formulae![0]).toBe(`AND(ISNUMBER(E${nbT + 2}),${e}>0.25)`);
     expect(byRef.has(`G${nbT + 2}:G${nbT + 3}`)).toBe(true);
     expect(byRef.has(`D${nbT + 2}:D${nbT + 3}`)).toBe(false);
 
@@ -577,8 +580,50 @@ describe('writeTrackerWorkbook — visual formatting', () => {
   });
 
   it('ragFormula / colLetter helpers', () => {
-    expect(ragFormula('E5', VALUE_RULES['Retail %'] as RagRule, 'amber')).toBe('AND(ISNUMBER(E5),ROUND(E5,3)>0.1,ROUND(E5,3)<=0.25)');
+    const f = 'INT(ROUND(E5*1000000,0)/1000)/1000';
+    expect(ragFormula('E5', VALUE_RULES['Retail %'] as RagRule, 'amber')).toBe(`AND(ISNUMBER(E5),${f}>0.1,${f}<=0.25)`);
     expect([colLetter(1), colLetter(15), colLetter(26), colLetter(27), colLetter(52)]).toEqual(['A', 'O', 'Z', 'AA', 'AZ']);
+  });
+
+  it('1-decimal % cells STORE the floored fraction (never 100.0% while short); band agrees with the shown number', async () => {
+    const line: RlpLine = { ...rlp('North', 0.6, 1), achPct: 0.99951, woa: 0.29951, visApprovedPct: 0.9999999999, linesPct: 1 };
+    const nbl: NotBillingLine = { ...nb('North'), retailZeroPct: 0.10049, wsZeroPct: 0.25049 };
+    const s: TrackerSummary = { ...SUMMARY, zoneRlp: [line, { ...line, label: 'Total', rank: null }], zoneNotBilling: [nbl, nb('South'), nb('Total')] };
+    const rows: TrackerRows = {
+      retail: [retailRow({ 'Total Ach %': 0.99951, 'Line Ach %': 0.29951, 'ADHO Ach %': 1 })],
+      ws: [wsRow({ 'Ach%': 0.99999 })],
+      exceptions: [],
+    };
+    const b = await load(await writeTrackerWorkbook(INPUT, rows, s, GENERATED));
+    const sum = b.getWorksheet('Summary')!;
+    const north = findRow(sum, '1. Zone Summary - RLP') + 3;
+    expect([4, 7, 11, 13].map((c) => sum.getCell(north, c).value)).toEqual([0.299, 0.999, 1, 1]); // WoA, Ach %, Approved %, % Outlets
+    expect(sum.getCell(north + 1, 7).value).toBe(0.999); // Total row floored too (just not coloured)
+    expect(sum.getCell(north, 5).value).toBe(1234567.5); // ₹ untouched
+    expect(sum.getCell(north, 14).value).toBe(0.6); // Score untouched (2-decimal, not a %)
+    const nbT = findRow(sum, '2. Zone Summary - Outlets Not yet Started Billing');
+    expect([sum.getCell(nbT + 2, 5).value, sum.getCell(nbT + 2, 7).value]).toEqual([0.1, 0.25]); // Retail %, WS %
+
+    const retail = b.getWorksheet('retail')!;
+    const rc = (h: string) => (RETAIL_COLUMNS as readonly string[]).indexOf(h) + 1;
+    expect([rc('Total Ach %'), rc('Line Ach %'), rc('ADHO Ach %')].map((c) => retail.getCell(2, c).value)).toEqual([0.999, 0.299, 1]);
+    expect(retail.getCell(2, rc('Total Ach')).value).toBe(58500.5); // non-% untouched
+    const wsh = wsColumns(INPUT.quarterLabel);
+    expect(b.getWorksheet('Ws')!.getCell(2, wsh.indexOf('Ach%') + 1).value).toBe(0.999);
+    expect(b.getWorksheet('Ws')!.getCell(2, wsh.indexOf('Total Cases') + 1).value).toBe(12.5);
+
+    // the stored (floored) value drives the band exactly like ragBand: 0.999 < 1 → amber, 0.299 < 0.3 → red
+    const ach = VALUE_RULES['Ach %'] as RagRule;
+    expect(ragBand(ach, 0.99951)).toBe('amber');
+    expect(ragBand(VALUE_RULES['WoA'] as RagRule, 0.29951)).toBe('red');
+    expect(ragBand(VALUE_RULES['Retail %'] as RagRule, 0.10049)).toBe('green');
+    expect(ragBand(ach, 1)).toBe('green');
+  });
+
+  it('floorPct: snap to 6 dp, then round DOWN at 3 dp of the fraction', () => {
+    expect([0.99951, 1, 0.29951, 0.10049, 0.9999999999, 0.1 + 0.2, 0.7 * 0.3 * 10, 1.1667, 0.29, 0.57, 0].map(floorPct))
+      .toEqual([0.999, 1, 0.299, 0.1, 1, 0.3, 2.1, 1.166, 0.29, 0.57, 0]);
+    expect(floorPct(-0.0004)).toBe(-0.001); // round DOWN is toward −∞ (Excel INT does the same)
   });
 
   it('About sheet carries the colour key', () => {

@@ -10,7 +10,7 @@
  *     - a 2-colour (white → blue) scale on the ₹ Value Target / Value Ach columns, min → max of the table.
  *  Colour is never the only signal: the number is always printed, and the email carries a colour key.
  *
- *  The RAG band is decided on the value ROUNDED to the printed precision (1-decimal %), never the raw value.
+ *  The RAG band is decided on the value FLOORED to the printed precision (1-decimal %, floorPct), never the raw value.
  *
  *  ⚠️ The thresholds / anchors are OWNER DECISIONS (2026-11-27 first cut) — change them here only; Excel and
  *  email both read this file.
@@ -134,17 +134,25 @@ export function isTotalLabel(label: unknown): boolean {
   return label === TOTAL_LABEL;
 }
 
-/** RAG columns print 1-decimal % → band on the fraction rounded to 3 decimals, so the colour always matches
- *  the printed number (0.99951 prints "100.0%" → green). Excel CF does the same with ROUND(x,3). */
-export const RAG_ROUND_DECIMALS = 3;
-export function roundForBand(v: number): number {
-  const k = 10 ** RAG_ROUND_DECIMALS;
-  return Math.round(v * k) / k;
+/** Every 1-decimal % in the tracker ROUNDS DOWN (owner 2026-11-29): a ratio short of target must never read
+ *  "100.0%". The fraction is first snapped to 6 dp (kills float noise: 0.9999999999 → 1.0), then floored to
+ *  3 dp of the fraction (= 1 decimal of the %): 0.99951 → 0.999 ("99.9%"), 1.0 → 1.0 ("100.0%"),
+ *  0.29951 → 0.299, 0.10049 → 0.1. Integer maths (micro-units ÷ 1000) so no float product can floor a step low.
+ *  The email prints this value, the Excel cell STORES this value, and the RAG band is decided on it — so number
+ *  and colour always agree. Excel CF mirrors it exactly with pctFloorExcel (below). */
+export function floorPct(v: number): number {
+  const micro = Math.sign(v) * Math.round(Math.abs(v) * 1_000_000); // snap to 6 dp (half away from zero, like Excel ROUND)
+  return Math.floor(micro / 1000) / 1000;
+}
+
+/** Excel twin of floorPct for a cell reference (INT = floor toward −∞, like Math.floor). */
+export function pctFloorExcel(cell: string): string {
+  return `INT(ROUND(${cell}*1000000,0)/1000)/1000`;
 }
 
 export function ragBand(rule: RagRule, raw: number | null | undefined): Band | null {
   if (raw === null || raw === undefined || !Number.isFinite(raw)) return null;
-  const v = roundForBand(raw);
+  const v = floorPct(raw);
   if (rule.higherIsBetter) return v >= rule.green ? 'green' : v >= rule.amber ? 'amber' : 'red';
   return v <= rule.green ? 'green' : v <= rule.amber ? 'amber' : 'red';
 }

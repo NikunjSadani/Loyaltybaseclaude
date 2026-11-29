@@ -58,7 +58,7 @@ describe('payout-tracker email — formatting', () => {
     expect(fmtPct(null)).toBe('–');
     expect(fmtPct1(0.996)).toBe('99.6%');
     expect(fmtPct1(1.17)).toBe('117.0%');
-    expect(fmtPct1(0.2556)).toBe('25.6%');
+    expect(fmtPct1(0.2556)).toBe('25.5%'); // rounds DOWN (owner 2026-11-29)
     expect(fmtPct1(0)).toBe('0.0%');
     expect(fmtPct1(null)).toBe('–');
     expect(fmtScore(0.84321)).toBe('0.84');
@@ -247,23 +247,33 @@ describe('renderTrackerEmail', () => {
       expect(cellOf(h, 'North', '120')).not.toContain('background-color');
     });
 
-    it('colour matches the PRINTED number: band on the value rounded to 1-decimal %', () => {
-      const g = BAND_STYLE.green, a = BAND_STYLE.amber;
+    it('colour matches the PRINTED number: % rounds DOWN at 1 decimal and the band uses the same floored value', () => {
+      const g = BAND_STYLE.green, a = BAND_STYLE.amber, r = BAND_STYLE.red;
       const ach = VALUE_RULES['Ach %'] as RagRule;
       const woa = VALUE_RULES['WoA'] as RagRule;
       const ret = VALUE_RULES['Retail %'] as RagRule;
-      expect([fmtPct1(0.99951), ragBand(ach, 0.99951)]).toEqual(['100.0%', 'green']);
-      expect([fmtPct1(0.29951), ragBand(woa, 0.29951)]).toEqual(['30.0%', 'amber']);
+      // short of target never reads 100.0% (owner 2026-11-29)
+      expect([fmtPct1(0.99951), ragBand(ach, 0.99951)]).toEqual(['99.9%', 'amber']);
+      expect([fmtPct1(0.99999), ragBand(ach, 0.99999)]).toEqual(['99.9%', 'amber']);
+      expect([fmtPct1(0.29951), ragBand(woa, 0.29951)]).toEqual(['29.9%', 'red']);
       expect([fmtPct1(0.10049), ragBand(ret, 0.10049)]).toEqual(['10.0%', 'green']);
+      expect([fmtPct1(0.10099), ragBand(ret, 0.10099)]).toEqual(['10.0%', 'green']);
       expect([fmtPct1(0.9994), ragBand(ach, 0.9994)]).toEqual(['99.9%', 'amber']);
+      // exact target + float noise snap to 6 dp first → 100.0% green
+      expect([fmtPct1(1), ragBand(ach, 1)]).toEqual(['100.0%', 'green']);
+      expect([fmtPct1(0.9999999999), ragBand(ach, 0.9999999999)]).toEqual(['100.0%', 'green']);
+      expect([fmtPct1(0.1 + 0.2), ragBand(woa, 0.1 + 0.2)]).toEqual(['30.0%', 'amber']); // 0.30000000000000004
+      expect([fmtPct1(0.7 * 0.3 * 10), fmtPct1(0.29), fmtPct1(0.57), fmtPct1(1.17)]).toEqual(['210.0%', '29.0%', '57.0%', '117.0%']);
+      expect(fmtPct1(0.30001)).toBe('30.0%');
       const s: TrackerSummary = {
         ...summary,
         zoneRlp: [rlp('North', { achPct: 0.99951, woa: 0.29951 }), rlp('Total', { rank: null })],
         zoneNotBilling: [nb('West 1', { retailZeroPct: 0.10049 }), nb('Total')],
       };
       const h = renderTrackerEmail(meta, s).html;
-      expect(cellOf(h, 'North', '100.0%')).toContain(`background-color:#${g.fill};`);
-      expect(cellOf(h, 'North', '30.0%')).toContain(`background-color:#${a.fill};`);
+      expect(h).not.toContain('>100.0%<');
+      expect(cellOf(h, 'North', '99.9%')).toContain(`background-color:#${a.fill};`);
+      expect(cellOf(h, 'North', '29.9%')).toContain(`background-color:#${r.fill};`);
       expect(cellOf(h, 'West 1', '10.0%')).toContain(`background-color:#${g.fill};`);
     });
 
