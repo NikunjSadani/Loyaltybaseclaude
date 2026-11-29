@@ -2121,6 +2121,60 @@ model VisibilityImageHash {
   @@map("visibility_image_hashes")
 }
 
+// ── Visibility Guide (VISIBILITY-GUIDE-DESIGN.md §2) — DISPLAY ONLY: tells the rep + reviewer which POSM/brand
+// each photo should show. Never affects approval, eligibility or report totals. Active for a client iff the
+// VisibilityGuide row exists AND enabled (Deoleo / any client without a row: dormant, nothing rendered).
+// No FKs (to outlets or users) — rows are keyed by clientId; contract shapes in api/src/visibility/visibility-guide.types.ts.
+model VisibilityGuide {
+  id          String   @id @default(cuid())
+  clientId    String   @unique
+  enabled     Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  updatedById String?
+
+  @@map("visibility_guides")
+}
+
+// Month-versioned grid snapshot: month M uses the version with the greatest validFromMonth <= M (D4).
+// grid = VisibilityGuideGrid JSON (brands, posmTypes, images, programmeRules, stateRows, slotFieldIds?).
+model VisibilityGuideVersion {
+  id             String   @id @default(cuid())
+  clientId       String
+  validFromMonth String // 'YYYY-MM'
+  grid           Json
+  createdById    String?
+  updatedById    String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([clientId, validFromMonth])
+  @@map("visibility_guide_versions")
+}
+
+// Optional campaign POSM accepted IN PLACE OF any expected photo (D5) for startMonth..endMonth (inclusive).
+// states / subPrograms: JSON string[] (empty = all). images: { WINDOW?: mediaKey, SELF_TALKER?: mediaKey }.
+model VisibilityGuideCampaign {
+  id          String    @id @default(cuid())
+  clientId    String
+  name        String
+  brandCode   String?
+  brandLabel  String
+  startMonth  String // 'YYYY-MM'
+  endMonth    String // 'YYYY-MM', inclusive
+  states      Json      @default("[]")
+  subPrograms Json      @default("[]")
+  images      Json      @default("{}")
+  archivedAt  DateTime?
+  createdById String?
+  updatedById String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([clientId, startMonth])
+  @@map("visibility_guide_campaigns")
+}
+
 // ============================================================
 // MODULE 12: PAYMENTS
 // ============================================================
