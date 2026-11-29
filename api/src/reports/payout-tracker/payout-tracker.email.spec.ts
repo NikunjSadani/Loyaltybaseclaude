@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import {
-  escapeHtml, fmtInt, fmtMoney, fmtPct, fmtPct1, fmtPct1Up, fmtScore, renderTrackerEmail, RLP_HEADERS_TAIL, NOT_BILLING_HEADERS_TAIL,
+  escapeHtml, fmtInt, fmtMoney, fmtPct, fmtPct1, fmtPct1Up, fmtScore, pct1For, renderTrackerEmail, RLP_HEADERS_TAIL, NOT_BILLING_HEADERS_TAIL,
 } from './payout-tracker.email';
 import type { NotBillingLine, RlpLine, TrackerSummary } from './payout-tracker.types';
 import {
@@ -265,6 +265,11 @@ describe('renderTrackerEmail', () => {
       expect([fmtPct1Up(0.25001), ragBand(ret, 0.25001)]).toEqual(['25.1%', 'red']);
       expect([fmtPct1Up(0.25), ragBand(ret, 0.25)]).toEqual(['25.0%', 'amber']);
       expect([fmtPct1Up(null), fmtPct1Up(-0.0000001)]).toEqual(['–', '0.0%']); // no "-0.0%"
+      // the email picks the direction from the column's rule (same source as ragBand + Excel), not its position
+      for (const h of ['WoA', 'Ach %', 'Approved %', '% Outlets', 'Retail %', 'WS %'] as const) {
+        const rule = VALUE_RULES[h] as RagRule;
+        expect([h, pct1For(h)]).toEqual([h, rule.higherIsBetter ? fmtPct1 : fmtPct1Up]);
+      }
       // audit F1: snap is 9 dp, so a hair off a step is never snapped onto it
       expect([fmtPct1(1999999 / 2000000), ragBand(ach, 1999999 / 2000000)]).toEqual(['99.9%', 'amber']);
       expect([fmtPct1(0.8999996), ragBand(ach, 0.8999996)]).toEqual(['89.9%', 'red']);

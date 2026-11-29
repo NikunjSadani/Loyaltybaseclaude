@@ -19,6 +19,7 @@ import {
   floorPct,
   HEADER_TEXT,
   isTotalLabel,
+  pctRoundsUp,
   ragBand,
   scale2Color,
   scale3Color,
@@ -146,13 +147,21 @@ export const SCORE_CAPTION = 'Score (0–1) = 30% WoA + 30% Ach % + 20% Approved
 
 const isTotal = (label: string) => isTotalLabel(label); // shared with the Excel writer (exact TOTAL_LABEL)
 
+/** 1-decimal % formatter for a summary column, with the rounding direction taken from that column's value rule
+ *  (pctRoundsUp: lower-is-better → UP, else DOWN) — the SAME rule ragBand and the Excel writer use, so a future
+ *  rule change can never desync the printed number from its colour. Header names are type-checked. */
+type PctHeader = (typeof RLP_HEADERS_TAIL)[number] | (typeof NOT_BILLING_HEADERS_TAIL)[number];
+export function pct1For(header: PctHeader): (f: number | null | undefined) => string {
+  return pctRoundsUp(valueRuleOf(header, 1)) ? fmtPct1Up : fmtPct1; // index 1 = any non-label column
+}
+
 function rlpCells(l: RlpLine): string[] {
   return [
     l.label ?? '',
-    fmtInt(l.outlets), fmtInt(l.outletsOver100), fmtPct1(l.woa),
-    fmtMoney(l.valueTarget), fmtMoney(l.valueAch), fmtPct1(l.achPct),
-    fmtInt(l.visEligible), fmtInt(l.visAttempted), fmtInt(l.visApproved), fmtPct1(l.visApprovedPct),
-    fmtInt(l.linesOver100), fmtPct1(l.linesPct), fmtScore(l.score), fmtInt(l.rank),
+    fmtInt(l.outlets), fmtInt(l.outletsOver100), pct1For('WoA')(l.woa),
+    fmtMoney(l.valueTarget), fmtMoney(l.valueAch), pct1For('Ach %')(l.achPct),
+    fmtInt(l.visEligible), fmtInt(l.visAttempted), fmtInt(l.visApproved), pct1For('Approved %')(l.visApprovedPct),
+    fmtInt(l.linesOver100), pct1For('% Outlets')(l.linesPct), fmtScore(l.score), fmtInt(l.rank),
   ];
 }
 
@@ -160,8 +169,8 @@ function notBillingCells(l: NotBillingLine): string[] {
   return [
     l.label ?? '',
     fmtInt(l.retailOutlets), fmtInt(l.wsOutlets),
-    fmtInt(l.retailZero), fmtPct1Up(l.retailZeroPct), // lower-is-better → rounds UP
-    fmtInt(l.wsZero), fmtPct1Up(l.wsZeroPct),
+    fmtInt(l.retailZero), pct1For('Retail %')(l.retailZeroPct),
+    fmtInt(l.wsZero), pct1For('WS %')(l.wsZeroPct),
     fmtInt(l.lmZeroRetail), fmtInt(l.lmZeroWs),
   ];
 }
