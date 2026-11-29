@@ -1813,6 +1813,7 @@ describe('KycService — Government Registration Document (Lane B)', () => {
         mockTx.autoInvoice.count.mockResolvedValue(0);
         await expect(service.setParentGstRegistrationType(gifsy, 'par-1', { gstRegistrationType: 'REGULAR' })).resolves.toEqual({
           parentId: 'par-1', gstRegistrationType: 'REGULAR', previous: null, message: 'Parent PAR-001 GST Registration Type set to Regular.',
+          updatedChildren: [],
         });
         // round 3 #5: serialized with group approvals (group-classification lock) and re-resolved under it
         expect(mockTx.$executeRaw).toHaveBeenCalled();
@@ -1855,6 +1856,108 @@ describe('KycService — Government Registration Document (Lane B)', () => {
         mockPrisma.channelPartner.findFirst.mockResolvedValueOnce(null);
         await expect(service.setParentGstRegistrationType(gifsy, 'nope', { gstRegistrationType: 'REGULAR' })).rejects.toThrow('Parent not found');
         expect(mockTx.channelPartner.update).not.toHaveBeenCalled();
+      });
+
+      // ── Defect 1 (owner 2026-11-29 "Update children too") ──────────────────────────────────────────────────────
+      const kid = (id: string, over: Record<string, unknown> = {}) => ({
+        id, gstNumber: null, gstRegistrationType: 'REGULAR', partnerCode: `CP-${id}`, businessName: `Biz ${id}`,
+        outlets: [{ outletCode: `OUT-${id}`, name: `Store ${id}` }],
+        kycSubmissions: [{ status: 'APPROVED' }],
+        ...over,
+      });
+      const primeChildren = async (rows: unknown[], parentOver: Record<string, unknown> = {}) => {
+        mockPrisma.channelPartner.findFirst.mockResolvedValueOnce(parentRow({ gstRegistrationType: 'REGULAR', ...parentOver }));
+        await groupGstin({ gstin: '27PQRST6789K1Z2', pan: 'PQRST6789K', sourcePartnerId: 'par-1', registrationType: 'REGULAR', registrationTypeSourcePartnerId: 'par-1' });
+        mockTx.channelPartner.findMany.mockResolvedValue(rows);
+        mockTx.channelPartner.update.mockResolvedValue({});
+        mockTx.auditLog.create.mockResolvedValue({});
+        mockTx.outlet.findMany.mockResolvedValue([]);
+        mockTx.autoInvoice.count.mockResolvedValue(0);
+      };
+      const kidUpdates = () => mockTx.channelPartner.update.mock.calls.map((c) => c[0]).filter((a) => a.where.id !== 'par-1');
+
+      it('Regular → Composition updates the 2 no-GSTIN children, leaves the own-GSTIN child alone, lists + audits them', async () => {
+        // The query only returns the OTHER type (REGULAR); the own-GSTIN child comes back too and must be skipped.
+        await primeChildren([kid('k1'), kid('k2', { kycSubmissions: [{ status: 'PENDING_GIFSY' }] }), kid('k3', { gstNumber: '27ABCDE1234F1Z5' })]);
+        const res = await service.setParentGstRegistrationType(gifsy, 'par-1', { gstRegistrationType: 'COMPOSITE' });
+
+        const where = mockTx.channelPartner.findMany.mock.calls[0][0].where;
+        expect(where).toMatchObject({
+          clientId: 'bajaj', isParent: false, deletedAt: null, gstRegistrationType: 'REGULAR',
+          outlets: { some: { parentId: 'par-1', deletedAt: null } },
+        });
+        expect(kidUpdates()).toEqual([
+          { where: { id: 'k1' }, data: { gstRegistrationType: 'COMPOSITE' } },
+          { where: { id: 'k2' }, data: { gstRegistrationType: 'COMPOSITE' } },
+        ]);
+        expect(res.updatedChildren).toEqual([
+          { partnerId: 'k1', outletCode: 'OUT-k1', outletName: 'Store k1', previous: 'REGULAR', gstRegistrationType: 'COMPOSITE', kycApproved: true, kycStatus: 'APPROVED' },
+          { partnerId: 'k2', outletCode: 'OUT-k2', outletName: 'Store k2', previous: 'REGULAR', gstRegistrationType: 'COMPOSITE', kycApproved: false, kycStatus: 'PENDING_GIFSY' },
+        ]);
+        expect(res.message).toBe(
+          'Parent PAR-001 GST Registration Type set to Composition. 2 child outlet(s) without their own GSTIN moved from Regular to Composition: ' +
+            'OUT-k1 (Store k1), OUT-k2 (Store k2) — KYC not approved yet.',
+        );
+        const audits = mockTx.auditLog.create.mock.calls.map((c) => c[0].data);
+        expect(audits.map((a) => a.entityId)).toEqual(['par-1', 'k1', 'k2']);
+        expect(audits[1]).toMatchObject({
+          action: 'UPDATE', entityType: 'CHANNEL_PARTNER', actorId: 'admin1',
+          oldValues: { gstRegistrationType: 'REGULAR' }, newValues: { gstRegistrationType: 'COMPOSITE' },
+          metadata: { parentId: 'par-1', outletCode: 'OUT-k1' },
+        });
+        // Everything inside the one transaction — nothing written through the root client.
+        expect(mockPrisma.channelPartner.update).not.toHaveBeenCalled();
+        expect(mockPrisma.auditLog.create).not.toHaveBeenCalled();
+      });
+
+      it('transactional: a child write failing part-way rejects the whole save (all writes on the tx client)', async () => {
+        await primeChildren([kid('k1'), kid('k2')]);
+        mockTx.channelPartner.update.mockImplementation(async (a: { where: { id: string } }) => {
+          if (a.where.id === 'k2') throw new Error('db down');
+          return {};
+        });
+        await expect(service.setParentGstRegistrationType(gifsy, 'par-1', { gstRegistrationType: 'COMPOSITE' })).rejects.toThrow('db down');
+        // Every write went through the ONE $transaction callback, so Postgres rolls the parent + k1 back.
+        expect(mockPrisma.$transaction).toHaveBeenCalledTimes(1);
+        expect(mockPrisma.channelPartner.update).not.toHaveBeenCalled();
+        expect(mockPrisma.auditLog.create).not.toHaveBeenCalled();
+        expect(mockTx.channelPartner.update.mock.calls.map((c) => c[0].where.id)).toEqual(['par-1', 'k1', 'k2']);
+      });
+
+      it('the same type again is a no-op (no parent write, no audit, no children)', async () => {
+        await primeChildren([], { gstRegistrationType: 'COMPOSITE' });
+        const res = await service.setParentGstRegistrationType(gifsy, 'par-1', { gstRegistrationType: 'COMPOSITE' });
+        expect(mockTx.channelPartner.update).not.toHaveBeenCalled();
+        expect(mockTx.auditLog.create).not.toHaveBeenCalled();
+        expect(res).toMatchObject({ previous: 'COMPOSITE', gstRegistrationType: 'COMPOSITE', updatedChildren: [] });
+        expect(res.message).toBe('Parent PAR-001 GST Registration Type is already Composition — nothing changed on the parent.');
+      });
+
+      it('Unregistered is still rejected, even on a parent with a GSTIN', async () => {
+        mockPrisma.channelPartner.findFirst.mockResolvedValueOnce(parentRow());
+        await expect(
+          service.setParentGstRegistrationType(gifsy, 'par-1', { gstRegistrationType: 'UNREGISTERED' as never }),
+        ).rejects.toThrow(/REGULAR or COMPOSITE/);
+        expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+      });
+
+      it('a member-set group type still refuses — and no child is touched', async () => {
+        mockPrisma.channelPartner.findFirst.mockResolvedValueOnce(parentRow());
+        await groupGstin({ gstin: '27PQRST6789K1Z2', pan: 'PQRST6789K', sourcePartnerId: 'par-1', registrationType: 'REGULAR', registrationTypeSourcePartnerId: 'kid-gst' });
+        mockTx.channelPartner.findMany.mockResolvedValue([kid('k1')]);
+        await expect(service.setParentGstRegistrationType(gifsy, 'par-1', { gstRegistrationType: 'COMPOSITE' })).rejects.toThrow(/the parent follows it/);
+        expect(mockTx.channelPartner.update).not.toHaveBeenCalled();
+        expect(mockTx.auditLog.create).not.toHaveBeenCalled();
+      });
+
+      it('issued invoices this month → message also says outlets already invoiced on the group GSTIN keep the type this month', async () => {
+        await primeChildren([kid('k1')]);
+        mockTx.outlet.findMany.mockResolvedValue([{ outletCode: 'OUT-k1' }]);
+        mockTx.autoInvoice.count.mockResolvedValue(1);
+        const res = await service.setParentGstRegistrationType(gifsy, 'par-1', { gstRegistrationType: 'COMPOSITE' });
+        expect(res.updatedChildren).toHaveLength(1);
+        expect(res.message).toContain("this month's 1 issued invoice(s) for the group keep their type");
+        expect(res.message).toContain('outlets already invoiced on the group GSTIN this month stay on that type until the month ends');
       });
     });
   });

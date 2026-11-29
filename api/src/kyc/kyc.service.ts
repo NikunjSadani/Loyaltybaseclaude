@@ -156,6 +156,7 @@ import {
 } from '../common/gov-registration';
 import {
   APPROVED_GSTIN_META_KEY,
+  LIVE_APPROVED_KYC_STATUSES,
   resolveGroupGstin,
   validGstinOrNull,
   type GroupGstin,
@@ -251,6 +252,27 @@ const GOV_REG_TYPE_LABELS: Record<GstRegistrationType, string> = {
   COMPOSITE: 'Composition',
   UNREGISTERED: 'Unregistered',
 };
+/** One child whose GST Registration Type followed its parent (POST /kyc/parents/:id/gst-registration-type). */
+export interface ParentTypeChildChange {
+  partnerId: string;
+  outletCode: string;
+  outletName: string | null;
+  previous: GstRegistrationType;
+  gstRegistrationType: GstRegistrationType;
+  /** false = the child's KYC is not approved yet (it will be approved on the new type). */
+  kycApproved: boolean;
+  /** The child's latest KYC status (null = no KYC). */
+  kycStatus: string | null;
+}
+/** " 2 child outlet(s) without their own GSTIN moved from Regular to Composition: K1 (Name), K2 (KYC not approved yet)." */
+function childChangeSummary(changes: ParentTypeChildChange[], label: string): string {
+  if (!changes.length) return '';
+  const from = GOV_REG_TYPE_LABELS[changes[0].previous] ?? changes[0].previous;
+  const list = changes
+    .map((c) => `${c.outletCode}${c.outletName ? ` (${c.outletName})` : ''}${c.kycApproved ? '' : ' — KYC not approved yet'}`)
+    .join(', ');
+  return ` ${changes.length} child outlet(s) without their own GSTIN moved from ${from} to ${label}: ${list}.`;
+}
 const govRegAllowedTypesMessage = (allowed: GstRegistrationType[]): string =>
   `GST Registration Type must be ${allowed.map((t) => GOV_REG_TYPE_LABELS[t] ?? t).join(' or ')} for this outlet — set it before approving.`;
 export const GOV_REG_PARENT_TYPE_MISSING_MESSAGE = (parentCode: string): string =>
@@ -6077,6 +6099,8 @@ export class KycService {
     previous: GstRegistrationType | null;
     message: string;
     appliesFrom?: string;
+    /** The group children whose GST Registration Type followed the parent in this save (empty = none). */
+    updatedChildren: ParentTypeChildChange[];
   }> {
     if (!isGifsyOperator(user)) throw new ForbiddenException('Forbidden — Gifsy Admin only');
     const picked = dto.gstRegistrationType;
@@ -6108,27 +6132,38 @@ export class KycService {
     const previous = parent.gstRegistrationType ?? null;
     const period = istDateKey(new Date()).slice(0, 7);
     let issuedThisMonth = 0;
+    let updatedChildren: ParentTypeChildChange[] = [];
     await this.prisma.$transaction(async (tx) => {
       // Round 3 #5: serialize with group approvals (the same group-classification lock) and RE-RESOLVE under it.
       await acquireGroupClassificationLock(tx, parent.clientId, parent.id);
       const g = await resolveGroupGstin(tx, parent.clientId, parent.id);
+      // KEPT (owner D2 + "own GSTIN wins"): a member outlet that holds the group's GSTIN with a type sets the group
+      // type — the parent follows it, and that member's own type is never rewritten from here.
       if (g?.registrationType && g.registrationTypeSourcePartnerId && g.registrationTypeSourcePartnerId !== parent.id) {
         throw new BadRequestException(
           `The group's GST Registration Type is already ${GOV_REG_TYPE_LABELS[g.registrationType]} (set by the first outlet approved with the group GSTIN) — the parent follows it.`,
         );
       }
-      await tx.channelPartner.update({ where: { id: parent.id }, data: { gstRegistrationType: picked } });
-      await tx.auditLog.create({
-        data: {
-          action: 'UPDATE',
-          entityType: 'CHANNEL_PARTNER',
-          entityId: parent.id,
-          actorId: user.sub,
-          oldValues: { gstRegistrationType: previous },
-          newValues: { gstRegistrationType: picked },
-          metadata: { reason: 'Parent GST Registration Type (Government Registration Document, owner decision 2026-11-28)' },
-        },
-      });
+      // Same type again → the parent row is not touched (no write, no audit row).
+      if (previous !== picked) {
+        await tx.channelPartner.update({ where: { id: parent.id }, data: { gstRegistrationType: picked } });
+        await tx.auditLog.create({
+          data: {
+            action: 'UPDATE',
+            entityType: 'CHANNEL_PARTNER',
+            entityId: parent.id,
+            actorId: user.sub,
+            oldValues: { gstRegistrationType: previous },
+            newValues: { gstRegistrationType: picked },
+            metadata: { reason: 'Parent GST Registration Type (Government Registration Document, owner decision 2026-11-28)' },
+          },
+        });
+      }
+      // Owner decision 2026-11-29 ("Update children too"): every child of this group WITHOUT a GSTIN of its own that
+      // carries the OTHER Regular/Composition type (it was classified with the group's earlier type and invoices on
+      // the group GSTIN) follows the parent — in this same transaction, one audit row each, and LISTED in the response.
+      // A child with its OWN valid GSTIN keeps its own type (own GSTIN wins); Unregistered children are not touched.
+      updatedChildren = await this.syncGroupChildrenGstType(tx, user, parent.clientId, parent.id, picked);
       // Already-issued invoices this month for the group's children keep their snapshot type — say so (no silent
       // pass-through); the change still applies.
       const children = await tx.outlet.findMany({
@@ -6143,6 +6178,11 @@ export class KycService {
         : 0;
     });
     const label = GOV_REG_TYPE_LABELS[picked];
+    const head =
+      previous === picked
+        ? `Parent ${code} GST Registration Type is already ${label} — nothing changed on the parent.`
+        : `Parent ${code} GST Registration Type set to ${label}.`;
+    const kids = childChangeSummary(updatedChildren, label);
     if (issuedThisMonth > 0) {
       const appliesFrom = "next invoices; this month's issued invoices keep their type";
       return {
@@ -6150,15 +6190,97 @@ export class KycService {
         gstRegistrationType: picked,
         previous,
         appliesFrom,
-        message: `Parent ${code} GST Registration Type set to ${label}. Applies from the next invoices — this month's ${issuedThisMonth} issued invoice(s) for the group keep their type.`,
+        updatedChildren,
+        // D1b month freeze (invoice-gst-identity.ts): an outlet already invoiced on the group GSTIN this month keeps
+        // that invoice's type for the rest of the month — say so instead of implying the next invoice changes.
+        message:
+          `${head}${kids} Applies from the next invoices — this month's ${issuedThisMonth} issued invoice(s) for the group keep their type, ` +
+          `and outlets already invoiced on the group GSTIN this month stay on that type until the month ends.`,
       };
     }
     return {
       parentId: parent.id,
       gstRegistrationType: picked,
       previous,
-      message: `Parent ${code} GST Registration Type set to ${label}.`,
+      updatedChildren,
+      message: `${head}${kids}`,
     };
+  }
+
+  /**
+   * "Update children too" (owner decision 2026-11-29) — inside the caller's transaction (after the group
+   * classification lock): every non-parent partner owning a live outlet in this group, with NO valid GSTIN of its own
+   * and the OTHER Regular / Composition type, is set to `picked` + one audit row each. Approved children (incl. a
+   * Gifsy-reopened RE_KYC_REQUIRED) and children whose KYC is not approved yet are both updated (re-KYC proposals never
+   * stage a Regular/Composition type for a child of a GSTIN group, so the partner row is the only place it lives); the
+   * latter are flagged `kycApproved: false`. Own-GSTIN children and Unregistered children are left as they are.
+   */
+  private async syncGroupChildrenGstType(
+    tx: Prisma.TransactionClient,
+    user: JwtPayload,
+    clientId: string,
+    parentId: string,
+    picked: 'REGULAR' | 'COMPOSITE',
+  ): Promise<ParentTypeChildChange[]> {
+    const other: GstRegistrationType = picked === 'REGULAR' ? 'COMPOSITE' : 'REGULAR';
+    const rows = await tx.channelPartner.findMany({
+      where: {
+        clientId,
+        isParent: false,
+        deletedAt: null,
+        id: { not: parentId },
+        gstRegistrationType: other,
+        outlets: { some: { parentId, deletedAt: null } },
+      },
+      select: {
+        id: true,
+        gstNumber: true,
+        gstRegistrationType: true,
+        partnerCode: true,
+        businessName: true,
+        outlets: {
+          where: { parentId, deletedAt: null },
+          orderBy: [{ isPrimary: 'desc' }, { createdAt: 'asc' }],
+          take: 1,
+          select: { outletCode: true, name: true },
+        },
+        kycSubmissions: { orderBy: { createdAt: 'desc' }, select: { status: true } },
+      },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    });
+    const changes: ParentTypeChildChange[] = [];
+    for (const r of rows ?? []) {
+      if (validGstinOrNull(r.gstNumber)) continue; // own GSTIN wins — never rewritten from the parent
+      const subs = r.kycSubmissions ?? [];
+      const kycApproved = subs.some((s) => (LIVE_APPROVED_KYC_STATUSES as readonly string[]).includes(s.status));
+      const outlet = r.outlets?.[0];
+      await tx.channelPartner.update({ where: { id: r.id }, data: { gstRegistrationType: picked } });
+      await tx.auditLog.create({
+        data: {
+          action: 'UPDATE',
+          entityType: 'CHANNEL_PARTNER',
+          entityId: r.id,
+          actorId: user.sub,
+          oldValues: { gstRegistrationType: other },
+          newValues: { gstRegistrationType: picked },
+          metadata: {
+            reason: "Follows the parent's GST Registration Type (no GSTIN of its own; invoiced on the group GSTIN)",
+            parentId,
+            outletCode: outlet?.outletCode ?? null,
+          },
+        },
+      });
+      changes.push({
+        partnerId: r.id,
+        outletCode: outlet?.outletCode ?? r.partnerCode ?? r.id,
+        outletName: outlet?.name ?? r.businessName ?? null,
+        previous: other,
+        gstRegistrationType: picked,
+        kycApproved,
+        kycStatus: subs[0]?.status ?? null,
+      });
+    }
+    return changes;
   }
 
   async gstDetails(user: JwtPayload, id: string, dto: GstDetailsDto) {

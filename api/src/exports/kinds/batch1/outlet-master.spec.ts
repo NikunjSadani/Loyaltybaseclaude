@@ -139,11 +139,25 @@ function fakePrisma(db: FakeData) {
     kycSubmission: {
       findMany: async (a: { where: Record<string, unknown>; select: Record<string, { where?: Record<string, { in: string[] }> }> }) => {
         log('kycSubmission.findMany', a);
-        const w = a.where as { id?: { in: string[] }; partnerId?: { in: string[] }; user?: { clientId: string } };
+        const w = a.where as {
+          id?: { in: string[] }; partnerId?: { in: string[] }; user?: { clientId: string };
+          status?: { in: string[] }; partner?: { clientId: string };
+        };
         const opts = {
           docTypes: a.select.documents?.where?.documentType?.in,
           histTypes: a.select.statusHistory?.where?.toStatus?.in,
         };
+        if (w.status) {
+          // Government Registration Document: latest APPROVED submission per partner (distinct partnerId), tenant via partner.
+          const pids = new Set(w.partnerId!.in);
+          const seen = new Set<string>();
+          return db.submissions
+            .filter((s) => s.partnerId && pids.has(s.partnerId) && w.status!.in.includes(s.status))
+            .filter((s) => db.outlets.some((o) => o.partnerId === s.partnerId && o.clientId === w.partner!.clientId))
+            .sort((x, y) => cmp(x.partnerId!, y.partnerId!) || y.createdAt.getTime() - x.createdAt.getTime() || cmp(y.id, x.id))
+            .filter((s) => (seen.has(s.partnerId!) ? false : (seen.add(s.partnerId!), true)))
+            .map((s) => ({ id: s.id, partnerId: s.partnerId, documents: subOut(s, opts).documents }));
+        }
         if (w.id) {
           const ids = new Set(w.id.in);
           return db.submissions.filter((s) => ids.has(s.id)).map((s) => subOut(s, opts));
@@ -741,8 +755,8 @@ describe('outlet-master — Government Registration Document (kycGovRegistration
   });
   afterEach(() => jest.restoreAllMocks());
 
-  const sub = (id: string, partnerId: string, docs: SubRec['documents'], createdAt = '2026-05-01T00:00:00Z'): SubRec => ({
-    id, partnerId, userId: 'u1', status: 'APPROVED', submittedAt: null, createdAt: new Date(createdAt), approvedAt: null,
+  const sub = (id: string, partnerId: string, docs: SubRec['documents'], createdAt = '2026-05-01T00:00:00Z', status = 'APPROVED'): SubRec => ({
+    id, partnerId, userId: 'u1', status, submittedAt: null, createdAt: new Date(createdAt), approvedAt: null,
     rejectionReason: null, reviewerNotes: null, boardPhotoLat: null, boardPhotoLng: null, paymentLat: null,
     paymentLng: null, documents: docs, statusHistory: [],
   });
@@ -776,8 +790,48 @@ describe('outlet-master — Government Registration Document (kycGovRegistration
     db.submissions.push(sub('s6b', 'p6', [
       d('dT6', 'GOVREG_TRADE_LICENSE', '2026-06-01T00:00:00Z', { govRegistrationNumber: 'TL/2026/77' }),
     ], '2026-06-01T00:00:00Z'));
+    // Defect 2 — o7: APPROVED GST (live GSTIN), then a PENDING re-KYC switching to FSSAI (the latest submission).
+    db.outlets.push(outletRec('bajaj', 'o7', 'A007', { partnerId: 'p7', partner: partner('27PQRST6789K1Z2') }));
+    db.submissions.push(sub('s7a', 'p7', [d('dG7', 'GST_CERTIFICATE', '2026-04-01T00:00:00Z')], '2026-04-01T00:00:00Z'));
+    db.submissions.push(sub('s7b', 'p7', [
+      d('dF7', 'GOVREG_FSSAI_LICENSE', '2026-07-01T00:00:00Z', { govRegistrationNumber: '99999999999999' }),
+    ], '2026-07-01T00:00:00Z', 'PENDING_GIFSY'));
+    // o8: never approved — a pending FIRST KYC with an FSSAI document.
+    db.outlets.push(outletRec('bajaj', 'o8', 'A008', { partnerId: 'p8', partner: partner(null) }));
+    db.submissions.push(sub('s8', 'p8', [
+      d('dF8', 'GOVREG_FSSAI_LICENSE', '2026-07-01T00:00:00Z', { govRegistrationNumber: '11111111111111' }),
+    ], '2026-07-01T00:00:00Z', 'PENDING_SO_APPROVAL'));
     return db;
   }
+
+  it('Defect 2: pending GST → FSSAI re-KYC → APPROVED GST link/type/number + "Pending re-KYC" note at the end', async () => {
+    const db = govDb(true);
+    const { buffer, prisma } = await both(db, 'bajaj');
+    const rows = readBack(buffer).rows['Outlet Master'];
+    const h = rows[0] as string[];
+    const cell = (code: string, col: string) => String(rows.find((r) => r[h.indexOf('Outlet Code')] === code)![h.indexOf(col)] ?? '');
+    const tokenSub = (link: string) =>
+      (new JwtService({}).verify(link.split('token=')[1], { secret: SECRET }) as { sub: string }).sub;
+    expect(h[h.length - 1]).toBe('Pending re-KYC');
+    expect(tokenSub(cell('A007', 'Government Registration Document'))).toBe('dG7');
+    expect(cell('A007', 'Government Registration Document Type')).toBe('GST Certificate');
+    expect(cell('A007', 'Registration No.')).toBe('27PQRST6789K1Z2');
+    expect(cell('A007', 'GST')).toBe('27PQRST6789K1Z2'); // consistent with the live GSTIN column
+    expect(cell('A007', 'Pending re-KYC')).toBe('FSSAI License (awaiting Gifsy)');
+    // Nothing pending → blank note; legacy (nothing) → all blank.
+    expect(cell('A001', 'Pending re-KYC')).toBe('');
+    expect(cell('A006', 'Pending re-KYC')).toBe('');
+    expect([cell('A005', 'Government Registration Document Type'), cell('A005', 'Registration No.'), cell('A005', 'Pending re-KYC')]).toEqual(['', '', '']);
+    // Never approved → nothing approved to show (no link / type / number), and it is not a re-KYC.
+    expect([
+      cell('A008', 'Government Registration Document'), cell('A008', 'Government Registration Document Type'),
+      cell('A008', 'Registration No.'), cell('A008', 'Pending re-KYC'),
+    ]).toEqual(['', '', '', '']);
+    // Batched: ONE approved-submission query per page, tenant-scoped through the partner.
+    const approvedCalls = (prisma.calls['kycSubmission.findMany'] as Array<{ where: Record<string, unknown> }>).filter((c) => 'status' in c.where);
+    expect(approvedCalls).toHaveLength(1);
+    expect(approvedCalls[0].where).toMatchObject({ status: { in: ['APPROVED', 'RE_KYC_REQUIRED'] }, partner: { clientId: 'bajaj' } });
+  });
 
   it('flag OFF: byte-identical to the old builder (GOVREG_* docs never read, original 3-type query)', async () => {
     const db = govDb(false);
@@ -787,7 +841,9 @@ describe('outlet-master — Government Registration Document (kycGovRegistration
     expect(h).toContain('GST Certificate');
     expect(h).not.toContain('Government Registration Document');
     expect(h).not.toContain('Registration No.');
-    for (const c of prisma.calls['kycSubmission.findMany'] as Array<{ select: Record<string, any> }>) {
+    expect(h).not.toContain('Pending re-KYC');
+    for (const c of prisma.calls['kycSubmission.findMany'] as Array<{ where: Record<string, unknown>; select: Record<string, any> }>) {
+      expect(c.where).toHaveProperty('id'); // no approved-submission lookup for a flag-OFF tenant
       expect(c.select.documents.where).toEqual({ documentType: { in: ['GST_CERTIFICATE', 'SHOP_ESTABLISHMENT', 'SELF_DECLARATION'] } });
       expect(c.select.documents.select).toEqual({ id: true, documentType: true });
     }
@@ -801,10 +857,11 @@ describe('outlet-master — Government Registration Document (kycGovRegistration
     const h = rows[0] as string[];
     const oh = oldRows[0] as string[];
     const at = oh.indexOf('GST Certificate');
-    expect(h).toHaveLength(oh.length + 2);
+    expect(h).toHaveLength(oh.length + 3);
     expect(h.slice(at, at + 3)).toEqual(['Government Registration Document', 'Government Registration Document Type', 'Registration No.']);
     expect(h.slice(0, at)).toEqual(oh.slice(0, at));
-    expect(h.slice(at + 3)).toEqual(oh.slice(at + 1));
+    expect(h.slice(at + 3, -1)).toEqual(oh.slice(at + 1));
+    expect(h[h.length - 1]).toBe('Pending re-KYC'); // the one new trailing column (owner 2026-11-29)
     expect(h[at + 3]).toBe('Address Proof');
     // Every non-registration cell equals the old builder's.
     for (let r = 1; r < rows.length; r++) {
@@ -849,8 +906,9 @@ describe('outlet-master — Government Registration Document (kycGovRegistration
     expect(tokenSub(cell('A006', 'Government Registration Document'))).toBe('dT6');
     expect(cell('A006', 'Government Registration Document Type')).toBe('Trade License');
     expect(cell('A006', 'Registration No.')).toBe('TL/2026/77');
-    // ON query: the registration types are read with metadata (still only the latest submissions).
-    for (const c of prisma.calls['kycSubmission.findMany'] as Array<{ where: Record<string, unknown>; select: Record<string, any> }>) {
+    // ON query: the registration types are read with metadata (the latest submissions; the approved lookup is separate).
+    for (const c of (prisma.calls['kycSubmission.findMany'] as Array<{ where: Record<string, unknown>; select: Record<string, any> }>)
+      .filter((x) => !('status' in x.where))) {
       expect(c.where).toHaveProperty('id');
       expect(c.select.documents.where.documentType.in).toEqual([
         'GST_CERTIFICATE', 'SHOP_ESTABLISHMENT', 'SELF_DECLARATION', 'GOVREG_FSSAI_LICENSE', 'GOVREG_TRADE_LICENSE',

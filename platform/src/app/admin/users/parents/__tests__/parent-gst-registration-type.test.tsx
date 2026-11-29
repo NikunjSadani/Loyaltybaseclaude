@@ -205,6 +205,47 @@ describe('PGT — server confirmation + not-editable reason', { timeout: 30_000 
     expect(msg).not.toHaveTextContent('Applies from');
   });
 
+  it('PGT19: children that followed the parent are LISTED after Save (code + name + old → new; KYC-pending flagged)', async () => {
+    stub({
+      govReg: true,
+      parents: [{ ...base, gstRegistrationType: 'REGULAR', groupGstRegistrationType: 'REGULAR', groupTypeSource: 'PARENT', parentTypeEditable: true }],
+      post: { ok: true, body: { success: true, data: {
+        parentId: 'par-1', gstRegistrationType: 'COMPOSITE', previous: 'REGULAR', message: 'Parent CPP-1 GST Registration Type set to Composition.',
+        updatedChildren: [
+          { partnerId: 'k1', outletCode: 'OUT-K1', outletName: 'Store K1', previous: 'REGULAR', gstRegistrationType: 'COMPOSITE', kycApproved: true, kycStatus: 'APPROVED' },
+          { partnerId: 'k2', outletCode: 'OUT-K2', outletName: null, previous: 'REGULAR', gstRegistrationType: 'COMPOSITE', kycApproved: false, kycStatus: 'PENDING_GIFSY' },
+        ],
+      } } },
+    });
+    render(<AdminParentsPage />);
+    const row = await screen.findByTestId('parent-gst-row-par-1', undefined, LOAD);
+    fireEvent.change(within(row).getByTestId('parent-gst-type-select'), { target: { value: 'COMPOSITE' } });
+    fireEvent.click(within(row).getByTestId('parent-gst-type-save'));
+    const box = await screen.findByTestId('parent-gst-type-children');
+    expect(box).toHaveAttribute('role', 'alert');
+    expect(box).toHaveTextContent('2 child outlets without their own GSTIN were changed to follow the parent');
+    const items = within(box).getAllByTestId('parent-gst-type-child');
+    expect(items).toHaveLength(2);
+    expect(items[0]).toHaveTextContent('OUT-K1 · Store K1: Regular → Composition Scheme');
+    expect(items[1]).toHaveTextContent('OUT-K2: Regular → Composition Scheme');
+    expect(items[1]).toHaveTextContent('KYC not approved yet');
+    expect(items[0]).not.toHaveTextContent('KYC not approved yet');
+  });
+
+  it('PGT20: no children changed → no list', async () => {
+    stub({
+      govReg: true,
+      parents: [{ ...base, groupGstRegistrationType: null, groupTypeSource: null, parentTypeEditable: true }],
+      post: { ok: true, body: { success: true, data: { parentId: 'par-1', gstRegistrationType: 'REGULAR', previous: null, message: 'Saved.', updatedChildren: [] } } },
+    });
+    render(<AdminParentsPage />);
+    const row = await screen.findByTestId('parent-gst-row-par-1', undefined, LOAD);
+    fireEvent.change(within(row).getByTestId('parent-gst-type-select'), { target: { value: 'REGULAR' } });
+    fireEvent.click(within(row).getByTestId('parent-gst-type-save'));
+    await screen.findByTestId('parent-gst-type-saved-message');
+    expect(screen.queryByTestId('parent-gst-type-children')).toBeNull();
+  });
+
   it('PGT14: control hidden → parentTypeNotEditableReason shown', async () => {
     stub({ govReg: true, parents: [{
       ...base, groupGstRegistrationType: 'REGULAR', groupTypeSource: 'MEMBER', parentTypeEditable: false,

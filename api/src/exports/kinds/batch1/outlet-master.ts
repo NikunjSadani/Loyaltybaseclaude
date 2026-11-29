@@ -1,6 +1,7 @@
 /**
  * Outlet Master (57 columns, +2 geo columns for an `outletMasterGeo` tenant, +2 Government Registration Document
- * columns with "GST Certificate" renamed for a `kycGovRegistrationDoc` tenant) as a background export — kind
+ * columns with "GST Certificate" renamed and a trailing "Pending re-KYC" column for a `kycGovRegistrationDoc` tenant —
+ * those registration columns read the latest APPROVED submission, see gov-reg-approved.ts) as a background export — kind
  * `outlet-master`, served by `GET /v1/admin/reports/outlet-master` (moved from ReportsService.outletMaster, which
  * crashed prod with a heap OOM on 2026-11-13). Output is cell-for-cell what the old builder produced (parity spec:
  * outlet-master.spec.ts).
@@ -23,10 +24,15 @@ import { KycDocumentType, OutletKycIntent, Prisma } from '@prisma/client';
 import {
   GOV_REG_DOC_TYPES,
   GOV_REG_EXPORT_HEADERS,
-  govRegistrationFromDocs,
   isGovRegistrationEnabled,
   isGovRegType,
 } from '../../../common/gov-registration';
+import {
+  GOV_REG_PENDING_HEADER,
+  approvedGovRegCells,
+  govRegPendingNote,
+  loadApprovedGovRegistration,
+} from './gov-reg-approved';
 import { istDateKey } from '../../../common/ist-date';
 import { isKycInFlight, isReKycPending } from '../../../common/kyc-rekyc.helper';
 import { rungIdHeader, rungNameHeader, rungPhoneHeader } from '../../../common/hierarchy-labels';
@@ -96,6 +102,8 @@ export function outletMasterHeaders(geoEnabled: boolean, clientId: string, govRe
     // `kycGovRegistrationDoc` tenant only: "GST Certificate" is renamed in place and the two new columns follow it.
     const at = h.indexOf('GST Certificate');
     h.splice(at, 1, GOV_REG_EXPORT_HEADERS.doc, GOV_REG_EXPORT_HEADERS.type, GOV_REG_EXPORT_HEADERS.number);
+    // Owner decision 2026-11-29 (approved values only): an in-progress re-KYC is described in ONE trailing column.
+    h.push(GOV_REG_PENDING_HEADER);
   }
   return h;
 }
@@ -436,6 +444,9 @@ async function runOutletMaster(
         : await prisma.kycSubmission.findMany({ where: { id: { in: subIds } }, select: SUBMISSION_SELECT });
     const subByPartner = new Map<string, SubmissionRow>();
     for (const s of subs) if (s.partnerId) subByPartner.set(s.partnerId, s);
+    // Government Registration Document (flag ON only): each partner's latest APPROVED submission + its registration
+    // documents in ONE query for the page — the registration columns show approved values only (owner 2026-11-29).
+    const approvedByPartner = govReg ? await loadApprovedGovRegistration(prisma, clientId, partnerIds) : null;
 
     // Enrolling + approving employees (actor User id → its SalesUser in this tenant), cached across pages.
     const wanted = new Set<string>();
@@ -515,14 +526,21 @@ async function runOutletMaster(
       row['GST'] = o.partner?.gstNumber ?? '';
       row['PAN'] = o.partner?.panNumber ?? '';
       for (const d of DOC_COLUMNS) row[d.header] = docLink(sub, d.type);
-      if (govReg) {
-        // Newest Government Registration Document (any of the six types) on the latest submission: its link, its type
-        // label and its number (GST → the partner's GSTIN; else the metadata number). Legacy (no doc + no GSTIN) → blank.
-        const regDoc = sub?.documents.find((d) => isGovRegType(d.documentType));
-        const summary = govRegistrationFromDocs(regDoc ? [regDoc] : [], o.partner?.gstNumber ?? null);
-        row[GOV_REG_EXPORT_HEADERS.doc] = linkFor(regDoc);
-        row[GOV_REG_EXPORT_HEADERS.type] = summary.label ?? '';
-        row[GOV_REG_EXPORT_HEADERS.number] = summary.number ?? '';
+      if (govReg && approvedByPartner) {
+        // APPROVED values only (owner 2026-11-29): the newest Government Registration Document (any of the six types)
+        // on the latest APPROVED submission — its link, type label and number (GST → the live GSTIN, the same value as
+        // the "GST" column; else the metadata number). Legacy (no doc + no GSTIN) / never approved → blank. A pending
+        // re-KYC (latest submission ≠ the approved one) → the trailing "Pending re-KYC" note.
+        const approved = o.partnerId ? approvedByPartner.get(o.partnerId) : undefined;
+        const cells = approvedGovRegCells(approved, !!sub, o.partner?.gstNumber ?? null);
+        row[GOV_REG_EXPORT_HEADERS.doc] = linkFor(cells.doc);
+        row[GOV_REG_EXPORT_HEADERS.type] = cells.label;
+        row[GOV_REG_EXPORT_HEADERS.number] = cells.number;
+        row[GOV_REG_PENDING_HEADER] = govRegPendingNote(
+          sub,
+          approved,
+          sub?.documents.filter((d) => isGovRegType(d.documentType)),
+        );
       }
       row['Deactivated At'] = dateOnly(o.deactivatedAt);
 

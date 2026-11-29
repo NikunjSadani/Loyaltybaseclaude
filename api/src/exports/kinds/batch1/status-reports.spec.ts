@@ -293,14 +293,14 @@ describe('kyc-status export kind', () => {
 // ─── Government Registration Document columns (KYC-GOV-REGISTRATION-DESIGN.md §10) — kycGovRegistrationDoc only ───
 
 describe('kyc-status — Government Registration Document', () => {
-  const govOutlet = (id: string, subId: string | null, gstNumber: string | null): Out =>
+  const govOutlet = (id: string, subId: string | null, gstNumber: string | null, status = 'APPROVED'): Out =>
     ({
       id, clientId: 'bajaj', deletedAt: null, zone: null, outletCode: `G-${id}`, name: `Outlet ${id}`, programName: null,
-      deactivatedAt: null, kycIntent: null,
+      deactivatedAt: null, kycIntent: null, partnerId: `cp-${id}`,
       partner: {
         ownerName: 'Own', phone: '9', businessName: 'Biz', panNumber: 'ABCDE1234F', gstNumber,
         kycSubmissions: subId
-          ? [{ status: 'APPROVED', submittedAt: new Date('2026-05-01T10:00:00Z'), createdAt: new Date('2026-05-01T10:00:00Z'),
+          ? [{ status, submittedAt: new Date('2026-05-01T10:00:00Z'), createdAt: new Date('2026-05-01T10:00:00Z'),
               id: subId, rejectionReason: null, reviewerNotes: null, reviewedAt: null, statusHistory: [] }]
           : [],
       },
@@ -309,6 +309,11 @@ describe('kyc-status — Government Registration Document', () => {
     { kycSubmissionId: 's-f', documentType: 'GOVREG_FSSAI_LICENSE', metadata: { govRegistrationNumber: '12345678901234' }, createdAt: new Date('2026-05-01T10:00:00Z') },
     { kycSubmissionId: 's-o', documentType: 'GOVREG_OTHER', metadata: { govRegistrationName: 'NOC' }, createdAt: new Date('2026-05-01T10:00:00Z') },
     { kycSubmissionId: 's-g', documentType: 'GST_CERTIFICATE', metadata: null, createdAt: new Date('2026-05-01T10:00:00Z') },
+    // Defect 2: outlet p — APPROVED GST (s-p1) + a PENDING re-KYC to FSSAI (s-p2, latest).
+    { kycSubmissionId: 's-p1', documentType: 'GST_CERTIFICATE', metadata: null, createdAt: new Date('2026-04-01T10:00:00Z') },
+    { kycSubmissionId: 's-p2', documentType: 'GOVREG_FSSAI_LICENSE', metadata: { govRegistrationNumber: '99999999999999' }, createdAt: new Date('2026-05-01T10:00:00Z') },
+    // outlet q — never approved: a pending first KYC with an FSSAI document.
+    { kycSubmissionId: 's-q1', documentType: 'GOVREG_FSSAI_LICENSE', metadata: { govRegistrationNumber: '11111111111111' }, createdAt: new Date('2026-05-01T10:00:00Z') },
   ];
   const fixture = () => [
     govOutlet('a', 's-f', null),
@@ -316,49 +321,118 @@ describe('kyc-status — Government Registration Document', () => {
     govOutlet('c', 's-g', '27ABCDE1234F1ZK'),
     govOutlet('d', 's-none', null), // legacy: no registration doc, no GSTIN → blanks
     govOutlet('e', null, '29ABCDE1234F1ZK'), // no submission, GSTIN → GST
+    govOutlet('p', 's-p2', '27ABCDE1234F1ZK', 'PENDING_GIFSY'), // live GSTIN still the approved GST one
+    govOutlet('q', 's-q1', null, 'PENDING_SO_APPROVAL'),
+  ];
+  /** Every submission with its status — the approved-lookup reads these (s-p1 is an OLDER approved one). */
+  const allSubs = [
+    { id: 's-f', partnerId: 'cp-a', status: 'APPROVED', createdAt: new Date('2026-05-01T10:00:00Z') },
+    { id: 's-o', partnerId: 'cp-b', status: 'APPROVED', createdAt: new Date('2026-05-01T10:00:00Z') },
+    { id: 's-g', partnerId: 'cp-c', status: 'APPROVED', createdAt: new Date('2026-05-01T10:00:00Z') },
+    { id: 's-none', partnerId: 'cp-d', status: 'APPROVED', createdAt: new Date('2026-05-01T10:00:00Z') },
+    { id: 's-p1', partnerId: 'cp-p', status: 'APPROVED', createdAt: new Date('2026-04-01T10:00:00Z') },
+    { id: 's-p2', partnerId: 'cp-p', status: 'PENDING_GIFSY', createdAt: new Date('2026-05-01T10:00:00Z') },
+    { id: 's-q1', partnerId: 'cp-q', status: 'PENDING_SO_APPROVAL', createdAt: new Date('2026-05-01T10:00:00Z') },
   ];
   /** outletPrisma + a kycDocument reader serving the registration documents; records its calls. */
   const withDocs = (features: Record<string, unknown> | null) => {
     const base = outletPrisma(fixture(), { features });
     const docCalls: Array<Record<string, any>> = [];
+    const subCalls: Array<Record<string, any>> = [];
     return {
       ...base,
       docCalls,
+      subCalls,
       kycDocument: {
         findMany: async (a: Record<string, any>) => {
           docCalls.push(a);
           return regDocs.filter((d) => a.where.kycSubmissionId.in.includes(d.kycSubmissionId) && a.where.documentType.in.includes(d.documentType));
         },
       },
+      kycSubmission: {
+        findMany: async (a: Record<string, any>) => {
+          subCalls.push(a);
+          return allSubs
+            .filter((s) => a.where.partnerId.in.includes(s.partnerId) && a.where.status.in.includes(s.status))
+            .sort((x, y) => cmp(x.partnerId, y.partnerId) || y.createdAt.getTime() - x.createdAt.getTime())
+            .map((s) => ({
+              id: s.id,
+              partnerId: s.partnerId,
+              documents: regDocs
+                .filter((d) => d.kycSubmissionId === s.id && a.select.documents.where.documentType.in.includes(d.documentType))
+                .map((d, i) => ({ id: `doc-${s.id}-${i}`, documentType: d.documentType, metadata: d.metadata, createdAt: d.createdAt })),
+            }));
+        },
+      },
     };
   };
+  const cell = (sheet: unknown[][], code: string, header: string) => {
+    const r = sheet.find((x) => x[1] === code)!;
+    return r[sheet[0].indexOf(header)] ?? '';
+  };
+
+  it('Defect 2: pending GST → FSSAI re-KYC shows the APPROVED GST values + a Pending re-KYC note; never-approved → blank', async () => {
+    const prisma = withDocs({ kycGovRegistrationDoc: true });
+    const res = await runKindToBuffer(KYC_STATUS_KIND, {}, { prisma, moduleRef: fakeModuleRef([]), user: mis });
+    const sheet = readBack(res.buffer).rows['KYC Status'];
+    expect(sheet[0][sheet[0].length - 1]).toBe('Pending re-KYC');
+    expect(cell(sheet, 'G-p', 'Government Registration Document Type')).toBe('GST Certificate');
+    expect(cell(sheet, 'G-p', 'Registration No.')).toBe('27ABCDE1234F1ZK');
+    expect(cell(sheet, 'G-p', 'Pending re-KYC')).toBe('FSSAI License (awaiting Gifsy)');
+    // No pending → blank note
+    expect(cell(sheet, 'G-a', 'Pending re-KYC')).toBe('');
+    expect(cell(sheet, 'G-c', 'Pending re-KYC')).toBe('');
+    // Legacy approved (no doc, no GSTIN) → all blank
+    expect([cell(sheet, 'G-d', 'Government Registration Document Type'), cell(sheet, 'G-d', 'Registration No.'), cell(sheet, 'G-d', 'Pending re-KYC')]).toEqual(['', '', '']);
+    // Never approved (pending first KYC) → nothing approved to show; not a re-KYC
+    expect([cell(sheet, 'G-q', 'Government Registration Document Type'), cell(sheet, 'G-q', 'Registration No.'), cell(sheet, 'G-q', 'Pending re-KYC')]).toEqual(['', '', '']);
+    // Batched: ONE approved-submission query + ONE latest-docs query for the page
+    expect(prisma.subCalls).toHaveLength(1);
+    expect(prisma.docCalls).toHaveLength(1);
+    expect(prisma.subCalls[0].where).toMatchObject({ status: { in: ['APPROVED', 'RE_KYC_REQUIRED'] }, partner: { clientId: 'bajaj' } });
+  });
+
+  it('Defect 2: JSON rows gain the Pending re-KYC key only when govReg is on', async () => {
+    const prisma = withDocs(null);
+    const on = await kycStatusRows(prisma as never, 'bajaj', fixture(), 0, { govReg: true });
+    const p = on.find((r) => r['Outlet ID'] === 'G-p')!;
+    expect(p['Pending re-KYC']).toBe('FSSAI License (awaiting Gifsy)');
+    expect(p['Registration No.']).toBe('27ABCDE1234F1ZK');
+    const off = await kycStatusRows(prisma as never, 'bajaj', fixture());
+    expect(off.every((r) => !('Pending re-KYC' in r))).toBe(true);
+    expect(prisma.subCalls).toHaveLength(1); // only the ON call queried
+  });
 
   it('flag OFF: file byte-identical, no registration query, JSON rows keep their key set', async () => {
     const prisma = withDocs({ kycGovRegistrationDoc: false });
     const res = await runKindToBuffer(KYC_STATUS_KIND, {}, { prisma, moduleRef: fakeModuleRef([]), user: mis });
     expectSameWorkbook(res.buffer, await oldKycStatus(fixture(), 'bajaj'));
     expect(readBack(res.buffer).rows['KYC Status'][0]).not.toContain('Registration No.');
+    expect(readBack(res.buffer).rows['KYC Status'][0]).not.toContain('Pending re-KYC');
     expect(prisma.docCalls).toHaveLength(0);
+    expect(prisma.subCalls).toHaveLength(0);
     const rows = await kycStatusRows(prisma as never, 'bajaj', fixture());
     expect(rows.every((r) => !('Registration No.' in r) && !('Government Registration Document Type' in r))).toBe(true);
     expect(prisma.docCalls).toHaveLength(0);
+    expect(prisma.subCalls).toHaveLength(0);
   });
 
-  it('flag ON: two trailing columns (after Routing) with label + number; ONE registration query per page', async () => {
+  it('flag ON: trailing columns (after Routing) with label + number + Pending re-KYC; batched queries per page', async () => {
     const prisma = withDocs({ kycGovRegistrationDoc: true, gifsyRejectFastTrack: true });
     const res = await runKindToBuffer(KYC_STATUS_KIND, {}, { prisma, moduleRef: fakeModuleRef([]), user: mis });
     const sheet = readBack(res.buffer).rows['KYC Status'];
-    expect(sheet[0].slice(-3)).toEqual(['Routing', 'Government Registration Document Type', 'Registration No.']);
-    const tail = (code: string) => {
-      const r = sheet.find((x) => x[1] === code)!;
-      return [r[r.length - 2] ?? '', r[r.length - 1] ?? ''];
-    };
+    expect(sheet[0].slice(-4)).toEqual(['Routing', 'Government Registration Document Type', 'Registration No.', 'Pending re-KYC']);
+    const tail = (code: string) => [
+      cell(sheet, code, 'Government Registration Document Type'),
+      cell(sheet, code, 'Registration No.'),
+    ];
     expect(tail('G-a')).toEqual(['FSSAI License', '12345678901234']);
     expect(tail('G-b')).toEqual(['Others — NOC', '']);
     expect(tail('G-c')).toEqual(['GST Certificate', '27ABCDE1234F1ZK']);
     expect(tail('G-d')).toEqual(['', '']);
     expect(tail('G-e')).toEqual(['GST Certificate', '29ABCDE1234F1ZK']);
     expect(prisma.docCalls).toHaveLength(1);
+    expect(prisma.subCalls).toHaveLength(1);
     // The established 16 columns are unchanged.
     const old = readBack(await oldKycStatus(fixture(), 'bajaj')).rows['KYC Status'];
     for (let i = 1; i < sheet.length; i++) {
