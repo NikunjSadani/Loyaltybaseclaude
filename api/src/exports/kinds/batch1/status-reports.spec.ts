@@ -7,7 +7,7 @@ import { Prisma } from '@prisma/client';
 import type { JwtPayload } from '../../../common/decorators/current-user.decorator';
 import { buildXlsx } from '../../../common/xlsx';
 import { TenantService } from '../../../tenant/tenant.service';
-import { KYC_STATUS_KIND, kycStatusRows, type KycStatusOutlet } from './kyc-status';
+import { KYC_STATUS_KIND, kycStatusFlags, kycStatusHeaders, kycStatusRows, type KycStatusOutlet } from './kyc-status';
 import { VISIBILITY_STATUS_KIND, visibilityStatusRow, type VisibilityStatusCapture } from './visibility-status';
 import { expectSameWorkbook, fakeModuleRef, readBack, runKindToBuffer, seeded } from './parity-testkit-spec';
 
@@ -287,5 +287,97 @@ describe('kyc-status export kind', () => {
     expect('Routing' in off[0]).toBe(false);
     const on = await kycStatusRows(prisma as never, 'bajaj', [ftOutlet('a', 's-ft')], 0, { routing: true });
     expect(on[0].Routing).toBe('Direct to GIFSY (resubmitted after GIFSY rejection)');
+  });
+});
+
+// ─── Government Registration Document columns (KYC-GOV-REGISTRATION-DESIGN.md §10) — kycGovRegistrationDoc only ───
+
+describe('kyc-status — Government Registration Document', () => {
+  const govOutlet = (id: string, subId: string | null, gstNumber: string | null): Out =>
+    ({
+      id, clientId: 'bajaj', deletedAt: null, zone: null, outletCode: `G-${id}`, name: `Outlet ${id}`, programName: null,
+      deactivatedAt: null, kycIntent: null,
+      partner: {
+        ownerName: 'Own', phone: '9', businessName: 'Biz', panNumber: 'ABCDE1234F', gstNumber,
+        kycSubmissions: subId
+          ? [{ status: 'APPROVED', submittedAt: new Date('2026-05-01T10:00:00Z'), createdAt: new Date('2026-05-01T10:00:00Z'),
+              id: subId, rejectionReason: null, reviewerNotes: null, reviewedAt: null, statusHistory: [] }]
+          : [],
+      },
+    }) as unknown as Out;
+  const regDocs = [
+    { kycSubmissionId: 's-f', documentType: 'GOVREG_FSSAI_LICENSE', metadata: { govRegistrationNumber: '12345678901234' }, createdAt: new Date('2026-05-01T10:00:00Z') },
+    { kycSubmissionId: 's-o', documentType: 'GOVREG_OTHER', metadata: { govRegistrationName: 'NOC' }, createdAt: new Date('2026-05-01T10:00:00Z') },
+    { kycSubmissionId: 's-g', documentType: 'GST_CERTIFICATE', metadata: null, createdAt: new Date('2026-05-01T10:00:00Z') },
+  ];
+  const fixture = () => [
+    govOutlet('a', 's-f', null),
+    govOutlet('b', 's-o', null),
+    govOutlet('c', 's-g', '27ABCDE1234F1ZK'),
+    govOutlet('d', 's-none', null), // legacy: no registration doc, no GSTIN → blanks
+    govOutlet('e', null, '29ABCDE1234F1ZK'), // no submission, GSTIN → GST
+  ];
+  /** outletPrisma + a kycDocument reader serving the registration documents; records its calls. */
+  const withDocs = (features: Record<string, unknown> | null) => {
+    const base = outletPrisma(fixture(), { features });
+    const docCalls: Array<Record<string, any>> = [];
+    return {
+      ...base,
+      docCalls,
+      kycDocument: {
+        findMany: async (a: Record<string, any>) => {
+          docCalls.push(a);
+          return regDocs.filter((d) => a.where.kycSubmissionId.in.includes(d.kycSubmissionId) && a.where.documentType.in.includes(d.documentType));
+        },
+      },
+    };
+  };
+
+  it('flag OFF: file byte-identical, no registration query, JSON rows keep their key set', async () => {
+    const prisma = withDocs({ kycGovRegistrationDoc: false });
+    const res = await runKindToBuffer(KYC_STATUS_KIND, {}, { prisma, moduleRef: fakeModuleRef([]), user: mis });
+    expectSameWorkbook(res.buffer, await oldKycStatus(fixture(), 'bajaj'));
+    expect(readBack(res.buffer).rows['KYC Status'][0]).not.toContain('Registration No.');
+    expect(prisma.docCalls).toHaveLength(0);
+    const rows = await kycStatusRows(prisma as never, 'bajaj', fixture());
+    expect(rows.every((r) => !('Registration No.' in r) && !('Government Registration Document Type' in r))).toBe(true);
+    expect(prisma.docCalls).toHaveLength(0);
+  });
+
+  it('flag ON: two trailing columns (after Routing) with label + number; ONE registration query per page', async () => {
+    const prisma = withDocs({ kycGovRegistrationDoc: true, gifsyRejectFastTrack: true });
+    const res = await runKindToBuffer(KYC_STATUS_KIND, {}, { prisma, moduleRef: fakeModuleRef([]), user: mis });
+    const sheet = readBack(res.buffer).rows['KYC Status'];
+    expect(sheet[0].slice(-3)).toEqual(['Routing', 'Government Registration Document Type', 'Registration No.']);
+    const tail = (code: string) => {
+      const r = sheet.find((x) => x[1] === code)!;
+      return [r[r.length - 2] ?? '', r[r.length - 1] ?? ''];
+    };
+    expect(tail('G-a')).toEqual(['FSSAI License', '12345678901234']);
+    expect(tail('G-b')).toEqual(['Others — NOC', '']);
+    expect(tail('G-c')).toEqual(['GST Certificate', '27ABCDE1234F1ZK']);
+    expect(tail('G-d')).toEqual(['', '']);
+    expect(tail('G-e')).toEqual(['GST Certificate', '29ABCDE1234F1ZK']);
+    expect(prisma.docCalls).toHaveLength(1);
+    // The established 16 columns are unchanged.
+    const old = readBack(await oldKycStatus(fixture(), 'bajaj')).rows['KYC Status'];
+    for (let i = 1; i < sheet.length; i++) {
+      for (let c = 0; c < 16; c++) expect(sheet[i][c] ?? '').toEqual(old[i][c] ?? '');
+    }
+  });
+
+  it('JSON row builder: the two keys only when govReg:true', async () => {
+    const prisma = withDocs(null);
+    const on = await kycStatusRows(prisma as never, 'bajaj', fixture(), 0, { govReg: true });
+    expect(on[0]['Government Registration Document Type']).toBe('FSSAI License');
+    expect(on[0]['Registration No.']).toBe('12345678901234');
+    expect(on[3]['Government Registration Document Type']).toBe('');
+    expect('Routing' in on[0]).toBe(false);
+  });
+
+  it('kycStatusFlags reads both switches from one client row', async () => {
+    expect(await kycStatusFlags(outletPrisma([], { features: { kycGovRegistrationDoc: true } }) as never, 'x')).toEqual({ routing: false, govReg: true });
+    expect(await kycStatusFlags(outletPrisma([], { features: null }) as never, 'x')).toEqual({ routing: false, govReg: false });
+    expect(kycStatusHeaders(false, false)).toEqual(kycStatusHeaders(false));
   });
 });

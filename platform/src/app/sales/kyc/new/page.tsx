@@ -23,9 +23,11 @@ import { isValidGstin, panFromGstin, GSTIN_LENGTH } from '@/lib/gstin';
 import { useOutletTypeLabels } from '@/lib/platform/use-outlet-type-labels';
 import {
   hasReKycFlags, isReKycActionable, reKycRemarks, flaggedLabels,
-  isWizardFieldFlagged, isWizardFieldEditable,
+  isWizardFieldFlagged, isWizardFieldEditable, REKYC_FIELDS,
 } from '@/lib/rekyc-fields';
-import { useTenantFeatures } from '@/lib/tenant-features';
+import { useTenantFeatures, normalizeFeatures } from '@/lib/tenant-features';
+import { authHeader } from '@/lib/api-client';
+import type { FeatureFlags } from '@/lib/platform/client-config';
 import { useClientConfig } from '@/lib/platform/client-config-context';
 import { loyaltyProgrammeLabel, tradeLoyaltyProgrammeTitle } from '@/lib/programme-name';
 import { isAddressProofRequired, isSelfDeclarationRequired } from '@/lib/kyc-document-gating';
@@ -39,6 +41,13 @@ import { LocationGatePanel } from '@/components/location/LocationGatePanel';
 import { isSignatureCanvasBlank } from '@/lib/signature-canvas';
 import { BOARD_FIX_MESSAGES, fixTimeProblem, isFixStale } from '@/lib/location-gate';
 import { SETTINGS_FAILED_LOCATION_NOTE, useLocationSetting } from '@/lib/use-location-setting';
+import {
+  GOV_REG_DOC_TYPES, GOV_REG_HEADING, govRegDisplayLabel, isGovRegType, isGovRegistrationEnabled,
+  type GovRegistrationDocType,
+} from '@/lib/gov-registration';
+import {
+  GovRegistrationPicker, govRegistrationChecklist, govRegistrationFirstError, govRegistrationPayload,
+} from '@/components/kyc/gov-registration-picker';
 
 import type { GeoCapture } from '@/types';
 
@@ -104,6 +113,19 @@ interface AssignedOutlet {
     /** The partner's CURRENT (live) payout rail — null/absent when none is on file.
      *  Drives the re-KYC default payment mode + rail lock (see railDecision / lib/payout-rail). */
     paymentMode?: PaymentMode | null;
+    /** Government Registration Document of the latest submission — sent ONLY for a `kycGovRegistrationDoc` tenant
+     *  (absent for flag-OFF tenants). null = legacy (no registration doc, no GSTIN). Full values (re-entry pre-fill). */
+    govRegistration?: {
+      /** null = legacy (no registration document + no GSTIN on the last accepted submission). */
+      type: string | null; number: string | null; name: string | null;
+      priorGstness?: GovRegPriorGstness;
+    } | null;
+    /** GST-ness the server's GST ↔ non-GST switch rule compares against (Lane B); null = no prior GST-ness (legacy
+     *  without a GSTIN) → every type may be chosen. Absent (older server) → derived from govRegistration.type. */
+    priorGstness?: GovRegPriorGstness;
+    /** The server could not read the tenant settings for this outlet's registration summary → treated exactly like a
+     *  failed settings read (blocking notice + Retry). */
+    govRegistrationUnavailable?: boolean;
   };
   reKycRemarks?: string;
   /** Wave-3 grouped-before-KYC child: present ONLY when this outlet has an APPROVED
@@ -129,6 +151,8 @@ interface AssignedOutlet {
     chequeInheritable?: boolean;
   };
 }
+
+type GovRegPriorGstness = 'GST' | 'NON_GST' | null;
 
 /** Upload state for a single KYC document slot */
 type DocUploadState = 'idle' | 'uploading' | 'uploaded' | 'error';
@@ -244,6 +268,62 @@ const DOC_TYPE_TO_KEY: Record<string, DocKey> = Object.fromEntries(
   Object.entries(DOC_TYPE_MAP).map(([k, v]) => [v, k as DocKey]),
 ) as Record<string, DocKey>;
 
+/** Tenant-settings read FAILED (network / 5xx): true = the "Couldn't load settings" notice also HOLDS the Details step,
+ *  the submit and the re-entry pre-fill until Retry succeeds; false = WARN ONLY (notice shown, the form carries on with
+ *  the conservative defaults and the server stays the backstop). Applies to every tenant — the flag is unknown on a
+ *  failed read. Owner DECIDED 2026-11-28: block with Retry, for all tenants. */
+const SETTINGS_FAILURE_BLOCKS = true;
+
+type RegisteredPhones = Map<string, { name: string; outletCode: string; parentId: string | null }>;
+
+/** /api/sales/outlets body → the wizard's outlets + the registered-phones map (initial load AND the settings Retry
+ *  re-read share this — moved verbatim out of the load effect). */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function parseOutletsBody(body: any): { outlets: AssignedOutlet[]; phones: RegisteredPhones } {
+  const RE_ENTRY = ['RE_KYC_REQUIRED', 'REJECTED', 'RE_UPLOAD_REQUIRED', 'RESUBMISSION_REQUIRED', 'DRAFT'];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const outlets: AssignedOutlet[] = (body.data.outlets ?? []).map((o: any) => ({
+    outletId:   o.id,
+    parentId:   o.parentId ?? null, // owner-group key → group-aware phone-conflict check
+    outletCode: o.outletCode ?? o.id, // human code for display; fall back to id if ever absent
+    name:       o.name,
+    beat:       o.beat || o.district || '',
+    type:       (o.type ?? 'SSS') as AssignedOutlet['type'],
+    // Pass through the real status for any re-entry status so the wizard
+    // pre-fills; otherwise leave undefined (NOT_STARTED outlets etc.).
+    kycStatus:    RE_ENTRY.includes(o.kycStatus) ? o.kycStatus : undefined,
+    // The REAL status (unfiltered) — drives the "startable" picker filter below.
+    rawStatus:    o.kycStatus ?? 'NOT_STARTED',
+    // G1: server-computed "Not interested" block (APPROVED / IN_REVIEW / null).
+    notInterestedBlock: o.notInterestedBlock === 'APPROVED' || o.notInterestedBlock === 'IN_REVIEW'
+      ? o.notInterestedBlock : null,
+    kycId:        o.kycId,
+    existingKyc:  o.existingKyc ?? undefined,
+    reKycFlags:   o.reKycFlags ?? undefined,
+    reKycRemarks: o.kycRejectionReason ?? o.reKycFlags?.remarks ?? undefined,
+    programName:     o.programName ?? '',
+    programCategory: o.programCategory ?? '',
+    // Distributor from the outlet master (now in the payload) — feeds the SO-declaration preview.
+    distributorName: o.distributorName || undefined,
+    distributorCode: o.distributorCode || undefined,
+    requiredPaymentType: o.requiredPaymentType ?? undefined,
+    // Approved-parent pre-fill (grouped-before-KYC child) — present only when set.
+    parentPrefill:   o.parentPrefill ?? undefined,
+  }));
+  // Build registered phones map from outlet mobiles for conflict detection. Carry each
+  // outlet's owner-group key (parentId) so the conflict check can EXEMPT a phone shared
+  // with a same-group sibling (a group legitimately shares one owner phone / one login).
+  const phones: RegisteredPhones = new Map();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  (body.data.outlets ?? []).forEach((o: any) => {
+    if (o.mobile) {
+      const normalized = String(o.mobile).replace(/^(\+91|91)/, '');
+      phones.set(normalized, { name: o.name, outletCode: o.outletCode ?? o.id, parentId: o.parentId ?? null });
+    }
+  });
+  return { outlets, phones };
+}
+
 /** Statuses for which the SAME outlet's KYC is re-opened pre-filled. */
 const RE_ENTRY_STATUSES = new Set(['REJECTED', 'RE_UPLOAD_REQUIRED', 'RESUBMISSION_REQUIRED', 'RE_KYC_REQUIRED', 'DRAFT']);
 
@@ -278,10 +358,12 @@ async function uploadDocToGCS(
   blob: Blob,
   fileName: string,
   docKey: DocKey,
+  /** Government Registration Document tenants only: the selected registration type for the businessDoc slot. */
+  documentType?: string,
 ): Promise<GcsUploadResult> {
   const formData = new FormData();
   formData.append('file', blob, fileName);
-  formData.append('documentType', DOC_TYPE_MAP[docKey]);
+  formData.append('documentType', documentType ?? DOC_TYPE_MAP[docKey]);
 
   const res = await fetch('/api/kyc/documents', {
     method: 'POST',
@@ -429,10 +511,89 @@ export default function NewKYCPage() {
    * self-declaration document — the Address Proof upload itself stays REQUIRED either
    * way. While features load, DEFAULT_FEATURES has the flag OFF → the SAFE default of
    * requiring the self-declaration on a declared mismatch. */
-  const { features, loading: featuresLoading, error: featuresError, serverSkewMs, refetchClock } = useTenantFeatures('/api/sales/me', { clock: true });
+  const { features: hookFeatures, loading: featuresLoading, error: hookFeaturesError, failure: hookFeaturesFailure, retry: retryFeatures, serverSkewMs, refetchClock } = useTenantFeatures('/api/sales/me', { clock: true });
+  /* Settings-failure Retry: the features its OWN read returned (null until a Retry succeeds). Once set they are the
+   * page's features, so the Retry settles exactly on that read (never on a later hook state change). Untouched on a
+   * normal load → every tenant whose first read succeeds uses the hook's features exactly as before. */
+  const [retriedFeatures, setRetriedFeatures] = useState<FeatureFlags | null>(null);
+  const features = retriedFeatures ?? hookFeatures;
+  const featuresError = retriedFeatures ? false : hookFeaturesError;
+  const featuresFailure = retriedFeatures ? undefined : hookFeaturesFailure;
   /* Tenant name for programme copy (was hard-coded "Deoleo" — showed on Bajaj; owner 2026-11-14). */
   const tenantDisplayName = useClientConfig().branding.displayName;
   const waiverEnabled = features.kycAddressProofWaiver;
+
+  /* ── Government Registration Document (per-tenant `kycGovRegistrationDoc`; KYC-GOV-REGISTRATION-DESIGN.md §8.1) ──
+   * OFF (Deoleo + every tenant by default, and while features load): nothing below changes the form — no dropdown,
+   * GST Certificate only, today's GST/PAN rules, identical request. ON: the rep picks the outlet's registration
+   * document (GST Certificate by default); the server (KycService.create) is authoritative for every rule. */
+  const govRegOn = !featuresLoading && isGovRegistrationEnabled(features);
+  const [govRegType,   setGovRegType]   = useState<GovRegistrationDocType>('GST_CERTIFICATE');
+  const [govRegNumber, setGovRegNumber] = useState('');
+  const [govRegName,   setGovRegName]   = useState('');
+  /** ON + a non-GST document picked → the GST number is hidden, cleared and never sent. */
+  const govRegNonGst = govRegOn && govRegType !== 'GST_CERTIFICATE';
+  /** The CURRENT selection, readable from late async callbacks (the re-entry document pre-fill). */
+  const govRegTypeRef = useRef<GovRegistrationDocType>(govRegType);
+  useEffect(() => { govRegTypeRef.current = govRegType; }, [govRegType]);
+  /** The tenant settings could NOT be read (network / 5xx — not while loading, not a 403): whether this tenant uses
+   *  the Government Registration Document is UNKNOWN, so the form must not silently fall back to the OFF form (the
+   *  server would then refuse it). A blocking notice with Retry is shown and the Details step / submit are held. */
+  const featuresReadFailed = !featuresLoading && featuresFailure === 'unavailable';
+  /** Same state, reported by the outlet list: the server could not read the tenant settings for this outlet's
+   *  registration summary (`existingKyc.govRegistrationUnavailable`) — the pre-fill source is unknown. */
+  const outletGovRegUnavailable = selectedOutlet?.existingKyc?.govRegistrationUnavailable === true;
+  const featuresUnavailable = featuresReadFailed || outletGovRegUnavailable;
+  /** The notice always shows on a failed read; it also HOLDS the flow (SETTINGS_FAILURE_BLOCKS — owner decision). */
+  const featuresUnavailableBlocks = featuresUnavailable && SETTINGS_FAILURE_BLOCKS;
+  /* Retry state for the notice: 'busy' while a retry is in flight (button disabled), 'failed' when it failed again.
+   * "Retrying…" lasts exactly as long as the retry's OWN reads: the settings are re-read (no-store, same endpoint and
+   * auth as the hook) and, when that read succeeds, ITS features become the page's features (`retriedFeatures`) —
+   * nothing waits on a later hook state change, so it can neither stick nor settle early. An outlet-list failure
+   * re-reads the outlet list and swaps in the fresh outlet. Any failed read → "Still couldn't load". */
+  const [settingsRetry, setSettingsRetry] = useState<'idle' | 'busy' | 'failed'>('idle');
+  const retrySettings = async () => {
+    if (settingsRetry === 'busy') return;
+    setSettingsRetry('busy');
+    let ok = true;
+    if (featuresReadFailed) {
+      ok = false;
+      try {
+        const r = await fetch('/api/sales/me', { headers: { ...authHeader() }, cache: 'no-store' });
+        const body = r?.ok ? await r.json().catch(() => null) : null;
+        if (body?.data) {
+          setRetriedFeatures(normalizeFeatures(body.data.features));
+          ok = true;
+          retryFeatures?.(); // keep the shared hook in step (its result no longer gates this page)
+        }
+      } catch {
+        ok = false;
+      }
+    }
+    if (ok && outletGovRegUnavailable && selectedOutlet) {
+      ok = false;
+      try {
+        const r = await fetch('/api/sales/outlets', { cache: 'no-store' });
+        const body = await r.json().catch(() => null);
+        if (r.ok && body?.success) {
+          const fresh = parseOutletsBody(body);
+          setAssignedOutlets(fresh.outlets);
+          setRegisteredPhones(fresh.phones);
+          const match = fresh.outlets.find((o) => o.outletId === selectedOutlet.outletId);
+          if (match) setSelectedOutlet(match);
+          ok = !!match && match.existingKyc?.govRegistrationUnavailable !== true;
+        }
+      } catch {
+        ok = false;
+      }
+    }
+    setSettingsRetry(ok ? 'idle' : 'failed');
+  };
+  useEffect(() => {
+    if (!featuresUnavailable) setSettingsRetry('idle');
+  }, [featuresUnavailable]);
+  const SETTINGS_UNAVAILABLE_MSG = "Couldn't load settings — check your connection and tap Retry.";
+  const SETTINGS_RETRY_FAILED_MSG = "Still couldn't load — check your connection and try again.";
   const addressProofRequired = isAddressProofRequired();
   const selfDeclarationRequired = isSelfDeclarationRequired(waiverEnabled, nameMismatch);
 
@@ -549,46 +710,8 @@ export default function NewKYCPage() {
       .then((r) => r.json())
       .then((body) => {
         if (body.success) {
-          const RE_ENTRY = ['RE_KYC_REQUIRED', 'REJECTED', 'RE_UPLOAD_REQUIRED', 'RESUBMISSION_REQUIRED', 'DRAFT'];
-          const outlets: AssignedOutlet[] = (body.data.outlets ?? []).map((o: any) => ({
-            outletId:   o.id,
-            parentId:   o.parentId ?? null, // owner-group key → group-aware phone-conflict check
-            outletCode: o.outletCode ?? o.id, // human code for display; fall back to id if ever absent
-            name:       o.name,
-            beat:       o.beat || o.district || '',
-            type:       (o.type ?? 'SSS') as AssignedOutlet['type'],
-            // Pass through the real status for any re-entry status so the wizard
-            // pre-fills; otherwise leave undefined (NOT_STARTED outlets etc.).
-            kycStatus:    RE_ENTRY.includes(o.kycStatus) ? o.kycStatus : undefined,
-            // The REAL status (unfiltered) — drives the "startable" picker filter below.
-            rawStatus:    o.kycStatus ?? 'NOT_STARTED',
-            // G1: server-computed "Not interested" block (APPROVED / IN_REVIEW / null).
-            notInterestedBlock: o.notInterestedBlock === 'APPROVED' || o.notInterestedBlock === 'IN_REVIEW'
-              ? o.notInterestedBlock : null,
-            kycId:        o.kycId,
-            existingKyc:  o.existingKyc ?? undefined,
-            reKycFlags:   o.reKycFlags ?? undefined,
-            reKycRemarks: o.kycRejectionReason ?? o.reKycFlags?.remarks ?? undefined,
-            programName:     o.programName ?? '',
-            programCategory: o.programCategory ?? '',
-            // Distributor from the outlet master (now in the payload) — feeds the SO-declaration preview.
-            distributorName: o.distributorName || undefined,
-            distributorCode: o.distributorCode || undefined,
-            requiredPaymentType: o.requiredPaymentType ?? undefined,
-            // Approved-parent pre-fill (grouped-before-KYC child) — present only when set.
-            parentPrefill:   o.parentPrefill ?? undefined,
-          }));
+          const { outlets, phones } = parseOutletsBody(body);
           setAssignedOutlets(outlets);
-          // Build registered phones map from outlet mobiles for conflict detection. Carry each
-          // outlet's owner-group key (parentId) so the conflict check can EXEMPT a phone shared
-          // with a same-group sibling (a group legitimately shares one owner phone / one login).
-          const phones = new Map<string, { name: string; outletCode: string; parentId: string | null }>();
-          (body.data.outlets ?? []).forEach((o: any) => {
-            if (o.mobile) {
-              const normalized = String(o.mobile).replace(/^(\+91|91)/, '');
-              phones.set(normalized, { name: o.name, outletCode: o.outletCode ?? o.id, parentId: o.parentId ?? null });
-            }
-          });
           setRegisteredPhones(phones);
         }
       })
@@ -684,7 +807,11 @@ export default function NewKYCPage() {
   // Per-tenant GSTIN-compulsory switch (default ON). Drives the entry-form required marker +
   // a pre-submit guard; the BACKEND (kyc.service create) is the authoritative enforcer.
   // SO-variant makes GSTIN optional (plain field on the Declaration step); STANDARD unchanged.
-  const gstinRequired = getGifsySettings().kycGstinRequired !== false && !isSoVariant;
+  // Government Registration Document tenants: the flag REPLACES kycGstinRequired — GST is compulsory exactly when a
+  // GST Certificate is picked (STANDARD). Flag OFF → today's expression, untouched.
+  const gstinRequired = govRegOn
+    ? govRegType === 'GST_CERTIFICATE' && !isSoVariant
+    : getGifsySettings().kycGstinRequired !== false && !isSoVariant;
   /* ── Payout rail: allowed rails, lock + default (lib/payout-rail — mirrors the backend) ──
    *   permitted = the rails the tenant UPI gate + the outlet MANDATE allow (allowedPaymentModes;
    *               the tenant gate wins — a UPI outlet on upiEnabled=false → bank only).
@@ -739,6 +866,78 @@ export default function NewKYCPage() {
    *   locked). Backend `checkPanMatchesGroup` is the authoritative guard. */
   const groupPan = selectedOutlet?.parentPrefill?.groupPan ?? null;
   const groupPanLocked = !!groupPan;
+
+  /* ── Government Registration Document: editability, offered types, PAN rule (flag ON only) ──
+   *   The `gstCertificate` re-KYC flag governs the type + number + name + upload (wizard key `businessDoc`).
+   *   When the GST number is LOCKED on a re-KYC, only types of the SAME GST-ness as the previous submission are
+   *   offered (switching GST ↔ non-GST needs the GST details reopened — the server refuses it otherwise). The previous
+   *   GST-ness is the SERVER's `priorGstness` (mirrors its switch rule exactly); null = none (legacy outlet without a
+   *   registration document or GSTIN) → the server allows any type, so every type is offered. An older server without
+   *   the field → derived from existingKyc.govRegistration.type (null type → no prior GST-ness). */
+  const govRegEditable = isWizardFieldEditable(selectedOutlet?.reKycFlags, 'businessDoc');
+  const priorGstness: GovRegPriorGstness = (() => {
+    const k = selectedOutlet?.existingKyc;
+    if (!k) return null;
+    const explicit = k.priorGstness !== undefined ? k.priorGstness : k.govRegistration?.priorGstness;
+    if (explicit !== undefined) return explicit === 'GST' || explicit === 'NON_GST' ? explicit : null;
+    const t = k.govRegistration?.type;
+    return isGovRegType(t) ? (t === 'GST_CERTIFICATE' ? 'GST' : 'NON_GST') : null;
+  })();
+  const govRegOptions: readonly GovRegistrationDocType[] =
+    !!selectedOutlet?.existingKyc && priorGstness !== null
+      && !isWizardFieldEditable(selectedOutlet?.reKycFlags, 'gstNumber')
+      ? GOV_REG_DOC_TYPES.filter((t) => (t === 'GST_CERTIFICATE') === (priorGstness === 'GST'))
+      : GOV_REG_DOC_TYPES;
+  /** PAN is TYPED (no GSTIN this submission to derive it from): a non-GST document, OR a GST Certificate whose GST
+   *  number is locked on this re-KYC with no GSTIN stored (legacy) — the server then demands the PAN itself. */
+  const govRegLegacyGstPan =
+    govRegOn && govRegType === 'GST_CERTIFICATE' && isFieldLocked('gstNumber') && form.gstNumber.trim() === '';
+  const panTypedGovReg = govRegNonGst || govRegLegacyGstPan;
+  /** STANDARD: a typed PAN is compulsory — unless locked on this re-KYC (never demanded, even when stored blank) or
+   *  pinned to the group PAN. SO variant: optional (its existing optional-but-valid check). */
+  const panRequiredNonGst = panTypedGovReg && !isSoVariant && !isFieldLocked('panNumber') && !groupPanLocked;
+  /** A typed PAN must be valid (STANDARD and SO alike), unless the PAN is locked. */
+  const panInvalidNonGst =
+    panTypedGovReg && !isFieldLocked('panNumber') && form.panNumber.trim() !== '' && !isValidPan(form.panNumber);
+  const PAN_FORMAT_MSG = 'PAN must be 5 letters, 4 digits and 1 letter (e.g. ABCDE1234F).';
+  /** GST Certificate (flag ON, STANDARD + SO): a typed PAN must equal the PAN inside a valid GSTIN (server rule 3).
+   *  STANDARD derives it (read-only) so this only fires on the SO variant's editable PAN or a group-pinned PAN. */
+  const gstDerivedPan = govRegOn && !govRegNonGst && isValidGstin(form.gstNumber) ? panFromGstin(form.gstNumber.trim().toUpperCase()) : null;
+  const panGstMismatchMsg =
+    gstDerivedPan && !isFieldLocked('panNumber') && isValidPan(form.panNumber)
+      && form.panNumber.trim().toUpperCase() !== gstDerivedPan
+      ? `PAN must match the PAN inside the GSTIN (${gstDerivedPan}).`
+      : null;
+  /** PAN-only re-KYC on a GST outlet: the GSTIN is LOCKED (and valid) but the PAN is reopened. The server demands the
+   *  PAN inside that GSTIN, which the rep could not otherwise produce (the stored PAN may differ, the GSTIN can't be
+   *  edited) → the PAN is filled from the locked GSTIN and kept read-only. Group PAN lock wins (unchanged). */
+  const panPinnedToLockedGstin =
+    govRegOn && govRegType === 'GST_CERTIFICATE' && !!selectedOutlet?.existingKyc && !isSubmitted && !groupPanLocked
+    && !isWizardFieldEditable(selectedOutlet?.reKycFlags, 'gstNumber')
+    && isWizardFieldEditable(selectedOutlet?.reKycFlags, 'panNumber')
+    && isValidGstin(form.gstNumber);
+  const lockedGstinPan = panPinnedToLockedGstin ? panFromGstin(form.gstNumber.trim().toUpperCase()) : null;
+  useEffect(() => {
+    if (!lockedGstinPan) return;
+    setForm((f) => (f.panNumber === lockedGstinPan ? f : { ...f, panNumber: lockedGstinPan }));
+    // form.panNumber too: the re-entry pre-fill (declared later) restores the stored PAN after this runs.
+  }, [lockedGstinPan, form.panNumber]);
+  /** SO variant + non-GST: a typed Registration No. / Others name needs its document uploaded (server §5.4). */
+  const soGovRegUploadMsg =
+    govRegOn && isSoVariant && govRegNonGst && govRegEditable && !docs.businessDoc
+      && (govRegNumber.trim() !== '' || (govRegType === 'GOVREG_OTHER' && govRegName.trim() !== ''))
+      ? `Upload the ${GOV_REG_HEADING} (${govRegDisplayLabel(govRegType, govRegName)}).`
+      : null;
+  /** First server-worded Government Registration Document problem (submit guard), or null. Flag OFF → always null. */
+  const govRegSubmitError: string | null = !govRegOn
+    ? null
+    : govRegistrationFirstError({
+        type: govRegType, number: govRegNumber, name: govRegName, required: !isSoVariant, editable: govRegEditable,
+      })
+      ?? soGovRegUploadMsg
+      ?? (panRequiredNonGst && form.panNumber.trim() === '' ? 'PAN is required.' : null)
+      ?? (panInvalidNonGst ? PAN_FORMAT_MSG : null)
+      ?? panGstMismatchMsg;
 
   /* ── Inherited-document relaxation (grouped child keeping the group's UNCHANGED
    *   identity/payout) ──
@@ -796,15 +995,31 @@ export default function NewKYCPage() {
       // this outlet's submission (the per-outlet pinned-mode mandate makes this easier to hit).
       setForm((f) => ({ ...f, bankName: '', accountHolderName: '', accountNumber: '', ifscCode: '', upiId: '' }));
       setUpiCaptureMethod(null);
+      // Government Registration Document: a fresh KYC always starts on the default (GST Certificate).
+      govRegTypeRef.current = 'GST_CERTIFICATE';
+      setGovRegType('GST_CERTIFICATE'); setGovRegNumber(''); setGovRegName('');
       return;
     }
     const k = selectedOutlet.existingKyc;
     setUpiCaptureMethod(k.upiId ? (k.upiCaptureMethod ?? null) : null);
+    // Government Registration Document (re-entry / resubmit / re-KYC): pre-select the previously submitted type and
+    // pre-fill its number + (Others) name. Legacy / absent (incl. every flag-OFF tenant) → GST Certificate.
+    const g = k.govRegistration;
+    const prefillGovRegType: GovRegistrationDocType = g && isGovRegType(g.type) ? g.type : 'GST_CERTIFICATE';
+    // A pre-fill that CHANGES the selection never leaves a file of the old type in the slot (the re-entry document
+    // pre-fill then carries the matching document, if any).
+    if (govRegTypeRef.current !== prefillGovRegType) setDocs((d) => (d.businessDoc ? { ...d, businessDoc: null } : d));
+    govRegTypeRef.current = prefillGovRegType;
+    setGovRegType(prefillGovRegType);
+    setGovRegNumber(prefillGovRegType !== 'GST_CERTIFICATE' ? (g?.number ?? '') : '');
+    setGovRegName(prefillGovRegType === 'GOVREG_OTHER' ? (g?.name ?? '') : '');
     setForm((f) => ({
       ...f,
       partnerName:   k.partnerName,
       mobile:        k.mobile,
-      gstNumber:     k.gstNumber,
+      // A non-GST previous document (only ever reported for a flag-ON tenant) never restores the stored GSTIN — e.g.
+      // a GST → FSSAI switch still pending approval: the GST field is hidden, never sent, and the PAN stays typed.
+      gstNumber:     prefillGovRegType !== 'GST_CERTIFICATE' ? '' : k.gstNumber,
       // Group-PAN lock wins over the existing-KYC PAN: when this grouped child's PAN is
       // pinned to the group's canonical `groupPan`, the re-entry prefill must NOT restore
       // the stale existingKyc PAN — otherwise the locked input DISPLAYS groupPan while
@@ -887,7 +1102,12 @@ export default function NewKYCPage() {
     const status = selectedOutlet?.kycStatus ?? '';
     if (!kycId || !RE_ENTRY_STATUSES.has(status)) return;
     if (prefilledKycRef.current === kycId) return; // fill a given submission only once
+    // Wait for the tenant features: whether a Government Registration Document (GOVREG_*) is carried into the
+    // registration slot depends on the tenant flag (OFF → skipped, exactly as before).
+    // An UNREADABLE settings response also waits (the Retry notice is shown) — it fills once a retry succeeds.
+    if (featuresLoading || featuresUnavailableBlocks) return;
     prefilledKycRef.current = kycId;
+    const priorGovReg = selectedOutlet?.existingKyc?.govRegistration;
 
     (async () => {
       try {
@@ -913,12 +1133,24 @@ export default function NewKYCPage() {
 
         // Documents + photos → form slots. SIGNATURE is handled via the pad below.
         const nextDocs: Partial<Record<DocKey, UploadedFile>> = {};
+        let carriedGovRegType: GovRegistrationDocType | null = null;
         for (const d of sub.documents ?? []) {
           if (d.documentType === 'SIGNATURE') {
             if (d.viewUrl) { setPendingSignature(d.viewUrl); setSignatureCarriedOver(true); setSigNoteSlot(true); }
             continue;
           }
-          const key = DOC_TYPE_TO_KEY[d.documentType];
+          let key: DocKey | undefined = DOC_TYPE_TO_KEY[d.documentType];
+          // Government Registration Document tenants: EVERY registration type (GST + GOVREG_*) fills the registration
+          // slot. The SELECTION always comes from the server's existingKyc (the last accepted submission — legacy /
+          // none → GST Certificate), never from this latest attempt; a doc of any other type is not carried (the rep
+          // re-uploads — the payload type must match the file).
+          if (govRegOn && isGovRegType(d.documentType)) {
+            const selectedType: GovRegistrationDocType =
+              priorGovReg && isGovRegType(priorGovReg.type) ? priorGovReg.type : 'GST_CERTIFICATE';
+            if (selectedType !== d.documentType) continue;
+            key = 'businessDoc';
+            carriedGovRegType = d.documentType;
+          }
           // Only carry over real GCS-backed docs we can both preview (viewUrl) and
           // re-reference on resubmit (fileKey + fileUrl). pending:// / unmapped → skip.
           if (!key || !d.viewUrl || !d.fileKey || !d.fileUrl) continue;
@@ -936,7 +1168,17 @@ export default function NewKYCPage() {
             carriedOver:   true,
           };
         }
-        if (Object.keys(nextDocs).length) setDocs((cur) => ({ ...cur, ...nextDocs }));
+        // Government Registration Document tenants: this fetch can land AFTER the rep has already changed the dropdown or
+        // uploaded a document — never drop the previous document into the slot then (it would be saved under the wrong
+        // type, or overwrite the rep's file). Flag OFF → merged exactly as before.
+        if (govRegOn && nextDocs.businessDoc) {
+          const carriedType = carriedGovRegType;
+          setDocs((cur) => {
+            const skip = !!cur.businessDoc || carriedType !== govRegTypeRef.current;
+            const { businessDoc: carried, ...rest } = nextDocs;
+            return { ...cur, ...rest, ...(skip ? {} : { businessDoc: carried }) };
+          });
+        } else if (Object.keys(nextDocs).length) setDocs((cur) => ({ ...cur, ...nextDocs }));
 
         // Carry over the geo proofs so the rep isn't forced back on-site to re-shoot
         // a photo that was fine (the store hasn't moved). A fresh re-take re-captures.
@@ -970,7 +1212,7 @@ export default function NewKYCPage() {
         prefilledKycRef.current = null; // allow a retry on re-selection
       }
     })();
-  }, [selectedOutlet]);
+  }, [selectedOutlet, featuresLoading, featuresUnavailableBlocks, govRegOn]);
 
   /* Draw a carried-over signature onto the pad once the Bank step mounts it. */
   useEffect(() => {
@@ -1138,6 +1380,20 @@ export default function NewKYCPage() {
     }));
   };
 
+  /** Government Registration Document dropdown change (flag ON only). Decision 11: a change clears the uploaded
+   *  document (it was uploaded as the old type) and the per-type number/name; a non-GST type also clears the GST
+   *  number (hidden + never sent). The PAN stays as typed / derived — the rep can edit it. */
+  const changeGovRegType = (next: GovRegistrationDocType) => {
+    if (next === govRegType) return;
+    govRegTypeRef.current = next;
+    setGovRegType(next);
+    setGovRegNumber('');
+    setGovRegName('');
+    setDocs((d) => (d.businessDoc ? { ...d, businessDoc: null } : d));
+    setFileError('');
+    if (next !== 'GST_CERTIFICATE') setForm((f) => (f.gstNumber ? { ...f, gstNumber: '' } : f));
+  };
+
   /** Auto-run conflict check when 10 digits entered. No OTP here. */
   const handleMobileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = e.target.value.replace(/\D/g, '').slice(0, 10);
@@ -1260,8 +1516,15 @@ export default function NewKYCPage() {
     if (file.size > MAX_FILE_BYTES) { setFileError(`"${file.name}" is ${formatBytes(file.size)} — max 5 MB.`); return; }
     const result = await compressFile(file);
     if (!result) return;
+    // Government Registration Document tenants: the registration slot uploads under the SELECTED type, and a late
+    // upload result only lands on the very file it belongs to (a dropdown change clears the slot mid-upload, and the
+    // next file must never inherit the previous type's GCS object). Flag OFF → neither applies (unchanged).
+    const govRegSlot = docKey === 'businessDoc' && govRegOn;
+    const uploadDocType = govRegSlot ? govRegType : undefined;
+    const placeholder: UploadedFile = { name: file.name, size: result.size, type: result.type, dataUrl: result.dataUrl, uploadState: 'uploading' };
+    const isStale = (existing: UploadedFile) => govRegSlot && existing !== placeholder;
     // Set preview immediately with uploading state
-    setDocs((d) => ({ ...d, [docKey]: { name: file.name, size: result.size, type: result.type, dataUrl: result.dataUrl, uploadState: 'uploading' } }));
+    setDocs((d) => ({ ...d, [docKey]: placeholder }));
     // Trigger geo capture #2 when the cancelled cheque is uploaded
     if (docKey === 'cheque') {
       capturePaymentGeo();
@@ -1279,11 +1542,11 @@ export default function NewKYCPage() {
       uploadBlob = file;
       uploadName = file.name;
     }
-    uploadDocToGCS(uploadBlob, uploadName, docKey as DocKey)
+    uploadDocToGCS(uploadBlob, uploadName, docKey as DocKey, uploadDocType)
       .then((gcsResult) => {
         setDocs((d) => {
           const existing = d[docKey];
-          if (!existing) return d;
+          if (!existing || isStale(existing)) return d;
           return {
             ...d,
             [docKey]: {
@@ -1303,12 +1566,11 @@ export default function NewKYCPage() {
         const msg = err instanceof Error ? err.message : 'Upload failed';
         setDocs((d) => {
           const existing = d[docKey];
-          if (!existing) return d;
+          if (!existing || isStale(existing)) return d;
           return { ...d, [docKey]: { ...existing, uploadState: 'error' as DocUploadState, uploadError: msg } };
         });
       });
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [capturePaymentGeo]);
+  }, [capturePaymentGeo, govRegOn, govRegType]);
 
   const removeDoc = (docKey: keyof typeof docs) => {
     setDocs((d) => ({ ...d, [docKey]: null }));
@@ -1547,6 +1809,16 @@ export default function NewKYCPage() {
       setSubmitError('A GSTIN is required for this outlet — add it in the Basic details step before submitting.');
       return;
     }
+    // Government Registration Document (flag ON): the same rules the Details-step checklist gates on, worded like the
+    // server, caught before the round-trip (belt-and-braces — the Details step already blocks on them).
+    if (featuresUnavailableBlocks) {
+      setSubmitError(SETTINGS_UNAVAILABLE_MSG);
+      return;
+    }
+    if (govRegOn && govRegSubmitError) {
+      setSubmitError(`${govRegSubmitError} Fix it in the Basic details step before submitting.`);
+      return;
+    }
     // Location gate (requireLocation tenants only): a fresh check right before submitting. On failure the wizard is
     // replaced by the location guide (its state is kept) and nothing is sent.
     if (locationGate.enabled) {
@@ -1588,10 +1860,12 @@ export default function NewKYCPage() {
         // Legacy fallback only if GCS upload did not complete
         dataUrl?: string;
       }
+      // Government Registration Document tenants: the registration slot travels as the SELECTED type (§4.4).
+      const docTypeOf = (docKey: DocKey) => (docKey === 'businessDoc' && govRegOn ? govRegType : DOC_TYPE_MAP[docKey]);
       const buildDocPayload = (docKey: DocKey, doc: UploadedFile): DocPayload => {
         if (doc.fileKey && doc.fileUrl) {
           return {
-            type:          DOC_TYPE_MAP[docKey],
+            type:          docTypeOf(docKey),
             fileKey:       doc.fileKey,
             fileUrl:       doc.fileUrl,
             fileName:      doc.fileName ?? doc.name,
@@ -1600,7 +1874,7 @@ export default function NewKYCPage() {
           };
         }
         // Fallback to legacy dataUrl if upload failed/incomplete (backend still accepts it)
-        return { type: DOC_TYPE_MAP[docKey], dataUrl: doc.dataUrl, fileName: doc.name };
+        return { type: docTypeOf(docKey), dataUrl: doc.dataUrl, fileName: doc.name };
       };
 
       const documents: DocPayload[] = [];
@@ -1697,7 +1971,8 @@ export default function NewKYCPage() {
           partnerName:      form.partnerName,
           mobile:           form.mobile,
           partnerClass:     form.partnerClass,
-          gstNumber:        form.gstNumber,
+          // Non-GST registration document (flag ON): no GSTIN is ever sent (the server refuses one).
+          gstNumber:        govRegNonGst ? '' : form.gstNumber,
           panNumber:        form.panNumber,
           address:          form.address,
           city:             form.city,
@@ -1730,6 +2005,8 @@ export default function NewKYCPage() {
           signatureDataUrl,
           agreedToTerms,
           agreedToComms,
+          // Government Registration Document (flag ON only — absent for OFF tenants → identical request).
+          ...(govRegOn ? { govRegistration: govRegistrationPayload(govRegType, govRegNumber, govRegName) } : {}),
           ...(soDeclarationPayload ?? {}),
         }),
       });
@@ -2241,7 +2518,24 @@ export default function NewKYCPage() {
   else if (mobileCheck === 'outlet_conflict' || mobileCheck === 'employee_conflict')
     basicMissing.push('A different, available mobile number');
   // GST Certificate is OPTIONAL in the SO-Declaration variant (owner won't share documents).
-  if (!docs.businessDoc && !gstCertInherited && !isSoVariant) basicMissing.push('GST Certificate');
+  if (!govRegOn) {
+    if (!docs.businessDoc && !gstCertInherited && !isSoVariant) basicMissing.push('GST Certificate');
+  } else {
+    // Government Registration Document (flag ON): the upload is compulsory in STANDARD unless the slot is locked on
+    // this re-KYC (the server carries the previous one forward) or the group's GST certificate is inherited.
+    if (!docs.businessDoc && !gstCertInherited && !isSoVariant && govRegEditable) basicMissing.push(GOV_REG_HEADING);
+    basicMissing.push(...govRegistrationChecklist({
+      type: govRegType, number: govRegNumber, name: govRegName, required: !isSoVariant, editable: govRegEditable,
+    }));
+    // SO variant: a typed Registration No. / Others name needs the document (the server refuses it otherwise).
+    if (soGovRegUploadMsg) basicMissing.push(GOV_REG_HEADING);
+    if (panRequiredNonGst && form.panNumber.trim() === '') basicMissing.push('PAN');
+    // SO variant: its own "A valid PAN (or leave it blank)" item below already covers a typed, invalid PAN.
+    else if (panInvalidNonGst && !isSoVariant) basicMissing.push('A valid PAN');
+    if (panGstMismatchMsg && gstDerivedPan) basicMissing.push(`PAN matching the GSTIN (${gstDerivedPan})`);
+  }
+  // Settings unreadable: hold the Details step (never a silent fallback to the flag-OFF form).
+  if (featuresUnavailableBlocks) basicMissing.push('KYC settings (tap Retry above)');
   // SO-Declaration variant: the S/o (father's name) field is collected on this step. The owner's
   // residence moved to the Address step (gated there) so the "same as outlet" toggle has a value.
   if (isSoVariant && !soFatherName.trim()) basicMissing.push("Owner's father's name");
@@ -2459,7 +2753,10 @@ export default function NewKYCPage() {
             {hasReKycFlags(selectedOutlet?.reKycFlags) ? (
               <>
                 <p className="text-xs font-semibold text-amber-800" data-testid="rekyc-summary-banner">
-                  Re-KYC requested for: {flaggedLabels(selectedOutlet?.reKycFlags).join(', ')}.
+                  Re-KYC requested for: {flaggedLabels(selectedOutlet?.reKycFlags, { govReg: govRegOn })
+                    // A non-GST registration document hides the GST field → don't list what the rep can't act on.
+                    .filter((l) => !(govRegNonGst && l === REKYC_FIELDS.gstNumber.label))
+                    .join(', ')}.
                 </p>
                 <p className="text-xs text-amber-700 mt-0.5">
                   Every other field is pre-filled and locked for reference —{' '}
@@ -2489,6 +2786,20 @@ export default function NewKYCPage() {
       )}
 
       <StepBar />
+      {/* Tenant settings unreadable (not while loading): say so and hold the flow — never a silent OFF-form fallback. */}
+      {featuresUnavailable && (
+        <div role="alert" data-testid="kyc-settings-unavailable"
+          className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2.5">
+          <AlertCircle className="h-4 w-4 text-red-500 shrink-0 mt-0.5" />
+          <p className="flex-1 text-xs font-semibold text-red-700">
+            {settingsRetry === 'failed' ? SETTINGS_RETRY_FAILED_MSG : SETTINGS_UNAVAILABLE_MSG}
+          </p>
+          <Button variant="outline" size="sm" className="shrink-0 text-xs" onClick={() => { void retrySettings(); }}
+            disabled={settingsRetry === 'busy'} aria-busy={settingsRetry === 'busy'}>
+            {settingsRetry === 'busy' ? 'Retrying…' : 'Retry'}
+          </Button>
+        </div>
+      )}
       {locationSetting.settingsNote && (
         <p data-testid="location-settings-note" className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
           {SETTINGS_FAILED_LOCATION_NOTE}
@@ -2696,7 +3007,19 @@ export default function NewKYCPage() {
       })()}
 
       {/* ══ Step 2 — Basic details (phone collected, NO inline OTP) ════════════ */}
-      {step === 'basic' && (
+      {/* Settings unreadable: the Details step is HELD (not rendered) until Retry succeeds, so nothing can be typed or
+          uploaded against an unknown form — a later successful Retry then pre-fills from the right source. */}
+      {step === 'basic' && featuresUnavailableBlocks && (
+        <Card>
+          <CardContent className="pt-6 space-y-4" data-testid="kyc-details-held">
+            <p className="text-sm text-gray-700">
+              The outlet details can&apos;t be entered until the KYC settings load. Tap <span className="font-semibold">Retry</span> above.
+            </p>
+            <Button variant="outline" className="w-full" onClick={() => setStep(soFlag ? 'choose' : 'outlet')}>← Back</Button>
+          </CardContent>
+        </Card>
+      )}
+      {step === 'basic' && !featuresUnavailableBlocks && (
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-sm"><User className="h-4 w-4" /> Partner Information</CardTitle>
@@ -2802,7 +3125,28 @@ export default function NewKYCPage() {
             {/* GST — required when the tenant's kycGstinRequired is ON (default); otherwise optional.
                 A non-empty value is always validated against the 15-char GSTIN format.
                 SO-Declaration variant: PAN/GST move to the Declaration step → hidden here. */}
+            {/* Government Registration Document (flag ON only; STANDARD + SO variant). The dropdown sits where the GST
+                number starts; GST Certificate keeps today's GST + PAN fields below exactly as they are. */}
+            {govRegOn && (
+              <GovRegistrationPicker
+                type={govRegType}
+                options={govRegOptions}
+                onTypeChange={changeGovRegType}
+                number={govRegNumber}
+                onNumberChange={setGovRegNumber}
+                name={govRegName}
+                onNameChange={setGovRegName}
+                required={!isSoVariant}
+                locked={isFieldLocked('businessDoc')}
+                badge={<FlagBadge field="businessDoc" />}
+                inputClassName={inputCls}
+                labelClassName={labelCls}
+                stateClassName={flagCls('businessDoc')}
+              />
+            )}
+
             {!isSoVariant && (<>
+            {!govRegNonGst && (
             <div>
               <label className={labelCls}>GST Number{gstinRequired && !isFieldLocked('gstNumber') && <span className="text-red-500"> *</span>}<FlagBadge field="gstNumber" /></label>
               <input
@@ -2832,14 +3176,15 @@ export default function NewKYCPage() {
                 <p className="text-[11px] text-emerald-600 mt-1 flex items-center gap-1"><Check className="h-3 w-3" /> Valid GST number</p>
               )}
             </div>
+            )}
 
             {/* PAN */}
             <div>
               <label className={labelCls}>
-                PAN Number
+                PAN Number{panRequiredNonGst && <span className="text-red-500" aria-hidden="true"> *</span>}
                 {/* Group-PAN lock wins the hint: when pinned to the parent group PAN we don't
                     claim it was auto-filled from GST (the group PAN is authoritative). */}
-                {form.gstNumber.length >= 12 && !groupPanLocked && <span className="ml-1.5 text-[11px] text-emerald-600 font-normal">● Auto-filled from GST</span>}
+                {!govRegNonGst && form.gstNumber.length >= 12 && !groupPanLocked && <span className="ml-1.5 text-[11px] text-emerald-600 font-normal">● Auto-filled from GST</span>}
                 {groupPanLocked && (
                   // KYC-M6: unified locked pill (same grey style as the re-KYC lock) + reason.
                   <span
@@ -2857,13 +3202,24 @@ export default function NewKYCPage() {
               <input className={`${inputCls} ${
                 groupPanLocked
                   ? 'bg-gray-50 text-gray-500 cursor-not-allowed'
-                  : form.gstNumber.length >= 12
+                  : !govRegNonGst && form.gstNumber.length >= 12
                     ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
                     : ''
               } ${flagCls('panNumber')}`}
-                placeholder="AAPFU0939F" value={groupPan ?? form.panNumber} onChange={set('panNumber')}
+                placeholder="AAPFU0939F" value={groupPan ?? form.panNumber}
+                onChange={panTypedGovReg
+                  // Typed PAN (non-GST document / legacy GST with a locked, blank GSTIN): upper-cased, 10 characters.
+                  ? (e) => setForm((f) => ({ ...f, panNumber: e.target.value.toUpperCase().slice(0, 10) }))
+                  : set('panNumber')}
+                {...(panTypedGovReg ? { 'aria-required': panRequiredNonGst, 'aria-invalid': panInvalidNonGst && form.panNumber.length >= 10 } : {})}
                 disabled={isFieldLocked('panNumber') || groupPanLocked}
-                readOnly={isFieldLocked('panNumber') || form.gstNumber.length >= 12 || groupPanLocked} />
+                readOnly={isFieldLocked('panNumber') || (!govRegNonGst && form.gstNumber.length >= 12) || groupPanLocked} />
+              {panTypedGovReg && panInvalidNonGst && form.panNumber.length >= 10 && (
+                <p role="alert" className="text-[11px] text-red-600 mt-1 flex items-center gap-1"><AlertCircle className="h-3 w-3 shrink-0" /> {PAN_FORMAT_MSG}</p>
+              )}
+              {panGstMismatchMsg && (
+                <p role="alert" className="text-[11px] text-red-600 mt-1 flex items-center gap-1"><AlertCircle className="h-3 w-3 shrink-0" /> {panGstMismatchMsg}</p>
+              )}
             </div>
             </>)}
 
@@ -2873,6 +3229,8 @@ export default function NewKYCPage() {
               /* Same field ORDER as the standard flow: GST first, then PAN (so typing GST
                  auto-fills PAN below it, not above). Both plain-optional, validated when non-empty. */
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {/* Non-GST registration document (flag ON): no GSTIN field (cleared + never sent). */}
+                {!govRegNonGst && (
                 <div>
                   <label className={labelCls}>GSTIN <span className="text-[10px] text-gray-400 font-normal">(optional)</span></label>
                   <input data-testid="decl-gstin" className={`${inputCls} ${declGstInvalid ? 'border-red-300 bg-red-50/40 focus:border-red-400 focus:ring-red-200/40' : ''}`} placeholder="24ABCDE1234F1Z5"
@@ -2881,13 +3239,18 @@ export default function NewKYCPage() {
                     <p className="text-[11px] text-red-600 mt-1 flex items-center gap-1"><AlertCircle className="h-3 w-3" /> Invalid GST number format</p>
                   )}
                 </div>
+                )}
                 <div>
                   <label className={labelCls}>PAN <span className="text-[10px] text-gray-400 font-normal">(optional)</span></label>
                   <input data-testid="decl-pan" className={`${inputCls} ${declPanInvalid ? 'border-red-300 bg-red-50/40 focus:border-red-400 focus:ring-red-200/40' : ''}`} placeholder="ABCDE1234F"
                     value={form.panNumber}
+                    {...(panPinnedToLockedGstin ? { readOnly: true } : {})}
                     onChange={(e) => setForm((f) => ({ ...f, panNumber: e.target.value.toUpperCase() }))} />
                   {declPanInvalid && (
                     <p className="text-[11px] text-red-600 mt-1 flex items-center gap-1"><AlertCircle className="h-3 w-3" /> Invalid PAN format (e.g. ABCDE1234F)</p>
+                  )}
+                  {!declPanInvalid && panGstMismatchMsg && (
+                    <p role="alert" data-testid="decl-pan-gst-mismatch" className="text-[11px] text-red-600 mt-1 flex items-center gap-1"><AlertCircle className="h-3 w-3 shrink-0" /> {panGstMismatchMsg}</p>
                   )}
                 </div>
               </div>
@@ -2905,7 +3268,9 @@ export default function NewKYCPage() {
                     <RefreshCw className="h-2.5 w-2.5" /> Re-upload required
                   </p>
                 )}
-                <FileUploadCard docKey="businessDoc" label="GST Certificate" required={!isSoVariant} inherited={gstCertInherited}
+                <FileUploadCard docKey="businessDoc"
+                  label={govRegOn ? `${GOV_REG_HEADING} (${govRegDisplayLabel(govRegType, govRegName)})` : 'GST Certificate'}
+                  required={!isSoVariant} inherited={gstCertInherited}
                   inheritedTestId="gst-cert-inherited-note"
                   hint={isSoVariant ? 'Optional · PDF or image · Max 5 MB' : 'PDF or image · Max 5 MB · Auto-compressed'} inputRef={businessDocRef} />
                 {/* KYC-M2: the standalone "Inherited from group" note was removed — the

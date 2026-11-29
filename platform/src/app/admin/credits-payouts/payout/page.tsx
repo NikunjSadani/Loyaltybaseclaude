@@ -47,6 +47,7 @@ import DownloadErrorReportButton from '@/components/admin/DownloadErrorReportBut
 import { downloadBlob } from '@/lib/download';
 import type { UtrParseResult, UtrUploadRow } from '@/types';
 import { UploadTruncationNote } from '@/components/admin/UploadTruncationNote';
+import { InvoiceGstFlags, readInvoiceGstFlags, type InvoiceGstFlag } from '@/components/admin/invoice-gst-flags';
 import {
   readJsonSafe,
   responseErrorMessage,
@@ -111,6 +112,11 @@ function readNotApplied(v: unknown): UtrNotAppliedRow[] {
       rowNum: typeof r.rowNum === 'number' ? r.rowNum : undefined,
       reason: typeof r.reason === 'string' && r.reason.trim() ? r.reason : 'Not applied',
     }));
+}
+
+/** §14-3: TDS invoices raised on payment WITHOUT GST because the group GSTIN couldn't be used (inside `tdsRaisedOnPaid`). */
+function readTdsGstFlags(v: unknown): InvoiceGstFlag[] {
+  return v && typeof v === 'object' ? readInvoiceGstFlags((v as Record<string, unknown>).gstFlags) : [];
 }
 
 /** Tolerant read of the apply response's `tdsRaisedOnPaid` (sent only when > 0) — null when absent / nothing raised. */
@@ -249,6 +255,8 @@ interface PayoutDownloadSummary {
     paise: number;
     lines: Array<{ entryId: string; outletId: string; outletName: string; panMasked: string; handBackPaise: number; note: string }>;
   };
+  /** §14-3: TDS invoices (raised when paid) that will be issued WITHOUT GST — group GSTIN unusable. Only when any. */
+  invoiceGstFlags?: InvoiceGstFlag[];
 }
 
 /** The notices shown under "Generate & Download" — from the summary endpoint, or (fallback) the response headers. */
@@ -256,6 +264,8 @@ interface DownloadNotices {
   held:   { count: number; paise: number; entries: PayoutDownloadSummary['reversalHeld']['entries'] } | null;
   credit: { count: number; paise: number; lines: PayoutDownloadSummary['tdsCreditApplied']['lines'] } | null;
   adjust: { count: number; paise: number; lines: NonNullable<PayoutDownloadSummary['tdsAdjustments']>['lines'] } | null;
+  /** §14-3 — summary endpoint only (no header fallback); [] when absent. */
+  invoiceGstFlags?: InvoiceGstFlag[];
 }
 
 function isDownloadSummary(d: unknown): d is PayoutDownloadSummary {
@@ -277,6 +287,7 @@ function noticesFromSummary(s: PayoutDownloadSummary): DownloadNotices {
     adjust: s.tdsAdjustments && s.tdsAdjustments.count > 0
       ? { count: s.tdsAdjustments.count, paise: Number(s.tdsAdjustments.paise) || 0, lines: arr(s.tdsAdjustments.lines) }
       : null,
+    invoiceGstFlags: readInvoiceGstFlags(s.invoiceGstFlags),
   };
 }
 
@@ -532,6 +543,8 @@ function PayoutPageInner() {
     tdsCreditReleased: Array<{ entryId: string; amountPaise: number; note: string }>;
     /** 194C TDS raised at payment time by this apply (sent only when > 0). */
     tdsRaisedOnPaid: { invoices: number; recoveryRows: number } | null;
+    /** §14-3: TDS invoices issued without GST (group GSTIN unusable) — sent inside `tdsRaisedOnPaid` only when any. */
+    tdsGstFlags: InvoiceGstFlag[];
   } | null>(null);
   const [utrMsg,         setUtrMsg]         = useState('');
   const [expandedUtr,    setExpandedUtr]    = useState(false);
@@ -788,6 +801,7 @@ function PayoutPageInner() {
         notApplied: readNotApplied(json.data?.notApplied),
         tdsCreditReleased: Array.isArray(json.data?.tdsCreditReleased) ? json.data.tdsCreditReleased : [],
         tdsRaisedOnPaid: readTdsRaisedOnPaid(json.data?.tdsRaisedOnPaid),
+        tdsGstFlags: readTdsGstFlags(json.data?.tdsRaisedOnPaid),
       });
       setUtrMsg(
         noop
@@ -1049,6 +1063,10 @@ function PayoutPageInner() {
               )}
             </div>
           </div>
+        )}
+
+        {genNotices?.invoiceGstFlags && genNotices.invoiceGstFlags.length > 0 && (
+          <InvoiceGstFlags flags={genNotices.invoiceGstFlags} context="tds-download" />
         )}
 
         {genError && (
@@ -1368,6 +1386,10 @@ function PayoutPageInner() {
                 {utrApplyResult.tdsRaisedOnPaid.recoveryRows.toLocaleString('en-IN')} recovery row
                 {utrApplyResult.tdsRaisedOnPaid.recoveryRows === 1 ? '' : 's'}
               </div>
+            )}
+
+            {utrApplied && utrApplyResult && utrApplyResult.tdsGstFlags.length > 0 && (
+              <InvoiceGstFlags flags={utrApplyResult.tdsGstFlags} context="tds" />
             )}
 
             {utrApplied && utrApplyResult?.noop && (

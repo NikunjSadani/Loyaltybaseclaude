@@ -3,7 +3,7 @@
  * Ported from platform/src/lib/kyc-bulk-verify.ts; self-contained (no mocks).
  */
 
-import { KYC_FIELD_ORDER, kycFieldDecisionHeader, kycFieldRemarkHeader } from './kyc-review-dump';
+import { KYC_FIELD_ORDER, kycFieldDecisionHeader, kycFieldHeaderLabels, kycFieldRemarkHeader } from './kyc-review-dump';
 import { parseKycApprovalSheet } from './kyc-bulk-verify';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -222,5 +222,105 @@ describe('parseKycApprovalSheet', () => {
       expect(result.updates[0].fields[key as keyof typeof result.updates[0]['fields']]?.decision).toBe('APPROVED');
     }
     expect(result.summary.fieldsSet).toBe(7);
+  });
+});
+
+// ─── Government Registration Document header aliases (KYC-GOV-REGISTRATION-DESIGN.md §10, decision 13) ──────────
+
+describe('parseKycApprovalSheet — old AND new field headers', () => {
+  const NEW_DOC = 'Government Registration Document';
+  const NEW_VAL = 'PAN Check';
+  const OLD_DOC = 'GST Document';
+  const OLD_VAL = 'GST Validation';
+
+  /** A flag-ON (renamed) sheet row: new GST_DOCUMENT / GST_VALIDATION headers, every other field as before. */
+  function buildNewRow(
+    submissionId: string,
+    fields: Partial<Record<string, { decision?: string; remark?: string }>> = {},
+  ): Record<string, unknown> {
+    const rename: Record<string, string> = { [OLD_DOC]: NEW_DOC, [OLD_VAL]: NEW_VAL };
+    const row: Record<string, unknown> = { 'Submission ID': submissionId };
+    for (const { label } of KYC_FIELD_ORDER) {
+      const l = rename[label] ?? label;
+      row[kycFieldDecisionHeader(l)] = fields[l]?.decision ?? '';
+      row[kycFieldRemarkHeader(l)] = fields[l]?.remark ?? '';
+    }
+    return row;
+  }
+
+  it('kycFieldHeaderLabels: [new, old] for the two renamed fields, [label] for the rest', () => {
+    expect(kycFieldHeaderLabels('GST_DOCUMENT')).toEqual([NEW_DOC, OLD_DOC]);
+    expect(kycFieldHeaderLabels('GST_VALIDATION')).toEqual([NEW_VAL, OLD_VAL]);
+    expect(kycFieldHeaderLabels('PAYMENT')).toEqual(['Payment (Bank/UPI)']);
+    expect(kycFieldHeaderLabels('OWNER_PHOTO')).toEqual(['Owner Photo']);
+  });
+
+  it('OLD headers (every flag-OFF / pre-change file) parse exactly as before', () => {
+    const r = parseKycApprovalSheet(
+      [buildRow(SUB_ID, { [OLD_DOC]: { decision: 'APPROVE' }, [OLD_VAL]: { decision: 'REJECT', remark: 'PAN off' } })],
+      VALID_IDS,
+    );
+    expect(r.errors).toEqual([]);
+    expect(r.updates[0].fields.GST_DOCUMENT).toEqual({ decision: 'APPROVED' });
+    expect(r.updates[0].fields.GST_VALIDATION).toEqual({ decision: 'REJECTED', remark: 'PAN off' });
+  });
+
+  it('NEW headers (flag-ON dump) map to the same field keys', () => {
+    const r = parseKycApprovalSheet(
+      [buildNewRow(SUB_ID, { [NEW_DOC]: { decision: 'reject', remark: 'blurry FSSAI' }, [NEW_VAL]: { decision: 'approved' } })],
+      VALID_IDS,
+    );
+    expect(r.errors).toEqual([]);
+    expect(r.updates[0].fields.GST_DOCUMENT).toEqual({ decision: 'REJECTED', remark: 'blurry FSSAI' });
+    expect(r.updates[0].fields.GST_VALIDATION).toEqual({ decision: 'APPROVED' });
+    expect(r.summary.fieldsSet).toBe(2);
+  });
+
+  it('NEW header REJECT without a remark → row error naming the new label', () => {
+    const r = parseKycApprovalSheet([buildNewRow(SUB_ID, { [NEW_VAL]: { decision: 'REJECT' } })], VALID_IDS);
+    expect(r.updates).toHaveLength(0);
+    expect(r.errors[0].message).toContain('PAN Check rejected without a remark');
+  });
+
+  it('BOTH columns present and AGREEING (APPROVE ≡ approved) → accepted once', () => {
+    const row = {
+      ...buildRow(SUB_ID, { [OLD_DOC]: { decision: 'APPROVE' } }),
+      ...buildNewRow(SUB_ID, { [NEW_DOC]: { decision: 'approved' } }),
+    };
+    const r = parseKycApprovalSheet([row], VALID_IDS);
+    expect(r.errors).toEqual([]);
+    expect(r.updates[0].fields.GST_DOCUMENT).toEqual({ decision: 'APPROVED' });
+    expect(r.summary.fieldsSet).toBe(1);
+  });
+
+  it('BOTH present, agreeing REJECT, remark only in the OLD column → remark kept (no silent drop)', () => {
+    const row = {
+      ...buildRow(SUB_ID, { [OLD_VAL]: { decision: 'REJECT', remark: 'PAN mismatch' } }),
+      ...buildNewRow(SUB_ID, { [NEW_VAL]: { decision: 'REJECTED' } }),
+    };
+    const r = parseKycApprovalSheet([row], VALID_IDS);
+    expect(r.errors).toEqual([]);
+    expect(r.updates[0].fields.GST_VALIDATION).toEqual({ decision: 'REJECTED', remark: 'PAN mismatch' });
+  });
+
+  it('BOTH present with one blank → the non-blank one wins', () => {
+    const row = {
+      ...buildRow(SUB_ID, { [OLD_DOC]: { decision: 'REJECT', remark: 'old doc' } }),
+      ...buildNewRow(SUB_ID, {}),
+    };
+    const r = parseKycApprovalSheet([row], VALID_IDS);
+    expect(r.errors).toEqual([]);
+    expect(r.updates[0].fields.GST_DOCUMENT).toEqual({ decision: 'REJECTED', remark: 'old doc' });
+  });
+
+  it('BOTH present with DIFFERENT non-blank decisions → the whole row is an error (no partial update)', () => {
+    const row = {
+      ...buildRow(SUB_ID, { [OLD_VAL]: { decision: 'APPROVE' }, [PAY_LABEL]: { decision: 'APPROVE' } }),
+      ...buildNewRow(SUB_ID, { [NEW_VAL]: { decision: 'REJECT', remark: 'bad PAN' }, [PAY_LABEL]: { decision: 'APPROVE' } }),
+    };
+    const r = parseKycApprovalSheet([row], VALID_IDS);
+    expect(r.updates).toHaveLength(0);
+    expect(r.errors).toHaveLength(1);
+    expect(r.errors[0].message).toBe('Conflicting decisions for PAN Check (GST Validation) in the old and new columns');
   });
 });

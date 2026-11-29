@@ -313,6 +313,15 @@ export function attentionItems(t: TenantDigest): AttentionItem[] {
     if (amb > 0) push(`${plural(amb, 'held opening balance', 'held opening balances')} blocked: the outlet code matches more than one outlet — fix the outlet codes`, amb);
   }
 
+  // KYC-GOV-REGISTRATION §14-3: invoices issued without GST because a group-GSTIN check failed (never silent).
+  failed('Invoices without GST', t.invoiceGstFlags);
+  if (t.invoiceGstFlags?.ok && t.invoiceGstFlags.data.total > 0) {
+    const n = t.invoiceGstFlags.data.total;
+    push(`${plural(n, 'invoice', 'invoices')} issued WITHOUT GST — group GSTIN could not be used (see "Invoices without GST")`, n);
+    // Owner decision 2026-11-28: a parent-sourced GSTIN needs Gifsy to set Regular/Composition on the parent.
+    const groups = t.invoiceGstFlags.data.parentTypeNeeded ?? 0;
+    if (groups > 0) push(`Parent registration type needed: ${plural(groups, 'group', 'groups')}`, groups);
+  }
   failed('Fund', t.fund);
   if (t.fund?.ok) {
     const f = t.fund.data;
@@ -513,6 +522,7 @@ const SECTION_KEYS: Array<[keyof TenantDigest, string]> = [
   ['tds', 'TDS (194R)'],
   ['heldBalances', 'Held opening balances'],
   ['fund', 'Fund'],
+  ['invoiceGstFlags', 'Invoices without GST'],
 ];
 
 /**
@@ -964,6 +974,22 @@ function tenantSections(t: TenantDigest): string {
     renderSection('Held opening balances', t.heldBalances, () => false, (h) => note(heldBalancesLine(h), h.failed > 0 ? '#b91c1c' : '#374151')),
     // Client fund — always rendered for a client with a fund set-up (the collector omits it otherwise).
     renderSection('Fund', t.fund, () => false, (f) => metricLine('Fund', fundParts(f)) + (f.alert ? note(fundAlertNote(f), f.alert.status === 'failed' || f.alert.status === 'email-not-configured' ? '#b91c1c' : MUTED) : '')),
+    // KYC-GOV-REGISTRATION §14-3: invoiced WITHOUT GST because a group-GSTIN check failed (collector omits it when none).
+    renderSection(
+      'Invoices without GST',
+      t.invoiceGstFlags,
+      (x) => x.total === 0,
+      (x) =>
+        note(
+          `${plural(x.total, 'invoice was', 'invoices were')} issued without GST because the outlet's group GSTIN could not be used — fix the group / outlet GST details.`,
+          '#b91c1c',
+        ) +
+        table(
+          [{ label: 'Outlet' }, { label: 'Check that failed' }, { label: 'Invoice / payout' }],
+          x.rows.map((r) => [esc(r.outletCode), esc(r.check), esc(r.reference)]),
+        ) +
+        (x.total > x.rows.length ? note(`…and ${intIN(x.total - x.rows.length)} more (see the audit log, INVOICE_GST_FLAGS).`) : ''),
+    ),
     renderSection(
       'TDS (194R)',
       t.tds,

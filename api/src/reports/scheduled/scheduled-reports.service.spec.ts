@@ -130,7 +130,8 @@ function makePrisma() {
     visibilityCapture: { count: jest.fn().mockResolvedValue(0), findMany: jest.fn().mockResolvedValue([]), groupBy: jest.fn().mockResolvedValue([]) },
     visibilityCaptureSubmission: { count: jest.fn().mockResolvedValue(0) },
     // Location line: recorded "outside the fence" refusals (LOCATION_FENCE_BLOCK audit rows).
-    auditLog: { count: jest.fn().mockResolvedValue(0) },
+    // + "Invoices without GST" (INVOICE_GST_FLAGS audit rows) — none by default → no section.
+    auditLog: { count: jest.fn().mockResolvedValue(0), findMany: jest.fn().mockResolvedValue([]) },
     salesImport: { count: jest.fn().mockResolvedValue(0), findFirst: jest.fn().mockResolvedValue(null) },
     salesMonthStatus: { findMany: jest.fn().mockResolvedValue([]) },
     salesKpiDefinition: { count: jest.fn().mockResolvedValue(0) },

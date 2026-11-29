@@ -16,6 +16,7 @@ const logger = new Logger('GovRegistrationScope');
 const GOV_REG_PRISMA_TYPES: KycDocumentType[] = [...GOV_REG_DOC_TYPES];
 
 type ClientReader = { client: Pick<Prisma.TransactionClient['client'], 'findMany'> };
+type ClientScopeReader = { client: Pick<Prisma.TransactionClient['client'], 'findMany' | 'findUnique'> };
 type DocReader = { kycDocument: Pick<Prisma.TransactionClient['kycDocument'], 'findMany'> };
 
 /**
@@ -28,16 +29,19 @@ type DocReader = { kycDocument: Pick<Prisma.TransactionClient['kycDocument'], 'f
  * scope (Deoleo) can never get a changed file or JSON from a transient failure.
  */
 export async function govRegistrationInScope(
-  prisma: ClientReader,
-  tenant: Pick<TenantService, 'resolveClient'>,
+  prisma: ClientScopeReader,
+  // Kept for the existing call sites; no longer read (round 3 #2: TenantService.resolveClient is cached and throws
+  // Forbidden / NotFound for inactive / unknown clients — the flag comes from a FRESH client.features read instead,
+  // the same source KycService.create uses).
+  _tenant: Pick<TenantService, 'resolveClient'>,
   user: JwtPayload,
   recordClientId?: string | null,
 ): Promise<boolean> {
   const clientId = recordClientId || (platformWide(user) ? null : user.clientId);
   try {
     if (clientId) {
-      const cfg = await tenant.resolveClient(clientId);
-      return isGovRegistrationEnabled(cfg?.features);
+      const c = await prisma.client.findUnique({ where: { id: clientId }, select: { features: true } });
+      return isGovRegistrationEnabled(c?.features);
     }
     const clients = await prisma.client.findMany({ select: { features: true } });
     return Array.isArray(clients) && clients.some((c) => isGovRegistrationEnabled(c.features));

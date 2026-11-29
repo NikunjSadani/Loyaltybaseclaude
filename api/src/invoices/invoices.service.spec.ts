@@ -20,9 +20,11 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { InvoicesService } from './invoices.service';
+import { createInvoiceGstResolver } from './invoice-gst-identity';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import {
+  TECH_GIFSY,
   computeGST,
   generateInvoiceNumber,
   formatPeriodLabel,
@@ -1564,6 +1566,623 @@ describe('InvoicesService', () => {
       const buffer = service.uploadTemplate();
       expect(buffer.length).toBeGreaterThan(0);
       expect(buffer.slice(0, 2).toString('binary')).toBe('PK');
+    });
+  });
+});
+
+// ════════════════════════════════════════════════════════════════════════════════
+// KYC-GOV-REGISTRATION-DESIGN.md §9 / §11.4 (Lane D, MONEY PATH) + owner decisions D1/D1b/D2/D3 + audit fixes A–C
+// (2026-11-28): a non-GST child of a GST-registered group is invoiced on the GROUP GSTIN with the GROUP's type. Each
+// test builds its OWN fresh db fake (no shared-mock leakage).
+// ════════════════════════════════════════════════════════════════════════════════
+
+describe('§9 group-GSTIN invoicing (kycGovRegistrationDoc)', () => {
+  const PARENT_GSTIN_WB = '19ABCDE1234F1Z5'; // PAN ABCDE1234F, state 19 (= Tech Gifsy) → intra-state
+  const PARENT_GSTIN_MH = '27ABCDE1234F1Z5'; // same PAN, state 27 → inter-state
+  const PERIOD = '2026-05';
+  const DESCRIPTION = buildInvoiceDescription(formatPeriodLabel(PERIOD));
+
+  type Partner = {
+    id: string; businessName: string | null; ownerName: string | null; phone: string; panNumber: string | null;
+    gstNumber: string | null; entityType: string | null; gstRegistrationType: string | null; bankName: string | null;
+    bankAccountNumber: string | null; ifscCode: string | null; kycSubmissions: { status: string }[];
+  };
+  type OutletFx = { outletCode: string; name: string; state: string; partnerId: string; parentId: string | null; partner: Partner };
+  type Member = { id: string; gstNumber: string | null; gstRegistrationType: string | null; kycSubmissions: { approvedAt: Date; proposedPartner?: unknown }[] };
+
+  /** A KYC-approved grouped child with no GSTIN of its own (REGULAR by default — the group lock). */
+  function child(code: string, partner: Partial<Partner> = {}, over: Partial<OutletFx> = {}): OutletFx {
+    return {
+      outletCode: code,
+      name: `${code} Store`,
+      state: 'West Bengal',
+      partnerId: `p-${code}`,
+      parentId: 'PARENT',
+      partner: {
+        id: `p-${code}`, businessName: `${code} Ent`, ownerName: 'Asha', phone: '9000000000', panNumber: 'ABCDE1234F',
+        gstNumber: null, entityType: 'INDIVIDUAL', gstRegistrationType: 'REGULAR', bankName: 'SBI',
+        bankAccountNumber: '111', ifscCode: 'SBIN0000001', kycSubmissions: [{ status: 'APPROVED' }],
+        ...partner,
+      },
+      ...over,
+    };
+  }
+  /** An approved grouped member holding a GSTIN (D2: sets the group's type when it holds the group GSTIN). */
+  const member = (id: string, gstNumber: string, gstRegistrationType: string | null, approvedAt = '2026-01-01'): Member => ({
+    id, gstNumber, gstRegistrationType, kycSubmissions: [{ approvedAt: new Date(approvedAt) }],
+  });
+
+  /** Exactly the snapshot the PRE-CHANGE code built (copied formula — the OFF parity oracle). */
+  function legacySnapshot(o: OutletFx) {
+    const p = o.partner;
+    return {
+      outletCode: o.outletCode,
+      outletName: o.name,
+      firmName: p.businessName,
+      partnerName: p.ownerName,
+      mobile: p.phone,
+      retailerState: o.state,
+      retailerGstin: p.gstNumber ?? null,
+      panNumber: p.panNumber,
+      entityType: p.entityType ?? null,
+      gstRegistrationType: p.gstRegistrationType ?? null,
+      bankName: p.bankName ?? null,
+      accountNumber: p.bankAccountNumber ?? null,
+      ifscCode: p.ifscCode ?? null,
+      recipient: TECH_GIFSY,
+      sacCode: TECH_GIFSY.sacCode,
+      description: DESCRIPTION,
+    };
+  }
+
+  function makeDb(opts: {
+    flagOn: boolean;
+    parent?: { id: string; gstNumber: string | null } | null;
+    members?: Member[];
+    outlets: OutletFx[];
+    basePaise?: bigint;
+    /** D1b: an earlier invoice of this outlet + month (its snapshot is the frozen identity). */
+    earlierSnapshot?: Record<string, unknown> | null;
+    /** Round 4: the month's invoices oldest first (VOID ones carry voidedAt). */
+    history?: Array<{ snapshot: Record<string, unknown>; voidedAt?: Date | null }>;
+  }) {
+    const db: any = {
+      creditField: { findMany: jest.fn(async () => [{ id: 'f-vis' }]) },
+      creditPayoutEntry: {
+        findMany: jest.fn(async () =>
+          opts.outlets.map((o, i) => ({ id: `e${i}`, outletId: o.outletCode, outletName: o.name, amountPaise: opts.basePaise ?? 500000n })),
+        ),
+        updateMany: jest.fn(async () => ({ count: 1 })),
+      },
+      outlet: { findMany: jest.fn(async () => opts.outlets) },
+      channelPartner: {
+        findFirst: jest.fn(async (_a?: any) => opts.parent ?? null),
+        findMany: jest.fn(async (_a?: any) => opts.members ?? []),
+      },
+      client: {
+        findUnique: jest.fn(async (_a?: any) => ({ features: opts.flagOn ? { kycGovRegistrationDoc: true } : { soDeclarationKyc: true } })),
+      },
+      autoInvoice: {
+        count: jest.fn(async () => 0),
+        create: jest.fn(async () => ({ id: `inv-${db.autoInvoice.create.mock.calls.length}` })),
+        // The SERVICE tuple lookups → none by default.
+        findFirst: jest.fn(async (_a?: any) => null),
+        // D1b batched freeze lookup (one query per run) → the earlier snapshot for every asked outlet.
+        findMany: jest.fn(async (a: any) => {
+          const codes: string[] = a?.where?.outletCode?.in ?? [];
+          // Round 4: an ordered month history (oldest first); the DB's `voidedAt: null` filter is modelled.
+          if (opts.history) {
+            return codes.flatMap((outletCode) =>
+              opts.history!.filter((h) => (a?.where?.voidedAt === null ? h.voidedAt == null : true)).map((h) => ({ outletCode, snapshot: h.snapshot })),
+            );
+          }
+          return opts.earlierSnapshot ? codes.map((outletCode) => ({ outletCode, snapshot: opts.earlierSnapshot })) : [];
+        }),
+        updateMany: jest.fn(async () => ({ count: 1 })),
+      },
+      gstReimbursement: {
+        findUnique: jest.fn(async () => null),
+        create: jest.fn(async () => ({})),
+        updateMany: jest.fn(async () => ({ count: 1 })),
+      },
+      // Stateful: the same-day de-duplication reads back what earlier runs wrote.
+      auditLog: {
+        rows: [] as any[],
+        create: jest.fn(async (a: any) => {
+          db.auditLog.rows.push({ ...a.data, createdAt: new Date() });
+          return {};
+        }),
+        findMany: jest.fn(async (_a?: any) => db.auditLog.rows.map((r: any) => ({ metadata: r.metadata }))),
+      },
+      $executeRaw: jest.fn(async () => 1),
+    };
+    db.$transaction = jest.fn(async (cb: (tx: unknown) => unknown) => cb(db));
+    return db;
+  }
+  const run = (db: any) => new InvoicesService(db).generateForPeriod({ ...admin, clientId: 'bajaj' }, { period: PERIOD });
+  const createdFor = (db: any, code: string) =>
+    db.autoInvoice.create.mock.calls.map((c: any[]) => c[0].data).find((d: any) => d.outletCode === code);
+  const flagAudits = (db: any) => db.auditLog.create.mock.calls.map((c: any[]) => c[0].data).filter((d: any) => d.entityType === 'INVOICE_GST_FLAGS');
+  /** A WB-parent group whose type was set Regular by an approved outlet holding the same GSTIN. */
+  const regularGroup = (gstin = PARENT_GSTIN_WB) => ({ parent: { id: 'PARENT-P', gstNumber: gstin }, members: [member('m-gst', gstin, 'REGULAR')] });
+
+  // ── §11.4-1: flag OFF → deep-equal to the pre-change output (incl. grouped children) ────────────────────────
+  it('11.4-1 OFF: snapshots, amounts and skips deep-equal the pre-change output — grouped children incl.; no group lookup, no freeze read, no audit row', async () => {
+    const outlets = [
+      child('C-REG'), // grouped REGULAR, no GSTIN → today's skip
+      child('C-COMP', { gstRegistrationType: 'COMPOSITE' }), // grouped COMPOSITE, no GSTIN → invoice, no GST
+      child('C-OWN', { gstNumber: '27ABCDE1234F1Z5' }), // grouped, own GSTIN → IGST
+      child('U-UNREG', { gstRegistrationType: 'UNREGISTERED' }, { parentId: null }), // ungrouped
+    ];
+    const db = makeDb({ flagOn: false, ...regularGroup(), outlets, earlierSnapshot: { retailerGstin: '29ZZZZZ9999Z1Z5' } });
+    const res = await run(db);
+
+    expect(Object.keys(res).sort()).toEqual(['generated', 'skipped', 'warnings']);
+    expect(res.skipped).toEqual([{ outletCode: 'C-REG', reason: 'REGULAR GST retailer missing gstNumber' }]);
+    expect(res.generated).toBe(3);
+    for (const o of outlets.filter((x) => x.outletCode !== 'C-REG')) {
+      const d = createdFor(db, o.outletCode);
+      const gst = computeGST(500000n, o.partner.gstRegistrationType, o.partner.gstNumber);
+      expect(d.snapshot).toStrictEqual(legacySnapshot(o));
+      expect([d.subtotalPaise, d.gstPaise, d.gstType, d.totalPaise]).toEqual([500000n, gst.gstPaise, gst.gstType ?? null, gst.totalPaise]);
+    }
+    expect(db.channelPartner.findFirst).not.toHaveBeenCalled();
+    expect(db.channelPartner.findMany).not.toHaveBeenCalled();
+    // The flag is read ONCE for the run (only grouped outlets need it); OFF → no freeze lookup (orderBy query).
+    expect(db.client.findUnique).toHaveBeenCalledTimes(1);
+    expect(db.autoInvoice.findMany).not.toHaveBeenCalled();
+    expect(db.auditLog.create).not.toHaveBeenCalled();
+  });
+
+  it('11.4-1 any tenant: an UNGROUPED run issues NO extra query (no flag read, no freeze read)', async () => {
+    const db = makeDb({ flagOn: true, outlets: [child('U1', { gstNumber: PARENT_GSTIN_WB }, { parentId: null }), child('U2', {}, { parentId: null })] });
+    await run(db);
+    expect(db.client.findUnique).not.toHaveBeenCalled();
+    expect(db.channelPartner.findFirst).not.toHaveBeenCalled();
+    expect(db.autoInvoice.findMany).not.toHaveBeenCalled();
+  });
+
+  // ── §11.4-2 + D2 + D3: group GSTIN, the GROUP's type, place of supply = the GSTIN's state ─────────────────────
+  it.each([
+    ['intra-state (group GSTIN state 19)', PARENT_GSTIN_WB, 'CGST_SGST', '19', 'West Bengal'],
+    ['inter-state (group GSTIN state 27)', PARENT_GSTIN_MH, 'IGST', '27', 'Maharashtra'],
+  ])('11.4-2 ON: %s — on the parent GSTIN with the group type; place of supply = GSTIN state; outlet address unchanged', async (_l, gstin, gstType, code, stateName) => {
+    const o = child('C1');
+    const db = makeDb({ flagOn: true, ...regularGroup(gstin), outlets: [o] });
+    const res = await run(db);
+    expect(res.generated).toBe(1);
+    expect(res.skipped).toEqual([]);
+    expect((res as any).gstFlags).toBeUndefined();
+    const d = createdFor(db, 'C1');
+    expect(d.gstType).toBe(gstType);
+    expect(d.gstPaise).toBe(90000n);
+    expect(d.totalPaise).toBe(590000n);
+    expect(d.snapshot).toStrictEqual({
+      ...legacySnapshot(o),
+      retailerGstin: gstin,
+      gstRegistrationType: 'REGULAR',
+      retailerGstinSource: 'GROUP',
+      retailerGstinSourcePartnerId: 'PARENT-P',
+      placeOfSupplyStateCode: code,
+      placeOfSupply: stateName,
+    });
+    // The outlet's own address / state stays as the outlet's (D3) — West Bengal even for the Maharashtra GSTIN.
+    expect(d.snapshot.retailerState).toBe('West Bengal');
+    expect(d.partnerId).toBe('p-C1');
+    expect(db.gstReimbursement.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ partnerId: 'p-C1', outletCode: 'C1', gstPaise: 90000n, status: 'HELD', clientId: 'bajaj' }),
+    });
+    expect(db.channelPartner.findFirst.mock.calls[0][0].where).toMatchObject({ id: 'PARENT', clientId: 'bajaj', isParent: true, isActive: true });
+    expect(db.auditLog.create).not.toHaveBeenCalled();
+  });
+
+  it('A ON: a COMPOSITION group → the child (even REGULAR) is invoiced on the group GSTIN as Composition: no GST and NOT flagged', async () => {
+    const o = child('C1'); // child says REGULAR; the group type governs (D2)
+    const db = makeDb({ flagOn: true, parent: { id: 'PARENT-P', gstNumber: PARENT_GSTIN_MH }, members: [member('m1', PARENT_GSTIN_MH, 'COMPOSITE')], outlets: [o] });
+    const res = await run(db);
+    const d = createdFor(db, 'C1');
+    expect([d.gstPaise, d.gstType]).toEqual([0n, null]);
+    expect(d.snapshot).toMatchObject({ retailerGstin: PARENT_GSTIN_MH, gstRegistrationType: 'COMPOSITE', retailerGstinSource: 'GROUP' });
+    expect(db.gstReimbursement.create).not.toHaveBeenCalled();
+    expect((res as any).gstFlags).toBeUndefined();
+  });
+
+  it('A ON: a COMPOSITE child of a group with NO GSTIN → no GST (normal) and NOT flagged', async () => {
+    const o = child('C-COMP', { gstRegistrationType: 'COMPOSITE' });
+    const db = makeDb({ flagOn: true, parent: null, outlets: [o] });
+    const res = await run(db);
+    expect(createdFor(db, 'C-COMP').snapshot).toStrictEqual(legacySnapshot(o));
+    expect((res as any).gstFlags).toBeUndefined();
+    expect(db.auditLog.create).not.toHaveBeenCalled();
+  });
+
+  // ── D2: the group's type not set yet → invoiced without GST + FLAGGED ──────────────────────────────────────
+  it('owner 2026-11-28: PARENT-sourced GSTIN with no type → ₹0 GST on ₹5,000, flagged "Gifsy must set Regular/Composition on the parent"', async () => {
+    const o = child('C1');
+    const db = makeDb({ flagOn: true, parent: { id: 'PARENT-P', gstNumber: PARENT_GSTIN_WB, partnerCode: 'PAR-001' } as any, members: [], outlets: [o] });
+    const res = await run(db);
+    const d = createdFor(db, 'C1');
+    expect([d.subtotalPaise, d.gstPaise, d.gstType, d.totalPaise]).toEqual([500000n, 0n, null, 500000n]);
+    expect((res as any).gstFlags).toEqual([
+      { outletCode: 'C1', reason: "Invoiced without GST — Parent PAR-001's GST Registration Type isn't set — Gifsy must set Regular/Composition on the parent", invoiceNumber: d.invoiceNumber },
+    ]);
+  });
+
+  it('D2 ON: member-sourced group GSTIN but no outlet approved holding it set the type → invoiced without GST, flagged with the masked GSTIN, audit row', async () => {
+    const o = child('C1');
+    const db = makeDb({ flagOn: true, parent: null, members: [member('m1', PARENT_GSTIN_WB, null)], outlets: [o] });
+    const res = await run(db);
+    expect(res.skipped).toEqual([]); // never silently skipped
+    const d = createdFor(db, 'C1');
+    expect([d.gstPaise, d.gstType]).toEqual([0n, null]);
+    const reason = "Invoiced without GST — Group GSTIN's registration type not set yet — approve an outlet holding 19…F1Z5";
+    expect((res as any).gstFlags).toEqual([{ outletCode: 'C1', reason, invoiceNumber: d.invoiceNumber }]);
+    expect(d.snapshot).toStrictEqual({ ...legacySnapshot(o), retailerGstinFlag: "Group GSTIN's registration type not set yet — approve an outlet holding 19…F1Z5" });
+    expect(d.snapshot.retailerGstinFlag).not.toContain(PARENT_GSTIN_WB);
+    // Audit C: durable row (one per run).
+    expect(flagAudits(db)).toEqual([
+      expect.objectContaining({ action: 'EXPORT', entityId: `bajaj:${PERIOD}`, actorId: admin.sub, metadata: { clientId: 'bajaj', source: 'GENERATE', period: PERIOD, flags: (res as any).gstFlags.map((f: any) => ({ ...f, period: PERIOD, invoiceKind: 'SERVICE' })) } }),
+    ]);
+  });
+
+  // ── §11.4-3: own GSTIN → OWN ───────────────────────────────────────────────────────────────────────────
+  it('11.4-3 ON: a grouped child with its OWN GSTIN is invoiced on it — no source keys, no group lookup', async () => {
+    const o = child('C-OWN', { gstNumber: '29ABCDE1234F1Z5' });
+    const db = makeDb({ flagOn: true, ...regularGroup(), outlets: [o] });
+    await run(db);
+    const d = createdFor(db, 'C-OWN');
+    expect(d.snapshot).toStrictEqual(legacySnapshot(o));
+    expect(d.gstType).toBe('IGST');
+    expect(db.channelPartner.findFirst).not.toHaveBeenCalled();
+  });
+
+  // ── §11.4-4 + audit B: UNREGISTERED child ─────────────────────────────────────────────────────────────────
+  it('11.4-4 / B ON: an UNREGISTERED child while its group HAS a GSTIN → no GST, never on the group GSTIN, FLAGGED for review', async () => {
+    const o = child('C-U', { gstRegistrationType: 'UNREGISTERED' });
+    const db = makeDb({ flagOn: true, ...regularGroup(), outlets: [o] });
+    const res = await run(db);
+    const d = createdFor(db, 'C-U');
+    expect([d.gstPaise, d.gstType, d.snapshot.retailerGstin]).toEqual([0n, null, null]);
+    expect(db.gstReimbursement.create).not.toHaveBeenCalled();
+    expect((res as any).gstFlags).toEqual([
+      expect.objectContaining({ outletCode: 'C-U', reason: 'Invoiced without GST — Outlet set to Unregistered but its group has GSTIN 19…F1Z5 — review its GST Registration Type' }),
+    ]);
+  });
+
+  it('11.4-4 ON: an UNREGISTERED child of a group WITHOUT a GSTIN → no GST, not flagged', async () => {
+    const o = child('C-U', { gstRegistrationType: 'UNREGISTERED' });
+    const db = makeDb({ flagOn: true, parent: null, outlets: [o] });
+    const res = await run(db);
+    expect(createdFor(db, 'C-U').snapshot).toStrictEqual(legacySnapshot(o));
+    expect((res as any).gstFlags).toBeUndefined();
+  });
+
+  // ── §11.4-5: group without a valid GSTIN ──────────────────────────────────────────────────────────────────
+  it.each([
+    ['no parent and no approved member', null, []],
+    ['a malformed parent GSTIN and a malformed member GSTIN', { id: 'PARENT-P', gstNumber: '19BAD' }, [member('s1', 'NOT-A-GSTIN', 'REGULAR')]],
+  ])('11.4-5 ON: %s → the REGULAR child is invoiced WITHOUT GST and FLAGGED (owner §14-3 — never silently skipped)', async (_l, parent, members) => {
+    const o = child('C1');
+    const db = makeDb({ flagOn: true, parent: parent as any, members: members as any, outlets: [o] });
+    const res = await run(db);
+    expect(res.skipped).toEqual([]);
+    expect(res.generated).toBe(1);
+    expect([createdFor(db, 'C1').gstPaise, createdFor(db, 'C1').gstType]).toEqual([0n, null]);
+    expect((res as any).gstFlags).toEqual([expect.objectContaining({ outletCode: 'C1', reason: expect.stringMatching(/^Invoiced without GST — .*group has no valid GSTIN/) })]);
+    expect(flagAudits(db)).toHaveLength(1);
+  });
+
+  it('11.4-5: an UNGROUPED REGULAR outlet without a GSTIN is still skipped exactly as today', async () => {
+    const db = makeDb({ flagOn: true, outlets: [child('U1', {}, { parentId: null })] });
+    const res = await run(db);
+    expect(res.skipped).toEqual([{ outletCode: 'U1', reason: 'REGULAR GST retailer missing gstNumber' }]);
+    expect(db.autoInvoice.create).not.toHaveBeenCalled();
+  });
+
+  // ── §11.4-6: PAN mismatch ───────────────────────────────────────────────────────────────────────────────
+  it('11.4-6 ON: group GSTIN PAN ≠ child PAN → REGULAR invoiced without GST + flagged; COMPOSITE no GST, NOT flagged; warning logged; one lookup per parent', async () => {
+    const { Logger } = await import('@nestjs/common');
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    try {
+      const reg = child('C-REG', { panNumber: 'ZZZZZ9999Z' });
+      const comp = child('C-COMP', { panNumber: 'zzzzz9999z', gstRegistrationType: 'COMPOSITE' });
+      const db = makeDb({ flagOn: true, ...regularGroup(), outlets: [reg, comp] });
+      const res = await run(db);
+      expect(res.skipped).toEqual([]);
+      expect([createdFor(db, 'C-REG').gstPaise, createdFor(db, 'C-REG').snapshot.retailerGstin]).toEqual([0n, null]);
+      expect(createdFor(db, 'C-COMP').snapshot).toStrictEqual(legacySnapshot(comp));
+      expect((res as any).gstFlags).toEqual([
+        expect.objectContaining({ outletCode: 'C-REG', reason: expect.stringMatching(/^Invoiced without GST — .*\(…999Z\).*\(…234F\)/) }),
+      ]);
+      expect(warn).toHaveBeenCalled();
+      expect(db.channelPartner.findFirst).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  // ── §11.4-7 / D1: sibling approved FIRST + memoization ────────────────────────────────────────────────────
+  it('11.4-7 / D1 ON: no parent GSTIN → the member whose GSTIN was APPROVED FIRST (not created first); memoized per parent per run', async () => {
+    const db = makeDb({
+      flagOn: true,
+      parent: null,
+      members: [
+        member('s-a', PARENT_GSTIN_WB, 'REGULAR', '2026-03-01'), // approved later
+        member('s-b', PARENT_GSTIN_MH, 'REGULAR', '2026-02-01'), // approved first → source
+      ],
+      outlets: [child('C1'), child('C2'), child('C3')],
+    });
+    const res = await run(db);
+    expect(res.generated).toBe(3);
+    for (const code of ['C1', 'C2', 'C3']) {
+      const s = createdFor(db, code).snapshot;
+      expect([s.retailerGstin, s.retailerGstinSource, s.retailerGstinSourcePartnerId]).toEqual([PARENT_GSTIN_MH, 'GROUP', 's-b']);
+      expect(createdFor(db, code).gstType).toBe('IGST');
+    }
+    expect(db.channelPartner.findFirst).toHaveBeenCalledTimes(1);
+    expect(db.channelPartner.findMany).toHaveBeenCalledTimes(1);
+    expect(db.client.findUnique).toHaveBeenCalledTimes(1);
+  });
+
+  // ── D1b: freeze per month ──────────────────────────────────────────────────────────────────────────────
+  it('D1b ON: an outlet + month already invoiced on a GSTIN keeps THAT GSTIN / type — even when the live group now resolves differently', async () => {
+    const o = child('C1');
+    const earlier = {
+      retailerGstin: PARENT_GSTIN_MH, gstRegistrationType: 'REGULAR', retailerGstinSource: 'GROUP', retailerGstinSourcePartnerId: 'OLD-SRC',
+      placeOfSupplyStateCode: '27', placeOfSupply: 'Maharashtra',
+    };
+    const db = makeDb({ flagOn: true, ...regularGroup(PARENT_GSTIN_WB), outlets: [o], earlierSnapshot: earlier });
+    await run(db);
+    const d = createdFor(db, 'C1');
+    expect(d.gstType).toBe('IGST'); // by the FROZEN Maharashtra GSTIN, not today's WB parent
+    expect(d.snapshot).toMatchObject(earlier);
+    // ONE batched lookup for the run (round 2 item 7), never per outlet.
+    expect(db.autoInvoice.findMany).toHaveBeenCalledTimes(1);
+    expect(db.autoInvoice.findMany.mock.calls[0][0]).toEqual({
+      where: { clientId: 'bajaj', period: PERIOD, outletCode: { in: ['C1'] }, voidedAt: null }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { outletCode: true, snapshot: true },
+    });
+    expect(db.channelPartner.findFirst).not.toHaveBeenCalled(); // never re-resolved live
+  });
+
+  it('round 2 item 1: a FLAGGED first invoice is never frozen — the group type set since then takes effect (₹5,000 → ₹900 GST)', async () => {
+    const db = makeDb({
+      flagOn: true, ...regularGroup(), outlets: [child('C1')],
+      earlierSnapshot: { retailerGstin: null, gstRegistrationType: 'REGULAR', retailerGstinFlag: "Group GSTIN's registration type not set yet — approve an outlet holding 19…F1Z5" },
+    });
+    const res = await run(db);
+    const d = createdFor(db, 'C1');
+    expect([d.subtotalPaise, d.gstPaise, d.gstType, d.totalPaise]).toEqual([500000n, 90000n, 'CGST_SGST', 590000n]);
+    expect(d.snapshot.retailerGstin).toBe(PARENT_GSTIN_WB);
+    expect((res as any).gstFlags).toBeUndefined();
+  });
+
+  it('round 2 item 1: a NONE (no-GSTIN, unflagged) first invoice is never frozen either', async () => {
+    const db = makeDb({ flagOn: true, ...regularGroup(PARENT_GSTIN_MH), outlets: [child('C1')], earlierSnapshot: { retailerGstin: null, gstRegistrationType: 'REGULAR' } });
+    await run(db);
+    expect([createdFor(db, 'C1').gstPaise, createdFor(db, 'C1').gstType]).toEqual([90000n, 'IGST']);
+  });
+
+  it('round 2 item 2: a grouped outlet whose first invoice was on its OWN GSTIN keeps today’s self-heal (reclassified → live values)', async () => {
+    // First invoice: own 27… GSTIN as REGULAR (IGST ₹900). Since re-classified: own 29… GSTIN as Composition (₹0 GST).
+    const o = child('C1', { gstNumber: '29ABCDE1234F1Z5', gstRegistrationType: 'COMPOSITE' });
+    const db = makeDb({ flagOn: true, ...regularGroup(), outlets: [o], earlierSnapshot: { retailerGstin: '27ABCDE1234F1Z5', gstRegistrationType: 'REGULAR' } });
+    await run(db);
+    const d = createdFor(db, 'C1');
+    expect(d.snapshot).toStrictEqual(legacySnapshot(o)); // the live own identity, not the old snapshot
+    expect([d.gstPaise, d.gstType]).toEqual([0n, null]);
+  });
+
+  it('round 2 item 4: a frozen GROUP identity is re-checked against the PAN being invoiced — mismatch → no GSTIN, ₹0 GST, flagged', async () => {
+    const earlier = { retailerGstin: PARENT_GSTIN_MH, gstRegistrationType: 'REGULAR', retailerGstinSource: 'GROUP', retailerGstinSourcePartnerId: 'OLD-SRC' };
+    const db = makeDb({ flagOn: true, ...regularGroup(), outlets: [child('C1', { panNumber: 'ZZZZZ9999Z' })], earlierSnapshot: earlier });
+    const res = await run(db);
+    const d = createdFor(db, 'C1');
+    expect([d.subtotalPaise, d.gstPaise, d.gstType, d.totalPaise, d.snapshot.retailerGstin]).toEqual([500000n, 0n, null, 500000n, null]);
+    expect((res as any).gstFlags).toEqual([
+      expect.objectContaining({ outletCode: 'C1', reason: expect.stringMatching(/PAN being invoiced \(…999Z\) does not match the PAN inside the GSTIN this month's invoices use \(…234F\)/) }),
+    ]);
+  });
+
+  it('round 2 item 7: N grouped outlets of one group → ONE flag read, ONE freeze query, ONE group lookup (no per-outlet queries)', async () => {
+    const N = 20;
+    const outlets = Array.from({ length: N }, (_, i) => child(`C${i}`));
+    const db = makeDb({ flagOn: true, ...regularGroup(), outlets, earlierSnapshot: null });
+    const res = await run(db);
+    expect(res.generated).toBe(N);
+    expect(db.client.findUnique).toHaveBeenCalledTimes(1);
+    expect(db.autoInvoice.findMany).toHaveBeenCalledTimes(1);
+    expect(db.autoInvoice.findMany.mock.calls[0][0].where.outletCode.in).toHaveLength(N);
+    expect(db.channelPartner.findFirst).toHaveBeenCalledTimes(1);
+    expect(db.channelPartner.findMany).toHaveBeenCalledTimes(1);
+    // No per-outlet freeze findFirst (the only findFirst calls are none — every create succeeded).
+    expect(db.autoInvoice.findFirst).not.toHaveBeenCalled();
+    // Σ GST = N × ₹900.
+    const gst = db.autoInvoice.create.mock.calls.reduce((s: bigint, c: any[]) => s + c[0].data.gstPaise, 0n);
+    expect(gst).toBe(BigInt(N) * 90000n);
+  });
+
+  it('round 2 item 3: regenerating a flagged month the same day writes NO second INVOICE_GST_FLAGS row', async () => {
+    const db = makeDb({ flagOn: true, parent: { id: 'PARENT-P', gstNumber: PARENT_GSTIN_WB }, members: [], outlets: [child('C1')] });
+    await run(db);
+    expect(flagAudits(db)).toHaveLength(1);
+    db.autoInvoice.create.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError('dup', { code: 'P2002', clientVersion: '5.0.0' }));
+    db.autoInvoice.findFirst.mockResolvedValue({ id: 'inv-1' });
+    const second = await run(db);
+    expect((second as any).gstFlags).toHaveLength(1); // the screen still lists it
+    expect(flagAudits(db)).toHaveLength(1); // the durable trail is not inflated
+  });
+
+  // ── §11.4-10: regeneration idempotent with a GROUP source ─────────────────────────────────────────────────
+  it('11.4-10 ON: regenerating the period refreshes the SAME invoice with the same GROUP snapshot + GST; the HELD reimbursement is untouched', async () => {
+    const o = child('C1');
+    const db = makeDb({ flagOn: true, ...regularGroup(), outlets: [o] });
+    const first = await run(db);
+    expect(first.generated).toBe(1);
+    const firstData = db.autoInvoice.create.mock.calls[0][0].data;
+
+    // Second run: the month is now invoiced (freeze reads it), the tuple exists (P2002) → refresh path.
+    db.autoInvoice.create.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError('dup', { code: 'P2002', clientVersion: '5.0.0' }));
+    db.autoInvoice.findMany.mockImplementation(async (a: any) => (a?.where?.outletCode?.in ?? []).map((outletCode: string) => ({ outletCode, snapshot: firstData.snapshot })));
+    db.autoInvoice.findFirst.mockResolvedValue({ id: 'inv-1' });
+    db.gstReimbursement.findUnique.mockResolvedValue({ id: 'g1', status: 'HELD', gstPaise: 90000n });
+    const second = await run(db);
+    expect(second).toEqual({ generated: 1, skipped: [], warnings: [] });
+    const refresh = db.autoInvoice.updateMany.mock.calls[0][0];
+    expect(refresh.where).toMatchObject({ clientId: 'bajaj', outletCode: 'C1', period: PERIOD, invoiceKind: 'SERVICE', status: 'GENERATED', lockedAt: null, voidedAt: null });
+    expect(refresh.data.snapshot).toStrictEqual(firstData.snapshot);
+    expect([refresh.data.gstPaise, refresh.data.gstType, refresh.data.totalPaise]).toEqual([firstData.gstPaise, firstData.gstType, firstData.totalPaise]);
+    expect(db.gstReimbursement.create).toHaveBeenCalledTimes(1);
+    expect(db.gstReimbursement.updateMany).not.toHaveBeenCalled();
+  });
+
+  // ── generateForBatch (invoice-at-confirm) ────────────────────────────────────────────────────────────────
+  describe('generateForBatch', () => {
+    const batch = (db: any) =>
+      new InvoicesService(db).generateForBatch(db, { clientId: 'bajaj', period: PERIOD, batchId: 'b1', visibilityFieldIds: ['f-vis'] });
+
+    it('ON: a non-GST REGULAR child is invoiced at confirm on the group GSTIN (+ source keys, place of supply, GST HELD)', async () => {
+      const o = child('C1');
+      const db = makeDb({ flagOn: true, ...regularGroup(PARENT_GSTIN_MH), outlets: [o] });
+      const res = await batch(db);
+      expect(res).toEqual({ generated: 1, linked: 0, skipped: [] });
+      const d = createdFor(db, 'C1');
+      expect(d.invoiceKind).toBe('SERVICE');
+      expect(d.gstType).toBe('IGST');
+      expect(d.snapshot).toStrictEqual({
+        ...legacySnapshot(o), retailerGstin: PARENT_GSTIN_MH, retailerGstinSource: 'GROUP', retailerGstinSourcePartnerId: 'PARENT-P',
+        placeOfSupplyStateCode: '27', placeOfSupply: 'Maharashtra',
+      });
+      expect(db.gstReimbursement.create).toHaveBeenCalledWith({ data: expect.objectContaining({ gstPaise: 90000n, status: 'HELD' }) });
+      expect(db.auditLog.create).not.toHaveBeenCalled();
+    });
+
+    it('ON + C: a flagged outlet is invoiced without GST, listed in gstFlags and recorded in an audit row keyed by the batch', async () => {
+      const db = makeDb({ flagOn: true, ...regularGroup(), outlets: [child('C-REG', { panNumber: 'ZZZZZ9999Z' })] });
+      const res = await batch(db);
+      expect(res.generated).toBe(1);
+      expect(res.skipped).toEqual([]);
+      expect(res.gstFlags).toEqual([{ outletCode: 'C-REG', reason: expect.stringMatching(/^Invoiced without GST — /), invoiceNumber: createdFor(db, 'C-REG').invoiceNumber }]);
+      expect(flagAudits(db)).toEqual([expect.objectContaining({ entityId: 'b1', actorId: null, metadata: expect.objectContaining({ source: 'CONFIRM', clientId: 'bajaj', period: PERIOD }) })]);
+    });
+
+    it('C: new payouts LINKED to this month’s existing invoice issued without GST are re-flagged while the cause persists', async () => {
+      // The group still has no GSTIN (live), and the month's invoice exists → relink + re-flag.
+      const db = makeDb({ flagOn: true, parent: null, outlets: [child('C1')], earlierSnapshot: { retailerGstin: null, gstRegistrationType: 'REGULAR' } });
+      db.autoInvoice.findFirst.mockResolvedValue({ id: 'inv-existing' });
+      const res = await batch(db);
+      expect(res).toMatchObject({ generated: 0, linked: 1 });
+      expect(res.gstFlags).toEqual([{ outletCode: 'C1', reason: expect.stringMatching(/^Linked to this month's existing invoice issued without GST — /) }]);
+      expect(flagAudits(db)).toHaveLength(1);
+    });
+
+    it('OFF: grouped children deep-equal the pre-change confirm output (no gstFlags key, no audit row)', async () => {
+      const outlets = [child('C-REG'), child('C-COMP', { gstRegistrationType: 'COMPOSITE' })];
+      const db = makeDb({ flagOn: false, ...regularGroup(), outlets });
+      const res = await batch(db);
+      expect(res).toEqual({ generated: 1, linked: 0, skipped: [{ outletCode: 'C-REG', reason: 'REGULAR GST retailer missing gstNumber' }] });
+      expect(createdFor(db, 'C-COMP').snapshot).toStrictEqual(legacySnapshot(outlets[1]));
+      expect(db.channelPartner.findFirst).not.toHaveBeenCalled();
+      expect(db.auditLog.create).not.toHaveBeenCalled();
+    });
+  });
+
+  // ── createTdsInvoice: source / place-of-supply / flag keys only when they carry information ───────────────────
+  describe('createTdsInvoice GST identity keys', () => {
+    const params = {
+      clientId: 'bajaj', period: PERIOD, panNumber: 'ABCDE1234F', fyLabel: '2026-27', bodyPaise: 110000n, partnerId: 'p1',
+      outletCode: 'C1', outletName: 'C1 Store', retailerState: 'West Bengal', businessName: 'C1 Ent', ownerName: 'Asha',
+      phone: '9', entityType: 'INDIVIDUAL', bankName: 'SBI', accountNumber: '1', ifscCode: 'I', seq: 1, isAnchor: true,
+      gstRegistrationType: 'REGULAR', gstNumber: PARENT_GSTIN_MH,
+    };
+    it('GROUP → source keys + place of supply (Maharashtra); GST by the group GSTIN state; outlet state unchanged', async () => {
+      const db = makeDb({ flagOn: true, outlets: [] });
+      const res = await new InvoicesService(db).createTdsInvoice(db, { ...params, gstinSource: 'GROUP', gstinSourcePartnerId: 'PARENT-P' });
+      const d = db.autoInvoice.create.mock.calls[0][0].data;
+      expect(d.snapshot).toMatchObject({
+        retailerGstin: PARENT_GSTIN_MH, retailerGstinSource: 'GROUP', retailerGstinSourcePartnerId: 'PARENT-P',
+        placeOfSupplyStateCode: '27', placeOfSupply: 'Maharashtra', retailerState: 'West Bengal',
+      });
+      expect(d.gstType).toBe('IGST');
+      expect(res.gstApplicable).toBe(true);
+    });
+    it('round 3 money #1 — own GSTIN wins: group invoice on the 5th, own REGULAR 27… approved on the 15th, TDS at paid on the 20th on ₹10,000 → 180000 IGST on the own GSTIN, no flag', async () => {
+      // The month's FIRST invoice (5th) was on the group's WB GSTIN.
+      const earlier = {
+        retailerGstin: PARENT_GSTIN_WB, gstRegistrationType: 'REGULAR', retailerGstinSource: 'GROUP', retailerGstinSourcePartnerId: 'PARENT-P',
+        placeOfSupplyStateCode: '19', placeOfSupply: 'West Bengal',
+      };
+      const db = makeDb({ flagOn: true, ...regularGroup(), outlets: [], earlierSnapshot: earlier });
+      const resolve = createInvoiceGstResolver(db);
+      await resolve.prefetchFreeze('bajaj', PERIOD, ['C1']);
+      // 15th: re-KYC approved — the outlet now holds its OWN REGULAR Maharashtra GSTIN.
+      const id = await resolve('bajaj', { gstNumber: '27ABCDE1234F1Z5', gstRegistrationType: 'REGULAR', panNumber: 'ABCDE1234F' }, 'PARENT', { outletCode: 'C1', period: PERIOD });
+      expect(id).toEqual({ gstNumber: '27ABCDE1234F1Z5', gstRegistrationType: 'REGULAR', gstinSource: 'OWN', gstinSourcePartnerId: null, flagReason: null });
+      // 20th: TDS invoice at paid on a ₹10,000 body.
+      const res = await new InvoicesService(db).createTdsInvoice(db, {
+        ...params, bodyPaise: 1000000n, gstNumber: id.gstNumber, gstRegistrationType: id.gstRegistrationType, gstinSource: id.gstinSource,
+        gstinSourcePartnerId: id.gstinSourcePartnerId, gstinFlagReason: id.flagReason,
+      });
+      const d = db.autoInvoice.create.mock.calls[0][0].data;
+      expect([d.subtotalPaise, d.gstPaise, d.gstType, d.totalPaise]).toEqual([1000000n, 180000n, 'IGST', 1180000n]);
+      expect(res).toMatchObject({ gstPaise: 180000n, gstApplicable: true });
+      expect(d.snapshot.retailerGstin).toBe('27ABCDE1234F1Z5'); // place of supply = the own GSTIN's state (27 Maharashtra → IGST)
+      for (const k of ['retailerGstinSource', 'retailerGstinSourcePartnerId', 'placeOfSupply', 'placeOfSupplyStateCode', 'retailerGstinFlag']) {
+        expect(k in d.snapshot).toBe(false); // an own-GSTIN invoice snapshot is unchanged (no group keys, no flag)
+      }
+      expect(db.gstReimbursement.create).toHaveBeenCalledWith({ data: expect.objectContaining({ gstPaise: 180000n, status: 'HELD' }) });
+    });
+
+    it('round 4: Dec 5 INV-1 flagged, Dec 12 INV-2 on parent 19…, Dec 20 parent deactivated, Dec 28 TDS on ₹10,000 → still 19… CGST+SGST 90000+90000', async () => {
+      const DEC = '2026-12';
+      const history = [
+        { snapshot: { retailerGstin: null, gstRegistrationType: 'REGULAR', retailerGstinFlag: "Parent PAR-001's GST Registration Type isn't set — Gifsy must set Regular/Composition on the parent" } },
+        { snapshot: { retailerGstin: PARENT_GSTIN_WB, gstRegistrationType: 'REGULAR', retailerGstinSource: 'GROUP', retailerGstinSourcePartnerId: 'PARENT-P', placeOfSupplyStateCode: '19', placeOfSupply: 'West Bengal' } },
+      ];
+      // Dec 20: the parent is deactivated → the live group resolves to NOTHING.
+      const db = makeDb({ flagOn: true, parent: null, members: [], outlets: [], history });
+      const resolve = createInvoiceGstResolver(db);
+      await resolve.prefetchFreeze('bajaj', DEC, ['C1']);
+      const id = await resolve('bajaj', { gstNumber: null, gstRegistrationType: 'REGULAR', panNumber: 'ABCDE1234F' }, 'PARENT', { outletCode: 'C1', period: DEC });
+      expect(id).toMatchObject({ gstNumber: PARENT_GSTIN_WB, gstRegistrationType: 'REGULAR', gstinSource: 'GROUP', gstinSourcePartnerId: 'PARENT-P', flagReason: null });
+      const res = await new InvoicesService(db).createTdsInvoice(db, {
+        ...params, period: DEC, bodyPaise: 1000000n, gstNumber: id.gstNumber, gstRegistrationType: id.gstRegistrationType,
+        gstinSource: id.gstinSource, gstinSourcePartnerId: id.gstinSourcePartnerId, gstinFlagReason: id.flagReason,
+      });
+      const d = db.autoInvoice.create.mock.calls[0][0].data;
+      expect([d.subtotalPaise, d.gstPaise, d.gstType, d.totalPaise]).toEqual([1000000n, 180000n, 'CGST_SGST', 1180000n]); // 9% + 9% = 90000 + 90000
+      expect(d.snapshot).toMatchObject({ retailerGstin: PARENT_GSTIN_WB, retailerGstinSource: 'GROUP', placeOfSupply: 'West Bengal' });
+      expect('retailerGstinFlag' in d.snapshot).toBe(false);
+      expect(res.gstApplicable).toBe(true);
+      expect(db.autoInvoice.findMany).toHaveBeenCalledTimes(1); // the batched freeze read
+      expect(db.channelPartner.findFirst).not.toHaveBeenCalled(); // never re-resolved live
+    });
+
+    it('round 4: a VOID group invoice does not pin the month — the live group GSTIN is used (₹10,000 → 180000 IGST on 27…)', async () => {
+      const history = [{ voidedAt: new Date(), snapshot: { retailerGstin: PARENT_GSTIN_WB, gstRegistrationType: 'REGULAR', retailerGstinSource: 'GROUP', retailerGstinSourcePartnerId: 'OLD' } }];
+      const db = makeDb({ flagOn: true, ...regularGroup(PARENT_GSTIN_MH), outlets: [], history });
+      const resolve = createInvoiceGstResolver(db);
+      await resolve.prefetchFreeze('bajaj', PERIOD, ['C1']);
+      const id = await resolve('bajaj', { gstNumber: null, gstRegistrationType: 'REGULAR', panNumber: 'ABCDE1234F' }, 'PARENT', { outletCode: 'C1', period: PERIOD });
+      expect(id).toMatchObject({ gstNumber: PARENT_GSTIN_MH, gstinSource: 'GROUP', gstinSourcePartnerId: 'PARENT-P' });
+      await new InvoicesService(db).createTdsInvoice(db, { ...params, bodyPaise: 1000000n, gstNumber: id.gstNumber, gstRegistrationType: id.gstRegistrationType, gstinSource: id.gstinSource, gstinSourcePartnerId: id.gstinSourcePartnerId });
+      const d = db.autoInvoice.create.mock.calls[0][0].data;
+      expect([d.gstPaise, d.gstType, d.snapshot.retailerGstin]).toEqual([180000n, 'IGST', PARENT_GSTIN_MH]);
+    });
+
+    it('flagged → retailerGstinFlag only', async () => {
+      const db = makeDb({ flagOn: true, outlets: [] });
+      await new InvoicesService(db).createTdsInvoice(db, { ...params, gstNumber: null, gstinFlagReason: 'x reason' });
+      const s = db.autoInvoice.create.mock.calls[0][0].data.snapshot;
+      expect(s.retailerGstinFlag).toBe('x reason');
+      expect('retailerGstinSource' in s || 'placeOfSupply' in s).toBe(false);
+    });
+    it.each([[undefined], ['OWN'], ['NONE']])('gstinSource %s, no flag → no extra keys (snapshot unchanged)', async (src) => {
+      const db = makeDb({ flagOn: true, outlets: [] });
+      await new InvoicesService(db).createTdsInvoice(db, { ...params, ...(src ? { gstinSource: src as 'OWN' | 'NONE' } : {}) });
+      const s = db.autoInvoice.create.mock.calls[0][0].data.snapshot;
+      for (const k of ['retailerGstinSource', 'retailerGstinSourcePartnerId', 'placeOfSupply', 'placeOfSupplyStateCode', 'retailerGstinFlag']) {
+        expect(k in s).toBe(false);
+      }
     });
   });
 });

@@ -13,6 +13,7 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import { KYC_REJECTION_REASONS, KYC_REJECTION_OTHER_OPTION, buildRejectionReason } from '@/lib/kyc-rejection-reasons';
+import { GOV_REG_HEADING, isNonGstGovRegType } from '@/lib/gov-registration';
 
 interface KYCDocument {
   id: string;
@@ -260,7 +261,10 @@ export function KYCReviewer({
             </div>
             <div className="absolute bottom-3 left-3 bg-black/50 rounded-lg px-3 py-1.5">
               <p className="text-white text-xs font-medium">{selectedDoc.label}</p>
-              <p className="text-gray-300 text-xs capitalize">{selectedDoc.type}</p>
+              {/* GOVREG_* (flag-ON tenants only) read as "Government Registration Document"; every other type as before. */}
+              <p className="text-gray-300 text-xs capitalize">
+                {isNonGstGovRegType(selectedDoc.type.toUpperCase()) ? GOV_REG_HEADING : selectedDoc.type}
+              </p>
             </div>
           </div>
         )}

@@ -18,7 +18,13 @@ import {
 import Link from 'next/link';
 import { Spinner } from '@/components/ui/spinner';
 import { KYCReviewer } from '@/components/admin/kyc-reviewer';
-import { kycDocDisplayLabel } from '@/lib/kyc-doc-label';
+import {
+  govRegFieldLabel, govRegHasOwnGstin, govRegRegistrationControl, govRegSubline, kycDocDisplayLabel,
+  parseGovRegistration, type GovRegistrationView,
+} from '@/lib/kyc-doc-label';
+import { GOV_REG_HEADING } from '@/lib/gov-registration';
+import { readUnassumedGifsy } from '@/lib/kyc-doc-label';
+import { getAssumedBrand, getStoredUser } from '@/lib/auth-client';
 import {
   hasReKycFlags, reKycRemarks, flaggedLabels, flaggedDocTypes, type ReKycFlags,
 } from '@/lib/rekyc-fields';
@@ -127,7 +133,16 @@ interface ApiKycDetail {
   gstRegistrationType?: GSTRegistrationType | null;
   // Non-null when the outlet's owner-group already has an APPROVED classification — the
   // fields are LOCKED to these values (one entity/registration type per organisation).
-  classificationLock?: { entityType: EntityType; gstRegistrationType: GSTRegistrationType; sourcePartnerId: string } | null;
+  classificationLock?: { entityType: EntityType; gstRegistrationType: GSTRegistrationType; sourcePartnerId: string;
+    // Flag-ON tenants: the outlet's OWN GSTIN overrides an UNREGISTERED group lock (Regular / Composition
+    // allowed; Entity Type stays locked). Absent on older servers → derived on the client.
+    ownGstinOverride?: boolean;
+    // Flag-ON tenants: NO GSTIN anywhere under a Regular / Composition group lock → only Unregistered is allowed.
+    noGstinOverride?: boolean;
+    // The server's exact set of GST Registration Types the reviewer may save (present with either override).
+    allowedGstRegistrationTypes?: GSTRegistrationType[];
+    // Flag-ON tenants: whether the group has a GSTIN to invoice on (source of truth for the no-GSTIN rule).
+    groupGstinExists?: boolean } | null;
   // KYC-captured geo (Prisma Decimal → JSON string on the wire).
   boardPhotoLat?: string | number | null; boardPhotoLng?: string | number | null;
   paymentLat?: string | number | null; paymentLng?: string | number | null;
@@ -143,7 +158,7 @@ interface ApiKycDetail {
     bankName?: string | null; bankAccountNumber?: string | null; bankAccountHolder?: string | null;
     ifscCode?: string | null; upiId?: string | null; paymentMode?: string | null;
     upiCaptureMethod?: UpiCaptureMethod | null;
-    outlets?: { name?: string; outletCode: string; phone?: string;
+    outlets?: { name?: string; outletCode: string; phone?: string; parentId?: string | null;
       requiredPaymentType?: 'BANK' | 'UPI' | 'ANY' | null;
       addressLine1?: string | null; addressLine2?: string | null;
       city?: string | null; state?: string | null; pincode?: string | null }[];
@@ -175,6 +190,31 @@ interface ApiKycDetail {
   // GIFSY-reject fast-track (Bajaj flag gifsyRejectFastTrack): set when this resubmission skipped
   // manager approval because GIFSY rejected the previous, manager-approved KYC. null/absent = normal.
   fastTrack?: { previousSubmissionId: string; previousRejectedAt: string } | null;
+  // Government Registration Document summary — present ONLY when the record's tenant has kycGovRegistrationDoc ON
+  // (absent → every label / control below renders exactly as before).
+  govRegistration?: unknown;
+  // Flag-ON tenants: whether the outlet's group has a GSTIN to invoice on (may also ride on classificationLock).
+  groupGstinExists?: boolean;
+  // Owner decision 2026-11-28: the grouped child's PARENT has no GST Registration Type set → children cannot be
+  // invoiced with GST until Gifsy sets Regular / Composition on the parent.
+  parentRegistrationTypeMissing?: boolean;
+  parentPartnerCode?: string | null;
+  // Where Gifsy sets the parent's type: the parent's KYC review (when the server supplies it).
+  parentKycSubmissionId?: string | null;
+  // The server's verbatim notice for a child whose parent has no GST Registration Type.
+  parentRegistrationTypeMessage?: string | null;
+  // The record's client (display name) — for the un-assumed GIFSY "Assume <client> first" hint.
+  clientName?: string | null;
+  client?: { name?: string | null } | null;
+  // Registration-number clash hold, recomputed on every load (names the outlet holding the number).
+  registrationHoldMessage?: string | null;
+  // Lane B final contract (flag ON, grouped AND ungrouped): the exact GST Registration Types gstDetails / approval
+  // accept now, whether a group GSTIN exists, and the Entity Type the group locks to (null = free).
+  govRegClassification?: {
+    allowedGstRegistrationTypes?: GSTRegistrationType[];
+    groupGstinExists?: boolean;
+    entityTypeLocked?: EntityType | null;
+  } | null;
 }
 
 /** The declaration snapshot persisted at submission (SO_DECLARATION only). */
@@ -230,7 +270,16 @@ type KycDetailShape = {
   entityType: EntityType | null;
   gstRegistrationType: GSTRegistrationType | null;
   // Non-null when the owner-group already has an APPROVED classification → selects locked.
-  classificationLock: { entityType: EntityType; gstRegistrationType: GSTRegistrationType; sourcePartnerId: string } | null;
+  classificationLock: { entityType: EntityType; gstRegistrationType: GSTRegistrationType; sourcePartnerId: string;
+    // Flag-ON tenants: the outlet's OWN GSTIN overrides an UNREGISTERED group lock (Regular / Composition
+    // allowed; Entity Type stays locked). Absent on older servers → derived on the client.
+    ownGstinOverride?: boolean;
+    // Flag-ON tenants: NO GSTIN anywhere under a Regular / Composition group lock → only Unregistered is allowed.
+    noGstinOverride?: boolean;
+    // The server's exact set of GST Registration Types the reviewer may save (present with either override).
+    allowedGstRegistrationTypes?: GSTRegistrationType[];
+    // Flag-ON tenants: whether the group has a GSTIN to invoice on (source of truth for the no-GSTIN rule).
+    groupGstinExists?: boolean } | null;
   // SO Declaration variant.
   kycVariant: 'STANDARD' | 'SO_DECLARATION';
   declarationData: SoDeclarationDataSnapshot | null;
@@ -238,6 +287,25 @@ type KycDetailShape = {
   asmSignatureViewUrl: string | null;
   // GIFSY-reject fast-track (null for every normal submission → nothing rendered).
   fastTrack: KycFastTrack | null;
+  // Government Registration Document summary (flag-ON tenants only; null → today's rendering).
+  govRegistration: GovRegistrationView | null;
+  // A re-KYC staged a GST Registration Type change (applied at approval), e.g. UNREGISTERED on a GST→FSSAI switch.
+  stagedGstRegistrationType: GSTRegistrationType | null;
+  // Flag-ON server signal (top-level or on classificationLock); null = not sent (fallback rules apply).
+  groupGstinExists: boolean | null;
+  parentRegistrationTypeMissing: boolean;
+  parentPartnerCode: string | null;
+  parentKycSubmissionId: string | null;
+  parentRegistrationTypeMessage: string | null;
+  parentId: string | null;
+  clientName: string | null;
+  registrationHoldMessage: string | null;
+  // Primary classification source (flag ON); null → the lock-based / derived fallbacks apply.
+  govRegClassification: {
+    allowed: GSTRegistrationType[];
+    groupGstinExists: boolean | null;
+    entityTypeLocked: EntityType | null;
+  } | null;
 };
 
 /* ─── Re-KYC proposed-change diff (stage-at-approval) ─────────────────────────── */
@@ -476,6 +544,87 @@ function parseGeo(lat: unknown, lng: unknown): { lat: number; lng: number } | nu
   return { lat: la, lng: ln };
 }
 
+/**
+ * Flag-ON tenants (owner 2026-11-28): the outlet's OWN GSTIN overrides an UNREGISTERED group classification lock — the
+ * GST Registration Type may be Regular / Composition (its GSTIN becomes the group's); Entity Type stays locked. The
+ * server's `classificationLock.ownGstinOverride` is authoritative; when absent it is derived exactly like the server's
+ * `ownGstinOverridesLock` (lock UNREGISTERED + an own effective GSTIN).
+ */
+function ownGstinOverridesLock(kyc: Pick<KycDetailShape, 'classificationLock' | 'govRegistration'>): boolean {
+  const lock = kyc.classificationLock;
+  if (!lock) return false;
+  if (lockHasServerOverrideKeys(lock)) return lock.ownGstinOverride === true;
+  // Fallback ONLY when the server sent none of the override keys (older backend).
+  return !!kyc.govRegistration && lock.gstRegistrationType === 'UNREGISTERED' && govRegHasOwnGstin(kyc.govRegistration);
+}
+
+/** The server sent at least one of the flag-ON override keys → it is the source of truth. */
+function lockHasServerOverrideKeys(lock: NonNullable<KycDetailShape['classificationLock']>): boolean {
+  return 'ownGstinOverride' in lock || 'noGstinOverride' in lock || 'allowedGstRegistrationTypes' in lock;
+}
+
+/**
+ * The group lock is overridden for the GST Registration Type (Entity Type stays locked): the outlet's own GSTIN under
+ * an UNREGISTERED lock, or no GSTIN anywhere under a Regular / Composition lock (server signals only for the latter).
+ */
+function gstTypeLockOverridden(kyc: Pick<KycDetailShape, 'classificationLock' | 'govRegistration'>): boolean {
+  const lock = kyc.classificationLock;
+  if (!lock) return false;
+  return ownGstinOverridesLock(kyc) || lock.noGstinOverride === true;
+}
+
+/** Exactly the GST Registration Types the reviewer may pick: the server's list, else the derived override's. */
+function allowedGstRegTypes(
+  kyc: Pick<KycDetailShape, 'classificationLock' | 'govRegistration' | 'govRegClassification'>,
+): GSTRegistrationType[] | null {
+  // PRIMARY: the server's top-level govRegClassification (grouped AND ungrouped, flag ON).
+  if (kyc.govRegClassification) return kyc.govRegClassification.allowed;
+  const lock = kyc.classificationLock;
+  if (!lock) return null;
+  // The server's list is the EXACT set it will accept — authoritative whenever present.
+  const fromServer = (lock.allowedGstRegistrationTypes ?? []).filter(
+    (t): t is GSTRegistrationType => t === 'REGULAR' || t === 'COMPOSITE' || t === 'UNREGISTERED',
+  );
+  if (fromServer.length) return fromServer;
+  if (!gstTypeLockOverridden(kyc)) return null;
+  // Fallback only when the server sent no list (older API).
+  return lock.noGstinOverride === true ? ['UNREGISTERED'] : ['REGULAR', 'COMPOSITE'];
+}
+
+/** The server's own-GSTIN override hint. */
+const OWN_GSTIN_OVERRIDE_HINT = "This outlet has its own GSTIN — set Regular or Composition (its GSTIN becomes the group's)";
+/** Server approval-block message: no own GSTIN and no group GSTIN (api/src/kyc/kyc.service.ts). */
+const GOV_REG_NO_GSTIN_NO_GROUP_MESSAGE = 'This outlet has no GSTIN and the group has none — set GST Registration Type to Unregistered.';
+/** Server §6.5 message for an UNGROUPED outlet (never mentions a group). */
+const GOV_REG_NO_GSTIN_UNGROUPED_MESSAGE = 'This outlet has no GSTIN — GST Registration Type must be Unregistered.';
+/** Server messages mirrored verbatim (api/src/kyc/kyc.service.ts — §6.5 / §6.6). */
+const GOV_REG_GSTIN_NOT_UNREGISTERED_MESSAGE =
+  'This outlet has a GSTIN — set GST Registration Type to Regular or Composition before approving.';
+
+function parseGovRegClassification(v: ApiKycDetail['govRegClassification']): KycDetailShape['govRegClassification'] {
+  if (!v || typeof v !== 'object') return null;
+  const allowed = (Array.isArray(v.allowedGstRegistrationTypes) ? v.allowedGstRegistrationTypes : [])
+    .map(asGstRegType)
+    .filter((t): t is GSTRegistrationType => t != null);
+  if (allowed.length === 0) return null; // nothing usable → fall back
+  const ent = v.entityTypeLocked;
+  return {
+    allowed,
+    groupGstinExists: typeof v.groupGstinExists === 'boolean' ? v.groupGstinExists : null,
+    entityTypeLocked: typeof ent === 'string' && ent in ENTITY_TYPE_LABELS ? (ent as EntityType) : null,
+  };
+}
+
+/** The Entity Type the reviewer cannot change: the server's `entityTypeLocked` first, else the group lock's. */
+function entityLockedTo(kyc: Pick<KycDetailShape, 'classificationLock' | 'govRegClassification'>): EntityType | null {
+  if (kyc.govRegClassification) return kyc.govRegClassification.entityTypeLocked;
+  return kyc.classificationLock?.entityType ?? null;
+}
+
+function asGstRegType(v: unknown): GSTRegistrationType | null {
+  return v === 'REGULAR' || v === 'UNREGISTERED' || v === 'COMPOSITE' ? v : null;
+}
+
 function mapApiKycDetail(s: ApiKycDetail): KycDetailShape {
   const submittedAt = s.submittedAt ?? s.createdAt ?? '';
   const docStatusMap: Record<string, 'pending' | 'verified' | 'rejected'> = {
@@ -513,6 +662,25 @@ function mapApiKycDetail(s: ApiKycDetail): KycDetailShape {
     soSignatureViewUrl:  s.soSignatureViewUrl ?? null,
     asmSignatureViewUrl: s.asmSignatureViewUrl ?? null,
     fastTrack:        parseFastTrack(s.fastTrack),
+    govRegistration:  parseGovRegistration(s.govRegistration),
+    groupGstinExists: typeof s.govRegClassification?.groupGstinExists === 'boolean'
+      ? s.govRegClassification.groupGstinExists
+      : typeof s.groupGstinExists === 'boolean'
+        ? s.groupGstinExists
+        : typeof s.classificationLock?.groupGstinExists === 'boolean' ? s.classificationLock.groupGstinExists : null,
+    govRegClassification: parseGovRegClassification(s.govRegClassification),
+    parentRegistrationTypeMessage:
+      typeof s.parentRegistrationTypeMessage === 'string' && s.parentRegistrationTypeMessage.trim()
+        ? s.parentRegistrationTypeMessage : null,
+    parentId: s.partner?.outlets?.[0]?.parentId ?? null,
+    registrationHoldMessage:
+      typeof s.registrationHoldMessage === 'string' && s.registrationHoldMessage.trim() ? s.registrationHoldMessage : null,
+    clientName: (typeof s.clientName === 'string' && s.clientName.trim() ? s.clientName : null)
+      ?? (typeof s.client?.name === 'string' && s.client.name.trim() ? s.client.name : null),
+    parentRegistrationTypeMissing: s.parentRegistrationTypeMissing === true,
+    parentPartnerCode: typeof s.parentPartnerCode === 'string' && s.parentPartnerCode.trim() ? s.parentPartnerCode : null,
+    parentKycSubmissionId: typeof s.parentKycSubmissionId === 'string' && s.parentKycSubmissionId ? s.parentKycSubmissionId : null,
+    stagedGstRegistrationType: asGstRegType((s.proposedPartner as Record<string, unknown> | null | undefined)?.gstRegistrationType),
     verificationItems: s.verificationItems ?? [],
     // Human outlet ID for the header (KYC is partner-keyed → the enrolled outlet's code).
     // Prefer the real Outlet code; fall back to the partner code if no outlet is linked yet.
@@ -605,11 +773,22 @@ function KycFieldVerificationPanel({
   submissionId,
   initialItems,
   kycVariant = 'STANDARD',
+  govRegistration = null,
+  onRegistrationMessage,
+  initialRegistrationMessage = null,
 }: {
   submissionId: string;
   initialItems?: { fieldKey: string; decision: string; remark?: string | null; source?: string | null }[];
   kycVariant?: 'STANDARD' | 'SO_DECLARATION';
+  /** Flag-ON tenants only: relabels GST_DOCUMENT / GST_VALIDATION + the document subline. null → today. */
+  govRegistration?: GovRegistrationView | null;
+  /** The server's registration-number hold (names the holder outlet) from the latest verify, or null. */
+  onRegistrationMessage?: (msg: string | null) => void;
+  /** getOne's `registrationHoldMessage` (recomputed on load) — shown until a verify response says otherwise. */
+  initialRegistrationMessage?: string | null;
 }) {
+  const fieldLabel = (key: KycFieldKey) => govRegFieldLabel(key, govRegistration, KYC_FIELD_LABELS[key]);
+  const docSubline = govRegSubline(govRegistration);
   const isSoDecl = kycVariant === 'SO_DECLARATION';
   // The keys that actually gate approval for this variant (SO Declaration = 4; STANDARD = 7).
   const requiredKeys = isSoDecl
@@ -644,6 +823,9 @@ function KycFieldVerificationPanel({
   // PENDING_GIFSY because the Gifsy classification is still unset (classificationRequired).
   // This is NOT a field error — it points the reviewer up to the Classification section.
   const [classificationRequired, setClassificationRequired] = useState(false);
+  const [classificationMessage, setClassificationMessage] = useState<string | null>(null);
+  const [registrationMessage, setRegistrationMessage] = useState<string | null>(initialRegistrationMessage);
+  useEffect(() => { setRegistrationMessage(initialRegistrationMessage); }, [initialRegistrationMessage]);
 
   const applyField = useCallback(
     async (key: KycFieldKey, decision: 'APPROVED' | 'REJECTED', remark?: string) => {
@@ -663,6 +845,10 @@ function KycFieldVerificationPanel({
           derivedStatus: string;
           // true = all fields verified but classification unset; decision IS persisted.
           classificationRequired?: boolean;
+          // Flag-ON tenants: the server's exact classification problem (e.g. Unregistered with a GSTIN).
+          classificationMessage?: string | null;
+          // Flag-ON tenants: a registration-number clash holds the approval (names the outlet holding the number).
+          registrationMessage?: string | null;
         }>(res);
         setFields(prev => ({
           ...prev,
@@ -672,6 +858,15 @@ function KycFieldVerificationPanel({
         // The decision was persisted (chip shows APPROVED); the submission is held pending
         // classification. Surface the pointer notice instead of a per-field error.
         setClassificationRequired(data.classificationRequired === true);
+        const regMsg = typeof data.registrationMessage === 'string' && data.registrationMessage.trim()
+          ? data.registrationMessage : null;
+        setRegistrationMessage(regMsg);
+        onRegistrationMessage?.(regMsg);
+        setClassificationMessage(
+          typeof data.classificationMessage === 'string' && data.classificationMessage.trim()
+            ? data.classificationMessage
+            : null,
+        );
         // Clear the remark input after a successful reject
         if (decision === 'REJECTED') {
           setRemarkInputs(prev => ({ ...prev, [key]: '' }));
@@ -717,13 +912,28 @@ function KycFieldVerificationPanel({
         </div>
       )}
 
-      {classificationRequired && (
+      {registrationMessage && (
+        <div
+          data-testid="registration-message"
+          role="alert"
+          className="mb-3 text-xs px-3 py-2 rounded flex items-center gap-2 bg-red-50 border border-red-200 text-red-800"
+        >
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+          {registrationMessage}
+        </div>
+      )}
+
+      {(classificationRequired || classificationMessage) && (
         <div
           data-testid="classification-required-notice"
           className="mb-3 text-xs px-3 py-2 rounded flex items-center gap-2 bg-amber-50 border border-amber-200 text-amber-800"
         >
           <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-          All fields verified — set &amp; save Entity Type and GST Registration Type above to finalize approval.
+          {classificationMessage ? (
+            <span data-testid="classification-message">{classificationMessage}</span>
+          ) : (
+            <>All fields verified — set &amp; save Entity Type and GST Registration Type above to finalize approval.</>
+          )}
         </div>
       )}
 
@@ -747,7 +957,7 @@ function KycFieldVerificationPanel({
           if (isSoDecl && SO_DECLARATION_NONREQUIRED.has(key) && state.decision !== 'APPROVED') {
             return (
               <div key={key} data-testid={`so-decl-nonrequired-${key}`} className="py-3 flex items-center justify-between gap-3 opacity-70">
-                <p className="text-xs font-medium text-gray-500">{KYC_FIELD_LABELS[key]}</p>
+                <p className="text-xs font-medium text-gray-500">{fieldLabel(key)}</p>
                 <span className="inline-flex items-center gap-1 text-xs font-semibold px-2 py-0.5 rounded-full bg-gray-100 text-gray-500 whitespace-nowrap">
                   Not required — SO Declaration
                 </span>
@@ -760,9 +970,21 @@ function KycFieldVerificationPanel({
               {/* Label + chip */}
               <div className="sm:w-44 shrink-0">
                 <p className="text-xs font-medium text-gray-700">
-                  {KYC_FIELD_LABELS[key]}
+                  {fieldLabel(key)}
                   <GroupInheritedBadge inherited={state.source === 'GROUP_INHERITED'} />
                 </p>
+                {/* Government Registration Document (flag ON): which document + its number, and whether the GST
+                    certificate was carried from the group. Absent for flag-OFF tenants. */}
+                {key === 'GST_DOCUMENT' && govRegistration && (docSubline || govRegistration.inherited) && (
+                  <p data-testid="govreg-field-subline" className="text-[11px] text-gray-500 mt-0.5">
+                    {docSubline}
+                    {govRegistration.inherited && (
+                      <span data-testid="govreg-inherited" className="ml-1 text-emerald-700 font-medium">
+                        {docSubline ? '· ' : ''}Inherited from group
+                      </span>
+                    )}
+                  </p>
+                )}
                 <div className="mt-1">
                   <span className={`inline-flex items-center gap-1 text-xs font-semibold px-2 py-0.5 rounded-full ${
                     state.decision === 'APPROVED' ? 'bg-green-100 text-green-800' :
@@ -834,6 +1056,11 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
   // "Target history" link: only for roles that can open it (GET /admin/targets/history = CLIENT_ADMIN / GIFSY_ADMIN,
   // + GIFSY_STAFF admitted by RBAC, all needing targets:read).
   const perms = usePermissions();
+  // Un-assumed GIFSY (platform context): Owner Groups shows the platform tenant, so the parent notice tells the
+  // reviewer to assume the client first. Read from the stored session hints after mount (no SSR mismatch).
+  const [unassumedGifsy, setUnassumedGifsy] = useState(false);
+  const [registrationHold, setRegistrationHold] = useState<string | null>(null);
+  useEffect(() => { setUnassumedGifsy(readUnassumedGifsy(getStoredUser, getAssumedBrand)); }, []);
   const canSeeTargetHistory =
     perms.ready && TARGET_HISTORY_ROLES.includes(perms.role ?? '') && perms.has('targets:read');
   const [kyc, setKyc] = useState<KycDetailShape | null>(null);
@@ -875,8 +1102,19 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
   // derived (current selection vs persisted values) — no separate one-way flag to drift.
   useEffect(() => {
     if (!kyc) return;
-    setEntityType(kyc.classificationLock?.entityType ?? kyc.entityType ?? '');
-    setGstRegType(kyc.classificationLock?.gstRegistrationType ?? kyc.gstRegistrationType ?? '');
+    setEntityType(entityLockedTo(kyc) ?? kyc.entityType ?? '');
+    const allowed = allowedGstRegTypes(kyc);
+    if (allowed) {
+      // The group lock is overridden for the GST Registration Type: offer exactly the allowed set — seed the stored
+      // value when allowed, the single allowed value when there is only one, else the placeholder (reviewer picks).
+      const staged = kyc.govRegistration ? kyc.stagedGstRegistrationType : null;
+      const current = staged ?? kyc.gstRegistrationType;
+      setGstRegType(current && allowed.includes(current) ? current : allowed.length === 1 ? allowed[0] : '');
+    } else {
+      // Flag-ON tenants: a value a re-KYC staged (applied at approval) is what approval will use → show it.
+      const staged = kyc.govRegistration ? kyc.stagedGstRegistrationType : null;
+      setGstRegType(kyc.classificationLock?.gstRegistrationType ?? staged ?? kyc.gstRegistrationType ?? '');
+    }
     setClassificationError(null);
   }, [kyc]);
 
@@ -939,6 +1177,37 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
     );
 
   const classificationLock = kyc.classificationLock;
+  // Government Registration Document (flag-ON tenants only; 'EDITABLE' with no summary = today's behaviour).
+  const govRegControl = govRegRegistrationControl(kyc.govRegistration);
+  // Own GSTIN overrides an UNREGISTERED group lock → GST Registration Type editable (Regular / Composition) + Save;
+  // Entity Type stays locked to the group.
+  const lockOverride = ownGstinOverridesLock(kyc);
+  const allowedTypes = allowedGstRegTypes(kyc);
+  const lockedEntity = entityLockedTo(kyc);
+  // Only Unregistered is accepted (no GSTIN anywhere) — from the server's set, or the lock's noGstinOverride.
+  const noGstinLockOverride = !!allowedTypes && allowedTypes.length === 1 && allowedTypes[0] === 'UNREGISTERED' &&
+    !(kyc.govRegistration && govRegHasOwnGstin(kyc.govRegistration));
+  const gstTypeLocked = Boolean(classificationLock) && !allowedTypes;
+  // §6.6 / §14-4: an outlet WITH its own GSTIN cannot be approved while Unregistered — the reviewer fixes it right here
+  // (the select stays editable whenever the effective GSTIN is present).
+  const govRegGstinUnregistered =
+    !!kyc.govRegistration && govRegHasOwnGstin(kyc.govRegistration) && gstRegType === 'UNREGISTERED';
+  // §6.5 mirrored exactly: no own GSTIN and no group GSTIN to invoice on → anything but Unregistered is refused on save
+  // AND blocks approval (e.g. a legacy REGULAR outlet without a GSTIN). Not force-locked: the reviewer picks Unregistered.
+  // A group lock always carries the server's rule (its value or `allowedGstRegistrationTypes`), so this applies only
+  // when there is no lock. The server's `groupGstinExists` decides "no group GSTIN"; inferring it from
+  // invoiceGstinSource is the fallback only when that key is absent (flag OFF / older API).
+  const noGroupGstin = kyc.groupGstinExists != null ? !kyc.groupGstinExists : govRegControl === 'REQUIRES_UNREGISTERED';
+  // Fallback ONLY when the server sent no allowed set (flag OFF / older API).
+  const govRegNoGstinBlock =
+    !allowedTypes && !classificationLock && !!kyc.govRegistration && !govRegHasOwnGstin(kyc.govRegistration) &&
+    noGroupGstin && !!gstRegType && gstRegType !== 'UNREGISTERED';
+  // Override hints show only while the SAVED (or re-KYC-staged) value is not one the server accepts.
+  const stagedForApproval = kyc.govRegistration ? kyc.stagedGstRegistrationType : null;
+  const overrideUnresolved = !!allowedTypes && !(
+    (kyc.gstRegistrationType != null && allowedTypes.includes(kyc.gstRegistrationType)) ||
+    (stagedForApproval != null && allowedTypes.includes(stagedForApproval))
+  );
   // Persist the Gifsy classification. Both enums are required; the backend 400s if a value
   // diverges from a locked group classification (surfaced inline). On success the submission
   // is re-fetched so the selects reflect what is actually stored.
@@ -970,11 +1239,45 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
   // classification counts as persisted (authoritative from the group). Otherwise the stored
   // values must both exist AND equal the currently-selected values (no unsaved edits).
   const classificationComplete = Boolean(entityType && gstRegType);
-  const classificationPersisted = Boolean(classificationLock) || (
-    kyc.entityType != null && kyc.gstRegistrationType != null &&
-    kyc.entityType === entityType && kyc.gstRegistrationType === gstRegType
-  );
-  const approveBlocked = !classificationComplete || !classificationPersisted;
+  // A grouped child whose server-allowed set is exactly the lock's value (entity locked to the lock's) is satisfied the
+  // way it was before the flag: the server fills it at approval (ensureGroupClassification) — no forced extra Save.
+  const lockSatisfiesAsBefore = !!classificationLock && !!allowedTypes && allowedTypes.length === 1 &&
+    allowedTypes[0] === classificationLock.gstRegistrationType && lockedEntity === classificationLock.entityType &&
+    gstRegType === classificationLock.gstRegistrationType;
+  const classificationPersisted = lockSatisfiesAsBefore ? true : allowedTypes
+    // Server allowed set: the stored entity (the locked one when locked) + an allowed type equal to the selection
+    // (stored, or already staged by the re-KYC) — nothing unsaved.
+    ? kyc.entityType != null && kyc.entityType === (lockedEntity ?? entityType) && !!gstRegType &&
+      allowedTypes.includes(gstRegType as GSTRegistrationType) &&
+      (kyc.gstRegistrationType === gstRegType || stagedForApproval === gstRegType)
+    : Boolean(classificationLock) || (
+      kyc.entityType != null && kyc.entityType === entityType && (
+        (kyc.gstRegistrationType != null && kyc.gstRegistrationType === gstRegType) ||
+        // A value the re-KYC already staged (applied at approval) counts as persisted (flag-ON tenants only).
+        (!!kyc.govRegistration && kyc.stagedGstRegistrationType != null && kyc.stagedGstRegistrationType === gstRegType)
+      )
+    );
+  // Registration-number clash hold: the latest field verify's message, else getOne's (recomputed on load). Approval
+  // stays blocked until it is resolved.
+  const effectiveRegistrationHold = registrationHold ?? kyc.registrationHoldMessage;
+  // Only-Unregistered (no GSTIN anywhere): say exactly what is missing; an ungrouped outlet never mentions "the group".
+  const isGrouped = Boolean(classificationLock) || Boolean(kyc.parentId);
+  const noGstinMessage = isGrouped ? GOV_REG_NO_GSTIN_NO_GROUP_MESSAGE : GOV_REG_NO_GSTIN_UNGROUPED_MESSAGE;
+  const noGstinPending = (noGstinLockOverride && !classificationPersisted) || govRegNoGstinBlock;
+  const noGstinAction = !noGstinPending
+    ? null
+    : !entityType
+      ? 'Choose Entity Type and click Save — GST Registration Type must be Unregistered (no GSTIN).'
+      : gstRegType !== 'UNREGISTERED'
+        ? 'Choose Unregistered and click Save — GST Registration Type must be Unregistered (no GSTIN).'
+        : 'Click Save — GST Registration Type must be Unregistered (no GSTIN).';
+  const approveBlocked = Boolean(effectiveRegistrationHold) ||
+    !classificationComplete || !classificationPersisted || govRegGstinUnregistered || govRegNoGstinBlock;
+  const approveBlockedReason = effectiveRegistrationHold ? effectiveRegistrationHold : govRegGstinUnregistered
+    ? (lockOverride ? `${OWN_GSTIN_OVERRIDE_HINT}.` : GOV_REG_GSTIN_NOT_UNREGISTERED_MESSAGE)
+    : noGstinPending
+      ? `${noGstinMessage} ${noGstinAction}`
+      : 'Set & save Entity Type and GST Registration Type before approving.';
   // The Save button's ✓-saved label is DERIVED (current selection === persisted), so reverting
   // a dirty edit back to the stored value clears "Saved" in lock-step with Approve re-enabling.
   const classificationSaved = classificationComplete && classificationPersisted;
@@ -1050,6 +1353,53 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
       {/* GIFSY-reject fast-track: this resubmission skipped manager approval. Shown near the status
           so the reviewer knows the managers did NOT re-check it. Absent for every normal KYC. */}
       {kyc.fastTrack && <FastTrackBanner fastTrack={kyc.fastTrack} />}
+
+      {/* Owner decision 2026-11-28: the parent's GST Registration Type is unset → children cannot be invoiced with GST.
+          Shown loudly (never a silent pass-through) until Gifsy sets Regular / Composition on the parent. */}
+      {kyc.parentRegistrationTypeMissing && (
+        <div
+          data-testid="parent-registration-type-missing"
+          role="alert"
+          className="bg-red-50 border border-red-300 rounded-xl p-4 flex items-start gap-2 text-sm"
+        >
+          <AlertTriangle className="w-4 h-4 text-red-500 flex-shrink-0 mt-0.5" aria-hidden="true" />
+          <div className="min-w-0">
+            <p className="font-semibold text-red-800" data-testid="parent-registration-type-message">
+              {kyc.parentRegistrationTypeMessage ?? (
+                <>
+                  Parent {kyc.parentPartnerCode ? <span className="font-mono">{kyc.parentPartnerCode}</span> : '(code unknown)'}&apos;s
+                  {' '}GST Registration Type isn&apos;t set — Gifsy must set Regular/Composition on the parent before children
+                  can be invoiced with GST.
+                </>
+              )}
+            </p>
+            <p className="text-red-700 text-xs mt-1">
+              {perms.ready && !(perms.role === 'GIFSY_ADMIN' && perms.has('kyc:gifsy_approve')) ? (
+                <span data-testid="parent-registration-type-ask-admin" className="font-medium">
+                  Ask a Gifsy admin to set it on the parent (Owner Groups).
+                </span>
+              ) : (<>
+              <Link
+                data-testid="parent-registration-type-link"
+                href={kyc.parentId
+                  ? `/admin/users/parents#parent-${encodeURIComponent(kyc.parentId)}`
+                  : kyc.parentKycSubmissionId
+                    ? `/admin/kyc/${encodeURIComponent(kyc.parentKycSubmissionId)}`
+                    : '/admin/users/parents'}
+                className="font-medium underline underline-offset-2 hover:text-red-900"
+              >
+                {kyc.parentId ? 'Set it on the parent (Owner Groups)' : kyc.parentKycSubmissionId ? "Open the parent's KYC to set it" : 'Open Owner Groups'}
+              </Link>
+              {unassumedGifsy && (
+                <span data-testid="parent-registration-type-assume-hint" className="ml-1.5 font-semibold">
+                  — Assume {kyc.clientName ?? "this outlet's client"} first to set it.
+                </span>
+              )}
+              </>)}
+            </p>
+          </div>
+        </div>
+      )}
 
       {actionResult && (
         <div className="bg-green-50 border border-green-200 rounded-xl p-4 flex items-center gap-2 text-sm text-green-700">
@@ -1219,6 +1569,18 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
                   <VerifiedOnParentBadge verified={kyc.parentVerified?.gstNumber} />
                 </span>
               </div>
+              {/* Government Registration Document (flag-ON tenants only — absent key → row not rendered). */}
+              {kyc.govRegistration && (
+                <div className="flex flex-col gap-0.5" data-testid="govreg-tax-row">
+                  <span className="text-gray-500">{GOV_REG_HEADING}</span>
+                  <span className="text-gray-800 font-medium">
+                    {govRegSubline(kyc.govRegistration) ?? '—'}
+                    {kyc.govRegistration.inherited && (
+                      <span className="ml-1.5 text-[10px] font-semibold text-emerald-700">Inherited from group</span>
+                    )}
+                  </span>
+                </div>
+              )}
             </div>
 
             {/* ── Gifsy Admin classification — compulsory before approval ── */}
@@ -1234,7 +1596,7 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
                     id="kyc-entity-type"
                     data-testid="entity-type-select"
                     value={entityType}
-                    disabled={Boolean(classificationLock) || savingClassification}
+                    disabled={(kyc.govRegClassification ? lockedEntity != null : Boolean(classificationLock)) || savingClassification}
                     onChange={(e) => setEntityType(e.target.value as EntityType)}
                     className="w-full text-xs border border-gray-200 rounded-lg px-2.5 py-2 bg-white text-gray-800 disabled:bg-gray-50 disabled:text-gray-500 focus:outline-none focus:ring-2 focus:ring-[var(--brand-primary)]/30 focus:border-[var(--brand-primary)]"
                   >
@@ -1252,14 +1614,18 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
                     id="kyc-gst-reg-type"
                     data-testid="gst-reg-type-select"
                     value={gstRegType}
-                    disabled={Boolean(classificationLock) || savingClassification}
+                    disabled={gstTypeLocked || savingClassification}
                     onChange={(e) => setGstRegType(e.target.value as GSTRegistrationType)}
                     className="w-full text-xs border border-gray-200 rounded-lg px-2.5 py-2 bg-white text-gray-800 disabled:bg-gray-50 disabled:text-gray-500 focus:outline-none focus:ring-2 focus:ring-[var(--brand-primary)]/30 focus:border-[var(--brand-primary)]"
                   >
                     <option value="" disabled>— Select —</option>
-                    {(Object.keys(GST_REG_LABELS) as GSTRegistrationType[]).map((k) => (
-                      <option key={k} value={k}>{GST_REG_LABELS[k]}</option>
-                    ))}
+                    {(Object.keys(GST_REG_LABELS) as GSTRegistrationType[])
+                      // Own-GSTIN override: only Regular / Composition are accepted by the server.
+                      // Group lock overridden: exactly the server's allowed set.
+                      .filter((k) => !allowedTypes || allowedTypes.includes(k))
+                      .map((k) => (
+                        <option key={k} value={k}>{GST_REG_LABELS[k]}</option>
+                      ))}
                   </select>
                   {gstRegType === 'REGULAR' && (
                     <p className="text-[10px] text-green-600 mt-1">
@@ -1271,9 +1637,35 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
                       Invoices for this retailer will not include GST.
                     </p>
                   )}
+                  {noGstinPending && (
+                    <p data-testid={classificationLock ? 'govreg-no-gstin-override-hint' : 'govreg-no-gstin-hint'} className="text-[10px] text-amber-700 mt-1 flex items-start gap-1">
+                      <AlertTriangle className="w-3 h-3 mt-0.5 flex-shrink-0" />
+                      <span>
+                        {noGstinMessage}
+                        <span data-testid="govreg-no-gstin-action" className="block font-semibold">{noGstinAction}</span>
+                      </span>
+                    </p>
+                  )}
+                  {lockOverride && overrideUnresolved && (
+                    <p data-testid="govreg-own-gstin-override-hint" className="text-[10px] text-amber-700 mt-1 flex items-start gap-1">
+                      <AlertTriangle className="w-3 h-3 mt-0.5 flex-shrink-0" />
+                      {OWN_GSTIN_OVERRIDE_HINT}
+                    </p>
+                  )}
+                  {govRegControl === 'GROUP' && (
+                    <p data-testid="govreg-group-gstin-note" className="text-[10px] text-gray-500 mt-1">
+                      Invoices use the group&apos;s GSTIN.
+                    </p>
+                  )}
+                  {govRegGstinUnregistered && !lockOverride && (
+                    <p data-testid="govreg-gstin-unregistered-hint" className="text-[10px] text-amber-700 mt-1 flex items-start gap-1">
+                      <AlertTriangle className="w-3 h-3 mt-0.5 flex-shrink-0" />
+                      {GOV_REG_GSTIN_NOT_UNREGISTERED_MESSAGE}
+                    </p>
+                  )}
                 </div>
 
-                {classificationLock ? (
+                {gstTypeLocked ? (
                   // Group-inherited: authoritative from the owner group — locked, no save action.
                   <p
                     data-testid="classification-lock-note"
@@ -1283,10 +1675,18 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
                   </p>
                 ) : (
                   <>
+                    {allowedTypes && lockedEntity != null && (
+                      <p
+                        data-testid="classification-entity-lock-note"
+                        className="text-[10px] text-gray-500 bg-gray-50 border border-gray-200 rounded-lg px-2.5 py-2"
+                      >
+                        🔒 Entity Type is inherited from the group (cannot be changed here).
+                      </p>
+                    )}
                     <button
                       data-testid="save-classification-btn"
                       onClick={handleSaveClassification}
-                      disabled={!classificationComplete || classificationSaved || savingClassification}
+                      disabled={!classificationComplete || classificationSaved || savingClassification || govRegNoGstinBlock}
                       className="w-full text-xs py-1.5 rounded-lg border border-[var(--brand-primary)] text-[var(--brand-primary)] hover:bg-green-50 disabled:opacity-50 disabled:hover:bg-transparent transition-colors font-medium flex items-center justify-center gap-1.5"
                     >
                       {savingClassification && <RefreshCw className="w-3 h-3 animate-spin" />}
@@ -1304,13 +1704,13 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
                     )}
                     {/* Visible, reachable copy of the approve gate (a disabled button isn't
                         announced to screen readers) — sits right by the Classification controls. */}
-                    {approveBlocked && (
+                    {approveBlocked && (effectiveRegistrationHold || (!govRegGstinUnregistered && !noGstinPending)) && (
                       <p
                         data-testid="classification-approve-hint"
                         className="text-[10px] text-amber-700 flex items-start gap-1"
                       >
                         <AlertTriangle className="w-3 h-3 mt-0.5 flex-shrink-0" />
-                        Set &amp; save Entity Type and GST Registration Type before approving.
+                        {effectiveRegistrationHold ?? 'Set & save Entity Type and GST Registration Type before approving.'}
                       </p>
                     )}
                   </>
@@ -1473,15 +1873,15 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
               onReject={handleReject}
               onRequestReupload={handleReupload}
               flaggedDocTypes={hasReKycFlags(kyc.reKycFlags) ? flaggedDocTypes(kyc.reKycFlags) : undefined}
-              flaggedLabels={hasReKycFlags(kyc.reKycFlags) ? flaggedLabels(kyc.reKycFlags) : undefined}
+              flaggedLabels={hasReKycFlags(kyc.reKycFlags) ? flaggedLabels(kyc.reKycFlags, { govReg: !!kyc.govRegistration }) : undefined}
               reKycRemarks={reKycRemarks(kyc.reKycFlags) || undefined}
               approveDisabled={approveBlocked}
-              approveDisabledReason="Set & save Entity Type and GST Registration Type before approving."
+              approveDisabledReason={approveBlockedReason}
             />
           </div>
 
           {/* Per-field KYC verification — wired to POST /api/kyc/:id/verify */}
-          <KycFieldVerificationPanel submissionId={kyc.id} initialItems={kyc.verificationItems} kycVariant={kyc.kycVariant} />
+          <KycFieldVerificationPanel submissionId={kyc.id} initialItems={kyc.verificationItems} kycVariant={kyc.kycVariant} govRegistration={kyc.govRegistration} onRegistrationMessage={setRegistrationHold} initialRegistrationMessage={kyc.registrationHoldMessage} />
 
           {/* Status History Timeline */}
           <div className="bg-white rounded-xl border border-gray-200 p-4">

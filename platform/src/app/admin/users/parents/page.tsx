@@ -21,6 +21,10 @@
  *   POST /api/admin/parents/:id/approve   (GIFSY)   → { parent, approved }
  *   POST /api/admin/parents/:id/deactivate          → { id, deactivated }   (400 if it has children)
  *   POST /api/admin/outlets/:outletCode/ungroup     → { outletCode, ungrouped } (400 if a detail is shared)
+ *   POST /api/kyc/parents/:id/gst-registration-type (GIFSY_ADMIN + kyc:gifsy_approve, `kycGovRegistrationDoc` tenants)
+ *        { gstRegistrationType: 'REGULAR' | 'COMPOSITE' } → { parentId, gstRegistrationType, previous }
+ *        — Government Registration Document (owner decision 2026-11-28): children of a GST-registered group are
+ *        invoiced on the group GSTIN, which needs the parent's type. Refusals are shown verbatim.
  *
  * Auth = the httpOnly token cookie (same-origin fetch); authHeader() is a no-op kept
  * for call-site parity with the other admin pages. Backend 400 messages are surfaced
@@ -34,6 +38,12 @@ import {
 } from 'lucide-react';
 import { authHeader } from '@/lib/api-client';
 import { useAdminSession } from '@/lib/admin-session';
+import { usePermissions } from '@/lib/use-permissions';
+import { useTenantFeatures, ADMIN_FEATURES_URL } from '@/lib/tenant-features';
+import { isGovRegistrationEnabled } from '@/lib/gov-registration';
+import { isValidGstin } from '@/lib/gstin';
+import { readUnassumedGifsy } from '@/lib/kyc-doc-label';
+import { getAssumedBrand, getStoredUser } from '@/lib/auth-client';
 
 /* ─── Backend shapes ─────────────────────────────────────────────────────────── */
 
@@ -51,6 +61,149 @@ interface ParentRow {
   onboardedAt?:        string | null;
   childOutletCount:    number;
   pendingApproval:     boolean;
+  // The parent's GST Registration Type (flag-ON tenants). Absent key = not sent by the list endpoint.
+  gstRegistrationType?: 'REGULAR' | 'COMPOSITE' | 'UNREGISTERED' | null;
+  // Lane B group-level signals (flag ON). When present they are the source of truth for the badge + control:
+  //  groupGstRegistrationType — the GROUP's effective type (null = not set anywhere);
+  //  groupTypeSource          — who set it: a member outlet (first approved holding the group GSTIN) or the parent;
+  //  parentTypeEditable       — whether the parent's own type may be set here.
+  groupGstRegistrationType?: 'REGULAR' | 'COMPOSITE' | 'UNREGISTERED' | null;
+  groupTypeSource?: 'MEMBER' | 'PARENT' | null;
+  parentTypeEditable?: boolean;
+  // Why the parent's type can't be set here (shown whenever the control is hidden).
+  parentTypeNotEditableReason?: string | null;
+}
+
+type ParentGstType = 'REGULAR' | 'COMPOSITE';
+const PARENT_GST_TYPE_LABELS: Record<ParentGstType, string> = { REGULAR: 'Regular', COMPOSITE: 'Composition Scheme' };
+
+/**
+ * The parent has a VALID GSTIN — the same check the API applies (validGstinOrNull: trim + upper-case + GSTIN_REGEX).
+ * An invalid GSTIN can never get a type, so it never shows "Type not set" or the control.
+ */
+function parentHasGstin(p: ParentRow): boolean {
+  return typeof p.gstNumber === 'string' && isValidGstin(p.gstNumber.trim().toUpperCase());
+}
+
+const GROUP_TYPE_LABELS: Record<'REGULAR' | 'COMPOSITE' | 'UNREGISTERED', string> = {
+  REGULAR: 'Regular', COMPOSITE: 'Composition Scheme', UNREGISTERED: 'Unregistered',
+};
+
+/** The server sent the group-level signals for this parent. */
+function hasGroupSignals(p: ParentRow): boolean {
+  return 'groupGstRegistrationType' in p;
+}
+
+/**
+ * A GSTIN but no group type → children cannot be invoiced with GST. Group signals present → the GROUP's type decides
+ * (a member outlet may already have set it); else the fallback reads the parent's own type (only when that key is sent).
+ */
+function parentTypeMissing(p: ParentRow): boolean {
+  if (!parentHasGstin(p)) return false;
+  if (hasGroupSignals(p)) return p.groupGstRegistrationType == null;
+  return 'gstRegistrationType' in p && p.gstRegistrationType !== 'REGULAR' && p.gstRegistrationType !== 'COMPOSITE';
+}
+
+/** The group type was set by a member outlet → read-only here (the parent follows it). */
+function groupTypeSetByMember(p: ParentRow): boolean {
+  return hasGroupSignals(p) && p.groupTypeSource === 'MEMBER' && p.groupGstRegistrationType != null;
+}
+
+/** The parent's own type may be edited here (group signals: `parentTypeEditable` and not member-set; else today). */
+function parentTypeEditableHere(p: ParentRow): boolean {
+  if (!hasGroupSignals(p)) return true;
+  return p.parentTypeEditable !== false && !groupTypeSetByMember(p);
+}
+
+/**
+ * Per-parent GST Registration Type control (Government Registration Document, flag-ON tenants, owner only): the current
+ * value + Regular / Composition + Save; the server's refusal (flag OFF, no valid GSTIN, a member already set a
+ * different type) is shown inline, verbatim.
+ */
+/** "Applies from <date>." for an ISO date / timestamp; any other non-blank text verbatim; else null. */
+function appliesFromText(v: unknown): string | null {
+  if (typeof v !== 'string' || !v.trim()) return null;
+  const d = new Date(v);
+  const when = Number.isNaN(d.getTime()) || !/^\d{4}-\d{2}-\d{2}/.test(v)
+    ? v.trim()
+    : d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' });
+  return `Applies from ${when}.`;
+}
+
+function ParentGstTypeControl({ parent, onSaved }: { parent: ParentRow; onSaved: (t: ParentGstType) => void }) {
+  const raw = hasGroupSignals(parent) ? parent.groupGstRegistrationType : parent.gstRegistrationType;
+  const current = raw === 'REGULAR' || raw === 'COMPOSITE' ? raw : null;
+  const [value, setValue] = useState<ParentGstType | ''>(current ?? '');
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState('');
+  // The server's confirmation after a save (+ when it applies from), shown until the next save attempt.
+  const [savedMsg, setSavedMsg] = useState<string | null>(null);
+  useEffect(() => { setValue(current ?? ''); }, [current]);
+
+  const save = async () => {
+    if (!value || saving) return;
+    setSaving(true); setErr(''); setSavedMsg(null);
+    try {
+      const res = await apiJson<{
+        parentId: string; gstRegistrationType: ParentGstType; previous?: string | null;
+        message?: string | null; appliesFrom?: string | null;
+      }>(
+        `/api/kyc/parents/${encodeURIComponent(parent.id)}/gst-registration-type`,
+        { method: 'POST', body: JSON.stringify({ gstRegistrationType: value }) },
+      );
+      const msg = typeof res?.message === 'string' && res.message.trim() ? res.message.trim() : null;
+      const applies = appliesFromText(res?.appliesFrom);
+      setSavedMsg([msg, applies].filter(Boolean).join(' ') || null);
+      onSaved(res?.gstRegistrationType ?? value);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : 'Could not save the GST Registration Type.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-xs" data-testid={`parent-gst-type-${parent.id}`}>
+      <label htmlFor={`parent-gst-type-select-${parent.id}`} className="font-medium text-gray-600">
+        GST Registration Type
+      </label>
+      <span className="text-gray-500" data-testid="parent-gst-type-current">
+        (current: {current ? PARENT_GST_TYPE_LABELS[current] : 'not set'})
+      </span>
+      <select
+        id={`parent-gst-type-select-${parent.id}`}
+        data-testid="parent-gst-type-select"
+        value={value}
+        disabled={saving}
+        onChange={(e) => setValue(e.target.value as ParentGstType)}
+        className="border border-gray-200 rounded-lg px-2 py-1 bg-white text-gray-800 disabled:bg-gray-50"
+      >
+        <option value="" disabled>— Select —</option>
+        {(Object.keys(PARENT_GST_TYPE_LABELS) as ParentGstType[]).map((k) => (
+          <option key={k} value={k}>{PARENT_GST_TYPE_LABELS[k]}</option>
+        ))}
+      </select>
+      <button
+        data-testid="parent-gst-type-save"
+        onClick={save}
+        disabled={!value || value === current || saving}
+        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--brand-primary)] text-[var(--brand-primary)] font-medium disabled:opacity-50"
+      >
+        {saving && <Loader2 className="w-3 h-3 animate-spin" />}
+        {saving ? 'Saving…' : 'Save'}
+      </button>
+      {savedMsg && (
+        <span data-testid="parent-gst-type-saved-message" role="status" className="basis-full flex items-start gap-1 text-emerald-700">
+          <CheckCircle2 className="w-3.5 h-3.5 mt-px shrink-0" />{savedMsg}
+        </span>
+      )}
+      {err && (
+        <span data-testid="parent-gst-type-error" role="alert" className="basis-full flex items-start gap-1 text-red-600">
+          <XCircle className="w-3.5 h-3.5 mt-px shrink-0" />{err}
+        </span>
+      )}
+    </div>
+  );
 }
 
 interface ChildOutlet {
@@ -610,6 +763,15 @@ export default function AdminParentsPage() {
   // GIFSY is detected exactly as the admin layout gates its `gifsyOnly` items:
   // `canManageSchemes` is derived true only for GIFSY_ADMIN (admin-session.ts).
   const isGifsy = session.canManageSchemes;
+  // Government Registration Document (flag-ON tenants only): the per-parent GST Registration Type control. Every
+  // flag-OFF tenant (incl. Deoleo) renders this page exactly as before.
+  const { features, loading: featuresLoading } = useTenantFeatures(ADMIN_FEATURES_URL);
+  const govRegOn = !featuresLoading && isGovRegistrationEnabled(features);
+  const { has: hasPermission } = usePermissions();
+  const canSetParentGstType = govRegOn && isGifsy && hasPermission('kyc:gifsy_approve');
+  // Un-assumed GIFSY: this page lists the PLATFORM tenant's groups — say so instead of a silent empty state.
+  const [unassumedGifsy, setUnassumedGifsy] = useState(false);
+  useEffect(() => { setUnassumedGifsy(readUnassumedGifsy(getStoredUser, getAssumedBrand)); }, []);
 
   const [parents, setParents] = useState<ParentRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -650,6 +812,30 @@ export default function AdminParentsPage() {
   }, []);
 
   useEffect(() => { load(); }, [load]);
+
+  // Deep link from a child's KYC review (#parent-<id>): scroll the parent row into view once the list renders.
+  const [anchorId, setAnchorId] = useState<string | null>(null);
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const m = /^#parent-(.+)$/.exec(window.location.hash);
+    if (m) setAnchorId(decodeURIComponent(m[1]));
+  }, []);
+  useEffect(() => {
+    if (!govRegOn || !anchorId || loading) return;
+    const el = document.getElementById(`parent-${anchorId}`);
+    if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'center' });
+  }, [govRegOn, anchorId, loading, parents]);
+
+  const onParentGstTypeSaved = (p: ParentRow, t: ParentGstType) => {
+    setParents((cur) => cur.map((x) => (x.id === p.id
+      ? {
+          ...x,
+          gstRegistrationType: t,
+          ...(hasGroupSignals(x) ? { groupGstRegistrationType: t, groupTypeSource: 'PARENT' as const } : {}),
+        }
+      : x)));
+    showToast(`GST Registration Type set to ${PARENT_GST_TYPE_LABELS[t]} for ${p.businessName || p.partnerCode}.`);
+  };
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -751,7 +937,17 @@ export default function AdminParentsPage() {
         ) : filtered.length === 0 ? (
           <div className="flex flex-col items-center gap-2 py-14 text-center px-6">
             <Users2 className="w-7 h-7 text-gray-300" />
-            {parents.length === 0 ? (
+            {parents.length === 0 && unassumedGifsy ? (
+              <>
+                <p data-testid="parents-select-client" className="text-sm font-medium text-gray-600">
+                  Select a client to manage its groups
+                </p>
+                <p className="text-sm text-gray-400 max-w-md">
+                  You are at the platform level. Assume a client from the operator switcher to see and manage its
+                  owner groups.
+                </p>
+              </>
+            ) : parents.length === 0 ? (
               <>
                 <p className="text-sm font-medium text-gray-600">No owner groups yet</p>
                 <p className="text-sm text-gray-400 max-w-md">
@@ -783,7 +979,12 @@ export default function AdminParentsPage() {
                   const expanded = expandedId === p.id;
                   return (
                     <Fragment key={p.id}>
-                      <tr className="hover:bg-gray-50 transition-colors">
+                      <tr
+                        {...(govRegOn ? { id: `parent-${p.id}` } : {})}
+                        className={`hover:bg-gray-50 transition-colors${
+                          govRegOn && anchorId === p.id ? ' bg-amber-50/60' : ''
+                        }`}
+                      >
                         <td className="px-4 py-3">
                           <button
                             onClick={() => toggleExpand(p.id)}
@@ -844,6 +1045,38 @@ export default function AdminParentsPage() {
                           </div>
                         </td>
                       </tr>
+                      {govRegOn && parentHasGstin(p) &&
+                        (parentTypeMissing(p) || groupTypeSetByMember(p) || canSetParentGstType) && (
+                        <tr data-testid={`parent-gst-row-${p.id}`}>
+                          <td colSpan={8} className={`px-4 pb-3 pt-0 ${parentTypeMissing(p) ? 'bg-amber-50/60' : 'bg-white'}`}>
+                            <div className="flex flex-col gap-1.5 pl-9">
+                              {parentTypeMissing(p) && (
+                                <span
+                                  data-testid="parent-gst-type-missing"
+                                  className="inline-flex items-center gap-1 self-start text-[11px] font-semibold text-amber-800 bg-amber-100 border border-amber-200 rounded-full px-2 py-0.5"
+                                >
+                                  <AlertTriangle className="w-3 h-3" />
+                                  Type not set — children can&apos;t be invoiced with GST
+                                  {!canSetParentGstType && ' — a Gifsy admin must set it'}
+                                </span>
+                              )}
+                              {groupTypeSetByMember(p) && (
+                                <span data-testid="parent-gst-type-member" className="text-xs text-gray-600">
+                                  Group type: {GROUP_TYPE_LABELS[p.groupGstRegistrationType as keyof typeof GROUP_TYPE_LABELS] ?? p.groupGstRegistrationType} (set by member outlet)
+                                </span>
+                              )}
+                              {canSetParentGstType && parentTypeEditableHere(p) && (
+                                <ParentGstTypeControl parent={p} onSaved={(t) => onParentGstTypeSaved(p, t)} />
+                              )}
+                              {canSetParentGstType && !parentTypeEditableHere(p) && p.parentTypeNotEditableReason && (
+                                <span data-testid="parent-gst-type-not-editable" className="text-xs text-gray-500">
+                                  {p.parentTypeNotEditableReason}
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      )}
                       {approveError && approveError.id === p.id && (
                         <tr>
                           <td colSpan={8} className="px-4 pb-3 pt-0 bg-white">

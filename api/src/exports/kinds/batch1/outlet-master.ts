@@ -1,5 +1,6 @@
 /**
- * Outlet Master (57 columns, +2 geo columns for an `outletMasterGeo` tenant) as a background export — kind
+ * Outlet Master (57 columns, +2 geo columns for an `outletMasterGeo` tenant, +2 Government Registration Document
+ * columns with "GST Certificate" renamed for a `kycGovRegistrationDoc` tenant) as a background export — kind
  * `outlet-master`, served by `GET /v1/admin/reports/outlet-master` (moved from ReportsService.outletMaster, which
  * crashed prod with a heap OOM on 2026-11-13). Output is cell-for-cell what the old builder produced (parity spec:
  * outlet-master.spec.ts).
@@ -18,7 +19,14 @@
 import { BadRequestException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
-import { OutletKycIntent, Prisma } from '@prisma/client';
+import { KycDocumentType, OutletKycIntent, Prisma } from '@prisma/client';
+import {
+  GOV_REG_DOC_TYPES,
+  GOV_REG_EXPORT_HEADERS,
+  govRegistrationFromDocs,
+  isGovRegistrationEnabled,
+  isGovRegType,
+} from '../../../common/gov-registration';
 import { istDateKey } from '../../../common/ist-date';
 import { isKycInFlight, isReKycPending } from '../../../common/kyc-rekyc.helper';
 import { rungIdHeader, rungNameHeader, rungPhoneHeader } from '../../../common/hierarchy-labels';
@@ -75,12 +83,20 @@ function baseOutletMasterHeaders(clientId: string): string[] {
  * Headers for a tenant: base, plus — when `outletMasterGeo` is on (Bajaj) — the outlet-coordinate columns
  * 'Latitude'/'Longitude' right after 'Metro' (the upload template's names, so the file round-trips).
  */
-export function outletMasterHeaders(geoEnabled: boolean, clientId: string): string[] {
+export function outletMasterHeaders(geoEnabled: boolean, clientId: string, govReg = false): string[] {
   const base = baseOutletMasterHeaders(clientId);
-  if (!geoEnabled) return base;
+  if (!geoEnabled && !govReg) return base;
   const h = [...base];
-  const at = h.indexOf('Metro');
-  h.splice(at >= 0 ? at + 1 : h.length, 0, 'Latitude', 'Longitude');
+  if (geoEnabled) {
+    const at = h.indexOf('Metro');
+    h.splice(at >= 0 ? at + 1 : h.length, 0, 'Latitude', 'Longitude');
+  }
+  if (govReg) {
+    // Government Registration Document (KYC-GOV-REGISTRATION-DESIGN.md §10, decisions 15 + 20) — a
+    // `kycGovRegistrationDoc` tenant only: "GST Certificate" is renamed in place and the two new columns follow it.
+    const at = h.indexOf('GST Certificate');
+    h.splice(at, 1, GOV_REG_EXPORT_HEADERS.doc, GOV_REG_EXPORT_HEADERS.type, GOV_REG_EXPORT_HEADERS.number);
+  }
   return h;
 }
 
@@ -229,7 +245,26 @@ const SUBMISSION_SELECT = {
   },
 } satisfies Prisma.KycSubmissionSelect;
 
-type SubmissionRow = Prisma.KycSubmissionGetPayload<{ select: typeof SUBMISSION_SELECT }>;
+/**
+ * Flag-ON (`kycGovRegistrationDoc`) variant: the documents also include every Government Registration Document type
+ * (GST + the five GOVREG_*) with `metadata` (the registration number / Others name) and `createdAt`. The flag-OFF
+ * select above is left exactly as it was (Deoleo's query shape is pinned by the parity spec).
+ */
+const GOVREG_DOC_TYPES_SELECTED: KycDocumentType[] = [
+  ...new Set<KycDocumentType>([...DOC_COLUMNS.map((d) => d.type), ...GOV_REG_DOC_TYPES]),
+];
+const SUBMISSION_SELECT_GOVREG = {
+  ...SUBMISSION_SELECT,
+  documents: {
+    where: { documentType: { in: GOVREG_DOC_TYPES_SELECTED } },
+    select: { id: true, documentType: true, metadata: true, createdAt: true },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+  },
+} satisfies Prisma.KycSubmissionSelect;
+
+type SubmissionRow = Omit<Prisma.KycSubmissionGetPayload<{ select: typeof SUBMISSION_SELECT }>, 'documents'> & {
+  documents: { id: string; documentType: KycDocumentType; metadata?: Prisma.JsonValue; createdAt?: Date }[];
+};
 
 interface ChainNode {
   employeeCode: string;
@@ -333,7 +368,9 @@ async function runOutletMaster(
   // Bajaj-only outlet-coordinate columns (clients.features.outletMasterGeo); every other tenant gets the base set.
   const client = await prisma.client.findUnique({ where: { id: clientId }, select: { features: true } });
   const geoEnabled = ((client?.features ?? {}) as Record<string, unknown>).outletMasterGeo === true;
-  const headers = outletMasterHeaders(geoEnabled, clientId);
+  // Government Registration Document columns — that tenant's kycGovRegistrationDoc flag (like geoEnabled).
+  const govReg = isGovRegistrationEnabled(client?.features);
+  const headers = outletMasterHeaders(geoEnabled, clientId, govReg);
 
   // Per-tenant outlet-type display labels: "Outlet Type" = displayName ?? name.
   const typeConfigs = await prisma.outletTypeClientConfig.findMany({
@@ -350,11 +387,10 @@ async function runOutletMaster(
   const config = ctx.moduleRef.get(ConfigService, { strict: false });
   const secret = config.get<string>('JWT_SECRET');
   const jwt = new JwtService({});
-  const docLink = (sub: SubmissionRow | undefined, type: string): string => {
-    const doc = sub?.documents.find((d) => d.documentType === type);
-    if (!doc) return '';
-    return `${base}/v1/kyc/documents/view?token=${mintDocViewToken(jwt, secret, doc.id, clientId)}`;
-  };
+  const linkFor = (doc: { id: string } | undefined): string =>
+    doc ? `${base}/v1/kyc/documents/view?token=${mintDocViewToken(jwt, secret, doc.id, clientId)}` : '';
+  const docLink = (sub: SubmissionRow | undefined, type: string): string =>
+    linkFor(sub?.documents.find((d) => d.documentType === type));
 
   const sheet = await out.addSheet('Outlet Master', headers);
   const chain = new SalesChainCache(ctx);
@@ -393,9 +429,11 @@ async function runOutletMaster(
     // Latest KYC submission per partner of this page.
     const partnerIds = [...new Set(outlets.map((o) => o.partnerId).filter((p): p is string => !!p))];
     const subIds = await latestSubmissionIds(ctx, partnerIds);
-    const subs = subIds.length
-      ? await prisma.kycSubmission.findMany({ where: { id: { in: subIds } }, select: SUBMISSION_SELECT })
-      : [];
+    const subs: SubmissionRow[] = !subIds.length
+      ? []
+      : govReg
+        ? await prisma.kycSubmission.findMany({ where: { id: { in: subIds } }, select: SUBMISSION_SELECT_GOVREG })
+        : await prisma.kycSubmission.findMany({ where: { id: { in: subIds } }, select: SUBMISSION_SELECT });
     const subByPartner = new Map<string, SubmissionRow>();
     for (const s of subs) if (s.partnerId) subByPartner.set(s.partnerId, s);
 
@@ -477,6 +515,15 @@ async function runOutletMaster(
       row['GST'] = o.partner?.gstNumber ?? '';
       row['PAN'] = o.partner?.panNumber ?? '';
       for (const d of DOC_COLUMNS) row[d.header] = docLink(sub, d.type);
+      if (govReg) {
+        // Newest Government Registration Document (any of the six types) on the latest submission: its link, its type
+        // label and its number (GST → the partner's GSTIN; else the metadata number). Legacy (no doc + no GSTIN) → blank.
+        const regDoc = sub?.documents.find((d) => isGovRegType(d.documentType));
+        const summary = govRegistrationFromDocs(regDoc ? [regDoc] : [], o.partner?.gstNumber ?? null);
+        row[GOV_REG_EXPORT_HEADERS.doc] = linkFor(regDoc);
+        row[GOV_REG_EXPORT_HEADERS.type] = summary.label ?? '';
+        row[GOV_REG_EXPORT_HEADERS.number] = summary.number ?? '';
+      }
       row['Deactivated At'] = dateOnly(o.deactivatedAt);
 
       await sheet.addRow(headers.map((h) => row[h] ?? ''));

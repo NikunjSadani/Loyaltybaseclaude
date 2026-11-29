@@ -8,7 +8,13 @@ const clientAdmin = { sub: 'c1', role: 'CLIENT_ADMIN', clientId: 'bajaj' } as ne
 function deps(features: Record<string, unknown>) {
   const tenant = { resolveClient: jest.fn(async (id: string) => ({ features: features[id] ?? {} })) };
   const prisma = {
-    client: { findMany: jest.fn(async () => Object.values(features).map((f) => ({ features: f }))) },
+    client: {
+      findMany: jest.fn(async () => Object.values(features).map((f) => ({ features: f }))),
+      // round 3 #2: the record / pinned tenant's flag is a FRESH client.features read (not TenantService.resolveClient)
+      findUnique: jest.fn(async (a: { where: { id: string } }) =>
+        a.where.id in features ? { features: features[a.where.id] } : null,
+      ),
+    },
   };
   return { tenant, prisma };
 }
@@ -21,6 +27,12 @@ describe('govRegistrationInScope', () => {
     expect(await govRegistrationInScope(prisma as never, tenant as never, gifsy, 'bajaj')).toBe(true);
     expect(await govRegistrationInScope(prisma as never, tenant as never, gifsy, 'deoleo')).toBe(false);
     expect(prisma.client.findMany).not.toHaveBeenCalled();
+    expect(tenant.resolveClient).not.toHaveBeenCalled();
+  });
+
+  it('round 3 #2: an unknown / inactive client is its stored value (absent → OFF), never an error', async () => {
+    const { tenant, prisma } = deps(features);
+    expect(await govRegistrationInScope(prisma as never, tenant as never, gifsy, 'gone')).toBe(false);
   });
 
   it('tenant-pinned caller → own tenant; un-assumed GIFSY → any tenant', async () => {
@@ -34,7 +46,9 @@ describe('govRegistrationInScope', () => {
 
   it('read error → false (fail closed, never invents columns)', async () => {
     const tenant = { resolveClient: jest.fn().mockRejectedValue(new Error('boom')) };
-    const prisma = { client: { findMany: jest.fn().mockRejectedValue(new Error('boom')) } };
+    const prisma = {
+      client: { findMany: jest.fn().mockRejectedValue(new Error('boom')), findUnique: jest.fn().mockRejectedValue(new Error('boom')) },
+    };
     expect(await govRegistrationInScope(prisma as never, tenant as never, clientAdmin)).toBe(false);
     expect(await govRegistrationInScope(prisma as never, tenant as never, gifsy)).toBe(false);
   });

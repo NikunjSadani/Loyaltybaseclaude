@@ -42,6 +42,7 @@ import { formatINR } from '@/lib/money';
 import { formatPeriodLabel } from '@/lib/invoice';
 import { useAdminSession } from '@/lib/admin-session';
 import { GstReleaseWarnings, type GenerateWarning } from '@/components/invoices/gst-release-warnings';
+import { InvoiceGstFlags, type InvoiceGstFlag } from '@/components/admin/invoice-gst-flags';
 
 /** Trigger a browser download of an xlsx blob from a backend endpoint. */
 async function downloadXlsx(url: string, fallbackName: string): Promise<string | null> {
@@ -119,6 +120,8 @@ interface GenerateResult {
   skipped: SkippedOutlet[];
   /** B-M3: released GST that no longer matches a regenerated invoice (shown loudly). */
   warnings?: GenerateWarning[];
+  /** §14-3: invoiced WITHOUT GST because the group GSTIN couldn't be used (only present when any). */
+  gstFlags?: InvoiceGstFlag[];
 }
 
 // ── Display row ───────────────────────────────────────────────────────────────
@@ -429,6 +432,7 @@ export default function AdminInvoiceListPage() {
                 {generateResult.generated} invoice{generateResult.generated !== 1 ? 's' : ''} generated
               </p>
               <GstReleaseWarnings warnings={generateResult.warnings} />
+              <InvoiceGstFlags flags={generateResult.gstFlags} />
               {generateResult.skipped.length > 0 && (
                 <div>
                   <p className="text-[11px] font-semibold text-amber-700 mb-1">
