@@ -24,7 +24,8 @@
  *   POST /api/kyc/parents/:id/gst-registration-type (GIFSY_ADMIN + kyc:gifsy_approve, `kycGovRegistrationDoc` tenants)
  *        { gstRegistrationType: 'REGULAR' | 'COMPOSITE' } → { parentId, gstRegistrationType, previous, message,
  *        appliesFrom?, updatedChildren[] } — `updatedChildren` = the no-own-GSTIN children moved to the parent's type
- *        in the same save (owner decision 2026-11-29); listed in an alert box after Save.
+ *        in the same save (owner decision 2026-11-29); `unregisteredChildren` = the no-GSTIN Unregistered children
+ *        NOT changed (invoiced without GST). Both listed, as separate groups, in an alert box after Save.
  *        — Government Registration Document (owner decision 2026-11-28): children of a GST-registered group are
  *        invoiced on the group GSTIN, which needs the parent's type. Refusals are shown verbatim.
  *
@@ -143,6 +144,17 @@ interface ChildTypeChange {
   kycStatus?: string | null;
 }
 
+/** A no-GSTIN Unregistered child — not changed by the save; invoiced without GST (no silent pass-through). */
+interface UnregisteredChild {
+  partnerId: string;
+  outletCode: string;
+  outletName?: string | null;
+  gstRegistrationType: 'UNREGISTERED';
+  kycApproved?: boolean;
+  kycStatus?: string | null;
+}
+const UNREGISTERED_GROUP_HEADING = 'Not changed, invoiced without GST (no GSTIN of their own, Unregistered)';
+
 function ParentGstTypeControl({ parent, onSaved }: { parent: ParentRow; onSaved: (t: ParentGstType) => void }) {
   const raw = hasGroupSignals(parent) ? parent.groupGstRegistrationType : parent.gstRegistrationType;
   const current = raw === 'REGULAR' || raw === 'COMPOSITE' ? raw : null;
@@ -153,15 +165,18 @@ function ParentGstTypeControl({ parent, onSaved }: { parent: ParentRow; onSaved:
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   // The children the server moved to the parent's type in that save — listed loudly (no silent pass-through).
   const [changedKids, setChangedKids] = useState<ChildTypeChange[]>([]);
+  // No-GSTIN Unregistered children — NOT changed by the save, invoiced without GST; listed as their own group.
+  const [unregKids, setUnregKids] = useState<UnregisteredChild[]>([]);
   useEffect(() => { setValue(current ?? ''); }, [current]);
 
   const save = async () => {
     if (!value || saving) return;
-    setSaving(true); setErr(''); setSavedMsg(null); setChangedKids([]);
+    setSaving(true); setErr(''); setSavedMsg(null); setChangedKids([]); setUnregKids([]);
     try {
       const res = await apiJson<{
         parentId: string; gstRegistrationType: ParentGstType; previous?: string | null;
         message?: string | null; appliesFrom?: string | null; updatedChildren?: ChildTypeChange[] | null;
+        unregisteredChildren?: UnregisteredChild[] | null;
       }>(
         `/api/kyc/parents/${encodeURIComponent(parent.id)}/gst-registration-type`,
         { method: 'POST', body: JSON.stringify({ gstRegistrationType: value }) },
@@ -170,6 +185,7 @@ function ParentGstTypeControl({ parent, onSaved }: { parent: ParentRow; onSaved:
       const applies = appliesFromText(res?.appliesFrom);
       setSavedMsg([msg, applies].filter(Boolean).join(' ') || null);
       setChangedKids(Array.isArray(res?.updatedChildren) ? res.updatedChildren : []);
+      setUnregKids(Array.isArray(res?.unregisteredChildren) ? res.unregisteredChildren : []);
       onSaved(res?.gstRegistrationType ?? value);
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Could not save the GST Registration Type.');
@@ -213,27 +229,48 @@ function ParentGstTypeControl({ parent, onSaved }: { parent: ParentRow; onSaved:
           <CheckCircle2 className="w-3.5 h-3.5 mt-px shrink-0" />{savedMsg}
         </span>
       )}
-      {changedKids.length > 0 && (
+      {(changedKids.length > 0 || unregKids.length > 0) && (
         <div
           data-testid="parent-gst-type-children"
           role="alert"
           className="basis-full rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-amber-900"
         >
-          <p className="flex items-start gap-1 font-medium">
-            <AlertTriangle className="w-3.5 h-3.5 mt-px shrink-0" />
-            {changedKids.length} child outlet{changedKids.length === 1 ? '' : 's'} without {changedKids.length === 1 ? 'its' : 'their'} own GSTIN{' '}
-            {changedKids.length === 1 ? 'was' : 'were'} changed to follow the parent:
-          </p>
-          <ul className="mt-1 ml-5 list-disc space-y-0.5">
-            {changedKids.map((c) => (
-              <li key={c.partnerId} data-testid="parent-gst-type-child">
-                <span className="font-mono">{c.outletCode}</span>
-                {c.outletName ? ` · ${c.outletName}` : ''}: {GROUP_TYPE_LABELS[c.previous] ?? c.previous} →{' '}
-                {GROUP_TYPE_LABELS[c.gstRegistrationType] ?? c.gstRegistrationType}
-                {c.kycApproved === false && <span className="ml-1 text-amber-700">(KYC not approved yet)</span>}
-              </li>
-            ))}
-          </ul>
+          {changedKids.length > 0 && (
+            <>
+              <p className="flex items-start gap-1 font-medium">
+                <AlertTriangle className="w-3.5 h-3.5 mt-px shrink-0" />
+                {changedKids.length} child outlet{changedKids.length === 1 ? '' : 's'} without {changedKids.length === 1 ? 'its' : 'their'} own GSTIN{' '}
+                {changedKids.length === 1 ? 'was' : 'were'} changed to follow the parent:
+              </p>
+              <ul className="mt-1 ml-5 list-disc space-y-0.5">
+                {changedKids.map((c) => (
+                  <li key={c.partnerId} data-testid="parent-gst-type-child">
+                    <span className="font-mono">{c.outletCode}</span>
+                    {c.outletName ? ` · ${c.outletName}` : ''}: {GROUP_TYPE_LABELS[c.previous] ?? c.previous} →{' '}
+                    {GROUP_TYPE_LABELS[c.gstRegistrationType] ?? c.gstRegistrationType}
+                    {c.kycApproved === false && <span className="ml-1 text-amber-700">(KYC not approved yet)</span>}
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+          {unregKids.length > 0 && (
+            <div data-testid="parent-gst-type-unregistered" className={changedKids.length > 0 ? 'mt-2' : ''}>
+              <p className="flex items-start gap-1 font-medium">
+                <AlertTriangle className="w-3.5 h-3.5 mt-px shrink-0" />
+                {UNREGISTERED_GROUP_HEADING} — {unregKids.length} child outlet{unregKids.length === 1 ? '' : 's'}:
+              </p>
+              <ul className="mt-1 ml-5 list-disc space-y-0.5">
+                {unregKids.map((c) => (
+                  <li key={c.partnerId} data-testid="parent-gst-type-unregistered-child">
+                    <span className="font-mono">{c.outletCode}</span>
+                    {c.outletName ? ` · ${c.outletName}` : ''}
+                    {c.kycApproved === false && <span className="ml-1 text-amber-700">(KYC not approved yet)</span>}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </div>
       )}
       {err && (

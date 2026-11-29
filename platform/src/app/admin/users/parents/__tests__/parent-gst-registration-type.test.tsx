@@ -232,6 +232,55 @@ describe('PGT — server confirmation + not-editable reason', { timeout: 30_000 
     expect(items[0]).not.toHaveTextContent('KYC not approved yet');
   });
 
+  it('PGT21: Unregistered no-GSTIN children are listed as a SEPARATE "Not changed" group', async () => {
+    stub({
+      govReg: true,
+      parents: [{ ...base, gstRegistrationType: 'REGULAR', groupGstRegistrationType: 'REGULAR', groupTypeSource: 'PARENT', parentTypeEditable: true }],
+      post: { ok: true, body: { success: true, data: {
+        parentId: 'par-1', gstRegistrationType: 'COMPOSITE', previous: 'REGULAR', message: 'Saved.',
+        updatedChildren: [
+          { partnerId: 'k1', outletCode: 'OUT-K1', outletName: 'Store K1', previous: 'REGULAR', gstRegistrationType: 'COMPOSITE', kycApproved: true, kycStatus: 'APPROVED' },
+        ],
+        unregisteredChildren: [
+          { partnerId: 'u1', outletCode: 'OUT-U1', outletName: 'Store U1', gstRegistrationType: 'UNREGISTERED', kycApproved: true, kycStatus: 'APPROVED' },
+          { partnerId: 'u2', outletCode: 'OUT-U2', outletName: null, gstRegistrationType: 'UNREGISTERED', kycApproved: false, kycStatus: 'PENDING_SO_APPROVAL' },
+        ],
+      } } },
+    });
+    render(<AdminParentsPage />);
+    const row = await screen.findByTestId('parent-gst-row-par-1', undefined, LOAD);
+    fireEvent.change(within(row).getByTestId('parent-gst-type-select'), { target: { value: 'COMPOSITE' } });
+    fireEvent.click(within(row).getByTestId('parent-gst-type-save'));
+    const box = await screen.findByTestId('parent-gst-type-children');
+    expect(within(box).getAllByTestId('parent-gst-type-child')).toHaveLength(1);
+    const group = within(box).getByTestId('parent-gst-type-unregistered');
+    expect(group).toHaveTextContent('Not changed, invoiced without GST (no GSTIN of their own, Unregistered)');
+    const items = within(group).getAllByTestId('parent-gst-type-unregistered-child');
+    expect(items).toHaveLength(2);
+    expect(items[0]).toHaveTextContent('OUT-U1 · Store U1');
+    expect(items[1]).toHaveTextContent('OUT-U2');
+    expect(items[1]).toHaveTextContent('KYC not approved yet');
+  });
+
+  it('PGT22: only Unregistered children (none changed) → box shows just the "Not changed" group', async () => {
+    stub({
+      govReg: true,
+      parents: [{ ...base, groupGstRegistrationType: null, groupTypeSource: null, parentTypeEditable: true }],
+      post: { ok: true, body: { success: true, data: {
+        parentId: 'par-1', gstRegistrationType: 'REGULAR', previous: null, message: 'Saved.', updatedChildren: [],
+        unregisteredChildren: [{ partnerId: 'u1', outletCode: 'OUT-U1', outletName: 'Store U1', gstRegistrationType: 'UNREGISTERED', kycApproved: true, kycStatus: 'APPROVED' }],
+      } } },
+    });
+    render(<AdminParentsPage />);
+    const row = await screen.findByTestId('parent-gst-row-par-1', undefined, LOAD);
+    fireEvent.change(within(row).getByTestId('parent-gst-type-select'), { target: { value: 'REGULAR' } });
+    fireEvent.click(within(row).getByTestId('parent-gst-type-save'));
+    const box = await screen.findByTestId('parent-gst-type-children');
+    expect(within(box).queryAllByTestId('parent-gst-type-child')).toHaveLength(0);
+    expect(box).not.toHaveTextContent('changed to follow the parent');
+    expect(within(box).getAllByTestId('parent-gst-type-unregistered-child')).toHaveLength(1);
+  });
+
   it('PGT20: no children changed → no list', async () => {
     stub({
       govReg: true,

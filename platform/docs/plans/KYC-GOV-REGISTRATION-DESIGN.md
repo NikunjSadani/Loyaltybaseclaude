@@ -343,8 +343,9 @@ has a GSTIN — set GST Registration Type to Regular or Composition before appro
   child of the group with NO valid GSTIN of its own and the OTHER Regular/Composition type to the parent's new type — same
   transaction (under the group-classification lock), one `CHANNEL_PARTNER` audit row per child, and the response lists
   them (`updatedChildren`: outlet code + name + old → new + `kycApproved`); the Owner Groups screen shows that list in an
-  alert box. Own-GSTIN children keep their own type; Unregistered children are not touched; the member-set-type refusal
-  stays. Children whose KYC is not approved yet are updated too and flagged `kycApproved: false` (re-KYC proposals never
+  alert box. Own-GSTIN children keep their own type; no-GSTIN Unregistered children are not changed but are LISTED as a
+  separate group (`unregisteredChildren`, "Not changed, invoiced without GST (no GSTIN of their own, Unregistered)") in
+  the response, message and alert box (no silent pass-through); the member-set-type refusal stays. Children whose KYC is not approved yet are updated too and flagged `kycApproved: false` (re-KYC proposals never
   stage Regular/Composition for a child of a GSTIN group). Same type again → no parent write. Already-issued invoices are
   untouched; the D1b month freeze keeps an outlet already invoiced on the group GSTIN this month on that month's type.
 

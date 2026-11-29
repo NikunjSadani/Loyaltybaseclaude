@@ -1814,6 +1814,7 @@ describe('KycService — Government Registration Document (Lane B)', () => {
         await expect(service.setParentGstRegistrationType(gifsy, 'par-1', { gstRegistrationType: 'REGULAR' })).resolves.toEqual({
           parentId: 'par-1', gstRegistrationType: 'REGULAR', previous: null, message: 'Parent PAR-001 GST Registration Type set to Regular.',
           updatedChildren: [],
+          unregisteredChildren: [],
         });
         // round 3 #5: serialized with group approvals (group-classification lock) and re-resolved under it
         expect(mockTx.$executeRaw).toHaveBeenCalled();
@@ -1883,9 +1884,10 @@ describe('KycService — Government Registration Document (Lane B)', () => {
 
         const where = mockTx.channelPartner.findMany.mock.calls[0][0].where;
         expect(where).toMatchObject({
-          clientId: 'bajaj', isParent: false, deletedAt: null, gstRegistrationType: 'REGULAR',
+          clientId: 'bajaj', isParent: false, deletedAt: null, gstRegistrationType: { in: ['REGULAR', 'UNREGISTERED'] },
           outlets: { some: { parentId: 'par-1', deletedAt: null } },
         });
+        expect(res.unregisteredChildren).toEqual([]);
         expect(kidUpdates()).toEqual([
           { where: { id: 'k1' }, data: { gstRegistrationType: 'COMPOSITE' } },
           { where: { id: 'k2' }, data: { gstRegistrationType: 'COMPOSITE' } },
@@ -1910,6 +1912,26 @@ describe('KycService — Government Registration Document (Lane B)', () => {
         expect(mockPrisma.auditLog.create).not.toHaveBeenCalled();
       });
 
+      it('Unregistered no-GSTIN children are LISTED separately (not changed, no write, no audit); own-GSTIN Unregistered skipped', async () => {
+        await primeChildren([
+          kid('k1'),
+          kid('u1', { gstRegistrationType: 'UNREGISTERED' }),
+          kid('u2', { gstRegistrationType: 'UNREGISTERED', kycSubmissions: [{ status: 'PENDING_SO_APPROVAL' }], outlets: [] }),
+          kid('u3', { gstRegistrationType: 'UNREGISTERED', gstNumber: '27ABCDE1234F1Z5' }),
+        ]);
+        const res = await service.setParentGstRegistrationType(gifsy, 'par-1', { gstRegistrationType: 'COMPOSITE' });
+        expect(kidUpdates().map((u) => u.where.id)).toEqual(['k1']);
+        expect(mockTx.auditLog.create.mock.calls.map((c) => c[0].data.entityId)).toEqual(['par-1', 'k1']);
+        expect(res.updatedChildren.map((c) => c.partnerId)).toEqual(['k1']);
+        expect(res.unregisteredChildren).toEqual([
+          { partnerId: 'u1', outletCode: 'OUT-u1', outletName: 'Store u1', gstRegistrationType: 'UNREGISTERED', kycApproved: true, kycStatus: 'APPROVED' },
+          { partnerId: 'u2', outletCode: 'CP-u2', outletName: 'Biz u2', gstRegistrationType: 'UNREGISTERED', kycApproved: false, kycStatus: 'PENDING_SO_APPROVAL' },
+        ]);
+        expect(res.message).toContain(
+          '2 child outlet(s) not changed, invoiced without GST (no GSTIN of their own, Unregistered): OUT-u1 (Store u1), CP-u2 (Biz u2) — KYC not approved yet.',
+        );
+      });
+
       it('transactional: a child write failing part-way rejects the whole save (all writes on the tx client)', async () => {
         await primeChildren([kid('k1'), kid('k2')]);
         mockTx.channelPartner.update.mockImplementation(async (a: { where: { id: string } }) => {
@@ -1929,7 +1951,7 @@ describe('KycService — Government Registration Document (Lane B)', () => {
         const res = await service.setParentGstRegistrationType(gifsy, 'par-1', { gstRegistrationType: 'COMPOSITE' });
         expect(mockTx.channelPartner.update).not.toHaveBeenCalled();
         expect(mockTx.auditLog.create).not.toHaveBeenCalled();
-        expect(res).toMatchObject({ previous: 'COMPOSITE', gstRegistrationType: 'COMPOSITE', updatedChildren: [] });
+        expect(res).toMatchObject({ previous: 'COMPOSITE', gstRegistrationType: 'COMPOSITE', updatedChildren: [], unregisteredChildren: [] });
         expect(res.message).toBe('Parent PAR-001 GST Registration Type is already Composition — nothing changed on the parent.');
       });
 
