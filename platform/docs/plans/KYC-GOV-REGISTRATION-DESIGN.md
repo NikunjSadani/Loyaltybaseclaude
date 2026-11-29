@@ -350,7 +350,11 @@ has a GSTIN — set GST Registration Type to Regular or Composition before appro
   `panMismatchChildren`, `unregisteredChildren`, `noTypeChildren`). The parent's type is re-read INSIDE the
   transaction after the group lock; `gstDetails` takes the same lock first (flag ON, grouped). The response's
   `headline` (no lists) is the UI status line; `message` keeps the lists for API callers. Labels: Regular /
-  Composition Scheme / Unregistered everywhere. The member-set-type refusal stays. Children whose KYC is not approved yet are updated too and flagged `kycApproved: false` (re-KYC proposals never
+  Composition Scheme / Unregistered everywhere. The member-set-type refusal stays.
+  The `gstAttention` line also lists "Out of sync — still on the old type" (no own GSTIN, PAN matches, Regular /
+  Composition ≠ the group's current type — stale from before the sync); a "Re-apply parent type" button (shown only
+  then) re-saves the CURRENT type, which re-syncs them. Matching the resolver, liveness is the PARTNER's `isActive`
+  (an outlet's own `deactivatedAt` is not read). Flag-OFF tenants run none of this (Deoleo byte-identical). Children whose KYC is not approved yet are updated too and flagged `kycApproved: false` (re-KYC proposals never
   stage Regular/Composition for a child of a GSTIN group). Same type again → no parent write. Already-issued invoices are
   untouched; the D1b month freeze keeps an outlet already invoiced on the group GSTIN this month on that month's type.
 
@@ -451,7 +455,7 @@ Lane D ships only after two independent audits of every §11.4 row.
 | outlet-master (`exports/kinds/batch1/outlet-master.ts`) | that tenant's flag (like `geoEnabled`) | "GST Certificate" → "Government Registration Document" (link = newest `GOV_REG_DOC_TYPES` doc on the latest **APPROVED** submission); right after it "Government Registration Document Type" (`govRegDisplayLabel`) and "Registration No." (GST → `partner.gstNumber`, else metadata number) — approved values only; plus ONE trailing "Pending re-KYC" column (3 new columns in all). Legacy / never approved → blanks. |
 | kyc-review-dump (`kyc-review-dump.ts` + `kyc-dumps.ts`) | `govRegistrationInScope(user)` | Doc header → "Government Registration Document" (same position); field labels GST_DOCUMENT → "Government Registration Document", GST_VALIDATION → "PAN Check" (Decision/Remark headers); two trailing columns after everything. |
 | kyc-rejected | `govRegistrationInScope(user)` | Same field-label renames in Verdict/Remark headers and "Rejected Fields"; two trailing columns (§14-2 pending confirmation for the renames). |
-| kyc-status (`exports/kinds/batch1/kyc-status.ts` + `reports.service.ts` JSON) | that tenant's flag | THREE trailing columns — approved "Government Registration Document Type" + "Registration No." + "Pending re-KYC"; JSON rows gain the three keys only when ON. Per page of ≤ 2,000 outlets (the JSON path is paged too): one `DISTINCT ON` latest-approved id query + one documents query. |
+| kyc-status (`exports/kinds/batch1/kyc-status.ts` + `reports.service.ts` JSON) | that tenant's flag | THREE trailing columns — approved "Government Registration Document Type" + "Registration No." + "Pending re-KYC"; JSON rows gain the three keys only when ON. Flag ON only, per chunk of ≤ 2,000 outlets (also on the JSON path, whose outlet read is unchanged): one owner-partner-id query + one `DISTINCT ON` latest-approved id query + one documents query. Flag OFF runs the original queries (spec-pinned). |
 
 **Owner decision 2026-11-29 (approved values only)** — outlet-master + kyc-status: the registration document link / Type /
 Registration No. come from the partner's latest LIVE-APPROVED submission (APPROVED or RE_KYC_REQUIRED; GST → live GSTIN),

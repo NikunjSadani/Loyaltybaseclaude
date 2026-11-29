@@ -32,8 +32,6 @@ import { BATCH1_PAGE_SIZE } from './common';
 
 export const KYC_STATUS_OUTLET_SELECT = {
   id: true,
-  // The owner partner — keys the APPROVED registration lookup (kycGovRegistrationDoc tenants only read it).
-  partnerId: true,
   zone: true,
   outletCode: true,
   name: true,
@@ -144,23 +142,34 @@ export async function kycStatusRows(
   serialStart = 0,
   opts: { routing?: boolean; govReg?: boolean } = {},
 ): Promise<KycStatusRow[]> {
-  // Registration columns (kycGovRegistrationDoc tenants only): the LATEST submissions' registration documents (for the
-  // Pending re-KYC note) in ONE query, and each partner's latest APPROVED submission + its documents (the values) in ONE.
-  // Dual audit A9: the latest APPROVED id per partner from ONE DISTINCT ON query (never the whole history), then ONE
-  // documents query covering both the latest and the approved submissions of the page.
+  // Registration columns (kycGovRegistrationDoc tenants only). Flag ON only — dual audit A9: in chunks of ≤ 2,000 outlets (the JSON path passes the whole tenant): the owner
+  // partner ids (one query — the shared outlet select is NOT widened, so flag-OFF reads stay byte-identical), the latest
+  // APPROVED id per partner (ONE DISTINCT ON query, never the whole history), then ONE documents query covering both the
+  // latest and the approved submissions of the chunk.
   let govRegDocsById: Map<string, ApprovedRegDoc[]> | null = null;
   let approvedByPartner: Map<string, ApprovedRegistration> | null = null;
+  const partnerByOutlet = new Map<string, string>();
   if (opts.govReg) {
-    const approvedIds = await latestSubmissionIdsByPartner(
-      prisma,
-      clientId,
-      outlets.map((o) => o.partnerId).filter((v): v is string => !!v),
-      { approvedOnly: true },
-    );
-    const latestIds = outlets.map((o) => o.partner?.kycSubmissions[0]?.id).filter((v): v is string => !!v);
-    govRegDocsById = await loadRegDocsById(prisma, [...latestIds, ...approvedIds.values()]);
+    govRegDocsById = new Map();
     approvedByPartner = new Map();
-    for (const [pid, sid] of approvedIds) approvedByPartner.set(pid, { submissionId: sid, docs: govRegDocsById.get(sid) ?? [] });
+    for (let i = 0; i < outlets.length; i += BATCH1_PAGE_SIZE) {
+      const chunk = outlets.slice(i, i + BATCH1_PAGE_SIZE);
+      const owners = await prisma.outlet.findMany({
+        where: { clientId, id: { in: chunk.map((o) => o.id) } },
+        select: { id: true, partnerId: true },
+      });
+      for (const r of owners ?? []) if (r.partnerId) partnerByOutlet.set(r.id, r.partnerId);
+      const approvedIds = await latestSubmissionIdsByPartner(
+        prisma,
+        clientId,
+        chunk.map((o) => partnerByOutlet.get(o.id)).filter((v): v is string => !!v),
+        { approvedOnly: true },
+      );
+      const latestIds = chunk.map((o) => o.partner?.kycSubmissions[0]?.id).filter((v): v is string => !!v);
+      const docs = await loadRegDocsById(prisma, [...latestIds, ...approvedIds.values()]);
+      for (const [sid, d] of docs) govRegDocsById.set(sid, d);
+      for (const [pid, sid] of approvedIds) approvedByPartner.set(pid, { submissionId: sid, docs: docs.get(sid) ?? [] });
+    }
   }
   // Routing column (gifsyRejectFastTrack tenants only): the page's fast-track markers in ONE query.
   const fastTrackById = opts.routing
@@ -242,7 +251,8 @@ export async function kycStatusRows(
     // number); legacy (no registration document + no GSTIN) / never approved → blanks; an in-progress re-KYC → the
     // Pending re-KYC note.
     if (govRegDocsById && approvedByPartner) {
-      const approved = o.partnerId ? approvedByPartner.get(o.partnerId) : undefined;
+      const pid = partnerByOutlet.get(o.id);
+      const approved = pid ? approvedByPartner.get(pid) : undefined;
       const g = approvedGovRegCells(approved, !!sub, o.partner?.gstNumber ?? null);
       row[GOV_REG_EXPORT_HEADERS.type] = g.label;
       row[GOV_REG_EXPORT_HEADERS.number] = g.number;

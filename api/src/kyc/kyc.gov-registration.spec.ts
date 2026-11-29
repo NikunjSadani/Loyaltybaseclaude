@@ -2073,6 +2073,17 @@ describe('KycService — Government Registration Document (Lane B)', () => {
         expect(res.message).toBe('Parent PAR-001 GST Registration Type is already Composition Scheme — nothing changed on the parent.');
       });
 
+      it('Re-apply parent type: saving the CURRENT type re-syncs out-of-sync children (no parent write) and lists them', async () => {
+        await primeChildren([kid('stale', { gstRegistrationType: 'REGULAR' }), kid('ok', { gstRegistrationType: 'COMPOSITE' })], { gstRegistrationType: 'COMPOSITE' }, 'COMPOSITE');
+        const res = await service.setParentGstRegistrationType(gifsy, 'par-1', { gstRegistrationType: 'COMPOSITE' });
+        expect(mockTx.channelPartner.update.mock.calls.map((c) => c[0])).toEqual([{ where: { id: 'stale' }, data: { gstRegistrationType: 'COMPOSITE' } }]);
+        expect(mockTx.auditLog.create.mock.calls.map((c) => c[0].data.entityId)).toEqual(['stale']);
+        expect(res.updatedChildren.map((c) => c.partnerId)).toEqual(['stale']);
+        expect(res.headline).toBe(
+          'Parent PAR-001 GST Registration Type is already Composition Scheme — nothing changed on the parent. 1 child outlet updated — see below.',
+        );
+      });
+
       it('Unregistered is still rejected, even on a parent with a GSTIN', async () => {
         mockPrisma.channelPartner.findFirst.mockResolvedValueOnce(parentRow());
         await expect(
@@ -2562,6 +2573,7 @@ describe('ParentsService.listParents — group GST Registration Type signals (fl
   const attentionKids = [
     ak('k-ok', {}), ak('k-u', { gstRegistrationType: 'UNREGISTERED' }), ak('k-n', { gstRegistrationType: null }),
     ak('k-i', { gstNumber: 'NA' }), ak('k-p', { panNumber: 'ZZZZZ9999Z' }),
+    ak('k-o', { gstRegistrationType: 'COMPOSITE' }), // stale: the group (par-a) is REGULAR
   ];
   const build = (features: Record<string, unknown>) => {
     const prisma = {
@@ -2595,7 +2607,8 @@ describe('ParentsService.listParents — group GST Registration Type signals (fl
     const { parents: rows } = await svc.listParents(user);
     const by = Object.fromEntries(rows.map((r: Record<string, unknown>) => [r.id, r]));
     const att = by['par-a'].gstAttention as Record<string, Array<{ partnerId: string }>> & { count: number };
-    expect(att.count).toBe(4);
+    expect(att.count).toBe(5);
+    expect(att.outOfSync.map((x) => x.partnerId)).toEqual(['k-o']); // Out of sync — still on the old type
     expect(att.unregistered.map((x) => x.partnerId)).toEqual(['k-u']);
     expect(att.noType.map((x) => x.partnerId)).toEqual(['k-n']);
     expect(att.invalidGstin.map((x) => x.partnerId)).toEqual(['k-i']);

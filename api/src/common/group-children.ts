@@ -1,12 +1,27 @@
 import type { Prisma } from '@prisma/client';
-import {
-  GROUP_MEMBER_PARTNER_FILTER,
-  LIVE_APPROVED_KYC_STATUSES,
-  hasOwnGstin,
-  maskGstin,
-  normPan,
-  validGstinOrNull,
-} from './group-gstin';
+import { LIVE_APPROVED_KYC_STATUSES, validGstinOrNull } from './group-gstin';
+// The invoice resolver is NOT edited (Deoleo's invoicing path stays byte-identical): its exported pieces are reused.
+import { maskGstin, needsGroupGstin } from '../invoices/invoice-gst-identity';
+
+/**
+ * THE resolver's "has its own GSTIN" test, taken from the resolver itself: `needsGroupGstin` is
+ * `!hasOwnGstin(gstNumber) && parent && type considered` — with a parent and a considered type fixed, it is exactly
+ * `!hasOwnGstin`. So ANY non-blank value (even malformed) is "own" (dual audit A2). Parity spec: group-children.spec.ts.
+ */
+export function hasOwnGstin(v: string | null | undefined): boolean {
+  return !needsGroupGstin({ gstNumber: v ?? null, gstRegistrationType: 'REGULAR', panNumber: null }, '_');
+}
+
+/** The resolver's PAN comparison form (trim + upper-case; '' when absent) — parity spec against resolveInvoiceGstIdentity. */
+export function normPan(v: string | null | undefined): string {
+  return typeof v === 'string' ? v.trim().toUpperCase() : '';
+}
+
+/**
+ * The live-member partner filter `resolveGroupGstin` applies (non-parent, not deleted, ACTIVE) — dual audit A4. A
+ * parity spec asserts resolveGroupGstin's own query carries exactly these keys (group-gstin.ts is not edited).
+ */
+export const GROUP_MEMBER_PARTNER_FILTER = { isParent: false, deletedAt: null, isActive: true } as const;
 
 /**
  * The children of a parent–child group, sorted into what a parent GST Registration Type save does to each (owner
@@ -28,6 +43,8 @@ export const GROUP_CHILD_HEADINGS = {
   panMismatch: "Not changed — PAN differs from the group GSTIN's PAN (already flagged at invoicing)",
   unregistered: 'Not changed, invoiced without GST (no GSTIN of their own, Unregistered)',
   noType: 'No GST type set — invoiced without GST until set',
+  /** The persistent attention read only: no own GSTIN, PAN matches, Regular/Composition ≠ the group's current type. */
+  outOfSync: 'Out of sync — still on the old type',
 } as const;
 
 /** One label set everywhere (API messages + UI). */

@@ -17,7 +17,13 @@ import {
 import { deriveKycStatus } from './admin-outlets.service';
 import { isGovRegistrationEnabled } from '../common/gov-registration';
 import { resolveGroupGstinMany, validGstinOrNull } from '../common/group-gstin';
-import { attentionCount, classifyGroupChildren, loadGroupChildren, type GroupChildRow } from '../common/group-children';
+import {
+  attentionCount,
+  classifyGroupChildren,
+  loadGroupChildren,
+  type GroupChildClassification,
+  type GroupChildRow,
+} from '../common/group-children';
 
 const parentsLogger = new Logger('ParentsService');
 import { CreateParentDto } from './dto/admin-parents.dto';
@@ -556,14 +562,21 @@ export class ParentsService {
  * GSTIN (no group GSTIN → nothing to compare against); key absent otherwise.
  */
 function groupAttention(
-  p: { gstNumber: string | null },
+  p: { id: string; gstNumber: string | null },
   g: { pan: string; registrationType: 'REGULAR' | 'COMPOSITE' | null } | null,
   rows: GroupChildRow[],
-): { gstAttention: ReturnType<typeof classifyGroupChildren> & { count: number } } | Record<string, never> {
+): { gstAttention: Omit<GroupChildClassification, 'toChange'> & { outOfSync: GroupChildClassification['toChange']; count: number } } | Record<string, never> {
   const parentGstin = validGstinOrNull(p.gstNumber);
   if (!parentGstin) return {};
-  const c = classifyGroupChildren(rows, { picked: null, groupPan: g?.pan ?? parentGstin.slice(2, 12) });
-  return { gstAttention: { ...c, count: attentionCount(c) } }; // picked null → toChange is always empty
+  // Classified against the group's CURRENT type: `toChange` = the children a re-save would move — "Out of sync" (stale
+  // from before the children sync). No group type yet → nothing is out of sync.
+  const { toChange, ...rest } = classifyGroupChildren(rows, {
+    picked: g?.registrationType ?? null,
+    groupPan: g?.pan ?? parentGstin.slice(2, 12),
+    parentId: p.id,
+  });
+  const c = { ...rest, toChange: [] };
+  return { gstAttention: { ...rest, outOfSync: toChange, count: attentionCount(c) + toChange.length } };
 }
 
 /**

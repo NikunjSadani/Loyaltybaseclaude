@@ -1,7 +1,7 @@
 // Parent-type children selection (dual audit A2/A3/A4/A6/A12/A13, 2026-11-29).
 // Run: npx jest src/common/group-children.spec.ts --maxWorkers=1
-import { classifyGroupChildren, loadGroupChildren, type GroupChildRow } from './group-children';
-import { hasOwnGstin } from './group-gstin';
+import { classifyGroupChildren, hasOwnGstin, loadGroupChildren, type GroupChildRow } from './group-children';
+import { resolveInvoiceGstIdentity } from '../invoices/invoice-gst-identity';
 
 const PAN = 'PQRST6789K';
 const row = (id: string, over: Partial<GroupChildRow> = {}): GroupChildRow => ({
@@ -81,7 +81,53 @@ describe('classifyGroupChildren', () => {
   });
 });
 
+describe('PARITY with the invoice resolver (invoice-gst-identity.ts is NOT edited — dual audit follow-up)', () => {
+  // The resolver's own decision for a child, with the group GSTIN pre-seeded in its memo (no DB call).
+  const G = { gstin: '27PQRST6789K1Z2', pan: PAN, sourcePartnerId: 'par-1', registrationType: 'COMPOSITE' as const, registrationTypeSourcePartnerId: 'par-1' };
+  const resolver = (r: GroupChildRow) =>
+    resolveInvoiceGstIdentity({} as never, {
+      clientId: 'bajaj', featureOn: true, outletParentId: 'par-1',
+      partner: { gstNumber: r.gstNumber, gstRegistrationType: r.gstRegistrationType, panNumber: r.panNumber },
+    }, new Map([['bajaj|par-1', G]]));
+  const cases: GroupChildRow[] = [
+    row('own', { gstNumber: '27ABCDE1234F1Z5' }), row('na', { gstNumber: 'NA' }), row('sp', { gstNumber: '   ' }),
+    row('x14', { gstNumber: '27ABCDE1234F1Z' }), row('ok'), row('lc', { panNumber: ' pqrst6789k ' }),
+    row('pan', { panNumber: 'ZZZZZ9999Z' }), row('nopan', { panNumber: null }),
+  ];
+  it.each(cases.map((c) => [c.id, c]))('%s: "own GSTIN" and "PAN matches" agree with the resolver', async (_id, r) => {
+    const res = await resolver(r as GroupChildRow);
+    const c = classifyGroupChildren([r as GroupChildRow], { picked: 'COMPOSITE', groupPan: PAN });
+    const ownByUs = c.invalidGstin.length > 0 || ((r as GroupChildRow).gstNumber != null && hasOwnGstin((r as GroupChildRow).gstNumber));
+    expect(hasOwnGstin((r as GroupChildRow).gstNumber)).toBe(res.gstinSource === 'OWN');
+    expect(ownByUs).toBe(res.gstinSource === 'OWN');
+    if (res.gstinSource !== 'OWN') {
+      // The resolver invoices on the group GSTIN exactly when our PAN check passes.
+      expect(c.panMismatch.length === 0).toBe(res.gstinSource === 'GROUP');
+    }
+  });
+});
+
+describe('out of sync (stale children from before the children sync)', () => {
+  it('picked = the group type: no own GSTIN, PAN matches, Regular/Composition ≠ it → toChange (the "Out of sync" list)', () => {
+    const c = classifyGroupChildren(
+      [row('stale', { gstRegistrationType: 'REGULAR' }), row('ok', { gstRegistrationType: 'COMPOSITE' }), row('pan', { panNumber: 'ZZZZZ9999Z' })],
+      { picked: 'COMPOSITE', groupPan: PAN },
+    );
+    expect(c.toChange.map((x) => x.partnerId)).toEqual(['stale']);
+    expect(c.panMismatch.map((x) => x.partnerId)).toEqual(['pan']);
+  });
+});
+
 describe('loadGroupChildren', () => {
+  it('A4 parity: the live-member partner filter is exactly the one resolveGroupGstin applies (group-gstin.ts unchanged)', async () => {
+    const { resolveGroupGstin } = await import('./group-gstin');
+    const { GROUP_MEMBER_PARTNER_FILTER } = await import('./group-children');
+    const findMany = jest.fn().mockResolvedValue([]);
+    await resolveGroupGstin({ channelPartner: { findFirst: jest.fn().mockResolvedValue(null), findMany } } as never, 'bajaj', 'par-1');
+    const w = findMany.mock.calls[0][0].where;
+    for (const [k, v] of Object.entries(GROUP_MEMBER_PARTNER_FILTER)) expect(w[k]).toEqual(v);
+  });
+
   it('A4: ONE query with the resolver live-member filter (active, not deleted, non-parent), grouped per parent', async () => {
     const findMany = jest.fn().mockResolvedValue([
       row('a', { outlets: [{ outletCode: 'A1', name: 'A', parentId: 'par-1' }] }),

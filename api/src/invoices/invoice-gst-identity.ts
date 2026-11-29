@@ -1,13 +1,6 @@
 import { Logger } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
-import {
-  hasOwnGstin,
-  maskGstin,
-  normPan,
-  resolveGroupGstin,
-  validGstinOrNull,
-  type GroupGstin,
-} from '../common/group-gstin';
+import { resolveGroupGstin, validGstinOrNull, type GroupGstin } from '../common/group-gstin';
 import { isGovRegistrationEnabled } from '../common/gov-registration';
 
 /**
@@ -83,12 +76,21 @@ export function placeOfSupplyFor(gstin: string): { stateCode: string; state: str
   return { stateCode, state: GST_STATE_NAMES[stateCode] ?? null };
 }
 
-// hasOwnGstin / normPan / maskGstin are SHARED with the parent-type children sync (common/group-gstin.ts, dual audit
-// A2 2026-11-29) — same bodies as before, one definition.
-export { maskGstin };
+function hasOwnGstin(v: string | null | undefined): boolean {
+  return typeof v === 'string' && v.trim() !== '';
+}
+
+function normPan(v: string | null | undefined): string {
+  return typeof v === 'string' ? v.trim().toUpperCase() : '';
+}
 
 function lastFour(v: string): string {
   return v ? `…${v.slice(-4)}` : '(none)';
+}
+
+/** "19…1Z5"-style mask for a GSTIN in a flag reason (state code + last 4). */
+export function maskGstin(g: string): string {
+  return g.length > 6 ? `${g.slice(0, 2)}…${g.slice(-4)}` : '****';
 }
 
 /** Does this outlet need the tenant flag + a group lookup at all? (Rules 2–4 never read either.) */

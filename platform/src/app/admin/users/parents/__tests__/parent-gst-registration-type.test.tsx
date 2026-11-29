@@ -323,6 +323,49 @@ describe('PGT — server confirmation + not-editable reason', { timeout: 30_000 
     await waitFor(() => expect(screen.queryByTestId('parent-gst-attention')).toBeNull());
   });
 
+  it('PGT26: "Out of sync" group in the attention line + "Re-apply parent type" re-saves the CURRENT type; result in the amber box', async () => {
+    const calls = stub({
+      govReg: true,
+      parents: [{
+        ...base, gstRegistrationType: 'REGULAR', groupGstRegistrationType: 'REGULAR', groupTypeSource: 'PARENT', parentTypeEditable: true,
+        gstAttention: { count: 1, outOfSync: [kidRow('K1', { gstRegistrationType: 'COMPOSITE' })], unregistered: [], noType: [], invalidGstin: [], panMismatch: [] },
+      }],
+      post: { ok: true, body: { success: true, data: {
+        parentId: 'par-1', gstRegistrationType: 'REGULAR', previous: 'REGULAR',
+        headline: 'Parent CPP-1 GST Registration Type is already Regular — nothing changed on the parent. 1 child outlet updated — see below.',
+        updatedChildren: [kidRow('K1', { previous: 'COMPOSITE', gstRegistrationType: 'REGULAR' })],
+        unregisteredChildren: [], invalidGstinChildren: [], panMismatchChildren: [], noTypeChildren: [],
+      } } },
+    });
+    render(<AdminParentsPage />);
+    const row = await screen.findByTestId('parent-gst-row-par-1', undefined, LOAD);
+    const att = within(row).getByTestId('parent-gst-attention');
+    expect(within(att).getByTestId('parent-gst-group-outOfSync')).toHaveTextContent('Out of sync — still on the old type (1)');
+    const btn = within(row).getByTestId('parent-gst-type-reapply');
+    expect(btn).toHaveTextContent('Re-apply parent type');
+    fireEvent.click(btn);
+    await waitFor(() => {
+      const post = calls.find((c) => c.method === 'POST' && c.url === '/api/kyc/parents/par-1/gst-registration-type');
+      expect(JSON.parse(post!.body!)).toEqual({ gstRegistrationType: 'REGULAR' }); // the CURRENT type
+    });
+    const box = await screen.findByTestId('parent-gst-type-children');
+    expect(within(box).getAllByTestId('parent-gst-type-child')[0]).toHaveTextContent('OUT-K1 · Store K1: Composition Scheme → Regular');
+    // The re-sync emptied "Out of sync" → the button and the attention line go away.
+    await waitFor(() => expect(screen.queryByTestId('parent-gst-type-reapply')).toBeNull());
+    expect(screen.queryByTestId('parent-gst-attention')).toBeNull();
+  });
+
+  it('PGT27: no out-of-sync children → no "Re-apply parent type" button', async () => {
+    stub({ govReg: true, parents: [{
+      ...base, gstRegistrationType: 'REGULAR', groupGstRegistrationType: 'REGULAR', groupTypeSource: 'PARENT', parentTypeEditable: true,
+      gstAttention: { count: 1, outOfSync: [], unregistered: [kidRow('U1')], noType: [], invalidGstin: [], panMismatch: [] },
+    }] });
+    render(<AdminParentsPage />);
+    const row = await screen.findByTestId('parent-gst-row-par-1', undefined, LOAD);
+    expect(within(row).getByTestId('parent-gst-attention')).toBeInTheDocument();
+    expect(within(row).queryByTestId('parent-gst-type-reapply')).toBeNull();
+  });
+
   it('PGT14: control hidden → parentTypeNotEditableReason shown', async () => {
     stub({ govReg: true, parents: [{
       ...base, groupGstRegistrationType: 'REGULAR', groupTypeSource: 'MEMBER', parentTypeEditable: false,

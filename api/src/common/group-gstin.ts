@@ -60,31 +60,6 @@ type Db = Pick<Prisma.TransactionClient, 'channelPartner'>;
  */
 export const LIVE_APPROVED_KYC_STATUSES = ['APPROVED', 'RE_KYC_REQUIRED'] as const;
 
-/**
- * THE "has its own GSTIN" test of the invoice resolver (invoice-gst-identity.ts rule 2): ANY non-blank gstNumber — even
- * a malformed one — makes an outlet invoice on its OWN value. Shared so every caller (invoicing, the parent-type
- * children sync, the Owner Groups attention list) agrees on who is "own GSTIN" (dual audit A2, 2026-11-29).
- */
-export function hasOwnGstin(v: string | null | undefined): boolean {
-  return typeof v === 'string' && v.trim() !== '';
-}
-
-/** PAN comparison form used by the invoice resolver: trim + upper-case ('' when absent). */
-export function normPan(v: string | null | undefined): string {
-  return typeof v === 'string' ? v.trim().toUpperCase() : '';
-}
-
-/** "19…1Z5"-style mask for a GSTIN in a message (state code + last 4; ≤ 6 chars → '****'). */
-export function maskGstin(g: string): string {
-  return g.length > 6 ? `${g.slice(0, 2)}…${g.slice(-4)}` : '****';
-}
-
-/**
- * The live-member partner filter `resolveGroupGstin` applies to a group's member outlets' partners (non-parent, not
- * deleted, ACTIVE). Shared with the children sync / attention list (dual audit A4) so they can never drift.
- */
-export const GROUP_MEMBER_PARTNER_FILTER = { isParent: false, deletedAt: null, isActive: true } as const;
-
 /** Trim + upper-case, then the GSTIN pattern; null when blank / malformed. */
 export function validGstinOrNull(v: string | null | undefined): string | null {
   if (typeof v !== 'string') return null;
@@ -183,7 +158,9 @@ export async function resolveGroupGstin(
   const rows = await db.channelPartner.findMany({
     where: {
       clientId,
-      ...GROUP_MEMBER_PARTNER_FILTER,
+      isParent: false,
+      deletedAt: null,
+      isActive: true,
       gstNumber: { not: null },
       kycSubmissions: { some: { status: { in: [...LIVE_APPROVED_KYC_STATUSES] } } },
       outlets: { some: { parentId, deletedAt: null } },
@@ -284,7 +261,9 @@ export async function resolveGroupGstinMany(
   const rows = await db.channelPartner.findMany({
     where: {
       clientId,
-      ...GROUP_MEMBER_PARTNER_FILTER,
+      isParent: false,
+      deletedAt: null,
+      isActive: true,
       gstNumber: { not: null },
       kycSubmissions: { some: { status: { in: [...LIVE_APPROVED_KYC_STATUSES] } } },
       outlets: { some: { parentId: { in: ids }, deletedAt: null } },

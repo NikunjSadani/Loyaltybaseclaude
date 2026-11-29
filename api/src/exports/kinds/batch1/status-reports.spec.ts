@@ -7,7 +7,7 @@ import { Prisma } from '@prisma/client';
 import type { JwtPayload } from '../../../common/decorators/current-user.decorator';
 import { buildXlsx } from '../../../common/xlsx';
 import { TenantService } from '../../../tenant/tenant.service';
-import { KYC_STATUS_KIND, kycStatusFlags, kycStatusHeaders, kycStatusRows, type KycStatusOutlet } from './kyc-status';
+import { KYC_STATUS_KIND, KYC_STATUS_OUTLET_SELECT, kycStatusFlags, kycStatusHeaders, kycStatusRows, type KycStatusOutlet } from './kyc-status';
 import { govRegPendingNote } from './gov-reg-approved';
 import { VISIBILITY_STATUS_KIND, visibilityStatusRow, type VisibilityStatusCapture } from './visibility-status';
 import { expectSameWorkbook, fakeModuleRef, readBack, runKindToBuffer, seeded } from './parity-testkit-spec';
@@ -408,7 +408,7 @@ describe('kyc-status — Government Registration Document', () => {
     expect(note('DRAFT', 'bajaj')).toBe('');
   });
 
-  it('A9: the JSON path (ReportsService.kycStatus) pages outlets in 2,000s — no all-tenant IN lists', async () => {
+  it('A9: flag ON — the JSON path (ReportsService.kycStatus) does every registration lookup in chunks of 2,000 outlets', async () => {
     const many = Array.from({ length: 4100 }, (_, i) => govOutlet(`m${String(i).padStart(5, '0')}`, null, null));
     const base = outletPrisma(many, { features: { kycGovRegistrationDoc: true } });
     const raws: Array<{ values: unknown[] }> = [];
@@ -422,10 +422,48 @@ describe('kyc-status — Government Registration Document', () => {
     Object.assign(svc, { prisma, toJson: (x: unknown) => x });
     const res = (await svc.kycStatus(mis, {} as never)) as unknown as { data: Array<Record<string, unknown>>; recordCount: number };
     expect(res.recordCount).toBe(4100);
-    expect(res.data[4099]['S.No']).toBe(4100); // S.No continues across pages
-    expect(base.calls).toHaveLength(3); // 3 outlet pages
-    expect(base.calls.every((c) => c.take === 2000)).toBe(true);
+    expect(res.data[4099]['S.No']).toBe(4100);
+    // The outlet read itself is the ORIGINAL one (reports.service.ts is unchanged); the flag-ON lookups are chunked.
+    const ownerCalls = base.calls.filter((c) => c.select && 'partnerId' in c.select && !('zone' in c.select));
+    expect(ownerCalls).toHaveLength(3); // 2,000 + 2,000 + 100
+    for (const c of ownerCalls) expect(c.where.id.in.length).toBeLessThanOrEqual(2000);
+    expect(raws).toHaveLength(3);
     for (const r of raws) expect(r.values.length).toBeLessThanOrEqual(1 + 2 + 2000); // clientId + statuses + ≤ 2,000 ids
+  });
+
+  it('PLATFORM-WIDE rule: flag OFF → the JSON path runs the ORIGINAL single query (no paging, original select)', async () => {
+    const many = Array.from({ length: 4100 }, (_, i) => govOutlet(`f${String(i).padStart(5, '0')}`, null, null));
+    const base = outletPrisma(many, { features: { gifsyRejectFastTrack: false } });
+    const raws: unknown[] = [];
+    const prisma = { ...base, $queryRaw: async (q: unknown) => { raws.push(q); return []; } };
+    const { ReportsService } = await import('../../../reports/reports.service');
+    const svc = Object.create(ReportsService.prototype) as InstanceType<typeof ReportsService>;
+    Object.assign(svc, { prisma, toJson: (x: unknown) => x });
+    const res = (await svc.kycStatus(mis, {} as never)) as unknown as { recordCount: number };
+    expect(res.recordCount).toBe(4100);
+    expect(base.calls).toHaveLength(1); // ONE outlet read for the whole tenant, exactly as before
+    expect(base.calls[0]).toEqual({
+      where: { clientId: 'bajaj', deletedAt: null },
+      select: KYC_STATUS_OUTLET_SELECT,
+      orderBy: [{ outletCode: 'asc' }, { id: 'asc' }],
+    });
+    expect('partnerId' in KYC_STATUS_OUTLET_SELECT).toBe(false); // the original select, untouched
+    expect(raws).toHaveLength(0);
+  });
+
+  it('PLATFORM-WIDE rule: flag OFF export kind pages with the ORIGINAL outlet select (no partnerId)', async () => {
+    const prisma = outletPrisma([govOutlet('a', 's-f', null)], { features: {} });
+    await runKindToBuffer(KYC_STATUS_KIND, {}, { prisma, moduleRef: fakeModuleRef([]), user: mis });
+    expect(prisma.calls.every((c) => c.select === KYC_STATUS_OUTLET_SELECT)).toBe(true);
+    const on = outletPrisma([govOutlet('a', 's-f', null)], { features: { kycGovRegistrationDoc: true } });
+    await runKindToBuffer(KYC_STATUS_KIND, {}, {
+      prisma: { ...on, kycDocument: { findMany: async () => [] }, $queryRaw: async () => [] }, moduleRef: fakeModuleRef([]), user: mis,
+    });
+    // Flag ON pages also use the ORIGINAL select; the partner ids come from a separate flag-ON-only lookup.
+    const pages = on.calls.filter((c) => c.take);
+    expect(pages.length).toBeGreaterThan(0);
+    expect(pages.every((c) => c.select === KYC_STATUS_OUTLET_SELECT)).toBe(true);
+    expect(on.calls.some((c) => c.select && c.select.partnerId === true && !c.take)).toBe(true);
   });
 
   it('Defect 2: JSON rows gain the Pending re-KYC key only when govReg is on', async () => {

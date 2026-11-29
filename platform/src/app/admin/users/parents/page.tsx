@@ -84,6 +84,8 @@ interface ParentRow {
   gstAttention?: {
     count: number;
     invalidGstin?: unknown[]; panMismatch?: unknown[]; unregistered?: unknown[]; noType?: unknown[];
+    /** No own GSTIN, PAN matches, Regular/Composition ≠ the group's type — the "Re-apply parent type" button fixes them. */
+    outOfSync?: unknown[];
   };
 }
 
@@ -165,6 +167,8 @@ const ATTENTION_GROUPS = [
   ['panMismatch', "Not changed — PAN differs from the group GSTIN's PAN (already flagged at invoicing)"],
   ['unregistered', 'Not changed, invoiced without GST (no GSTIN of their own, Unregistered)'],
   ['noType', 'No GST type set — invoiced without GST until set'],
+  // Attention read only (never in a save result — the save re-syncs them): stale children from before the sync.
+  ['outOfSync', 'Out of sync — still on the old type'],
 ] as const;
 type AttentionKey = (typeof ATTENTION_GROUPS)[number][0];
 type ChildLists = { changed: GroupChild[] } & Record<AttentionKey, GroupChild[]>;
@@ -236,7 +240,7 @@ function ParentGstAttention({ parent }: { parent: ParentRow }) {
   const lists: ChildLists = {
     changed: [],
     invalidGstin: asList(a.invalidGstin), panMismatch: asList(a.panMismatch),
-    unregistered: asList(a.unregistered), noType: asList(a.noType),
+    unregistered: asList(a.unregistered), noType: asList(a.noType), outOfSync: asList(a.outOfSync),
   };
   return (
     <details data-testid="parent-gst-attention" className="text-xs">
@@ -258,6 +262,7 @@ function listsFromSave(res: Record<string, unknown> | null | undefined): ChildLi
     panMismatch: asList(res?.panMismatchChildren),
     unregistered: asList(res?.unregisteredChildren),
     noType: asList(res?.noTypeChildren),
+    outOfSync: [], // a save re-syncs every out-of-sync child (they come back in `updatedChildren`)
   };
 }
 
@@ -276,8 +281,12 @@ function ParentGstTypeControl({ parent, onSaved }: {
   const [lists, setLists] = useState<ChildLists | null>(null);
   useEffect(() => { setValue(current ?? ''); }, [current]);
 
-  const save = async () => {
-    if (!value || saving) return;
+  // "Re-apply parent type": shown only when the attention read lists out-of-sync children; re-saves the CURRENT type
+  // (the server re-syncs the children and reports them through the same amber box).
+  const outOfSyncCount = asList(parent.gstAttention?.outOfSync).length;
+  const save = async (override?: ParentGstType) => {
+    const picked = override ?? value;
+    if (!picked || saving) return;
     setSaving(true); setErr(''); setSavedMsg(null); setLists(null);
     try {
       const res = await apiJson<Record<string, unknown> & {
@@ -285,19 +294,20 @@ function ParentGstTypeControl({ parent, onSaved }: {
         headline?: string | null; appliesFrom?: string | null;
       }>(
         `/api/kyc/parents/${encodeURIComponent(parent.id)}/gst-registration-type`,
-        { method: 'POST', body: JSON.stringify({ gstRegistrationType: value }) },
+        { method: 'POST', body: JSON.stringify({ gstRegistrationType: picked }) },
       );
       // A10: the status line is the server's `headline` (no lists); `message` (with lists) is for API callers only.
       const head = typeof res?.headline === 'string' && res.headline.trim()
         ? res.headline.trim()
-        : `GST Registration Type set to ${PARENT_GST_TYPE_LABELS[res?.gstRegistrationType ?? value]}.`;
+        : `GST Registration Type set to ${PARENT_GST_TYPE_LABELS[res?.gstRegistrationType ?? picked]}.`;
       const applies = appliesFromText(res?.appliesFrom);
       setSavedMsg([head, applies].filter(Boolean).join(' '));
       const l = listsFromSave(res);
       setLists(l.changed.length + attentionTotal(l) > 0 ? l : null);
-      onSaved(res?.gstRegistrationType ?? value, {
+      onSaved(res?.gstRegistrationType ?? picked, {
         count: attentionTotal(l),
         invalidGstin: l.invalidGstin, panMismatch: l.panMismatch, unregistered: l.unregistered, noType: l.noType,
+        outOfSync: [],
       });
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Could not save the GST Registration Type.');
@@ -329,13 +339,24 @@ function ParentGstTypeControl({ parent, onSaved }: {
       </select>
       <button
         data-testid="parent-gst-type-save"
-        onClick={save}
+        onClick={() => save()}
         disabled={!value || value === current || saving}
         className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--brand-primary)] text-[var(--brand-primary)] font-medium disabled:opacity-50"
       >
         {saving && <Loader2 className="w-3 h-3 animate-spin" />}
         {saving ? 'Saving…' : 'Save'}
       </button>
+      {current && outOfSyncCount > 0 && (
+        <button
+          data-testid="parent-gst-type-reapply"
+          onClick={() => save(current)}
+          disabled={saving}
+          title={`Moves the ${outOfSyncCount} out-of-sync child outlet${outOfSyncCount === 1 ? '' : 's'} to ${PARENT_GST_TYPE_LABELS[current]}`}
+          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-amber-400 text-amber-800 font-medium disabled:opacity-50"
+        >
+          Re-apply parent type
+        </button>
+      )}
       {savedMsg && (
         <span data-testid="parent-gst-type-saved-message" role="status" className="basis-full flex items-start gap-1 text-emerald-700">
           <CheckCircle2 className="w-3.5 h-3.5 mt-px shrink-0" />{savedMsg}
