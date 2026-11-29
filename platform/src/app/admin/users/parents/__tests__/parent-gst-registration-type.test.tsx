@@ -72,7 +72,7 @@ describe('PGT — parent GST Registration Type', { timeout: 30_000 }, () => {
       const post = calls.find((c) => c.method === 'POST' && c.url === '/api/kyc/parents/par-1/gst-registration-type');
       expect(JSON.parse(post!.body!)).toEqual({ gstRegistrationType: 'REGULAR' });
     });
-    await waitFor(() => expect(screen.queryByTestId('parent-gst-type-missing')).toBeNull());
+    await waitFor(() => expect(screen.queryByTestId('parent-gst-type-missing')).toBeNull(), LOAD);
     expect(within(screen.getByTestId('parent-gst-row-par-1')).getByTestId('parent-gst-type-current')).toHaveTextContent('Regular');
   });
 
@@ -82,7 +82,7 @@ describe('PGT — parent GST Registration Type', { timeout: 30_000 }, () => {
     const row = await screen.findByTestId('parent-gst-row-par-1', undefined, LOAD);
     fireEvent.change(within(row).getByTestId('parent-gst-type-select'), { target: { value: 'REGULAR' } });
     fireEvent.click(within(row).getByTestId('parent-gst-type-save'));
-    expect(await within(row).findByTestId('parent-gst-type-error')).toHaveTextContent(
+    expect(await within(row).findByTestId('parent-gst-type-error', undefined, LOAD)).toHaveTextContent(
       "The group's GST Registration Type is already Composition Scheme — the parent follows it.",
     );
     expect(within(row).getByTestId('parent-gst-type-missing')).toBeInTheDocument(); // still unset
@@ -184,7 +184,7 @@ describe('PGT — server confirmation + not-editable reason', { timeout: 30_000 
     const row = await screen.findByTestId('parent-gst-row-par-1', undefined, LOAD);
     fireEvent.change(within(row).getByTestId('parent-gst-type-select'), { target: { value: 'COMPOSITE' } });
     fireEvent.click(within(row).getByTestId('parent-gst-type-save'));
-    const msg = await screen.findByTestId('parent-gst-type-saved-message');
+    const msg = await screen.findByTestId('parent-gst-type-saved-message', undefined, LOAD);
     expect(msg).toHaveTextContent('Group GST Registration Type set to Composition Scheme.');
     expect(msg).toHaveTextContent('Applies from 1 Dec 2026.');
     expect(screen.queryByTestId('parent-gst-type-missing')).toBeNull();
@@ -200,7 +200,7 @@ describe('PGT — server confirmation + not-editable reason', { timeout: 30_000 
     const row = await screen.findByTestId('parent-gst-row-par-1', undefined, LOAD);
     fireEvent.change(within(row).getByTestId('parent-gst-type-select'), { target: { value: 'REGULAR' } });
     fireEvent.click(within(row).getByTestId('parent-gst-type-save'));
-    const msg = await screen.findByTestId('parent-gst-type-saved-message');
+    const msg = await screen.findByTestId('parent-gst-type-saved-message', undefined, LOAD);
     expect(msg).toHaveTextContent('Saved.');
     expect(msg).not.toHaveTextContent('Applies from');
   });
@@ -228,7 +228,7 @@ describe('PGT — server confirmation + not-editable reason', { timeout: 30_000 
       headline: 'Parent CPP-1 GST Registration Type set to Composition Scheme. 2 child outlets updated — see below.',
       updatedChildren: [kidRow('K1'), kidRow('K2', { outletName: null, kycApproved: false, kycNote: 'KYC not approved yet' }), kidRow('K3', { kycNote: 'Suspended' })],
     });
-    const msg = await screen.findByTestId('parent-gst-type-saved-message');
+    const msg = await screen.findByTestId('parent-gst-type-saved-message', undefined, LOAD);
     expect(msg).toHaveTextContent('Parent CPP-1 GST Registration Type set to Composition Scheme. 2 child outlets updated — see below.');
     expect(msg).not.toHaveTextContent('OUT-K1'); // A10: never the list in the green line
     const box = screen.getByTestId('parent-gst-type-children');
@@ -251,7 +251,7 @@ describe('PGT — server confirmation + not-editable reason', { timeout: 30_000 
       panMismatchChildren: [kidRow('P1')],
       noTypeChildren: [kidRow('N1', { gstRegistrationType: null })],
     });
-    const box = await screen.findByTestId('parent-gst-type-children');
+    const box = await screen.findByTestId('parent-gst-type-children', undefined, LOAD);
     expect(box).not.toHaveAttribute('role'); // the list region is NOT a live region
     const summary = within(box).getByTestId('parent-gst-type-children-summary');
     expect(summary).toHaveAttribute('role', 'status');
@@ -271,14 +271,14 @@ describe('PGT — server confirmation + not-editable reason', { timeout: 30_000 
 
   it('PGT22: only NOT-changed children → just those groups (no "Changed" section)', async () => {
     await saveWith({ headline: 'Saved.', updatedChildren: [], unregisteredChildren: [kidRow('U1', { gstRegistrationType: 'UNREGISTERED' })] });
-    const box = await screen.findByTestId('parent-gst-type-children');
+    const box = await screen.findByTestId('parent-gst-type-children', undefined, LOAD);
     expect(within(box).queryByTestId('parent-gst-group-changed')).toBeNull();
     expect(within(box).getAllByTestId('parent-gst-unregistered-child')).toHaveLength(1);
   });
 
   it('PGT20: no children at all → no box', async () => {
     await saveWith({ headline: 'Saved.', updatedChildren: [], unregisteredChildren: [] });
-    await screen.findByTestId('parent-gst-type-saved-message');
+    await screen.findByTestId('parent-gst-type-saved-message', undefined, LOAD);
     expect(screen.queryByTestId('parent-gst-type-children')).toBeNull();
   });
 
@@ -319,8 +319,8 @@ describe('PGT — server confirmation + not-editable reason', { timeout: 30_000 
       { headline: 'Saved.', updatedChildren: [], unregisteredChildren: [], noTypeChildren: [] },
       { gstAttention: { count: 1, unregistered: [kidRow('U1')], noType: [], invalidGstin: [], panMismatch: [] } },
     );
-    await screen.findByTestId('parent-gst-type-saved-message');
-    await waitFor(() => expect(screen.queryByTestId('parent-gst-attention')).toBeNull());
+    await screen.findByTestId('parent-gst-type-saved-message', undefined, LOAD);
+    await waitFor(() => expect(screen.queryByTestId('parent-gst-attention')).toBeNull(), LOAD);
   });
 
   it('PGT26: "Out of sync" group in the attention line + "Re-apply parent type" re-saves the CURRENT type; result in the amber box', async () => {
@@ -348,10 +348,10 @@ describe('PGT — server confirmation + not-editable reason', { timeout: 30_000 
       const post = calls.find((c) => c.method === 'POST' && c.url === '/api/kyc/parents/par-1/gst-registration-type');
       expect(JSON.parse(post!.body!)).toEqual({ gstRegistrationType: 'REGULAR' }); // the CURRENT type
     });
-    const box = await screen.findByTestId('parent-gst-type-children');
+    const box = await screen.findByTestId('parent-gst-type-children', undefined, LOAD);
     expect(within(box).getAllByTestId('parent-gst-type-child')[0]).toHaveTextContent('OUT-K1 · Store K1: Composition Scheme → Regular');
     // The re-sync emptied "Out of sync" → the button and the attention line go away.
-    await waitFor(() => expect(screen.queryByTestId('parent-gst-type-reapply')).toBeNull());
+    await waitFor(() => expect(screen.queryByTestId('parent-gst-type-reapply')).toBeNull(), LOAD);
     expect(screen.queryByTestId('parent-gst-attention')).toBeNull();
   });
 
