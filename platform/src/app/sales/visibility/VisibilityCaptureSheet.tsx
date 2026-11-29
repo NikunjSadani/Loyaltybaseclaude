@@ -47,6 +47,12 @@ import { useLocationGate } from '@/lib/use-location-gate';
 import { LocationGatePanel } from '@/components/location/LocationGatePanel';
 import { SETTINGS_FAILED_LOCATION_NOTE, useLocationSetting } from '@/lib/use-location-setting';
 import { distanceFromOutletLabel } from '@/lib/geo-distance';
+import {
+  fetchSalesOutletGuide, readGuideEnabledFlag, GUIDE_LOAD_FAILED_MESSAGE, type SalesGuideResult,
+} from '@/lib/visibility-sales-guide';
+import { getSalesMe } from '@/lib/cached-reads';
+import { GuideExpectation } from '@/components/visibility/GuideExpectation';
+import { istMonthKey } from '@/lib/ist-date';
 
 /** Human labels for the non-blocking server flags surfaced on a successful capture. */
 const FLAG_LABELS: Record<string, string> = {
@@ -65,6 +71,174 @@ function flagLabel(flag: string): string {
 }
 
 type View = 'form' | 'success';
+
+type GuideState = { outletId: string; attempt: number; result: SalesGuideResult };
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+/** '2026-12' -> 'Dec 2026' (anything else unchanged). */
+function guideMonthLabel(m: string): string {
+  const x = /^(\d{4})-(\d{2})$/.exec(m);
+  const i = x ? Number(x[2]) - 1 : -1;
+  return x && i >= 0 && i < 12 ? `${MONTHS[i]} ${x[1]}` : m;
+}
+
+/** The guide card's loading line waits this long before showing (no flash for a fast "no guide"). */
+export const GUIDE_LOADING_DELAY_MS = 400;
+
+/**
+ * VISIBILITY GUIDE (display only — D1/D2): the rep's "What to photograph this month" for this outlet (current IST
+ * month — re-fetched each time the sheet opens). Keyed on the outlet: switching outlet mid-fetch discards the old
+ * answer (it can never show on another outlet). `result` null = loading. Never blocks the capture form.
+ * Gated on /api/sales/me `visibilityGuideEnabled` (session-cached): `false` → NO guide request, nothing rendered;
+ * `true` or absent (older API) / failed read → fetch as before.
+ */
+const GUIDE_OFF: SalesGuideResult = { kind: 'none' };
+
+/**
+ * The rep's guide + D-F6 month rollover: the guide is for the IST month it was fetched in. When the page comes back
+ * (visibilitychange -> visible, window focus) or right before a submit, a guide whose month is no longer the current
+ * IST month is re-fetched SILENTLY (the old card stays until the new answer lands) and the card then says
+ * "Guide updated for <Mon YYYY>". Never blocks the capture.
+ */
+function useSalesOutletGuide(outletId: string) {
+  const [attempt, setAttempt] = useState(0);
+  const [state, setState] = useState<GuideState | null>(null);
+  /** Silent re-fetch counter (month rollover) — unlike `attempt`, it does not blank the card while loading. */
+  const [refresh, setRefresh] = useState(0);
+  /** The month the card was updated to by a rollover re-fetch (shown as "Guide updated for …"). */
+  const [updatedFor, setUpdatedFor] = useState<string | null>(null);
+  // null = still reading sales/me; false = the flag said off; true = fetch the guide.
+  const [shouldFetch, setShouldFetch] = useState<boolean | null>(null);
+  useEffect(() => {
+    let live = true;
+    Promise.resolve()
+      .then(() => getSalesMe())
+      .then((env) => { if (live) setShouldFetch(readGuideEnabledFlag(env) !== false); })
+      .catch(() => { if (live) setShouldFetch(true); });
+    return () => { live = false; };
+  }, []);
+  useEffect(() => {
+    if (shouldFetch !== true) return;
+    let live = true; // an answer for a previous outlet / attempt (or after close) is dropped
+    Promise.resolve()
+      .then(() => fetchSalesOutletGuide(outletId))
+      .then((r) => { if (live) setState({ outletId, attempt, result: r }); })
+      .catch(() => {
+        if (live) setState({ outletId, attempt, result: { kind: 'error', error: GUIDE_LOAD_FAILED_MESSAGE } });
+      });
+    return () => { live = false; };
+  }, [outletId, attempt, shouldFetch]);
+  // Only THIS outlet's answer for THIS attempt counts; anything else reads as loading (null).
+  const fetched = state && state.outletId === outletId && state.attempt === attempt ? state.result : null;
+  const result = shouldFetch === false ? GUIDE_OFF : fetched;
+  const retry = useCallback(() => { setUpdatedFor(null); setAttempt((a) => a + 1); }, []);
+  const shownMonth = fetched?.kind === 'ok' ? fetched.guide.month : null;
+
+  // D-F6 — silent re-fetch for a month rollover. Only a SUCCESSFUL answer replaces the card.
+  useEffect(() => {
+    if (refresh === 0 || shouldFetch !== true) return;
+    let live = true;
+    const before = shownMonth;
+    Promise.resolve()
+      .then(() => fetchSalesOutletGuide(outletId))
+      .then((r) => {
+        if (!live || r.kind !== 'ok') return;
+        setState({ outletId, attempt, result: r });
+        if (r.guide.month && r.guide.month !== before) setUpdatedFor(r.guide.month);
+      })
+      .catch(() => undefined); // the card keeps the guide it has; the next focus / submit checks again
+    return () => { live = false; };
+    // Only a new `refresh` tick starts this (the other values are read at that moment).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refresh]);
+  const shownMonthRef = useRef<string | null>(null);
+  shownMonthRef.current = shownMonth;
+  /** Re-fetch when the shown guide is for another month than the current IST month (a cheap no-op otherwise). */
+  const recheckMonth = useCallback(() => {
+    const m = shownMonthRef.current;
+    if (m && m !== istMonthKey(new Date())) setRefresh((n) => n + 1);
+  }, []);
+  useEffect(() => {
+    const onVisible = () => { if (document.visibilityState === 'visible') recheckMonth(); };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', recheckMonth);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', recheckMonth);
+    };
+  }, [recheckMonth]);
+  // A note for another outlet / an older answer never shows.
+  const updatedNote = updatedFor && shownMonth === updatedFor ? updatedFor : null;
+
+  // While the flag is still being read nothing shows (a guide-off client never sees a loading line).
+  return { result, retry, checking: shouldFetch === null, recheckMonth, updatedNote };
+}
+
+/**
+ * U-F5 — the space the guide card takes while it loads / fails / shows a 1-photo guide, so the camera fields below do
+ * not jump when it arrives (a 2-photo guide or a campaign only grows it). Only while a guide is expected (sales/me
+ * said on / unknown) — a client without a guide reserves nothing.
+ */
+export const GUIDE_CARD_RESERVED_CLASS = 'min-h-[6.5rem]';
+
+/** The guide card above the form: loading · failure (+ Retry, never blank) · the guide · nothing (no guide). */
+function SalesGuideCard({ result, onRetry, updatedNote }: { result: SalesGuideResult | null; onRetry: () => void; updatedNote?: string | null }) {
+  // The loading line appears only after a short delay, so a fast "no guide" answer (every client without a guide)
+  // shows nothing at all instead of a flash.
+  const loading = result === null;
+  const [showLoading, setShowLoading] = useState(false);
+  useEffect(() => {
+    if (!loading) return;
+    const t = setTimeout(() => setShowLoading(true), GUIDE_LOADING_DELAY_MS);
+    return () => { clearTimeout(t); setShowLoading(false); };
+  }, [loading]);
+  if (loading) {
+    // U-F5: a fixed-height placeholder from the first frame (the loading words appear after the short delay).
+    return (
+      <div role="status" aria-live="polite" aria-busy="true" data-testid="guide-card-placeholder"
+        className={`mb-4 ${GUIDE_CARD_RESERVED_CLASS} rounded-xl border border-gray-200 bg-gray-50 px-3 py-2.5`}>
+        {showLoading && (
+          <span data-testid="guide-card-loading" className="flex items-center gap-2 text-xs text-gray-500">
+            <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden />
+            Loading what to photograph…
+          </span>
+        )}
+      </div>
+    );
+  }
+  if (result.kind === 'none') return null;
+  if (result.kind === 'error') {
+    return (
+      <div role="alert" data-testid="guide-card-error" className={`mb-4 ${GUIDE_CARD_RESERVED_CLASS} flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-800`}>
+        <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" aria-hidden />
+        <span className="min-w-0">
+          {GUIDE_LOAD_FAILED_MESSAGE}
+          {/* The server's own reason (e.g. "This outlet is not within your team.") — never swallowed. */}
+          {result.error && result.error !== GUIDE_LOAD_FAILED_MESSAGE ? ` — ${result.error}` : ''}
+        </span>
+        <span aria-hidden className="text-amber-400">·</span>
+        <button
+          type="button"
+          onClick={onRetry}
+          aria-label="Retry loading the guide"
+          className="ml-auto inline-flex items-center gap-1 shrink-0 rounded-lg px-2 py-1 font-semibold text-[var(--brand-primary)] hover:bg-white/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand-primary)]"
+        >
+          <RefreshCw className="h-3.5 w-3.5" aria-hidden /> Retry
+        </button>
+      </div>
+    );
+  }
+  return (
+    <>
+      {updatedNote && (
+        <p role="status" data-testid="guide-card-updated" className="mb-2 text-xs font-medium text-[var(--brand-primary)]">
+          Guide updated for {guideMonthLabel(updatedNote)}
+        </p>
+      )}
+      <GuideExpectation guide={result.guide} variant="rep" />
+    </>
+  );
+}
 
 export function VisibilityCaptureSheet({
   outlet,
@@ -125,6 +299,9 @@ export function VisibilityCaptureSheet({
   // "Distance from outlet" line. distanceMeters null = the fence doesn't apply (no outlet coordinates, fence off) →
   // plain "location captured". A FAILED check (offline / 429 / 403 / 5xx) REJECTS → "Couldn't check the distance…".
   const outletId = outlet.outletId;
+  // Visibility Guide (guide-enabled clients only; every other client gets `none` → nothing rendered).
+  const guideLoad = useSalesOutletGuide(outletId);
+  const guide = guideLoad.result?.kind === 'ok' ? guideLoad.result.guide : null;
   const measureFenceDistance = useCallback(async (fix: { lat: number; lng: number; accuracy?: number }) => {
     const res = await visibilityApi.getFenceDistance({
       outletId,
@@ -176,6 +353,8 @@ export function VisibilityCaptureSheet({
    * here lets the renderer show the error inline (its `onSubmit` contract).
    */
   const handleSubmit = async (formValues: Record<string, unknown>) => {
+    // D-F6: a guide from last month is refreshed (silently — never blocks this submit).
+    guideLoad.recheckMonth();
     setSubmitting(true);
     try {
       // Location gate: a fresh check right before sending; its fix travels as this request's location (captureGeo),
@@ -276,6 +455,9 @@ export function VisibilityCaptureSheet({
               </p>
             )}
             <div hidden={locationGate.blocking} data-testid="visibility-form-area">
+            {!guideLoad.checking && (
+              <SalesGuideCard result={guideLoad.result} onRetry={guideLoad.retry} updatedNote={guideLoad.updatedNote} />
+            )}
             {loadError ? (
               // OUTAGE — the load failed. Distinct from "nothing configured": offer a retry.
               <div
@@ -333,6 +515,8 @@ export function VisibilityCaptureSheet({
                 captureHold={locationSetting.captureHold}
                 // "Distance from outlet" under each fenced photo — the server fence's own number, never ±accuracy.
                 measureFenceDistance={measureFenceDistance}
+                // Visibility Guide: the per-photo "Expected: …" line (display only; null = no guide).
+                guide={guide}
               />
             )}
             </div>

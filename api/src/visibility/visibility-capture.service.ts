@@ -3,7 +3,9 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { Prisma, VisibilityCaptureStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -82,6 +84,18 @@ import {
   withVisibilityProgramWhere,
 } from './visibility-scope.helper';
 
+import { istMonthKey } from '../common/ist-date';
+import { guidePhotoFields, isGuideFolderKey } from './visibility-guide.read';
+import { VisibilityGuideService } from './visibility-guide.service';
+import { isGuideMediaKey } from './visibility-guide.resolve';
+import type { GuideResolution } from './visibility-guide.types';
+
+/** 400 text when a capture photo field holds a Visibility Guide reference image key (prefixed with the field label). */
+/** 503 text when the guide read fails (the rep sheet shows "Couldn't load the guide · Retry"; capture is never blocked). */
+export const GUIDE_UNAVAILABLE_MESSAGE = "The guide couldn't load right now — try again.";
+
+export const GUIDE_IMAGE_AS_PHOTO_MESSAGE = 'That photo is a guide reference image — take a new photo';
+
 /** 409 text when a resubmit lost a race with a review of the same capture (lost-update guard). */
 export const CAPTURE_JUST_REVIEWED_MESSAGE = 'This visit was just reviewed — reload';
 
@@ -152,12 +166,15 @@ interface CaptureGeo {
  */
 @Injectable()
 export class VisibilityCaptureService {
+  private readonly guideLogger = new Logger('VisibilityGuideRead');
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly storage: StorageService,
     private readonly tenant: TenantService,
     private readonly tenantSettings: TenantSettingsService,
     private readonly media: VisibilityMediaService,
+    private readonly guide: VisibilityGuideService,
   ) {}
 
   // ── Gates ─────────────────────────────────────────────────────────────────
@@ -560,6 +577,57 @@ export class VisibilityCaptureService {
     };
   }
 
+  // ── Visibility Guide: "What to photograph this month" (display only — D1/D2) ─────────
+
+  /**
+   * GET sales/outlets/:outletId/guide — what the rep is expected to photograph at this outlet in the CURRENT IST month.
+   * Gated like the capture path (enabled + PHOTO_APPROVAL → 403 otherwise) and like the outlet card (a sales user + the
+   * outlet in the caller's team → 403 "This outlet is not within your team."; unknown / removed → 404).
+   * `{ guide: null }` when the client has no ENABLED guide (the app shows nothing); otherwise the resolver output for the
+   * outlet's LIVE state / programme / sub-programme and the photos the active form asks of this outlet (visible +
+   * required, in form order). Never blocks capture and never feeds approval.
+   */
+  async getOutletGuide(user: JwtPayload, outletId: string): Promise<{ guide: GuideResolution | null }> {
+    await this.assertEnabled(user.clientId);
+    await this.assertPhotoMode(user.clientId);
+    const caller = await this.requireCallerSalesUser(user);
+    const reach = await this.reachOutletIds(user.clientId, caller.id);
+    if (!reach.has(outletId)) {
+      throw new ForbiddenException('This outlet is not within your team.');
+    }
+    const outlet = await this.prisma.outlet.findFirst({
+      where: { id: outletId, clientId: user.clientId, deletedAt: null },
+      select: { id: true, state: true, programName: true, programCategory: true },
+    });
+    if (!outlet) throw new NotFoundException('Outlet not found.');
+
+    // D-F3: a failed guide read is CONTAINED — a clean 503 the sheet already shows as "Couldn't load the guide · Retry"
+    // (never a raw 500, never a silent "no guide"); logged as an error. Access errors above are untouched.
+    try {
+      // Cheap cached check first, so a client without an enabled guide (Deoleo) never reads the form for this.
+      if (!(await this.guide.isGuideEnabled(user.clientId))) return { guide: null };
+      const form = await this.prisma.visibilityForm.findUnique({
+        where: { clientId: user.clientId },
+        select: { formSchema: true },
+      });
+      const schema = (form?.formSchema ?? null) as unknown as VisibilityFormSchema | null;
+      const fields = guidePhotoFields(schema, outletContextValues(outlet), {});
+      // Cached per client (60 s, busted on guide writes); null if the guide was switched off in between.
+      const guide = await this.guide.resolveForOutlet(
+        user.clientId,
+        { state: outlet.state, programName: outlet.programName, programCategory: outlet.programCategory },
+        istMonthKey(new Date()),
+        fields,
+      );
+      return { guide };
+    } catch (err) {
+      this.guideLogger.error(
+        `Visibility guide read failed for client ${user.clientId}, outlet ${outletId}: ${(err as Error)?.message ?? err}`,
+      );
+      throw new ServiceUnavailableException(GUIDE_UNAVAILABLE_MESSAGE);
+    }
+  }
+
   // ── Sales photo view (tenant-scoped: visibilityConfig.salesPhotoViewLevels) ──────────
 
   /** The caller's level is listed in the tenant's salesPhotoViewLevels (absent / empty = OFF). */
@@ -761,6 +829,9 @@ export class VisibilityCaptureService {
     if (viewLevels.length === 0) return; // feature OFF for this tenant → unchanged
     const deny = () => new ForbiddenException(NO_PHOTO_ACCESS);
     if (key.includes('..')) throw deny();
+    // Visibility Guide reference images (`visibility-media/<own client>/guide/…`) are shown to every rep of the tenant
+    // (capture card + per-photo "Expected" line) — never a capture photo, so no team / month check applies.
+    if (isGuideMediaKey(key, user.clientId)) return;
 
     const { fieldIds, sampleKeys } = await this.photoFieldInfo(user.clientId);
     if (sampleKeys.has(key)) return;
@@ -1849,10 +1920,18 @@ export class VisibilityCaptureService {
       // extract the object key BEFORE the tenant-ownership check so a geotagged capture
       // is not rejected as "not a string".
       const key = readMediaValue(v).key;
-      if (!key.startsWith(tenantPrefix)) {
+      // D-F8: every path segment must be real — no "..", ".", or empty segment ("a//b", trailing "/"), so no key can
+      // dodge the tenant / guide-folder checks by path tricks (e.g. `<client>/./guide/…` or `<client>//guide/…`).
+      const badSegment = key.split('/').some((seg) => seg === '' || seg === '.' || seg === '..');
+      if (!key.startsWith(tenantPrefix) || badSegment) {
         throw new BadRequestException(
           `Field "${f.label}" (${f.id}) references an invalid or cross-tenant media key.`,
         );
+      }
+      // Visibility Guide reference images are readable by every rep of the tenant (capture card / "Expected" line) —
+      // they must never be submitted as capture evidence. Any key in the guide folder (well-formed or not) is refused.
+      if (isGuideFolderKey(key) || key.startsWith(`${tenantPrefix}guide/`)) {
+        throw new BadRequestException(`${f.label}: ${GUIDE_IMAGE_AS_PHOTO_MESSAGE}`);
       }
     }
   }

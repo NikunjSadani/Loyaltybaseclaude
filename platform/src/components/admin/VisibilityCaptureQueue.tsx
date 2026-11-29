@@ -21,7 +21,7 @@
  * It does NOT import the scheme feature.
  */
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   ClipboardList, AlertCircle, X, Loader2, MapPin, ExternalLink, History,
   Image as ImageIcon, XCircle, CheckCircle2, Filter, Copy, Check, ChevronRight,
@@ -50,6 +50,8 @@ import {
   type VisibilityPhotoDecision,
   type VisibilityRejectReasonCode,
 } from '@/lib/visibility-types';
+import type { GuideResolution } from '@/lib/visibility-guide-types';
+import { GuideExpectation, GuidePhotoExpectation, guideExtraRem } from '@/components/visibility/GuideExpectation';
 
 const STATUS_STYLES: Record<string, string> = {
   SUBMITTED: 'bg-amber-100 text-amber-700',
@@ -338,10 +340,19 @@ function PhotoFenceBadge({ status }: { status: PhotoFenceStatus }) {
  *   - sm+: 90vh minus the measured chrome (header ≈ 7.5rem, section title, caption,
  *     per-photo controls ≈ 3rem, decision bar ≈ 4rem, paddings), with a floor;
  *   - `tight` (duplicate-match flags or a rejection banner above the photos) takes
- *     another ~5rem off so the photos still end above the decision bar.
+ *     another ~5rem off so the photos still end above the decision bar;
+ *   - guide clients only (`guideExtraPx` > 0): the guide strip under the header + the tallest per-photo
+ *     "Expected" line, MEASURED (ResizeObserver; the line-count estimate until layout is known), come off too —
+ *     via a CSS variable (`photoHeightStyle`). 0 (no guide) → the classes below are byte-identical to before.
  * The decision bar is ALSO sticky, so it stays reachable whatever the content height.
  */
-function photoHeightClass(single: boolean, tight: boolean): string {
+export function photoHeightClass(single: boolean, tight: boolean, guideExtraPx = 0): string {
+  if (guideExtraPx > 0) {
+    // Same phone height + floor; the sm+ height comes from --guide-photo-h (photoHeightStyle).
+    return single
+      ? 'h-[45vh] sm:h-[var(--guide-photo-h)] min-h-[12rem]'
+      : 'h-[40vh] sm:h-[var(--guide-photo-h)] min-h-[10rem]';
+  }
   if (single) {
     return tight
       ? 'h-[45vh] sm:h-[calc(90vh-24rem)] min-h-[12rem]'
@@ -352,10 +363,22 @@ function photoHeightClass(single: boolean, tight: boolean): string {
     : 'h-[40vh] sm:h-[calc(90vh-23rem)] min-h-[10rem]';
 }
 
+/** sm+ photo height for a guide client: the usual chrome (rem, as above) minus the guide's measured px. */
+export function photoHeightStyle(single: boolean, tight: boolean, guideExtraPx = 0): CSSProperties | undefined {
+  if (guideExtraPx <= 0) return undefined;
+  const chromeRem = single ? (tight ? 24 : 19) : (tight ? 28 : 23);
+  return { ['--guide-photo-h' as string]: `calc(90vh - ${chromeRem}rem - ${Math.ceil(guideExtraPx)}px)` } as CSSProperties;
+}
+
 function PhotoCard({
   media: m, outletName, single, tight, showReview, reviewable, busy, disabled, onReview, captureRejected = false,
+  guide = null, guideExtraPx = 0,
 }: {
   media: VisibilityMediaRef;
+  /** Visibility Guide (guide clients only): this photo's own "Expected" line, matched by fieldId. */
+  guide?: GuideResolution | null;
+  /** Guide space (px, measured) for the tight height rule (0 = no guide → heights unchanged). */
+  guideExtraPx?: number;
   /** The WHOLE capture was rejected (reject-all) → a rejected photo's chip reads "Rejected", not "Needs re-take". */
   captureRejected?: boolean;
   outletName: string;
@@ -376,7 +399,8 @@ function PhotoCard({
 }) {
   const href = rewriteMediaViewPath(m.viewPath);
   const geo = m.geo;
-  const imgHeight = photoHeightClass(single, tight);
+  const imgHeight = photoHeightClass(single, tight, guideExtraPx);
+  const imgStyle = photoHeightStyle(single, tight, guideExtraPx);
   return (
     <figure
       className={`border border-gray-200 rounded-lg overflow-hidden flex flex-col bg-white ${single ? 'w-full max-w-4xl mx-auto' : 'w-full'}`}
@@ -392,6 +416,7 @@ function PhotoCard({
           alt={`${m.label} — ${outletName || 'outlet'}`}
           data-testid={`photo-img-${m.fieldId}`}
           className={`w-full ${imgHeight} object-contain`}
+          style={imgStyle}
         />
       </a>
       <figcaption className="px-3 py-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs border-t border-gray-100">
@@ -426,6 +451,11 @@ function PhotoCard({
           </span>
         )}
       </figcaption>
+      {guide && (
+        <div data-guide-photo-line>
+          <GuidePhotoExpectation guide={guide} fieldId={m.fieldId} className="px-3 pb-2" />
+        </div>
+      )}
       {showReview && (
         <PhotoReviewControls
           fieldId={m.fieldId}
@@ -798,6 +828,33 @@ function CaptureReview({
   const retakePhotos = detail?.status === 'CHANGES_REQUESTED'
     ? (detail.media ?? []).filter((m) => m.review?.status === 'REJECTED')
     : [];
+  // Visibility Guide (display only, D1): present only for guide-enabled clients; absent → nothing rendered.
+  const guide = detail?.guide ?? null;
+  // Height the guide takes: MEASURED (strip + tallest per-photo line) once laid out; the line-count estimate before.
+  const guideStripRef = useRef<HTMLDivElement>(null);
+  const photosRef = useRef<HTMLDivElement>(null);
+  const [guideMeasuredPx, setGuideMeasuredPx] = useState<number | null>(null);
+  useLayoutEffect(() => {
+    if (!guide || typeof ResizeObserver === 'undefined') return;
+    const strip = guideStripRef.current;
+    if (!strip) return;
+    const lines = Array.from(photosRef.current?.querySelectorAll<HTMLElement>('[data-guide-photo-line]') ?? []);
+    const measure = () => {
+      const stripH = strip.getBoundingClientRect().height;
+      if (!(stripH > 0)) return; // not laid out (hidden / no layout engine) → keep the estimate
+      const lineH = lines.reduce((mx, l) => Math.max(mx, l.getBoundingClientRect().height), 0);
+      // + the strip's own top margin (mt-2 = 8 px, collapses outside the wrapper).
+      const total = Math.ceil(stripH + lineH + 8);
+      setGuideMeasuredPx((prev) => (prev === total ? prev : total));
+    };
+    const ro = new ResizeObserver(measure); // fires once on observe → the first measurement
+    ro.observe(strip);
+    lines.forEach((l) => ro.observe(l));
+    return () => ro.disconnect();
+  }, [guide, detail]);
+  const guideExtraPx = guide
+    ? (guideMeasuredPx ?? guideExtraRem(guide, (detail?.media ?? []).map((m) => m.fieldId)) * 16)
+    : 0;
   const tight = (detail?.duplicateMatches.length ?? 0) > 0 ||
     (detail?.status === 'REJECTED' && !!(detail.rejectionReason || detail.rejectionReasonCode)) ||
     retakePhotos.length > 0;
@@ -857,6 +914,17 @@ function CaptureReview({
                 <strong className="text-teal-900">{detail.outletZone || '—'}</strong>
               </span>
             </div>
+            {guide && (
+              <div ref={guideStripRef} data-testid="guide-strip-measure">
+                <GuideExpectation guide={guide} variant="reviewer" />
+              </div>
+            )}
+            {!guide && detail.guideError === true && (
+              // D-F3: the guide read failed server-side — say so (small, never blocks the review).
+              <p role="status" data-testid="guide-review-load-error" className="mt-2 text-xs text-amber-700">
+                Guide couldn&apos;t load — review as usual; reopen the capture to try again.
+              </p>
+            )}
             <p className="mt-2 text-xs text-gray-500 flex flex-wrap items-center gap-x-3 gap-y-1">
               <span>Window <span className="font-mono text-gray-700">{detail.windowKey}</span> · v{detail.currentVersion}</span>
               <span>Rep <span className="font-mono text-gray-700">{detail.submittedBy?.employeeCode ?? '—'}</span></span>
@@ -922,6 +990,7 @@ function CaptureReview({
         {detail.media.length > 0 && (
           <Section title={`Photos (${detail.media.length})`}>
             <div
+              ref={photosRef}
               data-testid="capture-review-photos"
               className={!multiPhoto ? 'flex justify-center' : detail.media.length >= 3 ? 'grid grid-cols-1 md:grid-cols-3 gap-4' : 'grid grid-cols-1 md:grid-cols-2 gap-4'}
             >
@@ -939,6 +1008,8 @@ function CaptureReview({
                   disabled={busy || (photoBusy != null && photoBusy !== m.fieldId)}
                   onReview={reviewPhoto}
                   captureRejected={detail.status === 'REJECTED'}
+                  guide={guide}
+                  guideExtraPx={guideExtraPx}
                 />
               ))}
             </div>

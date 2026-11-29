@@ -3,6 +3,7 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { Prisma, VisibilityCaptureStatus } from '@prisma/client';
@@ -42,6 +43,10 @@ import {
 } from './visibility-review-events';
 import { isImportedVisibilityCapture } from './visibility-portal-go-live';
 import { windowClosedSafe } from './visibility-metrics';
+import { guidePhotoFields } from './visibility-guide.read';
+import { VisibilityGuideService } from './visibility-guide.service';
+import { isGuideMonth } from './visibility-guide.resolve';
+import type { GuideResolution } from './visibility-guide.types';
 
 /** 409 text when a review lost a race with another change to the same capture (L2). */
 export const CAPTURE_CHANGED_MESSAGE = 'This visit was just changed by someone else — reload';
@@ -86,10 +91,13 @@ function outletProgram(
  */
 @Injectable()
 export class VisibilityReviewService {
+  private readonly guideLogger = new Logger('VisibilityGuideRead');
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly tenant: TenantService,
     private readonly tenantSettings: TenantSettingsService,
+    private readonly guide: VisibilityGuideService,
   ) {}
 
   private assertGifsy(user: JwtPayload): void {
@@ -501,6 +509,20 @@ export class VisibilityReviewService {
       capture.currentVersion,
       imported,
     );
+    // Visibility Guide (display only, D1/D2): what this outlet was expected to photograph in the CAPTURE's month.
+    // Only for a client with an ENABLED guide — every other client gets no `guide` key (Deoleo byte-identical).
+    // D-F3: a failed guide read never fails the review detail — the guide is omitted and `guideError: true` tells the
+    // dialog to show "Guide couldn't load" (logged as an error; never a silent omission).
+    let guide: GuideResolution | null = null;
+    let guideError = false;
+    try {
+      guide = await this.captureGuide(capture, captureOutlet, schema);
+    } catch (err) {
+      guideError = true;
+      this.guideLogger.error(
+        `Visibility guide read failed for client ${capture.clientId}, capture ${capture.id}: ${(err as Error)?.message ?? err}`,
+      );
+    }
 
     return {
       capture: {
@@ -527,8 +549,36 @@ export class VisibilityReviewService {
         // CURRENT version (header "Reviewed by <name> on <date>"; null = not reviewed yet).
         reviewHistory,
         lastReview,
+        ...(guide ? { guide } : {}),
+        ...(guideError ? { guideError: true } : {}),
       },
     };
+  }
+
+  /**
+   * The guide resolution for one capture: month = `windowKey.slice(0,7)` (the capture's own month — D4: past months
+   * keep their rule), the outlet's LIVE state / programme / sub-programme, and the CAMERA fields that apply to this
+   * capture (visible AND required-or-present, in form order) against its own form snapshot. null = no enabled guide.
+   */
+  private async captureGuide(
+    capture: { clientId: string; windowKey: string; formValues: Prisma.JsonValue | null },
+    outlet: { programName: string | null; programCategory: string | null; state?: string | null } | null | undefined,
+    schema: VisibilityFormSchema | null,
+  ): Promise<GuideResolution | null> {
+    const month = typeof capture.windowKey === 'string' ? capture.windowKey.slice(0, 7) : '';
+    if (!isGuideMonth(month)) return null; // windowKey is always YYYY-MM-Pn; never 500 the review detail on a bad row
+    const stored =
+      capture.formValues && typeof capture.formValues === 'object' && !Array.isArray(capture.formValues)
+        ? (capture.formValues as Record<string, unknown>)
+        : {};
+    const evalValues = { ...stored, ...outletContextValues({ programCategory: outlet?.programCategory ?? null }) };
+    // Cached per client (60 s, busted on guide writes); null = no / disabled guide → no `guide` key.
+    return this.guide.resolveForOutlet(
+      capture.clientId,
+      { state: outlet?.state ?? null, programName: outlet?.programName ?? null, programCategory: outlet?.programCategory ?? null },
+      month,
+      guidePhotoFields(schema, evalValues, stored),
+    );
   }
 
   /**

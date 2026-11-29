@@ -133,6 +133,8 @@ function fakePrisma() {
     visibilityImageHash: { findMany: async () => [] },
     visibilityForm: { findUnique: async () => ({ formSchema: { fields: [{ id: 'w1', type: 'CAMERA', label: 'Window', required: true, order: 1 }] } }) },
     visibilityFormVersion: { findMany: async () => [] },
+    // No Visibility Guide row (D10 column absent — counts are display-independent either way).
+    visibilityGuide: { findUnique: async () => null },
     client: { findUnique: async () => null },
     clientDomain: { findMany: async () => [{ domain: 'rewards.example.in', isPrimary: true }] },
     channelPartner: { findMany: async () => [] },
@@ -143,7 +145,7 @@ function fakePrisma() {
 }
 
 const CONFIG = { geoFence: { radiusMeters: 50 }, frequencyPerMonth: 1, outletScope: ['RET'], programs: [], subPrograms: [] };
-const tenant = { resolveVisibilityEnabled: async () => true };
+const tenant = { resolveVisibilityEnabled: async () => true, resolveVisibilityCaptureMode: async () => 'PHOTO_APPROVAL' };
 const settings = { getEffectiveSettings: async () => ({ visibilityConfig: CONFIG }) };
 const gifsy: JwtPayload = { sub: 'g', role: 'GIFSY_ADMIN', clientId: T, phone: '', name: '' };
 const clientAdmin: JwtPayload = { sub: 'c', role: 'CLIENT_ADMIN', clientId: T, phone: '', name: '' };

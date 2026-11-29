@@ -51,6 +51,8 @@ import {
 } from '@/lib/visibility-types';
 import { acquirePreciseFix, type PreciseWatchHandle } from '@/lib/geo-acquire';
 import { distanceFromOutletLabel } from '@/lib/geo-distance';
+import type { GuideResolution } from '@/lib/visibility-guide-types';
+import { GuidePhotoExpectation } from '@/components/visibility/GuideExpectation';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Props contract (implemented EXACTLY so the sales stream can code against it)
@@ -125,6 +127,13 @@ export interface VisibilityCaptureFormProps {
    * never shown to the rep. Absent → no distance line.
    */
   measureFenceDistance?: (fix: GpsCapture) => Promise<FenceDistance>;
+  /**
+   * VISIBILITY GUIDE (display only — D1/D2; guide-enabled clients only): the resolved guide for this outlet. Each
+   * CAMERA field mapped to a guide slot (by fieldId) shows its "Expected: …" line + reference thumbnail next to the
+   * existing instruction / sample. Absent / null → nothing rendered (every other client unchanged). Never affects
+   * validation or submit.
+   */
+  guide?: GuideResolution | null;
 }
 
 /** The server fence's answer for one fix (see `measureFenceDistance`). */
@@ -342,6 +351,7 @@ export function VisibilityCaptureForm({
   cameraPaused = false,
   captureHold = false,
   measureFenceDistance,
+  guide = null,
 }: VisibilityCaptureFormProps) {
   const [values, setValues] = useState<Record<string, unknown>>(() => ({ ...(initialValues ?? {}) }));
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -625,6 +635,7 @@ export function VisibilityCaptureForm({
                   captureHold={captureHold}
                   markCapturePending={markCapturePending}
                   measureDistance={measuredIds.has(field.id) ? measureFenceDistance : undefined}
+                  guide={guide}
                 />
               </div>
             );
@@ -647,6 +658,7 @@ export function VisibilityCaptureForm({
             captureHold={captureHold}
             markCapturePending={markCapturePending}
             measureDistance={measuredIds.has(field.id) ? measureFenceDistance : undefined}
+            guide={guide}
           />
         );
       })}
@@ -723,6 +735,8 @@ interface FieldRendererProps {
   markCapturePending?: (fieldId: string, pending: boolean) => void;
   /** Display only: the server fence distance for this field's fix (fenced fields only; see fenceMeasuredFieldIds). */
   measureDistance?: (fix: GpsCapture) => Promise<FenceDistance>;
+  /** Visibility Guide (display only): drives this CAMERA field's "Expected: …" line. */
+  guide?: GuideResolution | null;
 }
 
 function FieldRenderer(props: FieldRendererProps) {
@@ -882,7 +896,7 @@ function Labeled({
 
 // ── Camera field (native rear-camera, instruction + sample thumbnail, D9/D16) ──
 
-function CameraField({ field, values, setValue, uploading, uploadFile, captureGps, preciseGps, requireLocation = false, cameraPaused = false, captureHold = false, markCapturePending, measureDistance, req }: FieldRendererProps & { req: boolean }) {
+function CameraField({ field, values, setValue, uploading, uploadFile, captureGps, preciseGps, requireLocation = false, cameraPaused = false, captureHold = false, markCapturePending, measureDistance, guide = null, req }: FieldRendererProps & { req: boolean }) {
   const inputRef = useRef<HTMLInputElement>(null);
   // Read back through readMediaValue so BOTH a legacy bare-key string and a per-photo
   // `{ key, geo }` value resolve to the same shape (full backward-compat).
@@ -999,6 +1013,7 @@ function CameraField({ field, values, setValue, uploading, uploadFile, captureGp
           className="mb-2 h-24 w-auto rounded-lg border border-gray-200 object-cover"
         />
       )}
+      {guide && <GuidePhotoExpectation guide={guide} fieldId={field.id} className="mb-2" />}
       {key ? (
         <div className="space-y-1.5">
           {/* Show the captured photo back to the rep (KYC-enrollment parity). Prefer the local blob

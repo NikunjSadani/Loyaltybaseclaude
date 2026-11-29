@@ -59,6 +59,14 @@ export class VisibilityCaptureController {
     return this.capture.getOutletStatus(user, outletId);
   }
 
+  // ── Visibility Guide: what to photograph at this outlet this month (display only) ──
+  // Static `sales/outlets/…` prefix: no collision with the admin `outlets` list or any `:id` route.
+  @Get('sales/outlets/:outletId/guide')
+  @RequirePermission('visibility:read')
+  outletGuide(@CurrentUser() user: JwtPayload, @Param('outletId') outletId: string) {
+    return this.capture.getOutletGuide(user, outletId);
+  }
+
   // ── One capture's CURRENT photos (sales photo view — tenant-scoped via salesPhotoViewLevels) ──
   // Static `sales/captures/…` prefix: never collides with the review controller's `captures/:id`.
   @Get('sales/captures/:captureId/photos')

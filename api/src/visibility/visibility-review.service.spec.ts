@@ -17,6 +17,8 @@ import { PrismaService } from '../prisma/prisma.service';
 import { TenantService } from '../tenant/tenant.service';
 import { TenantSettingsService } from '../tenant/tenant-settings.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
+import { VisibilityGuideService } from './visibility-guide.service';
+import { resolveGuideForOutlet } from './visibility-guide.read';
 
 const mockPrisma = {
   visibilityCapture: { findFirst: jest.fn(), findMany: jest.fn(), update: jest.fn(), count: jest.fn() },
@@ -32,6 +34,10 @@ const mockPrisma = {
   // Permanent review history (append-only) + reviewer-name fallback.
   visibilityReviewEvent: { createMany: jest.fn(), findMany: jest.fn() },
   user: { findMany: jest.fn() },
+  // Visibility Guide (display only): default = no guide row (dormant, Deoleo).
+  visibilityGuide: { findUnique: jest.fn() },
+  visibilityGuideVersion: { findMany: jest.fn() },
+  visibilityGuideCampaign: { findMany: jest.fn() },
   // Per-photo review persists the capture row + the version snapshot in one tx.
   $transaction: jest.fn(),
 };
@@ -74,6 +80,9 @@ describe('VisibilityReviewService', () => {
     mockPrisma.visibilityReviewEvent.createMany.mockResolvedValue({ count: 1 });
     mockPrisma.visibilityReviewEvent.findMany.mockResolvedValue([]);
     mockPrisma.user.findMany.mockResolvedValue([]);
+    mockPrisma.visibilityGuide.findUnique.mockResolvedValue(null);
+    mockPrisma.visibilityGuideVersion.findMany.mockResolvedValue([]);
+    mockPrisma.visibilityGuideCampaign.findMany.mockResolvedValue([]);
     // Run the review transaction against the same mock (tx === mockPrisma) so the existing
     // assertions on visibilityCapture.update.mock.calls still hold.
     mockPrisma.$transaction.mockImplementation((cb: (tx: typeof mockPrisma) => unknown) =>
@@ -86,6 +95,15 @@ describe('VisibilityReviewService', () => {
         { provide: PrismaService, useValue: mockPrisma },
         { provide: TenantService, useValue: mockTenant },
         { provide: TenantSettingsService, useValue: mockSettings },
+        // The guide read entry point, backed by the same Prisma mock (no cache) so each test sees its own guide rows.
+        {
+          provide: VisibilityGuideService,
+          useValue: {
+            resolveForOutlet: jest.fn((cid: string, o: never, m: string, f: never) =>
+              resolveGuideForOutlet(mockPrisma as never, cid, o, m, f),
+            ),
+          },
+        },
       ],
     }).compile();
     service = module.get(VisibilityReviewService);
@@ -178,6 +196,116 @@ describe('VisibilityReviewService', () => {
     expect(res.capture.duplicateMatches).toEqual([
       { hash: 'hashA', captureId: 'cap2', outletCode: 'OC2', windowKey: '2026-07-P1' },
     ]);
+  });
+
+  // ── Visibility Guide on the review detail (display only; dormant unless enabled) ──────────────
+  describe('adminGetCapture — capture.guide', () => {
+    const GRID = {
+      brands: [{ code: 'ADHO', name: 'ADHO' }, { code: 'CNO_BLUE', name: 'CNO Blue' }],
+      posmTypes: [{ code: 'WINDOW', label: 'Window' }, { code: 'SELF_TALKER', label: 'Self Talker' }],
+      images: { 'ADHO|SELF_TALKER': 'visibility-media/t1/guide/2026-12/adho.jpg' },
+      programmeRules: [{ id: 'priv', programName: 'SAMT', subProgram: 'Privilege', label: 'SAMT Privilege', posmType: 'SELF_TALKER', photoCount: 2 }],
+      stateRows: [{ label: 'Punjab', zone: 'North', outletStates: ['Punjab'], brands: { priv: ['ADHO', 'CNO_BLUE'] } }],
+    };
+    const CAPTURE = {
+      id: 'cap1', clientId: 't1', outletId: 'o1', windowKey: '2026-12-P1', status: 'SUBMITTED', formVersion: 1,
+      formValues: { p1: 'visibility-media/t1/2026-12/a.jpg', p2: 'visibility-media/t1/2026-12/b.jpg' }, photoReviews: null,
+      geoFenceOk: null, distanceMeters: null, captureLat: null, captureLng: null, captureAccuracy: null,
+      submissions: [], imageHashes: [], submittedBy: null, approvedBy: null,
+      outlet: { programName: 'SAMT', programCategory: 'Privilege', state: 'Punjab', zone: 'North' },
+    };
+    beforeEach(() => {
+      mockPrisma.visibilityImageHash.findMany.mockResolvedValue([]);
+      mockPrisma.visibilityCapture.findFirst.mockResolvedValue(CAPTURE);
+      mockPrisma.visibilityFormVersion.findUnique.mockResolvedValue({
+        formSchema: {
+          fields: [
+            { id: 'p1', type: 'CAMERA', label: 'Photo 1', required: true, order: 1 },
+            { id: 'p2', type: 'CAMERA', label: 'Photo 2', required: false, order: 2, requiredWhen: { fieldId: '__subProgram__', op: 'eq', value: 'Privilege' } },
+          ],
+        },
+      });
+    });
+
+    it('no guide row (Deoleo) → NO `guide` key, the detail keys are exactly as before, guide tables never read', async () => {
+      const res = await service.adminGetCapture(gifsy, 'cap1');
+      expect(res.capture).not.toHaveProperty('guide');
+      expect(Object.keys(res.capture).sort()).toEqual(
+        [
+          'id', 'clientId', 'outletId', 'windowKey', 'status', 'formVersion', 'formValues', 'photoReviews', 'geoFenceOk',
+          'distanceMeters', 'captureLat', 'captureLng', 'captureAccuracy', 'submissions', 'imageHashes', 'submittedBy',
+          'approvedBy', 'programName', 'programCategory', 'outletState', 'outletZone', 'imported', 'windowClosed', 'media',
+          'geo', 'geoFence', 'duplicateMatches', 'reviewHistory', 'lastReview',
+        ].sort(),
+      );
+      expect(mockPrisma.visibilityGuide.findUnique).toHaveBeenCalledWith({ where: { clientId: 't1' }, select: { enabled: true } });
+      expect(mockPrisma.visibilityGuideVersion.findMany).not.toHaveBeenCalled();
+      expect(mockPrisma.visibilityGuideCampaign.findMany).not.toHaveBeenCalled();
+    });
+
+    it('D-F3: the guide read throws → the review detail still answers, without `guide`, with `guideError: true` (logged)', async () => {
+      mockPrisma.visibilityGuide.findUnique.mockRejectedValue(new Error('relation "visibility_guides" does not exist'));
+      const log = jest.spyOn((service as unknown as { guideLogger: { error: () => void } }).guideLogger, 'error').mockImplementation(() => undefined);
+      const res = await service.adminGetCapture(gifsy, 'cap1');
+      expect(res.capture).not.toHaveProperty('guide');
+      expect((res.capture as { guideError?: boolean }).guideError).toBe(true);
+      expect(res.capture.media).toHaveLength(2); // everything else intact
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('capture cap1'));
+    });
+
+    it('no failure → no `guideError` key at all', async () => {
+      const res = await service.adminGetCapture(gifsy, 'cap1');
+      expect(res.capture).not.toHaveProperty('guideError');
+    });
+
+    it('a DISABLED guide row → still no `guide` key', async () => {
+      mockPrisma.visibilityGuide.findUnique.mockResolvedValue({ enabled: false });
+      mockPrisma.visibilityGuideVersion.findMany.mockResolvedValue([{ id: 'v1', validFromMonth: '2026-12', grid: GRID }]);
+      const res = await service.adminGetCapture(gifsy, 'cap1');
+      expect(res.capture).not.toHaveProperty('guide');
+    });
+
+    it('enabled guide → `guide` resolved for the CAPTURE month, live outlet state/programme, per-photo slots by field', async () => {
+      mockPrisma.visibilityGuide.findUnique.mockResolvedValue({ enabled: true });
+      mockPrisma.visibilityGuideVersion.findMany.mockResolvedValue([{ id: 'v1', validFromMonth: '2026-12', grid: GRID }]);
+      const res = await service.adminGetCapture(gifsy, 'cap1');
+      const guide = (res.capture as { guide?: any }).guide;
+      expect(guide).toMatchObject({ configured: true, month: '2026-12', versionId: 'v1', status: 'OK', message: null, stateLabel: 'Punjab', programmeLabel: 'SAMT Privilege' });
+      expect(guide.slots.map((s: any) => [s.fieldId, s.fieldLabel, s.expected.brandName, s.expected.imageKey])).toEqual([
+        ['p1', 'Photo 1', 'ADHO', 'visibility-media/t1/guide/2026-12/adho.jpg'],
+        ['p2', 'Photo 2', 'CNO Blue', null],
+      ]);
+      expect(guide.warnings).toEqual([]);
+      expect(mockPrisma.visibilityGuideVersion.findMany.mock.calls[0][0].where).toEqual({ clientId: 't1' });
+      // Display only: the rest of the detail is unchanged.
+      expect(res.capture.media).toHaveLength(2);
+      expect(res.capture.status).toBe('SUBMITTED');
+    });
+
+    it('enabled guide, capture month before the first version → NO_VERSION (the capture month, not today, is used)', async () => {
+      mockPrisma.visibilityGuide.findUnique.mockResolvedValue({ enabled: true });
+      mockPrisma.visibilityCapture.findFirst.mockResolvedValue({ ...CAPTURE, windowKey: '2026-11-P1' });
+      mockPrisma.visibilityGuideVersion.findMany.mockResolvedValue([{ id: 'v1', validFromMonth: '2026-12', grid: GRID }]);
+      const res = await service.adminGetCapture(gifsy, 'cap1');
+      const guide = (res.capture as { guide?: any }).guide;
+      expect(guide).toMatchObject({ month: '2026-11', status: 'NO_VERSION', message: 'No guide yet for Nov 2026 (guide starts Dec 2026)', slots: [] });
+    });
+
+    it('enabled guide, Privilege rule but the capture has 1 photo → count warning (amber in the dialog)', async () => {
+      mockPrisma.visibilityGuide.findUnique.mockResolvedValue({ enabled: true });
+      mockPrisma.visibilityCapture.findFirst.mockResolvedValue({
+        ...CAPTURE,
+        formValues: { p1: 'visibility-media/t1/2026-12/a.jpg' },
+        outlet: { ...CAPTURE.outlet, programCategory: 'Privilege' },
+      });
+      mockPrisma.visibilityFormVersion.findUnique.mockResolvedValue({
+        formSchema: { fields: [{ id: 'p1', type: 'CAMERA', label: 'Photo 1', required: true, order: 1 }] },
+      });
+      mockPrisma.visibilityGuideVersion.findMany.mockResolvedValue([{ id: 'v1', validFromMonth: '2026-12', grid: GRID }]);
+      const res = await service.adminGetCapture(gifsy, 'cap1');
+      const guide = (res.capture as { guide?: any }).guide;
+      expect(guide.warnings).toEqual(['Guide expects 2 photos; this capture has 1']);
+    });
   });
 
   // ── List ─────────────────────────────────────────────────────────────────────

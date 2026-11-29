@@ -16,6 +16,7 @@ import { StorageService } from '../storage/storage.service';
 import { TenantService } from '../tenant/tenant.service';
 import { TenantSettingsService } from '../tenant/tenant-settings.service';
 import { VisibilityMediaService } from './visibility-media.service';
+import { VisibilityGuideService } from './visibility-guide.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { currentWindowKey, windowsForMonth } from './visibility-window.helper';
 import { buildSalesCapturePhotos, mediaKeyRefWhere } from './visibility-sales-photos';
@@ -122,6 +123,8 @@ describe('Sales photo view (salesPhotoViewLevels)', () => {
         { provide: TenantService, useValue: mockTenant },
         { provide: TenantSettingsService, useValue: mockSettings },
         { provide: VisibilityMediaService, useValue: mockMedia },
+        // Not used by these paths (guide images are allowed by key shape alone); provided for DI.
+        { provide: VisibilityGuideService, useValue: { isGuideEnabled: jest.fn(), resolveForOutlet: jest.fn() } },
       ],
     }).compile();
     service = module.get(VisibilityCaptureService);
@@ -388,6 +391,23 @@ describe('Sales photo view (salesPhotoViewLevels)', () => {
     it('the form sample image → allowed without any capture lookup', async () => {
       await expect(service.assertSalesMediaAccess(user, 'visibility-media/t1/2026-01/sample.jpg')).resolves.toBeUndefined();
       expect(mockPrisma.visibilityCapture.findMany).not.toHaveBeenCalled();
+    });
+
+    it('Visibility Guide: an own-tenant guide image → allowed without any capture / form / reach lookup', async () => {
+      await expect(service.assertSalesMediaAccess(user, 'visibility-media/t1/guide/2026-12/abc.jpg')).resolves.toBeUndefined();
+      expect(mockPrisma.visibilityCapture.findMany).not.toHaveBeenCalled();
+      expect(mockPrisma.visibilityFormVersion.findMany).not.toHaveBeenCalled();
+      expect(mockPrisma.salesUserAssignment.findMany).not.toHaveBeenCalled();
+    });
+
+    it('Visibility Guide exception is ONLY for well-formed guide keys of the caller tenant', async () => {
+      mockPrisma.visibilityCapture.findMany.mockResolvedValue([]);
+      // Traversal / malformed guide paths fall through to the normal checks → 403.
+      await expect(service.assertSalesMediaAccess(user, 'visibility-media/t1/guide/../2026-11/x.jpg')).rejects.toThrow(ForbiddenException);
+      await expect(service.assertSalesMediaAccess(user, 'visibility-media/t1/guide/')).rejects.toThrow(ForbiddenException);
+      await expect(service.assertSalesMediaAccess(user, 'visibility-media/t1/guidex/a.jpg')).rejects.toThrow(ForbiddenException);
+      // A capture photo outside /guide/ is unaffected (still needs a current-month capture).
+      await expect(service.assertSalesMediaAccess(user, `visibility-media/t1/${CUR_MONTH}/guide.jpg`)).rejects.toThrow(ForbiddenException);
     });
 
     it('a substring look-alike in a row is not a match (exact key only) → 403', async () => {

@@ -17,6 +17,8 @@
  * backend enforces on submit — no React, no network, unit-testable.
  */
 
+import type { GuideResolution } from '@/lib/visibility-guide-types';
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Field-type palette — mirrors FORM_FIELD_TYPES in api/.../visibility-types.ts
 // ─────────────────────────────────────────────────────────────────────────────
@@ -891,6 +893,16 @@ export function reviewActionLabel(
 
 /** Single-capture detail (GET /captures/:id) — the admin approval drawer payload. */
 export interface VisibilityCaptureDetail extends VisibilityCapture {
+  /**
+   * Visibility Guide (display only — VISIBILITY-GUIDE-DESIGN.md §3): the expected POSM for this capture's month. Present
+   * ONLY for a client with an enabled guide; absent (Deoleo, …) → the review dialog renders nothing.
+   */
+  guide?: GuideResolution | null;
+  /**
+   * D-F3: true when the guide read FAILED for this detail (the guide is then omitted; the dialog says "Guide couldn't
+   * load"). Absent otherwise — never sent for a client without a guide.
+   */
+  guideError?: boolean;
   /** Permanent review timeline, newest first (absent on an older API). */
   reviewHistory?: VisibilityReviewEvent[];
   /** Imported old-app capture (photos under /vendor-import/) — reviewer = the old app, never an admin. */

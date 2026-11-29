@@ -38,4 +38,25 @@ describe('VisibilityAdminController.viewMedia headers', () => {
     expect(res.headers['Cache-Control']).toBe('no-store');
     expect(res.headers['Vary']).toBeUndefined();
   });
+
+  it('Visibility Guide image keys → private, max-age=86400 + Vary for EVERY role (access check still runs first)', async () => {
+    capture.salesMediaCacheable.mockResolvedValue(false);
+    for (const role of ['CLIENT_ADMIN', 'GIFSY_ADMIN', 'SALES_ISR']) {
+      const res = makeRes();
+      const key = 'visibility-media/t1/guide/2026-12/abc.jpg';
+      await ctrl.viewMedia({ ...user, role } as JwtPayload, key, res as never);
+      expect(capture.assertSalesMediaAccess).toHaveBeenLastCalledWith(expect.objectContaining({ role }), key, undefined);
+      expect(res.headers['Cache-Control']).toBe('private, max-age=86400');
+      expect(res.headers['Vary']).toBe('Cookie, Authorization');
+    }
+  });
+
+  it('non-guide keys never get the day-long cache (look-alikes / traversal included)', async () => {
+    capture.salesMediaCacheable.mockResolvedValue(false);
+    for (const key of ['visibility-media/t1/2026-12/guide.jpg', 'visibility-media/t1/guidex/a.jpg', 'visibility-media/t1/guide/../a.jpg', 'guide/visibility-media/t1/a.jpg']) {
+      const res = makeRes();
+      await ctrl.viewMedia({ ...user, role: 'CLIENT_ADMIN' }, key, res as never);
+      expect(res.headers['Cache-Control']).toBe('no-store');
+    }
+  });
 });

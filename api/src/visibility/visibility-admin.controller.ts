@@ -16,6 +16,7 @@ import { streamObjectResponse } from '../common/stream-object';
 import { VisibilityAdminService } from './visibility-admin.service';
 import { VisibilityMediaService } from './visibility-media.service';
 import { VisibilityCaptureService } from './visibility-capture.service';
+import { isGuideFolderKey } from './visibility-guide.read';
 import { CurrentUser, JwtPayload } from '../common/decorators/current-user.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
 import { RequirePermission } from '../common/decorators/require-permission.decorator';
@@ -81,7 +82,12 @@ export class VisibilityAdminController {
     // Sales roles on a sales-photo-view tenant: keys are immutable and access is re-checked on every request, so the
     // phone may keep its own private copy for 5 minutes (thumbnail → full view is one download). Everyone else: no-store
     // exactly as before.
-    if (await this.capture.salesMediaCacheable(user)) {
+    if (isGuideFolderKey(key)) {
+      // Visibility Guide reference images: immutable uuid keys shown on every capture card / review → a day-long
+      // PRIVATE copy for THIS session (access is re-checked on every fetch that reaches us). Guide keys only.
+      res.setHeader('Cache-Control', 'private, max-age=86400');
+      res.setHeader('Vary', 'Cookie, Authorization');
+    } else if (await this.capture.salesMediaCacheable(user)) {
       res.setHeader('Cache-Control', 'private, max-age=300');
       // The private copy belongs to THIS signed-in session — never reused for another cookie / bearer (N3).
       res.setHeader('Vary', 'Cookie, Authorization');

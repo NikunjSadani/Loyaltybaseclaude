@@ -20,6 +20,8 @@ import { isSelfOrDescendant } from './sales-hierarchy-access.helper';
 import { currentMonthKey } from '../targets/targets.helpers';
 import { currentWindowKey } from '../visibility/visibility-window.helper';
 import { visibilityOutOfScopeReason } from '../visibility/visibility-scope.helper';
+import { VisibilityGuideService } from '../visibility/visibility-guide.service';
+import { VisibilityMediaService } from '../visibility/visibility-media.service';
 
 const mockPrisma = {
   salesUser: { findFirst: jest.fn(), findMany: jest.fn() },
@@ -35,13 +37,17 @@ const mockPrisma = {
   kycSubmission: { findFirst: jest.fn() },
   // Current-window APPROVED captures for the VISIBILITY pseudo-KPI (team-view).
   visibilityCapture: { findMany: jest.fn() },
+  // Visibility Guide: /sales/me's `visibilityGuideEnabled` (REAL VisibilityGuideService over this mock; default = no row).
+  visibilityGuide: { findUnique: jest.fn() },
+  visibilityGuideVersion: { findMany: jest.fn() },
+  visibilityGuideCampaign: { findMany: jest.fn() },
 };
 
 // TenantService.resolveClient feeds the DB-backed feature blob into /sales/me
 // (§A-DOMAIN "P5"). resolveVisibilityEnabled gates the VISIBILITY pseudo-KPI (default OFF so
 // the pre-visibility team-view tests stay byte-identical).
 const TENANT_FEATURES = { salesTeamApp: true, walletModule: true };
-const mockTenant = { resolveClient: jest.fn(), resolveVisibilityEnabled: jest.fn() };
+const mockTenant = { resolveClient: jest.fn(), resolveVisibilityEnabled: jest.fn(), resolveVisibilityCaptureMode: jest.fn() };
 
 // TenantSettingsService.getEffectiveSettings supplies the visibilityConfig (outletScope +
 // frequencyPerMonth) the team-view reads when visibility is enabled.
@@ -63,14 +69,21 @@ describe('SalesService', () => {
     mockTenant.resolveClient.mockResolvedValue({ features: TENANT_FEATURES });
     // Default: visibility OFF → the VISIBILITY pseudo-KPI is absent everywhere (byte-identical).
     mockTenant.resolveVisibilityEnabled.mockResolvedValue(false);
+    mockTenant.resolveVisibilityCaptureMode.mockResolvedValue('PHOTO_APPROVAL');
     mockTenantSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: VIS_CONFIG });
     mockPrisma.visibilityCapture.findMany.mockResolvedValue([]);
+    mockPrisma.visibilityGuide.findUnique.mockResolvedValue(null);
+    mockPrisma.visibilityGuideVersion.findMany.mockResolvedValue([]);
+    mockPrisma.visibilityGuideCampaign.findMany.mockResolvedValue([]);
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         SalesService,
         { provide: PrismaService, useValue: mockPrisma },
         { provide: TenantService, useValue: mockTenant },
         { provide: TenantSettingsService, useValue: mockTenantSettings },
+        // The REAL guide service (its 60 s per-client cache included); media is unused by isGuideEnabled.
+        VisibilityGuideService,
+        { provide: VisibilityMediaService, useValue: {} },
       ],
     }).compile();
     service = module.get(SalesService);
@@ -1159,7 +1172,49 @@ describe('SalesService', () => {
         employeeCode: 'XSR-M001', role: 'SALES_ISR', roleLabel: 'Executive Sales Representative',
         level: 5, region: 'West', zone: 'Z1', name: 'Anita Rep', phone: '9900000041',
         features: TENANT_FEATURES,
+        visibilityGuideEnabled: false,
       });
+    });
+
+    it('visibilityGuideEnabled: Deoleo (visibility OFF) → false with NO guide-table query at all (D-F3)', async () => {
+      mockPrisma.salesUser.findFirst.mockResolvedValue(null);
+      expect((await service.getMe(caller)).visibilityGuideEnabled).toBe(false);
+      expect((await service.getMe(caller)).visibilityGuideEnabled).toBe(false);
+      expect(mockPrisma.visibilityGuide.findUnique).not.toHaveBeenCalled();
+      expect(mockPrisma.visibilityGuideVersion.findMany).not.toHaveBeenCalled();
+      expect(mockPrisma.visibilityGuideCampaign.findMany).not.toHaveBeenCalled();
+    });
+
+    it('visibilityGuideEnabled: visibility ON but no guide row → false, ONE cached guide-row read, no version/campaign reads', async () => {
+      mockTenantSettings.getEffectiveSettings.mockResolvedValue({ visibilityEnabled: true, visibilityConfig: VIS_CONFIG });
+      mockPrisma.salesUser.findFirst.mockResolvedValue(null);
+      expect((await service.getMe(caller)).visibilityGuideEnabled).toBe(false);
+      expect((await service.getMe(caller)).visibilityGuideEnabled).toBe(false); // second open: served from the cache
+      expect(mockPrisma.visibilityGuide.findUnique).toHaveBeenCalledTimes(1);
+      expect(mockPrisma.visibilityGuide.findUnique).toHaveBeenCalledWith({ where: { clientId: 'deoleo' }, select: { enabled: true } });
+      expect(mockPrisma.visibilityGuideVersion.findMany).not.toHaveBeenCalled();
+      expect(mockPrisma.visibilityGuideCampaign.findMany).not.toHaveBeenCalled();
+    });
+
+    it('visibilityGuideEnabled: a DISABLED guide → false; an ENABLED guide → true', async () => {
+      mockTenantSettings.getEffectiveSettings.mockResolvedValue({ visibilityEnabled: true, visibilityConfig: VIS_CONFIG });
+      mockPrisma.salesUser.findFirst.mockResolvedValue(null);
+      mockPrisma.visibilityGuide.findUnique.mockResolvedValue({ enabled: false });
+      expect((await service.getMe({ ...caller, clientId: 'c-off' })).visibilityGuideEnabled).toBe(false);
+      mockPrisma.visibilityGuide.findUnique.mockResolvedValue({ enabled: true });
+      expect((await service.getMe({ ...caller, clientId: 'c-on' })).visibilityGuideEnabled).toBe(true);
+    });
+
+    it('visibilityGuideEnabled: a failed guide read never breaks /sales/me → null = unknown, never a silent false (logged as an error)', async () => {
+      mockTenantSettings.getEffectiveSettings.mockResolvedValue({ visibilityEnabled: true, visibilityConfig: VIS_CONFIG });
+      mockPrisma.salesUser.findFirst.mockResolvedValue(null);
+      mockPrisma.visibilityGuide.findUnique.mockRejectedValue(new Error('relation "visibility_guides" does not exist'));
+      const err = jest.spyOn((service as unknown as { logger: { error: () => void } }).logger, 'error').mockImplementation(() => undefined);
+      const res = await service.getMe(caller);
+      expect(res.visibilityGuideEnabled).toBeNull();
+      expect(res.features).toEqual(TENANT_FEATURES);
+      expect(err).toHaveBeenCalledWith(expect.stringContaining('client deoleo'));
+      expect(err).toHaveBeenCalledWith(expect.stringContaining('answering null (unknown)'));
     });
 
     it('includes the DB-backed tenant feature blob (resolveClient) on /sales/me', async () => {

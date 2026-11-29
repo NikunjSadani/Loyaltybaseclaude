@@ -16,9 +16,16 @@ import {
   ConflictException,
   ForbiddenException,
   NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { CAPTURE_JUST_REVIEWED_MESSAGE, VisibilityCaptureService, haversineMeters } from './visibility-capture.service';
+import {
+  CAPTURE_JUST_REVIEWED_MESSAGE,
+  GUIDE_IMAGE_AS_PHOTO_MESSAGE,
+  GUIDE_UNAVAILABLE_MESSAGE,
+  VisibilityCaptureService,
+  haversineMeters,
+} from './visibility-capture.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { StorageService } from '../storage/storage.service';
 import { TenantService } from '../tenant/tenant.service';
@@ -26,6 +33,9 @@ import { TenantSettingsService } from '../tenant/tenant-settings.service';
 import { VisibilityMediaService } from './visibility-media.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { windowKeyForDate } from './visibility-window.helper';
+import { istMonthKey } from '../common/ist-date';
+import { VisibilityGuideService } from './visibility-guide.service';
+import { loadEnabledGuide, resolveGuideForOutlet } from './visibility-guide.read';
 import { visibilityOutOfScopeReason } from './visibility-scope.helper';
 import { fenceDisplayMeters, fenceRawDistanceMeters, formatDistance, formatRadius, outsideFenceMessage } from './geo-fence.helper';
 
@@ -50,6 +60,10 @@ const mockPrisma = {
   // Permanent review history: submit / resubmit append an event in the same tx.
   visibilityReviewEvent: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
   visibilityImageHash: { findMany: jest.fn() },
+  // Visibility Guide (rep read path) — set per test in the getOutletGuide block.
+  visibilityGuide: { findUnique: jest.fn() },
+  visibilityGuideVersion: { findMany: jest.fn() },
+  visibilityGuideCampaign: { findMany: jest.fn() },
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   $transaction: jest.fn((arg: any) =>
     typeof arg === 'function' ? arg(mockPrisma) : Promise.all(arg),
@@ -151,6 +165,16 @@ describe('VisibilityCaptureService', () => {
         { provide: TenantService, useValue: mockTenant },
         { provide: TenantSettingsService, useValue: mockSettings },
         { provide: VisibilityMediaService, useValue: mockMedia },
+        // The guide read entry point, backed by the same Prisma mock (no cache) so each test sees its own guide rows.
+        {
+          provide: VisibilityGuideService,
+          useValue: {
+            isGuideEnabled: jest.fn(async (cid: string) => (await loadEnabledGuide(mockPrisma as never, cid)) !== null),
+            resolveForOutlet: jest.fn((cid: string, o: never, m: string, f: never) =>
+              resolveGuideForOutlet(mockPrisma as never, cid, o, m, f),
+            ),
+          },
+        },
       ],
     }).compile();
     service = module.get(VisibilityCaptureService);
@@ -688,6 +712,71 @@ describe('VisibilityCaptureService', () => {
     expect(mockPrisma.visibilityReviewEvent.createMany.mock.calls[0][0].data).toEqual([
       expect.objectContaining({ captureId: 'cap1', version: 2, action: 'RESUBMITTED', statusAfter: 'SUBMITTED', windowKey: CUR_WINDOW }),
     ]);
+  });
+
+  // ── Visibility Guide reference images can never be capture evidence (security audit) ──────────
+  describe('guide reference image submitted as a capture photo', () => {
+    const GUIDE_KEY = 'visibility-media/t1/guide/2026-12/ref.jpg';
+
+    it('submit: a bare guide key → 400 with the plain message, nothing hashed or written', async () => {
+      await expect(
+        service.submitCapture(user, { outletId: 'o1', formValues: { ...nearFormValues, photo: GUIDE_KEY } }),
+      ).rejects.toThrow(`Shelf: ${GUIDE_IMAGE_AS_PHOTO_MESSAGE}`);
+      expect(mockStorage.openBoundedObject).not.toHaveBeenCalled();
+      expect(mockPrisma.visibilityCapture.create).not.toHaveBeenCalled();
+    });
+
+    it('submit: a geotagged { key, geo } guide value and a malformed guide-folder key → 400 as well', async () => {
+      for (const photo of [
+        { key: GUIDE_KEY, geo: { lat: 12.9001, lng: 77.5001, accuracy: 10 } },
+        'visibility-media/t1/guide/../2026-12/ref.jpg',
+      ]) {
+        await expect(
+          service.submitCapture(user, { outletId: 'o1', formValues: { ...nearFormValues, photo } }),
+        ).rejects.toThrow(BadRequestException);
+      }
+      expect(mockPrisma.visibilityCapture.create).not.toHaveBeenCalled();
+    });
+
+    it('D-F8 submit: any key with a "..", "." or empty segment → 400 (no path tricks around the tenant / guide checks)', async () => {
+      for (const photo of [
+        'visibility-media/t1/./guide/2026-12/ref.jpg',
+        'visibility-media/t1//guide/2026-12/ref.jpg',
+        'visibility-media/t1/u/../../t2/x.jpg',
+        'visibility-media/t1/u/2026-12/',
+        { key: 'visibility-media/t1/u//x.jpg', geo: { lat: 12.9001, lng: 77.5001, accuracy: 10 } },
+      ]) {
+        await expect(
+          service.submitCapture(user, { outletId: 'o1', formValues: { ...nearFormValues, photo } }),
+        ).rejects.toThrow('references an invalid or cross-tenant media key');
+      }
+      expect(mockStorage.openBoundedObject).not.toHaveBeenCalled();
+      expect(mockPrisma.visibilityCapture.create).not.toHaveBeenCalled();
+    });
+
+    it('resubmit: a guide key on the re-taken photo → 400, no new version', async () => {
+      mockPrisma.visibilityCapture.findFirst.mockImplementation((args: { where?: { status?: string } }) =>
+        Promise.resolve(
+          args?.where?.status === 'APPROVED'
+            ? null
+            : { id: 'cap1', status: 'REJECTED', outletId: 'o1', currentVersion: 1, windowKey: CUR_WINDOW },
+        ),
+      );
+      mockPrisma.visibilityCapture.findUnique.mockResolvedValue({ id: 'cap1', status: 'REJECTED', currentVersion: 1, windowKey: CUR_WINDOW });
+      await expect(
+        service.resubmitCapture(user, 'cap1', { formValues: { ...nearFormValues, photo: GUIDE_KEY } }),
+      ).rejects.toThrow(GUIDE_IMAGE_AS_PHOTO_MESSAGE);
+      expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
+      expect(mockPrisma.visibilityCaptureSubmission.create).not.toHaveBeenCalled();
+    });
+
+    it('a normal capture key whose file name merely contains "guide" is accepted', async () => {
+      const res = await service.submitCapture(user, {
+        outletId: 'o1',
+        formValues: { ...nearFormValues, photo: 'visibility-media/t1/2026-12/guide-shelf.jpg' },
+      });
+      expect(res.version).toBe(1);
+    });
   });
 
   describe('N1 — photo-view tenants: every photo must be taken in this visit', () => {
@@ -1537,6 +1626,108 @@ describe('VisibilityCaptureService', () => {
       await expect(service.getFenceDistance(user, { outletId: 'o1', ...FIX })).rejects.toThrow('This outlet is not within your team.');
       expect(mockPrisma.visibilityCapture.create).not.toHaveBeenCalled();
       expect(mockPrisma.auditLog.create).not.toHaveBeenCalled();
+    });
+  });
+
+  // ── Visibility Guide: GET sales/outlets/:outletId/guide (display only) ──────────────────────
+  describe('getOutletGuide (rep "What to photograph this month")', () => {
+    const MONTH = istMonthKey(new Date());
+    const nextMonth = (() => {
+      const [y, m] = MONTH.split('-').map(Number);
+      return m === 12 ? `${y + 1}-01` : `${y}-${String(m + 1).padStart(2, '0')}`;
+    })();
+    const GRID = {
+      brands: [{ code: 'ADHO', name: 'ADHO' }, { code: 'CNO_BLUE', name: 'CNO Blue' }],
+      posmTypes: [{ code: 'WINDOW', label: 'Window' }, { code: 'SELF_TALKER', label: 'Self Talker' }],
+      images: {},
+      programmeRules: [
+        { id: 'elite', subProgram: 'Elite', label: 'SAMT Elite', posmType: 'SELF_TALKER', photoCount: 1 },
+        { id: 'priv', subProgram: 'Privilege', label: 'SAMT Privilege', posmType: 'SELF_TALKER', photoCount: 2 },
+      ],
+      stateRows: [{ label: 'Delhi', outletStates: ['Delhi'], brands: { elite: ['ADHO'], priv: ['ADHO', 'CNO_BLUE'] } }],
+    };
+    const GUIDE_FORM = {
+      clientId: 't1', version: 5,
+      formSchema: {
+        captureGpsOnSubmit: false,
+        fields: [
+          { id: 'p2', type: 'CAMERA', label: 'Photo 2', required: false, order: 2, requiredWhen: { fieldId: '__subProgram__', op: 'eq', value: 'Privilege' } },
+          { id: 'p1', type: 'CAMERA', label: 'Photo 1', required: true, order: 1 },
+        ],
+      },
+    };
+    beforeEach(() => {
+      mockPrisma.visibilityGuide.findUnique.mockResolvedValue({ enabled: true });
+      mockPrisma.visibilityGuideVersion.findMany.mockResolvedValue([{ id: 'v1', validFromMonth: MONTH, grid: GRID }]);
+      mockPrisma.visibilityGuideCampaign.findMany.mockResolvedValue([]);
+      mockPrisma.visibilityForm.findUnique.mockResolvedValue(GUIDE_FORM);
+      mockPrisma.outlet.findFirst.mockResolvedValue({ id: 'o1', state: 'Delhi', programName: 'SAMT', programCategory: 'Privilege' });
+    });
+
+    it('resolves the CURRENT IST month for the outlet: slots follow the form order, required photos only', async () => {
+      const res = await service.getOutletGuide(user, 'o1');
+      expect(res.guide).toMatchObject({ configured: true, month: MONTH, status: 'OK', programmeLabel: 'SAMT Privilege', warnings: [] });
+      expect(res.guide!.slots.map((s) => [s.slot, s.fieldId, s.fieldLabel, s.expected.brandName])).toEqual([
+        [1, 'p1', 'Photo 1', 'ADHO'],
+        [2, 'p2', 'Photo 2', 'CNO Blue'],
+      ]);
+      expect(mockPrisma.outlet.findFirst.mock.calls[0][0].where).toEqual({ id: 'o1', clientId: 't1', deletedAt: null });
+      expect(mockPrisma.visibilityGuide.findUnique).toHaveBeenCalledWith({ where: { clientId: 't1' }, select: { enabled: true } });
+    });
+
+    it('an Elite outlet: the Privilege-only photo is not asked for → 1 slot, no warning', async () => {
+      mockPrisma.outlet.findFirst.mockResolvedValue({ id: 'o1', state: 'Delhi', programName: 'SAMT', programCategory: 'Elite' });
+      const res = await service.getOutletGuide(user, 'o1');
+      expect(res.guide!.slots.map((s) => [s.fieldId, s.expected.brandName])).toEqual([['p1', 'ADHO']]);
+      expect(res.guide!.warnings).toEqual([]);
+    });
+
+    it('guide starts next month → NO_VERSION message (never blank)', async () => {
+      mockPrisma.visibilityGuideVersion.findMany.mockResolvedValue([{ id: 'v1', validFromMonth: nextMonth, grid: GRID }]);
+      const res = await service.getOutletGuide(user, 'o1');
+      expect(res.guide).toMatchObject({ status: 'NO_VERSION', slots: [] });
+      expect(res.guide!.message).toMatch(/^No guide yet for .+ \(guide starts .+\)$/);
+    });
+
+    it('no guide row / disabled guide → { guide: null } and the guide tables + form are not read', async () => {
+      mockPrisma.visibilityGuide.findUnique.mockResolvedValue(null);
+      expect(await service.getOutletGuide(user, 'o1')).toEqual({ guide: null });
+      mockPrisma.visibilityGuide.findUnique.mockResolvedValue({ enabled: false });
+      expect(await service.getOutletGuide(user, 'o1')).toEqual({ guide: null });
+      expect(mockPrisma.visibilityGuideVersion.findMany).not.toHaveBeenCalled();
+      expect(mockPrisma.visibilityForm.findUnique).not.toHaveBeenCalled();
+    });
+
+    it('reach check like the outlet card: outside the team → 403; unknown outlet → 404; non-sales → 403', async () => {
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([{ outletId: 'other' }]);
+      await expect(service.getOutletGuide(user, 'o1')).rejects.toThrow('This outlet is not within your team.');
+      expect(mockPrisma.visibilityGuide.findUnique).not.toHaveBeenCalled();
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([{ outletId: 'o1' }]);
+      mockPrisma.outlet.findFirst.mockResolvedValue(null);
+      await expect(service.getOutletGuide(user, 'o1')).rejects.toThrow(NotFoundException);
+      mockPrisma.salesUser.findFirst.mockResolvedValue(null);
+      await expect(service.getOutletGuide(user, 'o1')).rejects.toThrow(ForbiddenException);
+    });
+
+    it('D-F3: the guide read throws → a clean 503 (the sheet shows Retry), logged as an error — never a 500', async () => {
+      mockPrisma.visibilityGuide.findUnique.mockRejectedValue(new Error('relation "visibility_guides" does not exist'));
+      const log = jest.spyOn((service as unknown as { guideLogger: { error: () => void } }).guideLogger, 'error').mockImplementation(() => undefined);
+      const err = await service.getOutletGuide(user, 'o1').catch((e) => e);
+      expect(err).toBeInstanceOf(ServiceUnavailableException);
+      expect(err.getStatus()).toBe(503);
+      expect(err.message).toBe(GUIDE_UNAVAILABLE_MESSAGE);
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('visibility_guides'));
+      // The access checks still answer first (a failure never masks a 403 / 404).
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([{ outletId: 'other' }]);
+      await expect(service.getOutletGuide(user, 'o1')).rejects.toThrow('This outlet is not within your team.');
+    });
+
+    it('visibility off / amount-upload mode → 403', async () => {
+      mockTenant.resolveVisibilityEnabled.mockResolvedValue(false);
+      await expect(service.getOutletGuide(user, 'o1')).rejects.toThrow(ForbiddenException);
+      mockTenant.resolveVisibilityEnabled.mockResolvedValue(true);
+      mockTenant.resolveVisibilityCaptureMode.mockResolvedValue('AMOUNT_UPLOAD');
+      await expect(service.getOutletGuide(user, 'o1')).rejects.toThrow(ForbiddenException);
     });
   });
 });

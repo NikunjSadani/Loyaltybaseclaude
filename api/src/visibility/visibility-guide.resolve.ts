@@ -14,6 +14,8 @@
 
 import type {
   GuideAlternative,
+  GuideCampaignAlternative,
+  GuidePosmCode,
   GuideCampaignInput,
   GuideOutletInput,
   GuidePhotoFieldInput,
@@ -214,7 +216,39 @@ export function resolveExpectedPosm(
     slots: [] as GuideSlot[],
     warnings: [] as string[],
   };
-  const notOk = (status: GuideStatus, message: string): GuideResolution => ({ ...base, status, message });
+  const outletState = trimmed(outlet?.state);
+  const programName = trimmed(outlet?.programName);
+  const subProgram = trimmed(outlet?.programCategory);
+  const programmeText = outletProgrammeText(programName, subProgram);
+
+  // D5 (top level): campaigns active this month whose state / sub-programme filters admit the outlet — returned
+  // for EVERY status, so "Also valid this month: <campaign>" shows even when the base guide has no rule / state
+  // for the outlet. The POSM type is unknown until a rule resolves → posmType/posmLabel/imageKey null + all images.
+  const active = activeGuideCampaigns(campaigns, month, outletState, subProgram);
+  const campaignAlternatives = (posm: { code: string; label: string } | null): GuideCampaignAlternative[] =>
+    active.map((c) => {
+      const imgs = asRecord<string>(c.images);
+      const images: Partial<Record<GuidePosmCode, string>> = {};
+      for (const code of ['WINDOW', 'SELF_TALKER'] as GuidePosmCode[]) {
+        if (nonEmptyString(imgs[code])) images[code] = imgs[code];
+      }
+      const img = posm ? imgs[posm.code] : undefined;
+      return {
+        campaignId: c.id,
+        name: c.name,
+        brandName: c.brandLabel,
+        posmType: posm ? posm.code : null,
+        posmLabel: posm ? posm.label : null,
+        imageKey: nonEmptyString(img) ? img : null,
+        images,
+      };
+    });
+  const notOk = (status: GuideStatus, message: string): GuideResolution => ({
+    ...base,
+    campaignAlternatives: campaignAlternatives(null),
+    status,
+    message,
+  });
 
   // 1. Version for the month.
   const version = pickGuideVersion(versions ?? [], month);
@@ -229,11 +263,6 @@ export function resolveExpectedPosm(
   base.versionId = version.id;
   base.validFromMonth = version.validFromMonth;
   const grid: VisibilityGuideGrid = (version.grid ?? {}) as VisibilityGuideGrid;
-
-  const outletState = trimmed(outlet?.state);
-  const programName = trimmed(outlet?.programName);
-  const subProgram = trimmed(outlet?.programCategory);
-  const programmeText = outletProgrammeText(programName, subProgram);
 
   // 2. State.
   if (!outletState) {
@@ -268,7 +297,7 @@ export function resolveExpectedPosm(
   const rowBrands = asArray<string>(asRecord<string[]>(row.brands)[rule.id]);
   const photoCount = rule.photoCount === 2 ? 2 : 1;
 
-  const alternatives: GuideAlternative[] = activeGuideCampaigns(campaigns, month, outletState, subProgram).map((c) => {
+  const alternatives: GuideAlternative[] = active.map((c) => {
     const img = asRecord<string>(c.images)[rule.posmType];
     return {
       campaignId: c.id,
@@ -299,7 +328,7 @@ export function resolveExpectedPosm(
         brandName: brand ? brand.name : null,
         imageKey: nonEmptyString(img) ? img : null,
       },
-      // D5: a campaign POSM is accepted in place of ANY expected photo → same list on every slot.
+      // D5: a campaign POSM can be photographed in place of ANY expected photo → same list on every slot.
       alternatives: alternatives.map((a) => ({ ...a })),
       message: brand ? null : `No guide yet for photo ${slot} (${where})`,
     });
@@ -309,14 +338,15 @@ export function resolveExpectedPosm(
     base.warnings.push(`Guide expects ${plural(photoCount, 'photo')}; this capture has ${fields.length}`);
   }
 
+  const resolvedCampaigns = campaignAlternatives({ code: rule.posmType, label: posmLabel });
   if (missingSlots.length > 0) {
     const message =
       missingSlots.length === photoCount
         ? `No guide yet for ${where}`
         : `No guide yet for photo ${missingSlots.join(' and ')} (${where})`;
-    return { ...base, status: 'BRAND_MISSING', message };
+    return { ...base, campaignAlternatives: resolvedCampaigns, status: 'BRAND_MISSING', message };
   }
-  return { ...base, status: 'OK', message: null };
+  return { ...base, campaignAlternatives: resolvedCampaigns, status: 'OK', message: null };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

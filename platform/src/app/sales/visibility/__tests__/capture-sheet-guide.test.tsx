@@ -1,0 +1,297 @@
+/// <reference types="vitest/globals" />
+/**
+ * VCSG — the rep's "What to photograph this month" card in VisibilityCaptureSheet (VISIBILITY-GUIDE-DESIGN.md §7;
+ * D1 display only, D2 shown to the rep).
+ *
+ * VCSG1: a resolved guide → the card above the form + the guide handed to the form (per-photo lines)
+ * VCSG2: "none" (client without a guide) → nothing rendered, form unchanged (guide null)
+ * VCSG3: a failed read → "Couldn't load the guide · Retry" (never blank); Retry re-fetches + recovers; the form
+ *        stays usable throughout (never blocks capture)
+ * VCSG4: loading → a loading line (after the short delay) while the form is already usable
+ * VCSG5: outlet switch mid-fetch → the old outlet's late answer is discarded
+ * VCSG6: a non-OK guide → the amber "No guide yet …" banner in the card
+ * VCSG7: readSalesGuide — accepted shapes + contract break → error; ONLY the feature-off 403s → none; any other
+ *        403 / 404 → error with the server's message
+ * VCSG7b: the error card shows the server's reason (never swallowed)
+ * VCSG8: /sales/me visibilityGuideEnabled=false → NO guide request, no loading line, nothing rendered
+ * VCSG9: visibilityGuideEnabled=true → fetched; null / key absent (older API) / failed sales-me read → fetched (old behaviour)
+ * VCSG11: U-F5 reserved-height placeholder while loading / on error (none for a guide-off client)
+ * VCSG12: D-F6 month rollover → silent re-fetch on focus / visibilitychange + "Guide updated for <month>"
+ */
+import React from 'react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { vi, describe, it, expect, beforeEach } from 'vitest';
+
+vi.mock('@/lib/location-required', () => ({ isLocationRequired: () => false }));
+vi.mock('@/lib/use-location-setting', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/use-location-setting')>()),
+  useLocationSetting: () => ({ lastKnown: false, gateEnabled: false, requireForForm: false, captureHold: false, settingsNote: false }),
+}));
+
+const fetchGuide = vi.fn();
+vi.mock('@/lib/visibility-sales-guide', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/visibility-sales-guide')>()),
+  fetchSalesOutletGuide: (id: string) => fetchGuide(id),
+}));
+
+const getSalesMe = vi.fn();
+vi.mock('@/lib/cached-reads', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/cached-reads')>()),
+  getSalesMe: () => getSalesMe(),
+}));
+
+const getSalesForm = vi.fn();
+vi.mock('@/lib/visibility', () => ({
+  visibilityApi: {
+    getFenceDistance: vi.fn(),
+    getSalesForm: () => getSalesForm(),
+    submitCapture: vi.fn(),
+    resubmitCapture: vi.fn(),
+  },
+  mediaViewUrl: (k: string) => `/api/visibility/captures/media?key=${k}`,
+}));
+
+const formGuides: unknown[] = [];
+vi.mock('@/components/visibility/VisibilityCaptureForm', () => ({
+  VisibilityCaptureForm: ({ guide }: { guide?: unknown }) => {
+    formGuides.push(guide);
+    return <button type="button">mock-capture</button>;
+  },
+}));
+
+import { VisibilityCaptureSheet, GUIDE_CARD_RESERVED_CLASS } from '../VisibilityCaptureSheet';
+import { istMonthKey } from '@/lib/ist-date';
+import { readSalesGuide } from '@/lib/visibility-sales-guide';
+import type { SalesEligibleOutlet } from '@/lib/visibility-types';
+import type { GuideResolution } from '@/lib/visibility-guide-types';
+
+const SCHEMA = {
+  success: true,
+  data: { id: 'f1', clientId: 'c1', version: 1, createdAt: '', updatedAt: '',
+    formSchema: { captureGpsOnSubmit: false, fields: [{ id: 'wtk11hn', type: 'CAMERA', label: 'Photo 1', required: true, order: 0 }] } },
+};
+
+const outlet = (id: string): SalesEligibleOutlet => ({
+  outletId: id, outletCode: `C-${id}`, outletName: `Store ${id}`, zone: null, state: null,
+  outletType: null, captureId: null, status: null, currentVersion: null, rejectionReason: null,
+  windowState: 'due', canCapture: true,
+});
+
+const GUIDE = (brand: string): GuideResolution => ({
+  configured: true, month: '2026-12', versionId: 'v1', validFromMonth: '2026-12', status: 'OK', message: null,
+  stateLabel: 'Delhi', programmeLabel: 'Unnati', posmType: 'WINDOW',
+  slots: [{ slot: 1, fieldId: 'wtk11hn', fieldLabel: 'Photo 1', message: null, alternatives: [],
+    expected: { posmType: 'WINDOW', posmLabel: 'Window', brandCode: brand, brandName: brand, imageKey: 'visibility-media/c1/guide/2026-12/w.jpg' } }],
+  warnings: [],
+});
+
+beforeEach(() => {
+  fetchGuide.mockReset();
+  getSalesForm.mockReset();
+  formGuides.length = 0;
+  getSalesMe.mockReset();
+  getSalesMe.mockResolvedValue({ success: true, data: {} }); // older API: no visibilityGuideEnabled key
+  getSalesForm.mockResolvedValue(SCHEMA);
+});
+
+describe('VCSG — rep guide card', () => {
+  it('VCSG1: a resolved guide → card above the form + guide passed to the form', async () => {
+    fetchGuide.mockResolvedValue({ kind: 'ok', guide: GUIDE('ADHO') });
+    render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
+    const card = await screen.findByRole('region', { name: 'What to photograph this month' });
+    expect(within(card).getByTestId('guide-expected-1')).toHaveTextContent('Window — ADHO');
+    const formBtn = await screen.findByRole('button', { name: 'mock-capture' });
+    expect(card.compareDocumentPosition(formBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await waitFor(() => expect(formGuides.at(-1)).toMatchObject({ status: 'OK' }));
+    expect(fetchGuide).toHaveBeenCalledWith('o1');
+  });
+
+  it('VCSG2: "none" → nothing rendered and the form gets no guide', async () => {
+    fetchGuide.mockResolvedValue({ kind: 'none' });
+    render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
+    await screen.findByRole('button', { name: 'mock-capture' });
+    await waitFor(() => expect(fetchGuide).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 500)); // past the loading delay
+    expect(screen.queryByTestId('guide-card')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('guide-card-loading')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('guide-card-error')).not.toBeInTheDocument();
+    expect(formGuides.every((g) => g == null)).toBe(true);
+  });
+
+  it('VCSG3: failure → "Couldn\'t load the guide · Retry"; Retry recovers; the form stays usable', async () => {
+    fetchGuide.mockResolvedValueOnce({ kind: 'error', error: 'Network error' });
+    fetchGuide.mockResolvedValueOnce({ kind: 'ok', guide: GUIDE('CNO Blue') });
+    render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
+    const err = await screen.findByTestId('guide-card-error');
+    expect(err).toHaveTextContent("Couldn't load the guide");
+    expect(screen.getByRole('button', { name: 'mock-capture' })).toBeEnabled();
+    fireEvent.click(within(err).getByRole('button', { name: 'Retry loading the guide' }));
+    expect(await screen.findByTestId('guide-expected-1')).toHaveTextContent('Window — CNO Blue');
+    expect(fetchGuide).toHaveBeenCalledTimes(2);
+    expect(screen.queryByTestId('guide-card-error')).not.toBeInTheDocument();
+  });
+
+  it('VCSG4: loading → a loading line (after the delay) while the form is already usable', async () => {
+    fetchGuide.mockReturnValue(new Promise(() => {}));
+    render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
+    expect(await screen.findByRole('button', { name: 'mock-capture' })).toBeInTheDocument();
+    expect(await screen.findByTestId('guide-card-loading', {}, { timeout: 2000 })).toHaveTextContent(/Loading what to photograph/);
+  });
+
+  it('VCSG5: outlet switch mid-fetch → the old outlet\'s late answer is discarded', async () => {
+    let resolveOld: (v: unknown) => void = () => {};
+    fetchGuide.mockImplementation((id: string) => (id === 'o1'
+      ? new Promise((r) => { resolveOld = r; })
+      : Promise.resolve({ kind: 'ok', guide: GUIDE('NEW') })));
+    const { rerender } = render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
+    await waitFor(() => expect(fetchGuide).toHaveBeenCalledWith('o1'));
+    rerender(<VisibilityCaptureSheet outlet={outlet('o2')} onCaptured={vi.fn()} onClose={vi.fn()} />);
+    expect(await screen.findByTestId('guide-expected-1')).toHaveTextContent('Window — NEW');
+    resolveOld({ kind: 'ok', guide: GUIDE('OLD') });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByTestId('guide-expected-1')).toHaveTextContent('Window — NEW');
+    expect(screen.queryByText(/Window — OLD/)).not.toBeInTheDocument();
+  });
+
+  it('VCSG6: a non-OK guide → the amber "No guide yet" banner inside the card', async () => {
+    fetchGuide.mockResolvedValue({ kind: 'ok', guide: { ...GUIDE('X'), status: 'OUTLET_PROGRAMME_MISSING', message: 'No guide yet — this outlet has no programme set', slots: [] } });
+    render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
+    const card = await screen.findByTestId('guide-card');
+    expect(within(card).getByTestId('guide-banner')).toHaveTextContent('No guide yet — this outlet has no programme set');
+  });
+
+  it('VCSG7: readSalesGuide shapes; fetch maps 403/404 → none, 5xx → error', async () => {
+    expect(readSalesGuide({ guide: GUIDE('A') })).toMatchObject({ kind: 'ok' });
+    expect(readSalesGuide(GUIDE('A'))).toMatchObject({ kind: 'ok' });
+    expect(readSalesGuide({ guide: null })).toEqual({ kind: 'none' });
+    expect(readSalesGuide(null)).toEqual({ kind: 'none' });
+    expect(readSalesGuide({ configured: false })).toEqual({ kind: 'none' });
+    expect(readSalesGuide({ something: 1 })).toMatchObject({ kind: 'error' });
+    const { fetchSalesOutletGuide: realFetch } = await vi.importActual<typeof import('@/lib/visibility-sales-guide')>('@/lib/visibility-sales-guide');
+    const reply = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    try {
+      fetchSpy.mockResolvedValueOnce(reply(403, { success: false, error: 'Visibility is not enabled for this tenant.' }));
+      expect(await realFetch('o 1')).toEqual({ kind: 'none' });
+      expect(String(fetchSpy.mock.calls[0][0])).toBe('/api/visibility/sales/outlets/o%201/guide');
+      fetchSpy.mockResolvedValueOnce(reply(403, { success: false, error: 'Visibility photo-approval mode is not active for this tenant.' }));
+      expect(await realFetch('o1')).toEqual({ kind: 'none' });
+      fetchSpy.mockResolvedValueOnce(reply(403, { success: false, error: 'This outlet is not within your team.' }));
+      expect(await realFetch('o1')).toEqual({ kind: 'error', error: 'This outlet is not within your team.' });
+      fetchSpy.mockResolvedValueOnce(reply(403, {}));
+      expect(await realFetch('o1')).toMatchObject({ kind: 'error' });
+      fetchSpy.mockResolvedValueOnce(reply(404, { success: false, error: 'Outlet not found.' }));
+      expect(await realFetch('o1')).toEqual({ kind: 'error', error: 'Outlet not found.' });
+      fetchSpy.mockResolvedValueOnce(reply(502, { success: false, error: 'Bad gateway' }));
+      expect(await realFetch('o1')).toEqual({ kind: 'error', error: 'Bad gateway' });
+      fetchSpy.mockResolvedValueOnce(reply(200, { success: true, data: { guide: GUIDE('A') } }));
+      expect(await realFetch('o1')).toMatchObject({ kind: 'ok' });
+      fetchSpy.mockRejectedValueOnce(new TypeError('offline'));
+      expect(await realFetch('o1')).toMatchObject({ kind: 'error' });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('VCSG7b: the error card shows the server reason', async () => {
+    fetchGuide.mockResolvedValue({ kind: 'error', error: 'This outlet is not within your team.' });
+    render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
+    const err = await screen.findByTestId('guide-card-error');
+    expect(err).toHaveTextContent("Couldn't load the guide — This outlet is not within your team.");
+    expect(within(err).getByRole('button', { name: 'Retry loading the guide' })).toBeInTheDocument();
+  });
+
+  it('VCSG8: visibilityGuideEnabled=false → no guide request, no loading line, nothing rendered', async () => {
+    getSalesMe.mockResolvedValue({ success: true, data: { visibilityGuideEnabled: false } });
+    fetchGuide.mockResolvedValue({ kind: 'ok', guide: GUIDE('ADHO') });
+    render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
+    await screen.findByRole('button', { name: 'mock-capture' });
+    await waitFor(() => expect(getSalesMe).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 500)); // past the loading delay
+    expect(fetchGuide).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('guide-card')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('guide-card-loading')).not.toBeInTheDocument();
+    expect(formGuides.every((g) => g == null)).toBe(true);
+  });
+
+  it.each([
+    ['true', () => Promise.resolve({ success: true, data: { visibilityGuideEnabled: true } })],
+    ['absent', () => Promise.resolve({ success: true, data: {} })],
+    ['null', () => Promise.resolve({ success: true, data: { visibilityGuideEnabled: null } })],
+    ['failed read', () => Promise.resolve(null)],
+  ])('VCSG9: flag %s → the guide is fetched', async (_label, me) => {
+    getSalesMe.mockImplementation(me);
+    fetchGuide.mockResolvedValue({ kind: 'ok', guide: GUIDE('ADHO') });
+    render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
+    expect(await screen.findByTestId('guide-expected-1')).toHaveTextContent('Window — ADHO');
+    expect(fetchGuide).toHaveBeenCalledWith('o1');
+  });
+
+  it('VCSG10: readGuideEnabledFlag reads the key (top level or under features); anything else → undefined', async () => {
+    const { readGuideEnabledFlag } = await vi.importActual<typeof import('@/lib/visibility-sales-guide')>('@/lib/visibility-sales-guide');
+    expect(readGuideEnabledFlag({ data: { visibilityGuideEnabled: false } })).toBe(false);
+    expect(readGuideEnabledFlag({ data: { features: { visibilityGuideEnabled: true } } })).toBe(true);
+    expect(readGuideEnabledFlag({ data: {} })).toBeUndefined();
+    expect(readGuideEnabledFlag(null)).toBeUndefined();
+    expect(readGuideEnabledFlag({ data: { visibilityGuideEnabled: 'no' } })).toBeUndefined();
+  });
+
+  it('VCSG11 (U-F5): while the guide loads, a fixed-height placeholder holds its space from the first frame', async () => {
+    fetchGuide.mockReturnValue(new Promise(() => {}));
+    render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
+    const ph = await screen.findByTestId('guide-card-placeholder');
+    expect(ph.className).toContain(GUIDE_CARD_RESERVED_CLASS);
+    expect(screen.queryByTestId('guide-card-loading')).not.toBeInTheDocument(); // words only after the delay
+    // The placeholder sits ABOVE the camera fields (so the guide arriving never pushes them down by its full height).
+    const formBtn = await screen.findByRole('button', { name: 'mock-capture' });
+    expect(ph.compareDocumentPosition(formBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(await screen.findByTestId('guide-card-loading', {}, { timeout: 2000 })).toBeInTheDocument();
+  });
+
+  it('VCSG11b (U-F5): the error state keeps the same reserved height; a guide-off client reserves nothing', async () => {
+    fetchGuide.mockResolvedValue({ kind: 'error', error: 'Network error' });
+    const { unmount } = render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
+    expect((await screen.findByTestId('guide-card-error')).className).toContain(GUIDE_CARD_RESERVED_CLASS);
+    unmount();
+    getSalesMe.mockResolvedValue({ success: true, data: { visibilityGuideEnabled: false } });
+    render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
+    await screen.findByRole('button', { name: 'mock-capture' });
+    await waitFor(() => expect(getSalesMe).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByTestId('guide-card-placeholder')).not.toBeInTheDocument();
+  });
+
+  it('VCSG12 (D-F6): the shown guide is for last month → on focus it re-fetches silently and says "Guide updated for <month>"', async () => {
+    const now = istMonthKey(new Date());
+    const [y, m] = now.split('-').map(Number);
+    const prev = m === 1 ? `${y - 1}-12` : `${y}-${String(m - 1).padStart(2, '0')}`;
+    const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    fetchGuide.mockResolvedValueOnce({ kind: 'ok', guide: { ...GUIDE('OLD'), month: prev } });
+    let release!: (v: unknown) => void;
+    fetchGuide.mockImplementationOnce(() => new Promise((r) => { release = r; }));
+    render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
+    expect(await screen.findByTestId('guide-expected-1')).toHaveTextContent('Window — OLD');
+    fireEvent.focus(window);
+    await waitFor(() => expect(fetchGuide).toHaveBeenCalledTimes(2));
+    // Silent: the old card stays while the new answer is on its way (no loading flash).
+    expect(screen.getByTestId('guide-expected-1')).toHaveTextContent('Window — OLD');
+    release({ kind: 'ok', guide: { ...GUIDE('NEW'), month: now } });
+    expect(await screen.findByTestId('guide-card-updated')).toHaveTextContent(`Guide updated for ${MONTHS[m - 1]} ${y}`);
+    expect(screen.getByTestId('guide-expected-1')).toHaveTextContent('Window — NEW');
+    // Now current → another focus does not re-fetch.
+    fireEvent.focus(window);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fetchGuide).toHaveBeenCalledTimes(2);
+  });
+
+  it('VCSG12b (D-F6): a guide for the current month → focus / visibilitychange never re-fetch', async () => {
+    fetchGuide.mockResolvedValue({ kind: 'ok', guide: { ...GUIDE('ADHO'), month: istMonthKey(new Date()) } });
+    render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
+    await screen.findByTestId('guide-expected-1');
+    fireEvent.focus(window);
+    document.dispatchEvent(new Event('visibilitychange'));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fetchGuide).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('guide-card-updated')).not.toBeInTheDocument();
+  });
+});

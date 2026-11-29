@@ -11,6 +11,8 @@ import { VisibilityCaptureService } from './visibility-capture.service';
 import { VisibilityReviewService } from './visibility-review.service';
 import { VisibilityReportService } from './visibility-report.service';
 import { VisibilityNotifyService } from './visibility-notify.service';
+import { VisibilityGuideController } from './visibility-guide.controller';
+import { VisibilityGuideService } from './visibility-guide.service';
 
 /**
  * Visibility (POSM) module — recurring per-window, sales-captured, geo-fenced, Gifsy-approved
@@ -31,6 +33,7 @@ import { VisibilityNotifyService } from './visibility-notify.service';
     VisibilityReviewController,
     VisibilityReportController,
     VisibilityNotifyController,
+    VisibilityGuideController,
   ],
   providers: [
     VisibilityAdminService,
@@ -39,6 +42,8 @@ import { VisibilityNotifyService } from './visibility-notify.service';
     VisibilityReviewService,
     VisibilityReportService,
     VisibilityNotifyService,
+    VisibilityGuideService,
   ],
+  exports: [VisibilityGuideService],
 })
 export class VisibilityModule {}

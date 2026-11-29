@@ -194,6 +194,7 @@ describe('resolveExpectedPosm — OK paths (Bajaj seed)', () => {
         },
       ],
       warnings: [],
+      campaignAlternatives: [],
     });
   });
 
@@ -507,7 +508,7 @@ describe('resolveExpectedPosm — programme rule precedence', () => {
   it('display only: the result never carries an approval / eligibility field', () => {
     const r = resolveExpectedPosm([V1], [campaign()], priv, M0, [P1, P2]);
     expect(Object.keys(r).sort()).toEqual(
-      ['configured', 'message', 'month', 'posmType', 'programmeLabel', 'slots', 'stateLabel', 'status', 'validFromMonth', 'versionId', 'warnings'].sort(),
+      ['campaignAlternatives', 'configured', 'message', 'month', 'posmType', 'programmeLabel', 'slots', 'stateLabel', 'status', 'validFromMonth', 'versionId', 'warnings'].sort(),
     );
   });
 });
@@ -681,5 +682,53 @@ describe('validateGuideGrid', () => {
         opts,
       ),
     ).toEqual([]);
+  });
+});
+
+describe('resolveExpectedPosm — top-level campaignAlternatives (shown for every status)', () => {
+  it('state not in the guide but a campaign is active for it → status/message unchanged, campaign listed with BOTH images', () => {
+    const goa = { state: 'Goa', programName: 'SAMT', programCategory: 'Elite' };
+    const r = resolveExpectedPosm([V1], [campaign({ states: ['goa'] })], goa, M0, [P1]);
+    expect(r.status).toBe('STATE_NOT_IN_GUIDE');
+    expect(r.message).toBe('No guide yet for Goa / SAMT Elite');
+    expect(r.slots).toEqual([]);
+    expect(r.campaignAlternatives).toEqual([
+      {
+        campaignId: 'c1', name: 'Festive', brandName: 'Festive Pack',
+        posmType: null, posmLabel: null, imageKey: null,
+        images: { WINDOW: img('festw'), SELF_TALKER: img('fests') },
+      },
+    ]);
+  });
+
+  it('programme not in the guide / outlet missing data / no version → campaigns still listed', () => {
+    const tot = { state: 'Uttar Pradesh', programName: 'TOT', programCategory: 'TOT' };
+    expect(resolveExpectedPosm([V1], [campaign()], tot, M0, [P1]).campaignAlternatives).toHaveLength(1);
+    expect(resolveExpectedPosm([V1], [campaign()], { state: '', programName: null, programCategory: null }, M0, [P1])
+      .campaignAlternatives).toHaveLength(1);
+    const noVersion = resolveExpectedPosm([{ ...V1, validFromMonth: M1 }], [campaign()], priv, M0, [P1, P2]);
+    expect(noVersion.status).toBe('NO_VERSION');
+    expect(noVersion.campaignAlternatives!.map((a) => a.campaignId)).toEqual(['c1']);
+  });
+
+  it('filters still apply: a campaign for another state / sub-programme / month is not listed', () => {
+    const goa = { state: 'Goa', programName: 'SAMT', programCategory: 'Elite' };
+    expect(resolveExpectedPosm([V1], [campaign({ states: ['Kerala'] })], goa, M0, [P1]).campaignAlternatives).toEqual([]);
+    expect(resolveExpectedPosm([V1], [campaign({ subPrograms: ['Privilege'] })], goa, M0, [P1]).campaignAlternatives).toEqual([]);
+    expect(resolveExpectedPosm([V1], [campaign({ startMonth: M1, endMonth: M2 })], goa, M0, [P1]).campaignAlternatives).toEqual([]);
+    expect(resolveExpectedPosm([V1], [], goa, M0, [P1]).campaignAlternatives).toEqual([]);
+  });
+
+  it('OK → campaign carries the rule POSM type, label and matching image (same campaigns as the slot alternatives)', () => {
+    const r = resolveExpectedPosm([V1], [campaign()], elite, M0, [P1]);
+    expect(r.status).toBe('OK');
+    expect(r.campaignAlternatives).toEqual([
+      {
+        campaignId: 'c1', name: 'Festive', brandName: 'Festive Pack',
+        posmType: 'SELF_TALKER', posmLabel: 'Self Talker', imageKey: img('fests'),
+        images: { WINDOW: img('festw'), SELF_TALKER: img('fests') },
+      },
+    ]);
+    expect(r.slots[0].alternatives.map((a) => a.campaignId)).toEqual(['c1']);
   });
 });

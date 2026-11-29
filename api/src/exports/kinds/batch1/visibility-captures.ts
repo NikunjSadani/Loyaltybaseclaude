@@ -26,7 +26,7 @@
  * hashes, reference geo and reviewer names (cached across pages). The tenant's sales directory (names, designations,
  * reporting chain) is read ONCE. No N+1.
  */
-import { BadRequestException, ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { istMonthKey } from '../../../common/ist-date';
 import type { XlsxCell } from '../../../common/xlsx-stream';
@@ -73,6 +73,13 @@ import {
   reasonText,
   visibilityStatusWords,
 } from '../../../visibility/visibility-report-labels';
+import {
+  expectedPosmCellText,
+  guidePhotoFields,
+  loadEnabledGuide,
+  resolveGuideFor,
+} from '../../../visibility/visibility-guide.read';
+import { isGuideMonth } from '../../../visibility/visibility-guide.resolve';
 import type { ExportKindDef, ExportRunContext } from '../../export-kinds';
 import { BATCH1_PAGE_SIZE, optionalString, rawObject, utcDateKey } from './common';
 
@@ -94,6 +101,21 @@ export const VISIBILITY_REPORT_BASE_HEADERS = [
 
 /** Per CAMERA field: `<Label> – <suffix>`. */
 export const VISIBILITY_PHOTO_SUFFIXES = ['Photo', 'Decision', 'Reason', 'Reviewed by', 'Reviewed on', 'Location'] as const;
+
+/**
+ * D10 (Visibility Guide): a client with an ENABLED guide gets one extra column per photo, right after "Photo" —
+ * `<Label> – Expected POSM`. Every other client keeps VISIBILITY_PHOTO_SUFFIXES exactly (byte-identical workbook).
+ */
+export const VISIBILITY_EXPECTED_POSM_SUFFIX = 'Expected POSM';
+export const VISIBILITY_PHOTO_SUFFIXES_WITH_GUIDE = [
+  'Photo', VISIBILITY_EXPECTED_POSM_SUFFIX, 'Decision', 'Reason', 'Reviewed by', 'Reviewed on', 'Location',
+] as const;
+
+/** D-F3: every Expected POSM cell when the guide could not be read (column kept). */
+export const GUIDE_UNAVAILABLE_CELL = 'Guide unavailable';
+/** D-F8: the capture's windowKey has no readable YYYY-MM. */
+export const GUIDE_MONTH_UNKNOWN_CELL = 'No guide — capture month unknown';
+const guideExportLogger = new Logger('VisibilityCapturesExport');
 
 export const VISIBILITY_HISTORY_HEADERS = [
   'Outlet Code', 'Outlet Name', 'Window', 'Version', 'Submitted on', 'Photo', 'Photo link', 'Decision', 'Reason',
@@ -413,11 +435,29 @@ async function runVisibilityCaptures(
 
   const people = await loadSalesDirectory(ctx);
   const users = userNameCache(ctx);
+  // D10 — Visibility Guide: loaded ONCE per export (pure resolve per row). null = no enabled guide → no column at all.
+  // D-F3: only a PHOTO_APPROVAL tenant can have a guide (visibility ON is already enforced above), so any other tenant
+  // never queries the guide tables. A FAILED load never fails the export: the column stays and every cell says
+  // "Guide unavailable" (logged as an error) — never a silently missing column.
+  let guide: Awaited<ReturnType<typeof loadEnabledGuide>> = null;
+  let guideFailed = false;
+  if ((await tenant.resolveVisibilityCaptureMode(clientId)) === 'PHOTO_APPROVAL') {
+    try {
+      guide = await loadEnabledGuide(prisma, clientId);
+    } catch (err) {
+      guideFailed = true;
+      guideExportLogger.error(
+        `Visibility guide read failed for client ${clientId} — "${VISIBILITY_EXPECTED_POSM_SUFFIX}" written as "${GUIDE_UNAVAILABLE_CELL}": ${(err as Error)?.message ?? err}`,
+      );
+    }
+  }
+  const withGuideColumn = !!guide || guideFailed;
+  const photoSuffixes: readonly string[] = withGuideColumn ? VISIBILITY_PHOTO_SUFFIXES_WITH_GUIDE : VISIBILITY_PHOTO_SUFFIXES;
 
   // ── Sheet 1: Visibility ──
   const headers = [
     ...VISIBILITY_REPORT_BASE_HEADERS,
-    ...columns.flatMap((c) => VISIBILITY_PHOTO_SUFFIXES.map((s) => `${c.label} – ${s}`)),
+    ...columns.flatMap((c) => photoSuffixes.map((s) => `${c.label} – ${s}`)),
   ];
   const main = await out.addSheet('Visibility', headers);
   const statusCounts = new Map<string, number>();
@@ -541,6 +581,25 @@ async function runVisibilityCaptures(
         return locationWords(status, ref ? haversineMeters(geo, ref) : null, num(geo.accuracy));
       };
 
+      // D10: what the guide expected for this capture — its OWN month, the outlet's live state / programme, and the
+      // photos that apply to this capture (visible AND required-or-present, form order). Display only.
+      const guideMonth = c.windowKey.slice(0, 7);
+      const guideRes =
+        guide && isGuideMonth(guideMonth)
+          ? resolveGuideFor(
+              guide,
+              { state: c.outlet?.state ?? null, programName: c.outlet?.programName ?? null, programCategory: c.outlet?.programCategory ?? null },
+              guideMonth,
+              guidePhotoFields(schema, evalValues, values),
+            )
+          : null;
+      const expectedCell = (fieldId: string, applies: boolean): XlsxCell[] => {
+        if (guideFailed) return [GUIDE_UNAVAILABLE_CELL];
+        if (!guide) return [];
+        // D-F8: a malformed windowKey → say why instead of a bare "No guide yet".
+        return [guideRes ? expectedPosmCellText(guideRes, fieldId, applies) : GUIDE_MONTH_UNKNOWN_CELL];
+      };
+
       const rejectedParts: string[] = [];
       const photoCells: XlsxCell[] = [];
       for (const col of columns) {
@@ -548,7 +607,7 @@ async function runVisibilityCaptures(
         const media = readMediaValue(values[col.fieldId]);
         if (!media.key) {
           const applies = !!f && evaluateVisibleWhen(f, evalValues);
-          photoCells.push('', applies ? '' : 'Not applicable', '', '', '', '');
+          photoCells.push('', ...expectedCell(col.fieldId, applies), applies ? '' : 'Not applicable', '', '', '', '');
           continue;
         }
         const r = reviews[col.fieldId];
@@ -570,7 +629,7 @@ async function runVisibilityCaptures(
           on = istHumanDateTime(c.reviewedAt);
         }
         if (decision === 'Rejected') rejectedParts.push(`${col.label}: ${reason || 'no reason given'}`);
-        photoCells.push(mainLinks.cell(media.key), decision, reason, by, on, photoLocation(f, media.geo));
+        photoCells.push(mainLinks.cell(media.key), ...expectedCell(col.fieldId, true), decision, reason, by, on, photoLocation(f, media.geo));
       }
 
       // Capture-level reviewer = the latest per-photo review OF THIS VERSION, else the whole-capture reviewer.
@@ -893,6 +952,12 @@ async function runVisibilityCaptures(
     ['Reviewed by / Reviewed on', 'The person who made the latest review decision on the CURRENT version of this visit, and when (blank while the latest submission is still waiting for review).'],
     ['Overall remark', 'The reviewer\'s reason when the whole visit was rejected; otherwise each rejected photo with its reason.'],
     ['<Photo> – Photo', 'A clickable "Open photo" link (see PHOTO LINKS below).'],
+    ...(withGuideColumn
+      ? ([[
+          `<Photo> – ${VISIBILITY_EXPECTED_POSM_SUFFIX}`,
+          'What the Visibility Guide asked for in this photo in the visit\'s month, e.g. "Self Talker — ADHO"; "(or: …)" lists campaigns whose material can be photographed instead. Worked out from the outlet\'s CURRENT state, programme and sub-programme. "No guide yet …" = the guide has nothing for this outlet / month (the reason follows); "Not expected by the guide" = the guide asks for fewer photos; "Guide unavailable" = the guide could not be read when this file was made (generate it again later). Shown for reference only — it never changes a decision or a count.',
+        ]] as Array<[string, string]>)
+      : []),
     ['<Photo> – Decision', 'Approved / Rejected / Pending (not reviewed yet) / Approved (earlier version) (approved before the latest re-take and kept) / Not applicable (this photo was not required for the outlet). Blank = no photo was taken.'],
     ['<Photo> – Reason / Reviewed by / Reviewed on', 'The rejection reason, who decided on this photo and when.'],
     ['<Photo> – Location', 'Where this photo was taken relative to the outlet\'s geo-fence.'],

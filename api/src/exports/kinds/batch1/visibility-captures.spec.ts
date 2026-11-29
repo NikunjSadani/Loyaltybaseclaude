@@ -5,7 +5,7 @@
  * "Missed"), closed-window re-take / rejection → "Not approved — window closed", "Captured on" never blank, About counts = main sheet, absolute photo links on the primary portal host, formula-injection safety,
  * tenant isolation, paging, params + heavy rule, and the master-switch 403.
  */
-import { BadRequestException, ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Logger } from '@nestjs/common';
 import * as XLSX from 'xlsx';
 import type { JwtPayload } from '../../../common/decorators/current-user.decorator';
 import { TenantService } from '../../../tenant/tenant.service';
@@ -19,6 +19,8 @@ import {
   VISIBILITY_NOT_CAPTURED_HEADERS,
   VISIBILITY_LINK_LIMIT,
   VISIBILITY_REPORT_BASE_HEADERS,
+  GUIDE_MONTH_UNKNOWN_CELL,
+  GUIDE_UNAVAILABLE_CELL,
   planPhotoColumns,
 } from './visibility-captures';
 import { fakeModuleRef, readBack, runKindToBuffer } from './parity-testkit-spec';
@@ -58,6 +60,10 @@ interface Db {
   assignments: { outletId: string; salesUserId: string; unassignedAt: Date | null }[];
   domains: { clientId: string; domain: string; isPrimary: boolean }[];
   features?: Record<string, unknown>;
+  /** Visibility Guide (D10): absent = the client has no guide row. */
+  guide?: { clientId: string; enabled: boolean };
+  guideVersions?: { clientId: string; id: string; validFromMonth: string; grid: any }[];
+  guideCampaigns?: any[];
 }
 
 const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
@@ -107,6 +113,18 @@ function fakePrisma(db: Db) {
       findMany: async (a: any) => db.domains.filter((d) => d.clientId === a.where.clientId).map(({ domain, isPrimary }) => ({ domain, isPrimary })),
     },
     visibilityForm: { findUnique: async (a: any) => (a.where.clientId === T ? { formSchema: db.currentForm } : null) },
+    visibilityGuide: {
+      findUnique: async (a: any) => {
+        log('visibilityGuide.findUnique', a);
+        return db.guide && db.guide.clientId === a.where.clientId ? { enabled: db.guide.enabled } : null;
+      },
+    },
+    visibilityGuideVersion: {
+      findMany: async (a: any) => (db.guideVersions ?? []).filter((v) => v.clientId === a.where.clientId).map(({ clientId: _c, ...v }) => v),
+    },
+    visibilityGuideCampaign: {
+      findMany: async (a: any) => (db.guideCampaigns ?? []).filter((c) => c.clientId === a.where.clientId && !c.archivedAt),
+    },
     visibilityFormVersion: {
       findMany: async (a: any) => {
         log('visibilityFormVersion.findMany', a);
@@ -291,18 +309,18 @@ function baseDb(): Db {
 
 const user: JwtPayload = { sub: 'a', role: 'CLIENT_ADMIN', clientId: T, phone: '', name: '' };
 const SCOPE = ['RET'];
-const services = (enabled = true, freq = 1) =>
+const services = (enabled = true, freq = 1, mode = 'PHOTO_APPROVAL') =>
   fakeModuleRef([
-    [TenantService, { resolveVisibilityEnabled: async () => enabled }],
+    [TenantService, { resolveVisibilityEnabled: async () => enabled, resolveVisibilityCaptureMode: async () => mode }],
     [TenantSettingsService, { getEffectiveSettings: async () => ({ visibilityConfig: { geoFence: { radiusMeters: 50 }, frequencyPerMonth: freq, outletScope: SCOPE, programs: [], subPrograms: [] } }) }],
   ]);
 
 const NOW = new Date('2026-11-20T06:00:00Z');
 
-async function run(db: Db, params: Record<string, unknown> = {}, now = NOW, freq = 1) {
-  const prisma = fakePrisma(db);
+async function run(db: Db, params: Record<string, unknown> = {}, now = NOW, freq = 1, mode = 'PHOTO_APPROVAL', prismaOverride?: Record<string, unknown>) {
+  const prisma = { ...fakePrisma(db), ...(prismaOverride ?? {}) } as ReturnType<typeof fakePrisma>;
   clearVisibilityGoLiveCache(); // go-live is cached per tenant — each run reads its own fixture
-  const res = await runKindToBuffer(VISIBILITY_CAPTURES_KIND, params, { prisma, moduleRef: services(true, freq), user, now });
+  const res = await runKindToBuffer(VISIBILITY_CAPTURES_KIND, params, { prisma, moduleRef: services(true, freq, mode), user, now });
   const back = readBack(res.buffer);
   const sheet = (n: string) => back.rows[n] as unknown[][];
   const header = sheet('Visibility')[0] as string[];
@@ -699,6 +717,111 @@ describe('visibility report export (visibility-captures)', () => {
     await expect(
       runKindToBuffer(VISIBILITY_CAPTURES_KIND, {}, { prisma: fakePrisma(baseDb()), moduleRef: services(false), user }),
     ).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  // ── D10: Visibility Guide "Expected POSM" column (guide-enabled clients only) ──────────────────────────────
+  const GUIDE_GRID = {
+    brands: [{ code: 'ADHO', name: 'ADHO' }, { code: 'CNO_BLUE', name: 'CNO Blue' }],
+    posmTypes: [{ code: 'WINDOW', label: 'Window' }, { code: 'SELF_TALKER', label: 'Self Talker' }],
+    images: {},
+    programmeRules: [
+      { id: 'elite', subProgram: 'Elite', label: 'Elite', posmType: 'SELF_TALKER', photoCount: 1 },
+      { id: 'priv', subProgram: 'Privilege', label: 'Privilege', posmType: 'SELF_TALKER', photoCount: 2 },
+    ],
+    stateRows: [{ label: 'Maharashtra', outletStates: ['MH'], brands: { elite: ['CNO_BLUE'], priv: ['ADHO', 'CNO_BLUE'] } }],
+  };
+  const withGuide = (db: Db, opts: { enabled?: boolean; validFrom?: string; campaign?: boolean } = {}): Db => ({
+    ...db,
+    guide: { clientId: T, enabled: opts.enabled ?? true },
+    guideVersions: [
+      { clientId: T, id: 'gv1', validFromMonth: opts.validFrom ?? '2026-11', grid: GUIDE_GRID },
+      { clientId: 'other', id: 'gvX', validFromMonth: '2026-01', grid: { ...GUIDE_GRID, brands: [] } }, // never read
+    ],
+    guideCampaigns: opts.campaign
+      ? [{ clientId: T, id: 'gc1', name: 'Diwali', brandCode: null, brandLabel: 'Diwali Pack', startMonth: '2026-11', endMonth: '2026-11', states: [], subPrograms: ['Privilege'], images: {}, archivedAt: null }]
+      : [],
+  });
+
+  it('D10: no guide row / a DISABLED guide → the workbook is identical (no Expected POSM column, no About row)', async () => {
+    const none = await run(baseDb());
+    const off = await run(withGuide(baseDb(), { enabled: false }));
+    expect(off.back.rows).toEqual(none.back.rows);
+    expect(off.back.links).toEqual(none.back.links);
+    expect(none.header.some((h) => h.includes('Expected POSM'))).toBe(false);
+    expect(JSON.stringify(none.back.rows.About)).not.toContain('Expected POSM');
+  });
+
+  it('D10: guide-enabled client → "<Photo> – Expected POSM" right after each Photo column, resolved per capture month', async () => {
+    const db = withGuide(baseDb(), { campaign: true });
+    db.outlets.find((o) => o.id === 'o4')!.state = 'Goa';
+    const { header, rowOf, sheet, prisma } = await run(db);
+    expect(header).toEqual([
+      ...VISIBILITY_REPORT_BASE_HEADERS,
+      'Window 1 – Photo', 'Window 1 – Expected POSM', 'Window 1 – Decision', 'Window 1 – Reason', 'Window 1 – Reviewed by', 'Window 1 – Reviewed on', 'Window 1 – Location',
+      'Window 2 – Photo', 'Window 2 – Expected POSM', 'Window 2 – Decision', 'Window 2 – Reason', 'Window 2 – Reviewed by', 'Window 2 – Reviewed on', 'Window 2 – Location',
+    ]);
+    // Elite outlet (1 photo): photo 2 does not apply.
+    expect(rowOf('A001')('Window 1 – Expected POSM')).toBe('Self Talker — CNO Blue');
+    expect(rowOf('A001')('Window 2 – Expected POSM')).toBe('Not applicable');
+    // Privilege outlet (2 photos) + a Privilege-only campaign that can be photographed in place of ANY photo.
+    expect(rowOf('A002')('Window 1 – Expected POSM')).toBe('Self Talker — ADHO (or: Diwali)');
+    expect(rowOf('A002')('Window 2 – Expected POSM')).toBe('Self Talker — CNO Blue (or: Diwali)');
+    // State not in the guide → plain-words "No guide yet", never blank.
+    expect(rowOf('A004')('Window 1 – Expected POSM')).toBe('No guide yet for Goa / RLP Elite');
+    // Display only: every other column is unchanged.
+    expect(rowOf('A001')('Window 1 – Decision')).toBe('Approved');
+    expect(rowOf('A002')('Window 1 – Reason')).toBe('too dark');
+    expect(rowOf('A002')('Window 2 – Decision')).toBe('Approved');
+    const about = Object.fromEntries(sheet('About').slice(1).map((r) => [String(r[0]).trim(), r[1]]));
+    expect(String(about['<Photo> – Expected POSM'])).toContain('never changes a decision or a count');
+    // Loaded once per export (never per row / page).
+    expect(prisma.calls['visibilityGuide.findUnique']).toHaveLength(1);
+  });
+
+  it('D10: a month before the first guide version → "No guide yet for Nov 2026 (guide starts Dec 2026)"', async () => {
+    const { rowOf } = await run(withGuide(baseDb(), { validFrom: '2026-12' }));
+    expect(rowOf('A001')('Window 1 – Expected POSM')).toBe('No guide yet for Nov 2026 (guide starts Dec 2026)');
+    expect(rowOf('A001')('Window 2 – Expected POSM')).toBe('Not applicable');
+  });
+
+  it('D-F3: the guide read throws → the export still succeeds, the column is KEPT and every cell says "Guide unavailable" (logged)', async () => {
+    const log = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    const boom = { findUnique: async () => { throw new Error('relation "visibility_guides" does not exist'); } };
+    const { header, rowOf, sheet } = await run(withGuide(baseDb()), {}, NOW, 1, 'PHOTO_APPROVAL', { visibilityGuide: boom });
+    expect(header).toContain('Window 1 – Expected POSM');
+    expect(header).toContain('Window 2 – Expected POSM');
+    for (const code of ['A001', 'A002', 'A004']) {
+      expect(rowOf(code)('Window 1 – Expected POSM')).toBe(GUIDE_UNAVAILABLE_CELL);
+      expect(rowOf(code)('Window 2 – Expected POSM')).toBe(GUIDE_UNAVAILABLE_CELL);
+    }
+    expect(rowOf('A001')('Window 1 – Decision')).toBe('Approved'); // the rest of the report is intact
+    const about = Object.fromEntries(sheet('About').slice(1).map((r) => [String(r[0]).trim(), r[1]]));
+    expect(String(about['<Photo> – Expected POSM'])).toContain('Guide unavailable');
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('visibility_guides'));
+    log.mockRestore();
+  });
+
+  it('D-F3: a tenant not in photo-approval mode never queries the guide tables (workbook as without a guide)', async () => {
+    const none = await run(baseDb());
+    const amount = await run(withGuide(baseDb()), {}, NOW, 1, 'AMOUNT_UPLOAD');
+    expect(amount.prisma.calls['visibilityGuide.findUnique']).toBeUndefined();
+    expect(amount.back.rows).toEqual(none.back.rows);
+  });
+
+  it('D-F8: a capture whose windowKey has no readable month → "No guide — capture month unknown"', async () => {
+    // The row is selected by its real window, then handed back with a corrupt windowKey (a bad legacy row).
+    const db = withGuide(baseDb());
+    const real = fakePrisma(db).visibilityCapture;
+    const { rowOf } = await run(db, {}, NOW, 1, 'PHOTO_APPROVAL', {
+      visibilityCapture: {
+        ...real,
+        findMany: async (a: any) => {
+          const rows: any[] = await real.findMany(a);
+          return rows.map((r) => (r.id === 'c1' ? { ...r, windowKey: 'bad-key' } : r));
+        },
+      },
+    });
+    expect(rowOf('A001')('Window 1 – Expected POSM')).toBe(GUIDE_MONTH_UNKNOWN_CELL);
   });
 
   it('planPhotoColumns: current-form order, retired fields appended, duplicate labels made unique', () => {

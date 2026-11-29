@@ -1,4 +1,5 @@
-import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { VisibilityGuideService } from '../visibility/visibility-guide.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { isReKycActionable } from '../common/kyc-rekyc.helper';
@@ -243,7 +244,10 @@ export class SalesService {
     private readonly prisma: PrismaService,
     private readonly tenant: TenantService,
     private readonly tenantSettings: TenantSettingsService,
+    private readonly visibilityGuide: VisibilityGuideService,
   ) {}
+
+  private readonly logger = new Logger(SalesService.name);
 
   /**
    * GET /v1/sales/team
@@ -1534,6 +1538,10 @@ export class SalesService {
     // sales-shell feature gate reads from THIS authenticated response rather than the
     // in-code CLIENT_REGISTRY. Parallel to /partner/me and /admin/settings/config.
     const features = await resolveTenantFeatures(this.tenant, user.clientId);
+    // Visibility Guide (display only): lets the rep's capture sheet skip the guide request entirely when the client has
+    // no enabled guide (Deoleo) — one fewer edge request per sheet open. Cached per client (60 s) in the guide service.
+    // true / false = known; null = the check failed (unknown → the sheet calls the guide endpoint).
+    const visibilityGuideEnabled = await this.guideEnabled(user.clientId);
 
     return {
       employeeCode: su?.employeeCode ?? null,
@@ -1545,7 +1553,24 @@ export class SalesService {
       name:         su?.user?.name ?? user.name ?? null,
       phone:        su?.user?.phone ?? user.phone ?? null,
       features,
+      visibilityGuideEnabled,
     };
+  }
+
+  /**
+   * The cached "client has an enabled Visibility Guide" check for /sales/me. A failed read must never take down the
+   * sales shell's identity call for a display-only hint, and must never be passed off as "no guide": it answers
+   * null (UNKNOWN — the sheet then calls the guide endpoint, which shows its own error / Retry) and logs an ERROR.
+   */
+  private async guideEnabled(clientId: string): Promise<boolean | null> {
+    try {
+      return await this.visibilityGuide.isGuideEnabled(clientId);
+    } catch (err) {
+      this.logger.error(
+        `visibilityGuideEnabled check failed for client ${clientId} — answering null (unknown): ${(err as Error)?.message ?? err}`,
+      );
+      return null;
+    }
   }
 
   /**

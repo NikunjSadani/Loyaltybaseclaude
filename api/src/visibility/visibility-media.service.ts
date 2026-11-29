@@ -17,6 +17,9 @@ const INLINE_SAFE_MIME = new Set([
   'application/pdf',
 ]);
 
+/** Guide reference images render inline in the editor / review dialog / rep sheet → browser-safe image types only. */
+const GUIDE_IMAGE_MIME = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
+
 /** Object-key tenant folder for all visibility media (photos + reference/sample images). */
 const MEDIA_FOLDER_PREFIX = 'visibility-media/';
 
@@ -58,16 +61,40 @@ export class VisibilityMediaService {
      * is the caller's own. Only the sales capture upload of a tenant with salesPhotoViewLevels passes it; every other
      * upload keeps exactly today's key shape.
      */
-    opts: { ownerFolder?: boolean } = {},
+    opts: {
+      ownerFolder?: boolean;
+      /**
+       * Visibility GUIDE reference images: the key goes under `visibility-media/<clientId>/guide/<YYYY-MM>/<uuid>-guide.<ext>`
+       * (the folder the guide grid validator and the media-access exception recognise). Images only (no PDF); the file
+       * name is derived from the SNIFFED type so the key is always made of safe characters. Every other caller omits it
+       * and keeps exactly today's key shape.
+       */
+      folder?: 'guide';
+    } = {},
   ): Promise<{ key: string; fileUrl: string; mimeType: string; fileSizeBytes: number }> {
     if (!file) throw new BadRequestException('No file uploaded');
     if (!file.buffer?.length) throw new BadRequestException('Empty file');
     const MAX_BYTES = 5 * 1024 * 1024;
-    if (file.size > MAX_BYTES) throw new BadRequestException('File too large (max 5 MB)');
+    if (file.size > MAX_BYTES || file.buffer.length > MAX_BYTES) {
+      throw new BadRequestException('File too large (max 5 MB)');
+    }
 
     const sniffed = sniffFileType(file.buffer);
     if (!sniffed) {
-      throw new BadRequestException('Unsupported or corrupt file. Upload a JPG, PNG, WEBP, GIF, or PDF.');
+      throw new BadRequestException(
+        opts.folder === 'guide'
+          ? 'Unsupported or corrupt file. Upload a JPG, PNG, WEBP or GIF image.'
+          : 'Unsupported or corrupt file. Upload a JPG, PNG, WEBP, GIF, or PDF.',
+      );
+    }
+
+    if (opts.folder === 'guide') {
+      if (!GUIDE_IMAGE_MIME.has(sniffed.mime)) {
+        throw new BadRequestException('Reference images must be a JPG, PNG, WEBP or GIF image.');
+      }
+      const key = this.storage.generateKey(`${MEDIA_FOLDER_PREFIX}${user.clientId}/guide`, `guide.${sniffed.ext}`);
+      const fileUrl = await this.storage.uploadFile(file.buffer, key, sniffed.mime);
+      return { key, fileUrl, mimeType: sniffed.mime, fileSizeBytes: file.buffer.length };
     }
 
     const folder = opts.ownerFolder

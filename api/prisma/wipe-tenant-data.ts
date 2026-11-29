@@ -294,6 +294,35 @@ function buildSteps(clientIds: string[]): Step[] {
           .deleteMany({ where: { clientId: In } })
           .then((r) => r.count),
     },
+    // Visibility GUIDE (what to photograph) — three independent tables, each
+    // carrying clientId directly, no FKs between them or to outlets.
+    {
+      model: 'VisibilityGuideCampaign',
+      scope: 'clientId in tenants (direct)',
+      count: (tx) => tx.visibilityGuideCampaign.count({ where: { clientId: In } }),
+      del: (tx) =>
+        tx.visibilityGuideCampaign
+          .deleteMany({ where: { clientId: In } })
+          .then((r) => r.count),
+    },
+    {
+      model: 'VisibilityGuideVersion',
+      scope: 'clientId in tenants (direct)',
+      count: (tx) => tx.visibilityGuideVersion.count({ where: { clientId: In } }),
+      del: (tx) =>
+        tx.visibilityGuideVersion
+          .deleteMany({ where: { clientId: In } })
+          .then((r) => r.count),
+    },
+    {
+      model: 'VisibilityGuide',
+      scope: 'clientId in tenants (direct)',
+      count: (tx) => tx.visibilityGuide.count({ where: { clientId: In } }),
+      del: (tx) =>
+        tx.visibilityGuide
+          .deleteMany({ where: { clientId: In } })
+          .then((r) => r.count),
+    },
 
     // ── Finance / TDS / payouts ────────────────────────────────────────────
     {

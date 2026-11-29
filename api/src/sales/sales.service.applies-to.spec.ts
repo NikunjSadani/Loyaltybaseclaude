@@ -3,6 +3,7 @@
 // with an UNSCOPED (Deoleo-shaped) case proving the pre-scope output is unchanged.
 // Run: npx jest --no-coverage src/sales/sales.service.applies-to.spec.ts
 import { Test, TestingModule } from '@nestjs/testing';
+import { VisibilityGuideService } from '../visibility/visibility-guide.service';
 import { SalesService } from './sales.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { TenantService } from '../tenant/tenant.service';
@@ -44,6 +45,8 @@ describe('SalesService — APPLIES-TO scope', () => {
         { provide: PrismaService, useValue: mockPrisma },
         { provide: TenantService, useValue: mockTenant },
         { provide: TenantSettingsService, useValue: mockTenantSettings },
+        // /sales/me's guide hint — not exercised here; provided for DI.
+        { provide: VisibilityGuideService, useValue: { isGuideEnabled: jest.fn().mockResolvedValue(false) } },
       ],
     }).compile();
     service = module.get(SalesService);

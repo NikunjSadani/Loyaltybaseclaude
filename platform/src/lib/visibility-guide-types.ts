@@ -158,6 +158,22 @@ export interface GuideAlternative {
   imageKey: string | null;
 }
 
+/**
+ * A campaign active this month for the outlet (state / sub-programme filters), at the TOP level of the result —
+ * present for EVERY status, so "Also valid this month: <campaign>" shows even when the base guide has no rule /
+ * state for the outlet. posmType / posmLabel / imageKey are known only once a programme rule resolves (status OK or
+ * BRAND_MISSING); otherwise they are null and `images` carries every campaign image by POSM code.
+ */
+export interface GuideCampaignAlternative {
+  campaignId: string;
+  name: string;
+  brandName: string;
+  posmType: string | null;
+  posmLabel: string | null;
+  imageKey: string | null;
+  images: Partial<Record<GuidePosmCode, string>>;
+}
+
 export interface GuideSlot {
   /** 1-based photo slot. */
   slot: number;
@@ -166,7 +182,7 @@ export interface GuideSlot {
   /** That field's label when it applies to this outlet/capture; null otherwise. */
   fieldLabel: string | null;
   expected: GuideExpected;
-  /** D5: campaign POSM accepted IN PLACE OF this photo ("Either … OR …"). Same list on every slot. */
+  /** D5: campaign POSM that can be photographed IN PLACE OF this photo ("Either … OR …"). Same list on every slot. */
   alternatives: GuideAlternative[];
   /** Plain words when this slot has no brand configured, else null. */
   message: string | null;
@@ -188,6 +204,11 @@ export interface GuideResolution {
   slots: GuideSlot[];
   /** e.g. "Guide expects 2 photos; this capture has 1". */
   warnings: string[];
+  /**
+   * Campaigns active this month for this outlet (any status; [] when none). Always set by the resolver; optional in
+   * the type only so hand-built fixtures without it still compile — read it as `campaignAlternatives ?? []`.
+   */
+  campaignAlternatives?: GuideCampaignAlternative[];
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -196,6 +217,13 @@ export interface GuideResolution {
 
 /** 409 body message when `expectedUpdatedAt` does not match (§2 Concurrency). */
 export const GUIDE_CONFLICT_MESSAGE = 'Someone else just changed this guide — reload';
+/** D-F2 — mirrors the API's 400 for a this-month version with no copy source (api visibility-guide.service.ts). */
+export const GUIDE_CURRENT_MONTH_NEEDS_COPY =
+  'A version that starts this month must copy an existing version (it goes live immediately).';
+/** Owner decision 2026-11-29 — mirrors the API's 403 on PUT /settings for a client admin. */
+export const GUIDE_SWITCH_GIFSY_ONLY = 'Only Gifsy can switch the guide on or off.';
+/** The client-admin off-state copy (owner decision 2026-11-29). */
+export const GUIDE_OFF_CLIENT_NOTE = "The guide is off — reps don't see it. You can still prepare it here.";
 
 export interface GuideVersionSummary {
   id: string;

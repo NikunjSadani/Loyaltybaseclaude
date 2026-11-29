@@ -28,6 +28,11 @@ vi.mock('@/lib/tenant-features', () => ({
 }));
 
 const getSalesForm = vi.fn();
+// Visibility Guide card (Lane D): a client without a guide → the guide read answers "none" (nothing rendered).
+vi.mock('@/lib/visibility-sales-guide', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/visibility-sales-guide')>()),
+  fetchSalesOutletGuide: () => Promise.resolve({ kind: 'none' }),
+}));
 vi.mock('@/lib/visibility', () => ({
   visibilityApi: {
     getSalesForm: () => getSalesForm(),

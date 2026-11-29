@@ -161,6 +161,22 @@ export interface GuideAlternative {
   imageKey: string | null;
 }
 
+/**
+ * A campaign active this month for the outlet (state / sub-programme filters), at the TOP level of the result —
+ * present for EVERY status, so "Also valid this month: <campaign>" shows even when the base guide has no rule /
+ * state for the outlet. posmType / posmLabel / imageKey are known only once a programme rule resolves (status OK or
+ * BRAND_MISSING); otherwise they are null and `images` carries every campaign image by POSM code.
+ */
+export interface GuideCampaignAlternative {
+  campaignId: string;
+  name: string;
+  brandName: string;
+  posmType: string | null;
+  posmLabel: string | null;
+  imageKey: string | null;
+  images: Partial<Record<GuidePosmCode, string>>;
+}
+
 export interface GuideSlot {
   /** 1-based photo slot. */
   slot: number;
@@ -169,7 +185,7 @@ export interface GuideSlot {
   /** That field's label when it applies to this outlet/capture; null otherwise. */
   fieldLabel: string | null;
   expected: GuideExpected;
-  /** D5: campaign POSM accepted IN PLACE OF this photo ("Either … OR …"). Same list on every slot. */
+  /** D5: campaign POSM that can be photographed IN PLACE OF this photo ("Either … OR …"). Same list on every slot. */
   alternatives: GuideAlternative[];
   /** Plain words when this slot has no brand configured, else null. */
   message: string | null;
@@ -191,6 +207,11 @@ export interface GuideResolution {
   slots: GuideSlot[];
   /** e.g. "Guide expects 2 photos; this capture has 1". */
   warnings: string[];
+  /**
+   * Campaigns active this month for this outlet (any status; [] when none). Always set by the resolver; optional in
+   * the type only so hand-built fixtures without it still compile — read it as `campaignAlternatives ?? []`.
+   */
+  campaignAlternatives?: GuideCampaignAlternative[];
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
