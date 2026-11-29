@@ -27,9 +27,12 @@ import {
   BAND_STYLE,
   HEADER_TEXT,
   isTotalLabel,
+  ceilPct,
   floorPct,
   outletSheetSection,
+  pctCeilExcel,
   pctFloorExcel,
+  pctRoundsUp,
   ragBand,
   SCALE2_COLORS,
   SCALE3_COLORS,
@@ -109,7 +112,7 @@ export function wsFormat(h: string): string | null {
 type Cellish = string | number | null | undefined;
 
 /** Write one value into a cell with the column's format. Codes are forced to text. */
-function setCell(cell: ExcelJS.Cell, v: Cellish, fmt: string | null): void {
+function setCell(cell: ExcelJS.Cell, v: Cellish, fmt: string | null, pctUp = false): void {
   if (v === null || v === undefined || (typeof v === 'number' && !Number.isFinite(v))) {
     if (fmt === FMT.TEXT) cell.numFmt = FMT.TEXT;
     return; // empty cell
@@ -120,9 +123,10 @@ function setCell(cell: ExcelJS.Cell, v: Cellish, fmt: string | null): void {
     return;
   }
   if (typeof v === 'number') {
-    // 1-decimal % cells STORE the floored fraction (numFmt can't round down): 0.99951 → 0.999 shows "99.9%",
-    // never "100.0%" while short (owner 2026-11-29). Same value the email prints and the RAG band uses.
-    cell.value = fmt === FMT.PCT1 ? floorPct(v) : v;
+    // 1-decimal % cells STORE the rounded fraction (numFmt can only round to nearest): DOWN by default — 0.99951 →
+    // 0.999 shows "99.9%", never "100.0%" while short; UP for lower-is-better columns (pctUp) — 0.10001 → 0.101
+    // shows "10.1%" (owner 2026-11-29). Same value the email prints and the RAG band uses.
+    cell.value = fmt === FMT.PCT1 ? (pctUp ? ceilPct : floorPct)(v) : v;
     if (fmt) cell.numFmt = fmt;
     return;
   }
@@ -230,11 +234,12 @@ export function colLetter(n: number): string {
 }
 
 /** Expression for one RAG band, relative to the range's top-left cell; blanks (null ratios) never match. The cell
- *  already stores the floored fraction (setCell), and the formula floors again with pctFloorExcel — the exact twin
- *  of floorPct/ragBand — so the band matches the shown number even if a user pastes an unfloored value in. */
+ *  already stores the rounded fraction (setCell), and the formula rounds again the same way — pctFloorExcel
+ *  (higher-is-better) / pctCeilExcel (lower-is-better), exact twins of floorPct / ceilPct used by ragBand — so the
+ *  band matches the shown number even if a user pastes an unrounded value in. */
 export function ragFormula(cell: string, rule: RagRule, band: Band): string {
   const { green: g, amber: a } = rule;
-  const x = pctFloorExcel(cell);
+  const x = pctRoundsUp(rule) ? pctCeilExcel(cell) : pctFloorExcel(cell);
   const cond = rule.higherIsBetter
     ? { green: `${x}>=${g}`, amber: `${x}>=${a},${x}<${g}`, red: `${x}<${a}` }
     : { green: `${x}<=${g}`, amber: `${x}>${g},${x}<=${a}`, red: `${x}>${a}` };
@@ -357,13 +362,15 @@ function writeSummarySheet(wb: ExcelJS.Workbook, input: TrackerWorkbookInput, su
     }
     // Owner 2026-11-27: every RAG-coloured % column shows 1 decimal (99.6% must not read "100%" in amber).
     const cellFormats = headers.map((h, ci) => (valueRuleOf(h, ci)?.kind === 'rag' ? FMT.PCT1 : formats[ci]));
+    // Lower-is-better % columns (Retail % / WS %) round UP, every other % rounds DOWN — Total rows included.
+    const cellUp = headers.map((h, ci) => pctRoundsUp(valueRuleOf(h, ci)));
     // Runs of consecutive NON-Total data rows: conditional formatting covers these only (Totals stay plain bold).
     const runs: Array<[number, number]> = [];
     for (const vals of lines) {
       const isTotal = isTotalLabel(vals[0]);
       vals.forEach((v, ci) => {
         const c = ws.getCell(r, ci + 1);
-        setCell(c, v, cellFormats[ci]);
+        setCell(c, v, cellFormats[ci], cellUp[ci]);
         c.border = BORDER;
         if (isTotal) {
           c.font = { bold: true };

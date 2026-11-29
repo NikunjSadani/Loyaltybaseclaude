@@ -7,13 +7,14 @@
  *  - text: plain-text fallback with the same headline and pipe-separated tables.
  *
  * Formatting: counts / ₹ = Indian digit grouping, no decimals; ratios (fractions) = 1-decimal %, rounded DOWN
- * (fmtPct1 / floorPct); score = 2 decimals (0.84321 → '0.84'); null / non-finite → '–'. ALL dynamic text is HTML-escaped.
+ * (fmtPct1 / floorPct) — except lower-is-better Retail % / WS %, rounded UP (fmtPct1Up / ceilPct); score = 2 decimals (0.84321 → '0.84'); null / non-finite → '–'. ALL dynamic text is HTML-escaped.
  */
 import { clientNoteTexts, type NotBillingLine, type RlpLine, type TrackerInput, type TrackerSummary } from './payout-tracker.types';
 import {
   BAND_STYLE,
   BODY_TEXT,
   COLOUR_KEY_INTRO,
+  ceilPct,
   colourKeyLines,
   floorPct,
   HEADER_TEXT,
@@ -91,6 +92,13 @@ export function fmtPct1(f: number | null | undefined): string {
   return `${(Math.round(floorPct(f) * 1000) / 10).toFixed(1)}%`;
 }
 
+/** Fraction → 1-decimal % ROUNDED UP (ceilPct) — for the lower-is-better columns Retail % / WS % (owner
+ *  2026-11-29): 0.10001 → '10.1%' (never '10.0%' while over), 0.1 → '10.0%'. */
+export function fmtPct1Up(f: number | null | undefined): string {
+  if (f === null || f === undefined || !Number.isFinite(f)) return DASH;
+  return `${(Math.round(ceilPct(f) * 1000) / 10).toFixed(1)}%`;
+}
+
 /** Score (weighted 0–1) → 2 decimals: 0.84321 → '0.84' — the same as the Excel Summary (not a %, so it isn't
  *  mistaken for an achievement figure; audit 2026-11-27). */
 export function fmtScore(f: number | null | undefined): string {
@@ -152,8 +160,8 @@ function notBillingCells(l: NotBillingLine): string[] {
   return [
     l.label ?? '',
     fmtInt(l.retailOutlets), fmtInt(l.wsOutlets),
-    fmtInt(l.retailZero), fmtPct1(l.retailZeroPct),
-    fmtInt(l.wsZero), fmtPct1(l.wsZeroPct),
+    fmtInt(l.retailZero), fmtPct1Up(l.retailZeroPct), // lower-is-better → rounds UP
+    fmtInt(l.wsZero), fmtPct1Up(l.wsZeroPct),
     fmtInt(l.lmZeroRetail), fmtInt(l.lmZeroWs),
   ];
 }

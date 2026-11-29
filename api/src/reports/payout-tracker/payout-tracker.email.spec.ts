@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import {
-  escapeHtml, fmtInt, fmtMoney, fmtPct, fmtPct1, fmtScore, renderTrackerEmail, RLP_HEADERS_TAIL, NOT_BILLING_HEADERS_TAIL,
+  escapeHtml, fmtInt, fmtMoney, fmtPct, fmtPct1, fmtPct1Up, fmtScore, renderTrackerEmail, RLP_HEADERS_TAIL, NOT_BILLING_HEADERS_TAIL,
 } from './payout-tracker.email';
 import type { NotBillingLine, RlpLine, TrackerSummary } from './payout-tracker.types';
 import {
@@ -256,8 +256,21 @@ describe('renderTrackerEmail', () => {
       expect([fmtPct1(0.99951), ragBand(ach, 0.99951)]).toEqual(['99.9%', 'amber']);
       expect([fmtPct1(0.99999), ragBand(ach, 0.99999)]).toEqual(['99.9%', 'amber']);
       expect([fmtPct1(0.29951), ragBand(woa, 0.29951)]).toEqual(['29.9%', 'red']);
-      expect([fmtPct1(0.10049), ragBand(ret, 0.10049)]).toEqual(['10.0%', 'green']);
-      expect([fmtPct1(0.10099), ragBand(ret, 0.10099)]).toEqual(['10.0%', 'green']);
+      // lower-is-better (Retail % / WS %) rounds UP: over 10% never reads "10.0%"
+      expect([fmtPct1Up(0.10049), ragBand(ret, 0.10049)]).toEqual(['10.1%', 'amber']);
+      expect([fmtPct1Up(0.10001), ragBand(ret, 0.10001)]).toEqual(['10.1%', 'amber']);
+      expect([fmtPct1Up(0.1), ragBand(ret, 0.1)]).toEqual(['10.0%', 'green']);
+      expect([fmtPct1Up(0.1 + 0.2 - 0.2), ragBand(ret, 0.1 + 0.2 - 0.2)]).toEqual(['10.0%', 'green']); // 0.10000000000000003
+      expect([fmtPct1Up(0), ragBand(ret, 0)]).toEqual(['0.0%', 'green']);
+      expect([fmtPct1Up(0.25001), ragBand(ret, 0.25001)]).toEqual(['25.1%', 'red']);
+      expect([fmtPct1Up(0.25), ragBand(ret, 0.25)]).toEqual(['25.0%', 'amber']);
+      expect([fmtPct1Up(null), fmtPct1Up(-0.0000001)]).toEqual(['–', '0.0%']); // no "-0.0%"
+      // audit F1: snap is 9 dp, so a hair off a step is never snapped onto it
+      expect([fmtPct1(1999999 / 2000000), ragBand(ach, 1999999 / 2000000)]).toEqual(['99.9%', 'amber']);
+      expect([fmtPct1(0.8999996), ragBand(ach, 0.8999996)]).toEqual(['89.9%', 'red']);
+      expect([fmtPct1(99999960 / 100000000), ragBand(ach, 99999960 / 100000000)]).toEqual(['99.9%', 'amber']); // ₹10 cr, ₹40 short
+      expect([fmtPct1Up(0.1000004), ragBand(ret, 0.1000004)]).toEqual(['10.1%', 'amber']);
+      expect([fmtPct1(0.1 + 0.2), fmtPct1(1), ragBand(ach, 1), ragBand(ach, 0.9)]).toEqual(['30.0%', '100.0%', 'green', 'amber']);
       expect([fmtPct1(0.9994), ragBand(ach, 0.9994)]).toEqual(['99.9%', 'amber']);
       // exact target + float noise snap to 6 dp first → 100.0% green
       expect([fmtPct1(1), ragBand(ach, 1)]).toEqual(['100.0%', 'green']);
@@ -268,13 +281,24 @@ describe('renderTrackerEmail', () => {
       const s: TrackerSummary = {
         ...summary,
         zoneRlp: [rlp('North', { achPct: 0.99951, woa: 0.29951 }), rlp('Total', { rank: null })],
-        zoneNotBilling: [nb('West 1', { retailZeroPct: 0.10049 }), nb('Total')],
+        zoneNotBilling: [
+          nb('West 1', { retailZeroPct: 0.10049, wsZeroPct: 0.1 }),
+          nb('Total', { retailZeroPct: 0.10001, wsZeroPct: 0.1 + 0.2 - 0.2 }),
+        ],
       };
-      const h = renderTrackerEmail(meta, s).html;
+      const { html: h, text } = renderTrackerEmail(meta, s);
       expect(h).not.toContain('>100.0%<');
       expect(cellOf(h, 'North', '99.9%')).toContain(`background-color:#${a.fill};`);
       expect(cellOf(h, 'North', '29.9%')).toContain(`background-color:#${r.fill};`);
-      expect(cellOf(h, 'West 1', '10.0%')).toContain(`background-color:#${g.fill};`);
+      expect(cellOf(h, 'West 1', '10.1%')).toContain(`background-color:#${a.fill};`); // Retail % 0.10049 → UP, amber
+      expect(cellOf(h, 'West 1', '10.0%')).toContain(`background-color:#${g.fill};`); // WS % exactly 0.1 → green
+      // Total row rounds the same way (just not coloured)
+      const totalRows = h.match(/<tr style="font-weight:bold;background-color:#F4F6FA;">.*?<\/tr>/g)!;
+      const nbTotal = totalRows.find((tr) => tr.includes('>10.1%<'))!;
+      expect(nbTotal).toBeDefined();
+      expect(nbTotal).toContain('>10.0%<'); // WS % 0.1+0.2-0.2 → 10.0%
+      expect(nbTotal).not.toContain('background-color:#D1E7DD');
+      expect(text).toContain('10.1%');
     });
 
     it('one-data-row table: ₹ scale stays white (matches Excel, which writes no scale rule)', () => {
