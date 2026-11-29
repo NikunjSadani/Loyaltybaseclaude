@@ -433,7 +433,8 @@ describe('GRD-RE — re-entry pre-selection, locks and payload', () => {
     window.history.replaceState({}, '', '/sales/kyc/new?outletId=OUT9');
     render(<NewKYCPage />);
     const select = (await screen.findByTestId('gov-registration-type')) as HTMLSelectElement;
-    expect(select.value).toBe('GOVREG_FSSAI_LICENSE');
+    // Settled value (the pre-fill is a passive effect one commit after the select mounts).
+    await waitFor(() => expect(select.value).toBe('GOVREG_FSSAI_LICENSE'));
     expect(select).toBeDisabled();
     expect(screen.getByLabelText(/Registration No\./)).toBeDisabled();
     expect(within(select).getAllByRole('option').map((o) => o.textContent)).not.toContain('GST Certificate');
@@ -812,9 +813,11 @@ describe('GRD-AUD — UI audit fixes', () => {
     expect(screen.queryByTestId('gov-registration-type')).not.toBeInTheDocument();
     expect(screen.queryByPlaceholderText('AAPFU0939F')).not.toBeInTheDocument();
     fireEvent.click(within(screen.getByTestId('kyc-settings-unavailable')).getByRole('button', { name: 'Retry' }));
-    const select = (await screen.findByTestId('gov-registration-type')) as HTMLSelectElement;
-    expect(select.value).toBe('GOVREG_UDYAM_CERTIFICATE');
-    expect(screen.getByLabelText(/Registration No\./)).toHaveValue('UDYAM-MH-01-0001234');
+    // The select mounts on the render that swaps in the fresh outlet; the pre-fill (a passive effect) lands one commit
+    // later — so wait for the SETTLED values instead of reading them synchronously after findBy (flaked under load).
+    await waitFor(() =>
+      expect((screen.getByTestId('gov-registration-type') as HTMLSelectElement).value).toBe('GOVREG_UDYAM_CERTIFICATE'));
+    await waitFor(() => expect(screen.getByLabelText(/Registration No\./)).toHaveValue('UDYAM-MH-01-0001234'));
     // The slot holds only a document of the selected type.
     expect(await screen.findByText('GOVREG_UDYAM_CERTIFICATE.jpg')).toBeInTheDocument();
   });
