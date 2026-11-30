@@ -40,6 +40,15 @@ if (process.env.NODE_ENV === 'production' && process.env.DEMO_MODE === 'true') {
   throw new Error('DEMO_MODE must not be enabled in production')
 }
 
+/** Public scratch-card outlet pages (`/sc/<token>`). Their responses carry `Referrer-Policy: no-referrer` (M5). */
+const SCRATCH_PUBLIC_PAGE_PREFIX = '/sc/'
+
+/** M5 — the `/sc/<token>` link token must never leak via `Referer` (T&C links, CDN). Only `/sc/*` is touched. */
+function withScratchReferrerPolicy(pathname: string, res: NextResponse): NextResponse {
+  if (pathname.startsWith(SCRATCH_PUBLIC_PAGE_PREFIX)) res.headers.set('Referrer-Policy', 'no-referrer')
+  return res
+}
+
 const PUBLIC_PATHS = [
   '/auth/login',
   '/api/auth/send-otp',
@@ -53,6 +62,12 @@ const PUBLIC_PATHS = [
   // under either prefix are the two @Public GETs; nothing sensitive shares them.)
   '/api/schemes/media/view',
   '/api/kyc/documents/view',
+  // Scratch-card module (design §7.2/§7.3, owner D25-2): the outlet microsite `/sc/<token>` and its public API
+  // `/api/public/scratch/*` (backend `@Public` ScratchPublicController — the unguessable link token is the sole
+  // authority, the API re-checks the tenant flag). Outlets are not users: they never have a session. Trailing
+  // slashes keep the prefixes narrow — `/scratch` (staff portal) and `/api/scratch/*` (staff API) stay gated.
+  SCRATCH_PUBLIC_PAGE_PREFIX,
+  '/api/public/scratch/',
   '/_next',
   '/favicon.ico',
 ]
@@ -103,6 +118,10 @@ export const ROLE_ROUTES: Record<string, string[]> = {
   '/admin':   ['GIFSY_ADMIN', 'CLIENT_ADMIN', 'MIS_USER', 'GIFSY_STAFF'],
   '/sales':   ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR'], // canonical UserRole enum — must match PORTAL_ROLES.sales (stale legacy codes here 307'd every sales login to /auth/login)
   '/partner': ['SSS', 'WHOLESALER', 'SUB_STOCKIST'],
+  // Scratch-card staff portal (design §7.1/§7.3, owner D25-1) — must match PORTAL_ROLES.scratch. GIFSY_STAFF is
+  // deliberately absent (OQ-4); MIS_USER is admitted read-only (OQ-10 — the backend refuses its writes). Note the
+  // public outlet pages live under `/sc/` (PUBLIC_PATHS), which this `/scratch` prefix never matches.
+  '/scratch': ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR', 'CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN'],
   // (No entry for /visibility or /schemes — the photo viewers behind the Excel reports' "Open photo" links
   // (/visibility/photo, /schemes/photo) render for ANY
   // signed-in role so a person without access reads "You don't have access to this photo" instead of a silent bounce;
@@ -165,7 +184,7 @@ export async function proxy(request: NextRequest, event: NextFetchEvent) {
         const res = NextResponse.rewrite(url, { request: { headers } })
         res.headers.set('x-tenant-slug',  slug)
         res.headers.set('x-tenant-valid', 'false')
-        return res
+        return withScratchReferrerPolicy(pathname, res)
       }
     } else {
       headers.set('x-tenant-slug',  clientConfig.slug)
@@ -188,7 +207,7 @@ export async function proxy(request: NextRequest, event: NextFetchEvent) {
   }
 
   if (PUBLIC_EXACT_PATHS.has(pathname) || PUBLIC_PATHS.some(p => pathname.startsWith(p))) {
-    return NextResponse.next({ request: { headers } })
+    return withScratchReferrerPolicy(pathname, NextResponse.next({ request: { headers } }))
   }
 
   if (pathname === '/') {
