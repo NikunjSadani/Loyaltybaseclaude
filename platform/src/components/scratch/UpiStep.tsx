@@ -1,0 +1,259 @@
+'use client';
+
+/**
+ * UPI capture on the outlet page (design §7.2, M5). QR scan (jsqr dynamic import — same pattern as
+ * components/bank-or-upi-section.tsx, parsed with lib/upi-utils `parseUpiFromQr`) OR typed entry with a confirm field.
+ * A UPI already saved for the outlet in this campaign is shown masked and only confirmed (locked — M5).
+ * One checkbox covers the T&C and the UPI consent; the API receives both acceptances (see the W6 report).
+ * Every failure is shown in a role="alert" box — camera refusals included (never silent).
+ */
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { isValidUpiId, parseUpiFromQr } from '@/lib/upi-utils';
+import type { PublicUpi } from './scratch-public-api';
+
+export interface UpiSubmit {
+  upiId?: string;
+  method: 'QR' | 'MANUAL';
+}
+
+export function UpiStep({
+  upi,
+  termsUrl,
+  submitting,
+  serverError,
+  onSubmit,
+}: {
+  upi: PublicUpi;
+  termsUrl: string | null;
+  submitting: boolean;
+  serverError: string | null;
+  onSubmit: (v: UpiSubmit) => void;
+}) {
+  const [upiId, setUpiId] = useState('');
+  const [confirm, setConfirm] = useState('');
+  const [method, setMethod] = useState<'QR' | 'MANUAL'>('MANUAL');
+  const [accepted, setAccepted] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const scanGen = useRef(0);
+
+  const stopCamera = useCallback(() => {
+    scanGen.current++;
+    streamRef.current?.getTracks().forEach((t) => t.stop());
+    streamRef.current = null;
+    setScanning(false);
+  }, []);
+
+  useEffect(() => {
+    if (!scanning) return;
+    const gen = ++scanGen.current;
+    const current = () => scanGen.current === gen;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    (async () => {
+      try {
+        if (!navigator.mediaDevices?.getUserMedia) throw new Error('no camera API');
+        const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+        if (!current()) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        streamRef.current = stream;
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          await videoRef.current.play();
+        }
+        if (!current()) return;
+        timer = setInterval(() => {
+          const video = videoRef.current;
+          const canvas = canvasRef.current;
+          const ctx = canvas?.getContext('2d');
+          if (!video || !canvas || !ctx) return;
+          canvas.width = video.videoWidth || 320;
+          canvas.height = video.videoHeight || 240;
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          import('jsqr').then(({ default: jsqr }) => {
+            if (!current()) return;
+            const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+            const result = jsqr(img.data, img.width, img.height);
+            if (!result) return;
+            const vpa = parseUpiFromQr(result.data);
+            if (vpa) {
+              setUpiId(vpa);
+              setConfirm(vpa);
+              setMethod('QR');
+              setLocalError(null);
+              stopCamera();
+            } else {
+              setCameraError('That QR code does not contain a UPI ID. Scan your UPI payment QR, or type your UPI ID below.');
+            }
+          });
+        }, 300);
+      } catch {
+        if (current()) {
+          setCameraError('The camera could not start. Allow camera access in your browser, or type your UPI ID below.');
+          setScanning(false);
+        }
+      }
+    })();
+    return () => {
+      scanGen.current++;
+      if (timer) clearInterval(timer);
+      streamRef.current?.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    };
+  }, [scanning, stopCamera]);
+
+  const submit = () => {
+    setLocalError(null);
+    if (!accepted) {
+      setLocalError('Please accept the terms and conditions to continue.');
+      return;
+    }
+    if (upi.locked) {
+      onSubmit({ method: 'MANUAL' });
+      return;
+    }
+    const v = upiId.trim();
+    if (!isValidUpiId(v)) {
+      setLocalError('Please enter a valid UPI ID (for example name@bank).');
+      return;
+    }
+    if (method === 'MANUAL' && v.toLowerCase() !== confirm.trim().toLowerCase()) {
+      setLocalError('The two UPI IDs do not match. Please type the same UPI ID in both boxes.');
+      return;
+    }
+    onSubmit({ upiId: v, method });
+  };
+
+  const error = localError ?? serverError;
+
+  return (
+    <div className="space-y-5">
+      {upi.locked ? (
+        <div className="rounded-lg bg-purple-50 p-4">
+          <p className="text-sm font-semibold text-purple-900">Your saved UPI ID</p>
+          <p className="mt-1 font-mono text-lg text-purple-900">{upi.maskedUpi}</p>
+          <p className="mt-1 text-xs text-gray-600">
+            This UPI ID was saved for your outlet earlier in this campaign. Your reward will be paid to it. Contact your
+            sales representative if it is wrong.
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {!scanning ? (
+            <button
+              type="button"
+              onClick={() => {
+                setCameraError(null);
+                setScanning(true);
+              }}
+              className="h-12 w-full rounded-lg border-2 border-purple-600 font-semibold text-purple-700"
+            >
+              📷 {upiId && method === 'QR' ? 'Re-scan UPI QR code' : 'Scan UPI QR code'}
+            </button>
+          ) : (
+            <div className="space-y-2">
+              <div className="relative overflow-hidden rounded-lg bg-black">
+                <video ref={videoRef} className="h-56 w-full object-cover" playsInline muted />
+                <canvas ref={canvasRef} className="hidden" />
+              </div>
+              <button type="button" onClick={stopCamera} className="h-10 w-full rounded-lg bg-gray-200 text-sm font-semibold">
+                Stop scanning
+              </button>
+            </div>
+          )}
+          {cameraError && (
+            <p role="alert" className="rounded-md bg-amber-50 p-2 text-sm text-amber-800">
+              {cameraError}
+            </p>
+          )}
+          <p className="text-center text-sm text-gray-500">OR</p>
+          <div className="space-y-1">
+            <label htmlFor="sc-upi" className="text-sm font-semibold text-purple-900">
+              UPI ID
+            </label>
+            <input
+              id="sc-upi"
+              type="text"
+              inputMode="email"
+              autoCapitalize="none"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="name@bank"
+              value={upiId}
+              onChange={(e) => {
+                scanGen.current++;
+                setUpiId(e.target.value);
+                setMethod('MANUAL');
+              }}
+              className="h-12 w-full rounded-lg border border-gray-300 px-3"
+            />
+          </div>
+          {method === 'MANUAL' && (
+            <div className="space-y-1">
+              <label htmlFor="sc-upi-confirm" className="text-sm font-semibold text-purple-900">
+                Confirm UPI ID
+              </label>
+              <input
+                id="sc-upi-confirm"
+                type="text"
+                inputMode="email"
+                autoCapitalize="none"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="Type it again"
+                value={confirm}
+                onChange={(e) => setConfirm(e.target.value)}
+                className="h-12 w-full rounded-lg border border-gray-300 px-3"
+              />
+            </div>
+          )}
+          {method === 'QR' && upiId && <p className="text-sm font-semibold text-emerald-700">✓ UPI ID scanned</p>}
+          <p className="text-xs text-gray-600">Your reward will be paid to this UPI ID.</p>
+        </div>
+      )}
+
+      <div className="flex items-start gap-2">
+        <input
+          id="sc-accept"
+          type="checkbox"
+          checked={accepted}
+          onChange={(e) => setAccepted(e.target.checked)}
+          className="mt-1 h-5 w-5 shrink-0 accent-purple-700"
+        />
+        <label htmlFor="sc-accept" className="text-sm text-gray-800">
+          I agree to the{' '}
+          {termsUrl ? (
+            <a href={termsUrl} target="_blank" rel="noopener noreferrer" className="font-semibold text-purple-700 underline">
+              Terms and Conditions
+            </a>
+          ) : (
+            'Terms and Conditions'
+          )}{' '}
+          and consent to share my UPI ID for verification and reward payout under this campaign. It will be used only to
+          process my rewards.
+        </label>
+      </div>
+
+      {error && (
+        <p role="alert" className="rounded-md border border-red-300 bg-red-50 p-3 text-sm font-semibold text-red-700">
+          {error}
+        </p>
+      )}
+
+      <button
+        type="button"
+        onClick={submit}
+        disabled={!accepted || submitting}
+        className="h-14 w-full rounded-lg bg-purple-700 text-lg font-semibold text-white disabled:opacity-50"
+      >
+        {submitting ? 'Saving…' : 'Continue to Scratch Cards'}
+      </button>
+    </div>
+  );
+}
