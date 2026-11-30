@@ -9,6 +9,7 @@ import { ScratchApprovalsModule } from './approvals/scratch-approvals.module';
 import { ScratchPayoutsModule } from './payouts/scratch-payouts.module';
 import { ScratchReportsModule } from './reports/scratch-reports.module';
 import { ScratchTdsModule } from './tds/scratch-tds.module';
+import { ScratchLandingController } from './landing.controller';
 
 /**
  * Scratch-card module (TENANT-SCOPED) — platform/docs/plans/SCRATCH-CARD-MODULE-DESIGN.md.
@@ -28,5 +29,8 @@ import { ScratchTdsModule } from './tds/scratch-tds.module';
     ScratchReportsModule,
     ScratchTdsModule,
   ],
+  // §5.0 landing (every staff role, NOT behind ScratchFeatureGuard). Sub-module controllers apply
+  // @UseGuards(ScratchFeatureGuard) and list it in their own module's providers (PrismaService is global).
+  controllers: [ScratchLandingController],
 })
 export class ScratchModule {}

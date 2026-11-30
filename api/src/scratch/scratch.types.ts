@@ -1,0 +1,83 @@
+/**
+ * Shared scratch-module types + constants (SCRATCH-CARD-MODULE-DESIGN.md §2.3, §5, §6). TENANT-SCOPED.
+ * Every sub-module (setup, redeem, public, messenger, reports …) imports from here so the role sets,
+ * the campaign-settings shape and the message-template vocabulary have ONE definition.
+ */
+
+/** Role sets (§5). GIFSY_STAFF is deliberately NOT in any scratch set except the landing read (OQ-4). */
+export const SCRATCH_SALES_ROLES = [
+  'SALES_HO',
+  'SALES_STATE_HEAD',
+  'SALES_ASM',
+  'SALES_SO',
+  'SALES_ISR',
+] as const;
+export const SCRATCH_GIFSY_ROLES = ['GIFSY_ADMIN'] as const;
+export const SCRATCH_HO_ROLES = ['CLIENT_ADMIN'] as const;
+export const SCRATCH_MIS_ROLES = ['MIS_USER'] as const;
+/** §5.0 — every staff role may read the landing flags (incl. MIS and un-assumed Gifsy staff). */
+export const SCRATCH_LANDING_ROLES = [
+  ...SCRATCH_SALES_ROLES,
+  ...SCRATCH_HO_ROLES,
+  ...SCRATCH_MIS_ROLES,
+  'GIFSY_ADMIN',
+  'GIFSY_STAFF',
+] as const;
+
+/** §5.0 landing response — EXACTLY these two keys, nothing else. */
+export interface ScratchLandingResponse {
+  scratchCards: boolean;
+  scratchOnly: boolean;
+}
+
+/**
+ * Message-template variable vocabulary (D20, M2b). A WhatsApp template's `bodyVars` is the ORDERED list of tokens
+ * the messenger fills into {{1}}, {{2}}, …; an SMS DLT template's `vars` maps the DLT variable name → token.
+ * `link` (the outlet's personal link, plain text in the body — M2b) is allowed ONLY in the link / link-resend
+ * templates: the token is never stored, so any other kind could not re-send it without rotating the link.
+ */
+export const SCRATCH_TEMPLATE_TOKENS = [
+  'outletName',
+  'outletCode',
+  'campaignName',
+  'productLabel',
+  'club',
+  'cardCount',
+  'ref',
+  'endDate',
+  'totalAmount',
+  'link',
+] as const;
+export type ScratchTemplateToken = (typeof SCRATCH_TEMPLATE_TOKENS)[number];
+
+/** WhatsApp template kinds kept in campaign settings (D20). */
+export const SCRATCH_WHATSAPP_KINDS = ['link', 'linkResend', 'amountRevealed', 'approved', 'credited'] as const;
+export type ScratchWhatsappKind = (typeof SCRATCH_WHATSAPP_KINDS)[number];
+/** Kinds whose body MUST carry the link (M2b — no URL button). */
+export const SCRATCH_LINK_KINDS: readonly ScratchWhatsappKind[] = ['link', 'linkResend'];
+
+export interface ScratchWhatsappTemplate {
+  /** MSG91 / Meta template name, registered in English (`en` — M2: the shared sender passes no languageCode). */
+  templateName: string;
+  bodyVars: ScratchTemplateToken[];
+}
+
+export interface ScratchSmsLinkTemplate {
+  /** MSG91 SMS template id (the DLT-approved flow template). */
+  dltTemplateId: string;
+  /** The link prefix registered on DLT for THIS environment, e.g. `https://pladisindia.gifsy.in/sc/` (OQ-12). */
+  registeredUrlPrefix: string;
+  /** DLT variable name → token. Must include the `link` token. */
+  vars: Record<string, ScratchTemplateToken>;
+}
+
+/** `ScratchCampaign.settings` (D20, D23). Every key optional at save; switch-on requires the set in §5.1. */
+export interface ScratchCampaignSettings {
+  gradient?: { from: string; to: string };
+  productLabel?: string;
+  termsUrl?: string;
+  payoutPromiseText?: string;
+  otp?: { msg91TemplateId: string };
+  whatsapp?: Partial<Record<ScratchWhatsappKind, ScratchWhatsappTemplate>>;
+  sms?: { link?: ScratchSmsLinkTemplate };
+}

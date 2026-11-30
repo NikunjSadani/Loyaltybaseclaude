@@ -1,0 +1,181 @@
+'use client';
+
+/**
+ * /scratch/setup/campaigns/[campaignId] — campaign details + the redemption switch (WP-W1, design §5.1).
+ * The "Ready to switch on?" panel lists EVERY gap the server would refuse on (templates incl. OTP, DLT link prefix,
+ * clubs/bands, cards) and every warning; switch-on asks for confirmation; refusals list every reason.
+ */
+
+import React, { useCallback, useEffect, useState } from 'react';
+import { useParams } from 'next/navigation';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Modal } from '@/components/ui/modal';
+import { Spinner } from '@/components/ui/spinner';
+import {
+  LIVE_STATE_LABEL,
+  problemsOf,
+  scratchSetupApi,
+  type CampaignInput,
+  type ScratchCampaignDetail,
+} from '@/lib/scratch/setup';
+import { CampaignForm } from '../_components/campaign-form';
+import { CampaignTabs, ProblemList, SuccessNote, WarningList } from '../_components/setup-ui';
+
+export default function ScratchCampaignDetailPage() {
+  const params = useParams<{ campaignId: string }>();
+  const campaignId = String(params?.campaignId ?? '');
+  const [detail, setDetail] = useState<ScratchCampaignDetail | null>(null);
+  const [loadError, setLoadError] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [problems, setProblems] = useState<string[]>([]);
+  const [warnings, setWarnings] = useState<string[]>([]);
+  const [note, setNote] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState<null | boolean>(null);
+  const [formKey, setFormKey] = useState(0);
+
+  const load = useCallback(async () => {
+    const r = await scratchSetupApi.campaign(campaignId);
+    if (r.ok) {
+      setDetail(r.data);
+      setLoadError([]);
+    } else setLoadError(problemsOf(r));
+  }, [campaignId]);
+
+  useEffect(() => {
+    if (campaignId) void load();
+  }, [campaignId, load]);
+
+  async function save(input: CampaignInput) {
+    setBusy(true);
+    setProblems([]);
+    setNote(null);
+    setWarnings([]);
+    const r = await scratchSetupApi.updateCampaign(campaignId, input);
+    setBusy(false);
+    if (!r.ok) {
+      setProblems(problemsOf(r));
+      return;
+    }
+    setNote('Campaign saved.');
+    await load();
+    setFormKey((k) => k + 1);
+  }
+
+  async function doSwitch(on: boolean) {
+    setConfirm(null);
+    setBusy(true);
+    setProblems([]);
+    setNote(null);
+    setWarnings([]);
+    const r = await scratchSetupApi.switchCampaign(campaignId, on);
+    setBusy(false);
+    if (!r.ok) {
+      setProblems(problemsOf(r));
+      return;
+    }
+    setWarnings(r.data.warnings);
+    setNote(
+      r.data.changed
+        ? on
+          ? 'Campaign switched ON — reps can now redeem while the dates allow.'
+          : 'Campaign switched OFF — new redemptions and outlet links stop now; approvals and payouts continue.'
+        : `The campaign was already ${on ? 'on' : 'off'}.`,
+    );
+    await load();
+  }
+
+  if (!campaignId) return null;
+  if (!detail) {
+    return (
+      <div className="mx-auto max-w-5xl space-y-4 p-4">
+        <ProblemList title="Couldn't load this campaign" problems={loadError} />
+        {!loadError.length && (
+          <div className="py-10 text-center">
+            <Spinner />
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const c = detail.campaign;
+  const r = detail.readiness;
+  return (
+    <div className="mx-auto max-w-5xl space-y-4 p-4">
+      <CampaignTabs campaignId={campaignId} active="details" />
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h1 className="text-xl font-semibold text-gray-900">
+          {c.name} <span className="text-gray-400">· {c.code}</span>
+        </h1>
+        <Badge variant={c.liveState === 'LIVE' ? 'success' : 'warning'}>{LIVE_STATE_LABEL[c.liveState]}</Badge>
+      </div>
+
+      <ProblemList title="Not done" problems={problems} />
+      <SuccessNote text={note} />
+      <WarningList title="Please note" warnings={warnings} />
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Redemption switch</CardTitle>
+          <CardDescription>
+            {c.redemptionOn
+              ? 'ON. Switching off stops new redemptions, allocation and outlet links at once.'
+              : 'OFF. Switching on needs everything below to be in place.'}
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <p className="text-sm text-gray-600">
+            Outlet links will start with <code className="rounded bg-gray-100 px-1">{r.linkPrefix}</code>
+          </p>
+          {r.gaps.length ? (
+            <ProblemList title={`Not ready to switch on (${r.gaps.length})`} problems={r.gaps} />
+          ) : (
+            <p className="text-sm text-green-700">Everything needed to switch on is in place.</p>
+          )}
+          <WarningList title="Warnings (do not block switch-on)" warnings={r.warnings} />
+          {c.redemptionOn ? (
+            <Button variant="destructive" onClick={() => setConfirm(false)} disabled={busy}>
+              Switch off
+            </Button>
+          ) : (
+            <Button variant="primary" onClick={() => setConfirm(true)} disabled={busy}>
+              Switch on
+            </Button>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Details</CardTitle>
+          <CardDescription>Outlet-ID format now: {c.outletIdFormatText}</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <CampaignForm key={formKey} initial={c} cardsExist={detail.cardsExist} submitLabel="Save details" busy={busy} onSubmit={save} />
+        </CardContent>
+      </Card>
+
+      <Modal
+        open={confirm !== null}
+        onOpenChange={(o) => !o && setConfirm(null)}
+        title={confirm ? 'Switch this campaign on?' : 'Switch this campaign off?'}
+        description={
+          confirm
+            ? 'Reps will be able to redeem cards to outlets while the campaign dates allow.'
+            : 'New redemptions, allocations and every outlet link stop immediately. HO approvals and payouts continue.'
+        }
+      >
+        <div className="flex justify-end gap-2">
+          <Button variant="ghost" onClick={() => setConfirm(null)}>
+            Cancel
+          </Button>
+          <Button variant={confirm ? 'primary' : 'destructive'} onClick={() => void doSwitch(confirm === true)}>
+            {confirm ? 'Yes, switch on' : 'Yes, switch off'}
+          </Button>
+        </div>
+      </Modal>
+    </div>
+  );
+}
