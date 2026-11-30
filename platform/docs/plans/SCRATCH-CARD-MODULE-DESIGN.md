@@ -940,6 +940,21 @@ B5b → B6 → B7.
 
 ---
 
+## 10A. Changes after v3 during the build (owner decisions — plan §2 is authoritative)
+
+- Scratch dashboard lives at **`/scratch/dashboard`** (`/scratch` and `/scratch/setup` redirect); admin/sales layouts show a
+  placeholder until the landing check answers; Gifsy roles skip the check in /admin; `/scratch` added to `lib/return-to.ts`.
+- Outlet upload: rows sharing a list mobile are **rejected** (not warned); confirm takes the file again (SHA-checked) — no
+  stored parsed rows.
+- Switch-on: APPROVED / CREDITED templates are warnings, not blockers.
+- Outlet page: two separate checkboxes; a closed campaign shows only "closed" (no summary).
+- Card batch cancel: allowed **only until the campaign is first switched on** (marker: `redemptionOn` now or a
+  `ScratchCampaign` audit row with `redemptionOn: true`); limits 200 lines / 1,000 Excel rows / 2,00,000 cards / ₹1,00,000
+  per card. Pool operators = GIFSY_ADMIN + CLIENT_ADMIN; pool→deep allocation records hops through every manager.
+- Flag-off scratch routes answer 404 "Scratch cards are not switched on for this brand."
+- W5 contract: mint tokens via `public/link-token.ts`, write `bodyVarsRef.linkTokenHash`, reset `publicAttempts` on
+  rotation, drain QUEUED AMOUNT_REVEALED outbox rows.
+
 ## 11. Open questions (genuinely undecided — nothing below is built until the owner answers)
 
 > **✅ All answered by the owner 2026-11-30 (plan §2 log):** OQ-15 → A (number is Gifsy's; set it in staging,
