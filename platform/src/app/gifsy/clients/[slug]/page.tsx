@@ -45,6 +45,8 @@ const FEATURE_META: Record<FeatureKey, { label: string; description: string }> =
   wholesalerPayoutInclActivation: { label: 'Wallet: "Incl. Activation" (wholesalers)', description: 'Show a small "Incl. Activation" line under "Lifetime Payout" on a wholesaler\'s wallet card. Display only; retailers never see it.' },
   offerTiles:               { label: "This month's offers", description: "Turns on the whole offers feature: the This Month's Offers admin page and the offer tiles on the partner dashboard. When off, partners see no offers section." },
   salesImport:              { label: 'Sales Import (DMS file)', description: "Upload the distributor invoice-line file to compute importer-owned KPI achievements per month. Leave OFF unless the tenant's column mapping and KPIs are configured." },
+  scratchCards:             { label: 'Scratch cards module', description: 'Turns on the scratch-card module for this client: staff scratch-card pages and the outlet scratch links. When off, the scratch pages are not available and outlet links stop working.' },
+  scratchOnly:              { label: 'Scratch-only client (hide loyalty modules)', description: "For a client that uses ONLY scratch cards: staff land on the scratch-card pages and the loyalty menus are hidden. Needs the Scratch cards module ON first; turn this off before turning the module off." },
 };
 
 const FEATURE_KEYS = Object.keys(FEATURE_META) as FeatureKey[];

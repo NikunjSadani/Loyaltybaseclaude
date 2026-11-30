@@ -800,6 +800,106 @@ describe('GifsyService', () => {
       expect(mockPrisma.client.update).not.toHaveBeenCalled();
     });
 
+    describe('scratch cards console switches (scratchCards / scratchOnly, F5)', () => {
+      const mockTenant = (stored: Record<string, unknown>) => {
+        mockPrisma.client.findFirst.mockResolvedValue({
+          id: 'acme', internalName: 'Acme', status: 'ACTIVE', onboardedAt: new Date('2026-01-01'),
+          branding: {}, features: stored,
+        });
+        mockPrisma.client.update.mockImplementation(async ({ data }) => ({
+          id: 'acme', internalName: 'Acme', status: 'ACTIVE', onboardedAt: new Date('2026-01-01'),
+          branding: {}, features: data.features ?? stored,
+        }));
+      };
+
+      it('existing tenant (keys absent): projection shows both OFF, every other projected flag unchanged', async () => {
+        const stored = { walletModule: true, helpVideos: true, partnerApp: { showLeaderboard: true } };
+        mockTenant(stored);
+        const res = await service.updateClient(gifsy, 'acme', { status: 'ACTIVE' });
+        const feats = res.features as Record<string, unknown>;
+        expect(feats.scratchCards).toBe(false);
+        expect(feats.scratchOnly).toBe(false);
+        expect(feats.walletModule).toBe(true);
+        expect(feats.helpVideos).toBe(true);
+        // Nothing about the stored blob is touched by a non-features PATCH.
+        expect(mockPrisma.client.update.mock.calls[0][0].data.features).toBeUndefined();
+      });
+
+      it('scratchCards: PATCH merges ONE key (others survive) + echoes it', async () => {
+        const stored = { walletModule: true, salesImport: true };
+        mockTenant(stored);
+        const on = await service.updateClient(gifsy, 'acme', { features: { scratchCards: true } });
+        expect(mockPrisma.client.update.mock.calls[0][0].data.features).toEqual({ ...stored, scratchCards: true });
+        expect((on.features as Record<string, unknown>).scratchCards).toBe(true);
+        expect((on.features as Record<string, unknown>).scratchOnly).toBe(false);
+      });
+
+      it('scratchOnly ON with scratchCards already ON → stored + echoed', async () => {
+        const stored = { scratchCards: true };
+        mockTenant(stored);
+        const res = await service.updateClient(gifsy, 'acme', { features: { scratchOnly: true } });
+        expect(mockPrisma.client.update.mock.calls[0][0].data.features).toEqual({ scratchCards: true, scratchOnly: true });
+        expect((res.features as Record<string, unknown>).scratchOnly).toBe(true);
+      });
+
+      it('scratchOnly ON + scratchCards ON in the SAME PATCH → allowed', async () => {
+        mockTenant({});
+        await service.updateClient(gifsy, 'acme', { features: { scratchCards: true, scratchOnly: true } });
+        expect(mockPrisma.client.update.mock.calls[0][0].data.features).toEqual({ scratchCards: true, scratchOnly: true });
+      });
+
+      it('scratchOnly ON while scratchCards is OFF → 400 with a clear message, nothing written', async () => {
+        mockTenant({ walletModule: true });
+        await expect(
+          service.updateClient(gifsy, 'acme', { features: { scratchOnly: true } }),
+        ).rejects.toThrow(/Scratch cards module/);
+        await expect(
+          service.updateClient(gifsy, 'acme', { features: { scratchOnly: true, scratchCards: false } }),
+        ).rejects.toBeInstanceOf(BadRequestException);
+        expect(mockPrisma.client.update).not.toHaveBeenCalled();
+      });
+
+      it('scratchCards OFF while scratchOnly is ON → 400 (turn scratch-only off first), nothing written', async () => {
+        mockTenant({ scratchCards: true, scratchOnly: true });
+        await expect(
+          service.updateClient(gifsy, 'acme', { features: { scratchCards: false } }),
+        ).rejects.toBeInstanceOf(BadRequestException);
+        expect(mockPrisma.client.update).not.toHaveBeenCalled();
+        // Turning both off together is fine.
+        await service.updateClient(gifsy, 'acme', { features: { scratchCards: false, scratchOnly: false } });
+        expect(mockPrisma.client.update.mock.calls[0][0].data.features).toEqual({ scratchCards: false, scratchOnly: false });
+      });
+
+      it('an unrelated PATCH is never blocked by the scratch rule', async () => {
+        // Even a (hypothetical) inconsistent stored blob does not block other edits.
+        mockTenant({ scratchOnly: true });
+        await service.updateClient(gifsy, 'acme', { features: { walletModule: true } });
+        expect(mockPrisma.client.update).toHaveBeenCalled();
+      });
+
+      it('non-boolean values (string "false", 1, null) → 400, nothing written', async () => {
+        mockTenant({ scratchCards: true });
+        for (const key of ['scratchCards', 'scratchOnly']) {
+          for (const v of ['false', 'true', 1, null]) {
+            await expect(
+              service.updateClient(gifsy, 'acme', { features: { [key]: v } } as never),
+            ).rejects.toBeInstanceOf(BadRequestException);
+          }
+        }
+        expect(mockPrisma.client.update).not.toHaveBeenCalled();
+      });
+
+      it('create: scratchOnly without scratchCards → 400; a string flag → 400; nothing created', async () => {
+        await expect(
+          service.createClient(gifsy, { slug: 'newco', internalName: 'N', features: { scratchOnly: true } } as never),
+        ).rejects.toBeInstanceOf(BadRequestException);
+        await expect(
+          service.createClient(gifsy, { slug: 'newco', internalName: 'N', features: { scratchCards: 'false' } } as never),
+        ).rejects.toBeInstanceOf(BadRequestException);
+        expect(mockPrisma.client.create).not.toHaveBeenCalled();
+      });
+    });
+
     it('requireLocation (location gate): PATCH merges + echoes it; absent → ON (default since 2026-11-21); explicit false → OFF; non-boolean → 400', async () => {
       const stored = { walletModule: true, outletMasterGeo: true };
       mockPrisma.client.findFirst.mockResolvedValue({

@@ -114,8 +114,9 @@ export interface FeatureFlags {
   helpVideos: boolean;
   // Scratch cards (D25-1, owner-approved 2026-11-30; SCRATCH-CARD-MODULE-DESIGN.md §7.3). `scratchCards` turns the
   // tenant's scratch module on (staff routes 404 and outlet links stop when OFF); `scratchOnly` marks a scratch-only
-  // client (its staff land on /scratch and the other menus are hidden). Set in clients.features (not console module
-  // toggles — excluded from FeatureKey below). Default OFF; Deoleo/Bajaj stay OFF.
+  // client (its staff land on /scratch and the other menus are hidden). Set in clients.features. These ARE
+  // gifsy-console toggles (included in FeatureKey — owner-approved platform-wide 2026-11-30, plan F5); the backend
+  // refuses scratchOnly ON unless scratchCards is ON. Default OFF; Deoleo/Bajaj stay OFF.
   scratchCards: boolean;
   scratchOnly: boolean;
 
@@ -132,7 +133,7 @@ export interface FeatureFlags {
 // The gifsy-console module toggles. Excludes `partnerApp` (nested) and
 // `kycAddressProofWaiver` (a runtime KYC behaviour flag set via clients.features, not a
 // console module) so the console's exhaustive feature Records stay to the module set.
-export type FeatureKey = keyof Omit<FeatureFlags, 'partnerApp' | 'kycAddressProofWaiver' | 'soDeclarationKyc' | 'outletMasterGeo' | 'allowPayoutWithoutPan' | 'gifsyRejectFastTrack' | 'requireLocation' | 'kycGovRegistrationDoc' | 'scratchCards' | 'scratchOnly'>;
+export type FeatureKey = keyof Omit<FeatureFlags, 'partnerApp' | 'kycAddressProofWaiver' | 'soDeclarationKyc' | 'outletMasterGeo' | 'allowPayoutWithoutPan' | 'gifsyRejectFastTrack' | 'requireLocation' | 'kycGovRegistrationDoc'>;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Branding

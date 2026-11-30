@@ -81,6 +81,9 @@ describe('New-client wizard — behaviour flags', () => {
     expect(features).not.toHaveProperty('allowPayoutWithoutPan');
     expect(features).not.toHaveProperty('gifsyRejectFastTrack');
     expect(features.kycApprovalFlow).toBe(true); // module set unchanged
+    // F5: the two scratch console switches are module toggles, posted OFF by default.
+    expect(features.scratchCards).toBe(false);
+    expect(features.scratchOnly).toBe(false);
   });
 
   it('W7: requireLocation starts ON (default for every new client); untouched → NO requireLocation key sent (default applies)', async () => {

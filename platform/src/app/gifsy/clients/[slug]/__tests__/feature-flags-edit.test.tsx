@@ -140,4 +140,54 @@ describe('Feature Flags editor (real PATCH persistence)', () => {
     });
     expect(await screen.findByRole('switch', { name: 'Enable Sales Import (DMS file)' })).toHaveAttribute('aria-checked', 'false');
   });
+
+  // F5 (owner-approved platform-wide 2026-11-30): the module toggles are exactly the pre-existing 17, in the same
+  // order, followed by the two new scratch switches — both OFF for a tenant whose blob lacks the keys.
+  it('FF4: existing tenant renders the same module toggles in the same order + the two scratch switches OFF at the end', async () => {
+    vi.stubGlobal('fetch', mockFetch(() => ({ status: 200, ok: true, json: async () => ({ success: true, data: {} }) })));
+    await renderPage();
+    await screen.findByRole('switch', { name: 'Enable Hubble Voucher Auto-Issue' });
+    const labels = screen
+      .getAllByRole('switch')
+      .map((s) => s.getAttribute('aria-label') ?? '')
+      .filter((l) => /^(Enable|Disable) /.test(l));
+    expect(labels).toEqual([
+      'Enable Invoice Module', 'Disable KYC Approval Flow', // CONFIG has kycApprovalFlow ON
+      'Enable Enrollment Forms', 'Enable Sales Team App', 'Enable Wallet Module', 'Enable Referral Module',
+      'Enable Self-Enrollment', 'Enable Non-KYC Campaigns', 'Enable Multi-Level Approval', 'Enable RBAC Enforcement',
+      'Enable Hubble Voucher Auto-Issue', 'Enable RLP/BSC Sales Toggle', 'Enable Catalogue MRP Slash',
+      'Enable Partner Dashboard V2 (Trade)', 'Enable Capture bank/UPI at redemption', 'Enable Help & videos',
+      'Enable Wallet: "Incl. Activation" (wholesalers)', "Enable This month's offers", 'Enable Sales Import (DMS file)',
+      'Enable Scratch cards module', 'Enable Scratch-only client (hide loyalty modules)',
+    ]);
+    expect(screen.getByRole('switch', { name: 'Enable Scratch cards module' })).toHaveAttribute('aria-checked', 'false');
+    expect(screen.getByRole('switch', { name: 'Enable Scratch-only client (hide loyalty modules)' })).toHaveAttribute('aria-checked', 'false');
+  });
+
+  it('FF5: toggling Scratch cards module ON PATCHes exactly { features: { scratchCards: true } }', async () => {
+    const patchSpy = vi.fn();
+    vi.stubGlobal('fetch', mockFetch((url, init) => {
+      patchSpy(url, JSON.parse(init.body as string));
+      return { status: 200, ok: true, json: async () => ({ success: true, data: { id: '1', internalName: CONFIG.internalName, status: 'ACTIVE', features: { scratchCards: true, scratchOnly: false } } }) };
+    }));
+    await renderPage();
+    fireEvent.click(await screen.findByRole('switch', { name: 'Enable Scratch cards module' }));
+    await waitFor(() => expect(patchSpy).toHaveBeenCalled());
+    expect(patchSpy.mock.calls[0][1]).toEqual({ features: { scratchCards: true } });
+    await waitFor(() => {
+      expect(screen.getByRole('switch', { name: 'Disable Scratch cards module' })).toHaveAttribute('aria-checked', 'true');
+    });
+    expect(screen.getByRole('switch', { name: 'Enable Scratch-only client (hide loyalty modules)' })).toHaveAttribute('aria-checked', 'false');
+  });
+
+  it('FF6: Scratch-only refused by the server (module OFF) → reason shown, switch stays OFF', async () => {
+    const MSG = 'Scratch-only client needs the Scratch cards module ON.';
+    vi.stubGlobal('fetch', mockFetch(() => ({ status: 400, ok: false, json: async () => ({ success: false, error: MSG }) })));
+    await renderPage();
+    fireEvent.click(await screen.findByRole('switch', { name: 'Enable Scratch-only client (hide loyalty modules)' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('feature-flags-error')).toHaveTextContent(MSG);
+    });
+    expect(screen.getByRole('switch', { name: 'Enable Scratch-only client (hide loyalty modules)' })).toHaveAttribute('aria-checked', 'false');
+  });
 });
