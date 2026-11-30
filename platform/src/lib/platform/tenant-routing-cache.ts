@@ -59,6 +59,8 @@ export interface RoutingTenant {
   status: 'ACTIVE' | 'ONBOARDING';
   domains: string[];
   branding: PublicBranding;
+  /** Present (true) only for a scratch-only tenant — drives the sign-in wording. */
+  scratchOnly?: true;
 }
 
 /** The cached snapshot: derived lookup maps + the fetch timestamp. */
@@ -67,6 +69,8 @@ export interface RoutingSnapshot {
   domainToSlug: Map<string, string>;
   /** lowercased slug → cleaned public branding (empty strings dropped) */
   slugToBranding: Map<string, PublicBranding>;
+  /** lowercased slugs of scratch-only tenants (entry carried `scratchOnly: true`) */
+  scratchOnlySlugs: Set<string>;
   /** Date.now() at which this snapshot was built */
   fetchedAt: number;
 }
@@ -145,6 +149,15 @@ export function getRoutingSnapshot(): RoutingSnapshot | null {
   return snapshot;
 }
 
+/**
+ * SYNC: whether `slug` is a scratch-only tenant per the current snapshot. False on cold start,
+ * when the DB source is disabled, or for any slug not flagged — i.e. the legacy loyalty wording is
+ * the fallback. Never triggers I/O (callers keep the snapshot fresh via getTenantConfig).
+ */
+export function isScratchOnlySlug(slug: string): boolean {
+  return getRoutingSnapshot()?.scratchOnlySlugs.has(slug.toLowerCase()) ?? false;
+}
+
 /** Drop empty/blank fields so overlay treats "" (the staging reality) as "no value". */
 function cleanBranding(raw: unknown): PublicBranding {
   const out: PublicBranding = {};
@@ -161,6 +174,7 @@ function cleanBranding(raw: unknown): PublicBranding {
 function buildSnapshot(tenants: unknown[]): RoutingSnapshot {
   const domainToSlug = new Map<string, string>();
   const slugToBranding = new Map<string, PublicBranding>();
+  const scratchOnlySlugs = new Set<string>();
 
   for (const t of tenants) {
     if (!t || typeof t !== 'object') continue;
@@ -179,9 +193,11 @@ function buildSnapshot(tenants: unknown[]): RoutingSnapshot {
     }
 
     slugToBranding.set(slug, cleanBranding(tenant.branding));
+    // Strict boolean — a string/number/missing value is NOT scratch-only.
+    if (tenant.scratchOnly === true) scratchOnlySlugs.add(slug);
   }
 
-  return { domainToSlug, slugToBranding, fetchedAt: Date.now() };
+  return { domainToSlug, slugToBranding, scratchOnlySlugs, fetchedAt: Date.now() };
 }
 
 /**
