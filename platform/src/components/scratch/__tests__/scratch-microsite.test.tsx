@@ -70,6 +70,13 @@ function renderSite(initial: MicrositeInitial) {
 
 const calls = () => fetchMock.mock.calls.map((c) => [c[0], (c[1] as RequestInit | undefined)?.method ?? 'GET']);
 
+const termsBox = () => screen.getByRole('checkbox', { name: /i agree to the terms and conditions/i });
+const consentBox = () => screen.getByRole('checkbox', { name: /reward .*will be paid to this upi id/i });
+function tickBoth() {
+  fireEvent.click(termsBox());
+  fireEvent.click(consentBox());
+}
+
 describe('ScratchMicrosite — link states (each distinct and honest)', () => {
   it('INVALID', () => {
     renderSite({ state: 'INVALID' });
@@ -125,14 +132,14 @@ describe('ScratchMicrosite — details → opened → UPI', () => {
     expect((container.firstChild as HTMLElement).style.background).toMatch(/linear-gradient/);
   });
 
-  it('manual UPI: invalid / mismatched confirm are refused locally; a single checkbox gates submit', async () => {
+  it('manual UPI: invalid / mismatched confirm are refused locally; both checkboxes gate submit', async () => {
     renderSite(view({ progress: 'OPENED' }));
     const submit = screen.getByRole('button', { name: /continue to scratch cards/i });
     expect(submit).toBeDisabled();
     fireEvent.change(screen.getByLabelText(/^upi id$/i), { target: { value: 'not a upi' } });
     fireEvent.change(screen.getByLabelText(/confirm upi id/i), { target: { value: 'not a upi' } });
-    expect(screen.getAllByRole('checkbox')).toHaveLength(1);
-    fireEvent.click(screen.getByRole('checkbox'));
+    expect(screen.getAllByRole('checkbox')).toHaveLength(2);
+    tickBoth();
     fireEvent.click(submit);
     expect(await screen.findByRole('alert')).toHaveTextContent(/valid upi id/i);
     fireEvent.change(screen.getByLabelText(/^upi id$/i), { target: { value: 'shop@ybl' } });
@@ -142,11 +149,64 @@ describe('ScratchMicrosite — details → opened → UPI', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('T&C and UPI-consent are two separate checkboxes with their own ids; BOTH are required', () => {
+    renderSite(view({ progress: 'OPENED' }));
+    const submit = screen.getByRole('button', { name: /continue to scratch cards/i });
+    const terms = termsBox();
+    const consent = consentBox();
+    expect(terms).not.toBe(consent);
+    expect(terms.id).toBeTruthy();
+    expect(consent.id).toBeTruthy();
+    expect(terms.id).not.toBe(consent.id);
+    // the T&C link still points at the campaign's terms URL
+    expect(screen.getByRole('link', { name: /terms and conditions/i })).toHaveAttribute('href', 'https://example.com/terms');
+
+    // only T&C ticked → disabled
+    fireEvent.click(terms);
+    expect(terms).toBeChecked();
+    expect(consent).not.toBeChecked();
+    expect(submit).toBeDisabled();
+    // both ticked → enabled
+    fireEvent.click(consent);
+    expect(consent).toBeChecked();
+    expect(submit).toBeEnabled();
+    // untick T&C only → disabled again; consent stays ticked
+    fireEvent.click(terms);
+    expect(terms).not.toBeChecked();
+    expect(consent).toBeChecked();
+    expect(submit).toBeDisabled();
+    // only consent ticked → still disabled
+    fireEvent.click(consent);
+    fireEvent.click(consent);
+    expect(submit).toBeDisabled();
+  });
+
+  it('clicking each label toggles only its own checkbox', () => {
+    renderSite(view({ progress: 'OPENED' }));
+    const terms = termsBox();
+    const consent = consentBox();
+    const termsLabel = document.querySelector(`label[for="${terms.id}"]`) as HTMLLabelElement;
+    const consentLabel = document.querySelector(`label[for="${consent.id}"]`) as HTMLLabelElement;
+    expect(termsLabel).not.toBeNull();
+    expect(consentLabel).not.toBeNull();
+    expect(document.querySelectorAll(`#${terms.id}`)).toHaveLength(1);
+    expect(document.querySelectorAll(`#${consent.id}`)).toHaveLength(1);
+    fireEvent.click(consentLabel);
+    expect(consent).toBeChecked();
+    expect(terms).not.toBeChecked();
+    fireEvent.click(termsLabel);
+    expect(terms).toBeChecked();
+    expect(consent).toBeChecked();
+    fireEvent.click(consentLabel);
+    expect(consent).not.toBeChecked();
+    expect(terms).toBeChecked();
+  });
+
   it('valid UPI posts {upiId, MANUAL, acceptTerms, acceptConsent} and moves to the grid', async () => {
     renderSite(view({ progress: 'OPENED' }));
     fireEvent.change(screen.getByLabelText(/^upi id$/i), { target: { value: 'shop@ybl' } });
     fireEvent.change(screen.getByLabelText(/confirm upi id/i), { target: { value: 'shop@ybl' } });
-    fireEvent.click(screen.getByRole('checkbox'));
+    tickBoth();
     replies.push(ok({ upi: { present: true, maskedUpi: 'sh**@ybl', locked: true }, progress: 'UPI_CAPTURED' }));
     fireEvent.click(screen.getByRole('button', { name: /continue to scratch cards/i }));
     expect(await screen.findAllByRole('button', { name: /tap to scratch/i })).toHaveLength(6);
@@ -158,7 +218,7 @@ describe('ScratchMicrosite — details → opened → UPI', () => {
     renderSite(view({ progress: 'OPENED' }));
     fireEvent.change(screen.getByLabelText(/^upi id$/i), { target: { value: 'shop@ybl' } });
     fireEvent.change(screen.getByLabelText(/confirm upi id/i), { target: { value: 'shop@ybl' } });
-    fireEvent.click(screen.getByRole('checkbox'));
+    tickBoth();
     replies.push(fail(409, 'This UPI ID is already registered to another outlet in this campaign.'));
     fireEvent.click(screen.getByRole('button', { name: /continue to scratch cards/i }));
     expect(await screen.findByRole('alert')).toHaveTextContent(/another outlet/);
@@ -169,7 +229,7 @@ describe('ScratchMicrosite — details → opened → UPI', () => {
     renderSite(view({ progress: 'OPENED', upi: { present: false, maskedUpi: 'sh**@ybl', locked: true } }));
     expect(screen.getByText('sh**@ybl')).toBeInTheDocument();
     expect(screen.queryByLabelText(/^upi id$/i)).toBeNull();
-    fireEvent.click(screen.getByRole('checkbox'));
+    tickBoth();
     replies.push(ok({ upi: { present: true, maskedUpi: 'sh**@ybl', locked: true }, progress: 'UPI_CAPTURED' }));
     fireEvent.click(screen.getByRole('button', { name: /continue to scratch cards/i }));
     await screen.findAllByRole('button', { name: /tap to scratch/i });

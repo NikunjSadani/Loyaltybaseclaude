@@ -4,7 +4,9 @@
  * UPI capture on the outlet page (design §7.2, M5). QR scan (jsqr dynamic import — same pattern as
  * components/bank-or-upi-section.tsx, parsed with lib/upi-utils `parseUpiFromQr`) OR typed entry with a confirm field.
  * A UPI already saved for the outlet in this campaign is shown masked and only confirmed (locked — M5).
- * One checkbox covers the T&C and the UPI consent; the API receives both acceptances (see the W6 report).
+ * Two SEPARATE checkboxes (owner decision, plan §2 "Outlet page"): (1) T&C, (2) consent that the reward is paid to
+ * this UPI ID. Each has its own id/label (the old app shared one id between two boxes). Submit needs BOTH; the API
+ * receives `acceptTerms` from box 1 and `acceptConsent` from box 2.
  * Every failure is shown in a role="alert" box — camera refusals included (never silent).
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -14,6 +16,8 @@ import type { PublicUpi } from './scratch-public-api';
 export interface UpiSubmit {
   upiId?: string;
   method: 'QR' | 'MANUAL';
+  acceptTerms: boolean;
+  acceptConsent: boolean;
 }
 
 export function UpiStep({
@@ -32,7 +36,9 @@ export function UpiStep({
   const [upiId, setUpiId] = useState('');
   const [confirm, setConfirm] = useState('');
   const [method, setMethod] = useState<'QR' | 'MANUAL'>('MANUAL');
-  const [accepted, setAccepted] = useState(false);
+  const [acceptTerms, setAcceptTerms] = useState(false);
+  const [acceptConsent, setAcceptConsent] = useState(false);
+  const accepted = acceptTerms && acceptConsent;
   const [localError, setLocalError] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -110,12 +116,16 @@ export function UpiStep({
 
   const submit = () => {
     setLocalError(null);
-    if (!accepted) {
+    if (!acceptTerms) {
       setLocalError('Please accept the terms and conditions to continue.');
       return;
     }
+    if (!acceptConsent) {
+      setLocalError('Please confirm that your reward will be paid to this UPI ID to continue.');
+      return;
+    }
     if (upi.locked) {
-      onSubmit({ method: 'MANUAL' });
+      onSubmit({ method: 'MANUAL', acceptTerms, acceptConsent });
       return;
     }
     const v = upiId.trim();
@@ -127,7 +137,7 @@ export function UpiStep({
       setLocalError('The two UPI IDs do not match. Please type the same UPI ID in both boxes.');
       return;
     }
-    onSubmit({ upiId: v, method });
+    onSubmit({ upiId: v, method, acceptTerms, acceptConsent });
   };
 
   const error = localError ?? serverError;
@@ -218,26 +228,40 @@ export function UpiStep({
         </div>
       )}
 
-      <div className="flex items-start gap-2">
-        <input
-          id="sc-accept"
-          type="checkbox"
-          checked={accepted}
-          onChange={(e) => setAccepted(e.target.checked)}
-          className="mt-1 h-5 w-5 shrink-0 accent-purple-700"
-        />
-        <label htmlFor="sc-accept" className="text-sm text-gray-800">
-          I agree to the{' '}
-          {termsUrl ? (
-            <a href={termsUrl} target="_blank" rel="noopener noreferrer" className="font-semibold text-purple-700 underline">
-              Terms and Conditions
-            </a>
-          ) : (
-            'Terms and Conditions'
-          )}{' '}
-          and consent to share my UPI ID for verification and reward payout under this campaign. It will be used only to
-          process my rewards.
-        </label>
+      <div className="space-y-3">
+        <div className="flex items-start gap-2">
+          <input
+            id="sc-accept-terms"
+            type="checkbox"
+            checked={acceptTerms}
+            onChange={(e) => setAcceptTerms(e.target.checked)}
+            className="mt-1 h-5 w-5 shrink-0 accent-purple-700"
+          />
+          <label htmlFor="sc-accept-terms" className="text-sm text-gray-800">
+            I agree to the{' '}
+            {termsUrl ? (
+              <a href={termsUrl} target="_blank" rel="noopener noreferrer" className="font-semibold text-purple-700 underline">
+                Terms and Conditions
+              </a>
+            ) : (
+              'Terms and Conditions'
+            )}
+            .
+          </label>
+        </div>
+        <div className="flex items-start gap-2">
+          <input
+            id="sc-accept-consent"
+            type="checkbox"
+            checked={acceptConsent}
+            onChange={(e) => setAcceptConsent(e.target.checked)}
+            className="mt-1 h-5 w-5 shrink-0 accent-purple-700"
+          />
+          <label htmlFor="sc-accept-consent" className="text-sm text-gray-800">
+            I consent to share my UPI ID for verification and agree that my reward under this campaign will be paid to
+            this UPI ID. It will be used only to process my rewards.
+          </label>
+        </div>
       </div>
 
       {error && (

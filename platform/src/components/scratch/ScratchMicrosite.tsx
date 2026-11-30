@@ -119,7 +119,7 @@ export function ScratchMicrosite({ token, initial }: { token: string; initial: M
   const onUpi = async (s: UpiSubmit) => {
     setBusy(true);
     setError(null);
-    const r = await scratchPublicApi.upi(token, { ...s, acceptTerms: true, acceptConsent: true });
+    const r = await scratchPublicApi.upi(token, s);
     setBusy(false);
     if (!r.ok) {
       if (!handleLinkRefusal(r)) setError(r.message);
