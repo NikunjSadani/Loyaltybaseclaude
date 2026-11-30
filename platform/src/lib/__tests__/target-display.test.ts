@@ -197,7 +197,8 @@ describe('round-11/12 — relative float-noise tolerance (eps = 1e-12 x max(1,|t
     [9.9995, 10, 'L', false, 99],
     [9.9996, 10, 'L', false, 99],
     [99.995, 100, 'INR', false, 99],
-    [12_458_000_000 - 0.0002, 12_458_000_000, 'INR', true, 100],
+    // round-12 F2: 0.0002 BELOW a ₹1,245.8 cr target exceeds the 1e-4 absolute cap → short (errs toward short)
+    [12_458_000_000 - 0.0002, 12_458_000_000, 'INR', false, 99],
     [12_458_000_000 + 0.0002, 12_458_000_000, 'INR', true, 100],
     [1e8 - 40, 1e8, 'INR', false, 99],
     [1e7 - 1, 1e7, 'INR', false, 99],
@@ -205,6 +206,9 @@ describe('round-11/12 — relative float-noise tolerance (eps = 1e-12 x max(1,|t
     [2.07 + 3.12, 5.19, 'L', true, 100],
     [2000, 1000, 'INR', true, 200],
     [1.15, 1, undefined, true, 115],
+    // round-12 F2: the tolerance is capped at 1e-4 absolute — a huge target never absorbs a real paisa
+    [12_450_000_000 - 0.01, 12_450_000_000, 'INR', false, 99],
+    [1e15 - 500, 1e15, undefined, false, 99],
     // round-12: ₹1,245.8 cr − ₹1 and ₹100 cr − 1 paisa are REAL shortfalls (tolerance ≈ ₹0.012 / ₹0.001)
     [12_458_000_000 - 1, 12_458_000_000, 'INR', false, 99],
     [1e9 - 0.01, 1e9, 'INR', false, 99],
@@ -224,8 +228,26 @@ describe('round-11/12 — relative float-noise tolerance (eps = 1e-12 x max(1,|t
     expect(isTargetMet(sum, t)).toBe(true);
     expect(displayPct(sum, t)).toBe(100);
   });
-  it('short while the shown pair rounds to equal figures → still a non-zero "to go" (one display step)', () => {
-    expect(formatTargetPair(9.9995, 10, 'L', { withUnit: false })).toEqual({ achieved: '10', target: '10' });
+  it('round-12 F1: a short pair is DISPLAYED short — achievement floored, target ceiled, never Math.round first', () => {
+    const pair = (a: number, t: number, u?: string) => formatTargetPair(a, t, u, { withUnit: false });
+    expect(pair(99.995, 100, 'INR')).toEqual({ achieved: '₹99', target: '₹100' });
+    expect(pair(100, 100.004, 'INR')).toEqual({ achieved: '₹100', target: '₹101' });
+    expect(pair(9.9995, 10, 'L')).toEqual({ achieved: '9.9', target: '10' });
+    expect(pair(10, 10.0004, 'L')).toEqual({ achieved: '10', target: '10.1' });
+    expect(pair(9.9996, 10, 'lines')).toEqual({ achieved: '9', target: '10' });
+    expect(fmtAchieved(12.6, 'L')).toBe('12.6'); // 12.6 x 10 = 125.99999999999999 never drops a step
+    expect(fmtTarget(150.3, 'L')).toBe('150.3'); // 150.3 x 10 = 1503.0000000000002 never lifts a step
+    // exactly-equal sums with float noise → equal figures AND met
+    expect(isTargetMet(0.1 + 0.2, 0.3)).toBe(true);
+    expect(pair(0.1 + 0.2, 0.3, 'L')).toEqual({ achieved: '0.3', target: '0.3' });
+    let sum = 0;
+    for (let i = 0; i < 20000; i++) sum += 622_900.01;
+    const t = 622_900.01 * 20000;
+    expect(isTargetMet(sum, t)).toBe(true);
+    expect(pair(sum, t, 'INR').achieved).toBe(pair(sum, t, 'INR').target);
+  });
+
+  it('short → still a non-zero "to go" (one display step)', () => {
     expect(targetStatus(10, 9.9995, 'L')).toMatchObject({ kind: 'short', label: '0.1 L to go' });
     expect(targetStatus(100, 99.995, 'INR')).toMatchObject({ kind: 'short', label: '₹1 to go' });
     expect(targetStatus(1e7, 1e7 - 1, 'INR')).toMatchObject({ kind: 'short', label: '₹1 to go' });
@@ -236,6 +258,12 @@ describe('round-11/12 — relative float-noise tolerance (eps = 1e-12 x max(1,|t
     expect(fmtTarget(0.0004, 'cases')).not.toBe('—');
     expect(displayPct(0.0002, 0.0004)).toBe(50);
     expect(isTargetMet(0.0004, 0.0004)).toBe(true);
+  });
+  it('round-12 F3: nothing (or net returns) never meets a positive target, however tiny', () => {
+    expect(isTargetMet(0, 1e-12)).toBe(false);
+    expect(isTargetMet(-1, 10)).toBe(false);
+    expect(displayPct(0, 1e-12)).toBe(0);
+    expect(targetStatus(1e-12, 0, 'L').kind).toBe('short');
   });
   it('display rounding is unchanged: crore figures exact, volumes 1 dp', () => {
     expect(fmtTarget(12_458_000_000.0001, 'INR')).toBe('₹12,45,80,00,000');

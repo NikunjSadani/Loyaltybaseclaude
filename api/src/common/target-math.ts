@@ -21,25 +21,17 @@ const COUNT_UNITS = new Set([
   'number', 'numbers', 'pc', 'pcs', 'piece', 'pieces', 'unit', 'units', 'bill', 'bills', 'store', 'stores',
 ]);
 
-const isInr = (unit?: string | null) => INR_UNITS.has((unit ?? '').trim().toLowerCase());
-
-/** Quanta per unit: ₹ → 100 (paise), everything else → 1000 (thousandths). */
-export function unitQuantum(unit?: string | null): number {
-  return isInr(unit) ? 100 : 1000;
-}
-
-/** A value as an INTEGER count of quanta (folds −0 → 0). */
-export function toQuanta(n: number, unit?: string | null): number {
-  return Math.round(n * unitQuantum(unit)) || 0;
-}
-
-/** Relative float-noise tolerance: 1e-12 of the magnitude (at least 1e-12). */
+/** Float-noise tolerance: eps(x) = min(1e-12 × max(1, |x|), 1e-4) — relative, capped so a huge figure never
+ *  absorbs a real paisa. The ONE tolerance for met, the % and display rounding. */
 const REL_EPS = 1e-12;
-const epsOf = (t: number) => REL_EPS * Math.max(1, Math.abs(t));
+const ABS_EPS_CAP = 1e-4;
+const epsOf = (x: number) => Math.min(REL_EPS * Math.max(1, Math.abs(x)), ABS_EPS_CAP);
 
-/** Met = achieved ≥ target − eps(target), for a real (> 0) target — float noise only, never a real shortfall. */
+/** Met = achieved ≥ target − eps(target), for a real (> 0) target and a positive achievement — float noise only,
+ *  never a real shortfall. */
 export function isTargetMet(achieved: number, target: number): boolean {
   if (!Number.isFinite(achieved) || !Number.isFinite(target) || !(target > 0)) return false;
+  if (!(achieved > 0)) return false; // nothing / net returns never meets a positive target (round-12 F3)
   return achieved >= target - epsOf(target);
 }
 
@@ -63,21 +55,19 @@ export function unitDecimals(unit?: string | null): number {
   return !u || INR_UNITS.has(u) || COUNT_UNITS.has(u) ? 0 : 1;
 }
 
-/** Quanta per display step at the unit's precision (₹ → 100 paise per rupee; 1-dp volume → 100; count → 1000). */
-const perStep = (unit?: string | null) => unitQuantum(unit) / 10 ** unitDecimals(unit);
-
-/** An ACHIEVEMENT for display: rounded toward zero at the unit's precision (₹65,999.10 → 65,999; 12.57 L → 12.5). */
+/** An ACHIEVEMENT for display: rounded toward zero at the unit's precision, never Math.round first (₹65,999.10 →
+ *  65,999; ₹99.995 → 99; 12.57 L → 12.5; 9.9995 L → 9.9); float noise never drops a step (12.6 L stays 12.6). */
 export function roundAchievedForDisplay(n: number, unit?: string | null): number {
   const st = 10 ** unitDecimals(unit);
-  const q = toQuanta(Math.abs(n), unit);
-  const v = Math.floor(q / perStep(unit)) / st;
+  const x = Math.abs(n) * st;
+  const v = Math.floor(x + epsOf(x)) / st;
   return (n < 0 ? -v : v) || 0;
 }
 
-/** A TARGET for display: rounded UP at the unit's precision (₹66,782.04 → 66,783; 150.25 L → 150.3). A positive
- *  target never rounds up to 0 (0.0004 → one step). */
+/** A TARGET for display: rounded UP at the unit's precision (₹66,782.04 → 66,783; ₹100.004 → 101; 150.25 L →
+ *  150.3; 0.0004 → one step); float noise never lifts a step. */
 export function roundTargetForDisplay(n: number, unit?: string | null): number {
   const st = 10 ** unitDecimals(unit);
-  const q = toQuanta(n, unit);
-  return Math.ceil((n > 0 ? Math.max(1, q) : q) / perStep(unit)) / st || 0;
+  const x = n * st;
+  return Math.ceil(x - epsOf(x)) / st || 0;
 }

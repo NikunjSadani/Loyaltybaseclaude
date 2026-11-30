@@ -21,8 +21,9 @@
  * MET / SHORT and the % use a RELATIVE float-noise tolerance (round-11/12): eps(t) = 1e-12 × max(1, |t|);
  * met ⇔ achieved ≥ target − eps. Binary / summation noise (a ₹1,245.8 crore total off by 0.0002 = 1.6e-14
  * relative) is met, while any real shortfall — uploads store unrounded Excel values, so 9.9995 of 10 L or ₹99.995
- * of ₹100 are real — stays SHORT (99%). The unit never affects met / %; it is used only for DISPLAY rounding (₹
- * paise / thousandths quanta below). The SAME rule lives in the API's common/target-math.ts — keep them identical.
+ * of ₹100 are real — stays SHORT (99%), and is DISPLAYED short (achievement floored, target ceiled: ₹99 / ₹100).
+ * The tolerance is capped at 1e-4 absolute. The unit only picks the display decimals. The SAME rule lives in the
+ * API's common/target-math.ts — keep them identical.
  * Achievements round toward zero (−₹1,500.40 → −₹1,500).
  */
 import { isInrUnit } from './format-inr';
@@ -49,23 +50,28 @@ export function unitDecimals(unit?: string | null): number {
 }
 
 const step = (dp: number) => 10 ** dp;
-/** Quanta per unit: ₹ → 100 (paise), everything else → 1000 (thousandths). Mirrors api common/target-math. */
-export function unitQuantum(unit?: string | null): number {
-  return isInrUnit(unit) ? 100 : 1000;
-}
-/** A value as an INTEGER count of quanta — the ONE noise fold: binary / summation noise below half a quantum
- *  disappears (12.57 × 1000 → 12570; ₹1,245.8 cr ± 0.0002 → the same paise). Folds −0 → 0. */
-const toQ = (n: number, unit?: string | null) => Math.round(n * unitQuantum(unit)) || 0;
-/** Integer quanta → a figure rounded UP / DOWN at `dp` display decimals (integer division — no float drift). */
-const qCeil = (q: number, dp: number, unit?: string | null) => (Math.ceil(q / (unitQuantum(unit) / step(dp))) / step(dp)) || 0;
-const qFloor = (q: number, dp: number, unit?: string | null) => (Math.floor(q / (unitQuantum(unit) / step(dp))) / step(dp)) || 0;
-/** Rounded UP at `dp`: a positive value never rounds up to 0 (a 0.0004 target shows one step, not "0"). */
-const ceilAt = (n: number, dp: number, unit?: string | null) =>
-  qCeil(n > 0 ? Math.max(1, toQ(n, unit)) : toQ(n, unit), dp, unit);
-const floorAt = (n: number, dp: number, unit?: string | null) => qFloor(toQ(n, unit), dp, unit);
+/**
+ * Float-noise tolerance (round-11/12): eps(x) = min(1e-12 × max(1, |x|), 1e-4) — RELATIVE so binary noise of any
+ * size is absorbed, CAPPED so a huge figure can never absorb a real paisa (errs toward "short" at absurd scales).
+ * The ONE tolerance for met, the % AND display rounding.
+ */
+const REL_EPS = 1e-12;
+const ABS_EPS_CAP = 1e-4;
+const epsOf = (x: number) => Math.min(REL_EPS * Math.max(1, Math.abs(x)), ABS_EPS_CAP);
+/** Rounded UP at `dp` (targets): ₹100.004 → ₹101, 10.0004 L → 10.1, 0.0004 → one step; noise never lifts a step
+ *  (150.3 × 10 = 1503.0000000000002 stays 150.3). Never Math.round first (round-12 F1). */
+const ceilAt = (n: number, dp: number) => {
+  const x = n * step(dp);
+  return (Math.ceil(x - epsOf(x)) / step(dp)) || 0;
+};
+/** Rounded DOWN at `dp` (achievements): ₹99.995 → ₹99, 9.9995 L → 9.9; noise never drops a step
+ *  (12.6 × 10 = 125.99999999999999 stays 12.6). */
+const floorAt = (n: number, dp: number) => {
+  const x = n * step(dp);
+  return (Math.floor(x + epsOf(x)) / step(dp)) || 0;
+};
 /** An ACHIEVEMENT rounded "down" = toward zero: −₹0.40 → ₹0, −₹1,500.40 → −₹1,500 (never away from zero). */
-const towardZeroAt = (n: number, dp: number, unit?: string | null) =>
-  (n < 0 ? -floorAt(-n, dp, unit) : floorAt(n, dp, unit)) || 0;
+const towardZeroAt = (n: number, dp: number) => (n < 0 ? -floorAt(-n, dp) : floorAt(n, dp)) || 0;
 
 const group = (n: number, dp = 0) => (n || 0).toLocaleString('en-IN', { maximumFractionDigits: dp });
 
@@ -81,14 +87,12 @@ export const EMPTY = '—';
 
 const isNum = (n: number | null | undefined): n is number => n !== null && n !== undefined && Number.isFinite(n);
 
-/** Relative float-noise tolerance (round-11): 1e-12 of the target's magnitude (at least 1e-12). */
-const REL_EPS = 1e-12;
-const epsOf = (t: number) => REL_EPS * Math.max(1, Math.abs(t));
-
 /** True when BOTH values are present and the achievement meets a real (> 0) target within float noise only:
  *  a summed exactly-met total is met; 9.9995 of 10 / ₹99.995 of ₹100 is not. */
 function isMet(achieved: number | null | undefined, target: number | null | undefined): boolean {
   if (!isNum(achieved) || !isNum(target) || !(target > 0)) return false;
+  // Nothing (or net returns) never meets a positive target, however tiny (round-12 F3).
+  if (!(achieved > 0)) return false;
   return achieved >= target - epsOf(target);
 }
 
@@ -111,7 +115,7 @@ export function fmtTarget(target: number | null | undefined, unit?: string | nul
   if (!isNum(target)) return EMPTY;
   if (isMet(achieved, target)) return fmtExact(target, unit);
   const dp = unitDecimals(unit);
-  return withUnit(ceilAt(target, dp, unit), isInrUnit(unit), dp);
+  return withUnit(ceilAt(target, dp), isInrUnit(unit), dp);
 }
 
 /**
@@ -122,7 +126,7 @@ export function fmtAchieved(achieved: number | null | undefined, unit?: string |
   if (!isNum(achieved)) return EMPTY;
   if (isMet(achieved, target)) return fmtExact(achieved, unit);
   const dp = unitDecimals(unit);
-  return withUnit(towardZeroAt(achieved, dp, unit), isInrUnit(unit), dp);
+  return withUnit(towardZeroAt(achieved, dp), isInrUnit(unit), dp);
 }
 
 /** Achievement with its unit suffix for non-INR units (`1,234 cases`, `₹65,999`). */
@@ -179,7 +183,7 @@ export function formatPairLine(
 /** True when a POSITIVE amount would display as a non-zero figure at the unit's precision (rounded down):
  *  the one threshold for every "+X from outlets without a target" line — never a "+₹0" / "+0 cases". */
 export function hasDisplayedAmount(n: number | null | undefined, unit?: string | null): boolean {
-  return isNum(n) && n > 0 && floorAt(n, unitDecimals(unit), unit) > 0;
+  return isNum(n) && n > 0 && floorAt(n, unitDecimals(unit)) > 0;
 }
 
 /** Neutral "so far" for a KPI with NO target — rounded down: `₹2,755 so far`, `12.3 cases so far`. No data → `—`. */
@@ -256,10 +260,10 @@ export function targetStatus(
   const dp = unitDecimals(unit);
   if (!isMet(a, t)) {
     // Never "0 to go" while short: at least one display step, even when the shown pair rounds to equal figures.
-    const toGo = Math.max(1 / step(dp), ceilAt(t - a, dp, unit));
+    const toGo = Math.max(1 / step(dp), ceilAt(t - a, dp));
     return { kind: 'short', toGo, label: `${amountPhrase(toGo, unit)} to go` };
   }
-  const over = Math.max(0, floorAt(a - t, dp, unit));
+  const over = Math.max(0, floorAt(a - t, dp));
   return {
     kind: 'achieved',
     over,
