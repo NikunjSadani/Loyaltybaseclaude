@@ -86,6 +86,47 @@ describe('normalizeFeatures', () => {
     expect(normalizeFeatures({ requireLocation: false }).requireLocation).toBe(false);
   });
 
+  it('carries the scratchCards / scratchOnly flags (D25-1), DEFAULT OFF — on only for an explicit boolean true', () => {
+    expect(DEFAULT_FEATURES.scratchCards).toBe(false);
+    expect(DEFAULT_FEATURES.scratchOnly).toBe(false);
+    for (const blob of [undefined, null, {}]) {
+      expect(normalizeFeatures(blob).scratchCards).toBe(false);
+      expect(normalizeFeatures(blob).scratchOnly).toBe(false);
+    }
+    expect(normalizeFeatures({ scratchCards: true, scratchOnly: true })).toMatchObject({ scratchCards: true, scratchOnly: true });
+    expect(normalizeFeatures({ scratchCards: true }).scratchOnly).toBe(false);
+    // Junk never turns the module on.
+    expect(normalizeFeatures({ scratchCards: 'true', scratchOnly: 1 })).toMatchObject({ scratchCards: false, scratchOnly: false });
+  });
+
+  it('a tenant without scratch keys (Deoleo/Bajaj shape) normalises exactly as before, plus the two keys OFF', () => {
+    // Representative existing-tenant blob: mixed module + behaviour flags, partial partnerApp, no scratch keys.
+    const existing = {
+      visibilityInvoiceModule: true, kycApprovalFlow: true, salesTeamApp: true, walletModule: true,
+      captureBankAtRedemption: true, salesImport: true, wholesalerPayoutInclActivation: true,
+      gifsyRejectFastTrack: true, kycGovRegistrationDoc: true, partnerApp: { showLeaderboard: true },
+    };
+    const out = normalizeFeatures(existing);
+    // The key set is the pre-scratch set + exactly scratchCards / scratchOnly.
+    const PRE_SCRATCH_KEYS = [
+      'visibilityInvoiceModule', 'kycApprovalFlow', 'kycAddressProofWaiver', 'soDeclarationKyc', 'outletMasterGeo',
+      'allowPayoutWithoutPan', 'gifsyRejectFastTrack', 'kycGovRegistrationDoc', 'requireLocation',
+      'campaignEnrollmentForm', 'salesTeamApp', 'walletModule', 'referralModule', 'selfEnrollmentAllowed',
+      'nonKycOutletCampaigns', 'multiLevelApproval', 'rbacEnforcement', 'hubbleVoucherEnabled', 'rlpBscView',
+      'catalogueMrpSlash', 'partnerDashboardV2', 'captureBankAtRedemption', 'offerTiles', 'salesImport',
+      'wholesalerPayoutInclActivation', 'helpVideos', 'partnerApp',
+    ];
+    expect(Object.keys(out).sort()).toEqual([...PRE_SCRATCH_KEYS, 'scratchCards', 'scratchOnly'].sort());
+    expect(out).toMatchObject({ scratchCards: false, scratchOnly: false });
+    // Adding the scratch keys to the blob changes nothing else.
+    const { scratchCards: _a, scratchOnly: _b, ...rest } = normalizeFeatures({ ...existing, scratchCards: true, scratchOnly: true });
+    const { scratchCards: _c, scratchOnly: _d, ...restBefore } = out;
+    expect(rest).toEqual(restBefore);
+    // And every existing key still reads the stored value (spot-check across module, behaviour and nested flags).
+    expect(out).toMatchObject({ visibilityInvoiceModule: true, captureBankAtRedemption: true, kycGovRegistrationDoc: true });
+    expect(out.partnerApp.showLeaderboard).toBe(true);
+  });
+
   it('isLocationRequired (the ONE FE read): absent → ON, true → ON, explicit false → OFF', () => {
     expect(isLocationRequired({})).toBe(true);
     expect(isLocationRequired(null)).toBe(true);

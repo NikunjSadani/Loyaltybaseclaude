@@ -51,6 +51,10 @@ enum OtpPurpose {
   // bound to the SchemeOutlet roster row so concurrent outlets can't consume each other's OTP.
   // NB: needs an `ALTER TYPE "OtpPurpose" ADD VALUE 'SCHEME_ENROLL_CONSENT'` migration line.
   SCHEME_ENROLL_CONSENT
+  // Scratch cards (D21′/D25-3, owner-approved platform-wide): outlet-mobile OTP at redemption.
+  // OtpCode.referenceId scopes it to the ScratchOutlet / redemption attempt. Isolated migration
+  // 20261130100100_otp_purpose_scratch_outlet (ADD VALUE alone). See SCRATCH-CARD-MODULE-DESIGN.md §2.1.
+  SCRATCH_OUTLET
 }
 
 enum AuditAction {
@@ -637,6 +641,8 @@ model User {
   pushSubscriptions          PushSubscription[]
   pwaInstalls                PwaInstall[]
   activityDays               UserActivityDay[]
+  // Scratch cards (T): redemptions this staff login submitted. Prisma-only back-relation, no DDL on users.
+  scratchRedemptions         ScratchRedemption[] @relation("ScratchRedemptionUser")
 
   // NOTE: the old `@@unique([clientId, phone])` is REPLACED by a PARTIAL unique index
   // `users_clientId_phone_active_key` WHERE status = 'ACTIVE' — defined in the migration
@@ -870,6 +876,10 @@ model SalesUser {
   // Visibility (POSM) captures/submissions performed by this sales rep (D8).
   visibilityCaptures    VisibilityCapture[]           @relation("VisibilityCaptureSubmitter")
   visibilityCaptureSubs VisibilityCaptureSubmission[] @relation("VisibilityCaptureSubmissionSubmitter")
+  // Scratch cards (T): cards currently held + redemptions this rep submitted. Prisma-only
+  // back-relations (FKs live on the scratch tables), no DDL on sales_users.
+  scratchCardsHeld      ScratchCard[]       @relation("ScratchCardHolder")
+  scratchRedemptions    ScratchRedemption[] @relation("ScratchRedemptionSalesUser")
 
   @@unique([clientId, employeeCode])
   @@index([clientId])
@@ -2519,8 +2529,11 @@ model OffPortalPayment {
   narration                    String?
   /// FROZEN at upload: Incentive → 194R; Visibility → the client's tdsPolicy section.
   tdsSection                   TdsSection
-  /// FROZEN at upload: the client's tdsPolicy methodology.
-  tdsMethodology               TdsMethodology
+  /// FROZEN at upload: the client's tdsPolicy methodology. NULL = "TDS method pending" — allowed ONLY for
+  /// 194R INCENTIVE CASH rows (scratch-card prizes, B1 ⚠️ owner-approved; Phase 2 applies the client's method).
+  /// The register's own upload always writes a non-null value. MIGRATION-ONLY CHECK
+  /// "off_portal_payments_method_pending_scope" (20261130100200_offportal_tds_method_pending).
+  tdsMethodology               TdsMethodology?
   /// The warning categories this row carried (each explicitly acknowledged at upload).
   flags                        Json                 @default("[]")
   supersedesOffPlatformEntryId String?
@@ -5187,4 +5200,664 @@ model HelpTopic {
 
   @@index([clientId, audience, deletedAt, sortOrder])
   @@map("help_topics")
+}
+
+// ============================================================
+// MODULE: SCRATCH CARDS (tenant-scoped, T)
+// ============================================================
+// Design: platform/docs/plans/SCRATCH-CARD-MODULE-DESIGN.md §2 (plan: SCRATCH-CARD-MODULE-PLAN.md §2).
+// Every table carries `clientId` (bare tenant slug, no FK — repo convention) and is read only when the
+// tenant's `features.scratchCards` flag is on. Money = BigInt paise; cases = Decimal(10,2).
+// MIGRATION-ONLY constraints (Prisma cannot model them; DO NOT DROP — guarded by
+// api/src/scratch/scratch.schema-guard.spec.ts), all in 20261130100000_scratch_cards_core:
+//   CHECK scratch_clubs_cap_per_outlet_range            (capPerOutlet BETWEEN 1 AND 6 — D16)
+//   CHECK scratch_bands_cards_positive                  (cards >= 1)
+//   CHECK scratch_denominations_amount_positive         (amountPaise > 0)
+//   CHECK scratch_denominations_drawn_range             (drawnCount BETWEEN 0 AND totalCount)
+//   CHECK scratch_zone_draws_count_nonneg               (count >= 0)
+//   CHECK scratch_cards_held_has_holder                 (status = HELD => holderSalesUserId NOT NULL)
+//   CHECK scratch_cards_issued_complete                 (status = ISSUED => redemptionId, amountPaise, slot NOT NULL)
+//   CHECK scratch_cards_approval_only_issued            (status <> ISSUED => approvalStatus IS NULL)
+//   CHECK scratch_cards_payout_needs_approval           (payoutStatus <> NONE => approvalStatus = APPROVED)
+//   CHECK scratch_outlets_cards_issued_nonneg           (cardsIssued >= 0)
+//   CHECK scratch_redemptions_card_count_range          (cardCount BETWEEN 1 AND 6)
+//   PARTIAL UNIQUE scratch_payout_export_cards_one_open (cardId) WHERE outcome IS NULL — a card is in at most
+//                                                        one export whose outcome is still open (B2).
+// The design's other "partial uniques where not null" (boundMobile, upiKey, offPortalPaymentId, stock-batch
+// fileSha256) are plain Prisma uniques here: Postgres treats NULLs as distinct, so they behave identically.
+
+enum ScratchCardStatus {
+  IN_POOL
+  HELD
+  ISSUED // redeemed to an outlet (old app: "blocked")
+}
+
+enum ScratchApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum ScratchPayoutStatus {
+  NONE
+  EXPORTED
+  PAID
+  FAILED
+}
+
+/// Outlet side ONLY (D11b) — never written by staff endpoints.
+enum ScratchOutletProgress {
+  LINK_SENT
+  OPENED
+  UPI_CAPTURED
+  SCRATCHING
+  SCRATCHED
+}
+
+enum ScratchMoveKind {
+  ALLOCATE
+  RETRIEVE
+}
+
+enum ScratchMessageKind {
+  LINK
+  LINK_RESEND
+  AMOUNT_REVEALED
+  APPROVED
+  CREDITED
+  OTP
+  TEST
+}
+
+enum ScratchMessageChannel {
+  WHATSAPP
+  SMS
+}
+
+enum ScratchMessageStatus {
+  QUEUED // outbox row written inside the redemption tx; a crash leaves it visible as "never sent"
+  SENT
+  FAILED
+  NOT_CONFIGURED
+  INVALID_RECIPIENT
+}
+
+enum ScratchOutletNameSource {
+  UPLOAD
+  REP
+  NONE
+}
+
+enum ScratchUpiCaptureMethod {
+  QR
+  MANUAL
+  GIFSY_CORRECTION
+}
+
+enum ScratchStockSource {
+  FORM
+  EXCEL
+}
+
+enum ScratchOutletUploadStatus {
+  PREVIEWED
+  CONFIRMED
+  DISCARDED
+}
+
+enum ScratchPayoutExportStatus {
+  OPEN // any member card still EXPORTED under it
+  RECONCILED
+}
+
+enum ScratchPayoutOutcome {
+  PAID
+  FAILED
+}
+
+enum ScratchTdsEventKind {
+  RECORDED
+  VOIDED
+  ALREADY_VOIDED
+  VOIDED_OUTSIDE
+}
+
+/// One scratch-card campaign of one tenant.
+model ScratchCampaign {
+  id              String   @id @default(cuid())
+  clientId        String
+  code            String
+  name            String
+  /// IST-aware; endsAt = 23:59:59.999 IST of the end day.
+  startsAt        DateTime
+  endsAt          DateTime
+  /// The redemption switch (old appconfig/redeemption.status).
+  redemptionOn    Boolean  @default(false)
+  /// Optional outlet-ID regex (stored without anchors, applied as ^(?:…)$) — OQ-8.
+  outletIdPattern String?
+  outletIdMinLen  Int?
+  outletIdMaxLen  Int?
+  /// Card-number prefix (OQ-11), ^[A-Z]{2,4}$; immutable once cards exist.
+  cardPrefix      String
+  /// ScratchCampaignSettings (typed + validated DTO) — gradient, templates, OTP template, SMS DLT prefix.
+  settings        Json     @default("{}")
+  createdById     String
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  clubs           ScratchClub[]
+  denominations   ScratchDenomination[]
+  zoneDraws       ScratchZoneDraw[]
+  stockBatches    ScratchStockBatch[]
+  cards           ScratchCard[]
+  allocations     ScratchAllocation[]
+  outletUploads   ScratchOutletUpload[]
+  outlets         ScratchOutlet[]
+  redemptions     ScratchRedemption[]
+  messages        ScratchMessage[]
+  payoutExports   ScratchPayoutExport[]
+  payoutImports   ScratchPayoutImport[]
+  approvalImports ScratchApprovalImport[]
+
+  @@unique([clientId, code])
+  @@index([clientId, endsAt])
+  @@map("scratch_campaigns")
+}
+
+/// Tier ("club") of a campaign. Identity (name, sortOrder, minCases) locked once hasCards (M7).
+model ScratchClub {
+  id           String   @id @default(cuid())
+  clientId     String
+  campaignId   String
+  name         String
+  sortOrder    Int
+  /// Club = highest club with minCases <= cases; half-open bands, no gaps.
+  minCases     Decimal  @db.Decimal(10, 2)
+  /// Max cards per outlet AND per mobile (D13). CHECK 1..6 (D16) in the migration.
+  capPerOutlet Int
+  hasCards     Boolean  @default(false)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  campaign      ScratchCampaign       @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  bands         ScratchBand[]
+  denominations ScratchDenomination[]
+  zoneDraws     ScratchZoneDraw[]
+  cards         ScratchCard[]
+  outlets       ScratchOutlet[]
+  redemptions   ScratchRedemption[]
+  allocations   ScratchAllocation[]
+
+  @@unique([campaignId, name])
+  @@unique([campaignId, sortOrder])
+  @@index([clientId])
+  @@map("scratch_clubs")
+}
+
+/// Cases -> cumulative card entitlement within a club.
+model ScratchBand {
+  id        String   @id @default(cuid())
+  clientId  String
+  clubId    String
+  minCases  Decimal  @db.Decimal(10, 2)
+  cards     Int
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  club ScratchClub @relation(fields: [clubId], references: [id], onDelete: Cascade)
+
+  @@unique([clubId, minCases])
+  @@map("scratch_bands")
+}
+
+/// Per club, per amount: count of cards CREATED at this value (M7: the pool IS the cards).
+model ScratchDenomination {
+  id          String   @id @default(cuid())
+  clientId    String
+  campaignId  String
+  clubId      String
+  amountPaise BigInt
+  /// Written only by card creation / batch cancel.
+  totalCount  Int
+  drawnCount  Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  campaign ScratchCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  club     ScratchClub     @relation(fields: [clubId], references: [id], onDelete: Cascade)
+
+  @@unique([clubId, amountPaise])
+  @@index([campaignId])
+  @@map("scratch_denominations")
+}
+
+/// Running per-zone tally the draw balances against (written only in the redemption tx under the club lock).
+model ScratchZoneDraw {
+  id          String   @id @default(cuid())
+  clientId    String
+  campaignId  String
+  clubId      String
+  zoneKey     String
+  amountPaise BigInt
+  count       Int      @default(0)
+  createdAt   DateTime @default(now())
+
+  campaign ScratchCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  club     ScratchClub     @relation(fields: [clubId], references: [id], onDelete: Cascade)
+
+  @@unique([clubId, zoneKey, amountPaise])
+  @@index([campaignId])
+  @@map("scratch_zone_draws")
+}
+
+/// One "Create cards" action (form or Excel). Cancel only while every card is still IN_POOL.
+model ScratchStockBatch {
+  id            String             @id @default(cuid())
+  clientId      String
+  campaignId    String
+  source        ScratchStockSource
+  fileName      String?
+  fileSha256    String?
+  /// [{ clubId, amountPaise, count }]
+  lines         Json
+  cardCount     Int
+  totalPaise    BigInt
+  createdById   String
+  cancelledAt   DateTime?
+  cancelledById String?
+  cancelReason  String?
+  createdAt     DateTime           @default(now())
+  updatedAt     DateTime           @updatedAt
+
+  campaign ScratchCampaign @relation(fields: [campaignId], references: [id], onDelete: Restrict)
+  cards    ScratchCard[]
+
+  /// The same Excel file can't be applied twice (NULL fileSha256 = form batch, never collides).
+  @@unique([campaignId, fileSha256])
+  @@index([clientId])
+  @@map("scratch_stock_batches")
+}
+
+/// One numbered card (D3). Value drawn at link-share (D1′), never re-rolled.
+model ScratchCard {
+  id                  String                 @id @default(cuid())
+  clientId            String
+  campaignId          String
+  clubId              String
+  stockBatchId        String
+  /// <cardPrefix>-<8 chars from 23456789ABCDEFGHJKMNPQRSTUVWXYZ> (OQ-11).
+  cardNumber          String
+  status              ScratchCardStatus      @default(IN_POOL)
+  /// null + IN_POOL = campaign pool.
+  holderSalesUserId   String?
+  /// OQ-13 provenance: SalesUser ids the card travelled through, top -> bottom.
+  allocPath           String[]               @default([])
+  allocFromPool       Boolean                @default(false)
+  redemptionId        String?
+  /// 1..cardCount within the redemption (reveal order).
+  slot                Int?
+  amountPaise         BigInt?
+  zoneKey             String?
+  drawnAt             DateTime?
+  revealedAt          DateTime?
+  approvalStatus      ScratchApprovalStatus?
+  approvedById        String?
+  approvedAt          DateTime?
+  approvalRemark      String?
+  approvalSubRemark   String?
+  payoutStatus        ScratchPayoutStatus    @default(NONE)
+  /// Set while EXPORTED; kept as "last export" after PAID / FAILED.
+  currentExportId     String?
+  utr                 String?
+  paidAt              DateTime?
+  payoutFailureReason String?
+  payoutUpdatedById   String?
+  /// Id of the LIVE off-portal register row for this card (§6A). Plain string, no FK. Cleared on void.
+  offPortalPaymentId  String?                @unique
+  tdsRecordedAt       DateTime?
+  tdsVoidedAt         DateTime?
+  createdAt           DateTime               @default(now())
+  updatedAt           DateTime               @updatedAt
+
+  campaign      ScratchCampaign           @relation(fields: [campaignId], references: [id], onDelete: Restrict)
+  club          ScratchClub               @relation(fields: [clubId], references: [id], onDelete: Restrict)
+  stockBatch    ScratchStockBatch         @relation(fields: [stockBatchId], references: [id], onDelete: Restrict)
+  holder        SalesUser?                @relation("ScratchCardHolder", fields: [holderSalesUserId], references: [id], onDelete: Restrict)
+  redemption    ScratchRedemption?        @relation(fields: [redemptionId], references: [id], onDelete: Restrict)
+  currentExport ScratchPayoutExport?      @relation("ScratchCardCurrentExport", fields: [currentExportId], references: [id], onDelete: Restrict)
+  exportLines   ScratchPayoutExportCard[]
+  tdsEvents     ScratchTdsEvent[]
+
+  @@unique([clientId, cardNumber])
+  @@unique([redemptionId, slot])
+  @@index([campaignId, clubId, status, holderSalesUserId])
+  @@index([campaignId, approvalStatus])
+  @@index([campaignId, payoutStatus])
+  @@index([holderSalesUserId])
+  @@index([stockBatchId])
+  @@map("scratch_cards")
+}
+
+/// Allocation / retrieval ledger (balances are derived from the hops, never stored).
+model ScratchAllocation {
+  id              String          @id @default(cuid())
+  clientId        String
+  campaignId      String
+  clubId          String
+  kind            ScratchMoveKind
+  /// null = pool.
+  fromSalesUserId String?
+  /// null = pool.
+  toSalesUserId   String?
+  count           Int
+  cardIds         String[]
+  actorUserId     String
+  /// Client UUID, scoped per user.
+  idempotencyKey  String
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  campaign ScratchCampaign        @relation(fields: [campaignId], references: [id], onDelete: Restrict)
+  club     ScratchClub            @relation(fields: [clubId], references: [id], onDelete: Restrict)
+  hops     ScratchAllocationHop[]
+
+  @@unique([campaignId, actorUserId, idempotencyKey])
+  @@index([campaignId, clubId])
+  @@map("scratch_allocations")
+}
+
+/// One row per hierarchy hop of an allocation / retrieval.
+model ScratchAllocationHop {
+  id              String          @id @default(cuid())
+  clientId        String
+  allocationId    String
+  kind            ScratchMoveKind
+  seq             Int
+  fromSalesUserId String?
+  toSalesUserId   String?
+  count           Int
+  createdAt       DateTime        @default(now())
+
+  allocation ScratchAllocation @relation(fields: [allocationId], references: [id], onDelete: Cascade)
+
+  @@unique([allocationId, seq])
+  @@index([toSalesUserId, kind])
+  @@index([fromSalesUserId, kind])
+  @@map("scratch_allocation_hops")
+}
+
+/// Outlet-list upload (preview -> confirm, previewId stale-tab pattern).
+model ScratchOutletUpload {
+  id            String                    @id @default(cuid())
+  clientId      String
+  campaignId    String
+  fileName      String
+  fileSha256    String
+  previewId     String?                   @unique
+  status        ScratchOutletUploadStatus @default(PREVIEWED)
+  rowsInFile    Int
+  createdCount  Int                       @default(0)
+  updatedCount  Int                       @default(0)
+  rejectedCount Int                       @default(0)
+  /// Every rejected row + reason.
+  rejectedRows  Json                      @default("[]")
+  uploadedById  String
+  confirmedAt   DateTime?
+  createdAt     DateTime                  @default(now())
+  updatedAt     DateTime                  @updatedAt
+
+  campaign ScratchCampaign @relation(fields: [campaignId], references: [id], onDelete: Restrict)
+
+  @@index([campaignId, createdAt])
+  @@map("scratch_outlet_uploads")
+}
+
+/// Per-campaign outlet record (D4) — roster-shaped like SchemeOutlet, keyed like OffPortalPayee.
+model ScratchOutlet {
+  id                  String                   @id @default(cuid())
+  clientId            String
+  campaignId          String
+  /// As first supplied.
+  outletCode          String
+  /// upper(trim(outletCode)) — same rule as outletKeyOf (off-portal-payments.parse.ts). D5 case-insensitive.
+  outletCodeKey       String
+  name                String?
+  nameSource          ScratchOutletNameSource  @default(NONE)
+  /// false = created on the spot by a rep (D6) — "not in list".
+  inList              Boolean
+  /// M4: bare 10 digits from the upload; when set the OTP mobile must equal it.
+  uploadMobile        String?
+  uploadZone          String?
+  uploadExtra         Json?
+  /// Auto-link to a KYC'd Outlet / ChannelPartner of the same tenant (no FK).
+  matchedOutletId     String?
+  matchedPartnerId    String?
+  /// Set by the first redemption; unique per campaign (NULLs distinct).
+  boundMobile         String?
+  upiId               String?
+  /// lower(trim(upiId)); unique per campaign (NULLs distinct).
+  upiKey              String?
+  upiCaptureMethod    ScratchUpiCaptureMethod?
+  upiCapturedAt       DateTime?
+  upiCorrectedAt      DateTime?
+  upiCorrectedById    String?
+  upiCorrectionReason String?
+  upiPrevious         String?
+  /// Locked club (one club per outlet per campaign).
+  clubId              String?
+  cumulativeCases     Decimal                  @default(0) @db.Decimal(10, 2)
+  /// Running total, includes rejected (D12).
+  cardsIssued         Int                      @default(0)
+  lastUploadId        String?
+  createdByUserId     String?
+  createdAt           DateTime                 @default(now())
+  updatedAt           DateTime                 @updatedAt
+
+  campaign    ScratchCampaign     @relation(fields: [campaignId], references: [id], onDelete: Restrict)
+  club        ScratchClub?        @relation(fields: [clubId], references: [id], onDelete: Restrict)
+  redemptions ScratchRedemption[]
+
+  @@unique([campaignId, outletCodeKey])
+  @@unique([campaignId, boundMobile])
+  @@unique([campaignId, upiKey])
+  @@index([clientId])
+  @@index([matchedOutletId])
+  @@map("scratch_outlets")
+}
+
+/// One link-share to one outlet.
+model ScratchRedemption {
+  id                    String                @id @default(cuid())
+  clientId              String
+  campaignId            String
+  outletId              String
+  clubId                String
+  /// SC-<campaignCode>-<seq6>
+  ref                   String
+  redeemedByUserId      String
+  redeemedBySalesUserId String
+  zoneKey               String
+  /// Bare 10 digits.
+  outletMobile          String
+  casesBefore           Decimal               @db.Decimal(10, 2)
+  casesAfter            Decimal               @db.Decimal(10, 2)
+  cardCount             Int
+  totalAmountPaise      BigInt
+  /// One verified OTP => at most one redemption.
+  otpCodeId             String                @unique
+  idempotencyKey        String
+  /// SHA-256 of the current link token (the token itself is never stored).
+  linkTokenHash         String                @unique
+  linkIssuedAt          DateTime
+  linkSendCount         Int                   @default(1)
+  outletProgress        ScratchOutletProgress @default(LINK_SENT)
+  firstOpenedAt         DateTime?
+  upiCapturedAt         DateTime?
+  scratchCompletedAt    DateTime?
+  upiIdSnapshot         String?
+  amountMessageSentAt   DateTime?
+  approvalNotifiedAt    DateTime?
+  creditedNotifiedAt    DateTime?
+  publicAttempts        Int                   @default(0)
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+
+  campaign            ScratchCampaign  @relation(fields: [campaignId], references: [id], onDelete: Restrict)
+  outlet              ScratchOutlet    @relation(fields: [outletId], references: [id], onDelete: Restrict)
+  club                ScratchClub      @relation(fields: [clubId], references: [id], onDelete: Restrict)
+  redeemedBy          User             @relation("ScratchRedemptionUser", fields: [redeemedByUserId], references: [id], onDelete: Restrict)
+  redeemedBySalesUser SalesUser        @relation("ScratchRedemptionSalesUser", fields: [redeemedBySalesUserId], references: [id], onDelete: Restrict)
+  cards               ScratchCard[]
+  messages            ScratchMessage[]
+
+  @@unique([campaignId, ref])
+  @@unique([campaignId, redeemedByUserId, idempotencyKey])
+  @@index([campaignId, createdAt])
+  @@index([redeemedBySalesUserId])
+  @@index([outletId])
+  @@index([campaignId, outletProgress])
+  @@map("scratch_redemptions")
+}
+
+/// Every outbound message attempt (also the outbox — QUEUED rows).
+model ScratchMessage {
+  id                String                @id @default(cuid())
+  clientId          String
+  campaignId        String
+  redemptionId      String?
+  /// Plain id (no FK).
+  cardId            String?
+  kind              ScratchMessageKind
+  channel           ScratchMessageChannel
+  phoneMasked       String
+  phoneHash         String
+  templateRef       String?
+  /// Non-secret refs only — the link token is never stored.
+  bodyVarsRef       Json                  @default("{}")
+  status            ScratchMessageStatus  @default(QUEUED)
+  attemptedAt       DateTime?
+  sentAt            DateTime?
+  providerRequestId String?
+  /// MessageDeliveryReceipt id (no FK).
+  receiptId         String?
+  error             String?
+  triggeredByUserId String?
+  createdAt         DateTime              @default(now())
+
+  campaign   ScratchCampaign    @relation(fields: [campaignId], references: [id], onDelete: Restrict)
+  redemption ScratchRedemption? @relation(fields: [redemptionId], references: [id], onDelete: Restrict)
+
+  @@index([redemptionId])
+  @@index([campaignId, status, createdAt])
+  @@map("scratch_messages")
+}
+
+/// One payment file (1b, B2). Shown as PAY-<campaignCode>-<seq>.
+model ScratchPayoutExport {
+  id          String                    @id @default(cuid())
+  clientId    String
+  campaignId  String
+  seq         Int
+  cardCount   Int
+  totalPaise  BigInt
+  createdById String
+  fileName    String
+  /// SHA-256 of the generated file.
+  fileSha256  String
+  status      ScratchPayoutExportStatus @default(OPEN)
+  createdAt   DateTime                  @default(now())
+  updatedAt   DateTime                  @updatedAt
+
+  campaign     ScratchCampaign           @relation(fields: [campaignId], references: [id], onDelete: Restrict)
+  lines        ScratchPayoutExportCard[]
+  currentCards ScratchCard[]             @relation("ScratchCardCurrentExport")
+
+  @@unique([campaignId, seq])
+  @@map("scratch_payout_exports")
+}
+
+/// Export membership. MIGRATION-ONLY partial unique "scratch_payout_export_cards_one_open" (cardId) WHERE outcome IS NULL.
+model ScratchPayoutExportCard {
+  id          String                @id @default(cuid())
+  clientId    String
+  exportId    String
+  cardId      String
+  amountPaise BigInt
+  upiSnapshot String
+  outcome     ScratchPayoutOutcome?
+  outcomeAt   DateTime?
+  importId    String?
+  createdAt   DateTime              @default(now())
+
+  export ScratchPayoutExport @relation(fields: [exportId], references: [id], onDelete: Restrict)
+  card   ScratchCard         @relation(fields: [cardId], references: [id], onDelete: Restrict)
+
+  @@unique([exportId, cardId])
+  @@index([cardId])
+  @@map("scratch_payout_export_cards")
+}
+
+/// UTR / status import file audit (1b).
+model ScratchPayoutImport {
+  id                String   @id @default(cuid())
+  clientId          String
+  campaignId        String
+  fileName          String
+  fileKey           String?
+  fileSha256        String
+  rows              Int
+  applied           Int
+  skipped           Int
+  skippedRows       Json     @default("[]")
+  totalPaise        BigInt
+  actorUserId       String
+  /// The off-portal register batch this import created (§6A).
+  offPortalUploadId String?
+  createdAt         DateTime @default(now())
+
+  campaign ScratchCampaign @relation(fields: [campaignId], references: [id], onDelete: Restrict)
+
+  @@unique([campaignId, fileSha256])
+  @@map("scratch_payout_imports")
+}
+
+/// Bulk approval import file audit (1b).
+model ScratchApprovalImport {
+  id          String   @id @default(cuid())
+  clientId    String
+  campaignId  String
+  fileName    String
+  fileKey     String?
+  fileSha256  String
+  rows        Int
+  applied     Int
+  skipped     Int
+  skippedRows Json     @default("[]")
+  totalPaise  BigInt
+  actorUserId String
+  createdAt   DateTime @default(now())
+
+  campaign ScratchCampaign @relation(fields: [campaignId], references: [id], onDelete: Restrict)
+
+  @@index([campaignId, createdAt])
+  @@map("scratch_approval_imports")
+}
+
+/// Per-card 194R history (1b, §6A).
+model ScratchTdsEvent {
+  id                 String              @id @default(cuid())
+  clientId           String
+  cardId             String
+  kind               ScratchTdsEventKind
+  offPortalPaymentId String
+  importId           String?
+  actorUserId        String?
+  note               String?
+  createdAt          DateTime            @default(now())
+
+  card ScratchCard @relation(fields: [cardId], references: [id], onDelete: Restrict)
+
+  @@index([cardId])
+  @@index([offPortalPaymentId])
+  @@map("scratch_tds_events")
 }

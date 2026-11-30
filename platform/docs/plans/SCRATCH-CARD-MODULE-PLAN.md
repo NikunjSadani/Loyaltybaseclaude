@@ -1,0 +1,368 @@
+# Scratch-Card Module — Plan, Decisions & Status (LIVING DOCUMENT)
+
+> **Read this first for any scratch-card work.** Updated at the end of every step. Owner decides every
+> trade-off — this doc lists options; nothing marked "OPEN" may be built until the owner decides it.
+> Timelines are in **hours of Claude's (orchestrator + sub-agents) wall-clock time**, not human days.
+>
+> Branch / worktree: `feat/scratch-cards` at `.claude/worktrees/scratch-cards` (from `origin/develop` `21f06c16`).
+> Reference for what we are porting: the inherited app `NikunjSadani/vibrant-fire-canvas`, handover docs in its
+> `docs/` (README, ARCHITECTURE, FLOWS, KNOWN-ISSUES, OPERATIONS) — local copy `C:\Users\nikun\vibrant-fire-canvas\docs\`.
+
+---
+
+## 0. Status
+
+| Workstream | Now | Pending | Hours left (est.) |
+|---|---|---|---|
+| Discovery (old app + Loyaltybase + owner's deck/videos) | ✅ done 2026-11-30 | — | 0 |
+| Decisions (§2/§3) | ✅ D1–D25 + OQ-1…OQ-11 decided 2026-11-30 | **OQ-12…OQ-14** (design v2 §11); inputs I2–I8 from Pladis | owner time |
+| Phase 0 — env + design | 🔵 in progress (2026-11-30) | **P0.1 ✅** own `node_modules` (clean `npm ci`, NOT junction-linked), local DB **`gifsy_scratch_dev` on laptop Postgres :55432** (URL in gitignored `api/.env`; superuser password from the 2026-11-16 scratch file `local-pg.txt`), all **150 migrations applied** via `prisma migrate deploy`, Prisma client generated locally. **P0.2:** design drafted; owner answered every OQ; design being updated, then an independent design review | ~1.5 |
+| Phase 1a — pilot core | 🔵 F1 building (2026-11-30) | F3, W1–W7, Q1–Q6 | **Phase 0 + 1a ≈ 65h wall-clock** incl. 20% buffer; **93.5 agent-hours** — design v3 §10 is the single source for task hours |
+| Phase 1b — before first payout | ⏳ not started | after 1a | **≈ 37h wall-clock** (40 agent-hours in parallel lanes, incl. buffer; B5 = B5a shared register change + B5b scratch recorder — no "checkpoint" any more) |
+| Phase 2 — incremental | ⏳ backlog | after go-live | per item (§5) |
+
+**Nothing built. Nothing committed or pushed.** Only this document exists on the branch (uncommitted).
+
+---
+
+## 1. Goal and context
+
+- **Product:** digital scratch-card cash-back for trade/channel partners. Gifsy creates cards per tier
+  ("club") → cards are allocated down the client's sales hierarchy → a rep redeems cards to an outlet
+  (outlet-mobile OTP, cases sold → club + card count) → outlet opens a WhatsApp link, gives UPI, scratches →
+  client HO approves → Gifsy pays by UPI and records the result.
+- **Why Loyaltybase:** multi-tenant, server-enforced rules, OTP/WhatsApp/MSG91, hierarchy, uploads,
+  staging/prod and test harness already exist. The inherited app is browser-only Firebase with critical
+  security gaps (shared password `hello123`, no server rules) — see its `KNOWN-ISSUES.md`.
+- **Clients:**
+  1. **Urgent client** — pilot target ~11–12 Dec 2026, go-live right after. (Name / scratch-only? → I1.)
+  2. **February client** — scratch module campaign, live from Feb 2027.
+  3. **Scratch-only clients in general** — must see nothing but the scratch module.
+- **Old app status:** still live for Bajaj (Firebase project `bajajscratchcard`). QPS (c01) to be stopped by the
+  owner via Firestore `bajaj/c01/appconfig/redeemption.status = false` (boolean).
+
+## 2. Decided (log)
+
+| Date | Decision | By |
+|---|---|---|
+| 2026-11-30 | Build the scratch module **inside Loyaltybase**, phased (1a pilot core → 1b before first payout → 2 incremental). Not a hardened copy of the old app | Owner |
+| 2026-11-30 | Use Loyaltybase's **existing 6-rung hierarchy** (XSR→SO→ASM→RSM→ZNM→NSM). **VSR = XSR.** **ZTMSE deferred to Phase 2** | Owner |
+| 2026-11-30 | Non-KYC outlets go in a **scratch outlet list modelled on Scheme Management's roster** (`SchemeOutlet`: supplied outlet ID + name + optional link to a KYC'd outlet/partner). Exact shape → D4–D7 | Owner (direction); details open |
+| 2026-11-30 | Work continues in the original Claude session; this doc is the source of truth | Owner |
+| 2026-11-30 | Wanted: campaign start/end dates; unclaimed-link filtered download + WhatsApp resend. Not wanted: budget alerts | Owner |
+| 2026-11-30 | **D1′** Card value drawn **on the server at link-share** (when the rep submits the redemption and the transaction is created); stored, never re-rolled, never sent to the browser before reveal | Owner |
+| 2026-11-30 | **D2′** Mix kept at **campaign + zone**: exact campaign pool per club; each draw balances the redeeming rep's zone toward the target ratio | Owner |
+| 2026-11-30 | **D3** Unique card number per card (as today) | Owner |
+| 2026-11-30 | **D22′** Phase 1a: separate `/scratch` portal + hide other menus for scratch-only clients (⚠️ small shared FE change); Phase 2: global server guard | Owner |
+| 2026-11-30 | **D4** Outlet identity (mobile binding, UPI uniqueness) is **per campaign**, as in the old app | Owner |
+| 2026-11-30 | **D11b** HO may approve **any time after link-share** (before outlet UPI/scratch). Build rule: approval status and outlet progress are separate fields — the outlet's scratch can never overwrite an approval; payout still needs a UPI ID | Owner |
+| 2026-11-30 | **D5** Outlet IDs match **ignoring case** | Owner |
+| 2026-11-30 | **D6** Unknown outlet IDs are **allowed**, created on the spot and **marked "not in list"** in reports | Owner |
+| 2026-11-30 | **D7** Outlet name auto-filled (locked) from the upload when present, else rep types it; **name is optional** | Owner |
+| 2026-11-30 | **Pay-gate** A card goes into the payment file when **approved + UPI ID present** (scratching not required) | Owner |
+| 2026-11-30 | **D9** HO approver = existing **CLIENT_ADMIN** role (no shared role change) | Owner |
+| 2026-11-30 | **D10** **Every hierarchy level** holding cards can redeem (as today) | Owner |
+| 2026-11-30 | **D11** Approval **per card** (as today); Excel bulk approve in 1b | Owner |
+| 2026-11-30 | **D8** Phase 1a: **Gifsy only** creates stock and configures campaigns (simple form) | Owner |
+| 2026-11-30 | **D12** Rejected cards **stay used** (as today) | Owner |
+| 2026-11-30 | **D13** Caps: max cards per club checked **per outlet and per mobile** (as today); no extra per-mobile cap | Owner |
+| 2026-11-30 | **D14** Switch-off / end date **stops everything outlet-facing and new links**, including pending outlet claims (as today). Back office continues — see **OQ-9**; allocation/retrieval after close → **OQ-14** | Owner |
+| 2026-11-30 | **D15** Outlet link valid **until campaign end** (or switch-off) | Owner |
+| 2026-11-30 | **D16** Outlet page always shows **6 cards**, outlet scratches up to N (as today). Build rule: campaign setup must reject a club cap above 6 (the old app broke when N > 6) | Owner |
+| 2026-11-30 | **D17′** TDS: **record scratch prizes into 194R in Phase 1b — when PAID (see OQ-5/OQ-5b)**; apply the client's own method (deduct or gross-up, per tenant) in **Phase 2**. First payouts go out without deduction | Owner |
+| 2026-11-30 | **D20** Message templates stored in the **scratch campaign settings** and sent directly by the module (no shared templates-panel change) | Owner |
+| 2026-11-30 | **D23** Outlet-page gradient colours stored in the **scratch campaign settings** (no shared branding change) | Owner |
+| 2026-11-30 | **D21′** New OTP purpose label **"scratch outlet"** ⚠️ (additive enum value; approved under D25) | Owner |
+| 2026-11-30 | **D25 ⚠️ PLATFORM-WIDE APPROVED (explicit, in session):** (1) `/scratch` portal + post-login landing for scratch-only clients + hiding other menus for them; (2) public outlet pages allowed through the edge proxy + session-expiry handler exclusion; (3) new OTP purpose "scratch outlet". All behind a client setting; Deoleo/Bajaj unchanged; regression-tested. **Building approved — pushing still needs a separate OK.** Non-user SMS sender lives inside the scratch module (not shared) | Owner |
+| 2026-11-30 | **D24** Staff portal built from **Loyaltybase's own UI components, restyled** to match the videos (~90% look, one component set; ≈ +4h). Outlet microsite still ported near pixel-identical | Owner |
+| 2026-11-30 | **Local DB:** laptop's test-only Postgres (`postgresql-x64-15`, :55432), database `gifsy_scratch_dev` — faster, no load on the shared dev server; no new instance anywhere (staging/prod get scratch tables via normal migrations) | Owner |
+| 2026-11-30 | **OQ-3** Only reps holding allocated cards can redeem — no redemption straight from the central pool | Owner |
+| 2026-11-30 | **OQ-6** "Approved" and "credited" outlet messages: **one per redemption** (total amount) | Owner |
+| 2026-11-30 | **OQ-2′** Retrieval: cards land with the **retrieving manager**; recorded as a reverse movement through every level in between, so every level's counts drop (same outcome as the old app) | Owner |
+| 2026-11-30 | **OQ-7** Resend issues a **new link**; the previous link stops working (only a hash of the token is stored) | Owner |
+| 2026-11-30 | **OQ-8** Outlet ID format check is **set per campaign** by Gifsy | Owner |
+| 2026-11-30 | **OQ-9** After switch-off / end date, **HO approvals and payouts continue** for already-redeemed cards | Owner |
+| 2026-11-30 | **OQ-4** Campaign/stock setup by **Gifsy admins only** (no new staff permission) | Owner |
+| 2026-11-30 | **OQ-5** 194R: each **paid** prize is written into the existing **off-portal payments register** (already feeds 194R by outlet code; no shared tax-code change). **OQ-5b:** counts **when paid** | Owner |
+| 2026-11-30 | **OQ-10** Client **MIS users get read-only** scratch reports/exports | Owner |
+| 2026-11-30 | **OQ-1** Pladis client ID = **`pladisindia`** (prod `pladisindia.gifsy.in`, staging `uat-pladisindia.gifsy.in`) | Owner |
+| 2026-11-30 | **OQ-11** Card number = **client prefix + 8 random characters** without look-alikes (e.g. `PL-7K3M9Q2X`), unique in the database | Owner |
+| 2026-11-30 | **SMS link domain:** web address fixed now as **`pladisindia.gifsy.in`** and registered with the SMS templates (DLT requires the link domain); changing it later means re-registering | Owner |
+| 2026-11-30 | **Fraud gap (unknown outlets):** accepted for the pilot — HO approves only outlets that have actually transacted in the client's own sales system, so invented outlet IDs don't get paid. "Not in list" flag stays; fraud checks remain Phase 2 | Owner |
+| 2026-11-30 | **OQ-12** Owner: SMS DLT link registration is on **gifsy.in**, so `uat-pladisindia.gifsy.in` should be covered too → SMS tested on staging as normal. ⚠️ To confirm with one real staging SMS early (if DLT rejects the subdomain, fall back to WhatsApp-only UAT) | Owner |
+| 2026-11-30 | **OQ-13** Retrieval walks back the **original allocation path** (stored at allocation), so counts stay right after hierarchy changes (+1.5h) | Owner |
+| 2026-11-30 | **OQ-14** After switch-off/end, **allocation and retrieval are blocked** | Owner |
+| 2026-11-30 | **Design review (independent, adversarial)** on design v2: **2 BLOCKERS** (B1 194R register write mis-specified — PAN not resolved, INCENTIVE rows freeze GROSS_UP; B2 payout export can double-pay), **9 MAJOR** (M1 MIS landing/menus, M2 WhatsApp sender/link/language, M3 cards stranded on removed reps, M4 rep can bind own mobile to a real outlet, M5 UPI can't be corrected, M6 mutating GETs, M7 stock vs pool total, M8 register void breaks bank-return import, M9 approved/credited message timing), ~12 MINOR. Owner decisions needed on B1, M2, M4, M5, M7, M9 + 3 platform-wide confirmations; the rest are fixes. Est. **+15 agent-hours / ~+6h wall-clock** on 1a+1b | Claude |
+| 2026-11-30 | **M2a** All WhatsApp/SMS go from **Gifsy's number** (the global sender). Build check: confirm prod/staging set `MSG91_WHATSAPP_NUMBER` explicitly (the code falls back to Deoleo's number when unset) — read the deploy config, never the secret value | Owner |
+| 2026-11-30 | **M2b** Outlet link sent as **text in the message body** (no URL button; no shared sender change) | Owner |
+| 2026-11-30 | **B1 ⚠️ PLATFORM-WIDE APPROVED (owner chose the ⚠️ option):** scratch rows in the off-portal register carry **"TDS method pending"** instead of the register's automatic GROSS_UP for incentives, until Phase 2 applies the client's method. Touches the shared register / 194R code (~+3h, dual audit, Deoleo/Bajaj rows unchanged). Plus fix: resolve outlet PAN like the upload service so KYC'd outlets aren't put under no-PAN | Owner |
+| 2026-11-30 | **M4** When the outlet list has a mobile for the outlet, the **OTP mobile must match it**; a different mobile is refused with a clear message | Owner |
+| 2026-11-30 | **M5** **Gifsy admin can correct an outlet's UPI** — required reason, full audit, blocked while that outlet's cards sit in a payment file being processed (+1.5h) | Owner |
+| 2026-11-30 | **M7 → simplifies the design:** Gifsy creates cards by entering **denomination + number of cards per club** (form or **bulk Excel upload**), never percentages. The prize pool IS the created cards, so budget and stock can't differ; the target mix for zone balancing is derived from those counts. (+1h for the card-creation Excel upload) | Owner |
+| 2026-11-30 | **M9** The **"approved" message is sent even after campaign close**, including the amount, even if the outlet never scratched | Owner |
+| 2026-11-30 | **D1′ scope:** "never before reveal" applies to the **outlet's page**. HO, Gifsy and MIS see amounts; **SALES roles never see unrevealed amounts** on screen. Excel downloads: reps have none — **only the Zonal Head (ZNM) level** gets downloads (amounts masked until revealed) | Owner |
+| 2026-11-30 | **Mixed clients' menu entry:** NOT now — no "Scratch cards" entry in the shared admin/sales menus for loyalty+scratch clients; Phase 2 (before the Feb client) | Owner |
+| 2026-11-30 | **Shared flag/type additions** (`scratchCards`, `scratchOnly` feature switches; `scratch` portal type in shared login code) — **covered by D25-1** | Owner |
+| 2026-11-30 | **Daily Ops Digest:** accept that scratch outlet OTPs inflate its "pre-login OTP" figure (no digest change) | Owner |
+| 2026-11-30 | **Module switch off** for a client → **outlet links stop working immediately** (public endpoints check the tenant's `scratchCards` flag) | Owner |
+| 2026-11-30 | **Design v3** written (all review findings designed in, each verified against code). Hours: Phase 0+1a **93.5 agent-h → ≈ 65h wall-clock**; 1b **40 agent-h → ≈ 37h wall-clock** (parallel lanes, 20% buffer) | Claude |
+| 2026-11-30 | **OQ-15** The prod WhatsApp sender number **is Gifsy's** (code comment calling it "Deoleo-integrated" is just misleading) → fix the comment + set the same number in staging config | Owner |
+| 2026-11-30 | **OQ-16** If the landing check fails, show the **retry screen for everyone** (Deoleo/Bajaj users included) | Owner |
+| 2026-11-30 | **OQ-17** A card paid after the "credited" message → **no second message**; listed for Gifsy as "paid after credited" | Owner |
+| 2026-11-30 | **OQ-19** SALES Excel downloads for **ZNM and NSM** levels (amounts masked until revealed) | Owner |
+| 2026-11-30 | **OQ-18** Register row voided outside scratch while card stays PAID → **flag only** ("TDS record voided outside scratch") | Owner |
+| 2026-11-30 | **OQ-20** 194R report shows the **higher (client-borne / gross-up) figure, labelled "provisional — method pending"** for pending scratch rows | Owner |
+| 2026-11-30 | **Build started:** F1 (schema, 3 separate migrations, module skeleton, feature flags) running; compile-gate baseline on develop ✅ | Claude |
+| 2026-11-30 | **I1** Urgent client = **Pladis**, **scratch-only**. (Client ID later set to **`pladisindia`** — see OQ-1 row; the earlier `pladis` proposal is superseded) | Owner |
+| 2026-11-30 | **D19** SMS DLT registrations are **already in place** (owner will share template IDs once approved) → Phase 1a sends the link by **WhatsApp + SMS**. Loyaltybase can't yet SMS a non-user number, so +2h to add that (tenant-scoped sender) | Owner |
+
+## 3. Open decisions (owner to decide)
+
+Format: options with trade-offs and hour impact. "Lean" = Claude's suggestion only; the owner decides.
+⚠️ = **PLATFORM-WIDE** (touches shared code/schema/default behaviour that reaches Deoleo/Bajaj) — needs explicit
+in-session approval before it is built.
+
+### Cards and value
+**D1 — When does a card get its cash value?**
+- **A. On the server at the moment the outlet scratches**, drawn from the campaign's remaining denomination mix.
+  ✅ ratio stays exact; nobody can see amounts early; allocation becomes simple counts.
+  ❌ different from today's "each card is a fixed object" mental model; HO only sees amounts after scratch (same as today in practice).
+- **B. Fixed at creation (as today)**, each card a numbered object with a set amount.
+  ✅ familiar; every card traceable from creation.
+  ❌ the mix a team gets is luck (today's bug); amounts must be hidden carefully until scratch.
+- Hours: A ≈ 5h, B ≈ 6h (B needs randomised-per-zone allocation to honour the deck). *Lean: A.*
+- **Owner 2026-11-30:** prefers "not fixed at creation", asked for edge cases first and whether the value should be
+  drawn **when the link is shared** instead. Analysis:
+
+  | Edge case | Draw at link-share (rep submits redemption) | Draw at scratch (outlet's first touch) |
+  |---|---|---|
+  | Outlet refreshes / re-opens to "re-roll" | Impossible — value already stored | Impossible **if** the draw is stored on first reveal and every later call returns the stored value (must be built that way) |
+  | Outlet never scratches | Value is drawn and "spent" from the mix; liability known; mix among drawn cards still exact | Value never drawn; stays in the pool for others |
+  | Two outlets scratching at the same moment for the last ₹7,000 | N/A on the public page (draw happens in the rep's server call, inside its locked transaction) | Public page must lock the pool row — concurrency on an unauthenticated endpoint |
+  | Public page attack surface | Read + "mark revealed" only | Also mutates the shared pool |
+  | Finance knows exact liability | At redemption time | Only after scratch (expected average before) |
+  | HO approving before the outlet scratched | Possible (value exists) — must still be blocked by rule "approve only scratched" | Impossible by construction |
+  | Value seen early | Never sent to the browser until the reveal call | Same |
+
+  Both stop re-rolling. Link-share has fewer moving parts on the public page and fixes liability earlier;
+  scratch-time keeps undrawn value in the pool if outlets never scratch. Hours: equal (~5h); link-share is ~1h
+  less public-endpoint hardening. → re-asked as D1′.
+
+**D2 — Where must the denomination ratio (e.g. 70/20/10) hold?** (deck p.12 promises "ratio at zone level")
+- A. Per zone (zone taken from the rep's hierarchy) · B. Per campaign overall · C. Per allocation batch.
+- Hours: A +1.5h over B. *Lean: A (matches what was sold).*
+- **Owner 2026-11-30:** wants **both** (zone and campaign), because an admin may move cards across zones; asked
+  whether campaign-only would drift much. Analysis:
+  - Campaign-only with plain random draws: large zones stay close; **small zones/tiers drift a lot**. Example: a zone
+    with 30 Elite cards should get 3 top-value cards at 10% — random draws can give 0 or 6+.
+  - **Hybrid ("both"):** one campaign pool per club holds the exact denomination counts (guarantees total budget and
+    overall mix). Each draw picks the denomination that keeps the **redeeming rep's zone** closest to the target ratio,
+    from what is left in the campaign pool. Cross-zone allocation can't break it, because values aren't tied to a zone
+    until drawn. Zones stay within ~±1 card of the ratio; only the very last draws of a campaign can be forced
+    off-ratio when a denomination runs out. +2.5h over campaign-only. → re-asked as D2′.
+
+**D3 — Card numbers:** A. Keep a unique card number per card (shown to outlet, used in approvals/Excel) ·
+B. Counts only, with a reference number per redemption. *Lean: A (ops/finance work card-by-card today).* 0h difference.
+
+### Outlets
+**D4 — Scope of an outlet record:** A. One per client across all campaigns (mobile binding, UPI uniqueness, club
+lock apply across campaigns) · B. Per campaign (as the old app). Hours equal. *Lean: A for identity/UPI, with club
+lock per campaign.*
+
+**D5 — Outlet ID matching:** A. Case-insensitive (`abc12` = `ABC12`; like Off-Portal Payments) · B. Exact (like Scheme
+roster). *Lean: A.*
+
+**D6 — Rep enters an outlet ID that is not in the uploaded list:** A. Allowed, auto-created, marked "not in list" in
+reports · B. Blocked — only uploaded outlets · C. Allowed but goes to a review list before payout.
+Hours: A 0, B 0, C +2h. *No lean — business call.*
+
+**D7 — Outlet name:** A. From the upload, rep can't edit · B. Rep types it · C. Upload if present, else rep types.
+
+### Roles and approvals
+**D8 — Who creates card stock and campaign config in 1a:** A. Gifsy only (simple form) · B. Gifsy + client admin.
+Hours: B +2h.
+
+**D9 — Who approves redemptions (HO approver):** A. Client admin role (CLIENT_ADMIN) · B. A new "approver" role ⚠️
+(shared role enum change) · C. Gifsy staff on the client's behalf. Hours: A 0, B +4h, C 0.
+
+**D10 — Who can redeem to outlets:** A. Every hierarchy level (as today) · B. Only XSR/SO · C. Configurable per client.
+
+**D11 — Approval granularity:** A. Per card (as today) · B. Per redemption (all cards at once) · C. Both.
+Hours: A 0, B −1h, C +2h.
+
+**D12 — Rejected cards:** A. Stay used (as today; deck says so) · B. Return to the rep's stock.
+
+### Campaign rules
+**D13 — Caps:** A. Max cards per club per outlet **and** per mobile (as today) · B. Also enable the per-mobile cap of 4
+that the old app has commented out · C. Per outlet only.
+
+**D14 — Campaign switch-off / end date:** A. Off blocks new links **and** pending outlet claims (as today) · B. Off
+blocks new links only; pending links stay claimable until their expiry. Hours: B +1h. 
+
+**D15 — Outlet link expiry:** A. Until campaign end date · B. Fixed days (e.g. 7) · C. Never (until scratched).
+*Lean: B or A — security vs convenience.*
+
+**D16 — Outlet page card grid:** A. Always show 6 cards, outlet scratches N (as today) · B. Show exactly N cards.
+
+### Money and compliance
+**D17 — TDS 194R on cash prizes:** A. Record only in 1b (amounts per outlet, no deduction) · B. Deduct (non-KYC = no PAN
+= 20%) · C. Gross-up (client bears tax). Hours: A 3h, B/C +6h. **Finance/legal call.**
+
+**D18 — Payout:** 1b = Excel export + UTR/status upload (as today, with checks). API payout = Phase 2. Confirm.
+
+### Messaging
+**D19 — Outlet link channel in 1a:** A. WhatsApp only (SMS is dormant in Loyaltybase until DLT) · B. Wait for SMS.
+
+**D20 — Templates:** A. Scratch templates sent directly by the module (tenant-scoped) · B. Add to the shared
+notification-templates panel ⚠️ (visible on every tenant's panel). Hours: A 1h, B 3h.
+
+**D21 — Outlet-mobile OTP type:** A. New OTP purpose ⚠️ (small enum migration on the DB staging+prod share) ·
+B. Reuse an existing purpose with a scratch reference (no migration, but blurs audit meaning). Hours: equal.
+
+### Platform shape
+**D22 — Scratch-only clients: how to block other modules** ⚠️
+- A. One global server guard: scratch-only tenants are denied every endpoint except auth + scratch (default-deny). 5h.
+  ✅ safest, one place. ❌ shared code on every request (needs careful regression tests).
+- B. Per-endpoint checks on ~70 controllers. 10h+. ❌ easy to miss one.
+- C. Hide menus only. 1h. ❌ not secure — pages and APIs still reachable.
+*Lean: A.*
+- **Owner 2026-11-30:** asked whether to do C (hide menus) in Phase 1 and A (global guard) in Phase 2. Analysis:
+  - Risk of C for 1a: tenant isolation still holds (every API is scoped to the user's own client by the signed login
+    token), so a scratch-only client's staff **cannot see other clients' data**. What they *could* do is open
+    loyalty pages/APIs of their **own** client by URL — empty screens, or creating stray records (e.g. a KYC
+    submission) in modules their client doesn't use. Confusing, not a data leak. Caveat: isolation is per-query
+    discipline in Loyaltybase (no database-level enforcement), so this relies on it being right everywhere.
+  - Benefit of C now: ~4h saved in 1a and a smaller shared-code change before the pilot (lower regression risk for
+    Deoleo/Bajaj). Cost: A still needed later (~5h), total ~6h vs 5h.
+  → re-asked as D22′.
+
+**D23 — Branding gradient for the outlet page:** A. Per-client second colour in branding ⚠️ (2h) · B. Hard-code each
+client's gradient in the microsite (1h per client, no shared change).
+
+**D24 — Staff portal look:** A. Use Loyaltybase's own components restyled to the video's look (consistent, +4h) ·
+B. Copy the old app's shadcn components into the scratch section (closest to the video, faster, but a second
+component set in the repo).
+
+**D25 — Approve the platform-wide list** (each built so Deoleo/Bajaj see no change, behind tenant flags):
+module guard + `/scratch` portal + post-login landing (D22) · public outlet pages in the edge proxy allow-list ·
+OTP purpose (D21-A) · branding second colour (D23-A) · any of D9-B / D20-B if chosen.
+
+### Inputs needed (not decisions)
+| # | Input | From | Blocks |
+|---|---|---|---|
+| I1 | ✅ Pladis, scratch-only; ID **`pladisindia`**; prod `pladisindia.gifsy.in` (registered with SMS DLT), staging `uat-pladisindia.gifsy.in` | Owner | — |
+| — | **Timing for I2–I8 (owner asked 2026-11-30):** none block the build (sample data is used). Needed for real: **I4 by ~Thu 3 Dec** (so rules are tested with Pladis's real bands/caps/mix), **I2, I5, I8 by ~Sat 5 Dec** (staging UAT), **I3 optional**, **I6 template IDs before the pilot**, **I7 before 1b** | | |
+| I2 | Employee hierarchy file | Client | 1a data load |
+| I3 | Outlet list (ID, name, mobile, …) | Client | 1a data load (if D6-B) |
+| I4 | Clubs, case bands, caps, denominations + mix, card counts (per zone if D2-A) | Client/Owner | W1/W3 |
+| I5 | T&C document for the outlet page | Client | W6 |
+| I6 | WhatsApp template texts → submit to MSG91 early (24–48h approval) | Claude drafts, owner submits | W5/W6 |
+| I7 | Approver names / logins | Client | 1b |
+| I8 | Logo, colours | Client | F4 |
+
+## 4. Phase scope
+
+Classification: **T** = tenant-scoped (new scratch module, behind tenant flag) · **⚠️P** = platform-wide.
+
+### Phase 0 — environment + design (5.5h)
+| ID | Task | Class | Hours |
+|---|---|---|---|
+| P0.1 | Worktree setup: deps, separate local DB (not `gifsy_dev`), separate ports | — | 1.5 |
+| P0.2 | Design doc: data model, API contracts, screens, rules, security (signed links), test plan | — | 4 |
+
+### Phase 1a — needed on pilot day
+| ID | Task | Class | Hours |
+|---|---|---|---|
+| F1 | Schema + migrations (campaign, tiers/bands, stock, outlets, redemptions, cards, audit) | T (new tables) | 3 |
+| ~~F2~~ | ~~Scratch-only module guard~~ → **moved to Phase 2 (D22′)**; 1a hides menus via F3 | — | 0 |
+| F3 | `/scratch` portal shell, post-login landing, public outlet route allow-list, session-guard exclusion | ⚠️P | 4 |
+| F4 | Branding: logo/colour (exists) + gradient (D23) | ⚠️P or T | 1–2 |
+| W1 | Campaign setup: dates, on/off, clubs, case bands, caps (Gifsy form) | T | 5 |
+| W2 | Outlet upload: preview → confirm, every rejected row listed, uniqueness, auto-link to KYC'd outlets | T | 5 |
+| W3 | Card stock + denomination mix + value draw (D1/D2) | T | 5–6.5 |
+| W4 | Allocate / retrieve down the hierarchy, balances, team scoping (reuses Loyaltybase downline helpers) | T | 6 |
+| W5 | Redeem: outlet ID, outlet-mobile OTP (server), cases → club + cards, all rules on server, all-or-nothing claim, WhatsApp link + resend | T (+D21) | 8 |
+| W6 | Outlet microsite: signed expiring link, UPI scan/typed, one UPI per outlet, T&C, scratch grid, scratch-off, confetti, congratulations, amount WhatsApp | T (+F3) | 8 |
+| W7 | Staff screens: dashboard, allocate, redeem + transactions list | T | 8 |
+| Q1 | Integration + full gates (`scripts/gates.sh`) + fixes | — | 4 |
+| Q2 | E2E specs per role + local runtime verification | — | 6 |
+| Q3 | Audits: dual (login/public link), dual (money), UI/UX; fixes | — | 8 |
+| Q4 | Staging deploy + runtime check + Deoleo/Bajaj regression check | — | 4 |
+| Q5 | Client UAT on staging + fixes | — | 4 |
+| Q6 | Prod release (owner go) + smoke + pilot tenant/data setup | — | 4 |
+| | **Sum of task hours** | | **≈ 85.5 agent-hours** after all decisions (design v2 §10 is the authoritative per-package breakdown; the per-row figures above are the first estimate) |
+
+**Wall-clock (parallel lanes, max ~4 agents at once because of the 16 GB laptop):**
+
+| Block | Runs in parallel | Wall-clock h |
+|---|---|---|
+| Phase 0 | — | 5.5 |
+| Foundations F1–F4 | 3 lanes | 5 |
+| Build W1–W7 | 4 lanes | 13 |
+| Q1 integration + gates | — | 4 |
+| Q2 E2E + runtime verify | — | 6 |
+| Q3 audits + fixes | partly parallel | 6 |
+| Q4 staging | — | 4 |
+| Q5 UAT + fixes | — | 4 |
+| Q6 prod + pilot setup | — | 4 |
+| **Subtotal** | | **51.5** |
+| Rework buffer (+20% — audits find real bugs nearly every time) | | 10.5 |
+| **Phase 0 + 1a total** | | **≈ 62h** |
+
+### Phase 1b — needed before the first payout (≈ 38h incl. buffer; B5 now 4h — 194R via off-portal register, OQ-5)
+| ID | Task | Class | Hours |
+|---|---|---|---|
+| B1 | HO approval: per card (D11), remarks, Excel download + bulk upload, every skipped row reported | T (+D9) | 6 |
+| B2 | Payments: export approved cards, UTR/status upload (approved-only, transaction match), "credited" WhatsApp, failures visible | T | 6 |
+| B3 | Redemption history report (one row per card, team-scoped, Excel) | T | 3 |
+| B4 | Unclaimed links: filtered download + per-row resend | T | 2 |
+| B5 | TDS 194R recording (D17) | T (feeds shared 194R totals — confirm at design) | 3 (+6 if deduct) |
+| B6 | Gates + dual money audit + fixes | — | 6 |
+| B7 | Staging + prod release | — | 4 |
+| | Buffer +20% | | 6 |
+
+### Phase 2 — incremental (after go-live; hours each)
+| Item | Hours | Class |
+|---|---|---|
+| Global server guard for scratch-only clients (D22′) | 5 | ⚠️P |
+| Apply client TDS method — deduct / gross-up (D17′) | 6 | T (+194R) |
+| ZTMSE level | 6 | ⚠️P (hierarchy ladder) |
+| Self-service admin console (campaigns, tiers, templates, branding) | 16 | T/⚠️P |
+| Charts + redeemed-rate + login-history reports | 10 | T |
+| Card distribution tree view | 4 | T |
+| Fraud flags + review queue (UPI number = employee mobile, same UPI on several outlets, speed) | 10 | T |
+| Automatic unclaimed-link reminders | 4 | T |
+| WhatsApp delivery tracking (verify prod flag first — DOCS-INDEX says receipts are persisted in deploy.yml) | 2–3 | verify |
+| UPI payout via API | 16–24 | T (provider-dependent) |
+| Outlet-facing status page | 5 | T |
+| Regional languages | 8 | T |
+| Maker-checker approvals | 6 | T |
+| Migrate old-app campaign data (if needed) | 10 | T |
+
+## 5. Calendar view (secondary — derived from hours)
+
+Assumes ~12 working hours/day, Mon–Sat, decisions + I1 by **Tue 1 Dec**.
+
+| Milestone | Hours from start | Target date | Risk-adjusted |
+|---|---|---|---|
+| Phase 0 done | 5.5 | Tue 1 Dec | Wed 2 Dec |
+| 1a on staging, ready for UAT | ~53 | Sat 5 Dec | Tue 8 Dec |
+| 1a in prod → **pilot** | ~65 | Wed 9 Dec | Thu 10 – Sat 12 Dec |
+| 1b in prod (before first payout) | ~102 | Sat 12 Dec | Tue 15 – Thu 17 Dec |
+| *(revised 2026-11-30 after design v3: +3h on 1a; 1b re-based on parallel lanes)* | | | |
+
+> This is tighter than the day-based estimate given earlier in chat (pilot 12–14 Dec). The hour plan is the
+> better estimate; the risk-adjusted column keeps the earlier range as the downside.
+
+**What moves these dates (not code):** owner review/approval turnaround (design, platform-wide list, prod release),
+client data (I2–I4), MSG91 WhatsApp template approval (24–48h, start now), owner-completed OTP logins for UAT,
+the laptop running one full test suite at a time, GitHub Actions batching on the free tier, and a shared prod
+release with Deoleo/Bajaj.
+
+## 6. Working conventions for this build
+
+- Worktree `.claude/worktrees/scratch-cards`, branch `feat/scratch-cards`; rebase on `develop` daily.
+- Own local DB and ports (never `gifsy_dev` — the e2e setup resets it, and the owner works there).
+- One full suite at a time; sub-agents run targeted specs with capped workers.
+- Gates via `bash scripts/gates.sh` only. Nothing pushed without the owner's go; platform-wide items only after D25.
+- Every step ends by updating §0 Status and §2/§3 here, plus the memory note.

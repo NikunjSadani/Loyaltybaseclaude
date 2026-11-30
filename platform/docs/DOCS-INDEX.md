@@ -102,6 +102,7 @@ verify. Working agreements: root [`CLAUDE.md`](../../CLAUDE.md). Last updated 20
 | [`CLIENT-MIGRATION-PLAYBOOK.md`](plans/CLIENT-MIGRATION-PLAYBOOK.md) | **Generic client-migration playbook** — existing points programme: vendor closing + dated passbook, **held opening balances** for outlets without a wallet (auto-apply at KYC approval, Gifsy Apply now / Cancel, digest line), reconciliation template, Bajaj numbers |
 | [`BAJAJ-ENROLLMENT-IMPORTER.md`](plans/BAJAJ-ENROLLMENT-IMPORTER.md) · [`BAJAJ-HIERARCHY-RENAME.md`](plans/BAJAJ-HIERARCHY-RENAME.md) | Bajaj enrollment importer; ISR/SM/ZH naming |
 | [`BAJAJ-POINTS-RULES-SPEC.md`](plans/BAJAJ-POINTS-RULES-SPEC.md) | Bajaj points rules (Unnati / SAMT / BSC) with owner answers 2026-11-25, incl. the BSC consistency bonus (header: draft for owner sign-off) |
+| [`SCRATCH-CARD-MODULE-PLAN.md`](plans/SCRATCH-CARD-MODULE-PLAN.md) | Scratch-card module (port of the inherited Firebase app): living plan — decisions, phases, hour estimates, status |
 | [`OFF-PORTAL-PAYMENTS-DESIGN.md`](plans/OFF-PORTAL-PAYMENTS-DESIGN.md) | Register of payments made outside the portal (fund, payouts, payments report, TDS; double-payment guard) |
 | [`CREDIT-BATCH-EVIDENCE-B1.md`](plans/CREDIT-BATCH-EVIDENCE-B1.md) | Audit-evidence attachments on credit/payout batches |
 | [`UPLOAD-NEGATIVE-DEDUCTIONS-DESIGN.md`](plans/UPLOAD-NEGATIVE-DEDUCTIONS-DESIGN.md) | Credits upload: negative POINTS deduct from the wallet (per-client switch, Bajaj); ledger path, undo, reports |
