@@ -36,11 +36,11 @@ const CAMPAIGN = {
 };
 const LOOKUP = {
   outletCode: '123456', exists: true, inList: true, name: 'Ravi Stores', nameLocked: true, hasListMobile: true,
-  listMobileMasked: '••••3210', boundMobileMasked: null, club: null, capPerOutlet: null, cumulativeCases: '0', cardsIssued: 0,
+  listMobile: '9876543210', boundMobile: null, club: null, capPerOutlet: null, cumulativeCases: '0', cardsIssued: 0,
   format: { ok: true, reason: null, hint: null },
 };
 const VIEW = {
-  id: 'r1', ref: 'SC-PL25-000001', createdAt: '', outletCode: '123456', outletName: 'Ravi Stores', inList: true, maskedMobile: '••••3210',
+  id: 'r1', ref: 'SC-PL25-000001', createdAt: '', outletCode: '123456', outletName: 'Ravi Stores', inList: true, mobile: '9876543210',
   club: { id: 'g', name: 'Gold' }, cardCount: 2, casesBefore: '0', casesAfter: '25', outletProgress: 'LINK_SENT', linkIssuedAt: '', linkSendCount: 1,
   delivery: [
     { channel: 'WHATSAPP', status: 'SENT', error: null, at: '', neverSent: false },
@@ -58,8 +58,8 @@ beforeEach(() => {
   api.campaigns.mockResolvedValue({ ok: true, data: { campaigns: [CAMPAIGN] } });
   api.mine.mockResolvedValue({ ok: true, data: { items: [], nextCursor: null } });
   outlets.lookup.mockResolvedValue({ ok: true, data: LOOKUP });
-  api.sendOtp.mockResolvedValue({ ok: true, data: { sent: true, maskedMobile: '••••3210', expiresInSeconds: 600, resendAfterSeconds: 30 } });
-  api.verifyOtp.mockResolvedValue({ ok: true, data: { verified: true, otpRef: 'otp1', maskedMobile: '••••3210', validForSeconds: 900 } });
+  api.sendOtp.mockResolvedValue({ ok: true, data: { sent: true, mobile: '9876543210', expiresInSeconds: 600, resendAfterSeconds: 30 } });
+  api.verifyOtp.mockResolvedValue({ ok: true, data: { verified: true, otpRef: 'otp1', mobile: '9876543210', validForSeconds: 900 } });
   api.quote.mockResolvedValue({
     ok: true,
     data: { ok: true, code: null, message: null, club: { id: 'g', name: 'Gold', capPerOutlet: 3 }, cardCount: 2, entitlement: 2, alreadyIssued: 0, mobileIssued: 0, limitedBy: 'BAND', casesBefore: '0', casesAfter: '25', youHold: 5 },
@@ -73,10 +73,10 @@ async function throughOtp() {
   await screen.findByLabelText(/Outlet ID/);
   type(/Outlet ID/, '123456');
   fireEvent.click(await screen.findByRole('button', { name: 'Look up' }));
-  await screen.findByText(/Registered mobile ••••3210 — the OTP must go to that number/);
+  await screen.findByText(/Registered mobile 9876543210 — the OTP must go to that number/);
   type(/Outlet mobile number/, '9876543210');
   fireEvent.click(screen.getByRole('button', { name: 'Send OTP' }));
-  await screen.findByLabelText(/OTP sent to ••••3210/);
+  await screen.findByLabelText(/OTP sent to 9876543210/);
   type(/OTP sent to/, '123456');
   fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
   await screen.findByText(/Mobile verified/);
@@ -112,10 +112,21 @@ describe('/scratch/redeem', () => {
     expect(body.outletName).toBeUndefined(); // name locked from the list
     expect(body.idempotencyKey).toMatch(/.{8,}/);
     expect(document.body.textContent).not.toMatch(/₹/);
+    // F-e (owner 2026-11-30): staff see the outlet mobile in FULL — on the confirmation ref line too, never masked.
+    expect(screen.getByText(/Ref SC-PL25-000001 · mobile 9876543210/)).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/••••/);
+  });
+
+  it('F-c: the outlet-ID hint is the human description from the server, never a regex', async () => {
+    render(<ScratchRedeemPage />);
+    const input = await screen.findByLabelText(/Outlet ID/);
+    expect(screen.getByText('Format: 5–10 digits')).toBeTruthy();
+    expect(input).toHaveAttribute('placeholder', '5–10 digits');
+    expect(document.body.textContent).not.toMatch(/matching|\\d/);
   });
 
   it('shows the server refusal verbatim (M4 mismatch) and sends nothing further', async () => {
-    api.sendOtp.mockResolvedValue({ ok: false, status: 409, message: "This outlet's registered mobile is ••••3210 — the OTP must go to that number." });
+    api.sendOtp.mockResolvedValue({ ok: false, status: 409, message: "This outlet's registered mobile is 9876543210 — the OTP must go to that number." });
     render(<ScratchRedeemPage />);
     await screen.findByLabelText(/Outlet ID/);
     type(/Outlet ID/, '123456');
@@ -166,6 +177,7 @@ describe('/scratch/redeem', () => {
     render(<ScratchRedeemPage />);
     expect(await screen.findByText('SMS: Failed')).toBeTruthy();
     expect(screen.getByText('WhatsApp: Sent')).toBeTruthy();
+    expect(screen.getByText(/SC-PL25-000001 · Gold · 2 card\(s\) · 9876543210 ·/)).toBeTruthy(); // full mobile (F-e)
     fireEvent.click(screen.getByRole('button', { name: 'Send a new link' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Send new link' }));
     expect(await screen.findByText(/sent to the outlet on every channel/)).toBeTruthy();

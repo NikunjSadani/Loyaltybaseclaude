@@ -151,12 +151,18 @@ function ScratchShell({ children }: { children: React.ReactNode }) {
             </div>
           </div>
         </header>
-        <main className="flex-1 pb-24 px-4 py-5 max-w-5xl mx-auto w-full">
+        <main className="flex-1 pb-24 lg:pb-8 px-4 py-5 max-w-5xl mx-auto w-full">
           {body}
           <SiteFooter />
         </main>
       </div>
-      {nav.length > 0 && <NavBottom items={nav} />}
+      {/* Phone bottom nav — mobile only (F-b): the Sidebar is `hidden lg:flex`, so at lg+ the side menu is the nav and
+          this wrapper hides the fixed bar (display:none hides its fixed child too). Shared NavBottom left untouched. */}
+      {nav.length > 0 && (
+        <div className="lg:hidden" data-testid="scratch-bottom-nav-mobile">
+          <NavBottom items={nav} />
+        </div>
+      )}
     </div>
   );
 }

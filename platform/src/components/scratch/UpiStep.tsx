@@ -233,6 +233,9 @@ export function UpiStep({
           <input
             id="sc-accept-terms"
             type="checkbox"
+            // Walkthrough #2 F-f: the link inside the label is left out of the computed name by some engines ("I agree
+            // to the ."), so the full name is given explicitly. The visible label + link are unchanged.
+            aria-label="I agree to the Terms and Conditions"
             checked={acceptTerms}
             onChange={(e) => setAcceptTerms(e.target.checked)}
             className="mt-1 h-5 w-5 shrink-0 accent-purple-700"

@@ -80,4 +80,9 @@ export interface ScratchCampaignSettings {
   otp?: { msg91TemplateId: string };
   whatsapp?: Partial<Record<ScratchWhatsappKind, ScratchWhatsappTemplate>>;
   sms?: { link?: ScratchSmsLinkTemplate };
+  /**
+   * Sample outlet IDs entered with the outlet-ID format — shown as examples when the pattern can't be put in words
+   * (F-c). SERVER-OWNED: set from `outletIdSamples` on a format save, kept on a settings save; a client copy is ignored.
+   */
+  outletIdSamples?: string[];
 }

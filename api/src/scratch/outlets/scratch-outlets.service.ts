@@ -90,6 +90,8 @@ interface CampaignRow {
   outletIdPattern: string | null;
   outletIdMinLen: number | null;
   outletIdMaxLen: number | null;
+  /** Read only for settings.outletIdSamples (the format hint's examples, F-c). */
+  settings?: unknown;
 }
 
 @Injectable()
@@ -121,7 +123,7 @@ export class ScratchOutletsService {
   private async campaign(db: Db, clientId: string, campaignId: string): Promise<CampaignRow> {
     const c = await db.scratchCampaign.findFirst({
       where: { id: campaignId, clientId },
-      select: { id: true, clientId: true, code: true, name: true, outletIdPattern: true, outletIdMinLen: true, outletIdMaxLen: true },
+      select: { id: true, clientId: true, code: true, name: true, outletIdPattern: true, outletIdMinLen: true, outletIdMaxLen: true, settings: true },
     });
     if (!c) throw new NotFoundException('Campaign not found');
     return c;
@@ -557,8 +559,9 @@ export class ScratchOutletsService {
       name: o?.name ?? null,
       nameLocked: o?.nameSource === 'UPLOAD',
       hasListMobile: !!o?.uploadMobile,
-      listMobileMasked: maskMobile(o?.uploadMobile ?? null),
-      boundMobileMasked: maskMobile(o?.boundMobile ?? null),
+      // In FULL — owner decision 2026-11-30 (plan §2, walkthrough #2 F-e): staff see the outlet mobile unmasked.
+      listMobile: o?.uploadMobile ?? null,
+      boundMobile: o?.boundMobile ?? null,
       club: o?.club ? { id: o.club.id, name: o.club.name } : null,
       capPerOutlet: o?.club?.capPerOutlet ?? null,
       cumulativeCases: o ? o.cumulativeCases.toString() : '0',

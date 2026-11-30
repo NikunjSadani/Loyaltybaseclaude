@@ -160,6 +160,9 @@ describe('ScratchMicrosite — details → opened → UPI', () => {
     expect(terms.id).not.toBe(consent.id);
     // the T&C link still points at the campaign's terms URL
     expect(screen.getByRole('link', { name: /terms and conditions/i })).toHaveAttribute('href', 'https://example.com/terms');
+    // F-f: the exact accessible name (never "I agree to the ." without the link text)
+    expect(screen.getByRole('checkbox', { name: 'I agree to the Terms and Conditions' })).toBe(terms);
+    expect(terms).toHaveAccessibleName('I agree to the Terms and Conditions');
 
     // only T&C ticked → disabled
     fireEvent.click(terms);

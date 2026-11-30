@@ -14,6 +14,79 @@ export interface OutletIdFormat {
   pattern?: string | null;
   minLen?: number | null;
   maxLen?: number | null;
+  /** The sample IDs entered when the format was saved (kept in campaign settings.outletIdSamples) — shown as examples. */
+  samples?: string[] | null;
+}
+
+/** How many sample IDs are kept / shown. */
+export const OUTLET_ID_SAMPLES_KEPT = 5;
+const SAMPLES_SHOWN = 3;
+
+/** Trim, drop blanks + duplicates, keep the first few (the samples stored with the format). */
+export function cleanOutletIdSamples(samples: readonly unknown[] | null | undefined): string[] {
+  const out: string[] = [];
+  for (const s of samples ?? []) {
+    const v = String(s ?? '').trim();
+    if (v && v.length <= OUTLET_ID_HARD_MAX && !out.includes(v)) out.push(v);
+    if (out.length >= OUTLET_ID_SAMPLES_KEPT) break;
+  }
+  return out;
+}
+
+/** The stored sample IDs from a campaign's settings JSON (defensive — anything malformed reads as none). */
+export function outletIdSamplesOf(settings: unknown): string[] {
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return [];
+  const raw = (settings as Record<string, unknown>).outletIdSamples;
+  return Array.isArray(raw) ? cleanOutletIdSamples(raw.filter((s): s is string => typeof s === 'string')) : [];
+}
+
+/** Character classes we can name in plain words: [singular, plural]. */
+const CLASS_WORDS: Record<string, [string, string]> = {
+  '\\d': ['digit', 'digits'],
+  '[0-9]': ['digit', 'digits'],
+  '[A-Z]': ['capital letter', 'capital letters'],
+  '[a-z]': ['small letter', 'small letters'],
+  '[A-Za-z]': ['letter', 'letters'],
+  '[a-zA-Z]': ['letter', 'letters'],
+  '[A-Z0-9]': ['capital letter or digit', 'capital letters or digits'],
+  '[0-9A-Z]': ['capital letter or digit', 'capital letters or digits'],
+  '[A-Za-z0-9]': ['letter or digit', 'letters or digits'],
+  '[a-zA-Z0-9]': ['letter or digit', 'letters or digits'],
+  '[0-9A-Za-z]': ['letter or digit', 'letters or digits'],
+  '[0-9a-zA-Z]': ['letter or digit', 'letters or digits'],
+};
+
+/** Optional literal prefix (letters / digits / - / _), ONE nameable class, optional quantifier — nothing else. */
+const SIMPLE_PATTERN = /^([A-Za-z0-9_-]*)(\\d|\[[^\]\\]+\])(?:\{(\d+)(?:(,)(\d*))?\}|(\+))?$/;
+
+/** "5–10 digits" / '"OUT" followed by 5 digits' for a simple pattern (length bounds folded in); null otherwise. */
+function describeSimplePattern(pattern: string, minLen: number | null, maxLen: number | null): string | null {
+  const m = SIMPLE_PATTERN.exec(pattern);
+  if (!m) return null;
+  const [, prefix, cls, nStr, comma, mStr, plus] = m;
+  const words = CLASS_WORDS[cls];
+  if (!words) return null;
+  let lo: number;
+  let hi: number | null;
+  if (plus) [lo, hi] = [1, null];
+  else if (nStr === undefined) [lo, hi] = [1, 1];
+  else if (!comma) [lo, hi] = [Number(nStr), Number(nStr)];
+  else [lo, hi] = [Number(nStr), mStr ? Number(mStr) : null];
+  const p = prefix.length;
+  if (minLen != null) lo = Math.max(lo, minLen - p);
+  if (maxLen != null) hi = hi == null ? maxLen - p : Math.min(hi, maxLen - p);
+  if (lo < 1 || (hi != null && hi < lo)) return null;
+  const [one, many] = words;
+  const count =
+    hi === lo ? `${lo} ${lo === 1 ? one : many}` : hi == null ? (lo === 1 ? `one or more ${many}` : `at least ${lo} ${many}`) : `${lo}–${hi} ${many}`;
+  return prefix ? `"${prefix}" followed by ${count}` : count;
+}
+
+function lengthText(minLen: number | null, maxLen: number | null): string | null {
+  if (minLen != null && maxLen != null) return minLen === maxLen ? `${minLen} characters` : `${minLen}–${maxLen} characters`;
+  if (minLen != null) return `at least ${minLen} characters`;
+  if (maxLen != null) return `at most ${maxLen} characters`;
+  return null;
 }
 
 /** True when the pattern contains a numbered (`\1`) or named (`\k<x>`) back-reference. */
@@ -32,14 +105,23 @@ export function compileOutletIdPattern(pattern: string): RegExp {
   return new RegExp(`^(?:${pattern})$`);
 }
 
-/** Human description of the format, for hints and 422 messages. */
+/**
+ * Human description of the format, for every hint and 422 message (THE single source — the outlet upload, the rep
+ * redeem screen and the setup screen all use it). NEVER shows the raw pattern (runtime walkthrough #2 F-c):
+ * a simple pattern is put in words ("5–10 digits"); anything else shows the campaign's sample IDs
+ * ("e.g. 12345, 1234567890") or, when none are on file, an honest generic text.
+ */
 export function describeOutletIdFormat(fmt: OutletIdFormat): string {
-  const parts: string[] = [];
-  if (fmt.minLen != null && fmt.maxLen != null) parts.push(`${fmt.minLen}–${fmt.maxLen} characters`);
-  else if (fmt.minLen != null) parts.push(`at least ${fmt.minLen} characters`);
-  else if (fmt.maxLen != null) parts.push(`at most ${fmt.maxLen} characters`);
-  if (fmt.pattern) parts.push(`matching ${fmt.pattern}`);
-  return parts.length ? parts.join(', ') : 'any outlet ID up to 40 characters';
+  const minLen = fmt.minLen ?? null;
+  const maxLen = fmt.maxLen ?? null;
+  const len = lengthText(minLen, maxLen);
+  const pattern = fmt.pattern?.trim() || null;
+  if (!pattern) return len ?? 'any outlet ID up to 40 characters';
+  const simple = describeSimplePattern(pattern, minLen, maxLen);
+  if (simple) return simple;
+  const samples = cleanOutletIdSamples(fmt.samples).slice(0, SAMPLES_SHOWN);
+  if (samples.length) return `${len ? `${len}, ` : ''}e.g. ${samples.join(', ')}`;
+  return len ? `${len}, in the campaign's own outlet-ID format` : "the campaign's own outlet-ID format";
 }
 
 /** Returns null when the ID is acceptable, else the human reason. */

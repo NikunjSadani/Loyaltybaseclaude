@@ -6,7 +6,7 @@
  * caps per outlet and per mobile, the rep's own held cards).
  *
  * Steps: outlet ID → look up (name locked when it came from the list; "not in list" otherwise; registered mobile
- * shown masked — M4) → mobile + Send OTP / Verify → cumulative cases → Check cards (club + card count) → Submit & send
+ * shown IN FULL — M4; owner 2026-11-30 F-e) → mobile + Send OTP / Verify → cumulative cases → Check cards (club + card count) → Submit & send
  * link → per-channel result (green only when every channel really sent; any failure named, with "Send a new link").
  * Changing the outlet clears the mobile, OTP and quote; changing the mobile clears the OTP and quote (D7).
  * SALES never see an amount or the outlet link (design §8.2). Below the form: the rep's own redemptions with the
@@ -225,7 +225,7 @@ export default function ScratchRedeemPage() {
       setOtpError(r.message);
       return;
     }
-    setOtpSentTo(r.data.maskedMobile);
+    setOtpSentTo(r.data.mobile);
     setOtpRef(null);
     setOtp('');
     setCooldown(r.data.resendAfterSeconds);
@@ -397,11 +397,11 @@ export default function ScratchRedeemPage() {
                   {lookup.hasListMobile && (
                     <p className="text-gray-700">
                       <Lock className="w-3.5 h-3.5 inline mr-1" aria-hidden="true" />
-                      Registered mobile {lookup.listMobileMasked} — the OTP must go to that number.
+                      Registered mobile {lookup.listMobile} — the OTP must go to that number.
                     </p>
                   )}
-                  {!lookup.hasListMobile && lookup.boundMobileMasked && (
-                    <p className="text-gray-700">Linked to mobile {lookup.boundMobileMasked} for this campaign.</p>
+                  {!lookup.hasListMobile && lookup.boundMobile && (
+                    <p className="text-gray-700">Linked to mobile {lookup.boundMobile} for this campaign.</p>
                   )}
                   {lookup.nameLocked ? (
                     <p className="text-gray-900">
@@ -528,7 +528,7 @@ export default function ScratchRedeemPage() {
               {result.redemption.cardCount} {result.redemption.club.name} card(s) given to {result.redemption.outletName ?? result.redemption.outletCode}
             </CardTitle>
             <CardDescription>
-              Ref {result.redemption.ref} · mobile {result.redemption.maskedMobile}
+              Ref {result.redemption.ref} · mobile {result.redemption.mobile}
               {result.redemption.inList ? '' : ' · not in list'}
               {result.replayed ? ' · this redemption was already saved — showing it again' : ''}
             </CardDescription>
@@ -573,7 +573,7 @@ export default function ScratchRedeemPage() {
                         )}
                       </p>
                       <p className="text-gray-600">
-                        {r.ref} · {r.club.name} · {r.cardCount} card(s) · {r.maskedMobile} · {PROGRESS_LABEL[r.outletProgress]}
+                        {r.ref} · {r.club.name} · {r.cardCount} card(s) · {r.mobile} · {PROGRESS_LABEL[r.outletProgress]}
                       </p>
                       <div className="flex flex-wrap gap-1 mt-1">
                         {r.delivery.length === 0 && <Badge variant="danger">No link message recorded</Badge>}

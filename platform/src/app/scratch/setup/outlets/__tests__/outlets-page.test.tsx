@@ -31,7 +31,7 @@ const PREVIEW = {
   fileName: 'outlets.xlsx',
   fileSha256: 'a'.repeat(64),
   campaign: { id: 'c1', code: 'DIW', name: 'Diwali' },
-  formatHint: 'matching \\d{5,10}',
+  formatHint: '5–10 digits', // the server's human description (walkthrough #2 F-c) — never the raw pattern
   rowsInFile: 6,
   blankRows: 0,
   counts: { new: 1, update: 1, unchanged: 0, rejected: 3, conflict: 1, warnings: 1, kept: 0, kycLinked: 1 },

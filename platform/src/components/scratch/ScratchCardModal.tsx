@@ -92,6 +92,21 @@ export function ScratchCardModal({
 
   const revealed = phase.kind === 'revealed';
   const busy = phase.kind === 'revealing';
+  /** The result is final (amount shown, or revealed elsewhere): the coating must be gone completely. */
+  const uncovered = revealed || phase.kind === 'raced';
+
+  // Walkthrough #2 F-d: on reveal, wipe EVERY remaining coating pixel (incl. the "Scratch here!" text) so nothing can
+  // overlap "You won ₹X" — not only fade the canvas with a class. The fade + hide below is inline style, so it does not
+  // depend on any stylesheet.
+  useEffect(() => {
+    if (!uncovered) return;
+    drawing.current = false;
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext('2d');
+    if (!canvas || !ctx || typeof ctx.clearRect !== 'function') return;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+  }, [uncovered]);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
@@ -128,18 +143,26 @@ export function ScratchCardModal({
           <canvas
             ref={canvasRef}
             aria-hidden="true"
+            data-testid="scratch-coating"
+            data-state={uncovered ? 'cleared' : 'covered'}
             onPointerDown={(e) => {
+              if (uncovered) return;
               drawing.current = true;
               e.currentTarget.setPointerCapture?.(e.pointerId);
               scratchAt(e.clientX, e.clientY);
             }}
-            onPointerMove={(e) => drawing.current && scratchAt(e.clientX, e.clientY)}
+            onPointerMove={(e) => !uncovered && drawing.current && scratchAt(e.clientX, e.clientY)}
             onPointerUp={() => (drawing.current = false)}
             onPointerCancel={() => (drawing.current = false)}
-            className={`absolute inset-0 h-full w-full cursor-pointer rounded-xl transition-opacity duration-500 ${
-              revealed || phase.kind === 'raced' ? 'pointer-events-none opacity-0' : 'opacity-100'
-            }`}
-            style={{ touchAction: 'none' }}
+            className="absolute inset-0 h-full w-full cursor-pointer rounded-xl"
+            style={{
+              touchAction: 'none',
+              // Fade out, then take it out of view and hit-testing entirely once the fade is done.
+              opacity: uncovered ? 0 : 1,
+              visibility: uncovered ? 'hidden' : 'visible',
+              pointerEvents: uncovered ? 'none' : 'auto',
+              transition: uncovered ? 'opacity 400ms ease-out, visibility 0s linear 400ms' : 'none',
+            }}
           />
         </div>
 

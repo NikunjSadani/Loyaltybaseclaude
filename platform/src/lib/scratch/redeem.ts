@@ -35,7 +35,8 @@ export interface RedeemCampaign {
 
 export interface OtpSent {
   sent: boolean;
-  maskedMobile: string;
+  /** In FULL — owner decision 2026-11-30 (walkthrough #2 F-e): staff see the outlet mobile unmasked. */
+  mobile: string;
   expiresInSeconds: number;
   resendAfterSeconds: number;
 }
@@ -43,7 +44,8 @@ export interface OtpSent {
 export interface OtpVerified {
   verified: boolean;
   otpRef: string;
-  maskedMobile: string;
+  /** In FULL — owner decision 2026-11-30 (walkthrough #2 F-e): staff see the outlet mobile unmasked. */
+  mobile: string;
   validForSeconds: number;
 }
 
@@ -90,7 +92,8 @@ export interface RedemptionView {
   outletCode: string;
   outletName: string | null;
   inList: boolean;
-  maskedMobile: string;
+  /** In FULL — owner decision 2026-11-30 (walkthrough #2 F-e): staff see the outlet mobile unmasked. */
+  mobile: string;
   club: { id: string; name: string };
   cardCount: number;
   casesBefore: string;

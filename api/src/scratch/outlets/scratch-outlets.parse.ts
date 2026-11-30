@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto';
 import * as XLSX from 'xlsx';
 import { aoaToSheetSafe } from '../../common/xlsx';
 import { normaliseHeader, outletKeyOf, parsePhoneCell } from '../../off-portal-payments/off-portal-payments.parse';
+import { describeOutletIdFormat, outletIdSamplesOf } from '../setup/outlet-id-format';
 
 export const SCRATCH_OUTLET_TEMPLATE_HEADERS = ['Outlet ID', 'Outlet name', 'Mobile', 'Zone'] as const;
 
@@ -47,13 +48,15 @@ export interface OutletIdFormatSource {
   outletIdPattern: string | null;
   outletIdMinLen: number | null;
   outletIdMaxLen: number | null;
+  /** Campaign settings JSON — only `outletIdSamples` is read (examples for a pattern that can't be put in words). */
+  settings?: unknown;
 }
 
 export interface OutletIdFormat {
   re: RegExp | null;
   min: number | null;
   max: number | null;
-  /** Human hint, e.g. "6–8 characters, matching \d{5,10}". Null when no format is set. */
+  /** Human hint, e.g. "6–8 digits" (describeOutletIdFormat — never the raw pattern). Null when no format is set. */
   hint: string | null;
 }
 
@@ -73,12 +76,12 @@ export function compileOutletIdFormat(src: OutletIdFormatSource): OutletIdFormat
   }
   const min = src.outletIdMinLen ?? null;
   const max = src.outletIdMaxLen ?? null;
-  const parts: string[] = [];
-  if (min != null && max != null) parts.push(min === max ? `${min} characters` : `${min}–${max} characters`);
-  else if (min != null) parts.push(`at least ${min} characters`);
-  else if (max != null) parts.push(`at most ${max} characters`);
-  if (pattern) parts.push(`matching ${pattern}`);
-  return { re, min, max, hint: parts.length ? parts.join(', ') : null };
+  // One human description for every screen (F-c) — never the raw pattern; null when no format is set.
+  const hint =
+    pattern || min != null || max != null
+      ? describeOutletIdFormat({ pattern, minLen: min, maxLen: max, samples: outletIdSamplesOf(src.settings) })
+      : null;
+  return { re, min, max, hint };
 }
 
 /** null = OK; else the reason. Length bounds are checked before the pattern (design §2.3). */

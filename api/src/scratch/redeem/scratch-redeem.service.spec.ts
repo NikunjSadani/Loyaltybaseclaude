@@ -68,7 +68,8 @@ describe('ScratchRedeemService — OTP + guards', () => {
   it('sends the OTP with the campaign template, bound to rep + campaign + outlet, and logs the send', async () => {
     const t = setup();
     const r = await send(t);
-    expect(r).toMatchObject({ sent: true, maskedMobile: '••••3210' });
+    expect(r).toMatchObject({ sent: true, mobile: '9876543210' }); // in FULL to staff (owner 2026-11-30, F-e)
+    expect(r).not.toHaveProperty('maskedMobile');
     expect(t.msg91.sendOtp).toHaveBeenCalledWith('9876543210', expect.stringMatching(/^\d{6}$/), 'SMS', 'otp-scratch');
     expect(t.prisma.otpCode.create.mock.calls[0][0].data).toMatchObject({
       userId: 'u-rep',
@@ -84,12 +85,12 @@ describe('ScratchRedeemService — OTP + guards', () => {
 
   it('M4: a listed mobile must be the OTP mobile (clear refusal)', async () => {
     const t = setup({ outlet: { outletCode: '123456', uploadMobile: '9000000001', boundMobile: null } });
-    await expect(send(t)).rejects.toThrow("This outlet's registered mobile is ••••0001 — the OTP must go to that number.");
+    await expect(send(t)).rejects.toThrow("This outlet's registered mobile is 9000000001 — the OTP must go to that number.");
     expect(t.msg91.sendOtp).not.toHaveBeenCalled();
   });
 
   it('binding: outlet bound to another mobile, or mobile bound / listed to another outlet', async () => {
-    await expect(send(setup({ outlet: { uploadMobile: null, boundMobile: '9000000002' } }))).rejects.toThrow(/already linked to mobile ••••0002/);
+    await expect(send(setup({ outlet: { uploadMobile: null, boundMobile: '9000000002' } }))).rejects.toThrow(/already linked to mobile 9000000002/);
     await expect(send(setup({ outlet: null, other: { outletCode: '777777', boundMobile: '9876543210' } }))).rejects.toThrow(/already linked to outlet 777777/);
     await expect(send(setup({ outlet: null, other: { outletCode: '888888', boundMobile: null } }))).rejects.toThrow(/registered mobile of outlet 888888/);
   });
@@ -174,5 +175,20 @@ describe('ScratchRedeemService — OTP + guards', () => {
       id: 'r1', campaignId: 'c1', outletMobile: '9876543210', outletProgress: 'LINK_SENT', redeemedBySalesUserId: 'su-elsewhere', ref: 'SC-PL25-000001', linkSendCount: 1,
     });
     await expect(t.svc.resend({ ...REP, role: 'SALES_SO' } as never, 'r1', {})).rejects.toThrow(ForbiddenException);
+  });
+});
+
+describe('ScratchRedeemService — campaigns picker: human outlet-ID hint (walkthrough #2 F-c)', () => {
+  it('the preset reads "5–10 digits"; an odd pattern shows the stored sample IDs — never the regex', async () => {
+    const t = setup();
+    const base = { id: 'c1', code: 'PL25', name: 'Pilot', startsAt: new Date(now - 86_400_000), endsAt: new Date(now + 86_400_000), redemptionOn: true, outletIdMinLen: null, outletIdMaxLen: null, clubs: [] };
+    (t.prisma.scratchCampaign as Record<string, unknown>).findMany = jest.fn().mockResolvedValue([
+      { ...base, outletIdPattern: '\\d{5,10}', settings: {} },
+      { ...base, id: 'c2', outletIdPattern: '(AB|CD)\\d{4}', settings: { outletIdSamples: ['AB1234', 'CD9876'] } },
+    ]);
+    (t.prisma.scratchCard as Record<string, unknown>).groupBy = jest.fn().mockResolvedValue([]);
+    const r = await t.svc.campaigns(REP as never);
+    expect(r.campaigns.map((c) => c.outletIdHint)).toEqual(['5–10 digits', 'e.g. AB1234, CD9876']);
+    expect(JSON.stringify(r)).not.toContain('matching');
   });
 });

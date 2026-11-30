@@ -192,6 +192,38 @@ describe('ScratchSetupService — campaigns', () => {
     const p = makePrisma({ campaign: campaign() });
     await expect(svc(p).updateCampaign(user, 'c1', { outletIdPattern: '\\d{5}', outletIdSamples: ['ABCDE'] }, 'https://x')).rejects.toThrow(/ABCDE/);
   });
+
+  describe('outlet-ID sample IDs are kept for the human format text (F-c)', () => {
+    it('create stores the samples in settings.outletIdSamples and the format text never shows the regex', async () => {
+      const p = makePrisma({});
+      const v = await svc(p).createCampaign(user, {
+        code: 'PL25', name: 'x', startDate: '2026-12-01', endDate: '2026-12-31', cardPrefix: 'PL',
+        outletIdPattern: '(AB|CD)\\d{4}', outletIdSamples: [' AB1234 ', 'CD9876'],
+      });
+      expect(p.scratchCampaign.create.mock.calls[0][0].data.settings.outletIdSamples).toEqual(['AB1234', 'CD9876']);
+      expect(v.outletIdFormatText).toBe('e.g. AB1234, CD9876');
+    });
+
+    it('the preset reads "5–10 digits"', async () => {
+      const p = makePrisma({ campaign: campaign({ outletIdPattern: '\\d{5,10}' }) });
+      const r = await svc(p).getCampaign('pladisindia', 'c1', 'https://x');
+      expect(r.campaign.outletIdFormatText).toBe('5–10 digits');
+    });
+
+    it('a settings-only save keeps the stored samples (a client copy is ignored)', async () => {
+      const p = makePrisma({ campaign: campaign({ outletIdPattern: '(AB|CD)\\d{4}', settings: { outletIdSamples: ['AB1234'] } }) });
+      await svc(p).updateCampaign(user, 'c1', { settings: { productLabel: 'Biscuits', outletIdSamples: ['HACK'] } as never }, 'https://x');
+      expect(p.scratchCampaign.update.mock.calls[0][0].data.settings).toEqual({ productLabel: 'Biscuits', outletIdSamples: ['AB1234'] });
+    });
+
+    it('a format save replaces the samples; clearing the pattern drops them', async () => {
+      const p = makePrisma({ campaign: campaign({ outletIdPattern: '(AB|CD)\\d{4}', settings: { productLabel: 'B', outletIdSamples: ['AB1234'] } }) });
+      await svc(p).updateCampaign(user, 'c1', { outletIdPattern: '(XY)\\d{2}', outletIdSamples: ['XY12'] }, 'https://x');
+      expect(p.scratchCampaign.update.mock.calls[0][0].data.settings).toEqual({ productLabel: 'B', outletIdSamples: ['XY12'] });
+      await svc(p).updateCampaign(user, 'c1', { outletIdPattern: null }, 'https://x');
+      expect(p.scratchCampaign.update.mock.calls[1][0].data.settings).toEqual({ productLabel: 'B' });
+    });
+  });
 });
 
 describe('ScratchSetupService — switch (§5.1 switch-on checks)', () => {

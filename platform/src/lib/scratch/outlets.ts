@@ -112,8 +112,9 @@ export interface ScratchOutletLookup {
   name: string | null;
   nameLocked: boolean;
   hasListMobile: boolean;
-  listMobileMasked: string | null;
-  boundMobileMasked: string | null;
+  /** In FULL — owner decision 2026-11-30 (walkthrough #2 F-e): staff see the outlet mobile unmasked. */
+  listMobile: string | null;
+  boundMobile: string | null;
   club: { id: string; name: string } | null;
   capPerOutlet: number | null;
   cumulativeCases: string;

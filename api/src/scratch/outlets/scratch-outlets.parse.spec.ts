@@ -54,6 +54,20 @@ describe('outlet-ID format (OQ-8)', () => {
     expect(checkOutletIdFormat('12345X', f)).toMatch(/format/);
   });
 
+  it('the hint is human (F-c): words for a simple pattern, the stored sample IDs otherwise — never the regex', () => {
+    expect(compileOutletIdFormat({ outletIdPattern: '\\d{5,10}', outletIdMinLen: null, outletIdMaxLen: null }).hint).toBe('5–10 digits');
+    expect(compileOutletIdFormat({ outletIdPattern: '\\d{5,10}', outletIdMinLen: 6, outletIdMaxLen: 8 }).hint).toBe('6–8 digits');
+    const odd = compileOutletIdFormat({
+      outletIdPattern: '(AB|CD)\\d{4}',
+      outletIdMinLen: null,
+      outletIdMaxLen: null,
+      settings: { outletIdSamples: ['AB1234', 'CD9876'] },
+    });
+    expect(odd.hint).toBe('e.g. AB1234, CD9876');
+    expect(checkOutletIdFormat('XY1234', odd)).toContain('(e.g. AB1234, CD9876)');
+    expect(NO_FORMAT.hint).toBeNull();
+  });
+
   it('refuses an unusable stored pattern instead of passing every row', () => {
     expect(() => compileOutletIdFormat({ outletIdPattern: '([a-z', outletIdMinLen: null, outletIdMaxLen: null })).toThrow(/format/);
   });
@@ -66,7 +80,8 @@ describe('buildScratchOutletTemplate', () => {
     const first = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets[wb.SheetNames[0]], { header: 1 });
     expect(first[0]).toEqual([...SCRATCH_OUTLET_TEMPLATE_HEADERS]);
     const help = JSON.stringify(XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[1]], { header: 1 }));
-    expect(help).toContain('\\\\d{5,10}');
+    expect(help).toContain('Format for this campaign: 5–10 digits.');
+    expect(help).not.toContain('\\\\d'); // never the raw pattern (F-c)
   });
 });
 

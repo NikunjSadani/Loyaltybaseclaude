@@ -123,7 +123,8 @@ export interface ScratchRedemptionView {
   outletCode: string;
   outletName: string | null;
   inList: boolean;
-  maskedMobile: string;
+  /** In FULL — owner decision 2026-11-30 (plan §2, walkthrough #2 F-e): staff see the outlet mobile unmasked. */
+  mobile: string;
   club: { id: string; name: string };
   cardCount: number;
   casesBefore: string;
@@ -219,12 +220,12 @@ export class ScratchRedeemService {
   private async assertBinding(db: Db, clientId: string, campaignId: string, outletKey: string, outlet: OutletRow | null, mobile: string) {
     if (outlet?.uploadMobile && outlet.uploadMobile !== mobile) {
       throw new ConflictException(
-        `This outlet's registered mobile is ${maskMobile(outlet.uploadMobile)} — the OTP must go to that number.`,
+        `This outlet's registered mobile is ${outlet.uploadMobile} — the OTP must go to that number.`,
       );
     }
     if (outlet?.boundMobile && outlet.boundMobile !== mobile) {
       throw new ConflictException(
-        `This outlet is already linked to mobile ${maskMobile(outlet.boundMobile)} for this campaign — use that number.`,
+        `This outlet is already linked to mobile ${outlet.boundMobile} for this campaign — use that number.`,
       );
     }
     const other = await db.scratchOutlet.findFirst({
@@ -358,14 +359,14 @@ export class ScratchRedeemService {
       });
       if (recent.length >= SCRATCH_OTP_MAX_SENDS_PER_WINDOW) {
         throw new HttpException(
-          `Too many OTPs sent to ${maskMobile(mobile)} in the last hour (${SCRATCH_OTP_MAX_SENDS_PER_WINDOW}). Try again later.`,
+          `Too many OTPs sent to ${mobile} in the last hour (${SCRATCH_OTP_MAX_SENDS_PER_WINDOW}). Try again later.`,
           HttpStatus.TOO_MANY_REQUESTS,
         );
       }
       const last = recent[0]?.createdAt.getTime();
       if (last && now - last < SCRATCH_OTP_COOLDOWN_MS) {
         const wait = Math.ceil((SCRATCH_OTP_COOLDOWN_MS - (now - last)) / 1000);
-        throw new HttpException(`An OTP was just sent to ${maskMobile(mobile)}. Wait ${wait} seconds before sending another.`, HttpStatus.TOO_MANY_REQUESTS);
+        throw new HttpException(`An OTP was just sent to ${mobile}. Wait ${wait} seconds before sending another.`, HttpStatus.TOO_MANY_REQUESTS);
       }
     }
 
@@ -394,13 +395,13 @@ export class ScratchRedeemService {
       const reason = String((e as Error)?.message ?? e).slice(0, 400);
       await this.prisma.otpCode.updateMany({ where: { id: row.id }, data: { expiresAt: new Date() } });
       await this.recordOtpMessage(clientId, campaignId, mobile, templateId, user.sub, 'FAILED', reason);
-      throw new BadGatewayException(`The OTP could not be sent to ${maskMobile(mobile)}: ${reason}`);
+      throw new BadGatewayException(`The OTP could not be sent to ${mobile}: ${reason}`);
     }
     await captureOtpDeliveryHandle(this.prisma, row.id, sendRes);
     await this.recordOtpMessage(clientId, campaignId, mobile, templateId, user.sub, 'SENT', null, sendRes.requestId);
     return {
       sent: true,
-      maskedMobile: maskMobile(mobile),
+      mobile,
       expiresInSeconds: SCRATCH_OTP_TTL_MS / 1000,
       resendAfterSeconds: SCRATCH_OTP_COOLDOWN_MS / 1000,
     };
@@ -474,7 +475,7 @@ export class ScratchRedeemService {
       throw new BadRequestException(`Wrong OTP. ${remaining} attempt(s) left.`);
     }
     if (!(await markOtpUsed(this.prisma, rec.id))) throw new BadRequestException('OTP not found or expired — send a new OTP.');
-    return { verified: true, otpRef: rec.id, maskedMobile: maskMobile(mobile), validForSeconds: SCRATCH_OTP_VERIFIED_WINDOW_MS / 1000 };
+    return { verified: true, otpRef: rec.id, mobile, validForSeconds: SCRATCH_OTP_VERIFIED_WINDOW_MS / 1000 };
   }
 
   // ── Quote (entitlement preview) ───────────────────────────────────────────────────────────────────────────────────
@@ -871,7 +872,7 @@ export class ScratchRedeemService {
       outletCode: r.outlet.outletCode,
       outletName: r.outlet.name,
       inList: r.outlet.inList,
-      maskedMobile: maskMobile(r.outletMobile),
+      mobile: r.outletMobile,
       club: r.club,
       cardCount: r.cardCount,
       casesBefore: centsToCases(toCents(r.casesBefore)),

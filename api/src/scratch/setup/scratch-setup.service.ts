@@ -11,7 +11,18 @@ import { endOfIstDay, startOfIstDay } from '../../common/ist-date';
 import { campaignLiveState } from '../campaign-live';
 import { parseCampaignSettings, switchOnSettingsGaps, switchOnSettingsWarnings } from './campaign-settings';
 import { casesToHundredths, formatCases, unreachableBandWarnings, validateBands, validateCases, validateClubLadder } from './club-rules';
-import { describeOutletIdFormat, validateOutletIdFormat } from './outlet-id-format';
+import { cleanOutletIdSamples, describeOutletIdFormat, outletIdSamplesOf, validateOutletIdFormat } from './outlet-id-format';
+import type { ScratchCampaignSettings } from '../scratch.types';
+
+/**
+ * settings + the server-owned outletIdSamples (F-c): any client copy is dropped (parseCampaignSettings ignores it) and
+ * the given samples are set — or the key removed when there are none.
+ */
+function withOutletIdSamples(settings: unknown, samples: string[]): ScratchCampaignSettings {
+  const base = settings && typeof settings === 'object' && !Array.isArray(settings) ? { ...(settings as ScratchCampaignSettings) } : {};
+  delete base.outletIdSamples;
+  return samples.length ? { ...base, outletIdSamples: samples } : base;
+}
 import { loadScratchLinkPrefix } from './link-prefix';
 import type {
   CreateScratchCampaignDto,
@@ -60,7 +71,12 @@ export class ScratchSetupService {
       outletIdPattern: c.outletIdPattern,
       outletIdMinLen: c.outletIdMinLen,
       outletIdMaxLen: c.outletIdMaxLen,
-      outletIdFormatText: describeOutletIdFormat({ pattern: c.outletIdPattern, minLen: c.outletIdMinLen, maxLen: c.outletIdMaxLen }),
+      outletIdFormatText: describeOutletIdFormat({
+        pattern: c.outletIdPattern,
+        minLen: c.outletIdMinLen,
+        maxLen: c.outletIdMaxLen,
+        samples: outletIdSamplesOf(c.settings),
+      }),
       cardPrefix: c.cardPrefix,
       settings: c.settings,
       createdAt: c.createdAt.toISOString(),
@@ -195,7 +211,7 @@ export class ScratchSetupService {
             outletIdMinLen: fmt.minLen,
             outletIdMaxLen: fmt.maxLen,
             cardPrefix: dto.cardPrefix,
-            settings: parsed.settings as Prisma.InputJsonValue,
+            settings: withOutletIdSamples(parsed.settings, fmt.pattern ? cleanOutletIdSamples(dto.outletIdSamples) : []) as Prisma.InputJsonValue,
             createdById: user.sub,
           },
         });
@@ -237,6 +253,8 @@ export class ScratchSetupService {
           data.endsAt = endsAt;
         }
         const fmtTouched = dto.outletIdPattern !== undefined || dto.outletIdMinLen !== undefined || dto.outletIdMaxLen !== undefined;
+        // Sample IDs (F-c): replaced on a format save (dropped when the pattern is cleared), otherwise kept as stored.
+        let samples = outletIdSamplesOf(old.settings);
         if (fmtTouched) {
           const fmt = {
             pattern: dto.outletIdPattern !== undefined ? dto.outletIdPattern || null : old.outletIdPattern,
@@ -247,13 +265,17 @@ export class ScratchSetupService {
           data.outletIdPattern = fmt.pattern;
           data.outletIdMinLen = fmt.minLen;
           data.outletIdMaxLen = fmt.maxLen;
+          samples = fmt.pattern ? cleanOutletIdSamples(dto.outletIdSamples) : [];
         }
         let newSettings: unknown = old.settings;
         if (dto.settings !== undefined) {
           const parsed = parseCampaignSettings(dto.settings);
           problems.push(...parsed.errors);
           newSettings = parsed.settings;
-          data.settings = parsed.settings as Prisma.InputJsonValue;
+        }
+        if (dto.settings !== undefined || fmtTouched) {
+          newSettings = withOutletIdSamples(newSettings, samples);
+          data.settings = newSettings as Prisma.InputJsonValue;
         }
         if (problems.length) refuse('Campaign not saved:', problems);
         // A switched-ON campaign may not lose a required setting (it would break live sends silently).

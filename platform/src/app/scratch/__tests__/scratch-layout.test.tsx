@@ -110,6 +110,15 @@ describe('/scratch layout', () => {
     expect(screen.getByTestId('page')).toBeInTheDocument();
   });
 
+  it('the phone bottom nav is mobile-only: wrapped in lg:hidden (the Sidebar is hidden lg:flex), so desktop shows only the side menu', async () => {
+    roleRef.current = 'SALES_SO';
+    render(page());
+    await flush();
+    const wrapper = screen.getByTestId('bottom-nav').parentElement!;
+    expect(wrapper).toHaveAttribute('data-testid', 'scratch-bottom-nav-mobile');
+    expect(wrapper.className.split(/\s+/)).toContain('lg:hidden');
+  });
+
   it('/scratch/me refines the menu: a rep with nobody below gets no Allocate', async () => {
     roleRef.current = 'SALES_ISR';
     meRef.current = { ...ALL_NAV, allocate: false, setup: false };

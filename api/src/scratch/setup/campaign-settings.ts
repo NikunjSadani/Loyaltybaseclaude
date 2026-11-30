@@ -69,7 +69,9 @@ export function parseCampaignSettings(raw: unknown): { settings: ScratchCampaign
   const errors: string[] = [];
   const out: ScratchCampaignSettings = {};
   if (!isObj(raw)) return { settings: out, errors: ['Campaign settings must be an object.'] };
-  onlyKeys(raw, ['gradient', 'productLabel', 'termsUrl', 'payoutPromiseText', 'otp', 'whatsapp', 'sms'], 'Settings', errors);
+  // `outletIdSamples` is accepted but IGNORED here: it is server-owned (set by the outlet-ID format save, F-c), so a
+  // settings screen that echoes the stored object back never fails on it and can never overwrite it.
+  onlyKeys(raw, ['gradient', 'productLabel', 'termsUrl', 'payoutPromiseText', 'otp', 'whatsapp', 'sms', 'outletIdSamples'], 'Settings', errors);
 
   if (raw.gradient !== undefined) {
     if (!isObj(raw.gradient)) errors.push('Gradient must have "from" and "to" colours.');

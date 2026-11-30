@@ -241,20 +241,20 @@ describe('ScratchOutletsService — confirm', () => {
 });
 
 describe('ScratchOutletsService — lookup (redeem form)', () => {
-  it('returns name lock, masked list / bound mobile, club + counts — filtered by clientId + campaign', async () => {
+  it('returns name lock, FULL list / bound mobile (owner 2026-11-30, F-e), club + counts — filtered by clientId + campaign', async () => {
     const { svc, prisma } = makeService();
     prisma.scratchOutlet.findFirst.mockResolvedValue({
-      outletCode: '12345', name: 'Sharma', nameSource: 'UPLOAD', inList: true, uploadMobile: '9876543210', boundMobile: '9876543210',
+      outletCode: '12345', name: 'Sharma', nameSource: 'UPLOAD', inList: true, uploadMobile: '9876543210', boundMobile: '9876543211',
       cumulativeCases: { toString: () => '14.9' }, cardsIssued: 2, club: { id: 'c1', name: 'Gold', capPerOutlet: 4 },
     });
     const res = await svc.lookup(SALES, 'camp1', ' 12345 ');
     expect(prisma.scratchOutlet.findFirst.mock.calls[0][0].where).toEqual({ clientId: 'pladisindia', campaignId: 'camp1', outletCodeKey: '12345' });
     expect(res).toMatchObject({
-      exists: true, inList: true, name: 'Sharma', nameLocked: true, hasListMobile: true, listMobileMasked: '••••3210',
-      boundMobileMasked: '••••3210', club: { id: 'c1', name: 'Gold' }, capPerOutlet: 4, cumulativeCases: '14.9', cardsIssued: 2,
-      format: { ok: true },
+      exists: true, inList: true, name: 'Sharma', nameLocked: true, hasListMobile: true, listMobile: '9876543210',
+      boundMobile: '9876543211', club: { id: 'c1', name: 'Gold' }, capPerOutlet: 4, cumulativeCases: '14.9', cardsIssued: 2,
+      format: { ok: true, hint: '5–10 digits' },
     });
-    expect(JSON.stringify(res)).not.toContain('9876543210');
+    expect(JSON.stringify(res)).not.toContain('••••');
   });
 
   it('unknown outlet → exists:false, "not in list", with the format verdict', async () => {
