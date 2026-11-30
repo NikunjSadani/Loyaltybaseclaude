@@ -4,7 +4,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import {
-  fmtTarget, fmtAchieved, fmtTargetWithUnit, fmtAchievedWithUnit, fmtSoFar, displayPct, targetStatus, isTargetMet, formatTargetPair,
+  fmtTarget, fmtAchieved, fmtTargetWithUnit, fmtAchievedWithUnit, fmtSoFar, displayPct, targetStatus, isTargetMet, formatTargetPair, formatPairLine,
 } from '../target-display';
 
 describe('TD1 — rounding: targets UP, achievements DOWN, Indian grouping', () => {
@@ -269,5 +269,18 @@ describe('round-11/12 — relative float-noise tolerance (eps = 1e-12 x max(1,|t
     expect(fmtTarget(12_458_000_000.0001, 'INR')).toBe('₹12,45,80,00,000');
     expect(fmtAchieved(12.57, 'L')).toBe('12.5');
     expect(fmtTarget(150.25, 'L')).toBe('150.3');
+  });
+});
+
+describe('staging A1/B1 — formatPairLine never says "target —" or "/—"', () => {
+  it('target > 0 + no data → "No sales yet · target X"; no target + no data → "—"; data + no target → "so far"', () => {
+    expect(formatPairLine(null, 1000, 'INR')).toBe('No sales yet · target ₹1,000');
+    expect(formatPairLine(null, null, 'INR')).toBe('—');
+    expect(formatPairLine(null, 0, 'INR')).toBe('—');
+    expect(formatPairLine(undefined, undefined, 'cases')).toBe('—');
+    expect(formatPairLine(8640.7, null, 'INR')).toBe('₹8,640 so far');
+    expect(formatPairLine(8640.7, 0, 'INR')).toBe('₹8,640 so far');
+    expect(formatPairLine(12.57, null, 'cases')).toBe('12.5 cases so far');
+    expect(formatPairLine(500, 1000, 'INR')).toBe('₹500/₹1,000');
   });
 });

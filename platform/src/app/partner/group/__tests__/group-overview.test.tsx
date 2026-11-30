@@ -297,7 +297,7 @@ describe('GO Targets — consolidated group KPI roll-up (read-only)', () => {
     } });
     render(<GroupOverviewPage />);
     const fig = await screen.findByTestId('group-kpi-figures-GATE');
-    expect(fig).toHaveTextContent('₹400 / —');
+    expect(fig).toHaveTextContent('₹400 so far'); // staging B1: data + no target → "so far", never "₹400 / —"
     expect(fig.textContent).not.toMatch(/₹0/);
   });
 

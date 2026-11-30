@@ -313,6 +313,18 @@ describe('Performance card — rendering', () => {
     expect(await screen.findByText('No target set')).toBeInTheDocument();   // last-month verdict
   });
 
+  it('staging A2: no target AND no data → "—" (never "No sales yet" beside "No target set")', async () => {
+    identityRef.current = identity({ points: true, payout: false });
+    const empty: TrendRow[] = [
+      { month: PREV, target: null, achieved: null },
+      { month: CUR,  target: null, achieved: null },
+    ];
+    vi.stubGlobal('fetch', stubFetch({ trend: empty, noPrimary: true, pointsCredited: 0, walletPts: 1200 }));
+    render(<PartnerDashboardPage />);
+    expect(await screen.findByText('No target set')).toBeInTheDocument();
+    expect(screen.queryByText('No sales yet')).not.toBeInTheDocument();
+  });
+
   it('zero points last month → honest "0 pts credited"', async () => {
     identityRef.current = identity({ points: true, payout: false });
     vi.stubGlobal('fetch', stubFetch({ trend: TREND, pointsCredited: 0, walletPts: 1200 }));

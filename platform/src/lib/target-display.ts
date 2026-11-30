@@ -166,6 +166,7 @@ export function formatTargetPair(
 /**
  * One-line "achieved/target" for a KPI row (round-8 #6), via formatTargetPair: `₹65,999/₹66,783`,
  * `7/10 lines`; met → the exact pair; NO sales data → `No sales yet · target ₹66,783` (never "—/₹66,783").
+ * NO target (null / ≤ 0): data → `₹8,640 so far`; no data → `—` (never "No sales yet · target —" / "₹8,640 /—").
  * `sep` defaults to "/" (some rows use " / " or " of ").
  */
 export function formatPairLine(
@@ -174,6 +175,9 @@ export function formatPairLine(
   unit?: string | null,
   sep = '/',
 ): string {
+  // No target (null / ≤ 0) → never "No sales yet · target —" / "₹8,640 /—" (staging A1/B1): no data → "—";
+  // data → the neutral "₹8,640 so far", the same as every target-less KPI.
+  if (!(isNum(target) && target > 0)) return isNum(achieved) ? fmtSoFar(achieved, unit) : EMPTY;
   const a = formatTargetPair(achieved, target, unit, { withUnit: false }).achieved;
   const t = formatTargetPair(achieved, target, unit).target;
   if (!isNum(achieved)) return `No sales yet · target ${t}`;

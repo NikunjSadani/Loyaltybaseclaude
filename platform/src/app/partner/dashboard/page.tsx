@@ -490,7 +490,8 @@ function PerformanceCard({
           <div className="flex-1 min-w-0 rounded-xl px-3 py-2.5" style={{ backgroundColor: 'var(--brand-primary-light)' }}>
             <p className="text-[10px] font-semibold uppercase tracking-wide text-gray-500">This month · so far</p>
             <p className="text-lg font-extrabold text-[var(--brand-primary-dark)] mt-0.5 truncate">
-              {cmp.current === null ? 'No sales yet' : thisHasTarget ? thisPair.achieved : fmtKpiValue(cmp.current, unit)}
+              {/* "No sales yet" only with a target (staging A2); no target + no data → "—". */}
+              {cmp.current === null ? (thisHasTarget ? 'No sales yet' : '—') : thisHasTarget ? thisPair.achieved : fmtKpiValue(cmp.current, unit)}
             </p>
             <p className="text-[11px] text-gray-500 mt-0.5">
               {!thisHasTarget ? 'No target'
@@ -503,7 +504,7 @@ function PerformanceCard({
           <div className="flex-1 min-w-0 rounded-xl bg-gray-50 px-3 py-2.5">
             <p className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">Last month · {monthKeyShort(lastKey)}</p>
             <p className="text-lg font-extrabold text-gray-700 mt-0.5 truncate">
-              {cmp.previous === null ? 'No sales yet' : lastHasTarget ? lastPair.achieved : fmtKpiValue(cmp.previous, unit)}
+              {cmp.previous === null ? (lastHasTarget ? 'No sales yet' : '—') : lastHasTarget ? lastPair.achieved : fmtKpiValue(cmp.previous, unit)}
             </p>
             <p className={`text-[11px] mt-0.5 font-semibold ${lastHasTarget && !lastNoData ? (lastMet ? 'text-emerald-600' : 'text-amber-600') : 'text-gray-400'}`}>
               {!lastHasTarget ? 'No target set' : lastNoData ? 'No sales recorded'

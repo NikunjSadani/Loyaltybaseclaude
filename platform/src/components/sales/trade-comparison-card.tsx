@@ -227,8 +227,11 @@ export function TradeComparisonCard({ outletType }: { outletType: string }) {
                       achievement rounded DOWN, target UP, full Indian grouping — not the chart-only compact K/L/Cr. */}
                   {/* A PAIR with the target below (round-5 #7): an exactly-met month shows equal exact figures. */}
                   {/* The shared met PAIR (round-7 #1/#2): no data → "No sales yet"; exact equal figures once met. */}
+                  {/* "No sales yet" only when the column HAS a target (staging A2); no target + no data → "—". */}
                   {data.buckets[c.key].monthlySale === null
-                    ? <span className="text-xs font-semibold text-gray-400" data-testid={`trade-sale-no-data-${c.key}`}>No sales yet</span>
+                    ? ((data.buckets[c.key].monthlyTarget ?? 0) > 0
+                      ? <span className="text-xs font-semibold text-gray-400" data-testid={`trade-sale-no-data-${c.key}`}>No sales yet</span>
+                      : <span className="text-gray-400" data-testid={`trade-sale-empty-${c.key}`}>—</span>)
                     : <BreakableFigure text={formatTargetPair(data.buckets[c.key].monthlySale, data.buckets[c.key].monthlyTarget, data.kpiUnit).achieved} />}
                   {/* Sales at outlets WITHOUT a target — never in the figure above (owner 2026-11-27). Same
                       compact style as this row, so no short / full mix in one row. */}
@@ -261,7 +264,7 @@ export function TradeComparisonCard({ outletType }: { outletType: string }) {
               {columns.map((c) => (
                 <div key={c.key} className="text-center">
                   <TargetMetCell bucket={data.buckets[c.key]} pctOnly={c.pctOnly}
-                    saidAbove={data.buckets[c.key].monthlySale === null} />
+                    saidAbove={data.buckets[c.key].monthlySale === null && (data.buckets[c.key].monthlyTarget ?? 0) > 0} />
                 </div>
               ))}
             </div>

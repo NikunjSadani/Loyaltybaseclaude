@@ -157,7 +157,8 @@ function AchCell({ achieved, target, unit }: { achieved: number | null; target: 
     return (
       <td className="px-3 py-2.5 min-w-[96px]" data-testid="ach-cell-no-target">
         <span className="text-xs font-semibold text-gray-500">
-          {fmtAchieved(achieved, unit)}<span className="text-[10px] font-normal text-gray-400"> /—</span>
+          {/* Data, no target → "₹8,640 so far" (staging B1), the same as every target-less KPI. */}
+          {formatPairLine(achieved, target, unit)}
         </span>
       </td>
     );
@@ -724,10 +725,11 @@ export default function SalesOutletsPage() {
                                   <Badge variant={kycBadge[outlet.kycStatus].variant} className="text-[8px] px-1 py-0">
                                     {kycBadge[outlet.kycStatus].label}
                                   </Badge>
-                                  {isKycApproved && Object.keys(kpis).length > 0 && (
-                                    <span className={`text-[9px] font-bold px-1 py-0.5 rounded-full ${avgPct === null ? 'bg-gray-100 text-gray-500' : pctBg(avgPct)}`} data-testid="outlet-overall-pct">
-                                      {avgPct !== null ? `${avgPct}%`
-                                      : Object.values(kpis).some((k) => (k.target ?? 0) > 0) ? 'No sales yet' : '—'}
+                                  {/* Overall % pill only when there IS a score (staging B2): with no data the row's KPI cells
+                                      already say "No sales yet · target X" — said once, never repeated in the pill. */}
+                                  {isKycApproved && avgPct !== null && (
+                                    <span className={`text-[9px] font-bold px-1 py-0.5 rounded-full ${pctBg(avgPct)}`} data-testid="outlet-overall-pct">
+                                      {`${avgPct}%`}
                                     </span>
                                   )}
                                   {!isBajaj && VISIBILITY_ELIGIBLE_OUTLET_TYPES.includes(outlet.type) && visibilityMap[outlet.outletCode] && (
@@ -786,8 +788,10 @@ export default function SalesOutletsPage() {
                             <td key={p.code} className="px-3 py-2.5">
                               <p className="text-[10px] font-bold text-gray-700">
                                 {/* Targets but no data → the shared pair line (round-9 #3), never "— / ₹X". */}
-                                {achieved === null && target > 0
-                                  ? <span className="text-gray-400">{formatPairLine(null, target, p.rollup === 'OUTLET_COUNT' ? 'outlets' : p.unit)}</span>
+                                {/* No data or no target → the shared pair line (staging A3): a single "—", "No sales yet ·
+                                    target X" or "X so far" — never "—/—". */}
+                                {achieved === null || !(target > 0)
+                                  ? <span className="text-gray-400">{formatPairLine(achieved, target, p.rollup === 'OUTLET_COUNT' ? 'outlets' : p.unit)}</span>
                                   : <>{fmtAchieved(achieved, p.rollup === 'OUTLET_COUNT' ? 'outlets' : p.unit, target)}<span className="text-gray-400 font-normal">/{target > 0 ? fmtTarget(target, p.rollup === 'OUTLET_COUNT' ? 'outlets' : p.unit, achieved) : '—'}{target > 0 && p.rollup === 'OUTLET_COUNT' ? ' outlets' : ''}</span></>}
                               </p>
                               {/* No target in the team → "—", never a red 0% pill (re-audit #4). */}
@@ -894,8 +898,10 @@ export default function SalesOutletsPage() {
                               <span className="text-[11px] font-semibold text-gray-600 min-w-0">{svParam.name}</span>
                               <div className="flex items-center gap-1.5 ml-auto">
                                 <span className="text-[14px] font-bold text-gray-800">
-                                  {(svK.achieved) === null || (svK.achieved) === undefined
-                                    ? <span className="text-[13px] font-semibold text-gray-400">{formatPairLine(null, svK.target, svParam.unit)}</span>
+                                  {/* No data OR no target → the shared pair line (staging A1/B1): "No sales yet · target X" /
+                                      "₹8,640 so far" / "—" — never "No sales yet · target —" or "₹8,640 /—". */}
+                                  {(svK.achieved) === null || (svK.achieved) === undefined || !((svK.target ?? 0) > 0)
+                                    ? <span className="text-[13px] font-semibold text-gray-400">{formatPairLine(svK.achieved ?? null, svK.target ?? null, svParam.unit)}</span>
                                     : <>{fmtAchieved(svK.achieved, svParam.unit, svK.target)}<span className="text-[12px] text-gray-400 font-normal"> /{(svK.target ?? 0) > 0 ? fmtTargetWithUnit(svK.target, svParam.unit, svK.achieved) : '—'}</span></>}
                                 </span>
                                 {/* No target → "—", never a red 0% pill (re-audit #4). */}
@@ -926,8 +932,9 @@ export default function SalesOutletsPage() {
                                   <div className="flex flex-wrap items-center justify-between gap-x-1 gap-y-0.5 mt-0.5" data-testid={`kpi-tile-figures-${p.code}`}>
                                     <p className="text-[15px] font-bold text-gray-900 leading-tight min-w-0">
                                       {/* No sales data → the shared pair line "No sales yet · target X" (round-8 #6), never "—/X". */}
-                                      {(k?.achieved) === null || (k?.achieved) === undefined
-                                        ? <span className="text-[13px] font-semibold text-gray-400">{formatPairLine(null, k?.target ?? null, p.unit)}</span>
+                                      {/* No data OR no target → the shared pair line (staging A1/B1): never "target —" / "/—". */}
+                                      {(k?.achieved) === null || (k?.achieved) === undefined || !((k?.target ?? 0) > 0)
+                                        ? <span className="text-[13px] font-semibold text-gray-400">{formatPairLine(k?.achieved ?? null, k?.target ?? null, p.unit)}</span>
                                         : <>
                                       {fmtAchieved(k?.achieved ?? null, p.unit, k?.target)}
                                       <span className="text-[12px] font-semibold text-gray-500"> /{(k?.target ?? 0) > 0 ? fmtTarget(k?.target ?? null, p.unit, k?.achieved) : '—'}</span>

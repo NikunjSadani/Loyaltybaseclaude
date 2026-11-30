@@ -169,7 +169,7 @@ describe('Sales outlets — targets visible for ALL outlets (WS2)', () => {
     expect(row.textContent).toContain('99%');
     expect(row.textContent).not.toMatch(/105%|100%/);
     const noTgt = within(row).getAllByTestId('ach-cell-no-target')[0];
-    expect(noTgt.textContent).toBe('₹400 /—');
+    expect(noTgt.textContent).toBe('₹400 so far'); // staging B1: never "₹400 /—"
     expect(noTgt.textContent).not.toMatch(/%/);
     const total = (await screen.findByText('Team Total')).closest('tr') as HTMLElement;
     expect(total.textContent).toContain('₹1,500/₹1,000');
@@ -193,10 +193,10 @@ describe('Sales outlets — targets visible for ALL outlets (WS2)', () => {
     });
     render(<OutletsPage />);
     const tile = await screen.findAllByTestId('kpi-tile-figures-GATE');
-    expect(tile[0].textContent).toBe('₹400 /—');
+    expect(tile[0].textContent).toBe('₹400 so far'); // staging B1
     expect(screen.queryByTestId('kpi-tile-pct-GATE')).not.toBeInTheDocument();
     const primary = screen.getAllByTestId('kpi-primary-row')[0];
-    expect(primary.textContent).toContain('₹900 /—');
+    expect(primary.textContent).toContain('₹900 so far'); // staging B1 (primary row, no target)
     expect(primary.textContent).not.toMatch(/%/);
   });
 
@@ -217,8 +217,31 @@ describe('Sales outlets — targets visible for ALL outlets (WS2)', () => {
     render(<OutletsPage />);
     const total = (await screen.findByText('Team Total')).closest('tr') as HTMLElement;
     expect(within(total).queryByTestId('team-total-pct-GATE')).not.toBeInTheDocument();
-    expect(total.textContent).toContain('₹400/—');
+    expect(total.textContent).toContain('₹400 so far'); // staging A3/B1: never "₹400/—" or "—/—"
+    expect(total.textContent).not.toMatch(/\/—/);
     expect(total.textContent).not.toMatch(/0%/);
+  });
+
+  it('staging A1/A3: no target AND no data → a single "—" on the card tile and the Team Total, never "No sales yet · target —" / "—/—"', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/sales/outlets')) return Promise.resolve({ json: () => Promise.resolve(OUTLETS) });
+      return Promise.resolve({ json: () => Promise.resolve({ success: true, data: {
+        kpiColumns: [
+          { code: 'SALES', name: 'Sales', unit: 'INR', isPrimary: true },
+          { code: 'GATE', name: 'Gate', unit: 'INR', isPrimary: false },
+        ],
+        rows: [{ outletCode: 'OUT-001', kpis: { SALES: { target: 1000, achieved: 500, pace: 0.5 }, GATE: { target: null, achieved: null, pace: null } } }],
+      } }) });
+    });
+    const { unmount } = render(<OutletsPage />);
+    const total = (await screen.findByText('Team Total')).closest('tr') as HTMLElement;
+    expect(total.textContent).not.toMatch(/—\/—|target —/);
+    unmount();
+    Object.defineProperty(window, 'innerWidth', { writable: true, configurable: true, value: 375 });
+    render(<OutletsPage />);
+    const tile = await screen.findAllByTestId('kpi-tile-figures-GATE');
+    expect(tile[0].textContent).toBe('—');
+    expect(document.body.textContent).not.toMatch(/target —/);
   });
 
   it('round-3 #2: a targeted KPI with NO sales data → neutral cell, no red pill (table)', async () => {
@@ -231,7 +254,7 @@ describe('Sales outlets — targets visible for ALL outlets (WS2)', () => {
     });
     render(<OutletsPage />);
     const row = (await screen.findByText('Verma Traders')).closest('tr') as HTMLElement;
-    const cell = within(row).getAllByText('No sales yet')[0].closest('td') as HTMLElement;
+    const cell = within(row).getAllByText(/^No sales yet/)[0].closest('td') as HTMLElement;
     expect(cell.className).not.toMatch(/rose|red/);
     expect(cell.textContent).not.toMatch(/%/);
   });
@@ -260,10 +283,10 @@ describe('Sales outlets — targets visible for ALL outlets (WS2)', () => {
     });
     render(<OutletsPage />);
     const row = (await screen.findByText('Verma Traders')).closest('tr') as HTMLElement;
-    const badge = within(row).getByTestId('outlet-overall-pct');
-    // round-8 #4: targeted but no data → "No sales yet" (a no-target outlet keeps "—").
-    expect(badge.textContent).toBe('No sales yet');
-    expect(badge.className).toContain('text-gray-500');
+    // staging B2: "No sales yet" said ONCE per row — in the KPI cell; the overall pill is not shown without a score.
+    expect(within(row).queryByTestId('outlet-overall-pct')).not.toBeInTheDocument();
+    expect(within(row).getAllByText(/No sales yet/)).toHaveLength(1);
+    expect(within(row).getByText('No sales yet · target ₹1,000')).toBeInTheDocument();
   });
 
   it('round-6 #4/#9: no sales data → Team Total has no % pill; card primary row has no empty bar', async () => {

@@ -136,7 +136,7 @@ describe('Member outlets — targets visible for ALL outlets (WS2)', () => {
     expect(row.textContent).toContain('99%');
     expect(row.textContent).not.toMatch(/105%|100%/);
     const noTgt = within(row).getByTestId('ach-cell-no-target');
-    expect(noTgt.textContent).toBe('₹400 /—');
+    expect(noTgt.textContent).toBe('₹400 so far'); // staging B1
   });
 
   it('re-audit #4: CARDS view — a no-target KPI shows "—", never a red 0% pill', async () => {
@@ -157,7 +157,7 @@ describe('Member outlets — targets visible for ALL outlets (WS2)', () => {
     });
     render(<MemberOutletsPage />);
     const tile = await screen.findAllByTestId('kpi-tile-figures-GATE');
-    expect(tile[0].textContent).toBe('₹400 /—');
+    expect(tile[0].textContent).toBe('₹400 so far'); // staging B1
     expect(screen.queryByTestId('kpi-tile-pct-GATE')).not.toBeInTheDocument();
     expect(screen.getAllByTestId('kpi-primary-row')[0].textContent).not.toMatch(/%/);
   });
@@ -173,7 +173,9 @@ describe('Member outlets — targets visible for ALL outlets (WS2)', () => {
     });
     render(<MemberOutletsPage />);
     const row = (await screen.findByText('Verma Traders')).closest('tr') as HTMLElement;
-    expect(within(row).getByTestId('outlet-overall-pct').textContent).toBe('No sales yet'); // round-8 #4
+    // staging B2: said ONCE per row (the KPI cell) — no "No sales yet" pill.
+    expect(within(row).queryByTestId('outlet-overall-pct')).not.toBeInTheDocument();
+    expect(within(row).getAllByText(/No sales yet/)).toHaveLength(1);
   });
 
   it('still renders the APPROVED outlet numbers', async () => {

@@ -209,6 +209,22 @@ describe('TradeComparisonCard', () => {
     expect(screen.getByTestId('trade-no-sales-dash').textContent).toBe('—');
   });
 
+  it('staging A2: a column with NO target and no data → "—" (never "No sales yet" next to a "—" target)', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/sales/team-view')) return Promise.resolve({ ok: true, json: () => Promise.resolve(TEAM_VIEW) });
+      if (url.includes('/api/sales/trade-comparison')) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ ...COMPARISON, data: { ...COMPARISON.data, buckets: {
+          ...COMPARISON.data.buckets,
+          lastMonth: { monthlySale: null, monthlySaleUntargeted: 0, monthlyTarget: 0, targetMet: { achieved: null, withTarget: 0, pct: null } },
+        } } }) });
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: {} }) });
+    });
+    render(<TradeComparisonCard outletType="SSS" />);
+    expect((await screen.findByTestId('trade-sale-empty-lastMonth')).textContent).toBe('—');
+    expect(screen.queryByTestId('trade-sale-no-data-lastMonth')).not.toBeInTheDocument();
+  });
+
   it('TC3: renders the three column headers', async () => {
     render(<TradeComparisonCard outletType="SSS" />);
     expect(await screen.findByText('Current')).toBeInTheDocument();
