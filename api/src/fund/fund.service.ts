@@ -509,18 +509,20 @@ export class FundService {
     const at = istDayStart(dto.receivedOn);
     const amountPaise = toPaise(dto.amountRupees);
     if (amountPaise <= 0n) throw new BadRequestException('Amount must be more than ₹0');
-    const ref = dto.referenceNumber.trim();
-    if (!ref) throw new BadRequestException('UTR / reference is required');
+    // UTR / reference is OPTIONAL (owner 2026-11-30, no extra duplicate check when blank).
+    const ref = dto.referenceNumber?.trim() || null;
     try {
       return await this.prisma.$transaction(async (tx) => {
         await this.lock(tx, clientId);
         await this.assertAfterOpening(tx, clientId, at, 'This receipt');
-        // B7: the same UTR in another case / with spaces is the same receipt.
-        const dup = await tx.fundReceipt.findFirst({
-          where: { clientId, entryType: 'RECEIPT', referenceNumber: { equals: ref, mode: 'insensitive' } },
-          select: { receiptNumber: true },
-        });
-        if (dup) throw new ConflictException(`A receipt with UTR / reference "${ref}" is already recorded (${dup.receiptNumber}).`);
+        // B7: the same UTR in another case / with spaces is the same receipt (only when a UTR is given).
+        if (ref) {
+          const dup = await tx.fundReceipt.findFirst({
+            where: { clientId, entryType: 'RECEIPT', referenceNumber: { equals: ref, mode: 'insensitive' } },
+            select: { receiptNumber: true },
+          });
+          if (dup) throw new ConflictException(`A receipt with UTR / reference "${ref}" is already recorded (${dup.receiptNumber}).`);
+        }
         const receipt = await tx.fundReceipt.create({
           data: {
             clientId,

@@ -5,7 +5,7 @@
  *  F2: CLIENT_ADMIN (canManage=false) → no write controls; F2b: GIFSY_ADMIN canManage=false → none either
  *  F3: low-balance banner (never-blocked copy, failed alert shown loudly, Monday–Saturday, count at send time)
  *  F3b: client admin banner — client copy, no Gifsy instructions (C11)
- *  F4: receipt form posts amountRupees IN RUPEES; F4b UTR required + server error; F4c can't close while saving (C9)
+ *  F4: receipt form posts amountRupees IN RUPEES; F4b UTR optional + server error; F4c can't close while saving (C9)
  *  F5: adjustment requires a reason; accepts the Unicode minus (C10)
  *  F6: statement rows, signed amounts, flag legend (C4), RATE_CHANGE info row (D1), "all types" period note (C6)
  *  F6b: stale statement reply ignored (C8); F6c: Excel waits for Apply and uses the applied dates (C7)
@@ -197,9 +197,9 @@ describe('FUND — /admin/fund', () => {
     fireEvent.click(await screen.findByRole('button', { name: /Record advance received/ }));
     fireEvent.change(await screen.findByLabelText('Amount received (₹)'), { target: { value: '1500.50' } });
     fireEvent.change(screen.getByLabelText('Date received'), { target: { value: '2026-11-20' } });
-    fireEvent.change(screen.getByLabelText('UTR / reference (required)'), { target: { value: 'UTR123' } });
+    fireEvent.change(screen.getByLabelText('UTR / reference (optional)'), { target: { value: 'UTR123' } });
     fireEvent.change(screen.getByLabelText('Bank (optional)'), { target: { value: 'HDFC' } });
-    expect(screen.getByLabelText('UTR / reference (required)')).toHaveAttribute('maxLength', '100');
+    expect(screen.getByLabelText('UTR / reference (optional)')).toHaveAttribute('maxLength', '100');
     expect(screen.getByLabelText('Note (optional)')).toHaveAttribute('maxLength', '500');
     fireEvent.click(screen.getByRole('button', { name: 'Record advance' }));
     await waitFor(() => expect(posts(fn, '/api/fund/receipts')).toHaveLength(1));
@@ -208,7 +208,7 @@ describe('FUND — /admin/fund', () => {
     expect(await screen.findByText('Advance recorded.')).toBeInTheDocument();
   });
 
-  it('F4b: the receipt form requires a UTR (error linked + focused) and shows the server error text', async () => {
+  it('F4b: the UTR is optional — a blank UTR posts without referenceNumber; the server error text is shown', async () => {
     const fn = stubFetch((u, init) => (u.includes('/api/fund/receipts') && init?.method === 'POST'
       ? { status: 400, body: { message: ['Open a client first'] } } : undefined));
     render(<FundReconciliationPage />);
@@ -216,16 +216,15 @@ describe('FUND — /admin/fund', () => {
     fireEvent.click(screen.getByRole('tab', { name: 'Receipts & adjustments' }));
     fireEvent.click(await screen.findByRole('button', { name: /Record advance received/ }));
     fireEvent.change(await screen.findByLabelText('Amount received (₹)'), { target: { value: '100' } });
+    fireEvent.change(screen.getByLabelText('Date received'), { target: { value: '2026-11-20' } });
+    fireEvent.change(screen.getByLabelText('UTR / reference (optional)'), { target: { value: '   ' } });
+    expect(screen.getByLabelText('UTR / reference (optional)')).not.toHaveAttribute('aria-invalid', 'true');
     fireEvent.click(screen.getByRole('button', { name: 'Record advance' }));
-    expect(await screen.findByText(/UTR \/ bank reference — it is required/)).toBeInTheDocument();
-    const ref = screen.getByLabelText('UTR / reference (required)');
-    expect(ref).toHaveAttribute('aria-invalid', 'true');
-    expect(ref.getAttribute('aria-describedby')).toContain('rc-ref-error');
-    await waitFor(() => expect(document.activeElement).toBe(ref));
-    expect(posts(fn, '/api/fund/receipts')).toHaveLength(0);
-    fireEvent.change(ref, { target: { value: 'UTR1' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Record advance' }));
+    await waitFor(() => expect(posts(fn, '/api/fund/receipts')).toHaveLength(1));
+    const body = JSON.parse(String((posts(fn, '/api/fund/receipts')[0][1] as RequestInit).body));
+    expect(body).toEqual({ amountRupees: 100, receivedOn: '2026-11-20' });
     expect(await screen.findByText('Open a client first')).toBeInTheDocument();
+    expect(screen.queryByText(/it is required/)).not.toBeInTheDocument();
   });
 
   it('F4c (C9): the form cannot be closed while it is saving', async () => {
@@ -236,7 +235,7 @@ describe('FUND — /admin/fund', () => {
     fireEvent.click(screen.getByRole('tab', { name: 'Receipts & adjustments' }));
     fireEvent.click(await screen.findByRole('button', { name: /Record advance received/ }));
     fireEvent.change(await screen.findByLabelText('Amount received (₹)'), { target: { value: '100' } });
-    fireEvent.change(screen.getByLabelText('UTR / reference (required)'), { target: { value: 'UTR9' } });
+    fireEvent.change(screen.getByLabelText('UTR / reference (optional)'), { target: { value: 'UTR9' } });
     fireEvent.click(screen.getByRole('button', { name: 'Record advance' }));
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeDisabled();
