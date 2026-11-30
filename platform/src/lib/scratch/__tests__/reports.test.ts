@@ -29,7 +29,7 @@ export const txRow = (over: Partial<ScratchTxRow> = {}): ScratchTxRow => ({
   outletCode: '123456',
   outletName: '=HYPERLINK("http://x")',
   inList: false,
-  maskedMobile: '••••3210',
+  outletMobile: '9876543210',
   club: { id: 'club1', name: 'Gold' },
   cardCount: 2,
   casesBefore: '0',
@@ -111,6 +111,11 @@ describe('Excel export rows', () => {
     expect(rows).toHaveLength(2);
     expect(rows[0]).toMatchObject({ 'Card number': 'PL-AAAAAAAA', Amount: '₹50.00', 'In outlet list': 'NOT IN LIST', 'Redeemed by': 'Asha (removed)', 'SMS link': 'Never sent' });
     expect(rows[1]).toMatchObject({ 'Card number': 'PL-BBBBBBBB', Amount: HIDDEN_AMOUNT_LABEL, 'Scratched on (IST)': 'Not yet' });
+  });
+
+  it('outlet mobile goes in full (owner decision 2026-11-30, plan §2)', () => {
+    const rows = exportSheetRows([txRow()]);
+    expect(rows.map((r) => r['Outlet mobile'])).toEqual(['9876543210', '9876543210']);
   });
 
   it('the workbook is formula-safe and carries no hidden amount', () => {

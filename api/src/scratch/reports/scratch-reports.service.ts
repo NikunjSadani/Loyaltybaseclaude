@@ -22,7 +22,7 @@ import { loadSalesHierarchy, SalesHierarchyNode } from '../../sales/sales-hierar
 import { descendantSalesUserIds } from '../../sales/sales-hierarchy-access.helper';
 import { CAMPAIGN_LIVE_MESSAGES, campaignLiveState, CampaignLiveState } from '../campaign-live';
 import { normaliseZone, UNZONED } from '../draw/pick-denominations';
-import { centsToCases, maskMobile, SCRATCH_NEVER_SENT_AFTER_MS, toCents } from '../redeem/redeem.rules';
+import { centsToCases, SCRATCH_NEVER_SENT_AFTER_MS, toCents } from '../redeem/redeem.rules';
 import { ScratchAllocationService } from '../allocation/scratch-allocation.service';
 import {
   canExport,
@@ -283,7 +283,9 @@ export class ScratchReportsService {
       outletCode: r.outlet.outletCode,
       outletName: r.outlet.name,
       inList: r.outlet.inList,
-      maskedMobile: maskMobile(r.outletMobile),
+      // Owner decision 2026-11-30 (plan §2): staff screens + exports show the outlet mobile IN FULL to every staff
+      // role. (The PUBLIC outlet page keeps masking — that is a different path.)
+      outletMobile: r.outletMobile,
       club: r.club,
       cardCount: r.cardCount,
       casesBefore: centsToCases(toCents(r.casesBefore)),

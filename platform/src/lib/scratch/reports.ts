@@ -49,7 +49,8 @@ export interface ScratchTxRow {
   outletCode: string;
   outletName: string | null;
   inList: boolean;
-  maskedMobile: string;
+  /** In full — owner decision 2026-11-30 (plan §2): staff see the outlet mobile unmasked. */
+  outletMobile: string;
   club: { id: string; name: string };
   cardCount: number;
   casesBefore: string;
@@ -268,7 +269,7 @@ export function exportSheetRows(items: ScratchTxRow[]): Record<string, string | 
       'Outlet ID': r.outletCode,
       'Outlet name': r.outletName ?? '',
       'In outlet list': r.inList ? 'Yes' : 'NOT IN LIST',
-      'Outlet mobile': r.maskedMobile,
+      'Outlet mobile': r.outletMobile,
       Club: r.club.name,
       'Cases before': r.casesBefore,
       'Cases after': r.casesAfter,

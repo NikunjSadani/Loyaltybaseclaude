@@ -362,7 +362,7 @@ function TxRow({ row, campaignId, onChanged }: { row: ScratchTxRow; campaignId: 
           </table>
           <div className="text-xs text-gray-600 space-y-1">
             <p>
-              Outlet mobile {row.maskedMobile} · cases {row.casesBefore} → {row.casesAfter} · zone {row.zoneKey} · UPI {row.upiCaptured ? 'given' : 'not given yet'} · link sent{' '}
+              Outlet mobile {row.outletMobile} · cases {row.casesBefore} → {row.casesAfter} · zone {row.zoneKey} · UPI {row.upiCaptured ? 'given' : 'not given yet'} · link sent{' '}
               {row.linkSendCount} time{row.linkSendCount === 1 ? '' : 's'} (latest {istDateTime(row.linkIssuedAt)})
             </p>
             {row.delivery.length === 0 && <p className="text-red-700">No link message was recorded for this redemption.</p>}

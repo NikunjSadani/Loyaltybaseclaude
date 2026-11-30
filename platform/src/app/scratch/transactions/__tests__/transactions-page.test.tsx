@@ -36,7 +36,7 @@ const meOf = (over: Partial<ScratchMe>): ScratchMe => ({
 
 const row = (over: Partial<ScratchTxRow> = {}): ScratchTxRow => ({
   id: 'r1', ref: 'SC-DIW-000001', createdAt: '2026-12-01T05:00:00.000Z', outletCode: '123456', outletName: 'Sharma Stores', inList: false,
-  maskedMobile: '••••3210', club: { id: 'club1', name: 'Gold' }, cardCount: 2, casesBefore: '0', casesAfter: '12.5', outletProgress: 'SCRATCHING',
+  outletMobile: '9876543210', club: { id: 'club1', name: 'Gold' }, cardCount: 2, casesBefore: '0', casesAfter: '12.5', outletProgress: 'SCRATCHING',
   firstOpenedAt: null, upiCaptured: true, scratchCompletedAt: null, linkIssuedAt: '2026-12-01T05:00:00.000Z', linkSendCount: 1, zoneKey: 'NORTH',
   redeemedBy: { id: 'su1', name: 'Asha', employeeCode: 'E1', levelCode: 'XSR', removed: true },
   cards: [
@@ -97,6 +97,8 @@ describe('/scratch/transactions', () => {
     expect(cards).toHaveTextContent('₹50.00');
     expect(cards).toHaveTextContent('Hidden until scratched');
     expect(item).toHaveTextContent('SMS: Failed — DLT refused');
+    // owner decision 2026-11-30 (plan §2): staff see the outlet mobile in full
+    expect(item).toHaveTextContent('Outlet mobile 9876543210');
     expect(screen.queryByRole('button', { name: /Download Excel/ })).not.toBeInTheDocument();
   });
 

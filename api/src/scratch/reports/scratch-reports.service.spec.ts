@@ -128,10 +128,23 @@ describe('masking proof (D1′ scope) — transactions list', () => {
     const row = (await svcOf().redemptions(u('CLIENT_ADMIN'), 'camp1', {})).items[0];
     expect(row.inList).toBe(false);
     expect(row.redeemedBy).toMatchObject({ name: 'Removed Rep', removed: true });
-    expect(row.maskedMobile).toBe('••••3210');
     expect(row.deliveryProblem).toBe(true);
     expect(row.delivery.find((d: any) => d.channel === 'SMS')).toMatchObject({ status: 'FAILED', error: 'DLT refused', problem: true });
   });
+
+  // Owner decision 2026-11-30 (plan §2): staff screens + exports show the outlet mobile IN FULL to every staff role.
+  it.each([['SALES_ISR', {}], ['SALES_HO', {}], ['CLIENT_ADMIN', {}], ['MIS_USER', {}], ['GIFSY_ADMIN', { assumed: true }]] as const)(
+    '%s sees the outlet mobile in full (list + export)',
+    async (role, extra) => {
+      const row = (await svcOf().redemptions(u(role, extra), 'camp1', {})).items[0];
+      expect(row.outletMobile).toBe('9876543210');
+      expect((row as any).maskedMobile).toBeUndefined();
+      if (role !== 'SALES_ISR') {
+        const ex = (await svcOf().exportRedemptions(u(role, extra), 'camp1', {})).items[0];
+        expect(ex.outletMobile).toBe('9876543210');
+      }
+    },
+  );
 });
 
 describe('scope + filters', () => {
