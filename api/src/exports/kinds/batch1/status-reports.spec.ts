@@ -7,7 +7,8 @@ import { Prisma } from '@prisma/client';
 import type { JwtPayload } from '../../../common/decorators/current-user.decorator';
 import { buildXlsx } from '../../../common/xlsx';
 import { TenantService } from '../../../tenant/tenant.service';
-import { KYC_STATUS_KIND, kycStatusFlags, kycStatusHeaders, kycStatusRows, type KycStatusOutlet } from './kyc-status';
+import { KYC_STATUS_KIND, KYC_STATUS_OUTLET_SELECT, kycStatusFlags, kycStatusHeaders, kycStatusRows, type KycStatusOutlet } from './kyc-status';
+import { govRegPendingNote } from './gov-reg-approved';
 import { VISIBILITY_STATUS_KIND, visibilityStatusRow, type VisibilityStatusCapture } from './visibility-status';
 import { expectSameWorkbook, fakeModuleRef, readBack, runKindToBuffer, seeded } from './parity-testkit-spec';
 
@@ -293,14 +294,14 @@ describe('kyc-status export kind', () => {
 // ─── Government Registration Document columns (KYC-GOV-REGISTRATION-DESIGN.md §10) — kycGovRegistrationDoc only ───
 
 describe('kyc-status — Government Registration Document', () => {
-  const govOutlet = (id: string, subId: string | null, gstNumber: string | null): Out =>
+  const govOutlet = (id: string, subId: string | null, gstNumber: string | null, status = 'APPROVED'): Out =>
     ({
       id, clientId: 'bajaj', deletedAt: null, zone: null, outletCode: `G-${id}`, name: `Outlet ${id}`, programName: null,
-      deactivatedAt: null, kycIntent: null,
+      deactivatedAt: null, kycIntent: null, partnerId: `cp-${id}`,
       partner: {
         ownerName: 'Own', phone: '9', businessName: 'Biz', panNumber: 'ABCDE1234F', gstNumber,
         kycSubmissions: subId
-          ? [{ status: 'APPROVED', submittedAt: new Date('2026-05-01T10:00:00Z'), createdAt: new Date('2026-05-01T10:00:00Z'),
+          ? [{ status, submittedAt: new Date('2026-05-01T10:00:00Z'), createdAt: new Date('2026-05-01T10:00:00Z'),
               id: subId, rejectionReason: null, reviewerNotes: null, reviewedAt: null, statusHistory: [] }]
           : [],
       },
@@ -309,6 +310,11 @@ describe('kyc-status — Government Registration Document', () => {
     { kycSubmissionId: 's-f', documentType: 'GOVREG_FSSAI_LICENSE', metadata: { govRegistrationNumber: '12345678901234' }, createdAt: new Date('2026-05-01T10:00:00Z') },
     { kycSubmissionId: 's-o', documentType: 'GOVREG_OTHER', metadata: { govRegistrationName: 'NOC' }, createdAt: new Date('2026-05-01T10:00:00Z') },
     { kycSubmissionId: 's-g', documentType: 'GST_CERTIFICATE', metadata: null, createdAt: new Date('2026-05-01T10:00:00Z') },
+    // Defect 2: outlet p — APPROVED GST (s-p1) + a PENDING re-KYC to FSSAI (s-p2, latest).
+    { kycSubmissionId: 's-p1', documentType: 'GST_CERTIFICATE', metadata: null, createdAt: new Date('2026-04-01T10:00:00Z') },
+    { kycSubmissionId: 's-p2', documentType: 'GOVREG_FSSAI_LICENSE', metadata: { govRegistrationNumber: '99999999999999' }, createdAt: new Date('2026-05-01T10:00:00Z') },
+    // outlet q — never approved: a pending first KYC with an FSSAI document.
+    { kycSubmissionId: 's-q1', documentType: 'GOVREG_FSSAI_LICENSE', metadata: { govRegistrationNumber: '11111111111111' }, createdAt: new Date('2026-05-01T10:00:00Z') },
   ];
   const fixture = () => [
     govOutlet('a', 's-f', null),
@@ -316,49 +322,191 @@ describe('kyc-status — Government Registration Document', () => {
     govOutlet('c', 's-g', '27ABCDE1234F1ZK'),
     govOutlet('d', 's-none', null), // legacy: no registration doc, no GSTIN → blanks
     govOutlet('e', null, '29ABCDE1234F1ZK'), // no submission, GSTIN → GST
+    govOutlet('p', 's-p2', '27ABCDE1234F1ZK', 'PENDING_GIFSY'), // live GSTIN still the approved GST one
+    govOutlet('q', 's-q1', null, 'PENDING_SO_APPROVAL'),
+  ];
+  /** Every submission with its status — the approved-lookup reads these (s-p1 is an OLDER approved one). */
+  const allSubs = [
+    { id: 's-f', partnerId: 'cp-a', status: 'APPROVED', createdAt: new Date('2026-05-01T10:00:00Z') },
+    { id: 's-o', partnerId: 'cp-b', status: 'APPROVED', createdAt: new Date('2026-05-01T10:00:00Z') },
+    { id: 's-g', partnerId: 'cp-c', status: 'APPROVED', createdAt: new Date('2026-05-01T10:00:00Z') },
+    { id: 's-none', partnerId: 'cp-d', status: 'APPROVED', createdAt: new Date('2026-05-01T10:00:00Z') },
+    { id: 's-p1', partnerId: 'cp-p', status: 'APPROVED', createdAt: new Date('2026-04-01T10:00:00Z') },
+    { id: 's-p2', partnerId: 'cp-p', status: 'PENDING_GIFSY', createdAt: new Date('2026-05-01T10:00:00Z') },
+    { id: 's-q1', partnerId: 'cp-q', status: 'PENDING_SO_APPROVAL', createdAt: new Date('2026-05-01T10:00:00Z') },
   ];
   /** outletPrisma + a kycDocument reader serving the registration documents; records its calls. */
   const withDocs = (features: Record<string, unknown> | null) => {
     const base = outletPrisma(fixture(), { features });
     const docCalls: Array<Record<string, any>> = [];
+    const subCalls: Array<Record<string, any>> = [];
     return {
       ...base,
       docCalls,
+      subCalls,
       kycDocument: {
         findMany: async (a: Record<string, any>) => {
           docCalls.push(a);
-          return regDocs.filter((d) => a.where.kycSubmissionId.in.includes(d.kycSubmissionId) && a.where.documentType.in.includes(d.documentType));
+          return regDocs
+            .filter((d) => a.where.kycSubmissionId.in.includes(d.kycSubmissionId) && a.where.documentType.in.includes(d.documentType))
+            .map((d, i) => ({ id: `doc-${d.kycSubmissionId}-${i}`, ...d }));
         },
+      },
+      // A9: the latest APPROVED submission per partner via ONE DISTINCT ON query (never every historical one).
+      $queryRaw: async (sql: Prisma.Sql) => {
+        subCalls.push({ sql: sql.sql, values: sql.values });
+        expect(sql.sql).toContain('DISTINCT ON');
+        const vals = sql.values as string[];
+        const statuses: string[] = vals.filter((v) => v === 'APPROVED' || v === 'RE_KYC_REQUIRED');
+        const pids = vals.slice(1).filter((v) => !statuses.includes(v));
+        const seen = new Set<string>();
+        return allSubs
+          .filter((x) => pids.includes(x.partnerId) && statuses.includes(x.status))
+          .sort((x, y) => cmp(x.partnerId, y.partnerId) || y.createdAt.getTime() - x.createdAt.getTime())
+          .filter((x) => (seen.has(x.partnerId) ? false : (seen.add(x.partnerId), true)))
+          .map((x) => ({ id: x.id, partnerId: x.partnerId }));
       },
     };
   };
+  const cell = (sheet: unknown[][], code: string, header: string) => {
+    const r = sheet.find((x) => x[1] === code)!;
+    return r[sheet[0].indexOf(header)] ?? '';
+  };
+
+  it('Defect 2: pending GST → FSSAI re-KYC shows the APPROVED GST values + a Pending re-KYC note; never-approved → blank', async () => {
+    const prisma = withDocs({ kycGovRegistrationDoc: true });
+    const res = await runKindToBuffer(KYC_STATUS_KIND, {}, { prisma, moduleRef: fakeModuleRef([]), user: mis });
+    const sheet = readBack(res.buffer).rows['KYC Status'];
+    expect(sheet[0][sheet[0].length - 1]).toBe('Pending re-KYC');
+    expect(cell(sheet, 'G-p', 'Government Registration Document Type')).toBe('GST Certificate');
+    expect(cell(sheet, 'G-p', 'Registration No.')).toBe('27ABCDE1234F1ZK');
+    expect(cell(sheet, 'G-p', 'Pending re-KYC')).toBe('FSSAI License (Awaiting Gifsy Approval)');
+    // No pending → blank note
+    expect(cell(sheet, 'G-a', 'Pending re-KYC')).toBe('');
+    expect(cell(sheet, 'G-c', 'Pending re-KYC')).toBe('');
+    // Legacy approved (no doc, no GSTIN) → all blank
+    expect([cell(sheet, 'G-d', 'Government Registration Document Type'), cell(sheet, 'G-d', 'Registration No.'), cell(sheet, 'G-d', 'Pending re-KYC')]).toEqual(['', '', '']);
+    // Never approved (pending first KYC) → nothing approved to show; not a re-KYC
+    expect([cell(sheet, 'G-q', 'Government Registration Document Type'), cell(sheet, 'G-q', 'Registration No.'), cell(sheet, 'G-q', 'Pending re-KYC')]).toEqual(['', '', '']);
+    // Batched: ONE latest-approved id query (DISTINCT ON, partner-scoped) + ONE documents query for the page
+    expect(prisma.subCalls).toHaveLength(1);
+    expect(prisma.docCalls).toHaveLength(1);
+    expect(prisma.subCalls[0].sql).toContain('channel_partners');
+    expect(prisma.subCalls[0].values.slice(0, 1)).toEqual(['bajaj']);
+  });
+
+  it('A7: the stage uses the tenant hierarchy labels + Profile Status wording', () => {
+    const approved = { submissionId: 'old', docs: [] };
+    const docs = [{ documentType: 'GOVREG_FSSAI_LICENSE', metadata: {}, createdAt: new Date() }];
+    const note = (status: string, clientId: string) => govRegPendingNote({ id: 'new', status }, approved, docs, clientId);
+    expect(note('PENDING_RSM_APPROVAL', 'bajaj')).toBe('FSSAI License (Awaiting SM Approval)');
+    expect(note('PENDING_RSM_APPROVAL', 'deoleo')).toBe('FSSAI License (Awaiting RSM Approval)');
+    expect(note('PENDING_SO_APPROVAL', 'bajaj')).toBe('FSSAI License (Awaiting SO Approval)');
+    expect(note('PENDING_ASM_APPROVAL', 'bajaj')).toBe('FSSAI License (Awaiting ASM Approval)');
+    expect(note('PENDING_GIFSY', 'bajaj')).toBe('FSSAI License (Awaiting Gifsy Approval)');
+    expect(note('RESUBMISSION_REQUIRED', 'bajaj')).toBe('FSSAI License (Resubmission Required)');
+    expect(note('DRAFT', 'bajaj')).toBe('');
+  });
+
+  it('A9: flag ON — the JSON path (ReportsService.kycStatus) does every registration lookup in chunks of 2,000 outlets', async () => {
+    const many = Array.from({ length: 4100 }, (_, i) => govOutlet(`m${String(i).padStart(5, '0')}`, null, null));
+    const base = outletPrisma(many, { features: { kycGovRegistrationDoc: true } });
+    const raws: Array<{ values: unknown[] }> = [];
+    const prisma = {
+      ...base,
+      kycDocument: { findMany: async () => [] },
+      $queryRaw: async (sql: Prisma.Sql) => { raws.push({ values: sql.values }); return []; },
+    };
+    const { ReportsService } = await import('../../../reports/reports.service');
+    const svc = Object.create(ReportsService.prototype) as InstanceType<typeof ReportsService>;
+    Object.assign(svc, { prisma, toJson: (x: unknown) => x });
+    const res = (await svc.kycStatus(mis, {} as never)) as unknown as { data: Array<Record<string, unknown>>; recordCount: number };
+    expect(res.recordCount).toBe(4100);
+    expect(res.data[4099]['S.No']).toBe(4100);
+    // The outlet read itself is the ORIGINAL one (reports.service.ts is unchanged); the flag-ON lookups are chunked.
+    const ownerCalls = base.calls.filter((c) => c.select && 'partnerId' in c.select && !('zone' in c.select));
+    expect(ownerCalls).toHaveLength(3); // 2,000 + 2,000 + 100
+    for (const c of ownerCalls) expect(c.where.id.in.length).toBeLessThanOrEqual(2000);
+    expect(raws).toHaveLength(3);
+    for (const r of raws) expect(r.values.length).toBeLessThanOrEqual(1 + 2 + 2000); // clientId + statuses + ≤ 2,000 ids
+  });
+
+  it('PLATFORM-WIDE rule: flag OFF → the JSON path runs the ORIGINAL single query (no paging, original select)', async () => {
+    const many = Array.from({ length: 4100 }, (_, i) => govOutlet(`f${String(i).padStart(5, '0')}`, null, null));
+    const base = outletPrisma(many, { features: { gifsyRejectFastTrack: false } });
+    const raws: unknown[] = [];
+    const prisma = { ...base, $queryRaw: async (q: unknown) => { raws.push(q); return []; } };
+    const { ReportsService } = await import('../../../reports/reports.service');
+    const svc = Object.create(ReportsService.prototype) as InstanceType<typeof ReportsService>;
+    Object.assign(svc, { prisma, toJson: (x: unknown) => x });
+    const res = (await svc.kycStatus(mis, {} as never)) as unknown as { recordCount: number };
+    expect(res.recordCount).toBe(4100);
+    expect(base.calls).toHaveLength(1); // ONE outlet read for the whole tenant, exactly as before
+    expect(base.calls[0]).toEqual({
+      where: { clientId: 'bajaj', deletedAt: null },
+      select: KYC_STATUS_OUTLET_SELECT,
+      orderBy: [{ outletCode: 'asc' }, { id: 'asc' }],
+    });
+    expect('partnerId' in KYC_STATUS_OUTLET_SELECT).toBe(false); // the original select, untouched
+    expect(raws).toHaveLength(0);
+  });
+
+  it('PLATFORM-WIDE rule: flag OFF export kind pages with the ORIGINAL outlet select (no partnerId)', async () => {
+    const prisma = outletPrisma([govOutlet('a', 's-f', null)], { features: {} });
+    await runKindToBuffer(KYC_STATUS_KIND, {}, { prisma, moduleRef: fakeModuleRef([]), user: mis });
+    expect(prisma.calls.every((c) => c.select === KYC_STATUS_OUTLET_SELECT)).toBe(true);
+    const on = outletPrisma([govOutlet('a', 's-f', null)], { features: { kycGovRegistrationDoc: true } });
+    await runKindToBuffer(KYC_STATUS_KIND, {}, {
+      prisma: { ...on, kycDocument: { findMany: async () => [] }, $queryRaw: async () => [] }, moduleRef: fakeModuleRef([]), user: mis,
+    });
+    // Flag ON pages also use the ORIGINAL select; the partner ids come from a separate flag-ON-only lookup.
+    const pages = on.calls.filter((c) => c.take);
+    expect(pages.length).toBeGreaterThan(0);
+    expect(pages.every((c) => c.select === KYC_STATUS_OUTLET_SELECT)).toBe(true);
+    expect(on.calls.some((c) => c.select && c.select.partnerId === true && !c.take)).toBe(true);
+  });
+
+  it('Defect 2: JSON rows gain the Pending re-KYC key only when govReg is on', async () => {
+    const prisma = withDocs(null);
+    const on = await kycStatusRows(prisma as never, 'bajaj', fixture(), 0, { govReg: true });
+    const p = on.find((r) => r['Outlet ID'] === 'G-p')!;
+    expect(p['Pending re-KYC']).toBe('FSSAI License (Awaiting Gifsy Approval)');
+    expect(p['Registration No.']).toBe('27ABCDE1234F1ZK');
+    const off = await kycStatusRows(prisma as never, 'bajaj', fixture());
+    expect(off.every((r) => !('Pending re-KYC' in r))).toBe(true);
+    expect(prisma.subCalls).toHaveLength(1); // only the ON call queried
+  });
 
   it('flag OFF: file byte-identical, no registration query, JSON rows keep their key set', async () => {
     const prisma = withDocs({ kycGovRegistrationDoc: false });
     const res = await runKindToBuffer(KYC_STATUS_KIND, {}, { prisma, moduleRef: fakeModuleRef([]), user: mis });
     expectSameWorkbook(res.buffer, await oldKycStatus(fixture(), 'bajaj'));
     expect(readBack(res.buffer).rows['KYC Status'][0]).not.toContain('Registration No.');
+    expect(readBack(res.buffer).rows['KYC Status'][0]).not.toContain('Pending re-KYC');
     expect(prisma.docCalls).toHaveLength(0);
+    expect(prisma.subCalls).toHaveLength(0);
     const rows = await kycStatusRows(prisma as never, 'bajaj', fixture());
     expect(rows.every((r) => !('Registration No.' in r) && !('Government Registration Document Type' in r))).toBe(true);
     expect(prisma.docCalls).toHaveLength(0);
+    expect(prisma.subCalls).toHaveLength(0);
   });
 
-  it('flag ON: two trailing columns (after Routing) with label + number; ONE registration query per page', async () => {
+  it('flag ON: trailing columns (after Routing) with label + number + Pending re-KYC; batched queries per page', async () => {
     const prisma = withDocs({ kycGovRegistrationDoc: true, gifsyRejectFastTrack: true });
     const res = await runKindToBuffer(KYC_STATUS_KIND, {}, { prisma, moduleRef: fakeModuleRef([]), user: mis });
     const sheet = readBack(res.buffer).rows['KYC Status'];
-    expect(sheet[0].slice(-3)).toEqual(['Routing', 'Government Registration Document Type', 'Registration No.']);
-    const tail = (code: string) => {
-      const r = sheet.find((x) => x[1] === code)!;
-      return [r[r.length - 2] ?? '', r[r.length - 1] ?? ''];
-    };
+    expect(sheet[0].slice(-4)).toEqual(['Routing', 'Government Registration Document Type', 'Registration No.', 'Pending re-KYC']);
+    const tail = (code: string) => [
+      cell(sheet, code, 'Government Registration Document Type'),
+      cell(sheet, code, 'Registration No.'),
+    ];
     expect(tail('G-a')).toEqual(['FSSAI License', '12345678901234']);
     expect(tail('G-b')).toEqual(['Others — NOC', '']);
     expect(tail('G-c')).toEqual(['GST Certificate', '27ABCDE1234F1ZK']);
     expect(tail('G-d')).toEqual(['', '']);
     expect(tail('G-e')).toEqual(['GST Certificate', '29ABCDE1234F1ZK']);
     expect(prisma.docCalls).toHaveLength(1);
+    expect(prisma.subCalls).toHaveLength(1);
     // The established 16 columns are unchanged.
     const old = readBack(await oldKycStatus(fixture(), 'bajaj')).rows['KYC Status'];
     for (let i = 1; i < sheet.length; i++) {

@@ -339,6 +339,24 @@ has a GSTIN — set GST Registration Type to Regular or Composition before appro
   GSTIN becomes the GROUP's GSTIN: the group classification lock moves to that registration type and later non-GST
   children are invoiced on it. The lock follows the same GSTIN `resolveGroupGstin` returns (parent first, else the
   earliest approved sibling with a valid GSTIN). Already-approved siblings are never rewritten silently.
+- **Owner decision 2026-11-29 ("Update children too")**: `POST /kyc/parents/:id/gst-registration-type` also moves every
+  child of the group with NO valid GSTIN of its own and the OTHER Regular/Composition type to the parent's new type — same
+  transaction (under the group-classification lock), one `CHANNEL_PARTNER` audit row per child, and the response lists
+  them (`updatedChildren`: outlet code + name + old → new + `kycApproved`); the Owner Groups screen shows that list in an
+  alert box. Dual audit 2026-11-29: the children come from ONE shared selection (`api/src/common/group-children.ts`,
+  also behind the Owner Groups `gstAttention` line on `GET /admin/parents`): live members only (resolveGroupGstin's
+  filter); "own GSTIN" = ANY non-blank value (the invoice resolver's test) — a malformed one is listed, never changed;
+  PAN ≠ the group GSTIN's PAN, Unregistered and no-type children are listed, never changed (`invalidGstinChildren`,
+  `panMismatchChildren`, `unregisteredChildren`, `noTypeChildren`). The parent's type is re-read INSIDE the
+  transaction after the group lock; `gstDetails` takes the same lock first (flag ON, grouped). The response's
+  `headline` (no lists) is the UI status line; `message` keeps the lists for API callers. Labels: Regular /
+  Composition Scheme / Unregistered everywhere. The member-set-type refusal stays.
+  The `gstAttention` line also lists "Out of sync — still on the old type" (no own GSTIN, PAN matches, Regular /
+  Composition ≠ the group's current type — stale from before the sync); a "Re-apply parent type" button (shown only
+  then) re-saves the CURRENT type, which re-syncs them. Matching the resolver, liveness is the PARTNER's `isActive`
+  (an outlet's own `deactivatedAt` is not read). Flag-OFF tenants run none of this (Deoleo byte-identical). Children whose KYC is not approved yet are updated too and flagged `kycApproved: false` (re-KYC proposals never
+  stage Regular/Composition for a child of a GSTIN group). Same type again → no parent write. Already-issued invoices are
+  untouched; the D1b month freeze keeps an outlet already invoiced on the group GSTIN this month on that month's type.
 
 ---
 
@@ -434,10 +452,20 @@ Lane D ships only after two independent audits of every §11.4 row.
 
 | Export | Gate | Change |
 |---|---|---|
-| outlet-master (`exports/kinds/batch1/outlet-master.ts`) | that tenant's flag (like `geoEnabled`) | "GST Certificate" → "Government Registration Document" (link = newest `GOV_REG_DOC_TYPES` doc on the latest submission); right after it "Government Registration Document Type" (`govRegDisplayLabel`) and "Registration No." (GST → `partner.gstNumber`, else metadata number). Legacy → blanks. |
+| outlet-master (`exports/kinds/batch1/outlet-master.ts`) | that tenant's flag (like `geoEnabled`) | "GST Certificate" → "Government Registration Document" (link = newest `GOV_REG_DOC_TYPES` doc on the latest **APPROVED** submission); right after it "Government Registration Document Type" (`govRegDisplayLabel`) and "Registration No." (GST → `partner.gstNumber`, else metadata number) — approved values only; plus ONE trailing "Pending re-KYC" column (3 new columns in all). Legacy / never approved → blanks. |
 | kyc-review-dump (`kyc-review-dump.ts` + `kyc-dumps.ts`) | `govRegistrationInScope(user)` | Doc header → "Government Registration Document" (same position); field labels GST_DOCUMENT → "Government Registration Document", GST_VALIDATION → "PAN Check" (Decision/Remark headers); two trailing columns after everything. |
 | kyc-rejected | `govRegistrationInScope(user)` | Same field-label renames in Verdict/Remark headers and "Rejected Fields"; two trailing columns (§14-2 pending confirmation for the renames). |
-| kyc-status (`exports/kinds/batch1/kyc-status.ts` + `reports.service.ts` JSON) | that tenant's flag | Two trailing columns; JSON rows gain the two keys only when ON (one `loadGovRegistrationDocs` per page). |
+| kyc-status (`exports/kinds/batch1/kyc-status.ts` + `reports.service.ts` JSON) | that tenant's flag | THREE trailing columns — approved "Government Registration Document Type" + "Registration No." + "Pending re-KYC"; JSON rows gain the three keys only when ON. Flag ON only, per chunk of ≤ 2,000 outlets (also on the JSON path, whose outlet read is unchanged): one owner-partner-id query + one `DISTINCT ON` latest-approved id query + one documents query. Flag OFF runs the original queries (spec-pinned). |
+
+**Owner decision 2026-11-29 (approved values only)** — outlet-master + kyc-status: the registration document link / Type /
+Registration No. come from the partner's latest LIVE-APPROVED submission (APPROVED or RE_KYC_REQUIRED; GST → live GSTIN),
+never from a pending re-KYC; a never-approved outlet → blank; no submission at all → the live-GSTIN fallback. One new
+trailing column "Pending re-KYC" (flag ON only): blank unless the latest submission is a different, in-progress one, then
+"<its document label> (Awaiting <SO|ASM|RSM> Approval)" with the tenant's hierarchy labels (Bajaj RSM → "SM"),
+"(Awaiting Gifsy Approval)" or "(Resubmission Required)" — the Profile Status wording. Batched per page: one
+`DISTINCT ON` query for the latest approved submission id per partner (never the full history) + one documents query
+(`exports/kinds/batch1/gov-reg-approved.ts`). "Latest" and "approved" are both tenant-scoped through the PARTNER for a
+flag-ON tenant (dual audit A8). The review dump + rejected export still show the submission itself.
 
 "PAN Check" on GST rows: in a flag-ON dump the GST_VALIDATION decision column is "PAN Check — Decision" for every row; for
 GST rows it means what it means today (GSTIN + PAN inside it). On screen GST rows stay "GST Validation". Field key and

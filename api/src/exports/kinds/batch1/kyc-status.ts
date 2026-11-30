@@ -17,8 +17,16 @@ import {
   kycRoutingLabel,
   loadKycFastTrackMap,
 } from '../../../kyc/kyc-fast-track.helper';
-import { GOV_REG_EXPORT_HEADERS, govRegistrationFromDocs, isGovRegistrationEnabled } from '../../../common/gov-registration';
-import { loadGovRegistrationDocs } from '../../../kyc/gov-registration-scope';
+import { GOV_REG_EXPORT_HEADERS, isGovRegistrationEnabled } from '../../../common/gov-registration';
+import {
+  GOV_REG_PENDING_HEADER,
+  approvedGovRegCells,
+  govRegPendingNote,
+  latestSubmissionIdsByPartner,
+  loadRegDocsById,
+  type ApprovedRegDoc,
+  type ApprovedRegistration,
+} from './gov-reg-approved';
 import type { ExportKindDef } from '../../export-kinds';
 import { BATCH1_PAGE_SIZE } from './common';
 
@@ -82,13 +90,21 @@ export function kycStatusHeaders(routing: boolean, govReg = false): readonly str
   return [
     ...KYC_STATUS_HEADERS,
     ...(routing ? [KYC_ROUTING_HEADER] : []),
-    // Government Registration Document (KYC-GOV-REGISTRATION-DESIGN.md §10): two trailing columns, flag-ON tenants only.
+    // Government Registration Document (KYC-GOV-REGISTRATION-DESIGN.md §10): trailing columns (approved type + number +
+    // Pending re-KYC), flag-ON tenants only.
     ...(govReg ? KYC_STATUS_GOVREG_HEADERS : []),
   ];
 }
 
-/** The two trailing flag-ON columns (also the two JSON keys). */
-export const KYC_STATUS_GOVREG_HEADERS = [GOV_REG_EXPORT_HEADERS.type, GOV_REG_EXPORT_HEADERS.number] as const;
+/**
+ * The trailing flag-ON columns (also the JSON keys): the APPROVED registration type + number, then "Pending re-KYC"
+ * (owner decision 2026-11-29 — approved values only; an in-progress re-KYC is described there).
+ */
+export const KYC_STATUS_GOVREG_HEADERS = [
+  GOV_REG_EXPORT_HEADERS.type,
+  GOV_REG_EXPORT_HEADERS.number,
+  GOV_REG_PENDING_HEADER,
+] as const;
 
 /** Both per-tenant column switches from ONE client read: Routing (gifsyRejectFastTrack) + registration (kycGovRegistrationDoc). */
 export async function kycStatusFlags(
@@ -104,6 +120,7 @@ export type KycStatusRow = Record<(typeof KYC_STATUS_HEADERS)[number], string | 
   Routing?: string;
   'Government Registration Document Type'?: string;
   'Registration No.'?: string;
+  'Pending re-KYC'?: string;
 };
 
 /** Outlet-level lifecycle overlay first (states outside the KYC pipeline), then the canonical dashboard KYC stage. */
@@ -125,13 +142,35 @@ export async function kycStatusRows(
   serialStart = 0,
   opts: { routing?: boolean; govReg?: boolean } = {},
 ): Promise<KycStatusRow[]> {
-  // Registration columns (kycGovRegistrationDoc tenants only): the page's registration documents in ONE query.
-  const govRegDocsById = opts.govReg
-    ? await loadGovRegistrationDocs(
+  // Registration columns (kycGovRegistrationDoc tenants only). Flag ON only — dual audit A9: in chunks of ≤ 2,000 outlets (the JSON path passes the whole tenant): the owner
+  // partner ids (one query — the shared outlet select is NOT widened, so flag-OFF reads stay byte-identical), the latest
+  // APPROVED id per partner (ONE DISTINCT ON query, never the whole history), then ONE documents query covering both the
+  // latest and the approved submissions of the chunk.
+  let govRegDocsById: Map<string, ApprovedRegDoc[]> | null = null;
+  let approvedByPartner: Map<string, ApprovedRegistration> | null = null;
+  const partnerByOutlet = new Map<string, string>();
+  if (opts.govReg) {
+    govRegDocsById = new Map();
+    approvedByPartner = new Map();
+    for (let i = 0; i < outlets.length; i += BATCH1_PAGE_SIZE) {
+      const chunk = outlets.slice(i, i + BATCH1_PAGE_SIZE);
+      const owners = await prisma.outlet.findMany({
+        where: { clientId, id: { in: chunk.map((o) => o.id) } },
+        select: { id: true, partnerId: true },
+      });
+      for (const r of owners ?? []) if (r.partnerId) partnerByOutlet.set(r.id, r.partnerId);
+      const approvedIds = await latestSubmissionIdsByPartner(
         prisma,
-        outlets.map((o) => o.partner?.kycSubmissions[0]?.id).filter((v): v is string => !!v),
-      )
-    : null;
+        clientId,
+        chunk.map((o) => partnerByOutlet.get(o.id)).filter((v): v is string => !!v),
+        { approvedOnly: true },
+      );
+      const latestIds = chunk.map((o) => o.partner?.kycSubmissions[0]?.id).filter((v): v is string => !!v);
+      const docs = await loadRegDocsById(prisma, [...latestIds, ...approvedIds.values()]);
+      for (const [sid, d] of docs) govRegDocsById.set(sid, d);
+      for (const [pid, sid] of approvedIds) approvedByPartner.set(pid, { submissionId: sid, docs: docs.get(sid) ?? [] });
+    }
+  }
   // Routing column (gifsyRejectFastTrack tenants only): the page's fast-track markers in ONE query.
   const fastTrackById = opts.routing
     ? await loadKycFastTrackMap(
@@ -207,15 +246,17 @@ export async function kycStatusRows(
     };
     // Key added ONLY for a routing tenant, so a non-routing tenant's JSON rows keep their exact key set.
     if (fastTrackById) row.Routing = kycRoutingLabel(sub ? fastTrackById.get(sub.id) : null);
-    // Keys added ONLY for a kycGovRegistrationDoc tenant (flag-OFF JSON rows keep their exact key set). Legacy (no
-    // registration document + no GSTIN) → blanks; GST → the partner's GSTIN; else the document's metadata number.
-    if (govRegDocsById) {
-      const g = govRegistrationFromDocs(
-        (sub ? govRegDocsById.get(sub.id) : undefined) ?? [],
-        o.partner?.gstNumber ?? null,
-      );
-      row[GOV_REG_EXPORT_HEADERS.type] = g.label ?? '';
-      row[GOV_REG_EXPORT_HEADERS.number] = g.number ?? '';
+    // Keys added ONLY for a kycGovRegistrationDoc tenant (flag-OFF JSON rows keep their exact key set). APPROVED values
+    // only (owner 2026-11-29): the latest approved submission's document (GST → the live GSTIN; else its metadata
+    // number); legacy (no registration document + no GSTIN) / never approved → blanks; an in-progress re-KYC → the
+    // Pending re-KYC note.
+    if (govRegDocsById && approvedByPartner) {
+      const pid = partnerByOutlet.get(o.id);
+      const approved = pid ? approvedByPartner.get(pid) : undefined;
+      const g = approvedGovRegCells(approved, !!sub, o.partner?.gstNumber ?? null);
+      row[GOV_REG_EXPORT_HEADERS.type] = g.label;
+      row[GOV_REG_EXPORT_HEADERS.number] = g.number;
+      row[GOV_REG_PENDING_HEADER] = govRegPendingNote(sub, approved, sub ? govRegDocsById.get(sub.id) : undefined, clientId);
     }
     return row;
   });
