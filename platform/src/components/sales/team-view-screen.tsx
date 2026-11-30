@@ -32,6 +32,8 @@ import {
   type TeamViewMember,
   type OverviewMember,
   type OverviewResponse,
+  type TeamScoreStatus,
+  noScoreText,
 } from '@/lib/sales-team';
 
 /* ─── Filter pill (shared select styling) ─────────────────────────────────────── */
@@ -69,7 +71,8 @@ function pctClasses(pct: number): string {
 /** Shared avatar + name + score badge header (both modes). */
 function MemberHeader({
   name, pct, meta,
-}: { name: string; pct: number | null; meta: string }) {
+  status,
+}: { name: string; pct: number | null; meta: string; status?: TeamScoreStatus }) {
   return (
     <div className="flex items-center gap-3 min-w-0">
       <div className="w-10 h-10 rounded-full bg-[var(--brand-primary)]/10 flex items-center justify-center shrink-0">
@@ -81,7 +84,7 @@ function MemberHeader({
         <div className="flex items-center gap-2 flex-wrap">
           <p className="text-sm font-semibold text-gray-900 truncate">{name}</p>
           <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-sm font-bold ${pct === null ? 'text-gray-400 bg-gray-100' : pctClasses(pct)}`}>
-            {pct === null ? '—' : `${pct}%`}
+            {pct === null ? noScoreText(status) : `${pct}%`}
           </span>
         </div>
         <p className="text-xs text-gray-500 truncate">{meta}</p>
@@ -92,10 +95,12 @@ function MemberHeader({
 
 /** "N outlets · T team · K KYC" meta line (both modes). */
 function MemberMeta({
-  outlets, teamSize, kycPending, achieved,
-}: { outlets: number; teamSize: number; kycPending: number; achieved?: { hit: number; of: number } }) {
+  outlets, teamSize, kycPending, achieved, noSales = false,
+}: { outlets: number; teamSize: number; kycPending: number; achieved?: { hit: number; of: number }; noSales?: boolean }) {
   return (
     <div className="flex items-center gap-3 mt-1.5 flex-wrap">
+      {/* Targets but no achievement imported → neutral "No sales yet", never "0/N hit" (round-6 #6). */}
+      {noSales && <span className="text-[10px] text-gray-400" data-testid="team-member-no-sales">No sales yet</span>}
       {achieved && (
         <span className="text-[10px] text-gray-500">{achieved.hit}/{achieved.of} hit target</span>
       )}
@@ -120,12 +125,14 @@ function MemberRow({ m, href }: { m: TeamViewMember; href: string }) {
     <Link href={href} className="relative flex items-center gap-3 py-3.5 px-3 hover:bg-gray-50 transition-colors active:scale-[0.99]">
       <LinkPendingHint />
       <div className="flex-1 min-w-0">
-        <MemberHeader name={m.name} pct={m.achievedPct} meta={meta} />
+        <MemberHeader name={m.name} pct={m.achievedPct} meta={meta} status={m.achievedStatus} />
         <MemberMeta
           outlets={m.outlets}
           teamSize={m.teamSize}
           kycPending={m.kycPending}
-          achieved={m.achievedPct !== null ? { hit: m.outletsAchieved, of: m.outletsWithTarget } : undefined}
+          achieved={m.achievedPct !== null && m.outletsAchieved !== null ? { hit: m.outletsAchieved, of: m.outletsWithTarget } : undefined}
+          // Stated once (round-9 #7): when the header badge already says "No sales yet", the meta line doesn't.
+          noSales={m.outletsWithTarget > 0 && m.outletsAchieved === null && m.achievedStatus !== 'NO_DATA'}
         />
       </div>
       <ChevronRight className="h-4 w-4 text-gray-300 shrink-0" />
@@ -144,7 +151,7 @@ function MemberCard({
       <LinkPendingHint />
       <div className="flex items-center gap-3">
         <div className="flex-1 min-w-0">
-          <MemberHeader name={m.name} pct={m.score} meta={meta} />
+          <MemberHeader name={m.name} pct={m.score} meta={meta} status={m.scoreStatus} />
         </div>
         <ChevronRight className="h-4 w-4 text-gray-300 shrink-0" />
       </div>
@@ -156,8 +163,8 @@ function MemberCard({
             return (
               <div key={k.code} className="flex items-center justify-between gap-2 rounded-lg bg-gray-50 px-2.5 py-1.5">
                 <span className="text-[11px] text-gray-600 truncate">{k.label}</span>
-                <span className={`shrink-0 text-xs font-bold px-2 py-0.5 rounded-full ${pct === null ? 'text-gray-400 bg-gray-100' : pctClasses(pct)}`}>
-                  {pct === null ? '—' : `${pct}%`}
+                <span className={`shrink-0 text-xs font-bold px-2 py-0.5 rounded-full ${pct === null ? 'text-gray-400 bg-gray-100' : pctClasses(pct)}`} data-testid={`team-kpi-chip-${m.id}-${k.code}`}>
+                  {pct === null ? noScoreText(m.kpiStatuses?.[k.code]) : `${pct}%`}
                 </span>
               </div>
             );
@@ -209,8 +216,10 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
     // Label follows the SELECTED view (overview unless a specific KPI is chosen) so it doesn't
     // flash "Avg Target" before data loads; the value stays guarded by the loaded data.mode.
     const fourth = !kpiActive
-      ? { label: 'Avg Score', value: data && data.mode === 'OVERVIEW' && data.summary.avgScore !== null ? `${data.summary.avgScore}%` : '—' }
-      : { label: 'Avg Target', value: data && data.mode === 'SINGLE' && data.summary.avgTargetPct !== null ? `${data.summary.avgTargetPct}%` : '—' };
+      ? { label: 'Avg Score', value: data && data.mode === 'OVERVIEW'
+          ? (data.summary.avgScore !== null ? `${data.summary.avgScore}%` : noScoreText(data.summary.avgScoreStatus)) : '—' }
+      : { label: 'Avg Target', value: data && data.mode === 'SINGLE'
+          ? (data.summary.avgTargetPct !== null ? `${data.summary.avgTargetPct}%` : noScoreText(data.summary.avgTargetStatus)) : '—' };
     return [
       { label: 'Outlets', value: s ? String(s.outlets) : '—', icon: MapPin, color: 'text-gray-600' },
       { label: 'KYC Done', value: s ? String(s.kycDone) : '—', icon: FileCheck, color: 'text-emerald-600' },

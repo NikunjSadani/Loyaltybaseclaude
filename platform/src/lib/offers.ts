@@ -49,7 +49,10 @@ export interface OfferProgress {
   unit: string;
   /** null ⇒ this outlet has no target for the KPI this month. */
   target: number | null;
-  achieved: number;
+  /** null ⇒ no counted outlet reported a value this month ("No sales yet"). */
+  achieved: number | null;
+  /** Sales at matching outlets WITHOUT this KPI's target — never part of achieved / pct (shown apart). */
+  untargetedAchieved?: number;
   /** floor(achieved/target*100), clamped 0–100 and capped at 99 unless unlocked (100 ONLY when
    *  unlocked, i.e. achieved ≥ target); null when target null/0. */
   pct: number | null;
@@ -285,6 +288,9 @@ export interface CopyMonthResult {
   created: number;
   skipped: number;
   kpiCleared: string[];
+  /** Why each cleared copy lost its KPI: MISSING (deleted / disabled) or ACHIEVEMENT_ONLY (never shown to
+   *  partners). Optional for older API payloads (→ treated as MISSING). */
+  kpiClearedReasons?: Record<string, 'MISSING' | 'ACHIEVEMENT_ONLY'>;
   unknownOutletTypes: string[];
   tiles: OfferTileAdmin[];
 }
@@ -311,9 +317,14 @@ export interface OfferKpiOption {
   code: string; label: string; unit: string;
   /** APPLIES-TO scope of the KPI (only for the form's overlap warning); absent = every outlet. */
   scope?: AppliesTo;
+  /**
+   * Present (true) only for an ACHIEVEMENT-ONLY KPI: never shown to partners, so the form hides it from the dropdown
+   * (an offer already linked to one keeps it, labelled to be changed). Kept in the list so its label still resolves.
+   */
+  achievementOnly?: true;
 }
 export async function getOfferKpis(): Promise<OfferKpiOption[]> {
-  const r = await api.get<Array<{ code: string; label: string; unit: string; enabled?: boolean } & KpiScopeFieldsLike>>(
+  const r = await api.get<Array<{ code: string; label: string; unit: string; enabled?: boolean; achievementOnly?: boolean } & KpiScopeFieldsLike>>(
     '/api/admin/kpis?enabledOnly=true',
   );
   if (!r.success || !Array.isArray(r.data)) return [];
@@ -322,6 +333,10 @@ export async function getOfferKpis(): Promise<OfferKpiOption[]> {
     .map((k) => {
       const scope = kpiScopeOf(k);
       const scoped = scope.outletTypes.length + scope.programs.length + scope.subPrograms.length > 0;
-      return { code: k.code, label: k.label || k.code, unit: k.unit ?? '', ...(scoped ? { scope } : {}) };
+      return {
+        code: k.code, label: k.label || k.code, unit: k.unit ?? '',
+        ...(scoped ? { scope } : {}),
+        ...(k.achievementOnly === true ? { achievementOnly: true as const } : {}),
+      };
     });
 }

@@ -218,8 +218,87 @@ describe('GO Targets — consolidated group KPI roll-up (read-only)', () => {
     expect(section).toHaveTextContent('850');
     // A row per outlet.
     expect(await screen.findAllByTestId('group-target-outlet-row')).toHaveLength(2);
-    // A null-pace KPI degrades to a dash rather than crashing.
-    expect(section).toHaveTextContent('—');
+    // A null-achieved KPI (no sales data) degrades to the pair line rather than crashing — and, round-9 #7,
+    // with NO big "—" % beside it.
+    expect(screen.getByTestId('group-kpi-figures-NEW').textContent).toBe('No sales yet · target 20');
+  });
+
+  it('display rules (owner 2026-11-27): whole numbers (target up / achievement down), floored %, "to go" / "✓ Achieved"', async () => {
+    stubFetch(AVAILABLE_PAYLOAD, { targets: {
+      ...TARGETS_PAYLOAD,
+      kpiTotals: [
+        { code: 'TOT', name: 'Total', target: 66782.04, achieved: 65999.1, pace: 0.99, unit: 'INR', isPrimary: true },
+        { code: 'NEAR', name: 'Near', target: 10000, achieved: 9999.5, pace: 0.99995, unit: 'INR', isPrimary: false },
+      ],
+      outlets: [{
+        outletCode: 'OUT-001', outletName: 'Sunrise Central', outletType: 'RETAIL',
+        kpis: [
+          { code: 'TOT',   name: 'Total', target: 100, achieved: 250.9, pace: 2.509, unit: 'INR',   isPrimary: true },
+          { code: 'LINES', name: 'Lines', target: 10,  achieved: 7,     pace: 0.7,   unit: 'lines', isPrimary: false },
+        ],
+      }],
+    } });
+    render(<GroupOverviewPage />);
+
+    const section = await screen.findByTestId('group-targets-section');
+    const chips = await screen.findAllByTestId('group-kpi-total');
+    expect(chips[0]).toHaveTextContent('98%');
+    expect(chips[0]).toHaveTextContent('₹65,999 / ₹66,783');
+    expect((await screen.findByTestId('group-kpi-status-TOT')).textContent).toBe('₹783 to go');
+    expect(chips[1]).toHaveTextContent('99%'); // 99.995% → 99, never 100 while short (pace would round to 100)
+    expect(chips[1]).not.toHaveTextContent('100%');
+    expect((await screen.findByTestId('group-kpi-status-NEAR')).textContent).toBe('₹1 to go');
+    expect((await screen.findByTestId('group-outlet-kpi-status-OUT-001-TOT')).textContent).toBe('✓ Achieved · +₹150 over');
+    expect((await screen.findByTestId('group-outlet-kpi-status-OUT-001-LINES')).textContent).toBe('3 lines to go');
+    // Short KPIs never show decimals; a MET KPI shows its exact figures (owner #3) → ₹250.9 / ₹100.
+    expect(chips[0].textContent).not.toMatch(/\d\.\d/);
+    expect(chips[1].textContent).not.toMatch(/\d\.\d/);
+    expect(section).toHaveTextContent('₹250.9 / ₹100');
+  });
+
+  it('audit 2026-11-27: untargeted sales shown apart; no sales data → "No sales yet"; met → exact figures; rows wrap', async () => {
+    stubFetch(AVAILABLE_PAYLOAD, { targets: {
+      ...TARGETS_PAYLOAD,
+      kpiTotals: [
+        { code: 'SALES', name: 'Sales', target: 1000, achieved: 500, pace: 0.5, unit: 'INR', isPrimary: true, untargetedAchieved: 2300 },
+        { code: 'NEW', name: 'New Outlets', target: 20, achieved: null, pace: null, unit: 'outlets', isPrimary: false },
+        { code: 'MET', name: 'Met', target: 66782.04, achieved: 66782.04, pace: 1, unit: 'INR', isPrimary: false },
+      ],
+      outlets: [{
+        outletCode: 'OUT-001', outletName: 'Sunrise Central', outletType: 'RETAIL',
+        kpis: [{ code: 'SALES', name: 'Sales', target: 1000, achieved: 500, pace: 0.5, unit: 'INR', isPrimary: true }],
+      }],
+    } });
+    render(<GroupOverviewPage />);
+    expect((await screen.findByTestId('group-kpi-untargeted-SALES')).textContent).toBe('+₹2,300 from outlets without a target');
+    expect(screen.getByTestId('group-kpi-figures-SALES')).toHaveTextContent('₹500 / ₹1,000');
+    // round-9 #7: "No sales yet" stated ONCE (the pair line) — no status-line repeat, no big "—" %.
+    expect(screen.queryByTestId('group-kpi-status-NEW')).toBeNull();
+    expect(screen.getByTestId('group-kpi-figures-NEW').textContent).toBe('No sales yet · target 20 outlets');
+    expect(screen.getByTestId('group-kpi-figures-MET')).toHaveTextContent('₹66,782.04 / ₹66,782.04');
+    expect(screen.getByTestId('group-kpi-status-MET').textContent).toBe('✓ Achieved');
+    expect(screen.getByTestId('group-outlet-kpi-row-SALES').className).toContain('flex-wrap');
+  });
+
+  it('audit #8: an untargeted amount that would display as ₹0 (₹0.4) is hidden — never "+₹0"', async () => {
+    stubFetch(AVAILABLE_PAYLOAD, { targets: {
+      ...TARGETS_PAYLOAD,
+      kpiTotals: [{ code: 'SALES', name: 'Sales', target: 1000, achieved: 500, pace: 0.5, unit: 'INR', isPrimary: true, untargetedAchieved: 0.4 }],
+    } });
+    render(<GroupOverviewPage />);
+    await screen.findByTestId('group-kpi-figures-SALES');
+    expect(screen.queryByTestId('group-kpi-untargeted-SALES')).not.toBeInTheDocument();
+  });
+
+  it('round-3 #5: a group KPI with target 0 shows "—", never "₹0"', async () => {
+    stubFetch(AVAILABLE_PAYLOAD, { targets: {
+      ...TARGETS_PAYLOAD,
+      kpiTotals: [{ code: 'GATE', name: 'Gate', target: 0, achieved: 400, pace: null, unit: 'INR', isPrimary: false }],
+    } });
+    render(<GroupOverviewPage />);
+    const fig = await screen.findByTestId('group-kpi-figures-GATE');
+    expect(fig).toHaveTextContent('₹400 so far'); // staging B1: data + no target → "so far", never "₹400 / —"
+    expect(fig.textContent).not.toMatch(/₹0/);
   });
 
   it('hides the targets section entirely when available:false', async () => {
@@ -304,6 +383,28 @@ describe('GO Visibility — per-outlet capture status (read-only, flag-gated)', 
 /* ─── Leaderboard section ───────────────────────────────────────────────────── */
 
 describe('GO Leaderboard — group shops with tenant-wide rank (read-only)', () => {
+  it('round-10 F3: the score is formatted by the API unit — ₹ whole for SALES_VALUE, 1 decimal + % for growth', async () => {
+    stubFetch(AVAILABLE_PAYLOAD, { leaderboard: { ...LEADERBOARD_PAYLOAD, unit: 'INR', entries: [
+      { ...LEADERBOARD_PAYLOAD.entries[0], score: 123456.78 },
+    ] } });
+    const { unmount } = render(<GroupOverviewPage />);
+    expect((await screen.findByTestId('group-lb-score')).textContent).toBe('Score ₹1,23,456');
+    unmount();
+    stubFetch(AVAILABLE_PAYLOAD, { leaderboard: { ...LEADERBOARD_PAYLOAD, unit: '%', entries: [
+      { ...LEADERBOARD_PAYLOAD.entries[0], score: '12.37' }, // an older API's Decimal-as-string still reads
+    ] } });
+    render(<GroupOverviewPage />);
+    expect((await screen.findByTestId('group-lb-score')).textContent).toBe('Score 12.3%');
+  });
+
+  it('round-6 #9: Score uses the partner-leaderboard formatter (rounded toward zero, no decimals)', async () => {
+    stubFetch(AVAILABLE_PAYLOAD, { leaderboard: { ...LEADERBOARD_PAYLOAD, entries: [
+      { ...LEADERBOARD_PAYLOAD.entries[0], score: 8500.7 },
+    ] } });
+    render(<GroupOverviewPage />);
+    expect((await screen.findByTestId('group-lb-score')).textContent).toBe('Score 8,500');
+  });
+
   it('renders a ranked row for each of the group’s shops', async () => {
     stubFetch(AVAILABLE_PAYLOAD, { leaderboard: LEADERBOARD_PAYLOAD });
     render(<GroupOverviewPage />);

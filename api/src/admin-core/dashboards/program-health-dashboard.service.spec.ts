@@ -265,6 +265,29 @@ describe('ProgramHealthDashboardService', () => {
     expect(res.targetAchievement.primary?.kpiCode).toBe('VOL');
   });
 
+  it('round-6 #1: targeted-only achievement, untargeted apart, null when no data; floored snapped pct', async () => {
+    mockPrisma.outlet.findMany.mockImplementation((args: { select?: Record<string, unknown> }) => {
+      if (args.select && 'partner' in args.select) return Promise.resolve([outlet({ id: 'a' })]);
+      return Promise.resolve([{ outletCode: 'O1' }, { outletCode: 'O2' }]);
+    });
+    mockPrisma.kpiDef.findMany.mockResolvedValue([
+      { code: 'VOL', label: 'Volume', unit: 'cases', isPrimary: true },
+      { code: 'NODATA', label: 'No data', unit: 'INR', isPrimary: false },
+    ]);
+    mockPrisma.outletTarget.findMany.mockResolvedValue([
+      { outletCode: 'O1', targetValues: { VOL: 100, NODATA: 50 } }, // O2 has NO VOL target
+    ]);
+    mockPrisma.outletSalesRecord.findMany.mockResolvedValue([
+      { outletCode: 'O1', kpiValues: { VOL: 99.6 } },
+      { outletCode: 'O2', kpiValues: { VOL: 900 } }, // untargeted → apart
+    ]);
+    const res = await service.programHealth(user, PERIOD);
+    const vol = res.targetAchievement.kpis.find((k) => k.kpiCode === 'VOL')!;
+    expect(vol).toMatchObject({ target: 100, achieved: 99.6, pct: 99, untargetedAchieved: 900 });
+    const nd = res.targetAchievement.kpis.find((k) => k.kpiCode === 'NODATA')!;
+    expect(nd).toMatchObject({ target: 50, achieved: null, pct: null });
+  });
+
   describe('APPLIES-TO: out-of-scope (outlet, KPI) values are excluded from the rollup', () => {
     const roster = [
       { outletCode: 'O1', programName: 'RLP', programCategory: null, outletType: { code: 'SSS' } },

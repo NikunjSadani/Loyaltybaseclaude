@@ -863,7 +863,6 @@ function buildSection11() {
         ["EmptyState", "empty-state.tsx", "Illustrated empty state for lists with zero items", "All data tables when empty"],
         ["Input", "input.tsx", "Styled text input with label, error state, help text", "All forms"],
         ["Modal", "modal.tsx", "Accessible dialog/modal overlay", "Confirm dialogs, quick-edit forms"],
-        ["ProgressBar", "progress-bar.tsx", "Horizontal progress indicator with percentage", "Target achievement, scheme progress"],
         ["Select", "select.tsx", "Dropdown select with search capability", "Filters, form selects"],
         ["Spinner", "spinner.tsx", "Loading spinner for async states", "Page loading, button loading"],
         ["StatsCard", "stats-card.tsx", "KPI card with value, label, trend indicator", "Dashboard pages"],
@@ -920,7 +919,6 @@ function buildSection11() {
       [
         ["AchievementChart", "achievement-chart.tsx", "Partner achievement vs target bar/line combination chart using Recharts", "partner/dashboard, partner/targets"],
         ["BillingTrend", "billing-trend.tsx", "Billing trend line chart over time periods for admin analytics", "admin/dashboards/payments, admin/reports"],
-        ["SalesAchievementChart", "sales-achievement-chart.tsx", "Sales team achievement chart with role-level breakdowns", "sales/dashboard"],
       ],
       [1800, 2000, 3000, 2560]
     ),

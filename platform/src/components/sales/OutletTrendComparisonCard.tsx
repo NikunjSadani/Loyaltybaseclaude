@@ -30,7 +30,8 @@ import { Spinner } from '@/components/ui/spinner';
 import { fetchTargetTrend, type TargetTrendResult, type TargetTrendPoint } from '@/lib/sales-trend';
 import { istMonthKey } from '@/lib/ist-date';
 import { getOutletTargets } from '@/lib/cached-reads';
-import { formatInrCompact, formatCompact, isInrUnit } from '@/lib/format-inr';
+import { displayPct, formatTargetPair } from '@/lib/target-display';
+import { BreakableFigure, FIGURE_CELL_CLASS } from '@/components/ui/breakable-figure';
 
 /* Minimal shapes of the outlet-targets response (same fields the detail page reads) — used ONLY
  * for the show/hide gate + the KPI dropdown options. */
@@ -53,21 +54,17 @@ function pctColor(pct: number | null): string {
   return 'text-red-500';
 }
 
-/** Format a value by the KPI's unit (INR → compact ₹; other unit → compact value + suffix). */
-function formatByUnit(value: number, unit?: string | null): string {
-  if (isInrUnit(unit)) return formatInrCompact(value);
-  return `${formatCompact(value)}${unit ? ` ${unit}` : ''}`;
-}
 
-/** This month's own achieved/target as a whole-number percent; null when there is no target. */
+/** This month's own achieved/target as a whole-number percent (floored — never 100 while short, never below
+ *  0: the shared lib/target-display rule, owner 2026-11-27); null when there is no target. */
 function monthPct(p: TargetTrendPoint): number | null {
-  return p.target > 0 ? Math.round((p.achieved / p.target) * 100) : null;
+  return p.target > 0 && p.achieved !== null ? displayPct(p.achieved, p.target) : null;
 }
 
 /**
  * Derive the three comparison buckets from a chronological per-month trend series.
  * current = last month, lastMonth = second-to-last, last3Months = mean of the last ≤3 months
- * (mean achieved / mean target; pct = mean of the non-null monthly pcts). Buckets with no month
+ * (mean achieved / mean target over the months with both; pct = that pair's floored %). Buckets with no month
  * are all-null (rendered as "—"). PURE — exported for unit testing.
  */
 export function deriveOutletTrendBuckets(trend: TargetTrendPoint[]): {
@@ -84,11 +81,21 @@ export function deriveOutletTrendBuckets(trend: TargetTrendPoint[]): {
   const last3 = trend.slice(-3);
   let last3Months = EMPTY;
   if (last3.length > 0) {
-    const meanAchieved = last3.reduce((s, p) => s + p.achieved, 0) / last3.length;
-    const meanTarget = last3.reduce((s, p) => s + p.target, 0) / last3.length;
-    const pcts = last3.map(monthPct).filter((v): v is number => v !== null);
-    const meanPct = pcts.length ? Math.round(pcts.reduce((s, v) => s + v, 0) / pcts.length) : null;
-    last3Months = { achieved: meanAchieved, target: meanTarget, pct: meanPct };
+    // Achievement AND target averaged over the SAME months — those with both a target and sales data
+    // (round-6 #5), so the pair is comparable; none → null ("—" / "No sales yet"), never a stated 0.
+    const both = last3.filter((p) => p.target > 0 && p.achieved !== null);
+    const meanAchieved = both.length ? both.reduce((s, p) => s + (p.achieved ?? 0), 0) / both.length : null;
+    // No month has both → the target falls back to the mean of the TARGETED months (same rule as the API
+    // trade comparison, round-9 #5), so the card shows "No sales yet · target X" instead of a bare "—".
+    const targeted = last3.filter((p) => p.target > 0);
+    const meanTarget = both.length
+      ? both.reduce((s, p) => s + p.target, 0) / both.length
+      : targeted.length ? targeted.reduce((s, p) => s + p.target, 0) / targeted.length : null;
+    // round-10 F1: the % is the SHOWN pair's own floored % (displayPct of the averaged achievement vs the averaged
+    // target) — never a mean of monthly %s, which can contradict the figures beside it.
+    const pairPct = meanAchieved !== null && meanTarget !== null && meanTarget > 0
+      ? displayPct(meanAchieved, meanTarget) : null;
+    last3Months = { achieved: meanAchieved, target: meanTarget, pct: pairPct };
   }
   return { current, lastMonth, last3Months };
 }
@@ -140,8 +147,8 @@ export function OutletTrendComparisonCard({ outletCode }: { outletCode: string }
     return () => { cancelled = true; };
   }, [outletCode, kpi]);
 
-  const buckets = useMemo(() => deriveOutletTrendBuckets(trend?.trend ?? []), [trend]);
   const unit = trend?.unit ?? '';
+  const buckets = useMemo(() => deriveOutletTrendBuckets(trend?.trend ?? []), [trend]);
 
   const columns = useMemo(
     () => [
@@ -204,9 +211,16 @@ export function OutletTrendComparisonCard({ outletCode }: { outletCode: string }
               <div className="text-[11px] font-medium text-gray-600">Achievement</div>
               {columns.map((c) => {
                 const v = buckets[c.key].achieved;
+                // Standard target display (round-5 #6): achievement ↓ / target ↑ as a PAIR (exact once met).
                 return (
-                  <div key={c.key} className="text-sm font-bold text-gray-800 text-center">
-                    {v === null ? '—' : formatByUnit(v, unit)}
+                  // Exact figures that wrap at digit groups at 375 px instead of overflowing (round-10 F2).
+                  <div key={c.key} className={FIGURE_CELL_CLASS}>
+                    {/* Target present but no data → "No sales yet" (round-7 #6); no bucket at all → "—". */}
+                    {v === null
+                      ? ((buckets[c.key].target ?? 0) > 0
+                        ? <span className="text-xs font-semibold text-gray-400" data-testid={`otc-no-sales-${c.key}`}>No sales yet</span>
+                        : '—')
+                      : <BreakableFigure text={formatTargetPair(v, buckets[c.key].target, unit).achieved} />}
                   </div>
                 );
               })}
@@ -218,8 +232,8 @@ export function OutletTrendComparisonCard({ outletCode }: { outletCode: string }
               {columns.map((c) => {
                 const v = buckets[c.key].target;
                 return (
-                  <div key={c.key} className="text-sm font-bold text-gray-800 text-center">
-                    {v === null ? '—' : formatByUnit(v, unit)}
+                  <div key={c.key} className={FIGURE_CELL_CLASS}>
+                    <BreakableFigure text={formatTargetPair(buckets[c.key].achieved, v, unit).target} />
                   </div>
                 );
               })}

@@ -10,6 +10,7 @@
  */
 
 import { istDateKey, istMonthKey } from '../../common/ist-date';
+import { flooredTargetPct } from '../../common/target-math';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Points Ledger (R1)
@@ -424,9 +425,14 @@ export function targetVsSalesHeaderKeys(kpiDefs: TargetVsSalesKpiDef[]): string[
   return keys;
 }
 
-/** pace ratio → percentage rounded to 1 decimal (e.g. 0.8753 → 87.5). */
-function paceToPct(pace: number): number {
-  return Math.round(pace * 1000) / 10;
+/**
+ * Pace % for one KPI cell — the shared floored WHOLE % computed from the VALUES only (round-10 F8): achieved vs
+ * target with the float-noise-only tolerance, so it can never round up (₹1 short of ₹1 crore → 99). No
+ * ratio fallback: a cell missing its target or achievement is blank (''), never a % rebuilt from a rounded ratio.
+ */
+export function paceCellPct(k: { target: number | null; achieved: number | null } | undefined): number | '' {
+  if (!k || k.target === null || !(k.target > 0) || k.achieved === null) return '';
+  return flooredTargetPct(k.achieved, k.target);
 }
 
 /**
@@ -493,7 +499,8 @@ export function buildTargetVsSalesRows(
         // data at all; a real 0 stays 0.
         row[tHdr] = k && k.target !== null ? k.target : '';
         row[aHdr] = k && k.achieved !== null ? k.achieved : '';
-        row[pHdr] = k && k.pace !== null ? paceToPct(k.pace) : '';
+        // round-9 #1 / round-10 F8: the % from the VALUES only (no ratio fallback — it could round up).
+        row[pHdr] = k && k.pace !== null ? paceCellPct(k) : '';
       }
       rows.push(row);
     }

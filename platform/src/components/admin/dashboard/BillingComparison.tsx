@@ -30,6 +30,7 @@ import { AlertCircle, ChevronLeft, ChevronRight, Download, Loader2, RefreshCw } 
 import { authHeader } from '@/lib/api-client';
 import { fmtKpiNum } from '@/lib/pace';
 import { formatInrCompact, isInrUnit } from '@/lib/format-inr';
+import { fmtAchieved, fmtAchievedWithUnit } from '@/lib/target-display';
 import { PROGRAM_URL_PARAM } from '@/lib/dashboard-program';
 import { Modal } from '@/components/ui/modal';
 import { downloadButtonLabel, useDownloadAction } from '@/lib/exports/use-download-action';
@@ -119,16 +120,17 @@ export function comparisonMonthWords(key: string | null | undefined): string {
   return name ? `${name} ${m[1]}` : (key ?? '');
 }
 
-/** Compact amount for tooltips: INR → ₹ L/Cr; other units ≤ 2 dp + unit. */
+/** Tooltip amount — the shared target display rules (round-6 #9): ₹ Indian grouping, volumes 1 dp, counts whole,
+ *  rounded toward zero (a billed / sales figure). null → "—". */
 function fmtAmount(value: number | null, unit: string): string {
   if (value === null || !Number.isFinite(value)) return '—';
-  if (isInrUnit(unit)) return formatInrCompact(Math.round(value));
-  return `${fmtKpiNum(value, unit)}${unit ? ` ${unit}` : ''}`;
+  return fmtAchievedWithUnit(value, unit);
 }
 
-/** Exact figure for table cells: INR → ₹ whole rupees with Indian grouping; other units ≤ 2 dp. */
+/** Exact figure for table cells — an achievement under the shared display rules (round-5 sweep): rounded
+ *  toward zero at the unit's precision, ₹ / Indian grouping (the unit sits in the column header). */
 function fmtExact(value: number, unit: string): string {
-  return isInrUnit(unit) ? `₹${fmtKpiNum(value, unit)}` : fmtKpiNum(value, unit);
+  return fmtAchieved(value, unit);
 }
 
 function unitHeader(unit: string): string {

@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useRef, useCallback, useEffect } from 'react';
+import { displayPct, fmtAchieved, fmtTarget } from '@/lib/target-display';
 import {
   Download, Upload, FileSpreadsheet,
   CheckCircle2, Info, Trash2, History, AlertTriangle, BarChart3,
@@ -274,7 +275,11 @@ function UploadHistory({ refreshKey }: { refreshKey: number }) {
 
 // ── Pace View Component ───────────────────────────────────────────────────────
 
-function PaceView({ month }: { month: string }) {
+export function PaceView({ month, unitByCode = {} }: {
+  month: string;
+  /** KPI code → unit, from the /api/admin/kpis list the page already fetched (round-6 #3: volumes show 1 dp). */
+  unitByCode?: Record<string, string | null | undefined>;
+}) {
   const [paceData,   setPaceData]   = useState<PaceData | null>(null);
   const [loading,    setLoading]    = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
@@ -362,7 +367,10 @@ function PaceView({ month }: { month: string }) {
               <td className="px-3 py-2 text-gray-500 whitespace-nowrap">{outlet.outletType}</td>
               {kpiCodes.map(code => {
                 const k = outlet.kpis.find(x => x.code === code);
-                const pctVal = k && k.pace !== null ? Math.round(k.pace * 100) : null;
+                // Same helpers as the sales screens (round-5 #10): % floored from the snapped exact values; no
+                // target or no sales data → "—".
+                const pctVal = k && k.target != null && k.target > 0 && k.achieved != null
+                  ? displayPct(k.achieved, k.target) : null;
                 const pctColor =
                   pctVal === null  ? 'text-gray-400' :
                   pctVal >= 100    ? 'text-emerald-600 font-semibold' :
@@ -372,10 +380,10 @@ function PaceView({ month }: { month: string }) {
                 return (
                   <React.Fragment key={`${outlet.outletCode}-${code}`}>
                     <td className="text-center px-2 py-2 border-l border-gray-100 text-gray-700">
-                      {k?.target ?? '—'}
+                      {k?.target != null && k.target > 0 ? fmtTarget(k.target, unitByCode[code], k.achieved) : '—'}
                     </td>
                     <td className="text-center px-2 py-2 text-gray-700">
-                      {k?.achieved ?? '—'}
+                      {k?.achieved != null ? fmtAchieved(k.achieved, unitByCode[code], k.target) : '—'}
                     </td>
                     <td className={`text-center px-2 py-2 ${pctColor}`}>
                       {pctVal !== null ? `${pctVal}%` : '—'}
@@ -871,7 +879,7 @@ export default function SalesUploadPage() {
           </button>
         </div>
 
-        {showPace && <PaceView month={salesMonth} />}
+        {showPace && <PaceView month={salesMonth} unitByCode={Object.fromEntries(kpiDefs.map((k) => [k.id, k.unit]))} />}
       </div>
 
       {/* ── Upload History ────────────────────────────────────────────────── */}

@@ -21,15 +21,17 @@ import {
 } from 'lucide-react';
 import { Spinner } from '@/components/ui/spinner';
 import {
-  pct, pctColor, pctBg, pctBarColor,
-  buildMonthRange, formatMonth,
+  pctColor, pctBg, pctBarColor,
+  formatMonth,
 } from '@/lib/targets';
 import { getGifsySettings } from '@/lib/gifsy-settings';
 import { istDateKey } from '@/lib/ist-date';
 import { useClientConfig } from '@/lib/platform/client-config-context';
-import { formatKpiAmount, formatKpiSoFar, formatInrWhole, isInrUnit } from '@/lib/format-inr';
-import { fmtKpiNum, fmtRemaining, remainingOf } from '@/lib/pace';
-import { useTenantFeatures } from '@/lib/tenant-features';
+import {
+  fmtAchieved, fmtAchievedWithUnit, fmtTargetWithUnit, fmtSoFar, displayPct, targetStatus, hasDisplayedAmount,
+  formatPairLine,
+} from '@/lib/target-display';
+import { TargetStatusLine } from '@/components/target-status-line';
 
 /* ─── Backend response types ─────────────────────────────────────────────────── */
 
@@ -64,7 +66,7 @@ interface TargetsResponse {
 interface DisplayParam {
   id:        string;   // kpi.code (stable key for the UI)
   label:     string;   // kpi.code formatted for display
-  unit:      string;   // 'cases' (from KpiDef, not in this response — default)
+  unit:      string;   // KpiDef.unit; '' when none (→ the count rule: whole numbers, no unit suffix)
   target:    number;
   isPrimary: boolean;
   /** partnerDashboardV2 only: sales of this KPI at the partner's OTHER outlets that have NO target for
@@ -130,32 +132,42 @@ function ParamCard({
   isCurrentPeriod = true,
 }: {
   param:    DisplayParam;
-  achieved: number;
+  /** null = no outlet reported a value for this KPI → "No sales yet", never a stated 0 / full "to go". */
+  achieved: number | null;
   timePct:  number;
   daysLeft: number;
   /** False for a past (closed) month — the untargeted-sales line then drops "so far". */
   isCurrentPeriod?: boolean;
 }) {
   const clientName = useClientConfig().branding.displayName;
-  const p          = pct(achieved, param.target);
+  // Display-only (lib/target-display, owner 2026-11-27): floored % / ceil "to go" / whole numbers from exact values.
+  const p          = displayPct(achieved, param.target);
   const col        = pctColor(p);
   const bar        = pctBarColor(p);
   // INR-unit KPIs read as money — "₹10,414" (whole rupees, Indian grouping); every other unit
   // (SKU, cases, Litre…) keeps the raw "<n> <unit>" exactly as before (owner-approved, all tenants).
-  const fmt        = (n: number) => (isInrUnit(param.unit) ? formatInrWhole(n) : `${fmtKpiNum(n, param.unit)} ${param.unit}`);
+  // Achievement rounded DOWN, target rounded UP — never a decimal on screen.
+  // A met target shows its exact figures (owner 2026-11-27 #3).
+  const fmtAch     = fmtAchievedWithUnit(achieved, param.unit, param.target);
+  const fmtTgt     = fmtTargetWithUnit(param.target, param.unit, achieved);
+  const status     = targetStatus(param.target, achieved, param.unit);
   const isAchieved = p >= 100;
   const isOnPace   = timePct - p <= 0;
-  const remaining  = remainingOf(param.target, achieved);
+  const remaining  = status.kind === 'short' ? status.toGo : 0;
   const dayWord    = daysLeft === 1 ? 'day' : 'days';
 
-  const unitLabel = fmtRemaining(remaining) === '1' ? param.unit.replace(/s$/i, '') : param.unit;
-  const paceMsg   = isOnPace
+  // No data: the pair line above already says "No sales yet" — the pace line gives only the days left (round-9 #7).
+  const paceMsg   = status.kind === 'noData'
+    ? `${daysLeft} ${dayWord} left`
+    : isOnPace
     ? `On track · ${daysLeft} ${dayWord} left`
-    : `${isInrUnit(param.unit) ? formatInrWhole(remaining > 0 ? Math.max(1, Math.ceil(remaining)) : 0) : `${fmtRemaining(remaining)} ${unitLabel}`} to go · ${daysLeft} ${dayWord} left`;
+    : `${status.kind === 'short' ? status.label : ''} · ${daysLeft} ${dayWord} left`;
   const threshold = getGifsySettings().paceAmberThreshold ?? 10;
-  const nearDone  = param.target > 0 && remaining / param.target <= threshold / 100;
-  const paceBg    = isOnPace ? 'bg-emerald-50 text-emerald-700' : nearDone ? 'bg-amber-50 text-amber-700' : 'bg-red-50 text-red-600';
-  const stripCol  = isAchieved ? 'bg-emerald-400' : isOnPace ? 'bg-emerald-400' : nearDone ? 'bg-amber-400' : 'bg-red-400';
+  const noData    = status.kind === 'noData';
+  const nearDone  = !noData && param.target > 0 && remaining / param.target <= threshold / 100;
+  // No sales data → neutral grey strip + pace line (never amber "near done" / red) — round-3 #2.
+  const paceBg    = noData ? 'bg-gray-50 text-gray-600' : isOnPace ? 'bg-emerald-50 text-emerald-700' : nearDone ? 'bg-amber-50 text-amber-700' : 'bg-red-50 text-red-600';
+  const stripCol  = noData ? 'bg-gray-200' : isAchieved ? 'bg-emerald-400' : isOnPace ? 'bg-emerald-400' : nearDone ? 'bg-amber-400' : 'bg-red-400';
 
   return (
     <div className={`bg-white rounded-2xl border overflow-hidden shadow-sm ${isAchieved ? 'border-emerald-200' : 'border-gray-100'}`}>
@@ -165,30 +177,46 @@ function ParamCard({
           <div className="flex-1 min-w-0">
             <p className="text-sm font-semibold text-gray-900 leading-tight">{param.label}</p>
           </div>
-          <span className={`text-sm font-bold px-2.5 py-1 rounded-full shrink-0 ${pctBg(p)}`}>
-            {p}%
-          </span>
+          {/* No sales data → no red 0% pill / bar (round-4 #3); the pace line says "No sales yet". */}
+          {!noData && (
+            <span className={`text-sm font-bold px-2.5 py-1 rounded-full shrink-0 ${pctBg(p)}`} data-testid={`kpi-pct-${param.id}`}>
+              {p}%
+            </span>
+          )}
         </div>
 
-        <ProgressBar value={achieved} max={param.target} color={bar} />
+        {!noData && <ProgressBar value={Math.max(0, achieved ?? 0)} max={param.target} color={bar} />}
 
-        <div className="flex items-center justify-between text-xs">
+        {/* No sales data → the shared pair line, ONCE (round-9 #3/#7), never "Achieved: —". */}
+        {noData ? (
+          <p className="text-xs font-semibold text-gray-500" data-testid={`kpi-pair-${param.id}`}>
+            {formatPairLine(null, param.target, param.unit)}
+          </p>
+        ) : (
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-xs">
           <div>
             <span className="text-gray-400">Achieved: </span>
-            <span className={`font-bold ${col}`}>{fmt(achieved)}</span>
+            <span className={`font-bold ${noData ? 'text-gray-500' : col}`} data-testid={`kpi-achieved-${param.id}`}>{fmtAch}</span>
           </div>
           <div>
             <span className="text-gray-400">Target: </span>
-            <span className="font-semibold text-gray-700">{fmt(param.target)}</span>
+            <span className="font-semibold text-gray-700">{fmtTgt}</span>
           </div>
         </div>
+        )}
+
+        {/* "₹X to go" / "✓ Achieved · +₹X over" (owner 2026-11-27). Behind pace, the pace strip below already
+            reads "₹X to go · N days left" — shown once, never twice. */}
+        {(isAchieved || isOnPace) && (
+          <TargetStatusLine target={param.target} achieved={achieved} unit={param.unit} testId={`kpi-status-${param.id}`} />
+        )}
 
         {/* partnerDashboardV2: sales at the partner's outlets WITHOUT this target — neutral, never part
             of the % above. Absent (byte-identical card) with the flag OFF, for single-outlet partners,
             when every outlet has the target, and when the amount is ≤ 0 (net returns). */}
-        {(param.untargetedAchieved ?? 0) >= 0.5 && (
+        {hasDisplayedAmount(param.untargetedAchieved, param.unit) && (
           <p className="text-[10px] text-gray-500" data-testid={`kpi-untargeted-extra-${param.id}`}>
-            +{formatKpiAmount(param.untargetedAchieved ?? 0, param.unit)}{isCurrentPeriod ? ' so far' : ''} at outlets without this target
+            +{fmtAchievedWithUnit(param.untargetedAchieved ?? 0, param.unit)}{isCurrentPeriod ? ' so far' : ''} at outlets without this target
           </p>
         )}
 
@@ -222,8 +250,8 @@ function SoFarCard({
 }: { param: SoFarParam; isCurrentPeriod: boolean; periodLabel: string }) {
   // A closed (past) month is final — no "this month" / "so far" wording there.
   const value = isCurrentPeriod
-    ? formatKpiSoFar(param.achieved, param.unit)
-    : param.achieved === null || !Number.isFinite(param.achieved) ? '—' : formatKpiAmount(param.achieved, param.unit);
+    ? fmtSoFar(param.achieved, param.unit)
+    : param.achieved === null || !Number.isFinite(param.achieved) ? '—' : fmtAchievedWithUnit(param.achieved, param.unit);
   return (
     <div
       className="bg-white rounded-2xl border border-gray-100 overflow-hidden shadow-sm"
@@ -271,12 +299,7 @@ export default function PartnerTargetsPage() {
   const [period,  setPeriod]  = useState(currentPeriodValue);
   const [loading, setLoading] = useState(true);
   const [data,    setData]    = useState<TargetsResponse | null>(null);
-  // partnerDashboardV2 (Bajaj, tenant-scoped) — the SAME DB-backed flag the dashboard reads, from the
-  // same authenticated /partner/me features (normalized). It gates the target-less "so far" cards and
-  // the targeted-outlets-only multi-outlet aggregation; OFF (Deoleo) → today's page. The page waits for
-  // it (spinner) so a v2 tenant never flashes the flag-OFF layout first.
-  const { features, loading: featuresLoading } = useTenantFeatures('/api/partner/me');
-  const v2 = features.partnerDashboardV2;
+  // Every number / "so far" rule on this page applies to ALL tenants (owner 2026-11-28) — no tenant-flag read.
 
   /* Fetch on period change */
   useEffect(() => {
@@ -306,13 +329,15 @@ export default function PartnerTargetsPage() {
 
   /* Flatten to params + achievements from the FIRST outlet's KPIs (partner
      typically has one outlet; if multiple outlets exist we aggregate). */
-  const { params, soFarParams, achievementMap, tableCols } = useMemo((): {
+  const { params, soFarParams, achievementMap, hasScoredData, tableCols } = useMemo((): {
     params: DisplayParam[];
     soFarParams: SoFarParam[];
     achievementMap: Record<string, number>;
+    /** Per scored KPI: did ANY counted outlet report a value? false → "No sales yet" (audit #3). */
+    hasScoredData: Record<string, boolean>;
     tableCols: TableCol[];
   } => {
-    if (!data || data.outlets.length === 0) return { params: [], soFarParams: [], achievementMap: {}, tableCols: [] };
+    if (!data || data.outlets.length === 0) return { params: [], soFarParams: [], achievementMap: {}, hasScoredData: {}, tableCols: [] };
 
     // Collect the union of all KPI codes across all outlets
     const kpiCodeSet = new Set<string>();
@@ -335,6 +360,7 @@ export default function PartnerTargetsPage() {
     const unitByCode:    Record<string, string>  = {};
     // At least one outlet reported a non-null achieved — false = no sales data yet ("—" on a no-target card).
     const hasAchieved:   Record<string, boolean> = {};
+    const hasTargetedData: Record<string, boolean> = {};
     const kpiCodes = [...kpiCodeSet];
 
     // partnerDashboardV2 ONLY — a partner can own several outlets. A KPI's scored figure (target AND
@@ -347,9 +373,8 @@ export default function PartnerTargetsPage() {
 
     for (const outlet of data.outlets) {
       for (const k of outlet.kpis) {
-        if (!v2) {
-          targetSum[k.code]        = (targetSum[k.code]        ?? 0) + (k.target   ?? 0);
-        } else if ((k.target ?? 0) > 0) {
+        // Number rules for EVERY tenant (owner 2026-11-28): targeted outlets only; untargeted sales apart.
+        if ((k.target ?? 0) > 0) {
           targetSum[k.code]        = (targetSum[k.code]        ?? 0) + (k.target as number);
           targetedAchieved[k.code] = (targetedAchieved[k.code] ?? 0) + (k.achieved ?? 0);
         } else {
@@ -357,6 +382,10 @@ export default function PartnerTargetsPage() {
         }
         achievedSum[k.code] = (achievedSum[k.code] ?? 0) + (k.achieved ?? 0);
         hasAchieved[k.code] = (hasAchieved[k.code] ?? false) || (k.achieved !== null && k.achieved !== undefined);
+        // Scored on targeted outlets only → only THEIR reported values count as "has data".
+        if ((k.target ?? 0) > 0) {
+          hasTargetedData[k.code] = (hasTargetedData[k.code] ?? false) || (k.achieved !== null && k.achieved !== undefined);
+        }
         if (!nameByCode[k.code] && k.name) nameByCode[k.code] = k.name;
         primaryByCode[k.code] = (primaryByCode[k.code] ?? false) || (k.isPrimary ?? false);
         if (!unitByCode[k.code] && k.unit) unitByCode[k.code] = k.unit;
@@ -372,20 +401,22 @@ export default function PartnerTargetsPage() {
       .map((code) => ({
         id:        code,
         label:     labelOf(code),
-        unit:      unitByCode[code] ?? 'cases',
+        // Empty unit stays EMPTY = the count rule (whole numbers), never a fake 'cases' (round-7 #4).
+        unit:      unitByCode[code] ?? '',
         target:    targetSum[code] ?? 0,
         isPrimary: primaryByCode[code] ?? false, // real flag; primaryParam falls back to first
-        ...(v2 ? { untargetedAchieved: untargetedSum[code] ?? 0 } : {}),
+        untargetedAchieved: untargetedSum[code] ?? 0,
       }));
 
     // Flag OFF → achievement = the plain sum (as before). v2 → scored achievement per targeted KPI =
     // targeted outlets only (drives %, bar, pace, "targets hit").
     const scoredAchieved: Record<string, number> = { ...achievedSum };
-    if (v2) for (const p of displayParams) scoredAchieved[p.id] = targetedAchieved[p.id] ?? 0;
+    for (const p of displayParams) scoredAchieved[p.id] = targetedAchieved[p.id] ?? 0;
 
     // v2: KPIs with NO target (summed target ≤ 0) → neutral "so far" cards: never scored, never counted
     // in "X/Y targets hit", never the hero's primary (owner 2026-11-15). Flag OFF → hidden, as before.
-    const soFar: SoFarParam[] = !v2 ? [] : kpiCodes
+    // EVERY tenant (round-5 #8): target-less KPIs are neutral "so far" cards, matching the dashboard hero.
+    const soFar: SoFarParam[] = kpiCodes
       .filter(code => !((targetSum[code] ?? 0) > 0))
       .map((code) => ({
         id:       code,
@@ -403,8 +434,8 @@ export default function PartnerTargetsPage() {
       name: nameByCode[code] ?? code.replace(/_/g, ' '),
     }));
 
-    return { params: displayParams, soFarParams: soFar, achievementMap: scoredAchieved, tableCols: cols };
-  }, [data, v2]);
+    return { params: displayParams, soFarParams: soFar, achievementMap: scoredAchieved, hasScoredData: hasTargetedData, tableCols: cols };
+  }, [data]);
 
   const pace = useMemo(() => (data?.period ? computePace(data.period) : null), [data]);
 
@@ -412,11 +443,11 @@ export default function PartnerTargetsPage() {
 
   const monthlyTargetPct = useMemo(() => {
     if (!primaryParam) return 0;
-    return pct(achievementMap[primaryParam.id] ?? 0, primaryParam.target);
+    return displayPct(achievementMap[primaryParam.id] ?? 0, primaryParam.target);
   }, [primaryParam, achievementMap]);
 
   const unlockedCount = useMemo(
-    () => params.filter(p => pct(achievementMap[p.id] ?? 0, p.target) >= 100).length,
+    () => params.filter(p => displayPct(achievementMap[p.id] ?? 0, p.target) >= 100).length,
     [params, achievementMap],
   );
 
@@ -451,7 +482,7 @@ export default function PartnerTargetsPage() {
         </div>
       </div>
 
-      {loading || featuresLoading ? (
+      {loading ? (
         <div className="flex items-center justify-center min-h-48"><Spinner size="lg" /></div>
       ) : params.length === 0 && soFarParams.length === 0 ? (
         <div className="flex flex-col items-center gap-3 py-16 text-center">
@@ -479,8 +510,14 @@ export default function PartnerTargetsPage() {
             const timePct  = pace?.timePct ?? 100;
             const paceGap  = timePct - monthlyTargetPct;
 
-            const cardState: 'ALL_MET' | 'PARTIAL' | 'WARN' | 'CRITICAL' =
+            // No sales data (round-5 #1): every scored KPI without data → the neutral NO_DATA card; only the
+            // primary without data → its % reads "—" and the card is never CRITICAL / Urgent on a missing figure.
+            const allNoData     = params.every(p => hasScoredData[p.id] === false);
+            const primaryNoData = !!primaryParam && hasScoredData[primaryParam.id] === false;
+            const cardState: 'ALL_MET' | 'PARTIAL' | 'WARN' | 'CRITICAL' | 'NO_DATA' =
+              allNoData                                  ? 'NO_DATA'  :
               unlockedCount === params.length            ? 'ALL_MET'  :
+              primaryNoData                              ? 'PARTIAL'  :
               paceGap > 20 || (daysLeft <= 3 && paceGap > 5) ? 'CRITICAL' :
               paceGap > 5                               ? 'WARN'     :
                                                           'PARTIAL';
@@ -507,6 +544,14 @@ export default function PartnerTargetsPage() {
                 strip:     'bg-amber-400/25 text-amber-100',
                 stripIcon: AlertTriangle,
               },
+              NO_DATA:  {
+                bg:        'linear-gradient(135deg, #4b5563 0%, #374151 100%)',
+                Icon:      Target,
+                // round-10 F6: "No sales yet" is said on the KPI cards — the hero shows no chip, just "N days left".
+                chip:      { bg: 'bg-white/15',      text: 'text-white/80',   label: '' },
+                strip:     'bg-white/15 text-white/80',
+                stripIcon: Target,
+              },
               CRITICAL: {
                 bg:        'linear-gradient(135deg, #dc2626 0%, #7f1d1d 100%)',
                 Icon:      AlertCircle,
@@ -531,10 +576,13 @@ export default function PartnerTargetsPage() {
                       </p>
                     )}
                   </div>
-                  <span className={`flex items-center gap-1 text-[10px] font-bold px-2.5 py-1 rounded-full shrink-0 ${cfg.chip.bg} ${cfg.chip.text}`}>
-                    <Icon className="h-3 w-3" />
-                    {cfg.chip.label}
-                  </span>
+                  {cfg.chip.label && (
+                    <span className={`flex items-center gap-1 text-[10px] font-bold px-2.5 py-1 rounded-full shrink-0 ${cfg.chip.bg} ${cfg.chip.text}`}
+                      data-testid="hero-state-chip">
+                      <Icon className="h-3 w-3" />
+                      {cfg.chip.label}
+                    </span>
+                  )}
                 </div>
 
                 <div className="px-5 pt-4 pb-4 flex items-end justify-between gap-4">
@@ -544,15 +592,20 @@ export default function PartnerTargetsPage() {
                     </p>
                     <p className="text-white/60 text-xs mt-1.5 font-medium">targets hit this month</p>
                   </div>
-                  <div className="text-right pb-1">
-                    <p className="text-2xl font-extrabold text-white/90">{monthlyTargetPct}%</p>
-                    <p className="text-white/50 text-[10px] mt-0.5">{primaryParam?.label ?? 'primary target'}</p>
-                  </div>
+                  {/* Primary has no data → nothing here (round-10 F6): its card below says "No sales yet" once. */}
+                  {!primaryNoData && (
+                    <div className="text-right pb-1">
+                      <p className="text-2xl font-extrabold text-white/90" data-testid="hero-primary-pct">{monthlyTargetPct}%</p>
+                      <p className="text-white/50 text-[10px] mt-0.5">{primaryParam?.label ?? 'primary target'}</p>
+                    </div>
+                  )}
                 </div>
 
                 <div className={`mx-3 mb-3 rounded-xl px-3 py-2.5 flex items-center gap-2 text-[11px] font-bold ${cfg.strip}`}>
                   <StripIcon className="h-3.5 w-3.5 shrink-0" />
-                  {cardState === 'ALL_MET'
+                  {cardState === 'NO_DATA'
+                    ? `${daysLeft} ${dWord} left` // "No sales yet" lives on the KPI cards — stated once (round-10 F6)
+                    : cardState === 'ALL_MET'
                     ? `All targets achieved! Incentive being verified by ${clientName}.`
                     : `${notHit} target${notHit !== 1 ? 's' : ''} still to close · ${daysLeft} ${dWord} left`}
                 </div>
@@ -566,7 +619,7 @@ export default function PartnerTargetsPage() {
               <ParamCard
                 key={param.id}
                 param={param}
-                achieved={achievementMap[param.id] ?? 0}
+                achieved={hasScoredData[param.id] === false ? null : (achievementMap[param.id] ?? 0)}
                 timePct={pace?.timePct ?? 100}
                 daysLeft={pace?.daysLeft ?? 0}
                 isCurrentPeriod={isCurrentPeriod}
@@ -612,13 +665,15 @@ export default function PartnerTargetsPage() {
                               </td>
                             );
                           }
-                          const p = k.target && k.target > 0 ? pct(k.achieved ?? 0, k.target) : null;
-                          // v2: no target for this outlet → the same neutral formatting as the "so far" cards
-                          // (₹2.8K / 2,755.1 cases). Targeted cells, and every cell with the flag OFF, keep
-                          // the raw value + (%) as before.
-                          const shown = v2 && p === null && k.achieved !== null && k.achieved !== undefined
-                            ? formatKpiAmount(k.achieved, k.unit)
-                            : (k.achieved ?? '—');
+                          // No sales record → "—" with no "(0%)" (round-5 #3).
+                          const p = k.target && k.target > 0 && k.achieved !== null && k.achieved !== undefined
+                            ? displayPct(k.achieved, k.target) : null;
+                          // No target for this outlet → the neutral "so far" formatting (every tenant).
+                          // round-9 #4: a cell WITH a target shows the shared pair ("5/10 cases", or "No sales yet ·
+                          // target X" with no data); without a target → the neutral "so far" figure / "—".
+                          const shown = (k.target ?? 0) > 0
+                            ? formatPairLine(k.achieved, k.target, k.unit)
+                            : k.achieved !== null && k.achieved !== undefined ? fmtAchievedWithUnit(k.achieved, k.unit) : '—';
                           return (
                             <td key={c.code} className="py-2 px-2 text-right">
                               <span className="text-gray-800 font-mono">{shown}</span>

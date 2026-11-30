@@ -366,6 +366,51 @@ describe('PGT — server confirmation + not-editable reason', { timeout: 30_000 
     expect(within(row).queryByTestId('parent-gst-type-reapply')).toBeNull();
   });
 
+  it('PGT28 (CI flake root cause): a pick made BEFORE the control\'s mount effect runs is NOT reset to the current type', async () => {
+    // Under load the test's change event can land between React's commit (the select is in the DOM) and the flush of
+    // the control's passive mount effect. The old "sync value from `current`" effect then ran AFTER the pick and reset
+    // it (COMPOSITE → REGULAR = current) → Save disabled → no POST (PGT25 / PGT2 failed this way in CI). This forces
+    // that order deterministically: the pick fires from a MutationObserver the moment the select is inserted.
+    const calls = stub({
+      govReg: true,
+      parents: [{ ...base, gstRegistrationType: 'REGULAR', groupGstRegistrationType: 'REGULAR', groupTypeSource: 'PARENT', parentTypeEditable: true }],
+      post: { ok: true, body: { success: true, data: { parentId: 'par-1', gstRegistrationType: 'COMPOSITE', previous: 'REGULAR', headline: 'Saved.' } } },
+    });
+    let picked = false;
+    const mo = new MutationObserver(() => {
+      const sel = document.querySelector('[data-testid="parent-gst-type-select"]');
+      if (sel && !picked) {
+        picked = true;
+        fireEvent.change(sel, { target: { value: 'COMPOSITE' } });
+      }
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+    try {
+      render(<AdminParentsPage />);
+      const row = await screen.findByTestId('parent-gst-row-par-1', undefined, LOAD);
+      await waitFor(() => expect(picked).toBe(true), LOAD);
+      // The pick survives the mount effect: the select keeps COMPOSITE and Save is enabled.
+      await waitFor(() => expect((within(row).getByTestId('parent-gst-type-select') as HTMLSelectElement).value).toBe('COMPOSITE'), LOAD);
+      expect(within(row).getByTestId('parent-gst-type-save')).not.toBeDisabled();
+      fireEvent.click(within(row).getByTestId('parent-gst-type-save'));
+      await waitFor(() => {
+        const post = calls.find((c) => c.method === 'POST' && c.url === '/api/kyc/parents/par-1/gst-registration-type');
+        expect(JSON.parse(post!.body!)).toEqual({ gstRegistrationType: 'COMPOSITE' });
+      }, LOAD);
+    } finally {
+      mo.disconnect();
+    }
+  });
+
+  it('PGT29: when the current type really changes (a save / refresh), the select follows it', async () => {
+    await saveWith({ headline: 'Saved.', updatedChildren: [] });
+    await screen.findByTestId('parent-gst-type-saved-message', undefined, LOAD);
+    const row = screen.getByTestId('parent-gst-row-par-1');
+    await waitFor(() => expect(within(row).getByTestId('parent-gst-type-current')).toHaveTextContent('Composition Scheme'), LOAD);
+    expect((within(row).getByTestId('parent-gst-type-select') as HTMLSelectElement).value).toBe('COMPOSITE');
+    expect(within(row).getByTestId('parent-gst-type-save')).toBeDisabled(); // value === current again
+  });
+
   it('PGT14: control hidden → parentTypeNotEditableReason shown', async () => {
     stub({ govReg: true, parents: [{
       ...base, groupGstRegistrationType: 'REGULAR', groupTypeSource: 'MEMBER', parentTypeEditable: false,

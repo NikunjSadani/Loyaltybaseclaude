@@ -29,6 +29,7 @@
  * before the first chunk — never a query per row.
  */
 import { BadRequestException } from '@nestjs/common';
+import { flooredTargetPct } from '../../../common/target-math';
 import { appliesToOutlet, kpiAppliesTo, type AppliesTo } from '../../../common/applies-to/applies-to';
 import type { JwtPayload } from '../../../common/decorators/current-user.decorator';
 import { istDateTimeCell } from '../../../common/ist-date';
@@ -336,7 +337,7 @@ export async function runTargetVsSales(
           }
           kpiRow[tHdr] = included && target !== null ? (target as XlsxCell) : '';
           kpiRow[aHdr] = included && achieved !== null ? (achieved as XlsxCell) : '';
-          // Pace % is FLOORED to 1 dp (the card's convention — never rounded up, so 19.96 reads 19.9 next to
+          // Pace % = the shared floored, snapped WHOLE % (round-6 #7; was 1 dp) (the card's convention — never rounded up, so 19.96 reads 19.9 next to
           // "Under 20%"). On the bucket KPI of a bucketed row it is the card's own displayPct, clamped into the band,
           // so it can never contradict the Billing bucket cell (e.g. a target met within 0.005 reads 100.0).
           let pct: XlsxCell = '';
@@ -344,7 +345,7 @@ export async function runTargetVsSales(
             pct =
               bucketKey && bucketKpi && def.code === bucketKpi.code
                 ? displayPct(billingKpiValue(targetValues, def.code), billingKpiValue(kpiValues, def.code), bucketKey)
-                : floorPct1(pace * 100);
+                : flooredTargetPct(achieved as number, target as number);
           }
           kpiRow[pHdr] = pct;
         }

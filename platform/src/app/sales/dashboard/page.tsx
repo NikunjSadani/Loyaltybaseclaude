@@ -13,9 +13,11 @@ import { Button } from '@/components/ui/button';
 import { Spinner } from '@/components/ui/spinner';
 import { KYCStatus } from '@/types';
 import { kycTaskHrefFor } from '@/lib/sales-kyc-link';
-import { pct, pctBarColor } from '@/lib/targets';
+import { pctBarColor } from '@/lib/targets';
+import { fmtAchieved, fmtAchievedWithUnit, fmtTarget, displayPct, targetStatus, hasDisplayedAmount, formatPairLine, fmtSoFar } from '@/lib/target-display';
+import { TargetStatusLine } from '@/components/target-status-line';
 import { type SalesRole, getRole, canEnroll, hasTeamView } from '@/lib/sales-role';
-import { classifyPaceGap, buildCasesToGoMsg, fmtKpiNum, remainingOf } from '@/lib/pace';
+import { classifyPaceGap } from '@/lib/pace';
 import { istDateKey, istMonthKey } from '@/lib/ist-date';
 import { getGifsySettings } from '@/lib/gifsy-settings';
 import { fetchTaskConfigResult, type TaskConfig, type CustomTaskItem } from '@/lib/task-config';
@@ -36,7 +38,7 @@ import { TargetTrendChart } from '@/components/target-trend-chart';
 import { useOutletTypeLabels } from '@/lib/platform/use-outlet-type-labels';
 import { useTenantFeatures } from '@/lib/tenant-features';
 import { TradeComparisonCard } from '@/components/sales/trade-comparison-card';
-import { formatCompact, isInrUnit } from '@/lib/format-inr';
+import { isInrUnit } from '@/lib/format-inr';
 
 /* ─── Types ──────────────────────────────────────────────────────────────────── */
 
@@ -82,7 +84,10 @@ function ageInDays(dateStr?: string): number {
 
 interface SalesKpi {
   code: string; name: string; unit: string; isPrimary: boolean;
-  target: number; achieved: number; pace: number | null;
+  /** achieved null = no outlet reported a value (→ "No sales yet"). SUM KPIs: targeted outlets only. */
+  target: number; achieved: number | null; pace: number | null;
+  /** SUM KPIs: sales at outlets WITHOUT this KPI's target — never part of achieved / % (shown apart). */
+  untargetedAchieved?: number;
   // Aggregation roll-up (backend): 'OUTLET_COUNT' → target/achieved are OUTLET counts, not sums.
   rollup?: 'SUM' | 'OUTLET_COUNT';
 }
@@ -91,7 +96,8 @@ const kpiUnitLabel = (k: SalesKpi): string => (k.rollup === 'OUTLET_COUNT' ? 'ou
 interface SalesTargets {
   period: string | null; outletCount: number;
   kpis: SalesKpi[];
-  trend: { month: string; target: number; achieved: number }[];
+  /** achieved null = no sales data that month (API, round-5 #6). */
+  trend: { month: string; target: number; achieved: number | null }[];
 }
 
 /** Real target vs achievement, summed across the rep's outlets (GET /api/sales/targets). */
@@ -116,17 +122,29 @@ function TargetSummaryCard({ targets, role }: { targets: SalesTargets; role: Sal
   // Pace badge is driven by the PRIMARY metric (owner): a plain "{remaining} {unit}
   // to go" the rep can act on, coloured by how the PRIMARY KPI is pacing — NOT the
   // all-KPI average, which is skewed green when a secondary KPI is over-achieved.
-  const primaryKpi    = kpis.find((k) => k.isPrimary) ?? withTarget[0] ?? null;
-  const primaryPct    = primaryKpi && primaryKpi.target > 0 ? pct(primaryKpi.achieved, primaryKpi.target) : 0;
-  const primaryLeft   = primaryKpi ? remainingOf(primaryKpi.target, primaryKpi.achieved) : 0;
-  const paceStatus    = primaryLeft === 0
+  // A KPI without a target is never the pace headline (never "target met 🎉" with nothing to meet): the
+  // first FLAGGED primary that has a target, else the first KPI with one — same pick as the partner side.
+  const primaryKpi    = kpis.find((k) => k.isPrimary && k.target > 0) ?? withTarget[0] ?? null;
+  // Display-only (lib/target-display, owner 2026-11-27): floored %, ceil "to go" from exact values.
+  const primaryPct    = primaryKpi && primaryKpi.target > 0 ? displayPct(primaryKpi.achieved, primaryKpi.target) : 0;
+  const primaryStatus = primaryKpi ? targetStatus(primaryKpi.target, primaryKpi.achieved, kpiUnitLabel(primaryKpi)) : null;
+  const primaryLeft   = primaryStatus?.kind === 'short' ? primaryStatus.toGo : 0;
+  const noSalesYet    = primaryStatus?.kind === 'noData';
+  // No sales data → neutral / pending style (same as the partner footer + chart badge).
+  const paceStatus    = noSalesYet
+    ? 'neutral'
+    : primaryLeft === 0
     ? 'green'
     : classifyPaceGap(timePct - primaryPct, timePct, getGifsySettings().paceAmberThreshold ?? 10);
-  const paceBg        = paceStatus === 'green' ? 'bg-emerald-50' : paceStatus === 'amber' ? 'bg-amber-50' : 'bg-red-50';
-  const paceTextColor = paceStatus === 'green' ? 'text-emerald-700' : paceStatus === 'amber' ? 'text-amber-700' : 'text-red-600';
-  const paceText      = primaryLeft === 0
-    ? `${primaryKpi?.name ?? 'Primary'} target met 🎉`
-    : buildCasesToGoMsg(primaryLeft, primaryKpi ? kpiUnitLabel(primaryKpi) : '', daysLeft);
+  const paceBg        = paceStatus === 'neutral' ? 'bg-gray-50' : paceStatus === 'green' ? 'bg-emerald-50' : paceStatus === 'amber' ? 'bg-amber-50' : 'bg-red-50';
+  const paceTextColor = paceStatus === 'neutral' ? 'text-gray-600' : paceStatus === 'green' ? 'text-emerald-700' : paceStatus === 'amber' ? 'text-amber-700' : 'text-red-600';
+  // round-10 F6: the primary's ROW already says "No sales yet · target X" — the pace line gives only the days left.
+  const paceText      = noSalesYet
+    ? `${daysLeft} ${daysLeft === 1 ? 'day' : 'days'} left`
+    : primaryLeft === 0
+    // Met → the surplus is stated (round-6 #8), like every secondary tile.
+    ? `${primaryKpi?.name ?? 'Primary'}: ${primaryStatus?.kind === 'achieved' ? primaryStatus.label : '✓ Achieved'} 🎉`
+    : `${primaryStatus?.kind === 'short' ? primaryStatus.label : ''} · ${daysLeft} ${daysLeft === 1 ? 'day' : 'days'} left`;
 
   return (
     <Link href={hasTeamView(role) ? '/sales/team' : '/sales/outlets'} className="block">
@@ -155,28 +173,44 @@ function TargetSummaryCard({ targets, role }: { targets: SalesTargets; role: Sal
           ) : (
             <>
               {kpis.map((k) => {
-                const p   = k.target > 0 ? pct(k.achieved, k.target) : 0;
+                const p   = k.target > 0 ? displayPct(k.achieved, k.target) : 0;
                 const bar = pctBarColor(p);
-                // ₹ KPIs (SUM-rolled with a rupee unit) render as compact Indian scale (K/L/Cr) so
-                // lakhs/crores don't overflow the line. The paired achieved/target drops the ₹ symbol
-                // (repeating it on both sides reads as congested); magnitude is clear from the K/L/Cr.
-                // Volume/count KPIs (Litre, Unit) and OUTLET_COUNT KPIs keep today's exact rendering.
+                // Whole numbers (owner 2026-11-27): achievement rounded DOWN, target UP, ₹ for INR KPIs;
+                // OUTLET_COUNT KPIs count outlets (never ₹).
+                const unit     = kpiUnitLabel(k);
                 const isInrKpi = k.rollup !== 'OUTLET_COUNT' && isInrUnit(k.unit);
                 return (
                   <div key={k.code} className="space-y-1">
-                    <div className="flex items-center gap-2">
-                      <p className="text-xs font-medium text-gray-700 flex-1 truncate">
+                    {/* flex-wrap: at 360 px the figures drop below the KPI name instead of truncating it. */}
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5" data-testid={`sales-kpi-row-${k.code}`}>
+                      <p className="text-xs font-medium text-gray-700 flex-1 min-w-[7rem]">
                         {k.name}
                       </p>
-                      <span className={`text-[11px] font-bold shrink-0 ${p >= 100 ? 'text-emerald-600' : p >= 80 ? 'text-amber-600' : p >= 60 ? 'text-orange-500' : 'text-red-500'}`}>
-                        {isInrKpi
-                          ? `${formatCompact(k.achieved)}/${formatCompact(k.target)} · ${p}%`
-                          : `${fmtKpiNum(k.achieved, k.unit)}/${fmtKpiNum(k.target, k.unit)}${kpiUnitLabel(k) ? ` ${kpiUnitLabel(k)}` : ''} · ${p}%`}
+                      <span className={`text-[11px] font-bold shrink-0 ml-auto ${!(k.target > 0) || k.achieved === null ? 'text-gray-500' : p >= 100 ? 'text-emerald-600' : p >= 80 ? 'text-amber-600' : p >= 60 ? 'text-orange-500' : 'text-red-500'}`}>
+                        {/* No target → the neutral "so far" figure like every screen (round-10 F7): "₹2,755 so far" /
+                            "—", no % / bar — never "₹2,755 /—" or a red "₹2,755/₹0 · 0%". */}
+                        {k.target > 0
+                          // The shared pair line (round-8 #6): no data → "No sales yet · target X".
+                          ? `${formatPairLine(k.achieved, k.target, unit)}${k.achieved === null ? '' : ` · ${p}%`}`
+                          : fmtSoFar(k.achieved, unit)}
                       </span>
                     </div>
-                    <div className="h-1.5 bg-gray-100 rounded-full overflow-hidden">
-                      <div className={`h-full rounded-full transition-all ${bar}`} style={{ width: `${Math.min(p, 100)}%` }} />
-                    </div>
+                    {/* No target or no sales data → no empty grey bar (round-6 #9). */}
+                    {k.target > 0 && k.achieved !== null && (
+                      <div className="h-1.5 bg-gray-100 rounded-full overflow-hidden">
+                        <div className={`h-full rounded-full transition-all ${bar}`} style={{ width: `${Math.max(0, Math.min(p, 100))}%` }} />
+                      </div>
+                    )}
+                    {/* The primary KPI's "to go" is stated once — in the pace badge below. */}
+                    {k.code !== primaryKpi?.code && (
+                      <TargetStatusLine target={k.target} achieved={k.achieved} unit={unit} testId={`sales-kpi-status-${k.code}`} />
+                    )}
+                    {/* Sales at outlets WITHOUT this target — never in the figure / % above (owner 2026-11-27). */}
+                    {hasDisplayedAmount(k.untargetedAchieved, k.unit) && (
+                      <p className="text-[10px] text-gray-500" data-testid={`sales-kpi-untargeted-${k.code}`}>
+                        +{fmtAchievedWithUnit(k.untargetedAchieved, k.unit)} from outlets without a target
+                      </p>
+                    )}
                   </div>
                 );
               })}

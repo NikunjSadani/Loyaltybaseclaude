@@ -28,10 +28,10 @@ import { SignaturePad, SignatureClearButton, type SignaturePadHandle } from '@/c
 import { SoDeclarationView } from '@/components/so-declaration-view';
 import { renderSoDeclarationPdf, type SoDeclarationData } from '@/lib/so-declaration';
 import { getStoredUser } from '@/lib/auth-client';
-import { pct, pctBg, pctBarColor, getPrimaryParam } from '@/lib/targets';
+import { pctBg, pctBarColor, getPrimaryParam } from '@/lib/targets';
 import { istMonthKey } from '@/lib/ist-date';
-import { formatKpiSoFar } from '@/lib/format-inr';
-import { useTenantFeatures } from '@/lib/tenant-features';
+import { fmtAchieved, fmtTarget, fmtTargetWithUnit, fmtSoFar, displayPct, formatPairLine } from '@/lib/target-display';
+import { TargetStatusLine } from '@/components/target-status-line';
 import { fetchTargetTrend, type TargetTrendResult } from '@/lib/sales-trend';
 import { TargetTrendChart } from '@/components/target-trend-chart';
 import { OutletTrendComparisonCard } from '@/components/sales/OutletTrendComparisonCard';
@@ -1089,7 +1089,6 @@ interface OutletTargetsResponse {
   rows: { outletCode: string; kpis: Record<string, OutletKpiVal> }[];
 }
 
-const fmtTgtNum = (n: number | null | undefined) => (n === null || n === undefined ? '–' : n.toLocaleString('en-IN'));
 
 /**
  * Per-outlet Target vs Achievement — the same primary-bar + KPI-grid the Outlets cards view
@@ -1102,11 +1101,8 @@ const fmtTgtNum = (n: number | null | undefined) => (n === null || n === undefin
 function TargetAchievementCard({ outletCode }: { outletCode: string }) {
   const [cols, setCols] = useState<OutletKpiCol[] | null>(null);
   const [kpis, setKpis] = useState<Record<string, OutletKpiVal>>({});
-  // partnerDashboardV2 (Bajaj, tenant-scoped) — DB-backed tenant flag from the authenticated /sales/me
-  // features (the same seam the sales KYC/visibility screens read). Gates the neutral "so far" rendering of
-  // target-less KPIs; OFF (Deoleo) → today's card. The card waits for it so v2 never flashes a red 0%.
-  const { features, loading: featuresLoading } = useTenantFeatures('/api/sales/me');
-  const v2 = features.partnerDashboardV2;
+  // The number rules (neutral "so far" for target-less KPIs, targeted headline) apply to EVERY tenant
+  // (owner 2026-11-28) — no tenant-flag read here any more.
 
   useEffect(() => {
     if (!outletCode) { setCols(null); return; }
@@ -1125,7 +1121,7 @@ function TargetAchievementCard({ outletCode }: { outletCode: string }) {
     return () => { cancelled = true; };
   }, [outletCode]);
 
-  if (!cols || featuresLoading) return null;
+  if (!cols) return null;
   // Hide entirely when this outlet has no target/achieved for any KPI this month.
   const hasAny = cols.some((c) => {
     const k = kpis[c.code];
@@ -1133,22 +1129,21 @@ function TargetAchievementCard({ outletCode }: { outletCode: string }) {
   });
   if (!hasAny) return null;
 
-  // v2: headline the first TARGETED KPI (flagged primary first) — same pick as the partner dashboard/Targets page,
-  // so the rep and the retailer see the same headline. Flag OFF: unchanged getPrimaryParam.
+  // Headline the first TARGETED KPI (flagged primary first) — same pick as the partner dashboard/Targets page.
   const targeted = (c: { code: string }) => { const k = kpis[c.code]; return k?.target != null && k.target > 0; };
-  const primary = v2
-    ? (cols.find((c) => c.isPrimary && targeted(c)) ?? cols.find(targeted) ?? getPrimaryParam(cols))
-    : getPrimaryParam(cols);
+  // Number rules for EVERY tenant (owner 2026-11-28): the headline is the first TARGETED KPI.
+  const primary = cols.find((c) => c.isPrimary && targeted(c)) ?? cols.find(targeted) ?? getPrimaryParam(cols);
   // Exclude the ACTUAL headline KPI by code (not by isPrimary): getPrimaryParam falls back to
   // cols[0] when no KPI is flagged primary, so filtering on !isPrimary would render cols[0] twice.
   const others  = cols.filter((c) => c.code !== primary?.code);
   const pk      = primary ? kpis[primary.code] : undefined;
-  const pPct    = primary && pk?.target ? pct(pk.achieved ?? 0, pk.target) : 0;
+  // Display-only (lib/target-display): % floored from exact values — never 100 while short.
+  const pPct    = primary && pk?.target ? displayPct(pk.achieved ?? 0, pk.target) : 0;
   // A KPI with NO target this month (null / ≤ 0 — e.g. Bajaj SAMT's NON ADHO eligibility-gate KPI) has
   // nothing to be behind on: it renders a neutral grey "₹2.8K so far" (or "—" with no sales data) — no
-  // "/–", no % pill, no bar. A red "0%" read as "you have done nothing" (owner 2026-11-15). v2 ONLY —
-  // flag OFF treats every KPI as targeted, i.e. the original "x /– · 0%" rendering, unchanged.
-  const hasTgt  = (k: OutletKpiVal | undefined) => !v2 || (k?.target != null && k.target > 0);
+  // "/–", no % pill, no bar. A red "0%" read as "you have done nothing" (owner 2026-11-15).
+  // Every tenant (owner 2026-11-28): a KPI with no target is the neutral "so far" figure, never a red 0%.
+  const hasTgt  = (k: OutletKpiVal | undefined) => k?.target != null && k.target > 0;
 
   return (
     <Card data-testid="target-achievement-card">
@@ -1161,23 +1156,33 @@ function TargetAchievementCard({ outletCode }: { outletCode: string }) {
         {primary && pk && !hasTgt(pk) && (
           <div className="pb-2.5 flex items-center justify-between" data-testid={`kpi-no-target-${primary.code}`}>
             <span className="text-[11px] font-semibold text-gray-600">{primary.name}</span>
-            <span className="text-[13px] font-semibold text-gray-500">{formatKpiSoFar(pk.achieved, primary.unit)}</span>
+            <span className="text-[13px] font-semibold text-gray-500">{fmtSoFar(pk.achieved, primary.unit)}</span>
           </div>
         )}
         {primary && pk && hasTgt(pk) && (
           <div className="pb-2.5">
-            <div className="flex items-center justify-between mb-1">
-              <span className="text-[11px] font-semibold text-gray-600">{primary.name}</span>
-              <div className="flex items-center gap-1.5">
+            {/* flex-wrap: at 360 px the figures drop below the KPI name instead of squeezing it. */}
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 mb-1" data-testid="kpi-primary-row">
+              <span className="text-[11px] font-semibold text-gray-600 min-w-0">{primary.name}</span>
+              <div className="flex items-center gap-1.5 ml-auto">
                 <span className="text-[14px] font-bold text-gray-800">
-                  {fmtTgtNum(pk.achieved)}<span className="text-[12px] text-gray-400 font-normal"> /{fmtTgtNum(pk.target)}{primary.unit ? ` ${primary.unit}` : ''}</span>
+                  {(pk.achieved) === null || (pk.achieved) === undefined
+                    ? <span className="text-[13px] font-semibold text-gray-400">{formatPairLine(null, pk.target, primary.unit)}</span>
+                    : <>{fmtAchieved(pk.achieved, primary.unit, pk.target)}<span className="text-[12px] text-gray-400 font-normal"> /{fmtTargetWithUnit(pk.target, primary.unit, pk.achieved)}</span></>}
                 </span>
-                <span className={`text-[11px] font-bold px-1.5 py-0.5 rounded-full ${pctBg(pPct)}`}>{pPct}%</span>
+                {/* No sales data → no red 0% pill / bar; the pair line says "No sales yet · target X" once (round-4 #3, round-9 #7). */}
+                {pk.achieved !== null && pk.achieved !== undefined && (
+                  <span className={`text-[11px] font-bold px-1.5 py-0.5 rounded-full ${pctBg(pPct)}`}>{pPct}%</span>
+                )}
               </div>
             </div>
-            <div className="h-1.5 bg-gray-100 rounded-full overflow-hidden">
-              <div className={`h-full rounded-full ${pctBarColor(pPct)}`} style={{ width: `${Math.min(pPct, 100)}%` }} />
-            </div>
+            {pk.achieved !== null && pk.achieved !== undefined && (
+              <div className="h-1.5 bg-gray-100 rounded-full overflow-hidden">
+                <div className={`h-full rounded-full ${pctBarColor(pPct)}`} style={{ width: `${Math.max(0, Math.min(pPct, 100))}%` }} />
+              </div>
+            )}
+            <TargetStatusLine target={pk.target} achieved={pk.achieved} unit={primary.unit} variant="primary"
+              className="mt-1.5" testId={`kpi-status-${primary.code}`} />
           </div>
         )}
         {others.length > 0 && (
@@ -1188,21 +1193,30 @@ function TargetAchievementCard({ outletCode }: { outletCode: string }) {
                 return (
                   <div key={c.code} className="border-l-[3px] border-gray-200 pl-2" data-testid={`kpi-no-target-${c.code}`}>
                     <p className="text-[11px] font-semibold text-gray-600 truncate leading-tight">{c.name}</p>
-                    <p className="text-[13px] font-semibold text-gray-500 leading-tight mt-0.5">{formatKpiSoFar(k?.achieved ?? null, c.unit)}</p>
+                    <p className="text-[13px] font-semibold text-gray-500 leading-tight mt-0.5">{fmtSoFar(k?.achieved ?? null, c.unit)}</p>
                   </div>
                 );
               }
-              const pp = k?.target ? pct(k.achieved ?? 0, k.target) : 0;
+              const pp = k?.target ? displayPct(k.achieved ?? 0, k.target) : 0;
               return (
                 <div key={c.code} className="border-l-[3px] border-gray-200 pl-2">
                   <p className="text-[11px] font-semibold text-gray-600 truncate leading-tight">{c.name}</p>
-                  <div className="flex items-center justify-between mt-0.5">
-                    <p className="text-[15px] font-bold text-gray-900 leading-tight">
-                      {fmtTgtNum(k?.achieved ?? null)}
-                      <span className="text-[12px] font-semibold text-gray-500"> /{fmtTgtNum(k?.target ?? null)}</span>
+                  <div className="flex flex-wrap items-center justify-between gap-x-1 gap-y-0.5 mt-0.5" data-testid={`kpi-tile-figures-${c.code}`}>
+                    <p className="text-[15px] font-bold text-gray-900 leading-tight min-w-0">
+                      {/* No sales data → the shared pair line "No sales yet · target X" (round-8 #6), never "—/X". */}
+                      {(k?.achieved) === null || (k?.achieved) === undefined
+                        ? <span className="text-[13px] font-semibold text-gray-400">{formatPairLine(null, k?.target ?? null, c.unit)}</span>
+                        : <>
+                      {fmtAchieved(k?.achieved ?? null, c.unit, k?.target)}
+                      <span className="text-[12px] font-semibold text-gray-500"> /{fmtTarget(k?.target ?? null, c.unit, k?.achieved)}</span>
+                        </>}
                     </p>
-                    <span className={`text-[12px] font-bold px-1.5 py-0.5 rounded-full ${pctBg(pp)}`}>{pp}%</span>
+                    {k?.achieved !== null && k?.achieved !== undefined && (
+                      <span className={`text-[12px] font-bold px-1.5 py-0.5 rounded-full ${pctBg(pp)}`}>{pp}%</span>
+                    )}
                   </div>
+                  <TargetStatusLine target={k?.target} achieved={k?.achieved} unit={c.unit}
+                    className="mt-0.5" testId={`kpi-status-${c.code}`} />
                 </div>
               );
             })}

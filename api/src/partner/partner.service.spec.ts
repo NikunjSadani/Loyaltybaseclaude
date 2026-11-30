@@ -1280,27 +1280,24 @@ describe('PartnerService', () => {
       expect(mockPrisma.outletTarget.findMany.mock.calls.at(-1)![0].select).toEqual({ month: true, outletCode: true, targetValues: true });
     });
 
-    it('partnerDashboardV2 OFF (Deoleo): plain per-month sums across ALL outlets — unchanged', async () => {
+    it('round-4 #1: partnerDashboardV2 OFF (Deoleo) — the SAME targeted-only trend (chart agrees with the hero); no achievedAll', async () => {
       primeMixed();
       mockTenant.resolveClient.mockResolvedValue({ features: { partnerDashboardV2: false } });
       const res = await service.getTargetTrend(partner, 3);
       expect(res.trend).toEqual([
         { month: '2026-04', target: 0, achieved: 50 },
         { month: '2026-05', target: null, achieved: 400 },
-        { month: '2026-06', target: 1000, achieved: 2500 },
+        { month: '2026-06', target: 1000, achieved: 500 }, // targeted outlet only — never the 2,500 plain sum
       ]);
-      // Response shape unchanged: NO achievedAll key at all when the flag is OFF.
+      // achievedAll stays a v2 (Performance card) field.
       for (const t of res.trend) expect(Object.keys(t).sort()).toEqual(['achieved', 'month', 'target']);
-      // Query shape unchanged (no outletCode in the select).
-      expect(mockPrisma.outletTarget.findMany.mock.calls.at(-1)![0].select).toEqual({ month: true, targetValues: true });
-      expect(mockPrisma.outletSalesRecord.findMany.mock.calls.at(-1)![0].select).toEqual({ month: true, kpiValues: true });
     });
 
-    it('partnerDashboardV2 absent / tenant resolution fails → treated as OFF (plain sums)', async () => {
+    it('partnerDashboardV2 absent / tenant resolution fails → targeted-only trend, no achievedAll', async () => {
       primeMixed();
       mockTenant.resolveClient.mockRejectedValue(new Error('db blip'));
       const res = await service.getTargetTrend(partner, 3);
-      expect(res.trend.find((t) => t.month === '2026-06')!.achieved).toBe(2500);
+      expect(res.trend.find((t) => t.month === '2026-06')!.achieved).toBe(500);
       expect(res.trend.every((t) => !('achievedAll' in t))).toBe(true);
     });
 
@@ -1938,6 +1935,64 @@ describe('PartnerService', () => {
       mockPrisma.kpiDef.findMany.mockResolvedValue([{ code: 'S', label: 'S', unit: '', isPrimary: true, order: 1, ...u }]);
       await service.getTargetTrend(partner, 3);
       expect(mockPrisma.outletTarget.findMany.mock.calls.at(-1)![0].where.outletCode).toEqual({ in: ['O1', 'O2'] });
+    });
+  });
+
+  // ─── Achievement-only KPIs are never shown to a partner (owner, platform-wide, 2026-11-27) ─────
+  describe('getTargets / getTargetTrend — achievement-only KPIs hidden', () => {
+    const u = { outletType: null, outletTypes: [], programs: [], subPrograms: [] };
+    function prime(kpis: unknown[]) {
+      mockPrisma.channelPartner.findFirst.mockResolvedValue({ id: 'cp1' });
+      mockPrisma.outlet.findMany.mockResolvedValue([
+        { outletCode: 'O1', programName: 'RLP', programCategory: null, outletType: { code: 'SSS' } },
+      ]);
+      mockPrisma.outletTarget.findMany.mockResolvedValue([
+        { outletCode: 'O1', outletName: 'One', month: '2026-05', targetValues: { PRI: 100, B: 10, UNKNOWN: 3 } },
+      ]);
+      mockPrisma.outletSalesRecord.findMany.mockResolvedValue([
+        { outletCode: 'O1', month: '2026-05', kpiValues: { PRI: 50, 'BSC CASES': 7 } },
+      ]);
+      mockPrisma.kpiDef.findMany.mockResolvedValue(kpis);
+    }
+    const cases = { code: 'BSC CASES', label: 'BSC Cases', unit: 'cases', isPrimary: false, order: 0, enabled: true, achievementOnly: true, ...u };
+
+    it('an achievement-only KPI row is dropped; every other row (incl. a code with no KpiDef) is unchanged', async () => {
+      prime([
+        { code: 'PRI', label: 'Pri', unit: '', isPrimary: true, order: 1, enabled: true, achievementOnly: false, ...u },
+        { code: 'B', label: 'B', unit: '', isPrimary: false, order: 2, enabled: true, achievementOnly: false, ...u },
+        cases,
+      ]);
+      const res: any = await service.getTargets(partner, { period: '2026-05' });
+      expect(res.outlets[0].kpis.map((k: any) => k.code)).toEqual(['PRI', 'B', 'UNKNOWN']);
+    });
+
+    it('the primary fallback never picks an achievement-only KPI (out-of-scope tenant primary)', async () => {
+      prime([
+        { code: 'PRI', label: 'Pri', unit: '', isPrimary: true, order: 1, enabled: true, ...u, programs: ['bsc'] },
+        { ...cases, order: 0 },
+        { code: 'B', label: 'B', unit: '', isPrimary: false, order: 2, enabled: true, ...u },
+      ]);
+      const res: any = await service.getTargets(partner, { period: '2026-05' });
+      expect(res.outlets[0].kpis.map((k: any) => [k.code, k.isPrimary])).toEqual([['B', true], ['UNKNOWN', false]]);
+    });
+
+    it('trend: an explicit / primary achievement-only KPI is never trended', async () => {
+      prime([{ ...cases, code: 'A CASES', isPrimary: true }, { code: 'VOL', label: 'Vol', unit: '', isPrimary: false, ...u }]);
+      expect((await service.getTargetTrend(partner, 3)).kpiCode).toBe('VOL');
+      expect((await service.getTargetTrend(partner, 3, 'A CASES')).kpiCode).toBe('VOL');
+    });
+
+    it('no achievement-only KPI (Deoleo-like) → byte-identical output with and without the flag column', async () => {
+      const defs = [
+        { code: 'PRI', label: 'Pri', unit: '', isPrimary: true, order: 1, enabled: true, ...u },
+        { code: 'BSC CASES', label: 'BSC Cases', unit: 'cases', isPrimary: false, order: 0, enabled: true, ...u },
+      ];
+      prime(defs);
+      const without: any = await service.getTargets(partner, { period: '2026-05' });
+      prime(defs.map((d) => ({ ...d, achievementOnly: false })));
+      const withFlag: any = await service.getTargets(partner, { period: '2026-05' });
+      expect(withFlag).toEqual(without);
+      expect(without.outlets[0].kpis.map((k: any) => k.code)).toEqual(['PRI', 'B', 'UNKNOWN', 'BSC CASES']);
     });
   });
 });

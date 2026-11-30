@@ -167,6 +167,47 @@ describe('OffersPartnerService', () => {
     expect(res.tiles[0].progress).toMatchObject({ target: 200, achieved: 210, pct: 100, unlocked: true, kpiName: 'ADHO50', unit: '' });
   });
 
+  it('5d. sales at a matching outlet WITHOUT the target never fill the target — reported apart (owner 2026-11-27)', async () => {
+    mockPrisma.offerTile.findMany.mockResolvedValue([tile({ id: 'k', kpiCode: 'ADHO50' })]);
+    mockPrisma.kpiDef.findMany.mockResolvedValue([{ code: 'ADHO50', label: 'ADHO', unit: 'INR' }]);
+    mockPrisma.outletTarget.findMany.mockResolvedValue([
+      { outletCode: 'O1', targetValues: { ADHO50: 1000 } },
+      { outletCode: 'O2', targetValues: { ADHO50: 0 } },
+    ]);
+    mockPrisma.outletSalesRecord.findMany.mockResolvedValue([
+      { outletCode: 'O1', kpiValues: { ADHO50: 500 } },
+      { outletCode: 'O2', kpiValues: { ADHO50: 2000 } },
+    ]);
+    const res = await service.listForPartner(partner);
+    expect(res.tiles[0].progress).toMatchObject({ target: 1000, achieved: 500, pct: 50, unlocked: false, untargetedAchieved: 2000 });
+  });
+
+  it('5c. a tile linked to an ACHIEVEMENT-ONLY KPI still shows, without that KPI block (owner 2026-11-27)', async () => {
+    mockPrisma.offerTile.findMany.mockResolvedValue([tile({ id: 'k', kpiCode: 'BSC CASES' })]);
+    mockPrisma.kpiDef.findMany.mockResolvedValue([{ code: 'BSC CASES', label: 'BSC Cases', unit: 'cases', achievementOnly: true }]);
+    mockPrisma.outletTarget.findMany.mockResolvedValue([{ outletCode: 'O1', targetValues: { 'BSC CASES': 10 } }]);
+    mockPrisma.outletSalesRecord.findMany.mockResolvedValue([{ outletCode: 'O1', kpiValues: { 'BSC CASES': 7 } }]);
+    const res = await service.listForPartner(partner);
+    expect(res.tiles.map((t) => t.id)).toEqual(['k']);
+    expect(res.tiles[0].progress).toBeNull();
+    // Deoleo-like (flag false / absent) → the progress block exactly as before.
+    mockPrisma.kpiDef.findMany.mockResolvedValue([{ code: 'BSC CASES', label: 'BSC Cases', unit: 'cases', achievementOnly: false }]);
+    const flagged = await service.listForPartner(partner);
+    mockPrisma.kpiDef.findMany.mockResolvedValue([{ code: 'BSC CASES', label: 'BSC Cases', unit: 'cases' }]);
+    const plain = await service.listForPartner(partner);
+    expect(flagged).toEqual(plain);
+    expect(plain.tiles[0].progress).toMatchObject({ kpiCode: 'BSC CASES', target: 10, achieved: 7 });
+  });
+
+  it('re-audit #5: a targeted tile with NO sales row → achieved null (never 0 → a full "to go")', async () => {
+    mockPrisma.offerTile.findMany.mockResolvedValue([tile({ id: 'k', kpiCode: 'ADHO50' })]);
+    mockPrisma.kpiDef.findMany.mockResolvedValue([{ code: 'ADHO50', label: 'ADHO', unit: 'INR' }]);
+    mockPrisma.outletTarget.findMany.mockResolvedValue([{ outletCode: 'O1', targetValues: { ADHO50: 1000 } }]);
+    mockPrisma.outletSalesRecord.findMany.mockResolvedValue([]);
+    const res = await service.listForPartner(partner);
+    expect(res.tiles[0].progress).toMatchObject({ target: 1000, achieved: null, pct: null, unlocked: false });
+  });
+
   it('6. KPI-linked tile with no target row → target null, pct null, not unlocked — still returned', async () => {
     mockPrisma.offerTile.findMany.mockResolvedValue([tile({ id: 'k', kpiCode: 'ADHO50' })]);
     mockPrisma.kpiDef.findMany.mockResolvedValue([{ code: 'ADHO50', label: 'ADHO 50 ml', unit: 'cases' }]);
@@ -176,7 +217,7 @@ describe('OffersPartnerService', () => {
     expect(res.tiles[0].progress).toMatchObject({ target: null, achieved: 5, pct: null, unlocked: false });
   });
 
-  it('6a. 199/200 never reads 100% while locked (floor), negative achieved → 0', async () => {
+  it('6a. 199/200 never reads 100% while locked (floor), negative achieved stays signed (round-4 #6), % 0', async () => {
     mockPrisma.offerTile.findMany.mockResolvedValue([tile({ id: 'k', kpiCode: 'ADHO50' })]);
     mockPrisma.kpiDef.findMany.mockResolvedValue([{ code: 'ADHO50', label: 'ADHO 50 ml', unit: 'cases' }]);
     mockPrisma.outletTarget.findMany.mockResolvedValue([{ outletCode: 'O1', targetValues: { ADHO50: 200 } }]);
@@ -185,7 +226,7 @@ describe('OffersPartnerService', () => {
     expect(res.tiles[0].progress).toMatchObject({ pct: 99, unlocked: false });
     mockPrisma.outletSalesRecord.findMany.mockResolvedValue([{ outletCode: 'O1', kpiValues: { ADHO50: -40 } }]);
     res = await service.listForPartner(partner);
-    expect(res.tiles[0].progress).toMatchObject({ achieved: 0, pct: 0, unlocked: false });
+    expect(res.tiles[0].progress).toMatchObject({ achieved: -40, pct: 0, unlocked: false });
   });
 
   it('6c. tile linked to a DISABLED (or deleted) KPI → progress null, tile still shown', async () => {

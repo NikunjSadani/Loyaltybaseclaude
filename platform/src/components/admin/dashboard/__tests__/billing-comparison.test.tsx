@@ -111,7 +111,8 @@ describe('BillingComparison', () => {
     expect(avg).toHaveTextContent('vs 3-month average (to day 17):');
     expect(avg).toHaveTextContent('▼ −3.1%');
     expect(within(avg).getByText('down 3.1%')).toBeInTheDocument();
-    expect(lm.getAttribute('title')).toContain('This month ₹11.2L');
+    // round-6 #9: the tooltip uses the shared full-figure formatter (no compact ₹11.2L).
+    expect(lm.getAttribute('title')).toContain('This month ₹11,24,000');
   });
 
   it('BC2: the request carries every filter', async () => {
@@ -291,7 +292,8 @@ describe('BillingComparison', () => {
     expect(await screen.findByText('Shop 1-0', {}, T)).toBeInTheDocument();
     expect(await screen.findByTestId('billing-slower-count', {}, T)).toHaveTextContent('Showing 1–25 of 60 outlets');
     expect(screen.getByText('Manager: Asha (and team)', { exact: false })).toBeInTheDocument();
-    expect(screen.getAllByText('₹12,346').length).toBeGreaterThan(0);
+    // Round-5 sweep: an achievement rounds DOWN (12,345.6 → ₹12,345), never half-up.
+    expect(screen.getAllByText('₹12,345').length).toBeGreaterThan(0);
     expect(screen.getAllByText('₹1,23,456').length).toBeGreaterThan(0);
     const first = new URL(calls(fn, BILLING_SLOWER_URL)[0], 'http://x');
     expect(Object.fromEntries(first.searchParams)).toMatchObject({ month: CUR, program: 'Gold', managerId: 'm1', page: '1', pageSize: '25' });

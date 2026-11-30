@@ -156,10 +156,12 @@ describe('bucketOf — edges (no rounding before bucketing)', () => {
     [100, 60, 'P60_80'],
     [100, 80, 'P80_100'],
     [100, 99.99, 'P80_100'], // remaining 0.01 ≥ 0.005 → NOT met
-    [100, 99.996, 'ACHIEVED'], // remaining 0.004 < 0.005 → snapped met
+    [100, 99.996, 'P80_100'], // round-6 #7: the SHARED snapped met rule — 99.996 of 100 is still short
     [100, 100, 'ACHIEVED'],
     [100, 250, 'ACHIEVED'],
     [0.3, 0.1 + 0.2, 'ACHIEVED'], // float noise (0.30000000000000004)
+    [5.19, 2.07 + 3.12, 'ACHIEVED'], // round-6 #7: float-summed exactly-met (5.1899999…) = met, the shared rule
+    [100, 0.1 + 0.2 + 39.7, 'P40_60'], // round-8 #5: 39.99999999 → snapped to 40 before bucketing
   ])('target %p achieved %p → %s', (t, a, key) => {
     expect(bucketOf(t, a)).toBe(key);
   });
@@ -254,21 +256,23 @@ describe('N3 displayPct + labels', () => {
   });
 
   it.each([
-    [100, 99.96, 'P80_100', 99.9], // floored, never rounded up to 100.0
-    [100, 99.99, 'P80_100', 99.9], // remaining 0.01 ≥ 0.005 → not met
-    [100, 99.996, 'ACHIEVED', 100], // snapped met → shows 100
+    // round-6 #7: the shared floored, snapped WHOLE % (same helper as every screen).
+    [100, 99.96, 'P80_100', 99], // floored, never rounded up to 100
+    [100, 99.99, 'P80_100', 99], // not met
+    [100, 99.996, 'P80_100', 99], // still short under the shared met rule
+    [100, 100, 'ACHIEVED', 100],
     [100, 250, 'ACHIEVED', 250],
-    [100, 19.99, 'P0_20', 19.9],
-    [100_000, 1, 'P0_20', 0.1], // a started outlet never reads 0.0%
+    [100, 19.99, 'P0_20', 19],
+    [100_000, 1, 'P0_20', 0], // floored (never lifted)
     [100, 20, 'P20_40', 20],
     [100, 0, 'NOT_STARTED', 0],
-    [100, -10, 'NOT_STARTED', -10],
+    [100, -10, 'NOT_STARTED', 0], // never below 0
     // floorPct1 (2026-11-23): binary float noise no longer floors an exact value down a step.
     [100, 29, 'P20_40', 29], // 29/100*100 = 28.999999999999996 in JS → still 29.0
     [100, 58, 'P40_60', 58],
-    [100, 19.95, 'P0_20', 19.9],
-    [100, 39.96, 'P20_40', 39.9],
-    [1_000_000, 999_999.99, 'P80_100', 99.9],
+    [100, 19.95, 'P0_20', 19],
+    [100, 39.96, 'P20_40', 39],
+    [1_000_000, 999_999.99, 'P80_100', 99],
   ])('target %p achieved %p → %s shows %p', (t, a, bucketKey, shown) => {
     const bucket = bucketOf(t, a);
     expect(bucket).toBe(bucketKey);
@@ -283,8 +287,8 @@ describe('N3 displayPct + labels', () => {
         const bucket = bucketOf(t, a);
         const p = displayPct(t, a, bucket);
         const b = BILLING_BUCKETS.find((x) => x.key === bucket)!;
-        expect(p).toBeGreaterThanOrEqual(b.lo);
-        expect(p).toBeLessThanOrEqual(b.hi);
+        expect(p).toBeGreaterThanOrEqual(bucket === 'ACHIEVED' ? 100 : 0);
+        expect(p).toBeLessThanOrEqual(Number.isFinite(b.hi) ? Math.floor(b.hi) : Infinity);
         if (bucket !== 'ACHIEVED') expect(p).toBeLessThan(100);
       }
     }

@@ -8,7 +8,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import type { ExecutionContext } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
-import { SalesService } from './sales.service';
+import { SalesService, flooredScore, aggregateTargetMet, scoreStatusOf } from './sales.service';
 import { SalesController } from './sales.controller';
 import { RolesGuard } from '../common/guards/roles.guard';
 import { ROLES_KEY } from '../common/decorators/roles.decorator';
@@ -1322,6 +1322,51 @@ describe('SalesService', () => {
       expect(lines.pace).toBeCloseTo(0.5);
     });
 
+    it('SUM "vs target" achieved counts TARGETED outlets only; untargeted sales apart; no data → null (owner 2026-11-27)', async () => {
+      mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'su1' });
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+        { outlet: { outletCode: 'O1', isActive: true } },
+        { outlet: { outletCode: 'O2', isActive: true } },
+        { outlet: { outletCode: 'O3', isActive: true } },
+      ]);
+      mockPrisma.outletTarget.findMany
+        .mockResolvedValueOnce([
+          { outletCode: 'O1', targetValues: { SALES: 1000, NODATA: 50 } },
+          { outletCode: 'O3', targetValues: { SALES: 0 } },
+        ])
+        .mockResolvedValueOnce([]); // trend
+      mockPrisma.outletSalesRecord.findMany
+        .mockResolvedValueOnce([
+          { outletCode: 'O1', kpiValues: { SALES: 500, GATE: 10 } },
+          { outletCode: 'O2', kpiValues: { SALES: 2000, GATE: 20 } },
+          { outletCode: 'O3', kpiValues: { SALES: 300 } },
+        ])
+        .mockResolvedValueOnce([]);
+      mockPrisma.kpiDef.findMany.mockResolvedValue([
+        { code: 'SALES', label: 'Sales', unit: 'INR', isPrimary: true },
+        { code: 'GATE', label: 'Gate', unit: 'INR', isPrimary: false },
+        { code: 'NODATA', label: 'No data', unit: 'INR', isPrimary: false },
+      ]);
+
+      const res = await service.getTargets(caller, '2026-05');
+      const by = (c: string) => res.kpis.find((k: { code: string }) => k.code === c)!;
+      expect(by('SALES')).toMatchObject({ target: 1000, achieved: 500, pace: 0.5, untargetedAchieved: 2300 });
+      expect(by('GATE')).toMatchObject({ target: 0, achieved: 30, pace: null });
+      expect(by('GATE')).not.toHaveProperty('untargetedAchieved');
+      // A targeted KPI no outlet reported → null (never a stated 0 / full "to go").
+      expect(by('NODATA')).toMatchObject({ target: 50, achieved: null, pace: null });
+    });
+
+    it('round-6 #6: OUTLET_COUNT KPI with targets but NO achievement imported → achieved null (not "0 met")', async () => {
+      mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'su1' });
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([{ outlet: { outletCode: 'O1', isActive: true } }]);
+      mockPrisma.outletTarget.findMany.mockResolvedValueOnce([{ outletCode: 'O1', targetValues: { LINES: 10 } }]).mockResolvedValueOnce([]);
+      mockPrisma.outletSalesRecord.findMany.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
+      mockPrisma.kpiDef.findMany.mockResolvedValue([{ code: 'LINES', label: 'Lines', unit: 'Unit', isPrimary: true, order: 1, rollup: 'OUTLET_COUNT' }]);
+      const res = await service.getTargets(caller, '2026-05');
+      expect(res.kpis[0]).toMatchObject({ rollup: 'OUTLET_COUNT', target: 1, achieved: null, pace: null });
+    });
+
     it('with NO period, defaults to the CURRENT calendar month — not a future target month', async () => {
       // Regression: targets existed for a future month (2026-08) but achievements only
       // for the current month; picking the latest TARGET month showed 0 achievement.
@@ -1380,6 +1425,22 @@ describe('SalesService', () => {
       expect(res).toMatchObject({ kpiCode: 'MONTH_TGT', rollup: 'SUM' });
       expect(res.trend).toHaveLength(6);
       expect(res.trend[5]).toMatchObject({ month: cur, target: 150, achieved: 50 });
+    });
+
+    it('re-audit #3: SUM trend counts TARGETED outlets only; a month with no target sums every outlet', async () => {
+      mockPrisma.kpiDef.findMany.mockResolvedValue([
+        { code: 'MONTH_TGT', label: 'Month Target', unit: 'cases', isPrimary: true, order: 1, rollup: 'SUM' },
+      ]);
+      const cur = currentMonthKey();
+      mockPrisma.outletTarget.findMany.mockResolvedValue([
+        { outletCode: 'O1', month: cur, targetValues: { MONTH_TGT: 100 } },
+      ]);
+      mockPrisma.outletSalesRecord.findMany.mockResolvedValue([
+        { outletCode: 'O1', month: cur, kpiValues: { MONTH_TGT: 40 } },
+        { outletCode: 'O2', month: cur, kpiValues: { MONTH_TGT: 900 } }, // no target → excluded
+      ]);
+      const res = await service.getTargetTrend(caller);
+      expect(res.trend[5]).toMatchObject({ month: cur, target: 100, achieved: 40 });
     });
 
     it('OUTLET_COUNT KPI → counts outlets that met their own target per month', async () => {
@@ -1468,7 +1529,8 @@ describe('SalesService', () => {
       const res = await service.getTargetTrend(caller, undefined, undefined, 'O9');
       expect(res.trend).toHaveLength(6);
       expect(
-        res.trend.every((p: { target: number; achieved: number }) => p.target === 0 && p.achieved === 0),
+        // round-5 #6: no sales data → achieved null (never a stated 0).
+        res.trend.every((p: { target: number; achieved: number | null }) => p.target === 0 && p.achieved === null),
       ).toBe(true);
     });
   });
@@ -1520,7 +1582,7 @@ describe('SalesService', () => {
       expect(res.members.map((m: { id: string }) => m.id)).toEqual(['so1', 'so2']); // 50% before 100%
       expect(res.members[0]).toMatchObject({ id: 'so1', outletsWithTarget: 2, outletsAchieved: 1, achievedPct: 50 });
       expect(res.members[1]).toMatchObject({ id: 'so2', outletsWithTarget: 1, outletsAchieved: 1, achievedPct: 100 });
-      expect(res.summary).toMatchObject({ outlets: 3, kycDone: 3, avgTargetPct: 67 }); // 2 of 3 across the team
+      expect(res.summary).toMatchObject({ outlets: 3, kycDone: 3, avgTargetPct: 66 }); // 2 of 3 across the team → 66.67% FLOORED (owner 2026-11-27)
       expect(res.filterOptions.programs).toEqual(['BSC', 'Unnati']);
     });
 
@@ -1624,8 +1686,9 @@ describe('SalesService', () => {
       expect(res.members[1]).toMatchObject({
         id: 'so2', outlets: 1, kpiPercents: { A: 100, B: null }, score: 100,
       });
-      // summary: team-wide counts + avg of the members' non-null scores ((75+100)/2 → 88).
-      expect(res.summary).toMatchObject({ outlets: 3, kycDone: 3, kycPending: 0, avgScore: 88 });
+      // summary: team-wide counts + avg of the members' non-null scores ((75+100)/2 = 87.5 → FLOORED 87;
+      // a member is still short, so never 100 either — re-audit #2).
+      expect(res.summary).toMatchObject({ outlets: 3, kycDone: 3, kycPending: 0, avgScore: 87 });
     });
 
     it('OVERVIEW: each per-KPI % equals the single-KPI % for the same KPI (A)', async () => {
@@ -1690,7 +1753,7 @@ describe('SalesService', () => {
       // Old single-KPI shape intact: member{...role,level}, kpiCode, achievedPct/outletsWithTarget etc.
       expect(res.kpiCode).toBe('K');
       expect(res.member).toMatchObject({ id: 'root', roleLabel: 'ASM', role: 'ASM', level: 3 });
-      expect(res.summary).toMatchObject({ avgTargetPct: 67 });
+      expect(res.summary).toMatchObject({ avgTargetPct: 66 }); // 2/3 floored, never rounded up
       expect(res.members[0]).toMatchObject({ id: 'so1', outletsWithTarget: 2, outletsAchieved: 1, achievedPct: 50 });
       expect(res.members[0]).not.toHaveProperty('kpiPercents');
       expect(res.members[0]).not.toHaveProperty('score');
@@ -2019,6 +2082,33 @@ describe('SalesService', () => {
       expect(res.entries[0].activeOutlets).toBe(1);
     });
 
+    it('getLeaderboard achievementPct is FLOORED — 99.6 of 100 reads 99, never 100 (owner 2026-11-27)', async () => {
+      // Inline wiring (the getLeaderboard describe's `wire` helper is out of scope here):
+      // caller lookup → population/edges → ZNM level → levels → assignments → kpiDef → curr/prev reads.
+      // The caller's immediate manager rm1 (a higher level) must be present so the ancestor
+      // walk resolves a tab; scope = that manager's id selects it.
+      mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'su-me', userId: 'user-mgr', reportingToId: 'rm1', hierarchyLevelId: 'L1', region: 'North' });
+      mockPrisma.salesUser.findMany.mockResolvedValue([
+        { id: 'su-me', userId: 'user-mgr', reportingToId: 'rm1', hierarchyLevelId: 'L1', region: 'North', zone: null, isActive: true, user: { name: 'Me' } },
+        { id: 'rm1', userId: 'user-rm1', reportingToId: null, hierarchyLevelId: 'L2', region: 'North', zone: null, isActive: true, user: { name: 'RM One' } },
+      ]);
+      mockPrisma.salesHierarchyLevel.findFirst.mockResolvedValue(null);
+      mockPrisma.salesHierarchyLevel.findMany.mockResolvedValue([]);
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+        { salesUserId: 'su-me', outlet: { outletCode: 'OA', isActive: true } },
+        { salesUserId: 'su-me', outlet: { outletCode: 'OP', isActive: false } },
+      ]);
+      mockPrisma.kpiDef.findMany.mockResolvedValue(PRIMARY);
+      mockPrisma.outletTarget.findMany
+        .mockResolvedValueOnce(TARGETS) // current month
+        .mockResolvedValueOnce([]);     // previous month
+      mockPrisma.outletSalesRecord.findMany
+        .mockResolvedValueOnce([{ outletCode: 'OA', kpiValues: { SALES: 99.6 } }])
+        .mockResolvedValueOnce([]);
+      const res = await service.getLeaderboard(caller, 'rm1', '2026-06');
+      expect(res.entries[0].achievementPct).toBe(99);
+    });
+
     it('(a) getTeam per-member target % counts ONLY the approved+active outlet (counts stay all)', async () => {
       mockPrisma.salesUser.findFirst.mockResolvedValue({
         id: 'mgr1', employeeCode: 'E1', region: 'North', zone: null,
@@ -2054,6 +2144,80 @@ describe('SalesService', () => {
       expect(sub1.kycPending).toBe(1);    // OP NOT_STARTED (partner-less)
       expect(sub1.targetValue).toBe(100); // OA only (OP inactive → excluded)
       expect(sub1.targetPct).toBe(70);    // round(100 * 70 / 100)
+    });
+
+    it('re-audit sweep: getTeam % counts TARGETED outlets only + is FLOORED (99.6 → 99; untargeted sales ignored)', async () => {
+      mockPrisma.salesUser.findFirst.mockResolvedValue({
+        id: 'mgr1', employeeCode: 'E1', region: 'North', zone: null,
+        hierarchyLevel: { code: 'ASM', name: 'Area Sales Manager', level: 2 },
+        subordinates: [
+          {
+            id: 'sub1', employeeCode: 'E2', region: 'NCR', zone: null,
+            joinedAt: new Date('2024-01-01T00:00:00.000Z'),
+            user: { name: 'Sub One', phone: '9900000041' },
+            hierarchyLevel: { code: 'SO', name: 'Sales Officer', level: 1 },
+            _count: { subordinates: 0 },
+          },
+        ],
+      });
+      mockPrisma.salesUser.findMany.mockResolvedValue([
+        { id: 'mgr1', reportingToId: null },
+        { id: 'sub1', reportingToId: 'mgr1' },
+      ]);
+      // sub1 assigned OA (APPROVED/active) + OP (PENDING/inactive), both with rows.
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+        { salesUserId: 'sub1', outlet: { id: 'oa', outletCode: 'OA', isActive: true, partner: { kycSubmissions: [{ status: 'APPROVED' }] } } },
+        { salesUserId: 'sub1', outlet: { id: 'ox', outletCode: 'OX', isActive: true, partner: { kycSubmissions: [{ status: 'APPROVED' }] } } },
+      ]);
+      mockPrisma.kpiDef.findMany.mockResolvedValue([{ code: 'SALES', isPrimary: true }]);
+      mockPrisma.outletTarget.findMany.mockResolvedValue([{ outletCode: 'OA', targetValues: { SALES: 100 } }]);
+      mockPrisma.outletSalesRecord.findMany.mockResolvedValue([
+        { outletCode: 'OA', kpiValues: { SALES: 99.6 } },
+        { outletCode: 'OX', kpiValues: { SALES: 5000 } }, // NO target at OX → must not count
+      ]);
+
+      const res = await service.getTeam(caller);
+      const sub1 = res.members.find((m: { id: string }) => m.id === 'sub1')!;
+      expect(sub1.targetValue).toBe(100);
+      expect(sub1.targetPct).toBe(99);
+    });
+
+    it('round-3 #3: getTeam % snaps — a float-summed exactly-met 5.19 reads 100, not 99', async () => {
+      mockPrisma.salesUser.findFirst.mockResolvedValue({
+        id: 'mgr1', employeeCode: 'E1', region: 'North', zone: null,
+        hierarchyLevel: { code: 'ASM', name: 'Area Sales Manager', level: 2 },
+        subordinates: [
+          {
+            id: 'sub1', employeeCode: 'E2', region: 'NCR', zone: null,
+            joinedAt: new Date('2024-01-01T00:00:00.000Z'),
+            user: { name: 'Sub One', phone: '9900000041' },
+            hierarchyLevel: { code: 'SO', name: 'Sales Officer', level: 1 },
+            _count: { subordinates: 0 },
+          },
+        ],
+      });
+      mockPrisma.salesUser.findMany.mockResolvedValue([
+        { id: 'mgr1', reportingToId: null },
+        { id: 'sub1', reportingToId: 'mgr1' },
+      ]);
+      // sub1 assigned OA (APPROVED/active) + OP (PENDING/inactive), both with rows.
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+        { salesUserId: 'sub1', outlet: { id: 'oa', outletCode: 'OA', isActive: true, partner: { kycSubmissions: [{ status: 'APPROVED' }] } } },
+        { salesUserId: 'sub1', outlet: { id: 'ox', outletCode: 'OX', isActive: true, partner: { kycSubmissions: [{ status: 'APPROVED' }] } } },
+      ]);
+      mockPrisma.kpiDef.findMany.mockResolvedValue([{ code: 'SALES', isPrimary: true }]);
+      mockPrisma.outletTarget.findMany.mockResolvedValue([
+        { outletCode: 'OA', targetValues: { SALES: 0.7 } },  // targets sum to 5.19 exactly
+        { outletCode: 'OX', targetValues: { SALES: 4.49 } },
+      ]);
+      mockPrisma.outletSalesRecord.findMany.mockResolvedValue([
+        { outletCode: 'OA', kpiValues: { SALES: 2.07 } },  // achievements float-sum to 5.1899999…
+        { outletCode: 'OX', kpiValues: { SALES: 3.12 } },
+      ]);
+
+      const res = await service.getTeam(caller);
+      const sub1 = res.members.find((m: { id: string }) => m.id === 'sub1')!;
+      expect(sub1.targetPct).toBe(100);
     });
 
     it('(b) getOutletTargets DETAIL list returns BOTH the approved AND the pending outlet', async () => {
@@ -2342,7 +2506,46 @@ describe('SalesService', () => {
       expect(res.entries.find((e) => e.name === 'Bravo')!.isMe).toBe(false);
     });
 
-    it('(d) achievementPct = 0 when the subtree target sum is 0 (no div-by-zero)', async () => {
+    it('re-audit #9/#3: ranks on the EXACT ratio (99.9% beats 99.0% though both display 99); untargeted sales never count', async () => {
+      wire({
+        caller: { id: 'su-me', userId: 'user-mgr', reportingToId: 'rm1', hierarchyLevelId: 'L1', region: 'North' },
+        users: [
+          su('su-me', 'user-mgr', 'rm1', 'Abe',     'L1'),
+          su('su-z',  'user-z',   'rm1', 'Zed',     'L1'),
+          su('su-c',  'user-c',   'rm1', 'Charlie', 'L1'),
+          su('rm1',   'user-rm1', null,  'RM One',  'L2'),
+        ],
+        assignments: [
+          { salesUserId: 'su-me', outlet: { outletCode: 'OM', isActive: true } },
+          { salesUserId: 'su-z',  outlet: { outletCode: 'OZ', isActive: true } },
+          { salesUserId: 'su-c',  outlet: { outletCode: 'OC', isActive: true } },
+          { salesUserId: 'su-c',  outlet: { outletCode: 'OX', isActive: true } }, // NO target
+        ],
+        kpis: PRIMARY,
+        currTargets: [
+          { outletCode: 'OM', targetValues: { SALES: 100 } },
+          { outletCode: 'OZ', targetValues: { SALES: 100 } },
+          { outletCode: 'OC', targetValues: { SALES: 100 } },
+        ],
+        currAch: [
+          { outletCode: 'OM', kpiValues: { SALES: 99.0 } },
+          { outletCode: 'OZ', kpiValues: { SALES: 99.9 } },
+          { outletCode: 'OC', kpiValues: { SALES: 10 } },
+          { outletCode: 'OX', kpiValues: { SALES: 5000 } }, // untargeted → must not inflate Charlie
+        ],
+      });
+      const res = await service.getLeaderboard(caller, 'rm1', '2026-06');
+      expect(res.entries.map((e) => [e.name, e.achievementPct])).toEqual([
+        ['Zed', 99],
+        ['Abe', 99],
+        ['Charlie', 10],
+      ]);
+      // round-4 #7: the caller (Abe) gets the EXACT gap to Zed — 0.9 points, though both display 99%.
+      expect(res.entries.find((e) => e.name === 'Abe')!.gapToNextPct).toBe(0.9);
+      expect(res.entries.find((e) => e.name === 'Zed')).not.toHaveProperty('gapToNextPct');
+    });
+
+    it('(d) round-7 #3: subtree target sum 0 → achievementPct null + status NO_TARGET (no div-by-zero, never 0%)', async () => {
       wire({
         caller: { id: 'su-me', userId: 'user-mgr', reportingToId: 'rm1', hierarchyLevelId: 'L1', region: 'North' },
         users: [
@@ -2356,8 +2559,56 @@ describe('SalesService', () => {
       });
       const res = await service.getLeaderboard(caller, 'rm1', '2026-06');
       expect(res.entries).toHaveLength(1);
-      expect(res.entries[0].achievementPct).toBe(0);
-      expect(Number.isFinite(res.entries[0].achievementPct)).toBe(true);
+      expect(res.entries[0]).toMatchObject({ achievementPct: null, status: 'NO_TARGET' });
+    });
+
+    it('round-7 #3: targets but NO data → pct null + NO_DATA, ranked LAST (after a 0% scored rep)', async () => {
+      wire({
+        caller: { id: 'su-me', userId: 'user-mgr', reportingToId: 'rm1', hierarchyLevelId: 'L1', region: 'North' },
+        users: [
+          su('su-me', 'user-mgr', 'rm1', 'Abe', 'L1'),
+          su('su-z',  'user-z',   'rm1', 'Zed', 'L1'),
+          su('rm1',   'user-rm1', null,  'RM One', 'L2'),
+        ],
+        assignments: [
+          { salesUserId: 'su-me', outlet: { outletCode: 'OM', isActive: true } },
+          { salesUserId: 'su-z',  outlet: { outletCode: 'OZ', isActive: true } },
+        ],
+        kpis: PRIMARY,
+        currTargets: [
+          { outletCode: 'OM', targetValues: { SALES: 100 } },
+          { outletCode: 'OZ', targetValues: { SALES: 100 } },
+        ],
+        currAch: [{ outletCode: 'OZ', kpiValues: { SALES: 0 } }], // Zed: real 0; Abe: nothing imported
+      });
+      const res = await service.getLeaderboard(caller, 'rm1', '2026-06');
+      expect(res.entries.map((e) => [e.name, e.achievementPct, e.status])).toEqual([
+        ['Zed', 0, 'OK'],
+        ['Abe', null, 'NO_DATA'],
+      ]);
+      expect(res.entries.find((e) => e.name === 'Abe')!.gapToNextPct).toBeNull();
+    });
+
+    it('round-8 #7: no rank change when the previous month had NO data (change = 0)', async () => {
+      wire({
+        caller: { id: 'su-me', userId: 'user-mgr', reportingToId: 'rm1', hierarchyLevelId: 'L1', region: 'North' },
+        users: [
+          su('su-me', 'user-mgr', 'rm1', 'Abe', 'L1'),
+          su('su-z',  'user-z',   'rm1', 'Zed', 'L1'),
+          su('rm1',   'user-rm1', null,  'RM One', 'L2'),
+        ],
+        assignments: [
+          { salesUserId: 'su-me', outlet: { outletCode: 'OM', isActive: true } },
+          { salesUserId: 'su-z',  outlet: { outletCode: 'OZ', isActive: true } },
+        ],
+        kpis: PRIMARY,
+        currTargets: [{ outletCode: 'OM', targetValues: { SALES: 100 } }, { outletCode: 'OZ', targetValues: { SALES: 100 } }],
+        currAch: [{ outletCode: 'OM', kpiValues: { SALES: 90 } }, { outletCode: 'OZ', kpiValues: { SALES: 50 } }],
+        prevTargets: [{ outletCode: 'OM', targetValues: { SALES: 100 } }, { outletCode: 'OZ', targetValues: { SALES: 100 } }],
+        prevAch: [{ outletCode: 'OZ', kpiValues: { SALES: 80 } }], // Abe had NO data last month
+      });
+      const res = await service.getLeaderboard(caller, 'rm1', '2026-06');
+      expect(res.entries.find((e) => e.name === 'Abe')!.change).toBe(0);
     });
 
     it('(f) change = prevRank − currRank; change = 0 when no prior-month target', async () => {
@@ -2690,6 +2941,7 @@ describe('SalesService', () => {
       expect(res.kpiCode).toBeNull();
       expect(res.buckets.current).toEqual({
         monthlySale: 0,
+        monthlySaleUntargeted: 0,
         monthlyTarget: 0,
         targetMet: { achieved: 0, withTarget: 0, pct: null },
       });
@@ -2719,6 +2971,7 @@ describe('SalesService', () => {
       // Only O1 (SSS) is in scope → monthlySale = 120, targetMet 1/1 = 100%.
       expect(res.buckets.current).toEqual({
         monthlySale: 120,
+        monthlySaleUntargeted: 0,
         monthlyTarget: 100, // O1's RLP target (O2 is WHOLESALER → out of SSS scope)
         targetMet: { achieved: 1, withTarget: 1, pct: 100 },
       });
@@ -2726,8 +2979,9 @@ describe('SalesService', () => {
       // (achieved/withTarget are null — a mean of counts would not reconcile with the averaged ratio).
       expect(res.buckets.last3Months).toEqual({
         monthlySale: 120,
+        monthlySaleUntargeted: 0,
         monthlyTarget: 100, // mean of 3 identical months
-        targetMet: { achieved: null, withTarget: null, pct: 100 },
+        targetMet: { achieved: null, withTarget: null, pct: 100, noData: false },
       });
     });
 
@@ -2766,7 +3020,58 @@ describe('SalesService', () => {
       // last3Months sale = mean(120,90,60) = 90; pct = mean(100,0,0) = 33 (rounded);
       // achieved/withTarget are null (only the averaged ratio is exposed for the window).
       expect(res.buckets.last3Months.monthlySale).toBe(90);
-      expect(res.buckets.last3Months.targetMet).toEqual({ achieved: null, withTarget: null, pct: 33 });
+      expect(res.buckets.last3Months.targetMet).toEqual({ achieved: null, withTarget: null, pct: 33, noData: false });
+    });
+
+    it('round-3 #6: the 3-month average uses the SAME targeted-only rule every month (a no-target month never mixes in)', async () => {
+      primeScope([
+        { salesUserId: 'isr1', outlet: { id: 'o1', outletCode: 'O1', programName: 'RLP', outletType: { code: 'SSS', name: 'Retailer' }, isActive: true, ...approved } },
+      ]);
+      mockPrisma.kpiDef.findMany.mockResolvedValue([
+        { code: 'K', label: 'K', isPrimary: true, order: 1, outletType: null },
+      ]);
+      const cur = currentMonthKey();
+      const [cy, cm] = cur.split('-').map(Number);
+      const prev1 = `${cm === 1 ? cy - 1 : cy}-${String(cm === 1 ? 12 : cm - 1).padStart(2, '0')}`;
+      const pm = cm <= 2 ? cm + 10 : cm - 2;
+      const py = cm <= 2 ? cy - 1 : cy;
+      const prev2 = `${py}-${String(pm).padStart(2, '0')}`;
+      // Target = 100 every month (so withTarget=1 each). Achievement differs: hit, hit, miss.
+      const tByMonth: Record<string, unknown[]> = {
+        [cur]: [{ outletCode: 'O1', targetValues: { K: 100 } }],
+        [prev1]: [{ outletCode: 'O1', targetValues: { K: 100 } }],
+        [prev2]: [], // NO target this month → its 600 sale is untargeted for the average
+      };
+      const aByMonth: Record<string, unknown[]> = {
+        [cur]: [{ outletCode: 'O1', kpiValues: { K: 120 } }], // hit → pct 100, sale 120
+        [prev1]: [{ outletCode: 'O1', kpiValues: { K: 90 } }], // miss → pct 0, sale 90
+        [prev2]: [{ outletCode: 'O1', kpiValues: { K: 600 } }],
+      };
+      mockPrisma.outletTarget.findMany.mockImplementation(({ where }: any) => Promise.resolve(tByMonth[where.month] ?? []));
+      mockPrisma.outletSalesRecord.findMany.mockImplementation(({ where }: any) => Promise.resolve(aByMonth[where.month] ?? []));
+
+      const res: any = await service.getTradeComparison(caller, {});
+      // prev2 on its own (no target anywhere) is a plain total…
+      // round-7 #2: the 3-month "vs target" sale AND target average over the SAME months (target AND data):
+      // cur + prev1 → mean(120, 90) = 105 vs mean(100, 100) = 100; untargeted mean(0, 0, 600) = 200 — never 270.
+      expect(res.buckets.last3Months.monthlySale).toBe(105);
+      expect(res.buckets.last3Months.monthlyTarget).toBe(100);
+      expect(res.buckets.last3Months.monthlySaleUntargeted).toBe(200);
+      // Not pre-rounded: exact averages reach the card's formatter.
+      expect(res.buckets.current.monthlySale).toBe(120);
+    });
+
+    it('round-8 #3: no month with BOTH target and data → the 3-month target = the TARGETED months\' average (never "—")', async () => {
+      primeScope([
+        { salesUserId: 'isr1', outlet: { id: 'o1', outletCode: 'O1', programName: 'RLP', outletType: { code: 'SSS', name: 'Retailer' }, isActive: true, ...approved } },
+      ]);
+      mockPrisma.kpiDef.findMany.mockResolvedValue([{ code: 'K', label: 'K', isPrimary: true, order: 1, outletType: null }]);
+      mockPrisma.outletTarget.findMany.mockResolvedValue([{ outletCode: 'O1', targetValues: { K: 300 } }]);
+      mockPrisma.outletSalesRecord.findMany.mockResolvedValue([]);
+      const res: any = await service.getTradeComparison(caller, {});
+      expect(res.buckets.last3Months).toMatchObject({ monthlySale: null, monthlyTarget: 300 });
+      // round-9 #6: the pct-only bucket carries an explicit no-data signal → the card says "No sales yet".
+      expect(res.buckets.last3Months.targetMet).toMatchObject({ pct: null, noData: true });
     });
 
     it('reuses the team-view ratio (KYC-approved + target>0 only) for targetMet', async () => {
@@ -3358,5 +3663,51 @@ describe('isSelfOrDescendant', () => {
       { id: 'b', reportingToId: 'a' },
     ];
     expect(isSelfOrDescendant('a', 'caller', cyclic)).toBe(false);
+  });
+});
+
+// ─── re-audit 2026-11-28: shared display-score + target-met helpers ────────────────
+describe('scoreStatusOf (team view, round-9 #2)', () => {
+  it('OK with a %, NO_DATA when targeted but no data, NO_TARGET otherwise', () => {
+    expect(scoreStatusOf(50, 3)).toBe('OK');
+    expect(scoreStatusOf(null, 3)).toBe('NO_DATA');
+    expect(scoreStatusOf(null, 0)).toBe('NO_TARGET');
+  });
+});
+
+describe('flooredScore (team-view member / average score)', () => {
+  it('floors the mean and never reads 100 while any KPI is short', () => {
+    expect(flooredScore([100, 99])).toBe(99);
+    expect(flooredScore([150, 60])).toBe(99);   // mean 105 but a KPI is short → capped
+    expect(flooredScore([75, 100])).toBe(87);   // 87.5 floored
+    expect(flooredScore([100, 120])).toBe(110); // all met → the floored mean
+    expect(flooredScore([])).toBeNull();
+  });
+});
+
+describe('aggregateTargetMet — targeted-only sale (re-audit #3)', () => {
+  const outlets = new Map([['u1', [
+    { id: 'a', code: 'A', status: 'APPROVED', typeCode: 'SSS', program: null, subProgram: null },
+    { id: 'b', code: 'B', status: 'APPROVED', typeCode: 'SSS', program: null, subProgram: null },
+  ]]]) as any;
+  it('sale counts targeted outlets only; untargeted sales come back apart', () => {
+    const r = aggregateTargetMet(new Set(['u1']), new Map([['A', 100]]), new Map([['A', 50], ['B', 900]]), outlets, () => true);
+    expect(r).toMatchObject({ achievedSum: 50, targetSum: 100, untargetedSum: 900, withTarget: 1, achieved: 0, pct: 0 });
+  });
+  it('round-6 #6: targeted outlets but NO achievement imported → achieved/pct null ("no data"), not "0 met"', () => {
+    const r = aggregateTargetMet(new Set(['u1']), new Map([['A', 100]]), new Map(), outlets, () => true);
+    expect(r).toMatchObject({ withTarget: 1, achieved: null, pct: null });
+    const z = aggregateTargetMet(new Set(['u1']), new Map([['A', 100]]), new Map([['A', 0]]), outlets, () => true);
+    expect(z).toMatchObject({ withTarget: 1, achieved: 0, pct: 0 }); // real data of 0 → "0 met"
+  });
+  it('round-7 #2: no sale data imported for the covered outlets → achievedSum null ("No sales yet"), never ₹0', () => {
+    const r = aggregateTargetMet(new Set(['u1']), new Map([['A', 100]]), new Map(), outlets, () => true);
+    expect(r.achievedSum).toBeNull();
+    const t = aggregateTargetMet(new Set(['u1']), new Map(), new Map(), outlets, () => true);
+    expect(t.achievedSum).toBeNull();
+  });
+  it('no outlet has a target → the plain total, nothing apart', () => {
+    const r = aggregateTargetMet(new Set(['u1']), new Map(), new Map([['A', 50], ['B', 900]]), outlets, () => true);
+    expect(r).toMatchObject({ achievedSum: 950, targetSum: 0, untargetedSum: 0, pct: null });
   });
 });

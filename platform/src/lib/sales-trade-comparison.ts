@@ -18,10 +18,16 @@ export interface TradeTargetMet {
   achieved: number | null;
   withTarget: number | null;
   pct: number | null;
+  /** last3Months only: targeted outlets existed but no month had sales data → "No sales yet" (round-9 #6). */
+  noData?: boolean;
 }
 
 export interface TradeComparisonBucket {
-  monthlySale: number;
+  /** null = no sales data imported for the covered outlets ("No sales yet", round-7 #2). Exact (unrounded). */
+  monthlySale: number | null;
+  /** Sales at in-scope outlets WITHOUT a target for the KPI — never in monthlySale (shown apart). Optional
+   *  for older API payloads. */
+  monthlySaleUntargeted?: number;
   /** The ₹ TARGET summed over the same outlet set as monthlySale (the "Target" row). */
   monthlyTarget: number;
   targetMet: TradeTargetMet;

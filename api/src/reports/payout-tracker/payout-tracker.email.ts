@@ -6,17 +6,20 @@
  *    Each table is wrapped in an overflow-x:auto div so phones scroll sideways (Outlook desktop ignores it).
  *  - text: plain-text fallback with the same headline and pipe-separated tables.
  *
- * Formatting: counts / ₹ = Indian digit grouping, no decimals; ratios (fractions) = whole %; score = 2-decimal %
- * (0.84321 → '84.32%'); null / non-finite → '–'. ALL dynamic text is HTML-escaped.
+ * Formatting: counts / ₹ = Indian digit grouping, no decimals; ratios (fractions) = 1-decimal %, rounded DOWN
+ * (fmtPct1 / floorPct) — except lower-is-better Retail % / WS %, rounded UP (fmtPct1Up / ceilPct); score = 2 decimals (0.84321 → '0.84'); null / non-finite → '–'. ALL dynamic text is HTML-escaped.
  */
 import { clientNoteTexts, type NotBillingLine, type RlpLine, type TrackerInput, type TrackerSummary } from './payout-tracker.types';
 import {
   BAND_STYLE,
   BODY_TEXT,
   COLOUR_KEY_INTRO,
+  ceilPct,
   colourKeyLines,
+  floorPct,
   HEADER_TEXT,
   isTotalLabel,
+  pctRoundsUp,
   ragBand,
   scale2Color,
   scale3Color,
@@ -83,10 +86,18 @@ export function fmtPct(f: number | null | undefined): string {
   return `${Math.round(f * 100)}%`;
 }
 
-/** Fraction → 1-decimal % for the value-coloured ratio columns: 0.996 → '99.6%' (owner 2026-11-27). */
+/** Fraction → 1-decimal % for the value-coloured ratio columns, ROUNDED DOWN (floorPct — owner 2026-11-29):
+ *  0.996 → '99.6%', 0.99951 → '99.9%' (never '100.0%' while short), 1 → '100.0%'. */
 export function fmtPct1(f: number | null | undefined): string {
   if (f === null || f === undefined || !Number.isFinite(f)) return DASH;
-  return `${(Math.round(f * 1000) / 10).toFixed(1)}%`;
+  return `${(Math.round(floorPct(f) * 1000) / 10).toFixed(1)}%`;
+}
+
+/** Fraction → 1-decimal % ROUNDED UP (ceilPct) — for the lower-is-better columns Retail % / WS % (owner
+ *  2026-11-29): 0.10001 → '10.1%' (never '10.0%' while over), 0.1 → '10.0%'. */
+export function fmtPct1Up(f: number | null | undefined): string {
+  if (f === null || f === undefined || !Number.isFinite(f)) return DASH;
+  return `${(Math.round(ceilPct(f) * 1000) / 10).toFixed(1)}%`;
 }
 
 /** Score (weighted 0–1) → 2 decimals: 0.84321 → '0.84' — the same as the Excel Summary (not a %, so it isn't
@@ -136,13 +147,21 @@ export const SCORE_CAPTION = 'Score (0–1) = 30% WoA + 30% Ach % + 20% Approved
 
 const isTotal = (label: string) => isTotalLabel(label); // shared with the Excel writer (exact TOTAL_LABEL)
 
+/** 1-decimal % formatter for a summary column, with the rounding direction taken from that column's value rule
+ *  (pctRoundsUp: lower-is-better → UP, else DOWN) — the SAME rule ragBand and the Excel writer use, so a future
+ *  rule change can never desync the printed number from its colour. Header names are type-checked. */
+type PctHeader = (typeof RLP_HEADERS_TAIL)[number] | (typeof NOT_BILLING_HEADERS_TAIL)[number];
+export function pct1For(header: PctHeader): (f: number | null | undefined) => string {
+  return pctRoundsUp(valueRuleOf(header, 1)) ? fmtPct1Up : fmtPct1; // index 1 = any non-label column
+}
+
 function rlpCells(l: RlpLine): string[] {
   return [
     l.label ?? '',
-    fmtInt(l.outlets), fmtInt(l.outletsOver100), fmtPct1(l.woa),
-    fmtMoney(l.valueTarget), fmtMoney(l.valueAch), fmtPct1(l.achPct),
-    fmtInt(l.visEligible), fmtInt(l.visAttempted), fmtInt(l.visApproved), fmtPct1(l.visApprovedPct),
-    fmtInt(l.linesOver100), fmtPct1(l.linesPct), fmtScore(l.score), fmtInt(l.rank),
+    fmtInt(l.outlets), fmtInt(l.outletsOver100), pct1For('WoA')(l.woa),
+    fmtMoney(l.valueTarget), fmtMoney(l.valueAch), pct1For('Ach %')(l.achPct),
+    fmtInt(l.visEligible), fmtInt(l.visAttempted), fmtInt(l.visApproved), pct1For('Approved %')(l.visApprovedPct),
+    fmtInt(l.linesOver100), pct1For('% Outlets')(l.linesPct), fmtScore(l.score), fmtInt(l.rank),
   ];
 }
 
@@ -150,8 +169,8 @@ function notBillingCells(l: NotBillingLine): string[] {
   return [
     l.label ?? '',
     fmtInt(l.retailOutlets), fmtInt(l.wsOutlets),
-    fmtInt(l.retailZero), fmtPct1(l.retailZeroPct),
-    fmtInt(l.wsZero), fmtPct1(l.wsZeroPct),
+    fmtInt(l.retailZero), pct1For('Retail %')(l.retailZeroPct),
+    fmtInt(l.wsZero), pct1For('WS %')(l.wsZeroPct),
     fmtInt(l.lmZeroRetail), fmtInt(l.lmZeroWs),
   ];
 }

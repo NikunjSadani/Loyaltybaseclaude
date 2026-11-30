@@ -3,7 +3,8 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { Trophy, Medal, ArrowLeft, TrendingUp, MapPin, Globe, Map } from 'lucide-react';
 import Link from 'next/link';
-import { formatPoints } from '@/lib/utils';
+// Achievement figures follow the shared target display rules (round-5 sweep): rounded toward zero, no decimals.
+import { fmtLeaderboardScore, fmtLeaderboardGap } from '@/lib/leaderboard-score';
 import { useTenantFeatures } from '@/lib/tenant-features';
 import { authHeader } from '@/lib/api-client';
 
@@ -21,7 +22,8 @@ interface Partner {
   district: string;
   state: string;
   primaryKpiLabel: string;
-  primaryKpiValue: number;
+  /** null = the snapshot carried no score for this partner — shown "—", ranked last (never coerced to 0). */
+  primaryKpiValue: number | null;
   change: number;
   isMe?: boolean;
 }
@@ -46,7 +48,7 @@ interface ApiLeaderboardEntry {
   rank: number;
   partnerId: string;
   partnerName: string;
-  score: number;
+  score: number | string | null;
   rankChange: number | null;
 }
 
@@ -60,7 +62,8 @@ function mapApiLeaderboard(
     district:        '',
     state:           '',
     primaryKpiLabel: 'Score',
-    primaryKpiValue: e.score,
+    // A Decimal may arrive as a string from an older API; null / non-numeric stays null (round-11 F-D — never Number(null) = 0).
+    primaryKpiValue: e.score === null || e.score === undefined || e.score === '' || !Number.isFinite(Number(e.score)) ? null : Number(e.score),
     change:          e.rankChange ?? 0,
     isMe:            currentPartnerId !== null && e.partnerId === currentPartnerId,
   }));
@@ -72,6 +75,10 @@ export default function LeaderboardPage() {
   const { features, loading: featuresLoading } = useTenantFeatures('/api/partner/me');
   const [scope, setScope] = useState<Scope>('india');
   const [partners, setPartners] = useState<Partner[]>([]);
+  // The score's unit from the API (round-9 #8): 'INR' → ₹ whole, '%' → 1 decimal, null → a whole count.
+  const [scoreUnit, setScoreUnit] = useState<string | null>(null);
+  const fmtScore = (v: number | null) => fmtLeaderboardScore(v, scoreUnit);
+  const fmtGap = (v: number) => fmtLeaderboardGap(v, scoreUnit);
   const [loading, setLoading] = useState(true);
   // When API data is loaded, state/district are not available — disable those scope tabs
   const [hasLocationData, setHasLocationData] = useState(false);
@@ -83,10 +90,11 @@ export default function LeaderboardPage() {
     if (!features.partnerApp.showLeaderboard) { setLoading(false); return; }
     fetch('/api/leaderboard', { headers: { ...authHeader() } })
       .then(r => r.json())
-      .then((json: { success: boolean; data?: { leaderboard: ApiLeaderboardEntry[]; currentPartnerId?: string | null } }) => {
+      .then((json: { success: boolean; data?: { leaderboard: ApiLeaderboardEntry[]; currentPartnerId?: string | null; unit?: string | null } }) => {
         if (json.success && json.data?.leaderboard && json.data.leaderboard.length > 0) {
           const currentPartnerId = json.data.currentPartnerId ?? null;
           setPartners(mapApiLeaderboard(json.data.leaderboard, currentPartnerId));
+          setScoreUnit(json.data.unit ?? null);
           if (scope !== 'india') setScope('india');
         }
       })
@@ -103,14 +111,16 @@ export default function LeaderboardPage() {
     // Re-rank after filter — sorted by ABSOLUTE primary KPI value (highest = rank 1)
     return list
       .slice()
-      .sort((a, b) => b.primaryKpiValue - a.primaryKpiValue)
+      // Highest first; a null score ranks LAST (never treated as 0).
+      .sort((a, b) => (b.primaryKpiValue ?? Number.NEGATIVE_INFINITY) - (a.primaryKpiValue ?? Number.NEGATIVE_INFINITY) || 0)
       .map((p, i) => ({ ...p, rank: i + 1 }));
   }, [scope, partners]);
 
   const myEntry = filtered.find((e) => e.isMe);
   const top3 = filtered.slice(0, 3);
   const nextRankEntry = myEntry && myEntry.rank > 1 ? filtered[myEntry.rank - 2] : null;
-  const kpiGapToNext  = nextRankEntry ? nextRankEntry.primaryKpiValue - myEntry!.primaryKpiValue : null;
+  const kpiGapToNext  = nextRankEntry && nextRankEntry.primaryKpiValue !== null && myEntry!.primaryKpiValue !== null
+    ? nextRankEntry.primaryKpiValue - myEntry!.primaryKpiValue : null;
 
   // Wait for the authenticated features before applying the gate, so an enabled
   // tenant never flashes the "not available" state while /partner/me is in flight.
@@ -207,12 +217,13 @@ export default function LeaderboardPage() {
             )}
             {kpiGapToNext !== null && kpiGapToNext > 0 && (
               <p className="text-[10px] text-amber-300 font-semibold mt-1">
-                {formatPoints(kpiGapToNext)} to reach #{myEntry.rank - 1}
+                {/* A gap to close rounds UP (like every "to go"), so gaining it really reaches #N. */}
+                {fmtGap(kpiGapToNext)} to reach #{myEntry.rank - 1}
               </p>
             )}
           </div>
           <div className="text-right flex-shrink-0">
-            <p className="text-xl font-bold">{formatPoints(myEntry.primaryKpiValue)}</p>
+            <p className="text-xl font-bold">{fmtScore(myEntry.primaryKpiValue)}</p>
             <p className="text-xs text-white/60">{myEntry.primaryKpiLabel}</p>
           </div>
         </div>
@@ -239,7 +250,7 @@ export default function LeaderboardPage() {
                 {entry.isMe ? entry.name : entry.city}
               </p>
               {entry.isMe && <p className="text-[10px] text-gray-400">{entry.city}</p>}
-              <p className="text-xs font-bold text-[var(--brand-primary)] mt-1">{formatPoints(entry.primaryKpiValue)}</p>
+              <p className="text-xs font-bold text-[var(--brand-primary)] mt-1">{fmtScore(entry.primaryKpiValue)}</p>
               <p className="text-[10px] text-gray-400">{entry.primaryKpiLabel}</p>
             </div>
           ))}
@@ -275,7 +286,7 @@ export default function LeaderboardPage() {
                 }
               </div>
               <div className="text-right flex-shrink-0">
-                <p data-testid="lb-kpi-value" className="text-sm font-bold text-gray-900">{formatPoints(entry.primaryKpiValue)}</p>
+                <p data-testid="lb-kpi-value" className="text-sm font-bold text-gray-900">{fmtScore(entry.primaryKpiValue)}</p>
                 <p data-testid="lb-kpi-label" className="text-[10px] text-gray-400">{entry.primaryKpiLabel}</p>
                 {entry.change !== 0 && (
                   <p className={`text-[10px] font-medium ${entry.change > 0 ? 'text-emerald-600' : 'text-red-500'}`}>

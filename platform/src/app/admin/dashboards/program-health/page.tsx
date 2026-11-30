@@ -10,6 +10,7 @@
 ──────────────────────────────────────────────────────────────────────────────── */
 
 import React, { useEffect, useMemo, useState } from 'react';
+import { displayPct, fmtAchieved, fmtAchievedWithUnit, fmtTarget, fmtTargetWithUnit, hasDisplayedAmount } from '@/lib/target-display';
 import {
   Coins, Gift, TrendingUp, Target,
   AlertCircle, Loader2, Activity, Hourglass, ArrowDownCircle,
@@ -35,7 +36,10 @@ interface KpiRow {
   kpiName: string;
   unit: string;
   target: number;
-  achieved: number;
+  /** null = no outlet reported a value this period ("No sales yet"). Targeted outlets only. */
+  achieved: number | null;
+  /** Sales at outlets WITHOUT this KPI's target — never in achieved / % (shown apart). */
+  untargetedAchieved?: number;
   pct: number | null;
   isPrimary: boolean;
 }
@@ -109,6 +113,12 @@ function monthLabel(m: string): string {
     Number(mm) - 1
   ] ?? mm;
   return `${abbr} '${(y ?? '').slice(2)}`;
+}
+
+/** Target-achievement % on this admin view — the SAME rule as every sales / partner screen (round-5 sweep):
+ *  floored from the snapped exact values, never 100 while short; no target → null ("—"). */
+function kpiPct(achieved: number | null, target: number): number | null {
+  return target > 0 && achieved !== null ? displayPct(achieved, target) : null;
 }
 
 function pctColor(pct: number): string {
@@ -233,7 +243,7 @@ export default function AdminProgramHealthDashboardPage() {
   );
   const kpiBarMax = useMemo(
     () => (data
-      ? Math.max(1, ...data.targetAchievement.kpis.map((k) => Math.max(k.target, k.achieved)))
+      ? Math.max(1, ...data.targetAchievement.kpis.map((k) => Math.max(k.target, k.achieved ?? 0)))
       : 1),
     [data],
   );
@@ -298,6 +308,8 @@ export default function AdminProgramHealthDashboardPage() {
   }
 
   const { scope, activation, participation, pointsEconomy, targetAchievement, redemptions } = data;
+  const primaryPct = targetAchievement.primary
+    ? kpiPct(targetAchievement.primary.achieved, targetAchievement.primary.target) : null;
   const tw = (key: string) => isTenantWideMetric(program, data.notProgramScoped, key);
   const funnelStages = [
     { stage: 'Registered', count: activation.registered },
@@ -367,19 +379,26 @@ export default function AdminProgramHealthDashboardPage() {
                     Primary KPI · {targetAchievement.primary.kpiName}
                   </p>
                   <p className="text-4xl font-bold mt-1 text-gray-900" data-testid="primary-kpi-achieved">
-                    {fmtInt(targetAchievement.primary.achieved)}
+                    {/* round-10 F5: "No sales yet" only when there IS a target; no target + no data → "—". */}
+                    {targetAchievement.primary.achieved === null
+                      ? (targetAchievement.primary.target > 0
+                        ? <span className="text-gray-400" data-testid="primary-kpi-no-sales">No sales yet</span>
+                        : <span className="text-gray-400" data-testid="primary-kpi-no-target">—</span>)
+                      : fmtAchieved(targetAchievement.primary.achieved, targetAchievement.primary.unit, targetAchievement.primary.target)}
                     <span className="text-lg font-medium text-gray-400">
-                      {' '}/ {fmtInt(targetAchievement.primary.target)} {targetAchievement.primary.unit}
+                      {' '}/ {targetAchievement.primary.target > 0
+                        ? fmtTargetWithUnit(targetAchievement.primary.target, targetAchievement.primary.unit, targetAchievement.primary.achieved)
+                        : '—'}
                     </span>
                   </p>
                 </div>
                 <div className="text-right">
                   <p
                     className="text-4xl font-bold"
-                    style={{ color: targetAchievement.primary.pct !== null ? pctColor(targetAchievement.primary.pct) : '#9ca3af' }}
+                    style={{ color: primaryPct !== null ? pctColor(primaryPct) : '#9ca3af' }}
                     data-testid="primary-kpi-pct"
                   >
-                    {targetAchievement.primary.pct !== null ? fmtPct(targetAchievement.primary.pct) : '—'}
+                    {primaryPct !== null ? `${primaryPct}%` : '—'}
                   </p>
                   <p className="text-[11px] text-gray-400">of target</p>
                 </div>
@@ -388,8 +407,8 @@ export default function AdminProgramHealthDashboardPage() {
                 <div
                   className="h-full rounded-full transition-all"
                   style={{
-                    width: `${Math.min(targetAchievement.primary.pct ?? 0, 100)}%`,
-                    backgroundColor: targetAchievement.primary.pct !== null ? pctColor(targetAchievement.primary.pct) : '#9ca3af',
+                    width: `${Math.min(primaryPct ?? 0, 100)}%`,
+                    backgroundColor: primaryPct !== null ? pctColor(primaryPct) : '#9ca3af',
                   }}
                 />
               </div>
@@ -418,9 +437,10 @@ export default function AdminProgramHealthDashboardPage() {
                   </tr>
                 )}
                 {targetAchievement.kpis.map((k, i) => {
-                  const barW = (k.achieved / kpiBarMax) * 100;
+                  const barW = (Math.max(0, k.achieved ?? 0) / kpiBarMax) * 100;
                   const targetTick = (k.target / kpiBarMax) * 100;
-                  const color = k.pct !== null ? pctColor(k.pct) : '#9ca3af';
+                  const kp = kpiPct(k.achieved, k.target);
+                  const color = kp !== null ? pctColor(kp) : '#9ca3af';
                   return (
                     <tr key={k.kpiCode} className={`border-b border-gray-50 ${i % 2 === 0 ? '' : 'bg-gray-50/40'}`}>
                       <td className="py-2.5 font-medium text-gray-800 text-xs">
@@ -430,8 +450,18 @@ export default function AdminProgramHealthDashboardPage() {
                         )}
                         {k.unit && <span className="ml-1 text-[10px] text-gray-400">({k.unit})</span>}
                       </td>
-                      <td className="py-2.5 text-right text-gray-500 text-xs">{fmtInt(k.target)}</td>
-                      <td className="py-2.5 text-right text-gray-700 text-xs font-semibold">{fmtInt(k.achieved)}</td>
+                      <td className="py-2.5 text-right text-gray-500 text-xs">{k.target > 0 ? fmtTarget(k.target, k.unit, k.achieved) : '—'}</td>
+                      <td className="py-2.5 text-right text-gray-700 text-xs font-semibold" data-testid={`ph-kpi-achieved-${k.kpiCode}`}>
+                        {/* round-10 F5: no target (sum 0 / null) + no data → "—", never "No sales yet". */}
+                        {k.achieved === null
+                          ? <span className="font-normal text-gray-400">{(k.target ?? 0) > 0 ? 'No sales yet' : '—'}</span>
+                          : fmtAchieved(k.achieved, k.unit, k.target)}
+                        {hasDisplayedAmount(k.untargetedAchieved, k.unit) && (
+                          <span className="block text-[10px] font-normal text-gray-400">
+                            +{fmtAchievedWithUnit(k.untargetedAchieved, k.unit)} from outlets without a target
+                          </span>
+                        )}
+                      </td>
                       <td className="py-2.5">
                         <div className="flex items-center gap-2">
                           <div className="relative flex-1 h-2 bg-gray-100 rounded-full overflow-visible">
@@ -441,12 +471,12 @@ export default function AdminProgramHealthDashboardPage() {
                               <div
                                 className="absolute top-[-2px] h-[12px] w-[2px] bg-gray-400"
                                 style={{ left: `${Math.min(targetTick, 100)}%` }}
-                                title={`Target: ${fmtInt(k.target)}`}
+                                title={`Target: ${fmtTargetWithUnit(k.target, k.unit, k.achieved)}`}
                               />
                             )}
                           </div>
                           <span className="text-xs font-bold w-14 text-right shrink-0" style={{ color }}>
-                            {k.pct !== null ? fmtPct(k.pct) : '—'}
+                            {kp !== null ? `${kp}%` : '—'}
                           </span>
                         </div>
                       </td>

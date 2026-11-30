@@ -8,7 +8,7 @@
  *
  * TAN1: target-less grid KPIs → "so far" / "—" / negative; targeted primary + grid KPIs unchanged.
  * TAN2: a target-less PRIMARY KPI → neutral "so far" row, no red 0% pill or bar.
- * TAN-OFF: partnerDashboardV2 OFF (Deoleo) → the original "x /– · 0%" rendering, unchanged.
+ * TAN-OFF: partnerDashboardV2 OFF (Deoleo) → the SAME number rules (owner 2026-11-28).
  *
  * Gated on the tenant flag `partnerDashboardV2`, read from the authenticated /sales/me features.
  */
@@ -112,16 +112,16 @@ describe('TAN — Target Achievement card, target-less KPIs', () => {
     const inCard = within(card);
 
     const nonAdho = inCard.getByTestId('kpi-no-target-NONADHO');
-    expect(await within(nonAdho).findByText('₹2.8K so far')).toBeInTheDocument();
+    expect(await within(nonAdho).findByText('₹2,755 so far')).toBeInTheDocument();
     expect(nonAdho.textContent).not.toMatch(/%|\/–|2,755\.12/);
     expect(await within(inCard.getByTestId('kpi-no-target-FB')).findByText('—')).toBeInTheDocument();
     expect(inCard.getByTestId('kpi-no-target-FB').textContent).not.toMatch(/%/);
-    expect(await within(inCard.getByTestId('kpi-no-target-NEG')).findByText('-₹1.5K so far')).toBeInTheDocument();
+    expect(await within(inCard.getByTestId('kpi-no-target-NEG')).findByText('-₹1,500 so far')).toBeInTheDocument();
 
     // Targeted primary + grid KPI exactly as before.
     expect(inCard.getByText('50%')).toBeInTheDocument();
     expect(inCard.getByText('/1,000 cases', { exact: false })).toBeInTheDocument();
-    expect(inCard.getByText('88%')).toBeInTheDocument();
+    expect(inCard.getByText('87%')).toBeInTheDocument(); // 7/8 = 87.5% → floored (owner 2026-11-27)
     expect(inCard.getByText('/8', { exact: false })).toBeInTheDocument();
     // Exactly two % pills: the two targeted KPIs. No red "0%" for the target-less ones.
     expect(inCard.getAllByText(/^\d+%$/)).toHaveLength(2);
@@ -146,14 +146,80 @@ describe('TAN — Target Achievement card, target-less KPIs', () => {
     const inCard = within(card);
     // NON ADHO (flagged primary but no target) is shown neutrally, never as a red 0%.
     expect(inCard.getByText('NON ADHO')).toBeInTheDocument();
-    expect(inCard.getByText('₹2.8K so far')).toBeInTheDocument();
+    expect(inCard.getByText('₹2,755 so far')).toBeInTheDocument();
     expect(inCard.queryByText('0%')).not.toBeInTheDocument();
     // The headline is the targeted Lines KPI with its percentage.
     expect(inCard.getByText('Lines')).toBeInTheDocument();
     expect(inCard.getAllByText(/50%/).length).toBeGreaterThan(0);
   }, 20000);
 
-  it('TAN-OFF: flag OFF (Deoleo) → target-less KPIs keep the original "x /– · 0%" rendering', async () => {
+  it('TAN-DISP: whole numbers (target up / achievement down), floored %, "to go" / "✓ Achieved" lines (owner 2026-11-27)', async () => {
+    stubFetch(
+      [
+        { code: 'TOTAL', name: 'Total',       unit: 'INR',   isPrimary: true },
+        { code: 'FB',    name: 'Focus Brand', unit: 'INR',   isPrimary: false },
+        { code: 'LINES', name: 'Lines',       unit: 'lines', isPrimary: false },
+        { code: 'OVER',  name: 'Over',        unit: 'INR',   isPrimary: false },
+        { code: 'EQ',    name: 'Exact',       unit: 'INR',   isPrimary: false },
+      ],
+      {
+        TOTAL: { target: 66782.04, achieved: 65999.1, pace: null },
+        FB:    { target: 10000,    achieved: 9999.5,  pace: null },
+        LINES: { target: 10,       achieved: 7,       pace: null },
+        OVER:  { target: 100,      achieved: 250.9,   pace: null },
+        EQ:    { target: 500,      achieved: 500,     pace: null },
+      },
+    );
+    await renderPage();
+    const card = await screen.findByTestId('target-achievement-card', {}, { timeout: 15000 });
+    const inCard = within(card);
+
+    expect(inCard.getByText('₹65,999', { exact: false })).toBeInTheDocument();
+    expect(inCard.getByText('/₹66,783', { exact: false })).toBeInTheDocument();
+    expect(inCard.getByText('98%')).toBeInTheDocument();
+    expect(inCard.getByTestId('kpi-status-TOTAL').textContent).toBe('₹783 to go');
+    // 99.995% short → 99%, never 100; ₹1 to go.
+    expect(inCard.getByText('99%')).toBeInTheDocument();
+    expect(inCard.getByTestId('kpi-status-FB').textContent).toBe('₹1 to go');
+    expect(inCard.getByTestId('kpi-status-LINES').textContent).toBe('3 lines to go');
+    expect(inCard.getByTestId('kpi-status-OVER').textContent).toBe('✓ Achieved · +₹150 over');
+    expect(inCard.getByTestId('kpi-status-EQ').textContent).toBe('✓ Achieved');
+    expect(inCard.getAllByText('100%')).toHaveLength(1); // only the exactly-met KPI
+    // Met KPIs show EXACT figures (owner #3): ₹250.9 /₹100; short KPIs never show decimals.
+    expect(inCard.getByText('₹250.9', { exact: false })).toBeInTheDocument();
+    expect(card.textContent?.replace('₹250.9', '')).not.toMatch(/\d\.\d/);
+    // 360 px: the primary row + tiles wrap instead of squeezing the KPI name (audit #5).
+    expect(inCard.getByTestId('kpi-primary-row').className).toContain('flex-wrap');
+    expect(inCard.getByTestId('kpi-tile-figures-FB').className).toContain('flex-wrap');
+  }, 20000);
+
+  it('round-4 #3: a targeted KPI with NO sales data → "No sales yet", no red 0% pill or bar', async () => {
+    stubFetch(
+      [
+        { code: 'TOTAL', name: 'Total', unit: 'INR', isPrimary: true },
+        { code: 'LINES', name: 'Lines', unit: 'lines', isPrimary: false },
+      ],
+      {
+        TOTAL: { target: 1000, achieved: null, pace: null },
+        LINES: { target: 10,   achieved: null, pace: null },
+      },
+    );
+    await renderPage();
+    const card = await screen.findByTestId('target-achievement-card', {}, { timeout: 15000 });
+    const inCard = within(card);
+    // round-9 #7: "No sales yet" stated ONCE per KPI (the pair line) — the status lines add nothing.
+    expect(inCard.queryByTestId('kpi-status-TOTAL')).toBeNull();
+    expect(inCard.queryByTestId('kpi-status-LINES')).toBeNull();
+    expect(inCard.getAllByText(/No sales yet/)).toHaveLength(2);
+    // round-8 #6: the figures use the shared pair line — never "—/₹1,000".
+    expect(inCard.getByText('No sales yet · target ₹1,000')).toBeInTheDocument();
+    expect(inCard.getByText('No sales yet · target 10 lines')).toBeInTheDocument();
+    expect(card.textContent).not.toMatch(/—\s*\//);
+    expect(card.textContent).not.toMatch(/%/);
+    expect(card.querySelector('[class~="h-1.5"]')).toBeNull(); // no progress bar
+  }, 20000);
+
+  it('TAN-OFF: flag OFF (Deoleo) gets the SAME number rules (owner 2026-11-28) — neutral "so far", targeted headline', async () => {
     stubFetch(
       [
         { code: 'NONADHO', name: 'NON ADHO', unit: 'INR', isPrimary: true },
@@ -171,16 +237,11 @@ describe('TAN — Target Achievement card, target-less KPIs', () => {
 
     const card = await screen.findByTestId('target-achievement-card', {}, { timeout: 15000 });
     const inCard = within(card);
-    expect(inCard.queryByTestId('kpi-no-target-NONADHO')).not.toBeInTheDocument();
-    expect(inCard.queryByTestId('kpi-no-target-FB')).not.toBeInTheDocument();
-    expect(card.textContent).not.toMatch(/so far/);
-    // Primary: raw "2,755.12 /– INR" + 0% pill + bar, exactly as before.
-    expect(inCard.getByText('2,755.12', { exact: false })).toBeInTheDocument();
-    expect(inCard.getByText('/– INR', { exact: false })).toBeInTheDocument();
-    expect(card.querySelector('.h-1\\.5')).not.toBeNull();
-    // Grid: FB "400 /0 · 0%", LINES "4 /8 · 50%" → pills 0% (primary), 0% (FB), 50%.
-    expect(inCard.getByText('/0', { exact: false })).toBeInTheDocument();
-    expect(inCard.getAllByText('0%')).toHaveLength(2);
-    expect(inCard.getByText('50%')).toBeInTheDocument();
+    // Same as v2: target-less KPIs are neutral "so far" — never "x /— · 0%".
+    expect(await within(inCard.getByTestId('kpi-no-target-NONADHO')).findByText('₹2,755 so far')).toBeInTheDocument();
+    expect(await within(inCard.getByTestId('kpi-no-target-FB')).findByText('₹400 so far')).toBeInTheDocument();
+    expect(inCard.queryByText('0%')).not.toBeInTheDocument();
+    // Headline = the first TARGETED KPI (Lines 4/8 → 50%).
+    expect(inCard.getAllByText(/50%/).length).toBeGreaterThan(0);
   }, 20000);
 });

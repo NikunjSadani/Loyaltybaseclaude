@@ -21,8 +21,8 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { BillingComparison } from './BillingComparison';
 import { AlertCircle, ChevronLeft, ChevronRight, Download, Loader2, Receipt, RefreshCw } from 'lucide-react';
 import { authHeader } from '@/lib/api-client';
-import { fmtKpiNum } from '@/lib/pace';
-import { formatInrCompact, isInrUnit } from '@/lib/format-inr';
+import { isInrUnit } from '@/lib/format-inr';
+import { displayPct, fmtAchieved, fmtAchievedWithUnit, fmtTarget, fmtTargetWithUnit, formatTargetPair } from '@/lib/target-display';
 import { formatISTDate, istMonthKey } from '@/lib/ist-date';
 import { type DashboardProgram, PROGRAM_URL_PARAM } from '@/lib/dashboard-program';
 import { Modal } from '@/components/ui/modal';
@@ -131,15 +131,22 @@ export function monthOptions(now: Date = new Date(), back = BILLING_MONTHS_BACK)
   return Array.from({ length: back + 1 }, (_, i) => shiftMonth(cur, -i));
 }
 
-/** Money/quantity for a headline or bucket: INR → compact ₹ (L / Cr); other units → ≤ 2 dp + unit. */
-export function fmtBillingAmount(value: number, unit: string | null | undefined): string {
-  if (isInrUnit(unit)) return formatInrCompact(Math.round(Number.isFinite(value) ? value : 0));
-  return `${fmtKpiNum(value, unit)}${unit ? ` ${unit}` : ''}`;
+/**
+ * Billed / target figures on this admin CARD — the shared target display rules (round-5 sweep, owner 2026-11-28:
+ * every screen incl. admin): an ACHIEVEMENT rounds toward zero, a TARGET rounds up, at the unit's precision,
+ * Indian grouping (no compact K/L/Cr on a card). `kind` picks the rounding direction.
+ */
+export function fmtBillingAmount(
+  value: number, unit: string | null | undefined, kind: 'achieved' | 'target' = 'achieved',
+  /** The paired figure (target for an achievement, and vice versa) — a MET pair shows exact equal figures. */
+  other?: number | null,
+): string {
+  return kind === 'target' ? fmtTargetWithUnit(value, unit, other) : fmtAchievedWithUnit(value, unit, other);
 }
 
-/** Exact figure (table cells / tooltips / aria): INR → ₹ whole rupees with Indian grouping; other units ≤ 2 dp. */
-export function fmtBillingExact(value: number, unit: string | null | undefined): string {
-  return isInrUnit(unit) ? `₹${fmtKpiNum(value, unit)}` : fmtKpiNum(value, unit);
+/** Exact-cell / tooltip / aria figure (unit in the column header) — same rules as fmtBillingAmount. */
+export function fmtBillingExact(value: number, unit: string | null | undefined, kind: 'achieved' | 'target' = 'achieved'): string {
+  return kind === 'target' ? fmtTarget(value, unit) : fmtAchieved(value, unit);
 }
 
 /** Column-header unit: INR → "(₹)", another unit → "(<unit>)", none → "". */
@@ -149,16 +156,10 @@ export function unitHeader(unit: string | null | undefined): string {
   return u ? ` (${u})` : '';
 }
 
-/**
- * Achieved ÷ target, 1 dp — FLOORED below 100 (99.96 → 99.9) so an unmet total never reads "100.0%";
- * the same rule the outlet rows use (backend `displayPct`).
- */
+/** Achieved ÷ target — the shared floored, snapped whole % (never 100 while short); no target → "—". */
 export function pctOf(achieved: number, target: number): string {
   if (!(target > 0)) return '—';
-  const raw = (achieved / target) * 100;
-  const met = target - achieved < 0.005;
-  const shown = met ? Math.max(100, Math.floor(raw * 10) / 10) : Math.min(99.9, Math.floor(raw * 10) / 10);
-  return `${shown.toFixed(1)}%`;
+  return `${displayPct(achieved, target)}%`;
 }
 
 const fmtInt = (n: number) => (Number.isFinite(n) ? n : 0).toLocaleString('en-IN');
@@ -630,7 +631,7 @@ function BillingBody({
           <div className="rounded-lg bg-gray-50 border border-gray-100 px-3 py-2.5 min-w-0 sm:col-span-2">
             <p className="text-[11px] text-gray-500">Target (outlets with a target)</p>
             <p className="text-xl font-bold text-gray-900 break-words" data-testid="billing-target-total">
-              <span title={fmtBillingExact(totals.targetSum, unit)}>{fmtBillingAmount(totals.targetSum, unit)}</span>
+              <span title={fmtBillingExact(totals.targetSum, unit, 'target')}>{fmtBillingAmount(totals.targetSum, unit, 'target')}</span>
             </p>
           </div>
         </div>
@@ -657,9 +658,10 @@ function BillingBody({
         <div className="rounded-lg bg-gray-50 border border-gray-100 px-3 py-2.5 min-w-0 sm:col-span-2">
           <p className="text-[11px] text-gray-500" data-testid="billing-totals-label">Billed vs target (outlets with a target)</p>
           <p className="text-xl font-bold text-gray-900 break-words" data-testid="billing-totals">
-            <span title={fmtBillingExact(totals.achievedSum, unit)}>{fmtBillingAmount(totals.achievedSum, unit)}</span>
+            {/* A met-PAIR (round-6 #7): billed ↓ / target ↑ while short, both exact once met. */}
+            <span title={fmtBillingExact(totals.achievedSum, unit)}>{fmtBillingAmount(totals.achievedSum, unit, 'achieved', totals.targetSum)}</span>
             <span className="text-sm font-medium text-gray-500">
-              {' '}of <span title={fmtBillingExact(totals.targetSum, unit)}>{fmtBillingAmount(totals.targetSum, unit)}</span>
+              {' '}of <span title={fmtBillingExact(totals.targetSum, unit, 'target')}>{fmtBillingAmount(totals.targetSum, unit, 'target', totals.achievedSum)}</span>
               {' '}({pctOf(totals.achievedSum, totals.targetSum)})
             </span>
           </p>
@@ -740,11 +742,13 @@ function BucketButton({
   onOpen: (key: BillingListKey, label: string) => void;
   prominent?: boolean;
 }) {
-  const target = fmtBillingAmount(bucket.targetSum, unit);
-  const billed = fmtBillingAmount(bucket.achievedSum, unit);
+  // Target + billed as a MET PAIR (round-7 #1): exact equal figures once the bucket's total is met.
+  const pair = formatTargetPair(bucket.achievedSum, bucket.targetSum, unit);
+  const target = pair.target;
+  const billed = pair.achieved;
   // Screen readers get the EXACT figures (the compact L / Cr text is for the eye). A zero-count bucket is
   // disabled, so it doesn't invite "Show outlets".
-  const aria = `${bucket.label}: ${fmtInt(bucket.count)} ${plural(bucket.count, 'outlet', 'outlets')}, ${bucket.pctOfOutlets}% of outlets, target ${fmtBillingExact(bucket.targetSum, unit)}, billed ${fmtBillingExact(bucket.achievedSum, unit)}${bucket.count > 0 ? '. Show outlets' : ''}`;
+  const aria = `${bucket.label}: ${fmtInt(bucket.count)} ${plural(bucket.count, 'outlet', 'outlets')}, ${bucket.pctOfOutlets}% of outlets, target ${fmtBillingExact(bucket.targetSum, unit, 'target')}, billed ${fmtBillingExact(bucket.achievedSum, unit)}${bucket.count > 0 ? '. Show outlets' : ''}`;
   return (
     <button
       type="button"
@@ -772,7 +776,7 @@ function BucketButton({
         {fmtInt(bucket.count)} <span className="text-xs font-medium text-gray-500">{plural(bucket.count, 'outlet', 'outlets')}</span>
       </p>
       <p className="text-[11px] text-gray-500 break-words">
-        Target <span title={fmtBillingExact(bucket.targetSum, unit)}>{target}</span>
+        Target <span title={fmtBillingExact(bucket.targetSum, unit, 'target')}>{target}</span>
         {' · '}Billed <span title={fmtBillingExact(bucket.achievedSum, unit)}>{billed}</span>
       </p>
     </button>
@@ -948,9 +952,9 @@ function BillingDrillDown({
                         <span className="block text-[10px] text-amber-700" data-testid={`billing-row-note-${r.outletCode}`}>{r.note}</span>
                       )}
                     </td>
-                    <td className="px-3 py-2 text-right text-gray-600 whitespace-nowrap">{r.pct === null || r.pct === undefined ? '—' : `${r.pct.toFixed(1)}%`}</td>
-                    <td className="px-3 py-2 text-right font-semibold text-gray-800 whitespace-nowrap">{fmtBillingExact(r.achieved, unit)}</td>
-                    <td className="px-3 py-2 text-right text-gray-600 whitespace-nowrap">{fmtBillingExact(r.target, unit)}</td>
+                    <td className="px-3 py-2 text-right text-gray-600 whitespace-nowrap">{r.target > 0 && r.achieved !== null && r.achieved !== undefined ? `${displayPct(r.achieved, r.target)}%` : '—'}</td>
+                    <td className="px-3 py-2 text-right font-semibold text-gray-800 whitespace-nowrap">{fmtAchieved(r.achieved, unit, r.target)}</td>
+                    <td className="px-3 py-2 text-right text-gray-600 whitespace-nowrap">{r.target > 0 ? fmtTarget(r.target, unit, r.achieved) : '—'}</td>
                     <td className="px-3 py-2 text-gray-600">{r.soName ?? '—'}</td>
                     <td className={`px-3 py-2 text-gray-600 ${wide}`}>{r.asmName ?? '—'}</td>
                     <td className={`px-3 py-2 text-gray-600 ${wide}`}>{r.program ?? '—'}</td>

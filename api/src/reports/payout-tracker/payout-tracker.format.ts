@@ -10,7 +10,8 @@
  *     - a 2-colour (white → blue) scale on the ₹ Value Target / Value Ach columns, min → max of the table.
  *  Colour is never the only signal: the number is always printed, and the email carries a colour key.
  *
- *  The RAG band is decided on the value ROUNDED to the printed precision (1-decimal %), never the raw value.
+ *  The RAG band is decided on the value rounded to the printed precision (1-decimal %) in the unflattering direction (floorPct for
+ *  higher-is-better, ceilPct for lower-is-better), never the raw value.
  *
  *  ⚠️ The thresholds / anchors are OWNER DECISIONS (2026-11-27 first cut) — change them here only; Excel and
  *  email both read this file.
@@ -134,17 +135,49 @@ export function isTotalLabel(label: unknown): boolean {
   return label === TOTAL_LABEL;
 }
 
-/** RAG columns print 1-decimal % → band on the fraction rounded to 3 decimals, so the colour always matches
- *  the printed number (0.99951 prints "100.0%" → green). Excel CF does the same with ROUND(x,3). */
-export const RAG_ROUND_DECIMALS = 3;
-export function roundForBand(v: number): number {
-  const k = 10 ** RAG_ROUND_DECIMALS;
-  return Math.round(v * k) / k;
+/** 1-decimal % rounding is ALWAYS in the unflattering direction (owner 2026-11-29), so a figure can never look
+ *  better than it is:
+ *   - higher-is-better % (WoA, Ach %, Approved %, % Outlets, outlet-sheet Ach %): ROUND DOWN (floorPct) — a ratio
+ *     short of target never reads "100.0%";
+ *   - lower-is-better % (Retail %, WS % = share of outlets on ₹0): ROUND UP (ceilPct) — 10.01% never reads "10.0%".
+ *  The fraction is first snapped to 9 dp (kills float noise: 0.1+0.2 → 0.3, 0.1+0.2-0.2 → 0.1), then floored /
+ *  ceiled to 3 dp of the fraction (= 1 decimal of the %): floor 0.99951 → 0.999 ("99.9%"), 0.9999995 → 0.999,
+ *  1.0 → "100.0%", 0.29951 → 0.299; ceil 0.10001 → 0.101 ("10.1%"), 0.1 → "10.0%". Integer maths (nano-units ÷ 1e6) so no float
+ *  product can land a step off. The email prints this value, the Excel cell STORES this value, and the RAG band is
+ *  decided on it — so number and colour always agree. Excel CF mirrors it exactly (pctFloorExcel / pctCeilExcel). */
+function snapNano(v: number): number {
+  // Snap to 9 dp (half away from zero, like Excel ROUND). NOT 6 dp: a 6 dp half-up snap runs BEFORE the floor, so
+  // ₹1,999,999 of ₹2,000,000 (0.9999995) would snap to 1.0 and read "100.0%" green (audit F1, 2026-11-29). Float
+  // noise from n ÷ d is ~1e-16, so 1e-9 still absorbs it while no real ₹ ratio sits within 1e-9 of a 0.1% step.
+  return Math.sign(v) * Math.round(Math.abs(v) * 1_000_000_000);
+}
+export function floorPct(v: number): number {
+  return Math.floor(snapNano(v) / 1_000_000) / 1000;
+}
+export function ceilPct(v: number): number {
+  return Math.ceil(snapNano(v) / 1_000_000) / 1000 || 0; // `|| 0`: never a −0
+}
+
+/** Rounding direction of a 1-decimal % column: lower-is-better RAG columns round UP, everything else DOWN. */
+export function pctRoundsUp(rule: ValueRule | null | undefined): boolean {
+  return rule?.kind === 'rag' && !rule.higherIsBetter;
+}
+export function pctFor(rule: ValueRule | null | undefined): (v: number) => number {
+  return pctRoundsUp(rule) ? ceilPct : floorPct;
+}
+
+/** Excel twin of floorPct for a cell reference (INT = floor toward −∞, like Math.floor). */
+export function pctFloorExcel(cell: string): string {
+  return `INT(ROUND(${cell}*1000000000,0)/1000000)/1000`;
+}
+/** Excel twin of ceilPct (ceil = −floor(−x)). */
+export function pctCeilExcel(cell: string): string {
+  return `-INT(-ROUND(${cell}*1000000000,0)/1000000)/1000`;
 }
 
 export function ragBand(rule: RagRule, raw: number | null | undefined): Band | null {
   if (raw === null || raw === undefined || !Number.isFinite(raw)) return null;
-  const v = roundForBand(raw);
+  const v = pctFor(rule)(raw);
   if (rule.higherIsBetter) return v >= rule.green ? 'green' : v >= rule.amber ? 'amber' : 'red';
   return v <= rule.green ? 'green' : v <= rule.amber ? 'amber' : 'red';
 }

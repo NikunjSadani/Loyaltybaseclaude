@@ -8,6 +8,8 @@ import {
   formatOfferValue, formatOfferDay, offerProgressView, OFFER_GROUP_LABEL, type OfferTilePartner,
 } from '@/lib/offers';
 import { OFFER_TILE_TONE } from './offer-tile-card';
+import { fmtAchieved, fmtAchievedWithUnit, fmtTargetWithUnit, hasDisplayedAmount, formatPairLine } from '@/lib/target-display';
+import { TargetStatusLine } from '@/components/target-status-line';
 
 /** Bottom-sheet override for the shared Radix Modal (focus trap + Esc come from Radix). The bottom
  *  padding adds the iOS home-indicator safe area so the footer is never under it. */
@@ -23,7 +25,6 @@ export function offerBrandName(displayName: string | null | undefined): string {
   return n;
 }
 
-const fmt = (n: number) => n.toLocaleString('en-IN', { maximumFractionDigits: 2 });
 
 /**
  * Detail sheet for one tile. `tile === null` ⇒ closed. Plain text only (no HTML injection).
@@ -66,10 +67,24 @@ export function OfferSheet({ tile, onClose }: { tile: OfferTilePartner | null; o
             <div className="rounded-xl bg-gray-50 px-3 py-2 text-xs text-gray-700" data-testid="offer-sheet-progress">
               <p className="font-semibold text-gray-900">Your progress · {pr.kpiName}</p>
               {hasTarget ? (
-                <p className="mt-0.5">
-                  {fmt(pr.achieved)} / {fmt(pr.target as number)}{pr.unit ? ` ${pr.unit}` : ''}
-                  {pr.pct !== null ? ` · ${pr.pct}%` : ''}
-                </p>
+                <>
+                  {/* Same display rules as every target tile (lib/target-display, owner 2026-11-27): achievement
+                      rounded down / target up while short, exact once met, ₹ for INR units. */}
+                  <p className="mt-0.5" data-testid="offer-sheet-figures">
+                    {/* No sales data → "No sales yet · target X" (shared pair line, round-9 #3), never "— / ₹X". */}
+                    {pr.achieved === null
+                      ? formatPairLine(null, pr.target, pr.unit)
+                      : <>{fmtAchieved(pr.achieved, pr.unit, pr.target)} / {fmtTargetWithUnit(pr.target, pr.unit, pr.achieved)}
+                        {pr.pct !== null ? ` · ${pr.pct}%` : ''}</>}
+                  </p>
+                  <TargetStatusLine target={pr.target} achieved={pr.achieved} unit={pr.unit} className="mt-0.5"
+                    testId="offer-sheet-status" />
+                  {hasDisplayedAmount(pr.untargetedAchieved, pr.unit) && (
+                    <p className="mt-0.5 text-gray-500" data-testid="offer-sheet-untargeted">
+                      +{fmtAchievedWithUnit(pr.untargetedAchieved, pr.unit)} from outlets without a target
+                    </p>
+                  )}
+                </>
               ) : (
                 <p className="mt-0.5 text-gray-600">No target set for this month yet.</p>
               )}

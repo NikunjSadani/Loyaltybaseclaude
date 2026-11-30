@@ -280,9 +280,23 @@ describe('Performance card — rendering', () => {
     vi.stubGlobal('fetch', stubFetch({ trend: inr, unit: 'INR', noPrimary: true, pointsCredited: 0, walletPts: 1200 }));
     render(<PartnerDashboardPage />);
 
-    expect(await screen.findByText('₹5.8L')).toBeInTheDocument(); // this month
-    expect(await screen.findByText('₹5L')).toBeInTheDocument();                         // last month
+    // round-5 #5: the standard full-figure formatter (never the compact ₹5.8L on this card).
+    expect(await screen.findByText('₹5,80,000')).toBeInTheDocument(); // this month
+    expect(await screen.findByText('₹5,00,000')).toBeInTheDocument();                   // last month
     expect(await screen.findByText(/\+16%/)).toBeInTheDocument();                       // +₹80K → +16%
+  });
+
+  it('round-7 #1: last month MET → "✓ Achieved · +₹X over" (exact pair), never just "✓ target met"', async () => {
+    identityRef.current = identity({ points: true, payout: false });
+    const inr: TrendRow[] = [
+      { month: PREV, target: 600000, achieved: 650000 },  // last month met, +₹50,000
+      { month: CUR,  target: 600000, achieved: 580000 },  // this month ₹5.8L
+    ];
+    vi.stubGlobal('fetch', stubFetch({ trend: inr, unit: 'INR', noPrimary: true, pointsCredited: 0, walletPts: 1200 }));
+    render(<PartnerDashboardPage />);
+
+    expect(await screen.findByText('✓ Achieved · +₹50,000 over')).toBeInTheDocument();
+    expect(screen.queryByText('✓ target met')).not.toBeInTheDocument();
   });
 
   it('no-target state → "No target" (this month) and "No target set" (last month)', async () => {
@@ -297,6 +311,18 @@ describe('Performance card — rendering', () => {
     expect(await screen.findByText('Performance')).toBeInTheDocument();
     expect(await screen.findByText('No target')).toBeInTheDocument();       // this-month sub-line
     expect(await screen.findByText('No target set')).toBeInTheDocument();   // last-month verdict
+  });
+
+  it('staging A2: no target AND no data → "—" (never "No sales yet" beside "No target set")', async () => {
+    identityRef.current = identity({ points: true, payout: false });
+    const empty: TrendRow[] = [
+      { month: PREV, target: null, achieved: null },
+      { month: CUR,  target: null, achieved: null },
+    ];
+    vi.stubGlobal('fetch', stubFetch({ trend: empty, noPrimary: true, pointsCredited: 0, walletPts: 1200 }));
+    render(<PartnerDashboardPage />);
+    expect(await screen.findByText('No target set')).toBeInTheDocument();
+    expect(screen.queryByText('No sales yet')).not.toBeInTheDocument();
   });
 
   it('zero points last month → honest "0 pts credited"', async () => {
@@ -322,5 +348,14 @@ describe('Performance card — rendering', () => {
 
     expect(await screen.findByTestId('achievement-chart')).toBeInTheDocument();
     expect(screen.queryByText('Performance')).not.toBeInTheDocument();
+  });
+});
+
+describe('round-5 #5 — computeMonthComparison keeps a no-data month null', () => {
+  it('null achieved → current null (shown "No sales yet"), never ₹0', () => {
+    const r = computeMonthComparison([{ month: '2026-10', target: 100, achieved: 80 }, { month: '2026-11', target: 100, achieved: null }] as never);
+    expect(r.current).toBeNull();
+    expect(r.previous).toBe(80);
+    expect(r.delta).toBeNull();
   });
 });

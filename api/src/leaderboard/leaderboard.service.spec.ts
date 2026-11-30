@@ -5,7 +5,7 @@
 
 import { Test, TestingModule } from '@nestjs/testing';
 import { ForbiddenException } from '@nestjs/common';
-import { LeaderboardService } from './leaderboard.service';
+import { LeaderboardService, leaderboardScoreUnit } from './leaderboard.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 
@@ -38,6 +38,7 @@ describe('LeaderboardService', () => {
       expect(mockPrisma.leaderboardSnapshot.findFirst).toHaveBeenCalledWith({
         where: { isPublished: true, config: { clientId: 'deoleo' } },
         orderBy: { snapshotDate: 'desc' },
+        include: { config: { select: { leaderboardType: true } } },
       });
     });
 
@@ -47,6 +48,7 @@ describe('LeaderboardService', () => {
       expect(res).toEqual({
         leaderboard: [],
         currentPartnerId: null,
+        unit: null,
         snapshotDate: null,
         pagination: { page: 1, limit: 50, total: 0, pages: 0 },
       });
@@ -79,9 +81,30 @@ describe('LeaderboardService', () => {
       expect(res).toEqual({
         leaderboard: [{ rank: 1, partnerId: 'cp1', partnerName: 'Acme', score: 100, rankChange: 2 }],
         currentPartnerId: 'cp1',
+        unit: null,
         snapshotDate,
         pagination: { page: 1, limit: 50, total: 1, pages: 1 },
       });
+    });
+
+    it('round-9 #8: sends the score unit from the board type (₹ / % / count)', async () => {
+      mockPrisma.leaderboardSnapshot.findFirst.mockResolvedValue({ id: 's1', snapshotDate: new Date('2026-01-01'), config: { leaderboardType: 'SALES_VALUE' } });
+      mockPrisma.leaderboardEntry.findMany.mockResolvedValue([]);
+      mockPrisma.leaderboardEntry.count.mockResolvedValue(0);
+      mockPrisma.channelPartner.findFirst.mockResolvedValue(null);
+      const res = await service.list(partner, {});
+      expect(res.unit).toBe('INR');
+      // a Decimal score is handed back as a NUMBER (its JSON would otherwise be a string → "—" in the app)
+      mockPrisma.leaderboardEntry.findMany.mockResolvedValueOnce([
+        { rank: 1, partnerId: 'cp1', score: { toString: () => '123.45', valueOf: () => 123.45 }, rankChange: 0, partner: null },
+      ]);
+      mockPrisma.leaderboardEntry.count.mockResolvedValueOnce(1);
+      const res2 = await service.list(partner, {});
+      expect(res2.leaderboard[0].score).toBe(123.45);
+      expect(leaderboardScoreUnit('GROWTH_PERCENTAGE')).toBe('%');
+      expect(leaderboardScoreUnit('POINTS_EARNED')).toBeNull();
+      expect(leaderboardScoreUnit('REDEMPTION_COUNT')).toBeNull();
+      expect(leaderboardScoreUnit(undefined)).toBeNull();
     });
 
     it('falls back to "Unknown" when the entry has no partner and null currentPartnerId', async () => {

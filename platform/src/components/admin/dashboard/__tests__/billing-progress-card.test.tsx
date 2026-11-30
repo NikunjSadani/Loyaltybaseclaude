@@ -172,7 +172,7 @@ describe('BillingProgressCard', () => {
       "Against each outlet's Sales target · Data as of 16 Nov 2026",
     );
     expect(await screen.findByTestId('billing-outlets-in-scope')).toHaveTextContent('300');
-    expect(await screen.findByTestId('billing-totals')).toHaveTextContent('₹54.3L of ₹1.23Cr (44.0%)');
+    expect(await screen.findByTestId('billing-totals')).toHaveTextContent('₹54,32,100 of ₹1,23,45,678 (44%)');
     expect(await screen.findByTestId('billing-pace')).toHaveTextContent(
       'Day 16 of 30 (53% of month) · 180 outlets behind pace',
     );
@@ -183,7 +183,9 @@ describe('BillingProgressCard', () => {
     expect(ns).toHaveTextContent('Not started');
     expect(ns).toHaveTextContent('120 outlets');
     expect(ns).toHaveTextContent('40% of outlets');
-    expect(ns).toHaveTextContent('Target ₹12.3L · Billed ₹0');
+    expect(ns).toHaveTextContent('Target ₹12,34,567 · Billed ₹0');
+    // round-7 #1: a met bucket shows the exact pair (ACHIEVED: ₹9,50,000 billed vs ₹9,00,000 target → exact).
+    expect(await screen.findByTestId('billing-bucket-ACHIEVED')).toHaveTextContent('Target ₹9,00,000 · Billed ₹9,50,000');
     expect(ns).toHaveAttribute('aria-label', expect.stringContaining('Not started: 120 outlets'));
     expect(await screen.findByTestId('billing-kyc-note')).toHaveTextContent('Includes outlets whose KYC is still pending.');
     expect(await screen.findByTestId('billing-totals-label')).toHaveTextContent('Billed vs target (outlets with a target)');
@@ -213,7 +215,7 @@ describe('BillingProgressCard', () => {
     }));
     render(<Harness />);
     expect(await screen.findByTestId('billing-no-sales')).toHaveTextContent(`No sales uploaded for ${monthWords(CUR_MONTH)} yet`);
-    expect(await screen.findByTestId('billing-target-total')).toHaveTextContent('₹1.23Cr');
+    expect(await screen.findByTestId('billing-target-total')).toHaveTextContent('₹1,23,45,678');
     expect(screen.queryByTestId('billing-bucket-NOT_STARTED')).not.toBeInTheDocument();
     expect(screen.queryByTestId('billing-pace')).not.toBeInTheDocument();
     expect(screen.queryByTestId('billing-behind-pace')).not.toBeInTheDocument();
@@ -570,9 +572,11 @@ describe('BillingProgressCard', () => {
   });
 
   it('BP20 (N3): totals % floors below 100 — never shows 100.0% for an unmet total', () => {
-    expect(pctOf(99_960, 100_000)).toBe('99.9%');
-    expect(pctOf(100_000, 100_000)).toBe('100.0%');
-    expect(pctOf(250, 100)).toBe('250.0%');
+    // Round-5 sweep: the shared floored, snapped WHOLE % (same as every sales / partner screen).
+    expect(pctOf(99_960, 100_000)).toBe('99%');
+    expect(pctOf(100_000, 100_000)).toBe('100%');
+    expect(pctOf(250, 100)).toBe('250%');
+    expect(pctOf(2.07 + 3.12, 5.19)).toBe('100%');
     expect(pctOf(5, 0)).toBe('—');
   });
 
@@ -622,10 +626,16 @@ describe('BillingProgressCard', () => {
 
   it('BP9: formatting helpers (Indian grouping, compact L/Cr, non-INR ≤ 2 dp)', () => {
     expect(fmtBillingExact(1_234_567.4, 'INR')).toBe('₹12,34,567');
-    expect(fmtBillingAmount(12_345_678, 'INR')).toBe('₹1.23Cr');
-    expect(fmtBillingAmount(580_000, 'INR')).toBe('₹5.8L');
-    expect(fmtBillingAmount(1234.567, 'cases')).toBe('1,234.57 cases');
-    expect(fmtBillingExact(1234.567, 'cases')).toBe('1,234.57');
+    // Round-5 sweep: full figures on this card; achievements ↓ / targets ↑ at the unit's precision (volume 1 dp).
+    expect(fmtBillingAmount(12_345_678, 'INR')).toBe('₹1,23,45,678');
+    expect(fmtBillingAmount(580_000, 'INR')).toBe('₹5,80,000');
+    expect(fmtBillingAmount(1234.567, 'cases')).toBe('1,234.5 cases');
+    expect(fmtBillingAmount(1234.51, 'cases', 'target')).toBe('1,234.6 cases');
+    expect(fmtBillingExact(1234.567, 'cases')).toBe('1,234.5');
+    // round-6 #7: the headline totals are a met-PAIR — an exactly-met total shows equal exact figures.
+    expect(fmtBillingAmount(66782.04, 'INR', 'achieved', 66782.04)).toBe('₹66,782.04');
+    expect(fmtBillingAmount(66782.04, 'INR', 'target', 66782.04)).toBe('₹66,782.04');
+    expect(fmtBillingAmount(66782.04, 'INR', 'target', 65999.1)).toBe('₹66,783');
     expect(monthWords('2026-01')).toBe('January 2026');
     expect(shiftMonth('2026-01', -1)).toBe('2025-12');
     const opts = monthOptions(new Date());

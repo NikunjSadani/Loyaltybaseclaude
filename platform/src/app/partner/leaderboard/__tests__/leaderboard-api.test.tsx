@@ -76,6 +76,38 @@ describe('LB — Leaderboard API wiring', () => {
     expect(matches.length).toBeGreaterThan(0);
   });
 
+  it('round-9 #8: the score is formatted by the API unit — ₹ whole for SALES_VALUE, 1 decimal for growth %', async () => {
+    const payload = (unit: string | null, score: number) => ({ ok: true, json: () => Promise.resolve({ success: true, data: {
+      leaderboard: [{ rank: 1, partnerId: 'p1', partnerName: 'Solo Partner', score, rankChange: 0 }], unit,
+      pagination: { page: 1, limit: 50, total: 1, pages: 1 } } }) });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(payload('INR', 123456.78)));
+    const { unmount } = render(<LeaderboardPage />);
+    await screen.findAllByText('Solo Partner');
+    expect(screen.getAllByText('₹1,23,456').length).toBeGreaterThan(0);
+    unmount();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(payload('%', 12.37)));
+    const r2 = render(<LeaderboardPage />);
+    await screen.findAllByText('Solo Partner');
+    expect(screen.getAllByText('12.3%').length).toBeGreaterThan(0);
+    r2.unmount();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(payload(null, 99.9)));
+    render(<LeaderboardPage />);
+    await screen.findAllByText('Solo Partner');
+    expect(screen.getAllByText('99').length).toBeGreaterThan(0); // bare count → whole, rounded down
+  });
+
+  it('round-11 F-D: a null score stays null — shown "—" and ranked LAST, never Number(null) = 0', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ success: true, data: {
+      leaderboard: [
+        { rank: 1, partnerId: 'p1', partnerName: 'No Score Shop', score: null, rankChange: 0 },
+        { rank: 2, partnerId: 'p2', partnerName: 'Negative Shop', score: -5, rankChange: 0 },
+      ], unit: null, pagination: { page: 1, limit: 50, total: 2, pages: 1 } } }) }));
+    render(<LeaderboardPage />);
+    await screen.findAllByText('No Score Shop');
+    const values = screen.getAllByTestId('lb-kpi-value').map((e) => e.textContent);
+    expect(values).toEqual(['-5', '—']); // -5 ranks above the null score; the null reads "—", not "0"
+  });
+
   // QUARANTINE (launch CD gate / A-1): pre-existing TDD-red spec for an unbuilt/changed feature. Un-skip when that feature ships. See docs/plans/reconcile/baseline-red-snapshot.txt
   it.skip('LB3: keeps showing data when fetch fails (graceful fallback)', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Network error')));

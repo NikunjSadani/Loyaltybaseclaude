@@ -16,9 +16,6 @@ vi.mock('next/link', () => ({
   default: ({ href, children, ...props }: React.AnchorHTMLAttributes<HTMLAnchorElement> & { href: string }) =>
     <a href={href} {...props}>{children}</a>,
 }));
-vi.mock('@/components/charts/sales-achievement-chart', () => ({
-  SalesAchievementChart: () => <div data-testid="sales-achievement-chart" />,
-}));
 vi.mock('@/lib/task-config', () => ({
   fetchTaskConfig: () => Promise.resolve(null),
   fetchTaskConfigResult: () => Promise.resolve({ config: null, ok: true }),

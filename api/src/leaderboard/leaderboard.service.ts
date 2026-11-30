@@ -10,6 +10,14 @@ import { resolveActivePartnerId } from '../common/partner-group.helper';
  * published snapshot for a config owned by the caller's tenant is returned.
  * Business logic lives here; the controller is a thin HTTP adapter.
  */
+/** Display unit for a board's score: SALES_VALUE → 'INR' (₹, whole); GROWTH_PERCENTAGE → '%' (1 decimal);
+ *  POINTS_EARNED / REDEMPTION_COUNT → null (a bare count, whole). Exported for tests. */
+export function leaderboardScoreUnit(type?: string | null): 'INR' | '%' | null {
+  if (type === 'SALES_VALUE') return 'INR';
+  if (type === 'GROWTH_PERCENTAGE') return '%';
+  return null;
+}
+
 @Injectable()
 export class LeaderboardService {
   constructor(private readonly prisma: PrismaService) {}
@@ -35,12 +43,14 @@ export class LeaderboardService {
     const snapshot = await this.prisma.leaderboardSnapshot.findFirst({
       where: { isPublished: true, config: { clientId: user.clientId } },
       orderBy: { snapshotDate: 'desc' },
+      include: { config: { select: { leaderboardType: true } } },
     });
 
     if (!snapshot) {
       return {
         leaderboard: [],
         currentPartnerId: null,
+        unit: null,
         snapshotDate: null,
         pagination: { page, limit, total: 0, pages: 0 },
       };
@@ -65,13 +75,17 @@ export class LeaderboardService {
       rank: e.rank,
       partnerId: e.partnerId,
       partnerName: e.partner?.businessName ?? 'Unknown',
-      score: e.score,
+      // Decimal → number (a Prisma Decimal serialises as a STRING, which the app's number formatter shows as "—").
+      score: e.score === null || e.score === undefined ? null : Number(e.score),
       rankChange: e.rankChange,
     }));
 
     return {
       leaderboard: ranked,
       currentPartnerId,
+      // round-9 #8: the score's display unit, from the board type, so the app formats it by the shared rules
+      // (₹ whole, counts whole, growth % to 1 decimal) instead of always as a bare count.
+      unit: leaderboardScoreUnit(snapshot.config?.leaderboardType),
       snapshotDate: snapshot.snapshotDate,
       pagination: { page, limit, total, pages: Math.ceil(total / limit) },
     };

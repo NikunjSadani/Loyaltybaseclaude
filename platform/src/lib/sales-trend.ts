@@ -7,7 +7,8 @@
 export interface TargetTrendPoint {
   month: string;
   target: number;
-  achieved: number;
+  /** null = no sales data that month ("No sales yet" — never a stated 0). */
+  achieved: number | null;
 }
 
 export interface TargetTrendResult {

@@ -61,6 +61,31 @@ export function kpiCodeKeys(targetValues: Record<string, unknown> | null | undef
   return Object.keys(targetValues).filter((k) => k !== NAMES_KEY);
 }
 
+/**
+ * SALES / PARTNER visibility rule (owner, platform-wide, 2026-11-27): an ACHIEVEMENT-ONLY KPI
+ * (KpiDef.achievementOnly — e.g. Bajaj 'BSC CASES' / 'FB1 CASES' / 'FB2 CASES', filled by Sales Import,
+ * never targeted) is NEVER shown on a sales-team or partner surface — no tile, column, dropdown entry,
+ * score, trend or primary fallback. Admin surfaces, uploads, sales import, the points engine, payout
+ * tracker and exports keep reading it. Nothing else changes: enabled / scope / unknown-code handling stays
+ * as each caller had it. A tenant with no achievement-only KPI (Deoleo) → the input, unchanged.
+ */
+export function isSalesVisibleKpi(def: { achievementOnly?: boolean | null } | null | undefined): boolean {
+  return def?.achievementOnly !== true;
+}
+
+/** `defs` without its achievement-only KPIs (order preserved; same array contents when there are none). */
+export function salesVisibleKpis<T extends { achievementOnly?: boolean | null }>(defs: readonly T[]): T[] {
+  return defs.filter(isSalesVisibleKpi);
+}
+
+/**
+ * The codes of a tenant's achievement-only KPIs — for surfaces that enumerate KPI codes from stored
+ * target / achievement JSON keys (a code with NO KpiDef keeps surfacing exactly as before).
+ */
+export function achievementOnlyCodes(defs: ReadonlyArray<{ code: string; achievementOnly?: boolean | null }>): Set<string> {
+  return new Set(defs.filter((k) => !isSalesVisibleKpi(k)).map((k) => k.code));
+}
+
 /** Minimal outlet shape used for template generation and upload validation. */
 export interface OutletLike {
   outletCode: string;

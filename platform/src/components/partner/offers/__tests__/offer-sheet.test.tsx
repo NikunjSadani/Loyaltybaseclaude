@@ -56,6 +56,30 @@ describe('OfferSheet', () => {
     expect(screen.getByTestId('offer-sheet-unlocked')).toHaveTextContent('Unlocked');
   });
 
+  it('progress uses the shared target rules: ₹ whole (ach ↓ / target ↑), "to go", untargeted apart (audit #4)', () => {
+    render(<OfferSheet tile={{ ...T, progress: {
+      kpiCode: 'K', kpiName: 'Sales', unit: 'INR', target: 66782.04, achieved: 65999.1, pct: 98, unlocked: false,
+      untargetedAchieved: 2300.7,
+    } }} onClose={() => {}} />);
+    expect(screen.getByTestId('offer-sheet-figures').textContent).toBe('₹65,999 / ₹66,783 · 98%');
+    expect(screen.getByTestId('offer-sheet-status').textContent).toBe('₹783 to go');
+    expect(screen.getByTestId('offer-sheet-untargeted').textContent).toBe('+₹2,300 from outlets without a target');
+  });
+
+  it('a sub-display untargeted amount (₹0.4) is hidden, never "+₹0"', () => {
+    render(<OfferSheet tile={{ ...T, progress: { ...T.progress!, unit: 'INR', untargetedAchieved: 0.4 } }} onClose={() => {}} />);
+    expect(screen.queryByTestId('offer-sheet-untargeted')).not.toBeInTheDocument();
+  });
+
+  it('re-audit #5: no sales data (achieved null) → "No sales yet", never a full-target "to go"', () => {
+    render(<OfferSheet tile={{ ...T, progress: { kpiCode: 'K', kpiName: 'Sales', unit: 'INR', target: 1000, achieved: null, pct: null, unlocked: false } }} onClose={() => {}} />);
+    // round-9 #3/#7: the shared pair line states it ONCE — no "— / ₹1,000", no repeated status line.
+    expect(screen.getByTestId('offer-sheet-figures').textContent).toBe('No sales yet · target ₹1,000');
+    expect(screen.queryByTestId('offer-sheet-status')).not.toBeInTheDocument();
+    expect(screen.getAllByText(/No sales yet/)).toHaveLength(1);
+    expect(screen.queryByText(/to go/)).not.toBeInTheDocument();
+  });
+
   it('bottom padding includes the iOS safe-area inset', () => {
     expect(SHEET_CLASS).toContain('env(safe-area-inset-bottom)');
     render(<OfferSheet tile={T} onClose={() => {}} />);

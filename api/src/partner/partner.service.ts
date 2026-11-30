@@ -12,7 +12,7 @@ import {
   ListPartnerTargetsQueryDto,
   UploadPartnerDocumentDto,
 } from './dto/partner.dto';
-import { kpiCodeKeys, NAMES_KEY, lastNMonths } from '../targets/targets.helpers';
+import { kpiCodeKeys, NAMES_KEY, lastNMonths, salesVisibleKpis, achievementOnlyCodes } from '../targets/targets.helpers';
 import { buildPayoutStatement } from '../common/payout-statement.helper';
 import { TenantService } from '../tenant/tenant.service';
 import { TenantSettingsService } from '../tenant/tenant-settings.service';
@@ -357,7 +357,7 @@ export class PartnerService {
     };
 
     // ── Fetch both sides in parallel (+ KPI labels for the name fallback) ──────
-    const [targetRows, achievementRows, kpiRows] = await Promise.all([
+    const [targetRows, achievementRows, allKpiRows] = await Promise.all([
       this.prisma.outletTarget.findMany({
         where: whereBase,
         select: { outletCode: true, outletName: true, targetValues: true },
@@ -369,11 +369,15 @@ export class PartnerService {
       this.prisma.kpiDef.findMany({
         where: { clientId: user.clientId },
         select: {
-          code: true, label: true, unit: true, isPrimary: true, order: true, enabled: true,
+          code: true, label: true, unit: true, isPrimary: true, order: true, enabled: true, achievementOnly: true,
           outletType: true, outletTypes: true, programs: true, subPrograms: true,
         },
       }),
     ]);
+    // Achievement-only KPIs (KpiDef.achievementOnly) are never shown to a partner — not as a row, not as
+    // the primary fallback (owner 2026-11-27). A stored code with NO KpiDef still surfaces as before.
+    const hiddenCodes = achievementOnlyCodes(allKpiRows);
+    const kpiRows = salesVisibleKpis(allKpiRows);
     // D6 primary fallback considers ENABLED KPIs only (a disabled KPI must never become an outlet's
     // primary). Labels / units / flags still resolve over every KpiDef, exactly as before.
     const enabledKpiRows = kpiRows.filter((k) => k.enabled !== false);
@@ -415,6 +419,7 @@ export class PartnerService {
         const facets = facetsByCode.get(outletCode) ?? {};
         const allKpiCodes = new Set(
           [...kpiCodeKeys(targetValues), ...kpiCodeKeys(kpiValues)].filter((code) => {
+            if (hiddenCodes.has(code)) return false;
             const def = kpiDefByCode.get(code);
             return !def || kpiAppliesToOutlet(def, facets); // D6: hide an out-of-scope KPI
           }),
@@ -496,14 +501,15 @@ export class PartnerService {
     // Pick the KPI to trend. The caller (dashboard) passes the SAME primary KPI
     // its hero headline resolved, so the chart and the hero never disagree; when
     // it's absent/unknown, fall back to the flagged primary, then the first KPI.
-    const allKpiDefs = await this.prisma.kpiDef.findMany({
+    // Achievement-only KPIs are never trended for a partner (a request for one → the default KPI).
+    const allKpiDefs = salesVisibleKpis(await this.prisma.kpiDef.findMany({
       where: { clientId: user.clientId },
       select: {
-        code: true, label: true, unit: true, isPrimary: true,
+        code: true, label: true, unit: true, isPrimary: true, achievementOnly: true,
         outletType: true, outletTypes: true, programs: true, subPrograms: true,
       },
       orderBy: { code: 'asc' },
-    });
+    }));
     // APPLIES-TO (D6): only KPIs that apply to at least ONE of the partner's outlets are candidates
     // (so the primary falls back to an in-scope KPI). Unscoped KPIs always qualify → for an unscoped
     // tenant this is the full list in the same order (byte-identical).
@@ -533,38 +539,34 @@ export class PartnerService {
       month: { in: monthKeys },
     };
 
-    // partnerDashboardV2 (Bajaj, tenant-scoped): a month's ACHIEVED counts only the outlets whose
-    // target for that month is > 0, so sales at a partner's outlet WITHOUT this target never fill
-    // another outlet's target — the same rule the v2 dashboard hero + Target Achievement card apply
-    // (owner 2026-11-15). A month where NO outlet has a target keeps the plain sum (a "so far" figure).
-    // Flag OFF (Deoleo) → the plain per-month sums below, byte-identical to before.
+    // EVERY tenant (owner 2026-11-28): a month's ACHIEVED counts only the outlets whose target for that
+    // month is > 0, so sales at a partner's outlet WITHOUT this target never fill another outlet's target —
+    // the same rule the dashboard hero applies, so the chart always agrees with it. A month where NO outlet
+    // has a target keeps the plain sum (a "so far" figure). Only the `achievedAll` field (the Bajaj v2
+    // Performance card's total-sales comparison) stays behind partnerDashboardV2.
     const features = await resolveTenantFeatures(this.tenant, user.clientId);
-    const targetedOnly = features.partnerDashboardV2 === true;
+    const withAchievedAll = features.partnerDashboardV2 === true;
 
     const [targetRows, achievementRows] = await Promise.all([
       this.prisma.outletTarget.findMany({
         where: whereBase,
-        select: targetedOnly
-          ? { month: true, outletCode: true, targetValues: true }
-          : { month: true, targetValues: true },
+        select: { month: true, outletCode: true, targetValues: true },
       }),
       this.prisma.outletSalesRecord.findMany({
         where: whereBase,
-        select: targetedOnly
-          ? { month: true, outletCode: true, kpiValues: true }
-          : { month: true, kpiValues: true },
+        select: { month: true, outletCode: true, kpiValues: true },
       }),
     ]);
 
     const code = primary.code;
     const targetByMonth = new Map<string, number>();
     const achievedByMonth = new Map<string, number>();
-    // v2 only: outlets with a target > 0 for the trended KPI, per month ("YYYY-MM" → outletCodes).
+    // Outlets with a target > 0 for the trended KPI, per month ("YYYY-MM" → outletCodes).
     const targetedOutletsByMonth = new Map<string, Set<string>>();
     for (const r of targetRows) {
       const v = (r.targetValues as Record<string, unknown>)?.[code];
       if (typeof v === 'number') targetByMonth.set(r.month, (targetByMonth.get(r.month) ?? 0) + v);
-      if (targetedOnly && typeof v === 'number' && v > 0) {
+      if (typeof v === 'number' && v > 0) {
         const oc = (r as { outletCode?: string }).outletCode;
         if (oc) {
           const set = targetedOutletsByMonth.get(r.month) ?? new Set<string>();
@@ -580,12 +582,10 @@ export class PartnerService {
     for (const r of achievementRows) {
       const v = (r.kpiValues as Record<string, unknown>)?.[code];
       if (typeof v !== 'number') continue;
-      if (targetedOnly) {
-        achievedAllByMonth.set(r.month, (achievedAllByMonth.get(r.month) ?? 0) + v);
-        const targeted = targetedOutletsByMonth.get(r.month);
-        const oc = (r as { outletCode?: string }).outletCode;
-        if (targeted && targeted.size > 0 && (!oc || !targeted.has(oc))) continue; // untargeted outlet's sales
-      }
+      if (withAchievedAll) achievedAllByMonth.set(r.month, (achievedAllByMonth.get(r.month) ?? 0) + v);
+      const targeted = targetedOutletsByMonth.get(r.month);
+      const oc = (r as { outletCode?: string }).outletCode;
+      if (targeted && targeted.size > 0 && (!oc || !targeted.has(oc))) continue; // untargeted outlet's sales
       achievedByMonth.set(r.month, (achievedByMonth.get(r.month) ?? 0) + v);
     }
 
@@ -595,8 +595,8 @@ export class PartnerService {
         target: targetByMonth.has(m) ? targetByMonth.get(m)! : null,
         achieved: achievedByMonth.has(m) ? achievedByMonth.get(m)! : null,
       };
-      // Flag OFF → no achievedAll key at all (response shape byte-identical for Deoleo).
-      if (targetedOnly) row.achievedAll = achievedAllByMonth.has(m) ? achievedAllByMonth.get(m)! : null;
+      // Flag OFF → no achievedAll key (the field only feeds the v2 Performance card).
+      if (withAchievedAll) row.achievedAll = achievedAllByMonth.has(m) ? achievedAllByMonth.get(m)! : null;
       return row;
     });
 
