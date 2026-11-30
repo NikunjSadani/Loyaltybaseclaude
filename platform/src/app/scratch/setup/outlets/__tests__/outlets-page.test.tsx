@@ -32,12 +32,17 @@ const PREVIEW = {
   fileSha256: 'a'.repeat(64),
   campaign: { id: 'c1', code: 'DIW', name: 'Diwali' },
   formatHint: 'matching \\d{5,10}',
-  rowsInFile: 4,
+  rowsInFile: 6,
   blankRows: 0,
-  counts: { new: 1, update: 1, unchanged: 0, rejected: 1, conflict: 1, warnings: 1, kept: 0, kycLinked: 1 },
-  rejected: [{ rowNumber: 4, outletCode: 'AB1', reasons: ['Outlet ID "AB1" does not match the campaign\'s outlet-ID format'] }],
+  counts: { new: 1, update: 1, unchanged: 0, rejected: 3, conflict: 1, warnings: 1, kept: 0, kycLinked: 1 },
+  rejected: [
+    { rowNumber: 4, outletCode: 'AB1', reasons: ['Outlet ID "AB1" does not match the campaign\'s outlet-ID format'] },
+    // shared list mobile (owner 2026-11-30): EVERY row of that mobile is rejected, naming the other rows
+    { rowNumber: 6, outletCode: '66666', name: 'P', reasons: ['Mobile ••••7777 is used on row 7 (outlet 77777) of this file — a list mobile can belong to only one outlet.'] },
+    { rowNumber: 7, outletCode: '77777', name: 'Q', reasons: ['Mobile ••••7777 is used on row 6 (outlet 66666) of this file — a list mobile can belong to only one outlet.'] },
+  ],
   conflicts: [{ rowNumber: 5, outletCode: '33333', kind: 'CONFLICT', name: null, mobileMasked: '••••0000', zone: null, changes: [], kept: [], warnings: [], reasons: ['Mobile ••••0000 is already bound to outlet 99999'], kycLinkedTo: null }],
-  warnings: [{ rowNumber: 2, outletCode: '12345', kind: 'NEW', name: 'Sharma', mobileMasked: '••••3210', zone: null, changes: [], kept: [], warnings: ['Mobile ••••3210 is also the list mobile of outlet 22222'], reasons: [], kycLinkedTo: '12345' }],
+  warnings: [{ rowNumber: 2, outletCode: '12345', kind: 'NEW', name: 'Sharma', mobileMasked: '••••3210', zone: null, changes: [], kept: [], warnings: ['Matches 2 portal outlets that differ only in upper / lower case (12345, 12345a)'], reasons: [], kycLinkedTo: '12345' }],
   newRows: { rows: [{ rowNumber: 2, outletCode: '12345', kind: 'NEW', name: 'Sharma', mobileMasked: '••••3210', zone: null, changes: [], kept: [], warnings: [], reasons: [], kycLinkedTo: '12345' }], total: 1, truncated: false },
   updateRows: { rows: [{ rowNumber: 3, outletCode: '22222', kind: 'UPDATE', name: 'X', mobileMasked: null, zone: null, changes: ['Name set to "X" (locked for reps)'], kept: [], warnings: [], reasons: [], kycLinkedTo: null }], total: 1, truncated: false },
   unchangedRows: { rows: [], total: 0, truncated: false },
@@ -79,8 +84,14 @@ describe('Scratch outlet list page', () => {
     await screen.findByText(/does not match the campaign's outlet-ID format/);
     expect(api.preview).toHaveBeenCalledWith('c1', file);
     expect(screen.getByText(/already bound to outlet 99999/)).toBeInTheDocument();
-    expect(screen.getByText(/also the list mobile of outlet 22222/)).toBeInTheDocument();
-    expect(screen.getByTestId('count-rejected')).toHaveTextContent('1');
+    expect(screen.getByText(/Matches 2 portal outlets/)).toBeInTheDocument();
+    // shared-mobile rows are listed as not applied (Rejected), each naming the other row
+    expect(screen.getByText(/used on row 7 \(outlet 77777\)/)).toBeInTheDocument();
+    expect(screen.getByText(/used on row 6 \(outlet 66666\)/)).toBeInTheDocument();
+    expect(screen.getByText('4 rows will NOT be applied')).toBeInTheDocument();
+    expect(screen.getByTestId('count-rejected')).toHaveTextContent('3');
+    // the page says up front that a shared mobile is rejected
+    expect(screen.getByText(/rows that share a mobile/)).toBeInTheDocument();
     expect(screen.getByTestId('count-conflict')).toHaveTextContent('1');
     expect(screen.getByRole('button', { name: /confirm 2 outlets/i })).toBeInTheDocument();
   });
@@ -89,14 +100,16 @@ describe('Scratch outlet list page', () => {
     api.preview.mockResolvedValue({ ok: true, data: PREVIEW });
     api.confirm.mockResolvedValue({
       ok: true,
-      data: { repeat: false, uploadId: 'up1', created: 1, updated: 1, unchanged: 0, notApplied: 2, rejected: PREVIEW.rejected, conflicts: PREVIEW.conflicts, warnings: [] },
+      data: { repeat: false, uploadId: 'up1', created: 1, updated: 1, unchanged: 0, notApplied: 4, rejected: PREVIEW.rejected, conflicts: PREVIEW.conflicts, warnings: [] },
     });
     await choose();
     fireEvent.click(screen.getByRole('button', { name: /preview/i }));
     fireEvent.click(await screen.findByRole('button', { name: /confirm 2 outlets/i }));
     await screen.findByText(/1 added, 1 updated/);
     expect(api.confirm).toHaveBeenCalledWith('c1', 'pv1', file);
-    expect(screen.getByText(/2 rows were not applied/)).toBeInTheDocument();
+    // 1 bad ID + 2 shared-mobile rows + 1 conflict
+    expect(screen.getByText(/4 rows were not applied/)).toBeInTheDocument();
+    expect(screen.getByText(/used on row 7 \(outlet 77777\)/)).toBeInTheDocument();
   });
 
   it('a stale preview (409) tells the admin to preview again and drops the old preview', async () => {

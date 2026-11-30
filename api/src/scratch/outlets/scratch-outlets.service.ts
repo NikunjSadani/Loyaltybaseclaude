@@ -1,7 +1,8 @@
 /**
  * Scratch cards — outlet list (WP-W2; SCRATCH-CARD-MODULE-DESIGN.md §2.3 ScratchOutlet/ScratchOutletUpload, §4.1, §5.1).
  * TENANT-SCOPED: every query filters by the caller's clientId (the JWT tenant — an assumed Gifsy admin is pinned to the
- * assumed tenant); the module answers 404 unless the tenant's `features.scratchCards` flag is on.
+ * assumed tenant); the module answers 404 unless the tenant's `features.scratchCards` flag is on (ScratchFeatureGuard on
+ * the controllers).
  *
  * Setup (GIFSY_ADMIN assumed into the client — D8/OQ-4): template → upload PREVIEW (every row classified: new / update /
  * unchanged / conflict / rejected-with-reason; KYC auto-link matches; warnings) → CONFIRM by previewId + the SAME file
@@ -19,9 +20,9 @@ import { randomBytes } from 'node:crypto';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
-import { TenantService } from '../../tenant/tenant.service';
 import type { JwtPayload } from '../../common/decorators/current-user.decorator';
 import { REPORTS_CLIENT_ID } from '../../common/report-recipients';
+import { SCRATCH_ASSUME_FIRST_MESSAGE } from '../scratch-feature.guard';
 import {
   buildScratchOutletTemplate,
   checkOutletIdFormat,
@@ -93,41 +94,28 @@ interface CampaignRow {
 
 @Injectable()
 export class ScratchOutletsService {
-  constructor(
-    private readonly prisma: PrismaService,
-    private readonly tenant: TenantService,
-  ) {}
+  constructor(private readonly prisma: PrismaService) {}
 
   // ── Access ──────────────────────────────────────────────────────────────────────────────────
 
+  // The tenant flag (`features.scratchCards`, 404 + SCRATCH_MODULE_OFF_MESSAGE when off; un-assumed Gifsy ⇒ 400) is the
+  // shared ScratchFeatureGuard on both controllers — read uncached, so switching the module off is immediate. The
+  // checks below are the role / assumed-tenant defence in depth (the service is also callable from other modules).
+
   /** Setup: a GIFSY_ADMIN assumed into the client (D8, OQ-4). Returns that clientId. */
-  private async setupClient(user: JwtPayload): Promise<string> {
+  private setupClient(user: JwtPayload): string {
     if (user.role !== 'GIFSY_ADMIN') throw new ForbiddenException('Only a Gifsy admin can manage scratch-card outlet lists.');
     if (!user.assumed || !user.clientId || user.clientId === REPORTS_CLIENT_ID) {
-      throw new BadRequestException('Open the client first (switch into the client from the Gifsy console) to manage its outlet list.');
+      throw new BadRequestException(SCRATCH_ASSUME_FIRST_MESSAGE);
     }
-    await this.requireFlag(user.clientId);
     return user.clientId;
   }
 
   /** Redeem-form lookup: SALES roles of the tenant (§5.2). */
-  private async salesClient(user: JwtPayload): Promise<string> {
+  private salesClient(user: JwtPayload): string {
     if (!(SCRATCH_SALES_ROLES as readonly string[]).includes(user.role)) throw new ForbiddenException('Forbidden');
     if (!user.clientId) throw new ForbiddenException('Forbidden');
-    await this.requireFlag(user.clientId);
     return user.clientId;
-  }
-
-  /** Module inert unless `features.scratchCards === true` (design §5: staff routes 404). */
-  private async requireFlag(clientId: string): Promise<void> {
-    let on = false;
-    try {
-      const cfg = await this.tenant.resolveClient(clientId);
-      on = (cfg.features as unknown as Record<string, unknown> | undefined)?.scratchCards === true;
-    } catch {
-      on = false;
-    }
-    if (!on) throw new NotFoundException('Not found');
   }
 
   private async campaign(db: Db, clientId: string, campaignId: string): Promise<CampaignRow> {
@@ -198,6 +186,16 @@ export class ScratchOutletsService {
     return parsed;
   }
 
+  /** A classifier-REJECTED row (shared list mobile) in the same shape as a parse reject. */
+  private static asRejected(r: ClassifiedScratchOutletRow): RejectedScratchOutletRow {
+    return { rowNumber: r.rowNumber, outletCode: r.outletCode, name: r.name ?? '', reasons: r.reasons };
+  }
+
+  /** Parse rejects + classifier rejects (shared list mobile), in row order. */
+  private static allRejected(parsed: RejectedScratchOutletRow[], cls: ClassifiedScratchOutletRow[]): RejectedScratchOutletRow[] {
+    return [...parsed, ...cls.map(ScratchOutletsService.asRejected)].sort((a, b) => a.rowNumber - b.rowNumber);
+  }
+
   private static stored(rejected: RejectedScratchOutletRow[], conflicts: ClassifiedScratchOutletRow[]): StoredRejectedRow[] {
     return [
       ...rejected.map((r) => ({ rowNumber: r.rowNumber, outletCode: r.outletCode, kind: 'REJECTED' as const, reasons: r.reasons })),
@@ -229,7 +227,9 @@ export class ScratchOutletsService {
     const fmt = this.format(c);
     const parsed = this.parse(file, fmt);
     const cls = await this.analyse(this.prisma, clientId, campaignId, parsed.rows);
-    const rejectedRows = ScratchOutletsService.stored(parsed.rejected, cls.conflictRows);
+    // Every row not applied: parse rejects + shared-list-mobile rejects (owner 2026-11-30) + conflicts.
+    const rejected = ScratchOutletsService.allRejected(parsed.rejected, cls.rejectedRows);
+    const rejectedRows = ScratchOutletsService.stored(rejected, cls.conflictRows);
 
     const previewId = `pv${randomBytes(12).toString('hex')}`;
     // Stale-tab guard: a newer preview replaces any open one of this campaign.
@@ -269,13 +269,13 @@ export class ScratchOutletsService {
         new: cls.newRows.length,
         update: cls.updateRows.length,
         unchanged: cls.unchangedRows.length,
-        rejected: parsed.rejected.length,
+        rejected: rejected.length,
         conflict: cls.conflictRows.length,
         warnings: all.filter((r) => r.warnings.length).length,
         kept: all.filter((r) => r.kept.length).length,
         kycLinked: [...cls.newRows, ...cls.updateRows].filter((r) => r.data.matchedOutletId).length,
       },
-      rejected: parsed.rejected,
+      rejected,
       conflicts: cls.conflictRows.map(ScratchOutletsService.view),
       warnings: all.filter((r) => r.warnings.length || r.kept.length).map(ScratchOutletsService.view),
       newRows: cap(cls.newRows),
@@ -320,6 +320,7 @@ export class ScratchOutletsService {
 
         const cls = await this.analyse(tx, clientId, campaignId, parsed.rows);
         const conflicts = [...cls.conflictRows];
+        const rejectedCls = [...cls.rejectedRows];
         const applied: ClassifiedScratchOutletRow[] = [];
         let created = 0;
         let updated = 0;
@@ -357,6 +358,7 @@ export class ScratchOutletsService {
           const raced = new Set(part.filter((r) => !mineKeys.has(r.outletCodeKey)).map((r) => r.outletCodeKey));
           const again = await this.analyse(tx, clientId, campaignId, parsed.rows.filter((r) => raced.has(r.outletCodeKey)));
           conflicts.push(...again.conflictRows);
+          rejectedCls.push(...again.rejectedRows);
           toUpdate = toUpdate.concat(again.updateRows);
           applied.push(...again.unchangedRows);
         }
@@ -373,7 +375,8 @@ export class ScratchOutletsService {
           const row = parsed.rows.find((p) => p.outletCodeKey === r.outletCodeKey)!;
           const again = await this.analyse(tx, clientId, campaignId, [row]);
           const fresh = again.updateRows[0];
-          if (again.conflictRows.length) conflicts.push(...again.conflictRows);
+          if (again.rejectedRows.length) rejectedCls.push(...again.rejectedRows);
+          else if (again.conflictRows.length) conflicts.push(...again.conflictRows);
           else if (fresh && (await this.applyUpdate(tx, clientId, campaignId, up.id, fresh))) {
             updated++;
             applied.push(fresh);
@@ -387,7 +390,8 @@ export class ScratchOutletsService {
           }
         }
 
-        const rejectedRows = ScratchOutletsService.stored(parsed.rejected, conflicts);
+        const rejected = ScratchOutletsService.allRejected(parsed.rejected, rejectedCls);
+        const rejectedRows = ScratchOutletsService.stored(rejected, conflicts);
         const claimed = await tx.scratchOutletUpload.updateMany({
           where: { id: up.id, clientId, status: 'PREVIEWED', previewId },
           data: { status: 'CONFIRMED' },
@@ -410,7 +414,7 @@ export class ScratchOutletsService {
             action: 'IMPORT',
             entityType: 'ScratchOutletUpload',
             entityId: up.id,
-            newValues: { campaignId, created, updated, unchanged, rejected: parsed.rejected.length, conflicts: conflicts.length, rowsInFile: parsed.rowsInFile },
+            newValues: { campaignId, created, updated, unchanged, rejected: rejected.length, conflicts: conflicts.length, rowsInFile: parsed.rowsInFile },
             metadata: { clientId, fileSha256: parsed.sha256 },
           },
         });

@@ -17,6 +17,7 @@ import { PORTAL_ROLES, getStoredUser } from '@/lib/auth-client';
 import {
   useScratchLanding,
   ScratchLandingFailed,
+  ScratchLandingPending,
   ScratchRedirecting,
   SCRATCH_PORTAL_HOME,
 } from '@/lib/scratch-landing';
@@ -84,9 +85,9 @@ export default function SalesLayout({ children }: { children: React.ReactNode })
   // NavBottom itself). Replaces <Link>'s per-navigation auto prefetch — see components/navigation/no-prefetch-link.tsx.
   usePrefetchOnce(SESSION_PREFETCH);
 
-  // Scratch-card landing (design §7.3 M1, owner D25-1 + OQ-16). A scratch-only tenant's sales staff go to /scratch and
-  // never see this nav or page. Fail closed: the nav stays hidden until the answer, and a failed check shows a Retry
-  // screen. Flag-less tenants answer false/false → the usual nav + page.
+  // Scratch-card landing (design §7.3 M1, owner D25-1 + OQ-16). A scratch-only tenant's sales staff go to
+  // /scratch/dashboard and never see this nav or page. Fail closed: the nav AND the page stay hidden until the answer
+  // (Lane B #3), and a failed check shows a Retry screen. Flag-less tenants answer false/false → the usual nav + page.
   const landing = useScratchLanding();
   useEffect(() => {
     if (landing.redirectToScratch) router.replace(SCRATCH_PORTAL_HOME);
@@ -145,6 +146,9 @@ export default function SalesLayout({ children }: { children: React.ReactNode })
         <RequireAuth allowedRoles={PORTAL_ROLES.sales}>
           {landing.status === 'failed' ? (
             <ScratchLandingFailed onRetry={landing.retry} detail={landing.error} />
+          ) : landing.status === 'pending' ? (
+            /* Lane B #3: no page until the landing check answers (no loyalty flash for a scratch-only user). */
+            <ScratchLandingPending />
           ) : landing.redirectToScratch ? (
             <ScratchRedirecting />
           ) : (

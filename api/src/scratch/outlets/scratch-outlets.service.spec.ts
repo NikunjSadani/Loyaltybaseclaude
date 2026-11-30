@@ -5,7 +5,11 @@
  */
 import * as XLSX from 'xlsx';
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import { GUARDS_METADATA } from '@nestjs/common/constants';
 import { ScratchOutletsService } from './scratch-outlets.service';
+import { ScratchOutletsLookupController, ScratchOutletsSetupController } from './scratch-outlets.controller';
+import { ScratchOutletsModule } from './scratch-outlets.module';
+import { ScratchFeatureGuard, SCRATCH_ASSUME_FIRST_MESSAGE, SCRATCH_MODULE_OFF_MESSAGE } from '../scratch-feature.guard';
 import type { JwtPayload } from '../../common/decorators/current-user.decorator';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -46,23 +50,37 @@ function makePrisma() {
   return p;
 }
 
-function makeService(features: Record<string, unknown> = { scratchCards: true }) {
+function makeService() {
   const prisma = makePrisma();
-  const tenant = { resolveClient: jest.fn(async () => ({ features })) };
-  return { svc: new ScratchOutletsService(prisma, tenant as any), prisma, tenant };
+  return { svc: new ScratchOutletsService(prisma), prisma };
 }
 
 describe('ScratchOutletsService — access', () => {
-  it('setup refuses a non-Gifsy role and an un-assumed Gifsy admin', async () => {
+  it('setup refuses a non-Gifsy role and an un-assumed Gifsy admin (same "assume a brand" message as the guard)', async () => {
     const { svc } = makeService();
     await expect(svc.template({ ...GIFSY, role: 'CLIENT_ADMIN' }, 'camp1')).rejects.toBeInstanceOf(ForbiddenException);
     await expect(svc.template({ ...GIFSY, assumed: false }, 'camp1')).rejects.toBeInstanceOf(BadRequestException);
+    await expect(svc.template({ ...GIFSY, assumed: false }, 'camp1')).rejects.toThrow(SCRATCH_ASSUME_FIRST_MESSAGE);
   });
 
-  it('404 when the tenant flag is off (module inert)', async () => {
-    const { svc } = makeService({});
-    await expect(svc.template(GIFSY, 'camp1')).rejects.toBeInstanceOf(NotFoundException);
-    await expect(svc.lookup(SALES, 'camp1', '12345')).rejects.toBeInstanceOf(NotFoundException);
+  it('the tenant flag is the shared ScratchFeatureGuard on BOTH controllers (404 + "not switched on" when off)', () => {
+    for (const ctrl of [ScratchOutletsSetupController, ScratchOutletsLookupController]) {
+      expect(Reflect.getMetadata(GUARDS_METADATA, ctrl)).toEqual([ScratchFeatureGuard]);
+    }
+    expect(Reflect.getMetadata('roles', ScratchOutletsSetupController)).toEqual(['GIFSY_ADMIN']);
+  });
+
+  it('the guard is resolvable in the outlets module (listed in its providers)', () => {
+    const providers = Reflect.getMetadata('providers', ScratchOutletsModule) as unknown[];
+    expect(providers).toContain(ScratchFeatureGuard);
+  });
+
+  it('flag off → the guard answers 404 with the shared message (the service no longer reads the flag itself)', async () => {
+    const findUnique = jest.fn(async () => ({ features: {}, status: 'ACTIVE' }));
+    const guard = new ScratchFeatureGuard({ client: { findUnique } } as any);
+    const ctx = (user: JwtPayload) => ({ switchToHttp: () => ({ getRequest: () => ({ user }) }) }) as any;
+    await expect(guard.canActivate(ctx(GIFSY))).rejects.toBeInstanceOf(NotFoundException);
+    await expect(guard.canActivate(ctx(SALES))).rejects.toThrow(SCRATCH_MODULE_OFF_MESSAGE);
   });
 
   it("404 for another tenant's campaign (campaign loaded WHERE id AND clientId)", async () => {
@@ -98,6 +116,31 @@ describe('ScratchOutletsService — preview', () => {
       expect.objectContaining({ where: expect.objectContaining({ clientId: 'pladisindia', campaignId: 'camp1', status: 'PREVIEWED' }) }),
     );
     expect(prisma.scratchOutletUpload.create.mock.calls[0][0].data).toMatchObject({ status: 'PREVIEWED', rejectedCount: 2, fileSha256: res.fileSha256 });
+  });
+
+  it('shared list mobile (in the file + with an existing outlet) → those rows are REJECTED with reasons, counted and stored', async () => {
+    const { svc, prisma } = makeService();
+    const holder = {
+      id: 'so7', outletCode: '77777', outletCodeKey: '77777', name: null, nameSource: 'UPLOAD', inList: true, uploadMobile: '9111111111',
+      uploadZone: null, uploadExtra: null, matchedOutletId: null, matchedPartnerId: null, boundMobile: null, upiId: null, clubId: null,
+    };
+    prisma.scratchOutlet.findMany.mockImplementation(async ({ where }: any) => (where.OR ? [holder] : []));
+    const file = xlsx([
+      ['Outlet ID', 'Outlet name', 'Mobile'],
+      ['11111', 'A', '9876543210'],
+      ['22222', 'B', '9876543210'],
+      ['33333', 'C', '9111111111'],
+      ['44444', 'D', '9222222222'],
+    ]);
+    const res = await svc.preview(GIFSY, 'camp1', file);
+    expect(res.counts).toMatchObject({ new: 1, rejected: 3, conflict: 0, warnings: 0 });
+    expect(res.rejected.map((r: any) => r.rowNumber)).toEqual([2, 3, 4]);
+    expect(res.rejected[0].reasons.join()).toMatch(/row 3 \(outlet 22222\)/);
+    expect(res.rejected[2].reasons.join()).toMatch(/list mobile of outlet 77777/);
+    expect(res.newRows.rows.map((r: any) => r.outletCode)).toEqual(['44444']);
+    const stored = prisma.scratchOutletUpload.create.mock.calls[0][0].data;
+    expect(stored.rejectedCount).toBe(3);
+    expect(stored.rejectedRows.map((r: any) => [r.rowNumber, r.kind])).toEqual([[2, 'REJECTED'], [3, 'REJECTED'], [4, 'REJECTED']]);
   });
 
   it('a whole-file problem is a 400 with the reason (nothing stored)', async () => {
@@ -172,6 +215,28 @@ describe('ScratchOutletsService — confirm', () => {
     expect(fin.data).toMatchObject({ createdCount: 1, updatedCount: 1, rejectedCount: 2 });
     expect(fin.data.rejectedRows).toHaveLength(2);
     expect(prisma.auditLog.create.mock.calls[0][0].data).toMatchObject({ action: 'IMPORT', entityType: 'ScratchOutletUpload', entityId: 'up1', actorId: 'u-g' });
+  });
+
+  it('confirm never writes rows that share a list mobile; they come back as rejected and are stored + audited', async () => {
+    const { svc, prisma } = makeService();
+    const f = xlsx([
+      ['Outlet ID', 'Outlet name', 'Mobile'],
+      ['11111', 'A', '9876543210'],
+      ['22222', 'B', '9876543210'],
+      ['44444', 'D', '9222222222'],
+    ]);
+    const sha = require('node:crypto').createHash('sha256').update(f.buffer).digest('hex');
+    prisma.scratchOutletUpload.findFirst.mockResolvedValue({ id: 'up1', status: 'PREVIEWED', previewId: 'pv1', fileSha256: sha });
+    prisma.scratchOutletUpload.updateMany.mockResolvedValue({ count: 1 });
+    const res = await svc.confirm(GIFSY, 'camp1', 'pv1', f);
+    expect(res).toMatchObject({ repeat: false, created: 1, updated: 0, notApplied: 2 });
+    const created = prisma.scratchOutlet.createMany.mock.calls.flatMap((c: any) => c[0].data.map((d: any) => d.outletCode));
+    expect(created).toEqual(['44444']);
+    expect(res.rejected.map((r: any) => r.rowNumber)).toEqual([2, 3]);
+    expect(res.rejected[0].reasons.join()).toMatch(/one outlet/);
+    const fin = prisma.scratchOutletUpload.update.mock.calls[0][0];
+    expect(fin.data).toMatchObject({ createdCount: 1, rejectedCount: 2 });
+    expect(prisma.auditLog.create.mock.calls[0][0].data.newValues).toMatchObject({ rejected: 2, conflicts: 0 });
   });
 });
 

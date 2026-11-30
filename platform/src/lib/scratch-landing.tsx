@@ -4,11 +4,13 @@
  * Scratch-card landing check (design §5.0 / §7.3 "M1", owner D25-1 + OQ-16).
  *
  * The admin and sales layouts ask `GET /api/scratch/landing` → `{ scratchCards, scratchOnly }` for the signed-in
- * user's tenant. A **scratch-only** tenant's staff (anyone but GIFSY_ADMIN / GIFSY_STAFF) are sent to `/scratch` and
+ * user's tenant. A **scratch-only** tenant's staff (anyone but GIFSY_ADMIN / GIFSY_STAFF) are sent to `/scratch/dashboard` and
  * never see the loyalty menus. The shared `/api/admin/settings/features` read is NOT used: it 403s for MIS_USER.
  *
  * Fail CLOSED (OQ-16 — for every tenant, Deoleo/Bajaj included): while the answer is unknown the layouts hide their
- * menus; after one try + two automatic retries a "Couldn't load your workspace — Retry" screen replaces the page.
+ * menus AND the page content (owner 2026-11-30 Lane B #3 — no loyalty-page flash for a scratch-only user; everyone
+ * waits for one quick request and sees `ScratchLandingPending`); after one try + two automatic retries a
+ * "Couldn't load your workspace — Retry" screen replaces the page.
  * A reply that is not exactly two booleans counts as a failure — never as a guessed "not scratch-only".
  *
  * Tenants without the flags get `false / false` → the layouts behave exactly as before once the call returns.
@@ -20,8 +22,8 @@ import { api } from '@/lib/api-client';
 import { getStoredUser, logout } from '@/lib/auth-client';
 
 export const SCRATCH_LANDING_URL = '/api/scratch/landing';
-/** Where a scratch-only tenant's staff land. */
-export const SCRATCH_PORTAL_HOME = '/scratch';
+/** Where a scratch-only tenant's staff land (owner 2026-11-30 Lane B #5: the dashboard lives at /scratch/dashboard). */
+export const SCRATCH_PORTAL_HOME = '/scratch/dashboard';
 /** Pauses before the two automatic retries (then the Retry screen). */
 export const SCRATCH_LANDING_RETRY_DELAYS_MS: readonly number[] = [1000, 3000];
 /** Operators work across brands and are never redirected by the admin/sales layouts — they need no landing read. */
@@ -130,7 +132,16 @@ export function ScratchLandingFailed({ onRetry, detail }: { onRetry: () => void;
   );
 }
 
-/** Shown while a scratch-only user is being sent to /scratch (never the loyalty page underneath). */
+/** Shown in place of the page while the landing check has not answered yet (never the page underneath). */
+export function ScratchLandingPending() {
+  return (
+    <div className="px-4 py-16 text-center text-sm text-gray-500" role="status" data-testid="scratch-landing-pending">
+      Loading…
+    </div>
+  );
+}
+
+/** Shown while a scratch-only user is being sent to /scratch/dashboard (never the loyalty page underneath). */
 export function ScratchRedirecting() {
   return (
     <div className="px-4 py-16 text-center text-sm text-gray-500" role="status" data-testid="scratch-redirecting">

@@ -236,7 +236,9 @@ export default function ScratchOutletsPage() {
         <h1 className="text-xl font-semibold text-gray-900">Outlet list</h1>
         <p className="text-sm text-gray-600 mt-1">
           Upload the outlets of a campaign. A name in the list is locked for reps; a mobile in the list is the only number the
-          outlet&apos;s OTP can go to. Outlets not in the list can still redeem — they are marked &quot;not in list&quot;.
+          outlet&apos;s OTP can go to, so each mobile can belong to one outlet only — rows that share a mobile (with another
+          row of the file or with an outlet already in the campaign) are rejected. Outlets not in the list can still redeem —
+          they are marked &quot;not in list&quot;.
         </p>
       </div>
 

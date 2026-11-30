@@ -16,12 +16,15 @@
  * Payments, Reports, Unclaimed) are added with their pages. Per-user refinements (e.g. Allocate only for a SALES user
  * with a downline, Redeem only while holding cards) need GET /api/scratch/me — the pages own that (WP-W7).
  *
+ * Routes (owner 2026-11-30 Lane B #5): the dashboard is `/scratch/dashboard`; `/scratch` and `/scratch/setup` are
+ * server redirects (to the dashboard / campaigns) so the nav highlight is right on every sub-page — see scratch-nav.ts.
+ *
  * Restyle (D24) hooks onto the `.scratch-theme` wrapper — no edits to components/ui/*.
  */
 
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
-import { LayoutDashboard, Share2, Ticket, ListChecks, Settings, Loader2, Info } from 'lucide-react';
+import { Loader2, Info } from 'lucide-react';
 import { NavBottom } from '@/components/layout/nav-bottom';
 import type { NavItem } from '@/components/layout/nav-bottom';
 import { Sidebar } from '@/components/layout/sidebar';
@@ -31,18 +34,7 @@ import { PORTAL_ROLES, getRoleHome, getStoredUser, logout } from '@/lib/auth-cli
 import { useClientConfig } from '@/lib/platform/client-config-context';
 import { appDisplayName } from '@/lib/platform/app-display-name';
 import { useScratchLanding, ScratchLandingFailed } from '@/lib/scratch-landing';
-
-const SALES_ROLES = ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR'];
-
-type ScratchNavItem = NavItem & { roles: 'all' | string[] };
-
-const NAV: ScratchNavItem[] = [
-  { href: '/scratch', label: 'Dashboard', icon: LayoutDashboard, roles: 'all' },
-  { href: '/scratch/allocate', label: 'Allocate', icon: Share2, roles: [...SALES_ROLES, 'CLIENT_ADMIN', 'GIFSY_ADMIN'] },
-  { href: '/scratch/redeem', label: 'Redeem', icon: Ticket, roles: SALES_ROLES },
-  { href: '/scratch/transactions', label: 'Transactions', icon: ListChecks, roles: 'all' },
-  { href: '/scratch/setup/campaigns', label: 'Setup', icon: Settings, roles: ['GIFSY_ADMIN'] },
-];
+import { SCRATCH_NAV as NAV, SCRATCH_SALES_ROLES as SALES_ROLES } from './scratch-nav';
 
 const ROLE_LABEL: Record<string, string> = {
   CLIENT_ADMIN: 'Head office',

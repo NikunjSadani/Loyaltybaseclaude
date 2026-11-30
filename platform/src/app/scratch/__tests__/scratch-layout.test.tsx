@@ -44,14 +44,20 @@ vi.mock('@/components/layout/nav-bottom', () => ({
   NavBottom: ({ items }: { items: { label: string }[] }) => <nav data-testid="bottom-nav">{items.map((i) => i.label).join(',')}</nav>,
 }));
 vi.mock('@/components/layout/sidebar', () => ({
-  Sidebar: ({ sections, logoLabel, userName }: { sections: { items: { label: string }[] }[]; logoLabel?: string; userName?: string }) => (
-    <aside data-testid="sidebar" data-logo={logoLabel} data-user={userName}>
+  Sidebar: ({ sections, logoLabel, userName }: { sections: { items: { label: string; href: string }[] }[]; logoLabel?: string; userName?: string }) => (
+    <aside
+      data-testid="sidebar"
+      data-logo={logoLabel}
+      data-user={userName}
+      data-hrefs={sections.flatMap((s) => s.items).map((i) => i.href).join(',')}
+    >
       {sections.flatMap((s) => s.items).map((i) => i.label).join(',')}
     </aside>
   ),
 }));
 
 import ScratchLayout from '../layout';
+import { SCRATCH_NAV } from '../scratch-nav';
 import { PORTAL_ROLES } from '@/lib/auth-client';
 
 const ok = (data: unknown) => Promise.resolve({ success: true, data });
@@ -88,6 +94,31 @@ describe('/scratch layout', () => {
     expect(screen.getByTestId('sidebar').textContent).toBe(nav);
     expect(screen.getByTestId('bottom-nav').textContent).toBe(nav);
     expect(screen.getByTestId('page')).toBeInTheDocument();
+  });
+
+  it('nav links (Lane B #5): Dashboard is /scratch/dashboard, Setup is the /scratch/setup section', async () => {
+    roleRef.current = 'GIFSY_ADMIN';
+    render(page());
+    await flush();
+    expect(screen.getByTestId('sidebar').getAttribute('data-hrefs')).toBe(
+      '/scratch/dashboard,/scratch/allocate,/scratch/transactions,/scratch/setup',
+    );
+  });
+
+  it.each([
+    ['/scratch/dashboard', 'Dashboard'],
+    ['/scratch/allocate', 'Allocate'],
+    ['/scratch/redeem', 'Redeem'],
+    ['/scratch/transactions', 'Transactions'],
+    ['/scratch/setup/campaigns', 'Setup'],
+    ['/scratch/setup/campaigns/c1', 'Setup'],
+    ['/scratch/setup/outlets', 'Setup'],
+    ['/scratch/setup/clubs/c1', 'Setup'],
+    ['/scratch/setup/templates/c1', 'Setup'],
+  ])('on %s exactly one item is highlighted: %s (the Sidebar / NavBottom rule)', (path, label) => {
+    // Same rule as components/layout/sidebar.tsx + nav-bottom.tsx: exact match or `href + '/'` prefix.
+    const active = SCRATCH_NAV.filter((n) => path === n.href || path.startsWith(n.href + '/')).map((n) => n.label);
+    expect(active).toEqual([label]);
   });
 
   it('shows the client branding and the user', async () => {

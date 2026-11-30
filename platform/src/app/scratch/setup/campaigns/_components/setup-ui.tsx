@@ -55,10 +55,11 @@ const TABS = [
   { key: 'details', label: 'Details & switch', href: (id: string) => `/scratch/setup/campaigns/${encodeURIComponent(id)}` },
   { key: 'clubs', label: 'Clubs & bands', href: (id: string) => `/scratch/setup/clubs/${encodeURIComponent(id)}` },
   { key: 'templates', label: 'Templates & look', href: (id: string) => `/scratch/setup/templates/${encodeURIComponent(id)}` },
+  { key: 'cards', label: 'Cards', href: (id: string) => `/scratch/setup/cards/${encodeURIComponent(id)}` },
   { key: 'outlets', label: 'Outlets', href: () => '/scratch/setup/outlets' },
 ] as const;
 
-export function CampaignTabs({ campaignId, active }: { campaignId: string; active: 'details' | 'clubs' | 'templates' }) {
+export function CampaignTabs({ campaignId, active }: { campaignId: string; active: 'details' | 'clubs' | 'templates' | 'cards' }) {
   return (
     <nav aria-label="Campaign setup" className="flex flex-wrap gap-2 border-b border-gray-200 pb-2">
       <Link href="/scratch/setup/campaigns" className="rounded-md px-3 py-1.5 text-sm text-gray-600 hover:bg-gray-100">

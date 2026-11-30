@@ -17,7 +17,9 @@ vi.mock('@/lib/api-client', () => ({ api: { get: (...a: unknown[]) => apiGet(...
 const userRef: { current: { role?: string } | null } = { current: { role: 'CLIENT_ADMIN' } };
 vi.mock('@/lib/auth-client', () => ({ getStoredUser: () => userRef.current, logout: vi.fn() }));
 
-import { useScratchLanding, parseScratchLanding, SCRATCH_LANDING_URL, ScratchLandingFailed } from '@/lib/scratch-landing';
+import {
+  useScratchLanding, parseScratchLanding, SCRATCH_LANDING_URL, ScratchLandingFailed, ScratchLandingPending, SCRATCH_PORTAL_HOME,
+} from '@/lib/scratch-landing';
 
 function Probe(props: { exemptRoles?: readonly string[] }) {
   const s = useScratchLanding(props);
@@ -134,6 +136,17 @@ describe('useScratchLanding', () => {
     await flush();
     expect(apiGet).toHaveBeenCalledTimes(2);
     expect(screen.getByTestId('redirect').textContent).toBe('true');
+  });
+});
+
+describe('ScratchLandingPending + portal home', () => {
+  it('a neutral status placeholder (no page content) while the check has not answered', () => {
+    render(<ScratchLandingPending />);
+    expect(screen.getByRole('status')).toHaveTextContent('Loading');
+    expect(screen.getByTestId('scratch-landing-pending')).toBeInTheDocument();
+  });
+  it('scratch-only users land on /scratch/dashboard (Lane B #5)', () => {
+    expect(SCRATCH_PORTAL_HOME).toBe('/scratch/dashboard');
   });
 });
 

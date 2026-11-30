@@ -9,7 +9,13 @@
  *                · the outlet is already redeemed with a bound mobile ≠ the file's list mobile (design §5.1, M4);
  *                · the file's list mobile is already bound to ANOTHER outlet of the campaign (that outlet's OTP
  *                  could never be sent — M4 + the one-mobile-one-outlet binding of D4).
- * Plus per-row `warnings` (applied, but shown): a list mobile shared with another outlet; an ambiguous KYC match.
+ *   REJECTED   — not applied (owner 2026-11-30 "Outlet upload"): the row's list mobile is shared — with ANY other row
+ *                of the file, or with an existing DIFFERENT outlet of the campaign that keeps it after this upload.
+ *                EVERY such row is rejected, its reason naming the other row numbers / outlet IDs. "Keeps it": an
+ *                outlet not in the file, in the file with a blank mobile, or whose own row is not applied (iterated
+ *                to a fixed point, so a chain of moves is judged on what will really be stored). The rare race at
+ *                confirm time (a mobile bound to another outlet a moment earlier) is accepted — redemption refuses it.
+ * Plus per-row `warnings` (applied, but shown): an ambiguous KYC match.
  * Redeemed outlets: boundMobile / upiId / clubId are never written by an upload and are reported in `kept`.
  */
 import type { ScratchOutletNameSource } from '@prisma/client';
@@ -39,7 +45,7 @@ export interface PortalOutletMatch {
   partnerId: string | null;
 }
 
-export type ScratchOutletRowKind = 'NEW' | 'UPDATE' | 'UNCHANGED' | 'CONFLICT';
+export type ScratchOutletRowKind = 'NEW' | 'UPDATE' | 'UNCHANGED' | 'CONFLICT' | 'REJECTED';
 
 export interface ScratchOutletWriteData {
   name?: string | null;
@@ -63,7 +69,7 @@ export interface ClassifiedScratchOutletRow {
   /** Redeemed outlet: what the upload leaves alone. */
   kept: string[];
   warnings: string[];
-  /** CONFLICT: why it is not applied. */
+  /** CONFLICT / REJECTED: why it is not applied. */
   reasons: string[];
   kycLink: { outletId: string; partnerId: string | null; portalOutletCode: string } | null;
   /** NEW: every column; UPDATE: only the changed ones. */
@@ -81,6 +87,8 @@ export interface ClassifiedScratchOutletUpload {
   updateRows: ClassifiedScratchOutletRow[];
   unchangedRows: ClassifiedScratchOutletRow[];
   conflictRows: ClassifiedScratchOutletRow[];
+  /** Shared list mobile (in the file or with an existing outlet) — not applied. */
+  rejectedRows: ClassifiedScratchOutletRow[];
 }
 
 export interface ClassifyInput {
@@ -100,25 +108,99 @@ const stableJson = (v: unknown): string => {
   return JSON.stringify(Object.fromEntries(Object.keys(o).sort().map((k) => [k, o[k]])));
 };
 
+const plural = (n: number, one: string, many: string) => (n === 1 ? one : many);
+
+/**
+ * Shared list mobiles (owner 2026-11-30): reason per row key. In-file sharing is judged on the file alone; sharing with an
+ * existing outlet uses the list mobile that outlet will really have after this upload — its stored one when it is not in
+ * the file, its row leaves the mobile blank, or its row is not applied (`notApplied` grows to a fixed point).
+ */
+function sharedMobileReasons(
+  rows: ParsedScratchOutletRow[],
+  existingByKey: Map<string, ExistingScratchOutlet>,
+  mobileHolders: ExistingScratchOutlet[],
+  conflictKeys: Set<string>,
+  boundOwner: Map<string, { key: string; code: string }>,
+): Map<string, string> {
+  const fileRowsByMobile = new Map<string, ParsedScratchOutletRow[]>();
+  for (const r of rows) if (r.mobile) fileRowsByMobile.set(r.mobile, [...(fileRowsByMobile.get(r.mobile) ?? []), r]);
+  const fileRowByKey = new Map(rows.map((r) => [r.outletCodeKey, r]));
+
+  // Stored list mobile of every existing outlet we know of (DB holders of the file's mobiles + the file's own outlets).
+  const stored = new Map<string, { code: string; mobile: string }>();
+  for (const h of [...mobileHolders, ...existingByKey.values()]) {
+    if (h.uploadMobile) stored.set(h.outletCodeKey, { code: h.outletCode, mobile: h.uploadMobile });
+  }
+
+  const reasons = new Map<string, string>();
+  const notApplied = new Set(conflictKeys);
+  for (;;) {
+    // The list mobile each existing outlet still has after this upload.
+    const keptByMobile = new Map<string, Array<{ key: string; code: string }>>();
+    for (const [key, v] of stored) {
+      const fr = fileRowByKey.get(key);
+      const keeps = !fr || !fr.mobile || notApplied.has(key);
+      if (keeps) keptByMobile.set(v.mobile, [...(keptByMobile.get(v.mobile) ?? []), { key, code: v.code }]);
+    }
+    let grew = false;
+    for (const r of rows) {
+      if (!r.mobile || reasons.has(r.outletCodeKey)) continue;
+      const inFile = (fileRowsByMobile.get(r.mobile) ?? []).filter((x) => x.outletCodeKey !== r.outletCodeKey);
+      const bound = boundOwner.get(r.mobile);
+      const inCampaign = (keptByMobile.get(r.mobile) ?? []).filter(
+        // the outlet itself is not "another" outlet; an outlet the mobile is BOUND to is already a CONFLICT reason
+        (x) => x.key !== r.outletCodeKey && !(bound && bound.key === x.key),
+      );
+      if (!inFile.length && !inCampaign.length) continue;
+      const parts: string[] = [];
+      if (inFile.length) {
+        const rowsLabel = `${plural(inFile.length, 'row', 'rows')} ${inFile.map((x) => x.rowNumber).join(', ')}`;
+        const codesLabel = `${plural(inFile.length, 'outlet', 'outlets')} ${inFile.map((x) => x.outletCode).join(', ')}`;
+        parts.push(`used on ${rowsLabel} (${codesLabel}) of this file`);
+      }
+      if (inCampaign.length) {
+        parts.push(`already the list mobile of ${plural(inCampaign.length, 'outlet', 'outlets')} ${inCampaign.map((x) => x.code).join(', ')} in this campaign`);
+      }
+      reasons.set(
+        r.outletCodeKey,
+        `Mobile ${maskMobile(r.mobile)} is ${parts.join(' and ')} — a list mobile can belong to only one outlet. Not applied — give each outlet its own mobile, or leave the mobile blank.`,
+      );
+      notApplied.add(r.outletCodeKey);
+      grew = true;
+    }
+    if (!grew) break;
+  }
+  return reasons;
+}
+
 export function classifyScratchOutletRows(input: ClassifyInput): ClassifiedScratchOutletUpload {
   const { rows, existingByKey, portalByKey, mobileHolders } = input;
 
-  // Effective list mobile per outlet after this upload: DB value, overridden by the file's non-blank mobile.
-  const effective = new Map<string, { code: string; mobile: string }>();
-  for (const h of mobileHolders) if (h.uploadMobile) effective.set(h.outletCodeKey, { code: h.outletCode, mobile: h.uploadMobile });
-  for (const r of rows) {
-    if (r.mobile) effective.set(r.outletCodeKey, { code: r.outletCode, mobile: r.mobile });
-    else if (!effective.has(r.outletCodeKey)) {
-      const ex = existingByKey.get(r.outletCodeKey);
-      if (ex?.uploadMobile) effective.set(r.outletCodeKey, { code: ex.outletCode, mobile: ex.uploadMobile });
-    }
-  }
-  const listCodesByMobile = new Map<string, Array<{ key: string; code: string }>>();
-  for (const [key, v] of effective) listCodesByMobile.set(v.mobile, [...(listCodesByMobile.get(v.mobile) ?? []), { key, code: v.code }]);
   const boundOwner = new Map<string, { key: string; code: string }>();
   for (const h of mobileHolders) if (h.boundMobile) boundOwner.set(h.boundMobile, { key: h.outletCodeKey, code: h.outletCode });
 
-  const out: ClassifiedScratchOutletUpload = { newRows: [], updateRows: [], unchangedRows: [], conflictRows: [] };
+  // M4 / D4 conflicts on the list mobile (decided first: a conflicting row keeps its stored list mobile).
+  const conflictReasons = new Map<string, string[]>();
+  for (const r of rows) {
+    if (!r.mobile) continue;
+    const ex = existingByKey.get(r.outletCodeKey) ?? null;
+    const rs: string[] = [];
+    if (ex?.boundMobile && ex.boundMobile !== r.mobile) {
+      rs.push(
+        `This outlet is already redeemed with mobile ${maskMobile(ex.boundMobile)}; the file's mobile ${maskMobile(r.mobile)} would block its next OTP. Not applied — correct the file or leave the mobile blank.`,
+      );
+    }
+    const owner = boundOwner.get(r.mobile);
+    if (owner && owner.key !== r.outletCodeKey) {
+      rs.push(
+        `Mobile ${maskMobile(r.mobile)} is already bound to outlet ${owner.code} in this campaign (one mobile redeems for one outlet), so this outlet's OTP could never be sent. Not applied.`,
+      );
+    }
+    if (rs.length) conflictReasons.set(r.outletCodeKey, rs);
+  }
+  const shared = sharedMobileReasons(rows, existingByKey, mobileHolders, new Set(conflictReasons.keys()), boundOwner);
+
+  const out: ClassifiedScratchOutletUpload = { newRows: [], updateRows: [], unchangedRows: [], conflictRows: [], rejectedRows: [] };
 
   for (const r of rows) {
     const ex = existingByKey.get(r.outletCodeKey) ?? null;
@@ -136,26 +218,9 @@ export function classifyScratchOutletRows(input: ClassifyInput): ClassifiedScrat
       );
     }
 
-    // M4 / D4 conflicts on the list mobile.
-    if (r.mobile) {
-      if (ex?.boundMobile && ex.boundMobile !== r.mobile) {
-        reasons.push(
-          `This outlet is already redeemed with mobile ${maskMobile(ex.boundMobile)}; the file's mobile ${maskMobile(r.mobile)} would block its next OTP. Not applied — correct the file or leave the mobile blank.`,
-        );
-      }
-      const owner = boundOwner.get(r.mobile);
-      if (owner && owner.key !== r.outletCodeKey) {
-        reasons.push(
-          `Mobile ${maskMobile(r.mobile)} is already bound to outlet ${owner.code} in this campaign (one mobile redeems for one outlet), so this outlet's OTP could never be sent. Not applied.`,
-        );
-      }
-      const sharing = (listCodesByMobile.get(r.mobile) ?? []).filter((x) => x.key !== r.outletCodeKey);
-      if (sharing.length && !reasons.length) {
-        warnings.push(
-          `Mobile ${maskMobile(r.mobile)} is also the list mobile of outlet ${sharing.map((s) => s.code).join(', ')} — a mobile can redeem for only one outlet per campaign, so only the first of them to redeem will get cards.`,
-        );
-      }
-    }
+    const sharedReason = shared.get(r.outletCodeKey);
+    if (sharedReason) reasons.push(sharedReason);
+    reasons.push(...(conflictReasons.get(r.outletCodeKey) ?? []));
 
     if (ex && (ex.boundMobile || ex.upiId || ex.clubId)) {
       const parts = [ex.boundMobile ? `bound mobile ${maskMobile(ex.boundMobile)}` : null, ex.upiId ? 'UPI ID' : null, ex.clubId ? 'club' : null].filter(Boolean);
@@ -177,6 +242,10 @@ export function classifyScratchOutletRows(input: ClassifyInput): ClassifiedScrat
       zone: r.zone ?? ex?.uploadZone ?? null,
     };
 
+    if (sharedReason) {
+      out.rejectedRows.push({ ...base, kind: 'REJECTED', changes: [], data: {} });
+      continue;
+    }
     if (reasons.length) {
       out.conflictRows.push({ ...base, kind: 'CONFLICT', changes: [], data: {} });
       continue;

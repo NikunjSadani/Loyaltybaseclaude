@@ -2,9 +2,10 @@
 /**
  * Admin layout — scratch-card landing (design §7.3 M1, owner D25-1 + OQ-16). Uses the REAL useScratchLanding hook;
  * only the network (api-client) and session hooks are mocked.
- *   - flag-less tenant (Deoleo/Bajaj): the same menus + page once GET /api/scratch/landing answers false/false;
- *   - scratch-only tenant: CLIENT_ADMIN / MIS_USER → router.replace('/scratch'), never the loyalty menus or page;
- *   - GIFSY_ADMIN / GIFSY_STAFF: exempt — no landing request, full menus;
+ *   - flag-less tenant (Deoleo/Bajaj): "Loading…" until GET /api/scratch/landing answers false/false, then exactly
+ *     the same menus + page (Lane B #3: the page is hidden until the answer — no loyalty flash);
+ *   - scratch-only tenant: CLIENT_ADMIN / MIS_USER → router.replace('/scratch/dashboard'), never the loyalty menus or page;
+ *   - GIFSY_ADMIN / GIFSY_STAFF: exempt (owner Lane B #1) — no landing request, page + full menus at once;
  *   - landing read keeps failing → "Couldn't load your workspace — Retry" screen, no menus, no page (everyone).
  * Run: npx vitest run src/app/admin/__tests__/admin-layout-scratch-landing.test.tsx
  */
@@ -79,13 +80,15 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers(); });
 
 describe('Admin layout — scratch landing', () => {
-  it('flag-less tenant (Deoleo/Bajaj): menus hidden only until the answer, then the usual menus + page, no redirect', async () => {
+  it('flag-less tenant (Deoleo/Bajaj): menus AND page hidden only until the answer, then the usual menus + page, no redirect', async () => {
     apiGet.mockImplementation(() => ok({ scratchCards: false, scratchOnly: false }));
     render(page());
-    // before the answer: shell + page, no menu
+    // before the answer (Lane B #3): shell + "Loading…", no menu, no page content
     expect(screen.queryByRole('link', { name: 'Overview' })).not.toBeInTheDocument();
-    expect(screen.getByTestId('page')).toBeInTheDocument();
+    expect(screen.queryByTestId('page')).not.toBeInTheDocument();
+    expect(screen.getByTestId('scratch-landing-pending')).toBeInTheDocument();
     await flush();
+    expect(screen.queryByTestId('scratch-landing-pending')).not.toBeInTheDocument();
     for (const label of ['Overview', 'Tickets', 'Banners', 'Reports', 'Downloads', 'Settings']) {
       expect(screen.getByRole('link', { name: label })).toBeInTheDocument();
     }
@@ -106,12 +109,23 @@ describe('Admin layout — scratch landing', () => {
     expect(replaceSpy).not.toHaveBeenCalled();
   });
 
-  it.each(['CLIENT_ADMIN', 'MIS_USER'])('scratch-only tenant, %s → /scratch; never the loyalty menus or page', async (role) => {
+  it('while the answer is outstanding the page never renders (a slow request shows only "Loading…")', async () => {
+    apiGet.mockImplementation(() => new Promise(() => {})); // never answers
+    render(page());
+    await flush();
+    expect(screen.queryByTestId('page')).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Overview' })).not.toBeInTheDocument();
+    expect(screen.getByTestId('scratch-landing-pending')).toBeInTheDocument();
+  });
+
+  it.each(['CLIENT_ADMIN', 'MIS_USER'])('scratch-only tenant, %s → /scratch/dashboard; never the loyalty menus or page', async (role) => {
     roleRef.current = role;
     apiGet.mockImplementation(() => ok({ scratchCards: true, scratchOnly: true }));
     render(page());
+    // never a flash of the loyalty page before the answer either
+    expect(screen.queryByTestId('page')).not.toBeInTheDocument();
     await flush();
-    expect(replaceSpy).toHaveBeenCalledWith('/scratch');
+    expect(replaceSpy).toHaveBeenCalledWith('/scratch/dashboard');
     expect(screen.queryByRole('link', { name: 'Overview' })).not.toBeInTheDocument();
     expect(screen.queryByTestId('page')).not.toBeInTheDocument();
     expect(screen.getByTestId('scratch-redirecting')).toBeInTheDocument();
@@ -119,14 +133,19 @@ describe('Admin layout — scratch landing', () => {
     expect(landingCalls()).toBe(1);
   });
 
-  it.each(['GIFSY_ADMIN', 'GIFSY_STAFF'])('%s is exempt: no landing request, full menus, no redirect', async (role) => {
+  it.each(['GIFSY_ADMIN', 'GIFSY_STAFF'])('%s is exempt (owner Lane B #1): no landing request, page + full menus at once, no redirect', async (role) => {
     roleRef.current = role;
     apiGet.mockImplementation(() => ok({ scratchCards: true, scratchOnly: true }));
     render(page());
+    // no waiting on any request: the page and menus are there right after mount, even for a scratch-only tenant
+    expect(screen.getByTestId('page')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Overview' })).toBeInTheDocument();
+    expect(screen.queryByTestId('scratch-landing-pending')).not.toBeInTheDocument();
     await flush();
     expect(landingCalls()).toBe(0);
     expect(screen.getByRole('link', { name: 'Overview' })).toBeInTheDocument();
     expect(screen.getByTestId('page')).toBeInTheDocument();
+    expect(replaceSpy).not.toHaveBeenCalledWith('/scratch/dashboard');
     expect(replaceSpy).not.toHaveBeenCalledWith('/scratch');
   });
 

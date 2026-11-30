@@ -2,9 +2,9 @@
 /**
  * Sales layout — scratch-card landing (design §7.3 M1, owner D25-1 + OQ-16). REAL useScratchLanding hook; the
  * network is a stubbed global fetch (the same route the layout's /api/sales/me read takes).
- *   - flag-less tenant (Deoleo/Bajaj): bottom nav hidden only until /api/scratch/landing answers false/false, then the
- *     usual nav + page; /api/sales/me still read exactly once;
- *   - scratch-only tenant: router.replace('/scratch'), never the loyalty nav or page;
+ *   - flag-less tenant (Deoleo/Bajaj): bottom nav AND page hidden ("Loading…") only until /api/scratch/landing answers
+ *     false/false (Lane B #3), then the usual nav + page; /api/sales/me still read exactly once;
+ *   - scratch-only tenant: router.replace('/scratch/dashboard'), never the loyalty nav or page;
  *   - landing read keeps failing → Retry screen instead of nav + page (everyone); Retry recovers.
  * Run: npx vitest run src/app/sales/__tests__/layout-scratch-landing.test.tsx
  */
@@ -61,11 +61,13 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe('Sales layout — scratch landing', () => {
-  it('flag-less tenant (Deoleo/Bajaj): nav hidden until the answer, then the usual nav + page; no redirect', async () => {
+  it('flag-less tenant (Deoleo/Bajaj): nav AND page hidden until the answer, then the usual nav + page; no redirect', async () => {
     render(page());
     expect(screen.queryByTestId('bottom-nav')).not.toBeInTheDocument();
-    expect(screen.getByTestId('page')).toBeInTheDocument();
+    expect(screen.queryByTestId('page')).not.toBeInTheDocument();
+    expect(screen.getByTestId('scratch-landing-pending')).toBeInTheDocument();
     await flush();
+    expect(screen.queryByTestId('scratch-landing-pending')).not.toBeInTheDocument();
     expect(screen.getByTestId('bottom-nav').textContent).toMatch(/^Dashboard,KYC,(Outlets|Team),Ranks,Support$/); // the existing role-based nav, unchanged
     expect(screen.getByTestId('page')).toBeInTheDocument();
     expect(replaceSpy).not.toHaveBeenCalled();
@@ -73,11 +75,21 @@ describe('Sales layout — scratch landing', () => {
     expect(calls('/api/sales/me')).toBe(1);
   });
 
-  it('scratch-only tenant → /scratch; never the loyalty nav or page', async () => {
-    landing = { scratchCards: true, scratchOnly: true };
+  it('a slow landing answer: only "Loading…" — the page never renders before it', async () => {
+    fetchMock.mockImplementation((u: unknown) => (String(u) === '/api/scratch/landing' ? new Promise(() => {}) : respond(String(u))));
     render(page());
     await flush();
-    expect(replaceSpy).toHaveBeenCalledWith('/scratch');
+    expect(screen.queryByTestId('page')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('bottom-nav')).not.toBeInTheDocument();
+    expect(screen.getByTestId('scratch-landing-pending')).toBeInTheDocument();
+  });
+
+  it('scratch-only tenant → /scratch/dashboard; never the loyalty nav or page', async () => {
+    landing = { scratchCards: true, scratchOnly: true };
+    render(page());
+    expect(screen.queryByTestId('page')).not.toBeInTheDocument();
+    await flush();
+    expect(replaceSpy).toHaveBeenCalledWith('/scratch/dashboard');
     expect(screen.queryByTestId('bottom-nav')).not.toBeInTheDocument();
     expect(screen.queryByTestId('page')).not.toBeInTheDocument();
     expect(screen.getByTestId('scratch-redirecting')).toBeInTheDocument();

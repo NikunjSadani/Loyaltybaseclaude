@@ -60,6 +60,7 @@ import { NotificationBell } from '@/components/notifications/notification-bell';
 import {
   useScratchLanding,
   ScratchLandingFailed,
+  ScratchLandingPending,
   ScratchRedirecting,
   SCRATCH_PORTAL_HOME,
 } from '@/lib/scratch-landing';
@@ -277,9 +278,10 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
     }
   }, [assumed, assumedReady, router]);
 
-  // Scratch-card landing (design §7.3 M1, owner D25-1 + OQ-16). A scratch-only tenant's staff go to /scratch and
-  // never see these menus; GIFSY_ADMIN / GIFSY_STAFF are exempt (no request). Fail closed: the menus stay hidden until
-  // the answer, and a failed check shows a Retry screen. Flag-less tenants answer false/false → unchanged menus.
+  // Scratch-card landing (design §7.3 M1, owner D25-1 + OQ-16). A scratch-only tenant's staff go to /scratch/dashboard
+  // and never see these menus; GIFSY_ADMIN / GIFSY_STAFF are exempt (no request — owner Lane B #1). Fail closed: the
+  // menus AND the page stay hidden until the answer (Lane B #3), and a failed check shows a Retry screen. Flag-less
+  // tenants answer false/false → unchanged menus + page.
   const landing = useScratchLanding();
   useEffect(() => {
     if (landing.redirectToScratch) router.replace(SCRATCH_PORTAL_HOME);
@@ -596,6 +598,9 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
           <RequireAuth allowedRoles={PORTAL_ROLES.admin}>
             {landing.status === 'failed' ? (
               <ScratchLandingFailed onRetry={landing.retry} detail={landing.error} />
+            ) : landing.status === 'pending' ? (
+              /* Lane B #3: no page until the landing check answers (no loyalty flash for a scratch-only user). */
+              <ScratchLandingPending />
             ) : landing.redirectToScratch ? (
               <ScratchRedirecting />
             ) : (
