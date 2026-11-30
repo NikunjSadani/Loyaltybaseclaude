@@ -1,0 +1,259 @@
+/**
+ * Scratch cards — outlet-list upload, the PURE half (WP-W2; SCRATCH-CARD-MODULE-DESIGN.md §2.3 ScratchOutlet, §5.1).
+ * Template, outlet-ID format check (OQ-8), file parsing + per-row validation (no DB).
+ *
+ *  - Outlet ID matching ignores case (D5): key = upper(trim(code)) — the same rule as the off-portal register.
+ *  - Mobile (M4) is normalised to bare 10 digits with the register's `parsePhoneCell` rules; an unparseable mobile
+ *    REJECTS the row with its reason (never silently dropped or blanked).
+ *  - Every rejected row is returned with all its reasons (owner rule: loud, never log-only). Blank rows are counted.
+ *  - An outlet ID repeated in the file (ignoring case) rejects EVERY row of that ID — we can't know which is right.
+ *
+ * PII: nothing here logs.
+ */
+import { createHash } from 'node:crypto';
+import * as XLSX from 'xlsx';
+import { aoaToSheetSafe } from '../../common/xlsx';
+import { normaliseHeader, outletKeyOf, parsePhoneCell } from '../../off-portal-payments/off-portal-payments.parse';
+
+export const SCRATCH_OUTLET_TEMPLATE_HEADERS = ['Outlet ID', 'Outlet name', 'Mobile', 'Zone'] as const;
+
+/** Rows per file. */
+export const SCRATCH_OUTLET_MAX_ROWS = 20_000;
+/** Hard ceiling on an outlet ID even when the campaign sets no format (the format's own max is ≤ 40). */
+export const OUTLET_ID_MAX_CHARS = 40;
+export const OUTLET_NAME_MAX_CHARS = 200;
+export const ZONE_MAX_CHARS = 100;
+/** Extra (reference) columns kept per row. */
+const EXTRA_MAX_COLUMNS = 20;
+const EXTRA_MAX_CHARS = 200;
+
+type Field = 'outletCode' | 'name' | 'mobile' | 'zone';
+const HEADER_ALIASES: Record<Field, string[]> = {
+  outletCode: ['outlet id', 'outlet code', 'outletid', 'outlet', 'retailer id', 'retailer code', 'customer code'],
+  name: ['outlet name', 'name', 'retailer name', 'shop name', 'store name'],
+  mobile: ['mobile', 'phone', 'mobile number', 'phone number', 'mobile no', 'phone no', 'contact', 'contact number'],
+  zone: ['zone', 'region'],
+};
+
+/** Upper-cased trimmed outlet code — THE case-insensitive key (D5). */
+export const outletCodeKeyOf = (code: string): string => outletKeyOf(code);
+
+/** '••••1234' — never a full mobile to anyone but the uploader's own preview. */
+export const maskMobile = (m: string | null | undefined): string | null => (m ? `••••${m.slice(-4)}` : null);
+
+// ── Outlet-ID format (OQ-8) ─────────────────────────────────────────────────────────────────────
+
+export interface OutletIdFormatSource {
+  outletIdPattern: string | null;
+  outletIdMinLen: number | null;
+  outletIdMaxLen: number | null;
+}
+
+export interface OutletIdFormat {
+  re: RegExp | null;
+  min: number | null;
+  max: number | null;
+  /** Human hint, e.g. "6–8 characters, matching \d{5,10}". Null when no format is set. */
+  hint: string | null;
+}
+
+/**
+ * Compile the campaign's format. The pattern is stored WITHOUT anchors and applied as `^(?:…)$` (design §2.3).
+ * A pattern that no longer compiles throws — the caller turns it into a whole-file error (never "skip the check").
+ */
+export function compileOutletIdFormat(src: OutletIdFormatSource): OutletIdFormat {
+  let re: RegExp | null = null;
+  const pattern = src.outletIdPattern?.trim() || null;
+  if (pattern) {
+    try {
+      re = new RegExp(`^(?:${pattern})$`);
+    } catch {
+      throw new Error("The campaign's outlet-ID format can't be used (the pattern is not valid). Fix it in the campaign settings first.");
+    }
+  }
+  const min = src.outletIdMinLen ?? null;
+  const max = src.outletIdMaxLen ?? null;
+  const parts: string[] = [];
+  if (min != null && max != null) parts.push(min === max ? `${min} characters` : `${min}–${max} characters`);
+  else if (min != null) parts.push(`at least ${min} characters`);
+  else if (max != null) parts.push(`at most ${max} characters`);
+  if (pattern) parts.push(`matching ${pattern}`);
+  return { re, min, max, hint: parts.length ? parts.join(', ') : null };
+}
+
+/** null = OK; else the reason. Length bounds are checked before the pattern (design §2.3). */
+export function checkOutletIdFormat(code: string, f: OutletIdFormat): string | null {
+  const c = code.trim();
+  if (f.min != null && c.length < f.min) return `Outlet ID "${c}" is shorter than the campaign format (at least ${f.min} characters)`;
+  if (f.max != null && c.length > f.max) return `Outlet ID "${c}" is longer than the campaign format (at most ${f.max} characters)`;
+  if (f.re && !f.re.test(c)) return `Outlet ID "${c}" does not match the campaign's outlet-ID format (${f.hint})`;
+  return null;
+}
+
+// ── Template ────────────────────────────────────────────────────────────────────────────────────
+
+export function buildScratchOutletTemplate(fmt: OutletIdFormatSource): Buffer {
+  let hint: string | null = null;
+  try {
+    hint = compileOutletIdFormat(fmt).hint;
+  } catch {
+    hint = `(the campaign's pattern ${fmt.outletIdPattern} is not valid — fix it in the campaign settings)`;
+  }
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(
+    wb,
+    aoaToSheetSafe([[...SCRATCH_OUTLET_TEMPLATE_HEADERS], ['100234', 'Sharma Stores', '9876543210', 'North']]),
+    'Outlets',
+  );
+  const help = aoaToSheetSafe([
+    ['Column', 'Required?', 'What to enter'],
+    ['Outlet ID', 'Yes', `The outlet's ID. Upper / lower case does not matter (abc12 = ABC12). Each ID once per file.${hint ? ` Format for this campaign: ${hint}.` : ''}`],
+    ['Outlet name', 'No', 'When given, reps see this name and cannot change it. Blank → the rep may type a name.'],
+    ['Mobile', 'No', "10-digit mobile. When given, the outlet's OTP can ONLY go to this number. Blank on an existing outlet keeps its current mobile."],
+    ['Zone', 'No', 'Reference only.'],
+    ['Other columns', 'No', 'Kept as reference against the outlet (up to 20 columns).'],
+    ['', '', 'Delete the example row before uploading. Blank cells on an outlet that is already in the list keep its current value.'],
+  ]);
+  XLSX.utils.book_append_sheet(wb, help, 'How to fill');
+  return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+}
+
+// ── Parse ───────────────────────────────────────────────────────────────────────────────────────
+
+export interface ParsedScratchOutletRow {
+  rowNumber: number;
+  outletCode: string;
+  outletCodeKey: string;
+  name: string | null;
+  /** Bare 10 digits (M4) or null when the cell is blank. */
+  mobile: string | null;
+  zone: string | null;
+  /** Other columns of the file, header → text. Null when none are filled. */
+  extra: Record<string, string> | null;
+}
+
+export interface RejectedScratchOutletRow {
+  rowNumber: number;
+  outletCode: string;
+  name: string;
+  reasons: string[];
+}
+
+export interface ParsedScratchOutletFile {
+  /** Whole-file problem — set ⇒ rows / rejected are empty. */
+  fileError: string | null;
+  rowsInFile: number;
+  blankRows: number;
+  rows: ParsedScratchOutletRow[];
+  rejected: RejectedScratchOutletRow[];
+  sha256: string;
+}
+
+const str = (v: unknown): string => (v == null ? '' : String(v)).replace(/ /g, ' ').trim();
+
+export function parseScratchOutletFile(buf: Buffer, fmt: OutletIdFormat): ParsedScratchOutletFile {
+  const sha256 = createHash('sha256').update(buf).digest('hex');
+  const empty = (fileError: string, rowsInFile = 0): ParsedScratchOutletFile => ({
+    fileError,
+    rowsInFile,
+    blankRows: 0,
+    rows: [],
+    rejected: [],
+    sha256,
+  });
+  let data: unknown[][];
+  try {
+    const wb = XLSX.read(buf, { type: 'buffer', cellDates: false });
+    const sheet = wb.SheetNames[0];
+    if (!sheet) return empty('The file has no sheet.');
+    data = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets[sheet], { header: 1, defval: '', raw: true }) as unknown[][];
+  } catch {
+    return empty('The file could not be read — upload the .xlsx template.');
+  }
+  if (!data.length || (data[0] ?? []).every((c) => str(c) === '')) return empty('The file has no header row — use the template.');
+  const header = (data[0] ?? []).map((h) => str(h));
+  const norm = header.map((h) => normaliseHeader(h));
+  const col = {} as Record<Field, number>;
+  for (const f of Object.keys(HEADER_ALIASES) as Field[]) col[f] = norm.findIndex((h) => h !== '' && HEADER_ALIASES[f].includes(h));
+  if (col.outletCode < 0) return empty('The file has no "Outlet ID" column — use the template. No rows were read.', Math.max(0, data.length - 1));
+  if (data.length < 2) return empty('The file has no data rows.');
+  if (data.length - 1 > SCRATCH_OUTLET_MAX_ROWS) {
+    return empty(`The file has ${data.length - 1} rows — the limit is ${SCRATCH_OUTLET_MAX_ROWS} per upload. Split the file.`, data.length - 1);
+  }
+  const known = new Set(Object.values(col).filter((i) => i >= 0));
+  const extraCols = header
+    .map((h, i) => ({ h, i }))
+    .filter(({ h, i }) => h !== '' && !known.has(i))
+    .slice(0, EXTRA_MAX_COLUMNS);
+
+  const candidates: ParsedScratchOutletRow[] = [];
+  const rejected: RejectedScratchOutletRow[] = [];
+  let blankRows = 0;
+  const cell = (row: unknown[], f: Field): unknown => (col[f] >= 0 ? row[col[f]] : '');
+
+  for (let i = 1; i < data.length; i++) {
+    const row = (data[i] ?? []) as unknown[];
+    const rowNumber = i + 1;
+    if (row.every((c) => str(c) === '')) {
+      blankRows++;
+      continue;
+    }
+    const reasons: string[] = [];
+    // A numeric ID cell (e.g. 100234) must not become "100234.0" or 1.00234e5.
+    const rawCode = cell(row, 'outletCode');
+    const outletCode = typeof rawCode === 'number' && Number.isInteger(rawCode) ? String(rawCode) : str(rawCode);
+    const name = str(cell(row, 'name'));
+    const zone = str(cell(row, 'zone'));
+    if (!outletCode) reasons.push('Outlet ID is required');
+    else if (outletCode.length > OUTLET_ID_MAX_CHARS) reasons.push(`Outlet ID is longer than ${OUTLET_ID_MAX_CHARS} characters`);
+    else {
+      const bad = checkOutletIdFormat(outletCode, fmt);
+      if (bad) reasons.push(bad);
+    }
+    if (name.length > OUTLET_NAME_MAX_CHARS) reasons.push(`Outlet name is longer than ${OUTLET_NAME_MAX_CHARS} characters`);
+    if (zone.length > ZONE_MAX_CHARS) reasons.push(`Zone is longer than ${ZONE_MAX_CHARS} characters`);
+    const phone = parsePhoneCell(cell(row, 'mobile'));
+    if ('error' in phone) reasons.push(`Mobile "${str(cell(row, 'mobile'))}" is not a 10-digit mobile number`);
+
+    if (reasons.length || 'error' in phone) {
+      rejected.push({ rowNumber, outletCode, name, reasons });
+      continue;
+    }
+    let extra: Record<string, string> | null = null;
+    for (const { h, i: ci } of extraCols) {
+      const v = str(row[ci]).slice(0, EXTRA_MAX_CHARS);
+      if (v) (extra ??= {})[h] = v;
+    }
+    candidates.push({
+      rowNumber,
+      outletCode,
+      outletCodeKey: outletCodeKeyOf(outletCode),
+      name: name || null,
+      mobile: phone.phone,
+      zone: zone || null,
+      extra,
+    });
+  }
+
+  // In-file duplicates (ignoring case): reject every row of that ID, each naming all its rows.
+  const byKey = new Map<string, ParsedScratchOutletRow[]>();
+  for (const r of candidates) byKey.set(r.outletCodeKey, [...(byKey.get(r.outletCodeKey) ?? []), r]);
+  const rows: ParsedScratchOutletRow[] = [];
+  for (const r of candidates) {
+    const same = byKey.get(r.outletCodeKey)!;
+    if (same.length === 1) {
+      rows.push(r);
+      continue;
+    }
+    rejected.push({
+      rowNumber: r.rowNumber,
+      outletCode: r.outletCode,
+      name: r.name ?? '',
+      reasons: [
+        `Outlet ID "${r.outletCode}" appears more than once in the file (rows ${same.map((x) => x.rowNumber).join(', ')}; upper / lower case is ignored) — keep one row per outlet`,
+      ],
+    });
+  }
+  rejected.sort((a, b) => a.rowNumber - b.rowNumber);
+  return { fileError: null, rowsInFile: data.length - 1, blankRows, rows, rejected, sha256 };
+}
