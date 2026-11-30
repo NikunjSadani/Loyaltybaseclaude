@@ -88,12 +88,17 @@ function trimmed(v: string | null | undefined): string {
   return typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : '';
 }
 
-/** How an outlet's programme reads in a message: 'SAMT Privilege', 'Unnati Lite', 'TOT' (TOT/TOT). */
-function outletProgrammeText(programName: string, subProgram: string): string {
-  if (programName && subProgram && normalizeGuideText(programName) !== normalizeGuideText(subProgram)) {
-    return `${programName} ${subProgram}`;
-  }
-  return subProgram || programName;
+/**
+ * How an outlet's programme reads in a message — never the programme twice:
+ *   SAMT / Privilege → 'SAMT Privilege'; Unnati / 'Unnati Lite' → 'Unnati Lite' (the sub-programme already names the
+ *   programme); TOT / TOT → 'TOT'; only one of them set → that one.
+ */
+export function outletProgrammeText(programName: string, subProgram: string): string {
+  if (!programName || !subProgram) return subProgram || programName;
+  const prog = normalizeGuideText(programName);
+  const sub = normalizeGuideText(subProgram);
+  if (` ${sub} `.includes(` ${prog} `)) return subProgram;
+  return `${programName} ${subProgram}`;
 }
 
 function asArray<T>(v: unknown): T[] {

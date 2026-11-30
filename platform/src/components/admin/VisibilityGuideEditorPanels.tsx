@@ -117,10 +117,10 @@ export function GuidePreviewPanel({
     >
       <div role="radiogroup" aria-label="Test by" className="flex flex-wrap gap-3 text-xs text-gray-800">
         <label className="flex items-center gap-1.5">
-          <input type="radio" name={`${id}-mode`} checked={mode === 'outlet'} onChange={() => setMode('outlet')} /> By outlet code
+          <input type="radio" name={`${id}-mode`} aria-label="Test by outlet code" checked={mode === 'outlet'} onChange={() => setMode('outlet')} /> By outlet code
         </label>
         <label className="flex items-center gap-1.5">
-          <input type="radio" name={`${id}-mode`} checked={mode === 'details'} onChange={() => setMode('details')} /> By state and programme
+          <input type="radio" name={`${id}-mode`} aria-label="Test by state and programme" checked={mode === 'details'} onChange={() => setMode('details')} /> By state and programme
         </label>
       </div>
       <form className="grid grid-cols-1 sm:grid-cols-2 gap-2 items-end" onSubmit={(e) => { e.preventDefault(); void test(); }}>

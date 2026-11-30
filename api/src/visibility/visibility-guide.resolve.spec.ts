@@ -9,6 +9,7 @@ import {
   guideImageKey,
   isGuideMediaKey,
   normalizeGuideText,
+  outletProgrammeText,
   pickGuideVersion,
   resolveExpectedPosm,
   validateGuideGrid,
@@ -311,6 +312,20 @@ describe('resolveExpectedPosm — every non-OK status, plain words', () => {
     expect(r.status).toBe('OUTLET_PROGRAMME_MISSING');
     expect(r.message).toBe('No guide yet for West Bengal — this outlet has no sub-programme set');
     expect(r.stateLabel).toBe('WB');
+  });
+
+  it('staging 2026-11-30: a sub-programme that already names the programme reads once ("Unnati Lite", never "Unnati Unnati Lite")', () => {
+    const r = resolveExpectedPosm([V1], [], { state: 'Maharashtra', programName: 'Unnati', programCategory: 'Unnati Lite' }, M0, [P1]);
+    expect(r.status).toBe('PROGRAMME_NOT_IN_GUIDE');
+    expect(r.message).toBe('No guide yet for Maharashtra / Unnati Lite');
+    expect(outletProgrammeText('Unnati', 'Unnati Lite')).toBe('Unnati Lite');
+    expect(outletProgrammeText('unnati', 'UNNATI Lite')).toBe('UNNATI Lite'); // case-insensitive
+    expect(outletProgrammeText('SAMT', 'Privilege')).toBe('SAMT Privilege'); // a bare sub-programme keeps its programme
+    expect(outletProgrammeText('TOT', 'TOT')).toBe('TOT');
+    expect(outletProgrammeText('Unnati', 'Lite')).toBe('Unnati Lite');
+    expect(outletProgrammeText('', 'Lite')).toBe('Lite');
+    expect(outletProgrammeText('Unnati', '')).toBe('Unnati');
+    expect(outletProgrammeText('Uni', 'Unnati Lite')).toBe('Uni Unnati Lite'); // word match, not a substring
   });
 
   it('PROGRAMME_NOT_IN_GUIDE — spec example "No guide yet for West Bengal / TOT" (D6)', () => {

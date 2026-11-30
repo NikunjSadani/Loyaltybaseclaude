@@ -550,4 +550,31 @@ describe('VGE — Visibility guide editor', () => {
     expect(within(hist).queryByText(/A-r3/)).not.toBeInTheDocument(); // stale page-2 reply dropped
     expect(within(hist).getAllByText(/A-r2/)).toHaveLength(1);
   });
+
+  it('VGE19 (a11y, staging 2026-11-30): state checkboxes, Test-by radios and photo-mapping dropdowns have real names', async () => {
+    const user = await renderLoaded();
+    const row = screen.getByTestId('guide-row-0');
+    // State checkboxes — named per state AND row (never just "on").
+    const bihar = await within(row).findByRole('checkbox', { name: 'Include Bihar (40) in Bihar + JH' });
+    expect(bihar).toBeChecked();
+    expect(within(row).getByRole('checkbox', { name: 'Include Jharkhand (12) in Bihar + JH' })).not.toBeChecked();
+    // "Test an outlet" radios.
+    const panel = screen.getByTestId('guide-preview');
+    expect(within(panel).getByRole('radio', { name: 'Test by outlet code' })).toBeChecked();
+    await user.click(within(panel).getByRole('radio', { name: 'Test by state and programme' }));
+    expect(within(panel).getByRole('radio', { name: 'Test by state and programme' })).toBeChecked();
+    // Photo-mapping dropdowns.
+    const card = screen.getByTestId('guide-slot-mapping');
+    await user.click(await within(card).findByLabelText('Pick the form photo for each guide photo'));
+    expect(within(card).getByRole('combobox', { name: 'Photo 1 maps to form field' })).toBeInTheDocument();
+    expect(within(card).getByRole('combobox', { name: 'Photo 2 maps to form field' })).toBeInTheDocument();
+  });
+
+  it('VGE19b (a11y): campaign state / sub-programme checkboxes are named too', async () => {
+    const user = await renderLoaded();
+    const camps = screen.getByTestId('guide-campaigns');
+    await user.click(within(camps).getByRole('button', { name: /add campaign/i }));
+    expect(await within(camps).findByRole('checkbox', { name: 'Include state Bihar (40) in the campaign' })).toBeInTheDocument();
+    expect(within(camps).getByRole('checkbox', { name: 'Include sub-programme Privilege (30) in the campaign' })).toBeInTheDocument();
+  });
 });

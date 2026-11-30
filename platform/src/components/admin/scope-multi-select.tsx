@@ -18,7 +18,7 @@ export interface ScopeOption {
 export const sameScopeValue = (a: string, b: string) => a.trim().toUpperCase() === b.trim().toUpperCase();
 
 export function ScopeMultiSelect({
-  label, options, values, onChange, staleSuffix = '(no outlets now)', hint, emptyText, disabled = false, testId,
+  label, options, values, onChange, staleSuffix = '(no outlets now)', hint, emptyText, disabled = false, testId, itemAriaLabel,
 }: {
   label: string;
   options: ScopeOption[];
@@ -32,6 +32,11 @@ export function ScopeMultiSelect({
   emptyText?: string;
   disabled?: boolean;
   testId?: string;
+  /**
+   * Optional explicit accessible name per checkbox (e.g. "Include Maharashtra (40)"). Absent → the wrapping label's text
+   * (every existing caller unchanged).
+   */
+  itemAriaLabel?(o: ScopeOption): string;
 }) {
   const id = React.useId();
   const stale = values.filter((v) => !options.some((o) => sameScopeValue(o.value, v)));
@@ -48,7 +53,8 @@ export function ScopeMultiSelect({
         {rows.length === 0 && <p className="text-xs text-gray-400">{emptyText ?? 'Nothing to choose from.'}</p>}
         {rows.map((o) => (
           <label key={o.value} className="flex items-center gap-2 text-xs text-gray-800">
-            <input type="checkbox" checked={isOn(o.value)} onChange={() => toggle(o.value)} />
+            <input type="checkbox" checked={isOn(o.value)} onChange={() => toggle(o.value)}
+              {...(itemAriaLabel ? { 'aria-label': itemAriaLabel(o) } : {})} />
             {o.label}
             {o.note && <span className="text-[11px] text-amber-700">{o.note}</span>}
           </label>

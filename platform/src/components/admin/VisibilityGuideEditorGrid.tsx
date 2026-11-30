@@ -333,6 +333,7 @@ export function VisibilityGuideEditorGrid({
                     onChange={(v) => updateRow(i, () => ({ outletStates: v }))}
                     disabled={readOnly}
                     emptyText="No in-scope outlet states found."
+                    itemAriaLabel={(o) => `Include ${o.label} in ${rowName}`}
                   />
                 ) : (
                   <PendingValues label={`Outlet states in ${rowName}`} values={row.outletStates} status={outletValuesPending ?? 'loading'} />
@@ -456,6 +457,7 @@ export function VisibilityGuideEditorGrid({
                     <label key={i} className="text-[11px] text-gray-600">
                       Photo {i + 1}
                       <select className={inputCls} value={current} disabled={readOnly}
+                        aria-label={`Photo ${i + 1} maps to form field`}
                         onChange={(e) => {
                           const value = e.target.value;
                           set((g) => {

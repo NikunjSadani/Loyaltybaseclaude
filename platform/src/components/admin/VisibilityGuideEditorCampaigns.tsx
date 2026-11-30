@@ -144,10 +144,12 @@ function CampaignForm({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <ScopeMultiSelect label="States (none ticked = all states)"
                 options={outletValues.states.map((s) => ({ value: s.value, label: `${s.value} (${s.outlets})` }))}
-                values={d.states} onChange={(v) => set({ states: v })} emptyText="No in-scope outlet states found." />
+                values={d.states} onChange={(v) => set({ states: v })} emptyText="No in-scope outlet states found."
+                itemAriaLabel={(o) => `Include state ${o.label} in the campaign`} />
               <ScopeMultiSelect label="Sub-programmes (none ticked = all)"
                 options={outletValues.subProgrammes.map((s) => ({ value: s.value, label: `${s.value} (${s.outlets})` }))}
-                values={d.subPrograms} onChange={(v) => set({ subPrograms: v })} emptyText="No sub-programmes found." />
+                values={d.subPrograms} onChange={(v) => set({ subPrograms: v })} emptyText="No sub-programmes found."
+                itemAriaLabel={(o) => `Include sub-programme ${o.label} in the campaign`} />
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
