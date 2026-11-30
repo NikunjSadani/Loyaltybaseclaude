@@ -159,13 +159,57 @@ describe('parseScratchOutletFile', () => {
     expect(parseScratchOutletFile(Buffer.from('not a spreadsheet'), NO_FORMAT).fileError).toBeTruthy();
     const many: unknown[][] = [['Outlet ID']];
     for (let i = 0; i <= SCRATCH_OUTLET_MAX_ROWS; i++) many.push([`O${i}`]);
-    expect(parseScratchOutletFile(xlsx(many), NO_FORMAT).fileError).toMatch(/limit/);
+    expect(parseScratchOutletFile(xlsx(many), NO_FORMAT).fileError).toMatch(/more than 20000 rows — the limit/);
+  });
+
+  it('zip-bomb guard: a huge sheet is read only up to limit + 1 data rows (sheetRows)', () => {
+    const many: unknown[][] = [['Outlet ID']];
+    for (let i = 0; i < SCRATCH_OUTLET_MAX_ROWS + 500; i++) many.push([`O${i}`]);
+    const p = parseScratchOutletFile(xlsx(many), NO_FORMAT);
+    expect(p.fileError).toMatch(/more than/);
+    expect(p.rowsInFile).toBe(SCRATCH_OUTLET_MAX_ROWS + 1); // stopped reading there
+    const ok: unknown[][] = [['Outlet ID']];
+    for (let i = 0; i < SCRATCH_OUTLET_MAX_ROWS; i++) ok.push([`O${i}`]);
+    const q = parseScratchOutletFile(xlsx(ok), NO_FORMAT);
+    expect(q.fileError).toBeNull();
+    expect(q.rows).toHaveLength(SCRATCH_OUTLET_MAX_ROWS); // exactly the limit still passes
+  });
+
+  it('outlet names follow the rep-typed name rule (letters, digits, spaces and . , & apostrophe - /; max 60; no URL; no 6+ digit run)', () => {
+    const p = parseScratchOutletFile(
+      xlsx([
+        ['Outlet ID', 'Outlet name'],
+        ['N1', "Sharma & Sons Kirana-Store, No. 12/B"],
+        ['N2', 'Win cash at bit.ly/x'],
+        ['N3', 'Call 98765 43210 now'],
+        ['N4', 'Shop <script>'],
+        ['N5', 'n'.repeat(61)],
+        ['N6', 'www shop'],
+        ['N7', 'शर्मा स्टोर्स'],
+        ['N8', '  Ravi    Stores  '],
+        ['N9', ''],
+      ]),
+      NO_FORMAT,
+    );
+    expect(p.rows.map((r) => [r.outletCode, r.name])).toEqual([
+      ['N1', "Sharma & Sons Kirana-Store, No. 12/B"],
+      ['N7', 'शर्मा स्टोर्स'],
+      ['N8', 'Ravi Stores'], // spaces collapsed, as for a rep-typed name
+      ['N9', null],
+    ]);
+    const why = Object.fromEntries(p.rejected.map((r) => [r.outletCode, r.reasons.join(' ')]));
+    expect(why.N2).toMatch(/link or web address/);
+    expect(why.N3).toMatch(/6 or more digits/);
+    expect(why.N4).toMatch(/only letters, numbers/);
+    expect(why.N5).toMatch(/longer than 60/);
+    expect(why.N6).toMatch(/link or web address/);
+    expect(p.rejected.every((r) => r.reasons[0].startsWith('Outlet name'))).toBe(true);
   });
 
   it('rejects over-long names / IDs', () => {
     const p = parseScratchOutletFile(xlsx([['Outlet ID', 'Outlet name'], ['X'.repeat(41), 'n'], ['Y1', 'n'.repeat(201)]]), NO_FORMAT);
     expect(p.rows).toHaveLength(0);
     expect(p.rejected[0].reasons.join()).toMatch(/40 characters/);
-    expect(p.rejected[1].reasons.join()).toMatch(/200 characters/);
+    expect(p.rejected[1].reasons.join()).toMatch(/60 characters/);
   });
 });

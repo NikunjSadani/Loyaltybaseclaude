@@ -174,7 +174,8 @@ export function parseCardsFile(buf: Buffer, clubs: ClubRef[]): ParsedCardsFile {
   const empty = (fileError: string, rowsInFile = 0): ParsedCardsFile => ({ fileError, rowsInFile, blankRows: 0, rows: [], rejected: [], sha256 });
   let data: unknown[][];
   try {
-    const wb = XLSX.read(buf, { type: 'buffer', cellDates: false });
+    // sheetRows: never materialise more than header + limit + 1 rows (zip-bomb / huge-sheet guard — audit 2026-11-30).
+    const wb = XLSX.read(buf, { type: 'buffer', cellDates: false, sheetRows: CARDS_FILE_MAX_ROWS + 2 });
     const sheet = wb.SheetNames[0];
     if (!sheet) return empty('The file has no sheet.');
     data = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets[sheet], { header: 1, defval: '', raw: true }) as unknown[][];
@@ -191,7 +192,8 @@ export function parseCardsFile(buf: Buffer, clubs: ClubRef[]): ParsedCardsFile {
   }
   if (missing.length) return empty(`The file has no ${missing.map((m) => `"${m}"`).join(', ')} column — use the template. No rows were read.`, Math.max(0, data.length - 1));
   if (data.length < 2) return empty('The file has no data rows.');
-  if (data.length - 1 > CARDS_FILE_MAX_ROWS) return empty(`The file has ${data.length - 1} rows — the limit is ${CARDS_FILE_MAX_ROWS}.`, data.length - 1);
+  // Reading stops at limit + 1 data rows, so the true count is unknown beyond that — say "more than".
+  if (data.length - 1 > CARDS_FILE_MAX_ROWS) return empty(`The file has more than ${CARDS_FILE_MAX_ROWS} rows — the limit is ${CARDS_FILE_MAX_ROWS}.`, data.length - 1);
 
   const byName = new Map(clubs.map((c) => [clubKey(c.name), c]));
   const candidates: Array<{ row: ParsedCardsRow | null; raw: RejectedCardsRow }> = [];

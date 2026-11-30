@@ -120,6 +120,16 @@ describe('parseCardsFile', () => {
     expect(parseCardsFile(xlsx([['Club', 'Denomination', 'Count']]), CLUBS).fileError).toMatch(/no data rows/);
     expect(parseCardsFile(Buffer.from('not a spreadsheet at all'), CLUBS).fileError).toBeTruthy();
   });
+  it('zip-bomb guard: a huge sheet is read only up to limit + 1 data rows (sheetRows); the limit itself passes', () => {
+    const big: unknown[][] = [['Club', 'Denomination', 'Count']];
+    for (let i = 0; i < CARDS_FILE_MAX_ROWS + 5_000; i++) big.push(['Gold', 50, 1]);
+    const f = parseCardsFile(xlsx(big), CLUBS);
+    expect(f.fileError).toMatch(/more than 1000 rows — the limit is 1000/);
+    expect(f.rowsInFile).toBe(CARDS_FILE_MAX_ROWS + 1);
+    const ok: unknown[][] = [['Club', 'Denomination', 'Count']];
+    for (let i = 0; i < CARDS_FILE_MAX_ROWS; i++) ok.push(['Gold', 50 + i, 1]);
+    expect(parseCardsFile(xlsx(ok), CLUBS).fileError).toBeNull();
+  });
   it('the template parses back (example row valid)', () => {
     const f = parseCardsFile(buildCardsTemplate(CLUBS, 'PL'), CLUBS);
     expect(f.fileError).toBeNull();

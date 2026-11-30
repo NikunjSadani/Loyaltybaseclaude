@@ -70,11 +70,17 @@ const MIXES: Array<{ name: string; mix: Array<[number, number]> }> = [
   { name: 'single amount', mix: [[25, 300]] },
 ];
 
+/**
+ * Zone bound under random slots per block (owner audit decision 2026-11-30): post-draw deviation D′ = p·m − d.
+ * Never more than one card ahead of target (D′ > −1 — a card is only served in its own block, or as a filler while
+ * the amount is behind target). Behind target by < 2 cards for ≤ 3 amounts, < 3 for 4–6 (one block for the
+ * secret slot + one for a lost collision).
+ */
 function assertBound(sim: Sim, zone: string, amounts: number) {
-  const upper = amounts <= 3 ? 1n : 2n;
+  const upper = amounts <= 3 ? 2n : 3n;
   for (const { num, S } of sim.deviations(zone)) {
     expect(num > -S).toBe(true); // D' > −1
-    expect(num < upper * S).toBe(true); // D' < 1 (≤3 amounts) / < 2 (4–6)
+    expect(num < upper * S).toBe(true); // D' < 2 (≤3 amounts) / < 3 (4–6)
   }
 }
 
@@ -100,7 +106,7 @@ describe('pickDenominations — properties (seeded)', () => {
     }
   }
 
-  it('zone sizes 1…5,000 on a large pool: −1 < D′ after every single draw; < 1 for 3 amounts, < 2 for 4–6', () => {
+  it('zone sizes 1…5,000 on a large pool: −1 < D′ after every single draw; < 2 for ≤3 amounts, < 3 for 4–6', () => {
     for (const { mix } of MIXES.slice(0, 4)) {
       const scaled = mix.map(([r, n]) => [r, n * 100] as [number, number]);
       const rng = seededRng(42 + mix.length);
@@ -162,7 +168,7 @@ describe('pickDenominations — properties (seeded)', () => {
     expect(pickDenominations(pool, 6, seededRng(5))).toEqual(pickDenominations(pool, 6, seededRng(5)));
   });
 
-  it('unpredictability smoke: first top-value position in a fresh zone spreads over draws 1–10, none > 30%', () => {
+  it('unpredictability smoke: first top-value position in a fresh zone spreads over draws 1–10, each ≤ 2× fair share', () => {
     const rng = seededRng(2026);
     const positions = new Map<number, number>();
     const zonesRun = 3000;
@@ -177,9 +183,79 @@ describe('pickDenominations — properties (seeded)', () => {
       }
     }
     const total = [...positions.values()].reduce((s, n) => s + n, 0);
-    expect(total).toBe(zonesRun); // the must-serve rule guarantees it by draw 10
-    expect(positions.size).toBeGreaterThanOrEqual(8);
-    for (const n of positions.values()) expect(n / zonesRun).toBeLessThanOrEqual(0.3);
+    expect(total).toBe(zonesRun); // one top card per block of 10 — always inside the first block
+    expect(positions.size).toBe(10);
+    for (const n of positions.values()) {
+      expect(n / zonesRun).toBeLessThanOrEqual(0.2); // ≤ 2× the fair 10%
+      expect(n / zonesRun).toBeGreaterThanOrEqual(0.05); // ≥ ½ the fair 10%
+    }
+  });
+
+  /**
+   * NEW (audit HIGH "draw predictability"): over a long zone run, the position of each top-value card INSIDE its
+   * block is ~uniform — no offset carries more than 2× (or less than ½×) its fair share, and the card always lands
+   * inside its own block. Under the old must-serve rule the top card sat on the block's last position whenever
+   * the random fill had not picked it — an observer of the issued counts could time it.
+   */
+  for (const { name, mix } of [
+    { name: '70/20/10 (block 10)', mix: [[10, 700], [50, 200], [100, 100]] as Array<[number, number]> },
+    { name: '50/30/15/5 (block 20)', mix: [[10, 500], [20, 300], [50, 150], [500, 50]] as Array<[number, number]> },
+    { name: '6 amounts (block 33⅓)', mix: [[5, 400], [10, 250], [20, 150], [50, 100], [100, 70], [500, 30]] as Array<[number, number]> },
+  ]) {
+    it(`unpredictability: top value's position within its block is ~uniform — ${name}`, () => {
+      const scaled = mix.map(([r, n]) => [r, n * 1000] as [number, number]);
+      const sim = new Sim(scaled);
+      const [topRupees, topT] = scaled.reduce((m, x) => (x[1] < m[1] ? x : m));
+      const top = BigInt(topRupees * 100);
+      const S = scaled.reduce((s, [, n]) => s + n, 0);
+      const rng = seededRng(31337 + mix.length);
+      const counts = new Map<number, number>();
+      let topCards = 0;
+      let early = 0;
+      let blockSize = 0;
+      for (let n = 1; n <= 60_000; n++) {
+        const [v] = sim.draw('Z', 1, rng);
+        if (v !== top) continue;
+        topCards++;
+        const q = sim.zones.get('Z')!.get(top)!; // q-th top card belongs to block q
+        const start = Math.ceil(((q - 1) * S) / topT); // block q = positions start+1 … end
+        const end = Math.ceil((q * S) / topT);
+        blockSize = Math.max(blockSize, end - start);
+        // Normalise to a fraction of the block so non-integer block sizes bucket evenly (10 buckets).
+        // Inside its own block, or (rarely) as a spare-position filler on the last position of the block before
+        // while still below target — never more than one card ahead.
+        expect(n >= start && n <= end).toBe(true);
+        if (n === start) {
+          early++;
+          continue;
+        }
+        const bucket = Math.floor(((n - start - 1) / (end - start)) * 10);
+        counts.set(bucket, (counts.get(bucket) ?? 0) + 1);
+      }
+      expect(topCards).toBeGreaterThan(1500);
+      expect(early / topCards).toBeLessThan(0.02);
+      expect(counts.size).toBe(10);
+      for (const c of counts.values()) {
+        expect(c / topCards).toBeLessThanOrEqual(0.2); // ≤ 2× fair share (10%)
+        expect(c / topCards).toBeGreaterThanOrEqual(0.05);
+      }
+      expect(blockSize).toBeGreaterThanOrEqual(10);
+    });
+  }
+
+  it('unpredictability: the top card is NOT pinned to the last position of its block (old must-serve tell)', () => {
+    const sim = new Sim([[10, 70_000], [50, 20_000], [100, 10_000]]);
+    const rng = seededRng(4242);
+    let last = 0;
+    let topCards = 0;
+    for (let n = 1; n <= 20_000; n++) {
+      const [v] = sim.draw('Z', 1, rng);
+      if (v !== 10000n) continue;
+      topCards++;
+      if (n % 10 === 0) last++;
+    }
+    expect(topCards).toBe(2000);
+    expect(last / topCards).toBeLessThanOrEqual(0.2); // fair share 10%
   });
 
   it('forced off-ratio is counted when an exhausted amount still has a positive deficit', () => {

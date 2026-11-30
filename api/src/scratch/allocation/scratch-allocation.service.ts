@@ -65,7 +65,8 @@ export interface MoveResult {
   /** null = the campaign pool. */
   from: PersonRef | null;
   to: PersonRef | null;
-  hops: { seq: number; from: PersonRef | null; to: PersonRef | null; count: number }[];
+  /** `kind` per hop: a re-parent retrieval carries RETRIEVE hops then ALLOCATE hops down to the caller (OQ-2′). */
+  hops: { seq: number; kind: 'ALLOCATE' | 'RETRIEVE'; from: PersonRef | null; to: PersonRef | null; count: number }[];
   /** RETRIEVE only — every level whose Received drops (OQ-2′ / OQ-13). */
   levelsDropped: { person: PersonRef; count: number }[];
   message: string;
@@ -130,8 +131,10 @@ export class ScratchAllocationService {
     if (POOL_ROLES.includes(user.role)) return { kind: 'POOL', clientId };
     if (READ_ROLES.includes(user.role)) return { kind: 'READ', clientId };
     if (SALES_ROLES.includes(user.role)) {
-      const su = await db.salesUser.findFirst({ where: { userId: user.sub, clientId, deletedAt: null }, select: { id: true } });
+      const su = await db.salesUser.findFirst({ where: { userId: user.sub, clientId, deletedAt: null }, select: { id: true, isActive: true } });
       if (!su) throw new ForbiddenException('Your sales-team profile was not found in this brand — ask your admin to add you to the hierarchy.');
+      // Same rule as redeem: an INACTIVE sales profile can neither move nor read cards (audit LOW 2026-11-30).
+      if (su.isActive === false) throw new ForbiddenException('Your sales-team profile is inactive in this brand — ask your admin to reactivate it.');
       return { kind: 'SALES', salesUserId: su.id, clientId };
     }
     throw new ForbiddenException('Your role cannot use scratch-card allocation.');
@@ -289,7 +292,7 @@ export class ScratchAllocationService {
           if (again) return again;
           let plan: ReturnType<typeof planRetrieval>;
           try {
-            plan = planRetrieval(mover, dto.fromSalesUserId, cards);
+            plan = planRetrieval(mover, dto.fromSalesUserId, cards, edges);
           } catch (e) {
             ruleToHttp(e);
           }
@@ -378,7 +381,7 @@ export class ScratchAllocationService {
       select: { id: true },
     });
     await tx.scratchAllocationHop.createMany({
-      data: m.hops.map((h, i) => ({ clientId, allocationId: alloc.id, kind: m.kind, seq: i + 1, fromSalesUserId: h.from, toSalesUserId: h.to, count: h.count })),
+      data: m.hops.map((h, i) => ({ clientId, allocationId: alloc.id, kind: h.kind ?? m.kind, seq: i + 1, fromSalesUserId: h.from, toSalesUserId: h.to, count: h.count })),
     });
     await tx.auditLog.create({
       data: {
@@ -393,7 +396,7 @@ export class ScratchAllocationService {
           fromSalesUserId: m.from,
           toSalesUserId: m.to,
           count: m.cardIds.length,
-          hops: m.hops.map((h) => ({ from: h.from, to: h.to, count: h.count })),
+          hops: m.hops.map((h) => ({ kind: h.kind ?? m.kind, from: h.from, to: h.to, count: h.count })),
         } as Prisma.InputJsonValue,
         metadata: { clientId, idempotencyKey, actorRole: user.role, assumed: user.assumed === true },
       },
@@ -453,7 +456,7 @@ export class ScratchAllocationService {
         fromSalesUserId: true,
         toSalesUserId: true,
         club: { select: { name: true } },
-        hops: { select: { seq: true, fromSalesUserId: true, toSalesUserId: true, count: true }, orderBy: { seq: 'asc' } },
+        hops: { select: { seq: true, kind: true, fromSalesUserId: true, toSalesUserId: true, count: true }, orderBy: { seq: 'asc' } },
       },
     });
     if (!a) throw new NotFoundException('Movement not found.');
@@ -462,7 +465,8 @@ export class ScratchAllocationService {
     const people = await this.people(db, clientId, [...ids]);
     const R = (id: string | null) => ScratchAllocationService.ref(id, people);
     const dropped = new Map<string, number>();
-    if (a.kind === 'RETRIEVE') for (const h of a.hops) if (h.fromSalesUserId) dropped.set(h.fromSalesUserId, (dropped.get(h.fromSalesUserId) ?? 0) + h.count);
+    // Only RETRIEVE hops drop a level — a re-parent retrieval's ALLOCATE hops (down to the caller) raise them.
+    if (a.kind === 'RETRIEVE') for (const h of a.hops) if (h.kind === 'RETRIEVE' && h.fromSalesUserId) dropped.set(h.fromSalesUserId, (dropped.get(h.fromSalesUserId) ?? 0) + h.count);
     const from = R(a.fromSalesUserId);
     const to = R(a.toSalesUserId);
     const cards = plural(a.count, `${a.club.name} card`);
@@ -479,7 +483,7 @@ export class ScratchAllocationService {
       count: a.count,
       from,
       to,
-      hops: a.hops.map((h) => ({ seq: h.seq, from: R(h.fromSalesUserId), to: R(h.toSalesUserId), count: h.count })),
+      hops: a.hops.map((h) => ({ seq: h.seq, kind: h.kind, from: R(h.fromSalesUserId), to: R(h.toSalesUserId), count: h.count })),
       levelsDropped: [...dropped.entries()].map(([id, count]) => ({ person: R(id)!, count })),
       message: replayed ? `${message} (Already done — this is the earlier result.)` : message,
     };
@@ -518,7 +522,7 @@ export class ScratchAllocationService {
     const cards = await this.claimForRetrieval(this.prisma, clientId, campaignId, q.clubId, q.fromSalesUserId, callerId, q.count, false);
     let plan: ReturnType<typeof planRetrieval>;
     try {
-      plan = planRetrieval(mover, q.fromSalesUserId, cards);
+      plan = planRetrieval(mover, q.fromSalesUserId, cards, edges);
     } catch (e) {
       ruleToHttp(e);
     }

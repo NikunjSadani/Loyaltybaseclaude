@@ -105,16 +105,62 @@ describe('planRetrieval (OQ-13)', () => {
     expect(plan.groups[0].newPath).toEqual(['N', 'Z', 'A']);
   });
 
-  it('caller NOT on the path (re-parent): whole stored path reversed incl. the pool hop; path reset to [caller]', () => {
-    const plan = planRetrieval(SALES('M'), 'X', [card(1, ['N', 'Z', 'A', 'S', 'X'])]);
+  it('caller NOT on the path (re-parent): stored path reversed to the meeting point, then ALLOCATE down to the caller', () => {
+    // X re-parented under S2 (under A). Stored path N → Z → A → S → X; S2 retrieves. Meeting point = A.
+    const e = edges();
+    e.find((n) => n.id === 'X')!.reportingToId = 'S2';
+    const plan = planRetrieval(SALES('S2'), 'X', [card(1, ['N', 'Z', 'A', 'S', 'X'])], e);
+    expect(plan.hops).toEqual([
+      { from: 'X', to: 'S', count: 1 },
+      { from: 'S', to: 'A', count: 1 },
+      { from: 'A', to: 'S2', count: 1, kind: 'ALLOCATE' },
+    ]);
+    expect(plan.groups[0]).toMatchObject({ newPath: ['N', 'Z', 'A', 'S2'], newFromPool: true, callerOnPath: false });
+    expect(plan.levelsDropped).toEqual([
+      { salesUserId: 'X', count: 1 },
+      { salesUserId: 'S', count: 1 },
+    ]); // A is the meeting point: its counts do not drop; the caller's Received rises
+  });
+
+  it('re-parent with NO live common manager, card from the pool: whole path into the pool, then pool → caller chain', () => {
+    // M is a separate top manager; X re-parented under M.
+    const e = [...edges(), { id: 'M', reportingToId: null, deletedAt: null, isActive: true }];
+    e.find((n) => n.id === 'X')!.reportingToId = 'M';
+    const plan = planRetrieval(SALES('M'), 'X', [card(1, ['N', 'Z', 'A', 'S', 'X'])], e);
     expect(plan.hops).toEqual([
       { from: 'X', to: 'S', count: 1 },
       { from: 'S', to: 'A', count: 1 },
       { from: 'A', to: 'Z', count: 1 },
       { from: 'Z', to: 'N', count: 1 },
       { from: 'N', to: null, count: 1 },
+      { from: null, to: 'M', count: 1, kind: 'ALLOCATE' },
     ]);
-    expect(plan.groups[0]).toMatchObject({ newPath: ['M'], newFromPool: false, callerOnPath: false });
+    expect(plan.groups[0]).toMatchObject({ newPath: ['M'], newFromPool: true, callerOnPath: false });
+  });
+
+  it('re-parent: a REMOVED manager on the stored path is never the meeting point (walked through)', () => {
+    const e = edges();
+    e.find((n) => n.id === 'X')!.reportingToId = 'S2';
+    e.find((n) => n.id === 'A')!.deletedAt = new Date(); // S2 still reports to the vacant A seat → Z
+    const plan = planRetrieval(SALES('S2'), 'X', [card(1, ['N', 'Z', 'A', 'S', 'X'])], e);
+    expect(plan.hops).toEqual([
+      { from: 'X', to: 'S', count: 1 },
+      { from: 'S', to: 'A', count: 1 },
+      { from: 'A', to: 'Z', count: 1 },
+      { from: 'Z', to: 'S2', count: 1, kind: 'ALLOCATE' }, // A removed ⇒ no hop through A on the way down
+    ]);
+    expect(plan.groups[0].newPath).toEqual(['N', 'Z', 'S2']);
+  });
+
+  it('legacy card not from the pool, no common manager: reversed to path[0], then path[0] → caller', () => {
+    const e = [...edges(), { id: 'M', reportingToId: null, deletedAt: null, isActive: true }];
+    e.find((n) => n.id === 'X')!.reportingToId = 'M';
+    const plan = planRetrieval(SALES('M'), 'X', [card(1, ['S', 'X'], false)], e);
+    expect(plan.hops).toEqual([
+      { from: 'X', to: 'S', count: 1 },
+      { from: 'S', to: 'M', count: 1, kind: 'ALLOCATE' },
+    ]);
+    expect(plan.groups[0]).toMatchObject({ newPath: ['S', 'M'], newFromPool: false });
   });
 
   it('pool operator: whole path back to the pool, path emptied', () => {
@@ -177,23 +223,75 @@ describe('computeBalances', () => {
     expect(b.get(POOL_KEY)!.get('c1')).toMatchObject({ allocated: 100 });
   });
 
-  it('re-parent between allocation and retrieval changes nothing for the original path (OQ-13)', () => {
-    const alloc = allocationHops(SALES('A'), ['S', 'X'], 5);
-    // X is moved under S2 afterwards; S2 retrieves 2 — S2 is not on the stored path ⇒ whole path reversed.
-    const plan = planRetrieval(SALES('S2'), 'X', [
-      { id: 'a', cardNumber: 'PL-1', allocPath: ['A', 'S', 'X'], allocFromPool: false },
-      { id: 'b', cardNumber: 'PL-2', allocPath: ['A', 'S', 'X'], allocFromPool: false },
-    ]);
-    const b = computeBalances({
-      hops: [...hopsAgg('ALLOCATE', alloc), ...hopsAgg('RETRIEVE', plan.hops)],
-      held: [],
-      redeemed: [],
-      edges: edges(),
-    });
+  /**
+   * Invariants (audit MEDIUM 2026-11-30, OQ-2′): for every sales user and club, Received − Allocated = Held +
+   * Self-redeemed; for the pool, Allocated-from-pool = cards HELD + ISSUED (so In-pool + Allocated-from-pool =
+   * cards in the club).
+   */
+  function assertInvariants(b: ReturnType<typeof computeBalances>, held: Record<string, number>, redeemed: Record<string, number>) {
+    const users = new Set([...b.keys()].filter((k) => k !== POOL_KEY));
+    for (const id of [...Object.keys(held), ...Object.keys(redeemed)]) users.add(id);
+    for (const id of users) {
+      const c = b.get(id)?.get('c1') ?? { received: 0, allocated: 0 };
+      expect({ id, net: c.received - c.allocated }).toEqual({ id, net: (held[id] ?? 0) + (redeemed[id] ?? 0) });
+    }
+    const outside = Object.values(held).reduce((s, n) => s + n, 0) + Object.values(redeemed).reduce((s, n) => s + n, 0);
+    expect(b.get(POOL_KEY)?.get('c1')?.allocated ?? 0).toBe(outside);
+  }
+  const asAgg = (hops: { from: string | null; to: string | null; count: number; kind?: 'ALLOCATE' | 'RETRIEVE' }[]): HopAggregate[] =>
+    hops.map((h) => ({ clubId: 'c1', kind: h.kind ?? 'RETRIEVE', from: h.from, to: h.to, count: h.count }));
+
+  it('re-parent retrieval: cards accounted as RECEIVED by the retrieving manager; invariants hold (OQ-2′, OQ-13)', () => {
+    // pool → N (10); N → Z → A → S → X (5); X moves under S2; S2 retrieves 2.
+    const poolIn = allocationHops(POOL, ['N'], 10);
+    const alloc = allocationHops(SALES('N'), ['Z', 'A', 'S', 'X'], 5);
+    const e = edges();
+    e.find((n) => n.id === 'X')!.reportingToId = 'S2';
+    const plan = planRetrieval(
+      SALES('S2'),
+      'X',
+      ['a', 'b'].map((id, i) => ({ id, cardNumber: `PL-${i}`, allocPath: ['N', 'Z', 'A', 'S', 'X'], allocFromPool: true })),
+      e,
+    );
+    const b = computeBalances({ hops: [...hopsAgg('ALLOCATE', poolIn), ...hopsAgg('ALLOCATE', alloc), ...asAgg(plan.hops)], held: [], redeemed: [], edges: e });
     expect(b.get('S')!.get('c1')).toMatchObject({ received: 3, allocated: 3 });
     expect(b.get('X')!.get('c1')).toMatchObject({ received: 3 });
-    expect(b.get('A')!.get('c1')).toMatchObject({ allocated: 3 });
-    expect(b.get('S2')?.get('c1')?.received ?? 0).toBe(0); // caller's Held rises from card rows, Received not inflated
+    expect(b.get('A')!.get('c1')).toMatchObject({ received: 5, allocated: 5 }); // meeting point: unchanged
+    expect(b.get('S2')!.get('c1')).toMatchObject({ received: 2, allocated: 0 }); // the retrieving manager received them
+    assertInvariants(b, { N: 5, X: 3, S2: 2 }, {});
+  });
+
+  it('re-parent retrieval with no common manager (via the pool) keeps the pool tile reconciled', () => {
+    const e = [...edges(), { id: 'M', reportingToId: null, deletedAt: null, isActive: true }];
+    e.find((n) => n.id === 'X')!.reportingToId = 'M';
+    const poolIn = allocationHops(POOL, ['N', 'Z', 'A', 'S', 'X'], 6);
+    const plan = planRetrieval(
+      SALES('M'),
+      'X',
+      ['a', 'b', 'c', 'd'].map((id, i) => ({ id, cardNumber: `PL-${i}`, allocPath: ['N', 'Z', 'A', 'S', 'X'], allocFromPool: true })),
+      e,
+    );
+    const b = computeBalances({ hops: [...hopsAgg('ALLOCATE', poolIn), ...asAgg(plan.hops)], held: [], redeemed: [], edges: e });
+    expect(b.get('M')!.get('c1')).toMatchObject({ received: 4, allocated: 0 });
+    expect(b.get(POOL_KEY)!.get('c1')).toMatchObject({ allocated: 6 }); // 6 out − 4 back + 4 out again
+    assertInvariants(b, { X: 2, M: 4 }, {});
+  });
+
+  it('invariants after allocate + on-path retrieve + redemption', () => {
+    const poolIn = allocationHops(POOL, ['N'], 20);
+    const alloc = allocationHops(SALES('N'), allocationChain(SALES('N'), 'X', edges()), 10);
+    const plan = planRetrieval(
+      SALES('A'),
+      'X',
+      Array.from({ length: 3 }, (_, i) => ({ id: `c${i}`, cardNumber: `PL-${i}`, allocPath: ['N', 'Z', 'A', 'S', 'X'], allocFromPool: true })),
+    );
+    const b = computeBalances({
+      hops: [...hopsAgg('ALLOCATE', poolIn), ...hopsAgg('ALLOCATE', alloc), ...asAgg(plan.hops)],
+      held: [],
+      redeemed: [{ salesUserId: 'X', clubId: 'c1', count: 2 }],
+      edges: edges(),
+    });
+    assertInvariants(b, { N: 10, A: 3, X: 5 }, { X: 2 });
   });
 
   it('self- and team-redeemed (team = everyone below today, removed reps included)', () => {

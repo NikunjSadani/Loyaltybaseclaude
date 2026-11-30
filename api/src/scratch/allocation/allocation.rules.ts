@@ -24,6 +24,12 @@ export interface HopSpec {
   from: string | null;
   to: string | null;
   count: number;
+  /**
+   * The hop's own kind when it differs from its movement's kind — a re-parent retrieval stores RETRIEVE hops (the
+   * old path reversed) followed by ALLOCATE hops (down to the retrieving manager) under ONE RETRIEVE movement.
+   * Omitted => the movement's kind.
+   */
+  kind?: 'ALLOCATE' | 'RETRIEVE';
 }
 
 interface EdgeNode extends SalesUserEdge {
@@ -92,9 +98,12 @@ export interface RetrievalGroup {
   /** The card's allocPath after the retrieval (ends at the retrieving manager; empty when back in the pool). */
   newPath: string[];
   newFromPool: boolean;
-  /** The reverse hops for every card of this group (holder → … → caller, or the whole stored path → pool). */
+  /**
+   * The hops for every card of this group: RETRIEVE hops (holder → … → caller, or the old stored path reversed up
+   * to the meeting point) and — re-parent case only — ALLOCATE hops (meeting point → … → caller, `kind: 'ALLOCATE'`).
+   */
   hops: HopSpec[];
-  /** True when the caller is on the card's stored path (segment reversal), false for a whole-path reversal. */
+  /** True when the caller is on the card's stored path (segment reversal), false for a re-parent / pool retrieval. */
   callerOnPath: boolean;
 }
 
@@ -107,14 +116,25 @@ export interface RetrievalPlan {
 }
 
 /**
- * OQ-13 — plan a retrieval from the cards' STORED paths, never today's reporting chain:
+ * OQ-13 + OQ-2′ — plan a retrieval from the cards' STORED paths, never today's reporting chain:
  * - SalesUser caller ON a card's path ⇒ reverse the segment holder → … → caller; path truncated to end at the caller.
- * - caller NOT on the path (became the manager after a re-parent) or a pool operator ⇒ reverse the WHOLE stored path
- *   (plus the pool hop when `allocFromPool`); path reset to `[caller]` (SalesUser) or `[]` (pool).
- * Cards with identical reversal segments are grouped into ONE set of hop rows with the group's count.
+ * - SalesUser caller NOT on the path (became the manager after a re-parent) ⇒ the cards still LAND WITH THE CALLER
+ *   and are accounted as received by them (audit fix 2026-11-30). The "meeting point" is the deepest LIVE person on
+ *   the stored path who is also above the caller today:
+ *     · meeting point found ⇒ RETRIEVE hops reverse the stored path holder → … → meeting point, then ALLOCATE hops
+ *       meeting point → (today's live chain) → caller. Path = stored path up to the meeting point + that chain.
+ *     · none, card came from the pool ⇒ RETRIEVE the whole stored path into the pool, then ALLOCATE pool → caller's
+ *       whole live chain from the top (exactly like a pool allocation to the caller). Path = that chain, fromPool.
+ *     · none, card did NOT come from the pool (legacy rows only) ⇒ RETRIEVE up to path[0], then ALLOCATE
+ *       path[0] → caller. Path = [path[0], caller].
+ *   Invariants this keeps (asserted by the specs): per user per club, Received − Allocated = Held + Self-redeemed;
+ *   pool: Allocated-from-pool = cards HELD + ISSUED, so In-pool + Allocated-from-pool = cards in the club.
+ * - Pool operator ⇒ reverse the WHOLE stored path (plus the pool hop when `allocFromPool`); path reset to `[]`.
+ * `edges` (today's tree, deleted included) is required for the re-parent case.
+ * Cards with identical hop sequences are grouped into ONE set of hop rows with the group's count.
  * A card whose stored path does not end at its holder is refused loudly (provenance broken — never guessed).
  */
-export function planRetrieval(actor: AllocationActor, holderId: string, cards: RetrievalCard[]): RetrievalPlan {
+export function planRetrieval(actor: AllocationActor, holderId: string, cards: RetrievalCard[], edges: EdgeNode[] = []): RetrievalPlan {
   const callerId = actor.kind === 'SALES' ? actor.salesUserId : null;
   const bad = cards.filter((c) => c.allocPath.length === 0 || c.allocPath[c.allocPath.length - 1] !== holderId);
   if (bad.length > 0) {
@@ -123,6 +143,30 @@ export function planRetrieval(actor: AllocationActor, holderId: string, cards: R
       `These cards have no consistent allocation record and were not moved: ${bad.map((c) => c.cardNumber).join(', ')}. Ask Gifsy to check them.`,
     );
   }
+  const byId = new Map(edges.map((e) => [e.id, e]));
+  const live = (id: string) => byId.has(id) && byId.get(id)!.deletedAt == null;
+  /** Today's chain above the caller, direct manager first (deleted included — walked through). */
+  const callerAbove = callerId ? managerChainOf(callerId, edges) : [];
+  /** Live people strictly between `top` (exclusive; null = from the very top) and the caller, top → bottom, + caller. */
+  const chainDownTo = (top: string | null): string[] => {
+    const cut = top == null ? callerAbove : callerAbove.slice(0, callerAbove.indexOf(top));
+    return [...cut.filter(live).reverse(), callerId!];
+  };
+  const reverse = (path: string[], downToIdx: number): HopSpec[] => {
+    const hops: HopSpec[] = [];
+    for (let i = path.length - 1; i > downToIdx; i--) hops.push({ from: path[i], to: path[i - 1], count: 1 });
+    return hops;
+  };
+  const down = (from: string | null, chain: string[]): HopSpec[] => {
+    const hops: HopSpec[] = [];
+    let prev = from;
+    for (const id of chain) {
+      hops.push({ from: prev, to: id, count: 1, kind: 'ALLOCATE' });
+      prev = id;
+    }
+    return hops;
+  };
+
   const byKey = new Map<string, RetrievalGroup>();
   for (const c of cards) {
     const path = c.allocPath;
@@ -132,18 +176,40 @@ export function planRetrieval(actor: AllocationActor, holderId: string, cards: R
     let newPath: string[];
     let newFromPool: boolean;
     if (onPath) {
-      hops = [];
-      for (let i = path.length - 1; i > idx; i--) hops.push({ from: path[i], to: path[i - 1], count: 1 });
+      hops = reverse(path, idx);
       newPath = path.slice(0, idx + 1);
       newFromPool = c.allocFromPool;
-    } else {
-      hops = [];
-      for (let i = path.length - 1; i > 0; i--) hops.push({ from: path[i], to: path[i - 1], count: 1 });
+    } else if (!callerId) {
+      hops = reverse(path, 0);
       if (c.allocFromPool) hops.push({ from: path[0], to: null, count: 1 });
-      newPath = callerId ? [callerId] : [];
+      newPath = [];
       newFromPool = false;
+    } else {
+      // Re-parent: the deepest live person on the stored path who is above the caller today.
+      let meet = -1;
+      for (let i = path.length - 2; i >= 0; i--) {
+        if (live(path[i]) && callerAbove.includes(path[i])) {
+          meet = i;
+          break;
+        }
+      }
+      if (meet >= 0) {
+        const chain = chainDownTo(path[meet]);
+        hops = [...reverse(path, meet), ...down(path[meet], chain)];
+        newPath = [...path.slice(0, meet + 1), ...chain];
+        newFromPool = c.allocFromPool;
+      } else if (c.allocFromPool) {
+        const chain = chainDownTo(null);
+        hops = [...reverse(path, 0), { from: path[0], to: null, count: 1 }, ...down(null, chain)];
+        newPath = chain;
+        newFromPool = true;
+      } else {
+        hops = [...reverse(path, 0), ...down(path[0], [callerId])];
+        newPath = [path[0], callerId];
+        newFromPool = false;
+      }
     }
-    const key = `${onPath ? 1 : 0}|${newFromPool ? 1 : 0}|${newPath.join(',')}|${hops.map((h) => `${h.from}>${h.to}`).join(',')}`;
+    const key = `${onPath ? 1 : 0}|${newFromPool ? 1 : 0}|${newPath.join(',')}|${hops.map((h) => `${h.kind ?? ''}:${h.from}>${h.to}`).join(',')}`;
     const g = byKey.get(key);
     if (g) {
       g.cardIds.push(c.id);
@@ -155,7 +221,7 @@ export function planRetrieval(actor: AllocationActor, holderId: string, cards: R
   const groups = [...byKey.values()];
   const hops = groups.flatMap((g) => g.hops.map((h) => ({ ...h })));
   const dropped = new Map<string, number>();
-  for (const h of hops) if (h.from) dropped.set(h.from, (dropped.get(h.from) ?? 0) + h.count);
+  for (const h of hops) if (h.from && h.kind !== 'ALLOCATE') dropped.set(h.from, (dropped.get(h.from) ?? 0) + h.count);
   return { groups, hops, levelsDropped: [...dropped.entries()].map(([salesUserId, count]) => ({ salesUserId, count })) };
 }
 

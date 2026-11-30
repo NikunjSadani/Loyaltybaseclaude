@@ -58,6 +58,16 @@ describe('ScratchAllocationService — access', () => {
     await expect(svc.actor(u('RETAILER'))).rejects.toBeInstanceOf(ForbiddenException);
   });
 
+  it('refuses an INACTIVE sales profile (isActive=false) like redeem does — no move, no read', async () => {
+    const prisma = makePrisma();
+    prisma.salesUser.findFirst = jest.fn(async () => ({ id: 'su-asm', isActive: false }));
+    const svc = new ScratchAllocationService(prisma);
+    await expect(svc.actor(u('SALES_ASM'))).rejects.toThrow(/inactive/);
+    await expect(svc.allocate(u('SALES_ASM'), 'camp1', ALLOC)).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(svc.team(u('SALES_ASM'), 'camp1')).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
   it('MIS cannot allocate or retrieve (read-only)', async () => {
     const svc = new ScratchAllocationService(makePrisma());
     await expect(svc.allocate(u('MIS_USER'), 'camp1', ALLOC)).rejects.toThrow(/Read-only/);

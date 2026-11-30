@@ -1,7 +1,7 @@
 /**
  * WP-W4 — scratch-card allocation / retrieval × REAL Postgres (SCRATCH-CARD-MODULE-DESIGN.md §4.5, §4.6, §9.2).
  * Proves on the real schema + SQL: per-card allocPath + hop rows, the OQ-2′ worked check, OQ-13 original-path
- * reversal after a re-parent, M3 retrieval from a removed rep + the removed-holders count, OQ-14 refusal, all-or-
+ * reversal after a re-parent (cards RECEIVED by the retrieving manager — OQ-2′), pool/per-user reconciliation, M3 retrieval from a removed rep + the removed-holders count, OQ-14 refusal, all-or-
  * nothing under parallel requests (FOR UPDATE SKIP LOCKED), and the idempotency re-check / P2002 replay.
  *
  * HOW TO RUN (never against a shared DB — the harness refuses non-localhost hosts and never reads DATABASE_URL):
@@ -87,7 +87,7 @@ d(`Scratch allocation × real Postgres (W4) [${MODE ?? 'skipped'}]`, () => {
         clientId: t, campaignId: campaign.id, clubId: club.id, stockBatchId: batch.id, cardNumber: `PL-${String(i).padStart(8, '0')}`,
       })),
     });
-    return { t, ids, jwt, admin, campaignId: campaign.id, clubId: club.id };
+    return { t, ids, jwt, admin, campaignId: campaign.id, clubId: club.id, mk };
   }
 
   const key = () => `k-${rid()}-${rid()}`;
@@ -121,28 +121,64 @@ d(`Scratch allocation × real Postgres (W4) [${MODE ?? 'skipped'}]`, () => {
     const back = await prisma.scratchCard.findMany({ where: { holderSalesUserId: w.ids.N, allocPath: { has: w.ids.X } } });
     expect(back).toHaveLength(0); // retrieved cards' paths truncated at N
     expect(await prisma.auditLog.count({ where: { entityType: 'ScratchAllocation', metadata: { path: ['clientId'], equals: w.t } } })).toBe(3);
+    await reconcile(w, 40);
   });
 
-  it('OQ-13: re-parent between allocation and retrieval — whole stored path reversed, no negatives', async () => {
+  /**
+   * Pool / per-user reconciliation (audit MEDIUM 2026-11-30): for every sales user, Received − Allocated = Held +
+   * Self-redeemed; for the pool, In-pool + Allocated-from-pool = cards in the club.
+   */
+  const reconcile = async (w: W, totalCards: number) => {
+    const team = await svc.team(w.admin, w.campaignId);
+    const pool = team.pool![w.clubId];
+    expect(pool.inPool + pool.allocatedFromPool).toBe(totalCards);
+    for (const m of [...team.members, ...team.removedHolders]) {
+      const b = m.balances[w.clubId];
+      expect({ id: m.id, net: b.received - b.allocated }).toEqual({ id: m.id, net: b.held + b.selfRedeemed });
+    }
+  };
+
+  it('OQ-13 + OQ-2′: re-parent between allocation and retrieval — old path reversed to the meeting point, cards RECEIVED by the retriever', async () => {
     const w = await world();
     await svc.allocate(w.admin, w.campaignId, { idempotencyKey: key(), clubId: w.clubId, toSalesUserId: w.ids.N, count: 10 });
     await svc.allocate(w.jwt.N, w.campaignId, { idempotencyKey: key(), clubId: w.clubId, toSalesUserId: w.ids.X, count: 5 });
     await prisma.salesUser.update({ where: { id: w.ids.X }, data: { reportingToId: w.ids.S2 } }); // X moves under S2
+    const preview = await svc.previewRetrieval(w.jwt.S2, w.campaignId, { clubId: w.clubId, fromSalesUserId: w.ids.X, count: 2 });
+    expect(preview.levelsDropped.map((l) => l.person.id)).toEqual([w.ids.X, w.ids.S]);
     const r = await svc.retrieve(w.jwt.S2, w.campaignId, { idempotencyKey: key(), clubId: w.clubId, fromSalesUserId: w.ids.X, count: 2 });
-    expect(r.levelsDropped.map((l) => l.person.id)).toEqual([w.ids.X, w.ids.S, w.ids.A, w.ids.Z, w.ids.N]);
+    expect(r.levelsDropped.map((l) => l.person.id)).toEqual([w.ids.X, w.ids.S]);
+    expect(r.hops.map((h) => [h.kind, h.from?.id ?? null, h.to?.id ?? null])).toEqual([
+      ['RETRIEVE', w.ids.X, w.ids.S],
+      ['RETRIEVE', w.ids.S, w.ids.A],
+      ['ALLOCATE', w.ids.A, w.ids.S2],
+    ]);
     expect(await heldBy(w, w.ids.S2)).toBe(2);
     const moved = await prisma.scratchCard.findMany({ where: { holderSalesUserId: w.ids.S2 } });
-    expect(moved.every((c) => c.allocPath.length === 1 && c.allocPath[0] === w.ids.S2 && !c.allocFromPool)).toBe(true);
-    for (const id of [w.ids.Z, w.ids.A, w.ids.S]) {
-      const b = await bal(w, w.admin, id);
-      expect(b).toMatchObject({ received: 3, allocated: 3 });
-    }
+    expect(moved.every((c) => c.allocFromPool && c.allocPath.join() === [w.ids.N, w.ids.Z, w.ids.A, w.ids.S2].join())).toBe(true);
+    for (const id of [w.ids.Z, w.ids.A]) expect(await bal(w, w.admin, id)).toMatchObject({ received: 5, allocated: 5 });
+    expect(await bal(w, w.admin, w.ids.S)).toMatchObject({ received: 3, allocated: 3 });
     expect(await bal(w, w.admin, w.ids.X)).toMatchObject({ received: 3, held: 3 });
-    expect(await bal(w, w.admin, w.ids.S2)).toMatchObject({ received: 0, held: 2 });
-    // S2 can now pass them on (path [S2, X2])
+    expect(await bal(w, w.admin, w.ids.S2)).toMatchObject({ received: 2, allocated: 0, held: 2 }); // received by the retriever
+    await reconcile(w, 40);
+    // S2 can now pass them on — and retrieve them back on-path later
     await svc.allocate(w.jwt.S2, w.campaignId, { idempotencyKey: key(), clubId: w.clubId, toSalesUserId: w.ids.X2, count: 2 });
     const c = await prisma.scratchCard.findFirst({ where: { holderSalesUserId: w.ids.X2 } });
-    expect(c!.allocPath).toEqual([w.ids.S2, w.ids.X2]);
+    expect(c!.allocPath).toEqual([w.ids.N, w.ids.Z, w.ids.A, w.ids.S2, w.ids.X2]);
+    await reconcile(w, 40);
+  });
+
+  it('OQ-2′: re-parent under a manager with NO common live manager — via the pool, pool tile still reconciles', async () => {
+    const w = await world();
+    await w.mk('M', null, 'SALES_HO'); // a second top manager
+    await svc.allocate(w.admin, w.campaignId, { idempotencyKey: key(), clubId: w.clubId, toSalesUserId: w.ids.X, count: 6 });
+    await prisma.salesUser.update({ where: { id: w.ids.X }, data: { reportingToId: w.ids.M } });
+    const r = await svc.retrieve(w.jwt.M, w.campaignId, { idempotencyKey: key(), clubId: w.clubId, fromSalesUserId: w.ids.X, count: 4 });
+    expect(r.levelsDropped.map((l) => l.person.id)).toEqual([w.ids.X, w.ids.S, w.ids.A, w.ids.Z, w.ids.N]);
+    expect(r.hops.at(-1)).toMatchObject({ kind: 'ALLOCATE', from: null, to: { id: w.ids.M } });
+    expect(await bal(w, w.admin, w.ids.M)).toMatchObject({ received: 4, allocated: 0, held: 4 });
+    const pool = (await svc.team(w.admin, w.campaignId)).pool![w.clubId];
+    expect(pool).toEqual({ inPool: 34, allocatedFromPool: 6 });
+    await reconcile(w, 40);
   });
 
   it('M3: cards on a REMOVED rep — counted on the tile, retrievable by a manager above and by HO (to the pool); never allocatable to them', async () => {
@@ -170,6 +206,7 @@ d(`Scratch allocation × real Postgres (W4) [${MODE ?? 'skipped'}]`, () => {
     // A: pool→N→Z→A→S→X (6); A retrieved 4 (segment X→S→A); HO retrieved 2 (whole path back to the pool).
     expect(await bal(w, w.admin, w.ids.A)).toMatchObject({ received: 4, allocated: 0, held: 4 });
     expect(await bal(w, w.admin, w.ids.N)).toMatchObject({ received: 4, allocated: 4, held: 0 });
+    await reconcile(w, 40);
   });
 
   it('refusals: self, outside downline, short stock (nothing moves), OQ-14 closed, cross-tenant', async () => {

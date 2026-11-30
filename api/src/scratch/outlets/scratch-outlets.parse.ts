@@ -15,6 +15,7 @@ import * as XLSX from 'xlsx';
 import { aoaToSheetSafe } from '../../common/xlsx';
 import { normaliseHeader, outletKeyOf, parsePhoneCell } from '../../off-portal-payments/off-portal-payments.parse';
 import { describeOutletIdFormat, outletIdSamplesOf } from '../setup/outlet-id-format';
+import { checkOutletName, OUTLET_NAME_MAX_CHARS as REDEEM_OUTLET_NAME_MAX_CHARS } from '../redeem/redeem.rules';
 
 export const SCRATCH_OUTLET_TEMPLATE_HEADERS = ['Outlet ID', 'Outlet name', 'Mobile', 'Zone'] as const;
 
@@ -22,7 +23,12 @@ export const SCRATCH_OUTLET_TEMPLATE_HEADERS = ['Outlet ID', 'Outlet name', 'Mob
 export const SCRATCH_OUTLET_MAX_ROWS = 20_000;
 /** Hard ceiling on an outlet ID even when the campaign sets no format (the format's own max is ≤ 40). */
 export const OUTLET_ID_MAX_CHARS = 40;
-export const OUTLET_NAME_MAX_CHARS = 200;
+/**
+ * Outlet names in the upload follow the SAME rule as a rep-typed name (security audit 2026-11-30 — the name is shown
+ * on the outlet's own page): letters, digits, spaces and . , & ' - /, at most 60 characters, no web address, no run
+ * of 6+ digits. One rule, imported from redeem (`checkOutletName`), so the two can never drift.
+ */
+export const OUTLET_NAME_MAX_CHARS = REDEEM_OUTLET_NAME_MAX_CHARS;
 export const ZONE_MAX_CHARS = 100;
 /** Extra (reference) columns kept per row. */
 const EXTRA_MAX_COLUMNS = 20;
@@ -111,7 +117,7 @@ export function buildScratchOutletTemplate(fmt: OutletIdFormatSource): Buffer {
   const help = aoaToSheetSafe([
     ['Column', 'Required?', 'What to enter'],
     ['Outlet ID', 'Yes', `The outlet's ID. Upper / lower case does not matter (abc12 = ABC12). Each ID once per file.${hint ? ` Format for this campaign: ${hint}.` : ''}`],
-    ['Outlet name', 'No', 'When given, reps see this name and cannot change it. Blank → the rep may type a name.'],
+    ['Outlet name', 'No', `When given, reps see this name and cannot change it. Up to ${OUTLET_NAME_MAX_CHARS} characters: letters, numbers, spaces and . , & ' - / only — no web address, no phone or account numbers (6+ digits in a row). Blank → the rep may type a name.`],
     ['Mobile', 'No', "10-digit mobile. When given, the outlet's OTP can ONLY go to this number. Blank on an existing outlet keeps its current mobile."],
     ['Zone', 'No', 'Reference only.'],
     ['Other columns', 'No', 'Kept as reference against the outlet (up to 20 columns).'],
@@ -166,7 +172,8 @@ export function parseScratchOutletFile(buf: Buffer, fmt: OutletIdFormat): Parsed
   });
   let data: unknown[][];
   try {
-    const wb = XLSX.read(buf, { type: 'buffer', cellDates: false });
+    // sheetRows: never materialise more than header + limit + 1 rows (zip-bomb / huge-sheet guard — audit 2026-11-30).
+    const wb = XLSX.read(buf, { type: 'buffer', cellDates: false, sheetRows: SCRATCH_OUTLET_MAX_ROWS + 2 });
     const sheet = wb.SheetNames[0];
     if (!sheet) return empty('The file has no sheet.');
     data = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets[sheet], { header: 1, defval: '', raw: true }) as unknown[][];
@@ -181,7 +188,8 @@ export function parseScratchOutletFile(buf: Buffer, fmt: OutletIdFormat): Parsed
   if (col.outletCode < 0) return empty('The file has no "Outlet ID" column — use the template. No rows were read.', Math.max(0, data.length - 1));
   if (data.length < 2) return empty('The file has no data rows.');
   if (data.length - 1 > SCRATCH_OUTLET_MAX_ROWS) {
-    return empty(`The file has ${data.length - 1} rows — the limit is ${SCRATCH_OUTLET_MAX_ROWS} per upload. Split the file.`, data.length - 1);
+    // Reading stops at limit + 1 data rows, so the true count is unknown beyond that — say "more than".
+    return empty(`The file has more than ${SCRATCH_OUTLET_MAX_ROWS} rows — the limit is ${SCRATCH_OUTLET_MAX_ROWS} per upload. Split the file.`, data.length - 1);
   }
   const known = new Set(Object.values(col).filter((i) => i >= 0));
   const extraCols = header
@@ -205,7 +213,9 @@ export function parseScratchOutletFile(buf: Buffer, fmt: OutletIdFormat): Parsed
     // A numeric ID cell (e.g. 100234) must not become "100234.0" or 1.00234e5.
     const rawCode = cell(row, 'outletCode');
     const outletCode = typeof rawCode === 'number' && Number.isInteger(rawCode) ? String(rawCode) : str(rawCode);
-    const name = str(cell(row, 'name'));
+    const rawName = str(cell(row, 'name'));
+    const checkedName = checkOutletName(rawName);
+    const name = 'name' in checkedName ? (checkedName.name ?? '') : rawName;
     const zone = str(cell(row, 'zone'));
     if (!outletCode) reasons.push('Outlet ID is required');
     else if (outletCode.length > OUTLET_ID_MAX_CHARS) reasons.push(`Outlet ID is longer than ${OUTLET_ID_MAX_CHARS} characters`);
@@ -213,7 +223,7 @@ export function parseScratchOutletFile(buf: Buffer, fmt: OutletIdFormat): Parsed
       const bad = checkOutletIdFormat(outletCode, fmt);
       if (bad) reasons.push(bad);
     }
-    if (name.length > OUTLET_NAME_MAX_CHARS) reasons.push(`Outlet name is longer than ${OUTLET_NAME_MAX_CHARS} characters`);
+    if ('error' in checkedName) reasons.push(`Outlet name "${rawName.slice(0, 80)}": ${checkedName.error}`);
     if (zone.length > ZONE_MAX_CHARS) reasons.push(`Zone is longer than ${ZONE_MAX_CHARS} characters`);
     const phone = parsePhoneCell(cell(row, 'mobile'));
     if ('error' in phone) reasons.push(`Mobile "${str(cell(row, 'mobile'))}" is not a 10-digit mobile number`);

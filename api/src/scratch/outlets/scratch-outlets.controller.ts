@@ -11,6 +11,7 @@ import {
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { LimitedFileInterceptor, SPREADSHEET_UPLOAD_MAX_BYTES } from '../../common/upload-limits';
 import { CurrentUser, JwtPayload } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
@@ -19,6 +20,12 @@ import { ScratchOutletListQueryDto, ScratchOutletLookupQueryDto } from './dto/sc
 import { ScratchFeatureGuard } from '../scratch-feature.guard';
 
 const XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+/**
+ * Outlet lookup: 60 per minute per rep (owner audit decision 2026-11-30) — keyed per signed-in user by the global
+ * IdentityThrottlerGuard, like the redeem steps. Stops a rep (or a stolen session) from enumerating the outlet list.
+ */
+export const SCRATCH_OUTLET_LOOKUP_THROTTLE = { default: { limit: 60, ttl: 60_000 } };
 
 /**
  * Scratch cards — outlet-list setup (WP-W2, design §5.1). GIFSY_ADMIN assumed into the client only (D8, OQ-4).
@@ -69,7 +76,7 @@ export class ScratchOutletsSetupController {
   }
 }
 
-/** Redeem-form outlet lookup (design §4.1 / §5.2) — SALES only; tenant + campaign scoped; mobiles masked. ScratchFeatureGuard. */
+/** Redeem-form outlet lookup (design §4.1 / §5.2) — SALES only; tenant + campaign scoped; 60/min per rep. ScratchFeatureGuard. */
 @Controller('scratch/campaigns/:campaignId/outlets')
 @UseGuards(ScratchFeatureGuard)
 export class ScratchOutletsLookupController {
@@ -77,6 +84,7 @@ export class ScratchOutletsLookupController {
 
   @Get('lookup')
   @Roles(...SCRATCH_SALES_ROLES)
+  @Throttle(SCRATCH_OUTLET_LOOKUP_THROTTLE)
   lookup(@CurrentUser() user: JwtPayload, @Param('campaignId') campaignId: string, @Query() q: ScratchOutletLookupQueryDto) {
     return this.svc.lookup(user, campaignId, q.code);
   }

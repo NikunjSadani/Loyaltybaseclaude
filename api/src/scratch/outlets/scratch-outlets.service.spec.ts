@@ -70,6 +70,12 @@ describe('ScratchOutletsService — access', () => {
     expect(Reflect.getMetadata('roles', ScratchOutletsSetupController)).toEqual(['GIFSY_ADMIN']);
   });
 
+  it('outlet lookup is throttled at 60 per minute (per signed-in rep via IdentityThrottlerGuard — audit 2026-11-30)', () => {
+    const handler = ScratchOutletsLookupController.prototype.lookup;
+    expect(Reflect.getMetadata('THROTTLER:LIMITdefault', handler)).toBe(60);
+    expect(Reflect.getMetadata('THROTTLER:TTLdefault', handler)).toBe(60_000);
+  });
+
   it('the guard is resolvable in the outlets module (listed in its providers)', () => {
     const providers = Reflect.getMetadata('providers', ScratchOutletsModule) as unknown[];
     expect(providers).toContain(ScratchFeatureGuard);
