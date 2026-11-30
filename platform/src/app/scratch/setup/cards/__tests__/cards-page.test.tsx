@@ -187,4 +187,18 @@ describe('cards page', () => {
     expect(await screen.findByText(/Batch cancelled — 10 cards removed from the pool\./)).toBeInTheDocument();
     expect(JSON.parse(posts(`${BASE}/batches/b2/cancel`)[0][1]!.body as string)).toEqual({ reason: 'typo in count' });
   });
+
+  it('CP7 gone live: every open batch shows the gone-live reason and its Cancel is disabled; the rule is stated up front', async () => {
+    const GONE = "This campaign has gone live — batches can't be cancelled; add cards instead.";
+    const s = summary();
+    routes.unshift((u, i) =>
+      u === BASE && (!i?.method || i.method === 'GET')
+        ? ok({ ...s, batches: s.batches.map((b) => ({ ...b, cancellable: false, cancelBlockers: [GONE] })) })
+        : undefined,
+    );
+    render(<CardsPage />);
+    expect(await screen.findAllByText(GONE)).toHaveLength(2);
+    for (const b of screen.getAllByRole('button', { name: 'Cancel batch' })) expect(b).toBeDisabled();
+    expect(screen.getByText(/can be cancelled only until the campaign is first switched on/)).toBeInTheDocument();
+  });
 });

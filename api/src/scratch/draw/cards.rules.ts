@@ -26,6 +26,11 @@ export const MAX_LINES_PER_BATCH = 200;
 export const MAX_DENOMINATION_RUPEES = 100_000;
 export const CARDS_FILE_MAX_ROWS = 1_000;
 export const CANCEL_REASON_MIN = 5;
+/**
+ * Owner decision (plan §2 "Card batches"): a batch can be cancelled only while its campaign has NEVER been switched
+ * on. After the first switch-on cancel is refused — regardless of draws — and the fix is to add cards instead.
+ */
+export const CANCEL_GONE_LIVE = "This campaign has gone live — batches can't be cancelled; add cards instead.";
 
 export function generateCardNumber(prefix: string, rand: (max: number) => number = randomInt): string {
   let s = '';

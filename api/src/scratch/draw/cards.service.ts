@@ -13,6 +13,7 @@ import { problemRowsEcho } from '../../common/upload-echo';
 import {
   batchProblems,
   buildCardsTemplate,
+  CANCEL_GONE_LIVE,
   CardLine,
   cardsPreviewId,
   ClubRef,
@@ -82,14 +83,41 @@ export class ScratchCardsService {
     });
   }
 
-  /** Why a batch can't be cancelled (empty = cancellable). */
+  /**
+   * Has this campaign EVER been switched on? (owner: batches are cancellable only until then).
+   * There is no first-switched-on column; the marker is "switched on now" OR any ScratchCampaign AuditLog row whose
+   * newValues.redemptionOn is true. ScratchSetupService.switchCampaign — the only code path that sets
+   * redemptionOn = true — writes exactly such a row in the SAME transaction ({ redemptionOn: true }), and an edit
+   * while switched on logs campaignView (which carries redemptionOn: true) — so every match proves it was on.
+   * Audit rows are never deleted. Callers hold the campaign row lock (FOR SHARE), which serialises with the
+   * switch's FOR UPDATE, so a concurrent switch-on is either seen here or waits for us.
+   */
+  private async everSwitchedOn(db: Db, clientId: string, campaignId: string): Promise<boolean> {
+    const c = await db.scratchCampaign.findFirst({ where: { id: campaignId, clientId }, select: { redemptionOn: true } });
+    if (!c) throw new NotFoundException('Campaign not found.');
+    if (c.redemptionOn) return true;
+    const switched = await db.auditLog.findFirst({
+      where: { entityType: 'ScratchCampaign', entityId: campaignId, newValues: { path: ['redemptionOn'], equals: true } },
+      select: { id: true },
+    });
+    return !!switched;
+  }
+
+  /**
+   * Why a batch can't be cancelled (empty = cancellable). Gone live ⇒ that one message only (nothing else matters).
+   * Before the first switch-on no card can be allocated / issued / drawn (allocation + redemption need the campaign
+   * switched on), so the old "values already drawn" blocker is retired — cancelBatch's guarded decrement still
+   * refuses loudly if the pool were ever inconsistent.
+   */
   private cancelBlockers(
     batch: { cancelledAt: Date | null; lines: Prisma.JsonValue; cardCount: number },
+    everSwitchedOn: boolean,
     statusCounts: Map<string, number>,
     denoms: Map<string, { totalCount: number; drawnCount: number }>,
     clubName: (id: string) => string,
   ): string[] {
     if (batch.cancelledAt) return ['Already cancelled.'];
+    if (everSwitchedOn) return [CANCEL_GONE_LIVE];
     const out: string[] = [];
     const held = statusCounts.get('HELD') ?? 0;
     const issued = statusCounts.get('ISSUED') ?? 0;
@@ -97,13 +125,9 @@ export class ScratchCardsService {
     if (issued) out.push(`${issued} of its cards are already issued to outlets.`);
     for (const l of linesOf(batch.lines)) {
       const d = denoms.get(`${l.clubId}|${l.amountPaise}`);
-      const label = `${clubName(l.clubId)} ${formatRupees(BigInt(l.amountPaise))}`;
       if (!d || d.totalCount < l.count) {
-        out.push(`${label}: the pool has fewer cards than this batch created — the pool is inconsistent; contact engineering.`);
-      } else if (d.totalCount - l.count < d.drawnCount) {
         out.push(
-          `${label}: ${d.drawnCount} of ${d.totalCount} values are already drawn (values are shared across the club's cards), ` +
-            `so removing ${l.count} would leave fewer values than were given out.`,
+          `${clubName(l.clubId)} ${formatRupees(BigInt(l.amountPaise))}: the pool has fewer cards than this batch created — the pool is inconsistent; contact engineering.`,
         );
       }
     }
@@ -113,7 +137,8 @@ export class ScratchCardsService {
   async summary(user: JwtPayload, campaignId: string) {
     const clientId = user.clientId;
     const campaign = await this.loadCampaign(this.prisma, clientId, campaignId);
-    const [clubs, denoms, batches, cardGroups] = await Promise.all([
+    const [everOn, clubs, denoms, batches, cardGroups] = await Promise.all([
+      this.everSwitchedOn(this.prisma, clientId, campaignId),
       this.clubsOf(this.prisma, clientId, campaignId),
       this.prisma.scratchDenomination.findMany({ where: { clientId, campaignId }, orderBy: [{ clubId: 'asc' }, { amountPaise: 'asc' }] }),
       this.prisma.scratchStockBatch.findMany({ where: { clientId, campaignId }, orderBy: { createdAt: 'desc' } }),
@@ -156,7 +181,7 @@ export class ScratchCardsService {
       }),
       batches: batches.map((b) => {
         const counts = byBatch.get(b.id) ?? new Map<string, number>();
-        const blockers = this.cancelBlockers(b, counts, denomMap, clubName);
+        const blockers = this.cancelBlockers(b, everOn, counts, denomMap, clubName);
         return {
           id: b.id,
           source: b.source,
@@ -454,6 +479,10 @@ export class ScratchCardsService {
       const batch = await tx.scratchStockBatch.findFirst({ where: { id: batchId, clientId, campaignId } });
       if (!batch) throw new NotFoundException('Batch not found.');
       if (batch.cancelledAt) throw new ConflictException(`This batch was already cancelled on ${batch.cancelledAt.toISOString().slice(0, 10)}.`);
+      // Owner rule: once the campaign has ever been switched on, no batch can be cancelled (checked under the
+      // campaign FOR SHARE lock above, which a switch-on's FOR UPDATE must wait for).
+      const everOn = await this.everSwitchedOn(tx, clientId, campaignId);
+      if (everOn) refuse('Batch not cancelled:', [CANCEL_GONE_LIVE]);
 
       // Cards of the batch first (blocks allocation's SKIP LOCKED claim from taking them while we decide).
       const cards = await tx.$queryRaw<Array<{ id: string; status: string; clubId: string }>>`
@@ -470,7 +499,7 @@ export class ScratchCardsService {
       const statusCounts = new Map<string, number>();
       for (const c of cards) statusCounts.set(c.status, (statusCounts.get(c.status) ?? 0) + 1);
 
-      const blockers = this.cancelBlockers(batch, statusCounts, denomMap, clubName);
+      const blockers = this.cancelBlockers(batch, everOn, statusCounts, denomMap, clubName);
       if (cards.length !== batch.cardCount) {
         blockers.push(`The batch lists ${batch.cardCount} cards but ${cards.length} exist — inconsistent; contact engineering.`);
       }
@@ -491,7 +520,14 @@ export class ScratchCardsService {
           UPDATE scratch_denominations SET "totalCount" = "totalCount" - ${l.count}, "updatedAt" = now()
           WHERE "clubId" = ${l.clubId} AND "amountPaise" = ${amountPaise} AND "clientId" = ${clientId}
             AND "totalCount" - ${l.count} >= "drawnCount"`;
-        if (n !== 1) throw new ConflictException('The card pool changed while cancelling. Nothing was cancelled — try again.');
+        // We hold the denomination rows FOR UPDATE, so this only fails if the pool is inconsistent (values drawn
+        // from a campaign that never went live, or a missing row) — refuse loudly, roll everything back.
+        if (n !== 1) {
+          refuse('Batch not cancelled:', [
+            `${clubName(l.clubId)} ${formatRupees(amountPaise)}: removing ${l.count} cards would leave fewer cards than values already drawn — ` +
+              'the pool is inconsistent; nothing was cancelled, contact engineering.',
+          ]);
+        }
       }
       await tx.scratchDenomination.deleteMany({ where: { clientId, clubId: { in: [...perClubLines.keys()] }, totalCount: 0, drawnCount: 0 } });
 

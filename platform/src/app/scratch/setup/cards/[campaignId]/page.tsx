@@ -6,8 +6,9 @@
  *  - Create by form: lines of club + denomination (whole ₹) + number of cards → confirm dialog with the totals.
  *  - Create by Excel: template → Preview (every row classified; EVERY rejected row + reason, downloadable) → Confirm
  *    with the SAME file. All or nothing; a stale preview or a file applied before is refused with the reason.
- *  - Batches: every batch with its state; Cancel (reason required) only while all its cards are in the pool and its
- *    values are undrawn — otherwise the reasons are shown next to the disabled button. Never a silent failure.
+ *  - Batches: every batch with its state; Cancel (reason required) only until the campaign is first switched on
+ *    (owner rule — after that: "gone live, add cards instead") and while all its cards are in the pool — otherwise
+ *    the server's reasons (cancelBlockers) are shown next to the disabled button. Never a silent failure.
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
@@ -359,7 +360,7 @@ function BatchesCard({ data, onCancelled }: { data: ScratchCardsSummary; onCance
     <Card>
       <CardHeader>
         <CardTitle>Batches</CardTitle>
-        <CardDescription>Every card-creation action. A batch can be cancelled only while all its cards are still in the pool.</CardDescription>
+        <CardDescription>Every card-creation action. A batch can be cancelled only until the campaign is first switched on (after that, add cards instead), and only while all its cards are still in the pool.</CardDescription>
       </CardHeader>
       <CardContent>
         {data.batches.length === 0 ? (

@@ -1,9 +1,9 @@
-import { InternalServerErrorException, UnprocessableEntityException } from '@nestjs/common';
+import { InternalServerErrorException, NotFoundException, UnprocessableEntityException } from '@nestjs/common';
 import { GUARDS_METADATA } from '@nestjs/common/constants';
 import { ScratchCardsService, CARD_NUMBER_MAX_ROUNDS } from './cards.service';
 import { ScratchCardsController } from './cards.controller';
 import { ScratchFeatureGuard } from '../scratch-feature.guard';
-import { CARD_NUMBER_RE } from './cards.rules';
+import { CANCEL_GONE_LIVE, CARD_NUMBER_RE } from './cards.rules';
 import { ScratchDrawService } from './draw.service';
 
 const user = { sub: 'u1', clientId: 't1', role: 'GIFSY_ADMIN', assumed: true } as never;
@@ -75,33 +75,77 @@ describe('ScratchCardsService — form validation lists every problem', () => {
   });
 });
 
-describe('ScratchCardsService — cancel blockers', () => {
+describe('ScratchCardsService — cancel blockers (owner: only while the campaign has never been switched on)', () => {
   const svc = new ScratchCardsService({} as never);
   const blockers = (
     batch: { cancelledAt: Date | null; lines: unknown; cardCount: number },
+    everSwitchedOn: boolean,
     status: Record<string, number>,
     denoms: Record<string, { totalCount: number; drawnCount: number }>,
   ) =>
     (svc as unknown as { cancelBlockers: (...a: unknown[]) => string[] }).cancelBlockers(
       batch,
+      everSwitchedOn,
       new Map(Object.entries(status)),
       new Map(Object.entries(denoms)),
       () => 'Gold',
     );
   const lines = [{ clubId: 'c1', amountPaise: '5000', count: 10 }];
+  const open = { cancelledAt: null, lines, cardCount: 10 };
 
-  it('cancellable when every card is in the pool and the values are undrawn', () => {
-    expect(blockers({ cancelledAt: null, lines, cardCount: 10 }, { IN_POOL: 10 }, { 'c1|5000': { totalCount: 30, drawnCount: 20 } })).toEqual([]);
+  it('cancellable when the campaign never went live and every card is in the pool', () => {
+    expect(blockers(open, false, { IN_POOL: 10 }, { 'c1|5000': { totalCount: 30, drawnCount: 0 } })).toEqual([]);
   });
-  it('lists allocated + issued cards and over-drawn values', () => {
-    const b = blockers({ cancelledAt: null, lines, cardCount: 10 }, { IN_POOL: 7, HELD: 2, ISSUED: 1 }, { 'c1|5000': { totalCount: 30, drawnCount: 21 } });
-    expect(b).toHaveLength(3);
+  it('gone live ⇒ refused with ONLY the gone-live message, regardless of draws or card states', () => {
+    expect(blockers(open, true, { IN_POOL: 10 }, { 'c1|5000': { totalCount: 30, drawnCount: 0 } })).toEqual([CANCEL_GONE_LIVE]);
+    expect(blockers(open, true, { IN_POOL: 7, HELD: 2, ISSUED: 1 }, { 'c1|5000': { totalCount: 30, drawnCount: 25 } })).toEqual([CANCEL_GONE_LIVE]);
+    expect(CANCEL_GONE_LIVE).toBe("This campaign has gone live — batches can't be cancelled; add cards instead.");
+  });
+  it('never live: still lists allocated + issued cards (every card must be in the pool); no drawn-value blocker any more', () => {
+    const b = blockers(open, false, { IN_POOL: 7, HELD: 2, ISSUED: 1 }, { 'c1|5000': { totalCount: 30, drawnCount: 0 } });
+    expect(b).toHaveLength(2);
     expect(b.join(' ')).toMatch(/2 of its cards are allocated/);
     expect(b.join(' ')).toMatch(/1 of its cards are already issued/);
-    expect(b.join(' ')).toMatch(/Gold ₹50: 21 of 30 values are already drawn/);
+    expect(b.join(' ')).not.toMatch(/drawn/);
   });
-  it('already cancelled', () => {
-    expect(blockers({ cancelledAt: new Date(), lines, cardCount: 10 }, {}, {})).toEqual(['Already cancelled.']);
+  it('pool smaller than the batch ⇒ inconsistency blocker', () => {
+    expect(blockers(open, false, { IN_POOL: 10 }, { 'c1|5000': { totalCount: 5, drawnCount: 0 } }).join(' ')).toMatch(/pool has fewer cards than this batch created/);
+  });
+  it('already cancelled wins over gone-live', () => {
+    expect(blockers({ ...open, cancelledAt: new Date() }, true, {}, {})).toEqual(['Already cancelled.']);
+  });
+});
+
+describe('ScratchCardsService — "has this campaign ever been switched on"', () => {
+  const ever = (campaign: { redemptionOn: boolean } | null, auditHit: boolean) => {
+    const db = {
+      scratchCampaign: { findFirst: jest.fn(async () => campaign) },
+      auditLog: { findFirst: jest.fn(async () => (auditHit ? { id: 'a1' } : null)) },
+    };
+    const svc = new ScratchCardsService({} as never);
+    const p = (svc as unknown as { everSwitchedOn: (db: unknown, c: string, id: string) => Promise<boolean> }).everSwitchedOn(db, 't1', 'k1');
+    return { p, db };
+  };
+
+  it('switched on now ⇒ true without reading the audit', async () => {
+    const { p, db } = ever({ redemptionOn: true }, false);
+    await expect(p).resolves.toBe(true);
+    expect(db.auditLog.findFirst).not.toHaveBeenCalled();
+  });
+  it('off now but a switch-ON audit row exists ⇒ true (looks for ScratchCampaign rows with newValues.redemptionOn = true)', async () => {
+    const { p, db } = ever({ redemptionOn: false }, true);
+    await expect(p).resolves.toBe(true);
+    expect(db.scratchCampaign.findFirst).toHaveBeenCalledWith({ where: { id: 'k1', clientId: 't1' }, select: { redemptionOn: true } });
+    expect(db.auditLog.findFirst).toHaveBeenCalledWith({
+      where: { entityType: 'ScratchCampaign', entityId: 'k1', newValues: { path: ['redemptionOn'], equals: true } },
+      select: { id: true },
+    });
+  });
+  it('never switched on ⇒ false', async () => {
+    await expect(ever({ redemptionOn: false }, false).p).resolves.toBe(false);
+  });
+  it('campaign of another tenant / missing ⇒ 404', async () => {
+    await expect(ever(null, false).p).rejects.toThrow(NotFoundException);
   });
 });
 

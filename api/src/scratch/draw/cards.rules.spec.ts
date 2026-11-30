@@ -4,7 +4,11 @@ import {
   buildCardsTemplate,
   CARD_ALPHABET,
   CARD_NUMBER_RE,
+  CARDS_FILE_MAX_ROWS,
   cardsPreviewId,
+  MAX_CARDS_PER_BATCH,
+  MAX_DENOMINATION_RUPEES,
+  MAX_LINES_PER_BATCH,
   countReason,
   denominationToPaise,
   formatRupees,
@@ -22,6 +26,15 @@ const CLUBS = [
   { id: 'c1', name: 'Gold' },
   { id: 'c2', name: 'Silver Club' },
 ];
+
+describe('owner-fixed limits (plan §2 "Card batches") — unchanged', () => {
+  it('200 lines/batch, 1,000 Excel rows, 2,00,000 cards/batch, ₹1,00,000 per card', () => {
+    expect(MAX_LINES_PER_BATCH).toBe(200);
+    expect(CARDS_FILE_MAX_ROWS).toBe(1_000);
+    expect(MAX_CARDS_PER_BATCH).toBe(200_000);
+    expect(MAX_DENOMINATION_RUPEES).toBe(100_000);
+  });
+});
 
 describe('card numbers (OQ-11)', () => {
   it('alphabet has 31 chars and no look-alikes', () => {

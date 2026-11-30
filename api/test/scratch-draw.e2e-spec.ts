@@ -7,7 +7,8 @@
  *
  * Proves: batch creation writes N unique-numbered IN_POOL cards and totalCount += N in one transaction (Σ total =
  * cards); parallel draws on one club never over-draw and tallies equal the card rows; replay never re-rolls; full
- * exhaustion is exact then refuses; card creation racing draws keeps the invariant; batch cancel rules; Excel
+ * exhaustion is exact then refuses; card creation racing draws keeps the invariant; batch cancel rules (only while the
+ * campaign has never been switched on — owner rule; a drawn-over pool is refused and rolled back); Excel
  * preview/confirm incl. stale tab + same file twice; tenant isolation.
  */
 import { randomBytes } from 'node:crypto';
@@ -17,7 +18,7 @@ import * as XLSX from 'xlsx';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { ScratchCardsService } from '../src/scratch/draw/cards.service';
 import { ScratchDrawService } from '../src/scratch/draw/draw.service';
-import { CARD_NUMBER_RE } from '../src/scratch/draw/cards.rules';
+import { CANCEL_GONE_LIVE, CARD_NUMBER_RE } from '../src/scratch/draw/cards.rules';
 import { DisposableDb, disposableMode, startDisposableDb } from './support/disposable-postgres';
 
 jest.setTimeout(300_000);
@@ -207,11 +208,16 @@ d(`Scratch cards + draw × real Postgres (W3) [${MODE ?? 'skipped'}]`, () => {
     await invariant(club.A);
   });
 
-  it('cancel is refused while any of the batch values are drawn (pool shared per club)', async () => {
+  it('backstop: values drawn on a never-live campaign (test-only state) ⇒ cancel refused loudly, everything rolled back', async () => {
+    // Real flows can't draw before switch-on (allocation + redemption need it); the draws above bypass that.
+    const cardsBefore = await prisma.scratchCard.count({ where: { campaignId } });
+    const denomsBefore = await prisma.scratchDenomination.findMany({ where: { campaignId }, orderBy: { id: 'asc' } });
     const err = await cards.cancelBatch(admin as never, campaignId, batch1, 'typo in count').catch((e) => e);
     expect(err).toBeInstanceOf(UnprocessableEntityException);
-    expect(String(err.message)).toMatch(/already drawn/);
+    expect(String(err.message)).toMatch(/fewer cards than values already drawn — the pool is inconsistent; nothing was cancelled/);
     expect((await prisma.scratchStockBatch.findUnique({ where: { id: batch1 } }))!.cancelledAt).toBeNull();
+    expect(await prisma.scratchCard.count({ where: { campaignId } })).toBe(cardsBefore);
+    expect(await prisma.scratchDenomination.findMany({ where: { campaignId }, orderBy: { id: 'asc' } })).toEqual(denomsBefore);
   });
 
   it('cancel of an untouched batch deletes its cards, decrements the pool, unlocks a club left without cards, audits', async () => {
@@ -234,7 +240,7 @@ d(`Scratch cards + draw × real Postgres (W3) [${MODE ?? 'skipped'}]`, () => {
     expect(row.cancellable).toBe(false);
   });
 
-  it('a partially drawn club: cancelling a top-up batch is allowed only while undrawn values cover it', async () => {
+  it('never-live campaign: cancelling a top-up batch on a club with drawn values is allowed while the pool still covers them', async () => {
     // Club A ₹100: drawn so far d; top-up 5 more then cancel → allowed (total − 5 ≥ drawn).
     const r = await cards.createFromForm(admin as never, campaignId, { lines: [{ clubId: club.A, amountRupees: 100, count: 5 }] });
     await cards.cancelBatch(admin as never, campaignId, r.batchId, 'not needed after all');
@@ -279,6 +285,61 @@ d(`Scratch cards + draw × real Postgres (W3) [${MODE ?? 'skipped'}]`, () => {
     const before = await prisma.scratchCard.count({ where: { clubId: club.C } });
     await expect(cards.confirm(admin as never, campaignId, pb.previewId, bad)).rejects.toThrow(UnprocessableEntityException);
     expect(await prisma.scratchCard.count({ where: { clubId: club.C } })).toBe(before);
+    await invariant(club.C);
+  });
+
+  it('owner rule: once the campaign has EVER been switched on, no batch can be cancelled (even untouched, even switched off again)', async () => {
+    // The audit row exactly as ScratchSetupService.switchCampaign writes it (same tx as the flag flip).
+    const switchTo = async (id: string, on: boolean) => {
+      await prisma.scratchCampaign.update({ where: { id }, data: { redemptionOn: on } });
+      await prisma.auditLog.create({
+        data: {
+          actorId: admin.sub,
+          action: 'UPDATE',
+          entityType: 'ScratchCampaign',
+          entityId: id,
+          oldValues: { redemptionOn: !on },
+          newValues: { redemptionOn: on },
+          metadata: { clientId: T, module: 'scratch-setup', switch: on ? 'ON' : 'OFF', warnings: [] },
+        },
+      });
+    };
+    const openBatches = async () => (await cards.summary(admin as never, campaignId)).batches.filter((b) => !b.cancelledAt);
+    const untouched = await cards.createFromForm(admin as never, campaignId, { lines: [{ clubId: club.C, amountRupees: 9, count: 3 }] });
+    const refusedGoneLive = async () => {
+      const cardsBefore = await prisma.scratchCard.count({ where: { campaignId } });
+      const err = await cards.cancelBatch(admin as never, campaignId, untouched.batchId, 'typo in count').catch((e) => e);
+      expect(err).toBeInstanceOf(UnprocessableEntityException);
+      expect(String(err.message)).toBe(`Batch not cancelled: ${CANCEL_GONE_LIVE}`);
+      expect((await prisma.scratchStockBatch.findUnique({ where: { id: untouched.batchId } }))!.cancelledAt).toBeNull();
+      expect(await prisma.scratchCard.count({ where: { campaignId } })).toBe(cardsBefore);
+      for (const b of await openBatches()) {
+        expect(b.cancellable).toBe(false);
+        expect(b.cancelBlockers).toEqual([CANCEL_GONE_LIVE]);
+      }
+    };
+
+    // Never switched on: the untouched batch is cancellable.
+    expect((await openBatches()).find((b) => b.id === untouched.batchId)!.cancellable).toBe(true);
+
+    // Another campaign's switch-on doesn't count.
+    const other = await prisma.scratchCampaign.create({
+      data: { clientId: T, code: 'OTH', name: 'Other', startsAt: new Date(), endsAt: new Date(Date.now() + 86_400_000), cardPrefix: 'OT', createdById: admin.sub },
+    });
+    await switchTo(other.id, true);
+    expect((await openBatches()).find((b) => b.id === untouched.batchId)!.cancellable).toBe(true);
+
+    // Switched on now ⇒ refused.
+    await switchTo(campaignId, true);
+    await refusedGoneLive();
+
+    // Switched off again ⇒ still refused (it has gone live once).
+    await switchTo(campaignId, false);
+    expect((await prisma.scratchCampaign.findUnique({ where: { id: campaignId } }))!.redemptionOn).toBe(false);
+    await refusedGoneLive();
+
+    // Adding cards is still allowed after going live.
+    await expect(cards.createFromForm(admin as never, campaignId, { lines: [{ clubId: club.C, amountRupees: 9, count: 2 }] })).resolves.toMatchObject({ cardCount: 2 });
     await invariant(club.C);
   });
 

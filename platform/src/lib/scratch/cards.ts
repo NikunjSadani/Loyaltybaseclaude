@@ -56,7 +56,9 @@ export interface ScratchBatch {
   cardsInPool: number;
   cardsHeld: number;
   cardsIssued: number;
+  /** False once the campaign has ever been switched on (owner rule), or while any card is out of the pool. */
   cancellable: boolean;
+  /** Server-written reasons; after the first switch-on this is exactly the "gone live — add cards instead" message. */
   cancelBlockers: string[];
 }
 
