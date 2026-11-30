@@ -7,7 +7,8 @@
  * Two SEPARATE checkboxes (owner decision, plan §2 "Outlet page"): (1) T&C, (2) consent that the reward is paid to
  * this UPI ID. Each has its own id/label (the old app shared one id between two boxes). Submit needs BOTH; the API
  * receives `acceptTerms` from box 1 and `acceptConsent` from box 2.
- * Every failure is shown in a role="alert" box — camera refusals included (never silent).
+ * Every failure is shown in a role="alert" box — camera refusals included (never silent). An old error is cleared as
+ * soon as the outlet changes its input or a scan succeeds (UI/UX audit), and a disabled submit always says why.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { isValidUpiId, parseUpiFromQr } from '@/lib/upi-utils';
@@ -26,12 +27,15 @@ export function UpiStep({
   submitting,
   serverError,
   onSubmit,
+  onEdit,
 }: {
   upi: PublicUpi;
   termsUrl: string | null;
   submitting: boolean;
   serverError: string | null;
   onSubmit: (v: UpiSubmit) => void;
+  /** Called on any change of the outlet's input, so the parent can drop a stale server error. */
+  onEdit?: () => void;
 }) {
   const [upiId, setUpiId] = useState('');
   const [confirm, setConfirm] = useState('');
@@ -42,6 +46,14 @@ export function UpiStep({
   const [localError, setLocalError] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
+
+  const onEditRef = useRef(onEdit);
+  onEditRef.current = onEdit;
+  /** Any new input makes earlier messages stale. */
+  const edited = useCallback(() => {
+    setLocalError(null);
+    onEditRef.current?.();
+  }, []);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -92,7 +104,8 @@ export function UpiStep({
               setUpiId(vpa);
               setConfirm(vpa);
               setMethod('QR');
-              setLocalError(null);
+              setCameraError(null);
+              edited();
               stopCamera();
             } else {
               setCameraError('That QR code does not contain a UPI ID. Scan your UPI payment QR, or type your UPI ID below.');
@@ -112,7 +125,7 @@ export function UpiStep({
       streamRef.current?.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
     };
-  }, [scanning, stopCamera]);
+  }, [scanning, stopCamera, edited]);
 
   const submit = () => {
     setLocalError(null);
@@ -164,7 +177,7 @@ export function UpiStep({
               }}
               className="h-12 w-full rounded-lg border-2 border-purple-600 font-semibold text-purple-700"
             >
-              📷 {upiId && method === 'QR' ? 'Re-scan UPI QR code' : 'Scan UPI QR code'}
+              <span aria-hidden="true">📷</span> {upiId && method === 'QR' ? 'Re-scan UPI QR code' : 'Scan UPI QR code'}
             </button>
           ) : (
             <div className="space-y-2">
@@ -200,6 +213,8 @@ export function UpiStep({
                 scanGen.current++;
                 setUpiId(e.target.value);
                 setMethod('MANUAL');
+                setCameraError(null);
+                edited();
               }}
               className="h-12 w-full rounded-lg border border-gray-300 px-3"
             />
@@ -218,12 +233,15 @@ export function UpiStep({
                 spellCheck={false}
                 placeholder="Type it again"
                 value={confirm}
-                onChange={(e) => setConfirm(e.target.value)}
+                onChange={(e) => {
+                  setConfirm(e.target.value);
+                  edited();
+                }}
                 className="h-12 w-full rounded-lg border border-gray-300 px-3"
               />
             </div>
           )}
-          {method === 'QR' && upiId && <p className="text-sm font-semibold text-emerald-700">✓ UPI ID scanned</p>}
+          {method === 'QR' && upiId && <p className="text-sm font-semibold text-emerald-700"><span aria-hidden="true">✓</span> UPI ID scanned</p>}
           <p className="text-xs text-gray-600">Your reward will be paid to this UPI ID.</p>
         </div>
       )}
@@ -237,7 +255,10 @@ export function UpiStep({
             // to the ."), so the full name is given explicitly. The visible label + link are unchanged.
             aria-label="I agree to the Terms and Conditions"
             checked={acceptTerms}
-            onChange={(e) => setAcceptTerms(e.target.checked)}
+            onChange={(e) => {
+              setAcceptTerms(e.target.checked);
+              edited();
+            }}
             className="mt-1 h-5 w-5 shrink-0 accent-purple-700"
           />
           <label htmlFor="sc-accept-terms" className="text-sm text-gray-800">
@@ -257,7 +278,10 @@ export function UpiStep({
             id="sc-accept-consent"
             type="checkbox"
             checked={acceptConsent}
-            onChange={(e) => setAcceptConsent(e.target.checked)}
+            onChange={(e) => {
+              setAcceptConsent(e.target.checked);
+              edited();
+            }}
             className="mt-1 h-5 w-5 shrink-0 accent-purple-700"
           />
           <label htmlFor="sc-accept-consent" className="text-sm text-gray-800">
@@ -273,10 +297,21 @@ export function UpiStep({
         </p>
       )}
 
+      {!accepted && (
+        <p id="sc-upi-submit-hint" className="text-center text-sm font-semibold text-purple-900">
+          {!acceptTerms && !acceptConsent
+            ? 'Tick both boxes above to continue.'
+            : !acceptTerms
+              ? 'Tick the Terms and Conditions box above to continue.'
+              : 'Tick the box agreeing that your reward is paid to this UPI ID to continue.'}
+        </p>
+      )}
+
       <button
         type="button"
         onClick={submit}
         disabled={!accepted || submitting}
+        aria-describedby={!accepted ? 'sc-upi-submit-hint' : undefined}
         className="h-14 w-full rounded-lg bg-purple-700 text-lg font-semibold text-white disabled:opacity-50"
       >
         {submitting ? 'Saving…' : 'Continue to Scratch Cards'}

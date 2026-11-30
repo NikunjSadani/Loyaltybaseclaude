@@ -192,6 +192,18 @@ describe('/scratch layout', () => {
     expect(screen.getByTestId('sidebar').getAttribute('data-user')).toBe('Asha Rao');
   });
 
+  it('phones: the header shows the user and a Sign out button (the Sidebar is desktop-only)', async () => {
+    const { logout } = await import('@/lib/auth-client');
+    render(page());
+    await flush();
+    const account = screen.getByTestId('scratch-header-account');
+    expect(account.className.split(/\s+/)).toContain('lg:hidden');
+    expect(account).toHaveTextContent('Asha Rao');
+    expect(account).toHaveTextContent('Sales');
+    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    expect(logout).toHaveBeenCalled();
+  });
+
   it('reads the landing flags for GIFSY_ADMIN too (needs scratchCards to know the brand has the module)', async () => {
     roleRef.current = 'GIFSY_ADMIN';
     render(page());

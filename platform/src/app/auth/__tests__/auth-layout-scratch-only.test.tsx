@@ -75,6 +75,8 @@ describe('sign-in layout — non-scratch tenants are byte-identical to before', 
     expect(html).toContain('Track targets, collect points');
     expect(html).toContain('₹2Cr+');
     expect(html).toContain('Trade Loyalty');
+    expect(html).toContain('Sign in to continue');
+    expect(html).not.toContain('Staff sign-in');
   });
 });
 
@@ -85,6 +87,11 @@ describe('sign-in layout — scratch-only tenant', () => {
     const html = await markup();
     expect(html).toContain('Scratch &amp; win cash rewards');
     expect(html).toContain('Scratch Cards');
+    // UI/UX audit: clearly STAFF sign-in; outlets are pointed at their link (both the desktop panel and the phone strip)
+    expect(html).toContain('Staff sign-in');
+    expect(html).toContain('Outlets don&#x27;t sign in here — they open the link sent to them.');
+    expect(html).toContain('Staff sign-in · outlets open the link sent to them');
+    expect(html).not.toContain('Sign in to continue');
     for (const loyalty of [
       'Earn rewards every',
       'time you sell',

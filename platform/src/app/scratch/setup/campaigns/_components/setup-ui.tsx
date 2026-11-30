@@ -56,7 +56,8 @@ const TABS = [
   { key: 'clubs', label: 'Clubs & bands', href: (id: string) => `/scratch/setup/clubs/${encodeURIComponent(id)}` },
   { key: 'templates', label: 'Templates & look', href: (id: string) => `/scratch/setup/templates/${encodeURIComponent(id)}` },
   { key: 'cards', label: 'Cards', href: (id: string) => `/scratch/setup/cards/${encodeURIComponent(id)}` },
-  { key: 'outlets', label: 'Outlets', href: () => '/scratch/setup/outlets' },
+  // Keeps the campaign: the outlets page reads ?campaign= and opens on it.
+  { key: 'outlets', label: 'Outlets', href: (id: string) => `/scratch/setup/outlets?campaign=${encodeURIComponent(id)}` },
 ] as const;
 
 export function CampaignTabs({ campaignId, active }: { campaignId: string; active: 'details' | 'clubs' | 'templates' | 'cards' }) {

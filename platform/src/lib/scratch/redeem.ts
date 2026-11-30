@@ -177,6 +177,14 @@ export const STATUS_LABEL: Record<MessageStatus, string> = {
   NEVER_SENT: 'Never sent',
 };
 
+/** A message status in plain words — an unknown code is spelled out, never shown raw. */
+export function statusLabel(s: string): string {
+  const known = (STATUS_LABEL as Record<string, string>)[s];
+  if (known) return known;
+  const words = s.replace(/[_-]+/g, ' ').trim().toLowerCase();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
 export const PROGRESS_LABEL: Record<RedemptionView['outletProgress'], string> = {
   LINK_SENT: 'Link sent',
   OPENED: 'Opened',
@@ -192,7 +200,7 @@ export const PROGRESS_LABEL: Record<RedemptionView['outletProgress'], string> = 
 export function deliveryBanner(r: Pick<RedeemResult, 'messages' | 'allSent' | 'anySent'>): { tone: 'success' | 'warning' | 'error'; title: string; lines: string[] } {
   const lines = r.messages
     .filter((m) => m.status !== 'SENT')
-    .map((m) => `${CHANNEL_LABEL[m.channel]}: ${STATUS_LABEL[m.status] ?? m.status}${m.error ? ` — ${m.error}` : ''}`);
+    .map((m) => `${CHANNEL_LABEL[m.channel]}: ${statusLabel(m.status)}${m.error ? ` — ${m.error}` : ''}`);
   if (r.allSent) return { tone: 'success', title: 'The link was sent to the outlet on every channel.', lines: [] };
   if (r.anySent) return { tone: 'warning', title: 'The link reached the outlet on some channels only.', lines };
   return { tone: 'error', title: 'The cards are issued, but the link did NOT reach the outlet. Use “Send a new link”.', lines };

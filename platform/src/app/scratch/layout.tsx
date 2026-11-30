@@ -23,11 +23,13 @@
  * server redirects (to the dashboard / campaigns) so the nav highlight is right on every sub-page — see scratch-nav.ts.
  *
  * Restyle (D24) hooks onto the `.scratch-theme` wrapper — no edits to components/ui/*.
+ * Phones (UI/UX audit): the Sidebar (and its user + Sign out) is desktop-only, so the header shows who is signed in
+ * and a Sign out button below the lg breakpoint.
  */
 
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
-import { Loader2, Info, AlertTriangle } from 'lucide-react';
+import { Loader2, Info, AlertTriangle, LogOut } from 'lucide-react';
 import { NavBottom } from '@/components/layout/nav-bottom';
 import type { NavItem } from '@/components/layout/nav-bottom';
 import { Sidebar } from '@/components/layout/sidebar';
@@ -72,6 +74,8 @@ function ScratchShell({ children }: { children: React.ReactNode }) {
   // /me pending → no menu yet; /me failed → the role menu (with the banner below); /me ready → only what applies.
   const navItems = !portalOpen || !role || me.status === 'loading' ? [] : filterNavByMe(roleNav, me.status === 'ready' ? me.me : null);
   const nav: NavItem[] = navItems.map(({ href, label, icon }) => ({ href, label, icon }));
+
+  const roleLabel = ROLE_LABEL[role] ?? (SALES_ROLES.includes(role) ? 'Sales' : '');
 
   let body: React.ReactNode;
   if (landing.status === 'failed') {
@@ -129,8 +133,6 @@ function ScratchShell({ children }: { children: React.ReactNode }) {
     );
   }
 
-  const roleLabel = ROLE_LABEL[role] ?? (SALES_ROLES.includes(role) ? 'Sales' : '');
-
   return (
     <div className="scratch-theme min-h-screen flex bg-gray-50">
       <Sidebar
@@ -148,6 +150,22 @@ function ScratchShell({ children }: { children: React.ReactNode }) {
             <div className="min-w-0">
               <p className="text-sm font-bold text-gray-900 leading-tight truncate">Scratch cards</p>
               <p className="text-xs text-gray-400 leading-tight truncate">{clientName}</p>
+            </div>
+            <div className="lg:hidden flex items-center gap-2 min-w-0" data-testid="scratch-header-account">
+              {user?.name && (
+                <p className="min-w-0 text-right leading-tight">
+                  <span className="block text-xs font-medium text-gray-800 truncate">{user.name}</span>
+                  {roleLabel && <span className="block text-[11px] text-gray-500 truncate">{roleLabel}</span>}
+                </p>
+              )}
+              <button
+                type="button"
+                onClick={() => void logout()}
+                className="shrink-0 inline-flex items-center gap-1 min-h-11 px-3 text-sm font-medium border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50"
+              >
+                <LogOut className="w-4 h-4" aria-hidden="true" />
+                Sign out
+              </button>
             </div>
           </div>
         </header>

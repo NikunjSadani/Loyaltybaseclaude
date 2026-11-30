@@ -70,37 +70,57 @@ export type ApiResult<T> =
   | { ok: false; status: number; state: string | null; message: string };
 
 export const NETWORK_MESSAGE = "We couldn't reach the server. Check your internet connection and try again.";
+export const TIMEOUT_MESSAGE =
+  'This is taking too long. Check your internet connection and tap Try again — your card is safe and will not be lost.';
+/** Never an HTTP code on the outlet page (UI/UX audit): a refusal without a server message gets this. */
+export const FALLBACK_MESSAGE = 'Something went wrong. Please try again in a moment.';
+/** The reveal answers well within this; past it the outlet gets an error with Try again (the server is idempotent). */
+export const REVEAL_TIMEOUT_MS = 15_000;
 
 export function formatRupees(paise: number): string {
   return `₹${(paise / 100).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
 }
 
-async function call<T>(token: string, path: string, body?: unknown): Promise<ApiResult<T>> {
-  let res: Response;
+async function call<T>(token: string, path: string, body?: unknown, timeoutMs?: number): Promise<ApiResult<T>> {
+  const ctrl = timeoutMs && typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let timedOut = false;
+  const timer = ctrl
+    ? setTimeout(() => {
+        timedOut = true;
+        ctrl.abort();
+      }, timeoutMs)
+    : undefined;
   try {
-    res = await fetch(`/api/public/scratch/${encodeURIComponent(token)}${path}`, {
-      method: body === undefined && path === '' ? 'GET' : 'POST',
-      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      cache: 'no-store',
-      credentials: 'omit',
-    });
-  } catch {
-    return { ok: false, status: 0, state: 'NETWORK', message: NETWORK_MESSAGE };
+    let res: Response;
+    try {
+      res = await fetch(`/api/public/scratch/${encodeURIComponent(token)}${path}`, {
+        method: body === undefined && path === '' ? 'GET' : 'POST',
+        headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        cache: 'no-store',
+        credentials: 'omit',
+        ...(ctrl ? { signal: ctrl.signal } : {}),
+      });
+    } catch {
+      return { ok: false, status: 0, state: 'NETWORK', message: timedOut ? TIMEOUT_MESSAGE : NETWORK_MESSAGE };
+    }
+    let json: { success?: boolean; data?: T; error?: string; details?: { state?: string } } | null = null;
+    try {
+      json = await res.json();
+    } catch {
+      json = null;
+    }
+    if (timedOut) return { ok: false, status: 0, state: 'NETWORK', message: TIMEOUT_MESSAGE };
+    if (res.ok && json?.success) return { ok: true, data: json.data as T };
+    return {
+      ok: false,
+      status: res.status,
+      state: json?.details?.state ?? (res.status === 404 ? 'INVALID' : null),
+      message: json?.error || FALLBACK_MESSAGE,
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  let json: { success?: boolean; data?: T; error?: string; details?: { state?: string } } | null = null;
-  try {
-    json = await res.json();
-  } catch {
-    json = null;
-  }
-  if (res.ok && json?.success) return { ok: true, data: json.data as T };
-  return {
-    ok: false,
-    status: res.status,
-    state: json?.details?.state ?? (res.status === 404 ? 'INVALID' : null),
-    message: json?.error || `Something went wrong (error ${res.status}). Please try again.`,
-  };
 }
 
 export const scratchPublicApi = {
@@ -108,5 +128,5 @@ export const scratchPublicApi = {
   opened: (token: string) => call<{ progress: OutletProgress }>(token, '/opened', {}),
   upi: (token: string, body: { upiId?: string; method: 'QR' | 'MANUAL'; acceptTerms: boolean; acceptConsent: boolean }) =>
     call<{ upi: PublicUpi; progress: OutletProgress }>(token, '/upi', body),
-  reveal: (token: string) => call<RevealResult>(token, '/reveal', {}),
+  reveal: (token: string) => call<RevealResult>(token, '/reveal', {}, REVEAL_TIMEOUT_MS),
 };

@@ -157,3 +157,17 @@ describe('lib/scratch/me', () => {
     expect(pickCampaignId([], null)).toBe('');
   });
 });
+
+describe('plain words (UI/UX audit)', () => {
+  it('unknown status codes are spelled out, never shown raw; the no-zone bucket reads "No zone"', async () => {
+    const r = await import('../reports');
+    expect(r.humanEnum('PAYMENT_ON_HOLD')).toBe('Payment on hold');
+    expect(r.payoutLabel('PAID')).toBe('Paid');
+    expect(r.payoutLabel('ON_HOLD')).toBe('On hold');
+    expect(r.approvalLabel('NEEDS_REVIEW')).toBe('Needs review');
+    expect(r.progressLabel('SOMETHING_NEW')).toBe('Something new');
+    expect(r.deliveryLabel({ status: 'RATE_LIMITED' })).toBe('Rate limited');
+    expect(r.zoneLabel('UNZONED')).toBe('No zone');
+    expect(r.zoneLabel('NORTH')).toBe('NORTH');
+  });
+});

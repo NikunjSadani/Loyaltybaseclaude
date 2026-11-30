@@ -150,6 +150,13 @@ export function istDateOf(iso: string): string {
   return d.toISOString().slice(0, 10);
 }
 
+/** "1 Dec 2026" — the IST calendar day of an ISO instant, for people to read. */
+export function istHumanDate(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', year: 'numeric' });
+}
+
 export const LIVE_STATE_LABEL: Record<ScratchLiveState, string> = {
   LIVE: 'Live',
   MODULE_OFF: 'Module off',

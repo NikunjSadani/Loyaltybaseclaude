@@ -4,10 +4,15 @@
  * Scratch-off modal (design §7.2). A canvas overlay is scratched with pointer events (destination-out); the alpha is
  * sampled every 8 px and at ≥ 30 % the parent calls POST /reveal. The amount is NOT in the DOM until the parent passes
  * it from the reveal response (D1′). "Tap to reveal" is the accessible alternative to scratching (keyboard / motor).
+ * A11y (UI/UX audit): focus moves into the dialog and is trapped there; Escape closes it (as does Close, offered in
+ * every phase incl. while revealing — a slow network never traps the outlet); the result is announced (aria-live).
  */
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, type KeyboardEvent } from 'react';
+import { gradientReadability, gradientStyle, TONE_TEXT } from '@/app/sc/[token]/theme';
 import { SCRATCH_REVEAL_THRESHOLD, scratchedFraction } from './scratch-canvas-maths';
 import { formatRupees, type Gradient } from './scratch-public-api';
+
+const FOCUSABLE = 'button:not([disabled]), a[href], input:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export type RevealPhase =
   | { kind: 'scratching' }
@@ -34,6 +39,9 @@ export function ScratchCardModal({
   onClose: () => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const drawing = useRef(false);
   const fired = useRef(false);
   const moves = useRef(0);
@@ -62,6 +70,40 @@ export function ScratchCardModal({
     ctx.textAlign = 'center';
     ctx.fillText('Scratch here!', canvas.width / 2, canvas.height / 2);
   }, []);
+
+  // Focus into the dialog on open, back to whatever opened it on close.
+  useEffect(() => {
+    const opener = document.activeElement as HTMLElement | null;
+    const first = dialogRef.current?.querySelector<HTMLElement>(FOCUSABLE);
+    (first ?? dialogRef.current)?.focus();
+    return () => {
+      if (opener && typeof opener.focus === 'function' && document.contains(opener)) opener.focus();
+    };
+  }, []);
+
+  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      onCloseRef.current();
+      return;
+    }
+    if (e.key !== 'Tab') return;
+    const items = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? []);
+    if (items.length === 0) {
+      e.preventDefault();
+      return;
+    }
+    const first = items[0];
+    const last = items[items.length - 1];
+    const active = document.activeElement;
+    if (e.shiftKey && (active === first || active === dialogRef.current)) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && active === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
 
   const fire = useCallback(() => {
     if (fired.current) return;
@@ -108,20 +150,30 @@ export function ScratchCardModal({
     ctx.clearRect(0, 0, canvas.width, canvas.height);
   }, [uncovered]);
 
+  const tone = TONE_TEXT[gradientReadability(gradient).tone];
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="sc-modal-title"
-        className="w-full max-w-md rounded-2xl p-4 shadow-2xl"
-        style={{ background: `linear-gradient(135deg, ${gradient.from}, ${gradient.to})` }}
+        tabIndex={-1}
+        onKeyDown={onKeyDown}
+        className="w-full max-w-md rounded-2xl p-4 shadow-2xl outline-none"
+        style={gradientStyle(gradient)}
       >
-        <h2 id="sc-modal-title" className="mb-4 text-center text-2xl font-bold text-purple-900">
+        <h2 id="sc-modal-title" className={`mb-4 text-center text-2xl font-bold ${tone.strong}`}>
           {revealed ? 'Congratulations!' : 'Scratch your card'}
         </h2>
         <div className="relative mx-auto w-full max-w-[360px]" style={{ aspectRatio: '1.2' }}>
-          <div className="absolute inset-0 flex flex-col items-center justify-center rounded-xl border-2 border-purple-700 bg-white p-4 text-center">
+          <div
+            className="absolute inset-0 flex flex-col items-center justify-center rounded-xl border-2 border-purple-700 bg-white p-4 text-center"
+            aria-live="polite"
+            aria-atomic="true"
+            data-testid="scratch-result"
+          >
             {revealed ? (
               <>
                 <p className="text-lg font-semibold text-purple-900">You won</p>
@@ -192,14 +244,14 @@ export function ScratchCardModal({
           )}
           {(revealed || phase.kind === 'raced') && (
             <>
-              {revealed && payoutPromiseText && <p className="text-center text-sm text-purple-900">{payoutPromiseText}</p>}
+              {revealed && payoutPromiseText && <p className={`text-center text-sm ${tone.strong}`}>{payoutPromiseText}</p>}
               <button type="button" onClick={onClose} className="h-12 w-full rounded-lg bg-purple-700 font-semibold text-white">
                 Done
               </button>
             </>
           )}
-          {(phase.kind === 'scratching' || phase.kind === 'error') && (
-            <button type="button" onClick={onClose} className="h-10 w-full text-sm font-semibold text-purple-900 underline">
+          {(phase.kind === 'scratching' || phase.kind === 'error' || phase.kind === 'revealing') && (
+            <button type="button" onClick={onClose} className={`h-11 w-full text-sm font-semibold underline ${tone.strong}`}>
               Close
             </button>
           )}

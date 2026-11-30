@@ -23,11 +23,14 @@ import {
   type ScratchCampaignSettings,
   type ScratchWhatsappKind,
 } from '@/lib/scratch/setup';
+import { DEFAULT_GRADIENT, MIN_TEXT_CONTRAST, gradientReadability, gradientStyle, isHexColour } from '@/app/sc/[token]/theme';
 import { CampaignTabs, ProblemList, SuccessNote } from '../../campaigns/_components/setup-ui';
 
 type WaForm = Record<ScratchWhatsappKind, { templateName: string; vars: string }>;
 
 interface FormState {
+  /** The campaign had a saved gradient (else the outlet page uses the default and we only save one if changed). */
+  gradientSaved: boolean;
   from: string;
   to: string;
   productLabel: string;
@@ -44,9 +47,12 @@ function toForm(s: ScratchCampaignSettings): FormState {
   const wa = Object.fromEntries(
     SCRATCH_WHATSAPP_KINDS.map((k) => [k, { templateName: s.whatsapp?.[k]?.templateName ?? '', vars: (s.whatsapp?.[k]?.bodyVars ?? []).join(', ') }]),
   ) as WaForm;
+  const saved = !!s.gradient && isHexColour(s.gradient.from) && isHexColour(s.gradient.to);
   return {
-    from: s.gradient?.from ?? '#E53935',
-    to: s.gradient?.to ?? '#8E24AA',
+    // Same default the outlet page falls back to (theme.ts) — what you see here is what the outlet sees.
+    gradientSaved: saved,
+    from: saved ? s.gradient!.from : DEFAULT_GRADIENT.from,
+    to: saved ? s.gradient!.to : DEFAULT_GRADIENT.to,
     productLabel: s.productLabel ?? '',
     termsUrl: s.termsUrl ?? '',
     payoutPromiseText: s.payoutPromiseText ?? '',
@@ -64,7 +70,10 @@ const list = (s: string) => s.split(',').map((x) => x.trim()).filter(Boolean);
 
 /** Builds the settings object — empty sections are left out (the server reports what switch-on still needs). */
 function toSettings(f: FormState): Record<string, unknown> {
-  const out: Record<string, unknown> = { gradient: { from: f.from, to: f.to } };
+  const out: Record<string, unknown> = {};
+  // Untouched default is left out — the outlet page then keeps following the default gradient.
+  const isDefault = f.from.toUpperCase() === DEFAULT_GRADIENT.from && f.to.toUpperCase() === DEFAULT_GRADIENT.to;
+  if (f.gradientSaved || !isDefault) out.gradient = { from: f.from, to: f.to };
   if (f.productLabel.trim()) out.productLabel = f.productLabel.trim();
   if (f.termsUrl.trim()) out.termsUrl = f.termsUrl.trim();
   if (f.payoutPromiseText.trim()) out.payoutPromiseText = f.payoutPromiseText.trim();
@@ -127,6 +136,8 @@ export default function ScratchTemplatesPage() {
 
   if (!campaignId) return null;
   const set = (patch: Partial<FormState>) => setForm((f) => (f ? { ...f, ...patch } : f));
+  const readability = gradientReadability(form);
+
   const setWa = (k: ScratchWhatsappKind, patch: Partial<WaForm[ScratchWhatsappKind]>) =>
     setForm((f) => (f ? { ...f, wa: { ...f.wa, [k]: { ...f.wa[k], ...patch } } } : f));
 
@@ -161,10 +172,23 @@ export default function ScratchTemplatesPage() {
                 </label>
                 <div
                   data-testid="gradient-preview"
-                  className="h-10 flex-1 rounded-lg"
-                  style={{ background: `linear-gradient(135deg, ${form.from}, ${form.to})`, minWidth: 120 }}
-                />
+                  className={`flex h-10 flex-1 items-center justify-center rounded-lg text-sm font-semibold ${
+                    readability.tone === 'light' ? 'text-white' : 'text-purple-900'
+                  }`}
+                  style={{ ...gradientStyle(form), minWidth: 120 }}
+                >
+                  Sample text
+                </div>
+                <Button type="button" variant="ghost" size="sm" onClick={() => set({ from: DEFAULT_GRADIENT.from, to: DEFAULT_GRADIENT.to })}>
+                  Use the default colours
+                </Button>
               </div>
+              {readability.ratio < MIN_TEXT_CONTRAST && (
+                <p role="alert" data-testid="gradient-contrast-warning" className="rounded-md border border-amber-300 bg-amber-50 p-2 text-sm text-amber-900">
+                  Text on the outlet page may be hard to read on these colours (contrast {readability.ratio.toFixed(1)} : 1, aim for{' '}
+                  {MIN_TEXT_CONTRAST} : 1 or more). Pick two light colours or two dark colours.
+                </p>
+              )}
               <Input id="t-product" label="Product label" maxLength={60} value={form.productLabel} onChange={(e) => set({ productLabel: e.target.value })} />
               <Input id="t-terms" label="Terms & conditions link (https://…)" value={form.termsUrl} onChange={(e) => set({ termsUrl: e.target.value })} />
               <Input id="t-promise" label="Payout promise text" maxLength={300} value={form.payoutPromiseText} onChange={(e) => set({ payoutPromiseText: e.target.value })} />

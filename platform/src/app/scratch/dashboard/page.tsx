@@ -10,6 +10,8 @@
  *     (HO / Gifsy / MIS only, §3.2 / §3.4); failed outlet OTP sends (HO / Gifsy / MIS).
  * Amounts: HO / Gifsy / MIS see issued + scratched values; SALES only scratched values (the server never sends them an
  * unrevealed amount — D1′ scope).
+ * Copy (UI/UX audit): plain words for HO / MIS — no vendor names or internal codes; every count in Indian grouping;
+ * each removed holder has its own Retrieve link that opens Allocate with that person pre-selected.
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
@@ -22,7 +24,7 @@ import { Button } from '@/components/ui/button';
 import { formatInrPaise } from '@/lib/money-format';
 import { LIVE_STATE_LABEL } from '@/lib/scratch/setup';
 import type { ScratchMe, ScratchMeCampaign } from '@/lib/scratch/me';
-import { progressLabel, scratchReportsApi, type ScratchDashboard, type ScratchZones } from '@/lib/scratch/reports';
+import { progressLabel, scratchReportsApi, zoneLabel, type ScratchDashboard, type ScratchZones } from '@/lib/scratch/reports';
 import { ClosedBanner, ErrorBox, Loading, WithScratchCampaign } from '../_components/scratch-shared';
 
 type Load<T> = { status: 'loading' } | { status: 'error'; message: string } | { status: 'ready'; data: T };
@@ -56,7 +58,7 @@ function Dashboard({ me, campaign, picker }: { me: ScratchMe; campaign: ScratchM
             {me.readOnly ? ' · view only' : ''}
           </p>
         </div>
-        <div className="ml-auto">{picker}</div>
+        <div className="w-full min-w-0 sm:ml-auto sm:w-auto">{picker}</div>
       </div>
       {!campaign.live && <ClosedBanner reason={campaign.closedReason} what="Redemption, allocation and new links are closed; figures below stay available." />}
       {state.status === 'loading' && <Loading label="Loading the dashboard…" />}
@@ -66,7 +68,24 @@ function Dashboard({ me, campaign, picker }: { me: ScratchMe; campaign: ScratchM
   );
 }
 
-function Attention({ tone, title, detail, href, linkLabel }: { tone: 'danger' | 'warning' | 'ok'; title: string; detail?: string; href?: string; linkLabel?: string }) {
+/** Indian digit grouping for every count. */
+const inr = (n: number | null | undefined) => (n ?? 0).toLocaleString('en-IN');
+
+function Attention({
+  tone,
+  title,
+  detail,
+  href,
+  linkLabel,
+  children,
+}: {
+  tone: 'danger' | 'warning' | 'ok';
+  title: string;
+  detail?: string;
+  href?: string;
+  linkLabel?: string;
+  children?: React.ReactNode;
+}) {
   const cls =
     tone === 'danger'
       ? 'border-red-200 bg-red-50 text-red-900'
@@ -80,9 +99,10 @@ function Attention({ tone, title, detail, href, linkLabel }: { tone: 'danger' | 
       <div className="flex-1">
         <p className="font-medium">{title}</p>
         {detail && <p className="text-xs mt-0.5 opacity-90">{detail}</p>}
+        {children}
       </div>
       {href && (
-        <Link href={href} className="text-xs font-semibold underline whitespace-nowrap">
+        <Link href={href} className="inline-flex min-h-11 items-center text-xs font-semibold underline whitespace-nowrap sm:min-h-0">
           {linkLabel ?? 'View'}
         </Link>
       )}
@@ -120,7 +140,7 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
         key="never"
         tone="danger"
         title={`${plural(m.neverSent, 'message')} never sent`}
-        detail="The send step did not finish (stuck for more than 2 minutes). Use Resend to send a new link."
+        detail="The send step did not finish (stuck for more than 2 minutes). Open Transactions and use “Send a new link”."
         href="/scratch/transactions?delivery=problem"
         linkLabel="See them"
       />,
@@ -150,10 +170,27 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
         key="removed"
         tone="warning"
         title={`Cards held by removed users: ${d.removedHolders.total.toLocaleString('en-IN')}`}
-        detail={d.removedHolders.rows.map((r) => `${r.name}${r.employeeCode ? ` (${r.employeeCode})` : ''} — ${r.count} ${r.clubName}`).join(' · ')}
-        href={canRetrieve ? '/scratch/allocate' : undefined}
-        linkLabel="Retrieve"
-      />,
+      >
+        <ul className="mt-1 space-y-1 text-xs" aria-label="Removed users holding cards">
+          {d.removedHolders.rows.map((r) => (
+            <li key={`${r.salesUserId}-${r.clubId}`} className="flex flex-wrap items-center gap-x-2">
+              <span>
+                {r.name}
+                {r.employeeCode ? ` (${r.employeeCode})` : ''} — {inr(r.count)} {r.clubName}
+              </span>
+              {canRetrieve && (
+                <Link
+                  href={`/scratch/allocate?campaign=${encodeURIComponent(d.campaign.id)}&club=${encodeURIComponent(r.clubId)}&retrieveFrom=${encodeURIComponent(r.salesUserId)}`}
+                  className="inline-flex min-h-11 items-center font-semibold underline sm:min-h-0"
+                  aria-label={`Retrieve ${r.clubName} cards from ${r.name}`}
+                >
+                  Retrieve
+                </Link>
+              )}
+            </li>
+          ))}
+        </ul>
+      </Attention>,
     );
   }
   if (d.zones && d.zones.unzonedRedemptions > 0) {
@@ -161,8 +198,8 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
       <Attention
         key="unzoned"
         tone="warning"
-        title={`${plural(d.zones.unzonedRedemptions, 'redemption')} drawn as UNZONED (${plural(d.zones.unzonedCards, 'card')})`}
-        detail="The rep and every manager above them have no zone, so zone balancing could not apply. Fix the zone in the sales hierarchy."
+        title={`${plural(d.zones.unzonedRedemptions, 'redemption')} drawn with no zone (${plural(d.zones.unzonedCards, 'card')})`}
+        detail="The rep and every manager above them have no zone, so the cards could not be balanced by zone. Set the zone in the sales hierarchy."
       />,
     );
   }
@@ -171,13 +208,20 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
       <Attention
         key="offratio"
         tone="warning"
-        title={`${plural(d.zones.forcedOffRatio, 'draw')} forced off the target mix by the pool`}
-        detail="A denomination ran out, so a zone could not stay on its target mix for these cards."
+        title={`${plural(d.zones.forcedOffRatio, 'draw')} made outside the zone's planned mix of card values`}
+        detail="One card value ran out in the stock, so these draws could not follow the zone's planned mix of values."
       />,
     );
   }
   if (m.otpFailed != null && m.otpFailed > 0) {
-    attention.push(<Attention key="otp" tone="warning" title={`${plural(m.otpFailed, 'outlet OTP')} could not be sent`} detail="The rep saw the error at the time; check the OTP template and MSG91 if this keeps growing." />);
+    attention.push(
+      <Attention
+        key="otp"
+        tone="warning"
+        title={`${plural(m.otpFailed, 'outlet OTP')} could not be sent`}
+        detail="The rep saw the error at the time. If this keeps growing, ask your Gifsy account manager to check the OTP message set-up."
+      />,
+    );
   }
 
   return (
@@ -236,18 +280,18 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
                     <td className="py-2 pr-3 font-medium text-gray-900">{c.name}</td>
                     {sales ? (
                       <>
-                        <td className="py-2 px-2 text-right">{c.held}</td>
-                        <td className="py-2 px-2 text-right">{c.heldByTeam ?? 0}</td>
+                        <td className="py-2 px-2 text-right">{inr(c.held)}</td>
+                        <td className="py-2 px-2 text-right">{inr(c.heldByTeam)}</td>
                       </>
                     ) : (
                       <>
-                        <td className="py-2 px-2 text-right">{c.created ?? 0}</td>
-                        <td className="py-2 px-2 text-right">{c.inPool ?? 0}</td>
-                        <td className="py-2 px-2 text-right">{c.held}</td>
+                        <td className="py-2 px-2 text-right">{inr(c.created)}</td>
+                        <td className="py-2 px-2 text-right">{inr(c.inPool)}</td>
+                        <td className="py-2 px-2 text-right">{inr(c.held)}</td>
                       </>
                     )}
-                    <td className="py-2 px-2 text-right">{c.issued}</td>
-                    <td className="py-2 px-2 text-right">{c.revealed}</td>
+                    <td className="py-2 px-2 text-right">{inr(c.issued)}</td>
+                    <td className="py-2 px-2 text-right">{inr(c.revealed)}</td>
                     {!sales && <td className="py-2 px-2 text-right">{formatInrPaise(c.issuedValuePaise ?? '0')}</td>}
                     <td className="py-2 pl-2 text-right">{formatInrPaise(c.revealedValuePaise)}</td>
                   </tr>
@@ -284,7 +328,7 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
             <CardTitle>Messages to outlets</CardTitle>
             <CardDescription>Latest message of each kind per outlet and channel.</CardDescription>
           </CardHeader>
-          <CardContent>
+          <CardContent className="overflow-x-auto">
             <table className="w-full text-sm" aria-label="Message counters">
               <thead>
                 <tr className="text-left text-xs uppercase text-gray-500 border-b">
@@ -299,16 +343,16 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
                 {(['WHATSAPP', 'SMS'] as const).map((ch) => (
                   <tr key={ch} className="border-b last:border-0">
                     <td className="py-1 pr-2">{ch === 'WHATSAPP' ? 'WhatsApp' : 'SMS'}</td>
-                    <td className="py-1 px-2 text-right">{m.byChannel[ch].sent}</td>
-                    <td className="py-1 px-2 text-right">{m.byChannel[ch].sending}</td>
-                    <td className={`py-1 px-2 text-right ${m.byChannel[ch].failed ? 'text-red-700 font-semibold' : ''}`}>{m.byChannel[ch].failed}</td>
-                    <td className={`py-1 pl-2 text-right ${m.byChannel[ch].neverSent ? 'text-red-700 font-semibold' : ''}`}>{m.byChannel[ch].neverSent}</td>
+                    <td className="py-1 px-2 text-right">{inr(m.byChannel[ch].sent)}</td>
+                    <td className="py-1 px-2 text-right">{inr(m.byChannel[ch].sending)}</td>
+                    <td className={`py-1 px-2 text-right ${m.byChannel[ch].failed ? 'text-red-700 font-semibold' : ''}`}>{inr(m.byChannel[ch].failed)}</td>
+                    <td className={`py-1 pl-2 text-right ${m.byChannel[ch].neverSent ? 'text-red-700 font-semibold' : ''}`}>{inr(m.byChannel[ch].neverSent)}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
             <p className="text-xs text-gray-500 mt-2">
-              Waiting: {m.waiting.total} ({m.waiting.approval} for approval, {m.waiting.payment} for payment)
+              Waiting: {inr(m.waiting.total)} ({inr(m.waiting.approval)} for approval, {inr(m.waiting.payment)} for payment)
             </p>
           </CardContent>
         </Card>
@@ -334,9 +378,9 @@ function ZonesCard({ campaignId }: { campaignId: string }) {
     <Card>
       <CardHeader>
         <CardTitle>Zones</CardTitle>
-        <CardDescription>Each rep draws for the first zone found on them or a manager above them; none ⇒ UNZONED.</CardDescription>
+        <CardDescription>Each rep&apos;s cards follow the first zone set on them or on a manager above them. If none is set, they count under &quot;No zone&quot;.</CardDescription>
       </CardHeader>
-      <CardContent>
+      <CardContent className="overflow-x-auto">
         {state === null && (
           <Button size="sm" variant="outline" onClick={() => void load()}>
             Show zones
@@ -357,20 +401,20 @@ function ZonesCard({ campaignId }: { campaignId: string }) {
             <tbody>
               {state.data.zones.map((z) => (
                 <tr key={z.zoneKey} className="border-b">
-                  <td className="py-1 pr-2">{z.zoneKey}</td>
-                  <td className="py-1 px-2 text-right">{z.salesUsers}</td>
-                  <td className="py-1 px-2 text-right">{z.redemptions}</td>
-                  <td className="py-1 pl-2 text-right">{z.cards}</td>
+                  <td className="py-1 pr-2">{zoneLabel(z.zoneKey)}</td>
+                  <td className="py-1 px-2 text-right">{inr(z.salesUsers)}</td>
+                  <td className="py-1 px-2 text-right">{inr(z.redemptions)}</td>
+                  <td className="py-1 pl-2 text-right">{inr(z.cards)}</td>
                 </tr>
               ))}
               <tr className={state.data.unzoned.salesUsers || state.data.unzoned.redemptions ? 'text-amber-800 font-medium' : ''}>
                 <td className="py-1 pr-2 flex items-center gap-1">
                   {(state.data.unzoned.salesUsers > 0 || state.data.unzoned.redemptions > 0) && <UserX className="w-3 h-3" aria-hidden="true" />}
-                  UNZONED
+                  No zone
                 </td>
-                <td className="py-1 px-2 text-right">{state.data.unzoned.salesUsers}</td>
-                <td className="py-1 px-2 text-right">{state.data.unzoned.redemptions}</td>
-                <td className="py-1 pl-2 text-right">{state.data.unzoned.cards}</td>
+                <td className="py-1 px-2 text-right">{inr(state.data.unzoned.salesUsers)}</td>
+                <td className="py-1 px-2 text-right">{inr(state.data.unzoned.redemptions)}</td>
+                <td className="py-1 pl-2 text-right">{inr(state.data.unzoned.cards)}</td>
               </tr>
             </tbody>
           </table>
@@ -378,7 +422,8 @@ function ZonesCard({ campaignId }: { campaignId: string }) {
         {state?.status === 'ready' && state.data.forcedOffRatio > 0 && (
           <p className="mt-2 text-xs text-amber-800 flex items-center gap-1">
             <MessageSquareWarning className="w-3 h-3" aria-hidden="true" />
-            Off-ratio draws forced by the pool: {state.data.forcedOffRatio}
+            Draws made outside the zone&apos;s planned mix (a card value ran out): {inr(state.data.forcedOffRatio)}
+
           </p>
         )}
       </CardContent>

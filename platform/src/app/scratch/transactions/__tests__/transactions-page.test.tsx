@@ -167,4 +167,21 @@ describe('/scratch/transactions', () => {
     render(page(meOf({})));
     expect(await screen.findByRole('alert')).toHaveTextContent('Campaign not found.');
   });
+
+  it('UI/UX audit: card table scrolls on a phone; plain words; the resend dialog names the outlet and ref', async () => {
+    listItems = [row({ zoneKey: 'UNZONED', cards: [{ ...row().cards[0], payoutStatus: 'ON_HOLD' }] })];
+    render(page(meOf({})));
+    const item = await screen.findByTestId('tx-SC-DIW-000001');
+    fireEvent.click(within(item).getByRole('button', { expanded: false }));
+    const scroller = within(item).getByTestId('cards-scroll-SC-DIW-000001');
+    expect(scroller.className).toMatch(/overflow-x-auto/);
+    expect(scroller).toContainElement(within(item).getByRole('table', { name: 'Cards of SC-DIW-000001' }));
+    expect(item).toHaveTextContent('zone No zone');
+    expect(item).not.toHaveTextContent('UNZONED');
+    expect(item).toHaveTextContent('On hold');
+    expect(item).not.toHaveTextContent('ON_HOLD');
+    fireEvent.click(within(item).getByRole('button', { name: /send a new link/i }));
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent('Sharma Stores (123456, ref SC-DIW-000001)');
+  });
 });

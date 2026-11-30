@@ -8,9 +8,11 @@
  * row shown with its reason; warnings shown) → Confirm (the same file + previewId) → result incl. "not applied" rows
  * (downloadable, formula-injection-safe .xlsx). A stale preview (a newer file previewed elsewhere) → preview again.
  * Built from components/ui (D24 restyle via the shell's `.scratch-theme`).
+ * List: the search is debounced and only the answer to the LATEST request is shown (an older, slower answer for a
+ * previous search / campaign is dropped); switching campaign clears the old campaign's rows at once.
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Download, FileSpreadsheet, Upload } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -30,7 +32,10 @@ import {
 
 type NotApplied = { rowNumber: number; outletCode: string; kind?: string; reasons: string[] };
 
-function downloadNotApplied(rows: NotApplied[], name: string) {
+export const SEARCH_DEBOUNCE_MS = 300;
+
+function downloadNotApplied(
+rows: NotApplied[], name: string) {
   const buf = buildNotAppliedWorkbook(rows);
   const url = URL.createObjectURL(new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
   const a = document.createElement('a');
@@ -135,6 +140,9 @@ export default function ScratchOutletsPage() {
   const [list, setList] = useState<ScratchOutletList | null>(null);
   const [listError, setListError] = useState<string | null>(null);
   const [q, setQ] = useState('');
+  /** The search actually sent — `q` after the typist pauses. */
+  const [searchQ, setSearchQ] = useState('');
+  const listSeq = useRef(0);
   const [filter, setFilter] = useState<ScratchOutletListFilter>('ALL');
   const [page, setPage] = useState(1);
 
@@ -161,14 +169,22 @@ export default function ScratchOutletsPage() {
     };
   }, []);
 
+  useEffect(() => {
+    if (q === searchQ) return;
+    const t = setTimeout(() => setSearchQ(q), SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(t);
+  }, [q, searchQ]);
+
   const loadList = useCallback(async () => {
+    const seq = ++listSeq.current;
     if (!campaignId) return;
-    const r = await scratchOutletsApi.list(campaignId, { q, list: filter, page, pageSize: 50 });
+    const r = await scratchOutletsApi.list(campaignId, { q: searchQ, list: filter, page, pageSize: 50 });
+    if (seq !== listSeq.current) return; // a newer search / page / campaign was asked for since
     if (r.ok) {
       setList(r.data);
       setListError(null);
     } else setListError(r.message);
-  }, [campaignId, q, filter, page]);
+  }, [campaignId, searchQ, filter, page]);
 
   useEffect(() => {
     void loadList();
@@ -181,6 +197,10 @@ export default function ScratchOutletsPage() {
   };
 
   const onCampaign = (id: string) => {
+    if (id !== campaignId) {
+      setList(null);
+      setListError(null);
+    }
     setCampaignId(id);
     setFile(null);
     setFileKey((k) => k + 1);

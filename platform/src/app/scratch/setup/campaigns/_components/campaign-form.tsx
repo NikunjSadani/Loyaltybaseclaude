@@ -99,11 +99,11 @@ export function CampaignForm({ initial, cardsExist = false, submitLabel, busy, o
         <div className="grid gap-4 sm:grid-cols-3">
           <Input
             id="sc-pattern"
-            label="Pattern (no ^ or $)"
+            label="Outlet-ID pattern"
             value={pattern}
             onChange={(e) => setPattern(e.target.value)}
             maxLength={100}
-            helperText="Leave empty to accept any outlet ID."
+            helperText="The format every outlet ID must follow. It is checked against the whole ID, so no start or end markers are needed. Leave empty to accept any outlet ID, or use the button below for the usual 5 to 10 digits."
           />
           <Input id="sc-min" type="number" label="Min length" min={1} max={40} value={minLen} onChange={(e) => setMinLen(e.target.value)} />
           <Input id="sc-max" type="number" label="Max length" min={1} max={40} value={maxLen} onChange={(e) => setMaxLen(e.target.value)} />

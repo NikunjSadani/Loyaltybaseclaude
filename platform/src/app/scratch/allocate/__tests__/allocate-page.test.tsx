@@ -6,8 +6,8 @@
  * Run: npx vitest run src/app/scratch/allocate/__tests__/allocate-page.test.tsx
  */
 import React from 'react';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 
 const api = vi.hoisted(() => ({
   campaigns: vi.fn(),
@@ -148,5 +148,58 @@ describe('/scratch/allocate', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Scratch cards are not switched on for this brand.');
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     expect(await screen.findByText('Cards held by removed users: 5')).toBeInTheDocument();
+  });
+
+  describe('UI/UX audit', () => {
+    afterEach(() => window.history.replaceState(null, '', '/'));
+
+    it('the allocate success message survives the balance refresh (no unmount)', async () => {
+      let release!: () => void;
+      api.allocate.mockResolvedValue(MOVE('ALLOCATE', '2 Gold cards allocated from Asha to Ravi.'));
+      render(<ScratchAllocatePage />);
+      await screen.findByText('Cards held by removed users: 5');
+      api.team.mockImplementationOnce(() => new Promise((res) => (release = () => res({ ok: true, data: VIEW }))));
+      pick('allocate-target', 'Ravi · E-a · SO');
+      fireEvent.change(screen.getByLabelText('Number of cards'), { target: { value: '2' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Allocate' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Confirm allocation' }));
+      expect(await screen.findByText('2 Gold cards allocated from Asha to Ravi.')).toBeInTheDocument();
+      expect(screen.queryByText('Loading balances…')).toBeNull(); // refreshing in place
+      await act(async () => release());
+      expect(api.team).toHaveBeenCalledTimes(2);
+      expect(screen.getByText('2 Gold cards allocated from Asha to Ravi.')).toBeInTheDocument();
+    });
+
+    it('after a retrieval the pre-selected person is cleared even though they still hold cards', async () => {
+      api.previewRetrieval.mockResolvedValue({
+        ok: true,
+        data: { clubId: 'g', clubName: 'Gold', requested: 2, available: 5, short: false, from: { id: 'r', name: 'Gone Guy', employeeCode: null, removed: true }, to: null, wholePathReversed: 0, levelsDropped: [], summary: '2 Gold cards will move.' },
+      });
+      api.retrieve.mockResolvedValue(MOVE('RETRIEVE', '2 Gold cards retrieved from Gone Guy to Asha.'));
+      const after = { ...VIEW, removedHolders: [person('r', 'Gone Guy', { removed: true, balances: bal(3) })], removedHeldTotal: 3 };
+      render(<ScratchAllocatePage />);
+      fireEvent.click(await screen.findByRole('button', { name: 'Retrieve from Gone Guy' }));
+      await waitFor(() => expect(screen.getByTestId('retrieve-removed-input')).toHaveValue('Gone Guy · E-r · SO (removed) — holds 5'));
+      api.team.mockResolvedValue({ ok: true, data: after });
+      fireEvent.change(screen.getByLabelText('Number of cards'), { target: { value: '2' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Review retrieval' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Confirm retrieval' }));
+      expect(await screen.findByText('2 Gold cards retrieved from Gone Guy to Asha.')).toBeInTheDocument();
+      await screen.findByText('Cards held by removed users: 3');
+      expect(screen.getByTestId('retrieve-removed-input')).toHaveValue('');
+      expect(screen.getByText('2 Gold cards retrieved from Gone Guy to Asha.')).toBeInTheDocument();
+    });
+
+    it('dashboard deep link ?retrieveFrom= opens Retrieve with that person chosen', async () => {
+      window.history.replaceState(null, '', '/scratch/allocate?campaign=c1&club=g&retrieveFrom=r');
+      render(<ScratchAllocatePage />);
+      await waitFor(() => expect(screen.getByTestId('retrieve-removed-input')).toHaveValue('Gone Guy · E-r · SO (removed) — holds 5'));
+    });
+
+    it('counts use Indian digit grouping in the team table', async () => {
+      api.team.mockResolvedValue({ ok: true, data: { ...VIEW, members: [person('a', 'Ravi', { balances: bal(1234567) })] } });
+      render(<ScratchAllocatePage />);
+      expect((await screen.findAllByText('12,34,567')).length).toBeGreaterThan(0);
+    });
   });
 });

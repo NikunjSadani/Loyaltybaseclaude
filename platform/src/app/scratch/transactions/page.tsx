@@ -27,12 +27,12 @@ import { downloadBlob } from '@/lib/download';
 import type { ScratchMe, ScratchMeCampaign } from '@/lib/scratch/me';
 import {
   amountLabel,
-  APPROVAL_LABEL,
+  approvalLabel,
   buildTransactionsWorkbook,
   deliveryLabel,
   exportFileName,
   istDateTime,
-  PAYOUT_LABEL,
+  payoutLabel,
   progressLabel,
   SCRATCH_PROGRESS,
   scratchReportsApi,
@@ -41,6 +41,7 @@ import {
   type ScratchTxFilters,
   type ScratchTxPage,
   type ScratchTxRow,
+  zoneLabel,
 } from '@/lib/scratch/reports';
 import { ClosedBanner, ErrorBox, Loading, WithScratchCampaign } from '../_components/scratch-shared';
 
@@ -104,7 +105,12 @@ function Transactions({ me, campaign, picker, initial }: { me: ScratchMe; campai
     const bytes = buildTransactionsWorkbook(r.data);
     downloadBlob(new Blob([bytes as BlobPart], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), exportFileName(r.data.campaign.code));
     const cards = r.data.items.reduce((n, i) => n + i.cards.length, 0);
-    setExporting({ busy: false, error: null, done: `Downloaded ${r.data.total} redemption${r.data.total === 1 ? '' : 's'} (${cards} card row${cards === 1 ? '' : 's'}).` });
+    setExporting({
+      busy: false,
+      error: null,
+      done: `Downloaded ${r.data.total.toLocaleString('en-IN')} redemption${r.data.total === 1 ? '' : 's'} (${cards.toLocaleString('en-IN')} card row${cards === 1 ? '' : 's'}).`,
+    });
+
   };
 
   const set = (patch: Partial<ScratchTxFilters>) => setDraft((d) => ({ ...d, ...patch }));
@@ -129,7 +135,7 @@ function Transactions({ me, campaign, picker, initial }: { me: ScratchMe; campai
             {me.readOnly ? ' View only.' : ''}
           </p>
         </div>
-        <div className="ml-auto">{picker}</div>
+        <div className="w-full min-w-0 sm:ml-auto sm:w-auto">{picker}</div>
       </div>
       {!campaign.live && <ClosedBanner reason={campaign.closedReason} what="New links can no longer be sent." />}
 
@@ -224,7 +230,7 @@ function Transactions({ me, campaign, picker, initial }: { me: ScratchMe; campai
       {list.status === 'ready' && (
         <>
           <p className="text-sm text-gray-600" role="status">
-            {list.page.total.toLocaleString('en-IN')} redemption{list.page.total === 1 ? '' : 's'} · showing {list.items.length}
+            {list.page.total.toLocaleString('en-IN')} redemption{list.page.total === 1 ? '' : 's'} · showing {list.items.length.toLocaleString('en-IN')}
           </p>
           {list.items.length === 0 ? (
             <Card>
@@ -314,7 +320,7 @@ function TxRow({ row, campaignId, onChanged }: { row: ScratchTxRow; campaignId: 
         </span>
         {!row.inList && <Badge variant="warning">Not in list</Badge>}
         <span className="text-xs text-gray-600">
-          {row.club.name} · {row.cardCount} card{row.cardCount === 1 ? '' : 's'} · {totalLabel(row)}
+          {row.club.name} · {row.cardCount.toLocaleString('en-IN')} card{row.cardCount === 1 ? '' : 's'} · {totalLabel(row)}
         </span>
         <Badge variant={row.outletProgress === 'SCRATCHED' ? 'success' : 'info'}>{progressLabel(row.outletProgress)}</Badge>
         <Badge variant={deliveryVariant(wa?.status)}>WhatsApp: {deliveryLabel(wa)}</Badge>
@@ -336,7 +342,9 @@ function TxRow({ row, campaignId, onChanged }: { row: ScratchTxRow; campaignId: 
       )}
       {open && (
         <div className="border-t border-gray-100 px-3 py-3 space-y-3">
-          <table className="w-full text-sm" aria-label={`Cards of ${row.ref}`}>
+          {/* Wide card table scrolls sideways on a phone instead of squashing (UI/UX audit). */}
+          <div className="-mx-3 overflow-x-auto px-3" data-testid={`cards-scroll-${row.ref}`}>
+          <table className="w-full min-w-[34rem] text-sm" aria-label={`Cards of ${row.ref}`}>
             <thead>
               <tr className="text-left text-xs uppercase text-gray-500 border-b">
                 <th className="py-1 pr-2">#</th>
@@ -354,15 +362,16 @@ function TxRow({ row, campaignId, onChanged }: { row: ScratchTxRow; campaignId: 
                   <td className="py-1 px-2 font-mono text-xs">{c.cardNumber}</td>
                   <td className={`py-1 px-2 ${c.amountHidden ? 'text-gray-400 italic' : ''}`}>{amountLabel(c)}</td>
                   <td className="py-1 px-2">{c.revealedAt ? istDateTime(c.revealedAt) : 'Not yet'}</td>
-                  <td className="py-1 px-2">{c.approvalStatus ? (APPROVAL_LABEL[c.approvalStatus] ?? c.approvalStatus) : ''}</td>
-                  <td className="py-1 pl-2">{PAYOUT_LABEL[c.payoutStatus] ?? c.payoutStatus}</td>
+                  <td className="py-1 px-2">{c.approvalStatus ? approvalLabel(c.approvalStatus) : ''}</td>
+                  <td className="py-1 pl-2">{payoutLabel(c.payoutStatus)}</td>
                 </tr>
               ))}
             </tbody>
           </table>
+          </div>
           <div className="text-xs text-gray-600 space-y-1">
             <p>
-              Outlet mobile {row.outletMobile} · cases {row.casesBefore} → {row.casesAfter} · zone {row.zoneKey} · UPI {row.upiCaptured ? 'given' : 'not given yet'} · link sent{' '}
+              Outlet mobile {row.outletMobile} · cases {row.casesBefore} → {row.casesAfter} · zone {zoneLabel(row.zoneKey)} · UPI {row.upiCaptured ? 'given' : 'not given yet'} · link sent{' '}
               {row.linkSendCount} time{row.linkSendCount === 1 ? '' : 's'} (latest {istDateTime(row.linkIssuedAt)})
             </p>
             {row.delivery.length === 0 && <p className="text-red-700">No link message was recorded for this redemption.</p>}
@@ -381,13 +390,13 @@ function TxRow({ row, campaignId, onChanged }: { row: ScratchTxRow; campaignId: 
           </div>
           <div className="flex flex-wrap gap-2">
             {row.canResend && (
-              <Button size="sm" onClick={() => setConfirm('resend')} disabled={busy}>
+              <Button size="sm" className="min-h-11 sm:min-h-0" onClick={() => setConfirm('resend')} disabled={busy}>
                 <RefreshCw className="w-4 h-4 mr-1" aria-hidden="true" />
                 Send a new link
               </Button>
             )}
             {row.canRotateLink && (
-              <Button size="sm" variant="outline" onClick={() => setConfirm('link')} disabled={busy}>
+              <Button size="sm" variant="outline" className="min-h-11 sm:min-h-0" onClick={() => setConfirm('link')} disabled={busy}>
                 Get link (Gifsy)
               </Button>
             )}
@@ -409,8 +418,8 @@ function TxRow({ row, campaignId, onChanged }: { row: ScratchTxRow; campaignId: 
         title={confirm === 'link' ? 'Get a new link?' : 'Send a new link?'}
         description={
           confirm === 'link'
-            ? "The outlet's current link stops working. The new link is shown to you once — you pass it on yourself."
-            : "The outlet's current link stops working and a new one goes by WhatsApp and SMS."
+            ? `For ${row.outletName || row.outletCode} (${row.outletCode}, ref ${row.ref}). The outlet's current link stops working. The new link is shown to you once — you pass it on yourself.`
+            : `To ${row.outletName || row.outletCode} (${row.outletCode}, ref ${row.ref}) on ${row.outletMobile}. The outlet's current link stops working and a new one goes by WhatsApp and SMS.`
         }
       >
         <div className="flex justify-end gap-2">

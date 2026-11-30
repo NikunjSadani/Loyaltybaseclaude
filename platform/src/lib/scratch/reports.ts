@@ -220,6 +220,22 @@ export function totalLabel(r: Pick<ScratchTxRow, 'totalAmountPaise' | 'revealedA
   return revealed > 0 ? `${formatInrPaise(r.revealedAmountPaise)} revealed so far (${revealed} of ${r.cards.length})` : HIDDEN_AMOUNT_LABEL;
 }
 
+/** Plain words for a status code the screen has no label for yet ("PAYMENT_ON_HOLD" → "Payment on hold") — never a raw enum. */
+export function humanEnum(code: string | null | undefined): string {
+  if (!code) return '';
+  const words = code.replace(/[_-]+/g, ' ').trim().toLowerCase();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+/** The draw zone in plain words — the server's "UNZONED" bucket is "No zone". */
+export function zoneLabel(zoneKey: string | null | undefined): string {
+  if (!zoneKey || zoneKey === 'UNZONED') return 'No zone';
+  return zoneKey;
+}
+
+export const approvalLabel = (s: string): string => APPROVAL_LABEL[s] ?? humanEnum(s);
+export const payoutLabel = (s: string): string => PAYOUT_LABEL[s] ?? humanEnum(s);
+
 export const APPROVAL_LABEL: Record<string, string> = { PENDING: 'Awaiting approval', APPROVED: 'Approved', REJECTED: 'Rejected' };
 export const PAYOUT_LABEL: Record<string, string> = { NONE: 'Not paid', EXPORTED: 'In a payment file', PAID: 'Paid', FAILED: 'Payment failed' };
 
@@ -234,7 +250,7 @@ const DELIVERY_LABEL: Record<string, string> = {
 
 export function deliveryLabel(d: Pick<ScratchTxDelivery, 'status'> | undefined): string {
   if (!d) return 'No message';
-  return DELIVERY_LABEL[d.status] ?? d.status;
+  return DELIVERY_LABEL[d.status] ?? humanEnum(d.status);
 }
 
 const PROGRESS_TEXT: Record<ScratchProgress, string> = {
@@ -244,7 +260,7 @@ const PROGRESS_TEXT: Record<ScratchProgress, string> = {
   SCRATCHING: 'Scratching',
   SCRATCHED: 'Scratched',
 };
-export const progressLabel = (p: string): string => PROGRESS_TEXT[p as ScratchProgress] ?? p;
+export const progressLabel = (p: string): string => PROGRESS_TEXT[p as ScratchProgress] ?? humanEnum(p);
 
 /** ISO → "1 Dec 2026, 3:04 pm" in IST. */
 export function istDateTime(iso: string | null | undefined): string {
@@ -277,7 +293,7 @@ export function exportSheetRows(items: ScratchTxRow[]): Record<string, string | 
       'Redeemed by': `${r.redeemedBy.name}${r.redeemedBy.removed ? ' (removed)' : ''}`,
       'Employee code': r.redeemedBy.employeeCode,
       Level: r.redeemedBy.levelCode ?? '',
-      Zone: r.zoneKey,
+      Zone: zoneLabel(r.zoneKey),
       'WhatsApp link': deliveryLabel(wa),
       'SMS link': deliveryLabel(sms),
       'Links sent': r.linkSendCount,
@@ -290,8 +306,8 @@ export function exportSheetRows(items: ScratchTxRow[]): Record<string, string | 
         'Card slot': c?.slot ?? '',
         Amount: c ? amountLabel(c) : '',
         'Scratched on (IST)': c?.revealedAt ? istDateTime(c.revealedAt) : c ? 'Not yet' : '',
-        Approval: c?.approvalStatus ? (APPROVAL_LABEL[c.approvalStatus] ?? c.approvalStatus) : '',
-        Payout: c ? (PAYOUT_LABEL[c.payoutStatus] ?? c.payoutStatus) : '',
+        Approval: c?.approvalStatus ? approvalLabel(c.approvalStatus) : '',
+        Payout: c ? payoutLabel(c.payoutStatus) : '',
       });
     }
   }

@@ -1,7 +1,7 @@
 /// <reference types="vitest/globals" />
 /**
  * /scratch/dashboard (WP-W7): loud counters (failed / never sent / waiting), not-in-list, cards held by removed users,
- * UNZONED + forced off-ratio (HO view), the SALES view without stock / issued value, "nothing needs attention" only
+ * no-zone + off-mix draws (HO view), the SALES view without stock / issued value, "nothing needs attention" only
  * when it is true, the /me loading / error / no-campaign states, and the campaign picker.
  * Run: npx vitest run src/app/scratch/dashboard/__tests__/dashboard-page.test.tsx
  */
@@ -76,11 +76,17 @@ describe('/scratch/dashboard', () => {
     expect(att).toHaveTextContent('3 outlets not in the outlet list');
     expect(att).toHaveTextContent('Cards held by removed users: 6');
     expect(att).toHaveTextContent('Ravi (E9) — 6 Gold');
-    expect(att).toHaveTextContent('2 redemptions drawn as UNZONED (3 cards)');
-    expect(att).toHaveTextContent('1 draw forced off the target mix');
+    expect(att).toHaveTextContent('2 redemptions drawn with no zone (3 cards)');
+    expect(att).toHaveTextContent("1 draw made outside the zone's planned mix of card values");
+    // plain words for HO / MIS (UI/UX audit): no vendor names or internal codes
+    expect(att).not.toHaveTextContent(/MSG91|UNZONED|forced off the target mix|Use Resend/);
     expect(att).toHaveTextContent('3 outlet OTPs could not be sent');
     expect(screen.getAllByRole('link', { name: 'See them' })[0]).toHaveAttribute('href', '/scratch/transactions?delivery=problem');
-    expect(screen.getByRole('link', { name: 'Retrieve' })).toHaveAttribute('href', '/scratch/allocate');
+    // each removed holder opens Allocate with that person (and club) pre-selected
+    expect(screen.getByRole('link', { name: 'Retrieve Gold cards from Ravi' })).toHaveAttribute(
+      'href',
+      '/scratch/allocate?campaign=camp1&club=club1&retrieveFrom=su9',
+    );
     expect(screen.getByText('Issued value')).toBeInTheDocument();
     expect(screen.getByText('₹3,000.00')).toBeInTheDocument();
   });
@@ -98,7 +104,7 @@ describe('/scratch/dashboard', () => {
     expect(screen.queryByText('In pool')).not.toBeInTheDocument();
     expect(screen.queryByText(/UNZONED/)).not.toBeInTheDocument();
     // no Allocate for this rep → the removed-holders tile has no Retrieve link
-    expect(screen.queryByRole('link', { name: 'Retrieve' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /^Retrieve/ })).not.toBeInTheDocument();
   });
 
   it('"Nothing needs attention" only when every counter is zero', async () => {
@@ -112,12 +118,19 @@ describe('/scratch/dashboard', () => {
     expect(await screen.findByText('Nothing needs attention right now.')).toBeInTheDocument();
   });
 
-  it('zones on demand (HO / Gifsy / MIS) incl. UNZONED', async () => {
+  it('counts use Indian digit grouping', async () => {
+    payload = dash({ clubs: [{ ...dash().clubs[0], created: 1234567 }] });
+    render(page({ status: 'ready', me: meOf() }));
+    expect(await screen.findByText('12,34,567')).toBeInTheDocument();
+  });
+
+  it('zones on demand (HO / Gifsy / MIS) incl. the no-zone row in plain words', async () => {
     render(page({ status: 'ready', me: meOf() }));
     fireEvent.click(await screen.findByRole('button', { name: 'Show zones' }));
     const t = await screen.findByRole('table', { name: 'Zones' });
     expect(t).toHaveTextContent('NORTH');
-    expect(t).toHaveTextContent('UNZONED');
+    expect(t).toHaveTextContent('No zone');
+    expect(t).not.toHaveTextContent('UNZONED');
   });
 
   it('campaign picker switches campaign and shows the closed banner for an ended one', async () => {

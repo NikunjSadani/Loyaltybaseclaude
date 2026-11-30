@@ -19,12 +19,14 @@ const COPY: Record<LinkProblem['kind'], { icon: string; title: string; body: str
   REPLACED: {
     icon: '🔄',
     title: 'This link has been replaced',
-    body: 'A newer link was sent to you. Please open the latest message we sent you and use that link.',
+    body:
+      'A newer link was sent to you. Please open the latest message we sent you and use that link. If you did not get a new message, contact your sales representative.',
   },
   CLOSED: {
     icon: '⏸️',
     title: 'This campaign is closed',
-    body: 'Scratch cards can no longer be claimed or scratched from this link.',
+    // Owner: no summary here, but never imply the outlet lost what it already won.
+    body: 'Rewards you already scratched will still be paid.',
   },
   NETWORK: {
     icon: '📶',
@@ -35,7 +37,13 @@ const COPY: Record<LinkProblem['kind'], { icon: string; title: string; body: str
 
 export function StatusScreen({ problem, onRetry, retrying }: { problem: LinkProblem; onRetry?: () => void; retrying?: boolean }) {
   const c = COPY[problem.kind];
-  const detail = problem.kind === 'CLOSED' ? problem.message : null;
+  // The server's own wording (why it closed / that it was replaced) leads; CLOSED always says the campaign ended.
+  const detail =
+    problem.kind === 'CLOSED'
+      ? problem.message || 'This campaign has ended.'
+      : problem.kind === 'REPLACED'
+        ? problem.message || null
+        : null;
   return (
     <div className="mx-auto w-full max-w-md rounded-2xl bg-white/95 p-8 text-center shadow-2xl">
       <div className="mb-4 text-5xl" aria-hidden="true">

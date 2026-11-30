@@ -87,3 +87,11 @@ describe('lib/scratch/redeem', () => {
     expect(needsResend(v({ outletProgress: 'SCRATCHED', delivery: [] }))).toBe(false);
   });
 });
+
+describe('statusLabel (UI/UX audit)', () => {
+  it('known codes use their label; unknown ones are spelled out', async () => {
+    const { statusLabel } = await import('../redeem');
+    expect(statusLabel('SENT')).toBe('Sent');
+    expect(statusLabel('RATE_LIMITED')).toBe('Rate limited');
+  });
+});

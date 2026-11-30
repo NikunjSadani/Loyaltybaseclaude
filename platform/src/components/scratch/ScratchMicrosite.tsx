@@ -14,9 +14,12 @@
  *
  * The server reveals slots in order; the grid position the outlet tapped is purely visual. On reload the revealed
  * amounts fill the first grid positions.
+ * Text drawn straight on the campaign gradient is dark or white by luminance (theme.ts), so any gradient is readable.
+ * The outlet may close the scratch dialog while a reveal is in flight; a late answer still lands on the grid (the
+ * card WAS revealed) but never drives a dialog opened since for another card.
  */
-import { useCallback, useMemo, useState } from 'react';
-import { gradientStyle, DEFAULT_GRADIENT } from '@/app/sc/[token]/theme';
+import { useCallback, useMemo, useRef, useState } from 'react';
+import { gradientReadability, gradientStyle, DEFAULT_GRADIENT, TONE_TEXT } from '@/app/sc/[token]/theme';
 import { StatusScreen, type LinkProblem } from './StatusScreen';
 import { UpiStep, type UpiSubmit } from './UpiStep';
 import { ScratchCardModal, type RevealPhase } from './ScratchCardModal';
@@ -71,13 +74,16 @@ export function ScratchMicrosite({ token, initial }: { token: string; initial: M
   const [error, setError] = useState<string | null>(null);
   const [active, setActive] = useState<number | null>(null);
   const [phase, setPhase] = useState<RevealPhase>({ kind: 'scratching' });
+  /** Bumped whenever a dialog opens (odd) or closes (even): an answer for an older dialog must not drive the current one. */
+  const dialogGen = useRef(0);
 
   const gradient = view?.campaign.gradient ?? (initial.state === 'CLOSED' ? initial.gradient : undefined) ?? DEFAULT_GRADIENT;
+  const tone = TONE_TEXT[gradientReadability(gradient).tone];
 
   /** A typed link-level refusal switches to its screen; anything else stays inline. Returns true if handled. */
   const handleLinkRefusal = useCallback((r: Extract<ApiResult<unknown>, { ok: false }>): boolean => {
     if (r.state === 'INVALID') setProblem({ kind: 'INVALID' });
-    else if (r.state === 'REPLACED') setProblem({ kind: 'REPLACED' });
+    else if (r.state === 'REPLACED') setProblem({ kind: 'REPLACED', message: r.message });
     else if (r.state === 'CLOSED') setProblem({ kind: 'CLOSED', message: r.message });
     else return false;
     setActive(null);
@@ -131,17 +137,26 @@ export function ScratchMicrosite({ token, initial }: { token: string; initial: M
 
   const onThreshold = async () => {
     if (active === null) return;
+    const gen = dialogGen.current;
+    const at = active;
     setPhase({ kind: 'revealing' });
     const r = await scratchPublicApi.reveal(token);
+    const current = dialogGen.current === gen;
     if (!r.ok) {
       if (handleLinkRefusal(r)) return;
-      setPhase({ kind: 'error', message: r.message });
+      if (current) setPhase({ kind: 'error', message: r.message });
       return;
     }
     const { card, revealed } = r.data;
     setView((v) => (v ? { ...v, revealed, totalRevealedPaise: r.data.totalPaise } : v));
+    if (!current) {
+      // The outlet closed this dialog before the answer came: show the card on the grid, nothing else.
+      setPlaced((p) => (card && !Object.values(p).some((c) => c.slot === card.slot) ? { ...p, [firstFree(p, at)]: card } : p));
+      if (revealed.length >= r.data.cardCount && dialogGen.current % 2 === 0) setStep('done');
+      return;
+    }
     if (card) {
-      setPlaced((p) => ({ ...p, [active]: card }));
+      setPlaced((p) => ({ ...p, [at]: card }));
       setPhase({ kind: 'revealed', amountPaise: card.amountPaise });
       confettiBurst();
     } else {
@@ -151,7 +166,14 @@ export function ScratchMicrosite({ token, initial }: { token: string; initial: M
     }
   };
 
+  const openCard = (i: number) => {
+    dialogGen.current++;
+    setPhase({ kind: 'scratching' });
+    setActive(i);
+  };
+
   const closeModal = () => {
+    dialogGen.current++;
     setActive(null);
     setPhase({ kind: 'scratching' });
     if (view && view.revealed.length >= view.cardCount) setStep('done');
@@ -167,10 +189,10 @@ export function ScratchMicrosite({ token, initial }: { token: string; initial: M
         ) : view ? (
           <>
             <header className="mb-6 text-center">
-              <p className="text-sm font-semibold uppercase tracking-wide text-purple-900/80">Welcome to</p>
-              <h1 className="text-3xl font-bold text-purple-900 md:text-4xl">{view.campaign.name}</h1>
+              <p className={`text-sm font-semibold uppercase tracking-wide ${tone.soft}`}>Welcome to</p>
+              <h1 className={`break-words text-3xl font-bold md:text-4xl ${tone.strong}`}>{view.campaign.name}</h1>
               {view.campaign.productLabel && (
-                <p className="mt-1 text-lg font-semibold text-purple-800">{view.campaign.productLabel}</p>
+                <p className={`mt-1 break-words text-lg font-semibold ${tone.strong}`}>{view.campaign.productLabel}</p>
               )}
             </header>
 
@@ -201,6 +223,7 @@ export function ScratchMicrosite({ token, initial }: { token: string; initial: M
                       submitting={busy}
                       serverError={error}
                       onSubmit={onUpi}
+                      onEdit={() => setError(null)}
                     />
                   </div>
                 )}
@@ -208,7 +231,7 @@ export function ScratchMicrosite({ token, initial }: { token: string; initial: M
             )}
 
             {step === 'grid' && (
-              <Grid view={view} placed={placed} onPick={(i) => { setPhase({ kind: 'scratching' }); setActive(i); }} />
+              <Grid view={view} placed={placed} tone={tone} onPick={openCard} />
             )}
 
             {step === 'done' && <Done view={view} total={total} alreadyDone={alreadyDone} />}
@@ -225,7 +248,7 @@ export function ScratchMicrosite({ token, initial }: { token: string; initial: M
             )}
           </>
         ) : null}
-        <p className="mt-8 text-center text-xs text-purple-900/70">For support, contact your sales representative.</p>
+        <p className={`mt-8 text-center text-xs ${tone.soft}`}>For support, contact your sales representative.</p>
       </div>
     </main>
   );
@@ -245,9 +268,9 @@ function Details({ view }: { view: PublicView }) {
       <h2 className="mb-3 text-lg font-semibold text-purple-900">Transaction details</h2>
       <dl className="grid grid-cols-2 gap-3">
         {rows.map(([k, v]) => (
-          <div key={k} className="min-w-0">
+          <div key={k} className={k === 'Outlet name' ? 'col-span-2 min-w-0' : 'min-w-0'}>
             <dt className="text-xs font-semibold text-purple-800">{k}</dt>
-            <dd className="truncate rounded-md bg-white px-2 py-2 text-sm text-gray-900">{v}</dd>
+            <dd className="break-words rounded-md bg-white px-2 py-2 text-sm text-gray-900">{v}</dd>
           </div>
         ))}
       </dl>
@@ -255,17 +278,35 @@ function Details({ view }: { view: PublicView }) {
   );
 }
 
-function Grid({ view, placed, onPick }: { view: PublicView; placed: Record<number, PublicCard>; onPick: (i: number) => void }) {
+/** Where a card revealed after its dialog closed goes: the tapped position if still free, else the first free one. */
+function firstFree(placed: Record<number, PublicCard>, preferred: number): number {
+  if (!placed[preferred]) return preferred;
+  let i = 0;
+  while (placed[i]) i++;
+  return i;
+}
+
+function Grid({
+  view,
+  placed,
+  tone,
+  onPick,
+}: {
+  view: PublicView;
+  placed: Record<number, PublicCard>;
+  tone: { strong: string; soft: string };
+  onPick: (i: number) => void;
+}) {
   const scratched = view.revealed.length;
   const full = scratched >= view.cardCount;
   return (
     <section>
       <div className="mb-6 text-center">
-        <h2 className="text-3xl font-bold text-purple-900">Scratch &amp; Win!</h2>
-        <p className="mt-1 text-lg font-semibold text-purple-800">
+        <h2 className={`text-3xl font-bold ${tone.strong}`}>Scratch &amp; Win!</h2>
+        <p className={`mt-1 text-lg font-semibold ${tone.strong}`}>
           Scratched: {scratched} / {view.cardCount}
         </p>
-        <p className="text-sm text-purple-900/80">
+        <p className={`text-sm ${tone.soft}`}>
           Scratch {view.cardCount} of {view.gridSize} cards to reveal your rewards
         </p>
       </div>
@@ -274,7 +315,12 @@ function Grid({ view, placed, onPick }: { view: PublicView; placed: Record<numbe
           const card = placed[i];
           if (card) {
             return (
-              <div key={i} className="flex aspect-[4/3] flex-col items-center justify-center rounded-xl bg-white p-2 shadow ring-2 ring-emerald-500">
+              <div
+                key={i}
+                role="group"
+                aria-label={`Card ${i + 1}: ${formatRupees(card.amountPaise)}`}
+                className="flex aspect-[4/3] flex-col items-center justify-center rounded-xl bg-white p-2 shadow ring-2 ring-emerald-500"
+              >
                 <span className="text-2xl" aria-hidden="true">
                   🎉
                 </span>
@@ -284,8 +330,13 @@ function Grid({ view, placed, onPick }: { view: PublicView; placed: Record<numbe
           }
           if (full) {
             return (
-              <div key={i} className="flex aspect-[4/3] items-center justify-center rounded-xl bg-white/50 text-sm font-semibold text-gray-500 opacity-50">
-                🔒 Locked
+              <div
+                key={i}
+                role="group"
+                aria-label={`Card ${i + 1}: locked`}
+                className="flex aspect-[4/3] items-center justify-center rounded-xl bg-white/80 text-sm font-semibold text-gray-600"
+              >
+                <span aria-hidden="true">🔒 </span>Locked
               </div>
             );
           }
@@ -294,10 +345,12 @@ function Grid({ view, placed, onPick }: { view: PublicView; placed: Record<numbe
               key={i}
               type="button"
               onClick={() => onPick(i)}
-              className="flex aspect-[4/3] items-center justify-center rounded-xl border-2 border-purple-400/60 bg-gradient-to-br from-purple-500/40 to-purple-700/40 p-2 text-sm font-bold text-purple-950 shadow transition active:scale-95"
+              aria-label={`Card ${i + 1}: tap to scratch`}
+              className="flex aspect-[4/3] items-center justify-center rounded-xl border-2 border-white/70 bg-gradient-to-br from-purple-600 to-purple-800 p-2 text-sm font-bold text-white shadow transition active:scale-95"
             >
-              👆 Tap to scratch
+              <span aria-hidden="true">👆 </span>Tap to scratch
             </button>
+
           );
         })}
       </div>

@@ -112,6 +112,8 @@ export default function ScratchCampaignDetailPage() {
         <Badge variant={c.liveState === 'LIVE' ? 'success' : 'warning'}>{LIVE_STATE_LABEL[c.liveState]}</Badge>
       </div>
 
+      {/* A failed refresh (after a save / switch) is shown too — the page keeps the last good copy. */}
+      <ProblemList title="Couldn't refresh this campaign — what you see may be out of date" problems={loadError} />
       <ProblemList title="Not done" problems={problems} />
       <SuccessNote text={note} />
       <WarningList title="Please note" warnings={warnings} />

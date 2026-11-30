@@ -12,9 +12,13 @@
  * SALES never see an amount or the outlet link (design §8.2). Below the form: the rep's own redemptions with the
  * delivery status per channel ("never sent" included) and a resend per row.
  * Built from components/ui (D24 restyle via the shell's `.scratch-theme`).
+ *
+ * Late answers (UI/UX audit): every lookup / send-OTP / verify / quote is tagged with the outlet ID, mobile and cases
+ * it was asked for; an answer that arrives after the rep changed any of them is dropped (it would describe another
+ * outlet / number / case count).
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Loader2, Lock, Send } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -33,7 +37,7 @@ import {
   rememberCampaign,
   rememberedCampaign,
   scratchRedeemApi,
-  STATUS_LABEL,
+  statusLabel,
   type MessageOutcome,
   type RedeemCampaign,
   type RedeemQuote,
@@ -200,12 +204,27 @@ export default function ScratchRedeemPage() {
   const code = outletCode.trim();
   const mobileOk = normaliseMobile(mobile);
 
+  // What the form says RIGHT NOW — read by an answer when it arrives (refs, not the render it was asked in).
+  const current = useRef({ campaignId: '', code: '', mobile: null as string | null, cases: '' });
+  current.current = { campaignId, code, mobile: mobileOk, cases: cases.trim() };
+  const seq = useRef({ lookup: 0, otp: 0, quote: 0 });
+  type Asked = { campaignId: string; code: string; mobile?: string | null; cases?: string };
+  const stillAsked = (a: Asked) =>
+    current.current.campaignId === a.campaignId &&
+    current.current.code === a.code &&
+    (a.mobile === undefined || current.current.mobile === a.mobile) &&
+    (a.cases === undefined || current.current.cases === a.cases);
+
   const doLookup = async () => {
     if (!campaign || !code) return;
+    const n = ++seq.current.lookup;
+    const asked: Asked = { campaignId: campaign.id, code };
     setLookupBusy(true);
     setLookupError(null);
     const r = await scratchOutletsApi.lookup(campaign.id, code);
+    if (n !== seq.current.lookup) return;
     setLookupBusy(false);
+    if (!stillAsked(asked)) return; // the rep typed another outlet ID meanwhile
     if (!r.ok) {
       setLookup(null);
       setLookupError(r.message);
@@ -217,10 +236,14 @@ export default function ScratchRedeemPage() {
 
   const sendOtp = async () => {
     if (!campaign || !lookup || !mobileOk) return;
+    const n = ++seq.current.otp;
+    const asked: Asked = { campaignId: campaign.id, code, mobile: mobileOk };
     setOtpBusy(true);
     setOtpError(null);
     const r = await scratchRedeemApi.sendOtp(campaign.id, { outletCode: code, mobile: mobileOk });
+    if (n !== seq.current.otp) return;
     setOtpBusy(false);
+    if (!stillAsked(asked)) return; // outlet or number changed meanwhile — this OTP is for something else
     if (!r.ok) {
       setOtpError(r.message);
       return;
@@ -233,10 +256,14 @@ export default function ScratchRedeemPage() {
 
   const verifyOtp = async () => {
     if (!campaign || !mobileOk) return;
+    const n = ++seq.current.otp;
+    const asked: Asked = { campaignId: campaign.id, code, mobile: mobileOk };
     setOtpBusy(true);
     setOtpError(null);
     const r = await scratchRedeemApi.verifyOtp(campaign.id, { outletCode: code, mobile: mobileOk, otp: otp.trim() });
+    if (n !== seq.current.otp) return;
     setOtpBusy(false);
+    if (!stillAsked(asked)) return;
     if (!r.ok) {
       setOtpError(r.message);
       return;
@@ -246,11 +273,15 @@ export default function ScratchRedeemPage() {
 
   const checkCards = async () => {
     if (!campaign || !mobileOk || casesProblem(cases)) return;
+    const n = ++seq.current.quote;
+    const asked: Asked = { campaignId: campaign.id, code, mobile: mobileOk, cases: cases.trim() };
     setQuoteBusy(true);
     setQuoteError(null);
     setQuote(null);
     const r = await scratchRedeemApi.quote(campaign.id, { outletCode: code, mobile: mobileOk, cumulativeCases: cases.trim() });
+    if (n !== seq.current.quote) return;
     setQuoteBusy(false);
+    if (!stillAsked(asked)) return; // cases / outlet / mobile changed meanwhile — check again
     if (!r.ok) setQuoteError(r.message);
     else setQuote(r.data);
   };
@@ -335,7 +366,7 @@ export default function ScratchRedeemPage() {
             <div className="flex flex-wrap gap-2 text-sm text-gray-700">
               {campaign.clubs.map((k) => (
                 <Badge key={k.id} variant={k.held > 0 ? 'info' : 'default'}>
-                  {k.name}: you hold {k.held}
+                  {k.name}: you hold {k.held.toLocaleString('en-IN')}
                 </Badge>
               ))}
             </div>
@@ -389,7 +420,7 @@ export default function ScratchRedeemPage() {
                     {lookup.club && <Badge variant="info">Club: {lookup.club.name}</Badge>}
                     {lookup.exists && (
                       <span className="text-gray-600">
-                        {lookup.cumulativeCases} cases so far · {lookup.cardsIssued} card(s) given
+                        {lookup.cumulativeCases} cases so far · {lookup.cardsIssued.toLocaleString('en-IN')} card(s) given
                         {lookup.capPerOutlet != null ? ` of ${lookup.capPerOutlet}` : ''}
                       </span>
                     )}
@@ -579,13 +610,18 @@ export default function ScratchRedeemPage() {
                         {r.delivery.length === 0 && <Badge variant="danger">No link message recorded</Badge>}
                         {r.delivery.map((d) => (
                           <Badge key={d.channel} variant={deliveryVariant(d.status)} title={d.error ?? undefined}>
-                            {CHANNEL_LABEL[d.channel]}: {STATUS_LABEL[d.status] ?? d.status}
+                            {CHANNEL_LABEL[d.channel]}: {statusLabel(d.status)}
                           </Badge>
                         ))}
                       </div>
                     </div>
                     {r.outletProgress !== 'SCRATCHED' && live && (
-                      <Button size="sm" variant={needsResend(r) ? 'primary' : 'outline'} onClick={() => setResendFor(r)}>
+                      <Button
+                        size="sm"
+                        className="min-h-11 sm:min-h-0"
+                        variant={needsResend(r) ? 'primary' : 'outline'}
+                        onClick={() => setResendFor(r)}
+                      >
                         Send a new link
                       </Button>
                     )}
@@ -601,7 +637,12 @@ export default function ScratchRedeemPage() {
         open={!!resendFor}
         onOpenChange={(o) => !o && setResendFor(null)}
         title="Send a new link?"
-        description="The outlet's current link will stop working. A new link goes out on WhatsApp and SMS."
+        description={
+          resendFor
+            ? `To ${resendFor.outletName ?? resendFor.outletCode} (${resendFor.outletCode}, ref ${resendFor.ref}) on ${resendFor.mobile}. The outlet's current link will stop working. A new link goes out on WhatsApp and SMS.`
+            : undefined
+        }
+
       >
         <div className="flex justify-end gap-2 pt-2">
           <Button variant="outline" onClick={() => setResendFor(null)} disabled={resendBusy}>

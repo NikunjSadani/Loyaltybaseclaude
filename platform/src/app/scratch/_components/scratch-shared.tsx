@@ -83,11 +83,11 @@ export function WithScratchCampaign({
   const campaign = me.campaigns.find((c) => c.id === campaignId);
   if (!campaign) return <Loading label="Loading…" />;
   const picker = (
-    <label className="flex flex-col text-sm text-gray-700">
+    <label className="flex w-full min-w-0 flex-col text-sm text-gray-700 sm:w-auto">
       Campaign
       <select
         aria-label="Campaign"
-        className="mt-1 rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"
+        className="mt-1 w-full max-w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm sm:w-auto"
         value={campaign.id}
         onChange={(e) => {
           setCampaignId(e.target.value);

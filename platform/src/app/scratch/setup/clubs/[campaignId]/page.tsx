@@ -4,15 +4,18 @@
  * /scratch/setup/clubs/[campaignId] — clubs with case bands and per-club cap 1–6 (WP-W1, design §2.3 / §5.1, M7, D16).
  * Once a club has cards its name / sort order / minimum cases are greyed out (locked); bands and the cap are still
  * edited in place. Every refusal lists every reason; ladder warnings and outlets over a lowered cap are listed.
+ * A save / delete refreshes the data WITHOUT remounting the other clubs, so their unsaved edits survive (UI/UX
+ * audit); only the club that saved takes the server's values. Deleting a band or a club asks first.
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
 import { Lock, Plus, Trash2 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
+import { Modal } from '@/components/ui/modal';
 import { Spinner } from '@/components/ui/spinner';
 import {
   problemsOf,
@@ -42,23 +45,48 @@ function outcomeOf(r: FundResult<ClubSaveResult | { deleted: true; id: string }>
   return { problems: [], warnings, note: done };
 }
 
+type BandEdits = Record<string, { minCases: string; cards: string }>;
+const bandEditsOf = (club: ScratchClub): BandEdits =>
+  Object.fromEntries(club.bands.map((b) => [b.id, { minCases: b.minCases, cards: String(b.cards) }]));
+
 function ClubEditor({ club, onDone }: { club: ScratchClub; onDone: (o: Outcome) => void }) {
   const [name, setName] = useState(club.name);
   const [sortOrder, setSortOrder] = useState(String(club.sortOrder));
   const [minCases, setMinCases] = useState(club.minCases);
   const [cap, setCap] = useState(String(club.capPerOutlet));
-  const [bandEdits, setBandEdits] = useState<Record<string, { minCases: string; cards: string }>>(
-    Object.fromEntries(club.bands.map((b) => [b.id, { minCases: b.minCases, cards: String(b.cards) }])),
-  );
+  const [bandEdits, setBandEdits] = useState<BandEdits>(() => bandEditsOf(club));
   const [newBand, setNewBand] = useState({ minCases: '', cards: '' });
   const [busy, setBusy] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState<null | { kind: 'band'; id: string; label: string } | { kind: 'club' }>(null);
   const locked = club.hasCards;
+  /** Set after THIS club saved: the next server copy of the club replaces its fields (others keep their edits). */
+  const resync = useRef(false);
+
+  useEffect(() => {
+    if (!resync.current) return;
+    resync.current = false;
+    setName(club.name);
+    setSortOrder(String(club.sortOrder));
+    setMinCases(club.minCases);
+    setCap(String(club.capPerOutlet));
+    setBandEdits(bandEditsOf(club));
+    setNewBand({ minCases: '', cards: '' });
+  }, [club]);
 
   async function run<T extends ClubSaveResult | { deleted: true; id: string }>(p: Promise<FundResult<T>>, done: string) {
     setBusy(true);
     const r = await p;
     setBusy(false);
+    if (r.ok) resync.current = true;
     onDone(outcomeOf(r, done));
+  }
+
+  function doDelete() {
+    const c = confirmDelete;
+    setConfirmDelete(null);
+    if (!c) return;
+    if (c.kind === 'club') void run(scratchSetupApi.deleteClub(club.id), `Club "${club.name}" deleted.`);
+    else void run(scratchSetupApi.deleteBand(c.id), 'Band removed.');
   }
 
   function saveClub() {
@@ -102,7 +130,7 @@ function ClubEditor({ club, onDone }: { club: ScratchClub; onDone: (o: Outcome) 
             variant="destructive"
             disabled={busy || locked}
             title={locked ? 'A club with cards cannot be deleted' : undefined}
-            onClick={() => void run(scratchSetupApi.deleteClub(club.id), `Club "${club.name}" deleted.`)}
+            onClick={() => setConfirmDelete({ kind: 'club' })}
           >
             <Trash2 className="mr-1 h-4 w-4" aria-hidden /> Delete club
           </Button>
@@ -139,7 +167,13 @@ function ClubEditor({ club, onDone }: { club: ScratchClub; onDone: (o: Outcome) 
                     >
                       Save
                     </Button>
-                    <Button size="sm" variant="ghost" disabled={busy} aria-label="Remove band" onClick={() => void run(scratchSetupApi.deleteBand(b.id), 'Band removed.')}>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={busy}
+                      aria-label="Remove band"
+                      onClick={() => setConfirmDelete({ kind: 'band', id: b.id, label: `from ${b.minCases} cases → ${b.cards} card(s)` })}
+                    >
                       <Trash2 className="h-4 w-4" aria-hidden />
                     </Button>
                   </td>
@@ -169,6 +203,27 @@ function ClubEditor({ club, onDone }: { club: ScratchClub; onDone: (o: Outcome) 
           </tbody>
         </table>
       </CardContent>
+      <Modal
+        open={confirmDelete !== null}
+        onOpenChange={(o) => !o && setConfirmDelete(null)}
+        title={confirmDelete?.kind === 'club' ? `Delete the club "${club.name}"?` : `Remove this band of ${club.name}?`}
+        description={
+          confirmDelete?.kind === 'club'
+            ? 'The club and all its bands are deleted.'
+            : confirmDelete
+              ? `The band ${confirmDelete.label} is removed. Outlets in that range then get the band below it.`
+              : undefined
+        }
+      >
+        <div className="flex justify-end gap-2">
+          <Button variant="ghost" onClick={() => setConfirmDelete(null)}>
+            Cancel
+          </Button>
+          <Button variant="destructive" onClick={doDelete}>
+            {confirmDelete?.kind === 'club' ? 'Yes, delete the club' : 'Yes, remove the band'}
+          </Button>
+        </div>
+      </Modal>
     </Card>
   );
 }
@@ -180,6 +235,13 @@ function NewClub({ campaignId, nextOrder, onDone }: { campaignId: string; nextOr
   const [cap, setCap] = useState('');
   const [cards, setCards] = useState('1');
   const [busy, setBusy] = useState(false);
+  const created = useRef(false);
+  // After a successful create the form clears and the next sort order is suggested.
+  useEffect(() => {
+    if (!created.current) return;
+    created.current = false;
+    setOrder(String(nextOrder));
+  }, [nextOrder]);
   async function create(e: React.FormEvent) {
     e.preventDefault();
     setBusy(true);
@@ -191,6 +253,13 @@ function NewClub({ campaignId, nextOrder, onDone }: { campaignId: string; nextOr
       bands: [{ minCases: Number(minCases), cards: Number(cards) }],
     });
     setBusy(false);
+    if (r.ok) {
+      created.current = true;
+      setName('');
+      setMinCases('');
+      setCap('');
+      setCards('1');
+    }
     onDone(outcomeOf(r, `Club "${name.trim()}" added. Add more bands below it if needed.`));
   }
   return (
@@ -221,7 +290,6 @@ export default function ScratchClubsPage() {
   const [detail, setDetail] = useState<ScratchCampaignDetail | null>(null);
   const [loadError, setLoadError] = useState<string[]>([]);
   const [outcome, setOutcome] = useState<Outcome>(EMPTY);
-  const [version, setVersion] = useState(0);
 
   const load = useCallback(async () => {
     const r = await scratchSetupApi.campaign(campaignId);
@@ -229,7 +297,6 @@ export default function ScratchClubsPage() {
       setDetail(r.data);
       setLoadError([]);
     } else setLoadError(problemsOf(r));
-    setVersion((v) => v + 1);
   }, [campaignId]);
 
   useEffect(() => {
@@ -246,7 +313,7 @@ export default function ScratchClubsPage() {
     <div className="mx-auto max-w-5xl space-y-4 p-4">
       <CampaignTabs campaignId={campaignId} active="clubs" />
       <h1 className="text-xl font-semibold text-gray-900">Clubs &amp; bands{detail ? ` — ${detail.campaign.name}` : ''}</h1>
-      <ProblemList title="Couldn't load this campaign" problems={loadError} />
+      <ProblemList title={detail ? "Couldn't refresh this campaign — the figures below may be out of date" : "Couldn't load this campaign"} problems={loadError} />
       <ProblemList title="Not saved" problems={outcome.problems} />
       <SuccessNote text={outcome.note} />
       <WarningList title="Please note" warnings={outcome.warnings} />
@@ -260,10 +327,10 @@ export default function ScratchClubsPage() {
         <>
           {detail.clubs.length === 0 && <p className="text-sm text-gray-500">No clubs yet — add the first one below.</p>}
           {detail.clubs.map((k) => (
-            <ClubEditor key={`${k.id}-${version}`} club={k} onDone={onDone} />
+            <ClubEditor key={k.id} club={k} onDone={onDone} />
           ))}
           <NewClub
-            key={`new-${version}`}
+
             campaignId={campaignId}
             nextOrder={detail.clubs.reduce((m, k) => Math.max(m, k.sortOrder), 0) + 1}
             onDone={onDone}

@@ -14,7 +14,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Spinner } from '@/components/ui/spinner';
 import {
   LIVE_STATE_LABEL,
-  istDateOf,
+  istHumanDate,
   problemsOf,
   scratchSetupApi,
   type CampaignInput,
@@ -111,7 +111,8 @@ export default function ScratchCampaignsPage() {
                       {c.name} <span className="text-gray-400">· {c.code}</span>
                     </p>
                     <p className="text-sm text-gray-500">
-                      {istDateOf(c.startsAt)} → {istDateOf(c.endsAt)} · {c.clubCount} club(s) · {c.cardCount} card(s)
+                      {istHumanDate(c.startsAt)} to {istHumanDate(c.endsAt)} (IST) · {c.clubCount.toLocaleString('en-IN')} club(s) ·{' '}
+                      {c.cardCount.toLocaleString('en-IN')} card(s)
                     </p>
                   </div>
                   <div className="flex items-center gap-2">

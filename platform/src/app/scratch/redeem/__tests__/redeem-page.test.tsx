@@ -7,7 +7,7 @@
  */
 import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, act } from '@testing-library/react';
 
 const api = vi.hoisted(() => ({
   campaigns: vi.fn(),
@@ -189,5 +189,66 @@ describe('/scratch/redeem', () => {
     render(<ScratchRedeemPage />);
     expect(await screen.findByText('Scratch cards are not switched on for this brand.')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+  });
+
+  describe('late answers are dropped (UI/UX audit)', () => {
+    const deferred = <T,>() => {
+      let resolve!: (v: T) => void;
+      const promise = new Promise<T>((r) => (resolve = r));
+      return { promise, resolve };
+    };
+
+    it('a lookup answer for an outlet ID the rep has since changed is ignored', async () => {
+      const slow = deferred<unknown>();
+      outlets.lookup.mockReturnValueOnce(slow.promise);
+      render(<ScratchRedeemPage />);
+      await screen.findByLabelText(/Outlet ID/);
+      type(/Outlet ID/, '123456');
+      fireEvent.click(await screen.findByRole('button', { name: 'Look up' }));
+      type(/Outlet ID/, '999999');
+      await act(async () => slow.resolve({ ok: true, data: LOOKUP }));
+      expect(screen.queryByTestId('outlet-summary')).toBeNull();
+      expect(screen.queryByText(/Ravi Stores/)).toBeNull();
+      expect(screen.getByRole('button', { name: 'Look up' })).toBeEnabled();
+    });
+
+    it('a quote for cases the rep has since changed is ignored', async () => {
+      await throughOtp();
+      const slow = deferred<unknown>();
+      api.quote.mockReturnValueOnce(slow.promise);
+      type(/Cumulative cases sold/, '25');
+      fireEvent.click(screen.getByRole('button', { name: 'Check cards' }));
+      type(/Cumulative cases sold/, '30');
+      await act(async () =>
+        slow.resolve({
+          ok: true,
+          data: { ok: true, code: null, message: null, club: { id: 'g', name: 'Gold', capPerOutlet: 3 }, cardCount: 2, entitlement: 2, alreadyIssued: 0, mobileIssued: 0, limitedBy: 'BAND', casesBefore: '0', casesAfter: '25', youHold: 5 },
+        }),
+      );
+      expect(screen.queryByTestId('quote')).toBeNull();
+      expect(screen.queryByRole('button', { name: /Submit and send the link/ })).toBeNull();
+    });
+
+    it('a send-OTP answer for a number the rep has since changed is ignored', async () => {
+      render(<ScratchRedeemPage />);
+      await screen.findByLabelText(/Outlet ID/);
+      type(/Outlet ID/, '123456');
+      fireEvent.click(await screen.findByRole('button', { name: 'Look up' }));
+      await screen.findByLabelText(/Outlet mobile number/);
+      const slow = deferred<unknown>();
+      api.sendOtp.mockReturnValueOnce(slow.promise);
+      type(/Outlet mobile number/, '9876543210');
+      fireEvent.click(screen.getByRole('button', { name: 'Send OTP' }));
+      type(/Outlet mobile number/, '9000000001');
+      await act(async () => slow.resolve({ ok: true, data: { sent: true, mobile: '9876543210', expiresInSeconds: 600, resendAfterSeconds: 30 } }));
+      expect(screen.queryByLabelText(/OTP sent to/)).toBeNull();
+    });
+
+    it('the resend dialog names the outlet and the ref', async () => {
+      api.mine.mockResolvedValue({ ok: true, data: { items: [VIEW], nextCursor: null } });
+      render(<ScratchRedeemPage />);
+      fireEvent.click(await screen.findByRole('button', { name: 'Send a new link' }));
+      expect(await screen.findByRole('dialog')).toHaveTextContent('Ravi Stores (123456, ref SC-PL25-000001)');
+    });
   });
 });

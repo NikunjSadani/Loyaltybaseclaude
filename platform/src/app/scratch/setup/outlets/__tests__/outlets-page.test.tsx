@@ -121,4 +121,27 @@ describe('Scratch outlet list page', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(/no longer current/);
     await waitFor(() => expect(screen.queryByRole('button', { name: /confirm 2 outlets/i })).toBeNull());
   });
+
+  it('search is debounced and an older, slower answer never replaces the newer one (UI/UX audit)', async () => {
+    const row = (code: string) => ({ id: code, outletCode: code, name: null, nameLocked: false, inList: true, listMobile: null, boundMobileMasked: null, kycLinked: false, redeemed: false, cardsIssued: 0 });
+    let releaseOld!: () => void;
+    api.list.mockImplementation(async (_c: string, o: { q: string }) => {
+      if (o.q === '11') return new Promise((res) => (releaseOld = () => res({ ok: true, data: { total: 1, page: 1, pageSize: 50, rows: [row('OLD11')] } })));
+      if (o.q === '111') return { ok: true, data: { total: 1, page: 1, pageSize: 50, rows: [row('NEW111')] } };
+      return { ok: true, data: { total: 0, page: 1, pageSize: 50, rows: [] } };
+    });
+    render(<ScratchOutletsPage />);
+    const search = await screen.findByLabelText('Search outlets');
+    await waitFor(() => expect(api.list).toHaveBeenCalledTimes(1));
+    fireEvent.change(search, { target: { value: '1' } });
+    fireEvent.change(search, { target: { value: '11' } });
+    await waitFor(() => expect(api.list).toHaveBeenCalledWith('c1', expect.objectContaining({ q: '11' })));
+    expect(api.list).not.toHaveBeenCalledWith('c1', expect.objectContaining({ q: '1' })); // debounced
+    fireEvent.change(search, { target: { value: '111' } });
+    expect(await screen.findByText('NEW111')).toBeInTheDocument();
+    releaseOld();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByText('OLD11')).toBeNull();
+    expect(screen.getByText('NEW111')).toBeInTheDocument();
+  });
 });

@@ -12,9 +12,14 @@
  * - Retrieve shows the server's preview first: exactly which levels' counts drop (OQ-2′ / OQ-13).
  * - Every refusal is shown with the server's own wording (never swallowed). After close, a banner and no forms.
  * Built from components/ui (D24 restyle via the shell's `.scratch-theme`).
+ *
+ * UI/UX audit: after a move the balances refresh IN PLACE (no loading screen, nothing unmounts), so the success
+ * message stays; a finished retrieval clears the person it was pre-filled with. Deep link from the dashboard:
+ * `?campaign=…&club=…&retrieveFrom=<salesUserId>` opens Retrieve with that person (and club) chosen.
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+
 import { AlertTriangle, CheckCircle2, Loader2, Lock, UserX } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -84,15 +89,28 @@ interface BalanceRow extends Record<string, unknown> {
   status: string;
 }
 
+/** Indian digit grouping for every count shown (12,34,567). */
+const inr = (v: unknown) => Number(v ?? 0).toLocaleString('en-IN');
+
+/** Deep-link parameters (read once on mount; client-only). */
+function readDeepLink(): { campaign: string; club: string; retrieveFrom: string } {
+  try {
+    const p = new URLSearchParams(window.location.search);
+    return { campaign: p.get('campaign') ?? '', club: p.get('club') ?? '', retrieveFrom: p.get('retrieveFrom') ?? '' };
+  } catch {
+    return { campaign: '', club: '', retrieveFrom: '' };
+  }
+}
+
 const BALANCE_COLUMNS: Column<BalanceRow>[] = [
   { key: 'name', header: 'Name', sortable: true },
   { key: 'level', header: 'Level' },
   { key: 'reportsTo', header: 'Reports to' },
-  { key: 'received', header: 'Received', className: 'text-right', headerClassName: 'text-right' },
-  { key: 'allocated', header: 'Allocated', className: 'text-right', headerClassName: 'text-right' },
-  { key: 'held', header: 'Held', className: 'text-right font-semibold', headerClassName: 'text-right' },
-  { key: 'selfRedeemed', header: 'Self-redeemed', className: 'text-right', headerClassName: 'text-right' },
-  { key: 'teamRedeemed', header: 'Team-redeemed', className: 'text-right', headerClassName: 'text-right' },
+  { key: 'received', header: 'Received', className: 'text-right', headerClassName: 'text-right', render: (v) => inr(v) },
+  { key: 'allocated', header: 'Allocated', className: 'text-right', headerClassName: 'text-right', render: (v) => inr(v) },
+  { key: 'held', header: 'Held', className: 'text-right font-semibold', headerClassName: 'text-right', render: (v) => inr(v) },
+  { key: 'selfRedeemed', header: 'Self-redeemed', className: 'text-right', headerClassName: 'text-right', render: (v) => inr(v) },
+  { key: 'teamRedeemed', header: 'Team-redeemed', className: 'text-right', headerClassName: 'text-right', render: (v) => inr(v) },
   {
     key: 'status',
     header: '',
@@ -106,33 +124,58 @@ export default function ScratchAllocatePage() {
   const [team, setTeam] = useState<Load<ScratchTeamView>>({ status: 'loading' });
   const [clubId, setClubId] = useState('');
   const [tab, setTab] = useState<'allocate' | 'retrieve'>('allocate');
+  // Retrieve prefill from the removed-users tile or the dashboard deep link.
+  const [retrieveFrom, setRetrieveFrom] = useState<{ id: string; n: number }>({ id: '', n: 0 });
+  const setRetrieveFromId = (id: string) => setRetrieveFrom((r) => ({ id, n: r.n + 1 }));
+  const deepLink = useRef<{ campaign: string; club: string; retrieveFrom: string } | null>(null);
+  const teamSeq = useRef(0);
+  /** A balance refresh failed after a move — the last good balances stay on screen, with this message. */
+  const [refreshError, setRefreshError] = useState<string | null>(null);
 
   const loadCampaigns = useCallback(async () => {
     setCampaigns({ status: 'loading' });
     const r = await scratchAllocationApi.campaigns();
     if (!r.ok) return setCampaigns({ status: 'error', message: r.message });
     setCampaigns({ status: 'ready', data: r.data });
-    setCampaignId((cur) => cur || (r.data.find((c) => c.live) ?? r.data[0])?.id || '');
+    const wanted = deepLink.current?.campaign;
+    setCampaignId(
+      (cur) => cur || (wanted && r.data.some((c) => c.id === wanted) ? wanted : (r.data.find((c) => c.live) ?? r.data[0])?.id) || '',
+    );
   }, []);
 
-  const loadTeam = useCallback(async (id: string) => {
+  /** `quiet`: refresh after a move — keep the screen (and its success message) and swap the figures in place. */
+  const loadTeam = useCallback(async (id: string, quiet = false) => {
     if (!id) return;
-    setTeam({ status: 'loading' });
+    const seq = ++teamSeq.current;
+    if (!quiet) setTeam({ status: 'loading' });
+    setRefreshError(null);
     const r = await scratchAllocationApi.team(id);
-    if (!r.ok) return setTeam({ status: 'error', message: r.message });
+    if (seq !== teamSeq.current) return; // a newer campaign / refresh was asked for since
+    if (!r.ok) {
+      if (quiet) setRefreshError(r.message);
+      else setTeam({ status: 'error', message: r.message });
+      return;
+    }
     setTeam({ status: 'ready', data: r.data });
-    setClubId((cur) => (r.data.clubs.some((c) => c.id === cur) ? cur : r.data.clubs[0]?.id ?? ''));
+    const link = deepLink.current;
+    setClubId((cur) => {
+      if (link?.club && r.data.clubs.some((c) => c.id === link.club)) return link.club;
+      return r.data.clubs.some((c) => c.id === cur) ? cur : r.data.clubs[0]?.id ?? '';
+    });
+    if (link?.retrieveFrom) {
+      setRetrieveFrom((cur) => ({ id: link.retrieveFrom, n: cur.n + 1 }));
+      setTab('retrieve');
+    }
+    deepLink.current = null; // applied once
   }, []);
 
   useEffect(() => {
+    deepLink.current = readDeepLink();
     void loadCampaigns();
   }, [loadCampaigns]);
   useEffect(() => {
     void loadTeam(campaignId);
   }, [campaignId, loadTeam]);
-
-  // Retrieve prefill from the removed-users tile.
-  const [retrieveFromId, setRetrieveFromId] = useState('');
 
   if (campaigns.status === 'loading') {
     return (
@@ -161,13 +204,16 @@ export default function ScratchAllocatePage() {
           <h1 className="text-xl font-semibold text-gray-900">Allocate cards</h1>
           <p className="text-sm text-gray-500">Hand cards down to your team or take them back.</p>
         </div>
-        <label className="ml-auto flex flex-col text-sm text-gray-700">
+        <label className="flex w-full min-w-0 flex-col text-sm text-gray-700 sm:ml-auto sm:w-auto">
           Campaign
           <select
             aria-label="Campaign"
-            className="mt-1 rounded-lg border border-gray-300 px-3 py-2 text-sm"
+            className="mt-1 w-full max-w-full rounded-lg border border-gray-300 px-3 py-2 text-sm sm:w-auto"
             value={campaignId}
-            onChange={(e) => setCampaignId(e.target.value)}
+            onChange={(e) => {
+              setRetrieveFromId('');
+              setCampaignId(e.target.value);
+            }}
           >
             {campaigns.data.map((c) => (
               <option key={c.id} value={c.id}>
@@ -185,6 +231,9 @@ export default function ScratchAllocatePage() {
         </div>
       )}
       {team.status === 'error' && <ErrorBox message={team.message} onRetry={() => loadTeam(campaignId)} />}
+      {team.status === 'ready' && refreshError && (
+        <ErrorBox message={`The move was saved, but the balances below could not be refreshed: ${refreshError}`} onRetry={() => loadTeam(campaignId, true)} />
+      )}
       {team.status === 'ready' && (
         <TeamBody
           view={team.data}
@@ -192,12 +241,13 @@ export default function ScratchAllocatePage() {
           onClub={setClubId}
           tab={tab}
           onTab={setTab}
-          retrieveFromId={retrieveFromId}
+          retrieveFromId={retrieveFrom.id ? `${retrieveFrom.id}#${retrieveFrom.n}` : ''}
           onRetrieveFrom={(id) => {
             setRetrieveFromId(id);
             setTab('retrieve');
           }}
-          onMoved={() => loadTeam(campaignId)}
+          onMoved={() => loadTeam(campaignId, true)}
+          onRetrieved={() => setRetrieveFromId('')}
         />
       )}
     </div>
@@ -213,6 +263,7 @@ function TeamBody({
   retrieveFromId,
   onRetrieveFrom,
   onMoved,
+  onRetrieved,
 }: {
   view: ScratchTeamView;
   clubId: string;
@@ -222,6 +273,7 @@ function TeamBody({
   retrieveFromId: string;
   onRetrieveFrom: (id: string) => void;
   onMoved: () => void;
+  onRetrieved: () => void;
 }) {
   const club = view.clubs.find((c) => c.id === clubId);
   const readOnly = view.actor.kind === 'READ';
@@ -310,7 +362,16 @@ function TeamBody({
                   value: 'retrieve',
                   label: 'Retrieve',
                   content: (
-                    <RetrieveForm view={view} clubId={clubId} clubName={club.name} initialFromId={retrieveFromId} onMoved={onMoved} />
+                    <RetrieveForm
+                      view={view}
+                      clubId={clubId}
+                      clubName={club.name}
+                      initialFromId={retrieveFromId}
+                      onMoved={() => {
+                        onRetrieved();
+                        onMoved();
+                      }}
+                    />
                   ),
                 },
               ]}
@@ -369,12 +430,18 @@ function RemovedTile({ view, clubId, canMove, onRetrieve }: { view: ScratchTeamV
         <CardContent>
           <ul className="divide-y divide-gray-100">
             {holders.map((p) => (
-              <li key={p.id} className="flex items-center gap-3 py-2 text-sm">
-                <span className="flex-1">
-                  {p.name} · {p.employeeCode} — holds {balanceOf(p, clubId).held}
+              <li key={p.id} className="flex flex-wrap items-center gap-3 py-2 text-sm">
+                <span className="min-w-0 flex-1 break-words">
+                  {p.name} · {p.employeeCode} — holds {inr(balanceOf(p, clubId).held)}
                 </span>
                 {canMove && (
-                  <Button size="sm" variant="outline" onClick={() => onRetrieve(p.id)} aria-label={`Retrieve from ${p.name}`}>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="min-h-11 sm:min-h-0"
+                    onClick={() => onRetrieve(p.id)}
+                    aria-label={`Retrieve from ${p.name}`}
+                  >
                     Retrieve
                   </Button>
                 )}
@@ -494,10 +561,20 @@ function RetrieveForm({
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<ScratchMoveResult | null>(null);
   const [requestKey, setRequestKey] = useState(newRequestKey);
+  /** The pre-fill is applied once per request — a balance refresh must not re-select the person. */
+  const appliedFrom = useRef('');
 
   useEffect(() => {
-    const hit = all.find((o) => o.person.id === initialFromId);
+    if (!initialFromId) {
+      appliedFrom.current = '';
+      return;
+    }
+    if (appliedFrom.current === initialFromId) return;
+    // `<id>#<n>`: n changes on every tile click, so picking the same person again re-applies.
+    const personId = initialFromId.split('#')[0];
+    const hit = all.find((o) => o.person.id === personId);
     if (!hit) return;
+    appliedFrom.current = initialFromId;
     if (hit.person.removed) {
       setRemovedLabel(hit.label);
       setTeamLabel('');
