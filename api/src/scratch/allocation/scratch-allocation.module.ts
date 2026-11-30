@@ -1,8 +1,15 @@
 import { Module } from '@nestjs/common';
+import { ScratchFeatureGuard } from '../scratch-feature.guard';
+import { ScratchAllocationCampaignsController, ScratchAllocationController } from './scratch-allocation.controller';
+import { ScratchAllocationService } from './scratch-allocation.service';
 
 /**
- * Scratch cards — Allocate / retrieve down the hierarchy (W4).
- * F1 skeleton: no providers or routes yet (SCRATCH-CARD-MODULE-DESIGN.md §5 / §10).
+ * Scratch cards — Allocate / retrieve down the hierarchy, derived balances, team view, removed holders (W4,
+ * SCRATCH-CARD-MODULE-DESIGN.md §2.3, §4.6, §5.2). PrismaService comes from its @Global module.
  */
-@Module({})
+@Module({
+  controllers: [ScratchAllocationController, ScratchAllocationCampaignsController],
+  providers: [ScratchAllocationService, ScratchFeatureGuard],
+  exports: [ScratchAllocationService],
+})
 export class ScratchAllocationModule {}
