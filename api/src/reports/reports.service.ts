@@ -503,8 +503,9 @@ export class ReportsService {
       select: KYC_STATUS_OUTLET_SELECT,
       orderBy: [{ outletCode: 'asc' }, { id: 'asc' }],
     });
-    // "Routing" key only for a gifsyRejectFastTrack tenant (Bajaj); the two Government Registration Document keys only
-    // for a kycGovRegistrationDoc tenant (one registration-document query); every other tenant's rows are unchanged.
+    // "Routing" key only for a gifsyRejectFastTrack tenant (Bajaj); the three Government Registration Document keys
+    // (approved Type + Registration No. + Pending re-KYC) only for a kycGovRegistrationDoc tenant — kycStatusRows does
+    // those lookups in chunks of 2,000 outlets; every other tenant's rows (and queries) are unchanged.
     const { routing, govReg } = await kycStatusFlags(this.prisma, user.clientId);
     const data = await kycStatusRows(this.prisma, user.clientId, outlets, 0, { routing, govReg });
     return this.toJson({ data, recordCount: data.length });
