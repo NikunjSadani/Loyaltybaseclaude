@@ -1,0 +1,168 @@
+/// <reference types="vitest/globals" />
+/**
+ * /scratch/transactions (WP-W7): SALES see "Hidden until scratched" for unscratched cards (the server masks; the page
+ * never shows a number for them), HO sees amounts; expandable cards; filters + dashboard deep links reach the API;
+ * resend shows the real per-channel outcome; MIS has no action buttons; Excel only when /me allows it (ZNM / NSM SALES,
+ * HO / Gifsy / MIS) and the file carries the masked label.
+ * Run: npx vitest run src/app/scratch/transactions/__tests__/transactions-page.test.tsx
+ */
+import React from 'react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import * as XLSX from 'xlsx';
+
+const searchRef = { current: '' };
+vi.mock('next/navigation', () => ({
+  useSearchParams: () => new URLSearchParams(searchRef.current),
+  usePathname: () => '/scratch/transactions',
+  useRouter: () => ({ replace: vi.fn(), push: vi.fn() }),
+}));
+vi.mock('next/link', () => ({
+  default: ({ href, children, ...p }: React.AnchorHTMLAttributes<HTMLAnchorElement> & { href: string }) => <a href={href} {...p}>{children}</a>,
+}));
+const downloads: { blob: Blob; name: string }[] = [];
+vi.mock('@/lib/download', () => ({ downloadBlob: (blob: Blob, name: string) => downloads.push({ blob, name }) }));
+
+import Page from '../page';
+import { ScratchMeContext, type ScratchMe } from '@/lib/scratch/me';
+import type { ScratchTxRow } from '@/lib/scratch/reports';
+
+const campaign = { id: 'camp1', name: 'Diwali', code: 'DIW', startsAt: '', endsAt: '', liveState: 'LIVE' as const, live: true, closedReason: null, clubs: [{ id: 'club1', name: 'Gold', sortOrder: 1 }] };
+const meOf = (over: Partial<ScratchMe>): ScratchMe => ({
+  role: 'SALES_ASM', kind: 'SALES', readOnly: false, seesAmounts: false, canExport: false, sales: null, campaigns: [campaign],
+  nav: { dashboard: true, allocate: true, redeem: true, transactions: true, setup: false },
+  ...over,
+});
+
+const row = (over: Partial<ScratchTxRow> = {}): ScratchTxRow => ({
+  id: 'r1', ref: 'SC-DIW-000001', createdAt: '2026-12-01T05:00:00.000Z', outletCode: '123456', outletName: 'Sharma Stores', inList: false,
+  maskedMobile: '••••3210', club: { id: 'club1', name: 'Gold' }, cardCount: 2, casesBefore: '0', casesAfter: '12.5', outletProgress: 'SCRATCHING',
+  firstOpenedAt: null, upiCaptured: true, scratchCompletedAt: null, linkIssuedAt: '2026-12-01T05:00:00.000Z', linkSendCount: 1, zoneKey: 'NORTH',
+  redeemedBy: { id: 'su1', name: 'Asha', employeeCode: 'E1', levelCode: 'XSR', removed: true },
+  cards: [
+    { id: 'c1', cardNumber: 'PL-AAAAAAAA', slot: 1, revealed: true, revealedAt: '2026-12-01T06:00:00.000Z', amountPaise: '5000', amountHidden: false, approvalStatus: 'PENDING', payoutStatus: 'NONE' },
+    { id: 'c2', cardNumber: 'PL-BBBBBBBB', slot: 2, revealed: false, revealedAt: null, amountPaise: null, amountHidden: true, approvalStatus: 'PENDING', payoutStatus: 'NONE' },
+  ],
+  totalAmountPaise: null, revealedAmountPaise: '5000',
+  delivery: [
+    { channel: 'WHATSAPP', status: 'SENT', error: null, at: '2026-12-01T05:00:00.000Z', neverSent: false, problem: false },
+    { channel: 'SMS', status: 'FAILED', error: 'DLT refused', at: '2026-12-01T05:00:00.000Z', neverSent: false, problem: true },
+  ],
+  deliveryProblem: true, canResend: true, resendBlockedReason: null, canRotateLink: false,
+  ...over,
+});
+const hoRow = () => row({
+  cards: row().cards.map((c) => ({ ...c, amountPaise: c.id === 'c2' ? '777700' : c.amountPaise, amountHidden: false })),
+  totalAmountPaise: '782700',
+});
+
+const json = (data: unknown, ok = true, status = 200) => ({ ok, status, json: async () => (ok ? { success: true, data } : { success: false, error: data }) });
+let fetchMock: ReturnType<typeof vi.fn>;
+let listItems: ScratchTxRow[];
+const page = (me: ScratchMe) => (
+  <ScratchMeContext.Provider value={{ status: 'ready', me, retry: () => {} }}>
+    <Page />
+  </ScratchMeContext.Provider>
+);
+
+beforeEach(() => {
+  searchRef.current = '';
+  downloads.length = 0;
+  listItems = [row()];
+  try { localStorage.clear(); } catch { /* ignore */ }
+  fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.includes('/redemptions/export')) return json({ campaign: { id: 'camp1', name: 'Diwali', code: 'DIW' }, scope: 'team', seesAmounts: false, generatedAt: '2026-12-01T06:00:00.000Z', total: 1, items: listItems });
+    if (url.includes('/redemptions?') || url.endsWith('/redemptions')) {
+      return json({ campaign, scope: 'team', seesAmounts: false, canExport: false, total: listItems.length, items: listItems, nextCursor: null });
+    }
+    if (url.includes('/resend') && init?.method === 'POST') {
+      return json({ allSent: false, anySent: true, failures: [{ channel: 'SMS', status: 'FAILED', error: 'DLT refused' }], messages: [{ channel: 'WHATSAPP', status: 'SENT', error: null }, { channel: 'SMS', status: 'FAILED', error: 'DLT refused' }] });
+    }
+    throw new Error(`unexpected ${url}`);
+  });
+  vi.stubGlobal('fetch', fetchMock);
+});
+afterEach(() => vi.unstubAllGlobals());
+
+describe('/scratch/transactions', () => {
+  it('SALES: unscratched amount shows "Hidden until scratched"; the total waits; not-in-list + removed rep flagged', async () => {
+    render(page(meOf({})));
+    const item = await screen.findByTestId('tx-SC-DIW-000001');
+    expect(item).toHaveTextContent('Not in list');
+    expect(item).toHaveTextContent('₹50.00 revealed so far (1 of 2)');
+    expect(item).toHaveTextContent('Asha (removed)');
+    expect(item).toHaveTextContent('SMS: Failed');
+    fireEvent.click(within(item).getByRole('button', { expanded: false }));
+    const cards = within(item).getByRole('table', { name: 'Cards of SC-DIW-000001' });
+    expect(cards).toHaveTextContent('₹50.00');
+    expect(cards).toHaveTextContent('Hidden until scratched');
+    expect(item).toHaveTextContent('SMS: Failed — DLT refused');
+    expect(screen.queryByRole('button', { name: /Download Excel/ })).not.toBeInTheDocument();
+  });
+
+  it('HO: every amount and the total', async () => {
+    listItems = [hoRow()];
+    render(page(meOf({ role: 'CLIENT_ADMIN', kind: 'HO', seesAmounts: true, canExport: true })));
+    const item = await screen.findByTestId('tx-SC-DIW-000001');
+    expect(item).toHaveTextContent('₹7,827.00');
+    fireEvent.click(within(item).getByRole('button', { expanded: false }));
+    expect(within(item).getByRole('table')).toHaveTextContent('₹7,777.00');
+    expect(within(item).queryByText('Hidden until scratched')).not.toBeInTheDocument();
+  });
+
+  it('dashboard deep link (?delivery=problem&inList=false) and the filter form reach the API', async () => {
+    searchRef.current = 'delivery=problem&inList=false';
+    render(page(meOf({})));
+    await screen.findByTestId('tx-SC-DIW-000001');
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/scratch/campaigns/camp1/redemptions?scope=team&inList=false&delivery=problem&limit=25');
+    fireEvent.change(screen.getByLabelText('Whose'), { target: { value: 'mine' } });
+    fireEvent.change(screen.getByLabelText('Outlet progress'), { target: { value: 'OPENED' } });
+    fireEvent.change(screen.getByLabelText('Search'), { target: { value: '1234' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }));
+    await waitFor(() => expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/api/scratch/campaigns/camp1/redemptions?scope=mine&progress=OPENED&q=1234&inList=false&delivery=problem&limit=25'));
+  });
+
+  it('resend: confirm, then the real per-channel outcome (amber — SMS failed with its reason)', async () => {
+    render(page(meOf({})));
+    const item = await screen.findByTestId('tx-SC-DIW-000001');
+    fireEvent.click(within(item).getByRole('button', { expanded: false }));
+    fireEvent.click(within(item).getByRole('button', { name: /Send a new link/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Send new link' }));
+    await waitFor(() => expect(within(item).getByText(/reached the outlet on some channels only/)).toBeInTheDocument());
+    expect(within(item).getByText('SMS: Failed — DLT refused', { selector: 'div[role="alert"] p' })).toBeInTheDocument();
+    expect(fetchMock.mock.calls.some((c) => c[0] === '/api/scratch/redemptions/r1/resend')).toBe(true);
+  });
+
+  it('MIS: no action buttons (read-only) — the reason is shown instead', async () => {
+    listItems = [hoRow()];
+    listItems[0] = { ...listItems[0], canResend: false, resendBlockedReason: 'View only — MIS users cannot send links.' };
+    render(page(meOf({ role: 'MIS_USER', kind: 'MIS', readOnly: true, seesAmounts: true, canExport: true, nav: { dashboard: true, allocate: false, redeem: false, transactions: true, setup: false } })));
+    const item = await screen.findByTestId('tx-SC-DIW-000001');
+    fireEvent.click(within(item).getByRole('button', { expanded: false }));
+    expect(within(item).queryByRole('button', { name: /Send a new link/ })).not.toBeInTheDocument();
+    expect(item).toHaveTextContent('View only — MIS users cannot send links.');
+  });
+
+  it('ZNM (canExport): Excel downloads with the masked label, never the hidden amount', async () => {
+    render(page(meOf({ role: 'SALES_STATE_HEAD', canExport: true })));
+    await screen.findByTestId('tx-SC-DIW-000001');
+    fireEvent.click(screen.getByRole('button', { name: /Download Excel/ }));
+    await waitFor(() => expect(downloads).toHaveLength(1));
+    expect(downloads[0].name).toMatch(/^scratch-redemptions-DIW-\d{4}-\d{2}-\d{2}\.xlsx$/);
+    const buf = await new Promise<ArrayBuffer>((res) => {
+      const fr = new FileReader();
+      fr.onload = () => res(fr.result as ArrayBuffer);
+      fr.readAsArrayBuffer(downloads[0].blob);
+    });
+    const wb = XLSX.read(new Uint8Array(buf), { type: 'array' });
+    const rows = XLSX.utils.sheet_to_json<Record<string, string>>(wb.Sheets.Redemptions);
+    expect(rows.map((r) => r.Amount)).toEqual(['₹50.00', 'Hidden until scratched']);
+    expect(screen.getByText(/Downloaded 1 redemption \(2 card rows\)/)).toBeInTheDocument();
+  });
+
+  it('a failed list read is loud, with Retry', async () => {
+    fetchMock.mockImplementationOnce(async () => json('Campaign not found.', false, 404));
+    render(page(meOf({})));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Campaign not found.');
+  });
+});

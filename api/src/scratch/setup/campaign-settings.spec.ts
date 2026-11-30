@@ -38,6 +38,19 @@ describe('parseCampaignSettings — strict shape (D20, D23, M2b)', () => {
     expect(parseCampaignSettings({ whatsapp: { link: wa(['outletName']) } }).errors.join(' ')).toMatch(/must include the link/i);
     expect(parseCampaignSettings({ whatsapp: { approved: wa(['link']) } }).errors.join(' ')).toMatch(/cannot carry the link/i);
   });
+  it('link / link-resend templates (WhatsApp + SMS) refuse the totalAmount variable — the value is secret until revealed (D1′)', () => {
+    const e1 = parseCampaignSettings({ whatsapp: { link: wa(['link', 'totalAmount']) } });
+    expect(e1.errors.join(' ')).toMatch(/link message cannot carry the amount/i);
+    expect(e1.settings.whatsapp?.link).toBeUndefined();
+    const e2 = parseCampaignSettings({ whatsapp: { linkResend: wa(['totalAmount', 'link']) } });
+    expect(e2.errors.join(' ')).toMatch(/link-resend message cannot carry the amount/i);
+    expect(e2.settings.whatsapp?.linkResend).toBeUndefined();
+    const e3 = parseCampaignSettings({ sms: { link: { ...full.sms.link, vars: { var1: 'link', var2: 'totalAmount' } } } });
+    expect(e3.errors.join(' ')).toMatch(/SMS link template cannot carry the amount/i);
+    expect(e3.settings.sms).toBeUndefined();
+    // the other kinds keep it
+    expect(parseCampaignSettings({ whatsapp: { amountRevealed: wa(['totalAmount']), approved: wa(['totalAmount']) } }).errors).toEqual([]);
+  });
   it('unknown template tokens are refused', () => {
     expect(parseCampaignSettings({ whatsapp: { link: wa(['link', 'upiId']) } }).errors.join(' ')).toMatch(/upiId/);
   });

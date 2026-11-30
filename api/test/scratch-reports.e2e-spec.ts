@@ -1,0 +1,209 @@
+/**
+ * WP-W7 — scratch staff-screen reads × REAL Postgres (SCRATCH-CARD-MODULE-DESIGN.md §5.2, §6 rule 4, §8.2).
+ * Proves the raw SQL (DISTINCT ON latest-message counters, FILTER aggregates, waiting rows, audit-log forced-off-ratio
+ * sum, problem-delivery filter) on the real schema, plus the D1′ masking end-to-end: a SALES manager's list, export
+ * and dashboard never carry an unrevealed amount; HO sees them; tenant isolation; removed reps stay in the team.
+ *
+ * HOW TO RUN (never against a shared DB — the harness refuses non-localhost hosts and never reads DATABASE_URL):
+ *   WRE_PG_EMBEDDED=pglite npx jest --config ./test/jest-e2e.json scratch-reports --maxWorkers=1
+ *   (or WRE_PG_ADMIN_URL=postgresql://…@localhost:55432/postgres …). Neither set → skipped.
+ */
+import { randomBytes } from 'node:crypto';
+import { PrismaClient } from '@prisma/client';
+import { PrismaService } from '../src/prisma/prisma.service';
+import { ScratchAllocationService } from '../src/scratch/allocation/scratch-allocation.service';
+import { ScratchReportsService } from '../src/scratch/reports/scratch-reports.service';
+import type { JwtPayload } from '../src/common/decorators/current-user.decorator';
+import { DisposableDb, disposableMode, startDisposableDb } from './support/disposable-postgres';
+
+jest.setTimeout(180_000);
+
+const MODE = disposableMode();
+const d = MODE ? describe : describe.skip;
+const rid = () => randomBytes(4).toString('hex');
+
+d(`Scratch reports × real Postgres (W7) [${MODE ?? 'skipped'}]`, () => {
+  let db: DisposableDb;
+  let prisma: PrismaClient;
+  let svc: ScratchReportsService;
+
+  beforeAll(async () => {
+    db = await startDisposableDb({ poolSize: 10 });
+    prisma = db.prisma();
+    const ps = prisma as unknown as PrismaService;
+    svc = new ScratchReportsService(ps, new ScratchAllocationService(ps));
+    console.log(`[W7] ${db.mode} database ${db.databaseName}: ${db.migrationsApplied} migrations applied`);
+  });
+  afterAll(async () => {
+    if (db) await db.dispose();
+  });
+
+  /** Tenant: N(NSM) → Z(ZNM) → A(ASM) → X(XSR) + R(XSR, removed later). Campaign, one club, 3 redemptions. */
+  async function world() {
+    const t = `t${rid()}`;
+    await prisma.client.create({
+      data: {
+        id: t, internalName: t, status: 'ACTIVE', onboardedAt: new Date(),
+        branding: {}, features: { scratchCards: true }, approvalHierarchy: {}, notifications: {}, invoicing: {}, wallet: {},
+      },
+    });
+    const lvl: Record<string, string> = {};
+    for (const [i, code] of ['XSR', 'ASM', 'ZNM', 'NSM'].entries()) {
+      lvl[code] = (await prisma.salesHierarchyLevel.create({ data: { clientId: t, code, name: code, level: i + 1 } })).id;
+    }
+    const ids: Record<string, string> = {};
+    const jwt: Record<string, JwtPayload> = {};
+    const mk = async (key: string, parent: string | null, role: string, code: string, zone: string | null = null) => {
+      const userId = `u_${key}_${rid()}`;
+      await prisma.user.create({ data: { id: userId, clientId: t, phone: `9${rid()}`, name: `Person ${key}`, role: role as never, status: 'ACTIVE' } });
+      const su = await prisma.salesUser.create({
+        data: { clientId: t, userId, hierarchyLevelId: lvl[code], employeeCode: `E-${key}`, reportingToId: parent ? ids[parent] : null, zone },
+      });
+      ids[key] = su.id;
+      jwt[key] = { sub: userId, role, clientId: t, phone: '', name: key };
+    };
+    await mk('N', null, 'SALES_HO', 'NSM');
+    await mk('Z', 'N', 'SALES_STATE_HEAD', 'ZNM', ' north ');
+    await mk('A', 'Z', 'SALES_ASM', 'ASM');
+    await mk('X', 'A', 'SALES_ISR', 'XSR');
+    await mk('R', 'A', 'SALES_ISR', 'XSR');
+    await mk('L', 'N', 'SALES_ISR', 'XSR'); // a rep with no zone anywhere above → UNZONED
+    const adminId = `u_admin_${rid()}`;
+    await prisma.user.create({ data: { id: adminId, clientId: t, phone: `8${rid()}`, name: 'HO', role: 'CLIENT_ADMIN', status: 'ACTIVE' } });
+    const admin: JwtPayload = { sub: adminId, role: 'CLIENT_ADMIN', clientId: t, phone: '', name: 'HO' };
+    const campaign = await prisma.scratchCampaign.create({
+      data: {
+        clientId: t, code: 'DIW', name: 'Diwali', cardPrefix: 'PL', createdById: adminId, redemptionOn: true,
+        startsAt: new Date(Date.now() - 86_400_000), endsAt: new Date(Date.now() + 86_400_000),
+      },
+    });
+    const club = await prisma.scratchClub.create({ data: { clientId: t, campaignId: campaign.id, name: 'Gold', sortOrder: 1, minCases: 1, capPerOutlet: 6, hasCards: true } });
+    const batch = await prisma.scratchStockBatch.create({
+      data: { clientId: t, campaignId: campaign.id, source: 'FORM', lines: [], cardCount: 10, totalPaise: 0n, createdById: adminId },
+    });
+    let n = 0;
+    const card = (over: Record<string, unknown>) =>
+      prisma.scratchCard.create({ data: { clientId: t, campaignId: campaign.id, clubId: club.id, stockBatchId: batch.id, cardNumber: `PL-${String(n++).padStart(8, '0')}`, ...over } });
+    // Stock: 2 in pool, 1 held by A, 1 held by R (removed later → M3 tile).
+    await card({});
+    await card({});
+    await card({ status: 'HELD', holderSalesUserId: ids.A });
+    await card({ status: 'HELD', holderSalesUserId: ids.R });
+
+    const redeem = async (rep: string, outletCode: string, inList: boolean, zoneKey: string, cards: { amount: bigint; revealed: boolean }[]) => {
+      const outlet = await prisma.scratchOutlet.create({
+        data: { clientId: t, campaignId: campaign.id, outletCode, outletCodeKey: outletCode, inList, nameSource: 'NONE' },
+      });
+      const r = await prisma.scratchRedemption.create({
+        data: {
+          clientId: t, campaignId: campaign.id, outletId: outlet.id, clubId: club.id, ref: `SC-DIW-${outletCode}`,
+          redeemedByUserId: jwt[rep].sub, redeemedBySalesUserId: ids[rep], zoneKey, outletMobile: `98765${outletCode.slice(-5)}`,
+          casesBefore: 0, casesAfter: 10, cardCount: cards.length, totalAmountPaise: cards.reduce((s, c) => s + c.amount, 0n),
+          otpCodeId: `otp-${rid()}`, idempotencyKey: `k-${rid()}`, linkTokenHash: `h-${rid()}`, linkIssuedAt: new Date(),
+          outletProgress: cards.every((c) => c.revealed) ? 'SCRATCHED' : 'SCRATCHING',
+        },
+      });
+      for (const [i, c] of cards.entries()) {
+        await card({
+          status: 'ISSUED', redemptionId: r.id, slot: i + 1, amountPaise: c.amount, zoneKey, drawnAt: new Date(),
+          revealedAt: c.revealed ? new Date() : null, approvalStatus: 'PENDING',
+        });
+      }
+      await prisma.auditLog.create({
+        data: { actorId: jwt[rep].sub, action: 'CREATE', entityType: 'ScratchRedemption', entityId: r.id, metadata: { clientId: t, campaignId: campaign.id, forcedOffRatio: 1 } },
+      });
+      return r;
+    };
+    const r1 = await redeem('X', '1000001', true, 'NORTH', [{ amount: 5_000n, revealed: true }, { amount: 987_600n, revealed: false }]);
+    const r2 = await redeem('R', '1000002', false, 'NORTH', [{ amount: 10_000n, revealed: true }]);
+    const r3 = await redeem('L', '1000003', true, 'UNZONED', [{ amount: 20_000n, revealed: false }]);
+    const msg = (redemptionId: string, kind: string, channel: string, status: string, ageMs: number) =>
+      prisma.scratchMessage.create({
+        data: { clientId: t, campaignId: campaign.id, redemptionId, kind: kind as never, channel: channel as never, status: status as never, phoneMasked: '••••0001', phoneHash: 'x', createdAt: new Date(Date.now() - ageMs) },
+      });
+    // r1: WA failed then a resend SENT (not a problem any more); SMS never sent (QUEUED 10 min).
+    await msg(r1.id, 'LINK', 'WHATSAPP', 'FAILED', 900_000);
+    await msg(r1.id, 'LINK_RESEND', 'WHATSAPP', 'SENT', 60_000);
+    await msg(r1.id, 'LINK', 'SMS', 'QUEUED', 600_000);
+    // r2: both sent; r3: WA not configured.
+    await msg(r2.id, 'LINK', 'WHATSAPP', 'SENT', 60_000);
+    await msg(r2.id, 'LINK', 'SMS', 'SENT', 60_000);
+    await msg(r3.id, 'LINK', 'WHATSAPP', 'NOT_CONFIGURED', 60_000);
+    // R is removed after redeeming.
+    await prisma.salesUser.update({ where: { id: ids.R }, data: { deletedAt: new Date(), isActive: false } });
+    return { t, ids, jwt, admin, campaignId: campaign.id, clubId: club.id, r1, r2, r3 };
+  }
+
+  it('SALES manager (ASM): team incl. the removed rep; no unrevealed amount anywhere; ASM export refused', async () => {
+    const w = await world();
+    const list = await svc.redemptions(w.jwt.A, w.campaignId, {});
+    expect(list.items.map((i) => i.ref).sort()).toEqual(['SC-DIW-1000001', 'SC-DIW-1000002']);
+    const json = JSON.stringify(list);
+    expect(json).not.toContain('987600');
+    const r1 = list.items.find((i) => i.ref === 'SC-DIW-1000001')!;
+    expect(r1.cards.map((c) => c.amountPaise)).toEqual(['5000', null]);
+    expect(r1.totalAmountPaise).toBeNull();
+    expect(r1.delivery).toEqual([
+      expect.objectContaining({ channel: 'WHATSAPP', status: 'SENT', problem: false }),
+      expect.objectContaining({ channel: 'SMS', status: 'NEVER_SENT', problem: true }),
+    ]);
+    const r2 = list.items.find((i) => i.ref === 'SC-DIW-1000002')!;
+    expect(r2.redeemedBy.removed).toBe(true);
+    expect(r2.inList).toBe(false);
+    await expect(svc.exportRedemptions(w.jwt.A, w.campaignId, {})).rejects.toThrow(/Zonal \(ZNM\) and National \(NSM\)/);
+
+    const dash = await svc.dashboard(w.jwt.A, w.campaignId);
+    expect(JSON.stringify(dash)).not.toContain('987600');
+    expect(dash.clubs[0]).toMatchObject({ held: 1, issued: 3, revealed: 2, revealedValuePaise: '15000', created: null, issuedValuePaise: null });
+    expect(dash.messages).toMatchObject({ failed: 0, neverSent: 1, sent: 3 });
+    expect(dash.messages.waiting).toMatchObject({ approval: 2, approvalCards: 3 });
+    expect(dash.notInList).toEqual({ redemptions: 1, outlets: 1 });
+    expect(dash.removedHolders.total).toBe(1);
+    expect(dash.zones).toBeNull();
+  });
+
+  it('ZNM export: masked rows + audit row; problem filter = the current-link problems only', async () => {
+    const w = await world();
+    const ex = await svc.exportRedemptions(w.jwt.Z, w.campaignId, {});
+    expect(ex.items).toHaveLength(2);
+    expect(JSON.stringify(ex)).not.toContain('987600');
+    expect(await prisma.auditLog.count({ where: { entityType: 'ScratchRedemptionExport', entityId: w.campaignId } })).toBe(1);
+    const prob = await svc.redemptions(w.admin, w.campaignId, { delivery: 'problem' });
+    expect(prob.items.map((i) => i.ref).sort()).toEqual(['SC-DIW-1000001', 'SC-DIW-1000003']);
+    const notListed = await svc.redemptions(w.admin, w.campaignId, { inList: 'false' });
+    expect(notListed.items.map((i) => i.ref)).toEqual(['SC-DIW-1000002']);
+    const search = await svc.redemptions(w.admin, w.campaignId, { q: '1000003' });
+    expect(search.total).toBe(1);
+  });
+
+  it('HO: every amount; brand-wide dashboard incl. stock, values, UNZONED, forced off-ratio, counters', async () => {
+    const w = await world();
+    const list = await svc.redemptions(w.admin, w.campaignId, { limit: 2 });
+    expect(list.total).toBe(3);
+    expect(list.items).toHaveLength(2);
+    const page2 = await svc.redemptions(w.admin, w.campaignId, { limit: 2, cursor: list.nextCursor! });
+    expect(page2.items).toHaveLength(1);
+    expect(page2.nextCursor).toBeNull();
+    const all = [...list.items, ...page2.items];
+    expect(all.find((i) => i.ref === 'SC-DIW-1000001')!.totalAmountPaise).toBe('992600');
+
+    const dash = await svc.dashboard(w.admin, w.campaignId);
+    expect(dash.clubs[0]).toMatchObject({ created: 8, inPool: 2, held: 2, issued: 4, revealed: 2, issuedValuePaise: '1022600', revealedValuePaise: '15000' });
+    expect(dash.zones).toEqual({ unzonedRedemptions: 1, unzonedCards: 1, forcedOffRatio: 3 });
+    expect(dash.messages).toMatchObject({ failed: 1, neverSent: 1, sent: 3, otpFailed: 0 });
+    expect(dash.redemptions).toMatchObject({ total: 3, pendingLinks: 2 });
+
+    const zones = await svc.zones(w.admin, w.campaignId);
+    expect(zones.zones).toEqual([{ zoneKey: 'NORTH', salesUsers: 3, redemptions: 2, cards: 3 }]);
+    expect(zones.unzoned).toEqual({ salesUsers: 2, redemptions: 1, cards: 1 });
+  });
+
+  it('tenant isolation: another tenant sees nothing of this campaign', async () => {
+    const w = await world();
+    const other = await world();
+    await expect(svc.redemptions(other.admin, w.campaignId, {})).rejects.toThrow(/Campaign not found/);
+    await expect(svc.dashboard(other.admin, w.campaignId)).rejects.toThrow(/Campaign not found/);
+    const me = await svc.me(other.admin);
+    expect(me.campaigns.map((c) => c.id)).toEqual([other.campaignId]);
+  });
+});

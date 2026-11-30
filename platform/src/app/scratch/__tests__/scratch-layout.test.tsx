@@ -6,7 +6,9 @@
  *     Setup for GIFSY_ADMIN; MIS_USER read-only (Dashboard + Transactions only — OQ-10);
  *   - client branding (tenant name / wordmark) in the shell;
  *   - the tenant must have scratchCards ON (landing read, for every role incl. GIFSY_ADMIN) — otherwise a clear
- *     "not switched on" screen, never an empty portal; a failed read → Retry screen (fail closed).
+ *     "not switched on" screen, never an empty portal; a failed read → Retry screen (fail closed);
+ *   - WP-W7: GET /api/scratch/me refines the menu per user (e.g. no Allocate for a rep with nobody below); no menu
+ *     until it answers; a failed /me → the role menu + a loud banner with Retry.
  * Run: npx vitest run src/app/scratch/__tests__/scratch-layout.test.tsx
  */
 import React from 'react';
@@ -61,6 +63,15 @@ import { SCRATCH_NAV } from '../scratch-nav';
 import { PORTAL_ROLES } from '@/lib/auth-client';
 
 const ok = (data: unknown) => Promise.resolve({ success: true, data });
+const ALL_NAV = { dashboard: true, allocate: true, redeem: true, transactions: true, setup: true };
+/** /api/scratch/me (fetched with global fetch via lib/fund `call`): a nav object, 'fail' or 'pending'. */
+const meRef: { current: Record<string, boolean> | 'fail' | 'pending' } = { current: ALL_NAV };
+const fetchMock = vi.fn(async (url: string) => {
+  if (url !== '/api/scratch/me') throw new Error(`unexpected fetch ${url}`);
+  if (meRef.current === 'pending') return new Promise(() => {});
+  if (meRef.current === 'fail') return { ok: false, status: 502, json: async () => ({ success: false, error: 'Bad Gateway' }) };
+  return { ok: true, status: 200, json: async () => ({ success: true, data: { role: roleRef.current, nav: meRef.current, campaigns: [] } }) };
+});
 const flush = () => act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
 const page = () => <ScratchLayout><div data-testid="page">scratch page</div></ScratchLayout>;
 
@@ -70,8 +81,11 @@ beforeEach(() => {
   apiGet.mockImplementation(() => ok({ scratchCards: true, scratchOnly: true }));
   roleRef.current = 'SALES_SO';
   allowedRolesSeen.length = 0;
+  meRef.current = ALL_NAV;
+  fetchMock.mockClear();
+  vi.stubGlobal('fetch', fetchMock);
 });
-afterEach(() => { vi.useRealTimers(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe('/scratch layout', () => {
   it('guards with PORTAL_ROLES.scratch (no GIFSY_STAFF)', async () => {
@@ -94,6 +108,47 @@ describe('/scratch layout', () => {
     expect(screen.getByTestId('sidebar').textContent).toBe(nav);
     expect(screen.getByTestId('bottom-nav').textContent).toBe(nav);
     expect(screen.getByTestId('page')).toBeInTheDocument();
+  });
+
+  it('/scratch/me refines the menu: a rep with nobody below gets no Allocate', async () => {
+    roleRef.current = 'SALES_ISR';
+    meRef.current = { ...ALL_NAV, allocate: false, setup: false };
+    render(page());
+    await flush();
+    expect(fetchMock).toHaveBeenCalledWith('/api/scratch/me');
+    expect(screen.getByTestId('sidebar').textContent).toBe('Dashboard,Redeem,Transactions');
+    expect(screen.getByTestId('bottom-nav').textContent).toBe('Dashboard,Redeem,Transactions');
+  });
+
+  it('/me can only narrow the role menu, never widen it (MIS with a bogus allocate:true still gets Dashboard + Transactions)', async () => {
+    roleRef.current = 'MIS_USER';
+    meRef.current = ALL_NAV;
+    render(page());
+    await flush();
+    expect(screen.getByTestId('sidebar').textContent).toBe('Dashboard,Transactions');
+  });
+
+  it('/me not answered yet → no menu items (no flash of a wrong item), page still shown', async () => {
+    meRef.current = 'pending';
+    render(page());
+    await flush();
+    expect(screen.getByTestId('sidebar').textContent).toBe('');
+    expect(screen.queryByTestId('bottom-nav')).not.toBeInTheDocument();
+    expect(screen.getByTestId('page')).toBeInTheDocument();
+  });
+
+  it('/me fails → the role menu + a loud banner with Retry; Retry recovers', async () => {
+    roleRef.current = 'SALES_ISR';
+    meRef.current = 'fail';
+    render(page());
+    await flush();
+    expect(screen.getByTestId('scratch-me-failed')).toHaveTextContent(/Couldn.t load your scratch-card profile \(Bad Gateway\)/);
+    expect(screen.getByTestId('sidebar').textContent).toBe('Dashboard,Allocate,Redeem,Transactions');
+    meRef.current = { ...ALL_NAV, allocate: false };
+    fireEvent.click(screen.getAllByRole('button', { name: 'Retry' })[0]);
+    await flush();
+    expect(screen.queryByTestId('scratch-me-failed')).not.toBeInTheDocument();
+    expect(screen.getByTestId('sidebar').textContent).toBe('Dashboard,Redeem,Transactions');
   });
 
   it('nav links (Lane B #5): Dashboard is /scratch/dashboard, Setup is the /scratch/setup section', async () => {
@@ -151,6 +206,7 @@ describe('/scratch layout', () => {
     expect(screen.getByRole('link', { name: /Go to your home page/ })).toHaveAttribute('href', '/admin/dashboard');
     expect(screen.queryByTestId('page')).not.toBeInTheDocument();
     expect(screen.queryByTestId('bottom-nav')).not.toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled(); // no /me read for a tenant without the module
   });
 
   it('landing read fails → Retry screen (fail closed); Retry recovers', async () => {

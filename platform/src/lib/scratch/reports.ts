@@ -1,0 +1,322 @@
+/**
+ * Scratch cards — dashboard + transactions (WP-W7): client types, fetch helpers and pure view helpers for
+ *   GET  /api/scratch/campaigns/:id/dashboard
+ *   GET  /api/scratch/campaigns/:id/redemptions?scope=&progress=&clubId=&from=&to=&q=&inList=&delivery=&cursor=&limit=
+ *   GET  /api/scratch/campaigns/:id/redemptions/export   (same filters; SALES only at ZNM / NSM — OQ-19)
+ *   GET  /api/scratch/campaigns/:id/zones                (HO / Gifsy / MIS)
+ *   POST /api/scratch/redemptions/:rid/resend            (new link — the old one stops working, OQ-7)
+ *   POST /api/scratch/campaigns/:id/redemptions/:rid/link (Gifsy: new link shown once, M6)
+ * proxied to backend /v1/… (api/src/scratch/reports + redeem). Money from the API is integer PAISE as a string.
+ *
+ * D1′ scope: the SERVER masks unrevealed amounts for SALES (`amountPaise: null`, `amountHidden: true`); this file only
+ * renders that as "Hidden until scratched" — in the table AND in the Excel file. It never computes an amount itself.
+ */
+import * as XLSX from 'xlsx';
+import { call, type FundResult } from '@/lib/fund';
+import { jsonToSheetSafe } from '@/lib/xlsx-safe';
+import { formatInrPaise } from '@/lib/money-format';
+import type { ScratchLiveState } from '@/lib/scratch/setup';
+import type { MessageChannel } from '@/lib/scratch/redeem';
+
+export type ScratchProgress = 'LINK_SENT' | 'OPENED' | 'UPI_CAPTURED' | 'SCRATCHING' | 'SCRATCHED';
+export const SCRATCH_PROGRESS: ScratchProgress[] = ['LINK_SENT', 'OPENED', 'UPI_CAPTURED', 'SCRATCHING', 'SCRATCHED'];
+
+export interface ScratchTxCard {
+  id: string;
+  cardNumber: string;
+  slot: number | null;
+  revealed: boolean;
+  revealedAt: string | null;
+  amountPaise: string | null;
+  amountHidden: boolean;
+  approvalStatus: string | null;
+  payoutStatus: string;
+}
+
+export interface ScratchTxDelivery {
+  channel: MessageChannel;
+  status: string;
+  error: string | null;
+  at: string;
+  neverSent: boolean;
+  problem: boolean;
+}
+
+export interface ScratchTxRow {
+  id: string;
+  ref: string;
+  createdAt: string;
+  outletCode: string;
+  outletName: string | null;
+  inList: boolean;
+  maskedMobile: string;
+  club: { id: string; name: string };
+  cardCount: number;
+  casesBefore: string;
+  casesAfter: string;
+  outletProgress: ScratchProgress;
+  firstOpenedAt: string | null;
+  upiCaptured: boolean;
+  scratchCompletedAt: string | null;
+  linkIssuedAt: string;
+  linkSendCount: number;
+  zoneKey: string;
+  redeemedBy: { id: string; name: string; employeeCode: string; levelCode: string | null; removed: boolean };
+  cards: ScratchTxCard[];
+  totalAmountPaise: string | null;
+  revealedAmountPaise: string;
+  delivery: ScratchTxDelivery[];
+  deliveryProblem: boolean;
+  canResend: boolean;
+  resendBlockedReason: string | null;
+  canRotateLink: boolean;
+}
+
+export interface ScratchCampaignRef {
+  id: string;
+  name: string;
+  code: string;
+  liveState: ScratchLiveState;
+  live: boolean;
+  closedReason: string | null;
+}
+
+export interface ScratchTxPage {
+  campaign: ScratchCampaignRef;
+  scope: 'mine' | 'team' | 'all';
+  seesAmounts: boolean;
+  canExport: boolean;
+  total: number;
+  items: ScratchTxRow[];
+  nextCursor: string | null;
+}
+
+export interface ScratchTxExport {
+  campaign: { id: string; name: string; code: string };
+  scope: 'mine' | 'team' | 'all';
+  seesAmounts: boolean;
+  generatedAt: string;
+  total: number;
+  items: ScratchTxRow[];
+}
+
+export interface ScratchTxFilters {
+  scope?: 'mine' | 'team' | 'all';
+  progress?: ScratchProgress | '';
+  clubId?: string;
+  from?: string;
+  to?: string;
+  q?: string;
+  inList?: '' | 'true' | 'false';
+  delivery?: '' | 'problem';
+}
+
+interface Counter {
+  failed: number;
+  neverSent: number;
+  sending: number;
+  sent: number;
+}
+
+export interface ScratchDashboard {
+  campaign: ScratchCampaignRef & { startsAt: string; endsAt: string };
+  kind: 'SALES' | 'HO' | 'GIFSY' | 'MIS';
+  scope: 'team' | 'all';
+  seesAmounts: boolean;
+  clubs: {
+    id: string;
+    name: string;
+    created: number | null;
+    inPool: number | null;
+    held: number;
+    heldByTeam: number | null;
+    issued: number;
+    revealed: number;
+    issuedValuePaise: string | null;
+    revealedValuePaise: string;
+  }[];
+  redemptions: { total: number; pendingLinks: number; byProgress: { progress: ScratchProgress; redemptions: number; cards: number }[] };
+  messages: Counter & {
+    byChannel: Record<MessageChannel, Counter>;
+    waiting: { total: number; approval: number; payment: number; approvalCards: number; unpaidCards: number };
+    otpFailed: number | null;
+  };
+  notInList: { redemptions: number; outlets: number };
+  zones: null | { unzonedRedemptions: number; unzonedCards: number; forcedOffRatio: number };
+  removedHolders: {
+    total: number;
+    byClub: { clubId: string; clubName: string; count: number }[];
+    rows: { salesUserId: string; name: string; employeeCode: string | null; clubId: string; clubName: string; count: number }[];
+  };
+}
+
+export interface ScratchZones {
+  campaign: { id: string; name: string; code: string };
+  zones: { zoneKey: string; salesUsers: number; redemptions: number; cards: number }[];
+  unzoned: { salesUsers: number; redemptions: number; cards: number };
+  forcedOffRatio: number;
+}
+
+export interface ScratchResendResult {
+  allSent: boolean;
+  anySent: boolean;
+  failures: { channel: MessageChannel; status: string; error: string | null }[];
+  messages: { channel: MessageChannel; status: string; error: string | null }[];
+}
+
+const enc = encodeURIComponent;
+const C = (campaignId: string) => `/api/scratch/campaigns/${enc(campaignId)}`;
+const post = <T>(url: string, body: unknown) =>
+  call<T>(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+
+/** Query string for the list / export (blank filters dropped). Pure. */
+export function txQuery(f: ScratchTxFilters, extra: { cursor?: string | null; limit?: number } = {}): string {
+  const p = new URLSearchParams();
+  const set = (k: string, v: string | undefined | null) => {
+    if (v != null && String(v).trim() !== '') p.set(k, String(v).trim());
+  };
+  set('scope', f.scope);
+  set('progress', f.progress);
+  set('clubId', f.clubId);
+  set('from', f.from);
+  set('to', f.to);
+  set('q', f.q);
+  set('inList', f.inList);
+  set('delivery', f.delivery);
+  set('cursor', extra.cursor ?? undefined);
+  if (extra.limit) set('limit', String(extra.limit));
+  const s = p.toString();
+  return s ? `?${s}` : '';
+}
+
+export const scratchReportsApi = {
+  dashboard: (campaignId: string): Promise<FundResult<ScratchDashboard>> => call(`${C(campaignId)}/dashboard`),
+  redemptions: (campaignId: string, f: ScratchTxFilters, cursor?: string | null): Promise<FundResult<ScratchTxPage>> =>
+    call(`${C(campaignId)}/redemptions${txQuery(f, { cursor, limit: 25 })}`),
+  exportRows: (campaignId: string, f: ScratchTxFilters): Promise<FundResult<ScratchTxExport>> =>
+    call(`${C(campaignId)}/redemptions/export${txQuery(f)}`),
+  zones: (campaignId: string): Promise<FundResult<ScratchZones>> => call(`${C(campaignId)}/zones`),
+  resend: (redemptionId: string, channels?: MessageChannel[]): Promise<FundResult<ScratchResendResult>> =>
+    post(`/api/scratch/redemptions/${enc(redemptionId)}/resend`, channels?.length ? { channels } : {}),
+  rotateLink: (campaignId: string, redemptionId: string): Promise<FundResult<{ link: string; warning: string }>> =>
+    post(`${C(campaignId)}/redemptions/${enc(redemptionId)}/link`, {}),
+};
+
+// ── pure helpers ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+export const HIDDEN_AMOUNT_LABEL = 'Hidden until scratched';
+
+/** An amount cell: the server's value, or "Hidden until scratched" when the server masked it (D1′). */
+export function amountLabel(c: Pick<ScratchTxCard, 'amountPaise' | 'amountHidden'>): string {
+  if (c.amountHidden || c.amountPaise == null) return HIDDEN_AMOUNT_LABEL;
+  return formatInrPaise(c.amountPaise);
+}
+
+/** The redemption total: shown only when the server sent it (SALES: once every card is revealed). */
+export function totalLabel(r: Pick<ScratchTxRow, 'totalAmountPaise' | 'revealedAmountPaise' | 'cards'>): string {
+  if (r.totalAmountPaise != null) return formatInrPaise(r.totalAmountPaise);
+  const revealed = r.cards.filter((c) => c.revealed).length;
+  return revealed > 0 ? `${formatInrPaise(r.revealedAmountPaise)} revealed so far (${revealed} of ${r.cards.length})` : HIDDEN_AMOUNT_LABEL;
+}
+
+export const APPROVAL_LABEL: Record<string, string> = { PENDING: 'Awaiting approval', APPROVED: 'Approved', REJECTED: 'Rejected' };
+export const PAYOUT_LABEL: Record<string, string> = { NONE: 'Not paid', EXPORTED: 'In a payment file', PAID: 'Paid', FAILED: 'Payment failed' };
+
+const DELIVERY_LABEL: Record<string, string> = {
+  QUEUED: 'Sending…',
+  SENT: 'Sent',
+  FAILED: 'Failed',
+  NOT_CONFIGURED: 'Not set up',
+  INVALID_RECIPIENT: 'Bad number',
+  NEVER_SENT: 'Never sent',
+};
+
+export function deliveryLabel(d: Pick<ScratchTxDelivery, 'status'> | undefined): string {
+  if (!d) return 'No message';
+  return DELIVERY_LABEL[d.status] ?? d.status;
+}
+
+const PROGRESS_TEXT: Record<ScratchProgress, string> = {
+  LINK_SENT: 'Link sent',
+  OPENED: 'Opened',
+  UPI_CAPTURED: 'UPI given',
+  SCRATCHING: 'Scratching',
+  SCRATCHED: 'Scratched',
+};
+export const progressLabel = (p: string): string => PROGRESS_TEXT[p as ScratchProgress] ?? p;
+
+/** ISO → "1 Dec 2026, 3:04 pm" in IST. */
+export function istDateTime(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+}
+
+/**
+ * Excel rows — ONE ROW PER CARD (the redemption repeated on each). Amounts come straight from the server's masked
+ * values: a hidden amount is written as the text "Hidden until scratched", never a number. Pure.
+ */
+export function exportSheetRows(items: ScratchTxRow[]): Record<string, string | number>[] {
+  const rows: Record<string, string | number>[] = [];
+  for (const r of items) {
+    const wa = r.delivery.find((d) => d.channel === 'WHATSAPP');
+    const sms = r.delivery.find((d) => d.channel === 'SMS');
+    const base = {
+      'Redemption ref': r.ref,
+      'Redeemed on (IST)': istDateTime(r.createdAt),
+      'Outlet ID': r.outletCode,
+      'Outlet name': r.outletName ?? '',
+      'In outlet list': r.inList ? 'Yes' : 'NOT IN LIST',
+      'Outlet mobile': r.maskedMobile,
+      Club: r.club.name,
+      'Cases before': r.casesBefore,
+      'Cases after': r.casesAfter,
+      'Outlet progress': progressLabel(r.outletProgress),
+      'Redeemed by': `${r.redeemedBy.name}${r.redeemedBy.removed ? ' (removed)' : ''}`,
+      'Employee code': r.redeemedBy.employeeCode,
+      Level: r.redeemedBy.levelCode ?? '',
+      Zone: r.zoneKey,
+      'WhatsApp link': deliveryLabel(wa),
+      'SMS link': deliveryLabel(sms),
+      'Links sent': r.linkSendCount,
+    };
+    const cards = r.cards.length ? r.cards : [null];
+    for (const c of cards) {
+      rows.push({
+        ...base,
+        'Card number': c?.cardNumber ?? '',
+        'Card slot': c?.slot ?? '',
+        Amount: c ? amountLabel(c) : '',
+        'Scratched on (IST)': c?.revealedAt ? istDateTime(c.revealedAt) : c ? 'Not yet' : '',
+        Approval: c?.approvalStatus ? (APPROVAL_LABEL[c.approvalStatus] ?? c.approvalStatus) : '',
+        Payout: c ? (PAYOUT_LABEL[c.payoutStatus] ?? c.payoutStatus) : '',
+      });
+    }
+  }
+  return rows;
+}
+
+/** Workbook bytes (formula-injection safe via jsonToSheetSafe). Pure. */
+export function buildTransactionsWorkbook(data: ScratchTxExport): Uint8Array {
+  const wb = XLSX.utils.book_new();
+  const rows = exportSheetRows(data.items);
+  const ws = rows.length ? jsonToSheetSafe(rows) : jsonToSheetSafe([{ Note: 'No redemptions match these filters.' }]);
+  XLSX.utils.book_append_sheet(wb, ws, 'Redemptions');
+  const about = jsonToSheetSafe([
+    { Item: 'Campaign', Value: `${data.campaign.name} (${data.campaign.code})` },
+    { Item: 'Downloaded (IST)', Value: istDateTime(data.generatedAt) },
+    { Item: 'Redemptions', Value: data.total },
+    { Item: 'Cards', Value: data.items.reduce((n, r) => n + r.cards.length, 0) },
+    { Item: 'Scope', Value: data.scope === 'all' ? 'Whole brand' : data.scope === 'team' ? 'You and your team' : 'Your own' },
+    { Item: 'Amounts', Value: data.seesAmounts ? 'Shown' : `${HIDDEN_AMOUNT_LABEL} — only scratched cards show an amount` },
+  ]);
+  XLSX.utils.book_append_sheet(wb, about, 'About');
+  const out = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+  return new Uint8Array(out);
+}
+
+export function exportFileName(code: string, now: Date = new Date()): string {
+  const d = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  return `scratch-redemptions-${code}-${d}.xlsx`;
+}

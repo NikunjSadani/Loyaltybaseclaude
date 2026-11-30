@@ -910,7 +910,9 @@ export class ScratchRedeemService {
       if (isSales) {
         const su = await this.salesUserOf(tx, user, clientId);
         const edges = await loadSalesHierarchy(tx, clientId);
-        if (!descendantSalesUserIds(su.id, edges).has(red.redeemedBySalesUserId)) {
+        // includeDeleted: a redemption by a rep who was removed since stays with the managers above them (owner:
+        // "team = everyone below the person, incl. removed reps") — same scope as the W7 transactions list.
+        if (!descendantSalesUserIds(su.id, edges, { includeDeleted: true }).has(red.redeemedBySalesUserId)) {
           throw new ForbiddenException('Only the rep who redeemed this outlet, their managers, HO or Gifsy can send a new link.');
         }
       }

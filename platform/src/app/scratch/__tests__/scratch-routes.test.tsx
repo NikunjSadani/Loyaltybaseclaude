@@ -1,7 +1,7 @@
 /// <reference types="vitest/globals" />
 /**
  * /scratch routing (owner 2026-11-30 Lane B #5): /scratch → /scratch/dashboard; /scratch/setup → /scratch/setup/campaigns;
- * the dashboard placeholder renders (WP-W7 builds the real page).
+ * the dashboard page renders (WP-W7 — its behaviour is covered in dashboard/__tests__).
  * Run: npx vitest run src/app/scratch/__tests__/scratch-routes.test.tsx
  */
 import React from 'react';
@@ -26,8 +26,8 @@ describe('/scratch routes', () => {
     ScratchSetupRoot();
     expect(redirectSpy).toHaveBeenCalledWith('/scratch/setup/campaigns');
   });
-  it('/scratch/dashboard renders the placeholder', () => {
+  it('/scratch/dashboard renders (waits for /scratch/me outside the portal shell)', () => {
     render(<ScratchDashboardPage />);
-    expect(screen.getByText('Scratch cards')).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('Loading your scratch cards…');
   });
 });

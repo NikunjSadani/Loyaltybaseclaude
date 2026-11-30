@@ -1,7 +1,8 @@
 /**
  * ScratchCampaign.settings validation (SCRATCH-CARD-MODULE-DESIGN.md §2.3, D20, D23, M2/M2b, §5.1, §8.1) — TENANT-SCOPED.
  *
- * parseCampaignSettings — STRICT shape check at save (unknown keys refused; every key optional). Validated by hand
+ * parseCampaignSettings — STRICT shape check at save (unknown keys refused; every key optional; the link / link-resend
+ *   templates — WhatsApp and SMS — may not carry `totalAmount`, D1′). Validated by hand
  *   rather than nested class-validator because `sms.link.vars` is a free-key map and the messages must be human.
  * switchOnSettingsGaps — what switch-on REFUSES on (all listed at once): OTP template, the WhatsApp link /
  *   link-resend / amount-revealed templates, the SMS link template, outlet-page gradient + product label + T&C +
@@ -124,7 +125,10 @@ export function parseCampaignSettings(raw: unknown): { settings: ScratchCampaign
         const hasLink = vars.includes('link');
         if (SCRATCH_LINK_KINDS.includes(kind) && !hasLink) errors.push(`${label} must include the link variable (the link goes in the message text).`);
         if (!SCRATCH_LINK_KINDS.includes(kind) && hasLink) errors.push(`${label} cannot carry the link — only the link and link-resend messages can.`);
-        if (name !== undefined && !bad.length) wa[kind] = { templateName: name, bodyVars: vars as ScratchTemplateToken[] };
+        // D1′: the link goes out BEFORE the outlet scratches — the amount is secret until revealed (W5 refuses at send too).
+        const leaksAmount = SCRATCH_LINK_KINDS.includes(kind) && vars.includes('totalAmount');
+        if (leaksAmount) errors.push(`${label} cannot carry the amount (totalAmount) — the outlet must not see it before scratching.`);
+        if (name !== undefined && !bad.length && !leaksAmount) wa[kind] = { templateName: name, bodyVars: vars as ScratchTemplateToken[] };
       }
       out.whatsapp = wa;
     }
@@ -147,6 +151,7 @@ export function parseCampaignSettings(raw: unknown): { settings: ScratchCampaign
             if (!prefix.endsWith('/sc/')) errors.push('DLT-registered link prefix must end with /sc/ (e.g. https://pladisindia.gifsy.in/sc/).');
           }
           const vars: Record<string, ScratchTemplateToken> = {};
+          let smsLeaksAmount = false;
           if (!isObj(l.vars)) errors.push('SMS link template variables must map each DLT variable name to a value.');
           else {
             for (const [k, v] of Object.entries(l.vars)) {
@@ -155,8 +160,12 @@ export function parseCampaignSettings(raw: unknown): { settings: ScratchCampaign
               else vars[k] = v;
             }
             if (!Object.values(l.vars).includes('link')) errors.push('SMS link template must include the link variable.');
+            if (Object.values(l.vars).includes('totalAmount')) {
+              smsLeaksAmount = true;
+              errors.push('SMS link template cannot carry the amount (totalAmount) — the outlet must not see it before scratching.');
+            }
           }
-          if (id !== undefined && prefix !== undefined) out.sms = { link: { dltTemplateId: id, registeredUrlPrefix: prefix, vars } };
+          if (id !== undefined && prefix !== undefined && !smsLeaksAmount) out.sms = { link: { dltTemplateId: id, registeredUrlPrefix: prefix, vars } };
         }
       }
     }

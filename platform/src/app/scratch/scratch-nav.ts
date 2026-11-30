@@ -9,18 +9,23 @@
  */
 import { LayoutDashboard, Share2, Ticket, ListChecks, Settings } from 'lucide-react';
 import type { NavItem } from '@/components/layout/nav-bottom';
+import type { ScratchNavKey } from '@/lib/scratch/me';
 
 export const SCRATCH_SALES_ROLES = ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR'];
 
-export type ScratchNavItem = NavItem & { roles: 'all' | string[] };
+/**
+ * `roles` = the coarse role gate (before /scratch/me answers, and the backend's own role sets); `navKey` = the
+ * per-user refinement from GET /scratch/me (`nav[navKey]` — e.g. no Allocate for a rep with nobody below them).
+ */
+export type ScratchNavItem = NavItem & { roles: 'all' | string[]; navKey: ScratchNavKey };
 
 export const SCRATCH_DASHBOARD_PATH = '/scratch/dashboard';
 export const SCRATCH_SETUP_HOME = '/scratch/setup/campaigns';
 
 export const SCRATCH_NAV: ScratchNavItem[] = [
-  { href: SCRATCH_DASHBOARD_PATH, label: 'Dashboard', icon: LayoutDashboard, roles: 'all' },
-  { href: '/scratch/allocate', label: 'Allocate', icon: Share2, roles: [...SCRATCH_SALES_ROLES, 'CLIENT_ADMIN', 'GIFSY_ADMIN'] },
-  { href: '/scratch/redeem', label: 'Redeem', icon: Ticket, roles: SCRATCH_SALES_ROLES },
-  { href: '/scratch/transactions', label: 'Transactions', icon: ListChecks, roles: 'all' },
-  { href: '/scratch/setup', label: 'Setup', icon: Settings, roles: ['GIFSY_ADMIN'] },
+  { href: SCRATCH_DASHBOARD_PATH, label: 'Dashboard', icon: LayoutDashboard, roles: 'all', navKey: 'dashboard' },
+  { href: '/scratch/allocate', label: 'Allocate', icon: Share2, roles: [...SCRATCH_SALES_ROLES, 'CLIENT_ADMIN', 'GIFSY_ADMIN'], navKey: 'allocate' },
+  { href: '/scratch/redeem', label: 'Redeem', icon: Ticket, roles: SCRATCH_SALES_ROLES, navKey: 'redeem' },
+  { href: '/scratch/transactions', label: 'Transactions', icon: ListChecks, roles: 'all', navKey: 'transactions' },
+  { href: '/scratch/setup', label: 'Setup', icon: Settings, roles: ['GIFSY_ADMIN'], navKey: 'setup' },
 ];

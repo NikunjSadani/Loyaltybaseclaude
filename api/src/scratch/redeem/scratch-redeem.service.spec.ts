@@ -153,4 +153,26 @@ describe('ScratchRedeemService — OTP + guards', () => {
     const t = setup();
     await expect(t.svc.resend({ ...REP, role: 'MIS_USER' } as never, 'r1', {})).rejects.toThrow(ForbiddenException);
   });
+
+  it('resend: a manager may send a new link for an outlet redeemed by a rep who was REMOVED since (team incl. removed reps)', async () => {
+    const t = setup();
+    const p = t.prisma as unknown as Record<string, unknown>;
+    p.$transaction = jest.fn(async (fn: (tx: unknown) => unknown) => fn(p));
+    p.$queryRaw = jest.fn().mockResolvedValue([{ id: 'r1' }]);
+    (t.prisma.scratchRedemption.findFirst as jest.Mock).mockResolvedValue({
+      id: 'r1', campaignId: 'c1', outletMobile: '9876543210', outletProgress: 'LINK_SENT', redeemedBySalesUserId: 'su-gone', ref: 'SC-PL25-000001', linkSendCount: 1,
+    });
+    (t.prisma.salesUser as Record<string, unknown>).findMany = jest.fn().mockResolvedValue([
+      { id: 'su-rep', reportingToId: null, userId: 'u-rep', isActive: true, deletedAt: null },
+      { id: 'su-gone', reportingToId: 'su-rep', userId: 'u-gone', isActive: false, deletedAt: new Date(now - 1000) },
+    ]);
+    // Reaching the write proves the permission check passed (the rest of the rotation is covered elsewhere).
+    (t.prisma.scratchRedemption as Record<string, unknown>).update = jest.fn().mockRejectedValue(new Error('REACHED_WRITE'));
+    await expect(t.svc.resend({ ...REP, role: 'SALES_SO' } as never, 'r1', {})).rejects.toThrow('REACHED_WRITE');
+    // …and a rep outside the team is still refused.
+    (t.prisma.scratchRedemption.findFirst as jest.Mock).mockResolvedValue({
+      id: 'r1', campaignId: 'c1', outletMobile: '9876543210', outletProgress: 'LINK_SENT', redeemedBySalesUserId: 'su-elsewhere', ref: 'SC-PL25-000001', linkSendCount: 1,
+    });
+    await expect(t.svc.resend({ ...REP, role: 'SALES_SO' } as never, 'r1', {})).rejects.toThrow(ForbiddenException);
+  });
 });

@@ -13,8 +13,11 @@
  *
  * Nav (Phase 1a pages): Dashboard + Transactions for all; Allocate for SALES / HO / GIFSY; Redeem for SALES;
  * Setup for GIFSY_ADMIN. MIS_USER is read-only (OQ-10) — Dashboard + Transactions only. Phase 1b entries (Approvals,
- * Payments, Reports, Unclaimed) are added with their pages. Per-user refinements (e.g. Allocate only for a SALES user
- * with a downline, Redeem only while holding cards) need GET /api/scratch/me — the pages own that (WP-W7).
+ * Payments, Reports, Unclaimed) are added with their pages.
+ * WP-W7: once the module is on, the shell loads GET /api/scratch/me and keeps only the items it says apply (e.g. no
+ * Allocate for a rep with nobody below them). The menu stays empty until /me answers (no flash of a wrong item); if
+ * /me fails, the role-based menu is shown WITH a loud banner + Retry (the backend still refuses anything not allowed).
+ * The /me answer is shared with the pages through ScratchMeContext.
  *
  * Routes (owner 2026-11-30 Lane B #5): the dashboard is `/scratch/dashboard`; `/scratch` and `/scratch/setup` are
  * server redirects (to the dashboard / campaigns) so the nav highlight is right on every sub-page — see scratch-nav.ts.
@@ -24,7 +27,7 @@
 
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
-import { Loader2, Info } from 'lucide-react';
+import { Loader2, Info, AlertTriangle } from 'lucide-react';
 import { NavBottom } from '@/components/layout/nav-bottom';
 import type { NavItem } from '@/components/layout/nav-bottom';
 import { Sidebar } from '@/components/layout/sidebar';
@@ -34,6 +37,7 @@ import { PORTAL_ROLES, getRoleHome, getStoredUser, logout } from '@/lib/auth-cli
 import { useClientConfig } from '@/lib/platform/client-config-context';
 import { appDisplayName } from '@/lib/platform/app-display-name';
 import { useScratchLanding, ScratchLandingFailed } from '@/lib/scratch-landing';
+import { filterNavByMe, ScratchMeContext, useLoadScratchMe } from '@/lib/scratch/me';
 import { SCRATCH_NAV as NAV, SCRATCH_SALES_ROLES as SALES_ROLES } from './scratch-nav';
 
 const ROLE_LABEL: Record<string, string> = {
@@ -63,9 +67,11 @@ function ScratchShell({ children }: { children: React.ReactNode }) {
 
   const role = user?.role ?? '';
   const portalOpen = landing.status === 'ready' && landing.scratchCards;
-  const nav: NavItem[] = portalOpen && role
-    ? NAV.filter((n) => n.roles === 'all' || n.roles.includes(role)).map(({ href, label, icon }) => ({ href, label, icon }))
-    : [];
+  const me = useLoadScratchMe(portalOpen);
+  const roleNav = NAV.filter((n) => n.roles === 'all' || n.roles.includes(role));
+  // /me pending → no menu yet; /me failed → the role menu (with the banner below); /me ready → only what applies.
+  const navItems = !portalOpen || !role || me.status === 'loading' ? [] : filterNavByMe(roleNav, me.status === 'ready' ? me.me : null);
+  const nav: NavItem[] = navItems.map(({ href, label, icon }) => ({ href, label, icon }));
 
   let body: React.ReactNode;
   if (landing.status === 'failed') {
@@ -96,7 +102,31 @@ function ScratchShell({ children }: { children: React.ReactNode }) {
       </div>
     );
   } else {
-    body = children;
+    body = (
+      <ScratchMeContext.Provider value={me}>
+        {me.status === 'error' && (
+          <div
+            role="alert"
+            data-testid="scratch-me-failed"
+            className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 flex items-start gap-2"
+          >
+            <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
+            <div className="flex-1">
+              Couldn&apos;t load your scratch-card profile ({me.message}). The menu shows every screen your role can open — some may
+              not apply to you.
+            </div>
+            <button
+              type="button"
+              onClick={me.retry}
+              className="px-3 py-1 text-xs font-medium border border-amber-300 rounded-md hover:bg-amber-100"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+        {children}
+      </ScratchMeContext.Provider>
+    );
   }
 
   const roleLabel = ROLE_LABEL[role] ?? (SALES_ROLES.includes(role) ? 'Sales' : '');
