@@ -22,6 +22,8 @@ export class ScratchRedemptionFiltersDto {
   @IsOptional() @IsIn(['problem']) delivery?: 'problem';
   /** One rep (must be inside the caller's scope). */
   @IsOptional() @IsString() @MaxLength(64) redeemedBy?: string;
+  /** `true` = only redemptions with a self-dealing flag (HO / Gifsy / MIS only — refused for SALES). */
+  @IsOptional() @IsIn(['true']) flagged?: 'true';
 }
 
 export const SCRATCH_PROGRESS_VALUES: readonly string[] = PROGRESS;

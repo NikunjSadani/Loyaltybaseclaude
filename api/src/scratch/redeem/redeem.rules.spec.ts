@@ -1,5 +1,11 @@
 import {
   centsToCases,
+  checkOutletName,
+  idempotencyMismatch,
+  phoneKeyOf,
+  SCRATCH_MAX_LINK_RESENDS_PER_DAY,
+  SCRATCH_MAX_OTPS_PER_REP_PER_DAY,
+  staffPhoneVariants,
   ClubRule,
   computeEntitlement,
   normaliseOutletMobile,
@@ -138,5 +144,66 @@ describe('scratch redeem rules', () => {
 
   it('ref format', () => {
     expect(redemptionRef('PL25', 42)).toBe('SC-PL25-000042');
+  });
+});
+
+describe('audit 2026-11-30 — outlet name, staff phones, idempotency, caps', () => {
+  it('outlet name: letters, digits, spaces, . , & \' - / only; ≤ 60 chars; trimmed + spaces collapsed', () => {
+    expect(checkOutletName('  Sharma   General Stores ')).toEqual({ name: 'Sharma General Stores' });
+    expect(checkOutletName("A & B Traders, Shop No. 4/2 - O'Neil")).toEqual({ name: "A & B Traders, Shop No. 4/2 - O'Neil" });
+    expect(checkOutletName('शर्मा किराना')).toEqual({ name: 'शर्मा किराना' }); // Indian scripts are letters
+    expect(checkOutletName('x'.repeat(60))).toEqual({ name: 'x'.repeat(60) });
+    expect(checkOutletName('x'.repeat(61))).toEqual({ error: expect.stringMatching(/60 characters/) });
+    for (const bad of ['Win cash <b>now</b>', 'Shop: call me', 'Pay @ 9876', 'Shop #1', 'Get ₹500!', 'Stores (Main)']) {
+      expect(checkOutletName(bad)).toEqual({ error: expect.stringMatching(/only letters, numbers/) });
+    }
+  });
+
+  it('outlet name: no links / web addresses', () => {
+    for (const bad of ['Visit www.example.com', 'http//evil', 'Claim at bit.ly/x', 'shop.in offers', 'Go to paytm.me/abc', 'win-prize.online']) {
+      expect(checkOutletName(bad)).toEqual({ error: expect.stringMatching(/web address/) });
+    }
+    expect(checkOutletName('Sri Sai Stores. Main Road')).toEqual({ name: 'Sri Sai Stores. Main Road' }); // a full stop is fine
+  });
+
+  it('outlet name: no runs of 6+ digits (phone / account numbers), even with spaces, dots, dashes or slashes between', () => {
+    expect(checkOutletName('Shop 12345')).toEqual({ name: 'Shop 12345' });
+    for (const bad of ['Call 9876543210', 'Shop 123456', 'Ph 98765 43210', 'A/c 12-34-56', '1.2.3.4.5.6 Stores']) {
+      expect(checkOutletName(bad)).toEqual({ error: expect.stringMatching(/6 or more digits/) });
+    }
+  });
+
+  it('outlet name: empty after trimming ⇒ no name', () => {
+    expect(checkOutletName('   ')).toEqual({ name: null });
+    expect(checkOutletName(undefined)).toEqual({ name: null });
+  });
+
+  it('staff phone variants cover the stored formats of a 10-digit number', () => {
+    expect(staffPhoneVariants('9876543210').sort()).toEqual(['+91 9876543210', '+919876543210', '09876543210', '919876543210', '9876543210'].sort());
+  });
+
+  it('phoneKeyOf: last 10 digits of an Indian mobile in any common format, else null', () => {
+    expect(phoneKeyOf('+91 98765-43210')).toBe('9876543210');
+    expect(phoneKeyOf('919876543210')).toBe('9876543210');
+    expect(phoneKeyOf('09876543210')).toBe('9876543210');
+    expect(phoneKeyOf('9876543210')).toBe('9876543210');
+    expect(phoneKeyOf('12345')).toBeNull();
+    expect(phoneKeyOf(null)).toBeNull();
+  });
+
+  it('idempotency: a replay must carry the same outlet, mobile, cases and OTP', () => {
+    const prior = { outletCodeKey: '123456', outletMobile: '9876543210', casesAfterCents: 1450, otpCodeId: 'otp1' };
+    expect(idempotencyMismatch(prior, { outletCodeKey: '123456', mobile: '9876543210', casesCents: 1450, otpRef: 'otp1' })).toBeNull();
+    expect(idempotencyMismatch(prior, { outletCodeKey: '999999', mobile: '9876543210', casesCents: 1450, otpRef: 'otp1' })).toEqual(['outlet']);
+    expect(idempotencyMismatch(prior, { outletCodeKey: '123456', mobile: '9000000000', casesCents: 2000, otpRef: 'otp2' })).toEqual([
+      'mobile',
+      'cases',
+      'OTP',
+    ]);
+  });
+
+  it('caps: 5 link resends per redemption and 60 outlet OTPs per rep, per IST day', () => {
+    expect(SCRATCH_MAX_LINK_RESENDS_PER_DAY).toBe(5);
+    expect(SCRATCH_MAX_OTPS_PER_REP_PER_DAY).toBe(60);
   });
 });

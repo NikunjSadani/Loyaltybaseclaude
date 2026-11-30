@@ -171,3 +171,82 @@ export function redeemLockKeys(campaignId: string, outletCodeKey: string, mobile
 }
 
 export const redemptionRef = (campaignCode: string, seq: number): string => `SC-${campaignCode}-${String(seq).padStart(6, '0')}`;
+
+// ── Audit 2026-11-30 (plan §2 "Audit decisions (owner)") ──────────────────────────────────────────────────────────
+
+/** Staff "Resend" of a new link: at most this many per redemption per IST day (Gifsy's hand-issued link is exempt). */
+export const SCRATCH_MAX_LINK_RESENDS_PER_DAY = 5;
+/** Outlet OTP sends per rep per IST day (DB-counted, on top of the per-phone cap + cooldown). */
+export const SCRATCH_MAX_OTPS_PER_REP_PER_DAY = 60;
+
+export const OUTLET_NAME_MAX_CHARS = 60;
+/** Letters (any script, incl. combining marks), digits, spaces and . , & ' - / — nothing else. */
+const OUTLET_NAME_CHARS = /^[\p{L}\p{M}\p{N} .,&'\-/]+$/u;
+/** Web-address shapes: http(s) / www, or a word followed by a common top-level domain. */
+const OUTLET_NAME_URL = /\b(?:https?|www)\b|[\p{L}\p{N}-]+\.(?:com|in|net|org|io|co|me|ly|xyz|link|app|info|site|online|top|biz|club|shop|store|live|tk|gl|to|ai)\b/iu;
+/** 6+ digits in a row, also when split by spaces, dots, dashes or slashes (a phone / account number). */
+const OUTLET_NAME_DIGIT_RUN = /\d(?:[ .\-/]?\d){5,}/;
+
+/**
+ * A rep-typed outlet name (security audit: the name is shown on the outlet's own page and in staff screens, so it must
+ * not carry a link or a phone / account number — a phishing vector). Trimmed, inner spaces collapsed; empty ⇒ no name.
+ */
+export function checkOutletName(raw: unknown): { name: string | null } | { error: string } {
+  const name = (typeof raw === 'string' ? raw : '').trim().replace(/\s+/g, ' ');
+  if (!name) return { name: null };
+  if (name.length > OUTLET_NAME_MAX_CHARS) return { error: `The outlet name is longer than ${OUTLET_NAME_MAX_CHARS} characters — shorten it.` };
+  if (!OUTLET_NAME_CHARS.test(name)) {
+    return { error: "The outlet name can use only letters, numbers, spaces and . , & ' - / — remove any other symbols." };
+  }
+  if (OUTLET_NAME_URL.test(name)) return { error: 'The outlet name cannot contain a link or web address — type only the shop’s name.' };
+  if (OUTLET_NAME_DIGIT_RUN.test(name)) {
+    return { error: 'The outlet name cannot contain 6 or more digits in a row (like a phone or account number) — type only the shop’s name.' };
+  }
+  return { name };
+}
+
+/** Last 10 digits of an Indian mobile written in any common way (+91 / 91 / 0 prefix, spaces, dashes), else null. */
+export function phoneKeyOf(raw: string | null | undefined): string | null {
+  let d = (raw ?? '').replace(/\D/g, '');
+  if (d.length === 12 && d.startsWith('91')) d = d.slice(2);
+  else if (d.length === 11 && d.startsWith('0')) d = d.slice(1);
+  return /^\d{10}$/.test(d) ? d : null;
+}
+
+/** Stored forms of a bare 10-digit mobile that a User.phone may hold — an indexed `phone IN (…)` lookup. */
+export const staffPhoneVariants = (m: string): string[] => [m, `+91${m}`, `91${m}`, `0${m}`, `+91 ${m}`];
+
+/**
+ * "Staff" for the self-dealing rules = every operator / sales login. NOT outlet-side logins (SSS, WHOLESALER,
+ * SUB_STOCKIST) or third-party VENDOR — an outlet owner who also has a loyalty login is not staff.
+ */
+export const SCRATCH_STAFF_ROLES = [
+  'GIFSY_ADMIN',
+  'GIFSY_STAFF',
+  'CLIENT_ADMIN',
+  'MIS_USER',
+  'SALES_HO',
+  'SALES_STATE_HEAD',
+  'SALES_ASM',
+  'SALES_SO',
+  'SALES_ISR',
+] as const;
+
+export const STAFF_MOBILE_MESSAGE =
+  'This mobile number belongs to a staff member of this brand, so cards cannot be redeemed to it. Use the outlet owner’s own mobile number.';
+
+/**
+ * A reused request key must describe the SAME redemption (two tabs / a retry) — otherwise it is a different request
+ * and is refused loudly (409), never silently answered with the earlier result. Returns the differing fields or null.
+ */
+export function idempotencyMismatch(
+  prior: { outletCodeKey: string; outletMobile: string; casesAfterCents: number; otpCodeId: string },
+  now: { outletCodeKey: string; mobile: string; casesCents: number; otpRef: string },
+): string[] | null {
+  const diff: string[] = [];
+  if (prior.outletCodeKey !== now.outletCodeKey) diff.push('outlet');
+  if (prior.outletMobile !== now.mobile) diff.push('mobile');
+  if (prior.casesAfterCents !== now.casesCents) diff.push('cases');
+  if (prior.otpCodeId !== now.otpRef) diff.push('OTP');
+  return diff.length ? diff : null;
+}

@@ -15,6 +15,7 @@ import {
 } from '@nestjs/common';
 import { ScratchPublicService, PUBLIC_UPI_ATTEMPT_LIMIT } from './scratch-public.service';
 import { hashLinkToken, mintLinkToken } from './link-token';
+import { SCRATCH_PUBLIC_LIMITS, ScratchPublicLimiter, trustedClientIp } from './scratch-public-limits';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -89,8 +90,11 @@ function makePrisma(opts: { red?: any; features?: unknown; clientStatus?: string
       count: jest.fn(async () => (red?.cards ?? []).filter((c: any) => !c.revealedAt).length),
     },
     scratchMessage: {
-      findFirst: jest.fn(async () => (opts.replaced ? { id: 'm1', clientId: HOST } : null)),
+      findFirst: jest.fn(async () => null),
       create: jest.fn(async ({ data }: any) => ({ id: 'm2', ...data })),
+    },
+    scratchLinkToken: {
+      findUnique: jest.fn(async () => (opts.replaced ? { clientId: HOST } : null)),
     },
     client: {
       findUnique: jest.fn(async () => ({
@@ -153,15 +157,14 @@ describe('ScratchPublicService — GET (read-only, M6)', () => {
     const p = makePrisma({ red: null, replaced: true });
     const v: any = await svc(p).view(TOKEN, HOST);
     expect(v.state).toBe('REPLACED');
-    expect(p.scratchMessage.findFirst.mock.calls[0][0].where.bodyVarsRef).toEqual({
-      path: ['linkTokenHash'],
-      equals: hashLinkToken(TOKEN),
-    });
+    // Audit 2026-11-30: an INDEXED unique lookup on the link-token history — never a JSON scan of the messages.
+    expect(p.scratchLinkToken.findUnique.mock.calls[0][0]).toEqual({ where: { hash: hashLinkToken(TOKEN) }, select: { clientId: true } });
+    expect(p.scratchMessage.findFirst).not.toHaveBeenCalled();
   });
 
   it('a rotated token of ANOTHER tenant on this host ⇒ INVALID (no cross-tenant hint)', async () => {
     const p = makePrisma({ red: null, replaced: true });
-    p.scratchMessage.findFirst.mockResolvedValue({ id: 'm1', clientId: 'bajaj' });
+    p.scratchLinkToken.findUnique.mockResolvedValue({ clientId: 'bajaj' });
     expect(await stateOf(svc(p).view(TOKEN, HOST))).toEqual({ status: 404, state: 'INVALID' });
   });
 
@@ -518,5 +521,80 @@ describe('ScratchPublicService — POST /reveal', () => {
   it('CLOSED is a ForbiddenException carrying the reason', async () => {
     const p = makePrisma({ features: {} });
     await expect(svc(p).reveal(TOKEN, HOST)).rejects.toBeInstanceOf(ForbiddenException);
+  });
+});
+
+describe('ScratchPublicService — scratch-scoped rate limits (audit 2026-11-30)', () => {
+  const IP = '203.0.113.9';
+
+  it('wrong-token lookups from one trusted IP are capped; the cap blocks BEFORE any DB lookup; other IPs unaffected', async () => {
+    const p = makePrisma({ red: null });
+    const s = svc(p);
+    const L = SCRATCH_PUBLIC_LIMITS.WRONG_TOKEN_PER_IP.limit;
+    for (let i = 0; i < L; i++) expect(await stateOf(s.view(TOKEN, HOST, IP))).toEqual({ status: 404, state: 'INVALID' });
+    const calls = p.scratchRedemption.findUnique.mock.calls.length;
+    expect(await stateOf(s.view(TOKEN, HOST, IP))).toEqual({ status: 429, state: 'RATE_LIMITED' });
+    expect(p.scratchRedemption.findUnique.mock.calls.length).toBe(calls);
+    expect(await stateOf(s.view(TOKEN, HOST, '198.51.100.1'))).toEqual({ status: 404, state: 'INVALID' });
+  });
+
+  it('malformed tokens count as wrong lookups too (no DB hit either way)', async () => {
+    const s = svc(makePrisma());
+    for (let i = 0; i < SCRATCH_PUBLIC_LIMITS.WRONG_TOKEN_PER_IP.limit; i++) await stateOf(s.view('junk', HOST, IP));
+    expect(await stateOf(s.view(TOKEN, HOST, IP))).toEqual({ status: 429, state: 'RATE_LIMITED' });
+  });
+
+  it('with NO trusted IP the per-IP limit is inactive (never one shared bucket for every outlet)', async () => {
+    const s = svc(makePrisma({ red: null }));
+    for (let i = 0; i < SCRATCH_PUBLIC_LIMITS.WRONG_TOKEN_PER_IP.limit + 5; i++) {
+      expect(await stateOf(s.view(TOKEN, HOST, null))).toEqual({ status: 404, state: 'INVALID' });
+    }
+  });
+
+  it('a REPLACED (old) link is not a wrong token — it never counts', async () => {
+    const s = svc(makePrisma({ red: null, replaced: true }));
+    for (let i = 0; i < SCRATCH_PUBLIC_LIMITS.WRONG_TOKEN_PER_IP.limit + 2; i++) expect(((await s.view(TOKEN, HOST, IP)) as any).state).toBe('REPLACED');
+  });
+
+  it('/reveal is capped per link even without an IP; the cap answers 429 before any card is claimed', async () => {
+    const p = makePrisma({ red: redemption({ cards: [{ slot: 1, revealedAt: new Date(), amountPaise: 5000n }] }) });
+    const s = svc(p);
+    for (let i = 0; i < SCRATCH_PUBLIC_LIMITS.REVEAL_PER_TOKEN.limit; i++) await s.reveal(TOKEN, HOST);
+    const q = p.$queryRaw.mock.calls.length;
+    expect(await stateOf(s.reveal(TOKEN, HOST))).toEqual({ status: 429, state: 'RATE_LIMITED' });
+    expect(p.$queryRaw.mock.calls.length).toBe(q);
+  });
+
+  it('/opened is capped per link', async () => {
+    const p = makePrisma();
+    const s = svc(p);
+    for (let i = 0; i < SCRATCH_PUBLIC_LIMITS.OPENED_PER_TOKEN.limit; i++) await s.opened(TOKEN, HOST);
+    const w = p.scratchRedemption.updateMany.mock.calls.length;
+    expect(await stateOf(s.opened(TOKEN, HOST))).toEqual({ status: 429, state: 'RATE_LIMITED' });
+    expect(p.scratchRedemption.updateMany.mock.calls.length).toBe(w);
+  });
+
+  it('total writes from one trusted IP are capped across links', async () => {
+    const s = svc(makePrisma());
+    (s as any).limiter = new ScratchPublicLimiter();
+    const L = SCRATCH_PUBLIC_LIMITS.WRITES_PER_IP.limit;
+    // Pre-load the IP window, then one more write is refused.
+    for (let i = 0; i < L; i++) (s as any).limiter.take(`w:${IP}`, SCRATCH_PUBLIC_LIMITS.WRITES_PER_IP);
+    expect(await stateOf(s.opened(TOKEN, HOST, IP))).toEqual({ status: 429, state: 'RATE_LIMITED' });
+  });
+});
+
+describe('trustedClientIp — only an edge-stamped IP is trusted', () => {
+  const env = { EDGE_SECRET: 's3cret' } as NodeJS.ProcessEnv;
+  it('matching x-edge-secret + well-formed x-edge-client-ip ⇒ the IP', () => {
+    expect(trustedClientIp({ 'x-edge-secret': 's3cret', 'x-edge-client-ip': '203.0.113.9' }, env)).toBe('203.0.113.9');
+    expect(trustedClientIp({ 'x-edge-secret': 's3cret', 'x-edge-client-ip': '2001:db8::1' }, env)).toBe('2001:db8::1');
+  });
+  it('no secret configured / wrong / missing secret / junk IP ⇒ null (client headers never trusted)', () => {
+    expect(trustedClientIp({ 'x-edge-secret': 's3cret', 'x-edge-client-ip': '203.0.113.9' }, {} as NodeJS.ProcessEnv)).toBeNull();
+    expect(trustedClientIp({ 'x-edge-secret': 'nope!!', 'x-edge-client-ip': '203.0.113.9' }, env)).toBeNull();
+    expect(trustedClientIp({ 'x-edge-client-ip': '203.0.113.9' }, env)).toBeNull();
+    expect(trustedClientIp({ 'x-edge-secret': 's3cret', 'x-edge-client-ip': '<script>' }, env)).toBeNull();
+    expect(trustedClientIp({ 'x-edge-secret': 's3cret', 'x-forwarded-for': '203.0.113.9' }, env)).toBeNull();
   });
 });

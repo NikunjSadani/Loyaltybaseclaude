@@ -12,9 +12,11 @@
  * D1′ scope: SALES (every rung) never receive an unrevealed amount — `maskCards` is the only path a card amount
  * takes to the output, and the redemption total is never selected (it is recomputed from the masked cards).
  * Scope: SALES = themselves + everyone below them INCLUDING removed reps (owner, plan §2); HO / Gifsy / MIS = brand.
+ * Self-dealing FLAGS (audit 2026-11-30, risk-flags.ts): HO / Gifsy / MIS only — per row (`flags`), `flagged=true`
+ * filter on the list + export, and the dashboard "Needs attention" counts. SALES never receive them (`flags: null`).
  */
 import { ForbiddenException, Injectable, NotFoundException, BadRequestException, UnprocessableEntityException } from '@nestjs/common';
-import { Prisma, ScratchOutletProgress } from '@prisma/client';
+import { Prisma, ScratchOutletProgress, UserRole } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import type { JwtPayload } from '../../common/decorators/current-user.decorator';
 import { istDayRangeFilter } from '../../common/ist-date';
@@ -22,7 +24,8 @@ import { loadSalesHierarchy, SalesHierarchyNode } from '../../sales/sales-hierar
 import { descendantSalesUserIds } from '../../sales/sales-hierarchy-access.helper';
 import { CAMPAIGN_LIVE_MESSAGES, campaignLiveState, CampaignLiveState } from '../campaign-live';
 import { normaliseZone, UNZONED } from '../draw/pick-denominations';
-import { centsToCases, SCRATCH_NEVER_SENT_AFTER_MS, toCents } from '../redeem/redeem.rules';
+import { centsToCases, SCRATCH_NEVER_SENT_AFTER_MS, SCRATCH_STAFF_ROLES, toCents } from '../redeem/redeem.rules';
+import { computeRiskFlags, RiskFlag, RiskFlagCode, SELF_DEALING_RULES } from './risk-flags';
 import { ScratchAllocationService } from '../allocation/scratch-allocation.service';
 import {
   canExport,
@@ -219,8 +222,48 @@ export class ScratchReportsService {
     }
   }
 
+  /**
+   * Self-dealing flags (rules: risk-flags.ts). HO / Gifsy / MIS only. Rep clustering must see ALL of a rep's outlets
+   * in the campaign whatever the screen filters are, so the input is every redemption of the campaign — or, for a page
+   * of rows, every redemption of the reps on that page (identical flags for those rows, a fraction of the read).
+   */
+  private async riskMap(clientId: string, campaignId: string, onlyReps?: string[]): Promise<Map<string, RiskFlag[]>> {
+    if (onlyReps && onlyReps.length === 0) return new Map();
+    const [reds, staff] = await Promise.all([
+      this.prisma.scratchRedemption.findMany({
+        where: { clientId, campaignId, ...(onlyReps ? { redeemedBySalesUserId: { in: onlyReps } } : {}) },
+        select: {
+          id: true,
+          redeemedBySalesUserId: true,
+          outletId: true,
+          outletMobile: true,
+          upiIdSnapshot: true,
+          outlet: { select: { inList: true, upiId: true } },
+        },
+      }),
+      // ANY staff user of the client — active, inactive or removed (the refusal at redeem time covers ACTIVE only).
+      this.prisma.user.findMany({
+        where: { clientId, role: { in: SCRATCH_STAFF_ROLES as unknown as UserRole[] } },
+        select: { phone: true, name: true, status: true, deletedAt: true },
+      }),
+    ]);
+    return computeRiskFlags(
+      reds.map((r) => ({
+        id: r.id,
+        salesUserId: r.redeemedBySalesUserId,
+        outletId: r.outletId,
+        inList: r.outlet.inList,
+        outletMobile: r.outletMobile,
+        upi: r.upiIdSnapshot ?? r.outlet.upiId,
+      })),
+      staff.map((u) => ({ phone: u.phone, name: u.name, active: u.status === 'ACTIVE' && u.deletedAt == null })),
+    );
+  }
+
   private async where(v: ScratchViewer, campaignId: string, q: ScratchRedemptionFiltersDto) {
     const { scope, salesUserIds } = this.scope(v, q.scope);
+    // Loaded here only for the `flagged` filter; otherwise the list / export load it for their own rows (riskFor).
+    const risk = v.kind !== 'SALES' && q.flagged === 'true' ? await this.riskMap(v.clientId, campaignId) : null;
     const and: Prisma.ScratchRedemptionWhereInput[] = [{ clientId: v.clientId, campaignId }];
     if (salesUserIds) and.push({ redeemedBySalesUserId: { in: salesUserIds } });
     if (q.redeemedBy) {
@@ -250,7 +293,11 @@ export class ScratchReportsService {
     }
     if (q.inList) and.push({ outlet: { inList: q.inList === 'true' } });
     if (q.delivery === 'problem') and.push({ id: { in: await this.problemRedemptionIds(v.clientId, campaignId) } });
-    return { scope, salesUserIds, where: { AND: and } as Prisma.ScratchRedemptionWhereInput };
+    if (q.flagged === 'true') {
+      if (!risk) throw new ForbiddenException('Flagged redemptions are shown to head office, Gifsy and MIS only.');
+      and.push({ id: { in: [...risk.keys()] } });
+    }
+    return { scope, salesUserIds, risk, where: { AND: and } as Prisma.ScratchRedemptionWhereInput };
   }
 
   /** Redemptions whose CURRENT link failed or was never sent on a channel (latest LINK/LINK_RESEND per channel). */
@@ -268,7 +315,14 @@ export class ScratchReportsService {
     return [...new Set(rows.map((r) => r.id))];
   }
 
-  private toRow(r: RowIn, v: ScratchViewer, state: CampaignLiveState, now: number) {
+  /** Flags for these rows: null for SALES (never shown); reuse the campaign-wide map when the filter already loaded it. */
+  private async riskFor(v: ScratchViewer, campaignId: string, rows: RowIn[], loaded: Map<string, RiskFlag[]> | null) {
+    if (v.kind === 'SALES') return null;
+    if (loaded) return loaded;
+    return this.riskMap(v.clientId, campaignId, [...new Set(rows.map((r) => r.redeemedBySalesUser.id))]);
+  }
+
+  private toRow(r: RowIn, v: ScratchViewer, state: CampaignLiveState, now: number, risk: Map<string, RiskFlag[]> | null) {
     const masked = maskCards(r.cards, seesAmounts(v.kind));
     const delivery = deliveryOf(r.messages, now);
     let resendBlockedReason: string | null = null;
@@ -312,6 +366,8 @@ export class ScratchReportsService {
       canResend: resendBlockedReason === null,
       resendBlockedReason,
       canRotateLink: v.kind === 'GIFSY' && resendBlockedReason === null,
+      /** Self-dealing flags (risk-flags.ts) — null for SALES (never shown to them); [] = nothing flagged. */
+      flags: risk ? (risk.get(r.id) ?? []) : null,
     };
   }
 
@@ -321,7 +377,7 @@ export class ScratchReportsService {
     const v = await this.viewer(user);
     const c = await this.campaign(v.clientId, campaignId);
     const state = campaignLiveState(c, await this.features(v.clientId));
-    const { scope, where } = await this.where(v, campaignId, q);
+    const { scope, where, risk } = await this.where(v, campaignId, q);
     const limit = q.limit ?? 25;
     if (q.cursor) {
       const anchor = await this.prisma.scratchRedemption.findFirst({ where: { id: q.cursor, clientId: v.clientId, campaignId }, select: { id: true } });
@@ -339,13 +395,14 @@ export class ScratchReportsService {
     ]);
     const page = rows.slice(0, limit);
     const now = Date.now();
+    const flags = await this.riskFor(v, campaignId, page, risk);
     return {
       campaign: { id: c.id, name: c.name, code: c.code, ...ScratchReportsService.liveOf(state) },
       scope,
       seesAmounts: seesAmounts(v.kind),
       canExport: canExport(v.kind, v.sales?.levelCode),
       total,
-      items: page.map((r) => this.toRow(r, v, state, now)),
+      items: page.map((r) => this.toRow(r, v, state, now, flags)),
       nextCursor: rows.length > limit ? page[page.length - 1].id : null,
     };
   }
@@ -357,7 +414,7 @@ export class ScratchReportsService {
     if (!canExport(v.kind, v.sales?.levelCode)) throw new ForbiddenException(EXPORT_REFUSED_MESSAGE);
     const c = await this.campaign(v.clientId, campaignId);
     const state = campaignLiveState(c, await this.features(v.clientId));
-    const { scope, where } = await this.where(v, campaignId, q);
+    const { scope, where, risk } = await this.where(v, campaignId, q);
     const total = await this.prisma.scratchRedemption.count({ where });
     if (total > SCRATCH_EXPORT_MAX_REDEMPTIONS) {
       throw new UnprocessableEntityException(
@@ -377,13 +434,14 @@ export class ScratchReportsService {
       },
     });
     const now = Date.now();
+    const flags = await this.riskFor(v, campaignId, rows, risk);
     return {
       campaign: { id: c.id, name: c.name, code: c.code },
       scope,
       seesAmounts: seesAmounts(v.kind),
       generatedAt: new Date(now),
       total: rows.length,
-      items: rows.map((r) => this.toRow(r, v, state, now)),
+      items: rows.map((r) => this.toRow(r, v, state, now, flags)),
     };
   }
 
@@ -531,6 +589,15 @@ export class ScratchReportsService {
       zones = { unzonedRedemptions: un._count._all, unzonedCards: un._sum.cardCount ?? 0, forcedOffRatio: await this.forcedOffRatio(clientId, campaignId) };
     }
 
+    // "Needs attention" — self-dealing flags (HO / Gifsy / MIS only; rules in risk-flags.ts, returned as text too).
+    let selfDealing: null | { redemptions: number; byRule: Record<RiskFlagCode, number>; rules: readonly string[] } = null;
+    if (!v.sales) {
+      const risk = await this.riskMap(clientId, campaignId);
+      const byRule: Record<RiskFlagCode, number> = { STAFF_MOBILE: 0, STAFF_UPI: 0, REP_MANY_NEW_OUTLETS: 0, REP_SHARED_UPI_NAME: 0 };
+      for (const flags of risk.values()) for (const f of flags) byRule[f.code]++;
+      selfDealing = { redemptions: risk.size, byRule, rules: SELF_DEALING_RULES };
+    }
+
     // M3 tile — cards held by removed users, inside the caller's scope.
     const removed = await this.allocation.removedHolders(user, campaignId);
 
@@ -553,6 +620,7 @@ export class ScratchReportsService {
       notInList: { redemptions: notInListRedemptions, outlets: notInListOutlets },
       zones,
       removedHolders: removed,
+      needsAttention: { selfDealing },
     };
   }
 

@@ -5752,6 +5752,25 @@ model ScratchMessage {
   @@map("scratch_messages")
 }
 
+/// Every link token ever issued for a redemption — sha256 hex ONLY, never the token (security audit 2026-11-30).
+/// Written by the submit (REDEEM), staff resend (RESEND) and the Gifsy hand-issued link (ROTATE); BACKFILL rows come
+/// from migration 20261130100500. The public page resolves a non-current hash here (unique index) ⇒ "replaced".
+model ScratchLinkToken {
+  id           String   @id @default(cuid())
+  hash         String   @unique
+  clientId     String
+  campaignId   String
+  /// Plain id (no FK).
+  redemptionId String
+  /// REDEEM | RESEND | ROTATE | BACKFILL
+  source       String
+  createdById  String?
+  createdAt    DateTime @default(now())
+
+  @@index([redemptionId, createdAt])
+  @@map("scratch_link_tokens")
+}
+
 /// One payment file (1b, B2). Shown as PAY-<campaignCode>-<seq>.
 model ScratchPayoutExport {
   id          String                    @id @default(cuid())

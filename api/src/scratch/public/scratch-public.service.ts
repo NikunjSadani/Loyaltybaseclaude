@@ -21,7 +21,10 @@
  *                   redemption SCRATCHED with a conditional update and queues ONE amount-revealed outbox message.
  *
  * Rate limiting: behind the Next rewrite req.ip is one value for every outlet, so the controller uses @SkipThrottle
- * and abuse is capped per token in the DB (publicAttempts) — design §5.3.
+ * and abuse is capped per token in the DB (publicAttempts — a LIFETIME counter: staff resends do not reset it, only a
+ * Gifsy hand-issued link does) — design §5.3. Audit 2026-11-30 adds scratch-scoped limits (scratch-public-limits.ts):
+ * /reveal and /opened per link (always on) and, when the trusted edge stamps the client IP, wrong-token lookups and
+ * total writes per client IP. A REPLACED (old) link resolves by the indexed scratch_link_tokens.hash.
  */
 import {
   BadRequestException,
@@ -31,6 +34,7 @@ import {
   HttpException,
   HttpStatus,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -39,6 +43,12 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { CAMPAIGN_LIVE_MESSAGES, CampaignLiveState, campaignLiveState } from '../campaign-live';
 import type { ScratchCampaignSettings } from '../scratch.types';
 import { hashLinkToken, isLinkTokenShaped } from './link-token';
+import {
+  SCRATCH_PUBLIC_LIMIT_MESSAGES,
+  SCRATCH_PUBLIC_LIMITS,
+  ScratchPublicLimit,
+  ScratchPublicLimiter,
+} from './scratch-public-limits';
 import { isValidScratchUpi, maskUpi, upiKeyOf } from './scratch-upi';
 
 export const PUBLIC_UPI_ATTEMPT_LIMIT = 10;
@@ -176,6 +186,9 @@ function invalid(): NotFoundException {
 function replaced(): GoneException {
   return new GoneException({ message: PUBLIC_MESSAGES.REPLACED, details: { state: 'REPLACED' } });
 }
+function rateLimited(message: string): HttpException {
+  return new HttpException({ message, details: { state: 'RATE_LIMITED' } }, HttpStatus.TOO_MANY_REQUESTS);
+}
 function closed(reason: ClosedReason): ForbiddenException {
   return new ForbiddenException({ message: CAMPAIGN_LIVE_MESSAGES[reason], details: { state: 'CLOSED', reason } });
 }
@@ -191,12 +204,53 @@ class CountedRefusal extends Error {
 export class ScratchPublicService {
   /** Pause before the single reveal retry (§5.3). Tests set 0. */
   retryDelayMs = 150;
+  /** Scratch-scoped, per-instance limiter (scratch-public-limits.ts). */
+  limiter = new ScratchPublicLimiter();
+  private static warnedNoEdgeIp = false;
+  private readonly logger = new Logger(ScratchPublicService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService) {
+    if (!(process.env.EDGE_SECRET ?? '').trim() && !ScratchPublicService.warnedNoEdgeIp) {
+      ScratchPublicService.warnedNoEdgeIp = true;
+      this.logger.warn(
+        '[scratch-public] EDGE_SECRET is not set on the API — per-client-IP limits on the public outlet page (wrong links, ' +
+          'writes per network) are INACTIVE; per-link limits still apply.',
+      );
+    }
+  }
+
+  // ── limits ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  /** Refuse a lookup from an IP that already used up its wrong-token budget (before touching the DB). */
+  private assertNotBlocked(ip: string | null | undefined): void {
+    if (ip && this.limiter.exhausted(`wt:${ip}`, SCRATCH_PUBLIC_LIMITS.WRONG_TOKEN_PER_IP)) {
+      throw rateLimited(SCRATCH_PUBLIC_LIMIT_MESSAGES.WRONG_TOKEN);
+    }
+  }
+
+  private countWrong(ip: string | null | undefined): void {
+    if (ip) this.limiter.take(`wt:${ip}`, SCRATCH_PUBLIC_LIMITS.WRONG_TOKEN_PER_IP);
+  }
+
+  /** Per-IP write cap + optional per-link cap (per-link only for a shaped token — junk never reaches the DB). */
+  private takeWrite(token: string, perToken: ScratchPublicLimit | null, kind: string, ip: string | null | undefined): void {
+    this.assertNotBlocked(ip);
+    if (ip && !this.limiter.take(`w:${ip}`, SCRATCH_PUBLIC_LIMITS.WRITES_PER_IP)) throw rateLimited(SCRATCH_PUBLIC_LIMIT_MESSAGES.TOO_FAST);
+    if (perToken && isLinkTokenShaped(token) && !this.limiter.take(`${kind}:${hashLinkToken(token)}`, perToken)) {
+      throw rateLimited(SCRATCH_PUBLIC_LIMIT_MESSAGES.TOO_FAST);
+    }
+  }
 
   // ── resolution ──────────────────────────────────────────────────────────────────────────────────────────────────
 
-  private async resolve(token: string, host: string | undefined | null): Promise<Resolved> {
+  private async resolve(token: string, host: string | undefined | null, ip?: string | null): Promise<Resolved> {
+    this.assertNotBlocked(ip);
+    const r = await this.resolveRaw(token, host);
+    if (r.kind === 'INVALID') this.countWrong(ip);
+    return r;
+  }
+
+  private async resolveRaw(token: string, host: string | undefined | null): Promise<Resolved> {
     if (!isLinkTokenShaped(token)) return { kind: 'INVALID' };
     const slug = normHost(host);
     if (!slug) return { kind: 'INVALID' };
@@ -206,12 +260,9 @@ export class ScratchPublicService {
       select: REDEMPTION_SELECT,
     });
     if (!red) {
-      // OQ-7: only the CURRENT hash is on the redemption; the link messages record the hash each send carried, so a
-      // rotated link is recognised as REPLACED (and only on its own tenant's host).
-      const old = await this.prisma.scratchMessage.findFirst({
-        where: { kind: { in: ['LINK', 'LINK_RESEND'] }, bodyVarsRef: { path: ['linkTokenHash'], equals: hash } },
-        select: { id: true, clientId: true },
-      });
+      // OQ-7: only the CURRENT hash is on the redemption; every hash ever issued is in scratch_link_tokens (unique
+      // index — audit 2026-11-30), so a rotated link is recognised as REPLACED (and only on its own tenant's host).
+      const old = await this.prisma.scratchLinkToken.findUnique({ where: { hash }, select: { clientId: true } });
       return old && old.clientId === slug ? { kind: 'REPLACED' } : { kind: 'INVALID' };
     }
     if (red.clientId !== slug) return { kind: 'INVALID' };
@@ -224,8 +275,8 @@ export class ScratchPublicService {
   }
 
   /** Resolve for a WRITE: anything but a live campaign is refused with a typed, honest error. */
-  private async resolveLive(token: string, host: string | undefined | null): Promise<LoadedRedemption> {
-    const r = await this.resolve(token, host);
+  private async resolveLive(token: string, host: string | undefined | null, ip?: string | null): Promise<LoadedRedemption> {
+    const r = await this.resolve(token, host, ip);
     if (r.kind === 'INVALID') throw invalid();
     if (r.kind === 'REPLACED') throw replaced();
     if (r.live !== 'LIVE') throw closed(r.live);
@@ -234,8 +285,8 @@ export class ScratchPublicService {
 
   // ── GET ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-  async view(token: string, host: string | undefined | null): Promise<PublicView | PublicClosed | PublicReplaced> {
-    const r = await this.resolve(token, host);
+  async view(token: string, host: string | undefined | null, ip?: string | null): Promise<PublicView | PublicClosed | PublicReplaced> {
+    const r = await this.resolve(token, host, ip);
     if (r.kind === 'INVALID') throw invalid();
     if (r.kind === 'REPLACED') return { state: 'REPLACED', message: PUBLIC_MESSAGES.REPLACED };
     const { red } = r;
@@ -283,8 +334,9 @@ export class ScratchPublicService {
 
   // ── POST /opened ───────────────────────────────────────────────────────────────────────────────────────────────
 
-  async opened(token: string, host: string | undefined | null): Promise<{ progress: string }> {
-    const red = await this.resolveLive(token, host);
+  async opened(token: string, host: string | undefined | null, ip?: string | null): Promise<{ progress: string }> {
+    this.takeWrite(token, SCRATCH_PUBLIC_LIMITS.OPENED_PER_TOKEN, 'op', ip);
+    const red = await this.resolveLive(token, host, ip);
     const now = new Date();
     await this.prisma.scratchRedemption.updateMany({ where: { id: red.id, firstOpenedAt: null }, data: { firstOpenedAt: now } });
     const moved = await this.prisma.scratchRedemption.updateMany({
@@ -296,8 +348,14 @@ export class ScratchPublicService {
 
   // ── POST /upi ──────────────────────────────────────────────────────────────────────────────────────────────────
 
-  async captureUpi(token: string, host: string | undefined | null, input: UpiCaptureInput): Promise<{ upi: PublicUpi; progress: string }> {
-    const red = await this.resolveLive(token, host);
+  async captureUpi(
+    token: string,
+    host: string | undefined | null,
+    input: UpiCaptureInput,
+    ip?: string | null,
+  ): Promise<{ upi: PublicUpi; progress: string }> {
+    this.takeWrite(token, null, 'upi', ip); // per-link UPI failures are capped in the DB (publicAttempts)
+    const red = await this.resolveLive(token, host, ip);
     if (red.publicAttempts >= PUBLIC_UPI_ATTEMPT_LIMIT) {
       throw new HttpException({ message: PUBLIC_MESSAGES.LOCKED, details: { state: 'LOCKED' } }, HttpStatus.TOO_MANY_REQUESTS);
     }
@@ -394,8 +452,9 @@ export class ScratchPublicService {
 
   // ── POST /reveal ───────────────────────────────────────────────────────────────────────────────────────────────
 
-  async reveal(token: string, host: string | undefined | null): Promise<RevealResult> {
-    const red = await this.resolveLive(token, host);
+  async reveal(token: string, host: string | undefined | null, ip?: string | null): Promise<RevealResult> {
+    this.takeWrite(token, SCRATCH_PUBLIC_LIMITS.REVEAL_PER_TOKEN, 'rv', ip);
+    const red = await this.resolveLive(token, host, ip);
     if (red.upiIdSnapshot === null) {
       throw new ConflictException({ message: PUBLIC_MESSAGES.NO_UPI, details: { state: 'NO_UPI' } });
     }

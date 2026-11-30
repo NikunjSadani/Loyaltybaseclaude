@@ -1,10 +1,12 @@
 import { BadGatewayException, ConflictException, ForbiddenException, HttpException, UnprocessableEntityException } from '@nestjs/common';
 import { ScratchRedeemService } from './scratch-redeem.service';
+import { SCRATCH_MAX_OTPS_PER_REP_PER_DAY } from './redeem.rules';
+import { startOfIstDay } from '../../common/ist-date';
 
 const REP = { sub: 'u-rep', role: 'SALES_ISR', clientId: 'pladis', phone: '', name: 'Rep' };
 const now = Date.now();
 
-function setup(over: { outlet?: Record<string, unknown> | null; other?: Record<string, unknown> | null; held?: number; settings?: unknown; recent?: Date[]; configured?: boolean; features?: unknown; campaign?: Record<string, unknown> } = {}) {
+function setup(over: { outlet?: Record<string, unknown> | null; other?: Record<string, unknown> | null; held?: number; settings?: unknown; recent?: Date[]; configured?: boolean; features?: unknown; campaign?: Record<string, unknown>; staff?: boolean; repToday?: number } = {}) {
   const campaign = {
     id: 'c1',
     clientId: 'pladis',
@@ -30,7 +32,9 @@ function setup(over: { outlet?: Record<string, unknown> | null; other?: Record<s
         .mockImplementationOnce(async () => (over.outlet === undefined ? null : over.outlet))
         .mockImplementation(async () => over.other ?? null),
     },
+    user: { findFirst: jest.fn().mockResolvedValue(over.staff ? { id: 'u-staff' } : null) },
     otpCode: {
+      count: jest.fn().mockResolvedValue(over.repToday ?? 0),
       findMany: jest.fn().mockResolvedValue((over.recent ?? []).map((createdAt) => ({ createdAt }))),
       updateMany: jest.fn().mockResolvedValue({ count: 0 }),
       create: jest.fn().mockResolvedValue({ id: 'otp1' }),
@@ -38,13 +42,16 @@ function setup(over: { outlet?: Record<string, unknown> | null; other?: Record<s
     },
     scratchMessage: { create: jest.fn().mockResolvedValue({ id: 'msg' }) },
     scratchRedemption: { findFirst: jest.fn() },
-  };
+    scratchLinkToken: { count: jest.fn().mockResolvedValue(0), create: jest.fn().mockResolvedValue({}) },
+    $executeRaw: jest.fn().mockResolvedValue(1),
+  } as Record<string, any>;
+  prisma.$transaction = jest.fn(async (fn: (tx: unknown) => unknown) => fn(prisma));
   const msg91 = {
     isWhatsappConfigured: jest.fn().mockReturnValue(over.configured ?? true),
     sendOtp: jest.fn().mockResolvedValue({ requestId: 'r1' }),
   };
   const svc = new ScratchRedeemService(prisma as never, msg91 as never, {} as never, {} as never);
-  return { svc, prisma, msg91 };
+  return { svc, prisma: prisma as any, msg91 };
 }
 
 const send = (t: ReturnType<typeof setup>, mobile = '9876543210', outletCode = '123456') =>
@@ -190,5 +197,132 @@ describe('ScratchRedeemService — campaigns picker: human outlet-ID hint (walkt
     const r = await t.svc.campaigns(REP as never);
     expect(r.campaigns.map((c) => c.outletIdHint)).toEqual(['5–10 digits', 'e.g. AB1234, CD9876']);
     expect(JSON.stringify(r)).not.toContain('matching');
+  });
+});
+
+describe('ScratchRedeemService — security audit 2026-11-30', () => {
+  const saved = process.env.FIXED_OTP;
+  afterEach(() => {
+    if (saved === undefined) delete process.env.FIXED_OTP;
+    else process.env.FIXED_OTP = saved;
+  });
+  beforeEach(() => delete process.env.FIXED_OTP);
+
+  it('self-dealing: an outlet mobile that is an ACTIVE staff phone is REFUSED at send-otp and quote — no number, no name', async () => {
+    const t = setup({ staff: true });
+    const e = await send(t).catch((x) => x);
+    expect(e).toBeInstanceOf(UnprocessableEntityException);
+    expect((e as Error).message).toMatch(/belongs to a staff member of this brand/);
+    expect((e as Error).message).not.toMatch(/9876543210|u-staff/);
+    expect(t.msg91.sendOtp).not.toHaveBeenCalled();
+    expect(t.prisma.otpCode.create).not.toHaveBeenCalled();
+    const where = t.prisma.user.findFirst.mock.calls[0][0].where;
+    expect(where).toMatchObject({ clientId: 'pladis', status: 'ACTIVE', deletedAt: null });
+    expect(where.phone.in).toEqual(expect.arrayContaining(['9876543210', '+919876543210']));
+    expect(where.role.in).toEqual(expect.arrayContaining(['SALES_ISR', 'CLIENT_ADMIN', 'MIS_USER']));
+    expect(where.role.in).not.toContain('WHOLESALER');
+
+    const q = setup({ staff: true });
+    await expect(q.svc.quote(REP as never, 'c1', { outletCode: '123456', mobile: '9876543210', cumulativeCases: '10' })).rejects.toThrow(/staff member/);
+  });
+
+  it(`rep cap: ${SCRATCH_MAX_OTPS_PER_REP_PER_DAY} outlet OTPs per IST day ⇒ 429 with a clear message, counted by rep since IST midnight`, async () => {
+    const t = setup({ repToday: SCRATCH_MAX_OTPS_PER_REP_PER_DAY });
+    const e = await send(t).catch((x) => x);
+    expect(e).toBeInstanceOf(HttpException);
+    expect((e as HttpException).getStatus()).toBe(429);
+    expect((e as Error).message).toMatch(/60 outlet OTPs today/);
+    expect(t.msg91.sendOtp).not.toHaveBeenCalled();
+    const where = t.prisma.otpCode.count.mock.calls[0][0].where;
+    expect(where).toMatchObject({ userId: 'u-rep', purpose: 'SCRATCH_OUTLET' });
+    expect(where.createdAt.gte.getTime()).toBe(startOfIstDay(new Date()).getTime());
+    // one under the cap still sends
+    const ok = setup({ repToday: SCRATCH_MAX_OTPS_PER_REP_PER_DAY - 1 });
+    await expect(send(ok)).resolves.toMatchObject({ sent: true });
+  });
+
+  it('caps run under advisory locks on the rep and the phone (parallel taps cannot slip past)', async () => {
+    const t = setup();
+    await send(t);
+    expect(t.prisma.$transaction).toHaveBeenCalled();
+    const keys = t.prisma.$executeRaw.mock.calls.map((c: unknown[]) => c[1]);
+    expect(keys).toEqual(['scratch:otp-phone:9876543210', 'scratch:otp-rep:u-rep']);
+  });
+
+  it('FIXED_OTP active: MSG91 is NOT called, the answer says so loudly, and the caps STILL apply', async () => {
+    process.env.FIXED_OTP = '123456';
+    const t = setup({ configured: false });
+    const r = await send(t);
+    expect(r).toMatchObject({ sent: false, testMode: true, message: expect.stringMatching(/no SMS was sent/) });
+    expect(t.msg91.sendOtp).not.toHaveBeenCalled();
+    expect(t.prisma.scratchMessage.create.mock.calls[0][0].data).toMatchObject({ kind: 'OTP', status: 'NOT_CONFIGURED', error: expect.stringMatching(/fixed test OTP/) });
+    const five = Array.from({ length: 5 }, (_, i) => new Date(now - (i + 1) * 60_000));
+    await expect(send(setup({ recent: five }))).rejects.toThrow(/Too many OTPs/);
+    await expect(send(setup({ repToday: 60 }))).rejects.toThrow(/60 outlet OTPs today/);
+  });
+
+  const redeemDto = (over: Record<string, unknown> = {}) => ({
+    idempotencyKey: 'key-12345678',
+    outletCode: '123456',
+    mobile: '9876543210',
+    otpRef: 'otp1',
+    cumulativeCases: '14.5',
+    ...over,
+  });
+
+  it('outlet name: a link / long digit run / odd symbol is refused with a clear 422 before anything is read', async () => {
+    for (const [name, msg] of [
+      ['Visit www.win.com', /web address/],
+      ['Call 9876543210', /6 or more digits/],
+      ['Shop <b>', /only letters, numbers/],
+      ['x'.repeat(61), /60 characters/],
+    ] as const) {
+      const t = setup();
+      const e = await t.svc.redeem(REP as never, 'c1', redeemDto({ outletName: name }) as never).catch((x) => x);
+      expect(e).toBeInstanceOf(UnprocessableEntityException);
+      expect((e as Error).message).toMatch(msg);
+      expect(t.prisma.scratchRedemption.findFirst).not.toHaveBeenCalled();
+    }
+  });
+
+  const prior = (over: Record<string, unknown> = {}) => ({
+    id: 'r1',
+    ref: 'SC-PL25-000007',
+    createdAt: new Date(),
+    cardCount: 2,
+    casesBefore: '0',
+    casesAfter: '14.5',
+    outletMobile: '9876543210',
+    outletProgress: 'LINK_SENT',
+    linkIssuedAt: new Date(),
+    linkSendCount: 1,
+    redeemedBySalesUserId: 'su-rep',
+    otpCodeId: 'otp1',
+    outlet: { outletCode: '123456', outletCodeKey: '123456', name: null, inList: false },
+    club: { id: 'k1', name: 'Silver' },
+    messages: [],
+    ...over,
+  });
+
+  it('idempotency: the SAME request replays the first result', async () => {
+    const t = setup();
+    t.prisma.scratchRedemption.findFirst.mockResolvedValueOnce(prior());
+    await expect(t.svc.redeem(REP as never, 'c1', redeemDto() as never)).resolves.toMatchObject({ replayed: true, redemption: { id: 'r1' } });
+  });
+
+  it('idempotency: a reused key for a DIFFERENT outlet / mobile / cases / OTP ⇒ loud 409, never a silent replay', async () => {
+    for (const [over, word] of [
+      [{ outletCode: '654321' }, /different outlet/],
+      [{ mobile: '9000000001' }, /different mobile/],
+      [{ cumulativeCases: '20' }, /different cases/],
+      [{ otpRef: 'otp2' }, /different OTP/],
+    ] as const) {
+      const t = setup();
+      t.prisma.scratchRedemption.findFirst.mockResolvedValueOnce(prior());
+      const e = await t.svc.redeem(REP as never, 'c1', redeemDto(over) as never).catch((x) => x);
+      expect(e).toBeInstanceOf(ConflictException);
+      expect((e as Error).message).toMatch(word);
+      expect((e as Error).message).toMatch(/SC-PL25-000007/);
+    }
   });
 });

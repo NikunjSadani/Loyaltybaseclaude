@@ -66,8 +66,9 @@ const redemptionRow = (over: Record<string, any> = {}) => ({
   ...over,
 });
 
-function makePrisma(opts: { count?: number; rows?: any[] } = {}) {
+function makePrisma(opts: { count?: number; rows?: any[]; staff?: any[] } = {}) {
   const p: any = {
+    user: { findMany: jest.fn(async () => opts.staff ?? []) },
     salesUser: {
       findFirst: jest.fn(async ({ where }: any) => {
         const id = ME[where.userId];
@@ -326,5 +327,58 @@ describe('controllers — role matrix + guards', () => {
     const mod = await Test.createTestingModule({ imports: [FakeGlobals, ScratchReportsModule] }).compile();
     expect(mod.get(ScratchReportsService)).toBeInstanceOf(ScratchReportsService);
     await mod.close();
+  });
+});
+
+describe('self-dealing flags (audit 2026-11-30) — HO / Gifsy / MIS only', () => {
+  const risky = () => [
+    redemptionRow({ id: 'r1', redeemedBySalesUserId: 'su-X', outletId: 'o1', outletMobile: '9000000002', upiIdSnapshot: null, outlet: { outletCode: '111111', name: 'A', inList: true, upiId: null } }),
+    redemptionRow({ id: 'r2', redeemedBySalesUserId: 'su-X', outletId: 'o2', outletMobile: '9111111112', upiIdSnapshot: 'ok@ybl', outlet: { outletCode: '222222', name: 'B', inList: true, upiId: 'ok@ybl' } }),
+  ];
+  const staff = [{ phone: '+919000000002', name: 'Old SO', status: 'INACTIVE', deletedAt: null }];
+
+  it('HO / MIS / Gifsy rows carry the flags (inactive staff phone ⇒ STAFF_MOBILE); clean rows carry []', async () => {
+    for (const [role, extra] of [['CLIENT_ADMIN', {}], ['MIS_USER', {}], ['GIFSY_ADMIN', { assumed: true }]] as const) {
+      const out = await svcOf(makePrisma({ rows: risky(), staff })).redemptions(u(role, extra), 'camp1', {});
+      const byId = Object.fromEntries(out.items.map((r: any) => [r.id, r.flags]));
+      expect(byId.r1).toEqual([{ code: 'STAFF_MOBILE', message: expect.stringMatching(/Old SO \(inactive/) }]);
+      expect(byId.r2).toEqual([]);
+    }
+  });
+
+  it('staff of EVERY status is loaded for flags, only staff roles', async () => {
+    const p = makePrisma({ rows: risky(), staff });
+    await svcOf(p).redemptions(u('CLIENT_ADMIN'), 'camp1', {});
+    const where = p.user.findMany.mock.calls[0][0].where;
+    expect(where).toEqual({ clientId: T, role: { in: expect.arrayContaining(['SALES_ISR', 'CLIENT_ADMIN']) } });
+  });
+
+  it('SALES never receive flags (null) and cannot filter by them', async () => {
+    const p = makePrisma({ rows: risky(), staff });
+    const out = await svcOf(p).redemptions(u('SALES_HO'), 'camp1', {});
+    expect(out.items.every((r: any) => r.flags === null)).toBe(true);
+    expect(p.user.findMany).not.toHaveBeenCalled();
+    await expect(svcOf(makePrisma()).redemptions(u('SALES_HO'), 'camp1', { flagged: 'true' })).rejects.toThrow(ForbiddenException);
+  });
+
+  it('flagged=true narrows the list + export to the flagged ids', async () => {
+    const p = makePrisma({ rows: risky(), staff });
+    await svcOf(p).redemptions(u('CLIENT_ADMIN'), 'camp1', { flagged: 'true' });
+    const listCall = p.scratchRedemption.findMany.mock.calls.find((c: any[]) => c[0].take !== undefined)[0];
+    expect(JSON.stringify(listCall.where)).toContain('"id":{"in":["r1"]}');
+    const e = makePrisma({ rows: risky(), staff });
+    const out = await svcOf(e).exportRedemptions(u('MIS_USER'), 'camp1', { flagged: 'true' });
+    expect((out.items as any[]).find((r) => r.id === 'r1').flags[0].code).toBe('STAFF_MOBILE');
+  });
+
+  it('dashboard "Needs attention": counts per rule + the rules as text for HO; null for SALES', async () => {
+    const d = await svcOf(makePrisma({ rows: risky(), staff })).dashboard(u('CLIENT_ADMIN'), 'camp1');
+    expect(d.needsAttention.selfDealing).toMatchObject({
+      redemptions: 1,
+      byRule: { STAFF_MOBILE: 1, STAFF_UPI: 0, REP_MANY_NEW_OUTLETS: 0, REP_SHARED_UPI_NAME: 0 },
+      rules: expect.arrayContaining([expect.stringMatching(/phone of a staff member/)]),
+    });
+    const s2 = await svcOf(makePrisma({ rows: risky(), staff })).dashboard(u('SALES_HO'), 'camp1');
+    expect(s2.needsAttention.selfDealing).toBeNull();
   });
 });

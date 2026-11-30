@@ -19,6 +19,8 @@ import { ScratchDrawService } from '../src/scratch/draw/draw.service';
 import { ScratchMessengerService } from '../src/scratch/redeem/scratch-messenger.service';
 import { ScratchRedeemService } from '../src/scratch/redeem/scratch-redeem.service';
 import { hashLinkToken } from '../src/scratch/public/link-token';
+import { ScratchPublicService } from '../src/scratch/public/scratch-public.service';
+import { SCRATCH_MAX_LINK_RESENDS_PER_DAY } from '../src/scratch/redeem/redeem.rules';
 import type { JwtPayload } from '../src/common/decorators/current-user.decorator';
 import { DisposableDb, disposableMode, startDisposableDb } from './support/disposable-postgres';
 
@@ -261,7 +263,7 @@ d(`Scratch redemption × real Postgres (W5) [${MODE ?? 'skipped'}]`, () => {
     await prisma.scratchOutlet.create({
       data: { clientId: T, campaignId, outletCode: '600006', outletCodeKey: '600006', inList: true, nameSource: 'NONE', uploadMobile: listed },
     });
-    await expect(submit(rep.r1, '600006', nextMobile(), '10')).rejects.toThrow(/registered mobile is ••••/);
+    await expect(submit(rep.r1, '600006', nextMobile(), '10')).rejects.toThrow(new RegExp(`registered mobile is ${listed}`)); // in FULL to staff (owner 2026-11-30, F-e)
     // That listed mobile can't be bound to a different outlet either.
     await expect(submit(rep.r1, '600007', listed, '10')).rejects.toThrow(/registered mobile of outlet 600006/);
     const m = nextMobile();
@@ -285,7 +287,7 @@ d(`Scratch redemption × real Postgres (W5) [${MODE ?? 'skipped'}]`, () => {
     expect(await prisma.scratchOutlet.count({ where: { campaignId, outletCodeKey: '800008' } })).toBe(0);
   });
 
-  it('resend: new link, old stops, publicAttempts reset, stale QUEUED closed; upline may resend; others may not', async () => {
+  it('resend: new link, old stops, publicAttempts KEPT (lifetime lock — audit 2026-11-30), stale QUEUED closed; upline may resend; others may not', async () => {
     const m = nextMobile();
     const r = await submit(rep.r1, '900009', m, '10');
     const before = await prisma.scratchRedemption.findFirstOrThrow({ where: { id: r.redemption.id } });
@@ -300,7 +302,7 @@ d(`Scratch redemption × real Postgres (W5) [${MODE ?? 'skipped'}]`, () => {
     expect(res.messages[0]).toMatchObject({ kind: 'LINK_RESEND', channel: 'WHATSAPP', status: 'SENT' });
     const after = await prisma.scratchRedemption.findFirstOrThrow({ where: { id: before.id } });
     expect(after.linkTokenHash).not.toBe(before.linkTokenHash);
-    expect(after.publicAttempts).toBe(0);
+    expect(after.publicAttempts).toBe(7); // owner: the UPI wrong-attempt lock is NOT reset by a resend
     expect(after.linkSendCount).toBe(2);
     expect(hashLinkToken(sentLinks[sentLinks.length - 1].split('/sc/')[1])).toBe(after.linkTokenHash);
     expect(await prisma.scratchMessage.findUniqueOrThrow({ where: { id: stale.id } })).toMatchObject({ status: 'FAILED', error: expect.stringMatching(/replaced/) });
@@ -316,6 +318,92 @@ d(`Scratch redemption × real Postgres (W5) [${MODE ?? 'skipped'}]`, () => {
     } finally {
       await prisma.scratchCampaign.update({ where: { id: campaignId }, data: { redemptionOn: true } });
     }
+  });
+
+  // ── security audit 2026-11-30 ──────────────────────────────────────────────────────────────────────────────────
+
+  const linkOf = (n = 1) => sentLinks[sentLinks.length - n].split('/sc/')[1];
+
+  it('link-token history: REDEEM + RESEND rows (hash only); the old link resolves REPLACED through the INDEXED table', async () => {
+    const r = await submit(rep.r1, '920001', nextMobile(), '10');
+    const firstToken = linkOf();
+    const red0 = await prisma.scratchRedemption.findFirstOrThrow({ where: { id: r.redemption.id } });
+    expect(hashLinkToken(firstToken)).toBe(red0.linkTokenHash);
+    expect(await prisma.scratchLinkToken.findMany({ where: { redemptionId: red0.id }, select: { hash: true, source: true, clientId: true } })).toEqual([
+      { hash: red0.linkTokenHash, source: 'REDEEM', clientId: T },
+    ]);
+    await svc.resend(rep.r1, red0.id, { channels: ['WHATSAPP'] }, 'http://localhost:3000');
+    const red1 = await prisma.scratchRedemption.findFirstOrThrow({ where: { id: red0.id } });
+    const rows = await prisma.scratchLinkToken.findMany({ where: { redemptionId: red0.id }, orderBy: { createdAt: 'asc' } });
+    expect(rows.map((x) => [x.hash, x.source])).toEqual([[red0.linkTokenHash, 'REDEEM'], [red1.linkTokenHash, 'RESEND']]);
+    // No token (only hashes) anywhere in the history table.
+    expect(JSON.stringify(rows)).not.toContain(firstToken);
+
+    const pub = new ScratchPublicService(prisma as unknown as PrismaService);
+    expect(await pub.view(firstToken, T)).toMatchObject({ state: 'REPLACED' });
+    expect(await pub.view(linkOf(), T)).toMatchObject({ state: 'OK' });
+    await expect(pub.view(firstToken, `${T}b`)).rejects.toThrow(NotFoundException); // never on another tenant's host
+  });
+
+  it(`resend cap: ${SCRATCH_MAX_LINK_RESENDS_PER_DAY} per redemption per IST day ⇒ loud 429; Gifsy's hand-issued link is exempt and resets the lock`, async () => {
+    const r = await submit(rep.r1, '920002', nextMobile(), '10');
+    for (let i = 0; i < SCRATCH_MAX_LINK_RESENDS_PER_DAY; i++) await svc.resend(rep.r1, r.redemption.id, { channels: ['WHATSAPP'] }, 'http://localhost:3000');
+    await prisma.scratchRedemption.update({ where: { id: r.redemption.id }, data: { publicAttempts: 9 } });
+    const e = await svc.resend(rep.mgr, r.redemption.id, {}, 'http://localhost:3000').catch((x) => x);
+    expect(e.getStatus?.()).toBe(429);
+    expect(String(e.message)).toMatch(/already sent 5 times today/);
+    const after = await prisma.scratchRedemption.findFirstOrThrow({ where: { id: r.redemption.id } });
+    expect(after.linkSendCount).toBe(1 + SCRATCH_MAX_LINK_RESENDS_PER_DAY); // the refused one changed nothing
+    expect(after.publicAttempts).toBe(9);
+
+    const gifsy = await prisma.user.create({ data: { clientId: T, phone: `5${rid()}`, name: 'Gifsy2', role: 'GIFSY_ADMIN', status: 'ACTIVE' } });
+    const out = await svc.rotateLink({ sub: gifsy.id, role: 'GIFSY_ADMIN', clientId: T, assumed: true, phone: '', name: 'g' } as never, campaignId, r.redemption.id, 'http://localhost:3000');
+    expect(out.link).toMatch(/\/sc\//);
+    const rotated = await prisma.scratchRedemption.findFirstOrThrow({ where: { id: r.redemption.id } });
+    expect(rotated.publicAttempts).toBe(0); // Gifsy = the human escape hatch for a locked link
+    expect(await prisma.scratchLinkToken.count({ where: { redemptionId: r.redemption.id, source: 'ROTATE' } })).toBe(1);
+  });
+
+  it('self-dealing: an ACTIVE staff phone as the outlet mobile is refused (no number / name in the message); an INACTIVE one is allowed (flagged in reports)', async () => {
+    const active = nextMobile();
+    const inactive = nextMobile();
+    await prisma.user.create({ data: { clientId: T, phone: `+91${active}`, name: 'Sneaky SO', role: 'SALES_SO', status: 'ACTIVE' } });
+    await prisma.user.create({ data: { clientId: T, phone: inactive, name: 'Old SO', role: 'SALES_SO', status: 'INACTIVE' } });
+    const before = await prisma.scratchRedemption.count({ where: { campaignId } });
+    const e = await submit(rep.r1, '920003', active, '10').catch((x) => x);
+    expect(e).toBeInstanceOf(UnprocessableEntityException);
+    expect(String(e.message)).toMatch(/belongs to a staff member/);
+    expect(String(e.message)).not.toMatch(new RegExp(`${active}|Sneaky`));
+    await expect(svc.quote(rep.r1, campaignId, { outletCode: '920003', mobile: active, cumulativeCases: '10' })).rejects.toThrow(/staff member/);
+    expect(await prisma.scratchRedemption.count({ where: { campaignId } })).toBe(before);
+    // The rep's OWN phone too.
+    const own = await prisma.user.findUniqueOrThrow({ where: { id: rep.r1.sub } });
+    await prisma.user.update({ where: { id: own.id }, data: { phone: nextMobile() } });
+    const ownPhone = (await prisma.user.findUniqueOrThrow({ where: { id: own.id } })).phone;
+    await expect(submit(rep.r1, '920004', ownPhone, '10')).rejects.toThrow(/staff member/);
+    // Inactive staff phone ⇒ allowed here.
+    await expect(submit(rep.r1, '920005', inactive, '10')).resolves.toMatchObject({ replayed: false });
+  });
+
+  it('idempotency: a reused key for different cases ⇒ 409 naming the earlier ref; the same request still replays', async () => {
+    const mobile = nextMobile();
+    const otp = await verifiedOtp(rep.r1, mobile, '920006');
+    const key = randomUUID();
+    const first = await submit(rep.r1, '920006', mobile, '10', key, otp);
+    const e = await submit(rep.r1, '920006', mobile, '20', key, otp).catch((x) => x);
+    expect(e).toBeInstanceOf(ConflictException);
+    expect(String(e.message)).toMatch(new RegExp(`${first.redemption.ref}.*different cases`));
+    await expect(submit(rep.r1, '920006', mobile, '10', key, otp)).resolves.toMatchObject({ replayed: true, redemption: { id: first.redemption.id } });
+    expect(await prisma.scratchRedemption.count({ where: { campaignId, outlet: { outletCodeKey: '920006' } } })).toBe(1);
+  });
+
+  it('outlet name with a link / phone number is refused before anything is written', async () => {
+    const before = await prisma.scratchOutlet.count({ where: { campaignId } });
+    const mobile = nextMobile();
+    await expect(
+      svc.redeem(rep.r1, campaignId, { idempotencyKey: randomUUID(), outletCode: '920007', outletName: 'Win at bit.ly/xyz', mobile, cumulativeCases: '10', otpRef: await verifiedOtp(rep.r1, mobile, '920007') }, 'http://localhost:3000'),
+    ).rejects.toThrow(UnprocessableEntityException);
+    expect(await prisma.scratchOutlet.count({ where: { campaignId } })).toBe(before);
   });
 
   it('the rep’s own list: own redemptions only, no amounts, delivery per channel', async () => {

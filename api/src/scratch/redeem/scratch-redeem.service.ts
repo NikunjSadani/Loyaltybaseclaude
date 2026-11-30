@@ -11,7 +11,7 @@ import {
   ServiceUnavailableException,
   UnprocessableEntityException,
 } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import type { JwtPayload } from '../../common/decorators/current-user.decorator';
 import { Msg91Service } from '../../notifications/msg91.service';
@@ -19,6 +19,7 @@ import { captureOtpDeliveryHandle } from '../../notifications/otp-delivery';
 import { generateNumericOtp } from '../../common/otp';
 import { claimOtpAttempt, markOtpUsed, whyOtpClaimRefused } from '../../common/otp-attempt';
 import { isFixedOtpAllowed } from '../../common/fixed-otp';
+import { startOfIstDay } from '../../common/ist-date';
 import { loadSalesHierarchy } from '../../sales/sales-hierarchy.loader';
 import { descendantSalesUserIds } from '../../sales/sales-hierarchy-access.helper';
 import { CAMPAIGN_LIVE_MESSAGES, campaignLiveState, CampaignLiveState } from '../campaign-live';
@@ -30,8 +31,15 @@ import { ScratchDrawService } from '../draw/draw.service';
 import { LINK_MESSAGE_KINDS, ScratchMessageOutcome, ScratchMessengerService } from './scratch-messenger.service';
 import {
   centsToCases,
+  checkOutletName,
   ClubRule,
   computeEntitlement,
+  idempotencyMismatch,
+  SCRATCH_MAX_LINK_RESENDS_PER_DAY,
+  SCRATCH_MAX_OTPS_PER_REP_PER_DAY,
+  SCRATCH_STAFF_ROLES,
+  STAFF_MOBILE_MESSAGE,
+  staffPhoneVariants,
   maskMobile,
   normaliseOutletMobile,
   otpReferenceOf,
@@ -106,7 +114,9 @@ const RESULT_SELECT = {
   linkIssuedAt: true,
   linkSendCount: true,
   redeemedBySalesUserId: true,
-  outlet: { select: { outletCode: true, name: true, inList: true } },
+  // For the idempotency same-request check only — never put in the view.
+  otpCodeId: true,
+  outlet: { select: { outletCode: true, outletCodeKey: true, name: true, inList: true } },
   club: { select: { id: true, name: true } },
   messages: {
     select: { id: true, kind: true, channel: true, status: true, error: true, createdAt: true, sentAt: true, attemptedAt: true },
@@ -241,6 +251,25 @@ export class ScratchRedeemService {
     }
   }
 
+  /**
+   * Self-dealing (owner decision, audit 2026-11-30): REFUSE when the outlet mobile is the phone of any ACTIVE staff user
+   * of this client — the redeeming rep included. Staff = SCRATCH_STAFF_ROLES (not outlet / stockist / vendor logins).
+   * The message never says whose number it is. Inactive / removed staff are FLAGGED in the reports instead.
+   */
+  private async assertNotStaffMobile(db: Db, clientId: string, mobile: string): Promise<void> {
+    const hit = await db.user.findFirst({
+      where: {
+        clientId,
+        status: 'ACTIVE',
+        deletedAt: null,
+        role: { in: SCRATCH_STAFF_ROLES as unknown as UserRole[] },
+        phone: { in: staffPhoneVariants(mobile) },
+      },
+      select: { id: true },
+    });
+    if (hit) throw new UnprocessableEntityException(STAFF_MOBILE_MESSAGE);
+  }
+
   private async findOutlet(db: Db, clientId: string, campaignId: string, key: string): Promise<OutletRow | null> {
     return db.scratchOutlet.findFirst({ where: { clientId, campaignId, outletCodeKey: key }, select: OUTLET_SELECT });
   }
@@ -337,6 +366,7 @@ export class ScratchRedeemService {
     const outlet = await this.findOutlet(this.prisma, clientId, campaignId, key);
     if (!outlet) this.assertFormat(c, code);
     await this.assertBinding(this.prisma, clientId, campaignId, key, outlet, mobile);
+    await this.assertNotStaffMobile(this.prisma, clientId, mobile);
 
     const templateId = settingsOf(c.settings).otp?.msg91TemplateId?.trim();
     if (!templateId) {
@@ -348,11 +378,28 @@ export class ScratchRedeemService {
       throw new ServiceUnavailableException('The OTP could not be sent: SMS is not configured on this server. Tell Gifsy.');
     }
 
-    // Per-phone DB cap + cooldown (AF-10 pattern) — holds across instances. Superseded codes are EXPIRED, not
-    // deleted, so they keep counting towards the cap.
+    // Caps (AF-10 pattern + audit 2026-11-30) — ALWAYS on, FIXED_OTP included, so a test server can't be used to spam:
+    //  - per rep: SCRATCH_MAX_OTPS_PER_REP_PER_DAY per IST day (counted on otp_codes by userId — indexed);
+    //  - per phone: SCRATCH_OTP_MAX_SENDS_PER_WINDOW per hour + SCRATCH_OTP_COOLDOWN_MS between sends.
+    // Count + create run under advisory locks on the rep and the phone so parallel taps can't slip past a cap.
+    // Superseded codes are EXPIRED, not deleted, so they keep counting.
     const now = Date.now();
-    if (!fixedOtpActive) {
-      const recent = await this.prisma.otpCode.findMany({
+    const referenceId = otpReferenceOf(campaignId, key);
+    const otp = generateNumericOtp();
+    const row = await this.prisma.$transaction(async (tx) => {
+      for (const k of [`scratch:otp-rep:${user.sub}`, `scratch:otp-phone:${mobile}`].sort()) {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${k}, 0))`;
+      }
+      const today = await tx.otpCode.count({
+        where: { userId: user.sub, purpose: OTP_PURPOSE, createdAt: { gte: startOfIstDay(new Date(now)) } },
+      });
+      if (today >= SCRATCH_MAX_OTPS_PER_REP_PER_DAY) {
+        throw new HttpException(
+          `You have sent ${SCRATCH_MAX_OTPS_PER_REP_PER_DAY} outlet OTPs today — the most allowed per day. Try again tomorrow; if you need more, tell your manager or Gifsy.`,
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      }
+      const recent = await tx.otpCode.findMany({
         where: { phone: mobile, purpose: OTP_PURPOSE, createdAt: { gte: new Date(now - SCRATCH_OTP_SEND_WINDOW_MS) } },
         select: { createdAt: true },
         orderBy: { createdAt: 'desc' },
@@ -368,26 +415,38 @@ export class ScratchRedeemService {
         const wait = Math.ceil((SCRATCH_OTP_COOLDOWN_MS - (now - last)) / 1000);
         throw new HttpException(`An OTP was just sent to ${mobile}. Wait ${wait} seconds before sending another.`, HttpStatus.TOO_MANY_REQUESTS);
       }
+      await tx.otpCode.updateMany({
+        where: { phone: mobile, purpose: OTP_PURPOSE, referenceId, verifiedAt: null, expiresAt: { gt: new Date(now) } },
+        data: { expiresAt: new Date(now) },
+      });
+      return tx.otpCode.create({
+        data: {
+          userId: user.sub,
+          phone: mobile,
+          code: otp,
+          purpose: OTP_PURPOSE,
+          referenceId,
+          expiresAt: new Date(now + SCRATCH_OTP_TTL_MS),
+          maxAttempts: SCRATCH_OTP_MAX_ATTEMPTS,
+        },
+        select: { id: true },
+      });
+    }, TX_OPTS);
+
+    if (fixedOtpActive) {
+      // Audit 2026-11-30: with the fixed test OTP on (local / staging only — never prod, see isFixedOtpAllowed) MSG91 is
+      // NOT called at all, so a test server can't send real SMS to arbitrary numbers. Said loudly in the answer + log.
+      await this.recordOtpMessage(clientId, campaignId, mobile, templateId, user.sub, 'NOT_CONFIGURED', 'Test server (fixed test OTP) — no SMS was sent.');
+      return {
+        sent: false,
+        testMode: true,
+        message: 'Test server: no SMS was sent. Enter the fixed test OTP.',
+        mobile,
+        expiresInSeconds: SCRATCH_OTP_TTL_MS / 1000,
+        resendAfterSeconds: SCRATCH_OTP_COOLDOWN_MS / 1000,
+      };
     }
 
-    const referenceId = otpReferenceOf(campaignId, key);
-    await this.prisma.otpCode.updateMany({
-      where: { phone: mobile, purpose: OTP_PURPOSE, referenceId, verifiedAt: null, expiresAt: { gt: new Date(now) } },
-      data: { expiresAt: new Date(now) },
-    });
-    const otp = generateNumericOtp();
-    const row = await this.prisma.otpCode.create({
-      data: {
-        userId: user.sub,
-        phone: mobile,
-        code: otp,
-        purpose: OTP_PURPOSE,
-        referenceId,
-        expiresAt: new Date(now + SCRATCH_OTP_TTL_MS),
-        maxAttempts: SCRATCH_OTP_MAX_ATTEMPTS,
-      },
-      select: { id: true },
-    });
     let sendRes: { requestId: string | null };
     try {
       sendRes = await this.msg91.sendOtp(mobile, otp, 'SMS', templateId);
@@ -492,6 +551,7 @@ export class ScratchRedeemService {
     const outlet = await this.findOutlet(this.prisma, clientId, campaignId, key);
     if (!outlet) this.assertFormat(c, code);
     await this.assertBinding(this.prisma, clientId, campaignId, key, outlet, mobile);
+    await this.assertNotStaffMobile(this.prisma, clientId, mobile);
     const e = computeEntitlement({
       clubs: await this.clubRules(this.prisma, clientId, campaignId),
       outlet: outlet ? { clubId: outlet.clubId, casesCents: toCents(outlet.cumulativeCases), cardsIssued: outlet.cardsIssued } : null,
@@ -526,11 +586,14 @@ export class ScratchRedeemService {
     const { code, key } = this.outletCodeOf(dto.outletCode);
     const cases = parseCases(dto.cumulativeCases);
     if ('error' in cases) throw new BadRequestException(cases.error);
-    const typedName = dto.outletName?.trim() || null;
+    const named = checkOutletName(dto.outletName);
+    if ('error' in named) throw new UnprocessableEntityException(named.error);
+    const typedName = named.name;
+    const same = { outletCodeKey: key, mobile, casesCents: cases.cents, otpRef: dto.otpRef };
 
-    // 1. Idempotency fast path.
+    // 1. Idempotency fast path — only for the SAME request (audit 2026-11-30: a reused key for different details ⇒ 409).
     const prior = await this.findByKey(clientId, campaignId, user.sub, dto.idempotencyKey);
-    if (prior) return this.replay(prior);
+    if (prior) return this.replayChecked(prior, same);
 
     const { token, hash } = mintLinkToken();
     const { prefix } = await loadScratchLinkPrefix(this.prisma, clientId, callerOrigin);
@@ -546,7 +609,7 @@ export class ScratchRedeemService {
         const target = JSON.stringify(e.meta?.target ?? '');
         if (target.includes('idempotencyKey')) {
           const again = await this.findByKey(clientId, campaignId, user.sub, dto.idempotencyKey);
-          if (again) return this.replay(again);
+          if (again) return this.replayChecked(again, same);
         }
         if (target.includes('otpCodeId')) throw new ConflictException('This OTP was already used for a redemption — verify the outlet mobile again.');
         if (target.includes('boundMobile')) throw new ConflictException('This mobile was just linked to another outlet for this campaign — one mobile per outlet.');
@@ -556,7 +619,7 @@ export class ScratchRedeemService {
     }
     if ('replayId' in created) {
       const r = await this.prisma.scratchRedemption.findFirst({ where: { id: created.replayId, clientId }, select: RESULT_SELECT });
-      return this.replay(r!);
+      return this.replayChecked(r!, same);
     }
 
     // 11. After commit: send the link messages (never rolls the redemption back).
@@ -625,6 +688,7 @@ export class ScratchRedeemService {
     let outlet = await this.findOutlet(tx, clientId, campaignId, key);
     if (!outlet) this.assertFormat(c, a.code);
     await this.assertBinding(tx, clientId, campaignId, key, outlet, mobile);
+    await this.assertNotStaffMobile(tx, clientId, mobile);
 
     // 7. Entitlement.
     const e = computeEntitlement({
@@ -704,6 +768,9 @@ export class ScratchRedeemService {
         outletProgress: 'LINK_SENT',
       },
       select: { id: true, ref: true },
+    });
+    await tx.scratchLinkToken.create({
+      data: { hash: a.hash, clientId, campaignId, redemptionId: redemption.id, source: 'REDEEM', createdById: user.sub },
     });
     for (let i = 0; i < cardIds.length; i++) {
       const n = await tx.scratchCard.updateMany({
@@ -839,6 +906,20 @@ export class ScratchRedeemService {
     });
   }
 
+  /** Replay only when the reused key describes the same redemption; otherwise a loud 409 (never a silent replay). */
+  private replayChecked(row: ResultRow, now: { outletCodeKey: string; mobile: string; casesCents: number; otpRef: string }) {
+    const diff = idempotencyMismatch(
+      { outletCodeKey: row.outlet.outletCodeKey, outletMobile: row.outletMobile, casesAfterCents: toCents(row.casesAfter), otpCodeId: row.otpCodeId },
+      now,
+    );
+    if (diff) {
+      throw new ConflictException(
+        `This form was already submitted for redemption ${row.ref} with a different ${diff.join(', ')}. Nothing new was saved — reload the page and start a new redemption.`,
+      );
+    }
+    return this.replay(row);
+  }
+
   private replay(row: ResultRow) {
     const v = this.view(row);
     return {
@@ -886,11 +967,17 @@ export class ScratchRedeemService {
 
   // ── Resend / rotate (OQ-7: new link, old link stops) ──────────────────────────────────────────────────────────────
 
-  /** Rotation in one transaction: lock, live check, permission, new hash, reset publicAttempts, close stale QUEUED. */
+  /**
+   * Rotation in one transaction: lock, live check, permission, daily cap, new hash (+ history row), close stale QUEUED.
+   * `RESEND` (staff Resend button): at most SCRATCH_MAX_LINK_RESENDS_PER_DAY per redemption per IST day and does NOT
+   * reset publicAttempts (owner: the UPI wrong-attempt lock is a lifetime counter). `ROTATE` (Gifsy hand-issued link):
+   * not capped and DOES reset publicAttempts — Gifsy is the human escape hatch for a locked link.
+   */
   private async rotate(
     user: JwtPayload,
     redemptionId: string,
     channels: Channel[],
+    mode: 'RESEND' | 'ROTATE',
   ): Promise<{ redemptionId: string; clientId: string; token: string; messageIds: string[] }> {
     const isSales = (SCRATCH_SALES_ROLES as readonly string[]).includes(user.role);
     const isHo = (SCRATCH_HO_ROLES as readonly string[]).includes(user.role);
@@ -922,9 +1009,29 @@ export class ScratchRedeemService {
       if (red.outletProgress === 'SCRATCHED') {
         throw new ConflictException('The outlet has already scratched every card — no new link is needed.');
       }
+      if (mode === 'RESEND') {
+        const today = await tx.scratchLinkToken.count({
+          where: { redemptionId: red.id, source: 'RESEND', createdAt: { gte: startOfIstDay(new Date()) } },
+        });
+        if (today >= SCRATCH_MAX_LINK_RESENDS_PER_DAY) {
+          throw new HttpException(
+            `A new link was already sent ${today} times today for ${red.ref} — the most allowed per day is ${SCRATCH_MAX_LINK_RESENDS_PER_DAY}. ` +
+              'Try again tomorrow, or ask Gifsy to issue a link by hand.',
+            HttpStatus.TOO_MANY_REQUESTS,
+          );
+        }
+      }
       await tx.scratchRedemption.update({
         where: { id: red.id },
-        data: { linkTokenHash: hash, linkIssuedAt: new Date(), linkSendCount: { increment: 1 }, publicAttempts: 0 },
+        data: {
+          linkTokenHash: hash,
+          linkIssuedAt: new Date(),
+          linkSendCount: { increment: 1 },
+          ...(mode === 'ROTATE' ? { publicAttempts: 0 } : {}),
+        },
+      });
+      await tx.scratchLinkToken.create({
+        data: { hash, clientId, campaignId: red.campaignId, redemptionId: red.id, source: mode, createdById: user.sub },
       });
       const closed = await tx.scratchMessage.updateMany({
         where: { redemptionId: red.id, kind: { in: LINK_MESSAGE_KINDS }, status: 'QUEUED' },
@@ -950,7 +1057,7 @@ export class ScratchRedeemService {
           entityType: 'ScratchRedemption',
           entityId: red.id,
           oldValues: { linkSendCount: red.linkSendCount },
-          newValues: { linkRotated: true, linkSendCount: red.linkSendCount + 1, channels, publicAttemptsReset: true },
+          newValues: { linkRotated: true, mode, linkSendCount: red.linkSendCount + 1, channels, publicAttemptsReset: mode === 'ROTATE' },
           metadata: { clientId, campaignId: red.campaignId, ref: red.ref, staleQueuedClosed: closed.count, linkTokenHash: hash },
         },
       });
@@ -961,7 +1068,7 @@ export class ScratchRedeemService {
   /** POST /scratch/redemptions/:id/resend — the redeemer, their upline, HO, Gifsy (design §5.2). */
   async resend(user: JwtPayload, redemptionId: string, dto: ScratchResendDto, callerOrigin = '') {
     const channels: Channel[] = dto.channels?.length ? [...new Set(dto.channels)] : ['WHATSAPP', 'SMS'];
-    const r = await this.rotate(user, redemptionId, channels);
+    const r = await this.rotate(user, redemptionId, channels, 'RESEND');
     const { prefix } = await loadScratchLinkPrefix(this.prisma, r.clientId, callerOrigin);
     const outcomes = await this.sendLinks(r.messageIds, `${prefix}${r.token}`);
     const row = await this.prisma.scratchRedemption.findFirst({ where: { id: r.redemptionId, clientId: r.clientId }, select: RESULT_SELECT });
@@ -975,7 +1082,7 @@ export class ScratchRedeemService {
     }
     const own = await this.prisma.scratchRedemption.findFirst({ where: { id: redemptionId, campaignId, clientId: user.clientId }, select: { id: true } });
     if (!own) throw new NotFoundException('Redemption not found');
-    const r = await this.rotate(user, redemptionId, []);
+    const r = await this.rotate(user, redemptionId, [], 'ROTATE');
     const { prefix } = await loadScratchLinkPrefix(this.prisma, r.clientId, callerOrigin);
     return {
       link: `${prefix}${r.token}`,
