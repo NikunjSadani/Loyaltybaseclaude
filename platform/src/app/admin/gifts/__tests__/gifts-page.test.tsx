@@ -715,6 +715,39 @@ describe('GIF — Admin Reward Catalogue + Fulfilment', () => {
     )).toBe(true);
   });
 
+  it('GIF4b: fulfilment upload shows the result NOTICES (e.g. a previous-FY delivery date) next to the row errors', async () => {
+    installFetch((url, init) => {
+      if (url.startsWith('/api/admin/rewards/fulfilment/upload') && init?.method === 'POST') {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({
+            success: true,
+            data: {
+              processed: 2, succeeded: 2, skipped: 0, failed: 0, errors: [], errorsTruncated: false,
+              notices: [{ row: 4, orderNumber: 'RDM-7', message: 'delivery date 28-03-2026 counts in FY 2025-26 for 194R TDS' }],
+              noticesTruncated: false, noticeCount: 1,
+            },
+          }),
+        });
+      }
+      return undefined;
+    });
+
+    render(<AdminGiftsPage />);
+    await userEvent.click(await screen.findByRole('button', { name: /fulfilment/i }));
+    // The help copy explains the drop-down, the jump and the date columns.
+    expect(screen.getByText(/pick a New Status from the drop-down/i)).toBeInTheDocument();
+    expect(screen.getByText(/Dispatch \/ Delivery date/i)).toBeInTheDocument();
+
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    await userEvent.upload(fileInput, new File(['x'], 'fulfilment.xlsx'));
+
+    const box = await screen.findByTestId('fulfilment-notices');
+    expect(box).toHaveTextContent('Row 4 — RDM-7:');
+    expect(box).toHaveTextContent('delivery date 28-03-2026 counts in FY 2025-26 for 194R TDS');
+    expect(screen.getByText(/All rows processed without errors/)).toBeInTheDocument();
+  });
+
   // ── Cash Payout simplification (UPI + BANK_TRANSFER → one "Cash Payout") ──────
 
   /** A legacy catalogue item whose stored mode is UPI (FIXED cash). */

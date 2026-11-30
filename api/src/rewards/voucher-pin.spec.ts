@@ -319,9 +319,9 @@ describe('recordVoucherIssuedAudit — PIN never logged', () => {
 });
 
 describe('bulk fulfilment sheet — optional Voucher PIN column', () => {
-  it('the template carries "Voucher PIN" right after "Voucher Code", text-formatted', () => {
+  it('the template carries "Voucher PIN" right after "Voucher Code", text-formatted', async () => {
     expect(FULFILMENT_COLS.indexOf('Voucher PIN')).toBe(FULFILMENT_COLS.indexOf('Voucher Code') + 1);
-    const buf = buildFulfilmentTemplateBuffer([{ orderNumber: 'RDM-1', reward: 'R', mode: 'GIFT_CARD', currentStatus: 'CONFIRMED' }]);
+    const buf = await buildFulfilmentTemplateBuffer([{ orderNumber: 'RDM-1', reward: 'R', mode: 'GIFT_CARD', currentStatus: 'CONFIRMED' }]);
     const ws = XLSX.read(buf, { type: 'buffer', cellNF: true }).Sheets.Fulfilment;
     const col = FULFILMENT_COLS.indexOf('Voucher PIN');
     expect(ws[XLSX.utils.encode_cell({ r: 0, c: col })].v).toBe('Voucher PIN');

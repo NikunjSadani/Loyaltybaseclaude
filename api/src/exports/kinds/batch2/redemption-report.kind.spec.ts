@@ -1,6 +1,6 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import type { JwtPayload } from '../../../common/decorators/current-user.decorator';
-import { istDateKey } from '../../../common/ist-date';
+import { istDateKey, istDateTimeCell } from '../../../common/ist-date';
 import type { XlsxCell, XlsxStreamWriter } from '../../../common/xlsx-stream';
 import {
   defaultRedemptionRange,
@@ -10,6 +10,7 @@ import {
 import {
   hierarchyCells,
   hierarchyHeaders,
+  historyRow,
   resolveStages,
   type HistoryRow,
   type LevelDef,
@@ -579,6 +580,19 @@ describe('redemption report — stage timestamps', () => {
     expect(s.closed).toMatchObject({ at: at(3), by: 'System' });
     expect(s.closedReason).toBe('Cancelled: OTP not completed — replaced by a newer order');
     expect(s.confirmed.when).toBe('—');
+  });
+
+  it('a back-dated (fulfilment sheet) step uses metadata.effectiveAt — matching deliveredAt — not the recording time', () => {
+    const backdated = { ...h('DELIVERED', 300, 'u-op', 'DISPATCHED'), metadata: { effectiveAt: at(40).toISOString(), effectiveAtSource: 'FULFILMENT_SHEET' } };
+    const s = resolveStages(base({ deliveredAt: at(40) }), [h('CONFIRMED', 2, 'u-member'), backdated], names);
+    expect(s.delivered).toMatchObject({ at: at(40), by: 'Operator Olga' });
+    expect(s.enteredCurrentAt).toEqual(at(40));
+    // The "Status history" sheet row: When = effective; Notes say it was back-dated and when it was recorded.
+    const row = historyRow(backdated, 'RDM-1', 'OUT-1', names);
+    expect(row[4]).toBe(istDateTimeCell(at(40)));
+    expect(row[6]).toBe(`Date from the fulfilment sheet — recorded ${istDateTimeCell(at(300))}`);
+    // A normal row is unchanged.
+    expect(historyRow(h('CONFIRMED', 2), 'RDM-1', 'OUT-1', names)[4]).toBe(istDateTimeCell(at(2)));
   });
 
   it('a rep-staged order is "Placed by" the rep', () => {

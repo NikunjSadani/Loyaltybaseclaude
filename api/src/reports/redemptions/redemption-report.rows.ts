@@ -18,6 +18,7 @@ import type { HyperlinkCell } from '../../common/xlsx';
 import type { XlsxCell } from '../../common/xlsx-stream';
 import type { RedemptionRewardType } from '../dto/redemption-report.dto';
 import { safeReasonText } from './redemption-report.redact';
+import { historyBackdatedAt, historyEffectiveAt } from '../../rewards/status-history-effective';
 
 export const NOT_RECORDED = 'Not recorded';
 export const NOT_SET = 'Not set';
@@ -125,7 +126,10 @@ export interface HistoryRow {
   toStatus: RedemptionStatus;
   changedById: string | null;
   notes: string | null;
+  /** When the row was RECORDED. The stage / "When" columns use historyEffectiveAt (back-dated sheet dates). */
   createdAt: Date;
+  /** Read only for `effectiveAt` (status-history-effective.ts) — never exported raw. */
+  metadata?: unknown;
 }
 
 export interface PayoutRow {
@@ -346,7 +350,7 @@ export function resolveStages(o: ReportOrder, history: HistoryRow[], nameOf: (id
 
   const stage = (s: RedemptionStatus): StageCell => {
     const h = first.get(s);
-    if (h) return { at: h.createdAt, when: '', by: actor(h) };
+    if (h) return { at: historyEffectiveAt(h), when: '', by: actor(h) };
     const fb = fallback[s];
     if (fb) return { at: fb, when: '', by: NOT_RECORDED };
     if (rank(s) < maxRank) return hasHistory ? { at: null, when: SKIPPED, by: NOT_APPLICABLE } : { at: null, when: NOT_RECORDED, by: NOT_RECORDED };
@@ -366,7 +370,7 @@ export function resolveStages(o: ReportOrder, history: HistoryRow[], nameOf: (id
   let closedReason = NOT_APPLICABLE;
   if (endStatus) {
     const h = first.get(endStatus);
-    const at = h?.createdAt ?? (o.status === endStatus ? o.cancelledAt : null);
+    const at = (h ? historyEffectiveAt(h) : null) ?? (o.status === endStatus ? o.cancelledAt : null);
     const label = STATUS_LABEL[endStatus];
     closed = at
       ? { at, when: '', by: h ? actor(h) : NOT_RECORDED }
@@ -383,7 +387,8 @@ export function resolveStages(o: ReportOrder, history: HistoryRow[], nameOf: (id
     delivered: stage('DELIVERED'),
   };
 
-  let enteredCurrentAt: Date | null = last.get(o.status)?.createdAt ?? null;
+  const lastCurrent = last.get(o.status);
+  let enteredCurrentAt: Date | null = lastCurrent ? historyEffectiveAt(lastCurrent) : null;
   if (!enteredCurrentAt) {
     if (o.status === 'PENDING') enteredCurrentAt = o.createdAt;
     else if (END_STAGES.includes(o.status)) enteredCurrentAt = closed.at;
@@ -633,14 +638,22 @@ export function redemptionRow(inp: RowInputs): { cells: XlsxCell[]; facts: RowFa
 export const HISTORY_HEADERS = ['Order no', 'Outlet code', 'From', 'To', 'When (IST)', 'By', 'Notes'] as const;
 
 export function historyRow(h: HistoryRow, orderNumber: string, outletCode: string, nameOf: (id: string | null) => string): XlsxCell[] {
+  // "When" = when the step HAPPENED (a back-dated fulfilment-sheet date when present, matching the stage
+  // columns and the order's dispatched / delivered stamps). A back-dated row says so in Notes, with the
+  // time it was actually recorded — platform text, so it bypasses the free-text redaction.
+  const backdated = historyBackdatedAt(h.metadata) !== null;
+  const note = safeReasonText(h.notes);
+  const notes = backdated
+    ? [`Date from the fulfilment sheet — recorded ${istDateTimeCell(h.createdAt)}`, note].filter(Boolean).join('; ')
+    : text(note, NOT_APPLICABLE);
   return [
     orderNumber,
     outletCode,
     h.fromStatus ? STATUS_LABEL[h.fromStatus] : NOT_RECORDED,
     STATUS_LABEL[h.toStatus] ?? h.toStatus,
-    istDateTimeCell(h.createdAt),
+    istDateTimeCell(historyEffectiveAt(h)),
     h.changedById ? nameOf(h.changedById) : SYSTEM,
-    text(safeReasonText(h.notes), NOT_APPLICABLE),
+    notes,
   ];
 }
 

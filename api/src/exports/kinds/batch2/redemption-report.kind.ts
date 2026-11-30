@@ -130,6 +130,8 @@ const HISTORY_SELECT = {
   changedById: true,
   notes: true,
   createdAt: true,
+  // Read only for the back-dated effective time (status-history-effective.ts) — never exported raw.
+  metadata: true,
 } satisfies Prisma.RedemptionStatusHistorySelect;
 
 type Db = Prisma.TransactionClient;

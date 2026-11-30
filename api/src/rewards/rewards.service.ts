@@ -92,8 +92,13 @@ import {
 } from './dto/rewards.dto';
 import {
   buildFulfilmentTemplateBuffer,
+  normaliseNewStatus,
   parseFulfilmentUploadBuffer,
+  planStatusSteps,
+  resolveStepDates,
 } from './rewards-fulfilment.helpers';
+import { allowedNextStatuses } from './order-status-edges';
+import { backdatedHistoryMetadata, historyBackdatedAt, historyEffectiveAt } from './status-history-effective';
 import {
   HubbleNotConfiguredError,
   HubbleOrderResult,
@@ -681,6 +686,34 @@ const REACHED_CONFIRMED_STATUSES: RedemptionStatus[] = [
 function cappedFulfilmentErrors<T>(errors: T[]): { errors: T[]; errorsTruncated: boolean } {
   const e = problemRowsEcho(errors, () => true);
   return { errors: e.problemRows, errorsTruncated: e.problemRowsTruncated };
+}
+
+/** Same 500-row cap for the upload's notices (`noticeCount` = the true total). */
+function cappedFulfilmentNotices<T>(notices: T[]): { notices: T[]; noticesTruncated: boolean; noticeCount: number } {
+  const e = problemRowsEcho(notices, () => true);
+  return { notices: e.problemRows, noticesTruncated: e.problemRowsTruncated, noticeCount: notices.length };
+}
+
+/**
+ * Server-internal options for `RewardsService.transitionOrder` — NEVER read from a request body (the
+ * controllers pass only the DTO). Used by the bulk fulfilment upload.
+ */
+export interface TransitionInternalOptions {
+  /**
+   * A back-dated step: stamp `dispatchedAt` / `deliveredAt` at this instant instead of now and record it
+   * in the history row's `metadata.effectiveAt` (its `createdAt` stays the recording time). Ignored unless
+   * it is in the past. The caller validates it (resolveStepDates).
+   */
+  effectiveAt?: Date;
+  /** Skip this step's milestone notification — the caller sends ONE for the final status of a jump. */
+  suppressMilestoneNotify?: boolean;
+}
+
+/** One row of the bulk fulfilment upload result (errors and notices share the shape). */
+export interface FulfilmentRowMessage {
+  row: number;
+  orderNumber: string;
+  message: string;
 }
 
 /**
@@ -1354,7 +1387,8 @@ export class RewardsService {
           orderBy: { createdAt: 'asc' },
           // Member-safe timeline: from/to status + timestamp only. Internal `notes`
           // are ops-only (can carry supplier/vendor context) and must NOT leak here.
-          select: { fromStatus: true, toStatus: true, createdAt: true },
+          // `metadata` is read ONLY for the effective (back-dated) time — never returned.
+          select: { fromStatus: true, toStatus: true, createdAt: true, metadata: true },
         },
       },
     });
@@ -1398,7 +1432,13 @@ export class RewardsService {
         deliveredAt: order.deliveredAt,
         cancelledAt: order.cancelledAt,
         refundedAt: refund?.createdAt ?? null,
-        timeline: order.statusHistory,
+        // `createdAt` here = WHEN the step happened: a back-dated fulfilment-sheet date
+        // (metadata.effectiveAt) when present, so the timeline agrees with dispatchedAt / deliveredAt.
+        timeline: order.statusHistory.map((h) => ({
+          fromStatus: h.fromStatus,
+          toStatus: h.toStatus,
+          createdAt: historyEffectiveAt(h),
+        })),
       },
     };
   }
@@ -3088,13 +3128,23 @@ export class RewardsService {
    *
    * Inline voucher/tracking entry rides on this call (per-order fulfilment).
    */
-  async transitionOrder(user: JwtPayload, id: string, dto: TransitionOrderDto) {
+  async transitionOrder(
+    user: JwtPayload,
+    id: string,
+    dto: TransitionOrderDto,
+    internal: TransitionInternalOptions = {},
+  ) {
     // A lost PIN-add race against an IDENTICAL PIN (double submit) is retried once: the PIN is then
     // an idempotent no-op, and the status move either already happened (→ the skipped path) or runs.
-    return withPinRaceRetry(() => this.transitionOrderOnce(user, id, dto));
+    return withPinRaceRetry(() => this.transitionOrderOnce(user, id, dto, internal));
   }
 
-  private async transitionOrderOnce(user: JwtPayload, id: string, dto: TransitionOrderDto) {
+  private async transitionOrderOnce(
+    user: JwtPayload,
+    id: string,
+    dto: TransitionOrderDto,
+    internal: TransitionInternalOptions,
+  ) {
     // Tenant scope by partner.clientId (§12 — partner.user.clientId misses login-less
     // sibling outlets). platformWide (un-assumed OWNER) → cross-tenant, which powers
     // the Gifsy fulfilment console; an assumed operator is pinned to that tenant.
@@ -3136,17 +3186,11 @@ export class RewardsService {
       return { order, skipped: true as const };
     }
 
-    const allowed: Record<string, RedemptionStatus[]> = {
-      PENDING: [RedemptionStatus.CANCELLED],
-      CONFIRMED: [RedemptionStatus.PROCESSING, RedemptionStatus.CANCELLED, RedemptionStatus.RETURNED],
-      PROCESSING: [RedemptionStatus.DISPATCHED, RedemptionStatus.FAILED, RedemptionStatus.CANCELLED],
-      DISPATCHED: [RedemptionStatus.DELIVERED, RedemptionStatus.RETURNED],
-      // DELIVERED→RETURNED (Gifsy-only) — the v1 value-reversal edge (§12). Gated to
-      // gifts by the cash-mode block below; refunds points + zeroes valuePaise.
-      DELIVERED: [RedemptionStatus.RETURNED],
-    };
+    // THE manual edge map (order-status-edges.ts — shared with the fulfilment sheet's Read me table and
+    // its one-upload jump). DELIVERED→RETURNED (Gifsy-only) is the v1 value-reversal edge (§12), gated to
+    // gifts by the cash-mode block below; refunds points + zeroes valuePaise.
     const fromStatus = order.status;
-    if (!(allowed[fromStatus] ?? []).includes(toStatus)) {
+    if (!allowedNextStatuses(fromStatus).includes(toStatus)) {
       throw new BadRequestException(`Illegal status transition: ${fromStatus} → ${toStatus}`);
     }
 
@@ -3264,6 +3308,12 @@ export class RewardsService {
     }
 
     const now = new Date();
+    // A BACK-DATED step (bulk fulfilment sheet "Dispatch date" / "Delivery date", validated by the caller):
+    // the order stamp gets the real-world instant and the history row records it in metadata.effectiveAt
+    // (its createdAt stays the recording time — status-history-effective.ts). Never in the future.
+    const effectiveAt =
+      internal.effectiveAt && internal.effectiveAt.getTime() < now.getTime() ? internal.effectiveAt : undefined;
+    const stampAt = effectiveAt ?? now;
     const data: Omit<Prisma.RedemptionOrderUpdateManyMutationInput, 'status'> = {
       ...voucherPlan.data, // only a validated NEW code/provider — never a clear or an overwrite
       trackingNumber: dto.trackingNumber,
@@ -3276,8 +3326,8 @@ export class RewardsService {
       supplierOrderRef: dto.supplierOrderRef,
       podUrl: dto.podUrl,
     };
-    if (toStatus === RedemptionStatus.DISPATCHED) data.dispatchedAt = now;
-    if (toStatus === RedemptionStatus.DELIVERED) data.deliveredAt = now;
+    if (toStatus === RedemptionStatus.DISPATCHED) data.dispatchedAt = stampAt;
+    if (toStatus === RedemptionStatus.DELIVERED) data.deliveredAt = stampAt;
     if (toStatus === RedemptionStatus.CANCELLED) data.cancelledAt = now;
     // RETURNED value-reversal (§12): zero valuePaise so 194R Source-2 (sums DELIVERED
     // valuePaise per PAN) and the Gift Disbursal report drop it — no permanent
@@ -3303,6 +3353,7 @@ export class RewardsService {
         data,
         changedById: user.sub,
         notes: dto.notes,
+        ...(effectiveAt ? { historyMetadata: backdatedHistoryMetadata(effectiveAt) } : {}),
       });
       if (voucherPlan.issuesNewCode && voucherPlan.data.voucherCode) {
         await recordVoucherIssuedAudit(tx, {
@@ -3365,38 +3416,9 @@ export class RewardsService {
 
     // Notify the partner on the customer-visible milestones — UNLESS this same transition just issued
     // the voucher code, in which case the VOUCHER_ISSUED message below supersedes the generic milestone.
-    if (
-      !voucherNewlyIssued &&
-      (toStatus === RedemptionStatus.DISPATCHED ||
-        toStatus === RedemptionStatus.DELIVERED ||
-        toStatus === RedemptionStatus.CANCELLED)
-    ) {
-      const partner = await this.prisma.channelPartner.findFirst({
-        where: { id: order.partnerId },
-        select: { userId: true, phone: true, ownerName: true },
-      });
-      if (partner?.userId) {
-        // Fan the customer-visible milestone out to the bell feed (IN_APP) + PUSH AND the
-        // config-driven SMS/WhatsApp to the OWNER — via the single canonical path. The dead
-        // direct SMS enqueue is removed; the ORDER_* paid channels default OFF until a tenant
-        // enables them. Best-effort: never throws into the transition path.
-        await this.notifications.notifyUserWithChannels({
-          clientId: orderClientId, // the ORDER's tenant (a platform-wide Gifsy caller is 'gifsy')
-          userId: partner.userId,
-          eventKey: `ORDER_${toStatus}` as EventKey,
-          recipientPhone: partner.phone ?? null,
-          vars: {
-            ownerName: partner.ownerName ?? 'Partner',
-            orderId: order.orderNumber,
-            trackingId: dto.trackingNumber ?? '',
-            reason: dto.notes ?? '',
-          },
-          subject: 'Redemption update',
-          body: `Your redemption ${order.orderNumber} is now ${toStatus}.`,
-          url: '/partner/rewards',
-          event: `REDEMPTION_${toStatus}`,
-        });
-      }
+    // (A bulk-sheet jump suppresses this per step and sends ONE milestone for the final status itself.)
+    if (!voucherNewlyIssued && !internal.suppressMilestoneNotify) {
+      await this.notifyOrderMilestone(order, orderClientId, toStatus, dto.trackingNumber, dto.notes);
     }
 
     // Manual voucher fulfilment: a code was JUST assigned (null → set) on this transition, at
@@ -3408,6 +3430,51 @@ export class RewardsService {
     }
 
     return { order: updated };
+  }
+
+  /**
+   * The member notification for a customer-visible order milestone (DISPATCHED / DELIVERED / CANCELLED;
+   * any other status is a no-op). Fans out to the bell feed (IN_APP) + PUSH AND the config-driven
+   * SMS/WhatsApp to the OWNER — via the single canonical path. The dead direct SMS enqueue is removed;
+   * the ORDER_* paid channels default OFF until a tenant enables them. Best-effort: never throws into
+   * the transition path. Used by transitionOrder (per transition) and by the bulk fulfilment upload
+   * (once, for the final status of a one-upload jump).
+   */
+  private async notifyOrderMilestone(
+    order: { partnerId: string; orderNumber: string },
+    orderClientId: string,
+    toStatus: RedemptionStatus,
+    trackingNumber?: string | null,
+    notes?: string | null,
+  ): Promise<void> {
+    if (
+      toStatus !== RedemptionStatus.DISPATCHED &&
+      toStatus !== RedemptionStatus.DELIVERED &&
+      toStatus !== RedemptionStatus.CANCELLED
+    ) {
+      return;
+    }
+    const partner = await this.prisma.channelPartner.findFirst({
+      where: { id: order.partnerId },
+      select: { userId: true, phone: true, ownerName: true },
+    });
+    if (!partner?.userId) return;
+    await this.notifications.notifyUserWithChannels({
+      clientId: orderClientId, // the ORDER's tenant (a platform-wide Gifsy caller is 'gifsy')
+      userId: partner.userId,
+      eventKey: `ORDER_${toStatus}` as EventKey,
+      recipientPhone: partner.phone ?? null,
+      vars: {
+        ownerName: partner.ownerName ?? 'Partner',
+        orderId: order.orderNumber,
+        trackingId: trackingNumber ?? '',
+        reason: notes ?? '',
+      },
+      subject: 'Redemption update',
+      body: `Your redemption ${order.orderNumber} is now ${toStatus}.`,
+      url: '/partner/rewards',
+      event: `REDEMPTION_${toStatus}`,
+    });
   }
 
   /**
@@ -3711,16 +3778,26 @@ export class RewardsService {
    * Per row:
    *   • Match `Order Number` → the tenant's RedemptionOrder (cross-tenant / unknown
    *     → collected as an error, batch continues).
-   *   • `New Status` PRESENT → apply via the guarded `transitionOrder` (carries the
-   *     voucher/tracking from the row). NEW-STATUS-BLANK DECISION: a blank New
-   *     Status means "no status change" → we route through the non-status
-   *     `updateOrder` path to set voucherCode/voucherProvider/tracking only (so an
-   *     ops user can stamp a voucher code without forcing a transition).
-   *   • An unknown / illegal New Status value, an illegal edge, or any per-row
-   *     throw is caught and collected; the batch is NOT aborted.
+   *   • `New Status` is read leniently (trimmed, any case, "In transit" = DISPATCHED); an unknown word
+   *     is a row error listing the valid words.
+   *   • `New Status` further along CONFIRMED → PROCESSING → DISPATCHED → DELIVERED than the order →
+   *     a ONE-UPLOAD JUMP: every intermediate step is applied in order through the SAME guarded
+   *     `transitionOrder` (all its invariants; one history row per step). The voucher / tracking fill
+   *     values ride on the FIRST step. The member gets ONE milestone notification, for the last status
+   *     reached (the per-step ones are suppressed) — none when the jump issued a voucher code (the
+   *     VOUCHER_ISSUED message supersedes it, exactly as for a single transition). A step refused
+   *     mid-way stops the row: it is reported with where it stopped and counted as failed.
+   *   • Any other allowed edge (CANCELLED / FAILED / RETURNED) is one step, as before; a backward /
+   *     unreachable target is a row error naming the current status and the allowed next steps.
+   *   • `Dispatch date` / `Delivery date` back-date their step (resolveStepDates: rules + row errors +
+   *     notices). A date for a step that does not happen in the row is a row error.
+   *   • NEW-STATUS-BLANK: no status change → the non-status `updateOrder` path sets
+   *     voucherCode/voucherProvider/tracking only.
+   *   • Every per-row problem is caught and collected; the batch is NOT aborted.
    *
-   * Returns { processed, succeeded, failed, errors:[{ row, orderNumber, message }] }
-   * (mirrors the P4 achievement-upload result shape).
+   * Returns { processed, succeeded, skipped, failed, errors:[{ row, orderNumber, message }],
+   * notices:[{ row, orderNumber, message }] } — notices are applied rows the owner must still see
+   * (a previous-FY delivery date, a dispatch stamped from the delivery date).
    */
   async uploadFulfilment(user: JwtPayload, file: Express.Multer.File) {
     if (!file) throw new BadRequestException('No file uploaded');
@@ -3735,83 +3812,154 @@ export class RewardsService {
       );
     }
 
-    const validStatuses = new Set<string>(Object.values(UpdatableOrderStatus));
-    const errors: { row: number; orderNumber: string; message: string }[] = [];
+    const errors: FulfilmentRowMessage[] = [];
+    const notices: FulfilmentRowMessage[] = [];
     let succeeded = 0;
     let skipped = 0;
     // Tenant scope by partner.clientId (§12); platformWide OWNER → cross-tenant.
     const scope = tenantScope(user);
 
     for (const r of parsed.rows) {
+      const fail = (message: string) => errors.push({ row: r.rowIndex, orderNumber: r.orderNumber, message });
       // A parse-level row error (e.g. a Voucher Code / PIN cell Excel stored as a NUMBER — its
-      // leading zeros / digits may already be lost) — collected, the row is NOT applied.
+      // leading zeros / digits may already be lost — or an unreadable date) — collected, NOT applied.
       if (r.error) {
-        errors.push({ row: r.rowIndex, orderNumber: r.orderNumber, message: r.error });
+        fail(r.error);
         continue;
       }
       try {
         // Resolve the order in-scope; collect (don't throw) on a miss/cross-tenant.
         const order = await this.prisma.redemptionOrder.findFirst({
           where: { orderNumber: r.orderNumber, ...(scope ? { partner: { clientId: scope } } : {}) },
-          select: { id: true },
+          select: {
+            id: true,
+            orderNumber: true,
+            partnerId: true,
+            status: true,
+            createdAt: true,
+            dispatchedAt: true,
+            voucherCode: true,
+            partner: { select: { clientId: true } },
+          },
         });
         if (!order) {
-          errors.push({
-            row: r.rowIndex,
-            orderNumber: r.orderNumber,
-            message: 'Order not found in this tenant',
-          });
+          fail('Order not found in this tenant');
           continue;
         }
 
+        // ── Plan: which steps, at which dates (all validation BEFORE anything is written) ──
+        let target: RedemptionStatus | null = null;
+        let steps: RedemptionStatus[] = [];
         if (r.newStatus) {
-          if (!validStatuses.has(r.newStatus)) {
-            errors.push({
-              row: r.rowIndex,
-              orderNumber: r.orderNumber,
-              message: `Unknown New Status "${r.newStatus}"`,
-            });
+          const norm = normaliseNewStatus(r.newStatus);
+          if ('error' in norm) {
+            fail(norm.error);
             continue;
           }
-          // Guarded transition — reuses the edge-map, history, timestamps,
-          // refund-on-cancel and partner notification.
-          await this.transitionOrder(user, order.id, {
-            toStatus: r.newStatus as UpdatableOrderStatus,
-            voucherCode: r.voucherCode,
-            voucherPin: r.voucherPin,
-            voucherProvider: r.voucherProvider,
-            trackingNumber: r.trackingNumber,
-            trackingUrl: r.trackingUrl,
-          });
-        } else {
+          const plan = planStatusSteps(order.status, norm.status);
+          if ('error' in plan) {
+            fail(plan.error);
+            continue;
+          }
+          target = norm.status as RedemptionStatus;
+          steps = plan.steps as RedemptionStatus[];
+        }
+        const dates = resolveStepDates({
+          steps,
+          currentStatus: order.status,
+          dispatchDate: r.dispatchDate,
+          deliveryDate: r.deliveryDate,
+          orderCreatedAt: order.createdAt,
+          existingDispatchedAt: order.dispatchedAt,
+          now: new Date(),
+        });
+        if ('error' in dates) {
+          fail(dates.error);
+          continue;
+        }
+        const fill = {
+          voucherCode: r.voucherCode,
+          voucherPin: r.voucherPin,
+          voucherProvider: r.voucherProvider,
+          trackingNumber: r.trackingNumber,
+          trackingUrl: r.trackingUrl,
+        };
+        const noticesFor = (step: string) => {
+          for (const m of dates.notices[step] ?? []) notices.push({ row: r.rowIndex, orderNumber: r.orderNumber, message: m });
+        };
+
+        if (!target) {
           // No status change → non-status write (voucher/tracking only). If every
           // fill column is blank too, the row changes nothing (e.g. an unmodified
           // template re-uploaded) — skip it so the success count isn't inflated.
-          if (
-            !r.voucherCode &&
-            !r.voucherPin &&
-            !r.voucherProvider &&
-            !r.trackingNumber &&
-            !r.trackingUrl
-          ) {
+          if (!fill.voucherCode && !fill.voucherPin && !fill.voucherProvider && !fill.trackingNumber && !fill.trackingUrl) {
             skipped++;
             continue;
           }
-          await this.updateOrder(user, order.id, {
-            voucherCode: r.voucherCode,
-            voucherPin: r.voucherPin,
-            voucherProvider: r.voucherProvider,
-            trackingNumber: r.trackingNumber,
-            trackingUrl: r.trackingUrl,
-          });
+          await this.updateOrder(user, order.id, fill);
+        } else if (steps.length <= 1) {
+          // Already in the target (idempotent no-op + fill values) or ONE guarded transition — exactly
+          // as before (its own milestone notification).
+          const step = steps[0];
+          const effectiveAt = step ? dates.effectiveAt[step] : undefined;
+          const dto: TransitionOrderDto = { toStatus: target as unknown as UpdatableOrderStatus, ...fill };
+          if (effectiveAt) await this.transitionOrder(user, order.id, dto, { effectiveAt });
+          else await this.transitionOrder(user, order.id, dto);
+          if (step) noticesFor(step);
+        } else {
+          // ONE-UPLOAD JUMP — each step through the SAME guarded transitionOrder, milestone notification
+          // suppressed per step; the fill values ride on the first step.
+          const applied: RedemptionStatus[] = [];
+          let voucherAfter = order.voucherCode;
+          let refused: { step: RedemptionStatus; message: string } | null = null;
+          for (const [i, step] of steps.entries()) {
+            try {
+              const res = await this.transitionOrder(
+                user,
+                order.id,
+                { toStatus: step as unknown as UpdatableOrderStatus, ...(i === 0 ? fill : {}) },
+                { effectiveAt: dates.effectiveAt[step], suppressMilestoneNotify: true },
+              );
+              applied.push(step);
+              voucherAfter = (res.order as { voucherCode?: string | null }).voucherCode ?? voucherAfter;
+              noticesFor(step);
+            } catch (e) {
+              refused = { step, message: e instanceof Error ? e.message : 'Unknown error' };
+              break;
+            }
+          }
+          const reached = applied[applied.length - 1];
+          // ONE member message for the jump: the milestone of the last status reached — unless this row
+          // issued the voucher code (transitionOrder already sent VOUCHER_ISSUED, which supersedes it).
+          if (reached && !(!hasIssuedVoucher(order.voucherCode) && hasIssuedVoucher(voucherAfter))) {
+            try {
+              await this.notifyOrderMilestone(
+                order,
+                order.partner?.clientId ?? user.clientId,
+                reached,
+                r.trackingNumber,
+              );
+            } catch (e) {
+              // The status moves are saved; a failed member message is shown, never just logged.
+              notices.push({
+                row: r.rowIndex,
+                orderNumber: r.orderNumber,
+                message: `status saved as ${reached}, but the member notification could not be sent (${e instanceof Error ? e.message : 'unknown error'})`,
+              });
+            }
+          }
+          if (refused) {
+            fail(
+              reached
+                ? `Moved ${[order.status, ...applied].join(' → ')}; ${refused.step} refused: ${refused.message}`
+                : `Not changed (still ${order.status}); ${refused.step} refused: ${refused.message}`,
+            );
+            continue;
+          }
         }
         succeeded++;
       } catch (e) {
-        errors.push({
-          row: r.rowIndex,
-          orderNumber: r.orderNumber,
-          message: e instanceof Error ? e.message : 'Unknown error',
-        });
+        fail(e instanceof Error ? e.message : 'Unknown error');
       }
     }
 
@@ -3822,6 +3970,7 @@ export class RewardsService {
       failed: errors.length,
       // Memory-safety (2026-11-13): the error list is capped at 500 (failed = true total).
       ...cappedFulfilmentErrors(errors),
+      ...cappedFulfilmentNotices(notices),
     };
   }
 
@@ -3946,7 +4095,7 @@ export class RewardsService {
         fulfilledByVendor: { select: { id: true, name: true, status: true } },
         statusHistory: {
           orderBy: { createdAt: 'asc' },
-          select: { fromStatus: true, toStatus: true, changedById: true, notes: true, createdAt: true },
+          select: { fromStatus: true, toStatus: true, changedById: true, notes: true, createdAt: true, metadata: true },
         },
       },
     });
@@ -3984,17 +4133,22 @@ export class RewardsService {
           }
         : null;
 
+    // `at` = when the step HAPPENED (a back-dated fulfilment-sheet date when present — it then agrees
+    // with dispatchedAt / deliveredAt); `recordedAt` = when it was entered, ONLY for a back-dated row.
     const statusHistory = order.statusHistory.map((h) => ({
       status: h.toStatus,
-      at: h.createdAt,
+      at: historyEffectiveAt(h),
+      recordedAt: historyBackdatedAt(h.metadata) ? h.createdAt : null,
       note: h.notes ?? null,
       byName: h.changedById ? actorName.get(h.changedById) ?? null : null,
     }));
 
     // Derive the milestone timestamps the FE reads (no dedicated columns for
     // confirmed/processed/returned — sourced from the authoritative status history).
-    const stampFor = (status: string) =>
-      order.statusHistory.find((h) => h.toStatus === status)?.createdAt ?? null;
+    const stampFor = (status: string) => {
+      const h = order.statusHistory.find((x) => x.toStatus === status);
+      return h ? historyEffectiveAt(h) : null;
+    };
     const canSeeCodes = await this.canSeeFullVoucherCode(user);
 
     return {

@@ -37,6 +37,11 @@ interface TransitionCommon {
   toStatus: RedemptionStatus;
   changedById?: string | null;
   notes?: string | null;
+  /**
+   * Optional history-row metadata — e.g. `{ effectiveAt }` for a step recorded later than it happened
+   * (status-history-effective.ts). The row's `createdAt` always stays the RECORDING time.
+   */
+  historyMetadata?: Prisma.InputJsonValue;
 }
 
 export interface UnguardedTransition extends TransitionCommon {
@@ -66,6 +71,7 @@ export async function transitionOrderStatus(
         toStatus,
         changedById: args.changedById ?? null,
         notes: args.notes ?? null,
+        ...(args.historyMetadata !== undefined ? { metadata: args.historyMetadata } : {}),
       },
     });
 
@@ -179,6 +185,8 @@ export interface CompareAndSetTransition {
   data?: Omit<Prisma.RedemptionOrderUpdateManyMutationInput, 'status'>;
   changedById?: string | null;
   notes?: string | null;
+  /** Passed through to the history row (see TransitionCommon.historyMetadata). */
+  historyMetadata?: Prisma.InputJsonValue;
 }
 
 /**
@@ -204,6 +212,7 @@ export async function transitionOrderStatusOrConflict(
     data: args.data,
     changedById: args.changedById,
     notes: args.notes,
+    historyMetadata: args.historyMetadata,
   });
   if (claim.count === 0) throw new ConflictException(ORDER_STATUS_CONFLICT_MESSAGE);
   return tx.redemptionOrder.findUniqueOrThrow({ where: { id: args.orderId } });

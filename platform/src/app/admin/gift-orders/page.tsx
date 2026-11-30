@@ -45,21 +45,13 @@ import {
   fmtPoints,
 } from '@/lib/gift-orders';
 import { UploadTruncationNote, TRUNCATION_NEXT } from '@/components/admin/UploadTruncationNote';
+import { FulfilmentUploadNotices, type FulfilmentUploadResult } from '@/components/admin/FulfilmentUploadNotices';
 
 interface TenantOption {
   clientId: string;
   name: string;
 }
 
-interface FulfilmentUploadResult {
-  processed: number;
-  succeeded: number;
-  skipped: number;
-  failed: number;
-  /** Capped at 500 rows (memory-safety 2026-11-13); `failed` is the true total. */
-  errors: { row: number; orderNumber?: string; message: string }[];
-  errorsTruncated?: boolean;
-}
 
 /** Backend list pagination envelope (when present on the response). */
 interface PaginationMeta {
@@ -528,7 +520,7 @@ function BulkFulfilment({ onUploaded }: { onUploaded: () => void }) {
         <div>
           <p className="text-sm font-semibold text-gray-900">Bulk fulfilment</p>
           <p className="text-xs text-gray-500 mt-0.5">
-            Download the fulfilment sheet, fill in channel / voucher codes / tracking, then upload it back.
+            Download the fulfilment sheet, fill in voucher codes / tracking, pick a New Status from the drop-down (a later status such as DELIVERED records every step in between; blank saves voucher / tracking only), optionally add a past Dispatch / Delivery date, then upload it back. The sheet&rsquo;s &ldquo;Read me&rdquo; tab explains each status.
           </p>
         </div>
       </div>
@@ -608,6 +600,7 @@ function BulkFulfilment({ onUploaded }: { onUploaded: () => void }) {
               <CheckCircle2 className="w-4 h-4" /> All rows processed without errors.
             </div>
           )}
+          <FulfilmentUploadNotices notices={result.notices} truncated={result.noticesTruncated} total={result.noticeCount} />
         </div>
       )}
     </div>
