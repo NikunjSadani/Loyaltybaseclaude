@@ -279,7 +279,16 @@ function ParentGstTypeControl({ parent, onSaved }: {
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   // Every child list of that save (changed + not-changed groups) — shown once, in the amber box only.
   const [lists, setLists] = useState<ChildLists | null>(null);
-  useEffect(() => { setValue(current ?? ''); }, [current]);
+  // Follow `current` only when it REALLY changes (a save / list refresh). The mount run must not touch `value`: under
+  // load a user pick can land between React's commit and this passive effect, and an unconditional
+  // `setValue(current)` here reset that pick to the current type (Save disabled → nothing posted; the CI flake behind
+  // PGT25 / PGT2 — reproduced deterministically by PGT28).
+  const syncedCurrent = useRef(current);
+  useEffect(() => {
+    if (syncedCurrent.current === current) return;
+    syncedCurrent.current = current;
+    setValue(current ?? '');
+  }, [current]);
 
   // "Re-apply parent type": shown only when the attention read lists out-of-sync children; re-saves the CURRENT type
   // (the server re-syncs the children and reports them through the same amber box).
