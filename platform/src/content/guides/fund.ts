@@ -61,7 +61,7 @@ Rates are never edited — a change is a new rate from a date.
 
 ## Step 2 — Record an advance received
 
-When the client pays: **Receipts & adjustments** → **Record advance received**. Enter the amount in **rupees** (e.g. 150000 or 1500.50), the date received and the **UTR / reference** (required). Bank, payment mode and a note are optional.
+When the client pays: **Receipts & adjustments** → **Record advance received**. Enter the amount in **rupees** (e.g. 150000 or 1500.50), and the date received. The **UTR / reference**, bank, payment mode and a note are optional. If you enter a UTR, a second receipt with the same UTR is refused; a receipt without a UTR is not checked for duplicates, so check before saving it twice.
 
 Mistakes are corrected with a new entry (an Adjustment), never by editing — every entry keeps who recorded it and when.
 
