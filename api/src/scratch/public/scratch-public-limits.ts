@@ -14,7 +14,8 @@
  * is still a hard ceiling; the token itself is 128-bit so enumeration is hopeless anyway — these limits are against
  * load, not guessing).
  */
-import { timingSafeEqual } from 'node:crypto';
+import { Logger } from '@nestjs/common';
+import { createHash, timingSafeEqual } from 'node:crypto';
 
 export const SCRATCH_PUBLIC_LIMITS = {
   /** Lookups of a token that matches nothing (INVALID) from one client IP. */
@@ -41,20 +42,61 @@ const IP_SHAPE = /^[0-9A-Fa-f:.]{2,45}$/;
 type HeaderBag = Record<string, string | string[] | undefined>;
 const one = (v: string | string[] | undefined): string | undefined => (Array.isArray(v) ? v[0] : v);
 
+const edgeLogger = new Logger('ScratchPublicLimits');
+/** One warning per problem kind per process — a misconfiguration must be visible, but never flood the logs. */
+const warned = { secretMismatch: false, missingClientIp: false };
+
+/** Test-only: forget which one-time warnings were already logged. */
+export function __resetEdgeTrustWarningsForTests(): void {
+  warned.secretMismatch = false;
+  warned.missingClientIp = false;
+}
+
+/** Constant-time equality that does not leak the length either (both sides hashed to 32 bytes first). */
+function sameSecret(got: string, secret: string): boolean {
+  const a = createHash('sha256').update(got).digest();
+  const b = createHash('sha256').update(secret).digest();
+  return timingSafeEqual(a, b);
+}
+
 /**
  * The real client IP, ONLY when the request provably came through the edge worker: the API must have EDGE_SECRET set
  * and the request must carry the same value in `x-edge-secret` (the worker strips any client-sent value and stamps
  * its own — the platform `edge-trust.ts` precedent). Anything else ⇒ null (caller-supplied headers are never trusted).
+ *
+ * Misconfiguration is logged LOUDLY, once per process (never a secret value): EDGE_SECRET set but a request carries a
+ * different `x-edge-secret` (worker and API secrets differ), or the secret matches but no valid client-IP header came
+ * with it (worker not stamping it). Either way per-IP limits are off. EDGE_SECRET unset is reported once at boot by
+ * ScratchPublicService; a request with no `x-edge-secret` at all simply did not come through the edge — no warning.
  */
 export function trustedClientIp(headers: HeaderBag | undefined | null, env: NodeJS.ProcessEnv = process.env): string | null {
   const secret = (env.EDGE_SECRET ?? '').trim();
   if (!secret || !headers) return null;
-  const got = one(headers['x-edge-secret']) ?? '';
-  const a = Buffer.from(got);
-  const b = Buffer.from(secret);
-  if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
+  const got = one(headers['x-edge-secret']);
+  if (got === undefined) return null;
+  if (!sameSecret(got, secret)) {
+    if (!warned.secretMismatch) {
+      warned.secretMismatch = true;
+      edgeLogger.warn(
+        '[scratch-public] EDGE_SECRET is set on the API, but a request arrived with an x-edge-secret header that does not ' +
+          'match it — the Cloudflare worker and the API are probably configured with DIFFERENT secrets. Per-client-IP ' +
+          'limits on the public outlet page (wrong links, writes per network) are INACTIVE for such requests; per-link ' +
+          'limits still apply. Set the same EDGE_SECRET on the worker and the API. (Logged once per process.)',
+      );
+    }
+    return null;
+  }
   const ip = (one(headers[EDGE_CLIENT_IP_HEADER]) ?? '').trim();
-  return IP_SHAPE.test(ip) ? ip : null;
+  if (IP_SHAPE.test(ip)) return ip;
+  if (!warned.missingClientIp) {
+    warned.missingClientIp = true;
+    edgeLogger.warn(
+      `[scratch-public] A request carried the correct x-edge-secret but no valid ${EDGE_CLIENT_IP_HEADER} header — the ` +
+        'Cloudflare worker is not stamping the client IP (older worker deployed?). Per-client-IP limits on the public ' +
+        'outlet page are INACTIVE for such requests; per-link limits still apply. (Logged once per process.)',
+    );
+  }
+  return null;
 }
 
 /** Fixed-window counters keyed by string. */

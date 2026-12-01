@@ -53,14 +53,16 @@ through the Next frontend unchanged (`platform/src/proxy.ts` copies all request 
 ### Rollback
 
 - Worker: `npx wrangler rollback` (or redeploy the previous `worker.js`) — the API then sees no client IP and per-IP
-  limits go quietly back to off; per-link limits stay.
+  limits go back to off (the API logs ONE warning per process: correct x-edge-secret but no x-edge-client-ip);
+  per-link limits stay. A mismatched EDGE_SECRET between worker and API also logs one warning per process.
 - API: remove `EDGE_SECRET` from the API `--set-env-vars` and redeploy — per-IP limits off, boot warning returns.
   (Do NOT remove/rotate the worker secret or the GitHub secret to roll back — the frontends use it for tenant
   host trust.)
 
 ### Tests
 
-- `node --test cloudflare-worker/worker.test.mjs` — client-IP forwarding (spoofs stripped, real IP forwarded,
-  missing/empty secret → neither header).
-- `cd platform && npx vitest run src/__tests__/cloudflare-worker.test.ts` — the existing routing/header suite
-  (in the platform gate).
+- `cd platform && npx vitest run src/__tests__/cloudflare-worker.test.ts` — routing/header suite plus client-IP
+  forwarding (spoofs stripped, real IP forwarded, missing/empty secret → neither header); in the platform gate.
+  (The former `cloudflare-worker/worker.test.mjs` was ported here and deleted.)
+- `cd api && npx jest src/scratch/public` — includes `scratch-public-limits.spec.ts`: edge-secret mismatch and
+  missing client-IP each log ONE warning per process (no secret value printed); EDGE_SECRET unset keeps the boot warning.
