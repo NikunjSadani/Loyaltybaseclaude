@@ -50,6 +50,8 @@ const mockPrisma = {
     findFirst: jest.fn(async () => (order ? { ...order, statusHistory: [...((order.statusHistory as Row[]) ?? []), ...history] } : null)),
     findUnique: jest.fn(async () => ({ ...order })),
     findUniqueOrThrow: jest.fn(async () => ({ ...order })),
+    // The POD "No POD" lookup on the console order detail (merged from feat/pod-upload) — not under test here.
+    findMany: jest.fn(async () => []),
     updateMany: jest.fn(async ({ where, data }: { where: Row; data: Row }) => {
       if (where.status !== undefined && where.status !== order.status) return { count: 0 };
       if (where.pointsDeducted !== undefined && !((order.pointsDeducted as number) > 0)) return { count: 0 };
