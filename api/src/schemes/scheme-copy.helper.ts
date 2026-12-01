@@ -31,7 +31,16 @@ export interface CopyNote {
  * it is how the builder's error list points at a field.
  */
 export function plainFormProblem(message: string): string {
+  // Only the validator's own words are rewritten. Anything inside double quotes — a field's
+  // label, a field id, a stored type — is the admin's data and is left exactly as stored.
   return message
+    .split(/("[^"]*")/)
+    .map((part) => (part.startsWith('"') && part.endsWith('"') && part.length >= 2 ? part : rewordOutsideQuotes(part)))
+    .join('');
+}
+
+function rewordOutsideQuotes(text: string): string {
+  return text
     .replace(/formSchema\.captureGpsOnSubmit is true but the form has no GPS_POINT field to store the fix\./, 'Capture GPS on submit is on, but the form has no GPS Location field — add one or turn it off.')
     .replace(/formSchema\.captureGpsOnSubmit must be a boolean\./, 'The "Capture GPS on submit" setting is missing or invalid.')
     .replace(/formSchema\.requireOtp must be a boolean\./, 'The "Require phone-OTP verification" setting is missing or invalid.')

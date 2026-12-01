@@ -32,7 +32,6 @@ import {
   OutletMatch,
 } from './scheme-roster.helper';
 import {
-  CAMPAIGN_TYPES,
   OUTLET_FIELD_CATALOG,
   ROSTER_IDENTITY_COLUMNS,
   validateFormSchema,
@@ -53,6 +52,12 @@ import {
   planCopyDates,
   remapWhatsappConfirm,
 } from './scheme-copy.helper';
+import {
+  campaignTypeProblem,
+  checkFormForActivation,
+  formProblemsMessage,
+  NO_FORM_MESSAGE,
+} from './scheme-form-check';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { Msg91Service } from '../notifications/msg91.service';
@@ -146,7 +151,10 @@ export class SchemeAdminService {
   private async assertActivatable(schemeId: string) {
     const [scheme, form] = await Promise.all([
       this.prisma.scheme.findUnique({ where: { id: schemeId }, select: { audienceConfig: true } }),
-      this.prisma.schemeEnrollmentForm.findUnique({ where: { schemeId }, select: { formSchema: true } }),
+      this.prisma.schemeEnrollmentForm.findUnique({
+        where: { schemeId },
+        select: { formSchema: true, campaignType: true },
+      }),
     ]);
     // Audience must parse to a REAL mode (FILTER/EXCEL) — a truthy-but-garbage config
     // (e.g. `{}`) silently falls back to "visible to all", defeating the gate (audit F4).
@@ -154,21 +162,14 @@ export class SchemeAdminService {
     if (!ac || typeof ac !== 'object' || (ac.mode !== 'FILTER' && ac.mode !== 'EXCEL')) {
       throw new BadRequestException('Set a valid scheme audience before activating.');
     }
-    // The form must exist AND capture at least one field — an empty-fields form captures
-    // nothing, which is exactly what H3 exists to prevent (audit F4).
-    const fields = (form?.formSchema as { fields?: unknown } | null)?.fields;
-    if (!Array.isArray(fields) || fields.length === 0) {
-      throw new BadRequestException('Add an enrollment form with at least one field before activating.');
-    }
-    // The STORED form must pass the same validation a form save applies. Every save path
-    // validates, but a copied scheme deliberately keeps an old form that fails today's rules
-    // (owner decision) — this stops such a form going live until it is fixed and saved.
-    const formProblems = validateFormSchema(form?.formSchema).map(plainFormProblem);
-    if (formProblems.length > 0) {
-      throw new BadRequestException(
-        `Fix the enrollment form before activating (${formProblems.length} problem${formProblems.length === 1 ? '' : 's'}): ${formProblems.join(' | ')}`,
-      );
-    }
+    // The form must exist AND capture at least one field (H3 / audit F4), and the STORED form
+    // must pass the SAME rules a form save applies — campaign type + validateFormSchema. Every
+    // save path validates, but a copied scheme deliberately keeps an old form that fails
+    // today's rules (owner decision); this stops it going live until it is fixed and saved.
+    // One shared definition (scheme-form-check.ts) — also used by Copy + the offline checker.
+    const check = checkFormForActivation(form);
+    if (check.missingForm) throw new BadRequestException(NO_FORM_MESSAGE);
+    if (check.problems.length > 0) throw new BadRequestException(formProblemsMessage(check.problems));
   }
 
   /**
@@ -343,12 +344,15 @@ export class SchemeAdminService {
           message: `Some form fields shared the same internal id (${duplicateIds.join(', ')}); each copied field now has its own id. Check any show/require rules, lookups or calculations that use those fields.`,
         });
       }
-      const formErrors = [
-        ...((CAMPAIGN_TYPES as readonly string[]).includes(campaignType)
-          ? []
-          : [`The campaign type "${campaignType}" is not valid — pick one on the Enrollment form tab.`]),
-        ...validateFormSchema(formSchema).map(plainFormProblem),
-      ];
+      // The SAME rules activation applies (scheme-form-check.ts), on the copied (re-id'd) form.
+      // A copied form with no fields is not a "problem" note — activation's own no-form rule
+      // still applies and the admin adds fields in the editor.
+      const check = checkFormForActivation({ campaignType, formSchema });
+      const formErrors = check.missingForm
+        ? [campaignTypeProblem(campaignType), ...validateFormSchema(formSchema).map(plainFormProblem)].filter(
+            (p): p is string => !!p,
+          )
+        : check.problems;
       if (formErrors.length > 0) {
         notes.push({
           kind: 'NEEDS_FIX',

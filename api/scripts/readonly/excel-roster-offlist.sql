@@ -11,10 +11,12 @@
 --   enrollments / submissions captured through them.
 --
 -- GUARD — REQUIRED
---   Every query below returns rows ONLY when current_database() equals the name in the
---   `expected` CTE ('gifsy_prod'). Staging and prod share a private-IP instance, so confirm
---   the first result line ("running_on") before reading anything else. To run on staging,
---   change 'gifsy_prod' to 'gifsy_staging' in EACH query (3 places).
+--   All 3 queries carry an `expected` CTE naming the database ('gifsy_prod'). Query 1 always
+--   answers, showing where you are and `guard_ok` (true only on the expected database);
+--   queries 2 and 3 return rows ONLY when current_database() equals that name. Staging and
+--   prod share a private-IP instance, so check query 1 says guard_ok = true before reading
+--   anything else. To run on staging, change 'gifsy_prod' to 'gifsy_staging' in EACH query
+--   (3 places: queries 1, 2 and 3).
 --   Optional extra safety: run inside  BEGIN TRANSACTION READ ONLY; … ROLLBACK;
 --
 -- HOW A LAZY (OFF-LIST) ROW IS RECOGNISED — there is NO source/origin column on
@@ -38,8 +40,12 @@
 --   not-uploaded rows, live enrollments + all submissions on lazy rows, first/last lazy row.
 -- =====================================================================================
 
--- 1) Where am I?  (must say gifsy_prod — or whatever you set in `expected`)
-SELECT current_database() AS running_on, now() AS checked_at;
+-- 1) Where am I?  guard_ok must be TRUE before you read queries 2 and 3.
+WITH expected AS (SELECT 'gifsy_prod'::text AS db)
+SELECT current_database() AS running_on,
+       (SELECT db FROM expected) AS expected_db,
+       current_database() = (SELECT db FROM expected) AS guard_ok,
+       now() AS checked_at;
 
 -- 2) Per EXCEL scheme: off-list (lazy) roster rows + what was captured through them.
 WITH expected AS (SELECT 'gifsy_prod'::text AS db),

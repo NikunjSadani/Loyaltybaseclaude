@@ -28,6 +28,7 @@ import { validateFormSchema } from './enrollment-form.helper';
 import {
   cloneFormSchemaWithFreshIds,
   dedupeCopyName,
+  plainFormProblem,
   planCopyDates,
   remapWhatsappConfirm,
 } from './scheme-copy.helper';
@@ -415,6 +416,22 @@ describe('Copy scheme — parts create would refuse are left out, loudly', () =>
     expect(fix.join(' ')).not.toMatch(/visibleWhen|geoFenceRequired|formSchema\.|GPS_POINT|DROPDOWN/);
   });
 
+  it('plainFormProblem never rewrites a quoted label / id — only the validator\'s own words', () => {
+    expect(plainFormProblem('Field 1 ("CAMERA visibleWhen DROPDOWN"): DROPDOWN must have at least one option.')).toBe(
+      'Field 1 ("CAMERA visibleWhen DROPDOWN"): Dropdown must have at least one option.',
+    );
+    expect(plainFormProblem('Field 2 ("Kind"): visibleWhen references unknown field id "PHONE_OTP".')).toBe(
+      'Field 2 ("Kind"): show-when rule references unknown field id "PHONE_OTP".',
+    );
+  });
+
+  it('an invalid campaign type on the copied form is a NEEDS_FIX note (same rule as activation)', async () => {
+    mockPrisma.scheme.findFirst.mockResolvedValue(makeSource({ enrollmentForm: { ...makeSource().enrollmentForm, campaignType: 'OLD' } }));
+    const { formData, res } = await runCopy();
+    expect(formData.campaignType).toBe('OLD');
+    expect(res.notes).toContainEqual({ kind: 'NEEDS_FIX', message: 'The campaign type "OLD" is not valid — pick one on the Enrollment form tab.' });
+  });
+
   it('fields that shared an id each get their own fresh id (noted)', async () => {
     const dupForm = {
       captureGpsOnSubmit: false,
@@ -482,6 +499,7 @@ describe('Activation re-validates the stored form (so a copied broken form canno
   it('refuses ACTIVE with EVERY form problem listed; nothing is written', async () => {
     (mockPrisma.scheme as unknown as { findUnique: jest.Mock }).findUnique = jest.fn().mockResolvedValue({ audienceConfig: FILTER_OK });
     mockPrisma.schemeEnrollmentForm.findUnique.mockResolvedValue({
+      campaignType: 'MIXED',
       formSchema: {
         captureGpsOnSubmit: true,
         requireOtp: false,
@@ -495,9 +513,18 @@ describe('Activation re-validates the stored form (so a copied broken form canno
     expect(mockPrisma.scheme.update).not.toHaveBeenCalled();
   });
 
+  it('refuses ACTIVE for an invalid campaign type — the same rule a form save applies (D1)', async () => {
+    (mockPrisma.scheme as unknown as { findUnique: jest.Mock }).findUnique = jest.fn().mockResolvedValue({ audienceConfig: FILTER_OK });
+    mockPrisma.schemeEnrollmentForm.findUnique.mockResolvedValue({ formSchema: SOURCE_FORM, campaignType: 'LEGACY_TYPE' });
+    const p = service().setStatus(ADMIN, 'copy1', { status: 'ACTIVE' });
+    await expect(p).rejects.toThrow('Fix the enrollment form before activating (1 problem): The campaign type "LEGACY_TYPE" is not valid — pick one on the Enrollment form tab.');
+    expect(mockPrisma.schemeEnrollmentForm.findUnique.mock.calls[0][0].select).toEqual({ formSchema: true, campaignType: true });
+    expect(mockPrisma.scheme.update).not.toHaveBeenCalled();
+  });
+
   it('a valid form still activates (unchanged path)', async () => {
     (mockPrisma.scheme as unknown as { findUnique: jest.Mock }).findUnique = jest.fn().mockResolvedValue({ audienceConfig: FILTER_OK });
-    mockPrisma.schemeEnrollmentForm.findUnique.mockResolvedValue({ formSchema: SOURCE_FORM });
+    mockPrisma.schemeEnrollmentForm.findUnique.mockResolvedValue({ formSchema: SOURCE_FORM, campaignType: 'MIXED' });
     await service().setStatus(ADMIN, 'copy1', { status: 'ACTIVE' });
     expect(mockPrisma.scheme.update).toHaveBeenCalledWith({ where: { id: 'copy1' }, data: { status: 'ACTIVE' } });
   });
