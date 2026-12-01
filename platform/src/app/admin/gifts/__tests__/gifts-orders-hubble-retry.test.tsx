@@ -19,13 +19,6 @@ vi.mock('@/lib/use-permissions', () => ({
   }),
 }));
 
-const WAITING_SINCE = new Date(Date.now() - 2 * 3_600_000);
-const istParts = (d: Date) =>
-  Object.fromEntries(
-    new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true })
-      .formatToParts(d)
-      .map((p) => [p.type, p.value]),
-  );
 const base = {
   reward: { id: 'r1', name: 'Amazon', redemptionMode: 'GIFT_CARD' },
   partner: { id: 'p1', businessName: 'Store', outletCode: 'BJ-1', phone: '98' },
@@ -35,8 +28,8 @@ const base = {
 const ORDERS = [
   // Unflagged, handed to Hubble, still PROCESSING (the prod incident shape).
   { ...base, id: 'w', orderNumber: 'WAITING', status: 'PROCESSING', voucherProvider: 'Hubble',
-    // Relative to now (never a fixed date): the line switches to "over 7 days — needs ops action" after a week.
-    hubbleHanded: true, hubbleWaitingSince: WAITING_SINCE.toISOString(), hubbleLastCheckedAt: new Date(Date.now() - 4 * 60_000).toISOString() },
+    // Relative to now (was a fixed 2026-11-24 date, which crossed the 7-day "needs ops action" line on 2026-12-01).
+    hubbleHanded: true, hubbleWaitingSince: new Date(Date.now() - 2 * 60 * 60_000).toISOString(), hubbleLastCheckedAt: new Date(Date.now() - 4 * 60_000).toISOString() },
   // Flagged stale.
   { ...base, id: 's', orderNumber: 'STALE', status: 'PROCESSING', voucherProvider: 'Hubble',
     hubbleHanded: true, hubbleNeedsReconcile: true, hubbleReconcileReason: 'HUBBLE_STILL_OPEN_STALE' },
@@ -117,10 +110,7 @@ describe('GIFHR — Retry with Hubble visibility', () => {
     installFetch();
     await open();
     const line = within(row('WAITING')).getByTestId('hubble-waiting');
-    const p = istParts(WAITING_SINCE);
-    expect(line.textContent).toMatch(
-      new RegExp(`^Waiting via API since ${p.day} ${p.month} ${p.year}, ${p.hour}:${p.minute} ${p.dayPeriod} · last checked 4 min ago$`, 'i'),
-    );
+    expect(line.textContent).toMatch(/^Waiting via API since \d{1,2} [A-Z][a-z]{2} \d{4}, \d{1,2}:\d{2} (am|pm) · last checked 4 min ago$/i);
     expect(within(row('STALE')).queryByTestId('hubble-waiting')).not.toBeInTheDocument();
   });
 

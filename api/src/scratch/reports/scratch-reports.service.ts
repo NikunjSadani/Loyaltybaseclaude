@@ -1,7 +1,8 @@
 /**
  * Scratch cards — staff-screen reads (WP-W7, SCRATCH-CARD-MODULE-DESIGN.md §3.2, §4.6 M3, §5.2, §6 rule 4, §7.1, §8.2).
  * TENANT-SCOPED: every query carries the JWT `clientId`; campaigns are loaded by (id, clientId). GET only — nothing
- * here changes state (M6); the Excel export only writes an AuditLog EXPORT row.
+ * here changes business state (M6); the Excel export only writes an AuditLog EXPORT row. The one other write is the
+ * §10A bookkeeping copy of a terminal "not delivered" receipt onto its ScratchMessage (persistDeliveryFailures).
  *
  *   GET /scratch/me                                  who am I, which menu items apply, campaigns + live state
  *   GET /scratch/campaigns/:id/dashboard             scoped counts per club, links, message counters, tiles
@@ -23,8 +24,23 @@ import { istDayRangeFilter } from '../../common/ist-date';
 import { loadSalesHierarchy, SalesHierarchyNode } from '../../sales/sales-hierarchy.loader';
 import { descendantSalesUserIds } from '../../sales/sales-hierarchy-access.helper';
 import { CAMPAIGN_LIVE_MESSAGES, campaignLiveState, CampaignLiveState } from '../campaign-live';
-import { normaliseZone, UNZONED } from '../draw/pick-denominations';
+import { UNZONED } from '../draw/pick-denominations';
+import {
+  describeZoneBreak,
+  labelForZoneKey,
+  ZONE_LABEL_SELECT,
+  ZONE_LEVEL_CODE,
+  ZONE_WALK_SELECT,
+  ZoneBreakReason,
+  ZoneLabelNode,
+  zoneLabelOf,
+  zoneWalk,
+  ZoneWalkNode,
+  tenantScopedWalkNode,
+} from '../draw/zone-of';
+import { rungDisplayLabel } from '../../common/hierarchy-labels';
 import { centsToCases, SCRATCH_NEVER_SENT_AFTER_MS, SCRATCH_STAFF_ROLES, toCents } from '../redeem/redeem.rules';
+import { loadReceiptStates, persistDeliveryFailures, SCRATCH_NO_REPORT_AFTER_MS, ScratchReceiptState } from '../redeem/scratch-delivery-status';
 import { computeRiskFlags, RiskFlag, RiskFlagCode, SELF_DEALING_RULES } from './risk-flags';
 import { ScratchAllocationService } from '../allocation/scratch-allocation.service';
 import {
@@ -92,7 +108,7 @@ const ROW_SELECT = {
   club: { select: { id: true, name: true } },
   cards: { select: { id: true, cardNumber: true, slot: true, amountPaise: true, revealedAt: true, approvalStatus: true, payoutStatus: true } },
   messages: {
-    select: { kind: true, channel: true, status: true, error: true, createdAt: true, sentAt: true, attemptedAt: true },
+    select: { id: true, kind: true, channel: true, status: true, error: true, createdAt: true, sentAt: true, attemptedAt: true, receiptId: true },
     orderBy: { createdAt: 'desc' as const },
   },
 } satisfies Prisma.ScratchRedemptionSelect;
@@ -105,6 +121,9 @@ const num = (v: unknown): number => (typeof v === 'bigint' ? Number(v) : Number(
 
 @Injectable()
 export class ScratchReportsService {
+  /** Zones view: at most this many broken-chain people are listed by name (the total is always given). */
+  static readonly BROKEN_CHAIN_LIST_MAX = 100;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly allocation: ScratchAllocationService,
@@ -300,18 +319,29 @@ export class ScratchReportsService {
     return { scope, salesUserIds, risk, where: { AND: and } as Prisma.ScratchRedemptionWhereInput };
   }
 
-  /** Redemptions whose CURRENT link failed or was never sent on a channel (latest LINK/LINK_RESEND per channel). */
+  /**
+   * Redemptions whose CURRENT link failed, was never sent, was accepted but reported NOT delivered (delivery receipt
+   * FAILED — or already persisted as FAILED on the scratch row, §10A), or has had NO delivery report for 24 h on a
+   * channel (latest LINK/LINK_RESEND per channel). Same rules as reports.rules `deliveryOf`. Receipt joined
+   * tenant-scoped.
+   */
   private async problemRedemptionIds(clientId: string, campaignId: string): Promise<string[]> {
-    const cutoff = new Date(Date.now() - SCRATCH_NEVER_SENT_AFTER_MS);
+    const now = Date.now();
+    const cutoff = new Date(now - SCRATCH_NEVER_SENT_AFTER_MS);
+    const noReportCutoff = new Date(now - SCRATCH_NO_REPORT_AFTER_MS);
     const rows = await this.prisma.$queryRaw<{ id: string }[]>`
       SELECT t."redemptionId" AS id FROM (
-        SELECT DISTINCT ON (m."redemptionId", m.channel) m."redemptionId", m.status::text AS status, m."createdAt"
+        SELECT DISTINCT ON (m."redemptionId", m.channel) m."redemptionId", m.status::text AS status, m."createdAt",
+          COALESCE(m."sentAt", m."createdAt") AS "sentOrCreatedAt", d.status::text AS "receiptStatus"
         FROM scratch_messages m
+        LEFT JOIN message_delivery_receipts d ON d.id = m."receiptId" AND d."clientId" = ${clientId}
         WHERE m."clientId" = ${clientId} AND m."campaignId" = ${campaignId} AND m."redemptionId" IS NOT NULL
           AND m.kind::text IN ('LINK', 'LINK_RESEND')
         ORDER BY m."redemptionId", m.channel, m."createdAt" DESC
       ) t
-      WHERE t.status IN ('FAILED', 'NOT_CONFIGURED', 'INVALID_RECIPIENT') OR (t.status = 'QUEUED' AND t."createdAt" < ${cutoff})`;
+      WHERE t.status IN ('FAILED', 'NOT_CONFIGURED', 'INVALID_RECIPIENT') OR (t.status = 'QUEUED' AND t."createdAt" < ${cutoff})
+        OR (t.status = 'SENT' AND t."receiptStatus" = 'FAILED')
+        OR (t.status = 'SENT' AND t."receiptStatus" IN ('QUEUED', 'SENT') AND t."sentOrCreatedAt" <= ${noReportCutoff})`;
     return [...new Set(rows.map((r) => r.id))];
   }
 
@@ -322,9 +352,30 @@ export class ScratchReportsService {
     return this.riskMap(v.clientId, campaignId, [...new Set(rows.map((r) => r.redeemedBySalesUser.id))]);
   }
 
-  private toRow(r: RowIn, v: ScratchViewer, state: CampaignLiveState, now: number, risk: Map<string, RiskFlag[]> | null) {
+  /**
+   * Delivery receipts of every message on these rows — one batched, tenant-scoped read (no N+1). A terminal FAILED
+   * receipt on a row still stored as SENT is then persisted onto the scratch row (§10A — survives receipt retention):
+   * at most one guarded updateMany per distinct reason, AFTER the reads and before the response is built (the export
+   * is built in memory, not streamed, so nothing half-written is ever sent). The response itself comes from the
+   * receipt either way, so it is identical whether or not the write lands.
+   */
+  private async receiptsFor(clientId: string, rows: RowIn[]): Promise<Map<string, ScratchReceiptState>> {
+    const messages = rows.flatMap((r) => r.messages);
+    const receipts = await loadReceiptStates(this.prisma, clientId, messages.map((m) => m.receiptId));
+    await persistDeliveryFailures(this.prisma, clientId, messages, receipts);
+    return receipts;
+  }
+
+  private toRow(
+    r: RowIn,
+    v: ScratchViewer,
+    state: CampaignLiveState,
+    now: number,
+    risk: Map<string, RiskFlag[]> | null,
+    receipts: Map<string, ScratchReceiptState>,
+  ) {
     const masked = maskCards(r.cards, seesAmounts(v.kind));
-    const delivery = deliveryOf(r.messages, now);
+    const delivery = deliveryOf(r.messages, now, receipts);
     let resendBlockedReason: string | null = null;
     if (v.kind === 'MIS') resendBlockedReason = 'View only — MIS users cannot send links.';
     else if (r.outletProgress === 'SCRATCHED') resendBlockedReason = 'The outlet has scratched every card — no new link is needed.';
@@ -396,13 +447,15 @@ export class ScratchReportsService {
     const page = rows.slice(0, limit);
     const now = Date.now();
     const flags = await this.riskFor(v, campaignId, page, risk);
+    const receipts = await this.receiptsFor(v.clientId, page);
+    const zoneLabel = await this.zoneLabeller(v.clientId, page.map((r) => r.zoneKey));
     return {
       campaign: { id: c.id, name: c.name, code: c.code, ...ScratchReportsService.liveOf(state) },
       scope,
       seesAmounts: seesAmounts(v.kind),
       canExport: canExport(v.kind, v.sales?.levelCode),
       total,
-      items: page.map((r) => this.toRow(r, v, state, now, flags)),
+      items: page.map((r) => ({ ...this.toRow(r, v, state, now, flags, receipts), zoneLabel: zoneLabel(r.zoneKey) })),
       nextCursor: rows.length > limit ? page[page.length - 1].id : null,
     };
   }
@@ -435,13 +488,15 @@ export class ScratchReportsService {
     });
     const now = Date.now();
     const flags = await this.riskFor(v, campaignId, rows, risk);
+    const receipts = await this.receiptsFor(v.clientId, rows);
+    const zoneLabel = await this.zoneLabeller(v.clientId, rows.map((r) => r.zoneKey));
     return {
       campaign: { id: c.id, name: c.name, code: c.code },
       scope,
       seesAmounts: seesAmounts(v.kind),
       generatedAt: new Date(now),
       total: rows.length,
-      items: rows.map((r) => this.toRow(r, v, state, now, flags)),
+      items: rows.map((r) => ({ ...this.toRow(r, v, state, now, flags, receipts), zoneLabel: zoneLabel(r.zoneKey) })),
     };
   }
 
@@ -543,13 +598,41 @@ export class ScratchReportsService {
     const pendingLinks = progress.filter((p) => p.progress !== 'SCRATCHED').reduce((n, p) => n + p.redemptions, 0);
 
     // Message counters (latest per redemption × channel × kind group).
-    const latest = await this.prisma.$queryRaw<{ kind: string; channel: string; status: string; createdAt: Date }[]>`
+    // The delivery receipt (§10A) is LEFT JOINed tenant-scoped in the same query — no per-row read.
+    const latest = await this.prisma.$queryRaw<
+      {
+        id: string;
+        kind: string;
+        channel: string;
+        status: string;
+        error: string | null;
+        createdAt: Date;
+        sentAt: Date | null;
+        receiptId: string | null;
+        receiptStatus: string | null;
+        receiptFailureReason: string | null;
+      }[]
+    >`
       SELECT DISTINCT ON (m."redemptionId", m.channel, CASE WHEN m.kind::text IN ('LINK', 'LINK_RESEND') THEN 'LINK' ELSE m.kind::text END)
-        m.kind::text AS kind, m.channel::text AS channel, m.status::text AS status, m."createdAt" AS "createdAt"
+        m.id AS id, m.kind::text AS kind, m.channel::text AS channel, m.status::text AS status, m.error AS error,
+        m."createdAt" AS "createdAt", m."sentAt" AS "sentAt",
+        m."receiptId" AS "receiptId", d.status::text AS "receiptStatus", d."failureReason" AS "receiptFailureReason"
       FROM scratch_messages m JOIN scratch_redemptions r ON r.id = m."redemptionId"
+      LEFT JOIN message_delivery_receipts d ON d.id = m."receiptId" AND d."clientId" = ${clientId}
       WHERE m."clientId" = ${clientId} AND m."campaignId" = ${campaignId} AND r."clientId" = ${clientId} ${scopeSql}
       ORDER BY m."redemptionId", m.channel, CASE WHEN m.kind::text IN ('LINK', 'LINK_RESEND') THEN 'LINK' ELSE m.kind::text END, m."createdAt" DESC`;
     const counts = countMessages(latest);
+    // §10A: persist any terminal FAILED receipt onto its scratch row (guarded, tenant-scoped; never throws).
+    await persistDeliveryFailures(
+      this.prisma,
+      clientId,
+      latest,
+      new Map(
+        latest
+          .filter((l) => l.receiptId && l.receiptStatus)
+          .map((l) => [l.receiptId!, { status: l.receiptStatus!, failureReason: l.receiptFailureReason }] as const),
+      ),
+    );
     const waitRows = await this.prisma.$queryRaw<
       { pending: number; approved: number; settled: number; paid: number; approvalNotified: boolean; creditedNotified: boolean }[]
     >`
@@ -579,14 +662,20 @@ export class ScratchReportsService {
     ]);
 
     // UNZONED + forced off-ratio (HO / Gifsy / MIS only — §3.2, §3.4).
-    let zones: null | { unzonedRedemptions: number; unzonedCards: number; forcedOffRatio: number } = null;
+    let zones: null | { unzonedRedemptions: number; unzonedCards: number; forcedOffRatio: number; zoneLevelLabel: string } = null;
     if (!v.sales) {
       const un = await this.prisma.scratchRedemption.aggregate({
         where: { clientId, campaignId, zoneKey: UNZONED },
         _count: { _all: true },
         _sum: { cardCount: true },
       });
-      zones = { unzonedRedemptions: un._count._all, unzonedCards: un._sum.cardCount ?? 0, forcedOffRatio: await this.forcedOffRatio(clientId, campaignId) };
+      zones = {
+        unzonedRedemptions: un._count._all,
+        unzonedCards: un._sum.cardCount ?? 0,
+        forcedOffRatio: await this.forcedOffRatio(clientId, campaignId),
+        // The tenant's name for the ZNM rung (Bajaj calls it "ZH") — copy never hardcodes "ZNM".
+        zoneLevelLabel: rungDisplayLabel(clientId, ZONE_LEVEL_CODE),
+      };
     }
 
     // "Needs attention" — self-dealing flags (HO / Gifsy / MIS only; rules in risk-flags.ts, returned as text too).
@@ -609,11 +698,20 @@ export class ScratchReportsService {
       clubs: clubRows,
       redemptions: { total: redemptionsTotal, pendingLinks, byProgress: progress },
       messages: {
+        // All kinds (the "Messages to outlets" table) …
         failed: counts.failed,
+        deliveryFailed: counts.deliveryFailed,
         neverSent: counts.neverSent,
         sending: counts.sending,
         sent: counts.sent,
+        noReport: counts.noReport,
+        untracked: counts.untracked,
+        reportGone: counts.reportGone,
+        delivered: counts.delivered,
         byChannel: counts.byChannel,
+        // … and split: the outlet's LINK (Needs attention link cards ↔ `?delivery=problem`) vs the other updates.
+        link: counts.link,
+        other: counts.other,
         waiting,
         otpFailed,
       },
@@ -635,36 +733,55 @@ export class ScratchReportsService {
     return num(rows[0]?.n);
   }
 
+  /**
+   * Display label per STORED zone key (§3.2): a ZNM id ⇒ "Name · CODE" (vacant ⇒ code), 'UNZONED' ⇒ "No zone", any
+   * other key ⇒ shown as-is. One tenant-scoped read of the distinct ZNM ids on the page / export (deleted rows too).
+   */
+  private async zoneLabeller(clientId: string, zoneKeys: string[]): Promise<(zoneKey: string) => string> {
+    const ids = [...new Set(zoneKeys.filter((k) => k && k !== UNZONED))];
+    const znms = ids.length
+      ? ((await this.prisma.salesUser.findMany({ where: { clientId, id: { in: ids } }, select: ZONE_LABEL_SELECT })) as Array<
+          ZoneLabelNode & { id: string }
+        >)
+      : [];
+    const byId = new Map(znms.map((z) => [z.id, z]));
+    return (zoneKey) => labelForZoneKey(zoneKey, byId);
+  }
+
   // ── GET /scratch/campaigns/:id/zones ────────────────────────────────────────────────────────────
 
   async zones(user: JwtPayload, campaignId: string) {
     const v = await this.viewer(user);
     if (v.kind === 'SALES') throw new ForbiddenException('The zone list is for head office, Gifsy and MIS.');
     const c = await this.campaign(v.clientId, campaignId);
-    const people = await this.prisma.salesUser.findMany({
+    // Whole tenant, deleted rows included — the walk goes THROUGH removed managers and a vacant ZNM is still a zone.
+    const people = (await this.prisma.salesUser.findMany({
       where: { clientId: v.clientId },
-      select: { id: true, zone: true, reportingToId: true, deletedAt: true },
-    });
-    const parent = new Map(people.map((p) => [p.id, p.reportingToId]));
-    const ownZone = new Map(people.map((p) => [p.id, normaliseZone(p.zone)]));
-    /** Effective draw zone (§3.2): own zone, else the first manager's above (deleted managers walked through). */
-    const effective = (id: string): string => {
-      const seen = new Set<string>();
-      let cur: string | null | undefined = id;
-      while (cur && !seen.has(cur) && seen.size < 50) {
-        seen.add(cur);
-        const z = ownZone.get(cur);
-        if (z && z !== UNZONED) return z;
-        cur = parent.get(cur);
-      }
-      return UNZONED;
-    };
-    const live = people.filter((p) => p.deletedAt == null);
+      select: { ...ZONE_WALK_SELECT, ...ZONE_LABEL_SELECT },
+    })) as Array<ZoneWalkNode & ZoneLabelNode & { id: string; hierarchyLevel: { code: string; clientId: string } | null }>;
+    // A level row of another tenant never counts — exactly like the draw's tenant-scoped recursive query.
+    const byId = new Map(people.map((p) => [p.id, tenantScopedWalkNode(p, v.clientId)]));
+    /**
+     * Effective draw zone (§3.2, owner 2026-12-01): the ZNM at/above the person — the same `zoneWalk` the draw uses.
+     * Counted: ACTIVE, not-removed people (managers included — anyone in the hierarchy can hold cards). A person whose
+     * reporting chain is BROKEN is listed separately with the broken edge, never lumped into "no ZNM above".
+     */
+    const counted = people.filter((p) => p.deletedAt == null && p.isActive);
     const users = new Map<string, number>();
-    for (const p of live) {
-      const z = effective(p.id);
-      users.set(z, (users.get(z) ?? 0) + 1);
+    const broken: Array<{ salesUserId: string; person: string; reason: ZoneBreakReason; detail: string }> = [];
+    const who = (id: string | null) => {
+      const p = id ? byId.get(id) : undefined;
+      return p ? zoneLabelOf(p) : null;
+    };
+    for (const p of counted) {
+      const w = zoneWalk(p.id, byId);
+      if (w.broken) {
+        broken.push({ salesUserId: p.id, person: zoneLabelOf(p), reason: w.broken.reason, detail: describeZoneBreak(w.broken, who) });
+        continue;
+      }
+      users.set(w.key, (users.get(w.key) ?? 0) + 1);
     }
+    broken.sort((a, b) => a.person.localeCompare(b.person));
     const draws = await this.prisma.scratchRedemption.groupBy({
       by: ['zoneKey'],
       where: { clientId: v.clientId, campaignId },
@@ -675,14 +792,25 @@ export class ScratchReportsService {
     const rows = [...keys]
       .map((zoneKey) => {
         const d = draws.find((x) => x.zoneKey === zoneKey);
-        return { zoneKey, salesUsers: users.get(zoneKey) ?? 0, redemptions: d?._count._all ?? 0, cards: d?._sum.cardCount ?? 0 };
+        return {
+          zoneKey,
+          zoneLabel: labelForZoneKey(zoneKey, byId),
+          salesUsers: users.get(zoneKey) ?? 0,
+          redemptions: d?._count._all ?? 0,
+          cards: d?._sum.cardCount ?? 0,
+        };
       })
-      .sort((a, b) => (a.zoneKey === UNZONED ? 1 : b.zoneKey === UNZONED ? -1 : a.zoneKey.localeCompare(b.zoneKey)));
+      .sort((a, b) => (a.zoneKey === UNZONED ? 1 : b.zoneKey === UNZONED ? -1 : a.zoneLabel.localeCompare(b.zoneLabel)));
     const un = rows.find((r) => r.zoneKey === UNZONED) ?? { zoneKey: UNZONED, salesUsers: 0, redemptions: 0, cards: 0 };
     return {
       campaign: { id: c.id, name: c.name, code: c.code },
+      /** The tenant's name for the ZNM rung (Bajaj: "ZH"). */
+      zoneLevelLabel: rungDisplayLabel(v.clientId, ZONE_LEVEL_CODE),
       zones: rows.filter((r) => r.zoneKey !== UNZONED),
+      /** salesUsers = active people with genuinely no ZNM above; redemptions / cards = everything stored as UNZONED. */
       unzoned: { salesUsers: un.salesUsers, redemptions: un.redemptions, cards: un.cards },
+      /** Active people whose reporting chain is broken (loop / missing manager / too deep) — their draws are UNZONED. */
+      brokenChains: { total: broken.length, items: broken.slice(0, ScratchReportsService.BROKEN_CHAIN_LIST_MAX), truncated: broken.length > ScratchReportsService.BROKEN_CHAIN_LIST_MAX },
       forcedOffRatio: await this.forcedOffRatio(v.clientId, campaignId),
     };
   }

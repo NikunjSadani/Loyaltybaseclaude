@@ -61,7 +61,9 @@ beforeEach(() => {
 });
 
 describe('templates & look — gradient', () => {
-  it('no saved gradient ⇒ the outlet page default is shown and NOT saved unless changed', async () => {
+  // Changed 2026-12-01 (staging walkthrough): the default IS saved — switch-on readiness requires a saved
+  // gradient, so leaving it out made "keep the default colours" impossible to switch on.
+  it('no saved gradient ⇒ the outlet page default is shown and saved as-is', async () => {
     routes.push((u, i) => (u === '/api/scratch/setup/campaigns/c1' && !i?.method ? ok(detail()) : undefined));
     routes.push((u, i) => (u === '/api/scratch/setup/campaigns/c1' && i?.method === 'PATCH' ? ok(campaign) : undefined));
     render(<TemplatesPage />);
@@ -71,7 +73,7 @@ describe('templates & look — gradient', () => {
     expect(screen.queryByTestId('gradient-contrast-warning')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: /Save templates/ }));
     await waitFor(() => expect(fetchMock.mock.calls.some((c) => c[1]?.method === 'PATCH')).toBe(true));
-    expect(patchBody().settings.gradient).toBeUndefined();
+    expect(patchBody().settings.gradient).toEqual({ from: '#F8BBD0', to: '#D1C4E9' });
   });
 
   it('a changed gradient is saved; a hard-to-read one is warned about', async () => {

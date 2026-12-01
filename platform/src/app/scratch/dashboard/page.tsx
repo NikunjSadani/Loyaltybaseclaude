@@ -5,7 +5,8 @@
  *
  * Everyone in the portal (SALES, HO, Gifsy, MIS read-only). Scope comes from the server: SALES see themselves + their
  * team (removed reps included); HO / Gifsy / MIS the whole brand. LOUD by design (owner "no silent pass-through"):
- *   - messages that FAILED, were NEVER SENT (stuck > 2 min) and are WAITING (approved / credited message not due yet);
+ *   - messages that FAILED (incl. sent but reported NOT DELIVERED by the delivery report — §10A), were NEVER SENT
+ *     (stuck > 2 min) and are WAITING (approved / credited message not due yet);
  *   - outlets "not in list" (D6); cards held by removed users (M3); UNZONED draws + off-ratio draws forced by the pool
  *     (HO / Gifsy / MIS only, §3.2 / §3.4); failed outlet OTP sends (HO / Gifsy / MIS).
  * Amounts: HO / Gifsy / MIS see issued + scratched values; SALES only scratched values (the server never sends them an
@@ -160,27 +161,64 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
       </Attention>,
     );
   }
-  if (m.failed > 0) {
+  // Link-message cards: the count, the words and "See them" (`?delivery=problem` = current-link problems) all mean
+  // the same set. The other outlet updates (amount / approved / credited) get their own card — no list to open.
+  const link = m.link;
+  if (link.failed > 0) {
     attention.push(
       <Attention
         key="failed"
         tone="danger"
-        title={`${plural(m.failed, 'message')} failed`}
-        detail={`WhatsApp ${m.byChannel.WHATSAPP.failed} · SMS ${m.byChannel.SMS.failed}. The outlet may not have its link — send a new one from Transactions.`}
+        title={`${plural(link.failed, 'link message')} failed`}
+        detail={`${
+          link.deliveryFailed > 0
+            ? `${plural(link.deliveryFailed, 'link message')} went out but the delivery report says NOT delivered (wrong number or template problem). `
+            : ''
+        }The outlet may not have its link — send a new one from Transactions.`}
         href="/scratch/transactions?delivery=problem"
         linkLabel="See them"
       />,
     );
   }
-  if (m.neverSent > 0) {
+  if (link.noReport > 0) {
+    attention.push(
+      <Attention
+        key="noreport"
+        tone="danger"
+        title={`${plural(link.noReport, 'link message')} with no delivery report after 24 h`}
+        detail="MSG91 accepted these, but no delivery report came back within 24 hours — the outlet may not have its link. Check with the outlet or send a new link from Transactions."
+        href="/scratch/transactions?delivery=problem"
+        linkLabel="See them"
+      />,
+    );
+  }
+  if (link.neverSent > 0) {
     attention.push(
       <Attention
         key="never"
         tone="danger"
-        title={`${plural(m.neverSent, 'message')} never sent`}
+        title={`${plural(link.neverSent, 'link message')} never sent`}
         detail="The send step did not finish (stuck for more than 2 minutes). Open Transactions and use “Send a new link”."
         href="/scratch/transactions?delivery=problem"
         linkLabel="See them"
+      />,
+    );
+  }
+  const otherProblems = m.other.failed + m.other.noReport + m.other.neverSent;
+  if (otherProblems > 0) {
+    const parts = [
+      m.other.failed > 0
+        ? `${inr(m.other.failed)} failed${m.other.deliveryFailed > 0 ? ` (${inr(m.other.deliveryFailed)} reported NOT delivered)` : ''}`
+        : null,
+      m.other.noReport > 0 ? `${inr(m.other.noReport)} with no delivery report after 24 h` : null,
+      m.other.neverSent > 0 ? `${inr(m.other.neverSent)} never sent` : null,
+    ].filter(Boolean);
+    attention.push(
+      <Attention
+        key="other"
+        tone="warning"
+        title={`${plural(otherProblems, 'outlet update')} did not reach the outlet`}
+        detail={`The amount / approved / credited messages: ${parts.join(' · ')}. The outlet’s link is not affected. If this keeps growing, ask your Gifsy account manager to check the message set-up.`}
       />,
     );
   }
@@ -237,7 +275,7 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
         key="unzoned"
         tone="warning"
         title={`${plural(d.zones.unzonedRedemptions, 'redemption')} drawn with no zone (${plural(d.zones.unzonedCards, 'card')})`}
-        detail="The rep and every manager above them have no zone, so the cards could not be balanced by zone. Set the zone in the sales hierarchy."
+        detail={`These reps had no ${d.zones.zoneLevelLabel} above them in the sales hierarchy, or their reporting chain was broken, so their cards could not be balanced by zone. Add the missing ${d.zones.zoneLevelLabel} in the Employee Hierarchy (Show zones below lists anyone with a broken chain) — redemptions after that will be balanced by zone; cards already drawn keep no zone.`}
       />,
     );
   }
@@ -364,14 +402,22 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
         <Card>
           <CardHeader>
             <CardTitle>Messages to outlets</CardTitle>
-            <CardDescription>Latest message of each kind per outlet and channel.</CardDescription>
+            <CardDescription>
+              Latest message of each kind per outlet and channel. “Delivered” counts only messages the delivery report confirmed. “Waiting for
+              report” went out and its report has not come yet; “Not tracked” went out while delivery reports were switched off, so its delivery
+              can’t be confirmed here.{m.reportGone > 0 ? ' “Report expired” went out, but its delivery report has since been removed.' : ''}
+            </CardDescription>
           </CardHeader>
           <CardContent className="overflow-x-auto">
             <table className="w-full text-sm" aria-label="Message counters">
               <thead>
                 <tr className="text-left text-xs uppercase text-gray-500 border-b">
                   <th className="py-1 pr-2">Channel</th>
-                  <th className="py-1 px-2 text-right">Sent</th>
+                  <th className="py-1 px-2 text-right">Delivered</th>
+                  <th className="py-1 px-2 text-right">Sent — waiting for report</th>
+                  <th className="py-1 px-2 text-right">No report after 24 h</th>
+                  <th className="py-1 px-2 text-right">Sent — not tracked</th>
+                  {m.reportGone > 0 && <th className="py-1 px-2 text-right">Report expired</th>}
                   <th className="py-1 px-2 text-right">Sending</th>
                   <th className="py-1 px-2 text-right">Failed</th>
                   <th className="py-1 pl-2 text-right">Never sent</th>
@@ -381,7 +427,11 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
                 {(['WHATSAPP', 'SMS'] as const).map((ch) => (
                   <tr key={ch} className="border-b last:border-0">
                     <td className="py-1 pr-2">{ch === 'WHATSAPP' ? 'WhatsApp' : 'SMS'}</td>
+                    <td className="py-1 px-2 text-right">{inr(m.byChannel[ch].delivered)}</td>
                     <td className="py-1 px-2 text-right">{inr(m.byChannel[ch].sent)}</td>
+                    <td className={`py-1 px-2 text-right ${m.byChannel[ch].noReport ? 'text-red-700 font-semibold' : ''}`}>{inr(m.byChannel[ch].noReport)}</td>
+                    <td className="py-1 px-2 text-right">{inr(m.byChannel[ch].untracked)}</td>
+                    {m.reportGone > 0 && <td className="py-1 px-2 text-right">{inr(m.byChannel[ch].reportGone)}</td>}
                     <td className="py-1 px-2 text-right">{inr(m.byChannel[ch].sending)}</td>
                     <td className={`py-1 px-2 text-right ${m.byChannel[ch].failed ? 'text-red-700 font-semibold' : ''}`}>{inr(m.byChannel[ch].failed)}</td>
                     <td className={`py-1 pl-2 text-right ${m.byChannel[ch].neverSent ? 'text-red-700 font-semibold' : ''}`}>{inr(m.byChannel[ch].neverSent)}</td>
@@ -396,7 +446,7 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
         </Card>
       </div>
 
-      {d.zones && <ZonesCard campaignId={d.campaign.id} />}
+      {d.zones && <ZonesCard campaignId={d.campaign.id} levelLabel={d.zones.zoneLevelLabel} />}
       <p className="text-xs text-gray-400">
         Campaign {d.campaign.name} ({d.campaign.code}) · <Badge variant={d.campaign.live ? 'success' : 'default'}>{LIVE_STATE_LABEL[d.campaign.liveState]}</Badge>
       </p>
@@ -405,7 +455,7 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
 }
 
 /** HO / Gifsy / MIS: the zone list on demand (§3.2 — a missing zone is visible before and during the campaign). */
-function ZonesCard({ campaignId }: { campaignId: string }) {
+function ZonesCard({ campaignId, levelLabel }: { campaignId: string; levelLabel: string }) {
   const [state, setState] = useState<Load<ScratchZones> | null>(null);
   const load = async () => {
     setState({ status: 'loading' });
@@ -416,7 +466,11 @@ function ZonesCard({ campaignId }: { campaignId: string }) {
     <Card>
       <CardHeader>
         <CardTitle>Zones</CardTitle>
-        <CardDescription>Each rep&apos;s cards follow the first zone set on them or on a manager above them. If none is set, they count under &quot;No zone&quot;.</CardDescription>
+        <CardDescription>
+          Each rep&apos;s cards count under the {levelLabel} above them in the sales hierarchy. Reps with no {levelLabel} above them, or with a
+          broken reporting chain, count under &quot;No zone&quot;. A zone is fixed when the cards are drawn — changing the hierarchy later
+          only affects new redemptions.
+        </CardDescription>
       </CardHeader>
       <CardContent className="overflow-x-auto">
         {state === null && (
@@ -431,7 +485,7 @@ function ZonesCard({ campaignId }: { campaignId: string }) {
             <thead>
               <tr className="text-left text-xs uppercase text-gray-500 border-b">
                 <th className="py-1 pr-2">Zone</th>
-                <th className="py-1 px-2 text-right">Sales people</th>
+                <th className="py-1 px-2 text-right">Active people (incl. managers)</th>
                 <th className="py-1 px-2 text-right">Redemptions</th>
                 <th className="py-1 pl-2 text-right">Cards</th>
               </tr>
@@ -439,7 +493,7 @@ function ZonesCard({ campaignId }: { campaignId: string }) {
             <tbody>
               {state.data.zones.map((z) => (
                 <tr key={z.zoneKey} className="border-b">
-                  <td className="py-1 pr-2">{zoneLabel(z.zoneKey)}</td>
+                  <td className="py-1 pr-2">{zoneLabel(z.zoneKey, z.zoneLabel)}</td>
                   <td className="py-1 px-2 text-right">{inr(z.salesUsers)}</td>
                   <td className="py-1 px-2 text-right">{inr(z.redemptions)}</td>
                   <td className="py-1 pl-2 text-right">{inr(z.cards)}</td>
@@ -456,6 +510,29 @@ function ZonesCard({ campaignId }: { campaignId: string }) {
               </tr>
             </tbody>
           </table>
+        )}
+        {state?.status === 'ready' && state.data.brokenChains.total > 0 && (
+          <div className="mt-3 rounded border border-amber-300 bg-amber-50 p-2 text-sm text-amber-900" data-testid="broken-chains" role="status">
+            <p className="font-medium flex items-center gap-1">
+              <UserX className="w-4 h-4" aria-hidden="true" />
+              {state.data.brokenChains.total.toLocaleString('en-IN')} {state.data.brokenChains.total === 1 ? 'person has' : 'people have'} a broken reporting chain
+            </p>
+            <p className="text-xs mt-1">
+              Their cards are drawn with no zone until the chain is fixed in the Employee Hierarchy. Not counted in the rows above.
+            </p>
+            <ul className="mt-1 list-disc pl-5 text-xs">
+              {state.data.brokenChains.items.map((b) => (
+                <li key={b.salesUserId}>
+                  {b.person} — {b.detail}
+                </li>
+              ))}
+            </ul>
+            {state.data.brokenChains.truncated && (
+              <p className="text-xs mt-1">
+                Showing the first {state.data.brokenChains.items.length} of {state.data.brokenChains.total}.
+              </p>
+            )}
+          </div>
         )}
         {state?.status === 'ready' && state.data.forcedOffRatio > 0 && (
           <p className="mt-2 text-xs text-amber-800 flex items-center gap-1">

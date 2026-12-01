@@ -8,8 +8,11 @@
  *  - Excel (OQ-19): HO / Gifsy / MIS always; SALES only at the ZNM and NSM levels (masked like the screen).
  *  - Message counters (§6 rule 4): computed from the LATEST message of each (redemption, channel, kind group) —
  *    a failed link that a resend later replaced is not counted twice. QUEUED older than 2 min = "never sent".
+ *    SENT only means MSG91 accepted it — the delivery receipt decides delivered / read / failed (§10A,
+ *    scratch-delivery-status.ts).
  */
 import { SCRATCH_NEVER_SENT_AFTER_MS } from '../redeem/redeem.rules';
+import { effectiveDelivery, SCRATCH_FAILED_STATUSES, SCRATCH_PROBLEM_STATUSES, type ScratchReceiptState } from '../redeem/scratch-delivery-status';
 import { SCRATCH_SALES_ROLES } from '../scratch.types';
 
 export type ScratchViewerKind = 'SALES' | 'HO' | 'GIFSY' | 'MIS';
@@ -140,7 +143,6 @@ export function maskCards(
 }
 
 export const LINK_KINDS = ['LINK', 'LINK_RESEND'];
-const FAILED_STATUSES = ['FAILED', 'NOT_CONFIGURED', 'INVALID_RECIPIENT'];
 
 export interface MessageIn {
   kind: string;
@@ -150,24 +152,36 @@ export interface MessageIn {
   createdAt: Date;
   sentAt: Date | null;
   attemptedAt: Date | null;
+  /** MessageDeliveryReceipt id (no FK) — the real delivery outcome lives there (§10A). */
+  receiptId?: string | null;
 }
 
 export interface DeliveryOut {
   channel: 'WHATSAPP' | 'SMS';
-  /** SENT / QUEUED (sending) / FAILED / NOT_CONFIGURED / INVALID_RECIPIENT / NEVER_SENT */
+  /** Effective status (scratch-delivery-status.ts): SENT (waiting for report) / SENT_UNTRACKED / DELIVERED / READ /
+   *  QUEUED (sending) / FAILED (send failed or not delivered) / NOT_CONFIGURED / INVALID_RECIPIENT / NEVER_SENT */
   status: string;
   error: string | null;
   at: Date;
   neverSent: boolean;
-  /** true = the outlet did not get the current link on this channel (failed or never sent). */
+  /** true = MSG91 accepted the message but reported it NOT delivered. */
+  deliveryFailed: boolean;
+  /** true = the outlet did not get the current link on this channel (failed, not delivered or never sent). */
   problem: boolean;
 }
 
 const isNeverSent = (status: string, createdAt: Date, now: number) =>
   status === 'QUEUED' && now - createdAt.getTime() > SCRATCH_NEVER_SENT_AFTER_MS;
 
-/** The current link's delivery per channel (the newest LINK / LINK_RESEND row of each channel). */
-export function deliveryOf(messages: MessageIn[], now: number = Date.now()): DeliveryOut[] {
+/**
+ * The current link's delivery per channel (the newest LINK / LINK_RESEND row of each channel), with the delivery
+ * receipt applied. `receipts` = the batch-loaded receipt map (loadReceiptStates); absent ⇒ SENT reads "no report".
+ */
+export function deliveryOf(
+  messages: MessageIn[],
+  now: number = Date.now(),
+  receipts: Map<string, ScratchReceiptState> = new Map(),
+): DeliveryOut[] {
   const out: DeliveryOut[] = [];
   for (const ch of ['WHATSAPP', 'SMS'] as const) {
     const m = messages
@@ -175,13 +189,15 @@ export function deliveryOf(messages: MessageIn[], now: number = Date.now()): Del
       .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0];
     if (!m) continue;
     const neverSent = isNeverSent(m.status, m.createdAt, now);
+    const eff = effectiveDelivery(m, m.receiptId ? receipts.get(m.receiptId) : null, now);
     out.push({
       channel: ch,
-      status: neverSent ? 'NEVER_SENT' : m.status,
-      error: neverSent ? 'Never sent (the send step did not finish). Use Resend to send a new link.' : m.error,
+      status: neverSent ? 'NEVER_SENT' : eff.status,
+      error: neverSent ? 'Never sent (the send step did not finish). Use Resend to send a new link.' : eff.error,
       at: m.sentAt ?? m.attemptedAt ?? m.createdAt,
       neverSent,
-      problem: neverSent || FAILED_STATUSES.includes(m.status),
+      deliveryFailed: eff.deliveryFailed,
+      problem: neverSent || SCRATCH_PROBLEM_STATUSES.includes(eff.status),
     });
   }
   return out;
@@ -192,33 +208,87 @@ export interface MessageCountIn {
   channel: string;
   status: string;
   createdAt: Date;
+  sentAt?: Date | null;
+  /** The scratch row's own error — recognises a PERSISTED "Not delivered: …" after its receipt was deleted. */
+  error?: string | null;
+  /** The message's receiptId and that receipt's status (SQL LEFT JOIN, tenant-scoped) — null when none. */
+  receiptId?: string | null;
+  receiptStatus?: string | null;
 }
 
 export interface MessageCounter {
+  /** Send failed OR MSG91 reported not delivered. */
   failed: number;
+  /** Of `failed`: accepted by MSG91, then reported NOT delivered. */
+  deliveryFailed: number;
   neverSent: number;
   sending: number;
+  /** Accepted by MSG91, tracked, waiting for the delivery report (< 24 h). */
   sent: number;
+  /** Accepted, tracked, but still no delivery report after 24 h — a PROBLEM. */
+  noReport: number;
+  /** Accepted, delivery NOT tracked (delivery reports switched off when it was sent). */
+  untracked: number;
+  /** Accepted, was tracked, but the delivery report has since been removed (receipt retention). */
+  reportGone: number;
+  /** Delivered or read. */
+  delivered: number;
 }
 
+export type MessageCounts = MessageCounter & {
+  byChannel: Record<'WHATSAPP' | 'SMS', MessageCounter>;
+  /** Only LINK / LINK_RESEND — the outlet's link (Needs attention "link" cards + `?delivery=problem`). */
+  link: MessageCounter;
+  /** Only the other kinds (AMOUNT_REVEALED / APPROVED / CREDITED) — the link is not affected. */
+  other: MessageCounter;
+};
+
 /** Counters over the LATEST message of each (redemption, channel, kind group) — the caller's SQL picks those rows. */
-export function countMessages(rows: MessageCountIn[], now: number = Date.now()): MessageCounter & { byChannel: Record<'WHATSAPP' | 'SMS', MessageCounter> } {
-  const zero = (): MessageCounter => ({ failed: 0, neverSent: 0, sending: 0, sent: 0 });
+export function countMessages(rows: MessageCountIn[], now: number = Date.now()): MessageCounts {
+  const zero = (): MessageCounter => ({
+    failed: 0,
+    deliveryFailed: 0,
+    neverSent: 0,
+    sending: 0,
+    sent: 0,
+    noReport: 0,
+    untracked: 0,
+    reportGone: 0,
+    delivered: 0,
+  });
   const total = zero();
   const byChannel = { WHATSAPP: zero(), SMS: zero() };
+  const link = zero();
+  const other = zero();
   for (const r of rows) {
-    const key: keyof MessageCounter = FAILED_STATUSES.includes(r.status)
+    const eff = effectiveDelivery(
+      { status: r.status, error: r.error ?? null, receiptId: r.receiptId ?? null, sentAt: r.sentAt ?? null, createdAt: r.createdAt },
+      r.receiptId && r.receiptStatus ? { status: r.receiptStatus, failureReason: null } : null,
+      now,
+    );
+    const key: Exclude<keyof MessageCounter, 'deliveryFailed'> = SCRATCH_FAILED_STATUSES.includes(eff.status)
       ? 'failed'
-      : r.status === 'QUEUED'
+      : eff.status === 'QUEUED'
         ? isNeverSent(r.status, r.createdAt, now)
           ? 'neverSent'
           : 'sending'
-        : 'sent';
-    total[key]++;
+        : eff.status === 'DELIVERED' || eff.status === 'READ'
+          ? 'delivered'
+          : eff.status === 'NO_REPORT'
+            ? 'noReport'
+            : eff.status === 'SENT_UNTRACKED'
+              ? 'untracked'
+              : eff.status === 'SENT_REPORT_GONE'
+                ? 'reportGone'
+                : 'sent';
     const ch = r.channel === 'SMS' ? 'SMS' : 'WHATSAPP';
-    byChannel[ch][key]++;
+    const group = LINK_KINDS.includes(r.kind) ? link : other;
+    for (const c of [total, byChannel[ch], group]) {
+      c[key]++;
+      if (eff.deliveryFailed) c.deliveryFailed++;
+    }
   }
-  return { ...total, byChannel };
+  return { ...total, byChannel, link, other };
 }
 
 export interface WaitingIn {

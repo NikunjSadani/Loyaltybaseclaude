@@ -13,8 +13,8 @@
  *
  * The hierarchy goes through the SAME code path as the admin "Employee Hierarchy" save
  * (AdminCoreService.saveHierarchyConfig): the `employee_hierarchy` ProgramSetting snapshot + persistHierarchy()
- * with DEOLEO_HIERARCHY codes, in one transaction. SalesUser.zone/region are then stamped (the scratch draw reads
- * the first non-empty zone up the reporting chain).
+ * with DEOLEO_HIERARCHY codes, in one transaction. SalesUser.zone/region are then stamped (reference only — since
+ * 2026-12-01 the scratch draw's zone is the ZNM above the rep, so the two zones here are SCR-ZNM-N and SCR-ZNM-S).
  *
  * GUARD: aborts unless current_database() = 'gifsy_scratch_dev'.
  *
@@ -148,7 +148,7 @@ async function main(): Promise<void> {
     ];
     for (const [code, role, mgr, name, n] of chain) {
       scratchEmps.push(emp(code, role, mgr, name, ph(n), SCRATCH));
-      // Zone is stamped on the ZNM (and below) so every rep's chain resolves to its zone.
+      // Free-text zone stamped for reference only; the scratch zone is the SCR-ZNM-<key> node above each rep.
       zoneOfCode.set(code, { zone: z.zone, region: role === 'ZNM' ? null : z.region });
     }
   }

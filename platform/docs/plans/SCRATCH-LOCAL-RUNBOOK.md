@@ -30,7 +30,8 @@ skipped (same gate), so repeated logins don't 429.
 
 Script: `api/scripts/seed-scratch-local.ts` — idempotent (re-run = refresh), aborts unless
 `current_database() = 'gifsy_scratch_dev'`. It uses the same code path as the admin "Employee Hierarchy" save
-(`employee_hierarchy` snapshot + `persistHierarchy()` with the standard XSR…NSM codes), then stamps `SalesUser.zone`.
+(`employee_hierarchy` snapshot + `persistHierarchy()` with the standard XSR…NSM codes), then stamps `SalesUser.zone`
+(reference only — the scratch zone is the ZNM above each rep, so the two zones are `SCR-ZNM-N` and `SCR-ZNM-S`).
 It does **not** create campaigns, cards or outlets — create those through the app.
 
 ```bash

@@ -1,16 +1,8 @@
-import { ConflictException, Injectable, InternalServerErrorException, NotFoundException } from '@nestjs/common';
+import { ConflictException, Injectable, InternalServerErrorException, Logger, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { loadSalesHierarchy } from '../../sales/sales-hierarchy.loader';
-import { managerChainOf } from '../../sales/sales-hierarchy-access.helper';
-import {
-  cryptoRng,
-  DrawRng,
-  InvalidPoolStateError,
-  normaliseZone,
-  pickDenominations,
-  PoolExhaustedError,
-  UNZONED,
-} from './pick-denominations';
+import { HIERARCHY_MAX_HOPS } from '../../sales/sales-hierarchy-access.helper';
+import { cryptoRng, DrawRng, InvalidPoolStateError, pickDenominations, PoolExhaustedError, UNZONED } from './pick-denominations';
+import { ZONE_LEVEL_CODE, ZoneWalkNode, zoneWalk } from './zone-of';
 
 type Tx = Prisma.TransactionClient;
 
@@ -18,7 +10,7 @@ export interface DrawValuesInput {
   clientId: string;
   campaignId: string;
   clubId: string;
-  /** Already normalised (use `resolveZoneKey` / `normaliseZone`); 'UNZONED' when the rep's chain has no zone. */
+  /** From `resolveZoneKey` — the rep's ZNM SalesUser id; 'UNZONED' when no ZNM is at/above the rep. */
   zoneKey: string;
   /** Number of values to draw (= cards claimed, 1..6). */
   count: number;
@@ -75,6 +67,7 @@ interface PoolRow {
 export class ScratchDrawService {
   /** Test seam: production always uses node:crypto. */
   protected rng: DrawRng = cryptoRng;
+  private readonly logger = new Logger(ScratchDrawService.name);
 
   /** Draw `count` values for one zone of one club. Throws 409 if the pool can't supply them (never a short draw). */
   async drawValues(tx: Tx, input: DrawValuesInput): Promise<DrawValuesResult> {
@@ -153,7 +146,7 @@ export class ScratchDrawService {
       FOR UPDATE`;
     const rows = await tx.scratchCard.findMany({
       where: { id: { in: cardIds }, clientId, campaignId, clubId },
-      select: { id: true, amountPaise: true },
+      select: { id: true, amountPaise: true, zoneKey: true },
     });
     const byId = new Map(rows.map((r) => [r.id, r]));
     const missing = cardIds.filter((id) => !byId.has(id));
@@ -162,7 +155,10 @@ export class ScratchDrawService {
     const valued = rows.filter((r) => r.amountPaise != null);
     if (valued.length === rows.length) {
       const cards = cardIds.map((id) => ({ cardId: id, amountPaise: byId.get(id)!.amountPaise! }));
-      return { cards, totalPaise: cards.reduce((s, c) => s + c.amountPaise, 0n), zoneKey, forcedOffRatio: 0, replay: true };
+      // Replay: the STORED zone key (a snapshot from the original draw) — never the freshly resolved one, which may
+      // differ if the hierarchy changed since.
+      const storedZone = byId.get(cardIds[0])!.zoneKey ?? UNZONED;
+      return { cards, totalPaise: cards.reduce((s, c) => s + c.amountPaise, 0n), zoneKey: storedZone, forcedOffRatio: 0, replay: true };
     }
     if (valued.length > 0) {
       throw new ConflictException(
@@ -184,18 +180,42 @@ export class ScratchDrawService {
   }
 
   /**
-   * Zone of a redemption (design §3.2): the first non-empty `SalesUser.zone` walking from the rep up `reportingTo`
-   * (deleted managers walked through — loadSalesHierarchy includes them), normalised; none ⇒ 'UNZONED'.
+   * Zone of a redemption (design §3.2, owner 2026-12-01): the id of the nearest ZNM-level SalesUser at or above the
+   * rep, walking `reportingTo` through deleted / inactive nodes; none ⇒ 'UNZONED'. `SalesUser.zone` is NOT read.
+   *
+   * Runs inside the redemption transaction, so it reads ONLY the rep's own chain: one recursive query up
+   * `reportingToId`, tenant-scoped at every step (people AND levels), at most HIERARCHY_MAX_HOPS managers deep, and
+   * stopping at the first ZNM — ≤ 21 index lookups instead of loading the whole tenant. The rows are then walked by
+   * the same `zoneWalk` the Zones view uses, so both agree. No `deletedAt` / `isActive` filter (vacant managers and
+   * a vacant ZNM are walked through / counted). A broken chain is logged loudly with the broken edge and is listed in
+   * the Zones view ("broken reporting chain"); the redemption itself still goes ahead as UNZONED.
    */
   async resolveZoneKey(db: Tx, clientId: string, salesUserId: string): Promise<string> {
-    const edges = await loadSalesHierarchy(db, clientId);
-    const chain = [salesUserId, ...managerChainOf(salesUserId, edges)];
-    const zones = await db.salesUser.findMany({ where: { clientId, id: { in: chain } }, select: { id: true, zone: true } });
-    const zoneOf = new Map(zones.map((z) => [z.id, z.zone]));
-    for (const id of chain) {
-      const z = normaliseZone(zoneOf.get(id));
-      if (z !== UNZONED) return z;
+    const rows = await db.$queryRaw<Array<{ id: string; reportingToId: string | null; code: string | null }>>`
+      WITH RECURSIVE chain (id, "reportingToId", code, depth) AS (
+        SELECT su.id, su."reportingToId", hl.code, 0
+        FROM sales_users su
+        LEFT JOIN sales_hierarchy_levels hl ON hl.id = su."hierarchyLevelId" AND hl."clientId" = ${clientId}
+        WHERE su.id = ${salesUserId} AND su."clientId" = ${clientId}
+        UNION ALL
+        SELECT p.id, p."reportingToId", hl.code, c.depth + 1
+        FROM chain c
+        JOIN sales_users p ON p.id = c."reportingToId" AND p."clientId" = ${clientId}
+        LEFT JOIN sales_hierarchy_levels hl ON hl.id = p."hierarchyLevelId" AND hl."clientId" = ${clientId}
+        WHERE c.depth < ${HIERARCHY_MAX_HOPS} AND UPPER(TRIM(COALESCE(c.code, ''))) <> ${ZONE_LEVEL_CODE}
+      )
+      SELECT id, "reportingToId", code FROM chain ORDER BY depth`;
+    const byId = new Map<string, ZoneWalkNode>();
+    for (const r of rows) {
+      if (!byId.has(r.id)) byId.set(r.id, { id: r.id, reportingToId: r.reportingToId, hierarchyLevel: r.code == null ? null : { code: r.code } });
     }
-    return UNZONED;
+    const walk = zoneWalk(salesUserId, byId);
+    if (walk.broken) {
+      this.logger.warn(
+        `Scratch zone: broken reporting chain for sales user ${salesUserId} (tenant ${clientId}) — ${walk.broken.reason} at ` +
+          `${walk.broken.from ?? '(the rep)'} → ${walk.broken.to ?? '(none)'}; drawn as UNZONED. Fix the Employee Hierarchy.`,
+      );
+    }
+    return walk.key;
   }
 }

@@ -21,7 +21,7 @@ import { call, type FundResult } from '@/lib/fund';
 import { jsonToSheetSafe } from '@/lib/xlsx-safe';
 import { formatInrPaise } from '@/lib/money-format';
 import type { ScratchLiveState } from '@/lib/scratch/setup';
-import type { MessageChannel } from '@/lib/scratch/redeem';
+import { deliveryText, statusLabel, type MessageChannel } from '@/lib/scratch/redeem';
 
 export type ScratchProgress = 'LINK_SENT' | 'OPENED' | 'UPI_CAPTURED' | 'SCRATCHING' | 'SCRATCHED';
 export const SCRATCH_PROGRESS: ScratchProgress[] = ['LINK_SENT', 'OPENED', 'UPI_CAPTURED', 'SCRATCHING', 'SCRATCHED'];
@@ -40,10 +40,13 @@ export interface ScratchTxCard {
 
 export interface ScratchTxDelivery {
   channel: MessageChannel;
+  /** Effective delivery status (see MessageStatus in lib/scratch/redeem.ts). */
   status: string;
   error: string | null;
   at: string;
   neverSent: boolean;
+  /** true = MSG91 accepted it but reported it NOT delivered. */
+  deliveryFailed?: boolean;
   problem: boolean;
 }
 
@@ -74,7 +77,10 @@ export interface ScratchTxRow {
   scratchCompletedAt: string | null;
   linkIssuedAt: string;
   linkSendCount: number;
+  /** The rep's Zonal Manager (ZNM) SalesUser id, or 'UNZONED'. */
   zoneKey: string;
+  /** Server label: "Name · CODE" of the ZNM (vacant ⇒ code), "No zone" for UNZONED. */
+  zoneLabel?: string;
   redeemedBy: { id: string; name: string; employeeCode: string; levelCode: string | null; removed: boolean };
   cards: ScratchTxCard[];
   totalAmountPaise: string | null;
@@ -130,10 +136,22 @@ export interface ScratchTxFilters {
 }
 
 interface Counter {
+  /** Send failed OR MSG91 reported not delivered. */
   failed: number;
+  /** Of `failed`: accepted by MSG91, then reported NOT delivered. */
+  deliveryFailed: number;
   neverSent: number;
   sending: number;
+  /** Accepted by MSG91, tracked, waiting for the delivery report (< 24 h). */
   sent: number;
+  /** Accepted, tracked, still no delivery report after 24 h — a problem. */
+  noReport: number;
+  /** Accepted, delivery reports were off when it was sent. */
+  untracked: number;
+  /** Accepted, tracked, but the delivery report has since been removed. */
+  reportGone: number;
+  /** Delivered or read. */
+  delivered: number;
 }
 
 export interface ScratchDashboard {
@@ -156,11 +174,16 @@ export interface ScratchDashboard {
   redemptions: { total: number; pendingLinks: number; byProgress: { progress: ScratchProgress; redemptions: number; cards: number }[] };
   messages: Counter & {
     byChannel: Record<MessageChannel, Counter>;
+    /** The outlet's LINK messages only — what `?delivery=problem` lists. */
+    link: Counter;
+    /** The other outlet messages (amount / approved / credited) — the link is not affected. */
+    other: Counter;
     waiting: { total: number; approval: number; payment: number; approvalCards: number; unpaidCards: number };
     otpFailed: number | null;
   };
   notInList: { redemptions: number; outlets: number };
-  zones: null | { unzonedRedemptions: number; unzonedCards: number; forcedOffRatio: number };
+  /** `zoneLevelLabel` = the tenant's name for the ZNM rung (Bajaj: "ZH") — copy never hardcodes "ZNM". */
+  zones: null | { unzonedRedemptions: number; unzonedCards: number; forcedOffRatio: number; zoneLevelLabel: string };
   removedHolders: {
     total: number;
     byClub: { clubId: string; clubName: string; count: number }[];
@@ -172,12 +195,25 @@ export interface ScratchDashboard {
   };
 }
 
+export type ZoneBreakReason = 'DANGLING' | 'CYCLE' | 'TOO_DEEP';
+
 export interface ScratchZones {
   campaign: { id: string; name: string; code: string };
-  zones: { zoneKey: string; salesUsers: number; redemptions: number; cards: number }[];
+  /** The tenant's name for the ZNM rung (Bajaj: "ZH"). */
+  zoneLevelLabel: string;
+  /** `salesUsers` = ACTIVE, not-removed people in the zone, managers included. */
+  zones: { zoneKey: string; zoneLabel?: string; salesUsers: number; redemptions: number; cards: number }[];
+  /** salesUsers = active people with genuinely no ZNM above; redemptions / cards = every draw stored with no zone. */
   unzoned: { salesUsers: number; redemptions: number; cards: number };
+  /** Active people whose reporting chain is broken (loop / missing manager / too deep) — drawn with no zone. */
+  brokenChains: {
+    total: number;
+    items: { salesUserId: string; person: string; reason: ZoneBreakReason; detail: string }[];
+    truncated: boolean;
+  };
   forcedOffRatio: number;
 }
+
 
 export interface ScratchResendResult {
   allSent: boolean;
@@ -249,10 +285,13 @@ export function humanEnum(code: string | null | undefined): string {
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
-/** The draw zone in plain words — the server's "UNZONED" bucket is "No zone". */
-export function zoneLabel(zoneKey: string | null | undefined): string {
+/**
+ * The draw zone in plain words (zone = the Zonal Manager above the rep): the server's label ("Name · CODE") when
+ * given; the "UNZONED" bucket is "No zone"; otherwise the stored key as-is (never hidden).
+ */
+export function zoneLabel(zoneKey: string | null | undefined, serverLabel?: string | null): string {
   if (!zoneKey || zoneKey === 'UNZONED') return 'No zone';
-  return zoneKey;
+  return serverLabel?.trim() || zoneKey;
 }
 
 export const approvalLabel = (s: string): string => APPROVAL_LABEL[s] ?? humanEnum(s);
@@ -261,18 +300,16 @@ export const payoutLabel = (s: string): string => PAYOUT_LABEL[s] ?? humanEnum(s
 export const APPROVAL_LABEL: Record<string, string> = { PENDING: 'Awaiting approval', APPROVED: 'Approved', REJECTED: 'Rejected' };
 export const PAYOUT_LABEL: Record<string, string> = { NONE: 'Not paid', EXPORTED: 'In a payment file', PAID: 'Paid', FAILED: 'Payment failed' };
 
-const DELIVERY_LABEL: Record<string, string> = {
-  QUEUED: 'Sending…',
-  SENT: 'Sent',
-  FAILED: 'Failed',
-  NOT_CONFIGURED: 'Not set up',
-  INVALID_RECIPIENT: 'Bad number',
-  NEVER_SENT: 'Never sent',
-};
-
+/** The delivery status in plain words (shared with the redeem screen) — "Sent" never implies delivered (§10A). */
 export function deliveryLabel(d: Pick<ScratchTxDelivery, 'status'> | undefined): string {
   if (!d) return 'No message';
-  return DELIVERY_LABEL[d.status] ?? humanEnum(d.status);
+  return statusLabel(d.status);
+}
+
+/** Status + reason: "Failed — Not delivered: Number blocked" (Excel cells, failure lines). */
+export function deliveryCell(d: Pick<ScratchTxDelivery, 'status' | 'error'> | undefined): string {
+  if (!d) return 'No message';
+  return deliveryText(d);
 }
 
 const PROGRESS_TEXT: Record<ScratchProgress, string> = {
@@ -327,9 +364,9 @@ export function exportSheetRows(items: ScratchTxRow[]): Record<string, string | 
       'Redeemed by': `${r.redeemedBy.name}${r.redeemedBy.removed ? ' (removed)' : ''}`,
       'Employee code': r.redeemedBy.employeeCode,
       Level: r.redeemedBy.levelCode ?? '',
-      Zone: zoneLabel(r.zoneKey),
-      'WhatsApp link': deliveryLabel(wa),
-      'SMS link': deliveryLabel(sms),
+      Zone: zoneLabel(r.zoneKey, r.zoneLabel),
+      'WhatsApp link': deliveryCell(wa),
+      'SMS link': deliveryCell(sms),
       'Links sent': r.linkSendCount,
       ...(withFlags
         ? { 'Possible self-dealing': r.flags?.length ? r.flags.map((f) => `${riskFlagLabel(f.code)} — ${f.message}`).join(' | ') : 'None' }

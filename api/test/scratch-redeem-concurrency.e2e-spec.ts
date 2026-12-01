@@ -36,6 +36,7 @@ d(`Scratch redemption × real Postgres (W5) [${MODE ?? 'skipped'}]`, () => {
   let prisma: PrismaClient;
   let svc: ScratchRedeemService;
   let sentLinks: string[];
+  let sendSmsMock: jest.Mock;
   const T = `scr${rid()}`;
   let campaignId: string;
   let clubA: string;
@@ -72,6 +73,7 @@ d(`Scratch redemption × real Postgres (W5) [${MODE ?? 'skipped'}]`, () => {
       sendOtp: jest.fn(async () => ({ requestId: null })),
       sendSms: jest.fn(async () => ({ requestId: `sms-${rid()}` })),
     };
+    sendSmsMock = msg91.sendSms;
     const messenger = new ScratchMessengerService(prisma as unknown as PrismaService, notifications as never, msg91 as never);
     svc = new ScratchRedeemService(prisma as unknown as PrismaService, msg91 as never, new ScratchDrawService(), messenger);
 
@@ -83,19 +85,21 @@ d(`Scratch redemption × real Postgres (W5) [${MODE ?? 'skipped'}]`, () => {
         },
       });
     }
-    const level = await prisma.salesHierarchyLevel.create({ data: { clientId: T, code: 'L', name: 'Level', level: 1 } });
+    // Zone = the ZNM above the rep (owner 2026-12-01) — `SalesUser.zone` is set on reps to prove it is IGNORED.
+    const level = await prisma.salesHierarchyLevel.create({ data: { clientId: T, code: 'XSR', name: 'Rep', level: 1 } });
+    const znmLevel = await prisma.salesHierarchyLevel.create({ data: { clientId: T, code: 'ZNM', name: 'Zonal head', level: 5 } });
     const mk = async (key: 'r1' | 'r2' | 'mgr', parent: string | null, zone: string | null, role = 'SALES_ISR') => {
       const userId = `u_${key}_${rid()}`;
       await prisma.user.create({ data: { id: userId, clientId: T, phone: `7${rid()}`, name: key, role: role as never, status: 'ACTIVE' } });
       const row = await prisma.salesUser.create({
-        data: { clientId: T, userId, hierarchyLevelId: level.id, employeeCode: `E-${key}`, reportingToId: parent, zone },
+        data: { clientId: T, userId, hierarchyLevelId: key === 'mgr' ? znmLevel.id : level.id, employeeCode: `E-${key}`, reportingToId: parent, zone },
       });
       su[key] = row.id;
       rep[key] = { sub: userId, role, clientId: T, phone: '', name: key };
     };
-    await mk('mgr', null, 'North', 'SALES_ASM');
-    await mk('r1', su.mgr, null);
-    await mk('r2', null, null);
+    await mk('mgr', null, null, 'SALES_ASM');
+    await mk('r1', su.mgr, 'EAST');
+    await mk('r2', null, 'NORTH'); // no ZNM above ⇒ UNZONED despite the free-text zone
     otherTenantRep = { ...rep.r1, clientId: `${T}b` };
 
     const admin = await prisma.user.create({ data: { clientId: T, phone: `6${rid()}`, name: 'Gifsy', role: 'GIFSY_ADMIN' } });
@@ -184,12 +188,13 @@ d(`Scratch redemption × real Postgres (W5) [${MODE ?? 'skipped'}]`, () => {
     expect(res.replayed).toBe(false);
     expect(res.redemption).toMatchObject({ outletCode: '100001', inList: false, cardCount: 2, casesBefore: '0', casesAfter: '25', ref: 'SC-PL25-000001' });
     expect(res.allSent).toBe(true);
-    expect(res.messages.map((m) => m.status)).toEqual(['SENT', 'SENT']);
+    // Accepted by MSG91, delivery tracking off in this harness ⇒ "sent, no delivery report" — never "delivered" (§10A).
+    expect(res.messages.map((m) => m.status)).toEqual(['SENT_UNTRACKED', 'SENT_UNTRACKED']);
     expect(JSON.stringify(res, (_k, v) => (typeof v === 'bigint' ? v.toString() : v))).not.toMatch(/amount/i); // D1′: no amount to SALES
 
     const red = await prisma.scratchRedemption.findFirstOrThrow({ where: { id: res.redemption.id }, include: { cards: true, messages: true, outlet: true } });
-    expect(red.cards.every((c) => c.status === 'ISSUED' && c.amountPaise != null && c.approvalStatus === 'PENDING' && c.zoneKey === 'NORTH')).toBe(true);
-    expect(red.zoneKey).toBe('NORTH'); // r1 has no zone; walked up to the manager
+    expect(red.cards.every((c) => c.status === 'ISSUED' && c.amountPaise != null && c.approvalStatus === 'PENDING' && c.zoneKey === su.mgr)).toBe(true);
+    expect(red.zoneKey).toBe(su.mgr); // r1's zone = the ZNM above them (its SalesUser id)
     expect(red.outlet).toMatchObject({ boundMobile: mobile, cardsIssued: 2, clubId: clubA, inList: false });
     expect(red.messages).toHaveLength(2);
     for (const m of red.messages) {
@@ -201,7 +206,7 @@ d(`Scratch redemption × real Postgres (W5) [${MODE ?? 'skipped'}]`, () => {
     expect(link.startsWith('http://localhost:3000/sc/')).toBe(true);
     expect(hashLinkToken(link.split('/sc/')[1])).toBe(red.linkTokenHash);
     const audit = await prisma.auditLog.findFirstOrThrow({ where: { entityType: 'ScratchRedemption', entityId: red.id, action: 'CREATE' } });
-    expect(audit.metadata).toMatchObject({ forcedOffRatio: expect.any(Number), zoneKey: 'NORTH' });
+    expect(audit.metadata).toMatchObject({ forcedOffRatio: expect.any(Number), zoneKey: su.mgr });
     await poolInvariant();
   });
 
@@ -243,6 +248,14 @@ d(`Scratch redemption × real Postgres (W5) [${MODE ?? 'skipped'}]`, () => {
     await poolInvariant();
     const refs = await prisma.scratchRedemption.findMany({ where: { campaignId }, select: { ref: true } });
     expect(new Set(refs.map((r) => r.ref)).size).toBe(refs.length);
+    // Zone = the ZNM above the rep: r1 (under the ZNM) and r2 (no ZNM above, free-text zone ignored) tally separately.
+    const byRep = await prisma.scratchRedemption.findMany({
+      where: { campaignId, redeemedBySalesUserId: { in: [su.r1, su.r2] } },
+      select: { redeemedBySalesUserId: true, zoneKey: true },
+    });
+    for (const r of byRep) expect(r.zoneKey).toBe(r.redeemedBySalesUserId === su.r1 ? su.mgr : 'UNZONED');
+    const zoneKeys = new Set((await prisma.scratchZoneDraw.findMany({ where: { campaignId }, select: { zoneKey: true } })).map((t) => t.zoneKey));
+    expect(zoneKeys).toEqual(new Set([su.mgr, 'UNZONED']));
   });
 
   it('a used OTP cannot redeem again (single use)', async () => {
@@ -299,7 +312,7 @@ d(`Scratch redemption × real Postgres (W5) [${MODE ?? 'skipped'}]`, () => {
     await expect(svc.resend(otherTenantRep, before.id, {})).rejects.toThrow(NotFoundException);
     const res = await svc.resend(rep.mgr, before.id, { channels: ['WHATSAPP'] }, 'http://localhost:3000');
     expect(res.messages).toHaveLength(1);
-    expect(res.messages[0]).toMatchObject({ kind: 'LINK_RESEND', channel: 'WHATSAPP', status: 'SENT' });
+    expect(res.messages[0]).toMatchObject({ kind: 'LINK_RESEND', channel: 'WHATSAPP', status: 'SENT_UNTRACKED' });
     const after = await prisma.scratchRedemption.findFirstOrThrow({ where: { id: before.id } });
     expect(after.linkTokenHash).not.toBe(before.linkTokenHash);
     expect(after.publicAttempts).toBe(7); // owner: the UPI wrong-attempt lock is NOT reset by a resend
@@ -445,5 +458,42 @@ d(`Scratch redemption × real Postgres (W5) [${MODE ?? 'skipped'}]`, () => {
     expect(JSON.stringify(mine)).not.toMatch(/amount/i);
     expect(mine.items[0].delivery.map((x) => x.channel).sort()).toEqual(['SMS', 'WHATSAPP']);
     await poolInvariant();
+  });
+
+  it('SMS delivery receipt (§10A): crqid receipt written, then the delivery report decides what the rep sees', async () => {
+    const prev = process.env.DELIVERY_RECEIPTS_ENABLED;
+    process.env.DELIVERY_RECEIPTS_ENABLED = 'true';
+    try {
+      const mobile = nextMobile();
+      const res = await submit(rep.r2, '930001', mobile, '10');
+      // WhatsApp: the (mocked) shared sender returned no receipt ⇒ no report; SMS: our own receipt ⇒ waiting for the report.
+      expect(res.messages.map((m) => [m.channel, m.status])).toEqual([
+        ['WHATSAPP', 'SENT_UNTRACKED'],
+        ['SMS', 'SENT'],
+      ]);
+      expect(res.allSent).toBe(true);
+      const sms = await prisma.scratchMessage.findFirstOrThrow({ where: { redemptionId: res.redemption.id, channel: 'SMS' } });
+      expect(sms.receiptId).toBeTruthy();
+      const receipt = await prisma.messageDeliveryReceipt.findUniqueOrThrow({ where: { id: sms.receiptId! } });
+      expect(receipt).toMatchObject({ clientId: T, channel: 'SMS', eventKey: 'scratch.link', recipientPhone: mobile, status: 'SENT' });
+      expect(receipt.crqid).toMatch(/^[0-9a-f]{32}$/);
+      expect(JSON.stringify(receipt)).not.toContain('/sc/'); // never the link
+      const smsCall = sendSmsMock.mock.calls.at(-1)!;
+      expect(smsCall[3]).toMatchObject({ crqid: receipt.crqid });
+
+      // The shared MSG91 DLR webhook marks it FAILED ⇒ the rep's list says so, with the reason.
+      await prisma.messageDeliveryReceipt.update({ where: { id: receipt.id }, data: { status: 'FAILED', failureReason: 'Number blocked by operator' } });
+      const mine = await svc.mine(rep.r2, campaignId, { limit: 100 });
+      const row = mine.items.find((i) => i.id === res.redemption.id)!;
+      expect(row.delivery.find((x) => x.channel === 'SMS')).toMatchObject({ status: 'FAILED', error: 'Not delivered: Number blocked by operator', deliveryFailed: true });
+
+      // …and DELIVERED reads "Delivered".
+      await prisma.messageDeliveryReceipt.update({ where: { id: receipt.id }, data: { status: 'DELIVERED', failureReason: null } });
+      const again = (await svc.mine(rep.r2, campaignId, { limit: 100 })).items.find((i) => i.id === res.redemption.id)!;
+      expect(again.delivery.find((x) => x.channel === 'SMS')).toMatchObject({ status: 'DELIVERED', deliveryFailed: false });
+    } finally {
+      if (prev === undefined) delete process.env.DELIVERY_RECEIPTS_ENABLED;
+      else process.env.DELIVERY_RECEIPTS_ENABLED = prev;
+    }
   });
 });

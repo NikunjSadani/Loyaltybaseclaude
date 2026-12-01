@@ -112,6 +112,28 @@ describe('Excel export rows', () => {
     expect(rows).toHaveLength(2);
     expect(rows[0]).toMatchObject({ 'Card number': 'PL-AAAAAAAA', Amount: '₹50.00', 'In outlet list': 'NOT IN LIST', 'Redeemed by': 'Asha (removed)', 'SMS link': 'Never sent' });
     expect(rows[1]).toMatchObject({ 'Card number': 'PL-BBBBBBBB', Amount: HIDDEN_AMOUNT_LABEL, 'Scratched on (IST)': 'Not yet' });
+    // "Sent" in the file never implies delivered (§10A).
+    expect(rows[0]['WhatsApp link']).toBe('Sent — waiting for delivery report');
+  });
+
+  it('Excel link columns carry the REAL delivery status: delivered / read / not delivered with the reason', () => {
+    const rows = exportSheetRows([
+      txRow({
+        delivery: [
+          { channel: 'WHATSAPP', status: 'READ', error: null, at: '2026-12-01T05:00:00.000Z', neverSent: false, problem: false },
+          { channel: 'SMS', status: 'FAILED', error: 'Not delivered: Number blocked', at: '2026-12-01T05:00:00.000Z', neverSent: false, deliveryFailed: true, problem: true },
+        ],
+      }),
+    ]);
+    expect(rows[0]).toMatchObject({ 'WhatsApp link': 'Read', 'SMS link': 'Failed — Not delivered: Number blocked' });
+  });
+
+  it('Zone column = the ZNM label from the server (owner 2026-12-01), "No zone" for UNZONED', () => {
+    const rows = exportSheetRows([
+      txRow({ zoneKey: 'su-znm-n', zoneLabel: 'Test ZNM North · PLD-ZNM' }),
+      txRow({ id: 'r2', ref: 'SC-DIW-000002', zoneKey: 'UNZONED', zoneLabel: 'No zone' }),
+    ]);
+    expect(rows.map((r) => r.Zone)).toEqual(['Test ZNM North · PLD-ZNM', 'Test ZNM North · PLD-ZNM', 'No zone', 'No zone']);
   });
 
   it('outlet mobile goes in full (owner decision 2026-11-30, plan §2)', () => {
@@ -214,5 +236,9 @@ describe('plain words (UI/UX audit)', () => {
     expect(r.deliveryLabel({ status: 'RATE_LIMITED' })).toBe('Rate limited');
     expect(r.zoneLabel('UNZONED')).toBe('No zone');
     expect(r.zoneLabel('NORTH')).toBe('NORTH');
+    // zone = the ZNM above the rep: the server label wins over the raw id; UNZONED is always "No zone"
+    expect(r.zoneLabel('su-znm-n', 'Test ZNM North · PLD-ZNM')).toBe('Test ZNM North · PLD-ZNM');
+    expect(r.zoneLabel('UNZONED', 'anything')).toBe('No zone');
+    expect(r.zoneLabel('su-znm-n', '')).toBe('su-znm-n');
   });
 });

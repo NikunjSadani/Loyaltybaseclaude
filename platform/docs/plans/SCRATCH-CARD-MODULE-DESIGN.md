@@ -288,11 +288,32 @@ same DB transaction as the change (fixes D14).
 - Deficit `D[a] = p[a]·n − d[a]`, compared exactly as BigInt `T[a]·n − d[a]·ΣT` (no floats).
 
 ### 3.2 Zone of the redemption
-`zoneKey = normaliseZone(first non-empty SalesUser.zone walking from the redeeming rep up reportingTo)` using
-`managerChainOf` (`api/src/sales/sales-hierarchy-access.helper.ts:142`, deleted managers walked through).
-`normaliseZone` = trim, collapse spaces, upper-case. No zone found ⇒ `'UNZONED'`. The setup screen shows the
-distinct zone keys of the tenant's sales users with counts **and the live count of draws made under `UNZONED`**
-(also on the dashboard for HO/Gifsy), so a missing zone is visible before and during the campaign.
+**Owner decision 2026-12-01 — zone = the Zonal Manager (ZNM) above the rep.** `zoneKey` = the id of the nearest
+SalesUser AT or ABOVE the redeeming rep (walking `reportingToId`, soft-deleted / inactive nodes included and walked
+through) whose hierarchy level **code** is `ZNM` (the code, never the display label — tenants rename labels). A vacant
+ZNM position (deleted / inactive node) still counts as the zone. No ZNM at/above (an NSM, a rep straight under the
+NSM) ⇒ `'UNZONED'` ("No zone"). Free-text `SalesUser.zone` is **not read** (nothing in the product writes it; no
+fallback). One walk, `zoneWalk` in `api/src/scratch/draw/zone-of.ts`, used by both:
+- **the draw** (`ScratchDrawService.resolveZoneKey`, inside the redemption transaction): ONE `WITH RECURSIVE` query up
+  the rep's own chain — people AND hierarchy levels joined by `clientId` at every step, at most `HIERARCHY_MAX_HOPS`
+  (20) managers above the rep, stopping at the first ZNM — never a whole-tenant load while the redemption holds its
+  locks;
+- **the Zones view** (whole-tenant read, report-time): the same walk in memory; a level row of another tenant is
+  dropped (`tenantScopedWalkNode`) so both agree (proven on real Postgres: `api/test/scratch-zone.e2e-spec.ts`).
+
+**Broken reporting chain** (a loop, a manager not in this tenant, or more than 20 managers above): the redemption still
+goes ahead as `UNZONED`, but it is never silent — the draw logs a warning naming the rep and the broken edge, and the
+Zones view lists every active person with a broken chain separately (name · code + the broken link in plain words),
+NOT inside the "No zone" people count.
+
+The key is stored as before on `ScratchRedemption.zoneKey` / `ScratchCard.zoneKey` / `ScratchZoneDraw.zoneKey` (plain
+strings — no migration). It is a **snapshot**: fixing the hierarchy later only affects redemptions made after the fix
+(a replay returns the cards' stored key, never a freshly resolved one). Display label = the ZNM's "Name · employee
+code" (vacant ⇒ the code alone); a stored key that is not a ZNM id (a pre-2026-12-01 free-text key) is shown as-is.
+Copy names the rung by the **tenant's label** (`rungDisplayLabel(clientId, 'ZNM')` — Bajaj: "ZH"), sent by the API as
+`zoneLevelLabel`. The Zones view lists one row per ZNM with **active people (managers included; inactive / removed not
+counted)** **and the live count of draws made under `UNZONED`** (also on the dashboard for HO/Gifsy, whose tile says
+a fix helps future redemptions only), so a missing ZNM is visible before and during the campaign.
 
 ### 3.3 Pseudo-code (inside the redemption transaction, after the cards are claimed — §4.3 step 8)
 
@@ -962,6 +983,46 @@ B5b → B6 → B7.
 - Flag-off scratch routes answer 404 "Scratch cards are not switched on for this brand."
 - W5 contract: mint tokens via `public/link-token.ts`, write `bodyVarsRef.linkTokenHash`, reset `publicAttempts` on
   rotation, drain QUEUED AMOUNT_REVEALED outbox rows.
+- **Real delivery status for outlet messages (owner 2026-12-01, staging finding):** `ScratchMessage.status = SENT` only
+  means MSG91 *accepted* the request. Every screen now shows an **effective status** from
+  `redeem/scratch-delivery-status.ts`: scratch row + its shared `MessageDeliveryReceipt` (read-only, ONE batched
+  `clientId`-scoped read per list; SQL `LEFT JOIN … AND d."clientId" = $clientId` for the dashboard counters and the
+  "link not delivered" filter). SENT + receipt QUEUED/SENT ⇒ "Sent — waiting for delivery report"; DELIVERED ⇒
+  "Delivered"; READ ⇒ "Read"; receipt FAILED ⇒ "Failed — Not delivered: <scrubbed reason>" (counts as failed + a
+  problem + Needs attention). Other statuses unchanged.
+  **SMS** now writes its own receipt (module-local copy of `scheme-notify`'s pattern: QUEUED receipt + fresh 32-hex crqid
+  → `sendSms(…, { crqid })` → SENT / FAILED; eventKey `scratch.link` / `scratch.linkResend`) and stores `receiptId`;
+  WhatsApp already did via `sendTrackedWhatsappTemplate`. Both obey the shared `DELIVERY_RECEIPTS_ENABLED` gate (OFF on
+  staging and prod today) — while it is off no receipts exist. `amountMessageSentAt` still marks the send attempt. No
+  schema change; shared notifications code (incl. the webhook) untouched.
+  **Audit fixes (2026-12-01):**
+  - *Not-delivered survives receipt retention.* The shared 90-day retention job deletes receipts; a "not delivered" must
+    not turn back into "Sent". `persistDeliveryFailures` copies a terminal FAILED receipt onto the scratch row
+    (`status FAILED`, `error "Not delivered: <scrubbed reason>"`, guarded `updateMany … where status='SENT'`,
+    tenant-scoped, one write per distinct reason, never throws). Runs after the batched receipt read in the
+    list / export / redeem views and the dashboard counters, plus an hourly cross-tenant sweep in `ScratchMessenger`
+    (`sweepDeliveryFailures`: join `d."clientId" = m."clientId"`, batch 1,000) for rows nobody opens. A persisted row
+    (`FAILED` + receiptId + "Not delivered:" prefix) keeps `deliveryFailed`; the SQL filter/counters already count
+    status FAILED. Receipt FAILED is terminal in the shared state machine, so this never hides a later delivery.
+    No enum value / migration added.
+  - *Report gone vs never tracked.* SENT with no receiptId ⇒ `SENT_UNTRACKED` "Sent — delivery not tracked"; receiptId
+    set but receipt missing (deleted / other tenant) ⇒ `SENT_REPORT_GONE` "Sent — delivery report no longer available".
+    Neither is a problem.
+  - *No report after 24 h.* Receipt still QUEUED/SENT ≥ `SCRATCH_NO_REPORT_AFTER_MS` (24 h) after `sentAt` (else
+    `createdAt`) ⇒ `NO_REPORT` "No delivery report after 24 h" — a PROBLEM everywhere: row `problem`, `?delivery=problem`
+    (raw SQL `COALESCE(m."sentAt", m."createdAt") <= now-24h`), Needs attention, dashboard `noReport` counter, export.
+    Known edge: if such a receipt is later deleted by retention, the row falls back to "report no longer available".
+  - *Honest copy when tracking is off.* If every accepted channel is untracked, the redeem banner and the Transactions
+    resend line say "Delivery reports are not switched on, so delivery can't be confirmed here." (never "confirmed when
+    the report arrives"). Dashboard "Messages to outlets" columns: Delivered · Sent — waiting for report · No report
+    after 24 h · Sent — not tracked · (Report expired, only when > 0) · Sending · Failed · Never sent.
+  - *Link vs other messages.* Dashboard counters carry `link` (LINK/LINK_RESEND) and `other` (AMOUNT_REVEALED /
+    APPROVED / CREDITED). The Needs attention "link message failed / no report / never sent" cards count `link` only —
+    the same set "See them" (`?delivery=problem`) lists; other-kind problems get their own "outlet update did not reach
+    the outlet" card (no list; the link is not affected).
+  - *Send accepted but the final write failed.* `deliverOne` keeps the provider result; if `finish()` throws, the
+    fallback write (guarded on QUEUED) records THAT outcome — SENT + receiptId + requestId, or the provider failure +
+    receiptId — instead of "Send error" with an orphan receipt.
 
 ## 11. Open questions (genuinely undecided — nothing below is built until the owner answers)
 
@@ -1039,8 +1100,9 @@ resolved by a decision or a design fix.
    never scratched (owner) — the outlet may learn amounts outside the scratch experience.
 5. **[OPEN] D2′ zone balancing vs predictability:** ±1-card guarantee proven for ≤ 3 amounts per club, test-verified
    for 4–6. Top-ups (M7) re-weight the target mid-campaign.
-6. **[OPEN] Zone quality:** free-text `SalesUser.zone`; spelling variants split a zone. Zones view + live UNZONED
-   count must be reviewed with the hierarchy file (I2).
+6. **[RESOLVED — owner 2026-12-01] Zone quality:** zone = the ZNM above the rep in the sales hierarchy (§3.2) — no
+   free text, so no spelling variants. Reps with no ZNM above show under "No zone" (Zones view + live UNZONED count);
+   the fix is to add the missing ZNM in the Employee Hierarchy.
 7. **[OPEN] Public rate limiting:** IP throttling ineffective behind the rewrite; 128-bit tokens + per-token
    counters. A token-keyed throttle is ⚠️P, not approved.
 8. **[ACCEPTED — D22′] Menus-only hiding:** scratch-only staff can still call other modules' APIs of their own

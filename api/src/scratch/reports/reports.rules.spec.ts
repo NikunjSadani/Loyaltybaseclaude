@@ -119,13 +119,42 @@ describe('deliveryOf — latest LINK / LINK_RESEND message per channel', () => {
       NOW,
     );
     expect(d).toEqual([
-      expect.objectContaining({ channel: 'WHATSAPP', status: 'SENT', neverSent: false, problem: false }),
+      // No receipt ⇒ accepted by MSG91 but no delivery report — never "delivered".
+      expect.objectContaining({ channel: 'WHATSAPP', status: 'SENT_UNTRACKED', neverSent: false, problem: false }),
       expect.objectContaining({ channel: 'SMS', status: 'NEVER_SENT', neverSent: true, problem: true }),
     ]);
   });
   it('a recent QUEUED row is still "sending", not a problem', () => {
     const d = deliveryOf([{ kind: 'LINK', channel: 'SMS', status: 'QUEUED', error: null, createdAt: ago(10_000), sentAt: null, attemptedAt: null }], NOW);
     expect(d[0]).toMatchObject({ status: 'QUEUED', neverSent: false, problem: false });
+  });
+  it('applies the delivery receipt: delivered / waiting / NOT delivered (a problem, with the reason)', () => {
+    const row = (channel: string, receiptId: string) => ({
+      kind: 'LINK', channel, status: 'SENT', error: null, createdAt: ago(60_000), sentAt: ago(59_000), attemptedAt: ago(60_000), receiptId,
+    });
+    const receipts = new Map([
+      ['rw', { status: 'READ', failureReason: null }],
+      ['rs', { status: 'FAILED', failureReason: 'DLT template mismatch' }],
+    ]);
+    const d = deliveryOf([row('WHATSAPP', 'rw'), row('SMS', 'rs')], NOW, receipts);
+    expect(d[0]).toMatchObject({ channel: 'WHATSAPP', status: 'READ', problem: false, deliveryFailed: false });
+    expect(d[1]).toMatchObject({ channel: 'SMS', status: 'FAILED', problem: true, deliveryFailed: true, error: 'Not delivered: DLT template mismatch' });
+    const waiting = deliveryOf([row('SMS', 'rq')], NOW, new Map([['rq', { status: 'SENT', failureReason: null }]]));
+    expect(waiting[0]).toMatchObject({ status: 'SENT', problem: false });
+  });
+  it('a receipt still QUEUED/SENT more than 24 h after sentAt ⇒ NO_REPORT, a problem', () => {
+    const old = { kind: 'LINK', channel: 'SMS', status: 'SENT', error: null, createdAt: ago(25 * 3_600_000), sentAt: ago(25 * 3_600_000), attemptedAt: null, receiptId: 'rq' };
+    const d = deliveryOf([old], NOW, new Map([['rq', { status: 'SENT', failureReason: null }]]));
+    expect(d[0]).toMatchObject({ status: 'NO_REPORT', problem: true, deliveryFailed: false });
+  });
+  it('receipt gone ⇒ SENT_REPORT_GONE (not a problem); persisted "Not delivered" stays a problem', () => {
+    const base = { kind: 'LINK', channel: 'SMS', error: null, createdAt: ago(60_000), sentAt: ago(59_000), attemptedAt: null, receiptId: 'gone' };
+    expect(deliveryOf([{ ...base, status: 'SENT' }], NOW)[0]).toMatchObject({ status: 'SENT_REPORT_GONE', problem: false });
+    expect(deliveryOf([{ ...base, status: 'FAILED', error: 'Not delivered: blocked' }], NOW)[0]).toMatchObject({
+      status: 'FAILED',
+      problem: true,
+      deliveryFailed: true,
+    });
   });
 });
 
@@ -142,16 +171,63 @@ describe('countMessages — failed / never sent from the latest message of each 
       ],
       NOW,
     );
-    expect(c).toEqual({
-      failed: 3,
-      neverSent: 1,
-      sending: 1,
-      sent: 1,
-      byChannel: {
-        WHATSAPP: { failed: 2, neverSent: 0, sending: 1, sent: 1 },
-        SMS: { failed: 1, neverSent: 1, sending: 0, sent: 0 },
-      },
+    const z = { failed: 0, deliveryFailed: 0, neverSent: 0, sending: 0, sent: 0, noReport: 0, untracked: 0, reportGone: 0, delivered: 0 };
+    expect(c).toMatchObject({ failed: 3, deliveryFailed: 0, neverSent: 1, sending: 1, sent: 0, untracked: 1, delivered: 0 });
+    expect(c.byChannel).toEqual({
+      WHATSAPP: { ...z, failed: 2, sending: 1, untracked: 1 },
+      SMS: { ...z, failed: 1, neverSent: 1 },
     });
+  });
+  it('uses the delivery receipt: DELIVERED/READ ⇒ delivered; receipt FAILED ⇒ failed (and deliveryFailed); pending ⇒ waiting; none ⇒ untracked', () => {
+    const c = countMessages(
+      [
+        { kind: 'LINK', channel: 'WHATSAPP', status: 'SENT', createdAt: ago(1000), receiptId: 'a', receiptStatus: 'READ' },
+        { kind: 'LINK', channel: 'SMS', status: 'SENT', createdAt: ago(1000), receiptId: 'b', receiptStatus: 'DELIVERED' },
+        { kind: 'AMOUNT_REVEALED', channel: 'WHATSAPP', status: 'SENT', createdAt: ago(1000), receiptId: 'c', receiptStatus: 'FAILED' },
+        { kind: 'APPROVED', channel: 'WHATSAPP', status: 'SENT', createdAt: ago(1000), receiptId: 'd', receiptStatus: 'SENT' },
+        { kind: 'CREDITED', channel: 'WHATSAPP', status: 'SENT', createdAt: ago(1000), receiptId: null, receiptStatus: null },
+      ],
+      NOW,
+    );
+    expect(c).toMatchObject({ delivered: 2, failed: 1, deliveryFailed: 1, sent: 1, untracked: 1 });
+    expect(c.byChannel.WHATSAPP).toMatchObject({ failed: 1, deliveryFailed: 1, sent: 1, untracked: 1, delivered: 1 });
+    expect(c.byChannel.SMS.delivered).toBe(1);
+  });
+  it('splits "not tracked" from "report expired" and counts "no report after 24 h" as its own problem', () => {
+    const c = countMessages(
+      [
+        { kind: 'LINK', channel: 'WHATSAPP', status: 'SENT', createdAt: ago(25 * 3_600_000), sentAt: ago(25 * 3_600_000), receiptId: 'a', receiptStatus: 'SENT' },
+        { kind: 'LINK', channel: 'SMS', status: 'SENT', createdAt: ago(23 * 3_600_000), sentAt: ago(23 * 3_600_000), receiptId: 'b', receiptStatus: 'QUEUED' },
+        { kind: 'LINK', channel: 'SMS', status: 'SENT', createdAt: ago(1000), receiptId: 'gone', receiptStatus: null },
+        { kind: 'APPROVED', channel: 'WHATSAPP', status: 'SENT', createdAt: ago(30 * 3_600_000), receiptId: 'c', receiptStatus: 'QUEUED' },
+      ],
+      NOW,
+    );
+    expect(c).toMatchObject({ noReport: 2, sent: 1, reportGone: 1, untracked: 0, failed: 0 });
+    expect(c.link).toMatchObject({ noReport: 1, sent: 1, reportGone: 1 });
+    expect(c.other).toMatchObject({ noReport: 1 });
+  });
+  it('a PERSISTED "Not delivered" row (receipt since deleted) still counts as failed + deliveryFailed', () => {
+    const c = countMessages(
+      [{ kind: 'LINK', channel: 'SMS', status: 'FAILED', error: 'Not delivered: blocked', createdAt: ago(1000), receiptId: 'gone', receiptStatus: null }],
+      NOW,
+    );
+    expect(c).toMatchObject({ failed: 1, deliveryFailed: 1 });
+    expect(c.link).toMatchObject({ failed: 1, deliveryFailed: 1 });
+  });
+  it('link messages and the other kinds (amount / approved / credited) are counted separately', () => {
+    const c = countMessages(
+      [
+        { kind: 'LINK', channel: 'WHATSAPP', status: 'FAILED', createdAt: ago(1000) },
+        { kind: 'LINK_RESEND', channel: 'SMS', status: 'QUEUED', createdAt: ago(300_000) },
+        { kind: 'AMOUNT_REVEALED', channel: 'WHATSAPP', status: 'FAILED', createdAt: ago(1000) },
+        { kind: 'CREDITED', channel: 'WHATSAPP', status: 'NOT_CONFIGURED', createdAt: ago(1000) },
+      ],
+      NOW,
+    );
+    expect(c.failed).toBe(3);
+    expect(c.link).toMatchObject({ failed: 1, neverSent: 1 });
+    expect(c.other).toMatchObject({ failed: 2, neverSent: 0 });
   });
 });
 

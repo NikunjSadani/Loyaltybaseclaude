@@ -27,6 +27,7 @@ import CampaignDetailPage from '../[campaignId]/page';
 import CampaignsPage from '../page';
 import ClubsPage from '../../clubs/[campaignId]/page';
 import TemplatesPage from '../../templates/[campaignId]/page';
+import { DEFAULT_GRADIENT } from '@/app/sc/[token]/theme';
 
 const campaign = {
   id: 'c1', code: 'PL25', name: 'Pladis 25', startsAt: '2026-11-30T18:30:00.000Z', endsAt: '2026-12-31T18:29:59.999Z',
@@ -134,6 +135,17 @@ describe('templates', () => {
     expect(body.settings.whatsapp.link).toEqual({ templateName: 'scratch_link', bodyVars: ['outletName', 'link'] });
     expect(body.settings.sms.link).toEqual({ dltTemplateId: 'sms-1', registeredUrlPrefix: 'https://pladisindia.gifsy.in/sc/', vars: { var1: 'link' } });
     expect(await screen.findByText('Templates and look saved.')).toBeInTheDocument();
+  });
+
+  it('SP5b saves the untouched default gradient (switch-on needs a saved gradient — staging 2026-12-01)', async () => {
+    routes.push((u, i) => (u === '/api/scratch/setup/campaigns/c1' && !i?.method ? ok(detail()) : undefined));
+    routes.push((u, i) => (u === '/api/scratch/setup/campaigns/c1' && i?.method === 'PATCH' ? ok(campaign) : undefined));
+    render(<TemplatesPage />);
+    await screen.findByLabelText('MSG91 OTP template id');
+    fireEvent.click(screen.getByRole('button', { name: /Save templates/ }));
+    await waitFor(() => expect(fetchMock.mock.calls.some((c) => c[1]?.method === 'PATCH')).toBe(true));
+    const body = JSON.parse(String((fetchMock.mock.calls.find((c) => c[1]?.method === 'PATCH')![1] as RequestInit).body));
+    expect(body.settings.gradient).toEqual(DEFAULT_GRADIENT);
   });
 });
 

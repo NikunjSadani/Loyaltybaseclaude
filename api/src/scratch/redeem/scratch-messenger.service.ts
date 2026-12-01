@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
 import type { ScratchMessageChannel, ScratchMessageKind, ScratchMessageStatus } from '@prisma/client';
@@ -7,6 +8,7 @@ import { Msg91Service } from '../../notifications/msg91.service';
 import { formatINR } from '../../common/money';
 import { formatDateIST } from '../../common/ist-date';
 import { scratchFlagsOf } from '../campaign-live';
+import { persistDeliveryFailures } from './scratch-delivery-status';
 import type {
   ScratchCampaignSettings,
   ScratchTemplateToken,
@@ -55,6 +57,16 @@ const WA_KIND: Partial<Record<ScratchMessageKind, ScratchWhatsappKind>> = {
 
 const DRAIN_INTERVAL_MS = 30_000;
 const DRAIN_BATCH = 50;
+/** §10A delivery-failure sweep: hourly, bounded (the receipt retention it races is 90 days). */
+const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
+const SWEEP_BATCH = 1000;
+
+type AttemptResult = {
+  outcome: { status: ScratchMessageStatus; error: string | null };
+  requestId?: string | null;
+  receiptId?: string | null;
+  templateRef?: string | null;
+};
 
 const MSG = {
   moduleOff: 'Not sent — scratch cards are switched off for this brand.',
@@ -89,6 +101,7 @@ const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 
 export class ScratchMessengerService {
   private readonly logger = new Logger(ScratchMessengerService.name);
   private draining = false;
+  private sweeping = false;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -136,6 +149,9 @@ export class ScratchMessengerService {
 
   private async deliverOne(id: string, link: string | null): Promise<ScratchMessageOutcome> {
     let row: Row | null = null;
+    // The provider call's result, once it exists — if the final write then throws, the catch must still record it
+    // (an accepted send stays SENT with its receiptId; never a false FAILED with an orphan receipt, §10A).
+    let attempted: AttemptResult | null = null;
     try {
       // Claim: only a QUEUED, never-attempted row is sent, and only by one caller.
       const now = new Date();
@@ -153,11 +169,35 @@ export class ScratchMessengerService {
         return { id, kind: row.kind, channel: row.channel, status: cur.status, error: cur.error ?? (cur.status === 'QUEUED' ? 'Already being sent by another request.' : null) };
       }
       const r = await this.attempt(row, link);
+      attempted = r;
       await this.finish(row.id, r);
       return { id, kind: row.kind, channel: row.channel, ...r.outcome };
     } catch (e) {
       const reason = this.scrub(String((e as Error)?.message ?? e), link);
       this.logger.error(`[scratch-messenger] message ${id} could not be processed: ${reason}`);
+      const kind = row?.kind ?? 'LINK';
+      const channel = row?.channel ?? 'WHATSAPP';
+      if (attempted) {
+        // The provider already answered — record THAT outcome (with its receiptId / requestId), not a send error.
+        // Guarded on QUEUED: if `finish` got as far as the message write, this is a no-op.
+        const r = attempted;
+        try {
+          await this.prisma.scratchMessage.updateMany({
+            where: { id, status: 'QUEUED' },
+            data: {
+              status: r.outcome.status,
+              error: r.outcome.error ? r.outcome.error.slice(0, 500) : null,
+              sentAt: r.outcome.status === 'SENT' ? new Date() : null,
+              providerRequestId: r.requestId ?? null,
+              receiptId: r.receiptId ?? null,
+              ...(r.templateRef ? { templateRef: r.templateRef } : {}),
+            },
+          });
+        } catch {
+          /* the row stays QUEUED ⇒ "never sent" (loud) — the receipt is then unreferenced; logged above */
+        }
+        return { id, kind, channel, ...r.outcome };
+      }
       // Best effort to record the failure; if even that fails the row stays QUEUED and shows as "never sent".
       try {
         await this.prisma.scratchMessage.updateMany({
@@ -167,14 +207,60 @@ export class ScratchMessengerService {
       } catch {
         /* recorded via the never-sent counter */
       }
-      return { id, kind: row?.kind ?? 'LINK', channel: row?.channel ?? 'WHATSAPP', status: 'FAILED', error: `Send error: ${reason}`.slice(0, 500) };
+      return { id, kind, channel, status: 'FAILED', error: `Send error: ${reason}`.slice(0, 500) };
     }
   }
 
-  private async attempt(
-    row: Row,
-    link: string | null,
-  ): Promise<{ outcome: { status: ScratchMessageStatus; error: string | null }; requestId?: string | null; receiptId?: string | null; templateRef?: string | null }> {
+  // ── §10A: delivery-failure sweep ──────────────────────────────────────────────────────────────────────────────────
+
+  @Interval(SWEEP_INTERVAL_MS)
+  async sweepTick(): Promise<void> {
+    if (this.sweeping) return;
+    this.sweeping = true;
+    try {
+      await this.sweepDeliveryFailures();
+    } finally {
+      this.sweeping = false;
+    }
+  }
+
+  /**
+   * Copy terminal FAILED delivery receipts onto their ScratchMessage rows (still SENT) — every tenant, bounded batch.
+   * The screens already do this for the rows they show; this sweep covers rows nobody opens before the shared
+   * receipt-retention job deletes the receipt (which would turn "Not delivered" back into "Sent"). Tenant-safe: the
+   * join only matches a receipt of the SAME client, and each write is scoped by that clientId + guarded on SENT.
+   * Never throws. Returns rows changed.
+   */
+  async sweepDeliveryFailures(limit = SWEEP_BATCH): Promise<number> {
+    try {
+      const rows = await this.prisma.$queryRaw<{ id: string; clientId: string; receiptId: string; failureReason: string | null }[]>`
+        SELECT m.id, m."clientId", m."receiptId", d."failureReason"
+        FROM scratch_messages m
+        JOIN message_delivery_receipts d ON d.id = m."receiptId" AND d."clientId" = m."clientId"
+        WHERE m.status = 'SENT' AND m."receiptId" IS NOT NULL AND d.status = 'FAILED'
+        ORDER BY m."createdAt" ASC
+        LIMIT ${limit}`;
+      const byClient = new Map<string, typeof rows>();
+      for (const r of rows) byClient.set(r.clientId, [...(byClient.get(r.clientId) ?? []), r]);
+      let changed = 0;
+      for (const [clientId, list] of byClient) {
+        const receipts = new Map(list.map((r) => [r.receiptId, { status: 'FAILED', failureReason: r.failureReason }] as const));
+        changed += await persistDeliveryFailures(
+          this.prisma,
+          clientId,
+          list.map((r) => ({ id: r.id, status: 'SENT', receiptId: r.receiptId })),
+          receipts,
+        );
+      }
+      if (changed) this.logger.log(`[scratch-messenger] recorded ${changed} "not delivered" outcome(s) from delivery receipts`);
+      return changed;
+    } catch (e) {
+      this.logger.error(`[scratch-messenger] delivery-failure sweep failed: ${String((e as Error)?.message ?? e)}`);
+      return 0;
+    }
+  }
+
+  private async attempt(row: Row, link: string | null): Promise<AttemptResult> {
     const fail = (status: ScratchMessageStatus, error: string) => ({ outcome: { status, error } });
     if (!row.redemptionId) return fail('FAILED', MSG.noRedemption);
 
@@ -271,11 +357,70 @@ export class ScratchMessengerService {
     const f = fill(tokens);
     if ('error' in f) return { ...fail('FAILED', f.error), templateRef: sms.dltTemplateId };
     for (const [name, token] of Object.entries(sms.vars ?? {})) vars[name] = values[token];
+    // Delivery receipt (§10A, 2026-12-01): a module-local MessageDeliveryReceipt with a fresh crqid so the shared SMS
+    // DLR webhook / fallback poll can record DELIVERED / FAILED for this message (same pattern as scheme-notify).
+    const receipt = await this.createSmsReceipt(row.clientId, `scratch.${WA_KIND[row.kind] ?? row.kind}`, red.outletMobile);
     try {
-      const res = await this.msg91.sendSms(red.outletMobile, sms.dltTemplateId, vars, { secretValues: [link!] });
-      return { outcome: { status: 'SENT', error: null }, requestId: res?.requestId ?? null, templateRef: sms.dltTemplateId };
+      const res = await this.msg91.sendSms(red.outletMobile, sms.dltTemplateId, vars, {
+        ...(receipt ? { crqid: receipt.crqid } : {}),
+        secretValues: [link!],
+      });
+      const requestId = res?.requestId ?? null;
+      await this.markReceiptSent(receipt, requestId);
+      return { outcome: { status: 'SENT', error: null }, requestId, receiptId: receipt?.id ?? null, templateRef: sms.dltTemplateId };
     } catch (e) {
-      return { outcome: { status: 'FAILED', error: this.scrub(String((e as Error)?.message ?? e), link) }, templateRef: sms.dltTemplateId };
+      const reason = this.scrub(String((e as Error)?.message ?? e), link);
+      await this.markReceiptFailed(receipt, reason);
+      return { outcome: { status: 'FAILED', error: reason }, receiptId: receipt?.id ?? null, templateRef: sms.dltTemplateId };
+    }
+  }
+
+  // ── SMS delivery receipt (module-local copy of scheme-notify.service's best-effort, never-throwing pattern) ────────
+
+  /**
+   * QUEUED MessageDeliveryReceipt for a to-be-sent scratch SMS, or null when it can't be written. BEST-EFFORT: never
+   * breaks the send. Same dormancy gate as every other producer (DELIVERY_RECEIPTS_ENABLED === 'true'); off ⇒ no row,
+   * the SMS goes out without a crqid exactly as before, and the screens say "Sent — no delivery report".
+   * crqid = 32 hex chars from node:crypto (alphanumeric, MSG91 CRQID-safe; no new npm dependency).
+   */
+  private async createSmsReceipt(clientId: string, eventKey: string, recipientPhone: string): Promise<{ id: string; crqid: string } | null> {
+    if (process.env.DELIVERY_RECEIPTS_ENABLED !== 'true') return null;
+    if (!clientId?.trim()) return null;
+    const crqid = randomBytes(16).toString('hex');
+    try {
+      return await this.prisma.messageDeliveryReceipt.create({
+        data: { clientId, channel: 'SMS', crqid, eventKey, recipientPhone, status: 'QUEUED' },
+        select: { id: true, crqid: true },
+      });
+    } catch (e) {
+      this.logger.warn(`[scratch-messenger] SMS delivery-receipt create skipped: ${e}`);
+      return null;
+    }
+  }
+
+  /** QUEUED→SENT (guarded, idempotent). Never throws and never writes FAILED for an accepted (billed) send. */
+  private async markReceiptSent(receipt: { id: string } | null, requestId: string | null): Promise<void> {
+    if (!receipt) return;
+    try {
+      await this.prisma.messageDeliveryReceipt.updateMany({
+        where: { id: receipt.id, status: 'QUEUED' },
+        data: { status: 'SENT', sentAt: new Date(), msg91RequestId: requestId ?? undefined },
+      });
+    } catch (e) {
+      this.logger.warn(`[scratch-messenger] receipt ${receipt.id} SENT write failed: ${e}`);
+    }
+  }
+
+  /** QUEUED→FAILED (guarded) — only for a send that threw. `reason` is already link-scrubbed. */
+  private async markReceiptFailed(receipt: { id: string } | null, reason: string): Promise<void> {
+    if (!receipt) return;
+    try {
+      await this.prisma.messageDeliveryReceipt.updateMany({
+        where: { id: receipt.id, status: 'QUEUED' },
+        data: { status: 'FAILED', failureReason: reason.slice(0, 500) },
+      });
+    } catch (e) {
+      this.logger.warn(`[scratch-messenger] receipt ${receipt.id} FAILED write failed: ${e}`);
     }
   }
 

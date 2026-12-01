@@ -310,6 +310,59 @@ describe('ScratchRedeemService — security audit 2026-11-30', () => {
     await expect(t.svc.redeem(REP as never, 'c1', redeemDto() as never)).resolves.toMatchObject({ replayed: true, redemption: { id: 'r1' } });
   });
 
+  it('the redemption view shows the REAL delivery status from the receipts (§10A): read / not delivered / waiting', async () => {
+    const t = setup();
+    const at = new Date();
+    const m = (id: string, channel: string, receiptId: string | null) => ({
+      id, kind: 'LINK', channel, status: 'SENT', error: null, createdAt: at, sentAt: at, attemptedAt: at, receiptId,
+    });
+    t.prisma.scratchRedemption.findFirst.mockResolvedValueOnce(prior({ clientId: 'pladis', messages: [m('m1', 'WHATSAPP', 'rw'), m('m2', 'SMS', 'rs')] }));
+    t.prisma.messageDeliveryReceipt = {
+      findMany: jest.fn().mockResolvedValue([
+        { id: 'rw', status: 'READ', failureReason: null },
+        { id: 'rs', status: 'FAILED', failureReason: 'Invalid number' },
+      ]),
+    };
+    const r = await t.svc.redeem(REP as never, 'c1', redeemDto() as never);
+    expect(t.prisma.messageDeliveryReceipt.findMany).toHaveBeenCalledTimes(1);
+    expect(t.prisma.messageDeliveryReceipt.findMany.mock.calls[0][0].where).toEqual({ clientId: 'pladis', id: { in: ['rw', 'rs'] } });
+    expect(r.redemption.delivery).toEqual([
+      expect.objectContaining({ channel: 'WHATSAPP', status: 'READ', deliveryFailed: false }),
+      expect.objectContaining({ channel: 'SMS', status: 'FAILED', error: 'Not delivered: Invalid number', deliveryFailed: true }),
+    ]);
+    // Accepted by MSG91 on one channel, not delivered on the other ⇒ not "all sent"; the failure is named.
+    expect(r).toMatchObject({ allSent: false, anySent: true, failures: [{ channel: 'SMS', status: 'FAILED', error: 'Not delivered: Invalid number' }] });
+    expect(JSON.stringify(r.redemption)).not.toContain('clientId');
+  });
+
+  it('§10A: the FAILED receipt is persisted onto the scratch row (survives retention); a 24 h-old pending receipt reads NO_REPORT', async () => {
+    const t = setup();
+    const at = new Date();
+    const old = new Date(Date.now() - 25 * 3_600_000);
+    t.prisma.scratchRedemption.findFirst.mockResolvedValueOnce(
+      prior({
+        clientId: 'pladis',
+        messages: [
+          { id: 'm1', kind: 'LINK', channel: 'WHATSAPP', status: 'SENT', error: null, createdAt: old, sentAt: old, attemptedAt: old, receiptId: 'rw' },
+          { id: 'm2', kind: 'LINK', channel: 'SMS', status: 'SENT', error: null, createdAt: at, sentAt: at, attemptedAt: at, receiptId: 'rs' },
+        ],
+      }),
+    );
+    t.prisma.messageDeliveryReceipt = {
+      findMany: jest.fn().mockResolvedValue([
+        { id: 'rw', status: 'SENT', failureReason: null },
+        { id: 'rs', status: 'FAILED', failureReason: 'Invalid number' },
+      ]),
+    };
+    (t.prisma.scratchMessage as Record<string, unknown>).updateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const r = await t.svc.redeem(REP as never, 'c1', redeemDto() as never);
+    expect((t.prisma.scratchMessage as unknown as { updateMany: jest.Mock }).updateMany).toHaveBeenCalledWith({
+      where: { clientId: 'pladis', id: { in: ['m2'] }, status: 'SENT' },
+      data: { status: 'FAILED', error: 'Not delivered: Invalid number' },
+    });
+    expect(r.redemption.delivery[0]).toMatchObject({ channel: 'WHATSAPP', status: 'NO_REPORT' });
+  });
+
   it('idempotency: a reused key for a DIFFERENT outlet / mobile / cases / OTP ⇒ loud 409, never a silent replay', async () => {
     for (const [over, word] of [
       [{ outletCode: '654321' }, /different outlet/],

@@ -8,7 +8,7 @@
  * HO / Gifsy / MIS = the whole brand. Amounts: the SERVER masks every unrevealed amount for SALES — this page shows
  * "Hidden until scratched"; HO / Gifsy / MIS see the amounts (D1′ scope).
  * Filters: outlet progress, club, dates (IST days), search (outlet ID / name / ref), "not in list" (D6), "link not
- * delivered" (failed / never sent). Deep links from the dashboard pre-fill them (`?delivery=problem`, `?inList=false`,
+ * delivered" (failed / never sent / accepted by MSG91 but reported not delivered / no delivery report after 24 h — §10A). Deep links from the dashboard pre-fill them (`?delivery=problem`, `?inList=false`,
  * `?progress=…`).
  * Actions: "Send a new link" (the redeemer, their managers, HO, Gifsy — the old link stops, OQ-7); Gifsy "Get link"
  * (shown once, M6). MIS is read-only — no action buttons. Every outcome is shown, failures by channel with the reason.
@@ -34,6 +34,7 @@ import {
   amountLabel,
   approvalLabel,
   buildTransactionsWorkbook,
+  deliveryCell,
   deliveryLabel,
   exportFileName,
   istDateTime,
@@ -49,6 +50,7 @@ import {
   type ScratchTxRow,
   zoneLabel,
 } from '@/lib/scratch/reports';
+import { ACCEPTED_STATUSES, deliveryTone, UNTRACKED_NOTE, untrackedOnly } from '@/lib/scratch/redeem';
 import { ClosedBanner, ErrorBox, Loading, WithScratchCampaign } from '../_components/scratch-shared';
 
 export default function ScratchTransactionsPage() {
@@ -269,12 +271,7 @@ function Transactions({ me, campaign, picker, initial }: { me: ScratchMe; campai
   );
 }
 
-function deliveryVariant(status: string | undefined): 'success' | 'warning' | 'danger' | 'default' {
-  if (!status) return 'default';
-  if (status === 'SENT') return 'success';
-  if (status === 'QUEUED') return 'warning';
-  return 'danger';
-}
+const deliveryVariant = deliveryTone;
 
 function TxRow({ row, campaignId, onChanged }: { row: ScratchTxRow; campaignId: string; onChanged: (r: ScratchTxRow) => void }) {
   const [open, setOpen] = useState(false);
@@ -291,12 +288,20 @@ function TxRow({ row, campaignId, onChanged }: { row: ScratchTxRow; campaignId: 
     setBusy(false);
     setConfirm(null);
     if (!r.ok) return setResult({ tone: 'error', lines: [r.message] });
-    const fails = r.data.failures.map((f) => `${f.channel === 'WHATSAPP' ? 'WhatsApp' : 'SMS'}: ${deliveryLabel(f)}${f.error ? ` — ${f.error}` : ''}`);
+    const fails = r.data.failures.map((f) => `${f.channel === 'WHATSAPP' ? 'WhatsApp' : 'SMS'}: ${deliveryCell(f)}`);
     setResult(
       r.data.allSent
-        ? { tone: 'success', lines: ['A new link was sent on every channel. The old link no longer works.'] }
+        ? {
+            tone: 'success',
+            lines: [
+              untrackedOnly(r.data.messages.map((m) => m.status))
+                ? `A new link was sent on every channel. ${UNTRACKED_NOTE} The old link no longer works.`
+                : 'A new link was sent on every channel — delivery is confirmed when the delivery report arrives. The old link no longer works.',
+              ...r.data.messages.map((m) => `${m.channel === 'WHATSAPP' ? 'WhatsApp' : 'SMS'}: ${deliveryCell(m)}`),
+            ],
+          }
         : r.data.anySent
-          ? { tone: 'warning', lines: ['The new link reached the outlet on some channels only. The old link no longer works.', ...fails] }
+          ? { tone: 'warning', lines: ['The new link went out on some channels only. The old link no longer works.', ...fails] }
           : { tone: 'error', lines: ['The new link did NOT reach the outlet. The old link no longer works — try again or use another channel.', ...fails] },
     );
     // Show the new link's real per-channel outcome on the row (no reload — the result banner above stays visible).
@@ -305,8 +310,8 @@ function TxRow({ row, campaignId, onChanged }: { row: ScratchTxRow; campaignId: 
       ...row,
       linkSendCount: row.linkSendCount + 1,
       linkIssuedAt: at,
-      delivery: r.data.messages.map((m) => ({ channel: m.channel, status: m.status, error: m.error, at, neverSent: false, problem: m.status !== 'SENT' && m.status !== 'QUEUED' })),
-      deliveryProblem: r.data.messages.some((m) => m.status !== 'SENT' && m.status !== 'QUEUED'),
+      delivery: r.data.messages.map((m) => ({ channel: m.channel, status: m.status, error: m.error, at, neverSent: false, problem: !ACCEPTED_STATUSES.includes(m.status) && m.status !== 'QUEUED' })),
+      deliveryProblem: r.data.messages.some((m) => !ACCEPTED_STATUSES.includes(m.status) && m.status !== 'QUEUED'),
     });
   };
   const rotate = async () => {
@@ -402,7 +407,7 @@ function TxRow({ row, campaignId, onChanged }: { row: ScratchTxRow; campaignId: 
           </div>
           <div className="text-xs text-gray-600 space-y-1">
             <p>
-              Outlet mobile {row.outletMobile} · cases {row.casesBefore} → {row.casesAfter} · zone {zoneLabel(row.zoneKey)} · UPI {row.upiCaptured ? 'given' : 'not given yet'} · link sent{' '}
+              Outlet mobile {row.outletMobile} · cases {row.casesBefore} → {row.casesAfter} · zone {zoneLabel(row.zoneKey, row.zoneLabel)} · UPI {row.upiCaptured ? 'given' : 'not given yet'} · link sent{' '}
               {row.linkSendCount} time{row.linkSendCount === 1 ? '' : 's'} (latest {istDateTime(row.linkIssuedAt)})
             </p>
             {row.delivery.length === 0 && <p className="text-red-700">No link message was recorded for this redemption.</p>}

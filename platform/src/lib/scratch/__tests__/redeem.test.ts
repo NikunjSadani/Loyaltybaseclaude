@@ -5,7 +5,7 @@
  * Run: npx vitest run src/lib/scratch/__tests__/redeem.test.ts
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { casesProblem, deliveryBanner, needsResend, normaliseMobile, scratchRedeemApi, type RedemptionView } from '../redeem';
+import { casesProblem, deliveryBanner, needsResend, normaliseMobile, scratchRedeemApi, type MessageStatus, type RedemptionView } from '../redeem';
 
 const ok = (data: unknown) => ({ ok: true, status: 200, json: async () => ({ success: true, data }) });
 
@@ -62,9 +62,29 @@ describe('lib/scratch/redeem', () => {
   });
 
   describe('deliveryBanner', () => {
-    const m = (channel: 'WHATSAPP' | 'SMS', status: 'SENT' | 'FAILED' | 'NOT_CONFIGURED', error: string | null = null) => ({ id: 'x', kind: 'LINK', channel, status, error });
-    it('green only when every channel sent', () => {
-      expect(deliveryBanner({ messages: [m('WHATSAPP', 'SENT'), m('SMS', 'SENT')], allSent: true, anySent: true })).toEqual({ tone: 'success', title: expect.any(String), lines: [] });
+    const m = (channel: 'WHATSAPP' | 'SMS', status: MessageStatus, error: string | null = null) => ({ id: 'x', kind: 'LINK', channel, status, error });
+    it('green when every channel went out — but it never claims delivery before the delivery report', () => {
+      const b = deliveryBanner({ messages: [m('WHATSAPP', 'SENT'), m('SMS', 'SENT_UNTRACKED')], allSent: true, anySent: true });
+      expect(b.tone).toBe('success');
+      expect(b.title).not.toMatch(/delivered to/);
+      expect(b.title).toMatch(/delivery report/);
+      expect(b.lines).toEqual(['WhatsApp: Sent — waiting for delivery report', 'SMS: Sent — delivery not tracked']);
+    });
+    it('tracking OFF on every channel: never promises a delivery report that will not come (§10A)', () => {
+      const b = deliveryBanner({ messages: [m('WHATSAPP', 'SENT_UNTRACKED'), m('SMS', 'SENT_UNTRACKED')], allSent: true, anySent: true });
+      expect(b.tone).toBe('success');
+      expect(b.title).toBe("The link was sent on every channel. Delivery reports are not switched on, so delivery can't be confirmed here.");
+      expect(b.title).not.toMatch(/when the delivery report arrives/);
+    });
+    it('says "delivered" only when every channel is confirmed delivered / read', () => {
+      const b = deliveryBanner({ messages: [m('WHATSAPP', 'READ'), m('SMS', 'DELIVERED')], allSent: true, anySent: true });
+      expect(b.title).toMatch(/delivered to the outlet on every channel/);
+      expect(b.lines).toEqual(['WhatsApp: Read', 'SMS: Delivered']);
+    });
+    it('a message reported NOT delivered is a named failure', () => {
+      const b = deliveryBanner({ messages: [m('WHATSAPP', 'DELIVERED'), m('SMS', 'FAILED', 'Not delivered: Number blocked')], allSent: false, anySent: true });
+      expect(b.tone).toBe('warning');
+      expect(b.lines).toEqual(['SMS: Failed — Not delivered: Number blocked']);
     });
     it('amber with every failure named when some sent', () => {
       const b = deliveryBanner({ messages: [m('WHATSAPP', 'SENT'), m('SMS', 'FAILED', 'DLT rejected')], allSent: false, anySent: true });
@@ -85,13 +105,37 @@ describe('lib/scratch/redeem', () => {
     expect(needsResend(v({}))).toBe(false);
     expect(needsResend(v({ delivery: [{ channel: 'SMS', status: 'NEVER_SENT', error: 'x', at: '', neverSent: true }] }))).toBe(true);
     expect(needsResend(v({ outletProgress: 'SCRATCHED', delivery: [] }))).toBe(false);
+    expect(needsResend(v({ delivery: [{ channel: 'SMS', status: 'DELIVERED', error: null, at: '', neverSent: false }] }))).toBe(false);
+    expect(needsResend(v({ delivery: [{ channel: 'SMS', status: 'FAILED', error: 'Not delivered: x', at: '', neverSent: false, deliveryFailed: true }] }))).toBe(true);
+    // No delivery report after 24 h is a problem; a report that was only removed later is not.
+    expect(needsResend(v({ delivery: [{ channel: 'SMS', status: 'NO_REPORT', error: 'x', at: '', neverSent: false }] }))).toBe(true);
+    expect(needsResend(v({ delivery: [{ channel: 'SMS', status: 'SENT_REPORT_GONE', error: null, at: '', neverSent: false }] }))).toBe(false);
   });
 });
 
 describe('statusLabel (UI/UX audit)', () => {
   it('known codes use their label; unknown ones are spelled out', async () => {
     const { statusLabel } = await import('../redeem');
-    expect(statusLabel('SENT')).toBe('Sent');
     expect(statusLabel('RATE_LIMITED')).toBe('Rate limited');
+  });
+  it('delivery labels in plain words — "Sent" never implies delivered (§10A)', async () => {
+    const { statusLabel, deliveryText, deliveryTone } = await import('../redeem');
+    expect(statusLabel('SENT')).toBe('Sent — waiting for delivery report');
+    expect(statusLabel('SENT_UNTRACKED')).toBe('Sent — delivery not tracked');
+    expect(statusLabel('SENT_REPORT_GONE')).toBe('Sent — delivery report no longer available');
+    expect(statusLabel('NO_REPORT')).toBe('No delivery report after 24 h');
+    expect(deliveryText({ status: 'NO_REPORT', error: 'Sent, but no delivery report came back within 24 hours.' })).toBe(
+      'No delivery report after 24 h — Sent, but no delivery report came back within 24 hours.',
+    );
+    expect(deliveryTone('NO_REPORT')).toBe('danger');
+    expect(deliveryTone('SENT_REPORT_GONE')).toBe('info');
+    expect(statusLabel('DELIVERED')).toBe('Delivered');
+    expect(statusLabel('READ')).toBe('Read');
+    expect(deliveryText({ status: 'FAILED', error: 'Not delivered: Number blocked' })).toBe('Failed — Not delivered: Number blocked');
+    expect(deliveryText({ status: 'DELIVERED', error: null })).toBe('Delivered');
+    expect(deliveryTone('DELIVERED')).toBe('success');
+    expect(deliveryTone('READ')).toBe('success');
+    expect(deliveryTone('SENT')).toBe('info');
+    expect(deliveryTone('FAILED')).toBe('danger');
   });
 });

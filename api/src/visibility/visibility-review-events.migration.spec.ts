@@ -95,7 +95,7 @@ describe('migration 20261120140000_visibility_review_events (backfill on real Po
               to_char("createdAt",'YYYY-MM-DD"T"HH24:MI:SS') AS "createdAt"
          FROM "visibility_review_events" ORDER BY "id"`,
     );
-  }, 60_000);
+  }, 180_000); // embedded DB start can exceed 60 s under the full pre-push suite on the dev laptop (2026-12-01)
 
   afterAll(async () => {
     await db?.close();
