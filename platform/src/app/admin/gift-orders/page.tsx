@@ -46,6 +46,7 @@ import {
 } from '@/lib/gift-orders';
 import { UploadTruncationNote, TRUNCATION_NEXT } from '@/components/admin/UploadTruncationNote';
 import { FULFILMENT_MAX_ROWS, FulfilmentUploadNotices, type FulfilmentUploadResult } from '@/components/admin/FulfilmentUploadNotices';
+import { NoPodBadge } from '@/components/pod/OrderPodPanel';
 
 interface TenantOption {
   clientId: string;
@@ -368,6 +369,7 @@ export default function GiftOrdersConsolePage() {
                       <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full border ${statusBadgeClass(o.status)}`}>
                         {statusLabel(o.status)}
                       </span>
+                      {o.noPod && <NoPodBadge className="ml-1" />}
                     </td>
                     <td className="px-4 py-3 text-xs text-gray-500 whitespace-nowrap">
                       {formatDate(o.createdAt)}

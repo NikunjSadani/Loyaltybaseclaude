@@ -60,6 +60,8 @@ import { UploadTruncationNote, TRUNCATION_NEXT } from '@/components/admin/Upload
 import { FULFILMENT_MAX_ROWS, FulfilmentUploadNotices, type FulfilmentUploadResult } from '@/components/admin/FulfilmentUploadNotices';
 import { formatISTDateTime } from '@/lib/ist-date';
 import { StockHistoryPanel, StockReviewBanner } from './stock-history';
+import { OrderPodPanel, NoPodBadge } from '@/components/pod/OrderPodPanel';
+import { isPodEligible } from '@/lib/pod';
 
 /* ─── Backend shapes ─────────────────────────────────────────────────────────── */
 
@@ -151,6 +153,8 @@ interface OrderItem {
   deliveryCity?: string | null;
   deliveryState?: string | null;
   deliveryPincode?: string | null;
+  /** Operator / client-admin list: a Delivered physical gift with no proof of delivery (flag only). */
+  noPod?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -1804,6 +1808,7 @@ const HUBBLE_RECHECK_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
 function OrderRow({
   order, onTransitioned, canManage, canCancelVoucher, loadedAtMs = Date.now(),
+  canViewPod = false, podOpen = false, podBusy = false, onTogglePod,
 }: {
   order: OrderItem;
   /** When the list was last loaded — "last checked" is relative to it (refreshes with every list refresh). */
@@ -1813,6 +1818,16 @@ function OrderRow({
   canManage: boolean;
   /** GIFSY_ADMIN only — may record "Voucher cancelled with vendor". */
   canCancelVoucher: boolean;
+  /**
+   * Proof of delivery (2026-11-30). The panel itself is rendered by the PARENT, keyed by order id only, so a status
+   * change (which remounts this row) never touches an upload in progress. `canViewPod` = Gifsy ops who manage orders
+   * or the client admin (read-only staff: no toggle — same rule as the delivery address).
+   */
+  canViewPod?: boolean;
+  podOpen?: boolean;
+  /** An upload is running in this order's panel — the Hide toggle is disabled until it finishes. */
+  podBusy?: boolean;
+  onTogglePod?: () => void;
 }) {
   const voucherIssued = hasIssuedVoucher(order.voucherCode) || order.voucherIssued === true;
   const isHubble = isApiFulfillerProvider(order.voucherProvider);
@@ -1888,6 +1903,23 @@ function OrderRow({
   const [manualReason, setManualReason] = useState('');
   const [manualBusy, setManualBusy] = useState(false);
   const [manualErr, setManualErr] = useState('');
+  // Proof of delivery (2026-11-30): PHYSICAL gifts only (owner scope); the toggle only for who may open POD files.
+  const noPod = order.noPod === true;
+  const podEligible = isPodEligible({ redemptionMode: order.redemptionMode ?? order.reward?.redemptionMode ?? null });
+  const podToggle = canViewPod && podEligible && onTogglePod ? (
+    <button
+      type="button"
+      onClick={onTogglePod}
+      disabled={podBusy}
+      aria-expanded={podOpen}
+      title={podBusy ? 'Uploading — wait for it to finish' : undefined}
+      className="block mt-1 text-[10px] font-semibold text-[var(--brand-primary)] hover:underline disabled:opacity-50 disabled:no-underline"
+      data-testid="order-pod-toggle"
+    >
+      {podOpen ? 'Hide proof of delivery' : 'Proof of delivery…'}
+      <span className="sr-only"> for order {order.orderNumber ?? order.id.slice(-8)}</span>
+    </button>
+  ) : null;
 
   const retryWithHubble = async () => {
     setRetryBusy(true); setRetryMsg('');
@@ -2052,6 +2084,9 @@ function OrderRow({
           <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full border ${ORDER_STATUS_BADGE[order.status] ?? ORDER_STATUS_BADGE.REVERSED}`}>
             {order.status}
           </span>
+          {noPod && <NoPodBadge className="ml-1" />}
+          {/* View-only list (no Action column): the proof-of-delivery toggle sits under the status. */}
+          {!canManage && podToggle}
           {/* View-only viewers never receive the code — the server sends only an "issued" flag. */}
           {hasIssuedVoucher(order.voucherCode) ? (
             <>
@@ -2189,6 +2224,8 @@ function OrderRow({
                   {retryMsg && <span className="text-[10px] text-gray-500" role="status">{retryMsg}</span>}
                 </>
               )}
+              {/* Operators: upload / remove proof of delivery (last, after the status actions). */}
+              {podToggle}
             </div>
           </td>
         )}
@@ -2521,7 +2558,7 @@ type OrderAccess =
   | { kind: 'loading' }
   | { kind: 'permError'; retry: () => void }
   | { kind: 'none' }
-  | { kind: 'view'; note: string }
+  | { kind: 'view'; note: string; /** May open proof of delivery (client admin yes; read-only staff no). */ podView: boolean }
   | { kind: 'manage'; canCancelVoucher: boolean };
 
 /**
@@ -2542,9 +2579,9 @@ function resolveOrderAccess(p: Pick<UsePermissionsLike, 'role' | 'ready' | 'erro
     if (!p.ready) return { kind: 'loading' };
     return p.has('rewards:manage_orders')
       ? { kind: 'manage', canCancelVoucher: false }
-      : { kind: 'view', note: "View only — your role can't update order status." };
+      : { kind: 'view', note: "View only — your role can't update order status.", podView: false };
   }
-  if (p.role === 'CLIENT_ADMIN') return { kind: 'view', note: 'View only — Gifsy updates order status.' };
+  if (p.role === 'CLIENT_ADMIN') return { kind: 'view', note: 'View only — Gifsy updates order status.', podView: true };
   return { kind: 'none' };
 }
 
@@ -2579,19 +2616,31 @@ function FulfilmentTab() {
     );
   }
   return access.kind === 'manage'
-    ? <FulfilmentQueue canManage canCancelVoucher={access.canCancelVoucher} viewNote={null} />
-    : <FulfilmentQueue canManage={false} canCancelVoucher={false} viewNote={access.note} />;
+    ? <FulfilmentQueue canManage canCancelVoucher={access.canCancelVoucher} viewNote={null} canViewPod />
+    : <FulfilmentQueue canManage={false} canCancelVoucher={false} viewNote={access.note} canViewPod={access.podView} />;
 }
 
 function FulfilmentQueue({
-  canManage, canCancelVoucher, viewNote,
+  canManage, canCancelVoucher, viewNote, canViewPod = canManage,
 }: {
   canManage: boolean;
   canCancelVoucher: boolean;
   /** Shown when the list is view-only (null for an operator who can manage). */
   viewNote: string | null;
+  /** May open proof of delivery: Gifsy ops who manage orders + the client admin (never read-only staff). */
+  canViewPod?: boolean;
 }) {
   const [orders, setOrders] = useState<OrderItem[]>([]);
+  // Proof of delivery: which orders' POD panels are open / uploading. Held HERE (by order id) — not inside the
+  // status-keyed OrderRow — so a status change that remounts the row never cuts off an upload.
+  const [podOpenIds, setPodOpenIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [podBusyIds, setPodBusyIds] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleSet = (set: ReadonlySet<string>, id: string, on: boolean) => {
+    const next = new Set(set);
+    if (on) next.add(id);
+    else next.delete(id);
+    return next;
+  };
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
@@ -2741,17 +2790,23 @@ function FulfilmentQueue({
     // and the transition / PATCH / voucher-cancel responses don't carry it — so the in-place row
     // drops the stale value (PIN box hidden, never a stale "yes") and re-reads it from the server.
     if (!leaves) patch.voucherFillable = undefined;
+    // "No POD" is SERVER-derived too: only a Delivered order can be flagged, so any other new status clears it at
+    // once; a move INTO Delivered is re-read below (never a stale badge either way).
+    if (!leaves && updated.status != null && updated.status !== 'DELIVERED') patch.noPod = false;
     setOrders((prev) => (leaves
       ? prev.filter((o) => o.id !== updated.id)
       : prev.map((o) => (o.id === updated.id ? { ...o, ...patch } : o))));
     if (leaves) { setTotal((t) => (t == null ? t : Math.max(0, t - 1))); return; }
     const seq = (fillableSeqRef.current[updated.id] ?? 0) + 1;
     fillableSeqRef.current[updated.id] = seq;
-    void apiJson<{ voucherFillable?: boolean } | null>(`/api/admin/gift-orders/${updated.id}`)
+    void apiJson<{ voucherFillable?: boolean; noPod?: boolean } | null>(`/api/admin/gift-orders/${updated.id}`)
       .then((d) => {
-        if (fillableSeqRef.current[updated.id] !== seq || typeof d?.voucherFillable !== 'boolean') return;
-        const fillable = d.voucherFillable;
-        setOrders((prev) => prev.map((o) => (o.id === updated.id ? { ...o, voucherFillable: fillable } : o)));
+        if (fillableSeqRef.current[updated.id] !== seq) return;
+        const reread: Partial<OrderItem> = {};
+        if (typeof d?.voucherFillable === 'boolean') reread.voucherFillable = d.voucherFillable;
+        if (typeof d?.noPod === 'boolean') reread.noPod = d.noPod;
+        if (!Object.keys(reread).length) return;
+        setOrders((prev) => prev.map((o) => (o.id === updated.id ? { ...o, ...reread } : o)));
       })
       .catch(() => { /* stays hidden — Refresh re-reads it from the list */ });
   }, [refreshOrders]);
@@ -3058,14 +3113,35 @@ function FulfilmentQueue({
                 {/* Keyed by id+status+voucher-presence so an in-place status change OR a cleared code
                     remounts the row and its "Advance to" draft re-initialises from the NEW options. */}
                 {orders.map((o) => (
-                  <OrderRow
-                    key={`${o.id}:${o.status}:${o.voucherCode || o.voucherIssued ? 'v' : '-'}:${o.hubbleNeedsReconcile ? 'r' : '-'}`}
-                    order={o}
-                    onTransitioned={applyOrderUpdate}
-                    canManage={canManage}
-                    canCancelVoucher={canCancelVoucher}
-                    loadedAtMs={loadedAtMs}
-                  />
+                  <React.Fragment key={o.id}>
+                    <OrderRow
+                      key={`${o.id}:${o.status}:${o.voucherCode || o.voucherIssued ? 'v' : '-'}:${o.hubbleNeedsReconcile ? 'r' : '-'}`}
+                      order={o}
+                      onTransitioned={applyOrderUpdate}
+                      canManage={canManage}
+                      canCancelVoucher={canCancelVoucher}
+                      loadedAtMs={loadedAtMs}
+                      canViewPod={canViewPod}
+                      podOpen={podOpenIds.has(o.id)}
+                      podBusy={podBusyIds.has(o.id)}
+                      onTogglePod={() => setPodOpenIds((s) => toggleSet(s, o.id, !s.has(o.id)))}
+                    />
+                    {canViewPod && podOpenIds.has(o.id) && (
+                      <tr>
+                        <td colSpan={canManage ? 9 : 8} className="px-4 py-4 bg-gray-50/70">
+                          <OrderPodPanel
+                            orderId={o.id}
+                            audience="portal"
+                            refreshKey={o.status}
+                            onUploadingChange={(busy) => setPodBusyIds((s) => toggleSet(s, o.id, busy))}
+                            onChanged={(l) =>
+                              setOrders((prev) => prev.map((x) => (x.id === o.id ? { ...x, noPod: l.noPod } : x)))
+                            }
+                          />
+                        </td>
+                      </tr>
+                    )}
+                  </React.Fragment>
                 ))}
               </tbody>
             </table>

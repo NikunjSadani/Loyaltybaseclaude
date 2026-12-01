@@ -70,7 +70,11 @@ const PUBLIC_PATHS = [
 // app/auth/session-refresh/route.ts). It is authenticated by the httpOnly REFRESH cookie itself — the very
 // thing it exists to exchange when the access cookie has lapsed — so the edge must not gate it on the
 // access token. It is POST-only and requires a custom header (CSRF), and answers 200 / 401 / 503.
-const PUBLIC_EXACT_PATHS = new Set(['/api/public/branding-assets', '/api/help/media', '/auth/session-refresh'])
+// `/api/pod/view` (proof of delivery, owner decision 2026-11-30): the redemption report's POD links are PUBLIC for 15
+// days — clicked from a downloaded .xlsx with no session. The backend route is @Public and authorised SOLELY by a
+// signed, expiring, single-file `token` (api rewards/pod/pod.controller.ts PodPublicController); any failure is a bare
+// 404. Exact match: the signed-in POD routes (/api/rewards/…/pod, /api/vendor/…/pod) stay gated.
+const PUBLIC_EXACT_PATHS = new Set(['/api/public/branding-assets', '/api/help/media', '/auth/session-refresh', '/api/pod/view'])
 
 /** Headers only the proxy may set on the forwarded request (any client-sent value is dropped). */
 const INTERNAL_REQUEST_HEADERS = [
@@ -91,6 +95,31 @@ const INTERNAL_REQUEST_HEADERS = [
   'x-client-ua-platform',
   'x-client-ua-mobile',
 ] as const
+
+/**
+ * Verify a SESSION access token (the `token` cookie). Signature pinned to HS256 (the only algorithm the API signs
+ * with — never alg:none / a key-confusion variant), then the claims must look like a real LOGIN token minted by
+ * api auth.service generateTokens: `sub` + `role` + `sid` (session binding) and NO `typ`. The single-object VIEW
+ * tokens signed with the same secret (KYC `docview`, scheme `schememedia`, help media, proof-of-delivery `podview`)
+ * all carry `typ` and none has `role` / `sid`, so one pasted into the cookie can never act as a session here.
+ * Returns null on any failure (the caller treats it like an expired / invalid token).
+ */
+export async function verifySessionToken(token: string, secret: Uint8Array): Promise<JWTPayload | null> {
+  try {
+    const { payload } = await jwtVerify(token, secret, { algorithms: ['HS256'] })
+    return isSessionPayload(payload) ? payload : null
+  } catch {
+    return null
+  }
+}
+
+/** The claim shape of a login access token (see verifySessionToken). */
+export function isSessionPayload(p: JWTPayload | null | undefined): p is JWTPayload {
+  if (!p || typeof p !== 'object') return false
+  if ('typ' in p && p.typ !== undefined) return false
+  const str = (v: unknown) => typeof v === 'string' && v.trim() !== ''
+  return str(p.sub) && str(p.role) && str(p.sid)
+}
 
 export const ROLE_ROUTES: Record<string, string[]> = {
   '/admin/gifsy': ['GIFSY_ADMIN'],                                                // Gifsy-internal only — checked before /admin
@@ -225,13 +254,7 @@ export async function proxy(request: NextRequest, event: NextFetchEvent) {
   // Verify the current access token, if we have one. A verify failure (expired signature or
   // tampered) leaves `payload` null and falls through to the refresh / 401 handling below.
   let payload: JWTPayload | null = null
-  if (token) {
-    try {
-      payload = (await jwtVerify(token, secret)).payload
-    } catch {
-      payload = null
-    }
-  }
+  if (token) payload = await verifySessionToken(token, secret)
 
   // Happy path — a valid, unexpired access token: role-gate + forward with injected auth.
   if (token && payload) {
@@ -471,14 +494,12 @@ async function refreshAndVerify(
 ): Promise<VerifiedOutcome> {
   const outcome = await dedupedRefresh(refreshToken, client)
   if (outcome.kind !== 'ok') return { kind: outcome.kind }
-  try {
-    return {
-      kind: 'ok',
-      refreshed: { accessToken: outcome.accessToken, refreshToken: outcome.refreshToken },
-      payload: (await jwtVerify(outcome.accessToken, secret)).payload,
-    }
-  } catch {
-    return { kind: 'dead' }
+  const payload = await verifySessionToken(outcome.accessToken, secret)
+  if (!payload) return { kind: 'dead' }
+  return {
+    kind: 'ok',
+    refreshed: { accessToken: outcome.accessToken, refreshToken: outcome.refreshToken },
+    payload,
   }
 }
 

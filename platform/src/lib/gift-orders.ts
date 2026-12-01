@@ -375,6 +375,8 @@ export interface GiftOrderSummary {
   fulfilledByVendorId?: string | null;
   createdAt: string;
   updatedAt?: string | null;
+  /** Delivered physical gift with no proof of delivery (server flag — never blocks anything). */
+  noPod?: boolean;
 }
 
 export interface StatusHistoryEntry {
