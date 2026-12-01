@@ -521,7 +521,7 @@ export function rowValuePaise(o: Pick<ReportOrder, 'pointsDeducted' | 'valuePais
  *    (not delivered yet, or not a physical gift).
  *  - File columns: one 15-day public link per uploaded file, "—" for an empty slot.
  *  - Older typed link: "Open link" when it is a web address, else "Saved, but not a web link"; "—" when none.
- * Files uploaded on a non-physical order (rare) are still listed — nothing is hidden.
+ * Called for PHYSICAL gifts only — a non-physical row reads "—" in every POD column (POD_COLUMNS_NA).
  */
 export function podCells(o: Pick<ReportOrder, 'status' | 'podUrl'>, physical: boolean, ids: string[], links: PodCellRenderer): XlsxCell[] {
   const legacy = (o.podUrl ?? '').trim();
@@ -536,6 +536,9 @@ export function podCells(o: Pick<ReportOrder, 'status' | 'podUrl'>, physical: bo
   const files: XlsxCell[] = Array.from({ length: POD_MAX_FILES }, (_, i) => (ids[i] ? links.fileCell(ids[i]) : NOT_APPLICABLE));
   return [summary, ...files, legacy ? links.legacyCell(legacy) : NOT_APPLICABLE];
 }
+
+/** All POD columns ("POD", "POD file 1…5", "POD link (older, typed)") for a non-physical order. */
+const POD_COLUMNS_NA: XlsxCell[] = Array.from({ length: POD_MAX_FILES + 2 }, () => NOT_APPLICABLE);
 
 /** The Excel flag for a Delivered physical gift with no proof of delivery. */
 export const NO_POD = 'No POD';
@@ -633,7 +636,8 @@ export function redemptionRow(inp: RowInputs): { cells: XlsxCell[]; facts: RowFa
     fulfilledBy(o, type),
     physical ? text(o.logisticsPartner) : NOT_APPLICABLE,
     physical ? text(o.trackingNumber) : NOT_APPLICABLE,
-    ...podCells(o, physical, inp.podFileIds, inp.podLinks),
+    // POD is for physical gifts only (owner scope): every other row reads "—" in all POD columns, as before.
+    ...(physical ? podCells(o, physical, inp.podFileIds, inp.podLinks) : POD_COLUMNS_NA),
     physical ? text(o.deliveryCity) : NOT_APPLICABLE,
     physical ? text(o.deliveryState) : NOT_APPLICABLE,
     physical ? text(o.deliveryPincode) : NOT_APPLICABLE,

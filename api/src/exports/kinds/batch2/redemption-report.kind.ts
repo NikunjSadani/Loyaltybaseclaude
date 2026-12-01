@@ -64,6 +64,8 @@ import {
 } from '../../../reports/redemptions/redemption-report.rows';
 import { redemptionAboutRows } from '../../../reports/redemptions/redemption-report.about';
 import { createPodLinkWriter, podAboutRows, type PodLinkWriter } from '../../../rewards/pod/pod-excel-links';
+import { podViewerKind } from '../../../rewards/pod/pod.helpers';
+import { GifsyRoleService } from '../../../common/rbac/gifsy-role.service';
 import type { ExportKindDef, ExportRunContext } from '../../export-kinds';
 import { EXPORT_PAGE_SIZE, parseQueryDto } from './kind-support';
 
@@ -154,6 +156,21 @@ function podLinkSecret(ctx: Pick<ExportRunContext, 'moduleRef'>): string | undef
   return process.env.JWT_SECRET;
 }
 
+/**
+ * May the REQUESTER receive POD links? The SAME rule as the POD endpoints (pod.helpers podViewerKind): a read-only
+ * Gifsy staff member can run this report (reports:read) but must not get public links to files the POD routes would
+ * refuse them. Staff permissions come from GifsyRoleService; unavailable → fail closed (no links).
+ */
+export async function podLinksAllowedFor(ctx: Pick<ExportRunContext, 'moduleRef' | 'user'>): Promise<boolean> {
+  let roles: GifsyRoleService | undefined;
+  try {
+    roles = ctx.moduleRef.get(GifsyRoleService, { strict: false }) ?? undefined;
+  } catch {
+    roles = undefined;
+  }
+  return (await podViewerKind(ctx.user, roles ? (id) => roles!.getPermissions(id) : undefined)) !== null;
+}
+
 /** One POD link writer per workbook — the links' 15 days start NOW (when the file is generated). */
 export async function loadPodLinkWriter(
   db: Pick<Db, 'clientDomain'>,
@@ -161,6 +178,7 @@ export async function loadPodLinkWriter(
   clientId: string,
   callerOrigin: string,
   issuedAt: Date,
+  linksAllowed: boolean,
 ): Promise<PodLinkWriter> {
   const rows = await db.clientDomain.findMany({ where: { clientId }, select: { domain: true, isPrimary: true } });
   return createPodLinkWriter({
@@ -168,6 +186,7 @@ export async function loadPodLinkWriter(
     callerOrigin,
     domainRows: Array.isArray(rows) ? rows : [],
     issuedAt,
+    linksAllowed,
     secret: () => {
       const s = podLinkSecret(ctx);
       // Never write a broken link silently: no secret → the export fails with a clear server error.
@@ -223,7 +242,14 @@ async function run(ctx: ExportRunContext, raw: RedemptionExportParams, out: Xlsx
   });
 
   // 3. The workbook, from one consistent snapshot. POD links: 15 days from NOW (generation), not from the request.
-  const podLinks = await loadPodLinkWriter(ctx.prisma, ctx, p.clientId, raw.requestOrigin ?? '', new Date());
+  const podLinks = await loadPodLinkWriter(
+    ctx.prisma,
+    ctx,
+    p.clientId,
+    raw.requestOrigin ?? '',
+    new Date(),
+    await podLinksAllowedFor(ctx),
+  );
   return ctx.prisma.$transaction((tx) => runIn(tx, ctx, p, where, out, podLinks), {
     isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
     maxWait: 10_000,

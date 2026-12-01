@@ -3,7 +3,7 @@ import { BadRequestException, ForbiddenException, NotFoundException } from '@nes
 import { JwtService } from '@nestjs/jwt';
 import type { JwtPayload } from '../../common/decorators/current-user.decorator';
 import { PodService } from './pod.service';
-import { POD_MAX_BYTES, mintPodViewToken, podLinkExpiresAt } from './pod.helpers';
+import { POD_MAX_BYTES, mintPodViewToken, podDownloadName, podLinkExpiresAt, podViewerKind } from './pod.helpers';
 
 /**
  * PodService — access matrix, the 5-file cap under concurrency, magic-byte sniffing, size, the public token, the
@@ -356,12 +356,11 @@ describe('PodService — upload validation', () => {
   it('accepts PDF / JPG / PNG by their BYTES; stores under pod/<orderTenant>/<yyyy-mm>/ with the sniffed extension; audits each', async () => {
     const { svc, w } = setup();
     // The owner is un-assumed: the key folder is the ORDER's tenant (bajaj), never the caller's ('gifsy').
-    const res = await svc.uploadForPortal(OWNER, 'o-1', [
-      file(PDF, 'a.pdf'),
-      file(JPG, 'photo.jpeg', 'image/jpeg'),
-      file(PNG, 'scan.png', 'image/png'),
-    ]);
+    await svc.uploadForPortal(OWNER, 'o-1', [file(PDF, 'a.pdf')]);
+    await svc.uploadForPortal(OWNER, 'o-1', [file(JPG, 'photo.jpeg', 'image/jpeg')]);
+    const res = await svc.uploadForPortal(OWNER, 'o-1', [file(PNG, 'scan.png', 'image/png')]);
     expect(res.files.map((f) => f.contentType)).toEqual(['application/pdf', 'image/jpeg', 'image/png']);
+    expect(res.files.map((f) => f.fileName)).toEqual(['a.pdf', 'photo.jpg', 'scan.png']);
     const keys = w.pods.map((p) => p.objectKey);
     for (const k of keys) expect(k).toMatch(/^pod\/bajaj\/\d{4}-\d{2}\/uuid\d+-pod\.(pdf|jpg|png)$/);
     expect(w.audits.filter((a) => a.metadata.event === 'POD_UPLOADED')).toHaveLength(3);
@@ -369,12 +368,27 @@ describe('PodService — upload validation', () => {
     expect(w.audits[0].metadata).toMatchObject({ orderId: 'o-1', clientId: 'bajaj', via: 'portal', fileName: 'a.pdf' });
   });
 
+  it('polyglot: the stored name ALWAYS takes the sniffed extension, never the uploader one', async () => {
+    const { svc, w } = setup();
+    await svc.uploadForPortal(OWNER, 'o-1', [file(PNG, 'invoice.html', 'text/html')]);
+    await svc.uploadForPortal(OWNER, 'o-1', [file(PDF, '../../evil.svg.exe', 'image/svg+xml')]);
+    await svc.uploadForPortal(OWNER, 'o-1', [file(JPG, '<script>.jpg', 'image/jpeg')]);
+    expect(w.pods.map((p) => p.fileName)).toEqual(['invoice.png', 'evil svg.pdf', '_script_.jpg']);
+    expect(w.pods.map((p) => p.contentType)).toEqual(['image/png', 'application/pdf', 'image/jpeg']);
+  });
+
   it('a renamed .exe (and any non-PDF/JPG/PNG, e.g. GIF) is refused by its bytes — nothing stored', async () => {
     const { svc, w, storage } = setup();
     await expect(svc.uploadForPortal(OWNER, 'o-1', [file(EXE, 'proof.pdf', 'application/pdf')])).rejects.toThrow(/not a PDF, JPG or PNG/);
     await expect(svc.uploadForPortal(OWNER, 'o-1', [file(GIF, 'p.png', 'image/png')])).rejects.toThrow(BadRequestException);
-    // One bad file fails the whole request (the good one is not stored either).
-    await expect(svc.uploadForPortal(OWNER, 'o-1', [file(PDF), file(EXE, 'x.jpg', 'image/jpeg')])).rejects.toThrow(BadRequestException);
+    expect(storage.uploadFile).not.toHaveBeenCalled();
+    expect(w.pods).toHaveLength(0);
+  });
+
+  it('ONE file per request (memory bound): two files in one request are refused, nothing stored', async () => {
+    const { svc, w, storage } = setup();
+    await expect(svc.uploadForPortal(OWNER, 'o-1', [file(PDF), file(PDF)])).rejects.toThrow(/one file at a time/);
+    await expect(svc.uploadForVendor(VENDOR_A, 'o-1', [file(PDF), file(PDF)])).rejects.toThrow(/one file at a time/);
     expect(storage.uploadFile).not.toHaveBeenCalled();
     expect(w.pods).toHaveLength(0);
   });
@@ -387,7 +401,7 @@ describe('PodService — upload validation', () => {
     const over = Buffer.concat([exact, Buffer.from([0])]);
     await expect(svc.uploadForPortal(OWNER, 'o-1', [file(over)])).rejects.toThrow(/larger than 10 MB/);
     await expect(svc.uploadForPortal(OWNER, 'o-1', [file(Buffer.alloc(0))])).rejects.toThrow(/empty/);
-    await expect(svc.uploadForPortal(OWNER, 'o-1', [])).rejects.toThrow(/at least one file/);
+    await expect(svc.uploadForPortal(OWNER, 'o-1', [])).rejects.toThrow(/Choose a file/);
   });
 
   it('status: allowed on DISPATCHED / DELIVERED / RETURNED; refused (clearly) before dispatch and on CANCELLED', async () => {
@@ -401,42 +415,94 @@ describe('PodService — upload validation', () => {
     }
   });
 
-  it('cap: a 6th live file is refused with how many are left; a removed file frees a slot', async () => {
+  it('PHYSICAL gifts only: a gift card, a digital voucher or a cash order is refused (portal + vendor) and the list says why', async () => {
+    for (const over of [
+      { redemptionMode: 'GIFT_CARD' },
+      { redemptionMode: 'PHYSICAL_GIFT', fulfilmentChannel: 'DIGITAL_VOUCHER' },
+      { redemptionMode: 'BANK_TRANSFER' },
+    ]) {
+      const w = world();
+      Object.assign(w.orders[0], over);
+      const { svc, storage } = setup(w);
+      await expect(svc.uploadForPortal(OWNER, 'o-1', [file(PDF)])).rejects.toThrow(/only for physical gifts/);
+      await expect(svc.uploadForVendor(VENDOR_A, 'o-1', [file(PDF)])).rejects.toThrow(/only for physical gifts/);
+      expect(storage.uploadFile).not.toHaveBeenCalled();
+      const list = await svc.listForPortal(OWNER, 'o-1');
+      expect(list.canUpload).toBe(false);
+      expect(list.uploadBlockedReason).toMatch(/only for physical gifts/);
+    }
+  });
+
+  it('cap: a 6th live file is refused; a removed file frees a slot; a vendor is told to contact Gifsy', async () => {
     const { svc, w } = setup();
     for (let i = 0; i < 4; i++) seedPod(w);
-    await expect(svc.uploadForPortal(OWNER, 'o-1', [file(PDF), file(PDF)])).rejects.toThrow(/has 4 of 5 .* you can add 1 more/);
     await svc.uploadForPortal(OWNER, 'o-1', [file(PDF)]);
     await expect(svc.uploadForPortal(OWNER, 'o-1', [file(PDF)])).rejects.toThrow(/maximum of 5/);
+    await expect(svc.uploadForVendor(VENDOR_A, 'o-1', [file(PDF)])).rejects.toThrow(/Contact Gifsy to remove a wrong file/);
     const listFull = await svc.listForPortal(OWNER, 'o-1');
     expect(listFull.canUpload).toBe(false);
-    expect(listFull.uploadBlockedReason).toMatch(/maximum of 5/);
+    expect(listFull.uploadBlockedReason).toMatch(/maximum of 5.*Remove one to add another/);
+    expect((await svc.listForVendor(VENDOR_A, 'o-1')).uploadBlockedReason).toMatch(/Contact Gifsy to remove a wrong file/);
     await svc.remove(OWNER, 'o-1', w.pods[0].id, 'wrong photo');
     await expect(svc.uploadForPortal(OWNER, 'o-1', [file(PDF)])).resolves.toBeTruthy();
   });
 
-  it('cap under CONCURRENCY: two simultaneous 3-file uploads on an empty order → exactly one wins; the loser stores nothing', async () => {
+  it('cap under CONCURRENCY: 4 live + two simultaneous uploads → exactly one wins; the loser stores nothing', async () => {
     const { svc, w, storage } = setup();
+    for (let i = 0; i < 4; i++) seedPod(w);
     const results = await Promise.allSettled([
-      svc.uploadForPortal(OWNER, 'o-1', [file(PDF), file(PDF), file(PDF)]),
-      svc.uploadForPortal(OWNER_IN_BAJAJ, 'o-1', [file(PNG, 'a.png', 'image/png'), file(PNG, 'b.png', 'image/png'), file(PNG, 'c.png', 'image/png')]),
+      svc.uploadForPortal(OWNER, 'o-1', [file(PDF)]),
+      svc.uploadForPortal(OWNER_IN_BAJAJ, 'o-1', [file(PNG, 'a.png', 'image/png')]),
     ]);
     expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
     const rejected = results.find((r) => r.status === 'rejected') as PromiseRejectedResult;
     expect(rejected.reason).toBeInstanceOf(BadRequestException);
-    expect(String(rejected.reason.message)).toMatch(/has 3 of 5 .* you can add 2 more\. Nothing was added/);
-    expect(w.pods.filter((p) => !p.removedAt)).toHaveLength(3);
-    // The loser's already-written objects were deleted — no orphans.
-    expect(storage.deleteFile).toHaveBeenCalledTimes(3);
-    expect(w.objects.size).toBe(3);
+    expect(String(rejected.reason.message)).toMatch(/maximum of 5 .*nothing was added/);
+    expect(w.pods.filter((p) => !p.removedAt)).toHaveLength(5);
+    // The loser's already-written object was deleted — no orphan.
+    expect(storage.deleteFile).toHaveBeenCalledTimes(1);
+    expect(w.objects.size).toBe(5);
   });
 
-  it('a storage failure mid-upload rolls back: no rows, no orphaned objects', async () => {
+  it('a storage failure rolls back: no row, no object', async () => {
     const { svc, w, storage } = setup();
-    storage.uploadFile.mockImplementationOnce(async (b: Buffer, k: string, t: string) => { w.objects.set(k, { bytes: b, type: t }); return k; });
     storage.uploadFile.mockImplementationOnce(async () => { throw new Error('GCS down'); });
-    await expect(svc.uploadForPortal(OWNER, 'o-1', [file(PDF), file(PDF)])).rejects.toThrow('GCS down');
+    await expect(svc.uploadForPortal(OWNER, 'o-1', [file(PDF)])).rejects.toThrow('GCS down');
     expect(w.pods).toHaveLength(0);
     expect(w.objects.size).toBe(0);
+  });
+
+  it('an object that cannot be deleted after a rejected upload is logged at ERROR level with its key (never silent)', async () => {
+    const { svc, w, storage } = setup();
+    for (let i = 0; i < 5; i++) seedPod(w);
+    storage.deleteFile.mockImplementationOnce(async () => { throw new Error('permission denied'); });
+    const errSpy = jest
+      .spyOn((svc as unknown as { logger: { error: (m: string) => void } }).logger, 'error')
+      .mockImplementation(() => undefined);
+    await expect(svc.uploadForPortal(OWNER, 'o-1', [file(PDF)])).rejects.toThrow(/maximum of 5/);
+    const line = errSpy.mock.calls.map((c) => String(c[0])).find((m) => m.startsWith('POD ORPHAN'));
+    expect(line).toMatch(/key=pod\/bajaj\/\d{4}-\d{2}\/uuid\d+-pod\.pdf order=o-1 client=bajaj: permission denied/);
+  });
+});
+
+// ─── The ONE viewer rule (also used by the Redemption report for its POD links) ───────────────────────────────────
+describe('podViewerKind — shared rule', () => {
+  const perms = async (id?: string) => new Set(id === 'role-orders' ? ['rewards:manage_orders'] : ['rewards:read']);
+  it('operator / client admin / nobody', async () => {
+    expect(await podViewerKind(OWNER, perms)).toBe('operator');
+    expect(await podViewerKind(STAFF_ORDERS, perms)).toBe('operator');
+    expect(await podViewerKind(STAFF_READONLY, perms)).toBeNull();
+    expect(await podViewerKind(STAFF_ORDERS)).toBeNull(); // no permission resolver → fail closed
+    expect(await podViewerKind(BAJAJ_ADMIN, perms)).toBe('clientAdmin');
+    expect(await podViewerKind({ ...BAJAJ_ADMIN, clientId: '' }, perms)).toBeNull();
+    for (const u of [MIS, MEMBER, VENDOR_A]) expect(await podViewerKind(u, perms)).toBeNull();
+  });
+
+  it('download names: sanitised base + the STORED type\'s extension (never the uploader\'s)', () => {
+    expect(podDownloadName('invoice.html', 'image/png')).toBe('invoice.png');
+    expect(podDownloadName('x"; filename=evil.html', 'application/pdf')).toBe('x_ filename_evil.pdf');
+    expect(podDownloadName('', 'image/jpeg')).toBe('pod.jpg');
+    expect(podDownloadName('a.pdf', 'text/html')).toBe('a.bin');
   });
 });
 

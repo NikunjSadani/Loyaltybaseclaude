@@ -152,7 +152,7 @@ describe('OrderPodPanel', () => {
     expect(link.getAttribute('rel')).toContain('noopener');
     expect(screen.queryByTestId('pod-input')).toBeNull();
     expect(screen.queryByTestId('pod-remove')).toBeNull();
-    expect(screen.getByText(/View only — Gifsy adds proof of delivery/)).toBeTruthy();
+    expect(screen.getByText(/View only — Gifsy or the fulfilment partner adds proof of delivery/)).toBeTruthy();
   });
 
   it('remove asks first (with an optional reason), then DELETEs and refreshes the list', async () => {
@@ -213,8 +213,83 @@ describe('OrderPodPanel', () => {
     mockFetch([listOf()]);
     render(<OrderPodPanel orderId="o1" audience="portal" />);
     await screen.findByTestId('pod-empty');
-    expect(screen.getByTestId('pod-progress').getAttribute('aria-live')).toBe('polite');
+    expect(screen.getByTestId('pod-announce').getAttribute('aria-live')).toBe('polite');
   });
+
+  it('the live region announces each file START and FINISH only — never the percentage steps', async () => {
+    mockFetch([listOf(), listOf({ files: [fileRow('a')], noPod: false })]);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const uploader: PodUploader = vi.fn(async (_u, _f, onProgress) => {
+      onProgress(10);
+      onProgress(55);
+      await gate;
+      return { ok: true, status: 201, json: {} };
+    });
+    render(<OrderPodPanel orderId="o1" audience="portal" uploader={uploader} />);
+    await screen.findByTestId('pod-empty');
+    pick([pdf('a.pdf')]);
+    const live = screen.getByTestId('pod-announce');
+    await waitFor(() => expect(live.textContent).toBe('Uploading 1 of 1: a.pdf'));
+    expect(live.textContent).not.toMatch(/%/);
+    release();
+    await waitFor(() => expect(live.textContent).toBe('a.pdf uploaded (1 of 1).'));
+  });
+
+  it('after a confirmed Remove, focus moves to the panel heading', async () => {
+    mockFetch([listOf({ files: [fileRow('a')], noPod: false })]);
+    render(<OrderPodPanel orderId="o1" audience="portal" />);
+    await screen.findByText('a.pdf');
+    fireEvent.click(screen.getByRole('button', { name: 'Remove a.pdf' }));
+    fireEvent.click(await screen.findByTestId('pod-remove-confirm'));
+    const heading = await screen.findByRole('heading', { name: /Proof of delivery/ });
+    await waitFor(() => expect(document.activeElement).toBe(heading));
+  });
+
+  it('vendor: tells the vendor to contact Gifsy to remove a wrong file', async () => {
+    mockFetch([listOf({ canRemove: false, files: [fileRow('a')] })]);
+    render(<OrderPodPanel orderId="o1" audience="vendor" />);
+    await screen.findByText('a.pdf');
+    expect(screen.getByText(/Contact Gifsy to remove a wrong file/)).toBeTruthy();
+  });
+
+  it('a new refreshKey (e.g. the order status changed) re-reads the list', async () => {
+    const calls = mockFetch([listOf({ canUpload: false, uploadBlockedReason: 'Proof of delivery can be added once the order is Dispatched (it is Processing).' }), listOf()]);
+    const { rerender } = render(<OrderPodPanel orderId="o1" audience="portal" refreshKey="PROCESSING" />);
+    expect((await screen.findByTestId('pod-blocked')).textContent).toMatch(/once the order is Dispatched/);
+    rerender(<OrderPodPanel orderId="o1" audience="portal" refreshKey="DISPATCHED" />);
+    await waitFor(() => expect(screen.queryByTestId('pod-blocked')).toBeNull());
+    expect(calls.filter((c) => c.method === 'GET')).toHaveLength(2);
+  });
+
+  it('closing the panel mid-upload does NOT drop files: the rest still upload and any failure is shown in a dialog', async () => {
+    mockFetch([listOf()]);
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const sent: string[] = [];
+    const uploader: PodUploader = vi.fn(async (_u, f, _p, signal) => {
+      sent.push(f.name);
+      if (f.name === 'a.pdf') await gate;
+      expect(signal.aborted).toBe(false);
+      return f.name === 'b.pdf'
+        ? { ok: false, status: 400, json: { success: false, error: 'Not a real PDF' } }
+        : { ok: true, status: 201, json: {} };
+    });
+    const onUploadingChange = vi.fn();
+    const { unmount } = render(<OrderPodPanel orderId="o1" audience="portal" uploader={uploader} onUploadingChange={onUploadingChange} />);
+    await screen.findByTestId('pod-empty');
+    pick([pdf('a.pdf'), pdf('b.pdf')]);
+    await waitFor(() => expect(onUploadingChange).toHaveBeenCalledWith(true));
+    unmount();
+    release();
+    await waitFor(() => expect(alertSpy).toHaveBeenCalled());
+    expect(sent).toEqual(['a.pdf', 'b.pdf']);
+    expect(String(alertSpy.mock.calls[0][0])).toMatch(/1 of 2 file\(s\) uploaded[\s\S]*b\.pdf: Not a real PDF/);
+    expect(onUploadingChange).toHaveBeenLastCalledWith(false);
+    alertSpy.mockRestore();
+  });
+
 
   it('NoPodBadge reads "No POD"', () => {
     render(<NoPodBadge />);

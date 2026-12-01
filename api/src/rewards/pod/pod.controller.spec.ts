@@ -67,19 +67,32 @@ describe('POD controllers', () => {
     expect(svc.streamByToken).toHaveBeenCalledWith('t');
   });
 
-  it('upload: up to 5 files in "files" reach the service; a 6th file or an 11 MB file is refused by multer', async () => {
-    const ok = await request(app.getHttpServer())
+  it('file responses carry Content-Security-Policy: sandbox and name the download with the STORED type\'s extension', async () => {
+    svc.streamByToken.mockImplementationOnce(async () => ({
+      stream: Readable.from([bytes]), size: bytes.length, type: 'image/png', inline: true, fileName: 'invoice.html',
+    }));
+    const res = await request(app.getHttpServer()).get('/pod/view?token=t2');
+    expect(res.headers['content-security-policy']).toBe('sandbox');
+    expect(res.headers['content-disposition']).toBe('inline; filename="invoice.png"');
+    svc.streamForPortal.mockImplementationOnce(async () => ({
+      stream: Readable.from([bytes]), size: bytes.length, type: 'application/pdf', inline: false, fileName: 'x.svg',
+    }));
+    const authed = await request(app.getHttpServer()).get('/rewards/pod/p1/file');
+    expect(authed.headers['content-security-policy']).toBe('sandbox');
+    expect(authed.headers['content-disposition']).toBe('attachment; filename="x.pdf"');
+  });
+
+  it('upload: ONE file per request reaches the service; a 2nd file or an 11 MB file is refused by multer', async () => {
+    const ok = await request(app.getHttpServer()).post('/rewards/orders/o-1/pod').attach('files', bytes, 'a.pdf');
+    expect(ok.status).toBe(201);
+    expect(ok.body).toEqual({ received: 1 });
+
+    const two = await request(app.getHttpServer())
       .post('/rewards/orders/o-1/pod')
       .attach('files', bytes, 'a.pdf')
       .attach('files', bytes, 'b.pdf');
-    expect(ok.status).toBe(201);
-    expect(ok.body).toEqual({ received: 2 });
-
-    let six = request(app.getHttpServer()).post('/rewards/orders/o-1/pod');
-    for (let i = 0; i < 6; i++) six = six.attach('files', bytes, `f${i}.pdf`);
-    const tooMany = await six;
-    expect(tooMany.status).toBe(400);
-    expect(JSON.stringify(tooMany.body)).toMatch(/at most 5 files/);
+    expect(two.status).toBe(400);
+    expect(JSON.stringify(two.body)).toMatch(/one file at a time/);
 
     const big = Buffer.alloc(11 * 1024 * 1024, 0x20);
     const tooBig = await request(app.getHttpServer()).post('/rewards/orders/o-1/pod').attach('files', big, 'big.pdf');

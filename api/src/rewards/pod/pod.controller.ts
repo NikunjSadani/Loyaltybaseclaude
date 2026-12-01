@@ -34,9 +34,13 @@ function sendPod(res: Response, f: PodStream): StreamableFile {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
+  // Defence in depth against a polyglot: even if a browser rendered the bytes as a document, it would run in an opaque,
+  // script-less origin — never the portal's.
+  res.setHeader('Content-Security-Policy', 'sandbox');
   return streamObjectResponse(res, { stream: f.stream, size: f.size }, {
     type: f.type,
-    disposition: podContentDisposition(f.fileName, f.inline),
+    // Name = sanitised base + the SNIFFED type's extension — never the uploader's extension.
+    disposition: podContentDisposition(f.fileName, f.type, f.inline),
   });
 }
 

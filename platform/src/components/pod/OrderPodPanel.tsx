@@ -90,18 +90,26 @@ export function OrderPodPanel({
   audience,
   uploader = xhrUploader,
   onChanged,
+  refreshKey,
+  onUploadingChange,
 }: {
   orderId: string;
   audience: PodAudience;
   uploader?: PodUploader;
   /** Told after a successful upload / removal (e.g. so a list can drop its "No POD" badge). */
   onChanged?: (list: PodList) => void;
+  /** Change it (e.g. the order's status) to re-read the list — canUpload / the reason follow the order. */
+  refreshKey?: string | number;
+  /** Told when an upload run starts / ends (a parent keeps the panel open meanwhile). */
+  onUploadingChange?: (uploading: boolean) => void;
 }) {
   const [list, setList] = useState<PodList | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
   const [progress, setProgress] = useState<{ index: number; total: number; name: string; pct: number } | null>(null);
+  // Screen-reader announcement: per-file START and FINISH only (never every percent step).
+  const [announce, setAnnounce] = useState('');
   const [preError, setPreError] = useState<string | null>(null);
   const [summary, setSummary] = useState<{ text: string; failures: Failure[] } | null>(null);
   const [confirmRemove, setConfirmRemove] = useState<PodFile | null>(null);
@@ -115,15 +123,21 @@ export function OrderPodPanel({
   useEffect(() => {
     onChangedRef.current = onChanged;
   }, [onChanged]);
+  const onUploadingRef = useRef(onUploadingChange);
+  useEffect(() => {
+    onUploadingRef.current = onUploadingChange;
+  }, [onUploadingChange]);
+  const headingRef = useRef<HTMLHeadingElement>(null);
   const headingId = useId();
   const hintId = useId();
   const reasonId = useId();
 
   useEffect(() => {
     mountedRef.current = true;
+    // On unmount an in-progress upload run is NOT aborted: the remaining files keep uploading, and if any file
+    // fails or cannot be confirmed the person is told in a dialog (handleFiles) — a file is never lost silently.
     return () => {
       mountedRef.current = false;
-      abortRef.current?.abort();
     };
   }, []);
 
@@ -162,7 +176,7 @@ export function OrderPodPanel({
 
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, refreshKey]);
 
   const used = list?.files.length ?? 0;
   const max = list?.maxFiles ?? 5;
@@ -203,13 +217,18 @@ export function OrderPodPanel({
     const controller = new AbortController();
     abortRef.current = controller;
     setUploading(true);
+    onUploadingRef.current?.(true);
     const failures: Failure[] = [];
     let done = 0;
+    const say = (t: string) => {
+      if (mountedRef.current) setAnnounce(t);
+    };
     try {
       for (let i = 0; i < files.length; i++) {
         if (controller.signal.aborted) return;
         const f = files[i];
-        setProgress({ index: i, total: files.length, name: f.name, pct: 0 });
+        if (mountedRef.current) setProgress({ index: i, total: files.length, name: f.name, pct: 0 });
+        say(`Uploading ${i + 1} of ${files.length}: ${f.name}`);
         const onPct = (pct: number) => {
           if (mountedRef.current) setProgress((p) => (p && p.index === i ? { ...p, pct } : p));
         };
@@ -224,10 +243,12 @@ export function OrderPodPanel({
         if (controller.signal.aborted) return;
         if (out.ok) {
           done++;
+          say(`${f.name} uploaded (${i + 1} of ${files.length}).`);
           continue;
         }
         if (out.networkError) {
           failures.push({ name: f.name, reason: networkErrorMessage(UNSURE_NOTE), unsure: true });
+          say(`${f.name} may not have uploaded (${i + 1} of ${files.length}).`);
           continue;
         }
         const definite = out.status >= 400 && out.status < 500;
@@ -236,9 +257,18 @@ export function OrderPodPanel({
           reason: responseErrorMessage({ status: out.status }, out.json, definite ? REJECTED_NOTE : UNSURE_NOTE),
           unsure: !definite,
         });
+        say(`${f.name} was not uploaded (${i + 1} of ${files.length}).`);
       }
     } finally {
       if (abortRef.current === controller) abortRef.current = null;
+      onUploadingRef.current?.(false);
+      if (!mountedRef.current && failures.length > 0) {
+        // The panel was closed / the page moved on while uploading: still never silent.
+        window.alert(
+          `Proof of delivery — ${done} of ${files.length} file(s) uploaded. Not uploaded (or not confirmed):\n` +
+            failures.map((x) => `• ${x.name}: ${x.reason}`).join('\n'),
+        );
+      }
       if (!controller.signal.aborted && mountedRef.current) {
         setProgress(null);
         setUploading(false);
@@ -276,6 +306,8 @@ export function OrderPodPanel({
         setList(fresh);
         onChangedRef.current?.(fresh);
       }
+      // The removed file's button is gone — move focus to the panel heading once the dialog has closed.
+      setTimeout(() => headingRef.current?.focus(), 0);
     } catch {
       setRemoveError(networkErrorMessage('Refresh to check whether it was removed.'));
     } finally {
@@ -291,7 +323,7 @@ export function OrderPodPanel({
     >
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 id={headingId} className="text-xs font-semibold text-gray-700">
+          <h2 id={headingId} ref={headingRef} tabIndex={-1} className="text-xs font-semibold text-gray-700 focus:outline-none">
             Proof of delivery
             {list && (
               <span className="ml-1.5 font-normal text-gray-400" data-testid="pod-count">
@@ -331,7 +363,8 @@ export function OrderPodPanel({
       <p id={hintId} className="text-[11px] text-gray-400">
         PDF, JPG or PNG · up to 10&nbsp;MB each · up to {max} files per order. Optional — an order can be marked
         delivered without it.
-        {list && !isUploader && <> View only — Gifsy adds proof of delivery.</>}
+        {list && !isUploader && <> View only — Gifsy or the fulfilment partner adds proof of delivery.</>}
+        {audience === 'vendor' && list && !list.piiWithheld && <> Contact Gifsy to remove a wrong file.</>}
       </p>
 
       {isUploader && list && !list.piiWithheld && !list.canUpload && list.uploadBlockedReason && (
@@ -346,11 +379,14 @@ export function OrderPodPanel({
         </p>
       )}
 
-      {/* Always mounted so screen readers announce progress changes. */}
-      <div aria-live="polite" data-testid="pod-progress" className={progress ? 'space-y-1' : 'sr-only'}>
+      {/* Always mounted so screen readers announce it; it changes only when a file STARTS or FINISHES. */}
+      <p aria-live="polite" data-testid="pod-announce" className="sr-only">
+        {announce}
+      </p>
+      <div data-testid="pod-progress" className={progress ? 'space-y-1' : 'hidden'}>
         {progress && (
           <>
-            <p className="text-xs text-gray-600">
+            <p className="text-xs text-gray-600" aria-hidden="true">
               Uploading {progress.index + 1} of {progress.total}: {progress.name} — {progress.pct}%
             </p>
             <div

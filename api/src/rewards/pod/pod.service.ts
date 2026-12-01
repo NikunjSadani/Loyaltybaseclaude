@@ -22,8 +22,11 @@ import {
   POD_KEY_PREFIX,
   POD_MAX_BYTES,
   POD_MAX_FILES,
+  POD_PHYSICAL_ONLY_MESSAGE,
   POD_UPLOAD_STATUSES,
   isNoPod,
+  isPhysicalGift,
+  podViewerKind,
   isPodKeyForClient,
   podDisplayName,
   podServeAs,
@@ -86,6 +89,9 @@ const ORDER_SELECT = {
 
 type PodOrder = Prisma.RedemptionOrderGetPayload<{ select: typeof ORDER_SELECT }>;
 
+/** Files accepted in ONE upload request (memory bound — multer buffers the whole body). */
+export const POD_FILES_PER_REQUEST = 1;
+
 const POD_ROW_SELECT = {
   id: true,
   orderId: true,
@@ -146,16 +152,13 @@ export class PodService {
 
   /** Resolve the portal caller (Gifsy operator / client admin), or 403. */
   private async viewer(user: JwtPayload): Promise<PodViewer> {
-    if (user?.role === 'GIFSY_ADMIN') return { kind: 'operator' };
+    // ONE rule (pod.helpers podViewerKind) — the Redemption report uses the same function for its POD links.
+    const kind = await podViewerKind(user, this.gifsyRoles ? (id) => this.gifsyRoles!.getPermissions(id) : undefined);
+    if (kind) return { kind };
     if (user?.role === 'GIFSY_STAFF') {
-      const perms = this.gifsyRoles ? await this.gifsyRoles.getPermissions(user.gifsyRoleId) : new Set<string>();
-      if (perms.has('rewards:manage_orders')) return { kind: 'operator' };
       throw new ForbiddenException('Proof of delivery is available to Gifsy staff who manage orders.');
     }
-    if (user?.role === 'CLIENT_ADMIN') {
-      if (!user.clientId) throw new ForbiddenException('No client context for this admin.');
-      return { kind: 'clientAdmin' };
-    }
+    if (user?.role === 'CLIENT_ADMIN') throw new ForbiddenException('No client context for this admin.');
     throw new ForbiddenException('You do not have access to proof of delivery.');
   }
 
@@ -254,9 +257,12 @@ export class PodService {
   ): PodListDto {
     let uploadBlockedReason: string | null = null;
     if (opts.mayUpload) {
-      if (!POD_UPLOAD_STATUSES.includes(order.status)) uploadBlockedReason = podUploadStatusMessage(order.status);
+      if (!isPhysicalGift(order)) uploadBlockedReason = POD_PHYSICAL_ONLY_MESSAGE;
+      else if (!POD_UPLOAD_STATUSES.includes(order.status)) uploadBlockedReason = podUploadStatusMessage(order.status);
       else if (rows.length >= POD_MAX_FILES) {
-        uploadBlockedReason = `This order already has the maximum of ${POD_MAX_FILES} proof-of-delivery files.${opts.canRemove ? ' Remove one to add another.' : ''}`;
+        uploadBlockedReason = `This order already has the maximum of ${POD_MAX_FILES} proof-of-delivery files.${
+          opts.canRemove ? ' Remove one to add another.' : ' Contact Gifsy to remove a wrong file.'
+        }`;
       } else if (opts.blockedWhenAllowed) uploadBlockedReason = opts.blockedWhenAllowed;
     }
     return {
@@ -311,6 +317,12 @@ export class PodService {
     return { stream: file.stream, size: file.size, type, inline, fileName: row.fileName };
   }
 
+  /** Physical gifts only (owner scope) + an upload-able status — checked before any byte is stored. */
+  private assertUploadable(order: PodOrder): void {
+    if (!isPhysicalGift(order)) throw new BadRequestException(POD_PHYSICAL_ONLY_MESSAGE);
+    if (!POD_UPLOAD_STATUSES.includes(order.status)) throw new BadRequestException(podUploadStatusMessage(order.status));
+  }
+
   private async liveRow(podId: string): Promise<PodRow> {
     const row = await this.prisma.redemptionOrderPod.findUnique({ where: { id: podId }, select: POD_ROW_SELECT });
     if (!row || row.removedAt) throw new NotFoundException('File not found');
@@ -362,9 +374,10 @@ export class PodService {
   /** Validate EVERY file (count, empty, size, sniffed type) before storing any — one bad file fails the request. */
   private validate(files: Express.Multer.File[] | undefined): ReadyFile[] {
     const incoming = (files ?? []).filter(Boolean);
-    if (incoming.length === 0) throw new BadRequestException('Choose at least one file to upload.');
-    if (incoming.length > POD_MAX_FILES) {
-      throw new BadRequestException(`Too many files in one upload — at most ${POD_MAX_FILES}.`);
+    if (incoming.length === 0) throw new BadRequestException('Choose a file to upload.');
+    // ONE file per request (memory: at most ~10 MB buffered per request); the portal sends files one at a time.
+    if (incoming.length > POD_FILES_PER_REQUEST) {
+      throw new BadRequestException('Upload one file at a time.');
     }
     return incoming.map((f) => {
       const name = f.originalname || 'file';
@@ -414,7 +427,9 @@ export class PodService {
           const room = Math.max(0, POD_MAX_FILES - live);
           throw new BadRequestException(
             room === 0
-              ? `This order already has the maximum of ${POD_MAX_FILES} proof-of-delivery files — nothing was added.`
+              ? `This order already has the maximum of ${POD_MAX_FILES} proof-of-delivery files — nothing was added.${
+                  actor.via === 'vendor' ? ' Contact Gifsy to remove a wrong file.' : ''
+                }`
               : `This order has ${live} of ${POD_MAX_FILES} proof-of-delivery files — you can add ${room} more. Nothing was added.`,
           );
         }
@@ -456,7 +471,15 @@ export class PodService {
         }
       });
     } catch (e) {
-      await Promise.allSettled(written.map((k) => this.storage.deleteFile(k)));
+      const cleanup = await Promise.allSettled(written.map((k) => this.storage.deleteFile(k)));
+      cleanup.forEach((r, i) => {
+        if (r.status === 'rejected') {
+          // An ORPHANED object (stored, never recorded). No sweeper — this line is the record: never silent.
+          this.logger.error(
+            `POD ORPHAN: could not delete stored object after a rejected upload — key=${written[i]} order=${order.id} client=${order.clientId}: ${(r.reason as Error)?.message ?? r.reason}`,
+          );
+        }
+      });
       if (written.length && !(e instanceof BadRequestException || e instanceof NotFoundException)) {
         this.logger.error(`POD upload failed for order ${order.id}: ${(e as Error).message}`);
       }
@@ -469,7 +492,7 @@ export class PodService {
     await this.requireOperator(user);
     const ready = this.validate(files);
     const order = await this.findOrderForPortal(user, { kind: 'operator' }, orderId);
-    if (!POD_UPLOAD_STATUSES.includes(order.status)) throw new BadRequestException(podUploadStatusMessage(order.status));
+    this.assertUploadable(order);
     await this.store(
       { userId: user.sub, vendorId: null, role: user.role, assumed: !!user.assumed, via: 'portal' },
       order,
@@ -484,7 +507,7 @@ export class PodService {
     const { order, scope, withheld } = await this.findOrderForVendor(user, orderId);
     if (withheld) throw new ForbiddenException(PodService.VENDOR_WINDOW_CLOSED);
     const ready = this.validate(files);
-    if (!POD_UPLOAD_STATUSES.includes(order.status)) throw new BadRequestException(podUploadStatusMessage(order.status));
+    this.assertUploadable(order);
     await this.store(
       { userId: user.sub, vendorId: scope.vendorId, role: user.role, assumed: false, via: 'vendor' },
       order,

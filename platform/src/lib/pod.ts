@@ -53,6 +53,17 @@ export function podRemoveUrl(orderId: string, podId: string): string {
   return `/api/rewards/orders/${encodeURIComponent(orderId)}/pod/${encodeURIComponent(podId)}`;
 }
 
+/**
+ * POD is for PHYSICAL gifts only (owner scope — the server refuses the rest): not cash, not a gift card, not a gift
+ * sent as a digital voucher. Same rule as the API (pod.helpers isPhysicalGift).
+ */
+export function isPodEligible(o: { redemptionMode?: string | null; fulfilmentChannel?: string | null }): boolean {
+  const mode = o.redemptionMode ?? '';
+  if (mode === 'UPI' || mode === 'BANK_TRANSFER' || mode === 'GIFT_CARD') return false;
+  if (o.fulfilmentChannel === 'DIGITAL_VOUCHER') return false;
+  return mode === 'PHYSICAL_GIFT';
+}
+
 export function fmtPodSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;

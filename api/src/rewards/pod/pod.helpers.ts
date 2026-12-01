@@ -12,6 +12,37 @@
  */
 import type { JwtService } from '@nestjs/jwt';
 
+// ─── Who may open POD files (ONE rule — PodService and every export that writes POD links use it) ──────────────
+
+/** The role facts the rule needs (a JwtPayload satisfies it). */
+export interface PodViewerIdentity {
+  role?: string | null;
+  clientId?: string | null;
+  gifsyRoleId?: string | null;
+}
+
+/**
+ * May this PORTAL user open POD files (and therefore receive POD links)? The same people who see the delivery address:
+ *  - 'operator'    — GIFSY_ADMIN, or GIFSY_STAFF whose GifsyRole grants rewards:manage_orders;
+ *  - 'clientAdmin' — CLIENT_ADMIN with a tenant (view only, own tenant);
+ *  - null          — everyone else (read-only staff, MIS, sales, members, vendors on portal routes).
+ * `staffPermissions` is called only for GIFSY_STAFF (no lookup for anyone else); a missing resolver fails CLOSED.
+ */
+export async function podViewerKind(
+  user: PodViewerIdentity | null | undefined,
+  staffPermissions?: (gifsyRoleId: string | undefined) => Promise<ReadonlySet<string>>,
+): Promise<'operator' | 'clientAdmin' | null> {
+  if (!user) return null;
+  if (user.role === 'GIFSY_ADMIN') return 'operator';
+  if (user.role === 'GIFSY_STAFF') {
+    if (!staffPermissions) return null;
+    const perms = await staffPermissions(user.gifsyRoleId ?? undefined);
+    return perms.has('rewards:manage_orders') ? 'operator' : null;
+  }
+  if (user.role === 'CLIENT_ADMIN' && user.clientId) return 'clientAdmin';
+  return null;
+}
+
 /** Per-file byte ceiling (owner: ≤ 10 MB). */
 export const POD_MAX_BYTES = 10 * 1024 * 1024;
 
@@ -27,6 +58,10 @@ export const POD_ALLOWED_MIME: ReadonlySet<string> = new Set(['application/pdf',
  * return dispute needs. (Removal is allowed in any status — it only hides a wrong file.)
  */
 export const POD_UPLOAD_STATUSES: readonly string[] = ['DISPATCHED', 'DELIVERED', 'RETURNED'];
+
+/** Owner scope: POD is for PHYSICAL gifts only (never e-vouchers / gift cards / cash). */
+export const POD_PHYSICAL_ONLY_MESSAGE =
+  'Proof of delivery is only for physical gifts — this order is a voucher, gift card or cash payout.';
 
 export function podUploadStatusMessage(status: string): string {
   return `Proof of delivery can be added once the order is Dispatched (it is ${statusWord(status)}). It can be added to Dispatched, Delivered and Returned orders.`;
@@ -54,24 +89,35 @@ export function isPodKeyForClient(key: unknown, clientId: string): key is string
   );
 }
 
+/** The safe extension for each accepted (sniffed) type. */
+const POD_EXT: Record<string, string> = { 'application/pdf': 'pdf', 'image/jpeg': 'jpg', 'image/png': 'png' };
+
 /**
- * The display file name kept on the row: the client's name, stripped of any path and control characters and cut to
- * 120 chars. Display-only — the object key never uses it. Falls back to `pod.<ext>`.
+ * The sanitised BASE of a client file name: path and the LAST extension removed, any remaining dots become spaces,
+ * only letters / digits / space / `_` / `-` kept (everything else → `_`), ≤ 100 chars. '' when nothing is left.
  */
-export function podDisplayName(original: string | undefined | null, ext: string): string {
-  const base = String(original ?? '')
-    .split(/[\\/]/)
-    .pop()!
-    // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u001f\u007f]/g, '')
-    .trim()
-    .slice(0, 120);
-  return base || `pod.${ext}`;
+function sanitisedBase(original: string | undefined | null): string {
+  const leaf = String(original ?? '').split(/[\\/]/).pop() ?? '';
+  const noExt = leaf.replace(/\.[^.]*$/, '').replace(/\./g, ' ');
+  return noExt.replace(/[^\w\- ]+/g, '_').replace(/\s+/g, ' ').trim().slice(0, 100);
 }
 
-/** A header-safe ASCII file name for Content-Disposition (never lets a stored name break or inject the header). */
-export function podHeaderFileName(fileName: string): string {
-  return (fileName || 'pod').replace(/[^\w.\- ]+/g, '_').slice(0, 120) || 'pod';
+/**
+ * The name stored on the row: `<sanitised base>.<SNIFFED ext>` — the uploader's extension is NEVER kept (a polyglot
+ * "x.html" whose bytes sniff as PNG is stored as "x.png"). Falls back to `pod.<ext>`. Display-only — the object key
+ * never uses it.
+ */
+export function podDisplayName(original: string | undefined | null, ext: string): string {
+  return `${sanitisedBase(original) || 'pod'}.${ext}`;
+}
+
+/**
+ * The Content-Disposition name: the stored name's sanitised base + the extension of the STORED (sniffed) content
+ * type, recomputed at serve time — even an older / altered row can never name a download `.html` / `.svg`.
+ */
+export function podDownloadName(fileName: string, contentType: string): string {
+  const ext = POD_EXT[(contentType || '').toLowerCase()] ?? 'bin';
+  return `${sanitisedBase(fileName) || 'pod'}.${ext}`;
 }
 
 /**
@@ -84,8 +130,8 @@ export function podServeAs(contentType: string): { type: string; inline: boolean
   return { type: mime, inline: mime.startsWith('image/') };
 }
 
-export function podContentDisposition(fileName: string, inline: boolean): string {
-  return `${inline ? 'inline' : 'attachment'}; filename="${podHeaderFileName(fileName)}"`;
+export function podContentDisposition(fileName: string, contentType: string, inline: boolean): string {
+  return `${inline ? 'inline' : 'attachment'}; filename="${podDownloadName(fileName, contentType)}"`;
 }
 
 /**

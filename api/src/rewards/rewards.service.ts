@@ -4043,6 +4043,8 @@ export class RewardsService {
       returnedAt: stampFor('RETURNED') ?? (order.status === 'RETURNED' ? order.updatedAt : null),
       createdAt: order.createdAt,
       updatedAt: order.updatedAt,
+      // Proof of delivery (2026-11-30): the list re-reads this after an in-place status change.
+      noPod: (await loadNoPodOrderIds(this.prisma, [order])).has(order.id),
     };
   }
 

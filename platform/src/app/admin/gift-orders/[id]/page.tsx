@@ -58,6 +58,7 @@ import {
 } from '@/lib/gift-orders';
 import { redemptionModeLabel } from '@/lib/redemption-mode';
 import { OrderPodPanel } from '@/components/pod/OrderPodPanel';
+import { isPodEligible } from '@/lib/pod';
 
 function formatDate(iso?: string | null): string {
   if (!iso) return '—';
@@ -205,7 +206,8 @@ export default function GiftOrderDetailPage() {
           <FulfilmentForm order={order} onSaved={() => { showToast('Fulfilment details saved.'); void load(); }} onError={(m) => showToast(m, 'error')} />
 
           {/* Proof of delivery — files (PDF / JPG / PNG, up to 5). Optional: never blocks Delivered. */}
-          <OrderPodPanel orderId={order.id} audience="portal" />
+          {/* Physical gifts only (owner scope). Re-reads after a status change (canUpload follows the status). */}
+          {isPodEligible(order) && <OrderPodPanel key={order.id} orderId={order.id} audience="portal" refreshKey={order.status} />}
 
           {/* Status transitions */}
           <StatusActions order={order} onDone={(m) => { showToast(m); void load(); }} onError={(m) => showToast(m, 'error')} />

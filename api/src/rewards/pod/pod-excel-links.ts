@@ -33,6 +33,11 @@ export interface PodLinkWriter {
   readonly host: string;
   /** Why the host is the `<slug>` fallback, when it is (never silent), else null. */
   readonly note: string | null;
+  /**
+   * False when the requester may NOT open POD files (pod.helpers podViewerKind — e.g. read-only Gifsy staff): every
+   * link cell is "—" and no token is ever minted. The POD count / "No POD" column is unaffected.
+   */
+  readonly linksAllowed: boolean;
 }
 
 export function createPodLinkWriter(params: {
@@ -40,6 +45,8 @@ export function createPodLinkWriter(params: {
   callerOrigin: string;
   domainRows: { domain: string; isPrimary: boolean }[];
   issuedAt: Date;
+  /** May the requester open POD files? (podViewerKind !== null) — false → no links at all. */
+  linksAllowed: boolean;
   /** Resolves the signing secret only when the first file link is written (fails loudly if it is missing). */
   secret: () => string | undefined;
   env?: Record<string, string | undefined>;
@@ -73,11 +80,13 @@ export function createPodLinkWriter(params: {
   };
   return {
     fileCell(podId: string) {
+      if (!params.linksAllowed) return '—';
       const token = mintPodViewToken(jwt, params.secret(), podId, params.clientId, params.issuedAt);
       fileLinks++;
       return emit('Open POD file', urlFor(token));
     },
     legacyCell(url: string) {
+      if (!params.linksAllowed) return '—';
       const u = (url ?? '').trim();
       if (!/^https?:\/\//i.test(u)) return 'Saved, but not a web link';
       return emit('Open link', u);
@@ -91,15 +100,24 @@ export function createPodLinkWriter(params: {
     expiresAt: podLinkExpiresAt(params.issuedAt),
     host,
     note: picked.note,
+    linksAllowed: params.linksAllowed,
   };
 }
 
 /** The About-sheet lines for POD links ([label, details] rows). */
 export function podAboutRows(w: PodLinkWriter, sheet: string): Array<[string, string]> {
+  if (!w.linksAllowed) {
+    return [
+      [
+        'POD LINKS',
+        'POD links are omitted for this user: your role cannot open proof-of-delivery files (Gifsy staff need the "manage orders" permission), so the "POD file 1 … 5" and "POD link (older, typed)" columns read "—". The "POD" column still shows how many files each order has, and "No POD".',
+      ],
+    ];
+  }
   const rows: Array<[string, string]> = [
     [
       'POD LINKS',
-      `POD links open without login and expire on ${istExpiryText(w.expiresAt)} (${POD_LINK_TTL_DAYS} days after this file was generated). Anyone who has this file can open them, and they show the delivery proof (which may include the recipient's name, address and signature) — share the file with care.${w.host ? ` Links point at ${w.host}.` : ''}`,
+      `POD links open without login and expire on ${istExpiryText(w.expiresAt)} (${POD_LINK_TTL_DAYS} days after this file was generated). A link stops working if the file is later removed. Anyone who has this file can open them, and they show the delivery proof (which may include the recipient's name, address and signature) — share the file with care.${w.host ? ` Links point at ${w.host}.` : ''}`,
     ],
   ];
   if (w.note) rows.push(['POD link address', w.note]);
