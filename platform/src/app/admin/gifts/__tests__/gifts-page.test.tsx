@@ -724,8 +724,11 @@ describe('GIF — Admin Reward Catalogue + Fulfilment', () => {
             success: true,
             data: {
               processed: 2, succeeded: 2, skipped: 0, failed: 0, errors: [], errorsTruncated: false,
-              notices: [{ row: 4, orderNumber: 'RDM-7', message: 'delivery date 28-03-2026 counts in FY 2025-26 for 194R TDS' }],
-              noticesTruncated: false, noticeCount: 1,
+              notices: [
+                { kind: 'PREVIOUS_FY_DELIVERY', row: 4, orderNumber: 'RDM-7', message: "Delivery date 28-03-2026 is in FY 2025-26, so this gift counts in FY 2025-26 for 194R TDS. Check that year's TDS figures." },
+                { kind: 'DISPATCH_FROM_DELIVERY_DATE', row: null, orderNumber: null, count: 2, message: '2 orders had no Dispatch date, so the dispatch was recorded on the Delivery date (RDM-7, RDM-8).' },
+              ],
+              noticesTruncated: false, noticeCount: 2, noticeCounts: { PREVIOUS_FY_DELIVERY: 1, DISPATCH_FROM_DELIVERY_DATE: 2 },
             },
           }),
         });
@@ -743,8 +746,18 @@ describe('GIF — Admin Reward Catalogue + Fulfilment', () => {
     await userEvent.upload(fileInput, new File(['x'], 'fulfilment.xlsx'));
 
     const box = await screen.findByTestId('fulfilment-notices');
+    // A headed panel; only the short summary line is a live region.
+    expect(within(box).getByRole('heading', { name: /Saved — please note/ })).toBeInTheDocument();
+    expect(within(box).getByRole('status')).toHaveTextContent('3 saved rows need a check.');
+    // Grouped by kind with counts, previous-FY TDS first; the grouped dispatch line has no row prefix.
+    const groups = within(box).getAllByRole('heading', { level: 4 }).map((h) => h.textContent);
+    expect(groups).toEqual([
+      'Delivery dated in an earlier financial year (194R TDS) (1)',
+      'Dispatch recorded on the Delivery date (2)',
+    ]);
     expect(box).toHaveTextContent('Row 4 — RDM-7:');
-    expect(box).toHaveTextContent('delivery date 28-03-2026 counts in FY 2025-26 for 194R TDS');
+    expect(box).toHaveTextContent("Delivery date 28-03-2026 is in FY 2025-26, so this gift counts in FY 2025-26 for 194R TDS. Check that year's TDS figures.");
+    expect(within(screen.getByTestId('fulfilment-notices-DISPATCH_FROM_DELIVERY_DATE')).queryByText(/^Row /)).toBeNull();
     expect(screen.getByText(/All rows processed without errors/)).toBeInTheDocument();
   });
 

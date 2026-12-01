@@ -26,16 +26,19 @@ export function UploadTruncationNote({
   truncated,
   noun = 'problem rows',
   next = TRUNCATION_NEXT.PREVIEW,
+  className = 'text-amber-700',
 }: {
   shown: number
   total: number | undefined
   truncated: boolean | undefined
   noun?: string
   next?: string
+  /** Text colour class — match the panel the note sits above (default amber, for problem rows). */
+  className?: string
 }) {
   if (!truncated) return null
   return (
-    <p role="status" data-testid="upload-truncation-note" className="text-xs text-amber-700">
+    <p role="status" data-testid="upload-truncation-note" className={`text-xs ${className}`}>
       {truncationText(shown, total, noun)} {next}
     </p>
   )

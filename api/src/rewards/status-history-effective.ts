@@ -37,6 +37,28 @@ export function historyBackdatedAt(metadata: unknown): Date | null {
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
+/** Where a back-dated row's date came from (metadata.effectiveAtSource), or null. */
+export function historyEffectiveSource(metadata: unknown): string | null {
+  const v = metaObj(metadata)?.[HISTORY_EFFECTIVE_SOURCE_KEY];
+  return typeof v === 'string' ? v : null;
+}
+
+/**
+ * Plain words for a back-dated row's date origin: the sheet gave this step its date, or the step took
+ * it from the next step's date in the same sheet row (a one-upload jump). null for a normal row.
+ */
+export function backdatedDateOrigin(metadata: unknown): string | null {
+  if (!historyBackdatedAt(metadata)) return null;
+  switch (historyEffectiveSource(metadata)) {
+    case 'INHERITED_FROM_DELIVERY_DATE':
+      return 'date taken from the Delivery date in the fulfilment sheet';
+    case 'INHERITED_FROM_DISPATCH_DATE':
+      return 'date taken from the Dispatch date in the fulfilment sheet';
+    default:
+      return 'date from the fulfilment sheet';
+  }
+}
+
 /** When the status change HAPPENED: `metadata.effectiveAt` if set, else when it was recorded. */
 export function historyEffectiveAt(h: HistoryTimeLike): Date {
   return historyBackdatedAt(h.metadata) ?? h.createdAt;

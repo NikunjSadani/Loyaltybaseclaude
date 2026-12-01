@@ -256,6 +256,12 @@ describe('timeline', () => {
     expect(delivered.note).toContain('by Ops');
     expect(delivered.note).toContain('date from the fulfilment sheet, entered');
     expect(t[0].note ?? '').not.toContain('fulfilment sheet');
+    // A step that took its date from the Delivery date says so (not that the sheet gave it a date).
+    const o2 = {
+      ...o,
+      statusHistory: [{ status: 'DISPATCHED', at: effective, recordedAt: recorded, dateOrigin: 'date taken from the Delivery date in the fulfilment sheet' }],
+    } as GiftOrderDetail;
+    expect(buildTimeline(o2)[0].note).toMatch(/^date taken from the Delivery date in the fulfilment sheet, entered /);
   });
 
   it('falls back to timestamps when no history', () => {

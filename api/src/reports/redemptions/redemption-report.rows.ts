@@ -18,7 +18,7 @@ import type { HyperlinkCell } from '../../common/xlsx';
 import type { XlsxCell } from '../../common/xlsx-stream';
 import type { RedemptionRewardType } from '../dto/redemption-report.dto';
 import { safeReasonText } from './redemption-report.redact';
-import { historyBackdatedAt, historyEffectiveAt } from '../../rewards/status-history-effective';
+import { backdatedDateOrigin, historyEffectiveAt } from '../../rewards/status-history-effective';
 
 export const NOT_RECORDED = 'Not recorded';
 export const NOT_SET = 'Not set';
@@ -641,10 +641,10 @@ export function historyRow(h: HistoryRow, orderNumber: string, outletCode: strin
   // "When" = when the step HAPPENED (a back-dated fulfilment-sheet date when present, matching the stage
   // columns and the order's dispatched / delivered stamps). A back-dated row says so in Notes, with the
   // time it was actually recorded — platform text, so it bypasses the free-text redaction.
-  const backdated = historyBackdatedAt(h.metadata) !== null;
+  const origin = backdatedDateOrigin(h.metadata);
   const note = safeReasonText(h.notes);
-  const notes = backdated
-    ? [`Date from the fulfilment sheet — recorded ${istDateTimeCell(h.createdAt)}`, note].filter(Boolean).join('; ')
+  const notes = origin
+    ? [`${origin[0].toUpperCase()}${origin.slice(1)} — recorded ${istDateTimeCell(h.createdAt)}`, note].filter(Boolean).join('; ')
     : text(note, NOT_APPLICABLE);
   return [
     orderNumber,

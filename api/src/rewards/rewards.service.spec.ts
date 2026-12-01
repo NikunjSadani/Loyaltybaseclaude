@@ -5769,8 +5769,8 @@ describe('RewardsService', () => {
       expect(spy).toHaveBeenCalledWith(assumedGifsy, 'oid-1', expect.objectContaining({
         toStatus: 'PROCESSING',
         voucherCode: 'GC-XYZ',
-      }));
-      expect(res).toEqual({ processed: 1, succeeded: 1, skipped: 0, failed: 0, errors: [], errorsTruncated: false, notices: [], noticesTruncated: false, noticeCount: 0 });
+      }), expect.objectContaining({ expectedFrom: 'CONFIRMED' })); // CAS on the status the row planned from
+      expect(res).toEqual({ processed: 1, succeeded: 1, skipped: 0, failed: 0, errors: [], errorsTruncated: false, notices: [], noticesTruncated: false, noticeCount: 0, noticeCounts: {} });
       spy.mockRestore();
     });
 
@@ -5810,7 +5810,7 @@ describe('RewardsService', () => {
       const res = await service.uploadFulfilment(gifsy, file);
 
       expect(uSpy).not.toHaveBeenCalled();
-      expect(res).toEqual({ processed: 1, succeeded: 0, skipped: 1, failed: 0, errors: [], errorsTruncated: false, notices: [], noticesTruncated: false, noticeCount: 0 });
+      expect(res).toEqual({ processed: 1, succeeded: 0, skipped: 1, failed: 0, errors: [], errorsTruncated: false, notices: [], noticesTruncated: false, noticeCount: 0, noticeCounts: {} });
       uSpy.mockRestore();
     });
 
@@ -5851,7 +5851,7 @@ describe('RewardsService', () => {
       expect(res.failed).toBe(1);
       expect(res.errors[0]).toMatchObject({ orderNumber: 'GHOST', message: expect.stringContaining('not found') });
       // The good row still went through.
-      expect(spy).toHaveBeenCalledWith(gifsy, 'oid-2', expect.objectContaining({ toStatus: 'PROCESSING' }));
+      expect(spy).toHaveBeenCalledWith(gifsy, 'oid-2', expect.objectContaining({ toStatus: 'PROCESSING' }), expect.objectContaining({ expectedFrom: 'CONFIRMED' }));
       spy.mockRestore();
     });
 

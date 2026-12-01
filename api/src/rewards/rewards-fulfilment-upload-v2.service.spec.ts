@@ -20,6 +20,7 @@ import { HubbleService } from '../hubble/hubble.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { istDateKey } from '../common/ist-date';
 import { fyLabelOfDayKey } from './rewards-fulfilment.helpers';
+import { groupedFulfilmentNotices } from './rewards.service';
 
 const DAY = 86_400_000;
 const gifsy: JwtPayload = { sub: 'admin1', role: 'GIFSY_ADMIN', clientId: 'deoleo', phone: '9990001111', name: '' };
@@ -45,7 +46,8 @@ const mockPrisma = {
   user: { findMany: jest.fn().mockResolvedValue([]) },
   client: { findFirst: jest.fn().mockResolvedValue({ features: {} }), findUnique: jest.fn().mockResolvedValue(null) },
   redemptionOrder: {
-    findFirst: jest.fn(async () => (order ? { ...order } : null)),
+    // The upload's lookup includes the order's status history (its earliest allowed back-date).
+    findFirst: jest.fn(async () => (order ? { ...order, statusHistory: [...((order.statusHistory as Row[]) ?? []), ...history] } : null)),
     findUnique: jest.fn(async () => ({ ...order })),
     findUniqueOrThrow: jest.fn(async () => ({ ...order })),
     updateMany: jest.fn(async ({ where, data }: { where: Row; data: Row }) => {
@@ -57,7 +59,7 @@ const mockPrisma = {
   },
   redemptionStatusHistory: {
     create: jest.fn(async ({ data }: { data: Row }) => {
-      history.push({ ...data });
+      history.push({ ...data, createdAt: new Date() });
       return data;
     }),
   },
@@ -162,28 +164,63 @@ describe('bulk fulfilment upload v2 (real transitionOrder)', () => {
       expect(milestoneKeys()).toEqual(['ORDER_DELIVERED']);
     });
 
-    it('a jump stopping mid-way: reported with where it stopped, counted failed, member told the status reached', async () => {
+    it('a known refusal (digital voucher, no code) is caught BEFORE writing: nothing moves, no message', async () => {
       order = baseOrder({ redemptionMode: 'GIFT_CARD', fulfilmentChannel: 'DIGITAL_VOUCHER' }); // no code
-      const res = await service.uploadFulfilment(gifsy, file(['', '', '', 'DELIVERED', null, null]));
-      expect(res).toMatchObject({ succeeded: 0, failed: 1 });
+      const res = await service.uploadFulfilment(gifsy, file(['', '', '', 'DELIVERED', null, sheetText(daysAgo(2))]));
+      expect(res).toMatchObject({ succeeded: 0, failed: 1, notices: [] });
       expect(res.errors).toEqual([{
         row: 2,
         orderNumber: 'RDM-1',
         message:
-          'Moved CONFIRMED → PROCESSING → DISPATCHED; DELIVERED refused: A voucher code is required before a digital voucher order can be marked delivered.',
+          'Not changed (still CONFIRMED): DELIVERED would be refused — A voucher code is required before a digital voucher order can be marked delivered.',
       }]);
-      expect(order.status).toBe('DISPATCHED');
-      expect(history.map((h) => h.toStatus)).toEqual(['PROCESSING', 'DISPATCHED']);
-      expect(milestoneKeys()).toEqual(['ORDER_DISPATCHED']);
+      expect(mockPrisma.redemptionOrder.updateMany).not.toHaveBeenCalled();
+      expect(history).toHaveLength(0);
+      expect(milestoneKeys()).toEqual([]);
     });
 
-    it('a jump refused at the FIRST step changes nothing and says so', async () => {
-      order = baseOrder({ redemptionMode: 'UPI' }); // cash: no dispatch workflow
+    it('a cash order jump is refused up front with nothing written', async () => {
+      order = baseOrder({ redemptionMode: 'UPI' });
       const res = await service.uploadFulfilment(gifsy, file(['', '', '', 'DELIVERED', null, null]));
       expect(res.errors[0].message).toBe(
-        'Not changed (still CONFIRMED); PROCESSING refused: Cash redemptions are settled via payout, not the dispatch workflow.',
+        'Not changed (still CONFIRMED): PROCESSING would be refused — Cash redemptions are settled via payout, not the dispatch workflow.',
       );
       expect(history).toHaveLength(0);
+    });
+
+    it('a refund on an order that already holds a code is refused up front (transitionOrder never called)', async () => {
+      order = baseOrder({ status: 'PROCESSING', redemptionMode: 'GIFT_CARD', voucherCode: 'LIVE-1' });
+      const spy = jest.spyOn(service, 'transitionOrder');
+      const res = await service.uploadFulfilment(gifsy, file(['', '', '', 'cancelled', null, null]));
+      expect(res.errors[0].message).toBe("A voucher code was issued for this order. Record 'Voucher cancelled with vendor' first, then refund.");
+      expect(spy).not.toHaveBeenCalled();
+    });
+
+    it('CONCURRENT change mid-jump: the step is refused (CAS), the row says where it stopped, no message for a status it did not reach, no notices', async () => {
+      // After PROCESSING lands, another user moves the order on to DISPATCHED.
+      mockPrisma.redemptionStatusHistory.create.mockImplementationOnce(async ({ data }: { data: Row }) => {
+        history.push({ ...data, createdAt: new Date() });
+        order.status = 'DISPATCHED';
+        return data;
+      });
+      const d = daysAgo(3);
+      const res = await service.uploadFulfilment(gifsy, file(['', '', '', 'DELIVERED', null, sheetText(d)]));
+      expect(res).toMatchObject({ succeeded: 0, failed: 1, notices: [] });
+      expect(res.errors[0].message).toBe(
+        'Moved CONFIRMED → PROCESSING; DISPATCHED refused: The order was changed by another upload or user at the same time — re-check it and re-upload this row',
+      );
+      // Only the row's own PROCESSING step wrote; the order's dispatch / delivery stamps were not touched by it.
+      expect(history.map((h) => h.toStatus)).toEqual(['PROCESSING']);
+      expect(order.deliveredAt).toBeNull();
+      expect(milestoneKeys()).toEqual([]); // PROCESSING is not a member milestone; never ORDER_DELIVERED
+    });
+
+    it('a transition that reports "skipped" is never counted as applied', async () => {
+      jest.spyOn(service, 'transitionOrder')
+        .mockResolvedValueOnce({ order: { ...order, status: 'PROCESSING' } } as never)
+        .mockResolvedValueOnce({ order: { ...order }, skipped: true } as never);
+      const res = await service.uploadFulfilment(gifsy, file(['', '', '', 'DELIVERED', null, null]));
+      expect(res.errors[0].message).toMatch(/^Moved CONFIRMED → PROCESSING; DISPATCHED refused: The order was changed by another upload or user/);
       expect(milestoneKeys()).toEqual([]);
     });
 
@@ -276,14 +313,53 @@ describe('bulk fulfilment upload v2 (real transitionOrder)', () => {
       expect(history[0].metadata).toBeUndefined();
     });
 
-    it('a date for a step that does NOT happen in the row is a row error (nothing written)', async () => {
-      order = baseOrder({ status: 'DISPATCHED', dispatchedAt: new Date(Date.now() - 2 * DAY) });
+    it('a date for a step already done: the SAME date is no change (re-upload → skipped); a DIFFERENT one names the saved date', async () => {
+      order = baseOrder({ status: 'DISPATCHED', dispatchedAt: istNoon(daysAgo(2)) });
+      let res = await service.uploadFulfilment(gifsy, file(['', '', '', '', sheetText(daysAgo(2)), null]));
+      expect(res).toMatchObject({ skipped: 1, failed: 0, succeeded: 0 });
+      res = await service.uploadFulfilment(gifsy, file(['', '', '', 'Dispatched', sheetText(daysAgo(2)), null]));
+      expect(res).toMatchObject({ skipped: 1, failed: 0 });
+      res = await service.uploadFulfilment(gifsy, file(['', '', 'TRK-9', '', sheetText(daysAgo(1)), null]));
+      expect(res.errors[0].message).toBe(`Dispatch date already saved as ${sheetText(daysAgo(2))}; it can't be changed from the sheet`);
+      expect(mockPrisma.redemptionOrder.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('a date for a step that neither happens nor happened is a row error (nothing written)', async () => {
+      order = baseOrder({ status: 'PROCESSING' });
       const res = await service.uploadFulfilment(gifsy, file(['', '', 'TRK-9', '', sheetText(daysAgo(1)), null]));
       expect(res.errors[0].message).toBe(
-        'Dispatch date applies only when the status moves to DISPATCHED in this row, but this row does not change its status (DISPATCHED) — clear the Dispatch date',
+        'Dispatch date applies only when the status moves to DISPATCHED in this row, but this row does not change its status (PROCESSING) — clear the Dispatch date',
       );
-      expect(res.failed).toBe(1);
       expect(mockPrisma.redemptionOrder.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('RE-UPLOAD of the whole sheet after a jump with both dates changes nothing', async () => {
+      const row = ['', '', '', 'DELIVERED', sheetText(daysAgo(6)), sheetText(daysAgo(3))];
+      expect((await service.uploadFulfilment(gifsy, file(row))).succeeded).toBe(1);
+      const writes = mockPrisma.redemptionOrder.updateMany.mock.calls.length;
+      const res = await service.uploadFulfilment(gifsy, file(row));
+      expect(res).toMatchObject({ skipped: 1, failed: 0, succeeded: 0 });
+      expect(mockPrisma.redemptionOrder.updateMany.mock.calls.length).toBe(writes);
+    });
+
+    it('RE-UPLOAD after a partial stop: the already-saved Dispatch date does not fail the row; delivery applies', async () => {
+      const dispatched = istNoon(daysAgo(4));
+      order = baseOrder({
+        status: 'DISPATCHED', dispatchedAt: dispatched,
+        statusHistory: [{ toStatus: 'DISPATCHED', createdAt: new Date(), metadata: { effectiveAt: dispatched.toISOString() } }],
+      });
+      const res = await service.uploadFulfilment(gifsy, file(['', '', '', 'DELIVERED', sheetText(daysAgo(4)), sheetText(daysAgo(2))]));
+      expect(res).toMatchObject({ succeeded: 1, failed: 0 });
+      expect(order.deliveredAt).toEqual(istNoon(daysAgo(2)));
+      expect(order.dispatchedAt).toEqual(dispatched);
+    });
+
+    it("earliest allowed date = the order's latest status time (its CONFIRMED / OTP row), named in the error", async () => {
+      order = baseOrder({ statusHistory: [{ toStatus: 'CONFIRMED', createdAt: istNoon(daysAgo(20)), metadata: null }] });
+      const res = await service.uploadFulfilment(gifsy, file(['', '', '', 'DELIVERED', null, sheetText(daysAgo(25))]));
+      expect(res.errors[0].message).toBe(
+        `Delivery date ${sheetText(daysAgo(25))} is before the order's last status change (CONFIRMED on ${sheetText(daysAgo(20))})`,
+      );
     });
 
     it('future / before redemption / delivery before dispatch / unreadable → row errors', async () => {
@@ -291,7 +367,7 @@ describe('bulk fulfilment upload v2 (real transitionOrder)', () => {
       let res = await service.uploadFulfilment(gifsy, file(['', '', '', 'DELIVERED', null, sheetText(tomorrow)]));
       expect(res.errors[0].message).toMatch(/is in the future/);
       res = await service.uploadFulfilment(gifsy, file(['', '', '', 'DELIVERED', sheetText(daysAgo(31)), null]));
-      expect(res.errors[0].message).toMatch(/is before the order was redeemed/);
+      expect(res.errors[0].message).toMatch(/is before the order was redeemed/); // no history → the redemption
       res = await service.uploadFulfilment(gifsy, file(['', '', '', 'DELIVERED', sheetText(daysAgo(3)), sheetText(daysAgo(4))]));
       expect(res.errors[0].message).toMatch(/is before the dispatch date/);
       res = await service.uploadFulfilment(gifsy, file(['', '', '', 'DELIVERED', 'soon', null]));
@@ -311,8 +387,12 @@ describe('bulk fulfilment upload v2 (real transitionOrder)', () => {
       const res = await service.uploadFulfilment(gifsy, file(['', '', '', 'DELIVERED', null, sheetText(old)]));
       expect(res.succeeded).toBe(1);
       expect(order.deliveredAt).toEqual(istNoon(old));
-      expect(res.notices).toEqual([{ row: 2, orderNumber: 'RDM-1', message: `delivery date ${sheetText(old)} counts in FY ${fyLabelOfDayKey(old)} for 194R TDS` }]);
-      expect(res.noticeCount).toBe(1);
+      const fy = fyLabelOfDayKey(old);
+      expect(res.notices).toEqual([{
+        kind: 'PREVIOUS_FY_DELIVERY', row: 2, orderNumber: 'RDM-1',
+        message: `Delivery date ${sheetText(old)} is in FY ${fy}, so this gift counts in FY ${fy} for 194R TDS. Check that year's TDS figures.`,
+      }]);
+      expect(res).toMatchObject({ noticeCount: 1, noticeCounts: { PREVIOUS_FY_DELIVERY: 1 } });
     });
 
     it('only a Delivery date in a jump: dispatch recorded on it, and the result says so', async () => {
@@ -320,8 +400,11 @@ describe('bulk fulfilment upload v2 (real transitionOrder)', () => {
       const res = await service.uploadFulfilment(gifsy, file(['', '', '', 'DELIVERED', null, sheetText(d)]));
       expect(res.succeeded).toBe(1);
       expect(order.dispatchedAt).toEqual(istNoon(d));
-      expect(res.notices).toEqual([
-        { row: 2, orderNumber: 'RDM-1', message: `no Dispatch date given — dispatch recorded on the Delivery date ${sheetText(d)}` },
+      // ONE grouped line (not a per-row notice); the inherited steps say where their date came from.
+      expect(res.notices).toEqual([expect.objectContaining({ kind: 'DISPATCH_FROM_DELIVERY_DATE', row: null, count: 1 })]);
+      expect(res.notices![0].message).toMatch(/^1 order had no Dispatch date, so the dispatch was recorded on the Delivery date \(RDM-1\)\./);
+      expect(history.map((h) => (h.metadata as { effectiveAtSource?: string }).effectiveAtSource)).toEqual([
+        'INHERITED_FROM_DELIVERY_DATE', 'INHERITED_FROM_DELIVERY_DATE', 'FULFILMENT_SHEET',
       ]);
     });
   });
@@ -350,10 +433,35 @@ describe('bulk fulfilment upload v2 (real transitionOrder)', () => {
         fulfilledByVendor: null, statusHistory: rows, quantity: 1, valuePaise: null,
       });
       const res = await service.getFulfilmentOrder(gifsy, 'o1');
-      expect(res.statusHistory.map((h) => [h.status, h.at, h.recordedAt])).toEqual([
-        ['CONFIRMED', rows[0].createdAt, null],
-        ['DELIVERED', effective, recorded],
+      expect(res.statusHistory.map((h) => [h.status, h.at, h.recordedAt, h.dateOrigin])).toEqual([
+        ['CONFIRMED', rows[0].createdAt, null, null],
+        ['DELIVERED', effective, recorded, 'date from the fulfilment sheet'],
       ]);
+    });
+  });
+
+  describe('notice grouping', () => {
+    it('previous-FY first, then earlier-quarter, then ONE grouped dispatch line (count + first 3), then failed notifications', () => {
+      const out = groupedFulfilmentNotices(
+        [
+          { kind: 'NOTIFICATION_FAILED', row: 2, orderNumber: 'A', message: 'n' },
+          { kind: 'EARLIER_QUARTER_DELIVERY', row: 3, orderNumber: 'B', message: 'q' },
+          { kind: 'PREVIOUS_FY_DELIVERY', row: 9, orderNumber: 'C', message: 'fy9' },
+          { kind: 'PREVIOUS_FY_DELIVERY', row: 4, orderNumber: 'D', message: 'fy4' },
+        ],
+        ['RDM-1', 'RDM-2', 'RDM-3', 'RDM-4', 'RDM-5'],
+      );
+      expect(out.notices.map((n) => [n.kind, n.row])).toEqual([
+        ['PREVIOUS_FY_DELIVERY', 4],
+        ['PREVIOUS_FY_DELIVERY', 9],
+        ['EARLIER_QUARTER_DELIVERY', 3],
+        ['DISPATCH_FROM_DELIVERY_DATE', null],
+        ['NOTIFICATION_FAILED', 2],
+      ]);
+      expect(out.notices[3]).toMatchObject({ count: 5 });
+      expect(out.notices[3].message).toMatch(/^5 orders had no Dispatch date, so the dispatch was recorded on the Delivery date \(RDM-1, RDM-2, RDM-3 and 2 more\)\./);
+      expect(out.noticeCounts).toEqual({ PREVIOUS_FY_DELIVERY: 2, EARLIER_QUARTER_DELIVERY: 1, DISPATCH_FROM_DELIVERY_DATE: 5, NOTIFICATION_FAILED: 1 });
+      expect(out.noticeCount).toBe(5);
     });
   });
 });

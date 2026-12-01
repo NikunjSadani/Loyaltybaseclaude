@@ -115,9 +115,15 @@ export const TEXT_FILL_COLS = ['Voucher Code', 'Voucher PIN'] as const;
 /** Read-only context columns written as TEXT cells (leading zeros / long digits must survive). */
 export const TEXT_CONTEXT_COLS = ['Phone', 'Delivery phone', 'PIN code'] as const;
 
-/** Fill columns formatted as dates (DD-MM-YYYY). */
+/**
+ * The date fill columns. They are TEXT columns (like the voucher code): typed "05-11-2026" stays the text
+ * DD-MM-YYYY whatever Excel's locale (an en-US Excel would otherwise read it as 11 May). A real Excel date
+ * cell pasted in is still accepted (its serial number).
+ */
 export const DATE_FILL_COLS = [DISPATCH_DATE_COL, DELIVERY_DATE_COL] as const;
-export const SHEET_DATE_FORMAT = 'dd-mm-yyyy';
+
+/** Redemption modes settled by the payout upload — never moved from this sheet. */
+export const CASH_MODES: readonly string[] = ['UPI', 'BANK_TRANSFER'];
 
 /** Delivery address for a PHYSICAL_GIFT order (RedemptionOrder.delivery*). Read-only context. */
 export interface FulfilmentDelivery {
@@ -164,7 +170,7 @@ const STATUS_MEANING: Record<string, string> = {
   DELIVERED: 'Received by the outlet / the voucher code handed over. Sets the delivery date (counts for 194R TDS). A digital voucher needs its code first.',
   CANCELLED: 'Cancelled before it was sent. Points are refunded. Not allowed once a voucher code is issued.',
   FAILED: 'Could not be fulfilled. Points are refunded. Not allowed once a voucher code is issued.',
-  RETURNED: 'Came back / reversed. Points are refunded and the order no longer counts as delivered.',
+  RETURNED: 'Came back / reversed. Points are refunded and the order no longer counts as delivered. Not allowed once a voucher code is issued.',
 };
 
 export type NormalisedStatus = { status: string } | { error: string };
@@ -288,6 +294,58 @@ function istNoonOf(key: string): Date {
 const maxDate = (a: Date, b: Date) => (a.getTime() >= b.getTime() ? a : b);
 const minDate = (a: Date, b: Date) => (a.getTime() <= b.getTime() ? a : b);
 
+/** The Indian FY quarter (1–4: Q1 Apr–Jun … Q4 Jan–Mar) of a day key. */
+export function fyQuarterOfDayKey(key: string): 1 | 2 | 3 | 4 {
+  const m = Number(key.split('-')[1]);
+  return (m >= 4 ? Math.floor((m - 4) / 3) + 1 : 4) as 1 | 2 | 3 | 4;
+}
+const QUARTER_MONTHS = { 1: 'Apr–Jun', 2: 'Jul–Sep', 3: 'Oct–Dec', 4: 'Jan–Mar' } as const;
+
+/** Kinds of upload notices (applied rows the owner must still see), in display order. */
+export const NOTICE_KINDS = [
+  'PREVIOUS_FY_DELIVERY',
+  'EARLIER_QUARTER_DELIVERY',
+  'DISPATCH_FROM_DELIVERY_DATE',
+  'NOTIFICATION_FAILED',
+] as const;
+export type FulfilmentNoticeKind = (typeof NOTICE_KINDS)[number];
+
+export interface StepNotice {
+  kind: FulfilmentNoticeKind;
+  message: string;
+}
+
+/**
+ * The TDS-period notices for a back-dated Delivery date (owner 2026-11-30): a date in an EARLIER
+ * Indian FY than today → the previous-FY notice only; else a date in an EARLIER QUARTER of the current
+ * FY → the quarter notice (that quarter's 194R TDS may already be filed). Same quarter → none.
+ */
+export function deliveryPeriodNotice(deliveryKey: string, todayKey: string): StepNotice | null {
+  const fy = fyLabelOfDayKey(deliveryKey);
+  const d = formatDayKey(deliveryKey);
+  if (fy !== fyLabelOfDayKey(todayKey)) {
+    return {
+      kind: 'PREVIOUS_FY_DELIVERY',
+      message: `Delivery date ${d} is in FY ${fy}, so this gift counts in FY ${fy} for 194R TDS. Check that year's TDS figures.`,
+    };
+  }
+  const q = fyQuarterOfDayKey(deliveryKey);
+  if (q < fyQuarterOfDayKey(todayKey)) {
+    return {
+      kind: 'EARLIER_QUARTER_DELIVERY',
+      message: `Delivery date ${d} is in Q${q} (${QUARTER_MONTHS[q]}) of FY ${fy} — check whether that quarter's 194R TDS is already filed.`,
+    };
+  }
+  return null;
+}
+
+/** metadata.effectiveAtSource values for a back-dated step (status-history-effective.ts). */
+export const EFFECTIVE_SOURCE = {
+  SHEET: 'FULFILMENT_SHEET',
+  FROM_DISPATCH: 'INHERITED_FROM_DISPATCH_DATE',
+  FROM_DELIVERY: 'INHERITED_FROM_DELIVERY_DATE',
+} as const;
+
 export interface StepDateInput {
   /** The steps this row applies, in order (planStatusSteps). */
   steps: readonly string[];
@@ -296,10 +354,15 @@ export interface StepDateInput {
   /** Day keys from the sheet (parseSheetDate), undefined = blank. */
   dispatchDate?: string;
   deliveryDate?: string;
-  /** The order's redemption time (RedemptionOrder.createdAt). */
-  orderCreatedAt: Date;
-  /** The order's stored dispatch stamp (delivery may not be before it). */
+  /**
+   * The earliest instant a back-dated step may take: the order's LATEST existing status time (its
+   * effective time — metadata.effectiveAt, else createdAt — of the newest history row, incl. the
+   * CONFIRMED / OTP row), never earlier than the redemption. `status` names that row (null = redemption).
+   */
+  floor: { at: Date; status: string | null };
+  /** The order's stored stamps (a date for a step already done must match them). */
   existingDispatchedAt: Date | null;
+  existingDeliveredAt: Date | null;
   now: Date;
 }
 
@@ -307,8 +370,10 @@ export type StepDatePlan =
   | {
       /** Per step: the back-dated instant to stamp; absent = "now" (the step happens at upload time). */
       effectiveAt: Partial<Record<string, Date>>;
-      /** Per step: owner-visible notices, shown in the upload result once that step is applied. */
-      notices: Partial<Record<string, string[]>>;
+      /** Per back-dated step: where its date came from (EFFECTIVE_SOURCE). */
+      effectiveSource: Partial<Record<string, string>>;
+      /** Per step: owner-visible notices, shown in the upload result once the ROW succeeds. */
+      notices: Partial<Record<string, StepNotice[]>>;
     }
   | { error: string };
 
@@ -316,40 +381,62 @@ export type StepDatePlan =
  * Dates for the steps of one row (owner decision 2026-11-30: any past date).
  *
  * Rules (each breach is a ROW ERROR — the row is not applied):
- *  - a date only applies when its step happens in THIS row (Dispatch date ⇒ the row moves the order to
- *    DISPATCHED, Delivery date ⇒ to DELIVERED) — never silently ignored;
- *  - not before the order's redemption date (IST day), not after today (IST);
+ *  - a date applies when its step happens in THIS row (Dispatch date ⇒ the row moves the order to
+ *    DISPATCHED, Delivery date ⇒ to DELIVERED). A date for a step that is ALREADY done is accepted only
+ *    when it is the saved date (IST day) — a re-upload is a no-op; a different one names the saved date.
+ *    A date for a step that neither happens nor happened is an error — never silently ignored;
+ *  - not before the order's latest existing status time (floor), not after today (IST);
  *  - Delivery date not before the dispatch date (this row's, else the order's stored dispatchedAt).
  *
- * Timestamps: today → now. A past day → 12:00 IST, clamped to no earlier than the order's createdAt
- * (and, for delivery, its dispatch instant) and no later than now — the clamp never changes the day.
- * A step of a jump with no date of its own takes the instant of the NEXT dated step of the same row
- * (e.g. CONFIRMED → DELIVERED with only a Delivery date: PROCESSING and DISPATCHED are stamped at the
- * delivery instant, never after it); a step with nothing dated after it happens now.
+ * Timestamps: today → now. A past day → 12:00 IST, clamped to no earlier than the floor (and, for
+ * delivery, the dispatch instant) and no later than now — the clamp never changes the day. A step of a
+ * jump with no date of its own takes the instant of the NEXT dated step of the same row (recorded as
+ * INHERITED_FROM_*); a step with nothing dated after it happens now.
  *
- * Notices (allowed, but shown): a DISPATCHED step stamped from the Delivery date (no Dispatch date
- * given), and a Delivery date in an EARLIER Indian FY than today (194R counts it in that FY).
+ * Notices (allowed, but shown): a DISPATCHED step stamped from the Delivery date, and a Delivery date in an
+ * earlier FY (or an earlier quarter of this FY) than today.
  */
 export function resolveStepDates(input: StepDateInput): StepDatePlan {
-  const { steps, currentStatus, dispatchDate, deliveryDate, orderCreatedAt, existingDispatchedAt, now } = input;
-  if (!dispatchDate && !deliveryDate) return { effectiveAt: {}, notices: {} }; // every step happens now
+  const { steps, currentStatus, floor, existingDispatchedAt, existingDeliveredAt, now } = input;
+  let { dispatchDate, deliveryDate } = input;
+  const empty = { effectiveAt: {}, effectiveSource: {}, notices: {} };
+  if (!dispatchDate && !deliveryDate) return empty; // every step happens now
   const has = (s: string) => steps.includes(s);
   const target = steps.length ? steps[steps.length - 1] : null;
   const where = target ? `this row moves it ${currentStatus} → ${target}` : `this row does not change its status (${currentStatus})`;
 
+  // A date for a step this row does NOT perform: fine only when it repeats the saved date.
+  const alreadyDone = (label: string, step: string, key: string, saved: Date | null): string | null | undefined => {
+    if (saved) {
+      const savedKey = istDateKey(saved);
+      return savedKey === key ? null : `${label} already saved as ${formatDayKey(savedKey)}; it can't be changed from the sheet`;
+    }
+    return `${label} applies only when the status moves to ${step} in this row, but ${where} — clear the ${label}`;
+  };
   if (dispatchDate && !has('DISPATCHED')) {
-    return { error: `${DISPATCH_DATE_COL} applies only when the status moves to DISPATCHED in this row, but ${where} — clear the ${DISPATCH_DATE_COL}` };
+    const e = alreadyDone(DISPATCH_DATE_COL, 'DISPATCHED', dispatchDate, existingDispatchedAt);
+    if (e) return { error: e };
+    dispatchDate = undefined; // the saved date, repeated — no change
   }
   if (deliveryDate && !has('DELIVERED')) {
-    return { error: `${DELIVERY_DATE_COL} applies only when the status moves to DELIVERED in this row, but ${where} — clear the ${DELIVERY_DATE_COL}` };
+    const e = alreadyDone(DELIVERY_DATE_COL, 'DELIVERED', deliveryDate, existingDeliveredAt);
+    if (e) return { error: e };
+    deliveryDate = undefined;
   }
+  if (!dispatchDate && !deliveryDate) return empty;
 
   const todayKey = istDateKey(now);
-  const floorKey = istDateKey(orderCreatedAt);
+  const floorKey = istDateKey(floor.at);
   for (const [label, key] of [[DISPATCH_DATE_COL, dispatchDate], [DELIVERY_DATE_COL, deliveryDate]] as const) {
     if (!key) continue;
     if (key > todayKey) return { error: `${label} ${formatDayKey(key)} is in the future (today is ${formatDayKey(todayKey)})` };
-    if (key < floorKey) return { error: `${label} ${formatDayKey(key)} is before the order was redeemed (${formatDayKey(floorKey)})` };
+    if (key < floorKey) {
+      return {
+        error: floor.status
+          ? `${label} ${formatDayKey(key)} is before the order's last status change (${floor.status} on ${formatDayKey(floorKey)})`
+          : `${label} ${formatDayKey(key)} is before the order was redeemed (${formatDayKey(floorKey)})`,
+      };
+    }
   }
   if (deliveryDate) {
     const dispatchRef = dispatchDate ?? (!has('DISPATCHED') && existingDispatchedAt ? istDateKey(existingDispatchedAt) : undefined);
@@ -362,12 +449,14 @@ export function resolveStepDates(input: StepDateInput): StepDatePlan {
   const instantFor = (key: string, lower: Date): Date | undefined =>
     key === todayKey ? undefined : minDate(maxDate(istNoonOf(key), lower), now);
 
-  const dispatchAt = dispatchDate ? instantFor(dispatchDate, orderCreatedAt) : undefined;
-  const deliveryLower = dispatchAt ?? (!has('DISPATCHED') && existingDispatchedAt ? maxDate(existingDispatchedAt, orderCreatedAt) : orderCreatedAt);
+  const dispatchAt = dispatchDate ? instantFor(dispatchDate, floor.at) : undefined;
+  const deliveryLower =
+    dispatchAt ?? (!has('DISPATCHED') && existingDispatchedAt ? maxDate(existingDispatchedAt, floor.at) : floor.at);
   const deliveryAt = deliveryDate ? instantFor(deliveryDate, deliveryLower) : undefined;
 
   const effectiveAt: Partial<Record<string, Date>> = {};
-  const notices: Partial<Record<string, string[]>> = {};
+  const effectiveSource: Partial<Record<string, string>> = {};
+  const notices: Partial<Record<string, StepNotice[]>> = {};
   const explicit: Partial<Record<string, { key?: string; at?: Date }>> = {
     DISPATCHED: { key: dispatchDate, at: dispatchAt },
     DELIVERED: { key: deliveryDate, at: deliveryAt },
@@ -375,33 +464,33 @@ export function resolveStepDates(input: StepDateInput): StepDatePlan {
 
   // Walk backwards: a dateless step inherits the instant of the next dated step of this row.
   let carry: Date | undefined;
-  let carryFromDelivery = false;
+  let carrySource: string | undefined;
   for (let i = steps.length - 1; i >= 0; i--) {
     const s = steps[i];
     const own = explicit[s];
     if (own?.key) {
       carry = own.at; // undefined for "today" → this and earlier dateless steps happen now
-      carryFromDelivery = s === 'DELIVERED';
-      if (own.at) effectiveAt[s] = own.at;
+      carrySource = s === 'DELIVERED' ? EFFECTIVE_SOURCE.FROM_DELIVERY : EFFECTIVE_SOURCE.FROM_DISPATCH;
+      if (own.at) {
+        effectiveAt[s] = own.at;
+        effectiveSource[s] = EFFECTIVE_SOURCE.SHEET;
+      }
       continue;
     }
     if (carry) {
       effectiveAt[s] = carry;
-      if (s === 'DISPATCHED' && carryFromDelivery && deliveryDate) {
-        (notices[s] ??= []).push(
-          `no ${DISPATCH_DATE_COL} given — dispatch recorded on the ${DELIVERY_DATE_COL} ${formatDayKey(deliveryDate)}`,
-        );
+      effectiveSource[s] = carrySource!;
+      if (s === 'DISPATCHED' && carrySource === EFFECTIVE_SOURCE.FROM_DELIVERY && deliveryDate) {
+        (notices[s] ??= []).push({ kind: 'DISPATCH_FROM_DELIVERY_DATE', message: formatDayKey(deliveryDate) });
       }
     }
   }
 
   if (deliveryDate) {
-    const fy = fyLabelOfDayKey(deliveryDate);
-    if (fy !== fyLabelOfDayKey(todayKey)) {
-      (notices.DELIVERED ??= []).push(`delivery date ${formatDayKey(deliveryDate)} counts in FY ${fy} for 194R TDS`);
-    }
+    const n = deliveryPeriodNotice(deliveryDate, todayKey);
+    if (n) (notices.DELIVERED ??= []).push(n);
   }
-  return { effectiveAt, notices };
+  return { effectiveAt, effectiveSource, notices };
 }
 
 // ── Read me sheet ─────────────────────────────────────────────────────────────
@@ -419,17 +508,20 @@ export const FULFILMENT_README_LINES = [
   'Keep the first sheet ("Fulfilment") first — only the first sheet is read on upload.',
   '',
   'New Status',
-  'Pick a status from the drop-down in the New Status column (any capitals are fine; "In transit" means DISPATCHED).',
+  'Pick a status from the drop-down in the New Status column. Any capitals are fine and "In transit" means DISPATCHED — if Excel warns about a typed value, click Yes.',
   'Leave New Status BLANK to save only the voucher / tracking columns — the status does not change.',
-  'Jump in one upload: a status further along CONFIRMED → PROCESSING → DISPATCHED → DELIVERED is reached step by step in the same upload (e.g. CONFIRMED → DELIVERED records PROCESSING, then DISPATCHED, then DELIVERED). Every step is checked as if done by hand; the outlet gets one message for the final status.',
-  'If a step of a jump is refused, the order stays at the last step reached and the row is listed under Row errors with where it stopped.',
+  'Jump in one upload: a status further along CONFIRMED → PROCESSING → DISPATCHED → DELIVERED is reached step by step in the same upload (e.g. CONFIRMED → DELIVERED records PROCESSING, then DISPATCHED, then DELIVERED). Every step is checked as if done by hand, and the whole jump is checked BEFORE anything is saved — if the final status is not possible (e.g. a digital voucher with no code), nothing changes and the row is listed under Row errors.',
+  'The outlet gets ONE message for a jump: the final status (or the voucher-code message when the row issues the code).',
+  'If another upload or user changes the order at the same moment, the row stops where it got to and is listed under Row errors with where it stopped — re-check the order and re-upload that row.',
   'CANCELLED, FAILED and RETURNED are single steps — they must be allowed from the order\'s Current Status (table below).',
+  'Cash orders (Mode UPI or BANK_TRANSFER) cannot be moved from this sheet — they are settled by the payout upload. Leave their New Status blank.',
   '',
-  'Dispatch date / Delivery date (optional, DD-MM-YYYY or an Excel date)',
-  'Blank = the moment you upload. A date is used only when that step happens in this row: Dispatch date when the status moves to DISPATCHED, Delivery date when it moves to DELIVERED (also inside a jump). A date for a step that does not happen in the row is a row error.',
-  'A date may not be before the order was redeemed, nor after today. The Delivery date may not be before the dispatch date (this row\'s, or the order\'s recorded dispatch).',
-  'A past date is recorded at 12:00 noon IST that day (never earlier than the redemption, never later than now). In a jump, steps without their own date take the next date given in the row (e.g. only a Delivery date → dispatch is recorded on that date too, and the result says so).',
-  'A Delivery date in an earlier financial year (Apr–Mar) is allowed, but the result lists it: 194R TDS counts the delivery in that year.',
+  'Dispatch date / Delivery date (optional — type the date as DD-MM-YYYY, e.g. 28-11-2026)',
+  'Blank = the moment you upload. A date is used only when that step happens in this row: Dispatch date when the status moves to DISPATCHED, Delivery date when it moves to DELIVERED (also inside a jump).',
+  'A date for a step that is already done must be the date already saved (re-uploading the same sheet changes nothing); a different date is a row error — saved dates can\'t be changed from the sheet. A date for a step that neither happens in the row nor has happened is a row error.',
+  'A date may not be before the order\'s last status change (or its redemption), nor after today. The Delivery date may not be before the dispatch date (this row\'s, or the order\'s saved dispatch).',
+  'A past date is recorded at 12:00 noon IST that day (never earlier than the order\'s last status change, never later than now). In a jump, steps without their own date take the next date given in the row (e.g. only a Delivery date → dispatch is recorded on that date too, and the result says so).',
+  'A Delivery date in an earlier financial year (Apr–Mar), or in an earlier quarter of this financial year, is allowed — but the result lists it so the 194R TDS for that year / quarter can be checked.',
   '',
 ] as const;
 
@@ -449,6 +541,10 @@ export function fulfilmentStatusTableRows(): string[][] {
     return [s, STATUS_MEANING[s] ?? '', from];
   });
 }
+
+/** Row error for a filled row whose Order Number is blank. */
+export const BLANK_ORDER_NUMBER_MESSAGE =
+  'Order Number is blank but the row has values to save — put the Order Number back (copy it from the downloaded sheet) and re-upload';
 
 /** Row error for a Voucher Code / PIN cell Excel stored as a number. */
 export const VOUCHER_CELL_NUMBER_MESSAGE =
@@ -530,16 +626,26 @@ export async function buildFulfilmentTemplateBuffer(orders: FulfilmentTemplateRo
     ws.getColumn(FULFILMENT_COLS.indexOf(label) + 1).numFmt = '@';
   }
   for (const label of DATE_FILL_COLS) {
-    ws.getColumn(FULFILMENT_COLS.indexOf(label) + 1).numFmt = SHEET_DATE_FORMAT;
+    ws.getColumn(FULFILMENT_COLS.indexOf(label) + 1).numFmt = '@';
   }
   // Formula-injection guard on every string cell (same cellSafe as aoaToSheetSafe).
   const safe = (c: string | null) => (typeof c === 'string' ? cellSafe(c) : c);
   ws.addRow(FULFILMENT_COLS.map((h) => safe(h)));
   for (const r of dataRows) ws.addRow(r.map(safe));
+  // Header notes on the fill columns that have a format rule (the header text itself is the parser key).
+  for (const label of DATE_FILL_COLS) {
+    ws.getCell(`${colLetter(label)}1`).note = 'Optional. Type the date as DD-MM-YYYY (e.g. 28-11-2026). Blank = now. See the Read me tab.';
+  }
+  ws.getCell(`${colLetter('New Status')}1`).note =
+    'Pick from the list. Blank = save voucher / tracking only. "In transit" and any capitals are accepted too.';
 
-  // New Status drop-down on every order row. WARNING style: a typed alias ("In transit") or a different
-  // case is not blocked in Excel — the upload accepts both and refuses anything else loudly.
-  // (Set per cell — exceljs merges identical neighbours into one range when it writes the sheet.)
+  // New Status drop-down on every order row — ONE range (W2:W<n+1>). WARNING style: a typed alias
+  // ("In transit") or a different case is not blocked in Excel — the upload accepts both and refuses
+  // anything else loudly. NOT set per cell: exceljs 4.4 sorts per-cell addresses as STRINGS (W10 < W2) and
+  // then writes overlapping ranges (W10 + W2:W10), which Excel "repairs". `dataValidations` is untyped in
+  // exceljs' d.ts, hence the narrow cast.
+  // A sheet of ONLY cash orders gets no drop-down: no status can be set on them here (Read me).
+  const allCash = orders.length > 0 && orders.every((o) => CASH_MODES.includes(o.mode));
   const statusCol = colLetter('New Status');
   const statusValidation: ExcelJS.DataValidation = {
     type: 'list',
@@ -548,12 +654,18 @@ export async function buildFulfilmentTemplateBuffer(orders: FulfilmentTemplateRo
     showErrorMessage: true,
     errorStyle: 'warning',
     errorTitle: 'New Status',
-    error: `Pick one of: ${FULFILMENT_STATUS_CHOICES.join(', ')} — or leave blank to save voucher / tracking only.`,
+    error: `Not a listed status. "In transit" and any capitals are also accepted — if that is what you typed, click Yes. Otherwise pick one of: ${FULFILMENT_STATUS_CHOICES.join(', ')} (or leave blank to save voucher / tracking only).`,
     showInputMessage: true,
     promptTitle: 'New Status',
     prompt: 'Blank = no status change. Further along the chain (e.g. DELIVERED) = every step in between is recorded too.',
   };
-  for (let r = 2; r <= dataRows.length + 1; r++) ws.getCell(`${statusCol}${r}`).dataValidation = statusValidation;
+  if (!allCash) {
+    const lastRow = Math.max(2, dataRows.length + 1);
+    (ws as unknown as { dataValidations: { add(range: string, v: ExcelJS.DataValidation): void } }).dataValidations.add(
+      `${statusCol}2:${statusCol}${lastRow}`,
+      statusValidation,
+    );
+  }
 
   // SECOND sheet (never parsed — parseFulfilmentUploadBuffer reads only SheetNames[0]).
   const readme = wb.addWorksheet(FULFILMENT_README_SHEET);
@@ -663,7 +775,15 @@ export function parseFulfilmentUploadBuffer(buffer: Buffer | ArrayBuffer): Parse
     };
 
     const orderNumber = cell(orderCol);
-    if (!orderNumber) continue; // skip rows with no key
+    if (!orderNumber) {
+      // A row with NO key but a fill value would be silently dropped — refuse it loudly instead. Rows with
+      // only information-column text (or nothing) are still skipped.
+      const fillCols = [voucherCodeCol, voucherPinCol, voucherProviderCol, trackingNumberCol, trackingUrlCol, newStatusCol, dispatchDateCol, deliveryDateCol];
+      if (fillCols.some((ci) => cell(ci) !== undefined)) {
+        rows.push({ rowIndex: ri + 1, orderNumber: '', error: BLANK_ORDER_NUMBER_MESSAGE });
+      }
+      continue;
+    }
 
     // sheet_to_json is read RAW (the default), so a numeric cell arrives as a JS number while a
     // text cell (incl. a text-formatted "0123") arrives as a string. A number in the code / PIN

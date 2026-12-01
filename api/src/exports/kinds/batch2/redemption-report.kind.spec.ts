@@ -593,6 +593,9 @@ describe('redemption report — stage timestamps', () => {
     expect(row[6]).toBe(`Date from the fulfilment sheet — recorded ${istDateTimeCell(at(300))}`);
     // A normal row is unchanged.
     expect(historyRow(h('CONFIRMED', 2), 'RDM-1', 'OUT-1', names)[4]).toBe(istDateTimeCell(at(2)));
+    // A step that took its date from the next step's date says so.
+    const inherited = { ...h('DISPATCHED', 300, 'u-op', 'PROCESSING'), metadata: { effectiveAt: at(40).toISOString(), effectiveAtSource: 'INHERITED_FROM_DELIVERY_DATE' } };
+    expect(historyRow(inherited, 'RDM-1', 'OUT-1', names)[6]).toBe(`Date taken from the Delivery date in the fulfilment sheet — recorded ${istDateTimeCell(at(300))}`);
   });
 
   it('a rep-staged order is "Placed by" the rep', () => {
