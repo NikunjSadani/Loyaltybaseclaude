@@ -951,6 +951,14 @@ B5b → B6 → B7.
 - Card batch cancel: allowed **only until the campaign is first switched on** (marker: `redemptionOn` now or a
   `ScratchCampaign` audit row with `redemptionOn: true`); limits 200 lines / 1,000 Excel rows / 2,00,000 cards / ₹1,00,000
   per card. Pool operators = GIFSY_ADMIN + CLIENT_ADMIN; pool→deep allocation records hops through every manager.
+- **Value draw (supersedes §3's "must-serve" rule, owner 2026-12-01):** random slot per block — each amount's quota in
+  each block of size ΣT/T[a] lands at a crypto-random position decided when the block is reached (see
+  `draw/pick-denominations.ts` header); zone deviation < 2 cards (≤3 amounts) / < 3 (4–6), accepted by the owner;
+  campaign totals exact.
+- **Retrieval after re-parent (refines OQ-13):** via the deepest common live manager ("meeting point") or the pool, with
+  per-hop kinds, so Received − Allocated = Held + Self-redeemed for everyone.
+- **Upload vs redemption:** redemption takes the campaign's outlet-upload advisory lock SHARED; confirm holds it
+  EXCLUSIVE (option B).
 - Flag-off scratch routes answer 404 "Scratch cards are not switched on for this brand."
 - W5 contract: mint tokens via `public/link-token.ts`, write `bodyVarsRef.linkTokenHash`, reset `publicAttempts` on
   rotation, drain QUEUED AMOUNT_REVEALED outbox rows.
