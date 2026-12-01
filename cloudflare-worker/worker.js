@@ -113,7 +113,16 @@ export default {
     // requests. Strip any inbound value first so a client can't smuggle one THROUGH the
     // worker. No-op until EDGE_SECRET is configured (safe, reversible rollout).
     headers.delete('x-edge-secret')
-    if (env && env.EDGE_SECRET) headers.set('x-edge-secret', env.EDGE_SECRET)
+    // Real client IP for the API's per-IP limits (scratch public page). The API trusts
+    // x-edge-client-ip ONLY next to a matching x-edge-secret, so: strip any client-sent value
+    // first (never smuggled through), and stamp it only when the secret is stamped too —
+    // no EDGE_SECRET binding ⇒ neither header (fail closed: API keeps per-IP limits off).
+    headers.delete('x-edge-client-ip')
+    if (env && env.EDGE_SECRET) {
+      headers.set('x-edge-secret', env.EDGE_SECRET)
+      const clientIp = request.headers.get('cf-connecting-ip')
+      if (clientIp) headers.set('x-edge-client-ip', clientIp)
+    }
     // Remove Cf-* headers that Cloud Run doesn't need and that might confuse it.
     headers.delete('cf-connecting-ip')
     headers.delete('cf-ipcountry')

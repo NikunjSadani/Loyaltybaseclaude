@@ -85,6 +85,9 @@ export function normalizeFeatures(raw: unknown): FeatureFlags {
     salesImport:             bool(f.salesImport,             d.salesImport),
     wholesalerPayoutInclActivation: bool(f.wholesalerPayoutInclActivation, d.wholesalerPayoutInclActivation),
     helpVideos:              bool(f.helpVideos,              d.helpVideos),
+    // Scratch cards (D25-1): only an explicit boolean true turns them on.
+    scratchCards:            bool(f.scratchCards,            d.scratchCards),
+    scratchOnly:             bool(f.scratchOnly,             d.scratchOnly),
     partnerApp: {
       showSchemes:     bool(pa.showSchemes,     d.partnerApp.showSchemes),
       showInvoices:    bool(pa.showInvoices,    d.partnerApp.showInvoices),

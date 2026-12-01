@@ -1,0 +1,449 @@
+/**
+ * WP-W5 — outlet redemption × REAL Postgres (SCRATCH-CARD-MODULE-DESIGN.md §4.3, §4.5, §6, §9.2).
+ *
+ * HOW TO RUN (never against a shared DB — the harness refuses non-localhost hosts and never reads DATABASE_URL):
+ *   WRE_PG_ADMIN_URL=postgresql://…@localhost:<port>/postgres npx jest --config ./test/jest-e2e.json scratch-redeem --maxWorkers=1
+ * Neither WRE_PG_ADMIN_URL nor WRE_PG_EMBEDDED set → skipped. Concurrency cases need the real server mode.
+ *
+ * Proves: the submit transaction (advisory locks on outlet + mobile, idempotency re-check after the locks, P2002
+ * replay, OTP single use, M4, binding, caps) under real concurrency: two reps on one outlet can't exceed the cap; a
+ * double submit with the same key gives ONE redemption; parallel redemptions keep the pool totals exact; the outbox
+ * rows carry the link-token hash and end in a final status (never silently QUEUED); resend rotates the link.
+ */
+import { randomBytes, randomUUID } from 'node:crypto';
+import { ConflictException, ForbiddenException, NotFoundException, UnprocessableEntityException } from '@nestjs/common';
+import { PrismaClient } from '@prisma/client';
+import { PrismaService } from '../src/prisma/prisma.service';
+import { ScratchCardsService } from '../src/scratch/draw/cards.service';
+import { ScratchDrawService } from '../src/scratch/draw/draw.service';
+import { ScratchMessengerService } from '../src/scratch/redeem/scratch-messenger.service';
+import { ScratchRedeemService } from '../src/scratch/redeem/scratch-redeem.service';
+import { hashLinkToken } from '../src/scratch/public/link-token';
+import { ScratchPublicService } from '../src/scratch/public/scratch-public.service';
+import { SCRATCH_MAX_LINK_RESENDS_PER_DAY } from '../src/scratch/redeem/redeem.rules';
+import type { JwtPayload } from '../src/common/decorators/current-user.decorator';
+import { DisposableDb, disposableMode, startDisposableDb } from './support/disposable-postgres';
+
+jest.setTimeout(300_000);
+
+const MODE = disposableMode();
+const d = MODE ? describe : describe.skip;
+const itServer = MODE === 'server' ? it : it.skip;
+const rid = () => randomBytes(4).toString('hex');
+
+d(`Scratch redemption × real Postgres (W5) [${MODE ?? 'skipped'}]`, () => {
+  let db: DisposableDb;
+  let prisma: PrismaClient;
+  let svc: ScratchRedeemService;
+  let sentLinks: string[];
+  const T = `scr${rid()}`;
+  let campaignId: string;
+  let clubA: string;
+  let clubB: string;
+  const rep: Record<'r1' | 'r2' | 'mgr', JwtPayload> = {} as never;
+  const su: Record<'r1' | 'r2' | 'mgr', string> = {} as never;
+  let otherTenantRep: JwtPayload;
+  let mobileSeq = 0;
+  const nextMobile = () => `9${String(800000000 + ++mobileSeq).padStart(9, '0')}`;
+
+  const settings = {
+    otp: { msg91TemplateId: 'otp-scratch' },
+    productLabel: 'Pladis',
+    whatsapp: {
+      link: { templateName: 'sc_link', bodyVars: ['outletName', 'link'] },
+      linkResend: { templateName: 'sc_link_again', bodyVars: ['link'] },
+      amountRevealed: { templateName: 'sc_amount', bodyVars: ['totalAmount'] },
+    },
+    sms: { link: { dltTemplateId: 'dlt1', registeredUrlPrefix: 'http://localhost:3000/sc/', vars: { var1: 'link' } } },
+  };
+
+  beforeAll(async () => {
+    db = await startDisposableDb({ poolSize: 30 });
+    prisma = db.prisma({ poolSize: 30 });
+    sentLinks = [];
+    const notifications = {
+      sendTrackedWhatsappTemplate: jest.fn(async (p: { bodyValues: string[] }) => {
+        sentLinks.push(p.bodyValues[p.bodyValues.length - 1]);
+        return { receiptId: null, requestId: `wa-${rid()}`, error: null };
+      }),
+    };
+    const msg91 = {
+      isWhatsappConfigured: () => true,
+      sendOtp: jest.fn(async () => ({ requestId: null })),
+      sendSms: jest.fn(async () => ({ requestId: `sms-${rid()}` })),
+    };
+    const messenger = new ScratchMessengerService(prisma as unknown as PrismaService, notifications as never, msg91 as never);
+    svc = new ScratchRedeemService(prisma as unknown as PrismaService, msg91 as never, new ScratchDrawService(), messenger);
+
+    for (const t of [T, `${T}b`]) {
+      await prisma.client.create({
+        data: {
+          id: t, internalName: t, status: 'ACTIVE', onboardedAt: new Date(), branding: {},
+          features: { scratchCards: true }, approvalHierarchy: {}, notifications: {}, invoicing: {}, wallet: {},
+        },
+      });
+    }
+    const level = await prisma.salesHierarchyLevel.create({ data: { clientId: T, code: 'L', name: 'Level', level: 1 } });
+    const mk = async (key: 'r1' | 'r2' | 'mgr', parent: string | null, zone: string | null, role = 'SALES_ISR') => {
+      const userId = `u_${key}_${rid()}`;
+      await prisma.user.create({ data: { id: userId, clientId: T, phone: `7${rid()}`, name: key, role: role as never, status: 'ACTIVE' } });
+      const row = await prisma.salesUser.create({
+        data: { clientId: T, userId, hierarchyLevelId: level.id, employeeCode: `E-${key}`, reportingToId: parent, zone },
+      });
+      su[key] = row.id;
+      rep[key] = { sub: userId, role, clientId: T, phone: '', name: key };
+    };
+    await mk('mgr', null, 'North', 'SALES_ASM');
+    await mk('r1', su.mgr, null);
+    await mk('r2', null, null);
+    otherTenantRep = { ...rep.r1, clientId: `${T}b` };
+
+    const admin = await prisma.user.create({ data: { clientId: T, phone: `6${rid()}`, name: 'Gifsy', role: 'GIFSY_ADMIN' } });
+    const c = await prisma.scratchCampaign.create({
+      data: {
+        clientId: T, code: 'PL25', name: 'Pilot', startsAt: new Date(Date.now() - 86_400_000), endsAt: new Date(Date.now() + 30 * 86_400_000),
+        redemptionOn: true, cardPrefix: 'PL', outletIdPattern: '\\d{5,10}', createdById: admin.id, settings,
+      },
+    });
+    campaignId = c.id;
+    const a = await prisma.scratchClub.create({ data: { clientId: T, campaignId, name: 'Silver', sortOrder: 1, minCases: 10, capPerOutlet: 3 } });
+    const b = await prisma.scratchClub.create({ data: { clientId: T, campaignId, name: 'Gold', sortOrder: 2, minCases: 100, capPerOutlet: 6 } });
+    clubA = a.id;
+    clubB = b.id;
+    await prisma.scratchBand.createMany({
+      data: [
+        { clientId: T, clubId: clubA, minCases: 10, cards: 1 },
+        { clientId: T, clubId: clubA, minCases: 20, cards: 2 },
+        { clientId: T, clubId: clubA, minCases: 30, cards: 3 },
+        { clientId: T, clubId: clubB, minCases: 100, cards: 6 },
+      ],
+    });
+    const cards = new ScratchCardsService(prisma as unknown as PrismaService);
+    await cards.createFromForm({ sub: admin.id, clientId: T, role: 'GIFSY_ADMIN', assumed: true } as never, campaignId, {
+      lines: [
+        { clubId: clubA, amountRupees: 10, count: 50 },
+        { clubId: clubA, amountRupees: 50, count: 20 },
+        { clubId: clubA, amountRupees: 100, count: 10 },
+        { clubId: clubB, amountRupees: 500, count: 6 },
+      ],
+    });
+    // Allocation is W4's job — here the reps are simply given HELD stock.
+    const give = async (holder: string, clubId: string, n: number) => {
+      const ids = await prisma.scratchCard.findMany({ where: { campaignId, clubId, status: 'IN_POOL' }, take: n, select: { id: true } });
+      await prisma.scratchCard.updateMany({ where: { id: { in: ids.map((x) => x.id) } }, data: { status: 'HELD', holderSalesUserId: holder, allocPath: [holder], allocFromPool: true } });
+    };
+    await give(su.r1, clubA, 35);
+    await give(su.r2, clubA, 35);
+  });
+
+  afterAll(async () => {
+    await prisma?.$disconnect();
+    await db?.dispose();
+  });
+
+  /** A verified outlet OTP for (rep, mobile, outlet) — what verify-otp leaves behind. */
+  const verifiedOtp = async (who: JwtPayload, mobile: string, outletCode: string) =>
+    (
+      await prisma.otpCode.create({
+        data: {
+          userId: who.sub, phone: mobile, code: '000000', purpose: 'SCRATCH_OUTLET', referenceId: `${campaignId}:${outletCode.toUpperCase()}`,
+          expiresAt: new Date(Date.now() + 600_000), verifiedAt: new Date(), attempts: 1,
+        },
+      })
+    ).id;
+
+  const submit = async (who: JwtPayload, outletCode: string, mobile: string, cases: string, key = randomUUID(), otpRef?: string) =>
+    svc.redeem(who, campaignId, { idempotencyKey: key, outletCode, mobile, cumulativeCases: cases, otpRef: otpRef ?? (await verifiedOtp(who, mobile, outletCode)) }, 'http://localhost:3000');
+
+  const poolInvariant = async () => {
+    const [issued, denoms, tallies, reds] = await Promise.all([
+      prisma.scratchCard.findMany({ where: { campaignId, status: 'ISSUED' }, select: { clubId: true, amountPaise: true, redemptionId: true, slot: true } }),
+      prisma.scratchDenomination.findMany({ where: { campaignId } }),
+      prisma.scratchZoneDraw.findMany({ where: { campaignId } }),
+      prisma.scratchRedemption.findMany({ where: { campaignId }, select: { id: true, cardCount: true, totalAmountPaise: true, outletId: true } }),
+    ]);
+    for (const dn of denoms) {
+      const n = issued.filter((c) => c.clubId === dn.clubId && c.amountPaise === dn.amountPaise).length;
+      expect(dn.drawnCount).toBe(n);
+      expect(dn.drawnCount).toBeLessThanOrEqual(dn.totalCount);
+      expect(tallies.filter((t) => t.clubId === dn.clubId && t.amountPaise === dn.amountPaise).reduce((s, t) => s + t.count, 0)).toBe(n);
+    }
+    for (const r of reds) {
+      const mine = issued.filter((c) => c.redemptionId === r.id);
+      expect(mine).toHaveLength(r.cardCount);
+      expect(mine.map((c) => c.slot).sort()).toEqual(Array.from({ length: r.cardCount }, (_, i) => i + 1));
+      expect(mine.reduce((s, c) => s + (c.amountPaise ?? 0n), 0n)).toBe(r.totalAmountPaise);
+    }
+    const outlets = await prisma.scratchOutlet.findMany({ where: { campaignId }, select: { id: true, cardsIssued: true } });
+    for (const o of outlets) expect(o.cardsIssued).toBe(reds.filter((r) => r.outletId === o.id).reduce((s, r) => s + r.cardCount, 0));
+  };
+
+  it('happy path: unknown outlet created "not in list", cards issued with values, link sent, no amount to the rep', async () => {
+    const mobile = nextMobile();
+    const res = await submit(rep.r1, '100001', mobile, '25');
+    expect(res.replayed).toBe(false);
+    expect(res.redemption).toMatchObject({ outletCode: '100001', inList: false, cardCount: 2, casesBefore: '0', casesAfter: '25', ref: 'SC-PL25-000001' });
+    expect(res.allSent).toBe(true);
+    expect(res.messages.map((m) => m.status)).toEqual(['SENT', 'SENT']);
+    expect(JSON.stringify(res, (_k, v) => (typeof v === 'bigint' ? v.toString() : v))).not.toMatch(/amount/i); // D1′: no amount to SALES
+
+    const red = await prisma.scratchRedemption.findFirstOrThrow({ where: { id: res.redemption.id }, include: { cards: true, messages: true, outlet: true } });
+    expect(red.cards.every((c) => c.status === 'ISSUED' && c.amountPaise != null && c.approvalStatus === 'PENDING' && c.zoneKey === 'NORTH')).toBe(true);
+    expect(red.zoneKey).toBe('NORTH'); // r1 has no zone; walked up to the manager
+    expect(red.outlet).toMatchObject({ boundMobile: mobile, cardsIssued: 2, clubId: clubA, inList: false });
+    expect(red.messages).toHaveLength(2);
+    for (const m of red.messages) {
+      expect(m.status).toBe('SENT');
+      expect((m.bodyVarsRef as Record<string, unknown>).linkTokenHash).toBe(red.linkTokenHash);
+    }
+    // The link sent = prefix + a token whose hash is the stored one; the token itself is stored nowhere.
+    const link = sentLinks[sentLinks.length - 1];
+    expect(link.startsWith('http://localhost:3000/sc/')).toBe(true);
+    expect(hashLinkToken(link.split('/sc/')[1])).toBe(red.linkTokenHash);
+    const audit = await prisma.auditLog.findFirstOrThrow({ where: { entityType: 'ScratchRedemption', entityId: red.id, action: 'CREATE' } });
+    expect(audit.metadata).toMatchObject({ forcedOffRatio: expect.any(Number), zoneKey: 'NORTH' });
+    await poolInvariant();
+  });
+
+  itServer('two reps on one listed outlet can never exceed the cap', async () => {
+    const mobile = nextMobile();
+    await prisma.scratchOutlet.create({
+      data: { clientId: T, campaignId, outletCode: '200002', outletCodeKey: '200002', name: 'Listed', nameSource: 'UPLOAD', inList: true, uploadMobile: mobile },
+    });
+    const attempts = await Promise.allSettled(
+      Array.from({ length: 6 }, (_, i) => submit(i % 2 ? rep.r2 : rep.r1, '200002', mobile, '35')),
+    );
+    const ok = attempts.filter((a) => a.status === 'fulfilled');
+    expect(ok).toHaveLength(1);
+    for (const a of attempts) if (a.status === 'rejected') expect(a.reason).toBeInstanceOf(UnprocessableEntityException);
+    const o = await prisma.scratchOutlet.findFirstOrThrow({ where: { campaignId, outletCodeKey: '200002' } });
+    expect(o.cardsIssued).toBe(3);
+    expect(o.name).toBe('Listed'); // UPLOAD name locked
+    expect(await prisma.scratchCard.count({ where: { campaignId, status: 'ISSUED', redemption: { outletId: o.id } } })).toBe(3);
+    await poolInvariant();
+  });
+
+  itServer('double submit with the same key (two tabs) ⇒ ONE redemption, the other replays', async () => {
+    const mobile = nextMobile();
+    const otp = await verifiedOtp(rep.r1, mobile, '300003');
+    const key = randomUUID();
+    const [a, b] = await Promise.all([submit(rep.r1, '300003', mobile, '10', key, otp), submit(rep.r1, '300003', mobile, '10', key, otp)]);
+    expect(a.redemption.id).toBe(b.redemption.id);
+    expect([a.replayed, b.replayed].sort()).toEqual([false, true]);
+    const c = await submit(rep.r1, '300003', mobile, '10', key, otp);
+    expect(c).toMatchObject({ replayed: true, redemption: { id: a.redemption.id } });
+    expect(await prisma.scratchRedemption.count({ where: { campaignId, outlet: { outletCodeKey: '300003' } } })).toBe(1);
+  });
+
+  itServer('parallel redemptions on many outlets keep the pool totals exact', async () => {
+    const jobs = Array.from({ length: 12 }, (_, i) => submit(i % 2 ? rep.r2 : rep.r1, String(400000 + i), nextMobile(), String(10 + (i % 3) * 10)));
+    const res = await Promise.allSettled(jobs);
+    const failed = res.filter((r) => r.status === 'rejected');
+    expect(failed).toEqual([]);
+    await poolInvariant();
+    const refs = await prisma.scratchRedemption.findMany({ where: { campaignId }, select: { ref: true } });
+    expect(new Set(refs.map((r) => r.ref)).size).toBe(refs.length);
+  });
+
+  it('a used OTP cannot redeem again (single use)', async () => {
+    const mobile = nextMobile();
+    const otp = await verifiedOtp(rep.r1, mobile, '500005');
+    await submit(rep.r1, '500005', mobile, '10', randomUUID(), otp);
+    await expect(submit(rep.r1, '500005', mobile, '20', randomUUID(), otp)).rejects.toThrow(/already used/);
+  });
+
+  it('an OTP verified by another rep is refused', async () => {
+    const mobile = nextMobile();
+    const otp = await verifiedOtp(rep.r2, mobile, '500006');
+    await expect(submit(rep.r1, '500006', mobile, '10', randomUUID(), otp)).rejects.toThrow(/not verified/);
+  });
+
+  it('M4: a listed mobile must be used; binding: one mobile per outlet', async () => {
+    const listed = nextMobile();
+    await prisma.scratchOutlet.create({
+      data: { clientId: T, campaignId, outletCode: '600006', outletCodeKey: '600006', inList: true, nameSource: 'NONE', uploadMobile: listed },
+    });
+    await expect(submit(rep.r1, '600006', nextMobile(), '10')).rejects.toThrow(new RegExp(`registered mobile is ${listed}`)); // in FULL to staff (owner 2026-11-30, F-e)
+    // That listed mobile can't be bound to a different outlet either.
+    await expect(submit(rep.r1, '600007', listed, '10')).rejects.toThrow(/registered mobile of outlet 600006/);
+    const m = nextMobile();
+    await submit(rep.r1, '600008', m, '10');
+    await expect(submit(rep.r1, '600009', m, '10')).rejects.toThrow(/already linked to outlet 600008/);
+    await expect(submit(rep.r1, '600008', nextMobile(), '20')).rejects.toThrow(/already linked to mobile/);
+  });
+
+  it('cases can’t go down; one club per outlet; outlet-ID format for new outlets', async () => {
+    const m = nextMobile();
+    await submit(rep.r1, '700007', m, '20');
+    await expect(submit(rep.r1, '700007', m, '15')).rejects.toThrow(/can't go down/);
+    await expect(submit(rep.r1, '700007', m, '150')).rejects.toThrow(/already in Silver/);
+    await expect(submit(rep.r1, 'AB-1', nextMobile(), '10')).rejects.toThrow(UnprocessableEntityException);
+  });
+
+  it('a rep without cards of that club is refused and nothing is written (OQ-3, no pool redemption)', async () => {
+    const before = await prisma.scratchRedemption.count({ where: { campaignId } });
+    await expect(submit(rep.r1, '800008', nextMobile(), '120')).rejects.toThrow(/you hold only 0/);
+    expect(await prisma.scratchRedemption.count({ where: { campaignId } })).toBe(before);
+    expect(await prisma.scratchOutlet.count({ where: { campaignId, outletCodeKey: '800008' } })).toBe(0);
+  });
+
+  it('resend: new link, old stops, publicAttempts KEPT (lifetime lock — audit 2026-11-30), stale QUEUED closed; upline may resend; others may not', async () => {
+    const m = nextMobile();
+    const r = await submit(rep.r1, '900009', m, '10');
+    const before = await prisma.scratchRedemption.findFirstOrThrow({ where: { id: r.redemption.id } });
+    await prisma.scratchRedemption.update({ where: { id: before.id }, data: { publicAttempts: 7 } });
+    const stale = await prisma.scratchMessage.create({
+      data: { clientId: T, campaignId, redemptionId: before.id, kind: 'LINK', channel: 'SMS', phoneMasked: 'x', phoneHash: 'y', bodyVarsRef: {}, status: 'QUEUED' },
+    });
+    await expect(svc.resend(rep.r2, before.id, {})).rejects.toThrow(ForbiddenException); // not the redeemer's upline
+    await expect(svc.resend(otherTenantRep, before.id, {})).rejects.toThrow(NotFoundException);
+    const res = await svc.resend(rep.mgr, before.id, { channels: ['WHATSAPP'] }, 'http://localhost:3000');
+    expect(res.messages).toHaveLength(1);
+    expect(res.messages[0]).toMatchObject({ kind: 'LINK_RESEND', channel: 'WHATSAPP', status: 'SENT' });
+    const after = await prisma.scratchRedemption.findFirstOrThrow({ where: { id: before.id } });
+    expect(after.linkTokenHash).not.toBe(before.linkTokenHash);
+    expect(after.publicAttempts).toBe(7); // owner: the UPI wrong-attempt lock is NOT reset by a resend
+    expect(after.linkSendCount).toBe(2);
+    expect(hashLinkToken(sentLinks[sentLinks.length - 1].split('/sc/')[1])).toBe(after.linkTokenHash);
+    expect(await prisma.scratchMessage.findUniqueOrThrow({ where: { id: stale.id } })).toMatchObject({ status: 'FAILED', error: expect.stringMatching(/replaced/) });
+  });
+
+  it('switched-off campaign refuses submit and resend', async () => {
+    const m = nextMobile();
+    const r = await submit(rep.r1, '910001', m, '10');
+    await prisma.scratchCampaign.update({ where: { id: campaignId }, data: { redemptionOn: false } });
+    try {
+      await expect(submit(rep.r1, '910002', nextMobile(), '10')).rejects.toThrow(ConflictException);
+      await expect(svc.resend(rep.r1, r.redemption.id, {})).rejects.toThrow(/switched off/);
+    } finally {
+      await prisma.scratchCampaign.update({ where: { id: campaignId }, data: { redemptionOn: true } });
+    }
+  });
+
+  // ── security audit 2026-11-30 ──────────────────────────────────────────────────────────────────────────────────
+
+  const linkOf = (n = 1) => sentLinks[sentLinks.length - n].split('/sc/')[1];
+
+  it('link-token history: REDEEM + RESEND rows (hash only); the old link resolves REPLACED through the INDEXED table', async () => {
+    const r = await submit(rep.r1, '920001', nextMobile(), '10');
+    const firstToken = linkOf();
+    const red0 = await prisma.scratchRedemption.findFirstOrThrow({ where: { id: r.redemption.id } });
+    expect(hashLinkToken(firstToken)).toBe(red0.linkTokenHash);
+    expect(await prisma.scratchLinkToken.findMany({ where: { redemptionId: red0.id }, select: { hash: true, source: true, clientId: true } })).toEqual([
+      { hash: red0.linkTokenHash, source: 'REDEEM', clientId: T },
+    ]);
+    await svc.resend(rep.r1, red0.id, { channels: ['WHATSAPP'] }, 'http://localhost:3000');
+    const red1 = await prisma.scratchRedemption.findFirstOrThrow({ where: { id: red0.id } });
+    const rows = await prisma.scratchLinkToken.findMany({ where: { redemptionId: red0.id }, orderBy: { createdAt: 'asc' } });
+    expect(rows.map((x) => [x.hash, x.source])).toEqual([[red0.linkTokenHash, 'REDEEM'], [red1.linkTokenHash, 'RESEND']]);
+    // No token (only hashes) anywhere in the history table.
+    expect(JSON.stringify(rows)).not.toContain(firstToken);
+
+    const pub = new ScratchPublicService(prisma as unknown as PrismaService);
+    expect(await pub.view(firstToken, T)).toMatchObject({ state: 'REPLACED' });
+    expect(await pub.view(linkOf(), T)).toMatchObject({ state: 'OK' });
+    await expect(pub.view(firstToken, `${T}b`)).rejects.toThrow(NotFoundException); // never on another tenant's host
+  });
+
+  it(`resend cap: ${SCRATCH_MAX_LINK_RESENDS_PER_DAY} per redemption per IST day ⇒ loud 429; Gifsy's hand-issued link is exempt and resets the lock`, async () => {
+    const r = await submit(rep.r1, '920002', nextMobile(), '10');
+    for (let i = 0; i < SCRATCH_MAX_LINK_RESENDS_PER_DAY; i++) await svc.resend(rep.r1, r.redemption.id, { channels: ['WHATSAPP'] }, 'http://localhost:3000');
+    await prisma.scratchRedemption.update({ where: { id: r.redemption.id }, data: { publicAttempts: 9 } });
+    const e = await svc.resend(rep.mgr, r.redemption.id, {}, 'http://localhost:3000').catch((x) => x);
+    expect(e.getStatus?.()).toBe(429);
+    expect(String(e.message)).toMatch(/already sent 5 times today/);
+    const after = await prisma.scratchRedemption.findFirstOrThrow({ where: { id: r.redemption.id } });
+    expect(after.linkSendCount).toBe(1 + SCRATCH_MAX_LINK_RESENDS_PER_DAY); // the refused one changed nothing
+    expect(after.publicAttempts).toBe(9);
+
+    const gifsy = await prisma.user.create({ data: { clientId: T, phone: `5${rid()}`, name: 'Gifsy2', role: 'GIFSY_ADMIN', status: 'ACTIVE' } });
+    const out = await svc.rotateLink({ sub: gifsy.id, role: 'GIFSY_ADMIN', clientId: T, assumed: true, phone: '', name: 'g' } as never, campaignId, r.redemption.id, 'http://localhost:3000');
+    expect(out.link).toMatch(/\/sc\//);
+    const rotated = await prisma.scratchRedemption.findFirstOrThrow({ where: { id: r.redemption.id } });
+    expect(rotated.publicAttempts).toBe(0); // Gifsy = the human escape hatch for a locked link
+    expect(await prisma.scratchLinkToken.count({ where: { redemptionId: r.redemption.id, source: 'ROTATE' } })).toBe(1);
+  });
+
+  it('self-dealing: an ACTIVE staff phone as the outlet mobile is refused (no number / name in the message); an INACTIVE one is allowed (flagged in reports)', async () => {
+    const active = nextMobile();
+    const inactive = nextMobile();
+    await prisma.user.create({ data: { clientId: T, phone: `+91${active}`, name: 'Sneaky SO', role: 'SALES_SO', status: 'ACTIVE' } });
+    await prisma.user.create({ data: { clientId: T, phone: inactive, name: 'Old SO', role: 'SALES_SO', status: 'INACTIVE' } });
+    const before = await prisma.scratchRedemption.count({ where: { campaignId } });
+    const e = await submit(rep.r1, '920003', active, '10').catch((x) => x);
+    expect(e).toBeInstanceOf(UnprocessableEntityException);
+    expect(String(e.message)).toMatch(/belongs to a staff member/);
+    expect(String(e.message)).not.toMatch(new RegExp(`${active}|Sneaky`));
+    await expect(svc.quote(rep.r1, campaignId, { outletCode: '920003', mobile: active, cumulativeCases: '10' })).rejects.toThrow(/staff member/);
+    expect(await prisma.scratchRedemption.count({ where: { campaignId } })).toBe(before);
+    // The rep's OWN phone too.
+    const own = await prisma.user.findUniqueOrThrow({ where: { id: rep.r1.sub } });
+    await prisma.user.update({ where: { id: own.id }, data: { phone: nextMobile() } });
+    const ownPhone = (await prisma.user.findUniqueOrThrow({ where: { id: own.id } })).phone;
+    await expect(submit(rep.r1, '920004', ownPhone, '10')).rejects.toThrow(/staff member/);
+    // Inactive staff phone ⇒ allowed here.
+    await expect(submit(rep.r1, '920005', inactive, '10')).resolves.toMatchObject({ replayed: false });
+  });
+
+  it('idempotency: a reused key for different cases ⇒ 409 naming the earlier ref; the same request still replays', async () => {
+    const mobile = nextMobile();
+    const otp = await verifiedOtp(rep.r1, mobile, '920006');
+    const key = randomUUID();
+    const first = await submit(rep.r1, '920006', mobile, '10', key, otp);
+    const e = await submit(rep.r1, '920006', mobile, '20', key, otp).catch((x) => x);
+    expect(e).toBeInstanceOf(ConflictException);
+    expect(String(e.message)).toMatch(new RegExp(`${first.redemption.ref}.*different cases`));
+    await expect(submit(rep.r1, '920006', mobile, '10', key, otp)).resolves.toMatchObject({ replayed: true, redemption: { id: first.redemption.id } });
+    expect(await prisma.scratchRedemption.count({ where: { campaignId, outlet: { outletCodeKey: '920006' } } })).toBe(1);
+  });
+
+  itServer('option B (owner 2026-12-01): a redemption WAITS while an outlet-upload confirm holds the campaign upload lock, then completes', async () => {
+    const mobile = nextMobile();
+    const otp = await verifiedOtp(rep.r1, mobile, '100777');
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let markLocked!: () => void;
+    const locked = new Promise<void>((r) => (markLocked = r));
+    // Stand-in for ScratchOutletsService.confirm: holds the SAME key EXCLUSIVELY inside a transaction.
+    const confirmLike = prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${'scratch:outlets-upload:' + campaignId}, 0))`;
+        markLocked();
+        await gate;
+      },
+      { timeout: 60_000, maxWait: 10_000 },
+    );
+    await locked;
+    let done = false;
+    const pending = submit(rep.r1, '100777', mobile, '25', randomUUID(), otp).then((r) => {
+      done = true;
+      return r;
+    });
+    await new Promise((r) => setTimeout(r, 1500));
+    expect(done).toBe(false); // blocked behind the upload confirm
+    release();
+    await confirmLike;
+    const res = await pending;
+    expect(res.replayed).toBe(false);
+    expect(res.redemption).toMatchObject({ outletCode: '100777', cardCount: 2 });
+    await poolInvariant();
+  });
+
+  it('outlet name with a link / phone number is refused before anything is written', async () => {
+    const before = await prisma.scratchOutlet.count({ where: { campaignId } });
+    const mobile = nextMobile();
+    await expect(
+      svc.redeem(rep.r1, campaignId, { idempotencyKey: randomUUID(), outletCode: '920007', outletName: 'Win at bit.ly/xyz', mobile, cumulativeCases: '10', otpRef: await verifiedOtp(rep.r1, mobile, '920007') }, 'http://localhost:3000'),
+    ).rejects.toThrow(UnprocessableEntityException);
+    expect(await prisma.scratchOutlet.count({ where: { campaignId } })).toBe(before);
+  });
+
+  it('the rep’s own list: own redemptions only, no amounts, delivery per channel', async () => {
+    const mine = await svc.mine(rep.r2, campaignId, { limit: 100 });
+    const all = await prisma.scratchRedemption.count({ where: { campaignId, redeemedBySalesUserId: su.r2 } });
+    expect(mine.items).toHaveLength(all);
+    expect(JSON.stringify(mine)).not.toMatch(/amount/i);
+    expect(mine.items[0].delivery.map((x) => x.channel).sort()).toEqual(['SMS', 'WHATSAPP']);
+    await poolInvariant();
+  });
+});

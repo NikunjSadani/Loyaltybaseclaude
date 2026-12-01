@@ -1,0 +1,1061 @@
+# Scratch-Card Module — Technical Design (P0.2)
+
+> Companion to `SCRATCH-CARD-MODULE-PLAN.md` (the living plan; its §2 "Decided" table is binding and wins over this
+> doc on any conflict). Status: **DRAFT v3, 2026-11-30.** v2 = the owner's answers to OQ-1…OQ-11. **v3 = the
+> owner's answers to OQ-12…OQ-14 plus the independent design review (2 blockers, 9 majors, minors) and the owner's
+> decisions on it (plan §2 rows from OQ-12 onward: M2a, M2b, B1 ⚠️, M4, M5, M7, M9, D1′ scope, mixed-clients menu,
+> shared flags, digest, module switch-off).** Every review finding was re-checked against the code before being
+> designed in (file:line references below). Answered questions are listed in §11.1 "Resolved". Nothing here is built.
+> Reference app being ported: `C:\Users\nikun\vibrant-fire-canvas\docs\` (FLOWS, ARCHITECTURE, KNOWN-ISSUES — every
+> KNOWN-ISSUES item is closed by construction below; IDs like S4/D6 refer to that file).
+> Hours = agent wall-clock, as in the plan.
+
+Classification legend: **T** = tenant-scoped (new `scratch_*` tables / new `api/src/scratch` module / new
+`platform/src/app/scratch` + `/sc` routes, inert unless the tenant flag is on). **⚠️P** = platform-wide (shared
+code/schema/default behaviour). Every ⚠️P item below is one of the owner-approved items — **D25-1/2/3** (portal +
+landing + menu hiding incl. the shared flag/type additions; public route + session-guard exclusion; OTP purpose)
+and **B1 ⚠️** (the "TDS method pending" state in the shared off-portal register / 194R code, §6A). Anything else
+that would be ⚠️P is parked under §11 Open questions instead of being designed in.
+
+---
+
+## 1. Scope
+
+### Phase 1a — pilot core (plan F1, F3, F4, W1–W7, Q1–Q6)
+- Tenant: client ID **`pladisindia`** (OQ-1); prod host `pladisindia.gifsy.in`, staging `uat-pladisindia.gifsy.in`.
+- Setup by **GIFSY_ADMIN only** (D8, OQ-4): campaign (dates, on/off switch, per-campaign outlet-ID format — OQ-8,
+  card-number prefix — OQ-11, OTP template — required), clubs with case bands and per-club cap ≤ 6 (D16),
+  message templates + gradient in campaign settings (D20, D23), outlet list upload modelled on the Scheme roster
+  (D4–D7).
+- **Card creation (M7):** per club, Gifsy enters **denomination + number of cards** (form, or bulk Excel upload of
+  rows `club, denomination, count`). The prize pool **is** the created cards — no separate percentage or budget,
+  so pool and stock can't differ. The zone-balancing target mix is derived from those counts. Unique card numbers
+  (D3, OQ-11). Club identity is locked once it has cards; bands/caps are edited in place.
+- Allocate / retrieve down the existing 6-rung hierarchy (XSR…NSM; VSR = XSR) with downline scoping. Retrieval
+  lands with the retrieving manager and **walks back the card's original allocation path** (OQ-2′ + OQ-13), so
+  counts stay right after hierarchy changes. Cards held by a **removed (soft-deleted) rep** can be retrieved by any
+  manager above them and by Gifsy/HO (M3). Allocation and retrieval are **blocked after switch-off/end** (OQ-14).
+- Redeem (every hierarchy level **holding allocated cards**, D10 + OQ-3 — no redemption straight from the central
+  pool): outlet ID → outlet-mobile OTP (new purpose `SCRATCH_OUTLET`, D21′; **if the outlet list has a mobile for
+  the outlet, the OTP mobile must equal it** — M4) → cumulative cases → club + card count → server-side rules →
+  all-or-nothing claim → **value drawn on the server now** (D1′, D2′) → link sent by WhatsApp **and** SMS (D19) as
+  **plain text in the message body** (M2b), from **Gifsy's global sender** (M2a) → resend (issues a new link; the
+  old one stops working, OQ-7).
+- Outlet microsite (public, no login): link valid until campaign end / switch-off (D14, D15) **or the tenant's
+  scratch module being switched off** (owner), UPI by QR scan or typed, one UPI per outlet per campaign, T&C,
+  6-card grid with N scratchable (D16), canvas scratch-off, confetti, congratulations, "amount" WhatsApp.
+- Staff screens: dashboard, allocate/retrieve, redeem + transactions list. **SALES roles never see an unrevealed
+  amount** on any screen (D1′ scope).
+- `/scratch` portal + post-login landing + menu hiding for **scratch-only** tenants (D22′, D25-1), driven by a
+  scratch-owned landing endpoint that every staff role (incl. MIS) can read, failing **closed** (M1). **No
+  "Scratch cards" menu entry for mixed (loyalty + scratch) clients now** — Phase 2. Public outlet routes through
+  the edge proxy + session-guard exclusion (D25-2), with `Referrer-Policy: no-referrer` on `/sc/*` (M5).
+
+### Phase 1b — before first payout (plan B1–B7)
+- HO approval per card by CLIENT_ADMIN (D9, D11), any time after link-share (D11b), remarks, Excel download + bulk
+  upload with every skipped row reported. Rejected cards stay used (D12). HO checks each outlet against the client's
+  own sales system before approving (fraud-gap acceptance); "not in list" outlets are flagged on every approval row
+  and in the export. Approvals and payouts **continue after switch-off / end date** (OQ-9).
+- Payments: **export = a POST that creates a numbered `ScratchPayoutExport`** (re-download by id; never re-stamps);
+  only cards with payout status **NONE or FAILED**, **approved + UPI present** (pay-gate) are eligible, claimed by a
+  conditional update; full state machine NONE → EXPORTED → PAID / FAILED → re-export (B2, §5.2a). UTR/status import
+  matches any export the card was in and flags a card present in two unreconciled exports. "Credited" WhatsApp once
+  per redemption with the paid total (OQ-6, M9). Failures visible.
+- **UPI correction by a Gifsy admin** (M5): required reason, full audit, blocked while any of that outlet's cards
+  sits in an export being processed (`EXPORTED`).
+- Redemption-history report (one row per card, team-scoped); unclaimed-link filtered download + per-row resend.
+  **Excel downloads for SALES only at the ZNM level** (amounts masked until revealed; reps have none — D1′ scope).
+  MIS_USER gets **read-only** reports/exports (OQ-10).
+- 194R **recording** of every **paid** prize (D17′, OQ-5/OQ-5b) into the existing off-portal payments register with
+  the real register columns, PAN resolved like the register's own upload, and **TDS method = "pending"** instead of
+  the register's automatic GROSS_UP until Phase 2 (B1 ⚠️, §6A). Reversals use the register's existing void.
+
+### Non-goals (Phase 2 — do not build now)
+Global server guard for scratch-only tenants (D22′) · applying the client's TDS method (deduct/gross-up) to the
+"pending" rows (D17′) · "Scratch cards" menu entry for mixed clients (owner, before the Feb client) · ZTMSE level ·
+self-service admin console / client-admin setup · charts, redeemed-rate, login-history reports · card distribution
+tree view · fraud flags + review queue · automatic unclaimed reminders · WhatsApp delivery tracking beyond the
+existing receipt hook · UPI payout via API · outlet status page · regional languages (templates go as `en`) ·
+maker-checker · migration of old-app data · per-mobile cap beyond D13 · budget alerts (not wanted) · redemption
+straight from the central pool (not wanted, OQ-3) · a GIFSY_STAFF scratch permission (not wanted, OQ-4) · a
+token-keyed shared throttler (⚠️P, not approved).
+
+---
+
+## 2. Data model
+
+All new tables are **T**: they carry `clientId` (bare tenant slug, no FK — the repo convention, e.g.
+`ClientDomain`, `OffPortalPayee`), every query filters by it, and nothing reads them unless the tenant's
+`features.scratchCards` flag is on (staff **and** public endpoints — owner: module switched off ⇒ links stop).
+Money = `BigInt` paise (helpers `api/src/common/money.ts`: `rupeesToPaise`, `toPaiseBigInt`, `formatINR`). Cases =
+`Decimal(10,2)` (old app uses fractional cases, e.g. 14.9). New block appended to `api/prisma/schema.prisma` under a
+`// MODULE: SCRATCH CARDS` banner; migrations: `…_otp_purpose_scratch` (enum value alone), `…_scratch_cards`
+(tables), `…_off_portal_tds_method_pending` (B1 ⚠️, §2.1).
+
+### 2.1 Changes to existing schema
+
+| Change | Class | Notes |
+|---|---|---|
+| `enum OtpPurpose { … SCRATCH_OUTLET }` | ⚠️P (D21′/D25-3) | Isolated migration `ALTER TYPE "OtpPurpose" ADD VALUE IF NOT EXISTS 'SCRATCH_OUTLET';` alone in its file (same pattern as `SCHEME_ENROLL_CONSENT`). F1 greps every `OtpPurpose` consumer and confirms no exhaustive switch. The Daily Ops Digest's "pre-login OTP" figure will include scratch outlet OTPs — **accepted by the owner, no digest change**. |
+| `OffPortalPayment.tdsMethodology` **nullable** (`TdsMethodology?`); `NULL` = **"TDS method pending"** | **⚠️P (B1, owner-approved)** | Migration: `ALTER TABLE off_portal_payments ALTER COLUMN tds_methodology DROP NOT NULL;` + `CHECK off_portal_payments_method_pending_scope (tds_methodology IS NOT NULL OR (tds_section = 'SEC_194R' AND payout_stream = 'INCENTIVE' AND payment_mode = 'CASH'))`. No data change: every existing row keeps its value, and the register's own upload path still always writes a non-null value (`off-portal-payments.service.ts:452-453` untouched) ⇒ **Deoleo/Bajaj rows byte-identical**. Consumers to adapt are listed in §6A.4. Chosen over a new boolean column because a boolean would force a fake non-null method onto pending rows. |
+| Back-relation fields on `SalesUser`, `User` (`scratchCardsHeld`, `scratchRedemptions`, …) | T | Prisma-only virtual fields required by the new FKs; **no column/DDL change** on those tables. `ScratchOutlet` links to `Outlet`/`ChannelPartner` by plain id (no FK), so those models get no new fields. |
+| `AuditLog` | none | Reuse CREATE/UPDATE/APPROVE/REJECT/EXPORT/IMPORT; `entityType` = `Scratch*`. |
+| `Client.features` JSON keys `scratchCards`, `scratchOnly` | T data; FE type additions ⚠️P **covered by D25-1** (owner) | JSON blob, no migration. Absent ⇒ false ⇒ Deoleo/Bajaj unchanged. |
+| `OffPortalPayee` / `OffPortalPaymentUpload` | none | Written by the scratch recorder with their existing columns only (§6A). |
+
+### 2.2 New enums
+
+```prisma
+enum ScratchCardStatus       { IN_POOL  HELD  ISSUED }          // ISSUED = redeemed to an outlet (old "blocked")
+enum ScratchApprovalStatus   { PENDING  APPROVED  REJECTED }    // per card (D11); null until ISSUED
+enum ScratchPayoutStatus     { NONE  EXPORTED  PAID  FAILED }   // state machine §5.2a
+enum ScratchOutletProgress   { LINK_SENT  OPENED  UPI_CAPTURED  SCRATCHING  SCRATCHED }  // outlet side ONLY (D11b)
+enum ScratchMoveKind         { ALLOCATE  RETRIEVE }             // RETRIEVE hops are subtracted in balances (§4.6)
+enum ScratchMessageKind      { LINK  LINK_RESEND  AMOUNT_REVEALED  APPROVED  CREDITED  OTP  TEST }
+enum ScratchMessageChannel   { WHATSAPP  SMS }
+enum ScratchMessageStatus    { QUEUED  SENT  FAILED  NOT_CONFIGURED  INVALID_RECIPIENT }  // QUEUED = outbox (§6)
+enum ScratchOutletNameSource { UPLOAD  REP  NONE }
+enum ScratchUpiCaptureMethod { QR  MANUAL  GIFSY_CORRECTION }
+enum ScratchStockSource      { FORM  EXCEL }
+```
+
+### 2.3 New models (every model has `id String @id @default(cuid())`, `createdAt`, `updatedAt` unless noted)
+
+**ScratchCampaign** — one campaign of one tenant.
+| Field | Type | Notes |
+|---|---|---|
+| clientId | String | tenant slug |
+| code | String | short human code, `@@unique([clientId, code])` |
+| name | String | |
+| startsAt / endsAt | DateTime | IST-aware (`common/ist-date.ts`); endsAt = 23:59:59.999 IST of the end day |
+| redemptionOn | Boolean @default(false) | the switch (old `appconfig/redeemption.status`) |
+| outletIdPattern | String? | outlet-ID format **set per campaign by Gifsy** (OQ-8): optional regex (stored without anchors; applied as `^(?:…)$`). Validated at save: compiles, ≤ 100 chars, no back-references, matches every sample ID entered on the form. Preset `\d{5,10}` (old app) |
+| outletIdMinLen / outletIdMaxLen | Int? | optional length bounds (1…40) checked **before** the regex. Checked on both entry paths: rep redemption (§4.3 step 5) and outlet upload |
+| cardPrefix | String | card-number prefix (OQ-11), `^[A-Z]{2,4}$`, default from the client (e.g. `PL`); immutable once cards exist |
+| settings | Json | `ScratchCampaignSettings` (typed + validated DTO): `{ gradient:{from,to}, productLabel, termsUrl, payoutPromiseText, otp:{ msg91TemplateId }, whatsapp:{ link, linkResend, amountRevealed, approved, credited : { templateName, bodyVars: string[] } }, sms:{ link:{ dltTemplateId, registeredUrlPrefix, vars: Record<string,string> } } }` — D20, D23. **No `languageCode`** (M2: `sendTrackedWhatsappTemplate` does not pass one, so `Msg91Service.sendWhatsappTemplate` sends `'en'` — `msg91.service.ts:210`; every template must be registered in English `en`). **No URL button** (M2b): `link`/`linkResend` carry the link as a body variable. `otp.msg91TemplateId` **required** (the platform default OTP template is the login wording). `registeredUrlPrefix` = the link prefix registered on DLT for this environment (prod `https://pladisindia.gifsy.in/sc/`, staging `https://uat-pladisindia.gifsy.in/sc/` — OQ-12) |
+| createdById | String | User id |
+`@@index([clientId, endsAt])`. (v2's `configLockedAt` is gone — locking is per club, see below.)
+
+**ScratchClub** — tier ("club") of a campaign.
+| Field | Type | Notes |
+|---|---|---|
+| clientId, campaignId | String | FK campaign Cascade |
+| name | String | `@@unique([campaignId, name])` |
+| sortOrder | Int | `@@unique([campaignId, sortOrder])`; ascending cases |
+| minCases | Decimal(10,2) | club = highest club with `minCases ≤ cases`; upper bound = next club's minCases (half-open — **no gaps**, fixes old 14.9–15 gap) |
+| capPerOutlet | Int | max cards per outlet **and** per mobile (D13). DB `CHECK (cap_per_outlet BETWEEN 1 AND 6)` (D16) |
+| hasCards | Boolean @default(false) | set by the first card creation. **Once true (M7): name, sortOrder and minCases are locked and the club can't be deleted**; bands and cap are edited **in place** (no full replace). Editing a cap below an outlet's `cardsIssued` is allowed (that outlet just earns nothing more) and the save response lists those outlets |
+
+**ScratchBand** — cases → cumulative card entitlement within a club.
+| clubId (FK Cascade) · minCases Decimal(10,2) · cards Int | `@@unique([clubId, minCases])`. Validation on every save: first band minCases = club minCases, bands strictly ascending, `cards` non-decreasing, `1 ≤ cards ≤ capPerOutlet`. Edited by per-band add / change / remove (in place); every change is audited with old/new values. |
+
+**ScratchDenomination** — per club, per amount: the count of cards **created** at this value (M7: the pool IS the cards).
+| Field | Type | Notes |
+|---|---|---|
+| clientId, campaignId, clubId | String | FK club Cascade |
+| amountPaise | BigInt | `CHECK > 0`, whole rupees enforced in DTO |
+| totalCount | Int | number of cards created at this value — **written only by card creation / batch cancel**, never typed separately |
+| drawnCount | Int @default(0) | `CHECK (drawn_count BETWEEN 0 AND total_count)` |
+`@@unique([clubId, amountPaise])`. Invariant **by construction**: Σ totalCount(club) = cards in the club (one
+endpoint creates both in one transaction; schema-guard + integration test assert it). Target share for zone
+balancing `p[a] = totalCount[a] / Σ totalCount` — a later top-up re-weights the target from that point on (§3.1).
+
+**ScratchZoneDraw** — running per-zone tally the draw balances against.
+| campaignId · clubId · zoneKey String · amountPaise BigInt · count Int | `@@unique([clubId, zoneKey, amountPaise])`, no `updatedAt`. Written only inside the redemption transaction under the club pool lock. |
+
+**ScratchStockBatch** — one "Create cards" action (form or Excel).
+| clientId · campaignId · source ScratchStockSource · fileName? · fileSha256? · lines Json (`[{clubId, amountPaise, count}]`) · cardCount Int · totalPaise BigInt · createdById · cancelledAt? · cancelledById? · cancelReason? | Excel upload = preview → confirm (`previewId` stale-tab pattern); rows `club, denomination (₹), count`; every rejected row listed with its reason (unknown club, non-whole rupees, count ≤ 0 or > 50,000, duplicate club+denomination in file). Confirm creates all lines or nothing. **Cancel** (Gifsy, reason required) only while **every** card of the batch is still `IN_POOL`: deletes those cards and decrements `totalCount` in one transaction (guards against a typo like 10,000 for 1,000). `@@unique([campaignId, fileSha256])` partial (not null) — the same file can't be applied twice. |
+
+**ScratchCard** — one numbered card (D3). Value is **not** set at creation (D1′).
+| Field | Type | Notes |
+|---|---|---|
+| clientId, campaignId, clubId, stockBatchId | String | FKs (club, batch) Restrict |
+| cardNumber | String | **`<cardPrefix>-` + 8 random characters** (OQ-11), e.g. `PL-7K3M9Q2X`. Alphabet = 31 chars `23456789ABCDEFGHJKMNPQRSTUVWXYZ`, each by `crypto.randomInt(31)`. `@@unique([clientId, cardNumber])`; `createMany({skipDuplicates})` then regenerate + re-insert the shortfall until the count is exact (max 5 rounds, else 500 with the count — never a short batch; fixes D15) |
+| status | ScratchCardStatus | |
+| holderSalesUserId | String? | FK SalesUser Restrict; null + IN_POOL = campaign pool. Pool cards can only be **allocated** (by CLIENT_ADMIN/Gifsy) or receive retrieved cards — never redeemed (OQ-3) |
+| allocPath | String[] @default([]) | **OQ-13 provenance:** the SalesUser ids the card travelled through on its way down, top → bottom (`[NSM, ZNM, …, holder]`); `allocFromPool Boolean` says whether the first hop came from the pool. Written by allocation (appends the hop chain), truncated by retrieval (§4.6). Never derived from today's `reportingToId` |
+| allocFromPool | Boolean @default(false) | see above |
+| redemptionId | String? | FK ScratchRedemption Restrict; set when ISSUED |
+| slot | Int? | 1..cardCount within the redemption (reveal order) |
+| amountPaise | BigInt? | drawn at link-share; **never re-rolled** |
+| zoneKey | String? | zone the draw was balanced for (snapshot) |
+| drawnAt / revealedAt | DateTime? | revealedAt set once by the public reveal call |
+| approvalStatus | ScratchApprovalStatus? | PENDING when ISSUED; changed only by approval endpoints (D11b) |
+| approvedById, approvedAt, approvalRemark, approvalSubRemark | String?/DateTime? | |
+| payoutStatus | ScratchPayoutStatus @default(NONE) | §5.2a |
+| currentExportId | String? | FK ScratchPayoutExport; set while EXPORTED, kept as "last export" after PAID/FAILED |
+| utr, paidAt, payoutFailureReason, payoutUpdatedById | ? | 1b |
+| offPortalPaymentId | String? | id of the **live** register row for this card (§6A). Plain string, no FK. Partial unique (not null). Cleared when that row is voided (old id kept in AuditLog + `ScratchTdsEvent`) |
+| tdsRecordedAt / tdsVoidedAt | DateTime? | latest record / void |
+Indexes: `[campaignId, clubId, status, holderSalesUserId]`, `[redemptionId, slot]` unique, `[campaignId, approvalStatus]`,
+`[campaignId, payoutStatus]`, `[holderSalesUserId]`. Migration CHECKs: `status='HELD' ⇒ holder not null`;
+`status='ISSUED' ⇒ redemption_id, amount_paise, slot not null`; `status<>'ISSUED' ⇒ approval_status is null`;
+`payout_status<>'NONE' ⇒ approval_status='APPROVED'`.
+
+**ScratchAllocation** + **ScratchAllocationHop** — allocation/retrieval ledger.
+| ScratchAllocation | clientId · campaignId · clubId · kind ScratchMoveKind · fromSalesUserId? (null = pool) · toSalesUserId? (null = pool) · count Int · cardIds String[] · actorUserId · idempotencyKey String — **`@@unique([campaignId, actorUserId, idempotencyKey])`** (key scoped per user) |
+|---|---|
+| ScratchAllocationHop | allocationId (FK Cascade) · kind (copied) · seq Int · fromSalesUserId? · toSalesUserId? · count Int — one row per hierarchy hop. Allocation NSM→XSR writes NSM→ZNM→…→XSR hops; a retrieval writes the **reverse** of the stored card paths (§4.6). `@@index([toSalesUserId, kind])`, `@@index([fromSalesUserId, kind])` |
+Balances are **derived**, never stored (per user, per club):
+- Held = count(cards HELD by user) — always exact.
+- Received = Σ ALLOCATE hops **to** user − Σ RETRIEVE hops **from** user.
+- Allocated = Σ ALLOCATE hops **from** user − Σ RETRIEVE hops **to** user.
+- Self-redeemed = count(cards in redemptions where redeemedBySalesUserId = user).
+Worked check (OQ-2′): NSM allocates 10 to XSR via ZNM…SO, then retrieves 4. Every intermediate: Received 6,
+Allocated 6; XSR Received 6, Held 6; NSM Allocated 6, Held +4. Because retrieval reverses the **stored** path
+(OQ-13), a re-parent between the two steps changes nothing in these figures — no negatives.
+
+**ScratchOutletUpload** — preview → confirm (VoucherDispersal `previewId` stale-tab pattern).
+| clientId · campaignId · fileName · fileSha256 · previewId String? · status (PREVIEWED/CONFIRMED/DISCARDED) · rowsInFile · created · updated · rejected · rejectedRows Json (every rejected row + reason) · uploadedById · confirmedAt? |
+
+**ScratchOutlet** — per-campaign outlet record (D4), roster-shaped like `SchemeOutlet`, keyed like `OffPortalPayee`.
+| Field | Type | Notes |
+|---|---|---|
+| clientId, campaignId | String | FK campaign Restrict |
+| outletCode | String | as first supplied |
+| outletCodeKey | String | `upper(trim(outletCode))` — same key as `outletKeyOf` in `off-portal-payments.parse.ts:104` (D5). `@@unique([campaignId, outletCodeKey])` |
+| name | String? | optional (D7) |
+| nameSource | ScratchOutletNameSource | UPLOAD ⇒ locked for reps (D7) |
+| inList | Boolean | false = created on the spot by a rep (D6), "not in list" in every report |
+| uploadMobile | String? | **M4:** normalised to bare 10 digits at upload (`parsePhoneCell` rules); an unparseable mobile rejects the row with its reason. When set, **the OTP mobile must equal it** (§4.2) |
+| uploadZone, uploadExtra Json? | | reference columns from the file |
+| matchedOutletId / matchedPartnerId | String? | auto-link to a KYC'd `Outlet` / `ChannelPartner` of the same tenant by case-insensitive code (no FK) |
+| boundMobile | String? | set by the first redemption; partial unique `(campaign_id, bound_mobile) WHERE bound_mobile IS NOT NULL` |
+| upiId / upiKey | String? | upiKey = lower(trim(upiId)); partial unique `(campaign_id, upi_key) WHERE upi_key IS NOT NULL` |
+| upiCaptureMethod, upiCapturedAt | | locked once set for the outlet; changed only by the Gifsy correction (M5) |
+| upiCorrectedAt / upiCorrectedById / upiCorrectionReason / upiPrevious | ? | last Gifsy correction (full history in AuditLog) |
+| clubId | String? | locked club (one club per outlet per campaign) |
+| cumulativeCases | Decimal(10,2) @default(0) | last confirmed cumulative figure |
+| cardsIssued | Int @default(0) | running total (includes rejected — D12) |
+| lastUploadId, createdByUserId | String? | |
+Migration CHECK `cards_issued >= 0`. Partial uniques guarded by a schema-guard spec (pattern
+`off-portal-payments.schema-guard.spec.ts`).
+
+**ScratchRedemption** — one link-share to one outlet (old `transactions` + `redemptions` merged; fixes D5).
+| Field | Type | Notes |
+|---|---|---|
+| clientId, campaignId, outletId (ScratchOutlet), clubId | String | FKs Restrict |
+| ref | String | `SC-<campaignCode>-<seq6>`, `@@unique([campaignId, ref])` |
+| redeemedByUserId | String | FK User |
+| redeemedBySalesUserId | String | FK SalesUser, **required** (OQ-3) |
+| zoneKey | String | snapshot (§3.2) |
+| outletMobile | String | bare 10 digits |
+| casesBefore / casesAfter | Decimal(10,2) | net = after − before |
+| cardCount | Int | 1..6 |
+| totalAmountPaise | BigInt | Σ drawn amounts (liability at link-share) |
+| otpCodeId | String | `@unique` — one verified OTP ⇒ at most one redemption |
+| idempotencyKey | String | client UUID; **`@@unique([campaignId, redeemedByUserId, idempotencyKey])`** (scoped per user) |
+| linkTokenHash | String | `@unique`; SHA-256 of the current link token (§8.1) |
+| linkIssuedAt, linkSendCount | DateTime / Int | rotation history in ScratchMessage |
+| outletProgress | ScratchOutletProgress | written **only** by public endpoints (D11b) |
+| firstOpenedAt, upiCapturedAt, scratchCompletedAt | DateTime? | `firstOpenedAt` written only by `POST /:token/opened` (M6 — never by a GET) |
+| upiIdSnapshot | String? | UPI used for this redemption (refreshed by a Gifsy correction while no card is EXPORTED/PAID) |
+| amountMessageSentAt, approvalNotifiedAt, creditedNotifiedAt | DateTime? | single-send guards (conditional UPDATE … WHERE x IS NULL) |
+| publicAttempts | Int @default(0) | failed public writes counter — per-token abuse cap |
+Indexes: `[campaignId, createdAt]`, `[redeemedBySalesUserId]`, `[outletId]`, `[campaignId, outletProgress]`.
+
+**ScratchMessage** — every outbound message attempt, loud and queryable (§6); also the **outbox**.
+| clientId · campaignId · redemptionId? · cardId? · kind · channel · phoneMasked · phoneHash · templateRef · bodyVarsRef Json (non-secret refs only — the link token is never stored; it is re-derivable only by rotating) · status ScratchMessageStatus · attemptedAt? · sentAt? · providerRequestId? · receiptId? (MessageDeliveryReceipt, no FK) · error String? · triggeredByUserId? · createdAt | `@@index([redemptionId])`, `@@index([campaignId, status, createdAt])` |
+
+**ScratchPayoutExport** (1b) — one payment file (B2).
+| clientId · campaignId · seq Int (`@@unique([campaignId, seq])`, shown as `PAY-<campaignCode>-<seq>`) · cardCount · totalPaise · createdById · fileName · fileSha256 (of the generated file) · status (`OPEN` while any member card is still EXPORTED under it, else `RECONCILED`) |
+**ScratchPayoutExportCard** — membership: `exportId · cardId · amountPaise (snapshot) · upiSnapshot · outcome (PAID/FAILED/null) · outcomeAt? · importId?` — `@@unique([exportId, cardId])`, `@@index([cardId])`. A card can be in many exports over time (FAILED → re-export) but in **at most one with outcome null** — enforced by a partial unique `(card_id) WHERE outcome IS NULL`.
+
+**ScratchPayoutImport / ScratchApprovalImport** (1b) — file audit rows: `clientId · campaignId · fileName · fileKey · fileSha256 · rows · applied · skipped · skippedRows Json · totalPaise · actorUserId`. `ScratchPayoutImport`: `@@unique([campaignId, fileSha256])` (same file ⇒ first result returned); plus `offPortalUploadId String?` — the register batch this import created (§6A).
+
+**ScratchTdsEvent** (1b) — per-card 194R history: `cardId · kind (RECORDED / VOIDED / ALREADY_VOIDED / VOIDED_OUTSIDE) · offPortalPaymentId · importId? · actorUserId? · note · createdAt`. Lets the payments screen and report show recorded / voided / mismatch per card without reading AuditLog.
+
+**AuditLog** (existing): one row per setup change, card creation/cancel, allocation, retrieval, redemption,
+reveal-complete, approval, export, import, UPI correction, switch toggle, link rotation — written **inside** the
+same DB transaction as the change (fixes D14).
+
+### 2.4 Relations summary
+`ScratchCampaign 1─* ScratchClub 1─* (ScratchBand, ScratchDenomination, ScratchCard, ScratchZoneDraw)`;
+`ScratchCampaign 1─* ScratchStockBatch 1─* ScratchCard`; `ScratchCampaign 1─* ScratchOutlet 1─* ScratchRedemption
+1─* ScratchCard`; `ScratchPayoutExport 1─* ScratchPayoutExportCard *─1 ScratchCard`; `SalesUser 1─* ScratchCard
+(holder)`, `SalesUser 1─* ScratchRedemption`; `Client` by slug only.
+
+---
+
+## 3. Value draw (D1′ at link-share, D2′ campaign pool + zone balancing)
+
+### 3.1 Definitions (per club `c`)
+- Pool (M7 — the created cards): `T[a]` = ScratchDenomination.totalCount, `R[a] = T[a] − drawnCount[a]`.
+- Target share `p[a] = T[a] / Σ T`, **derived from the card counts** (no separately typed percentages). A top-up
+  (new card creation in the club) changes `T` and therefore the target from the next draw on; the zone bound below
+  holds relative to the current mix.
+- Zone tally `d[a]` = ScratchZoneDraw.count for (club, zoneKey, a); `n` = Σ d + 1.
+- Deficit `D[a] = p[a]·n − d[a]`, compared exactly as BigInt `T[a]·n − d[a]·ΣT` (no floats).
+
+### 3.2 Zone of the redemption
+`zoneKey = normaliseZone(first non-empty SalesUser.zone walking from the redeeming rep up reportingTo)` using
+`managerChainOf` (`api/src/sales/sales-hierarchy-access.helper.ts:142`, deleted managers walked through).
+`normaliseZone` = trim, collapse spaces, upper-case. No zone found ⇒ `'UNZONED'`. The setup screen shows the
+distinct zone keys of the tenant's sales users with counts **and the live count of draws made under `UNZONED`**
+(also on the dashboard for HO/Gifsy), so a missing zone is visible before and during the campaign.
+
+### 3.3 Pseudo-code (inside the redemption transaction, after the cards are claimed — §4.3 step 8)
+
+```
+drawValues(tx, clubId, zoneKey, k):                     // k = cardCount (≤ 6)
+  pool  = SELECT id, amount_paise, total_count, drawn_count FROM scratch_denominations
+          WHERE club_id = $clubId ORDER BY amount_paise FOR UPDATE          // serialises all draws of this club
+  tally = SELECT amount_paise, count FROM scratch_zone_draws
+          WHERE club_id = $clubId AND zone_key = $zoneKey                    // protected by the pool lock
+  results = []
+  repeat k times:
+    n  = Σ tally + 1
+    avail = { a ∈ pool : R[a] > 0 }
+    if avail = ∅: THROW PoolExhausted          // unreachable: cards claimed ⇒ undrawn values exist (Σ T = cards)
+    M = { a ∈ avail : D[a] ≥ 1 }                // must-serve
+    if M ≠ ∅:      pick = argmax_{a∈M} D[a]   (ties → crypto-random)
+    else:
+        E = { a ∈ avail : D[a] > 0 }
+        if E ≠ ∅:  pick = random from E weighted by T[a]   (crypto.randomInt over Σ_{a∈E} T[a])
+        else:      pick = argmax_{a∈avail} D[a]  (ties → crypto-random)   // only when the pool forces it
+    R[pick]--, tally[pick]++, results.push(pick)
+  UPDATE scratch_denominations SET drawn_count = drawn_count + Δ  (per amount, WHERE drawn_count + Δ ≤ total_count)
+  UPSERT scratch_zone_draws count += Δ
+  return shuffle_crypto(results)
+```
+Randomness: `crypto.randomInt` only. Positive-deficit-only picks keep a zone's draws unpredictable inside each
+window while must-serve bounds drift.
+
+### 3.4 Guarantees
+- **Campaign totals exact:** every draw decrements its pool row under a row lock; `CHECK drawn ≤ total`; Σ drawn
+  per club = cards issued in that club; Σ total = cards created (M7 — no budget/stock mismatch possible).
+- **Zone bound:** after every draw `−1 < D[a]` for all `a`; for clubs with **≤ 3 denominations** also `D[a] < 1`
+  (±1 card of the target mix at every point). For 4–6 denominations the bound is asserted by property test (target
+  `|D| < 2`); a counter-example means W3 tightens the rule before merge.
+- **Exhaustion:** only the pool can force a zone off-ratio (late campaign); counted as "off-ratio draws forced by
+  pool: N" on the setup/report screen.
+- **Idempotency / no re-roll:** values are written on the card rows in the claim transaction; the redemption's
+  idempotency key returns the stored result; reveal only reads; an aborted transaction rolls the draw back.
+- **Cross-zone allocation can't break it:** values are bound to a zone only at draw time (D2′).
+
+### 3.5 Tests (W3, jest, pure `pickDenominations(state, k, rng)`)
+- Property tests with a seeded RNG: mixes 70/20/10, 50/30/15/5, 999/1, 6 amounts; zone sizes 1…5,000; 1…8 zones
+  interleaved; k = 1…6; **mid-run top-ups** (T grows): Σ drawn = Σ issued; drawn ≤ total; full exhaustion ⇒ drawn
+  == total; `D > −1` everywhere; `D < 1` for ≤ 3 amounts, `< 2` for 4–6. Unpredictability smoke (first top-value
+  position spread over draws 1–10, no position > 30%).
+- Hand-rolled generator (no `fast-check` unless W3 adds it as an api devDependency).
+- DB integration (§9.2): 50 concurrent redemptions on one club ⇒ no lost update; tallies = card rows grouped.
+
+---
+
+## 4. Redemption rules (server-side, one transaction)
+
+### 4.1 Pre-checks (fast feedback only; all re-checked inside)
+`GET /v1/scratch/campaigns/:id/outlets/lookup?code=` returns name (locked if UPLOAD), `inList`, **whether a list
+mobile exists (masked, M4)**, bound mobile (masked), club, cumulative cases, cards issued, cap. Changing the outlet in
+the UI clears the OTP + quote (fixes D7).
+
+### 4.2 OTP (D21′)
+- `POST …/redeem/send-otp {outletCode, mobile}`: campaign live (§4.4); mobile 10 digits; **M4: outlet has
+  `uploadMobile` and `mobile ≠ uploadMobile` ⇒ 409 "This outlet's registered mobile is ••••1234 — the OTP must go
+  to that number"** (also re-checked at submit); binding pre-check (bound mobile = mobile; mobile not bound to
+  another outlet); per-phone DB cap (5 sends / 60 min for `SCRATCH_OUTLET`, mirroring AF-10 in `auth.service.ts`);
+  OtpCode `{phone, purpose:'SCRATCH_OUTLET', referenceId:'<campaignId>:<outletCodeKey>', expiresAt:+10 min,
+  maxAttempts:3}`, previous unverified rows for the same triple deleted — exactly
+  `SchemeEnrollmentService.sendEnrollOtp`. Send via `Msg91Service.sendOtp(phone, otp, 'SMS',
+  settings.otp.msg91TemplateId)` (template **required**, checked at switch-on); a throw ⇒ 502 with the reason +
+  `ScratchMessage{kind:OTP, status:FAILED}` (fixes X6/D0). FIXED_OTP only via `isFixedOtpAllowed()`.
+- `POST …/redeem/verify-otp {outletCode, mobile, otp}`: claim-before-compare (`common/otp-attempt.ts`); returns
+  `{otpRef}`.
+
+### 4.3 Submit — `POST …/redeem {idempotencyKey, outletCode, outletName?, mobile, otpRef, cumulativeCases}`
+Inside `prisma.$transaction(…, { isolationLevel: ReadCommitted, timeout: 15_000 })`:
+1. **Idempotency (fast path):** redemption with (campaignId, caller userId, idempotencyKey) ⇒ return it.
+2. **Campaign gate:** `SELECT … FROM scratch_campaigns WHERE id=$ FOR SHARE`; require live (§4.4). Switch-off
+   takes `FOR UPDATE` on the same row.
+3. **Locks (fixed order):** `pg_advisory_xact_lock(hashtextextended(k,0))` for `scratch:o:<campaignId>:<outletCodeKey>`
+   and `scratch:m:<campaignId>:<mobile>` in lexicographic order; then `SELECT … FROM scratch_outlets … FOR UPDATE`.
+4. **Idempotency re-check after the locks** (a concurrent retry with the same key that committed while we waited
+   is returned here, not duplicated). As a final backstop, a P2002 on the idempotency unique at insert ⇒ the
+   transaction is retried once in read mode and returns the committed redemption (replay), never a 500.
+5. **OTP:** purpose SCRATCH_OUTLET, same phone + referenceId, `verifiedAt` within 15 min, unused (`otpCodeId
+   @unique` ⇒ 409).
+6. **Outlet:** create if missing (D6 `inList=false`; D7 name optional) else ignore a typed name when
+   `nameSource=UPLOAD`. **Format (OQ-8)** length bounds then anchored pattern ⇒ 422 with the format hint.
+   **M4:** `uploadMobile` set and ≠ mobile ⇒ 409 (as §4.2). **Binding (D4):** bound to another mobile ⇒ 409;
+   mobile bound to another outlet ⇒ 409 (partial unique backstop).
+7. **Entitlement:** cases can't go down (422); club = highest club with `minCases ≤ cases` (none ⇒ 422); outlet
+   already in another club ⇒ 422; entitlement = highest band ≤ cases, capped at `capPerOutlet`; `net =
+   entitlement − cardsIssued`, `min` with the per-mobile remainder (D13); `net ≤ 0` ⇒ 422. Rejected cards count (D12).
+8. **Claim from the caller's stock:** caller must have a SalesUser (else 403 — OQ-3 backstop). `SELECT id FROM
+   scratch_cards WHERE campaign_id=$ AND club_id=$ AND status='HELD' AND holder_sales_user_id=$ ORDER BY
+   card_number LIMIT $net FOR UPDATE SKIP LOCKED`; fewer ⇒ 409 "you hold only X <club> cards".
+9. **Draw** `drawValues(tx, clubId, zoneKey, net)` (§3.3).
+10. **Write:** cards → ISSUED (+ slot, amount, zone, drawnAt, `approvalStatus=PENDING`); outlet → boundMobile, club,
+    cases, `cardsIssued += net`; redemption (token hash, `outletProgress=LINK_SENT`); **outbox rows**
+    `ScratchMessage{kind:LINK, status:QUEUED}` per channel; AuditLog.
+11. Commit. **After commit:** the messenger sends each QUEUED row and updates it to SENT / FAILED / NOT_CONFIGURED /
+    INVALID_RECIPIENT; the response carries per-channel outcomes. A crash between commit and send leaves the rows
+    QUEUED ⇒ shown as **"never sent"** once older than 2 min (§6 rule 4) with a Resend button. A message failure
+    never rolls back the redemption.
+
+Every failure is a typed 4xx with a human message; nothing is skipped silently.
+
+### 4.4 "Campaign live" predicate (`isCampaignLive(c, features, now)`)
+`features.scratchCards && redemptionOn && startsAt ≤ now ≤ endsAt`. Used by send-otp, submit, resend, link
+rotation, **allocation and retrieval (OQ-14: blocked after switch-off/end)**, every public write, the public reveal
+and the public GET (shows "campaign closed"). The tenant flag is part of it so **switching the module off for a
+client stops its outlet links immediately** (owner). Approval, payout, UPI-correction, 194R-recording and report
+endpoints do **not** use it — **HO approvals and payouts continue after switch-off / end** (OQ-9) — but every staff
+endpoint still needs `features.scratchCards` via `ScratchFeatureGuard`. Setup edits stay open to Gifsy.
+
+### 4.5 Concurrency summary
+| Race | Protection |
+|---|---|
+| Two reps, same outlet (old D6) | outlet advisory lock; second sees updated `cardsIssued` |
+| Same mobile, two outlets | mobile advisory lock + partial unique index |
+| Same card claimed twice | `FOR UPDATE SKIP LOCKED` + status predicate |
+| Pool over-draw | pool rows `FOR UPDATE` + `CHECK drawn ≤ total` |
+| Double submit / retry | per-user idempotency key: fast path, **re-check after locks**, P2002 replay; OTP single-use |
+| Switch-off during submit | campaign row FOR SHARE vs FOR UPDATE |
+| Allocation vs redemption on same cards | both claim with `FOR UPDATE SKIP LOCKED` on `status='HELD' AND holder=$` |
+| Card creation vs draw | creation takes the club's pool rows `FOR UPDATE` before inserting/incrementing |
+| Batch cancel vs allocation | cancel locks the batch's cards `FOR UPDATE` and requires all `IN_POOL` |
+| Two reveals (double tap) | `FOR UPDATE SKIP LOCKED` on the next unrevealed slot + one retry (§5.3) |
+| UPI capture vs UPI capture | conditional `UPDATE … WHERE upi_key IS NULL` + partial unique (§5.3) |
+| Export vs export | conditional `UPDATE … WHERE payout_status IN ('NONE','FAILED')` + partial unique membership (§5.2a) |
+| Approval vs approval (old D10) | per-card conditional UPDATE `WHERE approval_status='PENDING'` |
+
+### 4.6 Allocation / retrieval (W4)
+- `POST …/allocations {idempotencyKey, clubId, toSalesUserId, count}`: campaign live (OQ-14). Caller = holder
+  (SalesUser) or pool operator (CLIENT_ADMIN / assumed Gifsy). Target ∈ `descendantSalesUserIds(caller, edges)`
+  **minus the caller itself** (the helper always includes the caller — self-allocation refused with 422); pool
+  operators: any live SalesUser of the tenant. Target active and not deleted. Claim `count` cards from the caller's
+  HELD (or IN_POOL) stock `FOR UPDATE SKIP LOCKED`; short ⇒ 409. Cards → HELD by target; each card's `allocPath`
+  gets the hop chain appended (`managerChainOf(target)` cut at the caller, top → bottom; pool operators also set
+  `allocFromPool=true` on pool cards); one `ScratchAllocation` + one hop row per level. Idempotency: fast path +
+  re-check after the card locks + P2002 replay, key per user. All or nothing.
+- `POST …/retrievals {idempotencyKey, clubId, fromSalesUserId, count}` (OQ-2′, **OQ-13**, **M3**): campaign live
+  (OQ-14). Allowed callers: a manager whose downline contains the holder — **computed with
+  `descendantSalesUserIds(caller, edges, { includeDeleted: true })`** (helper line 101/94: the O1 option returns
+  soft-deleted nodes reached by the walk), so cards held by a **removed rep** stay retrievable by every manager
+  above them; and pool operators (CLIENT_ADMIN / Gifsy) for any holder incl. removed ones. Only HELD cards held by
+  that user (ISSUED can't be retrieved; short ⇒ 409). Destination = the retrieving manager (HELD by caller), or the
+  pool (IN_POOL) for CLIENT_ADMIN / Gifsy. **Reverse hops follow each card's stored `allocPath` (OQ-13), never
+  today's chain:**
+  - caller **on** the card's path ⇒ reverse hops for the path segment holder → … → caller; path truncated to end at
+    the caller.
+  - caller **not on** the path (became the manager after a re-parent) or a pool operator ⇒ the card's **whole**
+    stored path is reversed (back to its first allocator, and the pool hop too when `allocFromPool`), path reset to
+    `[caller]` (or empty for the pool). Every level the card originally passed through drops by one; the caller's
+    Held rises (exact, from card rows) without inflating anyone's Received.
+  Cards are chosen preferring those whose path contains the caller, then by card number; cards with identical
+  segments are grouped into aggregated hop rows. Hops are stored at movement time, balances computed only from
+  stored hops (fixes D13).
+- Edges loaded with `loadSalesHierarchy` (`api/src/sales/sales-hierarchy.loader.ts`, includes soft-deleted nodes).
+- **Dashboard (M3):** HO / Gifsy and every manager see a tile **"Cards held by removed users: N"** (per club, per
+  removed user, inside their scope) with a one-click "Retrieve" per row.
+
+---
+
+## 5. API surface (`api/src/scratch/`, Nest module `ScratchModule`, registered in `app.module.ts`)
+
+All staff routes: `JwtAuthGuard` + `TenantGuard` + `RolesGuard` **plus** `ScratchFeatureGuard` (T) that 404s
+unless `features.scratchCards === true` for `user.clientId` — **except** `GET /v1/scratch/landing` (§5.0). Tenant =
+`user.clientId` from the JWT only (assumed Gifsy pinned by `common/tenant-scope.ts`; un-assumed GIFSY_ADMIN ⇒ 400
+"assume a brand first"). Every route takes `:campaignId` and loads the campaign `WHERE id=$ AND clientId=$` (404
+otherwise). **No GET changes state (M6)**; every state change is a POST/PATCH/PUT.
+
+Role sets: `SALES = SALES_HO, SALES_STATE_HEAD, SALES_ASM, SALES_SO, SALES_ISR` · `GIFSY = GIFSY_ADMIN` (assumed;
+GIFSY_STAFF excluded — OQ-4) · `HO = CLIENT_ADMIN` · `MIS = MIS_USER` (read-only, OQ-10). **`ZNM`** = a SALES user
+whose `SalesUser.hierarchyLevel.code` is `ZNM` (the coarse role can't tell: `SALES_STATE_HEAD` covers both RSM
+and ZNM — `common/hierarchy-labels.ts:85-98`); see §11 for whether NSM is included.
+
+### 5.0 Landing — `GET /v1/scratch/landing` (M1)
+Roles: every staff role (SALES, CLIENT_ADMIN, MIS_USER, GIFSY_ADMIN, GIFSY_STAFF). **Not** behind
+`ScratchFeatureGuard` (it must answer for every tenant). Returns only `{ scratchCards: boolean, scratchOnly:
+boolean }` for `user.clientId` (from the tenant config cache). Needed because MIS_USER gets **403 on
+`/v1/admin/settings/features`** (`admin-core/feature-flags.controller.ts:40` — roles GIFSY_ADMIN, CLIENT_ADMIN,
+GIFSY_STAFF only) and MIS uses the `/admin` portal (`PORTAL_ROLES.admin`, `platform/src/lib/auth-client.ts:132`).
+**The shared features endpoint is not changed.**
+
+### 5.1 Setup — `ScratchSetupController` `/v1/scratch/setup` — roles GIFSY_ADMIN only (D8, OQ-4)
+| Method · path | Body → result |
+|---|---|
+| `GET /campaigns` · `POST /campaigns` · `PATCH /campaigns/:id` | name, code, dates, outlet-ID format (pattern + min/max + sample IDs), cardPrefix, settings (templates, gradient, T&C, **OTP template — required**, SMS `registeredUrlPrefix`) |
+| `POST /campaigns/:id/clubs` · `PATCH /clubs/:clubId` · `DELETE /clubs/:clubId` | create; edit (name/sortOrder/minCases refused once `hasCards` — M7; cap editable); delete only while no cards |
+| `POST /clubs/:clubId/bands` · `PATCH /bands/:bandId` · `DELETE /bands/:bandId` | in-place band edits, validated as a whole after each change (§2.3) |
+| `POST /campaigns/:id/switch {on}` | toggles `redemptionOn` (FOR UPDATE), AuditLog. **Switch-on refuses**, listing everything missing: any required template (incl. OTP), a club with no cards, link prefix ≠ `registeredUrlPrefix` (§8.1) |
+| `POST /campaigns/:id/cards {lines:[{clubId, amountRupees, count}], note?}` | **M7 card creation (form)**: one ScratchStockBatch; per line `count` IN_POOL cards + `ScratchDenomination.totalCount += count` (upsert) under the club's pool lock; numbers generated in chunks of 1,000 with regenerate-on-collision |
+| `POST /campaigns/:id/cards/upload` (multipart, `LimitedFileInterceptor(SPREADSHEET_UPLOAD_MAX_BYTES)`) → `POST …/cards/upload/:previewId/confirm` | **M7 bulk Excel** rows `club, denomination, count`: preview (valid lines, totals per club, every rejected row + reason via `problemRowsEcho`) → confirm (all or nothing; same file twice refused) |
+| `POST /campaigns/:id/cards/batches/:batchId/cancel {reason}` | only while every card of the batch is IN_POOL (§2.3) |
+| `POST /campaigns/:id/outlets/upload` → `…/confirm {previewId}` | preview: valid / updated / rejected rows (incl. format mismatch, unparseable mobile — M4), duplicates in file, KYC auto-link matches; confirm never overwrites `boundMobile`, `upiId`, `clubId` of a redeemed outlet (reported "kept"); **changing `uploadMobile` of an outlet that is already bound to a different mobile is reported as a conflict row**, not applied silently |
+| `GET /campaigns/:id/zones` | distinct zone keys + counts + UNZONED draws (§3.2) |
+| `POST /campaigns/:id/test-message {channel, kind, phone}` | sends a template to a staff phone; returns the real outcome (used for the early staging SMS check — OQ-12) |
+
+### 5.2 Staff — `ScratchController` `/v1/scratch`
+| Method · path | Roles | Notes |
+|---|---|---|
+| `GET /me` | SALES, HO, GIFSY, MIS | campaigns visible (live + ended), role, `isZnm`, holder balances per club (SALES only) |
+| `GET /campaigns/:id/dashboard` | SALES, HO, GIFSY, MIS | scoped counts per club, pending links, **messages failed / never sent / waiting**, **cards held by removed users** (M3), UNZONED draws (HO/GIFSY/MIS) |
+| `GET /campaigns/:id/team` | SALES, HO, GIFSY | allocatable targets (downline minus self) with balances; removed users with held cards listed separately |
+| `POST /campaigns/:id/allocations` · `POST …/retrievals` | SALES with a downline, HO, GIFSY | §4.6; blocked when not live (OQ-14) |
+| `GET /campaigns/:id/outlets/lookup?code=` | SALES | §4.1 |
+| `POST /campaigns/:id/redeem/send-otp` · `/verify-otp` · `/quote` · `POST /campaigns/:id/redeem` | **SALES only** (OQ-3) | §4.2–4.3; `@Throttle({default:{limit:10, ttl:60_000}})` keyed per user by `IdentityThrottlerGuard`. `/quote` is a POST (it reads only, but carries the OTP ref) |
+| `GET /campaigns/:id/redemptions?scope=mine\|team&progress=&from=&to=&cursor=` | SALES (own + downline), HO/GIFSY/MIS (tenant) | cursor paging (fixes S7). **SALES (every rung) never receive an unrevealed amount** — masked server-side (D1′ scope); HO/GIFSY/MIS see amounts |
+| `POST /redemptions/:rid/resend {channels}` | the redeemer, their upline, HO, GIFSY | while `outletProgress ≠ SCRATCHED` and live; **new link, old one invalid** (OQ-7) |
+| `POST /campaigns/:id/redemptions/:rid/link` | GIFSY | **rotates** and returns the new link once (was a GET in v2 — M6). UI warns the outlet's current link stops working |
+| *1b* `GET /campaigns/:id/approvals?status=&cursor=` · `POST /cards/:cardId/approve {remark?}` · `POST /cards/:cardId/reject {remark}` | HO, GIFSY | D9/D11/D11b; conditional update on PENDING; reject needs remark; works after close (OQ-9); "not in list" flag per row |
+| *1b* `GET /campaigns/:id/approvals/export.xlsx` · `POST …/approvals/import` (preview → confirm) | HO, GIFSY | export (read-only download, AuditLog EXPORT) incl. "not in list"; import APPROVED/REJECTED only; status/amount/phone never read from the sheet (fixes D2/D3); every skipped row listed (D4) |
+| *1b* `POST /campaigns/:id/payouts/exports` → `GET /payouts/exports/:exportId.xlsx` | GIFSY | **B2 (§5.2a)**: POST creates the export and claims eligible cards; the GET only regenerates that export's file from its membership (no state change, re-downloadable) |
+| *1b* `POST /campaigns/:id/payouts/import` (preview → confirm) | GIFSY | §5.2a matching; PAID/FAILED + UTR + date + reason; PAID → FAILED (bank return) needs a reason and voids the 194R row (§6A); works after close (OQ-9) |
+| *1b* `POST /campaigns/:id/outlets/:outletId/upi-correction {newUpiId, reason}` | GIFSY | **M5** — §5.2b |
+| *1b* `GET /campaigns/:id/reports/redemption-history.xlsx` | **SALES only at ZNM level** (team, amounts masked until revealed), HO, GIFSY, MIS | one row per card (`buildXlsx`/`jsonToSheetSafe`, formula-injection safe). Other SALES rungs: 403 (on-screen list only) |
+| *1b* `GET /campaigns/:id/unclaimed` (list) · `GET …/unclaimed.xlsx` | list: SALES (team), HO, GIFSY, MIS · xlsx: **ZNM** (team), HO, GIFSY, MIS | LINK_SENT / OPENED / UPI_CAPTURED without completion, last delivery status per channel incl. "never sent"; resend per row (not MIS) |
+
+### 5.2a Payout state machine (B2)
+```
+NONE ──export──▶ EXPORTED ──import PAID──▶ PAID ──import FAILED (bank return, reason)──▶ FAILED
+  ▲                  │                                                                   │
+  │                  └──import FAILED (reason, incl. "file not sent to bank")──▶ FAILED ─┤
+  └────────────── (never back to NONE) ◀──── re-export: FAILED ──export──▶ EXPORTED ◀───┘
+```
+- **Export** (`POST …/payouts/exports`, GIFSY): in one transaction — `UPDATE scratch_cards SET payout_status=
+  'EXPORTED', current_export_id=$new WHERE campaign_id=$ AND approval_status='APPROVED' AND payout_status IN
+  ('NONE','FAILED') AND <outlet has UPI> RETURNING …` (conditional: two concurrent exports can't both take a card),
+  insert `ScratchPayoutExport` + one `ScratchPayoutExportCard` per claimed card (partial unique `(card_id) WHERE
+  outcome IS NULL` is the backstop), AuditLog. Optional filters (club, max rows) narrow the WHERE. The file carries
+  card number, redemption ref, export code, outlet, UPI, amount. Re-download = regenerate from membership.
+  Approved cards without UPI are listed loudly ("approved, no UPI — unpayable: N", Risk 3), never silently left out.
+- **Import** (preview → confirm, GIFSY): each row is matched on card number **and** redemption ref; the export code
+  column is optional — the card is matched to **any export it was ever in** (membership). Allowed transitions:
+  EXPORTED → PAID/FAILED (sets the open membership's outcome), PAID → FAILED (bank return, reason required).
+  Refused rows (each listed with its reason): unknown card/ref pair; card NONE; PAID → PAID with a different UTR;
+  FAILED → PAID **from an older export whose outcome is already FAILED while the card sits in a newer open export**
+  — shown as **"card is in two unreconciled exports (PAY-x marked failed, PAY-y open) — check the bank did not pay
+  twice"** and not applied; amount in the sheet ≠ card amount. Same file twice ⇒ first result (`fileSha256`).
+- `ScratchPayoutExport.status` becomes RECONCILED when none of its membership rows is still open. The payments
+  screen lists open exports with counts so an unsent file is visible (fix = import FAILED with reason "file not
+  sent", then re-export).
+
+### 5.2b UPI correction (M5, 1b)
+`POST /campaigns/:id/outlets/:outletId/upi-correction {newUpiId, reason}` — GIFSY only, reason ≥ 5 chars. In one
+transaction: lock the outlet row; **refuse (409) while any card of the outlet is EXPORTED** ("in payment file
+PAY-x — import its result first"); validate with the backend UPI rule reused from
+`api/src/partner/dto/partner.dto.ts:47` (`/^[a-zA-Z0-9._-]{2,}@[a-zA-Z][a-zA-Z0-9]{1,}$/`, exported as a shared
+constant from that DTO file — no behaviour change there); partial unique on `upiKey` ⇒ 409 if another outlet has
+it; update `upiId/upiKey`, `upiCaptureMethod=GIFSY_CORRECTION`, correction fields; refresh `upiIdSnapshot` on the
+outlet's redemptions whose cards are not PAID; AuditLog (old → new, reason). PAID cards keep the UPI they were paid
+to (on the membership row).
+
+### 5.3 Public — `ScratchPublicController` `/v1/public/scratch` — `@Public()`, `@SkipThrottle()`
+Every handler resolves `sha256(token)` → redemption → tenant, and applies `isCampaignLive` incl. the tenant's
+`scratchCards` flag (owner: module off ⇒ links stop).
+| Method · path | Behaviour |
+|---|---|
+| `GET /:token` | **read-only (M6 — link-preview crawlers must not change anything)**. Unknown ⇒ 404 `{state:'INVALID'}`; rotated ⇒ `{state:'REPLACED'}`; closed / module off ⇒ `{state:'CLOSED'}`. Returns `{clientSlug, campaign:{name, productLabel, gradient, termsUrl, payoutPromiseText, live}, outletCode, outletName, maskedMobile, club, cardCount, gridSize:6, progress, upi:{present, maskedUpi, locked}, revealed:[{slot, amountPaise}]}` — only revealed amounts |
+| `POST /:token/opened` | called by the page on the outlet's first explicit action ("Continue"): sets `firstOpenedAt` once and `outletProgress=OPENED` if still LINK_SENT (conditional update) |
+| `POST /:token/upi {upiId, method:'QR'\|'MANUAL', acceptTerms:true, acceptConsent:true}` | live; UPI validated with the shared backend regex (above) **and** `isValidUpiId`; outlet already has a UPI ⇒ must equal it (locked); otherwise `UPDATE scratch_outlets SET upi_id=…, upi_key=… WHERE id=$ AND upi_key IS NULL` (conditional — two tabs can't race), P2002 on the partial unique ⇒ 409 "this UPI belongs to another outlet"; sets redemption `upiIdSnapshot`, `outletProgress=UPI_CAPTURED`. Failed attempts increment `publicAttempts`; ≥ 10 ⇒ 429 for that token |
+| `POST /:token/reveal` | live; UPI present (fixes S11); `UPDATE scratch_cards SET revealed_at=now() WHERE id = (SELECT id … WHERE redemption_id=$ AND revealed_at IS NULL ORDER BY slot LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING slot, amount`; **0 rows while unrevealed cards remain (another tap holds the lock) ⇒ one short retry, then return the current revealed list** — never a 500, never two slots for one tap; none left ⇒ full revealed list (idempotent). Last slot ⇒ conditional `SCRATCHED` + amount WhatsApp guarded by `amountMessageSentAt IS NULL` |
+Throttling: behind the Next rewrite `req.ip` is one value for every outlet (the 2026-11 shared-bucket incident), so
+an IP bucket would be shared. Hence `@SkipThrottle` + per-token DB counter + 128-bit tokens. A token-keyed throttler
+would change the shared `IdentityThrottlerGuard` (⚠️P, not approved).
+
+### 5.4 DTOs
+class-validator DTOs in `api/src/scratch/dto/`. Responses never include `linkTokenHash`, OTP codes, full UPI IDs
+of other outlets, or unrevealed amounts to any SALES role.
+
+---
+
+## 6. Messaging
+
+`ScratchMessenger` (T, `api/src/scratch/scratch-messenger.service.ts`) — the only place the module sends:
+- **Sender (M2a):** all WhatsApp and SMS go from **Gifsy's global sender**. WhatsApp uses the platform's single
+  integrated number, read by `Msg91Service.sendWhatsappTemplate` from `MSG91_WHATSAPP_NUMBER`
+  (`msg91.service.ts:208-209`; when unset the code falls back to a hard-coded number its comment calls "the
+  Deoleo-integrated number"). **Build check (Q4/Q6 gate, read the deploy config only, never a secret):** both
+  deploy workflows must set `MSG91_WHATSAPP_NUMBER` explicitly. Today (verified) prod
+  `.github/workflows/deploy.yml:270` sets it in `--set-env-vars` to the **same** value as the fallback, and
+  `deploy-staging.yml` does **not** set it (staging uses the fallback). ⚠️ Whether that number is Gifsy's is
+  **not established** — see §11 OQ-15. SMS sender ID comes from the DLT template configured in MSG91 (no code
+  parameter).
+- **WhatsApp:** `NotificationsService.sendTrackedWhatsappTemplate({clientId, eventKey:'scratch.<kind>', phone,
+  templateName, bodyValues, secretValues:[link]})` (`notifications.service.ts:418`) — returns `{error}` instead of
+  throwing and writes a MessageDeliveryReceipt when receipts are enabled. It passes **no `languageCode`**, so the
+  send uses `'en'` (`msg91.service.ts:210`); templates are registered in English. **Link = plain text in the body
+  (M2b)** — a body variable, no URL button, no shared sender change.
+- **SMS:** `Msg91Service.sendSms(phone, dltTemplateId, vars)` (`msg91.service.ts:459`) **already sends to any
+  10-digit number** — no user lookup — so no new sender is built (v2's "+2h non-user sender" is dropped). Wrapped in
+  try/catch (it throws on provider error). The module refuses to send an SMS whose link does not start with
+  `settings.sms.link.registeredUrlPrefix` (FAILED, "link domain not DLT-registered").
+- **OTP:** `Msg91Service.sendOtp` (§4.2).
+- **Templates** from `campaign.settings` (D20), validated at save; switch-on refuses with the missing list.
+
+Loudness rules (owner "no silent pass-through"; fixes D0/X6):
+1. Pre-flight: `isWhatsappConfigured()` false ⇒ `NOT_CONFIGURED` (msg91 would log-and-return null silently); phone
+   not `^\d{10}$` ⇒ `INVALID_RECIPIENT` (msg91 would silently skip — `msg91.service.ts:227, 485`).
+2. **Outbox:** every message is first a `ScratchMessage{status:QUEUED}` row written in the business transaction
+   (redemption, resend, rotation, approval decision, payout import); after commit the messenger sends and updates
+   it. Every attempt ends as SENT / FAILED / NOT_CONFIGURED / INVALID_RECIPIENT with provider id and scrubbed error.
+3. Redeem / resend / approve / import responses return per-channel outcomes; red banner on any failure, success
+   toast only on real success.
+4. **Counters + lists:** dashboard and transactions/unclaimed show per channel the last status, and counters for
+   **failed**, **never sent** (QUEUED older than 2 min — a crash after commit) and **waiting** (an APPROVED/CREDITED
+   message whose condition isn't met yet). A Gifsy "send now" re-drives QUEUED/FAILED rows; for link kinds it
+   rotates the link (the token is never stored).
+5. Kinds and timing:
+   - LINK (after submit), LINK_RESEND (new link, OQ-7), AMOUNT_REVEALED (after the last reveal).
+   - **APPROVED (M9, OQ-6):** once per redemption, sent when **no card of the redemption is PENDING** and ≥ 1 is
+     APPROVED, **with the approved total** — **even after campaign close and even if the outlet never scratched**
+     (owner; the v2 deferral until reveal is removed). Guarded by `approvalNotifiedAt`.
+   - **CREDITED (M9, OQ-6):** once per redemption, sent only when **no card is PENDING approval** and **every
+     APPROVED card is PAID or FAILED** with ≥ 1 PAID, carrying the paid total. Guarded by `creditedNotifiedAt`.
+     Until then it is counted as "waiting" with the reason ("2 cards pending approval", "1 card unpaid"). A FAILED
+     card paid later does not trigger a second message (once per redemption) — it is listed as "paid after the
+     credited message" (§11 OQ-17).
+   - Approved/credited still go after switch-off/end (OQ-9, M9). Body values come from the DB, never a sheet.
+
+---
+
+## 6A. 194R recording via the off-portal payments register (B5, OQ-5 / OQ-5b, **B1 ⚠️ approved**)
+
+Owner decisions: each **paid** prize is written into the existing off-portal payments register (which feeds 194R by
+outlet code), counted **when paid**; scratch rows carry **"TDS method pending"** instead of the register's automatic
+GROSS_UP for incentives (`off-portal-payments.service.ts:452-453`) until Phase 2 applies the client's method;
+outlet PAN resolved like the register's own upload. All register columns below were checked against
+`api/prisma/schema.prisma` (`OffPortalPaymentUpload` 2449, `OffPortalPayee` 2470, `OffPortalPayment` 2489).
+
+### 6A.1 When
+Inside the same DB transaction as `POST …/payouts/import/:id/confirm`, for every card the import moves to PAID.
+Nothing is written at draw, approval or export time; unpaid, rejected and failed cards never reach 194R.
+
+### 6A.2 PAN / payee resolution (fixes the review's "KYC'd outlets put under no-PAN")
+Same rules as the register's upload (`off-portal-payments.service.ts:218-231, 347-361`), via a helper **extracted
+from `analyse()`** (behaviour-preserving, ⚠️P under B1): `resolvePortalOutlets(db, clientId, outletKeys)` → per key
+the matching portal `Outlet`s (case-insensitive) with `partner {id, panNumber, businessName, ownerName}`.
+- 0 matches ⇒ not on portal: `onPortalAtUpload=false`, `portalPan=null`, flag `NEW_PAYEE`.
+- 1 match ⇒ `onPortalAtUpload=true`, `outletCode` = the portal's spelling, `portalPan = normalisePan(partner.panNumber)`
+  unless `isNoPanCell`; flag `PORTAL_PAN_USED` when present.
+- \> 1 match (codes differing only in case) ⇒ **the confirm is refused** for the whole import with the register's
+  own wording ("matches N portal outlets that differ only in upper / lower case — fix the outlet codes first").
+- `filePan = null` (scratch collects no PAN); `panNumber = portalPan`; no PAN ⇒ flag `NO_PAN` (counts under
+  `offPortalNoPanKey`, exactly as the register).
+- The register's other upload warnings (DUPLICATE, POSSIBLE_DUPLICATE, PAID_ON_PORTAL, PORTAL_UNPAID,
+  REPLACES_TDS_ENTRY, fund-opening flags) are **not** computed for scratch rows: scratch prizes are never paid
+  through the portal or recorded as legacy TDS markers, and the card-level idempotency below replaces duplicate
+  detection. `supersedesOffPlatformEntryId = null`. Stated in the preview, not silent.
+
+### 6A.3 What is written (tenant = the campaign's `clientId`)
+| Register table · column | Value |
+|---|---|
+| **OffPortalPaymentUpload** (one per scratch payout import with ≥ 1 PAID row) | `clientId`; `fileName` = `scratch:<campaignCode>:<import fileName>` (≤ 255); `fileKey` = the stored payout-import file key; `fileSha256` = the import's sha; `rowsInFile` = data rows in the import file; `recordedCount` = PAID cards recorded; `skippedCount` = rowsInFile − recordedCount; `totalPaise` = Σ recorded; `acknowledged` = `{"SCRATCH_PRIZE": n, "TDS_METHOD_PENDING": n}`; `uploadedById` = importing Gifsy admin. Id stored on `ScratchPayoutImport.offPortalUploadId` |
+| **OffPortalPayee** | only when `onPortalAtUpload=false` (as the register does): `createMany({skipDuplicates})` with `clientId, outletCode, outletCodeKey, name` (= ScratchOutlet.name ?? outletCode), `phone` (= outletMobile), `upiId` (= paid UPI), `createdById`. An **existing** payee is not overwritten (deliberate difference from the register, which refreshes non-blank columns — a scratch import must not replace details an admin entered) |
+| **OffPortalPayment** (one per PAID card) | `clientId`; `uploadId`; `rowNumber` = the card's row number in the payout import sheet (header = 1); `outletCode` / `outletCodeKey` (ScratchOutlet.outletCodeKey, same `outletKeyOf` rule); `outletName` (= ScratchOutlet.name ?? outletCode — the column is non-null); `onPortalAtUpload`; `phone` = outletMobile; `filePan` null; `portalPan`; `panNumber`; `bankAccountNumber`/`ifsc` null; `upiId` = UPI paid to; `amountPaise` = card amount; `paymentDate` = 00:00 IST of the import's paid date (`istDayStartInstant`); `utr`; `payoutStream` = `INCENTIVE`; `paymentMode` = `CASH`; `period` = `YYYY-MM` (IST month of the paid date); `narration` = `SCRATCH <cardNumber> · <redemption ref> · <export code> · UTR <utr>` (the tag M8 relies on); `tdsSection` = `SEC_194R`; **`tdsMethodology` = `NULL` ("TDS method pending")**; `flags` = `["SCRATCH_PRIZE","TDS_METHOD_PENDING", …resolution flags]`; `supersedesOffPlatformEntryId` null; `createdById` = importing admin |
+| **ScratchCard** | `offPortalPaymentId`, `tdsRecordedAt = now()`; **ScratchTdsEvent** RECORDED |
+After commit: `invalidateOffPortalPresence(clientId)` (`off-portal-payments/off-portal-presence.ts:26`) — the payout
+statement skips the register read for clients cached as having no rows.
+
+### 6A.4 The shared "TDS method pending" change (⚠️P B1 — minimal, Deoleo/Bajaj byte-identical)
+Every consumer of `OffPortalPayment.tdsMethodology` was grepped (api + platform):
+| Consumer | Today | Change |
+|---|---|---|
+| Migration | `tds_methodology` NOT NULL | DROP NOT NULL + scope CHECK (§2.1). Existing rows untouched |
+| `off-portal-payments.service.ts:452-459` (upload analyse) | INCENTIVE/GIFT 194R ⇒ GROSS_UP | **unchanged** — the register's own uploads keep writing a method |
+| `off-portal-payments.service.ts` list (≈863) + export (≈954-961) | `DEDUCT ? … : 'Borne by the client (gross-up)'` — a null would wrongly read "gross-up" | null ⇒ **"TDS method pending (scratch prize — set in Phase 2)"** |
+| `OFF_PORTAL_CATEGORY_LABEL` (same file, ≈90-101) | flag labels | + `SCRATCH_PRIZE`, `TDS_METHOD_PENDING` labels (additive; flags on existing rows unchanged) |
+| `platform/src/app/admin/off-portal-payments/page.tsx:245` · `platform/src/lib/off-portal-payments.ts:36,92` | `=== 'DEDUCT' ? 'Deduct' : 'Gross-up'`; type `string` | null ⇒ "Method pending"; type `string \| null` |
+| `tds/tds-194r.shared.ts:547-580` (194R base, Source 4) | reads section/stream/mode, **not** the method; INCENTIVE cash ⇒ `cashPaise` (client-borne formula) | selects `tdsMethodology`; pending rows **count exactly as now** (base + threshold, cash bucket) and are also passed to `offPortalSink` with `methodPending: true` (new optional field on `OffPortal194RItem`) |
+| `tds/tds.service.ts:577-586, 687-717` (194R report rows) | note "Includes ₹X paid off-portal in full" | when any item is `methodPending`: extra note **"₹Y of it is scratch-card prizes whose TDS method is pending — the TDS shown for it is provisional (client-borne / gross-up figure) until the client's method is applied (Phase 2)"** + optional row field `offPortalMethodPendingPaise` + summary total. No pending rows ⇒ no note, no field ⇒ identical output |
+| `tds/tds.service.ts:1097-1122` (194C report) | filters `tdsSection: 'SEC_194C'` | type-only (`?? policy` guard never hit — the CHECK forbids null on 194C) |
+| `payments-report.kind.ts:235-259`, `payout-statement.helper.ts:234-249`, `payments-report.query.ts:117` | don't read the method | none |
+Phase 2 ("apply the client's method") will be a single audited `UPDATE … SET tds_methodology=$m WHERE tds_methodology
+IS NULL AND client_id=$c` plus the 194R recompute — not built now.
+
+### 6A.5 Idempotency (a card is recorded at most once while live)
+1. The card UPDATE to PAID is conditional (`WHERE payout_status='EXPORTED' AND off_portal_payment_id IS NULL`); only
+   rows it changed get a register row.
+2. Partial unique on `scratch_cards.off_portal_payment_id` + the narration carrying the card number.
+3. `ScratchPayoutImport @@unique([campaignId, fileSha256])` — same file ⇒ first result, nothing written.
+4. Card status, register rows, ScratchTdsEvent and AuditLog commit or roll back together.
+
+### 6A.6 Void on reversal (uses the register's existing void — no delete fallback)
+The register already supports voiding (`voidedAt/voidedById/voidReason`, `off-portal-payments.service.ts:728-809`;
+every consumer ignores voided rows). Its body runs in its own `$transaction`, so its core is **extracted** into
+`voidOffPortalPaymentTx(tx, {clientId, id, actorId, reason})` (⚠️P under B1, behaviour-preserving: same withheld-TDS
+note, same AuditLog `OFF_PORTAL_PAYMENT`; `void()` becomes a thin wrapper — existing specs must stay green). A
+payout import moving a card PAID → FAILED (reason required) calls it inside the import transaction with reason
+`Scratch bank return: <card> · <reason>`, then sets `tdsVoidedAt`, clears `offPortalPaymentId`, ScratchTdsEvent
+VOIDED. A re-pay after a failure goes through a new export and writes a fresh register row. **The v2 delete
+fallback and the "B5 checkpoint" are removed.**
+
+**M8 — row already voided from the register UI:** if the card's register row already has `voidedAt` (an admin
+voided it in Off-portal payments), the reversal treats the void as **done**: card → FAILED, `tdsVoidedAt` = that
+`voidedAt`, ScratchTdsEvent ALREADY_VOIDED, and the import preview + result say **"194R row already voided in the
+register on <date> by <name> (<reason>) — nothing more to void"**. It **never blocks** a bank-return import. The
+reverse mismatch — a register row voided outside the module while the card is still PAID — is shown on the payments
+screen and in the report as **"194R row voided outside scratch: N"** (ScratchTdsEvent VOIDED_OUTSIDE, detected by a
+read-time join), never silently (§11 OQ-18 for the fix action).
+
+**Loudness:** the import preview shows "194R: N prizes (₹X) will be recorded in Off-portal payments with TDS method
+pending; M register rows will be voided; K already voided"; any register write failure aborts the whole confirm
+with the reason (never a PAID card without its row). The payments screen and report show per card: recorded /
+voided / already voided / voided outside / not yet paid.
+
+**Side effects accepted (pladisindia only):** rows appear in Off-portal payments, Fund Reconciliation, outlet
+payout history and the 194R report (with the pending note). A PAID → FAILED void changes figures already seen
+there (as for any register void).
+
+---
+
+## 7. Frontend
+
+Next.js here is v16 with breaking changes (`platform/AGENTS.md`): every FE lane reads the relevant guide in
+`platform/node_modules/next/dist/docs/` before writing route/layout code.
+
+### 7.1 Staff portal `/scratch` (T, new `platform/src/app/scratch/`)
+Shell modelled on `platform/src/app/vendor/layout.tsx`: `RequireAuth allowedRoles=[SALES…, CLIENT_ADMIN,
+MIS_USER, GIFSY_ADMIN]` (no GIFSY_STAFF — OQ-4; MIS read-only — OQ-10: Dashboard, Transactions, Reports, Unclaimed,
+no action buttons), `Sidebar` + `NavBottom`, campaign picker (`?c=` + localStorage per viewer), `ScratchMeProvider`
+from `GET /api/scratch/me`. Restyle (D24) via a scoped `.scratch-theme` wrapper — **no edits to `components/ui/*`**.
+Amount cells for SALES render "Hidden until scratched" (server already masks — D1′ scope).
+
+| Route | Roles | Built from |
+|---|---|---|
+| `/scratch` dashboard | all (MIS read-only) | `StatsCard`, `Card`, `Badge` — balances per club, pending links, messages failed / never sent / waiting, **cards held by removed users** (M3), UNZONED draws (HO/GIFSY/MIS) |
+| `/scratch/allocate` | SALES (with downline), HO, GIFSY | `Tabs` (Allocate / Retrieve), `SearchableSelect` (team, self excluded; removed users with cards in a separate group), `Modal` confirm (retrieval text from the server: which levels drop, OQ-13), `DataTable` balances. Disabled with a "campaign closed" banner after close (OQ-14) |
+| `/scratch/redeem` | SALES holding cards (OQ-3) | stepper: outlet ID (lookup, format hint, "registered mobile ••••1234" when the list has one — M4) → mobile + OTP → cases → quote → submit → per-channel result + resend |
+| `/scratch/transactions` | all (MIS read-only) | `DataTable` (cursor paging), filters, resend (new link), rotate link (GIFSY, POST) |
+| `/scratch/setup/*` | GIFSY_ADMIN | campaigns, clubs (locked fields greyed once cards exist — M7) & bands (in-place) & caps, **cards** (form + Excel upload preview/confirm, batches with cancel — M7), outlets upload, templates & gradient (OTP template required), switch, zones |
+| *1b* `/scratch/approvals` | HO, GIFSY | per-card approve/reject with "not in list" flag, Excel export/import with skipped-rows table |
+| *1b* `/scratch/payments` | GIFSY | create export (POST) / open exports with re-download, UTR import (preview shows 194R rows, voids, already-voided, two-export conflicts), failures, 194R status column, **UPI correction dialog** (M5) |
+| *1b* `/scratch/reports`, `/scratch/unclaimed` | SALES (team; **download buttons only for ZNM**), HO, GIFSY, MIS | |
+API calls via `platform/src/lib/api-client.ts`; new `platform/src/lib/scratch.ts`.
+
+### 7.2 Public outlet microsite `/sc/[token]` (T, new `platform/src/app/sc/[token]/`)
+- Server component reads `x-tenant-slug` and the API's `clientSlug`; mismatch ⇒ `notFound()`. No session, no
+  `RequireAuth`, no app chrome, no PWA. Route metadata `referrer: 'no-referrer'` (T) **and** the proxy response
+  header `Referrer-Policy: no-referrer` for `/sc/*` (M5 — the token must not leak to T&C links or the CDN via
+  `Referer`).
+- The first screen renders from the read-only GET; the outlet's "Continue" tap calls `POST /opened` (M6).
+- Steps: details → UPI (scan via `jsqr` dynamic import as `components/bank-or-upi-section.tsx` + `parseUpiFromQr` /
+  `isValidUpiId` from `lib/upi-utils.ts`; typed entry with confirm field; locked if set) → two checkboxes with
+  distinct ids (fixes X4), T&C link → 6-card grid, `cardCount` scratchable → `ScratchCanvas` (pointer events,
+  `getImageData` every 8 px, 30 % ⇒ `POST /reveal`, then paints the returned amount; **amount not in the DOM
+  before the response**) → confetti → congratulations with total + payout promise text (fixes X2).
+- Near pixel-identical port of the old `/redeemption` + `/redeem` (D24 exempts the microsite); gradient and product
+  label from settings (D23, fixes X5).
+- Confetti: no new dependency preferred (≈ 60-line canvas burst in `components/scratch/confetti.ts`); if
+  `canvas-confetti` is used it is pinned in `platform/package.json` + `@types/canvas-confetti`.
+- States: INVALID, CLOSED (incl. module switched off), REPLACED ("use the latest message"), ALREADY SCRATCHED,
+  network error with retry.
+
+### 7.3 Platform-wide FE touch points (⚠️P, D25-1/D25-2 approved; each with a regression test)
+| File | Change |
+|---|---|
+| `platform/src/proxy.ts` | `PUBLIC_PATHS` += `'/sc/'`, `'/api/public/scratch/'`; `ROLE_ROUTES['/scratch']` = CLIENT_ADMIN + MIS_USER + sales roles + GIFSY_ADMIN; `Referrer-Policy: no-referrer` on `/sc/*` responses |
+| `platform/src/components/auth/SessionExpiryGuard.tsx` | `shouldRedirectOnAuth` false for `pathname.startsWith('/sc/')` |
+| `platform/src/lib/platform/client-config.ts` + `default-client-config.ts` | `FeatureFlags` += `scratchCards`, `scratchOnly` (defaults false) — covered by D25-1 (owner) |
+| `platform/src/lib/tenant-features.ts` | `normalizeFeatures` maps the two keys with `bool(…, false)` |
+| `platform/src/app/admin/layout.tsx`, `platform/src/app/sales/layout.tsx` | **M1:** read `GET /api/scratch/landing` (not `/admin/settings/features`, which 403s for MIS). Until it resolves, render the shell without the menu; `scratchOnly && role ∉ {GIFSY_ADMIN, GIFSY_STAFF}` ⇒ `router.replace('/scratch')`. **Fail closed:** on error, two automatic retries, then a "Couldn't load your workspace — Retry" screen instead of the full menus (a scratch-only user never sees them). **No "Scratch cards" sidebar entry** for mixed clients (owner — Phase 2). Tenants without the flag: identical nav once the call returns (regression test); see §11 OQ-16 for the error-path effect on Deoleo/Bajaj |
+| `platform/src/lib/auth-client.ts` | `PORTAL_ROLES.scratch` — covered by D25-1. `getRoleHome` unchanged |
+Backend: no change to `/sales/me` or `/admin/settings/features`; the landing endpoint is in the scratch module.
+
+---
+
+## 8. Security model
+
+### 8.1 Outlet link token
+- 128-bit random (`crypto.randomBytes(16)`) as 22-char base64url; DB stores **only** `sha256(token)`. Opaque, short
+  enough for an SMS/WhatsApp body variable.
+- Validity is not in the token: every use re-checks `isCampaignLive` incl. the tenant flag (D14, D15, module off).
+- Resend / rotate **issue a new link** (POST only); the previous link shows "replaced" (OQ-7).
+- Link host = the tenant's primary `ClientDomain` (fallback `<slug>.gifsy.in`): prod `https://pladisindia.gifsy.in/sc/<token>`,
+  staging `https://uat-pladisindia.gifsy.in/sc/<token>`. Switch-on refuses if this prefix ≠
+  `settings.sms.link.registeredUrlPrefix`. OQ-12: DLT link registration is on `gifsy.in`, expected to cover the
+  `uat-` subdomain — **proved early with one real staging SMS** (§9.3a); if DLT rejects it, staging UAT is
+  WhatsApp-only.
+- `Referrer-Policy: no-referrer` on `/sc/*` (M5).
+
+### 8.2 Value secrecy (fixes S4, S6; D1′ scope)
+Value drawn and stored server-side at link-share. On the **outlet page** an amount appears only in the reveal
+response and afterwards. **SALES roles (every rung) never receive an unrevealed amount** from any endpoint or
+download; HO, Gifsy and MIS see amounts. The APPROVED message may carry the amount before the outlet scratches
+(owner, M9). The outlet can't write any amount or status (only UPI + opened + reveal).
+
+### 8.3 Authorisation & isolation
+- Staff: real OTP login, JWT tenant pin, `ScratchFeatureGuard`, per-route role sets, downline scoping via
+  `descendantSalesUserIds` (with `includeDeleted` **only** for retrieval scope and the removed-users tile — M3),
+  service-level `clientId` filter, campaign loaded by (id, clientId).
+- Approval and payment fields written only by HO/GIFSY endpoints (D11b); UPI correction GIFSY only (M5).
+- MIS_USER: GET-only on dashboard / redemptions / reports / unclaimed / landing (OQ-10); role-matrix unit test fails
+  if any non-GET scratch route admits MIS.
+- Setup GIFSY_ADMIN only (OQ-4); redeem SALES only (OQ-3); SALES Excel downloads ZNM only (D1′ scope).
+- Public: token is the sole authority, single redemption scope, no listing, per-token counter, host↔tenant check,
+  tenant flag check, read-only GET.
+
+### 8.4 Audit
+AuditLog inside each state-changing transaction; public actions with `actorId=null` and
+`metadata:{source:'outlet-link', redemptionId}`; ScratchMessage for every send. No PII in logs (masked phones).
+
+---
+
+## 9. Test plan
+
+### 9.1 Unit (api jest, platform vitest)
+- `pickDenominations` property tests (§3.5, incl. top-ups); entitlement calculator; zone resolution (UNZONED);
+  token mint/hash; `isCampaignLive` (IST boundaries relative to `new Date()`, tenant flag off ⇒ false); setup
+  validators (cap ≤ 6, band order, in-place band edits, club identity lock once cards exist, card-creation lines and
+  Excel rejects, batch cancel only when all IN_POOL, outlet-ID format, card prefix, OTP template required at
+  switch-on); upload parser (case-insensitive dupes, mobile normalisation + reject — M4); card-number generator;
+  balance maths incl. **OQ-13 path reversal** (caller on path / not on path / pool operator / re-parent in between ⇒
+  no negatives); messenger loudness (QUEUED → final statuses, NOT_CONFIGURED, INVALID_RECIPIENT, throw ⇒ FAILED,
+  SMS prefix check, "never sent" after a simulated crash); APPROVED/CREDITED rules (M9: no PENDING left; APPROVED
+  after close with amount; CREDITED waits for PENDING and unpaid).
+- Services with mocked Prisma: SALES can't allocate outside downline or to self; manager retrieves from a removed
+  rep (M3); allocation/retrieval refused after close (OQ-14); M4 mobile mismatch refused at send-otp and submit;
+  HO approves but can't set up or redeem; GIFSY_STAFF refused on setup; MIS GET-only role matrix; SALES never get
+  unrevealed amounts, non-ZNM SALES get 403 on xlsx; approvals/payouts work after close; un-assumed GIFSY refused;
+  flag off ⇒ 404 staff and CLOSED public; landing endpoint answers for MIS and for flag-less tenants.
+- **B2:** export claims only NONE/FAILED + APPROVED + UPI; second concurrent export gets none of the same cards;
+  re-download doesn't change state; import state transitions (all allowed + every refused case of §5.2a incl. the
+  two-unreconciled-exports flag); M5 correction blocked while EXPORTED, conflict on another outlet's UPI.
+- **B5 / B1 ⚠️:** register rows carry every real column (§6A.3) with PAN resolved (0 / 1 / >1 portal matches, PAN /
+  no-PAN); `tdsMethodology` null + flags; re-import writes nothing; PAID → FAILED voids via the extracted
+  `voidOffPortalPaymentTx`; M8 already-voided treated as done and reported, never blocking; register write failure
+  aborts the confirm. **Shared-code regression:** existing off-portal upload / void / list / export specs and the
+  194R/194C report specs unchanged and green; a new spec proves a client with **no** pending rows gets
+  byte-identical 194R output (no note, no new field), and one with pending rows gets the provisional note.
+- FE vitest: `normalizeFeatures` defaults; `shouldRedirectOnAuth('/sc/x')` false; proxy PUBLIC_PATHS / ROLE_ROUTES /
+  Referrer-Policy; admin + sales layouts: redirect only when `scratchOnly`, MIS uses landing (not features), error ⇒
+  retry screen not menus, flag-less tenant nav identical; off-portal page shows "Method pending" for null;
+  ScratchCanvas maths; microsite never renders an amount before reveal; GET render never calls `/opened`.
+- `rtl-suite-load-flakes` guidance for component tests.
+
+### 9.2 DB-backed integration (`api/test/scratch-concurrency.e2e-spec.ts`, `test/support/disposable-postgres`)
+Harness of `wallet-reversal-concurrency.e2e-spec.ts`: two reps × same outlet; same mobile × two outlets; 50 parallel
+redemptions on one club; card creation racing a draw; batch cancel racing an allocation; allocation vs redemption;
+**same idempotency key from two tabs of one user (one redemption) and from two users (two redemptions)**;
+switch-off racing a submit; double reveal (SKIP LOCKED + retry ⇒ one slot per tap); double UPI capture; double
+approve; **two concurrent exports**; payout import twice (same sha) ⇒ one register row per card; two concurrent
+retrievals. Migrations apply cleanly on current develop; partial uniques + CHECKs (incl. the register's new
+method-pending CHECK) present (schema-guard spec).
+
+### 9.3 Playwright (`platform/e2e`, `npm run e2e`)
+Storage states from `e2e/setup/auth.setup.ts` with FIXED_OTP on a scratch test tenant seeded by an e2e fixture,
+never `gifsy_dev`:
+- `scratchGifsy`: setup → **cards by form and by Excel** → outlet upload → switch on; batch cancel.
+- `scratchManager` (SALES_ASM) / `scratchRep` (SALES_ISR): allocate, redeem with OTP, scoping; retrieve after a
+  re-parent (counts right — OQ-13); retrieve from a removed rep (M3).
+- `scratchHo` (CLIENT_ADMIN): lands on `/scratch` for a scratch-only tenant; no Redeem; 1b approvals after close.
+- `scratchMis` (MIS_USER): **lands on `/scratch`** (M1), read-only, forged POST 403.
+- `scratchPublic`: full `/sc/<token>` flow; link-preview style GET leaves `firstOpenedAt` empty; module switched off
+  ⇒ CLOSED; other-tenant host 404; `Referrer-Policy` header present.
+- Unhappy: OTP wrong ×3, cap exceeded, cases decreased, mobile ≠ list mobile (M4), mobile bound elsewhere, UPI of
+  another outlet, provider dormant ⇒ red banner, allocation after close refused.
+
+### 9.3a Local environment (owner decision) — **working**
+Local dev/test DB = the laptop's test-only Postgres (`postgresql-x64-15`) on **:55432**, database
+**`gifsy_scratch_dev`** — never `gifsy_dev`. **Status (plan §0, P0.1 ✅):** connection configured in the gitignored
+`api/.env`, **all 150 existing migrations applied** with `prisma migrate deploy`, Prisma client generated locally,
+own `node_modules` (clean `npm ci`). F1 adds the scratch migrations on top. The disposable-Postgres concurrency
+harness (§9.2) points its admin URL at the same :55432 server. No new instance anywhere; staging/prod get the
+tables through normal migrations.
+**Early SMS check (OQ-12):** as soon as the owner shares the DLT template IDs, one real SMS with a
+`https://uat-pladisindia.gifsy.in/sc/…` link is sent to a staff phone (via the MSG91 dashboard by the owner, or
+`test-message` once the module is on staging); result recorded in the plan. Failure ⇒ WhatsApp-only staging UAT.
+
+### 9.4 Regression (Deoleo/Bajaj unchanged)
+- Full `bash scripts/gates.sh` (one suite at a time).
+- Existing proxy / SessionExpiryGuard / tenant-features / admin + sales layout tests green; flag-less tenant gets
+  identical nav, landing, redirects.
+- Existing e2e projects (`clientAdmin`, `sales`, `salesManager`, `gifsy`, `partner`, `mis`) on local and staging
+  (Bajaj staging tenant; Deoleo smoke for the shared proxy / session-guard / layouts).
+- OtpPurpose: login, scheme consent and redemption OTP flows re-run after the enum migration.
+- Staging: `clients.features` for deoleo/bajaj has no scratch keys; scratch routes 404; landing returns false/false.
+- **Off-portal register / 194R (B1 ⚠️):** existing off-portal specs green; Deoleo/Bajaj off-portal list + export +
+  194R/194C report outputs compared before/after the migration on staging (identical); a scratch payout import on
+  staging writes rows only for `pladisindia`.
+- **Deploy config:** `MSG91_WHATSAPP_NUMBER` explicitly set in both workflows before Q4/Q6 (M2a check, §6).
+
+---
+
+## 10. Work packages
+
+Lanes: max 4 agents at once (16 GB laptop; targeted specs `--maxWorkers=2`; the orchestrator runs the full gate).
+All code in worktree `feat/scratch-cards`; nothing pushed without the owner's go.
+
+| WP | Plan ID | Files (new unless marked ✎ edit) | Depends on | Lane | Hours |
+|---|---|---|---|---|---|
+| WP-F1 Schema + module skeleton | F1 | ✎`api/prisma/schema.prisma`; migrations `…_otp_purpose_scratch`, `…_scratch_cards` (tables, CHECKs, partial uniques incl. export membership); `api/src/scratch/scratch.module.ts`, `scratch-feature.guard.ts`, `scratch.types.ts`, `campaign-live.ts` (incl. tenant flag); `landing.controller.ts`; ✎`api/src/app.module.ts`; schema-guard spec | — | A | 3.5 |
+| WP-F3 Platform FE touch points | F3 (⚠️P D25) | ✎`proxy.ts` (+Referrer-Policy), ✎`SessionExpiryGuard.tsx`, ✎`client-config.ts`, ✎`default-client-config.ts`, ✎`tenant-features.ts`, ✎`app/admin/layout.tsx`, ✎`app/sales/layout.tsx` (landing endpoint, fail-closed, no sidebar entry), ✎`auth-client.ts`; `app/scratch/layout.tsx` shell; tests | — (‖ F1; landing endpoint contract frozen here) | B | 4.5 |
+| WP-F4 Gradient/branding | F4 (T, D23) | settings DTO part of W1; `app/sc/[token]/theme.ts` | F1 | C | 1 |
+| WP-W1 Campaign setup | W1 | `api/src/scratch/setup/*` (campaign, clubs with identity lock + in-place bands/caps, switch-on checks incl. OTP template + DLT prefix), FE `app/scratch/setup/campaigns/*`, `…/clubs/*`, `…/templates/*` | F1, F3 shell | A | 6 |
+| WP-W2 Outlet upload | W2 | `api/src/scratch/outlets/*` (parser incl. mobile normalisation — M4, preview/confirm, KYC auto-link, lookup), FE `app/scratch/setup/outlets/*` | F1 | C | 5.25 |
+| WP-W3 Cards + draw | W3 | `api/src/scratch/draw/pick-denominations.ts` (+ property spec incl. top-ups), `draw.service.ts`, `cards.service.ts` (form + **Excel preview/confirm**, batch cancel — M7), FE `…/setup/cards/*` | F1 | A (after W1) | 7 |
+| WP-W4 Allocate/retrieve | W4 | `api/src/scratch/allocation/*` (per-card `allocPath`, OQ-13 reversal, removed-user retrieval — M3, OQ-14 block, self-exclusion, idempotency re-check), balances, FE `app/scratch/allocate/*`, removed-users tile | F1 | C (after W2) | 9 |
+| WP-W5 Redeem + messaging | W5 | `api/src/scratch/redeem/*` (OTP + M4, entitlement, submit tx with idempotency re-check + P2002 replay), `scratch-messenger.service.ts` (outbox, text links, reuse `sendSms`), resend/rotate POSTs, `api/test/scratch-concurrency.e2e-spec.ts` | F1, W3 draw signature | D | 8 |
+| WP-W6 Microsite | W6 | `api/src/scratch/public/*` (read-only GET, `/opened`, conditional UPI + shared regex, reveal SKIP LOCKED + retry, tenant flag check); FE `app/sc/[token]/*` (no-referrer), `components/scratch/*` | F1, F3 | B (after F3) | 9 |
+| WP-W7 Staff screens | W7 | FE `app/scratch/page.tsx`, `redeem/*`, `transactions/*`, `lib/scratch.ts`; MIS read-only; SALES masking; failed / never-sent / waiting counters; UNZONED | W4, W5 contracts | B + D (split) | 9.25 |
+| Q1 Integration + gates | Q1 | fixes | all W | orchestrator | 4.5 |
+| Q2 E2E + runtime | Q2 | `platform/e2e/scratch*/`, ✎`playwright.config.ts`, seed fixture | Q1 | orchestrator + 1 | 6.5 |
+| Q3 Audits | Q3 | dual (public link + OTP), dual (money: draw/caps/cards), UI/UX lane | Q2 | 3 auditors | 8 (6 wall) |
+| Q4 Staging | Q4 | deploy + runtime + Deoleo/Bajaj regression + `MSG91_WHATSAPP_NUMBER` check | Q3, owner push OK | orchestrator | 4 |
+| Q5 UAT | Q5 | fixes | Q4, I2–I8 data | — | 4 |
+| Q6 Prod + pilot setup | Q6 | release, `pladisindia` flags + domain, data load | owner go | — | 4 |
+| WP-B1 Approvals | B1 | `api/src/scratch/approvals/*` (+ Excel), APPROVED message rule (M9), FE `app/scratch/approvals/*` | 1a merged | A | 6 |
+| WP-B2 Payments | B2 | `api/src/scratch/payouts/*` (export POST + membership + state machine, import matching + two-export flag, M8 handling, **UPI correction — M5**), FE `app/scratch/payments/*` | B1 | B | 9.5 |
+| WP-B3 History report | B3 | `api/src/scratch/reports/*` (ZNM-only SALES downloads, masked), FE `app/scratch/reports/*` | 1a | C | 4 |
+| WP-B4 Unclaimed | B4 | `api/src/scratch/reports/unclaimed*` (never-sent visible), FE `app/scratch/unclaimed/*` | 1a | C | 2 |
+| WP-B5a Register shared change ⚠️P | B5 (B1 ⚠️) | migration `…_off_portal_tds_method_pending`; ✎`off-portal-payments.service.ts` (extract `resolvePortalOutlets` + `voidOffPortalPaymentTx`, labels, list/export wording); ✎`tds-194r.shared.ts`, ✎`tds.service.ts` (pending note/field), ✎194C type guard; ✎FE off-portal page + lib; regression specs | 1a merged (‖ B1) | D | 3.5 |
+| WP-B5b Scratch 194R recorder | B5 | `api/src/scratch/tds/off-portal-recorder.service.ts` (§6A.2–6A.6) + specs; called from B2 confirm | B2, B5a | D | 4 |
+| B6 Gates + dual money audit (+ shared-register dual audit) | B6 | — | B1–B5 | orchestrator | 7 |
+| B7 Staging + prod | B7 | — | owner go | orchestrator | 4 |
+
+Parallelism (1a): Block 1 = F1 ‖ F3 (‖ F4 after F1) ≈ 5 h. Block 2+3 = {W1 → W3} ‖ {W2 → W4} ‖ {W6 → W7 half} ‖
+{W5 → W7 half} ≈ 14.5 h (longest lane W2 5.25 + W4 9). Then Q1–Q6 serial. 1b: {B1} ‖ {B3 → B4} ‖ {B5a} → B2 →
+B5b → B6 → B7.
+
+**Hour reconciliation (v3, after the design review + owner decisions):**
+| | v2 | v3 | Change and cause |
+|---|---|---|---|
+| F1 | 3 | 3.5 | export membership + per-card path + outbox/QUEUED + correction fields; landing controller |
+| F3 | 4 | 4.5 | M1 landing endpoint + fail-closed retry screen (+0.75); Referrer-Policy (+0.25); no mixed-client sidebar entry (−0.5) |
+| W1 | 5.5 | 6 | M7 club identity lock + in-place band/cap edits (replaces full replace); OTP template required at switch-on |
+| W2 | 5 | 5.25 | M4 list-mobile normalisation + rejects + conflict rows |
+| W3 | 6.5 | 7 | M7 card creation by denomination+count incl. Excel upload (+1, owner), batch cancel (+0.25); separate pool/budget logic gone (−0.75) |
+| W4 | 6.5 | 9 | OQ-13 original-path retrieval (+1.5, owner); M3 removed-user retrieval + tile (+0.75); OQ-14 block, self-exclusion, idempotency re-check (+0.25) |
+| W5 | 7.5 | 8 | outbox / never-sent (+0.75), M4 (+0.25), idempotency re-check + P2002 replay (+0.25); text-link body (−0.25); reuse `sendSms`, no new sender (−0.5) |
+| W6 | 8 | 9 | read-only GET + `/opened` (M6), no-referrer, reveal SKIP LOCKED + retry, conditional UPI + shared regex, tenant flag (+1) |
+| W7 | 8.5 | 9.25 | counters (failed / never sent / waiting), removed-users and UNZONED tiles, SALES masking |
+| Q1 / Q2 | 4 / 6 | 4.5 / 6.5 | more surfaces and e2e scenarios (M1 MIS landing, M3, M4, OQ-13, OQ-14, Referrer-Policy) |
+| B2 | 6 | 9.5 | B2 export POST + membership + state machine + import matching (+2); M8 (+0); M5 UPI correction (+1.5, owner) |
+| B3 | 3.5 | 4 | ZNM-only masked downloads (D1′ scope) |
+| B5 | 4 | 7.5 (3.5 + 4) | B1 ⚠️ shared "method pending" change (+3, owner); real-column mapping + PAN resolution + void extraction (+0.5) |
+| B6 | 6 | 7 | dual audit extended to the shared register / 194R change |
+| others | | = | F4, Q3–Q6, B1, B4, B7 unchanged |
+- **1a task hours:** F1 3.5 + F3 4.5 + F4 1 + W1 6 + W2 5.25 + W3 7 + W4 9 + W5 8 + W6 9 + W7 9.25 + Q1 4.5 + Q2 6.5 +
+  Q3 8 + Q4 4 + Q5 4 + Q6 4 = **93.5 agent-hours** (v2 85.5; **+8**).
+  **Wall-clock (Phase 0 + 1a):** Phase 0 5.5 + foundations 5 + build 14.5 + Q1 4.5 + Q2 6.5 + Q3 6 + Q4 4 + Q5 4 +
+  Q6 4 = 54 h; + 20 % buffer 10.8 ⇒ **≈ 65 h** (v2/plan ≈ 62 h; **+3 h**).
+- **1b task hours:** B1 6 + B2 9.5 + B3 4 + B4 2 + B5a 3.5 + B5b 4 + B6 7 + B7 4 = **40 agent-hours** (v2 31.5; **+8.5**).
+  **Wall-clock:** max(B1 6, B3+B4 6, B5a 3.5) 6 + B2 9.5 + B5b 4 + B6 7 + B7 4 = 30.5 h; + 20 % 6.1 ⇒ **≈ 37 h**.
+  (v2's "≈ 38 h" was task hours + 20 % with no lane credit; on that same serial basis v3 would be 48 h. The 37 h
+  figure assumes B5a runs in parallel with B1 and B3/B4.)
+- **Both phases:** ≈ 102 h wall-clock (v2 ≈ 100 h); +16.5 agent-hours in total.
+
+---
+
+## 10A. Changes after v3 during the build (owner decisions — plan §2 is authoritative)
+
+- Scratch dashboard lives at **`/scratch/dashboard`** (`/scratch` and `/scratch/setup` redirect); admin/sales layouts show a
+  placeholder until the landing check answers; Gifsy roles skip the check in /admin; `/scratch` added to `lib/return-to.ts`.
+- Outlet upload: rows sharing a list mobile are **rejected** (not warned); confirm takes the file again (SHA-checked) — no
+  stored parsed rows.
+- Switch-on: APPROVED / CREDITED templates are warnings, not blockers.
+- Outlet page: two separate checkboxes; a closed campaign shows only "closed" (no summary).
+- Card batch cancel: allowed **only until the campaign is first switched on** (marker: `redemptionOn` now or a
+  `ScratchCampaign` audit row with `redemptionOn: true`); limits 200 lines / 1,000 Excel rows / 2,00,000 cards / ₹1,00,000
+  per card. Pool operators = GIFSY_ADMIN + CLIENT_ADMIN; pool→deep allocation records hops through every manager.
+- **Value draw (supersedes §3's "must-serve" rule, owner 2026-12-01):** random slot per block — each amount's quota in
+  each block of size ΣT/T[a] lands at a crypto-random position decided when the block is reached (see
+  `draw/pick-denominations.ts` header); zone deviation < 2 cards (≤3 amounts) / < 3 (4–6), accepted by the owner;
+  campaign totals exact.
+- **Retrieval after re-parent (refines OQ-13):** via the deepest common live manager ("meeting point") or the pool, with
+  per-hop kinds, so Received − Allocated = Held + Self-redeemed for everyone.
+- **Upload vs redemption:** redemption takes the campaign's outlet-upload advisory lock SHARED; confirm holds it
+  EXCLUSIVE (option B).
+- Flag-off scratch routes answer 404 "Scratch cards are not switched on for this brand."
+- W5 contract: mint tokens via `public/link-token.ts`, write `bodyVarsRef.linkTokenHash`, reset `publicAttempts` on
+  rotation, drain QUEUED AMOUNT_REVEALED outbox rows.
+
+## 11. Open questions (genuinely undecided — nothing below is built until the owner answers)
+
+> **✅ All answered by the owner 2026-11-30 (plan §2 log):** OQ-15 → A (number is Gifsy's; set it in staging,
+> fix the misleading code comment) · OQ-16 → retry screen for **everyone** · OQ-17 → A (no second message, listed) ·
+> OQ-18 → A (flag only) · OQ-19 → A (ZNM **and** NSM) · OQ-20 → A (provisional gross-up figure). The table below is
+> kept for the reasoning; treat every row as resolved with these answers.
+
+| # | Question | Options (design default if the owner just says "go") |
+|---|---|---|
+| OQ-15 | **Is the global WhatsApp sender actually Gifsy's number?** (M2a) Prod sets `MSG91_WHATSAPP_NUMBER` explicitly, but to the same value the code's fallback comment calls "the Deoleo-integrated number"; staging doesn't set it. If that number is Deoleo's, Pladis outlets would get messages from Deoleo's WhatsApp | A. Owner confirms the number is Gifsy's ⇒ only add the explicit staging setting (no behaviour change) *(default — then nothing changes for Deoleo)* · B. It is Deoleo's ⇒ switching the global sender to a Gifsy number changes the sender of **every** Deoleo/Bajaj WhatsApp (⚠️P, separate approval, new MSG91 integration + template re-approval) — or a scratch-only sender override (also ⚠️P on `Msg91Service`) |
+| OQ-16 | **M1 fail-closed on the shared layouts:** if `/scratch/landing` fails after retries, every tenant's admin/sales user sees a "Retry" screen instead of menus — Deoleo/Bajaj included (only on that error) | A. Fail closed for everyone *(default — the endpoint is a cached flag read, same failure class as `/sales/me` today)* · B. Fail closed only when the previous successful answer in this browser said scratch-only; otherwise show normal menus (a first-ever load failure of a scratch-only user would show full menus) |
+| OQ-17 | **CREDITED once per redemption** (OQ-6) vs a FAILED card paid later: no second message | A. No second message; listed as "paid after the credited message" *(default)* · B. Allow one follow-up "credited" for late payments (+0.5 h) |
+| OQ-18 | **Register row voided outside the scratch module** while the card stays PAID (M8 reverse case) | A. Flag only ("194R row voided outside scratch: N"), fix by hand *(default)* · B. Gifsy "re-record 194R" action on such cards (+1 h) |
+| OQ-19 | **D1′ downloads "only ZNM level"** — does that include NSM (above ZNM)? | A. ZNM **and** NSM (rungs at or above ZNM) *(default)* · B. ZNM only |
+| OQ-20 | **194R figure for pending rows** (B1): counted in base + threshold as today; the TDS shown is the client-borne (gross-up) figure, labelled provisional | A. Provisional gross-up figure with the note *(default — the higher, conservative number)* · B. Show pending amounts in the base but exclude them from "liability" until Phase 2 |
+
+### 11.1 Resolved (owner, 2026-11-30 — binding record is plan §2)
+| # | Answer | Where applied |
+|---|---|---|
+| OQ-1 | Client ID **`pladisindia`**; prod `pladisindia.gifsy.in`, staging `uat-pladisindia.gifsy.in`; SMS DLT link domain registered | §1, §2.3, §6, §8.1, Q6 |
+| OQ-2′ | Retrieved cards land with the **retrieving manager**; every level in between drops | §2.3, §4.6, §7.1 |
+| OQ-3 | Only reps holding allocated cards redeem; **no pool redemption** | §2.3, §3.2, §4.3, §5.2, §7.1 |
+| OQ-4 | Setup by **GIFSY_ADMIN only** | §5, §5.1, §7.1, §8.3 |
+| OQ-5 / 5b | 194R: each **paid** prize into the **off-portal payments register**; counts when paid | §1, §6A |
+| OQ-6 | Approved / credited **once per redemption** with the total | §6 |
+| OQ-7 | Resend issues a **new link**; old link invalidated | §5.2, §8.1 |
+| OQ-8 | Outlet-ID format **per campaign** | §2.3, §4.3, §5.1 |
+| OQ-9 | **Approvals and payouts continue** after switch-off / end | §1, §4.4, §5.2, §6 |
+| OQ-10 | **MIS_USER read-only** | §5, §7.1, §8.3 |
+| OQ-11 | Card number = **prefix + 8 random chars**, no look-alikes, unique | §2.3, §5.1 |
+| Fraud gap | Accepted for the pilot; "not in list" flag; HO checks the client's sales system | §1, §5.2, Risk 2 |
+| Local DB | Laptop Postgres :55432, `gifsy_scratch_dev` — **working, 150 migrations applied** | §9.3a |
+| OQ-12 | SMS on staging expected to work (DLT on `gifsy.in`); **verify with one real staging SMS early**; fallback WhatsApp-only UAT | §2.3 settings, §8.1, §9.3a |
+| OQ-13 | Retrieval walks back the **original allocation path** (+1.5 h) | §2.3 `allocPath`, §4.6, §10 W4 |
+| OQ-14 | **Allocation and retrieval blocked** after switch-off/end | §4.4, §4.6, §7.1 |
+| Design review | 2 blockers + 9 majors + minors, each verified against code and designed in | throughout; §10 |
+| B1 ⚠️ | **"TDS method pending"** for scratch rows (shared register/194R change, approved platform-wide); PAN resolved like the upload; existing void used | §2.1, §6A, WP-B5a/b |
+| B2 (fix) | Export = POST + `ScratchPayoutExport`; NONE/FAILED only; full state machine; any-export matching + two-export flag | §2.3, §5.2a |
+| M1 (fix) | Scratch-owned landing endpoint; fail closed; shared features endpoint unchanged | §5.0, §7.3 |
+| M2a | **Gifsy's global sender**; build check that `MSG91_WHATSAPP_NUMBER` is set explicitly (open sub-question OQ-15) | §6, §9.4 |
+| M2b | Link as **plain text in the body**; templates sent as `en` | §2.3, §6 |
+| M3 (fix) | Removed reps' cards retrievable by managers above + Gifsy/HO; dashboard tile | §4.6, §5.2, §7.1 |
+| M4 | **OTP mobile must equal the list mobile** when present | §2.3, §4.2, §4.3 |
+| M5 | **Gifsy UPI correction** (reason, audit, blocked while EXPORTED) (+1.5 h); `Referrer-Policy: no-referrer` on `/sc/*` | §5.2b, §7.2, §7.3 |
+| M6 (fix) | No mutating GETs; `/opened` on an explicit tap | §5.2, §5.3 |
+| M7 | Cards created as **denomination + count per club** (form / Excel); pool = cards; target mix from counts; club identity locked, bands/caps in place (+1 h) | §1, §2.3, §3.1, §5.1 |
+| M8 (fix) | Already-voided register row = done, reported, never blocks; scratch narration tag | §6A.6 |
+| M9 | **APPROVED sent even after close, with the amount, even if not scratched**; CREDITED waits for no PENDING; counters | §6 |
+| D1′ scope | SALES never see unrevealed amounts; Excel downloads for SALES only at ZNM level, masked | §5.2, §7.1, §8.2 |
+| Mixed-clients menu | **No** "Scratch cards" entry now — Phase 2 | §1, §7.3 |
+| Shared flags | `scratchCards`/`scratchOnly` + `scratch` portal type covered by D25-1 | §2.1, §7.3 |
+| Digest | Scratch OTPs inflate the Daily Ops Digest pre-login OTP figure — accepted | §2.1 |
+| Module switch-off | Outlet links stop immediately (public endpoints check the tenant flag) | §4.4, §5.3 |
+| Minors | idempotency re-check + P2002 replay, per-user keys; outbox "never sent"; conditional UPI; reveal SKIP LOCKED + retry; OTP template required; tenant flag on public; UNZONED shown; shared UPI regex; self-allocation excluded; `sendSms` reused | §2.3, §4.3, §4.6, §5.1, §5.3, §6 |
+
+---
+
+## 12. Risks in the decided plan (for owner awareness — no decision is changed here)
+
+Status tags: **[ACCEPTED]** = the owner explicitly accepted it · **[OPEN]** = awareness only · **[CLOSED]** =
+resolved by a decision or a design fix.
+
+1. **[ACCEPTED] D19 SMS link + DLT URL rules:** links in SMS must be whitelisted on DLT; registration is on
+   `gifsy.in` and expected to cover `uat-pladisindia` (OQ-12) — proved with one early staging SMS. Token kept at
+   22 chars for DLT variable limits.
+2. **[ACCEPTED for the pilot] D6 + D13 fraud gap:** a rep can invent outlet IDs with phones they control. M4 closes
+   the variant where a rep binds their own mobile to a **listed** outlet that has a mobile in the list; unlisted or
+   mobile-less outlets remain open. Control: HO approves only outlets that transacted in the client's sales system;
+   "not in list" everywhere. Residual: the draw still spends pool value on such cards (D12).
+3. **[OPEN] D1′ draw at link-share + D14 switch-off:** a card drawn but never given a UPI before close can't pass the
+   pay-gate. Exports list "approved, no UPI — unpayable" separately (§5.2a). The Gifsy UPI correction (M5) can add a
+   corrected UPI only for an outlet that already has one; an outlet that never gave a UPI stays unpayable after close.
+4. **[ACCEPTED — M9] Approved message before scratch:** the APPROVED message carries the amount even if the outlet
+   never scratched (owner) — the outlet may learn amounts outside the scratch experience.
+5. **[OPEN] D2′ zone balancing vs predictability:** ±1-card guarantee proven for ≤ 3 amounts per club, test-verified
+   for 4–6. Top-ups (M7) re-weight the target mid-campaign.
+6. **[OPEN] Zone quality:** free-text `SalesUser.zone`; spelling variants split a zone. Zones view + live UNZONED
+   count must be reviewed with the hierarchy file (I2).
+7. **[OPEN] Public rate limiting:** IP throttling ineffective behind the rewrite; 128-bit tokens + per-token
+   counters. A token-keyed throttle is ⚠️P, not approved.
+8. **[ACCEPTED — D22′] Menus-only hiding:** scratch-only staff can still call other modules' APIs of their own
+   tenant by URL until the Phase-2 guard. Applies to MIS too.
+9. **[ACCEPTED — D21′/D25-3] OtpPurpose enum migration:** additive, isolated, irreversible; ships in the shared
+   prod release.
+10. **[CLOSED — design] D17′ sequencing:** B5 must be in prod before the first payout import (B7 gate).
+11. **[ACCEPTED — B1 ⚠️] Shared register / 194R change:** a nullable method column, two extracted helpers and a
+    report note in shared code; Deoleo/Bajaj rows and outputs byte-identical (regression specs + staging
+    before/after). The pending rows show a **provisional** client-borne 194R figure until Phase 2 (OQ-20).
+12. **[CLOSED — B2] Payout double-pay:** POST export with conditional claim, membership table, NONE/FAILED-only
+    eligibility, two-export flag on import.
+13. **[CLOSED — M1] MIS / scratch-only landing:** scratch-owned landing endpoint, fail-closed. Residual on the
+    error path for flag-less tenants → OQ-16.
+14. **[OPEN — new] WhatsApp sender identity (M2a):** the configured global number may be Deoleo's (OQ-15). Until
+    confirmed, Pladis outlets could receive messages from a Deoleo-branded WhatsApp number.
+15. **[CLOSED — M3/M6/M8/minors]** stranded cards on removed reps, crawler-triggered "opened", bank-return imports
+    blocked by an earlier void, idempotency races, double reveal/UPI races — designed out (§4–§6A).

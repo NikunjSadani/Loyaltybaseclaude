@@ -14,6 +14,13 @@ import {
 } from '@/lib/sales-role';
 import { RequireAuth } from '@/components/auth/require-auth';
 import { PORTAL_ROLES, getStoredUser } from '@/lib/auth-client';
+import {
+  useScratchLanding,
+  ScratchLandingFailed,
+  ScratchLandingPending,
+  ScratchRedirecting,
+  SCRATCH_PORTAL_HOME,
+} from '@/lib/scratch-landing';
 import { useClientConfig } from '@/lib/platform/client-config-context';
 import { appDisplayName } from '@/lib/platform/app-display-name';
 import { NotificationBell } from '@/components/notifications/notification-bell';
@@ -78,6 +85,15 @@ export default function SalesLayout({ children }: { children: React.ReactNode })
   // NavBottom itself). Replaces <Link>'s per-navigation auto prefetch — see components/navigation/no-prefetch-link.tsx.
   usePrefetchOnce(SESSION_PREFETCH);
 
+  // Scratch-card landing (design §7.3 M1, owner D25-1 + OQ-16). A scratch-only tenant's sales staff go to
+  // /scratch/dashboard and never see this nav or page. Fail closed: the nav AND the page stay hidden until the answer
+  // (Lane B #3), and a failed check shows a Retry screen. Flag-less tenants answer false/false → the usual nav + page.
+  const landing = useScratchLanding();
+  useEffect(() => {
+    if (landing.redirectToScratch) router.replace(SCRATCH_PORTAL_HOME);
+  }, [landing.redirectToScratch, router]);
+  const navAllowed = landing.status === 'ready' && !landing.redirectToScratch;
+
   return (
     <div className="min-h-screen flex flex-col bg-gray-50">
       {/* Top header — pad the top by the iOS safe-area inset so the content clears
@@ -126,10 +142,24 @@ export default function SalesLayout({ children }: { children: React.ReactNode })
       </header>
 
       {/* Main content */}
-      <main className="flex-1 pb-20 px-4 py-5"><RequireAuth allowedRoles={PORTAL_ROLES.sales}><SalesFeaturesContext.Provider value={features}>{children}</SalesFeaturesContext.Provider></RequireAuth><SiteFooter /></main>
+      <main className="flex-1 pb-20 px-4 py-5">
+        <RequireAuth allowedRoles={PORTAL_ROLES.sales}>
+          {landing.status === 'failed' ? (
+            <ScratchLandingFailed onRetry={landing.retry} detail={landing.error} />
+          ) : landing.status === 'pending' ? (
+            /* Lane B #3: no page until the landing check answers (no loyalty flash for a scratch-only user). */
+            <ScratchLandingPending />
+          ) : landing.redirectToScratch ? (
+            <ScratchRedirecting />
+          ) : (
+            <SalesFeaturesContext.Provider value={features}>{children}</SalesFeaturesContext.Provider>
+          )}
+        </RequireAuth>
+        <SiteFooter />
+      </main>
 
-      {/* Mobile bottom nav */}
-      <NavBottom items={navItems} />
+      {/* Mobile bottom nav — only once the scratch landing check says this user belongs here */}
+      {navAllowed && <NavBottom items={navItems} />}
 
     </div>
   );

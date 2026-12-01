@@ -30,6 +30,13 @@ export interface PublicTenantRoute {
   status: PublicTenantStatus;
   domains: string[];
   branding: PublicBranding;
+  /**
+   * Present (and `true`) ONLY for a scratch-only tenant (`features.scratchOnly === true`), so the
+   * pre-login sign-in screen can show scratch-card wording instead of loyalty copy. Omitted for every
+   * other tenant → their entry is byte-identical to before. This boolean is the ONLY value ever read
+   * from `Client.features` here — the features blob itself is never exposed.
+   */
+  scratchOnly?: true;
 }
 
 export interface TenantRoutingResponse {
@@ -40,6 +47,16 @@ export interface TenantRoutingResponse {
 const SLUG_SET_TTL_MS = 60_000;
 /** An unknown slug triggers one re-query only if the set is at least this old. */
 const SLUG_SET_MISS_REQUERY_MS = 5_000;
+
+/** Strict `features.scratchOnly === true` (a string/number/missing value is NOT scratch-only). */
+function isScratchOnly(features: unknown): boolean {
+  return (
+    !!features &&
+    typeof features === 'object' &&
+    !Array.isArray(features) &&
+    (features as Record<string, unknown>).scratchOnly === true
+  );
+}
 
 @Injectable()
 export class TenantRoutingService {
@@ -99,7 +116,7 @@ export class TenantRoutingService {
   async getRouting(): Promise<TenantRoutingResponse> {
     const clients = await this.prisma.client.findMany({
       where: { status: { in: ['ACTIVE', 'ONBOARDING'] } },
-      select: { id: true, status: true, branding: true },
+      select: { id: true, status: true, branding: true, features: true },
     });
 
     const slugs = clients.map((c) => c.id);
@@ -130,12 +147,16 @@ export class TenantRoutingService {
         .map((d) => d.domain);
 
     const tenants: PublicTenantRoute[] = clients
-      .map((c) => ({
-        slug: c.id,
-        status: c.status as PublicTenantStatus,
-        domains: sortedDomainsFor(c.id),
-        branding: this.pickPublicBranding(c.branding),
-      }))
+      .map((c) => {
+        const route: PublicTenantRoute = {
+          slug: c.id,
+          status: c.status as PublicTenantStatus,
+          domains: sortedDomainsFor(c.id),
+          branding: this.pickPublicBranding(c.branding),
+        };
+        if (isScratchOnly(c.features)) route.scratchOnly = true;
+        return route;
+      })
       // Stable, deterministic (cacheable) ordering of the tenants themselves.
       .sort((a, b) => a.slug.localeCompare(b.slug));
 

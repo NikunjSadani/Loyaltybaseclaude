@@ -36,4 +36,18 @@ describe('shouldRedirectOnAuth', () => {
   it('does NOT redirect when already on an /auth page (no loop)', () => {
     expect(shouldRedirectOnAuth(401, '/api/admin/x', '/auth/login', 'session')).toBe(false);
   });
+
+  // Scratch-card module (design §7.3, owner D25-2): the outlet microsite /sc/<token> has no session by design —
+  // an outlet must never be bounced to a staff login page, whatever an API call answers.
+  it('does NOT redirect on the public scratch outlet pages (/sc/*)', () => {
+    expect(shouldRedirectOnAuth(401, '/api/public/scratch/links/t', '/sc/abc123', 'session')).toBe(false);
+    expect(shouldRedirectOnAuth(401, '/api/anything', '/sc/abc123', 'session')).toBe(false);
+  });
+
+  it('regression: the staff scratch portal (/scratch) and look-alike paths still redirect like every app page', () => {
+    expect(shouldRedirectOnAuth(401, '/api/scratch/me', '/scratch', 'session')).toBe(true);
+    expect(shouldRedirectOnAuth(401, '/api/scratch/me', '/scratch/redeem', 'session')).toBe(true);
+    expect(shouldRedirectOnAuth(401, '/api/x', '/sc', 'session')).toBe(true);
+    expect(shouldRedirectOnAuth(401, '/api/x', '/scx/abc', 'session')).toBe(true);
+  });
 });

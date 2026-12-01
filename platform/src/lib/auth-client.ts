@@ -120,7 +120,7 @@ export function isAuthenticated(): boolean {
  * role-aware route guard so a role can't load another portal (gap #41). Keep in sync with the
  * backend UserRole enum.
  */
-export const PORTAL_ROLES: Record<'admin' | 'partner' | 'sales' | 'gifsy' | 'vendor', string[]> = {
+export const PORTAL_ROLES: Record<'admin' | 'partner' | 'sales' | 'gifsy' | 'vendor' | 'scratch', string[]> = {
   // GIFSY_ADMIN is admitted to the admin shell too: a GIFSY operator working IN a
   // brand's context (A2/#51) operates per-brand surfaces that live in the admin
   // shell (e.g. /admin/payouts, GIFSY-only per Q1). At platform level the operator
@@ -136,6 +136,10 @@ export const PORTAL_ROLES: Record<'admin' | 'partner' | 'sales' | 'gifsy' | 'ven
   // VENDOR (Gift Catalogue & Dispatch, Wave-2) — a hard-scoped third-party fulfiller.
   // Its own portal at /vendor; admitted nowhere else.
   vendor: ['VENDOR'],
+  // Scratch-card staff portal /scratch (design §7.1, owner D25-1) — mirrors proxy ROLE_ROUTES['/scratch'].
+  // No GIFSY_STAFF (OQ-4); MIS_USER is read-only (OQ-10). Not a role HOME (getRoleHome is unchanged): a scratch-only
+  // tenant's staff are sent here by the admin / sales layouts after the landing check (GET /api/scratch/landing).
+  scratch: ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR', 'CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN'],
 };
 
 /** The home dashboard for a role — where the guard sends a user who lands on a portal they can't use. */

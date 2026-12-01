@@ -6,7 +6,7 @@
  * Open-redirect safe by construction: only a same-origin RELATIVE path is ever accepted
  * (must start with a single "/", no scheme, no protocol-relative "//", no backslashes or
  * control characters, never back into /auth), and only into a portal the signed-in role is
- * admitted to (admin / sales — partner logins always go through the outlet picker first).
+ * admitted to (admin / sales / scratch — partner logins always go through the outlet picker first).
  */
 
 import { VISIBILITY_PHOTO_PATH } from './visibility-photo-link';
@@ -19,6 +19,9 @@ const MAX_LEN = 1024;
 const RETURN_TO_PORTALS: Record<string, string[]> = {
   '/admin': ['CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN', 'GIFSY_STAFF'],
   '/sales': ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR'],
+  // Scratch-card staff portal (owner 2026-11-30, platform-wide approved) — mirrors PORTAL_ROLES.scratch / proxy
+  // ROLE_ROUTES['/scratch'] (no GIFSY_STAFF, OQ-4). A signed-out deep link to /scratch/... survives sign-in.
+  '/scratch': ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR', 'CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN'],
 };
 
 /**

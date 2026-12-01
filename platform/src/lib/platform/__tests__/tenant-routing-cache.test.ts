@@ -14,6 +14,7 @@ import {
   ensureWarm,
   invalidate,
   refreshOnMiss,
+  isScratchOnlySlug,
   __resetRoutingCacheForTests,
 } from '../tenant-routing-cache';
 
@@ -104,6 +105,39 @@ describe('refreshIfStale — happy path', () => {
     });
     await refreshIfStale();
     expect(getRoutingSnapshot()!.domainToSlug.get('deoleoloyalty.gifsy.in')).toBe('deoleo');
+  });
+});
+
+describe('scratchOnly (login-page wording) — the only non-branding flag cached', () => {
+  it('records ONLY tenants whose entry carries scratchOnly === true (lowercased slug)', async () => {
+    mockFetchResolving({
+      data: {
+        tenants: [
+          { slug: 'ScratchCo', status: 'ACTIVE', domains: [], branding: {}, scratchOnly: true },
+          { slug: 'deoleo', status: 'ACTIVE', domains: [], branding: {} },
+          { slug: 'strco', status: 'ACTIVE', domains: [], branding: {}, scratchOnly: 'true' },
+          { slug: 'onebit', status: 'ACTIVE', domains: [], branding: {}, scratchOnly: 1 },
+          { slug: 'offco', status: 'ACTIVE', domains: [], branding: {}, scratchOnly: false },
+        ],
+      },
+    });
+    await refreshIfStale();
+    const snap = getRoutingSnapshot()!;
+    expect([...snap.scratchOnlySlugs]).toEqual(['scratchco']);
+    expect(isScratchOnlySlug('scratchco')).toBe(true);
+    expect(isScratchOnlySlug('SCRATCHCO')).toBe(true);
+    for (const s of ['deoleo', 'strco', 'onebit', 'offco', 'ghost']) expect(isScratchOnlySlug(s)).toBe(false);
+    // scratchOnly never leaks into the branding overlay.
+    expect(snap.slugToBranding.get('scratchco')).toEqual({});
+  });
+
+  it('cold start / registry kill switch → false (never scratch wording without a snapshot)', async () => {
+    expect(isScratchOnlySlug('scratchco')).toBe(false);
+    mockFetchResolving({ data: { tenants: [{ slug: 'scratchco', domains: [], branding: {}, scratchOnly: true }] } });
+    await refreshIfStale();
+    expect(isScratchOnlySlug('scratchco')).toBe(true);
+    process.env.TENANT_ROUTING_SOURCE = 'registry';
+    expect(isScratchOnlySlug('scratchco')).toBe(false);
   });
 });
 

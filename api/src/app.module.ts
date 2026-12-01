@@ -59,6 +59,7 @@ import { SalesImportModule }  from './sales-import/sales-import.module';
 import { ExportsModule }      from './exports/exports.module';
 import { VoucherDispersalModule } from './voucher-dispersal/voucher-dispersal.module';
 import { HelpModule }         from './help/help.module';
+import { ScratchModule }      from './scratch/scratch.module';
 // Phase S (S1): World-A domain modules deleted. The real domain (users, partners,
 // kyc, outlets, sales, wallet, payouts, schemes/campaigns, targets, admin, visibility,
 // leaderboard, notifications) is rebuilt from platform/lib as services in S3/S4.
@@ -138,6 +139,8 @@ import { HelpModule }         from './help/help.module';
     ExportsModule,
     // Voucher Dispersal — platform-level Gifsy admin tool (Excel → Hubble vouchers → WhatsApp). platform/docs/plans/VOUCHER-DISPERSAL.md.
     VoucherDispersalModule,
+    // Scratch cards (tenant-scoped; inert unless features.scratchCards) — platform/docs/plans/SCRATCH-CARD-MODULE-DESIGN.md.
+    ScratchModule,
   ],
   controllers: [AppController],
   providers: [

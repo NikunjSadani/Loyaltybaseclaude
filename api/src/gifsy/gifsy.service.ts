@@ -146,6 +146,10 @@ function consoleFeatures(features: Record<string, unknown>) {
     salesImport: !!features.salesImport,
     wholesalerPayoutInclActivation: !!features.wholesalerPayoutInclActivation,
     helpVideos: !!features.helpVideos,
+    // Scratch cards (SCRATCH-CARD-MODULE-PLAN.md F5): module switch + scratch-only client. ON iff stored === true
+    // (assertValidFeatures only ever stores real booleans for these keys).
+    scratchCards: features.scratchCards === true,
+    scratchOnly: features.scratchOnly === true,
     // Runtime BEHAVIOUR flags (not console modules) — edited in the console's
     // "Behaviour flags" section through this same PATCH features path.
     outletMasterGeo: !!features.outletMasterGeo,
@@ -173,8 +177,13 @@ const BOOLEAN_FEATURE_KEYS = [
   'hubbleVoucherEnabled', 'rlpBscView', 'catalogueMrpSlash', 'partnerDashboardV2', 'captureBankAtRedemption',
   'offerTiles', 'salesImport', 'outletMasterGeo', 'soDeclarationKyc', 'kycAddressProofWaiver',
   'allowPayoutWithoutPan', 'gifsyRejectFastTrack', 'requireLocation', 'wholesalerPayoutInclActivation', 'helpVideos',
-  'kycGovRegistrationDoc',
+  'kycGovRegistrationDoc', 'scratchCards', 'scratchOnly',
 ] as const;
+
+/** Refusal when a PATCH/create would leave `scratchOnly` ON without the `scratchCards` module. */
+export const SCRATCH_ONLY_NEEDS_SCRATCH_CARDS_MESSAGE =
+  'Scratch-only client needs the Scratch cards module ON. Turn on "Scratch cards module" first ' +
+  '(or turn off "Scratch-only client" before turning the module off).';
 
 /**
  * Per-key diff of a tenant `features` blob for the console audit trail: `{ key: { before, after } }`
@@ -238,6 +247,14 @@ function assertValidFeatures(
   // tenant already ON, is never blocked), so this is a no-op for every tenant that never asks for salesImport.
   if (incoming.salesImport === true && existing.salesImport !== true && !salesImportRunnerConfigured()) {
     throw new BadRequestException(SALES_IMPORT_RUNNER_NOT_CONFIGURED_MESSAGE);
+  }
+  // Scratch cards: `scratchOnly` may only be ON while `scratchCards` is ON (evaluated on the MERGED result). Checked
+  // only when the request touches either key, so no other edit is ever blocked — a no-op for every existing tenant.
+  if ('scratchOnly' in incoming || 'scratchCards' in incoming) {
+    const pick = (k: 'scratchOnly' | 'scratchCards') => (k in incoming ? incoming[k] : existing[k]);
+    if (pick('scratchOnly') === true && pick('scratchCards') !== true) {
+      throw new BadRequestException(SCRATCH_ONLY_NEEDS_SCRATCH_CARDS_MESSAGE);
+    }
   }
 }
 
