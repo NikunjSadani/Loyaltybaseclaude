@@ -49,6 +49,7 @@ import {
   CopyNote,
   dedupeCopyName,
   generateCopyCode,
+  plainFormProblem,
   planCopyDates,
   remapWhatsappConfirm,
 } from './scheme-copy.helper';
@@ -158,6 +159,15 @@ export class SchemeAdminService {
     const fields = (form?.formSchema as { fields?: unknown } | null)?.fields;
     if (!Array.isArray(fields) || fields.length === 0) {
       throw new BadRequestException('Add an enrollment form with at least one field before activating.');
+    }
+    // The STORED form must pass the same validation a form save applies. Every save path
+    // validates, but a copied scheme deliberately keeps an old form that fails today's rules
+    // (owner decision) — this stops such a form going live until it is fixed and saved.
+    const formProblems = validateFormSchema(form?.formSchema).map(plainFormProblem);
+    if (formProblems.length > 0) {
+      throw new BadRequestException(
+        `Fix the enrollment form before activating (${formProblems.length} problem${formProblems.length === 1 ? '' : 's'}): ${formProblems.join(' | ')}`,
+      );
     }
   }
 
@@ -320,28 +330,36 @@ export class SchemeAdminService {
     let formData: { campaignType: string; formSchema: Record<string, unknown> } | null = null;
     let idMap = new Map<string, string>();
     if (source.enrollmentForm) {
-      const { formSchema, idMap: map } = cloneFormSchemaWithFreshIds(source.enrollmentForm.formSchema);
+      const { formSchema, idMap: map, duplicateIds } = cloneFormSchemaWithFreshIds(source.enrollmentForm.formSchema);
       const campaignType = source.enrollmentForm.campaignType;
-      // Same validation upsertEnrollmentForm's DTO applies — an invalid stored form is not copied.
+      // Owner decision: the form is ALWAYS copied (an old form may fail today's stricter rules).
+      // Every problem the upsertEnrollmentForm validation would raise is listed as NEEDS_FIX, and
+      // activation re-validates the form (assertActivatable), so a broken form can never go live.
+      formData = { campaignType, formSchema };
+      idMap = map;
+      if (duplicateIds.length > 0) {
+        notes.push({
+          kind: 'ADJUSTED',
+          message: `Some form fields shared the same internal id (${duplicateIds.join(', ')}); each copied field now has its own id. Check any show/require rules, lookups or calculations that use those fields.`,
+        });
+      }
       const formErrors = [
         ...((CAMPAIGN_TYPES as readonly string[]).includes(campaignType)
           ? []
-          : [`campaign type "${campaignType}" is not valid`]),
-        ...validateFormSchema(formSchema),
+          : [`The campaign type "${campaignType}" is not valid — pick one on the Enrollment form tab.`]),
+        ...validateFormSchema(formSchema).map(plainFormProblem),
       ];
-      if (formErrors.length === 0) {
-        formData = { campaignType, formSchema };
-        idMap = map;
-        if (source.enrollmentForm.version > 1) {
-          notes.push({
-            kind: 'NOT_COPIED',
-            message: `Form version history not copied — the copy starts at version 1 with the original's current form (version ${source.enrollmentForm.version}).`,
-          });
-        }
-      } else {
+      if (formErrors.length > 0) {
+        notes.push({
+          kind: 'NEEDS_FIX',
+          message: `The enrollment form was copied as it is, but it has ${formErrors.length} problem${formErrors.length === 1 ? '' : 's'} that must be fixed on the Enrollment form tab before this scheme can be activated:`,
+        });
+        for (const problem of formErrors) notes.push({ kind: 'NEEDS_FIX', message: problem });
+      }
+      if (source.enrollmentForm.version > 1) {
         notes.push({
           kind: 'NOT_COPIED',
-          message: `Enrollment form not copied: the original's form cannot be saved as it is (${formErrors.slice(0, 3).join('; ')}${formErrors.length > 3 ? '; …' : ''}). Build the form on the Enrollment form tab.`,
+          message: `Form version history not copied — the copy starts at version 1 with the original's current form (version ${source.enrollmentForm.version}).`,
         });
       }
     }
@@ -374,6 +392,19 @@ export class SchemeAdminService {
       }
     }
     const metadata = this.mergeMetadata({}, sourceMeta, whatsappConfirm);
+    const otherMetaKeys = Object.keys(sourceMeta);
+    if (otherMetaKeys.length > 0) {
+      notes.push({
+        kind: 'INFO',
+        message: `Other scheme settings stored with the original were copied as they are (${otherMetaKeys.length} setting${otherMetaKeys.length === 1 ? '' : 's'}: ${otherMetaKeys.join(', ')}).`,
+      });
+    }
+    if (source.imageUrl) {
+      notes.push({
+        kind: 'INFO',
+        message: 'The scheme image is shared with the original (the same picture), not duplicated.',
+      });
+    }
 
     // ── Audience rules (re-validated + re-normalised exactly like setAudience) ──
     let audienceConfig: Prisma.InputJsonValue | undefined;
@@ -392,19 +423,24 @@ export class SchemeAdminService {
     }
 
     // ── Roster (never copied) — guidance depends on the audience type ──
+    // Owner decision A: notes only (activation is not blocked), each EXACTLY true for its type.
+    // EXCEL is a closed list at the API (resolveRoster), so an EXCEL copy with no upload really
+    // cannot enroll anyone; a FILTER-live copy needs no roster at all → no note.
     const rosterCount = source._count.roster;
     const rosterNote =
       audienceMode?.mode === 'EXCEL'
-        ? 'Outlet roster not copied — upload a roster for this scheme on the Audience tab before activating. Until then no outlet can enroll.'
+        ? 'Outlet roster not copied — upload the outlet list before activating; until then no outlet can enroll.'
         : audienceMode?.mode === 'FILTER' && audienceMode.frozen
-          ? "Outlet roster not copied — the audience filter was copied, but not the original's fixed outlet list. Open the Audience tab and save the audience to take a fresh outlet list before activating. Until then no outlet can enroll."
+          ? 'The fixed outlet list was not copied — open Audience and save it once to build the list; until then no outlet can enroll.'
           : audienceMode?.mode === 'FILTER'
-            ? 'Outlet roster not copied — the audience filter was copied and picks matching outlets when they enroll, so no upload is needed.'
-            : 'Outlet roster not copied — set the audience and roster for this scheme on the Audience tab.';
-    notes.push({
-      kind: 'NOT_COPIED',
-      message: rosterCount > 0 ? `${rosterNote} (The original has ${rosterCount} roster outlet${rosterCount === 1 ? '' : 's'}.)` : rosterNote,
-    });
+            ? null
+            : 'Outlet roster not copied — set the audience (and upload the outlet list if you use one) on the Audience tab.';
+    if (rosterNote) {
+      notes.push({
+        kind: 'NOT_COPIED',
+        message: rosterCount > 0 ? `${rosterNote} (The original has ${rosterCount} outlet${rosterCount === 1 ? '' : 's'} on its list.)` : rosterNote,
+      });
+    }
 
     // ── Collected data (never copied) ──
     const { enrollments, submissions, broadcasts } = source._count;

@@ -77,6 +77,19 @@ const META_BY_TYPE: Record<FormFieldType, FieldMeta> = FIELD_META.reduce(
 
 const GROUPS: FieldMeta['group'][] = ['Input', 'Choice', 'Capture', 'Structure'];
 
+/**
+ * Metadata for a field whose stored type this builder does not know (an old form kept as-is
+ * by "Copy scheme"): render it instead of crashing, and let the validator flag it.
+ */
+const UNKNOWN_META: FieldMeta = {
+  type: 'TEXT',
+  label: 'Unknown type',
+  icon: <AlertCircle className="w-4 h-4" />,
+  desc: 'Not a supported field type',
+  group: 'Input',
+};
+const metaFor = (type: string): FieldMeta => META_BY_TYPE[type as FormFieldType] ?? UNKNOWN_META;
+
 /** Fields the filler never edits directly (read-only value or structural). */
 const NON_REQUIRABLE: ReadonlySet<FormFieldType> = new Set<FormFieldType>([
   'SECTION', 'DATA_DISPLAY', 'CALCULATED', 'LOOKUP',
@@ -143,9 +156,13 @@ export function validateSchemeFormSchema(schema: EnrollmentFormSchema): string[]
 
   fields.forEach((f, i) => {
     const pos = `Field ${i + 1}`;
-    const name = f.label || META_BY_TYPE[f.type]?.label || f.type;
-    if (f.type !== 'SECTION' && !f.label.trim()) errors.push(`${pos}: label cannot be empty.`);
-    if (f.type === 'SECTION' && !f.label.trim()) errors.push(`${pos}: section heading cannot be empty.`);
+    // Defensive (`?? ''`): an old form kept as-is by "Copy scheme" may miss a label or carry an
+    // unknown type — list the problem instead of throwing, so the editor always opens.
+    const label = typeof f.label === 'string' ? f.label : '';
+    const name = label || META_BY_TYPE[f.type]?.label || f.type;
+    if (!META_BY_TYPE[f.type]) errors.push(`${pos}: "${String(f.type)}" is not a supported field type — delete this field and add it again.`);
+    if (f.type !== 'SECTION' && !label.trim()) errors.push(`${pos}: label cannot be empty.`);
+    if (f.type === 'SECTION' && !label.trim()) errors.push(`${pos}: section heading cannot be empty.`);
 
     if (CHOICE_TYPES.has(f.type)) {
       const opts = (f.options ?? []).map((o) => o.trim()).filter(Boolean);
@@ -584,7 +601,7 @@ export function SchemeFormBuilder({
         )}
 
         {fields.map((field, idx) => {
-          const meta = META_BY_TYPE[field.type];
+          const meta = metaFor(field.type);
           const isExpanded = expandedId === field.id;
           const otherFields = fields.filter((f) => f.id !== field.id);
           const numericFields = otherFields.filter((f) => f.type === 'NUMBER' || f.type === 'CALCULATED');
@@ -600,7 +617,7 @@ export function SchemeFormBuilder({
                 <div className="p-1.5 rounded-lg flex-shrink-0 bg-gray-100 text-gray-600">{meta.icon}</div>
                 <input
                   type="text"
-                  value={field.label}
+                  value={field.label ?? ''}
                   onChange={(e) => patch(field.id, { label: e.target.value })}
                   placeholder={`${meta.label} label…`}
                   className="flex-1 text-xs border-0 focus:outline-none text-gray-800 placeholder-gray-300 bg-transparent"

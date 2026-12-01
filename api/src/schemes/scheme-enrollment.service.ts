@@ -54,6 +54,8 @@ import { resolveSchemeWhatsappConfirm } from './scheme-whatsapp-confirm.helper';
 const SCHEME_OTP_PURPOSE = 'SCHEME_ENROLL_CONSENT' as const;
 /** How long a verified enroll-consent OTP stays usable for the subsequent submit. */
 const OTP_VERIFY_WINDOW_MS = 15 * 60 * 1000;
+/** Refusal for an outlet that is not on an EXCEL-audience scheme's uploaded roster. */
+export const EXCEL_OFF_LIST_MESSAGE = "This outlet is not on this scheme's list.";
 /** Media types allowed to render inline; anything else is forced to a download. */
 const INLINE_SAFE_MIME = new Set([
   'image/jpeg',
@@ -408,14 +410,26 @@ export class SchemeEnrollmentService {
         // A soft-removed roster row is not enrollable (→ 404).
         where: { id: dto.targetSchemeOutletId, schemeId: scheme.id, clientId: scheme.clientId, deletedAt: null },
       });
-      if (!row) throw new NotFoundException('Roster row not found for this scheme.');
+      if (!row) {
+        // EXCEL: a missing / removed row means the outlet is not (or no longer) on the uploaded list.
+        throw new NotFoundException(
+          audience?.mode === 'EXCEL' ? EXCEL_OFF_LIST_MESSAGE : 'Roster row not found for this scheme.',
+        );
+      }
       await this.authorizeRoster(user, scheme, audience, mode, row, requestedPartnerId);
       return row;
     }
 
     // ── Lazy-create (Mode-A live-rule) — a matched outlet only ──────────────────
+    // An EXCEL audience is ALWAYS a closed set — the uploaded roster — whatever its `frozen`
+    // flag says (the audience editor saves EXCEL with frozen:false). Only a live roster row
+    // (targetSchemeOutletId, above) can enroll; a targetOutletRef / bare SELF call would
+    // otherwise lazy-create a row for an outlet the admin never uploaded.
+    if (audience?.mode === 'EXCEL') {
+      throw new ForbiddenException(EXCEL_OFF_LIST_MESSAGE);
+    }
     if (audience && audience.frozen) {
-      // A frozen snapshot / Excel roster is a closed set — no lazy rows.
+      // A frozen FILTER snapshot is a closed set — no lazy rows (unchanged behaviour).
       throw new BadRequestException('This scheme has a fixed roster; targetSchemeOutletId is required.');
     }
 
@@ -865,12 +879,15 @@ export class SchemeEnrollmentService {
     if (enrollment.deletedAt != null) throw new NotFoundException('Enrollment not found.');
     // A REMOVED roster row hides its enrollment — reached only through the row, it is not
     // resubmittable until the row is restored.
-    if (enrollment.schemeOutlet.deletedAt != null) throw new NotFoundException('Enrollment not found.');
+    const audience = this.parseAudience(scheme);
+    if (enrollment.schemeOutlet.deletedAt != null) {
+      // EXCEL: the outlet was removed from the uploaded list → say so plainly.
+      throw new NotFoundException(audience?.mode === 'EXCEL' ? EXCEL_OFF_LIST_MESSAGE : 'Enrollment not found.');
+    }
     // Resubmit is the post-rejection correction path (D10). It ALSO doubles as the enroller
     // EDIT path for a live SUBMITTED enrollment — but only when the scheme's admin-set
     // audienceConfig.allowEnrollerEdit flag is on (otherwise a live submission is immutable
     // to the enroller and only an admin can edit it).
-    const audience = this.parseAudience(scheme);
     if (enrollment.status === 'REJECTED') {
       // always allowed
     } else if (enrollment.status === 'SUBMITTED') {

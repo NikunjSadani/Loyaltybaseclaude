@@ -257,10 +257,16 @@ describe('SchemeEnrollmentService', () => {
     await expect(service.enroll(partnerUser, 's1', { enrollmentMode: 'SELF', formValues: { f1: 'x' } })).rejects.toBeInstanceOf(ForbiddenException);
   });
 
-  it('requires targetSchemeOutletId for a frozen/Excel roster (no lazy rows)', async () => {
-    mockPrisma.scheme.findFirst.mockResolvedValue(makeScheme({ audienceConfig: { mode: 'EXCEL', selfEnrollAllowed: true, frozen: true } }));
+  it('requires targetSchemeOutletId for a frozen FILTER roster (no lazy rows)', async () => {
+    mockPrisma.scheme.findFirst.mockResolvedValue(makeScheme({ audienceConfig: { mode: 'FILTER', selfEnrollAllowed: true, frozen: true } }));
 
     await expect(service.enroll(partnerUser, 's1', { enrollmentMode: 'SELF', formValues: { f1: 'x' } })).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('refuses a lazy enroll on an EXCEL roster (closed set) — see scheme-enrollment.excel-roster.spec.ts', async () => {
+    mockPrisma.scheme.findFirst.mockResolvedValue(makeScheme({ audienceConfig: { mode: 'EXCEL', selfEnrollAllowed: true, frozen: true } }));
+
+    await expect(service.enroll(partnerUser, 's1', { enrollmentMode: 'SELF', formValues: { f1: 'x' } })).rejects.toBeInstanceOf(ForbiddenException);
   });
 
   // ── SALES via existing standalone roster row ───────────────────────────────

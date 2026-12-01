@@ -13,10 +13,46 @@
 import { randomBytes } from 'node:crypto';
 import { istDateKey } from '../common/ist-date';
 
-/** One thing the admin must know about the copy: something ADJUSTED, or NOT_COPIED. */
+/**
+ * One thing the admin must know about the copy:
+ *   ADJUSTED   — copied, but changed to stay valid;
+ *   NOT_COPIED — deliberately left out;
+ *   NEEDS_FIX  — copied as-is, but must be fixed before the scheme can be activated;
+ *   INFO       — copied as-is; worth knowing (e.g. a shared image).
+ */
 export interface CopyNote {
-  kind: 'ADJUSTED' | 'NOT_COPIED';
+  kind: 'ADJUSTED' | 'NOT_COPIED' | 'NEEDS_FIX' | 'INFO';
   message: string;
+}
+
+/**
+ * Re-word a validateFormSchema / campaign-type message for an admin: replace the internal
+ * property names with the words the form builder uses. The "Field N (…)" prefix is kept —
+ * it is how the builder's error list points at a field.
+ */
+export function plainFormProblem(message: string): string {
+  return message
+    .replace(/formSchema\.captureGpsOnSubmit is true but the form has no GPS_POINT field to store the fix\./, 'Capture GPS on submit is on, but the form has no GPS Location field — add one or turn it off.')
+    .replace(/formSchema\.captureGpsOnSubmit must be a boolean\./, 'The "Capture GPS on submit" setting is missing or invalid.')
+    .replace(/formSchema\.requireOtp must be a boolean\./, 'The "Require phone-OTP verification" setting is missing or invalid.')
+    .replace(/formSchema\.fields must be an array\./, 'The form has no list of fields.')
+    .replace(/formSchema must be a JSON object\./, 'The form is not in a readable format — rebuild it.')
+    .replace(/\bvisibleWhen\b/g, 'show-when rule')
+    .replace(/\brequiredWhen\b/g, 'require-when rule')
+    .replace(/\blookupSourceFieldId\b/g, 'lookup source')
+    .replace(/\blookupMap\b/g, 'lookup mapping')
+    .replace(/\boutletField\b/g, 'outlet-field prefill')
+    .replace(/\bgpsMaxAccuracy\b/g, 'GPS accuracy cap')
+    .replace(/\bcaptureTrigger\b/g, 'GPS capture mode')
+    .replace(/\botpRequired\b/g, 'OTP verification')
+    .replace(/\bgeoFenceRequired\b/g, 'geo-fence requirement')
+    .replace(/\bprefillKey\b/g, 'Excel prefill column')
+    .replace(/\bGPS_POINT\b/g, 'GPS Location')
+    .replace(/\bPHONE_OTP\b/g, 'Phone (OTP)')
+    .replace(/\bMULTI_SELECT\b/g, 'Multi-select')
+    .replace(/\bDROPDOWN\b/g, 'Dropdown')
+    .replace(/\bCALCULATED\b/g, 'Calculation')
+    .replace(/\bCAMERA\b/g, 'Camera');
 }
 
 /** Prefix of every copy's name (owner decision: "Copy of <name>"). */
@@ -140,6 +176,8 @@ function isObj(v: unknown): v is Record<string, unknown> {
 export function cloneFormSchemaWithFreshIds(schema: unknown): {
   formSchema: Record<string, unknown>;
   idMap: Map<string, string>;
+  /** Source ids that more than one field shared (each copy now has its own id). */
+  duplicateIds: string[];
 } {
   const clone = JSON.parse(JSON.stringify(schema ?? {})) as Record<string, unknown>;
   const fields = Array.isArray(clone.fields) ? (clone.fields as unknown[]) : [];
@@ -147,15 +185,23 @@ export function cloneFormSchemaWithFreshIds(schema: unknown): {
   const avoid = new Set<string>();
   for (const f of fields) if (isObj(f) && typeof f.id === 'string') avoid.add(f.id);
 
+  // Every field gets its OWN fresh id. References resolve to the FIRST field that carried a
+  // source id (the same field the validator/runtime would have resolved).
   const idMap = new Map<string, string>();
+  const ownId = new Map<unknown, string>();
+  const duplicateIds = new Set<string>();
   for (const f of fields) {
-    if (isObj(f) && typeof f.id === 'string' && !idMap.has(f.id)) idMap.set(f.id, freshFieldId(avoid));
+    if (!isObj(f) || typeof f.id !== 'string') continue;
+    const fresh = freshFieldId(avoid);
+    ownId.set(f, fresh);
+    if (idMap.has(f.id)) duplicateIds.add(f.id);
+    else idMap.set(f.id, fresh);
   }
   const remap = (id: unknown) => (typeof id === 'string' && idMap.has(id) ? idMap.get(id)! : id);
 
   for (const f of fields) {
     if (!isObj(f)) continue;
-    f.id = remap(f.id);
+    if (ownId.has(f)) f.id = ownId.get(f);
     if (isObj(f.visibleWhen)) f.visibleWhen.fieldId = remap(f.visibleWhen.fieldId);
     if (isObj(f.requiredWhen)) f.requiredWhen.fieldId = remap(f.requiredWhen.fieldId);
     if (f.lookupSourceFieldId !== undefined) f.lookupSourceFieldId = remap(f.lookupSourceFieldId);
@@ -165,7 +211,7 @@ export function cloneFormSchemaWithFreshIds(schema: unknown): {
       );
     }
   }
-  return { formSchema: clone, idMap };
+  return { formSchema: clone, idMap, duplicateIds: [...duplicateIds] };
 }
 
 /**

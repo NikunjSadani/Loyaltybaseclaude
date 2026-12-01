@@ -122,7 +122,8 @@ export interface UpdateSchemeInput {
 
 /** One thing the admin must know about a copy (POST /schemes/:id/copy → notes[]). */
 export interface SchemeCopyNote {
-  kind: 'ADJUSTED' | 'NOT_COPIED';
+  /** ADJUSTED = changed to stay valid · NOT_COPIED = left out · NEEDS_FIX = copied, must be fixed before activating · INFO = copied, worth knowing. */
+  kind: 'ADJUSTED' | 'NOT_COPIED' | 'NEEDS_FIX' | 'INFO';
   message: string;
 }
 

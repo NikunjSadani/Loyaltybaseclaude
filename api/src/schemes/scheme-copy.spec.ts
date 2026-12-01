@@ -258,30 +258,38 @@ describe('Copy scheme — excluded data', () => {
     expect(mockPrisma.schemeEnrollmentFormVersion.create).toHaveBeenCalledTimes(1);
 
     const msgs = res.notes.map((n) => n.message);
-    expect(msgs.some((m) => /^Outlet roster not copied/.test(m) && /120 roster outlets/.test(m))).toBe(true);
+    // Source audience is FILTER-live → outlets come from the live filter → no roster note (decision A).
+    expect(msgs.some((m) => /roster|outlet list/i.test(m))).toBe(false);
     expect(msgs.some((m) => /80 enrollments, 95 submissions with their photos and files, 2 broadcasts/.test(m))).toBe(true);
     expect(msgs.some((m) => /Form version history not copied.*version 4/.test(m))).toBe(true);
   });
 
-  it('roster guidance follows the audience type (EXCEL / frozen FILTER / live FILTER / none)', async () => {
-    const cases: Array<[unknown, RegExp]> = [
-      [{ mode: 'EXCEL', selfEnrollAllowed: false, frozen: false }, /upload a roster for this scheme/],
-      [{ ...SOURCE_AUDIENCE, frozen: true }, /save the audience to take a fresh outlet list/],
-      [SOURCE_AUDIENCE, /picks matching outlets when they enroll/],
-      [null, /set the audience and roster/],
+  it('roster note is EXACTLY the owner wording for each audience type (EXCEL / frozen FILTER / live FILTER / none)', async () => {
+    const cases: Array<[unknown, string | null]> = [
+      [{ mode: 'EXCEL', selfEnrollAllowed: false, frozen: false }, 'Outlet roster not copied — upload the outlet list before activating; until then no outlet can enroll.'],
+      [{ ...SOURCE_AUDIENCE, frozen: true }, 'The fixed outlet list was not copied — open Audience and save it once to build the list; until then no outlet can enroll.'],
+      [SOURCE_AUDIENCE, null],
+      [null, 'Outlet roster not copied — set the audience (and upload the outlet list if you use one) on the Audience tab.'],
     ];
-    for (const [audienceConfig, re] of cases) {
+    for (const [audienceConfig, expected] of cases) {
       jest.clearAllMocks();
-      mockPrisma.scheme.findFirst.mockResolvedValue(makeSource({ audienceConfig }));
+      mockPrisma.scheme.findFirst.mockResolvedValue(makeSource({ audienceConfig, _count: { ...makeSource()._count, roster: 0 } }));
       mockPrisma.scheme.findMany.mockResolvedValue([]);
       mockPrisma.scheme.create.mockImplementation(({ data }) => Promise.resolve({ id: 'copy1', ...data }));
       mockPrisma.pointExpiryConfig.count.mockResolvedValue(0);
       const { res } = await runCopy();
-      expect(res.notes.find((n) => n.message.startsWith('Outlet roster not copied'))?.message).toMatch(re);
+      const rosterNotes = res.notes.filter((n) => /outlet list|roster/i.test(n.message)).map((n) => n.message);
+      expect(rosterNotes).toEqual(expected ? [expected] : []);
     }
   });
 
-  it('does not report collected data or history when the source has none', async () => {
+  it('a roster count on the original is appended to the note', async () => {
+    mockPrisma.scheme.findFirst.mockResolvedValue(makeSource({ audienceConfig: { mode: 'EXCEL', selfEnrollAllowed: false, frozen: false } }));
+    const { res } = await runCopy();
+    expect(res.notes.some((n) => n.message.endsWith('(The original has 120 outlets on its list.)'))).toBe(true);
+  });
+
+  it('only INFO notes (image + other settings) when the source has no data, history or problems', async () => {
     mockPrisma.scheme.findFirst.mockResolvedValue(
       makeSource({
         _count: { roster: 0, enrollments: 0, submissions: 0, broadcasts: 0, eligibility: 0, formVersions: 1 },
@@ -289,8 +297,9 @@ describe('Copy scheme — excluded data', () => {
       }),
     );
     const { res } = await runCopy();
-    expect(res.notes.map((n) => n.message)).toEqual([
-      'Outlet roster not copied — the audience filter was copied and picks matching outlets when they enroll, so no upload is needed.',
+    expect(res.notes).toEqual([
+      { kind: 'INFO', message: 'Other scheme settings stored with the original were copied as they are (1 setting: theme).' },
+      { kind: 'INFO', message: 'The scheme image is shared with the original (the same picture), not duplicated.' },
     ]);
   });
 
@@ -371,15 +380,63 @@ describe('Copy scheme — dates', () => {
 });
 
 describe('Copy scheme — parts create would refuse are left out, loudly', () => {
-  it('an invalid stored form is not copied (note), and an enabled WhatsApp config that needs it is switched off', async () => {
-    const badForm = { ...SOURCE_FORM, fields: [{ id: 'mob', type: 'NOPE', label: '', required: true, order: 0 }] };
+  it('an OLD form that fails today\'s rules is STILL copied (fresh ids) and EVERY problem is listed in plain words', async () => {
+    // Five problems — more than the 3 the first version truncated to.
+    const oldForm = {
+      captureGpsOnSubmit: true, // no GPS field → problem
+      requireOtp: false,
+      fields: [
+        { id: 'k', type: 'DROPDOWN', label: 'Kind', required: true, order: 0, options: [] }, // no options
+        { id: 'p', type: 'TEXT', label: 'Photo', required: false, order: 1, geoFenceRequired: true }, // not a CAMERA
+        { id: 'c', type: 'CALCULATED', label: 'Total', required: false, order: 2, formula: '{gone} + 1' }, // unknown ref
+        { id: 'v', type: 'TEXT', label: 'Lic', required: false, order: 3, visibleWhen: { fieldId: 'v', op: 'eq', value: 'x' } }, // self-ref
+      ],
+    };
     mockPrisma.scheme.findFirst.mockResolvedValue(
-      makeSource({ enrollmentForm: { ...makeSource().enrollmentForm, formSchema: badForm } }),
+      makeSource({ enrollmentForm: { ...makeSource().enrollmentForm, formSchema: oldForm }, metadata: null }),
     );
-    const { schemeData, formData, res } = await runCopy();
-    expect(formData).toBeUndefined();
-    expect(mockPrisma.schemeEnrollmentFormVersion.create).not.toHaveBeenCalled();
-    expect(res.notes.some((n) => /^Enrollment form not copied/.test(n.message))).toBe(true);
+    const { formData, versionData, res } = await runCopy();
+    // Copied as-is (apart from fresh ids), version 1 + snapshot.
+    expect(formData.formSchema.fields).toHaveLength(4);
+    expect(formData.formSchema.fields.map((f: { id: string }) => f.id)).not.toContain('k');
+    expect((formData.formSchema.fields[1] as { geoFenceRequired: boolean }).geoFenceRequired).toBe(true);
+    expect(versionData.version).toBe(1);
+
+    const fix = res.notes.filter((n) => n.kind === 'NEEDS_FIX').map((n) => n.message);
+    expect(fix[0]).toMatch(/copied as it is, but it has 5 problems that must be fixed on the Enrollment form tab before this scheme can be activated/);
+    expect(fix.slice(1)).toEqual([
+      'Field 1 ("Kind"): Dropdown must have at least one option.',
+      'Field 2: geo-fence requirement is only valid on a Camera field.',
+      'Field 3 ("Total"): formula references unknown field id "gone".',
+      'Field 4 ("Lic"): show-when rule cannot depend on itself.',
+      'Capture GPS on submit is on, but the form has no GPS Location field — add one or turn it off.',
+    ]);
+    // No internal property names leak into the admin-facing text.
+    expect(fix.join(' ')).not.toMatch(/visibleWhen|geoFenceRequired|formSchema\.|GPS_POINT|DROPDOWN/);
+  });
+
+  it('fields that shared an id each get their own fresh id (noted)', async () => {
+    const dupForm = {
+      captureGpsOnSubmit: false,
+      requireOtp: false,
+      fields: [
+        { id: 'a', type: 'TEXT', label: 'A', required: false, order: 0 },
+        { id: 'a', type: 'TEXT', label: 'A2', required: false, order: 1 },
+      ],
+    };
+    mockPrisma.scheme.findFirst.mockResolvedValue(makeSource({ enrollmentForm: { ...makeSource().enrollmentForm, formSchema: dupForm }, metadata: null }));
+    const { formData, res } = await runCopy();
+    const ids = formData.formSchema.fields.map((f: { id: string }) => f.id);
+    expect(new Set(ids).size).toBe(2);
+    expect(res.notes.some((n) => n.kind === 'ADJUSTED' && /shared the same internal id \(a\)/.test(n.message))).toBe(true);
+  });
+
+  it('an enabled WhatsApp config whose form fields are missing is copied but switched OFF', async () => {
+    const formWithoutMob = { ...SOURCE_FORM, fields: SOURCE_FORM.fields.filter((f) => f.id !== 'mob') };
+    mockPrisma.scheme.findFirst.mockResolvedValue(
+      makeSource({ enrollmentForm: { ...makeSource().enrollmentForm, formSchema: formWithoutMob } }),
+    );
+    const { schemeData, res } = await runCopy();
     const wa = schemeData.metadata.whatsappConfirm;
     expect(wa.enabled).toBe(false);
     expect(wa.recipient).toEqual({ source: 'FORM_FIELD' });
@@ -412,6 +469,43 @@ describe('Copy scheme — parts create would refuse are left out, loudly', () =>
     const { config, dangling } = remapWhatsappConfirm(SOURCE_WHATSAPP, new Map([['mob', 'fNEW']]));
     expect(dangling).toEqual(['shop']);
     expect((config.recipient as { formFieldId: string }).formFieldId).toBe('fNEW');
+  });
+});
+
+describe('Activation re-validates the stored form (so a copied broken form cannot go live)', () => {
+  const FILTER_OK = { mode: 'FILTER', selfEnrollAllowed: true, frozen: false, filter: { kycApprovedOnly: true } };
+  beforeEach(() => {
+    mockPrisma.scheme.findFirst.mockResolvedValue({ id: 'copy1', clientId: 't1', deletedAt: null });
+    mockPrisma.scheme.update.mockResolvedValue({ id: 'copy1', status: 'ACTIVE' });
+  });
+
+  it('refuses ACTIVE with EVERY form problem listed; nothing is written', async () => {
+    (mockPrisma.scheme as unknown as { findUnique: jest.Mock }).findUnique = jest.fn().mockResolvedValue({ audienceConfig: FILTER_OK });
+    mockPrisma.schemeEnrollmentForm.findUnique.mockResolvedValue({
+      formSchema: {
+        captureGpsOnSubmit: true,
+        requireOtp: false,
+        fields: [{ id: 'k', type: 'DROPDOWN', label: 'Kind', required: true, order: 0, options: [] }],
+      },
+    });
+    const p = service().setStatus(ADMIN, 'copy1', { status: 'ACTIVE' });
+    await expect(p).rejects.toThrow(/Fix the enrollment form before activating \(2 problems\)/);
+    await expect(p).rejects.toThrow(/Dropdown must have at least one option/);
+    await expect(p).rejects.toThrow(/no GPS Location field/);
+    expect(mockPrisma.scheme.update).not.toHaveBeenCalled();
+  });
+
+  it('a valid form still activates (unchanged path)', async () => {
+    (mockPrisma.scheme as unknown as { findUnique: jest.Mock }).findUnique = jest.fn().mockResolvedValue({ audienceConfig: FILTER_OK });
+    mockPrisma.schemeEnrollmentForm.findUnique.mockResolvedValue({ formSchema: SOURCE_FORM });
+    await service().setStatus(ADMIN, 'copy1', { status: 'ACTIVE' });
+    expect(mockPrisma.scheme.update).toHaveBeenCalledWith({ where: { id: 'copy1' }, data: { status: 'ACTIVE' } });
+  });
+
+  it('PAUSE is never blocked by an invalid form', async () => {
+    mockPrisma.schemeEnrollmentForm.findUnique.mockResolvedValue({ formSchema: { fields: [{}] } });
+    await service().setStatus(ADMIN, 'copy1', { status: 'PAUSED' });
+    expect(mockPrisma.scheme.update).toHaveBeenCalled();
   });
 });
 

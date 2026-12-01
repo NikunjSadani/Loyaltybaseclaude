@@ -7,6 +7,7 @@ import { useRouter } from 'next/navigation';
 import { SchemeManager } from '@/components/admin/SchemeManager';
 import { CopySchemeButton, SchemeCopyNotesBanner } from '@/components/admin/CopyScheme';
 import { schemeApi, type CreateSchemeInput } from '@/lib/schemes';
+import type { SchemeRecord } from '@/lib/scheme-types';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Admin scheme detail:
@@ -18,6 +19,7 @@ import { schemeApi, type CreateSchemeInput } from '@/lib/schemes';
 export default function SchemeDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
   const isNew = id === 'new';
+  const [loaded, setLoaded] = useState<SchemeRecord | null>(null);
 
   return (
     <div className="space-y-5 fade-in">
@@ -47,17 +49,21 @@ export default function SchemeDetailPage({ params }: { params: Promise<{ id: str
               className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-gray-200 text-gray-600 rounded-lg hover:bg-gray-50 transition-colors">
               <BarChart3 className="w-3.5 h-3.5" /> Report
             </Link>
-            <CopySchemeButton schemeId={id} />
+            {/* Rendered once the scheme has loaded, so the dialog names it and knows its image. */}
+            {loaded && loaded.id === id && (
+              <CopySchemeButton schemeId={id} schemeName={loaded.name} imageUrl={loaded.imageUrl} />
+            )}
           </div>
         )}
       </div>
 
-      {!isNew && <SchemeCopyNotesBanner schemeId={id} />}
+      {/* Only for a scheme that LOADED (never on a 404 / another tenant's scheme). */}
+      {!isNew && <SchemeCopyNotesBanner schemeId={id} loaded={!!loaded && loaded.id === id} />}
 
       {/* key={id}: copying from this page navigates to the SAME route with a new id — remount the
           manager so no state seeded from the previous scheme (details inputs, WhatsApp draft)
           survives into the copy. */}
-      {isNew ? <CreateSchemeForm /> : <SchemeManager key={id} schemeId={id} />}
+      {isNew ? <CreateSchemeForm /> : <SchemeManager key={id} schemeId={id} onLoaded={setLoaded} />}
     </div>
   );
 }
