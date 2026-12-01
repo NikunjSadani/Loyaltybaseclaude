@@ -15,6 +15,10 @@
  * outlet/partner assignments, actor names (only the ones not yet cached); the status-history pass — one history page
  * read + names per page. Every read runs in ONE REPEATABLE READ snapshot.
  *
+ * PROOF OF DELIVERY (2026-11-30): "POD" + "POD file 1…5" columns. Each uploaded file is a PUBLIC link (no login) valid
+ * 15 days from when THIS file is generated (owner decision) — minted per file at run time, one pods query per page.
+ * The About sheet states the expiry date (IST) and, past Excel's per-sheet hyperlink cap, how many links are text.
+ *
  * NEVER SELECTED: voucherCode, voucherPin, payeePan / panNumber, deliveryName / deliveryPhone / deliveryAddressLine1/2,
  * bank details. The redeemer's phone is masked to its last 4 digits (redemption-report.rows.ts).
  *
@@ -22,6 +26,7 @@
  * BEFORE any byte, exactly like the usage / installed-users exports.
  */
 import { NotFoundException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Prisma } from '@prisma/client';
 import type { JwtPayload } from '../../../common/decorators/current-user.decorator';
 import { istDateTimeCell } from '../../../common/ist-date';
@@ -58,6 +63,9 @@ import {
   type SalesNode,
 } from '../../../reports/redemptions/redemption-report.rows';
 import { redemptionAboutRows } from '../../../reports/redemptions/redemption-report.about';
+import { createPodLinkWriter, podAboutRows, type PodLinkWriter } from '../../../rewards/pod/pod-excel-links';
+import { podViewerKind } from '../../../rewards/pod/pod.helpers';
+import { GifsyRoleService } from '../../../common/rbac/gifsy-role.service';
 import type { ExportKindDef, ExportRunContext } from '../../export-kinds';
 import { EXPORT_PAGE_SIZE, parseQueryDto } from './kind-support';
 
@@ -130,9 +138,65 @@ const HISTORY_SELECT = {
   changedById: true,
   notes: true,
   createdAt: true,
+  // Read only for the back-dated effective time (status-history-effective.ts) — never exported raw.
+  metadata: true,
 } satisfies Prisma.RedemptionStatusHistorySelect;
 
 type Db = Prisma.TransactionClient;
+
+/** Stored params + the SERVER-SET request origin (used for links only in a LOCAL environment; never a client value). */
+type RedemptionExportParams = RedemptionReportParams & { requestOrigin?: string };
+
+/** The JWT secret that signs POD links (ConfigService when the run context provides it, else the process env). */
+function podLinkSecret(ctx: Pick<ExportRunContext, 'moduleRef'>): string | undefined {
+  try {
+    const v = ctx.moduleRef.get(ConfigService, { strict: false })?.get<string>('JWT_SECRET');
+    if (v) return v;
+  } catch {
+    /* no ConfigService in this context — fall back to the env */
+  }
+  return process.env.JWT_SECRET;
+}
+
+/**
+ * May the REQUESTER receive POD links? The SAME rule as the POD endpoints (pod.helpers podViewerKind): a read-only
+ * Gifsy staff member can run this report (reports:read) but must not get public links to files the POD routes would
+ * refuse them. Staff permissions come from GifsyRoleService; unavailable → fail closed (no links).
+ */
+export async function podLinksAllowedFor(ctx: Pick<ExportRunContext, 'moduleRef' | 'user'>): Promise<boolean> {
+  let roles: GifsyRoleService | undefined;
+  try {
+    roles = ctx.moduleRef.get(GifsyRoleService, { strict: false }) ?? undefined;
+  } catch {
+    roles = undefined;
+  }
+  return (await podViewerKind(ctx.user, roles ? (id) => roles!.getPermissions(id) : undefined)) !== null;
+}
+
+/** One POD link writer per workbook — the links' 15 days start NOW (when the file is generated). */
+export async function loadPodLinkWriter(
+  db: Pick<Db, 'clientDomain'>,
+  ctx: Pick<ExportRunContext, 'moduleRef'>,
+  clientId: string,
+  callerOrigin: string,
+  issuedAt: Date,
+  linksAllowed: boolean,
+): Promise<PodLinkWriter> {
+  const rows = await db.clientDomain.findMany({ where: { clientId }, select: { domain: true, isPrimary: true } });
+  return createPodLinkWriter({
+    clientId,
+    callerOrigin,
+    domainRows: Array.isArray(rows) ? rows : [],
+    issuedAt,
+    linksAllowed,
+    secret: () => {
+      const s = podLinkSecret(ctx);
+      // Never write a broken link silently: no secret → the export fails with a clear server error.
+      if (!s) throw new Error('POD links cannot be signed: JWT_SECRET is not configured.');
+      return s;
+    },
+  });
+}
 
 /** Re-pin the tenant from the requester (a stored request can never widen its own scope). */
 function pinned(user: JwtPayload, p: RedemptionReportParams): RedemptionReportParams {
@@ -152,7 +216,7 @@ class Names {
   readonly nameOf = (id: string | null): string => (id ? this.map.get(id) ?? NOT_RECORDED : NOT_RECORDED);
 }
 
-async function run(ctx: ExportRunContext, raw: RedemptionReportParams, out: XlsxStreamWriter): Promise<{ rowCount: number }> {
+async function run(ctx: ExportRunContext, raw: RedemptionExportParams, out: XlsxStreamWriter): Promise<{ rowCount: number }> {
   const p = pinned(ctx.user, raw);
   await assertRedemptionClientKnown(ctx.prisma, ctx.user, p.clientId);
   const where = await resolveRedemptionWhere(ctx.prisma, p);
@@ -179,8 +243,16 @@ async function run(ctx: ExportRunContext, raw: RedemptionReportParams, out: Xlsx
     },
   });
 
-  // 3. The workbook, from one consistent snapshot.
-  return ctx.prisma.$transaction((tx) => runIn(tx, ctx, p, where, out), {
+  // 3. The workbook, from one consistent snapshot. POD links: 15 days from NOW (generation), not from the request.
+  const podLinks = await loadPodLinkWriter(
+    ctx.prisma,
+    ctx,
+    p.clientId,
+    raw.requestOrigin ?? '',
+    new Date(),
+    await podLinksAllowedFor(ctx),
+  );
+  return ctx.prisma.$transaction((tx) => runIn(tx, ctx, p, where, out, podLinks), {
     isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
     maxWait: 10_000,
     timeout: REDEMPTION_EXPORT_TX_TIMEOUT_MS,
@@ -193,6 +265,7 @@ export async function runIn(
   p: RedemptionReportParams,
   where: Prisma.RedemptionOrderWhereInput,
   out: XlsxStreamWriter,
+  podLinks: PodLinkWriter,
 ): Promise<{ rowCount: number }> {
   const clientId = p.clientId;
 
@@ -272,6 +345,18 @@ export async function runIn(
         select: { outletId: true, partnerId: true, salesUserId: true },
       });
       await names.load(db, [...history.map((h) => h.changedById), ...page.map(placedById)]);
+      // Live (not removed) proof-of-delivery files of this page — one query, oldest first; the tenant is re-pinned.
+      const pods = await db.redemptionOrderPod.findMany({
+        where: { orderId: { in: ids }, clientId, removedAt: null },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        select: { id: true, orderId: true },
+      });
+      const podsBy = new Map<string, string[]>();
+      for (const f of pods) {
+        const list = podsBy.get(f.orderId);
+        if (list) list.push(f.id);
+        else podsBy.set(f.orderId, [f.id]);
+      }
 
       const historyBy = new Map<string, HistoryRow[]>();
       for (const h of history) {
@@ -314,6 +399,8 @@ export async function runIn(
           nameOf: names.nameOf,
           hierarchy,
           now: ctx.now,
+          podFileIds: podsBy.get(o.id) ?? [],
+          podLinks,
         });
         await sheet.addRow(cells);
         summary.add(facts);
@@ -366,18 +453,27 @@ export async function runIn(
     asmLabel,
   });
   for (const line of lines) await about.addRow(line);
+  // Every POD link in this file: public, no login, and the exact expiry (IST); plus the link-cap note when reached.
+  for (const line of podAboutRows(podLinks, 'Redemptions')) await about.addRow(line);
 
   return { rowCount: written };
 }
 
-export const REDEMPTION_REPORT_KIND: ExportKindDef<RedemptionReportParams> = {
+/** The server-set origin (ExportsService.storedParams) — kept only when it is a bare http(s) origin. */
+function requestOriginOf(raw: unknown): string | undefined {
+  const v = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>).requestOrigin : undefined;
+  return typeof v === 'string' && /^https?:\/\/[^\s/?#]+$/.test(v) ? v : undefined;
+}
+
+export const REDEMPTION_REPORT_KIND: ExportKindDef<RedemptionExportParams> = {
   kind: 'redemption-report',
   label: 'Redemption report',
   // Same as GET /v1/reports/redemptions/export — the payments-report precedent (no MIS_USER).
   access: { roles: ['GIFSY_ADMIN', 'CLIENT_ADMIN'], permission: 'reports:read' },
   parseParams(raw: unknown, user: JwtPayload) {
     const q = parseQueryDto(RedemptionReportQueryDto, raw);
-    return resolveRedemptionParams(q, user, new Date());
+    const origin = requestOriginOf(raw);
+    return { ...resolveRedemptionParams(q, user, new Date()), ...(origin ? { requestOrigin: origin } : {}) };
   },
   isHeavy: (p) => rangeDays(p) > REDEMPTION_LIGHT_MAX_DAYS,
   describeParams: describeRedemptionParams,

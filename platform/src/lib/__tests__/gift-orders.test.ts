@@ -237,6 +237,33 @@ describe('timeline', () => {
     expect(t[t.length - 1].note).toContain('by Ops');
   });
 
+  it('a back-dated (fulfilment sheet) step shows its effective date and says when it was entered', () => {
+    const now = Date.now();
+    const effective = new Date(now - 10 * 86_400_000).toISOString();
+    const recorded = new Date(now).toISOString();
+    const o = {
+      id: 'o3',
+      status: 'DELIVERED',
+      createdAt: new Date(now - 20 * 86_400_000).toISOString(),
+      statusHistory: [
+        { status: 'CONFIRMED', at: new Date(now - 20 * 86_400_000).toISOString(), recordedAt: null },
+        { status: 'DELIVERED', at: effective, recordedAt: recorded, byName: 'Ops' },
+      ],
+    } as GiftOrderDetail;
+    const t = buildTimeline(o);
+    const delivered = t[t.length - 1];
+    expect(delivered.date).toBe(effective);
+    expect(delivered.note).toContain('by Ops');
+    expect(delivered.note).toContain('date from the fulfilment sheet, entered');
+    expect(t[0].note ?? '').not.toContain('fulfilment sheet');
+    // A step that took its date from the Delivery date says so (not that the sheet gave it a date).
+    const o2 = {
+      ...o,
+      statusHistory: [{ status: 'DISPATCHED', at: effective, recordedAt: recorded, dateOrigin: 'date taken from the Delivery date in the fulfilment sheet' }],
+    } as GiftOrderDetail;
+    expect(buildTimeline(o2)[0].note).toMatch(/^date taken from the Delivery date in the fulfilment sheet, entered /);
+  });
+
   it('falls back to timestamps when no history', () => {
     const o = {
       id: 'o2',

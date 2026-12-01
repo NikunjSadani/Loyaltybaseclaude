@@ -59,6 +59,8 @@ const DEFAULT_FEATURES: Record<FeatureKey, boolean> = {
   salesImport:             false,
   wholesalerPayoutInclActivation: false,
   helpVideos:              false,
+  scratchCards:            false,
+  scratchOnly:             false,
 };
 
 const FEATURE_META: Record<FeatureKey, { label: string; description: string }> = {
@@ -81,6 +83,8 @@ const FEATURE_META: Record<FeatureKey, { label: string; description: string }> =
   salesImport:              { label: 'Sales Import (DMS file)', description: "Upload the distributor invoice-line file to compute importer-owned KPI achievements per month. Leave OFF unless the tenant's column mapping and KPIs are configured." },
   wholesalerPayoutInclActivation: { label: 'Wallet: "Incl. Activation" (wholesalers)', description: 'Show a small "Incl. Activation" line under "Lifetime Payout" on a wholesaler\'s wallet card. Display only; retailers never see it.' },
   helpVideos:               { label: 'Help & videos', description: 'Show a "Help & videos" entry on the sales and partner Profile: short how-to videos with numbered steps. Manage the guides from the Help & videos link at the top of the client page. When off, no entry is shown and the help endpoints refuse.' },
+  scratchCards:             { label: 'Scratch cards module', description: 'Turns on the scratch-card module for this client: staff scratch-card pages and the outlet scratch links. When off, the scratch pages are not available and outlet links stop working.' },
+  scratchOnly:              { label: 'Scratch-only client (hide loyalty modules)', description: 'For a client that uses ONLY scratch cards: staff land on the scratch-card pages and the loyalty menus are hidden. Needs the Scratch cards module ON as well.' },
 };
 
 const STEPS: { key: Step; label: string }[] = [

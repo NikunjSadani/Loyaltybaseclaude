@@ -51,6 +51,14 @@ vi.mock('@/components/auth/require-auth', () => ({
   RequireAuth: ({ children }: { children: React.ReactNode }) => <>{children}</>,
 }));
 
+// Scratch-card landing check (design §7.3 M1): a flag-less tenant (Deoleo/Bajaj) answers false/false — the
+// success path, under which this layout must behave exactly as before. The landing itself is covered by
+// layout-scratch-landing / admin-layout-scratch-landing tests.
+vi.mock('@/lib/scratch-landing', async (orig) => ({
+  ...(await orig<typeof import('@/lib/scratch-landing')>()),
+  useScratchLanding: () => ({ status: 'ready', scratchCards: false, scratchOnly: false, redirectToScratch: false, retry: () => {} }),
+}));
+
 import AdminLayout from '../layout';
 
 const fundLink = () => screen.queryByRole('link', { name: /Fund Reconciliation/ });

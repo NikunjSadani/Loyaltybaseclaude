@@ -715,6 +715,54 @@ describe('GIF — Admin Reward Catalogue + Fulfilment', () => {
     )).toBe(true);
   });
 
+  it('GIF4b: fulfilment upload shows the result NOTICES (e.g. a previous-FY delivery date) next to the row errors', async () => {
+    installFetch((url, init) => {
+      if (url.startsWith('/api/admin/rewards/fulfilment/upload') && init?.method === 'POST') {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({
+            success: true,
+            data: {
+              processed: 2, succeeded: 2, skipped: 0, failed: 0, errors: [], errorsTruncated: false,
+              notices: [
+                { kind: 'PREVIOUS_FY_DELIVERY', row: 4, orderNumber: 'RDM-7', message: "Delivery date 28-03-2026 is in FY 2025-26, so this gift counts in FY 2025-26 for 194R TDS. Check that year's TDS figures." },
+                { kind: 'DISPATCH_FROM_DELIVERY_DATE', row: null, orderNumber: null, count: 2, message: '2 orders had no Dispatch date, so the dispatch was recorded on the Delivery date (RDM-7, RDM-8).' },
+              ],
+              noticesTruncated: false, noticeCount: 2, noticeCounts: { PREVIOUS_FY_DELIVERY: 1, DISPATCH_FROM_DELIVERY_DATE: 2 }, noticeRowCount: 2,
+            },
+          }),
+        });
+      }
+      return undefined;
+    });
+
+    render(<AdminGiftsPage />);
+    await userEvent.click(await screen.findByRole('button', { name: /fulfilment/i }));
+    // The help copy explains the drop-down, the jump and the date columns.
+    expect(screen.getByText(/pick a New Status from the drop-down/i)).toBeInTheDocument();
+    expect(screen.getByText(/Dispatch \/ Delivery date/i)).toBeInTheDocument();
+    // The row limit is stated (mirrors the API's FULFILMENT_MAX_ROWS = 500).
+    expect(screen.getByText(/Upload at most 500 rows at a time/)).toBeInTheDocument();
+
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    await userEvent.upload(fileInput, new File(['x'], 'fulfilment.xlsx'));
+
+    const box = await screen.findByTestId('fulfilment-notices');
+    // A headed panel; only the short summary line is a live region.
+    expect(within(box).getByRole('heading', { name: /Saved — please note/ })).toBeInTheDocument();
+    expect(within(box).getByRole('status')).toHaveTextContent('2 saved rows need a check (3 notes).'); // DISTINCT rows; RDM-7 has two notes
+    // Grouped by kind with counts, previous-FY TDS first; the grouped dispatch line has no row prefix.
+    const groups = within(box).getAllByRole('heading', { level: 4 }).map((h) => h.textContent);
+    expect(groups).toEqual([
+      'Delivery dated in an earlier financial year (194R TDS) (1)',
+      'Dispatch recorded on the Delivery date (2)',
+    ]);
+    expect(box).toHaveTextContent('Row 4 — RDM-7:');
+    expect(box).toHaveTextContent("Delivery date 28-03-2026 is in FY 2025-26, so this gift counts in FY 2025-26 for 194R TDS. Check that year's TDS figures.");
+    expect(within(screen.getByTestId('fulfilment-notices-DISPATCH_FROM_DELIVERY_DATE')).queryByText(/^Row /)).toBeNull();
+    expect(screen.getByText(/All rows processed without errors/)).toBeInTheDocument();
+  });
+
   // ── Cash Payout simplification (UPI + BANK_TRANSFER → one "Cash Payout") ──────
 
   /** A legacy catalogue item whose stored mode is UPI (FIXED cash). */

@@ -57,6 +57,13 @@ import { SiteFooter } from '@/components/layout/site-footer';
 import { AdminRouteGuard } from '@/components/rbac/admin-route-guard';
 import { DownloadsNavBadge } from '@/components/exports/downloads-nav-badge';
 import { NotificationBell } from '@/components/notifications/notification-bell';
+import {
+  useScratchLanding,
+  ScratchLandingFailed,
+  ScratchLandingPending,
+  ScratchRedirecting,
+  SCRATCH_PORTAL_HOME,
+} from '@/lib/scratch-landing';
 
 // All possible nav items — feature flags control which are visible
 const ALL_NAV_ITEMS = [
@@ -271,6 +278,16 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
     }
   }, [assumed, assumedReady, router]);
 
+  // Scratch-card landing (design §7.3 M1, owner D25-1 + OQ-16). A scratch-only tenant's staff go to /scratch/dashboard
+  // and never see these menus; GIFSY_ADMIN / GIFSY_STAFF are exempt (no request — owner Lane B #1). Fail closed: the
+  // menus AND the page stay hidden until the answer (Lane B #3), and a failed check shows a Retry screen. Flag-less
+  // tenants answer false/false → unchanged menus + page.
+  const landing = useScratchLanding();
+  useEffect(() => {
+    if (landing.redirectToScratch) router.replace(SCRATCH_PORTAL_HOME);
+  }, [landing.redirectToScratch, router]);
+  const menusAllowed = landing.status === 'ready' && !landing.redirectToScratch;
+
   function handleLogout() {
     if (typeof window !== 'undefined') {
       localStorage.removeItem('admin_role_demo');
@@ -283,7 +300,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
   // Filter nav items by feature flags AND role
   const navItems = useMemo(
     () =>
-      ALL_NAV_ITEMS.filter((item) => {
+      !menusAllowed ? [] : ALL_NAV_ITEMS.filter((item) => {
         // gifsyOnly items (e.g. Scheme Management) are hidden from CLIENT_ADMIN
         if ((item as { gifsyOnly?: boolean }).gifsyOnly && !adminSession.canManageSchemes) return false;
         // gifsyAdminOnly items (WhatsApp Broadcasts) are owner-only — hidden from GIFSY_STAFF
@@ -326,7 +343,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
         if (!item.featureFlag) return true;
         return !!(features as unknown as Record<string, boolean>)[item.featureFlag];
       }),
-    [features, adminSession.canManageSchemes, adminSession.role, visibilityEnabled, offPortalNavVisible],
+    [menusAllowed, features, adminSession.canManageSchemes, adminSession.role, visibilityEnabled, offPortalNavVisible],
   );
 
   // Auto-expand the parent whose child matches the current path. Scans ALL_NAV_ITEMS (not the
@@ -579,9 +596,18 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
             </div>
           )}
           <RequireAuth allowedRoles={PORTAL_ROLES.admin}>
-            {/* RBAC Option-X P6: a GIFSY_STAFF landing on a route their role lacks sees a
-                clear AccessDenied message instead of a raw 403. INERT for every other role. */}
-            <AdminRouteGuard>{children}</AdminRouteGuard>
+            {landing.status === 'failed' ? (
+              <ScratchLandingFailed onRetry={landing.retry} detail={landing.error} />
+            ) : landing.status === 'pending' ? (
+              /* Lane B #3: no page until the landing check answers (no loyalty flash for a scratch-only user). */
+              <ScratchLandingPending />
+            ) : landing.redirectToScratch ? (
+              <ScratchRedirecting />
+            ) : (
+              /* RBAC Option-X P6: a GIFSY_STAFF landing on a route their role lacks sees a
+                 clear AccessDenied message instead of a raw 403. INERT for every other role. */
+              <AdminRouteGuard>{children}</AdminRouteGuard>
+            )}
           </RequireAuth>
           <SiteFooter />
         </main>

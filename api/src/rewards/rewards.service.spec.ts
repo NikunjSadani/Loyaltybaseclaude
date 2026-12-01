@@ -27,7 +27,7 @@ import {
   UpdateOrderDto, VoucherCancelledWithVendorDto,
 } from './dto/rewards.dto';
 import { validate } from 'class-validator';
-import { parseFulfilmentUploadBuffer } from './rewards-fulfilment.helpers';
+import { FULFILMENT_MAX_ROWS, parseFulfilmentUploadBuffer } from './rewards-fulfilment.helpers';
 
 // Employee Rewards Phase 1 — stub the account dual-write helper (own tests in
 // reward-account.helper.spec.ts) so redeem tests aren't coupled to its internal tx calls.
@@ -1191,7 +1191,8 @@ describe('RewardsService', () => {
       expect(res.tracking.logisticsPartner).toBe('BlueDart'); // courier name IS member-safe
       // The statusHistory SELECT must not request `notes`.
       const call = mockPrisma.redemptionOrder.findFirst.mock.calls[0][0];
-      expect(call.include.statusHistory.select).toEqual({ fromStatus: true, toStatus: true, createdAt: true });
+      // `metadata` is read only for the back-dated effective time and is never returned (asserted below).
+      expect(call.include.statusHistory.select).toEqual({ fromStatus: true, toStatus: true, createdAt: true, metadata: true });
       expect(call.include.statusHistory.select.notes).toBeUndefined();
     });
 
@@ -3789,7 +3790,7 @@ describe('RewardsService', () => {
     it('the bulk fulfilment upload path is blocked too (routes through transitionOrder)', async () => {
       const spy = jest.spyOn(service, 'transitionOrder');
       mockPrisma.redemptionOrder.findFirst
-        .mockResolvedValueOnce({ id: 'o1' })               // upload: resolve the row by orderNumber
+        .mockResolvedValueOnce({ id: 'o1', status: 'CONFIRMED' }) // upload: resolve the row by orderNumber
         .mockResolvedValueOnce(voucherOrder('CONFIRMED')); // transitionOrder read
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const XLSX = require('xlsx');
@@ -4660,7 +4661,7 @@ describe('RewardsService', () => {
         { row: 3, orderNumber: 'RDM-q', message: 'Voucher Code/PIN must be entered as text — format the column as Text and re-type it' },
       ]);
       expect(spy).toHaveBeenCalledTimes(1);
-      expect(spy).toHaveBeenCalledWith(gifsy, 'o1', expect.objectContaining({ voucherCode: 'CARD-2', voucherPin: '0042' }));
+      expect(spy).toHaveBeenCalledWith(gifsy, 'o1', expect.objectContaining({ voucherCode: 'CARD-2', voucherPin: '0042' }), expect.objectContaining({ onNotifyError: expect.any(Function) }));
       spy.mockRestore();
     });
 
@@ -4703,7 +4704,7 @@ describe('RewardsService', () => {
       mockPrisma.redemptionOrder.findFirst.mockResolvedValue({ id: 'o1' });
       const res = await service.uploadFulfilment(gifsy, { buffer, originalname: 'f.xlsx' } as Express.Multer.File);
       expect(res.succeeded).toBe(1);
-      expect(spy).toHaveBeenCalledWith(gifsy, 'o1', expect.objectContaining({ voucherCode: 'CARD-55', voucherPin: '0042' }));
+      expect(spy).toHaveBeenCalledWith(gifsy, 'o1', expect.objectContaining({ voucherCode: 'CARD-55', voucherPin: '0042' }), expect.objectContaining({ onNotifyError: expect.any(Function) }));
       spy.mockRestore();
     });
 
@@ -5736,18 +5737,57 @@ describe('RewardsService', () => {
       ).rejects.toBeInstanceOf(BadRequestException);
     });
 
-    it('memory-safety: caps the error list at 500 (failed keeps the true total)', async () => {
-      mockPrisma.redemptionOrder.findFirst.mockResolvedValue(null); // every row: order not found
-      const rows = Array.from({ length: 510 }, (_, i) => ({ orderNumber: `RDM-${i}` }));
-      const fill = Object.fromEntries(rows.map((_, i) => [i, { 'New Status': 'PROCESSING' }]));
-      const res = await service.uploadFulfilment(gifsy, fileFromRows(rows, fill));
-      expect(res.failed).toBe(510);
-      expect(res.errors).toHaveLength(500);
-      expect(res.errorsTruncated).toBe(true);
+    describe('row limit (FULFILMENT_MAX_ROWS)', () => {
+      it(`${FULFILMENT_MAX_ROWS} data rows are accepted (every row is processed)`, async () => {
+        mockPrisma.redemptionOrder.findFirst.mockResolvedValue(null); // every row: order not found
+        const rows = Array.from({ length: FULFILMENT_MAX_ROWS }, (_, i) => ({ orderNumber: `RDM-${i}` }));
+        const fill = Object.fromEntries(rows.map((_, i) => [i, { 'New Status': 'PROCESSING' }]));
+        const res = await service.uploadFulfilment(gifsy, fileFromRows(rows, fill));
+        expect(res.processed).toBe(FULFILMENT_MAX_ROWS);
+        expect(res.failed).toBe(FULFILMENT_MAX_ROWS);
+        expect(res.errors).toHaveLength(FULFILMENT_MAX_ROWS);
+      });
+
+      it(`${FULFILMENT_MAX_ROWS + 1} data rows are refused (400) BEFORE any order is read or written`, async () => {
+        const tSpy = jest.spyOn(service, 'transitionOrder');
+        const uSpy = jest.spyOn(service, 'updateOrder');
+        const rows = Array.from({ length: FULFILMENT_MAX_ROWS + 1 }, (_, i) => ({ orderNumber: `RDM-${i}` }));
+        const fill = Object.fromEntries(rows.map((_, i) => [i, { 'New Status': 'PROCESSING' }]));
+        const err = await service.uploadFulfilment(gifsy, fileFromRows(rows, fill)).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(BadRequestException);
+        expect((err as Error).message).toBe(
+          `This sheet has ${FULFILMENT_MAX_ROWS + 1} rows. Upload at most ${FULFILMENT_MAX_ROWS} rows at a time — split the sheet and upload each part.`,
+        );
+        expect(mockPrisma.redemptionOrder.findFirst).not.toHaveBeenCalled();
+        expect(mockPrisma.redemptionOrder.updateMany).not.toHaveBeenCalled();
+        expect(tSpy).not.toHaveBeenCalled();
+        expect(uSpy).not.toHaveBeenCalled();
+      });
+
+      it('blank rows and rows with only information-column text do not count; a filled row with no Order Number does', async () => {
+        mockPrisma.redemptionOrder.findFirst.mockResolvedValue(null);
+        const XLSX = require('xlsx');
+        const header = ['Order Number', 'Reward', 'Tracking Number', 'New Status'];
+        const data: string[][] = [
+          ...Array.from({ length: FULFILMENT_MAX_ROWS }, (_, i) => [`RDM-${i}`, 'X', '', 'PROCESSING']),
+          ...Array.from({ length: 30 }, () => ['', '', '', '']), // blank rows
+          ...Array.from({ length: 30 }, () => ['', 'Info only', '', '']), // information column only
+        ];
+        const mk = (rows: string[][]) => {
+          const wb = XLSX.utils.book_new();
+          XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([header, ...rows]), 'Fulfilment');
+          return { buffer: XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer, originalname: 'f.xlsx' } as Express.Multer.File;
+        };
+        expect((await service.uploadFulfilment(gifsy, mk(data))).processed).toBe(FULFILMENT_MAX_ROWS);
+        // One more row with a fill value but no Order Number is a data row → over the limit.
+        await expect(service.uploadFulfilment(gifsy, mk([...data, ['', '', 'TRK-1', '']]))).rejects.toThrow(
+          `This sheet has ${FULFILMENT_MAX_ROWS + 1} rows.`,
+        );
+      });
     });
 
     it('matches orderNumber and calls transitionOrder per row with the row voucher + New Status', async () => {
-      mockPrisma.redemptionOrder.findFirst.mockResolvedValue({ id: 'oid-1' });
+      mockPrisma.redemptionOrder.findFirst.mockResolvedValue({ id: 'oid-1', status: 'CONFIRMED' });
       const spy = jest
         .spyOn(service, 'transitionOrder')
         .mockResolvedValue({ order: { id: 'oid-1' } } as never);
@@ -5768,8 +5808,8 @@ describe('RewardsService', () => {
       expect(spy).toHaveBeenCalledWith(assumedGifsy, 'oid-1', expect.objectContaining({
         toStatus: 'PROCESSING',
         voucherCode: 'GC-XYZ',
-      }));
-      expect(res).toEqual({ processed: 1, succeeded: 1, skipped: 0, failed: 0, errors: [], errorsTruncated: false });
+      }), expect.objectContaining({ expectedFrom: 'CONFIRMED' })); // CAS on the status the row planned from
+      expect(res).toEqual({ processed: 1, succeeded: 1, skipped: 0, failed: 0, errors: [], errorsTruncated: false, notices: [], noticesTruncated: false, noticeCount: 0, noticeCounts: {}, noticeRowCount: 0 });
       spy.mockRestore();
     });
 
@@ -5802,19 +5842,19 @@ describe('RewardsService', () => {
     });
 
     it('skips an all-blank row (no status, no fill) instead of counting it as a change', async () => {
-      mockPrisma.redemptionOrder.findFirst.mockResolvedValue({ id: 'oid-1' });
+      mockPrisma.redemptionOrder.findFirst.mockResolvedValue({ id: 'oid-1', status: 'CONFIRMED' });
       const uSpy = jest.spyOn(service, 'updateOrder').mockResolvedValue({} as never);
 
       const file = fileFromRows([{ orderNumber: 'RDM-1' }], { 0: {} });
       const res = await service.uploadFulfilment(gifsy, file);
 
       expect(uSpy).not.toHaveBeenCalled();
-      expect(res).toEqual({ processed: 1, succeeded: 0, skipped: 1, failed: 0, errors: [], errorsTruncated: false });
+      expect(res).toEqual({ processed: 1, succeeded: 0, skipped: 1, failed: 0, errors: [], errorsTruncated: false, notices: [], noticesTruncated: false, noticeCount: 0, noticeCounts: {}, noticeRowCount: 0 });
       uSpy.mockRestore();
     });
 
     it('a blank New Status routes through the non-status updateOrder path', async () => {
-      mockPrisma.redemptionOrder.findFirst.mockResolvedValue({ id: 'oid-1' });
+      mockPrisma.redemptionOrder.findFirst.mockResolvedValue({ id: 'oid-1', status: 'CONFIRMED' });
       const tSpy = jest.spyOn(service, 'transitionOrder').mockResolvedValue({} as never);
       const uSpy = jest
         .spyOn(service, 'updateOrder')
@@ -5826,7 +5866,7 @@ describe('RewardsService', () => {
       expect(tSpy).not.toHaveBeenCalled();
       expect(uSpy).toHaveBeenCalledWith(gifsy, 'oid-1', expect.objectContaining({
         voucherCode: 'GC-ONLY',
-      }));
+      }), expect.objectContaining({ onNotifyError: expect.any(Function) }));
       expect(res.succeeded).toBe(1);
       tSpy.mockRestore();
       uSpy.mockRestore();
@@ -5836,7 +5876,7 @@ describe('RewardsService', () => {
       // Row 1 unknown (null), row 2 found.
       mockPrisma.redemptionOrder.findFirst
         .mockResolvedValueOnce(null)
-        .mockResolvedValueOnce({ id: 'oid-2' });
+        .mockResolvedValueOnce({ id: 'oid-2', status: 'CONFIRMED' });
       const spy = jest.spyOn(service, 'transitionOrder').mockResolvedValue({} as never);
 
       const file = fileFromRows(
@@ -5850,38 +5890,41 @@ describe('RewardsService', () => {
       expect(res.failed).toBe(1);
       expect(res.errors[0]).toMatchObject({ orderNumber: 'GHOST', message: expect.stringContaining('not found') });
       // The good row still went through.
-      expect(spy).toHaveBeenCalledWith(gifsy, 'oid-2', expect.objectContaining({ toStatus: 'PROCESSING' }));
+      expect(spy).toHaveBeenCalledWith(gifsy, 'oid-2', expect.objectContaining({ toStatus: 'PROCESSING' }), expect.objectContaining({ expectedFrom: 'CONFIRMED' }));
       spy.mockRestore();
     });
 
     it('reports an illegal-edge row in errors without aborting the batch', async () => {
+      // Row 1: a PENDING order can't be dispatched (refused BEFORE any write, naming the allowed steps);
+      // row 2: a transitionOrder refusal is collected too; row 3 still goes through.
       mockPrisma.redemptionOrder.findFirst
-        .mockResolvedValueOnce({ id: 'oid-1' })
-        .mockResolvedValueOnce({ id: 'oid-2' });
+        .mockResolvedValueOnce({ id: 'oid-1', status: 'PENDING' })
+        .mockResolvedValueOnce({ id: 'oid-2', status: 'CONFIRMED' })
+        .mockResolvedValueOnce({ id: 'oid-3', status: 'CONFIRMED' });
       const spy = jest
         .spyOn(service, 'transitionOrder')
-        .mockRejectedValueOnce(new BadRequestException('Illegal status transition: PENDING → DISPATCHED'))
+        .mockRejectedValueOnce(new BadRequestException('Cash redemptions are settled via payout, not the dispatch workflow.'))
         .mockResolvedValueOnce({} as never);
 
       const file = fileFromRows(
-        [{ orderNumber: 'RDM-1' }, { orderNumber: 'RDM-2' }],
-        { 0: { 'New Status': 'DISPATCHED' }, 1: { 'New Status': 'PROCESSING' } },
+        [{ orderNumber: 'RDM-1' }, { orderNumber: 'RDM-2' }, { orderNumber: 'RDM-3' }],
+        { 0: { 'New Status': 'DISPATCHED' }, 1: { 'New Status': 'PROCESSING' }, 2: { 'New Status': 'PROCESSING' } },
       );
       const res = await service.uploadFulfilment(gifsy, file);
 
-      expect(res.processed).toBe(2);
+      expect(res.processed).toBe(3);
       expect(res.succeeded).toBe(1);
-      expect(res.failed).toBe(1);
-      expect(res.errors[0]).toMatchObject({
-        orderNumber: 'RDM-1',
-        message: expect.stringContaining('Illegal status transition'),
-      });
-      expect(spy).toHaveBeenCalledTimes(2); // batch continued to row 2
+      expect(res.failed).toBe(2);
+      expect(res.errors).toEqual([
+        { row: 2, orderNumber: 'RDM-1', message: "Can't move this order to DISPATCHED: it is PENDING; from PENDING it can only go to CANCELLED" },
+        { row: 3, orderNumber: 'RDM-2', message: 'Cash redemptions are settled via payout, not the dispatch workflow.' },
+      ]);
+      expect(spy).toHaveBeenCalledTimes(2); // row 1 never reached transitionOrder; the batch continued
       spy.mockRestore();
     });
 
     it('collects an unknown New Status value without calling transitionOrder', async () => {
-      mockPrisma.redemptionOrder.findFirst.mockResolvedValue({ id: 'oid-1' });
+      mockPrisma.redemptionOrder.findFirst.mockResolvedValue({ id: 'oid-1', status: 'CONFIRMED' });
       const spy = jest.spyOn(service, 'transitionOrder').mockResolvedValue({} as never);
 
       const file = fileFromRows([{ orderNumber: 'RDM-1' }], { 0: { 'New Status': 'WAT' } });

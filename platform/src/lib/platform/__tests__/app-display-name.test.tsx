@@ -20,6 +20,7 @@ import { loyaltyProgrammeLabel } from '@/lib/programme-name';
 let tenantConfig: ClientConfig = DEOLEO_CONFIG;
 vi.mock('@/lib/platform/server', () => ({
   getTenantConfig: async () => tenantConfig,
+  isScratchOnlyTenant: async () => false,
   getBrandStyle: () => '',
 }));
 vi.mock('next/font/google', () => ({ Inter: () => ({ variable: '--font-inter' }) }));

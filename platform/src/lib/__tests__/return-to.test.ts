@@ -44,6 +44,31 @@ describe('returnPathForRole', () => {
     expect(returnPathForRole('/partner/support', 'WHOLESALER')).toBeNull();
     expect(returnPathForRole('/administrator', 'CLIENT_ADMIN')).toBeNull();
   });
+  it('scratch portal: a signed-out deep link into /scratch survives login for exactly the /scratch roles', () => {
+    const deep = '/scratch/setup/outlets?campaign=c1';
+    for (const r of ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR', 'CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN']) {
+      expect(returnPathForRole(deep, r)).toBe(deep);
+      expect(returnPathForRole('/scratch', r)).toBe('/scratch');
+      expect(returnPathForRole('/scratch/dashboard', r)).toBe('/scratch/dashboard');
+    }
+    // No GIFSY_STAFF (OQ-4), no partner / vendor roles; no look-alike prefix.
+    for (const r of ['GIFSY_STAFF', 'WHOLESALER', 'SSS', 'SUB_STOCKIST', 'VENDOR']) expect(returnPathForRole(deep, r)).toBeNull();
+    expect(returnPathForRole('/scratchpad', 'CLIENT_ADMIN')).toBeNull();
+    expect(returnPathForRole('//evil.example/scratch', 'CLIENT_ADMIN')).toBeNull();
+  });
+  it('the other portals are unchanged by the /scratch entry', () => {
+    for (const r of ['CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN', 'GIFSY_STAFF']) {
+      expect(returnPathForRole('/admin/x', r)).toBe('/admin/x');
+      expect(returnPathForRole('/sales/x', r)).toBeNull();
+    }
+    for (const r of ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR']) {
+      expect(returnPathForRole('/sales/x', r)).toBe('/sales/x');
+      expect(returnPathForRole('/admin/x', r)).toBeNull();
+    }
+    for (const r of ['WHOLESALER', 'SSS', 'SUB_STOCKIST']) expect(returnPathForRole('/partner/x', r)).toBeNull();
+    expect(returnPathForRole('/gifsy', 'GIFSY_ADMIN')).toBeNull();
+    expect(returnPathForRole('/vendor/catalogue', 'VENDOR')).toBeNull();
+  });
   it('an unsafe next is never honoured', () => {
     expect(returnPathForRole('//evil.example/admin', 'CLIENT_ADMIN')).toBeNull();
   });

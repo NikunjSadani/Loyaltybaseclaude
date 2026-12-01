@@ -1,6 +1,6 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import type { JwtPayload } from '../../../common/decorators/current-user.decorator';
-import { istDateKey } from '../../../common/ist-date';
+import { istDateKey, istDateTimeCell } from '../../../common/ist-date';
 import type { XlsxCell, XlsxStreamWriter } from '../../../common/xlsx-stream';
 import {
   defaultRedemptionRange,
@@ -10,6 +10,7 @@ import {
 import {
   hierarchyCells,
   hierarchyHeaders,
+  historyRow,
   resolveStages,
   type HistoryRow,
   type LevelDef,
@@ -20,6 +21,10 @@ import { ORDER_SELECT, REDEMPTION_REPORT_KIND } from './redemption-report.kind';
 import { HUBBLE_NO_ORDER_REASON_TEXT, redactFreeText, safeReasonText } from '../../../reports/redemptions/redemption-report.redact';
 import { HUBBLE_NO_ORDER_REFUND_REASON } from '../../../rewards/rewards.service';
 import { ctxFor, readBook, renderKind } from './parity.support-spec';
+import { JwtService } from '@nestjs/jwt';
+import type { HyperlinkCell } from '../../../common/xlsx';
+import { POD_LINK_LIMIT } from '../../../rewards/pod/pod-excel-links';
+import { GifsyRoleService } from '../../../common/rbac/gifsy-role.service';
 
 // ─── Users ──────────────────────────────────────────────────────────────────────────────────────────────────────
 const BAJAJ_ADMIN = { sub: 'ca-b', role: 'CLIENT_ADMIN', clientId: 'bajaj', phone: '', name: 'B admin' } as JwtPayload;
@@ -133,6 +138,8 @@ interface World {
   levels: Row[];
   users: Row[];
   typeConfigs: Row[];
+  pods: Row[];
+  domains: Row[];
 }
 
 const BAJAJ_LEVELS = ['XSR:ISR', 'SO:SO', 'ASM:ASM', 'RSM:SM', 'ZNM:ZH', 'NSM:NSM'];
@@ -158,6 +165,8 @@ function emptyWorld(): World {
       { id: 'u-op', name: 'Operator Olga' },
     ],
     typeConfigs: [{ clientId: 'bajaj', outletTypeId: 'ot-ret', displayName: 'Retailer' }],
+    pods: [],
+    domains: [],
   };
 }
 
@@ -306,6 +315,8 @@ function prismaFor(w: World) {
     salesHierarchyLevel: model(w.levels, calls, 'salesHierarchyLevel'),
     outletTypeClientConfig: model(w.typeConfigs, calls, 'outletTypeClientConfig'),
     user: model(w.users, calls, 'user'),
+    redemptionOrderPod: model(w.pods, calls, 'redemptionOrderPod'),
+    clientDomain: model(w.domains, calls, 'clientDomain'),
     auditLog: { create: audit },
   };
   prisma.$transaction = jest.fn(async (fn: (tx: unknown) => unknown) => fn(prisma));
@@ -338,11 +349,11 @@ function captureWriter() {
   return { w, sheets, order };
 }
 
-async function exportAs(user: JwtPayload, w: World, raw: Row = {}, now = at(24 * 40)) {
+async function exportAs(user: JwtPayload, w: World, raw: Row = {}, now = at(24 * 40), services: Array<[unknown, unknown]> = []) {
   const params = REDEMPTION_REPORT_KIND.parseParams({ ...NOV, ...raw }, user);
   const { prisma, calls, audit } = prismaFor(w);
   const cap = captureWriter();
-  const res = await REDEMPTION_REPORT_KIND.run(ctxFor(user, prisma, [], now), params, cap.w);
+  const res = await REDEMPTION_REPORT_KIND.run(ctxFor(user, prisma, services, now), params, cap.w);
   const rs = cap.sheets.Redemptions;
   const col = (h: string) => rs.headers.indexOf(h);
   const rowOf = (orderNo: string) => rs.rows.find((r) => r[0] === orderNo)!;
@@ -520,7 +531,7 @@ describe('redemption report — never-exported data', () => {
     const head = book.sheets.Redemptions.aoa[0] as string[];
     const row = book.sheets.Redemptions.aoa[1];
     expect(row[head.indexOf('Reward')]).toBe(`'=HYPERLINK("x")`);
-    expect(row[head.indexOf('Proof of delivery')]).toBe('Yes — open');
+    expect(row[head.indexOf('POD')]).toBe('Yes — older link');
   }, 30_000);
 });
 
@@ -579,6 +590,22 @@ describe('redemption report — stage timestamps', () => {
     expect(s.closed).toMatchObject({ at: at(3), by: 'System' });
     expect(s.closedReason).toBe('Cancelled: OTP not completed — replaced by a newer order');
     expect(s.confirmed.when).toBe('—');
+  });
+
+  it('a back-dated (fulfilment sheet) step uses metadata.effectiveAt — matching deliveredAt — not the recording time', () => {
+    const backdated = { ...h('DELIVERED', 300, 'u-op', 'DISPATCHED'), metadata: { effectiveAt: at(40).toISOString(), effectiveAtSource: 'FULFILMENT_SHEET' } };
+    const s = resolveStages(base({ deliveredAt: at(40) }), [h('CONFIRMED', 2, 'u-member'), backdated], names);
+    expect(s.delivered).toMatchObject({ at: at(40), by: 'Operator Olga' });
+    expect(s.enteredCurrentAt).toEqual(at(40));
+    // The "Status history" sheet row: When = effective; Notes say it was back-dated and when it was recorded.
+    const row = historyRow(backdated, 'RDM-1', 'OUT-1', names);
+    expect(row[4]).toBe(istDateTimeCell(at(40)));
+    expect(row[6]).toBe(`Date from the fulfilment sheet — recorded ${istDateTimeCell(at(300))}`);
+    // A normal row is unchanged.
+    expect(historyRow(h('CONFIRMED', 2), 'RDM-1', 'OUT-1', names)[4]).toBe(istDateTimeCell(at(2)));
+    // A step that took its date from the next step's date says so.
+    const inherited = { ...h('DISPATCHED', 300, 'u-op', 'PROCESSING'), metadata: { effectiveAt: at(40).toISOString(), effectiveAtSource: 'INHERITED_FROM_DELIVERY_DATE' } };
+    expect(historyRow(inherited, 'RDM-1', 'OUT-1', names)[6]).toBe(`Date taken from the Delivery date in the fulfilment sheet — recorded ${istDateTimeCell(at(300))}`);
   });
 
   it('a rep-staged order is "Placed by" the rep', () => {
@@ -786,7 +813,7 @@ describe('redemption report — row values, placeholders and audit', () => {
     expect(cell(e, 'Bank reference (UTR)')).toBe('—');
     const b = bare.orderNumber as string;
     expect(cell(b, 'Courier')).toBe('Not recorded');
-    expect(cell(b, 'Proof of delivery')).toBe('No');
+    expect(cell(b, 'POD')).toBe('No POD'); // Delivered physical gift, no proof at all
     expect(cell(b, 'Zone')).toBe('Not set');
     expect(cell(b, 'Programme')).toBe('Not set');
     expect(cell(b, 'Brand')).toBe('Not recorded');
@@ -974,4 +1001,159 @@ describe('redemption report — audit fixes', () => {
     expect(nos[4499]).toBe('BAJAJ-25-4500');
     expect(calls.filter((c) => c === 'redemptionOrder')).toHaveLength(3); // 2,000 + 2,000 + 500
   }, 60_000);
+});
+
+// ─── Proof of delivery (2026-11-30): POD + "POD file 1…5" columns, 15-day public links ─────────────────────────────
+describe('redemption report — proof of delivery columns', () => {
+  const SECRET = 'pod-spec-secret';
+  let prevSecret: string | undefined;
+  beforeAll(() => {
+    prevSecret = process.env.JWT_SECRET;
+    process.env.JWT_SECRET = SECRET;
+  });
+  afterAll(() => {
+    if (prevSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = prevSecret;
+    POD_LINK_LIMIT.perSheet = 60_000;
+  });
+
+  const pod = (w: World, order: Row, id: string, over: Row = {}) =>
+    w.pods.push({ id, orderId: order.id, clientId: 'bajaj', removedAt: null, createdAt: at(30), ...over });
+  const isLink = (v: unknown): v is HyperlinkCell => !!v && typeof v === 'object' && (v as HyperlinkCell).__hyperlink === true;
+  const tokenOf = (target: string) => new URL(target).searchParams.get('token') ?? '';
+
+  it('lists live files as 15-day public links, older typed link separately, removed / other-tenant files never', async () => {
+    const w = emptyWorld();
+    const o = addOrder(w, 'bajaj', { podUrl: 'https://files.example/typed.pdf' });
+    pod(w, o, 'pod-a', { createdAt: at(30) });
+    pod(w, o, 'pod-b', { createdAt: at(31) });
+    pod(w, o, 'pod-removed', { createdAt: at(29), removedAt: at(32) });
+    pod(w, o, 'pod-foreign', { createdAt: at(28), clientId: 'deoleo' }); // a mis-tagged row is never linked
+    const before = Date.now();
+    const { cell, cap } = await exportAs(BAJAJ_ADMIN, w);
+    const n = o.orderNumber as string;
+    expect(cell(n, 'POD')).toBe('Yes — 2 files + older link');
+    const f1 = cell(n, 'POD file 1');
+    const f2 = cell(n, 'POD file 2');
+    expect(isLink(f1) && f1.text).toBe('Open POD file');
+    expect(isLink(f2)).toBe(true);
+    for (const i of [3, 4, 5]) expect(cell(n, `POD file ${i}`)).toBe('—');
+    const legacy = cell(n, 'POD link (older, typed)');
+    expect(isLink(legacy) && legacy.target).toBe('https://files.example/typed.pdf');
+
+    // Each link: the public route on the tenant portal, a podview token for THAT file, expiring 15 days from now.
+    const jwt = new JwtService({});
+    const ids = [f1, f2].map((c) => {
+      const target = (c as HyperlinkCell).target;
+      expect(new URL(target).pathname).toBe('/api/pod/view');
+      const claims = jwt.verify(tokenOf(target), { secret: SECRET, algorithms: ['HS256'] }) as { sub: string; clientId: string; typ: string; exp: number };
+      expect(claims.typ).toBe('podview');
+      expect(claims.clientId).toBe('bajaj');
+      const fifteenDays = 15 * 86_400;
+      expect(claims.exp).toBeGreaterThanOrEqual(Math.floor(before / 1000) + fifteenDays - 1);
+      expect(claims.exp).toBeLessThanOrEqual(Math.floor(Date.now() / 1000) + fifteenDays + 1);
+      return claims.sub;
+    });
+    expect(ids).toEqual(['pod-a', 'pod-b']); // oldest first; removed + foreign never appear
+    const all = JSON.stringify(cap.sheets.Redemptions.rows);
+    expect(all).not.toContain('pod-removed');
+    // About: public, no login, the expiry date in IST.
+    const aboutLine = cap.sheets.About.rows.find((r) => r[0] === 'POD LINKS');
+    expect(String(aboutLine?.[1])).toMatch(/POD links open without login and expire on .+ IST/);
+  });
+
+  it('"No POD" only for a Delivered physical gift with no proof; "—" before delivery and for non-physical orders', async () => {
+    const w = emptyWorld();
+    const delivered = addOrder(w, 'bajaj', { podUrl: null, status: 'DELIVERED' });
+    const dispatched = addOrder(w, 'bajaj', { podUrl: null, status: 'DISPATCHED' });
+    const voucher = addOrder(w, 'bajaj', { podUrl: null, status: 'DELIVERED', redemptionMode: 'GIFT_CARD', fulfilmentChannel: null });
+    const withFile = addOrder(w, 'bajaj', { podUrl: null, status: 'DELIVERED' });
+    pod(w, withFile, 'pod-1');
+    const { cell, cap } = await exportAs(BAJAJ_ADMIN, w);
+    expect(cell(delivered.orderNumber as string, 'POD')).toBe('No POD');
+    expect(cell(dispatched.orderNumber as string, 'POD')).toBe('—');
+    expect(cell(voucher.orderNumber as string, 'POD')).toBe('—');
+    expect(cell(withFile.orderNumber as string, 'POD')).toBe('Yes — 1 file');
+    expect(cell(withFile.orderNumber as string, 'POD link (older, typed)')).toBe('—');
+    for (const r of cap.sheets.Redemptions.rows) for (const v of r) expect(v === '' || v === null || v === undefined).toBe(false);
+  });
+
+  it('past the per-sheet hyperlink cap a link is written as its full address (text) and the About sheet says so', async () => {
+    POD_LINK_LIMIT.perSheet = 1;
+    try {
+      const w = emptyWorld();
+      const o = addOrder(w, 'bajaj', { podUrl: null });
+      pod(w, o, 'pod-1', { createdAt: at(30) });
+      pod(w, o, 'pod-2', { createdAt: at(31) });
+      const { cell, cap } = await exportAs(BAJAJ_ADMIN, w);
+      expect(isLink(cell(o.orderNumber as string, 'POD file 1'))).toBe(true);
+      const second = cell(o.orderNumber as string, 'POD file 2');
+      expect(typeof second).toBe('string');
+      expect(String(second)).toMatch(/\/api\/pod\/view\?token=/);
+      const limit = cap.sheets.About.rows.find((r) => r[0] === 'POD LINK LIMIT');
+      expect(String(limit?.[1])).toMatch(/remaining 1 show the full link address as text/);
+    } finally {
+      POD_LINK_LIMIT.perSheet = 60_000;
+    }
+  });
+
+  it('a non-web typed link is said plainly, never linked', async () => {
+    const w = emptyWorld();
+    const o = addOrder(w, 'bajaj', { podUrl: 'signed copy with courier' });
+    const { cell } = await exportAs(BAJAJ_ADMIN, w);
+    expect(cell(o.orderNumber as string, 'POD')).toBe('Yes — older link');
+    expect(cell(o.orderNumber as string, 'POD link (older, typed)')).toBe('Saved, but not a web link');
+  });
+
+  it('links follow the POD viewer rule: read-only Gifsy staff get "—" + an About line; counts / "No POD" stay', async () => {
+    const w = emptyWorld();
+    const o = addOrder(w, 'bajaj', { podUrl: 'https://files.example/typed.pdf' });
+    pod(w, o, 'pod-a');
+    const none = addOrder(w, 'bajaj', { podUrl: null });
+    const roles = (granted: string[]) => [[GifsyRoleService, { getPermissions: async () => new Set(granted) }]] as Array<[unknown, unknown]>;
+    const READONLY_STAFF = { sub: 'st', role: 'GIFSY_STAFF', clientId: 'bajaj', assumed: true, gifsyRoleId: 'r', phone: '', name: 'S' } as JwtPayload;
+
+    const ro = await exportAs(READONLY_STAFF, w, {}, at(24 * 40), roles(['reports:read']));
+    expect(ro.cell(o.orderNumber as string, 'POD')).toBe('Yes — 1 file + older link');
+    expect(ro.cell(none.orderNumber as string, 'POD')).toBe('No POD');
+    expect(ro.cell(o.orderNumber as string, 'POD file 1')).toBe('—');
+    expect(ro.cell(o.orderNumber as string, 'POD link (older, typed)')).toBe('—');
+    expect(JSON.stringify(ro.cap.sheets.Redemptions.rows)).not.toContain('/api/pod/view');
+    const line = ro.cap.sheets.About.rows.find((r) => r[0] === 'POD LINKS');
+    expect(String(line?.[1])).toMatch(/POD links are omitted for this user/);
+
+    // Staff WITH rewards:manage_orders, and a client admin, get the links.
+    const mgr = await exportAs({ ...READONLY_STAFF, sub: 'st2' } as JwtPayload, w, {}, at(24 * 40), roles(['reports:read', 'rewards:manage_orders']));
+    expect(isLink(mgr.cell(o.orderNumber as string, 'POD file 1'))).toBe(true);
+    const ca = await exportAs(BAJAJ_ADMIN, w);
+    expect(isLink(ca.cell(o.orderNumber as string, 'POD file 1'))).toBe(true);
+    // No role service available → fail closed for staff.
+    const closed = await exportAs({ ...READONLY_STAFF, sub: 'st3' } as JwtPayload, w);
+    expect(closed.cell(o.orderNumber as string, 'POD file 1')).toBe('—');
+  });
+
+  it('non-physical rows read "—" in EVERY POD column, even with files or an older typed link', async () => {
+    const w = emptyWorld();
+    const voucher = addOrder(w, 'bajaj', { redemptionMode: 'GIFT_CARD', fulfilmentChannel: null, podUrl: 'https://files.example/x.pdf' });
+    pod(w, voucher, 'pod-v');
+    const { cell } = await exportAs(BAJAJ_ADMIN, w);
+    for (const h of ['POD', 'POD file 1', 'POD file 2', 'POD file 5', 'POD link (older, typed)']) {
+      expect(cell(voucher.orderNumber as string, h)).toBe('—');
+    }
+  });
+
+  it('the About line says a link stops working once the file is removed', async () => {
+    const w = emptyWorld();
+    addOrder(w, 'bajaj', { podUrl: null });
+    const { cap } = await exportAs(BAJAJ_ADMIN, w);
+    const line = cap.sheets.About.rows.find((r) => r[0] === 'POD LINKS');
+    expect(String(line?.[1])).toMatch(/A link stops working if the file is later removed/);
+  });
+
+  it('the server-set request origin survives parsing (links use it only in a LOCAL environment)', () => {
+    const p = REDEMPTION_REPORT_KIND.parseParams({ ...NOV, requestOrigin: 'https://bajaj.gifsy.in' }, BAJAJ_ADMIN);
+    expect((p as { requestOrigin?: string }).requestOrigin).toBe('https://bajaj.gifsy.in');
+    const bad = REDEMPTION_REPORT_KIND.parseParams({ ...NOV, requestOrigin: 'javascript:alert(1)' }, BAJAJ_ADMIN);
+    expect((bad as { requestOrigin?: string }).requestOrigin).toBeUndefined();
+  });
 });

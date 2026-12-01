@@ -10,6 +10,7 @@
  * member's own tracking tile (partner app) never exposes channel / vendor / supplier ref.
  *
  * Data: GET   /api/admin/gift-orders/:id             (flat detail)
+ *       GET|POST /api/rewards/orders/:id/pod, DELETE …/pod/:podId (proof-of-delivery files — OrderPodPanel)
  *       PATCH /api/admin/gift-orders/:id/fulfilment  (channel / partner / tracking / refs)
  *       POST  /api/admin/gift-orders/:id/transition  (guarded edge-map, incl. RETURNED)
  */
@@ -56,6 +57,8 @@ import {
   fmtPoints,
 } from '@/lib/gift-orders';
 import { redemptionModeLabel } from '@/lib/redemption-mode';
+import { OrderPodPanel } from '@/components/pod/OrderPodPanel';
+import { isPodEligible } from '@/lib/pod';
 
 function formatDate(iso?: string | null): string {
   if (!iso) return '—';
@@ -201,6 +204,10 @@ export default function GiftOrderDetailPage() {
 
           {/* Fulfilment form */}
           <FulfilmentForm order={order} onSaved={() => { showToast('Fulfilment details saved.'); void load(); }} onError={(m) => showToast(m, 'error')} />
+
+          {/* Proof of delivery — files (PDF / JPG / PNG, up to 5). Optional: never blocks Delivered. */}
+          {/* Physical gifts only (owner scope). Re-reads after a status change (canUpload follows the status). */}
+          {isPodEligible(order) && <OrderPodPanel key={order.id} orderId={order.id} audience="portal" refreshKey={order.status} />}
 
           {/* Status transitions */}
           <StatusActions order={order} onDone={(m) => { showToast(m); void load(); }} onError={(m) => showToast(m, 'error')} />

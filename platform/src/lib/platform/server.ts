@@ -8,6 +8,7 @@ import { resolveClientConfig } from './tenant-resolution';
 import {
   ensureWarm,
   getRoutingSnapshot,
+  isScratchOnlySlug,
   refreshIfStale,
   refreshOnMiss,
 } from './tenant-routing-cache';
@@ -59,6 +60,18 @@ export async function getTenantConfig(): Promise<ClientConfig> {
   // fetch fails or the slug is genuinely unknown, the fallback is exactly as before.
   await refreshOnMiss();
   return resolveClientConfig(slug) ?? DEFAULT_CLIENT_CONFIG;
+}
+
+/**
+ * Whether the request's tenant (x-tenant-slug) is a scratch-only client — the ONLY tenant feature
+ * known pre-login (the public routing payload carries just this boolean). Used by the sign-in layout
+ * to swap loyalty marketing copy for scratch-card wording. Reads the snapshot synchronously, so call
+ * it AFTER getTenantConfig() (which warms / SWR-refreshes / miss-refreshes the snapshot). No slug,
+ * no snapshot or an unflagged slug → false (unchanged loyalty wording).
+ */
+export async function isScratchOnlyTenant(): Promise<boolean> {
+  const slug = (await headers()).get('x-tenant-slug');
+  return slug ? isScratchOnlySlug(slug) : false;
 }
 
 /**

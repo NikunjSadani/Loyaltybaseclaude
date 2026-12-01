@@ -15,7 +15,7 @@ vi.mock('next/headers', () => ({
   headers: async () => ({ get: (n: string) => (n === 'x-tenant-slug' ? slugHeader : null) }),
 }));
 
-import { getTenantConfig } from '../server';
+import { getTenantConfig, isScratchOnlyTenant } from '../server';
 import { __resetRoutingCacheForTests, getRoutingSnapshot, refreshIfStale } from '../tenant-routing-cache';
 import { DEFAULT_CLIENT_CONFIG } from '../default-client-config';
 import { CLIENT_REGISTRY } from '../client-registry';
@@ -150,5 +150,41 @@ describe('getTenantConfig — render-path freshness', () => {
     slugHeader = 'gifsy';
     expect(await getTenantConfig()).toBe(DEFAULT_CLIENT_CONFIG);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('isScratchOnlyTenant — sign-in wording switch', () => {
+  const SCRATCH = { slug: 'scratchco', status: 'ACTIVE', domains: ['scratchco.gifsy.in'], branding: { displayName: 'ScratchCo' }, scratchOnly: true };
+
+  it('true only for the header slug of a scratch-only tenant (after getTenantConfig warmed the snapshot)', async () => {
+    fetchMock.mockResolvedValue(body([DEOLEO, BAJAJ, SCRATCH]));
+    slugHeader = 'scratchco';
+    await getTenantConfig();
+    expect(await isScratchOnlyTenant()).toBe(true);
+    for (const s of ['deoleo', 'bajaj', 'ghost', 'gifsy']) {
+      slugHeader = s;
+      expect(await isScratchOnlyTenant()).toBe(false);
+    }
+  });
+
+  it('no slug header / routing fetch failed → false (the legacy loyalty wording)', async () => {
+    slugHeader = null;
+    expect(await isScratchOnlyTenant()).toBe(false);
+    fetchMock.mockRejectedValue(new Error('backend down'));
+    slugHeader = 'scratchco';
+    await getTenantConfig();
+    expect(await isScratchOnlyTenant()).toBe(false);
+  });
+
+  it('a toggle shows after the 60s SWR window (stale render first, fresh on the next)', async () => {
+    slugHeader = 'scratchco';
+    fetchMock.mockResolvedValue(body([{ ...SCRATCH, scratchOnly: undefined }]));
+    await getTenantConfig();
+    expect(await isScratchOnlyTenant()).toBe(false);
+    fetchMock.mockResolvedValue(body([SCRATCH]));
+    now += 61_000;
+    await getTenantConfig(); // kicks the background refresh
+    await settle();
+    expect(await isScratchOnlyTenant()).toBe(true);
   });
 });

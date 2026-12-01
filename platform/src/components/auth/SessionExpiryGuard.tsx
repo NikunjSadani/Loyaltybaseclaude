@@ -13,6 +13,7 @@ import { loginUrlWithNext } from '@/lib/return-to';
  *  - 403 (authenticated but not permitted) is never handled here — RBAC errors surface in-page.
  *  - ONLY same-origin `/api/*` calls, EXCLUDING `/api/auth/*` (the login flow's own 4xx).
  *  - Never when already on an `/auth/*` page (avoids a redirect loop).
+ *  - Never on the public scratch-card outlet pages `/sc/*` (no session by design).
  */
 export function shouldRedirectOnAuth(
   status: number,
@@ -25,6 +26,9 @@ export function shouldRedirectOnAuth(
   if (!url.includes('/api/')) return false;
   if (url.includes('/api/auth/')) return false;
   if (pathname.startsWith('/auth/')) return false;
+  // Scratch-card outlet microsite (design §7.3, owner D25-2): `/sc/<token>` is public — outlets have no session, so
+  // they are never sent to the staff login. (`/scratch`, the staff portal, is NOT exempt — note the trailing slash.)
+  if (pathname.startsWith('/sc/')) return false;
   return true;
 }
 

@@ -13,6 +13,7 @@
  * Data: GET   /api/vendor/orders/:id             (flat detail, incl. delivery PII)
  *       PATCH /api/vendor/orders/:id/fulfilment  (channel / partner / tracking / voucher)
  *       POST  /api/vendor/orders/:id/transition  (PROCESSING/DISPATCHED/DELIVERED only)
+ *       GET|POST /api/vendor/orders/:id/pod      (proof-of-delivery files — OrderPodPanel)
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -45,6 +46,8 @@ import {
   vendorConfirmCopy,
   isBlockedError,
 } from '@/lib/vendor';
+import { OrderPodPanel } from '@/components/pod/OrderPodPanel';
+import { isPodEligible } from '@/lib/pod';
 
 function formatDate(iso?: string | null): string {
   if (!iso) return '—';
@@ -203,6 +206,10 @@ export default function VendorOrderDetailPage() {
             onSaved={() => { showToast('Fulfilment details saved.'); void load(); }}
             onError={(m) => showToast(m, 'error')}
           />
+
+          {/* Proof of delivery — upload files (replaces the old typed POD link; an earlier typed link is still
+              shown, read-only). Available while this order's delivery details are shared with you. */}
+          {isPodEligible(order) && <OrderPodPanel key={order.id} orderId={order.id} audience="vendor" refreshKey={order.status} />}
 
           {/* Status advance (dispatch / deliver only) */}
           <StatusActions

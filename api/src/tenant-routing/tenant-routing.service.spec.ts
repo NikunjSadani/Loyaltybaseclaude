@@ -195,6 +195,42 @@ describe('TenantRoutingService', () => {
     }
   });
 
+  describe('scratchOnly (login-page wording) — the ONLY feature value exposed pre-login', () => {
+    it('adds scratchOnly: true for a tenant whose features.scratchOnly === true, and nothing else from features', async () => {
+      const { prisma, clientFindMany } = makePrisma(
+        [{ id: 'scratchco', status: 'ACTIVE', branding: { displayName: 'S', primaryColor: '#111111' },
+          features: { scratchOnly: true, scratchCards: true, rbacEnforcement: true, msg91AuthKey: 'SECRET' } } as any],
+        [],
+      );
+      const res = await new TenantRoutingService(prisma).getRouting();
+      expect(res.tenants[0]).toEqual({
+        slug: 'scratchco', status: 'ACTIVE', domains: [],
+        branding: { displayName: 'S', primaryColor: '#111111' },
+        scratchOnly: true,
+      });
+      const serialized = JSON.stringify(res);
+      for (const leak of ['scratchCards', 'rbacEnforcement', 'msg91AuthKey', 'SECRET', 'features']) {
+        expect(serialized).not.toContain(leak);
+      }
+      expect(clientFindMany.mock.calls[0][0].select).toEqual({ id: true, status: true, branding: true, features: true });
+    });
+
+    it('OMITS the key (byte-identical tenant entry) for flagless / false / truthy-but-not-true / missing features', async () => {
+      for (const features of [undefined, null, {}, { scratchOnly: false }, { scratchOnly: 'true' }, { scratchOnly: 1 }, { scratchCards: true }, [true]]) {
+        const { prisma } = makePrisma(
+          [{ id: 'deoleo', status: 'ACTIVE', branding: { displayName: 'Deoleo', primaryColor: '#123' }, features } as any],
+          [{ clientId: 'deoleo', domain: 'deoleoloyalty.gifsy.in', isPrimary: true }],
+        );
+        const res = await new TenantRoutingService(prisma).getRouting();
+        expect(res.tenants[0]).not.toHaveProperty('scratchOnly');
+        expect(JSON.stringify(res)).toBe(JSON.stringify({ tenants: [{
+          slug: 'deoleo', status: 'ACTIVE', domains: ['deoleoloyalty.gifsy.in'],
+          branding: { displayName: 'Deoleo', primaryColor: '#123' },
+        }] }));
+      }
+    });
+  });
+
   it('skips the domain query entirely when there are no eligible tenants', async () => {
     const { prisma, domainFindMany } = makePrisma(
       [{ id: 'ghost', status: 'INACTIVE', branding: {} }],

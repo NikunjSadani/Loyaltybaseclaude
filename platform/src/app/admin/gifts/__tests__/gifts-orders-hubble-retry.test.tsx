@@ -28,7 +28,8 @@ const base = {
 const ORDERS = [
   // Unflagged, handed to Hubble, still PROCESSING (the prod incident shape).
   { ...base, id: 'w', orderNumber: 'WAITING', status: 'PROCESSING', voucherProvider: 'Hubble',
-    hubbleHanded: true, hubbleWaitingSince: '2026-11-24T05:15:00.000Z', hubbleLastCheckedAt: new Date(Date.now() - 4 * 60_000).toISOString() },
+    // Relative to now (was a fixed 2026-11-24 date, which crossed the 7-day "needs ops action" line on 2026-12-01).
+    hubbleHanded: true, hubbleWaitingSince: new Date(Date.now() - 2 * 60 * 60_000).toISOString(), hubbleLastCheckedAt: new Date(Date.now() - 4 * 60_000).toISOString() },
   // Flagged stale.
   { ...base, id: 's', orderNumber: 'STALE', status: 'PROCESSING', voucherProvider: 'Hubble',
     hubbleHanded: true, hubbleNeedsReconcile: true, hubbleReconcileReason: 'HUBBLE_STILL_OPEN_STALE' },
@@ -109,7 +110,7 @@ describe('GIFHR — Retry with Hubble visibility', () => {
     installFetch();
     await open();
     const line = within(row('WAITING')).getByTestId('hubble-waiting');
-    expect(line.textContent).toMatch(/^Waiting via API since 24 Nov 2026, 10:45 am · last checked 4 min ago$/i);
+    expect(line.textContent).toMatch(/^Waiting via API since \d{1,2} [A-Z][a-z]{2} \d{4}, \d{1,2}:\d{2} (am|pm) · last checked 4 min ago$/i);
     expect(within(row('STALE')).queryByTestId('hubble-waiting')).not.toBeInTheDocument();
   });
 

@@ -1,4 +1,4 @@
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import type { IncomingMessage, ServerResponse } from 'http';
 import type { Params } from 'nestjs-pino';
 
@@ -16,6 +16,22 @@ import type { Params } from 'nestjs-pino';
  * Secrets are never logged: the `redact` paths below strip auth headers,
  * cookies, API keys, and any otp/password/token/jwt fields from req/res bodies.
  */
+/**
+ * ⚠️ PLATFORM-WIDE (owner-approved 2026-11-30, scratch-card audit): the scratch outlet link token is the SOLE
+ * authority for the public outlet page and travels in the PATH (`/v1/public/scratch/<token>[/…]`, FE `/sc/<token>`),
+ * so a raw request log would hand out working links. Only that one segment is replaced with `[token:<first 6 hex of
+ * sha256(segment)>]` (enough to correlate log lines for one link without revealing it). Any path without a
+ * `/public/scratch/<seg>` or `/sc/<seg>` segment is returned unchanged.
+ */
+const SCRATCH_TOKEN_SEGMENT = /\/(public\/scratch|sc)\/([^/]+)/g;
+export function maskScratchTokenPath(path: string): string {
+  return path.replace(
+    SCRATCH_TOKEN_SEGMENT,
+    (_m, prefix: string, segment: string) =>
+      `/${prefix}/[token:${createHash('sha256').update(segment).digest('hex').slice(0, 6)}]`,
+  );
+}
+
 export function buildLoggerParams(): Params {
   const isProd = process.env.NODE_ENV === 'production';
 
@@ -72,7 +88,7 @@ export function buildLoggerParams(): Params {
           return {
             id: req.id,
             method: req.method,
-            url: rawUrl.split('?')[0],
+            url: maskScratchTokenPath(rawUrl.split('?')[0]),
             userAgent: typeof ua === 'string' ? ua : undefined,
           };
         },

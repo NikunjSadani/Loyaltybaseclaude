@@ -188,6 +188,63 @@ describe('worker — x-edge-secret (S1 trust boundary)', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Ported from cloudflare-worker/worker.test.mjs (2026-12-01) so they run in the platform gate.
+describe('worker — x-edge-client-ip forwarding (scratch-card per-IP limits)', () => {
+  it('secret bound: real IP from cf-connecting-ip is forwarded with the secret; cf-connecting-ip still stripped', async () => {
+    await hit('https://uat-pladisindia.gifsy.in/api/public/scratch/x', { EDGE_SECRET: 's3cret' }, {
+      'cf-connecting-ip': '203.0.113.9',
+    });
+    expect(captured!.headers.get('x-edge-secret')).toBe('s3cret');
+    expect(captured!.headers.get('x-edge-client-ip')).toBe('203.0.113.9');
+    expect(captured!.headers.get('cf-connecting-ip')).toBeNull();
+  });
+
+  it('secret bound: IPv6 client IP is forwarded as-is', async () => {
+    await hit('https://api.gifsy.in/v1/x', { EDGE_SECRET: 's3cret' }, { 'cf-connecting-ip': '2001:db8::1' });
+    expect(captured!.headers.get('x-edge-client-ip')).toBe('2001:db8::1');
+  });
+
+  it('client-sent spoof headers are replaced by the edge values', async () => {
+    await hit('https://deoleoloyalty.gifsy.in/x', { EDGE_SECRET: 'real' }, {
+      'cf-connecting-ip': '198.51.100.7',
+      'x-edge-client-ip': '10.0.0.1',
+      'x-edge-secret': 'forged',
+    });
+    expect(captured!.headers.get('x-edge-secret')).toBe('real');
+    expect(captured!.headers.get('x-edge-client-ip')).toBe('198.51.100.7');
+  });
+
+  it('secret bound but no cf-connecting-ip: spoofed client IP is stripped, none set', async () => {
+    await hit('https://deoleoloyalty.gifsy.in/x', { EDGE_SECRET: 'real' }, { 'x-edge-client-ip': '10.0.0.1' });
+    expect(captured!.headers.get('x-edge-secret')).toBe('real');
+    expect(captured!.headers.get('x-edge-client-ip')).toBeNull();
+  });
+
+  it.each([
+    ['missing', {}],
+    ['empty', { EDGE_SECRET: '' }],
+    ['undefined env', undefined],
+  ] as const)('secret %s: neither header is forwarded (spoofs stripped) and routing still works', async (_label, env) => {
+    const res = await worker.fetch(
+      inbound('https://deoleoloyalty.gifsy.in/x', {
+        headers: {
+          'cf-connecting-ip': '203.0.113.9',
+          'x-edge-client-ip': '10.0.0.1',
+          'x-edge-secret': 'forged',
+        },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(res.status).toBe(200);
+    expect(captured!.url.startsWith(`${FRONTEND_PROD}/x`)).toBe(true);
+    expect(captured!.headers.get('x-edge-secret')).toBeNull();
+    expect(captured!.headers.get('x-edge-client-ip')).toBeNull();
+    expect(captured!.headers.get('cf-connecting-ip')).toBeNull();
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
 describe('worker — Location redirect rewriting', () => {
   it('rewrites a .run.app absolute Location to the public host over https', async () => {
     fetchMock.mockResolvedValueOnce(

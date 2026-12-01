@@ -1,0 +1,309 @@
+/**
+ * Scratch cards — redeem to an outlet (WP-W5): client types, fetch helpers and pure view helpers for
+ *   GET  /api/scratch/redeem/campaigns                                 campaign picker + my held cards per club
+ *   GET  /api/scratch/campaigns/:campaignId/outlets/lookup?code=       (W2 — see lib/scratch/outlets.ts)
+ *   POST /api/scratch/campaigns/:campaignId/redeem/send-otp            {outletCode, mobile}
+ *   POST /api/scratch/campaigns/:campaignId/redeem/verify-otp          {outletCode, mobile, otp} → {otpRef}
+ *   POST /api/scratch/campaigns/:campaignId/redeem/quote               {outletCode, mobile, cumulativeCases}
+ *   POST /api/scratch/campaigns/:campaignId/redeem                     {idempotencyKey, outletCode, outletName?, mobile, otpRef, cumulativeCases}
+ *   GET  /api/scratch/campaigns/:campaignId/redemptions/mine           the rep's own redemptions (cursor)
+ *   POST /api/scratch/redemptions/:redemptionId/resend                 {channels?} — new link, the old one stops
+ * proxied to backend /v1/… (api/src/scratch/redeem). Never throws — every call returns a FundResult whose `message`
+ * is the server's own wording. SALES never receive an amount or the outlet link (design §8.2).
+ */
+import { call, type FundResult } from '@/lib/fund';
+
+export interface RedeemCampaignClub {
+  id: string;
+  name: string;
+  minCases: string;
+  capPerOutlet: number;
+  held: number;
+}
+
+export interface RedeemCampaign {
+  id: string;
+  code: string;
+  name: string;
+  startsAt: string;
+  endsAt: string;
+  live: boolean;
+  closedReason: string | null;
+  outletIdHint: string | null;
+  clubs: RedeemCampaignClub[];
+}
+
+export interface OtpSent {
+  /** false on a test server (fixed test OTP): no SMS was sent — `testMode` + `message` say so. */
+  sent: boolean;
+  /** Test server (fixed test OTP, never prod): the SMS gateway was NOT called (audit 2026-11-30). */
+  testMode?: boolean;
+  /** The server's own wording for a test-server send, e.g. "Test server: no SMS was sent. Enter the fixed test OTP." */
+  message?: string;
+  /** In FULL — owner decision 2026-11-30 (walkthrough #2 F-e): staff see the outlet mobile unmasked. */
+  mobile: string;
+  expiresInSeconds: number;
+  resendAfterSeconds: number;
+}
+
+export interface OtpVerified {
+  verified: boolean;
+  otpRef: string;
+  /** In FULL — owner decision 2026-11-30 (walkthrough #2 F-e): staff see the outlet mobile unmasked. */
+  mobile: string;
+  validForSeconds: number;
+}
+
+export type QuoteRefusal =
+  | 'CASES_DOWN'
+  | 'BELOW_LOWEST_CLUB'
+  | 'OTHER_CLUB'
+  | 'NO_BAND'
+  | 'OUTLET_CAP_REACHED'
+  | 'MOBILE_CAP_REACHED'
+  | 'NOTHING_NEW'
+  | 'NOT_ENOUGH_CARDS';
+
+export interface RedeemQuote {
+  ok: boolean;
+  code: QuoteRefusal | null;
+  message: string | null;
+  club: { id: string; name: string; capPerOutlet: number } | null;
+  cardCount?: number;
+  entitlement?: number;
+  alreadyIssued?: number;
+  mobileIssued?: number;
+  limitedBy?: 'BAND' | 'OUTLET_CAP' | 'MOBILE_CAP';
+  casesBefore?: string;
+  casesAfter?: string;
+  youHold?: number;
+}
+
+/**
+ * The EFFECTIVE delivery status from the server (api/src/scratch/redeem/scratch-delivery-status.ts, design §10A):
+ * SENT = MSG91 accepted it, waiting for the delivery report · NO_REPORT = still no report after 24 h (a problem) ·
+ * SENT_UNTRACKED = accepted, delivery reports were off · SENT_REPORT_GONE = accepted, its report has since been
+ * removed · DELIVERED / READ / FAILED (incl. "accepted but not delivered") come from the delivery receipt.
+ */
+export type MessageStatus =
+  | 'QUEUED'
+  | 'SENT'
+  | 'NO_REPORT'
+  | 'SENT_UNTRACKED'
+  | 'SENT_REPORT_GONE'
+  | 'DELIVERED'
+  | 'READ'
+  | 'FAILED'
+  | 'NOT_CONFIGURED'
+  | 'INVALID_RECIPIENT'
+  | 'NEVER_SENT';
+export type MessageChannel = 'WHATSAPP' | 'SMS';
+
+export interface RedemptionDelivery {
+  channel: MessageChannel;
+  status: MessageStatus;
+  error: string | null;
+  at: string;
+  neverSent: boolean;
+  /** true = MSG91 accepted it but reported it NOT delivered. */
+  deliveryFailed?: boolean;
+}
+
+export interface RedemptionView {
+  id: string;
+  ref: string;
+  createdAt: string;
+  outletCode: string;
+  outletName: string | null;
+  inList: boolean;
+  /** In FULL — owner decision 2026-11-30 (walkthrough #2 F-e): staff see the outlet mobile unmasked. */
+  mobile: string;
+  club: { id: string; name: string };
+  cardCount: number;
+  casesBefore: string;
+  casesAfter: string;
+  outletProgress: 'LINK_SENT' | 'OPENED' | 'UPI_CAPTURED' | 'SCRATCHING' | 'SCRATCHED';
+  linkIssuedAt: string;
+  linkSendCount: number;
+  delivery: RedemptionDelivery[];
+}
+
+export interface MessageOutcome {
+  id: string | null;
+  kind: string;
+  channel: MessageChannel;
+  status: MessageStatus;
+  error: string | null;
+}
+
+export interface RedeemResult {
+  replayed?: boolean;
+  redemption: RedemptionView;
+  messages: MessageOutcome[];
+  allSent: boolean;
+  anySent: boolean;
+  failures: Array<{ channel: MessageChannel; status: MessageStatus; error: string | null }>;
+}
+
+export interface MyRedemptionsPage {
+  items: RedemptionView[];
+  nextCursor: string | null;
+}
+
+const enc = encodeURIComponent;
+const post = <T>(url: string, body: unknown) =>
+  call<T>(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+
+export const scratchRedeemApi = {
+  campaigns: (): Promise<FundResult<{ campaigns: RedeemCampaign[] }>> => call(`/api/scratch/redeem/campaigns`),
+  sendOtp: (campaignId: string, b: { outletCode: string; mobile: string }): Promise<FundResult<OtpSent>> =>
+    post(`/api/scratch/campaigns/${enc(campaignId)}/redeem/send-otp`, b),
+  verifyOtp: (campaignId: string, b: { outletCode: string; mobile: string; otp: string }): Promise<FundResult<OtpVerified>> =>
+    post(`/api/scratch/campaigns/${enc(campaignId)}/redeem/verify-otp`, b),
+  quote: (campaignId: string, b: { outletCode: string; mobile: string; cumulativeCases: string }): Promise<FundResult<RedeemQuote>> =>
+    post(`/api/scratch/campaigns/${enc(campaignId)}/redeem/quote`, b),
+  redeem: (
+    campaignId: string,
+    b: { idempotencyKey: string; outletCode: string; outletName?: string; mobile: string; otpRef: string; cumulativeCases: string },
+  ): Promise<FundResult<RedeemResult>> => post(`/api/scratch/campaigns/${enc(campaignId)}/redeem`, b),
+  mine: (campaignId: string, cursor?: string | null): Promise<FundResult<MyRedemptionsPage>> =>
+    call(`/api/scratch/campaigns/${enc(campaignId)}/redemptions/mine${cursor ? `?cursor=${enc(cursor)}` : ''}`),
+  resend: (redemptionId: string, channels?: MessageChannel[]): Promise<FundResult<Omit<RedeemResult, 'replayed'>>> =>
+    post(`/api/scratch/redemptions/${enc(redemptionId)}/resend`, channels?.length ? { channels } : {}),
+};
+
+// ── pure helpers ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+/** Bare 10-digit Indian mobile (+91 / 0 / spaces tolerated) or null. Mirrors the server rule. */
+export function normaliseMobile(raw: string): string | null {
+  let d = (raw ?? '').replace(/[\s\-()]/g, '');
+  d = d.replace(/^\+?91(?=\d{10}$)/, '').replace(/^0(?=\d{10}$)/, '');
+  return /^[6-9]\d{9}$/.test(d) ? d : null;
+}
+
+/** null = OK; else the reason. Cases: up to 2 decimals, more than 0 (server re-checks). */
+export function casesProblem(raw: string): string | null {
+  const s = (raw ?? '').trim();
+  if (!s) return 'Enter the cumulative cases sold so far.';
+  if (!/^\d{1,8}(\.\d{1,2})?$/.test(s)) return 'Enter a number with up to 2 decimals, e.g. 14.5.';
+  if (Number(s) <= 0) return 'Cumulative cases must be more than 0.';
+  return null;
+}
+
+export const CHANNEL_LABEL: Record<MessageChannel, string> = { WHATSAPP: 'WhatsApp', SMS: 'SMS' };
+
+/** Plain words — "Sent" never implies delivered: only a delivery report says Delivered / Read. */
+export const STATUS_LABEL: Record<MessageStatus, string> = {
+  QUEUED: 'Sending…',
+  SENT: 'Sent — waiting for delivery report',
+  NO_REPORT: 'No delivery report after 24 h',
+  SENT_UNTRACKED: 'Sent — delivery not tracked',
+  SENT_REPORT_GONE: 'Sent — delivery report no longer available',
+  DELIVERED: 'Delivered',
+  READ: 'Read',
+  FAILED: 'Failed',
+  NOT_CONFIGURED: 'Not set up',
+  INVALID_RECIPIENT: 'Bad number',
+  NEVER_SENT: 'Never sent',
+};
+
+/**
+ * Statuses where MSG91 took the message and nothing says it went wrong. NO_REPORT is deliberately NOT here: 24 h with
+ * no delivery report is a problem (Needs attention / Resend), even though the send itself was accepted.
+ */
+export const ACCEPTED_STATUSES: readonly string[] = ['SENT', 'SENT_UNTRACKED', 'SENT_REPORT_GONE', 'DELIVERED', 'READ'];
+
+/** Accepted, but no delivery report can ever confirm it here (tracking was off, or the report was removed). */
+const NO_REPORT_POSSIBLE = ['SENT_UNTRACKED', 'SENT_REPORT_GONE'];
+
+/** Every message went out with delivery tracking off — never promise "the delivery report will arrive" then. */
+export function untrackedOnly(statuses: string[]): boolean {
+  return statuses.length > 0 && statuses.every((s) => NO_REPORT_POSSIBLE.includes(s));
+}
+
+export const UNTRACKED_NOTE = "Delivery reports are not switched on, so delivery can't be confirmed here.";
+
+/** A message status in plain words — an unknown code is spelled out, never shown raw. */
+export function statusLabel(s: string): string {
+  const known = (STATUS_LABEL as Record<string, string>)[s];
+  if (known) return known;
+  const words = s.replace(/[_-]+/g, ' ').trim().toLowerCase();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+/** Status + reason in one line: "Delivered", "Failed — Not delivered: Number blocked", "Sent — waiting for delivery report". */
+export function deliveryText(d: { status: string; error?: string | null }): string {
+  const label = statusLabel(d.status);
+  return d.error && ['FAILED', 'NOT_CONFIGURED', 'INVALID_RECIPIENT', 'NO_REPORT'].includes(d.status) ? `${label} — ${d.error}` : label;
+}
+
+/** Badge colour: green only when delivery is CONFIRMED; blue while waiting; amber while sending; red on any problem. */
+export function deliveryTone(status: string | undefined): 'success' | 'info' | 'warning' | 'danger' | 'default' {
+  if (!status) return 'default';
+  if (status === 'DELIVERED' || status === 'READ') return 'success';
+  if (status === 'SENT' || status === 'SENT_UNTRACKED' || status === 'SENT_REPORT_GONE') return 'info';
+  if (status === 'QUEUED') return 'warning';
+  return 'danger';
+}
+
+export const PROGRESS_LABEL: Record<RedemptionView['outletProgress'], string> = {
+  LINK_SENT: 'Link sent',
+  OPENED: 'Opened',
+  UPI_CAPTURED: 'UPI given',
+  SCRATCHING: 'Scratching',
+  SCRATCHED: 'Scratched',
+};
+
+/**
+ * The result banner (design §6 rule 3): green ONLY when MSG91 accepted every channel; amber when some; red when none.
+ * "Accepted" is not "delivered" — the title says so, and each channel's line gives its real delivery status. Every
+ * failure is named with its reason — nothing is summarised away.
+ */
+export function deliveryBanner(r: Pick<RedeemResult, 'messages' | 'allSent' | 'anySent'>): { tone: 'success' | 'warning' | 'error'; title: string; lines: string[] } {
+  const lines = r.messages.map((m) => `${CHANNEL_LABEL[m.channel]}: ${deliveryText(m)}`);
+  const failed = r.messages.filter((m) => !ACCEPTED_STATUSES.includes(m.status)).map((m) => `${CHANNEL_LABEL[m.channel]}: ${deliveryText(m)}`);
+  if (r.allSent) {
+    const allDelivered = r.messages.length > 0 && r.messages.every((m) => m.status === 'DELIVERED' || m.status === 'READ');
+    return {
+      tone: 'success',
+      title: allDelivered
+        ? 'The link was delivered to the outlet on every channel.'
+        : untrackedOnly(r.messages.map((m) => m.status))
+          ? `The link was sent on every channel. ${UNTRACKED_NOTE}`
+          : 'The link was sent on every channel. Delivery is confirmed only when the delivery report arrives — check “My redemptions”.',
+      lines,
+    };
+  }
+  if (r.anySent) return { tone: 'warning', title: 'The link went out on some channels only.', lines: failed };
+  return { tone: 'error', title: 'The cards are issued, but the link did NOT reach the outlet. Use “Send a new link”.', lines: failed };
+}
+
+/** A redemption still needing attention: any channel failed / not sent / not delivered while the outlet hasn't finished. */
+export function needsResend(v: RedemptionView): boolean {
+  return v.outletProgress !== 'SCRATCHED' && (v.delivery.length === 0 || v.delivery.some((d) => !ACCEPTED_STATUSES.includes(d.status)));
+}
+
+export function newRequestKey(): string {
+  const c = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
+  if (c?.randomUUID) return c.randomUUID();
+  return `k-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+const CAMPAIGN_KEY = 'scratch.redeem.campaign';
+
+/** Remembered campaign choice — a per-viewer convenience only; every failure is ignored by design (never required). */
+export function rememberedCampaign(): string | null {
+  try {
+    return globalThis.localStorage?.getItem(CAMPAIGN_KEY) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function rememberCampaign(id: string): void {
+  try {
+    globalThis.localStorage?.setItem(CAMPAIGN_KEY, id);
+  } catch {
+    /* storage blocked — the picker simply starts empty next time */
+  }
+}

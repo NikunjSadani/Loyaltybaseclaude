@@ -68,4 +68,47 @@ describe('logger.config redaction', () => {
     const props = params().customProps({ headers: {} } as any);
     expect(props).toEqual({ tenantId: null, userId: null, role: null });
   });
+
+  // ⚠️ PLATFORM-WIDE (owner-approved 2026-11-30): the scratch outlet link token is the sole authority for the
+  // public outlet page, and it sits in the PATH — so the serializer masks that one segment. Every other path is
+  // logged byte-for-byte as before.
+  describe('scratch link-token masking', () => {
+    const { createHash } = require('crypto');
+    const ser = (url: string) => params().serializers.req({ id: 'r', method: 'GET', url, headers: {} }).url;
+    const TOKEN = 'AbCdEfGhIjKlMnOpQrStUv';
+    const tag = `[token:${createHash('sha256').update(TOKEN).digest('hex').slice(0, 6)}]`;
+
+    it('masks /v1/public/scratch/<token> and every sub-path, keeping the rest of the path', () => {
+      expect(ser(`/v1/public/scratch/${TOKEN}`)).toBe(`/v1/public/scratch/${tag}`);
+      expect(ser(`/v1/public/scratch/${TOKEN}/reveal`)).toBe(`/v1/public/scratch/${tag}/reveal`);
+      expect(ser(`/v1/public/scratch/${TOKEN}/opened?x=1`)).toBe(`/v1/public/scratch/${tag}/opened`);
+      expect(ser(`/sc/${TOKEN}`)).toBe(`/sc/${tag}`);
+      expect(ser(`/api/public/scratch/${TOKEN}/upi`)).toBe(`/api/public/scratch/${tag}/upi`);
+      expect(JSON.stringify(params().serializers.req({ id: 'r', method: 'POST', url: `/v1/public/scratch/${TOKEN}/upi`, headers: {} }))).not.toContain(TOKEN);
+    });
+
+    it('a junk segment is masked too (never logged raw) — same 6-char tag scheme', () => {
+      expect(ser('/v1/public/scratch/not-a-token')).toMatch(/^\/v1\/public\/scratch\/\[token:[0-9a-f]{6}\]$/);
+    });
+
+    it('REGRESSION: every other path is logged exactly as before', () => {
+      for (const url of [
+        '/v1/scratch/campaigns/c1/redeem',
+        '/v1/scratch/redemptions/r1/resend',
+        '/v1/scratch/me',
+        '/v1/public/branding-assets',
+        '/v1/public/scratch',
+        '/v1/public/scratch/',
+        '/v1/kyc/documents/view',
+        '/v1/disc/abc',
+        '/v1/scratchsc/x',
+        '/v1/auth/send-otp',
+        '/health',
+        '/',
+        '',
+      ]) {
+        expect(ser(url)).toBe(url);
+      }
+    });
+  });
 });
