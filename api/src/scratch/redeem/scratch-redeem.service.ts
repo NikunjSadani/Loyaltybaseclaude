@@ -652,7 +652,13 @@ export class ScratchRedeemService {
     const c = await this.campaign(tx, clientId, campaignId);
     await this.assertLive(tx, clientId, c);
 
-    // 3. Locks in a fixed order: outlet + mobile advisory locks, then the outlet row.
+    // 3. Locks in a fixed order. First the campaign's outlet-upload lock in SHARED mode (owner decision
+    //    2026-12-01, option B): an outlet-list upload confirm holds it EXCLUSIVELY, so a redemption waits the
+    //    few seconds a confirm runs instead of racing it (otherwise one mobile could end up bound to two
+    //    outlets). Redemptions don't block each other on it. Deadlock-free: confirm never locks the campaign
+    //    row, and both sides take this lock before any outlet/mobile lock. Then outlet + mobile advisory locks,
+    //    then the outlet row.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtextextended(${'scratch:outlets-upload:' + campaignId}, 0))`;
     for (const k of redeemLockKeys(campaignId, key, mobile)) {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${k}, 0))`;
     }

@@ -397,6 +397,38 @@ d(`Scratch redemption × real Postgres (W5) [${MODE ?? 'skipped'}]`, () => {
     expect(await prisma.scratchRedemption.count({ where: { campaignId, outlet: { outletCodeKey: '920006' } } })).toBe(1);
   });
 
+  itServer('option B (owner 2026-12-01): a redemption WAITS while an outlet-upload confirm holds the campaign upload lock, then completes', async () => {
+    const mobile = nextMobile();
+    const otp = await verifiedOtp(rep.r1, mobile, '100777');
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let markLocked!: () => void;
+    const locked = new Promise<void>((r) => (markLocked = r));
+    // Stand-in for ScratchOutletsService.confirm: holds the SAME key EXCLUSIVELY inside a transaction.
+    const confirmLike = prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${'scratch:outlets-upload:' + campaignId}, 0))`;
+        markLocked();
+        await gate;
+      },
+      { timeout: 60_000, maxWait: 10_000 },
+    );
+    await locked;
+    let done = false;
+    const pending = submit(rep.r1, '100777', mobile, '25', randomUUID(), otp).then((r) => {
+      done = true;
+      return r;
+    });
+    await new Promise((r) => setTimeout(r, 1500));
+    expect(done).toBe(false); // blocked behind the upload confirm
+    release();
+    await confirmLike;
+    const res = await pending;
+    expect(res.replayed).toBe(false);
+    expect(res.redemption).toMatchObject({ outletCode: '100777', cardCount: 2 });
+    await poolInvariant();
+  });
+
   it('outlet name with a link / phone number is refused before anything is written', async () => {
     const before = await prisma.scratchOutlet.count({ where: { campaignId } });
     const mobile = nextMobile();
