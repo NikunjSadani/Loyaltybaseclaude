@@ -39,7 +39,9 @@ async function main(): Promise<void> {
   const { NestFactory } = await import('@nestjs/core');
   const { ExportsWorkerModule } = await import('./exports-worker.module');
   const { ExportsProcessorService } = await import('./exports-processor.service');
-  const app = await NestFactory.createApplicationContext(ExportsWorkerModule, { bufferLogs: true });
+  const { createWorkerLogger } = await import('../common/logging/worker-logger');
+  // A real logger from the first line (NOT bufferLogs without a flush — that swallowed every "export X FAILED" line).
+  const app = await NestFactory.createApplicationContext(ExportsWorkerModule, { logger: createWorkerLogger() });
   const proc = app.get(ExportsProcessorService);
   const drained = await drainImports(proc, stop);
   const retention = stop.requested ? null : await proc.sweep();

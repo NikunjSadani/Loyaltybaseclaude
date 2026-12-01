@@ -9,7 +9,6 @@
  * Names + mobile numbers leave the system → exactly like the Usage report: 0 rows → 404 (no file, no audit row);
  * otherwise ONE AuditLog row (EXPORT / LOCATION_COMPLIANCE_REPORT) BEFORE any byte.
  */
-import { NotFoundException } from '@nestjs/common';
 import type { JwtPayload } from '../../../common/decorators/current-user.decorator';
 import { istDateTimeCell } from '../../../common/ist-date';
 import { normalizePhoneLast10 } from '../../../common/partner-group.helper';
@@ -26,7 +25,7 @@ import {
   type LocationRow,
   type LocationTotals,
 } from '../../../reports/location/location-compliance-report';
-import type { ExportKindDef, ExportRunContext } from '../../export-kinds';
+import { ExportNothingMatchedException, type ExportKindDef, type ExportRunContext } from '../../export-kinds';
 import { parseQueryDto } from './kind-support';
 
 export const LOCATION_REPORT_HEADERS = [
@@ -111,7 +110,7 @@ export function locationAboutRows(report: LocationReport, p: LocationParams, now
 async function run(ctx: ExportRunContext, p: LocationParams, out: XlsxStreamWriter): Promise<{ rowCount: number }> {
   const clientId = requireLocationTenant(ctx.user?.clientId);
   const report = await buildLocationReport(ctx.prisma, clientId, p, ctx.now);
-  if (!report.rows.length) throw new NotFoundException(LOCATION_REPORT_NONE_MESSAGE);
+  if (!report.rows.length) throw new ExportNothingMatchedException(LOCATION_REPORT_NONE_MESSAGE);
 
   await ctx.prisma.auditLog.create({
     data: {

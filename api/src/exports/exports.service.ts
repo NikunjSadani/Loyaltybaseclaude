@@ -21,7 +21,7 @@ import { createXlsxStreamWriter } from '../common/xlsx-stream';
 import { PrismaService } from '../prisma/prisma.service';
 import { StorageService } from '../storage/storage.service';
 import { ExportAccessChecker } from './export-access';
-import type { AnyExportKind } from './export-kinds';
+import { httpErrorText, type AnyExportKind } from './export-kinds';
 import { actorOf, userFromActor } from './exports-actor';
 import {
   EXPORT_ALREADY_QUEUED_MESSAGE,
@@ -93,14 +93,6 @@ export function externalOrigin(req?: Pick<Request, 'headers'> | null): string {
   const own = first(header('host'));
   const host = fwd && trustedForwardedHost(fwd) ? fwd : own && HOST_RE.test(own) ? own : 'localhost';
   return `${proto}://${host}`;
-}
-
-/** The person-readable message of an HttpException (same rule as AllExceptionsFilter: arrays joined). */
-function httpErrorText(e: HttpException): string {
-  const body = e.getResponse();
-  if (typeof body === 'string') return body;
-  const msg = (body as { message?: string | string[]; error?: string }).message;
-  return Array.isArray(msg) ? msg.join(', ') : (msg ?? (body as { error?: string }).error ?? e.message);
 }
 
 function attachment(fileName: string): string {

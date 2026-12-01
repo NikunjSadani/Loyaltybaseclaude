@@ -5,8 +5,8 @@ import * as XLSX from 'xlsx';
 import type { PrismaService } from '../prisma/prisma.service';
 import { WorkerStop, drainImports } from '../sales-import/ingest/worker-stop';
 import type { StorageService } from '../storage/storage.service';
-import { ConflictException } from '@nestjs/common';
-import { ExportRefusedException, type AnyExportKind, type ExportRunContext } from './export-kinds';
+import { ConflictException, Logger, NotFoundException } from '@nestjs/common';
+import { ExportNothingMatchedException, ExportRefusedException, type AnyExportKind, type ExportRunContext } from './export-kinds';
 import {
   EXPORT_FAILED_MESSAGE,
   EXPORT_GAVE_UP_MESSAGE,
@@ -147,6 +147,29 @@ describe('ExportsProcessorService.processClaimed', () => {
     const other = setup(makeKind(async () => { throw new ConflictException('internal detail'); }));
     await other.proc.processClaimed(claimed());
     expect(other.prisma.exportRequest.updateMany.mock.calls.at(-1)![0].data).toMatchObject({ status: 'FAILED', error: EXPORT_FAILED_MESSAGE });
+  });
+
+  it('a 0-row answer (ExportNothingMatchedException, 404) → FAILED with ITS message ("0 … matched"), not the generic one', async () => {
+    const msg = '0 redemptions matched these filters.';
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    try {
+      const { proc, prisma } = setup(makeKind(async () => { throw new ExportNothingMatchedException(msg); }));
+      expect(await proc.processClaimed(claimed())).toBe('finished');
+      expect(prisma.exportRequest.updateMany.mock.calls.at(-1)![0].data).toMatchObject({ status: 'FAILED', error: msg });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(`REFUSED: ${msg}`));
+      expect(error).not.toHaveBeenCalled();
+      // Still a 404 for the instant (API) path and for callers that check NotFoundException.
+      expect(new ExportNothingMatchedException(msg)).toBeInstanceOf(NotFoundException);
+      // A plain NotFoundException stays opt-out (generic message + an error log with the stack).
+      const plain = setup(makeKind(async () => { throw new NotFoundException('row x missing'); }));
+      await plain.proc.processClaimed(claimed());
+      expect(plain.prisma.exportRequest.updateMany.mock.calls.at(-1)![0].data).toMatchObject({ status: 'FAILED', error: EXPORT_FAILED_MESSAGE });
+      expect(error).toHaveBeenCalledWith(expect.stringContaining('FAILED: NotFoundException: row x missing'));
+    } finally {
+      warn.mockRestore();
+      error.mockRestore();
+    }
   });
 
   it('unknown kind → FAILED; attempts over the limit → FAILED (gave up), report never run', async () => {

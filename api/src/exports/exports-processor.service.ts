@@ -7,7 +7,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { SQL_NOW_UTC } from '../sales-import/sql-time';
 import type { RunOutcome, WorkerStop } from '../sales-import/ingest/worker-stop';
 import { StorageService } from '../storage/storage.service';
-import { ExportRefusedException, type AnyExportKind } from './export-kinds';
+import { exportRefusalMessage, type AnyExportKind } from './export-kinds';
 import { userFromActor } from './exports-actor';
 import { claimNextExport } from './exports-claim';
 import { EXPORT_RETENTION_DAYS } from './exports.contract';
@@ -211,10 +211,13 @@ export class ExportsProcessorService {
         await this.release(row, Date.now() - claimedAt >= EXPORT_STOP_RESTORES_ATTEMPT_WITHIN_MS);
         return 'released';
       }
-      // A kind's DELIBERATE refusal (ExportRefusedException) shows its own plain message on the Downloads page.
-      if (e instanceof ExportRefusedException) {
-        this.logger.warn(`export ${row.id} (${row.kind}) REFUSED: ${e.message}`);
-        return (await this.finish(row, { status: 'FAILED', error: e.message })) ? 'finished' : 'superseded';
+      // A kind's DELIBERATE answer (opt-in: ExportRefusedException, or ExportNothingMatchedException — e.g. "0
+      // redemptions matched these filters.") shows its own plain message on the Downloads page, as the instant path
+      // does. Anything else gets the generic message (and an error log with the stack).
+      const refusal = exportRefusalMessage(e);
+      if (refusal !== null) {
+        this.logger.warn(`export ${row.id} (${row.kind}) REFUSED: ${refusal}`);
+        return (await this.finish(row, { status: 'FAILED', error: refusal })) ? 'finished' : 'superseded';
       }
       this.logger.error(`export ${row.id} (${row.kind}) FAILED: ${(e as Error).stack ?? (e as Error).message}`);
       return (await this.finish(row, { status: 'FAILED', error: EXPORT_FAILED_MESSAGE })) ? 'finished' : 'superseded';

@@ -6,8 +6,9 @@
  * config, never from the caller's host (an operator request can arrive via localhost or a raw
  * `*.run.app` origin, which says nothing about staging vs prod):
  *   1. TENANT_LINK_ENV = staging | production | local (explicit override);
- *   2. Cloud Run's K_SERVICE: a service name containing "staging" (gifsy-api-staging) → staging,
- *      any other Cloud Run service → production;
+ *   2. Cloud Run's K_SERVICE (a service) or CLOUD_RUN_JOB (a job — e.g. the gifsy-exports[-staging] Downloads
+ *      worker, which has no K_SERVICE): a name containing "staging" (gifsy-api-staging, gifsy-exports-staging) →
+ *      staging, any other Cloud Run service / job → production;
  *   3. the database name in DATABASE_URL: gifsy_staging → staging, gifsy_prod → production
  *      (the same positive DB check the fixed-OTP gate uses);
  *   4. NODE_ENV !== 'production' → local; otherwise production.
@@ -28,7 +29,9 @@ function platformDomain(env: Env): string {
 export function linkEnvironment(env: Env = process.env): LinkEnvironment {
   const explicit = (env.TENANT_LINK_ENV ?? '').trim().toLowerCase();
   if (explicit === 'staging' || explicit === 'production' || explicit === 'local') return explicit;
-  const service = (env.K_SERVICE ?? '').trim().toLowerCase();
+  // A Cloud Run SERVICE sets K_SERVICE; a Cloud Run JOB sets CLOUD_RUN_JOB instead (never K_SERVICE). Without the job
+  // check the staging Downloads worker fell through to NODE_ENV=production and wrote PROD hosts into staging files.
+  const service = (env.K_SERVICE ?? '').trim().toLowerCase() || (env.CLOUD_RUN_JOB ?? '').trim().toLowerCase();
   if (service) return service.includes('staging') ? 'staging' : 'production';
   const db = env.DATABASE_URL ?? '';
   if (/\/gifsy_staging\b/.test(db)) return 'staging';

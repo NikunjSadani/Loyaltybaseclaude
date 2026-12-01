@@ -33,7 +33,7 @@
  * Audit granularity (L8, accepted): one audit row per BUILT file. A download that is built but then not saved by the
  * browser (client closes the tab mid-stream) is still audited — the record errs on the side of "may have left".
  */
-import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import type { UserRole } from '@prisma/client';
 import { istDateTimeCell } from '../../../common/ist-date';
 import { rungDisplayLabel } from '../../../common/hierarchy-labels';
@@ -45,7 +45,7 @@ import {
   type InstalledUsersRoleGroup,
 } from '../../../push/dto/push.dto';
 import { tenantInstallWhere } from '../../../push/pwa-adoption.service';
-import type { ExportKindDef, ExportRunContext } from '../../export-kinds';
+import { ExportNothingMatchedException, type ExportKindDef, type ExportRunContext } from '../../export-kinds';
 import type { XlsxCell, XlsxStreamWriter } from '../../../common/xlsx-stream';
 import { parseQueryDto } from './kind-support';
 import {
@@ -380,7 +380,7 @@ async function run(ctx: ExportRunContext, p: InstalledUsersParams, out: XlsxStre
   const { rows, fullAreas, area } = await buildRows(ctx, clientId, p);
 
   // 2. Nobody matched → an honest "0 users" answer instead of an empty file (no personal data → no audit row).
-  if (!rows.length || !area) throw new NotFoundException(INSTALLED_USERS_NONE_MESSAGE);
+  if (!rows.length || !area) throw new ExportNothingMatchedException(INSTALLED_USERS_NONE_MESSAGE);
 
   // 3. Audit BEFORE any byte leaves: who, which tenant, exactly how many rows, which filters. A failure here rejects
   //    the run before the workbook is started, so the caller gets an error response and no file.

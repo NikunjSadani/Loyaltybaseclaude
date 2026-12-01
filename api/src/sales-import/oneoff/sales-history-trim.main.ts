@@ -72,7 +72,9 @@ async function main(): Promise<void> {
   const { SalesKpiDefService } = await import('../kpi/sales-kpi-def.service');
   const { parseStoredFile } = await import('../ingest/stored-file-parse');
   const { rebuildMonthDays } = await import('./sales-day-rebuild');
-  const app = await NestFactory.createApplicationContext(SalesImportWorkerModule, { bufferLogs: true });
+  const { createWorkerLogger } = await import('../../common/logging/worker-logger');
+  // A real logger from the first line (NOT bufferLogs without a flush — that swallowed every Nest log line).
+  const app = await NestFactory.createApplicationContext(SalesImportWorkerModule, { logger: createWorkerLogger() });
   try {
     const prisma = app.get(PrismaService);
     const database = await assertDatabase(prisma, process.env.TRIM_TARGET_DB);
