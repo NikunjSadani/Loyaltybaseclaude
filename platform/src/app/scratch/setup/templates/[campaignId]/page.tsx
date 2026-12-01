@@ -71,9 +71,10 @@ const list = (s: string) => s.split(',').map((x) => x.trim()).filter(Boolean);
 /** Builds the settings object — empty sections are left out (the server reports what switch-on still needs). */
 function toSettings(f: FormState): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  // Untouched default is left out — the outlet page then keeps following the default gradient.
-  const isDefault = f.from.toUpperCase() === DEFAULT_GRADIENT.from && f.to.toUpperCase() === DEFAULT_GRADIENT.to;
-  if (f.gradientSaved || !isDefault) out.gradient = { from: f.from, to: f.to };
+  // Always saved — even the untouched default. Switch-on readiness requires a saved gradient
+  // (campaign-settings.ts), so leaving the default out made "keep the default colours" impossible
+  // to switch on (found in the 2026-12-01 staging walkthrough).
+  out.gradient = { from: f.from, to: f.to };
   if (f.productLabel.trim()) out.productLabel = f.productLabel.trim();
   if (f.termsUrl.trim()) out.termsUrl = f.termsUrl.trim();
   if (f.payoutPromiseText.trim()) out.payoutPromiseText = f.payoutPromiseText.trim();

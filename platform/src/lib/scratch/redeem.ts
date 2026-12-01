@@ -79,7 +79,24 @@ export interface RedeemQuote {
   youHold?: number;
 }
 
-export type MessageStatus = 'QUEUED' | 'SENT' | 'FAILED' | 'NOT_CONFIGURED' | 'INVALID_RECIPIENT' | 'NEVER_SENT';
+/**
+ * The EFFECTIVE delivery status from the server (api/src/scratch/redeem/scratch-delivery-status.ts, design §10A):
+ * SENT = MSG91 accepted it, waiting for the delivery report · NO_REPORT = still no report after 24 h (a problem) ·
+ * SENT_UNTRACKED = accepted, delivery reports were off · SENT_REPORT_GONE = accepted, its report has since been
+ * removed · DELIVERED / READ / FAILED (incl. "accepted but not delivered") come from the delivery receipt.
+ */
+export type MessageStatus =
+  | 'QUEUED'
+  | 'SENT'
+  | 'NO_REPORT'
+  | 'SENT_UNTRACKED'
+  | 'SENT_REPORT_GONE'
+  | 'DELIVERED'
+  | 'READ'
+  | 'FAILED'
+  | 'NOT_CONFIGURED'
+  | 'INVALID_RECIPIENT'
+  | 'NEVER_SENT';
 export type MessageChannel = 'WHATSAPP' | 'SMS';
 
 export interface RedemptionDelivery {
@@ -88,6 +105,8 @@ export interface RedemptionDelivery {
   error: string | null;
   at: string;
   neverSent: boolean;
+  /** true = MSG91 accepted it but reported it NOT delivered. */
+  deliveryFailed?: boolean;
 }
 
 export interface RedemptionView {
@@ -173,14 +192,36 @@ export function casesProblem(raw: string): string | null {
 
 export const CHANNEL_LABEL: Record<MessageChannel, string> = { WHATSAPP: 'WhatsApp', SMS: 'SMS' };
 
+/** Plain words — "Sent" never implies delivered: only a delivery report says Delivered / Read. */
 export const STATUS_LABEL: Record<MessageStatus, string> = {
   QUEUED: 'Sending…',
-  SENT: 'Sent',
+  SENT: 'Sent — waiting for delivery report',
+  NO_REPORT: 'No delivery report after 24 h',
+  SENT_UNTRACKED: 'Sent — delivery not tracked',
+  SENT_REPORT_GONE: 'Sent — delivery report no longer available',
+  DELIVERED: 'Delivered',
+  READ: 'Read',
   FAILED: 'Failed',
   NOT_CONFIGURED: 'Not set up',
   INVALID_RECIPIENT: 'Bad number',
   NEVER_SENT: 'Never sent',
 };
+
+/**
+ * Statuses where MSG91 took the message and nothing says it went wrong. NO_REPORT is deliberately NOT here: 24 h with
+ * no delivery report is a problem (Needs attention / Resend), even though the send itself was accepted.
+ */
+export const ACCEPTED_STATUSES: readonly string[] = ['SENT', 'SENT_UNTRACKED', 'SENT_REPORT_GONE', 'DELIVERED', 'READ'];
+
+/** Accepted, but no delivery report can ever confirm it here (tracking was off, or the report was removed). */
+const NO_REPORT_POSSIBLE = ['SENT_UNTRACKED', 'SENT_REPORT_GONE'];
+
+/** Every message went out with delivery tracking off — never promise "the delivery report will arrive" then. */
+export function untrackedOnly(statuses: string[]): boolean {
+  return statuses.length > 0 && statuses.every((s) => NO_REPORT_POSSIBLE.includes(s));
+}
+
+export const UNTRACKED_NOTE = "Delivery reports are not switched on, so delivery can't be confirmed here.";
 
 /** A message status in plain words — an unknown code is spelled out, never shown raw. */
 export function statusLabel(s: string): string {
@@ -188,6 +229,21 @@ export function statusLabel(s: string): string {
   if (known) return known;
   const words = s.replace(/[_-]+/g, ' ').trim().toLowerCase();
   return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+/** Status + reason in one line: "Delivered", "Failed — Not delivered: Number blocked", "Sent — waiting for delivery report". */
+export function deliveryText(d: { status: string; error?: string | null }): string {
+  const label = statusLabel(d.status);
+  return d.error && ['FAILED', 'NOT_CONFIGURED', 'INVALID_RECIPIENT', 'NO_REPORT'].includes(d.status) ? `${label} — ${d.error}` : label;
+}
+
+/** Badge colour: green only when delivery is CONFIRMED; blue while waiting; amber while sending; red on any problem. */
+export function deliveryTone(status: string | undefined): 'success' | 'info' | 'warning' | 'danger' | 'default' {
+  if (!status) return 'default';
+  if (status === 'DELIVERED' || status === 'READ') return 'success';
+  if (status === 'SENT' || status === 'SENT_UNTRACKED' || status === 'SENT_REPORT_GONE') return 'info';
+  if (status === 'QUEUED') return 'warning';
+  return 'danger';
 }
 
 export const PROGRESS_LABEL: Record<RedemptionView['outletProgress'], string> = {
@@ -199,21 +255,32 @@ export const PROGRESS_LABEL: Record<RedemptionView['outletProgress'], string> = 
 };
 
 /**
- * The result banner (design §6 rule 3): green ONLY when every channel really sent; amber when some sent; red when
- * none did. Every failure is named with its reason — nothing is summarised away.
+ * The result banner (design §6 rule 3): green ONLY when MSG91 accepted every channel; amber when some; red when none.
+ * "Accepted" is not "delivered" — the title says so, and each channel's line gives its real delivery status. Every
+ * failure is named with its reason — nothing is summarised away.
  */
 export function deliveryBanner(r: Pick<RedeemResult, 'messages' | 'allSent' | 'anySent'>): { tone: 'success' | 'warning' | 'error'; title: string; lines: string[] } {
-  const lines = r.messages
-    .filter((m) => m.status !== 'SENT')
-    .map((m) => `${CHANNEL_LABEL[m.channel]}: ${statusLabel(m.status)}${m.error ? ` — ${m.error}` : ''}`);
-  if (r.allSent) return { tone: 'success', title: 'The link was sent to the outlet on every channel.', lines: [] };
-  if (r.anySent) return { tone: 'warning', title: 'The link reached the outlet on some channels only.', lines };
-  return { tone: 'error', title: 'The cards are issued, but the link did NOT reach the outlet. Use “Send a new link”.', lines };
+  const lines = r.messages.map((m) => `${CHANNEL_LABEL[m.channel]}: ${deliveryText(m)}`);
+  const failed = r.messages.filter((m) => !ACCEPTED_STATUSES.includes(m.status)).map((m) => `${CHANNEL_LABEL[m.channel]}: ${deliveryText(m)}`);
+  if (r.allSent) {
+    const allDelivered = r.messages.length > 0 && r.messages.every((m) => m.status === 'DELIVERED' || m.status === 'READ');
+    return {
+      tone: 'success',
+      title: allDelivered
+        ? 'The link was delivered to the outlet on every channel.'
+        : untrackedOnly(r.messages.map((m) => m.status))
+          ? `The link was sent on every channel. ${UNTRACKED_NOTE}`
+          : 'The link was sent on every channel. Delivery is confirmed only when the delivery report arrives — check “My redemptions”.',
+      lines,
+    };
+  }
+  if (r.anySent) return { tone: 'warning', title: 'The link went out on some channels only.', lines: failed };
+  return { tone: 'error', title: 'The cards are issued, but the link did NOT reach the outlet. Use “Send a new link”.', lines: failed };
 }
 
-/** A redemption still needing attention: any channel not SENT while the outlet hasn't finished. */
+/** A redemption still needing attention: any channel failed / not sent / not delivered while the outlet hasn't finished. */
 export function needsResend(v: RedemptionView): boolean {
-  return v.outletProgress !== 'SCRATCHED' && (v.delivery.length === 0 || v.delivery.some((d) => d.status !== 'SENT'));
+  return v.outletProgress !== 'SCRATCHED' && (v.delivery.length === 0 || v.delivery.some((d) => !ACCEPTED_STATUSES.includes(d.status)));
 }
 
 export function newRequestKey(): string {

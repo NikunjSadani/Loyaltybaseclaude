@@ -37,7 +37,7 @@ const meOf = (over: Partial<ScratchMe>): ScratchMe => ({
 const row = (over: Partial<ScratchTxRow> = {}): ScratchTxRow => ({
   id: 'r1', ref: 'SC-DIW-000001', createdAt: '2026-12-01T05:00:00.000Z', outletCode: '123456', outletName: 'Sharma Stores', inList: false,
   outletMobile: '9876543210', club: { id: 'club1', name: 'Gold' }, cardCount: 2, casesBefore: '0', casesAfter: '12.5', outletProgress: 'SCRATCHING',
-  firstOpenedAt: null, upiCaptured: true, scratchCompletedAt: null, linkIssuedAt: '2026-12-01T05:00:00.000Z', linkSendCount: 1, zoneKey: 'NORTH',
+  firstOpenedAt: null, upiCaptured: true, scratchCompletedAt: null, linkIssuedAt: '2026-12-01T05:00:00.000Z', linkSendCount: 1, zoneKey: 'su-znm-n', zoneLabel: 'Test ZNM North · PLD-ZNM',
   redeemedBy: { id: 'su1', name: 'Asha', employeeCode: 'E1', levelCode: 'XSR', removed: true },
   cards: [
     { id: 'c1', cardNumber: 'PL-AAAAAAAA', slot: 1, revealed: true, revealedAt: '2026-12-01T06:00:00.000Z', amountPaise: '5000', amountHidden: false, approvalStatus: 'PENDING', payoutStatus: 'NONE' },
@@ -130,9 +130,33 @@ describe('/scratch/transactions', () => {
     fireEvent.click(within(item).getByRole('button', { expanded: false }));
     fireEvent.click(within(item).getByRole('button', { name: /Send a new link/ }));
     fireEvent.click(await screen.findByRole('button', { name: 'Send new link' }));
-    await waitFor(() => expect(within(item).getByText(/reached the outlet on some channels only/)).toBeInTheDocument());
+    await waitFor(() => expect(within(item).getByText(/went out on some channels only/)).toBeInTheDocument());
     expect(within(item).getByText('SMS: Failed — DLT refused', { selector: 'div[role="alert"] p' })).toBeInTheDocument();
     expect(fetchMock.mock.calls.some((c) => c[0] === '/api/scratch/redemptions/r1/resend')).toBe(true);
+  });
+
+  it('delivery badges show the REAL status (§10A): waiting / delivered / read / not delivered with the reason', async () => {
+    listItems = [
+      row(),
+      row({
+        id: 'r2',
+        ref: 'SC-DIW-000002',
+        delivery: [
+          { channel: 'WHATSAPP', status: 'READ', error: null, at: '2026-12-01T05:00:00.000Z', neverSent: false, problem: false },
+          { channel: 'SMS', status: 'FAILED', error: 'Not delivered: Number blocked', at: '2026-12-01T05:00:00.000Z', neverSent: false, deliveryFailed: true, problem: true },
+        ],
+      }),
+      row({ id: 'r3', ref: 'SC-DIW-000003', delivery: [{ channel: 'WHATSAPP', status: 'DELIVERED', error: null, at: '2026-12-01T05:00:00.000Z', neverSent: false, problem: false }], deliveryProblem: false }),
+    ];
+    render(page(meOf({})));
+    const first = await screen.findByTestId('tx-SC-DIW-000001');
+    expect(first).toHaveTextContent('WhatsApp: Sent — waiting for delivery report');
+    const second = screen.getByTestId('tx-SC-DIW-000002');
+    expect(second).toHaveTextContent('WhatsApp: Read');
+    expect(second).toHaveTextContent('SMS: Failed');
+    fireEvent.click(within(second).getByRole('button', { expanded: false }));
+    expect(second).toHaveTextContent('SMS: Failed — Not delivered: Number blocked');
+    expect(screen.getByTestId('tx-SC-DIW-000003')).toHaveTextContent('WhatsApp: Delivered');
   });
 
   it('MIS: no action buttons (read-only) — the reason is shown instead', async () => {
@@ -169,7 +193,7 @@ describe('/scratch/transactions', () => {
   });
 
   it('UI/UX audit: card table scrolls on a phone; plain words; the resend dialog names the outlet and ref', async () => {
-    listItems = [row({ zoneKey: 'UNZONED', cards: [{ ...row().cards[0], payoutStatus: 'ON_HOLD' }] })];
+    listItems = [row({ zoneKey: 'UNZONED', zoneLabel: 'No zone', cards: [{ ...row().cards[0], payoutStatus: 'ON_HOLD' }] })];
     render(page(meOf({})));
     const item = await screen.findByTestId('tx-SC-DIW-000001');
     fireEvent.click(within(item).getByRole('button', { expanded: false }));
@@ -248,6 +272,35 @@ describe('/scratch/transactions', () => {
       expect(rows[0]['Possible self-dealing']).toMatch(/^Outlet mobile is a staff phone — Outlet mobile is the phone of staff member Asha/);
       expect(rows[0]['Possible self-dealing']).toMatch(/Rep has many not-in-list outlets — This rep redeemed to 4 outlets/);
     });
+  });
+
+  it('resend with delivery tracking OFF: says delivery cannot be confirmed — never promises a report (§10A)', async () => {
+    const base = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) =>
+      url.includes('/resend')
+        ? json({ allSent: true, anySent: true, failures: [], messages: [{ channel: 'WHATSAPP', status: 'SENT_UNTRACKED', error: null }, { channel: 'SMS', status: 'SENT_UNTRACKED', error: null }] })
+        : base(url, init),
+    );
+    render(page(meOf({})));
+    const item = await screen.findByTestId('tx-SC-DIW-000001');
+    fireEvent.click(within(item).getByRole('button', { expanded: false }));
+    fireEvent.click(within(item).getByRole('button', { name: /Send a new link/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Send new link' }));
+    await waitFor(() => expect(within(item).getByText(/Delivery reports are not switched on, so delivery can't be confirmed here\./)).toBeInTheDocument());
+    expect(within(item).queryByText(/when the delivery report arrives/)).not.toBeInTheDocument();
+    expect(item).toHaveTextContent('WhatsApp: Sent — delivery not tracked');
+  });
+
+  it('a link with no delivery report after 24 h is shown as a problem with its reason', async () => {
+    listItems = [
+      row({
+        delivery: [{ channel: 'WHATSAPP', status: 'NO_REPORT', error: 'Sent, but no delivery report came back within 24 hours.', at: '2026-12-01T05:00:00.000Z', neverSent: false, problem: true }],
+        deliveryProblem: true,
+      }),
+    ];
+    render(page(meOf({})));
+    const item = await screen.findByTestId('tx-SC-DIW-000001');
+    expect(item).toHaveTextContent('No delivery report after 24 h');
   });
 
   it('resend cap (429): the server message is shown verbatim on the row', async () => {

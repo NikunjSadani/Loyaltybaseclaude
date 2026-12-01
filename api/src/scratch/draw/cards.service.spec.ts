@@ -156,30 +156,44 @@ describe('ScratchCardsController — access', () => {
   });
 });
 
-describe('ScratchDrawService.resolveZoneKey (§3.2)', () => {
-  const svc = new ScratchDrawService();
-  const tx = (users: Array<{ id: string; reportingToId: string | null; zone: string | null }>) => ({
-    salesUser: {
-      findMany: jest.fn(async (args: { select: Record<string, boolean>; where: { id?: { in: string[] } } }) => {
-        if (args.select.zone) return users.filter((u) => args.where.id!.in.includes(u.id)).map((u) => ({ id: u.id, zone: u.zone }));
-        return users.map((u) => ({ id: u.id, reportingToId: u.reportingToId, userId: u.id, isActive: true, deletedAt: null }));
-      }),
-    },
-  });
-  it('first non-empty zone walking up, normalised', async () => {
-    const t = tx([
-      { id: 'nsm', reportingToId: null, zone: 'all india' },
-      { id: 'znm', reportingToId: 'nsm', zone: ' north  east ' },
-      { id: 'so', reportingToId: 'znm', zone: '' },
-      { id: 'xsr', reportingToId: 'so', zone: null },
+describe('ScratchDrawService.resolveZoneKey (§3.2 — zone = the ZNM above the rep, owner 2026-12-01)', () => {
+  // Behaviour against the real schema (soft-deleted ASM / ZNM, cycle, foreign-tenant manager, depth bound) is proven
+  // in test/scratch-zone.e2e-spec.ts. Here: the query SHAPE (bounded, tenant-scoped at every step, never the whole
+  // tenant) and that a broken chain is logged loudly.
+  const rawTx = (rows: Array<{ id: string; reportingToId: string | null; code: string | null }>) => {
+    const $queryRaw = jest.fn(async (..._args: unknown[]) => rows);
+    const findMany = jest.fn();
+    return { $queryRaw, salesUser: { findMany } };
+  };
+
+  it('ONE recursive query up the rep’s own chain — tenant-scoped people AND levels, hop-bounded, stops at the ZNM', async () => {
+    const t = rawTx([
+      { id: 'xsr', reportingToId: 'so', code: 'XSR' },
+      { id: 'so', reportingToId: 'znm', code: 'SO' },
+      { id: 'znm', reportingToId: 'nsm', code: 'ZNM' },
     ]);
-    await expect(svc.resolveZoneKey(t as never, 't1', 'xsr')).resolves.toBe('NORTH EAST');
+    await expect(new ScratchDrawService().resolveZoneKey(t as never, 't1', 'xsr')).resolves.toBe('znm');
+    expect(t.salesUser.findMany).not.toHaveBeenCalled(); // never the whole tenant
+    const [strings, ...values] = t.$queryRaw.mock.calls[0] as [TemplateStringsArray, ...unknown[]];
+    const sql = strings.join('?');
+    expect(sql).toMatch(/WITH RECURSIVE/);
+    expect(sql).toContain('su.id = ? AND su."clientId" = ?');
+    expect(sql).toContain('p.id = c."reportingToId" AND p."clientId" = ?');
+    expect(sql.match(/hl\."clientId" = \?/g)).toHaveLength(2);
+    expect(sql).toContain('c.depth < ?');
+    expect(sql).not.toMatch(/deletedAt|isActive/); // walks THROUGH removed / inactive people
+    expect(values).toEqual(expect.arrayContaining(['t1', 'xsr', 20, 'ZNM']));
   });
-  it('no zone anywhere ⇒ UNZONED', async () => {
-    const t = tx([
-      { id: 'a', reportingToId: null, zone: null },
-      { id: 'b', reportingToId: 'a', zone: '  ' },
-    ]);
-    await expect(svc.resolveZoneKey(t as never, 't1', 'b')).resolves.toBe('UNZONED');
+
+  it('a broken chain ⇒ UNZONED and a WARNING naming the rep and the broken edge', async () => {
+    const svc = new ScratchDrawService();
+    const warn = jest.spyOn((svc as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn').mockImplementation(() => undefined);
+    const t = rawTx([{ id: 'xsr', reportingToId: 'ghost', code: 'XSR' }]); // manager row not in this tenant
+    await expect(svc.resolveZoneKey(t as never, 't1', 'xsr')).resolves.toBe('UNZONED');
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/broken reporting chain for sales user xsr .*DANGLING at xsr → ghost/));
+    warn.mockClear();
+    const ok = rawTx([{ id: 'xsr', reportingToId: null, code: 'XSR' }]); // natural top: no ZNM, NOT broken
+    await expect(svc.resolveZoneKey(ok as never, 't1', 'xsr')).resolves.toBe('UNZONED');
+    expect(warn).not.toHaveBeenCalled();
   });
 });

@@ -29,6 +29,7 @@ import { mintLinkToken } from '../public/link-token';
 import { loadScratchLinkPrefix } from '../setup/link-prefix';
 import { ScratchDrawService } from '../draw/draw.service';
 import { LINK_MESSAGE_KINDS, ScratchMessageOutcome, ScratchMessengerService } from './scratch-messenger.service';
+import { effectiveDelivery, loadReceiptStates, persistDeliveryFailures, SCRATCH_ACCEPTED_STATUSES, ScratchReceiptState } from './scratch-delivery-status';
 import {
   centsToCases,
   checkOutletName,
@@ -104,6 +105,8 @@ type OutletRow = Prisma.ScratchOutletGetPayload<{ select: typeof OUTLET_SELECT }
 
 const RESULT_SELECT = {
   id: true,
+  // For the tenant-scoped delivery-receipt read only — never put in the view.
+  clientId: true,
   ref: true,
   createdAt: true,
   cardCount: true,
@@ -119,7 +122,7 @@ const RESULT_SELECT = {
   outlet: { select: { outletCode: true, outletCodeKey: true, name: true, inList: true } },
   club: { select: { id: true, name: true } },
   messages: {
-    select: { id: true, kind: true, channel: true, status: true, error: true, createdAt: true, sentAt: true, attemptedAt: true },
+    select: { id: true, kind: true, channel: true, status: true, error: true, createdAt: true, sentAt: true, attemptedAt: true, receiptId: true },
     orderBy: { createdAt: 'desc' as const },
   },
 } satisfies Prisma.ScratchRedemptionSelect;
@@ -142,8 +145,13 @@ export interface ScratchRedemptionView {
   outletProgress: string;
   linkIssuedAt: Date;
   linkSendCount: number;
-  /** Latest message per channel for the current link (LINK / LINK_RESEND) — "never sent" = QUEUED > 2 min. */
-  delivery: Array<{ channel: Channel; status: string; error: string | null; at: Date; neverSent: boolean }>;
+  /**
+   * Latest message per channel for the current link (LINK / LINK_RESEND) — "never sent" = QUEUED > 2 min. `status` is
+   * the EFFECTIVE delivery status (scratch-delivery-status.ts): SENT = accepted, waiting for the delivery report;
+   * NO_REPORT = still no report after 24 h (a problem); SENT_UNTRACKED / SENT_REPORT_GONE = accepted, no report to
+   * show; DELIVERED / READ / FAILED come from the delivery receipt (§10A).
+   */
+  delivery: Array<{ channel: Channel; status: string; error: string | null; at: Date; neverSent: boolean; deliveryFailed: boolean }>;
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -625,7 +633,9 @@ export class ScratchRedeemService {
     // 11. After commit: send the link messages (never rolls the redemption back).
     const outcomes = await this.sendLinks(created.messageIds, `${prefix}${token}`);
     const row = await this.prisma.scratchRedemption.findFirst({ where: { id: created.redemptionId, clientId }, select: RESULT_SELECT });
-    return { replayed: false, redemption: this.view(row!), messages: outcomes, ...this.banner(outcomes) };
+    const receipts = await this.receiptsOf([row!]);
+    const effective = this.effectiveOutcomes(outcomes, row!, receipts);
+    return { replayed: false, redemption: this.view(row!, receipts), messages: effective, ...this.banner(effective) };
   }
 
   private async redeemTx(
@@ -894,15 +904,42 @@ export class ScratchRedeemService {
     }
   }
 
-  /** Response banner (§6 rule 3): success only on real success; any failure is named. */
-  private banner(outcomes: ScratchMessageOutcome[]) {
-    const sent = outcomes.filter((o) => o.status === 'SENT');
-    const failed = outcomes.filter((o) => o.status !== 'SENT');
+  /**
+   * Response banner (§6 rule 3): success only when MSG91 accepted every channel; any failure is named. `allSent` /
+   * `anySent` mean "accepted by MSG91" — the outcome `status` says whether delivery is confirmed (§10A).
+   */
+  private banner(outcomes: Array<{ channel: Channel; status: string; error: string | null }>) {
+    const sent = outcomes.filter((o) => SCRATCH_ACCEPTED_STATUSES.includes(o.status));
+    const failed = outcomes.filter((o) => !SCRATCH_ACCEPTED_STATUSES.includes(o.status));
     return {
       allSent: failed.length === 0 && outcomes.length > 0,
       anySent: sent.length > 0,
       failures: failed.map((o) => ({ channel: o.channel, status: o.status, error: o.error })),
     };
+  }
+
+  /**
+   * Delivery receipts of these rows' messages — one batched read per call, tenant-scoped by the rows' clientId (every
+   * caller passes rows of ONE tenant). A terminal FAILED receipt is then persisted onto its scratch row (§10A —
+   * survives receipt retention; guarded + idempotent, never throws).
+   */
+  private async receiptsOf(rows: ResultRow[]): Promise<Map<string, ScratchReceiptState>> {
+    const clientId = rows[0]?.clientId;
+    if (!clientId) return new Map();
+    const messages = rows.filter((r) => r.clientId === clientId).flatMap((r) => r.messages);
+    const receipts = await loadReceiptStates(this.prisma, clientId, messages.map((m) => m.receiptId));
+    await persistDeliveryFailures(this.prisma, clientId, messages, receipts);
+    return receipts;
+  }
+
+  /** The send outcomes with the delivery receipt applied (status SENT ⇒ waiting / delivered / not delivered). */
+  private effectiveOutcomes(outcomes: ScratchMessageOutcome[], row: ResultRow, receipts: Map<string, ScratchReceiptState>) {
+    const byId = new Map(row.messages.map((m) => [m.id, m]));
+    return outcomes.map((o) => {
+      const m = byId.get(o.id);
+      const eff = effectiveDelivery({ status: o.status, error: o.error, receiptId: m?.receiptId ?? null }, m?.receiptId ? receipts.get(m.receiptId) : null);
+      return { ...o, status: eff.status, error: eff.error };
+    });
   }
 
   private async findByKey(clientId: string, campaignId: string, userId: string, key: string): Promise<ResultRow | null> {
@@ -913,7 +950,7 @@ export class ScratchRedeemService {
   }
 
   /** Replay only when the reused key describes the same redemption; otherwise a loud 409 (never a silent replay). */
-  private replayChecked(row: ResultRow, now: { outletCodeKey: string; mobile: string; casesCents: number; otpRef: string }) {
+  private async replayChecked(row: ResultRow, now: { outletCodeKey: string; mobile: string; casesCents: number; otpRef: string }) {
     const diff = idempotencyMismatch(
       { outletCodeKey: row.outlet.outletCodeKey, outletMobile: row.outletMobile, casesAfterCents: toCents(row.casesAfter), otpCodeId: row.otpCodeId },
       now,
@@ -923,33 +960,33 @@ export class ScratchRedeemService {
         `This form was already submitted for redemption ${row.ref} with a different ${diff.join(', ')}. Nothing new was saved — reload the page and start a new redemption.`,
       );
     }
-    return this.replay(row);
+    return this.replay(row, await this.receiptsOf([row]));
   }
 
-  private replay(row: ResultRow) {
-    const v = this.view(row);
+  private replay(row: ResultRow, receipts: Map<string, ScratchReceiptState>) {
+    const v = this.view(row, receipts);
     return {
       replayed: true,
       redemption: v,
       messages: v.delivery.map((d) => ({ id: null, kind: 'LINK', channel: d.channel, status: d.status, error: d.error })),
-      allSent: v.delivery.length > 0 && v.delivery.every((d) => d.status === 'SENT'),
-      anySent: v.delivery.some((d) => d.status === 'SENT'),
-      failures: v.delivery.filter((d) => d.status !== 'SENT').map((d) => ({ channel: d.channel, status: d.status, error: d.error })),
+      ...this.banner(v.delivery),
     };
   }
 
-  private view(r: ResultRow): ScratchRedemptionView {
+  private view(r: ResultRow, receipts: Map<string, ScratchReceiptState>): ScratchRedemptionView {
     const delivery: ScratchRedemptionView['delivery'] = [];
     for (const ch of ['WHATSAPP', 'SMS'] as const) {
       const m = r.messages.find((x) => x.channel === ch && LINK_MESSAGE_KINDS.includes(x.kind));
       if (!m) continue;
       const neverSent = m.status === 'QUEUED' && Date.now() - m.createdAt.getTime() > SCRATCH_NEVER_SENT_AFTER_MS;
+      const eff = effectiveDelivery(m, m.receiptId ? receipts.get(m.receiptId) : null);
       delivery.push({
         channel: ch,
-        status: neverSent ? 'NEVER_SENT' : m.status,
-        error: neverSent ? 'Never sent (the send step did not finish). Use Resend to send a new link.' : m.error,
+        status: neverSent ? 'NEVER_SENT' : eff.status,
+        error: neverSent ? 'Never sent (the send step did not finish). Use Resend to send a new link.' : eff.error,
         at: m.sentAt ?? m.attemptedAt ?? m.createdAt,
         neverSent,
+        deliveryFailed: eff.deliveryFailed,
       });
     }
     return {
@@ -1078,7 +1115,9 @@ export class ScratchRedeemService {
     const { prefix } = await loadScratchLinkPrefix(this.prisma, r.clientId, callerOrigin);
     const outcomes = await this.sendLinks(r.messageIds, `${prefix}${r.token}`);
     const row = await this.prisma.scratchRedemption.findFirst({ where: { id: r.redemptionId, clientId: r.clientId }, select: RESULT_SELECT });
-    return { redemption: this.view(row!), messages: outcomes, ...this.banner(outcomes) };
+    const receipts = await this.receiptsOf([row!]);
+    const effective = this.effectiveOutcomes(outcomes, row!, receipts);
+    return { redemption: this.view(row!, receipts), messages: effective, ...this.banner(effective) };
   }
 
   /** POST /scratch/campaigns/:cid/redemptions/:id/link — Gifsy only: rotates and returns the new link ONCE (M6). */
@@ -1111,6 +1150,7 @@ export class ScratchRedeemService {
       select: RESULT_SELECT,
     });
     const page = rows.slice(0, limit);
-    return { items: page.map((r) => this.view(r)), nextCursor: rows.length > limit ? page[page.length - 1].id : null };
+    const receipts = await this.receiptsOf(page);
+    return { items: page.map((r) => this.view(r, receipts)), nextCursor: rows.length > limit ? page[page.length - 1].id : null };
   }
 }

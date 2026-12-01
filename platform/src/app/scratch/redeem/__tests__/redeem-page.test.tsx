@@ -104,7 +104,7 @@ describe('/scratch/redeem', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Check cards' }));
     expect(await screen.findByText('Gold: 2 card(s) for this outlet now')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /Submit and send the link/ }));
-    expect(await screen.findByText(/reached the outlet on some channels only/)).toBeTruthy();
+    expect(await screen.findByText(/went out on some channels only/)).toBeTruthy();
     expect(screen.getByText('SMS: Failed — DLT rejected')).toBeTruthy();
     expect(screen.getAllByRole('button', { name: 'Send a new link' }).length).toBeGreaterThan(0);
     const body = api.redeem.mock.calls[0][1];
@@ -175,13 +175,37 @@ describe('/scratch/redeem', () => {
       data: { redemption: VIEW, messages: [{ id: 'm3', kind: 'LINK_RESEND', channel: 'WHATSAPP', status: 'SENT', error: null }, { id: 'm4', kind: 'LINK_RESEND', channel: 'SMS', status: 'SENT', error: null }], allSent: true, anySent: true, failures: [] },
     });
     render(<ScratchRedeemPage />);
-    expect(await screen.findByText('SMS: Failed')).toBeTruthy();
-    expect(screen.getByText('WhatsApp: Sent')).toBeTruthy();
+    expect(await screen.findByText('SMS: Failed — DLT rejected')).toBeTruthy();
+    // Accepted by the provider is NOT delivered — the badge says so (§10A).
+    expect(screen.getByText('WhatsApp: Sent — waiting for delivery report')).toBeTruthy();
     expect(screen.getByText(/SC-PL25-000001 · Gold · 2 card\(s\) · 9876543210 ·/)).toBeTruthy(); // full mobile (F-e)
     fireEvent.click(screen.getByRole('button', { name: 'Send a new link' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Send new link' }));
-    expect(await screen.findByText(/sent to the outlet on every channel/)).toBeTruthy();
+    expect(await screen.findByText(/sent on every channel\. Delivery is confirmed only when the delivery report arrives/)).toBeTruthy();
     expect(api.resend).toHaveBeenCalledWith('r1');
+  });
+
+  it('my redemptions list: real delivery status — Delivered / Read / Failed with the reason (§10A)', async () => {
+    api.mine.mockResolvedValue({
+      ok: true,
+      data: {
+        items: [
+          { ...VIEW, id: 'r2', ref: 'SC-PL25-000002', delivery: [{ channel: 'WHATSAPP', status: 'READ', error: null, at: '', neverSent: false }, { channel: 'SMS', status: 'DELIVERED', error: null, at: '', neverSent: false }] },
+          {
+            ...VIEW,
+            id: 'r3',
+            ref: 'SC-PL25-000003',
+            delivery: [{ channel: 'WHATSAPP', status: 'FAILED', error: 'Not delivered: Number not on WhatsApp', at: '', neverSent: false, deliveryFailed: true }],
+          },
+        ],
+        nextCursor: null,
+      },
+    });
+    render(<ScratchRedeemPage />);
+    expect(await screen.findByText('WhatsApp: Read')).toBeTruthy();
+    expect(screen.getByText('SMS: Delivered')).toBeTruthy();
+    expect(screen.getByText('WhatsApp: Failed — Not delivered: Number not on WhatsApp')).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/WhatsApp: Sent(?! —)/);
   });
 
   it('campaign load failure is loud with Retry', async () => {

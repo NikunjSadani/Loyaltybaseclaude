@@ -35,6 +35,8 @@ import {
   casesProblem,
   CHANNEL_LABEL,
   deliveryBanner,
+  deliveryText,
+  deliveryTone,
   needsResend,
   newRequestKey,
   normaliseMobile,
@@ -42,7 +44,6 @@ import {
   rememberCampaign,
   rememberedCampaign,
   scratchRedeemApi,
-  statusLabel,
   type MessageOutcome,
   type RedeemCampaign,
   type RedeemQuote,
@@ -89,12 +90,6 @@ function DeliveryResult({ result }: { result: Pick<RedeemResult, 'messages' | 'a
       )}
     </div>
   );
-}
-
-function deliveryVariant(status: string): 'success' | 'danger' | 'warning' {
-  if (status === 'SENT') return 'success';
-  if (status === 'QUEUED') return 'warning';
-  return 'danger';
 }
 
 export default function ScratchRedeemPage() {
@@ -627,8 +622,8 @@ export default function ScratchRedeemPage() {
                       <div className="flex flex-wrap gap-1 mt-1">
                         {r.delivery.length === 0 && <Badge variant="danger">No link message recorded</Badge>}
                         {r.delivery.map((d) => (
-                          <Badge key={d.channel} variant={deliveryVariant(d.status)} title={d.error ?? undefined}>
-                            {CHANNEL_LABEL[d.channel]}: {statusLabel(d.status)}
+                          <Badge key={d.channel} variant={deliveryTone(d.status)} title={d.error ?? undefined}>
+                            {CHANNEL_LABEL[d.channel]}: {deliveryText(d)}
                           </Badge>
                         ))}
                       </div>

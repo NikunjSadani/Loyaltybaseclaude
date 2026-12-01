@@ -133,6 +133,76 @@ describe('masking proof (D1′ scope) — transactions list', () => {
     expect(row.delivery.find((d: any) => d.channel === 'SMS')).toMatchObject({ status: 'FAILED', error: 'DLT refused', problem: true });
   });
 
+  it('delivery status comes from the delivery receipts — ONE batched, tenant-scoped read for the whole page (§10A)', async () => {
+    const msg = (channel: string, receiptId: string) => ({
+      kind: 'LINK', channel, status: 'SENT', error: null, createdAt: new Date(NOW - 60_000), sentAt: new Date(NOW - 59_000), attemptedAt: new Date(NOW - 60_000), receiptId,
+    });
+    const rows = [
+      redemptionRow({ id: 'r1', messages: [msg('WHATSAPP', 'rc-w1'), msg('SMS', 'rc-s1')] }),
+      redemptionRow({ id: 'r2', messages: [msg('WHATSAPP', 'rc-w2')] }),
+    ];
+    const p = makePrisma({ rows });
+    p.messageDeliveryReceipt = {
+      findMany: jest.fn(async () => [
+        { id: 'rc-w1', status: 'READ', failureReason: null },
+        { id: 'rc-s1', status: 'FAILED', failureReason: 'Number blocked' },
+        { id: 'rc-w2', status: 'SENT', failureReason: null },
+      ]),
+    };
+    const out = await svcOf(p).redemptions(u('CLIENT_ADMIN'), 'camp1', {});
+    expect(p.messageDeliveryReceipt.findMany).toHaveBeenCalledTimes(1);
+    expect(p.messageDeliveryReceipt.findMany.mock.calls[0][0].where).toEqual({ clientId: T, id: { in: ['rc-w1', 'rc-s1', 'rc-w2'] } });
+    const [a, b] = out.items;
+    expect(a.delivery).toEqual([
+      expect.objectContaining({ channel: 'WHATSAPP', status: 'READ', problem: false }),
+      expect.objectContaining({ channel: 'SMS', status: 'FAILED', error: 'Not delivered: Number blocked', deliveryFailed: true, problem: true }),
+    ]);
+    expect(a.deliveryProblem).toBe(true);
+    expect(b.delivery[0]).toMatchObject({ status: 'SENT', problem: false });
+    expect(b.deliveryProblem).toBe(false);
+  });
+
+  it('the "delivery problem" filter also catches a link accepted by MSG91 but reported NOT delivered (receipt joined, tenant-scoped)', async () => {
+    const p = makePrisma();
+    await svcOf(p).redemptions(u('CLIENT_ADMIN'), 'camp1', { delivery: 'problem' });
+    const call = p.$queryRaw.mock.calls.find((c: any[]) => c[0].join('?').includes('DISTINCT ON'));
+    const sql = call[0].join('?');
+    expect(sql).toContain('LEFT JOIN message_delivery_receipts d ON d.id = m."receiptId" AND d."clientId" = ?');
+    expect(sql).toContain(`t.status = 'SENT' AND t."receiptStatus" = 'FAILED'`);
+    expect(call.slice(1)).toContain(T);
+  });
+
+  it('the "delivery problem" filter also catches a link with NO delivery report after 24 h (same rule as the row)', async () => {
+    const p = makePrisma();
+    await svcOf(p).redemptions(u('CLIENT_ADMIN'), 'camp1', { delivery: 'problem' });
+    const call = p.$queryRaw.mock.calls.find((c: any[]) => c[0].join('?').includes('DISTINCT ON'));
+    const sql = call[0].join('?');
+    expect(sql).toContain(`t.status = 'SENT' AND t."receiptStatus" IN ('QUEUED', 'SENT') AND t."sentOrCreatedAt" <= ?`);
+    expect(sql).toContain(`COALESCE(m."sentAt", m."createdAt")`);
+    const cutoff = call.slice(1).find((x: unknown) => x instanceof Date && Math.abs(Date.now() - 24 * 3_600_000 - x.getTime()) < 60_000);
+    expect(cutoff).toBeDefined();
+    // Persisted delivery failures (status FAILED on the scratch row) are caught by the plain status clause.
+    expect(sql).toContain(`t.status IN ('FAILED', 'NOT_CONFIGURED', 'INVALID_RECIPIENT')`);
+  });
+
+  it('§10A: a FAILED receipt seen by the list is persisted onto the ScratchMessage (one guarded, tenant-scoped write)', async () => {
+    const rows = [
+      redemptionRow({
+        id: 'r1',
+        messages: [{ id: 'm-s1', kind: 'LINK', channel: 'SMS', status: 'SENT', error: null, createdAt: new Date(NOW - 60_000), sentAt: new Date(NOW - 59_000), attemptedAt: null, receiptId: 'rc-s1' }],
+      }),
+    ];
+    const p = makePrisma({ rows });
+    p.messageDeliveryReceipt = { findMany: jest.fn(async () => [{ id: 'rc-s1', status: 'FAILED', failureReason: 'Number blocked' }]) };
+    p.scratchMessage.updateMany = jest.fn(async () => ({ count: 1 }));
+    const out = await svcOf(p).redemptions(u('CLIENT_ADMIN'), 'camp1', {});
+    expect(p.scratchMessage.updateMany).toHaveBeenCalledWith({
+      where: { clientId: T, id: { in: ['m-s1'] }, status: 'SENT' },
+      data: { status: 'FAILED', error: 'Not delivered: Number blocked' },
+    });
+    expect(out.items[0].delivery[0]).toMatchObject({ status: 'FAILED', deliveryFailed: true, problem: true });
+  });
+
   // Owner decision 2026-11-30 (plan §2): staff screens + exports show the outlet mobile IN FULL to every staff role.
   it.each([['SALES_ISR', {}], ['SALES_HO', {}], ['CLIENT_ADMIN', {}], ['MIS_USER', {}], ['GIFSY_ADMIN', { assumed: true }]] as const)(
     '%s sees the outlet mobile in full (list + export)',
@@ -275,25 +345,152 @@ describe('dashboard', () => {
     p.scratchRedemption.aggregate = jest.fn(async () => ({ _count: { _all: 5 }, _sum: { cardCount: 9 } }));
     const d = await svcOf(p).dashboard(u('CLIENT_ADMIN'), 'camp1');
     expect(d.clubs[0]).toMatchObject({ created: 10, inPool: 4, held: 3, issued: 3, revealed: 1, issuedValuePaise: '30000' });
-    expect(d.zones).toEqual({ unzonedRedemptions: 5, unzonedCards: 9, forcedOffRatio: 2 });
+    expect(d.zones).toEqual({ unzonedRedemptions: 5, unzonedCards: 9, forcedOffRatio: 2, zoneLevelLabel: 'ZNM' });
+    // Bajaj renames the ZNM rung "ZH" — the copy follows the tenant's label, never a hardcoded "ZNM".
+    p.scratchCampaign.findFirst = jest.fn(async () => CAMPAIGN); // the same campaign, seen from the bajaj tenant
+    const b = await svcOf(p).dashboard(u('CLIENT_ADMIN', { clientId: 'bajaj' }), 'camp1');
+    expect(b.zones?.zoneLevelLabel).toBe('ZH');
     expect(d.messages).toMatchObject({ failed: 1, neverSent: 1, waiting: { total: 1, approval: 1, approvalCards: 2 } });
     expect(d.messages.otpFailed).toBe(0);
+  });
+  it('message counters use the delivery receipt (LEFT JOIN, tenant-scoped): delivered vs waiting vs NOT delivered', async () => {
+    const p = makePrisma();
+    p.$queryRaw = jest.fn(async (strings: TemplateStringsArray) => {
+      const sql = strings.join('?');
+      if (sql.includes('DISTINCT ON')) return [
+        { kind: 'LINK', channel: 'WHATSAPP', status: 'SENT', createdAt: new Date(NOW), receiptId: 'a', receiptStatus: 'DELIVERED' },
+        { kind: 'LINK', channel: 'SMS', status: 'SENT', createdAt: new Date(NOW), receiptId: 'b', receiptStatus: 'FAILED' },
+        { kind: 'AMOUNT_REVEALED', channel: 'WHATSAPP', status: 'SENT', createdAt: new Date(NOW), receiptId: 'c', receiptStatus: 'SENT' },
+      ];
+      return [];
+    });
+    const d = await svcOf(p).dashboard(u('CLIENT_ADMIN'), 'camp1');
+    expect(d.messages).toMatchObject({ delivered: 1, sent: 1, failed: 1, deliveryFailed: 1 });
+    expect(d.messages.byChannel.SMS).toMatchObject({ failed: 1, deliveryFailed: 1 });
+    const sql = (p.$queryRaw.mock.calls.find((c: any[]) => c[0].join('?').includes('DISTINCT ON')) as any[])[0].join('?');
+    expect(sql).toContain('LEFT JOIN message_delivery_receipts d ON d.id = m."receiptId" AND d."clientId" = ?');
+  });
+  it('§10A: persists a FAILED receipt onto the scratch row; link problems are split from the other kinds; no-report after 24 h is counted', async () => {
+    const p = makePrisma();
+    p.scratchMessage.updateMany = jest.fn(async () => ({ count: 1 }));
+    const old = new Date(NOW - 25 * 3_600_000);
+    p.$queryRaw = jest.fn(async (strings: TemplateStringsArray) => {
+      const sql = strings.join('?');
+      if (sql.includes('DISTINCT ON')) return [
+        { id: 'm1', kind: 'LINK', channel: 'SMS', status: 'SENT', error: null, createdAt: new Date(NOW), sentAt: new Date(NOW), receiptId: 'b', receiptStatus: 'FAILED', receiptFailureReason: 'Number blocked' },
+        { id: 'm2', kind: 'LINK', channel: 'WHATSAPP', status: 'SENT', error: null, createdAt: old, sentAt: old, receiptId: 'c', receiptStatus: 'SENT', receiptFailureReason: null },
+        { id: 'm3', kind: 'APPROVED', channel: 'WHATSAPP', status: 'FAILED', error: 'Not delivered: x', createdAt: new Date(NOW), sentAt: null, receiptId: 'gone', receiptStatus: null, receiptFailureReason: null },
+        { id: 'm4', kind: 'CREDITED', channel: 'WHATSAPP', status: 'SENT', error: null, createdAt: new Date(NOW), sentAt: new Date(NOW), receiptId: null, receiptStatus: null, receiptFailureReason: null },
+      ];
+      return [];
+    });
+    const d = await svcOf(p).dashboard(u('CLIENT_ADMIN'), 'camp1');
+    expect(p.scratchMessage.updateMany).toHaveBeenCalledTimes(1);
+    expect(p.scratchMessage.updateMany).toHaveBeenCalledWith({
+      where: { clientId: T, id: { in: ['m1'] }, status: 'SENT' },
+      data: { status: 'FAILED', error: 'Not delivered: Number blocked' },
+    });
+    expect(d.messages).toMatchObject({ failed: 2, deliveryFailed: 2, noReport: 1, untracked: 1 });
+    expect(d.messages.link).toMatchObject({ failed: 1, deliveryFailed: 1, noReport: 1 });
+    expect(d.messages.other).toMatchObject({ failed: 1, deliveryFailed: 1, untracked: 1 });
   });
 });
 
 describe('zones', () => {
-  it('SALES refused; HO gets UNZONED users + draws', async () => {
+  const person = (id: string, reportingToId: string | null, code: string, name: string, over: Record<string, unknown> = {}) => ({
+    id, reportingToId, hierarchyLevel: { code, clientId: T }, employeeCode: `E-${id}`, isActive: true, deletedAt: null, user: { name }, zone: null, ...over,
+  });
+
+  it('SALES refused; HO gets one row per ZNM (label = name · code; vacant ZNM by code) + UNZONED users + draws', async () => {
     await expect(svcOf().zones(u('SALES_HO'), 'camp1')).rejects.toBeInstanceOf(ForbiddenException);
     const p = makePrisma();
     p.salesUser.findMany = jest.fn(async () => [
-      { id: 'su-N', zone: null, reportingToId: null, deletedAt: null },
-      { id: 'su-Z', zone: ' north  zone ', reportingToId: 'su-N', deletedAt: null },
-      { id: 'su-A', zone: null, reportingToId: 'su-Z', deletedAt: null },
+      person('su-N', null, 'NSM', 'Nat Head', { zone: 'ALL INDIA' }),
+      person('su-Z', 'su-N', 'ZNM', 'North Head'),
+      person('su-A', 'su-Z', 'ASM', 'Asm', { deletedAt: new Date(NOW - 1000), isActive: false }), // removed — walked through
+      person('su-X', 'su-A', 'XSR', 'Rep X', { zone: 'EAST' }), // free-text zone ignored
+      person('su-V', 'su-N', 'ZNM', 'Gone', { deletedAt: new Date(NOW - 1000), isActive: false }), // vacant ZNM
+      person('su-Y', 'su-V', 'XSR', 'Rep Y'),
+      person('su-L', 'su-N', 'XSR', 'Rep L', { zone: 'NORTH' }), // straight under the NSM ⇒ No zone
     ]);
-    p.scratchRedemption.groupBy = jest.fn(async () => [{ zoneKey: 'UNZONED', _count: { _all: 2 }, _sum: { cardCount: 3 } }]);
+    p.scratchRedemption.groupBy = jest.fn(async () => [
+      { zoneKey: 'UNZONED', _count: { _all: 2 }, _sum: { cardCount: 3 } },
+      { zoneKey: 'su-Z', _count: { _all: 4 }, _sum: { cardCount: 7 } },
+      { zoneKey: 'su-V', _count: { _all: 1 }, _sum: { cardCount: 1 } },
+    ]);
     const z = await svcOf(p).zones(u('CLIENT_ADMIN'), 'camp1');
-    expect(z.zones).toEqual([{ zoneKey: 'NORTH ZONE', salesUsers: 2, redemptions: 0, cards: 0 }]);
-    expect(z.unzoned).toEqual({ salesUsers: 1, redemptions: 2, cards: 3 });
+    expect(p.salesUser.findMany.mock.calls[0][0].where).toEqual({ clientId: T }); // deleted rows included
+    expect(z.zones).toEqual([
+      { zoneKey: 'su-V', zoneLabel: 'E-su-V', salesUsers: 1, redemptions: 1, cards: 1 },
+      { zoneKey: 'su-Z', zoneLabel: 'North Head · E-su-Z', salesUsers: 2, redemptions: 4, cards: 7 },
+    ]);
+    expect(z.unzoned).toEqual({ salesUsers: 2, redemptions: 2, cards: 3 }); // NSM + the rep under the NSM
+    expect(z.brokenChains).toEqual({ total: 0, items: [], truncated: false });
+    expect(z.zoneLevelLabel).toBe('ZNM');
+  });
+
+  it('people counted = ACTIVE, not removed (managers included); an inactive rep is not counted', async () => {
+    const p = makePrisma();
+    p.salesUser.findMany = jest.fn(async () => [
+      person('su-Z', null, 'ZNM', 'North Head'),
+      person('su-X', 'su-Z', 'XSR', 'Rep X'),
+      person('su-I', 'su-Z', 'XSR', 'Inactive', { isActive: false }),
+      person('su-D', 'su-Z', 'XSR', 'Removed', { deletedAt: new Date(NOW - 1000) }),
+    ]);
+    p.scratchRedemption.groupBy = jest.fn(async () => []);
+    const z = await svcOf(p).zones(u('CLIENT_ADMIN'), 'camp1');
+    expect(z.zones).toEqual([{ zoneKey: 'su-Z', zoneLabel: 'North Head · E-su-Z', salesUsers: 2, redemptions: 0, cards: 0 }]);
+  });
+
+  it('a BROKEN reporting chain is listed separately with the broken edge — not lumped into "no ZNM above"', async () => {
+    const p = makePrisma();
+    p.salesUser.findMany = jest.fn(async () => [
+      person('su-N', null, 'NSM', 'Nat Head'),
+      person('su-L', 'su-N', 'XSR', 'Rep L'), // genuinely no ZNM above
+      person('su-G', 'ghost-elsewhere', 'SO', 'Orphan SO'), // manager not in this tenant
+      person('su-H', 'su-G', 'XSR', 'Rep H'),
+      person('su-P', 'su-Q', 'ASM', 'Loop P'),
+      person('su-Q', 'su-P', 'SO', 'Loop Q'),
+    ]);
+    p.scratchRedemption.groupBy = jest.fn(async () => [{ zoneKey: 'UNZONED', _count: { _all: 3 }, _sum: { cardCount: 4 } }]);
+    p.scratchCampaign.findFirst = jest.fn(async () => CAMPAIGN);
+    const z = await svcOf(p).zones(u('CLIENT_ADMIN', { clientId: 'bajaj' }), 'camp1');
+    expect(z.unzoned).toEqual({ salesUsers: 2, redemptions: 3, cards: 4 }); // N + L only
+    expect(z.brokenChains.total).toBe(4);
+    expect(z.brokenChains.items).toEqual([
+      { salesUserId: 'su-P', person: 'Loop P · E-su-P', reason: 'CYCLE', detail: 'Reporting loop: Loop Q · E-su-Q reports to Loop P · E-su-P, who is below them' },
+      { salesUserId: 'su-Q', person: 'Loop Q · E-su-Q', reason: 'CYCLE', detail: 'Reporting loop: Loop P · E-su-P reports to Loop Q · E-su-Q, who is below them' },
+      { salesUserId: 'su-G', person: 'Orphan SO · E-su-G', reason: 'DANGLING', detail: "Orphan SO · E-su-G reports to someone who is not in this company's hierarchy" },
+      { salesUserId: 'su-H', person: 'Rep H · E-su-H', reason: 'DANGLING', detail: "Orphan SO · E-su-G reports to someone who is not in this company's hierarchy" },
+    ]);
+    expect(z.zoneLevelLabel).toBe('ZH');
+  });
+
+  it('a stored key that is not a ZNM id (pre-ZNM free text) is still listed, labelled as-is', async () => {
+    const p = makePrisma();
+    p.salesUser.findMany = jest.fn(async () => [person('su-N', null, 'NSM', 'Nat Head')]);
+    p.scratchRedemption.groupBy = jest.fn(async () => [{ zoneKey: 'NORTH', _count: { _all: 1 }, _sum: { cardCount: 2 } }]);
+    const z = await svcOf(p).zones(u('CLIENT_ADMIN'), 'camp1');
+    expect(z.zones).toEqual([{ zoneKey: 'NORTH', zoneLabel: 'NORTH', salesUsers: 0, redemptions: 1, cards: 2 }]);
+  });
+});
+
+describe('redemption rows — zone label', () => {
+  it('a ZNM-id zone key is labelled "Name · CODE"; UNZONED reads "No zone"', async () => {
+    const p = makePrisma();
+    const base = p.salesUser.findMany;
+    p.salesUser.findMany = jest.fn(async (args: any) =>
+      args?.where?.id?.in
+        ? [{ id: 'su-Z', employeeCode: 'PLD-ZNM', isActive: true, deletedAt: null, user: { name: 'Test ZNM North' } }].filter((r) => args.where.id.in.includes(r.id))
+        : base(args),
+    );
+    p.scratchRedemption.findMany = jest.fn(async () => [redemptionRow({ id: 'r1', zoneKey: 'su-Z' }), redemptionRow({ id: 'r2', zoneKey: 'UNZONED' })]);
+    p.scratchRedemption.count = jest.fn(async () => 2);
+    const list = await svcOf(p).redemptions(u('CLIENT_ADMIN'), 'camp1', {});
+    expect(list.items.map((i: any) => [i.zoneKey, i.zoneLabel])).toEqual([
+      ['su-Z', 'Test ZNM North · PLD-ZNM'],
+      ['UNZONED', 'No zone'],
+    ]);
   });
 });
 

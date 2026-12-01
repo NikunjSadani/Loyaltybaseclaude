@@ -102,7 +102,6 @@ interface PersonRow {
   reportingToId: string | null;
   isActive: boolean;
   deletedAt: Date | null;
-  zone: string | null;
   user: { name: string } | null;
   hierarchyLevel: { name: string; code: string; level: number } | null;
 }
@@ -113,7 +112,6 @@ const PERSON_SELECT = {
   reportingToId: true,
   isActive: true,
   deletedAt: true,
-  zone: true,
   user: { select: { name: true } },
   hierarchyLevel: { select: { name: true, code: true, level: true } },
 } as const;

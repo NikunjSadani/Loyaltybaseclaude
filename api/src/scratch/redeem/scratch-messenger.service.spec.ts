@@ -54,6 +54,10 @@ function setup(over: { msg?: Record<string, unknown>; red?: Record<string, unkno
       updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     },
     client: { findUnique: jest.fn().mockResolvedValue({ features: over.features ?? { scratchCards: true }, status: 'ACTIVE' }) },
+    messageDeliveryReceipt: {
+      create: jest.fn(async (a: { data: { crqid: string } }) => ({ id: 'rcs1', crqid: a.data.crqid })),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+    },
   };
   const notifications = { sendTrackedWhatsappTemplate: jest.fn().mockResolvedValue({ receiptId: 'rc1', requestId: 'req1', error: null }) };
   const msg91 = {
@@ -146,11 +150,61 @@ describe('ScratchMessengerService', () => {
   });
 
   describe('SMS', () => {
-    it('sends via sendSms with DLT vars', async () => {
+    it('sends via sendSms with DLT vars (delivery tracking off ⇒ no receipt, no crqid — unchanged)', async () => {
       const t = setup({ msg: { channel: 'SMS' } });
       const [o] = await t.svc.sendLinkMessages(['m1'], LINK);
       expect(o.status).toBe('SENT');
       expect(t.msg91.sendSms).toHaveBeenCalledWith('9876543210', 'dlt1', { var1: LINK, var2: 'Gold' }, { secretValues: [LINK] });
+      expect(t.prisma.messageDeliveryReceipt.create).not.toHaveBeenCalled();
+      expect(t.finalData()).toMatchObject({ status: 'SENT', receiptId: null });
+    });
+
+    describe('delivery receipt (DELIVERY_RECEIPTS_ENABLED=true, §10A)', () => {
+      const prev = process.env.DELIVERY_RECEIPTS_ENABLED;
+      beforeEach(() => {
+        process.env.DELIVERY_RECEIPTS_ENABLED = 'true';
+      });
+      afterEach(() => {
+        if (prev === undefined) delete process.env.DELIVERY_RECEIPTS_ENABLED;
+        else process.env.DELIVERY_RECEIPTS_ENABLED = prev;
+      });
+
+      it('creates a QUEUED SMS receipt with a fresh crqid, sends WITH that crqid, marks it SENT and stores receiptId', async () => {
+        const t = setup({ msg: { channel: 'SMS' } });
+        const [o] = await t.svc.sendLinkMessages(['m1'], LINK);
+        expect(o.status).toBe('SENT');
+        const data = t.prisma.messageDeliveryReceipt.create.mock.calls[0][0].data;
+        expect(data).toMatchObject({ clientId: 'pladis', channel: 'SMS', eventKey: 'scratch.link', recipientPhone: '9876543210', status: 'QUEUED' });
+        expect(data.crqid).toMatch(/^[0-9a-f]{32}$/);
+        expect(JSON.stringify(data)).not.toContain('AbCdEf'); // never the link / token
+        expect(t.msg91.sendSms).toHaveBeenCalledWith('9876543210', 'dlt1', { var1: LINK, var2: 'Gold' }, { crqid: data.crqid, secretValues: [LINK] });
+        expect(t.prisma.messageDeliveryReceipt.updateMany).toHaveBeenCalledWith({
+          where: { id: 'rcs1', status: 'QUEUED' },
+          data: { status: 'SENT', sentAt: expect.any(Date), msg91RequestId: 'sms1' },
+        });
+        expect(t.finalData()).toMatchObject({ status: 'SENT', receiptId: 'rcs1', providerRequestId: 'sms1' });
+      });
+
+      it('a provider throw marks the receipt FAILED with the scrubbed reason and keeps receiptId', async () => {
+        const t = setup({ msg: { channel: 'SMS' } });
+        t.msg91.sendSms.mockRejectedValueOnce(new Error(`DLT refused ${LINK}`));
+        const [o] = await t.svc.sendLinkMessages(['m1'], LINK);
+        expect(o).toMatchObject({ status: 'FAILED', error: 'DLT refused [link]' });
+        expect(t.prisma.messageDeliveryReceipt.updateMany).toHaveBeenCalledWith({
+          where: { id: 'rcs1', status: 'QUEUED' },
+          data: { status: 'FAILED', failureReason: 'DLT refused [link]' },
+        });
+        expect(t.finalData()).toMatchObject({ status: 'FAILED', receiptId: 'rcs1' });
+      });
+
+      it('a receipt that cannot be written never blocks the SMS (sent without crqid)', async () => {
+        const t = setup({ msg: { channel: 'SMS' } });
+        t.prisma.messageDeliveryReceipt.create.mockRejectedValueOnce(new Error('table missing'));
+        const [o] = await t.svc.sendLinkMessages(['m1'], LINK);
+        expect(o.status).toBe('SENT');
+        expect(t.msg91.sendSms).toHaveBeenCalledWith('9876543210', 'dlt1', expect.any(Object), { secretValues: [LINK] });
+        expect(t.finalData()).toMatchObject({ receiptId: null });
+      });
     });
 
     it('refuses a link outside the DLT-registered prefix', async () => {
@@ -220,6 +274,62 @@ describe('ScratchMessengerService', () => {
         where: { id: 'm1', status: 'QUEUED' },
         data: { status: 'FAILED', error: expect.stringContaining('Send error') },
       });
+    });
+
+    it('§10A: the final write failing AFTER an accepted send still records SENT + receiptId (no orphan receipt, no false FAILED)', async () => {
+      const t = setup();
+      t.prisma.scratchMessage.update.mockRejectedValueOnce(new Error('connection reset'));
+      const [o] = await t.svc.sendLinkMessages(['m1'], LINK);
+      expect(t.notifications.sendTrackedWhatsappTemplate).toHaveBeenCalledTimes(1);
+      expect(o).toMatchObject({ status: 'SENT' });
+      expect(t.prisma.scratchMessage.updateMany).toHaveBeenLastCalledWith({
+        where: { id: 'm1', status: 'QUEUED' },
+        data: expect.objectContaining({ status: 'SENT', receiptId: 'rc1', providerRequestId: 'req1', sentAt: expect.any(Date), error: null }),
+      });
+    });
+
+    it('§10A: the final write failing after a provider-reported failure keeps that failure AND its receiptId', async () => {
+      const t = setup();
+      t.notifications.sendTrackedWhatsappTemplate.mockResolvedValueOnce({ receiptId: 'rc9', requestId: null, error: 'Template paused' });
+      t.prisma.scratchMessage.update.mockRejectedValueOnce(new Error('connection reset'));
+      const [o] = await t.svc.sendLinkMessages(['m1'], LINK);
+      expect(o).toMatchObject({ status: 'FAILED', error: 'Template paused' });
+      expect(t.prisma.scratchMessage.updateMany).toHaveBeenLastCalledWith({
+        where: { id: 'm1', status: 'QUEUED' },
+        data: expect.objectContaining({ status: 'FAILED', error: 'Template paused', receiptId: 'rc9' }),
+      });
+    });
+  });
+
+  describe('§10A delivery-failure sweep (survives the shared receipt-retention job)', () => {
+    it('copies terminal FAILED receipts onto SENT scratch rows, per tenant, guarded on status SENT', async () => {
+      const t = setup();
+      const prisma = t.prisma as unknown as Record<string, unknown>;
+      prisma.$queryRaw = jest.fn().mockResolvedValue([
+        { id: 'a1', clientId: 'pladis', receiptId: 'ra', failureReason: 'Number blocked' },
+        { id: 'b1', clientId: 'bajaj', receiptId: 'rb', failureReason: null },
+      ]);
+      const n = await t.svc.sweepDeliveryFailures();
+      expect(n).toBe(2);
+      expect(t.prisma.scratchMessage.updateMany).toHaveBeenCalledWith({
+        where: { clientId: 'pladis', id: { in: ['a1'] }, status: 'SENT' },
+        data: { status: 'FAILED', error: 'Not delivered: Number blocked' },
+      });
+      expect(t.prisma.scratchMessage.updateMany).toHaveBeenCalledWith({
+        where: { clientId: 'bajaj', id: { in: ['b1'] }, status: 'SENT' },
+        data: { status: 'FAILED', error: 'Not delivered: the delivery report gave no reason' },
+      });
+      // The join is tenant-safe: a receipt only matches a scratch row of the SAME client.
+      const sql = (prisma.$queryRaw as jest.Mock).mock.calls[0][0].join('?');
+      expect(sql).toContain('d."clientId" = m."clientId"');
+      expect(sql).toContain(`m.status = 'SENT'`);
+      expect(sql).toContain(`d.status = 'FAILED'`);
+    });
+
+    it('never throws (a DB error is logged; the screens still read the receipt)', async () => {
+      const t = setup();
+      (t.prisma as unknown as Record<string, unknown>).$queryRaw = jest.fn().mockRejectedValue(new Error('db down'));
+      await expect(t.svc.sweepDeliveryFailures()).resolves.toBe(0);
     });
   });
 });
