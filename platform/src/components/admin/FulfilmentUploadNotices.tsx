@@ -46,6 +46,8 @@ export interface FulfilmentUploadResult {
   noticeCount?: number
   /** Rows per notice kind (true totals, not capped). */
   noticeCounts?: Partial<Record<FulfilmentNoticeKind, number>>
+  /** DISTINCT saved rows with at least one notice (a row can carry several notes). */
+  noticeRowCount?: number
 }
 
 /** Group headings, in display order. */
@@ -62,22 +64,28 @@ export function FulfilmentUploadNotices({
   truncated,
   total,
   counts,
+  rowCount,
 }: {
   notices: FulfilmentNotice[] | undefined
   truncated?: boolean
   total?: number
   counts?: Partial<Record<FulfilmentNoticeKind, number>>
+  /** Distinct saved rows with notices (server `noticeRowCount`). */
+  rowCount?: number
 }) {
   if (!notices || notices.length === 0) return null
   const groups = ORDER.map((kind) => ({ kind, items: notices.filter((n) => n.kind === kind) })).filter((g) => g.items.length)
-  const rowsNoted = Object.values(counts ?? {}).reduce((a, b) => a + (b ?? 0), 0) || total || notices.length
+  // Notes = one per row per kind (a grouped line counts each of its rows); rows = DISTINCT rows.
+  const notes = Object.values(counts ?? {}).reduce((a, b) => a + (b ?? 0), 0) || notices.length
+  const rowsNoted = rowCount ?? notes
   return (
     <section className="bg-blue-50 border border-blue-200 rounded-lg px-4 py-3 space-y-2" data-testid="fulfilment-notices" aria-labelledby="fulfilment-notices-title">
       <h3 id="fulfilment-notices-title" className="flex items-center gap-1.5 text-xs font-semibold text-blue-900">
         <Info className="w-3.5 h-3.5" aria-hidden="true" /> Saved — please note
       </h3>
       <p role="status" className="text-xs text-blue-800" data-testid="fulfilment-notices-summary">
-        {rowsNoted} saved {rowsNoted === 1 ? 'row needs' : 'rows need'} a check.
+        {rowsNoted} saved {rowsNoted === 1 ? 'row needs' : 'rows need'} a check
+        {notes !== rowsNoted ? ` (${notes} ${notes === 1 ? 'note' : 'notes'})` : ''}.
       </p>
       <UploadTruncationNote
         shown={notices.length}

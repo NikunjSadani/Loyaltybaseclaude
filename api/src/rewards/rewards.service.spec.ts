@@ -4661,7 +4661,7 @@ describe('RewardsService', () => {
         { row: 3, orderNumber: 'RDM-q', message: 'Voucher Code/PIN must be entered as text — format the column as Text and re-type it' },
       ]);
       expect(spy).toHaveBeenCalledTimes(1);
-      expect(spy).toHaveBeenCalledWith(gifsy, 'o1', expect.objectContaining({ voucherCode: 'CARD-2', voucherPin: '0042' }));
+      expect(spy).toHaveBeenCalledWith(gifsy, 'o1', expect.objectContaining({ voucherCode: 'CARD-2', voucherPin: '0042' }), expect.objectContaining({ onNotifyError: expect.any(Function) }));
       spy.mockRestore();
     });
 
@@ -4704,7 +4704,7 @@ describe('RewardsService', () => {
       mockPrisma.redemptionOrder.findFirst.mockResolvedValue({ id: 'o1' });
       const res = await service.uploadFulfilment(gifsy, { buffer, originalname: 'f.xlsx' } as Express.Multer.File);
       expect(res.succeeded).toBe(1);
-      expect(spy).toHaveBeenCalledWith(gifsy, 'o1', expect.objectContaining({ voucherCode: 'CARD-55', voucherPin: '0042' }));
+      expect(spy).toHaveBeenCalledWith(gifsy, 'o1', expect.objectContaining({ voucherCode: 'CARD-55', voucherPin: '0042' }), expect.objectContaining({ onNotifyError: expect.any(Function) }));
       spy.mockRestore();
     });
 
@@ -5770,7 +5770,7 @@ describe('RewardsService', () => {
         toStatus: 'PROCESSING',
         voucherCode: 'GC-XYZ',
       }), expect.objectContaining({ expectedFrom: 'CONFIRMED' })); // CAS on the status the row planned from
-      expect(res).toEqual({ processed: 1, succeeded: 1, skipped: 0, failed: 0, errors: [], errorsTruncated: false, notices: [], noticesTruncated: false, noticeCount: 0, noticeCounts: {} });
+      expect(res).toEqual({ processed: 1, succeeded: 1, skipped: 0, failed: 0, errors: [], errorsTruncated: false, notices: [], noticesTruncated: false, noticeCount: 0, noticeCounts: {}, noticeRowCount: 0 });
       spy.mockRestore();
     });
 
@@ -5810,7 +5810,7 @@ describe('RewardsService', () => {
       const res = await service.uploadFulfilment(gifsy, file);
 
       expect(uSpy).not.toHaveBeenCalled();
-      expect(res).toEqual({ processed: 1, succeeded: 0, skipped: 1, failed: 0, errors: [], errorsTruncated: false, notices: [], noticesTruncated: false, noticeCount: 0, noticeCounts: {} });
+      expect(res).toEqual({ processed: 1, succeeded: 0, skipped: 1, failed: 0, errors: [], errorsTruncated: false, notices: [], noticesTruncated: false, noticeCount: 0, noticeCounts: {}, noticeRowCount: 0 });
       uSpy.mockRestore();
     });
 
@@ -5827,7 +5827,7 @@ describe('RewardsService', () => {
       expect(tSpy).not.toHaveBeenCalled();
       expect(uSpy).toHaveBeenCalledWith(gifsy, 'oid-1', expect.objectContaining({
         voucherCode: 'GC-ONLY',
-      }));
+      }), expect.objectContaining({ onNotifyError: expect.any(Function) }));
       expect(res.succeeded).toBe(1);
       tSpy.mockRestore();
       uSpy.mockRestore();

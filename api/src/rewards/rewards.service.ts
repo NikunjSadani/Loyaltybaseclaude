@@ -710,12 +710,19 @@ export interface FulfilmentNotice {
  */
 export function groupedFulfilmentNotices(
   rowNotices: FulfilmentNotice[],
-  dispatchFromDelivery: string[],
-): { notices: FulfilmentNotice[]; noticesTruncated: boolean; noticeCount: number; noticeCounts: Partial<Record<FulfilmentNoticeKind, number>> } {
+  dispatchFromDelivery: { row: number; orderNumber: string }[],
+): {
+  notices: FulfilmentNotice[];
+  noticesTruncated: boolean;
+  noticeCount: number;
+  noticeCounts: Partial<Record<FulfilmentNoticeKind, number>>;
+  /** DISTINCT sheet rows with at least one notice (a row can carry several notes). */
+  noticeRowCount: number;
+} {
   const all = [...rowNotices];
   if (dispatchFromDelivery.length) {
     const n = dispatchFromDelivery.length;
-    const shown = dispatchFromDelivery.slice(0, 3).join(', ');
+    const shown = dispatchFromDelivery.slice(0, 3).map((d) => d.orderNumber).join(', ');
     all.push({
       kind: 'DISPATCH_FROM_DELIVERY_DATE',
       row: null,
@@ -732,7 +739,8 @@ export function groupedFulfilmentNotices(
   for (const x of rowNotices) noticeCounts[x.kind] = (noticeCounts[x.kind] ?? 0) + 1;
   if (dispatchFromDelivery.length) noticeCounts.DISPATCH_FROM_DELIVERY_DATE = dispatchFromDelivery.length;
   const e = problemRowsEcho(all, () => true);
-  return { notices: e.problemRows, noticesTruncated: e.problemRowsTruncated, noticeCount: all.length, noticeCounts };
+  const noticeRowCount = new Set([...rowNotices.map((x) => x.row), ...dispatchFromDelivery.map((d) => d.row)]).size;
+  return { notices: e.problemRows, noticesTruncated: e.problemRowsTruncated, noticeCount: all.length, noticeCounts, noticeRowCount };
 }
 
 /** Row error when the order moved between the upload's read and a step's write (CAS on expectedFrom). */
@@ -845,11 +853,43 @@ export interface TransitionInternalOptions {
   /** Skip this step's milestone notification — the caller sends ONE for the final status of a jump. */
   suppressMilestoneNotify?: boolean;
   /**
+   * Post-commit member notifications: when set (bulk upload), a notification that throws AFTER the write
+   * committed is passed here instead of thrown, so the saved row is not reported as "not changed".
+   */
+  onNotifyError?: (what: string, error: unknown) => void;
+  /**
    * Compare-and-set: the status the caller planned this step FROM. If the order is no longer in it
    * (another upload / user moved it meanwhile) the step is refused with ORDER_CHANGED_CONCURRENTLY_MESSAGE
    * (409) — never treated as an idempotent "already there" skip.
    */
   expectedFrom?: RedemptionStatus;
+}
+
+/** Run a post-commit notification; with a handler, a failure is reported to it instead of thrown. */
+async function postCommitNotify(
+  onError: ((what: string, error: unknown) => void) | undefined,
+  what: string,
+  fn: () => Promise<void>,
+): Promise<void> {
+  if (!onError) return fn();
+  try {
+    await fn();
+  } catch (e) {
+    onError(what, e);
+  }
+}
+
+/** The fill values of a sheet row that DIFFER from what the order already stores (trimmed compare). */
+export function changedFill(
+  order: { voucherCode?: string | null; voucherPin?: string | null; voucherProvider?: string | null; trackingNumber?: string | null; trackingUrl?: string | null },
+  fill: { voucherCode?: string; voucherPin?: string; voucherProvider?: string; trackingNumber?: string; trackingUrl?: string },
+): typeof fill {
+  const out: typeof fill = {};
+  for (const k of ['voucherCode', 'voucherPin', 'voucherProvider', 'trackingNumber', 'trackingUrl'] as const) {
+    const v = fill[k];
+    if (v !== undefined && v.trim() !== (order[k] ?? '').trim()) out[k] = v;
+  }
+  return out;
 }
 
 /** One row of the bulk fulfilment upload result (errors and notices share the shape). */
@@ -1592,12 +1632,22 @@ export class RewardsService {
    * through `transitionOrder` (the guarded edge-map + refund path). 5.4b's bulk
    * fulfilment upload reuses this same non-status write.
    */
-  async updateOrder(user: JwtPayload, id: string, dto: UpdateOrderDto) {
+  async updateOrder(
+    user: JwtPayload,
+    id: string,
+    dto: UpdateOrderDto,
+    internal: Pick<TransitionInternalOptions, 'onNotifyError'> = {},
+  ) {
     // A lost PIN-add race against an IDENTICAL PIN (double submit) is retried once as a no-op.
-    return withPinRaceRetry(() => this.updateOrderOnce(user, id, dto));
+    return withPinRaceRetry(() => this.updateOrderOnce(user, id, dto, internal));
   }
 
-  private async updateOrderOnce(user: JwtPayload, id: string, dto: UpdateOrderDto) {
+  private async updateOrderOnce(
+    user: JwtPayload,
+    id: string,
+    dto: UpdateOrderDto,
+    internal: Pick<TransitionInternalOptions, 'onNotifyError'>,
+  ) {
     // GIFSY-only is enforced by @Roles on the controller; tenant scope re-checked
     // here by partner.clientId (§12). platformWide OWNER → cross-tenant console.
     const scope = tenantScope(user);
@@ -1683,7 +1733,9 @@ export class RewardsService {
     // Same member notification transitionOrder sends when a code is first issued — under the
     // ORDER's tenant (branding / templates), never the caller's. A PIN added later to an issued
     // code re-sends it so the owner receives the PIN.
-    if (voucherPlan.issuesNewCode || voucherPlan.addsPin) await this.notifyVoucherIssued(id, orderClientId);
+    if (voucherPlan.issuesNewCode || voucherPlan.addsPin) {
+      await postCommitNotify(internal.onNotifyError, 'voucher-code message', () => this.notifyVoucherIssued(id, orderClientId));
+    }
     return { order };
   }
 
@@ -3302,6 +3354,9 @@ export class RewardsService {
 
     const toStatus = dto.toStatus as unknown as RedemptionStatus;
 
+    // CAS on the status the CALLER planned from (bulk sheet jump): a row planned from a status the order
+    // is no longer in (another upload / user moved it meanwhile) is refused — checked BEFORE the
+    // idempotent path below, so an order someone else already moved is never silently "skipped".
     if (internal.expectedFrom && order.status !== internal.expectedFrom) {
       throw new ConflictException(ORDER_CHANGED_CONCURRENTLY_MESSAGE);
     }
@@ -3319,15 +3374,20 @@ export class RewardsService {
         dto.trackingNumber !== undefined ||
         dto.trackingUrl !== undefined
       ) {
-        const res = await this.updateOrder(user, id, {
-          voucherCode: dto.voucherCode,
-          voucherPin: dto.voucherPin,
-          voucherProvider: dto.voucherProvider,
-          trackingNumber: dto.trackingNumber,
-          trackingUrl: dto.trackingUrl,
-          manualOverride: dto.manualOverride,
-          overrideReason: dto.overrideReason,
-        });
+        const res = await this.updateOrder(
+          user,
+          id,
+          {
+            voucherCode: dto.voucherCode,
+            voucherPin: dto.voucherPin,
+            voucherProvider: dto.voucherProvider,
+            trackingNumber: dto.trackingNumber,
+            trackingUrl: dto.trackingUrl,
+            manualOverride: dto.manualOverride,
+            overrideReason: dto.overrideReason,
+          },
+          { onNotifyError: internal.onNotifyError },
+        );
         return { order: res.order, skipped: true as const };
       }
       return { order, skipped: true as const };
@@ -3336,12 +3396,6 @@ export class RewardsService {
     // THE manual edge map (order-status-edges.ts — shared with the fulfilment sheet's Read me table and
     // its one-upload jump). DELIVERED→RETURNED (Gifsy-only) is the v1 value-reversal edge (§12), gated to
     // gifts by the cash-mode block below; refunds points + zeroes valuePaise.
-    // CAS on the status the CALLER planned from (bulk sheet jump): a row planned from a status the order
-    // is no longer in (another upload / user moved it meanwhile) is refused, never silently skipped.
-    if (internal.expectedFrom && order.status !== internal.expectedFrom) {
-      throw new ConflictException(ORDER_CHANGED_CONCURRENTLY_MESSAGE);
-    }
-
     const fromStatus = order.status;
     // THE manual transition rules (edge map, cash block, Hubble blocks, issued-voucher refund block) —
     // one pure function, also used by the bulk upload to refuse a whole jump BEFORE writing anything.
@@ -3479,8 +3533,12 @@ export class RewardsService {
     // Notify the partner on the customer-visible milestones — UNLESS this same transition just issued
     // the voucher code, in which case the VOUCHER_ISSUED message below supersedes the generic milestone.
     // (A bulk-sheet jump suppresses this per step and sends ONE milestone for the final status itself.)
+    // Post-commit: the status move is SAVED. With onNotifyError (bulk upload) a failed message is reported
+    // through it instead of throwing — the row must not look "not changed". Without it (console), unchanged.
     if (!voucherNewlyIssued && !internal.suppressMilestoneNotify) {
-      await this.notifyOrderMilestone(order, orderClientId, toStatus, dto.trackingNumber, dto.notes);
+      await postCommitNotify(internal.onNotifyError, `${toStatus} message`, () =>
+        this.notifyOrderMilestone(order, orderClientId, toStatus, dto.trackingNumber, dto.notes),
+      );
     }
 
     // Manual voucher fulfilment: a code was JUST assigned (null → set) on this transition, at
@@ -3488,7 +3546,7 @@ export class RewardsService {
     // code (bell + WhatsApp `voucher_code`). Fires once (guarded on the prior value / the set-once
     // PIN claim) and only for the outlet owner. Best-effort.
     if (voucherResent) {
-      await this.notifyVoucherIssued(id, orderClientId);
+      await postCommitNotify(internal.onNotifyError, 'voucher-code message', () => this.notifyVoucherIssued(id, orderClientId));
     }
 
     return { order: updated };
@@ -3882,7 +3940,7 @@ export class RewardsService {
     // Per-row notices of SUCCESSFUL rows only (a failed row folds its info into its error instead).
     const rowNotices: FulfilmentNotice[] = [];
     // Orders whose dispatch was stamped from their Delivery date — reported as ONE grouped notice.
-    const dispatchFromDelivery: string[] = [];
+    const dispatchFromDelivery: { row: number; orderNumber: string }[] = [];
     let succeeded = 0;
     let skipped = 0;
     // Tenant scope by partner.clientId (§12); platformWide OWNER → cross-tenant.
@@ -3890,6 +3948,19 @@ export class RewardsService {
 
     for (const r of parsed.rows) {
       const fail = (message: string) => errors.push({ row: r.rowIndex, orderNumber: r.orderNumber, message });
+      // Post-commit member-message failures of THIS row (never thrown — the write is already saved).
+      const notifyErrs: string[] = [];
+      const onNotifyError = (what: string, e: unknown) =>
+        notifyErrs.push(`${what}: ${e instanceof Error ? e.message : 'unknown error'}`);
+      const notifyNotice = (saved: string) => {
+        if (!notifyErrs.length) return;
+        rowNotices.push({
+          kind: 'NOTIFICATION_FAILED',
+          row: r.rowIndex,
+          orderNumber: r.orderNumber,
+          message: `${saved}, but the message to the outlet could not be sent (${notifyErrs.join('; ')}). Tell the outlet directly.`,
+        });
+      };
       // A parse-level row error (e.g. a Voucher Code / PIN cell Excel stored as a NUMBER — its
       // leading zeros / digits may already be lost — an unreadable date, or a filled row with no
       // Order Number) — collected, NOT applied.
@@ -3930,13 +4001,16 @@ export class RewardsService {
           target = norm.status as RedemptionStatus;
           steps = plan.steps as RedemptionStatus[];
         }
-        const fill = {
+        // Only values that DIFFER from what the order stores are written — a re-uploaded identical
+        // voucher / tracking value is no change (no write, no re-notification).
+        const fill = changedFill(order, {
           voucherCode: r.voucherCode,
           voucherPin: r.voucherPin,
           voucherProvider: r.voucherProvider,
           trackingNumber: r.trackingNumber,
           trackingUrl: r.trackingUrl,
-        };
+        });
+        const hasFill = Object.keys(fill).length > 0;
 
         // Known refusals of ANY step (edge map, cash, Hubble, issued-voucher refund, digital voucher with
         // no code) are checked for the whole jump up front: a row whose final status is impossible writes
@@ -3983,25 +4057,27 @@ export class RewardsService {
         }
 
         if (!target) {
-          // No status change → non-status write (voucher/tracking only). If every fill column is blank
-          // too (a date equal to the saved one counts as blank), the row changes nothing (e.g. the same
-          // sheet re-uploaded) — skip it so the success count isn't inflated.
-          if (!fill.voucherCode && !fill.voucherPin && !fill.voucherProvider && !fill.trackingNumber && !fill.trackingUrl) {
+          // No status change → non-status write (voucher/tracking only). If nothing differs from what is
+          // saved (blank, or the same values / dates re-uploaded), the row changes nothing — skipped, so the
+          // success count isn't inflated.
+          if (!hasFill) {
             skipped++;
             continue;
           }
-          await this.updateOrder(user, order.id, fill);
+          await this.updateOrder(user, order.id, fill, { onNotifyError });
+          notifyNotice('Saved');
           succeeded++;
           continue;
         }
         if (steps.length === 0) {
           // Already in the target. Nothing else to save (the same sheet re-uploaded) → skipped, like a
           // blank row; otherwise the idempotent no-op path applies the fill values.
-          if (!fill.voucherCode && !fill.voucherPin && !fill.voucherProvider && !fill.trackingNumber && !fill.trackingUrl) {
+          if (!hasFill) {
             skipped++;
             continue;
           }
-          await this.transitionOrder(user, order.id, { toStatus: target as unknown as UpdatableOrderStatus, ...fill });
+          await this.transitionOrder(user, order.id, { toStatus: target as unknown as UpdatableOrderStatus, ...fill }, { onNotifyError });
+          notifyNotice('Saved');
           succeeded++;
           continue;
         }
@@ -4025,6 +4101,7 @@ export class RewardsService {
                 effectiveAt: dates.effectiveAt[step],
                 effectiveSource: dates.effectiveSource[step],
                 suppressMilestoneNotify: isJump,
+                onNotifyError,
               },
             );
             if ((res as { skipped?: boolean } | undefined)?.skipped) {
@@ -4042,15 +4119,12 @@ export class RewardsService {
           }
         }
         const reached = applied[applied.length - 1];
-        let notifyFailed: string | null = null;
         // ONE member message for a jump: the milestone of the last status THIS row moved the order to —
         // unless this row issued the voucher code (VOUCHER_ISSUED, already sent, supersedes it).
         if (isJump && reached && !(!hasIssuedVoucher(order.voucherCode) && hasIssuedVoucher(voucherAfter))) {
-          try {
-            await this.notifyOrderMilestone(order, order.partner?.clientId ?? user.clientId, reached, r.trackingNumber);
-          } catch (e) {
-            notifyFailed = e instanceof Error ? e.message : 'unknown error';
-          }
+          await postCommitNotify(onNotifyError, `${reached} message`, () =>
+            this.notifyOrderMilestone(order, order.partner?.clientId ?? user.clientId, reached, r.trackingNumber),
+          );
         }
         const dispatchBorrowed = applied.some((s) => (dates.notices[s] ?? []).some((n) => n.kind === 'DISPATCH_FROM_DELIVERY_DATE'));
 
@@ -4058,7 +4132,7 @@ export class RewardsService {
           // A failed row never also appears under the notices — everything goes into its error.
           const extra = [
             dispatchBorrowed && r.deliveryDate ? `dispatch was recorded on the Delivery date ${formatDayKey(r.deliveryDate)}` : null,
-            notifyFailed ? `the member notification could not be sent (${notifyFailed})` : null,
+            notifyErrs.length ? `the message to the outlet could not be sent (${notifyErrs.join('; ')})` : null,
           ].filter(Boolean);
           // A single step keeps transitionOrder's own message; a jump says where it stopped.
           const head = !isJump
@@ -4072,18 +4146,11 @@ export class RewardsService {
 
         for (const s of applied) {
           for (const n of dates.notices[s] ?? []) {
-            if (n.kind === 'DISPATCH_FROM_DELIVERY_DATE') dispatchFromDelivery.push(r.orderNumber);
+            if (n.kind === 'DISPATCH_FROM_DELIVERY_DATE') dispatchFromDelivery.push({ row: r.rowIndex, orderNumber: r.orderNumber });
             else rowNotices.push({ kind: n.kind, row: r.rowIndex, orderNumber: r.orderNumber, message: n.message });
           }
         }
-        if (notifyFailed) {
-          rowNotices.push({
-            kind: 'NOTIFICATION_FAILED',
-            row: r.rowIndex,
-            orderNumber: r.orderNumber,
-            message: `Status saved as ${reached}, but the member notification could not be sent (${notifyFailed}). Tell the outlet directly.`,
-          });
-        }
+        notifyNotice(`Status saved as ${reached}`);
         succeeded++;
       } catch (e) {
         fail(e instanceof Error ? e.message : 'Unknown error');

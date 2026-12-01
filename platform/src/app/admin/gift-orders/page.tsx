@@ -600,7 +600,7 @@ function BulkFulfilment({ onUploaded }: { onUploaded: () => void }) {
               <CheckCircle2 className="w-4 h-4" /> All rows processed without errors.
             </div>
           )}
-          <FulfilmentUploadNotices notices={result.notices} truncated={result.noticesTruncated} total={result.noticeCount} counts={result.noticeCounts} />
+          <FulfilmentUploadNotices notices={result.notices} truncated={result.noticesTruncated} total={result.noticeCount} counts={result.noticeCounts} rowCount={result.noticeRowCount} />
         </div>
       )}
     </div>

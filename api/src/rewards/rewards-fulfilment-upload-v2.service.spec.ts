@@ -449,7 +449,7 @@ describe('bulk fulfilment upload v2 (real transitionOrder)', () => {
           { kind: 'PREVIOUS_FY_DELIVERY', row: 9, orderNumber: 'C', message: 'fy9' },
           { kind: 'PREVIOUS_FY_DELIVERY', row: 4, orderNumber: 'D', message: 'fy4' },
         ],
-        ['RDM-1', 'RDM-2', 'RDM-3', 'RDM-4', 'RDM-5'],
+        ['RDM-1', 'RDM-2', 'RDM-3', 'RDM-4', 'RDM-5'].map((orderNumber, i) => ({ row: 10 + i, orderNumber })),
       );
       expect(out.notices.map((n) => [n.kind, n.row])).toEqual([
         ['PREVIOUS_FY_DELIVERY', 4],
@@ -462,6 +462,73 @@ describe('bulk fulfilment upload v2 (real transitionOrder)', () => {
       expect(out.notices[3].message).toMatch(/^5 orders had no Dispatch date, so the dispatch was recorded on the Delivery date \(RDM-1, RDM-2, RDM-3 and 2 more\)\./);
       expect(out.noticeCounts).toEqual({ PREVIOUS_FY_DELIVERY: 2, EARLIER_QUARTER_DELIVERY: 1, DISPATCH_FROM_DELIVERY_DATE: 5, NOTIFICATION_FAILED: 1 });
       expect(out.noticeCount).toBe(5);
+      // Distinct rows: A, B, C, D (rows 2, 3, 9, 4) + the 5 dispatch rows (rows 10–14 below).
+      expect(out.noticeRowCount).toBe(9);
+    });
+  });
+
+  describe('re-upload of identical fill values', () => {
+    it('identical tracking (blank status) → skipped, no write', async () => {
+      order = baseOrder({ status: 'DISPATCHED', trackingNumber: 'TRK-1', trackingUrl: 'https://t/1' });
+      const upd = jest.spyOn(service, 'updateOrder');
+      const res = await service.uploadFulfilment(gifsy, file(['', '', ' TRK-1 ', '', null, null]));
+      expect(res).toMatchObject({ skipped: 1, succeeded: 0, failed: 0 });
+      expect(upd).not.toHaveBeenCalled();
+      expect(mockPrisma.redemptionOrder.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('identical voucher code + provider with New Status = current status → skipped, no write, no re-notify', async () => {
+      order = baseOrder({ status: 'DELIVERED', redemptionMode: 'GIFT_CARD', voucherCode: 'CODE-1', voucherProvider: 'Amazon' });
+      const tr = jest.spyOn(service, 'transitionOrder');
+      const res = await service.uploadFulfilment(gifsy, file(['CODE-1', 'Amazon', '', 'Delivered', null, null]));
+      expect(res).toMatchObject({ skipped: 1, succeeded: 0, failed: 0 });
+      expect(tr).not.toHaveBeenCalled();
+      expect(milestoneKeys()).toEqual([]);
+    });
+
+    it('only the values that DIFFER are written (same code, new tracking)', async () => {
+      order = baseOrder({ status: 'PROCESSING', redemptionMode: 'GIFT_CARD', voucherCode: 'CODE-1' });
+      const upd = jest.spyOn(service, 'updateOrder').mockResolvedValue({ order: {} } as never);
+      const res = await service.uploadFulfilment(gifsy, file(['CODE-1', '', 'TRK-2', '', null, null]));
+      expect(res.succeeded).toBe(1);
+      expect(upd).toHaveBeenCalledWith(gifsy, 'o1', { trackingNumber: 'TRK-2' }, expect.objectContaining({ onNotifyError: expect.any(Function) }));
+    });
+  });
+
+  describe('a member notification failing AFTER the write committed never fails the row', () => {
+    it('single step: saved, succeeded, with a NOTIFICATION_FAILED notice', async () => {
+      order = baseOrder({ status: 'PROCESSING' });
+      mockNotifications.notifyUserWithChannels.mockRejectedValueOnce(new Error('push down'));
+      const res = await service.uploadFulfilment(gifsy, file(['', '', '', 'DISPATCHED', null, null]));
+      expect(res).toMatchObject({ succeeded: 1, failed: 0, errors: [] });
+      expect(order.status).toBe('DISPATCHED');
+      expect(res.notices).toEqual([expect.objectContaining({
+        kind: 'NOTIFICATION_FAILED', row: 2, orderNumber: 'RDM-1',
+        message: 'Status saved as DISPATCHED, but the message to the outlet could not be sent (DISPATCHED message: push down). Tell the outlet directly.',
+      })]);
+    });
+
+    it('jump: the final message failing is a notice, the row succeeded', async () => {
+      mockNotifications.notifyUserWithChannels.mockRejectedValueOnce(new Error('push down'));
+      const res = await service.uploadFulfilment(gifsy, file(['', '', '', 'DELIVERED', null, null]));
+      expect(res).toMatchObject({ succeeded: 1, failed: 0 });
+      expect(res.notices![0]).toMatchObject({ kind: 'NOTIFICATION_FAILED', message: expect.stringMatching(/^Status saved as DELIVERED, but the message to the outlet could not be sent \(DELIVERED message: push down\)/) });
+    });
+
+    it('voucher code issued on a blank-status row: the voucher message failing is a notice, the code is saved', async () => {
+      order = baseOrder({ status: 'PROCESSING', redemptionMode: 'GIFT_CARD' });
+      jest.spyOn(service as unknown as { notifyVoucherIssued: () => Promise<void> }, 'notifyVoucherIssued')
+        .mockRejectedValueOnce(new Error('whatsapp down'));
+      const res = await service.uploadFulfilment(gifsy, file(['CODE-9', 'Amazon', '', '', null, null]));
+      expect(res).toMatchObject({ succeeded: 1, failed: 0, errors: [] });
+      expect(order.voucherCode).toBe('CODE-9');
+      expect(res.notices![0]).toMatchObject({ kind: 'NOTIFICATION_FAILED', message: expect.stringContaining('voucher-code message: whatsapp down') });
+    });
+
+    it('the on-screen transition is unchanged: without the bulk handler a notification failure still throws', async () => {
+      order = baseOrder({ status: 'PROCESSING' });
+      mockNotifications.notifyUserWithChannels.mockRejectedValueOnce(new Error('push down'));
+      await expect(service.transitionOrder(gifsy, 'o1', { toStatus: 'DISPATCHED' as never })).rejects.toThrow('push down');
     });
   });
 });

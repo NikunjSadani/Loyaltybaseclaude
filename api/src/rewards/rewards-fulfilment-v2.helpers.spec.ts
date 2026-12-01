@@ -422,6 +422,8 @@ describe('template v2 — New Status drop-down + Read me, read back from the wor
     expect(text).toMatch(/Leave New Status BLANK to save only the voucher \/ tracking columns/);
     expect(text).toMatch(/Jump in one upload/);
     expect(text).toMatch(/checked BEFORE anything is saved/);
+    expect(text).toContain('For a jump, the outlet gets one message for the last status reached (none if it only reaches PROCESSING). If a jump stops part-way, the message is for the status it stopped at.');
+    expect(text).toContain('If an upload is interrupted, re-upload the same sheet — rows already done are skipped and part-moved rows continue.');
     expect(text).toMatch(/Cash orders \(Mode UPI or BANK_TRANSFER\) cannot be moved from this sheet/);
     expect(text).toMatch(/type the date as DD-MM-YYYY/);
     expect(text).toMatch(/re-uploading the same sheet changes nothing/);

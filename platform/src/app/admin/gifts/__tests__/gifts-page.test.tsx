@@ -728,7 +728,7 @@ describe('GIF — Admin Reward Catalogue + Fulfilment', () => {
                 { kind: 'PREVIOUS_FY_DELIVERY', row: 4, orderNumber: 'RDM-7', message: "Delivery date 28-03-2026 is in FY 2025-26, so this gift counts in FY 2025-26 for 194R TDS. Check that year's TDS figures." },
                 { kind: 'DISPATCH_FROM_DELIVERY_DATE', row: null, orderNumber: null, count: 2, message: '2 orders had no Dispatch date, so the dispatch was recorded on the Delivery date (RDM-7, RDM-8).' },
               ],
-              noticesTruncated: false, noticeCount: 2, noticeCounts: { PREVIOUS_FY_DELIVERY: 1, DISPATCH_FROM_DELIVERY_DATE: 2 },
+              noticesTruncated: false, noticeCount: 2, noticeCounts: { PREVIOUS_FY_DELIVERY: 1, DISPATCH_FROM_DELIVERY_DATE: 2 }, noticeRowCount: 2,
             },
           }),
         });
@@ -748,7 +748,7 @@ describe('GIF — Admin Reward Catalogue + Fulfilment', () => {
     const box = await screen.findByTestId('fulfilment-notices');
     // A headed panel; only the short summary line is a live region.
     expect(within(box).getByRole('heading', { name: /Saved — please note/ })).toBeInTheDocument();
-    expect(within(box).getByRole('status')).toHaveTextContent('3 saved rows need a check.');
+    expect(within(box).getByRole('status')).toHaveTextContent('2 saved rows need a check (3 notes).'); // DISTINCT rows; RDM-7 has two notes
     // Grouped by kind with counts, previous-FY TDS first; the grouped dispatch line has no row prefix.
     const groups = within(box).getAllByRole('heading', { level: 4 }).map((h) => h.textContent);
     expect(groups).toEqual([
