@@ -155,6 +155,8 @@ interface OrderItem {
   deliveryPincode?: string | null;
   /** Operator / client-admin list: a Delivered physical gift with no proof of delivery (flag only). */
   noPod?: boolean;
+  /** Operator/admin list only: the server's POD rule (physical gift, not sent as a digital voucher). */
+  podEligible?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -1905,7 +1907,11 @@ function OrderRow({
   const [manualErr, setManualErr] = useState('');
   // Proof of delivery (2026-11-30): PHYSICAL gifts only (owner scope); the toggle only for who may open POD files.
   const noPod = order.noPod === true;
-  const podEligible = isPodEligible({ redemptionMode: order.redemptionMode ?? order.reward?.redemptionMode ?? null });
+  // The server's own rule (`podEligible`, incl. "sent as a digital voucher") wins; the mode-only check is the fallback.
+  const podEligible =
+    typeof order.podEligible === 'boolean'
+      ? order.podEligible
+      : isPodEligible({ redemptionMode: order.redemptionMode ?? order.reward?.redemptionMode ?? null });
   const podToggle = canViewPod && podEligible && onTogglePod ? (
     <button
       type="button"

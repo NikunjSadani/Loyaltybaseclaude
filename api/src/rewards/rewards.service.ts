@@ -119,6 +119,7 @@ import { checkHubbleCanaryOrder } from '../hubble/hubble-canary';
 import { hubbleVoucherCredentials } from '../hubble/hubble-voucher';
 import { FULFILLER_REFUND_SUFFIX, neutralFulfillerText } from '../common/fulfiller-name';
 import { loadNoPodOrderIds } from './pod/pod-flags';
+import { isPhysicalGift } from './pod/pod.helpers';
 import {
   extractHubbleDenominations,
   isAmountIssuable,
@@ -1435,6 +1436,8 @@ export class RewardsService {
           metadata: true,
           // Read ONLY to derive the operator-only `voucherFillable` below; never returned.
           pointsDeducted: true,
+          // Read ONLY to derive the operator/admin `podEligible` below (the server's POD rule); never returned.
+          fulfilmentChannel: true,
           // Shipping PII — returned ONLY to an operator who manages orders, PHYSICAL_GIFT only.
           ...DELIVERY_FIELDS_SELECT,
         },
@@ -1468,7 +1471,7 @@ export class RewardsService {
     // ("No POD"). One extra query for the page's Delivered rows; never on the member view.
     const noPodIds = memberView ? null : await loadNoPodOrderIds(this.prisma, orders);
     const mapped = orders.map(({
-      metadata, pointsDeducted, partner,
+      metadata, pointsDeducted, partner, fulfilmentChannel,
       deliveryName, deliveryPhone, deliveryAddressLine1, deliveryAddressLine2,
       deliveryCity, deliveryState, deliveryPincode,
       ...o
@@ -1497,6 +1500,9 @@ export class RewardsService {
       // on the stored code (F4 — one rule, canFillStoredVoucher; the console row's PIN box uses it).
       ...(memberView || hideCodes ? {} : { voucherFillable: canFillStoredVoucher({ ...o, pointsDeducted, metadata }) }),
       ...(noPodIds ? { noPod: noPodIds.has(o.id) } : {}),
+      // Operator/admin only: the SAME rule the POD upload uses (physical gift, not sent as a digital voucher),
+      // so the console never offers "Proof of delivery…" on an order the server would refuse.
+      ...(memberView ? {} : { podEligible: isPhysicalGift({ redemptionMode: o.redemptionMode, fulfilmentChannel }) }),
       returnedAt: o.status === 'RETURNED' ? o.updatedAt : null,
     }));
     // Non-Gifsy viewer (client admin / partner / sales): the fulfiller is shown as "Via API" (owner 2026-11-26).

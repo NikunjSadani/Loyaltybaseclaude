@@ -69,11 +69,11 @@ describe('No POD flag', () => {
       ...over,
     });
 
-    function serviceWith() {
+    function serviceWith(rows: Array<Record<string, unknown>> = [row('o1')]) {
       const findMany = jest.fn(async (args: { select?: { _count?: unknown } }) =>
         args.select?._count
           ? [{ id: 'o1', status: 'DELIVERED', redemptionMode: 'PHYSICAL_GIFT', fulfilmentChannel: null, podUrl: null, _count: { pods: 0 } }]
-          : [row('o1')],
+          : rows,
       );
       const prisma = {
         redemptionOrder: { findMany, count: jest.fn(async () => 1) },
@@ -90,11 +90,27 @@ describe('No POD flag', () => {
       expect(res.orders[0]).toMatchObject({ id: 'o1', noPod: true });
     });
 
+    it('admin list: podEligible follows the server POD rule (physical gift sent as a digital voucher → false); fulfilmentChannel never returned', async () => {
+      const { svc } = serviceWith([
+        row('o1', { fulfilmentChannel: null }),
+        row('o2', { fulfilmentChannel: 'DIGITAL_VOUCHER' }),
+        row('o3', { redemptionMode: 'GIFT_CARD', fulfilmentChannel: null }),
+      ]);
+      const admin: JwtPayload = { sub: 'ca', role: 'CLIENT_ADMIN', clientId: 'bajaj', phone: '', name: 'A' };
+      const res = await svc.listOrders(admin, {} as never);
+      const byId = Object.fromEntries(res.orders.map((o) => [o.id, o as Record<string, unknown>]));
+      expect(byId.o1.podEligible).toBe(true);
+      expect(byId.o2.podEligible).toBe(false);
+      expect(byId.o3.podEligible).toBe(false);
+      for (const o of Object.values(byId)) expect('fulfilmentChannel' in o).toBe(false);
+    });
+
     it('member list: never reads POD data and never returns the flag', async () => {
       const { svc, findMany } = serviceWith();
       const member: JwtPayload = { sub: 'u1', role: 'WHOLESALER', clientId: 'bajaj', phone: '9999999999', name: 'M' };
       const res = await svc.listOrders(member, {} as never);
       expect('noPod' in (res.orders[0] ?? {})).toBe(false);
+      expect('podEligible' in (res.orders[0] ?? {})).toBe(false);
       expect(findMany.mock.calls.some((c) => (c[0] as { select?: { _count?: unknown } }).select?._count)).toBe(false);
     });
   });

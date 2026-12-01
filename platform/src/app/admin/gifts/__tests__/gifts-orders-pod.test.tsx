@@ -43,6 +43,8 @@ const ORDERS = [
     ...base, id: 'o4', orderNumber: 'RDM-4', partner: { id: 'p4', businessName: 'Store Four' }, status: 'DELIVERED',
     redemptionMode: 'GIFT_CARD', reward: { id: 'r3', name: 'Voucher', redemptionMode: 'GIFT_CARD' }, noPod: false,
   },
+  // A physical-gift item sent as a DIGITAL VOUCHER: the server's rule says no POD (podEligible false).
+  { ...base, id: 'o5', orderNumber: 'RDM-5', partner: { id: 'p5', businessName: 'Store Five' }, status: 'DELIVERED', noPod: false, podEligible: false },
 ];
 
 const podList = (id: string, canWrite: boolean) => ({
@@ -97,6 +99,8 @@ describe('GIFPOD — Redemption orders × proof of delivery', () => {
     expect(within(r1).getByTestId('order-pod-toggle')).toBeTruthy();
     expect(within(await rowOf('RDM-3')).queryByTestId('order-pod-toggle')).toBeNull();
     expect(within(await rowOf('RDM-4')).queryByTestId('order-pod-toggle')).toBeNull();
+    // Physical gift sent as a digital voucher → the server's podEligible:false hides the toggle.
+    expect(within(await rowOf('RDM-5')).queryByTestId('order-pod-toggle')).toBeNull();
   });
 
   it('GIFPOD2: client admin opens a READ-ONLY POD panel (no upload control)', async () => {
