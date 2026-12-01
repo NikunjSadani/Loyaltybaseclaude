@@ -45,7 +45,7 @@ import {
   fmtPoints,
 } from '@/lib/gift-orders';
 import { UploadTruncationNote, TRUNCATION_NEXT } from '@/components/admin/UploadTruncationNote';
-import { FulfilmentUploadNotices, type FulfilmentUploadResult } from '@/components/admin/FulfilmentUploadNotices';
+import { FULFILMENT_MAX_ROWS, FulfilmentUploadNotices, type FulfilmentUploadResult } from '@/components/admin/FulfilmentUploadNotices';
 
 interface TenantOption {
   clientId: string;
@@ -520,7 +520,7 @@ function BulkFulfilment({ onUploaded }: { onUploaded: () => void }) {
         <div>
           <p className="text-sm font-semibold text-gray-900">Bulk fulfilment</p>
           <p className="text-xs text-gray-500 mt-0.5">
-            Download the fulfilment sheet, fill in voucher codes / tracking, pick a New Status from the drop-down (a later status such as DELIVERED records every step in between; blank saves voucher / tracking only), optionally add a past Dispatch / Delivery date (type it as DD-MM-YYYY), then upload it back. The sheet&rsquo;s &ldquo;Read me&rdquo; tab explains each status.
+            Download the fulfilment sheet, fill in voucher codes / tracking, pick a New Status from the drop-down (a later status such as DELIVERED records every step in between; blank saves voucher / tracking only), optionally add a past Dispatch / Delivery date (type it as DD-MM-YYYY), then upload it back. Upload at most {FULFILMENT_MAX_ROWS} rows at a time. The sheet&rsquo;s &ldquo;Read me&rdquo; tab explains each status.
           </p>
         </div>
       </div>

@@ -10,6 +10,12 @@
 import { Info } from 'lucide-react'
 import { UploadTruncationNote } from '@/components/admin/UploadTruncationNote'
 
+/**
+ * Most rows one fulfilment upload may carry — MIRRORS the API's FULFILMENT_MAX_ROWS
+ * (api/src/rewards/rewards-fulfilment.helpers.ts), which refuses a bigger sheet with a 400. Change both together.
+ */
+export const FULFILMENT_MAX_ROWS = 500
+
 export type FulfilmentNoticeKind =
   | 'PREVIOUS_FY_DELIVERY'
   | 'EARLIER_QUARTER_DELIVERY'

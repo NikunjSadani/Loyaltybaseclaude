@@ -48,6 +48,19 @@ import { FORWARD_ORDER_CHAIN, allowedNextStatuses, statusesAllowedInto } from '.
 // ── Column headers (the canonical template shape) ─────────────────────────────
 
 export const FULFILMENT_KEY_COL = 'Order Number';
+
+/**
+ * Most data rows one upload may carry (owner 2026-12-01). The upload runs inside ONE HTTP request; tenant
+ * hosts pass through the Cloudflare Worker (~100 s origin limit), and a jump row costs ~100–160 ms, so a
+ * bigger sheet risks the user losing the result screen. Tune after timing on staging. The platform help
+ * text mirrors it (platform/src/components/admin/FulfilmentUploadNotices.tsx FULFILMENT_MAX_ROWS).
+ */
+export const FULFILMENT_MAX_ROWS = 500;
+
+/** 400 for an upload over FULFILMENT_MAX_ROWS — nothing is written. */
+export function tooManyRowsMessage(n: number): string {
+  return `This sheet has ${n} rows. Upload at most ${FULFILMENT_MAX_ROWS} rows at a time — split the sheet and upload each part.`;
+}
 export const FULFILMENT_SHEET = 'Fulfilment';
 export const DISPATCH_DATE_COL = 'Dispatch date';
 export const DELIVERY_DATE_COL = 'Delivery date';
@@ -506,6 +519,7 @@ export const FULFILMENT_README_LINES = [
   'Edits to the information columns are NOT saved. To correct a delivery address, fix it on the order, not in this sheet.',
   `"${MISSING_ADDRESS_TEXT}" in Address line 1 means the physical-gift order has no address — contact the outlet before shipping.`,
   'Keep the first sheet ("Fulfilment") first — only the first sheet is read on upload.',
+  `Upload at most ${FULFILMENT_MAX_ROWS} rows at a time (rows with an Order Number or any value filled in). A bigger sheet is refused before anything is saved — split it and upload each part.`,
   '',
   'New Status',
   'Pick a status from the drop-down in the New Status column. Any capitals are fine and "In transit" means DISPATCHED — if Excel warns about a typed value, click Yes.',

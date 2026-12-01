@@ -94,6 +94,8 @@ import {
 import {
   buildFulfilmentTemplateBuffer,
   formatDayKey,
+  FULFILMENT_MAX_ROWS,
+  tooManyRowsMessage,
   FulfilmentNoticeKind,
   NOTICE_KINDS,
   normaliseNewStatus,
@@ -3934,6 +3936,13 @@ export class RewardsService {
       throw new BadRequestException(
         'Invalid or unrecognized fulfilment file — download the template, fill it, and re-upload',
       );
+    }
+
+    // Row limit (owner 2026-12-01): refuse the WHOLE upload before touching any order. parsed.rows holds
+    // exactly the data rows — every row with an Order Number or any fill value (blank rows and rows with
+    // only information-column text are not rows of the upload).
+    if (parsed.rows.length > FULFILMENT_MAX_ROWS) {
+      throw new BadRequestException(tooManyRowsMessage(parsed.rows.length));
     }
 
     const errors: FulfilmentRowMessage[] = [];

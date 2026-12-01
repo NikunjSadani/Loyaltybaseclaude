@@ -27,7 +27,7 @@ import {
   UpdateOrderDto, VoucherCancelledWithVendorDto,
 } from './dto/rewards.dto';
 import { validate } from 'class-validator';
-import { parseFulfilmentUploadBuffer } from './rewards-fulfilment.helpers';
+import { FULFILMENT_MAX_ROWS, parseFulfilmentUploadBuffer } from './rewards-fulfilment.helpers';
 
 // Employee Rewards Phase 1 — stub the account dual-write helper (own tests in
 // reward-account.helper.spec.ts) so redeem tests aren't coupled to its internal tx calls.
@@ -5737,14 +5737,53 @@ describe('RewardsService', () => {
       ).rejects.toBeInstanceOf(BadRequestException);
     });
 
-    it('memory-safety: caps the error list at 500 (failed keeps the true total)', async () => {
-      mockPrisma.redemptionOrder.findFirst.mockResolvedValue(null); // every row: order not found
-      const rows = Array.from({ length: 510 }, (_, i) => ({ orderNumber: `RDM-${i}` }));
-      const fill = Object.fromEntries(rows.map((_, i) => [i, { 'New Status': 'PROCESSING' }]));
-      const res = await service.uploadFulfilment(gifsy, fileFromRows(rows, fill));
-      expect(res.failed).toBe(510);
-      expect(res.errors).toHaveLength(500);
-      expect(res.errorsTruncated).toBe(true);
+    describe('row limit (FULFILMENT_MAX_ROWS)', () => {
+      it(`${FULFILMENT_MAX_ROWS} data rows are accepted (every row is processed)`, async () => {
+        mockPrisma.redemptionOrder.findFirst.mockResolvedValue(null); // every row: order not found
+        const rows = Array.from({ length: FULFILMENT_MAX_ROWS }, (_, i) => ({ orderNumber: `RDM-${i}` }));
+        const fill = Object.fromEntries(rows.map((_, i) => [i, { 'New Status': 'PROCESSING' }]));
+        const res = await service.uploadFulfilment(gifsy, fileFromRows(rows, fill));
+        expect(res.processed).toBe(FULFILMENT_MAX_ROWS);
+        expect(res.failed).toBe(FULFILMENT_MAX_ROWS);
+        expect(res.errors).toHaveLength(FULFILMENT_MAX_ROWS);
+      });
+
+      it(`${FULFILMENT_MAX_ROWS + 1} data rows are refused (400) BEFORE any order is read or written`, async () => {
+        const tSpy = jest.spyOn(service, 'transitionOrder');
+        const uSpy = jest.spyOn(service, 'updateOrder');
+        const rows = Array.from({ length: FULFILMENT_MAX_ROWS + 1 }, (_, i) => ({ orderNumber: `RDM-${i}` }));
+        const fill = Object.fromEntries(rows.map((_, i) => [i, { 'New Status': 'PROCESSING' }]));
+        const err = await service.uploadFulfilment(gifsy, fileFromRows(rows, fill)).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(BadRequestException);
+        expect((err as Error).message).toBe(
+          `This sheet has ${FULFILMENT_MAX_ROWS + 1} rows. Upload at most ${FULFILMENT_MAX_ROWS} rows at a time — split the sheet and upload each part.`,
+        );
+        expect(mockPrisma.redemptionOrder.findFirst).not.toHaveBeenCalled();
+        expect(mockPrisma.redemptionOrder.updateMany).not.toHaveBeenCalled();
+        expect(tSpy).not.toHaveBeenCalled();
+        expect(uSpy).not.toHaveBeenCalled();
+      });
+
+      it('blank rows and rows with only information-column text do not count; a filled row with no Order Number does', async () => {
+        mockPrisma.redemptionOrder.findFirst.mockResolvedValue(null);
+        const XLSX = require('xlsx');
+        const header = ['Order Number', 'Reward', 'Tracking Number', 'New Status'];
+        const data: string[][] = [
+          ...Array.from({ length: FULFILMENT_MAX_ROWS }, (_, i) => [`RDM-${i}`, 'X', '', 'PROCESSING']),
+          ...Array.from({ length: 30 }, () => ['', '', '', '']), // blank rows
+          ...Array.from({ length: 30 }, () => ['', 'Info only', '', '']), // information column only
+        ];
+        const mk = (rows: string[][]) => {
+          const wb = XLSX.utils.book_new();
+          XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([header, ...rows]), 'Fulfilment');
+          return { buffer: XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer, originalname: 'f.xlsx' } as Express.Multer.File;
+        };
+        expect((await service.uploadFulfilment(gifsy, mk(data))).processed).toBe(FULFILMENT_MAX_ROWS);
+        // One more row with a fill value but no Order Number is a data row → over the limit.
+        await expect(service.uploadFulfilment(gifsy, mk([...data, ['', '', 'TRK-1', '']]))).rejects.toThrow(
+          `This sheet has ${FULFILMENT_MAX_ROWS + 1} rows.`,
+        );
+      });
     });
 
     it('matches orderNumber and calls transitionOrder per row with the row voucher + New Status', async () => {

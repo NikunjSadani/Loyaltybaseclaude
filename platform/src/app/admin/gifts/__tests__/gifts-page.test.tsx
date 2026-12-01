@@ -741,6 +741,8 @@ describe('GIF — Admin Reward Catalogue + Fulfilment', () => {
     // The help copy explains the drop-down, the jump and the date columns.
     expect(screen.getByText(/pick a New Status from the drop-down/i)).toBeInTheDocument();
     expect(screen.getByText(/Dispatch \/ Delivery date/i)).toBeInTheDocument();
+    // The row limit is stated (mirrors the API's FULFILMENT_MAX_ROWS = 500).
+    expect(screen.getByText(/Upload at most 500 rows at a time/)).toBeInTheDocument();
 
     const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
     await userEvent.upload(fileInput, new File(['x'], 'fulfilment.xlsx'));

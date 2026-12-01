@@ -17,6 +17,7 @@ import {
   DISPATCH_DATE_COL,
   EFFECTIVE_SOURCE,
   FULFILMENT_COLS,
+  FULFILMENT_MAX_ROWS,
   FULFILMENT_README_SHEET,
   FULFILMENT_STATUS_CHOICES,
   fyLabelOfDayKey,
@@ -424,6 +425,8 @@ describe('template v2 — New Status drop-down + Read me, read back from the wor
     expect(text).toMatch(/checked BEFORE anything is saved/);
     expect(text).toContain('For a jump, the outlet gets one message for the last status reached (none if it only reaches PROCESSING). If a jump stops part-way, the message is for the status it stopped at.');
     expect(text).toContain('If an upload is interrupted, re-upload the same sheet — rows already done are skipped and part-moved rows continue.');
+    expect(text).toContain(`Upload at most ${FULFILMENT_MAX_ROWS} rows at a time`);
+    expect(FULFILMENT_MAX_ROWS).toBe(500); // owner 2026-12-01 default (mirrored in the platform help text)
     expect(text).toMatch(/Cash orders \(Mode UPI or BANK_TRANSFER\) cannot be moved from this sheet/);
     expect(text).toMatch(/type the date as DD-MM-YYYY/);
     expect(text).toMatch(/re-uploading the same sheet changes nothing/);
