@@ -20,7 +20,9 @@ describe('linkEnvironment', () => {
     expect(linkEnvironment(stagingJob)).toBe('staging');
     expect(linkEnvironment({ ...stagingJob, CLOUD_RUN_JOB: 'gifsy-sales-import-staging' })).toBe('staging');
     expect(linkEnvironment({ ...stagingJob, CLOUD_RUN_JOB: 'gifsy-exports' })).toBe('production');
-    expect(linkEnvironment({ NODE_ENV: 'production', CLOUD_RUN_JOB: 'gifsy-exports', DATABASE_URL: 'postgresql://x/gifsy_staging' })).toBe('production');
+    // The DATABASE NAME outranks a job's name: an ad-hoc job without "staging" in its name on gifsy_staging → staging.
+    expect(linkEnvironment({ NODE_ENV: 'production', CLOUD_RUN_JOB: 'bajaj-backfill', DATABASE_URL: 'postgresql://x/gifsy_staging' })).toBe('staging');
+    expect(linkEnvironment({ NODE_ENV: 'production', CLOUD_RUN_JOB: 'gifsy-exports-staging', DATABASE_URL: 'postgresql://x/gifsy_prod' })).toBe('production');
     // K_SERVICE still wins when both are present; TENANT_LINK_ENV still wins over both.
     expect(linkEnvironment({ ...stagingJob, K_SERVICE: 'gifsy-api' })).toBe('production');
     expect(linkEnvironment({ ...stagingJob, TENANT_LINK_ENV: 'production' })).toBe('production');

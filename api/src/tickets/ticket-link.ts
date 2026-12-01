@@ -6,12 +6,13 @@
  * config, never from the caller's host (an operator request can arrive via localhost or a raw
  * `*.run.app` origin, which says nothing about staging vs prod):
  *   1. TENANT_LINK_ENV = staging | production | local (explicit override);
- *   2. Cloud Run's K_SERVICE (a service) or CLOUD_RUN_JOB (a job — e.g. the gifsy-exports[-staging] Downloads
- *      worker, which has no K_SERVICE): a name containing "staging" (gifsy-api-staging, gifsy-exports-staging) →
- *      staging, any other Cloud Run service / job → production;
+ *   2. Cloud Run's K_SERVICE (a service): a name containing "staging" (gifsy-api-staging) → staging, any other
+ *      Cloud Run service → production;
  *   3. the database name in DATABASE_URL: gifsy_staging → staging, gifsy_prod → production
- *      (the same positive DB check the fixed-OTP gate uses);
- *   4. NODE_ENV !== 'production' → local; otherwise production.
+ *      (the same positive DB check the fixed-OTP gate uses) — this outranks a JOB's name;
+ *   4. Cloud Run's CLOUD_RUN_JOB (a job — e.g. the gifsy-exports[-staging] Downloads worker, which has no
+ *      K_SERVICE): a name containing "staging" → staging, any other job → production;
+ *   5. NODE_ENV !== 'production' → local; otherwise production.
  * Staging links use the `uat-` host form (the edge worker's staging marker); a custom
  * (non-platform) primary domain has no staging twin, so staging falls back to `uat-<slug>.<domain>`.
  * Local uses the caller's own origin (a single local FE).
@@ -29,13 +30,18 @@ function platformDomain(env: Env): string {
 export function linkEnvironment(env: Env = process.env): LinkEnvironment {
   const explicit = (env.TENANT_LINK_ENV ?? '').trim().toLowerCase();
   if (explicit === 'staging' || explicit === 'production' || explicit === 'local') return explicit;
-  // A Cloud Run SERVICE sets K_SERVICE; a Cloud Run JOB sets CLOUD_RUN_JOB instead (never K_SERVICE). Without the job
-  // check the staging Downloads worker fell through to NODE_ENV=production and wrote PROD hosts into staging files.
-  const service = (env.K_SERVICE ?? '').trim().toLowerCase() || (env.CLOUD_RUN_JOB ?? '').trim().toLowerCase();
+  // A Cloud Run SERVICE sets K_SERVICE (unchanged precedence for the API services).
+  const service = (env.K_SERVICE ?? '').trim().toLowerCase();
   if (service) return service.includes('staging') ? 'staging' : 'production';
+  // The DATABASE NAME outranks a job's name: an ad-hoc job without "staging" in its name that runs against
+  // gifsy_staging must still build staging links (audit 2026-12-01).
   const db = env.DATABASE_URL ?? '';
   if (/\/gifsy_staging\b/.test(db)) return 'staging';
   if (/\/gifsy_prod\b/.test(db)) return 'production';
+  // A Cloud Run JOB sets CLOUD_RUN_JOB instead of K_SERVICE (e.g. the gifsy-exports[-staging] Downloads worker): used
+  // only when the database name doesn't decide it, so a staging job never falls through to NODE_ENV=production.
+  const job = (env.CLOUD_RUN_JOB ?? '').trim().toLowerCase();
+  if (job) return job.includes('staging') ? 'staging' : 'production';
   return env.NODE_ENV === 'production' ? 'production' : 'local';
 }
 

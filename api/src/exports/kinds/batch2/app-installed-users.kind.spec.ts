@@ -27,7 +27,8 @@ const OWNER_ASSUMED = { sub: 'g', role: 'GIFSY_ADMIN', clientId: 'bajaj', assume
 const OWNER_HOME = { sub: 'g', role: 'GIFSY_ADMIN', clientId: 'gifsy', phone: '', name: '' } as JwtPayload;
 const DEOLEO = { sub: 'dca', role: 'CLIENT_ADMIN', clientId: 'deoleo', phone: '', name: '' } as JwtPayload;
 const NO_TENANT = { ...CLIENT, clientId: '' } as JwtPayload;
-const XLSX_TIMEOUT = 30_000;
+// 90 s: the 2,000-row workbook build exceeded 30 s under the full pre-push suite on the dev laptop (2026-12-01).
+const XLSX_TIMEOUT = 90_000;
 
 const D = (iso: string) => new Date(iso);
 
