@@ -100,7 +100,7 @@ describe('proxy — scratch prefixes are NARROW (regression)', () => {
   });
 
   it('no Referrer-Policy header on any non-/sc response (Deoleo/Bajaj pages + APIs unchanged)', async () => {
-    mockJwt.mockResolvedValue({ payload: { role: 'CLIENT_ADMIN', sub: 'u1' } } as never);
+    mockJwt.mockResolvedValue({ payload: { role: 'CLIENT_ADMIN', sub: 'u1', sid: 's1' } } as never);
     for (const p of ['/auth/login', '/admin/dashboard', '/sales/dashboard', '/api/wallet', '/scratch']) {
       const res = await run(makeReq(p, { cookies: { token: 'jwt.a.b' } }));
       expect(res.headers.get('referrer-policy')).toBeNull();
@@ -116,14 +116,14 @@ describe('proxy — ROLE_ROUTES["/scratch"] (OQ-4 / OQ-10)', () => {
   });
 
   it.each([...SALES, 'CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN'])('%s reaches /scratch with injected auth', async (role) => {
-    mockJwt.mockResolvedValue({ payload: { role, sub: 'u1' } } as never);
+    mockJwt.mockResolvedValue({ payload: { role, sub: 'u1', sid: 's1' } } as never);
     const res = await run(makeReq('/scratch/redeem', { cookies: { token: 'jwt.a.b' } }));
     expect(isNext(res)).toBe(true);
     expect(fwd(res, 'x-user-role')).toBe(role);
   });
 
   it.each(['GIFSY_STAFF', 'SSS', 'WHOLESALER', 'VENDOR'])('%s is bounced from /scratch to login', async (role) => {
-    mockJwt.mockResolvedValue({ payload: { role, sub: 'u1' } } as never);
+    mockJwt.mockResolvedValue({ payload: { role, sub: 'u1', sid: 's1' } } as never);
     const res = await run(makeReq('/scratch', { cookies: { token: 'jwt.a.b' } }));
     expect(res.status).toBe(307);
     expect(new URL(res.headers.get('location') as string).pathname).toBe('/auth/login');

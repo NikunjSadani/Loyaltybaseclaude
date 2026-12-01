@@ -15,7 +15,9 @@ const OTP = '20261130100100_otp_purpose_scratch_outlet';
 const OFF_PORTAL = '20261130100200_offportal_tds_method_pending';
 const LAST_BEFORE_SCRATCH = '20261129100000_visibility_guide';
 
-const readMigration = (name: string): string => readFileSync(join(MIGRATIONS_DIR, name, 'migration.sql'), 'utf8');
+// CRLF-tolerant: a Windows checkout (core.autocrlf) has \r\n; the repo stores LF and CI is Linux.
+const readMigration = (name: string): string =>
+  readFileSync(join(MIGRATIONS_DIR, name, 'migration.sql'), 'utf8').replace(/\r\n/g, '\n');
 /** SQL without `--` comments, whitespace collapsed. */
 const statementsOf = (sql: string): string[] =>
   sql

@@ -43,7 +43,9 @@ describe('off-portal payments — migration-only constraints stay in place', () 
  */
 describe('off-portal payments — "TDS method pending" (nullable tdsMethodology, scoped CHECK)', () => {
   const MIGRATION = '20261130100200_offportal_tds_method_pending';
-  const raw = readFileSync(join(PRISMA_DIR, 'migrations', MIGRATION, 'migration.sql'), 'utf8');
+  // CRLF-tolerant: a Windows checkout (core.autocrlf) has \r\n, and `.` never matches \r, so the comment strip
+  // below would silently fail there (the repo stores LF; CI is Linux).
+  const raw = readFileSync(join(PRISMA_DIR, 'migrations', MIGRATION, 'migration.sql'), 'utf8').replace(/\r\n/g, '\n');
   const stmts = raw
     .split('\n')
     .map((l) => l.replace(/--.*$/, ''))
