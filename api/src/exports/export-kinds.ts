@@ -1,4 +1,4 @@
-import { ConflictException } from '@nestjs/common';
+import { ConflictException, HttpException, NotFoundException } from '@nestjs/common';
 /**
  * Export kinds — the plug-in shape every heavy report implements ONCE (Downloads page design,
  * platform/docs/plans/DOWNLOADS-PAGE.md). Lane A (engine) runs kinds; lanes B/C (reports) write kinds.
@@ -35,6 +35,31 @@ export interface ExportRunContext {
  * the generic "couldn't prepare this file". Opt-in: every other error keeps the generic message.
  */
 export class ExportRefusedException extends ConflictException {}
+
+/** The person-readable message of an HttpException (same rule as AllExceptionsFilter: arrays joined). */
+export function httpErrorText(e: HttpException): string {
+  const body = e.getResponse();
+  if (typeof body === 'string') return body;
+  const msg = (body as { message?: string | string[]; error?: string }).message;
+  return Array.isArray(msg) ? msg.join(', ') : (msg ?? (body as { error?: string }).error ?? e.message);
+}
+
+/**
+ * "Nothing matched these filters" — a kind's 0-row answer (404). The instant (API) path returns it as a 404 with this
+ * message (no file); a BACKGROUND build shows the message on the Downloads page instead of the generic "couldn't
+ * prepare this file" (opt-in, like ExportRefusedException). Before 2026-12-01 kinds threw a plain NotFoundException
+ * here, which the worker reported as a generic failure (e.g. the redemption report on the 1st of a month, when its
+ * default range — month start → today — had no orders yet).
+ */
+export class ExportNothingMatchedException extends NotFoundException {}
+
+/**
+ * The plain message a BACKGROUND build shows on the Downloads page when its kind's run threw a DELIBERATE answer
+ * (opt-in: ExportRefusedException / ExportNothingMatchedException), or null for anything else (generic message).
+ */
+export function exportRefusalMessage(e: unknown): string | null {
+  return e instanceof ExportRefusedException || e instanceof ExportNothingMatchedException ? httpErrorText(e) : null;
+}
 
 export interface ExportAccess {
   /** Same roles as today's endpoint's @Roles. */

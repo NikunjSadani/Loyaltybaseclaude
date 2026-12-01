@@ -25,7 +25,6 @@
  * Personal data leaves the system → 0 rows = 404 (no file) and one AuditLog row (EXPORT / REDEMPTION_REPORT) is written
  * BEFORE any byte, exactly like the usage / installed-users exports.
  */
-import { NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Prisma } from '@prisma/client';
 import type { JwtPayload } from '../../../common/decorators/current-user.decorator';
@@ -66,7 +65,7 @@ import { redemptionAboutRows } from '../../../reports/redemptions/redemption-rep
 import { createPodLinkWriter, podAboutRows, type PodLinkWriter } from '../../../rewards/pod/pod-excel-links';
 import { podViewerKind } from '../../../rewards/pod/pod.helpers';
 import { GifsyRoleService } from '../../../common/rbac/gifsy-role.service';
-import type { ExportKindDef, ExportRunContext } from '../../export-kinds';
+import { ExportNothingMatchedException, type ExportKindDef, type ExportRunContext } from '../../export-kinds';
 import { EXPORT_PAGE_SIZE, parseQueryDto } from './kind-support';
 
 export const REDEMPTION_REPORT_NONE_MESSAGE = '0 redemptions matched these filters.';
@@ -223,7 +222,7 @@ async function run(ctx: ExportRunContext, raw: RedemptionExportParams, out: Xlsx
 
   // 1. Nothing matched → 404, no file, no audit row.
   const matched = await ctx.prisma.redemptionOrder.count({ where });
-  if (!matched) throw new NotFoundException(REDEMPTION_REPORT_NONE_MESSAGE);
+  if (!matched) throw new ExportNothingMatchedException(REDEMPTION_REPORT_NONE_MESSAGE);
 
   // 2. Audit BEFORE any byte leaves (names + masked phones + money).
   await ctx.prisma.auditLog.create({

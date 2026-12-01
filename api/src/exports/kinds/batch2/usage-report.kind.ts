@@ -13,7 +13,6 @@
  *   • otherwise ONE AuditLog row (action EXPORT, entityType USAGE_REPORT: who, tenant, row count, filters) is written
  *     BEFORE the workbook — an audit failure fails the request before any byte is sent.
  */
-import { NotFoundException } from '@nestjs/common';
 import type { JwtPayload } from '../../../common/decorators/current-user.decorator';
 import { istDateTimeCell } from '../../../common/ist-date';
 import { normalizePhoneLast10 } from '../../../common/partner-group.helper';
@@ -29,7 +28,7 @@ import {
   type UsageReport,
   type UsageRow,
 } from '../../../reports/usage/usage-report';
-import type { ExportKindDef, ExportRunContext } from '../../export-kinds';
+import { ExportNothingMatchedException, type ExportKindDef, type ExportRunContext } from '../../export-kinds';
 import { parseQueryDto } from './kind-support';
 import { AREAS_FULL_HEADERS, AREAS_FULL_SHEET, areaCell, areasFullRow } from '../../../reports/area/user-area';
 
@@ -130,7 +129,7 @@ async function run(ctx: ExportRunContext, p: UsageParams, out: XlsxStreamWriter)
   const clientId = requireUsageTenant(ctx.user?.clientId);
   // 1. Build every row first — nothing written yet.
   const report = await buildUsageReport(ctx.prisma, clientId, p, ctx.now);
-  if (!report.rows.length) throw new NotFoundException(USAGE_REPORT_NONE_MESSAGE);
+  if (!report.rows.length) throw new ExportNothingMatchedException(USAGE_REPORT_NONE_MESSAGE);
 
   // 2. Audit BEFORE any byte leaves.
   await ctx.prisma.auditLog.create({

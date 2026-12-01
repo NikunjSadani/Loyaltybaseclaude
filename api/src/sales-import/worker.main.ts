@@ -45,7 +45,9 @@ async function main(): Promise<void> {
   const { SalesImportProcessorService } = await import('./ingest/sales-import-processor.service');
   const { SalesImportRetentionService } = await import('./ingest/sales-import-retention.service');
   const { SalesApplyJobsService } = await import('./apply/sales-apply-jobs.service');
-  const app = await NestFactory.createApplicationContext(SalesImportWorkerModule, { bufferLogs: true });
+  const { createWorkerLogger } = await import('../common/logging/worker-logger');
+  // A real logger from the first line (NOT bufferLogs without a flush — that swallowed every processor error line).
+  const app = await NestFactory.createApplicationContext(SalesImportWorkerModule, { logger: createWorkerLogger() });
   const proc = app.get(SalesImportProcessorService);
   const jobs = app.get(SalesApplyJobsService);
   // Background Apply / Recalculate jobs (owner 2026-11-18) go FIRST (an admin is waiting on them; a file read can take
