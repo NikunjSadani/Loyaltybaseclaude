@@ -70,7 +70,11 @@ const PUBLIC_PATHS = [
 // app/auth/session-refresh/route.ts). It is authenticated by the httpOnly REFRESH cookie itself — the very
 // thing it exists to exchange when the access cookie has lapsed — so the edge must not gate it on the
 // access token. It is POST-only and requires a custom header (CSRF), and answers 200 / 401 / 503.
-const PUBLIC_EXACT_PATHS = new Set(['/api/public/branding-assets', '/api/help/media', '/auth/session-refresh'])
+// `/api/pod/view` (proof of delivery, owner decision 2026-11-30): the redemption report's POD links are PUBLIC for 15
+// days — clicked from a downloaded .xlsx with no session. The backend route is @Public and authorised SOLELY by a
+// signed, expiring, single-file `token` (api rewards/pod/pod.controller.ts PodPublicController); any failure is a bare
+// 404. Exact match: the signed-in POD routes (/api/rewards/…/pod, /api/vendor/…/pod) stay gated.
+const PUBLIC_EXACT_PATHS = new Set(['/api/public/branding-assets', '/api/help/media', '/auth/session-refresh', '/api/pod/view'])
 
 /** Headers only the proxy may set on the forwarded request (any client-sent value is dropped). */
 const INTERNAL_REQUEST_HEADERS = [

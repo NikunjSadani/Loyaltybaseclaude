@@ -107,6 +107,7 @@ import {
 import { checkHubbleCanaryOrder } from '../hubble/hubble-canary';
 import { hubbleVoucherCredentials } from '../hubble/hubble-voucher';
 import { FULFILLER_REFUND_SUFFIX, neutralFulfillerText } from '../common/fulfiller-name';
+import { loadNoPodOrderIds } from './pod/pod-flags';
 import {
   extractHubbleDenominations,
   isAmountIssuable,
@@ -1245,6 +1246,9 @@ export class RewardsService {
     // GIFSY_STAFF with rewards:manage_orders — and only on PHYSICAL_GIFT orders. Everyone else
     // (CLIENT_ADMIN, read-only staff, sales, the member's own list) gets the fields OMITTED.
     const showDelivery = operatorManagesOrders && !isSalesViewer(user.role);
+    // Proof of delivery (2026-11-30): operator / client-admin list flags a Delivered physical gift with no POD
+    // ("No POD"). One extra query for the page's Delivered rows; never on the member view.
+    const noPodIds = memberView ? null : await loadNoPodOrderIds(this.prisma, orders);
     const mapped = orders.map(({
       metadata, pointsDeducted, partner,
       deliveryName, deliveryPhone, deliveryAddressLine1, deliveryAddressLine2,
@@ -1274,6 +1278,7 @@ export class RewardsService {
       // Fulfilling operator only (sees the code): the server would accept a set-once PIN / provider
       // on the stored code (F4 — one rule, canFillStoredVoucher; the console row's PIN box uses it).
       ...(memberView || hideCodes ? {} : { voucherFillable: canFillStoredVoucher({ ...o, pointsDeducted, metadata }) }),
+      ...(noPodIds ? { noPod: noPodIds.has(o.id) } : {}),
       returnedAt: o.status === 'RETURNED' ? o.updatedAt : null,
     }));
     // Non-Gifsy viewer (client admin / partner / sales): the fulfiller is shown as "Via API" (owner 2026-11-26).
@@ -3889,6 +3894,8 @@ export class RewardsService {
         })
       : [];
     const tenantName = new Map(clients.map((c) => [c.id, c.internalName]));
+    // Proof of delivery (2026-11-30): "No POD" flag for Delivered physical gifts (one query per page).
+    const noPodIds = await loadNoPodOrderIds(this.prisma, orders);
 
     const nowMs = Date.now();
     const items = orders.map((o) => {
@@ -3921,6 +3928,7 @@ export class RewardsService {
         createdAt: o.createdAt,
         updatedAt: o.updatedAt,
         dispatchSla: sla,
+        noPod: noPodIds.has(o.id),
       };
     });
 

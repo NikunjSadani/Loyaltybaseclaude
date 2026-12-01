@@ -59,6 +59,7 @@ import { MaskedPin } from '@/components/operator/masked-pin';
 import { UploadTruncationNote, TRUNCATION_NEXT } from '@/components/admin/UploadTruncationNote';
 import { formatISTDateTime } from '@/lib/ist-date';
 import { StockHistoryPanel, StockReviewBanner } from './stock-history';
+import { OrderPodPanel, NoPodBadge } from '@/components/pod/OrderPodPanel';
 
 /* ─── Backend shapes ─────────────────────────────────────────────────────────── */
 
@@ -150,6 +151,8 @@ interface OrderItem {
   deliveryCity?: string | null;
   deliveryState?: string | null;
   deliveryPincode?: string | null;
+  /** Operator / client-admin list: a Delivered physical gift with no proof of delivery (flag only). */
+  noPod?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -1896,6 +1899,25 @@ function OrderRow({
   const [manualReason, setManualReason] = useState('');
   const [manualBusy, setManualBusy] = useState(false);
   const [manualErr, setManualErr] = useState('');
+  // Proof of delivery (2026-11-30): the per-order POD panel opens under the row. Gifsy ops upload / remove;
+  // a client admin views (the server decides — OrderPodPanel only reflects canUpload / canRemove).
+  const [podOpen, setPodOpen] = useState(false);
+  const [noPodLocal, setNoPodLocal] = useState<boolean | undefined>(undefined);
+  useEffect(() => { setNoPodLocal(undefined); }, [order.noPod]);
+  const noPod = noPodLocal ?? order.noPod === true;
+  const cashOrder = CASH_REDEMPTION_MODES.has(order.redemptionMode ?? order.reward?.redemptionMode ?? '');
+  const podToggle = cashOrder ? null : (
+    <button
+      type="button"
+      onClick={() => setPodOpen((v) => !v)}
+      aria-expanded={podOpen}
+      className="block mt-1 text-[10px] font-semibold text-[var(--brand-primary)] hover:underline"
+      data-testid="order-pod-toggle"
+    >
+      {podOpen ? 'Hide proof of delivery' : 'Proof of delivery…'}
+      <span className="sr-only"> for order {order.orderNumber ?? order.id.slice(-8)}</span>
+    </button>
+  );
 
   const retryWithHubble = async () => {
     setRetryBusy(true); setRetryMsg('');
@@ -2060,6 +2082,9 @@ function OrderRow({
           <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full border ${ORDER_STATUS_BADGE[order.status] ?? ORDER_STATUS_BADGE.REVERSED}`}>
             {order.status}
           </span>
+          {noPod && <NoPodBadge className="ml-1" />}
+          {/* View-only list (no Action column): the proof-of-delivery toggle sits under the status. */}
+          {!canManage && podToggle}
           {/* View-only viewers never receive the code — the server sends only an "issued" flag. */}
           {hasIssuedVoucher(order.voucherCode) ? (
             <>
@@ -2197,10 +2222,19 @@ function OrderRow({
                   {retryMsg && <span className="text-[10px] text-gray-500" role="status">{retryMsg}</span>}
                 </>
               )}
+              {/* Operators: upload / remove proof of delivery (last, after the status actions). */}
+              {podToggle}
             </div>
           </td>
         )}
       </tr>
+      {podOpen && !cashOrder && (
+        <tr>
+          <td colSpan={canManage ? 9 : 8} className="px-4 py-4 bg-gray-50/70">
+            <OrderPodPanel orderId={order.id} audience="portal" onChanged={(l) => setNoPodLocal(l.noPod)} />
+          </td>
+        </tr>
+      )}
       {canManage && canCancelVoucher && postRefundFlag && ackOpen && (
         <tr>
           <td colSpan={canManage ? 9 : 8} className="px-4 py-4 bg-red-50/50">

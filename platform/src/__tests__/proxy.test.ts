@@ -285,6 +285,18 @@ describe('proxy — Step 2: passthroughs before auth', () => {
     expect((await run(makeReq('/api/help'))).status).toBe(401);
   });
 
+  // Proof of delivery: the Excel's 15-day public POD links carry only the signed query token.
+  it('PUBLIC_EXACT_PATHS (/api/pod/view) passes through without a session; the signed-in POD routes do not', async () => {
+    const res = await run(makeReq('/api/pod/view?token=t'));
+    expect(isNext(res)).toBe(true);
+    expect(res.status).not.toBe(401);
+    expect(fwd(res, 'authorization')).toBeNull();
+    expect((await run(makeReq('/api/pod/view-other'))).status).toBe(401);
+    expect((await run(makeReq('/api/rewards/pod/p1/file'))).status).toBe(401);
+    expect((await run(makeReq('/api/rewards/orders/o1/pod'))).status).toBe(401);
+    expect((await run(makeReq('/api/vendor/pod/p1/file'))).status).toBe(401);
+  });
+
   it('other /api/public/* paths are NOT exempt → 401 without a token', async () => {
     const res = await run(makeReq('/api/public/something-else'));
     expect(res.status).toBe(401);

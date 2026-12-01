@@ -94,6 +94,8 @@ decision dialogue; this doc is the blueprint we build from. **Ideal-first**, wit
 
 **`RedemptionOrder` — additive fields** for dispatch: `fulfilmentChannel(enum)`, `logisticsPartner?`, `supplierOrderRef?` (e.g. Amazon order id), `fulfilledByVendorId?(FK, =the item's vendor when sourceType=VENDOR)`, `podUrl?`. **Reuse** existing `orderNumber` (reformat NEW orders to `TENANT-YY-######`; existing untouched), `status`+`statusHistory`, `trackingNumber/trackingUrl/voucherCode/*`, `dispatchedAt/deliveredAt/cancelledAt`, `valuePaise`. Set `valuePaise = the item's sellingValuePaise` at redemption (store explicitly → exact 194R + reporting, no rounding drift).
 
+> **Proof of delivery — FILES (2026-11-30, owner-approved, all clients):** the typed `podUrl` above is now LEGACY (still stored, shown read-only, and exported). POD is uploaded as files in `RedemptionOrderPod` (`redemption_order_pods`; PDF/JPG/PNG, ≤ 10 MB, ≤ 5 live per order, soft remove, audited) by Gifsy ops (GIFSY_ADMIN / staff with `rewards:manage_orders`) and the fulfilling vendor (inside the vendor PII window); the client admin views only; members get nothing. POD is optional — a Delivered physical gift with none is flagged "No POD". The Redemption report links each file with a PUBLIC 15-day token (`/api/pod/view?token=`). Code: `api/src/rewards/pod/`, `platform/src/components/pod/OrderPodPanel.tsx`.
+
 Enums: `GiftSourceType`, `VendorStatus`, `VendorGrantStatus`, `GiftApprovalPolicy`, `GiftModerationStatus`, `GiftFulfilmentChannel`. Extend `UserRole` with `VENDOR`.
 
 ---
