@@ -12,6 +12,9 @@
  * unrevealed amount — D1′ scope).
  * Copy (UI/UX audit): plain words for HO / MIS — no vendor names or internal codes; every count in Indian grouping;
  * each removed holder has its own Retrieve link that opens Allocate with that person pre-selected.
+ * Possible self-dealing (security audit 2026-11-30): HO / Gifsy / MIS get `needsAttention.selfDealing` — flagged
+ * redemptions, counts per rule (plain words, zero counts left out) and the server's rules text — with a link to
+ * Transactions filtered to flagged rows. SALES get null and never see it.
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
@@ -24,7 +27,7 @@ import { Button } from '@/components/ui/button';
 import { formatInrPaise } from '@/lib/money-format';
 import { LIVE_STATE_LABEL } from '@/lib/scratch/setup';
 import type { ScratchMe, ScratchMeCampaign } from '@/lib/scratch/me';
-import { progressLabel, scratchReportsApi, zoneLabel, type ScratchDashboard, type ScratchZones } from '@/lib/scratch/reports';
+import { progressLabel, RISK_FLAG_CODES, riskFlagLabel, scratchReportsApi, zoneLabel, type ScratchDashboard, type ScratchZones } from '@/lib/scratch/reports';
 import { ClosedBanner, ErrorBox, Loading, WithScratchCampaign } from '../_components/scratch-shared';
 
 type Load<T> = { status: 'loading' } | { status: 'error'; message: string } | { status: 'ready'; data: T };
@@ -78,7 +81,9 @@ function Attention({
   href,
   linkLabel,
   children,
+  testId,
 }: {
+  testId?: string;
   tone: 'danger' | 'warning' | 'ok';
   title: string;
   detail?: string;
@@ -94,7 +99,7 @@ function Attention({
         : 'border-emerald-200 bg-emerald-50 text-emerald-900';
   const Icon = tone === 'ok' ? CheckCircle2 : AlertTriangle;
   return (
-    <li className={`rounded-lg border px-3 py-2 text-sm flex items-start gap-2 ${cls}`}>
+    <li className={`rounded-lg border px-3 py-2 text-sm flex items-start gap-2 ${cls}`} data-testid={testId}>
       <Icon className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
       <div className="flex-1">
         <p className="font-medium">{title}</p>
@@ -122,6 +127,39 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
   const canRetrieve = me.nav.allocate && !me.readOnly;
 
   const attention: React.ReactNode[] = [];
+  const selfDealing = sales ? null : (d.needsAttention?.selfDealing ?? null);
+  if (selfDealing && selfDealing.redemptions > 0) {
+    const counts = RISK_FLAG_CODES.filter((c) => (selfDealing.byRule[c] ?? 0) > 0);
+    attention.push(
+      <Attention
+        key="self-dealing"
+        testId="attention-self-dealing"
+        tone="danger"
+        title={`Possible self-dealing: ${plural(selfDealing.redemptions, 'redemption')}`}
+        detail="These redemptions look like the rep may have given cards to themselves or another staff member. Check them before approval."
+        href="/scratch/transactions?flagged=true"
+        linkLabel="See flagged redemptions"
+      >
+        <ul className="mt-1 space-y-0.5 text-xs" aria-label="Flagged redemptions by rule">
+          {counts.map((c) => (
+            <li key={c}>
+              {riskFlagLabel(c)}: {inr(selfDealing.byRule[c])}
+            </li>
+          ))}
+        </ul>
+        {selfDealing.rules.length > 0 && (
+          <div className="mt-1 text-xs">
+            <p className="font-medium">How a redemption gets flagged:</p>
+            <ul className="ml-4 list-disc" aria-label="Self-dealing rules">
+              {selfDealing.rules.map((r) => (
+                <li key={r}>{r}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </Attention>,
+    );
+  }
   if (m.failed > 0) {
     attention.push(
       <Attention

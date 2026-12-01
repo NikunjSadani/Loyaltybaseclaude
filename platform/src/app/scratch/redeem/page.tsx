@@ -16,6 +16,11 @@
  * Late answers (UI/UX audit): every lookup / send-OTP / verify / quote is tagged with the outlet ID, mobile and cases
  * it was asked for; an answer that arrives after the rep changed any of them is dropped (it would describe another
  * outlet / number / case count).
+ *
+ * Test server (audit 2026-11-30): with the fixed test OTP on, send-otp answers `{sent:false, testMode:true, message}` —
+ * no SMS was sent. The page says so in amber (the server's message + "use the test OTP") instead of "OTP sent to …";
+ * real sends are unchanged. Cap refusals (OTPs per rep per day, resends per day, outlet-name rules, staff phone) are
+ * shown verbatim in the step where they happen.
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -105,6 +110,8 @@ export default function ScratchRedeemPage() {
   // Step 2 — mobile + OTP
   const [mobile, setMobile] = useState('');
   const [otpSentTo, setOtpSentTo] = useState<string | null>(null);
+  /** Set when the server said no SMS went out (test server) — its own message. */
+  const [otpTestNote, setOtpTestNote] = useState<string | null>(null);
   const [otp, setOtp] = useState('');
   const [otpRef, setOtpRef] = useState<string | null>(null);
   const [otpBusy, setOtpBusy] = useState(false);
@@ -176,6 +183,7 @@ export default function ScratchRedeemPage() {
   };
   const clearOtp = () => {
     setOtpSentTo(null);
+    setOtpTestNote(null);
     setOtp('');
     setOtpRef(null);
     setOtpError(null);
@@ -249,6 +257,7 @@ export default function ScratchRedeemPage() {
       return;
     }
     setOtpSentTo(r.data.mobile);
+    setOtpTestNote(r.data.sent === false || r.data.testMode ? (r.data.message?.trim() || 'No SMS was sent.') : null);
     setOtpRef(null);
     setOtp('');
     setCooldown(r.data.resendAfterSeconds);
@@ -440,7 +449,7 @@ export default function ScratchRedeemPage() {
                       {lookup.name}
                     </p>
                   ) : (
-                    <Input label="Outlet name (optional)" id="redeem-outlet-name" value={outletName} onChange={(e) => setOutletName(e.target.value)} maxLength={200} />
+                    <Input label="Outlet name (optional)" id="redeem-outlet-name" value={outletName} onChange={(e) => setOutletName(e.target.value)} maxLength={60} />
                   )}
                 </div>
               )}
@@ -471,10 +480,19 @@ export default function ScratchRedeemPage() {
                     {otpSentTo ? (cooldown > 0 ? `Resend in ${cooldown}s` : 'Resend OTP') : 'Send OTP'}
                   </Button>
                 </div>
+                {otpSentTo && !otpRef && otpTestNote && (
+                  <div role="status" data-testid="otp-test-mode" className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900 flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
+                    <div>
+                      <p className="font-medium">{otpTestNote}</p>
+                      <p>No SMS went to {otpSentTo} — this is a test server. Enter the test OTP below.</p>
+                    </div>
+                  </div>
+                )}
                 {otpSentTo && !otpRef && (
                   <div className="flex gap-2 items-end">
                     <div className="flex-1">
-                      <Input label={`OTP sent to ${otpSentTo}`} id="redeem-otp" inputMode="numeric" autoComplete="one-time-code" value={otp} onChange={(e) => setOtp(e.target.value)} maxLength={8} />
+                      <Input label={otpTestNote ? `Test OTP for ${otpSentTo}` : `OTP sent to ${otpSentTo}`} id="redeem-otp" inputMode="numeric" autoComplete="one-time-code" value={otp} onChange={(e) => setOtp(e.target.value)} maxLength={8} />
                     </div>
                     <Button onClick={verifyOtp} disabled={!/^\d{4,8}$/.test(otp.trim()) || otpBusy} loading={otpBusy}>
                       Verify

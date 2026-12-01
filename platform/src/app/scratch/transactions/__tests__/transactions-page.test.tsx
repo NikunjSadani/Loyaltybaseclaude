@@ -48,7 +48,7 @@ const row = (over: Partial<ScratchTxRow> = {}): ScratchTxRow => ({
     { channel: 'WHATSAPP', status: 'SENT', error: null, at: '2026-12-01T05:00:00.000Z', neverSent: false, problem: false },
     { channel: 'SMS', status: 'FAILED', error: 'DLT refused', at: '2026-12-01T05:00:00.000Z', neverSent: false, problem: true },
   ],
-  deliveryProblem: true, canResend: true, resendBlockedReason: null, canRotateLink: false,
+  deliveryProblem: true, canResend: true, resendBlockedReason: null, canRotateLink: false, flags: null,
   ...over,
 });
 const hoRow = () => row({
@@ -183,5 +183,82 @@ describe('/scratch/transactions', () => {
     fireEvent.click(within(item).getByRole('button', { name: /send a new link/i }));
     const dialog = await screen.findByRole('dialog');
     expect(dialog).toHaveTextContent('Sharma Stores (123456, ref SC-DIW-000001)');
+  });
+
+  describe('self-dealing flags (audit 2026-11-30 — HO / Gifsy / MIS only)', () => {
+    const HO = () => meOf({ role: 'CLIENT_ADMIN', kind: 'HO', seesAmounts: true, canExport: true });
+    const FLAGS = [
+      { code: 'STAFF_MOBILE' as const, message: 'Outlet mobile is the phone of staff member Asha (inactive / removed).' },
+      { code: 'REP_MANY_NEW_OUTLETS' as const, message: 'This rep redeemed to 4 outlets that are not in the uploaded list in this campaign.' },
+    ];
+
+    it('HO: plain-language badges with the reason as a tooltip, and the reasons spelled out when opened — never a rule code', async () => {
+      listItems = [{ ...hoRow(), flags: FLAGS }, { ...hoRow(), id: 'r2', ref: 'SC-DIW-000002', flags: [] }];
+      render(page(HO()));
+      const item = await screen.findByTestId('tx-SC-DIW-000001');
+      const badge = within(item).getByText('Outlet mobile is a staff phone');
+      expect(badge).toHaveAttribute('title', 'Outlet mobile is the phone of staff member Asha (inactive / removed).');
+      expect(within(item).getByText('Rep has many not-in-list outlets')).toBeInTheDocument();
+      fireEvent.click(within(item).getByRole('button', { expanded: false }));
+      const why = within(item).getByRole('list', { name: 'Why this redemption is flagged' });
+      expect(why).toHaveTextContent('Outlet mobile is a staff phone: Outlet mobile is the phone of staff member Asha (inactive / removed).');
+      expect(why).toHaveTextContent('This rep redeemed to 4 outlets');
+      expect(document.body.textContent).not.toMatch(/STAFF_MOBILE|REP_MANY_NEW_OUTLETS/);
+      const clean = screen.getByTestId('tx-SC-DIW-000002');
+      expect(clean).not.toHaveTextContent('staff phone');
+    });
+
+    it('HO: "Flagged only" sends flagged=true; the dashboard deep link (?flagged=true) pre-ticks it', async () => {
+      searchRef.current = 'flagged=true';
+      render(page(HO()));
+      await screen.findByTestId('tx-SC-DIW-000001');
+      expect(fetchMock.mock.calls[0][0]).toBe('/api/scratch/campaigns/camp1/redemptions?scope=all&flagged=true&limit=25');
+      const box = screen.getByRole('checkbox', { name: /Possible self-dealing only/ });
+      expect(box).toBeChecked();
+      fireEvent.click(box);
+      fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }));
+      await waitFor(() => expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/api/scratch/campaigns/camp1/redemptions?scope=all&limit=25'));
+      fireEvent.click(screen.getByRole('checkbox', { name: /Possible self-dealing only/ }));
+      fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }));
+      await waitFor(() => expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/api/scratch/campaigns/camp1/redemptions?scope=all&flagged=true&limit=25'));
+    });
+
+    it('SALES: no filter, no badges, and a ?flagged=true link is ignored (the API would refuse it)', async () => {
+      searchRef.current = 'flagged=true';
+      render(page(meOf({})));
+      const item = await screen.findByTestId('tx-SC-DIW-000001');
+      expect(fetchMock.mock.calls[0][0]).toBe('/api/scratch/campaigns/camp1/redemptions?scope=team&limit=25');
+      expect(screen.queryByRole('checkbox', { name: /self-dealing/ })).not.toBeInTheDocument();
+      expect(item).not.toHaveTextContent(/staff phone|self-dealing/i);
+      expect(screen.queryByText(/permission/i)).not.toBeInTheDocument();
+    });
+
+    it('HO Excel carries the "Possible self-dealing" column', async () => {
+      listItems = [{ ...hoRow(), flags: FLAGS }];
+      render(page(HO()));
+      await screen.findByTestId('tx-SC-DIW-000001');
+      fireEvent.click(screen.getByRole('button', { name: /Download Excel/ }));
+      await waitFor(() => expect(downloads).toHaveLength(1));
+      const buf = await new Promise<ArrayBuffer>((res) => {
+        const fr = new FileReader();
+        fr.onload = () => res(fr.result as ArrayBuffer);
+        fr.readAsArrayBuffer(downloads[0].blob);
+      });
+      const rows = XLSX.utils.sheet_to_json<Record<string, string>>(XLSX.read(new Uint8Array(buf), { type: 'array' }).Sheets.Redemptions);
+      expect(rows[0]['Possible self-dealing']).toMatch(/^Outlet mobile is a staff phone — Outlet mobile is the phone of staff member Asha/);
+      expect(rows[0]['Possible self-dealing']).toMatch(/Rep has many not-in-list outlets — This rep redeemed to 4 outlets/);
+    });
+  });
+
+  it('resend cap (429): the server message is shown verbatim on the row', async () => {
+    const CAP = 'A new link was already sent 5 times today for SC-DIW-000001 — the most allowed per day is 5. Try again tomorrow, or ask Gifsy to issue a link by hand.';
+    const base = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => (url.includes('/resend') ? json(CAP, false, 429) : base(url, init)));
+    render(page(meOf({})));
+    const item = await screen.findByTestId('tx-SC-DIW-000001');
+    fireEvent.click(within(item).getByRole('button', { expanded: false }));
+    fireEvent.click(within(item).getByRole('button', { name: /Send a new link/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Send new link' }));
+    await waitFor(() => expect(within(item).getByRole('alert')).toHaveTextContent(CAP));
   });
 });

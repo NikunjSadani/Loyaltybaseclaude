@@ -1,7 +1,7 @@
 /**
  * Scratch cards — dashboard + transactions (WP-W7): client types, fetch helpers and pure view helpers for
  *   GET  /api/scratch/campaigns/:id/dashboard
- *   GET  /api/scratch/campaigns/:id/redemptions?scope=&progress=&clubId=&from=&to=&q=&inList=&delivery=&cursor=&limit=
+ *   GET  /api/scratch/campaigns/:id/redemptions?scope=&progress=&clubId=&from=&to=&q=&inList=&delivery=&flagged=&cursor=&limit=
  *   GET  /api/scratch/campaigns/:id/redemptions/export   (same filters; SALES only at ZNM / NSM — OQ-19)
  *   GET  /api/scratch/campaigns/:id/zones                (HO / Gifsy / MIS)
  *   POST /api/scratch/redemptions/:rid/resend            (new link — the old one stops working, OQ-7)
@@ -10,6 +10,11 @@
  *
  * D1′ scope: the SERVER masks unrevealed amounts for SALES (`amountPaise: null`, `amountHidden: true`); this file only
  * renders that as "Hidden until scratched" — in the table AND in the Excel file. It never computes an amount itself.
+ *
+ * Self-dealing flags (security audit 2026-11-30, api/src/scratch/reports/risk-flags.ts): HO / Gifsy / MIS get `flags`
+ * per row (SALES get `flags: null` — nothing is shown to them), may filter `flagged=true` (the API refuses SALES with a
+ * 403, so the filter is never offered to them) and see a "Possible self-dealing" column in the Excel file. The rules
+ * are the server's; this file only turns each rule code into plain words.
  */
 import * as XLSX from 'xlsx';
 import { call, type FundResult } from '@/lib/fund';
@@ -42,6 +47,14 @@ export interface ScratchTxDelivery {
   problem: boolean;
 }
 
+export type RiskFlagCode = 'STAFF_MOBILE' | 'STAFF_UPI' | 'REP_MANY_NEW_OUTLETS' | 'REP_SHARED_UPI_NAME';
+
+/** One self-dealing flag on a redemption: the rule + the server's plain-language reason. */
+export interface RiskFlag {
+  code: RiskFlagCode;
+  message: string;
+}
+
 export interface ScratchTxRow {
   id: string;
   ref: string;
@@ -71,6 +84,8 @@ export interface ScratchTxRow {
   canResend: boolean;
   resendBlockedReason: string | null;
   canRotateLink: boolean;
+  /** Self-dealing flags — null for SALES (never shown to them); [] = nothing flagged. */
+  flags: RiskFlag[] | null;
 }
 
 export interface ScratchCampaignRef {
@@ -110,6 +125,8 @@ export interface ScratchTxFilters {
   q?: string;
   inList?: '' | 'true' | 'false';
   delivery?: '' | 'problem';
+  /** `true` = only redemptions with a self-dealing flag (HO / Gifsy / MIS — the API refuses SALES). */
+  flagged?: '' | 'true';
 }
 
 interface Counter {
@@ -149,6 +166,10 @@ export interface ScratchDashboard {
     byClub: { clubId: string; clubName: string; count: number }[];
     rows: { salesUserId: string; name: string; employeeCode: string | null; clubId: string; clubName: string; count: number }[];
   };
+  /** `selfDealing` is null for SALES (never shown to them). */
+  needsAttention: {
+    selfDealing: null | { redemptions: number; byRule: Record<RiskFlagCode, number>; rules: string[] };
+  };
 }
 
 export interface ScratchZones {
@@ -184,6 +205,7 @@ export function txQuery(f: ScratchTxFilters, extra: { cursor?: string | null; li
   set('q', f.q);
   set('inList', f.inList);
   set('delivery', f.delivery);
+  set('flagged', f.flagged);
   set('cursor', extra.cursor ?? undefined);
   if (extra.limit) set('limit', String(extra.limit));
   const s = p.toString();
@@ -262,6 +284,16 @@ const PROGRESS_TEXT: Record<ScratchProgress, string> = {
 };
 export const progressLabel = (p: string): string => PROGRESS_TEXT[p as ScratchProgress] ?? humanEnum(p);
 
+const RISK_FLAG_TEXT: Record<RiskFlagCode, string> = {
+  STAFF_MOBILE: 'Outlet mobile is a staff phone',
+  STAFF_UPI: 'UPI looks like a staff phone',
+  REP_MANY_NEW_OUTLETS: 'Rep has many not-in-list outlets',
+  REP_SHARED_UPI_NAME: "Shares a UPI name with this rep's other outlets",
+};
+/** A self-dealing rule in plain words (badge text) — never the code. */
+export const riskFlagLabel = (code: string): string => RISK_FLAG_TEXT[code as RiskFlagCode] ?? humanEnum(code);
+export const RISK_FLAG_CODES: RiskFlagCode[] = ['STAFF_MOBILE', 'STAFF_UPI', 'REP_MANY_NEW_OUTLETS', 'REP_SHARED_UPI_NAME'];
+
 /** ISO → "1 Dec 2026, 3:04 pm" in IST. */
 export function istDateTime(iso: string | null | undefined): string {
   if (!iso) return '';
@@ -276,6 +308,8 @@ export function istDateTime(iso: string | null | undefined): string {
  */
 export function exportSheetRows(items: ScratchTxRow[]): Record<string, string | number>[] {
   const rows: Record<string, string | number>[] = [];
+  // The flags column exists only when the server sent flags (HO / Gifsy / MIS); SALES files never carry it.
+  const withFlags = items.some((r) => r.flags != null);
   for (const r of items) {
     const wa = r.delivery.find((d) => d.channel === 'WHATSAPP');
     const sms = r.delivery.find((d) => d.channel === 'SMS');
@@ -297,6 +331,9 @@ export function exportSheetRows(items: ScratchTxRow[]): Record<string, string | 
       'WhatsApp link': deliveryLabel(wa),
       'SMS link': deliveryLabel(sms),
       'Links sent': r.linkSendCount,
+      ...(withFlags
+        ? { 'Possible self-dealing': r.flags?.length ? r.flags.map((f) => `${riskFlagLabel(f.code)} — ${f.message}`).join(' | ') : 'None' }
+        : {}),
     };
     const cards = r.cards.length ? r.cards : [null];
     for (const c of cards) {

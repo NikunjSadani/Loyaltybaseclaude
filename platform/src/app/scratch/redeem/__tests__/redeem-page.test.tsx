@@ -251,4 +251,86 @@ describe('/scratch/redeem', () => {
       expect(await screen.findByRole('dialog')).toHaveTextContent('Ravi Stores (123456, ref SC-PL25-000001)');
     });
   });
+
+  describe('test server + caps (audit 2026-11-30)', () => {
+    it('test server: the server message in amber (no SMS sent, use the test OTP) instead of "OTP sent to"; verify still works', async () => {
+      api.sendOtp.mockResolvedValue({
+        ok: true,
+        data: { sent: false, testMode: true, message: 'Test server: no SMS was sent. Enter the fixed test OTP.', mobile: '9876543210', expiresInSeconds: 600, resendAfterSeconds: 30 },
+      });
+      render(<ScratchRedeemPage />);
+      await screen.findByLabelText(/Outlet ID/);
+      type(/Outlet ID/, '123456');
+      fireEvent.click(await screen.findByRole('button', { name: 'Look up' }));
+      await screen.findByLabelText(/Outlet mobile number/);
+      type(/Outlet mobile number/, '9876543210');
+      fireEvent.click(screen.getByRole('button', { name: 'Send OTP' }));
+      const note = await screen.findByTestId('otp-test-mode');
+      expect(note).toHaveTextContent('Test server: no SMS was sent. Enter the fixed test OTP.');
+      expect(note).toHaveTextContent('No SMS went to 9876543210');
+      expect(note.className).toMatch(/amber/);
+      expect(screen.queryByText(/OTP sent to/)).toBeNull();
+      type(/Test OTP for 9876543210/, '123456');
+      fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
+      expect(await screen.findByText(/Mobile verified/)).toBeTruthy();
+      expect(screen.queryByTestId('otp-test-mode')).toBeNull();
+    });
+
+    it('a real send is unchanged: "OTP sent to …", no test-server note', async () => {
+      await throughOtp();
+      expect(screen.queryByTestId('otp-test-mode')).toBeNull();
+    });
+
+    const sendOtpRefusal = async (status: number, message: string) => {
+      api.sendOtp.mockResolvedValue({ ok: false, status, message });
+      render(<ScratchRedeemPage />);
+      await screen.findByLabelText(/Outlet ID/);
+      type(/Outlet ID/, '123456');
+      fireEvent.click(await screen.findByRole('button', { name: 'Look up' }));
+      await screen.findByLabelText(/Outlet mobile number/);
+      type(/Outlet mobile number/, '9876543210');
+      fireEvent.click(screen.getByRole('button', { name: 'Send OTP' }));
+      expect((await screen.findAllByRole('alert')).some((a) => a.textContent === message)).toBe(true);
+      expect(screen.queryByLabelText(/OTP sent to/)).toBeNull();
+    };
+
+    it('OTP-per-rep daily cap (429) is shown verbatim', () =>
+      sendOtpRefusal(429, 'You have sent 60 outlet OTPs today — the most allowed per day. Try again tomorrow; if you need more, tell your manager or Gifsy.'));
+
+    it('staff-phone refusal (422) is shown verbatim', () =>
+      sendOtpRefusal(422, 'This mobile number belongs to a staff member of this brand, so cards cannot be redeemed to it. Use the outlet owner’s own mobile number.'));
+
+    it('outlet-name rule (422) on submit is shown verbatim, with the typed name sent', async () => {
+      const MSG = 'The outlet name cannot contain a link or web address — type only the shop’s name.';
+      outlets.lookup.mockResolvedValue({ ok: true, data: { ...LOOKUP, inList: false, name: null, nameLocked: false, hasListMobile: false, listMobile: null } });
+      api.redeem.mockResolvedValue({ ok: false, status: 422, message: MSG });
+      render(<ScratchRedeemPage />);
+      await screen.findByLabelText(/Outlet ID/);
+      type(/Outlet ID/, '123456');
+      fireEvent.click(await screen.findByRole('button', { name: 'Look up' }));
+      await screen.findByLabelText(/Outlet name/);
+      type(/Outlet name/, 'Ravi www.win.in');
+      type(/Outlet mobile number/, '9876543210');
+      fireEvent.click(screen.getByRole('button', { name: 'Send OTP' }));
+      await screen.findByLabelText(/OTP sent to/);
+      type(/OTP sent to/, '123456');
+      fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
+      await screen.findByText(/Mobile verified/);
+      type(/Cumulative cases sold/, '25');
+      fireEvent.click(screen.getByRole('button', { name: 'Check cards' }));
+      fireEvent.click(await screen.findByRole('button', { name: /Submit and send the link/ }));
+      expect((await screen.findAllByRole('alert')).some((a) => a.textContent === MSG)).toBe(true);
+      expect(api.redeem.mock.calls[0][1].outletName).toBe('Ravi www.win.in');
+    });
+
+    it('resend cap (429) in My redemptions is shown verbatim', async () => {
+      const CAP = 'A new link was already sent 5 times today for SC-PL25-000001 — the most allowed per day is 5. Try again tomorrow, or ask Gifsy to issue a link by hand.';
+      api.mine.mockResolvedValue({ ok: true, data: { items: [VIEW], nextCursor: null } });
+      api.resend.mockResolvedValue({ ok: false, status: 429, message: CAP });
+      render(<ScratchRedeemPage />);
+      fireEvent.click(await screen.findByRole('button', { name: 'Send a new link' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Send new link' }));
+      expect((await screen.findAllByRole('alert')).some((a) => a.textContent === CAP)).toBe(true);
+    });
+  });
 });

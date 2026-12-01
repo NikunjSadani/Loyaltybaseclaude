@@ -41,6 +41,7 @@ const dash = (over: Partial<ScratchDashboard> = {}): ScratchDashboard => ({
   notInList: { redemptions: 4, outlets: 3 },
   zones: { unzonedRedemptions: 2, unzonedCards: 3, forcedOffRatio: 1 },
   removedHolders: { total: 6, byClub: [], rows: [{ salesUserId: 'su9', name: 'Ravi', employeeCode: 'E9', clubId: 'club1', clubName: 'Gold', count: 6 }] },
+  needsAttention: { selfDealing: null },
   ...over,
 });
 
@@ -151,5 +152,45 @@ describe('/scratch/dashboard', () => {
     fetchMock.mockImplementationOnce(async () => json('Scratch cards are not switched on for this brand.', false, 404));
     render(page({ status: 'ready', me: meOf() }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Scratch cards are not switched on for this brand.');
+  });
+
+  describe('possible self-dealing (audit 2026-11-30 — HO / Gifsy / MIS only)', () => {
+    const RULES = [
+      'Outlet mobile is the phone of a staff member of this brand (active, inactive or removed).',
+      'The UPI ID is a phone number (e.g. 98xxxxxxxx@ybl) that is the phone of a staff member.',
+      'One rep redeemed to 3 or more different outlets that are not in the uploaded list.',
+      "2 or more of one rep's outlets use UPI IDs with the same name before the \"@\" (any bank).",
+    ];
+    const flagged = { redemptions: 3, byRule: { STAFF_MOBILE: 2, STAFF_UPI: 0, REP_MANY_NEW_OUTLETS: 1, REP_SHARED_UPI_NAME: 1 }, rules: RULES };
+
+    it('HO: counts per rule in plain words, the rules text, and a link to the flagged transactions', async () => {
+      payload = dash({ needsAttention: { selfDealing: flagged } });
+      render(page({ status: 'ready', me: meOf() }));
+      const att = await screen.findByTestId('attention');
+      const item = screen.getByTestId('attention-self-dealing');
+      expect(item).toHaveTextContent('Possible self-dealing: 3 redemptions');
+      expect(item).toHaveTextContent('Outlet mobile is a staff phone: 2');
+      expect(item).toHaveTextContent('Rep has many not-in-list outlets: 1');
+      expect(item).toHaveTextContent("Shares a UPI name with this rep's other outlets: 1");
+      expect(item).not.toHaveTextContent('UPI looks like a staff phone'); // zero counts are not listed
+      for (const r of RULES) expect(item).toHaveTextContent(r);
+      expect(att).not.toHaveTextContent(/STAFF_MOBILE|REP_MANY_NEW_OUTLETS|REP_SHARED_UPI_NAME/);
+      expect(screen.getByRole('link', { name: 'See flagged redemptions' })).toHaveAttribute('href', '/scratch/transactions?flagged=true');
+    });
+
+    it('HO with nothing flagged: no self-dealing item', async () => {
+      payload = dash({ needsAttention: { selfDealing: { ...flagged, redemptions: 0, byRule: { STAFF_MOBILE: 0, STAFF_UPI: 0, REP_MANY_NEW_OUTLETS: 0, REP_SHARED_UPI_NAME: 0 } } } });
+      render(page({ status: 'ready', me: meOf() }));
+      await screen.findByTestId('attention');
+      expect(screen.queryByTestId('attention-self-dealing')).not.toBeInTheDocument();
+    });
+
+    it('SALES never see it (the server sends null; even a stray payload is not shown to a sales view)', async () => {
+      payload = dash({ kind: 'SALES', scope: 'team', seesAmounts: false, zones: null, needsAttention: { selfDealing: flagged } });
+      render(page({ status: 'ready', me: meOf({ role: 'SALES_ISR', kind: 'SALES', seesAmounts: false, canExport: false }) }));
+      await screen.findByTestId('attention');
+      expect(screen.queryByTestId('attention-self-dealing')).not.toBeInTheDocument();
+      expect(document.body.textContent).not.toMatch(/self-dealing/i);
+    });
   });
 });

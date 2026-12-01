@@ -14,6 +14,11 @@
  * (shown once, M6). MIS is read-only — no action buttons. Every outcome is shown, failures by channel with the reason.
  * Excel: HO / Gifsy / MIS, and SALES only at the ZNM / NSM levels (OQ-19) — masked exactly like the screen; built in
  * the browser with the formula-safe helpers (lib/xlsx-safe).
+ * Self-dealing flags (security audit 2026-11-30): HO / Gifsy / MIS see each row's flags as plain-language badges (the
+ * server's reason as the tooltip, and spelled out when the row is opened), a "Possible self-dealing only" filter
+ * (`flagged=true`, deep link `?flagged=true` from the dashboard) and the flags column in the Excel file. SALES get
+ * `flags: null` from the server and are never offered the filter (the API answers 403 to it) — a `?flagged=true`
+ * link opened by a sales user is ignored.
  */
 
 import React, { Suspense, useCallback, useEffect, useState } from 'react';
@@ -34,6 +39,7 @@ import {
   istDateTime,
   payoutLabel,
   progressLabel,
+  riskFlagLabel,
   SCRATCH_PROGRESS,
   scratchReportsApi,
   totalLabel,
@@ -56,6 +62,7 @@ export default function ScratchTransactionsPage() {
 function TransactionsScreen() {
   const params = useSearchParams();
   const initial: ScratchTxFilters = {
+    flagged: params.get('flagged') === 'true' ? 'true' : '',
     progress: (SCRATCH_PROGRESS as string[]).includes(params.get('progress') ?? '') ? (params.get('progress') as ScratchProgress) : '',
     inList: params.get('inList') === 'false' ? 'false' : params.get('inList') === 'true' ? 'true' : '',
     delivery: params.get('delivery') === 'problem' ? 'problem' : '',
@@ -71,7 +78,8 @@ type ListState = { status: 'loading' } | { status: 'error'; message: string } | 
 
 function Transactions({ me, campaign, picker, initial }: { me: ScratchMe; campaign: ScratchMeCampaign; picker: React.ReactNode; initial: ScratchTxFilters }) {
   const sales = me.kind === 'SALES';
-  const [draft, setDraft] = useState<ScratchTxFilters>({ scope: sales ? 'team' : 'all', ...initial });
+  // SALES never get the self-dealing filter (the API refuses it with a 403) — drop it from a deep link.
+  const [draft, setDraft] = useState<ScratchTxFilters>({ scope: sales ? 'team' : 'all', ...initial, ...(sales ? { flagged: '' } : {}) });
   const [filters, setFilters] = useState<ScratchTxFilters>(draft);
   const [list, setList] = useState<ListState>({ status: 'loading' });
   const [more, setMore] = useState<{ busy: boolean; error: string | null }>({ busy: false, error: null });
@@ -202,6 +210,12 @@ function Transactions({ me, campaign, picker, initial }: { me: ScratchMe; campai
           <input type="checkbox" checked={draft.delivery === 'problem'} onChange={(e) => set({ delivery: e.target.checked ? 'problem' : '' })} />
           Link not delivered only
         </label>
+        {!sales && (
+          <label className="flex items-center gap-2 text-sm text-gray-700 self-end pb-2">
+            <input type="checkbox" checked={draft.flagged === 'true'} onChange={(e) => set({ flagged: e.target.checked ? 'true' : '' })} />
+            Possible self-dealing only
+          </label>
+        )}
         <div className="flex gap-2 sm:col-span-2 lg:col-span-4">
           <Button type="submit" size="sm">
             Apply filters
@@ -319,6 +333,11 @@ function TxRow({ row, campaignId, onChanged }: { row: ScratchTxRow; campaignId: 
           {row.outletCode} · {row.ref} · {istDateTime(row.createdAt)}
         </span>
         {!row.inList && <Badge variant="warning">Not in list</Badge>}
+        {row.flags?.map((f) => (
+          <Badge key={f.code} variant="danger" title={f.message}>
+            {riskFlagLabel(f.code)}
+          </Badge>
+        ))}
         <span className="text-xs text-gray-600">
           {row.club.name} · {row.cardCount.toLocaleString('en-IN')} card{row.cardCount === 1 ? '' : 's'} · {totalLabel(row)}
         </span>
@@ -342,6 +361,18 @@ function TxRow({ row, campaignId, onChanged }: { row: ScratchTxRow; campaignId: 
       )}
       {open && (
         <div className="border-t border-gray-100 px-3 py-3 space-y-3">
+          {row.flags && row.flags.length > 0 && (
+            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-900">
+              <p className="font-medium">Possible self-dealing — check this redemption before approving it.</p>
+              <ul className="mt-1 ml-4 list-disc space-y-0.5 text-xs" aria-label="Why this redemption is flagged">
+                {row.flags.map((f) => (
+                  <li key={f.code}>
+                    <span className="font-semibold">{riskFlagLabel(f.code)}:</span> {f.message}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           {/* Wide card table scrolls sideways on a phone instead of squashing (UI/UX audit). */}
           <div className="-mx-3 overflow-x-auto px-3" data-testid={`cards-scroll-${row.ref}`}>
           <table className="w-full min-w-[34rem] text-sm" aria-label={`Cards of ${row.ref}`}>

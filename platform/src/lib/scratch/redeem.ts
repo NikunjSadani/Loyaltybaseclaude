@@ -34,7 +34,12 @@ export interface RedeemCampaign {
 }
 
 export interface OtpSent {
+  /** false on a test server (fixed test OTP): no SMS was sent — `testMode` + `message` say so. */
   sent: boolean;
+  /** Test server (fixed test OTP, never prod): the SMS gateway was NOT called (audit 2026-11-30). */
+  testMode?: boolean;
+  /** The server's own wording for a test-server send, e.g. "Test server: no SMS was sent. Enter the fixed test OTP." */
+  message?: string;
   /** In FULL — owner decision 2026-11-30 (walkthrough #2 F-e): staff see the outlet mobile unmasked. */
   mobile: string;
   expiresInSeconds: number;

@@ -56,6 +56,7 @@ export const txRow = (over: Partial<ScratchTxRow> = {}): ScratchTxRow => ({
   canResend: true,
   resendBlockedReason: null,
   canRotateLink: false,
+  flags: null,
   ...over,
 });
 
@@ -155,6 +156,50 @@ describe('lib/scratch/me', () => {
     expect(pickCampaignId(cs, 'gone')).toBe('b');
     expect(pickCampaignId([{ id: 'a', live: false }], null)).toBe('a');
     expect(pickCampaignId([], null)).toBe('');
+  });
+});
+
+describe('self-dealing flags (audit 2026-11-30 — HO / Gifsy / MIS only)', () => {
+  const FLAGS = [
+    { code: 'STAFF_MOBILE' as const, message: 'Outlet mobile is the phone of staff member Asha.' },
+    { code: 'REP_SHARED_UPI_NAME' as const, message: "2 of this rep's outlets use UPI IDs with the same name (ram…@…)." },
+  ];
+
+  it('the "Flagged only" filter reaches the API as flagged=true; blank is dropped', () => {
+    expect(txQuery({ scope: 'all', flagged: 'true' })).toBe('?scope=all&flagged=true');
+    expect(txQuery({ flagged: '' })).toBe('');
+  });
+
+  it('every rule has a plain-language label — never the code', async () => {
+    const r = await import('../reports');
+    expect(r.riskFlagLabel('STAFF_MOBILE')).toBe('Outlet mobile is a staff phone');
+    expect(r.riskFlagLabel('STAFF_UPI')).toBe('UPI looks like a staff phone');
+    expect(r.riskFlagLabel('REP_MANY_NEW_OUTLETS')).toBe('Rep has many not-in-list outlets');
+    expect(r.riskFlagLabel('REP_SHARED_UPI_NAME')).toBe("Shares a UPI name with this rep's other outlets");
+    expect(r.riskFlagLabel('SOMETHING_NEW')).toBe('Something new');
+  });
+
+  it('Excel: a "Possible self-dealing" column with label + reason when the server sent flags; "None" when clean', () => {
+    const rows = exportSheetRows([txRow({ flags: FLAGS }), txRow({ id: 'r2', ref: 'SC-DIW-000002', flags: [] })]);
+    expect(rows[0]['Possible self-dealing']).toBe(
+      "Outlet mobile is a staff phone — Outlet mobile is the phone of staff member Asha. | Shares a UPI name with this rep's other outlets — 2 of this rep's outlets use UPI IDs with the same name (ram…@…).",
+    );
+    expect(rows[1]['Possible self-dealing']).toBe(rows[0]['Possible self-dealing']); // same redemption, second card
+    expect(rows[2]['Possible self-dealing']).toBe('None');
+  });
+
+  it('Excel: no flags column at all for sales (the server sends flags: null)', () => {
+    const rows = exportSheetRows([txRow()]);
+    expect(Object.keys(rows[0])).not.toContain('Possible self-dealing');
+  });
+
+  it('the flags column survives the formula-safe workbook path', () => {
+    const bytes = buildTransactionsWorkbook({
+      campaign: { id: 'c1', name: 'Diwali', code: 'DIW' }, scope: 'all', seesAmounts: true, generatedAt: '2026-12-01T06:00:00.000Z', total: 1,
+      items: [txRow({ flags: [{ code: 'STAFF_UPI', message: '=cmd|x The UPI ID is the phone number of staff member Ravi.' }] })],
+    });
+    const rows = XLSX.utils.sheet_to_json<Record<string, string>>(XLSX.read(bytes, { type: 'array' }).Sheets.Redemptions);
+    expect(rows[0]['Possible self-dealing']).toBe('UPI looks like a staff phone — =cmd|x The UPI ID is the phone number of staff member Ravi.');
   });
 });
 
