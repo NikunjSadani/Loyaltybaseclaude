@@ -264,7 +264,7 @@ describe('locationAggregateSql — real Postgres', () => {
         ('a3','r2','USAGE_REPORT','{"clientId":"bajaj"}','2026-11-08 07:00'),
         ('a4','x1','LOCATION_FENCE_BLOCK','{"flow":"KYC","clientId":"deoleo"}','2026-11-08 07:00');
     `);
-  }, 60_000);
+  }, 180_000); // embedded DB start can exceed 60 s under the full pre-push suite on the dev laptop (2026-12-01)
 
   afterAll(async () => {
     await db?.close();
