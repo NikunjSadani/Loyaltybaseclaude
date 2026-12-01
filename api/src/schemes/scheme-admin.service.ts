@@ -31,12 +31,29 @@ import {
   parseRosterUploadBuffer,
   OutletMatch,
 } from './scheme-roster.helper';
-import { OUTLET_FIELD_CATALOG, ROSTER_IDENTITY_COLUMNS } from './enrollment-form.helper';
+import {
+  CAMPAIGN_TYPES,
+  OUTLET_FIELD_CATALOG,
+  ROSTER_IDENTITY_COLUMNS,
+  validateFormSchema,
+} from './enrollment-form.helper';
 import {
   normalizeWhatsappConfirmForStore,
   parseWhatsappConfirmConfig,
+  validateWhatsappConfirmConfig,
   WhatsappConfirmVariable,
 } from './scheme-whatsapp-confirm.helper';
+import {
+  cloneFormSchemaWithFreshIds,
+  COPY_NAME_PREFIX,
+  CopyNote,
+  dedupeCopyName,
+  generateCopyCode,
+  planCopyDates,
+  remapWhatsappConfirm,
+} from './scheme-copy.helper';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
 import { Msg91Service } from '../notifications/msg91.service';
 import { formatDateIST, istDateKey } from '../common/ist-date';
 import { phoneLast10, isValidPhone } from '../common/audience/audience.helpers';
@@ -254,6 +271,278 @@ export class SchemeAdminService {
     return { scheme };
   }
 
+  // ── Copy (setup only → a new DRAFT in the SAME tenant) ─────────────────────
+
+  /**
+   * POST /v1/schemes/:id/copy — copy a scheme's SETUP into a brand-new DRAFT in the caller's
+   * tenant (owner decisions 2026-12-01):
+   *   - COPIED: name ("Copy of …", de-duplicated), description, image, dates (kept, or moved
+   *     when no longer valid), the metadata bag incl. the WhatsApp confirmation, the audience
+   *     rules, and the CURRENT enrollment form (all fields/options/validation/prefill/logic).
+   *   - NOT COPIED: roster, enrollments, submissions, media, broadcasts, report data, form
+   *     version history, audit rows, legacy reward-era settings.
+   * Every part passes the SAME validation/normalisation its own write path uses (create,
+   * setAudience, upsertEnrollmentForm, the WhatsApp-confirm validator); a part that would be
+   * refused is left out — never smuggled in — and the admin is told in `notes`.
+   *
+   * Isolation: the form gets FRESH field ids (all references remapped) in its own rows, so
+   * nothing in the copy shares an id/row with the source or its submissions/reports.
+   * Tenant: the source is loaded by (id, caller clientId) → another tenant's scheme is a 404,
+   * and the copy is always written to the caller's tenant. One transaction + one audit row.
+   */
+  async copy(user: JwtPayload, sourceId: string) {
+    const source = await this.prisma.scheme.findFirst({
+      where: { id: sourceId, clientId: user.clientId, deletedAt: null },
+      include: {
+        enrollmentForm: true,
+        _count: {
+          select: {
+            roster: { where: { deletedAt: null } },
+            enrollments: { where: { deletedAt: null } },
+            submissions: true,
+            broadcasts: true,
+            eligibility: true,
+            formVersions: true,
+          },
+        },
+      },
+    });
+    if (!source) throw new NotFoundException('Scheme not found');
+
+    const notes: CopyNote[] = [];
+    const now = new Date();
+
+    // ── Dates (create rule: end strictly after start; never born already ended) ──
+    const dates = planCopyDates(source.startDate, source.endDate, now);
+    if (dates.note) notes.push(dates.note);
+
+    // ── Enrollment form (the CURRENT version's definition, fresh ids) ──
+    let formData: { campaignType: string; formSchema: Record<string, unknown> } | null = null;
+    let idMap = new Map<string, string>();
+    if (source.enrollmentForm) {
+      const { formSchema, idMap: map } = cloneFormSchemaWithFreshIds(source.enrollmentForm.formSchema);
+      const campaignType = source.enrollmentForm.campaignType;
+      // Same validation upsertEnrollmentForm's DTO applies — an invalid stored form is not copied.
+      const formErrors = [
+        ...((CAMPAIGN_TYPES as readonly string[]).includes(campaignType)
+          ? []
+          : [`campaign type "${campaignType}" is not valid`]),
+        ...validateFormSchema(formSchema),
+      ];
+      if (formErrors.length === 0) {
+        formData = { campaignType, formSchema };
+        idMap = map;
+        if (source.enrollmentForm.version > 1) {
+          notes.push({
+            kind: 'NOT_COPIED',
+            message: `Form version history not copied — the copy starts at version 1 with the original's current form (version ${source.enrollmentForm.version}).`,
+          });
+        }
+      } else {
+        notes.push({
+          kind: 'NOT_COPIED',
+          message: `Enrollment form not copied: the original's form cannot be saved as it is (${formErrors.slice(0, 3).join('; ')}${formErrors.length > 3 ? '; …' : ''}). Build the form on the Enrollment form tab.`,
+        });
+      }
+    }
+
+    // ── Metadata bag + WhatsApp confirmation (dedicated validator, remapped field refs) ──
+    const sourceMeta = this.readMetadataObject(source.metadata);
+    const rawWhatsapp = sourceMeta.whatsappConfirm;
+    delete sourceMeta.whatsappConfirm;
+    let whatsappConfirm: Record<string, unknown> | undefined;
+    if (rawWhatsapp !== undefined && rawWhatsapp !== null) {
+      const waErrors = validateWhatsappConfirmConfig(rawWhatsapp);
+      if (waErrors.length > 0) {
+        notes.push({
+          kind: 'NOT_COPIED',
+          message: `WhatsApp confirmation not copied: the original's setting is incomplete (${waErrors.slice(0, 3).join('; ')}). Set it up on the WhatsApp tab.`,
+        });
+      } else {
+        const { config, dangling } = remapWhatsappConfirm(rawWhatsapp, idMap);
+        if (dangling.length > 0) {
+          // A FORM_FIELD reference whose field was not copied → the create/update guard would
+          // refuse an ENABLED config, so keep the rest of the setup but switch it off.
+          const wasOn = config.enabled === true;
+          config.enabled = false;
+          notes.push({
+            kind: 'ADJUSTED',
+            message: `WhatsApp confirmation copied${wasOn ? ' but switched OFF' : ''}: it used enrollment-form field(s) that were not copied, so those mappings were cleared. Fix the mapping on the WhatsApp tab${wasOn ? ' and switch it back on' : ''}.`,
+          });
+        }
+        whatsappConfirm = config;
+      }
+    }
+    const metadata = this.mergeMetadata({}, sourceMeta, whatsappConfirm);
+
+    // ── Audience rules (re-validated + re-normalised exactly like setAudience) ──
+    let audienceConfig: Prisma.InputJsonValue | undefined;
+    let audienceMode: { mode: string; frozen: boolean } | null = null;
+    if (source.audienceConfig !== null && source.audienceConfig !== undefined) {
+      const audience = await this.normaliseStoredAudience(source.audienceConfig);
+      if ('config' in audience) {
+        audienceConfig = audience.config;
+        audienceMode = { mode: audience.dto.mode, frozen: audience.dto.frozen === true };
+      } else {
+        notes.push({
+          kind: 'NOT_COPIED',
+          message: `Audience not copied: the original's audience setting is incomplete (${audience.error}). Set the audience on the Audience tab.`,
+        });
+      }
+    }
+
+    // ── Roster (never copied) — guidance depends on the audience type ──
+    const rosterCount = source._count.roster;
+    const rosterNote =
+      audienceMode?.mode === 'EXCEL'
+        ? 'Outlet roster not copied — upload a roster for this scheme on the Audience tab before activating. Until then no outlet can enroll.'
+        : audienceMode?.mode === 'FILTER' && audienceMode.frozen
+          ? "Outlet roster not copied — the audience filter was copied, but not the original's fixed outlet list. Open the Audience tab and save the audience to take a fresh outlet list before activating. Until then no outlet can enroll."
+          : audienceMode?.mode === 'FILTER'
+            ? 'Outlet roster not copied — the audience filter was copied and picks matching outlets when they enroll, so no upload is needed.'
+            : 'Outlet roster not copied — set the audience and roster for this scheme on the Audience tab.';
+    notes.push({
+      kind: 'NOT_COPIED',
+      message: rosterCount > 0 ? `${rosterNote} (The original has ${rosterCount} roster outlet${rosterCount === 1 ? '' : 's'}.)` : rosterNote,
+    });
+
+    // ── Collected data (never copied) ──
+    const { enrollments, submissions, broadcasts } = source._count;
+    if (enrollments + submissions + broadcasts > 0) {
+      const parts = [
+        enrollments > 0 ? `${enrollments} enrollment${enrollments === 1 ? '' : 's'}` : null,
+        submissions > 0 ? `${submissions} submission${submissions === 1 ? '' : 's'} with their photos and files` : null,
+        broadcasts > 0 ? `${broadcasts} broadcast${broadcasts === 1 ? '' : 's'}` : null,
+      ].filter(Boolean);
+      notes.push({
+        kind: 'NOT_COPIED',
+        message: `Collected data not copied: the original's ${parts.join(', ')} stay with the original. The copy starts with no enrollments and an empty report.`,
+      });
+    }
+
+    // ── Legacy reward-era settings (no create path can set them) ──
+    const legacyExpiryConfigs = await this.prisma.pointExpiryConfig.count({
+      where: { clientId: user.clientId, schemeId: source.id },
+    });
+    const hasLegacy =
+      source._count.eligibility > 0 ||
+      legacyExpiryConfigs > 0 ||
+      (source.budgetPaise ?? null) !== null ||
+      source.holdingPeriodDays !== 30 ||
+      !!source.termsAndConditions?.trim() ||
+      source.isStackable ||
+      source.priority !== 0;
+    if (hasLegacy) {
+      notes.push({
+        kind: 'NOT_COPIED',
+        message:
+          'Legacy reward settings not copied (eligibility list, budget, holding period, points expiry, terms, priority) — data-collection schemes do not use them.',
+      });
+    }
+
+    // ── Write everything in ONE transaction ──
+    const result = await this.prisma.$transaction(async (tx) => {
+      const prefix = `${COPY_NAME_PREFIX}${source.name.trim()}`;
+      const sameBase = await tx.scheme.findMany({
+        where: {
+          clientId: user.clientId,
+          deletedAt: null,
+          name: { startsWith: prefix, mode: 'insensitive' },
+        },
+        select: { name: true },
+      });
+      const name = dedupeCopyName(source.name, sameBase.map((s) => s.name));
+
+      const scheme = await tx.scheme.create({
+        data: {
+          clientId: user.clientId,
+          code: generateCopyCode(name, now),
+          name,
+          description: source.description,
+          startDate: dates.startDate,
+          endDate: dates.endDate,
+          imageUrl: source.imageUrl,
+          metadata: metadata as Prisma.InputJsonValue | undefined,
+          ...(audienceConfig !== undefined ? { audienceConfig } : {}),
+          // ALWAYS a draft — a copy can never go live or reach an outlet/rep until the admin
+          // activates it through the normal (audience + form gated) status path.
+          status: 'DRAFT',
+          // Same INERT reward columns as create (D5).
+          schemeType: 'PURCHASE_INCENTIVE',
+          rewardType: 'POINTS',
+          createdByUserId: user.sub,
+        },
+      });
+
+      if (formData) {
+        // Mirrors upsertEnrollmentForm's first save: current form at version 1 + its snapshot.
+        await tx.schemeEnrollmentForm.create({
+          data: {
+            schemeId: scheme.id,
+            campaignType: formData.campaignType,
+            formSchema: formData.formSchema as Prisma.InputJsonValue,
+            version: 1,
+          },
+        });
+        await tx.schemeEnrollmentFormVersion.create({
+          data: {
+            schemeId: scheme.id,
+            version: 1,
+            campaignType: formData.campaignType,
+            formSchema: formData.formSchema as Prisma.InputJsonValue,
+          },
+        });
+      }
+
+      await tx.auditLog.create({
+        data: {
+          actorId: user.sub,
+          action: 'CREATE',
+          entityType: 'SCHEME',
+          entityId: scheme.id,
+          newValues: { name: scheme.name, code: scheme.code, status: scheme.status } as Prisma.InputJsonValue,
+          metadata: {
+            event: 'SCHEME_COPY',
+            clientId: user.clientId,
+            role: user.role,
+            gifsyAssumed: user.assumed === true,
+            copiedFromSchemeId: source.id,
+            copiedFromSchemeName: source.name,
+            copiedFromSchemeCode: source.code,
+            notes: notes.map((n) => n.message),
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      return scheme;
+    });
+
+    return { scheme: result, sourceSchemeId: source.id, notes };
+  }
+
+  /**
+   * Re-run a STORED audienceConfig through the SetAudienceDto validation (same whitelist rules
+   * as the HTTP pipe) and the shared buildAudienceConfig normalisation. Returns the config to
+   * store, or a human-readable reason it would be refused.
+   */
+  private async normaliseStoredAudience(
+    raw: unknown,
+  ): Promise<{ config: Prisma.InputJsonValue; dto: SetAudienceDto } | { error: string }> {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { error: 'no audience type set' };
+    const dto = plainToInstance(SetAudienceDto, raw);
+    const errors = await validate(dto, { whitelist: true, forbidNonWhitelisted: true });
+    if (errors.length > 0) {
+      const flat = (errs: typeof errors): string[] =>
+        errs.flatMap((e) => [...Object.values(e.constraints ?? {}), ...flat(e.children ?? [])]);
+      return { error: flat(errors).slice(0, 3).join('; ') || 'invalid audience' };
+    }
+    try {
+      return { config: this.buildAudienceConfig(dto), dto };
+    } catch (e) {
+      return { error: e instanceof Error ? e.message : String(e) };
+    }
+  }
+
   // ── Status transition (activate / pause — D6) ──────────────────────────────
 
   async setStatus(user: JwtPayload, schemeId: string, dto: SetSchemeStatusDto) {
@@ -427,31 +716,7 @@ export class SchemeAdminService {
   async setAudience(user: JwtPayload, schemeId: string, dto: SetAudienceDto) {
     await this.assertSchemeOwnership(user, schemeId);
 
-    // A FILTER audience must actually narrow (B-MED-1): at least one facet array or
-    // kycApprovedOnly. An empty filter would silently snapshot EVERY tenant outlet.
-    if (dto.mode === 'FILTER') {
-      const f = dto.filter;
-      const hasFacet =
-        !!f &&
-        ([f.outletTypeIds, f.programNames, f.programCategories, f.zones, f.states].some(
-          (a) => Array.isArray(a) && a.length > 0,
-        ) ||
-          f.kycApprovedOnly === true);
-      if (!hasFacet) {
-        throw new BadRequestException(
-          'FILTER audience requires at least one filter facet or kycApprovedOnly',
-        );
-      }
-    }
-
-    const audienceConfig: Prisma.InputJsonValue = {
-      mode: dto.mode,
-      selfEnrollAllowed: dto.selfEnrollAllowed,
-      frozen: dto.frozen,
-      // Per-scheme enroller-edit flag (default false) — only persisted when explicitly set.
-      ...(dto.allowEnrollerEdit !== undefined ? { allowEnrollerEdit: dto.allowEnrollerEdit } : {}),
-      ...(dto.filter ? { filter: dto.filter as unknown as Prisma.InputJsonValue } : {}),
-    };
+    const audienceConfig = this.buildAudienceConfig(dto);
 
     await this.prisma.scheme.update({
       where: { id: schemeId },
@@ -496,6 +761,39 @@ export class SchemeAdminService {
     }
 
     return { audienceConfig, materializedCount };
+  }
+
+  /**
+   * The ONE normalisation of an audience into the stored audienceConfig shape — shared by
+   * setAudience and copy, so a copied audience can never be a shape setAudience would refuse.
+   * Throws 400 for a FILTER audience that does not narrow.
+   */
+  private buildAudienceConfig(dto: SetAudienceDto): Prisma.InputJsonValue {
+    // A FILTER audience must actually narrow (B-MED-1): at least one facet array or
+    // kycApprovedOnly. An empty filter would silently snapshot EVERY tenant outlet.
+    if (dto.mode === 'FILTER') {
+      const f = dto.filter;
+      const hasFacet =
+        !!f &&
+        ([f.outletTypeIds, f.programNames, f.programCategories, f.zones, f.states].some(
+          (a) => Array.isArray(a) && a.length > 0,
+        ) ||
+          f.kycApprovedOnly === true);
+      if (!hasFacet) {
+        throw new BadRequestException(
+          'FILTER audience requires at least one filter facet or kycApprovedOnly',
+        );
+      }
+    }
+
+    return {
+      mode: dto.mode,
+      selfEnrollAllowed: dto.selfEnrollAllowed,
+      frozen: dto.frozen,
+      // Per-scheme enroller-edit flag (default false) — only persisted when explicitly set.
+      ...(dto.allowEnrollerEdit !== undefined ? { allowEnrollerEdit: dto.allowEnrollerEdit } : {}),
+      ...(dto.filter ? { filter: dto.filter as unknown as Prisma.InputJsonValue } : {}),
+    };
   }
 
   // ── Roster upload (Mode B — chunked, dedup) ────────────────────────────────

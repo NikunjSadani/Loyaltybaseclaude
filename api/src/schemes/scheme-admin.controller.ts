@@ -57,6 +57,20 @@ export class SchemeAdminController {
     return this.admin.create(user, dto);
   }
 
+  /**
+   * POST /v1/schemes/:id/copy — copy a scheme's SETUP (details, dates, form, audience rules,
+   * WhatsApp confirmation) into a new DRAFT in the SAME tenant. Never the roster, enrollments,
+   * submissions, media, broadcasts or history. Gated EXACTLY like create (same @Roles +
+   * permission; tenant = the caller's JWT clientId, so a scheme in another tenant is a 404).
+   * Returns `{ scheme, sourceSchemeId, notes[] }` — every adjustment / omission, for the admin.
+   */
+  @Post(':id/copy')
+  @Roles('GIFSY_ADMIN')
+  @RequirePermission('schemes:write')
+  copy(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
+    return this.admin.copy(user, id);
+  }
+
   /** PATCH /v1/schemes/:id — edit-in-place (no duplicate). */
   @Patch(':id')
   @Roles('GIFSY_ADMIN')

@@ -5,6 +5,7 @@ import { ArrowLeft, ClipboardList, Megaphone, BarChart3, Loader2, AlertCircle } 
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { SchemeManager } from '@/components/admin/SchemeManager';
+import { CopySchemeButton, SchemeCopyNotesBanner } from '@/components/admin/CopyScheme';
 import { schemeApi, type CreateSchemeInput } from '@/lib/schemes';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -46,11 +47,17 @@ export default function SchemeDetailPage({ params }: { params: Promise<{ id: str
               className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-gray-200 text-gray-600 rounded-lg hover:bg-gray-50 transition-colors">
               <BarChart3 className="w-3.5 h-3.5" /> Report
             </Link>
+            <CopySchemeButton schemeId={id} />
           </div>
         )}
       </div>
 
-      {isNew ? <CreateSchemeForm /> : <SchemeManager schemeId={id} />}
+      {!isNew && <SchemeCopyNotesBanner schemeId={id} />}
+
+      {/* key={id}: copying from this page navigates to the SAME route with a new id — remount the
+          manager so no state seeded from the previous scheme (details inputs, WhatsApp draft)
+          survives into the copy. */}
+      {isNew ? <CreateSchemeForm /> : <SchemeManager key={id} schemeId={id} />}
     </div>
   );
 }

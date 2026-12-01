@@ -120,6 +120,18 @@ export interface UpdateSchemeInput {
   whatsappConfirm?: WhatsappConfirmConfig;
 }
 
+/** One thing the admin must know about a copy (POST /schemes/:id/copy → notes[]). */
+export interface SchemeCopyNote {
+  kind: 'ADJUSTED' | 'NOT_COPIED';
+  message: string;
+}
+
+export interface CopySchemeResult {
+  scheme: SchemeRecord;
+  sourceSchemeId: string;
+  notes: SchemeCopyNote[];
+}
+
 export interface UpsertEnrollmentFormInput {
   campaignType: CampaignType;
   formSchema: EnrollmentFormSchema;
@@ -519,6 +531,14 @@ export const schemeApi = {
   },
   update(schemeId: string, input: UpdateSchemeInput) {
     return api.patch<{ scheme: SchemeRecord }>(`${BASE}/${schemeId}`, input);
+  },
+  /**
+   * Copy a scheme's SETUP (details, dates, form, audience rules, WhatsApp confirmation) into a
+   * new DRAFT in the same tenant. Never the roster / enrollments / submissions / history.
+   * `notes` lists everything the backend adjusted or left out — show every one to the admin.
+   */
+  copy(schemeId: string) {
+    return api.post<CopySchemeResult>(`${BASE}/${encodeURIComponent(schemeId)}/copy`, {});
   },
   setStatus(schemeId: string, status: SchemeStatus) {
     return api.patch<{ scheme: SchemeRecord }>(`${BASE}/${schemeId}/status`, { status });
