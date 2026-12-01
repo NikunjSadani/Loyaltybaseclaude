@@ -47,10 +47,8 @@ export class RecordFundReceiptDto {
   @Matches(DATE_RE, { message: `receivedOn ${DATE_MSG}` })
   receivedOn!: string;
 
-  @IsString()
-  @IsNotEmpty({ message: 'UTR / reference is required' })
-  @MaxLength(100)
-  referenceNumber!: string;
+  /** Optional (owner 2026-11-30). When given, it is still checked for duplicates. */
+  @IsOptional() @IsString() @MaxLength(100) referenceNumber?: string;
 
   @IsOptional() @IsString() @MaxLength(100) bankName?: string;
   @IsOptional() @IsString() @MaxLength(40) paymentMode?: string;

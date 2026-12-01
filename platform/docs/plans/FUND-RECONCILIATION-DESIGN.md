@@ -29,7 +29,7 @@ redemptions and never debits its own ledger. Production has 0 receipts, 0 ledger
 
 | Input | Who / where | Notes |
 |---|---|---|
-| **Advance received** | Gifsy records it: amount, date received, UTR / reference, bank, note. | Corrections are new entries (a reversing receipt or an adjustment), never edits — full audit trail. |
+| **Advance received** | Gifsy records it: amount, date received, UTR / reference (optional since 2026-11-30, owner; duplicate-checked only when given), bank, note. | Corrections are new entries (a reversing receipt or an adjustment), never edits — full audit trail. |
 | **Opening balance** | Gifsy records it once per client at go-live ("balance as of <date>"). | For money already deposited/spent before tracking starts. |
 | **Manual adjustment** | Gifsy, with a mandatory reason (e.g. "recovered ₹X for reversed payout", "Hubble credit note"). | ± amount; audited. |
 | **Per-client rates** (effective-dated) | Gifsy console → client → Fund settings: voucher discount % per brand; agency fee type (% / flat ₹) + value; low-balance alert threshold ₹; alert recipients. | Each change has an *effective from* date; spend is always charged at the rate in force on its commit date, so a rate change never rewrites history. |

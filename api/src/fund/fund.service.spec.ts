@@ -187,6 +187,21 @@ describe('FundService — receipts / adjustments / opening balance', () => {
     expect((dupCall[0] as { where: { referenceNumber: unknown } }).where.referenceNumber).toEqual({ equals: 'utr123', mode: 'insensitive' });
   });
 
+  it('UTR is optional: blank / whitespace / missing → saved with referenceNumber null, no duplicate lookup', async () => {
+    for (const referenceNumber of [undefined, '', '   ']) {
+      const { svc, prisma } = makeService();
+      // Even if an older blank-UTR receipt "exists", a blank UTR is never treated as a duplicate.
+      prisma.fundReceipt.findFirst.mockImplementation(async ({ where }: { where: { entryType: string } }) =>
+        where.entryType === 'RECEIPT' ? { receiptNumber: 'FR-OLD' } : null,
+      );
+      prisma.fundReceipt.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({ id: 'r1', ...data }));
+      await svc.recordReceipt(gifsyAssumed, { amountRupees: 10, receivedOn: daysFromToday(0), referenceNumber });
+      expect(prisma.fundReceipt.create.mock.calls[0][0].data).toMatchObject({ entryType: 'RECEIPT', referenceNumber: null });
+      expect(prisma.fundReceipt.findFirst.mock.calls.some(([a]) => (a as { where: { entryType?: string } }).where.entryType === 'RECEIPT')).toBe(false);
+      expect(prisma.auditLog.create.mock.calls[0][0].data.newValues).toMatchObject({ referenceNumber: null });
+    }
+  });
+
   it('B9: a receipt-number clash (P2002) is a clear 409 and nothing is saved', async () => {
     const { svc, prisma } = makeService();
     prisma.fundReceipt.create.mockRejectedValue(new Prisma.PrismaClientKnownRequestError('dup', { code: 'P2002', clientVersion: 'x' }));

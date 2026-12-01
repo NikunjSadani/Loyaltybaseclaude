@@ -62,13 +62,12 @@ function ReceiptForm({ onDone, onCancel, onBusy }: FormProps) {
     const errors: FieldErrors = {};
     if (amountRupees == null || amountRupees <= 0) errors['rc-amount'] = 'Enter the amount received in rupees (more than ₹0, up to 2 decimals).';
     if (!f.receivedOn) errors['rc-date'] = 'Enter the date the money was received.';
-    if (!f.referenceNumber.trim()) errors['rc-ref'] = 'Enter the UTR / bank reference — it is required.';
-    if (check(errors, ['rc-amount', 'rc-date', 'rc-ref'])) return;
+    if (check(errors, ['rc-amount', 'rc-date'])) return;
     setBusy(true);
     const r = await fundApi.post('receipts', {
       amountRupees,
       receivedOn: f.receivedOn,
-      referenceNumber: f.referenceNumber.trim(),
+      ...(f.referenceNumber.trim() ? { referenceNumber: f.referenceNumber.trim() } : {}),
       ...(f.bankName.trim() ? { bankName: f.bankName.trim() } : {}),
       ...(f.paymentMode ? { paymentMode: f.paymentMode } : {}),
       ...(f.notes.trim() ? { notes: f.notes.trim() } : {}),
@@ -86,7 +85,7 @@ function ReceiptForm({ onDone, onCancel, onBusy }: FormProps) {
       <Field id="rc-date" label="Date received" error={fieldErr['rc-date']}>
         <input id="rc-date" type="date" value={f.receivedOn} onChange={set('receivedOn')} max={todayIstKey()} className={inputCls} disabled={busy} />
       </Field>
-      <Field id="rc-ref" label="UTR / reference (required)" error={fieldErr['rc-ref']}>
+      <Field id="rc-ref" label="UTR / reference (optional)" hint="If you enter one, a receipt with the same UTR can't be recorded twice.">
         <input id="rc-ref" value={f.referenceNumber} onChange={set('referenceNumber')} maxLength={MAXLEN.reference} className={inputCls} placeholder="e.g. HDFCN52026112312345" disabled={busy} />
       </Field>
       <div className="grid grid-cols-2 gap-3">
