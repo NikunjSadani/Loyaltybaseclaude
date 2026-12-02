@@ -64,6 +64,8 @@ describe('isValidTrackerEmail (mirror of the API rule)', () => {
     'rejects %s', (e) => expect(isValidTrackerEmail(e)).toBe(false),
   );
   it('normalises zero-width + case + spaces', () => expect(normaliseEmail(' ​A@B.com﻿ ')).toBe('a@b.com'));
+  it('strips word-joiner / soft-hyphen / LRM invisibles too', () =>
+    expect(normaliseEmail(`a${String.fromCharCode(0x00ad)}@b.com${String.fromCharCode(0x2060)}${String.fromCharCode(0x200e)}`)).toBe('a@b.com'));
 });
 
 describe('planAdd / applyAdd', () => {

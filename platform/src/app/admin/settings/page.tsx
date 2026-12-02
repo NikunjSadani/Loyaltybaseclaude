@@ -25,6 +25,7 @@ import { useAssumedContext } from '@/lib/use-assumed-context'
 import { OtpTemplatesCard } from '@/components/admin/otp-templates-card'
 import { PayoutTrackerRecipientsSection, UNSAVED_TRACKER_MESSAGE } from '@/components/operator/payout-tracker-recipients-section'
 import { useUnsavedChangesGuard } from '@/lib/use-unsaved-changes-guard'
+import { getStoredUser } from '@/lib/auth-client'
 
 interface Settings {
   holdingPeriodDays: number
@@ -1470,7 +1471,9 @@ export default function SettingsPage() {
       {/* Daily payout-tracker email recipients (owner 2026-12-02: editable by the client's admin + Gifsy Admin). The tenant
           is the session's own (API: /api/admin/payout-tracker). Renders NOTHING unless this client has the daily email
           set up (e.g. Deoleo has none), and only for the roles the API allows. */}
-      {sessionReady && (adminSession.role === 'CLIENT_ADMIN' || assumedGifsy) && (
+      {/* Gate on the STORED user's real role: useAdminSession falls back to a demo CLIENT_ADMIN for roles outside
+          ADMIN_ROLES, so a sales/partner login reaching this page must not see (and fire) the card. */}
+      {sessionReady && (getStoredUser()?.role === 'CLIENT_ADMIN' || assumedGifsy) && (
         <PayoutTrackerRecipientsSection audience="client" tone="light" onDirtyChange={setTrackerDirty} />
       )}
 

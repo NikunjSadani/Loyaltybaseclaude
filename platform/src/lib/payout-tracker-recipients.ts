@@ -14,7 +14,7 @@
 const EMAIL_SHAPE_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 // eslint-disable-next-line no-control-regex
 const FORBIDDEN_EMAIL_CHARS = /[,;<>"():\x00-\x1f\x7f]/;
-const ZERO_WIDTH_RE = /[​-‍﻿]/g;
+const ZERO_WIDTH_RE = /[\u00AD\u180E\u200B-\u200F\u2060-\u2064\uFEFF]/g;
 
 /** Strip zero-width characters, trim, lower-case. */
 export const normaliseEmail = (s: string) => s.replace(ZERO_WIDTH_RE, '').trim().toLowerCase();

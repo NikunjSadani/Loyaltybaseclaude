@@ -41,7 +41,7 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 // eslint-disable-next-line no-control-regex
 const FORBIDDEN_EMAIL_CHARS = /[,;<>"():\x00-\x1f\x7f]/;
 /** Zero-width characters that ride along in copy-pasted lists — stripped while normalising. */
-const ZERO_WIDTH_RE = /[​-‍﻿]/g;
+const ZERO_WIDTH_RE = /[\u00AD\u180E\u200B-\u200F\u2060-\u2064\uFEFF]/g;
 
 /** Normalise one list entry: strip zero-width characters, trim, lower-case. */
 export function normaliseTrackerEmail(raw: string): string {
