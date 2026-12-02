@@ -103,7 +103,18 @@ export function commitCompute(body: {
 }): Promise<ApiResponse<ComputeCommitResult>> {
   return api.post<ComputeCommitResult>(`${COMPUTE}/commit`, body);
 }
-/** GIFSY ADMIN: void an earlier credit-upload file / payout report of a period that was never uploaded / sent. */
+/** The period's releases for the previewed run, refreshed after a download / commit / void (no recompute). */
+export function releasesStatus(body: {
+  period: string;
+  sourceKey: string;
+  payoutKey: string;
+  paysPoints: boolean;
+  paysPayout: boolean;
+  filtered: boolean;
+}): Promise<ApiResponse<NonNullable<ComputePreview['releases']>>> {
+  return api.post<NonNullable<ComputePreview['releases']>>(`${COMPUTE}/releases/status`, body);
+}
+/** GIFSY ADMIN: void an earlier credit-upload file / payout report of a period that was NOT used for payment. */
 export function voidRelease(id: string, reason: string): Promise<ApiResponse<{ voided: true }>> {
   return api.post<{ voided: true }>(`${COMPUTE}/releases/${encodeURIComponent(id)}/void`, { reason });
 }

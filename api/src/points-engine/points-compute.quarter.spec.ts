@@ -380,7 +380,7 @@ describe('PointsComputeService — QUARTER runs', () => {
       Promise.resolve(a.where.sourceKind === 'POINTS_ENGINE_QUARTER:2026-Q3' && a.where.period === '2026-12' ? [qBatch] : []),
     );
     await expect(service.commitCompute(admin, { period: '2026-Q3' })).rejects.toThrow(
-      /^Oct–Dec 2026 was already paid for 1 outlet \(W1\) — "BSC Consistency" — by credit batch CB-2026-12-004 \(in-portal credit, created on 5 Jan 2027, confirmed\)\. A period is paid only once/,
+      /^Oct–Dec 2026 has already been paid by credit batch CB-2026-12-004 \(in-portal credit, created on 5 Jan 2027, confirmed\)\. A period is paid only once/,
     );
     expect(mockCredits.createBatch).not.toHaveBeenCalled();
     // Only the QUARTER's own batches count — a monthly engine batch filed under Dec never blocks the quarter run.

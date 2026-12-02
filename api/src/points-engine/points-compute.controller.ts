@@ -23,7 +23,8 @@ import { TenantSettingsService } from '../tenant/tenant-settings.service';
 import { CurrentUser, JwtPayload } from '../common/decorators/current-user.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
 import { RequirePermission } from '../common/decorators/require-permission.decorator';
-import { CommitComputeDto, PreviewComputeDto, SimulateComputeDto, VoidReleaseDto } from './dto/points-compute.dto';
+import { CommitComputeDto, PreviewComputeDto, ReleasesStatusDto, SimulateComputeDto, VoidReleaseDto } from './dto/points-compute.dto';
+import { assertUnfilteredRun } from './points-compute-releases';
 import { ExportsService } from '../exports/exports.service';
 import { POINTS_ENGINE_DISABLED_MESSAGE } from '../exports/kinds/batch2/points-compute.kinds';
 import { HeavyOp } from '../common/heavy-op-limiter';
@@ -58,6 +59,14 @@ export class PointsComputeController {
    * report of a period that was never uploaded / sent, so the period can be released again. Reason required; audited.
    * An in-portal credit batch is never voided here (reverse it in full in Credits & Payouts).
    */
+  /** POST /v1/admin/points-compute/releases/status — the releases panel refreshed after a download / commit (light). */
+  @Post('releases/status')
+  @Roles('GIFSY_ADMIN', 'CLIENT_ADMIN')
+  @RequirePermission('points_rules:read')
+  releasesStatus(@CurrentUser() user: JwtPayload, @Body() dto: ReleasesStatusDto) {
+    return this.compute.releasesStatus(user, dto).then((r) => r ?? { items: [], refused: {} });
+  }
+
   @Post('releases/:id/void')
   @Roles('GIFSY_ADMIN')
   @RequirePermission('credits:upload')
@@ -117,6 +126,7 @@ export class PointsComputeController {
     // + fail-closed — same as the commit money-gate. Checked here (immediate 403) AND again when the file is built.
     const flags = await this.tenantSettings.getPointsEngineFlagsUncached(user.clientId);
     if (!flags.enabled) throw new ForbiddenException(POINTS_ENGINE_DISABLED_MESSAGE);
+    assertUnfilteredRun(q); // strict pay-once: immediate 400 before anything is queued (re-checked when built)
     return this.exports.respond(res, user, 'points-credit-upload', q);
   }
 
@@ -145,6 +155,7 @@ export class PointsComputeController {
   @RequirePermission('points_rules:read')
   @UseGuards(SalesMonthClosedGuard) // D-1: 409 while the month is OPEN in Sales Import (inert unless features.salesImport)
   payoutReport(@CurrentUser() user: JwtPayload, @Query() q: PreviewComputeDto, @Res({ passthrough: true }) res: Response) {
+    assertUnfilteredRun(q); // strict pay-once: immediate 400 before anything is queued (re-checked when built)
     return this.exports.respond(res, user, 'points-payout-report', q);
   }
 }

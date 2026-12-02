@@ -38,6 +38,7 @@ import {
   downloadPayoutReport,
   downloadPreviewReport,
   previewCompute,
+  releasesStatus,
   voidRelease,
 } from '@/lib/points-engine/api';
 import type {
@@ -218,7 +219,7 @@ function VoidRelease({ id, onVoided }: { id: string; onVoided: () => void }) {
   if (!open) {
     return (
       <button type="button" onClick={() => setOpen(true)} className="ml-2 text-xs font-semibold text-red-700 underline" data-testid="release-void-open">
-        Void (never uploaded / sent)
+        Void — this file/report was not used for payment
       </button>
     );
   }
@@ -232,11 +233,15 @@ function VoidRelease({ id, onVoided }: { id: string; onVoided: () => void }) {
   };
   return (
     <div className="mt-2 space-y-1.5">
+      <p className="text-[11px] font-semibold text-red-700" role="alert" data-testid="release-void-warning">
+        Only void if this file/report was NOT used to pay anyone. If it was, voiding allows a double payment.
+      </p>
       <label className="block text-[11px] font-medium text-gray-600">
-        Why was it never paid? (recorded in the audit log)
+        Why was it not used for payment? (recorded in the audit log)
         <input
           value={reason}
           onChange={(e) => setReason(e.target.value)}
+          maxLength={500}
           className="mt-1 w-full rounded-lg border border-gray-300 px-2 py-1 text-xs"
           data-testid="release-void-reason"
         />
@@ -423,6 +428,8 @@ export default function PointsComputePage() {
   // The previewed run's content hash — passed back as `expectedKey` on commit so a run that changed since
   // the preview (achievements/targets/rules edited) is rejected with a 409 instead of crediting stale data.
   const [appliedSourceKey, setAppliedSourceKey] = useState<string | null>(null);
+  // Pay a period once: the period's releases — from the preview, then REFRESHED after every download / commit / void.
+  const [releases, setReleases] = useState<ComputePreview['releases'] | null>(null);
   // §3a: the admin's explicit "I accept N outlets will read visibility = not approved" for THIS preview.
   const [visAccepted, setVisAccepted] = useState(false);
   // Imported-months guard: the Gifsy admin's explicit confirmation for THIS preview (server-enforced + audited).
@@ -458,6 +465,7 @@ export default function PointsComputePage() {
     setPreviewing(true);
     setPreviewError(null);
     setPreview(null);
+    setReleases(null);
     setCommitResult(null);
     setCommitError(null);
     setVisAccepted(false);
@@ -472,6 +480,7 @@ export default function PointsComputePage() {
     const res = await previewCompute(filter);
     if (res.success) {
       setPreview(res.data);
+      setReleases(res.data.releases && res.data.releases.items.length > 0 ? res.data.releases : null);
       setApplied(filter);
       setAppliedSourceKey(res.data.sourceKey);
       setStep('preview');
@@ -481,13 +490,26 @@ export default function PointsComputePage() {
     setPreviewing(false);
   };
 
+  /** Re-read the period's releases (light — no recompute) after a download / commit / void (audit L2). */
+  const refreshReleases = async () => {
+    if (!preview || !applied) return;
+    const res = await releasesStatus({
+      period: applied.period,
+      sourceKey: preview.sourceKey,
+      payoutKey: preview.payoutKey,
+      paysPoints: preview.rows.some((r) => r.status === 'OK' && r.awardType !== 'PAYOUT' && (r.points ?? 0) > 0),
+      paysPayout: preview.rows.some((r) => r.status === 'OK' && r.awardType === 'PAYOUT' && (r.payoutRupees ?? 0) > 0),
+      filtered: !!(applied.program || applied.kpiCode),
+    });
+    if (res.success) setReleases(res.data.items.length > 0 ? res.data : null);
+  };
+
   const handleExport = async () => {
     if (!applied || fileAction.blocked) return;
     setExportMsg(null);
-    showOutcome(
-      await fileAction.run(() => downloadExport({ ...applied, ...visAccept, ...importedAccept, expectedKey: preview?.sourceKey ?? null })),
-      'Credit-upload file downloaded.',
-    );
+    const out = await fileAction.run(() => downloadExport({ ...applied, ...visAccept, ...importedAccept, expectedKey: preview?.sourceKey ?? null }));
+    showOutcome(out, 'Credit-upload file downloaded.');
+    if (out && out.kind !== 'error') void refreshReleases();
   };
 
   const handleReport = async () => {
@@ -499,10 +521,11 @@ export default function PointsComputePage() {
   const handlePayoutReport = async () => {
     if (!applied || payoutAction.blocked) return;
     setExportMsg(null);
-    showOutcome(
-      await payoutAction.run(() => downloadPayoutReport({ ...applied, ...visAccept, ...importedAccept, expectedKey: preview?.payoutKey ?? null })),
-      'Payout report downloaded.',
+    const out = await payoutAction.run(() =>
+      downloadPayoutReport({ ...applied, ...visAccept, ...importedAccept, expectedKey: preview?.payoutKey ?? null }),
     );
+    showOutcome(out, 'Payout report downloaded.');
+    if (out && out.kind !== 'error') void refreshReleases();
   };
 
   const handleCommit = async () => {
@@ -522,6 +545,7 @@ export default function PointsComputePage() {
     if (res.success) {
       setCommitResult(res.data);
       setStep('act');
+      void refreshReleases();
     } else {
       setCommitError(res.error ?? 'Failed to credit the computed points');
     }
@@ -566,7 +590,10 @@ export default function PointsComputePage() {
   // has ANY payout row, even when every one was withheld (audit UX H2).
   const hasAnyPayoutRows = (preview?.rows ?? []).some((r) => r.awardType === 'PAYOUT') || (preview?.kycExcluded?.withheldPayoutRupees ?? 0) > 0;
   // Pay a period once: the exact message the server would refuse each money path with (absent = allowed).
-  const refused = preview?.releases?.refused ?? {};
+  const refused = releases?.refused ?? {};
+  // STRICT pay-once: money (credit file, payout report, in-portal credit) is released only from an UNFILTERED run.
+  const runFiltered = !!(applied?.program || applied?.kpiCode);
+  const UNFILTERED_ONLY = 'To pay a period, run it for all programmes and KPIs at once — a period is paid only once.';
   // Direct credit is offered only when the engine is on AND Gifsy has enabled in-portal crediting AND
   // there are POINTS rows to credit — known from the preview BEFORE the click (the backend still enforces it).
   const canDirectCredit = !!preview && !preview.engineDisabled && preview.directCreditEnabled && hasPointsOkRows;
@@ -839,8 +866,8 @@ export default function PointsComputePage() {
           })()}
 
           {/* Pay a period ONCE (owner 2026-12-02): earlier releases of this period + what the server will refuse. */}
-          {preview.releases && preview.releases.items.length > 0 && (() => {
-            const rel = preview.releases;
+          {releases && releases.items.length > 0 && (() => {
+            const rel = releases;
             const refusals = Object.values(rel.refused).filter((m): m is string => !!m);
             const uniqueRefusals = [...new Set(refusals)];
             return (
@@ -868,7 +895,7 @@ export default function PointsComputePage() {
                       {it.state === 'VOIDED' && <span className="ml-1 font-semibold text-gray-500">· voided{it.voidReason ? ` (${it.voidReason})` : ''}</span>}
                       {it.state === 'REVERSED' && <span className="ml-1 font-semibold text-gray-500">· reversed in full</span>}
                       {isGifsyAdmin && it.voidable && (
-                        <VoidRelease id={it.id} onVoided={() => void runPreview()} />
+                        <VoidRelease id={it.id} onVoided={() => void refreshReleases()} />
                       )}
                     </li>
                   ))}
@@ -1102,15 +1129,17 @@ export default function PointsComputePage() {
               <div className="flex flex-wrap gap-3">
                 <button
                   onClick={() => void handleExport()}
-                  disabled={fileAction.blocked || preview.engineDisabled || !hasPointsOkRows || filtersChanged || visBlocked || moneyBlocked || !!refused.creditUpload}
+                  disabled={fileAction.blocked || preview.engineDisabled || !hasPointsOkRows || filtersChanged || visBlocked || moneyBlocked || runFiltered || !!refused.creditUpload}
                   title={
                     preview.engineDisabled
                       ? 'Unavailable while the engine is disabled'
                       : !hasPointsOkRows
                         ? 'No points rows to credit in this preview'
-                        : refused.creditUpload
-                          ? 'This period has already been paid — see above'
-                          : undefined
+                        : runFiltered
+                          ? UNFILTERED_ONLY
+                          : refused.creditUpload
+                            ? 'This period has already been paid — see above'
+                            : undefined
                   }
                   className="inline-flex items-center gap-2 rounded-xl bg-[var(--brand-primary)] px-4 py-2.5 text-sm font-semibold text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
                 >
@@ -1128,8 +1157,8 @@ export default function PointsComputePage() {
                 {hasAnyPayoutRows && (
                   <button
                     onClick={() => void handlePayoutReport()}
-                    disabled={payoutAction.blocked || filtersChanged || visBlocked || moneyBlocked || !!refused.payoutReport}
-                    title={refused.payoutReport ? 'This period has already been paid — see above' : undefined}
+                    disabled={payoutAction.blocked || filtersChanged || visBlocked || moneyBlocked || runFiltered || !!refused.payoutReport}
+                    title={runFiltered ? UNFILTERED_ONLY : refused.payoutReport ? 'This period has already been paid — see above' : undefined}
                     className="inline-flex items-center gap-2 rounded-xl border border-gray-300 px-4 py-2.5 text-sm font-medium text-gray-700 transition hover:bg-gray-50 disabled:opacity-40"
                   >
                     {payoutAction.busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Wallet className="h-4 w-4" />}
@@ -1137,10 +1166,18 @@ export default function PointsComputePage() {
                   </button>
                 )}
               </div>
+              {runFiltered && (
+                <p className="flex items-start gap-1.5 text-xs font-semibold text-amber-800" data-testid="unfiltered-only">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  {UNFILTERED_ONLY} This filtered run can be reviewed (download the review report) but not paid.
+                </p>
+              )}
               {hasAnyPayoutRows && (
-                <p className="text-xs text-gray-500">
-                  Payout is computed for reporting only — share it with the client for approval, then upload the
-                  final payment status through your existing payout flow. The engine never pays out.
+                <p className="text-xs text-gray-500" data-testid="payout-report-lock-note">
+                  Downloading the payout report records it as this period&apos;s payment. Send it for approval only when the
+                  data is final; to correct it later a Gifsy admin must void it. (A report where every payout is held back
+                  for KYC pays nobody and is not recorded.) The engine itself never pays out — the final payment status is
+                  uploaded through your existing payout flow.
                 </p>
               )}
               {exportMsg && (
@@ -1166,8 +1203,8 @@ export default function PointsComputePage() {
                 </div>
                 <button
                   onClick={() => void handleCommit()}
-                  disabled={committing || filtersChanged || visBlocked || moneyBlocked || !!refused.directCredit}
-                  title={refused.directCredit ? 'This period has already been paid — see above' : undefined}
+                  disabled={committing || filtersChanged || visBlocked || moneyBlocked || runFiltered || !!refused.directCredit}
+                  title={runFiltered ? UNFILTERED_ONLY : refused.directCredit ? 'This period has already been paid — see above' : undefined}
                   className="inline-flex items-center gap-2 rounded-xl border-2 border-[var(--brand-primary)] px-4 py-2.5 text-sm font-semibold text-[var(--brand-primary)] transition hover:bg-[var(--brand-primary)]/5 disabled:opacity-40"
                 >
                   {committing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Wallet className="h-4 w-4" />}

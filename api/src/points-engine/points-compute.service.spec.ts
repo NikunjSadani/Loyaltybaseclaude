@@ -1232,33 +1232,54 @@ describe('PointsComputeService — pay a period once (direct credit)', () => {
     );
   });
 
-  it('REFUSED (409) when an earlier engine batch of the period already paid an outlet of this run — names batch, date, who', async () => {
+  it('REFUSED (409) when an earlier engine batch of the period exists — names batch, date, who', async () => {
     wire({ batches: [engineBatch()] });
     const err = await service.commitCompute(clientAdmin, { period: '2026-02' }).catch((e) => e);
     expect(err).toBeInstanceOf(ConflictException);
     expect(err.message).toBe(
-      'Feb 2026 was already paid for 1 outlet (O1) — "Q1 Reward" — by credit batch CB-2026-02-001 (in-portal credit, created on 2 Mar 2026 by Ops Person, confirmed). ' +
+      'Feb 2026 has already been paid by credit batch CB-2026-02-001 (in-portal credit, created on 2 Mar 2026 by Ops Person, confirmed). ' +
         'A period is paid only once, so this in-portal credit is refused. Only a batch reversed in full (every outlet) in Credits & Payouts frees the period.',
     );
     expect(mockCredits.createBatch).not.toHaveBeenCalled();
   });
 
+  it('STRICT: an earlier batch that paid OTHER outlets still locks the period (no remainder / top-up run)', async () => {
+    wire({ batches: [engineBatch({ rows: [{ outletId: 'O7', fieldId: 'cf1', amount: 150 }] })] });
+    await expect(service.commitCompute(clientAdmin, { period: '2026-02' })).rejects.toBeInstanceOf(ConflictException);
+    expect(mockCredits.createBatch).not.toHaveBeenCalled();
+  });
+
+  it('STRICT: a FILTERED run is never released — 400 with the page words, before any compute', async () => {
+    const err = await service.commitCompute(clientAdmin, { period: '2026-02', program: 'GOLD' }).catch((e) => e);
+    expect(err).toBeInstanceOf(BadRequestException);
+    expect(err.message).toBe('To pay a period, run it for all programmes and KPIs at once — a period is paid only once.');
+    await expect(service.commitCompute(clientAdmin, { period: '2026-02', kpiCode: 'CASES_SOLD' })).rejects.toBeInstanceOf(BadRequestException);
+    expect(mockPrisma.outlet.findMany).not.toHaveBeenCalled();
+    expect(mockCredits.createBatch).not.toHaveBeenCalled();
+  });
+
+  it('a client admin sees Gifsy staff as "Gifsy team" in the refusal', async () => {
+    wire({ batches: [engineBatch({ uploadedBy: 'g_staff' })] });
+    mockPrisma.user.findMany.mockResolvedValue([{ id: 'g_staff', name: 'Neha', role: 'GIFSY_STAFF' }]);
+    await expect(service.commitCompute(clientAdmin, { period: '2026-02' })).rejects.toThrow(/created on 2 Mar 2026 by Gifsy team, confirmed/);
+  });
+
   it('REFUSED when an earlier credit-upload file / payout report WITHHELD an outlet for KYC (lost for the period)', async () => {
-    wire({ records: [{ id: 'r1', actorId: 'u_ops', createdAt: new Date('2026-03-02T06:00:00Z'), metadata: { clientId: 'deoleo', route: 'creditUpload', key: 'pe_x', paid: {}, withheld: { cf1: ['O2'] } } }] });
+    wire({ records: [{ id: 'r1', actorId: 'u_ops', createdAt: new Date('2026-03-02T06:00:00Z'), metadata: { clientId: 'deoleo', route: 'creditUpload', key: 'pe_x', paid: { cf1: ['O9'] }, withheld: { cf1: ['O2'] } } }] });
     await expect(service.commitCompute(clientAdmin, { period: '2026-02' })).rejects.toThrow(
-      /1 outlet \(O2\) was not paid for Feb 2026 by the credit-upload file downloaded on 2 Mar 2026 by Ops Person because KYC was not approved.*re-running the period will not pay them/,
+      /Feb 2026 has already been paid by the credit-upload file downloaded on 2 Mar 2026 by Ops Person\..*1 outlet of this run \(O2\) was held back for KYC by that release — not paid for Feb 2026, ever\./,
     );
     expect(mockCredits.createBatch).not.toHaveBeenCalled();
   });
 
-  it('ALLOWED when the earlier batch was reversed in full (never paid), or paid other outlets only; the run is recorded in the batch tx', async () => {
-    wire({ batches: [engineBatch()], reversals: [{ batchId: 'b0', outletId: 'O1', fieldId: 'cf1', approvedPaise: 150n }] });
+  it('ALLOWED when the earlier batch was reversed in full; NOT when the reversal left a shortfall settled off-platform (audit M1)', async () => {
+    wire({ batches: [engineBatch()], reversals: [{ batchId: 'b0', outletId: 'O1', fieldId: 'cf1', approvedPaise: 150n, shortfallPaise: 0n }] });
     await service.commitCompute(clientAdmin, { period: '2026-02' });
     expect(mockCredits.createBatch).toHaveBeenCalledTimes(1);
 
-    wire({ batches: [engineBatch({ rows: [{ outletId: 'O7', fieldId: 'cf1', amount: 150 }] })] });
-    await service.commitCompute(clientAdmin, { period: '2026-02' });
-    expect(mockCredits.createBatch).toHaveBeenCalledTimes(2);
+    wire({ batches: [engineBatch()], reversals: [{ batchId: 'b0', outletId: 'O1', fieldId: 'cf1', approvedPaise: 150n, shortfallPaise: 20n }] });
+    await expect(service.commitCompute(clientAdmin, { period: '2026-02' })).rejects.toBeInstanceOf(ConflictException);
+    expect(mockCredits.createBatch).toHaveBeenCalledTimes(1);
   });
 
   it('the identical run (same sourceKey) stays an idempotent re-commit, never a refusal', async () => {
@@ -1277,12 +1298,14 @@ describe('PointsComputeService — pay a period once (direct credit)', () => {
       return b;
     });
     await service.commitCompute(clientAdmin, { period: '2026-02' });
-    expect(mockPrisma.auditLog.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({
-        entityType: 'POINTS_ENGINE_RELEASE', entityId: 'deoleo:2026-02',
-        metadata: expect.objectContaining({ route: 'directCredit', batchId: 'b9', batchCode: 'CB-2026-02-009', paid: { cf1: ['O1', 'O2'] } }),
+    expect(mockPrisma.auditLog.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          entityType: 'POINTS_ENGINE_RELEASE', entityId: 'deoleo:2026-02',
+          metadata: expect.objectContaining({ route: 'directCredit', batchId: 'b9', batchCode: 'CB-2026-02-009', paid: { cf1: ['O1', 'O2'] } }),
+        }),
       }),
-    });
+    );
     // A batch that appeared between the early check and the lock (concurrent commit) → refused inside the lock.
     let calls = 0;
     mockPrisma.creditBatch.findMany.mockImplementation((a: { where: { sourceKind?: string } }) =>

@@ -7,7 +7,7 @@
  * only — the rules themselves are deep-validated by validateRule() on load (see the service).
  */
 
-import { Allow, IsIn, IsOptional, IsString, Matches } from 'class-validator';
+import { Allow, IsBoolean, IsIn, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
 import type { AwardType, RoundingSpec, RuleAttachment } from '../points-engine.types';
 
 /**
@@ -123,5 +123,27 @@ export class SimulateComputeDto {
 /** POST /v1/admin/points-compute/releases/:id/void — why the earlier file was never uploaded / sent (audited). */
 export class VoidReleaseDto {
   @IsString()
+  @MaxLength(500)
   reason!: string;
+}
+
+/** POST /v1/admin/points-compute/releases/status — refresh the releases panel for the previewed run (audit L2). */
+export class ReleasesStatusDto {
+  @Matches(PERIOD_RE, { message: 'period must be a valid YYYY-MM month or a YYYY-Qn financial-year quarter' })
+  period!: string;
+
+  @IsString()
+  sourceKey!: string;
+
+  @IsString()
+  payoutKey!: string;
+
+  @IsBoolean()
+  paysPoints!: boolean;
+
+  @IsBoolean()
+  paysPayout!: boolean;
+
+  @IsBoolean()
+  filtered!: boolean;
 }

@@ -79,7 +79,15 @@ import {
   type VisibilityInputData,
 } from './points-engine-visibility.loader';
 import { OUTLET_PARTNER_SELECT, applyKycGate, loadOutletPayability } from './points-compute-kyc';
-import { assertNotPaidAgain, describeReleases, recordRelease, voidRelease } from './points-compute-releases';
+import {
+  assertNotPaidAgain,
+  assertUnfilteredRun,
+  describeReleases,
+  recordRelease,
+  runFactsOf,
+  voidRelease,
+  type RunFacts,
+} from './points-compute-releases';
 import type { ComputeReleasesView } from './points-compute.types';
 
 /** The reserved non-KPI key inside a targetValues/kpiValues JSON (custom display names). */
@@ -920,6 +928,8 @@ export class PointsComputeService {
         'In-portal direct crediting is not enabled for this tenant — Gifsy must turn it on, or use Export for offline upload.',
       );
     }
+    // Strict pay-once (owner 2026-12-02): money is released only from an UNFILTERED run (400 with the page's words).
+    assertUnfilteredRun(opts);
 
     const preview = await this.previewCompute(user, opts);
     // The imported-months gate reads the first-live month UNCACHED (a money gate).
@@ -969,7 +979,7 @@ export class PointsComputeService {
     // Pay a period ONCE (owner 2026-12-02): refused when this run would pay an (outlet × field) an earlier live
     // release of the period already paid, or one it withheld for KYC. Checked here (early, plain 409) AND again inside
     // createBatch's per-period lock (authoritative). The identical run (same sourceKey) stays an idempotent hit.
-    await assertNotPaidAgain(this.prisma, user.clientId, preview, 'directCredit', (m) => new ConflictException(m));
+    await assertNotPaidAgain(this.prisma, user, preview, 'directCredit', (m) => new ConflictException(m));
 
     const existingBefore = await this.prisma.creditBatch.findFirst({
       where: { clientId: user.clientId, sourceKey },
@@ -1002,8 +1012,10 @@ export class PointsComputeService {
         {
           kind: batchKind,
           key: sourceKey,
-          guard: (tx) => assertNotPaidAgain(tx, user.clientId, preview, 'directCredit', (m) => new ConflictException(m)),
-          onCreated: (tx, b) => recordRelease(tx, user, preview, 'directCredit', { batchId: b.id, batchCode: b.batchCode }),
+          guard: (tx) => assertNotPaidAgain(tx, user, preview, 'directCredit', (m) => new ConflictException(m)),
+          onCreated: async (tx, b) => {
+            await recordRelease(tx, user, preview, 'directCredit', { batchId: b.id, batchCode: b.batchCode });
+          },
         },
       );
     } catch (e) {
@@ -1060,13 +1072,31 @@ export class PointsComputeService {
 
   /** Pay-a-period-once panel for the preview route: the period's earlier releases + what each path would be refused. */
   describeReleases(user: JwtPayload, preview: ComputePreview): Promise<ComputeReleasesView | undefined> {
-    return describeReleases(this.prisma, user.clientId, preview);
+    return describeReleases(this.prisma, user, runFactsOf(preview));
+  }
+
+  /**
+   * The releases panel REFRESHED after a download / commit (audit L2) without re-running the whole compute: the page
+   * sends the previewed run's keys + whether each path pays anything (strict pay-once needs nothing more).
+   */
+  releasesStatus(
+    user: JwtPayload,
+    q: { period: string; sourceKey: string; payoutKey: string; paysPoints: boolean; paysPayout: boolean; filtered: boolean },
+  ): Promise<ComputeReleasesView | undefined> {
+    const some = (yes: boolean) => ({ paid: new Set(yes ? ['*'] : []), withheld: new Set<string>(), fieldNames: {} });
+    const facts: RunFacts = {
+      period: q.period,
+      filtered: q.filtered,
+      points: { key: q.sourceKey, run: some(q.paysPoints) },
+      payout: { key: q.payoutKey, run: some(q.paysPayout) },
+    };
+    return describeReleases(this.prisma, user, facts);
   }
 
   /** GIFSY ADMIN: void a credit-upload / payout-report release that was never uploaded / sent (reason required, audited). */
   voidRelease(user: JwtPayload, releaseId: string, reason: string): Promise<{ voided: true }> {
     if (user.role !== 'GIFSY_ADMIN') throw new ForbiddenException('Only a Gifsy admin can void an earlier release.');
-    return voidRelease(this.prisma, user, releaseId, reason);
+    return voidRelease((fn) => this.prisma.$transaction((tx) => fn(tx as never)), user, releaseId, reason);
   }
 
   /** Imported months re-derived from the UNCACHED first-live month (money gate), with a fresh confirmKey. */

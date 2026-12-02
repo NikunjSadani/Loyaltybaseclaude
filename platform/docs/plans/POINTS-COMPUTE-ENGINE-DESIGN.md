@@ -339,35 +339,51 @@ credits upload, manual adjustments and visibility payouts are untouched.
   withheld points + ₹ — an amber banner near the top of the preview ("N outlets not paid for <period> — KYC not
   approved or owner account inactive … re-running this period later will not pay them"); both report Summary sheets add
   "Outlets Not Paid — KYC Not Approved or Owner Account Inactive" + "Points Not Paid (KYC)" / "Payout Not Paid (₹, KYC)".
-- **Held-back outlets are LOST for that period** (owner decision 2026-12-02) — enforced by §3f.
+- **Held-back outlets are LOST for that period** (owner decision 2026-12-02) — enforced by §3f (strict: one payment per
+  period, unfiltered runs only).
 - Payout tracker: its own KYC gate also excludes APPROVED outlets whose owner is inactive / removed / belongs to another
   client (same set as the engine; KYC query tenant-scoped), ops note in plain words ("N outlet(s) not payable (KYC /
   owner account) — left off the report: no KYC submitted 2, owner account inactive 1"); an engine KYC row for an outlet
   the tracker let in (KYC changed between the two reads) holds that outlet back, loudly.
 
-### 3f. Pay a period ONCE (owner decision 2026-12-02, PLATFORM-WIDE) — `points-compute-releases.ts`
+### 3f. Pay a period ONCE — STRICT (owner decisions 2026-12-02, PLATFORM-WIDE) — `points-compute-releases.ts`
 
-The engine has three money paths — **in-portal credit** (a CreditBatch), the **credit-upload file** and the **payout
-report** (both paid outside the engine). Each is a RELEASE, recorded (AuditLog `POINTS_ENGINE_RELEASE`, entityId
-`<clientId>:<run period>`) with the exact (outlet × credit field) pairs it PAID and the pairs it WITHHELD for KYC.
-Engine batches without a record (made before the ledger) are read from CreditBatch (rows = paid pairs).
+One payment per period. The engine has three money paths — **in-portal credit** (a CreditBatch) and the
+**credit-upload file** (both POINTS), and the **payout report** (PAYOUT, paid outside the engine). Each is a RELEASE.
 
-- A release is **refused** (409, plain message naming the earlier file / batch, its date and who) when it would pay a
-  pair a LIVE earlier release of the period already paid, or a pair one WITHHELD for KYC ("not paid for that period,
-  ever — re-running the period will not pay them").
-- Exempt: the identical release (same path + same run key — a re-download, an idempotent re-commit). Disjoint runs
-  (another programme / KPI paying other outlets or fields) are fine. The same run on ANOTHER path is refused (a file
-  and an in-portal batch can never both pay it).
-- Not live (frees the pairs): a credit-upload file / payout report **voided by a Gifsy admin** with a reason ("never
-  uploaded / sent"; `POST /v1/admin/points-compute/releases/:id/void`, audited `POINTS_ENGINE_RELEASE_VOID`); an
-  in-portal batch **reversed in full** (approved reversals cover every paid pair). A PENDING_CONFIRM batch stays live
-  (confirming pays it) — there is no discard for it today.
-- Check + record run under the per-(tenant, credit month) advisory lock `createBatch` takes (commit: inside createBatch
-  via `source.guard` / `source.onCreated`; export kinds: their own transaction), so all three paths serialise. The
-  preview route adds `releases` (the period's releases + the exact refusal per path) so the page shows it before any
-  click and disables the refused buttons; Gifsy admins get a Void control.
-- A file is recorded BEFORE it is written (a failed build leaves the record; the same file retries freely; a different
-  run then needs a void).
+- **Unfiltered runs only.** A release is allowed only from a run with NO programme / KPI filter (there is no
+  sub-programme filter on the compute). A filtered run can be previewed and its review report downloaded; the money
+  buttons are disabled with "To pay a period, run it for all programmes and KPIs at once — a period is paid only once."
+  The server refuses with a 400 carrying the same text (preview-time routes before queuing, the export kinds when built,
+  commit before computing).
+- **Locked after the first release.** Once a LIVE release of an award class exists for the period (POINTS: a credit
+  file or an in-portal batch; PAYOUT: a payout report), any other release of that class is refused (409) — no
+  remainder / top-up / corrected run. The message names the earlier release, its date and who ("Gifsy team" for Gifsy
+  staff when a client admin reads it) and what to do. Exempt: the IDENTICAL release (same path + same run key — a
+  re-download, an idempotent re-commit). The other class is independent (a payout report never locks the points file).
+- **Recorded** (AuditLog `POINTS_ENGINE_RELEASE`, entityId `<clientId>:<run period>`) with the (outlet × field) pairs it
+  PAID and those it WITHHELD for KYC; engine batches made before the ledger are read from CreditBatch.
+- **Zero-pay releases are neither refused nor recorded.** A file / report that pays nobody (e.g. every payout row held
+  back for KYC) is only for reading reasons: nothing is paid, so nothing is locked and nothing is "lost" — if the period
+  is later paid for the first time, those outlets are judged then.
+- **Void (Gifsy admin, the only way to correct a released file/report).** `POST /v1/admin/points-compute/releases/:id/void`,
+  reason 10–500 characters, audited (`POINTS_ENGINE_RELEASE_VOID`), run inside the release lock. REFUSED while any credit
+  batch of the credit month (any source; pending, confirmed or partly reversed) still holds one of its paid pairs not
+  reversed in full: "This file looks uploaded — batch CB-… contains N of its outlets (…); reverse that batch instead of
+  voiding." The void form warns: "Only void if this file/report was NOT used to pay anyone. If it was, voiding allows a
+  double payment." A void frees the period AND the release's withheld pairs (void = nothing was released).
+- **In-portal batches** are never voided: they stop locking only when reversed IN FULL — every paid pair covered by
+  approved reversals NET of any shortfall settled off-platform (`approvedPaise − shortfallPaise`). A PENDING_CONFIRM
+  batch keeps the period locked (confirming it pays) — there is no discard for it today.
+- **Concurrency.** Check + record + void run under the per-(tenant, credit month) advisory lock `createBatch` takes
+  (commit: inside createBatch via `source.guard` / `source.onCreated`; export kinds / void: their own transaction).
+- **Record vs file.** A file's release is recorded BEFORE the file is written (holding the lock + a transaction through
+  a minutes-long streamed build is not feasible). If the build then FAILS, the kind voids that record automatically
+  ("The file build failed — no file was produced"); a re-download of the same run (same key) is always allowed.
+- **Page.** The preview response carries `releases` (the period's releases + the exact refusal per path); the panel is
+  refreshed (`POST /v1/admin/points-compute/releases/status`, no recompute) after every download, commit and void. The
+  payout-report area says: "Downloading the payout report records it as this period's payment. Send it for approval only
+  when the data is final; to correct it later a Gifsy admin must void it."
 
 ---
 

@@ -34,7 +34,14 @@ import type { ComputePreview } from '../../../points-engine/points-compute.types
 import { SalesMonthClosedGuard } from '../../../sales-import/months/sales-month-closed.guard';
 import { TenantSettingsService } from '../../../tenant/tenant-settings.service';
 import { ExportRefusedException, type ExportAccess, type ExportKindDef, type ExportRunContext } from '../../export-kinds';
-import { assertNotPaidAgain, lockReleases, recordRelease } from '../../../points-engine/points-compute-releases';
+import {
+  BUILD_FAILED_VOID_REASON,
+  assertNotPaidAgain,
+  assertUnfilteredRun,
+  lockReleases,
+  recordRelease,
+  voidRelease,
+} from '../../../points-engine/points-compute-releases';
 import type { ReleaseRoute } from '../../../points-engine/points-compute.types';
 import type { XlsxStreamWriter } from '../../../common/xlsx-stream';
 import { monthWords, parseQueryDto, serviceOf } from './kind-support';
@@ -111,6 +118,8 @@ function pointsKind(opts: {
       [parseQuarter(p.period)?.label ?? monthWords(p.period), ...(p.program ? [p.program] : []), ...(p.kpiCode ? [p.kpiCode] : [])].join(' · '),
     fileName: (p) => opts.fileName(p.period),
     async run(ctx: ExportRunContext, p: PointsComputeParams, out: XlsxStreamWriter) {
+      // Strict pay-once: a money file is built only from an UNFILTERED run (400, before any compute).
+      if (opts.release) assertUnfilteredRun(p);
       const guard = new SalesMonthClosedGuard(ctx.prisma);
       await assertMonthClosed(guard, ctx.user, p.period, opts.route);
       if (opts.requiresEngineEnabled) {
@@ -137,19 +146,29 @@ function pointsKind(opts: {
           entityId: importedEntity,
         });
       }
+      // Authoritative check + record under the same lock createBatch takes for the credit month (all paths serialise).
+      // Recorded BEFORE the file is written (holding the lock + a DB transaction through a minutes-long streamed build
+      // is not feasible); a build that then FAILS voids its own record automatically (no file reached anyone), and a
+      // re-download of the same run (same key) is always allowed — so the record never outlives a file that does not exist.
+      let releaseId: string | null = null;
       if (opts.release) {
         const route = opts.release;
-        // Authoritative check + record under the same lock createBatch takes for the credit month (all paths serialise).
-        await ctx.prisma.$transaction(async (tx) => {
+        releaseId = await ctx.prisma.$transaction(async (tx) => {
           await lockReleases(tx, ctx.clientId, preview.period);
-          await assertNotPaidAgain(tx, ctx.clientId, preview, route, (m) => new ExportRefusedException(m));
-          await recordRelease(tx, ctx.user, preview, route, { exportRequestId: ctx.requestId ?? null });
+          await assertNotPaidAgain(tx, ctx.user, preview, route, (m) => new ExportRefusedException(m));
+          return recordRelease(tx, ctx.user, preview, route, { exportRequestId: ctx.requestId ?? null });
         });
       }
       let rowCount: number;
       try {
         rowCount = await opts.write(preview, out);
       } catch (e) {
+        if (releaseId) {
+          const id = releaseId;
+          await voidRelease((fn) => ctx.prisma.$transaction((tx) => fn(tx as never)), ctx.user, id, BUILD_FAILED_VOID_REASON, { automatic: true }).catch(
+            () => undefined, // never mask the build error; a leftover record is voidable by a Gifsy admin
+          );
+        }
         if (opts.requiresVisibilityAcceptance) {
           await PointsComputeService.recordImportedMonthsOutcome(ctx.prisma, ctx.user, preview, confirmationId, {
             route: opts.route, entityId: importedEntity, released: false, detail: { error: (e as Error)?.message ?? String(e) },

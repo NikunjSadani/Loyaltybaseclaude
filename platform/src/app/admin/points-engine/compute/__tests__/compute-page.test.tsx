@@ -21,6 +21,7 @@ import {
   downloadPreviewReport,
   downloadPayoutReport,
   voidRelease,
+  releasesStatus,
 } from '@/lib/points-engine/api';
 import type { ComputePreview, ComputeCommitResult, ComputePreviewRow } from '@/lib/points-engine/types';
 import { latestEndedQuarterKey } from '@/lib/points-engine/types';
@@ -32,6 +33,7 @@ vi.mock('@/lib/points-engine/api', () => ({
   downloadPreviewReport: vi.fn(),
   downloadPayoutReport: vi.fn(),
   voidRelease: vi.fn(),
+  releasesStatus: vi.fn(),
 }));
 
 // next/link → a plain anchor so href is assertable.
@@ -56,6 +58,7 @@ const exportMock = downloadExport as unknown as ReturnType<typeof vi.fn>;
 const reportMock = downloadPreviewReport as unknown as ReturnType<typeof vi.fn>;
 const payoutReportMock = downloadPayoutReport as unknown as ReturnType<typeof vi.fn>;
 const voidMock = voidRelease as unknown as ReturnType<typeof vi.fn>;
+const releasesMock = releasesStatus as unknown as ReturnType<typeof vi.fn>;
 
 /** A preview.visibility block (§3a) — defaults: available, nothing pending, no exceptions. */
 function vis(over: Partial<NonNullable<ComputePreview['visibility']>> = {}): NonNullable<ComputePreview['visibility']> {
@@ -805,19 +808,67 @@ describe('PE-K: KYC gate + pay a period once (owner 2026-12-02)', () => {
     expect(screen.getByRole('button', { name: /Credit in portal/ })).toBeDisabled();
   });
 
-  it('PE-K3: a Gifsy admin voids an earlier file with a reason (min 10 chars) → the preview re-runs', async () => {
+  it('PE-K3: a Gifsy admin voids an earlier file (warning shown; reason min 10 chars) → the releases panel refreshes (no recompute)', async () => {
     previewMock.mockResolvedValue({ success: true, data: makePreview({ releases: releases() }) });
     voidMock.mockResolvedValue({ success: true, data: { voided: true } });
+    releasesMock.mockResolvedValue({ success: true, data: { items: [{ ...releases().items[0], state: 'VOIDED', voidable: false, voidReason: 'not used for payment' }], refused: {} } });
     render(<ComputePage />);
     await runPreview();
-    fireEvent.click(await screen.findByTestId('release-void-open'));
+    const open = await screen.findByTestId('release-void-open');
+    expect(open).toHaveTextContent('Void — this file/report was not used for payment');
+    fireEvent.click(open);
+    expect(screen.getByTestId('release-void-warning')).toHaveTextContent(
+      'Only void if this file/report was NOT used to pay anyone. If it was, voiding allows a double payment.',
+    );
     const confirm = screen.getByTestId('release-void-confirm');
     fireEvent.change(screen.getByTestId('release-void-reason'), { target: { value: 'short' } });
     expect(confirm).toBeDisabled();
     fireEvent.change(screen.getByTestId('release-void-reason'), { target: { value: 'never uploaded to credits' } });
     fireEvent.click(confirm);
     await waitFor(() => expect(voidMock).toHaveBeenCalledWith('r1', 'never uploaded to credits'));
-    await waitFor(() => expect(previewMock).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(releasesMock).toHaveBeenCalledWith(expect.objectContaining({ paysPoints: true, filtered: false })));
+    expect(previewMock).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.getByTestId('period-releases')).toHaveTextContent('voided (not used for payment)'));
+    expect(screen.getByRole('button', { name: /Download credit-upload file/ })).not.toBeDisabled();
+  });
+
+  it('PE-K5 (strict): a FILTERED run can be reviewed but never paid — money buttons disabled with the plain reason', async () => {
+    previewMock.mockResolvedValue({ success: true, data: makePreview() });
+    render(<ComputePage />);
+    fireEvent.click(screen.getByTestId('pe-program-input'));
+    fireEvent.mouseDown(await screen.findByTestId('pe-program-option-Unnati'));
+    await runPreview();
+    expect(await screen.findByTestId('unfiltered-only')).toHaveTextContent(
+      'To pay a period, run it for all programmes and KPIs at once — a period is paid only once.',
+    );
+    expect(screen.getByRole('button', { name: /Download credit-upload file/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /Credit in portal/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /Download review report/ })).not.toBeDisabled();
+  });
+
+  it('PE-K6 (strict): the payout report area says downloading it records the period payment (locks it)', async () => {
+    previewMock.mockResolvedValue({
+      success: true,
+      data: makePreview({ rows: [{ outletCode: 'P1', kpiCode: 'VIS', status: 'OK', awardType: 'PAYOUT', fieldId: 'fp', payoutRupees: 500 }], totalPayoutRupees: 500 }),
+    });
+    render(<ComputePage />);
+    await runPreview();
+    expect(await screen.findByTestId('payout-report-lock-note')).toHaveTextContent(
+      "Downloading the payout report records it as this period's payment. Send it for approval only when the data is final; to correct it later a Gifsy admin must void it.",
+    );
+  });
+
+  it('PE-K7 (audit L2): after a download / in-portal credit the releases panel refreshes and the next money action is disabled', async () => {
+    previewMock.mockResolvedValue({ success: true, data: makePreview() });
+    exportMock.mockResolvedValue({ kind: 'downloaded', fileName: 'points-credit-upload.xlsx' });
+    releasesMock.mockResolvedValue({ success: true, data: releases() });
+    render(<ComputePage />);
+    await runPreview();
+    expect(screen.queryByTestId('period-releases')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Download credit-upload file/ }));
+    await waitFor(() => expect(releasesMock).toHaveBeenCalledTimes(1));
+    expect(await screen.findByTestId('period-releases')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Credit in portal/ })).toBeDisabled();
   });
 
   it('PE-K4: a client admin never gets the void control', async () => {

@@ -1,28 +1,37 @@
 /**
- * Points Compute Engine — PAY A PERIOD ONCE (owner decision 2026-12-02, platform-wide).
+ * Points Compute Engine — PAY A PERIOD ONCE, STRICT (owner decisions 2026-12-02, platform-wide).
  *
- * An outlet withheld by the KYC gate is NOT paid for that period, ever (no catch-up), and a period the engine already
- * paid can never be paid again by a re-run. "Paid" = a RELEASE of money out of the engine, on any of its three paths:
+ * An outlet withheld by the KYC gate is NOT paid for that period, ever (no catch-up), and a period is paid ONCE: after
+ * the first money RELEASE the period is LOCKED for that kind of award — no remainder / top-up / corrected run, until a
+ * Gifsy admin voids the earlier release. The engine's three release paths:
  *
- *   directCredit  — an in-portal credit batch (CreditBatch with the engine's sourceKind for the run's period);
- *   creditUpload  — the credit-upload file (the operator uploads it through Credits & Payouts);
- *   payoutReport  — the payout report (the client pays from it offline).
+ *   directCredit  — an in-portal credit batch (CreditBatch with the engine's sourceKind for the run's period)  ┐ POINTS
+ *   creditUpload  — the credit-upload file (the operator uploads it through Credits & Payouts)                ┘
+ *   payoutReport  — the payout report (the client pays from it offline)                                         PAYOUT
  *
- * Every release is recorded (AuditLog `POINTS_ENGINE_RELEASE`, entityId `<clientId>:<run period>`) with the exact
- * (outlet × credit field) pairs it PAID and the pairs it WITHHELD for KYC. Engine batches created before this ledger
- * existed are read straight from CreditBatch (their rows = the paid pairs). A new release is REFUSED when it would:
- *   - pay an (outlet × field) pair a LIVE earlier release already paid, or
- *   - pay a pair a live earlier release WITHHELD for KYC (held-back outlets are lost for that period).
- * Exempt: the IDENTICAL release again (same path + same run key — a re-download of the same file, an idempotent
- * re-commit); disjoint runs (another programme / KPI paying other outlets or fields) are fine.
+ * Rules:
+ *   - A release is allowed ONLY from an UNFILTERED run (no programme / KPI filter) — a filtered run can be previewed and
+ *     its review report downloaded, never released (400, UNFILTERED_ONLY_MESSAGE).
+ *   - A release that PAYS something is REFUSED (409) when a LIVE earlier release of the same award class (POINTS: file or
+ *     in-portal credit; PAYOUT: payout report) exists for the period — except the IDENTICAL release (same path + same
+ *     run key: a re-download of the same file, an idempotent re-commit). The message names the earlier release, its
+ *     date and who ("Gifsy team" for Gifsy staff when a client admin is looking), and what to do.
+ *   - A run that pays NOTHING on a path (e.g. every payout row withheld for KYC) is never refused and never recorded:
+ *     nothing was paid, so nothing is locked and nothing is "lost" — the file is only for reading the reasons.
  *
- * A release stops being live only when it provably paid nothing:
- *   - creditUpload / payoutReport: a GIFSY ADMIN voids it with a reason ("never uploaded / never sent") — audited;
- *   - directCredit: the batch is reversed IN FULL (every paid outlet × field) through Credits & Payouts.
- * A PENDING_CONFIRM batch stays live (confirming it pays); there is no discard for it today.
+ * Every release that pays is recorded (AuditLog `POINTS_ENGINE_RELEASE`, entityId `<clientId>:<run period>`) with the
+ * (outlet × credit field) pairs it PAID and the pairs it WITHHELD for KYC. Engine batches made before this ledger are
+ * read straight from CreditBatch (their rows = the paid pairs).
  *
- * Concurrency: the check + record run under the SAME per-(tenant, credit month) advisory lock createBatch takes, so
- * two releases of one period serialise across all three paths.
+ * A release stops being LIVE only when it provably paid nothing:
+ *   - creditUpload / payoutReport: a GIFSY ADMIN voids it with a reason ("not used for payment") — refused while any
+ *     credit batch of the credit month (any status) still holds one of its paid pairs (not reversed in full); audited.
+ *     A void frees the period AND its withheld pairs (void = nothing was released). A file whose build FAILED is voided
+ *     automatically (no file reached anyone).
+ *   - directCredit: the batch is reversed IN FULL — every paid (outlet × field) covered by approved reversals NET of any
+ *     shortfall settled off-platform (approvedPaise − shortfallPaise). A PENDING_CONFIRM batch stays live.
+ *
+ * Concurrency: check + record + void run under the SAME per-(tenant, credit month) advisory lock createBatch takes.
  */
 
 import { BadRequestException, NotFoundException } from '@nestjs/common';
@@ -35,8 +44,15 @@ export const RELEASE_ENTITY = 'POINTS_ENGINE_RELEASE';
 export const RELEASE_VOID_ENTITY = 'POINTS_ENGINE_RELEASE_VOID';
 /** CreditBatch.sourceKind of a monthly direct-credit batch (= PointsComputeService's POINTS_ENGINE_SOURCE). */
 const MONTHLY_BATCH_KIND = 'POINTS_ENGINE';
-/** Minimum length of a void reason (a real sentence, never "x"). */
+/** Void reason length bounds (a real sentence, never "x"; never a novel). */
 export const VOID_REASON_MIN = 10;
+export const VOID_REASON_MAX = 500;
+/** Reason a filtered run can never release money (shown on the page AND returned as the 400). */
+export const UNFILTERED_ONLY_MESSAGE = 'To pay a period, run it for all programmes and KPIs at once — a period is paid only once.';
+/** Who a Gifsy staff actor is, to a client admin. */
+export const GIFSY_TEAM = 'Gifsy team';
+/** Reason written when a file build failed after its release was recorded (no file reached anyone). */
+export const BUILD_FAILED_VOID_REASON = 'The file build failed — no file was produced, so nothing was paid.';
 
 type ReleaseDb = Pick<Prisma.TransactionClient, 'auditLog' | 'creditBatch' | 'creditReversal' | 'user'>;
 
@@ -44,6 +60,9 @@ const SEP = '\t';
 const pairOf = (outletCode: string, fieldId: string) => `${outletCode}${SEP}${fieldId}`;
 const outletOfPair = (p: string) => p.slice(0, p.indexOf(SEP));
 const fieldOfPair = (p: string) => p.slice(p.indexOf(SEP) + 1);
+
+const isGifsyRole = (role: string | null | undefined) => role === 'GIFSY_ADMIN' || role === 'GIFSY_STAFF';
+const classOf = (route: ReleaseRoute): 'POINTS' | 'PAYOUT' => (route === 'payoutReport' ? 'PAYOUT' : 'POINTS');
 
 /** The (outlet × field) pairs a run would PAY and WITHHOLD on one path, with the field names it knows. */
 export interface RunRelease {
@@ -71,6 +90,11 @@ export function runReleaseOf(preview: ComputePreview, route: ReleaseRoute): RunR
 
 /** The run's key on a path: sourceKey for the points paths, payoutKey for the payout report. */
 export const runKeyOf = (preview: ComputePreview, route: ReleaseRoute) => (route === 'payoutReport' ? preview.payoutKey : preview.sourceKey);
+
+/** Strict: money is released only from an UNFILTERED run (400 otherwise, with the page's own words). */
+export function assertUnfilteredRun(filter: { program?: string | null; kpiCode?: string | null } | undefined): void {
+  if ((filter?.program ?? '').trim() || (filter?.kpiCode ?? '').trim()) throw new BadRequestException(UNFILTERED_ONLY_MESSAGE);
+}
 
 /** The month a run's batches are filed under, and the batches' sourceKind. */
 function batchScope(period: string): { creditPeriod: string; batchKind: string } {
@@ -100,6 +124,7 @@ export interface PriorRelease {
 
 interface ReleaseMeta {
   clientId?: string;
+  period?: string;
   route?: ReleaseRoute;
   key?: string;
   paid?: Record<string, string[]>;
@@ -120,8 +145,49 @@ const byField = (pairs: Set<string>): Record<string, string[]> => {
   return out;
 };
 
-/** Every release of the run's period (recorded + engine batches), each with its live state. Tenant-scoped. */
-export async function loadPriorReleases(db: ReleaseDb, clientId: string, period: string): Promise<PriorRelease[]> {
+/** Per (batch, outlet × field): the amount the rows put there (> 0 only) — the batch's paid pairs. */
+function batchAmounts(rows: unknown): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const row of Array.isArray(rows) ? (rows as Array<{ outletId?: unknown; fieldId?: unknown; amount?: unknown }>) : []) {
+    const amt = typeof row?.amount === 'number' ? row.amount : 0;
+    if (amt <= 0 || typeof row?.outletId !== 'string' || typeof row?.fieldId !== 'string') continue;
+    const pair = pairOf(row.outletId, row.fieldId);
+    out.set(pair, (out.get(pair) ?? 0) + amt);
+  }
+  return out;
+}
+
+/**
+ * NET reversed per (batch, outlet × field): approved reversals minus any shortfall settled off-platform (audit M1 — a
+ * reversal approved with a shortfall did NOT take the money back, so it does not free the period). One query.
+ */
+async function netReversed(db: Pick<ReleaseDb, 'creditReversal'>, clientId: string, batchIds: string[]): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  if (batchIds.length === 0) return out;
+  const reversals = (await db.creditReversal.findMany({
+    where: { clientId, batchId: { in: batchIds }, status: { in: ['APPROVED', 'PARTIAL'] } },
+    select: { batchId: true, outletId: true, fieldId: true, approvedPaise: true, shortfallPaise: true },
+  })) as Array<{ batchId: string; outletId: string; fieldId: string; approvedPaise: bigint | null; shortfallPaise: bigint | null }>;
+  for (const r of reversals ?? []) {
+    const k = `${r.batchId}${SEP}${pairOf(r.outletId, r.fieldId)}`;
+    const net = Number(r.approvedPaise ?? 0n) - Number(r.shortfallPaise ?? 0n);
+    out.set(k, (out.get(k) ?? 0) + Math.max(0, net));
+  }
+  return out;
+}
+
+/** The pairs of a batch still paid (not reversed in full, net of shortfall). A pending batch is never reversed. */
+function stillPaid(batch: { id: string; status: unknown; rows: unknown }, net: Map<string, number>): Set<string> {
+  const amounts = batchAmounts(batch.rows);
+  if (batch.status === 'PENDING_CONFIRM') return new Set(amounts.keys());
+  return new Set([...amounts].filter(([pair, amt]) => (net.get(`${batch.id}${SEP}${pair}`) ?? 0) < amt).map(([pair]) => pair));
+}
+
+/**
+ * Every release of the run's period (recorded + engine batches), each with its live state. Tenant-scoped. `viewer` =
+ * the person who will read the names: a non-Gifsy viewer sees Gifsy staff as "Gifsy team" (audit L3).
+ */
+export async function loadPriorReleases(db: ReleaseDb, clientId: string, period: string, viewer?: Pick<JwtPayload, 'role'>): Promise<PriorRelease[]> {
   const { creditPeriod, batchKind } = batchScope(period);
   const [recs, batches] = await Promise.all([
     db.auditLog.findMany({
@@ -138,28 +204,24 @@ export async function loadPriorReleases(db: ReleaseDb, clientId: string, period:
   const records = (recs ?? []).filter((r) => (r.metadata as ReleaseMeta | null)?.clientId === clientId);
   const ids = records.map((r) => r.id);
   const confirmedIds = (batches ?? []).filter((b) => b.status !== 'PENDING_CONFIRM').map((b) => b.id);
-  const [voids, reversals] = await Promise.all([
+  const [voids, net] = await Promise.all([
     ids.length
       ? db.auditLog.findMany({ where: { entityType: RELEASE_VOID_ENTITY, entityId: { in: ids } }, select: { entityId: true, metadata: true } })
       : Promise.resolve([]),
-    confirmedIds.length
-      ? db.creditReversal.findMany({
-          where: { clientId, batchId: { in: confirmedIds }, status: { in: ['APPROVED', 'PARTIAL'] } },
-          select: { batchId: true, outletId: true, fieldId: true, approvedPaise: true },
-        })
-      : Promise.resolve([]),
+    netReversed(db, clientId, confirmedIds),
   ]);
   const voidBy = new Map<string, string>(
     ((voids ?? []) as Array<{ entityId: string; metadata: unknown }>).map((v) => [v.entityId, String((v.metadata as { reason?: unknown } | null)?.reason ?? '')]),
   );
-  const reversedBy = new Map<string, number>();
-  for (const r of (reversals ?? []) as Array<{ batchId: string; outletId: string; fieldId: string; approvedPaise: bigint | null }>) {
-    const k = `${r.batchId}${SEP}${pairOf(r.outletId, r.fieldId)}`;
-    reversedBy.set(k, (reversedBy.get(k) ?? 0) + Number(r.approvedPaise ?? 0n));
-  }
   const actorIds = [...new Set([...records.map((r) => r.actorId), ...(batches ?? []).map((b) => b.uploadedBy)].filter((x): x is string => !!x))];
-  const users = actorIds.length ? await db.user.findMany({ where: { id: { in: actorIds } }, select: { id: true, name: true } }) : [];
-  const nameOf = new Map((users ?? []).map((u) => [u.id, u.name ?? null]));
+  const users = actorIds.length ? await db.user.findMany({ where: { id: { in: actorIds } }, select: { id: true, name: true, role: true } }) : [];
+  const hideGifsyNames = !isGifsyRole(viewer?.role);
+  const nameOf = new Map(
+    ((users ?? []) as Array<{ id: string; name: string | null; role?: string | null }>).map((u) => [
+      u.id,
+      hideGifsyNames && isGifsyRole(u.role) ? GIFSY_TEAM : u.name ?? null,
+    ]),
+  );
 
   const out: PriorRelease[] = [];
   const recordByBatch = new Map<string, (typeof records)[number]>();
@@ -186,18 +248,8 @@ export async function loadPriorReleases(db: ReleaseDb, clientId: string, period:
   for (const b of batches ?? []) {
     const rec = recordByBatch.get(b.id);
     const m = (rec?.metadata ?? {}) as ReleaseMeta;
-    const paid = new Set<string>();
-    const amountBy = new Map<string, number>();
-    for (const row of Array.isArray(b.rows) ? (b.rows as Array<{ outletId?: unknown; fieldId?: unknown; amount?: unknown }>) : []) {
-      const amt = typeof row?.amount === 'number' ? row.amount : 0;
-      if (amt <= 0 || typeof row?.outletId !== 'string' || typeof row?.fieldId !== 'string') continue;
-      const pair = pairOf(row.outletId, row.fieldId);
-      paid.add(pair);
-      amountBy.set(pair, (amountBy.get(pair) ?? 0) + amt);
-    }
-    // Reversed IN FULL = every paid pair has approved reversals covering its whole amount (a pending batch never is).
-    const fullyReversed =
-      b.status !== 'PENDING_CONFIRM' && paid.size > 0 && [...amountBy].every(([pair, amt]) => (reversedBy.get(`${b.id}${SEP}${pair}`) ?? 0) >= amt);
+    const paid = new Set(batchAmounts(b.rows).keys());
+    const fullyReversed = b.status !== 'PENDING_CONFIRM' && paid.size > 0 && stillPaid(b, net).size === 0;
     out.push({
       id: rec?.id ?? `batch:${b.id}`,
       route: 'directCredit',
@@ -215,26 +267,13 @@ export async function loadPriorReleases(db: ReleaseDb, clientId: string, period:
   return out.sort((a, b) => a.at.getTime() - b.at.getTime());
 }
 
-export interface ReleaseConflict {
-  prior: PriorRelease;
-  /** Pairs this run would pay that the prior release already paid. */
-  overlap: string[];
-  /** Pairs this run would pay that the prior release withheld for KYC (lost for the period). */
-  lost: string[];
-}
-
-/** Live earlier releases this release would pay again (the identical release — same path + same key — is exempt). */
-export function findConflicts(priors: PriorRelease[], route: ReleaseRoute, key: string, run: RunRelease): ReleaseConflict[] {
-  const out: ReleaseConflict[] = [];
-  if (run.paid.size === 0) return out;
-  for (const prior of priors) {
-    if (prior.state !== 'LIVE') continue;
-    if (prior.route === route && prior.key === key) continue;
-    const overlap = [...run.paid].filter((p) => prior.paid.has(p)).sort();
-    const lost = [...run.paid].filter((p) => prior.withheld.has(p)).sort();
-    if (overlap.length || lost.length) out.push({ prior, overlap, lost });
-  }
-  return out;
+/**
+ * STRICT: the LIVE earlier releases of the same award class that lock the period for this release. Nothing locks a
+ * release that pays nothing; the IDENTICAL release (same path + same key) is exempt.
+ */
+export function findConflicts(priors: PriorRelease[], route: ReleaseRoute, key: string, paysSomething: boolean): PriorRelease[] {
+  if (!paysSomething) return [];
+  return priors.filter((p) => p.state === 'LIVE' && classOf(p.route) === classOf(route) && !(p.route === route && p.key === key));
 }
 
 const IST: Intl.DateTimeFormatOptions = { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' };
@@ -259,34 +298,23 @@ export function describeRelease(p: PriorRelease): string {
   return `the ${ROUTE_WORDS[p.route]} downloaded on ${when}${who}`;
 }
 
-const listOutlets = (pairs: string[]) => {
-  const codes = [...new Set(pairs.map(outletOfPair))];
-  return `${codes.length.toLocaleString('en-IN')} outlet${codes.length === 1 ? '' : 's'} (${codes.slice(0, 5).join(', ')}${codes.length > 5 ? ', …' : ''})`;
-};
-const listFields = (pairs: string[], names: Record<string, string>) =>
-  [...new Set(pairs.map(fieldOfPair))].map((f) => `"${names[f] ?? f}"`).join(', ');
-
-/** The plain refusal for a release that would pay a period again (names the earlier release + what to do). */
-export function refusalMessage(conflicts: ReleaseConflict[], period: string, route: ReleaseRoute, run: RunRelease): string {
+/** The plain refusal for a release of a locked period (names the earlier release + what to do). */
+export function refusalMessage(conflicts: PriorRelease[], period: string, route: ReleaseRoute, run?: RunRelease): string {
   const label = periodWords(period);
   const parts: string[] = [];
-  for (const c of conflicts.slice(0, 3)) {
-    const names = { ...c.prior.fieldNames, ...run.fieldNames };
-    const what = describeRelease(c.prior);
-    if (c.overlap.length) {
-      const remedy =
-        c.prior.route !== 'directCredit'
-          ? 'If that file was never uploaded or sent, a Gifsy admin can void it on the Compute page (with a reason) and you can try again.'
-          : c.prior.batchStatus === 'PENDING_CONFIRM'
-            ? 'That batch is not confirmed yet — confirm it in Credits & Payouts to pay this period; a new run cannot replace it.'
-            : 'Only a batch reversed in full (every outlet) in Credits & Payouts frees the period.';
+  for (const prior of conflicts.slice(0, 3)) {
+    const remedy =
+      prior.route !== 'directCredit'
+        ? `If that ${ROUTE_WORDS[prior.route]} was not used to pay anyone, a Gifsy admin can void it on the Compute page (with a reason); then run the period again.`
+        : prior.batchStatus === 'PENDING_CONFIRM'
+          ? 'That batch is not confirmed yet — confirm it in Credits & Payouts to pay this period; a new run cannot replace it.'
+          : 'Only a batch reversed in full (every outlet) in Credits & Payouts frees the period.';
+    parts.push(`${label} has already been paid by ${describeRelease(prior)}. A period is paid only once, so this ${ROUTE_WORDS[route]} is refused. ${remedy}`);
+    const lost = run ? [...run.paid].filter((p) => prior.withheld.has(p)) : [];
+    if (lost.length) {
+      const codes = [...new Set(lost.map(outletOfPair))].sort();
       parts.push(
-        `${label} was already paid for ${listOutlets(c.overlap)} — ${listFields(c.overlap, names)} — by ${what}. A period is paid only once, so this ${ROUTE_WORDS[route]} is refused. ${remedy}`,
-      );
-    }
-    if (c.lost.length) {
-      parts.push(
-        `${listOutlets(c.lost)} ${c.lost.length === 1 ? 'was' : 'were'} not paid for ${label} by ${what} because KYC was not approved or the owner account was inactive at the time. Outlets held back for KYC are not paid for that period, ever — re-running the period will not pay them.`,
+        `${codes.length.toLocaleString('en-IN')} outlet${codes.length === 1 ? '' : 's'} of this run (${codes.slice(0, 5).join(', ')}${codes.length > 5 ? ', …' : ''}) ${codes.length === 1 ? 'was' : 'were'} held back for KYC by that release — not paid for ${label}, ever.`,
       );
     }
   }
@@ -294,33 +322,36 @@ export function refusalMessage(conflicts: ReleaseConflict[], period: string, rou
   return parts.join(' ');
 }
 
-/** The advisory lock createBatch takes for (tenant, credit month) — every release of a period serialises on it. */
+/** The advisory lock createBatch takes for (tenant, credit month) — every release / void of a period serialises on it. */
 export async function lockReleases(tx: Pick<Prisma.TransactionClient, '$executeRaw'>, clientId: string, period: string): Promise<void> {
   const { creditPeriod } = batchScope(period);
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`CBATCH|${clientId}|${creditPeriod}`}, 0))`;
 }
 
 /**
- * Refuse (via `refuse(message)`) when releasing `route` of this run would pay the period again; otherwise return.
- * Call inside the lock for the authoritative check (and outside it for an early, friendly refusal).
+ * Refuse (via `refuse(message)`) when releasing `route` of this run is not allowed: a filtered run (400), or a period
+ * already locked by an earlier live release of the same award class. Call inside the lock for the authoritative check
+ * (and outside it for an early, friendly refusal).
  */
 export async function assertNotPaidAgain(
   db: ReleaseDb,
-  clientId: string,
+  user: Pick<JwtPayload, 'clientId' | 'role'>,
   preview: ComputePreview,
   route: ReleaseRoute,
   refuse: (message: string) => Error,
 ): Promise<void> {
+  assertUnfilteredRun(preview.filter); // strict: never a money release from a filtered run
   const run = runReleaseOf(preview, route);
-  if (run.paid.size === 0) return;
-  const priors = await loadPriorReleases(db, clientId, preview.period);
-  const conflicts = findConflicts(priors, route, runKeyOf(preview, route), run);
+  if (run.paid.size === 0) return; // pays nothing → nothing to lock or refuse
+  const priors = await loadPriorReleases(db, user.clientId, preview.period, user);
+  const conflicts = findConflicts(priors, route, runKeyOf(preview, route), true);
   if (conflicts.length) throw refuse(refusalMessage(conflicts, preview.period, route, run));
 }
 
 /**
- * Record a release (what it paid + what it withheld for KYC). Skipped when it releases nothing at all, and when the
- * identical release (same path + key) is already recorded and live (a re-download writes no second row).
+ * Record a release (what it paid + what it withheld for KYC). Returns the new record id, or null when nothing was
+ * recorded: a release that PAYS NOTHING is never recorded (nothing paid → nothing locked, nothing lost), and the
+ * identical release already recorded and live writes no second row (a re-download).
  */
 export async function recordRelease(
   db: ReleaseDb,
@@ -328,15 +359,15 @@ export async function recordRelease(
   preview: ComputePreview,
   route: ReleaseRoute,
   extra: { batchId?: string; batchCode?: string; exportRequestId?: string | null } = {},
-): Promise<void> {
+): Promise<string | null> {
   const run = runReleaseOf(preview, route);
-  if (run.paid.size === 0 && run.withheld.size === 0) return;
+  if (run.paid.size === 0) return null;
   const key = runKeyOf(preview, route);
   if (route !== 'directCredit') {
-    const priors = await loadPriorReleases(db, user.clientId, preview.period);
-    if (priors.some((p) => p.state === 'LIVE' && p.route === route && p.key === key)) return;
+    const priors = await loadPriorReleases(db, user.clientId, preview.period, user);
+    if (priors.some((p) => p.state === 'LIVE' && p.route === route && p.key === key)) return null;
   }
-  await db.auditLog.create({
+  const created = await db.auditLog.create({
     data: {
       action: 'EXPORT',
       entityType: RELEASE_ENTITY,
@@ -356,18 +387,37 @@ export async function recordRelease(
         ...(extra.exportRequestId ? { exportRequestId: extra.exportRequestId } : {}),
       } as Prisma.InputJsonValue,
     },
+    select: { id: true },
   });
+  return (created as { id?: string } | null)?.id ?? null;
+}
+
+/** The facts of a run the panel needs per path (a preview, or the page's own keys + "does it pay" flags). */
+export interface RunFacts {
+  period: string;
+  filtered: boolean;
+  points: { key: string; run: RunRelease };
+  payout: { key: string; run: RunRelease };
+}
+
+export function runFactsOf(preview: ComputePreview): RunFacts {
+  return {
+    period: preview.period,
+    filtered: !!((preview.filter?.program ?? '').trim() || (preview.filter?.kpiCode ?? '').trim()),
+    points: { key: preview.sourceKey, run: runReleaseOf(preview, 'creditUpload') },
+    payout: { key: preview.payoutKey, run: runReleaseOf(preview, 'payoutReport') },
+  };
 }
 
 /** The preview's "already paid" panel: every release of the period + the exact refusal each money path would get. */
-export async function describeReleases(db: ReleaseDb, clientId: string, preview: ComputePreview): Promise<ComputeReleasesView | undefined> {
-  const priors = await loadPriorReleases(db, clientId, preview.period);
+export async function describeReleases(db: ReleaseDb, user: Pick<JwtPayload, 'clientId' | 'role'>, facts: RunFacts): Promise<ComputeReleasesView | undefined> {
+  const priors = await loadPriorReleases(db, user.clientId, facts.period, user);
   if (priors.length === 0) return undefined;
   const refused: ComputeReleasesView['refused'] = {};
   for (const route of ['creditUpload', 'directCredit', 'payoutReport'] as const) {
-    const run = runReleaseOf(preview, route);
-    const conflicts = findConflicts(priors, route, runKeyOf(preview, route), run);
-    if (conflicts.length) refused[route] = refusalMessage(conflicts, preview.period, route, run);
+    const { key, run } = route === 'payoutReport' ? facts.payout : facts.points;
+    const conflicts = findConflicts(priors, route, key, run.paid.size > 0);
+    if (conflicts.length) refused[route] = refusalMessage(conflicts, facts.period, route, run);
   }
   return {
     items: priors.map((p) => ({
@@ -385,31 +435,65 @@ export async function describeReleases(db: ReleaseDb, clientId: string, preview:
   };
 }
 
-/** GIFSY ADMIN: void a credit-upload / payout-report release that was never uploaded / sent (audited, reasoned). */
-export async function voidRelease(db: ReleaseDb, user: JwtPayload, releaseId: string, reason: string): Promise<{ voided: true }> {
+type VoidDb = ReleaseDb & Pick<Prisma.TransactionClient, '$executeRaw'>;
+
+/**
+ * GIFSY ADMIN: void a credit-upload / payout-report release that was NOT used to pay anyone. Inside the release lock
+ * (same as createBatch / exports). Refused while any credit batch of the credit month — any status, any source — still
+ * holds one of its paid (outlet × field) pairs (not reversed in full, net of shortfall): the file looks uploaded, so
+ * that batch must be reversed instead. Frees the period AND its withheld pairs. Audited.
+ */
+export async function voidRelease(
+  run: <T>(fn: (tx: VoidDb) => Promise<T>) => Promise<T>,
+  user: JwtPayload,
+  releaseId: string,
+  reason: string,
+  opts: { automatic?: boolean } = {},
+): Promise<{ voided: true }> {
   const why = (reason ?? '').trim();
-  if (why.length < VOID_REASON_MIN) {
-    throw new BadRequestException(`Say why this release was never paid (at least ${VOID_REASON_MIN} characters).`);
+  if (!opts.automatic && (why.length < VOID_REASON_MIN || why.length > VOID_REASON_MAX)) {
+    throw new BadRequestException(`Say why this release was not used for payment (${VOID_REASON_MIN}–${VOID_REASON_MAX} characters).`);
   }
-  const rec = await db.auditLog.findFirst({
-    where: { id: releaseId, entityType: RELEASE_ENTITY },
-    select: { id: true, metadata: true },
+  return run(async (tx) => {
+    const rec = await tx.auditLog.findFirst({ where: { id: releaseId, entityType: RELEASE_ENTITY }, select: { id: true, metadata: true } });
+    const m = (rec?.metadata ?? null) as ReleaseMeta | null;
+    if (!rec || !m || m.clientId !== user.clientId || !m.period) throw new NotFoundException('Release not found for this client.');
+    if (m.route === 'directCredit') {
+      throw new BadRequestException('An in-portal credit batch cannot be voided here — reverse it in full in Credits & Payouts.');
+    }
+    await lockReleases(tx, user.clientId, m.period);
+    const already = await tx.auditLog.findFirst({ where: { entityType: RELEASE_VOID_ENTITY, entityId: rec.id }, select: { id: true } });
+    if (already) throw new BadRequestException('This release is already void.');
+    if (!opts.automatic) {
+      // The file / report looks USED when a credit batch of its credit month still pays one of its pairs.
+      const paid = toPairs(m.paid);
+      const { creditPeriod } = batchScope(m.period);
+      const batches = await tx.creditBatch.findMany({
+        where: { clientId: user.clientId, period: creditPeriod },
+        select: { id: true, batchCode: true, status: true, rows: true },
+        orderBy: { createdAt: 'asc' },
+      });
+      const net = await netReversed(tx, user.clientId, (batches ?? []).filter((b) => b.status !== 'PENDING_CONFIRM').map((b) => b.id));
+      for (const b of batches ?? []) {
+        const hit = [...stillPaid(b, net)].filter((p) => paid.has(p));
+        if (hit.length) {
+          const codes = [...new Set(hit.map(outletOfPair))].sort();
+          const what = m.route === 'payoutReport' ? 'report' : 'file';
+          throw new BadRequestException(
+            `This ${what} looks uploaded — batch ${b.batchCode} contains ${codes.length.toLocaleString('en-IN')} of its outlets (${codes.slice(0, 5).join(', ')}${codes.length > 5 ? ', …' : ''}); reverse that batch instead of voiding.`,
+          );
+        }
+      }
+    }
+    await tx.auditLog.create({
+      data: {
+        action: 'REJECT',
+        entityType: RELEASE_VOID_ENTITY,
+        entityId: rec.id,
+        actorId: user.sub,
+        metadata: { clientId: user.clientId, period: m.period, route: m.route ?? null, key: m.key ?? null, reason: why, automatic: !!opts.automatic },
+      },
+    });
+    return { voided: true as const };
   });
-  const m = (rec?.metadata ?? null) as (ReleaseMeta & { period?: string }) | null;
-  if (!rec || !m || m.clientId !== user.clientId) throw new NotFoundException('Release not found for this client.');
-  if (m.route === 'directCredit') {
-    throw new BadRequestException('An in-portal credit batch cannot be voided here — reverse it in full in Credits & Payouts.');
-  }
-  const already = await db.auditLog.findFirst({ where: { entityType: RELEASE_VOID_ENTITY, entityId: rec.id }, select: { id: true } });
-  if (already) throw new BadRequestException('This release is already void.');
-  await db.auditLog.create({
-    data: {
-      action: 'REJECT',
-      entityType: RELEASE_VOID_ENTITY,
-      entityId: rec.id,
-      actorId: user.sub,
-      metadata: { clientId: user.clientId, period: m.period ?? null, route: m.route ?? null, key: m.key ?? null, reason: why },
-    },
-  });
-  return { voided: true };
 }
