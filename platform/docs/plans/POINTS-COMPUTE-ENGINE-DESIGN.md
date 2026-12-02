@@ -441,6 +441,16 @@ One payment per period. The engine has three money paths — **in-portal credit*
 - **Stale builds:** voided only when the lock-held check actually failed the request (`count > 0`); a never-started
   (still queued) build gets "The file was still waiting in the queue — request it again."
 
+### 3f-quinquies. Fix round 6 (2026-12-02)
+
+- **A release's state covers ALL its files** — its own request and every linked identical re-download: LIVE if any has a
+  READY mark or is READY / EXPIRED (or its row is gone — conservative); PENDING if any is still queued / running and not
+  stale; FAILED only when every one failed or is stale. A lock-held check fails stale files only when NONE is ready or
+  alive, fails each of them, and voids the release only if it actually failed ALL of them.
+- **A build re-checks it still owns its request** (RUNNING with its own claim token) under the release lock before
+  recording; withdrawn / failed / reclaimed → refused, nothing recorded.
+- Pre-check cache cap 5; re-setting a key moves it to the newest slot.
+
 ### 3g. Client-format payout report — Bajaj (owner decision 2026-12-02, TENANT-SCOPED)
 
 - **Switch:** a tenant with a `payoutTracker` ProgramSetting row (any object value — enabled or paused; Bajaj today)

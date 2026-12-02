@@ -27,6 +27,8 @@ export interface ExportRunContext {
   now: Date;
   /** The ExportRequest id for a background build (absent for an instant download) — for audit rows. */
   requestId?: string;
+  /** This worker attempt's claim token (background builds) — lets a kind check it still owns the request. */
+  claimToken?: string;
 }
 
 /**

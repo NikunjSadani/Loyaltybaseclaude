@@ -150,11 +150,17 @@ describe('PointsComputeController — pre-check cache holds only the SMALL answe
     expect(cached.payOnce).toEqual({ period: '2026-11', fileKey: 'pt_heavy', paid: ['A\tfp'], withheld: ['K\tfp'] });
   });
 
-  it('expired entries are evicted on every read / write; at most 10 entries', async () => {
+  it('expired entries are evicted on every read / write; at most 5 entries; re-setting a key makes it newest', async () => {
     jest.useFakeTimers({ now: new Date('2026-12-02T06:00:00Z') });
-    for (let i = 0; i < 12; i++) await PointsComputeController.cachedCheck(`t${i}|2026-11`, null, false, async () => heavyPrep(`pp_${i}`) as never);
-    expect(PointsComputeController.checkCache.size).toBe(10);
+    for (let i = 0; i < 7; i++) await PointsComputeController.cachedCheck(`t${i}|2026-11`, null, false, async () => heavyPrep(`pp_${i}`) as never);
+    expect(PointsComputeController.checkCache.size).toBe(5);
     expect(PointsComputeController.checkCache.has('t0|2026-11|pp_0')).toBe(false); // oldest dropped
+    expect(PointsComputeController.checkCache.has('t1|2026-11|pp_1')).toBe(false);
+    // L-4: rebuild t2 (fresh) → it moves to the newest slot, so the next insert drops t3, not t2.
+    await PointsComputeController.cachedCheck('t2|2026-11', 'pp_2', false, async () => heavyPrep('pp_2') as never);
+    await PointsComputeController.cachedCheck('t7|2026-11', null, false, async () => heavyPrep('pp_7') as never);
+    expect(PointsComputeController.checkCache.has('t2|2026-11|pp_2')).toBe(true);
+    expect(PointsComputeController.checkCache.has('t3|2026-11|pp_3')).toBe(false);
     jest.setSystemTime(new Date('2026-12-02T06:11:00Z')); // > 10 min later
     const build = jest.fn(async () => heavyPrep('pp_new') as never);
     await PointsComputeController.cachedCheck('t11|2026-11', 'pp_11', true, build); // expired → rebuilt

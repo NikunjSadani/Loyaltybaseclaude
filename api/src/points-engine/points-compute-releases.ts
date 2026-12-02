@@ -155,6 +155,8 @@ export interface PriorRelease {
   staleBuild?: boolean;
   /** Why it is stale: never started (still queued) vs stopped responding (L-b). */
   staleReason?: string;
+  /** The stale files (own + linked) — set only when NONE of the release's files is ready or alive (round 6 MED-1). */
+  staleRequestIds?: string[];
 }
 
 interface ReleaseMeta {
@@ -249,20 +251,31 @@ export async function loadPriorReleases(db: ReleaseDb, clientId: string, period:
       : Promise.resolve([]),
     netReversed(db, clientId, confirmedIds),
   ]);
-  // PENDING file releases: their build's state decides (see the header). One query each, only when there are any.
-  const pendingReqIds = [
-    ...new Set(
-      records
-        .map((r) => r.metadata as ReleaseMeta)
-        .filter((m) => m?.pending && m.exportRequestId)
-        .map((m) => m.exportRequestId as string),
-    ),
-  ];
-  const [readyRows, reqRows] = pendingReqIds.length
+  // PENDING file releases: the state of ALL their files decides — the OWN request and every LINKED identical
+  // re-download (round 6 MED-1). One query each, only when there are any.
+  const pendingRecs = records.filter((r) => {
+    const m = r.metadata as ReleaseMeta | null;
+    return !!m?.pending && !!m.exportRequestId;
+  });
+  const linkRows = pendingRecs.length
+    ? ((await db.auditLog.findMany({
+        where: { entityType: RELEASE_REDOWNLOAD_ENTITY, entityId: { in: pendingRecs.map((r) => r.id) } },
+        select: { entityId: true, metadata: true },
+      })) ?? [])
+    : [];
+  const requestsOf = new Map<string, string[]>();
+  for (const r of pendingRecs) requestsOf.set(r.id, [(r.metadata as ReleaseMeta).exportRequestId as string]);
+  for (const l of linkRows as Array<{ entityId: string; metadata: unknown }>) {
+    const id = (l.metadata as { exportRequestId?: unknown } | null)?.exportRequestId;
+    const list = requestsOf.get(l.entityId);
+    if (list && typeof id === 'string' && !list.includes(id)) list.push(id);
+  }
+  const allReqIds = [...new Set([...requestsOf.values()].flat())];
+  const [readyRows, reqRows] = allReqIds.length
     ? await Promise.all([
-        db.auditLog.findMany({ where: { entityType: RELEASE_READY_ENTITY, entityId: { in: pendingReqIds } }, select: { entityId: true } }),
+        db.auditLog.findMany({ where: { entityType: RELEASE_READY_ENTITY, entityId: { in: allReqIds } }, select: { entityId: true } }),
         db.exportRequest.findMany({
-          where: { id: { in: pendingReqIds }, clientId },
+          where: { id: { in: allReqIds }, clientId },
           select: { id: true, status: true, createdAt: true, startedAt: true, heartbeatAt: true },
         }),
       ])
@@ -270,20 +283,35 @@ export async function loadPriorReleases(db: ReleaseDb, clientId: string, period:
   const readyIds = new Set((readyRows ?? []).map((r) => r.entityId));
   const reqById = new Map((reqRows ?? []).map((r) => [r.id, r]));
   const staleBefore = Date.now() - PENDING_STALE_MINUTES * 60_000;
-  const pendingState = (m: ReleaseMeta): PriorRelease['state'] => {
-    if (!m.pending || !m.exportRequestId || readyIds.has(m.exportRequestId)) return 'LIVE';
-    const req = reqById.get(m.exportRequestId);
-    if (!req) return 'LIVE'; // purged / unknown — conservative (a Gifsy admin can void it)
-    if (req.status === 'READY' || req.status === 'EXPIRED') return 'LIVE';
+  /** One file's state: READY (or gone — conservative), ALIVE (queued / running, fresh), STALE, FAILED. */
+  const fileState = (id: string): 'READY' | 'ALIVE' | 'STALE' | 'FAILED' => {
+    if (readyIds.has(id)) return 'READY';
+    const req = reqById.get(id);
+    if (!req) return 'READY'; // purged / unknown — conservative (a Gifsy admin can void it)
+    if (req.status === 'READY' || req.status === 'EXPIRED') return 'READY';
     if (req.status === 'FAILED') return 'FAILED';
-    const lastSign = (req.heartbeatAt ?? req.startedAt ?? req.createdAt).getTime();
-    return lastSign < staleBefore ? 'FAILED' : 'PENDING';
+    return (req.heartbeatAt ?? req.startedAt ?? req.createdAt).getTime() < staleBefore ? 'STALE' : 'ALIVE';
   };
-  const isStale = (m: ReleaseMeta): boolean => {
-    if (!m.pending || !m.exportRequestId || readyIds.has(m.exportRequestId)) return false;
-    const req = reqById.get(m.exportRequestId);
-    if (!req || (req.status !== 'QUEUED' && req.status !== 'RUNNING')) return false;
-    return (req.heartbeatAt ?? req.startedAt ?? req.createdAt).getTime() < staleBefore;
+  /** LIVE if ANY file is ready; PENDING if any is still being prepared; FAILED only when every one failed / is stale. */
+  const releaseFiles = (recId: string) => (requestsOf.get(recId) ?? []).map((id) => ({ id, state: fileState(id) }));
+  const pendingState = (recId: string, m: ReleaseMeta): PriorRelease['state'] => {
+    if (!m.pending || !m.exportRequestId) return 'LIVE';
+    const files = releaseFiles(recId);
+    if (files.some((f) => f.state === 'READY')) return 'LIVE';
+    if (files.some((f) => f.state === 'ALIVE')) return 'PENDING';
+    return 'FAILED';
+  };
+  /** The stale files of a release whose files are ALL failed / stale (none ready, none alive) — else none. */
+  const staleFilesOf = (recId: string, m: ReleaseMeta): Array<{ id: string; queued: boolean }> => {
+    if (!m.pending || !m.exportRequestId) return [];
+    const files = releaseFiles(recId);
+    if (files.some((f) => f.state === 'READY' || f.state === 'ALIVE')) return [];
+    return files
+      .filter((f) => f.state === 'STALE')
+      .map((f) => {
+        const req = reqById.get(f.id);
+        return { id: f.id, queued: req?.status === 'QUEUED' && !req.startedAt };
+      });
   };
   const voidBy = new Map<string, string>(
     ((voids ?? []) as Array<{ entityId: string; metadata: unknown }>).map((v) => [v.entityId, String((v.metadata as { reason?: unknown } | null)?.reason ?? '')]),
@@ -316,19 +344,20 @@ export async function loadPriorReleases(db: ReleaseDb, clientId: string, period:
       paid: toPairs(m.paid),
       withheld: toPairs(m.withheld),
       fieldNames: m.fieldNames ?? {},
-      state: voided ? 'VOIDED' : pendingState(m),
+      state: voided ? 'VOIDED' : pendingState(r.id, m),
       ...(voided ? { voidReason: voidBy.get(r.id) } : {}),
       ...(m.formatName ? { formatName: m.formatName } : {}),
       ...(m.exportRequestId ? { exportRequestId: m.exportRequestId } : {}),
-      ...(!voided && isStale(m)
-        ? {
-            staleBuild: true,
-            staleReason: (() => {
-              const req = reqById.get(m.exportRequestId as string);
-              return req?.status === 'QUEUED' && !req.startedAt ? STALE_QUEUED_VOID_REASON : STALE_BUILD_VOID_REASON;
-            })(),
-          }
-        : {}),
+      ...(() => {
+        const stale = voided ? [] : staleFilesOf(r.id, m);
+        return stale.length
+          ? {
+              staleBuild: true,
+              staleRequestIds: stale.map((f) => f.id),
+              staleReason: stale.every((f) => f.queued) ? STALE_QUEUED_VOID_REASON : STALE_BUILD_VOID_REASON,
+            }
+          : {};
+      })(),
     });
   }
   for (const b of batches ?? []) {
@@ -447,15 +476,20 @@ export async function assertNotPaidAgain(
  */
 export async function failStaleBuilds(db: ReleaseDb, clientId: string, priors: PriorRelease[]): Promise<void> {
   for (const p of priors) {
-    if (!p.staleBuild || !p.exportRequestId) continue;
+    if (!p.staleBuild || !p.staleRequestIds?.length) continue;
     const now = new Date();
     const reason = p.staleReason ?? STALE_BUILD_VOID_REASON;
-    const res = await db.exportRequest.updateMany({
-      where: { id: p.exportRequestId, clientId, status: { in: ['QUEUED', 'RUNNING'] } },
-      data: { status: 'FAILED', error: reason, finishedAt: now },
-    });
-    // Void ONLY when this check actually failed the build (L-a): a build that finished meanwhile keeps its release.
-    if (!res || res.count === 0) continue;
+    // Fail EVERY stale file of the release (own + linked); void only when this check actually failed ALL of them (L-a /
+    // round 6 MED-1) — a file that finished or came alive meanwhile keeps the release.
+    let failedAll = true;
+    for (const id of p.staleRequestIds) {
+      const res = await db.exportRequest.updateMany({
+        where: { id, clientId, status: { in: ['QUEUED', 'RUNNING'] } },
+        data: { status: 'FAILED', error: reason, finishedAt: now },
+      });
+      if (!res || res.count === 0) failedAll = false;
+    }
+    if (!failedAll) continue;
     await db.auditLog.create({
       data: {
         action: 'REJECT',

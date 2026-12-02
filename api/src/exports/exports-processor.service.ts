@@ -217,7 +217,7 @@ export class ExportsProcessorService {
     try {
       const out = abortableWriter(createXlsxStreamWriter(sink), () => state.aborted ?? state.uploadFailed);
       const { rowCount } = await def.run(
-        { prisma: this.prisma, moduleRef: this.moduleRef, clientId: row.clientId, user, now: row.createdAt, requestId: row.id },
+        { prisma: this.prisma, moduleRef: this.moduleRef, clientId: row.clientId, user, now: row.createdAt, requestId: row.id, claimToken: row.claimToken ?? undefined },
         params,
         out,
       );

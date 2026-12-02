@@ -385,7 +385,12 @@ function setup(p: ComputePreview, opts: { engineEnabled?: boolean } = {}) {
     creditBatch: { findMany: jest.fn().mockResolvedValue([]) },
     creditReversal: { findMany: jest.fn().mockResolvedValue([]) },
     user: { findMany: jest.fn().mockResolvedValue([]) },
-    exportRequest: { findMany: jest.fn().mockResolvedValue([]), updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
+    exportRequest: {
+      findMany: jest.fn().mockResolvedValue([]),
+      updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+      // Round 6 L-1: the build still owns its request (RUNNING) unless a test says otherwise.
+      findFirst: jest.fn().mockResolvedValue({ status: 'RUNNING', claimToken: 'tok' }),
+    },
     $executeRaw: jest.fn().mockResolvedValue(0),
     $transaction: jest.fn(),
   };
@@ -626,6 +631,20 @@ describe('points-* export kinds', () => {
       expect(s.prisma.auditLog.findFirst.mock.calls[0][0].where).toEqual({
         entityType: 'POINTS_ENGINE_RELEASE', metadata: { path: ['exportRequestId'], equals: 'exp-3' },
       });
+    }, XLSX_TIMEOUT);
+
+    it('L-1: a build whose request was withdrawn / failed / reclaimed is refused under the lock and records NOTHING', async () => {
+      for (const row of [{ status: 'FAILED', claimToken: 'tok' }, { status: 'RUNNING', claimToken: 'someone-else' }, null]) {
+        const s = setup(preview(0, { rows: [okPts('A', 100)], sourceKey: 'pe_run1' }));
+        s.prisma.exportRequest.findFirst.mockResolvedValue(row);
+        const ctx = { ...s.ctx, requestId: 'exp-8', claimToken: 'tok' };
+        await expect(renderKind(POINTS_CREDIT_UPLOAD_KIND, ctx, params())).rejects.toThrow(/withdrawn or taken over by another attempt — nothing was recorded/);
+        expect(s.prisma.exportRequest.findFirst).toHaveBeenCalledWith({ where: { id: 'exp-8', clientId: 'bajaj' }, select: { status: true, claimToken: true } });
+        expect(releaseCreates(s)).toHaveLength(0);
+      }
+      const ok = setup(preview(0, { rows: [okPts('A', 100)], sourceKey: 'pe_run1' }));
+      await expect(renderKind(POINTS_CREDIT_UPLOAD_KIND, { ...ok.ctx, requestId: 'exp-8', claimToken: 'tok' }, params())).resolves.toBeDefined();
+      expect(releaseCreates(ok)).toHaveLength(1);
     }, XLSX_TIMEOUT);
 
     it('the review report is never a release (no lock, no record, never refused)', async () => {

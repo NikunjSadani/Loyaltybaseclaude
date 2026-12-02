@@ -73,7 +73,11 @@ function setup(opts: { trackerRow?: boolean; records?: unknown[]; input?: Tracke
     },
     creditBatch: { findMany: jest.fn().mockResolvedValue([]) },
     creditReversal: { findMany: jest.fn().mockResolvedValue([]) },
-    exportRequest: { findMany: jest.fn().mockResolvedValue([]), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+    exportRequest: {
+      findMany: jest.fn().mockResolvedValue([]),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      findFirst: jest.fn().mockResolvedValue({ status: 'RUNNING', claimToken: null }), // still owned (round 6 L-1)
+    },
     user: { findMany: jest.fn().mockResolvedValue([{ id: 'u7', name: 'Asha', role: 'CLIENT_ADMIN' }]) },
     $executeRaw: jest.fn().mockResolvedValue(0),
     $transaction: jest.fn(),
@@ -256,4 +260,14 @@ describe('points-payout-tracker kind (client-format PAYMENT FILE)', () => {
       expect(reg.get(k)!.onFailed).toBeUndefined();
     }
   });
+});
+
+describe('points-payout-tracker kind — round 6 L-1', () => {
+  it('a withdrawn request (FAILED by a void) is refused under the lock and records nothing', async () => {
+    const s = setup();
+    s.ctx.requestId = 'exp-9';
+    s.prisma.exportRequest.findFirst.mockResolvedValue({ status: 'FAILED', claimToken: null });
+    await expect(renderKind(POINTS_PAYOUT_TRACKER_KIND, s.ctx, params())).rejects.toThrow(/withdrawn or taken over/);
+    expect(releaseCreates(s)).toHaveLength(0);
+  }, XLSX_TIMEOUT);
 });

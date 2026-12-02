@@ -55,13 +55,21 @@ function db(opts: {
   reversals?: Array<Record<string, unknown>>;
   users?: Array<{ id: string; name: string; role?: string }>;
   requests?: Array<Record<string, unknown>>;
+  /** Linked identical re-downloads: { entityId: release id, metadata: { exportRequestId } }. */
+  links?: Array<{ entityId: string; metadata: unknown }>;
+  /** READY marks (entityId = export request id). */
+  ready?: string[];
 } = {}) {
   return {
     auditLog: {
       findMany: jest.fn(async (a: { where: { entityType: string; entityId?: unknown } }) =>
         a.where.entityType === RELEASE_ENTITY
           ? (opts.records ?? []).map((r) => ({ actorId: 'u1', createdAt: new Date('2026-12-02T06:00:00Z'), ...r }))
-          : opts.voids ?? [],
+          : a.where.entityType === 'POINTS_ENGINE_RELEASE_REDOWNLOAD'
+            ? opts.links ?? []
+            : a.where.entityType === 'POINTS_ENGINE_RELEASE_READY'
+              ? (opts.ready ?? []).map((entityId) => ({ entityId, metadata: null }))
+              : opts.voids ?? [],
       ),
       findFirst: jest.fn(),
       create: jest.fn(async (_a: unknown) => ({ id: 'new_rec' })),
@@ -542,5 +550,73 @@ describe('fix round 5', () => {
     expect(queued.auditLog.create).toHaveBeenCalledWith({
       data: expect.objectContaining({ entityType: 'POINTS_ENGINE_RELEASE_VOID', metadata: expect.objectContaining({ reason: 'The file was still waiting in the queue — request it again. Nothing was paid.' }) }),
     });
+  });
+});
+
+// ── Fix round 6 — a release's state covers its OWN and every LINKED file ─────────────────────────────────────────
+describe('fix round 6 — own + linked files', () => {
+  const fresh = () => new Date(Date.now() - 60_000);
+  const old = new Date(Date.now() - 2 * 60 * 60_000);
+  const rel = { id: 'r1', metadata: { clientId: 'bajaj', route: 'payoutReport', key: 'pt_file_1', paid: { fp: ['A'] }, pending: true, exportRequestId: 'O' } };
+  const link = { entityId: 'r1', metadata: { exportRequestId: 'L' } };
+
+  it('Scenario A: O failed, linked L still running → PENDING (blocks a DIFFERENT file); L READY → LIVE', async () => {
+    const running = db({
+      records: [rel], links: [link],
+      requests: [{ id: 'O', status: 'FAILED', createdAt: fresh(), startedAt: fresh(), heartbeatAt: fresh() }, { id: 'L', status: 'RUNNING', createdAt: fresh(), startedAt: fresh(), heartbeatAt: fresh() }],
+    });
+    const p1 = await loadPriorReleases(running as never, 'bajaj', '2026-11', admin);
+    expect(p1[0].state).toBe('PENDING');
+    expect(running.exportRequest.findMany.mock.calls[0][0].where).toMatchObject({ id: { in: ['O', 'L'] }, clientId: 'bajaj' });
+    expect(findConflicts(p1, 'payoutReport', 'pt_other_file', true)).toHaveLength(1); // a different file is refused
+
+    const ready = db({
+      records: [rel], links: [link], ready: ['L'],
+      requests: [{ id: 'O', status: 'FAILED', createdAt: fresh(), startedAt: fresh(), heartbeatAt: fresh() }, { id: 'L', status: 'READY', createdAt: fresh(), startedAt: fresh(), heartbeatAt: fresh() }],
+    });
+    expect((await loadPriorReleases(ready as never, 'bajaj', '2026-11', admin))[0].state).toBe('LIVE');
+
+    const allFailed = db({
+      records: [rel], links: [link],
+      requests: [{ id: 'O', status: 'FAILED', createdAt: fresh() }, { id: 'L', status: 'FAILED', createdAt: fresh() }],
+    });
+    expect((await loadPriorReleases(allFailed as never, 'bajaj', '2026-11', admin))[0].state).toBe('FAILED');
+  });
+
+  it('Scenario B: O stale for 30 min but linked L running → NOT stale, nothing failed, nothing voided', async () => {
+    const d = db({
+      records: [rel], links: [link],
+      requests: [{ id: 'O', status: 'RUNNING', createdAt: old, startedAt: old, heartbeatAt: old }, { id: 'L', status: 'RUNNING', createdAt: fresh(), startedAt: fresh(), heartbeatAt: fresh() }],
+    });
+    const priors = await loadPriorReleases(d as never, 'bajaj', '2026-11', admin);
+    expect(priors[0]).toMatchObject({ state: 'PENDING' });
+    expect(priors[0].staleBuild).toBeUndefined();
+    await assertNotPaidAgain(d as never, admin, preview([pts('B', 10)]), 'creditUpload', (m) => new Error(m), { lockHeld: true });
+    expect(d.exportRequest.updateMany).not.toHaveBeenCalled();
+    expect(d.auditLog.create).not.toHaveBeenCalled();
+  });
+
+  it('all files stale → every one is failed and the release voided ONCE; if any file was not failed (finished meanwhile) → no void', async () => {
+    const mk = (counts: number[]) => {
+      const d = db({
+        records: [rel], links: [link],
+        requests: [{ id: 'O', status: 'RUNNING', createdAt: old, startedAt: old, heartbeatAt: old }, { id: 'L', status: 'QUEUED', createdAt: old, startedAt: null, heartbeatAt: null }],
+      });
+      counts.forEach((c) => d.exportRequest.updateMany.mockResolvedValueOnce({ count: c } as never));
+      return d;
+    };
+    const both = mk([1, 1]);
+    await assertNotPaidAgain(both as never, admin, preview([pts('A', 10)]), 'creditUpload', (m) => new Error(m), { lockHeld: true });
+    expect(both.exportRequest.updateMany.mock.calls.map((c) => (c[0] as { where: { id: string } }).where.id)).toEqual(['O', 'L']);
+    const voids = both.auditLog.create.mock.calls.filter((c) => (c[0] as { data: { entityType: string } }).data.entityType === RELEASE_VOID_ENTITY);
+    expect(voids).toHaveLength(1);
+    // Mixed (one stopped responding, one never started) → the "stopped responding" wording.
+    expect((voids[0][0] as { data: { metadata: { reason: string } } }).data.metadata.reason).toBe(
+      'The file build stopped responding — no file was produced, so nothing was paid.',
+    );
+
+    const partly = mk([1, 0]);
+    await assertNotPaidAgain(partly as never, admin, preview([pts('A', 10)]), 'creditUpload', (m) => new Error(m), { lockHeld: true });
+    expect(partly.auditLog.create).not.toHaveBeenCalled();
   });
 });

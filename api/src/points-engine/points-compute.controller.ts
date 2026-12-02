@@ -144,7 +144,7 @@ export class PointsComputeController {
    */
   static readonly checkCache = new Map<string, TrackerCheckSlim & { at: number }>();
   static readonly CHECK_CACHE_TTL_MS = 10 * 60_000;
-  static readonly CHECK_CACHE_MAX = 10;
+  static readonly CHECK_CACHE_MAX = 5;
 
   private static evictCheckCache(now: number): void {
     const cache = PointsComputeController.checkCache;
@@ -164,7 +164,10 @@ export class PointsComputeController {
     if (useCache && hit) return hit;
     // The heavy prep lives only inside slimCheck(): nothing keeps a reference to it once this returns.
     const slim = slimCheck(await build());
-    PointsComputeController.checkCache.set(`${keyPrefix}|${slim.payoutKey}`, { ...slim, at: Date.now() });
+    // Re-setting a key moves it to the newest position (delete, then set) so the cap drops the truly oldest (L-4).
+    const k = `${keyPrefix}|${slim.payoutKey}`;
+    PointsComputeController.checkCache.delete(k);
+    PointsComputeController.checkCache.set(k, { ...slim, at: Date.now() });
     PointsComputeController.evictCheckCache(Date.now());
     return slim;
   }

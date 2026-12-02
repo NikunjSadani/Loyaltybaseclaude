@@ -28,6 +28,7 @@
  * never a release. For every other tenant the standard payout report is unchanged.
  */
 import { BadRequestException, ForbiddenException, Logger, type ExecutionContext } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
 import type { JwtPayload } from '../../../common/decorators/current-user.decorator';
 import { PreviewComputeDto } from '../../../points-engine/dto/points-compute.dto';
 import { PointsComputeService } from '../../../points-engine/points-compute.service';
@@ -179,6 +180,7 @@ function pointsKind(opts: {
         const route = opts.release;
         await ctx.prisma.$transaction(async (tx) => {
           await lockReleases(tx, ctx.clientId, preview.period);
+          await assertStillOwnBuild(tx, ctx);
           await assertNotPaidAgain(tx, ctx.user, preview, route, (m) => new ExportRefusedException(m), { lockHeld: true });
           return recordRelease(tx, ctx.user, preview, route, { exportRequestId: ctx.requestId ?? null });
         });
@@ -216,6 +218,22 @@ function pointsKind(opts: {
       ? { onReady: (ctx: ExportRunContext) => releaseReady(ctx), onFailed: (ctx: ExportRunContext) => releaseFailed(ctx) }
       : {}),
   };
+}
+
+/**
+ * Round 6 L-1: under the release lock and BEFORE recording, a background build must still OWN its request — RUNNING
+ * with this worker's claim token. Withdrawn by a void, failed as stale, or reclaimed by another attempt → refused,
+ * nothing recorded. (An instant build has no request — nothing to check.)
+ */
+async function assertStillOwnBuild(tx: Pick<Prisma.TransactionClient, 'exportRequest'>, ctx: ExportRunContext): Promise<void> {
+  if (!ctx.requestId) return;
+  const row = await tx.exportRequest.findFirst({
+    where: { id: ctx.requestId, clientId: ctx.clientId },
+    select: { status: true, claimToken: true },
+  });
+  if (!row || row.status !== 'RUNNING' || (ctx.claimToken !== undefined && row.claimToken !== ctx.claimToken)) {
+    throw new ExportRefusedException('This file request was withdrawn or taken over by another attempt — nothing was recorded. Request it again if needed.');
+  }
 }
 
 /** Kind `onReady`: the background build's file exists → its PENDING release (if any) is LIVE for good. */
@@ -332,6 +350,7 @@ export const POINTS_PAYOUT_TRACKER_KIND: ExportKindDef<PayoutTrackerDownloadPara
     // Recorded PENDING; LIVE on READY (onReady), voided when the worker records the build FAILED (onFailed) — MED-2.
     await ctx.prisma.$transaction(async (tx) => {
       await lockReleases(tx, ctx.clientId, prep.release.period);
+      await assertStillOwnBuild(tx, ctx);
       const refusal = await trackerPayOnceRefusal(tx, ctx.user, payOnceInputOf(prep), { lockHeld: true });
       if (refusal) throw new ExportRefusedException(refusal);
       return recordRelease(tx, ctx.user, prep.release, 'payoutReport', {
