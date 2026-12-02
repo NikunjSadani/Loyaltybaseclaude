@@ -537,8 +537,12 @@ describe('fix round 5', () => {
       d.exportRequest.updateMany.mockResolvedValue({ count } as never);
       return d;
     };
-    const finished = mk({ status: 'RUNNING', startedAt: old, heartbeatAt: old }, 0); // finished meanwhile
-    await assertNotPaidAgain(finished as never, admin, preview([pts('A', 10)]), 'creditUpload', (m) => new Error(m), { lockHeld: true });
+    // The update "lost" (count 0) and the re-read still shows it RUNNING (round 7) → not voided, and the release keeps
+    // locking the period in this same check (refused).
+    const finished = mk({ status: 'RUNNING', startedAt: old, heartbeatAt: old }, 0);
+    await expect(
+      assertNotPaidAgain(finished as never, admin, preview([pts('A', 10)]), 'creditUpload', (m) => new Error(m), { lockHeld: true }),
+    ).rejects.toThrow(/still being prepared/);
     expect(finished.auditLog.create).not.toHaveBeenCalled();
 
     const queued = mk({ status: 'QUEUED' }, 1);
@@ -620,3 +624,52 @@ describe('fix round 6 — own + linked files', () => {
     expect(partly.auditLog.create).not.toHaveBeenCalled();
   });
 });
+
+// ── Fix round 7 — a partly-failed stale check re-reads the release's files ──────────────────────────────────────────
+describe('fix round 7 — failStaleBuilds re-read', () => {
+  const old = new Date(Date.now() - 2 * 60 * 60_000);
+  const rel = { id: 'r1', metadata: { clientId: 'bajaj', route: 'creditUpload', key: 'pe_file_1', paid: { cf1: ['A'] }, pending: true, exportRequestId: 'A' } };
+  const link = { entityId: 'r1', metadata: { exportRequestId: 'B' } };
+  const voidsOf = (d: ReturnType<typeof db>) =>
+    d.auditLog.create.mock.calls.filter((c) => (c[0] as { data: { entityType: string } }).data.entityType === RELEASE_VOID_ENTITY);
+
+  it('(a) LOW-1: linked B FAILED earlier, own A stale → A failed now; nothing ready / alive → the release is VOIDED', async () => {
+    // Load: A stale RUNNING, B FAILED → staleRequestIds = [A]. The update of A "loses" (count 0), the re-read finds nothing alive.
+    const d = db({
+      records: [rel], links: [link],
+      requests: [{ id: 'A', status: 'RUNNING', createdAt: old, startedAt: old, heartbeatAt: old }, { id: 'B', status: 'FAILED', createdAt: old }],
+    });
+    d.exportRequest.updateMany.mockResolvedValueOnce({ count: 0 } as never);
+    d.exportRequest.findMany
+      .mockResolvedValueOnce([{ id: 'A', status: 'RUNNING', createdAt: old, startedAt: old, heartbeatAt: old }, { id: 'B', status: 'FAILED', createdAt: old }] as never) // load
+      .mockResolvedValueOnce([] as never); // re-read: none READY / EXPIRED / QUEUED / RUNNING
+    await assertNotPaidAgain(d as never, admin, preview([pts('Z', 10)]), 'creditUpload', (m) => new Error(m), { lockHeld: true });
+    expect(voidsOf(d)).toHaveLength(1);
+    expect(d.exportRequest.findMany.mock.calls[1][0].where).toMatchObject({ id: { in: ['A', 'B'] }, clientId: 'bajaj' });
+  });
+
+  it('(b) LOW-2: A became READY between load and update (count 0) → LIVE in this transaction; a DIFFERENT file is refused', async () => {
+    const d = db({ records: [rel], requests: [{ id: 'A', status: 'RUNNING', createdAt: old, startedAt: old, heartbeatAt: old }] });
+    d.exportRequest.updateMany.mockResolvedValueOnce({ count: 0 } as never);
+    d.exportRequest.findMany
+      .mockResolvedValueOnce([{ id: 'A', status: 'RUNNING', createdAt: old, startedAt: old, heartbeatAt: old }] as never)
+      .mockResolvedValueOnce([{ id: 'A', status: 'READY' }] as never);
+    await expect(
+      assertNotPaidAgain(d as never, admin, preview([pts('Z', 10)], { sourceKey: 'pe_other_file' }), 'creditUpload', (m) => new Error(m), { lockHeld: true }),
+    ).rejects.toThrow(/has already been paid/);
+    expect(voidsOf(d)).toHaveLength(0);
+  });
+
+  it('(c) LOW-2: the re-read shows a file RUNNING again → PENDING, still refuses a different file; nothing voided', async () => {
+    const d = db({ records: [rel], links: [link], requests: [{ id: 'A', status: 'RUNNING', createdAt: old, startedAt: old, heartbeatAt: old }, { id: 'B', status: 'FAILED', createdAt: old }] });
+    d.exportRequest.updateMany.mockResolvedValueOnce({ count: 0 } as never);
+    d.exportRequest.findMany
+      .mockResolvedValueOnce([{ id: 'A', status: 'RUNNING', createdAt: old, startedAt: old, heartbeatAt: old }, { id: 'B', status: 'FAILED', createdAt: old }] as never)
+      .mockResolvedValueOnce([{ id: 'A', status: 'RUNNING' }] as never);
+    await expect(
+      assertNotPaidAgain(d as never, admin, preview([pts('Z', 10)], { sourceKey: 'pe_other_file' }), 'creditUpload', (m) => new Error(m), { lockHeld: true }),
+    ).rejects.toThrow(/still being prepared/);
+    expect(voidsOf(d)).toHaveLength(0);
+  });
+});
+

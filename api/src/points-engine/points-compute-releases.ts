@@ -157,6 +157,8 @@ export interface PriorRelease {
   staleReason?: string;
   /** The stale files (own + linked) — set only when NONE of the release's files is ready or alive (round 6 MED-1). */
   staleRequestIds?: string[];
+  /** Every file of a PENDING release (own + linked) — re-read by a lock-held stale check (round 7). */
+  fileRequestIds?: string[];
 }
 
 interface ReleaseMeta {
@@ -354,6 +356,7 @@ export async function loadPriorReleases(db: ReleaseDb, clientId: string, period:
           ? {
               staleBuild: true,
               staleRequestIds: stale.map((f) => f.id),
+              fileRequestIds: [...(requestsOf.get(r.id) ?? [])],
               staleReason: stale.every((f) => f.queued) ? STALE_QUEUED_VOID_REASON : STALE_BUILD_VOID_REASON,
             }
           : {};
@@ -489,7 +492,31 @@ export async function failStaleBuilds(db: ReleaseDb, clientId: string, priors: P
       });
       if (!res || res.count === 0) failedAll = false;
     }
-    if (!failedAll) continue;
+    if (!failedAll) {
+      // Round 7: something changed under us — re-read ALL the release's files (own + linked) and decide for real.
+      const files = p.fileRequestIds?.length ? p.fileRequestIds : p.staleRequestIds;
+      const [readyMark, rows] = await Promise.all([
+        db.auditLog.findFirst({ where: { entityType: RELEASE_READY_ENTITY, entityId: { in: files } }, select: { id: true } }),
+        db.exportRequest.findMany({
+          where: { id: { in: files }, clientId, status: { in: ['READY', 'EXPIRED', 'QUEUED', 'RUNNING'] } },
+          select: { id: true, status: true },
+        }),
+      ]);
+      const statuses = ((rows ?? []) as Array<{ status: string }>).map((r) => r.status);
+      if (readyMark || statuses.some((st) => st === 'READY' || st === 'EXPIRED')) {
+        // LOW-2: a file became ready → the release is LIVE in this transaction (a different file is refused).
+        p.state = 'LIVE';
+        p.staleBuild = false;
+        continue;
+      }
+      if (statuses.some((st) => st === 'QUEUED' || st === 'RUNNING')) {
+        // LOW-2: a file is (again) being prepared → PENDING, still locks the period.
+        p.state = 'PENDING';
+        p.staleBuild = false;
+        continue;
+      }
+      // LOW-1: nothing ready, nothing alive (e.g. a linked file had already FAILED) → void, so it can never turn LIVE.
+    }
     await db.auditLog.create({
       data: {
         action: 'REJECT',

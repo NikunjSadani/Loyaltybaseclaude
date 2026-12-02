@@ -450,6 +450,9 @@ One payment per period. The engine has three money paths — **in-portal credit*
 - **A build re-checks it still owns its request** (RUNNING with its own claim token) under the release lock before
   recording; withdrawn / failed / reclaimed → refused, nothing recorded.
 - Pre-check cache cap 5; re-setting a key moves it to the newest slot.
+- Round 7: when a lock-held stale check could not fail every stale file (something changed under it), it re-reads ALL
+  the release's files: something ready → the release is LIVE in that transaction; something queued / running →
+  PENDING (both still refuse a different file); nothing ready or alive → voided anyway (never phantom-LIVE after a purge).
 
 ### 3g. Client-format payout report — Bajaj (owner decision 2026-12-02, TENANT-SCOPED)
 
