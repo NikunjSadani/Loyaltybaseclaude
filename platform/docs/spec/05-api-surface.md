@@ -173,6 +173,9 @@ tenant-scoped via `clientId`.
 | Method | Endpoint | Purpose | Role |
 |---|---|---|---|
 | GET | `/admin/dashboard/kpis` | Dashboard KPIs | admin |
+| GET | `/admin/dashboard/{kyc,program-health,operations,finance}` | Admin dashboards | admin/MIS |
+
+All five dashboard endpoints take `month=YYYY-MM | all` (default = the current IST month; invalid or future → 400; legacy `visibilityMonth` on kpis/operations and `period` on program-health still accepted). The shared parser is `api/src/admin-core/dashboards/dashboard-month.ts`. Every response echoes `monthFilter: { month, currentMonth }`. "Right now" figures (pending queues, liability, KYC pipeline, open tickets, fund) ignore the month.
 | GET | `/reports/{billing-trends,engagement,kyc-status,payout-liability,scheme-performance,tds,visibility-status}` | Reports | admin/MIS |
 
 ## 16 · Support

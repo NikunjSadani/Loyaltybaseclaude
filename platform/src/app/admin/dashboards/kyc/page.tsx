@@ -18,6 +18,14 @@ import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
 import { authHeader } from '@/lib/api-client';
 import { useDashboardProgram } from '@/lib/dashboard-program';
 import { ProgramFilter } from '@/components/admin/dashboard/ProgramFilter';
+import { ALL_TIME, dashboardMonthLabel, useDashboardMonth, withMonthParam } from '@/lib/dashboard-month';
+import { MonthPicker, SnapshotTag } from '@/components/admin/dashboard/MonthPicker';
+
+// Dashboard month (owner 2026-12-02 — ONE Month picker next to the Program filter; default the current IST month):
+//  - follows the month: SLA averages / compliance / sample (KYCs APPROVED in the month), top rejection reasons
+//    (rejections recorded in the month) and "Approved in <month>" (hidden under All time);
+//  - "right now" snapshots, tagged so whatever month is picked: headline cards, pipeline, bottleneck buckets,
+//    re-upload rate, coverage breakdown.
 
 // Program filter: the SHARED dashboard program (src/lib/dashboard-program.ts) — "All programs" sentinel =
 // '' (no filter; real programNames are never blank, so a program literally named "ALL" filters correctly).
@@ -47,6 +55,10 @@ interface SlaBucket {
 
 interface KycDashboardData {
   scope: { tenant: string; generatedAt: string };
+  /** The applied dashboard month ('all' = All time) + the current IST month. Older API: absent. */
+  monthFilter?: { month: string; currentMonth: string };
+  /** KYCs approved in the month (the SLA cohort); null under All time. Older API: absent. */
+  approvedInMonth?: number | null;
   availablePrograms: string[];
   universe: { addressableOutlets: number; notInterested: number; inactive: number };
   headline: {
@@ -221,18 +233,25 @@ export default function AdminKycDashboardPage() {
   // (real distinct outlet.programName values), so every option matches data the filter can hit.
   const programFilterState = useDashboardProgram();
   const { program: programName, ready: programReady, setProgram: setProgramName, reconcile } = programFilterState;
-  const programOptions = data?.availablePrograms ?? [];
+  // Last-known program list — kept across a failed refetch so the filter stays usable.
+  const [programOptions, setProgramOptions] = useState<string[]>([]);
+  // The ONE page month (URL ?month= / session / default the current IST month).
+  const monthState = useDashboardMonth();
+  const { month, ready: monthReady, setMonth } = monthState;
+  // The month the data ON SCREEN was fetched for (labels never follow the picker ahead of the numbers).
+  const [dataMonth, setDataMonth] = useState<string>(month);
 
   useEffect(() => {
-    if (!programReady) return;
+    if (!programReady || !monthReady) return;
     let cancelled = false;
     let dropped = false; // response discarded because its program isn't usable → a fresh fetch follows
     setLoading(true);
     setError(null);
-    // Only append the param for a real selection ('' = All programs = no filter).
-    const url = programName
+    // Only append the program param for a real selection ('' = All programs = no filter); the month always.
+    const base = programName
       ? `/api/admin/dashboard/kyc?programName=${encodeURIComponent(programName)}`
       : '/api/admin/dashboard/kyc';
+    const url = withMonthParam(base, month);
     fetch(url, { headers: { ...authHeader() } })
       .then(async (r) => {
         if (!r.ok) throw new Error(`Request failed (${r.status})`);
@@ -245,17 +264,22 @@ export default function AdminKycDashboardPage() {
           throw new Error('Empty or malformed response');
         }
         if (cancelled) return;
+        if (Array.isArray(payload.availablePrograms)) setProgramOptions(payload.availablePrograms);
         // A program this tenant can't use (stale session value / link) → back to All programs, said out loud.
         // KYC keeps its ORIGINAL rule: one listed program is enough (single-program tenants honour ?program=).
         if (!reconcile(programName, payload.availablePrograms, KYC_MIN_PROGRAMS)) { dropped = true; return; }
         setData(payload);
+        setDataMonth(payload.monthFilter?.month ?? month);
       })
       .catch((err: unknown) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : 'Failed to load KYC dashboard');
+        if (cancelled) return;
+        // Never leave another program's / month's numbers behind a failed refetch.
+        setData(null);
+        setError(err instanceof Error ? err.message : 'Failed to load KYC dashboard');
       })
       .finally(() => { if (!cancelled && !dropped) setLoading(false); });
     return () => { cancelled = true; };
-  }, [programName, programReady, reconcile]);
+  }, [programName, programReady, reconcile, month, monthReady]);
 
   const funnelMax = useMemo(
     () => (data && data.funnel.length ? Math.max(...data.funnel.map((s) => s.count), 1) : 1),
@@ -271,7 +295,7 @@ export default function AdminKycDashboardPage() {
   /* ── Program filter — shared across loading / error / content so it stays usable
         (the selected program scopes the ENTIRE dashboard; default = All programs). ── */
   const programFilter = (
-    <div className="flex items-center gap-2">
+    <div className="flex flex-wrap items-start justify-end gap-2 min-w-0">
       {refetching && (
         <span className="flex items-center gap-1 text-[11px] text-gray-400" data-testid="kyc-dashboard-refetching">
           <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -288,8 +312,18 @@ export default function AdminKycDashboardPage() {
         onDismissDropped={programFilterState.dismissDropped}
         minPrograms={0}
       />
+      <MonthPicker
+        id="kyc-month-filter"
+        testId="kyc-month-filter"
+        value={month}
+        onChange={setMonth}
+        droppedMonth={monthState.droppedMonth}
+        onDismissDropped={monthState.dismissDropped}
+      />
     </div>
   );
+  const periodLabel = dashboardMonthLabel(dataMonth);
+  const periodIn = dataMonth === ALL_TIME ? 'at any time' : `in ${periodLabel}`;
 
   /* ── Initial loading state (full-page spinner ONLY before the first payload). A refetch on a
         program switch keeps the current dashboard visible with the inline "Updating…" indicator. ── */
@@ -390,7 +424,12 @@ export default function AdminKycDashboardPage() {
         </div>
       </div>
 
-      {/* ── Headline stat cards ── */}
+      {/* ── Headline stat cards (today's position — not affected by the month) ── */}
+      <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <p className="text-xs font-semibold text-gray-400 uppercase tracking-wide">Where KYC stands today</p>
+        <SnapshotTag testId="snapshot-tag-headline" />
+      </div>
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4">
         <StatCard
           label="KYC Coverage"
@@ -429,11 +468,15 @@ export default function AdminKycDashboardPage() {
           icon={Slash} iconBg="bg-gray-100" iconColor="text-gray-500" valColor="text-gray-700"
         />
       </div>
+      </div>
 
       {/* ── Approval Funnel ── */}
       <Card className="border border-gray-100 shadow-sm rounded-2xl">
         <CardHeader>
-          <CardTitle>KYC Pipeline</CardTitle>
+          <div className="flex flex-wrap items-center gap-2">
+            <CardTitle>KYC Pipeline</CardTitle>
+            <SnapshotTag testId="snapshot-tag-pipeline" />
+          </div>
           <p className="text-xs text-gray-400 mt-0.5">
             Where every addressable outlet stands today (% of {fmtInt(universe.addressableOutlets)} addressable) · {fmtPct(headline.approvalRatePct)} approval rate
           </p>
@@ -473,7 +516,10 @@ export default function AdminKycDashboardPage() {
         {/* Bottlenecks (2 cols) */}
         <Card className="lg:col-span-2 border border-gray-100 shadow-sm rounded-2xl">
           <CardHeader>
-            <CardTitle>Approval Bottlenecks</CardTitle>
+            <div className="flex flex-wrap items-center gap-2">
+              <CardTitle>Approval Bottlenecks</CardTitle>
+              <SnapshotTag testId="snapshot-tag-bottlenecks" />
+            </div>
             <p className="text-xs text-gray-400 mt-0.5">Within-SLA vs breached, per approval stage · business hours (Mon–Fri)</p>
           </CardHeader>
           <CardContent className="pb-5 space-y-4">
@@ -485,10 +531,15 @@ export default function AdminKycDashboardPage() {
         {/* SLA panel (3 cols) */}
         <Card className="lg:col-span-3 border border-gray-100 shadow-sm rounded-2xl">
           <CardHeader>
-            <CardTitle>Processing SLA</CardTitle>
+            <CardTitle data-testid="kyc-sla-title">Processing SLA · {periodLabel}</CardTitle>
             <p className="text-xs text-gray-400 mt-0.5">
-              Average turnaround across {fmtInt(sla.sampleSize)} processed submissions · field target 24h · Gifsy target 96h · business hours (Mon–Fri)
+              Average turnaround across {fmtInt(sla.sampleSize)} KYCs approved {periodIn} · field target 24h · Gifsy target 96h · business hours (Mon–Fri)
             </p>
+            {dataMonth !== ALL_TIME && typeof data.approvedInMonth === 'number' && (
+              <p className="text-xs font-semibold text-gray-700 mt-1" data-testid="kyc-approved-in-month">
+                Approved in {periodLabel}: {fmtInt(data.approvedInMonth)}
+              </p>
+            )}
           </CardHeader>
           <CardContent className="pb-6">
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -528,12 +579,12 @@ export default function AdminKycDashboardPage() {
         {/* Rejection reasons (3 cols) */}
         <Card className="lg:col-span-3 border border-gray-100 shadow-sm rounded-2xl">
           <CardHeader>
-            <CardTitle>Top Rejection Reasons</CardTitle>
-            <p className="text-xs text-gray-400 mt-0.5">Why outlets get rejected or asked to re-upload</p>
+            <CardTitle data-testid="kyc-rejections-title">Top Rejection Reasons · {periodLabel}</CardTitle>
+            <p className="text-xs text-gray-400 mt-0.5">Why outlets got rejected or asked to re-upload — rejections recorded {periodIn}</p>
           </CardHeader>
           <CardContent className="pb-5 space-y-4">
             {quality.topRejectionReasons.length === 0 && (
-              <p className="text-xs text-gray-400">No rejections recorded.</p>
+              <p className="text-xs text-gray-400">No rejections recorded {periodIn}.</p>
             )}
             {quality.topRejectionReasons.map((r, i) => {
               const barW = (r.count / reasonMax) * 100;
@@ -558,13 +609,16 @@ export default function AdminKycDashboardPage() {
         {/* Re-upload rate (2 cols) */}
         <Card className="lg:col-span-2 border border-gray-100 shadow-sm rounded-2xl">
           <CardHeader>
-            <CardTitle>Re-upload Rate</CardTitle>
-            <p className="text-xs text-gray-400 mt-0.5">Share of submissions sent back for re-upload</p>
+            <div className="flex flex-wrap items-center gap-2">
+              <CardTitle>Re-upload Rate</CardTitle>
+              <SnapshotTag testId="snapshot-tag-reupload" />
+            </div>
+            <p className="text-xs text-gray-400 mt-0.5">Share of submissions currently sent back for re-upload</p>
           </CardHeader>
           <CardContent className="pb-6 flex flex-col items-center justify-center gap-2 py-6">
             <Store className="w-7 h-7 text-amber-500" />
             <p className="text-4xl font-bold text-amber-600">{fmtPct(quality.reUploadRatePct)}</p>
-            <p className="text-xs text-gray-500">of submissions required a re-upload</p>
+            <p className="text-xs text-gray-500">of submissions are waiting for a re-upload today</p>
           </CardContent>
         </Card>
       </div>
@@ -574,7 +628,10 @@ export default function AdminKycDashboardPage() {
         <CardHeader>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <CardTitle>Coverage Breakdown</CardTitle>
+              <div className="flex flex-wrap items-center gap-2">
+                <CardTitle>Coverage Breakdown</CardTitle>
+                <SnapshotTag testId="snapshot-tag-coverage" />
+              </div>
               <p className="text-xs text-gray-400 mt-0.5">Approved vs addressable outlets, by dimension</p>
             </div>
             <div className="flex items-center gap-1 bg-gray-100 rounded-lg p-1" role="tablist">

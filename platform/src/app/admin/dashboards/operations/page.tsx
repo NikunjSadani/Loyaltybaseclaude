@@ -8,9 +8,16 @@
    cannot source (e.g. first-response when the ticket flow never writes firstResponseAt)
    arrive as null and render as "—". The visibility card renders ONLY when the payload's
    `visibility` block is non-null (tenant has the feature enabled). PHOTO_APPROVAL tenants get a MONTH-WISE funnel
-   (`mode: 'PHOTO_APPROVAL'`, month picker → GET /api/admin/dashboard/operations/visibility?month=) with real
-   duplicate / outside-fence flags (list → .../operations/visibility/flags); AMOUNT_UPLOAD tenants keep the old card.
+   (`mode: 'PHOTO_APPROVAL'`) with real duplicate / outside-fence flags (list → .../operations/visibility/flags for the
+   funnel's month); AMOUNT_UPLOAD tenants keep the old card.
    Mirrors the fetch/loading/error/styling pattern of /admin/dashboards/kyc/page.tsx.
+
+   Month (owner 2026-12-02): ONE page Month picker in the header (`useDashboardMonth`, `month=YYYY-MM|all`, default
+   the current IST month) drives the single /operations fetch — the visibility funnel no longer has its own picker or
+   refetch. Payout rates / latency / settlement and ticket priority / category / MTTR / first response / SLA cover the
+   payouts / tickets RAISED in the month (lifetime under All time). Pending payouts (`pendingNow`), open tickets,
+   tickets by status and open-ticket age are snapshots (SnapshotTag). The PHOTO_APPROVAL funnel is monthly (under All
+   time it shows the current month + MonthlyCardNote). Every period label is read from the RESPONSE, never the picker.
 ──────────────────────────────────────────────────────────────────────────────── */
 
 import React, { useEffect, useMemo, useState } from 'react';
@@ -21,7 +28,9 @@ import {
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
 import { authHeader } from '@/lib/api-client';
 import { Toggletip } from '@/components/ui/toggletip';
-import { PLAIN_STATUS_LABEL, PlainStatus, monthLabel, monthOptions, windowShortLabel } from '@/lib/visibility-report';
+import { PLAIN_STATUS_LABEL, PlainStatus, monthLabel, windowShortLabel } from '@/lib/visibility-report';
+import { ALL_TIME, dashboardMonthLabel, useDashboardMonth, withMonthParam } from '@/lib/dashboard-month';
+import { MonthPicker, MonthlyCardNote, SnapshotTag } from '@/components/admin/dashboard/MonthPicker';
 
 const DARK_NAVY = '#1A1A2E';
 
@@ -39,9 +48,13 @@ interface PayoutsBlock {
   total: number;
   success: number;
   failed: number;
+  /** Still-pending payouts of the month's cohort (part of the rate only — NOT the queue). */
   pending: number;
   successRatePct: number;
   failureRatePct: number;
+  /** SNAPSHOT: today's whole pending queue (any month). Older API: absent → fall back to `pending`. */
+  pendingNow?: number;
+  /** SNAPSHOT: value of `pendingNow`. */
   pendingValueRupees: number;
   latencyByMode: LatencyByMode[];
 }
@@ -62,6 +75,8 @@ interface TicketsBlock {
 interface LegacyVisibilityBlock {
   enabled: boolean;
   mode?: undefined;
+  /** The month these windows are from; null = all time. */
+  month?: string | null;
   submitted: number;
   approved: number;
   rejected: number;
@@ -134,10 +149,23 @@ interface SettlementBlock {
 
 interface OperationsData {
   scope: { tenant: string; generatedAt: string };
+  /** The applied dashboard month ('all' = All time) + the server's current IST month. */
+  monthFilter?: { month: string; currentMonth: string };
   payouts: PayoutsBlock;
   tickets: TicketsBlock;
   visibility: VisibilityBlock | null;
   settlement: SettlementBlock;
+}
+
+/** A failed request → its plain server message when there is one (e.g. a 400 for a bad month), else the status. */
+async function requestError(r: Response): Promise<Error> {
+  let msg = '';
+  try {
+    const j = (await r.json()) as { message?: unknown } | null;
+    const m = j?.message;
+    msg = typeof m === 'string' ? m : Array.isArray(m) ? m.filter((x) => typeof x === 'string').join(' ') : '';
+  } catch { /* no JSON body */ }
+  return new Error(msg ? `${msg.replace(/\.?\s*$/, '')}.` : `Request failed (${r.status})`);
 }
 
 /* ─── Formatting helpers ─────────────────────────────────────────────────────── */
@@ -170,11 +198,16 @@ interface StatCardProps {
   iconBg: string;
   iconColor: string;
   valColor: string;
+  /** The period this figure covers (e.g. "Payouts raised in Nov 2026") — month-affected cards only. */
+  period?: string;
+  /** A "right now" figure — tagged "As of today — not affected by the month". */
+  snapshot?: boolean;
+  testId?: string;
 }
 
-function StatCard({ label, value, sub, hint, icon: Icon, iconBg, iconColor, valColor }: StatCardProps) {
+function StatCard({ label, value, sub, hint, icon: Icon, iconBg, iconColor, valColor, period, snapshot, testId }: StatCardProps) {
   return (
-    <Card className="border border-gray-100 shadow-sm rounded-2xl">
+    <Card className="border border-gray-100 shadow-sm rounded-2xl" data-testid={testId}>
       <CardContent className="pt-6">
         <div className="flex items-center justify-between">
           <div className="min-w-0">
@@ -184,6 +217,8 @@ function StatCard({ label, value, sub, hint, icon: Icon, iconBg, iconColor, valC
             </p>
             <p className={`text-3xl font-bold mt-1 ${valColor}`}>{value}</p>
             {sub && <p className="text-[11px] text-gray-400 mt-1">{sub}</p>}
+            {period && <p className="text-[11px] font-medium text-gray-500 mt-1" data-testid="period-label">{period}</p>}
+            {snapshot && <SnapshotTag className="mt-2" />}
           </div>
           <div className={`p-3 rounded-xl ${iconBg} shrink-0`}>
             <Icon className={`w-6 h-6 ${iconColor}`} />
@@ -240,14 +275,18 @@ export default function AdminOperationsDashboardPage() {
   const [data, setData] = useState<OperationsData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // Shared dashboard month ('YYYY-MM' | 'all'; default the current IST month) — always sent.
+  const monthState = useDashboardMonth();
+  const { month, ready: monthReady, setMonth } = monthState;
 
   useEffect(() => {
+    if (!monthReady) return;
     let cancelled = false;
     setLoading(true);
     setError(null);
-    fetch('/api/admin/dashboard/operations', { headers: { ...authHeader() } })
+    fetch(withMonthParam('/api/admin/dashboard/operations', month), { headers: { ...authHeader() } })
       .then(async (r) => {
-        if (!r.ok) throw new Error(`Request failed (${r.status})`);
+        if (!r.ok) throw await requestError(r);
         const json: unknown = await r.json();
         // The endpoint may return the bare shape or wrap it as { success, data }.
         const payload = (json && typeof json === 'object' && 'data' in json)
@@ -263,7 +302,7 @@ export default function AdminOperationsDashboardPage() {
       })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
-  }, []);
+  }, [month, monthReady]);
 
   const latencyRows = useMemo(
     () => (data ? data.payouts.latencyByMode.map((m) => ({
@@ -274,12 +313,42 @@ export default function AdminOperationsDashboardPage() {
     [data],
   );
 
-  /* ── Loading state ── */
-  if (loading) {
+  // A month switch keeps the current dashboard on screen (dimmed) with "Updating…" — no full-page blank.
+  const refetching = loading && !!data;
+
+  const filters = (
+    <div className="flex items-start gap-3 flex-wrap justify-end">
+      {refetching && (
+        <span className="flex items-center gap-1 text-[11px] text-gray-400 self-center" data-testid="operations-refetching">
+          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          Updating…
+        </span>
+      )}
+      <MonthPicker
+        id="operations-month-filter"
+        testId="operations-month-filter"
+        value={month}
+        onChange={setMonth}
+        droppedMonth={monthState.droppedMonth}
+        onDismissDropped={monthState.dismissDropped}
+      />
+    </div>
+  );
+
+  /* ── Loading state (only before the first payload) ── */
+  if (loading && !data) {
     return (
-      <div className="flex flex-col items-center justify-center py-32 text-gray-400" data-testid="operations-dashboard-loading">
-        <Loader2 className="w-8 h-8 animate-spin mb-3" />
-        <p className="text-sm">Loading operations dashboard…</p>
+      <div className="space-y-6">
+        <div className="flex flex-wrap items-end justify-between gap-2">
+          <h1 className="text-2xl font-bold tracking-tight" style={{ color: DARK_NAVY }}>
+            Operations Dashboard
+          </h1>
+          {filters}
+        </div>
+        <div className="flex flex-col items-center justify-center py-32 text-gray-400" data-testid="operations-dashboard-loading">
+          <Loader2 className="w-8 h-8 animate-spin mb-3" />
+          <p className="text-sm">Loading operations dashboard…</p>
+        </div>
       </div>
     );
   }
@@ -288,10 +357,11 @@ export default function AdminOperationsDashboardPage() {
   if (error || !data) {
     return (
       <div className="space-y-6">
-        <div>
+        <div className="flex flex-wrap items-end justify-between gap-2">
           <h1 className="text-2xl font-bold tracking-tight" style={{ color: DARK_NAVY }}>
             Operations Dashboard
           </h1>
+          {filters}
         </div>
         <Card className="border border-red-100 shadow-sm rounded-2xl" data-testid="operations-dashboard-error">
           <CardContent className="py-12 flex flex-col items-center text-center gap-2">
@@ -309,9 +379,17 @@ export default function AdminOperationsDashboardPage() {
   const { scope, payouts, tickets, visibility, settlement } = data;
   const photoVisibility = visibility && visibility.mode === 'PHOTO_APPROVAL' ? visibility : null;
   const legacyVisibility = visibility && visibility.mode !== 'PHOTO_APPROVAL' ? visibility : null;
+  // Labels come from the RESPONSE (never the picker), so a refetch in flight never labels the old numbers as the
+  // newly picked month. No `monthFilter` = a pre-month API, whose figures were all-time.
+  const appliedMonth = data.monthFilter?.month ?? ALL_TIME;
+  const allTime = appliedMonth === ALL_TIME;
+  const appliedLabel = dashboardMonthLabel(appliedMonth);
+  const payoutPeriod = allTime ? 'All payouts · all time' : `Payouts raised in ${appliedLabel}`;
+  const ticketPeriod = allTime ? 'All tickets · all time' : `Tickets raised in ${appliedLabel}`;
+  const pendingNow = payouts.pendingNow ?? payouts.pending;
 
   return (
-    <div className="space-y-6" data-testid="operations-dashboard">
+    <div className="space-y-6" data-testid="operations-dashboard" aria-busy={refetching || undefined}>
 
       {/* ── Header ── */}
       <div className="flex flex-wrap items-end justify-between gap-2">
@@ -320,11 +398,17 @@ export default function AdminOperationsDashboardPage() {
             Operations Dashboard
           </h1>
           <p className="text-sm text-gray-500 mt-1">
-            {scope.tenant} · Payout fulfilment, support SLA &amp; settlement health
+            {scope.tenant} · Payout fulfilment, support SLA &amp; settlement health ·{' '}
+            <span data-testid="operations-period">{appliedLabel}</span>
           </p>
         </div>
-        <p className="text-xs text-gray-400">as of {fmtTimestamp(scope.generatedAt)}</p>
+        <div className="flex flex-col items-end gap-2">
+          {filters}
+          <p className="text-xs text-gray-400">as of {fmtTimestamp(scope.generatedAt)}</p>
+        </div>
       </div>
+
+      <div className={`space-y-6 transition-opacity ${refetching ? 'opacity-60' : ''}`}>
 
       {/* ── Payout headline cards ── */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -332,34 +416,38 @@ export default function AdminOperationsDashboardPage() {
           label="Payout Success Rate"
           value={fmtPct(payouts.successRatePct)}
           sub={`${fmtInt(payouts.success)} / ${fmtInt(payouts.total)} transactions`}
+          period={payoutPeriod} testId="ops-payout-success"
           icon={CheckCircle} iconBg="bg-green-100" iconColor="text-green-700" valColor="text-green-700"
         />
         <StatCard
           label="Failure Rate"
           value={fmtPct(payouts.failureRatePct)}
           sub={`${fmtInt(payouts.failed)} failed / reversed`}
+          period={payoutPeriod} testId="ops-payout-failure"
           icon={XCircle} iconBg="bg-red-100" iconColor="text-red-600" valColor="text-red-700"
         />
         <StatCard
           label="Pending Payouts"
-          value={fmtInt(payouts.pending)}
+          value={fmtInt(pendingNow)}
           sub={`${fmtRupees(payouts.pendingValueRupees)} awaiting disbursal`}
+          snapshot testId="ops-pending-payouts"
           icon={Clock} iconBg="bg-amber-100" iconColor="text-amber-600" valColor="text-amber-700"
         />
         <StatCard
           label="Settlement Latency"
           value={fmtHours(settlement.sampleSize > 0 ? settlement.avgLatencyHours : null)}
           sub={`redeem → payout · n=${fmtInt(settlement.sampleSize)}`}
+          period={payoutPeriod} testId="ops-settlement"
           icon={Banknote} iconBg="bg-blue-100" iconColor="text-blue-600" valColor="text-blue-700"
         />
       </div>
 
       {/* ── Payout latency by mode ── */}
-      <Card className="border border-gray-100 shadow-sm rounded-2xl">
+      <Card className="border border-gray-100 shadow-sm rounded-2xl" data-testid="ops-latency-card">
         <CardHeader>
           <CardTitle>Payout Latency by Mode</CardTitle>
           <p className="text-xs text-gray-400 mt-0.5">
-            Average hours from creation to completion, per disbursal mode (terminal txns)
+            Average hours from creation to completion, per disbursal mode (terminal txns) · {payoutPeriod}
           </p>
         </CardHeader>
         <CardContent className="pb-5">
@@ -373,31 +461,38 @@ export default function AdminOperationsDashboardPage() {
           label="Open Tickets"
           value={fmtInt(tickets.open)}
           sub="open / in-progress / pending / escalated"
+          snapshot testId="ops-open-tickets"
           icon={TicketIcon} iconBg="bg-indigo-100" iconColor="text-indigo-600" valColor="text-indigo-700"
         />
         <StatCard
           label="Mean Time to Resolve"
           value={fmtHours(tickets.mttrHours)}
           sub="avg over resolved tickets"
+          period={ticketPeriod} testId="ops-mttr"
           icon={Timer} iconBg="bg-purple-100" iconColor="text-purple-600" valColor="text-purple-700"
         />
         <StatCard
           label="First Response"
           value={fmtHours(tickets.firstResponseHours)}
           sub="avg time to first reply"
+          period={ticketPeriod} testId="ops-first-response"
           icon={Clock} iconBg="bg-cyan-100" iconColor="text-cyan-600" valColor="text-cyan-700"
         />
         <StatCard
           label="SLA Compliance"
           value={fmtPct(tickets.slaCompliancePct)}
           sub={`across ${fmtInt(tickets.sampleSize)} resolved / closed`}
+          period={ticketPeriod} testId="ops-sla"
           icon={ShieldCheck} iconBg="bg-green-100" iconColor="text-green-700" valColor="text-green-700"
         />
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <Card className="border border-gray-100 shadow-sm rounded-2xl">
-          <CardHeader><CardTitle>Tickets by Status</CardTitle></CardHeader>
+        <Card className="border border-gray-100 shadow-sm rounded-2xl" data-testid="ops-tickets-by-status">
+          <CardHeader>
+            <CardTitle>Tickets by Status</CardTitle>
+            <div><SnapshotTag className="mt-1" /></div>
+          </CardHeader>
           <CardContent className="pb-5">
             <BarList
               rows={tickets.byStatus.map((s) => ({ label: s.status, value: s.count }))}
@@ -405,8 +500,11 @@ export default function AdminOperationsDashboardPage() {
             />
           </CardContent>
         </Card>
-        <Card className="border border-gray-100 shadow-sm rounded-2xl">
-          <CardHeader><CardTitle>Tickets by Priority</CardTitle></CardHeader>
+        <Card className="border border-gray-100 shadow-sm rounded-2xl" data-testid="ops-tickets-by-priority">
+          <CardHeader>
+            <CardTitle>Tickets by Priority</CardTitle>
+            <p className="text-xs text-gray-400 mt-0.5">{ticketPeriod}</p>
+          </CardHeader>
           <CardContent className="pb-5">
             <BarList
               rows={tickets.byPriority.map((s) => ({ label: s.priority, value: s.count }))}
@@ -414,8 +512,11 @@ export default function AdminOperationsDashboardPage() {
             />
           </CardContent>
         </Card>
-        <Card className="border border-gray-100 shadow-sm rounded-2xl">
-          <CardHeader><CardTitle>Tickets by Category</CardTitle></CardHeader>
+        <Card className="border border-gray-100 shadow-sm rounded-2xl" data-testid="ops-tickets-by-category">
+          <CardHeader>
+            <CardTitle>Tickets by Category</CardTitle>
+            <p className="text-xs text-gray-400 mt-0.5">{ticketPeriod}</p>
+          </CardHeader>
           <CardContent className="pb-5">
             <BarList
               rows={tickets.byCategory.map((s) => ({ label: s.category, value: s.count }))}
@@ -426,10 +527,11 @@ export default function AdminOperationsDashboardPage() {
       </div>
 
       {/* ── Open-ticket age histogram ── */}
-      <Card className="border border-gray-100 shadow-sm rounded-2xl">
+      <Card className="border border-gray-100 shadow-sm rounded-2xl" data-testid="ops-ticket-age">
         <CardHeader>
           <CardTitle>Open Ticket Age</CardTitle>
           <p className="text-xs text-gray-400 mt-0.5">How long open tickets have been waiting</p>
+          <div><SnapshotTag className="mt-1" /></div>
         </CardHeader>
         <CardContent className="pb-5">
           <BarList
@@ -440,7 +542,8 @@ export default function AdminOperationsDashboardPage() {
       </Card>
 
       {/* ── Visibility funnel — PHOTO_APPROVAL tenants: month-wise card with real fraud flags ── */}
-      {photoVisibility && <PhotoVisibilityCard initial={photoVisibility} />}
+      {/* keyed by month: a new month starts with the flagged list closed (and the list follows the funnel's month) */}
+      {photoVisibility && <PhotoVisibilityCard key={photoVisibility.month} v={photoVisibility} allTime={allTime} />}
 
       {/* ── Visibility funnel (AMOUNT_UPLOAD) — rendered ONLY when the feature is enabled (payload non-null) ── */}
       {legacyVisibility && (
@@ -451,7 +554,10 @@ export default function AdminOperationsDashboardPage() {
               <CardTitle>Visibility Program Funnel</CardTitle>
             </div>
             <p className="text-xs text-gray-400 mt-0.5">
-              Submission review funnel, fraud-flag rate &amp; outlet participation
+              <span data-testid="operations-visibility-period">
+                {legacyVisibility.month ? dashboardMonthLabel(legacyVisibility.month) : 'All time'}
+              </span>
+              {' · '}Submission review funnel, fraud-flag rate &amp; outlet participation
             </p>
           </CardHeader>
           <CardContent className="pb-6">
@@ -494,6 +600,7 @@ export default function AdminOperationsDashboardPage() {
         </Card>
       )}
 
+      </div>
     </div>
   );
 }
@@ -501,11 +608,11 @@ export default function AdminOperationsDashboardPage() {
 /* ─── Visibility (PHOTO_APPROVAL) — month-wise funnel + real fraud flags ───────── */
 
 const APPROVAL_RATE_HINT =
-  'Approved ÷ every capture a reviewer has decided this month (Approved + Needs re-take + Rejected + Not approved — window closed). Captures still waiting for review are not counted until a reviewer decides.';
+  'Approved ÷ every capture a reviewer has decided in the month shown (Approved + Needs re-take + Rejected + Not approved — window closed). Captures still waiting for review are not counted until a reviewer decides.';
 const FRAUD_RATE_HINT =
   'Flagged ÷ Submitted. A capture is flagged when one of its photos is also used in another capture (duplicate photo), or a photo was taken outside the outlet’s fence.';
 const PARTICIPATION_HINT =
-  'In-scope outlets (KYC-approved, in the visibility scope) with at least one capture this month ÷ all in-scope outlets.';
+  'In-scope outlets (KYC-approved, in the visibility scope) with at least one capture in the month shown ÷ all in-scope outlets.';
 
 const REASON_LABEL: Record<FlagRow['reasons'][number], string> = {
   DUPLICATE_PHOTO: 'Duplicate photo',
@@ -514,70 +621,27 @@ const REASON_LABEL: Record<FlagRow['reasons'][number], string> = {
 
 const fmtPctOrDash = (n: number | null) => (n === null ? '—' : fmtPct(n));
 
-function PhotoVisibilityCard({ initial }: { initial: PhotoVisibilityBlock }) {
-  const [v, setV] = useState<PhotoVisibilityBlock>(initial);
-  const [month, setMonth] = useState(initial.month);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+/**
+ * The funnel for the month in the main /operations response (the page Month picker drives it — no picker or refetch
+ * of its own). Under All time the server sends the CURRENT month (`v.month`) and the card says so.
+ */
+function PhotoVisibilityCard({ v, allTime }: { v: PhotoVisibilityBlock; allTime: boolean }) {
   const [showFlags, setShowFlags] = useState(false);
-  const months = useMemo(() => {
-    const opts = monthOptions();
-    // Keep the server's month selectable even if the local clock disagrees.
-    return opts.some((o) => o.value === initial.month) ? opts : [{ value: initial.month, label: monthLabel(initial.month) }, ...opts];
-  }, [initial.month]);
-  const reqId = React.useRef(0);
-
-  const pick = (m: string) => {
-    setMonth(m);
-    setShowFlags(false);
-    const id = ++reqId.current;
-    setLoading(true);
-    setError(null);
-    fetch(`/api/admin/dashboard/operations/visibility?month=${encodeURIComponent(m)}`, { headers: { ...authHeader() } })
-      .then(async (r) => {
-        if (!r.ok) throw new Error(`Request failed (${r.status})`);
-        const json: unknown = await r.json();
-        const payload = (json && typeof json === 'object' && 'data' in json ? (json as { data: unknown }).data : json) as
-          | { visibility?: VisibilityBlock | null }
-          | null;
-        const next = payload?.visibility;
-        if (!next || next.mode !== 'PHOTO_APPROVAL') throw new Error('No visibility data was returned.');
-        if (id === reqId.current) setV(next);
-      })
-      .catch((e: unknown) => { if (id === reqId.current) setError(e instanceof Error ? e.message : 'Failed to load'); })
-      .finally(() => { if (id === reqId.current) setLoading(false); });
-  };
 
   return (
     <Card className="border border-gray-100 shadow-sm rounded-2xl" data-testid="operations-visibility-card">
       <CardHeader>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Eye className="w-5 h-5 text-purple-600" />
-            <CardTitle>Visibility Program Funnel</CardTitle>
-          </div>
-          <label className="flex items-center gap-2 text-xs text-gray-500">
-            Month
-            <select
-              aria-label="Visibility funnel month"
-              value={month}
-              onChange={(e) => pick(e.target.value)}
-              className="border border-gray-200 rounded-lg px-2 py-1 text-xs bg-white text-gray-800 focus:outline-none focus:ring-2 focus:ring-[var(--brand-primary)]"
-            >
-              {months.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
-            </select>
-            {loading && <Loader2 className="w-3.5 h-3.5 animate-spin" aria-label="Loading" />}
-          </label>
+        <div className="flex items-center gap-2">
+          <Eye className="w-5 h-5 text-purple-600" />
+          <CardTitle>Visibility Program Funnel</CardTitle>
         </div>
         <p className="text-xs text-gray-500 mt-0.5">
-          {monthLabel(v.month)} · captures for in-scope outlets: review funnel, fraud flags &amp; outlet participation
+          <span data-testid="operations-visibility-period">{monthLabel(v.month)}</span> · captures for in-scope outlets: review funnel, fraud flags &amp; outlet participation
         </p>
+        {allTime && <MonthlyCardNote month={v.month} className="mt-2" testId="operations-visibility-monthly-note" />}
       </CardHeader>
       <CardContent className="pb-6">
-        {error && (
-          <p role="alert" className="mb-4 text-xs text-red-600">Couldn&apos;t load {monthLabel(month)} — {error} Showing {monthLabel(v.month)}.</p>
-        )}
-        <div className={`grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6 transition-opacity ${loading ? 'opacity-60' : ''}`}>
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
           <StatCard
             label="Approval Rate"
             value={fmtPctOrDash(v.approvalRatePct)}
@@ -606,7 +670,7 @@ function PhotoVisibilityCard({ initial }: { initial: PhotoVisibilityBlock }) {
           <StatCard
             label="Submitted"
             value={fmtInt(v.submitted)}
-            sub="captures this month"
+            sub={`captures in ${monthLabel(v.month)}`}
             icon={TicketIcon} iconBg="bg-blue-100" iconColor="text-blue-600" valColor="text-blue-700"
           />
         </div>
@@ -638,8 +702,8 @@ function PhotoVisibilityCard({ initial }: { initial: PhotoVisibilityBlock }) {
             // Owner decision pending: outlet-level fraud detail (outlet codes) stays with Gifsy for now.
             <p className="text-xs text-gray-500" data-testid="operations-visibility-flags-gifsy-only">
               {v.flagged === 0
-                ? 'No flagged captures this month.'
-                : `${fmtInt(v.flagged)} flagged capture${v.flagged === 1 ? '' : 's'} this month. The outlet-level list is available to Gifsy only.`}
+                ? `No flagged captures in ${monthLabel(v.month)}.`
+                : `${fmtInt(v.flagged)} flagged capture${v.flagged === 1 ? '' : 's'} in ${monthLabel(v.month)}. The outlet-level list is available to Gifsy only.`}
             </p>
           ) : (
             <button
@@ -649,7 +713,7 @@ function PhotoVisibilityCard({ initial }: { initial: PhotoVisibilityBlock }) {
               aria-expanded={showFlags}
               className="text-xs font-medium text-[var(--brand-primary)] hover:underline disabled:text-gray-400 disabled:no-underline"
             >
-              {v.flagged === 0 ? 'No flagged captures this month' : showFlags ? 'Hide flagged captures' : `See the ${fmtInt(v.flagged)} flagged capture${v.flagged === 1 ? '' : 's'}`}
+              {v.flagged === 0 ? `No flagged captures in ${monthLabel(v.month)}` : showFlags ? 'Hide flagged captures' : `See the ${fmtInt(v.flagged)} flagged capture${v.flagged === 1 ? '' : 's'}`}
             </button>
           )}
         </div>
