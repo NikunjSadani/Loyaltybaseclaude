@@ -545,7 +545,7 @@ describe('points-* export kinds', () => {
       const err = await renderKind(POINTS_CREDIT_UPLOAD_KIND, s2.ctx, params({ period })).catch((e) => e);
       expect(err).toBeInstanceOf(ExportRefusedException);
       expect(err.message).toBe(
-        `${label} has already been paid by the credit-upload file downloaded on 3 Aug 2026 by Asha. A period is paid only once, so this credit-upload file is refused. ` +
+        `${label} has already been paid by the credit-upload file prepared on 3 Aug 2026 by Asha. A period is paid only once, so this credit-upload file is refused. ` +
           'If that credit-upload file was not used to pay anyone, a Gifsy admin can void it on the Compute page (with a reason); then run the period again.',
       );
       expect(releaseCreates(s2)).toHaveLength(0);
@@ -555,7 +555,8 @@ describe('points-* export kinds', () => {
       const s = setup(preview(0, { rows: [okPts('A', 100)] }));
       for (const kind of [POINTS_CREDIT_UPLOAD_KIND, POINTS_PAYOUT_REPORT_KIND]) {
         const err = await renderKind(kind, s.ctx, params({ period: '2026-07', program: 'Gold' })).catch((e) => e);
-        expect(err).toBeInstanceOf(BadRequestException);
+        // The route answers 400; a queued build refuses with the SAME words as a Downloads-page refusal.
+        expect(err).toBeInstanceOf(ExportRefusedException);
         expect(err.message).toBe('To pay a period, run it for all programmes and KPIs at once — a period is paid only once.');
       }
       expect(s.compute.previewCompute).not.toHaveBeenCalled();
@@ -582,7 +583,7 @@ describe('points-* export kinds', () => {
       const s2 = setup(preview(0, { rows: [okPay('W', 250)], payoutKey: 'pp_2' }));
       wire(s2, [record('r1', { route: 'payoutReport', key: 'pp_1', paid: { fp: ['A'] }, withheld: { fp: ['W'] } })]);
       await expect(renderKind(POINTS_PAYOUT_REPORT_KIND, s2.ctx, params())).rejects.toThrow(
-        /^Jul 2026 has already been paid by the payout report downloaded on 3 Aug 2026 by Asha\. .* 1 outlet of this run \(W\) was held back for KYC by that release — not paid for Jul 2026, ever\.$/,
+        /^Jul 2026 has already been paid by the payout report prepared on 3 Aug 2026 by Asha\. .* 1 outlet of this run \(W\) was held back for KYC by that release — not paid for Jul 2026, ever\.$/,
       );
     }, XLSX_TIMEOUT);
 

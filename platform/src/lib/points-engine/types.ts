@@ -327,14 +327,39 @@ export interface ComputePreview {
       at: string;
       paidOutlets: number;
       withheldOutlets: number;
-      state: 'LIVE' | 'VOIDED' | 'REVERSED';
+      /** LIVE / PENDING lock the period; PENDING = the file is still being prepared; FAILED = its build failed. */
+      state: 'LIVE' | 'PENDING' | 'VOIDED' | 'REVERSED' | 'FAILED';
       voidable: boolean;
       voidReason?: string;
+      formatName?: string;
     }>;
     refused: Partial<Record<ReleaseRoute, string>>;
   };
   /** 'CLIENT_TRACKER' = the payout report is the client's own workbook (the tracker email's file); absent = standard. */
   payoutReportFormat?: PayoutReportFormat;
+  /** With payoutReportFormat: the client's format name from the server ("Bajaj") — label + file name. */
+  payoutReportFormatName?: string;
+}
+
+/** The client-format payment file pre-check (nothing recorded, no file). */
+export interface TrackerPaymentCheck {
+  formatName: string;
+  period: string;
+  /** Plain reason the file cannot be made at all (month not closed, engine off, …). */
+  refusal?: string;
+  /** Outlets held back / on the Exceptions sheet — the payment file is refused while any (owner D1). */
+  blockers: Array<{ code: string; name: string | null; programme: string | null; reasons: string[]; kind: 'HELD_BACK' | 'EXCEPTION' }>;
+  /** The pay-once refusal for this exact file (null = allowed). */
+  alreadyPaid: string | null;
+  reconciliation?: {
+    previewPayout: number;
+    filePayout: number;
+    kycWithheld: { amount: number; outlets: number };
+    notOnFile: Array<{ code: string; amount: number; why: string }>;
+    other: number;
+  };
+  fileTotals?: { retailPayout: number; wsPoints: number; retailOutlets: number; wsOutlets: number };
+  notes: { client: string[]; ops: string[] };
 }
 /** Set only for a tenant whose MONTH payout report is its own format (Bajaj — the payout-tracker workbook). */
 export type PayoutReportFormat = 'CLIENT_TRACKER';

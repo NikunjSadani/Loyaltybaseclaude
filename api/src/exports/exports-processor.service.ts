@@ -208,6 +208,16 @@ export class ExportsProcessorService {
         await this.deleteQuietly(key);
         return 'superseded';
       }
+      if (def.onReady) {
+        try {
+          await def.onReady(
+            { prisma: this.prisma, moduleRef: this.moduleRef, clientId: row.clientId, user, now: row.createdAt, requestId: row.id },
+            params,
+          );
+        } catch (e) {
+          this.logger.error(`export ${row.id} (${row.kind}) READY hook failed: ${(e as Error).stack ?? (e as Error).message}`);
+        }
+      }
       this.logger.log(`export ${row.id} (${row.kind}) READY: ${rowCount} rows, ${sizeBytes} bytes`);
       return 'finished';
     } catch (e) {

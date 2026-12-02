@@ -197,6 +197,8 @@ export interface ComputePreview {
    * Bajaj): the payout report download is then the client's workbook; the standard layout is the internal working file.
    */
   payoutReportFormat?: 'CLIENT_TRACKER';
+  /** With payoutReportFormat: the client's format name ("Bajaj") — the button label and the file name use it. */
+  payoutReportFormatName?: string;
 }
 
 /** The three engine money paths (points-compute-releases.ts — a period is paid once). */
@@ -216,8 +218,13 @@ export interface ComputeReleasesView {
     at: string;
     paidOutlets: number;
     withheldOutlets: number;
-    /** LIVE = it paid (or will pay); VOIDED = a Gifsy admin voided it; REVERSED = its batch was reversed in full. */
-    state: 'LIVE' | 'VOIDED' | 'REVERSED';
+    /**
+     * LIVE = it paid (or will pay); PENDING = its file is still being prepared (already locks the period);
+     * VOIDED = a Gifsy admin voided it; REVERSED = its batch was reversed in full; FAILED = its build failed (no file).
+     */
+    state: 'LIVE' | 'PENDING' | 'VOIDED' | 'REVERSED' | 'FAILED';
+    /** The client's own format name when the file was the client-format payout report ("Bajaj"). */
+    formatName?: string;
     /** A Gifsy admin may void it (credit-upload file / payout report only). */
     voidable: boolean;
     voidReason?: string;

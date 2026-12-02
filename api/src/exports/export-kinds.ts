@@ -85,6 +85,11 @@ export interface ExportKindDef<P = Record<string, unknown>> {
   fileName(params: P, now: Date): string;
   /** Write the workbook to `out` (paged reads). Returns the number of data rows written (all sheets). */
   run(ctx: ExportRunContext, params: P, out: XlsxStreamWriter): Promise<{ rowCount: number }>;
+  /**
+   * Optional: called by the BACKGROUND worker once the file is stored and the request is READY (after the upload
+   * succeeded) — e.g. the points engine turns a PENDING payment release LIVE. Errors are logged, never fail the file.
+   */
+  onReady?(ctx: ExportRunContext, params: P): Promise<void>;
 }
 
 // ─── Registry ────────────────────────────────────────────────────────────────────────────────────────────────

@@ -36,6 +36,18 @@ describe('XlsxStreamWriter.writeWorkbook', () => {
     await w.finish();
   });
 
+  it('rejects when the destination fails while the bytes are written (never resolves a file that did not land)', async () => {
+    const { Writable } = await import('node:stream');
+    const failing = new Writable({
+      write(_chunk, _enc, cb) {
+        cb(new Error('upload rejected'));
+      },
+    });
+    failing.on('error', () => undefined);
+    const w = createXlsxStreamWriter(failing);
+    await expect(w.writeWorkbook!(Buffer.from('bytes'), 1)).rejects.toThrow('upload rejected');
+  });
+
   it('the worker/instant abortable wrapper passes it through and still honours an abort', async () => {
     const sink = new PassThrough();
     sink.resume();

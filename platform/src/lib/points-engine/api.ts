@@ -12,6 +12,7 @@ import { downloadOrQueue, type DownloadOutcome } from '../exports/download';
 import type {
   ComputeCommitResult,
   ComputePreview,
+  TrackerPaymentCheck,
   EvaluationBasis,
   PointsEngineSettings,
   PointsRuleRow,
@@ -108,11 +109,20 @@ export function releasesStatus(body: {
   period: string;
   sourceKey: string;
   payoutKey: string;
-  paysPoints: boolean;
-  paysPayout: boolean;
+  /** The run's paid (outlet, field) pairs, "<outlet>\t<fieldId>" — keeps the KYC "held back" lines exact. */
+  pointsPaid: string[];
+  payoutPaid: string[];
   filtered: boolean;
 }): Promise<ApiResponse<NonNullable<ComputePreview['releases']>>> {
   return api.post<NonNullable<ComputePreview['releases']>>(`${COMPUTE}/releases/status`, body);
+}
+/** Client-format tenants: the payment-file pre-check for a month (blockers, notes, reconciliation, already paid). */
+export function trackerPaymentCheck(period: string): Promise<ApiResponse<TrackerPaymentCheck>> {
+  return api.post<TrackerPaymentCheck>(`${COMPUTE}/payout-tracker/check`, { period });
+}
+/** One prepared file's status (Downloads) — the page refreshes the releases once a queued payment file is READY. */
+export function fetchExportStatus(id: string): Promise<ApiResponse<{ id: string; status: string }>> {
+  return api.get<{ id: string; status: string }>(`/api/admin/exports/${encodeURIComponent(id)}`);
 }
 /** GIFSY ADMIN: void an earlier credit-upload file / payout report of a period that was NOT used for payment. */
 export function voidRelease(id: string, reason: string): Promise<ApiResponse<{ voided: true }>> {
@@ -151,8 +161,9 @@ export const downloadExport = (q: ComputeQ) =>
   download(`${COMPUTE}/export?${computeQs(q)}`, `points-credit-upload-${q.period}.xlsx`);
 export const downloadPreviewReport = (q: { period: string; program?: string | null; kpiCode?: string | null }) =>
   download(`${COMPUTE}/preview-report?${computeQs(q)}`, `points-preview-${q.period}.xlsx`);
-export const downloadPayoutReport = (q: ComputeQ) =>
-  download(`${COMPUTE}/payout-report?${computeQs(q)}`, `points-payout-report-${q.period}.xlsx`);
+/** `fallbackFileName`: the client-format file's name ("Bajaj payout report - Nov 2026.xlsx") when the server sends none. */
+export const downloadPayoutReport = (q: ComputeQ, fallbackFileName?: string) =>
+  download(`${COMPUTE}/payout-report?${computeQs(q)}`, fallbackFileName ?? `points-payout-report-${q.period}.xlsx`);
 /** Client-format tenants: the engine's standard payout layout as an INTERNAL working file (never a payment record). */
 export const downloadPayoutWorkingFile = (q: { period: string; program?: string | null; kpiCode?: string | null }) =>
   download(`${COMPUTE}/payout-working-file?${computeQs(q)}`, `points-payout-working-file-${q.period}.xlsx`);

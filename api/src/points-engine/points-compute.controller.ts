@@ -23,7 +23,15 @@ import { TenantSettingsService } from '../tenant/tenant-settings.service';
 import { CurrentUser, JwtPayload } from '../common/decorators/current-user.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
 import { RequirePermission } from '../common/decorators/require-permission.decorator';
-import { CommitComputeDto, PreviewComputeDto, ReleasesStatusDto, SimulateComputeDto, VoidReleaseDto } from './dto/points-compute.dto';
+import { CommitComputeDto, PreviewComputeDto, ReleasesStatusDto, SimulateComputeDto, TrackerPaymentCheckDto, VoidReleaseDto } from './dto/points-compute.dto';
+import { PrismaService } from '../prisma/prisma.service';
+import { ExportRefusedException } from '../exports/export-kinds';
+import {
+  clientFormatName,
+  prepareTrackerPayment,
+  trackerPayOnceRefusal,
+  type TrackerPaymentCheck,
+} from '../reports/payout-tracker/payout-tracker.payment';
 import { assertUnfilteredRun } from './points-compute-releases';
 import { ExportsService } from '../exports/exports.service';
 import { POINTS_ENGINE_DISABLED_MESSAGE } from '../exports/kinds/batch2/points-compute.kinds';
@@ -35,6 +43,7 @@ export class PointsComputeController {
     private readonly compute: PointsComputeService,
     private readonly tenantSettings: TenantSettingsService,
     private readonly exports: ExportsService,
+    private readonly prisma: PrismaService,
   ) {}
 
   /** POST /v1/admin/points-compute/preview — read-only compute preview for a (tenant × period). */
@@ -58,8 +67,37 @@ export class PointsComputeController {
     return {
       ...preview,
       ...(releases ? { releases } : {}),
-      ...(payoutFormat === 'CLIENT_TRACKER' ? { payoutReportFormat: payoutFormat } : {}),
+      ...(payoutFormat === 'CLIENT_TRACKER' ? { payoutReportFormat: payoutFormat, payoutReportFormatName: clientFormatName(user.clientId) } : {}),
     };
+  }
+
+  /**
+   * POST /v1/admin/points-compute/payout-tracker/check — the client-format PAYMENT FILE pre-check for a month, shown on
+   * the Compute page BEFORE anyone clicks (owner D1 / UX-H2 / UX-M1): blockers (outlets held back / on the Exceptions
+   * sheet — the download is refused while any), the tracker's notes (client + ops), the reconciliation preview ₹ →
+   * file ₹, and whether the period is already paid by a different file. Builds the same workbook in memory; records
+   * nothing, writes no file.
+   */
+  @Post('payout-tracker/check')
+  @Roles('GIFSY_ADMIN', 'CLIENT_ADMIN')
+  @RequirePermission('points_rules:read')
+  @HeavyOp()
+  async trackerPaymentCheck(@CurrentUser() user: JwtPayload, @Body() dto: TrackerPaymentCheckDto): Promise<TrackerPaymentCheck> {
+    const base = { formatName: clientFormatName(user.clientId), period: dto.period, blockers: [], alreadyPaid: null, notes: { client: [], ops: [] } };
+    try {
+      const prep = await prepareTrackerPayment({ prisma: this.prisma, compute: this.compute, settings: this.tenantSettings }, user.clientId, dto.period, new Date());
+      return {
+        ...base,
+        blockers: prep.blockers,
+        alreadyPaid: await trackerPayOnceRefusal(this.prisma, user, prep),
+        reconciliation: prep.reconciliation,
+        fileTotals: prep.fileTotals,
+        notes: prep.notes,
+      };
+    } catch (e) {
+      if (e instanceof ExportRefusedException) return { ...base, refusal: (e.getResponse() as { message?: string })?.message ?? e.message };
+      throw e;
+    }
   }
 
   /**

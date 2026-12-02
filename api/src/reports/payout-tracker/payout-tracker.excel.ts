@@ -49,7 +49,22 @@ import {
 } from './payout-tracker.format';
 
 export type TrackerWorkbookInput = Pick<TrackerInput, 'clientName' | 'month' | 'monthLabel' | 'salesAsOf' | 'provisional' | 'quarterLabel'> &
-  Partial<Pick<TrackerInput, 'notes'>>;
+  Partial<Pick<TrackerInput, 'notes'>> & {
+    /**
+     * Set ONLY for the PAYMENT FILE (the Compute page's client-format payout report, owner 2026-12-02): a FINAL month,
+     * so the About sheet / summary headers name the month instead of "this month / current figures". The daily email
+     * attachment never sets it (unchanged — owner D2).
+     */
+    paymentFile?: PaymentFileInfo;
+  };
+
+/** The payment-file wording of a FINAL month. */
+export interface PaymentFileInfo {
+  /** The month before the file's month, e.g. 'October 2026'. */
+  prevMonthLabel: string;
+  /** The rules actually used, e.g. 'Payouts (₹) and points are calculated by Gifsy using the rules in force for November 2026: …'. */
+  rulesInForce: string;
+}
 
 // ─── Formats ───────────────────────────────────────────────────────────────────────────────────────────
 export const FMT = {
@@ -305,6 +320,13 @@ export function provisionalLine(monthLabel: string, salesAsOf: string): string {
 
 export const NO_DATA_TEXT = 'No outlets in this table.';
 
+/** A summary header as printed: the payment file names the month / previous month instead of "this / last month". */
+export function summaryHeaderText(h: string, input: Pick<TrackerWorkbookInput, 'monthLabel' | 'paymentFile'>): string {
+  const pf = input.paymentFile;
+  if (!pf) return h;
+  return h.replace('(this month)', `(${input.monthLabel})`).replace(/^Last month /, `${pf.prevMonthLabel} `);
+}
+
 function writeSummarySheet(wb: ExcelJS.Workbook, input: TrackerWorkbookInput, summary: TrackerSummary): void {
   const ws = wb.addWorksheet('Summary');
   const widths: number[] = [];
@@ -349,9 +371,11 @@ function writeSummarySheet(wb: ExcelJS.Workbook, input: TrackerWorkbookInput, su
     }
     headers.forEach((h, ci) => {
       const c = ws.getCell(r, ci + 1);
-      c.value = cellSafe(h);
+      // The payment file names the month; styling / rules stay keyed by the canonical header.
+      const shown = summaryHeaderText(h, input);
+      c.value = cellSafe(shown);
       styleHeaderCell(c, summarySection(h, ci));
-      track(ci, Math.min(h.length, 22)); // long headers wrap
+      track(ci, Math.min(shown.length, 22)); // long headers wrap
     });
     r++;
     if (lines.length === 0) {
@@ -433,6 +457,24 @@ export const ABOUT_NOTES = [
   'Last month ₹0 = no sales or ₹0 sales in the whole of last month.',
 ];
 
+/** The About-sheet notes: the email's (unchanged) or the payment file's month-named wording. */
+export function aboutNotes(input: TrackerWorkbookInput, generatedAt: Date): string[] {
+  const pf = input.paymentFile;
+  if (!pf) return ABOUT_NOTES;
+  const m = input.monthLabel;
+  return [
+    pf.rulesInForce,
+    'Only outlets whose KYC is currently approved by Gifsy are included.',
+    `Gifsy Approval = 1 when the outlet earns a payout / points for ${m}.`,
+    ABOUT_NOTES[3],
+    `WoA = outlets at or above 100% of Total target ÷ outlets. ECO = outlet billed in ${m} (Total Ach > 0). WORKING = visibility photo submitted in ${m}.`,
+    `Visibility attempted = outlets that submitted a visibility photo in ${m} (approved, pending review or rejected); Approved % = approved ÷ attempted.`,
+    ABOUT_NOTES[6],
+    `${pf.prevMonthLabel} ₹0 = no sales or ₹0 sales in the whole of ${pf.prevMonthLabel}.`,
+    `Sales team (SM/ASM/SO/ISR) shows current assignments as of ${formatIst(generatedAt).replace(/ \d\d:\d\d IST$/, '')}.`,
+  ];
+}
+
 export function statusText(input: TrackerWorkbookInput): string {
   return input.provisional
     ? `PROVISIONAL — ${input.monthLabel} is still open; figures will change until the month is closed. Not a payment file.`
@@ -466,7 +508,7 @@ function writeAboutSheet(wb: ExcelJS.Workbook, input: TrackerWorkbookInput, rows
   nh.value = 'Notes';
   nh.font = { bold: true };
   r++;
-  for (const n of ABOUT_NOTES) {
+  for (const n of aboutNotes(input, generatedAt)) {
     ws.getCell(r, 1).value = cellSafe(n);
     r++;
   }

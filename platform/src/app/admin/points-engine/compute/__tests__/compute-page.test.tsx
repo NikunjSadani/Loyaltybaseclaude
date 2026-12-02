@@ -11,7 +11,7 @@
  */
 
 import React from 'react';
-import { render, screen, waitFor, fireEvent, within } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent, within, act, cleanup } from '@testing-library/react';
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 import ComputePage from '../page';
 import {
@@ -23,6 +23,8 @@ import {
   voidRelease,
   releasesStatus,
   downloadPayoutWorkingFile,
+  trackerPaymentCheck,
+  fetchExportStatus,
 } from '@/lib/points-engine/api';
 import type { ComputePreview, ComputeCommitResult, ComputePreviewRow } from '@/lib/points-engine/types';
 import { latestEndedQuarterKey } from '@/lib/points-engine/types';
@@ -36,6 +38,8 @@ vi.mock('@/lib/points-engine/api', () => ({
   voidRelease: vi.fn(),
   releasesStatus: vi.fn(),
   downloadPayoutWorkingFile: vi.fn(),
+  trackerPaymentCheck: vi.fn(),
+  fetchExportStatus: vi.fn(),
 }));
 
 // next/link → a plain anchor so href is assertable.
@@ -62,6 +66,9 @@ const payoutReportMock = downloadPayoutReport as unknown as ReturnType<typeof vi
 const voidMock = voidRelease as unknown as ReturnType<typeof vi.fn>;
 const releasesMock = releasesStatus as unknown as ReturnType<typeof vi.fn>;
 const workingMock = downloadPayoutWorkingFile as unknown as ReturnType<typeof vi.fn>;
+const checkMock = trackerPaymentCheck as unknown as ReturnType<typeof vi.fn>;
+const exportStatusMock = fetchExportStatus as unknown as ReturnType<typeof vi.fn>;
+const CHECK_OK = { formatName: 'Bajaj', period: '2026-11', blockers: [], alreadyPaid: null, notes: { client: [], ops: [] } };
 
 /** A preview.visibility block (§3a) — defaults: available, nothing pending, no exceptions. */
 function vis(over: Partial<NonNullable<ComputePreview['visibility']>> = {}): NonNullable<ComputePreview['visibility']> {
@@ -140,6 +147,12 @@ beforeEach(() => {
   exportMock.mockResolvedValue({ kind: 'downloaded', fileName: 'points-credit-upload.xlsx' });
   reportMock.mockResolvedValue({ kind: 'downloaded', fileName: 'points-preview.xlsx' });
   payoutReportMock.mockResolvedValue({ kind: 'downloaded', fileName: 'points-payout-report.xlsx' });
+  // Every API the page calls after a download / commit has a real default (an undefined mock result used to surface as
+  // 7 unhandled rejections AFTER the tests finished — the full-suite gate failure of 2b940d8f).
+  releasesMock.mockResolvedValue({ success: true, data: { items: [], refused: {} } });
+  checkMock.mockResolvedValue({ success: true, data: CHECK_OK });
+  exportStatusMock.mockResolvedValue({ success: true, data: { id: 'x', status: 'RUNNING' } });
+  workingMock.mockResolvedValue({ kind: 'downloaded', fileName: 'w.xlsx' });
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string) => ({
@@ -829,7 +842,7 @@ describe('PE-K: KYC gate + pay a period once (owner 2026-12-02)', () => {
     fireEvent.change(screen.getByTestId('release-void-reason'), { target: { value: 'never uploaded to credits' } });
     fireEvent.click(confirm);
     await waitFor(() => expect(voidMock).toHaveBeenCalledWith('r1', 'never uploaded to credits'));
-    await waitFor(() => expect(releasesMock).toHaveBeenCalledWith(expect.objectContaining({ paysPoints: true, filtered: false })));
+    await waitFor(() => expect(releasesMock).toHaveBeenCalledWith(expect.objectContaining({ pointsPaid: expect.any(Array), payoutPaid: expect.any(Array), filtered: false })));
     expect(previewMock).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(screen.getByTestId('period-releases')).toHaveTextContent('voided (not used for payment)'));
     expect(screen.getByRole('button', { name: /Download credit-upload file/ })).not.toBeDisabled();
@@ -857,7 +870,7 @@ describe('PE-K: KYC gate + pay a period once (owner 2026-12-02)', () => {
     render(<ComputePage />);
     await runPreview();
     expect(await screen.findByTestId('payout-report-lock-note')).toHaveTextContent(
-      "Downloading the payout report records it as this period's payment. Send it for approval only when the data is final; to correct it later a Gifsy admin must void it.",
+      "Requesting the payout report records it as this period's payment once the file is ready on the Downloads page. Send it for approval only when the data is final; to correct it later a Gifsy admin must void it.",
     );
   });
 
@@ -890,7 +903,7 @@ describe('PE-B: client-format payout report (Bajaj, owner 2026-12-02)', () => {
   it('PE-B1: a client-format tenant gets "Download payout report (Bajaj format)" + "Download working file (internal)" with one-line explanations', async () => {
     previewMock.mockResolvedValue({
       success: true,
-      data: makePreview({ clientId: 'bajaj', rows: [payRow], totalPayoutRupees: 500, payoutReportFormat: 'CLIENT_TRACKER' }),
+      data: makePreview({ clientId: 'bajaj', rows: [payRow], totalPayoutRupees: 500, payoutReportFormat: 'CLIENT_TRACKER', payoutReportFormatName: 'Bajaj' }),
     });
     workingMock.mockResolvedValue({ kind: 'downloaded', fileName: 'w.xlsx' });
     render(<ComputePage />);
@@ -898,10 +911,14 @@ describe('PE-B: client-format payout report (Bajaj, owner 2026-12-02)', () => {
     expect(await screen.findByRole('button', { name: /Download payout report \(Bajaj format\)/ })).toBeInTheDocument();
     const working = screen.getByRole('button', { name: /Download working file \(internal\)/ });
     const note = screen.getByTestId('payout-client-format-note');
-    expect(note).toHaveTextContent('the same file the daily payout-tracker email attaches');
+    expect(note).toHaveTextContent('the payment file: the client');
     expect(note).toHaveTextContent('It is not a payment record and does not lock the month.');
     // The lock copy names the Bajaj-format report (the first button) only.
-    expect(screen.getByTestId('payout-report-lock-note')).toHaveTextContent("Downloading the payout report (Bajaj format) records it as this period's payment.");
+    expect(screen.getByTestId('payout-report-lock-note')).toHaveTextContent(
+      "Requesting the payout report (Bajaj format) records it as this period's payment once the file is ready on the Downloads page.",
+    );
+    expect(await screen.findByTestId('payment-file-ok')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Download payout report \(Bajaj format\)/ })).not.toBeDisabled();
     fireEvent.click(working);
     await waitFor(() => expect(workingMock).toHaveBeenCalledTimes(1));
     expect(releasesMock).not.toHaveBeenCalled(); // the working file is never a release → nothing to refresh
@@ -916,3 +933,92 @@ describe('PE-B: client-format payout report (Bajaj, owner 2026-12-02)', () => {
     expect(screen.queryByTestId('payout-client-format-note')).not.toBeInTheDocument();
   });
 });
+
+describe('PE-P: client-format payment file pre-check (owner D1, UX-H2 / UX-M1 / UX-L5, audit L2 / L4)', () => {
+  const payRow: ComputePreviewRow = { outletCode: 'P1', kpiCode: 'VIS', status: 'OK', awardType: 'PAYOUT', fieldId: 'fp', payoutRupees: 500 };
+  const bajaj = (over: Partial<ComputePreview> = {}) =>
+    makePreview({ clientId: 'acme', rows: [payRow], totalPayoutRupees: 500, payoutReportFormat: 'CLIENT_TRACKER', payoutReportFormatName: 'Acme', ...over });
+
+  it('PE-P1: blockers are listed BEFORE the click and the payment-file button is disabled with a visible reason; label from the server', async () => {
+    previewMock.mockResolvedValue({ success: true, data: bajaj() });
+    checkMock.mockResolvedValue({
+      success: true,
+      data: { ...CHECK_OK, formatName: 'Acme', blockers: [{ code: 'H1', name: null, programme: 'Unnati', reasons: ['ADHO: engine error'], kind: 'HELD_BACK' }] },
+    });
+    render(<ComputePage />);
+    await runPreview();
+    const blockers = await screen.findByTestId('payment-file-blockers');
+    expect(blockers).toHaveTextContent('1 outlet with a data problem — the payment file cannot be made until it is fixed');
+    expect(blockers).toHaveTextContent('H1 (Unnati): ADHO: engine error');
+    expect(screen.getByRole('button', { name: /Download payout report \(Acme format\)/ })).toBeDisabled();
+    expect(screen.getByTestId('money-disabled-reasons')).toHaveTextContent('Payout report (Acme format): 1 outlet with a data problem');
+    expect(screen.getByRole('button', { name: /Download working file \(internal\)/ })).not.toBeDisabled();
+    expect(checkMock).toHaveBeenCalledWith(expect.stringMatching(/^\d{4}-\d{2}$/)); // the previewed month
+  });
+
+  it('PE-P2: the reconciliation preview ₹ → file ₹ and the data notes (client + internal) are shown', async () => {
+    previewMock.mockResolvedValue({ success: true, data: bajaj() });
+    checkMock.mockResolvedValue({
+      success: true,
+      data: {
+        ...CHECK_OK,
+        reconciliation: { previewPayout: 840, filePayout: 600, kycWithheld: { amount: 6043, outlets: 1 }, notOnFile: [{ code: 'Z9', amount: 240, why: 'no target or sales record for the month' }], other: 0 },
+        notes: { client: ['Visibility pending for 2 outlets'], ops: ['1 outlet(s) paid 0 — no rule for LINES: U7'] },
+      },
+    });
+    render(<ComputePage />);
+    await runPreview();
+    expect(await screen.findByTestId('payment-file-reconciliation')).toHaveTextContent(
+      'Preview ₹840 (already excludes ₹6,043 not payable for KYC, 1 outlet) − ₹240 not on the file (Z9 ₹240: no target or sales record for the month) → file ₹600.',
+    );
+    const notes = screen.getByTestId('payment-file-notes');
+    expect(notes).toHaveTextContent('Visibility pending for 2 outlets (printed on the file)');
+    expect(notes).toHaveTextContent('1 outlet(s) paid 0 — no rule for LINES: U7 (internal)');
+  });
+
+  it('PE-P3: engine disabled / month not closed / already paid by another file → the payment-file button is disabled, reason visible', async () => {
+    previewMock.mockResolvedValue({ success: true, data: bajaj({ engineDisabled: true }) });
+    render(<ComputePage />);
+    await runPreview();
+    await screen.findByTestId('payment-file-ok');
+    expect(screen.getByRole('button', { name: /Download payout report \(Acme format\)/ })).toBeDisabled();
+    expect(screen.getByTestId('money-disabled-reasons')).toHaveTextContent('The points engine is disabled for this client');
+    cleanup();
+    previewMock.mockResolvedValue({ success: true, data: bajaj() });
+    checkMock.mockResolvedValue({ success: true, data: { ...CHECK_OK, refusal: 'November 2026 is not closed yet — …' } });
+    render(<ComputePage />);
+    fireEvent.click(screen.getByRole('button', { name: /run preview/i }));
+    expect(await screen.findByTestId('payment-file-refusal')).toHaveTextContent('November 2026 is not closed yet');
+    expect(screen.getByRole('button', { name: /Download payout report \(Acme format\)/ })).toBeDisabled();
+  });
+
+  it('PE-P4 (audit L2): a queued payment file is polled; once READY the releases + the check are refreshed (timers cleaned up)', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      previewMock.mockResolvedValue({ success: true, data: bajaj() });
+      payoutReportMock.mockResolvedValue({ kind: 'queued', message: 'Being prepared', exportRequestId: 'exp-5' });
+      render(<ComputePage />);
+      await runPreview();
+      await screen.findByTestId('payment-file-ok');
+      fireEvent.click(screen.getByRole('button', { name: /Download payout report \(Acme format\)/ }));
+      await waitFor(() => expect(payoutReportMock).toHaveBeenCalledTimes(1));
+      expect(payoutReportMock.mock.calls[0][1]).toMatch(/^Acme payout report - [A-Z][a-z]{2} \d{4}\.xlsx$/); // same name as the server
+      await waitFor(() => expect(releasesMock).toHaveBeenCalledTimes(1)); // right after queueing
+      exportStatusMock.mockResolvedValue({ success: true, data: { id: 'exp-5', status: 'READY' } });
+      await act(async () => {
+        vi.advanceTimersByTime(5000);
+      });
+      await waitFor(() => expect(exportStatusMock).toHaveBeenCalledWith('exp-5'));
+      await waitFor(() => expect(releasesMock).toHaveBeenCalledTimes(2)); // once more when READY
+      const checks = checkMock.mock.calls.length;
+      await act(async () => {
+        vi.advanceTimersByTime(20000);
+      });
+      expect(exportStatusMock).toHaveBeenCalledTimes(1); // polling stopped
+      expect(checkMock.mock.calls.length).toBe(checks);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+

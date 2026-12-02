@@ -7,7 +7,7 @@
  * only — the rules themselves are deep-validated by validateRule() on load (see the service).
  */
 
-import { Allow, IsBoolean, IsIn, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
+import { Allow, ArrayMaxSize, IsArray, IsBoolean, IsIn, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
 import type { AwardType, RoundingSpec, RuleAttachment } from '../points-engine.types';
 
 /**
@@ -138,12 +138,23 @@ export class ReleasesStatusDto {
   @IsString()
   payoutKey!: string;
 
-  @IsBoolean()
-  paysPoints!: boolean;
+  /** The run's paid (outlet, credit field) pairs per class, "<outlet>\t<fieldId>" — so the KYC "held back" lines stay exact. */
+  @IsArray()
+  @ArrayMaxSize(200_000)
+  @IsString({ each: true })
+  pointsPaid!: string[];
 
-  @IsBoolean()
-  paysPayout!: boolean;
+  @IsArray()
+  @ArrayMaxSize(200_000)
+  @IsString({ each: true })
+  payoutPaid!: string[];
 
   @IsBoolean()
   filtered!: boolean;
+}
+
+/** POST /v1/admin/points-compute/payout-tracker/check — the client-format payment file pre-check for a month. */
+export class TrackerPaymentCheckDto {
+  @Matches(/^\d{4}-(0[1-9]|1[0-2])$/, { message: 'period must be a valid YYYY-MM month' })
+  period!: string;
 }

@@ -15,7 +15,7 @@ function make() {
   };
   const settings = { getPointsEngineFlagsUncached: jest.fn().mockResolvedValue({ enabled: true }) };
   const exportsSvc = { respond: jest.fn().mockResolvedValue({ queued: true }) };
-  const ctrl = new PointsComputeController(compute as never, settings as never, exportsSvc as never);
+  const ctrl = new PointsComputeController(compute as never, settings as never, exportsSvc as never, {} as never);
   return { ctrl, compute, exportsSvc };
 }
 
@@ -48,15 +48,45 @@ describe('PointsComputeController — strict pay-once routes', () => {
     await ctrl.payoutReport(user, { period: '2026-11' }, {} as never);
     expect(exportsSvc.respond).toHaveBeenLastCalledWith({}, user, 'points-payout-tracker', { period: '2026-11' });
     expect(compute.payoutReportFormat).toHaveBeenCalledWith('bajaj', '2026-11');
-    expect(await ctrl.preview(user, { period: '2026-11' })).toMatchObject({ payoutReportFormat: 'CLIENT_TRACKER' });
+    expect(await ctrl.preview(user, { period: '2026-11' })).toMatchObject({ payoutReportFormat: 'CLIENT_TRACKER', payoutReportFormatName: 'Bajaj' });
     await ctrl.payoutWorkingFile(user, { period: '2026-11' }, {} as never);
     expect(exportsSvc.respond).toHaveBeenLastCalledWith({}, user, 'points-payout-working', { period: '2026-11' });
   });
 
   it('releases/status refreshes the panel (empty when the period has no release)', async () => {
     const { ctrl, compute } = make();
-    const dto = { period: '2026-07', sourceKey: 'pe', payoutKey: 'pp', paysPoints: true, paysPayout: false, filtered: false };
+    const dto = { period: '2026-07', sourceKey: 'pe', payoutKey: 'pp', pointsPaid: ['A\tcf1'], payoutPaid: [], filtered: false };
     expect(await ctrl.releasesStatus(user, dto)).toEqual({ items: [], refused: {} });
     expect(compute.releasesStatus).toHaveBeenCalledWith(user, dto);
   });
 });
+
+describe('PointsComputeController — client-format payment file pre-check', () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  it('returns blockers, notes, reconciliation and the pay-once refusal for this exact file — records nothing', async () => {
+    const payment = jest.requireActual('../reports/payout-tracker/payout-tracker.payment');
+    const prep = {
+      blockers: [{ code: 'H1', name: null, programme: 'Unnati', reasons: ['engine error'], kind: 'HELD_BACK' }],
+      reconciliation: { previewPayout: 840, filePayout: 600, kycWithheld: { amount: 6043, outlets: 1 }, notOnFile: [], other: 0 },
+      fileTotals: { retailPayout: 600, wsPoints: 0, retailOutlets: 1, wsOutlets: 0 },
+      notes: { client: [], ops: ['x'] },
+    };
+    jest.spyOn(payment, 'prepareTrackerPayment').mockResolvedValue(prep);
+    jest.spyOn(payment, 'trackerPayOnceRefusal').mockResolvedValue('Nov 2026 has already been paid …');
+    const { ctrl } = make();
+    await expect(ctrl.trackerPaymentCheck(user, { period: '2026-11' })).resolves.toEqual({
+      formatName: 'Bajaj', period: '2026-11', blockers: prep.blockers, alreadyPaid: 'Nov 2026 has already been paid …',
+      reconciliation: prep.reconciliation, fileTotals: prep.fileTotals, notes: prep.notes,
+    });
+  });
+
+  it('a refusal (e.g. month not closed) comes back as data for the page, not an error', async () => {
+    const payment = jest.requireActual('../reports/payout-tracker/payout-tracker.payment');
+    const { ExportRefusedException } = jest.requireActual('../exports/export-kinds');
+    jest.spyOn(payment, 'prepareTrackerPayment').mockRejectedValue(new ExportRefusedException('November 2026 is not closed yet — …'));
+    const { ctrl } = make();
+    await expect(ctrl.trackerPaymentCheck(user, { period: '2026-11' })).resolves.toMatchObject({ refusal: 'November 2026 is not closed yet — …', blockers: [] });
+  });
+});
+

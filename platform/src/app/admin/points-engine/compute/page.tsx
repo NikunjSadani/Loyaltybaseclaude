@@ -15,7 +15,7 @@
  * Reads only the scaffolded api module; ApiResponse unwrapped on every call. No new deps.
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import {
   AlertTriangle,
@@ -39,7 +39,9 @@ import {
   downloadPayoutWorkingFile,
   downloadPreviewReport,
   previewCompute,
+  fetchExportStatus,
   releasesStatus,
+  trackerPaymentCheck,
   voidRelease,
 } from '@/lib/points-engine/api';
 import type {
@@ -47,6 +49,7 @@ import type {
   ComputePreview,
   ComputePreviewRow,
   PreviewRowStatus,
+  TrackerPaymentCheck,
 } from '@/lib/points-engine/types';
 import { latestEndedQuarterKey, parseQuarterKey, previousQuarterKey, quarterKeyForMonth } from '@/lib/points-engine/types';
 import { SearchableSelect } from '@/components/ui/searchable-select';
@@ -96,6 +99,26 @@ function monthLabel(yyyyMm: string): string {
     timeZone: 'Asia/Kolkata',
   });
 }
+
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+/** 'Nov 2026' (the server's file-name month). */
+function shortMonth(yyyyMm: string): string {
+  const [y, m] = yyyyMm.split('-').map(Number);
+  return SHORT_MONTHS[m - 1] ? `${SHORT_MONTHS[m - 1]} ${y}` : yyyyMm;
+}
+
+const rupees = (n: number) => `₹${n.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+
+/** The run's paid (outlet, field) pairs per class — what the releases refresh needs to keep the KYC lines exact. */
+function paidPairs(rows: ComputePreviewRow[], payout: boolean): string[] {
+  return rows
+    .filter((r) => r.status === 'OK' && !!r.fieldId && (r.awardType === 'PAYOUT') === payout && (payout ? r.payoutRupees ?? 0 : r.points ?? 0) > 0)
+    .map((r) => `${r.outletCode}\t${r.fieldId}`);
+}
+
+/** Poll a queued payment file this often (ms) and at most this many times, then refresh the releases once. */
+const EXPORT_POLL_MS = 5000;
+const EXPORT_POLL_MAX = 120;
 
 function num(n: number | null | undefined): string {
   return n == null ? '—' : n.toLocaleString('en-IN');
@@ -431,6 +454,12 @@ export default function PointsComputePage() {
   const [appliedSourceKey, setAppliedSourceKey] = useState<string | null>(null);
   // Pay a period once: the period's releases — from the preview, then REFRESHED after every download / commit / void.
   const [releases, setReleases] = useState<ComputePreview['releases'] | null>(null);
+  // Client-format tenants: the payment-file pre-check (blockers / notes / reconciliation / already paid) for the month.
+  const [check, setCheck] = useState<TrackerPaymentCheck | null>(null);
+  const [checking, setChecking] = useState(false);
+  // A queued payment file being prepared — polled until READY / FAILED, then the releases are refreshed (audit L2).
+  const [pendingExportId, setPendingExportId] = useState<string | null>(null);
+  const latestPreview = useRef<{ preview: ComputePreview; applied: AppliedFilter } | null>(null);
   // §3a: the admin's explicit "I accept N outlets will read visibility = not approved" for THIS preview.
   const [visAccepted, setVisAccepted] = useState(false);
   // Imported-months guard: the Gifsy admin's explicit confirmation for THIS preview (server-enforced + audited).
@@ -469,6 +498,8 @@ export default function PointsComputePage() {
     setPreviewError(null);
     setPreview(null);
     setReleases(null);
+    setCheck(null);
+    setPendingExportId(null);
     setCommitResult(null);
     setCommitError(null);
     setVisAccepted(false);
@@ -485,6 +516,8 @@ export default function PointsComputePage() {
       setPreview(res.data);
       setReleases(res.data.releases && res.data.releases.items.length > 0 ? res.data.releases : null);
       setApplied(filter);
+      latestPreview.current = { preview: res.data, applied: filter };
+      if (res.data.payoutReportFormat === 'CLIENT_TRACKER') void runCheck(filter.period);
       setAppliedSourceKey(res.data.sourceKey);
       setStep('preview');
     } else {
@@ -493,26 +526,69 @@ export default function PointsComputePage() {
     setPreviewing(false);
   };
 
+  /** The client-format payment-file pre-check (heavy — runs once per preview, and after a download / void). */
+  const runCheck = async (forPeriod: string) => {
+    setChecking(true);
+    const res = await trackerPaymentCheck(forPeriod);
+    setChecking(false);
+    if (res?.success) setCheck(res.data);
+    else setCheck({ formatName: '', period: forPeriod, refusal: res?.error ?? 'Could not check the payment file.', blockers: [], alreadyPaid: null, notes: { client: [], ops: [] } });
+  };
+
   /** Re-read the period's releases (light — no recompute) after a download / commit / void (audit L2). */
   const refreshReleases = async () => {
-    if (!preview || !applied) return;
+    const cur = latestPreview.current;
+    if (!cur) return;
     const res = await releasesStatus({
-      period: applied.period,
-      sourceKey: preview.sourceKey,
-      payoutKey: preview.payoutKey,
-      paysPoints: preview.rows.some((r) => r.status === 'OK' && r.awardType !== 'PAYOUT' && (r.points ?? 0) > 0),
-      paysPayout: preview.rows.some((r) => r.status === 'OK' && r.awardType === 'PAYOUT' && (r.payoutRupees ?? 0) > 0),
-      filtered: !!(applied.program || applied.kpiCode),
+      period: cur.applied.period,
+      sourceKey: cur.preview.sourceKey,
+      payoutKey: cur.preview.payoutKey,
+      pointsPaid: paidPairs(cur.preview.rows, false),
+      payoutPaid: paidPairs(cur.preview.rows, true),
+      filtered: !!(cur.applied.program || cur.applied.kpiCode),
     });
-    if (res.success) setReleases(res.data.items.length > 0 ? res.data : null);
+    if (res?.success) setReleases(res.data.items.length > 0 ? res.data : null);
+    if (cur.preview.payoutReportFormat === 'CLIENT_TRACKER') await runCheck(cur.applied.period);
   };
+
+  /** After a money download: refresh now; a queued (background) file is polled until READY / FAILED, then refreshed. */
+  const afterMoneyDownload = (out: DownloadOutcome | null) => {
+    if (!out || out.kind === 'error') return;
+    void refreshReleases();
+    if (out.kind === 'queued' && out.exportRequestId) setPendingExportId(out.exportRequestId);
+  };
+
+  useEffect(() => {
+    if (!pendingExportId) return;
+    let stopped = false;
+    let tries = 0;
+    const timer = setInterval(() => {
+      tries++;
+      void (async () => {
+        const res = await fetchExportStatus(pendingExportId);
+        if (stopped) return;
+        const status = res?.success ? res.data.status : null;
+        if (status === 'READY' || status === 'FAILED' || status === 'EXPIRED' || tries >= EXPORT_POLL_MAX) {
+          stopped = true;
+          clearInterval(timer);
+          setPendingExportId(null);
+          await refreshReleases();
+        }
+      })();
+    }, EXPORT_POLL_MS);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingExportId]);
 
   const handleExport = async () => {
     if (!applied || fileAction.blocked) return;
     setExportMsg(null);
     const out = await fileAction.run(() => downloadExport({ ...applied, ...visAccept, ...importedAccept, expectedKey: preview?.sourceKey ?? null }));
     showOutcome(out, 'Credit-upload file downloaded.');
-    if (out && out.kind !== 'error') void refreshReleases();
+    afterMoneyDownload(out);
   };
 
   const handleReport = async () => {
@@ -524,11 +600,14 @@ export default function PointsComputePage() {
   const handlePayoutReport = async () => {
     if (!applied || payoutAction.blocked) return;
     setExportMsg(null);
+    const q = { ...applied, ...visAccept, ...importedAccept, expectedKey: preview?.payoutKey ?? null };
     const out = await payoutAction.run(() =>
-      downloadPayoutReport({ ...applied, ...visAccept, ...importedAccept, expectedKey: preview?.payoutKey ?? null }),
+      clientFormat
+        ? downloadPayoutReport(q, `${clientFormatName} payout report - ${shortMonth(applied.period)}.xlsx`) // = the server's name
+        : downloadPayoutReport(q),
     );
     showOutcome(out, 'Payout report downloaded.');
-    if (out && out.kind !== 'error') void refreshReleases();
+    afterMoneyDownload(out);
   };
 
   /** Client-format tenants: the standard payout layout, for checking only — never a payment record (no release). */
@@ -603,10 +682,34 @@ export default function PointsComputePage() {
   const refused = releases?.refused ?? {};
   // The client's own payout report (Bajaj: the payout-tracker workbook) — only for client-format tenants' month runs.
   const clientFormat = preview?.payoutReportFormat === 'CLIENT_TRACKER';
-  const clientFormatName = preview?.clientId === 'bajaj' ? 'Bajaj' : 'client';
+  // The format name comes from the server (never hard-coded here) — the label and the file name use the same.
+  const clientFormatName = preview?.payoutReportFormatName ?? 'client';
   // STRICT pay-once: money (credit file, payout report, in-portal credit) is released only from an UNFILTERED run.
   const runFiltered = !!(applied?.program || applied?.kpiCode);
   const UNFILTERED_ONLY = 'To pay a period, run it for all programmes and KPIs at once — a period is paid only once.';
+  // Why the client-format payment file cannot be requested now — shown as VISIBLE text (UX-L5), never a tooltip only.
+  const clientFileBlock: string | null = !clientFormat
+    ? null
+    : preview?.engineDisabled
+      ? 'The points engine is disabled for this client — the payment file cannot be made.'
+      : checking || !check
+        ? 'Checking the payment file…'
+        : check.refusal
+          ? check.refusal
+          : check.blockers.length
+            ? `${check.blockers.length.toLocaleString('en-IN')} outlet${check.blockers.length === 1 ? '' : 's'} with a data problem — fix ${check.blockers.length === 1 ? 'it' : 'them'} first (listed above).`
+            : check.alreadyPaid;
+  // Visible reasons for every disabled money button (UX-L5). A function: it reads values declared further down.
+  const moneyReasonsOf = (): string[] => [
+    ...(runFiltered ? [UNFILTERED_ONLY] : []),
+    ...(visBlocked ? ['Accept the pending visibility outlets above first.'] : []),
+    ...(quarterOpen.length ? [`${preview?.quarter?.label ?? 'The quarter'} is not finished yet.`] : []),
+    ...(imported && !importedConfirmed ? ['Imported months need the Gifsy confirmation above.'] : []),
+    ...(filtersChanged ? ['You changed the selection — run the preview again.'] : []),
+    ...(refused.creditUpload ? ['Credit-upload file: this period has already been paid (see above).'] : []),
+    ...(!clientFormat && refused.payoutReport ? ['Payout report: this period has already been paid (see above).'] : []),
+    ...(clientFormat && clientFileBlock ? [`Payout report (${clientFormatName} format): ${clientFileBlock}`] : []),
+  ];
   // Direct credit is offered only when the engine is on AND Gifsy has enabled in-portal crediting AND
   // there are POINTS rows to credit — known from the preview BEFORE the click (the backend still enforces it).
   const canDirectCredit = !!preview && !preview.engineDisabled && preview.directCreditEnabled && hasPointsOkRows;
@@ -907,6 +1010,8 @@ export default function PointsComputePage() {
                       {it.withheldOutlets > 0 ? `, ${it.withheldOutlets.toLocaleString('en-IN')} not paid (KYC)` : ''}
                       {it.state === 'VOIDED' && <span className="ml-1 font-semibold text-gray-500">· voided{it.voidReason ? ` (${it.voidReason})` : ''}</span>}
                       {it.state === 'REVERSED' && <span className="ml-1 font-semibold text-gray-500">· reversed in full</span>}
+                      {it.state === 'PENDING' && <span className="ml-1 font-semibold text-amber-700">· being prepared (already locks the period)</span>}
+                      {it.state === 'FAILED' && <span className="ml-1 font-semibold text-gray-500">· not prepared (the build failed — nothing paid)</span>}
                       {isGifsyAdmin && it.voidable && (
                         <VoidRelease id={it.id} onVoided={() => void refreshReleases()} />
                       )}
@@ -1119,6 +1224,70 @@ export default function PointsComputePage() {
             </div>
           )}
 
+          {/* Client-format PAYMENT FILE pre-check (owner D1 / UX-H2 / UX-M1): shown BEFORE anyone clicks. */}
+          {clientFormat && (
+            <div className="space-y-2 rounded-xl border border-gray-200 bg-white p-4 text-xs text-gray-700" data-testid="payment-file-check">
+              <p className="text-sm font-semibold text-gray-900">Payout report ({clientFormatName} format) — payment file check</p>
+              {checking || !check ? (
+                <p className="inline-flex items-center gap-1.5 text-gray-500">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" /> Checking the payment file for {monthLabel(applied.period)}…
+                </p>
+              ) : (
+                <>
+                  {check.refusal && <p className="font-semibold text-red-700" role="alert" data-testid="payment-file-refusal">{check.refusal}</p>}
+                  {check.blockers.length > 0 && (
+                    <div className="rounded-lg border border-red-300 bg-red-50 p-3 text-red-800" data-testid="payment-file-blockers">
+                      <p className="font-semibold" role="alert">
+                        {check.blockers.length.toLocaleString('en-IN')} outlet{check.blockers.length === 1 ? '' : 's'} with a data problem — the
+                        payment file cannot be made until {check.blockers.length === 1 ? 'it is' : 'they are'} fixed (a period is paid only once).
+                      </p>
+                      <ul className="mt-1 list-disc pl-5">
+                        {check.blockers.slice(0, 50).map((b) => (
+                          <li key={b.code}>
+                            <span className="font-semibold">{b.code}</span>
+                            {b.programme ? ` (${b.programme})` : ''}: {b.reasons.join('; ')}
+                          </li>
+                        ))}
+                      </ul>
+                      {check.blockers.length > 50 && <p>… and {(check.blockers.length - 50).toLocaleString('en-IN')} more.</p>}
+                    </div>
+                  )}
+                  {check.alreadyPaid && <p className="font-semibold text-red-700" data-testid="payment-file-already-paid">{check.alreadyPaid}</p>}
+                  {check.reconciliation && (
+                    <p data-testid="payment-file-reconciliation">
+                      Preview {rupees(check.reconciliation.previewPayout)} (already excludes {rupees(check.reconciliation.kycWithheld.amount)} not
+                      payable for KYC, {check.reconciliation.kycWithheld.outlets.toLocaleString('en-IN')} outlet
+                      {check.reconciliation.kycWithheld.outlets === 1 ? '' : 's'})
+                      {check.reconciliation.notOnFile.length > 0 &&
+                        ` − ${rupees(check.reconciliation.notOnFile.reduce((t, x) => t + x.amount, 0))} not on the file (${check.reconciliation.notOnFile
+                          .slice(0, 5)
+                          .map((x) => `${x.code} ${rupees(x.amount)}: ${x.why}`)
+                          .join('; ')}${check.reconciliation.notOnFile.length > 5 ? '; …' : ''})`}
+                      {check.reconciliation.other !== 0 && ` − ${rupees(check.reconciliation.other)} other difference`}
+                      {' '}→ file {rupees(check.reconciliation.filePayout)}.
+                    </p>
+                  )}
+                  {(check.notes.client.length > 0 || check.notes.ops.length > 0) && (
+                    <div data-testid="payment-file-notes">
+                      <p className="font-semibold text-gray-800">Data notes</p>
+                      <ul className="list-disc pl-5">
+                        {check.notes.client.map((n) => (
+                          <li key={`c-${n}`}>{n} <span className="text-gray-400">(printed on the file)</span></li>
+                        ))}
+                        {check.notes.ops.map((n) => (
+                          <li key={`o-${n}`}>{n} <span className="text-gray-400">(internal)</span></li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {!check.refusal && !check.blockers.length && !check.alreadyPaid && (
+                    <p className="text-emerald-700" data-testid="payment-file-ok">Ready — no data problems for {monthLabel(applied.period)}.</p>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
           {/* ─── ACT ──────────────────────────────────────────────────────────── */}
           <div className="space-y-4 rounded-2xl border border-gray-200 bg-white p-5">
             <h2 className="text-sm font-semibold text-gray-900">Step 3 — Export or credit</h2>
@@ -1170,8 +1339,10 @@ export default function PointsComputePage() {
                 {hasAnyPayoutRows && (
                   <button
                     onClick={() => void handlePayoutReport()}
-                    disabled={payoutAction.blocked || filtersChanged || visBlocked || moneyBlocked || runFiltered || !!refused.payoutReport}
-                    title={runFiltered ? UNFILTERED_ONLY : refused.payoutReport ? 'This period has already been paid — see above' : undefined}
+                    disabled={
+                      payoutAction.blocked || filtersChanged || visBlocked || moneyBlocked || runFiltered ||
+                      (clientFormat ? !!clientFileBlock : !!refused.payoutReport)
+                    }
                     className="inline-flex items-center gap-2 rounded-xl border border-gray-300 px-4 py-2.5 text-sm font-medium text-gray-700 transition hover:bg-gray-50 disabled:opacity-40"
                   >
                     {payoutAction.busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Wallet className="h-4 w-4" />}
@@ -1195,11 +1366,18 @@ export default function PointsComputePage() {
                   {UNFILTERED_ONLY} This filtered run can be reviewed (download the review report) but not paid.
                 </p>
               )}
+              {moneyReasonsOf().length > 0 && (
+                <ul className="list-disc space-y-0.5 pl-5 text-xs text-amber-800" data-testid="money-disabled-reasons">
+                  {moneyReasonsOf().map((r) => (
+                    <li key={r}>{r}</li>
+                  ))}
+                </ul>
+              )}
               {hasAnyPayoutRows && clientFormat && (
                 <div className="space-y-1 text-xs text-gray-500" data-testid="payout-client-format-note">
                   <p>
-                    <strong>Payout report ({clientFormatName} format)</strong> — the client&apos;s own workbook: the same file the
-                    daily payout-tracker email attaches, built for {monthLabel(applied.period)} (KYC-approved outlets only).
+                    <strong>Payout report ({clientFormatName} format)</strong> — the payment file: the client&apos;s own workbook
+                    (the payout-tracker layout) for {monthLabel(applied.period)}, KYC-approved outlets only.
                   </p>
                   <p>
                     <strong>Working file (internal)</strong> — the engine&apos;s standard payout layout, for checking only. It is not a
@@ -1209,10 +1387,11 @@ export default function PointsComputePage() {
               )}
               {hasAnyPayoutRows && (
                 <p className="text-xs text-gray-500" data-testid="payout-report-lock-note">
-                  Downloading the payout report{clientFormat ? ` (${clientFormatName} format)` : ''} records it as this period&apos;s payment. Send it for approval only when the
-                  data is final; to correct it later a Gifsy admin must void it. (A report where every payout is held back
-                  for KYC pays nobody and is not recorded.) The engine itself never pays out — the final payment status is
-                  uploaded through your existing payout flow.
+                  Requesting the payout report{clientFormat ? ` (${clientFormatName} format)` : ''} records it as this period&apos;s
+                  payment once the file is ready on the Downloads page. Send it for approval only when the data is final; to
+                  correct it later a Gifsy admin must void it. (A report where every payout is held back for KYC pays nobody
+                  and is not recorded.) The engine itself never pays out — the final payment status is uploaded through your
+                  existing payout flow.
                 </p>
               )}
               {exportMsg && (

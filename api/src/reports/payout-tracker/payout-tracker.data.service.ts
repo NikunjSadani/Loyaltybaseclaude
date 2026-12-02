@@ -39,6 +39,14 @@ import type { JwtPayload } from '../../common/decorators/current-user.decorator'
 import type { ComputePreview, ComputePreviewRow } from '../../points-engine/points-compute.types';
 import { KPI, type ChainLink, type OutletInput, type PartResult, type TrackerInput, type TrackerNote, type VisStatus } from './payout-tracker.types';
 
+/** An outlet the tracker held back for a data problem (rule error, award mismatch, unexpected KPI, no visibility data). */
+export interface TrackerHeldOutlet {
+  code: string;
+  name: string | null;
+  programme: string;
+  reasons: string[];
+}
+
 /** Kept as an alias — TrackerInput itself now carries the loud `notes` (About sheet + email "Data notes"). */
 export type TrackerBuild = TrackerInput;
 
@@ -162,7 +170,11 @@ export class PayoutTrackerDataService {
    * buildInput + the engine's monthly preview it was built from. The Compute page's Bajaj-format payout report (owner
    * 2026-12-02) records its pay-once RELEASE from exactly these engine rows, restricted to the outlets on the file.
    */
-  async buildInputWithEngine(clientId: string, month: string, now: Date = new Date()): Promise<{ input: TrackerBuild; monthly: ComputePreview }> {
+  async buildInputWithEngine(
+    clientId: string,
+    month: string,
+    now: Date = new Date(),
+  ): Promise<{ input: TrackerBuild; monthly: ComputePreview; heldBack: TrackerHeldOutlet[] }> {
     if (!MONTH_RE.test(month ?? '')) throw new BadRequestException(`Payout tracker: month must be YYYY-MM (got "${month}").`);
     if (month > istMonthKey(now)) throw new BadRequestException(`Payout tracker: ${monthLong(month)} is a future month.`);
 
@@ -745,7 +757,14 @@ export class PayoutTrackerDataService {
       notes,
       ...(bonusNote ? { bonusNote } : {}),
     };
-    return { input, monthly };
+    // Outlets held back for a data problem (the payment-file download is BLOCKED while there are any — owner D1).
+    const masterBy = new Map(outlets.map((o) => [o.outletCode, o]));
+    const heldBack: TrackerHeldOutlet[] = [...held.keys()].sort().map((code) => {
+      const o = masterBy.get(code);
+      const programme = `${o?.programName?.trim() || '(no programme)'}${o?.programCategory?.trim() ? ` / ${o.programCategory.trim()}` : ''}`;
+      return { code, name: o?.name ?? null, programme, reasons: held.get(code)! };
+    });
+    return { input, monthly, heldBack };
   }
 }
 

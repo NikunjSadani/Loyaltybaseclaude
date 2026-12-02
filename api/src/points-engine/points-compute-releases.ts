@@ -32,6 +32,12 @@
  *     shortfall settled off-platform (approvedPaise − shortfallPaise). A PENDING_CONFIRM batch stays live.
  *
  * Concurrency: check + record + void run under the SAME per-(tenant, credit month) advisory lock createBatch takes.
+ *
+ * PENDING until the file exists (audit H3): a file release made by a background build is recorded PENDING (it blocks
+ * other releases at once, so two builds can never both pay) and becomes LIVE only when the Downloads worker marks the
+ * file READY (kind `onReady` → a `POINTS_ENGINE_RELEASE_READY` row). Until then its state is read from the
+ * ExportRequest: READY / EXPIRED → LIVE; FAILED → FAILED (never locks); QUEUED / RUNNING with no sign of life for
+ * PENDING_STALE_MINUTES → FAILED (crash / stuck); row gone without a READY row → LIVE (conservative — voidable).
  */
 
 import { BadRequestException, NotFoundException } from '@nestjs/common';
@@ -42,6 +48,10 @@ import type { ComputePreview, ComputeReleasesView, ReleaseRoute } from './points
 
 export const RELEASE_ENTITY = 'POINTS_ENGINE_RELEASE';
 export const RELEASE_VOID_ENTITY = 'POINTS_ENGINE_RELEASE_VOID';
+/** entityId = the ExportRequest id whose file became READY — turns its PENDING release LIVE (durable). */
+export const RELEASE_READY_ENTITY = 'POINTS_ENGINE_RELEASE_READY';
+/** A PENDING release whose build shows no sign of life (heartbeat / start / request) for this long never locks. */
+export const PENDING_STALE_MINUTES = 30;
 /** CreditBatch.sourceKind of a monthly direct-credit batch (= PointsComputeService's POINTS_ENGINE_SOURCE). */
 const MONTHLY_BATCH_KIND = 'POINTS_ENGINE';
 /** Void reason length bounds (a real sentence, never "x"; never a novel). */
@@ -54,7 +64,7 @@ export const GIFSY_TEAM = 'Gifsy team';
 /** Reason written when a file build failed after its release was recorded (no file reached anyone). */
 export const BUILD_FAILED_VOID_REASON = 'The file build failed — no file was produced, so nothing was paid.';
 
-type ReleaseDb = Pick<Prisma.TransactionClient, 'auditLog' | 'creditBatch' | 'creditReversal' | 'user'>;
+type ReleaseDb = Pick<Prisma.TransactionClient, 'auditLog' | 'creditBatch' | 'creditReversal' | 'user' | 'exportRequest'>;
 
 const SEP = '\t';
 const pairOf = (outletCode: string, fieldId: string) => `${outletCode}${SEP}${fieldId}`;
@@ -102,6 +112,13 @@ function batchScope(period: string): { creditPeriod: string; batchKind: string }
   return q ? { creditPeriod: q.creditPeriod, batchKind: `${QUARTER_BATCH_SOURCE_PREFIX}${q.key}` } : { creditPeriod: period, batchKind: MONTHLY_BATCH_KIND };
 }
 
+/** 'YYYY-MM' shifted by n months. */
+function shiftMonth(ym: string, n: number): string {
+  const [y, m] = ym.split('-').map(Number);
+  const t = y * 12 + (m - 1) + n;
+  return `${Math.floor(t / 12)}-${String((t % 12) + 1).padStart(2, '0')}`;
+}
+
 /** The run period in words ("Nov 2026" / "Oct–Dec 2026"). */
 export function periodWords(period: string): string {
   return parseQuarter(period)?.label ?? shortMonthLabel(period);
@@ -118,8 +135,12 @@ export interface PriorRelease {
   paid: Set<string>;
   withheld: Set<string>;
   fieldNames: Record<string, string>;
-  state: 'LIVE' | 'VOIDED' | 'REVERSED';
+  /** LIVE / PENDING lock the period; VOIDED / REVERSED / FAILED never do. */
+  state: 'LIVE' | 'PENDING' | 'VOIDED' | 'REVERSED' | 'FAILED';
   voidReason?: string;
+  /** The client's own format name when the file was the client-format payout report ("Bajaj"). */
+  formatName?: string;
+  exportRequestId?: string;
 }
 
 interface ReleaseMeta {
@@ -132,6 +153,10 @@ interface ReleaseMeta {
   fieldNames?: Record<string, string>;
   batchId?: string;
   batchCode?: string;
+  /** true = recorded by a background build: LIVE only once its file is READY. */
+  pending?: boolean;
+  exportRequestId?: string;
+  formatName?: string;
 }
 
 const toPairs = (byField: Record<string, string[]> | undefined): Set<string> => {
@@ -210,6 +235,36 @@ export async function loadPriorReleases(db: ReleaseDb, clientId: string, period:
       : Promise.resolve([]),
     netReversed(db, clientId, confirmedIds),
   ]);
+  // PENDING file releases: their build's state decides (see the header). One query each, only when there are any.
+  const pendingReqIds = [
+    ...new Set(
+      records
+        .map((r) => r.metadata as ReleaseMeta)
+        .filter((m) => m?.pending && m.exportRequestId)
+        .map((m) => m.exportRequestId as string),
+    ),
+  ];
+  const [readyRows, reqRows] = pendingReqIds.length
+    ? await Promise.all([
+        db.auditLog.findMany({ where: { entityType: RELEASE_READY_ENTITY, entityId: { in: pendingReqIds } }, select: { entityId: true } }),
+        db.exportRequest.findMany({
+          where: { id: { in: pendingReqIds }, clientId },
+          select: { id: true, status: true, createdAt: true, startedAt: true, heartbeatAt: true },
+        }),
+      ])
+    : [[], []];
+  const readyIds = new Set((readyRows ?? []).map((r) => r.entityId));
+  const reqById = new Map((reqRows ?? []).map((r) => [r.id, r]));
+  const staleBefore = Date.now() - PENDING_STALE_MINUTES * 60_000;
+  const pendingState = (m: ReleaseMeta): PriorRelease['state'] => {
+    if (!m.pending || !m.exportRequestId || readyIds.has(m.exportRequestId)) return 'LIVE';
+    const req = reqById.get(m.exportRequestId);
+    if (!req) return 'LIVE'; // purged / unknown — conservative (a Gifsy admin can void it)
+    if (req.status === 'READY' || req.status === 'EXPIRED') return 'LIVE';
+    if (req.status === 'FAILED') return 'FAILED';
+    const lastSign = (req.heartbeatAt ?? req.startedAt ?? req.createdAt).getTime();
+    return lastSign < staleBefore ? 'FAILED' : 'PENDING';
+  };
   const voidBy = new Map<string, string>(
     ((voids ?? []) as Array<{ entityId: string; metadata: unknown }>).map((v) => [v.entityId, String((v.metadata as { reason?: unknown } | null)?.reason ?? '')]),
   );
@@ -241,8 +296,10 @@ export async function loadPriorReleases(db: ReleaseDb, clientId: string, period:
       paid: toPairs(m.paid),
       withheld: toPairs(m.withheld),
       fieldNames: m.fieldNames ?? {},
-      state: voided ? 'VOIDED' : 'LIVE',
+      state: voided ? 'VOIDED' : pendingState(m),
       ...(voided ? { voidReason: voidBy.get(r.id) } : {}),
+      ...(m.formatName ? { formatName: m.formatName } : {}),
+      ...(m.exportRequestId ? { exportRequestId: m.exportRequestId } : {}),
     });
   }
   for (const b of batches ?? []) {
@@ -273,7 +330,9 @@ export async function loadPriorReleases(db: ReleaseDb, clientId: string, period:
  */
 export function findConflicts(priors: PriorRelease[], route: ReleaseRoute, key: string, paysSomething: boolean): PriorRelease[] {
   if (!paysSomething) return [];
-  return priors.filter((p) => p.state === 'LIVE' && classOf(p.route) === classOf(route) && !(p.route === route && p.key === key));
+  return priors.filter(
+    (p) => (p.state === 'LIVE' || p.state === 'PENDING') && classOf(p.route) === classOf(route) && !(p.route === route && p.key === key),
+  );
 }
 
 const IST: Intl.DateTimeFormatOptions = { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' };
@@ -295,7 +354,9 @@ export function describeRelease(p: PriorRelease): string {
   if (p.route === 'directCredit') {
     return `credit batch ${p.batchCode ?? '(unknown)'} (in-portal credit, created on ${when}${who}, ${BATCH_STATUS_WORDS[p.batchStatus ?? ''] ?? (p.batchStatus ?? '').toLowerCase()})`;
   }
-  return `the ${ROUTE_WORDS[p.route]} downloaded on ${when}${who}`;
+  const what = p.route === 'payoutReport' && p.formatName ? `payout report (${p.formatName} format)` : ROUTE_WORDS[p.route];
+  const pending = p.state === 'PENDING' ? ' — still being prepared' : '';
+  return `the ${what} prepared on ${when}${who}${pending}`;
 }
 
 /** The plain refusal for a release of a locked period (names the earlier release + what to do). */
@@ -358,15 +419,26 @@ export async function recordRelease(
   user: JwtPayload,
   preview: ComputePreview,
   route: ReleaseRoute,
-  extra: { batchId?: string; batchCode?: string; exportRequestId?: string | null } = {},
+  extra: {
+    batchId?: string;
+    batchCode?: string;
+    exportRequestId?: string | null;
+    /** The release identity when it is not the run key (the client-format file hash). */
+    key?: string;
+    formatName?: string;
+    /** Extra facts kept on the record (e.g. the client-format file's paid totals). */
+    detail?: Record<string, unknown>;
+  } = {},
 ): Promise<string | null> {
   const run = runReleaseOf(preview, route);
   if (run.paid.size === 0) return null;
-  const key = runKeyOf(preview, route);
+  const key = extra.key ?? runKeyOf(preview, route);
   if (route !== 'directCredit') {
     const priors = await loadPriorReleases(db, user.clientId, preview.period, user);
-    if (priors.some((p) => p.state === 'LIVE' && p.route === route && p.key === key)) return null;
+    if (priors.some((p) => (p.state === 'LIVE' || p.state === 'PENDING') && p.route === route && p.key === key)) return null;
   }
+  // A background build's file release is PENDING until its file is READY (see the header); an instant one is LIVE.
+  const pending = route !== 'directCredit' && !!extra.exportRequestId;
   const created = await db.auditLog.create({
     data: {
       action: 'EXPORT',
@@ -385,11 +457,26 @@ export async function recordRelease(
         ...(extra.batchId ? { batchId: extra.batchId } : {}),
         ...(extra.batchCode ? { batchCode: extra.batchCode } : {}),
         ...(extra.exportRequestId ? { exportRequestId: extra.exportRequestId } : {}),
+        ...(pending ? { pending: true } : {}),
+        ...(extra.formatName ? { formatName: extra.formatName } : {}),
+        ...(extra.detail ? { detail: extra.detail } : {}),
       } as Prisma.InputJsonValue,
     },
     select: { id: true },
   });
   return (created as { id?: string } | null)?.id ?? null;
+}
+
+/**
+ * The Downloads worker marked a release's file READY (kind `onReady`): its PENDING release becomes LIVE for good.
+ * Idempotent (one row per export request). Tenant-checked through the request's own release record.
+ */
+export async function confirmReleaseReady(db: Pick<ReleaseDb, 'auditLog'>, clientId: string, exportRequestId: string): Promise<void> {
+  const already = await db.auditLog.findFirst({ where: { entityType: RELEASE_READY_ENTITY, entityId: exportRequestId }, select: { id: true } });
+  if (already) return;
+  await db.auditLog.create({
+    data: { action: 'APPROVE', entityType: RELEASE_READY_ENTITY, entityId: exportRequestId, metadata: { clientId, exportRequestId } },
+  });
 }
 
 /** The facts of a run the panel needs per path (a preview, or the page's own keys + "does it pay" flags). */
@@ -428,8 +515,9 @@ export async function describeReleases(db: ReleaseDb, user: Pick<JwtPayload, 'cl
       paidOutlets: new Set([...p.paid].map(outletOfPair)).size,
       withheldOutlets: new Set([...p.withheld].map(outletOfPair)).size,
       state: p.state,
-      voidable: p.state === 'LIVE' && p.route !== 'directCredit' && !p.id.startsWith('batch:'),
+      voidable: (p.state === 'LIVE' || p.state === 'PENDING') && p.route !== 'directCredit' && !p.id.startsWith('batch:'),
       ...(p.voidReason ? { voidReason: p.voidReason } : {}),
+      ...(p.formatName ? { formatName: p.formatName } : {}),
     })),
     refused,
   };
@@ -439,9 +527,10 @@ type VoidDb = ReleaseDb & Pick<Prisma.TransactionClient, '$executeRaw'>;
 
 /**
  * GIFSY ADMIN: void a credit-upload / payout-report release that was NOT used to pay anyone. Inside the release lock
- * (same as createBatch / exports). Refused while any credit batch of the credit month — any status, any source — still
- * holds one of its paid (outlet × field) pairs (not reversed in full, net of shortfall): the file looks uploaded, so
- * that batch must be reversed instead. Frees the period AND its withheld pairs. Audited.
+ * (same as createBatch / exports). Refused while any credit batch of the credit month OR its neighbours (month −1 / +1 —
+ * a file can be uploaded under a different month) — any status, any source — still pays one of its OUTLETS on ANY field
+ * (not reversed in full, net of shortfall): the file looks uploaded, so that batch must be reversed instead. Frees the
+ * period AND its withheld pairs. Its prepared file is withdrawn from the Downloads page (audit M3). Audited.
  */
 export async function voidRelease(
   run: <T>(fn: (tx: VoidDb) => Promise<T>) => Promise<T>,
@@ -465,25 +554,38 @@ export async function voidRelease(
     const already = await tx.auditLog.findFirst({ where: { entityType: RELEASE_VOID_ENTITY, entityId: rec.id }, select: { id: true } });
     if (already) throw new BadRequestException('This release is already void.');
     if (!opts.automatic) {
-      // The file / report looks USED when a credit batch of its credit month still pays one of its pairs.
-      const paid = toPairs(m.paid);
+      // The file / report looks USED when a credit batch of its credit month or a neighbour still pays one of its outlets.
+      const outlets = new Set([...toPairs(m.paid)].map(outletOfPair));
       const { creditPeriod } = batchScope(m.period);
+      const months = [shiftMonth(creditPeriod, -1), creditPeriod, shiftMonth(creditPeriod, 1)];
       const batches = await tx.creditBatch.findMany({
-        where: { clientId: user.clientId, period: creditPeriod },
-        select: { id: true, batchCode: true, status: true, rows: true },
+        where: { clientId: user.clientId, period: { in: months } },
+        select: { id: true, batchCode: true, status: true, rows: true, period: true },
         orderBy: { createdAt: 'asc' },
       });
       const net = await netReversed(tx, user.clientId, (batches ?? []).filter((b) => b.status !== 'PENDING_CONFIRM').map((b) => b.id));
       for (const b of batches ?? []) {
-        const hit = [...stillPaid(b, net)].filter((p) => paid.has(p));
-        if (hit.length) {
-          const codes = [...new Set(hit.map(outletOfPair))].sort();
+        const codes = [...new Set([...stillPaid(b, net)].map(outletOfPair).filter((o) => outlets.has(o)))].sort();
+        if (codes.length) {
           const what = m.route === 'payoutReport' ? 'report' : 'file';
           throw new BadRequestException(
-            `This ${what} looks uploaded — batch ${b.batchCode} contains ${codes.length.toLocaleString('en-IN')} of its outlets (${codes.slice(0, 5).join(', ')}${codes.length > 5 ? ', …' : ''}); reverse that batch instead of voiding.`,
+            `This ${what} looks uploaded — batch ${b.batchCode} (${shortMonthLabel(String(b.period ?? creditPeriod))}) contains ${codes.length.toLocaleString('en-IN')} of its outlets (${codes.slice(0, 5).join(', ')}${codes.length > 5 ? ', …' : ''}); reverse that batch instead of voiding.`,
           );
         }
       }
+    }
+    // Withdraw the prepared file (audit M3): a READY file expires now (the Downloads page refuses it; the sweep deletes
+    // it); a build still queued / running is failed so it never becomes downloadable.
+    if (m.exportRequestId) {
+      const now = new Date();
+      await tx.exportRequest.updateMany({
+        where: { id: m.exportRequestId, clientId: user.clientId, status: 'READY' },
+        data: { expiresAt: new Date(now.getTime() - 1000) },
+      });
+      await tx.exportRequest.updateMany({
+        where: { id: m.exportRequestId, clientId: user.clientId, status: { in: ['QUEUED', 'RUNNING'] } },
+        data: { status: 'FAILED', error: 'Withdrawn: this payment file was voided by Gifsy.', finishedAt: now },
+      });
     }
     await tx.auditLog.create({
       data: {

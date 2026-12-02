@@ -1267,7 +1267,7 @@ describe('PointsComputeService — pay a period once (direct credit)', () => {
   it('REFUSED when an earlier credit-upload file / payout report WITHHELD an outlet for KYC (lost for the period)', async () => {
     wire({ records: [{ id: 'r1', actorId: 'u_ops', createdAt: new Date('2026-03-02T06:00:00Z'), metadata: { clientId: 'deoleo', route: 'creditUpload', key: 'pe_x', paid: { cf1: ['O9'] }, withheld: { cf1: ['O2'] } } }] });
     await expect(service.commitCompute(clientAdmin, { period: '2026-02' })).rejects.toThrow(
-      /Feb 2026 has already been paid by the credit-upload file downloaded on 2 Mar 2026 by Ops Person\..*1 outlet of this run \(O2\) was held back for KYC by that release — not paid for Feb 2026, ever\./,
+      /Feb 2026 has already been paid by the credit-upload file prepared on 2 Mar 2026 by Ops Person\..*1 outlet of this run \(O2\) was held back for KYC by that release — not paid for Feb 2026, ever\./,
     );
     expect(mockCredits.createBatch).not.toHaveBeenCalled();
   });

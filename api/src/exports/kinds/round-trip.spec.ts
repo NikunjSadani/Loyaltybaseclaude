@@ -215,3 +215,39 @@ describe('export kinds — queued round trip (store RAW → reload → parse onc
     }
   }
 });
+
+// ── onReady (pay a period once — audit H3): the worker calls a kind's READY hook ONLY once the file is stored + READY ──
+describe('export kinds — onReady hook', () => {
+  const kindWith = (onReady: jest.Mock): AnyExportKind => ({ ...EXPORT_KINDS.get('points-preview-report')!, onReady });
+
+  it('is called once, after READY, with the request id', async () => {
+    const onReady = jest.fn(async () => undefined);
+    const h = harness(kindWith(onReady));
+    await h.svc.request(CLIENT_ADMIN, 'points-preview-report', { period: '2026-10' }, REQ);
+    await expect(h.processor.processClaimed({ ...h.rows[0], status: 'RUNNING', claimToken: 'tok', attempts: 1 } as ExportRequest)).resolves.toBe('finished');
+    expect(h.prisma.exportRequest.updateMany.mock.calls.at(-1)![0].data.status).toBe('READY');
+    expect(onReady).toHaveBeenCalledTimes(1);
+    expect((onReady.mock.calls[0] as unknown[])[0]).toMatchObject({ requestId: 'r0', clientId: 'bajaj' });
+  });
+
+  it('is NOT called when the build fails or the finish is superseded; a throwing hook never fails the file', async () => {
+    const onReady = jest.fn(async () => undefined);
+    const failing = harness(kindWith(onReady));
+    failing.run.mockRejectedValueOnce(new Error('boom'));
+    await failing.svc.request(CLIENT_ADMIN, 'points-preview-report', { period: '2026-10' }, REQ);
+    await failing.processor.processClaimed({ ...failing.rows[0], status: 'RUNNING', claimToken: 'tok', attempts: 1 } as ExportRequest);
+    expect(onReady).not.toHaveBeenCalled();
+
+    const superseded = harness(kindWith(onReady));
+    superseded.prisma.exportRequest.updateMany.mockResolvedValue({ count: 0 }); // another attempt owns the row now
+    await superseded.svc.request(CLIENT_ADMIN, 'points-preview-report', { period: '2026-10' }, REQ);
+    await expect(
+      superseded.processor.processClaimed({ ...superseded.rows[0], status: 'RUNNING', claimToken: 'tok', attempts: 1 } as ExportRequest),
+    ).resolves.toBe('superseded');
+    expect(onReady).not.toHaveBeenCalled();
+
+    const throwing = harness(kindWith(jest.fn(async () => { throw new Error('hook down'); })));
+    await throwing.svc.request(CLIENT_ADMIN, 'points-preview-report', { period: '2026-10' }, REQ);
+    await expect(throwing.processor.processClaimed({ ...throwing.rows[0], status: 'RUNNING', claimToken: 'tok', attempts: 1 } as ExportRequest)).resolves.toBe('finished');
+  });
+});

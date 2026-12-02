@@ -385,6 +385,22 @@ One payment per period. The engine has three money paths — **in-portal credit*
   payout-report area says: "Downloading the payout report records it as this period's payment. Send it for approval only
   when the data is final; to correct it later a Gifsy admin must void it."
 
+### 3f-bis. Fix round 3 (2026-12-02) — PENDING releases, void hardening
+
+- **PENDING until READY (audit H3).** A file release made by a background build is recorded `pending` with its
+  `exportRequestId`; it already locks the period, and becomes LIVE when the Downloads worker marks the file READY (kind
+  `onReady` → `POINTS_ENGINE_RELEASE_READY`, entityId = the export request). Read state when not confirmed: request
+  READY / EXPIRED → LIVE; FAILED → FAILED (never locks); QUEUED / RUNNING with no heartbeat for 30 min → FAILED; request
+  row gone → LIVE (conservative, voidable). The kind also auto-voids its record when writing the file fails, and
+  `writeWorkbook` rejects on a destination error.
+- **Void (audit M3 / M4).** Also refused when a batch of the credit month OR its neighbours (−1 / +1) pays any of the
+  release's outlets on ANY field. A void withdraws the prepared file (READY → expires now; queued / running → FAILED).
+- **Refusals inside kinds** (filtered run, tracker refusals) are Downloads-page refusals (plain words, 409); the route
+  still answers 400 before queuing.
+- **Releases refresh (audit L2)** sends the run's exact paid pairs (KYC "held back" lines kept) and runs again when a
+  queued file reaches READY (the page polls the export request).
+- Panel / refusal wording: "the <file> prepared on <date> by <who>"; Gifsy staff are "Gifsy team" to client admins.
+
 ### 3g. Client-format payout report — Bajaj (owner decision 2026-12-02, TENANT-SCOPED)
 
 - **Switch:** a tenant with a `payoutTracker` ProgramSetting row (any object value — enabled or paused; Bajaj today)
@@ -404,6 +420,18 @@ One payment per period. The engine has three money paths — **in-portal credit*
 - **Standard report for these tenants:** the `points-payout-report` kind refuses a client-format tenant's month (it is
   not their payment file); the same layout is offered as **"Download working file (internal)"**
   (`GET …/payout-working-file`, kind `points-payout-working`) — for checking only: never a release, no money gates.
+- **Round 3 (owner decisions 2026-12-02):** the payment file is REFUSED while the tracker holds back ANY outlet for a
+  data problem or puts one on the Exceptions sheet (D1) — KYC-withheld outlets are not a block. The Compute page
+  pre-checks it (`POST …/payout-tracker/check`): blockers, data notes (client + internal), the reconciliation
+  "Preview ₹X (already excludes ₹Y not payable for KYC) − ₹Z not on the file (…) → file ₹W" (exact: engine payouts are
+  whole ₹, so no rounding difference; preview totals count OK rows only, so KYC-withheld ₹ is already outside them on
+  the new engine) and whether a different file already paid the month. Release identity = the FILE hash (payoutKey +
+  outlet → Total Payout / Final Points per sheet). Refused when the month is not CLOSED (provisional) regardless of the
+  Sales Import switch. The payment file's About sheet / summary name the month (no "current figures" / "this month"),
+  states the rules actually used (name, version, effective date) and "Sales team (SM/ASM/SO/ISR) shows current
+  assignments as of <date>"; the daily email attachment is unchanged (D2). An ops heads-up with the data notes is sent
+  like the email path. The working file opens with "Internal working file — not a payment file". Format name comes from
+  the server (no client name in the frontend).
 - **Closed past month — column meanings** (the tracker was built for the current month):
   - Status / About: a CLOSED month prints "FINAL — <month> is closed." (never the PROVISIONAL banner); "Sales up to"
     = that month's last invoice day.

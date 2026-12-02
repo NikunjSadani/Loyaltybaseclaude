@@ -54,6 +54,7 @@ function db(opts: {
   batches?: Array<Record<string, unknown>>;
   reversals?: Array<Record<string, unknown>>;
   users?: Array<{ id: string; name: string; role?: string }>;
+  requests?: Array<Record<string, unknown>>;
 } = {}) {
   return {
     auditLog: {
@@ -68,6 +69,10 @@ function db(opts: {
     creditBatch: { findMany: jest.fn(async (_a: { where: unknown }) => opts.batches ?? []) },
     creditReversal: { findMany: jest.fn(async (_a: { where: unknown }) => opts.reversals ?? []) },
     user: { findMany: jest.fn(async () => opts.users ?? [{ id: 'u1', name: 'Priya', role: 'CLIENT_ADMIN' }]) },
+    exportRequest: {
+      findMany: jest.fn(async (_a: { where: unknown }) => opts.requests ?? []),
+      updateMany: jest.fn(async (_a: unknown) => ({ count: 1 })),
+    },
     $executeRaw: jest.fn(async () => 0),
   };
 }
@@ -109,7 +114,7 @@ describe('STRICT findConflicts — after the first release the period is locked 
 describe('refusalMessage (plain, names the earlier release, date, who, and what to do)', () => {
   it('earlier file → void path (not used for payment)', () => {
     expect(refusalMessage([prior({})], '2026-11', 'directCredit')).toBe(
-      'Nov 2026 has already been paid by the credit-upload file downloaded on 2 Dec 2026 by Priya. A period is paid only once, so this in-portal credit is refused. ' +
+      'Nov 2026 has already been paid by the credit-upload file prepared on 2 Dec 2026 by Priya. A period is paid only once, so this in-portal credit is refused. ' +
         'If that credit-upload file was not used to pay anyone, a Gifsy admin can void it on the Compute page (with a reason); then run the period again.',
     );
   });
@@ -225,7 +230,7 @@ describe('describeReleases (preview panel)', () => {
     const d = db({ records: [{ id: 'r1', metadata: { clientId: 'bajaj', route: 'creditUpload', key: 'pe_old', paid: { cf1: ['A'] }, withheld: { cf1: ['W'] } } }] });
     const v = (await describeReleases(d as never, admin, runFactsOf(preview([pts('B', 10), pay('A', 100)]))))!;
     expect(v.items).toEqual([
-      expect.objectContaining({ id: 'r1', route: 'creditUpload', paidOutlets: 1, withheldOutlets: 1, state: 'LIVE', voidable: true, what: 'the credit-upload file downloaded on 2 Dec 2026 by Priya' }),
+      expect.objectContaining({ id: 'r1', route: 'creditUpload', paidOutlets: 1, withheldOutlets: 1, state: 'LIVE', voidable: true, what: 'the credit-upload file prepared on 2 Dec 2026 by Priya' }),
     ]);
     // Strict: B was never paid, but the POINTS paths are locked anyway; the PAYOUT path (other class) is free.
     expect(Object.keys(v.refused).sort()).toEqual(['creditUpload', 'directCredit']);
@@ -239,7 +244,8 @@ describe('voidRelease (GIFSY ADMIN, reasoned, in the release lock, refused when 
     d.auditLog.findFirst.mockResolvedValueOnce(rec({ route: 'payoutReport', key: 'pp_a', paid: { cf_p: ['A'] } })).mockResolvedValueOnce(null);
     await expect(voidRelease(inTx(d), gifsy, 'r1', '  not used for payment — data was wrong  ')).resolves.toEqual({ voided: true });
     expect(d.$executeRaw).toHaveBeenCalled(); // the per-(tenant, credit month) lock
-    expect(d.creditBatch.findMany.mock.calls[0][0].where).toEqual({ clientId: 'bajaj', period: '2026-11' }); // ANY source / status
+    // ANY source / status, the credit month AND its neighbours (a file can be uploaded under another month).
+    expect(d.creditBatch.findMany.mock.calls[0][0].where).toEqual({ clientId: 'bajaj', period: { in: ['2026-10', '2026-11', '2026-12'] } });
     expect(d.auditLog.create.mock.calls[0][0]).toMatchObject({
       data: { action: 'REJECT', entityType: RELEASE_VOID_ENTITY, entityId: 'r1', actorId: 'g1', metadata: { reason: 'not used for payment — data was wrong', automatic: false } },
     });
@@ -249,7 +255,7 @@ describe('voidRelease (GIFSY ADMIN, reasoned, in the release lock, refused when 
       const d = db({ batches: [{ id: 'bu', batchCode: 'CB-2026-11-007', status, rows: [{ outletId: 'A', fieldId: 'cf1', amount: 200 }] }] });
       d.auditLog.findFirst.mockResolvedValueOnce(rec({ route: 'creditUpload', paid: { cf1: ['A', 'B'] } })).mockResolvedValueOnce(null);
       await expect(voidRelease(inTx(d), gifsy, 'r1', 'not used for payment at all')).rejects.toThrow(
-        'This file looks uploaded — batch CB-2026-11-007 contains 1 of its outlets (A); reverse that batch instead of voiding.',
+        'This file looks uploaded — batch CB-2026-11-007 (Nov 2026) contains 1 of its outlets (A); reverse that batch instead of voiding.',
       );
       expect(d.auditLog.create).not.toHaveBeenCalled();
     }
@@ -281,3 +287,80 @@ describe('voidRelease (GIFSY ADMIN, reasoned, in the release lock, refused when 
     expect(d.auditLog.create.mock.calls[0][0]).toMatchObject({ data: { metadata: { automatic: true, reason: BUILD_FAILED_VOID_REASON } } });
   });
 });
+
+// ── audit H3: a file release is PENDING until its file is READY; a failed / stuck build never locks the period ──────
+describe('PENDING file releases', () => {
+  const rec = (id: string, exportRequestId: string) => ({
+    id, metadata: { clientId: 'bajaj', route: 'creditUpload', key: `k_${id}`, paid: { cf1: ['A'] }, pending: true, exportRequestId },
+  });
+  const fresh = new Date(Date.now() - 60_000);
+  const stale = new Date(Date.now() - 2 * 60 * 60_000);
+
+  it('state from the build: READY row / EXPIRED / READY request → LIVE; FAILED → FAILED; running → PENDING; stuck → FAILED; gone → LIVE', async () => {
+    const d = db({
+      records: [rec('r1', 'e1'), rec('r2', 'e2'), rec('r3', 'e3'), rec('r4', 'e4'), rec('r5', 'e5'), rec('r6', 'e6'), rec('r7', 'e7')],
+      requests: [
+        { id: 'e2', status: 'READY', createdAt: stale, startedAt: stale, heartbeatAt: stale },
+        { id: 'e3', status: 'EXPIRED', createdAt: stale, startedAt: stale, heartbeatAt: stale },
+        { id: 'e4', status: 'FAILED', createdAt: fresh, startedAt: fresh, heartbeatAt: fresh },
+        { id: 'e5', status: 'RUNNING', createdAt: stale, startedAt: stale, heartbeatAt: fresh },
+        { id: 'e6', status: 'RUNNING', createdAt: stale, startedAt: stale, heartbeatAt: stale },
+        // e7: purged / unknown
+      ],
+    });
+    d.auditLog.findMany.mockImplementation(async (a: { where: { entityType: string; entityId?: unknown } }) =>
+      a.where.entityType === RELEASE_ENTITY
+        ? ['r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7'].map((i) => ({ actorId: 'u1', createdAt: new Date('2026-12-02T06:00:00Z'), ...rec(i, `e${i.slice(1)}`) }))
+        : a.where.entityType === 'POINTS_ENGINE_RELEASE_READY'
+          ? [{ entityId: 'e1', metadata: null }]
+          : [],
+    );
+    const by = new Map((await loadPriorReleases(d as never, 'bajaj', '2026-11', admin)).map((p) => [p.id, p.state]));
+    expect(Object.fromEntries(by)).toEqual({ r1: 'LIVE', r2: 'LIVE', r3: 'LIVE', r4: 'FAILED', r5: 'PENDING', r6: 'FAILED', r7: 'LIVE' });
+    expect(d.exportRequest.findMany.mock.calls[0][0].where).toMatchObject({ clientId: 'bajaj' });
+  });
+
+  it('a PENDING release already locks the period (two builds can never both pay); a FAILED one never does', () => {
+    const pend = prior({ state: 'PENDING' });
+    expect(findConflicts([pend], 'creditUpload', 'pe_new', true)).toHaveLength(1);
+    expect(refusalMessage([pend], '2026-11', 'creditUpload')).toContain('prepared on 2 Dec 2026 by Priya — still being prepared.');
+    expect(findConflicts([prior({ state: 'FAILED' })], 'creditUpload', 'pe_new', true)).toEqual([]);
+  });
+
+  it('a background build records PENDING (with its export request); an instant one LIVE; the READY hook is idempotent', async () => {
+    const d = db();
+    await recordRelease(d as never, admin, preview([pts('A', 10)]), 'creditUpload', { exportRequestId: 'exp-1' });
+    expect(d.auditLog.create.mock.calls[0][0]).toMatchObject({ data: { metadata: { pending: true, exportRequestId: 'exp-1' } } });
+    const d2 = db();
+    await recordRelease(d2 as never, admin, preview([pts('A', 10)]), 'creditUpload');
+    expect((d2.auditLog.create.mock.calls[0][0] as { data: { metadata: Record<string, unknown> } }).data.metadata.pending).toBeUndefined();
+    const { confirmReleaseReady } = await import('./points-compute-releases');
+    const d3 = db();
+    d3.auditLog.findFirst.mockResolvedValueOnce(null).mockResolvedValueOnce({ id: 'x' });
+    await confirmReleaseReady(d3 as never, 'bajaj', 'exp-1');
+    await confirmReleaseReady(d3 as never, 'bajaj', 'exp-1');
+    expect(d3.auditLog.create).toHaveBeenCalledTimes(1);
+    expect(d3.auditLog.create.mock.calls[0][0]).toMatchObject({ data: { entityType: 'POINTS_ENGINE_RELEASE_READY', entityId: 'exp-1' } });
+  });
+});
+
+describe('void — neighbour months + the prepared file is withdrawn (audit M3 / M4)', () => {
+  const rec = (metadata: Record<string, unknown>) => ({ id: 'r1', metadata: { clientId: 'bajaj', period: '2026-11', ...metadata } });
+  it('a batch of a NEIGHBOUR month paying one of its outlets on ANY field refuses the void, naming the batch + month', async () => {
+    const d = db({ batches: [{ id: 'bn', batchCode: 'CB-2026-12-002', status: 'CONFIRMED', period: '2026-12', rows: [{ outletId: 'A', fieldId: 'other_field', amount: 5 }] }] });
+    d.auditLog.findFirst.mockResolvedValueOnce(rec({ route: 'creditUpload', paid: { cf1: ['A'] } })).mockResolvedValueOnce(null);
+    await expect(voidRelease(inTx(d), gifsy, 'r1', 'not used for payment at all')).rejects.toThrow(
+      'This file looks uploaded — batch CB-2026-12-002 (Dec 2026) contains 1 of its outlets (A); reverse that batch instead of voiding.',
+    );
+  });
+  it('a void withdraws its file: READY → expires now; a build still queued / running → FAILED', async () => {
+    const d = db();
+    d.auditLog.findFirst.mockResolvedValueOnce(rec({ route: 'payoutReport', paid: { cf_p: ['A'] }, exportRequestId: 'exp-7' })).mockResolvedValueOnce(null);
+    await voidRelease(inTx(d), gifsy, 'r1', 'not used for payment at all');
+    const calls = d.exportRequest.updateMany.mock.calls.map((c) => c[0]) as Array<{ where: { status: unknown }; data: Record<string, unknown> }>;
+    expect(calls[0]).toMatchObject({ where: { id: 'exp-7', clientId: 'bajaj', status: 'READY' } });
+    expect((calls[0].data.expiresAt as Date).getTime()).toBeLessThan(Date.now());
+    expect(calls[1]).toMatchObject({ where: { id: 'exp-7', clientId: 'bajaj', status: { in: ['QUEUED', 'RUNNING'] } }, data: { status: 'FAILED' } });
+  });
+});
+

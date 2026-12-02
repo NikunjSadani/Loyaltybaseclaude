@@ -147,6 +147,10 @@ Sales Import, the run unfiltered, and after the first download the month is lock
 standard engine layout stays available as **"Download working file (internal)"** (`points-payout-working`) — never a
 payment record. Column meanings for a closed past month: see §3g of the engine design doc.
 
+Round 3 (2026-12-02): the payment file is refused while any outlet is held back / on the Exceptions sheet (the Compute
+page lists them first); its About sheet uses month-named wording + the real rule versions + a sales-team-as-of note
+(`generateTrackerPack(…, { paymentFile })`); the daily email workbook is unchanged.
+
 ## 10. Known traps
 
 - **Staging "already-done":** a run row from an earlier (old-code) run blocks today's send. 2026-11-27: the first test

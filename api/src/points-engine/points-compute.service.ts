@@ -1082,14 +1082,15 @@ export class PointsComputeService {
    */
   releasesStatus(
     user: JwtPayload,
-    q: { period: string; sourceKey: string; payoutKey: string; paysPoints: boolean; paysPayout: boolean; filtered: boolean },
+    q: { period: string; sourceKey: string; payoutKey: string; pointsPaid: string[]; payoutPaid: string[]; filtered: boolean },
   ): Promise<ComputeReleasesView | undefined> {
-    const some = (yes: boolean) => ({ paid: new Set(yes ? ['*'] : []), withheld: new Set<string>(), fieldNames: {} });
+    // The exact paid pairs (not a placeholder) so the "held back for KYC … not paid, ever" lines stay in the refusal.
+    const run = (pairs: string[]) => ({ paid: new Set(pairs), withheld: new Set<string>(), fieldNames: {} });
     const facts: RunFacts = {
       period: q.period,
       filtered: q.filtered,
-      points: { key: q.sourceKey, run: some(q.paysPoints) },
-      payout: { key: q.payoutKey, run: some(q.paysPayout) },
+      points: { key: q.sourceKey, run: run(q.pointsPaid) },
+      payout: { key: q.payoutKey, run: run(q.payoutPaid) },
     };
     return describeReleases(this.prisma, user, facts);
   }

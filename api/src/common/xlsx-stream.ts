@@ -146,8 +146,19 @@ export function createXlsxStreamWriter(dest: Writable): XlsxStreamWriter {
       finished = true;
       total = rowCount;
       await new Promise<void>((resolve, reject) => {
-        dest.once('error', reject);
-        dest.end(bytes, () => resolve());
+        const d = dest as Writable & { destroyed?: boolean };
+        if (d.destroyed) {
+          reject(new Error('xlsx-stream: destination closed'));
+          return;
+        }
+        const onError = (e: Error) => reject(e);
+        dest.once('error', onError);
+        // The end callback receives the write error on failure (Node ≥ 15) — never resolve a file that did not land.
+        dest.end(bytes, (err?: Error | null) => {
+          dest.off('error', onError);
+          if (err) reject(err);
+          else resolve();
+        });
       });
     },
   };
