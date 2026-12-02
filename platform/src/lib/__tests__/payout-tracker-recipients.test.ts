@@ -1,89 +1,133 @@
 /**
- * Daily payout-tracker email — paste extraction, add plans, review diff, header summary.
+ * Daily payout-tracker email — paste extraction, add/remove plans, review, re-apply, header summary.
  * Run: npx vitest run src/lib/__tests__/payout-tracker-recipients.test.ts
  */
 import { describe, it, expect } from 'vitest';
 import {
-  applyPlan, diffLists, extractAddresses, formatDays, planAdd, trackerSummary,
+  applyAdd, applyRemove, buildReview, extractAddresses, formatDays, isValidTrackerEmail, normaliseEmail,
+  planAdd, planRemove, reapplyChanges, trackerSummary,
 } from '../payout-tracker-recipients';
 
-describe('extractAddresses', () => {
-  it("Outlook paste incl. a display name wrapped across lines (the owner's paste)", () => {
-    const text = 'Rahul Sharma <Rahul.Sharma@bajajconsumer.com>; Isha \nArora <Isha.arora@bajajconsumer.com>; Vikas Kumar\n<vikas.kumar@bajajconsumer.com>;';
-    expect(extractAddresses(text)).toEqual({
-      addresses: ['rahul.sharma@bajajconsumer.com', 'isha.arora@bajajconsumer.com', 'vikas.kumar@bajajconsumer.com'],
-      invalid: [],
-      repeated: [],
-    });
-  });
+const none = { invalid: [], repeated: [], ignoredNames: [] };
 
-  it('Outlook names with a comma (quoted or not) and Windows line breaks', () => {
-    const text = '"Arora, Isha" <isha@b.com>;\r\nKumar, Vikas <vikas@b.com>; mailto:ravi@b.com';
-    expect(extractAddresses(text).addresses).toEqual(['isha@b.com', 'vikas@b.com', 'ravi@b.com']);
-    expect(extractAddresses(text).invalid).toEqual([]);
-  });
-
-  it('plain comma / semicolon / newline / space lists, trimmed and lower-cased', () => {
-    expect(extractAddresses(' A@b.com, c@d.co ;e@f.in\ng@h.org  i@j.net').addresses)
-      .toEqual(['a@b.com', 'c@d.co', 'e@f.in', 'g@h.org', 'i@j.net']);
-  });
-
-  it('one per line with blank lines', () => {
-    expect(extractAddresses('a@b.com\n\n\nc@d.com\n').addresses).toEqual(['a@b.com', 'c@d.com']);
-  });
-
-  it('repeats inside the paste are added once and reported', () => {
-    expect(extractAddresses('a@b.com; A@B.com; X <a@b.com>')).toEqual({ addresses: ['a@b.com'], invalid: [], repeated: ['a@b.com'] });
-  });
-
-  it('lists every invalid entry verbatim (bad address, no-@ entry, bad angle address) — nothing dropped silently', () => {
-    const r = extractAddresses('good@b.com; not-an-email; x@y; Isha Arora <isha.arora@>; foo, bar@baz.com, ravi.bajaj.com');
-    expect(r.addresses).toEqual(['good@b.com', 'bar@baz.com']);
-    expect(r.invalid).toEqual(['not-an-email', 'x@y', 'Isha Arora <isha.arora@>', 'foo', 'ravi.bajaj.com']);
-  });
-
-  it('strips wrapping brackets / trailing punctuation around a bare address', () => {
-    expect(extractAddresses('(a@b.com). [c@d.com]').addresses).toEqual(['a@b.com', 'c@d.com']);
-  });
-
-  it('empty / whitespace-only → nothing', () => {
-    expect(extractAddresses('  \n ; , ')).toEqual({ addresses: [], invalid: [], repeated: [] });
+describe('extractAddresses — exact outputs', () => {
+  it.each<[string, string, { addresses: string[]; invalid?: string[]; repeated?: string[]; ignoredNames?: string[] }]>([
+    ["owner's Outlook paste with a display name wrapped across lines",
+      'Rahul Sharma <Rahul.Sharma@bajajconsumer.com>; Isha \nArora <Isha.arora@bajajconsumer.com>; Vikas Kumar\n<vikas.kumar@bajajconsumer.com>;',
+      { addresses: ['rahul.sharma@bajajconsumer.com', 'isha.arora@bajajconsumer.com', 'vikas.kumar@bajajconsumer.com'] }],
+    ['Outlook names with a comma (quoted or not) + CRLF + mailto',
+      '"Arora, Isha" <isha@b.com>;\r\nKumar, Vikas <vikas@b.com>; mailto:ravi@b.com',
+      { addresses: ['isha@b.com', 'vikas@b.com', 'ravi@b.com'] }],
+    ['plain comma / semicolon / newline / space lists',
+      ' A@b.com, c@d.co ;e@f.in\ng@h.org  i@j.net',
+      { addresses: ['a@b.com', 'c@d.co', 'e@f.in', 'g@h.org', 'i@j.net'] }],
+    ['one per line with blank lines', 'a@b.com\n\n\nc@d.com\n', { addresses: ['a@b.com', 'c@d.com'] }],
+    // MED-1
+    ['[mailto:…] and (mailto:…) are unwrapped', '[mailto:a@b.com]; (mailto:C@D.com) <mailto:e@f.com>',
+      { addresses: ['a@b.com', 'c@d.com', 'e@f.com'] }],
+    // MED-2
+    ['a host name with no @ before an angle address is INVALID, not part of the name', 'rahul.x.com, Sita <s@x.com>',
+      { addresses: ['s@x.com'], invalid: ['rahul.x.com'] }],
+    // MED-3
+    ['Name (address); Name (address)', 'Rahul Jain (rahul@x.com); Sita Rao (sita@x.com)',
+      { addresses: ['rahul@x.com', 'sita@x.com'] }],
+    ['address (Name)', 'rahul@x.com (Rahul Jain)\nsita@x.com (Sita Rao)', { addresses: ['rahul@x.com', 'sita@x.com'] }],
+    ['Excel rows: Name<TAB>address', 'Rahul Jain\trahul@x.com\nSita Rao\tsita@x.com\n', { addresses: ['rahul@x.com', 'sita@x.com'] }],
+    ['an "@" inside a display name', 'Rahul @ Bajaj <r@x.com>', { addresses: ['r@x.com'] }],
+    ['Excel with a header row → the header words are ignored as names', 'Name\tEmail\nRahul\trahul@x.com',
+      { addresses: ['rahul@x.com'], ignoredNames: ['Name Email'] }],
+    ['a name with no address is listed as ignored, never invalid', 'Isha Arora; a@b.com; Ravi Kumar',
+      { addresses: ['a@b.com'], ignoredNames: ['Isha Arora', 'Ravi Kumar'] }],
+    ['words before a comma, then a bare address → ignored names', 'foo, bar@baz.com', { addresses: ['bar@baz.com'], ignoredNames: ['foo'] }],
+    // duplicates
+    ['repeats inside the paste are added once and reported', 'a@b.com; A@B.com; X <a@b.com>', { addresses: ['a@b.com'], repeated: ['a@b.com'] }],
+    ["'x@y' <x@y> is ONE address, not a repeat", "'x@y.com' <x@y.com>; z@y.com", { addresses: ['x@y.com', 'z@y.com'] }],
+    ['x@y<mailto:x@y> is ONE address, not a repeat', 'x@y.com<mailto:x@y.com>', { addresses: ['x@y.com'] }],
+    // invalid
+    ['every invalid entry listed verbatim, once each', 'good@b.com; x@y; x@y; Isha Arora <isha.arora@>; ravi.bajaj.com; a..b@c.com',
+      { addresses: ['good@b.com'], invalid: ['x@y', 'Isha Arora <isha.arora@>', 'ravi.bajaj.com', 'a..b@c.com'] }],
+    ['wrapping punctuation around a bare address', '(a@b.com). [c@d.com]', { addresses: ['a@b.com', 'c@d.com'] }],
+    ['an unterminated quote ends at ";" / "<" and never swallows the next address', '"Arora, Isha <isha@b.com>; "Ravi\nr@b.com',
+      { addresses: ['isha@b.com', 'r@b.com'] }],
+    ['zero-width characters are stripped', '​a@b.com‍; c﻿@d.com', { addresses: ['a@b.com', 'c@d.com'] }],
+    ['empty / separators only', '  \n ; , ', { addresses: [] }],
+  ])('%s', (_name, text, expected) => {
+    expect(extractAddresses(text)).toEqual({ ...none, ...expected });
   });
 });
 
-describe('planAdd / applyPlan', () => {
+describe('isValidTrackerEmail (mirror of the API rule)', () => {
+  it.each(['Sunil.Kumar1@bajajconsumer.com', 'Rahul.K@bajajconsumer.com', 'ops+tracker@gifsy.in', 'x@mail.bajajconsumer.co.in', "o'neil@b.com"])(
+    'accepts %s', (e) => expect(isValidTrackerEmail(e)).toBe(true),
+  );
+  it.each(['a,b@x.com', 'a;b@x.com', '"a"@x.com', 'a(b)@x.com', 'mailto:a@x.com', 'a\u0007@x.com', 'a..b@x.com', 'a.@x.com', '.a@x.com', 'a@x'])(
+    'rejects %s', (e) => expect(isValidTrackerEmail(e)).toBe(false),
+  );
+  it('normalises zero-width + case + spaces', () => expect(normaliseEmail(' ​A@B.com﻿ ')).toBe('a@b.com'));
+});
+
+describe('planAdd / applyAdd', () => {
   const to = ['a@b.com', 'b@b.com'];
   const cc = ['c@b.com'];
 
-  it('To: new ones added, existing skipped, a CC address moves to To', () => {
-    const plan = planAdd('a@b.com; new@b.com; c@b.com; bad', 'to', to, cc);
-    expect(plan).toMatchObject({ toAdd: ['new@b.com', 'c@b.com'], alreadyPresent: ['a@b.com'], movedFromCc: ['c@b.com'], invalid: ['bad'] });
-    expect(applyPlan(plan, 'to', to, cc)).toEqual({ to: ['a@b.com', 'b@b.com', 'new@b.com', 'c@b.com'], cc: [] });
+  it('To: new ones added, existing skipped, a CC address moves to To, invalid + names reported', () => {
+    const plan = planAdd('a@b.com; new@b.com; c@b.com; bad@x; Just A Name', 'to', to, cc);
+    expect(plan).toMatchObject({ toAdd: ['new@b.com', 'c@b.com'], alreadyPresent: ['a@b.com'], movedFromCc: ['c@b.com'], invalid: ['bad@x'], ignoredNames: ['Just A Name'] });
+    expect(applyAdd(plan, 'to', to, cc)).toEqual({ to: ['a@b.com', 'b@b.com', 'new@b.com', 'c@b.com'], cc: [] });
   });
 
   it('CC: an address already in To is skipped (one list only)', () => {
     const plan = planAdd('a@b.com, c@b.com, d@b.com', 'cc', to, cc);
     expect(plan).toMatchObject({ toAdd: ['d@b.com'], alreadyPresent: ['c@b.com'], alreadyInTo: ['a@b.com'] });
-    expect(applyPlan(plan, 'cc', to, cc)).toEqual({ to, cc: ['c@b.com', 'd@b.com'] });
+    expect(applyAdd(plan, 'cc', to, cc)).toEqual({ to, cc: ['c@b.com', 'd@b.com'] });
   });
 
-  it('a 78-of-80 overlap paste reports 78 already on the list', () => {
+  it('a 78-of-80 overlap paste reports exactly which 78 are already on the list', () => {
     const existing = Array.from({ length: 300 }, (_, i) => `u${i}@b.com`);
     const paste = [...existing.slice(0, 78), 'n1@b.com', 'n2@b.com'].map((e, i) => `Person ${i} <${e.toUpperCase()}>`).join('; ');
     const plan = planAdd(paste, 'to', existing, []);
-    expect(plan.alreadyPresent).toHaveLength(78);
+    expect(plan.alreadyPresent).toEqual(existing.slice(0, 78));
     expect(plan.toAdd).toEqual(['n1@b.com', 'n2@b.com']);
   });
 });
 
-describe('diffLists', () => {
-  it('added / removed per list', () => {
-    expect(diffLists({ to: ['a', 'b'], cc: ['c'] }, { to: ['a', 'd'], cc: ['c', 'b'] })).toEqual({
-      added: { to: ['d'], cc: ['b'] }, removed: { to: ['b'], cc: [] }, changed: true,
+describe('planRemove / applyRemove (bulk remove)', () => {
+  it('matched → removed; not on this list → listed (and whether it is on the other list); invalid + names reported', () => {
+    const to = ['a@b.com', 'b@b.com', 'c@b.com'];
+    const cc = ['d@b.com'];
+    const plan = planRemove('A <A@b.com>; c@b.com; d@b.com; zz@b.com; bad@x; Some Name', 'to', to, cc);
+    expect(plan).toEqual({
+      kind: 'remove', toRemove: ['a@b.com', 'c@b.com'], notOnList: ['d@b.com', 'zz@b.com'], onOtherList: ['d@b.com'],
+      invalid: ['bad@x'], repeated: [], ignoredNames: ['Some Name'],
+    });
+    expect(applyRemove(plan, 'to', to, cc)).toEqual({ to: ['b@b.com'], cc: ['d@b.com'] });
+  });
+  it('remove from CC', () => {
+    const plan = planRemove('d@b.com', 'cc', ['a@b.com'], ['d@b.com', 'e@b.com']);
+    expect(applyRemove(plan, 'cc', ['a@b.com'], ['d@b.com', 'e@b.com'])).toEqual({ to: ['a@b.com'], cc: ['e@b.com'] });
+  });
+});
+
+describe('buildReview — from the current draft', () => {
+  it('added / removed per list; moves shown as moves (not add + remove)', () => {
+    expect(buildReview({ to: ['a', 'b'], cc: ['c'] }, { to: ['a', 'c', 'd'], cc: ['b'] })).toEqual({
+      added: { to: ['d'], cc: [] }, removed: { to: [], cc: [] }, movedToTo: ['c'], movedToCc: ['b'], changed: true,
     });
   });
-  it('unchanged → changed false', () => {
-    expect(diffLists({ to: ['a'], cc: [] }, { to: ['a'], cc: [] }).changed).toBe(false);
+  it('an order-only difference is NOT a change', () => {
+    expect(buildReview({ to: ['a', 'b'], cc: ['c'] }, { to: ['b', 'a'], cc: ['c'] }).changed).toBe(false);
+  });
+  it('a move undone (back to where it was) is no change', () => {
+    expect(buildReview({ to: ['a'], cc: ['c'] }, { to: ['a'], cc: ['c'] }).changed).toBe(false);
+  });
+});
+
+describe('reapplyChanges (after a 409)', () => {
+  it('my adds / removes / moves land on top of the fresh lists; others’ changes are kept', () => {
+    const loaded = { to: ['a', 'b'], cc: ['c'] };
+    const draft = { to: ['a', 'c', 'mine'], cc: [] }; // removed b, moved c to To, added mine
+    const fresh = { to: ['a', 'b', 'theirs'], cc: ['c', 'theirs-cc'] }; // someone else added theirs + theirs-cc
+    expect(reapplyChanges(loaded, draft, fresh)).toEqual({ to: ['a', 'theirs', 'mine', 'c'], cc: ['theirs-cc'] });
   });
 });
 

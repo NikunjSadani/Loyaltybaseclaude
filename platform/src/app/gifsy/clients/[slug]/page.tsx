@@ -604,8 +604,9 @@ function ClientConfigEditor({ initialConfig }: { initialConfig: ClientConfig }) 
       </Section>
 
       {/* Daily payout-tracker email — the client's To / CC lists (GET/PUT /api/gifsy/clients/:slug/payout-tracker…).
-          Schedule + on/off are read-only here (Gifsy tech team). API-enforced (tenancy:read / tenancy:write + staff
-          tenant grant). keepMounted: staged edits survive a collapse. Deep link: /gifsy/clients/<slug>#payout-tracker-email. */}
+          Schedule + on/off are read-only here (Gifsy tech team). API-enforced: GIFSY_ADMIN edits; GIFSY_STAFF read-only
+          (tenancy:read + tenant grant). The client's own admin edits the same lists in Admin → Settings.
+          keepMounted: staged edits survive a collapse. Deep link: /gifsy/clients/<slug>#payout-tracker-email. */}
       <Section
         icon={Mail}
         title="Daily payout-tracker email"

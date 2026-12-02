@@ -23,6 +23,8 @@ import {
 import { useAdminSession } from '@/lib/admin-session'
 import { useAssumedContext } from '@/lib/use-assumed-context'
 import { OtpTemplatesCard } from '@/components/admin/otp-templates-card'
+import { PayoutTrackerRecipientsSection, UNSAVED_TRACKER_MESSAGE } from '@/components/operator/payout-tracker-recipients-section'
+import { useUnsavedChangesGuard } from '@/lib/use-unsaved-changes-guard'
 
 interface Settings {
   holdingPeriodDays: number
@@ -297,6 +299,14 @@ export default function SettingsPage() {
   // here, but rather than vanish silently (a dead-end for an operator who came to edit
   // recipients), we render a lightweight placeholder pointing them back to platform level.
   const assumedGifsy = isGifsyAdmin && assumed
+
+  // Unsaved edits in the daily payout-tracker email recipients → leave-page guard (unload, in-app links, Back).
+  const [trackerDirty, setTrackerDirty] = useState(false)
+  useUnsavedChangesGuard(trackerDirty, UNSAVED_TRACKER_MESSAGE)
+  // useAdminSession's pre-hydration placeholder is CLIENT_ADMIN for every user; mount the tracker card only once the
+  // real role is known (both effects run in the same commit), so e.g. an MIS user never fires its request.
+  const [sessionReady, setSessionReady] = useState(false)
+  useEffect(() => { setSessionReady(true) }, [])
 
   // ── Read-only Security & Platform Config (#101; GIFSY_ADMIN only) ──
   // Sourced from GET /api/admin/settings (backend reads the enforced auth constants +
@@ -1456,6 +1466,13 @@ export default function SettingsPage() {
           </p>
         </CardContent>
       </Card>
+
+      {/* Daily payout-tracker email recipients (owner 2026-12-02: editable by the client's admin + Gifsy Admin). The tenant
+          is the session's own (API: /api/admin/payout-tracker). Renders NOTHING unless this client has the daily email
+          set up (e.g. Deoleo has none), and only for the roles the API allows. */}
+      {sessionReady && (adminSession.role === 'CLIENT_ADMIN' || assumedGifsy) && (
+        <PayoutTrackerRecipientsSection audience="client" tone="light" onDirtyChange={setTrackerDirty} />
+      )}
 
       {/* ── Pace Colour Threshold ── */}
       <Card>

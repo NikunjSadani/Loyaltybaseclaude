@@ -1,102 +1,178 @@
-/* ─── Daily payout-tracker email — recipient-list helpers (Gifsy console client page) ──────────────────────────────
-   Pure functions behind the "Daily payout-tracker email" editor:
-     · extractAddresses — pull every address out of a pasted block (Outlook "Name <a@b.c>; …", plain comma /
-       semicolon / newline lists, one per line, display names wrapped across lines) and list what is NOT an address;
-     · planAdd          — what adding a paste to To / CC would do (new / already on the list / moved / invalid);
-     · diffLists        — added / removed per list vs the saved lists (the pre-save review);
+/* ─── Daily payout-tracker email — recipient-list helpers ────────────────────────────────────────────────────────
+   Pure functions behind the "Daily payout-tracker email" editor (Gifsy console client page + client admin Settings):
+     · extractAddresses — pull every address out of a pasted block and say what else was in it;
+     · planAdd / planRemove — what adding / removing a paste on To or CC would do;
+     · buildReview      — added / removed / moved per list vs the saved lists (the pre-save review);
+     · reapplyChanges   — after a 409: my changes re-applied on top of the fresh lists;
      · trackerSummary   — the header line ("On · 10:00 IST · Mon–Sat · 378 recipients").
-   The email rule + normalisation (trim, lower-case) MIRROR the API (api/src/reports/payout-tracker/
-   payout-tracker.config.ts checkTrackerRecipients) — the API re-validates every save and is the authority.
+   The email rule + normalisation MIRROR the API (api/src/reports/payout-tracker/payout-tracker.config.ts:
+   normaliseTrackerEmail / isValidTrackerEmail) — the API re-validates every save and is the authority.
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────── */
 
-/** Same pattern as the API's EMAIL_RE (applied after trim + lower-case). */
-export const TRACKER_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// ── The address rule (mirror of the API) ──────────────────────────────────────────────────────────────────────
 
-export const normaliseEmail = (s: string) => s.trim().toLowerCase();
-export const isValidTrackerEmail = (s: string) => TRACKER_EMAIL_RE.test(normaliseEmail(s));
+const EMAIL_SHAPE_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// eslint-disable-next-line no-control-regex
+const FORBIDDEN_EMAIL_CHARS = /[,;<>"():\x00-\x1f\x7f]/;
+const ZERO_WIDTH_RE = /[​-‍﻿]/g;
+
+/** Strip zero-width characters, trim, lower-case. */
+export const normaliseEmail = (s: string) => s.replace(ZERO_WIDTH_RE, '').trim().toLowerCase();
+
+/** Valid after normalising: the basic shape; none of , ; < > " ( ) : or control chars; no ".."; the local part neither
+ *  starts nor ends with a dot. */
+export function isValidTrackerEmail(s: string): boolean {
+  const e = normaliseEmail(s);
+  if (!EMAIL_SHAPE_RE.test(e) || FORBIDDEN_EMAIL_CHARS.test(e) || e.includes('..')) return false;
+  const local = e.slice(0, e.indexOf('@'));
+  return !local.startsWith('.') && !local.endsWith('.');
+}
+
+// ── Paste extraction ──────────────────────────────────────────────────────────────────────────────────────────
 
 export interface ExtractResult {
-  /** Valid addresses, normalised, first occurrence order, deduped. */
+  /** Valid addresses, normalised, first-occurrence order, deduped. */
   addresses: string[];
-  /** Entries that look like an attempt at an address but are not valid (shown verbatim, never dropped silently). */
+  /** Things that look like an address but are not valid (shown verbatim, never dropped silently). */
   invalid: string[];
   /** Addresses that appeared more than once in the paste (each listed once). */
   repeated: string[];
+  /** Words that were not attached to any address (most likely a name with no email). Not added; listed separately. */
+  ignoredNames: string[];
 }
 
-/** Characters stripped from the ends of a bare token: brackets, quotes, trailing punctuation (e.g. "(a@b.com)."). */
-const TRIM_RE = /^[\s()[\]{}'"`.:]+|[\s()[\]{}'"`.:]+$/g;
-const cleanToken = (t: string) => t.replace(/^mailto:/i, '').replace(TRIM_RE, '');
+/** Brackets / quotes around a token, plus trailing sentence punctuation ("(a@b.com)." → "a@b.com"). */
+const EDGE_RE = /^[\s'"`()[\]{}<>]+|[\s'"`()[\]{}<>.,:;]+$/g;
+/** Strip brackets, then a mailto: prefix, then brackets again ("[mailto:a@b.com]" → "a@b.com"). */
+const cleanToken = (t: string) => t.replace(EDGE_RE, '').replace(/^mailto:/i, '').replace(EDGE_RE, '');
+
+/** Something before an "@" — an attempted address (valid or not, e.g. "rahul@"). A lone "@" or "@Bajaj" is a name word. */
+const looksLikeAddress = (w: string) => /[^\s@]@/.test(w);
+/** A host name with a common TLD and no "@" (e.g. "rahul.x.com" — an address missing its "@"). */
+const DOMAIN_ONLY_RE = /^[a-z0-9_-]+(\.[a-z0-9_-]+)*\.(com|in|org|net|co|io|biz|info|gov|edu|ac|ae|uk|us|me|app|dev|ai)$/i;
 
 /**
- * Extract every address from free text.
+ * Extract every address from free text (Outlook "Name <a@b.c>; …", comma / semicolon / newline / tab lists, Excel
+ * rows, "Name (a@b.c)", "a@b.c (Name)", mailto: links).
  *
- * Tokens: "quoted names", <angle addresses>, separators (; , whitespace / newlines) and words. A run of words with
- * no "@" is held as a possible DISPLAY NAME: an <angle address> that follows consumes it (so "Isha\nArora
- * <isha.arora@x.com>" and "Arora, Isha <…>" are one entry). Held words that are NOT followed by an angle address —
- * i.e. a ";" or a bare address comes next, or the text ends — are reported as invalid entries, so a mistyped
- * address with no "@" is never lost silently.
+ * Words with no address shape are held as a possible DISPLAY NAME:
+ *   · an <angle> / (paren) / [bracket] address consumes every held word since the last ";" or address — so an Outlook
+ *     name may contain a comma or wrap across lines ("Isha\nArora <…>");
+ *   · a BARE address consumes the held words since the last comma ("Rahul Jain<TAB>rahul@x.com");
+ *   · words after an address on the same entry are its name ("rahul@x.com (Rahul Jain)").
+ * Held words that never meet an address are returned in `ignoredNames` — never as invalid, never dropped silently. In
+ * a list with no ";" at all, a line break ends an entry (one per line); in an Outlook list (";" present) it does not.
+ * An address-looking token that is not valid (bad address, or a host name with no "@") is `invalid`.
  */
-export function extractAddresses(text: string): ExtractResult {
+export function extractAddresses(rawText: string): ExtractResult {
+  const text = rawText.replace(ZERO_WIDTH_RE, '');
+  const outlookStyle = text.includes(';');
   const addresses: string[] = [];
   const invalid: string[] = [];
   const repeated: string[] = [];
-  // Held words, in segments: a comma or a line break starts a new segment. If an <angle address> follows, ALL held
-  // segments are its display name (a name may contain a comma or wrap across lines); otherwise each segment is
-  // reported as its own invalid entry.
-  let pending: string[][] = [[]];
-  const pendingText = () => pending.map((s) => s.join(' ')).filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
-  const newSegment = () => { if (pending[pending.length - 1].length) pending.push([]); };
+  const ignoredNames: string[] = [];
 
+  let segments: string[][] = [[]]; // held name words, split at commas
+  let entryHasAddress = false;
+  let lastBare: string | null = null; // the bare address immediately before (for "x@y <x@y>" / "x@y<mailto:x@y>")
+
+  const pushUnique = (list: string[], v: string) => { if (v && !list.includes(v)) list.push(v); };
+  const heldText = (segs: string[][]) => segs.map((s) => s.join(' ')).filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+  const flushAsNames = (segs: string[][]) => { for (const s of segs) pushUnique(ignoredNames, s.join(' ').replace(/\s+/g, ' ').trim()); };
+  const endEntry = () => {
+    if (!entryHasAddress) flushAsNames(segments);
+    segments = [[]];
+    entryHasAddress = false;
+    lastBare = null;
+  };
   const addValid = (email: string) => {
-    if (addresses.includes(email)) { if (!repeated.includes(email)) repeated.push(email); }
+    if (addresses.includes(email)) pushUnique(repeated, email);
     else addresses.push(email);
   };
-  const flushPendingAsInvalid = () => {
-    for (const seg of pending) {
-      const words = seg.join(' ').replace(/\s+/g, ' ').trim();
-      if (words) invalid.push(words);
+  /** An address inside <…>, (…) or […]. */
+  const bracketed = (inner: string) => {
+    const name = heldText(segments);
+    segments = [[]];
+    const norm = normaliseEmail(inner);
+    if (isValidTrackerEmail(inner)) {
+      if (lastBare !== norm) addValid(norm); // "x@y <x@y>": the bare one was its display name — not a repeat
+    } else {
+      pushUnique(invalid, name ? `${name} <${inner}>` : `<${inner}>`);
     }
-    pending = [[]];
+    entryHasAddress = true;
+    lastBare = null;
   };
 
-  const TOKEN_RE = /"[^"]*"?|<[^>]*>?|[;,]|\s+|[^\s;,<>"]+/g;
+  // An unterminated quote / bracket ends at a line break, ";" or "<" (so it can never swallow the next address).
+  const TOKEN_RE = /"[^"\r\n;<]*"?|<[^>\r\n;]*>?|\([^)\r\n;<]*\)?|\[[^\]\r\n;<]*\]?|;|,|\r\n|\r|\n|[ \t\f\v]+|[^\s;,<>"()[\]]+|./g;
   for (const m of text.matchAll(TOKEN_RE)) {
     const tok = m[0];
-    if (/^\s+$/.test(tok)) { if (/[\r\n]/.test(tok)) newSegment(); continue; }
-    if (tok === ',') { newSegment(); continue; }
-    if (tok === ';') { flushPendingAsInvalid(); continue; }
-    if (tok.startsWith('"')) { // quoted display name
-      const q = tok.replace(/"/g, '').trim();
-      if (q) pending[pending.length - 1].push(q);
+    if (/^[ \t\f\v]+$/.test(tok)) continue;
+    if (tok === ';') { endEntry(); continue; }
+    if (tok === '\n' || tok === '\r' || tok === '\r\n') {
+      if (entryHasAddress) { segments = [[]]; entryHasAddress = false; lastBare = null; }
+      else if (!outlookStyle) endEntry();
+      // Outlook list with no address yet on this entry: the line break is just a wrapped display name.
       continue;
     }
-    if (tok.startsWith('<')) {
-      const inner = cleanToken(tok.replace(/^<|>$/g, ''));
-      const name = pendingText();
-      pending = [[]];
-      if (inner && isValidTrackerEmail(inner)) addValid(normaliseEmail(inner));
-      else invalid.push(name ? `${name} <${inner}>` : `<${inner}>`);
+    if (tok === ',') {
+      if (entryHasAddress) { segments = [[]]; entryHasAddress = false; }
+      else segments.push([]);
+      lastBare = null;
+      continue;
+    }
+    const first = tok[0];
+    if (first === '"') { // quoted display name
+      const q = tok.replace(/"/g, '').trim();
+      if (q) segments[segments.length - 1].push(q);
+      lastBare = null;
+      continue;
+    }
+    if (first === '<' || first === '(' || first === '[') {
+      const inner = cleanToken(tok);
+      // <…> holding any "@" is an address attempt; (…) / […] only when it looks like one ("(Rahul @ Bajaj)" is a name).
+      if (first === '<' ? inner.includes('@') : looksLikeAddress(inner)) bracketed(inner);
+      else {
+        // "(Rahul Jain)" / "<Rahul>" — name words.
+        const words = tok.replace(/^[<([]|[>)\]]$/g, '').trim();
+        if (words) segments[segments.length - 1].push(words);
+        lastBare = null;
+      }
       continue;
     }
     const word = cleanToken(tok);
     if (!word) continue;
-    if (word.includes('@')) {
-      flushPendingAsInvalid(); // words before a BARE address were not its display name
-      if (isValidTrackerEmail(word)) addValid(normaliseEmail(word));
-      else invalid.push(word);
-    } else {
-      pending[pending.length - 1].push(word);
+    if (looksLikeAddress(word)) {
+      // The words since the last comma are this address's name; anything held before a comma had no address.
+      flushAsNames(segments.slice(0, -1).filter(() => !entryHasAddress));
+      segments = [[]];
+      if (isValidTrackerEmail(word)) { const n = normaliseEmail(word); addValid(n); lastBare = n; }
+      else { pushUnique(invalid, word); lastBare = null; }
+      entryHasAddress = true;
+      continue;
     }
+    lastBare = null;
+    if (DOMAIN_ONLY_RE.test(word)) { pushUnique(invalid, word); continue; }
+    segments[segments.length - 1].push(word);
   }
-  flushPendingAsInvalid();
-  return { addresses, invalid, repeated };
+  endEntry();
+  return { addresses, invalid, repeated, ignoredNames };
 }
+
+// ── Plans (add / remove a paste) ──────────────────────────────────────────────────────────────────────────────
 
 export type ListName = 'to' | 'cc';
 export const LIST_LABEL: Record<ListName, string> = { to: 'To', cc: 'CC' };
+const other = (l: ListName): ListName => (l === 'to' ? 'cc' : 'to');
 
-export interface AddPlan {
+export interface PasteNotes {
+  invalid: string[];
+  repeated: string[];
+  ignoredNames: string[];
+}
+
+export interface AddPlan extends PasteNotes {
+  kind: 'add';
   /** Addresses that will be added to the target list. */
   toAdd: string[];
   /** Already on the target list — skipped. */
@@ -105,14 +181,12 @@ export interface AddPlan {
   movedFromCc: string[];
   /** Adding to CC an address that is already in To — skipped (an address is in one list only). */
   alreadyInTo: string[];
-  invalid: string[];
-  repeated: string[];
 }
 
 export function planAdd(text: string, target: ListName, to: string[], cc: string[]): AddPlan {
-  const { addresses, invalid, repeated } = extractAddresses(text);
+  const { addresses, invalid, repeated, ignoredNames } = extractAddresses(text);
   const own = new Set(target === 'to' ? to : cc);
-  const plan: AddPlan = { toAdd: [], alreadyPresent: [], movedFromCc: [], alreadyInTo: [], invalid, repeated };
+  const plan: AddPlan = { kind: 'add', toAdd: [], alreadyPresent: [], movedFromCc: [], alreadyInTo: [], invalid, repeated, ignoredNames };
   for (const a of addresses) {
     if (own.has(a)) plan.alreadyPresent.push(a);
     else if (target === 'cc' && to.includes(a)) plan.alreadyInTo.push(a);
@@ -124,7 +198,7 @@ export function planAdd(text: string, target: ListName, to: string[], cc: string
   return plan;
 }
 
-export function applyPlan(plan: AddPlan, target: ListName, to: string[], cc: string[]): { to: string[]; cc: string[] } {
+export function applyAdd(plan: AddPlan, target: ListName, to: string[], cc: string[]): { to: string[]; cc: string[] } {
   if (target === 'to') {
     const moved = new Set(plan.movedFromCc);
     return { to: [...to, ...plan.toAdd], cc: cc.filter((a) => !moved.has(a)) };
@@ -132,24 +206,74 @@ export function applyPlan(plan: AddPlan, target: ListName, to: string[], cc: str
   return { to, cc: [...cc, ...plan.toAdd] };
 }
 
+export interface RemovePlan extends PasteNotes {
+  kind: 'remove';
+  /** On the target list — will be removed. */
+  toRemove: string[];
+  /** Valid addresses that are not on the target list (nothing to remove). */
+  notOnList: string[];
+  /** …of those, the ones that ARE on the other list (said so, so nobody wonders where they went). */
+  onOtherList: string[];
+}
+
+export function planRemove(text: string, target: ListName, to: string[], cc: string[]): RemovePlan {
+  const { addresses, invalid, repeated, ignoredNames } = extractAddresses(text);
+  const own = new Set(target === 'to' ? to : cc);
+  const otherList = new Set(target === 'to' ? cc : to);
+  const plan: RemovePlan = { kind: 'remove', toRemove: [], notOnList: [], onOtherList: [], invalid, repeated, ignoredNames };
+  for (const a of addresses) {
+    if (own.has(a)) plan.toRemove.push(a);
+    else {
+      plan.notOnList.push(a);
+      if (otherList.has(a)) plan.onOtherList.push(a);
+    }
+  }
+  return plan;
+}
+
+export function applyRemove(plan: RemovePlan, target: ListName, to: string[], cc: string[]): { to: string[]; cc: string[] } {
+  const gone = new Set(plan.toRemove);
+  return target === 'to' ? { to: to.filter((a) => !gone.has(a)), cc } : { to, cc: cc.filter((a) => !gone.has(a)) };
+}
+
+// ── Review (always from the CURRENT draft vs the saved lists) ───────────────────────────────────────────────────
+
 const minus = (a: string[], b: string[]) => {
   const s = new Set(b);
   return a.filter((x) => !s.has(x));
 };
+const uniq = (a: string[]) => [...new Set(a)];
 
-export interface ListDiff {
-  added: { to: string[]; cc: string[] };
-  removed: { to: string[]; cc: string[] };
-  /** True when the lists differ in any way (including order). */
+export interface Lists { to: string[]; cc: string[] }
+
+export interface Review {
+  added: Lists;
+  removed: Lists;
+  /** Was in CC, now in To / was in To, now in CC — shown as moves, not as an add + a remove. */
+  movedToTo: string[];
+  movedToCc: string[];
+  /** Any real change (an order-only difference is NOT a change). */
   changed: boolean;
 }
 
-export function diffLists(saved: { to: string[]; cc: string[] }, draft: { to: string[]; cc: string[] }): ListDiff {
-  const added = { to: minus(draft.to, saved.to), cc: minus(draft.cc, saved.cc) };
-  const removed = { to: minus(saved.to, draft.to), cc: minus(saved.cc, draft.cc) };
-  const same = (a: string[], b: string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
-  return { added, removed, changed: !same(saved.to, draft.to) || !same(saved.cc, draft.cc) };
+export function buildReview(saved: Lists, draft: Lists): Review {
+  const movedToTo = draft.to.filter((a) => saved.cc.includes(a) && !saved.to.includes(a));
+  const movedToCc = draft.cc.filter((a) => saved.to.includes(a) && !saved.cc.includes(a));
+  const added = { to: minus(minus(draft.to, saved.to), movedToTo), cc: minus(minus(draft.cc, saved.cc), movedToCc) };
+  const removed = { to: minus(minus(saved.to, draft.to), movedToCc), cc: minus(minus(saved.cc, draft.cc), movedToTo) };
+  const changed = [added.to, added.cc, removed.to, removed.cc, movedToTo, movedToCc].some((l) => l.length > 0);
+  return { added, removed, movedToTo, movedToCc, changed };
 }
+
+/** After a 409: re-apply MY changes (vs what I loaded) on top of the fresh lists. CC never repeats a To address. */
+export function reapplyChanges(loaded: Lists, draft: Lists, fresh: Lists): Lists {
+  const r = buildReview(loaded, draft);
+  const to = uniq([...minus(fresh.to, [...r.removed.to, ...r.movedToCc]), ...r.added.to, ...r.movedToTo]);
+  const cc = minus(uniq([...minus(fresh.cc, [...r.removed.cc, ...r.movedToTo]), ...r.added.cc, ...r.movedToCc]), to);
+  return { to, cc };
+}
+
+// ── Header / formatting ─────────────────────────────────────────────────────────────────────────────────────────
 
 const DAY_SHORT = ['', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
@@ -173,7 +297,11 @@ export interface TrackerView {
   days: number[];
   sendOnHolidays: boolean;
   parseError: string | null;
+  /** Plain-English problems with the saved setting ([] when fine). */
+  problems?: string[];
   updatedAt: string | null;
+  /** Concurrency token — sent back on save as expectedVersion. */
+  version: string | null;
   canEdit: boolean;
   maxTotalRecipients: number;
   lastChange: { byName: string; at: string } | null;
@@ -181,13 +309,13 @@ export interface TrackerView {
 
 export interface TrackerSaveResult extends TrackerView {
   changed: boolean;
-  added: { to: string[]; cc: string[] };
-  removed: { to: string[]; cc: string[] };
+  added: Lists;
+  removed: Lists;
   duplicatesRemoved: string[];
   ccAlsoInTo: string[];
 }
 
-const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString('en-IN')} ${n === 1 ? one : many}`;
+export const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString('en-IN')} ${n === 1 ? one : many}`;
 
 /** "On · 10:00 IST · Mon–Sat · 378 recipients" | "Off · …" | "Not set up for this client". */
 export function trackerSummary(v: Pick<TrackerView, 'configured' | 'enabled' | 'sendTimeIst' | 'days' | 'recipients' | 'cc'>): string {
@@ -196,4 +324,4 @@ export function trackerSummary(v: Pick<TrackerView, 'configured' | 'enabled' | '
   return [v.enabled ? 'On' : 'Off', `${v.sendTimeIst} IST`, formatDays(v.days), plural(total, 'recipient')].join(' · ');
 }
 
-export { plural };
+export { other as otherList };
