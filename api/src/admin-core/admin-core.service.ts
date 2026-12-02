@@ -7,7 +7,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { TICKET_REMARKS_EMAIL_KEY } from '../tickets/ticket-remarks-inbox';
-import { Prisma, KycStatus, UserRole } from '@prisma/client';
+import { Prisma, KycStatus, PayoutStatus, UserRole } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { SalesNotificationsService } from '../notifications/sales-notifications.service';
 import { TenantService } from '../tenant/tenant.service';
@@ -109,7 +109,8 @@ import {
 } from './dashboards/dashboard-program-filter';
 import { resolveVisibilityProgramLists } from '../visibility/visibility-scope.helper';
 import { resolveSalesPhotoViewLevels } from '../visibility/visibility-photo-levels';
-import { loadMonthStatusCounts, resolveMonth } from '../visibility/visibility-metrics';
+import { loadMonthStatusCounts } from '../visibility/visibility-metrics';
+import { effectiveMonth, monthEcho, monthRange, toDashboardMonth } from './dashboards/dashboard-month';
 import { isFastTrackRow } from '../kyc/kyc-fast-track.helper';
 import { kycAddressableOutletWhere, kycPendingAge, KYC_LATEST_SUBMISSION_SELECT } from './dashboards/kyc-pending-sla';
 import {
@@ -2215,6 +2216,9 @@ export class AdminCoreService {
   // DASHBOARD — admin/dashboard/kpis
   // ════════════════════════════════════════════════════════════════════════
 
+  /** The Overview "Pending" payout bucket (same set as the Operations dashboard's pending bucket). */
+  private static readonly PENDING_PAYOUT_STATUSES: PayoutStatus[] = ['PENDING', 'INITIATED', 'PROCESSING'];
+
   private static readonly PENDING_KYC_STATUSES: KycStatus[] = [
     'SUBMITTED',
     'UNDER_REVIEW',
@@ -2240,16 +2244,22 @@ export class AdminCoreService {
    * capture still "Waiting for review" whatever its month (Gifsy's whole queue; `visibility.waiting` = the picked
    * month's share, `waitingEarlierMonths` = the rest), and `visibility.waitingOnReps` = re-takes / rejections in a
    * window still open — shown separately. AMOUNT_UPLOAD tenants (no capture flow) keep the exact pre-month query and get `visibility: null`.
+   *
+   * Dashboard month (dashboard-month.ts — `month=YYYY-MM | all`, default the current IST month; legacy `visibilityMonth`):
+   *   - `payoutSummary` (Completed / Failed / every status) = payouts RAISED in the month (PayoutTransaction.createdAt —
+   *     indexed, present on every row incl. failed ones that never get a completedAt; the same cohort the Operations
+   *     dashboard rates use). All time = every payout, exactly as before.
+   *   - `pendingPayouts` = TODAY's pending queue (PENDING / INITIATED / PROCESSING, any month) — a snapshot.
+   *   - `visibility` = the picked month; under All time the CURRENT month (the page says so — the split is monthly).
+   *   - Everything else (active partners, pending KYC, pending visibility queue, liability, owed) is a snapshot.
    */
-  async dashboardKpis(user: JwtPayload, programName?: unknown, visibilityMonth?: unknown) {
+  async dashboardKpis(user: JwtPayload, programName?: unknown, monthInput?: unknown) {
     const clientId = user.clientId;
     const program = normalizeFilterParam(programName, 'program');
-    let vMonth: string;
-    try {
-      vMonth = resolveMonth(visibilityMonth, new Date());
-    } catch (e) {
-      throw new BadRequestException((e as Error).message);
-    }
+    const now = new Date();
+    const dm = toDashboardMonth(monthInput, 'visibilityMonth', now);
+    const vMonth = effectiveMonth(dm, now);
+    const createdInMonth = monthRange(dm);
     const photoMode = (await this.tenant.resolveVisibilityCaptureMode(clientId)) === 'PHOTO_APPROVAL';
     // Program catalog (dropdown source + raw whitespace variants). Needed BEFORE the scoped queries only
     // when a program is selected; unfiltered it runs in parallel with them.
@@ -2257,7 +2267,7 @@ export class AdminCoreService {
     const variants = program ? (await catalogP).variantsOf(program) : null;
     const partnerScope = partnerProgramScope(variants);
 
-    const [activePartners, pendingKyc, pendingVisibilityRaw, walletAggregate, payoutGroups, visibilityEnabled, catalog] =
+    const [activePartners, pendingKyc, pendingVisibilityRaw, walletAggregate, payoutGroups, pendingPayoutAgg, visibilityEnabled, catalog] =
       await Promise.all([
         this.prisma.channelPartner.count({
           // isParent:false — parents (owner-group anchors) are non-operating; they must not
@@ -2294,7 +2304,17 @@ export class AdminCoreService {
 
         this.prisma.payoutTransaction.groupBy({
           by: ['status'],
-          where: { partner: { clientId, ...partnerScope } },
+          where: { partner: { clientId, ...partnerScope }, ...(createdInMonth ? { createdAt: createdInMonth } : {}) },
+          _count: { id: true },
+          _sum: { netAmountPaise: true },
+        }),
+
+        // Pending payouts = today's queue, whatever month they were raised in (snapshot — not month-filtered).
+        this.prisma.payoutTransaction.aggregate({
+          where: {
+            partner: { clientId, ...partnerScope },
+            status: { in: AdminCoreService.PENDING_PAYOUT_STATUSES },
+          },
           _count: { id: true },
           _sum: { netAmountPaise: true },
         }),
@@ -2323,7 +2343,7 @@ export class AdminCoreService {
     if (visibilityEnabled && photoMode) {
       const cfg = (await this.tenantSettings.getEffectiveSettings(clientId)).visibilityConfig;
       const counts = await loadMonthStatusCounts(this.prisma, clientId, cfg, vMonth, {
-        now: new Date(),
+        now,
         freq: cfg.frequencyPerMonth,
         extraOutlet: variants ? { programName: programNameIn(variants) } : undefined,
       });
@@ -2363,6 +2383,8 @@ export class AdminCoreService {
     }
 
     return {
+      // The applied dashboard month ('all' = All time) + the current IST month (monthly cards under All time).
+      monthFilter: monthEcho(dm, now),
       activePartners,
       pendingKyc,
       pendingVisibility,
@@ -2374,6 +2396,11 @@ export class AdminCoreService {
       totalOwedPoints,
       owedWallets,
       payoutSummary,
+      // Snapshot: every payout still PENDING / INITIATED / PROCESSING today (any month).
+      pendingPayouts: {
+        count: pendingPayoutAgg?._count?.id ?? 0,
+        amountPaise: Number(pendingPayoutAgg?._sum?.netAmountPaise ?? 0),
+      },
       // Additive (program filter): the echo of the applied filter, the dropdown source, and the
       // metrics that could NOT be program-scoped (none — every figure joins to an outlet).
       program,
@@ -2454,10 +2481,21 @@ export class AdminCoreService {
    * tenant when native — so GIFSY-native / assumed-tenant / CLIENT_ADMIN all
    * behave exactly like the rest of the admin dashboard. Every query below is
    * tenant-filtered (no cross-tenant leak — fixes slaMetrics() bug (b)).
+   *
+   * Dashboard month (`month=YYYY-MM | all`, default the current IST month — dashboard-month.ts):
+   *   - `sla.*` = KYCs APPROVED in the month (latest submission's approvedAt in the IST month);
+   *   - `quality.topRejectionReasons` = rejections recorded in the month (KycStatusHistory.createdAt — indexed);
+   *   - `approvedInMonth` = how many outlets' KYC was approved in the month (the SLA cohort; null under All time);
+   *   - everything else — universe, headline, funnel, buckets, coverageBy and `quality.reUploadRatePct` (the share of
+   *     submissions sitting in RE_UPLOAD_REQUIRED right now) — is a snapshot of today, unchanged by the month.
+   * Under All time every figure is exactly the pre-month one.
    */
-  async kycDashboard(user: JwtPayload, programName?: string) {
+  async kycDashboard(user: JwtPayload, programName?: string, monthInput?: unknown) {
     const clientId = user.clientId;
     const now = Date.now();
+    const dm = toDashboardMonth(monthInput, 'month', new Date(now));
+    const inMonth = (d: Date | null | undefined): boolean =>
+      dm.kind === 'all' || (!!d && d.getTime() >= dm.start.getTime() && d.getTime() < dm.endExclusive.getTime());
     // Optional program scope. Only empty / whitespace / undefined → no filter (default dashboard,
     // unchanged); every other value (incl. a program literally named "ALL") is a real filter that
     // must match an actual outlet.programName. The FE sources the dropdown from availablePrograms
@@ -2558,6 +2596,7 @@ export class AdminCoreService {
           where: {
             toStatus: 'REJECTED',
             kycSubmission: { user: { clientId }, ...submissionProgramScope },
+            ...(dm.kind === 'month' ? { createdAt: { gte: dm.start, lt: dm.endExclusive } } : {}),
           },
           select: { notes: true },
         }),
@@ -2583,6 +2622,7 @@ export class AdminCoreService {
     let rejectedCount = 0; // currently-REJECTED only (for approvalRate denom)
     let inProgress = 0; // DRAFT
     let notStarted = 0; // no submission
+    let approvedInMonth = 0; // latest submission APPROVED with approvedAt in the picked month (the SLA cohort)
 
     // Per-stage SLA bucket detail.
     let pendingFieldWithin = 0;
@@ -2703,7 +2743,9 @@ export class AdminCoreService {
       // SLA). Gifsy review = LATEST Gifsy entry → approval (restart-on-re-entry, matching the
       // Gifsy SLA). For a clean (never-bounced) KYC first === latest, so both are unchanged; for
       // a bounced KYC this keeps the first Gifsy review + rework out of the "field" tile.
-      if (isApproved && sub && sub.submittedAt) {
+      if (isApproved && sub && dm.kind === 'month' && sub.approvedAt && inMonth(sub.approvedAt)) approvedInMonth += 1;
+      // Month: only KYCs approved IN the month are sampled (All time: every approved KYC, as before).
+      if (isApproved && sub && sub.submittedAt && (dm.kind === 'all' || inMonth(sub.approvedAt))) {
         const submittedTs = sub.submittedAt.getTime();
         const firstEnteredAt = firstEnteredPendingGifsyAt(sub.statusHistory);
         const lastEnteredAt = enteredPendingGifsyAt(sub.statusHistory);
@@ -2780,6 +2822,10 @@ export class AdminCoreService {
 
     return {
       scope: { tenant: tenantSlug, generatedAt: new Date().toISOString() },
+      // The applied dashboard month ('all' = All time) + the current IST month.
+      monthFilter: monthEcho(dm, new Date(now)),
+      // KYCs approved in the picked month (null under All time — the headline `approved` is the all-time count).
+      approvedInMonth: dm.kind === 'month' ? approvedInMonth : null,
       // Full tenant program list (real distinct outlet.programName values) for the FE dropdown —
       // ALWAYS the complete list, never narrowed by the active filter.
       availablePrograms,

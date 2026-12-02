@@ -13,6 +13,7 @@ import { VisibilityMonthQueryDto } from '../visibility/dto/visibility-report.dto
 import { CurrentUser, JwtPayload } from '../common/decorators/current-user.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
 import { RequirePermission } from '../common/decorators/require-permission.decorator';
+import { parseDashboardMonth } from './dashboards/dashboard-month';
 
 /**
  * Admin dashboard KPIs — re-homed from
@@ -35,16 +36,21 @@ export class AdminDashboardController {
 
   /**
    * Overview tiles + Payout Summary. Optional `program` (exact Outlet.programName; '' / absent = all) and
-   * `visibilityMonth` (YYYY-MM, default current IST month — the Pending Visibility Approvals tile).
+   * `month` (YYYY-MM | all, default the current IST month — dashboard-month.ts; legacy `visibilityMonth` still read).
    */
   @Get('kpis')
   @RequirePermission('reports:read')
   kpis(
     @CurrentUser() user: JwtPayload,
     @Query('program') program?: unknown,
+    @Query('month') month?: unknown,
     @Query('visibilityMonth') visibilityMonth?: unknown,
   ) {
-    return this.svc.dashboardKpis(user, program, visibilityMonth);
+    return this.svc.dashboardKpis(
+      user,
+      program,
+      parseDashboardMonth(month, { legacy: visibilityMonth, legacyName: 'visibilityMonth' }),
+    );
   }
 
   /**
@@ -58,8 +64,12 @@ export class AdminDashboardController {
    */
   @Get('kyc')
   @RequirePermission('reports:read')
-  kyc(@CurrentUser() user: JwtPayload, @Query('programName') programName?: string) {
-    return this.svc.kycDashboard(user, programName);
+  kyc(
+    @CurrentUser() user: JwtPayload,
+    @Query('programName') programName?: string,
+    @Query('month') month?: unknown,
+  ) {
+    return this.svc.kycDashboard(user, programName, parseDashboardMonth(month));
   }
 
   /** Program Health — brand-admin view (activation, participation, points economy,
@@ -68,10 +78,15 @@ export class AdminDashboardController {
   @RequirePermission('reports:read')
   programHealthDashboard(
     @CurrentUser() user: JwtPayload,
-    @Query('period') period?: string,
+    @Query('period') period?: unknown,
     @Query('program') program?: unknown,
+    @Query('month') month?: unknown,
   ) {
-    return this.programHealth.programHealth(user, period, program);
+    return this.programHealth.programHealth(
+      user,
+      parseDashboardMonth(month, { legacy: period, legacyName: 'period' }),
+      program,
+    );
   }
 
   /**
@@ -127,11 +142,18 @@ export class AdminDashboardController {
     return this.exports.respond(res, user, BILLING_COMPARISON_SLOWER_KIND_ID, q);
   }
 
-  /** Operations — Gifsy operator view (payout health, ticket SLA, visibility, settlement). */
+  /** Operations — Gifsy operator view (payout health, ticket SLA, visibility, settlement). `month` = YYYY-MM | all. */
   @Get('operations')
   @RequirePermission('reports:read')
-  operationsDashboard(@CurrentUser() user: JwtPayload, @Query('visibilityMonth') visibilityMonth?: unknown) {
-    return this.operations.operations(user, visibilityMonth);
+  operationsDashboard(
+    @CurrentUser() user: JwtPayload,
+    @Query('month') month?: unknown,
+    @Query('visibilityMonth') visibilityMonth?: unknown,
+  ) {
+    return this.operations.operations(
+      user,
+      parseDashboardMonth(month, { legacy: visibilityMonth, legacyName: 'visibilityMonth' }),
+    );
   }
 
   /** The Visibility Program Funnel for one month (`month=YYYY-MM`, default current IST month). */
@@ -148,10 +170,17 @@ export class AdminDashboardController {
     return this.operations.visibilityFlags(user, q.month, q.page, q.pageSize);
   }
 
-  /** Finance & Liability — MIS view (points liability, breakage, TDS, fund reconciliation). */
+  /**
+   * Finance & Liability — MIS view (points liability, breakage, TDS, fund reconciliation). `month` = YYYY-MM | all
+   * (breakage follows it; TDS shows the FY of that month, or the current FY under All time). An explicit `fy` wins.
+   */
   @Get('finance')
   @RequirePermission('reports:read')
-  financeDashboard(@CurrentUser() user: JwtPayload, @Query('fy') fy?: string) {
-    return this.finance.finance(user, fy);
+  financeDashboard(
+    @CurrentUser() user: JwtPayload,
+    @Query('fy') fy?: string,
+    @Query('month') month?: unknown,
+  ) {
+    return this.finance.finance(user, fy, parseDashboardMonth(month));
   }
 }

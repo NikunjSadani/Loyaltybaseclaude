@@ -18,6 +18,7 @@ import { TenantService } from '../tenant/tenant.service';
 import { TenantSettingsService } from '../tenant/tenant-settings.service';
 import { SalesNotificationsService } from '../notifications/sales-notifications.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
+import { istMonthBounds, istMonthKey } from '../common/ist-date';
 
 const mockTx = {
   salesUser: { updateMany: jest.fn(), update: jest.fn(), upsert: jest.fn() },
@@ -2573,7 +2574,7 @@ describe('AdminCoreService', () => {
       // kycSubmission→user, NOT the outlet list — so they must be scoped independently or the
       // quality numbers would disagree with the filtered headline.
       wire({ outlets: [], reUploadCount: 0, totalSubmissions: 0, rejectionHistory: [], programRows: GOLD_ROWS });
-      await service.kycDashboard(clientAdmin, 'Gold Programme');
+      await service.kycDashboard(clientAdmin, 'Gold Programme', 'all');
 
       const scope = { partner: { outlets: { some: { programName: GOLD_IN, ...LIVE } } } };
 
@@ -2592,6 +2593,65 @@ describe('AdminCoreService', () => {
       expect(mockPrisma.kycStatusHistory.findMany.mock.calls[0][0].where).toEqual({
         toStatus: 'REJECTED',
         kycSubmission: { user: { clientId: 'deoleo' }, ...scope },
+      });
+    });
+
+    describe('dashboard month', () => {
+      // The suite's fixed clock is in `now`'s IST month; "earlier" = approvals ~40 days before it (the month before).
+      const thisMonth = istMonthKey(new Date(now));
+      const approvedNow = () =>
+        outlet({ status: 'APPROVED', submittedAt: new Date(now - 10 * HOUR), approvedAt: new Date(now - 2 * HOUR),
+          history: [{ toStatus: 'PENDING_GIFSY', createdAt: new Date(now - 6 * HOUR) }] });
+      const approvedEarlier = () =>
+        outlet({ status: 'APPROVED', submittedAt: new Date(now - 41 * 24 * HOUR), approvedAt: new Date(now - 40 * 24 * HOUR),
+          history: [{ toStatus: 'PENDING_GIFSY', createdAt: new Date(now - 40.5 * 24 * HOUR) }] });
+
+      it('a month: SLA samples = KYCs APPROVED in that month; approvedInMonth counts them; snapshots unchanged', async () => {
+        wire({ outlets: [approvedNow(), approvedEarlier(), outlet({ status: 'PENDING_GIFSY' })], reUploadCount: 1, totalSubmissions: 4 });
+        const month = await service.kycDashboard(clientAdmin, undefined, thisMonth);
+        expect(month.sla.sampleSize).toBe(1);
+        expect(month.sla.endToEndAvgHours).toBe(8);
+        expect(month.approvedInMonth).toBe(1);
+        expect(month.monthFilter).toEqual({ month: thisMonth, currentMonth: thisMonth });
+
+        jest.clearAllMocks();
+        mockPrisma.programSetting.findMany.mockResolvedValue([]);
+        wire({ outlets: [approvedNow(), approvedEarlier(), outlet({ status: 'PENDING_GIFSY' })], reUploadCount: 1, totalSubmissions: 4 });
+        const all = await service.kycDashboard(clientAdmin, undefined, 'all');
+        expect(all.sla.sampleSize).toBe(2);
+        expect(all.approvedInMonth).toBeNull();
+        expect(all.monthFilter.month).toBe('all');
+        // Snapshots: identical whatever the month.
+        expect(month.headline).toEqual(all.headline);
+        expect(month.funnel).toEqual(all.funnel);
+        expect(month.buckets).toEqual(all.buckets);
+        expect(month.universe).toEqual(all.universe);
+        expect(month.coverageBy).toEqual(all.coverageBy);
+        expect(month.quality.reUploadRatePct).toBe(all.quality.reUploadRatePct);
+      });
+
+      it('rejection reasons = rejections recorded in the month (KycStatusHistory.createdAt, IST bounds); All time = no date filter', async () => {
+        wire({ outlets: [] });
+        await service.kycDashboard(clientAdmin, undefined, thisMonth);
+        const { start, endExclusive } = istMonthBounds(thisMonth);
+        expect(mockPrisma.kycStatusHistory.findMany.mock.calls[0][0].where.createdAt).toEqual({ gte: start, lt: endExclusive });
+
+        jest.clearAllMocks();
+        mockPrisma.programSetting.findMany.mockResolvedValue([]);
+        wire({ outlets: [] });
+        await service.kycDashboard(clientAdmin, undefined, 'all');
+        expect(mockPrisma.kycStatusHistory.findMany.mock.calls[0][0].where).toEqual({
+          toStatus: 'REJECTED',
+          kycSubmission: { user: { clientId: 'deoleo' } },
+        });
+      });
+
+      it('no month → the current IST month (default); an invalid month → 400', async () => {
+        wire({ outlets: [approvedNow(), approvedEarlier()] });
+        const res = await service.kycDashboard(clientAdmin);
+        expect(res.monthFilter.month).toBe(thisMonth);
+        expect(res.sla.sampleSize).toBe(1);
+        await expect(service.kycDashboard(clientAdmin, undefined, '2026-13')).rejects.toBeInstanceOf(BadRequestException);
       });
     });
 

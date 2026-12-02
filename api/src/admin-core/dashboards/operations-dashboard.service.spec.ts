@@ -16,6 +16,8 @@ import { TenantSettingsService } from '../../tenant/tenant-settings.service';
 import { PayoutsService } from '../../payouts/payouts.service';
 import { JwtPayload } from '../../common/decorators/current-user.decorator';
 import { clearVisibilityGoLiveCache } from '../../visibility/visibility-portal-go-live';
+import { BadRequestException } from '@nestjs/common';
+import { istMonthBounds, istMonthKey } from '../../common/ist-date';
 
 const HOUR = 1000 * 60 * 60;
 const base = new Date('2026-06-27T00:00:00.000Z');
@@ -255,7 +257,8 @@ describe('OperationsDashboardService', () => {
     ]);
     mockPrisma.outlet.count.mockResolvedValue(10);
 
-    const res = await service.operations(user);
+    // All time = the unchanged pre-month funnel.
+    const res = await service.operations(user, 'all');
     expect(res.visibility).not.toBeNull();
     const v = res.visibility!;
     expect(v.enabled).toBe(true);
@@ -271,8 +274,90 @@ describe('OperationsDashboardService', () => {
     expect(v.fraudFlagPct).toBe(0);
     // participation = 2 distinct / 10 addressable = 20%
     expect(v.participationPct).toBe(20);
-    // no month filter on the legacy path
+    // no month filter on the legacy path under All time
     expect(mockPrisma.visibilityCapture.groupBy.mock.calls[0][0].where).toEqual({ clientId: 'deoleo' });
+    expect((v as { month?: unknown }).month).toBeNull();
+  });
+
+  describe('dashboard month', () => {
+    /** `YYYY-MM` `back` months before the current IST month (relative to today). */
+    const monthBack = (back: number) => {
+      const [y, m] = istMonthKey(new Date()).split('-').map(Number);
+      const d = new Date(Date.UTC(y, m - 1 - back, 1));
+      return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+    };
+    const PAYOUT_TENANT = { OR: [{ batch: { clientId: 'deoleo' } }, { batchId: null, partner: { clientId: 'deoleo' } }] };
+
+    it('payout rates, latency by mode and settlement = payouts RAISED in the month (createdAt, IST bounds)', async () => {
+      const m = monthBack(1);
+      const { start, endExclusive } = istMonthBounds(m);
+      const range = { gte: start, lt: endExclusive };
+      const res = await service.operations(user, m);
+      expect(res.monthFilter).toEqual({ month: m, currentMonth: istMonthKey(new Date()) });
+      expect(mockPrisma.payoutTransaction.groupBy.mock.calls[0][0].where).toEqual({ ...PAYOUT_TENANT, createdAt: range });
+      const finds = mockPrisma.payoutTransaction.findMany.mock.calls.map((c) => c[0].where);
+      expect(finds).toHaveLength(2); // latency + settlement
+      for (const w of finds) expect(w.createdAt).toEqual(range);
+    });
+
+    it('pending payouts are a SNAPSHOT (no date filter) — pendingNow + value from today\'s queue', async () => {
+      mockPrisma.payoutTransaction.aggregate.mockResolvedValue({ _sum: { netAmountPaise: 2_500_00n }, _count: { _all: 7 } });
+      const res = await service.operations(user, monthBack(3));
+      const w = mockPrisma.payoutTransaction.aggregate.mock.calls[0][0].where;
+      expect(w).toEqual({ ...PAYOUT_TENANT, status: { in: ['PENDING', 'INITIATED', 'PROCESSING'] } });
+      expect(res.payouts.pendingNow).toBe(7);
+      expect(res.payouts.pendingValueRupees).toBe(2500);
+      // `pending` is the month cohort's in-flight share (feeds the rates), not the snapshot.
+      expect(res.payouts.pending).toBe(10);
+    });
+
+    it('tickets: priority / category / MTTR / first response / SLA = tickets RAISED in the month; status, open, age = snapshot', async () => {
+      const m = monthBack(0);
+      const { start, endExclusive } = istMonthBounds(m);
+      await service.operations(user, m);
+      const byField = (f: string) => mockPrisma.ticket.groupBy.mock.calls.find((c) => c[0].by[0] === f)![0].where;
+      expect(byField('status')).toEqual({ clientId: 'deoleo', deletedAt: null });
+      expect(byField('priority')).toEqual({ clientId: 'deoleo', deletedAt: null, createdAt: { gte: start, lt: endExclusive } });
+      expect(byField('category')).toEqual({ clientId: 'deoleo', deletedAt: null, createdAt: { gte: start, lt: endExclusive } });
+      const finds = mockPrisma.ticket.findMany.mock.calls.map((c) => c[0].where);
+      // MTTR, first response, SLA → month cohort; open ages → snapshot (no createdAt filter).
+      expect(finds[0].createdAt).toEqual({ gte: start, lt: endExclusive });
+      expect(finds[1].createdAt).toEqual({ gte: start, lt: endExclusive });
+      expect(finds[2].createdAt).toEqual({ gte: start, lt: endExclusive });
+      expect(finds[3].createdAt).toBeUndefined();
+      expect(finds[3].status).toEqual({ in: ['OPEN', 'IN_PROGRESS', 'PENDING_USER', 'ESCALATED', 'WAITING_ON_CLIENT'] });
+    });
+
+    it('All time → the exact pre-month queries (no createdAt anywhere)', async () => {
+      const res = await service.operations(user, 'all');
+      expect(res.monthFilter.month).toBe('all');
+      expect(mockPrisma.payoutTransaction.groupBy.mock.calls[0][0].where).toEqual(PAYOUT_TENANT);
+      for (const c of mockPrisma.payoutTransaction.findMany.mock.calls) expect(c[0].where.createdAt).toBeUndefined();
+      for (const c of mockPrisma.ticket.groupBy.mock.calls) expect(c[0].where).toEqual({ clientId: 'deoleo', deletedAt: null });
+      for (const c of mockPrisma.ticket.findMany.mock.calls) expect(c[0].where.createdAt).toBeUndefined();
+    });
+
+    it('AMOUNT_UPLOAD funnel for a month = that month\'s windows (windowKey prefix), participation from them', async () => {
+      mockTenantSettings.getVisibilityEnabledUncached.mockResolvedValue(true);
+      mockPrisma.visibilityCapture.groupBy.mockResolvedValue([{ status: 'APPROVED', _count: { _all: 2 } }]);
+      mockPrisma.visibilityCapture.findMany.mockResolvedValue([{ outletId: 'o1' }]);
+      mockPrisma.outlet.count.mockResolvedValue(4);
+      const m = monthBack(2);
+      const v = (await service.operations(user, m)).visibility as { month: string | null; participationPct: number };
+      expect(mockPrisma.visibilityCapture.groupBy.mock.calls[0][0].where).toEqual({ clientId: 'deoleo', windowKey: { startsWith: `${m}-P` } });
+      expect(mockPrisma.visibilityCapture.findMany.mock.calls[0][0].where).toEqual({ clientId: 'deoleo', windowKey: { startsWith: `${m}-P` } });
+      expect(v.month).toBe(m);
+      expect(v.participationPct).toBe(25);
+    });
+
+    it('a future month / garbage → 400; the legacy visibilityMonth string still works', async () => {
+      const [y, mo] = istMonthKey(new Date()).split('-').map(Number);
+      const n = new Date(Date.UTC(y, mo, 1));
+      const future = `${n.getUTCFullYear()}-${String(n.getUTCMonth() + 1).padStart(2, '0')}`;
+      await expect(service.operations(user, future)).rejects.toBeInstanceOf(BadRequestException);
+      await expect(service.operations(user, '2026/11')).rejects.toBeInstanceOf(BadRequestException);
+      expect((await service.operations(user, monthBack(1))).monthFilter.month).toBe(monthBack(1));
+    });
   });
 
   describe('PHOTO_APPROVAL tenant: month-wise funnel with real fraud flags', () => {

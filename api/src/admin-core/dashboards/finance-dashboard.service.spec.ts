@@ -18,6 +18,9 @@ const mockLoadFund = loadFundInputs as jest.MockedFunction<typeof loadFundInputs
 import { TdsService } from '../../tds/tds.service';
 import { JwtPayload } from '../../common/decorators/current-user.decorator';
 import { GifsyRoleService } from '../../common/rbac/gifsy-role.service';
+import { BadRequestException } from '@nestjs/common';
+import { istMonthBounds, istMonthKey, monthYearIST } from '../../common/ist-date';
+import { fyLabelForPeriod, fyOfToday } from '../../tds/tds.helpers';
 
 const mockPrisma = {
   wallet: { aggregate: jest.fn() },
@@ -273,6 +276,58 @@ describe('FinanceDashboardService', () => {
     const staff: JwtPayload = { sub: 's', role: 'GIFSY_STAFF', clientId: 'deoleo', phone: '', name: '', assumed: true, gifsyRoleId: 'r1' };
     mockRoles.getPermissions.mockResolvedValueOnce(new Set(['reports:read']));
     expect((await service.finance(staff)).fund).toBeNull();
+  });
+
+  describe('dashboard month', () => {
+    /** `YYYY-MM` shifted `delta` months from the current IST month (relative to today). */
+    const shift = (delta: number) => {
+      const [y, m] = istMonthKey(new Date()).split('-').map(Number);
+      const d = new Date(Date.UTC(y, m - 1 + delta, 1));
+      return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+    };
+
+    it('breakage follows the picked IST month; TDS shows that month’s FY', async () => {
+      const m = shift(-14);
+      const { start, endExclusive } = istMonthBounds(m);
+      const out = await service.finance(admin, undefined, m);
+      for (const call of mockPrisma.pointsLedger.aggregate.mock.calls) {
+        expect(call[0].where.createdAt).toEqual({ gte: start, lt: endExclusive });
+      }
+      expect(out.breakage.month).toBe(m);
+      expect(out.breakage.period).toBe(monthYearIST(m));
+      expect(out.tds.fy).toBe(fyLabelForPeriod(m));
+      expect(mockTds.report194R).toHaveBeenCalledWith('deoleo', fyLabelForPeriod(m));
+      expect(out.monthFilter).toEqual({ month: m, currentMonth: istMonthKey(new Date()) });
+    });
+
+    it('All time: lifetime breakage (no date filter), the current FY for TDS', async () => {
+      const out = await service.finance(admin, undefined, 'all');
+      for (const call of mockPrisma.pointsLedger.aggregate.mock.calls) expect(call[0].where.createdAt).toBeUndefined();
+      expect(out.breakage).toMatchObject({ month: 'all', period: 'All time', breakagePct: 5 });
+      expect(out.tds.fy).toBe(fyOfToday().fyLabel);
+    });
+
+    it('an explicit fy still wins over the month', async () => {
+      const out = await service.finance(admin, '2024-25', shift(-1));
+      expect(out.tds.fy).toBe('2024-25');
+    });
+
+    it('liability + fund are snapshots: identical queries for any month', async () => {
+      const seen: unknown[] = [];
+      for (const m of ['all', shift(0), shift(-5)]) {
+        jest.clearAllMocks();
+        primeDefaults();
+        const out = await service.finance(clientAdmin, undefined, m);
+        seen.push([mockPrisma.wallet.aggregate.mock.calls.map((c) => c[0].where), out.liability, out.fund]);
+      }
+      expect(seen[1]).toEqual(seen[0]);
+      expect(seen[2]).toEqual(seen[0]);
+    });
+
+    it('a future / malformed month → 400', async () => {
+      await expect(service.finance(admin, undefined, shift(1))).rejects.toBeInstanceOf(BadRequestException);
+      await expect(service.finance(admin, undefined, '2026-00')).rejects.toBeInstanceOf(BadRequestException);
+    });
   });
 
   it('B1: GIFSY_STAFF holding payouts:read gets the fund block', async () => {

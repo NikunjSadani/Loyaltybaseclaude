@@ -7,6 +7,12 @@
    fetch fails or returns nothing, an explicit error / empty state is shown (never a
    mock fallback). Auth follows the same authHeader() + fetch + useEffect/useState
    pattern as /admin/dashboards/kyc/page.tsx.
+
+   Month (owner 2026-12-02): the shared page Month picker (`useDashboardMonth`, `month=YYYY-MM|all`, default the
+   current IST month) sits next to the Program filter. Issued / redeemed / breakage and redemptions follow the month
+   (lifetime under All time); participation, the 6-month trend and target achievement are MONTHLY (under All time
+   they show the current month + MonthlyCardNote); activation, liability / owed and expiring ≤30d are snapshots
+   (SnapshotTag). Every period label is read from the RESPONSE, never the picker.
 ──────────────────────────────────────────────────────────────────────────────── */
 
 import React, { useEffect, useMemo, useState } from 'react';
@@ -24,6 +30,8 @@ import { liabilitySplitNote } from '@/lib/wallet-negative';
 import { redemptionModeLabel, canonicalRedemptionMode } from '@/lib/redemption-mode';
 import { useDashboardProgram, withProgramParam, isTenantWideMetric, MIN_PROGRAMS_FOR_FILTER } from '@/lib/dashboard-program';
 import { ProgramFilter, TenantWideNote } from '@/components/admin/dashboard/ProgramFilter';
+import { ALL_TIME, dashboardMonthLabel, useDashboardMonth, withMonthParam } from '@/lib/dashboard-month';
+import { MonthPicker, MonthlyCardNote, SnapshotTag } from '@/components/admin/dashboard/MonthPicker';
 
 const DARK_NAVY = '#1A1A2E';
 
@@ -48,7 +56,10 @@ interface ByModeRow { mode: string; count: number; points: number; valueRupees: 
 interface FulfilmentRow { status: string; count: number; }
 
 interface ProgramHealthData {
+  /** `period` = the month the MONTHLY cards show (the current IST month under All time). */
   scope: { tenant: string; generatedAt: string; period: string };
+  /** The applied dashboard month ('all' = All time) + the server's current IST month. */
+  monthFilter?: { month: string; currentMonth: string };
   activation: {
     registered: number;
     kycApproved: number;
@@ -57,12 +68,16 @@ interface ProgramHealthData {
     medianTimeToActivateDays: number;
   };
   participation: {
+    /** The month active earners / rate are for (current IST month under All time); trend ENDS here. */
+    month?: string;
     addressable: number;
     activeEarnersThisMonth: number;
     activeRatePct: number;
     trend: TrendPoint[];
   };
   pointsEconomy: {
+    /** 'YYYY-MM' | 'all' — issued / redeemed / breakage cover this period (lifetime under 'all'). */
+    period?: string;
     issued: number;
     redeemed: number;
     outstandingLiabilityPoints: number;
@@ -83,10 +98,22 @@ interface ProgramHealthData {
     kpis: KpiRow[];
   };
   redemptions: {
+    /** 'YYYY-MM' | 'all' (every order under 'all'). */
     period: string;
     byMode: ByModeRow[];
     fulfilment: FulfilmentRow[];
   };
+}
+
+/** A failed request → its plain server message when there is one (e.g. a 400 for a bad month), else the status. */
+async function requestError(r: Response): Promise<Error> {
+  let msg = '';
+  try {
+    const j = (await r.json()) as { message?: unknown } | null;
+    const m = j?.message;
+    msg = typeof m === 'string' ? m : Array.isArray(m) ? m.filter((x) => typeof x === 'string').join(' ') : '';
+  } catch { /* no JSON body */ }
+  return new Error(msg ? `${msg.replace(/\.?\s*$/, '')}.` : `Request failed (${r.status})`);
 }
 
 /* ─── Formatting helpers ─────────────────────────────────────────────────────── */
@@ -150,13 +177,16 @@ interface StatCardProps {
   valColor: string;
   /** Show the "Tenant-wide — not split by program" note under the value. */
   tenantWide?: boolean;
+  /** A "right now" figure — tagged "As of today — not affected by the month". */
+  snapshot?: boolean;
+  testId?: string;
 }
 
-function StatCard({ label, value, sub, icon: Icon, iconBg, iconColor, valColor, tenantWide }: StatCardProps) {
+function StatCard({ label, value, sub, icon: Icon, iconBg, iconColor, valColor, tenantWide, snapshot, testId }: StatCardProps) {
   return (
     // Layout (owner 2026-11-24): the icon sits on the LABEL row so the value gets the card's full width — a big figure
     // ("4,40,968", "₹64,14,997") must never run under the icon or clip on a laptop-width row.
-    <Card className="border border-gray-100 shadow-sm rounded-2xl min-w-0">
+    <Card className="border border-gray-100 shadow-sm rounded-2xl min-w-0" data-testid={testId}>
       <CardContent className="pt-5">
         <div className="flex items-start justify-between gap-2">
           <p className="text-sm text-gray-500 leading-snug min-w-0">{label}</p>
@@ -167,6 +197,7 @@ function StatCard({ label, value, sub, icon: Icon, iconBg, iconColor, valColor, 
         <p className={`text-2xl xl:text-3xl font-bold mt-2 tabular-nums leading-tight whitespace-nowrap ${valColor}`}>{value}</p>
         {sub && <p className="text-[11px] text-gray-400 mt-1 leading-snug">{sub}</p>}
         {tenantWide && <TenantWideNote className="mt-1" />}
+        {snapshot && <SnapshotTag className="mt-2" />}
       </CardContent>
     </Card>
   );
@@ -206,16 +237,19 @@ export default function AdminProgramHealthDashboardPage() {
   const { program, ready: programReady, setProgram, reconcile } = programState;
   // Last-known program list — kept across a failed refetch so the person can still switch back.
   const [programOptions, setProgramOptions] = useState<string[]>([]);
+  // Shared dashboard month ('YYYY-MM' | 'all'; default the current IST month) — always sent.
+  const monthState = useDashboardMonth();
+  const { month, ready: monthReady, setMonth } = monthState;
 
   useEffect(() => {
-    if (!programReady) return;
+    if (!programReady || !monthReady) return;
     let cancelled = false;
     let dropped = false; // response discarded because its program isn't usable → a fresh fetch follows
     setLoading(true);
     setError(null);
-    fetch(withProgramParam('/api/admin/dashboard/program-health', program), { headers: { ...authHeader() } })
+    fetch(withMonthParam(withProgramParam('/api/admin/dashboard/program-health', program), month), { headers: { ...authHeader() } })
       .then(async (r) => {
-        if (!r.ok) throw new Error(`Request failed (${r.status})`);
+        if (!r.ok) throw await requestError(r);
         const json: unknown = await r.json();
         // The endpoint may return the bare shape or wrap it as { success, data }.
         const payload = (json && typeof json === 'object' && 'data' in json)
@@ -235,7 +269,7 @@ export default function AdminProgramHealthDashboardPage() {
       })
       .finally(() => { if (!cancelled && !dropped) setLoading(false); });
     return () => { cancelled = true; };
-  }, [program, programReady, reconcile]);
+  }, [program, programReady, month, monthReady, reconcile]);
 
   const funnelMax = useMemo(
     () => (data ? Math.max(data.activation.registered, 1) : 1),
@@ -253,23 +287,34 @@ export default function AdminProgramHealthDashboardPage() {
   const refetching = loading && !!data;
 
   // An ACTIVE program keeps the filter visible even when the load failed (never a hidden filter).
-  const showProgramUi = programOptions.length >= MIN_PROGRAMS_FOR_FILTER || !!programState.droppedProgram || refetching || !!program;
-  const programFilter = !showProgramUi ? null : (
-    <div className="flex items-center gap-2 flex-wrap justify-end">
+  const showProgramUi = programOptions.length >= MIN_PROGRAMS_FOR_FILTER || !!programState.droppedProgram || !!program;
+  // The Month picker shows ALWAYS (every tenant has months); the Program filter only when there is a choice.
+  const programFilter = (
+    <div className="flex items-start gap-3 flex-wrap justify-end">
       {refetching && (
-        <span className="flex items-center gap-1 text-[11px] text-gray-400" data-testid="program-health-refetching">
+        <span className="flex items-center gap-1 text-[11px] text-gray-400 self-center" data-testid="program-health-refetching">
           <Loader2 className="w-3.5 h-3.5 animate-spin" />
           Updating…
         </span>
       )}
-      <ProgramFilter
-        id="program-health-program-filter"
-        testId="program-health-program-filter"
-        programs={programOptions}
-        value={program}
-        onChange={setProgram}
-        droppedProgram={programState.droppedProgram}
-        onDismissDropped={programState.dismissDropped}
+      {showProgramUi && (
+        <ProgramFilter
+          id="program-health-program-filter"
+          testId="program-health-program-filter"
+          programs={programOptions}
+          value={program}
+          onChange={setProgram}
+          droppedProgram={programState.droppedProgram}
+          onDismissDropped={programState.dismissDropped}
+        />
+      )}
+      <MonthPicker
+        id="program-health-month-filter"
+        testId="program-health-month-filter"
+        value={month}
+        onChange={setMonth}
+        droppedMonth={monthState.droppedMonth}
+        onDismissDropped={monthState.dismissDropped}
       />
     </div>
   );
@@ -277,9 +322,17 @@ export default function AdminProgramHealthDashboardPage() {
   /* ── Loading state (only before the first payload) ── */
   if (loading && !data) {
     return (
-      <div className="flex flex-col items-center justify-center py-32 text-gray-400" data-testid="program-health-loading">
-        <Loader2 className="w-8 h-8 animate-spin mb-3" />
-        <p className="text-sm">Loading program health…</p>
+      <div className="space-y-6">
+        <div className="flex flex-wrap items-end justify-between gap-2">
+          <h1 className="text-2xl font-bold tracking-tight" style={{ color: DARK_NAVY }}>
+            Program Health
+          </h1>
+          {programFilter}
+        </div>
+        <div className="flex flex-col items-center justify-center py-32 text-gray-400" data-testid="program-health-loading">
+          <Loader2 className="w-8 h-8 animate-spin mb-3" />
+          <p className="text-sm">Loading program health…</p>
+        </div>
       </div>
     );
   }
@@ -311,6 +364,13 @@ export default function AdminProgramHealthDashboardPage() {
   const primaryPct = targetAchievement.primary
     ? kpiPct(targetAchievement.primary.achieved, targetAchievement.primary.target) : null;
   const tw = (key: string) => isTenantWideMetric(program, data.notProgramScoped, key);
+  // Labels come from the RESPONSE (never the picker), so a refetch in flight never labels the old numbers as the
+  // newly picked month. `appliedMonth` = what the server applied ('all' = All time).
+  const appliedMonth = data.monthFilter?.month ?? pointsEconomy.period ?? redemptions.period ?? scope.period;
+  const allTime = appliedMonth === ALL_TIME;
+  const sumPeriodLabel = dashboardMonthLabel(pointsEconomy.period ?? appliedMonth);
+  const redemptionsLabel = dashboardMonthLabel(redemptions.period);
+  const participationMonth = participation.month ?? scope.period;
   const funnelStages = [
     { stage: 'Registered', count: activation.registered },
     { stage: 'KYC Approved', count: activation.kycApproved },
@@ -345,7 +405,8 @@ export default function AdminProgramHealthDashboardPage() {
             Program Health
           </h1>
           <p className="text-sm text-gray-500 mt-1">
-            {scope.tenant} · Activation, participation, points economy &amp; target achievement · {monthLabel(scope.period)}
+            {scope.tenant} · Activation, participation, points economy &amp; target achievement ·{' '}
+            <span data-testid="program-health-period">{dashboardMonthLabel(appliedMonth)}</span>
           </p>
         </div>
         <div className="flex flex-col items-end gap-2">
@@ -364,8 +425,9 @@ export default function AdminProgramHealthDashboardPage() {
             <CardTitle>Target Achievement</CardTitle>
           </div>
           <p className="text-xs text-gray-400 mt-0.5">
-            Achieved vs target across all addressable outlets for {monthLabel(targetAchievement.period)}
+            Achieved vs target across all addressable outlets for {dashboardMonthLabel(targetAchievement.period)}
           </p>
+          {allTime && <MonthlyCardNote month={targetAchievement.period} className="mt-2" testId="target-achievement-monthly-note" />}
           {tw('targetAchievement') && <TenantWideNote className="mt-1" />}
         </CardHeader>
         <CardContent className="pb-6 space-y-6">
@@ -491,13 +553,14 @@ export default function AdminProgramHealthDashboardPage() {
 
       {/* ── Participation rate ⭐ + trend ── */}
       <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
-        <Card className="lg:col-span-2 border border-gray-100 shadow-sm rounded-2xl">
+        <Card className="lg:col-span-2 border border-gray-100 shadow-sm rounded-2xl" data-testid="participation-card">
           <CardHeader>
             <div className="flex items-center gap-2">
               <Activity className="w-5 h-5 text-emerald-600" />
               <CardTitle>Participation Rate</CardTitle>
             </div>
-            <p className="text-xs text-gray-400 mt-0.5">Addressable outlets earning this month</p>
+            <p className="text-xs text-gray-400 mt-0.5">Addressable outlets earning in {dashboardMonthLabel(participationMonth)}</p>
+            {allTime && <MonthlyCardNote month={participationMonth} className="mt-2" testId="participation-monthly-note" />}
             {tw('participation.activeRatePct') && <TenantWideNote className="mt-1" />}
           </CardHeader>
           <CardContent className="pb-6 flex flex-col items-center justify-center gap-1 py-6">
@@ -510,10 +573,13 @@ export default function AdminProgramHealthDashboardPage() {
           </CardContent>
         </Card>
 
-        <Card className="lg:col-span-3 border border-gray-100 shadow-sm rounded-2xl">
+        <Card className="lg:col-span-3 border border-gray-100 shadow-sm rounded-2xl" data-testid="trend-card">
           <CardHeader>
             <CardTitle>Active Earners — 6-Month Trend</CardTitle>
-            <p className="text-xs text-gray-400 mt-0.5">Distinct addressable outlets earning each month</p>
+            <p className="text-xs text-gray-400 mt-0.5">
+              Distinct addressable outlets earning each month · 6 months ending {dashboardMonthLabel(participationMonth)}
+            </p>
+            {allTime && <MonthlyCardNote month={participationMonth} className="mt-2" testId="trend-monthly-note" />}
             {tw('participation.trend') && <TenantWideNote className="mt-1" />}
           </CardHeader>
           <CardContent className="pb-6">
@@ -545,12 +611,13 @@ export default function AdminProgramHealthDashboardPage() {
 
       {/* ── Activation funnel + time-to-activate ── */}
       <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
-        <Card className="lg:col-span-3 border border-gray-100 shadow-sm rounded-2xl">
+        <Card className="lg:col-span-3 border border-gray-100 shadow-sm rounded-2xl" data-testid="activation-funnel-card">
           <CardHeader>
             <CardTitle>Activation Funnel</CardTitle>
             <p className="text-xs text-gray-400 mt-0.5">
               From registration through first redemption (% of {fmtInt(activation.registered)} registered)
             </p>
+            <div><SnapshotTag className="mt-1" testId="activation-funnel-snapshot" /></div>
             {tw('activation.funnel') && <TenantWideNote className="mt-1" />}
           </CardHeader>
           <CardContent className="pb-5 space-y-3">
@@ -567,6 +634,7 @@ export default function AdminProgramHealthDashboardPage() {
               <CardTitle>Time to Activate</CardTitle>
             </div>
             <p className="text-xs text-gray-400 mt-0.5">Median days from outlet creation to KYC approval</p>
+            <div><SnapshotTag className="mt-1" testId="time-to-activate-snapshot" /></div>
             {tw('activation.medianTimeToActivateDays') && <TenantWideNote className="mt-1" />}
           </CardHeader>
           <CardContent className="pb-6 flex flex-col items-center justify-center gap-1 py-8">
@@ -585,22 +653,30 @@ export default function AdminProgramHealthDashboardPage() {
             <Coins className="w-5 h-5 text-amber-500" />
             <CardTitle>Points Economy</CardTitle>
           </div>
-          <p className="text-xs text-gray-400 mt-0.5">Issued, redeemed, outstanding liability &amp; breakage for {monthLabel(scope.period)}</p>
+          <p className="text-xs text-gray-400 mt-0.5">
+            Issued, redeemed &amp; breakage for {sumPeriodLabel === 'All time' ? 'all time (lifetime)' : sumPeriodLabel} · liability &amp; expiring points as of today
+          </p>
         </CardHeader>
         <CardContent className="pb-6">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6 gap-4">
-            <StatCard label="Issued (period)" value={fmtInt(pointsEconomy.issued)} sub="EARN points" tenantWide={tw('pointsEconomy.issued')}
+            <StatCard label={`Issued · ${sumPeriodLabel}`} value={fmtInt(pointsEconomy.issued)} sub="EARN points" tenantWide={tw('pointsEconomy.issued')}
+              testId="pe-issued"
               icon={TrendingUp} iconBg="bg-green-100" iconColor="text-green-700" valColor="text-green-700" />
-            <StatCard label="Redeemed (period)" value={fmtInt(pointsEconomy.redeemed)} sub="REDEEM points" tenantWide={tw('pointsEconomy.redeemed')}
+            <StatCard label={`Redeemed · ${sumPeriodLabel}`} value={fmtInt(pointsEconomy.redeemed)} sub="REDEEM points" tenantWide={tw('pointsEconomy.redeemed')}
+              testId="pe-redeemed"
               icon={Gift} iconBg="bg-purple-100" iconColor="text-purple-600" valColor="text-purple-700" />
             <StatCard label="Outstanding Liability" value={fmtInt(pointsEconomy.outstandingLiabilityPoints)}
               sub={`${fmtRupees(pointsEconomy.outstandingLiabilityRupees)} redeemable${liabilitySplitNote(pointsEconomy.owedPoints, pointsEconomy.owedWallets) ? ` · ${liabilitySplitNote(pointsEconomy.owedPoints, pointsEconomy.owedWallets)}` : ''}`} tenantWide={tw('pointsEconomy.outstandingLiabilityPoints')}
+              snapshot testId="pe-liability"
               icon={Coins} iconBg="bg-blue-100" iconColor="text-blue-600" valColor="text-blue-700" />
             <StatCard label="Liability (₹)" value={fmtRupees(pointsEconomy.outstandingLiabilityRupees)} sub="at tenant rate" tenantWide={tw('pointsEconomy.outstandingLiabilityRupees')}
+              snapshot testId="pe-liability-rupees"
               icon={Coins} iconBg="bg-sky-100" iconColor="text-sky-600" valColor="text-sky-700" />
-            <StatCard label="Breakage (period)" value={fmtPct(pointsEconomy.breakagePct)} sub="expired ÷ issued" tenantWide={tw('pointsEconomy.breakagePct')}
+            <StatCard label={`Breakage · ${sumPeriodLabel}`} value={fmtPct(pointsEconomy.breakagePct)} sub="expired ÷ issued" tenantWide={tw('pointsEconomy.breakagePct')}
+              testId="pe-breakage"
               icon={ArrowDownCircle} iconBg="bg-red-100" iconColor="text-red-600" valColor="text-red-700" />
             <StatCard label="Expiring ≤ 30d" value={fmtInt(pointsEconomy.expiringIn30dPoints)} sub="points at risk" tenantWide={tw('pointsEconomy.expiringIn30dPoints')}
+              snapshot testId="pe-expiring"
               icon={Hourglass} iconBg="bg-amber-100" iconColor="text-amber-600" valColor="text-amber-700" />
           </div>
         </CardContent>
@@ -608,15 +684,19 @@ export default function AdminProgramHealthDashboardPage() {
 
       {/* ── Redemptions: by mode + fulfilment ── */}
       <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
-        <Card className="lg:col-span-3 border border-gray-100 shadow-sm rounded-2xl">
+        <Card className="lg:col-span-3 border border-gray-100 shadow-sm rounded-2xl" data-testid="redemptions-by-mode-card">
           <CardHeader>
-            <CardTitle>Redemptions by Mode</CardTitle>
-            <p className="text-xs text-gray-400 mt-0.5">Completed redemptions for {monthLabel(redemptions.period)} (excludes pending/failed/cancelled/returned)</p>
+            <CardTitle>Redemptions by Mode · {redemptionsLabel}</CardTitle>
+            <p className="text-xs text-gray-400 mt-0.5">
+              Completed redemptions {redemptions.period === ALL_TIME ? 'across all time' : `placed in ${redemptionsLabel}`} (excludes pending/failed/cancelled/returned)
+            </p>
             {tw('redemptions.byMode') && <TenantWideNote className="mt-1" />}
           </CardHeader>
           <CardContent className="pb-5 space-y-4">
             {byModeMerged.length === 0 && (
-              <p className="text-xs text-gray-400">No completed redemptions this period.</p>
+              <p className="text-xs text-gray-400">
+                {redemptions.period === ALL_TIME ? 'No completed redemptions yet.' : `No completed redemptions in ${redemptionsLabel}.`}
+              </p>
             )}
             {byModeMerged.map((m) => {
               const barW = (m.count / redemptionModeMax) * 100;
@@ -638,17 +718,21 @@ export default function AdminProgramHealthDashboardPage() {
           </CardContent>
         </Card>
 
-        <Card className="lg:col-span-2 border border-gray-100 shadow-sm rounded-2xl">
+        <Card className="lg:col-span-2 border border-gray-100 shadow-sm rounded-2xl" data-testid="fulfilment-card">
           <CardHeader>
-            <CardTitle>Fulfilment Status</CardTitle>
-            <p className="text-xs text-gray-400 mt-0.5">Order status distribution this period</p>
+            <CardTitle>Fulfilment Status · {redemptionsLabel}</CardTitle>
+            <p className="text-xs text-gray-400 mt-0.5">
+              Today&apos;s status of the orders {redemptions.period === ALL_TIME ? 'placed across all time' : `placed in ${redemptionsLabel}`}
+            </p>
             {tw('redemptions.fulfilment') && <TenantWideNote className="mt-1" />}
           </CardHeader>
           <CardContent className="pb-5">
             <table className="w-full text-sm">
               <tbody>
                 {redemptions.fulfilment.length === 0 && (
-                  <tr><td className="py-6 text-center text-xs text-gray-400">No redemption orders this period.</td></tr>
+                  <tr><td className="py-6 text-center text-xs text-gray-400">
+                    {redemptions.period === ALL_TIME ? 'No redemption orders yet.' : `No redemption orders in ${redemptionsLabel}.`}
+                  </td></tr>
                 )}
                 {redemptions.fulfilment.map((f) => {
                   const share = fulfilmentTotal > 0 ? (f.count / fulfilmentTotal) * 100 : 0;

@@ -6,7 +6,8 @@ import { TenantService } from '../../tenant/tenant.service';
 import { TenantSettingsService } from '../../tenant/tenant-settings.service';
 import { JwtPayload } from '../../common/decorators/current-user.decorator';
 import { kpiCodeKeys, lastNMonths } from '../../targets/targets.helpers';
-import { istMonthBounds, istMonthKey } from '../../common/ist-date';
+import { istMonthBounds } from '../../common/ist-date';
+import { effectiveMonth, monthEcho, monthRange, toDashboardMonth } from './dashboard-month';
 import { AppliesToOutletFacets } from '../../common/applies-to/applies-to';
 import { scopedKpiPredicates } from '../../sales/outlet-kpi-scope.helper';
 import {
@@ -95,14 +96,22 @@ export class ProgramHealthDashboardService {
    * GET /v1/admin/dashboard/program-health.
    *
    * @param user   JWT — only user.clientId is used for tenant scope.
-   * @param period YYYY-MM; defaults to the current month (server clock).
+   * @param monthInput the dashboard month (dashboard-month.ts): `YYYY-MM` | `all` (or a parsed DashboardMonth);
+   *   default the current IST month. Invalid / future → 400 (never a silent fall back — the old `period` did).
+   *   - Month: issued / redeemed / breakage, active earners, target achievement and redemptions are that month; the
+   *     active-earner trend is the 6 months ENDING at it.
+   *   - All time: issued / redeemed / breakage and redemptions are LIFETIME (the whole ledger / every order); the
+   *     inherently monthly cards (active earners + trend, target achievement) show the CURRENT IST month (the page
+   *     labels them so).
+   *   - Snapshots (unchanged by the month): the activation funnel + median time-to-activate (today's state of every
+   *     outlet), outstanding liability / owed, and points expiring in the next 30 days.
    * @param programName optional trimmed Outlet.programName (matches every stored whitespace variant;
    *   '' / absent = all programs). Scopes EVERY section through outlets: the addressable universe
    *   (activation / participation / target rollup) is filtered by programName; points-economy, liability and redemptions are restricted to
    *   partners owning ≥1 LIVE outlet in the program (KYC-dashboard grain: a multi-program partner counts
    *   in each of its programs). Unknown program → zeros, never an error.
    */
-  async programHealth(user: JwtPayload, period?: string, programName?: unknown) {
+  async programHealth(user: JwtPayload, monthInput?: unknown, programName?: unknown) {
     const clientId = user.clientId;
     const program = normalizeFilterParam(programName, 'program');
     // Program catalog (trimmed dropdown + raw variants). Read FIRST only when a program is selected (its
@@ -111,9 +120,11 @@ export class ProgramHealthDashboardService {
     const variants = program && catalog ? catalog.variantsOf(program) : null;
     const partnerScope = partnerProgramScope(variants);
     const now = new Date();
-    const periodKey =
-      period && /^\d{4}-\d{2}$/.test(period) ? period : istMonthKey(now);
-    const { start: periodStart, end: periodEnd } = ProgramHealthDashboardService.monthRange(periodKey);
+    const dm = toDashboardMonth(monthInput, 'period', now);
+    // The month the inherently monthly cards show (the picked month; the current IST month under All time).
+    const periodKey = effectiveMonth(dm, now);
+    // The range the period-sum cards use (issued / redeemed / breakage / redemptions) — undefined = All time.
+    const periodRange = monthRange(dm);
 
     // PointsLedger has no clientId column; it joins to the tenant via
     // wallet → partner → user.clientId (the canonical tenant tag for a partner).
@@ -186,7 +197,8 @@ export class ProgramHealthDashboardService {
     // An outlet is an "active earner" in a month if its partner has an EARN ledger row
     // created in that month. We compute per partner once, then map back to addressable
     // outlets (an outlet without a partner can never be an active earner).
-    const trendMonths = lastNMonths(6, now); // oldest→newest, includes current
+    // oldest→newest, ENDING at the shown month (anchor = 00:00 IST on its 1st, which istMonthKey reads as that month).
+    const trendMonths = lastNMonths(6, ProgramHealthDashboardService.monthRange(periodKey).start);
     // Ensure the requested period is covered for the headline even if it is not in the
     // trailing-6 window (e.g. a back-dated period query).
     const allMonths = Array.from(new Set([...trendMonths, periodKey]));
@@ -244,17 +256,17 @@ export class ProgramHealthDashboardService {
       // issued = Σ EARN points in period
       this.prisma.pointsLedger.aggregate({
         _sum: { points: true },
-        where: { ...ledgerTenant, transactionType: 'EARN', createdAt: { gte: periodStart, lt: periodEnd } },
+        where: { ...ledgerTenant, transactionType: 'EARN', ...(periodRange ? { createdAt: periodRange } : {}) },
       }),
       // redeemed = Σ |REDEEM points| in period (REDEEM rows are stored negative)
       this.prisma.pointsLedger.aggregate({
         _sum: { points: true },
-        where: { ...ledgerTenant, transactionType: 'REDEEM', createdAt: { gte: periodStart, lt: periodEnd } },
+        where: { ...ledgerTenant, transactionType: 'REDEEM', ...(periodRange ? { createdAt: periodRange } : {}) },
       }),
       // expired = Σ EXPIRE points in period (for the period-only breakage formula)
       this.prisma.pointsLedger.aggregate({
         _sum: { points: true },
-        where: { ...ledgerTenant, transactionType: 'EXPIRE', createdAt: { gte: periodStart, lt: periodEnd } },
+        where: { ...ledgerTenant, transactionType: 'EXPIRE', ...(periodRange ? { createdAt: periodRange } : {}) },
       }),
       // outstanding liability = Σ POSITIVE Wallet.redeemablePoints for this tenant's partners (audit item 1, 2026-11-19:
       // a negative wallet's debt never nets against the liability — it is "points owed", reported separately)
@@ -427,30 +439,64 @@ export class ProgramHealthDashboardService {
     // byMode: per redemptionMode, count + Σ pointsDeducted + Σ valueRupees over COMPLETED
     // orders created in the period. valuePaise is nullable → fall back to
     // pointsDeducted ÷ conversionRate (rupees) per order.
-    const completedOrders = await this.prisma.redemptionOrder.findMany({
-      where: {
-        ...redemptionTenant,
-        createdAt: { gte: periodStart, lt: periodEnd },
-        status: { notIn: EXCLUDED_REDEMPTION_STATUSES },
-      },
-      select: { redemptionMode: true, pointsDeducted: true, valuePaise: true },
-    });
-
     const ALL_MODES: PayoutMode[] = ['GIFT_CARD', 'UPI', 'BANK_TRANSFER', 'PHYSICAL_GIFT'];
     const modeAgg = new Map<PayoutMode, { count: number; points: number; rupees: number }>();
     for (const m of ALL_MODES) modeAgg.set(m, { count: 0, points: 0, rupees: 0 });
-    for (const o of completedOrders) {
-      const e = modeAgg.get(o.redemptionMode) ?? { count: 0, points: 0, rupees: 0 };
-      e.count += 1;
-      e.points += o.pointsDeducted;
-      const rupees =
-        o.valuePaise != null
-          ? Number(o.valuePaise) / 100
-          : conversionRate > 0
-            ? o.pointsDeducted / conversionRate
-            : 0;
-      e.rupees += rupees;
-      modeAgg.set(o.redemptionMode, e);
+    const completedWhere: Prisma.RedemptionOrderWhereInput = {
+      ...redemptionTenant,
+      ...(periodRange ? { createdAt: periodRange } : {}),
+      status: { notIn: EXCLUDED_REDEMPTION_STATUSES },
+    };
+    if (periodRange) {
+      // One month: read that month's orders (the unchanged per-order valuation).
+      const completedOrders = await this.prisma.redemptionOrder.findMany({
+        where: completedWhere,
+        select: { redemptionMode: true, pointsDeducted: true, valuePaise: true },
+      });
+      for (const o of completedOrders) {
+        const e = modeAgg.get(o.redemptionMode) ?? { count: 0, points: 0, rupees: 0 };
+        e.count += 1;
+        e.points += o.pointsDeducted;
+        const rupees =
+          o.valuePaise != null
+            ? Number(o.valuePaise) / 100
+            : conversionRate > 0
+              ? o.pointsDeducted / conversionRate
+              : 0;
+        e.rupees += rupees;
+        modeAgg.set(o.redemptionMode, e);
+      }
+    } else {
+      // All time: aggregate in the database (a tenant's lifetime orders can be many) with the SAME valuation — the
+      // stored ₹ value where present, else points ÷ conversion rate — as two groups, so no order row is loaded.
+      const [valued, unvalued] = await Promise.all([
+        this.prisma.redemptionOrder.groupBy({
+          by: ['redemptionMode'],
+          where: { ...completedWhere, valuePaise: { not: null } },
+          _count: { _all: true },
+          _sum: { pointsDeducted: true, valuePaise: true },
+        }),
+        this.prisma.redemptionOrder.groupBy({
+          by: ['redemptionMode'],
+          where: { ...completedWhere, valuePaise: null },
+          _count: { _all: true },
+          _sum: { pointsDeducted: true },
+        }),
+      ]);
+      const add = (mode: PayoutMode, count: number, points: number, rupees: number) => {
+        const e = modeAgg.get(mode) ?? { count: 0, points: 0, rupees: 0 };
+        e.count += count;
+        e.points += points;
+        e.rupees += rupees;
+        modeAgg.set(mode, e);
+      };
+      for (const g of valued ?? []) {
+        add(g.redemptionMode, g._count._all, g._sum.pointsDeducted ?? 0, Number(g._sum.valuePaise ?? 0) / 100);
+      }
+      for (const g of unvalued ?? []) {
+        const pts = g._sum.pointsDeducted ?? 0;
+        add(g.redemptionMode, g._count._all, pts, conversionRate > 0 ? pts / conversionRate : 0);
+      }
     }
     const byMode = ALL_MODES.map((mode) => {
       const e = modeAgg.get(mode)!;
@@ -466,7 +512,7 @@ export class ProgramHealthDashboardService {
     // (all statuses, so PENDING/FAILED/etc. are visible as operational state).
     const fulfilmentGroups = await this.prisma.redemptionOrder.groupBy({
       by: ['status'],
-      where: { ...redemptionTenant, createdAt: { gte: periodStart, lt: periodEnd } },
+      where: { ...redemptionTenant, ...(periodRange ? { createdAt: periodRange } : {}) },
       _count: { _all: true },
     });
     const fulfilment = fulfilmentGroups
@@ -493,10 +539,13 @@ export class ProgramHealthDashboardService {
       scope: {
         tenant: tenantSlug,
         generatedAt: now.toISOString(),
+        // The month the inherently monthly cards show (the current IST month under All time).
         period: periodKey,
         // Additive: the applied program filter (null = all programs).
         program,
       },
+      // The applied dashboard month ('all' = All time) + the current IST month.
+      monthFilter: monthEcho(dm, now),
       availablePrograms,
       // Metrics that could NOT be tied to a program (none — every section joins to outlets).
       notProgramScoped: [] as string[],
@@ -510,12 +559,16 @@ export class ProgramHealthDashboardService {
         ),
       },
       participation: {
+        /** The month active earners are counted for (the current IST month under All time); the trend ends here. */
+        month: periodKey,
         addressable,
         activeEarnersThisMonth,
         activeRatePct,
         trend,
       },
       pointsEconomy: {
+        /** issued / redeemed / breakage cover this: a `YYYY-MM` month, or 'all' (lifetime). Liability / owed / expiring = today. */
+        period: dm.kind === 'month' ? dm.month : 'all',
         issued,
         redeemed,
         outstandingLiabilityPoints,
@@ -531,7 +584,8 @@ export class ProgramHealthDashboardService {
         kpis,
       },
       redemptions: {
-        period: periodKey,
+        /** A `YYYY-MM` month, or 'all' (every order ever). */
+        period: dm.kind === 'month' ? dm.month : 'all',
         byMode,
         fulfilment,
       },

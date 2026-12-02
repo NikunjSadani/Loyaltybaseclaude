@@ -13,6 +13,8 @@
  * export kind `billing-progress-outlets` — streams instantly, or 202 → Downloads page via useDownloadAction).
  *
  * Program: follows the Overview page's program filter (no dropdown on the card itself); the subtitle names it.
+ * Month: follows the Overview page's month picker (`month` prop — no Month select on the card, owner 2026-12-02).
+ * The card is inherently monthly, so under "All time" it shows the CURRENT IST month and says so (MonthlyCardNote).
  * Honest states: no enabled KPI → the card is hidden; no sales uploaded yet → says so (no fake zeros, no red
  * "behind pace"); future month → empty state; past month → "missed target"; fetch failure → an error (the previous
  * filter's numbers are never left on screen under new filters).
@@ -23,8 +25,10 @@ import { AlertCircle, ChevronLeft, ChevronRight, Download, Loader2, Receipt, Ref
 import { authHeader } from '@/lib/api-client';
 import { isInrUnit } from '@/lib/format-inr';
 import { displayPct, fmtAchieved, fmtAchievedWithUnit, fmtTarget, fmtTargetWithUnit, formatTargetPair } from '@/lib/target-display';
-import { formatISTDate, istMonthKey } from '@/lib/ist-date';
+import { formatISTDate } from '@/lib/ist-date';
 import { type DashboardProgram, PROGRAM_URL_PARAM } from '@/lib/dashboard-program';
+import { ALL_TIME, effectiveDashboardMonth } from '@/lib/dashboard-month';
+import { MonthlyCardNote } from './MonthPicker';
 import { Modal } from '@/components/ui/modal';
 import { downloadButtonLabel, useDownloadAction } from '@/lib/exports/use-download-action';
 import { DownloadActionStatus } from '@/components/exports/download-action-status';
@@ -40,8 +44,6 @@ export const BILLING_PROGRESS_URL = '/api/admin/dashboard/billing-progress';
 export const BILLING_OUTLETS_URL = '/api/admin/dashboard/billing-progress/outlets';
 export const BILLING_OUTLETS_EXPORT_URL = '/api/admin/dashboard/billing-progress/outlets/export';
 export const BILLING_OUTLETS_PAGE_SIZE = 25;
-/** Month picker: the current month + this many previous months. */
-export const BILLING_MONTHS_BACK = 12;
 
 /* ─── API contract ─────────────────────────────────────────────────────────── */
 
@@ -123,12 +125,6 @@ export function shiftMonth(key: string, delta: number): string {
   const ny = Math.floor(idx / 12);
   const nm = (idx % 12) + 1;
   return `${ny}-${String(nm).padStart(2, '0')}`;
-}
-
-/** The current IST month + the previous `back` months, newest first. */
-export function monthOptions(now: Date = new Date(), back = BILLING_MONTHS_BACK): string[] {
-  const cur = istMonthKey(now);
-  return Array.from({ length: back + 1 }, (_, i) => shiftMonth(cur, -i));
 }
 
 /**
@@ -303,11 +299,20 @@ export const TVS_NOT_FOR_LIST =
 
 /* ─── Card ─────────────────────────────────────────────────────────────────── */
 
-export function BillingProgressCard({ programState }: { programState: DashboardProgram }) {
-  // The card has NO program dropdown of its own — it follows the Overview page's program filter.
+export function BillingProgressCard({
+  programState, month: pageMonth, monthReady = true,
+}: {
+  programState: DashboardProgram;
+  /** The page month (`YYYY-MM` or `all`) — from useDashboardMonth(). Under `all` the card shows the current IST month. */
+  month: string;
+  /** false until the page month has been read from the URL (the card waits, like the page). */
+  monthReady?: boolean;
+}) {
+  // The card has NO program or month dropdown of its own — it follows the Overview page's filters.
   const { program, ready: programReady, reconcile } = programState;
-  const months = useMemo(() => monthOptions(), []);
-  const [month, setMonth] = useState<string>(months[0]);
+  const allTime = pageMonth === ALL_TIME;
+  // The billing endpoint takes a real month only; "All time" → the current IST month (the card says so).
+  const month = effectiveDashboardMonth(pageMonth);
   const [outletType, setOutletType] = useState('');
   const [managerId, setManagerId] = useState('');
 
@@ -329,7 +334,7 @@ export function BillingProgressCard({ programState }: { programState: DashboardP
   const canTvs = perms.ready && canDownloadTargetVsSales(perms.role, perms.permissions);
 
   useEffect(() => {
-    if (!programReady) return;
+    if (!programReady || !monthReady) return;
     let cancelled = false;
     let dropped = false;
     setLoading(true);
@@ -356,7 +361,7 @@ export function BillingProgressCard({ programState }: { programState: DashboardP
       })
       .finally(() => { if (!cancelled && !dropped) setLoading(false); });
     return () => { cancelled = true; };
-  }, [filters, programReady, reconcile]);
+  }, [filters, programReady, monthReady, reconcile]);
 
   const refetching = loading && !!data;
   const kpi = data?.kpi ?? null;
@@ -407,6 +412,10 @@ export function BillingProgressCard({ programState }: { programState: DashboardP
           {subtitle && (
             <p className="text-xs text-gray-500 mt-0.5 break-words" data-testid="billing-progress-subtitle">{subtitle}</p>
           )}
+          {allTime && (
+            // The month the numbers on screen are for (matches the title even while a refetch is in flight).
+            <MonthlyCardNote month={data?.month ?? month} className="mt-1.5" testId="billing-monthly-note" />
+          )}
         </div>
         {refetching && (
           <span className="flex items-center gap-1 text-[11px] text-gray-400" data-testid="billing-progress-refetching">
@@ -416,19 +425,9 @@ export function BillingProgressCard({ programState }: { programState: DashboardP
         )}
       </div>
 
-      {/* Filters */}
+      {/* Filters (the month comes from the page's Month picker) */}
+      {(opts.outletTypes.length > 0 || opts.managers.length > 0) && (
       <div className="grid grid-cols-1 sm:flex sm:flex-wrap sm:items-end gap-2 sm:gap-3">
-        <label className="flex flex-col gap-1 text-xs font-medium text-gray-500 min-w-0">
-          Month
-          <select
-            data-testid="billing-month"
-            className={selectCls}
-            value={month}
-            onChange={(e) => setMonth(e.target.value)}
-          >
-            {months.map((m) => <option key={m} value={m}>{monthWords(m)}</option>)}
-          </select>
-        </label>
         {opts.outletTypes.length > 0 && (
           <label className="flex flex-col gap-1 text-xs font-medium text-gray-500 min-w-0">
             Outlet type
@@ -462,6 +461,7 @@ export function BillingProgressCard({ programState }: { programState: DashboardP
           </label>
         )}
       </div>
+      )}
 
       {canTvs && data && kpi && !error && (
         <TargetVsSalesDownload
