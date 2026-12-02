@@ -6,7 +6,7 @@ import {
   ArrowLeft, CheckCircle, Clock, AlertCircle,
   Pencil, Save, X, ChevronDown, ChevronUp,
   Palette, Shield, Users, Bell, FileText, Wallet, Building2, ShoppingBag, Loader2,
-  Settings, Power, Globe, Plus, Trash2, Star, Image as ImageIcon, Upload, ExternalLink, PiggyBank,
+  Settings, Power, Globe, Plus, Trash2, Star, Image as ImageIcon, Upload, ExternalLink, PiggyBank, Mail,
 } from 'lucide-react';
 import { validateTenantDomain, normalizeTenantDomain, TENANT_DOMAIN_SUFFIX, tenantSiteUrl } from '@/lib/platform/platform-admin';
 import type { ClientConfig, FeatureKey, FeatureFlags } from '@/lib/platform/client-config';
@@ -20,6 +20,7 @@ import { TicketRemarksEmailCard } from '@/components/operator/ticket-remarks-ema
 import { FundConsoleSection } from '@/components/operator/fund-console-section';
 import { NotificationTemplatesEditor, UNSAVED_NOTIFICATIONS_MESSAGE } from '@/components/operator/notification-templates-editor';
 import { useUnsavedChangesGuard } from '@/lib/use-unsaved-changes-guard';
+import { PayoutTrackerRecipientsSection, UNSAVED_TRACKER_MESSAGE } from '@/components/operator/payout-tracker-recipients-section';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Feature metadata — label + description for each toggle
@@ -218,7 +219,12 @@ function ClientConfigEditor({ initialConfig }: { initialConfig: ClientConfig }) 
   const [ntDirty, setNtDirty] = useState(false);
   const [senderDirty, setSenderDirty] = useState(false);
   const notificationsDirty = (isGifsyAdmin && ntDirty) || senderDirty;
-  useUnsavedChangesGuard(notificationsDirty, UNSAVED_NOTIFICATIONS_MESSAGE);
+  // Unsaved edits to the daily payout-tracker email recipients share the SAME single leave-page guard.
+  const [trackerDirty, setTrackerDirty] = useState(false);
+  useUnsavedChangesGuard(
+    notificationsDirty || trackerDirty,
+    notificationsDirty ? UNSAVED_NOTIFICATIONS_MESSAGE : UNSAVED_TRACKER_MESSAGE,
+  );
 
   // The console's OWN host decides whether a tenant link needs the `uat-` staging marker, so a
   // staging console links to the staging site (not prod, which 404s for a staging-only tenant).
@@ -595,6 +601,23 @@ function ClientConfigEditor({ initialConfig }: { initialConfig: ClientConfig }) 
           Deep link: /gifsy/clients/<slug>#fund opens + scrolls to this section. API-enforced (payouts:read / manage_fund). */}
       <Section icon={PiggyBank} title="Fund" id="fund">
         <FundConsoleSection slug={config.slug} />
+      </Section>
+
+      {/* Daily payout-tracker email — the client's To / CC lists (GET/PUT /api/gifsy/clients/:slug/payout-tracker…).
+          Schedule + on/off are read-only here (Gifsy tech team). API-enforced (tenancy:read / tenancy:write + staff
+          tenant grant). keepMounted: staged edits survive a collapse. Deep link: /gifsy/clients/<slug>#payout-tracker-email. */}
+      <Section
+        icon={Mail}
+        title="Daily payout-tracker email"
+        id="payout-tracker-email"
+        keepMounted
+        badge={trackerDirty ? (
+          <span data-testid="tracker-unsaved" className="text-[11px] font-medium text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-full px-2 py-0.5">
+            Unsaved changes
+          </span>
+        ) : null}
+      >
+        <PayoutTrackerRecipientsSection slug={config.slug} onDirtyChange={setTrackerDirty} />
       </Section>
     </div>
   );

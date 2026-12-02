@@ -41,19 +41,76 @@ const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 export const DEFAULT_SEND_TIME_IST = '10:00';
 export const DEFAULT_DAYS = [1, 2, 3, 4, 5, 6];
 
-function emails(raw: unknown, field: string, errors: string[]): string[] {
+type RecipientField = 'recipients' | 'cc';
+
+interface EmailListFindings {
+  invalid: Array<{ field: RecipientField; value: string }>;
+  duplicates: Array<{ field: RecipientField; value: string }>;
+  notAList: RecipientField[];
+}
+
+function emails(raw: unknown, field: RecipientField, errors: string[], found?: EmailListFindings): string[] {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw)) {
     errors.push(`${field} must be a list of email addresses`);
+    found?.notAList.push(field);
     return [];
   }
   const out: string[] = [];
   for (const item of raw) {
     const e = typeof item === 'string' ? item.trim().toLowerCase() : '';
-    if (!EMAIL_RE.test(e)) errors.push(`${field}: "${String(item)}" is not a valid email address`);
-    else if (!out.includes(e)) out.push(e);
+    if (!EMAIL_RE.test(e)) {
+      errors.push(`${field}: "${String(item)}" is not a valid email address`);
+      found?.invalid.push({ field, value: String(item) });
+    } else if (!out.includes(e)) out.push(e);
+    else found?.duplicates.push({ field, value: e });
   }
   return out;
+}
+
+/** Result of checking a To + CC pair against the tracker's recipient rules (see checkTrackerRecipients). */
+export interface TrackerRecipientCheck {
+  /** Normalised To list (trimmed, lower-cased, deduped, order kept). */
+  recipients: string[];
+  /** Normalised CC list — also minus anything already in To. */
+  cc: string[];
+  /** Every rule broken, as the stored-config parser reports it ([] = valid). */
+  errors: string[];
+  /** Every entry that is not a valid email address, as given. */
+  invalid: Array<{ field: RecipientField; value: string }>;
+  /** Entries that collapsed into an earlier identical address in the SAME list (after trim + lower-case). */
+  duplicates: Array<{ field: RecipientField; value: string }>;
+  /** CC entries dropped because the address is already in To. */
+  ccAlsoInTo: string[];
+  /** A field that was not a list at all. */
+  notAList: RecipientField[];
+  /** To is empty (and To had no invalid entries to explain it). */
+  emptyTo: boolean;
+  /** Distinct To + CC addresses after normalising. */
+  total: number;
+  /** total > MAX_TOTAL_RECIPIENTS. */
+  overLimit: boolean;
+}
+
+/**
+ * THE recipient rules of the payout tracker — used by parsePayoutTrackerConfig (the scheduled send) AND the Gifsy
+ * console recipients editor, so a list the editor accepts is exactly a list the sender accepts. Never throws.
+ * Rules: each entry a valid email (trimmed, lower-cased); deduped; cc minus anything in To; ≥ 1 To;
+ * To + CC ≤ MAX_TOTAL_RECIPIENTS distinct addresses.
+ */
+export function checkTrackerRecipients(rawRecipients: unknown, rawCc: unknown): TrackerRecipientCheck {
+  const errors: string[] = [];
+  const found: EmailListFindings = { invalid: [], duplicates: [], notAList: [] };
+  const recipients = emails(rawRecipients, 'recipients', errors, found);
+  const ccAll = emails(rawCc, 'cc', errors, found);
+  const ccAlsoInTo = ccAll.filter((e) => recipients.includes(e));
+  const cc = ccAll.filter((e) => !recipients.includes(e));
+  const emptyTo = recipients.length === 0 && !errors.some((e) => e.startsWith('recipients'));
+  if (emptyTo) errors.push('recipients is empty');
+  const total = recipients.length + cc.length;
+  const overLimit = total > MAX_TOTAL_RECIPIENTS;
+  if (overLimit) errors.push(`recipients + cc has ${total} distinct addresses — at most ${MAX_TOTAL_RECIPIENTS} allowed`);
+  return { recipients, cc, errors, ...found, ccAlsoInTo, emptyTo, total, overLimit };
 }
 
 /** Parse a stored settingValue. Never throws. */
@@ -63,13 +120,9 @@ export function parsePayoutTrackerConfig(raw: unknown): ParsedConfig {
   const o = raw as Record<string, unknown>;
   if (o.enabled !== true) return { kind: 'off' };
 
-  const errors: string[] = [];
-  const recipients = emails(o.recipients, 'recipients', errors);
-  const cc = emails(o.cc, 'cc', errors).filter((e) => !recipients.includes(e));
-  if (recipients.length === 0 && !errors.some((e) => e.startsWith('recipients'))) errors.push('recipients is empty');
-  if (recipients.length + cc.length > MAX_TOTAL_RECIPIENTS) {
-    errors.push(`recipients + cc has ${recipients.length + cc.length} distinct addresses — at most ${MAX_TOTAL_RECIPIENTS} allowed`);
-  }
+  const check = checkTrackerRecipients(o.recipients, o.cc);
+  const errors: string[] = [...check.errors];
+  const { recipients, cc } = check;
 
   let sendTimeIst = DEFAULT_SEND_TIME_IST;
   if (o.sendTimeIst !== undefined) {
