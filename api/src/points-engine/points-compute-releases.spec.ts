@@ -358,9 +358,87 @@ describe('void — neighbour months + the prepared file is withdrawn (audit M3 /
     d.auditLog.findFirst.mockResolvedValueOnce(rec({ route: 'payoutReport', paid: { cf_p: ['A'] }, exportRequestId: 'exp-7' })).mockResolvedValueOnce(null);
     await voidRelease(inTx(d), gifsy, 'r1', 'not used for payment at all');
     const calls = d.exportRequest.updateMany.mock.calls.map((c) => c[0]) as Array<{ where: { status: unknown }; data: Record<string, unknown> }>;
-    expect(calls[0]).toMatchObject({ where: { id: 'exp-7', clientId: 'bajaj', status: 'READY' } });
+    expect(calls[0]).toMatchObject({ where: { id: { in: ['exp-7'] }, clientId: 'bajaj', status: 'READY' } });
     expect((calls[0].data.expiresAt as Date).getTime()).toBeLessThan(Date.now());
-    expect(calls[1]).toMatchObject({ where: { id: 'exp-7', clientId: 'bajaj', status: { in: ['QUEUED', 'RUNNING'] } }, data: { status: 'FAILED' } });
+    expect(calls[1]).toMatchObject({ where: { id: { in: ['exp-7'] }, clientId: 'bajaj', status: { in: ['QUEUED', 'RUNNING'] } }, data: { status: 'FAILED' } });
   });
 });
 
+// ── Fix round 4 (money audit MED-1 … MED-4) ──────────────────────────────────────────────────────────────────────
+describe('fix round 4', () => {
+  const rec = (metadata: Record<string, unknown>) => ({ id: 'r1', metadata: { clientId: 'bajaj', period: '2026-11', ...metadata } });
+
+  it('MED-1: an identical re-download is LINKED to the release; a void withdraws its own, the linked and EVERY same-kind request of the period', async () => {
+    const d = db({ records: [{ id: 'r1', metadata: { clientId: 'bajaj', route: 'payoutReport', key: 'pp_new', paid: { cf_p: ['A'] } } }] });
+    await recordRelease(d as never, admin, preview([pay('A', 100)]), 'payoutReport', { exportRequestId: 'exp-2' });
+    expect(d.auditLog.create.mock.calls[0][0]).toMatchObject({
+      data: { entityType: 'POINTS_ENGINE_RELEASE_REDOWNLOAD', entityId: 'r1', metadata: { exportRequestId: 'exp-2' } },
+    });
+
+    const v = db();
+    v.auditLog.findFirst.mockResolvedValueOnce(rec({ route: 'payoutReport', paid: { cf_p: ['A'] }, exportRequestId: 'exp-1' })).mockResolvedValueOnce(null);
+    v.auditLog.findMany.mockImplementation(async (a: { where: { entityType: string; entityId?: unknown } }) =>
+      a.where.entityType === 'POINTS_ENGINE_RELEASE_REDOWNLOAD' ? [{ entityId: 'r1', metadata: { exportRequestId: 'exp-2' } }] : [],
+    );
+    v.exportRequest.findMany.mockResolvedValue([
+      { id: 'exp-1', params: { period: '2026-11' } },
+      { id: 'exp-4', params: { period: '2026-11' } }, // another identical file of the month
+      { id: 'exp-old', params: { period: '2026-10' } }, // another month — untouched
+    ] as never);
+    await voidRelease(inTx(v), gifsy, 'r1', 'not used for payment at all');
+    expect(v.exportRequest.findMany.mock.calls[0][0].where).toEqual({ clientId: 'bajaj', kind: { in: ['points-payout-report', 'points-payout-tracker'] } });
+    const upd = v.exportRequest.updateMany.mock.calls.map((c) => c[0]) as Array<{ where: { id: { in: string[] }; status: unknown } }>;
+    expect([...upd[0].where.id.in].sort()).toEqual(['exp-1', 'exp-2', 'exp-4']);
+    expect(upd[0].where.status).toBe('READY');
+    expect(upd[1].where.status).toEqual({ in: ['QUEUED', 'RUNNING'] });
+  });
+
+  it('MED-3: a lock-held check fails a stale build (request → FAILED) and voids its release; an unlocked read writes nothing', async () => {
+    const old = new Date(Date.now() - 2 * 60 * 60_000);
+    const mk = () => {
+      const d = db({
+        records: [{ id: 'r9', metadata: { clientId: 'bajaj', route: 'creditUpload', key: 'pe_old', paid: { cf1: ['Z'] }, pending: true, exportRequestId: 'e9' } }],
+        requests: [{ id: 'e9', status: 'RUNNING', createdAt: old, startedAt: old, heartbeatAt: old }],
+      });
+      return d;
+    };
+    const unlocked = mk();
+    await assertNotPaidAgain(unlocked as never, admin, preview([pts('A', 10)]), 'creditUpload', (m) => new Error(m));
+    expect(unlocked.exportRequest.updateMany).not.toHaveBeenCalled();
+    const locked = mk();
+    await assertNotPaidAgain(locked as never, admin, preview([pts('A', 10)]), 'creditUpload', (m) => new Error(m), { lockHeld: true });
+    expect(locked.exportRequest.updateMany).toHaveBeenCalledWith({
+      where: { id: 'e9', clientId: 'bajaj', status: { in: ['QUEUED', 'RUNNING'] } },
+      data: expect.objectContaining({ status: 'FAILED' }),
+    });
+    expect(locked.auditLog.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ entityType: 'POINTS_ENGINE_RELEASE_VOID', entityId: 'r9', metadata: expect.objectContaining({ automatic: true }) }),
+    });
+  });
+
+  it('MED-4: a payout report void ignores a POINTS batch paying the same outlets (other field); its own payout field still refuses', async () => {
+    const pointsBatch = { id: 'bp', batchCode: 'CB-2026-11-010', status: 'CONFIRMED', period: '2026-11', rows: [{ outletId: 'A', fieldId: 'cf_points', amount: 900 }] };
+    const ok = db({ batches: [pointsBatch] });
+    ok.auditLog.findFirst.mockResolvedValueOnce(rec({ route: 'payoutReport', paid: { cf_p: ['A'] } })).mockResolvedValueOnce(null);
+    await expect(voidRelease(inTx(ok), gifsy, 'r1', 'not used for payment at all')).resolves.toEqual({ voided: true });
+    const used = db({ batches: [{ ...pointsBatch, rows: [{ outletId: 'A', fieldId: 'cf_p', amount: 50000 }] }] });
+    used.auditLog.findFirst.mockResolvedValueOnce(rec({ route: 'payoutReport', paid: { cf_p: ['A'] } })).mockResolvedValueOnce(null);
+    await expect(voidRelease(inTx(used), gifsy, 'r1', 'not used for payment at all')).rejects.toThrow(/looks uploaded/);
+  });
+
+  it('MED-2: voidFailedBuildRelease voids only a still-PENDING release of THAT request (not READY, not already void, not LIVE)', async () => {
+    const { voidFailedBuildRelease } = await import('./points-compute-releases');
+    const pendingRec = rec({ route: 'creditUpload', paid: { cf1: ['A'] }, pending: true, exportRequestId: 'e1' });
+    const go = async (lookups: unknown[]) => {
+      const d = db();
+      for (const l of lookups) d.auditLog.findFirst.mockResolvedValueOnce(l as never);
+      const res = await voidFailedBuildRelease(inTx(d), d as never, admin, 'e1');
+      return { res, d };
+    };
+    expect((await go([pendingRec, null, null, pendingRec, null])).res).toBe(true);
+    expect((await go([pendingRec, { id: 'ready' }, null])).res).toBe(false);
+    expect((await go([pendingRec, null, { id: 'void' }])).res).toBe(false);
+    expect((await go([rec({ route: 'creditUpload', paid: {}, exportRequestId: 'e1' })])).res).toBe(false); // LIVE (not pending)
+    expect((await go([null])).res).toBe(false);
+  });
+});

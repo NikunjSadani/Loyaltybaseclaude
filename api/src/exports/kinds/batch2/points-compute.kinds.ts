@@ -41,13 +41,12 @@ import { SalesMonthClosedGuard } from '../../../sales-import/months/sales-month-
 import { TenantSettingsService } from '../../../tenant/tenant-settings.service';
 import { ExportRefusedException, httpErrorText, type ExportAccess, type ExportKindDef, type ExportRunContext } from '../../export-kinds';
 import {
-  BUILD_FAILED_VOID_REASON,
   assertNotPaidAgain,
   confirmReleaseReady,
   assertUnfilteredRun,
   lockReleases,
   recordRelease,
-  voidRelease,
+  voidFailedBuildRelease,
 } from '../../../points-engine/points-compute-releases';
 import type { ReleaseRoute } from '../../../points-engine/points-compute.types';
 import type { XlsxStreamWriter } from '../../../common/xlsx-stream';
@@ -171,15 +170,15 @@ function pointsKind(opts: {
         });
       }
       // Authoritative check + record under the same lock createBatch takes for the credit month (all paths serialise).
-      // Recorded BEFORE the file is written (holding the lock + a DB transaction through a minutes-long streamed build
-      // is not feasible); a build that then FAILS voids its own record automatically (no file reached anyone), and a
-      // re-download of the same run (same key) is always allowed — so the record never outlives a file that does not exist.
-      let releaseId: string | null = null;
+      // Recorded PENDING before the file is written (holding the lock + a DB transaction through a minutes-long streamed
+      // build is not feasible). It turns LIVE only when the worker marks the file READY (`onReady`); a build the worker
+      // records FAILED voids it (`onFailed`) — never from inside run(), so a stop / requeue keeps it PENDING and the
+      // retried build completes it (audit MED-2). A re-download of the same run (same key) is always allowed.
       if (opts.release) {
         const route = opts.release;
-        releaseId = await ctx.prisma.$transaction(async (tx) => {
+        await ctx.prisma.$transaction(async (tx) => {
           await lockReleases(tx, ctx.clientId, preview.period);
-          await assertNotPaidAgain(tx, ctx.user, preview, route, (m) => new ExportRefusedException(m));
+          await assertNotPaidAgain(tx, ctx.user, preview, route, (m) => new ExportRefusedException(m), { lockHeld: true });
           return recordRelease(tx, ctx.user, preview, route, { exportRequestId: ctx.requestId ?? null });
         });
       }
@@ -187,12 +186,6 @@ function pointsKind(opts: {
       try {
         rowCount = await opts.write(preview, out);
       } catch (e) {
-        if (releaseId) {
-          const id = releaseId;
-          await voidRelease((fn) => ctx.prisma.$transaction((tx) => fn(tx as never)), ctx.user, id, BUILD_FAILED_VOID_REASON, { automatic: true }).catch(
-            () => undefined, // never mask the build error; a leftover record is voidable by a Gifsy admin
-          );
-        }
         if (opts.requiresVisibilityAcceptance) {
           await PointsComputeService.recordImportedMonthsOutcome(ctx.prisma, ctx.user, preview, confirmationId, {
             route: opts.route, entityId: importedEntity, released: false, detail: { error: (e as Error)?.message ?? String(e) },
@@ -218,13 +211,20 @@ function pointsKind(opts: {
       return { rowCount };
     },
     // The file is stored and READY → its PENDING release becomes LIVE (audit H3).
-    ...(opts.release ? { onReady: (ctx: ExportRunContext) => releaseReady(ctx) } : {}),
+    ...(opts.release
+      ? { onReady: (ctx: ExportRunContext) => releaseReady(ctx), onFailed: (ctx: ExportRunContext) => releaseFailed(ctx) }
+      : {}),
   };
 }
 
 /** Kind `onReady`: the background build's file exists → its PENDING release (if any) is LIVE for good. */
 async function releaseReady(ctx: ExportRunContext): Promise<void> {
   if (ctx.requestId) await confirmReleaseReady(ctx.prisma, ctx.clientId, ctx.requestId);
+}
+
+/** Kind `onFailed`: the worker recorded the build FAILED → the PENDING release of THIS request is voided (MED-2). */
+async function releaseFailed(ctx: ExportRunContext): Promise<void> {
+  if (ctx.requestId) await voidFailedBuildRelease((fn) => ctx.prisma.$transaction((tx) => fn(tx as never)), ctx.prisma, ctx.user, ctx.requestId);
 }
 
 /** A 400 refusal (plain words) re-thrown as the Downloads page's refusal (409) with the SAME words. */
@@ -328,9 +328,10 @@ export const POINTS_PAYOUT_TRACKER_KIND: ExportKindDef<PayoutTrackerDownloadPara
     PointsComputeService.assertMoneyRunAllowed(monthly, ctx.user, p.confirmImportedMonthsKey ?? null);
     PointsComputeService.assertVisibilityPendingAccepted(monthly, p.acceptVisibilityPendingKey ?? null);
 
-    const releaseId = await ctx.prisma.$transaction(async (tx) => {
+    // Recorded PENDING; LIVE on READY (onReady), voided when the worker records the build FAILED (onFailed) — MED-2.
+    await ctx.prisma.$transaction(async (tx) => {
       await lockReleases(tx, ctx.clientId, prep.release.period);
-      const refusal = await trackerPayOnceRefusal(tx, ctx.user, prep);
+      const refusal = await trackerPayOnceRefusal(tx, ctx.user, prep, { lockHeld: true });
       if (refusal) throw new ExportRefusedException(refusal);
       return recordRelease(tx, ctx.user, prep.release, 'payoutReport', {
         exportRequestId: ctx.requestId ?? null,
@@ -340,16 +341,7 @@ export const POINTS_PAYOUT_TRACKER_KIND: ExportKindDef<PayoutTrackerDownloadPara
       });
     });
     const rowCount = prep.pack.rows.retail.length + prep.pack.rows.ws.length;
-    try {
-      await out.writeWorkbook(prep.pack.workbook, rowCount);
-    } catch (e) {
-      if (releaseId) {
-        await voidRelease((fn) => ctx.prisma.$transaction((tx) => fn(tx as never)), ctx.user, releaseId, BUILD_FAILED_VOID_REASON, { automatic: true }).catch(
-          () => undefined,
-        );
-      }
-      throw e;
-    }
+    await out.writeWorkbook(prep.pack.workbook, rowCount);
     await PointsComputeService.recordVisibilityAcceptance(ctx.prisma, ctx.user, monthly, {
       route,
       entityId: ctx.requestId ?? `${ctx.clientId}:${p.period}`,
@@ -379,6 +371,7 @@ export const POINTS_PAYOUT_TRACKER_KIND: ExportKindDef<PayoutTrackerDownloadPara
     return { rowCount };
   },
   onReady: (ctx: ExportRunContext) => releaseReady(ctx),
+  onFailed: (ctx: ExportRunContext) => releaseFailed(ctx),
 };
 
 const TRACKER_KIND_LOGGER = new Logger('PointsPayoutTrackerKind');

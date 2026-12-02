@@ -459,6 +459,11 @@ export default function PointsComputePage() {
   const [checking, setChecking] = useState(false);
   // A queued payment file being prepared — polled until READY / FAILED, then the releases are refreshed (audit L2).
   const [pendingExportId, setPendingExportId] = useState<string | null>(null);
+  // Whether the polled file is a PAYOUT file (then the heavy check is rebuilt once it is READY).
+  const pendingIsPayoutRef = useRef(false);
+  const setPendingIsPayout = (v: boolean) => {
+    pendingIsPayoutRef.current = v;
+  };
   const latestPreview = useRef<{ preview: ComputePreview; applied: AppliedFilter } | null>(null);
   // §3a: the admin's explicit "I accept N outlets will read visibility = not approved" for THIS preview.
   const [visAccepted, setVisAccepted] = useState(false);
@@ -517,7 +522,7 @@ export default function PointsComputePage() {
       setReleases(res.data.releases && res.data.releases.items.length > 0 ? res.data.releases : null);
       setApplied(filter);
       latestPreview.current = { preview: res.data, applied: filter };
-      if (res.data.payoutReportFormat === 'CLIENT_TRACKER') void runCheck(filter.period);
+      if (res.data.payoutReportFormat === 'CLIENT_TRACKER') void runCheck(filter.period, res.data.payoutKey, false);
       setAppliedSourceKey(res.data.sourceKey);
       setStep('preview');
     } else {
@@ -527,16 +532,21 @@ export default function PointsComputePage() {
   };
 
   /** The client-format payment-file pre-check (heavy — runs once per preview, and after a download / void). */
-  const runCheck = async (forPeriod: string) => {
+  const runCheck = async (forPeriod: string, payoutKey: string, fresh: boolean) => {
     setChecking(true);
-    const res = await trackerPaymentCheck(forPeriod);
+    const res = await trackerPaymentCheck(forPeriod, { payoutKey, fresh });
+    // A late answer for a period that is no longer the applied one is ignored (audit L3).
+    if (latestPreview.current?.applied.period !== forPeriod) return;
     setChecking(false);
     if (res?.success) setCheck(res.data);
-    else setCheck({ formatName: '', period: forPeriod, refusal: res?.error ?? 'Could not check the payment file.', blockers: [], alreadyPaid: null, notes: { client: [], ops: [] } });
+    else if (!res?.success) setCheck({ formatName: '', period: forPeriod, refusal: res?.error ?? 'Could not check the payment file.', blockers: [], alreadyPaid: null, notes: { client: [], ops: [] } });
   };
 
-  /** Re-read the period's releases (light — no recompute) after a download / commit / void (audit L2). */
-  const refreshReleases = async () => {
+  /**
+   * Re-read the period's releases (light — no recompute) after a download / commit / void (audit L2). The heavy
+   * payment-file check is rebuilt only after a PAYOUT download or a void (`recheck`), never after a credit-upload / commit.
+   */
+  const refreshReleases = async (recheck = false) => {
     const cur = latestPreview.current;
     if (!cur) return;
     const res = await releasesStatus({
@@ -548,14 +558,15 @@ export default function PointsComputePage() {
       filtered: !!(cur.applied.program || cur.applied.kpiCode),
     });
     if (res?.success) setReleases(res.data.items.length > 0 ? res.data : null);
-    if (cur.preview.payoutReportFormat === 'CLIENT_TRACKER') await runCheck(cur.applied.period);
+    if (recheck && cur.preview.payoutReportFormat === 'CLIENT_TRACKER') await runCheck(cur.applied.period, cur.preview.payoutKey, true);
   };
 
   /** After a money download: refresh now; a queued (background) file is polled until READY / FAILED, then refreshed. */
-  const afterMoneyDownload = (out: DownloadOutcome | null) => {
+  const afterMoneyDownload = (out: DownloadOutcome | null, payout: boolean) => {
     if (!out || out.kind === 'error') return;
-    void refreshReleases();
+    void refreshReleases(payout);
     if (out.kind === 'queued' && out.exportRequestId) setPendingExportId(out.exportRequestId);
+    setPendingIsPayout(payout);
   };
 
   useEffect(() => {
@@ -572,7 +583,7 @@ export default function PointsComputePage() {
           stopped = true;
           clearInterval(timer);
           setPendingExportId(null);
-          await refreshReleases();
+          await refreshReleases(pendingIsPayoutRef.current);
         }
       })();
     }, EXPORT_POLL_MS);
@@ -588,7 +599,7 @@ export default function PointsComputePage() {
     setExportMsg(null);
     const out = await fileAction.run(() => downloadExport({ ...applied, ...visAccept, ...importedAccept, expectedKey: preview?.sourceKey ?? null }));
     showOutcome(out, 'Credit-upload file downloaded.');
-    afterMoneyDownload(out);
+    afterMoneyDownload(out, false);
   };
 
   const handleReport = async () => {
@@ -607,7 +618,7 @@ export default function PointsComputePage() {
         : downloadPayoutReport(q),
     );
     showOutcome(out, 'Payout report downloaded.');
-    afterMoneyDownload(out);
+    afterMoneyDownload(out, true);
   };
 
   /** Client-format tenants: the standard payout layout, for checking only — never a payment record (no release). */
@@ -1013,7 +1024,7 @@ export default function PointsComputePage() {
                       {it.state === 'PENDING' && <span className="ml-1 font-semibold text-amber-700">· being prepared (already locks the period)</span>}
                       {it.state === 'FAILED' && <span className="ml-1 font-semibold text-gray-500">· not prepared (the build failed — nothing paid)</span>}
                       {isGifsyAdmin && it.voidable && (
-                        <VoidRelease id={it.id} onVoided={() => void refreshReleases()} />
+                        <VoidRelease id={it.id} onVoided={() => void refreshReleases(true)} />
                       )}
                     </li>
                   ))}
@@ -1377,7 +1388,8 @@ export default function PointsComputePage() {
                 <div className="space-y-1 text-xs text-gray-500" data-testid="payout-client-format-note">
                   <p>
                     <strong>Payout report ({clientFormatName} format)</strong> — the payment file: the client&apos;s own workbook
-                    (the payout-tracker layout) for {monthLabel(applied.period)}, KYC-approved outlets only.
+                    (the payout-tracker layout) for {monthLabel(applied.period)}, KYC-approved outlets only. It pays the retail ₹
+                    payouts; its wholesale points are for information — they are credited through the credit file / in-portal credit.
                   </p>
                   <p>
                     <strong>Working file (internal)</strong> — the engine&apos;s standard payout layout, for checking only. It is not a

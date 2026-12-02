@@ -251,3 +251,49 @@ describe('export kinds — onReady hook', () => {
     await expect(throwing.processor.processClaimed({ ...throwing.rows[0], status: 'RUNNING', claimToken: 'tok', attempts: 1 } as ExportRequest)).resolves.toBe('finished');
   });
 });
+
+describe('export kinds — onFailed hook (audit MED-2)', () => {
+  const kindWith = (onFailed: jest.Mock): AnyExportKind => ({ ...EXPORT_KINDS.get('points-preview-report')!, onFailed });
+  const claimed = (h: ReturnType<typeof harness>, attempts = 1) => ({ ...h.rows[0], status: 'RUNNING', claimToken: 'tok', attempts } as ExportRequest);
+
+  it('called when the build really FAILED (run throws / upload rejects / attempts exhausted), with the request id', async () => {
+    const onFailed = jest.fn(async () => undefined);
+    const thrown = harness(kindWith(onFailed));
+    thrown.run.mockRejectedValueOnce(new Error('boom'));
+    await thrown.svc.request(CLIENT_ADMIN, 'points-preview-report', { period: '2026-10' }, REQ);
+    await expect(thrown.processor.processClaimed(claimed(thrown))).resolves.toBe('finished');
+    expect(onFailed).toHaveBeenCalledTimes(1);
+    expect((onFailed.mock.calls[0] as unknown[])[0]).toMatchObject({ requestId: 'r0' });
+
+    onFailed.mockClear();
+    const upload = harness(kindWith(onFailed));
+    await upload.svc.request(CLIENT_ADMIN, 'points-preview-report', { period: '2026-10' }, REQ);
+    const storageFail = { uploadStream: jest.fn(async (_k: string, source: Readable) => { source.resume(); throw new Error('gcs down'); }), deleteFile: jest.fn(async () => undefined) };
+    const proc = new ExportsProcessorService(upload.prisma as unknown as PrismaService, storageFail as unknown as StorageService, {} as ModuleRef, new Map([[upload.kind.kind, upload.kind]]));
+    await expect(proc.processClaimed(claimed(upload))).resolves.toBe('finished');
+    expect(upload.prisma.exportRequest.updateMany.mock.calls.at(-1)![0].data.status).toBe('FAILED');
+    expect(onFailed).toHaveBeenCalledTimes(1);
+
+    onFailed.mockClear();
+    const exhausted = harness(kindWith(onFailed));
+    await exhausted.svc.request(CLIENT_ADMIN, 'points-preview-report', { period: '2026-10' }, REQ);
+    await expect(exhausted.processor.processClaimed(claimed(exhausted, 99))).resolves.toBe('finished');
+    expect(onFailed).toHaveBeenCalledTimes(1);
+  });
+
+  it('NOT called on a stop / requeue (released) nor on a superseded finish', async () => {
+    const onFailed = jest.fn(async () => undefined);
+    const stopped = harness(kindWith(onFailed));
+    await stopped.svc.request(CLIENT_ADMIN, 'points-preview-report', { period: '2026-10' }, REQ);
+    const stop = { requested: true, onStop: (cb: () => void) => { cb(); return () => undefined; } };
+    await expect(stopped.processor.processClaimed(claimed(stopped), stop as never)).resolves.toBe('released');
+    expect(onFailed).not.toHaveBeenCalled();
+
+    const superseded = harness(kindWith(onFailed));
+    superseded.run.mockRejectedValueOnce(new Error('boom'));
+    superseded.prisma.exportRequest.updateMany.mockResolvedValue({ count: 0 }); // another attempt owns the row
+    await superseded.svc.request(CLIENT_ADMIN, 'points-preview-report', { period: '2026-10' }, REQ);
+    await expect(superseded.processor.processClaimed(claimed(superseded))).resolves.toBe('superseded');
+    expect(onFailed).not.toHaveBeenCalled();
+  });
+});

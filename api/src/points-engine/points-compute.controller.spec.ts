@@ -67,6 +67,7 @@ describe('PointsComputeController — client-format payment file pre-check', () 
   it('returns blockers, notes, reconciliation and the pay-once refusal for this exact file — records nothing', async () => {
     const payment = jest.requireActual('../reports/payout-tracker/payout-tracker.payment');
     const prep = {
+      monthly: { payoutKey: 'pp_1' },
       blockers: [{ code: 'H1', name: null, programme: 'Unnati', reasons: ['engine error'], kind: 'HELD_BACK' }],
       reconciliation: { previewPayout: 840, filePayout: 600, kycWithheld: { amount: 6043, outlets: 1 }, notOnFile: [], other: 0 },
       fileTotals: { retailPayout: 600, wsPoints: 0, retailOutlets: 1, wsOutlets: 0 },
@@ -90,3 +91,23 @@ describe('PointsComputeController — client-format payment file pre-check', () 
   });
 });
 
+describe('PointsComputeController — pre-check cache (audit L1)', () => {
+  afterEach(() => jest.restoreAllMocks());
+  it('reuses a check of the SAME run for ≤ 10 min; `fresh` or another payoutKey rebuilds', async () => {
+    const payment = jest.requireActual('../reports/payout-tracker/payout-tracker.payment');
+    const prep = (key: string) => ({ monthly: { payoutKey: key }, blockers: [], reconciliation: undefined, fileTotals: undefined, notes: { client: [], ops: [] } });
+    const build = jest.spyOn(payment, 'prepareTrackerPayment').mockImplementation(async () => prep('pp_c1'));
+    jest.spyOn(payment, 'trackerPayOnceRefusal').mockResolvedValue(null);
+    const { ctrl } = make();
+    const u = { ...user, clientId: 'cache-tenant' };
+    await ctrl.trackerPaymentCheck(u, { period: '2026-11', payoutKey: 'pp_c1' }); // first: built (no cache yet)
+    await ctrl.trackerPaymentCheck(u, { period: '2026-11', payoutKey: 'pp_c1' }); // cached
+    expect(build).toHaveBeenCalledTimes(1);
+    await ctrl.trackerPaymentCheck(u, { period: '2026-11', payoutKey: 'pp_c1', fresh: true }); // after a payout download / void
+    expect(build).toHaveBeenCalledTimes(2);
+    await ctrl.trackerPaymentCheck(u, { period: '2026-11', payoutKey: 'pp_other' }); // a different run
+    expect(build).toHaveBeenCalledTimes(3);
+    await ctrl.trackerPaymentCheck(u, { period: '2026-11' }); // no key → never cached
+    expect(build).toHaveBeenCalledTimes(4);
+  });
+});

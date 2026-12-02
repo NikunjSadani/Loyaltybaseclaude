@@ -1013,7 +1013,7 @@ export class PointsComputeService {
         {
           kind: batchKind,
           key: sourceKey,
-          guard: (tx) => assertNotPaidAgain(tx, user, preview, 'directCredit', (m) => new ConflictException(m)),
+          guard: (tx) => assertNotPaidAgain(tx, user, preview, 'directCredit', (m) => new ConflictException(m), { lockHeld: true }),
           onCreated: async (tx, b) => {
             await recordRelease(tx, user, preview, 'directCredit', { batchId: b.id, batchCode: b.batchCode });
           },

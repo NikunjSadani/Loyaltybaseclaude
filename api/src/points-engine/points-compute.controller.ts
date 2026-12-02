@@ -85,7 +85,11 @@ export class PointsComputeController {
   async trackerPaymentCheck(@CurrentUser() user: JwtPayload, @Body() dto: TrackerPaymentCheckDto): Promise<TrackerPaymentCheck> {
     const base = { formatName: clientFormatName(user.clientId), period: dto.period, blockers: [], alreadyPaid: null, notes: { client: [], ops: [] } };
     try {
-      const prep = await prepareTrackerPayment({ prisma: this.prisma, compute: this.compute, settings: this.tenantSettings }, user.clientId, dto.period, new Date());
+      // Heavy (a whole tracker build): reuse a check of the SAME run (client × month × payoutKey) for ≤ 10 min unless the
+      // page asks for a fresh one (after a payout download / a void). "Already paid" is always re-read (cheap).
+      const prep = await PointsComputeController.cachedPrep(`${user.clientId}|${dto.period}|${dto.payoutKey ?? ''}`, !!dto.payoutKey && !dto.fresh, () =>
+        prepareTrackerPayment({ prisma: this.prisma, compute: this.compute, settings: this.tenantSettings }, user.clientId, dto.period, new Date()),
+      );
       return {
         ...base,
         blockers: prep.blockers,
@@ -111,6 +115,25 @@ export class PointsComputeController {
   @RequirePermission('points_rules:read')
   releasesStatus(@CurrentUser() user: JwtPayload, @Body() dto: ReleasesStatusDto) {
     return this.compute.releasesStatus(user, dto).then((r) => r ?? { items: [], refused: {} });
+  }
+
+  /** Per-instance cache of payment-file pre-checks (audit L1): key → { at, prep }; ≤ 50 entries, 10-minute TTL. */
+  private static readonly checkCache = new Map<string, { at: number; prep: Awaited<ReturnType<typeof prepareTrackerPayment>> }>();
+  static readonly CHECK_CACHE_TTL_MS = 10 * 60_000;
+
+  static async cachedPrep(
+    key: string,
+    useCache: boolean,
+    build: () => ReturnType<typeof prepareTrackerPayment>,
+  ): ReturnType<typeof prepareTrackerPayment> {
+    const hit = PointsComputeController.checkCache.get(key);
+    if (useCache && hit && Date.now() - hit.at < PointsComputeController.CHECK_CACHE_TTL_MS) return hit.prep;
+    const prep = await build();
+    const cache = PointsComputeController.checkCache;
+    const realKey = `${key.split('|').slice(0, 2).join('|')}|${prep.monthly.payoutKey}`;
+    cache.set(realKey, { at: Date.now(), prep });
+    while (cache.size > 50) cache.delete(cache.keys().next().value as string);
+    return prep;
   }
 
   @Post('releases/:id/void')

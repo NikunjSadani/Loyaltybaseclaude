@@ -180,16 +180,36 @@ describe('points-payout-tracker kind (client-format PAYMENT FILE)', () => {
     expect(releaseCreates(s)).toHaveLength(0);
   }, XLSX_TIMEOUT);
 
-  it('a failed write voids its own PENDING release automatically (never locks without a file)', async () => {
+  it('MED-2: a failed write does NOT void from inside run() (a stop / requeue retries it); the worker FAILED hook does', async () => {
     const s = setup();
     s.ctx.requestId = 'exp-9';
-    s.prisma.auditLog.findFirst
-      .mockResolvedValueOnce({ id: 'rel_1', metadata: { clientId: 'bajaj', period: '2026-11', route: 'payoutReport', key: 'k', paid: { f_ADHO: ['U1'] }, exportRequestId: 'exp-9', pending: true } })
-      .mockResolvedValueOnce(null);
     const out = { addSheet: jest.fn(), finish: jest.fn(), rowCount: 0, writeWorkbook: jest.fn().mockRejectedValue(new Error('upload failed')) };
     await expect(POINTS_PAYOUT_TRACKER_KIND.run(s.ctx, params(), out as never)).rejects.toThrow('upload failed');
-    const voids = s.prisma.auditLog.create.mock.calls.filter((c: [{ data: { entityType: string } }]) => c[0].data.entityType === 'POINTS_ENGINE_RELEASE_VOID');
-    expect(voids).toHaveLength(1);
+    const voids = () => s.prisma.auditLog.create.mock.calls.filter((c: [{ data: { entityType: string } }]) => c[0].data.entityType === 'POINTS_ENGINE_RELEASE_VOID');
+    expect(voids()).toHaveLength(0); // still PENDING
+    // The worker recorded the request FAILED → onFailed voids THIS request's pending release.
+    s.prisma.auditLog.findFirst
+      .mockResolvedValueOnce({ id: 'rel_1', metadata: { clientId: 'bajaj', period: '2026-11', route: 'payoutReport', key: 'k', paid: { f_ADHO: ['U1'] }, exportRequestId: 'exp-9', pending: true } })
+      .mockResolvedValueOnce(null) // no READY row
+      .mockResolvedValueOnce(null) // not voided yet
+      .mockResolvedValueOnce({ id: 'rel_1', metadata: { clientId: 'bajaj', period: '2026-11', route: 'payoutReport', key: 'k', paid: { f_ADHO: ['U1'] }, exportRequestId: 'exp-9', pending: true } })
+      .mockResolvedValueOnce(null);
+    await POINTS_PAYOUT_TRACKER_KIND.onFailed!(s.ctx, params(), 'upload failed');
+    expect(voids()).toHaveLength(1);
+    expect(voids()[0][0].data).toMatchObject({ entityId: 'rel_1', metadata: { automatic: true } });
+  }, XLSX_TIMEOUT);
+
+  it('MED-2: the retried build of the SAME request (after a stop / requeue) sees its own PENDING release and completes', async () => {
+    const pack = await generateTrackerPack(INPUT, NOW);
+    const own = {
+      id: 'rel_1', actorId: 'u7', createdAt: new Date(Date.now() - 60_000),
+      metadata: { clientId: 'bajaj', route: 'payoutReport', key: trackerFileKey('pp_nov', pack), paid: { f_ADHO: ['U1'] }, pending: true, exportRequestId: 'exp-9' },
+    };
+    const s = setup({ records: [own] });
+    s.ctx.requestId = 'exp-9';
+    s.prisma.exportRequest.findMany.mockResolvedValue([{ id: 'exp-9', status: 'RUNNING', createdAt: new Date(), startedAt: new Date(), heartbeatAt: new Date() }]);
+    await expect(renderKind(POINTS_PAYOUT_TRACKER_KIND, s.ctx, params())).resolves.toBeDefined();
+    expect(releaseCreates(s)).toHaveLength(0); // no second release; the same one completes on READY
   }, XLSX_TIMEOUT);
 
   it('ops heads-up with the data notes is sent like the email path (best-effort)', async () => {
@@ -224,7 +244,13 @@ describe('points-payout-tracker kind (client-format PAYMENT FILE)', () => {
       expect(reg.get(k)!.isHeavy({})).toBe(true);
     }
     expect(POINTS_COMPUTE_KINDS).toContain(POINTS_PAYOUT_TRACKER_KIND);
-    for (const k of ['points-payout-tracker', 'points-credit-upload', 'points-payout-report']) expect(reg.get(k)!.onReady).toBeDefined();
-    for (const k of ['points-payout-working', 'points-preview-report']) expect(reg.get(k)!.onReady).toBeUndefined();
+    for (const k of ['points-payout-tracker', 'points-credit-upload', 'points-payout-report']) {
+      expect(reg.get(k)!.onReady).toBeDefined();
+      expect(reg.get(k)!.onFailed).toBeDefined();
+    }
+    for (const k of ['points-payout-working', 'points-preview-report']) {
+      expect(reg.get(k)!.onReady).toBeUndefined();
+      expect(reg.get(k)!.onFailed).toBeUndefined();
+    }
   });
 });

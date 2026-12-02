@@ -117,8 +117,12 @@ export function releasesStatus(body: {
   return api.post<NonNullable<ComputePreview['releases']>>(`${COMPUTE}/releases/status`, body);
 }
 /** Client-format tenants: the payment-file pre-check for a month (blockers, notes, reconciliation, already paid). */
-export function trackerPaymentCheck(period: string): Promise<ApiResponse<TrackerPaymentCheck>> {
-  return api.post<TrackerPaymentCheck>(`${COMPUTE}/payout-tracker/check`, { period });
+export function trackerPaymentCheck(period: string, opts: { payoutKey?: string; fresh?: boolean } = {}): Promise<ApiResponse<TrackerPaymentCheck>> {
+  return api.post<TrackerPaymentCheck>(`${COMPUTE}/payout-tracker/check`, {
+    period,
+    ...(opts.payoutKey ? { payoutKey: opts.payoutKey } : {}),
+    ...(opts.fresh ? { fresh: true } : {}),
+  });
 }
 /** One prepared file's status (Downloads) — the page refreshes the releases once a queued payment file is READY. */
 export function fetchExportStatus(id: string): Promise<ApiResponse<{ id: string; status: string }>> {

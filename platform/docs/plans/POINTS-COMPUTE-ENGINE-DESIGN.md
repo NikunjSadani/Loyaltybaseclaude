@@ -401,6 +401,31 @@ One payment per period. The engine has three money paths — **in-portal credit*
   queued file reaches READY (the page polls the export request).
 - Panel / refusal wording: "the <file> prepared on <date> by <who>"; Gifsy staff are "Gifsy team" to client admins.
 
+### 3f-ter. Fix round 4 (2026-12-02) — final money audit
+
+- **Failure only from the worker (MED-2).** run() never voids its own release. Kinds have an optional `onFailed` hook the
+  Downloads worker calls ONLY when it actually recorded the request FAILED (build threw, upload failed, refusal,
+  attempts exhausted) — never on a stop / requeue (the retried build of the same request sees its own PENDING release as
+  identical and completes it) nor on a superseded attempt. `onFailed` voids the PENDING release of THAT request
+  (`voidFailedBuildRelease`), so a later sweep of the FAILED row can never turn it LIVE. A PENDING release whose row is
+  gone without a void stays LIVE (safe).
+- **Stale builds (MED-3).** A lock-held check (commit guard, export kinds, Bajaj file) that reads a PENDING release as
+  stale fails its export request (QUEUED / RUNNING → FAILED, so the old worker's late finish cannot mark it READY) and
+  voids the release.
+- **Void withdraws every file (MED-1).** An identical re-download links its request to the release
+  (`POINTS_ENGINE_RELEASE_REDOWNLOAD`); a manual void withdraws its own request, the linked ones and EVERY request of
+  that money kind (`points-credit-upload` / `points-payout-report` + `points-payout-tracker`) for the client + period.
+- **Payout-report void (MED-4)** scans neighbour-month batches only on the report's own (payout) fields — a points batch
+  paying the same outlets does not block it. A credit-upload void still scans any field.
+- **Pre-check (L1 / L3).** Cached per API instance by (client, month, payoutKey) for 10 minutes; rebuilt (`fresh`) only
+  after a payout download or a void, never after a credit-upload download or a commit. The page ignores a pre-check
+  answer for a month that is no longer the previewed one.
+- **Wholesale points (L4, no lock change).** The file hash covers Ws Final Points, but the release's paid set is the
+  retail ₹ payouts only — wholesale points are credited through the engine's points path. The payment file's About sheet
+  and the Compute page say so.
+- The daily tracker email route is NOT put behind the heavy-op limiter: a busy instance would answer the scheduler 503
+  (0 retries — the day still goes on the next 15-minute tick, but every collision becomes a scheduler failure / alert).
+
 ### 3g. Client-format payout report — Bajaj (owner decision 2026-12-02, TENANT-SCOPED)
 
 - **Switch:** a tenant with a `payoutTracker` ProgramSetting row (any object value — enabled or paused; Bajaj today)

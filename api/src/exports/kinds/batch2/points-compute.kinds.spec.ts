@@ -385,6 +385,7 @@ function setup(p: ComputePreview, opts: { engineEnabled?: boolean } = {}) {
     creditBatch: { findMany: jest.fn().mockResolvedValue([]) },
     creditReversal: { findMany: jest.fn().mockResolvedValue([]) },
     user: { findMany: jest.fn().mockResolvedValue([]) },
+    exportRequest: { findMany: jest.fn().mockResolvedValue([]), updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
     $executeRaw: jest.fn().mockResolvedValue(0),
     $transaction: jest.fn(),
   };
@@ -605,18 +606,26 @@ describe('points-* export kinds', () => {
       );
     }, XLSX_TIMEOUT);
 
-    it('a build that FAILS after its release was recorded voids that record automatically (no file reached anyone)', async () => {
+    it('MED-2: a build that fails inside run() leaves its PENDING release alone; the worker FAILED hook voids it', async () => {
       const s = setup(preview(0, { rows: [okPts('A', 100)], sourceKey: 'pe_run1' }));
+      const ctx = { ...s.ctx, requestId: 'exp-3' };
       s.prisma.auditLog.create.mockImplementation(async (a: { data: { entityType: string } }) => (a.data.entityType === 'POINTS_ENGINE_RELEASE' ? { id: 'rel_1' } : {}));
-      s.prisma.auditLog.findFirst
-        .mockResolvedValueOnce({ id: 'rel_1', metadata: { clientId: 'bajaj', period: '2026-07', route: 'creditUpload', key: 'pe_run1', paid: { f0: ['A'] } } })
-        .mockResolvedValueOnce(null);
-      // The streamed writer fails on its first sheet (e.g. storage down).
       const out = { addSheet: jest.fn().mockRejectedValue(new Error('storage down')) };
-      await expect(POINTS_CREDIT_UPLOAD_KIND.run(s.ctx as never, params(), out as never)).rejects.toThrow('storage down');
-      const voids = s.prisma.auditLog.create.mock.calls.filter((c: [{ data: { entityType: string } }]) => c[0].data.entityType === 'POINTS_ENGINE_RELEASE_VOID');
-      expect(voids).toHaveLength(1);
-      expect(voids[0][0].data).toMatchObject({ entityId: 'rel_1', metadata: { automatic: true } });
+      await expect(POINTS_CREDIT_UPLOAD_KIND.run(ctx as never, params(), out as never)).rejects.toThrow('storage down');
+      const voids = () => s.prisma.auditLog.create.mock.calls.filter((c: [{ data: { entityType: string } }]) => c[0].data.entityType === 'POINTS_ENGINE_RELEASE_VOID');
+      expect(voids()).toHaveLength(0);
+      const rec = { id: 'rel_1', metadata: { clientId: 'bajaj', period: '2026-07', route: 'creditUpload', key: 'pe_run1', paid: { f0: ['A'] }, pending: true, exportRequestId: 'exp-3' } };
+      s.prisma.auditLog.findFirst
+        .mockResolvedValueOnce(rec)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(rec)
+        .mockResolvedValueOnce(null);
+      await POINTS_CREDIT_UPLOAD_KIND.onFailed!(ctx as never, params(), 'storage down');
+      expect(voids()).toHaveLength(1);
+      expect(s.prisma.auditLog.findFirst.mock.calls[0][0].where).toEqual({
+        entityType: 'POINTS_ENGINE_RELEASE', metadata: { path: ['exportRequestId'], equals: 'exp-3' },
+      });
     }, XLSX_TIMEOUT);
 
     it('the review report is never a release (no lock, no record, never refused)', async () => {

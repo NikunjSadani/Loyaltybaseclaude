@@ -157,4 +157,14 @@ export class ReleasesStatusDto {
 export class TrackerPaymentCheckDto {
   @Matches(/^\d{4}-(0[1-9]|1[0-2])$/, { message: 'period must be a valid YYYY-MM month' })
   period!: string;
+
+  /** The previewed run's payoutKey — a cached check of the SAME run (≤ 10 min) is reused. */
+  @IsOptional()
+  @IsString()
+  payoutKey?: string;
+
+  /** true = rebuild (after a payout download / a void) instead of using the cache. */
+  @IsOptional()
+  @IsBoolean()
+  fresh?: boolean;
 }

@@ -129,7 +129,27 @@ export class ExportsProcessorService {
     }
     if (row.attempts > EXPORT_MAX_ATTEMPTS) {
       this.logger.error(`export ${row.id}: attempts ${row.attempts} > ${EXPORT_MAX_ATTEMPTS}; giving up`);
-      return (await this.finish(row, { status: 'FAILED', error: EXPORT_GAVE_UP_MESSAGE })) ? 'finished' : 'superseded';
+      const wrote = await this.finish(row, { status: 'FAILED', error: EXPORT_GAVE_UP_MESSAGE });
+      // Attempts exhausted is a real failure: the kind's FAILED hook runs too (e.g. a PENDING payment release is voided).
+      if (wrote && def.onFailed) {
+        try {
+          const u = userFromActor(row.requestedById, row.actor);
+          await def.onFailed(
+            { prisma: this.prisma, moduleRef: this.moduleRef, clientId: row.clientId, user: u, now: row.createdAt, requestId: row.id },
+            (() => {
+              try {
+                return def.parseParams(row.params, u);
+              } catch {
+                return row.params;
+              }
+            })(),
+            EXPORT_GAVE_UP_MESSAGE,
+          );
+        } catch (hookErr) {
+          this.logger.error(`export ${row.id} (${row.kind}) FAILED hook failed: ${(hookErr as Error).message}`);
+        }
+      }
+      return wrote ? 'finished' : 'superseded';
     }
 
     const user = userFromActor(row.requestedById, row.actor);
@@ -233,12 +253,23 @@ export class ExportsProcessorService {
       // redemptions matched these filters.") shows its own plain message on the Downloads page, as the instant path
       // does. Anything else gets the generic message (and an error log with the stack).
       const refusal = exportRefusalMessage(e);
-      if (refusal !== null) {
-        this.logger.warn(`export ${row.id} (${row.kind}) REFUSED: ${refusal}`);
-        return (await this.finish(row, { status: 'FAILED', error: refusal })) ? 'finished' : 'superseded';
+      if (refusal !== null) this.logger.warn(`export ${row.id} (${row.kind}) REFUSED: ${refusal}`);
+      else this.logger.error(`export ${row.id} (${row.kind}) FAILED: ${(e as Error).stack ?? (e as Error).message}`);
+      const error = refusal ?? EXPORT_FAILED_MESSAGE;
+      const wrote = await this.finish(row, { status: 'FAILED', error });
+      // Only a FAILED this attempt actually recorded triggers the kind's hook (never superseded / stop-requeue).
+      if (wrote && def.onFailed) {
+        try {
+          await def.onFailed(
+            { prisma: this.prisma, moduleRef: this.moduleRef, clientId: row.clientId, user, now: row.createdAt, requestId: row.id },
+            params,
+            error,
+          );
+        } catch (hookErr) {
+          this.logger.error(`export ${row.id} (${row.kind}) FAILED hook failed: ${(hookErr as Error).stack ?? (hookErr as Error).message}`);
+        }
       }
-      this.logger.error(`export ${row.id} (${row.kind}) FAILED: ${(e as Error).stack ?? (e as Error).message}`);
-      return (await this.finish(row, { status: 'FAILED', error: EXPORT_FAILED_MESSAGE })) ? 'finished' : 'superseded';
+      return wrote ? 'finished' : 'superseded';
     } finally {
       clearInterval(beat);
       offStop();

@@ -90,6 +90,12 @@ export interface ExportKindDef<P = Record<string, unknown>> {
    * succeeded) — e.g. the points engine turns a PENDING payment release LIVE. Errors are logged, never fail the file.
    */
   onReady?(ctx: ExportRunContext, params: P): Promise<void>;
+  /**
+   * Optional: called by the BACKGROUND worker ONLY when it actually recorded the request FAILED (a real failure — the
+   * build threw, the upload failed, a refusal). Never on a stop / requeue (the job retries) nor on a superseded attempt.
+   * Errors are logged, never change the outcome.
+   */
+  onFailed?(ctx: ExportRunContext, params: P, error: string): Promise<void>;
 }
 
 // ─── Registry ────────────────────────────────────────────────────────────────────────────────────────────────

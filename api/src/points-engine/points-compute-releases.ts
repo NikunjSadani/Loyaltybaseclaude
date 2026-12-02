@@ -52,6 +52,14 @@ export const RELEASE_VOID_ENTITY = 'POINTS_ENGINE_RELEASE_VOID';
 export const RELEASE_READY_ENTITY = 'POINTS_ENGINE_RELEASE_READY';
 /** A PENDING release whose build shows no sign of life (heartbeat / start / request) for this long never locks. */
 export const PENDING_STALE_MINUTES = 30;
+/** entityId = a release id; one row per IDENTICAL re-download of that release's file (its export request id). */
+export const RELEASE_REDOWNLOAD_ENTITY = 'POINTS_ENGINE_RELEASE_REDOWNLOAD';
+/** The export kinds that produce each release path's file (a void withdraws every one of them for the period). */
+export const RELEASE_EXPORT_KINDS: Record<'creditUpload' | 'payoutReport', string[]> = {
+  creditUpload: ['points-credit-upload'],
+  payoutReport: ['points-payout-report', 'points-payout-tracker'],
+};
+export const STALE_BUILD_VOID_REASON = 'The file build stopped responding — no file was produced, so nothing was paid.';
 /** CreditBatch.sourceKind of a monthly direct-credit batch (= PointsComputeService's POINTS_ENGINE_SOURCE). */
 const MONTHLY_BATCH_KIND = 'POINTS_ENGINE';
 /** Void reason length bounds (a real sentence, never "x"; never a novel). */
@@ -141,6 +149,8 @@ export interface PriorRelease {
   /** The client's own format name when the file was the client-format payout report ("Bajaj"). */
   formatName?: string;
   exportRequestId?: string;
+  /** PENDING whose build shows no sign of life — read as FAILED; a lock-held check fails + voids it (audit MED-3). */
+  staleBuild?: boolean;
 }
 
 interface ReleaseMeta {
@@ -265,6 +275,12 @@ export async function loadPriorReleases(db: ReleaseDb, clientId: string, period:
     const lastSign = (req.heartbeatAt ?? req.startedAt ?? req.createdAt).getTime();
     return lastSign < staleBefore ? 'FAILED' : 'PENDING';
   };
+  const isStale = (m: ReleaseMeta): boolean => {
+    if (!m.pending || !m.exportRequestId || readyIds.has(m.exportRequestId)) return false;
+    const req = reqById.get(m.exportRequestId);
+    if (!req || (req.status !== 'QUEUED' && req.status !== 'RUNNING')) return false;
+    return (req.heartbeatAt ?? req.startedAt ?? req.createdAt).getTime() < staleBefore;
+  };
   const voidBy = new Map<string, string>(
     ((voids ?? []) as Array<{ entityId: string; metadata: unknown }>).map((v) => [v.entityId, String((v.metadata as { reason?: unknown } | null)?.reason ?? '')]),
   );
@@ -300,6 +316,7 @@ export async function loadPriorReleases(db: ReleaseDb, clientId: string, period:
       ...(voided ? { voidReason: voidBy.get(r.id) } : {}),
       ...(m.formatName ? { formatName: m.formatName } : {}),
       ...(m.exportRequestId ? { exportRequestId: m.exportRequestId } : {}),
+      ...(!voided && isStale(m) ? { staleBuild: true } : {}),
     });
   }
   for (const b of batches ?? []) {
@@ -400,13 +417,41 @@ export async function assertNotPaidAgain(
   preview: ComputePreview,
   route: ReleaseRoute,
   refuse: (message: string) => Error,
+  opts: { lockHeld?: boolean } = {},
 ): Promise<void> {
   assertUnfilteredRun(preview.filter); // strict: never a money release from a filtered run
   const run = runReleaseOf(preview, route);
   if (run.paid.size === 0) return; // pays nothing → nothing to lock or refuse
   const priors = await loadPriorReleases(db, user.clientId, preview.period, user);
+  if (opts.lockHeld) await failStaleBuilds(db, user.clientId, priors);
   const conflicts = findConflicts(priors, route, runKeyOf(preview, route), true);
   if (conflicts.length) throw refuse(refusalMessage(conflicts, preview.period, route, run));
+}
+
+/**
+ * Lock held (audit MED-3): a PENDING release read as FAILED because its build shows no sign of life is made FAILED for
+ * real — its export request is failed (so the old worker's late finish can never mark it READY) and the release is
+ * voided (so a later sweep of the request row can never turn it LIVE again).
+ */
+export async function failStaleBuilds(db: ReleaseDb, clientId: string, priors: PriorRelease[]): Promise<void> {
+  for (const p of priors) {
+    if (!p.staleBuild || !p.exportRequestId) continue;
+    const now = new Date();
+    await db.exportRequest.updateMany({
+      where: { id: p.exportRequestId, clientId, status: { in: ['QUEUED', 'RUNNING'] } },
+      data: { status: 'FAILED', error: STALE_BUILD_VOID_REASON, finishedAt: now },
+    });
+    await db.auditLog.create({
+      data: {
+        action: 'REJECT',
+        entityType: RELEASE_VOID_ENTITY,
+        entityId: p.id,
+        metadata: { clientId, route: p.route, key: p.key, reason: STALE_BUILD_VOID_REASON, automatic: true },
+      },
+    });
+    p.state = 'VOIDED';
+    p.voidReason = STALE_BUILD_VOID_REASON;
+  }
 }
 
 /**
@@ -435,7 +480,22 @@ export async function recordRelease(
   const key = extra.key ?? runKeyOf(preview, route);
   if (route !== 'directCredit') {
     const priors = await loadPriorReleases(db, user.clientId, preview.period, user);
-    if (priors.some((p) => (p.state === 'LIVE' || p.state === 'PENDING') && p.route === route && p.key === key)) return null;
+    const same = priors.find((p) => (p.state === 'LIVE' || p.state === 'PENDING') && p.route === route && p.key === key);
+    if (same) {
+      // An IDENTICAL re-download: no second release, but its request is linked to the release (a void withdraws it).
+      if (extra.exportRequestId) {
+        await db.auditLog.create({
+          data: {
+            action: 'EXPORT',
+            entityType: RELEASE_REDOWNLOAD_ENTITY,
+            entityId: same.id,
+            actorId: user.sub,
+            metadata: { clientId: user.clientId, period: preview.period, route, exportRequestId: extra.exportRequestId },
+          },
+        });
+      }
+      return null;
+    }
   }
   // A background build's file release is PENDING until its file is READY (see the header); an instant one is LIVE.
   const pending = route !== 'directCredit' && !!extra.exportRequestId;
@@ -477,6 +537,32 @@ export async function confirmReleaseReady(db: Pick<ReleaseDb, 'auditLog'>, clien
   await db.auditLog.create({
     data: { action: 'APPROVE', entityType: RELEASE_READY_ENTITY, entityId: exportRequestId, metadata: { clientId, exportRequestId } },
   });
+}
+
+/**
+ * Kind `onFailed` (audit MED-2): the Downloads worker recorded this request FAILED (a real failure — never a stop /
+ * requeue or a superseded attempt). Its PENDING release (the one whose OWN request this is — never a re-download's) is
+ * voided, so it never locks the period, even after the request row is swept.
+ */
+export async function voidFailedBuildRelease(
+  run: <T>(fn: (tx: ReleaseDb & Pick<Prisma.TransactionClient, '$executeRaw'>) => Promise<T>) => Promise<T>,
+  db: Pick<ReleaseDb, 'auditLog'>,
+  user: JwtPayload,
+  exportRequestId: string,
+): Promise<boolean> {
+  const rec = await db.auditLog.findFirst({
+    where: { entityType: RELEASE_ENTITY, metadata: { path: ['exportRequestId'], equals: exportRequestId } },
+    select: { id: true, metadata: true },
+  });
+  const m = (rec?.metadata ?? null) as ReleaseMeta | null;
+  if (!rec || !m || m.clientId !== user.clientId || !m.pending) return false;
+  const [ready, voided] = await Promise.all([
+    db.auditLog.findFirst({ where: { entityType: RELEASE_READY_ENTITY, entityId: exportRequestId }, select: { id: true } }),
+    db.auditLog.findFirst({ where: { entityType: RELEASE_VOID_ENTITY, entityId: rec.id }, select: { id: true } }),
+  ]);
+  if (ready || voided) return false;
+  await voidRelease(run, user, rec.id, BUILD_FAILED_VOID_REASON, { automatic: true });
+  return true;
 }
 
 /** The facts of a run the panel needs per path (a preview, or the page's own keys + "does it pay" flags). */
@@ -555,7 +641,12 @@ export async function voidRelease(
     if (already) throw new BadRequestException('This release is already void.');
     if (!opts.automatic) {
       // The file / report looks USED when a credit batch of its credit month or a neighbour still pays one of its outlets.
-      const outlets = new Set([...toPairs(m.paid)].map(outletOfPair));
+      // A credit-upload file: on ANY field. A payout report: only on ITS OWN (payout) fields — a points batch paying the
+      // same outlets is not this report being used (audit MED-4).
+      const paidPairs = toPairs(m.paid);
+      const outlets = new Set([...paidPairs].map(outletOfPair));
+      const fields = new Set([...paidPairs].map(fieldOfPair));
+      const counts = (pair: string) => outlets.has(outletOfPair(pair)) && (m.route !== 'payoutReport' || fields.has(fieldOfPair(pair)));
       const { creditPeriod } = batchScope(m.period);
       const months = [shiftMonth(creditPeriod, -1), creditPeriod, shiftMonth(creditPeriod, 1)];
       const batches = await tx.creditBatch.findMany({
@@ -565,7 +656,7 @@ export async function voidRelease(
       });
       const net = await netReversed(tx, user.clientId, (batches ?? []).filter((b) => b.status !== 'PENDING_CONFIRM').map((b) => b.id));
       for (const b of batches ?? []) {
-        const codes = [...new Set([...stillPaid(b, net)].map(outletOfPair).filter((o) => outlets.has(o)))].sort();
+        const codes = [...new Set([...stillPaid(b, net)].filter(counts).map(outletOfPair))].sort();
         if (codes.length) {
           const what = m.route === 'payoutReport' ? 'report' : 'file';
           throw new BadRequestException(
@@ -574,17 +665,29 @@ export async function voidRelease(
         }
       }
     }
-    // Withdraw the prepared file (audit M3): a READY file expires now (the Downloads page refuses it; the sweep deletes
-    // it); a build still queued / running is failed so it never becomes downloadable.
-    if (m.exportRequestId) {
-      const now = new Date();
-      await tx.exportRequest.updateMany({
-        where: { id: m.exportRequestId, clientId: user.clientId, status: 'READY' },
-        data: { expiresAt: new Date(now.getTime() - 1000) },
+    // Withdraw the prepared files (audit M3 / MED-1): its own request, every IDENTICAL re-download linked to it, and —
+    // for a manual void — EVERY request of that money kind for the client + period. A READY file expires now (the
+    // Downloads page refuses it; the sweep deletes it); a build still queued / running is failed.
+    const ids = new Set<string>(m.exportRequestId ? [m.exportRequestId] : []);
+    const links = await tx.auditLog.findMany({ where: { entityType: RELEASE_REDOWNLOAD_ENTITY, entityId: rec.id }, select: { metadata: true } });
+    for (const l of links ?? []) {
+      const id = (l.metadata as { exportRequestId?: unknown } | null)?.exportRequestId;
+      if (typeof id === 'string') ids.add(id);
+    }
+    if (!opts.automatic && (m.route === 'creditUpload' || m.route === 'payoutReport')) {
+      const sameKind = await tx.exportRequest.findMany({
+        where: { clientId: user.clientId, kind: { in: RELEASE_EXPORT_KINDS[m.route] } },
+        select: { id: true, params: true },
       });
+      for (const r of sameKind ?? []) if ((r.params as { period?: unknown } | null)?.period === m.period) ids.add(r.id);
+    }
+    if (ids.size) {
+      const now = new Date();
+      const where = { id: { in: [...ids] }, clientId: user.clientId };
+      await tx.exportRequest.updateMany({ where: { ...where, status: 'READY' }, data: { expiresAt: new Date(now.getTime() - 1000) } });
       await tx.exportRequest.updateMany({
-        where: { id: m.exportRequestId, clientId: user.clientId, status: { in: ['QUEUED', 'RUNNING'] } },
-        data: { status: 'FAILED', error: 'Withdrawn: this payment file was voided by Gifsy.', finishedAt: now },
+        where: { ...where, status: { in: ['QUEUED', 'RUNNING'] } },
+        data: { status: 'FAILED', error: 'Withdrawn: this payment file was voided.', finishedAt: now },
       });
     }
     await tx.auditLog.create({

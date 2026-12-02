@@ -23,7 +23,7 @@ import type { PrismaService } from '../../prisma/prisma.service';
 import type { PointsComputeService } from '../../points-engine/points-compute.service';
 import type { ComputePreview } from '../../points-engine/points-compute.types';
 import { parseQuarter } from '../../points-engine/points-engine.quarter';
-import { findConflicts, loadPriorReleases, refusalMessage, runReleaseOf } from '../../points-engine/points-compute-releases';
+import { failStaleBuilds, findConflicts, loadPriorReleases, refusalMessage, runReleaseOf } from '../../points-engine/points-compute-releases';
 import type { TenantSettingsService } from '../../tenant/tenant-settings.service';
 import type { Msg91Service } from '../../notifications/msg91.service';
 import { allowedRecipientDomains, loadReportRecipients, splitRecipientsByDomain } from '../../common/report-recipients';
@@ -222,10 +222,12 @@ export async function trackerPayOnceRefusal(
   db: Parameters<typeof loadPriorReleases>[0],
   user: Pick<JwtPayload, 'clientId' | 'role'>,
   prep: Pick<TrackerPaymentPrep, 'release' | 'fileKey'>,
+  opts: { lockHeld?: boolean } = {},
 ): Promise<string | null> {
   const run = runReleaseOf(prep.release, 'payoutReport');
   if (run.paid.size === 0) return null;
   const priors = await loadPriorReleases(db, user.clientId, prep.release.period, user);
+  if (opts.lockHeld) await failStaleBuilds(db, user.clientId, priors); // MED-3
   const conflicts = findConflicts(priors, 'payoutReport', prep.fileKey, true);
   return conflicts.length ? refusalMessage(conflicts, prep.release.period, 'payoutReport', run) : null;
 }

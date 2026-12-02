@@ -471,6 +471,8 @@ export function aboutNotes(input: TrackerWorkbookInput, generatedAt: Date): stri
     `Visibility attempted = outlets that submitted a visibility photo in ${m} (approved, pending review or rejected); Approved % = approved ÷ attempted.`,
     ABOUT_NOTES[6],
     `${pf.prevMonthLabel} ₹0 = no sales or ₹0 sales in the whole of ${pf.prevMonthLabel}.`,
+    // Audit L4: the file's PAYMENT is the retail ₹ payout; wholesale points are credited through the engine's points path.
+    'Wholesale points (Ws sheet) are shown for information — they are credited through the points engine (credit file / in-portal credit), not paid by this file.',
     `Sales team (SM/ASM/SO/ISR) shows current assignments as of ${formatIst(generatedAt).replace(/ \d\d:\d\d IST$/, '')}.`,
   ];
 }

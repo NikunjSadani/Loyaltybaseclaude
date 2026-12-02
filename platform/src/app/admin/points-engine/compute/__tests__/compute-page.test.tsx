@@ -953,7 +953,8 @@ describe('PE-P: client-format payment file pre-check (owner D1, UX-H2 / UX-M1 / 
     expect(screen.getByRole('button', { name: /Download payout report \(Acme format\)/ })).toBeDisabled();
     expect(screen.getByTestId('money-disabled-reasons')).toHaveTextContent('Payout report (Acme format): 1 outlet with a data problem');
     expect(screen.getByRole('button', { name: /Download working file \(internal\)/ })).not.toBeDisabled();
-    expect(checkMock).toHaveBeenCalledWith(expect.stringMatching(/^\d{4}-\d{2}$/)); // the previewed month
+    // The previewed month + its payoutKey (cacheable, not fresh).
+    expect(checkMock).toHaveBeenCalledWith(expect.stringMatching(/^\d{4}-\d{2}$/), { payoutKey: 'pp_x', fresh: false });
   });
 
   it('PE-P2: the reconciliation preview ₹ → file ₹ and the data notes (client + internal) are shown', async () => {
@@ -1022,3 +1023,41 @@ describe('PE-P: client-format payment file pre-check (owner D1, UX-H2 / UX-M1 / 
   });
 });
 
+describe('PE-R4: fix round 4 (audit L1 / L3)', () => {
+  const payRow: ComputePreviewRow = { outletCode: 'P1', kpiCode: 'VIS', status: 'OK', awardType: 'PAYOUT', fieldId: 'fp', payoutRupees: 500 };
+  const ptsRow: ComputePreviewRow = { outletCode: 'P2', kpiCode: 'CASES_SOLD', status: 'OK', awardType: 'POINTS', fieldId: 'cf', points: 100 };
+  const bajaj = () =>
+    makePreview({ clientId: 'acme', rows: [payRow, ptsRow], totalPayoutRupees: 500, payoutReportFormat: 'CLIENT_TRACKER', payoutReportFormatName: 'Acme', payoutKey: 'pp_r4' });
+
+  it('L1: the first check sends the payoutKey (cacheable); a credit-upload download does NOT re-check; a payout download re-checks fresh', async () => {
+    previewMock.mockResolvedValue({ success: true, data: bajaj() });
+    render(<ComputePage />);
+    await runPreview();
+    await screen.findByTestId('payment-file-ok');
+    expect(checkMock).toHaveBeenCalledTimes(1);
+    expect(checkMock.mock.calls[0][1]).toEqual({ payoutKey: 'pp_r4', fresh: false });
+    fireEvent.click(screen.getByRole('button', { name: /Download credit-upload file/ }));
+    await waitFor(() => expect(releasesMock).toHaveBeenCalledTimes(1));
+    expect(checkMock).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: /Download payout report \(Acme format\)/ }));
+    await waitFor(() => expect(checkMock).toHaveBeenCalledTimes(2));
+    expect(checkMock.mock.calls[1][1]).toEqual({ payoutKey: 'pp_r4', fresh: true });
+  });
+
+  it('L3: a pre-check answer for a period that is no longer the applied one is ignored', async () => {
+    let resolveFirst: (v: unknown) => void = () => undefined;
+    checkMock.mockImplementationOnce(() => new Promise((r) => { resolveFirst = r; }));
+    previewMock.mockResolvedValue({ success: true, data: bajaj() });
+    render(<ComputePage />);
+    await runPreview(); // check #1 (still in flight)
+    // A different month is previewed before check #1 answers.
+    fireEvent.change(screen.getByLabelText(/Period \*/), { target: { value: '2025-01' } });
+    fireEvent.click(screen.getByRole('button', { name: /run preview/i }));
+    await waitFor(() => expect(previewMock).toHaveBeenCalledTimes(2));
+    await screen.findByTestId('payment-file-ok'); // check #2 (default mock) for 2025-01
+    await act(async () => {
+      resolveFirst({ success: true, data: { ...CHECK_OK, period: checkMock.mock.calls[0][0], refusal: 'STALE ANSWER' } });
+    });
+    expect(screen.queryByText('STALE ANSWER')).not.toBeInTheDocument();
+  });
+});
