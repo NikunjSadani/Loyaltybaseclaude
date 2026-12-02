@@ -34,7 +34,29 @@ export interface PayoutTrackerConfig {
 
 export type ParsedConfig = { kind: 'off' } | { kind: 'on'; config: PayoutTrackerConfig } | { kind: 'invalid'; error: string };
 
+/** Basic shape: one "@", a dot in the domain, no whitespace. */
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+/** Characters an address in a recipient list never contains (list separators, display-name punctuation, control
+ *  characters). Mirrored by the console editor (platform/src/lib/payout-tracker-recipients.ts). */
+// eslint-disable-next-line no-control-regex
+const FORBIDDEN_EMAIL_CHARS = /[,;<>"():\x00-\x1f\x7f]/;
+/** Zero-width characters that ride along in copy-pasted lists — stripped while normalising. */
+const ZERO_WIDTH_RE = /[​-‍﻿]/g;
+
+/** Normalise one list entry: strip zero-width characters, trim, lower-case. */
+export function normaliseTrackerEmail(raw: string): string {
+  return raw.replace(ZERO_WIDTH_RE, '').trim().toLowerCase();
+}
+
+/**
+ * Is a NORMALISED entry a valid tracker address? The basic shape plus: none of , ; < > " ( ) : or control
+ * characters; no ".." anywhere; the local part neither starts nor ends with a dot.
+ */
+export function isValidTrackerEmail(e: string): boolean {
+  if (!EMAIL_RE.test(e) || FORBIDDEN_EMAIL_CHARS.test(e) || e.includes('..')) return false;
+  const local = e.slice(0, e.indexOf('@'));
+  return !local.startsWith('.') && !local.endsWith('.');
+}
 /** Hard ceiling on to + cc (distinct addresses) for one tenant's tracker. */
 export const MAX_TOTAL_RECIPIENTS = 1000;
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -58,8 +80,8 @@ function emails(raw: unknown, field: RecipientField, errors: string[], found?: E
   }
   const out: string[] = [];
   for (const item of raw) {
-    const e = typeof item === 'string' ? item.trim().toLowerCase() : '';
-    if (!EMAIL_RE.test(e)) {
+    const e = typeof item === 'string' ? normaliseTrackerEmail(item) : '';
+    if (!isValidTrackerEmail(e)) {
       errors.push(`${field}: "${String(item)}" is not a valid email address`);
       found?.invalid.push({ field, value: String(item) });
     } else if (!out.includes(e)) out.push(e);
@@ -158,7 +180,7 @@ export function payoutTrackerEmailTarget(env: NodeJS.ProcessEnv = process.env): 
   if ((env.PAYOUT_TRACKER_EMAIL_LIVE ?? '').trim().toLowerCase() === 'true') return { mode: 'live' };
   const t = (env.PAYOUT_TRACKER_EMAIL_TEST_RECIPIENT ?? '').trim().toLowerCase();
   if (!t) return { mode: 'off' };
-  const ok = EMAIL_RE.test(t) && splitRecipientsByDomain([t], allowedRecipientDomains(env.REPORTS_RECIPIENT_DOMAINS)).allowed.length === 1;
+  const ok = isValidTrackerEmail(t) && splitRecipientsByDomain([t], allowedRecipientDomains(env.REPORTS_RECIPIENT_DOMAINS)).allowed.length === 1;
   return ok ? { mode: 'test', to: t } : { mode: 'invalid-test', value: t };
 }
 

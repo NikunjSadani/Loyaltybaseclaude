@@ -1312,6 +1312,16 @@ describe('AdminCoreService', () => {
       expect(mockPrisma.programSetting.upsert).not.toHaveBeenCalled();
     });
 
+    it('refuses the payoutTracker key (even with allowPlatformOnlyKey) and points to the dedicated editor', async () => {
+      const value = { enabled: true, recipients: ['a@b.com'] };
+      await expect(service.upsertSetting(gifsy, { key: 'payoutTracker', value })).rejects.toThrow(
+        /can only be changed in its own "Daily payout-tracker email" section/,
+      );
+      await expect(service.upsertSetting(gifsy, { key: 'payoutTracker', value }, { allowPlatformOnlyKey: true }))
+        .rejects.toBeInstanceOf(ForbiddenException);
+      expect(mockPrisma.programSetting.upsert).not.toHaveBeenCalled();
+    });
+
     it('the retired reversalEngine key is refused with plain words: the mode is retired, nothing changed', async () => {
       await expect(service.upsertSetting(gifsy, { key: 'reversalEngine', value: 'V2' })).rejects.toThrow(
         'The points reversal engine mode was retired — every program uses the same reversal engine. Nothing was changed.',

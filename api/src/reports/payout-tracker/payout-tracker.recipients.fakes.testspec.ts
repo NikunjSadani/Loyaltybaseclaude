@@ -1,6 +1,7 @@
 /**
- * Test-only in-memory stand-ins for the payout-tracker recipients editor specs (NOT a *.spec.ts, never imported by
- * app code). Models just the Prisma calls PayoutTrackerRecipientsService makes.
+ * Test-only in-memory stand-ins for the payout-tracker recipients editor specs (NOT a *.spec.ts, and excluded from the
+ * build by tsconfig.build's "**\/*spec.ts"; never imported by app code). Models just the Prisma calls
+ * PayoutTrackerRecipientsService makes.
  */
 import type { JwtPayload } from '../../common/decorators/current-user.decorator';
 import type { Permission } from '../../common/rbac/permissions';
@@ -14,11 +15,20 @@ export interface FakeRow {
   updatedById?: string | null;
 }
 
+/** jsonb equality: same content, key order irrelevant (realm-safe — no prototype checks). */
+function jsonbEqual(a: unknown, b: unknown): boolean {
+  const canon = (v: unknown): unknown =>
+    Array.isArray(v) ? v.map(canon) : v && typeof v === 'object'
+      ? Object.fromEntries(Object.keys(v as object).sort().map((k) => [k, canon((v as Record<string, unknown>)[k])]))
+      : v;
+  return JSON.stringify(canon(a)) === JSON.stringify(canon(b));
+}
+
 export function makeFakePrisma(opts: { clients?: string[]; rows?: FakeRow[] } = {}) {
   const clients = new Set(opts.clients ?? ['bajaj', 'deoleo', 'gifsy']);
   const rows = new Map<string, FakeRow>((opts.rows ?? []).map((r) => [`${r.clientId}|${r.settingKey}`, r]));
   const audits: Array<Record<string, any>> = [];
-  const users = new Map<string, string>([['u-admin', 'Owner Admin'], ['u-staff', 'Staff Member']]);
+  const users = new Map<string, string>([['u-admin', 'Owner Admin'], ['u-staff', 'Staff Member'], ['u-ca', 'Bajaj Admin']]);
 
   const prisma: any = {
     client: {
@@ -33,6 +43,8 @@ export function makeFakePrisma(opts: { clients?: string[]; rows?: FakeRow[] } = 
       updateMany: jest.fn(async ({ where, data }: any) => {
         const r = [...rows.values()].find((x) => x.id === where.id);
         if (!r || r.updatedAt.getTime() !== (where.updatedAt as Date).getTime()) return { count: 0 };
+        // jsonb equality on the stored value (the compare-and-set guard against edits that did not bump updatedAt).
+        if (where.settingValue && !jsonbEqual(r.settingValue, where.settingValue.equals)) return { count: 0 };
         // Mirror Postgres timestamp(3): a fresh, strictly later ms value.
         const next = new Date(Math.max(Date.now(), r.updatedAt.getTime() + 1));
         Object.assign(r, { settingValue: structuredClone(data.settingValue), updatedById: data.updatedById, updatedAt: next });
@@ -67,12 +79,15 @@ export function makeFakeGrants(map: Record<string, string[]>) {
 
 export const USERS = {
   admin: { sub: 'u-admin', role: 'GIFSY_ADMIN', clientId: 'gifsy', phone: '', name: 'Owner Admin' },
-  adminAssumed: { sub: 'u-admin', role: 'GIFSY_ADMIN', clientId: 'deoleo', phone: '', name: 'Owner Admin', assumed: true },
+  adminAssumedDeoleo: { sub: 'u-admin', role: 'GIFSY_ADMIN', clientId: 'deoleo', phone: '', name: 'Owner Admin', assumed: true },
+  adminAssumedBajaj: { sub: 'u-admin', role: 'GIFSY_ADMIN', clientId: 'bajaj', phone: '', name: 'Owner Admin', assumed: true },
   staffWriter: { sub: 'u-staff', role: 'GIFSY_STAFF', clientId: 'gifsy', phone: '', name: 'Staff Member', gifsyRoleId: 'role-writer' },
   staffReader: { sub: 'u-staff', role: 'GIFSY_STAFF', clientId: 'gifsy', phone: '', name: 'Staff Member', gifsyRoleId: 'role-reader' },
+  staffAssumedBajaj: { sub: 'u-staff', role: 'GIFSY_STAFF', clientId: 'bajaj', phone: '', name: 'Staff Member', gifsyRoleId: 'role-writer', assumed: true },
   staffNoRole: { sub: 'u-staff', role: 'GIFSY_STAFF', clientId: 'gifsy', phone: '', name: 'Staff Member' },
   staffNoGrant: { sub: 'u-staff-2', role: 'GIFSY_STAFF', clientId: 'gifsy', phone: '', name: 'Other Staff', gifsyRoleId: 'role-writer' },
   clientAdmin: { sub: 'u-ca', role: 'CLIENT_ADMIN', clientId: 'bajaj', phone: '', name: 'Bajaj Admin' },
+  deoleoClientAdmin: { sub: 'u-ca-d', role: 'CLIENT_ADMIN', clientId: 'deoleo', phone: '', name: 'Deoleo Admin' },
   misUser: { sub: 'u-mis', role: 'MIS_USER', clientId: 'bajaj', phone: '', name: 'MIS' },
   salesUser: { sub: 'u-so', role: 'SALES_OFFICER', clientId: 'bajaj', phone: '', name: 'SO' },
   partner: { sub: 'u-p', role: 'CHANNEL_PARTNER', clientId: 'bajaj', phone: '', name: 'Partner' },

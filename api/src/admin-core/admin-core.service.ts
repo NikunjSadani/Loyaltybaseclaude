@@ -60,6 +60,7 @@ import {
   resolveLoginOutletIds,
 } from './user-outlet-ids.helper';
 import { NOTIFICATION_TEMPLATES_SETTING_KEY } from '../notification-templates/notification-templates.config';
+import { PAYOUT_TRACKER_SETTING_KEY } from '../reports/payout-tracker/payout-tracker.config';
 import { TDS_IMPORTED_PAYOUTS_SETTING_KEY } from '../tds/tds.helpers';
 import {
   BulkEditUsersDto,
@@ -1618,6 +1619,16 @@ export class AdminCoreService {
     if (dto.key === TICKET_REMARKS_EMAIL_KEY) {
       throw new ForbiddenException(
         'The ticket remarks email can only be changed by a Gifsy Admin on the client page in the Gifsy console.',
+      );
+    }
+
+    // The daily payout-tracker email config (`payoutTracker`) is written ONLY through its dedicated, validated,
+    // audited editor (Gifsy console client page / client admin Settings → PUT …/payout-tracker/recipients), which
+    // never touches the schedule / on-off. A raw write here could switch a client's email on, change its schedule or
+    // store an invalid list. No allowPlatformOnlyKey bypass.
+    if (dto.key === PAYOUT_TRACKER_SETTING_KEY) {
+      throw new ForbiddenException(
+        'The daily payout-tracker email can only be changed in its own "Daily payout-tracker email" section (recipients) — the schedule and on/off are set by Gifsy. Nothing was changed.',
       );
     }
 
