@@ -47,7 +47,14 @@ interface EnrollmentFormResponse {
   };
 }
 
-export function SchemeManager({ schemeId }: { schemeId: string }) {
+export function SchemeManager({
+  schemeId,
+  onLoaded,
+}: {
+  schemeId: string;
+  /** Reports the loaded scheme (or null while loading / on a load error) to the page shell. */
+  onLoaded?: (scheme: SchemeRecord | null) => void;
+}) {
   const [scheme, setScheme] = useState<SchemeRecord | null>(null);
   const [audience, setAudience] = useState<AudienceConfig | null>(null);
   const [campaignType, setCampaignType] = useState<CampaignType>('OPEN_CAMPAIGN');
@@ -106,6 +113,13 @@ export function SchemeManager({ schemeId }: { schemeId: string }) {
   }, [schemeId]);
 
   useEffect(() => { void hydrate(); }, [hydrate]);
+
+  // Tell the page shell what loaded (header Copy action + copy-notes banner gate on it).
+  const onLoadedRef = useRef(onLoaded);
+  onLoadedRef.current = onLoaded;
+  useEffect(() => {
+    onLoadedRef.current?.(!loading && !loadError ? scheme : null);
+  }, [scheme, loading, loadError]);
 
   if (loading) {
     return (

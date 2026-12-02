@@ -28,7 +28,7 @@ function readAoa(buf: Buffer): string[][] {
 }
 
 describe('buildFulfilmentTemplateBuffer — formula-injection sanitisation (AF-5)', () => {
-  it('prefixes injection-prone string cells with an apostrophe', () => {
+  it('prefixes injection-prone string cells with an apostrophe', async () => {
     const rows: FulfilmentTemplateRow[] = [
       {
         orderNumber: '=cmd|\'/c calc\'!A1',
@@ -38,7 +38,7 @@ describe('buildFulfilmentTemplateBuffer — formula-injection sanitisation (AF-5
         currentStatus: '-2',
       },
     ];
-    const aoa = readAoa(buildFulfilmentTemplateBuffer(rows));
+    const aoa = readAoa(await buildFulfilmentTemplateBuffer(rows));
     const col = (h: string) => (aoa[0] as string[]).indexOf(h);
     const data = aoa[1]; // header at row 0
     expect(data[col('Order Number')]).toBe('\'=cmd|\'/c calc\'!A1');
@@ -48,11 +48,11 @@ describe('buildFulfilmentTemplateBuffer — formula-injection sanitisation (AF-5
     expect(data[col('Current Status')]).toBe('\'-2');
   });
 
-  it('leaves a benign row unchanged', () => {
+  it('leaves a benign row unchanged', async () => {
     const rows: FulfilmentTemplateRow[] = [
       { orderNumber: 'ORD-100', reward: 'Amazon Voucher', mode: 'DIGITAL', currentStatus: 'PENDING' },
     ];
-    const aoa = readAoa(buildFulfilmentTemplateBuffer(rows));
+    const aoa = readAoa(await buildFulfilmentTemplateBuffer(rows));
     const col = (h: string) => (aoa[0] as string[]).indexOf(h);
     const data = aoa[1];
     expect(data[col('Order Number')]).toBe('ORD-100');
@@ -63,9 +63,9 @@ describe('buildFulfilmentTemplateBuffer — formula-injection sanitisation (AF-5
 });
 
 describe('buildFulfilmentTemplateBuffer — Outlet ID + Phone context columns', () => {
-  it('emits Outlet ID and Phone right after Reward, before the fill columns', () => {
+  it('emits Outlet ID and Phone right after Reward, before the fill columns', async () => {
     const aoa = readAoa(
-      buildFulfilmentTemplateBuffer([
+      await buildFulfilmentTemplateBuffer([
         { orderNumber: 'ORD-1', reward: 'R', outletCode: 'BJ-0042', phone: '9811111111', mode: 'GIFT_CARD', currentStatus: 'CONFIRMED' },
         { orderNumber: 'ORD-2', reward: 'R', mode: 'GIFT_CARD', currentStatus: 'CONFIRMED' },
       ]),
@@ -78,9 +78,9 @@ describe('buildFulfilmentTemplateBuffer — Outlet ID + Phone context columns', 
     expect(aoa[2][4] ?? '').toBe('');
   });
 
-  it('Redeemed on = the order createdAt in IST (YYYY-MM-DD HH:mm, sortable); blank when unknown', () => {
+  it('Redeemed on = the order createdAt in IST (YYYY-MM-DD HH:mm, sortable); blank when unknown', async () => {
     const aoa = readAoa(
-      buildFulfilmentTemplateBuffer([
+      await buildFulfilmentTemplateBuffer([
         // 10:12 UTC = 15:42 IST
         { orderNumber: 'ORD-1', reward: 'R', redeemedAt: new Date('2026-11-24T10:12:00.000Z'), mode: 'GIFT_CARD', currentStatus: 'CONFIRMED' },
         { orderNumber: 'ORD-2', reward: 'R', mode: 'GIFT_CARD', currentStatus: 'CONFIRMED' },
@@ -91,8 +91,8 @@ describe('buildFulfilmentTemplateBuffer — Outlet ID + Phone context columns', 
     expect(aoa[2][col] ?? '').toBe('');
   });
 
-  it('the upload parser ignores the new context columns (a filled sheet still round-trips)', () => {
-    const buf = buildFulfilmentTemplateBuffer([
+  it('the upload parser ignores the new context columns (a filled sheet still round-trips)', async () => {
+    const buf = await buildFulfilmentTemplateBuffer([
       { orderNumber: 'ORD-1', reward: 'R', outletCode: 'BJ-0042', phone: '9811111111', mode: 'GIFT_CARD', currentStatus: 'CONFIRMED' },
     ]);
     const parsed = parseFulfilmentUploadBuffer(buf);
@@ -105,9 +105,9 @@ describe('buildFulfilmentTemplateBuffer — Outlet ID + Phone context columns', 
 describe('fulfilment sheet — outlet / owner + delivery address columns (2026-11-24)', () => {
   const DELIVERY_COLS = ['Deliver to (name)', 'Delivery phone', 'Address line 1', 'Address line 2', 'City', 'State', 'PIN code'];
 
-  it('places the 9 new columns after Redeemed on and before Mode; physical row filled, voucher row blank', () => {
+  it('places the 9 new columns after Redeemed on and before Mode; physical row filled, voucher row blank', async () => {
     const aoa = readAoa(
-      buildFulfilmentTemplateBuffer([
+      await buildFulfilmentTemplateBuffer([
         {
           orderNumber: 'PHY-1', reward: 'Cooker', outletName: 'Outlet One', ownerName: 'Ravi', mode: 'PHYSICAL_GIFT', currentStatus: 'CONFIRMED',
           delivery: { name: 'Ravi Kumar', phone: '09822222222', addressLine1: '12 MG Road', addressLine2: null, city: 'Pune', state: 'Maharashtra', pincode: '011001' },
@@ -128,8 +128,8 @@ describe('fulfilment sheet — outlet / owner + delivery address columns (2026-1
     expect(DELIVERY_COLS.map((c) => aoa[2][col(c)] ?? '')).toEqual(['', '', '', '', '', '', '']);
   });
 
-  it('PIN code / Delivery phone / Phone are TEXT cells (leading zeros survive)', () => {
-    const buf = buildFulfilmentTemplateBuffer([
+  it('PIN code / Delivery phone / Phone are TEXT cells (leading zeros survive)', async () => {
+    const buf = await buildFulfilmentTemplateBuffer([
       { orderNumber: 'PHY-1', reward: 'C', phone: '0981111111', mode: 'PHYSICAL_GIFT', currentStatus: 'CONFIRMED', delivery: { phone: '09822222222', pincode: '011001' } },
     ]);
     const ws = XLSX.read(buf, { type: 'buffer' }).Sheets.Fulfilment;
@@ -142,8 +142,8 @@ describe('fulfilment sheet — outlet / owner + delivery address columns (2026-1
     }
   });
 
-  it('escapes formula-leading delivery text', () => {
-    const aoa = readAoa(buildFulfilmentTemplateBuffer([
+  it('escapes formula-leading delivery text', async () => {
+    const aoa = readAoa(await buildFulfilmentTemplateBuffer([
       { orderNumber: 'PHY-1', reward: 'C', mode: 'PHYSICAL_GIFT', currentStatus: 'CONFIRMED', outletName: '+SUM(1)', delivery: { name: '@x', addressLine1: '=1+1', city: '-3' } },
     ]));
     const col = (h: string) => aoa[0].indexOf(h);
@@ -153,8 +153,8 @@ describe('fulfilment sheet — outlet / owner + delivery address columns (2026-1
     expect(aoa[1][col('City')]).toBe('\'-3');
   });
 
-  it('upload ignores the new read-only columns: a filled NEW sheet applies only the fill columns', () => {
-    const wb = XLSX.read(buildFulfilmentTemplateBuffer([
+  it('upload ignores the new read-only columns: a filled NEW sheet applies only the fill columns', async () => {
+    const wb = XLSX.read(await buildFulfilmentTemplateBuffer([
       { orderNumber: 'PHY-1', reward: 'C', mode: 'PHYSICAL_GIFT', currentStatus: 'CONFIRMED', outletName: 'O', ownerName: 'W',
         delivery: { name: 'N', phone: '9822222222', addressLine1: 'A1', city: 'Pune', state: 'MH', pincode: '411001' } },
     ]), { type: 'buffer' });
@@ -172,16 +172,16 @@ describe('fulfilment sheet — outlet / owner + delivery address columns (2026-1
     }]);
   });
 
-  it('Client column sits right after Order Number and is filled', () => {
-    const aoa = readAoa(buildFulfilmentTemplateBuffer([
+  it('Client column sits right after Order Number and is filled', async () => {
+    const aoa = readAoa(await buildFulfilmentTemplateBuffer([
       { orderNumber: 'O-1', client: 'Bajaj Almond Drops', reward: 'R', mode: 'GIFT_CARD', currentStatus: 'CONFIRMED' },
     ]));
     expect(aoa[0][1]).toBe('Client');
     expect(aoa[1][1]).toBe('Bajaj Almond Drops');
   });
 
-  it('MISSING marker only when a physical order has neither an address line nor a PIN; partial addresses are written as-is', () => {
-    const aoa = readAoa(buildFulfilmentTemplateBuffer([
+  it('MISSING marker only when a physical order has neither an address line nor a PIN; partial addresses are written as-is', async () => {
+    const aoa = readAoa(await buildFulfilmentTemplateBuffer([
       { orderNumber: 'P-NONE', reward: 'C', mode: 'PHYSICAL_GIFT', currentStatus: 'CONFIRMED', delivery: { name: 'N', addressLine1: ' ', pincode: null } },
       { orderNumber: 'P-NOPIN', reward: 'C', mode: 'PHYSICAL_GIFT', currentStatus: 'CONFIRMED', delivery: { addressLine1: '12 MG Road' } },
       { orderNumber: 'P-NOLINE', reward: 'C', mode: 'PHYSICAL_GIFT', currentStatus: 'CONFIRMED', delivery: { pincode: '411001' } },
@@ -197,8 +197,8 @@ describe('fulfilment sheet — outlet / owner + delivery address columns (2026-1
     expect(aoa[4][a1] ?? '').toBe('');
   });
 
-  it('adds a second "Read me" sheet; the parser reads ONLY the first sheet', () => {
-    const buf = buildFulfilmentTemplateBuffer([
+  it('adds a second "Read me" sheet; the parser reads ONLY the first sheet', async () => {
+    const buf = await buildFulfilmentTemplateBuffer([
       { orderNumber: 'O-1', reward: 'R', mode: 'GIFT_CARD', currentStatus: 'CONFIRMED' },
     ]);
     const wb = XLSX.read(buf, { type: 'buffer' });
@@ -212,7 +212,7 @@ describe('fulfilment sheet — outlet / owner + delivery address columns (2026-1
     expect(rows.map((r) => r.orderNumber)).toEqual(['O-1']);
   });
 
-  it('a sheet downloaded BEFORE this change (old 13-column layout) still uploads unchanged', () => {
+  it('a sheet downloaded BEFORE this change (old 13-column layout) still uploads unchanged', async () => {
     const OLD_COLS = [
       'Order Number', 'Reward', 'Outlet ID', 'Phone', 'Redeemed on (IST)', 'Mode', 'Current Status',
       'Voucher Code', 'Voucher PIN', 'Voucher Provider', 'Tracking Number', 'Tracking URL', 'New Status',

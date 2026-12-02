@@ -13,6 +13,22 @@ describe('linkEnvironment', () => {
     expect(linkEnvironment(STAGING)).toBe('staging');
     expect(linkEnvironment(PROD)).toBe('production');
   });
+  it('a Cloud Run JOB (CLOUD_RUN_JOB, no K_SERVICE) decides like a service — the staging Downloads worker links uat- hosts', () => {
+    // The staging exports job: NODE_ENV=production, no K_SERVICE, a DATABASE_URL that need not name gifsy_staging
+    // (e.g. a socket / pooler URL) — before 2026-12-01 this fell through to NODE_ENV and produced PROD links.
+    const stagingJob = { NODE_ENV: 'production', CLOUD_RUN_JOB: 'gifsy-exports-staging', DATABASE_URL: 'postgresql://u:p@/db?host=/cloudsql/x' };
+    expect(linkEnvironment(stagingJob)).toBe('staging');
+    expect(linkEnvironment({ ...stagingJob, CLOUD_RUN_JOB: 'gifsy-sales-import-staging' })).toBe('staging');
+    expect(linkEnvironment({ ...stagingJob, CLOUD_RUN_JOB: 'gifsy-exports' })).toBe('production');
+    // The DATABASE NAME outranks a job's name: an ad-hoc job without "staging" in its name on gifsy_staging → staging.
+    expect(linkEnvironment({ NODE_ENV: 'production', CLOUD_RUN_JOB: 'bajaj-backfill', DATABASE_URL: 'postgresql://x/gifsy_staging' })).toBe('staging');
+    expect(linkEnvironment({ NODE_ENV: 'production', CLOUD_RUN_JOB: 'gifsy-exports-staging', DATABASE_URL: 'postgresql://x/gifsy_prod' })).toBe('production');
+    // K_SERVICE still wins when both are present; TENANT_LINK_ENV still wins over both.
+    expect(linkEnvironment({ ...stagingJob, K_SERVICE: 'gifsy-api' })).toBe('production');
+    expect(linkEnvironment({ ...stagingJob, TENANT_LINK_ENV: 'production' })).toBe('production');
+    expect(ticketEmailLink({ clientId: 'bajaj', ticketId: 't', env: stagingJob, callerOrigin: 'https://x', tenantPrimaryDomain: 'bajaj.gifsy.in' }))
+      .toBe('https://uat-bajaj.gifsy.in/admin/tickets?ticket=t');
+  });
   it('falls back to the database name, then NODE_ENV', () => {
     expect(linkEnvironment({ NODE_ENV: 'production', DATABASE_URL: 'postgresql://x/gifsy_staging?schema=public' })).toBe('staging');
     expect(linkEnvironment({ NODE_ENV: 'production', DATABASE_URL: 'postgresql://x/gifsy_prod' })).toBe('production');

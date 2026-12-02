@@ -15,6 +15,8 @@
  *   POST  /api/admin/rewards/fulfilment/upload   (multipart "file" — reused bulk upload)
  * ─────────────────────────────────────────────────────────────────────────── */
 
+import { formatISTDateTime } from './ist-date';
+
 // ─── Status + channel enums ───────────────────────────────────────────────────
 
 export type GiftOrderStatus =
@@ -373,11 +375,18 @@ export interface GiftOrderSummary {
   fulfilledByVendorId?: string | null;
   createdAt: string;
   updatedAt?: string | null;
+  /** Delivered physical gift with no proof of delivery (server flag — never blocks anything). */
+  noPod?: boolean;
 }
 
 export interface StatusHistoryEntry {
   status: string;
+  /** When the step HAPPENED (a back-dated fulfilment-sheet date when one was given). */
   at: string;
+  /** When a BACK-DATED step was actually entered; null/absent for a normal (same-time) row. */
+  recordedAt?: string | null;
+  /** Where a back-dated date came from, in plain words (e.g. "date taken from the Delivery date in the fulfilment sheet"). */
+  dateOrigin?: string | null;
   note?: string | null;
   byName?: string | null;
 }
@@ -432,7 +441,16 @@ export function buildTimeline(o: GiftOrderDetail): TimelineStep[] {
       .map((h) => ({
         status: statusLabel(h.status),
         date: h.at,
-        note: [h.note, h.byName ? `by ${h.byName}` : null].filter(Boolean).join(' · ') || undefined,
+        note:
+          [
+            h.note,
+            h.byName ? `by ${h.byName}` : null,
+            h.recordedAt
+              ? `${h.dateOrigin ?? 'date from the fulfilment sheet'}, entered ${formatISTDateTime(h.recordedAt)}`
+              : null,
+          ]
+            .filter(Boolean)
+            .join(' · ') || undefined,
       }));
   }
   const steps: TimelineStep[] = [{ status: 'Order placed', date: o.createdAt }];

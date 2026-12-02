@@ -1944,6 +1944,8 @@ model RedemptionOrder {
   reward           RewardCatalog             @relation(fields: [rewardId], references: [id])
   fulfilledByVendor Vendor?                  @relation(fields: [fulfilledByVendorId], references: [id], onDelete: Restrict)
   statusHistory    RedemptionStatusHistory[]
+  // Proof-of-delivery FILES (2026-11-30). The legacy typed `podUrl` above stays readable.
+  pods             RedemptionOrderPod[]
 
   @@index([partnerId])
   @@index([accountId])
@@ -1970,6 +1972,35 @@ model RedemptionStatusHistory {
   @@index([orderId])
   @@index([createdAt])
   @@map("redemption_status_history")
+}
+
+/// Proof-of-delivery file on a redemption order (owner-approved 2026-11-30, platform-wide). PDF / JPG / PNG,
+/// ≤ 10 MB, at most 5 LIVE (removedAt null) per order. Uploaded by Gifsy ops (or the fulfilling vendor); a client
+/// admin views only. Removal is a SOFT remove (removedAt) — the stored object is kept for audit. The type is
+/// SNIFFED from the bytes (contentType is trusted); fileName is display-only and never used to build objectKey.
+/// orderId → Restrict: proof of delivery is audit evidence, so an order delete must never silently drop it
+/// (orders are never hard-deleted today; Restrict matches the order's own partner / vendor relations).
+model RedemptionOrderPod {
+  id                 String    @id @default(cuid())
+  orderId            String
+  /// The ORDER's tenant (the redeeming partner's clientId) — every read is scoped by it.
+  clientId           String
+  /// GCS object key `pod/<clientId>/<yyyy-mm>/<uuid>-pod.<ext>` — never returned to a client.
+  objectKey          String
+  fileName           String
+  contentType        String
+  sizeBytes          Int
+  uploadedByUserId   String?
+  uploadedByVendorId String?
+  createdAt          DateTime  @default(now())
+  removedAt          DateTime?
+  removedByUserId    String?
+
+  order RedemptionOrder @relation(fields: [orderId], references: [id], onDelete: Restrict)
+
+  @@index([orderId])
+  @@index([clientId])
+  @@map("redemption_order_pods")
 }
 
 // ============================================================

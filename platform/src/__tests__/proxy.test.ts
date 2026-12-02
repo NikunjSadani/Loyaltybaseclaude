@@ -285,6 +285,44 @@ describe('proxy — Step 2: passthroughs before auth', () => {
     expect((await run(makeReq('/api/help'))).status).toBe(401);
   });
 
+  // Proof of delivery: the Excel's 15-day public POD links carry only the signed query token.
+  it('PUBLIC_EXACT_PATHS (/api/pod/view) passes through without a session; the signed-in POD routes do not', async () => {
+    const res = await run(makeReq('/api/pod/view?token=t'));
+    expect(isNext(res)).toBe(true);
+    expect(res.status).not.toBe(401);
+    expect(fwd(res, 'authorization')).toBeNull();
+    expect((await run(makeReq('/api/pod/view-other'))).status).toBe(401);
+    expect((await run(makeReq('/api/rewards/pod/p1/file'))).status).toBe(401);
+    expect((await run(makeReq('/api/rewards/orders/o1/pod'))).status).toBe(401);
+    expect((await run(makeReq('/api/vendor/pod/p1/file'))).status).toBe(401);
+  });
+
+  // A VIEW token (POD / KYC doc / scheme media / help media) is signed with the same secret — it must never act as a
+  // session cookie. Only a login-shaped token (sub + role + sid, no typ) authenticates; HS256 is pinned.
+  describe('session cookie must be a LOGIN token', () => {
+    const withCookie = (path: string) => makeReq(path, { cookies: { token: 'jwt.abc.def' } });
+    it('a real login token (sub, role, clientId, sid) is accepted and HS256 is pinned', async () => {
+      mockJwt.mockResolvedValue({ payload: { sub: 'u-1', role: 'CLIENT_ADMIN', clientId: 'bajaj', phone: '9', name: 'A', sid: 'sess-1' } } as never);
+      const res = await run(withCookie('/api/rewards/orders'));
+      expect(res.status).not.toBe(401);
+      expect(fwd(res, 'authorization')).toBe('Bearer jwt.abc.def');
+      expect(mockJwt.mock.calls[0][2]).toEqual({ algorithms: ['HS256'] });
+    });
+    it.each([
+      ['a POD view token', { sub: 'pod-1', clientId: 'bajaj', typ: 'podview' }],
+      ['a KYC document view token', { sub: 'doc-1', clientId: 'bajaj', typ: 'docview' }],
+      ['a help media token', { sub: 't-1', c: 'bajaj', typ: 'helpmedia', k: 'video', h: 'x' }],
+      ['a forged token with role but typ', { sub: 'u-1', role: 'GIFSY_ADMIN', sid: 's', typ: 'podview' }],
+      ['a token with no session id', { sub: 'u-1', role: 'GIFSY_ADMIN' }],
+      ['a token with no role', { sub: 'u-1', sid: 's' }],
+    ])('%s in the cookie is NOT a session → 401 on /api', async (_name, payload) => {
+      mockJwt.mockResolvedValue({ payload } as never);
+      const res = await run(withCookie('/api/rewards/orders'));
+      expect(res.status).toBe(401);
+      expect(fwd(res, 'authorization')).toBeNull();
+    });
+  });
+
   it('other /api/public/* paths are NOT exempt → 401 without a token', async () => {
     const res = await run(makeReq('/api/public/something-else'));
     expect(res.status).toBe(401);
@@ -318,7 +356,7 @@ describe('proxy — Step 2: valid token + role gating', () => {
     makeReq(path, { cookies: { token: 'jwt.abc.def', ...extra } });
 
   it('allowed role → next() with injected auth headers', async () => {
-    mockJwt.mockResolvedValue({ payload: { role: 'GIFSY_ADMIN', sub: 'user-1' } } as never);
+    mockJwt.mockResolvedValue({ payload: { sid: 's-1', role: 'GIFSY_ADMIN', sub: 'user-1' } } as never);
     const res = await run(withToken('/admin'));
     expect(isNext(res)).toBe(true);
     expect(fwd(res, 'authorization')).toBe('Bearer jwt.abc.def');
@@ -327,7 +365,7 @@ describe('proxy — Step 2: valid token + role gating', () => {
   });
 
   it('Usage Report: forwards the client X-Client-Medium + User-Agent headers on /api/* to the backend rewrite', async () => {
-    mockJwt.mockResolvedValue({ payload: { role: 'SSS', sub: 'p-1' } } as never);
+    mockJwt.mockResolvedValue({ payload: { sid: 's-1', role: 'SSS', sub: 'p-1' } } as never);
     const res = await run(
       makeReq('/api/wallet', {
         cookies: { token: 'jwt.abc.def' },
@@ -342,7 +380,7 @@ describe('proxy — Step 2: valid token + role gating', () => {
 
   it('injects x-partner-id when the JWT carries partnerId', async () => {
     mockJwt.mockResolvedValue({
-      payload: { role: 'SSS', sub: 'p-9', partnerId: 'partner-77' },
+      payload: { sid: 's-1', role: 'SSS', sub: 'p-9', partnerId: 'partner-77' },
     } as never);
     const res = await run(withToken('/partner'));
     expect(isNext(res)).toBe(true);
@@ -350,13 +388,13 @@ describe('proxy — Step 2: valid token + role gating', () => {
   });
 
   it('omits x-partner-id when the JWT has none', async () => {
-    mockJwt.mockResolvedValue({ payload: { role: 'GIFSY_ADMIN', sub: 'user-1' } } as never);
+    mockJwt.mockResolvedValue({ payload: { sid: 's-1', role: 'GIFSY_ADMIN', sub: 'user-1' } } as never);
     const res = await run(withToken('/admin'));
     expect(fwd(res, 'x-partner-id')).toBeNull();
   });
 
   it('disallowed role on a page (SALES_SO on /admin) → redirect to /auth/login', async () => {
-    mockJwt.mockResolvedValue({ payload: { role: 'SALES_SO', sub: 'so-1' } } as never);
+    mockJwt.mockResolvedValue({ payload: { sid: 's-1', role: 'SALES_SO', sub: 'so-1' } } as never);
     const res = await run(withToken('/admin'));
     expect(res.status).toBe(307);
     expect(new URL(res.headers.get('location') as string).pathname).toBe('/auth/login');
@@ -364,7 +402,7 @@ describe('proxy — Step 2: valid token + role gating', () => {
 
   it('Visibility photo viewer: every admin + sales role is admitted (report "Open photo" links)', async () => {
     for (const role of ['GIFSY_ADMIN', 'GIFSY_STAFF', 'CLIENT_ADMIN', 'SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR']) {
-      mockJwt.mockResolvedValue({ payload: { role, sub: 'u-1' } } as never);
+      mockJwt.mockResolvedValue({ payload: { sid: 's-1', role, sub: 'u-1' } } as never);
       const res = await run(withToken('/visibility/photo?key=visibility-media%2Fbajaj%2Fa.jpg'));
       expect({ role, next: isNext(res) }).toEqual({ role, next: true });
     }
@@ -372,7 +410,7 @@ describe('proxy — Step 2: valid token + role gating', () => {
 
   it('Visibility photo viewer: a partner / MIS / vendor role still gets the PAGE (it says "no access"; the API enforces)', async () => {
     for (const role of ['SSS', 'MIS_USER', 'VENDOR']) {
-      mockJwt.mockResolvedValue({ payload: { role, sub: 'u-1' } } as never);
+      mockJwt.mockResolvedValue({ payload: { sid: 's-1', role, sub: 'u-1' } } as never);
       const res = await run(withToken('/visibility/photo?key=k'));
       expect({ role, next: isNext(res) }).toEqual({ role, next: true });
     }
@@ -388,7 +426,7 @@ describe('proxy — Step 2: valid token + role gating', () => {
 
   it('Scheme photo viewer: every signed-in role gets the PAGE (the API enforces roles + tenant)', async () => {
     for (const role of ['GIFSY_ADMIN', 'CLIENT_ADMIN', 'SALES_SO', 'SALES_ISR', 'SSS', 'WHOLESALER', 'MIS_USER', 'VENDOR']) {
-      mockJwt.mockResolvedValue({ payload: { role, sub: 'u-1' } } as never);
+      mockJwt.mockResolvedValue({ payload: { sid: 's-1', role, sub: 'u-1' } } as never);
       const res = await run(withToken('/schemes/photo?key=scheme-media%2Fdeoleo%2F2026-09%2Fa.jpg'));
       expect({ role, next: isNext(res) }).toEqual({ role, next: true });
     }
@@ -409,7 +447,7 @@ describe('proxy — Step 2: valid token + role gating', () => {
   });
 
   it('GIFSY_ADMIN is allowed on /admin/gifsy', async () => {
-    mockJwt.mockResolvedValue({ payload: { role: 'GIFSY_ADMIN', sub: 'g-1' } } as never);
+    mockJwt.mockResolvedValue({ payload: { sid: 's-1', role: 'GIFSY_ADMIN', sub: 'g-1' } } as never);
     const res = await run(withToken('/admin/gifsy/settings'));
     expect(isNext(res)).toBe(true);
     expect(fwd(res, 'x-user-role')).toBe('GIFSY_ADMIN');
@@ -418,20 +456,20 @@ describe('proxy — Step 2: valid token + role gating', () => {
   it('/admin/gifsy is checked BEFORE /admin: CLIENT_ADMIN (allowed on /admin) is blocked on /admin/gifsy', async () => {
     // Proves the ROLE_ROUTES ordering — if /admin matched first, CLIENT_ADMIN
     // would pass. The gifsy-specific prefix must intercept it.
-    mockJwt.mockResolvedValue({ payload: { role: 'CLIENT_ADMIN', sub: 'ca-1' } } as never);
+    mockJwt.mockResolvedValue({ payload: { sid: 's-1', role: 'CLIENT_ADMIN', sub: 'ca-1' } } as never);
     const res = await run(withToken('/admin/gifsy'));
     expect(res.status).toBe(307);
     expect(new URL(res.headers.get('location') as string).pathname).toBe('/auth/login');
   });
 
   it('CLIENT_ADMIN IS allowed on a plain /admin page', async () => {
-    mockJwt.mockResolvedValue({ payload: { role: 'CLIENT_ADMIN', sub: 'ca-1' } } as never);
+    mockJwt.mockResolvedValue({ payload: { sid: 's-1', role: 'CLIENT_ADMIN', sub: 'ca-1' } } as never);
     const res = await run(withToken('/admin/users'));
     expect(isNext(res)).toBe(true);
   });
 
   it('a canonical sales role (SALES_SO) is allowed on /sales', async () => {
-    mockJwt.mockResolvedValue({ payload: { role: 'SALES_SO', sub: 'so-1' } } as never);
+    mockJwt.mockResolvedValue({ payload: { sid: 's-1', role: 'SALES_SO', sub: 'so-1' } } as never);
     const res = await run(withToken('/sales/outlets'));
     expect(isNext(res)).toBe(true);
   });
@@ -441,7 +479,7 @@ describe('proxy — Step 2: valid token + role gating', () => {
     // with '/api/'), so an authenticated request passes through with injected auth REGARDLESS
     // of role — the NestJS role guards on the endpoint are the real gate. This documents the
     // removal of the old unreachable /api/* 403 branch; re-adding a broken proxy gate re-fails here.
-    mockJwt.mockResolvedValue({ payload: { role: 'SALES_SO', sub: 'so-1' } } as never);
+    mockJwt.mockResolvedValue({ payload: { sid: 's-1', role: 'SALES_SO', sub: 'so-1' } } as never);
     const res = await run(withToken('/api/admin/users'));
     expect(isNext(res)).toBe(true);
     expect(fwd(res, 'authorization')).toBe('Bearer jwt.abc.def');
@@ -496,7 +534,7 @@ describe('proxy — page-nav silent refresh (expired/absent access + valid refre
   it('absent access + valid refresh → refreshes, forwards new Bearer, sets rotated cookies, NO redirect', async () => {
     mockRefresh.mockResolvedValue({ kind: 'ok', accessToken: 'new.jwt.tok', refreshToken: 'r-new' });
     // The refreshed access token verifies to a valid identity.
-    mockJwt.mockResolvedValue({ payload: { role: 'CLIENT_ADMIN', sub: 'u-1' } } as never);
+    mockJwt.mockResolvedValue({ payload: { sid: 's-1', role: 'CLIENT_ADMIN', sub: 'u-1' } } as never);
 
     const res = await run(makeReq('/admin/users', { cookies: { refresh_token: 'r-valid' } }));
 
@@ -514,7 +552,7 @@ describe('proxy — page-nav silent refresh (expired/absent access + valid refre
     // 1st jwtVerify (the expired cookie token) throws; 2nd (the refreshed token) succeeds.
     mockJwt
       .mockRejectedValueOnce(new Error('exp'))
-      .mockResolvedValueOnce({ payload: { role: 'GIFSY_ADMIN', sub: 'g-1' } } as never);
+      .mockResolvedValueOnce({ payload: { sid: 's-1', role: 'GIFSY_ADMIN', sub: 'g-1' } } as never);
     mockRefresh.mockResolvedValue({ kind: 'ok', accessToken: 'fresh.jwt.tok', refreshToken: 'r-rotated' });
 
     const res = await run(
@@ -631,7 +669,7 @@ describe('proxy — refresh failure handling by request kind + dedupe', () => {
   it('an RSC fetch whose refresh SUCCEEDS still continues with rotated cookies', async () => {
     mockJwt
       .mockRejectedValueOnce(new Error('exp'))
-      .mockResolvedValueOnce({ payload: { role: 'CLIENT_ADMIN', sub: 'u-1' } } as never);
+      .mockResolvedValueOnce({ payload: { sid: 's-1', role: 'CLIENT_ADMIN', sub: 'u-1' } } as never);
     mockRefresh.mockResolvedValue({ kind: 'ok', accessToken: 'new.jwt', refreshToken: 'r-2' });
     const res = await run(expiredWithRefresh('/admin/users', { rsc: '1' }));
     expect(isNext(res)).toBe(true);
@@ -682,7 +720,7 @@ describe('proxy — refresh failure handling by request kind + dedupe', () => {
   it('document: first refresh fails transiently, the retry succeeds → continues (no login bounce)', async () => {
     mockJwt
       .mockRejectedValueOnce(new Error('exp'))
-      .mockResolvedValueOnce({ payload: { role: 'CLIENT_ADMIN', sub: 'u-1' } } as never);
+      .mockResolvedValueOnce({ payload: { sid: 's-1', role: 'CLIENT_ADMIN', sub: 'u-1' } } as never);
     mockRefresh
       .mockResolvedValueOnce(TRANSIENT)
       .mockResolvedValueOnce({ kind: 'ok', accessToken: 'new.jwt', refreshToken: 'r-2' });
@@ -701,7 +739,7 @@ describe('proxy — refresh failure handling by request kind + dedupe', () => {
     // Every jwtVerify: the expired cookie token throws; the refreshed one verifies.
     mockJwt.mockImplementation((async (tok: string) => {
       if (tok === 'expired') throw new Error('exp');
-      return { payload: { role: 'CLIENT_ADMIN', sub: 'u-1' } };
+      return { payload: { sid: 's-1', role: 'CLIENT_ADMIN', sub: 'u-1' } };
     }) as never);
 
     const reqs = Array.from({ length: 10 }, (_, i) =>
@@ -722,7 +760,7 @@ describe('proxy — refresh failure handling by request kind + dedupe', () => {
     mockRefresh.mockResolvedValue({ kind: 'ok', accessToken: 'a', refreshToken: 'b' });
     mockJwt.mockImplementation((async (tok: string) => {
       if (tok === 'expired') throw new Error('exp');
-      return { payload: { role: 'CLIENT_ADMIN', sub: 'u-1' } };
+      return { payload: { sid: 's-1', role: 'CLIENT_ADMIN', sub: 'u-1' } };
     }) as never);
     await Promise.all([
       run(expiredWithRefresh('/admin', { rsc: '1' }, 'r-A')),
@@ -788,7 +826,7 @@ describe('proxy — refresh failure handling by request kind + dedupe', () => {
   it('B1: a successful proxy refresh marks the FORWARDED request with x-session-refreshed: 1', async () => {
     mockJwt
       .mockRejectedValueOnce(new Error('exp'))
-      .mockResolvedValueOnce({ payload: { role: 'CLIENT_ADMIN', sub: 'u-1' } } as never);
+      .mockResolvedValueOnce({ payload: { sid: 's-1', role: 'CLIENT_ADMIN', sub: 'u-1' } } as never);
     mockRefresh.mockResolvedValue({ kind: 'ok', accessToken: 'new.jwt', refreshToken: 'r-2' });
     const res = await run(expiredWithRefresh('/admin/users', { 'next-action': 'refreshSessionId' }));
     expect(isNext(res)).toBe(true);
@@ -831,7 +869,7 @@ describe('proxy — refresh failure handling by request kind + dedupe', () => {
     mockRefresh.mockResolvedValue({ kind: 'ok', accessToken: 'a', refreshToken: 'b' });
     mockJwt.mockImplementation((async (tok: string) => {
       if (tok === 'expired') throw new Error('exp');
-      return { payload: { role: 'CLIENT_ADMIN', sub: 'u-1' } };
+      return { payload: { sid: 's-1', role: 'CLIENT_ADMIN', sub: 'u-1' } };
     }) as never);
     await Promise.all([
       run(expiredWithRefresh('/admin', { rsc: '1', 'user-agent': 'phone' })),
@@ -871,7 +909,7 @@ describe('proxy — refresh failure handling by request kind + dedupe', () => {
   });
 
   it('security: client-sent server-to-server headers are STRIPPED before the /api rewrite (x-gifsy-no-first-use, x-client-*, secret)', async () => {
-    mockJwt.mockResolvedValue({ payload: { role: 'CLIENT_ADMIN', sub: 'u-1' } } as never);
+    mockJwt.mockResolvedValue({ payload: { sid: 's-1', role: 'CLIENT_ADMIN', sub: 'u-1' } } as never);
     const res = await run(makeReq('/api/wallet/me', {
       cookies: { token: 'valid' },
       headers: {
@@ -889,7 +927,7 @@ describe('proxy — refresh failure handling by request kind + dedupe', () => {
   });
 
   it('B1: a CLIENT-sent x-session-refreshed is stripped (cannot fake a proxy rotation)', async () => {
-    mockJwt.mockResolvedValue({ payload: { role: 'CLIENT_ADMIN', sub: 'u-1' } } as never);
+    mockJwt.mockResolvedValue({ payload: { sid: 's-1', role: 'CLIENT_ADMIN', sub: 'u-1' } } as never);
     const res = await run(makeReq('/admin/users', { cookies: { token: 'valid' }, headers: { 'x-session-refreshed': '1' } }));
     expect(isNext(res)).toBe(true);
     expect(fwd(res, 'x-session-refreshed')).toBeNull();

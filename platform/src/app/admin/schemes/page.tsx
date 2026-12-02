@@ -7,6 +7,7 @@ import {
 } from 'lucide-react';
 import Link from 'next/link';
 import { api } from '@/lib/api-client';
+import { CopySchemeButton } from '@/components/admin/CopyScheme';
 
 // ─── Backend scheme shape (data-collection reality — reward-era columns dropped
 //     from the UI per D5; they may still exist as inert DB columns). ───────────
@@ -16,6 +17,7 @@ interface BackendScheme {
   code: string;
   name: string;
   description?: string | null;
+  imageUrl?: string | null;
   startDate: string;
   endDate: string;
   status: string;
@@ -165,6 +167,8 @@ export default function SchemesPage() {
                     <ClipboardList className="w-3.5 h-3.5" />
                   </Link>
                 )}
+                <CopySchemeButton schemeId={scheme.id} schemeName={scheme.name} imageUrl={scheme.imageUrl}
+                  variant="icon" onCheckList={() => { void loadSchemes(); }} />
                 <button onClick={() => handleDelete(scheme.id)}
                   className="flex items-center gap-1 py-2 px-3 border border-red-100 text-red-500 rounded-lg text-xs font-medium hover:bg-red-50 transition-colors" title="Delete Scheme">
                   <Trash2 className="w-3.5 h-3.5" />

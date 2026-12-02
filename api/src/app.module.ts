@@ -30,6 +30,7 @@ import { VisibilityModule } from './visibility/visibility.module';
 import { RewardsModule }  from './rewards/rewards.module';
 import { GiftCatalogueModule } from './gift-catalogue/gift-catalogue.module';
 import { VendorModule } from './vendor/vendor.module';
+import { PodModule } from './rewards/pod/pod.module';
 import { PartnerModule }  from './partner/partner.module';
 import { KycModule }      from './kyc/kyc.module';
 import { SalesModule }    from './sales/sales.module';
@@ -103,6 +104,7 @@ import { ScratchModule }      from './scratch/scratch.module';
     RewardsModule,
     GiftCatalogueModule,
     VendorModule,
+    PodModule,
     PartnerModule,
     KycModule,
     SalesModule,

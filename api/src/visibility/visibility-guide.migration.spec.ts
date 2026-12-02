@@ -18,11 +18,11 @@ describe('migration 20261129100000_visibility_guide (real Postgres)', () => {
   beforeAll(async () => {
     db = startPgliteTestDb();
     await db.exec(MIGRATION);
-  }, 60_000);
+  }, 180_000); // embedded DB start can exceed 60 s under the full pre-push suite on the dev laptop (2026-12-01)
 
   afterAll(async () => {
     await db?.close();
-  });
+  }, 60_000);
 
   it('is additive only: no ALTER / DROP / FK, and uses the plain lock_timeout pattern', () => {
     expect(MIGRATION).not.toMatch(/\bALTER\s+TABLE\b|\bDROP\b|\bREFERENCES\b|SET LOCAL/i);

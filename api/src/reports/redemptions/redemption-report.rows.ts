@@ -17,7 +17,9 @@ import { HIERARCHY_RUNG_CODES, rungDisplayLabel } from '../../common/hierarchy-l
 import type { HyperlinkCell } from '../../common/xlsx';
 import type { XlsxCell } from '../../common/xlsx-stream';
 import type { RedemptionRewardType } from '../dto/redemption-report.dto';
+import { POD_MAX_FILES } from '../../rewards/pod/pod.helpers';
 import { safeReasonText } from './redemption-report.redact';
+import { backdatedDateOrigin, historyEffectiveAt } from '../../rewards/status-history-effective';
 
 export const NOT_RECORDED = 'Not recorded';
 export const NOT_SET = 'Not set';
@@ -125,7 +127,10 @@ export interface HistoryRow {
   toStatus: RedemptionStatus;
   changedById: string | null;
   notes: string | null;
+  /** When the row was RECORDED. The stage / "When" columns use historyEffectiveAt (back-dated sheet dates). */
   createdAt: Date;
+  /** Read only for `effectiveAt` (status-history-effective.ts) — never exported raw. */
+  metadata?: unknown;
 }
 
 export interface PayoutRow {
@@ -346,7 +351,7 @@ export function resolveStages(o: ReportOrder, history: HistoryRow[], nameOf: (id
 
   const stage = (s: RedemptionStatus): StageCell => {
     const h = first.get(s);
-    if (h) return { at: h.createdAt, when: '', by: actor(h) };
+    if (h) return { at: historyEffectiveAt(h), when: '', by: actor(h) };
     const fb = fallback[s];
     if (fb) return { at: fb, when: '', by: NOT_RECORDED };
     if (rank(s) < maxRank) return hasHistory ? { at: null, when: SKIPPED, by: NOT_APPLICABLE } : { at: null, when: NOT_RECORDED, by: NOT_RECORDED };
@@ -366,7 +371,7 @@ export function resolveStages(o: ReportOrder, history: HistoryRow[], nameOf: (id
   let closedReason = NOT_APPLICABLE;
   if (endStatus) {
     const h = first.get(endStatus);
-    const at = h?.createdAt ?? (o.status === endStatus ? o.cancelledAt : null);
+    const at = (h ? historyEffectiveAt(h) : null) ?? (o.status === endStatus ? o.cancelledAt : null);
     const label = STATUS_LABEL[endStatus];
     closed = at
       ? { at, when: '', by: h ? actor(h) : NOT_RECORDED }
@@ -383,7 +388,8 @@ export function resolveStages(o: ReportOrder, history: HistoryRow[], nameOf: (id
     delivered: stage('DELIVERED'),
   };
 
-  let enteredCurrentAt: Date | null = last.get(o.status)?.createdAt ?? null;
+  const lastCurrent = last.get(o.status);
+  let enteredCurrentAt: Date | null = lastCurrent ? historyEffectiveAt(lastCurrent) : null;
   if (!enteredCurrentAt) {
     if (o.status === 'PENDING') enteredCurrentAt = o.createdAt;
     else if (END_STAGES.includes(o.status)) enteredCurrentAt = closed.at;
@@ -442,14 +448,16 @@ export const TAIL_HEADERS = [
   'Fulfilled by',
   'Courier',
   'Tracking no',
-  'Proof of delivery',
+  'POD',
+  ...Array.from({ length: POD_MAX_FILES }, (_, i) => `POD file ${i + 1}`),
+  'POD link (older, typed)',
   'Delivery city',
   'Delivery state',
   'Delivery pincode',
   'Payout status',
   'Paid on (IST)',
   'Bank reference (UTR)',
-] as const;
+];
 
 export function redemptionHeaders(ctx: Pick<HierarchyCtx, 'clientId' | 'levels'>): string[] {
   return [...LEAD_HEADERS, ...hierarchyHeaders(ctx), ...TAIL_HEADERS];
@@ -466,6 +474,16 @@ export interface RowInputs {
   nameOf: (id: string | null) => string;
   hierarchy: HierarchyCtx;
   now: Date;
+  /** This order's LIVE proof-of-delivery file ids, oldest first (removed files are never passed). */
+  podFileIds: string[];
+  /** Renders POD cells (15-day public links — rewards/pod/pod-excel-links.ts). */
+  podLinks: PodCellRenderer;
+}
+
+/** The slice of the POD link writer the row builder needs (keeps this module pure + testable). */
+export interface PodCellRenderer {
+  fileCell(podId: string): HyperlinkCell | string;
+  legacyCell(url: string): HyperlinkCell | string;
 }
 
 /** Everything the Summary needs about one order (computed once with the row). */
@@ -501,14 +519,34 @@ export function rowValuePaise(o: Pick<ReportOrder, 'pointsDeducted' | 'valuePais
   return o.valuePaise;
 }
 
-function podCell(o: ReportOrder): XlsxCell {
-  const url = (o.podUrl ?? '').trim();
-  if (url) {
-    if (/^https?:\/\//i.test(url)) return { __hyperlink: true, text: 'Yes — open', target: url } satisfies HyperlinkCell;
-    return 'Yes (not a web link)';
+/**
+ * The POD columns: "POD" + "POD file 1…5" + "POD link (older, typed)".
+ *  - POD: "Yes — n file(s)" (+ " + older link" when a typed link was saved before uploads existed) · "No POD" for a
+ *    CURRENTLY Delivered physical gift with no proof at all (a flag — POD never blocks delivery) · "—" otherwise
+ *    (not delivered yet, or not a physical gift).
+ *  - File columns: one 15-day public link per uploaded file, "—" for an empty slot.
+ *  - Older typed link: "Open link" when it is a web address, else "Saved, but not a web link"; "—" when none.
+ * Called for PHYSICAL gifts only — a non-physical row reads "—" in every POD column (POD_COLUMNS_NA).
+ */
+export function podCells(o: Pick<ReportOrder, 'status' | 'podUrl'>, physical: boolean, ids: string[], links: PodCellRenderer): XlsxCell[] {
+  const legacy = (o.podUrl ?? '').trim();
+  const n = ids.length;
+  let summary: string = NOT_APPLICABLE;
+  if (n > 0 || legacy) {
+    const parts = [n > 0 ? `${n} file${n === 1 ? '' : 's'}` : '', legacy ? (n > 0 ? '+ older link' : 'older link') : ''].filter(Boolean);
+    summary = `Yes — ${parts.join(' ')}`;
+  } else if (physical && o.status === 'DELIVERED') {
+    summary = NO_POD;
   }
-  return 'No';
+  const files: XlsxCell[] = Array.from({ length: POD_MAX_FILES }, (_, i) => (ids[i] ? links.fileCell(ids[i]) : NOT_APPLICABLE));
+  return [summary, ...files, legacy ? links.legacyCell(legacy) : NOT_APPLICABLE];
 }
+
+/** All POD columns ("POD", "POD file 1…5", "POD link (older, typed)") for a non-physical order. */
+const POD_COLUMNS_NA: XlsxCell[] = Array.from({ length: POD_MAX_FILES + 2 }, () => NOT_APPLICABLE);
+
+/** The Excel flag for a Delivered physical gift with no proof of delivery. */
+export const NO_POD = 'No POD';
 
 function fulfilledBy(o: ReportOrder, type: RedemptionRewardType): string {
   if (o.fulfilledByVendor?.name) return o.fulfilledByVendor.name;
@@ -603,7 +641,8 @@ export function redemptionRow(inp: RowInputs): { cells: XlsxCell[]; facts: RowFa
     fulfilledBy(o, type),
     physical ? text(o.logisticsPartner) : NOT_APPLICABLE,
     physical ? text(o.trackingNumber) : NOT_APPLICABLE,
-    physical ? podCell(o) : NOT_APPLICABLE,
+    // POD is for physical gifts only (owner scope): every other row reads "—" in all POD columns, as before.
+    ...(physical ? podCells(o, physical, inp.podFileIds, inp.podLinks) : POD_COLUMNS_NA),
     physical ? text(o.deliveryCity) : NOT_APPLICABLE,
     physical ? text(o.deliveryState) : NOT_APPLICABLE,
     physical ? text(o.deliveryPincode) : NOT_APPLICABLE,
@@ -633,14 +672,22 @@ export function redemptionRow(inp: RowInputs): { cells: XlsxCell[]; facts: RowFa
 export const HISTORY_HEADERS = ['Order no', 'Outlet code', 'From', 'To', 'When (IST)', 'By', 'Notes'] as const;
 
 export function historyRow(h: HistoryRow, orderNumber: string, outletCode: string, nameOf: (id: string | null) => string): XlsxCell[] {
+  // "When" = when the step HAPPENED (a back-dated fulfilment-sheet date when present, matching the stage
+  // columns and the order's dispatched / delivered stamps). A back-dated row says so in Notes, with the
+  // time it was actually recorded — platform text, so it bypasses the free-text redaction.
+  const origin = backdatedDateOrigin(h.metadata);
+  const note = safeReasonText(h.notes);
+  const notes = origin
+    ? [`${origin[0].toUpperCase()}${origin.slice(1)} — recorded ${istDateTimeCell(h.createdAt)}`, note].filter(Boolean).join('; ')
+    : text(note, NOT_APPLICABLE);
   return [
     orderNumber,
     outletCode,
     h.fromStatus ? STATUS_LABEL[h.fromStatus] : NOT_RECORDED,
     STATUS_LABEL[h.toStatus] ?? h.toStatus,
-    istDateTimeCell(h.createdAt),
+    istDateTimeCell(historyEffectiveAt(h)),
     h.changedById ? nameOf(h.changedById) : SYSTEM,
-    text(safeReasonText(h.notes), NOT_APPLICABLE),
+    notes,
   ];
 }
 
