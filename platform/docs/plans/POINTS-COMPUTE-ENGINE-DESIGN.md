@@ -426,6 +426,21 @@ One payment per period. The engine has three money paths — **in-portal credit*
 - The daily tracker email route is NOT put behind the heavy-op limiter: a busy instance would answer the scheduler 503
   (0 retries — the day still goes on the next 15-minute tick, but every collision becomes a scheduler failure / alert).
 
+### 3f-quater. Fix round 5 (2026-12-02)
+
+- **Pre-check cache (H1):** caches ONLY the small answer + the pay-once pairs (`TrackerCheckSlim`) — never the
+  workbook, the tracker input or the engine previews; expired entries evicted on every read / write; ≤ 10 entries.
+- **Linked re-downloads (MED-A):** a linked identical re-download reaching READY also marks the release's own request
+  READY. A failed build voids its release only when NONE of the release's files (own + linked) has a READY mark or is
+  READY / EXPIRED / still queued / running; the release is found through the link too.
+- **No phantom LIVE (MED-B):** the worker also runs the FAILED hook on "params no longer valid" and on the 24 h queue
+  give-up (hook kinds are given up one by one so each runs its hook; other kinds keep one bulk update). An unknown kind
+  has no definition, so no hook can exist for it (and no payment release can belong to one).
+- **Void sweep scope (MED-C):** a manual void never withdraws requests owned by / linked to another non-voided release
+  of the period — so the sweep can never fail another PENDING release's build.
+- **Stale builds:** voided only when the lock-held check actually failed the request (`count > 0`); a never-started
+  (still queued) build gets "The file was still waiting in the queue — request it again."
+
 ### 3g. Client-format payout report — Bajaj (owner decision 2026-12-02, TENANT-SCOPED)
 
 - **Switch:** a tenant with a `payoutTracker` ProgramSetting row (any object value — enabled or paused; Bajaj today)

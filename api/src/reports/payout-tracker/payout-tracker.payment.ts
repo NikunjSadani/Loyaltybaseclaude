@@ -23,7 +23,7 @@ import type { PrismaService } from '../../prisma/prisma.service';
 import type { PointsComputeService } from '../../points-engine/points-compute.service';
 import type { ComputePreview } from '../../points-engine/points-compute.types';
 import { parseQuarter } from '../../points-engine/points-engine.quarter';
-import { failStaleBuilds, findConflicts, loadPriorReleases, refusalMessage, runReleaseOf } from '../../points-engine/points-compute-releases';
+import { failStaleBuilds, findConflicts, loadPriorReleases, refusalMessage, runReleaseOf, type RunRelease } from '../../points-engine/points-compute-releases';
 import type { TenantSettingsService } from '../../tenant/tenant-settings.service';
 import type { Msg91Service } from '../../notifications/msg91.service';
 import { allowedRecipientDomains, loadReportRecipients, splitRecipientsByDomain } from '../../common/report-recipients';
@@ -221,15 +221,30 @@ export function blockersMessage(label: string, blockers: TrackerBlocker[]): stri
 export async function trackerPayOnceRefusal(
   db: Parameters<typeof loadPriorReleases>[0],
   user: Pick<JwtPayload, 'clientId' | 'role'>,
-  prep: Pick<TrackerPaymentPrep, 'release' | 'fileKey'>,
+  /** The file's identity + its paid / withheld pairs (never the heavy preview — audit H1). */
+  slim: TrackerPayOnceInput,
   opts: { lockHeld?: boolean } = {},
 ): Promise<string | null> {
-  const run = runReleaseOf(prep.release, 'payoutReport');
+  const run: RunRelease = { paid: new Set(slim.paid), withheld: new Set(slim.withheld), fieldNames: {} };
   if (run.paid.size === 0) return null;
-  const priors = await loadPriorReleases(db, user.clientId, prep.release.period, user);
+  const priors = await loadPriorReleases(db, user.clientId, slim.period, user);
   if (opts.lockHeld) await failStaleBuilds(db, user.clientId, priors); // MED-3
-  const conflicts = findConflicts(priors, 'payoutReport', prep.fileKey, true);
-  return conflicts.length ? refusalMessage(conflicts, prep.release.period, 'payoutReport', run) : null;
+  const conflicts = findConflicts(priors, 'payoutReport', slim.fileKey, true);
+  return conflicts.length ? refusalMessage(conflicts, slim.period, 'payoutReport', run) : null;
+}
+
+/** What the pay-once check of a client-format file needs — small, safe to cache (no workbook, no previews). */
+export interface TrackerPayOnceInput {
+  period: string;
+  fileKey: string;
+  /** "<outlet>\t<fieldId>" pairs the file pays / withheld for KYC. */
+  paid: string[];
+  withheld: string[];
+}
+
+export function payOnceInputOf(prep: Pick<TrackerPaymentPrep, 'release' | 'fileKey'>): TrackerPayOnceInput {
+  const run = runReleaseOf(prep.release, 'payoutReport');
+  return { period: prep.release.period, fileKey: prep.fileKey, paid: [...run.paid], withheld: [...run.withheld] };
 }
 
 /** The Compute page pre-check view (no file, nothing recorded). */

@@ -336,7 +336,8 @@ describe('PENDING file releases', () => {
     expect((d2.auditLog.create.mock.calls[0][0] as { data: { metadata: Record<string, unknown> } }).data.metadata.pending).toBeUndefined();
     const { confirmReleaseReady } = await import('./points-compute-releases');
     const d3 = db();
-    d3.auditLog.findFirst.mockResolvedValueOnce(null).mockResolvedValueOnce({ id: 'x' });
+    // 1st: no READY yet, not a linked re-download; 2nd: READY already there (idempotent), not linked.
+    d3.auditLog.findFirst.mockResolvedValueOnce(null).mockResolvedValueOnce(null).mockResolvedValueOnce({ id: 'x' }).mockResolvedValueOnce(null);
     await confirmReleaseReady(d3 as never, 'bajaj', 'exp-1');
     await confirmReleaseReady(d3 as never, 'bajaj', 'exp-1');
     expect(d3.auditLog.create).toHaveBeenCalledTimes(1);
@@ -426,19 +427,120 @@ describe('fix round 4', () => {
     await expect(voidRelease(inTx(used), gifsy, 'r1', 'not used for payment at all')).rejects.toThrow(/looks uploaded/);
   });
 
-  it('MED-2: voidFailedBuildRelease voids only a still-PENDING release of THAT request (not READY, not already void, not LIVE)', async () => {
+  it('MED-2: voidFailedBuildRelease voids only a still-PENDING release with no ready / live file (not already void, not LIVE)', async () => {
     const { voidFailedBuildRelease } = await import('./points-compute-releases');
     const pendingRec = rec({ route: 'creditUpload', paid: { cf1: ['A'] }, pending: true, exportRequestId: 'e1' });
-    const go = async (lookups: unknown[]) => {
+    // findFirst order: own release, its void, a READY mark of any of its files, then voidRelease (record, already-void).
+    const go = async (lookups: unknown[], alive: unknown[] = []) => {
       const d = db();
       for (const l of lookups) d.auditLog.findFirst.mockResolvedValueOnce(l as never);
+      d.exportRequest.findMany.mockResolvedValue(alive as never);
       const res = await voidFailedBuildRelease(inTx(d), d as never, admin, 'e1');
       return { res, d };
     };
     expect((await go([pendingRec, null, null, pendingRec, null])).res).toBe(true);
-    expect((await go([pendingRec, { id: 'ready' }, null])).res).toBe(false);
-    expect((await go([pendingRec, null, { id: 'void' }])).res).toBe(false);
+    expect((await go([pendingRec, null, { id: 'ready' }])).res).toBe(false);
+    expect((await go([pendingRec, { id: 'void' }])).res).toBe(false);
+    expect((await go([pendingRec, null, null], [{ id: 'e1' }])).res).toBe(false); // a file of it is READY / still building
     expect((await go([rec({ route: 'creditUpload', paid: {}, exportRequestId: 'e1' })])).res).toBe(false); // LIVE (not pending)
-    expect((await go([null])).res).toBe(false);
+    expect((await go([null, null])).res).toBe(false);
+  });
+});
+
+// ── Fix round 5 ─────────────────────────────────────────────────────────────────────────────────────────────────
+describe('fix round 5', () => {
+  const rec = (metadata: Record<string, unknown>) => ({ id: 'r1', metadata: { clientId: 'bajaj', period: '2026-11', ...metadata } });
+
+  it('MED-A: a LINKED re-download reaching READY marks the release READY too (own request id)', async () => {
+    const { confirmReleaseReady } = await import('./points-compute-releases');
+    const d = db();
+    d.auditLog.findFirst
+      .mockResolvedValueOnce(null) // B: no READY yet
+      .mockResolvedValueOnce({ entityId: 'r1' } as never) // B is linked to release r1
+      .mockResolvedValueOnce(rec({ route: 'payoutReport', exportRequestId: 'A', pending: true }) as never)
+      .mockResolvedValueOnce(null); // A: no READY yet
+    await confirmReleaseReady(d as never, 'bajaj', 'B');
+    const marks = d.auditLog.create.mock.calls.map((c) => (c[0] as { data: { entityType: string; entityId: string } }).data);
+    expect(marks.map((m) => [m.entityType, m.entityId])).toEqual([
+      ['POINTS_ENGINE_RELEASE_READY', 'B'],
+      ['POINTS_ENGINE_RELEASE_READY', 'A'],
+    ]);
+  });
+
+  it('MED-A: A and B concurrent — B READY, A then fails → the release stays (not voided); found through the link too', async () => {
+    const { voidFailedBuildRelease } = await import('./points-compute-releases');
+    const owner = rec({ route: 'payoutReport', paid: { fp: ['U1'] }, pending: true, exportRequestId: 'A' });
+    const d = db();
+    d.auditLog.findFirst
+      .mockResolvedValueOnce(owner as never) // A's own release
+      .mockResolvedValueOnce(null) // not void
+      .mockResolvedValueOnce({ id: 'ready-A-via-B' } as never); // READY mark (written when B was READY)
+    d.auditLog.findMany.mockResolvedValue([{ entityId: 'r1', metadata: { exportRequestId: 'B' } }] as never);
+    await expect(voidFailedBuildRelease(inTx(d), d as never, admin, 'A')).resolves.toBe(false);
+    expect(d.auditLog.findFirst.mock.calls[2][0]).toMatchObject({ where: { entityType: 'POINTS_ENGINE_RELEASE_READY', entityId: { in: ['A', 'B'] } } });
+    expect(d.auditLog.create).not.toHaveBeenCalled();
+
+    // B (a linked re-download) failing while A is still building: the release is found via the link and kept.
+    const d2 = db();
+    d2.auditLog.findFirst
+      .mockResolvedValueOnce(null) // B owns no release
+      .mockResolvedValueOnce({ entityId: 'r1' } as never) // link
+      .mockResolvedValueOnce(owner as never)
+      .mockResolvedValueOnce(null) // not void
+      .mockResolvedValueOnce(null); // no READY
+    d2.auditLog.findMany.mockResolvedValue([{ entityId: 'r1', metadata: { exportRequestId: 'B' } }] as never);
+    d2.exportRequest.findMany.mockResolvedValue([{ id: 'A' }] as never); // A still RUNNING
+    await expect(voidFailedBuildRelease(inTx(d2), d2 as never, admin, 'B')).resolves.toBe(false);
+  });
+
+  it('MED-C: a void never withdraws requests owned by / linked to ANOTHER non-voided release; a voided one’s are fair game', async () => {
+    const v = db();
+    v.auditLog.findFirst.mockResolvedValueOnce(rec({ route: 'payoutReport', paid: { cf_p: ['A'] }, exportRequestId: 'own' }) as never).mockResolvedValueOnce(null);
+    v.auditLog.findMany.mockImplementation(async (a: { where: { entityType: string; entityId?: unknown } }) => {
+      if (a.where.entityType === RELEASE_ENTITY) {
+        return [
+          { id: 'r1', metadata: { clientId: 'bajaj', exportRequestId: 'own' } },
+          { id: 'r2', metadata: { clientId: 'bajaj', exportRequestId: 'live-own' } }, // another LIVE / PENDING release
+          { id: 'r3', metadata: { clientId: 'bajaj', exportRequestId: 'void-own' } }, // a voided one
+        ] as never;
+      }
+      if (a.where.entityType === RELEASE_VOID_ENTITY) return [{ entityId: 'r3', metadata: null }] as never;
+      if (a.where.entityType === 'POINTS_ENGINE_RELEASE_REDOWNLOAD') {
+        const ids = (a.where.entityId as { in?: string[] } | string);
+        return typeof ids === 'string' ? [] : ([{ entityId: 'r2', metadata: { exportRequestId: 'live-linked' } }] as never);
+      }
+      return [];
+    });
+    v.exportRequest.findMany.mockResolvedValue(
+      ['own', 'live-own', 'live-linked', 'void-own', 'stray'].map((id) => ({ id, params: { period: '2026-11' } })) as never,
+    );
+    await voidRelease(inTx(v), gifsy, 'r1', 'not used for payment at all');
+    const upd = v.exportRequest.updateMany.mock.calls[0][0] as { where: { id: { in: string[] } } };
+    expect([...upd.where.id.in].sort()).toEqual(['own', 'stray', 'void-own']);
+  });
+
+  it('L-a / L-b: a stale build is voided only when the check really failed it; a never-started build gets the queue wording', async () => {
+    const old = new Date(Date.now() - 2 * 60 * 60_000);
+    const mk = (req: Record<string, unknown>, count: number) => {
+      const d = db({
+        records: [{ id: 'r9', metadata: { clientId: 'bajaj', route: 'creditUpload', key: 'pe_old', paid: { cf1: ['Z'] }, pending: true, exportRequestId: 'e9' } }],
+        requests: [{ id: 'e9', createdAt: old, startedAt: null, heartbeatAt: null, ...req }],
+      });
+      d.exportRequest.updateMany.mockResolvedValue({ count } as never);
+      return d;
+    };
+    const finished = mk({ status: 'RUNNING', startedAt: old, heartbeatAt: old }, 0); // finished meanwhile
+    await assertNotPaidAgain(finished as never, admin, preview([pts('A', 10)]), 'creditUpload', (m) => new Error(m), { lockHeld: true });
+    expect(finished.auditLog.create).not.toHaveBeenCalled();
+
+    const queued = mk({ status: 'QUEUED' }, 1);
+    await assertNotPaidAgain(queued as never, admin, preview([pts('A', 10)]), 'creditUpload', (m) => new Error(m), { lockHeld: true });
+    expect(queued.exportRequest.updateMany).toHaveBeenCalledWith({
+      where: { id: 'e9', clientId: 'bajaj', status: { in: ['QUEUED', 'RUNNING'] } },
+      data: expect.objectContaining({ status: 'FAILED', error: 'The file was still waiting in the queue — request it again. Nothing was paid.' }),
+    });
+    expect(queued.auditLog.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ entityType: 'POINTS_ENGINE_RELEASE_VOID', metadata: expect.objectContaining({ reason: 'The file was still waiting in the queue — request it again. Nothing was paid.' }) }),
+    });
   });
 });

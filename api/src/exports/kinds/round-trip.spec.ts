@@ -297,3 +297,44 @@ describe('export kinds — onFailed hook (audit MED-2)', () => {
     expect(onFailed).not.toHaveBeenCalled();
   });
 });
+
+describe('export processor — FAILED hook on the other failure paths (audit MED-B)', () => {
+  it('params no longer valid → FAILED → the hook runs', async () => {
+    const onFailed = jest.fn(async () => undefined);
+    const h = harness({ ...EXPORT_KINDS.get('points-preview-report')!, onFailed });
+    await h.svc.request(CLIENT_ADMIN, 'points-preview-report', { period: '2026-10' }, REQ);
+    const bad = { ...h.rows[0], params: { period: 'not-a-month' }, status: 'RUNNING', claimToken: 'tok', attempts: 1 } as ExportRequest;
+    await expect(h.processor.processClaimed(bad)).resolves.toBe('finished');
+    expect(onFailed).toHaveBeenCalledTimes(1);
+  });
+
+  it('the 24 h queue give-up fails hook kinds ONE BY ONE and runs their hook; other kinds stay one bulk update', async () => {
+    const onFailed = jest.fn(async () => undefined);
+    const hookKind = { ...EXPORT_KINDS.get('points-preview-report')!, onFailed };
+    const plain = EXPORT_KINDS.get('outlet-master')!;
+    const old = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    const prisma = {
+      exportRequest: {
+        findMany: jest.fn(async (a: { where: { status?: unknown; kind?: unknown } }) =>
+          a.where.status === 'QUEUED' && a.where.kind
+            ? [{ id: 'q1', kind: 'points-preview-report', clientId: 'bajaj', requestedById: 'u-ca', actor: { role: 'CLIENT_ADMIN', clientId: 'bajaj' }, params: { period: '2026-10' }, createdAt: old }]
+            : [],
+        ),
+        updateMany: jest.fn(async (a: { where: { id?: string } }) => ({ count: a.where.id ? 1 : 3 })),
+        deleteMany: jest.fn(async () => ({ count: 0 })),
+      },
+    };
+    const proc = new ExportsProcessorService(
+      prisma as unknown as PrismaService,
+      { deleteFile: jest.fn() } as unknown as StorageService,
+      {} as ModuleRef,
+      new Map([[hookKind.kind, hookKind], [plain.kind, plain]]),
+    );
+    const res = await proc.sweep({ now: new Date() });
+    expect(res.gaveUp).toBe(4); // 1 hook-kind request + 3 others in bulk
+    expect(onFailed).toHaveBeenCalledTimes(1);
+    expect((onFailed.mock.calls[0] as unknown[])[0]).toMatchObject({ requestId: 'q1', clientId: 'bajaj' });
+    const bulk = prisma.exportRequest.updateMany.mock.calls.map((c) => c[0] as { where: Record<string, unknown> }).find((c) => !c.where.id)!;
+    expect(bulk.where).toMatchObject({ status: 'QUEUED', kind: { notIn: ['points-preview-report'] } });
+  });
+});

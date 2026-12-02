@@ -535,11 +535,11 @@ export default function PointsComputePage() {
   const runCheck = async (forPeriod: string, payoutKey: string, fresh: boolean) => {
     setChecking(true);
     const res = await trackerPaymentCheck(forPeriod, { payoutKey, fresh });
-    // A late answer for a period that is no longer the applied one is ignored (audit L3).
-    if (latestPreview.current?.applied.period !== forPeriod) return;
     setChecking(false);
+    // A late answer for a period that is no longer the applied one is ignored (audit L3 / L-c).
+    if (latestPreview.current?.applied.period !== forPeriod) return;
     if (res?.success) setCheck(res.data);
-    else if (!res?.success) setCheck({ formatName: '', period: forPeriod, refusal: res?.error ?? 'Could not check the payment file.', blockers: [], alreadyPaid: null, notes: { client: [], ops: [] } });
+    else setCheck({ formatName: '', period: forPeriod, refusal: res?.error ?? 'Could not check the payment file.', blockers: [], alreadyPaid: null, notes: { client: [], ops: [] } });
   };
 
   /**

@@ -58,6 +58,7 @@ import {
   clientFormatName,
   prepareTrackerPayment,
   sendPaymentNotesHeadsUp,
+  payOnceInputOf,
   trackerPayOnceRefusal,
   trackerReleasePreview,
 } from '../../../reports/payout-tracker/payout-tracker.payment';
@@ -331,7 +332,7 @@ export const POINTS_PAYOUT_TRACKER_KIND: ExportKindDef<PayoutTrackerDownloadPara
     // Recorded PENDING; LIVE on READY (onReady), voided when the worker records the build FAILED (onFailed) — MED-2.
     await ctx.prisma.$transaction(async (tx) => {
       await lockReleases(tx, ctx.clientId, prep.release.period);
-      const refusal = await trackerPayOnceRefusal(tx, ctx.user, prep, { lockHeld: true });
+      const refusal = await trackerPayOnceRefusal(tx, ctx.user, payOnceInputOf(prep), { lockHeld: true });
       if (refusal) throw new ExportRefusedException(refusal);
       return recordRelease(tx, ctx.user, prep.release, 'payoutReport', {
         exportRequestId: ctx.requestId ?? null,

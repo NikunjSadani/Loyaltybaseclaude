@@ -111,8 +111,11 @@ describe('points-payout-tracker kind (client-format PAYMENT FILE)', () => {
     const summary = got.sheets['Summary'].aoa.flat().map(String);
     expect(summary).toContain('Retail on ₹0 (November 2026)');
     expect(summary).toContain('October 2026 ₹0 - Retail');
-    // The email's own workbook keeps its wording.
-    expect(want.sheets['About'].aoa.flat().map(String)).toContain('Gifsy Approval = 1 when the outlet earns a payout / points on the current figures.');
+    // The email's own workbook keeps its wording — and never gets the payment-file-only lines (L-d).
+    const emailAbout = want.sheets['About'].aoa.flat().map(String);
+    expect(emailAbout).toContain('Gifsy Approval = 1 when the outlet earns a payout / points on the current figures.');
+    expect(emailAbout.join(' ')).not.toMatch(/Wholesale points \(Ws sheet\)|Sales team \(SM\/ASM\/SO\/ISR\)/);
+    expect(about.join(' ')).toMatch(/Wholesale points \(Ws sheet\) are shown for information/);
     const retail = got.sheets['retail'].aoa as unknown[][];
     expect(retail[0]).toContain('Gifsy Approval');
     expect(retail.flat()).not.toContain('K1');

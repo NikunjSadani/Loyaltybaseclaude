@@ -68,6 +68,8 @@ describe('PointsComputeController — client-format payment file pre-check', () 
     const payment = jest.requireActual('../reports/payout-tracker/payout-tracker.payment');
     const prep = {
       monthly: { payoutKey: 'pp_1' },
+      release: { period: '2026-11', rows: [] },
+      fileKey: 'pt_1',
       blockers: [{ code: 'H1', name: null, programme: 'Unnati', reasons: ['engine error'], kind: 'HELD_BACK' }],
       reconciliation: { previewPayout: 840, filePayout: 600, kycWithheld: { amount: 6043, outlets: 1 }, notOnFile: [], other: 0 },
       fileTotals: { retailPayout: 600, wsPoints: 0, retailOutlets: 1, wsOutlets: 0 },
@@ -95,7 +97,10 @@ describe('PointsComputeController — pre-check cache (audit L1)', () => {
   afterEach(() => jest.restoreAllMocks());
   it('reuses a check of the SAME run for ≤ 10 min; `fresh` or another payoutKey rebuilds', async () => {
     const payment = jest.requireActual('../reports/payout-tracker/payout-tracker.payment');
-    const prep = (key: string) => ({ monthly: { payoutKey: key }, blockers: [], reconciliation: undefined, fileTotals: undefined, notes: { client: [], ops: [] } });
+    const prep = (key: string) => ({
+      monthly: { payoutKey: key }, release: { period: '2026-11', rows: [] }, fileKey: 'pt_c',
+      blockers: [], reconciliation: undefined, fileTotals: undefined, notes: { client: [], ops: [] },
+    });
     const build = jest.spyOn(payment, 'prepareTrackerPayment').mockImplementation(async () => prep('pp_c1'));
     jest.spyOn(payment, 'trackerPayOnceRefusal').mockResolvedValue(null);
     const { ctrl } = make();
@@ -109,5 +114,51 @@ describe('PointsComputeController — pre-check cache (audit L1)', () => {
     expect(build).toHaveBeenCalledTimes(3);
     await ctrl.trackerPaymentCheck(u, { period: '2026-11' }); // no key → never cached
     expect(build).toHaveBeenCalledTimes(4);
+  });
+});
+
+describe('PointsComputeController — pre-check cache holds only the SMALL answer (audit H1)', () => {
+  const heavyPrep = (key: string) => ({
+    monthly: { payoutKey: key, rows: new Array(1000).fill({ outletCode: 'X' }) },
+    input: { outlets: new Array(1000).fill({}) },
+    pack: { workbook: Buffer.alloc(1024), rows: { retail: [], ws: [], exceptions: [] } },
+    release: {
+      period: '2026-11',
+      rows: [
+        { outletCode: 'A', kpiCode: 'K', status: 'OK', awardType: 'PAYOUT', fieldId: 'fp', payoutRupees: 10 },
+        { outletCode: 'K', kpiCode: 'K', status: 'SKIP', skipKind: 'KYC_NOT_APPROVED', awardType: 'PAYOUT', fieldId: 'fp' },
+      ],
+    },
+    fileKey: 'pt_heavy',
+    blockers: [],
+    reconciliation: { previewPayout: 10, filePayout: 10, kycWithheld: { amount: 0, outlets: 0 }, notOnFile: [], other: 0 },
+    fileTotals: { retailPayout: 10, wsPoints: 0, retailOutlets: 1, wsOutlets: 0 },
+    notes: { client: [], ops: [] },
+  });
+  beforeEach(() => PointsComputeController.checkCache.clear());
+  afterEach(() => jest.useRealTimers());
+
+  it('the cached value has NO workbook / tracker input / previews — just the answer + the pay-once pairs', async () => {
+    const slim = await PointsComputeController.cachedCheck('t|2026-11', null, false, async () => heavyPrep('pp_h') as never);
+    const cached = PointsComputeController.checkCache.get('t|2026-11|pp_h')!;
+    for (const v of [slim, cached]) {
+      expect(v).not.toHaveProperty('pack');
+      expect(v).not.toHaveProperty('input');
+      expect(v).not.toHaveProperty('monthly');
+      expect(v).not.toHaveProperty('release');
+    }
+    expect(cached.payOnce).toEqual({ period: '2026-11', fileKey: 'pt_heavy', paid: ['A\tfp'], withheld: ['K\tfp'] });
+  });
+
+  it('expired entries are evicted on every read / write; at most 10 entries', async () => {
+    jest.useFakeTimers({ now: new Date('2026-12-02T06:00:00Z') });
+    for (let i = 0; i < 12; i++) await PointsComputeController.cachedCheck(`t${i}|2026-11`, null, false, async () => heavyPrep(`pp_${i}`) as never);
+    expect(PointsComputeController.checkCache.size).toBe(10);
+    expect(PointsComputeController.checkCache.has('t0|2026-11|pp_0')).toBe(false); // oldest dropped
+    jest.setSystemTime(new Date('2026-12-02T06:11:00Z')); // > 10 min later
+    const build = jest.fn(async () => heavyPrep('pp_new') as never);
+    await PointsComputeController.cachedCheck('t11|2026-11', 'pp_11', true, build); // expired → rebuilt
+    expect(build).toHaveBeenCalledTimes(1);
+    expect([...PointsComputeController.checkCache.keys()]).toEqual(['t11|2026-11|pp_new']); // every expired one evicted
   });
 });

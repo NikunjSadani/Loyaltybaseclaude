@@ -60,6 +60,8 @@ export const RELEASE_EXPORT_KINDS: Record<'creditUpload' | 'payoutReport', strin
   payoutReport: ['points-payout-report', 'points-payout-tracker'],
 };
 export const STALE_BUILD_VOID_REASON = 'The file build stopped responding — no file was produced, so nothing was paid.';
+/** A payment build that never STARTED (still queued) for PENDING_STALE_MINUTES — same money outcome, plainer words. */
+export const STALE_QUEUED_VOID_REASON = 'The file was still waiting in the queue — request it again. Nothing was paid.';
 /** CreditBatch.sourceKind of a monthly direct-credit batch (= PointsComputeService's POINTS_ENGINE_SOURCE). */
 const MONTHLY_BATCH_KIND = 'POINTS_ENGINE';
 /** Void reason length bounds (a real sentence, never "x"; never a novel). */
@@ -151,6 +153,8 @@ export interface PriorRelease {
   exportRequestId?: string;
   /** PENDING whose build shows no sign of life — read as FAILED; a lock-held check fails + voids it (audit MED-3). */
   staleBuild?: boolean;
+  /** Why it is stale: never started (still queued) vs stopped responding (L-b). */
+  staleReason?: string;
 }
 
 interface ReleaseMeta {
@@ -316,7 +320,15 @@ export async function loadPriorReleases(db: ReleaseDb, clientId: string, period:
       ...(voided ? { voidReason: voidBy.get(r.id) } : {}),
       ...(m.formatName ? { formatName: m.formatName } : {}),
       ...(m.exportRequestId ? { exportRequestId: m.exportRequestId } : {}),
-      ...(!voided && isStale(m) ? { staleBuild: true } : {}),
+      ...(!voided && isStale(m)
+        ? {
+            staleBuild: true,
+            staleReason: (() => {
+              const req = reqById.get(m.exportRequestId as string);
+              return req?.status === 'QUEUED' && !req.startedAt ? STALE_QUEUED_VOID_REASON : STALE_BUILD_VOID_REASON;
+            })(),
+          }
+        : {}),
     });
   }
   for (const b of batches ?? []) {
@@ -437,20 +449,23 @@ export async function failStaleBuilds(db: ReleaseDb, clientId: string, priors: P
   for (const p of priors) {
     if (!p.staleBuild || !p.exportRequestId) continue;
     const now = new Date();
-    await db.exportRequest.updateMany({
+    const reason = p.staleReason ?? STALE_BUILD_VOID_REASON;
+    const res = await db.exportRequest.updateMany({
       where: { id: p.exportRequestId, clientId, status: { in: ['QUEUED', 'RUNNING'] } },
-      data: { status: 'FAILED', error: STALE_BUILD_VOID_REASON, finishedAt: now },
+      data: { status: 'FAILED', error: reason, finishedAt: now },
     });
+    // Void ONLY when this check actually failed the build (L-a): a build that finished meanwhile keeps its release.
+    if (!res || res.count === 0) continue;
     await db.auditLog.create({
       data: {
         action: 'REJECT',
         entityType: RELEASE_VOID_ENTITY,
         entityId: p.id,
-        metadata: { clientId, route: p.route, key: p.key, reason: STALE_BUILD_VOID_REASON, automatic: true },
+        metadata: { clientId, route: p.route, key: p.key, reason, automatic: true },
       },
     });
     p.state = 'VOIDED';
-    p.voidReason = STALE_BUILD_VOID_REASON;
+    p.voidReason = reason;
   }
 }
 
@@ -532,37 +547,107 @@ export async function recordRelease(
  * Idempotent (one row per export request). Tenant-checked through the request's own release record.
  */
 export async function confirmReleaseReady(db: Pick<ReleaseDb, 'auditLog'>, clientId: string, exportRequestId: string): Promise<void> {
-  const already = await db.auditLog.findFirst({ where: { entityType: RELEASE_READY_ENTITY, entityId: exportRequestId }, select: { id: true } });
-  if (already) return;
-  await db.auditLog.create({
-    data: { action: 'APPROVE', entityType: RELEASE_READY_ENTITY, entityId: exportRequestId, metadata: { clientId, exportRequestId } },
+  const mark = async (id: string, via?: string) => {
+    const already = await db.auditLog.findFirst({ where: { entityType: RELEASE_READY_ENTITY, entityId: id }, select: { id: true } });
+    if (already) return;
+    await db.auditLog.create({
+      data: { action: 'APPROVE', entityType: RELEASE_READY_ENTITY, entityId: id, metadata: { clientId, exportRequestId: id, ...(via ? { viaLinkedRequest: via } : {}) } },
+    });
+  };
+  await mark(exportRequestId);
+  // A LINKED identical re-download reached READY → the release's own request is marked READY too (audit MED-A), so the
+  // release reads LIVE and a later failure of its original build can never void it.
+  const link = await db.auditLog.findFirst({
+    where: { entityType: RELEASE_REDOWNLOAD_ENTITY, metadata: { path: ['exportRequestId'], equals: exportRequestId } },
+    select: { entityId: true },
   });
+  if (!link) return;
+  const parent = await db.auditLog.findFirst({ where: { id: link.entityId, entityType: RELEASE_ENTITY }, select: { metadata: true } });
+  const own = (parent?.metadata as ReleaseMeta | null)?.exportRequestId;
+  if (own && own !== exportRequestId && (parent?.metadata as ReleaseMeta | null)?.clientId === clientId) await mark(own, exportRequestId);
 }
 
-/**
- * Kind `onFailed` (audit MED-2): the Downloads worker recorded this request FAILED (a real failure — never a stop /
- * requeue or a superseded attempt). Its PENDING release (the one whose OWN request this is — never a re-download's) is
- * voided, so it never locks the period, even after the request row is swept.
- */
-export async function voidFailedBuildRelease(
-  run: <T>(fn: (tx: ReleaseDb & Pick<Prisma.TransactionClient, '$executeRaw'>) => Promise<T>) => Promise<T>,
+/** The release that OWNS `exportRequestId`, or the one it is LINKED to as an identical re-download (MED-A). */
+async function releaseOfRequest(
   db: Pick<ReleaseDb, 'auditLog'>,
-  user: JwtPayload,
   exportRequestId: string,
-): Promise<boolean> {
-  const rec = await db.auditLog.findFirst({
+): Promise<{ id: string; metadata: unknown } | null> {
+  const own = await db.auditLog.findFirst({
     where: { entityType: RELEASE_ENTITY, metadata: { path: ['exportRequestId'], equals: exportRequestId } },
     select: { id: true, metadata: true },
   });
+  if (own) return own;
+  const link = await db.auditLog.findFirst({
+    where: { entityType: RELEASE_REDOWNLOAD_ENTITY, metadata: { path: ['exportRequestId'], equals: exportRequestId } },
+    select: { entityId: true },
+  });
+  if (!link) return null;
+  return db.auditLog.findFirst({ where: { id: link.entityId, entityType: RELEASE_ENTITY }, select: { id: true, metadata: true } });
+}
+
+/**
+ * Kind `onFailed` (audit MED-2 / MED-A): the Downloads worker recorded this request FAILED (a real failure — never a
+ * stop / requeue or a superseded attempt). The PENDING release it belongs to (as its own build OR as a linked identical
+ * re-download) is voided — but ONLY when none of that release's files (own + linked) reached READY or is still being
+ * prepared: one ready / live file keeps the release. A voided release never turns LIVE again, even after a purge.
+ */
+export async function voidFailedBuildRelease(
+  run: <T>(fn: (tx: ReleaseDb & Pick<Prisma.TransactionClient, '$executeRaw'>) => Promise<T>) => Promise<T>,
+  db: Pick<ReleaseDb, 'auditLog' | 'exportRequest'>,
+  user: JwtPayload,
+  exportRequestId: string,
+): Promise<boolean> {
+  const rec = await releaseOfRequest(db, exportRequestId);
   const m = (rec?.metadata ?? null) as ReleaseMeta | null;
   if (!rec || !m || m.clientId !== user.clientId || !m.pending) return false;
-  const [ready, voided] = await Promise.all([
-    db.auditLog.findFirst({ where: { entityType: RELEASE_READY_ENTITY, entityId: exportRequestId }, select: { id: true } }),
-    db.auditLog.findFirst({ where: { entityType: RELEASE_VOID_ENTITY, entityId: rec.id }, select: { id: true } }),
-  ]);
-  if (ready || voided) return false;
+  if (await db.auditLog.findFirst({ where: { entityType: RELEASE_VOID_ENTITY, entityId: rec.id }, select: { id: true } })) return false;
+  const links = (await db.auditLog.findMany({ where: { entityType: RELEASE_REDOWNLOAD_ENTITY, entityId: rec.id }, select: { metadata: true } })) ?? [];
+  const ids = new Set<string>([...(m.exportRequestId ? [m.exportRequestId] : []), exportRequestId]);
+  for (const l of links as Array<{ metadata: unknown }>) {
+    const id = (l.metadata as { exportRequestId?: unknown } | null)?.exportRequestId;
+    if (typeof id === 'string') ids.add(id);
+  }
+  const ready = await db.auditLog.findFirst({ where: { entityType: RELEASE_READY_ENTITY, entityId: { in: [...ids] } }, select: { id: true } });
+  if (ready) return false;
+  const alive = await db.exportRequest.findMany({
+    where: { id: { in: [...ids] }, clientId: user.clientId, status: { in: ['READY', 'EXPIRED', 'QUEUED', 'RUNNING'] } },
+    select: { id: true },
+  });
+  if ((alive ?? []).length > 0) return false; // a file exists / is still being prepared — it may be used
   await voidRelease(run, user, rec.id, BUILD_FAILED_VOID_REASON, { automatic: true });
   return true;
+}
+
+/** The export requests (own + linked re-downloads) of every NON-voided release of the period other than `exceptId`. */
+async function requestsOfOtherLiveReleases(
+  db: Pick<ReleaseDb, 'auditLog'>,
+  clientId: string,
+  period: string,
+  exceptId: string,
+): Promise<Set<string>> {
+  const recs = ((await db.auditLog.findMany({
+    where: { entityType: RELEASE_ENTITY, entityId: `${clientId}:${period}` },
+    select: { id: true, metadata: true },
+  })) ?? []) as Array<{ id: string; metadata: unknown }>;
+  const others = recs.filter((r) => r.id !== exceptId && (r.metadata as ReleaseMeta | null)?.clientId === clientId);
+  if (!others.length) return new Set();
+  const ids = others.map((r) => r.id);
+  const [voids, links] = await Promise.all([
+    db.auditLog.findMany({ where: { entityType: RELEASE_VOID_ENTITY, entityId: { in: ids } }, select: { entityId: true, metadata: true } }),
+    db.auditLog.findMany({ where: { entityType: RELEASE_REDOWNLOAD_ENTITY, entityId: { in: ids } }, select: { entityId: true, metadata: true } }),
+  ]);
+  const voided = new Set(((voids ?? []) as Array<{ entityId: string }>).map((v) => v.entityId));
+  const out = new Set<string>();
+  for (const r of others) {
+    if (voided.has(r.id)) continue;
+    const own = (r.metadata as ReleaseMeta | null)?.exportRequestId;
+    if (own) out.add(own);
+  }
+  for (const l of (links ?? []) as Array<{ entityId: string; metadata: unknown }>) {
+    const id = (l.metadata as { exportRequestId?: unknown } | null)?.exportRequestId;
+    if (!voided.has(l.entityId) && typeof id === 'string') out.add(id);
+  }
+  return out;
 }
 
 /** The facts of a run the panel needs per path (a preview, or the page's own keys + "does it pay" flags). */
@@ -675,11 +760,16 @@ export async function voidRelease(
       if (typeof id === 'string') ids.add(id);
     }
     if (!opts.automatic && (m.route === 'creditUpload' || m.route === 'payoutReport')) {
+      // Never touch a request owned by / linked to ANOTHER non-voided release of the period (audit MED-C) — so no other
+      // PENDING release can lose its own build here (and none can later turn "phantom LIVE" after a purge — MED-B).
+      const protectedIds = await requestsOfOtherLiveReleases(tx, user.clientId, m.period, rec.id);
       const sameKind = await tx.exportRequest.findMany({
         where: { clientId: user.clientId, kind: { in: RELEASE_EXPORT_KINDS[m.route] } },
         select: { id: true, params: true },
       });
-      for (const r of sameKind ?? []) if ((r.params as { period?: unknown } | null)?.period === m.period) ids.add(r.id);
+      for (const r of sameKind ?? []) {
+        if ((r.params as { period?: unknown } | null)?.period === m.period && !protectedIds.has(r.id)) ids.add(r.id);
+      }
     }
     if (ids.size) {
       const now = new Date();

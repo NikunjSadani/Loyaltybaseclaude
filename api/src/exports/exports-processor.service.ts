@@ -119,6 +119,31 @@ export class ExportsProcessorService {
     return claimNextExport(this.prisma);
   }
 
+  /**
+   * A kind's FAILED hook for a request this process actually recorded FAILED (params invalid, attempts exhausted, the
+   * build / upload failed, the 24 h queue give-up). Never throws; errors are logged. (An unknown kind has no definition,
+   * so no hook can exist for it.)
+   */
+  private async failedHook(def: AnyExportKind, row: ExportRequest, error: string): Promise<void> {
+    if (!def.onFailed) return;
+    try {
+      const user = userFromActor(row.requestedById, row.actor);
+      let params: unknown = row.params;
+      try {
+        params = def.parseParams(row.params, user);
+      } catch {
+        // invalid params: the hook gets the stored raw params (the points kinds only need the request id)
+      }
+      await def.onFailed(
+        { prisma: this.prisma, moduleRef: this.moduleRef, clientId: row.clientId, user, now: row.createdAt, requestId: row.id },
+        params,
+        error,
+      );
+    } catch (e) {
+      this.logger.error(`export ${row.id} (${row.kind}) FAILED hook failed: ${(e as Error).stack ?? (e as Error).message}`);
+    }
+  }
+
   async processClaimed(row: ExportRequest, stop?: WorkerStop): Promise<RunOutcome> {
     const claimedAt = Date.now();
     if (!row.claimToken) return 'superseded';
@@ -131,24 +156,7 @@ export class ExportsProcessorService {
       this.logger.error(`export ${row.id}: attempts ${row.attempts} > ${EXPORT_MAX_ATTEMPTS}; giving up`);
       const wrote = await this.finish(row, { status: 'FAILED', error: EXPORT_GAVE_UP_MESSAGE });
       // Attempts exhausted is a real failure: the kind's FAILED hook runs too (e.g. a PENDING payment release is voided).
-      if (wrote && def.onFailed) {
-        try {
-          const u = userFromActor(row.requestedById, row.actor);
-          await def.onFailed(
-            { prisma: this.prisma, moduleRef: this.moduleRef, clientId: row.clientId, user: u, now: row.createdAt, requestId: row.id },
-            (() => {
-              try {
-                return def.parseParams(row.params, u);
-              } catch {
-                return row.params;
-              }
-            })(),
-            EXPORT_GAVE_UP_MESSAGE,
-          );
-        } catch (hookErr) {
-          this.logger.error(`export ${row.id} (${row.kind}) FAILED hook failed: ${(hookErr as Error).message}`);
-        }
-      }
+      if (wrote) await this.failedHook(def, row, EXPORT_GAVE_UP_MESSAGE);
       return wrote ? 'finished' : 'superseded';
     }
 
@@ -162,7 +170,9 @@ export class ExportsProcessorService {
       fileName = def.fileName(params, row.createdAt);
     } catch (e) {
       this.logger.error(`export ${row.id}: params no longer valid: ${(e as Error).message}`);
-      return (await this.finish(row, { status: 'FAILED', error: EXPORT_FAILED_MESSAGE })) ? 'finished' : 'superseded';
+      const wrote = await this.finish(row, { status: 'FAILED', error: EXPORT_FAILED_MESSAGE });
+      if (wrote) await this.failedHook(def, row, EXPORT_FAILED_MESSAGE); // MED-B: a real FAILED → the kind's hook
+      return wrote ? 'finished' : 'superseded';
     }
     const key = exportStorageKey(row, fileName);
 
@@ -258,17 +268,7 @@ export class ExportsProcessorService {
       const error = refusal ?? EXPORT_FAILED_MESSAGE;
       const wrote = await this.finish(row, { status: 'FAILED', error });
       // Only a FAILED this attempt actually recorded triggers the kind's hook (never superseded / stop-requeue).
-      if (wrote && def.onFailed) {
-        try {
-          await def.onFailed(
-            { prisma: this.prisma, moduleRef: this.moduleRef, clientId: row.clientId, user, now: row.createdAt, requestId: row.id },
-            params,
-            error,
-          );
-        } catch (hookErr) {
-          this.logger.error(`export ${row.id} (${row.kind}) FAILED hook failed: ${(hookErr as Error).stack ?? (hookErr as Error).message}`);
-        }
-      }
+      if (wrote) await this.failedHook(def, row, error);
       return wrote ? 'finished' : 'superseded';
     } finally {
       clearInterval(beat);
@@ -354,11 +354,32 @@ export class ExportsProcessorService {
       }
 
       const giveUpBefore = new Date(now.getTime() - EXPORT_QUEUED_GIVE_UP_HOURS * 60 * 60 * 1000);
+      // Kinds with a FAILED hook (e.g. the points payment files) are given up ONE BY ONE so each request that this sweep
+      // actually failed runs its hook (MED-B — a PENDING payment release must be voided, never left to turn LIVE after
+      // the row is purged). Every other kind: one bulk update, unchanged.
+      const hookKinds = [...this.kinds.values()].filter((d) => !!d.onFailed).map((d) => d.kind);
+      let gaveUpCount = 0;
+      if (hookKinds.length) {
+        const rows = await this.prisma.exportRequest.findMany({
+          where: { status: 'QUEUED', createdAt: { lt: giveUpBefore }, kind: { in: hookKinds } },
+          take: limit,
+        });
+        for (const r of rows ?? []) {
+          const res = await this.prisma.exportRequest.updateMany({
+            where: { id: r.id, status: 'QUEUED' },
+            data: { status: 'FAILED', error: EXPORT_NEVER_STARTED_MESSAGE, finishedAt: now },
+          });
+          if (!res.count) continue;
+          gaveUpCount += res.count;
+          const def = this.kinds.get(r.kind);
+          if (def) await this.failedHook(def, r, EXPORT_NEVER_STARTED_MESSAGE);
+        }
+      }
       const gaveUp = await this.prisma.exportRequest.updateMany({
-        where: { status: 'QUEUED', createdAt: { lt: giveUpBefore } },
+        where: { status: 'QUEUED', createdAt: { lt: giveUpBefore }, ...(hookKinds.length ? { kind: { notIn: hookKinds } } : {}) },
         data: { status: 'FAILED', error: EXPORT_NEVER_STARTED_MESSAGE, finishedAt: now },
       });
-      out.gaveUp = gaveUp.count;
+      out.gaveUp = gaveUpCount + gaveUp.count;
 
       const purgeBefore = new Date(now.getTime() - EXPORT_ROW_PURGE_DAYS * DAY_MS);
       const old = await this.prisma.exportRequest.findMany({
