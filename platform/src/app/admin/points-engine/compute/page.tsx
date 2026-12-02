@@ -38,6 +38,7 @@ import {
   downloadPayoutReport,
   downloadPreviewReport,
   previewCompute,
+  voidRelease,
 } from '@/lib/points-engine/api';
 import type {
   ComputeCommitResult,
@@ -148,8 +149,15 @@ function NonOkGroup({ status, rows }: { status: Exclude<PreviewRowStatus, 'OK'>;
   const shown = rows.slice(0, ROWS_PER_GROUP);
   // The full count (shown rows are capped), so an operator sees how many skips are just the KPI scope at work.
   const scopeSkips = status === 'SKIP' ? rows.filter(isKpiScopeSkip).length : 0;
-  // KYC gate (owner 2026-12-02): rows the rule would have paid, withheld because the outlet's KYC is not approved.
-  const kycSkips = status === 'SKIP' ? rows.filter(isKycSkip).length : 0;
+  // KYC gate (owner 2026-12-02): rows the rule would have paid, NOT paid for the period (never paid later).
+  const kycRows = status === 'SKIP' ? rows.filter(isKycSkip) : [];
+  const kycSkips = kycRows.length;
+  const kycOutlets = new Set(kycRows.map((r) => r.outletCode)).size;
+  // The full list lives in the review report (points rows) and/or the payout report (payout rows) — name the right one(s).
+  const hasPointsRows = rows.some((r) => r.awardType !== 'PAYOUT');
+  const hasPayoutRows = rows.some((r) => r.awardType === 'PAYOUT');
+  const fullListIn =
+    hasPointsRows && hasPayoutRows ? 'the review report (points) and the payout report (₹)' : hasPayoutRows ? 'the payout report' : 'the review report';
   return (
     <div className={`overflow-hidden rounded-xl border bg-white ${s.card}`} data-testid={`group-${status}`}>
       <div className={`flex items-center gap-2 border-b px-4 py-3 ${s.head}`}>
@@ -164,7 +172,8 @@ function NonOkGroup({ status, rows }: { status: Exclude<PreviewRowStatus, 'OK'>;
         )}
         {kycSkips > 0 && (
           <p className="text-xs font-normal" data-testid="skip-kyc-count">
-            · {kycSkips.toLocaleString('en-IN')} not paid because the outlet&apos;s KYC is not approved
+            · {kycSkips.toLocaleString('en-IN')} row{kycSkips === 1 ? '' : 's'} ({kycOutlets.toLocaleString('en-IN')} outlet
+            {kycOutlets === 1 ? '' : 's'}) not paid for this period — KYC not approved or owner account inactive
           </p>
         )}
       </div>
@@ -190,9 +199,63 @@ function NonOkGroup({ status, rows }: { status: Exclude<PreviewRowStatus, 'OK'>;
       </div>
       {rows.length > shown.length && (
         <p className="border-t border-gray-100 px-4 py-2 text-xs text-gray-400">
-          …and {(rows.length - shown.length).toLocaleString('en-IN')} more — download the review report for the full list.
+          …and {(rows.length - shown.length).toLocaleString('en-IN')} more — download {fullListIn} for the full list.
         </p>
       )}
+    </div>
+  );
+}
+
+/**
+ * GIFSY ADMIN: void an earlier credit-upload file / payout report of this period that was never uploaded / sent
+ * (reason required, audited) — the only way to release the period again (pay a period once, owner 2026-12-02).
+ */
+function VoidRelease({ id, onVoided }: { id: string; onVoided: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [reason, setReason] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (!open) {
+    return (
+      <button type="button" onClick={() => setOpen(true)} className="ml-2 text-xs font-semibold text-red-700 underline" data-testid="release-void-open">
+        Void (never uploaded / sent)
+      </button>
+    );
+  }
+  const submit = async () => {
+    setBusy(true);
+    setError(null);
+    const res = await voidRelease(id, reason);
+    setBusy(false);
+    if (res.success) onVoided();
+    else setError(res.error ?? 'Could not void this release');
+  };
+  return (
+    <div className="mt-2 space-y-1.5">
+      <label className="block text-[11px] font-medium text-gray-600">
+        Why was it never paid? (recorded in the audit log)
+        <input
+          value={reason}
+          onChange={(e) => setReason(e.target.value)}
+          className="mt-1 w-full rounded-lg border border-gray-300 px-2 py-1 text-xs"
+          data-testid="release-void-reason"
+        />
+      </label>
+      <div className="flex gap-2">
+        <button
+          type="button"
+          onClick={() => void submit()}
+          disabled={busy || reason.trim().length < 10}
+          className="rounded-lg bg-red-600 px-3 py-1 text-xs font-semibold text-white disabled:opacity-40"
+          data-testid="release-void-confirm"
+        >
+          {busy ? 'Voiding…' : 'Void this release'}
+        </button>
+        <button type="button" onClick={() => setOpen(false)} className="text-xs text-gray-500 underline">
+          Cancel
+        </button>
+      </div>
+      {error && <p className="text-[11px] font-semibold text-red-700" role="alert">{error}</p>}
     </div>
   );
 }
@@ -499,6 +562,11 @@ export default function PointsComputePage() {
   const payoutOkRows = okRows.filter((r) => r.awardType === 'PAYOUT');
   const hasPointsOkRows = pointsOkRows.length > 0;
   const hasPayoutRows = payoutOkRows.length > 0;
+  // The payout report also lists every non-OK PAYOUT row (incl. outlets not paid for KYC) — offer it whenever the run
+  // has ANY payout row, even when every one was withheld (audit UX H2).
+  const hasAnyPayoutRows = (preview?.rows ?? []).some((r) => r.awardType === 'PAYOUT') || (preview?.kycExcluded?.withheldPayoutRupees ?? 0) > 0;
+  // Pay a period once: the exact message the server would refuse each money path with (absent = allowed).
+  const refused = preview?.releases?.refused ?? {};
   // Direct credit is offered only when the engine is on AND Gifsy has enabled in-portal crediting AND
   // there are POINTS rows to credit — known from the preview BEFORE the click (the backend still enforces it).
   const canDirectCredit = !!preview && !preview.engineDisabled && preview.directCreditEnabled && hasPointsOkRows;
@@ -726,43 +794,88 @@ export default function PointsComputePage() {
             </div>
           )}
 
-          {/* KYC gate (owner 2026-12-02): outlets the rule would have paid, withheld because KYC is not approved. */}
-          {preview.kycExcluded && preview.kycExcluded.outlets > 0 && (
-            <div className="flex items-start gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4" data-testid="kyc-excluded" role="alert">
-              <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
-              <div className="text-xs text-amber-800">
-                <p className="text-sm font-semibold">
-                  {preview.kycExcluded.outlets.toLocaleString('en-IN')} outlet{preview.kycExcluded.outlets === 1 ? '' : 's'} not paid —
-                  KYC not approved
-                </p>
-                <p className="mt-0.5">
-                  Points and payouts go only to outlets whose KYC is approved and whose owner account is active. These outlets
-                  would have earned{' '}
-                  {[
-                    preview.kycExcluded.withheldPoints > 0 ? `${preview.kycExcluded.withheldPoints.toLocaleString('en-IN')} pts` : null,
-                    preview.kycExcluded.withheldPayoutRupees > 0 ? `₹${preview.kycExcluded.withheldPayoutRupees.toLocaleString('en-IN')}` : null,
-                  ]
-                    .filter(Boolean)
-                    .join(' and ') || 'nothing this run'}
-                  ; they are left out of the totals, the credit file, the payout report amounts and in-portal credit. Each is
-                  listed under Skipped with its reason.
-                </p>
-                <ul className="mt-1 list-disc pl-5" data-testid="kyc-excluded-reasons">
-                  {preview.kycExcluded.byReason.map((b) => (
-                    <li key={b.reason}>
-                      {b.reason}: {b.outlets.toLocaleString('en-IN')} outlet{b.outlets === 1 ? '' : 's'}
+          {/* KYC gate (owner 2026-12-02): outlets NOT paid for this period — never paid later (no catch-up). */}
+          {preview.kycExcluded && preview.kycExcluded.outlets > 0 && (() => {
+            const k = preview.kycExcluded;
+            const notPaid = [
+              k.withheldPoints > 0 ? `${k.withheldPoints.toLocaleString('en-IN')} pts` : null,
+              k.withheldPayoutRupees > 0 ? `₹${k.withheldPayoutRupees.toLocaleString('en-IN', { maximumFractionDigits: 2 })}` : null,
+            ].filter(Boolean).join(' and ');
+            const inPoints = preview.rows.some((r) => r.skipKind === 'KYC_NOT_APPROVED' && r.awardType !== 'PAYOUT');
+            const inPayout = preview.rows.some((r) => r.skipKind === 'KYC_NOT_APPROVED' && r.awardType === 'PAYOUT');
+            const fullList = inPoints && inPayout ? 'the review report and the payout report' : inPayout ? 'the payout report' : 'the review report';
+            return (
+              <div className="flex items-start gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4" data-testid="kyc-excluded">
+                <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
+                <div className="text-xs text-amber-800">
+                  <div role="alert">
+                    <p className="text-sm font-semibold" data-testid="kyc-excluded-heading">
+                      {k.outlets.toLocaleString('en-IN')} outlet{k.outlets === 1 ? '' : 's'} not paid for {monthLabel(applied.period)} — KYC
+                      not approved or owner account inactive
+                    </p>
+                    <p className="mt-0.5" data-testid="kyc-excluded-summary">
+                      Points and payouts go only to outlets whose KYC is approved and whose owner account is active. These outlets
+                      are not paid {notPaid || 'anything'} for {monthLabel(applied.period)}. Re-running this period later — even
+                      after their KYC is approved — will not pay them. They are left out of the totals, the credit file, the
+                      payout amounts and in-portal credit; each is listed under Skipped with its reason.
+                    </p>
+                  </div>
+                  <ul className="mt-1 list-disc pl-5" data-testid="kyc-excluded-reasons">
+                    {k.byReason.map((b) => (
+                      <li key={b.reason}>
+                        {b.reason}: {b.outlets.toLocaleString('en-IN')} outlet{b.outlets === 1 ? '' : 's'}
+                      </li>
+                    ))}
+                  </ul>
+                  <p className="mt-1 text-[11px] text-amber-700" data-testid="kyc-excluded-codes">
+                    {k.codes.join(', ')}
+                    {k.outlets > k.codes.length
+                      ? ` … and ${(k.outlets - k.codes.length).toLocaleString('en-IN')} more — full list in ${fullList}`
+                      : ''}
+                  </p>
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Pay a period ONCE (owner 2026-12-02): earlier releases of this period + what the server will refuse. */}
+          {preview.releases && preview.releases.items.length > 0 && (() => {
+            const rel = preview.releases;
+            const refusals = Object.values(rel.refused).filter((m): m is string => !!m);
+            const uniqueRefusals = [...new Set(refusals)];
+            return (
+              <div
+                className={`space-y-2 rounded-xl border p-4 text-xs ${uniqueRefusals.length ? 'border-red-300 bg-red-50 text-red-800' : 'border-gray-200 bg-gray-50 text-gray-700'}`}
+                data-testid="period-releases"
+              >
+                <div role={uniqueRefusals.length ? 'alert' : undefined}>
+                  <p className="text-sm font-semibold">
+                    {uniqueRefusals.length
+                      ? `${monthLabel(applied.period)} has already been paid — a period is paid only once`
+                      : `Earlier payments of ${monthLabel(applied.period)}`}
+                  </p>
+                  {uniqueRefusals.map((m) => (
+                    <p key={m} className="mt-1" data-testid="period-release-refusal">{m}</p>
+                  ))}
+                </div>
+                <ul className="space-y-1.5" data-testid="period-release-items">
+                  {rel.items.map((it) => (
+                    <li key={it.id} className="rounded-lg border border-current/10 bg-white/60 px-3 py-2 text-gray-700">
+                      <span className="font-medium">{it.what}</span>
+                      {' — '}
+                      {it.paidOutlets.toLocaleString('en-IN')} outlet{it.paidOutlets === 1 ? '' : 's'} paid
+                      {it.withheldOutlets > 0 ? `, ${it.withheldOutlets.toLocaleString('en-IN')} not paid (KYC)` : ''}
+                      {it.state === 'VOIDED' && <span className="ml-1 font-semibold text-gray-500">· voided{it.voidReason ? ` (${it.voidReason})` : ''}</span>}
+                      {it.state === 'REVERSED' && <span className="ml-1 font-semibold text-gray-500">· reversed in full</span>}
+                      {isGifsyAdmin && it.voidable && (
+                        <VoidRelease id={it.id} onVoided={() => void runPreview()} />
+                      )}
                     </li>
                   ))}
                 </ul>
-                <p className="mt-1 text-[11px] text-amber-700" data-testid="kyc-excluded-codes">
-                  {preview.kycExcluded.codes.join(', ')}
-                  {preview.kycExcluded.outlets > preview.kycExcluded.codes.length
-                    ? ` … and ${(preview.kycExcluded.outlets - preview.kycExcluded.codes.length).toLocaleString('en-IN')} more`
-                    : ''}
-                </p>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {preview.quarter && (
             <div className="flex items-start gap-3 rounded-xl border border-violet-200 bg-violet-50 p-4" data-testid="quarter-run">
@@ -888,7 +1001,7 @@ export default function PointsComputePage() {
 
           {/* Summary cards */}
           {(() => {
-            const showPayoutCard = hasPayoutRows || preview.totalPayoutRupees > 0;
+            const showPayoutCard = hasAnyPayoutRows || preview.totalPayoutRupees > 0;
             const cards: { label: string; value: string; color: string }[] = [
               { label: 'OK', value: preview.counts.ok.toLocaleString('en-IN'), color: 'text-emerald-600' },
               { label: 'Skipped', value: preview.counts.skip.toLocaleString('en-IN'), color: 'text-amber-600' },
@@ -989,13 +1102,15 @@ export default function PointsComputePage() {
               <div className="flex flex-wrap gap-3">
                 <button
                   onClick={() => void handleExport()}
-                  disabled={fileAction.blocked || preview.engineDisabled || !hasPointsOkRows || filtersChanged || visBlocked || moneyBlocked}
+                  disabled={fileAction.blocked || preview.engineDisabled || !hasPointsOkRows || filtersChanged || visBlocked || moneyBlocked || !!refused.creditUpload}
                   title={
                     preview.engineDisabled
                       ? 'Unavailable while the engine is disabled'
                       : !hasPointsOkRows
                         ? 'No points rows to credit in this preview'
-                        : undefined
+                        : refused.creditUpload
+                          ? 'This period has already been paid — see above'
+                          : undefined
                   }
                   className="inline-flex items-center gap-2 rounded-xl bg-[var(--brand-primary)] px-4 py-2.5 text-sm font-semibold text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
                 >
@@ -1010,10 +1125,11 @@ export default function PointsComputePage() {
                   {reportAction.busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileSpreadsheet className="h-4 w-4" />}
                   {downloadButtonLabel(reportAction, 'Download review report')}
                 </button>
-                {hasPayoutRows && (
+                {hasAnyPayoutRows && (
                   <button
                     onClick={() => void handlePayoutReport()}
-                    disabled={payoutAction.blocked || filtersChanged || visBlocked || moneyBlocked}
+                    disabled={payoutAction.blocked || filtersChanged || visBlocked || moneyBlocked || !!refused.payoutReport}
+                    title={refused.payoutReport ? 'This period has already been paid — see above' : undefined}
                     className="inline-flex items-center gap-2 rounded-xl border border-gray-300 px-4 py-2.5 text-sm font-medium text-gray-700 transition hover:bg-gray-50 disabled:opacity-40"
                   >
                     {payoutAction.busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Wallet className="h-4 w-4" />}
@@ -1021,7 +1137,7 @@ export default function PointsComputePage() {
                   </button>
                 )}
               </div>
-              {hasPayoutRows && (
+              {hasAnyPayoutRows && (
                 <p className="text-xs text-gray-500">
                   Payout is computed for reporting only — share it with the client for approval, then upload the
                   final payment status through your existing payout flow. The engine never pays out.
@@ -1050,7 +1166,8 @@ export default function PointsComputePage() {
                 </div>
                 <button
                   onClick={() => void handleCommit()}
-                  disabled={committing || filtersChanged || visBlocked || moneyBlocked}
+                  disabled={committing || filtersChanged || visBlocked || moneyBlocked || !!refused.directCredit}
+                  title={refused.directCredit ? 'This period has already been paid — see above' : undefined}
                   className="inline-flex items-center gap-2 rounded-xl border-2 border-[var(--brand-primary)] px-4 py-2.5 text-sm font-semibold text-[var(--brand-primary)] transition hover:bg-[var(--brand-primary)]/5 disabled:opacity-40"
                 >
                   {committing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Wallet className="h-4 w-4" />}

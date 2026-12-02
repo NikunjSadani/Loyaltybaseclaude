@@ -9,9 +9,13 @@ import { cookieToken } from '../helpers/write';
  *      POST /api/admin/points-rules/:id/publish — publish it (→ the active rule for the attachment)
  *   2. POST /api/admin/points-compute/preview — read-only compute → an OK row per seeded KYC-APPROVED outlet with
  *      points = achievement × 2 (O004: 212 cases → 424 pts; from api/prisma/seed.ts fixtures). KYC gate (owner
- *      2026-12-02): O001's owner is seeded KYC-pending → its row is SKIP `KYC_NOT_APPROVED` with the reason.
+ *      2026-12-02): OPE1 has NO owner (deterministic — no spec ever links one) → SKIP `KYC_NOT_APPROVED`, 198 pts
+ *      not paid for May 2026, listed in kycExcluded. (O001's KYC is moved by other specs — never relied on.)
  *   3. POST /api/admin/points-compute/commit  — direct-credit → a PENDING_CONFIRM CreditBatch; a SECOND
- *      identical commit returns the SAME batch with idempotentHit=true (no double-credit).
+ *      identical commit returns the SAME batch with idempotentHit=true (no double-credit). Pay a period ONCE (owner
+ *      2026-12-02): when an earlier run already paid the period (a previous e2e run's batch — a new rule version means
+ *      a new run key), the preview says so in `releases.refused.directCredit` and the commit is REFUSED (409) with
+ *      exactly that message — asserted instead (re-seeding does not delete batches).
  *
  * Backend contract:
  *   api/src/points-engine/points-engine.controller.ts   (CRUD, CLIENT_ADMIN + points_rules:write)
@@ -27,8 +31,7 @@ import { cookieToken } from '../helpers/write';
  *
  * Re-runnable: archives any pre-existing published CASES_SOLD rule first (publish 409s on an
  * overlapping clash from a prior run), creates+publishes a fresh rule, and archives it in a finally.
- * The commit's createBatch deletes any stale PENDING_CONFIRM points-engine batch for the period, so
- * a prior run's uncommitted batch never blocks the next run.
+ * A prior run's batch stays (nothing deletes batches) — the re-run proves the pay-once refusal instead.
  */
 
 // = POINTS_ENGINE_PERIOD in api/prisma/seed.ts (the month the seeded achievements/targets live in).
@@ -119,6 +122,7 @@ test.describe('@clientAdmin Points Engine compute → preview → commit (idempo
           reason?: string;
         }>;
         kycExcluded?: { outlets: number; codes: string[] };
+        releases?: { refused: { directCredit?: string } };
       }>(prevJson);
 
       expect(preview.engineDisabled, 'engine must be enabled for deoleo (seed pointsEngine)').toBe(false);
@@ -132,19 +136,23 @@ test.describe('@clientAdmin Points Engine compute → preview → commit (idempo
       expect(o4!.achievement, 'O004 CASES_SOLD achievement (seed)').toBe(212);
       expect(o4!.points, 'O004 points = 212 cases × rate 2').toBe(424);
 
-      // O001 (seed-cp-1) is seeded KYC-PENDING (seed-kyc-4, the sales first-approve target) → withheld, never paid,
-      // shown with its reason + counted in kycExcluded. (Should another spec have fully approved it, it is a plain OK.)
-      const o1 = preview.rows.find((r) => r.outletCode === 'O001');
-      expect(o1, 'O001 must appear as a compute row').toBeTruthy();
-      expect(o1!.achievement, 'O001 CASES_SOLD achievement (seed)').toBe(137);
-      if (o1!.status === 'OK') {
-        expect(o1!.points, 'O001 points = 137 cases × rate 2').toBe(274);
-      } else {
-        expect(o1!.status, 'O001 (KYC not approved) must be SKIP').toBe('SKIP');
-        expect(o1!.skipKind, 'O001 must be a KYC skip').toBe('KYC_NOT_APPROVED');
-        expect(o1!.reason ?? '', 'O001 reason names the KYC gate').toMatch(/^KYC not approved \(.+\) — not paid; the rule would have paid 274 pts$/);
-        expect(o1!.points, 'a withheld row carries no points').toBeUndefined();
-        expect(preview.kycExcluded?.codes ?? [], 'O001 listed in kycExcluded').toContain('O001');
+      // OPE1 has NO owner (seed — deterministic) → not paid for the period, with the exact reason + listed.
+      const ope = preview.rows.find((r) => r.outletCode === 'OPE1');
+      expect(ope, 'OPE1 must appear as a compute row (seed: no-owner outlet)').toBeTruthy();
+      expect(ope!.status, 'OPE1 (no owner = no KYC) must be SKIP').toBe('SKIP');
+      expect(ope!.skipKind, 'OPE1 must be a KYC skip').toBe('KYC_NOT_APPROVED');
+      expect(ope!.reason, 'OPE1 reason').toBe('KYC not approved (no KYC submitted) — not paid for May 2026; the rule would have paid 198 pts');
+      expect(ope!.points, 'a withheld row carries no points').toBeUndefined();
+      expect(preview.kycExcluded?.codes ?? [], 'OPE1 listed in kycExcluded').toContain('OPE1');
+
+      // Pay a period ONCE: a previous e2e run already paid 2026-05 (new rule version = new run key) → refused, loudly.
+      const alreadyPaid = preview.releases?.refused?.directCredit;
+      if (alreadyPaid) {
+        const refusedRes = await page.request.post('/api/admin/points-compute/commit', { data: { period: PERIOD } });
+        expect(refusedRes.status(), 'a period already paid by an earlier run is refused').toBe(409);
+        const refusedJson = await refusedRes.json().catch(() => null);
+        expect(JSON.stringify(refusedJson), 'the refusal carries the exact preview message').toContain('A period is paid only once');
+        return;
       }
 
       // ── Commit (direct-credit) → a PENDING_CONFIRM batch (money moves only on later confirm) ──

@@ -34,6 +34,7 @@ import { TenantSettingsService } from '../../tenant/tenant-settings.service';
 import { parseQuarter, quarterKeyForMonth } from '../../points-engine/points-engine.quarter';
 import { isVisibilityInput } from '../../points-engine/points-engine.helper';
 import { resolveEffectiveKycStatus, type KycSubmissionCandidate } from '../../kyc/kyc-eligibility';
+import { OWNER_STATE_WORDS, kycStatusWords } from '../../points-engine/points-compute-kyc';
 import type { JwtPayload } from '../../common/decorators/current-user.decorator';
 import type { ComputePreview, ComputePreviewRow } from '../../points-engine/points-compute.types';
 import { KPI, type ChainLink, type OutletInput, type PartResult, type TrackerInput, type TrackerNote, type VisStatus } from './payout-tracker.types';
@@ -203,7 +204,7 @@ export class PayoutTrackerDataService {
             id: true, outletCode: true, name: true, ownerName: true, zone: true, state: true, city: true, beat: true, metro: true,
             distributorCode: true, distributorName: true, programName: true, programCategory: true, partnerId: true,
             outletType: { select: { code: true, name: true } },
-            partner: { select: { ownerName: true, isActive: true, deletedAt: true } },
+            partner: { select: { ownerName: true, isActive: true, deletedAt: true, clientId: true } },
           },
           orderBy: { outletCode: 'asc' },
         })
@@ -220,10 +221,13 @@ export class PayoutTrackerDataService {
     // createdAt → updatedAt → id desc tiebreak) is APPROVED are on the report. Everything else — no partner, no
     // submission, re-KYC, pending, rejected — is left OFF TrackerInput.outlets (rows / summary / totals) and counted
     // by current status in an ops note. Never "any approved submission ever".
-    const partnerIds = [...new Set(masterOutlets.map((o) => o.partnerId).filter((p): p is string => !!p))];
+    // Tenant scope (audit L2, same rule as the engine): a partner of ANOTHER client is never payable here and never
+    // queried; the submissions are restricted to partners of this client.
+    const otherClient = (o: (typeof masterOutlets)[number]) => !!(o.partnerId && o.partner && o.partner.clientId !== clientId);
+    const partnerIds = [...new Set(masterOutlets.filter((o) => !otherClient(o)).map((o) => o.partnerId).filter((p): p is string => !!p))];
     const kyc = partnerIds.length
       ? await this.prisma.kycSubmission.findMany({
-          where: { partnerId: { in: partnerIds } },
+          where: { partnerId: { in: partnerIds }, partner: { clientId } },
           select: { partnerId: true, status: true, createdAt: true, updatedAt: true, id: true },
         })
       : [];
@@ -237,6 +241,10 @@ export class PayoutTrackerDataService {
     const NOT_STARTED = 'NOT_STARTED';
     const excludedByStatus = new Map<string, number>();
     const outlets = masterOutlets.filter((o) => {
+      if (otherClient(o)) {
+        excludedByStatus.set('OWNER_OTHER_CLIENT', (excludedByStatus.get('OWNER_OTHER_CLIENT') ?? 0) + 1);
+        return false;
+      }
       const kycStatus = (o.partnerId ? resolveEffectiveKycStatus(subsByPartner.get(o.partnerId) ?? []) : null) ?? NOT_STARTED;
       // Same payability as the engine's KYC gate (owner 2026-12-02 — isPartnerPayable): an APPROVED outlet whose owner
       // account is removed / inactive is excluded too (the engine withholds its rows), so the two never disagree.
@@ -254,8 +262,13 @@ export class PayoutTrackerDataService {
     });
     if (excludedByStatus.size) {
       const n = masterOutlets.length - outlets.length;
-      const parts = [...excludedByStatus.entries()].sort(([a, x], [b, y]) => y - x || a.localeCompare(b)).map(([s, c]) => `${s} ${c}`);
-      opsNote(`${n} outlet(s) not KYC-approved excluded: ${parts.join(', ')}`);
+      // Plain words (audit M3): KYC statuses via kycStatusWords, owner-account states via OWNER_STATE_WORDS.
+      const words = (st: string) => OWNER_STATE_WORDS[st] ?? kycStatusWords(st);
+      const parts = [...excludedByStatus.entries()]
+        .map(([st, c]) => [words(st), c] as const)
+        .sort(([a, x], [b, y]) => y - x || a.localeCompare(b))
+        .map(([w, c]) => `${w} ${c}`);
+      opsNote(`${n} outlet(s) not payable (KYC / owner account) — left off the report: ${parts.join(', ')}`);
     }
     const known = new Set(outlets.map((o) => o.outletCode));
 

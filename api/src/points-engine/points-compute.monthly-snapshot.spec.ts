@@ -65,7 +65,10 @@ function world() {
         a?.select?.rows ? [] : [{ id: 'x1', batchCode: 'CB-2026-02-001', sourceKind: null }, { id: 'x2', batchCode: 'CB-2026-02-002', sourceKind: 'POINTS_ENGINE' }],
       ),
     },
-    auditLog: { create: jest.fn(), findFirst: jest.fn() },
+    auditLog: { create: jest.fn(), findFirst: jest.fn(), findMany: jest.fn(async () => []) },
+    // Pay-a-period-once ledger reads (owner 2026-12-02) — additive; not part of the pinned record.
+    creditReversal: { findMany: jest.fn(async () => []) },
+    user: { findMany: jest.fn(async () => []) },
   };
   const engine = { getActiveForAttachment: jest.fn(async () => rule()), getQuarterRuleForAttachment: jest.fn() };
   const settings = {
@@ -107,7 +110,8 @@ function record(w: ReturnType<typeof world>, extra: Record<string, unknown>) {
     getActiveForAttachment: calls(w.engine.getActiveForAttachment as jest.Mock),
     creditBatchFindFirst: calls(w.prisma.creditBatch.findFirst as jest.Mock),
     creditBatchCount: calls(w.prisma.creditBatch.count as jest.Mock),
-    createBatch: calls(w.credits.createBatch as jest.Mock).map((c) => [c[1], c[2]]),
+    // The source's guard / onCreated hooks (pay a period once, owner 2026-12-02) are additive — the pinned part is kind + key.
+    createBatch: calls(w.credits.createBatch as jest.Mock).map((c) => [c[1], { kind: c[2]?.kind, key: c[2]?.key }]),
     ...extra,
   };
 }

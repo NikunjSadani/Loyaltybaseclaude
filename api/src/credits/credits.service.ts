@@ -2282,7 +2282,17 @@ export class CreditsService {
   async createBatch(
     user: JwtPayload,
     dto: CreateBatchDto,
-    source?: { kind: string; key: string },
+    source?: {
+      kind: string;
+      key: string;
+      /**
+       * Points-engine re-pay guard (owner 2026-12-02): runs INSIDE the per-(tenant, period) lock, after the
+       * idempotent same-run check and before the create — throws to refuse a run that would pay a period again.
+       */
+      guard?: (tx: Prisma.TransactionClient) => Promise<void>;
+      /** Runs inside the same transaction right after the batch is created (never on an idempotent hit). */
+      onCreated?: (tx: Prisma.TransactionClient, batch: { id: string; batchCode: string }) => Promise<void>;
+    },
   ) {
     // Load per-tenant settings and ENFORCE the safety caps + month-cutoff window
     // server-side (these were FE-only and bypassable via direct API).
@@ -2317,13 +2327,16 @@ export class CreditsService {
         // never flips CreditBatch.status, permanently blocked reverse-then-recredit). Instead, the engine
         // surfaces a WARNING when the period already has credit batches (commitCompute →
         // priorBatchesThisPeriod) and confirm remains the money gate — matching how manual uploads behave.
+        // EXCEPTION (owner 2026-12-02): the points ENGINE pays a period once — commitCompute passes `source.guard`,
+        // which refuses a run that would pay an (outlet × field) an earlier engine release already paid / withheld.
         const sameRun = await tx.creditBatch.findFirst({
           where: { clientId: user.clientId, sourceKey: source.key },
         });
         if (sameRun) return sameRun;
       }
+      if (source?.guard) await source.guard(tx);
       const batchCode = await this.generateBatchCode(tx, user.clientId, dto.period);
-      return tx.creditBatch.create({
+      const created = await tx.creditBatch.create({
         data: {
           clientId: user.clientId,
           batchCode,
@@ -2340,6 +2353,8 @@ export class CreditsService {
           sourceKey: source?.key ?? null,
         },
       });
+      if (source?.onCreated) await source.onCreated(tx, created);
+      return created;
     });
 
     return batch;

@@ -420,7 +420,7 @@ describe('KYC_NOT_APPROVED rows in the exports', () => {
           outletCode: 'O9', outletName: 'Outlet Nine', program: 'GOLD', kpiCode: 'CASES_SOLD',
           ruleId: 'r_pts', ruleVersion: 1, awardType: 'POINTS', fieldId: 'cf_a', fieldName: 'Scheme',
           status: 'SKIP', skipKind: 'KYC_NOT_APPROVED',
-          reason: 'KYC not approved (awaiting ASM approval) — not paid; the rule would have paid 800 pts',
+          reason: 'KYC not approved (awaiting ASM approval) — not paid for Jul 2026; the rule would have paid 800 pts', withheldAmount: 800,
         },
         {
           outletCode: 'O2', outletName: 'Outlet Two', program: 'GOLD', kpiCode: 'VISIBILITY',
@@ -431,7 +431,7 @@ describe('KYC_NOT_APPROVED rows in the exports', () => {
           outletCode: 'O8', outletName: 'Outlet Eight', program: 'GOLD', kpiCode: 'VISIBILITY',
           ruleId: 'r_pay', ruleVersion: 1, awardType: 'PAYOUT', fieldId: 'cf_p', fieldName: 'Payout',
           status: 'SKIP', skipKind: 'KYC_NOT_APPROVED',
-          reason: 'Outlet owner account inactive — not paid; the rule would have paid ₹500',
+          reason: 'Outlet owner account inactive — not paid for Jul 2026; the rule would have paid ₹500', withheldAmount: 500,
         },
       ],
     });
@@ -449,7 +449,8 @@ describe('KYC_NOT_APPROVED rows in the exports', () => {
     expect(o9['Points']).toBe('');
     expect(String(o9['Reason / Explanation'])).toContain('KYC not approved (awaiting ASM approval)');
     const s = readSheet(buf, 'Summary')[0];
-    expect(s['Outlets Not Paid — KYC Not Approved']).toBe(1);
+    expect(s['Outlets Not Paid — KYC Not Approved or Owner Account Inactive']).toBe(1);
+    expect(s['Points Not Paid (KYC)']).toBe(800);
     expect(s['Total Points']).toBe(1300);
   });
 
@@ -463,7 +464,8 @@ describe('KYC_NOT_APPROVED rows in the exports', () => {
     expect(String(o8['Reason / Explanation'])).toContain('Outlet owner account inactive');
     expect(o8['Rule ID']).toBe('r_pay');
     const s = readSheet(buf, 'Summary')[0];
-    expect(s['Outlets Not Paid — KYC Not Approved']).toBe(1);
+    expect(s['Outlets Not Paid — KYC Not Approved or Owner Account Inactive']).toBe(1);
+    expect(s['Payout Not Paid (₹, KYC)']).toBe(500);
     expect(s['Total Payout (INR)']).toBe(5200);
   });
 });

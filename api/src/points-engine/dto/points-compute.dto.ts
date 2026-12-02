@@ -119,3 +119,9 @@ export class SimulateComputeDto {
     months?: Array<{ label?: string; achievements?: Record<string, number | null>; targets?: Record<string, number | null> }>;
   };
 }
+
+/** POST /v1/admin/points-compute/releases/:id/void — why the earlier file was never uploaded / sent (audited). */
+export class VoidReleaseDto {
+  @IsString()
+  reason!: string;
+}

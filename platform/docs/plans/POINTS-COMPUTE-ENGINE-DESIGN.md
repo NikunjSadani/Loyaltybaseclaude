@@ -325,19 +325,49 @@ credits upload, manual adjustments and visibility payouts are untouched.
 
 - The outlet universe is unchanged (every outlet is computed and shown). Payability is loaded in ONE tenant-scoped
   `kycSubmission` query (`points-compute-kyc.ts`) and applied AFTER the credit-field reconcile, BEFORE totals / keys.
-- Every OK row of a non-payable outlet → `SKIP`, `skipKind: 'KYC_NOT_APPROVED'`, reason
-  `KYC not approved (<status in plain words>)` / `Outlet owner account inactive` / `… removed`, plus
-  `— not paid; the rule would have paid <N pts | ₹N>`. points / payoutRupees / explanation are cleared; awardType,
-  fieldId, fieldName and the rule identity are KEPT (so the row stays in its points / payout report).
-- ERROR / NO_RULE / rule-SKIP rows of a non-payable outlet are NOT relabelled — their own diagnostic stays visible
-  (they pay nothing anyway).
+- Every OK row of a non-payable outlet that would have paid a NON-ZERO award → `SKIP`, `skipKind: 'KYC_NOT_APPROVED'`,
+  reason `<why> — not paid for <period>; the rule would have paid <1,23,456 pts | ₹1,23,456.5>` where `<why>` is
+  `KYC not approved (<status in plain words>)` / `Outlet owner account inactive` / `… removed` /
+  `Outlet owner belongs to another client`; `withheldAmount` carries the amount. points / payoutRupees / explanation are
+  cleared; awardType, fieldId, fieldName and the rule identity are KEPT (the row stays in its points / payout report).
+  An OK row that paid 0 withholds nothing: it stays OK with its reason prefixed by the KYC reason and is NOT counted.
+- ERROR / NO_RULE / rule-SKIP rows of a non-payable outlet are NOT relabelled — their own diagnostic stays visible.
 - Totals, `sourceKey`, `payoutKey`, the credit-upload file and direct credit read OK rows only → they exclude it.
+- Non-payable outlets are left out of the visibility-PENDING set / `pendingKey` (they can never be paid this run, so
+  their pending visibility never forces an acceptance or a 409).
 - `preview.kycExcluded` (present only when something was withheld): outlets / rows / codes (capped 50) / byReason /
-  withheld points + ₹ — an amber banner near the top of the preview page; both report Summary sheets add
-  "Outlets Not Paid — KYC Not Approved".
-- Payout tracker: its own KYC gate now also excludes APPROVED outlets whose owner is inactive / removed (OWNER_INACTIVE /
-  OWNER_REMOVED in the ops note), so the engine's KYC rows only belong to excluded outlets and are ignored; one for an
-  outlet the tracker let in (KYC changed between the two reads) holds that outlet back, loudly.
+  withheld points + ₹ — an amber banner near the top of the preview ("N outlets not paid for <period> — KYC not
+  approved or owner account inactive … re-running this period later will not pay them"); both report Summary sheets add
+  "Outlets Not Paid — KYC Not Approved or Owner Account Inactive" + "Points Not Paid (KYC)" / "Payout Not Paid (₹, KYC)".
+- **Held-back outlets are LOST for that period** (owner decision 2026-12-02) — enforced by §3f.
+- Payout tracker: its own KYC gate also excludes APPROVED outlets whose owner is inactive / removed / belongs to another
+  client (same set as the engine; KYC query tenant-scoped), ops note in plain words ("N outlet(s) not payable (KYC /
+  owner account) — left off the report: no KYC submitted 2, owner account inactive 1"); an engine KYC row for an outlet
+  the tracker let in (KYC changed between the two reads) holds that outlet back, loudly.
+
+### 3f. Pay a period ONCE (owner decision 2026-12-02, PLATFORM-WIDE) — `points-compute-releases.ts`
+
+The engine has three money paths — **in-portal credit** (a CreditBatch), the **credit-upload file** and the **payout
+report** (both paid outside the engine). Each is a RELEASE, recorded (AuditLog `POINTS_ENGINE_RELEASE`, entityId
+`<clientId>:<run period>`) with the exact (outlet × credit field) pairs it PAID and the pairs it WITHHELD for KYC.
+Engine batches without a record (made before the ledger) are read from CreditBatch (rows = paid pairs).
+
+- A release is **refused** (409, plain message naming the earlier file / batch, its date and who) when it would pay a
+  pair a LIVE earlier release of the period already paid, or a pair one WITHHELD for KYC ("not paid for that period,
+  ever — re-running the period will not pay them").
+- Exempt: the identical release (same path + same run key — a re-download, an idempotent re-commit). Disjoint runs
+  (another programme / KPI paying other outlets or fields) are fine. The same run on ANOTHER path is refused (a file
+  and an in-portal batch can never both pay it).
+- Not live (frees the pairs): a credit-upload file / payout report **voided by a Gifsy admin** with a reason ("never
+  uploaded / sent"; `POST /v1/admin/points-compute/releases/:id/void`, audited `POINTS_ENGINE_RELEASE_VOID`); an
+  in-portal batch **reversed in full** (approved reversals cover every paid pair). A PENDING_CONFIRM batch stays live
+  (confirming pays it) — there is no discard for it today.
+- Check + record run under the per-(tenant, credit month) advisory lock `createBatch` takes (commit: inside createBatch
+  via `source.guard` / `source.onCreated`; export kinds: their own transaction), so all three paths serialise. The
+  preview route adds `releases` (the period's releases + the exact refusal per path) so the page shows it before any
+  click and disables the refused buttons; Gifsy admins get a Void control.
+- A file is recorded BEFORE it is written (a failed build leaves the record; the same file retries freely; a different
+  run then needs a void).
 
 ---
 

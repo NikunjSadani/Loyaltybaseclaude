@@ -162,14 +162,22 @@ export const PREVIEW_REPORT_COLUMNS = [
 ] as const;
 
 /**
- * Summary column (both reports): distinct outlets in THIS report whose award was withheld by the KYC gate (owner
- * 2026-12-02) — each such row is listed in the rows sheet as Skip with its reason.
+ * Summary columns (both reports, KYC gate — owner 2026-12-02): the distinct outlets of THIS report whose award was NOT
+ * paid for the period (KYC not approved / owner account inactive — never paid later), and what they would have been
+ * paid. Each such row is listed in the rows sheet as Skip with its reason.
  */
-const KYC_EXCLUDED_COLUMN = 'Outlets Not Paid — KYC Not Approved';
+const KYC_EXCLUDED_COLUMN = 'Outlets Not Paid — KYC Not Approved or Owner Account Inactive';
+const KYC_POINTS_COLUMN = 'Points Not Paid (KYC)';
+const KYC_PAYOUT_COLUMN = 'Payout Not Paid (₹, KYC)';
 
 /** Distinct outlets of `rows` withheld by the KYC gate. */
 function kycExcludedOutlets(rows: ComputePreviewRow[]): number {
   return new Set(rows.filter((r) => r.skipKind === 'KYC_NOT_APPROVED').map((r) => r.outletCode)).size;
+}
+
+/** Σ what the KYC-withheld rows of `rows` would have paid. */
+function kycWithheld(rows: ComputePreviewRow[]): number {
+  return rows.reduce((s, r) => s + (r.skipKind === 'KYC_NOT_APPROVED' ? r.withheldAmount ?? 0 : 0), 0);
 }
 
 /** Column headers of the "Summary" sheet. */
@@ -184,6 +192,7 @@ export const PREVIEW_SUMMARY_COLUMNS = [
   'Total Points',
   'Engine Disabled',
   KYC_EXCLUDED_COLUMN,
+  KYC_POINTS_COLUMN,
 ] as const;
 
 function num(v: number | null | undefined): number | string {
@@ -259,6 +268,7 @@ export async function writePreviewReportXlsx(preview: ComputePreview, out: XlsxS
     'Total Points': preview.totalPoints,
     'Engine Disabled': preview.engineDisabled,
     [KYC_EXCLUDED_COLUMN]: kycExcludedOutlets(pointsRows),
+    [KYC_POINTS_COLUMN]: kycWithheld(pointsRows),
   });
   await summary.end();
   return written;
@@ -293,6 +303,7 @@ export const PAYOUT_SUMMARY_COLUMNS = [
   'No Rule',
   'Total Payout (INR)',
   KYC_EXCLUDED_COLUMN,
+  KYC_PAYOUT_COLUMN,
 ] as const;
 
 /**
@@ -345,6 +356,7 @@ export async function writePayoutReportXlsx(preview: ComputePreview, out: XlsxSt
     'No Rule': counts.noRule,
     'Total Payout (INR)': preview.totalPayoutRupees,
     [KYC_EXCLUDED_COLUMN]: kycExcludedOutlets(payoutRows),
+    [KYC_PAYOUT_COLUMN]: kycWithheld(payoutRows),
   });
   await summary.end();
   return written;

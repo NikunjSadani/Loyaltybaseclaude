@@ -103,6 +103,10 @@ export function commitCompute(body: {
 }): Promise<ApiResponse<ComputeCommitResult>> {
   return api.post<ComputeCommitResult>(`${COMPUTE}/commit`, body);
 }
+/** GIFSY ADMIN: void an earlier credit-upload file / payout report of a period that was never uploaded / sent. */
+export function voidRelease(id: string, reason: string): Promise<ApiResponse<{ voided: true }>> {
+  return api.post<{ voided: true }>(`${COMPUTE}/releases/${encodeURIComponent(id)}/void`, { reason });
+}
 
 // ── Binary downloads (export credit-upload xlsx / review report) ──────────────────────
 type ComputeQ = {

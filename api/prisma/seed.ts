@@ -1285,24 +1285,41 @@ async function seedDeoleoDemo() {
   // 4. CASES_SOLD achievements (OutletSalesRecord) for 2026-05 on two WHOLESALER outlets (O001, O004).
   //    Distinctive case counts (NOT in the fabricated list). A rate-2 rule → points = cases × 2
   //    (O001: 137 → 274, O004: 212 → 424). Outlets with no CASES_SOLD cell SKIP (input nullAs:'reject').
-  //    KYC gate (owner 2026-12-02): the engine pays only KYC-APPROVED outlets — O004 (seed-cp-4, APPROVED) is OK;
-  //    O001 (seed-cp-1) stays KYC-PENDING on purpose (seed-kyc-4 = the sales first-approve target), so its row is
-  //    SKIP 'KYC_NOT_APPROVED' — points-engine-compute.e2e.ts expects exactly that.
+  //    KYC gate (owner 2026-12-02): the engine pays only KYC-APPROVED outlets — O004 (seed-cp-4, APPROVED) is OK.
+  //    OPE1 is a DEDICATED outlet with NO owner linked (never gets one — no other spec touches it), so its KYC is
+  //    deterministically "not submitted" → SKIP 'KYC_NOT_APPROVED' (99 cases → 198 pts not paid). O001's KYC is
+  //    moved by other specs (the sales first-approve flow), so points-engine-compute.e2e.ts never relies on it.
+  await prisma.outlet.upsert({
+    where: { id: 'seed-o-pe-nokyc' },
+    update: { partnerId: null },
+    create: {
+      id: 'seed-o-pe-nokyc',
+      clientId: DEOLEO_CLIENT_ID,
+      partnerId: null,
+      outletTypeId: wholesalerType.id,
+      outletCode: 'OPE1',
+      name: 'Deoleo Points Engine No-KYC Outlet',
+      city: 'Pune',
+      state: 'Maharashtra',
+      isActive: true,
+    },
+  });
   const peSalesBatch = await prisma.salesUploadBatch.upsert({
     where: { id: 'seed-pe-sales-batch' },
-    update: { month: POINTS_ENGINE_PERIOD, totalRows: 2, acceptedCount: 2 },
+    update: { month: POINTS_ENGINE_PERIOD, totalRows: 3, acceptedCount: 3 },
     create: {
       id: 'seed-pe-sales-batch',
       clientId: DEOLEO_CLIENT_ID,
       uploadedById: clientAdmin.id,
       month: POINTS_ENGINE_PERIOD,
-      totalRows: 2,
-      acceptedCount: 2,
+      totalRows: 3,
+      acceptedCount: 3,
     },
   });
   const peRows = [
     { outletCode: 'O001', outletName: 'Deoleo Demo Wholesale Mart', cases: 137, target: 100 },
     { outletCode: 'O004', outletName: 'Deoleo Demo Approved Wholesale', cases: 212, target: 150 },
+    { outletCode: 'OPE1', outletName: 'Deoleo Points Engine No-KYC Outlet', cases: 99, target: 50 },
   ];
   for (const r of peRows) {
     await prisma.outletSalesRecord.upsert({
@@ -1329,14 +1346,14 @@ async function seedDeoleoDemo() {
   //    target, but these let a pct/gate rule be authored against the same fixtures later.
   const peTargetBatch = await prisma.targetUploadBatch.upsert({
     where: { id: 'seed-pe-target-batch' },
-    update: { month: POINTS_ENGINE_PERIOD, totalRows: 2, acceptedCount: 2 },
+    update: { month: POINTS_ENGINE_PERIOD, totalRows: 3, acceptedCount: 3 },
     create: {
       id: 'seed-pe-target-batch',
       clientId: DEOLEO_CLIENT_ID,
       uploadedById: clientAdmin.id,
       month: POINTS_ENGINE_PERIOD,
-      totalRows: 2,
-      acceptedCount: 2,
+      totalRows: 3,
+      acceptedCount: 3,
     },
   });
   for (const r of peRows) {
@@ -1360,7 +1377,7 @@ async function seedDeoleoDemo() {
     });
   }
   console.log(
-    `   ✓ Points Engine fixtures: pointsEngine ON + CASES_SOLD KpiDef + "Scheme Points Q2" field + O001/O004 achievements+targets (${POINTS_ENGINE_PERIOD})`,
+    `   ✓ Points Engine fixtures: pointsEngine ON + CASES_SOLD KpiDef + "Scheme Points Q2" field + O001/O004/OPE1 (no owner) achievements+targets (${POINTS_ENGINE_PERIOD})`,
   );
 
   console.log('   ✅ deoleo demo dataset ready.');

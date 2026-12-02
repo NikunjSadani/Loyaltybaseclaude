@@ -15,7 +15,7 @@
  * fine gate @RequirePermission('points_rules:read'). Tenant scope comes from @CurrentUser().clientId.
  */
 
-import { Body, Controller, ForbiddenException, Get, Post, Query, Res, UseGuards } from '@nestjs/common';
+import { Body, Controller, ForbiddenException, Get, Param, Post, Query, Res, UseGuards } from '@nestjs/common';
 import type { Response } from 'express';
 import { SalesMonthClosedGuard } from '../sales-import/months/sales-month-closed.guard';
 import { PointsComputeService } from './points-compute.service';
@@ -23,7 +23,7 @@ import { TenantSettingsService } from '../tenant/tenant-settings.service';
 import { CurrentUser, JwtPayload } from '../common/decorators/current-user.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
 import { RequirePermission } from '../common/decorators/require-permission.decorator';
-import { CommitComputeDto, PreviewComputeDto, SimulateComputeDto } from './dto/points-compute.dto';
+import { CommitComputeDto, PreviewComputeDto, SimulateComputeDto, VoidReleaseDto } from './dto/points-compute.dto';
 import { ExportsService } from '../exports/exports.service';
 import { POINTS_ENGINE_DISABLED_MESSAGE } from '../exports/kinds/batch2/points-compute.kinds';
 import { HeavyOp } from '../common/heavy-op-limiter';
@@ -41,12 +41,28 @@ export class PointsComputeController {
   @Roles('GIFSY_ADMIN', 'CLIENT_ADMIN')
   @RequirePermission('points_rules:read')
   @HeavyOp()
-  preview(@CurrentUser() user: JwtPayload, @Body() dto: PreviewComputeDto) {
-    return this.compute.previewCompute(user, {
+  async preview(@CurrentUser() user: JwtPayload, @Body() dto: PreviewComputeDto) {
+    const preview = await this.compute.previewCompute(user, {
       period: dto.period,
       program: dto.program ?? null,
       kpiCode: dto.kpiCode ?? null,
     });
+    // Pay a period once (owner 2026-12-02): the period's earlier releases + the exact refusal each money path would
+    // get for THIS run — shown before any click. Attached here (not in previewCompute) so internal callers stay lean.
+    const releases = await this.compute.describeReleases(user, preview);
+    return releases ? { ...preview, releases } : preview;
+  }
+
+  /**
+   * POST /v1/admin/points-compute/releases/:id/void — GIFSY ADMIN only: void an earlier credit-upload file / payout
+   * report of a period that was never uploaded / sent, so the period can be released again. Reason required; audited.
+   * An in-portal credit batch is never voided here (reverse it in full in Credits & Payouts).
+   */
+  @Post('releases/:id/void')
+  @Roles('GIFSY_ADMIN')
+  @RequirePermission('credits:upload')
+  voidRelease(@CurrentUser() user: JwtPayload, @Param('id') id: string, @Body() dto: VoidReleaseDto) {
+    return this.compute.voidRelease(user, id, dto.reason);
   }
 
   /**

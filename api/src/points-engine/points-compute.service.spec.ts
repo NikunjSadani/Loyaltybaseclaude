@@ -16,6 +16,7 @@ import { TenantService } from '../tenant/tenant.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import type { PointsRule } from '@prisma/client';
 import { approvedKycFindMany, approvedOwner } from './points-compute-kyc.fixture-spec';
+import { summarizeVisibility } from './points-engine-visibility.loader';
 
 // ── Prisma mock (read methods used by the service + write methods that MUST stay unused) ──
 const mockPrisma = {
@@ -34,7 +35,10 @@ const mockPrisma = {
   visibilityCapture: { findMany: jest.fn() },
   outletVisibilityRecord: { findMany: jest.fn() },
   $queryRaw: jest.fn(),
-  auditLog: { create: jest.fn(), findFirst: jest.fn() },
+  auditLog: { create: jest.fn(), findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
+  // Pay-a-period-once ledger reads (points-compute-releases): reversals of earlier engine batches + actor names.
+  creditReversal: { findMany: jest.fn().mockResolvedValue([]) },
+  user: { findMany: jest.fn().mockResolvedValue([]) },
   $transaction: jest.fn(),
 };
 
@@ -1058,13 +1062,14 @@ describe('PointsComputeService — KYC gate (isPartnerPayable)', () => {
       RJ: 'KYC not approved (rejected)',
       IN: 'Outlet owner account inactive',
       DL: 'Outlet owner account removed',
-      XT: 'KYC not approved (no KYC submitted)', // another tenant's partner = no partner here
+      XT: 'Outlet owner belongs to another client', // another client's partner — never payable, never queried
     };
     for (const [code, reason] of Object.entries(expected)) {
       const r = by.get(code)!;
       expect(r.status).toBe('SKIP');
       expect(r.skipKind).toBe('KYC_NOT_APPROVED');
-      expect(r.reason).toBe(`${reason} — not paid; the rule would have paid 200 pts`);
+      expect(r.reason).toBe(`${reason} — not paid for Feb 2026; the rule would have paid 200 pts`);
+      expect(r.withheldAmount).toBe(200);
       expect(r.points).toBeUndefined();
       expect(r.explanation).toBeUndefined();
       // Award type / field / rule identity are KEPT (the row stays in its report).
@@ -1077,12 +1082,13 @@ describe('PointsComputeService — KYC gate (isPartnerPayable)', () => {
       rows: 7,
       codes: ['DL', 'IN', 'NP', 'PE', 'RJ', 'RK', 'XT'],
       byReason: [
-        { reason: 'KYC not approved (no KYC submitted)', outlets: 2 },
         { reason: 'KYC not approved (awaiting ASM approval)', outlets: 1 },
+        { reason: 'KYC not approved (no KYC submitted)', outlets: 1 },
         { reason: 'KYC not approved (re-KYC required)', outlets: 1 },
         { reason: 'KYC not approved (rejected)', outlets: 1 },
         { reason: 'Outlet owner account inactive', outlets: 1 },
         { reason: 'Outlet owner account removed', outlets: 1 },
+        { reason: 'Outlet owner belongs to another client', outlets: 1 },
       ],
       withheldPoints: 1400,
       withheldPayoutRupees: 0,
@@ -1119,7 +1125,8 @@ describe('PointsComputeService — KYC gate (isPartnerPayable)', () => {
     const pe = gated.rows.find((r) => r.outletCode === 'PE')!;
     expect(pe).toMatchObject({ status: 'SKIP', skipKind: 'KYC_NOT_APPROVED', awardType: 'PAYOUT', fieldId: 'cf_p', ruleId: 'rule_cases', ruleVersion: 3 });
     expect(pe.payoutRupees).toBeUndefined();
-    expect(pe.reason).toBe('KYC not approved (awaiting ASM approval) — not paid; the rule would have paid ₹200');
+    expect(pe.reason).toBe('KYC not approved (awaiting ASM approval) — not paid for Feb 2026; the rule would have paid ₹200');
+    expect(pe.withheldAmount).toBe(200);
     expect(gated.totalPayoutRupees).toBe(200);
     expect(gated.kycExcluded).toMatchObject({ outlets: 7, withheldPoints: 0, withheldPayoutRupees: 1400 });
     mockPrisma.outlet.findMany.mockResolvedValue([outlets()[0]]);
@@ -1146,12 +1153,14 @@ describe('PointsComputeService — KYC gate (isPartnerPayable)', () => {
     expect(noRule.rows[0].status).toBe('NO_RULE');
   });
 
-  it('an OK row that paid 0 for a non-payable outlet is withheld too (status never OK)', async () => {
+  it('audit M2: an OK row that paid 0 for a non-payable outlet withholds nothing — stays OK (reason prefixed), not counted', async () => {
     mockPrisma.outletSalesRecord.findMany.mockResolvedValue([{ outletCode: 'PE', kpiValues: { CASES_SOLD: 0 } }]);
     mockPrisma.outlet.findMany.mockResolvedValue([outlets()[2]]);
     const p = await service.previewCompute(clientAdmin, { period: '2026-02' });
-    expect(p.rows[0]).toMatchObject({ status: 'SKIP', skipKind: 'KYC_NOT_APPROVED' });
-    expect(p.kycExcluded).toMatchObject({ outlets: 1, withheldPoints: 0 });
+    expect(p.rows[0]).toMatchObject({ status: 'OK', points: 0, reason: 'KYC not approved (awaiting ASM approval) — the rule paid 0' });
+    expect(p.rows[0].skipKind).toBeUndefined();
+    expect(p.kycExcluded).toBeUndefined();
+    expect(PointsComputeService.mapPreviewToUploadRows(p).filter((r) => r.amount > 0)).toHaveLength(0);
   });
 
   it('no outlets → no KYC query at all', async () => {
@@ -1174,5 +1183,132 @@ describe('PointsComputeService — KYC gate (isPartnerPayable)', () => {
     mockPrisma.outlet.findMany.mockResolvedValue(outlets().slice(1));
     await expect(service.commitCompute(clientAdmin, { period: '2026-02' })).rejects.toBeInstanceOf(BadRequestException);
     expect(mockCredits.createBatch).not.toHaveBeenCalled();
+  });
+});
+
+// ── PAY A PERIOD ONCE (owner 2026-12-02): direct credit is REFUSED when the period was already paid ─────────────────
+describe('PointsComputeService — pay a period once (direct credit)', () => {
+  let service: PointsComputeService;
+  const engineBatch = (over: Record<string, unknown> = {}) => ({
+    id: 'b0', batchCode: 'CB-2026-02-001', status: 'CONFIRMED', uploadedBy: 'u_ops', createdAt: new Date('2026-03-02T06:00:00Z'),
+    sourceKey: 'pe_older_run', rows: [{ outletId: 'O1', fieldId: 'cf1', amount: 150 }], ...over,
+  });
+  const wire = (o: { batches?: unknown[]; records?: unknown[]; reversals?: unknown[] }) => {
+    mockPrisma.creditBatch.findMany.mockImplementation((a: { where: { sourceKind?: string } }) =>
+      Promise.resolve(a.where.sourceKind !== undefined ? o.batches ?? [] : []),
+    );
+    mockPrisma.auditLog.findMany.mockImplementation((a: { where: { entityType: string } }) =>
+      Promise.resolve(a.where.entityType === 'POINTS_ENGINE_RELEASE' ? o.records ?? [] : []),
+    );
+    mockPrisma.creditReversal.findMany.mockResolvedValue(o.reversals ?? []);
+    mockPrisma.user.findMany.mockResolvedValue([{ id: 'u_ops', name: 'Ops Person' }]);
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockSettings.getEffectiveSettings.mockResolvedValue({ pointsEngine: { enabled: true, directCreditEnabled: true } });
+    mockSettings.getPointsEngineFlagsUncached.mockResolvedValue({ enabled: true, directCreditEnabled: true });
+    mockPrisma.pointsRule.findMany.mockResolvedValue([{ kpiCode: 'CASES_SOLD' }]);
+    mockPrisma.outlet.findMany.mockResolvedValue([outletRow('O1'), outletRow('O2')]);
+    mockPrisma.outletSalesRecord.findMany.mockResolvedValue([
+      { outletCode: 'O1', kpiValues: { CASES_SOLD: 100 } },
+      { outletCode: 'O2', kpiValues: { CASES_SOLD: 50 } },
+    ]);
+    mockPrisma.outletTarget.findMany.mockResolvedValue([]);
+    mockPrisma.kpiDef.findMany.mockResolvedValue([]);
+    mockPrisma.kycSubmission.findMany.mockImplementation(approvedKycFindMany);
+    mockPrisma.creditField.findMany.mockResolvedValue([{ id: 'cf1', name: 'Q1 Reward', isActive: true, outletTypeAwards: { SSS: 'POINTS' } }]);
+    mockEngine.getActiveForAttachment.mockResolvedValue(ruleRow());
+    mockPrisma.creditBatch.findFirst.mockResolvedValue(null);
+    mockPrisma.creditBatch.count.mockResolvedValue(0);
+    mockCredits.createBatch.mockResolvedValue({ id: 'b9', batchCode: 'CB-2026-02-009', status: 'PENDING_CONFIRM', period: '2026-02', totalPoints: 300, totalOutlets: 2 });
+    wire({});
+    service = new PointsComputeService(
+      mockPrisma as unknown as PrismaService,
+      mockEngine as unknown as PointsEngineService,
+      mockSettings as unknown as TenantSettingsService,
+      mockCredits as unknown as CreditsService,
+      mockTenant as unknown as TenantService,
+    );
+  });
+
+  it('REFUSED (409) when an earlier engine batch of the period already paid an outlet of this run — names batch, date, who', async () => {
+    wire({ batches: [engineBatch()] });
+    const err = await service.commitCompute(clientAdmin, { period: '2026-02' }).catch((e) => e);
+    expect(err).toBeInstanceOf(ConflictException);
+    expect(err.message).toBe(
+      'Feb 2026 was already paid for 1 outlet (O1) — "Q1 Reward" — by credit batch CB-2026-02-001 (in-portal credit, created on 2 Mar 2026 by Ops Person, confirmed). ' +
+        'A period is paid only once, so this in-portal credit is refused. Only a batch reversed in full (every outlet) in Credits & Payouts frees the period.',
+    );
+    expect(mockCredits.createBatch).not.toHaveBeenCalled();
+  });
+
+  it('REFUSED when an earlier credit-upload file / payout report WITHHELD an outlet for KYC (lost for the period)', async () => {
+    wire({ records: [{ id: 'r1', actorId: 'u_ops', createdAt: new Date('2026-03-02T06:00:00Z'), metadata: { clientId: 'deoleo', route: 'creditUpload', key: 'pe_x', paid: {}, withheld: { cf1: ['O2'] } } }] });
+    await expect(service.commitCompute(clientAdmin, { period: '2026-02' })).rejects.toThrow(
+      /1 outlet \(O2\) was not paid for Feb 2026 by the credit-upload file downloaded on 2 Mar 2026 by Ops Person because KYC was not approved.*re-running the period will not pay them/,
+    );
+    expect(mockCredits.createBatch).not.toHaveBeenCalled();
+  });
+
+  it('ALLOWED when the earlier batch was reversed in full (never paid), or paid other outlets only; the run is recorded in the batch tx', async () => {
+    wire({ batches: [engineBatch()], reversals: [{ batchId: 'b0', outletId: 'O1', fieldId: 'cf1', approvedPaise: 150n }] });
+    await service.commitCompute(clientAdmin, { period: '2026-02' });
+    expect(mockCredits.createBatch).toHaveBeenCalledTimes(1);
+
+    wire({ batches: [engineBatch({ rows: [{ outletId: 'O7', fieldId: 'cf1', amount: 150 }] })] });
+    await service.commitCompute(clientAdmin, { period: '2026-02' });
+    expect(mockCredits.createBatch).toHaveBeenCalledTimes(2);
+  });
+
+  it('the identical run (same sourceKey) stays an idempotent re-commit, never a refusal', async () => {
+    const p = await service.previewCompute(clientAdmin, { period: '2026-02' });
+    wire({ batches: [engineBatch({ sourceKey: p.sourceKey, rows: [{ outletId: 'O1', fieldId: 'cf1', amount: 200 }, { outletId: 'O2', fieldId: 'cf1', amount: 100 }] })] });
+    mockPrisma.creditBatch.findFirst.mockResolvedValue({ id: 'b0' });
+    await expect(service.commitCompute(clientAdmin, { period: '2026-02' })).resolves.toMatchObject({ idempotentHit: true });
+  });
+
+  it('the guard runs INSIDE createBatch (per-period lock) and the release is recorded with the batch, in the same tx', async () => {
+    const tx = { ...mockPrisma };
+    mockCredits.createBatch.mockImplementation(async (_u, _dto, source) => {
+      await source.guard(tx);
+      const b = { id: 'b9', batchCode: 'CB-2026-02-009', status: 'PENDING_CONFIRM', period: '2026-02', totalPoints: 300, totalOutlets: 2 };
+      await source.onCreated(tx, b);
+      return b;
+    });
+    await service.commitCompute(clientAdmin, { period: '2026-02' });
+    expect(mockPrisma.auditLog.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        entityType: 'POINTS_ENGINE_RELEASE', entityId: 'deoleo:2026-02',
+        metadata: expect.objectContaining({ route: 'directCredit', batchId: 'b9', batchCode: 'CB-2026-02-009', paid: { cf1: ['O1', 'O2'] } }),
+      }),
+    });
+    // A batch that appeared between the early check and the lock (concurrent commit) → refused inside the lock.
+    let calls = 0;
+    mockPrisma.creditBatch.findMany.mockImplementation((a: { where: { sourceKind?: string } }) =>
+      Promise.resolve(a.where.sourceKind !== undefined && calls++ > 0 ? [engineBatch()] : []),
+    );
+    await expect(service.commitCompute(clientAdmin, { period: '2026-02' })).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  it('voidRelease is GIFSY ADMIN only', () => {
+    expect(() => service.voidRelease(clientAdmin, 'r1', 'never uploaded anywhere')).toThrow(ForbiddenException);
+  });
+});
+
+// ── audit L1: a non-payable outlet's pending visibility never forces the acceptance ───────────────────────────────
+describe('PointsComputeService — KYC gate × visibility pending (audit L1)', () => {
+  it('summarizeVisibility leaves not-payable outlets out of the pending set / key (still counted with data)', () => {
+    const facts = (waiting: number, open: number) => ({ approved: 0, approvedWindows: 0, windows: 1, inScope: 1, scope: 'IN_SCOPE', waitingWindows: waiting, openWindows: open, excludedApprovals: { olderFrequency: 0, notInProgramme: 0 }, note: '' });
+    const data = {
+      month: '2026-10', mode: 'PHOTO_APPROVAL', available: true, windows: 1, openWindowsInMonth: 0,
+      byOutlet: new Map([['A', facts(1, 0)], ['B', facts(0, 1)]]),
+      countedOutsideByOutlet: new Map(), excludedByOutlet: new Map(),
+    } as unknown as Parameters<typeof summarizeVisibility>[0];
+    const all = summarizeVisibility(data);
+    expect(all.outletsPending).toBe(2);
+    const gated = summarizeVisibility(data, undefined, new Set(['B']));
+    expect(gated).toMatchObject({ outletsPending: 1, outletsWaitingReview: 1, outletsOpenWindow: 0, outletsWithData: 2, openOutletCodes: [] });
+    expect(gated.pendingKey).not.toBe(all.pendingKey);
   });
 });

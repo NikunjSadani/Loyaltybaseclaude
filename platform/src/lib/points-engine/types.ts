@@ -232,6 +232,8 @@ export interface ComputePreviewRow {
    * = the rule would have paid, but the outlet's KYC is not approved / its owner account is inactive (owner 2026-12-02).
    */
   skipKind?: 'KPI_SCOPE' | 'KYC_NOT_APPROVED';
+  /** KYC_NOT_APPROVED rows only: what was NOT paid (whole points for POINTS rows, whole INR for PAYOUT rows). */
+  withheldAmount?: number;
   explanation?: string;
   /** Quarter runs only: the credit narration naming the quarter ("Consistency bonus Oct–Dec 2026"). */
   narration?: string;
@@ -313,7 +315,27 @@ export interface ComputePreview {
     withheldPoints: number;
     withheldPayoutRupees: number;
   };
+  /**
+   * Pay a period once (owner 2026-12-02): the period's earlier releases (credit-upload file / payout report / in-portal
+   * credit batch) + the exact message each money path would be refused with for THIS run (absent = allowed).
+   */
+  releases?: {
+    items: Array<{
+      id: string;
+      route: ReleaseRoute;
+      what: string;
+      at: string;
+      paidOutlets: number;
+      withheldOutlets: number;
+      state: 'LIVE' | 'VOIDED' | 'REVERSED';
+      voidable: boolean;
+      voidReason?: string;
+    }>;
+    refused: Partial<Record<ReleaseRoute, string>>;
+  };
 }
+/** The three engine money paths. */
+export type ReleaseRoute = 'creditUpload' | 'payoutReport' | 'directCredit';
 export interface ComputeCommitResult {
   batchId: string;
   batchCode: string;

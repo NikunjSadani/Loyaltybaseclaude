@@ -59,6 +59,26 @@ const STATUS_WORDS: Record<string, string> = {
   RE_KYC_REQUIRED: 're-KYC required',
 };
 
+/** Reason for an outlet linked to a partner of ANOTHER client (data error — never payable here). */
+export const OTHER_CLIENT_OWNER_REASON = 'Outlet owner belongs to another client';
+
+/** The owner-account states the payout tracker reports next to KYC statuses (plain words). */
+export const OWNER_STATE_WORDS: Record<string, string> = {
+  OWNER_INACTIVE: 'owner account inactive',
+  OWNER_REMOVED: 'owner account removed',
+  OWNER_OTHER_CLIENT: 'owner belongs to another client',
+};
+
+/** Whole points, Indian digit grouping ("1,23,456 pts"). */
+export function fmtPoints(n: number): string {
+  return `${Math.round(n).toLocaleString('en-IN')} pts`;
+}
+
+/** Rupees, Indian digit grouping, at most 2 decimals ("₹1,23,456" / "₹12.5"). */
+export function fmtRupees(n: number): string {
+  return `₹${n.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+}
+
 /** A KYC status in plain words (unknown values fall back to the lower-cased code). */
 export function kycStatusWords(status: string | null): string {
   const s = status ?? 'NOT_STARTED';
@@ -84,8 +104,8 @@ export function outletPayability(
 
 /**
  * Load the payability of every outlet of the run in ONE kycSubmission query (N+1-free). Tenant-scoped: the outlets
- * come from the tenant's own outlet query, a partner of ANOTHER tenant is treated as "no partner" (never payable),
- * and the submissions are restricted to partners of this tenant.
+ * come from the tenant's own outlet query, a partner of ANOTHER client is never payable here (reason
+ * OTHER_CLIENT_OWNER_REASON) and is never queried, and the submissions are restricted to partners of this tenant.
  */
 export async function loadOutletPayability(
   prisma: PrismaService,
@@ -93,6 +113,7 @@ export async function loadOutletPayability(
   outlets: OutletPartnerFacts[],
 ): Promise<Map<string, OutletPayability>> {
   const partnerOf = (o: OutletPartnerFacts) => (o.partnerId && o.partner && o.partner.clientId === clientId ? o.partner : null);
+  const otherClient = (o: OutletPartnerFacts) => !!(o.partnerId && o.partner && o.partner.clientId !== clientId);
   const partnerIds = [...new Set(outlets.filter((o) => partnerOf(o)).map((o) => o.partnerId as string))];
   const subs = partnerIds.length
     ? await prisma.kycSubmission.findMany({
@@ -109,6 +130,10 @@ export async function loadOutletPayability(
   }
   const out = new Map<string, OutletPayability>();
   for (const o of outlets) {
+    if (otherClient(o)) {
+      out.set(o.outletCode, { payable: false, reason: OTHER_CLIENT_OWNER_REASON });
+      continue;
+    }
     const p = partnerOf(o);
     out.set(o.outletCode, outletPayability(p, p ? byPartner.get(o.partnerId as string) ?? [] : []));
   }
@@ -116,16 +141,18 @@ export async function loadOutletPayability(
 }
 
 /**
- * Pure, in place: every OK row of a NOT-payable outlet → SKIP `KYC_NOT_APPROVED` with the reason and what it would
- * have paid. points / payoutRupees / explanation are cleared (so totals, sourceKey, payoutKey, the credit-upload
- * export and direct credit — which all read OK rows only — exclude it); awardType / fieldId / fieldName / rule
- * identity are KEPT (the row stays in its points / payout report). ERROR / NO_RULE / rule-SKIP rows are left as they
- * are (their diagnostics stay visible; they pay nothing anyway). An outlet missing from the map is NOT payable
- * (fail-closed). Returns the summary, or undefined when nothing was withheld.
+ * Pure, in place (owner 2026-12-02; audit fix M2): every OK row of a NOT-payable outlet that would have paid a NON-ZERO
+ * award → SKIP `KYC_NOT_APPROVED`, reason `<why> — not paid for <period>; the rule would have paid <amount>`.
+ * points / payoutRupees / explanation are cleared (so totals, sourceKey, payoutKey, the credit-upload export and direct
+ * credit — which all read OK rows only — exclude it); awardType / fieldId / fieldName / rule identity are KEPT (the row
+ * stays in its points / payout report). An OK row that paid 0 stays OK (nothing is withheld) with its own reason
+ * prefixed by the KYC reason, and is NOT counted. ERROR / NO_RULE / rule-SKIP rows are left as they are. An outlet
+ * missing from the map is NOT payable (fail-closed). Returns the summary, or undefined when nothing was withheld.
  */
 export function applyKycGate(
   rows: ComputePreviewRow[],
   payability: Map<string, OutletPayability>,
+  periodLabel: string,
 ): KycExcludedSummary | undefined {
   const codes = new Set<string>();
   const reasonByCode = new Map<string, string>();
@@ -139,9 +166,15 @@ export function applyKycGate(
     const isPayout = r.awardType === 'PAYOUT';
     const amount = isPayout ? r.payoutRupees ?? 0 : r.points ?? 0;
     const reason = p.reason ?? 'KYC not approved';
+    if (amount === 0) {
+      // Nothing withheld — keep the row (and its own reason) but say the outlet is not payable.
+      r.reason = r.reason ? `${reason} — ${r.reason}` : `${reason} — the rule paid 0`;
+      continue;
+    }
     r.status = 'SKIP';
     r.skipKind = 'KYC_NOT_APPROVED';
-    r.reason = `${reason} — not paid; the rule would have paid ${isPayout ? `₹${amount}` : `${amount} pts`}`;
+    r.reason = `${reason} — not paid for ${periodLabel}; the rule would have paid ${isPayout ? fmtRupees(amount) : fmtPoints(amount)}`;
+    r.withheldAmount = amount;
     r.points = undefined;
     r.payoutRupees = undefined;
     r.explanation = undefined;

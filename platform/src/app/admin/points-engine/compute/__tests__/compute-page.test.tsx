@@ -20,6 +20,7 @@ import {
   downloadExport,
   downloadPreviewReport,
   downloadPayoutReport,
+  voidRelease,
 } from '@/lib/points-engine/api';
 import type { ComputePreview, ComputeCommitResult, ComputePreviewRow } from '@/lib/points-engine/types';
 import { latestEndedQuarterKey } from '@/lib/points-engine/types';
@@ -30,6 +31,7 @@ vi.mock('@/lib/points-engine/api', () => ({
   downloadExport: vi.fn(),
   downloadPreviewReport: vi.fn(),
   downloadPayoutReport: vi.fn(),
+  voidRelease: vi.fn(),
 }));
 
 // next/link → a plain anchor so href is assertable.
@@ -53,6 +55,7 @@ const commitMock = commitCompute as unknown as ReturnType<typeof vi.fn>;
 const exportMock = downloadExport as unknown as ReturnType<typeof vi.fn>;
 const reportMock = downloadPreviewReport as unknown as ReturnType<typeof vi.fn>;
 const payoutReportMock = downloadPayoutReport as unknown as ReturnType<typeof vi.fn>;
+const voidMock = voidRelease as unknown as ReturnType<typeof vi.fn>;
 
 /** A preview.visibility block (§3a) — defaults: available, nothing pending, no exceptions. */
 function vis(over: Partial<NonNullable<ComputePreview['visibility']>> = {}): NonNullable<ComputePreview['visibility']> {
@@ -621,13 +624,24 @@ describe('Points Engine compute page', () => {
     render(<ComputePage />);
     await runPreview();
     const banner = await screen.findByTestId('kyc-excluded');
-    expect(banner).toHaveTextContent('52 outlets not paid — KYC not approved');
-    expect(banner).toHaveTextContent('300 pts and ₹500');
+    // The period is the page's date-relative default month (never a hardcoded date).
+    expect(within(banner).getByTestId('kyc-excluded-heading')).toHaveTextContent(
+      /^52 outlets not paid for [A-Z][a-z]+ \d{4} — KYC not approved or owner account inactive$/,
+    );
+    expect(within(banner).getByTestId('kyc-excluded-summary')).toHaveTextContent(/are not paid 300 pts and ₹500 for [A-Z][a-z]+ \d{4}\./);
+    expect(within(banner).getByTestId('kyc-excluded-summary')).toHaveTextContent('Re-running this period later — even after their KYC is approved — will not pay them.');
+    expect(banner.textContent).not.toMatch(/later payment|will be paid|catch.?up/i);
+    // The alert role covers the heading + summary only — never the 50-code list.
+    const alert = within(banner).getByRole('alert');
+    expect(alert).toContainElement(within(banner).getByTestId('kyc-excluded-heading'));
+    expect(alert).not.toContainElement(within(banner).getByTestId('kyc-excluded-codes'));
     expect(within(banner).getByTestId('kyc-excluded-reasons')).toHaveTextContent('KYC not approved (awaiting ASM approval): 51 outlets');
     expect(within(banner).getByTestId('kyc-excluded-reasons')).toHaveTextContent('Outlet owner account inactive: 1 outlet');
-    expect(within(banner).getByTestId('kyc-excluded-codes')).toHaveTextContent('OUT-1, OUT-2 … and 50 more');
+    expect(within(banner).getByTestId('kyc-excluded-codes')).toHaveTextContent('OUT-1, OUT-2 … and 50 more — full list in the review report');
     const group = await screen.findByTestId('group-SKIP');
-    expect(await within(group).findByTestId('skip-kyc-count')).toHaveTextContent("2 not paid because the outlet's KYC is not approved");
+    expect(await within(group).findByTestId('skip-kyc-count')).toHaveTextContent(
+      '2 rows (2 outlets) not paid for this period — KYC not approved or owner account inactive',
+    );
     expect(await within(group).findByText(/KYC not approved \(awaiting ASM approval\) — not paid/)).toBeInTheDocument();
   });
 });
@@ -742,5 +756,76 @@ describe('PE-Q: imported months — non-Gifsy admins', () => {
     expect(box.disabled).toBe(true);
     expect(screen.getByTestId('imported-months-gifsy-only').textContent).toMatch(/Only a Gifsy admin can confirm imported months/);
     expect((screen.getByRole('button', { name: /Credit in portal/ }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe('PE-K: KYC gate + pay a period once (owner 2026-12-02)', () => {
+  const withheldPayout = (code: string): ComputePreviewRow => ({
+    outletCode: code, kpiCode: 'VIS', status: 'SKIP', awardType: 'PAYOUT', fieldId: 'fp', skipKind: 'KYC_NOT_APPROVED',
+    reason: 'KYC not approved (no KYC submitted) — not paid for Sep 2026; the rule would have paid ₹500', withheldAmount: 500,
+  });
+  const releases = (over: Partial<NonNullable<ComputePreview['releases']>> = {}): NonNullable<ComputePreview['releases']> => ({
+    items: [
+      { id: 'r1', route: 'creditUpload', what: 'the credit-upload file downloaded on 3 Oct 2026 by Asha', at: '2026-10-03T06:00:00Z', paidOutlets: 12, withheldOutlets: 2, state: 'LIVE', voidable: true },
+    ],
+    refused: { creditUpload: 'Sep 2026 was already paid for 1 outlet (OUT-001) — refused.', directCredit: 'Sep 2026 was already paid for 1 outlet (OUT-001) — refused.' },
+    ...over,
+  });
+
+  beforeEach(() => {
+    sessionRole.role = 'GIFSY_ADMIN';
+  });
+
+  it('PE-K1 (UX H2): the payout report button shows even when EVERY payout row was withheld; Skipped footer names the payout report', async () => {
+    previewMock.mockResolvedValue({
+      success: true,
+      data: makePreview({
+        counts: { total: 30, ok: 0, skip: 30, error: 0, noRule: 0 },
+        totalPoints: 0,
+        rows: Array.from({ length: 30 }, (_, i) => withheldPayout(`P-${i}`)),
+        kycExcluded: { outlets: 30, rows: 30, codes: ['P-0'], byReason: [{ reason: 'KYC not approved (no KYC submitted)', outlets: 30 }], withheldPoints: 0, withheldPayoutRupees: 15000 },
+      }),
+    });
+    render(<ComputePage />);
+    await runPreview();
+    expect(await screen.findByRole('button', { name: /Download payout report/ })).toBeInTheDocument();
+    expect(within(screen.getByTestId('group-SKIP')).getByText(/download the payout report for the full list/)).toBeInTheDocument();
+    expect(screen.getByTestId('kyc-excluded-codes')).toHaveTextContent('… and 29 more — full list in the payout report');
+  });
+
+  it('PE-K2: earlier releases are listed; the refused money paths are disabled and their exact server message is shown', async () => {
+    previewMock.mockResolvedValue({ success: true, data: makePreview({ releases: releases() }) });
+    render(<ComputePage />);
+    await runPreview();
+    const panel = await screen.findByTestId('period-releases');
+    expect(panel).toHaveTextContent(/[A-Z][a-z]+ \d{4} has already been paid — a period is paid only once/);
+    expect(within(panel).getAllByTestId('period-release-refusal')).toHaveLength(1); // the same message once
+    expect(panel).toHaveTextContent('the credit-upload file downloaded on 3 Oct 2026 by Asha — 12 outlets paid, 2 not paid (KYC)');
+    expect(screen.getByRole('button', { name: /Download credit-upload file/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /Credit in portal/ })).toBeDisabled();
+  });
+
+  it('PE-K3: a Gifsy admin voids an earlier file with a reason (min 10 chars) → the preview re-runs', async () => {
+    previewMock.mockResolvedValue({ success: true, data: makePreview({ releases: releases() }) });
+    voidMock.mockResolvedValue({ success: true, data: { voided: true } });
+    render(<ComputePage />);
+    await runPreview();
+    fireEvent.click(await screen.findByTestId('release-void-open'));
+    const confirm = screen.getByTestId('release-void-confirm');
+    fireEvent.change(screen.getByTestId('release-void-reason'), { target: { value: 'short' } });
+    expect(confirm).toBeDisabled();
+    fireEvent.change(screen.getByTestId('release-void-reason'), { target: { value: 'never uploaded to credits' } });
+    fireEvent.click(confirm);
+    await waitFor(() => expect(voidMock).toHaveBeenCalledWith('r1', 'never uploaded to credits'));
+    await waitFor(() => expect(previewMock).toHaveBeenCalledTimes(2));
+  });
+
+  it('PE-K4: a client admin never gets the void control', async () => {
+    sessionRole.role = 'CLIENT_ADMIN';
+    previewMock.mockResolvedValue({ success: true, data: makePreview({ releases: releases() }) });
+    render(<ComputePage />);
+    await runPreview();
+    await screen.findByTestId('period-releases');
+    expect(screen.queryByTestId('release-void-open')).not.toBeInTheDocument();
   });
 });

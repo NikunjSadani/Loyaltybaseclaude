@@ -35,15 +35,23 @@ describe('applyKycGate', () => {
   });
   it('an outlet missing from the map is NOT payable (fail-closed); non-OK rows are never touched', () => {
     const rows: ComputePreviewRow[] = [ok('A'), { outletCode: 'A', kpiCode: 'K2', status: 'ERROR', reason: 'bad' }];
-    const s = applyKycGate(rows, new Map());
+    const s = applyKycGate(rows, new Map(), 'Feb 2026');
     expect(rows[0]).toMatchObject({ status: 'SKIP', skipKind: 'KYC_NOT_APPROVED', ruleId: 'r', fieldId: 'f' });
     expect(rows[1]).toEqual({ outletCode: 'A', kpiCode: 'K2', status: 'ERROR', reason: 'bad' });
     expect(s).toMatchObject({ outlets: 1, rows: 1, withheldPoints: 10 });
   });
+  it('amounts are formatted en-IN (points grouped; ₹ with at most 2 decimals) and named with the period', () => {
+    const big = ok('A', 123456);
+    const pay: ComputePreviewRow = { ...ok('B'), awardType: 'PAYOUT', points: undefined, payoutRupees: 123456.5 };
+    applyKycGate([big, pay], new Map(), 'Nov 2026');
+    expect(big.reason).toBe('KYC not approved (no KYC submitted) — not paid for Nov 2026; the rule would have paid 1,23,456 pts');
+    expect(pay.reason).toBe('KYC not approved (no KYC submitted) — not paid for Nov 2026; the rule would have paid ₹1,23,456.5');
+  });
+
   it('codes are sorted + capped; the counts stay complete', () => {
     const n = KYC_EXCLUDED_CODES_CAP + 7;
     const rows = Array.from({ length: n }, (_, i) => ok(`C${String(i).padStart(3, '0')}`));
-    const s = applyKycGate(rows, new Map(rows.map((r) => [r.outletCode, { payable: false, reason: 'KYC not approved (rejected)' }])))!;
+    const s = applyKycGate(rows, new Map(rows.map((r) => [r.outletCode, { payable: false, reason: 'KYC not approved (rejected)' }])), 'Feb 2026')!;
     expect(s.outlets).toBe(n);
     expect(s.codes).toHaveLength(KYC_EXCLUDED_CODES_CAP);
     expect(s.codes[0]).toBe('C000');
@@ -51,7 +59,7 @@ describe('applyKycGate', () => {
   });
   it('nothing withheld → undefined (the preview stays byte-identical)', () => {
     const rows = [ok('A')];
-    expect(applyKycGate(rows, new Map([['A', { payable: true }]]))).toBeUndefined();
+    expect(applyKycGate(rows, new Map([['A', { payable: true }]]), 'Feb 2026')).toBeUndefined();
     expect(rows[0].status).toBe('OK');
   });
 });

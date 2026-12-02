@@ -15,6 +15,11 @@
  *   - D-1 SalesMonthClosedGuard (month must be CLOSED when Sales Import is involved) — same guard class, same rules;
  *     a successful build is recorded as the AuditLog EXPORT row the guard writes for the route;
  *   - credit-upload only: the points engine must be enabled (UNCACHED, fail-closed), same message.
+ * Pay a period ONCE (owner 2026-12-02 — points-compute-releases.ts): the credit-upload file and the payout report are
+ * money RELEASES. Before the file is written, under the per-(tenant, credit month) lock, a release that would pay an
+ * (outlet × field) an earlier live release of the period already paid — or withheld for KYC — is refused (409, the
+ * message names the earlier file / batch, its date and who); otherwise it is recorded. The identical file (same run
+ * key) downloads again freely. The review report is not a release.
  */
 import { ForbiddenException, type ExecutionContext } from '@nestjs/common';
 import type { JwtPayload } from '../../../common/decorators/current-user.decorator';
@@ -28,7 +33,9 @@ import {
 import type { ComputePreview } from '../../../points-engine/points-compute.types';
 import { SalesMonthClosedGuard } from '../../../sales-import/months/sales-month-closed.guard';
 import { TenantSettingsService } from '../../../tenant/tenant-settings.service';
-import type { ExportAccess, ExportKindDef, ExportRunContext } from '../../export-kinds';
+import { ExportRefusedException, type ExportAccess, type ExportKindDef, type ExportRunContext } from '../../export-kinds';
+import { assertNotPaidAgain, lockReleases, recordRelease } from '../../../points-engine/points-compute-releases';
+import type { ReleaseRoute } from '../../../points-engine/points-compute.types';
 import type { XlsxStreamWriter } from '../../../common/xlsx-stream';
 import { monthWords, parseQueryDto, serviceOf } from './kind-support';
 import { parseQuarter } from '../../../points-engine/points-engine.quarter';
@@ -90,6 +97,8 @@ function pointsKind(opts: {
   requiresVisibilityAcceptance?: boolean;
   /** Which preview key `expectedKey` is checked against (a money file must match the run the operator reviewed). */
   expectedKeyOf?: (preview: ComputePreview) => string;
+  /** A money RELEASE (pay a period once): checked + recorded before the file is written. */
+  release?: ReleaseRoute;
 }): ExportKindDef<PointsComputeParams> {
   return {
     kind: opts.kind,
@@ -126,6 +135,15 @@ function pointsKind(opts: {
         confirmationId = await PointsComputeService.recordImportedMonthsConfirmation(ctx.prisma, ctx.user, preview, {
           route: opts.route,
           entityId: importedEntity,
+        });
+      }
+      if (opts.release) {
+        const route = opts.release;
+        // Authoritative check + record under the same lock createBatch takes for the credit month (all paths serialise).
+        await ctx.prisma.$transaction(async (tx) => {
+          await lockReleases(tx, ctx.clientId, preview.period);
+          await assertNotPaidAgain(tx, ctx.clientId, preview, route, (m) => new ExportRefusedException(m));
+          await recordRelease(tx, ctx.user, preview, route, { exportRequestId: ctx.requestId ?? null });
         });
       }
       let rowCount: number;
@@ -168,6 +186,7 @@ export const POINTS_CREDIT_UPLOAD_KIND = pointsKind({
   requiresEngineEnabled: true,
   requiresVisibilityAcceptance: true,
   expectedKeyOf: (p) => p.sourceKey,
+  release: 'creditUpload',
 });
 
 export const POINTS_PREVIEW_REPORT_KIND = pointsKind({
@@ -186,6 +205,7 @@ export const POINTS_PAYOUT_REPORT_KIND = pointsKind({
   write: writePayoutReportXlsx,
   requiresVisibilityAcceptance: true,
   expectedKeyOf: (p) => p.payoutKey,
+  release: 'payoutReport',
 });
 
 export const POINTS_COMPUTE_KINDS = [POINTS_CREDIT_UPLOAD_KIND, POINTS_PREVIEW_REPORT_KIND, POINTS_PAYOUT_REPORT_KIND];

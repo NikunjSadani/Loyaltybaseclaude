@@ -65,6 +65,11 @@ export interface ComputePreviewRow {
    * report with the reason). Consumers MUST use this, never match the reason text (a gate failReason can say anything).
    */
   skipKind?: 'KPI_SCOPE' | 'KYC_NOT_APPROVED';
+  /**
+   * KYC_NOT_APPROVED rows only: what the rule would have paid and was NOT paid (whole points for a POINTS row, whole INR
+   * for a PAYOUT row). Never credited / reported as payable — shown and summed as "not paid (KYC)".
+   */
+  withheldAmount?: number;
   /** One-line human explanation of the math (from the evaluator trace) for the preview report. */
   explanation?: string;
   /**
@@ -185,6 +190,34 @@ export interface ComputePreview {
    * outlet is not payable (KYC not APPROVED / owner inactive / removed). Shown loudly on the preview page.
    */
   kycExcluded?: KycExcludedSummary;
+  /** Pay-a-period-once: the period's earlier releases (set by the preview route only; see ComputeReleasesView). */
+  releases?: ComputeReleasesView;
+}
+
+/** The three engine money paths (points-compute-releases.ts — a period is paid once). */
+export type ReleaseRoute = 'creditUpload' | 'payoutReport' | 'directCredit';
+
+/**
+ * The period's earlier releases (pay-a-period-once, owner 2026-12-02) — added to the preview RESPONSE by the preview
+ * route (not by previewCompute itself) when any exist. `refused[path]` = the exact message that path would be refused
+ * with for THIS run (absent = allowed).
+ */
+export interface ComputeReleasesView {
+  items: Array<{
+    id: string;
+    route: ReleaseRoute;
+    /** Plain words: "the credit-upload file downloaded on 2 Dec 2026 by Priya" / "credit batch CB-… (…)". */
+    what: string;
+    at: string;
+    paidOutlets: number;
+    withheldOutlets: number;
+    /** LIVE = it paid (or will pay); VOIDED = a Gifsy admin voided it; REVERSED = its batch was reversed in full. */
+    state: 'LIVE' | 'VOIDED' | 'REVERSED';
+    /** A Gifsy admin may void it (credit-upload file / payout report only). */
+    voidable: boolean;
+    voidReason?: string;
+  }>;
+  refused: Partial<Record<ReleaseRoute, string>>;
 }
 
 /** The run's outlets whose awards were withheld by the KYC gate (counts complete; `codes` capped). */
