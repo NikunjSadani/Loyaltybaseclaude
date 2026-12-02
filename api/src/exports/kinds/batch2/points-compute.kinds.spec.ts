@@ -142,6 +142,13 @@ const PREVIEW_REPORT_COLUMNS = [
   'Rule Version',
 ] as const;
 
+/**
+ * The ONE intentional addition since this reference was taken (KYC gate, owner 2026-12-02): both Summary sheets count
+ * the distinct outlets of the report whose row was withheld (`skipKind: 'KYC_NOT_APPROVED'`).
+ */
+const KYC_COL = 'Outlets Not Paid — KYC Not Approved';
+const kycOutlets = (rows: ComputePreviewRow[]) => new Set(rows.filter((r) => r.skipKind === 'KYC_NOT_APPROVED').map((r) => r.outletCode)).size;
+
 /** Column headers of the "Summary" sheet. */
 const PREVIEW_SUMMARY_COLUMNS = [
   'Client',
@@ -153,6 +160,7 @@ const PREVIEW_SUMMARY_COLUMNS = [
   'No Rule',
   'Total Points',
   'Engine Disabled',
+  KYC_COL,
 ] as const;
 
 function num(v: number | null | undefined): number | string {
@@ -209,6 +217,7 @@ function old_buildPreviewReportXlsx(preview: ComputePreview): Buffer {
       'No Rule': counts.noRule,
       'Total Points': preview.totalPoints,
       'Engine Disabled': preview.engineDisabled,
+      [KYC_COL]: kycOutlets(pointsRows),
     },
   ];
 
@@ -246,6 +255,7 @@ const PAYOUT_SUMMARY_COLUMNS = [
   'Error',
   'No Rule',
   'Total Payout (INR)',
+  KYC_COL,
 ] as const;
 
 /**
@@ -298,6 +308,7 @@ function old_buildPayoutReportXlsx(preview: ComputePreview): Buffer {
       Error: counts.error,
       'No Rule': counts.noRule,
       'Total Payout (INR)': preview.totalPayoutRupees,
+      [KYC_COL]: kycOutlets(payoutRows),
     },
   ];
 
@@ -334,6 +345,8 @@ function row(i: number, over: Partial<ComputePreviewRow> = {}): ComputePreviewRo
     target: i % 6 ? i * 2 : Number.NaN,
     reason: status === 'OK' ? undefined : `why ${i}`,
     explanation: status === 'OK' ? `@${i} = achieved × rate` : undefined,
+    // KYC gate rows (owner 2026-12-02): some SKIP rows are withheld-for-KYC (award type + rule kept).
+    ...(status === 'SKIP' && i % 4 === 1 ? { skipKind: 'KYC_NOT_APPROVED' as const } : {}),
     ...over,
   };
 }

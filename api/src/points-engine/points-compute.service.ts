@@ -20,6 +20,15 @@
  * the universe; trap #1). Rule resolution reuses the TESTED getActiveForAttachment, MEMOIZED per
  * (program × programCategory × kpiCode) so distinct segment combos — not outlets — bound the
  * query count.
+ *
+ * KYC GATE (owner decision 2026-12-02 — platform-wide, always on, every client): the engine only gives points or
+ * payouts to outlets whose owner is PAYABLE — `isPartnerPayable` (kyc/kyc-eligibility.ts): the partner's CURRENT KYC
+ * (latest submission) is APPROVED and the partner account is active + not deleted; no partner = no KYC. The outlet
+ * UNIVERSE above is unchanged (still clientId + deletedAt:null — every outlet is computed and shown); payability is
+ * batch-loaded in ONE kycSubmission query and applied AFTER the field reconcile, BEFORE totals/keys (points-compute-kyc):
+ * an OK row of a non-payable outlet becomes SKIP `KYC_NOT_APPROVED` with a plain-words reason, its amount cleared, its
+ * award type / field / rule kept (it stays in its points / payout report), and the run carries a `kycExcluded` summary.
+ * Outlet.isActive is still NOT used (imported outlets are live without KYC; re-KYC keeps it true).
  */
 
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger } from '@nestjs/common';
@@ -66,6 +75,7 @@ import {
   visibilityFactsFor,
   type VisibilityInputData,
 } from './points-engine-visibility.loader';
+import { OUTLET_PARTNER_SELECT, applyKycGate, loadOutletPayability } from './points-compute-kyc';
 
 /** The reserved non-KPI key inside a targetValues/kpiValues JSON (custom display names). */
 const NAMES_KEY = '__names';
@@ -229,6 +239,8 @@ export class PointsComputeService {
           programCategory: true,
           metro: true,
           outletType: { select: { code: true } },
+          // KYC gate (owner 2026-12-02): the owner partner's account state; its KYC is batch-loaded below.
+          ...OUTLET_PARTNER_SELECT,
         },
         orderBy: { outletCode: 'asc' },
       }),
@@ -258,10 +270,14 @@ export class PointsComputeService {
     const referencedKpiCodes = new Set<string>(activeKpiCodes);
     for (const r of salesRows) for (const k of Object.keys(normalizeValues(r.kpiValues))) referencedKpiCodes.add(k);
     for (const r of targetRows) for (const k of Object.keys(normalizeValues(r.targetValues))) referencedKpiCodes.add(k);
-    const kpiScopeRows = await this.prisma.kpiDef.findMany({
-      where: { clientId, code: { in: [...referencedKpiCodes] } },
-      select: { code: true, outletType: true, outletTypes: true, programs: true, subPrograms: true },
-    });
+    const [kpiScopeRows, payability] = await Promise.all([
+      this.prisma.kpiDef.findMany({
+        where: { clientId, code: { in: [...referencedKpiCodes] } },
+        select: { code: true, outletType: true, outletTypes: true, programs: true, subPrograms: true },
+      }),
+      // KYC gate (owner 2026-12-02): every outlet's payability in ONE kycSubmission query (no N+1).
+      loadOutletPayability(this.prisma, clientId, outlets),
+    ]);
     // kpiCode → per-outlet scope predicate; absent for unscoped (or unknown) KPIs → never SKIPs/masks, so
     // an unscoped tenant's preview is byte-identical. Uses the outlet's CURRENT attributes (D9/D10).
     const kpiScopePred = new Map<string, (o: AppliesToOutletFacets) => boolean>();
@@ -642,6 +658,14 @@ export class PointsComputeService {
       }
     }
 
+    // ── 3c. KYC gate (owner 2026-12-02 — platform-wide, always on) ──────────────────────────────────
+    // AFTER the field reconcile (so a config ERROR keeps its diagnostic and PAYOUT amounts are already in
+    // payoutRupees) and BEFORE totals / sourceKey / payoutKey: every OK row of an outlet that is not payable
+    // (isPartnerPayable — KYC APPROVED + owner active + not deleted) becomes SKIP 'KYC_NOT_APPROVED' with its
+    // reason; amounts cleared, award type / field / rule kept. Totals and both keys then exclude it on their own
+    // (they read OK rows only), as do the credit-upload export and direct credit (mapPreviewToUploadRows).
+    const kycExcluded = applyKycGate(rows, payability);
+
     // ── 4. Aggregate ────────────────────────────────────────────────────────────────────────
     const counts = { total: rows.length, ok: 0, skip: 0, error: 0, noRule: 0 };
     let totalPoints = 0;
@@ -686,6 +710,8 @@ export class PointsComputeService {
       // Present ONLY when a rule read visibility — the month's visibility setup + counts, shown on the preview so
       // an unusable setup (switched off / no scope) is loud. Absent for every run that never touches visibility.
       ...(visibilityLoad ? { visibility: summarizeVisibility(await visibilityLoad, visibilityOutletCodes) } : {}),
+      // Present only when the KYC gate withheld something — the preview shows it loudly.
+      ...(kycExcluded ? { kycExcluded } : {}),
     };
     // Deterministic key over the creditable (OK, amount>0) rows — the UI stores it and passes it back as
     // `expectedKey` on commit; commitCompute reuses this exact value so a run that changed since preview is

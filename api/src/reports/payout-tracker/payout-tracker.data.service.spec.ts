@@ -269,6 +269,35 @@ describe('PayoutTrackerDataService.buildInput', () => {
     expect(notesOf(out, 'ops', '\n')).toContain('1 outlet(s) not KYC-approved excluded: NOT_STARTED 1');
   });
 
+  it('KYC gate (owner 2026-12-02): an APPROVED outlet whose owner is inactive / removed is excluded too (engine set = tracker set); its engine KYC rows add no note', async () => {
+    const w = baseWorld();
+    w.outlets.push(
+      outletRow('IN', { partner: { ownerName: 'P IN', isActive: false, deletedAt: null } }),
+      outletRow('DL', { partner: { ownerName: 'P DL', isActive: true, deletedAt: new Date('2026-10-01T00:00:00Z') } }),
+    );
+    w.targets.push({ outletCode: 'IN', targetValues: { TOTAL: 10 } }, { outletCode: 'DL', targetValues: { TOTAL: 10 } });
+    w.monthly = preview([
+      ...w.monthly.rows,
+      row('IN', 'ADHO', { status: 'SKIP', skipKind: 'KYC_NOT_APPROVED', reason: 'Outlet owner account inactive — not paid', payoutRupees: undefined }),
+      row('DL', 'ADHO', { status: 'SKIP', skipKind: 'KYC_NOT_APPROVED', reason: 'Outlet owner account removed — not paid', payoutRupees: undefined }),
+    ]);
+    const out = await only(w);
+    expect(out.outlets.map((o) => o.code)).toEqual(['U1']);
+    const ops = notesOf(out, 'ops', '\n');
+    expect(ops).toContain('2 outlet(s) not KYC-approved excluded: OWNER_INACTIVE 1, OWNER_REMOVED 1');
+    expect(ops).not.toMatch(/paid 0|Held back: (IN|DL)/); // no double counting, no extra noisy line
+    expect(notesOf(out, 'client', '\n')).not.toMatch(/held back/);
+  });
+
+  it('KYC gate race: an engine KYC_NOT_APPROVED row for an outlet the tracker let in → that outlet is HELD BACK loudly (never a silent 0)', async () => {
+    const w = baseWorld();
+    w.monthly = preview([
+      row('U1', 'ADHO', { status: 'SKIP', skipKind: 'KYC_NOT_APPROVED', reason: 'KYC not approved (re-KYC required) — not paid; the rule would have paid ₹500', payoutRupees: undefined }),
+    ]);
+    const out = await only(w);
+    expectHeld(out, 'U1', 'Unnati', /ADHO: KYC not approved \(re-KYC required\).*KYC changed while the report was built/);
+  });
+
   it('chain: newest active assignment → reportingTo upwards; inactive/deleted = not active; cycle + depth guarded', async () => {
     const w = baseWorld();
     w.outlets.push(outletRow('C2'), outletRow('C3'));

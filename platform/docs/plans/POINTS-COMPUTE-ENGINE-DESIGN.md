@@ -315,6 +315,30 @@ no rule. Therefore: "Edit as new version" pre-fills effective-from from the SOUR
 periods in between will have no rule"; `POST /:id/publish` returns **412 `VERSION_GAP`** when such a gap starts on or
 before today (IST) unless the body says `{ confirmGap: true }` (the builder asks the author to confirm explicitly).
 
+### 3e. KYC gate — only KYC-approved outlets are paid (owner decision 2026-12-02, PLATFORM-WIDE, always on)
+
+The engine gives points / payouts ONLY to outlets whose owner is payable — the canonical `isPartnerPayable`
+(`api/src/kyc/kyc-eligibility.ts`): the partner's CURRENT KYC (latest submission; createdAt → updatedAt → id desc) is
+`APPROVED`, and the partner account is active and not deleted. No partner linked = no KYC. `Outlet.isActive` is NOT used.
+Scope: the compute engine only (preview → credit-upload export / payout report / direct credit / payout tracker) —
+credits upload, manual adjustments and visibility payouts are untouched.
+
+- The outlet universe is unchanged (every outlet is computed and shown). Payability is loaded in ONE tenant-scoped
+  `kycSubmission` query (`points-compute-kyc.ts`) and applied AFTER the credit-field reconcile, BEFORE totals / keys.
+- Every OK row of a non-payable outlet → `SKIP`, `skipKind: 'KYC_NOT_APPROVED'`, reason
+  `KYC not approved (<status in plain words>)` / `Outlet owner account inactive` / `… removed`, plus
+  `— not paid; the rule would have paid <N pts | ₹N>`. points / payoutRupees / explanation are cleared; awardType,
+  fieldId, fieldName and the rule identity are KEPT (so the row stays in its points / payout report).
+- ERROR / NO_RULE / rule-SKIP rows of a non-payable outlet are NOT relabelled — their own diagnostic stays visible
+  (they pay nothing anyway).
+- Totals, `sourceKey`, `payoutKey`, the credit-upload file and direct credit read OK rows only → they exclude it.
+- `preview.kycExcluded` (present only when something was withheld): outlets / rows / codes (capped 50) / byReason /
+  withheld points + ₹ — an amber banner near the top of the preview page; both report Summary sheets add
+  "Outlets Not Paid — KYC Not Approved".
+- Payout tracker: its own KYC gate now also excludes APPROVED outlets whose owner is inactive / removed (OWNER_INACTIVE /
+  OWNER_REMOVED in the ops note), so the engine's KYC rows only belong to excluded outlets and are ignored; one for an
+  outlet the tracker let in (KYC changed between the two reads) holds that outlet back, loudly.
+
 ---
 
 ## 4. Evaluation pipeline (fixed, documented order)

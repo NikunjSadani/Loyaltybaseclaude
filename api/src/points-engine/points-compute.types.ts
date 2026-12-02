@@ -59,9 +59,12 @@ export interface ComputePreviewRow {
   reason?: string;
   /**
    * Structured skip category — 'KPI_SCOPE' = the (outlet, KPI) pair is outside the KPI's APPLIES-TO scope (expected,
-   * nothing to fix). Consumers MUST use this, never match the reason text (a gate failReason can say anything).
+   * nothing to fix). 'KYC_NOT_APPROVED' = the rule WOULD have paid this row, but the outlet's owner is not payable
+   * (KYC not APPROVED, or the owner account is inactive / removed — `isPartnerPayable`; owner 2026-12-02): points /
+   * payoutRupees are cleared, awardType / fieldId / rule identity are KEPT (so the row stays in its points / payout
+   * report with the reason). Consumers MUST use this, never match the reason text (a gate failReason can say anything).
    */
-  skipKind?: 'KPI_SCOPE';
+  skipKind?: 'KPI_SCOPE' | 'KYC_NOT_APPROVED';
   /** One-line human explanation of the math (from the evaluator trace) for the preview report. */
   explanation?: string;
   /**
@@ -177,4 +180,25 @@ export interface ComputePreview {
   payoutKey: string;
   /** Only when a rule read visibility (design §3a): the month's visibility setup + headline counts. */
   visibility?: VisibilityPreviewSummary;
+  /**
+   * KYC gate (owner 2026-12-02): present ONLY when at least one row the rule would have paid was withheld because the
+   * outlet is not payable (KYC not APPROVED / owner inactive / removed). Shown loudly on the preview page.
+   */
+  kycExcluded?: KycExcludedSummary;
+}
+
+/** The run's outlets whose awards were withheld by the KYC gate (counts complete; `codes` capped). */
+export interface KycExcludedSummary {
+  /** Distinct outlets with at least one withheld row. */
+  outlets: number;
+  /** Withheld rows (outlet × KPI). */
+  rows: number;
+  /** Outlet codes (sorted, capped at KYC_EXCLUDED_CODES_CAP). */
+  codes: string[];
+  /** Outlet count per plain-words reason (largest first). */
+  byReason: Array<{ reason: string; outlets: number }>;
+  /** What the withheld POINTS rows would have paid (whole points) — never credited. */
+  withheldPoints: number;
+  /** What the withheld PAYOUT rows would have paid (whole INR) — never reported as payable. */
+  withheldPayoutRupees: number;
 }

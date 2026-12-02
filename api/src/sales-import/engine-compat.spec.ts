@@ -7,6 +7,7 @@
 import type { PointsRule } from '@prisma/client';
 import { evaluateRule, validateRule } from '../points-engine/points-engine.helper';
 import { PointsComputeService } from '../points-engine/points-compute.service';
+import { approvedKycFindMany, approvedOwner } from '../points-engine/points-compute-kyc.fixture-spec';
 import type { PointsRuleConfig } from '../points-engine/points-engine.types';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
 import { computeOutletKpis, type KpiAgg, type KpiDefLite } from './kpi/sales-kpi.helper';
@@ -138,7 +139,7 @@ describe('K-9 — the §9 BSC rule through the real engine, on importer-written 
       pointsRule: { findMany: jest.fn(async () => [{ kpiCode: 'BSC CASES' }]) },
       outlet: {
         findMany: jest.fn(async () =>
-          CASES.map((c) => ({ outletCode: c.code, name: c.code, programName: null, programCategory: null, metro: null, outletType: { code: c.type } }))),
+          CASES.map((c) => ({ outletCode: c.code, name: c.code, programName: null, programCategory: null, metro: null, outletType: { code: c.type }, ...approvedOwner(c.code, user.clientId) }))),
       },
       outletSalesRecord: { findMany: jest.fn(async () => ROWS) },
       outletTarget: {
@@ -148,6 +149,8 @@ describe('K-9 — the §9 BSC rule through the real engine, on importer-written 
       creditField: { findMany: jest.fn(async () => [{ id: 'f1', name: 'BSC Points', isActive: true, outletTypeAwards: { WHOLESALER: 'POINTS', SSS: 'POINTS' } }]) },
       // APPLIES-TO KPI scope lookup (points-compute D5); [] = no scoped KPI → pre-scope behaviour.
       kpiDef: { findMany: jest.fn().mockResolvedValue([]) },
+      // KYC gate (owner 2026-12-02): every owner APPROVED so the engine pays as before.
+      kycSubmission: { findMany: jest.fn(approvedKycFindMany) },
     };
     const svc = new PointsComputeService(
       prisma as never,

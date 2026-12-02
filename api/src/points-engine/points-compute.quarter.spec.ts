@@ -12,10 +12,12 @@ import { writeCreditUploadXlsx } from './points-compute-export.helper';
 import { collectXlsx } from '../exports/kinds/batch2/parity.support-spec';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
 import type { PointsRule } from '@prisma/client';
+import { approvedKycFindMany, approvedOwner } from './points-compute-kyc.fixture-spec';
 
 const mockPrisma = {
   pointsRule: { findMany: jest.fn() },
   outlet: { findMany: jest.fn() },
+  kycSubmission: { findMany: jest.fn() },
   outletSalesRecord: { findMany: jest.fn() },
   outletTarget: { findMany: jest.fn() },
   creditBatch: { findFirst: jest.fn(), count: jest.fn(), create: jest.fn(), findMany: jest.fn() },
@@ -62,7 +64,7 @@ function bscRow(partial: Partial<PointsRule> = {}): PointsRule {
   } as PointsRule;
 }
 
-const outlet = (code: string) => ({ outletCode: code, name: `Outlet ${code}`, programName: 'BSC', programCategory: null, metro: null, outletType: { code: 'WS' } });
+const outlet = (code: string) => ({ outletCode: code, name: `Outlet ${code}`, programName: 'BSC', programCategory: null, metro: null, outletType: { code: 'WS' }, ...approvedOwner(code, 'bajaj') });
 const MONTHS = ['2026-10', '2026-11', '2026-12'];
 /** per outlet: [TOTAL ach, TOTAL tgt, BSC cases] for Oct, Nov, Dec (undefined month = no row). */
 function load(data: Record<string, Array<[number, number, number] | undefined>>) {
@@ -162,6 +164,7 @@ describe('PointsComputeService — QUARTER runs', () => {
       { kpiCode: 'TOTAL', evaluationBasis: 'PERIOD_AGGREGATE' }, // a monthly rule — never part of a quarter run
     ]);
     mockPrisma.kpiDef.findMany.mockResolvedValue([]);
+    mockPrisma.kycSubmission.findMany.mockImplementation(approvedKycFindMany);
     mockPrisma.creditField.findMany.mockResolvedValue([{ id: 'cf_bsc', name: 'BSC Consistency', isActive: true, outletTypeAwards: { WS: 'POINTS' } }]);
     mockEngine.getActiveForAttachment.mockResolvedValue(bscRow());
     mockEngine.getQuarterRuleForAttachment.mockResolvedValue({ rule: bscRow() });
@@ -359,5 +362,38 @@ describe('PointsComputeService — QUARTER runs', () => {
     const p = await service.previewCompute(admin, { period: '2026-Q3' });
     expect(p.rows[0]).toMatchObject({ status: 'NO_RULE', reason: expect.stringMatching(/starts 15 Nov 2026, after the quarter began 1 Oct 2026 — back-date/) });
     expect(p.totalPoints).toBe(0);
+  });
+
+  it('KYC GATE (owner 2026-12-02): a quarter run withholds a non-payable outlet — SKIP with reason, never credited', async () => {
+    load({
+      W1: [[1000, 1000, 10], [1600, 1000, 20], [1150, 1000, 30]], // approved → 275
+      W9: [[1000, 1000, 10], [1600, 1000, 20], [1150, 1000, 30]], // same numbers, KYC pending → withheld
+    });
+    mockPrisma.kycSubmission.findMany.mockImplementation((args: { where: { partnerId: { in: string[] } } }) =>
+      Promise.resolve(
+        args.where.partnerId.in.map((partnerId) => ({
+          id: `k_${partnerId}`, partnerId, status: partnerId === 'p_W9' ? 'PENDING_GIFSY' : 'APPROVED',
+          createdAt: new Date('2026-01-01T00:00:00.000Z'), updatedAt: new Date('2026-01-01T00:00:00.000Z'),
+        })),
+      ),
+    );
+    const p = await service.previewCompute(admin, { period: '2026-Q3' });
+    const w9 = p.rows.find((r) => r.outletCode === 'W9')!;
+    expect(w9).toMatchObject({
+      status: 'SKIP', skipKind: 'KYC_NOT_APPROVED', awardType: 'POINTS', fieldId: 'cf_bsc', ruleId: 'rule_bsc_q', ruleVersion: 2,
+      reason: 'KYC not approved (awaiting Gifsy approval) — not paid; the rule would have paid 275 pts',
+    });
+    expect(w9.points).toBeUndefined();
+    expect(p.totalPoints).toBe(275);
+    expect(p.kycExcluded).toMatchObject({ outlets: 1, codes: ['W9'], withheldPoints: 275 });
+    expect(mockPrisma.kycSubmission.findMany).toHaveBeenCalledTimes(1);
+    // Credit-upload file + direct credit: W1 only.
+    const buf = await collectXlsx(async (w) => void (await writeCreditUploadXlsx(p, w)));
+    const wb = XLSX.read(buf, { type: 'buffer' });
+    const aoa = XLSX.utils.sheet_to_json<(string | number)[]>(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '' });
+    expect(aoa.slice(2).map((r) => r[0])).toEqual(['W1']);
+    await service.commitCompute(admin, { period: '2026-Q3' });
+    const [, dto] = mockCredits.createBatch.mock.calls[0];
+    expect(dto.rows.map((r: { outletId: string }) => r.outletId)).toEqual(['W1']);
   });
 });

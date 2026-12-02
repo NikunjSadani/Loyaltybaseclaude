@@ -227,8 +227,11 @@ export interface ComputePreviewRow {
   achievement?: number | null;
   target?: number | null;
   reason?: string;
-  /** Structured skip category — 'KPI_SCOPE' = outside the KPI's scope (never match the reason text). */
-  skipKind?: 'KPI_SCOPE';
+  /**
+   * Structured skip category (never match the reason text) — 'KPI_SCOPE' = outside the KPI's scope; 'KYC_NOT_APPROVED'
+   * = the rule would have paid, but the outlet's KYC is not approved / its owner account is inactive (owner 2026-12-02).
+   */
+  skipKind?: 'KPI_SCOPE' | 'KYC_NOT_APPROVED';
   explanation?: string;
   /** Quarter runs only: the credit narration naming the quarter ("Consistency bonus Oct–Dec 2026"). */
   narration?: string;
@@ -299,6 +302,16 @@ export interface ComputePreview {
     openOutletCodes: string[];
     /** Hash of the exact pending outlet set — sent back as acceptVisibilityPendingKey. */
     pendingKey: string;
+  };
+  /** KYC gate (owner 2026-12-02): present only when rows were withheld because outlets are not KYC-approved. */
+  kycExcluded?: {
+    outlets: number;
+    rows: number;
+    /** Sorted, capped (the counts are complete). */
+    codes: string[];
+    byReason: Array<{ reason: string; outlets: number }>;
+    withheldPoints: number;
+    withheldPayoutRupees: number;
   };
 }
 export interface ComputeCommitResult {

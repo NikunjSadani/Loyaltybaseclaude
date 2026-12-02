@@ -161,6 +161,17 @@ export const PREVIEW_REPORT_COLUMNS = [
   'Rule Version',
 ] as const;
 
+/**
+ * Summary column (both reports): distinct outlets in THIS report whose award was withheld by the KYC gate (owner
+ * 2026-12-02) — each such row is listed in the rows sheet as Skip with its reason.
+ */
+const KYC_EXCLUDED_COLUMN = 'Outlets Not Paid — KYC Not Approved';
+
+/** Distinct outlets of `rows` withheld by the KYC gate. */
+function kycExcludedOutlets(rows: ComputePreviewRow[]): number {
+  return new Set(rows.filter((r) => r.skipKind === 'KYC_NOT_APPROVED').map((r) => r.outletCode)).size;
+}
+
 /** Column headers of the "Summary" sheet. */
 export const PREVIEW_SUMMARY_COLUMNS = [
   'Client',
@@ -172,6 +183,7 @@ export const PREVIEW_SUMMARY_COLUMNS = [
   'No Rule',
   'Total Points',
   'Engine Disabled',
+  KYC_EXCLUDED_COLUMN,
 ] as const;
 
 function num(v: number | null | undefined): number | string {
@@ -246,6 +258,7 @@ export async function writePreviewReportXlsx(preview: ComputePreview, out: XlsxS
     'No Rule': counts.noRule,
     'Total Points': preview.totalPoints,
     'Engine Disabled': preview.engineDisabled,
+    [KYC_EXCLUDED_COLUMN]: kycExcludedOutlets(pointsRows),
   });
   await summary.end();
   return written;
@@ -279,6 +292,7 @@ export const PAYOUT_SUMMARY_COLUMNS = [
   'Error',
   'No Rule',
   'Total Payout (INR)',
+  KYC_EXCLUDED_COLUMN,
 ] as const;
 
 /**
@@ -330,6 +344,7 @@ export async function writePayoutReportXlsx(preview: ComputePreview, out: XlsxSt
     Error: counts.error,
     'No Rule': counts.noRule,
     'Total Payout (INR)': preview.totalPayoutRupees,
+    [KYC_EXCLUDED_COLUMN]: kycExcludedOutlets(payoutRows),
   });
   await summary.end();
   return written;

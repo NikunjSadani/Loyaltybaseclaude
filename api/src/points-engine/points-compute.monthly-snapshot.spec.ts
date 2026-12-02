@@ -3,10 +3,14 @@
 // monthly preview + direct-credit commit issue, the preview + commit results, the batch period, the createBatch call and
 // the prior-batch count. ONE intentional difference is normalised out (and asserted explicitly below): the active-rule
 // lookup now also SELECTS `evaluationBasis` so a monthly run can drop quarterly rules — its WHERE is unchanged.
+// KYC GATE (owner 2026-12-02): the outlet query also SELECTS the owner partner (partnerId + partner facts) and ONE
+// kycSubmission query is added — normalised out of the pinned record and asserted explicitly below. Every fixture outlet
+// has an APPROVED, active owner, so the pinned preview / commit RESULTS are unchanged.
 // Run: npx jest src/points-engine/points-compute.monthly-snapshot.spec.ts --ci
 
 import { PointsComputeService } from './points-compute.service';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
+import { approvedKycFindMany, approvedOwner } from './points-compute-kyc.fixture-spec';
 
 const admin: JwtPayload = { sub: 'u1', role: 'CLIENT_ADMIN', clientId: 'deoleo', phone: '1', name: 'A' };
 
@@ -35,7 +39,7 @@ function world() {
     pointsRule: { findMany: jest.fn(async () => [{ kpiCode: 'CASES_SOLD', evaluationBasis: 'PERIOD_AGGREGATE' }]) },
     outlet: {
       findMany: jest.fn(async () =>
-        ['O1', 'O2', 'O3'].map((c) => ({ outletCode: c, name: `Outlet ${c}`, programName: 'GOLD', programCategory: null, metro: null, outletType: { code: 'SSS' } })),
+        ['O1', 'O2', 'O3'].map((c) => ({ outletCode: c, name: `Outlet ${c}`, programName: 'GOLD', programCategory: null, metro: null, outletType: { code: 'SSS' }, ...approvedOwner(c) })),
       ),
     },
     outletSalesRecord: {
@@ -51,6 +55,7 @@ function world() {
       ]),
     },
     kpiDef: { findMany: jest.fn(async () => []) },
+    kycSubmission: { findMany: jest.fn(approvedKycFindMany) },
     creditField: { findMany: jest.fn(async () => [{ id: 'cf1', name: 'Q1 Reward', isActive: true, outletTypeAwards: { SSS: 'POINTS' } }]) },
     creditBatch: {
       findFirst: jest.fn(async () => null),
@@ -87,7 +92,14 @@ function record(w: ReturnType<typeof world>, extra: Record<string, unknown>) {
   });
   return {
     pointsRuleFindMany: ruleCalls,
-    outletFindMany: calls(w.prisma.outlet.findMany as jest.Mock),
+    outletFindMany: calls(w.prisma.outlet.findMany as jest.Mock).map((c) => {
+      const a = JSON.parse(JSON.stringify(c[0]));
+      if (a?.select) {
+        delete a.select.partnerId; // KYC gate (owner 2026-12-02) — additive, asserted below
+        delete a.select.partner;
+      }
+      return [a];
+    }),
     salesFindMany: calls(w.prisma.outletSalesRecord.findMany as jest.Mock),
     targetFindMany: calls(w.prisma.outletTarget.findMany as jest.Mock),
     kpiDefFindMany: calls(w.prisma.kpiDef.findMany as jest.Mock),
@@ -127,5 +139,15 @@ describe('MONTHLY compute — byte-identical to the pre-quarter service', () => 
     const a = (w.prisma.pointsRule.findMany as jest.Mock).mock.calls[0][0];
     // On the baseline this select is { kpiCode: true }; the new code adds evaluationBasis (to drop quarterly rules).
     expect(Object.keys(a.select).filter((k) => k !== 'evaluationBasis')).toEqual(['kpiCode']);
+  });
+
+  it('KYC gate (owner 2026-12-02): the outlet query adds the owner partner; ONE batched KYC query; approved outlets unchanged', async () => {
+    const w = world();
+    const preview = await w.svc.previewCompute(admin, { period: '2026-02' });
+    const sel = (w.prisma.outlet.findMany as jest.Mock).mock.calls[0][0].select;
+    expect(sel.partnerId).toBe(true);
+    expect(sel.partner).toEqual({ select: { clientId: true, isActive: true, deletedAt: true } });
+    expect(w.prisma.kycSubmission.findMany).toHaveBeenCalledTimes(1);
+    expect(preview.kycExcluded).toBeUndefined();
   });
 });

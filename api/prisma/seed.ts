@@ -1285,6 +1285,9 @@ async function seedDeoleoDemo() {
   // 4. CASES_SOLD achievements (OutletSalesRecord) for 2026-05 on two WHOLESALER outlets (O001, O004).
   //    Distinctive case counts (NOT in the fabricated list). A rate-2 rule → points = cases × 2
   //    (O001: 137 → 274, O004: 212 → 424). Outlets with no CASES_SOLD cell SKIP (input nullAs:'reject').
+  //    KYC gate (owner 2026-12-02): the engine pays only KYC-APPROVED outlets — O004 (seed-cp-4, APPROVED) is OK;
+  //    O001 (seed-cp-1) stays KYC-PENDING on purpose (seed-kyc-4 = the sales first-approve target), so its row is
+  //    SKIP 'KYC_NOT_APPROVED' — points-engine-compute.e2e.ts expects exactly that.
   const peSalesBatch = await prisma.salesUploadBatch.upsert({
     where: { id: 'seed-pe-sales-batch' },
     update: { month: POINTS_ENGINE_PERIOD, totalRows: 2, acceptedCount: 2 },

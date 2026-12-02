@@ -7,8 +7,9 @@ import { cookieToken } from '../helpers/write';
  * Proves the real Wave-1/2 money chain end-to-end through the FE proxy:
  *   1. POST /api/admin/points-rules           — create a DRAFT rate rule (points = CASES_SOLD × 2)
  *      POST /api/admin/points-rules/:id/publish — publish it (→ the active rule for the attachment)
- *   2. POST /api/admin/points-compute/preview — read-only compute → an OK row per seeded outlet with
- *      points = achievement × 2 (O001: 137 cases → 274 pts; from api/prisma/seed.ts fixtures).
+ *   2. POST /api/admin/points-compute/preview — read-only compute → an OK row per seeded KYC-APPROVED outlet with
+ *      points = achievement × 2 (O004: 212 cases → 424 pts; from api/prisma/seed.ts fixtures). KYC gate (owner
+ *      2026-12-02): O001's owner is seeded KYC-pending → its row is SKIP `KYC_NOT_APPROVED` with the reason.
  *   3. POST /api/admin/points-compute/commit  — direct-credit → a PENDING_CONFIRM CreditBatch; a SECOND
  *      identical commit returns the SAME batch with idempotentHit=true (no double-credit).
  *
@@ -109,18 +110,42 @@ test.describe('@clientAdmin Points Engine compute → preview → commit (idempo
         counts: { ok: number };
         totalPoints: number;
         engineDisabled: boolean;
-        rows: Array<{ outletCode: string; status: string; points?: number; achievement?: number | null }>;
+        rows: Array<{
+          outletCode: string;
+          status: string;
+          points?: number;
+          achievement?: number | null;
+          skipKind?: string;
+          reason?: string;
+        }>;
+        kycExcluded?: { outlets: number; codes: string[] };
       }>(prevJson);
 
       expect(preview.engineDisabled, 'engine must be enabled for deoleo (seed pointsEngine)').toBe(false);
       expect(preview.counts.ok, 'at least one OK compute row').toBeGreaterThanOrEqual(1);
       expect(preview.totalPoints, 'run must total > 0 points').toBeGreaterThan(0);
 
+      // KYC gate (owner 2026-12-02): only KYC-APPROVED outlets are paid. O004 (seed-cp-4) is APPROVED → OK.
+      const o4 = preview.rows.find((r) => r.outletCode === 'O004');
+      expect(o4, 'O004 must appear as a compute row').toBeTruthy();
+      expect(o4!.status, 'O004 (KYC APPROVED) must be an OK row').toBe('OK');
+      expect(o4!.achievement, 'O004 CASES_SOLD achievement (seed)').toBe(212);
+      expect(o4!.points, 'O004 points = 212 cases × rate 2').toBe(424);
+
+      // O001 (seed-cp-1) is seeded KYC-PENDING (seed-kyc-4, the sales first-approve target) → withheld, never paid,
+      // shown with its reason + counted in kycExcluded. (Should another spec have fully approved it, it is a plain OK.)
       const o1 = preview.rows.find((r) => r.outletCode === 'O001');
       expect(o1, 'O001 must appear as a compute row').toBeTruthy();
-      expect(o1!.status, 'O001 must be an OK row').toBe('OK');
       expect(o1!.achievement, 'O001 CASES_SOLD achievement (seed)').toBe(137);
-      expect(o1!.points, 'O001 points = 137 cases × rate 2').toBe(274);
+      if (o1!.status === 'OK') {
+        expect(o1!.points, 'O001 points = 137 cases × rate 2').toBe(274);
+      } else {
+        expect(o1!.status, 'O001 (KYC not approved) must be SKIP').toBe('SKIP');
+        expect(o1!.skipKind, 'O001 must be a KYC skip').toBe('KYC_NOT_APPROVED');
+        expect(o1!.reason ?? '', 'O001 reason names the KYC gate').toMatch(/^KYC not approved \(.+\) — not paid; the rule would have paid 274 pts$/);
+        expect(o1!.points, 'a withheld row carries no points').toBeUndefined();
+        expect(preview.kycExcluded?.codes ?? [], 'O001 listed in kycExcluded').toContain('O001');
+      }
 
       // ── Commit (direct-credit) → a PENDING_CONFIRM batch (money moves only on later confirm) ──
       const commit1Res = await page.request.post('/api/admin/points-compute/commit', {

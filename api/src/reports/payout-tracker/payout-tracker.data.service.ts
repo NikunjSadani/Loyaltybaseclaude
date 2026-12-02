@@ -11,7 +11,10 @@
  *     compute, and again on the engine's own `importedMonths` flag;
  *   - the points engine switched OFF (preview-only figures are money-critical — never sent);
  * KYC GATE (owner 2026-11-27): only outlets whose partner's CURRENT KYC (latest submission) is APPROVED are on the
- * report; the rest are excluded with an ops note counting them by current status.
+ * report; the rest are excluded with an ops note counting them by current status. Since 2026-12-02 an APPROVED outlet
+ * whose owner account is removed / inactive is excluded too (OWNER_REMOVED / OWNER_INACTIVE) — the same isPartnerPayable
+ * set the engine's own KYC gate uses, so the engine's KYC_NOT_APPROVED rows only ever belong to excluded outlets (and are
+ * ignored); one for an outlet the tracker let in (KYC changed between the two reads) holds that outlet back, loudly.
  * HELD BACK, not refused (owner 2026-11-27) — PER-OUTLET rule / config problems: an ERROR engine row (monthly or
  * quarterly), an OK row on a KPI the tracker has no column for, an award type that does not fit the programme (₹ PAYOUT
  * for Unnati / SAMT, POINTS for BSC), SAMT paying on ADHO / NON ADHO / FB, an Unnati TOTAL rule that is not the
@@ -200,7 +203,7 @@ export class PayoutTrackerDataService {
             id: true, outletCode: true, name: true, ownerName: true, zone: true, state: true, city: true, beat: true, metro: true,
             distributorCode: true, distributorName: true, programName: true, programCategory: true, partnerId: true,
             outletType: { select: { code: true, name: true } },
-            partner: { select: { ownerName: true } },
+            partner: { select: { ownerName: true, isActive: true, deletedAt: true } },
           },
           orderBy: { outletCode: 'asc' },
         })
@@ -234,7 +237,17 @@ export class PayoutTrackerDataService {
     const NOT_STARTED = 'NOT_STARTED';
     const excludedByStatus = new Map<string, number>();
     const outlets = masterOutlets.filter((o) => {
-      const status = (o.partnerId ? resolveEffectiveKycStatus(subsByPartner.get(o.partnerId) ?? []) : null) ?? NOT_STARTED;
+      const kycStatus = (o.partnerId ? resolveEffectiveKycStatus(subsByPartner.get(o.partnerId) ?? []) : null) ?? NOT_STARTED;
+      // Same payability as the engine's KYC gate (owner 2026-12-02 — isPartnerPayable): an APPROVED outlet whose owner
+      // account is removed / inactive is excluded too (the engine withholds its rows), so the two never disagree.
+      const status =
+        kycStatus !== 'APPROVED'
+          ? kycStatus
+          : o.partner?.deletedAt != null
+            ? 'OWNER_REMOVED'
+            : o.partner?.isActive === false
+              ? 'OWNER_INACTIVE'
+              : 'APPROVED';
       if (status === 'APPROVED') return true;
       excludedByStatus.set(status, (excludedByStatus.get(status) ?? 0) + 1);
       return false;
@@ -357,7 +370,14 @@ export class PayoutTrackerDataService {
     };
     const holdErrors = (p: ComputePreview, prefix: string) => {
       for (const r of p.rows) {
-        if (r.status !== 'ERROR' || !known.has(r.outletCode)) continue;
+        if (!known.has(r.outletCode)) continue;
+        if (r.status === 'SKIP' && r.skipKind === 'KYC_NOT_APPROVED') {
+          // The engine withheld an outlet the tracker's own KYC gate let in (its KYC / owner account changed between the
+          // two reads) — never pay it 0 silently: hold it back with the engine's reason.
+          hold(r.outletCode, `${prefix}${r.kpiCode}: ${(r.reason ?? '').trim() || 'KYC not approved'} (KYC changed while the report was built)`);
+          continue;
+        }
+        if (r.status !== 'ERROR') continue;
         hold(r.outletCode, `${prefix}${r.kpiCode} (rule ${ruleLabel(r)}): ${(r.reason ?? '').trim() || 'engine error (no message)'}`);
       }
     };

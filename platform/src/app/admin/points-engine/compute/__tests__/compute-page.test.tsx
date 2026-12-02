@@ -590,6 +590,45 @@ describe('Points Engine compute page', () => {
     await runPreview();
     await screen.findByTestId('group-SKIP');
     expect(screen.queryByTestId('skip-kpi-scope-count')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('skip-kyc-count')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('kyc-excluded')).not.toBeInTheDocument();
+  });
+
+  it('PE-C17 (KYC gate, owner 2026-12-02): withheld outlets are shown LOUDLY near the top + counted in the Skipped group', async () => {
+    const kycSkip = (code: string, reason: string): ComputePreviewRow => ({
+      outletCode: code, outletName: 'Store', kpiCode: 'CASES_SOLD', status: 'SKIP', awardType: 'POINTS', fieldId: 'cf1',
+      ruleId: 'rule_a', ruleVersion: 1, skipKind: 'KYC_NOT_APPROVED', reason,
+    });
+    previewMock.mockResolvedValue({
+      success: true,
+      data: makePreview({
+        counts: { total: 3, ok: 0, skip: 3, error: 0, noRule: 0 },
+        rows: [
+          kycSkip('OUT-1', 'KYC not approved (awaiting ASM approval) — not paid; the rule would have paid 200 pts'),
+          kycSkip('OUT-2', 'Outlet owner account inactive — not paid; the rule would have paid 100 pts'),
+          { outletCode: 'OUT-9', kpiCode: 'CASES_SOLD', status: 'SKIP', reason: 'Target is zero' },
+        ],
+        kycExcluded: {
+          outlets: 52, rows: 52, codes: ['OUT-1', 'OUT-2'],
+          byReason: [
+            { reason: 'KYC not approved (awaiting ASM approval)', outlets: 51 },
+            { reason: 'Outlet owner account inactive', outlets: 1 },
+          ],
+          withheldPoints: 300, withheldPayoutRupees: 500,
+        },
+      }),
+    });
+    render(<ComputePage />);
+    await runPreview();
+    const banner = await screen.findByTestId('kyc-excluded');
+    expect(banner).toHaveTextContent('52 outlets not paid — KYC not approved');
+    expect(banner).toHaveTextContent('300 pts and ₹500');
+    expect(within(banner).getByTestId('kyc-excluded-reasons')).toHaveTextContent('KYC not approved (awaiting ASM approval): 51 outlets');
+    expect(within(banner).getByTestId('kyc-excluded-reasons')).toHaveTextContent('Outlet owner account inactive: 1 outlet');
+    expect(within(banner).getByTestId('kyc-excluded-codes')).toHaveTextContent('OUT-1, OUT-2 … and 50 more');
+    const group = await screen.findByTestId('group-SKIP');
+    expect(await within(group).findByTestId('skip-kyc-count')).toHaveTextContent("2 not paid because the outlet's KYC is not approved");
+    expect(await within(group).findByText(/KYC not approved \(awaiting ASM approval\) — not paid/)).toBeInTheDocument();
   });
 });
 

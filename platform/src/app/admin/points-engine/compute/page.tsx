@@ -138,6 +138,8 @@ const GROUP_STYLES: Record<
 /** APPLIES-TO D5: the backend SKIPs an (outlet, KPI) pair outside the KPI's scope and flags it `skipKind: 'KPI_SCOPE'`
  *  (the row shows its reason verbatim). Structured flag only — a gate's failReason text may contain anything. */
 const isKpiScopeSkip = (r: ComputePreviewRow) => r.skipKind === 'KPI_SCOPE';
+/** KYC gate (owner 2026-12-02): an OK row withheld because the outlet is not payable (KYC not approved / owner inactive). */
+const isKycSkip = (r: ComputePreviewRow) => r.skipKind === 'KYC_NOT_APPROVED';
 
 /** ERROR / SKIP / NO_RULE non-OK groups rendered as a reasoned panel list. */
 function NonOkGroup({ status, rows }: { status: Exclude<PreviewRowStatus, 'OK'>; rows: ComputePreviewRow[] }) {
@@ -146,6 +148,8 @@ function NonOkGroup({ status, rows }: { status: Exclude<PreviewRowStatus, 'OK'>;
   const shown = rows.slice(0, ROWS_PER_GROUP);
   // The full count (shown rows are capped), so an operator sees how many skips are just the KPI scope at work.
   const scopeSkips = status === 'SKIP' ? rows.filter(isKpiScopeSkip).length : 0;
+  // KYC gate (owner 2026-12-02): rows the rule would have paid, withheld because the outlet's KYC is not approved.
+  const kycSkips = status === 'SKIP' ? rows.filter(isKycSkip).length : 0;
   return (
     <div className={`overflow-hidden rounded-xl border bg-white ${s.card}`} data-testid={`group-${status}`}>
       <div className={`flex items-center gap-2 border-b px-4 py-3 ${s.head}`}>
@@ -156,6 +160,11 @@ function NonOkGroup({ status, rows }: { status: Exclude<PreviewRowStatus, 'OK'>;
         {scopeSkips > 0 && (
           <p className="text-xs font-normal" data-testid="skip-kpi-scope-count">
             · {scopeSkips.toLocaleString('en-IN')} because the KPI doesn&apos;t apply to that outlet (KPI scope) — expected, nothing to fix
+          </p>
+        )}
+        {kycSkips > 0 && (
+          <p className="text-xs font-normal" data-testid="skip-kyc-count">
+            · {kycSkips.toLocaleString('en-IN')} not paid because the outlet&apos;s KYC is not approved
           </p>
         )}
       </div>
@@ -714,6 +723,44 @@ export default function PointsComputePage() {
                   payout report and in-portal credit stay blocked.
                 </p>
               )}
+            </div>
+          )}
+
+          {/* KYC gate (owner 2026-12-02): outlets the rule would have paid, withheld because KYC is not approved. */}
+          {preview.kycExcluded && preview.kycExcluded.outlets > 0 && (
+            <div className="flex items-start gap-3 rounded-xl border border-amber-300 bg-amber-50 p-4" data-testid="kyc-excluded" role="alert">
+              <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
+              <div className="text-xs text-amber-800">
+                <p className="text-sm font-semibold">
+                  {preview.kycExcluded.outlets.toLocaleString('en-IN')} outlet{preview.kycExcluded.outlets === 1 ? '' : 's'} not paid —
+                  KYC not approved
+                </p>
+                <p className="mt-0.5">
+                  Points and payouts go only to outlets whose KYC is approved and whose owner account is active. These outlets
+                  would have earned{' '}
+                  {[
+                    preview.kycExcluded.withheldPoints > 0 ? `${preview.kycExcluded.withheldPoints.toLocaleString('en-IN')} pts` : null,
+                    preview.kycExcluded.withheldPayoutRupees > 0 ? `₹${preview.kycExcluded.withheldPayoutRupees.toLocaleString('en-IN')}` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' and ') || 'nothing this run'}
+                  ; they are left out of the totals, the credit file, the payout report amounts and in-portal credit. Each is
+                  listed under Skipped with its reason.
+                </p>
+                <ul className="mt-1 list-disc pl-5" data-testid="kyc-excluded-reasons">
+                  {preview.kycExcluded.byReason.map((b) => (
+                    <li key={b.reason}>
+                      {b.reason}: {b.outlets.toLocaleString('en-IN')} outlet{b.outlets === 1 ? '' : 's'}
+                    </li>
+                  ))}
+                </ul>
+                <p className="mt-1 text-[11px] text-amber-700" data-testid="kyc-excluded-codes">
+                  {preview.kycExcluded.codes.join(', ')}
+                  {preview.kycExcluded.outlets > preview.kycExcluded.codes.length
+                    ? ` … and ${(preview.kycExcluded.outlets - preview.kycExcluded.codes.length).toLocaleString('en-IN')} more`
+                    : ''}
+                </p>
+              </div>
             </div>
           )}
 
