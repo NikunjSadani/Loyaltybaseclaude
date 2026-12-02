@@ -60,6 +60,9 @@ const CASES: Record<string, Array<Record<string, unknown>>> = {
   'points-credit-upload': [{ period: '2026-10' }, { period: '2026-10', program: 'Gold', kpiCode: 'TOTAL' }],
   'points-preview-report': [{ period: '2026-10' }],
   'points-payout-report': [{ period: '2026-10', program: 'Silver' }],
+  // Client-format payout report (Bajaj — owner 2026-12-02) + the internal working file (never a release).
+  'points-payout-tracker': [{ period: '2026-10' }, { period: '2026-11', expectedKey: 'pp_x', acceptVisibilityPendingKey: 'vp_x' }],
+  'points-payout-working': [{ period: '2026-10' }, { period: '2026-10', program: 'Silver' }],
   'app-installed-users': [{}, { roleGroup: 'partner' }, { roleGroup: 'sales', since: '2026-11-01' }],
   'usage-report': [
     {},

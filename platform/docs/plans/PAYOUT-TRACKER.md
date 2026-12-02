@@ -135,6 +135,18 @@ errored outlets held back with a client note · MTD provisional figures · Book4
 the email body, Indian number grouping. **Not started:** coloured header sections + conditional formatting on summary
 values (owner request, RESUME §4).
 
+## 9a. The same workbook on the Compute page — the month's payment file (owner decision 2026-12-02)
+
+For a tenant with a `payoutTracker` row (any value — pausing the email never changes the format), the Points-engine
+Compute page's **"Download payout report (Bajaj format)"** builds THIS workbook for the month chosen on Compute
+(`PayoutTrackerDataService.buildInputWithEngine` → `generateTrackerPack`, the email's own code — never re-implemented):
+export kind `points-payout-tracker`, run in the Downloads worker, file `Bajaj payout report - Nov 2026.xlsx`. Same rows,
+totals, Summary and About as the email for that month (only "Generated at" differs). It is the month's **PAYOUT
+release** under the engine's strict pay-once rule (POINTS-COMPUTE-ENGINE-DESIGN.md §3f/§3g): the month must be CLOSED in
+Sales Import, the run unfiltered, and after the first download the month is locked until a Gifsy admin voids it. The
+standard engine layout stays available as **"Download working file (internal)"** (`points-payout-working`) — never a
+payment record. Column meanings for a closed past month: see §3g of the engine design doc.
+
 ## 10. Known traps
 
 - **Staging "already-done":** a run row from an earlier (old-code) run blocks today's send. 2026-11-27: the first test

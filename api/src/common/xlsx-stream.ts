@@ -40,6 +40,13 @@ export interface XlsxStreamWriter {
   addSheet(name: string, headers: readonly string[], opts?: XlsxStreamSheetOptions): Promise<XlsxStreamSheet>;
   /** Commit everything and end the destination stream. Call exactly once. */
   finish(): Promise<void>;
+  /**
+   * Write a WHOLE, already-built workbook (bytes) as the file — for a report whose exact styled layout is produced by
+   * its own builder and must be byte-for-byte what another channel sends (e.g. the Bajaj payout tracker, also emailed).
+   * Must be the only content: no sheet before it; `finish()` after it is a no-op. Optional (writers added later may
+   * not support it — a kind that needs it refuses clearly).
+   */
+  writeWorkbook?(bytes: Buffer, rowCount: number): Promise<void>;
   /** Data rows written across all sheets. */
   readonly rowCount: number;
 }
@@ -61,7 +68,9 @@ function toCellValue(v: XlsxCell): ExcelJS.CellValue {
 const YIELD_EVERY = 500;
 
 export function createXlsxStreamWriter(dest: Writable): XlsxStreamWriter {
-  const wb = new ExcelJS.stream.xlsx.WorkbookWriter({ stream: dest, useSharedStrings: false, useStyles: false });
+  // Created lazily (on the first sheet / finish) so a prebuilt workbook (writeWorkbook) never shares the stream with it.
+  let wbInst: ExcelJS.stream.xlsx.WorkbookWriter | null = null;
+  const wb = () => (wbInst ??= new ExcelJS.stream.xlsx.WorkbookWriter({ stream: dest, useSharedStrings: false, useStyles: false }));
   let current: ExcelJS.Worksheet | null = null;
   let total = 0;
   let finished = false;
@@ -98,7 +107,7 @@ export function createXlsxStreamWriter(dest: Writable): XlsxStreamWriter {
       let sheetName = safeSheetName(name);
       for (let i = 2; usedNames.has(sheetName.toLowerCase()); i++) sheetName = safeSheetName(`${name.slice(0, 27)} (${i})`);
       usedNames.add(sheetName.toLowerCase());
-      const ws = wb.addWorksheet(sheetName);
+      const ws = wb().addWorksheet(sheetName);
       if (opts?.widths) ws.columns = headers.map((_, i) => ({ width: opts.widths?.[i] ?? 14 }));
       const headerRow = ws.addRow(headers.map((h) => cellSafe(String(h))));
       // Merges are applied while the header row is still open: exceljs' mergeCells touches every cell of the
@@ -130,7 +139,16 @@ export function createXlsxStreamWriter(dest: Writable): XlsxStreamWriter {
       if (finished) return;
       finished = true;
       if (current) current.commit();
-      await wb.commit(); // ends `dest`
+      await wb().commit(); // ends `dest`
+    },
+    async writeWorkbook(bytes, rowCount) {
+      if (finished || wbInst) throw new Error('xlsx-stream: writeWorkbook must be the only content of the file');
+      finished = true;
+      total = rowCount;
+      await new Promise<void>((resolve, reject) => {
+        dest.once('error', reject);
+        dest.end(bytes, () => resolve());
+      });
     },
   };
 }

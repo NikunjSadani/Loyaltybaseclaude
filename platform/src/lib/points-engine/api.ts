@@ -153,6 +153,9 @@ export const downloadPreviewReport = (q: { period: string; program?: string | nu
   download(`${COMPUTE}/preview-report?${computeQs(q)}`, `points-preview-${q.period}.xlsx`);
 export const downloadPayoutReport = (q: ComputeQ) =>
   download(`${COMPUTE}/payout-report?${computeQs(q)}`, `points-payout-report-${q.period}.xlsx`);
+/** Client-format tenants: the engine's standard payout layout as an INTERNAL working file (never a payment record). */
+export const downloadPayoutWorkingFile = (q: { period: string; program?: string | null; kpiCode?: string | null }) =>
+  download(`${COMPUTE}/payout-working-file?${computeQs(q)}`, `points-payout-working-file-${q.period}.xlsx`);
 
 // ── Settings ────────────────────────────────────────────────────────────────────────
 export function getSettings(clientId?: string): Promise<ApiResponse<PointsEngineSettings>> {

@@ -20,6 +20,12 @@
  * (outlet × field) an earlier live release of the period already paid — or withheld for KYC — is refused (409, the
  * message names the earlier file / batch, its date and who); otherwise it is recorded. The identical file (same run
  * key) downloads again freely. The review report is not a release.
+ *
+ * CLIENT-FORMAT payout report (owner 2026-12-02): for a tenant with a payout-tracker config (Bajaj) a MONTH run's
+ * payout report is the client's OWN workbook — the exact file the daily tracker email attaches (payout-tracker.generate,
+ * reused, never re-implemented) — kind `points-payout-tracker`; it is the period's PAYOUT release. The engine's standard
+ * payout report stays available to such tenants only as the internal WORKING FILE (`points-payout-working`), which is
+ * never a release. For every other tenant the standard payout report is unchanged.
  */
 import { ForbiddenException, type ExecutionContext } from '@nestjs/common';
 import type { JwtPayload } from '../../../common/decorators/current-user.decorator';
@@ -45,7 +51,10 @@ import {
 import type { ReleaseRoute } from '../../../points-engine/points-compute.types';
 import type { XlsxStreamWriter } from '../../../common/xlsx-stream';
 import { monthWords, parseQueryDto, serviceOf } from './kind-support';
-import { parseQuarter } from '../../../points-engine/points-engine.quarter';
+import { parseQuarter, shortMonthLabel } from '../../../points-engine/points-engine.quarter';
+import { PayoutTrackerDataService } from '../../../reports/payout-tracker/payout-tracker.data.service';
+import { generateTrackerPack } from '../../../reports/payout-tracker/payout-tracker.generate';
+import { payoutReportFormat } from '../../../reports/payout-tracker/payout-tracker.compute-switch';
 
 export interface PointsComputeParams {
   period: string;
@@ -93,7 +102,7 @@ function pointsKind(opts: {
   kind: string;
   label: string;
   /** The controller handler name — what the D-1 guard records as the route. */
-  route: 'export' | 'previewReport' | 'payoutReport';
+  route: 'export' | 'previewReport' | 'payoutReport' | 'payoutWorkingFile';
   fileName: (period: string) => string;
   write: (preview: ComputePreview, out: XlsxStreamWriter) => Promise<number>;
   requiresEngineEnabled?: boolean;
@@ -106,6 +115,8 @@ function pointsKind(opts: {
   expectedKeyOf?: (preview: ComputePreview) => string;
   /** A money RELEASE (pay a period once): checked + recorded before the file is written. */
   release?: ReleaseRoute;
+  /** The standard payout report: refused for a tenant whose payout report is its OWN format (client-tracker tenants). */
+  standardPayoutOnly?: boolean;
 }): ExportKindDef<PointsComputeParams> {
   return {
     kind: opts.kind,
@@ -120,6 +131,9 @@ function pointsKind(opts: {
     async run(ctx: ExportRunContext, p: PointsComputeParams, out: XlsxStreamWriter) {
       // Strict pay-once: a money file is built only from an UNFILTERED run (400, before any compute).
       if (opts.release) assertUnfilteredRun(p);
+      if (opts.standardPayoutOnly && (await payoutReportFormat(ctx.prisma, ctx.clientId, p.period)) === 'CLIENT_TRACKER') {
+        throw new ExportRefusedException(CLIENT_FORMAT_ONLY_MESSAGE);
+      }
       const guard = new SalesMonthClosedGuard(ctx.prisma);
       await assertMonthClosed(guard, ctx.user, p.period, opts.route);
       if (opts.requiresEngineEnabled) {
@@ -225,6 +239,113 @@ export const POINTS_PAYOUT_REPORT_KIND = pointsKind({
   requiresVisibilityAcceptance: true,
   expectedKeyOf: (p) => p.payoutKey,
   release: 'payoutReport',
+  standardPayoutOnly: true,
 });
 
-export const POINTS_COMPUTE_KINDS = [POINTS_CREDIT_UPLOAD_KIND, POINTS_PREVIEW_REPORT_KIND, POINTS_PAYOUT_REPORT_KIND];
+/** For a client-format tenant's month, the standard payout report is not the payment file. */
+export const CLIENT_FORMAT_ONLY_MESSAGE =
+  "For this client the month's payout report is the client's own format — use \"Download payout report\" on the Compute page. The standard layout is available as the internal working file (it is not a payment record).";
+
+/**
+ * The engine's standard payout report as an INTERNAL WORKING FILE (client-format tenants): for checking only — never a
+ * release, never locks the month; no money gates (it pays nobody). Same layout as the standard payout report.
+ */
+export const POINTS_PAYOUT_WORKING_KIND = pointsKind({
+  kind: 'points-payout-working',
+  label: 'Payout working file (internal)',
+  route: 'payoutWorkingFile',
+  fileName: (period) => `points-payout-working-file-${period}.xlsx`,
+  write: writePayoutReportXlsx,
+});
+
+export interface PayoutTrackerDownloadParams extends PointsComputeParams {
+  /** The tenant slug (from the requester), only to name the file ("Bajaj payout report - Nov 2026.xlsx"). */
+  clientSlug: string;
+}
+
+const titleCase = (slug: string) => slug.replace(/[-_]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()).trim() || 'Client';
+
+/**
+ * CLIENT-FORMAT payout report (Bajaj) — the exact workbook the daily tracker email attaches, for the chosen MONTH,
+ * built by the tracker's own code (PayoutTrackerDataService.buildInputWithEngine → generateTrackerPack), written as
+ * those bytes. It is the month's PAYOUT RELEASE (strict pay-once): the recorded paid pairs = the engine's OK payout
+ * rows (> ₹0) of the outlets ON the file (the tracker leaves off non-KYC outlets and held-back ones), withheld pairs =
+ * the engine's KYC-withheld payout rows. Same gates as the standard payout report: unfiltered run, month CLOSED in
+ * Sales Import (D-1 guard), expectedKey (payoutKey), pending-visibility acceptance, pay-once refusal.
+ */
+export const POINTS_PAYOUT_TRACKER_KIND: ExportKindDef<PayoutTrackerDownloadParams> = {
+  kind: 'points-payout-tracker',
+  label: 'Payout report (client format)',
+  access: POINTS_RULES_READ,
+  parseParams: (raw: unknown, user: JwtPayload) => ({ ...parse(raw), clientSlug: user.clientId }),
+  isHeavy: () => true,
+  describeParams: (p) => monthWords(p.period),
+  fileName: (p) => `${titleCase(p.clientSlug)} payout report - ${shortMonthLabel(p.period)}.xlsx`,
+  async run(ctx: ExportRunContext, p: PayoutTrackerDownloadParams, out: XlsxStreamWriter) {
+    assertUnfilteredRun(p);
+    if (parseQuarter(p.period)) throw new ExportRefusedException('The client-format payout report is a month report — pick a month.');
+    if ((await payoutReportFormat(ctx.prisma, ctx.clientId, p.period)) !== 'CLIENT_TRACKER') {
+      throw new ExportRefusedException('This client has no payout report format of its own — use the payout report.');
+    }
+    if (!out.writeWorkbook) throw new Error('points-payout-tracker: the file writer cannot take a prebuilt workbook');
+    const route = 'payoutReport';
+    const guard = new SalesMonthClosedGuard(ctx.prisma);
+    await assertMonthClosed(guard, ctx.user, p.period, route);
+
+    const compute = serviceOf(ctx, PointsComputeService);
+    const data = new PayoutTrackerDataService(ctx.prisma, compute, serviceOf(ctx, TenantSettingsService));
+    // EXACTLY the chosen month (the tracker refuses imported / future months and a switched-off engine on its own).
+    const { input, monthly } = await data.buildInputWithEngine(ctx.clientId, p.period, ctx.now);
+    PointsComputeService.assertExpectedKey(monthly.payoutKey, p.expectedKey, 'payout report');
+    await compute.refreshImportedMonths(ctx.clientId, monthly);
+    PointsComputeService.assertMoneyRunAllowed(monthly, ctx.user, p.confirmImportedMonthsKey ?? null);
+    PointsComputeService.assertVisibilityPendingAccepted(monthly, p.acceptVisibilityPendingKey ?? null);
+    // The SAME builder the email uses — built before anything is recorded (a build failure records nothing).
+    const pack = await generateTrackerPack(input, ctx.now);
+    const release = trackerReleasePreview(monthly, pack.rows.retail.map((r) => String(r.cells['Customer Code'] ?? '')));
+
+    const releaseId = await ctx.prisma.$transaction(async (tx) => {
+      await lockReleases(tx, ctx.clientId, release.period);
+      await assertNotPaidAgain(tx, ctx.user, release, 'payoutReport', (m) => new ExportRefusedException(m));
+      return recordRelease(tx, ctx.user, release, 'payoutReport', { exportRequestId: ctx.requestId ?? null });
+    });
+    const rowCount = pack.rows.retail.length + pack.rows.ws.length;
+    try {
+      await out.writeWorkbook(pack.workbook, rowCount);
+    } catch (e) {
+      if (releaseId) {
+        await voidRelease((fn) => ctx.prisma.$transaction((tx) => fn(tx as never)), ctx.user, releaseId, BUILD_FAILED_VOID_REASON, { automatic: true }).catch(
+          () => undefined,
+        );
+      }
+      throw e;
+    }
+    await PointsComputeService.recordVisibilityAcceptance(ctx.prisma, ctx.user, monthly, {
+      route,
+      entityId: ctx.requestId ?? `${ctx.clientId}:${p.period}`,
+      exportRequestId: ctx.requestId ?? null,
+    });
+    await guard.recordExport(ctx.clientId, p.period, ctx.user.sub, route);
+    return { rowCount };
+  },
+};
+
+/**
+ * The engine preview restricted to what the client-format file PAYS: OK payout rows only for the outlets on its retail
+ * sheet (non-KYC outlets and held-back outlets are not on it); KYC-withheld payout rows kept (recorded as withheld).
+ */
+export function trackerReleasePreview(monthly: ComputePreview, retailCodes: string[]): ComputePreview {
+  const onFile = new Set(retailCodes.filter(Boolean));
+  return {
+    ...monthly,
+    rows: monthly.rows.filter((r) => !(r.awardType === 'PAYOUT' && r.status === 'OK' && !onFile.has(r.outletCode))),
+  };
+}
+
+export const POINTS_COMPUTE_KINDS = [
+  POINTS_CREDIT_UPLOAD_KIND,
+  POINTS_PREVIEW_REPORT_KIND,
+  POINTS_PAYOUT_REPORT_KIND,
+  POINTS_PAYOUT_WORKING_KIND,
+  POINTS_PAYOUT_TRACKER_KIND,
+];

@@ -11,6 +11,7 @@ function make() {
     previewCompute: jest.fn().mockResolvedValue({ period: '2026-07', rows: [] }),
     describeReleases: jest.fn().mockResolvedValue(undefined),
     releasesStatus: jest.fn().mockResolvedValue(undefined),
+    payoutReportFormat: jest.fn().mockResolvedValue('STANDARD'),
   };
   const settings = { getPointsEngineFlagsUncached: jest.fn().mockResolvedValue({ enabled: true }) };
   const exportsSvc = { respond: jest.fn().mockResolvedValue({ queued: true }) };
@@ -23,7 +24,7 @@ describe('PointsComputeController — strict pay-once routes', () => {
     const { ctrl, exportsSvc } = make();
     const res = {} as never;
     await expect(ctrl.export(user, { period: '2026-07', program: 'GOLD' }, res)).rejects.toThrow(new BadRequestException(UNFILTERED_ONLY_MESSAGE));
-    expect(() => ctrl.payoutReport(user, { period: '2026-07', kpiCode: 'K' }, res)).toThrow(BadRequestException);
+    await expect(ctrl.payoutReport(user, { period: '2026-07', kpiCode: 'K' }, res)).rejects.toBeInstanceOf(BadRequestException);
     expect(exportsSvc.respond).not.toHaveBeenCalled();
     // The review report of a filtered run is allowed.
     await ctrl.previewReport(user, { period: '2026-07', program: 'GOLD' }, res);
@@ -38,6 +39,18 @@ describe('PointsComputeController — strict pay-once routes', () => {
     expect(await ctrl.preview(user, { period: '2026-07' })).not.toHaveProperty('releases');
     compute.describeReleases.mockResolvedValue({ items: [{ id: 'r1' }], refused: {} });
     expect(await ctrl.preview(user, { period: '2026-07' })).toMatchObject({ releases: { items: [{ id: 'r1' }] } });
+    expect(await ctrl.preview(user, { period: '2026-07' })).not.toHaveProperty('payoutReportFormat'); // standard tenant: unchanged
+  });
+
+  it('client-format tenant (Bajaj): the payout report route queues the client workbook kind; preview says so; working file route', async () => {
+    const { ctrl, compute, exportsSvc } = make();
+    compute.payoutReportFormat.mockResolvedValue('CLIENT_TRACKER');
+    await ctrl.payoutReport(user, { period: '2026-11' }, {} as never);
+    expect(exportsSvc.respond).toHaveBeenLastCalledWith({}, user, 'points-payout-tracker', { period: '2026-11' });
+    expect(compute.payoutReportFormat).toHaveBeenCalledWith('bajaj', '2026-11');
+    expect(await ctrl.preview(user, { period: '2026-11' })).toMatchObject({ payoutReportFormat: 'CLIENT_TRACKER' });
+    await ctrl.payoutWorkingFile(user, { period: '2026-11' }, {} as never);
+    expect(exportsSvc.respond).toHaveBeenLastCalledWith({}, user, 'points-payout-working', { period: '2026-11' });
   });
 
   it('releases/status refreshes the panel (empty when the period has no release)', async () => {

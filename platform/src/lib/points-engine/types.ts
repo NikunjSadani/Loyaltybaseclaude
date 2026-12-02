@@ -333,7 +333,11 @@ export interface ComputePreview {
     }>;
     refused: Partial<Record<ReleaseRoute, string>>;
   };
+  /** 'CLIENT_TRACKER' = the payout report is the client's own workbook (the tracker email's file); absent = standard. */
+  payoutReportFormat?: PayoutReportFormat;
 }
+/** Set only for a tenant whose MONTH payout report is its own format (Bajaj — the payout-tracker workbook). */
+export type PayoutReportFormat = 'CLIENT_TRACKER';
 /** The three engine money paths. */
 export type ReleaseRoute = 'creditUpload' | 'payoutReport' | 'directCredit';
 export interface ComputeCommitResult {

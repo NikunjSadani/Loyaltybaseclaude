@@ -50,8 +50,16 @@ export class PointsComputeController {
     });
     // Pay a period once (owner 2026-12-02): the period's earlier releases + the exact refusal each money path would
     // get for THIS run — shown before any click. Attached here (not in previewCompute) so internal callers stay lean.
-    const releases = await this.compute.describeReleases(user, preview);
-    return releases ? { ...preview, releases } : preview;
+    const [releases, payoutFormat] = await Promise.all([
+      this.compute.describeReleases(user, preview),
+      this.compute.payoutReportFormat(user.clientId, dto.period),
+    ]);
+    // Client-format tenants (Bajaj, month runs) get `payoutReportFormat: 'CLIENT_TRACKER'`; others are byte-identical.
+    return {
+      ...preview,
+      ...(releases ? { releases } : {}),
+      ...(payoutFormat === 'CLIENT_TRACKER' ? { payoutReportFormat: payoutFormat } : {}),
+    };
   }
 
   /**
@@ -154,8 +162,22 @@ export class PointsComputeController {
   @Roles('GIFSY_ADMIN', 'CLIENT_ADMIN')
   @RequirePermission('points_rules:read')
   @UseGuards(SalesMonthClosedGuard) // D-1: 409 while the month is OPEN in Sales Import (inert unless features.salesImport)
-  payoutReport(@CurrentUser() user: JwtPayload, @Query() q: PreviewComputeDto, @Res({ passthrough: true }) res: Response) {
+  async payoutReport(@CurrentUser() user: JwtPayload, @Query() q: PreviewComputeDto, @Res({ passthrough: true }) res: Response) {
     assertUnfilteredRun(q); // strict pay-once: immediate 400 before anything is queued (re-checked when built)
-    return this.exports.respond(res, user, 'points-payout-report', q);
+    // A client-format tenant's MONTH payout report is the client's own workbook (the tracker email's attachment).
+    const format = await this.compute.payoutReportFormat(user.clientId, q.period);
+    return this.exports.respond(res, user, format === 'CLIENT_TRACKER' ? 'points-payout-tracker' : 'points-payout-report', q);
+  }
+
+  /**
+   * GET /v1/admin/points-compute/payout-working-file — the engine's standard payout layout as an INTERNAL working file
+   * (client-format tenants): for checking only — never a payment record, never locks the month.
+   */
+  @Get('payout-working-file')
+  @Roles('GIFSY_ADMIN', 'CLIENT_ADMIN')
+  @RequirePermission('points_rules:read')
+  @UseGuards(SalesMonthClosedGuard) // D-1: 409 while the month is OPEN in Sales Import (inert unless features.salesImport)
+  payoutWorkingFile(@CurrentUser() user: JwtPayload, @Query() q: PreviewComputeDto, @Res({ passthrough: true }) res: Response) {
+    return this.exports.respond(res, user, 'points-payout-working', q);
   }
 }

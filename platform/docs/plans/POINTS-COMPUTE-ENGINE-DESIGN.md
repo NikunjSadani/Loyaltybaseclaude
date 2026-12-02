@@ -385,6 +385,36 @@ One payment per period. The engine has three money paths — **in-portal credit*
   payout-report area says: "Downloading the payout report records it as this period's payment. Send it for approval only
   when the data is final; to correct it later a Gifsy admin must void it."
 
+### 3g. Client-format payout report — Bajaj (owner decision 2026-12-02, TENANT-SCOPED)
+
+- **Switch:** a tenant with a `payoutTracker` ProgramSetting row (any object value — enabled or paused; Bajaj today)
+  downloads its OWN workbook as the payout report for a MONTH run; every other tenant (Deoleo: no row) and every quarter
+  run keep the standard payout report, unchanged (`payout-tracker.compute-switch.ts`). The preview route adds
+  `payoutReportFormat: 'CLIENT_TRACKER'` only for such tenants.
+- **File:** `GET /v1/admin/points-compute/payout-report` queues export kind `points-payout-tracker` (Downloads worker),
+  which runs `PayoutTrackerDataService.buildInputWithEngine(clientId, <chosen month>, now)` → `generateTrackerPack` — the
+  exact builder the daily tracker email uses — and writes those bytes (`XlsxStreamWriter.writeWorkbook`, additive: a
+  prebuilt workbook as the whole file). Same sheets / rows / totals as the email for that month (only "Generated at").
+  Filename `Bajaj payout report - Nov 2026.xlsx`.
+- **Release:** it is the month's PAYOUT release (§3f, strict). Recorded paid pairs = the engine's OK payout rows (> ₹0)
+  of the outlets ON the file's retail sheet (the tracker leaves off non-KYC outlets and outlets held back for a data
+  check); withheld = the engine's KYC-withheld payout rows. Gates = the standard payout report's: unfiltered, month
+  CLOSED (D-1 guard), expectedKey (payoutKey), pending-visibility acceptance, pay-once refusal; the tracker itself refuses
+  imported / future months and a switched-off engine. A failed write auto-voids the record.
+- **Standard report for these tenants:** the `points-payout-report` kind refuses a client-format tenant's month (it is
+  not their payment file); the same layout is offered as **"Download working file (internal)"**
+  (`GET …/payout-working-file`, kind `points-payout-working`) — for checking only: never a release, no money gates.
+- **Closed past month — column meanings** (the tracker was built for the current month):
+  - Status / About: a CLOSED month prints "FINAL — <month> is closed." (never the PROVISIONAL banner); "Sales up to"
+    = that month's last invoice day.
+  - Targets / achievements / Ach % / WOA / ECO, visibility status + WORKING, Last month ₹ (= the month before the chosen
+    one), payouts / points / Gifsy Approval, the quarterly bonus (only in a quarter-end month): all read THAT month — no
+    meaning change.
+  - **Sales chain (SM / ASM / SO / ISR names + HQs) = TODAY's assignments**, not the month's (the tracker has no
+    as-of-date chain). For a recent month this matches; after a re-assignment it shows the new owner.
+  - **KYC = current status** ("Only outlets whose KYC is currently approved") — same rule as the engine's KYC gate.
+  Not changed (shared code; owner to decide if the chain should be as-of month end).
+
 ---
 
 ## 4. Evaluation pipeline (fixed, documented order)

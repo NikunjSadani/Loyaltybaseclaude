@@ -192,6 +192,11 @@ export interface ComputePreview {
   kycExcluded?: KycExcludedSummary;
   /** Pay-a-period-once: the period's earlier releases (set by the preview route only; see ComputeReleasesView). */
   releases?: ComputeReleasesView;
+  /**
+   * Set by the preview route ONLY for a tenant whose MONTH payout report is its own format (payout-tracker config —
+   * Bajaj): the payout report download is then the client's workbook; the standard layout is the internal working file.
+   */
+  payoutReportFormat?: 'CLIENT_TRACKER';
 }
 
 /** The three engine money paths (points-compute-releases.ts — a period is paid once). */

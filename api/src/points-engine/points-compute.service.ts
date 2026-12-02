@@ -89,6 +89,7 @@ import {
   type RunFacts,
 } from './points-compute-releases';
 import type { ComputeReleasesView } from './points-compute.types';
+import { payoutReportFormat, type PayoutReportFormat } from '../reports/payout-tracker/payout-tracker.compute-switch';
 
 /** The reserved non-KPI key inside a targetValues/kpiValues JSON (custom display names). */
 const NAMES_KEY = '__names';
@@ -1091,6 +1092,11 @@ export class PointsComputeService {
       payout: { key: q.payoutKey, run: some(q.paysPayout) },
     };
     return describeReleases(this.prisma, user, facts);
+  }
+
+  /** Which payout report this tenant's run downloads: the client's own (tracker tenants, month runs) or the standard one. */
+  payoutReportFormat(clientId: string, period: string): Promise<PayoutReportFormat> {
+    return payoutReportFormat(this.prisma, clientId, period);
   }
 
   /** GIFSY ADMIN: void a credit-upload / payout-report release that was never uploaded / sent (reason required, audited). */

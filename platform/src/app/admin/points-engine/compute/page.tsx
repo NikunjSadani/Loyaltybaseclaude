@@ -36,6 +36,7 @@ import {
   commitCompute,
   downloadExport,
   downloadPayoutReport,
+  downloadPayoutWorkingFile,
   downloadPreviewReport,
   previewCompute,
   releasesStatus,
@@ -444,6 +445,7 @@ export default function PointsComputePage() {
   const fileAction = useDownloadAction();
   const reportAction = useDownloadAction();
   const payoutAction = useDownloadAction();
+  const workingAction = useDownloadAction();
   const [exportMsg, setExportMsg] = useState<string | null>(null);
   const showOutcome = (out: DownloadOutcome | null, doneMsg: string) => {
     if (out?.kind === 'downloaded') setExportMsg(doneMsg);
@@ -453,6 +455,7 @@ export default function PointsComputePage() {
     fileAction.reset();
     reportAction.reset();
     payoutAction.reset();
+    workingAction.reset();
   };
 
   // COMMIT (direct credit)
@@ -528,6 +531,13 @@ export default function PointsComputePage() {
     if (out && out.kind !== 'error') void refreshReleases();
   };
 
+  /** Client-format tenants: the standard payout layout, for checking only — never a payment record (no release). */
+  const handleWorkingFile = async () => {
+    if (!applied || workingAction.blocked) return;
+    setExportMsg(null);
+    showOutcome(await workingAction.run(() => downloadPayoutWorkingFile(applied)), 'Working file downloaded (internal — not a payment record).');
+  };
+
   const handleCommit = async () => {
     if (!applied || committing) return;
     setCommitting(true);
@@ -591,6 +601,9 @@ export default function PointsComputePage() {
   const hasAnyPayoutRows = (preview?.rows ?? []).some((r) => r.awardType === 'PAYOUT') || (preview?.kycExcluded?.withheldPayoutRupees ?? 0) > 0;
   // Pay a period once: the exact message the server would refuse each money path with (absent = allowed).
   const refused = releases?.refused ?? {};
+  // The client's own payout report (Bajaj: the payout-tracker workbook) — only for client-format tenants' month runs.
+  const clientFormat = preview?.payoutReportFormat === 'CLIENT_TRACKER';
+  const clientFormatName = preview?.clientId === 'bajaj' ? 'Bajaj' : 'client';
   // STRICT pay-once: money (credit file, payout report, in-portal credit) is released only from an UNFILTERED run.
   const runFiltered = !!(applied?.program || applied?.kpiCode);
   const UNFILTERED_ONLY = 'To pay a period, run it for all programmes and KPIs at once — a period is paid only once.';
@@ -1162,7 +1175,17 @@ export default function PointsComputePage() {
                     className="inline-flex items-center gap-2 rounded-xl border border-gray-300 px-4 py-2.5 text-sm font-medium text-gray-700 transition hover:bg-gray-50 disabled:opacity-40"
                   >
                     {payoutAction.busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Wallet className="h-4 w-4" />}
-                    {downloadButtonLabel(payoutAction, 'Download payout report')}
+                    {downloadButtonLabel(payoutAction, clientFormat ? `Download payout report (${clientFormatName} format)` : 'Download payout report')}
+                  </button>
+                )}
+                {hasAnyPayoutRows && clientFormat && (
+                  <button
+                    onClick={() => void handleWorkingFile()}
+                    disabled={workingAction.blocked || filtersChanged}
+                    className="inline-flex items-center gap-2 rounded-xl border border-gray-300 px-4 py-2.5 text-sm font-medium text-gray-700 transition hover:bg-gray-50 disabled:opacity-40"
+                  >
+                    {workingAction.busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileSpreadsheet className="h-4 w-4" />}
+                    {downloadButtonLabel(workingAction, 'Download working file (internal)')}
                   </button>
                 )}
               </div>
@@ -1172,9 +1195,21 @@ export default function PointsComputePage() {
                   {UNFILTERED_ONLY} This filtered run can be reviewed (download the review report) but not paid.
                 </p>
               )}
+              {hasAnyPayoutRows && clientFormat && (
+                <div className="space-y-1 text-xs text-gray-500" data-testid="payout-client-format-note">
+                  <p>
+                    <strong>Payout report ({clientFormatName} format)</strong> — the client&apos;s own workbook: the same file the
+                    daily payout-tracker email attaches, built for {monthLabel(applied.period)} (KYC-approved outlets only).
+                  </p>
+                  <p>
+                    <strong>Working file (internal)</strong> — the engine&apos;s standard payout layout, for checking only. It is not a
+                    payment record and does not lock the month.
+                  </p>
+                </div>
+              )}
               {hasAnyPayoutRows && (
                 <p className="text-xs text-gray-500" data-testid="payout-report-lock-note">
-                  Downloading the payout report records it as this period&apos;s payment. Send it for approval only when the
+                  Downloading the payout report{clientFormat ? ` (${clientFormatName} format)` : ''} records it as this period&apos;s payment. Send it for approval only when the
                   data is final; to correct it later a Gifsy admin must void it. (A report where every payout is held back
                   for KYC pays nobody and is not recorded.) The engine itself never pays out — the final payment status is
                   uploaded through your existing payout flow.
@@ -1188,6 +1223,7 @@ export default function PointsComputePage() {
               <DownloadActionStatus action={fileAction} />
               <DownloadActionStatus action={reportAction} />
               <DownloadActionStatus action={payoutAction} />
+              <DownloadActionStatus action={workingAction} />
             </div>
 
             {/* Direct credit */}

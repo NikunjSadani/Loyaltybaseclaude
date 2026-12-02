@@ -22,6 +22,7 @@ import {
   downloadPayoutReport,
   voidRelease,
   releasesStatus,
+  downloadPayoutWorkingFile,
 } from '@/lib/points-engine/api';
 import type { ComputePreview, ComputeCommitResult, ComputePreviewRow } from '@/lib/points-engine/types';
 import { latestEndedQuarterKey } from '@/lib/points-engine/types';
@@ -34,6 +35,7 @@ vi.mock('@/lib/points-engine/api', () => ({
   downloadPayoutReport: vi.fn(),
   voidRelease: vi.fn(),
   releasesStatus: vi.fn(),
+  downloadPayoutWorkingFile: vi.fn(),
 }));
 
 // next/link → a plain anchor so href is assertable.
@@ -59,6 +61,7 @@ const reportMock = downloadPreviewReport as unknown as ReturnType<typeof vi.fn>;
 const payoutReportMock = downloadPayoutReport as unknown as ReturnType<typeof vi.fn>;
 const voidMock = voidRelease as unknown as ReturnType<typeof vi.fn>;
 const releasesMock = releasesStatus as unknown as ReturnType<typeof vi.fn>;
+const workingMock = downloadPayoutWorkingFile as unknown as ReturnType<typeof vi.fn>;
 
 /** A preview.visibility block (§3a) — defaults: available, nothing pending, no exceptions. */
 function vis(over: Partial<NonNullable<ComputePreview['visibility']>> = {}): NonNullable<ComputePreview['visibility']> {
@@ -878,5 +881,38 @@ describe('PE-K: KYC gate + pay a period once (owner 2026-12-02)', () => {
     await runPreview();
     await screen.findByTestId('period-releases');
     expect(screen.queryByTestId('release-void-open')).not.toBeInTheDocument();
+  });
+});
+
+describe('PE-B: client-format payout report (Bajaj, owner 2026-12-02)', () => {
+  const payRow: ComputePreviewRow = { outletCode: 'P1', kpiCode: 'VIS', status: 'OK', awardType: 'PAYOUT', fieldId: 'fp', payoutRupees: 500 };
+
+  it('PE-B1: a client-format tenant gets "Download payout report (Bajaj format)" + "Download working file (internal)" with one-line explanations', async () => {
+    previewMock.mockResolvedValue({
+      success: true,
+      data: makePreview({ clientId: 'bajaj', rows: [payRow], totalPayoutRupees: 500, payoutReportFormat: 'CLIENT_TRACKER' }),
+    });
+    workingMock.mockResolvedValue({ kind: 'downloaded', fileName: 'w.xlsx' });
+    render(<ComputePage />);
+    await runPreview();
+    expect(await screen.findByRole('button', { name: /Download payout report \(Bajaj format\)/ })).toBeInTheDocument();
+    const working = screen.getByRole('button', { name: /Download working file \(internal\)/ });
+    const note = screen.getByTestId('payout-client-format-note');
+    expect(note).toHaveTextContent('the same file the daily payout-tracker email attaches');
+    expect(note).toHaveTextContent('It is not a payment record and does not lock the month.');
+    // The lock copy names the Bajaj-format report (the first button) only.
+    expect(screen.getByTestId('payout-report-lock-note')).toHaveTextContent("Downloading the payout report (Bajaj format) records it as this period's payment.");
+    fireEvent.click(working);
+    await waitFor(() => expect(workingMock).toHaveBeenCalledTimes(1));
+    expect(releasesMock).not.toHaveBeenCalled(); // the working file is never a release → nothing to refresh
+  });
+
+  it('PE-B2: a standard tenant (Deoleo) keeps "Download payout report" and has no working-file button', async () => {
+    previewMock.mockResolvedValue({ success: true, data: makePreview({ rows: [payRow], totalPayoutRupees: 500 }) });
+    render(<ComputePage />);
+    await runPreview();
+    expect(await screen.findByRole('button', { name: /^Download payout report$/ })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /working file/ })).not.toBeInTheDocument();
+    expect(screen.queryByTestId('payout-client-format-note')).not.toBeInTheDocument();
   });
 });

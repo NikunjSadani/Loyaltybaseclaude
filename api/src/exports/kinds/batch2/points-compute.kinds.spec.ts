@@ -376,6 +376,8 @@ function setup(p: ComputePreview, opts: { engineEnabled?: boolean } = {}) {
   const settings = { getPointsEngineFlagsUncached: jest.fn().mockResolvedValue({ enabled: opts.engineEnabled ?? true }) };
   const prisma = {
     client: { findUnique: jest.fn().mockResolvedValue({ features: {}, status: 'ACTIVE' }) },
+    // Client-format payout report switch (owner 2026-12-02): no payoutTracker row → the standard payout report.
+    programSetting: { findUnique: jest.fn().mockResolvedValue(null) },
     salesImportApply: { findFirst: jest.fn().mockResolvedValue(null) },
     salesMonthStatus: { findUnique: jest.fn().mockResolvedValue(null) },
     auditLog: { create: jest.fn().mockResolvedValue({}), findMany: jest.fn().mockResolvedValue([]), findFirst: jest.fn().mockResolvedValue(null) },

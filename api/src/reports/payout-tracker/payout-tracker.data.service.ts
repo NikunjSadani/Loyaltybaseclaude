@@ -155,6 +155,14 @@ export class PayoutTrackerDataService {
   ) {}
 
   async buildInput(clientId: string, month: string, now: Date = new Date()): Promise<TrackerBuild> {
+    return (await this.buildInputWithEngine(clientId, month, now)).input;
+  }
+
+  /**
+   * buildInput + the engine's monthly preview it was built from. The Compute page's Bajaj-format payout report (owner
+   * 2026-12-02) records its pay-once RELEASE from exactly these engine rows, restricted to the outlets on the file.
+   */
+  async buildInputWithEngine(clientId: string, month: string, now: Date = new Date()): Promise<{ input: TrackerBuild; monthly: ComputePreview }> {
     if (!MONTH_RE.test(month ?? '')) throw new BadRequestException(`Payout tracker: month must be YYYY-MM (got "${month}").`);
     if (month > istMonthKey(now)) throw new BadRequestException(`Payout tracker: ${monthLong(month)} is a future month.`);
 
@@ -724,7 +732,7 @@ export class PayoutTrackerDataService {
     const clientName =
       (typeof branding.displayName === 'string' && branding.displayName.trim()) || client?.internalName?.trim() || clientId;
 
-    return {
+    const input: TrackerBuild = {
       clientName,
       month,
       monthLabel: monthLong(month),
@@ -737,6 +745,7 @@ export class PayoutTrackerDataService {
       notes,
       ...(bonusNote ? { bonusNote } : {}),
     };
+    return { input, monthly };
   }
 }
 

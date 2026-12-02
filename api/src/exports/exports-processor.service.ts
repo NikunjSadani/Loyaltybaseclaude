@@ -74,6 +74,14 @@ export function abortableWriter(inner: XlsxStreamWriter, abortedBy: () => Error 
       check();
       await inner.finish();
     },
+    ...(inner.writeWorkbook
+      ? {
+          async writeWorkbook(bytes: Buffer, rowCount: number) {
+            check();
+            await inner.writeWorkbook!(bytes, rowCount);
+          },
+        }
+      : {}),
   };
 }
 
