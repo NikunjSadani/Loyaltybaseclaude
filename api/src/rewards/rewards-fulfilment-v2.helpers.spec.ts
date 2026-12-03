@@ -361,7 +361,9 @@ describe('template v2 — New Status drop-down + Read me, read back from the wor
     expect(dvs[0].sqref).toBe(`${statusCol}2:${statusCol}${n + 1}`);
     expect(dvs[0].tag).toMatch(/type="list"/);
     expect(dvs[0].tag).toMatch(/errorStyle="warning"/);
-  });
+    // The 2000-row workbook build + XML read-back takes a few seconds alone but exceeded the 30 s default under the
+    // full-suite pre-push load (2026-12-03) — generous timeout, the assertion is about the range, not speed.
+  }, 120_000);
 
   it('the list holds the statuses; the warning says "In transit" and any capitals are accepted (click Yes)', async () => {
     const wb = new ExcelJS.Workbook();
