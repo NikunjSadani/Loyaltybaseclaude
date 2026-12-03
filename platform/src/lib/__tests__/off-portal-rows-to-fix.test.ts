@@ -5,12 +5,14 @@
  *      number), in row order, + a LAST "Problem" column naming the row + its errors; sheet 1 is FIRST (upload reads it)
  *  R2: a reported row that is not in the file is NOT dropped — listed with its Outlet ID, counted in notFoundInFile
  *  R3: sheet 2 = one line per (warning, row), grouped in the preview's category order, with notes + ₹ amount
- *  R4: formula-like text is neutralised; formulas are not copied (their value is)
+ *  R4: text copied exactly (never a formula, no apostrophe); formulas not copied (their value is)
+ *  R6: "+91 …" phone text + "- paid" narration round-trip unchanged
+ *  R7: sha256Hex (the file-changed-since-preview guard)
  *  R5: no file sheet → a clear error (the caller shows it)
  */
 import * as XLSX from 'xlsx';
 import { describe, it, expect } from 'vitest';
-import { buildRowsToFixWorkbook, ERRORS_SHEET, PROBLEM_HEADER, rowsToFixFileName, WARNINGS_SHEET } from '../off-portal-rows-to-fix';
+import { buildRowsToFixWorkbook, ERRORS_SHEET, PROBLEM_HEADER, rowsToFixFileName, sha256Hex, WARNINGS_SHEET } from '../off-portal-rows-to-fix';
 import type { OffPortalPreview, OffPortalPreviewRow } from '../off-portal-payments';
 
 const HEADER = ['Outlet ID', 'Outlet name', 'PAN', 'Amount (₹)', 'Payment date', 'UTR / reference', 'Payment type (Incentive / Visibility)', 'Cash or Gift'];
@@ -101,7 +103,7 @@ describe('buildRowsToFixWorkbook', () => {
     expect(s2[2][15]).toBe('Counts under portal PAN ABCDE1234F');
   });
 
-  it('R4: formula-like text is neutralised and formulas are not copied', () => {
+  it('R4: text is copied EXACTLY (stored as text, never a formula, no apostrophe); formulas are not copied, their value is', () => {
     const ws = XLSX.utils.aoa_to_sheet([HEADER, ['=HYPERLINK("x")', 'Two', '', 0, 46336, '', 'Incentive', 'Cash']]);
     ws['D2'] = { t: 'n', v: 2500, f: 'SUM(1,2)' };
     const wb0 = XLSX.utils.book_new();
@@ -109,9 +111,25 @@ describe('buildRowsToFixWorkbook', () => {
     const file = XLSX.write(wb0, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
     const r = buildRowsToFixWorkbook(file, preview({ invalid: [{ rowNumber: 2, outletCode: '=HYPERLINK("x")', outletName: 'Two', errors: ['UTR required'] }] }));
     const out = read(r.workbook).Sheets[ERRORS_SHEET];
-    expect(out['A2'].v).toBe('\'=HYPERLINK("x")');
+    expect(out['A2'].v).toBe('=HYPERLINK("x")');
+    expect(out['A2'].t).toBe('s');
+    expect(out['A2'].f).toBeUndefined();
     expect(out['D2'].v).toBe(2500);
     expect(out['D2'].f).toBeUndefined();
+  });
+
+  it('R6: a "+91 …" phone stored as text and a "- paid" narration come back unchanged (re-upload safe)', () => {
+    const ws = XLSX.utils.aoa_to_sheet([[...HEADER, 'Phone', 'Narration'], ['D2', 'Two', '', 2000, 46337, '', 'Incentive', 'Cash', '+91 98765 43210', '- paid']]);
+    const wb0 = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb0, ws, 'P');
+    const file = XLSX.write(wb0, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+    const r = buildRowsToFixWorkbook(file, preview({ invalid: [{ rowNumber: 2, outletCode: 'D2', outletName: 'Two', errors: ['UTR required'] }] }));
+    const s1 = aoa(read(r.workbook), ERRORS_SHEET);
+    expect(s1[1].slice(8, 10)).toEqual(['+91 98765 43210', '- paid']);
+  });
+
+  it('R7: sha256Hex matches a known digest', async () => {
+    expect(await sha256Hex(new TextEncoder().encode('abc').buffer as ArrayBuffer)).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
   });
 
   it('R5: a file without a sheet → clear error; file name helper', () => {

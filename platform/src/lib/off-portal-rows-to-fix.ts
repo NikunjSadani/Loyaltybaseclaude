@@ -38,14 +38,23 @@ const rupees = (paise: string) => {
   return `${neg ? '-' : ''}${(a / BigInt(100)).toString()}.${(a % BigInt(100)).toString().padStart(2, '0')}`;
 };
 
-/** Copy one source cell (value + type + number format), never a formula; strings are formula-injection safe. */
+/**
+ * Copy one source cell EXACTLY (value + type + number format) so the re-upload reads the same value — never a formula
+ * (its computed value is kept). Text is NOT apostrophe-prefixed: a stored text cell (t:'s') is never evaluated by
+ * Excel, and a prefix would become part of the value on re-upload (e.g. a "+91 …" phone would then fail validation).
+ */
 function copyCell(src: XLSX.CellObject | undefined): XLSX.CellObject | undefined {
   if (!src || src.v === undefined || src.v === null || src.v === '') return undefined;
   const out: XLSX.CellObject = { t: src.t, v: src.v };
   if (src.z) out.z = src.z;
-  if (typeof out.v === 'string') out.v = cellSafe(out.v);
   if (out.t === 'd' || out.t === 'n' || out.t === 'b' || out.t === 's' || out.t === 'e') return out;
-  return { t: 's', v: cellSafe(String(src.w ?? src.v)) };
+  return { t: 's', v: String(src.w ?? src.v) };
+}
+
+/** sha256 hex of the bytes — compared with the preview's fileSha256 so a file changed on disk is refused. */
+export async function sha256Hex(bytes: ArrayBuffer): Promise<string> {
+  const d = await crypto.subtle.digest('SHA-256', bytes);
+  return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 export function buildRowsToFixWorkbook(fileBytes: ArrayBuffer, preview: OffPortalPreview): RowsToFixResult {

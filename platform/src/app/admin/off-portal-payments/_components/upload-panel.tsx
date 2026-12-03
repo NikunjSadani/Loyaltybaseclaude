@@ -30,7 +30,7 @@ import {
   type OffPortalPreviewRow,
 } from '@/lib/off-portal-payments';
 import { ErrorBlock, inputCls } from '../../fund/_components/fund-ui';
-import { buildRowsToFixWorkbook, rowsToFixFileName } from '@/lib/off-portal-rows-to-fix';
+import { buildRowsToFixWorkbook, rowsToFixFileName, sha256Hex } from '@/lib/off-portal-rows-to-fix';
 import { downloadBlob } from '@/lib/download';
 
 const LOST_REPLY_NOTE =
@@ -236,7 +236,10 @@ export function OffPortalUploadPanel({ onRecorded }: { onRecorded: () => void })
             <ErrorBlock message="No row in this file can be recorded — fix the errors below and preview again." />
           )}
 
-          {preview.categories.length > 0 && file && <RowsToFixDownload file={file} preview={preview} />}
+          {preview.categories.length > 0 && file && (
+            // Remount (fresh message) whenever the preview is replaced, e.g. the automatic re-preview after a refused confirm.
+            <RowsToFixDownload key={`${preview.fileSha256}|${preview.invalidCount}|${preview.recordableCount}|${preview.categories.length}`} file={file} preview={preview} />
+          )}
 
           {preview.categories.length > 0 ? (
             <div className="space-y-2">
@@ -524,19 +527,25 @@ function Pager({ page, pages, total, onPage, label }: { page: number; pages: num
  */
 function RowsToFixDownload({ file, preview }: { file: File; preview: OffPortalPreview }) {
   const [state, setState] = useState<{ kind: 'idle' | 'busy' } | { kind: 'done' | 'error'; text: string }>({ kind: 'idle' });
+  const hasErrors = preview.invalid.length > 0;
   async function run() {
     setState({ kind: 'busy' });
     try {
-      const r = buildRowsToFixWorkbook(await file.arrayBuffer(), preview);
+      const bytes = await file.arrayBuffer();
+      // The rows are copied by row number — refuse if the file on disk is no longer the one that was previewed.
+      if ((await sha256Hex(bytes)) !== preview.fileSha256) {
+        setState({ kind: 'error', text: 'The file has changed since the preview, so its rows may not line up. Preview it again, then download.' });
+        return;
+      }
+      const r = buildRowsToFixWorkbook(bytes, preview);
       downloadBlob(new Blob([r.workbook], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), rowsToFixFileName(file.name));
-      const parts = [
-        `${r.errorRows} row${r.errorRows === 1 ? '' : 's'} with errors on the first sheet (fix them and upload that file as it is)`,
-        `${r.warningLines} warning line${r.warningLines === 1 ? '' : 's'} on the second sheet`,
-      ];
+      const first = r.errorRows
+        ? `${r.errorRows} row${r.errorRows === 1 ? '' : 's'} with errors on the first sheet: fix ${r.errorRows === 1 ? 'it' : 'them'} and upload that file as it is`
+        : 'no rows with errors (the first sheet is empty)';
       setState({
         kind: r.notFoundInFile ? 'error' : 'done',
         text:
-          `Downloaded: ${parts.join('; ')}.` +
+          `Downloaded: ${first}; ${r.warningLines} warning line${r.warningLines === 1 ? '' : 's'} on the second sheet.` +
           (r.notFoundInFile
             ? ` ${r.notFoundInFile} error row${r.notFoundInFile === 1 ? ' was' : 's were'} not found in the chosen file — listed at the bottom of the first sheet with their Outlet ID; re-enter ${r.notFoundInFile === 1 ? 'it' : 'them'}.`
             : ''),
@@ -545,6 +554,7 @@ function RowsToFixDownload({ file, preview }: { file: File; preview: OffPortalPr
       setState({ kind: 'error', text: `The Excel file could not be made: ${e instanceof Error ? e.message : String(e)}. Use the sections below, or preview the file again.` });
     }
   }
+  const msg = state.kind === 'done' || state.kind === 'error' ? state.text : '';
   return (
     <div className="flex flex-wrap items-center gap-3 rounded-xl border border-gray-200 bg-gray-50 px-4 py-3" data-testid="opp-rows-to-fix">
       <button
@@ -554,17 +564,17 @@ function RowsToFixDownload({ file, preview }: { file: File; preview: OffPortalPr
         className="inline-flex items-center gap-1.5 rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium text-gray-800 hover:bg-gray-50 disabled:opacity-60"
       >
         {state.kind === 'busy' ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden /> : <Download className="h-3.5 w-3.5" aria-hidden />}
-        {state.kind === 'busy' ? 'Preparing…' : 'Download rows to fix (Excel)'}
+        {state.kind === 'busy' ? 'Preparing…' : hasErrors ? 'Download rows to fix (Excel)' : 'Download warning rows (Excel)'}
       </button>
       <p className="flex-1 text-xs text-gray-600">
-        Sheet 1: the rows with errors, copied from your file with a Problem column. Fix them and upload that file as it
-        is. Sheet 2: every warning row with its note, to check in Excel.
+        {hasErrors
+          ? 'Sheet 1: the rows with errors, copied from your file with a Problem column. Fix them and upload that file as it is. Sheet 2: every warning row with its note, to check in Excel. Downloading does not tick anything: still open and tick each warning below.'
+          : 'No rows with errors. The file lists every warning row with its note (sheet 2), to check in Excel. Downloading does not tick anything: still open and tick each warning below.'}
       </p>
-      {(state.kind === 'done' || state.kind === 'error') && (
-        <p role="status" data-testid="opp-rows-to-fix-status" className={`w-full text-xs ${state.kind === 'error' ? 'text-red-700' : 'text-green-800'}`}>
-          {state.text}
-        </p>
-      )}
+      {/* Always mounted so screen readers announce the text when it changes. */}
+      <p role="status" aria-live="polite" data-testid="opp-rows-to-fix-status" className={`w-full text-xs ${state.kind === 'error' ? 'font-medium text-red-700' : 'text-green-800'} ${msg ? '' : 'sr-only'}`}>
+        {msg}
+      </p>
     </div>
   );
 }
