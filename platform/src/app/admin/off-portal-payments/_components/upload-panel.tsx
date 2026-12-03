@@ -30,6 +30,8 @@ import {
   type OffPortalPreviewRow,
 } from '@/lib/off-portal-payments';
 import { ErrorBlock, inputCls } from '../../fund/_components/fund-ui';
+import { buildRowsToFixWorkbook, rowsToFixFileName } from '@/lib/off-portal-rows-to-fix';
+import { downloadBlob } from '@/lib/download';
 
 const LOST_REPLY_NOTE =
   'The server did not answer — the payments may or may not have been recorded. Check the register below before confirming again.';
@@ -233,6 +235,8 @@ export function OffPortalUploadPanel({ onRecorded }: { onRecorded: () => void })
           {preview.recordableCount === 0 && (
             <ErrorBlock message="No row in this file can be recorded — fix the errors below and preview again." />
           )}
+
+          {preview.categories.length > 0 && file && <RowsToFixDownload file={file} preview={preview} />}
 
           {preview.categories.length > 0 ? (
             <div className="space-y-2">
@@ -510,6 +514,57 @@ function Pager({ page, pages, total, onPage, label }: { page: number; pages: num
         <button type="button" onClick={() => onPage(page - 1)} disabled={page <= 1} className="rounded border border-gray-300 bg-white px-2 py-1 disabled:opacity-50">Previous</button>
         <button type="button" onClick={() => onPage(page + 1)} disabled={page >= pages} className="rounded border border-gray-300 bg-white px-2 py-1 disabled:opacity-50">Next</button>
       </div>
+    </div>
+  );
+}
+
+/**
+ * "Download rows to fix (Excel)" (owner 2026-12-03): sheet 1 = the refused rows copied from the chosen file + a Problem
+ * column (fix and upload as-is); sheet 2 = every warning row with its notes. Built in the browser — nothing is sent.
+ */
+function RowsToFixDownload({ file, preview }: { file: File; preview: OffPortalPreview }) {
+  const [state, setState] = useState<{ kind: 'idle' | 'busy' } | { kind: 'done' | 'error'; text: string }>({ kind: 'idle' });
+  async function run() {
+    setState({ kind: 'busy' });
+    try {
+      const r = buildRowsToFixWorkbook(await file.arrayBuffer(), preview);
+      downloadBlob(new Blob([r.workbook], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), rowsToFixFileName(file.name));
+      const parts = [
+        `${r.errorRows} row${r.errorRows === 1 ? '' : 's'} with errors on the first sheet (fix them and upload that file as it is)`,
+        `${r.warningLines} warning line${r.warningLines === 1 ? '' : 's'} on the second sheet`,
+      ];
+      setState({
+        kind: r.notFoundInFile ? 'error' : 'done',
+        text:
+          `Downloaded: ${parts.join('; ')}.` +
+          (r.notFoundInFile
+            ? ` ${r.notFoundInFile} error row${r.notFoundInFile === 1 ? ' was' : 's were'} not found in the chosen file — listed at the bottom of the first sheet with their Outlet ID; re-enter ${r.notFoundInFile === 1 ? 'it' : 'them'}.`
+            : ''),
+      });
+    } catch (e) {
+      setState({ kind: 'error', text: `The Excel file could not be made: ${e instanceof Error ? e.message : String(e)}. Use the sections below, or preview the file again.` });
+    }
+  }
+  return (
+    <div className="flex flex-wrap items-center gap-3 rounded-xl border border-gray-200 bg-gray-50 px-4 py-3" data-testid="opp-rows-to-fix">
+      <button
+        type="button"
+        onClick={() => void run()}
+        disabled={state.kind === 'busy'}
+        className="inline-flex items-center gap-1.5 rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium text-gray-800 hover:bg-gray-50 disabled:opacity-60"
+      >
+        {state.kind === 'busy' ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden /> : <Download className="h-3.5 w-3.5" aria-hidden />}
+        {state.kind === 'busy' ? 'Preparing…' : 'Download rows to fix (Excel)'}
+      </button>
+      <p className="flex-1 text-xs text-gray-600">
+        Sheet 1: the rows with errors, copied from your file with a Problem column. Fix them and upload that file as it
+        is. Sheet 2: every warning row with its note, to check in Excel.
+      </p>
+      {(state.kind === 'done' || state.kind === 'error') && (
+        <p role="status" data-testid="opp-rows-to-fix-status" className={`w-full text-xs ${state.kind === 'error' ? 'text-red-700' : 'text-green-800'}`}>
+          {state.text}
+        </p>
+      )}
     </div>
   );
 }
