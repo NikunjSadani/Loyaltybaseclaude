@@ -84,6 +84,7 @@ kept in §4 (owner queue) and §8 (traps).
 |---|---|---|---|
 | **Hide achievement-only KPIs** (case KPIs BSC / FB1 / FB2 Cases, `KpiDef.achievementOnly`) from sales / partner screens + offers — ⚠️ PLATFORM-WIDE helper, owner-approved | `feat/payout-tracker` (worktree `rel-next5`), **uncommitted** | Built; independent audit found 9 defects — fixes in progress | this row |
 | **Target "to go" display rules** (same branch): ₹ and counts whole; volumes 1 decimal; target / "to go" = exact gap rounded up (owner reconfirmed 27 Nov: keep the exact gap even when it differs from shown target − achieved); achieved exact once met, with "✓ Achieved · +X over"; charts short (₹5.2K) only; % floored; "No sales yet"; group totals count targeted outlets only | `feat/payout-tracker` (`rel-next5`), **uncommitted** | Same audit / fix round | this row |
+| **Scratch cards module** (Pladis `pladisindia`; tenant-scoped, flag `scratchCards`) — Phase 1a + 1b | merged into `develop`; worktree `scratch-cards` (`feat/scratch-cards`) | **Staging only** (`caa6611c`, 2026-12-03); NOT on prod, edge worker NOT deployed. Money path + role rules tested on staging (much of it via API calls, not the screens); **screen-driven pass of every page × role + independent UI/UX review IN PROGRESS (owner-requested 2026-12-03)**. Then Pladis UAT (waiting on their inputs) → prod (owner go) | `SCRATCH-CARD-MODULE-PLAN.md` RESUME row (+ `SCRATCH-RELEASE-NOTES.md` for release) |
 | **MSG91 webhook "Add Condition"** (receive only portal reports) | — | Owner deferred 2026-11-19. ⚠️ Can't simply filter on `crqid`: scheme sends and some untracked paths carry none (their reports would be lost). Needs a design. | this row |
 
 Everything listed here on 2026-11-24 (delivery address on the fulfilment sheet etc.) shipped in `fe7900af`.
@@ -203,6 +204,25 @@ Detailed runbooks: [`runbooks/PROD-CUTOVER-RECORD.md`](runbooks/PROD-CUTOVER-REC
 - After a migration: the `gifsy-migrate` execution succeeded.
 
 ## 8. Known traps (read before touching the area)
+
+**🚨 Cloudflare edge-cached API downloads (found 2026-12-03, staging screen pass)**
+- API responses had NO `Cache-Control`, so Cloudflare applied its defaults to any `/api/…` URL ending in a
+  "static" extension (`.xlsx`, `.csv`): stored at the EDGE for 4 h keyed by URL only and served to the next caller
+  **without a login** (`CF-Cache-Status: HIT` on an anonymous curl of the Pladis redemption-history Excel), and told
+  browsers `max-age=14400` (a second user on the same device got the first user's file). Same zone + worker serve
+  PROD: routes on `main` with this shape = voucher-dispersal `campaigns/:id/report.xlsx` (voucher codes) +
+  `template.xlsx`, sales-import `:id/errors.xlsx` + `:id/unmatched.csv`; scratch adds 5 more (staging only).
+- **Fix (owner-approved 2026-12-03, ⚠️ platform-wide):** `api/src/common/no-store-by-default.middleware.ts` = FIRST
+  middleware in `main.ts` → every API response defaults to `private, no-store` (handlers that set their own still
+  win: branding assets, tenant routing, photo thumbnails); platform `proxy.ts` 401 for `/api` also `no-store`.
+  **Plus** a Cloudflare zone Cache Rule "bypass cache for `/api/*`" + Purge Everything (owner, in the dashboard —
+  no Cloudflare token with cache permissions exists on the laptop). The zone rule may NOT cover the
+  `gifsy-proxy` worker's own `fetch()` to `*.run.app`; the origin header is what closes it for good.
+- **Rule:** never return per-user data without `private, no-store`; never name a download route with a file
+  extension unless the response is public. After any deploy touching downloads, prove it with an ANONYMOUS
+  `curl -sI https://<host>/api/<download>.xlsx` (no `HIT`, header = `private, no-store`).
+- Separate, not yet diagnosed: anonymous `/api` requests sometimes get a 404 page with `x-tenant-valid: false`
+  instead of 401 (seen on `uat-pladisindia`).
 
 **Ops access / infra (2026-11-24)**
 - The keyless ops identity (`gifsy-ops` impersonation) can read logs, run the read-only probe job and describe

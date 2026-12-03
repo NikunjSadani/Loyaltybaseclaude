@@ -5,6 +5,7 @@ import helmet                     from 'helmet';
 import { json, urlencoded }       from 'express';
 import { Logger as PinoLogger }   from 'nestjs-pino';
 import { AppModule }              from './app.module';
+import { noStoreByDefault }       from './common/no-store-by-default.middleware';
 
 // Money is stored as BigInt paise. JSON.stringify throws on BigInt by default;
 // serialise to Number (paise « Number.MAX_SAFE_INTEGER, so lossless) for all
@@ -29,6 +30,12 @@ async function bootstrap() {
   // buffered logs emitted during bootstrap before the app starts serving.
   app.useLogger(app.get(PinoLogger));
   app.flushLogs();
+
+  // ── Never cache API responses in shared caches / across sessions ─────────
+  // Default `private, no-store` on every response (handlers that set their own Cache-Control still win).
+  // FIRST middleware, so even a body-parser error (400/413, which skips later middleware) carries it.
+  // See no-store-by-default.middleware.ts — Cloudflare was edge-caching `.xlsx`/`.csv` downloads (2026-12-03).
+  app.use(noStoreByDefault);
 
   // Capture the raw request bytes ONLY for the Hubble webhook, so its handler can
   // verify Hubble's `X-Verify` = Base64(HMAC-SHA256(rawBody, secret)) over the EXACT

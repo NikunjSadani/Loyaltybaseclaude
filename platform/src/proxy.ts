@@ -289,7 +289,7 @@ export async function proxy(request: NextRequest, event: NextFetchEvent) {
     return NextResponse.json(
       { success: false, error: token ? 'Invalid token' : 'Unauthorized' },
       // H1 — this IS a session failure: SessionExpiryGuard only reacts to 401s carrying this marker.
-      { status: 401, headers: { [AUTH_FAILURE_HEADER]: 'session' } },
+      { status: 401, headers: { [AUTH_FAILURE_HEADER]: 'session', 'cache-control': 'private, no-store' } },
     )
   }
 

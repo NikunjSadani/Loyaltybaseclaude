@@ -262,6 +262,8 @@ describe('proxy — Step 2: passthroughs before auth', () => {
   it('/api/kyc/documents (list, no /view) is NOT public → 401 without a token', async () => {
     const res = await run(makeReq('/api/kyc/documents'));
     expect(res.status).toBe(401);
+    // Never stored by Cloudflare / the browser (2026-12-03 edge-cache leak fix).
+    expect(res.headers.get('cache-control')).toBe('private, no-store');
   });
 
   // Tenant branding images (logo / wordmark / favicon) are rendered on the SIGN-IN page and
