@@ -42,19 +42,26 @@ export interface ScratchNav {
   redeem: boolean;
   transactions: boolean;
   setup: boolean;
+  /** 1b B3 — the redemption-history Excel: only roles that may download (canExport: HO / Gifsy / MIS / ZNM / NSM). */
+  reports: boolean;
+  /** 1b B4 — the unclaimed-links list: every staff reader (SALES team-scoped). */
+  unclaimed: boolean;
 }
 
 /**
  * Which /scratch menu items apply. Allocate: pool operators (HO, Gifsy) and SALES with anyone below them (incl. a
  * removed rep still holding cards — retrieval). Redeem: SALES only (OQ-3). Setup: Gifsy only (OQ-4). MIS: read-only.
+ * Reports (history Excel): HO / Gifsy / MIS + SALES at ZNM / NSM only (OQ-19). Unclaimed: every reader.
  */
-export function navFor(kind: ScratchViewerKind, opts: { hasTeam: boolean }): ScratchNav {
+export function navFor(kind: ScratchViewerKind, opts: { hasTeam: boolean; canExport?: boolean }): ScratchNav {
   return {
     dashboard: true,
     allocate: kind === 'HO' || kind === 'GIFSY' || (kind === 'SALES' && opts.hasTeam),
     redeem: kind === 'SALES',
     transactions: true,
     setup: kind === 'GIFSY',
+    reports: kind !== 'SALES' || opts.canExport === true,
+    unclaimed: true,
   };
 }
 

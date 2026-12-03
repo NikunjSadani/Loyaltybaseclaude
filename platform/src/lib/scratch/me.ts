@@ -13,7 +13,8 @@ import { call, type FundResult } from '@/lib/fund';
 import type { ScratchLiveState } from '@/lib/scratch/setup';
 
 export type ScratchViewerKind = 'SALES' | 'HO' | 'GIFSY' | 'MIS';
-export type ScratchNavKey = 'dashboard' | 'allocate' | 'redeem' | 'transactions' | 'setup';
+/** `reports` = the 1b history Excel (only roles that may download — OQ-19); `unclaimed` = the 1b unclaimed-links list. */
+export type ScratchNavKey = 'dashboard' | 'allocate' | 'redeem' | 'transactions' | 'unclaimed' | 'reports' | 'setup';
 
 export interface ScratchMeCampaign {
   id: string;

@@ -165,7 +165,7 @@ describe('Excel export rows', () => {
 describe('lib/scratch/me', () => {
   const me = (nav: Partial<ScratchMe['nav']>): ScratchMe => ({
     role: 'SALES_ISR', kind: 'SALES', readOnly: false, seesAmounts: false, canExport: false, sales: null, campaigns: [],
-    nav: { dashboard: true, allocate: false, redeem: true, transactions: true, setup: false, ...nav },
+    nav: { dashboard: true, allocate: false, redeem: true, transactions: true, setup: false, unclaimed: true, reports: false, ...nav } as ScratchMe['nav'],
   });
   it('filterNavByMe keeps only the items /me says apply (items without a key stay)', () => {
     const items = [{ navKey: 'dashboard' as const }, { navKey: 'allocate' as const }, { navKey: 'redeem' as const }, {}];

@@ -63,7 +63,7 @@ import { SCRATCH_NAV } from '../scratch-nav';
 import { PORTAL_ROLES } from '@/lib/auth-client';
 
 const ok = (data: unknown) => Promise.resolve({ success: true, data });
-const ALL_NAV = { dashboard: true, allocate: true, redeem: true, transactions: true, setup: true };
+const ALL_NAV = { dashboard: true, allocate: true, redeem: true, transactions: true, unclaimed: true, reports: true, setup: true };
 /** /api/scratch/me (fetched with global fetch via lib/fund `call`): a nav object, 'fail' or 'pending'. */
 const meRef: { current: Record<string, boolean> | 'fail' | 'pending' } = { current: ALL_NAV };
 const fetchMock = vi.fn(async (url: string) => {
@@ -96,18 +96,36 @@ describe('/scratch layout', () => {
   });
 
   it.each([
-    ['SALES_SO', 'Dashboard,Allocate,Redeem,Transactions'],
-    ['SALES_ISR', 'Dashboard,Allocate,Redeem,Transactions'],
-    ['CLIENT_ADMIN', 'Dashboard,Allocate,Transactions'],
-    ['MIS_USER', 'Dashboard,Transactions'],
-    ['GIFSY_ADMIN', 'Dashboard,Allocate,Transactions,Setup'],
-  ])('%s sees nav: %s', async (role, nav) => {
+    // [role, desktop side menu (everything), phone bottom bar (≤ 5: the role's 4 most-used + More)]
+    ['SALES_SO', 'Dashboard,Allocate,Redeem,Transactions,Unclaimed,Reports', 'Dashboard,Allocate,Redeem,Transactions,More'],
+    ['SALES_ISR', 'Dashboard,Allocate,Redeem,Transactions,Unclaimed,Reports', 'Dashboard,Allocate,Redeem,Transactions,More'],
+    ['CLIENT_ADMIN', 'Dashboard,Allocate,Transactions,Unclaimed,Reports,Approvals', 'Dashboard,Transactions,Unclaimed,Approvals,More'],
+    ['MIS_USER', 'Dashboard,Transactions,Unclaimed,Reports', 'Dashboard,Transactions,Unclaimed,Reports'],
+    ['GIFSY_ADMIN', 'Dashboard,Allocate,Transactions,Unclaimed,Reports,Approvals,Payments,Setup', 'Dashboard,Transactions,Approvals,Payments,More'],
+  ])('%s sees nav: %s (phone bar: %s)', async (role, nav, bar) => {
     roleRef.current = role;
     render(page());
     await flush();
     expect(screen.getByTestId('sidebar').textContent).toBe(nav);
-    expect(screen.getByTestId('bottom-nav').textContent).toBe(nav);
+    expect(screen.getByTestId('bottom-nav').textContent).toBe(bar);
+    expect(screen.getByTestId('bottom-nav').textContent!.split(',').length).toBeLessThanOrEqual(5);
     expect(screen.getByTestId('page')).toBeInTheDocument();
+  });
+
+  it('phone "More" page lists exactly the entries that did not fit on the bar (HO)', async () => {
+    roleRef.current = 'CLIENT_ADMIN';
+    const { ScratchMoreMenu } = await import('../_components/scratch-more-nav');
+    render(
+      <ScratchLayout>
+        <ScratchMoreMenu />
+      </ScratchLayout>,
+    );
+    await flush();
+    const list = screen.getByRole('list', { name: 'More screens' });
+    expect(Array.from(list.querySelectorAll('a')).map((a) => [a.textContent, a.getAttribute('href')])).toEqual([
+      ['Allocate', '/scratch/allocate'],
+      ['Reports', '/scratch/reports'],
+    ]);
   });
 
   it('the phone bottom nav is mobile-only: wrapped in lg:hidden (the Sidebar is hidden lg:flex), so desktop shows only the side menu', async () => {
@@ -119,22 +137,22 @@ describe('/scratch layout', () => {
     expect(wrapper.className.split(/\s+/)).toContain('lg:hidden');
   });
 
-  it('/scratch/me refines the menu: a rep with nobody below gets no Allocate', async () => {
+  it('/scratch/me refines the menu: a rep with nobody below gets no Allocate; no Excel rung ⇒ no Reports (OQ-19)', async () => {
     roleRef.current = 'SALES_ISR';
-    meRef.current = { ...ALL_NAV, allocate: false, setup: false };
+    meRef.current = { ...ALL_NAV, allocate: false, setup: false, reports: false };
     render(page());
     await flush();
     expect(fetchMock).toHaveBeenCalledWith('/api/scratch/me');
-    expect(screen.getByTestId('sidebar').textContent).toBe('Dashboard,Redeem,Transactions');
-    expect(screen.getByTestId('bottom-nav').textContent).toBe('Dashboard,Redeem,Transactions');
+    expect(screen.getByTestId('sidebar').textContent).toBe('Dashboard,Redeem,Transactions,Unclaimed');
+    expect(screen.getByTestId('bottom-nav').textContent).toBe('Dashboard,Redeem,Transactions,Unclaimed');
   });
 
-  it('/me can only narrow the role menu, never widen it (MIS with a bogus allocate:true still gets Dashboard + Transactions)', async () => {
+  it('/me can only narrow the role menu, never widen it (MIS with a bogus allocate:true still gets no Allocate)', async () => {
     roleRef.current = 'MIS_USER';
     meRef.current = ALL_NAV;
     render(page());
     await flush();
-    expect(screen.getByTestId('sidebar').textContent).toBe('Dashboard,Transactions');
+    expect(screen.getByTestId('sidebar').textContent).toBe('Dashboard,Transactions,Unclaimed,Reports');
   });
 
   it('/me not answered yet → no menu items (no flash of a wrong item), page still shown', async () => {
@@ -152,12 +170,12 @@ describe('/scratch layout', () => {
     render(page());
     await flush();
     expect(screen.getByTestId('scratch-me-failed')).toHaveTextContent(/Couldn.t load your scratch-card profile \(Bad Gateway\)/);
-    expect(screen.getByTestId('sidebar').textContent).toBe('Dashboard,Allocate,Redeem,Transactions');
+    expect(screen.getByTestId('sidebar').textContent).toBe('Dashboard,Allocate,Redeem,Transactions,Unclaimed,Reports');
     meRef.current = { ...ALL_NAV, allocate: false };
     fireEvent.click(screen.getAllByRole('button', { name: 'Retry' })[0]);
     await flush();
     expect(screen.queryByTestId('scratch-me-failed')).not.toBeInTheDocument();
-    expect(screen.getByTestId('sidebar').textContent).toBe('Dashboard,Redeem,Transactions');
+    expect(screen.getByTestId('sidebar').textContent).toBe('Dashboard,Redeem,Transactions,Unclaimed,Reports');
   });
 
   it('nav links (Lane B #5): Dashboard is /scratch/dashboard, Setup is the /scratch/setup section', async () => {
@@ -165,7 +183,7 @@ describe('/scratch layout', () => {
     render(page());
     await flush();
     expect(screen.getByTestId('sidebar').getAttribute('data-hrefs')).toBe(
-      '/scratch/dashboard,/scratch/allocate,/scratch/transactions,/scratch/setup',
+      '/scratch/dashboard,/scratch/allocate,/scratch/transactions,/scratch/unclaimed,/scratch/reports,/scratch/approvals,/scratch/payments,/scratch/setup',
     );
   });
 
@@ -174,6 +192,10 @@ describe('/scratch layout', () => {
     ['/scratch/allocate', 'Allocate'],
     ['/scratch/redeem', 'Redeem'],
     ['/scratch/transactions', 'Transactions'],
+    ['/scratch/unclaimed', 'Unclaimed'],
+    ['/scratch/reports', 'Reports'],
+    ['/scratch/approvals', 'Approvals'],
+    ['/scratch/payments', 'Payments'],
     ['/scratch/setup/campaigns', 'Setup'],
     ['/scratch/setup/campaigns/c1', 'Setup'],
     ['/scratch/setup/outlets', 'Setup'],

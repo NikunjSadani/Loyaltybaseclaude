@@ -1,0 +1,164 @@
+/**
+ * 1b B3 / B4 pure rules — unclaimed progress filter, delivery words (never-sent / not delivered / no report /
+ * no message at all), manager chain (removed managers kept, tenant rung names), one-row-per-card history rows with
+ * the masked amount, unclaimed rows without amounts.
+ */
+import {
+  amountCell,
+  deliveryText,
+  HIDDEN_AMOUNT_TEXT,
+  HISTORY_HEADERS,
+  historyHeadersFor,
+  historyRows,
+  managerChainText,
+  NO_MESSAGE_TEXT,
+  SheetRedemption,
+  UNCLAIMED_HEADERS,
+  unclaimedDeliveryProblem,
+  unclaimedProgressFilter,
+  unclaimedRow,
+} from './history.rules';
+
+const NOW = Date.UTC(2026, 11, 2, 6, 30);
+
+describe('unclaimedProgressFilter', () => {
+  it('defaults to link sent / opened / UPI given', () => {
+    expect(unclaimedProgressFilter(undefined)).toEqual({ progress: 'LINK_SENT,OPENED,UPI_CAPTURED' });
+  });
+  it('accepts a subset', () => {
+    expect(unclaimedProgressFilter('OPENED')).toEqual({ progress: 'OPENED' });
+  });
+  it('refuses SCRATCHING / SCRATCHED loudly (never silently widened)', () => {
+    const r = unclaimedProgressFilter('OPENED,SCRATCHED');
+    expect(r).toEqual({ error: expect.stringContaining('Scratched') });
+  });
+});
+
+describe('deliveryText / unclaimedDeliveryProblem', () => {
+  it('plain words with the reason for problems', () => {
+    expect(deliveryText({ status: 'DELIVERED', error: null })).toBe('Delivered');
+    expect(deliveryText({ status: 'FAILED', error: 'Not delivered: Number blocked' })).toBe('Failed — Not delivered: Number blocked');
+    expect(deliveryText({ status: 'NEVER_SENT', error: 'Never sent (x)' })).toBe('Never sent — Never sent (x)');
+    expect(deliveryText({ status: 'NO_REPORT', error: 'Sent, but no delivery report' })).toMatch(/^No delivery report after 24 h — /);
+    expect(deliveryText({ status: 'SENT_UNTRACKED', error: null })).toBe('Sent — delivery not tracked');
+    expect(deliveryText(undefined)).toBe(NO_MESSAGE_TEXT);
+  });
+  it('a channel with no link message at all is a problem', () => {
+    expect(unclaimedDeliveryProblem([{ channel: 'WHATSAPP', problem: false }])).toBe(true);
+    expect(unclaimedDeliveryProblem([{ channel: 'WHATSAPP', problem: false }, { channel: 'SMS', problem: false }])).toBe(false);
+    expect(unclaimedDeliveryProblem([{ channel: 'WHATSAPP', problem: false }, { channel: 'SMS', problem: true }])).toBe(true);
+  });
+});
+
+describe('managerChainText', () => {
+  const edges = [
+    { id: 'N', reportingToId: null, isActive: true, deletedAt: null },
+    { id: 'Z', reportingToId: 'N', isActive: true, deletedAt: null },
+    { id: 'A', reportingToId: 'Z', isActive: false, deletedAt: new Date() },
+    { id: 'X', reportingToId: 'A', isActive: true, deletedAt: null },
+  ];
+  const people = new Map(
+    [
+      ['N', 'NSM', null],
+      ['Z', 'ZNM', null],
+      ['A', 'ASM', new Date()],
+      ['X', 'XSR', null],
+    ].map(([id, code, del]) => [id as string, { id: id as string, employeeCode: `E-${id}`, deletedAt: del as Date | null, user: { name: `Person ${id}` }, hierarchyLevel: { code: code as string } }]),
+  );
+  it('nearest first, removed managers kept and marked', () => {
+    expect(managerChainText('acme', 'X', edges, people)).toBe('ASM: Person A (E-A) (removed) › ZNM: Person Z (E-Z) › NSM: Person N (E-N)');
+  });
+  it("the tenant's rung names (Bajaj: ZNM ⇒ ZH)", () => {
+    expect(managerChainText('bajaj', 'X', edges, people)).toContain('ZH: Person Z (E-Z)');
+  });
+  it('nobody above ⇒ empty', () => {
+    expect(managerChainText('acme', 'N', edges, people)).toBe('');
+  });
+});
+
+const red = (over: Partial<SheetRedemption> = {}): SheetRedemption => ({
+  ref: 'SC-DIW-000001',
+  createdAt: new Date(NOW - 3 * 86_400_000),
+  outletCode: '=HYPERLINK("x")',
+  outletName: 'Sharma',
+  inList: false,
+  outletMobile: '9876543210',
+  club: { name: 'Gold' },
+  cardCount: 2,
+  casesBefore: '0',
+  casesAfter: '12.5',
+  outletProgress: 'OPENED',
+  firstOpenedAt: new Date(NOW - 86_400_000),
+  upiCaptured: false,
+  scratchCompletedAt: null,
+  linkIssuedAt: new Date(NOW - 3 * 86_400_000),
+  linkSendCount: 2,
+  zoneLabel: 'Person Z · E-Z',
+  redeemedBy: { name: 'Rep', employeeCode: 'E-X', levelCode: 'XSR', removed: true },
+  managers: 'ASM: A',
+  cards: [
+    { id: 'c1', cardNumber: 'PL-1', slot: 1, revealedAt: new Date(NOW), amountPaise: '5000', amountHidden: false, approvalStatus: 'APPROVED', payoutStatus: 'PAID' },
+    { id: 'c2', cardNumber: 'PL-2', slot: 2, revealedAt: null, amountPaise: null, amountHidden: true, approvalStatus: 'PENDING', payoutStatus: 'NONE' },
+  ],
+  delivery: [{ channel: 'WHATSAPP', status: 'DELIVERED', error: null }],
+  ...over,
+});
+
+describe('historyRows (B3)', () => {
+  const extras = new Map([
+    ['c1', { approvedAt: new Date(NOW), approvalRemark: 'ok', approvalSubRemark: 'checked', utr: 'UTR123', paidAt: new Date(NOW), payoutFailureReason: null }],
+  ]);
+  it('one row per card, header-aligned; hidden amount is text, visible amount is ₹ number', () => {
+    const rows = historyRows('acme', red(), extras);
+    expect(rows).toHaveLength(2);
+    for (const r of rows) expect(r).toHaveLength(HISTORY_HEADERS.length);
+    const col = (h: (typeof HISTORY_HEADERS)[number]) => HISTORY_HEADERS.indexOf(h);
+    expect(rows[0][col('Amount (₹)')]).toBe(50);
+    expect(rows[1][col('Amount (₹)')]).toBe(HIDDEN_AMOUNT_TEXT);
+    expect(rows[0][col('UTR')]).toBe('UTR123');
+    expect(rows[0][col('Approval remark')]).toBe('ok — checked');
+    expect(rows[1][col('UTR')]).toBe('');
+    expect(rows[1][col('Scratched on (IST)')]).toBe('Not yet');
+    expect(rows[0][col('In outlet list')]).toBe('NOT IN LIST');
+    expect(rows[0][col('Redeemed by')]).toBe('Rep (removed)');
+    expect(rows[0][col('SMS link')]).toBe(NO_MESSAGE_TEXT);
+    expect(rows[0][col('WhatsApp link')]).toBe('Delivered');
+  });
+  it('SALES rows leave out the head-office-only columns (approval remark, payout failure reason), aligned to their headers', () => {
+    const x = new Map([['c1', { approvedAt: new Date(NOW), approvalRemark: 'HO only', approvalSubRemark: null, utr: 'U', paidAt: null, payoutFailureReason: 'frozen' }]]);
+    const headers = historyHeadersFor(false);
+    expect(headers).not.toContain('Approval remark');
+    expect(headers).not.toContain('Payout failure reason');
+    expect(historyHeadersFor(true)).toEqual([...HISTORY_HEADERS]);
+    const rows = historyRows('acme', red(), x, { internal: false });
+    for (const r of rows) expect(r).toHaveLength(headers.length);
+    expect(JSON.stringify(rows)).not.toMatch(/HO only|frozen/);
+    expect(rows[0][headers.indexOf('UTR')]).toBe('U');
+  });
+  it('B5b: the 194R column carries the card state (head-office only — SALES files leave it out)', () => {
+    const x = new Map([['c1', { approvedAt: null, approvalRemark: null, approvalSubRemark: null, utr: 'U', paidAt: null, payoutFailureReason: null, tds194R: '194R row voided outside scratch — the card is still paid' }]]);
+    const rows = historyRows('acme', red(), x);
+    expect(rows[0][HISTORY_HEADERS.indexOf('194R (Off-portal payments)')]).toMatch(/voided outside scratch/);
+    expect(historyHeadersFor(false)).not.toContain('194R (Off-portal payments)');
+    expect(JSON.stringify(historyRows('acme', red(), x, { internal: false }))).not.toMatch(/voided outside/);
+  });
+  it('a redemption with no cards still gets one loud row', () => {
+    const rows = historyRows('acme', red({ cards: [] }), new Map());
+    expect(rows).toHaveLength(1);
+    expect(rows[0][0]).toBe('No card on record');
+  });
+  it('amountCell never shows a hidden amount even if a value slipped through', () => {
+    expect(amountCell({ amountPaise: '777700', amountHidden: true })).toBe(HIDDEN_AMOUNT_TEXT);
+  });
+});
+
+describe('unclaimedRow (B4)', () => {
+  it('no amount column at all; days waiting since the REDEMPTION (not the last resend); never-sent channel spelled out', () => {
+    const r = unclaimedRow('acme', red({ createdAt: new Date(NOW - 5 * 86_400_000), linkIssuedAt: new Date(NOW - 1000) }), NOW);
+    expect(Object.keys(r)).toEqual([...UNCLAIMED_HEADERS]);
+    expect(Object.keys(r).some((k) => /amount/i.test(k))).toBe(false);
+    expect(r['Days waiting (since redeemed)']).toBe(5);
+    expect(r['SMS link']).toBe(NO_MESSAGE_TEXT);
+    expect(r['Outlet progress']).toBe('Opened');
+  });
+});

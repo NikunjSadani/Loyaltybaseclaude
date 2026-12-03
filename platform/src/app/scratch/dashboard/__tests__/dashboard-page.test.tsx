@@ -21,7 +21,7 @@ const c1 = { id: 'camp1', name: 'Diwali', code: 'DIW', startsAt: '', endsAt: '',
 const c2 = { ...c1, id: 'camp2', name: 'Holi', code: 'HOL', liveState: 'ENDED' as const, live: false, closedReason: 'This campaign has ended.' };
 const meOf = (over: Partial<ScratchMe> = {}): ScratchMe => ({
   role: 'CLIENT_ADMIN', kind: 'HO', readOnly: false, seesAmounts: true, canExport: true, sales: null, campaigns: [c1, c2],
-  nav: { dashboard: true, allocate: true, redeem: false, transactions: true, setup: false },
+  nav: { dashboard: true, allocate: true, redeem: false, transactions: true, setup: false, unclaimed: true, reports: false },
   ...over,
 });
 const zero = { failed: 0, deliveryFailed: 0, neverSent: 0, sending: 0, sent: 0, noReport: 0, untracked: 0, reportGone: 0, delivered: 0 };
@@ -116,7 +116,7 @@ describe('/scratch/dashboard', () => {
       clubs: [{ id: 'club1', name: 'Gold', created: null, inPool: null, held: 4, heldByTeam: 6, issued: 3, revealed: 1, issuedValuePaise: null, revealedValuePaise: '5000' }],
       messages: { ...dash().messages, otpFailed: null },
     });
-    render(page({ status: 'ready', me: meOf({ role: 'SALES_ISR', kind: 'SALES', seesAmounts: false, canExport: false, nav: { dashboard: true, allocate: false, redeem: true, transactions: true, setup: false } }) }));
+    render(page({ status: 'ready', me: meOf({ role: 'SALES_ISR', kind: 'SALES', seesAmounts: false, canExport: false, nav: { dashboard: true, allocate: false, redeem: true, transactions: true, setup: false, unclaimed: true, reports: false } }) }));
     await screen.findByTestId('attention');
     expect(screen.getByText('You hold')).toBeInTheDocument();
     expect(screen.queryByText('Issued value')).not.toBeInTheDocument();

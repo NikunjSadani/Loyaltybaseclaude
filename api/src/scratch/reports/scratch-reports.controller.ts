@@ -1,15 +1,17 @@
-import { Controller, Get, Param, Query, UseGuards } from '@nestjs/common';
+import { Controller, Get, Param, Query, StreamableFile, UseGuards } from '@nestjs/common';
 import { CurrentUser, JwtPayload } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { ScratchFeatureGuard } from '../scratch-feature.guard';
 import { SCRATCH_GIFSY_ROLES, SCRATCH_HO_ROLES, SCRATCH_MIS_ROLES, SCRATCH_SALES_ROLES } from '../scratch.types';
 import { ScratchReportsService } from './scratch-reports.service';
+import { ScratchHistoryService } from './scratch-history.service';
 import { ScratchRedemptionFiltersDto, ScratchRedemptionListQueryDto } from './dto/scratch-reports.dto';
 
 /** Every staff reader (design §5.2): SALES, HO, assumed GIFSY, MIS (read-only — GET only, OQ-10). No GIFSY_STAFF. */
 const READERS = [...SCRATCH_SALES_ROLES, ...SCRATCH_HO_ROLES, ...SCRATCH_GIFSY_ROLES, ...SCRATCH_MIS_ROLES] as const;
 /** The zone list (UNZONED visibility, §3.2): HO, Gifsy, MIS. */
 const ZONE_READERS = [...SCRATCH_HO_ROLES, ...SCRATCH_GIFSY_ROLES, ...SCRATCH_MIS_ROLES] as const;
+const XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
 /**
  * GET /v1/scratch/me (WP-W7) — role, hierarchy level, which menu items apply, campaigns + live state.
@@ -34,7 +36,10 @@ export class ScratchMeController {
 @Controller('scratch/campaigns/:campaignId')
 @UseGuards(ScratchFeatureGuard)
 export class ScratchReportsController {
-  constructor(private readonly svc: ScratchReportsService) {}
+  constructor(
+    private readonly svc: ScratchReportsService,
+    private readonly history: ScratchHistoryService,
+  ) {}
 
   @Get('dashboard')
   @Roles(...READERS)
@@ -53,6 +58,32 @@ export class ScratchReportsController {
   @Roles(...READERS)
   exportRedemptions(@CurrentUser() user: JwtPayload, @Param('campaignId') campaignId: string, @Query() q: ScratchRedemptionFiltersDto) {
     return this.svc.exportRedemptions(user, campaignId, q);
+  }
+
+  /**
+   * 1b B3 — redemption history, ONE ROW PER CARD (.xlsx). HO / Gifsy / MIS (brand); SALES only at ZNM / NSM (team,
+   * unrevealed amounts written as "Hidden until scratched"); every other SALES rung → 403 (the service refuses).
+   */
+  @Get('reports/redemption-history.xlsx')
+  @Roles(...READERS)
+  async redemptionHistory(@CurrentUser() user: JwtPayload, @Param('campaignId') campaignId: string, @Query() q: ScratchRedemptionFiltersDto) {
+    const { buffer, filename } = await this.history.historyXlsx(user, campaignId, q);
+    return new StreamableFile(buffer, { type: XLSX_TYPE, disposition: `attachment; filename="${filename}"` });
+  }
+
+  /** 1b B4 — unclaimed links (LINK_SENT / OPENED / UPI_CAPTURED), cursor paging. SALES = team; others = brand. */
+  @Get('unclaimed')
+  @Roles(...READERS)
+  unclaimed(@CurrentUser() user: JwtPayload, @Param('campaignId') campaignId: string, @Query() q: ScratchRedemptionListQueryDto) {
+    return this.history.unclaimed(user, campaignId, q);
+  }
+
+  /** 1b B4 — unclaimed links as Excel: ZNM / NSM (team), HO, Gifsy, MIS (the service refuses other SALES). */
+  @Get('unclaimed.xlsx')
+  @Roles(...READERS)
+  async unclaimedXlsx(@CurrentUser() user: JwtPayload, @Param('campaignId') campaignId: string, @Query() q: ScratchRedemptionFiltersDto) {
+    const { buffer, filename } = await this.history.unclaimedXlsx(user, campaignId, q);
+    return new StreamableFile(buffer, { type: XLSX_TYPE, disposition: `attachment; filename="${filename}"` });
   }
 
   @Get('zones')

@@ -5566,6 +5566,9 @@ model ScratchCard {
   @@index([campaignId, payoutStatus])
   @@index([holderSalesUserId])
   @@index([stockBatchId])
+  // ⚠️ DO NOT DROP: partial index scratch_cards_clientId_utr_paid_idx ("clientId", utr) WHERE "payoutStatus"='PAID' AND utr IS
+  // NOT NULL — migration 20261203120000_scratch_cards_paid_utr_idx (Prisma cannot model it); the tenant-wide UTR check
+  // in scratch payouts relies on it (2026-12-03).
   @@map("scratch_cards")
 }
 
@@ -5837,6 +5840,9 @@ model ScratchPayoutExportCard {
   outcome     ScratchPayoutOutcome?
   outcomeAt   DateTime?
   importId    String?
+  /// UTR of this membership's outcome (owner 2026-12-03, Q4): PAID ⇒ the paid UTR; a bank RETURN keeps the returned
+  /// UTR here (so it can never mark the card paid again). Stored upper-case, spaces removed. Null = no UTR / legacy row.
+  utr         String?
   createdAt   DateTime              @default(now())
 
   export ScratchPayoutExport @relation(fields: [exportId], references: [id], onDelete: Restrict)
@@ -5844,6 +5850,7 @@ model ScratchPayoutExportCard {
 
   @@unique([exportId, cardId])
   @@index([cardId])
+  @@index([clientId, utr])
   @@map("scratch_payout_export_cards")
 }
 

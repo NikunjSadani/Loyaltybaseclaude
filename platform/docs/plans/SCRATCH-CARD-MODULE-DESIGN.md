@@ -261,7 +261,7 @@ Indexes: `[campaignId, createdAt]`, `[redeemedBySalesUserId]`, `[outletId]`, `[c
 | clientId · campaignId · seq Int (`@@unique([campaignId, seq])`, shown as `PAY-<campaignCode>-<seq>`) · cardCount · totalPaise · createdById · fileName · fileSha256 (of the generated file) · status (`OPEN` while any member card is still EXPORTED under it, else `RECONCILED`) |
 **ScratchPayoutExportCard** — membership: `exportId · cardId · amountPaise (snapshot) · upiSnapshot · outcome (PAID/FAILED/null) · outcomeAt? · importId?` — `@@unique([exportId, cardId])`, `@@index([cardId])`. A card can be in many exports over time (FAILED → re-export) but in **at most one with outcome null** — enforced by a partial unique `(card_id) WHERE outcome IS NULL`.
 
-**ScratchPayoutImport / ScratchApprovalImport** (1b) — file audit rows: `clientId · campaignId · fileName · fileKey · fileSha256 · rows · applied · skipped · skippedRows Json · totalPaise · actorUserId`. `ScratchPayoutImport`: `@@unique([campaignId, fileSha256])` (same file ⇒ first result returned); plus `offPortalUploadId String?` — the register batch this import created (§6A).
+**ScratchPayoutImport / ScratchApprovalImport** (1b) — file audit rows: `clientId · campaignId · fileName · fileKey · fileSha256 · rows · applied · skipped · skippedRows Json · totalPaise · actorUserId`. `ScratchPayoutImport`: `@@unique([campaignId, fileSha256])` (one record per file; a re-upload applies only the rows not applied yet — §5.2a As built); plus `offPortalUploadId String?` — the register batch this import created (§6A).
 
 **ScratchTdsEvent** (1b) — per-card 194R history: `cardId · kind (RECORDED / VOIDED / ALREADY_VOIDED / VOIDED_OUTSIDE) · offPortalPaymentId · importId? · actorUserId? · note · createdAt`. Lets the payments screen and report show recorded / voided / mismatch per card without reading AuditLog.
 
@@ -524,14 +524,14 @@ GIFSY_STAFF only) and MIS uses the `/admin` portal (`PORTAL_ROLES.admin`, `platf
 | *1b* `GET /campaigns/:id/approvals?status=&cursor=` · `POST /cards/:cardId/approve {remark?}` · `POST /cards/:cardId/reject {remark}` | HO, GIFSY | D9/D11/D11b; conditional update on PENDING; reject needs remark; works after close (OQ-9); "not in list" flag per row |
 | *1b* `GET /campaigns/:id/approvals/export.xlsx` · `POST …/approvals/import` (preview → confirm) | HO, GIFSY | export (read-only download, AuditLog EXPORT) incl. "not in list"; import APPROVED/REJECTED only; status/amount/phone never read from the sheet (fixes D2/D3); every skipped row listed (D4) |
 | *1b* `POST /campaigns/:id/payouts/exports` → `GET /payouts/exports/:exportId.xlsx` | GIFSY | **B2 (§5.2a)**: POST creates the export and claims eligible cards; the GET only regenerates that export's file from its membership (no state change, re-downloadable) |
-| *1b* `POST /campaigns/:id/payouts/import` (preview → confirm) | GIFSY | §5.2a matching; PAID/FAILED + UTR + date + reason; PAID → FAILED (bank return) needs a reason and voids the 194R row (§6A); works after close (OQ-9) |
+| *1b* `POST /campaigns/:id/payouts/import` (preview → confirm) | GIFSY | §5.2a matching; PAID/FAILED/RETURNED + UTR + date + reason; PAID → FAILED (bank return) needs status RETURNED + a reason and voids the 194R row (§6A); works after close (OQ-9) |
 | *1b* `POST /campaigns/:id/outlets/:outletId/upi-correction {newUpiId, reason}` | GIFSY | **M5** — §5.2b |
 | *1b* `GET /campaigns/:id/reports/redemption-history.xlsx` | **SALES only at ZNM level** (team, amounts masked until revealed), HO, GIFSY, MIS | one row per card (`buildXlsx`/`jsonToSheetSafe`, formula-injection safe). Other SALES rungs: 403 (on-screen list only) |
 | *1b* `GET /campaigns/:id/unclaimed` (list) · `GET …/unclaimed.xlsx` | list: SALES (team), HO, GIFSY, MIS · xlsx: **ZNM** (team), HO, GIFSY, MIS | LINK_SENT / OPENED / UPI_CAPTURED without completion, last delivery status per channel incl. "never sent"; resend per row (not MIS) |
 
 ### 5.2a Payout state machine (B2)
 ```
-NONE ──export──▶ EXPORTED ──import PAID──▶ PAID ──import FAILED (bank return, reason)──▶ FAILED
+NONE ──export──▶ EXPORTED ──import PAID──▶ PAID ──import RETURNED (bank return, reason)──▶ FAILED
   ▲                  │                                                                   │
   │                  └──import FAILED (reason, incl. "file not sent to bank")──▶ FAILED ─┤
   └────────────── (never back to NONE) ◀──── re-export: FAILED ──export──▶ EXPORTED ◀───┘
@@ -545,14 +545,262 @@ NONE ──export──▶ EXPORTED ──import PAID──▶ PAID ──import
   Approved cards without UPI are listed loudly ("approved, no UPI — unpayable: N", Risk 3), never silently left out.
 - **Import** (preview → confirm, GIFSY): each row is matched on card number **and** redemption ref; the export code
   column is optional — the card is matched to **any export it was ever in** (membership). Allowed transitions:
-  EXPORTED → PAID/FAILED (sets the open membership's outcome), PAID → FAILED (bank return, reason required).
+  EXPORTED → PAID/FAILED (sets the open membership's outcome), PAID → FAILED (bank return, reason required — status
+  RETURNED only since 2026-12-03, see *As built* Q3).
   Refused rows (each listed with its reason): unknown card/ref pair; card NONE; PAID → PAID with a different UTR;
   FAILED → PAID **from an older export whose outcome is already FAILED while the card sits in a newer open export**
   — shown as **"card is in two unreconciled exports (PAY-x marked failed, PAY-y open) — check the bank did not pay
-  twice"** and not applied; amount in the sheet ≠ card amount. Same file twice ⇒ first result (`fileSha256`).
+  twice"** and not applied; amount in the sheet ≠ card amount. ~~Same file twice ⇒ first result (`fileSha256`).~~
+  (Replaced 2026-12-02 by per-row idempotency — see *As built* below.)
 - `ScratchPayoutExport.status` becomes RECONCILED when none of its membership rows is still open. The payments
   screen lists open exports with counts so an unsent file is visible (fix = import FAILED with reason "file not
   sent", then re-export).
+
+**As built (owner decisions 2026-12-02 — import in parts + FAILED → PAID):**
+- **New transition FAILED → PAID ("correction") through the bank-result file**, accepted ONLY when the card has **no
+  open membership in any export**; ~~the row needs a reason (… empty ⇒ refused in plain words)~~ (reason requirement
+  removed 2026-12-03, Q7 below — an optional reason is kept as a note), UTR + paid date as any PAID, and the card's amount. The matched
+  membership = the export the card FAILED in (the named one, else the latest FAILED); its outcome FAILED → PAID
+  (conditional on outcome FAILED), card FAILED → PAID (conditional on FAILED + APPROVED + no 194R row + no open
+  membership); AuditLog `source payout-import:failed-to-paid-correction` with the old outcome / failure reason / import
+  and the correction reason; 194R `onPaid` records the register row (event note carries the reason); CREDITED rules
+  unchanged (already sent ⇒ listed "paid after the credited message"). A card sitting in a newer OPEN export keeps the
+  "two unreconciled exports — check the bank did not pay twice" refusal. Preview lists every correction loudly
+  ("Correction: was FAILED in PAY-x, now PAID — reason: …").
+- **Applied in parts**: rows per file ~~5,000~~ **50,000 since the background apply (2026-12-03, below)** (`PAYOUT_IMPORT_MAX_ROWS`, xlsx `sheetRows` guard kept; more ⇒ "split it into
+  smaller files" — see *Row limit* below). One import per
+  campaign at a time (`pg_try_advisory_xact_lock` holder ⇒ plain 409 "already running" — a concurrent confirm of the
+  same file can never double-apply). Each part (≤ 500 cards, whole redemptions) is ONE transaction: payouts advisory
+  lock → its redemptions FOR UPDATE → fresh re-classification → conditional transitions → audit → 194R hook → RECONCILED
+  → CREDITED → import totals. A failed part rolls back only itself and is listed loudly (its rows, `code PART_FAILED`,
+  the reason); applied parts stay. Preview stays a full classification (+ how many parts).
+- **Per-row idempotency** replaces "same file ⇒ first result": one `ScratchPayoutImport` per FILE (the unique
+  `(campaignId, fileSha256)` stays; `applied` / `totalPaise` cumulative over uploads of it); a re-upload continues it,
+  and a card this file already changed (its per-card AuditLog rows carry `metadata.importId`) reads "already done"
+  whatever its state now — so re-uploading after a failed part applies only the rest. Each confirm writes one IMPORT
+  AuditLog row with its totals + per-part outcomes (`parts`, `partsFailed`); `skippedRows` = the latest upload's.
+- **194R**: ONE register upload per result file — the first part with paid cards creates it, later parts and
+  re-uploads append (counts incremented under the register lock; one OFF_PORTAL_PAYMENT_UPLOAD audit row per part);
+  `ScratchPayoutImport.offPortalUploadId` = that upload. A confirm that meets a PAID card whose register row was voided
+  outside scratch writes ONE `ScratchTdsEvent VOIDED_OUTSIDE` per (card, row) — reads never write.
+- **Row limit (owner 2026-12-02 — in-request apply, ≤ ~60 s) — SUPERSEDED 2026-12-03 by the background apply (below); the bench figures still size it.** Cloudflare cuts
+  tenant-host requests at ~100 s (Cloud Run / the Next proxy at 300 s), so the limit is what confirms in ≤ ~60 s on
+  prod. Measured on a local Postgres (`api/test/scratch-payouts-bench.e2e-spec.ts`, run only with
+  `SCRATCH_PAYOUT_BENCH=1`; every row PAID ⇒ 194R register row + CREDITED queued; redemptions of 1–3 cards; xlsx
+  zip-compressed like Excel): 2,000 rows 0.30 MiB, preview 0.2 s, confirm 4.6 s · 5,000 rows 0.74 MiB, 0.6 s, 13.5 s ·
+  10,000 rows 1.47 MiB, 1.4 s, 27.7 s · 20,000 rows 2.96 MiB, 4.3 s, 56.2 s (linear, ~2.8 ms/row ≈ 1.3 s per 500-card
+  part). Prod Cloud SQL factor ×3 (per-statement network round trips + a smaller instance) ⇒ 5,000 rows ≈ 41 s confirm,
+  ≈ 2 s preview (10,000 would be ≈ 83 s — too close to the cut). A 5,000-row file is far inside the shared 10 MiB
+  upload cap (~2.7 MB even written without zip compression); the shared caps are unchanged.
+- **Connection cut mid-confirm** (in-request era; since 2026-12-03 the confirm only stores + queues, see below) (proxy timeout / network): the server keeps applying (each part commits on its own) —
+  parts already saved stay saved, and a confirm sent while it is still running gets the 409 "already running". The page
+  says exactly: "The connection was cut while applying — parts already saved stay saved. Upload the same file again to
+  finish the rest." (no reply, or a gateway 502/503/504/52x), drops the stale preview and re-reads the totals; the
+  re-upload's preview shows the applied rows as "already done".
+
+**As built (owner decisions 2026-12-03 — dual money audit: stale / re-saved files, double pay, 194R).** Implemented
+exactly as decided (`payouts.rules.ts`, `scratch-payouts.service.ts`, `off-portal-recorder.service.ts`; tests
+`payouts.rules.spec.ts`, `off-portal-recorder.service.spec.ts`, `scratch-messenger.service.spec.ts`, real-PG
+`test/scratch-payouts.e2e-spec.ts` + `test/scratch-tds.e2e-spec.ts`):
+- **Q2 — blank "Export code" on a multi-file card.** A row whose "Export code" is blank for a card with **more than one
+  membership** is REFUSED: "This card has been in more than one payment file — fill in the Export code (it was in
+  PAY-x, PAY-y)." (every status). A card that was in exactly one file still works without it. Checked right after the
+  card / ref / amount / NONE checks, before any transition.
+- **Q3 — bank returns are written RETURNED.** `RETURNED` is its own status word (it was a FAILED synonym before; no new
+  synonyms were added — `RETURN`, `REVERSED` are "not understood"; `REJECTED`/`FAIL`/`FAILURE` stay FAILED). Only a
+  RETURNED row turns a PAID card back (PAID → FAILED, reason required; 194R `onBankReturn` voids the register row; the
+  card is payable again). A plain FAILED row on a PAID card (with or without a reason, named or blank export code that
+  resolves to the paid file) is REFUSED: "card is paid — write RETURNED if the bank sent the money back". RETURNED on a
+  card still EXPORTED reads as FAILED (nothing was paid yet); on a FAILED card it is "already done". The preview lists
+  EVERY return in full (`returns`, like `corrections`) — the screen shows them in their own box with the returned UTR.
+- **Q4 — UTR checks** (PAID rows, incl. corrections). The UTR is normalised (spaces removed, upper-case) before every
+  check and save. REFUSED when: not ≥ 6 letters/digits (letters and digits only); the same UTR is on another PAID row of
+  the file (every such row refused); the UTR is already recorded for a DIFFERENT card of this tenant as a live payment
+  (a PAID card's `utr`, any campaign, compared with spaces removed / upper-case, or a membership whose outcome is PAID);
+  or it is the UTR of a payment the bank RETURNED for this same card. Migration `20261203100000_scratch_payout_export_card_utr`
+  (additive): nullable `utr` on `ScratchPayoutExportCard` + index `(clientId, utr)`; set with the outcome — PAID / a
+  correction keep the paid UTR, a RETURN keeps the returned UTR on that membership (`COALESCE(existing, card's UTR)`),
+  EXPORTED → FAILED leaves it null. No backfill (no prod data); `scratch_cards.utr` of live PAID cards is checked too.
+  Every part re-runs the checks under its locks. ⚠️ Known edge: a FAILED → PAID correction on a membership that was
+  itself RETURNED overwrites that membership's returned UTR with the new one (the returned UTR stays in its AuditLog).
+- **Q5 — "Paid on" dates.** No refusal any more for a future date (only the 2015-04-01 floor stays). The preview carries
+  `dates` = counts + ₹ per paid day and per Indian FY (IST), and a warning per row whose paid date is BEFORE its payment
+  file's creation day (IST — for a correction, the file it FAILED in) or AFTER today (IST). The screen shows this box
+  directly above the Apply button (red when there is any warning); it never blocks.
+- **Q6 — error report for a failed part.** One problem card still fails its WHOLE part (as before), but the refusal is
+  structured: `ScratchPartProblemError {problems: [{cardNumber, reason}]}` (thrown by the 194R recorder — ambiguous
+  portal outlet code (only that outlet's cards), card not paid-and-unrecorded, live register row already there, register
+  row not created, card changed — and by B2's conditional transitions, which name the cards whose card row or membership
+  did not change). The result's `parts[i]` = part number, EVERY row number, `problems: [{rowNumber, cardNumber, reason}]`;
+  each not-applied row carries `part` + `problemCard` and says either "THIS card stopped part i of N: <reason>. Fix it,
+  then upload the same file again" or "… could not be saved because of <card> (row r): <reason>. This row itself is
+  fine". The downloadable workbook ("Download error report") has columns Part / Problem card and a second sheet "Parts
+  not saved" (part, all its rows, problem card, row, reason) — every string cell through `aoaToSheetSafe`.
+- **Q7 — FAILED → PAID correction needs no reason.** Applies like any PAID (amount, valid UTR per Q4, paid date); still
+  listed in the preview as "Correction: was FAILED in PAY-x (…), now PAID" (+ " — reason: …" when one was written). The
+  "two unreconciled exports" refusal stays when the card sits in a newer OPEN file.
+- **Q9 — "ready to pay" = what a payment file takes.** Overview tiles (and per club) count APPROVED + NONE/FAILED +
+  `amountPaise IS NOT NULL` + UPI, exactly the export's claim; "approved, no UPI" also requires an amount. APPROVED cards
+  with no amount get their own tile `noAmount` + a red list "Approved but no amount — cannot be paid" (card numbers).
+  Note: the DB CHECK `scratch_cards_issued_complete` already forbids an ISSUED card without an amount, so this list is a
+  belt-and-braces display that should always be empty (proven in the e2e by lifting the CHECK in the throwaway DB).
+- **Q10 —** if the post-import "voided outside scratch" flagging throws, the result says (`voidedOutsideError`, also in
+  the 194R lines + message, red on screen): "The 194R voided-outside check could not run — <reason>. Open Payments to
+  re-check." (never log-only).
+- **Q11 —** on the Payments screen, next to every "voided outside scratch" card (the per-card list opens itself when a
+  card needs attention): "If you re-add this prize in Off-portal payments, start the narration with SCRATCH <card number>
+  so scratch can find it later."
+- **DB pool (checked 2026-12-03):** `PrismaService` builds `new Pool({ connectionString: DATABASE_URL })` with no `max`
+  ⇒ node-postgres default **10 connections per API instance**. One import confirm holds 1 (the try-lock transaction for
+  the whole confirm) + 1 (the current part transaction) + short single queries / the voided-outside transaction on a
+  third — ≤ 3 at peak, and only one import per campaign runs at a time ⇒ safe; no code change.
+
+**As built (owner decision 2026-12-03 — the result file is applied IN THE BACKGROUND through the existing Downloads /
+exports pipeline, scratch-only variant).** No new infra / IAM / env; the engine, processor, claim, contract, Downloads
+screen, deploy workflows and shared caps are unchanged. ⚠️ Two shared LIST files gained one line each (owner-approved,
+additive): `api/src/exports/kinds/index.ts` (registers `SCRATCH_EXPORT_KINDS`) and
+`api/src/exports/worker-feature-modules.ts` (adds the worker-only `ScratchPayoutsWorkerModule`).
+- **Confirm** (`POST …/payouts/import/confirm`, still multipart file + preview `fileSha256`) ⇒ **202**
+  `{importId, exportRequestId, background: true, message}`. In one per-campaign serialisation (advisory xact lock
+  `scratch_payout_import_confirm`): refuse with the plain 409 "already running" while an apply of the campaign is QUEUED
+  (while its ticket can still start — 60 min; see A below) / RUNNING (heartbeat < 5 min) or holds the import try-lock; store the file in OUR storage + the one
+  `ScratchPayoutImport` per file (as before); write the **apply TICKET** = this confirm's IMPORT AuditLog row
+  (`metadata.background = 'scratch-payout-apply'`, clientId, campaignId, fileSha256, fileName, reUpload,
+  `ticketExpiresAt` = +60 min, `exportRequestId`); then `ExportsService.request(user, 'scratch-payout-apply', params)`.
+  Preview stays in-request.
+- **Kind `scratch-payout-apply`** (`api/src/scratch/payouts/scratch-payout-apply.kind.ts`; always heavy; roles
+  `GIFSY_ADMIN`; label "Scratch payout result", summary "<campaign code> · <file name>"). `parseParams` (pure) requires
+  `{campaignId, importId, fileSha256, ticketId}` + an assumed GIFSY_ADMIN. The run (`ScratchPayoutsService.
+  runBackgroundApply`) re-checks the module flag, the assumed GIFSY_ADMIN and the tenant; takes the campaign's import
+  try-lock for the WHOLE run (holder tx timeout 55 min, inside the worker's 60-min task); **binds the ticket single-use**
+  (THIS user + tenant + campaign + import + file; first binding only within 60 min; once bound to an export request only
+  that request — a retried attempt — may run it); reads the stored file and checks its sha; then applies the parts with
+  the SAME `applyImport` / `applyPart` (no logic fork). So the generic `POST admin/exports` can never start an apply:
+  forged / re-used / another admin's / expired ticket ⇒ the request FAILS with a plain message, nothing applied.
+- **Between parts** the run re-reads ITS export request: not RUNNING with the claim token it started with (taken over /
+  stopped) ⇒ it stops cleanly, the rest is listed "Not applied — the background apply stopped before part N … upload the
+  same file again", state STOPPED (per-row idempotency keeps the data right).
+- **Progress** on the ticket row (`newValues`: state QUEUED → RUNNING → DONE / STOPPED / NOT_STARTED, partsTotal,
+  partsDone, partsFailed, applied, rowsInFile; at the end `result` = the screen summary without row lists) ⇒
+  `GET …/payouts/imports/:importId/progress` (status from the ExportRequest + those fields; `finished`; `error` = the
+  request's plain refusal). The overview carries `activeImport` so a page reload re-attaches (any admin's import).
+- **Result workbook** (Downloads, the requester): "Summary" (file, rows, parts saved / not saved + their problem cards,
+  applied counts + amounts, already done / refused / not applied / no status, CREDITED, reconciled files, 194R lines,
+  voided-outside, paid-on per day / FY + date warnings), "Applied" (every applied row), "Not applied" (every refused /
+  already-done / no-status / part-not-saved row with the reason, part and "this card stopped its part" — the Q6 error
+  report). Cells formula-safe (stream writer).
+- **Limits**: `PAYOUT_IMPORT_MAX_ROWS` = **50,000** (≈ 7.4 MiB as Excel saves it — under the shared 10 MiB upload cap and
+  the 15 MB proxy limit; ≈ 7 min on Cloud SQL by the bench above); payment FILES stay ≤ 10,000 cards. Preview / result
+  lists on screen: first **500** each (skipped, no status, corrections, returns — `…Truncated` flags; counts complete);
+  every row is in the result workbook. `ScratchPayoutImport.skippedRows` keeps the latest upload's not-applied list,
+  **bounded to 2,000 rows** (refused / part-failed first; `skipped` = the complete count) since the 2026-12-03 audit (J).
+- **Worker DI**: `ScratchPayoutsWorkerModule` = `ScratchPayoutsService` + `ScratchPayoutHook → ScratchOffPortalRecorder`
+  (Prisma / Storage from the worker's @Global modules; `ExportsService` = the worker's throwing stub; NOT
+  `ScratchPayoutsModule` — controllers + messenger). The apply path never sends a message: CREDITED is only QUEUED in
+  each part; the API's 30 s messenger drain sends it. `afterCommit` (off-portal presence cache) only clears the worker's
+  own cache — so the API clears ITS cache for the tenant when `importProgress` sees the apply finished (H, below); other
+  API instances still see a new client's first register row within the cache's 60 s TTL (as documented).
+- **Local dev**: `EXPORTS_RUNNER=inline` runs the same kind in-process (e2e `test/support/scratch-payout-background.ts`
+  drives the real ExportsService → inline runner → processor → kind).
+- **Two audit edge fixes (2026-12-03)**: (a) the "UTR the bank RETURNED for this same card" refusal also reads the card's
+  AuditLog history (`payout-import:bank-return` rows' `oldValues.returnedUtr`) — a later FAILED → PAID correction
+  overwrites the membership's UTR, so the membership alone could forget it; (b) the tenant-wide UTR checks are atomic
+  across campaigns: each part takes `pg_advisory_xact_lock(hashtext('scratch:utr:<clientId>'))` before the UTR lookup,
+  held to its commit (lock order: payouts lock → redemptions → UTR lock → register lock).
+- **Background-apply audit fixes (two independent audits, 2026-12-03)** — `scratch-payouts.service.ts`
+  (`runBackgroundApply` / `bindTicket` / `importProgress` / `applyImport`), `scratch-apply-stop.ts`,
+  `scratch-messenger.service.ts`; real-PG proofs in `test/scratch-payouts.e2e-spec.ts` ("A:" … "I:" cases):
+  - **A — ticket window enforced on the FIRST start.** The confirm binds `exportRequestId`, so the window is checked for
+    the bound request too: a run whose ticket is still QUEUED must start before `ticketExpiresAt` (60 min), else it is
+    refused "This apply did not start within 60 minutes of confirming — nothing was applied. Upload the file again." and
+    the ticket ends NOT_STARTED (a delayed old file can never pay a card a newer file marked FAILED). A NEW request is
+    bound only to a QUEUED ticket (NOT_STARTED / RUNNING / DONE / STOPPED ⇒ "already started"); the bound request with a
+    NOT_STARTED ticket is refused with its stored reason. `activeImport` counts a QUEUED request while its ticket can
+    still start (not the engine's 15 min) and a re-queued part-way run (ticket RUNNING) while touched within 60 min; a
+    request whose ticket is missing / ended never counts.
+  - **B — retries never re-apply.** Every per-card audit row carries `ticketId` (+ `paidAfterCredited`, `notes`,
+    `exportCreatedDay`). A retried request whose ticket is DONE / STOPPED REBUILDS the workbook — Applied rows from this
+    ticket's audit rows (looked up by card id), the summary from the ticket's `result`, Not-applied from the ticket's
+    stored list (`notAppliedRows`, ≤ 2,000, + `notAppliedTotal/Truncated`) plus every other file row this ticket did not
+    apply — nothing is applied again. A ticket still RUNNING (crashed run) RESUMES: the rows it applied before count as
+    "applied by this confirm" (not "already done"), its saved parts + running totals (`parts`, `agg` on the ticket) carry
+    on, failed parts are retried.
+  - **C — honest states.** An error after any saved part ends STOPPED with "stopped part-way (…). N cards already applied
+    stay applied — upload the same file again…" (NOT_STARTED only when nothing was saved; a DONE / STOPPED ticket is never
+    overwritten). A run that finds the import try-lock held waits up to 3 min (polling) for the run it replaces to stop
+    between parts; still held ⇒ a never-started (QUEUED) ticket ends NOT_STARTED with the old 409 text, anything else is
+    refused "Another run of this apply is still applying … This attempt made no further changes." (ticket left to the
+    lock holder). `importProgress`: once `partsTotal` is set the ticket's state / counts / reason win over the request's
+    error; DONE + request FAILED ⇒ "All parts applied; the report file could not be written — open Payments for the
+    summary". FE: "k of N parts saved · X cards updated" whenever `partsTotal` is set; "nothing was applied" only for a
+    QUEUED / NOT_STARTED ticket with zero parts (`nothingApplied`, `progressHeading`, `progressErrorText`).
+  - **D — stuck runs surfaced.** `importProgress.issue` and overview `applyIssue` (the campaign's latest ticket, last 7
+    days): DID_NOT_START (QUEUED past its window — finished, nothing applied) / INTERRUPTED (RUNNING with a stale
+    heartbeat or a QUEUED re-queue waiting > 2 min — "restarted automatically"; or its request ended — "could not be
+    restarted, upload the same file again"). Both kick the Downloads worker through the runner's public `kick()`
+    (resolved via ModuleRef, once a minute per instance) — the engine is unchanged.
+  - **E — lock robustness + time budget.** The lock-holding transaction runs `SET LOCAL idle_in_transaction_session_timeout
+    = 0` and `SET LOCAL statement_timeout = 0`; an error ending it after the ticket is DONE / STOPPED is logged, not
+    fatal. Before each part (from part 2) the run stops cleanly (STOPPED, "the background job's time limit was near")
+    when < 3 min remain of a 55-min budget from the run's start — or from the PROCESS start on a Cloud Run job
+    (`CLOUD_RUN_JOB`), whose 60-min task timeout counts from there.
+  - **F — shutdown.** `scratch-apply-stop.ts` listens for SIGTERM / SIGINT (once; re-raises if it is the only listener so
+    the default exit is kept) and the run stops between parts (STOPPED, "the background worker is shutting down"); the
+    engine then releases the request and its retry REBUILDS the report (B).
+  - **G — UTR lookup.** Writers store the normalised UTR, so the PAID-card half compares `c.utr = ANY(…)` directly; new
+    additive migration `20261203120000_scratch_cards_paid_utr_idx` = partial index `scratch_cards ("clientId", utr) WHERE
+    "payoutStatus" = 'PAID' AND utr IS NOT NULL` (⚠️ not expressible in schema.prisma — never drop it in a generated
+    migration). The membership half uses the existing `(clientId, utr)` index.
+  - **H — presence cache.** `importProgress` clears the API instance's Off-portal presence cache for the tenant when it
+    sees the apply DONE / STOPPED.
+  - **I — CREDITED at ₹0.** The messenger re-reads the paid total under the redemption row lock; still ₹0 ⇒ FAILED (as
+    before) AND `creditedNotifiedAt` is cleared (only if no other CREDITED message of the redemption is QUEUED / SENT),
+    so a later payment of the redemption queues the message once; paid meanwhile ⇒ sent with that total.
+  - **J — caps.** `paidAfterCredited` (+ `paidAfterCreditedTotal`) and failed parts' `rowNumbers` (+ `rowNumbersTotal`)
+    capped at 200 on the ticket / progress / screen; 194R note lines at 50 (+ "… and N more"); not-applied lists bounded
+    as above. Counts are always complete; the workbook lists every row.
+  - **K — role at run time.** Before applying (not for a rebuild), the requester must still be an ACTIVE `GIFSY_ADMIN` in
+    the database, else "The person who started this apply is no longer an active Gifsy admin — nothing more was applied."
+  - **L — wording.** A row naming an export where the card FAILED while it was paid from another reads "the card was
+    already paid from PAY-x" (no time order implied).
+- **Background-apply re-check fixes (2026-12-03, second pass)** — supersede the matching parts of A / B / D / E / F
+  above. Real-PG proofs: `test/scratch-payouts.e2e-spec.ts` "re-check 1 + 5", "re-check 1", "re-check 2", and the
+  extended "F + B" / "E" cases; unit proof `api/src/scratch/payouts/scratch-apply-stop.spec.ts`.
+  - **1 (MONEY) — a crashed run never resumes on top of a newer file.** The engine reclaims a stale RUNNING request with
+    no age limit (`exports-claim.ts`), so the resume is guarded on our side. (a) `bindTicket`, ticket RUNNING (resume):
+    refused when ANY newer apply ticket exists for the campaign (`createdAt` after this one) OR the run's start
+    (`startedAt`, else the ticket's start window) is more than 60 min ago ⇒ the ticket ends **STOPPED** with "This apply
+    was interrupted and a newer file was confirmed (or the 60-minute window passed) — nothing more was applied. Upload the
+    file again to apply the rest."; the report is rebuilt from what it applied (request READY, the reason first in the
+    summary; the rebuilt summary is kept on the ticket). The same refusal applies when such a reclaim finds another run
+    holding the import lock. (b) `activeImport` also counts a RUNNING ticket whose request is not beating (QUEUED, or
+    RUNNING with a stale heartbeat) while it may still resume (within 60 min of its start) — returned with
+    `interrupted: true`; a second confirm then gets the 409 "An earlier payment result import for this campaign was
+    interrupted and may still resume (for up to 60 minutes after it started). Wait for it to finish or for that window to
+    pass, then upload your file again — nothing from your file was applied." The D issue text says "can no longer
+    resume (more than 60 minutes since it started)" past the window (never "restarted automatically").
+  - **2 — stop checks before the FIRST part too.** The time budget, the shutdown flag and the claim are checked before
+    every part including part 1; a stop before anything from this confirm was applied ends **NOT_STARTED** with "The
+    background apply did not start (<reason>) — nothing was applied. Upload the file again." (request FAILED). A resumed
+    run that already saved parts ends STOPPED as before.
+  - **3 — resume / rebuild totals from audit rows.** Each saved part of a background apply writes ONE audit row in its
+    own transaction (`entityType 'ScratchPayoutImport'`, action UPDATE, `metadata.source = 'payout-import:part'`,
+    `ticketId`, `part`; `newValues` = part, rows, redemptions, applied, CREDITED queued, RECONCILED codes, 194R
+    recorded / paise / voided / no row / notes ≤ 50 + total). A resumed run and a rebuild take the saved parts + the
+    194R / CREDITED / notes / reconciled aggregate from these rows (`savedParts`), so a part committed just before a
+    crash (progress write lost) is counted; tickets without such rows fall back to the stored progress.
+  - **4 — part numbering after a resume** continues from the highest part number used (saved part rows + stored parts,
+    incl. failed ones) + 1 — never a repeated "part 3"; `partsTotal` = that number + the parts still to run.
+  - **5 — honest rebuild rows.** A rebuild with no stored not-applied list (the run ended without its final write)
+    re-classifies the file against the cards now: rows are labelled already done / refused (with the reason) / no status;
+    only a row that would still apply keeps "stopped part-way before this row". The summary counts (already done,
+    refused, two exports, no status, not applied) follow.
+  - **6 — stop flag.** `scratch-apply-stop.ts` installs ONE listener per signal per PROCESS (the listener carries a
+    `Symbol.for` marker; another module copy — jest files, hot reload — adopts its state instead of adding listeners).
+    The flag is the time of the last signal and is scoped per run: a run stops for a signal after it started or within
+    30 s before (the worker is on its way out); a run starting later in a process that survived the signal (another
+    listener handled it without exiting) is not stopped. Unchanged: alone ⇒ removes itself and re-raises (default exit);
+    with the exports worker's / Nest's handler ⇒ only sets the flag.
 
 ### 5.2b UPI correction (M5, 1b)
 `POST /campaigns/:id/outlets/:outletId/upi-correction {newUpiId, reason}` — GIFSY only, reason ≥ 5 chars. In one
@@ -629,6 +877,14 @@ Loudness rules (owner "no silent pass-through"; fixes D0/X6):
      Until then it is counted as "waiting" with the reason ("2 cards pending approval", "1 card unpaid"). A FAILED
      card paid later does not trigger a second message (once per redemption) — it is listed as "paid after the
      credited message" (§11 OQ-17).
+     **As built (owner 2026-12-03, Q8):** the total is read at SEND time; a CREDITED message whose paid total is ₹0 at
+     send time (every paid card RETURNED after it was queued) is never sent — the messenger marks it FAILED "nothing is
+     paid any more (bank return after queuing)" (before the WhatsApp-configured check, so the reason is the real one) and
+     it shows under "Outlet messages not sent" (Send now re-sends it once a card is paid again; Send now already refuses
+     while nothing is paid). "Paid after the credited message" (import preview flag, result list and the overview list)
+     is measured against the message's actual SENT time (`MIN(sentAt)` of the redemption's SENT CREDITED message), not
+     `creditedNotifiedAt` (the queue time) — a card paid while the message was still queued is inside its total, so the
+     list and the message never disagree.
    - Approved/credited still go after switch-off/end (OQ-9, M9). Body values come from the DB, never a sheet.
 
 ---
@@ -691,8 +947,9 @@ IS NULL AND client_id=$c` plus the 194R recompute — not built now.
 1. The card UPDATE to PAID is conditional (`WHERE payout_status='EXPORTED' AND off_portal_payment_id IS NULL`); only
    rows it changed get a register row.
 2. Partial unique on `scratch_cards.off_portal_payment_id` + the narration carrying the card number.
-3. `ScratchPayoutImport @@unique([campaignId, fileSha256])` — same file ⇒ first result, nothing written.
-4. Card status, register rows, ScratchTdsEvent and AuditLog commit or roll back together.
+3. ~~`ScratchPayoutImport @@unique([campaignId, fileSha256])` — same file ⇒ first result, nothing written.~~ (2026-12-02:
+   per-row — a card the same file already changed is "already done"; one import at a time per campaign, §5.2a As built.)
+4. Card status, register rows, ScratchTdsEvent and AuditLog commit or roll back together — per import PART (≤ 500 cards).
 
 ### 6A.6 Void on reversal (uses the register's existing void — no delete fallback)
 The register already supports voiding (`voidedAt/voidedById/voidReason`, `off-portal-payments.service.ts:728-809`;
@@ -703,6 +960,17 @@ payout import moving a card PAID → FAILED (reason required) calls it inside th
 `Scratch bank return: <card> · <reason>`, then sets `tdsVoidedAt`, clears `offPortalPaymentId`, ScratchTdsEvent
 VOIDED. A re-pay after a failure goes through a new export and writes a fresh register row. **The v2 delete
 fallback and the "B5 checkpoint" are removed.**
+
+**As built (B5a + audit fixes, 2026-12-02):** `voidOffPortalPaymentTx(tx, {clientId, id, actorId, reason}, opts?)` also
+validates the reason (5–500 chars, trimmed) itself. Options for bulk/scratch callers (default behaviour of the register's
+own `void()` is unchanged — it still throws Conflict on an already-void row): `alreadyVoidedOk: true` returns
+`{voided:false, alreadyVoided:{voidedAt, voidedById, voidReason}}` instead of throwing — **use this for M8** (also covers a
+row voided by someone else between the read and the write, so a bank-return import is never blocked); and
+`prefetchedDeductions` from `prefetchVoidTdsDeductions(db, clientId, payments)` so a bulk import reads the FY's TDS
+deductions once instead of per void. **Wording (owner-facing):** pending rows read "TDS method not yet recorded" — the
+194R figure shown is the client-borne gross-up amount under the current formula (the audits showed it cannot change later,
+because 194R incentive cash is always client-borne); Phase 2 should record these rows as GROSS_UP, like the register's
+own upload (owner to confirm at Phase 2). A 194C register row without a method now fails the 194C report loudly.
 
 **M8 — row already voided from the register UI:** if the card's register row already has `voidedAt` (an admin
 voided it in Off-portal payments), the reversal treats the void as **done**: card → FAILED, `tdsVoidedAt` = that
@@ -716,6 +984,16 @@ read-time join), never silently (§11 OQ-18 for the fix action).
 pending; M register rows will be voided; K already voided"; any register write failure aborts the whole confirm
 with the reason (never a PAID card without its row). The payments screen and report show per card: recorded /
 voided / already voided / voided outside / not yet paid.
+
+**As built (B5b, 2026-12-02):** `api/src/scratch/tds/off-portal-recorder.service.ts` (`ScratchOffPortalRecorder`, bound
+as `ScratchPayoutHook` in `ScratchPayoutsModule`) + pure rules `scratch-tds.rules.ts` + read-time status
+`scratch-tds-status.ts`. onPaid/onBankReturn also take the register's per-client advisory lock
+(`off-portal-payments:<clientId>`) and return plain-words `notes` that B2 adds to the import result (`tdsNotes`, also in
+`message`, kept on the import's audit row so a re-apply shows them). Backstop: a live `SCRATCH_PRIZE` register row whose
+narration already carries the card number refuses the confirm. VOIDED_OUTSIDE is read-time only (no event is written from
+a GET); per-card statuses add PAID_NOT_RECORDED (paid before the recorder) and LIVE_NOT_PAID (defensive). Payments overview
+`tds194R` (counts + per-card list, attention first); history Excel column "194R (Off-portal payments)" (head-office only)
++ About line "194R row voided outside scratch: N".
 
 **Side effects accepted (pladisindia only):** rows appear in Off-portal payments, Fund Reconciliation, outlet
 payout history and the 194R report (with the pending note). A PAID → FAILED void changes figures already seen

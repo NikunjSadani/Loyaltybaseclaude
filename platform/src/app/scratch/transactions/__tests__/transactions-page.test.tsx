@@ -30,7 +30,7 @@ import type { ScratchTxRow } from '@/lib/scratch/reports';
 const campaign = { id: 'camp1', name: 'Diwali', code: 'DIW', startsAt: '', endsAt: '', liveState: 'LIVE' as const, live: true, closedReason: null, clubs: [{ id: 'club1', name: 'Gold', sortOrder: 1 }] };
 const meOf = (over: Partial<ScratchMe>): ScratchMe => ({
   role: 'SALES_ASM', kind: 'SALES', readOnly: false, seesAmounts: false, canExport: false, sales: null, campaigns: [campaign],
-  nav: { dashboard: true, allocate: true, redeem: true, transactions: true, setup: false },
+  nav: { dashboard: true, allocate: true, redeem: true, transactions: true, setup: false, unclaimed: true, reports: false },
   ...over,
 });
 
@@ -162,7 +162,7 @@ describe('/scratch/transactions', () => {
   it('MIS: no action buttons (read-only) — the reason is shown instead', async () => {
     listItems = [hoRow()];
     listItems[0] = { ...listItems[0], canResend: false, resendBlockedReason: 'View only — MIS users cannot send links.' };
-    render(page(meOf({ role: 'MIS_USER', kind: 'MIS', readOnly: true, seesAmounts: true, canExport: true, nav: { dashboard: true, allocate: false, redeem: false, transactions: true, setup: false } })));
+    render(page(meOf({ role: 'MIS_USER', kind: 'MIS', readOnly: true, seesAmounts: true, canExport: true, nav: { dashboard: true, allocate: false, redeem: false, transactions: true, setup: false, unclaimed: true, reports: false } })));
     const item = await screen.findByTestId('tx-SC-DIW-000001');
     fireEvent.click(within(item).getByRole('button', { expanded: false }));
     expect(within(item).queryByRole('button', { name: /Send a new link/ })).not.toBeInTheDocument();

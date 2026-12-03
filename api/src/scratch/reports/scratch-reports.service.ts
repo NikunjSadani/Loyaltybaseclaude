@@ -66,6 +66,11 @@ export const SCRATCH_EXPORT_MAX_REDEMPTIONS = 20_000;
 export const EXPORT_REFUSED_MESSAGE =
   'Excel downloads are for Zonal (ZNM) and National (NSM) heads, head office, Gifsy and MIS. Your list is on screen.';
 
+/** The same refusal in the tenant's own rung names (Bajaj: "ZH" for ZNM) — copy never hardcodes "ZNM". */
+export function exportRefusedMessage(clientId: string): string {
+  return `Excel downloads are for Zonal (${rungDisplayLabel(clientId, 'ZNM')}) and National (${rungDisplayLabel(clientId, 'NSM')}) heads, head office, Gifsy and MIS. Your list is on screen.`;
+}
+
 export interface ScratchViewer {
   kind: ScratchViewerKind;
   clientId: string;
@@ -85,7 +90,7 @@ export interface ScratchViewer {
   };
 }
 
-const ROW_SELECT = {
+export const ROW_SELECT = {
   id: true,
   ref: true,
   createdAt: true,
@@ -112,10 +117,10 @@ const ROW_SELECT = {
     orderBy: { createdAt: 'desc' as const },
   },
 } satisfies Prisma.ScratchRedemptionSelect;
-type RowIn = Prisma.ScratchRedemptionGetPayload<{ select: typeof ROW_SELECT }>;
+export type RowIn = Prisma.ScratchRedemptionGetPayload<{ select: typeof ROW_SELECT }>;
 
 const CAMPAIGN_SELECT = { id: true, name: true, code: true, redemptionOn: true, startsAt: true, endsAt: true } as const;
-type CampaignRow = Prisma.ScratchCampaignGetPayload<{ select: typeof CAMPAIGN_SELECT }>;
+export type CampaignRow = Prisma.ScratchCampaignGetPayload<{ select: typeof CAMPAIGN_SELECT }>;
 
 const num = (v: unknown): number => (typeof v === 'bigint' ? Number(v) : Number(v ?? 0));
 
@@ -166,18 +171,19 @@ export class ScratchReportsService {
     };
   }
 
-  private async campaign(clientId: string, campaignId: string): Promise<CampaignRow> {
+  /** Shared with the 1b history / unclaimed reports (scratch-history.service.ts). */
+  async campaign(clientId: string, campaignId: string): Promise<CampaignRow> {
     const c = await this.prisma.scratchCampaign.findFirst({ where: { id: campaignId, clientId }, select: CAMPAIGN_SELECT });
     if (!c) throw new NotFoundException('Campaign not found.');
     return c;
   }
 
-  private async features(clientId: string): Promise<unknown> {
+  async features(clientId: string): Promise<unknown> {
     const row = await this.prisma.client.findUnique({ where: { id: clientId }, select: { features: true, status: true } });
     return row && row.status !== 'INACTIVE' ? row.features : {};
   }
 
-  private static liveOf(state: CampaignLiveState) {
+  static liveOf(state: CampaignLiveState) {
     return { liveState: state, live: state === 'LIVE', closedReason: state === 'LIVE' ? null : CAMPAIGN_LIVE_MESSAGES[state] };
   }
 
@@ -217,7 +223,7 @@ export class ScratchReportsService {
             teamSize: v.sales.liveBelow.size,
           }
         : null,
-      nav: navFor(v.kind, { hasTeam }),
+      nav: navFor(v.kind, { hasTeam, canExport: canExport(v.kind, v.sales?.levelCode) }),
       campaigns: campaigns.map((c) => ({
         id: c.id,
         name: c.name,
@@ -279,7 +285,11 @@ export class ScratchReportsService {
     );
   }
 
-  private async where(v: ScratchViewer, campaignId: string, q: ScratchRedemptionFiltersDto) {
+  /**
+   * `missingLinkIsProblem` (the unclaimed list, audit 2026-12-02): a channel with NO link message at all also counts as
+   * "not delivered" — the same rule as the red rows there (history.rules `unclaimedDeliveryProblem`).
+   */
+  async where(v: ScratchViewer, campaignId: string, q: ScratchRedemptionFiltersDto, opts: { missingLinkIsProblem?: boolean } = {}) {
     const { scope, salesUserIds } = this.scope(v, q.scope);
     // Loaded here only for the `flagged` filter; otherwise the list / export load it for their own rows (riskFor).
     const risk = v.kind !== 'SALES' && q.flagged === 'true' ? await this.riskMap(v.clientId, campaignId) : null;
@@ -311,7 +321,7 @@ export class ScratchReportsService {
       });
     }
     if (q.inList) and.push({ outlet: { inList: q.inList === 'true' } });
-    if (q.delivery === 'problem') and.push({ id: { in: await this.problemRedemptionIds(v.clientId, campaignId) } });
+    if (q.delivery === 'problem') and.push({ id: { in: await this.problemRedemptionIds(v.clientId, campaignId, opts.missingLinkIsProblem === true) } });
     if (q.flagged === 'true') {
       if (!risk) throw new ForbiddenException('Flagged redemptions are shown to head office, Gifsy and MIS only.');
       and.push({ id: { in: [...risk.keys()] } });
@@ -325,7 +335,7 @@ export class ScratchReportsService {
    * channel (latest LINK/LINK_RESEND per channel). Same rules as reports.rules `deliveryOf`. Receipt joined
    * tenant-scoped.
    */
-  private async problemRedemptionIds(clientId: string, campaignId: string): Promise<string[]> {
+  private async problemRedemptionIds(clientId: string, campaignId: string, missingLinkIsProblem = false): Promise<string[]> {
     const now = Date.now();
     const cutoff = new Date(now - SCRATCH_NEVER_SENT_AFTER_MS);
     const noReportCutoff = new Date(now - SCRATCH_NO_REPORT_AFTER_MS);
@@ -342,7 +352,21 @@ export class ScratchReportsService {
       WHERE t.status IN ('FAILED', 'NOT_CONFIGURED', 'INVALID_RECIPIENT') OR (t.status = 'QUEUED' AND t."createdAt" < ${cutoff})
         OR (t.status = 'SENT' AND t."receiptStatus" = 'FAILED')
         OR (t.status = 'SENT' AND t."receiptStatus" IN ('QUEUED', 'SENT') AND t."sentOrCreatedAt" <= ${noReportCutoff})`;
-    return [...new Set(rows.map((r) => r.id))];
+    const ids = new Set(rows.map((r) => r.id));
+    if (missingLinkIsProblem) {
+      // A redemption with no LINK / LINK_RESEND message on WhatsApp or on SMS (shown as "never sent" on that channel).
+      const missing = await this.prisma.$queryRaw<{ id: string }[]>`
+        SELECT r.id FROM scratch_redemptions r
+        WHERE r."clientId" = ${clientId} AND r."campaignId" = ${campaignId}
+          AND (
+            NOT EXISTS (SELECT 1 FROM scratch_messages m WHERE m."clientId" = ${clientId} AND m."redemptionId" = r.id
+                          AND m.channel::text = 'WHATSAPP' AND m.kind::text IN ('LINK', 'LINK_RESEND'))
+            OR NOT EXISTS (SELECT 1 FROM scratch_messages m WHERE m."clientId" = ${clientId} AND m."redemptionId" = r.id
+                          AND m.channel::text = 'SMS' AND m.kind::text IN ('LINK', 'LINK_RESEND'))
+          )`;
+      for (const m of missing) ids.add(m.id);
+    }
+    return [...ids];
   }
 
   /** Flags for these rows: null for SALES (never shown); reuse the campaign-wide map when the filter already loaded it. */
@@ -359,14 +383,14 @@ export class ScratchReportsService {
    * is built in memory, not streamed, so nothing half-written is ever sent). The response itself comes from the
    * receipt either way, so it is identical whether or not the write lands.
    */
-  private async receiptsFor(clientId: string, rows: RowIn[]): Promise<Map<string, ScratchReceiptState>> {
+  async receiptsFor(clientId: string, rows: RowIn[]): Promise<Map<string, ScratchReceiptState>> {
     const messages = rows.flatMap((r) => r.messages);
     const receipts = await loadReceiptStates(this.prisma, clientId, messages.map((m) => m.receiptId));
     await persistDeliveryFailures(this.prisma, clientId, messages, receipts);
     return receipts;
   }
 
-  private toRow(
+  toRow(
     r: RowIn,
     v: ScratchViewer,
     state: CampaignLiveState,
@@ -464,7 +488,7 @@ export class ScratchReportsService {
 
   async exportRedemptions(user: JwtPayload, campaignId: string, q: ScratchRedemptionFiltersDto) {
     const v = await this.viewer(user);
-    if (!canExport(v.kind, v.sales?.levelCode)) throw new ForbiddenException(EXPORT_REFUSED_MESSAGE);
+    if (!canExport(v.kind, v.sales?.levelCode)) throw new ForbiddenException(exportRefusedMessage(v.clientId));
     const c = await this.campaign(v.clientId, campaignId);
     const state = campaignLiveState(c, await this.features(v.clientId));
     const { scope, where, risk } = await this.where(v, campaignId, q);
@@ -737,7 +761,7 @@ export class ScratchReportsService {
    * Display label per STORED zone key (§3.2): a ZNM id ⇒ "Name · CODE" (vacant ⇒ code), 'UNZONED' ⇒ "No zone", any
    * other key ⇒ shown as-is. One tenant-scoped read of the distinct ZNM ids on the page / export (deleted rows too).
    */
-  private async zoneLabeller(clientId: string, zoneKeys: string[]): Promise<(zoneKey: string) => string> {
+  async zoneLabeller(clientId: string, zoneKeys: string[]): Promise<(zoneKey: string) => string> {
     const ids = [...new Set(zoneKeys.filter((k) => k && k !== UNZONED))];
     const znms = ids.length
       ? ((await this.prisma.salesUser.findMany({ where: { clientId, id: { in: ids } }, select: ZONE_LABEL_SELECT })) as Array<

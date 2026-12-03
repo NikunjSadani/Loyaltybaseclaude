@@ -290,7 +290,7 @@ describe('Excel export (OQ-19: SALES only at ZNM / NSM; masked)', () => {
 describe('GET /me', () => {
   it('SALES with a team: Allocate + Redeem, no Setup; held per club; export only for ZNM', async () => {
     const z = await svcOf().me(u('SALES_STATE_HEAD'));
-    expect(z.nav).toEqual({ dashboard: true, allocate: true, redeem: true, transactions: true, setup: false });
+    expect(z.nav).toEqual({ dashboard: true, allocate: true, redeem: true, transactions: true, setup: false, reports: true, unclaimed: true });
     expect(z).toMatchObject({ kind: 'SALES', seesAmounts: false, canExport: true, readOnly: false });
     expect(z.sales).toMatchObject({ levelCode: 'ZNM', hasTeam: true });
     expect(z.campaigns[0]).toMatchObject({ id: 'camp1', live: true, liveState: 'LIVE' });
@@ -299,15 +299,17 @@ describe('GET /me', () => {
   it('a rep with nobody below: no Allocate; ASM export refused', async () => {
     const x = await svcOf().me(u('SALES_ISR'));
     expect(x.nav.allocate).toBe(false);
+    expect(x.nav.reports).toBe(false); // OQ-19: no Excel for an ISR ⇒ no Reports menu
+    expect(x.nav.unclaimed).toBe(true);
     expect(x.sales?.hasTeam).toBe(false);
     expect((await svcOf().me(u('SALES_ASM'))).canExport).toBe(false);
   });
   it('HO / Gifsy / MIS', async () => {
-    expect((await svcOf().me(u('CLIENT_ADMIN'))).nav).toEqual({ dashboard: true, allocate: true, redeem: false, transactions: true, setup: false });
+    expect((await svcOf().me(u('CLIENT_ADMIN'))).nav).toEqual({ dashboard: true, allocate: true, redeem: false, transactions: true, setup: false, reports: true, unclaimed: true });
     expect((await svcOf().me(u('GIFSY_ADMIN', { assumed: true }))).nav.setup).toBe(true);
     const mis = await svcOf().me(u('MIS_USER'));
     expect(mis).toMatchObject({ readOnly: true, seesAmounts: true, canExport: true });
-    expect(mis.nav).toEqual({ dashboard: true, allocate: false, redeem: false, transactions: true, setup: false });
+    expect(mis.nav).toEqual({ dashboard: true, allocate: false, redeem: false, transactions: true, setup: false, reports: true, unclaimed: true });
     expect(mis.campaigns[0].clubs[0]).toEqual({ id: 'club1', name: 'Gold', sortOrder: 1 });
   });
   it('a SALES login with no profile is refused loudly', async () => {
@@ -499,13 +501,13 @@ describe('controllers — role matrix + guards', () => {
   const sales = ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR'];
   it('every route is a GET (MIS read-only, OQ-10); readers = SALES + HO + Gifsy + MIS; zones = HO + Gifsy + MIS; never GIFSY_STAFF', () => {
     expect(roles(ScratchMeController.prototype, 'me')).toEqual([...sales, 'CLIENT_ADMIN', 'GIFSY_ADMIN', 'MIS_USER']);
-    for (const m of ['dashboard', 'redemptions', 'exportRedemptions']) {
+    for (const m of ['dashboard', 'redemptions', 'exportRedemptions', 'redemptionHistory', 'unclaimed', 'unclaimedXlsx']) {
       expect(roles(ScratchReportsController.prototype, m)).toEqual([...sales, 'CLIENT_ADMIN', 'GIFSY_ADMIN', 'MIS_USER']);
     }
     expect(roles(ScratchReportsController.prototype, 'zones')).toEqual(['CLIENT_ADMIN', 'GIFSY_ADMIN', 'MIS_USER']);
     for (const [proto, names] of [
       [ScratchMeController.prototype, ['me']],
-      [ScratchReportsController.prototype, ['dashboard', 'redemptions', 'exportRedemptions', 'zones']],
+      [ScratchReportsController.prototype, ['dashboard', 'redemptions', 'exportRedemptions', 'redemptionHistory', 'unclaimed', 'unclaimedXlsx', 'zones']],
     ] as const) {
       for (const n of names) {
         expect(Reflect.getMetadata(METHOD_METADATA, (proto as any)[n])).toBe(RequestMethod.GET);

@@ -70,6 +70,39 @@ function setup(over: { msg?: Record<string, unknown>; red?: Record<string, unkno
 }
 
 describe('ScratchMessengerService', () => {
+  describe('Q8 (owner 2026-12-03): CREDITED is never sent with a ₹0 paid total', () => {
+    const credited = (cards: { amountPaise: bigint | null; approvalStatus: string; payoutStatus: string }[]) =>
+      setup({
+        msg: { kind: 'CREDITED', bodyVarsRef: { kind: 'credited' } },
+        red: {
+          cards,
+          campaign: { name: 'Pilot', endsAt: new Date(), settings: { ...settings, whatsapp: { ...settings.whatsapp, credited: { templateName: 'sc_credited', bodyVars: ['ref', 'totalAmount'] } } } },
+        },
+      });
+    it('every paid card came back from the bank after queuing ⇒ FAILED "nothing is paid any more", nothing sent', async () => {
+      const t = credited([{ amountPaise: 5000n, approvalStatus: 'APPROVED', payoutStatus: 'FAILED' }]);
+      const [o] = await t.svc.sendQueuedMessages(['m1']);
+      expect(o).toMatchObject({ kind: 'CREDITED', status: 'FAILED', error: 'nothing is paid any more (bank return after queuing)' });
+      expect(t.notifications.sendTrackedWhatsappTemplate).not.toHaveBeenCalled();
+      expect(t.finalData()).toMatchObject({ status: 'FAILED', error: 'nothing is paid any more (bank return after queuing)', sentAt: null });
+    });
+    it('even when WhatsApp is not configured (the ₹0 check comes first — the reason is the real one)', async () => {
+      const t = credited([{ amountPaise: 5000n, approvalStatus: 'APPROVED', payoutStatus: 'EXPORTED' }]);
+      (t.msg91.isWhatsappConfigured as jest.Mock).mockReturnValue(false);
+      const [o] = await t.svc.sendQueuedMessages(['m1']);
+      expect(o).toMatchObject({ status: 'FAILED', error: 'nothing is paid any more (bank return after queuing)' });
+    });
+    it('a paid total > ₹0 at send time is sent with THAT total (read at send time)', async () => {
+      const t = credited([
+        { amountPaise: 5000n, approvalStatus: 'APPROVED', payoutStatus: 'PAID' },
+        { amountPaise: 2000n, approvalStatus: 'APPROVED', payoutStatus: 'FAILED' },
+      ]);
+      const [o] = await t.svc.sendQueuedMessages(['m1']);
+      expect(o).toMatchObject({ status: 'SENT' });
+      expect(t.notifications.sendTrackedWhatsappTemplate).toHaveBeenCalledWith(expect.objectContaining({ templateName: 'sc_credited', bodyValues: ['SC-PL25-000001', '₹50.00'] }));
+    });
+  });
+
   it('sends a WhatsApp link with the link as a body variable and marks SENT', async () => {
     const t = setup();
     const [o] = await t.svc.sendLinkMessages(['m1'], LINK);
@@ -248,6 +281,32 @@ describe('ScratchMessengerService', () => {
         attemptedAt: null,
         kind: { in: ['AMOUNT_REVEALED', 'APPROVED', 'CREDITED'] },
       });
+    });
+
+    it('sendQueuedMessages (B1): sends an APPROVED row at once with the APPROVED total only; link ids are skipped', async () => {
+      const approvedSettings = { ...settings, whatsapp: { ...settings.whatsapp, approved: { templateName: 'sc_ok', bodyVars: ['ref', 'totalAmount'] } } };
+      const t = setup({
+        msg: { kind: 'APPROVED', bodyVarsRef: { kind: 'approved' } },
+        red: {
+          campaign: { name: 'Pilot', endsAt: new Date(Date.now() - 86_400_000), settings: approvedSettings },
+          cards: [
+            { amountPaise: 1000n, approvalStatus: 'APPROVED', payoutStatus: 'NONE' },
+            { amountPaise: 5000n, approvalStatus: 'REJECTED', payoutStatus: 'NONE' },
+          ],
+        },
+      });
+      t.prisma.scratchMessage.findMany.mockResolvedValueOnce([{ id: 'm1' }]);
+      const out = await t.svc.sendQueuedMessages(['m1', 'link-row']);
+      expect(out).toHaveLength(1);
+      expect(out[0].status).toBe('SENT');
+      expect(t.prisma.scratchMessage.findMany.mock.calls[0][0].where).toEqual({
+        id: { in: ['m1', 'link-row'] },
+        kind: { in: ['AMOUNT_REVEALED', 'APPROVED', 'CREDITED'] },
+      });
+      expect(t.notifications.sendTrackedWhatsappTemplate).toHaveBeenCalledWith(
+        expect.objectContaining({ templateName: 'sc_ok', bodyValues: ['SC-PL25-000001', '₹10.00'] }),
+      );
+      await expect(t.svc.sendQueuedMessages([])).resolves.toEqual([]);
     });
 
     it('a second amount message for the same redemption is refused (single send)', async () => {

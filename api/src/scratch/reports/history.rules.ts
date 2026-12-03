@@ -1,0 +1,330 @@
+/**
+ * Scratch cards — Phase 1b B3 (redemption history) + B4 (unclaimed links): pure rules (SCRATCH-CARD-MODULE-DESIGN.md
+ * §1 Phase 1b, §5.2 rows *1b*, §8.2, §10A). TENANT-SCOPED, no DB access — unit-tested in history.rules.spec.ts.
+ *
+ *  - History Excel = ONE ROW PER CARD. The card amount comes ONLY from `maskCards` (via the reports service's
+ *    `toRow`): SALES (ZNM / NSM — the only SALES who may download, OQ-19) get "Hidden until scratched" for every card
+ *    the outlet has not revealed; HO / Gifsy / MIS see every amount.
+ *  - Unclaimed = the outlet has not finished: LINK_SENT / OPENED / UPI_CAPTURED (design §5.2). A partly scratched
+ *    redemption (SCRATCHING) is NOT unclaimed — the outlet has the link and is using it.
+ *  - Delivery per channel is the reports `deliveryOf` (effective status incl. NEVER_SENT, "Not delivered: …",
+ *    NO_REPORT after 24 h, delivery not tracked). A channel with NO link message at all is shown as never sent —
+ *    nothing is silently blank.
+ *  - The status WORDS mirror platform/src/lib/scratch/redeem.ts STATUS_LABEL (the screens) so the server-built Excel
+ *    reads exactly like the screen. Keep the two in step.
+ */
+import { managerChainOf, type SalesUserEdge } from '../../sales/sales-hierarchy-access.helper';
+import { rungDisplayLabel } from '../../common/hierarchy-labels';
+import type { DeliveryOut } from './reports.rules';
+
+/** Outlet progress values that count as "unclaimed" (design §5.2 B4). */
+export const UNCLAIMED_PROGRESS = ['LINK_SENT', 'OPENED', 'UPI_CAPTURED'] as const;
+
+export const HIDDEN_AMOUNT_TEXT = 'Hidden until scratched';
+export const NO_MESSAGE_TEXT = 'Never sent — no link message on record for this channel';
+
+/**
+ * The `progress` filter for the unclaimed list: default = all three; a caller-supplied list must stay inside the
+ * three (else an error message — never silently widened or narrowed). Returns the comma list or an error.
+ */
+export function unclaimedProgressFilter(asked: string | undefined): { progress: string } | { error: string } {
+  if (!asked) return { progress: UNCLAIMED_PROGRESS.join(',') };
+  const list = asked.split(',');
+  const bad = list.filter((p) => !(UNCLAIMED_PROGRESS as readonly string[]).includes(p));
+  if (bad.length) {
+    return { error: `Unclaimed links cover "Link sent", "Opened" and "UPI given" only — not: ${bad.map(progressText).join(', ')}.` };
+  }
+  return { progress: list.join(',') };
+}
+
+const STATUS_TEXT: Record<string, string> = {
+  QUEUED: 'Sending…',
+  SENT: 'Sent — waiting for delivery report',
+  NO_REPORT: 'No delivery report after 24 h',
+  SENT_UNTRACKED: 'Sent — delivery not tracked',
+  SENT_REPORT_GONE: 'Sent — delivery report no longer available',
+  DELIVERED: 'Delivered',
+  READ: 'Read',
+  FAILED: 'Failed',
+  NOT_CONFIGURED: 'Not set up',
+  INVALID_RECIPIENT: 'Bad number',
+  NEVER_SENT: 'Never sent',
+};
+
+/** Plain words for a code the map does not know ("PAYMENT_ON_HOLD" → "Payment on hold") — never a raw enum. */
+export function humanEnum(code: string | null | undefined): string {
+  if (!code) return '';
+  const words = code.replace(/[_-]+/g, ' ').trim().toLowerCase();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+/** One channel's delivery cell: "Delivered", "Failed — Not delivered: Number blocked", or the never-sent text. */
+export function deliveryText(d: Pick<DeliveryOut, 'status' | 'error'> | undefined): string {
+  if (!d) return NO_MESSAGE_TEXT;
+  const label = STATUS_TEXT[d.status] ?? humanEnum(d.status);
+  return d.error && ['FAILED', 'NOT_CONFIGURED', 'INVALID_RECIPIENT', 'NO_REPORT', 'NEVER_SENT'].includes(d.status) ? `${label} — ${d.error}` : label;
+}
+
+/** true = the outlet may not have the current link on some channel (a problem, or no message at all on a channel). */
+export function unclaimedDeliveryProblem(delivery: Pick<DeliveryOut, 'channel' | 'problem'>[]): boolean {
+  if (delivery.some((d) => d.problem)) return true;
+  return !(['WHATSAPP', 'SMS'] as const).every((ch) => delivery.some((d) => d.channel === ch));
+}
+
+const PROGRESS_TEXT: Record<string, string> = {
+  LINK_SENT: 'Link sent',
+  OPENED: 'Opened',
+  UPI_CAPTURED: 'UPI given',
+  SCRATCHING: 'Scratching',
+  SCRATCHED: 'Scratched',
+};
+export const progressText = (p: string): string => PROGRESS_TEXT[p] ?? humanEnum(p);
+
+const APPROVAL_TEXT: Record<string, string> = { PENDING: 'Awaiting approval', APPROVED: 'Approved', REJECTED: 'Rejected' };
+const PAYOUT_TEXT: Record<string, string> = { NONE: 'Not paid', EXPORTED: 'In a payment file', PAID: 'Paid', FAILED: 'Payment failed' };
+export const approvalText = (s: string | null | undefined): string => (s ? (APPROVAL_TEXT[s] ?? humanEnum(s)) : '');
+export const payoutText = (s: string | null | undefined): string => (s ? (PAYOUT_TEXT[s] ?? humanEnum(s)) : '');
+
+/** ISO / Date → "1 Dec 2026, 3:04 pm" in IST; '' for none. */
+export function istText(d: Date | string | null | undefined): string {
+  if (!d) return '';
+  const x = d instanceof Date ? d : new Date(d);
+  if (Number.isNaN(x.getTime())) return '';
+  return x.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+}
+
+/** Whole days since `from` (floor, never negative). */
+export function daysSince(from: Date | null | undefined, now: number): number | '' {
+  if (!from) return '';
+  return Math.max(0, Math.floor((now - from.getTime()) / 86_400_000));
+}
+
+export interface PersonNode {
+  id: string;
+  employeeCode: string;
+  deletedAt: Date | null;
+  user: { name: string | null } | null;
+  hierarchyLevel: { code: string } | null;
+}
+
+/**
+ * The managers ABOVE a rep, nearest first, in plain words: "ASM: Person A (E-A) › ZNM: Person Z (E-Z)". Removed
+ * managers stay in the chain, marked "(removed)" (the chain the redemption was made under). Level names in the
+ * tenant's own words (Bajaj: ZNM ⇒ "ZH"). '' when nobody is above.
+ */
+export function managerChainText(clientId: string, repId: string, edges: SalesUserEdge[], people: ReadonlyMap<string, PersonNode>): string {
+  return managerChainOf(repId, edges)
+    .map((id) => {
+      const p = people.get(id);
+      if (!p) return `Unknown person (${id})`;
+      const level = p.hierarchyLevel?.code ? `${rungDisplayLabel(clientId, p.hierarchyLevel.code)}: ` : '';
+      const name = p.user?.name?.trim() || 'Unknown person';
+      return `${level}${name} (${p.employeeCode})${p.deletedAt ? ' (removed)' : ''}`;
+    })
+    .join(' › ');
+}
+
+/** The slice of a reports `toRow` row the sheets need (masked by the service before it gets here). */
+export interface SheetRedemption {
+  ref: string;
+  createdAt: Date;
+  outletCode: string;
+  outletName: string | null;
+  inList: boolean;
+  outletMobile: string;
+  club: { name: string };
+  cardCount: number;
+  casesBefore: string;
+  casesAfter: string;
+  outletProgress: string;
+  firstOpenedAt: Date | null;
+  upiCaptured: boolean;
+  scratchCompletedAt: Date | null;
+  linkIssuedAt: Date;
+  linkSendCount: number;
+  zoneLabel: string;
+  redeemedBy: { name: string; employeeCode: string; levelCode: string | null; removed: boolean };
+  managers: string;
+  cards: Array<{ id: string; cardNumber: string; slot: number | null; revealedAt: Date | null; amountPaise: string | null; amountHidden: boolean; approvalStatus: string | null; payoutStatus: string }>;
+  delivery: Pick<DeliveryOut, 'channel' | 'status' | 'error'>[];
+}
+
+/** Approval / payout details per card (not money — the amount only ever comes from the masked card). */
+export interface CardExtra {
+  approvedAt: Date | null;
+  approvalRemark: string | null;
+  approvalSubRemark: string | null;
+  utr: string | null;
+  paidAt: Date | null;
+  payoutFailureReason: string | null;
+  /** B5b: the card's 194R state in Off-portal payments (scratch-tds.rules SCRATCH_TDS_STATUS_TEXT). */
+  tds194R?: string;
+}
+
+/** Rupees as a number for a visible amount (paise string → 12.5); the hidden text otherwise. */
+export function amountCell(c: { amountPaise: string | null; amountHidden: boolean }): string | number {
+  if (c.amountHidden || c.amountPaise == null) return HIDDEN_AMOUNT_TEXT;
+  return Number(BigInt(c.amountPaise)) / 100;
+}
+
+const levelText = (clientId: string, code: string | null) => (code ? rungDisplayLabel(clientId, code) : '');
+
+/** History header order (B3) — exported so the streaming writer and the tests share one list. */
+export const HISTORY_HEADERS = [
+  'Card number',
+  'Card slot',
+  'Redemption ref',
+  'Redeemed on (IST)',
+  'Outlet ID',
+  'Outlet name',
+  'In outlet list',
+  'Outlet mobile',
+  'Club',
+  'Cases before',
+  'Cases after',
+  'Redeemed by',
+  'Employee code',
+  'Level',
+  'Managers above',
+  'Zone',
+  'Amount (₹)',
+  'Scratched on (IST)',
+  'Outlet progress',
+  'Approval',
+  'Approved / rejected on (IST)',
+  'Approval remark',
+  'Payout',
+  'UTR',
+  'Paid on (IST)',
+  'Payout failure reason',
+  '194R (Off-portal payments)',
+  'WhatsApp link',
+  'SMS link',
+  'Links sent',
+  'Link last sent (IST)',
+] as const;
+
+/**
+ * Head-office-only columns (audit 2026-12-02): HO's free-text approval remark and the payout failure reason never go
+ * into a SALES (ZNM / NSM) file — the columns are left OUT of their file entirely (not blanked).
+ */
+export const HISTORY_INTERNAL_ONLY_HEADERS: readonly string[] = ['Approval remark', 'Payout failure reason', '194R (Off-portal payments)'];
+
+/** The header list for this reader: SALES files leave out HISTORY_INTERNAL_ONLY_HEADERS. */
+export function historyHeadersFor(internal: boolean): string[] {
+  return HISTORY_HEADERS.filter((h) => internal || !HISTORY_INTERNAL_ONLY_HEADERS.includes(h));
+}
+
+const HIDDEN_INDEXES = HISTORY_HEADERS.map((h, i) => (HISTORY_INTERNAL_ONLY_HEADERS.includes(h) ? i : -1)).filter((i) => i >= 0);
+
+/**
+ * One history row per card, in `historyHeadersFor(internal)` order. A redemption with no cards still gets one row
+ * (loud). `internal` = HO / Gifsy / MIS; SALES (false) rows omit the head-office-only columns.
+ */
+export function historyRows(
+  clientId: string,
+  r: SheetRedemption,
+  extras: ReadonlyMap<string, CardExtra>,
+  opts: { internal: boolean } = { internal: true },
+): Array<Array<string | number>> {
+  const full = historyRowsAll(clientId, r, extras);
+  return opts.internal ? full : full.map((row) => row.filter((_, i) => !HIDDEN_INDEXES.includes(i)));
+}
+
+function historyRowsAll(clientId: string, r: SheetRedemption, extras: ReadonlyMap<string, CardExtra>): Array<Array<string | number>> {
+  const wa = r.delivery.find((d) => d.channel === 'WHATSAPP');
+  const sms = r.delivery.find((d) => d.channel === 'SMS');
+  const cards = r.cards.length ? r.cards : [null];
+  return cards.map((c) => {
+    const x = c ? extras.get(c.id) : undefined;
+    const remark = [x?.approvalRemark, x?.approvalSubRemark].filter((s) => s && s.trim()).join(' — ');
+    return [
+      c?.cardNumber ?? 'No card on record',
+      c?.slot ?? '',
+      r.ref,
+      istText(r.createdAt),
+      r.outletCode,
+      r.outletName ?? '',
+      r.inList ? 'Yes' : 'NOT IN LIST',
+      r.outletMobile,
+      r.club.name,
+      r.casesBefore,
+      r.casesAfter,
+      `${r.redeemedBy.name}${r.redeemedBy.removed ? ' (removed)' : ''}`,
+      r.redeemedBy.employeeCode,
+      levelText(clientId, r.redeemedBy.levelCode),
+      r.managers,
+      r.zoneLabel,
+      c ? amountCell(c) : '',
+      c ? (c.revealedAt ? istText(c.revealedAt) : 'Not yet') : '',
+      progressText(r.outletProgress),
+      c ? approvalText(c.approvalStatus) : '',
+      c && c.approvalStatus && c.approvalStatus !== 'PENDING' ? istText(x?.approvedAt) : '',
+      remark,
+      c ? payoutText(c.payoutStatus) : '',
+      x?.utr ?? '',
+      istText(x?.paidAt),
+      x?.payoutFailureReason ?? '',
+      c ? (x?.tds194R ?? '') : '',
+      deliveryText(wa),
+      deliveryText(sms),
+      r.linkSendCount,
+      istText(r.linkIssuedAt),
+    ];
+  });
+}
+
+/** Unclaimed header order (B4 Excel) — one row per redemption, no amounts at all. */
+export const UNCLAIMED_HEADERS = [
+  'Redemption ref',
+  'Redeemed on (IST)',
+  'Outlet ID',
+  'Outlet name',
+  'In outlet list',
+  'Outlet mobile',
+  'Club',
+  'Cards',
+  'Outlet progress',
+  'Opened on (IST)',
+  'UPI given',
+  'Link last sent (IST)',
+  'Days waiting (since redeemed)',
+  'Links sent',
+  'WhatsApp link',
+  'SMS link',
+  'Redeemed by',
+  'Employee code',
+  'Level',
+  'Managers above',
+  'Zone',
+] as const;
+
+export function unclaimedRow(clientId: string, r: SheetRedemption, now: number): Record<string, string | number> {
+  const wa = r.delivery.find((d) => d.channel === 'WHATSAPP');
+  const sms = r.delivery.find((d) => d.channel === 'SMS');
+  const cells: Array<string | number> = [
+    r.ref,
+    istText(r.createdAt),
+    r.outletCode,
+    r.outletName ?? '',
+    r.inList ? 'Yes' : 'NOT IN LIST',
+    r.outletMobile,
+    r.club.name,
+    r.cardCount,
+    progressText(r.outletProgress),
+    r.firstOpenedAt ? istText(r.firstOpenedAt) : 'Not opened',
+    r.upiCaptured ? 'Yes' : 'No',
+    istText(r.linkIssuedAt),
+    // Days the outlet has been waiting since the redemption — a resend does NOT reset it (the last-sent date is beside it).
+    daysSince(r.createdAt, now),
+    r.linkSendCount,
+    deliveryText(wa),
+    deliveryText(sms),
+    `${r.redeemedBy.name}${r.redeemedBy.removed ? ' (removed)' : ''}`,
+    r.redeemedBy.employeeCode,
+    levelText(clientId, r.redeemedBy.levelCode),
+    r.managers,
+    r.zoneLabel,
+  ];
+  return Object.fromEntries(UNCLAIMED_HEADERS.map((h, i) => [h, cells[i]]));
+}

@@ -51,14 +51,15 @@ describe('seesAmounts / canExport (D1′ scope, OQ-19)', () => {
 });
 
 describe('navFor', () => {
-  it('SALES: Allocate only with someone below them; Redeem always; no Setup', () => {
-    expect(navFor('SALES', { hasTeam: true })).toEqual({ dashboard: true, allocate: true, redeem: true, transactions: true, setup: false });
-    expect(navFor('SALES', { hasTeam: false })).toEqual({ dashboard: true, allocate: false, redeem: true, transactions: true, setup: false });
+  it('SALES: Allocate only with someone below them; Redeem always; no Setup; Reports only when they may download', () => {
+    expect(navFor('SALES', { hasTeam: true })).toEqual({ dashboard: true, allocate: true, redeem: true, transactions: true, setup: false, reports: false, unclaimed: true });
+    expect(navFor('SALES', { hasTeam: false })).toEqual({ dashboard: true, allocate: false, redeem: true, transactions: true, setup: false, reports: false, unclaimed: true });
+    expect(navFor('SALES', { hasTeam: true, canExport: true }).reports).toBe(true);
   });
-  it('HO: Allocate (pool operator), no Redeem; Gifsy also Setup; MIS read-only = Dashboard + Transactions', () => {
-    expect(navFor('HO', { hasTeam: false })).toEqual({ dashboard: true, allocate: true, redeem: false, transactions: true, setup: false });
-    expect(navFor('GIFSY', { hasTeam: false })).toEqual({ dashboard: true, allocate: true, redeem: false, transactions: true, setup: true });
-    expect(navFor('MIS', { hasTeam: true })).toEqual({ dashboard: true, allocate: false, redeem: false, transactions: true, setup: false });
+  it('HO: Allocate (pool operator), no Redeem; Gifsy also Setup; MIS read-only = Dashboard + Transactions + Reports + Unclaimed', () => {
+    expect(navFor('HO', { hasTeam: false })).toEqual({ dashboard: true, allocate: true, redeem: false, transactions: true, setup: false, reports: true, unclaimed: true });
+    expect(navFor('GIFSY', { hasTeam: false })).toEqual({ dashboard: true, allocate: true, redeem: false, transactions: true, setup: true, reports: true, unclaimed: true });
+    expect(navFor('MIS', { hasTeam: true })).toEqual({ dashboard: true, allocate: false, redeem: false, transactions: true, setup: false, reports: true, unclaimed: true });
   });
 });
 

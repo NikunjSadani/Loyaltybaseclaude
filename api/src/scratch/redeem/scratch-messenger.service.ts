@@ -83,6 +83,8 @@ const MSG = {
   alreadySent: 'Not sent — the amount message was already sent for this redemption (sent once only).',
   noRedemption: 'Not sent — the message has no redemption.',
   missingLink: 'Not sent — the link was not available to the sender (it is never stored). Use Resend to issue a new link.',
+  /** Q8 (owner 2026-12-03): a CREDITED message whose paid total is ₹0 at send time is never sent. */
+  nothingPaid: 'nothing is paid any more (bank return after queuing)',
 };
 
 type Row = {
@@ -116,6 +118,30 @@ export class ScratchMessengerService {
   async sendLinkMessages(messageIds: string[], link: string): Promise<ScratchMessageOutcome[]> {
     const out: ScratchMessageOutcome[] = [];
     for (const id of messageIds) out.push(await this.deliverOne(id, link));
+    return out;
+  }
+
+  /**
+   * Send the given QUEUED rows of a drainable kind (APPROVED / CREDITED / AMOUNT_REVEALED) now instead of waiting for
+   * the drain (B1: a single approval shows its real outcome). Same claim as the drain — a row the drain already took
+   * is reported, never sent twice. Non-drainable ids are skipped (no outcome). Never throws.
+   */
+  async sendQueuedMessages(messageIds: string[]): Promise<ScratchMessageOutcome[]> {
+    if (!messageIds.length) return [];
+    let rows: { id: string }[];
+    try {
+      rows = await this.prisma.scratchMessage.findMany({
+        where: { id: { in: messageIds }, kind: { in: DRAINABLE_KINDS } },
+        select: { id: true },
+      });
+    } catch (e) {
+      // The rows stay QUEUED and the drain sends them within ~30 s.
+      this.logger.error(`[scratch-messenger] queued messages could not be read for an immediate send: ${String(e)}`);
+      return [];
+    }
+    const ok = new Set(rows.map((r) => r.id));
+    const out: ScratchMessageOutcome[] = [];
+    for (const id of messageIds) if (ok.has(id)) out.push(await this.deliverOne(id, null));
     return out;
   }
 
@@ -260,6 +286,36 @@ export class ScratchMessengerService {
     }
   }
 
+  /**
+   * Q8 + audit 2026-12-03 (I): a CREDITED message whose paid total is ₹0 at send time is not sent — and the redemption's
+   * "credited" claim (`creditedNotifiedAt`) is RELEASED, so a later payment of this redemption queues the message again
+   * (once — the import's conditional claim). Done under the redemption row lock (the lock order of every payout writer),
+   * re-reading the paid total there: if a card was paid meanwhile, that total is returned and the message is sent. The
+   * claim is released only when no other CREDITED message of the redemption is queued or sent. Never throws (an error
+   * keeps the old behaviour: not sent, claim kept). Returns the paid total (≤ 0 ⇒ not sent).
+   */
+  private async creditedNothingPaid(row: Row, redemptionId: string): Promise<bigint> {
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM scratch_redemptions WHERE id = ${redemptionId} AND "clientId" = ${row.clientId} FOR UPDATE`;
+        const [p] = await tx.$queryRaw<{ paid: bigint | null }[]>`
+          SELECT SUM(c."amountPaise") AS paid FROM scratch_cards c
+          WHERE c."redemptionId" = ${redemptionId} AND c."clientId" = ${row.clientId} AND c."payoutStatus" = 'PAID'`;
+        const paid = p?.paid != null ? BigInt(p.paid) : 0n;
+        if (paid > 0n) return paid;
+        await tx.$executeRaw`
+          UPDATE scratch_redemptions AS r SET "creditedNotifiedAt" = NULL
+          WHERE r.id = ${redemptionId} AND r."clientId" = ${row.clientId} AND r."creditedNotifiedAt" IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM scratch_messages m WHERE m."redemptionId" = r.id AND m."clientId" = ${row.clientId}
+                            AND m.kind = 'CREDITED' AND m.id <> ${row.id} AND m.status IN ('QUEUED', 'SENT'))`;
+        return 0n;
+      });
+    } catch (e) {
+      this.logger.error(`[scratch-messenger] CREDITED ₹0 claim release failed (message ${row.id}): ${String((e as Error)?.message ?? e)}`);
+      return 0n;
+    }
+  }
+
   private async attempt(row: Row, link: string | null): Promise<AttemptResult> {
     const fail = (status: ScratchMessageStatus, error: string) => ({ outcome: { status, error } });
     if (!row.redemptionId) return fail('FAILED', MSG.noRedemption);
@@ -292,19 +348,26 @@ export class ScratchMessengerService {
     }
     if (row.kind === 'AMOUNT_REVEALED' && red.amountMessageSentAt) return fail('FAILED', MSG.alreadySent);
 
-    if (!this.msg91.isWhatsappConfigured()) return fail('NOT_CONFIGURED', MSG.notConfigured);
-    if (!/^\d{10}$/.test(red.outletMobile)) return fail('INVALID_RECIPIENT', MSG.badRecipient);
-
-    const settings: ScratchCampaignSettings = isObj(red.campaign.settings) ? (red.campaign.settings as ScratchCampaignSettings) : {};
     const cards = red.cards;
     const sum = (pred: (c: (typeof cards)[number]) => boolean) =>
       cards.filter(pred).reduce((a, c) => a + (c.amountPaise ?? 0n), 0n);
-    const total =
+    let total =
       row.kind === 'APPROVED'
         ? sum((c) => c.approvalStatus === 'APPROVED')
         : row.kind === 'CREDITED'
           ? sum((c) => c.payoutStatus === 'PAID')
           : sum(() => true);
+    // Q8: the paid total is read NOW (send time) — ₹0 (every paid card came back from the bank after the message was
+    // queued) ⇒ never sent; FAILED with the plain reason, so it shows under "Outlet messages not sent".
+    if (row.kind === 'CREDITED' && total <= 0n) {
+      total = await this.creditedNothingPaid(row, red.id);
+      if (total <= 0n) return fail('FAILED', MSG.nothingPaid);
+    }
+
+    if (!this.msg91.isWhatsappConfigured()) return fail('NOT_CONFIGURED', MSG.notConfigured);
+    if (!/^\d{10}$/.test(red.outletMobile)) return fail('INVALID_RECIPIENT', MSG.badRecipient);
+
+    const settings: ScratchCampaignSettings = isObj(red.campaign.settings) ? (red.campaign.settings as ScratchCampaignSettings) : {};
     const values: Record<ScratchTemplateToken, string> = {
       outletName: (red.outlet.name ?? '').trim() || red.outlet.outletCode,
       outletCode: red.outlet.outletCode,

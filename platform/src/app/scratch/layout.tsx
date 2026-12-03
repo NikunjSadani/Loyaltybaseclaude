@@ -24,7 +24,8 @@
  *
  * Restyle (D24) hooks onto the `.scratch-theme` wrapper — no edits to components/ui/*.
  * Phones (UI/UX audit): the Sidebar (and its user + Sign out) is desktop-only, so the header shows who is signed in
- * and a Sign out button below the lg breakpoint.
+ * and a Sign out button below the lg breakpoint. The phone bottom bar holds at most 5 entries (audit 2026-12-02):
+ * the role's 4 most-used + "More" → /scratch/more (scratch-nav.ts mobileNavSplit); the shared NavBottom is unchanged.
  */
 
 import React, { useEffect, useState } from 'react';
@@ -40,7 +41,8 @@ import { useClientConfig } from '@/lib/platform/client-config-context';
 import { appDisplayName } from '@/lib/platform/app-display-name';
 import { useScratchLanding, ScratchLandingFailed } from '@/lib/scratch-landing';
 import { filterNavByMe, ScratchMeContext, useLoadScratchMe } from '@/lib/scratch/me';
-import { SCRATCH_NAV as NAV, SCRATCH_SALES_ROLES as SALES_ROLES } from './scratch-nav';
+import { mobileNavSplit, SCRATCH_NAV as NAV, SCRATCH_SALES_ROLES as SALES_ROLES } from './scratch-nav';
+import { ScratchMoreNavContext } from './_components/scratch-more-nav';
 
 const ROLE_LABEL: Record<string, string> = {
   CLIENT_ADMIN: 'Head office',
@@ -74,6 +76,8 @@ function ScratchShell({ children }: { children: React.ReactNode }) {
   // /me pending → no menu yet; /me failed → the role menu (with the banner below); /me ready → only what applies.
   const navItems = !portalOpen || !role || me.status === 'loading' ? [] : filterNavByMe(roleNav, me.status === 'ready' ? me.me : null);
   const nav: NavItem[] = navItems.map(({ href, label, icon }) => ({ href, label, icon }));
+  // Phone bar: at most 5 entries — the role's 4 most-used + "More" (/scratch/more lists the rest). Desktop: everything.
+  const mobile = mobileNavSplit(nav, role);
 
   const roleLabel = ROLE_LABEL[role] ?? (SALES_ROLES.includes(role) ? 'Sales' : '');
 
@@ -128,7 +132,7 @@ function ScratchShell({ children }: { children: React.ReactNode }) {
             </button>
           </div>
         )}
-        {children}
+        <ScratchMoreNavContext.Provider value={{ more: mobile.more, all: nav }}>{children}</ScratchMoreNavContext.Provider>
       </ScratchMeContext.Provider>
     );
   }
@@ -178,7 +182,7 @@ function ScratchShell({ children }: { children: React.ReactNode }) {
           this wrapper hides the fixed bar (display:none hides its fixed child too). Shared NavBottom left untouched. */}
       {nav.length > 0 && (
         <div className="lg:hidden" data-testid="scratch-bottom-nav-mobile">
-          <NavBottom items={nav} />
+          <NavBottom items={mobile.bar} />
         </div>
       )}
     </div>
