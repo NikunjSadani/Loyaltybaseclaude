@@ -463,11 +463,13 @@ export class PayoutTrackerDataService {
     const rlpKeyOf = (r: ComputePreviewRow, route: 'RLP_UNNATI' | 'RLP_SAMT', strict: boolean): RlpPart | undefined => {
       if (r.kpiCode === KPI.TOTAL) {
         if (route === 'RLP_SAMT') return 'TOTAL';
-        // Unnati's TOTAL rule IS the "Visibility Payout" column of Bajaj's format (₹500 Metro / ₹250 Non-Metro) — whether
-        // or not the rule still gates on visibility. Owner 2026-12-02 removed the visibility gate from it (rule v4); the
-        // column and its place are unchanged (owner 2026-12-03). Previously a TOTAL rule that did not read visibility
-        // held every Unnati outlet back.
-        return 'VISIBILITY';
+        const reads = readsVisibility(r);
+        if (reads === true) return 'VISIBILITY';
+        if (!strict && reads === undefined) return 'VISIBILITY'; // NO_RULE / SKIP with no rule: the only Unnati TOTAL part
+        if (!strict) return undefined;
+        throw new HoldOutlet(
+          `TOTAL (rule ${ruleLabel(r)}): ${reads === false ? 'does not read visibility' : 'could not be identified'} — not a known Unnati payout part (Unnati TOTAL = the visibility payout)`,
+        );
       }
       const key = RLP_KPI[r.kpiCode];
       // SAMT's Total Payout = the TOTAL rule + LINES only — any other KPI has no place on the sheet.
