@@ -19,6 +19,8 @@ import { DownloadActionStatus } from '@/components/exports/download-action-statu
 import { formatISTDate } from '@/lib/ist-date';
 import {
   categoryShort,
+  fileTdsSummary,
+  fileTdsTreatmentWords,
   formatPaiseString,
   missingAcknowledgementsOf,
   MODE_LABEL,
@@ -28,6 +30,8 @@ import {
   type OffPortalPreviewRow,
 } from '@/lib/off-portal-payments';
 import { ErrorBlock, inputCls } from '../../fund/_components/fund-ui';
+import { buildRowsToFixWorkbook, rowsToFixFileName, sha256Hex } from '@/lib/off-portal-rows-to-fix';
+import { downloadBlob } from '@/lib/download';
 
 const LOST_REPLY_NOTE =
   'The server did not answer — the payments may or may not have been recorded. Check the register below before confirming again.';
@@ -225,14 +229,16 @@ export function OffPortalUploadPanel({ onRecorded }: { onRecorded: () => void })
             <PreviewFact label="Rows in file" value={`${preview.rowsInFile}${preview.blankRows ? ` (${preview.blankRows} blank, ignored)` : ''}`} />
             <PreviewFact label="Will be recorded" value={`${preview.recordableCount} · ${formatPaiseString(preview.recordableTotalPaise)}`} testId="opp-recordable" />
             <PreviewFact label="Rows with errors (not recorded)" value={String(preview.invalidCount)} tone={preview.invalidCount ? 'bad' : undefined} />
-            <PreviewFact
-              label="Visibility TDS for this client"
-              value={`${preview.tdsPolicy.visibilitySection} · ${preview.tdsPolicy.methodology === 'DEDUCT' ? 'Deduct' : 'Gross-up'}`}
-            />
+            <FileTdsFact rows={preview.rows} />
           </dl>
 
           {preview.recordableCount === 0 && (
             <ErrorBlock message="No row in this file can be recorded — fix the errors below and preview again." />
+          )}
+
+          {preview.categories.length > 0 && file && (
+            // Remount (fresh message) whenever the preview is replaced, e.g. the automatic re-preview after a refused confirm.
+            <RowsToFixDownload key={`${preview.fileSha256}|${preview.invalidCount}|${preview.recordableCount}|${preview.categories.length}`} file={file} preview={preview} />
           )}
 
           {preview.categories.length > 0 ? (
@@ -511,6 +517,86 @@ function Pager({ page, pages, total, onPage, label }: { page: number; pages: num
         <button type="button" onClick={() => onPage(page - 1)} disabled={page <= 1} className="rounded border border-gray-300 bg-white px-2 py-1 disabled:opacity-50">Previous</button>
         <button type="button" onClick={() => onPage(page + 1)} disabled={page >= pages} className="rounded border border-gray-300 bg-white px-2 py-1 disabled:opacity-50">Next</button>
       </div>
+    </div>
+  );
+}
+
+/**
+ * "Download rows to fix (Excel)" (owner 2026-12-03): sheet 1 = the refused rows copied from the chosen file + a Problem
+ * column (fix and upload as-is); sheet 2 = every warning row with its notes. Built in the browser — nothing is sent.
+ */
+function RowsToFixDownload({ file, preview }: { file: File; preview: OffPortalPreview }) {
+  const [state, setState] = useState<{ kind: 'idle' | 'busy' } | { kind: 'done' | 'error'; text: string }>({ kind: 'idle' });
+  const hasErrors = preview.invalid.length > 0;
+  async function run() {
+    setState({ kind: 'busy' });
+    try {
+      const bytes = await file.arrayBuffer();
+      // The rows are copied by row number — refuse if the file on disk is no longer the one that was previewed.
+      if ((await sha256Hex(bytes)) !== preview.fileSha256) {
+        setState({ kind: 'error', text: 'The file has changed since the preview, so its rows may not line up. Preview it again, then download.' });
+        return;
+      }
+      const r = buildRowsToFixWorkbook(bytes, preview);
+      downloadBlob(new Blob([r.workbook], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), rowsToFixFileName(file.name));
+      const first = r.errorRows
+        ? `${r.errorRows} row${r.errorRows === 1 ? '' : 's'} with errors on the first sheet: fix ${r.errorRows === 1 ? 'it' : 'them'} and upload that file as it is`
+        : 'no rows with errors (the first sheet is empty)';
+      setState({
+        kind: r.notFoundInFile ? 'error' : 'done',
+        text:
+          `Downloaded: ${first}; ${r.warningLines} warning line${r.warningLines === 1 ? '' : 's'} on the second sheet.` +
+          (r.notFoundInFile
+            ? ` ${r.notFoundInFile} error row${r.notFoundInFile === 1 ? ' was' : 's were'} not found in the chosen file — listed at the bottom of the first sheet with their Outlet ID; re-enter ${r.notFoundInFile === 1 ? 'it' : 'them'}.`
+            : ''),
+      });
+    } catch (e) {
+      setState({ kind: 'error', text: `The Excel file could not be made: ${e instanceof Error ? e.message : String(e)}. Use the sections below, or preview the file again.` });
+    }
+  }
+  const msg = state.kind === 'done' || state.kind === 'error' ? state.text : '';
+  return (
+    <div className="flex flex-wrap items-center gap-3 rounded-xl border border-gray-200 bg-gray-50 px-4 py-3" data-testid="opp-rows-to-fix">
+      <button
+        type="button"
+        onClick={() => void run()}
+        disabled={state.kind === 'busy'}
+        className="inline-flex items-center gap-1.5 rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium text-gray-800 hover:bg-gray-50 disabled:opacity-60"
+      >
+        {state.kind === 'busy' ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden /> : <Download className="h-3.5 w-3.5" aria-hidden />}
+        {state.kind === 'busy' ? 'Preparing…' : hasErrors ? 'Download rows to fix (Excel)' : 'Download warning rows (Excel)'}
+      </button>
+      <p className="flex-1 text-xs text-gray-600">
+        {hasErrors
+          ? 'Sheet 1: the rows with errors, copied from your file with a Problem column. Fix them and upload that file as it is. Sheet 2: every warning row with its note, to check in Excel. Downloading does not tick anything: still open and tick each warning below.'
+          : 'No rows with errors. The file lists every warning row with its note (sheet 2), to check in Excel. Downloading does not tick anything: still open and tick each warning below.'}
+      </p>
+      {/* Always mounted so screen readers announce the text when it changes. */}
+      <p role="status" aria-live="polite" data-testid="opp-rows-to-fix-status" className={`w-full text-xs ${state.kind === 'error' ? 'font-medium text-red-700' : 'text-green-800'} ${msg ? '' : 'sr-only'}`}>
+        {msg}
+      </p>
+    </div>
+  );
+}
+
+/** "TDS for this file" — one line per payment type + treatment among the rows that WILL be recorded (owner 2026-12-03). */
+function FileTdsFact({ rows }: { rows: OffPortalPreviewRow[] }) {
+  const lines = useMemo(() => fileTdsSummary(rows), [rows]);
+  return (
+    <div className="rounded-lg border border-gray-200 px-3 py-2" data-testid="opp-file-tds">
+      <dt className="text-[11px] text-gray-500">TDS for this file</dt>
+      {lines.length === 0 ? (
+        <dd className="mt-0.5 font-semibold text-gray-900">No rows to record</dd>
+      ) : (
+        lines.map((l) => (
+          <dd key={`${l.stream}|${l.section}|${l.methodology ?? ''}|${l.noPan194C ? 'nopan' : ''}`} className="mt-0.5 text-gray-900" data-testid="opp-file-tds-line">
+            <span className="font-semibold">
+              {STREAM_LABEL[l.stream] ?? l.stream}: {l.rows} row{l.rows === 1 ? '' : 's'} · {formatPaiseString(l.totalPaise)}
+            </span>
+            <span className="block text-xs text-gray-600">{fileTdsTreatmentWords(l)}</span>
+          </dd>
+        ))
+      )}
     </div>
   );
 }

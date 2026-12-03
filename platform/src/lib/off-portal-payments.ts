@@ -58,6 +58,55 @@ export interface OffPortalPreview {
   rowsTruncated: boolean;
 }
 
+/** One line of the preview's "TDS for this file" tile: the recordable rows that share a payment type + TDS treatment. */
+export interface FileTdsLine {
+  stream: OffPortalStream;
+  section: '194R' | '194C';
+  methodology: string | null;
+  /** 194C only: the rows have no PAN — never withheld, recovered from the client (not a shortfall). */
+  noPan194C: boolean;
+  rows: number;
+  totalPaise: string;
+}
+
+/**
+ * Summarise the TDS treatment of THIS file's recordable rows (owner 2026-12-03: the tile must describe the uploaded
+ * file, not the client's fixed visibility setting). Built from each row's own server-resolved section + method, so it
+ * can never disagree with the row table. Incentive lines first, then visibility; empty when nothing is recordable.
+ */
+export function fileTdsSummary(rows: OffPortalPreviewRow[]): FileTdsLine[] {
+  const byKey = new Map<string, FileTdsLine & { total: bigint }>();
+  for (const r of rows) {
+    const methodology = r.tdsMethodology ?? null;
+    // Mirrors the server's per-row wording: a 194C row without a PAN is treated differently (not a shortfall).
+    const noPan194C = r.tdsSection === '194C' && !r.panNumber;
+    const key = `${r.payoutStream}|${r.tdsSection}|${methodology ?? ''}|${noPan194C ? 'nopan' : ''}`;
+    const line = byKey.get(key) ?? { stream: r.payoutStream, section: r.tdsSection, methodology, noPan194C, rows: 0, totalPaise: '0', total: BigInt(0) };
+    line.rows += 1;
+    // The server always sends a whole-paise integer string; a bad one throws (loudly) rather than skewing the total.
+    line.total += BigInt(r.amountPaise);
+    byKey.set(key, line);
+  }
+  const order = (s: OffPortalStream) => (s === 'INCENTIVE' ? 0 : 1);
+  return [...byKey.values()]
+    .sort(
+      (a, b) =>
+        order(a.stream) - order(b.stream) ||
+        a.section.localeCompare(b.section) ||
+        (a.methodology ?? '').localeCompare(b.methodology ?? '') ||
+        Number(a.noPan194C) - Number(b.noPan194C),
+    )
+    .map(({ total, ...l }) => ({ ...l, totalPaise: total.toString() }));
+}
+
+/** Plain words for a line's TDS treatment (off-portal rows are already paid — nothing is ever withheld from them). */
+export function fileTdsTreatmentWords(l: Pick<FileTdsLine, 'section' | 'methodology' | 'noPan194C'>): string {
+  if (l.noPan194C) return '194C · no PAN: not withheld; recovered from the client with the outlet\'s next portal payment (not a shortfall)';
+  if (l.methodology === 'DEDUCT') return `${l.section} · Deduct (not withheld; shown as a shortfall on the TDS report)`;
+  if (l.methodology === 'GROSS_UP') return `${l.section} · client bears the TDS (gross-up)`;
+  return `${l.section} · TDS method not yet recorded`;
+}
+
 export interface OffPortalConfirmResult {
   uploadId: string;
   recorded: number;
