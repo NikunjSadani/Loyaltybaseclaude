@@ -9,6 +9,7 @@
  *  O5: Void needs a reason of at least 5 characters; sends { reason }; shows the server message; reloads
  *  O6: read-only (CLIENT_ADMIN: canWrite false, piiMasked) → no upload, no Void, the masked-PII note
  *  O7: a failed register load → error with retry; empty register → empty state
+ *  O12–O14: the "TDS for this file" tile summarises the FILE's rows (owner 2026-12-03), not the client setting
  * Run: npx vitest run src/app/admin/off-portal-payments/__tests__/off-portal-payments-page.test.tsx
  */
 import React from 'react';
@@ -49,7 +50,7 @@ const PREVIEW = {
   invalid: [{ rowNumber: 4, outletCode: 'BJ-X', outletName: 'Bad Row', errors: ['Amount is not a number'] }],
   invalidTruncated: false,
   rows: [
-    { rowNumber: 2, outletCode: 'BJ-001', outletName: 'Shree Stores', onPortal: true, portalOutletName: 'Shree Stores', amountPaise: '150000', paymentDate: '2026-11-10', period: '2026-10', payoutStream: 'VISIBILITY', paymentMode: 'CASH', utr: 'UTR123', panNumber: 'ABCDE1234F', panSource: 'FILE', tdsSection: '194R', flags: [], notes: [] },
+    { rowNumber: 2, outletCode: 'BJ-001', outletName: 'Shree Stores', onPortal: true, portalOutletName: 'Shree Stores', amountPaise: '150000', paymentDate: '2026-11-10', period: '2026-10', payoutStream: 'VISIBILITY', paymentMode: 'CASH', utr: 'UTR123', panNumber: 'ABCDE1234F', panSource: 'FILE', tdsSection: '194R', tdsMethodology: 'DEDUCT', flags: [], notes: [] },
     { rowNumber: 3, outletCode: 'NEW-9', outletName: 'New Outlet', onPortal: false, portalOutletName: null, amountPaise: '100000', paymentDate: '2026-11-11', period: '2026-10', payoutStream: 'INCENTIVE', paymentMode: 'GIFT', utr: null, panNumber: null, panSource: 'NONE', tdsSection: '194R', tdsMethodology: 'GROSS_UP', tdsKey: 'NOPAN:client:NEW-9', tdsTreatment: "194R · borne by the client (gross-up) · this Outlet ID's no-PAN key", flags: ['NEW_PAYEE'], notes: ['Recorded as an off-portal payee'] },
   ],
   rowsTruncated: false,
@@ -375,5 +376,58 @@ describe('OFF-PORTAL PAYMENTS — /admin/off-portal-payments', () => {
     expect(within(table).getByText('Scratch prize')).toBeInTheDocument();
     expect(within(table).getByText('TDS method not yet recorded')).toBeInTheDocument();
     expect(within(table).getByText('Portal PAN used')).toBeInTheDocument();
+  });
+
+  it('O12: the "TDS for this file" tile describes the FILE (one line per payment type + treatment), not the client setting', async () => {
+    stubFetch();
+    await previewFile();
+    const tile = screen.getByTestId('opp-file-tds');
+    expect(within(tile).getByText('TDS for this file')).toBeInTheDocument();
+    expect(screen.queryByText('Visibility TDS for this client')).toBeNull();
+    const lines = within(tile).getAllByTestId('opp-file-tds-line');
+    expect(lines).toHaveLength(2);
+    // Incentive first, then visibility — each with its own rows, amount and treatment.
+    expect(lines[0]).toHaveTextContent('Incentive: 1 row · ₹1,000.00');
+    expect(lines[0]).toHaveTextContent('194R · client bears the TDS (gross-up)');
+    expect(lines[1]).toHaveTextContent('Visibility: 1 row · ₹1,500.00');
+    expect(lines[1]).toHaveTextContent('194R · Deduct (not withheld; shown as a shortfall on the TDS report)');
+  });
+
+  it('O13: an incentive-only file shows only the incentive line (the client visibility setting is not shown)', async () => {
+    const incOnly = { ...PREVIEW, rows: [PREVIEW.rows[1], { ...PREVIEW.rows[1], rowNumber: 5, amountPaise: '50000' }] };
+    stubFetch((u) => (u.includes('/off-portal-payments/preview') ? { body: { success: true, data: incOnly } } : undefined));
+    await previewFile();
+    const lines = within(screen.getByTestId('opp-file-tds')).getAllByTestId('opp-file-tds-line');
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toHaveTextContent('Incentive: 2 rows · ₹1,500.00');
+    expect(within(screen.getByTestId('opp-file-tds')).queryByText(/Visibility/)).toBeNull();
+  });
+
+  it('O14: no recordable rows → "No rows to record"', async () => {
+    const none = { ...PREVIEW, recordableCount: 0, recordableTotalPaise: '0', rows: [] };
+    stubFetch((u) => (u.includes('/off-portal-payments/preview') ? { body: { success: true, data: none } } : undefined));
+    await previewFile();
+    expect(within(screen.getByTestId('opp-file-tds')).getByText('No rows to record')).toBeInTheDocument();
+  });
+
+  it('O15: 194C visibility rows split by PAN — with a PAN = Deduct shortfall; without = recovered (not a shortfall)', async () => {
+    const vis = PREVIEW.rows[0];
+    const c194 = {
+      ...PREVIEW,
+      tdsPolicy: { visibilitySection: '194C', methodology: 'DEDUCT' },
+      rows: [
+        { ...vis, rowNumber: 2, tdsSection: '194C', tdsMethodology: 'DEDUCT', panNumber: null, panSource: 'NONE', amountPaise: '20000' },
+        { ...vis, rowNumber: 3, tdsSection: '194C', tdsMethodology: 'DEDUCT', panNumber: 'ABCDE1234F', amountPaise: '30000' },
+        { ...vis, rowNumber: 4, tdsSection: '194C', tdsMethodology: 'DEDUCT', panNumber: null, panSource: 'NONE', amountPaise: '10000' },
+      ],
+    };
+    stubFetch((u) => (u.includes('/off-portal-payments/preview') ? { body: { success: true, data: c194 } } : undefined));
+    await previewFile();
+    const lines = within(screen.getByTestId('opp-file-tds')).getAllByTestId('opp-file-tds-line');
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toHaveTextContent('Visibility: 1 row · ₹300.00');
+    expect(lines[0]).toHaveTextContent('194C · Deduct (not withheld; shown as a shortfall on the TDS report)');
+    expect(lines[1]).toHaveTextContent('Visibility: 2 rows · ₹300.00');
+    expect(lines[1]).toHaveTextContent('194C · no PAN: not withheld; recovered from the client');
   });
 });

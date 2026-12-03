@@ -19,6 +19,8 @@ import { DownloadActionStatus } from '@/components/exports/download-action-statu
 import { formatISTDate } from '@/lib/ist-date';
 import {
   categoryShort,
+  fileTdsSummary,
+  fileTdsTreatmentWords,
   formatPaiseString,
   missingAcknowledgementsOf,
   MODE_LABEL,
@@ -225,10 +227,7 @@ export function OffPortalUploadPanel({ onRecorded }: { onRecorded: () => void })
             <PreviewFact label="Rows in file" value={`${preview.rowsInFile}${preview.blankRows ? ` (${preview.blankRows} blank, ignored)` : ''}`} />
             <PreviewFact label="Will be recorded" value={`${preview.recordableCount} · ${formatPaiseString(preview.recordableTotalPaise)}`} testId="opp-recordable" />
             <PreviewFact label="Rows with errors (not recorded)" value={String(preview.invalidCount)} tone={preview.invalidCount ? 'bad' : undefined} />
-            <PreviewFact
-              label="Visibility TDS for this client"
-              value={`${preview.tdsPolicy.visibilitySection} · ${preview.tdsPolicy.methodology === 'DEDUCT' ? 'Deduct' : 'Gross-up'}`}
-            />
+            <FileTdsFact rows={preview.rows} />
           </dl>
 
           {preview.recordableCount === 0 && (
@@ -511,6 +510,28 @@ function Pager({ page, pages, total, onPage, label }: { page: number; pages: num
         <button type="button" onClick={() => onPage(page - 1)} disabled={page <= 1} className="rounded border border-gray-300 bg-white px-2 py-1 disabled:opacity-50">Previous</button>
         <button type="button" onClick={() => onPage(page + 1)} disabled={page >= pages} className="rounded border border-gray-300 bg-white px-2 py-1 disabled:opacity-50">Next</button>
       </div>
+    </div>
+  );
+}
+
+/** "TDS for this file" — one line per payment type + treatment among the rows that WILL be recorded (owner 2026-12-03). */
+function FileTdsFact({ rows }: { rows: OffPortalPreviewRow[] }) {
+  const lines = useMemo(() => fileTdsSummary(rows), [rows]);
+  return (
+    <div className="rounded-lg border border-gray-200 px-3 py-2" data-testid="opp-file-tds">
+      <dt className="text-[11px] text-gray-500">TDS for this file</dt>
+      {lines.length === 0 ? (
+        <dd className="mt-0.5 font-semibold text-gray-900">No rows to record</dd>
+      ) : (
+        lines.map((l) => (
+          <dd key={`${l.stream}|${l.section}|${l.methodology ?? ''}|${l.noPan194C ? 'nopan' : ''}`} className="mt-0.5 text-gray-900" data-testid="opp-file-tds-line">
+            <span className="font-semibold">
+              {STREAM_LABEL[l.stream] ?? l.stream}: {l.rows} row{l.rows === 1 ? '' : 's'} · {formatPaiseString(l.totalPaise)}
+            </span>
+            <span className="block text-xs text-gray-600">{fileTdsTreatmentWords(l)}</span>
+          </dd>
+        ))
+      )}
     </div>
   );
 }
