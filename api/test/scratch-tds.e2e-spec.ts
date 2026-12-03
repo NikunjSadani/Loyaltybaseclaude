@@ -324,7 +324,7 @@ d(`Scratch 194R recorder × real Postgres (B5b) [${MODE ?? 'skipped'}]`, () => {
       const ups = await prisma.offPortalPaymentUpload.findMany({ where: { clientId: w.t } });
       expect(ups).toHaveLength(1);
       expect(imp1.offPortalUploadId).toBe(ups[0].id);
-      expect(ups[0]).toMatchObject({ recordedCount: 4, totalPaise: 14_000n, rowsInFile: 6, skippedCount: 2, acknowledged: { SCRATCH_PRIZE: 4, TDS_METHOD_PENDING: 4 } });
+      expect(ups[0]).toMatchObject({ recordedCount: 4, totalPaise: 14_000n, rowsInFile: 6, skippedCount: 0 /* rows not yet applied / not PAID are never register "errors" */, acknowledged: { SCRATCH_PRIZE: 4, TDS_METHOD_PENDING: 4 } });
       expect(await prisma.offPortalPayment.count({ where: { clientId: w.t } })).toBe(4);
       // No PAID card without its register row; no row for a card that is not PAID.
       for (const c of await prisma.scratchCard.findMany({ where: { campaignId: w.campaign.id } })) {

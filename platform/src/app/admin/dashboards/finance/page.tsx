@@ -182,7 +182,7 @@ function TdsBlock({
       )}
       {section.methodPendingNote && (section.methodPendingRupees ?? 0) > 0 && (
         <p data-testid="finance-tds-method-pending-note" role="note" className="mt-2 text-[11px] text-amber-800">
-          {section.methodPendingNote} Already included in the liability above.
+          {section.methodPendingNote} Counted in the 194R figures above — TDS is due only once a retailer passes the yearly 194R threshold.
         </p>
       )}
     </div>

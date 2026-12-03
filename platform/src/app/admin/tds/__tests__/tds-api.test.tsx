@@ -488,7 +488,7 @@ describe('TDS — Admin TDS page API wiring', () => {
     }));
     render(<AdminTdsPage />);
     expect(await screen.findByTestId('r194-method-pending')).toHaveTextContent(
-      'Scratch prizes with TDS method not yet recorded: ₹25,000.00 across 3 retailers — included in the liability above.',
+      'Scratch prizes with TDS method not yet recorded: ₹25,000.00 across 3 retailers — counted in the 194R figures above; TDS is due only once a retailer passes the yearly 194R threshold.',
     );
   });
 

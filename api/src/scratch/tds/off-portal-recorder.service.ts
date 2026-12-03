@@ -220,7 +220,7 @@ export class ScratchOffPortalRecorder extends ScratchPayoutHook {
         where: { id: prev.id },
         data: {
           recordedCount,
-          skippedCount: Math.max(0, prev.rowsInFile - recordedCount),
+          skippedCount: 0, // see the create below: FAILED/RETURNED/refused rows are not register errors
           totalPaise: sum,
           acknowledged: {
             ...ack,
@@ -239,7 +239,10 @@ export class ScratchOffPortalRecorder extends ScratchPayoutHook {
           fileSha256: ctx.file.fileSha256,
           rowsInFile: ctx.file.rowsInFile,
           recordedCount: paid.length,
-          skippedCount: Math.max(0, ctx.file.rowsInFile - paid.length),
+          // The register shows skippedCount as "Not recorded (errors)". A bank-result file's FAILED / RETURNED /
+          // refused rows are not register errors (they are reported on the scratch result page + Downloads report),
+          // so a scratch upload never has register errors. (E2E 2026-12-03: a FAILED row showed as "errors 1".)
+          skippedCount: 0,
           totalPaise,
           acknowledged: { SCRATCH_PRIZE: paid.length, TDS_METHOD_PENDING: paid.length },
           uploadedById: actorUserId,

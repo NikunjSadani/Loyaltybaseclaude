@@ -842,7 +842,7 @@ export default function AdminTdsPage() {
               <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" aria-hidden />
               <span>
                 Scratch prizes with TDS method not yet recorded: {formatINR(p(r194.summary.totalOffPortalMethodPendingPaise))} across{' '}
-                {r194.summary.offPortalMethodPendingRetailerCount ?? 0} retailer{(r194.summary.offPortalMethodPendingRetailerCount ?? 0) === 1 ? '' : 's'} — included in the liability above.
+                {r194.summary.offPortalMethodPendingRetailerCount ?? 0} retailer{(r194.summary.offPortalMethodPendingRetailerCount ?? 0) === 1 ? '' : 's'} — counted in the 194R figures above; TDS is due only once a retailer passes the yearly 194R threshold.
               </span>
             </p>
           )}

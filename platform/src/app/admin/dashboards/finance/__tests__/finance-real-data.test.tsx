@@ -162,7 +162,7 @@ describe('Admin Finance Dashboard — real data', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve(withPending) }));
     render(<FinanceDashboardPage />);
     expect(await screen.findByTestId('finance-tds-method-pending-note')).toHaveTextContent(
-      'Includes ₹25,000.00 scratch prizes across 2 retailers (TDS method not yet recorded). Already included in the liability above.',
+      'Includes ₹25,000.00 scratch prizes across 2 retailers (TDS method not yet recorded). Counted in the 194R figures above — TDS is due only once a retailer passes the yearly 194R threshold.',
     );
   });
 
