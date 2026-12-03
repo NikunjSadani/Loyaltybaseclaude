@@ -315,6 +315,187 @@ no rule. Therefore: "Edit as new version" pre-fills effective-from from the SOUR
 periods in between will have no rule"; `POST /:id/publish` returns **412 `VERSION_GAP`** when such a gap starts on or
 before today (IST) unless the body says `{ confirmGap: true }` (the builder asks the author to confirm explicitly).
 
+### 3e. KYC gate — only KYC-approved outlets are paid (owner decision 2026-12-02, PLATFORM-WIDE, always on)
+
+The engine gives points / payouts ONLY to outlets whose owner is payable — the canonical `isPartnerPayable`
+(`api/src/kyc/kyc-eligibility.ts`): the partner's CURRENT KYC (latest submission; createdAt → updatedAt → id desc) is
+`APPROVED`, and the partner account is active and not deleted. No partner linked = no KYC. `Outlet.isActive` is NOT used.
+Scope: the compute engine only (preview → credit-upload export / payout report / direct credit / payout tracker) —
+credits upload, manual adjustments and visibility payouts are untouched.
+
+- The outlet universe is unchanged (every outlet is computed and shown). Payability is loaded in ONE tenant-scoped
+  `kycSubmission` query (`points-compute-kyc.ts`) and applied AFTER the credit-field reconcile, BEFORE totals / keys.
+- Every OK row of a non-payable outlet that would have paid a NON-ZERO award → `SKIP`, `skipKind: 'KYC_NOT_APPROVED'`,
+  reason `<why> — not paid for <period>; the rule would have paid <1,23,456 pts | ₹1,23,456.5>` where `<why>` is
+  `KYC not approved (<status in plain words>)` / `Outlet owner account inactive` / `… removed` /
+  `Outlet owner belongs to another client`; `withheldAmount` carries the amount. points / payoutRupees / explanation are
+  cleared; awardType, fieldId, fieldName and the rule identity are KEPT (the row stays in its points / payout report).
+  An OK row that paid 0 withholds nothing: it stays OK with its reason prefixed by the KYC reason and is NOT counted.
+- ERROR / NO_RULE / rule-SKIP rows of a non-payable outlet are NOT relabelled — their own diagnostic stays visible.
+- Totals, `sourceKey`, `payoutKey`, the credit-upload file and direct credit read OK rows only → they exclude it.
+- Non-payable outlets are left out of the visibility-PENDING set / `pendingKey` (they can never be paid this run, so
+  their pending visibility never forces an acceptance or a 409).
+- `preview.kycExcluded` (present only when something was withheld): outlets / rows / codes (capped 50) / byReason /
+  withheld points + ₹ — an amber banner near the top of the preview ("N outlets not paid for <period> — KYC not
+  approved or owner account inactive … re-running this period later will not pay them"); both report Summary sheets add
+  "Outlets Not Paid — KYC Not Approved or Owner Account Inactive" + "Points Not Paid (KYC)" / "Payout Not Paid (₹, KYC)".
+- **Held-back outlets are LOST for that period** (owner decision 2026-12-02) — enforced by §3f (strict: one payment per
+  period, unfiltered runs only).
+- Payout tracker: its own KYC gate also excludes APPROVED outlets whose owner is inactive / removed / belongs to another
+  client (same set as the engine; KYC query tenant-scoped), ops note in plain words ("N outlet(s) not payable (KYC /
+  owner account) — left off the report: no KYC submitted 2, owner account inactive 1"); an engine KYC row for an outlet
+  the tracker let in (KYC changed between the two reads) holds that outlet back, loudly.
+
+### 3f. Pay a period ONCE — STRICT (owner decisions 2026-12-02, PLATFORM-WIDE) — `points-compute-releases.ts`
+
+One payment per period. The engine has three money paths — **in-portal credit** (a CreditBatch) and the
+**credit-upload file** (both POINTS), and the **payout report** (PAYOUT, paid outside the engine). Each is a RELEASE.
+
+- **Unfiltered runs only.** A release is allowed only from a run with NO programme / KPI filter (there is no
+  sub-programme filter on the compute). A filtered run can be previewed and its review report downloaded; the money
+  buttons are disabled with "To pay a period, run it for all programmes and KPIs at once — a period is paid only once."
+  The server refuses with a 400 carrying the same text (preview-time routes before queuing, the export kinds when built,
+  commit before computing).
+- **Locked after the first release.** Once a LIVE release of an award class exists for the period (POINTS: a credit
+  file or an in-portal batch; PAYOUT: a payout report), any other release of that class is refused (409) — no
+  remainder / top-up / corrected run. The message names the earlier release, its date and who ("Gifsy team" for Gifsy
+  staff when a client admin reads it) and what to do. Exempt: the IDENTICAL release (same path + same run key — a
+  re-download, an idempotent re-commit). The other class is independent (a payout report never locks the points file).
+- **Recorded** (AuditLog `POINTS_ENGINE_RELEASE`, entityId `<clientId>:<run period>`) with the (outlet × field) pairs it
+  PAID and those it WITHHELD for KYC; engine batches made before the ledger are read from CreditBatch.
+- **Zero-pay releases are neither refused nor recorded.** A file / report that pays nobody (e.g. every payout row held
+  back for KYC) is only for reading reasons: nothing is paid, so nothing is locked and nothing is "lost" — if the period
+  is later paid for the first time, those outlets are judged then.
+- **Void (Gifsy admin, the only way to correct a released file/report).** `POST /v1/admin/points-compute/releases/:id/void`,
+  reason 10–500 characters, audited (`POINTS_ENGINE_RELEASE_VOID`), run inside the release lock. REFUSED while any credit
+  batch of the credit month (any source; pending, confirmed or partly reversed) still holds one of its paid pairs not
+  reversed in full: "This file looks uploaded — batch CB-… contains N of its outlets (…); reverse that batch instead of
+  voiding." The void form warns: "Only void if this file/report was NOT used to pay anyone. If it was, voiding allows a
+  double payment." A void frees the period AND the release's withheld pairs (void = nothing was released).
+- **In-portal batches** are never voided: they stop locking only when reversed IN FULL — every paid pair covered by
+  approved reversals NET of any shortfall settled off-platform (`approvedPaise − shortfallPaise`). A PENDING_CONFIRM
+  batch keeps the period locked (confirming it pays) — there is no discard for it today.
+- **Concurrency.** Check + record + void run under the per-(tenant, credit month) advisory lock `createBatch` takes
+  (commit: inside createBatch via `source.guard` / `source.onCreated`; export kinds / void: their own transaction).
+- **Record vs file.** A file's release is recorded BEFORE the file is written (holding the lock + a transaction through
+  a minutes-long streamed build is not feasible). If the build then FAILS, the kind voids that record automatically
+  ("The file build failed — no file was produced"); a re-download of the same run (same key) is always allowed.
+- **Page.** The preview response carries `releases` (the period's releases + the exact refusal per path); the panel is
+  refreshed (`POST /v1/admin/points-compute/releases/status`, no recompute) after every download, commit and void. The
+  payout-report area says: "Downloading the payout report records it as this period's payment. Send it for approval only
+  when the data is final; to correct it later a Gifsy admin must void it."
+
+### 3f-bis. Fix round 3 (2026-12-02) — PENDING releases, void hardening
+
+- **PENDING until READY (audit H3).** A file release made by a background build is recorded `pending` with its
+  `exportRequestId`; it already locks the period, and becomes LIVE when the Downloads worker marks the file READY (kind
+  `onReady` → `POINTS_ENGINE_RELEASE_READY`, entityId = the export request). Read state when not confirmed: request
+  READY / EXPIRED → LIVE; FAILED → FAILED (never locks); QUEUED / RUNNING with no heartbeat for 30 min → FAILED; request
+  row gone → LIVE (conservative, voidable). The kind also auto-voids its record when writing the file fails, and
+  `writeWorkbook` rejects on a destination error.
+- **Void (audit M3 / M4).** Also refused when a batch of the credit month OR its neighbours (−1 / +1) pays any of the
+  release's outlets on ANY field. A void withdraws the prepared file (READY → expires now; queued / running → FAILED).
+- **Refusals inside kinds** (filtered run, tracker refusals) are Downloads-page refusals (plain words, 409); the route
+  still answers 400 before queuing.
+- **Releases refresh (audit L2)** sends the run's exact paid pairs (KYC "held back" lines kept) and runs again when a
+  queued file reaches READY (the page polls the export request).
+- Panel / refusal wording: "the <file> prepared on <date> by <who>"; Gifsy staff are "Gifsy team" to client admins.
+
+### 3f-ter. Fix round 4 (2026-12-02) — final money audit
+
+- **Failure only from the worker (MED-2).** run() never voids its own release. Kinds have an optional `onFailed` hook the
+  Downloads worker calls ONLY when it actually recorded the request FAILED (build threw, upload failed, refusal,
+  attempts exhausted) — never on a stop / requeue (the retried build of the same request sees its own PENDING release as
+  identical and completes it) nor on a superseded attempt. `onFailed` voids the PENDING release of THAT request
+  (`voidFailedBuildRelease`), so a later sweep of the FAILED row can never turn it LIVE. A PENDING release whose row is
+  gone without a void stays LIVE (safe).
+- **Stale builds (MED-3).** A lock-held check (commit guard, export kinds, Bajaj file) that reads a PENDING release as
+  stale fails its export request (QUEUED / RUNNING → FAILED, so the old worker's late finish cannot mark it READY) and
+  voids the release.
+- **Void withdraws every file (MED-1).** An identical re-download links its request to the release
+  (`POINTS_ENGINE_RELEASE_REDOWNLOAD`); a manual void withdraws its own request, the linked ones and EVERY request of
+  that money kind (`points-credit-upload` / `points-payout-report` + `points-payout-tracker`) for the client + period.
+- **Payout-report void (MED-4)** scans neighbour-month batches only on the report's own (payout) fields — a points batch
+  paying the same outlets does not block it. A credit-upload void still scans any field.
+- **Pre-check (L1 / L3).** Cached per API instance by (client, month, payoutKey) for 10 minutes; rebuilt (`fresh`) only
+  after a payout download or a void, never after a credit-upload download or a commit. The page ignores a pre-check
+  answer for a month that is no longer the previewed one.
+- **Wholesale points (L4, no lock change).** The file hash covers Ws Final Points, but the release's paid set is the
+  retail ₹ payouts only — wholesale points are credited through the engine's points path. The payment file's About sheet
+  and the Compute page say so.
+- The daily tracker email route is NOT put behind the heavy-op limiter: a busy instance would answer the scheduler 503
+  (0 retries — the day still goes on the next 15-minute tick, but every collision becomes a scheduler failure / alert).
+
+### 3f-quater. Fix round 5 (2026-12-02)
+
+- **Pre-check cache (H1):** caches ONLY the small answer + the pay-once pairs (`TrackerCheckSlim`) — never the
+  workbook, the tracker input or the engine previews; expired entries evicted on every read / write; ≤ 10 entries.
+- **Linked re-downloads (MED-A):** a linked identical re-download reaching READY also marks the release's own request
+  READY. A failed build voids its release only when NONE of the release's files (own + linked) has a READY mark or is
+  READY / EXPIRED / still queued / running; the release is found through the link too.
+- **No phantom LIVE (MED-B):** the worker also runs the FAILED hook on "params no longer valid" and on the 24 h queue
+  give-up (hook kinds are given up one by one so each runs its hook; other kinds keep one bulk update). An unknown kind
+  has no definition, so no hook can exist for it (and no payment release can belong to one).
+- **Void sweep scope (MED-C):** a manual void never withdraws requests owned by / linked to another non-voided release
+  of the period — so the sweep can never fail another PENDING release's build.
+- **Stale builds:** voided only when the lock-held check actually failed the request (`count > 0`); a never-started
+  (still queued) build gets "The file was still waiting in the queue — request it again."
+
+### 3f-quinquies. Fix round 6 (2026-12-02)
+
+- **A release's state covers ALL its files** — its own request and every linked identical re-download: LIVE if any has a
+  READY mark or is READY / EXPIRED (or its row is gone — conservative); PENDING if any is still queued / running and not
+  stale; FAILED only when every one failed or is stale. A lock-held check fails stale files only when NONE is ready or
+  alive, fails each of them, and voids the release only if it actually failed ALL of them.
+- **A build re-checks it still owns its request** (RUNNING with its own claim token) under the release lock before
+  recording; withdrawn / failed / reclaimed → refused, nothing recorded.
+- Pre-check cache cap 5; re-setting a key moves it to the newest slot.
+- Round 7: when a lock-held stale check could not fail every stale file (something changed under it), it re-reads ALL
+  the release's files: something ready → the release is LIVE in that transaction; something queued / running →
+  PENDING (both still refuse a different file); nothing ready or alive → voided anyway (never phantom-LIVE after a purge).
+
+### 3g. Client-format payout report — Bajaj (owner decision 2026-12-02, TENANT-SCOPED)
+
+- **Switch:** a tenant with a `payoutTracker` ProgramSetting row (any object value — enabled or paused; Bajaj today)
+  downloads its OWN workbook as the payout report for a MONTH run; every other tenant (Deoleo: no row) and every quarter
+  run keep the standard payout report, unchanged (`payout-tracker.compute-switch.ts`). The preview route adds
+  `payoutReportFormat: 'CLIENT_TRACKER'` only for such tenants.
+- **File:** `GET /v1/admin/points-compute/payout-report` queues export kind `points-payout-tracker` (Downloads worker),
+  which runs `PayoutTrackerDataService.buildInputWithEngine(clientId, <chosen month>, now)` → `generateTrackerPack` — the
+  exact builder the daily tracker email uses — and writes those bytes (`XlsxStreamWriter.writeWorkbook`, additive: a
+  prebuilt workbook as the whole file). Same sheets / rows / totals as the email for that month (only "Generated at").
+  Filename `Bajaj payout report - Nov 2026.xlsx`.
+- **Release:** it is the month's PAYOUT release (§3f, strict). Recorded paid pairs = the engine's OK payout rows (> ₹0)
+  of the outlets ON the file's retail sheet (the tracker leaves off non-KYC outlets and outlets held back for a data
+  check); withheld = the engine's KYC-withheld payout rows. Gates = the standard payout report's: unfiltered, month
+  CLOSED (D-1 guard), expectedKey (payoutKey), pending-visibility acceptance, pay-once refusal; the tracker itself refuses
+  imported / future months and a switched-off engine. A failed write auto-voids the record.
+- **Standard report for these tenants:** the `points-payout-report` kind refuses a client-format tenant's month (it is
+  not their payment file); the same layout is offered as **"Download working file (internal)"**
+  (`GET …/payout-working-file`, kind `points-payout-working`) — for checking only: never a release, no money gates.
+- **Round 3 (owner decisions 2026-12-02):** the payment file is REFUSED while the tracker holds back ANY outlet for a
+  data problem or puts one on the Exceptions sheet (D1) — KYC-withheld outlets are not a block. The Compute page
+  pre-checks it (`POST …/payout-tracker/check`): blockers, data notes (client + internal), the reconciliation
+  "Preview ₹X (already excludes ₹Y not payable for KYC) − ₹Z not on the file (…) → file ₹W" (exact: engine payouts are
+  whole ₹, so no rounding difference; preview totals count OK rows only, so KYC-withheld ₹ is already outside them on
+  the new engine) and whether a different file already paid the month. Release identity = the FILE hash (payoutKey +
+  outlet → Total Payout / Final Points per sheet). Refused when the month is not CLOSED (provisional) regardless of the
+  Sales Import switch. The payment file's About sheet / summary name the month (no "current figures" / "this month"),
+  states the rules actually used (name, version, effective date) and "Sales team (SM/ASM/SO/ISR) shows current
+  assignments as of <date>"; the daily email attachment is unchanged (D2). An ops heads-up with the data notes is sent
+  like the email path. The working file opens with "Internal working file — not a payment file". Format name comes from
+  the server (no client name in the frontend).
+- **Closed past month — column meanings** (the tracker was built for the current month):
+  - Status / About: a CLOSED month prints "FINAL — <month> is closed." (never the PROVISIONAL banner); "Sales up to"
+    = that month's last invoice day.
+  - Targets / achievements / Ach % / WOA / ECO, visibility status + WORKING, Last month ₹ (= the month before the chosen
+    one), payouts / points / Gifsy Approval, the quarterly bonus (only in a quarter-end month): all read THAT month — no
+    meaning change.
+  - **Sales chain (SM / ASM / SO / ISR names + HQs) = TODAY's assignments**, not the month's (the tracker has no
+    as-of-date chain). For a recent month this matches; after a re-assignment it shows the new owner.
+  - **KYC = current status** ("Only outlets whose KYC is currently approved") — same rule as the engine's KYC gate.
+  Not changed (shared code; owner to decide if the chain should be as-of month end).
+
 ---
 
 ## 4. Evaluation pipeline (fixed, documented order)

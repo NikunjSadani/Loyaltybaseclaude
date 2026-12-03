@@ -9,9 +9,10 @@ import { TdsService } from '../../tds/tds.service';
 import { JwtPayload } from '../../common/decorators/current-user.decorator';
 import { platformWide } from '../../common/tenant-scope';
 import { REPORTS_CLIENT_ID } from '../../common/report-recipients';
-import { fyOfToday } from '../../tds/tds.helpers';
+import { fyLabelForPeriod, fyOfToday } from '../../tds/tds.helpers';
 import { formatINR, paiseToRupees } from '../../common/money';
-import { istMonthKey, istMonthBounds, monthYearIST } from '../../common/ist-date';
+import { monthYearIST } from '../../common/ist-date';
+import { monthEcho, monthRange, toDashboardMonth } from './dashboard-month';
 
 /**
  * FinanceDashboardService — GET /v1/admin/dashboard/finance.
@@ -23,7 +24,8 @@ import { istMonthKey, istMonthBounds, monthYearIST } from '../../common/ist-date
  *
  * Four panels:
  *  - liability:  outstanding points obligation, valued in ₹ at the tenant rate.
- *  - breakage:   period-only (current calendar month) expiry vs issuance.
+ *  - breakage:   expiry vs issuance for the dashboard month (`month=YYYY-MM`, default the current IST month) or
+ *                lifetime (`month=all`).
  *  - tds:        194R (tenant) + 194C (platform-wide by design) — reused from TdsService.
  *  - fund:       the client fund (advance) balance — reused from FundService (the SAME loader + engine as /admin/fund).
  *
@@ -62,8 +64,16 @@ export class FinanceDashboardService {
     return FinanceDashboardService.round2(points / conversionRate);
   }
 
-  async finance(user: JwtPayload, fy?: string) {
+  /**
+   * Dashboard month (dashboard-month.ts — `month=YYYY-MM | all`, default the current IST month):
+   *   - breakage follows it (All time = the whole ledger);
+   *   - TDS shows the financial year the picked month falls in (All time = the current FY); an explicit `fy` wins;
+   *   - liability / owed / locked and the fund balance are snapshots of today, unchanged by the month.
+   */
+  async finance(user: JwtPayload, fy?: string, monthInput?: unknown) {
     const clientId = user.clientId;
+    const now = new Date();
+    const dm = toDashboardMonth(monthInput, 'month', now);
 
     // ── Resolve the tenant slug for the scope echo (mirrors kycDashboard). ──
     let tenantSlug = 'ALL';
@@ -78,8 +88,9 @@ export class FinanceDashboardService {
     // Per-tenant points→₹ rate (the resolver used on the redeem money path).
     const conversionRate = await this.tenantSettings.getConversionRate(clientId);
 
-    // FY label: caller-supplied `fy` overrides; otherwise the current IST FY.
-    const fyLabel = fy && fy.trim() ? fy.trim() : fyOfToday().fyLabel;
+    // FY label: caller-supplied `fy` overrides; otherwise the FY of the picked month; under All time the current IST FY.
+    const fyLabel =
+      fy && fy.trim() ? fy.trim() : dm.kind === 'month' ? fyLabelForPeriod(dm.month) : fyOfToday().fyLabel;
 
     // ── Liability: outstanding points obligation across tenant wallets ──────────
     // Wallet has no clientId; it is tenant-scoped via partner.clientId (denormalised
@@ -109,22 +120,19 @@ export class FinanceDashboardService {
     const owedPoints = Math.max(0, -negSum);
     const owedWallets = owedPoints > 0 ? owedAgg?._count?._all ?? 0 : 0;
 
-    // ── Breakage: PERIOD-ONLY (current calendar month) ──────────────────────────
+    // ── Breakage: the dashboard month (or lifetime under All time) ───────────────
     // expiredPoints = Σ PointsLedger.points (transactionType=EXPIRE) in the period;
     // issuedPoints = Σ EARN in the period. Tenant-scoped via wallet.partner.clientId.
-    // IST month boundaries to match the Program Health dashboard (and the app-wide
-    // monthRange convention) so the two breakage cards use an identical period. Prod
-    // runs UTC, so local-time boundaries would land on the wrong IST month at a boundary.
-    const now = new Date();
-    const monthKey = istMonthKey(now);
-    const { start: periodStart, endExclusive: periodEndExclusive } = istMonthBounds(monthKey);
-    const periodLabel = monthYearIST(now);
+    // IST month boundaries (dashboard-month.ts → istMonthBounds) — identical to the Program Health breakage card for
+    // the same month. Prod runs UTC, so local-time boundaries would land on the wrong IST month at a boundary.
+    const range = monthRange(dm);
+    const periodLabel = dm.kind === 'month' ? monthYearIST(dm.month) : 'All time';
 
     const [expiredAgg, issuedAgg] = await Promise.all([
       this.prisma.pointsLedger.aggregate({
         where: {
           transactionType: 'EXPIRE',
-          createdAt: { gte: periodStart, lt: periodEndExclusive },
+          ...(range ? { createdAt: range } : {}),
           wallet: { partner: { clientId } },
         },
         _sum: { points: true },
@@ -132,7 +140,7 @@ export class FinanceDashboardService {
       this.prisma.pointsLedger.aggregate({
         where: {
           transactionType: 'EARN',
-          createdAt: { gte: periodStart, lt: periodEndExclusive },
+          ...(range ? { createdAt: range } : {}),
           wallet: { partner: { clientId } },
         },
         _sum: { points: true },
@@ -175,6 +183,8 @@ export class FinanceDashboardService {
 
     return {
       scope: { tenant: tenantSlug, generatedAt: new Date().toISOString(), fy: fyLabel },
+      // The applied dashboard month ('all' = All time) + the current IST month.
+      monthFilter: monthEcho(dm, now),
       liability: {
         redeemablePoints,
         lockedPoints,
@@ -186,7 +196,10 @@ export class FinanceDashboardService {
         owedWallets,
       },
       breakage: {
+        /** "November 2026" or "All time". */
         period: periodLabel,
+        /** `YYYY-MM`, or 'all'. */
+        month: dm.kind === 'month' ? dm.month : 'all',
         expiredPoints,
         issuedPoints,
         breakagePct,

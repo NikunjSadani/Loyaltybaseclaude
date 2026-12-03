@@ -18,7 +18,11 @@ import {
 import { ProgramFilter, TenantWideNote } from '@/components/admin/dashboard/ProgramFilter';
 import { liabilitySplitNote } from '@/lib/wallet-negative';
 import { BillingProgressCard } from '@/components/admin/dashboard/BillingProgressCard';
-import { monthLabel, monthOptions } from '@/lib/visibility-report';
+import { monthLabel } from '@/lib/visibility-report';
+import {
+  ALL_TIME, dashboardMonthLabel, useDashboardMonth, withMonthParam,
+} from '@/lib/dashboard-month';
+import { MonthPicker, MonthlyCardNote, SnapshotTag } from '@/components/admin/dashboard/MonthPicker';
 
 /* ─── KPI card data ──────────────────────────────────────────────────────────── */
 
@@ -26,6 +30,9 @@ import { monthLabel, monthOptions } from '@/lib/visibility-report';
 // no mock bases (the old 4821/214/… were fabricated, #40/#47). "Fund Available Balance" was dropped —
 // the payout fund is GIFSY-only (Q1), not a tenant KPI. MoM/YoY trend deltas need time-series we don't
 // aggregate yet, so they're omitted here rather than faked (analytics deferred to P8).
+// Dashboard month (owner 2026-12-02): all four tiles are "right now" snapshots → each carries a SnapshotTag
+// whatever month is picked; the month only drives the Payout Summary (Completed / Failed), the visibility sub-lines
+// and the billing card.
 interface KpiMeta {
   /** Response key — also the `notProgramScoped` key for the "Tenant-wide" note. */
   key:   'activePartners' | 'pendingKyc' | 'pendingVisibility' | 'totalRedeemablePoints';
@@ -43,13 +50,33 @@ const KPI_META: KpiMeta[] = [
 ];
 
 /* ─── Payout summary chrome ──────────────────────────────────────────────────── */
-// Counts/amounts are overlaid from the live KPI endpoint (payoutSummary). The chrome
-// below is label/icon/colour only — never a fabricated count.
-const payoutSummary = [
-  { label: 'Completed', count: 0, amount: '₹0.0L', icon: CheckCircle2, color: 'text-emerald-600', bg: 'bg-emerald-50', border: 'border-emerald-200' },
-  { label: 'Pending',   count: 0, amount: '₹0.0L', icon: Clock,        color: 'text-amber-600',   bg: 'bg-amber-50',   border: 'border-amber-200'   },
-  { label: 'Failed',    count: 0, amount: '₹0.0L', icon: AlertCircle,  color: 'text-red-500',     bg: 'bg-red-50',     border: 'border-red-200'     },
+// Counts/amounts are overlaid from the live KPI endpoint. The chrome below is label/icon/colour only — never a
+// fabricated count. Completed / Failed = payouts RAISED in the dashboard month (payoutSummary); Pending = TODAY's
+// queue (pendingPayouts — a snapshot, tagged so).
+interface PayoutTile {
+  key: 'completed' | 'pending' | 'failed';
+  label: string;
+  /** null until the endpoint responds (or after it failed) — shown as "—", never a fabricated 0. */
+  count: number | null;
+  amount: string;
+  icon: React.ElementType;
+  color: string;
+  bg: string;
+  border: string;
+  snapshot: boolean;
+}
+
+const payoutSummary: PayoutTile[] = [
+  { key: 'completed', label: 'Completed', count: null, amount: '—', icon: CheckCircle2, color: 'text-emerald-600', bg: 'bg-emerald-50', border: 'border-emerald-200', snapshot: false },
+  { key: 'pending',   label: 'Pending',   count: null, amount: '—', icon: Clock,        color: 'text-amber-600',   bg: 'bg-amber-50',   border: 'border-amber-200',   snapshot: true  },
+  { key: 'failed',    label: 'Failed',    count: null, amount: '—', icon: AlertCircle,  color: 'text-red-500',     bg: 'bg-red-50',     border: 'border-red-200',     snapshot: false },
 ];
+
+/** PayoutStatus values per tile (api prisma enum PayoutStatus). Completed = SUCCESS — the old 'PAID' / 'COMPLETED'
+ *  keys are not PayoutStatus values, so the tile always read 0 before (fixed 2026-12-02). */
+const COMPLETED_STATUSES = ['SUCCESS'];
+const FAILED_STATUSES = ['FAILED', 'REVERSED'];
+const PENDING_STATUSES = ['PENDING', 'INITIATED', 'PROCESSING'];
 
 /* ─── API types ──────────────────────────────────────────────────────────────── */
 
@@ -59,9 +86,9 @@ interface ApiKpiData {
   pendingVisibility:     number;
   /**
    * PHOTO_APPROVAL tenants with visibility ON (else null / absent). pendingVisibility = EVERY capture still waiting
-   * for review, any month (Gifsy's whole queue). This block: the picked month (default current IST month) and its
-   * share of that queue, the part from earlier months, what waits on reps (open windows only) and the re-takes left
-   * when the window closed ("Not approved — window closed").
+   * for review, any month (Gifsy's whole queue). This block: the dashboard month (the CURRENT month under All time —
+   * `month` says which) and its share of that queue, the part from earlier months, what waits on reps (open windows
+   * only) and the re-takes left when the window closed ("Not approved — window closed").
    */
   visibility?: {
     month: string;
@@ -77,7 +104,12 @@ interface ApiKpiData {
   /** Owner D1/D2 (2026-11-19): Σ |negative balances| + how many wallets — reported apart from the liability. */
   totalOwedPoints?:      number;
   owedWallets?:          number;
+  /** Payouts RAISED in the dashboard month (every payout under All time), by PayoutStatus. */
   payoutSummary:         Record<string, { count: number; amountPaise: number }>;
+  /** Snapshot: today's pending queue (PENDING / INITIATED / PROCESSING, any month). Older API: absent. */
+  pendingPayouts?:       { count: number; amountPaise: number };
+  /** The applied dashboard month + the current IST month. Older API: absent. */
+  monthFilter?:          { month: string; currentMonth: string };
   /** Real distinct Outlet.programName values (dropdown source). Older API: absent → []. */
   availablePrograms?:    string[];
   /** Metric keys that stay tenant-wide when a program is selected. Older API: absent → []. */
@@ -96,18 +128,19 @@ export default function DashboardPage() {
   const { program, ready: programReady, setProgram, reconcile } = programState;
   // Last-known program list — kept across a failed refetch so the person can still switch back.
   const [programOptions, setProgramOptions] = useState<string[]>([]);
-  // Pending Visibility Approvals month ('' = the server default, the current IST month → URL unchanged).
-  const [visMonth, setVisMonth] = useState('');
-  const visMonths = useMemo(() => monthOptions(), []);
+  // The ONE page month (URL ?month= / session / default the current IST month) — replaces the per-card pickers.
+  const monthState = useDashboardMonth();
+  const { month, ready: monthReady, setMonth } = monthState;
+  // The month the numbers ON SCREEN were fetched for — a refetch for a new month never relabels the old numbers.
+  const [kpiMonth, setKpiMonth] = useState<string>(month);
 
   useEffect(() => {
-    if (!programReady) return;
+    if (!programReady || !monthReady) return;
     let cancelled = false;
     let dropped = false; // response discarded because its program isn't usable → a fresh fetch follows
     setKpiLoading(true);
     setKpiError(null);
-    const kpisUrl = withProgramParam('/api/admin/dashboard/kpis', program);
-    const url = visMonth ? `${kpisUrl}${kpisUrl.includes('?') ? '&' : '?'}visibilityMonth=${encodeURIComponent(visMonth)}` : kpisUrl;
+    const url = withMonthParam(withProgramParam('/api/admin/dashboard/kpis', program), month);
     fetch(url, { headers: { ...authHeader() } })
       .then(async (r) => {
         if (!r.ok) throw new Error(`Request failed (${r.status})`);
@@ -121,21 +154,24 @@ export default function DashboardPage() {
         setProgramOptions(available);
         if (!reconcile(program, available)) { dropped = true; return; }
         setLiveKpis(data);
+        setKpiMonth(data.monthFilter?.month ?? month);
       })
       .catch((err: unknown) => {
         if (cancelled) return;
-        // Never leave another program's numbers on screen under the new selection.
+        // Never leave another program's / month's numbers on screen under the new selection.
         setLiveKpis(null);
         setKpiError(err instanceof Error && err.message ? err.message : 'Failed to load key metrics.');
       })
       .finally(() => { if (!cancelled && !dropped) setKpiLoading(false); });
     return () => { cancelled = true; };
-  }, [program, programReady, reconcile, visMonth]);
+  }, [program, programReady, reconcile, month, monthReady]);
 
   const kpiRefetching = kpiLoading && !!liveKpis;
   const tenantWide = (key: string) => isTenantWideMetric(program, liveKpis?.notProgramScoped, key);
   // A program that is ACTIVE keeps the filter on screen even if /kpis failed (never a hidden filter).
   const showProgramUi = programOptions.length >= MIN_PROGRAMS_FOR_FILTER || !!programState.droppedProgram || !!program;
+  // The period the Payout Summary covers: the numbers' own month once loaded, else the picked one.
+  const payoutPeriod = dashboardMonthLabel(liveKpis ? kpiMonth : month);
 
   // Build the cards from real data; '—' until the endpoint responds (never a fabricated number).
   const displayedKpiCards = useMemo(() => {
@@ -152,35 +188,52 @@ export default function DashboardPage() {
     });
   }, [liveKpis]);
 
-  // Overlay real payout counts/amounts (groups by raw DB status)
+  // Overlay real payout counts/amounts (groups by raw PayoutStatus).
   const displayedPayoutSummary = useMemo(() => {
     if (!liveKpis?.payoutSummary) return payoutSummary;
     const ps = liveKpis.payoutSummary;
     const sum = (keys: string[], field: 'count' | 'amountPaise') =>
       keys.reduce((acc, k) => acc + (ps[k]?.[field] ?? 0), 0);
     const fmtL = (p: number) => `₹${(p / 10_000_000).toFixed(1)}L`;
+    // Pending = today's queue (snapshot). An older API without pendingPayouts had an all-time payoutSummary, whose
+    // pending statuses are exactly today's queue.
+    const pending = liveKpis.pendingPayouts ?? {
+      count: sum(PENDING_STATUSES, 'count'),
+      amountPaise: sum(PENDING_STATUSES, 'amountPaise'),
+    };
     return [
-      { ...payoutSummary[0], count: sum(['PAID', 'COMPLETED'], 'count'),                        amount: fmtL(sum(['PAID', 'COMPLETED'], 'amountPaise'))                        },
-      { ...payoutSummary[1], count: sum(['PENDING', 'INITIATED', 'PROCESSING'], 'count'),        amount: fmtL(sum(['PENDING', 'INITIATED', 'PROCESSING'], 'amountPaise'))        },
-      { ...payoutSummary[2], count: sum(['FAILED', 'REVERSED'], 'count'),                        amount: fmtL(sum(['FAILED', 'REVERSED'], 'amountPaise'))                        },
+      { ...payoutSummary[0], count: sum(COMPLETED_STATUSES, 'count'), amount: fmtL(sum(COMPLETED_STATUSES, 'amountPaise')) },
+      { ...payoutSummary[1], count: pending.count,                    amount: fmtL(pending.amountPaise)                     },
+      { ...payoutSummary[2], count: sum(FAILED_STATUSES, 'count'),    amount: fmtL(sum(FAILED_STATUSES, 'amountPaise'))    },
     ];
   }, [liveKpis]);
+
+  const monthPicker = (
+    <MonthPicker
+      id="overview-month-filter"
+      testId="overview-month-filter"
+      value={month}
+      onChange={setMonth}
+      droppedMonth={monthState.droppedMonth}
+      onDismissDropped={monthState.dismissDropped}
+    />
+  );
 
   return (
     <div className="space-y-5 fade-in">
 
       {/* ── KPI Cards (real — /admin/dashboard/kpis, #47) ─────────────────────── */}
       <div className="space-y-3">
-        {showProgramUi ? (
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-xs font-semibold text-gray-400 uppercase tracking-wide">Key Metrics</p>
-            <div className="flex items-center gap-2 flex-wrap justify-end min-w-0">
-              {kpiRefetching && (
-                <span className="flex items-center gap-1 text-[11px] text-gray-400" data-testid="overview-refetching">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  Updating…
-                </span>
-              )}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs font-semibold text-gray-400 uppercase tracking-wide">Key Metrics</p>
+          <div className="flex items-start gap-2 flex-wrap justify-end min-w-0">
+            {kpiRefetching && (
+              <span className="flex items-center gap-1 text-[11px] text-gray-400 self-center" data-testid="overview-refetching">
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                Updating…
+              </span>
+            )}
+            {showProgramUi && (
               <ProgramFilter
                 id="overview-program-filter"
                 testId="overview-program-filter"
@@ -190,11 +243,10 @@ export default function DashboardPage() {
                 droppedProgram={programState.droppedProgram}
                 onDismissDropped={programState.dismissDropped}
               />
-            </div>
+            )}
+            {monthPicker}
           </div>
-        ) : (
-          <p className="text-xs font-semibold text-gray-400 uppercase tracking-wide">Key Metrics</p>
-        )}
+        </div>
 
         {kpiError && (
           <div
@@ -213,6 +265,7 @@ export default function DashboardPage() {
         >
           {displayedKpiCards.map((card) => {
             const Icon = card.icon;
+            const vis = card.key === 'pendingVisibility' ? liveKpis?.visibility ?? null : null;
             return (
               <div
                 key={card.label}
@@ -226,32 +279,35 @@ export default function DashboardPage() {
                 <div>
                   <p className="text-2xl font-bold text-gray-900">{card.value}</p>
                   <p className="text-xs text-gray-500 mt-0.5">{card.label}</p>
-                  {card.key === 'pendingVisibility' && liveKpis?.visibility && (
-                    <div className="mt-1 space-y-1" data-testid="kpi-visibility-month">
+                  {/* Every tile's BIG number is today's figure — whatever month is picked (never a silent pass-through). */}
+                  <SnapshotTag className="mt-1" testId={`snapshot-tag-${card.key}`} />
+                  {vis && (
+                    // The month split below DOES follow the month — set apart under its own month heading so the
+                    // "as of today" tag above reads as belonging to the big number only.
+                    <div className="mt-2 pt-2 border-t border-gray-100 space-y-1" data-testid="kpi-visibility-month">
+                      <p className="text-[10px] font-semibold uppercase tracking-wide text-gray-400" data-testid="kpi-visibility-month-heading">
+                        {monthLabel(vis.month)} split
+                      </p>
                       <p className="text-[11px] text-gray-600" data-testid="kpi-visibility-waiting">
                         Waiting for review, all months
-                        {(liveKpis.visibility.waitingEarlierMonths ?? 0) > 0
-                          ? ` · ${liveKpis.visibility.waitingEarlierMonths!.toLocaleString('en-IN')} from earlier months`
+                        {(vis.waitingEarlierMonths ?? 0) > 0
+                          ? ` · ${vis.waitingEarlierMonths!.toLocaleString('en-IN')} from earlier months`
                           : ''}
-                        {` · ${liveKpis.visibility.waiting.toLocaleString('en-IN')} from ${monthLabel(liveKpis.visibility.month)}`}
+                        {` · ${vis.waiting.toLocaleString('en-IN')} from ${monthLabel(vis.month)}`}
                       </p>
                       <p className="text-[11px] text-orange-700" data-testid="kpi-visibility-retake">
-                        Waiting on reps (window still open), {monthLabel(liveKpis.visibility.month)}:{' '}
-                        {(liveKpis.visibility.waitingOnReps ?? liveKpis.visibility.needsRetake).toLocaleString('en-IN')}
+                        Waiting on reps (window still open), {monthLabel(vis.month)}:{' '}
+                        {(vis.waitingOnReps ?? vis.needsRetake).toLocaleString('en-IN')}
                       </p>
-                      {(liveKpis.visibility.closedNotApproved ?? 0) > 0 && (
+                      {(vis.closedNotApproved ?? 0) > 0 && (
                         <p className="text-[11px] text-red-700" data-testid="kpi-visibility-closed">
-                          Not approved — window closed: {liveKpis.visibility.closedNotApproved!.toLocaleString('en-IN')}
+                          Not approved — window closed, {monthLabel(vis.month)}: {vis.closedNotApproved!.toLocaleString('en-IN')}
                         </p>
                       )}
-                      <select
-                        aria-label="Visibility approvals month"
-                        value={visMonth || liveKpis.visibility.month}
-                        onChange={(e) => setVisMonth(e.target.value)}
-                        className="border border-gray-200 rounded-md px-2 py-0.5 text-[11px] bg-white focus:outline-none focus:ring-2 focus:ring-[var(--brand-primary)]"
-                      >
-                        {visMonths.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
-                      </select>
+                      {/* The month split is monthly: under All time it shows the current month and says so. */}
+                      {kpiMonth === ALL_TIME && (
+                        <MonthlyCardNote month={vis.month} testId="kpi-visibility-monthly-note" />
+                      )}
                     </div>
                   )}
                   {tenantWide(card.key) && <TenantWideNote className="mt-1" />}
@@ -269,13 +325,20 @@ export default function DashboardPage() {
 
       {/* ── Payout Summary (real — overlaid from the KPI endpoint) ────────────── */}
       <div className={`bg-white rounded-xl border border-gray-200 px-5 py-4 transition-opacity ${kpiRefetching ? 'opacity-60' : ''}`}>
-        <div className="flex items-center justify-between mb-3">
-          <div className="flex items-center gap-1.5">
-            <Banknote className="w-4 h-4 text-gray-400" />
-            <h3 className="text-sm font-semibold text-gray-800">Payout Summary</h3>
-            {tenantWide('payoutSummary') && <TenantWideNote className="ml-1" />}
+        <div className="flex items-start justify-between gap-2 mb-3">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <Banknote className="w-4 h-4 text-gray-400" />
+              <h3 className="text-sm font-semibold text-gray-800" data-testid="payout-summary-title">
+                Payout Summary · {payoutPeriod}
+              </h3>
+              {tenantWide('payoutSummary') && <TenantWideNote className="ml-1" />}
+            </div>
+            <p className="text-[11px] text-gray-500 mt-0.5" data-testid="payout-summary-subtitle">
+              Completed and failed = payouts raised {payoutPeriod === 'All time' ? 'at any time' : `in ${payoutPeriod}`} · pending = today&apos;s queue
+            </p>
           </div>
-          <a href="/admin/payouts" className="text-xs text-[var(--brand-primary)] hover:text-[var(--brand-primary-dark)] font-medium">
+          <a href="/admin/payouts" className="text-xs text-[var(--brand-primary)] hover:text-[var(--brand-primary-dark)] font-medium shrink-0">
             Manage →
           </a>
         </div>
@@ -283,13 +346,14 @@ export default function DashboardPage() {
           {displayedPayoutSummary.map((p) => {
             const Icon = p.icon;
             return (
-              <div key={p.label} className={`rounded-lg border ${p.border} ${p.bg} px-3 py-2.5`}>
+              <div key={p.label} className={`rounded-lg border ${p.border} ${p.bg} px-3 py-2.5`} data-testid={`payout-tile-${p.key}`}>
                 <div className="flex items-center gap-1 mb-1">
                   <Icon className={`w-3 h-3 ${p.color}`} />
                   <span className={`text-[10px] font-semibold ${p.color}`}>{p.label}</span>
                 </div>
                 <p className="text-sm font-bold text-gray-900">{p.amount}</p>
-                <p className="text-[10px] text-gray-400 mt-0.5">{p.count.toLocaleString('en-IN')} txns</p>
+                <p className="text-[10px] text-gray-400 mt-0.5">{p.count === null ? '—' : `${p.count.toLocaleString('en-IN')} txns`}</p>
+                {p.snapshot && <SnapshotTag className="mt-1" testId="snapshot-tag-pendingPayouts" />}
               </div>
             );
           })}
@@ -297,7 +361,7 @@ export default function DashboardPage() {
       </div>
 
       {/* ── Monthly billing progress (real — /admin/dashboard/billing-progress) ── */}
-      <BillingProgressCard programState={programState} />
+      <BillingProgressCard programState={programState} month={month} monthReady={monthReady} />
     </div>
   );
 }

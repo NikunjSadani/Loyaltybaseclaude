@@ -10,12 +10,22 @@
  *  - RD4: at least one coverageBy.state row renders
  *  - RD5: NO fabricated fallback — when the fetch rejects, an error state shows and the
  *         old demo numbers ("248", "85.5") are NOT in the document.
+ *  - KM*: the ONE page Month picker (owner 2026-12-02) — next to the Program filter, default the current IST month,
+ *         ?month= / session restore, refetch on change (incl. All time), SLA + rejection reasons say their period,
+ *         "Approved in <month>" (hidden under All time), snapshot tags, loading + error on a month refetch.
  */
 
 import React from 'react';
 import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 import { vi, describe, it, expect, afterEach } from 'vitest';
 import KycDashboardPage from '../page';
+import { dashboardProgramStorageKey } from '@/lib/dashboard-program';
+import { dashboardMonthStorageKey } from '@/lib/dashboard-month';
+import { currentIstMonth, monthLabel, monthOptions } from '@/lib/visibility-report';
+
+const CUR = currentIstMonth();
+const PREV = monthOptions(2)[1].value;
+const MONTH_KEY = dashboardMonthStorageKey(dashboardProgramStorageKey('bajaj', 'u1'));
 
 const PAYLOAD = {
   scope: { tenant: 'Deoleo', generatedAt: '2026-06-27T08:30:00.000Z' },
@@ -85,7 +95,41 @@ function mockFetchOk() {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.clearAllMocks();
+  try { window.sessionStorage.clear(); } catch { /* ignore */ }
+  window.history.replaceState(null, '', '/');
 });
+
+const monthOf = (u: string) => new URL(u, 'http://x').searchParams.get('month') ?? CUR;
+
+/** Routes by URL: /api/auth/me → the session; the KYC endpoint echoes the month like the real API. */
+function mockFetchByMonth(opts: { fail?: (month: string) => boolean; hold?: (month: string) => Promise<void> | null } = {}) {
+  const fn = vi.fn(async (url: string) => {
+    const u = String(url);
+    if (u.startsWith('/api/auth/me')) {
+      return { ok: true, status: 200, json: async () => ({ success: true, data: { id: 'u1', clientId: 'bajaj' } }) };
+    }
+    const m = monthOf(u);
+    const wait = opts.hold?.(m);
+    if (wait) await wait;
+    if (opts.fail?.(m)) return { ok: false, status: 400, json: async () => ({}) };
+    return {
+      ok: true, status: 200,
+      json: async () => ({
+        success: true,
+        data: {
+          ...PAYLOAD,
+          monthFilter: { month: m, currentMonth: CUR },
+          approvedInMonth: m === 'all' ? null : 42,
+          sla: { ...PAYLOAD.sla, sampleSize: m === PREV ? 33 : PAYLOAD.sla.sampleSize },
+        },
+      }),
+    };
+  });
+  vi.stubGlobal('fetch', fn);
+  return fn;
+}
+const kycUrls = (fn: ReturnType<typeof vi.fn>) =>
+  fn.mock.calls.map((c) => String(c[0])).filter((u) => u.startsWith('/api/admin/dashboard/kyc'));
 
 describe('Admin KYC Dashboard — real data', () => {
   it('RD1: renders the headline coverage % from the payload', async () => {
@@ -157,7 +201,7 @@ describe('Admin KYC Dashboard — real data', () => {
     // The default (All programs) load hits the endpoint WITHOUT a programName query param.
     await waitFor(() =>
       expect(
-        fetchMock.mock.calls.some((c) => String(c[0]) === '/api/admin/dashboard/kyc'),
+        fetchMock.mock.calls.some((c) => String(c[0]) === `/api/admin/dashboard/kyc?month=${CUR}`),
       ).toBe(true),
     );
     // No call carried a programName param on the default view.
@@ -185,5 +229,95 @@ describe('Admin KYC Dashboard — real data', () => {
     );
     // The dashboard stays rendered across the scoped refetch (no full-page spinner blank).
     expect(await screen.findByTestId('kyc-dashboard')).toBeInTheDocument();
+  });
+});
+
+
+describe('Admin KYC Dashboard — page month', () => {
+  it('KM1: the Month picker sits next to the Program filter; default = current IST month (sent as month=)', async () => {
+    const fn = mockFetchByMonth();
+    render(<KycDashboardPage />);
+    await screen.findByTestId('kyc-dashboard');
+    const picker = screen.getByTestId('kyc-month-filter') as HTMLSelectElement;
+    expect(picker.value).toBe(CUR);
+    expect(screen.getByTestId('kyc-program-filter')).toBeInTheDocument();
+    expect(kycUrls(fn)).toEqual([`/api/admin/dashboard/kyc?month=${CUR}`]);
+    expect(screen.getByTestId('kyc-sla-title')).toHaveTextContent(`Processing SLA · ${monthLabel(CUR)}`);
+    expect(screen.getByTestId('kyc-rejections-title')).toHaveTextContent(`Top Rejection Reasons · ${monthLabel(CUR)}`);
+    expect(screen.getByTestId('kyc-approved-in-month')).toHaveTextContent(`Approved in ${monthLabel(CUR)}: 42`);
+    expect(screen.getByText(new RegExp(`612 KYCs approved in ${monthLabel(CUR)}`))).toBeInTheDocument();
+  });
+
+  it('KM2: snapshot cards say they are not affected by the month', async () => {
+    mockFetchByMonth();
+    render(<KycDashboardPage />);
+    await screen.findByTestId('kyc-dashboard');
+    for (const id of ['headline', 'pipeline', 'bottlenecks', 'reupload', 'coverage']) {
+      expect(screen.getByTestId(`snapshot-tag-${id}`)).toHaveTextContent('As of today — not affected by the month');
+    }
+  });
+
+  it('KM3: changing the month refetches (program kept); All time → month=all, titles say "All time", Approved-in hidden', async () => {
+    const fn = mockFetchByMonth();
+    render(<KycDashboardPage />);
+    await screen.findByTestId('kyc-dashboard');
+    fireEvent.change(screen.getByTestId('kyc-program-filter'), { target: { value: 'Silver Scheme' } });
+    await waitFor(() => expect(kycUrls(fn)).toContain(`/api/admin/dashboard/kyc?programName=Silver%20Scheme&month=${CUR}`));
+    fireEvent.change(screen.getByTestId('kyc-month-filter'), { target: { value: PREV } });
+    await waitFor(() => expect(kycUrls(fn)).toContain(`/api/admin/dashboard/kyc?programName=Silver%20Scheme&month=${PREV}`));
+    await waitFor(() => expect(screen.getByTestId('kyc-sla-title')).toHaveTextContent(`Processing SLA · ${monthLabel(PREV)}`));
+    expect(screen.getByText(new RegExp(`33 KYCs approved in ${monthLabel(PREV)}`))).toBeInTheDocument();
+    expect(new URLSearchParams(window.location.search).get('month')).toBe(PREV);
+
+    fireEvent.change(screen.getByTestId('kyc-month-filter'), { target: { value: 'all' } });
+    await waitFor(() => expect(kycUrls(fn)).toContain('/api/admin/dashboard/kyc?programName=Silver%20Scheme&month=all'));
+    await waitFor(() => expect(screen.getByTestId('kyc-sla-title')).toHaveTextContent('Processing SLA · All time'));
+    expect(screen.getByTestId('kyc-rejections-title')).toHaveTextContent('Top Rejection Reasons · All time');
+    expect(screen.queryByTestId('kyc-approved-in-month')).not.toBeInTheDocument();
+    expect(screen.getByText(/KYCs approved at any time/)).toBeInTheDocument();
+  });
+
+  it('KM4: ?month= in the URL is used on the first fetch', async () => {
+    window.history.replaceState(null, '', '/admin/dashboards/kyc?month=all');
+    const fn = mockFetchByMonth();
+    render(<KycDashboardPage />);
+    await screen.findByTestId('kyc-dashboard');
+    expect(kycUrls(fn)).toEqual(['/api/admin/dashboard/kyc?month=all']);
+    expect((screen.getByTestId('kyc-month-filter') as HTMLSelectElement).value).toBe('all');
+  });
+
+  it('KM5: a month picked on another dashboard (sessionStorage) is restored', async () => {
+    window.sessionStorage.setItem(MONTH_KEY, PREV);
+    const fn = mockFetchByMonth();
+    render(<KycDashboardPage />);
+    await waitFor(() => expect(kycUrls(fn)).toContain(`/api/admin/dashboard/kyc?month=${PREV}`));
+    await waitFor(() => expect(screen.getByTestId('kyc-sla-title')).toHaveTextContent(monthLabel(PREV)));
+    expect((screen.getByTestId('kyc-month-filter') as HTMLSelectElement).value).toBe(PREV);
+  });
+
+  it('KM6: loading shows the picker; a refetch keeps the old labels + "Updating…"; a failed month refetch shows the error, no numbers, picker still usable', async () => {
+    let release: (() => void) | null = null;
+    const fn = mockFetchByMonth({
+      hold: (m) => (m === PREV ? new Promise<void>((r) => { release = r; }) : null),
+      fail: (m) => m === 'all',
+    });
+    render(<KycDashboardPage />);
+    expect(screen.getByTestId('kyc-dashboard-loading')).toBeInTheDocument();
+    expect(screen.getByTestId('kyc-month-filter')).toBeInTheDocument();
+    await screen.findByTestId('kyc-dashboard');
+    fireEvent.change(screen.getByTestId('kyc-month-filter'), { target: { value: PREV } });
+    expect(await screen.findByTestId('kyc-dashboard-refetching')).toHaveTextContent('Updating…');
+    expect(screen.getByTestId('kyc-sla-title')).toHaveTextContent(monthLabel(CUR)); // not relabelled early
+    release!();
+    await waitFor(() => expect(screen.getByTestId('kyc-sla-title')).toHaveTextContent(monthLabel(PREV)));
+
+    fireEvent.change(screen.getByTestId('kyc-month-filter'), { target: { value: 'all' } });
+    expect(await screen.findByTestId('kyc-dashboard-error')).toBeInTheDocument();
+    expect(screen.queryByText('734 / 1,000 approved')).not.toBeInTheDocument();
+    const picker = screen.getByTestId('kyc-month-filter') as HTMLSelectElement;
+    expect(picker.value).toBe('all');
+    fireEvent.change(picker, { target: { value: CUR } });
+    expect(await screen.findByTestId('kyc-dashboard')).toBeInTheDocument();
+    expect(kycUrls(fn).filter((u) => u === `/api/admin/dashboard/kyc?month=${CUR}`)).toHaveLength(2);
   });
 });

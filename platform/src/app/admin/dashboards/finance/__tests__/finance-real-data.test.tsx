@@ -10,12 +10,19 @@
  *  - RD4: a fund balance ₹ value renders
  *  - RD5: NO fabricated fallback — when the fetch rejects, an error state shows and
  *         the real payload numbers are NOT in the document.
+ *  - FM*: the ONE page Month picker (owner 2026-12-02) — header, default the current IST month, ?month= / session
+ *         restore, refetch on change, breakage follows the month ("All time" = lifetime), TDS = the FY of the month
+ *         ("FY 2026-27"), liability + fund tagged as snapshots, loading + error on a month refetch.
+ *  (The RD tests' fixture is the OLDER API shape — no monthFilter / breakage.month — and must keep rendering.)
  */
 
 import React from 'react';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 import { vi, describe, it, expect, afterEach } from 'vitest';
 import FinanceDashboardPage from '../page';
+import { dashboardProgramStorageKey } from '@/lib/dashboard-program';
+import { dashboardMonthStorageKey } from '@/lib/dashboard-month';
+import { currentIstMonth, monthLabel, monthOptions } from '@/lib/visibility-report';
 
 const PAYLOAD = {
   scope: { tenant: 'Deoleo', generatedAt: '2026-06-27T08:30:00.000Z', fy: '2025-26' },
@@ -216,5 +223,139 @@ describe('Admin Finance Dashboard — real data', () => {
     expect(screen.queryByText('₹22,000.00')).not.toBeInTheDocument();
 
     await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+  });
+});
+
+/* ─── FM*: the ONE page Month picker (owner 2026-12-02) ───────────────────────────────────── */
+
+const CUR = currentIstMonth();
+const PREV = monthOptions(2)[1].value;
+const MONTH_KEY = dashboardMonthStorageKey(dashboardProgramStorageKey('bajaj', 'u1'));
+const monthOf = (u: string) => new URL(u, 'http://x').searchParams.get('month') ?? CUR;
+/** "2026-27" for any month of Apr 2026 – Mar 2027 (the API's FY label). */
+function fyOf(m: string): string {
+  const y = Number(m.slice(0, 4));
+  const start = Number(m.slice(5, 7)) >= 4 ? y : y - 1;
+  return `${start}-${String((start + 1) % 100).padStart(2, '0')}`;
+}
+
+function mockFinanceByMonth(opts: { fail?: (m: string) => boolean; hold?: (m: string) => Promise<void> | null } = {}) {
+  const fn = vi.fn(async (url: string) => {
+    const u = String(url);
+    if (u.startsWith('/api/auth/me')) {
+      return { ok: true, status: 200, json: async () => ({ success: true, data: { id: 'u1', clientId: 'bajaj' } }) };
+    }
+    const m = monthOf(u);
+    const wait = opts.hold?.(m);
+    if (wait) await wait;
+    if (opts.fail?.(m)) return { ok: false, status: 400, json: async () => ({}) };
+    const fy = fyOf(m === 'all' ? CUR : m);
+    return {
+      ok: true, status: 200,
+      json: async () => ({
+        success: true,
+        data: {
+          ...PAYLOAD,
+          scope: { ...PAYLOAD.scope, fy },
+          monthFilter: { month: m, currentMonth: CUR },
+          breakage: {
+            ...PAYLOAD.breakage,
+            month: m,
+            period: m === 'all' ? 'All time' : `Long ${m}`,
+            expiredPoints: m === PREV ? 777 : PAYLOAD.breakage.expiredPoints,
+          },
+          tds: { ...PAYLOAD.tds, fy },
+        },
+      }),
+    };
+  });
+  vi.stubGlobal('fetch', fn);
+  return fn;
+}
+const finUrls = (fn: ReturnType<typeof vi.fn>) =>
+  fn.mock.calls.map((c) => String(c[0])).filter((u) => u.startsWith('/api/admin/dashboard/finance'));
+
+describe('Admin Finance Dashboard — page month', () => {
+  afterEach(() => {
+    try { window.sessionStorage.clear(); } catch { /* ignore */ }
+    window.history.replaceState(null, '', '/');
+  });
+
+  it('FM1: the Month picker is in the header; default = current IST month; breakage + TDS say their period; snapshots tagged', async () => {
+    const fn = mockFinanceByMonth();
+    render(<FinanceDashboardPage />);
+    await screen.findByTestId('finance-dashboard');
+    expect((screen.getByTestId('finance-month-filter') as HTMLSelectElement).value).toBe(CUR);
+    expect(finUrls(fn)).toEqual([`/api/admin/dashboard/finance?month=${CUR}`]);
+    expect(screen.getByTestId('finance-breakage-title')).toHaveTextContent(`Breakage · ${monthLabel(CUR)}`);
+    expect(screen.getByText(`Breakage · ${monthLabel(CUR)}`, { selector: 'p' })).toBeInTheDocument(); // stat card
+    expect(screen.getByTestId('finance-breakage-period')).toHaveTextContent(`Points issued and expired in ${monthLabel(CUR)}`);
+    expect(screen.getByTestId('finance-tds-title')).toHaveTextContent(`TDS Position · FY ${fyOf(CUR)}`);
+    expect(screen.getByText(new RegExp(`Figures for the financial year of ${monthLabel(CUR)}`))).toBeInTheDocument();
+    for (const id of ['redeemable', 'locked', 'liability', 'fund-balance', 'fund']) {
+      expect(screen.getByTestId(`snapshot-tag-${id}`)).toHaveTextContent('As of today — not affected by the month');
+    }
+    expect(screen.queryByTestId('finance-program-filter')).not.toBeInTheDocument(); // no Program filter here
+  });
+
+  it('FM2: changing the month refetches; All time → month=all, breakage "All time" (lifetime), TDS = current FY', async () => {
+    const fn = mockFinanceByMonth();
+    render(<FinanceDashboardPage />);
+    await screen.findByTestId('finance-dashboard');
+    fireEvent.change(screen.getByTestId('finance-month-filter'), { target: { value: PREV } });
+    await waitFor(() => expect(finUrls(fn)).toContain(`/api/admin/dashboard/finance?month=${PREV}`));
+    await waitFor(() => expect(screen.getByTestId('finance-breakage-title')).toHaveTextContent(`Breakage · ${monthLabel(PREV)}`));
+    expect(screen.getByText('777 expired / 40,000 issued')).toBeInTheDocument();
+    expect(screen.getByTestId('finance-tds-title')).toHaveTextContent(`FY ${fyOf(PREV)}`);
+    expect(new URLSearchParams(window.location.search).get('month')).toBe(PREV);
+
+    fireEvent.change(screen.getByTestId('finance-month-filter'), { target: { value: 'all' } });
+    await waitFor(() => expect(finUrls(fn)).toContain('/api/admin/dashboard/finance?month=all'));
+    await waitFor(() => expect(screen.getByTestId('finance-breakage-title')).toHaveTextContent('Breakage · All time'));
+    expect(screen.getByTestId('finance-breakage-period')).toHaveTextContent('Lifetime — every point ever issued');
+    expect(screen.getByTestId('finance-tds-title')).toHaveTextContent(`TDS Position · FY ${fyOf(CUR)}`);
+    expect(screen.getByText(/the current financial year \(All time is picked\)/)).toBeInTheDocument();
+  });
+
+  it('FM3: ?month= in the URL is used on the first fetch', async () => {
+    window.history.replaceState(null, '', `/admin/dashboards/finance?month=${PREV}`);
+    const fn = mockFinanceByMonth();
+    render(<FinanceDashboardPage />);
+    await screen.findByTestId('finance-dashboard');
+    expect(finUrls(fn)).toEqual([`/api/admin/dashboard/finance?month=${PREV}`]);
+  });
+
+  it('FM4: a month picked on another dashboard (sessionStorage) is restored', async () => {
+    window.sessionStorage.setItem(MONTH_KEY, 'all');
+    const fn = mockFinanceByMonth();
+    render(<FinanceDashboardPage />);
+    await waitFor(() => expect(finUrls(fn)).toContain('/api/admin/dashboard/finance?month=all'));
+    await waitFor(() => expect(screen.getByTestId('finance-breakage-title')).toHaveTextContent('All time'));
+    expect((screen.getByTestId('finance-month-filter') as HTMLSelectElement).value).toBe('all');
+  });
+
+  it('FM5: loading shows the picker; a refetch keeps the old labels + "Updating…"; a failed month refetch → error, no numbers, picker usable', async () => {
+    let release: (() => void) | null = null;
+    const fn = mockFinanceByMonth({
+      hold: (m) => (m === PREV ? new Promise<void>((r) => { release = r; }) : null),
+      fail: (m) => m === 'all',
+    });
+    render(<FinanceDashboardPage />);
+    expect(screen.getByTestId('finance-dashboard-loading')).toBeInTheDocument();
+    expect(screen.getByTestId('finance-month-filter')).toBeInTheDocument();
+    await screen.findByTestId('finance-dashboard');
+    fireEvent.change(screen.getByTestId('finance-month-filter'), { target: { value: PREV } });
+    expect(await screen.findByTestId('finance-dashboard-refetching')).toHaveTextContent('Updating…');
+    expect(screen.getByTestId('finance-breakage-title')).toHaveTextContent(monthLabel(CUR)); // not relabelled early
+    release!();
+    await waitFor(() => expect(screen.getByTestId('finance-breakage-title')).toHaveTextContent(monthLabel(PREV)));
+    expect(screen.queryByTestId('finance-dashboard-refetching')).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByTestId('finance-month-filter'), { target: { value: 'all' } });
+    expect(await screen.findByTestId('finance-dashboard-error')).toBeInTheDocument();
+    expect(screen.queryByText('₹22,000.00')).not.toBeInTheDocument();
+    fireEvent.change(screen.getByTestId('finance-month-filter'), { target: { value: CUR } });
+    expect(await screen.findByTestId('finance-dashboard')).toBeInTheDocument();
+    expect(finUrls(fn).filter((u) => u === `/api/admin/dashboard/finance?month=${CUR}`)).toHaveLength(2);
   });
 });

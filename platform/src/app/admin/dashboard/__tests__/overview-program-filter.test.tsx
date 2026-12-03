@@ -1,33 +1,46 @@
 /// <reference types="vitest/globals" />
 /**
- * Admin Overview — program filter + billing card wiring.
- *  - OV1: no program chosen → kpis requested with NO param; tiles render as today; no dropdown for 1 program;
- *    billing card hidden when the tenant has no enabled KPI (F3)
+ * Admin Overview — program filter, page month + billing card wiring.
+ *  - OV1: no program chosen → kpis requested with NO program param (month always); tiles render; no program dropdown
+ *    for 1 program; billing card hidden when the tenant has no enabled KPI (F3)
  *  - OV2: 2+ programs → dropdown; choosing one refetches kpis AND billing progress with `program`
  *  - OV3: notProgramScoped → "Tenant-wide — not split by program" note on that tile only when a program is selected
  *  - OV4: kpis fetch failure → visible error (no fabricated numbers)
  *  - OV5: a stored program from another dashboard is used on first load
  *  - OV6 (F1): with a program active the filter stays visible even when /kpis failed
+ *  - OV-M*: the ONE page Month picker (owner 2026-12-02) — always shown, default current IST month, ?month= /
+ *    session restore, refetch on change (incl. All time), snapshot tags, Payout Summary (Completed = SUCCESS,
+ *    Failed = FAILED + REVERSED for the month, Pending = today's queue), visibility sub-lines follow the month
+ *    (MonthlyCardNote under All time), the old per-card pickers are gone, loading / error on a month refetch.
+ * Months are computed relative to `new Date()`.
  */
 import React from 'react';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { vi, describe, it, expect, afterEach } from 'vitest';
 import DashboardPage from '../page';
 import { dashboardProgramStorageKey } from '@/lib/dashboard-program';
+import { dashboardMonthStorageKey } from '@/lib/dashboard-month';
+import { currentIstMonth, monthLabel, monthOptions } from '@/lib/visibility-report';
 
 const DASHBOARD_PROGRAM_STORAGE_KEY = dashboardProgramStorageKey('bajaj', 'u1');
+const MONTH_KEY = dashboardMonthStorageKey(DASHBOARD_PROGRAM_STORAGE_KEY);
+const CUR = currentIstMonth();
+const PREV = monthOptions(2)[1].value;
+const KPIS_BASE = '/api/admin/dashboard/kpis';
+const kpisUrl = (month = CUR, program?: string) =>
+  `${KPIS_BASE}?${program ? `program=${encodeURIComponent(program)}&` : ''}month=${month}`;
 
 const KPIS = {
   activePartners: 4321,
   pendingKyc: 12,
   pendingVisibility: 7,
   totalRedeemablePoints: 25_000_000,
-  payoutSummary: { PAID: { count: 3, amountPaise: 30_000_000 } },
+  payoutSummary: { SUCCESS: { count: 3, amountPaise: 30_000_000 } },
 };
 
 const BILLING = {
-  month: '2026-11',
-  kpi: null,
+  month: CUR,
+  kpi: null as null | { code: string; label: string; unit: string },
   asOf: null,
   daysElapsed: 1,
   daysInMonth: 30,
@@ -42,20 +55,42 @@ const BILLING = {
   availableManagers: [],
 };
 
-function mockFetch(kpis: Record<string, unknown>, opts: { failKpis?: boolean; billingPrograms?: string[] } = {}) {
+const monthOf = (u: string) => new URL(u, 'http://x').searchParams.get('month') ?? CUR;
+
+function mockFetch(
+  kpis: Record<string, unknown> | ((month: string) => Record<string, unknown>),
+  opts: { failKpis?: boolean | ((month: string) => boolean); billingPrograms?: string[]; billingKpi?: boolean } = {},
+) {
   const fn = vi.fn(async (url: string) => {
     const u = String(url);
     if (u.startsWith('/api/auth/me')) {
       return { ok: true, status: 200, json: async () => ({ success: true, data: { id: 'u1', clientId: 'bajaj' } }) };
     }
-    if (u.startsWith('/api/admin/dashboard/kpis')) {
-      if (opts.failKpis) return { ok: false, status: 500, json: async () => ({}) };
-      return { ok: true, status: 200, json: async () => ({ success: true, data: kpis }) };
+    if (u.startsWith(KPIS_BASE)) {
+      const m = monthOf(u);
+      const fail = typeof opts.failKpis === 'function' ? opts.failKpis(m) : opts.failKpis;
+      if (fail) return { ok: false, status: 500, json: async () => ({}) };
+      const body = typeof kpis === 'function' ? kpis(m) : kpis;
+      return {
+        ok: true, status: 200,
+        json: async () => ({ success: true, data: { monthFilter: { month: m, currentMonth: CUR }, ...body } }),
+      };
+    }
+    if (u.startsWith('/api/admin/dashboard/billing-progress/comparison')) {
+      return { ok: true, status: 200, json: async () => ({ success: true, data: { reason: 'NO_DAY_LEVEL_DATA', kpi: null } }) };
     }
     if (u.startsWith('/api/admin/dashboard/billing-progress')) {
       return {
         ok: true, status: 200,
-        json: async () => ({ success: true, data: { ...BILLING, availablePrograms: opts.billingPrograms ?? [] } }),
+        json: async () => ({
+          success: true,
+          data: {
+            ...BILLING,
+            month: monthOf(u),
+            kpi: opts.billingKpi ? { code: 'SAMT', label: 'Sales', unit: 'INR' } : null,
+            availablePrograms: opts.billingPrograms ?? [],
+          },
+        }),
       };
     }
     throw new Error(`unexpected ${u}`);
@@ -75,13 +110,13 @@ afterEach(() => {
 });
 
 describe('Admin Overview — program filter', () => {
-  it('OV1: no program → kpis with no param, tiles as today, no dropdown for a single program', async () => {
+  it('OV1: no program → kpis with no program param (month = current), tiles as today, no dropdown for a single program', async () => {
     const fn = mockFetch({ ...KPIS, availablePrograms: ['Only'], notProgramScoped: [] });
     render(<DashboardPage />);
     expect(await screen.findByText('4,321')).toBeInTheDocument();
     expect(await screen.findByText('₹2.50 Cr')).toBeInTheDocument();
     expect(await screen.findByText('₹3.0L')).toBeInTheDocument();
-    expect(urls(fn, '/api/admin/dashboard/kpis')).toEqual(['/api/admin/dashboard/kpis']);
+    expect(urls(fn, KPIS_BASE)).toEqual([kpisUrl()]);
     expect(screen.queryByTestId('overview-program-filter')).not.toBeInTheDocument();
     expect(screen.queryByTestId('tenant-wide-note')).not.toBeInTheDocument();
     // F3: the tenant has no enabled KPI (billing kpi null) → the billing card is hidden entirely
@@ -104,9 +139,7 @@ describe('Admin Overview — program filter', () => {
     render(<DashboardPage />);
     const select = await screen.findByTestId('overview-program-filter');
     fireEvent.change(select, { target: { value: 'Silver' } });
-    await waitFor(() =>
-      expect(urls(fn, '/api/admin/dashboard/kpis')).toContain('/api/admin/dashboard/kpis?program=Silver'),
-    );
+    await waitFor(() => expect(urls(fn, KPIS_BASE)).toContain(kpisUrl(CUR, 'Silver')));
     await waitFor(() =>
       expect(urls(fn, '/api/admin/dashboard/billing-progress?').some((u) => u.includes('program=Silver'))).toBe(true),
     );
@@ -134,6 +167,8 @@ describe('Admin Overview — program filter', () => {
     expect(await screen.findByTestId('overview-kpis-error')).toHaveTextContent('Couldn\'t load key metrics');
     expect(screen.queryByText('4,321')).not.toBeInTheDocument();
     expect(screen.getAllByText('—').length).toBeGreaterThan(0);
+    // The month picker stays usable on the error state.
+    expect(screen.getByTestId('overview-month-filter')).toBeInTheDocument();
   });
 
   it('OV6: with a program active the filter stays visible even when /kpis failed', async () => {
@@ -152,13 +187,13 @@ describe('Admin Overview — program filter', () => {
     const fn = vi.fn(async (url: string) => {
       const u = String(url);
       if (u.startsWith('/api/auth/me')) return new Promise(() => {}); // never answers
-      if (u.startsWith('/api/admin/dashboard/kpis')) return { ok: true, status: 200, json: async () => ({ success: true, data: KPIS }) };
+      if (u.startsWith(KPIS_BASE)) return { ok: true, status: 200, json: async () => ({ success: true, data: KPIS }) };
       return { ok: true, status: 200, json: async () => ({ success: true, data: BILLING }) };
     });
     vi.stubGlobal('fetch', fn);
     render(<DashboardPage />);
     expect(await screen.findByText('4,321')).toBeInTheDocument();
-    expect(urls(fn, '/api/admin/dashboard/kpis')[0]).toBe('/api/admin/dashboard/kpis');
+    expect(urls(fn, KPIS_BASE)[0]).toBe(kpisUrl());
   });
 
   it('D1 OV8: nothing stored → exactly one kpis fetch and no /api/auth/me call', async () => {
@@ -166,7 +201,7 @@ describe('Admin Overview — program filter', () => {
     render(<DashboardPage />);
     await screen.findByText('4,321');
     await new Promise((r) => setTimeout(r, 30));
-    expect(urls(fn, '/api/admin/dashboard/kpis')).toEqual(['/api/admin/dashboard/kpis']);
+    expect(urls(fn, KPIS_BASE)).toEqual([kpisUrl()]);
     expect(urls(fn, '/api/auth/me')).toEqual([]);
   });
 
@@ -175,33 +210,30 @@ describe('Admin Overview — program filter', () => {
     const fn = mockFetch({ ...KPIS, availablePrograms: ['Gold', 'Silver'], notProgramScoped: [] }, { billingPrograms: ['Gold', 'Silver'] });
     render(<DashboardPage />);
     await screen.findByText('4,321');
-    await waitFor(() => expect(urls(fn, '/api/admin/dashboard/kpis')).toContain('/api/admin/dashboard/kpis?program=Gold'));
+    await waitFor(() => expect(urls(fn, KPIS_BASE)).toContain(kpisUrl(CUR, 'Gold')));
     expect(((await screen.findByTestId('overview-program-filter')) as HTMLSelectElement).value).toBe('Gold');
   });
 
-  it('OV-VIS: the tile = every capture still waiting (all months) with the month share; waiting on reps apart; picker refetches', async () => {
-    const fn = mockFetch({
+  it('OV-VIS: the tile = every capture still waiting (all months) with the month share; waiting on reps apart', async () => {
+    mockFetch((m) => ({
       ...KPIS,
       pendingVisibility: 10,
       visibility: {
-        month: '2026-11', waiting: 7, waitingAllMonths: 10, waitingEarlierMonths: 3,
+        month: m === 'all' ? CUR : m, waiting: 7, waitingAllMonths: 10, waitingEarlierMonths: 3,
         needsRetake: 2, rejected: 1, waitingOnReps: 3, closedNotApproved: 4,
       },
-    });
+    }));
     render(<DashboardPage />);
-    expect(await screen.findByTestId('kpi-visibility-retake')).toHaveTextContent('Waiting on reps (window still open), Nov 2026: 3');
+    expect(await screen.findByTestId('kpi-visibility-retake')).toHaveTextContent(`Waiting on reps (window still open), ${monthLabel(CUR)}: 3`);
     expect(screen.getByTestId('kpi-visibility-waiting')).toHaveTextContent(
-      'Waiting for review, all months · 3 from earlier months · 7 from Nov 2026',
+      `Waiting for review, all months · 3 from earlier months · 7 from ${monthLabel(CUR)}`,
     );
-    expect(screen.getByTestId('kpi-visibility-closed')).toHaveTextContent('Not approved — window closed: 4');
-    // Default month → the request is unchanged (no visibilityMonth param).
-    expect(urls(fn, '/api/admin/dashboard/kpis')).toEqual(['/api/admin/dashboard/kpis']);
-    const select = screen.getByLabelText('Visibility approvals month') as HTMLSelectElement;
-    const older = Array.from(select.options).map((o) => o.value).find((v) => v !== '2026-11')!;
-    fireEvent.change(select, { target: { value: older } });
-    await waitFor(() =>
-      expect(urls(fn, '/api/admin/dashboard/kpis')).toContain(`/api/admin/dashboard/kpis?visibilityMonth=${older}`),
-    );
+    expect(screen.getByTestId('kpi-visibility-closed')).toHaveTextContent(`Not approved — window closed, ${monthLabel(CUR)}: 4`);
+    // The month split sits under its own month heading (the "as of today" tag belongs to the big number only).
+    expect(screen.getByTestId('kpi-visibility-month-heading')).toHaveTextContent(`${monthLabel(CUR)} split`);
+    // The old per-card visibility month select is gone — the page picker drives it.
+    expect(screen.queryByLabelText('Visibility approvals month')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('kpi-visibility-monthly-note')).not.toBeInTheDocument();
   });
 
   it('OV-VIS2: AMOUNT_UPLOAD / visibility off (visibility null) → the tile is exactly as before', async () => {
@@ -209,5 +241,154 @@ describe('Admin Overview — program filter', () => {
     render(<DashboardPage />);
     expect(await screen.findByText('4,321')).toBeInTheDocument();
     expect(screen.queryByTestId('kpi-visibility-month')).not.toBeInTheDocument();
+  });
+});
+
+describe('Admin Overview — page month', () => {
+  it('OV-M1: the Month picker shows ALWAYS (even with the program filter hidden); default = current IST month; 4 KPI tiles + Pending payouts tagged as snapshots', async () => {
+    mockFetch({ ...KPIS, availablePrograms: ['Only'] });
+    render(<DashboardPage />);
+    await screen.findByText('4,321');
+    expect(screen.queryByTestId('overview-program-filter')).not.toBeInTheDocument();
+    const picker = screen.getByTestId('overview-month-filter') as HTMLSelectElement;
+    expect(picker.value).toBe(CUR);
+    expect(screen.getByRole('combobox', { name: 'Month' })).toBe(picker);
+    expect(screen.getByRole('option', { name: 'All time' })).toBeInTheDocument();
+    for (const key of ['activePartners', 'pendingKyc', 'pendingVisibility', 'totalRedeemablePoints', 'pendingPayouts']) {
+      expect(screen.getByTestId(`snapshot-tag-${key}`)).toHaveTextContent('As of today — not affected by the month');
+    }
+    // Completed / Failed are NOT snapshots.
+    expect(screen.getByTestId('payout-tile-completed')).not.toHaveTextContent('As of today');
+    expect(screen.getByTestId('payout-tile-failed')).not.toHaveTextContent('As of today');
+    // ONE month control on the page (no per-card pickers).
+    expect(screen.getAllByRole('combobox', { name: 'Month' })).toHaveLength(1);
+  });
+
+  it('OV-M2: changing the month refetches kpis + billing with it; All time sends month=all to kpis and the current month to billing', async () => {
+    const fn = mockFetch(KPIS, { billingKpi: true });
+    render(<DashboardPage />);
+    await screen.findByText('4,321');
+    await waitFor(() => expect(urls(fn, '/api/admin/dashboard/billing-progress?')).toContain(`/api/admin/dashboard/billing-progress?month=${CUR}`));
+
+    fireEvent.change(screen.getByTestId('overview-month-filter'), { target: { value: PREV } });
+    await waitFor(() => expect(urls(fn, KPIS_BASE)).toContain(kpisUrl(PREV)));
+    await waitFor(() => expect(urls(fn, '/api/admin/dashboard/billing-progress?')).toContain(`/api/admin/dashboard/billing-progress?month=${PREV}`));
+    expect(new URLSearchParams(window.location.search).get('month')).toBe(PREV);
+    await waitFor(() => expect(screen.getByTestId('payout-summary-title')).toHaveTextContent(`Payout Summary · ${monthLabel(PREV)}`));
+
+    fireEvent.change(screen.getByTestId('overview-month-filter'), { target: { value: 'all' } });
+    await waitFor(() => expect(urls(fn, KPIS_BASE)).toContain(kpisUrl('all')));
+    await waitFor(() => expect(screen.getByTestId('payout-summary-title')).toHaveTextContent('Payout Summary · All time'));
+    expect(screen.getByTestId('payout-summary-subtitle')).toHaveTextContent('payouts raised at any time');
+    // Billing never gets "all": it shows the current month and says it is monthly.
+    expect(urls(fn, '/api/admin/dashboard/billing-progress').some((u) => u.includes('month=all'))).toBe(false);
+    await waitFor(() => expect(urls(fn, '/api/admin/dashboard/billing-progress?').filter((u) => u === `/api/admin/dashboard/billing-progress?month=${CUR}`).length).toBe(2));
+    expect(await screen.findByTestId('billing-monthly-note')).toHaveTextContent(`Showing ${monthLabel(CUR)}`);
+    // The billing card has no Month select of its own any more.
+    expect(screen.queryByTestId('billing-month')).not.toBeInTheDocument();
+  });
+
+  it('OV-M3: ?month= in the URL is used on the first fetch', async () => {
+    window.history.replaceState(null, '', `/admin/dashboard?month=${PREV}`);
+    const fn = mockFetch(KPIS);
+    render(<DashboardPage />);
+    await screen.findByText('4,321');
+    expect(urls(fn, KPIS_BASE)).toEqual([kpisUrl(PREV)]);
+    expect((screen.getByTestId('overview-month-filter') as HTMLSelectElement).value).toBe(PREV);
+  });
+
+  it('OV-M4: a month picked on another dashboard (sessionStorage) is restored and refetched', async () => {
+    window.sessionStorage.setItem(MONTH_KEY, 'all');
+    const fn = mockFetch(KPIS);
+    render(<DashboardPage />);
+    await waitFor(() => expect(urls(fn, KPIS_BASE)).toContain(kpisUrl('all')));
+    await waitFor(() => expect((screen.getByTestId('overview-month-filter') as HTMLSelectElement).value).toBe('all'));
+    await waitFor(() => expect(screen.getByTestId('payout-summary-title')).toHaveTextContent('Payout Summary · All time'));
+    expect(new URLSearchParams(window.location.search).get('month')).toBe('all');
+  });
+
+  it('OV-M5: an invalid ?month= is not applied silently — current month + a visible notice', async () => {
+    window.history.replaceState(null, '', '/admin/dashboard?month=2099-01');
+    const fn = mockFetch(KPIS);
+    render(<DashboardPage />);
+    await screen.findByText('4,321');
+    expect(urls(fn, KPIS_BASE)).toEqual([kpisUrl()]);
+    expect(screen.getByTestId('month-picker-dropped')).toHaveTextContent('Month “2099-01” can\'t be shown');
+  });
+
+  it('OV-M6: Payout Summary — Completed = SUCCESS (not PAID/COMPLETED), Failed = FAILED + REVERSED, Pending = today\'s queue', async () => {
+    mockFetch({
+      ...KPIS,
+      payoutSummary: {
+        SUCCESS:  { count: 5, amountPaise: 50_000_000 },
+        PAID:     { count: 99, amountPaise: 990_000_000 }, // not a PayoutStatus — must be ignored
+        FAILED:   { count: 2, amountPaise: 10_000_000 },
+        REVERSED: { count: 1, amountPaise: 5_000_000 },
+        PENDING:  { count: 40, amountPaise: 400_000_000 }, // the month's cohort — NOT today's queue
+      },
+      pendingPayouts: { count: 8, amountPaise: 20_000_000 },
+    });
+    render(<DashboardPage />);
+    const completed = await screen.findByTestId('payout-tile-completed');
+    await waitFor(() => expect(completed).toHaveTextContent('₹5.0L'));
+    expect(completed).toHaveTextContent('5 txns');
+    expect(screen.getByTestId('payout-tile-failed')).toHaveTextContent('₹1.5L');
+    expect(screen.getByTestId('payout-tile-failed')).toHaveTextContent('3 txns');
+    expect(screen.getByTestId('payout-tile-pending')).toHaveTextContent('₹2.0L');
+    expect(screen.getByTestId('payout-tile-pending')).toHaveTextContent('8 txns');
+    expect(screen.getByTestId('payout-summary-title')).toHaveTextContent(`Payout Summary · ${monthLabel(CUR)}`);
+    expect(screen.getByTestId('payout-summary-subtitle')).toHaveTextContent(`payouts raised in ${monthLabel(CUR)} · pending = today's queue`);
+  });
+
+  it('OV-M7: visibility sub-lines follow the month; under All time they show the current month with the monthly note', async () => {
+    mockFetch((m) => ({
+      ...KPIS,
+      pendingVisibility: 10,
+      visibility: { month: m === 'all' ? CUR : m, waiting: m === PREV ? 2 : 7, waitingEarlierMonths: 3, needsRetake: 1, waitingOnReps: 1 },
+    }));
+    render(<DashboardPage />);
+    await screen.findByTestId('kpi-visibility-waiting');
+    fireEvent.change(screen.getByTestId('overview-month-filter'), { target: { value: PREV } });
+    await waitFor(() => expect(screen.getByTestId('kpi-visibility-waiting')).toHaveTextContent(`2 from ${monthLabel(PREV)}`));
+    expect(screen.queryByTestId('kpi-visibility-monthly-note')).not.toBeInTheDocument();
+    fireEvent.change(screen.getByTestId('overview-month-filter'), { target: { value: 'all' } });
+    expect(await screen.findByTestId('kpi-visibility-monthly-note')).toHaveTextContent(
+      `Showing ${monthLabel(CUR)} — this card is monthly`,
+    );
+    expect(screen.getByTestId('kpi-visibility-waiting')).toHaveTextContent(`7 from ${monthLabel(CUR)}`);
+    // The big number is still a snapshot.
+    expect(screen.getByTestId('snapshot-tag-pendingVisibility')).toBeInTheDocument();
+  });
+
+  it('OV-M8: while a month refetch runs the old numbers keep THEIR label + "Updating…"; a failed refetch shows an error, no numbers', async () => {
+    let release: (() => void) | null = null;
+    const fn = mockFetch(KPIS, { failKpis: (m) => m === 'all' });
+    const inner = fn.getMockImplementation()!;
+    fn.mockImplementation(async (url: string) => {
+      if (String(url).startsWith(KPIS_BASE) && monthOf(String(url)) === PREV) {
+        await new Promise<void>((r) => { release = r; });
+      }
+      return inner(url);
+    });
+    render(<DashboardPage />);
+    await screen.findByText('4,321');
+    fireEvent.change(screen.getByTestId('overview-month-filter'), { target: { value: PREV } });
+    expect(await screen.findByTestId('overview-refetching')).toHaveTextContent('Updating…');
+    // Not yet relabelled as PREV — these are still the current month's numbers.
+    expect(screen.getByTestId('payout-summary-title')).toHaveTextContent(`Payout Summary · ${monthLabel(CUR)}`);
+    release!();
+    await waitFor(() => expect(screen.queryByTestId('overview-refetching')).not.toBeInTheDocument());
+    expect(screen.getByTestId('payout-summary-title')).toHaveTextContent(`Payout Summary · ${monthLabel(PREV)}`);
+
+    fireEvent.change(screen.getByTestId('overview-month-filter'), { target: { value: 'all' } });
+    expect(await screen.findByTestId('overview-kpis-error')).toBeInTheDocument();
+    expect(screen.queryByText('4,321')).not.toBeInTheDocument();
+    // The payout tiles never show fabricated zeros without data — a dash, not "₹0.0L / 0 txns".
+    for (const k of ['completed', 'pending', 'failed']) {
+      const tile = screen.getByTestId(`payout-tile-${k}`);
+      expect(tile).not.toHaveTextContent('₹0.0L');
+      expect(tile).not.toHaveTextContent('0 txns');
+      expect(tile).toHaveTextContent('—');
+    }
   });
 });

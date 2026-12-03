@@ -7,7 +7,7 @@
  * only — the rules themselves are deep-validated by validateRule() on load (see the service).
  */
 
-import { Allow, IsIn, IsOptional, IsString, Matches } from 'class-validator';
+import { Allow, ArrayMaxSize, IsArray, IsBoolean, IsIn, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
 import type { AwardType, RoundingSpec, RuleAttachment } from '../points-engine.types';
 
 /**
@@ -118,4 +118,53 @@ export class SimulateComputeDto {
     quarterLabel?: string;
     months?: Array<{ label?: string; achievements?: Record<string, number | null>; targets?: Record<string, number | null> }>;
   };
+}
+
+/** POST /v1/admin/points-compute/releases/:id/void — why the earlier file was never uploaded / sent (audited). */
+export class VoidReleaseDto {
+  @IsString()
+  @MaxLength(500)
+  reason!: string;
+}
+
+/** POST /v1/admin/points-compute/releases/status — refresh the releases panel for the previewed run (audit L2). */
+export class ReleasesStatusDto {
+  @Matches(PERIOD_RE, { message: 'period must be a valid YYYY-MM month or a YYYY-Qn financial-year quarter' })
+  period!: string;
+
+  @IsString()
+  sourceKey!: string;
+
+  @IsString()
+  payoutKey!: string;
+
+  /** The run's paid (outlet, credit field) pairs per class, "<outlet>\t<fieldId>" — so the KYC "held back" lines stay exact. */
+  @IsArray()
+  @ArrayMaxSize(200_000)
+  @IsString({ each: true })
+  pointsPaid!: string[];
+
+  @IsArray()
+  @ArrayMaxSize(200_000)
+  @IsString({ each: true })
+  payoutPaid!: string[];
+
+  @IsBoolean()
+  filtered!: boolean;
+}
+
+/** POST /v1/admin/points-compute/payout-tracker/check — the client-format payment file pre-check for a month. */
+export class TrackerPaymentCheckDto {
+  @Matches(/^\d{4}-(0[1-9]|1[0-2])$/, { message: 'period must be a valid YYYY-MM month' })
+  period!: string;
+
+  /** The previewed run's payoutKey — a cached check of the SAME run (≤ 10 min) is reused. */
+  @IsOptional()
+  @IsString()
+  payoutKey?: string;
+
+  /** true = rebuild (after a payout download / a void) instead of using the cache. */
+  @IsOptional()
+  @IsBoolean()
+  fresh?: boolean;
 }

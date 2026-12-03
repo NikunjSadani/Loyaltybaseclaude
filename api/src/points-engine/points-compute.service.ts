@@ -20,6 +20,18 @@
  * the universe; trap #1). Rule resolution reuses the TESTED getActiveForAttachment, MEMOIZED per
  * (program × programCategory × kpiCode) so distinct segment combos — not outlets — bound the
  * query count.
+ *
+ * KYC GATE (owner decision 2026-12-02 — platform-wide, always on, every client): the engine only gives points or
+ * payouts to outlets whose owner is PAYABLE — `isPartnerPayable` (kyc/kyc-eligibility.ts): the partner's CURRENT KYC
+ * (latest submission) is APPROVED and the partner account is active + not deleted; no partner = no KYC. The outlet
+ * UNIVERSE above is unchanged (still clientId + deletedAt:null — every outlet is computed and shown); payability is
+ * batch-loaded in ONE kycSubmission query and applied AFTER the field reconcile, BEFORE totals/keys (points-compute-kyc):
+ * an OK row of a non-payable outlet becomes SKIP `KYC_NOT_APPROVED` with a plain-words reason, its amount cleared, its
+ * award type / field / rule kept (it stays in its points / payout report), and the run carries a `kycExcluded` summary.
+ * Outlet.isActive is still NOT used (imported outlets are live without KYC; re-KYC keeps it true).
+ * Held-back outlets are LOST for that period (owner 2026-12-02): only rows with a non-zero award are withheld, and
+ * PAY-A-PERIOD-ONCE (points-compute-releases.ts) refuses any later release — direct credit here, the credit-upload file
+ * and the payout report in the export kinds — that would pay a pair an earlier live release paid or withheld.
  */
 
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger } from '@nestjs/common';
@@ -66,6 +78,18 @@ import {
   visibilityFactsFor,
   type VisibilityInputData,
 } from './points-engine-visibility.loader';
+import { OUTLET_PARTNER_SELECT, applyKycGate, loadOutletPayability } from './points-compute-kyc';
+import {
+  assertNotPaidAgain,
+  assertUnfilteredRun,
+  describeReleases,
+  recordRelease,
+  runFactsOf,
+  voidRelease,
+  type RunFacts,
+} from './points-compute-releases';
+import type { ComputeReleasesView } from './points-compute.types';
+import { payoutReportFormat, type PayoutReportFormat } from '../reports/payout-tracker/payout-tracker.compute-switch';
 
 /** The reserved non-KPI key inside a targetValues/kpiValues JSON (custom display names). */
 const NAMES_KEY = '__names';
@@ -229,6 +253,8 @@ export class PointsComputeService {
           programCategory: true,
           metro: true,
           outletType: { select: { code: true } },
+          // KYC gate (owner 2026-12-02): the owner partner's account state; its KYC is batch-loaded below.
+          ...OUTLET_PARTNER_SELECT,
         },
         orderBy: { outletCode: 'asc' },
       }),
@@ -258,10 +284,14 @@ export class PointsComputeService {
     const referencedKpiCodes = new Set<string>(activeKpiCodes);
     for (const r of salesRows) for (const k of Object.keys(normalizeValues(r.kpiValues))) referencedKpiCodes.add(k);
     for (const r of targetRows) for (const k of Object.keys(normalizeValues(r.targetValues))) referencedKpiCodes.add(k);
-    const kpiScopeRows = await this.prisma.kpiDef.findMany({
-      where: { clientId, code: { in: [...referencedKpiCodes] } },
-      select: { code: true, outletType: true, outletTypes: true, programs: true, subPrograms: true },
-    });
+    const [kpiScopeRows, payability] = await Promise.all([
+      this.prisma.kpiDef.findMany({
+        where: { clientId, code: { in: [...referencedKpiCodes] } },
+        select: { code: true, outletType: true, outletTypes: true, programs: true, subPrograms: true },
+      }),
+      // KYC gate (owner 2026-12-02): every outlet's payability in ONE kycSubmission query (no N+1).
+      loadOutletPayability(this.prisma, clientId, outlets),
+    ]);
     // kpiCode → per-outlet scope predicate; absent for unscoped (or unknown) KPIs → never SKIPs/masks, so
     // an unscoped tenant's preview is byte-identical. Uses the outlet's CURRENT attributes (D9/D10).
     const kpiScopePred = new Map<string, (o: AppliesToOutletFacets) => boolean>();
@@ -642,6 +672,17 @@ export class PointsComputeService {
       }
     }
 
+    // ── 3c. KYC gate (owner 2026-12-02 — platform-wide, always on) ──────────────────────────────────
+    // AFTER the field reconcile (so a config ERROR keeps its diagnostic and PAYOUT amounts are already in
+    // payoutRupees) and BEFORE totals / sourceKey / payoutKey: every OK row of an outlet that is not payable
+    // (isPartnerPayable — KYC APPROVED + owner active + not deleted) becomes SKIP 'KYC_NOT_APPROVED' with its
+    // reason; amounts cleared, award type / field / rule kept. Totals and both keys then exclude it on their own
+    // (they read OK rows only), as do the credit-upload export and direct credit (mapPreviewToUploadRows).
+    const periodLabel = quarter ? quarter.label : shortMonthLabel(period);
+    const kycExcluded = applyKycGate(rows, payability, periodLabel);
+    // Outlets that can never be paid this run — their pending visibility must not force an acceptance (audit L1).
+    const notPayableCodes = new Set([...payability].filter(([, p]) => !p.payable).map(([code]) => code));
+
     // ── 4. Aggregate ────────────────────────────────────────────────────────────────────────
     const counts = { total: rows.length, ok: 0, skip: 0, error: 0, noRule: 0 };
     let totalPoints = 0;
@@ -685,7 +726,9 @@ export class PointsComputeService {
       ...(importedMonths ? { importedMonths } : {}),
       // Present ONLY when a rule read visibility — the month's visibility setup + counts, shown on the preview so
       // an unusable setup (switched off / no scope) is loud. Absent for every run that never touches visibility.
-      ...(visibilityLoad ? { visibility: summarizeVisibility(await visibilityLoad, visibilityOutletCodes) } : {}),
+      ...(visibilityLoad ? { visibility: summarizeVisibility(await visibilityLoad, visibilityOutletCodes, notPayableCodes) } : {}),
+      // Present only when the KYC gate withheld something — the preview shows it loudly.
+      ...(kycExcluded ? { kycExcluded } : {}),
     };
     // Deterministic key over the creditable (OK, amount>0) rows — the UI stores it and passes it back as
     // `expectedKey` on commit; commitCompute reuses this exact value so a run that changed since preview is
@@ -886,6 +929,8 @@ export class PointsComputeService {
         'In-portal direct crediting is not enabled for this tenant — Gifsy must turn it on, or use Export for offline upload.',
       );
     }
+    // Strict pay-once (owner 2026-12-02): money is released only from an UNFILTERED run (400 with the page's words).
+    assertUnfilteredRun(opts);
 
     const preview = await this.previewCompute(user, opts);
     // The imported-months gate reads the first-live month UNCACHED (a money gate).
@@ -932,6 +977,11 @@ export class PointsComputeService {
       );
     }
 
+    // Pay a period ONCE (owner 2026-12-02): refused when this run would pay an (outlet × field) an earlier live
+    // release of the period already paid, or one it withheld for KYC. Checked here (early, plain 409) AND again inside
+    // createBatch's per-period lock (authoritative). The identical run (same sourceKey) stays an idempotent hit.
+    await assertNotPaidAgain(this.prisma, user, preview, 'directCredit', (m) => new ConflictException(m));
+
     const existingBefore = await this.prisma.creditBatch.findFirst({
       where: { clientId: user.clientId, sourceKey },
       select: { id: true },
@@ -960,7 +1010,14 @@ export class PointsComputeService {
           totalPayoutPaise: 0,
           rows: creditableRows,
         } as never,
-        { kind: batchKind, key: sourceKey },
+        {
+          kind: batchKind,
+          key: sourceKey,
+          guard: (tx) => assertNotPaidAgain(tx, user, preview, 'directCredit', (m) => new ConflictException(m), { lockHeld: true }),
+          onCreated: async (tx, b) => {
+            await recordRelease(tx, user, preview, 'directCredit', { batchId: b.id, batchCode: b.batchCode });
+          },
+        },
       );
     } catch (e) {
       await PointsComputeService.recordImportedMonthsOutcome(this.prisma, user, preview, confirmationId, {
@@ -1012,6 +1069,41 @@ export class PointsComputeService {
       ...(priorBatches.length > 0 ? { priorBatches } : {}),
       ...(preview.quarter ? { quarter: { key: preview.quarter.key, label: preview.quarter.label } } : {}),
     };
+  }
+
+  /** Pay-a-period-once panel for the preview route: the period's earlier releases + what each path would be refused. */
+  describeReleases(user: JwtPayload, preview: ComputePreview): Promise<ComputeReleasesView | undefined> {
+    return describeReleases(this.prisma, user, runFactsOf(preview));
+  }
+
+  /**
+   * The releases panel REFRESHED after a download / commit (audit L2) without re-running the whole compute: the page
+   * sends the previewed run's keys + whether each path pays anything (strict pay-once needs nothing more).
+   */
+  releasesStatus(
+    user: JwtPayload,
+    q: { period: string; sourceKey: string; payoutKey: string; pointsPaid: string[]; payoutPaid: string[]; filtered: boolean },
+  ): Promise<ComputeReleasesView | undefined> {
+    // The exact paid pairs (not a placeholder) so the "held back for KYC … not paid, ever" lines stay in the refusal.
+    const run = (pairs: string[]) => ({ paid: new Set(pairs), withheld: new Set<string>(), fieldNames: {} });
+    const facts: RunFacts = {
+      period: q.period,
+      filtered: q.filtered,
+      points: { key: q.sourceKey, run: run(q.pointsPaid) },
+      payout: { key: q.payoutKey, run: run(q.payoutPaid) },
+    };
+    return describeReleases(this.prisma, user, facts);
+  }
+
+  /** Which payout report this tenant's run downloads: the client's own (tracker tenants, month runs) or the standard one. */
+  payoutReportFormat(clientId: string, period: string): Promise<PayoutReportFormat> {
+    return payoutReportFormat(this.prisma, clientId, period);
+  }
+
+  /** GIFSY ADMIN: void a credit-upload / payout-report release that was never uploaded / sent (reason required, audited). */
+  voidRelease(user: JwtPayload, releaseId: string, reason: string): Promise<{ voided: true }> {
+    if (user.role !== 'GIFSY_ADMIN') throw new ForbiddenException('Only a Gifsy admin can void an earlier release.');
+    return voidRelease((fn) => this.prisma.$transaction((tx) => fn(tx as never)), user, releaseId, reason);
   }
 
   /** Imported months re-derived from the UNCACHED first-live month (money gate), with a fresh confirmKey. */

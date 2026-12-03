@@ -420,7 +420,15 @@ export function visibilityContext(facts: OutletVisibilityFacts | null): EvalCont
  * KPI filter narrows it; deleted outlets are never in a run) — EVERY figure, incl. the pending set the admin must
  * accept and the counted / excluded approvals, covers only those. Omitted → every outlet with data.
  */
-export function summarizeVisibility(data: VisibilityInputData, outletCodes?: ReadonlySet<string>): VisibilityPreviewSummary {
+export function summarizeVisibility(
+  data: VisibilityInputData,
+  outletCodes?: ReadonlySet<string>,
+  /**
+   * KYC gate (owner 2026-12-02, audit L1): outlets that can never be paid this run (not payable) — left OUT of the
+   * pending set / pendingKey, so their pending visibility never forces an acceptance or a 409. Still counted above.
+   */
+  notPendingCodes?: ReadonlySet<string>,
+): VisibilityPreviewSummary {
   const inRun = (code: string) => !outletCodes || outletCodes.has(code);
   let outletsApproved = 0;
   let outletsWithData = 0;
@@ -430,6 +438,7 @@ export function summarizeVisibility(data: VisibilityInputData, outletCodes?: Rea
     if (!inRun(code)) continue;
     outletsWithData += 1;
     if (f.approved === 1) outletsApproved += 1;
+    if (notPendingCodes?.has(code)) continue;
     if (f.waitingWindows > 0) waiting.push(code);
     if (f.openWindows > 0) open.push(code);
   }

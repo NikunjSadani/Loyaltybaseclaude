@@ -11,7 +11,7 @@
  */
 
 import React from 'react';
-import { render, screen, waitFor, fireEvent, within } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent, within, act, cleanup } from '@testing-library/react';
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 import ComputePage from '../page';
 import {
@@ -20,6 +20,11 @@ import {
   downloadExport,
   downloadPreviewReport,
   downloadPayoutReport,
+  voidRelease,
+  releasesStatus,
+  downloadPayoutWorkingFile,
+  trackerPaymentCheck,
+  fetchExportStatus,
 } from '@/lib/points-engine/api';
 import type { ComputePreview, ComputeCommitResult, ComputePreviewRow } from '@/lib/points-engine/types';
 import { latestEndedQuarterKey } from '@/lib/points-engine/types';
@@ -30,6 +35,11 @@ vi.mock('@/lib/points-engine/api', () => ({
   downloadExport: vi.fn(),
   downloadPreviewReport: vi.fn(),
   downloadPayoutReport: vi.fn(),
+  voidRelease: vi.fn(),
+  releasesStatus: vi.fn(),
+  downloadPayoutWorkingFile: vi.fn(),
+  trackerPaymentCheck: vi.fn(),
+  fetchExportStatus: vi.fn(),
 }));
 
 // next/link → a plain anchor so href is assertable.
@@ -53,6 +63,12 @@ const commitMock = commitCompute as unknown as ReturnType<typeof vi.fn>;
 const exportMock = downloadExport as unknown as ReturnType<typeof vi.fn>;
 const reportMock = downloadPreviewReport as unknown as ReturnType<typeof vi.fn>;
 const payoutReportMock = downloadPayoutReport as unknown as ReturnType<typeof vi.fn>;
+const voidMock = voidRelease as unknown as ReturnType<typeof vi.fn>;
+const releasesMock = releasesStatus as unknown as ReturnType<typeof vi.fn>;
+const workingMock = downloadPayoutWorkingFile as unknown as ReturnType<typeof vi.fn>;
+const checkMock = trackerPaymentCheck as unknown as ReturnType<typeof vi.fn>;
+const exportStatusMock = fetchExportStatus as unknown as ReturnType<typeof vi.fn>;
+const CHECK_OK = { formatName: 'Bajaj', period: '2026-11', blockers: [], alreadyPaid: null, notes: { client: [], ops: [] } };
 
 /** A preview.visibility block (§3a) — defaults: available, nothing pending, no exceptions. */
 function vis(over: Partial<NonNullable<ComputePreview['visibility']>> = {}): NonNullable<ComputePreview['visibility']> {
@@ -131,6 +147,12 @@ beforeEach(() => {
   exportMock.mockResolvedValue({ kind: 'downloaded', fileName: 'points-credit-upload.xlsx' });
   reportMock.mockResolvedValue({ kind: 'downloaded', fileName: 'points-preview.xlsx' });
   payoutReportMock.mockResolvedValue({ kind: 'downloaded', fileName: 'points-payout-report.xlsx' });
+  // Every API the page calls after a download / commit has a real default (an undefined mock result used to surface as
+  // 7 unhandled rejections AFTER the tests finished — the full-suite gate failure of 2b940d8f).
+  releasesMock.mockResolvedValue({ success: true, data: { items: [], refused: {} } });
+  checkMock.mockResolvedValue({ success: true, data: CHECK_OK });
+  exportStatusMock.mockResolvedValue({ success: true, data: { id: 'x', status: 'RUNNING' } });
+  workingMock.mockResolvedValue({ kind: 'downloaded', fileName: 'w.xlsx' });
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string) => ({
@@ -590,6 +612,56 @@ describe('Points Engine compute page', () => {
     await runPreview();
     await screen.findByTestId('group-SKIP');
     expect(screen.queryByTestId('skip-kpi-scope-count')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('skip-kyc-count')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('kyc-excluded')).not.toBeInTheDocument();
+  });
+
+  it('PE-C17 (KYC gate, owner 2026-12-02): withheld outlets are shown LOUDLY near the top + counted in the Skipped group', async () => {
+    const kycSkip = (code: string, reason: string): ComputePreviewRow => ({
+      outletCode: code, outletName: 'Store', kpiCode: 'CASES_SOLD', status: 'SKIP', awardType: 'POINTS', fieldId: 'cf1',
+      ruleId: 'rule_a', ruleVersion: 1, skipKind: 'KYC_NOT_APPROVED', reason,
+    });
+    previewMock.mockResolvedValue({
+      success: true,
+      data: makePreview({
+        counts: { total: 3, ok: 0, skip: 3, error: 0, noRule: 0 },
+        rows: [
+          kycSkip('OUT-1', 'KYC not approved (awaiting ASM approval) — not paid; the rule would have paid 200 pts'),
+          kycSkip('OUT-2', 'Outlet owner account inactive — not paid; the rule would have paid 100 pts'),
+          { outletCode: 'OUT-9', kpiCode: 'CASES_SOLD', status: 'SKIP', reason: 'Target is zero' },
+        ],
+        kycExcluded: {
+          outlets: 52, rows: 52, codes: ['OUT-1', 'OUT-2'],
+          byReason: [
+            { reason: 'KYC not approved (awaiting ASM approval)', outlets: 51 },
+            { reason: 'Outlet owner account inactive', outlets: 1 },
+          ],
+          withheldPoints: 300, withheldPayoutRupees: 500,
+        },
+      }),
+    });
+    render(<ComputePage />);
+    await runPreview();
+    const banner = await screen.findByTestId('kyc-excluded');
+    // The period is the page's date-relative default month (never a hardcoded date).
+    expect(within(banner).getByTestId('kyc-excluded-heading')).toHaveTextContent(
+      /^52 outlets not paid for [A-Z][a-z]+ \d{4} — KYC not approved or owner account inactive$/,
+    );
+    expect(within(banner).getByTestId('kyc-excluded-summary')).toHaveTextContent(/are not paid 300 pts and ₹500 for [A-Z][a-z]+ \d{4}\./);
+    expect(within(banner).getByTestId('kyc-excluded-summary')).toHaveTextContent('Re-running this period later — even after their KYC is approved — will not pay them.');
+    expect(banner.textContent).not.toMatch(/later payment|will be paid|catch.?up/i);
+    // The alert role covers the heading + summary only — never the 50-code list.
+    const alert = within(banner).getByRole('alert');
+    expect(alert).toContainElement(within(banner).getByTestId('kyc-excluded-heading'));
+    expect(alert).not.toContainElement(within(banner).getByTestId('kyc-excluded-codes'));
+    expect(within(banner).getByTestId('kyc-excluded-reasons')).toHaveTextContent('KYC not approved (awaiting ASM approval): 51 outlets');
+    expect(within(banner).getByTestId('kyc-excluded-reasons')).toHaveTextContent('Outlet owner account inactive: 1 outlet');
+    expect(within(banner).getByTestId('kyc-excluded-codes')).toHaveTextContent('OUT-1, OUT-2 … and 50 more — full list in the review report');
+    const group = await screen.findByTestId('group-SKIP');
+    expect(await within(group).findByTestId('skip-kyc-count')).toHaveTextContent(
+      '2 rows (2 outlets) not paid for this period — KYC not approved or owner account inactive',
+    );
+    expect(await within(group).findByText(/KYC not approved \(awaiting ASM approval\) — not paid/)).toBeInTheDocument();
   });
 });
 
@@ -703,5 +775,289 @@ describe('PE-Q: imported months — non-Gifsy admins', () => {
     expect(box.disabled).toBe(true);
     expect(screen.getByTestId('imported-months-gifsy-only').textContent).toMatch(/Only a Gifsy admin can confirm imported months/);
     expect((screen.getByRole('button', { name: /Credit in portal/ }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe('PE-K: KYC gate + pay a period once (owner 2026-12-02)', () => {
+  const withheldPayout = (code: string): ComputePreviewRow => ({
+    outletCode: code, kpiCode: 'VIS', status: 'SKIP', awardType: 'PAYOUT', fieldId: 'fp', skipKind: 'KYC_NOT_APPROVED',
+    reason: 'KYC not approved (no KYC submitted) — not paid for Sep 2026; the rule would have paid ₹500', withheldAmount: 500,
+  });
+  const releases = (over: Partial<NonNullable<ComputePreview['releases']>> = {}): NonNullable<ComputePreview['releases']> => ({
+    items: [
+      { id: 'r1', route: 'creditUpload', what: 'the credit-upload file downloaded on 3 Oct 2026 by Asha', at: '2026-10-03T06:00:00Z', paidOutlets: 12, withheldOutlets: 2, state: 'LIVE', voidable: true },
+    ],
+    refused: { creditUpload: 'Sep 2026 was already paid for 1 outlet (OUT-001) — refused.', directCredit: 'Sep 2026 was already paid for 1 outlet (OUT-001) — refused.' },
+    ...over,
+  });
+
+  beforeEach(() => {
+    sessionRole.role = 'GIFSY_ADMIN';
+  });
+
+  it('PE-K1 (UX H2): the payout report button shows even when EVERY payout row was withheld; Skipped footer names the payout report', async () => {
+    previewMock.mockResolvedValue({
+      success: true,
+      data: makePreview({
+        counts: { total: 30, ok: 0, skip: 30, error: 0, noRule: 0 },
+        totalPoints: 0,
+        rows: Array.from({ length: 30 }, (_, i) => withheldPayout(`P-${i}`)),
+        kycExcluded: { outlets: 30, rows: 30, codes: ['P-0'], byReason: [{ reason: 'KYC not approved (no KYC submitted)', outlets: 30 }], withheldPoints: 0, withheldPayoutRupees: 15000 },
+      }),
+    });
+    render(<ComputePage />);
+    await runPreview();
+    expect(await screen.findByRole('button', { name: /Download payout report/ })).toBeInTheDocument();
+    expect(within(screen.getByTestId('group-SKIP')).getByText(/download the payout report for the full list/)).toBeInTheDocument();
+    expect(screen.getByTestId('kyc-excluded-codes')).toHaveTextContent('… and 29 more — full list in the payout report');
+  });
+
+  it('PE-K2: earlier releases are listed; the refused money paths are disabled and their exact server message is shown', async () => {
+    previewMock.mockResolvedValue({ success: true, data: makePreview({ releases: releases() }) });
+    render(<ComputePage />);
+    await runPreview();
+    const panel = await screen.findByTestId('period-releases');
+    expect(panel).toHaveTextContent(/[A-Z][a-z]+ \d{4} has already been paid — a period is paid only once/);
+    expect(within(panel).getAllByTestId('period-release-refusal')).toHaveLength(1); // the same message once
+    expect(panel).toHaveTextContent('the credit-upload file downloaded on 3 Oct 2026 by Asha — 12 outlets paid, 2 not paid (KYC)');
+    expect(screen.getByRole('button', { name: /Download credit-upload file/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /Credit in portal/ })).toBeDisabled();
+  });
+
+  it('PE-K3: a Gifsy admin voids an earlier file (warning shown; reason min 10 chars) → the releases panel refreshes (no recompute)', async () => {
+    previewMock.mockResolvedValue({ success: true, data: makePreview({ releases: releases() }) });
+    voidMock.mockResolvedValue({ success: true, data: { voided: true } });
+    releasesMock.mockResolvedValue({ success: true, data: { items: [{ ...releases().items[0], state: 'VOIDED', voidable: false, voidReason: 'not used for payment' }], refused: {} } });
+    render(<ComputePage />);
+    await runPreview();
+    const open = await screen.findByTestId('release-void-open');
+    expect(open).toHaveTextContent('Void — this file/report was not used for payment');
+    fireEvent.click(open);
+    expect(screen.getByTestId('release-void-warning')).toHaveTextContent(
+      'Only void if this file/report was NOT used to pay anyone. If it was, voiding allows a double payment.',
+    );
+    const confirm = screen.getByTestId('release-void-confirm');
+    fireEvent.change(screen.getByTestId('release-void-reason'), { target: { value: 'short' } });
+    expect(confirm).toBeDisabled();
+    fireEvent.change(screen.getByTestId('release-void-reason'), { target: { value: 'never uploaded to credits' } });
+    fireEvent.click(confirm);
+    await waitFor(() => expect(voidMock).toHaveBeenCalledWith('r1', 'never uploaded to credits'));
+    await waitFor(() => expect(releasesMock).toHaveBeenCalledWith(expect.objectContaining({ pointsPaid: expect.any(Array), payoutPaid: expect.any(Array), filtered: false })));
+    expect(previewMock).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.getByTestId('period-releases')).toHaveTextContent('voided (not used for payment)'));
+    expect(screen.getByRole('button', { name: /Download credit-upload file/ })).not.toBeDisabled();
+  });
+
+  it('PE-K5 (strict): a FILTERED run can be reviewed but never paid — money buttons disabled with the plain reason', async () => {
+    previewMock.mockResolvedValue({ success: true, data: makePreview() });
+    render(<ComputePage />);
+    fireEvent.click(screen.getByTestId('pe-program-input'));
+    fireEvent.mouseDown(await screen.findByTestId('pe-program-option-Unnati'));
+    await runPreview();
+    expect(await screen.findByTestId('unfiltered-only')).toHaveTextContent(
+      'To pay a period, run it for all programmes and KPIs at once — a period is paid only once.',
+    );
+    expect(screen.getByRole('button', { name: /Download credit-upload file/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /Credit in portal/ })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /Download review report/ })).not.toBeDisabled();
+  });
+
+  it('PE-K6 (strict): the payout report area says downloading it records the period payment (locks it)', async () => {
+    previewMock.mockResolvedValue({
+      success: true,
+      data: makePreview({ rows: [{ outletCode: 'P1', kpiCode: 'VIS', status: 'OK', awardType: 'PAYOUT', fieldId: 'fp', payoutRupees: 500 }], totalPayoutRupees: 500 }),
+    });
+    render(<ComputePage />);
+    await runPreview();
+    expect(await screen.findByTestId('payout-report-lock-note')).toHaveTextContent(
+      "Requesting the payout report records it as this period's payment once the file is ready on the Downloads page. Send it for approval only when the data is final; to correct it later a Gifsy admin must void it.",
+    );
+  });
+
+  it('PE-K7 (audit L2): after a download / in-portal credit the releases panel refreshes and the next money action is disabled', async () => {
+    previewMock.mockResolvedValue({ success: true, data: makePreview() });
+    exportMock.mockResolvedValue({ kind: 'downloaded', fileName: 'points-credit-upload.xlsx' });
+    releasesMock.mockResolvedValue({ success: true, data: releases() });
+    render(<ComputePage />);
+    await runPreview();
+    expect(screen.queryByTestId('period-releases')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Download credit-upload file/ }));
+    await waitFor(() => expect(releasesMock).toHaveBeenCalledTimes(1));
+    expect(await screen.findByTestId('period-releases')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Credit in portal/ })).toBeDisabled();
+  });
+
+  it('PE-K4: a client admin never gets the void control', async () => {
+    sessionRole.role = 'CLIENT_ADMIN';
+    previewMock.mockResolvedValue({ success: true, data: makePreview({ releases: releases() }) });
+    render(<ComputePage />);
+    await runPreview();
+    await screen.findByTestId('period-releases');
+    expect(screen.queryByTestId('release-void-open')).not.toBeInTheDocument();
+  });
+});
+
+describe('PE-B: client-format payout report (Bajaj, owner 2026-12-02)', () => {
+  const payRow: ComputePreviewRow = { outletCode: 'P1', kpiCode: 'VIS', status: 'OK', awardType: 'PAYOUT', fieldId: 'fp', payoutRupees: 500 };
+
+  it('PE-B1: a client-format tenant gets "Download payout report (Bajaj format)" + "Download working file (internal)" with one-line explanations', async () => {
+    previewMock.mockResolvedValue({
+      success: true,
+      data: makePreview({ clientId: 'bajaj', rows: [payRow], totalPayoutRupees: 500, payoutReportFormat: 'CLIENT_TRACKER', payoutReportFormatName: 'Bajaj' }),
+    });
+    workingMock.mockResolvedValue({ kind: 'downloaded', fileName: 'w.xlsx' });
+    render(<ComputePage />);
+    await runPreview();
+    expect(await screen.findByRole('button', { name: /Download payout report \(Bajaj format\)/ })).toBeInTheDocument();
+    const working = screen.getByRole('button', { name: /Download working file \(internal\)/ });
+    const note = screen.getByTestId('payout-client-format-note');
+    expect(note).toHaveTextContent('the payment file: the client');
+    expect(note).toHaveTextContent('It is not a payment record and does not lock the month.');
+    // The lock copy names the Bajaj-format report (the first button) only.
+    expect(screen.getByTestId('payout-report-lock-note')).toHaveTextContent(
+      "Requesting the payout report (Bajaj format) records it as this period's payment once the file is ready on the Downloads page.",
+    );
+    expect(await screen.findByTestId('payment-file-ok')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Download payout report \(Bajaj format\)/ })).not.toBeDisabled();
+    fireEvent.click(working);
+    await waitFor(() => expect(workingMock).toHaveBeenCalledTimes(1));
+    expect(releasesMock).not.toHaveBeenCalled(); // the working file is never a release → nothing to refresh
+  });
+
+  it('PE-B2: a standard tenant (Deoleo) keeps "Download payout report" and has no working-file button', async () => {
+    previewMock.mockResolvedValue({ success: true, data: makePreview({ rows: [payRow], totalPayoutRupees: 500 }) });
+    render(<ComputePage />);
+    await runPreview();
+    expect(await screen.findByRole('button', { name: /^Download payout report$/ })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /working file/ })).not.toBeInTheDocument();
+    expect(screen.queryByTestId('payout-client-format-note')).not.toBeInTheDocument();
+  });
+});
+
+describe('PE-P: client-format payment file pre-check (owner D1, UX-H2 / UX-M1 / UX-L5, audit L2 / L4)', () => {
+  const payRow: ComputePreviewRow = { outletCode: 'P1', kpiCode: 'VIS', status: 'OK', awardType: 'PAYOUT', fieldId: 'fp', payoutRupees: 500 };
+  const bajaj = (over: Partial<ComputePreview> = {}) =>
+    makePreview({ clientId: 'acme', rows: [payRow], totalPayoutRupees: 500, payoutReportFormat: 'CLIENT_TRACKER', payoutReportFormatName: 'Acme', ...over });
+
+  it('PE-P1: blockers are listed BEFORE the click and the payment-file button is disabled with a visible reason; label from the server', async () => {
+    previewMock.mockResolvedValue({ success: true, data: bajaj() });
+    checkMock.mockResolvedValue({
+      success: true,
+      data: { ...CHECK_OK, formatName: 'Acme', blockers: [{ code: 'H1', name: null, programme: 'Unnati', reasons: ['ADHO: engine error'], kind: 'HELD_BACK' }] },
+    });
+    render(<ComputePage />);
+    await runPreview();
+    const blockers = await screen.findByTestId('payment-file-blockers');
+    expect(blockers).toHaveTextContent('1 outlet with a data problem — the payment file cannot be made until it is fixed');
+    expect(blockers).toHaveTextContent('H1 (Unnati): ADHO: engine error');
+    expect(screen.getByRole('button', { name: /Download payout report \(Acme format\)/ })).toBeDisabled();
+    expect(screen.getByTestId('money-disabled-reasons')).toHaveTextContent('Payout report (Acme format): 1 outlet with a data problem');
+    expect(screen.getByRole('button', { name: /Download working file \(internal\)/ })).not.toBeDisabled();
+    // The previewed month + its payoutKey (cacheable, not fresh).
+    expect(checkMock).toHaveBeenCalledWith(expect.stringMatching(/^\d{4}-\d{2}$/), { payoutKey: 'pp_x', fresh: false });
+  });
+
+  it('PE-P2: the reconciliation preview ₹ → file ₹ and the data notes (client + internal) are shown', async () => {
+    previewMock.mockResolvedValue({ success: true, data: bajaj() });
+    checkMock.mockResolvedValue({
+      success: true,
+      data: {
+        ...CHECK_OK,
+        reconciliation: { previewPayout: 840, filePayout: 600, kycWithheld: { amount: 6043, outlets: 1 }, notOnFile: [{ code: 'Z9', amount: 240, why: 'no target or sales record for the month' }], other: 0 },
+        notes: { client: ['Visibility pending for 2 outlets'], ops: ['1 outlet(s) paid 0 — no rule for LINES: U7'] },
+      },
+    });
+    render(<ComputePage />);
+    await runPreview();
+    expect(await screen.findByTestId('payment-file-reconciliation')).toHaveTextContent(
+      'Preview ₹840 (already excludes ₹6,043 not payable for KYC, 1 outlet) − ₹240 not on the file (Z9 ₹240: no target or sales record for the month) → file ₹600.',
+    );
+    const notes = screen.getByTestId('payment-file-notes');
+    expect(notes).toHaveTextContent('Visibility pending for 2 outlets (printed on the file)');
+    expect(notes).toHaveTextContent('1 outlet(s) paid 0 — no rule for LINES: U7 (internal)');
+  });
+
+  it('PE-P3: engine disabled / month not closed / already paid by another file → the payment-file button is disabled, reason visible', async () => {
+    previewMock.mockResolvedValue({ success: true, data: bajaj({ engineDisabled: true }) });
+    render(<ComputePage />);
+    await runPreview();
+    await screen.findByTestId('payment-file-ok');
+    expect(screen.getByRole('button', { name: /Download payout report \(Acme format\)/ })).toBeDisabled();
+    expect(screen.getByTestId('money-disabled-reasons')).toHaveTextContent('The points engine is disabled for this client');
+    cleanup();
+    previewMock.mockResolvedValue({ success: true, data: bajaj() });
+    checkMock.mockResolvedValue({ success: true, data: { ...CHECK_OK, refusal: 'November 2026 is not closed yet — …' } });
+    render(<ComputePage />);
+    fireEvent.click(screen.getByRole('button', { name: /run preview/i }));
+    expect(await screen.findByTestId('payment-file-refusal')).toHaveTextContent('November 2026 is not closed yet');
+    expect(screen.getByRole('button', { name: /Download payout report \(Acme format\)/ })).toBeDisabled();
+  });
+
+  it('PE-P4 (audit L2): a queued payment file is polled; once READY the releases + the check are refreshed (timers cleaned up)', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      previewMock.mockResolvedValue({ success: true, data: bajaj() });
+      payoutReportMock.mockResolvedValue({ kind: 'queued', message: 'Being prepared', exportRequestId: 'exp-5' });
+      render(<ComputePage />);
+      await runPreview();
+      await screen.findByTestId('payment-file-ok');
+      fireEvent.click(screen.getByRole('button', { name: /Download payout report \(Acme format\)/ }));
+      await waitFor(() => expect(payoutReportMock).toHaveBeenCalledTimes(1));
+      expect(payoutReportMock.mock.calls[0][1]).toMatch(/^Acme payout report - [A-Z][a-z]{2} \d{4}\.xlsx$/); // same name as the server
+      await waitFor(() => expect(releasesMock).toHaveBeenCalledTimes(1)); // right after queueing
+      exportStatusMock.mockResolvedValue({ success: true, data: { id: 'exp-5', status: 'READY' } });
+      await act(async () => {
+        vi.advanceTimersByTime(5000);
+      });
+      await waitFor(() => expect(exportStatusMock).toHaveBeenCalledWith('exp-5'));
+      await waitFor(() => expect(releasesMock).toHaveBeenCalledTimes(2)); // once more when READY
+      const checks = checkMock.mock.calls.length;
+      await act(async () => {
+        vi.advanceTimersByTime(20000);
+      });
+      expect(exportStatusMock).toHaveBeenCalledTimes(1); // polling stopped
+      expect(checkMock.mock.calls.length).toBe(checks);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('PE-R4: fix round 4 (audit L1 / L3)', () => {
+  const payRow: ComputePreviewRow = { outletCode: 'P1', kpiCode: 'VIS', status: 'OK', awardType: 'PAYOUT', fieldId: 'fp', payoutRupees: 500 };
+  const ptsRow: ComputePreviewRow = { outletCode: 'P2', kpiCode: 'CASES_SOLD', status: 'OK', awardType: 'POINTS', fieldId: 'cf', points: 100 };
+  const bajaj = () =>
+    makePreview({ clientId: 'acme', rows: [payRow, ptsRow], totalPayoutRupees: 500, payoutReportFormat: 'CLIENT_TRACKER', payoutReportFormatName: 'Acme', payoutKey: 'pp_r4' });
+
+  it('L1: the first check sends the payoutKey (cacheable); a credit-upload download does NOT re-check; a payout download re-checks fresh', async () => {
+    previewMock.mockResolvedValue({ success: true, data: bajaj() });
+    render(<ComputePage />);
+    await runPreview();
+    await screen.findByTestId('payment-file-ok');
+    expect(checkMock).toHaveBeenCalledTimes(1);
+    expect(checkMock.mock.calls[0][1]).toEqual({ payoutKey: 'pp_r4', fresh: false });
+    fireEvent.click(screen.getByRole('button', { name: /Download credit-upload file/ }));
+    await waitFor(() => expect(releasesMock).toHaveBeenCalledTimes(1));
+    expect(checkMock).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: /Download payout report \(Acme format\)/ }));
+    await waitFor(() => expect(checkMock).toHaveBeenCalledTimes(2));
+    expect(checkMock.mock.calls[1][1]).toEqual({ payoutKey: 'pp_r4', fresh: true });
+  });
+
+  it('L3: a pre-check answer for a period that is no longer the applied one is ignored', async () => {
+    let resolveFirst: (v: unknown) => void = () => undefined;
+    checkMock.mockImplementationOnce(() => new Promise((r) => { resolveFirst = r; }));
+    previewMock.mockResolvedValue({ success: true, data: bajaj() });
+    render(<ComputePage />);
+    await runPreview(); // check #1 (still in flight)
+    // A different month is previewed before check #1 answers.
+    fireEvent.change(screen.getByLabelText(/Period \*/), { target: { value: '2025-01' } });
+    fireEvent.click(screen.getByRole('button', { name: /run preview/i }));
+    await waitFor(() => expect(previewMock).toHaveBeenCalledTimes(2));
+    await screen.findByTestId('payment-file-ok'); // check #2 (default mock) for 2025-01
+    await act(async () => {
+      resolveFirst({ success: true, data: { ...CHECK_OK, period: checkMock.mock.calls[0][0], refusal: 'STALE ANSWER' } });
+    });
+    expect(screen.queryByText('STALE ANSWER')).not.toBeInTheDocument();
   });
 });

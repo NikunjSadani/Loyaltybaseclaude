@@ -8,13 +8,20 @@ import { TenantService } from '../tenant/tenant.service';
 import { TenantSettingsService } from '../tenant/tenant-settings.service';
 import { SalesNotificationsService } from '../notifications/sales-notifications.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
+import { istMonthBounds, istMonthKey } from '../common/ist-date';
+
+/** The current IST month's createdAt window (the new default month). */
+const thisMonthRange = () => {
+  const { start, endExclusive } = istMonthBounds(istMonthKey(new Date()));
+  return { gte: start, lt: endExclusive };
+};
 
 const mockPrisma = {
   channelPartner: { count: jest.fn() },
   kycSubmission: { count: jest.fn() },
   visibilityCapture: { count: jest.fn() },
   wallet: { aggregate: jest.fn() },
-  payoutTransaction: { groupBy: jest.fn() },
+  payoutTransaction: { groupBy: jest.fn(), aggregate: jest.fn() },
   outlet: { findMany: jest.fn() },
 };
 const mockTenantSettings = { getVisibilityEnabledUncached: jest.fn(), getEffectiveSettings: jest.fn() };
@@ -34,6 +41,7 @@ describe('AdminCoreService.dashboardKpis — program filter', () => {
     mockPrisma.payoutTransaction.groupBy.mockResolvedValue([
       { status: 'PAID', _count: { id: 4 }, _sum: { netAmountPaise: BigInt(12345) } },
     ]);
+    mockPrisma.payoutTransaction.aggregate.mockResolvedValue({ _count: { id: 6 }, _sum: { netAmountPaise: BigInt(500) } });
     // Raw DISTINCT values as Postgres returns them — incl. whitespace variants and a blank.
     mockPrisma.outlet.findMany.mockResolvedValue([
       { programName: ' Gold' }, { programName: ' ' }, { programName: 'Gold' }, { programName: 'Gold ' }, { programName: 'Silver' },
@@ -77,7 +85,11 @@ describe('AdminCoreService.dashboardKpis — program filter', () => {
       expect(mockPrisma.visibilityCapture.count).toHaveBeenCalledWith({ where: { clientId: 'bajaj', status: 'SUBMITTED' } });
       // Audit item 1 (2026-11-19): liability sums POSITIVE balances only (same total when no wallet is negative).
       expect(mockPrisma.wallet.aggregate.mock.calls[0][0].where).toEqual({ partner: { clientId: 'bajaj' }, redeemablePoints: { gt: 0 } });
-      expect(mockPrisma.payoutTransaction.groupBy.mock.calls[0][0].where).toEqual({ partner: { clientId: 'bajaj' } });
+      // Dashboard month (default = the current IST month): payouts RAISED in the month.
+      expect(mockPrisma.payoutTransaction.groupBy.mock.calls[0][0].where).toEqual({
+        partner: { clientId: 'bajaj' },
+        createdAt: thisMonthRange(),
+      });
     }
   });
 
@@ -97,7 +109,12 @@ describe('AdminCoreService.dashboardKpis — program filter', () => {
       clientId: 'bajaj', status: 'SUBMITTED', outlet: { programName: variants },
     });
     expect(mockPrisma.wallet.aggregate.mock.calls[0][0].where).toEqual({ partner: { clientId: 'bajaj', ...some }, redeemablePoints: { gt: 0 } });
-    expect(mockPrisma.payoutTransaction.groupBy.mock.calls[0][0].where).toEqual({ partner: { clientId: 'bajaj', ...some } });
+    expect(mockPrisma.payoutTransaction.groupBy.mock.calls[0][0].where).toEqual({
+      partner: { clientId: 'bajaj', ...some },
+      createdAt: thisMonthRange(),
+    });
+    // The Pending snapshot is program-scoped too.
+    expect(mockPrisma.payoutTransaction.aggregate.mock.calls[0][0].where.partner).toEqual({ clientId: 'bajaj', ...some });
     // availablePrograms is the full tenant list, not narrowed by the filter.
     expect(mockPrisma.outlet.findMany.mock.calls[0][0].where).toEqual({ clientId: 'bajaj', deletedAt: null, programName: { not: null } });
     expect(res.availablePrograms).toEqual(['Gold', 'Silver']);
@@ -122,6 +139,7 @@ describe('AdminCoreService.dashboardKpis — owner decisions D1/D2 (points owed,
     mockPrisma.kycSubmission.count.mockResolvedValue(3);
     mockPrisma.visibilityCapture.count.mockResolvedValue(2);
     mockPrisma.payoutTransaction.groupBy.mockResolvedValue([]);
+    mockPrisma.payoutTransaction.aggregate.mockResolvedValue({ _count: { id: 0 }, _sum: { netAmountPaise: null } });
     mockPrisma.outlet.findMany.mockResolvedValue([]);
     mockTenantSettings.getVisibilityEnabledUncached.mockResolvedValue(true);
     mockPrisma.wallet.aggregate
@@ -169,6 +187,7 @@ describe('AdminCoreService.dashboardKpis — Pending Visibility Approvals (PHOTO
     mockPrisma.kycSubmission.count.mockResolvedValue(3);
     mockPrisma.wallet.aggregate.mockResolvedValue({ _sum: { redeemablePoints: 0 }, _count: { _all: 0 } });
     mockPrisma.payoutTransaction.groupBy.mockResolvedValue([]);
+    mockPrisma.payoutTransaction.aggregate.mockResolvedValue({ _count: { id: 0 }, _sum: { netAmountPaise: null } });
     mockPrisma.outlet.findMany.mockResolvedValue([{ programName: 'Gold' }, { programName: 'Silver' }]);
     // The month groupBy (status × window) vs the all-months waiting queue (by window only).
     groupBy.mockImplementation((args: any) =>

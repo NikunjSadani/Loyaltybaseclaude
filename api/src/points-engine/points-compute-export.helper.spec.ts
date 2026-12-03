@@ -402,3 +402,70 @@ describe('buildPayoutReportXlsx — report-only payout amounts (never credited)'
     expect(summary[0]['Total Payout (INR)']).toBe(0);
   });
 });
+
+// ── KYC gate (owner 2026-12-02): withheld rows stay VISIBLE in their report, never in the credit file ─────────────
+describe('KYC_NOT_APPROVED rows in the exports', () => {
+  function kycPreview(): ComputePreview {
+    return samplePreview({
+      counts: { total: 4, ok: 2, skip: 2, error: 0, noRule: 0 },
+      totalPoints: 1300,
+      totalPayoutRupees: 5200,
+      rows: [
+        {
+          outletCode: 'O1', outletName: 'Outlet One', program: 'GOLD', kpiCode: 'CASES_SOLD',
+          ruleId: 'r_pts', ruleVersion: 1, awardType: 'POINTS', fieldId: 'cf_a', fieldName: 'Scheme',
+          status: 'OK', points: 1300, explanation: '1,300 pts',
+        },
+        {
+          outletCode: 'O9', outletName: 'Outlet Nine', program: 'GOLD', kpiCode: 'CASES_SOLD',
+          ruleId: 'r_pts', ruleVersion: 1, awardType: 'POINTS', fieldId: 'cf_a', fieldName: 'Scheme',
+          status: 'SKIP', skipKind: 'KYC_NOT_APPROVED',
+          reason: 'KYC not approved (awaiting ASM approval) — not paid for Jul 2026; the rule would have paid 800 pts', withheldAmount: 800,
+        },
+        {
+          outletCode: 'O2', outletName: 'Outlet Two', program: 'GOLD', kpiCode: 'VISIBILITY',
+          ruleId: 'r_pay', ruleVersion: 1, awardType: 'PAYOUT', fieldId: 'cf_p', fieldName: 'Payout',
+          status: 'OK', payoutRupees: 5200, explanation: '₹5,200',
+        },
+        {
+          outletCode: 'O8', outletName: 'Outlet Eight', program: 'GOLD', kpiCode: 'VISIBILITY',
+          ruleId: 'r_pay', ruleVersion: 1, awardType: 'PAYOUT', fieldId: 'cf_p', fieldName: 'Payout',
+          status: 'SKIP', skipKind: 'KYC_NOT_APPROVED',
+          reason: 'Outlet owner account inactive — not paid for Jul 2026; the rule would have paid ₹500', withheldAmount: 500,
+        },
+      ],
+    });
+  }
+
+  it('the credit-upload file never contains a KYC-withheld outlet', async () => {
+    const aoa = readCreditAoa(await buildCreditUploadXlsx(kycPreview()));
+    expect(aoa.slice(2).map((r) => r[0])).toEqual(['O1']);
+  });
+
+  it('the POINTS preview report lists the withheld row as Skip with its reason, and counts the outlet', async () => {
+    const buf = await buildPreviewReportXlsx(kycPreview());
+    const o9 = readSheet(buf, 'Preview Rows').find((r) => r['Outlet Code'] === 'O9')!;
+    expect(o9['Status']).toBe('SKIP');
+    expect(o9['Points']).toBe('');
+    expect(String(o9['Reason / Explanation'])).toContain('KYC not approved (awaiting ASM approval)');
+    const s = readSheet(buf, 'Summary')[0];
+    expect(s['Outlets Not Paid — KYC Not Approved or Owner Account Inactive']).toBe(1);
+    expect(s['Points Not Paid (KYC)']).toBe(800);
+    expect(s['Total Points']).toBe(1300);
+  });
+
+  it('the PAYOUT report keeps the withheld PAYOUT row (awardType kept) with its reason, and counts the outlet', async () => {
+    const buf = await buildPayoutReportXlsx(kycPreview());
+    const rows = readSheet(buf, 'Payout Rows');
+    expect(rows.map((r) => r['Outlet Code'])).toEqual(['O2', 'O8']);
+    const o8 = rows.find((r) => r['Outlet Code'] === 'O8')!;
+    expect(o8['Status']).toBe('SKIP');
+    expect(o8['Payout (INR)']).toBe('');
+    expect(String(o8['Reason / Explanation'])).toContain('Outlet owner account inactive');
+    expect(o8['Rule ID']).toBe('r_pay');
+    const s = readSheet(buf, 'Summary')[0];
+    expect(s['Outlets Not Paid — KYC Not Approved or Owner Account Inactive']).toBe(1);
+    expect(s['Payout Not Paid (₹, KYC)']).toBe(500);
+    expect(s['Total Payout (INR)']).toBe(5200);
+  });
+});

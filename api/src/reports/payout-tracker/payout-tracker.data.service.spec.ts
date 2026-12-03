@@ -26,7 +26,7 @@ function outletRow(code: string, over: Record<string, unknown> = {}) {
     programCategory: 'Unnati',
     partnerId: `p_${code}`,
     outletType: { code: 'SSS', name: 'SSS' },
-    partner: { ownerName: `Partner ${code}` } as { ownerName: string } | null,
+    partner: { ownerName: `Partner ${code}`, clientId: 'bajaj' } as { ownerName: string; clientId?: string; isActive?: boolean; deletedAt?: Date | null } | null,
     ...over,
   };
 }
@@ -248,7 +248,9 @@ describe('PayoutTrackerDataService.buildInput', () => {
     expect(out.outlets.map((o) => o.code).sort()).toEqual(['RA', 'U1']);
     expect(out.outlets.every((o) => o.gifsyApproved)).toBe(true);
     const ops = notesOf(out, 'ops', '\n');
-    expect(ops).toContain('6 outlet(s) not KYC-approved excluded: NOT_STARTED 2, PENDING_ASM_APPROVAL 2, RE_KYC_REQUIRED 2');
+    expect(ops).toContain(
+      '6 outlet(s) not payable (KYC / owner account) — left off the report: awaiting ASM approval 2, no KYC submitted 2, re-KYC required 2',
+    );
     expect(notesOf(out, 'client', '\n')).not.toMatch(/KYC/);
     // every submission of the partners (not only APPROVED ones) — the latest decides
     const args = prisma.kycSubmission.findMany.mock.calls[0][0];
@@ -266,7 +268,48 @@ describe('PayoutTrackerDataService.buildInput', () => {
     expect(out.outlets.map((o) => o.code)).toEqual(['U1']);
     expect(notesOf(out, 'ops', '\n')).not.toContain('X1');
     expect(notesOf(out, 'client', '\n')).not.toMatch(/held back/);
-    expect(notesOf(out, 'ops', '\n')).toContain('1 outlet(s) not KYC-approved excluded: NOT_STARTED 1');
+    expect(notesOf(out, 'ops', '\n')).toContain('1 outlet(s) not payable (KYC / owner account) — left off the report: no KYC submitted 1');
+  });
+
+  it('KYC gate (owner 2026-12-02): an APPROVED outlet whose owner is inactive / removed is excluded too (engine set = tracker set); its engine KYC rows add no note', async () => {
+    const w = baseWorld();
+    w.outlets.push(
+      outletRow('IN', { partner: { ownerName: 'P IN', clientId: 'bajaj', isActive: false, deletedAt: null } }),
+      outletRow('DL', { partner: { ownerName: 'P DL', clientId: 'bajaj', isActive: true, deletedAt: new Date('2026-10-01T00:00:00Z') } }),
+      outletRow('XC', { partner: { ownerName: 'P XC', clientId: 'deoleo', isActive: true, deletedAt: null } }),
+    );
+    w.targets.push(
+      { outletCode: 'IN', targetValues: { TOTAL: 10 } },
+      { outletCode: 'DL', targetValues: { TOTAL: 10 } },
+      { outletCode: 'XC', targetValues: { TOTAL: 10 } },
+    );
+    w.monthly = preview([
+      ...w.monthly.rows,
+      row('IN', 'ADHO', { status: 'SKIP', skipKind: 'KYC_NOT_APPROVED', reason: 'Outlet owner account inactive — not paid', payoutRupees: undefined }),
+      row('DL', 'ADHO', { status: 'SKIP', skipKind: 'KYC_NOT_APPROVED', reason: 'Outlet owner account removed — not paid', payoutRupees: undefined }),
+    ]);
+    const { svc, prisma } = makeService(w);
+    const out = await svc.buildInput('bajaj', '2026-11', NOW);
+    expect(out.outlets.map((o) => o.code)).toEqual(['U1']);
+    const ops = notesOf(out, 'ops', '\n');
+    expect(ops).toContain(
+      '3 outlet(s) not payable (KYC / owner account) — left off the report: owner account inactive 1, owner account removed 1, owner belongs to another client 1',
+    );
+    // Tenant scope (audit L2): the other client's partner is never queried; the query is pinned to this client.
+    const args = prisma.kycSubmission.findMany.mock.calls[0][0];
+    expect(args.where.partner).toEqual({ clientId: 'bajaj' });
+    expect(args.where.partnerId.in).not.toContain('p_XC');
+    expect(ops).not.toMatch(/paid 0|Held back: (IN|DL)/); // no double counting, no extra noisy line
+    expect(notesOf(out, 'client', '\n')).not.toMatch(/held back/);
+  });
+
+  it('KYC gate race: an engine KYC_NOT_APPROVED row for an outlet the tracker let in → that outlet is HELD BACK loudly (never a silent 0)', async () => {
+    const w = baseWorld();
+    w.monthly = preview([
+      row('U1', 'ADHO', { status: 'SKIP', skipKind: 'KYC_NOT_APPROVED', reason: 'KYC not approved (re-KYC required) — not paid; the rule would have paid ₹500', payoutRupees: undefined }),
+    ]);
+    const out = await only(w);
+    expectHeld(out, 'U1', 'Unnati', /ADHO: KYC not approved \(re-KYC required\).*KYC changed while the report was built/);
   });
 
   it('chain: newest active assignment → reportingTo upwards; inactive/deleted = not active; cycle + depth guarded', async () => {
@@ -404,11 +447,13 @@ describe('PayoutTrackerDataService.buildInput', () => {
     expect(notesOf(out, 'ops', ' ')).toMatch(/ADHO.*S1/);
   });
 
-  it('B3: the Unnati visibility part is identified from the RULE inputs, not from row.visibility', async () => {
+  it('B3: Unnati TOTAL fills the Visibility Payout column even when the rule no longer reads visibility (owner 2026-12-03)', async () => {
     const w = baseWorld();
-    // A plain TOTAL rule that happens to carry visibility facts is still refused (rule does not read visibility).
-    w.monthly = preview([row('U1', 'TOTAL', { payoutRupees: 300, ruleId: 'R-PLAIN', ruleVersion: 2, visibility: { approvedWindows: 1, approved: 1, windows: 1, inScope: 1, scope: 'IN_SCOPE', waitingWindows: 0, openWindows: 0, excludedApprovals: { olderFrequency: 0, notInProgramme: 0 }, note: '' } })]);
-    expectHeld(await only(w), 'U1', 'Unnati', /TOTAL.*does not read visibility/);
+    // Bajaj prod Unnati TOTAL v4 (visibility gate removed 2026-12-02): a plain TOTAL rule → still the Visibility Payout part.
+    w.monthly = preview([row('U1', 'TOTAL', { payoutRupees: 500, ruleId: 'R-PLAIN', ruleVersion: 4 })]);
+    const out = await only(w);
+    expect(out.outlets.find((o) => o.code === 'U1')!.payout).toMatchObject({ VISIBILITY: { amount: 500, reason: null } });
+    expect(notesOf(out, 'ops', ' ')).not.toMatch(/held back/i);
   });
 
   it('SAMT: an OK PAYING row on a KPI other than TOTAL / LINES holds the outlet back (KPI + rule in the ops note)', async () => {
@@ -437,10 +482,11 @@ describe('PayoutTrackerDataService.buildInput', () => {
     }
   });
 
-  it('B3: an Unnati TOTAL row with no rule identity holds the outlet back', async () => {
+  it('B3: an Unnati TOTAL row always lands in the Visibility Payout column (rule identity no longer needed)', async () => {
     const w = baseWorld();
     w.monthly = preview([row('U1', 'TOTAL', { payoutRupees: 300 })]);
-    expectHeld(await only(w), 'U1', 'Unnati', /TOTAL.*could not be identified/);
+    const out = await only(w);
+    expect(out.outlets.find((o) => o.code === 'U1')!.payout).toMatchObject({ VISIBILITY: { amount: 300, reason: null } });
   });
 
   it('B3: a rule that reads visibility but got no visibility data holds back those outlets (rule named); others still go out', async () => {
@@ -668,7 +714,7 @@ describe('PayoutTrackerDataService.buildInput', () => {
     w.outlets = [
       outletRow('U1'),
       outletRow('N1', { partner: null }),
-      outletRow('N2', { partner: { ownerName: '  ' }, ownerName: null, beat: null }),
+      outletRow('N2', { partner: { ownerName: '  ', clientId: 'bajaj' }, ownerName: null, beat: null }),
     ];
     w.targets.push({ outletCode: 'N1', targetValues: {} }, { outletCode: 'N2', targetValues: {} });
     const out = await only(w);

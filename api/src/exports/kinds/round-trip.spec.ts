@@ -60,6 +60,9 @@ const CASES: Record<string, Array<Record<string, unknown>>> = {
   'points-credit-upload': [{ period: '2026-10' }, { period: '2026-10', program: 'Gold', kpiCode: 'TOTAL' }],
   'points-preview-report': [{ period: '2026-10' }],
   'points-payout-report': [{ period: '2026-10', program: 'Silver' }],
+  // Client-format payout report (Bajaj — owner 2026-12-02) + the internal working file (never a release).
+  'points-payout-tracker': [{ period: '2026-10' }, { period: '2026-11', expectedKey: 'pp_x', acceptVisibilityPendingKey: 'vp_x' }],
+  'points-payout-working': [{ period: '2026-10' }, { period: '2026-10', program: 'Silver' }],
   'app-installed-users': [{}, { roleGroup: 'partner' }, { roleGroup: 'sales', since: '2026-11-01' }],
   'usage-report': [
     {},
@@ -213,4 +216,127 @@ describe('export kinds — queued round trip (store RAW → reload → parse onc
       });
     }
   }
+});
+
+// ── onReady (pay a period once — audit H3): the worker calls a kind's READY hook ONLY once the file is stored + READY ──
+describe('export kinds — onReady hook', () => {
+  const kindWith = (onReady: jest.Mock): AnyExportKind => ({ ...EXPORT_KINDS.get('points-preview-report')!, onReady });
+
+  it('is called once, after READY, with the request id', async () => {
+    const onReady = jest.fn(async () => undefined);
+    const h = harness(kindWith(onReady));
+    await h.svc.request(CLIENT_ADMIN, 'points-preview-report', { period: '2026-10' }, REQ);
+    await expect(h.processor.processClaimed({ ...h.rows[0], status: 'RUNNING', claimToken: 'tok', attempts: 1 } as ExportRequest)).resolves.toBe('finished');
+    expect(h.prisma.exportRequest.updateMany.mock.calls.at(-1)![0].data.status).toBe('READY');
+    expect(onReady).toHaveBeenCalledTimes(1);
+    expect((onReady.mock.calls[0] as unknown[])[0]).toMatchObject({ requestId: 'r0', clientId: 'bajaj' });
+  });
+
+  it('is NOT called when the build fails or the finish is superseded; a throwing hook never fails the file', async () => {
+    const onReady = jest.fn(async () => undefined);
+    const failing = harness(kindWith(onReady));
+    failing.run.mockRejectedValueOnce(new Error('boom'));
+    await failing.svc.request(CLIENT_ADMIN, 'points-preview-report', { period: '2026-10' }, REQ);
+    await failing.processor.processClaimed({ ...failing.rows[0], status: 'RUNNING', claimToken: 'tok', attempts: 1 } as ExportRequest);
+    expect(onReady).not.toHaveBeenCalled();
+
+    const superseded = harness(kindWith(onReady));
+    superseded.prisma.exportRequest.updateMany.mockResolvedValue({ count: 0 }); // another attempt owns the row now
+    await superseded.svc.request(CLIENT_ADMIN, 'points-preview-report', { period: '2026-10' }, REQ);
+    await expect(
+      superseded.processor.processClaimed({ ...superseded.rows[0], status: 'RUNNING', claimToken: 'tok', attempts: 1 } as ExportRequest),
+    ).resolves.toBe('superseded');
+    expect(onReady).not.toHaveBeenCalled();
+
+    const throwing = harness(kindWith(jest.fn(async () => { throw new Error('hook down'); })));
+    await throwing.svc.request(CLIENT_ADMIN, 'points-preview-report', { period: '2026-10' }, REQ);
+    await expect(throwing.processor.processClaimed({ ...throwing.rows[0], status: 'RUNNING', claimToken: 'tok', attempts: 1 } as ExportRequest)).resolves.toBe('finished');
+  });
+});
+
+describe('export kinds — onFailed hook (audit MED-2)', () => {
+  const kindWith = (onFailed: jest.Mock): AnyExportKind => ({ ...EXPORT_KINDS.get('points-preview-report')!, onFailed });
+  const claimed = (h: ReturnType<typeof harness>, attempts = 1) => ({ ...h.rows[0], status: 'RUNNING', claimToken: 'tok', attempts } as ExportRequest);
+
+  it('called when the build really FAILED (run throws / upload rejects / attempts exhausted), with the request id', async () => {
+    const onFailed = jest.fn(async () => undefined);
+    const thrown = harness(kindWith(onFailed));
+    thrown.run.mockRejectedValueOnce(new Error('boom'));
+    await thrown.svc.request(CLIENT_ADMIN, 'points-preview-report', { period: '2026-10' }, REQ);
+    await expect(thrown.processor.processClaimed(claimed(thrown))).resolves.toBe('finished');
+    expect(onFailed).toHaveBeenCalledTimes(1);
+    expect((onFailed.mock.calls[0] as unknown[])[0]).toMatchObject({ requestId: 'r0' });
+
+    onFailed.mockClear();
+    const upload = harness(kindWith(onFailed));
+    await upload.svc.request(CLIENT_ADMIN, 'points-preview-report', { period: '2026-10' }, REQ);
+    const storageFail = { uploadStream: jest.fn(async (_k: string, source: Readable) => { source.resume(); throw new Error('gcs down'); }), deleteFile: jest.fn(async () => undefined) };
+    const proc = new ExportsProcessorService(upload.prisma as unknown as PrismaService, storageFail as unknown as StorageService, {} as ModuleRef, new Map([[upload.kind.kind, upload.kind]]));
+    await expect(proc.processClaimed(claimed(upload))).resolves.toBe('finished');
+    expect(upload.prisma.exportRequest.updateMany.mock.calls.at(-1)![0].data.status).toBe('FAILED');
+    expect(onFailed).toHaveBeenCalledTimes(1);
+
+    onFailed.mockClear();
+    const exhausted = harness(kindWith(onFailed));
+    await exhausted.svc.request(CLIENT_ADMIN, 'points-preview-report', { period: '2026-10' }, REQ);
+    await expect(exhausted.processor.processClaimed(claimed(exhausted, 99))).resolves.toBe('finished');
+    expect(onFailed).toHaveBeenCalledTimes(1);
+  });
+
+  it('NOT called on a stop / requeue (released) nor on a superseded finish', async () => {
+    const onFailed = jest.fn(async () => undefined);
+    const stopped = harness(kindWith(onFailed));
+    await stopped.svc.request(CLIENT_ADMIN, 'points-preview-report', { period: '2026-10' }, REQ);
+    const stop = { requested: true, onStop: (cb: () => void) => { cb(); return () => undefined; } };
+    await expect(stopped.processor.processClaimed(claimed(stopped), stop as never)).resolves.toBe('released');
+    expect(onFailed).not.toHaveBeenCalled();
+
+    const superseded = harness(kindWith(onFailed));
+    superseded.run.mockRejectedValueOnce(new Error('boom'));
+    superseded.prisma.exportRequest.updateMany.mockResolvedValue({ count: 0 }); // another attempt owns the row
+    await superseded.svc.request(CLIENT_ADMIN, 'points-preview-report', { period: '2026-10' }, REQ);
+    await expect(superseded.processor.processClaimed(claimed(superseded))).resolves.toBe('superseded');
+    expect(onFailed).not.toHaveBeenCalled();
+  });
+});
+
+describe('export processor — FAILED hook on the other failure paths (audit MED-B)', () => {
+  it('params no longer valid → FAILED → the hook runs', async () => {
+    const onFailed = jest.fn(async () => undefined);
+    const h = harness({ ...EXPORT_KINDS.get('points-preview-report')!, onFailed });
+    await h.svc.request(CLIENT_ADMIN, 'points-preview-report', { period: '2026-10' }, REQ);
+    const bad = { ...h.rows[0], params: { period: 'not-a-month' }, status: 'RUNNING', claimToken: 'tok', attempts: 1 } as ExportRequest;
+    await expect(h.processor.processClaimed(bad)).resolves.toBe('finished');
+    expect(onFailed).toHaveBeenCalledTimes(1);
+  });
+
+  it('the 24 h queue give-up fails hook kinds ONE BY ONE and runs their hook; other kinds stay one bulk update', async () => {
+    const onFailed = jest.fn(async () => undefined);
+    const hookKind = { ...EXPORT_KINDS.get('points-preview-report')!, onFailed };
+    const plain = EXPORT_KINDS.get('outlet-master')!;
+    const old = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    const prisma = {
+      exportRequest: {
+        findMany: jest.fn(async (a: { where: { status?: unknown; kind?: unknown } }) =>
+          a.where.status === 'QUEUED' && a.where.kind
+            ? [{ id: 'q1', kind: 'points-preview-report', clientId: 'bajaj', requestedById: 'u-ca', actor: { role: 'CLIENT_ADMIN', clientId: 'bajaj' }, params: { period: '2026-10' }, createdAt: old }]
+            : [],
+        ),
+        updateMany: jest.fn(async (a: { where: { id?: string } }) => ({ count: a.where.id ? 1 : 3 })),
+        deleteMany: jest.fn(async () => ({ count: 0 })),
+      },
+    };
+    const proc = new ExportsProcessorService(
+      prisma as unknown as PrismaService,
+      { deleteFile: jest.fn() } as unknown as StorageService,
+      {} as ModuleRef,
+      new Map([[hookKind.kind, hookKind], [plain.kind, plain]]),
+    );
+    const res = await proc.sweep({ now: new Date() });
+    expect(res.gaveUp).toBe(4); // 1 hook-kind request + 3 others in bulk
+    expect(onFailed).toHaveBeenCalledTimes(1);
+    expect((onFailed.mock.calls[0] as unknown[])[0]).toMatchObject({ requestId: 'q1', clientId: 'bajaj' });
+    const bulk = prisma.exportRequest.updateMany.mock.calls.map((c) => c[0] as { where: Record<string, unknown> }).find((c) => !c.where.id)!;
+    expect(bulk.where).toMatchObject({ status: 'QUEUED', kind: { notIn: ['points-preview-report'] } });
+  });
 });

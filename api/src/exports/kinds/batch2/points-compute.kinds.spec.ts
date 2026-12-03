@@ -142,6 +142,14 @@ const PREVIEW_REPORT_COLUMNS = [
   'Rule Version',
 ] as const;
 
+/**
+ * The ONE intentional addition since this reference was taken (KYC gate, owner 2026-12-02): both Summary sheets count
+ * the distinct outlets of the report whose row was withheld (`skipKind: 'KYC_NOT_APPROVED'`).
+ */
+const KYC_COL = 'Outlets Not Paid — KYC Not Approved or Owner Account Inactive';
+const kycOutlets = (rows: ComputePreviewRow[]) => new Set(rows.filter((r) => r.skipKind === 'KYC_NOT_APPROVED').map((r) => r.outletCode)).size;
+const kycWithheld = (rows: ComputePreviewRow[]) => rows.reduce((s, r) => s + (r.skipKind === 'KYC_NOT_APPROVED' ? r.withheldAmount ?? 0 : 0), 0);
+
 /** Column headers of the "Summary" sheet. */
 const PREVIEW_SUMMARY_COLUMNS = [
   'Client',
@@ -153,6 +161,7 @@ const PREVIEW_SUMMARY_COLUMNS = [
   'No Rule',
   'Total Points',
   'Engine Disabled',
+  KYC_COL,
 ] as const;
 
 function num(v: number | null | undefined): number | string {
@@ -209,6 +218,8 @@ function old_buildPreviewReportXlsx(preview: ComputePreview): Buffer {
       'No Rule': counts.noRule,
       'Total Points': preview.totalPoints,
       'Engine Disabled': preview.engineDisabled,
+      [KYC_COL]: kycOutlets(pointsRows),
+      'Points Not Paid (KYC)': kycWithheld(pointsRows),
     },
   ];
 
@@ -246,6 +257,7 @@ const PAYOUT_SUMMARY_COLUMNS = [
   'Error',
   'No Rule',
   'Total Payout (INR)',
+  KYC_COL,
 ] as const;
 
 /**
@@ -298,6 +310,8 @@ function old_buildPayoutReportXlsx(preview: ComputePreview): Buffer {
       Error: counts.error,
       'No Rule': counts.noRule,
       'Total Payout (INR)': preview.totalPayoutRupees,
+      [KYC_COL]: kycOutlets(payoutRows),
+      'Payout Not Paid (₹, KYC)': kycWithheld(payoutRows),
     },
   ];
 
@@ -334,6 +348,8 @@ function row(i: number, over: Partial<ComputePreviewRow> = {}): ComputePreviewRo
     target: i % 6 ? i * 2 : Number.NaN,
     reason: status === 'OK' ? undefined : `why ${i}`,
     explanation: status === 'OK' ? `@${i} = achieved × rate` : undefined,
+    // KYC gate rows (owner 2026-12-02): some SKIP rows are withheld-for-KYC (award type + rule kept).
+    ...(status === 'SKIP' && i % 4 === 1 ? { skipKind: 'KYC_NOT_APPROVED' as const, withheldAmount: i * 2 } : {}),
     ...over,
   };
 }
@@ -360,10 +376,25 @@ function setup(p: ComputePreview, opts: { engineEnabled?: boolean } = {}) {
   const settings = { getPointsEngineFlagsUncached: jest.fn().mockResolvedValue({ enabled: opts.engineEnabled ?? true }) };
   const prisma = {
     client: { findUnique: jest.fn().mockResolvedValue({ features: {}, status: 'ACTIVE' }) },
+    // Client-format payout report switch (owner 2026-12-02): no payoutTracker row → the standard payout report.
+    programSetting: { findUnique: jest.fn().mockResolvedValue(null) },
     salesImportApply: { findFirst: jest.fn().mockResolvedValue(null) },
     salesMonthStatus: { findUnique: jest.fn().mockResolvedValue(null) },
-    auditLog: { create: jest.fn().mockResolvedValue({}) },
+    auditLog: { create: jest.fn().mockResolvedValue({}), findMany: jest.fn().mockResolvedValue([]), findFirst: jest.fn().mockResolvedValue(null) },
+    // Pay-a-period-once ledger (owner 2026-12-02): earlier engine batches / reversals / actor names + the lock.
+    creditBatch: { findMany: jest.fn().mockResolvedValue([]) },
+    creditReversal: { findMany: jest.fn().mockResolvedValue([]) },
+    user: { findMany: jest.fn().mockResolvedValue([]) },
+    exportRequest: {
+      findMany: jest.fn().mockResolvedValue([]),
+      updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+      // Round 6 L-1: the build still owns its request (RUNNING) unless a test says otherwise.
+      findFirst: jest.fn().mockResolvedValue({ status: 'RUNNING', claimToken: 'tok' }),
+    },
+    $executeRaw: jest.fn().mockResolvedValue(0),
+    $transaction: jest.fn(),
   };
+  prisma.$transaction.mockImplementation((fn: (tx: typeof prisma) => Promise<unknown>) => fn(prisma));
   const ctx = ctxFor(ADMIN, prisma, [
     [PointsComputeService, compute],
     [TenantSettingsService, settings],
@@ -379,9 +410,9 @@ describe('points-* export kinds', () => {
     // rows each — the summing path — plus every status/award/name/NaN variant the generator cycles through.
     const p = preview(1200);
     const { ctx, compute } = setup(p);
-    const { buffer, rowCount } = await renderKind(POINTS_CREDIT_UPLOAD_KIND, ctx, params({ period: '2026-07', program: 'Gold', kpiCode: 'VOL' }));
+    const { buffer, rowCount } = await renderKind(POINTS_CREDIT_UPLOAD_KIND, ctx, params({ period: '2026-07' })); // strict: a money file is built only from an unfiltered run
     expectSameWorkbook(buffer, old_buildCreditUploadXlsx(p));
-    expect(compute.previewCompute).toHaveBeenCalledWith(ADMIN, { period: '2026-07', program: 'Gold', kpiCode: 'VOL' });
+    expect(compute.previewCompute).toHaveBeenCalledWith(ADMIN, { period: '2026-07', program: null, kpiCode: null });
     const aoa = XLSX.utils.sheet_to_json<unknown[]>(XLSX.read(buffer, { type: 'buffer' }).Sheets['Credits & Payouts'], { header: 1, defval: '' });
     expect(aoa[1].slice(0, 2)).toEqual(['Outlet ID', 'Outlet Name']);
     expect(rowCount).toBe(aoa.length - 2);
@@ -480,5 +511,148 @@ describe('points-* export kinds', () => {
     expect(POINTS_PAYOUT_REPORT_KIND.fileName(params(), new Date())).toBe('points-payout-report-2026-07.xlsx');
     expect(POINTS_PREVIEW_REPORT_KIND.describeParams(params({ period: '2026-07', program: 'Gold' }))).toBe('Jul 2026 · Gold');
     expect(SalesMonthClosedGuard).toBeDefined();
+  });
+  // ── Pay a period ONCE, STRICT (owner 2026-12-02): the credit file + payout report are money RELEASES ─────────────
+  describe('pay a period once (strict)', () => {
+    const okPts = (code: string, points: number): ComputePreviewRow => ({
+      outletCode: code, kpiCode: 'VOL', status: 'OK', awardType: 'POINTS', fieldId: 'f0', fieldName: 'Monthly Points', points,
+    });
+    const okPay = (code: string, payoutRupees: number): ComputePreviewRow => ({
+      outletCode: code, kpiCode: 'VIS', status: 'OK', awardType: 'PAYOUT', fieldId: 'fp', fieldName: 'Visibility', payoutRupees,
+    });
+    const withheldPay = (code: string): ComputePreviewRow => ({
+      outletCode: code, kpiCode: 'VIS', status: 'SKIP', skipKind: 'KYC_NOT_APPROVED', awardType: 'PAYOUT', fieldId: 'fp', withheldAmount: 250,
+    });
+    const record = (id: string, metadata: Record<string, unknown>) => ({ id, actorId: 'u7', createdAt: new Date('2026-08-03T06:00:00Z'), metadata: { clientId: 'bajaj', ...metadata } });
+    const wire = (s: ReturnType<typeof setup>, records: unknown[], voids: unknown[] = []) => {
+      s.prisma.auditLog.findMany.mockImplementation((a: { where: { entityType: string } }) =>
+        Promise.resolve(a.where.entityType === 'POINTS_ENGINE_RELEASE' ? records : voids),
+      );
+      s.prisma.user.findMany.mockResolvedValue([{ id: 'u7', name: 'Asha', role: 'CLIENT_ADMIN' }]);
+    };
+    const releaseCreates = (s: ReturnType<typeof setup>) =>
+      s.prisma.auditLog.create.mock.calls.filter((c: [{ data: { entityType: string } }]) => c[0].data.entityType === 'POINTS_ENGINE_RELEASE');
+
+    it.each([
+      ['monthly', '2026-07', 'Jul 2026', 'POINTS_ENGINE', '2026-07'],
+      ['quarterly', '2026-Q1', 'Apr–Jun 2026', 'POINTS_ENGINE_QUARTER:2026-Q1', '2026-06'],
+    ])('%s: the first credit file is recorded under the lock; ANY later different run is refused (409, names the earlier file)', async (_k, period, label, kind, creditMonth) => {
+      const s = setup(preview(0, { period, rows: [okPts('A', 100), okPts('B', 50)], sourceKey: 'pe_run1' }));
+      await renderKind(POINTS_CREDIT_UPLOAD_KIND, s.ctx, params({ period }));
+      expect(s.prisma.$executeRaw).toHaveBeenCalled(); // the per-(tenant, credit month) lock
+      expect(s.prisma.creditBatch.findMany.mock.calls[0][0].where).toEqual({ clientId: 'bajaj', period: creditMonth, sourceKind: kind });
+      const rec = releaseCreates(s);
+      expect(rec).toHaveLength(1);
+      expect(rec[0][0].data).toMatchObject({ entityId: `bajaj:${period}`, metadata: expect.objectContaining({ route: 'creditUpload', key: 'pe_run1', paid: { f0: ['A', 'B'] } }) });
+
+      // STRICT: even a run that pays a NEW outlet only (top-up) is refused once the period is released.
+      const s2 = setup(preview(0, { period, rows: [okPts('C', 120)], sourceKey: 'pe_run2' }));
+      wire(s2, [record('r1', { route: 'creditUpload', key: 'pe_run1', paid: { f0: ['A', 'B'] } })]);
+      const err = await renderKind(POINTS_CREDIT_UPLOAD_KIND, s2.ctx, params({ period })).catch((e) => e);
+      expect(err).toBeInstanceOf(ExportRefusedException);
+      expect(err.message).toBe(
+        `${label} has already been paid by the credit-upload file prepared on 3 Aug 2026 by Asha. A period is paid only once, so this credit-upload file is refused. ` +
+          'If that credit-upload file was not used to pay anyone, a Gifsy admin can void it on the Compute page (with a reason); then run the period again.',
+      );
+      expect(releaseCreates(s2)).toHaveLength(0);
+    }, XLSX_TIMEOUT);
+
+    it('a FILTERED run never builds a money file — 400 with the page words, before any compute; the review report still builds', async () => {
+      const s = setup(preview(0, { rows: [okPts('A', 100)] }));
+      for (const kind of [POINTS_CREDIT_UPLOAD_KIND, POINTS_PAYOUT_REPORT_KIND]) {
+        const err = await renderKind(kind, s.ctx, params({ period: '2026-07', program: 'Gold' })).catch((e) => e);
+        // The route answers 400; a queued build refuses with the SAME words as a Downloads-page refusal.
+        expect(err).toBeInstanceOf(ExportRefusedException);
+        expect(err.message).toBe('To pay a period, run it for all programmes and KPIs at once — a period is paid only once.');
+      }
+      expect(s.compute.previewCompute).not.toHaveBeenCalled();
+      await expect(renderKind(POINTS_PREVIEW_REPORT_KIND, s.ctx, params({ period: '2026-07', kpiCode: 'VOL' }))).resolves.toBeDefined();
+    }, XLSX_TIMEOUT);
+
+    it('the identical file downloads again (same key) with no second record; once voided, a new run is allowed', async () => {
+      const s = setup(preview(0, { rows: [okPts('A', 100)], sourceKey: 'pe_run1' }));
+      wire(s, [record('r1', { route: 'creditUpload', key: 'pe_run1', paid: { f0: ['A'] } })]);
+      await expect(renderKind(POINTS_CREDIT_UPLOAD_KIND, s.ctx, params())).resolves.toBeDefined();
+      expect(releaseCreates(s)).toHaveLength(0);
+
+      const s2 = setup(preview(0, { rows: [okPts('A', 120)], sourceKey: 'pe_run2' }));
+      wire(s2, [record('r1', { route: 'creditUpload', key: 'pe_run1', paid: { f0: ['A'] } })], [{ entityId: 'r1', metadata: { reason: 'not used for payment' } }]);
+      await expect(renderKind(POINTS_CREDIT_UPLOAD_KIND, s2.ctx, params())).resolves.toBeDefined();
+      expect(releaseCreates(s2)).toHaveLength(1);
+    }, XLSX_TIMEOUT);
+
+    it('payout report: recorded; a later run is refused (and names outlets it held back for KYC)', async () => {
+      const s = setup(preview(0, { rows: [okPay('A', 500), withheldPay('W')], payoutKey: 'pp_1' }));
+      await renderKind(POINTS_PAYOUT_REPORT_KIND, s.ctx, params());
+      expect(releaseCreates(s)[0][0].data.metadata).toEqual(expect.objectContaining({ route: 'payoutReport', key: 'pp_1', paid: { fp: ['A'] }, withheld: { fp: ['W'] } }));
+
+      const s2 = setup(preview(0, { rows: [okPay('W', 250)], payoutKey: 'pp_2' }));
+      wire(s2, [record('r1', { route: 'payoutReport', key: 'pp_1', paid: { fp: ['A'] }, withheld: { fp: ['W'] } })]);
+      await expect(renderKind(POINTS_PAYOUT_REPORT_KIND, s2.ctx, params())).rejects.toThrow(
+        /^Jul 2026 has already been paid by the payout report prepared on 3 Aug 2026 by Asha\. .* 1 outlet of this run \(W\) was held back for KYC by that release — not paid for Jul 2026, ever\.$/,
+      );
+    }, XLSX_TIMEOUT);
+
+    it('payout report where EVERY payout row is withheld: downloads for reading, records nothing, locks nothing — even in a locked period', async () => {
+      const s = setup(preview(0, { rows: [withheldPay('W1'), withheldPay('W2')], payoutKey: 'pp_r' }));
+      wire(s, [record('r1', { route: 'payoutReport', key: 'pp_old', paid: { fp: ['A'] } })]);
+      await expect(renderKind(POINTS_PAYOUT_REPORT_KIND, s.ctx, params())).resolves.toBeDefined();
+      expect(releaseCreates(s)).toHaveLength(0);
+    }, XLSX_TIMEOUT);
+
+    it('a credit file after an in-portal credit batch of the same run (same key, other path) is refused — the paths are exclusive', async () => {
+      const s = setup(preview(0, { rows: [okPts('A', 100)], sourceKey: 'pe_run1' }));
+      s.prisma.creditBatch.findMany.mockResolvedValue([
+        { id: 'b1', batchCode: 'CB-2026-07-001', status: 'PENDING_CONFIRM', uploadedBy: 'u7', createdAt: new Date('2026-08-03T06:00:00Z'), sourceKey: 'pe_run1', rows: [{ outletId: 'A', fieldId: 'f0', amount: 100 }] },
+      ]);
+      s.prisma.user.findMany.mockResolvedValue([{ id: 'u7', name: 'Asha', role: 'CLIENT_ADMIN' }]);
+      await expect(renderKind(POINTS_CREDIT_UPLOAD_KIND, s.ctx, params())).rejects.toThrow(
+        /credit batch CB-2026-07-001 \(in-portal credit, created on 3 Aug 2026 by Asha, awaiting confirmation\).*confirm it in Credits & Payouts to pay this period; a new run cannot replace it\./,
+      );
+    }, XLSX_TIMEOUT);
+
+    it('MED-2: a build that fails inside run() leaves its PENDING release alone; the worker FAILED hook voids it', async () => {
+      const s = setup(preview(0, { rows: [okPts('A', 100)], sourceKey: 'pe_run1' }));
+      const ctx = { ...s.ctx, requestId: 'exp-3' };
+      s.prisma.auditLog.create.mockImplementation(async (a: { data: { entityType: string } }) => (a.data.entityType === 'POINTS_ENGINE_RELEASE' ? { id: 'rel_1' } : {}));
+      const out = { addSheet: jest.fn().mockRejectedValue(new Error('storage down')) };
+      await expect(POINTS_CREDIT_UPLOAD_KIND.run(ctx as never, params(), out as never)).rejects.toThrow('storage down');
+      const voids = () => s.prisma.auditLog.create.mock.calls.filter((c: [{ data: { entityType: string } }]) => c[0].data.entityType === 'POINTS_ENGINE_RELEASE_VOID');
+      expect(voids()).toHaveLength(0);
+      const rec = { id: 'rel_1', metadata: { clientId: 'bajaj', period: '2026-07', route: 'creditUpload', key: 'pe_run1', paid: { f0: ['A'] }, pending: true, exportRequestId: 'exp-3' } };
+      s.prisma.auditLog.findFirst
+        .mockResolvedValueOnce(rec)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(rec)
+        .mockResolvedValueOnce(null);
+      await POINTS_CREDIT_UPLOAD_KIND.onFailed!(ctx as never, params(), 'storage down');
+      expect(voids()).toHaveLength(1);
+      expect(s.prisma.auditLog.findFirst.mock.calls[0][0].where).toEqual({
+        entityType: 'POINTS_ENGINE_RELEASE', metadata: { path: ['exportRequestId'], equals: 'exp-3' },
+      });
+    }, XLSX_TIMEOUT);
+
+    it('L-1: a build whose request was withdrawn / failed / reclaimed is refused under the lock and records NOTHING', async () => {
+      for (const row of [{ status: 'FAILED', claimToken: 'tok' }, { status: 'RUNNING', claimToken: 'someone-else' }, null]) {
+        const s = setup(preview(0, { rows: [okPts('A', 100)], sourceKey: 'pe_run1' }));
+        s.prisma.exportRequest.findFirst.mockResolvedValue(row);
+        const ctx = { ...s.ctx, requestId: 'exp-8', claimToken: 'tok' };
+        await expect(renderKind(POINTS_CREDIT_UPLOAD_KIND, ctx, params())).rejects.toThrow(/withdrawn or taken over by another attempt — nothing was recorded/);
+        expect(s.prisma.exportRequest.findFirst).toHaveBeenCalledWith({ where: { id: 'exp-8', clientId: 'bajaj' }, select: { status: true, claimToken: true } });
+        expect(releaseCreates(s)).toHaveLength(0);
+      }
+      const ok = setup(preview(0, { rows: [okPts('A', 100)], sourceKey: 'pe_run1' }));
+      await expect(renderKind(POINTS_CREDIT_UPLOAD_KIND, { ...ok.ctx, requestId: 'exp-8', claimToken: 'tok' }, params())).resolves.toBeDefined();
+      expect(releaseCreates(ok)).toHaveLength(1);
+    }, XLSX_TIMEOUT);
+
+    it('the review report is never a release (no lock, no record, never refused)', async () => {
+      const s = setup(preview(0, { rows: [okPts('A', 100)], sourceKey: 'pe_run2' }));
+      wire(s, [record('r1', { route: 'creditUpload', key: 'pe_run1', paid: { f0: ['A'] } })]);
+      await expect(renderKind(POINTS_PREVIEW_REPORT_KIND, s.ctx, params())).resolves.toBeDefined();
+      expect(s.prisma.$transaction).not.toHaveBeenCalled();
+      expect(releaseCreates(s)).toHaveLength(0);
+    }, XLSX_TIMEOUT);
   });
 });

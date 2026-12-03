@@ -11,7 +11,10 @@
  *     compute, and again on the engine's own `importedMonths` flag;
  *   - the points engine switched OFF (preview-only figures are money-critical — never sent);
  * KYC GATE (owner 2026-11-27): only outlets whose partner's CURRENT KYC (latest submission) is APPROVED are on the
- * report; the rest are excluded with an ops note counting them by current status.
+ * report; the rest are excluded with an ops note counting them by current status. Since 2026-12-02 an APPROVED outlet
+ * whose owner account is removed / inactive is excluded too (OWNER_REMOVED / OWNER_INACTIVE) — the same isPartnerPayable
+ * set the engine's own KYC gate uses, so the engine's KYC_NOT_APPROVED rows only ever belong to excluded outlets (and are
+ * ignored); one for an outlet the tracker let in (KYC changed between the two reads) holds that outlet back, loudly.
  * HELD BACK, not refused (owner 2026-11-27) — PER-OUTLET rule / config problems: an ERROR engine row (monthly or
  * quarterly), an OK row on a KPI the tracker has no column for, an award type that does not fit the programme (₹ PAYOUT
  * for Unnati / SAMT, POINTS for BSC), SAMT paying on ADHO / NON ADHO / FB, an Unnati TOTAL rule that is not the
@@ -31,9 +34,18 @@ import { TenantSettingsService } from '../../tenant/tenant-settings.service';
 import { parseQuarter, quarterKeyForMonth } from '../../points-engine/points-engine.quarter';
 import { isVisibilityInput } from '../../points-engine/points-engine.helper';
 import { resolveEffectiveKycStatus, type KycSubmissionCandidate } from '../../kyc/kyc-eligibility';
+import { OWNER_STATE_WORDS, kycStatusWords } from '../../points-engine/points-compute-kyc';
 import type { JwtPayload } from '../../common/decorators/current-user.decorator';
 import type { ComputePreview, ComputePreviewRow } from '../../points-engine/points-compute.types';
 import { KPI, type ChainLink, type OutletInput, type PartResult, type TrackerInput, type TrackerNote, type VisStatus } from './payout-tracker.types';
+
+/** An outlet the tracker held back for a data problem (rule error, award mismatch, unexpected KPI, no visibility data). */
+export interface TrackerHeldOutlet {
+  code: string;
+  name: string | null;
+  programme: string;
+  reasons: string[];
+}
 
 /** Kept as an alias — TrackerInput itself now carries the loud `notes` (About sheet + email "Data notes"). */
 export type TrackerBuild = TrackerInput;
@@ -151,6 +163,18 @@ export class PayoutTrackerDataService {
   ) {}
 
   async buildInput(clientId: string, month: string, now: Date = new Date()): Promise<TrackerBuild> {
+    return (await this.buildInputWithEngine(clientId, month, now)).input;
+  }
+
+  /**
+   * buildInput + the engine's monthly preview it was built from. The Compute page's Bajaj-format payout report (owner
+   * 2026-12-02) records its pay-once RELEASE from exactly these engine rows, restricted to the outlets on the file.
+   */
+  async buildInputWithEngine(
+    clientId: string,
+    month: string,
+    now: Date = new Date(),
+  ): Promise<{ input: TrackerBuild; monthly: ComputePreview; heldBack: TrackerHeldOutlet[] }> {
     if (!MONTH_RE.test(month ?? '')) throw new BadRequestException(`Payout tracker: month must be YYYY-MM (got "${month}").`);
     if (month > istMonthKey(now)) throw new BadRequestException(`Payout tracker: ${monthLong(month)} is a future month.`);
 
@@ -200,7 +224,7 @@ export class PayoutTrackerDataService {
             id: true, outletCode: true, name: true, ownerName: true, zone: true, state: true, city: true, beat: true, metro: true,
             distributorCode: true, distributorName: true, programName: true, programCategory: true, partnerId: true,
             outletType: { select: { code: true, name: true } },
-            partner: { select: { ownerName: true } },
+            partner: { select: { ownerName: true, isActive: true, deletedAt: true, clientId: true } },
           },
           orderBy: { outletCode: 'asc' },
         })
@@ -217,10 +241,13 @@ export class PayoutTrackerDataService {
     // createdAt → updatedAt → id desc tiebreak) is APPROVED are on the report. Everything else — no partner, no
     // submission, re-KYC, pending, rejected — is left OFF TrackerInput.outlets (rows / summary / totals) and counted
     // by current status in an ops note. Never "any approved submission ever".
-    const partnerIds = [...new Set(masterOutlets.map((o) => o.partnerId).filter((p): p is string => !!p))];
+    // Tenant scope (audit L2, same rule as the engine): a partner of ANOTHER client is never payable here and never
+    // queried; the submissions are restricted to partners of this client.
+    const otherClient = (o: (typeof masterOutlets)[number]) => !!(o.partnerId && o.partner && o.partner.clientId !== clientId);
+    const partnerIds = [...new Set(masterOutlets.filter((o) => !otherClient(o)).map((o) => o.partnerId).filter((p): p is string => !!p))];
     const kyc = partnerIds.length
       ? await this.prisma.kycSubmission.findMany({
-          where: { partnerId: { in: partnerIds } },
+          where: { partnerId: { in: partnerIds }, partner: { clientId } },
           select: { partnerId: true, status: true, createdAt: true, updatedAt: true, id: true },
         })
       : [];
@@ -234,15 +261,34 @@ export class PayoutTrackerDataService {
     const NOT_STARTED = 'NOT_STARTED';
     const excludedByStatus = new Map<string, number>();
     const outlets = masterOutlets.filter((o) => {
-      const status = (o.partnerId ? resolveEffectiveKycStatus(subsByPartner.get(o.partnerId) ?? []) : null) ?? NOT_STARTED;
+      if (otherClient(o)) {
+        excludedByStatus.set('OWNER_OTHER_CLIENT', (excludedByStatus.get('OWNER_OTHER_CLIENT') ?? 0) + 1);
+        return false;
+      }
+      const kycStatus = (o.partnerId ? resolveEffectiveKycStatus(subsByPartner.get(o.partnerId) ?? []) : null) ?? NOT_STARTED;
+      // Same payability as the engine's KYC gate (owner 2026-12-02 — isPartnerPayable): an APPROVED outlet whose owner
+      // account is removed / inactive is excluded too (the engine withholds its rows), so the two never disagree.
+      const status =
+        kycStatus !== 'APPROVED'
+          ? kycStatus
+          : o.partner?.deletedAt != null
+            ? 'OWNER_REMOVED'
+            : o.partner?.isActive === false
+              ? 'OWNER_INACTIVE'
+              : 'APPROVED';
       if (status === 'APPROVED') return true;
       excludedByStatus.set(status, (excludedByStatus.get(status) ?? 0) + 1);
       return false;
     });
     if (excludedByStatus.size) {
       const n = masterOutlets.length - outlets.length;
-      const parts = [...excludedByStatus.entries()].sort(([a, x], [b, y]) => y - x || a.localeCompare(b)).map(([s, c]) => `${s} ${c}`);
-      opsNote(`${n} outlet(s) not KYC-approved excluded: ${parts.join(', ')}`);
+      // Plain words (audit M3): KYC statuses via kycStatusWords, owner-account states via OWNER_STATE_WORDS.
+      const words = (st: string) => OWNER_STATE_WORDS[st] ?? kycStatusWords(st);
+      const parts = [...excludedByStatus.entries()]
+        .map(([st, c]) => [words(st), c] as const)
+        .sort(([a, x], [b, y]) => y - x || a.localeCompare(b))
+        .map(([w, c]) => `${w} ${c}`);
+      opsNote(`${n} outlet(s) not payable (KYC / owner account) — left off the report: ${parts.join(', ')}`);
     }
     const known = new Set(outlets.map((o) => o.outletCode));
 
@@ -357,7 +403,14 @@ export class PayoutTrackerDataService {
     };
     const holdErrors = (p: ComputePreview, prefix: string) => {
       for (const r of p.rows) {
-        if (r.status !== 'ERROR' || !known.has(r.outletCode)) continue;
+        if (!known.has(r.outletCode)) continue;
+        if (r.status === 'SKIP' && r.skipKind === 'KYC_NOT_APPROVED') {
+          // The engine withheld an outlet the tracker's own KYC gate let in (its KYC / owner account changed between the
+          // two reads) — never pay it 0 silently: hold it back with the engine's reason.
+          hold(r.outletCode, `${prefix}${r.kpiCode}: ${(r.reason ?? '').trim() || 'KYC not approved'} (KYC changed while the report was built)`);
+          continue;
+        }
+        if (r.status !== 'ERROR') continue;
         hold(r.outletCode, `${prefix}${r.kpiCode} (rule ${ruleLabel(r)}): ${(r.reason ?? '').trim() || 'engine error (no message)'}`);
       }
     };
@@ -410,13 +463,11 @@ export class PayoutTrackerDataService {
     const rlpKeyOf = (r: ComputePreviewRow, route: 'RLP_UNNATI' | 'RLP_SAMT', strict: boolean): RlpPart | undefined => {
       if (r.kpiCode === KPI.TOTAL) {
         if (route === 'RLP_SAMT') return 'TOTAL';
-        const reads = readsVisibility(r);
-        if (reads === true) return 'VISIBILITY';
-        if (!strict && reads === undefined) return 'VISIBILITY'; // NO_RULE / SKIP with no rule: the only Unnati TOTAL part
-        if (!strict) return undefined;
-        throw new HoldOutlet(
-          `TOTAL (rule ${ruleLabel(r)}): ${reads === false ? 'does not read visibility' : 'could not be identified'} — not a known Unnati payout part (Unnati TOTAL = the visibility payout)`,
-        );
+        // Unnati's TOTAL rule IS the "Visibility Payout" column of Bajaj's format (₹500 Metro / ₹250 Non-Metro) — whether
+        // or not the rule still gates on visibility. Owner 2026-12-02 removed the visibility gate from it (rule v4); the
+        // column and its place are unchanged (owner 2026-12-03). Previously a TOTAL rule that did not read visibility
+        // held every Unnati outlet back.
+        return 'VISIBILITY';
       }
       const key = RLP_KPI[r.kpiCode];
       // SAMT's Total Payout = the TOTAL rule + LINES only — any other KPI has no place on the sheet.
@@ -691,7 +742,7 @@ export class PayoutTrackerDataService {
     const clientName =
       (typeof branding.displayName === 'string' && branding.displayName.trim()) || client?.internalName?.trim() || clientId;
 
-    return {
+    const input: TrackerBuild = {
       clientName,
       month,
       monthLabel: monthLong(month),
@@ -704,6 +755,14 @@ export class PayoutTrackerDataService {
       notes,
       ...(bonusNote ? { bonusNote } : {}),
     };
+    // Outlets held back for a data problem (the payment-file download is BLOCKED while there are any — owner D1).
+    const masterBy = new Map(outlets.map((o) => [o.outletCode, o]));
+    const heldBack: TrackerHeldOutlet[] = [...held.keys()].sort().map((code) => {
+      const o = masterBy.get(code);
+      const programme = `${o?.programName?.trim() || '(no programme)'}${o?.programCategory?.trim() ? ` / ${o.programCategory.trim()}` : ''}`;
+      return { code, name: o?.name ?? null, programme, reasons: held.get(code)! };
+    });
+    return { input, monthly, heldBack };
   }
 }
 

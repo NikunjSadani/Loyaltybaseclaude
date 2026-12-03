@@ -8,8 +8,9 @@
  *  - RD3: the visibility card is ABSENT when payload.visibility === null
  *  - RD4: the visibility card is PRESENT when payload.visibility is provided
  *  - RD5: on fetch failure an error state shows and NO fabricated numbers appear
- *  - RD6: PHOTO_APPROVAL month-wise funnel — waiting / needs re-take, approval-rate definition, real flags list,
- *         month picker refetches the visibility block only
+ *  - RD6: PHOTO_APPROVAL month-wise funnel — waiting / needs re-take, approval-rate definition, real flags list
+ *         (for the funnel's month); the funnel has no Month select of its own any more
+ *  - M*: the page Month picker (owner 2026-12-02) — sends `month=`, refetches, `?month=`, All time, snapshot tags
  */
 
 import React from 'react';
@@ -82,6 +83,8 @@ function mockFetch(payload: unknown) {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.clearAllMocks();
+  try { window.sessionStorage.clear(); } catch { /* ignore */ }
+  window.history.replaceState(null, '', '/');
 });
 
 describe('Admin Operations Dashboard — real data', () => {
@@ -175,7 +178,7 @@ describe('Admin Operations Dashboard — real data', () => {
       expect(within(card).getByText('20 approved of 30 reviewed')).toBeInTheDocument();
       // The definition is a keyboard / touch toggletip (not a hover-only title).
       fireEvent.click(within(card).getByRole('button', { name: 'About Approval Rate' }));
-      expect(within(card).getByText(/Approved ÷ every capture a reviewer has decided this month/)).toBeInTheDocument();
+      expect(within(card).getByText(/Approved ÷ every capture a reviewer has decided in the month shown/)).toBeInTheDocument();
       // Gifsy's whole queue, not only this month.
       expect(within(card).getByTestId('operations-visibility-waiting-all')).toHaveTextContent(
         '13 captures are waiting for review across all months — 3 from months before Oct 2026.',
@@ -202,7 +205,7 @@ describe('Admin Operations Dashboard — real data', () => {
       render(<OperationsDashboardPage />);
       const card = await screen.findByTestId('operations-visibility-card');
       expect(within(card).getByTestId('operations-visibility-flags-gifsy-only')).toHaveTextContent(
-        '3 flagged captures this month. The outlet-level list is available to Gifsy only.',
+        '3 flagged captures in Oct 2026. The outlet-level list is available to Gifsy only.',
       );
       expect(within(card).queryByRole('button', { name: /see the 3 flagged captures/i })).not.toBeInTheDocument();
       expect(fn.mock.calls.map((c) => String((c as unknown[])[0])).some((u) => u.includes('/flags'))).toBe(false);
@@ -221,17 +224,25 @@ describe('Admin Operations Dashboard — real data', () => {
       expect(within(card).getByTestId('operations-visibility-imported')).toHaveTextContent(note);
     });
 
-    it('picking a month refetches only the visibility block for that month', async () => {
+    it('the funnel has NO Month select of its own and never calls the separate visibility endpoint', async () => {
       const fn = routeFetch();
       render(<OperationsDashboardPage />);
-      await screen.findByTestId('operations-visibility-card');
-      const select = screen.getByLabelText('Visibility funnel month') as HTMLSelectElement;
-      const other = Array.from(select.options).map((o) => o.value).find((v) => v !== '2026-10')!;
-      fireEvent.change(select, { target: { value: other } });
-      await waitFor(() =>
-        expect(fn.mock.calls.map((c) => String(c[0]))).toContain(`/api/admin/dashboard/operations/visibility?month=${other}`),
-      );
-      expect(await screen.findByText('Sep 2026 · captures for in-scope outlets: review funnel, fraud flags & outlet participation', { exact: false })).toBeInTheDocument();
+      const card = await screen.findByTestId('operations-visibility-card');
+      expect(screen.queryByLabelText('Visibility funnel month')).not.toBeInTheDocument();
+      expect(within(card).queryByRole('combobox')).not.toBeInTheDocument();
+      expect(within(card).getByTestId('operations-visibility-period')).toHaveTextContent('Oct 2026');
+      const urls = fn.mock.calls.map((c) => String(c[0]));
+      expect(urls.some((u) => /\/operations\/visibility\?/.test(u))).toBe(false);
+    });
+
+    it('the flagged-capture list asks for the FUNNEL\'s month', async () => {
+      const fn = routeFetch();
+      render(<OperationsDashboardPage />);
+      const card = await screen.findByTestId('operations-visibility-card');
+      fireEvent.click(within(card).getByRole('button', { name: /see the 3 flagged captures/i }));
+      await screen.findByTestId('operations-visibility-flags');
+      const flagUrl = fn.mock.calls.map((c) => String(c[0])).find((u) => u.includes('/flags'))!;
+      expect(flagUrl).toContain('month=2026-10');
     });
 
     it('AMOUNT_UPLOAD (no mode) keeps the old card', async () => {

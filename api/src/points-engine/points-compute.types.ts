@@ -59,9 +59,17 @@ export interface ComputePreviewRow {
   reason?: string;
   /**
    * Structured skip category — 'KPI_SCOPE' = the (outlet, KPI) pair is outside the KPI's APPLIES-TO scope (expected,
-   * nothing to fix). Consumers MUST use this, never match the reason text (a gate failReason can say anything).
+   * nothing to fix). 'KYC_NOT_APPROVED' = the rule WOULD have paid this row, but the outlet's owner is not payable
+   * (KYC not APPROVED, or the owner account is inactive / removed — `isPartnerPayable`; owner 2026-12-02): points /
+   * payoutRupees are cleared, awardType / fieldId / rule identity are KEPT (so the row stays in its points / payout
+   * report with the reason). Consumers MUST use this, never match the reason text (a gate failReason can say anything).
    */
-  skipKind?: 'KPI_SCOPE';
+  skipKind?: 'KPI_SCOPE' | 'KYC_NOT_APPROVED';
+  /**
+   * KYC_NOT_APPROVED rows only: what the rule would have paid and was NOT paid (whole points for a POINTS row, whole INR
+   * for a PAYOUT row). Never credited / reported as payable — shown and summed as "not paid (KYC)".
+   */
+  withheldAmount?: number;
   /** One-line human explanation of the math (from the evaluator trace) for the preview report. */
   explanation?: string;
   /**
@@ -177,4 +185,65 @@ export interface ComputePreview {
   payoutKey: string;
   /** Only when a rule read visibility (design §3a): the month's visibility setup + headline counts. */
   visibility?: VisibilityPreviewSummary;
+  /**
+   * KYC gate (owner 2026-12-02): present ONLY when at least one row the rule would have paid was withheld because the
+   * outlet is not payable (KYC not APPROVED / owner inactive / removed). Shown loudly on the preview page.
+   */
+  kycExcluded?: KycExcludedSummary;
+  /** Pay-a-period-once: the period's earlier releases (set by the preview route only; see ComputeReleasesView). */
+  releases?: ComputeReleasesView;
+  /**
+   * Set by the preview route ONLY for a tenant whose MONTH payout report is its own format (payout-tracker config —
+   * Bajaj): the payout report download is then the client's workbook; the standard layout is the internal working file.
+   */
+  payoutReportFormat?: 'CLIENT_TRACKER';
+  /** With payoutReportFormat: the client's format name ("Bajaj") — the button label and the file name use it. */
+  payoutReportFormatName?: string;
+}
+
+/** The three engine money paths (points-compute-releases.ts — a period is paid once). */
+export type ReleaseRoute = 'creditUpload' | 'payoutReport' | 'directCredit';
+
+/**
+ * The period's earlier releases (pay-a-period-once, owner 2026-12-02) — added to the preview RESPONSE by the preview
+ * route (not by previewCompute itself) when any exist. `refused[path]` = the exact message that path would be refused
+ * with for THIS run (absent = allowed).
+ */
+export interface ComputeReleasesView {
+  items: Array<{
+    id: string;
+    route: ReleaseRoute;
+    /** Plain words: "the credit-upload file downloaded on 2 Dec 2026 by Priya" / "credit batch CB-… (…)". */
+    what: string;
+    at: string;
+    paidOutlets: number;
+    withheldOutlets: number;
+    /**
+     * LIVE = it paid (or will pay); PENDING = its file is still being prepared (already locks the period);
+     * VOIDED = a Gifsy admin voided it; REVERSED = its batch was reversed in full; FAILED = its build failed (no file).
+     */
+    state: 'LIVE' | 'PENDING' | 'VOIDED' | 'REVERSED' | 'FAILED';
+    /** The client's own format name when the file was the client-format payout report ("Bajaj"). */
+    formatName?: string;
+    /** A Gifsy admin may void it (credit-upload file / payout report only). */
+    voidable: boolean;
+    voidReason?: string;
+  }>;
+  refused: Partial<Record<ReleaseRoute, string>>;
+}
+
+/** The run's outlets whose awards were withheld by the KYC gate (counts complete; `codes` capped). */
+export interface KycExcludedSummary {
+  /** Distinct outlets with at least one withheld row. */
+  outlets: number;
+  /** Withheld rows (outlet × KPI). */
+  rows: number;
+  /** Outlet codes (sorted, capped at KYC_EXCLUDED_CODES_CAP). */
+  codes: string[];
+  /** Outlet count per plain-words reason (largest first). */
+  byReason: Array<{ reason: string; outlets: number }>;
+  /** What the withheld POINTS rows would have paid (whole points) — never credited. */
+  withheldPoints: number;
+  /** What the withheld PAYOUT rows would have paid (whole INR) — never reported as payable. */
+  withheldPayoutRupees: number;
 }

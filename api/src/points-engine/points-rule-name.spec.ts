@@ -17,6 +17,7 @@ import { TenantService } from '../tenant/tenant.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import type { PointsRule } from '@prisma/client';
 import { PAYOUT_REPORT_COLUMNS, PREVIEW_REPORT_COLUMNS } from './points-compute-export.helper';
+import { approvedKycFindMany, approvedOwner } from './points-compute-kyc.fixture-spec';
 
 const clientAdmin: JwtPayload = { sub: 'u_client', role: 'CLIENT_ADMIN', clientId: 'deoleo', phone: '1', name: 'CA' };
 const owner: JwtPayload = { sub: 'u_owner', role: 'GIFSY_ADMIN', clientId: 'gifsy', phone: '2', name: 'Owner' };
@@ -229,6 +230,7 @@ describe('Points rule name — never affects compute', () => {
     outlet: { findMany: jest.fn() },
     outletSalesRecord: { findMany: jest.fn() },
     outletTarget: { findMany: jest.fn() },
+    kycSubmission: { findMany: jest.fn(approvedKycFindMany) }, // KYC gate: every owner APPROVED
     creditBatch: { create: jest.fn(), update: jest.fn(), findFirst: jest.fn(), count: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
     wallet: { update: jest.fn() },
     creditField: { findMany: jest.fn() },
@@ -254,8 +256,8 @@ describe('Points rule name — never affects compute', () => {
     settings.getPointsEngineFirstLiveMonthUncached.mockResolvedValue(null);
     prisma.pointsRule.findMany.mockResolvedValue([{ kpiCode: 'CASES_SOLD' }]);
     prisma.outlet.findMany.mockResolvedValue([
-      { outletCode: 'O1', name: 'Outlet O1', programName: 'GOLD', programCategory: null, metro: null, outletType: { code: 'SSS' } },
-      { outletCode: 'O2', name: 'Outlet O2', programName: 'GOLD', programCategory: null, metro: null, outletType: { code: 'SSS' } },
+      { outletCode: 'O1', name: 'Outlet O1', programName: 'GOLD', programCategory: null, metro: null, outletType: { code: 'SSS' }, ...approvedOwner('O1') },
+      { outletCode: 'O2', name: 'Outlet O2', programName: 'GOLD', programCategory: null, metro: null, outletType: { code: 'SSS' }, ...approvedOwner('O2') },
     ]);
     prisma.outletSalesRecord.findMany.mockResolvedValue([
       { outletCode: 'O1', kpiValues: { CASES_SOLD: 100 } },

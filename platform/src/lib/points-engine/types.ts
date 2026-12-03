@@ -227,8 +227,13 @@ export interface ComputePreviewRow {
   achievement?: number | null;
   target?: number | null;
   reason?: string;
-  /** Structured skip category — 'KPI_SCOPE' = outside the KPI's scope (never match the reason text). */
-  skipKind?: 'KPI_SCOPE';
+  /**
+   * Structured skip category (never match the reason text) — 'KPI_SCOPE' = outside the KPI's scope; 'KYC_NOT_APPROVED'
+   * = the rule would have paid, but the outlet's KYC is not approved / its owner account is inactive (owner 2026-12-02).
+   */
+  skipKind?: 'KPI_SCOPE' | 'KYC_NOT_APPROVED';
+  /** KYC_NOT_APPROVED rows only: what was NOT paid (whole points for POINTS rows, whole INR for PAYOUT rows). */
+  withheldAmount?: number;
   explanation?: string;
   /** Quarter runs only: the credit narration naming the quarter ("Consistency bonus Oct–Dec 2026"). */
   narration?: string;
@@ -300,7 +305,66 @@ export interface ComputePreview {
     /** Hash of the exact pending outlet set — sent back as acceptVisibilityPendingKey. */
     pendingKey: string;
   };
+  /** KYC gate (owner 2026-12-02): present only when rows were withheld because outlets are not KYC-approved. */
+  kycExcluded?: {
+    outlets: number;
+    rows: number;
+    /** Sorted, capped (the counts are complete). */
+    codes: string[];
+    byReason: Array<{ reason: string; outlets: number }>;
+    withheldPoints: number;
+    withheldPayoutRupees: number;
+  };
+  /**
+   * Pay a period once (owner 2026-12-02): the period's earlier releases (credit-upload file / payout report / in-portal
+   * credit batch) + the exact message each money path would be refused with for THIS run (absent = allowed).
+   */
+  releases?: {
+    items: Array<{
+      id: string;
+      route: ReleaseRoute;
+      what: string;
+      at: string;
+      paidOutlets: number;
+      withheldOutlets: number;
+      /** LIVE / PENDING lock the period; PENDING = the file is still being prepared; FAILED = its build failed. */
+      state: 'LIVE' | 'PENDING' | 'VOIDED' | 'REVERSED' | 'FAILED';
+      voidable: boolean;
+      voidReason?: string;
+      formatName?: string;
+    }>;
+    refused: Partial<Record<ReleaseRoute, string>>;
+  };
+  /** 'CLIENT_TRACKER' = the payout report is the client's own workbook (the tracker email's file); absent = standard. */
+  payoutReportFormat?: PayoutReportFormat;
+  /** With payoutReportFormat: the client's format name from the server ("Bajaj") — label + file name. */
+  payoutReportFormatName?: string;
 }
+
+/** The client-format payment file pre-check (nothing recorded, no file). */
+export interface TrackerPaymentCheck {
+  formatName: string;
+  period: string;
+  /** Plain reason the file cannot be made at all (month not closed, engine off, …). */
+  refusal?: string;
+  /** Outlets held back / on the Exceptions sheet — the payment file is refused while any (owner D1). */
+  blockers: Array<{ code: string; name: string | null; programme: string | null; reasons: string[]; kind: 'HELD_BACK' | 'EXCEPTION' }>;
+  /** The pay-once refusal for this exact file (null = allowed). */
+  alreadyPaid: string | null;
+  reconciliation?: {
+    previewPayout: number;
+    filePayout: number;
+    kycWithheld: { amount: number; outlets: number };
+    notOnFile: Array<{ code: string; amount: number; why: string }>;
+    other: number;
+  };
+  fileTotals?: { retailPayout: number; wsPoints: number; retailOutlets: number; wsOutlets: number };
+  notes: { client: string[]; ops: string[] };
+}
+/** Set only for a tenant whose MONTH payout report is its own format (Bajaj — the payout-tracker workbook). */
+export type PayoutReportFormat = 'CLIENT_TRACKER';
+/** The three engine money paths. */
+export type ReleaseRoute = 'creditUpload' | 'payoutReport' | 'directCredit';
 export interface ComputeCommitResult {
   batchId: string;
   batchCode: string;

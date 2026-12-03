@@ -10,6 +10,11 @@ import { PointsEngineModule } from '../points-engine/points-engine.module';
 import { PayoutTrackerController } from './payout-tracker/payout-tracker.controller';
 import { PAYOUT_TRACKER_INPUT_SOURCE, PayoutTrackerSender } from './payout-tracker/payout-tracker.sender';
 import { PayoutTrackerDataService } from './payout-tracker/payout-tracker.data.service';
+import {
+  AdminPayoutTrackerRecipientsController,
+  PayoutTrackerRecipientsController,
+} from './payout-tracker/payout-tracker.recipients.controller';
+import { PayoutTrackerRecipientsService } from './payout-tracker/payout-tracker.recipients.service';
 
 // Msg91Service (used by ScheduledReportsService + PayoutTrackerSender) is exported from the @Global
 // NotificationsModule, so it is injectable here without an explicit import.
@@ -18,8 +23,18 @@ import { PayoutTrackerDataService } from './payout-tracker/payout-tracker.data.s
   // FundModule: the digest's per-client fund line + the daily low-balance e-mails (FundService).
   // PointsEngineModule: the payout tracker's data loader reads the engine's read-only preview (PointsComputeService).
   imports: [PrismaModule, TdsModule, FundModule, PointsEngineModule],
-  controllers: [ReportsController, ScheduledReportsController, PayoutTrackerController],
+  // PayoutTrackerRecipientsController (Gifsy console, :slug) + AdminPayoutTrackerRecipientsController (client admin,
+  // session tenant): the editor for a client's tracker To / CC (GifsyRoleService + GifsyTenantGrantService come from
+  // the @Global RbacModule).
+  controllers: [
+    ReportsController,
+    ScheduledReportsController,
+    PayoutTrackerController,
+    PayoutTrackerRecipientsController,
+    AdminPayoutTrackerRecipientsController,
+  ],
   providers: [
+    PayoutTrackerRecipientsService,
     ReportsService,
     ScheduledReportsService,
     PayoutTrackerDataService,

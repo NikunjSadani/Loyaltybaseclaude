@@ -1,6 +1,6 @@
 /// <reference types="vitest/globals" />
 /**
- * Program Health + KYC — shared program filter.
+ * Program Health + KYC — shared program filter. (Every request also carries `month=` — the page Month picker.)
  *  - PH1: no program → request with NO param (byte-identical to before); no dropdown for < 2 programs
  *  - PH2: choosing a program refetches with `program`; the dashboard stays rendered
  *  - PH3: notProgramScoped section key → tenant-wide note only with a program selected
@@ -14,6 +14,10 @@ import { vi, describe, it, expect, afterEach } from 'vitest';
 import ProgramHealthPage from '../page';
 import KycDashboardPage from '../../kyc/page';
 import { dashboardProgramStorageKey } from '@/lib/dashboard-program';
+import { currentIstMonth } from '@/lib/visibility-report';
+
+// Every dashboard request now carries the page month (default the current IST month — dashboard-month.ts).
+const M = `month=${currentIstMonth()}`;
 
 const DASHBOARD_PROGRAM_STORAGE_KEY = dashboardProgramStorageKey('bajaj', 'u1');
 
@@ -82,7 +86,7 @@ describe('Program Health — program filter', () => {
     const fn = mockOk({ ...PH, availablePrograms: ['Only'], notProgramScoped: [] });
     render(<ProgramHealthPage />);
     expect(await screen.findByTestId('participation-rate')).toHaveTextContent('42.0%');
-    expect(urls(fn)).toEqual(['/api/admin/dashboard/program-health']);
+    expect(urls(fn)).toEqual([`/api/admin/dashboard/program-health?${M}`]);
     expect(screen.queryByTestId('program-health-program-filter')).not.toBeInTheDocument();
   });
 
@@ -91,7 +95,7 @@ describe('Program Health — program filter', () => {
     render(<ProgramHealthPage />);
     await screen.findByTestId('program-health-dashboard');
     fireEvent.change(await screen.findByTestId('program-health-program-filter'), { target: { value: 'Gold' } });
-    await waitFor(() => expect(urls(fn)).toContain('/api/admin/dashboard/program-health?program=Gold'));
+    await waitFor(() => expect(urls(fn)).toContain(`/api/admin/dashboard/program-health?program=Gold&${M}`));
     expect(await screen.findByTestId('program-health-dashboard')).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByTestId('program-health-refetching')).not.toBeInTheDocument());
   });
@@ -112,7 +116,7 @@ describe('Program Health — program filter', () => {
     render(<ProgramHealthPage />);
     await screen.findByTestId('program-health-dashboard');
     // D1: the first fetch never waits for the session; the stored program follows once known.
-    await waitFor(() => expect(urls(fn)).toContain('/api/admin/dashboard/program-health?program=Silver'));
+    await waitFor(() => expect(urls(fn)).toContain(`/api/admin/dashboard/program-health?program=Silver&${M}`));
   });
 
   it('PH6 (F1): a stored program stays visible in the filter even when the load fails', async () => {
@@ -132,7 +136,7 @@ describe('Program Health — program filter', () => {
     const fn = mockOk({ ...PH, availablePrograms: ['Gold', 'Silver'], notProgramScoped: [] });
     render(<ProgramHealthPage />);
     expect(await screen.findByTestId('program-filter-dropped')).toHaveTextContent('Program “Platinum” isn\'t available here');
-    await waitFor(() => expect(urls(fn)).toContain('/api/admin/dashboard/program-health'));
+    await waitFor(() => expect(urls(fn)).toContain(`/api/admin/dashboard/program-health?${M}`));
     expect(await screen.findByTestId('program-health-dashboard')).toBeInTheDocument();
     expect(((await screen.findByTestId('program-health-program-filter')) as HTMLSelectElement).value).toBe('');
   });
@@ -144,7 +148,7 @@ describe('KYC — shared program filter', () => {
     const fn = mockOk(KYC);
     render(<KycDashboardPage />);
     await screen.findByTestId('kyc-dashboard');
-    await waitFor(() => expect(urls(fn)).toContain('/api/admin/dashboard/kyc?programName=Gold'));
+    await waitFor(() => expect(urls(fn)).toContain(`/api/admin/dashboard/kyc?programName=Gold&${M}`));
     expect(((await screen.findByTestId('kyc-program-filter')) as HTMLSelectElement).value).toBe('Gold');
   });
 
@@ -161,7 +165,7 @@ describe('KYC — shared program filter', () => {
     const fn = mockOk({ ...KYC, availablePrograms: ['Gold'] });
     render(<KycDashboardPage />);
     await screen.findByTestId('kyc-dashboard');
-    expect(urls(fn)[0]).toBe('/api/admin/dashboard/kyc?programName=Gold');
+    expect(urls(fn)[0]).toBe(`/api/admin/dashboard/kyc?programName=Gold&${M}`);
     expect(screen.queryByTestId('program-filter-dropped')).not.toBeInTheDocument();
     expect(((await screen.findByTestId('kyc-program-filter')) as HTMLSelectElement).value).toBe('Gold');
   });

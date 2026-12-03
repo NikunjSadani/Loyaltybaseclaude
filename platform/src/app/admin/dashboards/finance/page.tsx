@@ -10,6 +10,10 @@
 
    Money: the backend already converts BigInt paise → ₹ and points → ₹ at the
    tenant conversion rate. This page only formats; it never re-derives money.
+
+   Dashboard month (owner 2026-12-02 — ONE Month picker in the header; no Program filter on this page):
+   breakage = the picked month (lifetime under All time); TDS = the FY of the picked month (current FY under
+   All time); liability + fund = "right now" snapshots, tagged so whatever month is picked.
 ──────────────────────────────────────────────────────────────────────────────── */
 
 import React, { useEffect, useState } from 'react';
@@ -20,6 +24,8 @@ import {
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
 import { authHeader } from '@/lib/api-client';
 import { liabilitySplitNote } from '@/lib/wallet-negative';
+import { ALL_TIME, dashboardMonthLabel, useDashboardMonth, withMonthParam } from '@/lib/dashboard-month';
+import { MonthPicker, SnapshotTag } from '@/components/admin/dashboard/MonthPicker';
 
 const DARK_NAVY = '#1A1A2E';
 
@@ -38,6 +44,8 @@ interface TdsSection {
 
 interface FinanceDashboardData {
   scope: { tenant: string; generatedAt: string; fy: string };
+  /** The applied dashboard month ('all' = All time) + the current IST month. Older API: absent. */
+  monthFilter?: { month: string; currentMonth: string };
   liability: {
     redeemablePoints: number;
     lockedPoints: number;
@@ -49,7 +57,10 @@ interface FinanceDashboardData {
     owedWallets?: number;
   };
   breakage: {
+    /** "November 2026" or "All time". */
     period: string;
+    /** 'YYYY-MM' or 'all'. Older API: absent. */
+    month?: string;
     expiredPoints: number;
     issuedPoints: number;
     breakagePct: number;
@@ -106,9 +117,11 @@ interface StatCardProps {
   iconBg: string;
   iconColor: string;
   valColor: string;
+  /** Optional tag under the figure (e.g. the SnapshotTag on a "right now" card). */
+  tag?: React.ReactNode;
 }
 
-function StatCard({ label, value, sub, icon: Icon, iconBg, iconColor, valColor }: StatCardProps) {
+function StatCard({ label, value, sub, icon: Icon, iconBg, iconColor, valColor, tag }: StatCardProps) {
   return (
     <Card className="border border-gray-100 shadow-sm rounded-2xl">
       <CardContent className="pt-6">
@@ -117,6 +130,7 @@ function StatCard({ label, value, sub, icon: Icon, iconBg, iconColor, valColor }
             <p className="text-sm text-gray-500">{label}</p>
             <p className={`text-3xl font-bold mt-1 ${valColor}`}>{value}</p>
             {sub && <p className="text-[11px] text-gray-400 mt-1">{sub}</p>}
+            {tag && <div className="mt-1.5">{tag}</div>}
           </div>
           <div className={`p-3 rounded-xl ${iconBg} shrink-0`}>
             <Icon className={`w-6 h-6 ${iconColor}`} />
@@ -202,12 +216,16 @@ export default function AdminFinanceDashboardPage() {
   const [data, setData] = useState<FinanceDashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // The ONE page month (URL ?month= / session / default the current IST month).
+  const monthState = useDashboardMonth();
+  const { month, ready: monthReady, setMonth } = monthState;
 
   useEffect(() => {
+    if (!monthReady) return;
     let cancelled = false;
     setLoading(true);
     setError(null);
-    fetch('/api/admin/dashboard/finance', { headers: { ...authHeader() } })
+    fetch(withMonthParam('/api/admin/dashboard/finance', month), { headers: { ...authHeader() } })
       .then(async (r) => {
         if (!r.ok) throw new Error(`Request failed (${r.status})`);
         const json: unknown = await r.json();
@@ -221,18 +239,50 @@ export default function AdminFinanceDashboardPage() {
         if (!cancelled) setData(payload);
       })
       .catch((err: unknown) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : 'Failed to load finance dashboard');
+        if (cancelled) return;
+        // Never leave another month's numbers behind a failed refetch.
+        setData(null);
+        setError(err instanceof Error ? err.message : 'Failed to load finance dashboard');
       })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
-  }, []);
+  }, [month, monthReady]);
 
-  /* ── Loading state ── */
-  if (loading) {
+  // A refetch (month change) keeps the current numbers visible — labelled with THEIR period — plus "Updating…".
+  const refetching = loading && !!data;
+  const monthControls = (
+    <div className="flex flex-wrap items-start justify-end gap-2 min-w-0">
+      {refetching && (
+        <span className="flex items-center gap-1 text-[11px] text-gray-400 self-center" data-testid="finance-dashboard-refetching">
+          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          Updating…
+        </span>
+      )}
+      <MonthPicker
+        id="finance-month-filter"
+        testId="finance-month-filter"
+        value={month}
+        onChange={setMonth}
+        droppedMonth={monthState.droppedMonth}
+        onDismissDropped={monthState.dismissDropped}
+      />
+    </div>
+  );
+
+  /* ── Initial loading state (full-page spinner only before the first payload) ── */
+  if (loading && !data) {
     return (
-      <div className="flex flex-col items-center justify-center py-32 text-gray-400" data-testid="finance-dashboard-loading">
-        <Loader2 className="w-8 h-8 animate-spin mb-3" />
-        <p className="text-sm">Loading finance dashboard…</p>
+      <div className="space-y-6">
+        <div className="flex flex-wrap items-end justify-between gap-2">
+          <h1 className="text-2xl font-bold tracking-tight" style={{ color: DARK_NAVY }}>
+            Finance Dashboard
+          </h1>
+          {monthControls}
+        </div>
+        <div className="flex flex-col items-center justify-center py-32 text-gray-400" data-testid="finance-dashboard-loading">
+          <Loader2 className="w-8 h-8 animate-spin mb-3" />
+          <p className="text-sm">Loading finance dashboard…</p>
+        </div>
       </div>
     );
   }
@@ -241,10 +291,11 @@ export default function AdminFinanceDashboardPage() {
   if (error || !data) {
     return (
       <div className="space-y-6">
-        <div>
+        <div className="flex flex-wrap items-end justify-between gap-2">
           <h1 className="text-2xl font-bold tracking-tight" style={{ color: DARK_NAVY }}>
             Finance Dashboard
           </h1>
+          {monthControls}
         </div>
         <Card className="border border-red-100 shadow-sm rounded-2xl" data-testid="finance-dashboard-error">
           <CardContent className="py-12 flex flex-col items-center text-center gap-2">
@@ -263,6 +314,14 @@ export default function AdminFinanceDashboardPage() {
   const fund = data.fund ?? null;
   // The fund figures are real only for a client context with something set up.
   const fundLive = !!fund && !fund.noClientContext && fund.hasSettings;
+  // The month the numbers on screen were fetched for (the response's own echo; never the picker's new value).
+  const dataMonth = data.monthFilter?.month ?? breakage.month ?? null;
+  const breakagePeriod = breakage.month ? dashboardMonthLabel(breakage.month) : breakage.period;
+  const tdsBasis = dataMonth === ALL_TIME
+    ? 'the current financial year (All time is picked)'
+    : dataMonth
+      ? `the financial year of ${dashboardMonthLabel(dataMonth)}`
+      : null;
 
   return (
     <div className="space-y-6" data-testid="finance-dashboard">
@@ -277,7 +336,10 @@ export default function AdminFinanceDashboardPage() {
             {scope.tenant} · Points liability, breakage, TDS &amp; fund reconciliation · FY {scope.fy}
           </p>
         </div>
-        <p className="text-xs text-gray-400">as of {fmtTimestamp(scope.generatedAt)}</p>
+        <div className="flex flex-col items-end gap-2">
+          {monthControls}
+          <p className="text-xs text-gray-400">as of {fmtTimestamp(scope.generatedAt)}</p>
+        </div>
       </div>
 
       {/* ── Points Liability ── */}
@@ -287,15 +349,17 @@ export default function AdminFinanceDashboardPage() {
           value={fmtRs(liability.redeemableRupees)}
           sub={`${fmtInt(liability.redeemablePoints)} pts redeemable${liabilitySplitNote(liability.owedPoints, liability.owedWallets) ? ` · ${liabilitySplitNote(liability.owedPoints, liability.owedWallets)}` : ''}`}
           icon={Coins} iconBg="bg-emerald-100" iconColor="text-emerald-700" valColor="text-emerald-700"
+          tag={<SnapshotTag testId="snapshot-tag-redeemable" />}
         />
         <StatCard
           label="Locked Liability"
           value={fmtRs(liability.lockedRupees)}
           sub={`${fmtInt(liability.lockedPoints)} pts locked`}
           icon={Lock} iconBg="bg-indigo-100" iconColor="text-indigo-600" valColor="text-indigo-700"
+          tag={<SnapshotTag testId="snapshot-tag-locked" />}
         />
         <StatCard
-          label="Breakage (this period)"
+          label={`Breakage · ${breakagePeriod}`}
           value={fmtPct(breakage.breakagePct)}
           sub={`${fmtInt(breakage.expiredPoints)} expired · ${fmtRs(breakage.expiredRupees)}`}
           icon={TrendingDown} iconBg="bg-rose-100" iconColor="text-rose-600" valColor="text-rose-700"
@@ -307,6 +371,7 @@ export default function AdminFinanceDashboardPage() {
             sub={`${fmtRs(fund.committedRupees)} committed, not yet paid`}
             icon={Wallet} iconBg="bg-sky-100" iconColor="text-sky-600"
             valColor={fund.lowBalance ? 'text-red-700' : 'text-sky-700'}
+            tag={<SnapshotTag testId="snapshot-tag-fund-balance" />}
           />
         )}
       </div>
@@ -317,7 +382,10 @@ export default function AdminFinanceDashboardPage() {
         {/* Points liability (3 cols) */}
         <Card className="lg:col-span-3 border border-gray-100 shadow-sm rounded-2xl">
           <CardHeader>
-            <CardTitle>Points Liability</CardTitle>
+            <div className="flex flex-wrap items-center gap-2">
+              <CardTitle>Points Liability</CardTitle>
+              <SnapshotTag testId="snapshot-tag-liability" />
+            </div>
             <p className="text-xs text-gray-400 mt-0.5">
               Outstanding points obligation across all wallets · valued at {fmtInt(liability.conversionRate)} pts / ₹
             </p>
@@ -341,8 +409,10 @@ export default function AdminFinanceDashboardPage() {
         {/* Breakage (2 cols) */}
         <Card className="lg:col-span-2 border border-gray-100 shadow-sm rounded-2xl">
           <CardHeader>
-            <CardTitle>Breakage</CardTitle>
-            <p className="text-xs text-gray-400 mt-0.5">Period {breakage.period} · expired ÷ issued</p>
+            <CardTitle data-testid="finance-breakage-title">Breakage · {breakagePeriod}</CardTitle>
+            <p className="text-xs text-gray-400 mt-0.5" data-testid="finance-breakage-period">
+              {breakage.month === ALL_TIME ? 'Lifetime — every point ever issued' : `Points issued and expired in ${breakagePeriod}`} · expired ÷ issued
+            </p>
           </CardHeader>
           <CardContent className="pb-6 flex flex-col items-center justify-center gap-1.5 py-4">
             <TrendingDown className="w-7 h-7 text-rose-500" />
@@ -360,10 +430,10 @@ export default function AdminFinanceDashboardPage() {
         <CardHeader>
           <div className="flex items-center gap-2">
             <Receipt className="w-4 h-4 text-gray-400" />
-            <CardTitle>TDS Position · FY {tds.fy}</CardTitle>
+            <CardTitle data-testid="finance-tds-title">TDS Position · FY {tds.fy}</CardTitle>
           </div>
           <p className="text-xs text-gray-400 mt-0.5">
-            194R is tenant-scoped; 194C is platform-wide (Gifsy deductor) by design
+            {tdsBasis ? `Figures for ${tdsBasis} · ` : ''}194R is tenant-scoped; 194C is platform-wide (Gifsy deductor) by design
           </p>
         </CardHeader>
         <CardContent className="pb-5">
@@ -378,7 +448,10 @@ export default function AdminFinanceDashboardPage() {
       {fund && (
       <Card className="border border-gray-100 shadow-sm rounded-2xl" data-testid="finance-fund-card">
         <CardHeader>
-          <CardTitle>Fund Reconciliation</CardTitle>
+          <div className="flex flex-wrap items-center gap-2">
+            <CardTitle>Fund Reconciliation</CardTitle>
+            <SnapshotTag testId="snapshot-tag-fund" />
+          </div>
           <p className="text-xs text-gray-400 mt-0.5">
             The client&apos;s advance less spend. Committed spend is already deducted from the balance.
           </p>

@@ -22,6 +22,7 @@ import {
   monthCaptureWhere,
   resolveMonth,
 } from '../../visibility/visibility-metrics';
+import { effectiveMonth, monthEcho, monthRange, toDashboardMonth } from './dashboard-month';
 import { IMPORTED_MONTH_NOTE, isVisibilityImportedMonth } from '../../visibility/visibility-portal-go-live';
 
 /** How long one fraud scan is reused (the funnel load + its flag-list pages share it). */
@@ -119,10 +120,27 @@ export class OperationsDashboardService {
     return (later.getTime() - earlier.getTime()) / OperationsDashboardService.HOUR_MS;
   }
 
-  async operations(user: JwtPayload, visibilityMonth?: unknown) {
+  /**
+   * Dashboard month (dashboard-month.ts — `month=YYYY-MM | all`, default the current IST month; legacy
+   * `visibilityMonth`). Month-filtered cards use the record's CREATION time (indexed, present on every row):
+   *   - payouts: success / failure / pending-in-cohort rates and latency-by-mode = payouts RAISED in the month
+   *     (PayoutTransaction.createdAt — a failed payout may never get a completedAt, so a completedAt window would
+   *     silently drop failures from the rate);
+   *   - settlement latency = payouts raised in the month (same cohort);
+   *   - tickets: by priority / by category, MTTR, first response, SLA compliance = tickets RAISED in the month
+   *     (Ticket.createdAt) — one cohort, so the four figures describe the same tickets;
+   *   - visibility: PHOTO_APPROVAL = that month's windows; AMOUNT_UPLOAD = that month's windows (windowKey prefix,
+   *     the (clientId, windowKey) index); under All time PHOTO_APPROVAL shows the CURRENT month (monthly funnel) and
+   *     AMOUNT_UPLOAD the unchanged all-time funnel.
+   * Snapshots (today, whatever the month): pending payouts (`pendingNow`, `pendingValueRupees`), open tickets, tickets by
+   * status, open-ticket age buckets. Under All time every non-visibility figure is exactly the pre-month one.
+   */
+  async operations(user: JwtPayload, monthInput?: unknown) {
     const clientId = user.clientId;
-    const month = OperationsDashboardService.month(visibilityMonth);
     const generatedAt = new Date();
+    const dm = toDashboardMonth(monthInput, 'visibilityMonth', generatedAt);
+    const month = effectiveMonth(dm, generatedAt);
+    const created = monthRange(dm);
 
     // Tenant display name (best-effort; falls back to the slug if config is missing).
     let tenantName = clientId;
@@ -134,14 +152,16 @@ export class OperationsDashboardService {
     }
 
     const [payouts, tickets, visibility, settlement] = await Promise.all([
-      this.buildPayouts(clientId),
-      this.buildTickets(clientId),
-      this.buildVisibility(clientId, month, isGifsyOperator(user)),
-      this.buildSettlement(clientId),
+      this.buildPayouts(clientId, created),
+      this.buildTickets(clientId, created),
+      this.buildVisibility(clientId, month, isGifsyOperator(user), dm.kind === 'month'),
+      this.buildSettlement(clientId, created),
     ]);
 
     return {
       scope: { tenant: tenantName, generatedAt: generatedAt.toISOString() },
+      // The applied dashboard month ('all' = All time) + the current IST month.
+      monthFilter: monthEcho(dm, generatedAt),
       payouts,
       tickets,
       visibility,
@@ -164,13 +184,15 @@ export class OperationsDashboardService {
     };
   }
 
-  private async buildPayouts(clientId: string) {
+  private async buildPayouts(clientId: string, created?: { gte: Date; lt: Date }) {
     const tenantFilter = OperationsDashboardService.payoutTenantFilter(clientId);
+    // The month cohort (payouts raised in the month); {} under All time → the exact pre-month query.
+    const cohort: Prisma.PayoutTransactionWhereInput = created ? { createdAt: created } : {};
 
     // status counts (groupBy is exhaustive over whatever statuses exist in scope)
     const byStatus = await this.prisma.payoutTransaction.groupBy({
       by: ['status'],
-      where: tenantFilter,
+      where: { ...tenantFilter, ...cohort },
       _count: { _all: true },
     });
 
@@ -189,19 +211,23 @@ export class OperationsDashboardService {
     // pending value — Σ netAmountPaise over the dashboard's pending bucket (PENDING/
     // INITIATED/PROCESSING). NOTE: the retired PayoutsService.getFundSummary.pendingLiability counted
     // only status='PENDING', a NARROWER set, so it does not match this bucket — compute here.
+    // SNAPSHOT (today's queue, any month): the pending count + value are never month-filtered.
     const pendingValue = await this.prisma.payoutTransaction.aggregate({
       where: {
         ...tenantFilter,
         status: { in: [...OperationsDashboardService.PAYOUT_PENDING] },
       },
       _sum: { netAmountPaise: true },
+      _count: { _all: true },
     });
     const pendingValuePaise = Number(pendingValue._sum.netAmountPaise ?? 0n);
+    const pendingNow = pendingValue._count?._all ?? 0;
 
     // latency-by-mode over terminal txns with completedAt set: mean(completedAt − createdAt)
     const terminalTxns = await this.prisma.payoutTransaction.findMany({
       where: {
         ...tenantFilter,
+        ...cohort,
         status: { in: [...OperationsDashboardService.PAYOUT_TERMINAL] },
         completedAt: { not: null },
       },
@@ -228,9 +254,13 @@ export class OperationsDashboardService {
       total,
       success,
       failed,
+      /** Of the payouts in the month cohort (All time: every payout), how many are still pending — feeds the rates. */
       pending,
       successRatePct: OperationsDashboardService.pct(success, total),
       failureRatePct: OperationsDashboardService.pct(failed, total),
+      /** SNAPSHOT: every payout pending today (PENDING / INITIATED / PROCESSING), whatever month it was raised in. */
+      pendingNow,
+      /** SNAPSHOT: total value of `pendingNow`. */
       pendingValueRupees: Number((pendingValuePaise / 100).toFixed(2)),
       latencyByMode,
     };
@@ -252,14 +282,17 @@ export class OperationsDashboardService {
     LOW: 72,
   };
 
-  private async buildTickets(clientId: string) {
+  private async buildTickets(clientId: string, created?: { gte: Date; lt: Date }) {
     // Tickets carry a direct clientId. Exclude soft-deleted rows for every count.
     const base: Prisma.TicketWhereInput = { clientId, deletedAt: null };
+    // The month cohort — tickets RAISED in the month (Ticket.createdAt, indexed). All time = `base` (pre-month query).
+    const cohort: Prisma.TicketWhereInput = created ? { ...base, createdAt: created } : base;
 
     const [byStatusRaw, byPriorityRaw, byCategoryRaw] = await Promise.all([
+      // SNAPSHOT: today's status of every ticket (never month-filtered).
       this.prisma.ticket.groupBy({ by: ['status'], where: base, _count: { _all: true } }),
-      this.prisma.ticket.groupBy({ by: ['priority'], where: base, _count: { _all: true } }),
-      this.prisma.ticket.groupBy({ by: ['category'], where: base, _count: { _all: true } }),
+      this.prisma.ticket.groupBy({ by: ['priority'], where: cohort, _count: { _all: true } }),
+      this.prisma.ticket.groupBy({ by: ['category'], where: cohort, _count: { _all: true } }),
     ]);
 
     const byStatus = byStatusRaw
@@ -280,7 +313,7 @@ export class OperationsDashboardService {
     // (tickets.service.setStatus stamps resolvedAt on → RESOLVED.) Empty sample → null,
     // never fabricated.
     const resolved = await this.prisma.ticket.findMany({
-      where: { ...base, status: 'RESOLVED', resolvedAt: { not: null } },
+      where: { ...cohort, status: 'RESOLVED', resolvedAt: { not: null } },
       select: { createdAt: true, resolvedAt: true },
     });
     const mttrHours = OperationsDashboardService.round1OrNull(
@@ -294,7 +327,7 @@ export class OperationsDashboardService {
     // First-response = mean(firstResponseAt − createdAt). (tickets.service.addMessage stamps
     // firstResponseAt on the first non-internal support reply.) Empty sample → null.
     const fr = await this.prisma.ticket.findMany({
-      where: { ...base, firstResponseAt: { not: null } },
+      where: { ...cohort, firstResponseAt: { not: null } },
       select: { createdAt: true, firstResponseAt: true },
     });
     const firstResponseHours = OperationsDashboardService.round1OrNull(
@@ -312,7 +345,7 @@ export class OperationsDashboardService {
     // breached when (resolvedAt ?? closedAt) − createdAt exceeds its priority target.
     // Tickets with no resolution timestamp aren't assessable and are excluded. Guard /0 → 100.
     const terminalTickets = await this.prisma.ticket.findMany({
-      where: { ...base, status: { in: ['RESOLVED', 'CLOSED'] } },
+      where: { ...cohort, status: { in: ['RESOLVED', 'CLOSED'] } },
       select: { priority: true, createdAt: true, resolvedAt: true, closedAt: true },
     });
     let slaSample = 0;
@@ -328,7 +361,7 @@ export class OperationsDashboardService {
     }
     const slaCompliancePct = OperationsDashboardService.pct(compliant, slaSample, 100);
 
-    // Age buckets over OPEN tickets (TICKET_OPEN set) by now − createdAt.
+    // SNAPSHOT: age buckets over today's OPEN tickets (TICKET_OPEN set) by now − createdAt.
     const openTickets = await this.prisma.ticket.findMany({
       where: { ...base, status: { in: [...OperationsDashboardService.TICKET_OPEN] } },
       select: { createdAt: true },
@@ -376,7 +409,9 @@ export class OperationsDashboardService {
   /** GET operations/visibility — just the visibility block for a month (the card's month picker). */
   async visibilityFunnel(user: JwtPayload, visibilityMonth?: unknown) {
     return {
-      visibility: await this.buildVisibility(user.clientId, OperationsDashboardService.month(visibilityMonth), isGifsyOperator(user)),
+      // monthPicked=false keeps this endpoint byte-identical to before for AMOUNT_UPLOAD tenants (their all-time funnel);
+      // the dashboard page itself now reads the funnel from GET /operations?month=.
+      visibility: await this.buildVisibility(user.clientId, OperationsDashboardService.month(visibilityMonth), isGifsyOperator(user), false),
     };
   }
 
@@ -432,7 +467,11 @@ export class OperationsDashboardService {
     };
   }
 
-  private async buildVisibility(clientId: string, month: string, flagDetails: boolean) {
+  /**
+   * `month` = the month a PHOTO_APPROVAL funnel shows (the current IST month under All time). `monthPicked` = a real
+   * month was picked (false = All time) — the AMOUNT_UPLOAD funnel is then the all-time one, exactly as before.
+   */
+  private async buildVisibility(clientId: string, month: string, flagDetails: boolean, monthPicked = true) {
     // Canonical reader — uncached + fail-closed (treats a read error as OFF). When OFF,
     // return null so the FE hides the whole visibility card (no zero-filled fake funnel).
     const enabled = await this.tenantSettings.getVisibilityEnabledUncached(clientId);
@@ -440,7 +479,7 @@ export class OperationsDashboardService {
     // AMOUNT_UPLOAD tenants (no photo-capture flow) keep the exact pre-month funnel below.
     const mode = await this.tenant.resolveVisibilityCaptureMode(clientId);
     if (mode === 'PHOTO_APPROVAL') return this.buildPhotoVisibility(clientId, month, flagDetails);
-    return this.buildVisibilityLegacy(clientId);
+    return this.buildVisibilityLegacy(clientId, monthPicked ? month : null);
   }
 
   /**
@@ -500,14 +539,18 @@ export class OperationsDashboardService {
     };
   }
 
-  /** The pre-month funnel — AMOUNT_UPLOAD tenants only (byte-identical to before). */
-  private async buildVisibilityLegacy(clientId: string) {
+  /**
+   * The AMOUNT_UPLOAD funnel. `month` null (All time) = byte-identical to the pre-month funnel; a `YYYY-MM` month =
+   * the captures of that month's windows (windowKey `YYYY-MM-P<n>` prefix — the (clientId, windowKey) index), with
+   * participation = outlets that captured in that month ÷ addressable outlets (today's universe).
+   */
+  private async buildVisibilityLegacy(clientId: string, month: string | null = null) {
 
     // Visibility (POSM) captures are keyed by (outlet, window); clientId is a direct column.
     // The new status model is SUBMITTED | APPROVED | REJECTED (no DRAFT/UNDER_REVIEW/FLAGGED).
     // Dup-photo + geo-fence signals surface per-capture in the Gifsy review queue + the coverage
     // report (visibility-report.service), not as an aggregate on this operations funnel.
-    const subFilter: Prisma.VisibilityCaptureWhereInput = { clientId };
+    const subFilter: Prisma.VisibilityCaptureWhereInput = month ? monthCaptureWhere(clientId, month) : { clientId };
 
     const byStatus = await this.prisma.visibilityCapture.groupBy({
       by: ['status'],
@@ -554,6 +597,8 @@ export class OperationsDashboardService {
 
     return {
       enabled: true,
+      /** The month this funnel covers, or null = all time. */
+      month,
       submitted,
       approved,
       rejected,
@@ -571,7 +616,7 @@ export class OperationsDashboardService {
   // SETTLEMENT  (redemption order created → payout completed)
   // ════════════════════════════════════════════════════════════════════════
 
-  private async buildSettlement(clientId: string) {
+  private async buildSettlement(clientId: string, created?: { gte: Date; lt: Date }) {
     // Join PayoutTransaction → RedemptionOrder via redemptionOrderId. Terminal + completedAt
     // set, redemptionOrderId not null. Tenant-scoped via the same payout filter.
     // NOTE: redemptionOrderId is a plain scalar column with NO Prisma relation declared on
@@ -579,6 +624,8 @@ export class OperationsDashboardService {
     const rows = await this.prisma.payoutTransaction.findMany({
       where: {
         ...OperationsDashboardService.payoutTenantFilter(clientId),
+        // Month = payouts raised in the month (the same cohort as the payout card); All time = every payout.
+        ...(created ? { createdAt: created } : {}),
         redemptionOrderId: { not: null },
         status: { in: [...OperationsDashboardService.PAYOUT_TERMINAL] },
         completedAt: { not: null },

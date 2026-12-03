@@ -20,12 +20,14 @@
  *  - BP18 (F8): colours — distinct light-grey Not started, green Achieved, blue ramp with ≥ 3:1 contrast
  *  - BP19 (F9): exact ₹ figures in each bucket's aria-label
  *  - BP20 (N3): totals % floors below 100 (never a misleading 100.0%)
+ *  - BP27–BP31: the card follows the PAGE month (no Month select of its own); All time → the current month +
+ *    MonthlyCardNote; waits for the page month; a failed month refetch shows no stale numbers
  */
 import React from 'react';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { vi, describe, it, expect, afterEach } from 'vitest';
 import {
-  BillingProgressCard, BUCKET_COLORS, fmtBillingAmount, fmtBillingExact, monthOptions, monthWords, pctOf, shiftMonth,
+  BillingProgressCard, BUCKET_COLORS, fmtBillingAmount, fmtBillingExact, monthWords, pctOf, shiftMonth,
   type BillingProgressData,
 } from '../BillingProgressCard';
 import { BILLING_COMPARISON_URL, type BillingComparisonData } from '../BillingComparison';
@@ -35,10 +37,21 @@ const DASHBOARD_PROGRAM_STORAGE_KEY = dashboardProgramStorageKey('bajaj', 'u1');
 import { formatISTDate, istMonthKey } from '@/lib/ist-date';
 import { __resetPermissionsForTests } from '@/lib/use-permissions';
 import { canDownloadTargetVsSales } from '@/lib/target-vs-sales';
+import { monthLabel } from '@/lib/visibility-report';
 
-function Harness() {
+/**
+ * The Overview page owns the month (useDashboardMonth); the card takes it as a prop. `page-month` stands in for the
+ * page's Month picker so the tests can change it.
+ */
+function Harness({ initialMonth, monthReady = true }: { initialMonth?: string; monthReady?: boolean } = {}) {
   const programState = useDashboardProgram();
-  return <BillingProgressCard programState={programState} />;
+  const [month, setMonth] = React.useState(initialMonth ?? CUR_MONTH);
+  return (
+    <>
+      <input data-testid="page-month" value={month} onChange={(e) => setMonth(e.target.value)} />
+      <BillingProgressCard programState={programState} month={month} monthReady={monthReady} />
+    </>
+  );
 }
 
 const CUR_MONTH = istMonthKey(new Date());
@@ -249,7 +262,7 @@ describe('BillingProgressCard', () => {
     expect(first).toBe(`/api/admin/dashboard/billing-progress?month=${CUR_MONTH}`);
 
     const prev = shiftMonth(CUR_MONTH, -1);
-    fireEvent.change(await screen.findByTestId('billing-month'), { target: { value: prev } });
+    fireEvent.change(await screen.findByTestId('page-month'), { target: { value: prev } });
     await waitFor(() =>
       expect(calls(fn, '/api/admin/dashboard/billing-progress?').some((u) => u.includes(`month=${prev}`))).toBe(true),
     );
@@ -448,7 +461,7 @@ describe('BillingProgressCard', () => {
       return (
         <>
           <button type="button" data-testid="go" onClick={() => ps.setProgram('Gold')}>go</button>
-          <BillingProgressCard programState={ps} />
+          <BillingProgressCard programState={ps} month={CUR_MONTH} />
         </>
       );
     }
@@ -638,10 +651,6 @@ describe('BillingProgressCard', () => {
     expect(fmtBillingAmount(66782.04, 'INR', 'target', 65999.1)).toBe('₹66,783');
     expect(monthWords('2026-01')).toBe('January 2026');
     expect(shiftMonth('2026-01', -1)).toBe('2025-12');
-    const opts = monthOptions(new Date());
-    expect(opts).toHaveLength(13);
-    expect(opts[0]).toBe(CUR_MONTH);
-    expect(opts[12]).toBe(shiftMonth(CUR_MONTH, -12));
   });
 });
 
@@ -664,7 +673,7 @@ describe('BillingProgressCard — Target vs Sales download', () => {
     render(<Harness />);
     await screen.findByTestId('billing-totals');
     const prev = shiftMonth(CUR_MONTH, -1);
-    fireEvent.change(await screen.findByTestId('billing-month'), { target: { value: prev } });
+    fireEvent.change(await screen.findByTestId('page-month'), { target: { value: prev } });
     fireEvent.change(await screen.findByTestId('billing-outlet-type'), { target: { value: 'RETAIL' } });
     fireEvent.change(await screen.findByTestId('billing-manager'), { target: { value: 'm1' } });
 
@@ -762,7 +771,7 @@ describe('BillingProgressCard — Target vs Sales download', () => {
     const btn = await screen.findByTestId('billing-tvs-download');
     expect(btn).toBeEnabled();
     hold = true;
-    fireEvent.change(await screen.findByTestId('billing-month'), { target: { value: shiftMonth(CUR_MONTH, -1) } });
+    fireEvent.change(await screen.findByTestId('page-month'), { target: { value: shiftMonth(CUR_MONTH, -1) } });
     expect(await screen.findByTestId('billing-progress-refetching')).toBeInTheDocument();
     expect(screen.getByTestId('billing-tvs-download')).toBeDisabled();
     hold = false;
@@ -789,5 +798,87 @@ describe('BillingProgressCard — Target vs Sales download', () => {
     expect(canDownloadTargetVsSales('GIFSY_STAFF', ['reports:read'])).toBe(false);
     expect(canDownloadTargetVsSales('MIS_USER', ['targets:read'])).toBe(false);
     expect(canDownloadTargetVsSales(null)).toBe(false);
+  });
+});
+
+/* ─── BP27–BP30: the card follows the PAGE month (owner 2026-12-02) ─────────────────────────── */
+
+describe('BillingProgressCard — page month', () => {
+  it('BP27: the card has NO Month select of its own (the page picker drives it)', async () => {
+    mockFetch(() => payload());
+    render(<Harness />);
+    await screen.findByTestId('billing-totals');
+    expect(screen.queryByTestId('billing-month')).not.toBeInTheDocument();
+    expect(screen.queryByRole('combobox', { name: 'Month' })).not.toBeInTheDocument();
+    expect(screen.queryByTestId('billing-monthly-note')).not.toBeInTheDocument();
+  });
+
+  it('BP28: a picked past month is requested for the card, the comparison and the drill-down', async () => {
+    const prev = shiftMonth(CUR_MONTH, -1);
+    const fn = mockFetch(() => payload({ month: prev, monthStatus: 'PAST', daysElapsed: 30, pacePct: 100, paceAsOf: `${prev}-28` }));
+    render(<Harness initialMonth={prev} />);
+    expect(await screen.findByText(`Monthly billing progress — ${monthWords(prev)}`)).toBeInTheDocument();
+    expect(calls(fn, '/api/admin/dashboard/billing-progress?')).toEqual([`/api/admin/dashboard/billing-progress?month=${prev}`]);
+    await waitFor(() => expect(calls(fn, BILLING_COMPARISON_URL).length).toBeGreaterThan(0));
+    expect(new URL(calls(fn, BILLING_COMPARISON_URL)[0], 'http://x').searchParams.get('month')).toBe(prev);
+    fireEvent.click(await screen.findByTestId('billing-bucket-NOT_STARTED'));
+    await waitFor(() => expect(calls(fn, '/api/admin/dashboard/billing-progress/outlets?').length).toBe(1));
+    expect(new URL(calls(fn, '/api/admin/dashboard/billing-progress/outlets?')[0], 'http://x').searchParams.get('month')).toBe(prev);
+  });
+
+  it('BP29: All time → the card asks for the CURRENT month (never "all") and says it is monthly', async () => {
+    const fn = mockFetch(() => payload());
+    render(<Harness initialMonth="all" />);
+    expect(await screen.findByTestId('billing-monthly-note')).toHaveTextContent(
+      `Showing ${monthLabel(CUR_MONTH)} — this card is monthly, so it has no “All time” view.`,
+    );
+    await screen.findByTestId('billing-totals');
+    const reqs = calls(fn, '/api/admin/dashboard/billing-progress?');
+    expect(reqs).toEqual([`/api/admin/dashboard/billing-progress?month=${CUR_MONTH}`]);
+    expect(calls(fn, '/api/admin/dashboard/billing-progress').some((u) => u.includes('month=all'))).toBe(false);
+    expect(screen.getByText(`Monthly billing progress — ${monthWords(CUR_MONTH)}`)).toBeInTheDocument();
+
+    // Back to a real month: the note goes, the card refetches for it.
+    const prev = shiftMonth(CUR_MONTH, -1);
+    fireEvent.change(screen.getByTestId('page-month'), { target: { value: prev } });
+    await waitFor(() => expect(calls(fn, '/api/admin/dashboard/billing-progress?')).toContain(`/api/admin/dashboard/billing-progress?month=${prev}`));
+    expect(screen.queryByTestId('billing-monthly-note')).not.toBeInTheDocument();
+  });
+
+  it('BP29b: current month → All time needs no refetch (same month shown) but the note appears', async () => {
+    const fn = mockFetch(() => payload());
+    render(<Harness />);
+    await screen.findByTestId('billing-totals');
+    fireEvent.change(screen.getByTestId('page-month'), { target: { value: 'all' } });
+    expect(await screen.findByTestId('billing-monthly-note')).toBeInTheDocument();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(calls(fn, '/api/admin/dashboard/billing-progress?')).toHaveLength(1);
+  });
+
+  it('BP30: waits for the page month to be read (monthReady=false → no request yet)', async () => {
+    const fn = mockFetch(() => payload());
+    const { rerender } = render(<Harness monthReady={false} />);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(calls(fn, '/api/admin/dashboard/billing-progress')).toHaveLength(0);
+    rerender(<Harness monthReady />);
+    await waitFor(() => expect(calls(fn, '/api/admin/dashboard/billing-progress?')).toHaveLength(1));
+  });
+
+  it('BP31: a failed refetch for a new month never leaves the old month\'s numbers on screen', async () => {
+    let fail = false;
+    const base = mockFetch(() => payload());
+    const inner = base.getMockImplementation()!;
+    base.mockImplementation(async (url: string) => {
+      if (fail && String(url).startsWith('/api/admin/dashboard/billing-progress?')) {
+        return { ok: false, status: 400, json: async () => ({ message: 'Month is in the future' }) };
+      }
+      return inner(url);
+    });
+    render(<Harness />);
+    await screen.findByTestId('billing-totals');
+    fail = true;
+    fireEvent.change(screen.getByTestId('page-month'), { target: { value: shiftMonth(CUR_MONTH, -2) } });
+    expect(await screen.findByTestId('billing-progress-error')).toHaveTextContent('Month is in the future');
+    expect(screen.queryByTestId('billing-totals')).not.toBeInTheDocument();
   });
 });
