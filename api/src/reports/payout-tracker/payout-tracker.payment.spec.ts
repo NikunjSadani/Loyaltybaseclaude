@@ -74,6 +74,31 @@ describe('prepareTrackerPayment', () => {
     expect(a.fileKey).not.toBe(b.fileKey);
   });
 
+  it('an Exceptions-sheet outlet blocks only when it could lose money (non-zero award or an engine error); zero earners are a note', async () => {
+    jest.spyOn(PayoutTrackerDataService.prototype, 'buildInputWithEngine').mockResolvedValue({
+      input: {
+        ...INPUT,
+        // T0 / T1 / T2: unknown programme "TOT" → the Exceptions sheet. T0 earns nothing (KPI-scope skips only, like
+        // Bajaj's SSS_TOT outlets), T1 earns ₹50, T2 has an engine ERROR row.
+        outlets: [outlet('U1'), outlet('T0', { program: 'TOT', subProgram: 'TOT' }), outlet('T1', { program: 'TOT', subProgram: 'TOT' }), outlet('T2', { program: 'TOT', subProgram: 'TOT' })],
+      },
+      monthly: {
+        ...MONTHLY,
+        rows: [
+          ...MONTHLY.rows,
+          { outletCode: 'T0', kpiCode: 'TOTAL', status: 'SKIP', skipKind: 'KPI_SCOPE' },
+          { outletCode: 'T0', kpiCode: 'ADHO', status: 'OK', awardType: 'PAYOUT', fieldId: 'f_ADHO', payoutRupees: 0 },
+          pay('T1', 'ADHO', 50),
+          { outletCode: 'T2', kpiCode: 'ADHO', status: 'ERROR', reason: 'rule failed' },
+        ],
+      },
+      heldBack: [],
+    });
+    const prep = await prepareTrackerPayment(deps(), 'bajaj', '2026-11', NOW);
+    expect(prep.blockers.map((b) => [b.code, b.kind]).sort()).toEqual([['T1', 'EXCEPTION'], ['T2', 'EXCEPTION']]);
+    expect(prep.notes.ops.some((n) => /1 outlet\(s\) on the Exceptions sheet earn nothing this month.*T0/.test(n))).toBe(true);
+  });
+
   it('names: format from the slug; blocker message lists outlets plainly', () => {
     expect(clientFormatName('bajaj')).toBe('Bajaj');
     expect(clientFormatName('acme-foods')).toBe('Acme Foods');

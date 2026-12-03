@@ -153,9 +153,21 @@ export async function prepareTrackerPayment(
   };
   const pack = await generateTrackerPack(input, now, { paymentFile });
   const retailCodes = pack.rows.retail.map((r) => String(r.cells['Customer Code'] ?? ''));
+  // An Exceptions-sheet outlet (unknown programme, e.g. Bajaj's SSS_TOT "TOT" outlets that no KPI covers) blocks the
+  // payment file ONLY when it could lose money: it has a non-zero engine award (points or ₹) or an engine ERROR row
+  // (amount unknown). An outlet the engine pays nothing (every row skipped / no rule / OK 0) loses nothing by not being
+  // on a sheet → not a blocker; it is listed in the ops notes instead (never silent). Held-back outlets always block
+  // (they are held because of an engine error / mismatch, so their amount is unknown). Owner D1 2026-12-02 / 12-03.
+  const atRisk = new Set<string>();
+  for (const r of monthly.rows) {
+    if (r.status === 'ERROR' || (r.status === 'OK' && (num(r.points) > 0 || num(r.payoutRupees) > 0))) atRisk.add(r.outletCode);
+  }
+  const zeroExceptions = pack.rows.exceptions.filter((x) => !atRisk.has(x.code));
   const blockers: TrackerBlocker[] = [
     ...heldBack.map((h: TrackerHeldOutlet) => ({ code: h.code, name: h.name, programme: h.programme, reasons: h.reasons, kind: 'HELD_BACK' as const })),
-    ...pack.rows.exceptions.map((x) => ({ code: x.code, name: x.name, programme: null, reasons: [x.reason], kind: 'EXCEPTION' as const })),
+    ...pack.rows.exceptions
+      .filter((x) => atRisk.has(x.code))
+      .map((x) => ({ code: x.code, name: x.name, programme: null, reasons: [x.reason], kind: 'EXCEPTION' as const })),
   ];
 
   // Reconciliation (UX-M1): preview ₹ (OK payout rows) → file ₹ (retail Total Payout), every difference named.
@@ -197,7 +209,18 @@ export async function prepareTrackerPayment(
     fileKey: trackerFileKey(monthly.payoutKey, pack),
     release: trackerReleasePreview(monthly, retailCodes),
     reconciliation,
-    notes: { client: all.filter((n) => n.audience === 'client').map((n) => n.text), ops: all.filter((n) => n.audience === 'ops').map((n) => n.text) },
+    notes: {
+      client: all.filter((n) => n.audience === 'client').map((n) => n.text),
+      ops: [
+        ...all.filter((n) => n.audience === 'ops').map((n) => n.text),
+        ...(zeroExceptions.length
+          ? [
+              `${zeroExceptions.length.toLocaleString('en-IN')} outlet(s) on the Exceptions sheet earn nothing this month, so they do not block the payment file: ` +
+                `${zeroExceptions.slice(0, 20).map((x) => `${x.code} (${x.reason})`).join(', ')}${zeroExceptions.length > 20 ? ` … (+${zeroExceptions.length - 20} more)` : ''}`,
+            ]
+          : []),
+      ],
+    },
     fileTotals: {
       retailPayout: filePayout,
       wsPoints: pack.rows.ws.reduce((s, r) => s + num(r.cells['Final Points'] ?? r.cells['Total Points']), 0),

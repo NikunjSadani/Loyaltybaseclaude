@@ -53,7 +53,7 @@ const MONTHLY: ComputePreview = {
   engineDisabled: false, directCreditEnabled: false, ruleVersionsUsed: [{ ruleId: 'r_adho', version: 3 }], sourceKey: 'pe_x', payoutKey: 'pp_nov',
 };
 
-function setup(opts: { trackerRow?: boolean; records?: unknown[]; input?: TrackerInput; heldBack?: TrackerHeldOutlet[]; buildError?: Error } = {}) {
+function setup(opts: { trackerRow?: boolean; records?: unknown[]; input?: TrackerInput; heldBack?: TrackerHeldOutlet[]; buildError?: Error; monthly?: ComputePreview } = {}) {
   const compute = { previewCompute: jest.fn().mockResolvedValue(MONTHLY), refreshImportedMonths: jest.fn().mockResolvedValue(undefined) };
   const settings = { getPointsEngineFlagsUncached: jest.fn().mockResolvedValue({ enabled: true }), getEffectiveSettings: jest.fn() };
   const msg91 = { sendEmail: jest.fn().mockResolvedValue({ skipped: false }) };
@@ -86,7 +86,7 @@ function setup(opts: { trackerRow?: boolean; records?: unknown[]; input?: Tracke
   const ctx = ctxFor(ADMIN, prisma, [[PointsComputeService, compute], [TenantSettingsService, settings], [Msg91Service, msg91]], NOW);
   const build = jest.spyOn(PayoutTrackerDataService.prototype, 'buildInputWithEngine');
   if (opts.buildError) build.mockRejectedValue(opts.buildError);
-  else build.mockResolvedValue({ input: opts.input ?? INPUT, monthly: MONTHLY, heldBack: opts.heldBack ?? [] });
+  else build.mockResolvedValue({ input: opts.input ?? INPUT, monthly: opts.monthly ?? MONTHLY, heldBack: opts.heldBack ?? [] });
   return { ctx, prisma, compute, build, msg91 };
 }
 const params = (raw: Record<string, unknown> = { period: '2026-11' }) => POINTS_PAYOUT_TRACKER_KIND.parseParams(raw, ADMIN);
@@ -164,7 +164,8 @@ describe('points-payout-tracker kind (client-format PAYMENT FILE)', () => {
     await expect(renderKind(POINTS_PAYOUT_TRACKER_KIND, held.ctx, params())).rejects.toThrow(
       'The November 2026 payment file cannot be made while 1 outlet has a data problem — fix it first (a period is paid only once): H1 (Unnati): ADHO (rule Unnati ADHO): engine error',
     );
-    const exc = setup({ input: { ...INPUT, outlets: [outlet('U1'), outlet('X1', { program: 'Mystery' })] } });
+    // X1 (unknown programme → Exceptions sheet) EARNS ₹70 in the engine → it would lose money → blocks.
+    const exc = setup({ input: { ...INPUT, outlets: [outlet('U1'), outlet('X1', { program: 'Mystery' })] }, monthly: { ...MONTHLY, rows: [...MONTHLY.rows, pay('X1', 'ADHO', 70)] } });
     await expect(renderKind(POINTS_PAYOUT_TRACKER_KIND, exc.ctx, params())).rejects.toThrow(/1 outlet has a data problem .* X1: /);
     expect(releaseCreates(held)).toHaveLength(0);
     expect(releaseCreates(exc)).toHaveLength(0);
