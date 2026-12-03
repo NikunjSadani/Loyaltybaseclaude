@@ -106,7 +106,10 @@ describe('createXlsxStreamWriter — a destination that goes away never hangs th
     for (let i = 0; i < 200_000 && !blocked; i++) {
       const p = s.addRow([i, 'x'.repeat(200)]);
       const settled = await Promise.race([p.then(() => true), new Promise<false>((r) => setTimeout(() => r(false), 50))]);
-      if (!settled) blocked = p;
+      // Under full-suite load a write can be merely SLOW (>50 ms) without waiting on backpressure — it then resolves after
+      // the destroy and the test flaked. Only treat it as blocked when the destination really needs a drain.
+      if (!settled && dest.writableNeedDrain) blocked = p;
+      else if (!settled) await p;
       written++;
     }
     return { blocked: blocked!, written };
