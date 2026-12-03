@@ -447,11 +447,13 @@ describe('PayoutTrackerDataService.buildInput', () => {
     expect(notesOf(out, 'ops', ' ')).toMatch(/ADHO.*S1/);
   });
 
-  it('B3: the Unnati visibility part is identified from the RULE inputs, not from row.visibility', async () => {
+  it('B3: Unnati TOTAL fills the Visibility Payout column even when the rule no longer reads visibility (owner 2026-12-03)', async () => {
     const w = baseWorld();
-    // A plain TOTAL rule that happens to carry visibility facts is still refused (rule does not read visibility).
-    w.monthly = preview([row('U1', 'TOTAL', { payoutRupees: 300, ruleId: 'R-PLAIN', ruleVersion: 2, visibility: { approvedWindows: 1, approved: 1, windows: 1, inScope: 1, scope: 'IN_SCOPE', waitingWindows: 0, openWindows: 0, excludedApprovals: { olderFrequency: 0, notInProgramme: 0 }, note: '' } })]);
-    expectHeld(await only(w), 'U1', 'Unnati', /TOTAL.*does not read visibility/);
+    // Bajaj prod Unnati TOTAL v4 (visibility gate removed 2026-12-02): a plain TOTAL rule → still the Visibility Payout part.
+    w.monthly = preview([row('U1', 'TOTAL', { payoutRupees: 500, ruleId: 'R-PLAIN', ruleVersion: 4 })]);
+    const out = await only(w);
+    expect(out.outlets.find((o) => o.code === 'U1')!.payout).toMatchObject({ VISIBILITY: { amount: 500, reason: null } });
+    expect(notesOf(out, 'ops', ' ')).not.toMatch(/held back/i);
   });
 
   it('SAMT: an OK PAYING row on a KPI other than TOTAL / LINES holds the outlet back (KPI + rule in the ops note)', async () => {
@@ -480,10 +482,11 @@ describe('PayoutTrackerDataService.buildInput', () => {
     }
   });
 
-  it('B3: an Unnati TOTAL row with no rule identity holds the outlet back', async () => {
+  it('B3: an Unnati TOTAL row always lands in the Visibility Payout column (rule identity no longer needed)', async () => {
     const w = baseWorld();
     w.monthly = preview([row('U1', 'TOTAL', { payoutRupees: 300 })]);
-    expectHeld(await only(w), 'U1', 'Unnati', /TOTAL.*could not be identified/);
+    const out = await only(w);
+    expect(out.outlets.find((o) => o.code === 'U1')!.payout).toMatchObject({ VISIBILITY: { amount: 300, reason: null } });
   });
 
   it('B3: a rule that reads visibility but got no visibility data holds back those outlets (rule named); others still go out', async () => {
