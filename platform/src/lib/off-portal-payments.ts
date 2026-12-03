@@ -89,7 +89,16 @@ export interface OffPortalPayment {
   period: string;
   narration: string | null;
   tdsSection: '194R' | '194C';
-  tdsMethodology: string;
+  /**
+   * B5a (owner-approved 2026-11-30): null = "TDS method not yet recorded" — scratch-card prizes recorded by the scratch
+   * payout import; counted in the 194R base + threshold like incentive cash, whose 194R figure is the client-borne
+   * (gross-up) amount under the current formula.
+   */
+  tdsMethodology: 'DEDUCT' | 'GROSS_UP' | string | null;
+  /** Present (true) only on a method-pending row. */
+  tdsMethodPending?: true;
+  /** The API's plain words for a method-pending row. */
+  tdsMethodLabel?: string;
   flags: string[];
   replacesTdsEntry: boolean;
   voidedAt: string | null;
@@ -155,9 +164,19 @@ export const CATEGORY_SHORT: Record<string, string> = {
   BEFORE_FUND_OPENING: 'Before fund opening',
   GIFT_NO_AGENCY_FEE: 'No agency fee — gift',
   TDS_NOT_WITHHELD: 'TDS not withheld',
+  // B5a: flags written only by the scratch-card payout import (never upload warnings).
+  SCRATCH_PRIZE: 'Scratch prize',
+  TDS_METHOD_PENDING: 'TDS method not yet recorded',
 };
 
 export const categoryShort = (c: string): string => CATEGORY_SHORT[c] ?? c;
+
+/**
+ * Register "TDS" cell wording. B5a: null = "TDS method not yet recorded" (scratch prizes) → never shown as gross-up; every row
+ * with a method keeps its exact wording ('Deduct' / 'Gross-up').
+ */
+export const tdsMethodShort = (m: string | null | undefined): string =>
+  m == null ? 'Method not yet recorded' : m === 'DEDUCT' ? 'Deduct' : 'Gross-up';
 
 export const STREAM_LABEL: Record<OffPortalStream, string> = { INCENTIVE: 'Incentive', VISIBILITY: 'Visibility' };
 export const MODE_LABEL: Record<OffPortalMode, string> = { CASH: 'Cash', GIFT: 'Gift' };

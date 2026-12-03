@@ -80,6 +80,7 @@ import {
   openCredits194RUsability,
   currentRetailerKeys,
   creditUnusableReason,
+  isTdsMethodPending,
   type Reversed194RItem,
   type OffPortal194RItem,
   type Bases194R,
@@ -319,6 +320,13 @@ export interface TdsRow194R {
   offPortalNotWithheldPaise?: bigint;
   /** The TDS on offPortalNotWithheldPaise that is due and never withheld (0 below the threshold). */
   offPortalShortfallTdsPaise?: bigint;
+  /**
+   * B5a ⚠️P (owner-approved 2026-11-30, OQ-20 A): …of offPortalPaidPaise, scratch-card prizes whose TDS method is PENDING
+   * not yet recorded (`tdsMethodology` NULL). Counted in the base + threshold like any incentive cash; the 194R figure
+   * for them is the client-borne (gross-up) amount under the current formula (liability194R never reads the method).
+   * Absent when none.
+   */
+  offPortalMethodPendingPaise?: bigint;
 }
 
 /**
@@ -379,6 +387,9 @@ export interface TdsSummary194R {
   totalOffPortalNotWithheldPaise?: bigint;
   totalOffPortalShortfallTdsPaise?: bigint;
   offPortalNotWithheldRetailerCount?: number;
+  /** B5a: Σ offPortalMethodPendingPaise + how many rows have any (present only when the FY has a pending row). */
+  totalOffPortalMethodPendingPaise?: bigint;
+  offPortalMethodPendingRetailerCount?: number;
   totalBasePaise: bigint;
   totalLiabilityPaise: bigint;
   totalDepositedPaise: bigint;
@@ -529,6 +540,13 @@ export class TdsService {
               totalOffPortalNotWithheldPaise: rows.reduce((s, r) => s + (r.offPortalNotWithheldPaise ?? 0n), 0n),
               totalOffPortalShortfallTdsPaise: rows.reduce((s, r) => s + (r.offPortalShortfallTdsPaise ?? 0n), 0n),
               offPortalNotWithheldRetailerCount: rows.filter((r) => (r.offPortalNotWithheldPaise ?? 0n) > 0n).length,
+            }
+          : {}),
+        // B5a: scratch prizes with the TDS method pending — only when there are any (every other summary is unchanged).
+        ...(rows.some((r) => r.offPortalMethodPendingPaise)
+          ? {
+              totalOffPortalMethodPendingPaise: rows.reduce((s, r) => s + (r.offPortalMethodPendingPaise ?? 0n), 0n),
+              offPortalMethodPendingRetailerCount: rows.filter((r) => (r.offPortalMethodPendingPaise ?? 0n) > 0n).length,
             }
           : {}),
       },
@@ -696,6 +714,21 @@ export class TdsService {
         notes.push(
           `Includes ${formatINR(paid)} paid off-portal in full (${op.length} payment${op.length === 1 ? '' : 's'}, off-portal payments register) — no TDS was withheld on it.`,
         );
+        // B5a ⚠️P (owner-approved 2026-11-30, OQ-20 A): scratch-card prizes whose TDS method is not yet recorded (NULL).
+        // They are in the base + threshold (cash bucket) exactly like incentive cash, whose 194R figure is always the
+        // client-borne (gross-up) amount — liability194R never reads the row's method, so the figure is NOT provisional.
+        // The figure is mentioned only when there is one (liability > 0). No pending item → no note, no field → the row
+        // is unchanged.
+        const pendingPaise = op.filter((i) => i.methodPending).reduce((s, i) => s + i.amountPaise, 0n);
+        if (pendingPaise > 0n) {
+          r.offPortalMethodPendingPaise = pendingPaise;
+          notes.push(
+            r.liabilityPaise > 0n
+              ? `${formatINR(pendingPaise)} of it is scratch-card prizes. TDS method not yet recorded for this scratch prize — ` +
+                  'the figure shown is the client-borne (gross-up) amount under the current formula.'
+              : `${formatINR(pendingPaise)} of it is scratch-card prizes — TDS method not yet recorded.`,
+          );
+        }
         if (notWithheld > 0n) {
           r.offPortalNotWithheldPaise = notWithheld;
           // Owner 2026-11-26: off-portal amounts count toward the threshold but are NEVER withheld from later portal
@@ -1093,12 +1126,25 @@ export class TdsService {
     {
       // `offPortalPayment` is absent only on narrow unit-test fakes; the real client always has it.
       const delegate = (this.prisma as Partial<PrismaService>).offPortalPayment;
-      const op = delegate
+      const opRead = delegate
         ? await delegate.findMany({
             where: { voidedAt: null, tdsSection: 'SEC_194C', period: { gte: startPeriod, lte: endPeriod } },
-            select: { clientId: true, outletCode: true, outletCodeKey: true, panNumber: true, amountPaise: true, tdsMethodology: true },
+            select: { id: true, clientId: true, outletCode: true, outletCodeKey: true, panNumber: true, amountPaise: true, tdsMethodology: true },
           })
         : [];
+      // B5a ⚠️P guard: "TDS method pending" (NULL) exists only on 194R scratch prizes — the DB CHECK
+      // off_portal_payments_method_pending_scope forbids it on 194C. Should one ever appear the report FAILS CLOSED and
+      // loud, naming the ids: skipping it would disagree with the engine's 194C threshold reads (which count every live
+      // 194C row), and counting it would guess a method. Every row with a method never reaches this branch.
+      const pending194C = opRead.filter((p) => isTdsMethodPending(p.tdsMethodology));
+      if (pending194C.length) {
+        const ids = pending194C.map((p) => p.id).join(', ');
+        this.logger.error(`194C report refused: ${pending194C.length} off-portal payment(s) with no TDS method (the method_pending_scope CHECK should forbid this): ${ids}`);
+        throw new InternalServerErrorException(
+          `a 194C register row has no TDS method — this should be impossible; fix the row before running the report (off-portal payment id${pending194C.length === 1 ? '' : 's'}: ${ids}).`,
+        );
+      }
+      const op = opRead.filter((p): p is typeof p & { tdsMethodology: TdsMethodology } => !isTdsMethodPending(p.tdsMethodology));
       if (op.length) {
         const entityTypes = await this.entityTypesByPan(op.filter((p) => !isNoPanCell(p.panNumber)).map((p) => p.panNumber!));
         const portalCode = new Map<string, string>();
@@ -2172,6 +2218,8 @@ export class TdsService {
     const totalDeposited = rows.reduce((s, r) => s + r.depositedPaise, 0n);
     // Nets the "Earlier no-PAN deposits" row against the total (see summariseRows).
     const totalOutstanding = summariseRows(rows).totalOutstandingPaise;
+    const pendingPaise = rows.reduce((s, r) => s + (r.offPortalMethodPendingPaise ?? 0n), 0n);
+    const pendingRetailers = rows.filter((r) => (r.offPortalMethodPendingPaise ?? 0n) > 0n).length;
 
     const summaryRows = [
       {
@@ -2202,6 +2250,14 @@ export class TdsService {
       // workbook is unchanged).
       ...(importedNote
         ? [{ 'Field': 'Imported (vendor) payouts', 'Value': `${importedNote} — liability only, nothing was withheld` }]
+        : []),
+      // B5a ⚠️P: scratch prizes whose TDS method is not yet recorded — only when there are any (else the workbook is
+      // unchanged, row for row).
+      ...(pendingPaise > 0n
+        ? [{
+            'Field': 'Scratch prizes with TDS method not yet recorded (₹)',
+            'Value': `${formatINR(pendingPaise)} across ${pendingRetailers} retailer${pendingRetailers === 1 ? '' : 's'} — included in the amount paid and TDS amount above`,
+          }]
         : []),
     ];
 

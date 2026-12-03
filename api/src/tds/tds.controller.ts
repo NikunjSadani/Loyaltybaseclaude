@@ -326,6 +326,8 @@ function serializeRow194R(r: import('./tds.service').TdsRow194R) {
     ...(r.offPortalPaidPaise !== undefined ? { offPortalPaidPaise: r.offPortalPaidPaise.toString() } : {}),
     ...(r.offPortalNotWithheldPaise !== undefined ? { offPortalNotWithheldPaise: r.offPortalNotWithheldPaise.toString() } : {}),
     ...(r.offPortalShortfallTdsPaise !== undefined ? { offPortalShortfallTdsPaise: r.offPortalShortfallTdsPaise.toString() } : {}),
+    // B5a: scratch prizes whose TDS method is not yet recorded on this row — only when there are any.
+    ...(r.offPortalMethodPendingPaise !== undefined ? { offPortalMethodPendingPaise: r.offPortalMethodPendingPaise.toString() } : {}),
   };
 }
 
@@ -392,6 +394,13 @@ function serializeSummary194R(s: import('./tds.service').TdsSummary194R) {
           totalOffPortalNotWithheldPaise: (s.totalOffPortalNotWithheldPaise ?? 0n).toString(),
           totalOffPortalShortfallTdsPaise: (s.totalOffPortalShortfallTdsPaise ?? 0n).toString(),
           offPortalNotWithheldRetailerCount: s.offPortalNotWithheldRetailerCount ?? 0,
+        }
+      : {}),
+    // B5a: scratch prizes whose TDS method is not yet recorded — only when there are any.
+    ...(s.totalOffPortalMethodPendingPaise !== undefined
+      ? {
+          totalOffPortalMethodPendingPaise: s.totalOffPortalMethodPendingPaise.toString(),
+          offPortalMethodPendingRetailerCount: s.offPortalMethodPendingRetailerCount ?? 0,
         }
       : {}),
   };

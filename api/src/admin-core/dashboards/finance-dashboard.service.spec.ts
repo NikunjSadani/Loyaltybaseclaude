@@ -203,6 +203,25 @@ describe('FinanceDashboardService', () => {
     // OFF / not in this FY → no key at all (the C1 tests above assert the exact 3-field tile).
   });
 
+  it('B5a: 194R tile says the scratch prizes with TDS method not yet recorded ONLY when there are any (> 0)', async () => {
+    const base = (await mockTds.report194R()) as { summary: Record<string, unknown> };
+    const none = await service.finance(admin);
+    expect(none.tds.sec194R).not.toHaveProperty('methodPendingNote');
+    expect(none.tds.sec194R).not.toHaveProperty('methodPendingRupees');
+    primeDefaults();
+    mockTds.report194R.mockResolvedValueOnce({ ...base, summary: { ...base.summary, totalOffPortalMethodPendingPaise: 0n, offPortalMethodPendingRetailerCount: 0 } });
+    const zero = await service.finance(admin);
+    expect(zero.tds.sec194R).not.toHaveProperty('methodPendingNote');
+    primeDefaults();
+    mockTds.report194R.mockResolvedValueOnce({ ...base, summary: { ...base.summary, totalOffPortalMethodPendingPaise: 25_000_00n, offPortalMethodPendingRetailerCount: 2 } });
+    const on = await service.finance(admin);
+    expect(on.tds.sec194R).toMatchObject({
+      liabilityRupees: 10_000,
+      methodPendingRupees: 25_000,
+      methodPendingNote: 'Includes ₹25,000.00 scratch prizes across 2 retailers (TDS method not yet recorded).',
+    });
+  });
+
   it('fund block = the fund reconciliation engine for the caller’s (assumed) tenant, in ₹', async () => {
     const out = await service.finance(assumedGifsy);
     expect(out.fund).toEqual({

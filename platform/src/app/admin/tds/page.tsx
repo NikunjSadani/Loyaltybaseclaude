@@ -110,6 +110,9 @@ interface Tds194RResponse {
     totalOffPortalNotWithheldPaise?: number | string;
     totalOffPortalShortfallTdsPaise?: number | string;
     offPortalNotWithheldRetailerCount?: number;
+    /** B5a: scratch prizes whose TDS method is not yet recorded (only when there are any) — inside the liability. */
+    totalOffPortalMethodPendingPaise?: number | string;
+    offPortalMethodPendingRetailerCount?: number;
   };
   rows: Tds194RRow[];
 }
@@ -829,6 +832,19 @@ export default function AdminTdsPage() {
                 </div>
               )}
             </div>
+          )}
+          {r194 && p(r194.summary.totalOffPortalMethodPendingPaise ?? 0) > 0 && (
+            <p
+              data-testid="r194-method-pending"
+              role="note"
+              className="flex items-start gap-2 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2"
+            >
+              <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" aria-hidden />
+              <span>
+                Scratch prizes with TDS method not yet recorded: {formatINR(p(r194.summary.totalOffPortalMethodPendingPaise))} across{' '}
+                {r194.summary.offPortalMethodPendingRetailerCount ?? 0} retailer{(r194.summary.offPortalMethodPendingRetailerCount ?? 0) === 1 ? '' : 's'} — included in the liability above.
+              </span>
+            </p>
           )}
 
           {/* Liability table */}

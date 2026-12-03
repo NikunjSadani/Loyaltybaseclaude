@@ -17,6 +17,7 @@ import { DownloadActionStatus } from '@/components/exports/download-action-statu
 import { formatISTDate, formatISTDateTime } from '@/lib/ist-date';
 import {
   categoryShort,
+  tdsMethodShort,
   formatPaiseString,
   MODE_LABEL,
   offPortalApi,
@@ -242,7 +243,7 @@ export default function OffPortalPaymentsPage() {
                           {r.upiId && <div>{r.upiId}</div>}
                         </td>
                         <td className="px-3 py-2 whitespace-nowrap">
-                          {r.tdsSection} · {r.tdsMethodology === 'DEDUCT' ? 'Deduct' : 'Gross-up'}
+                          <span data-testid="opp-tds-cell" title={r.tdsMethodPending ? r.tdsMethodLabel : undefined}>{r.tdsSection} · {tdsMethodShort(r.tdsMethodology)}</span>
                           {r.replacesTdsEntry && <div className="text-gray-500">replaces an earlier TDS entry</div>}
                         </td>
                         <td className="px-3 py-2">

@@ -33,7 +33,7 @@ import { buildXlsx } from '../common/xlsx';
 import { formatINR } from '../common/money';
 import { financialYear, fyLabelForPeriod } from '../tds/tds.helpers';
 import { clientHasOffPortalPayments, invalidateOffPortalPresence } from './off-portal-presence';
-import { isNoPanCell, isNoPanKey, normalisePan, offPortalNoPanKey, retailerKeyOfLedgerPan } from '../tds/tds-194r.shared';
+import { isNoPanCell, isNoPanKey, isTdsMethodPending, normalisePan, offPortalNoPanKey, retailerKeyOfLedgerPan } from '../tds/tds-194r.shared';
 import {
   buildOffPortalTemplate,
   duplicateKey,
@@ -100,6 +100,256 @@ export const OFF_PORTAL_CATEGORY_LABEL: Record<OffPortalCategory, string> = {
     'but NO TDS is ever withheld for them from later portal payouts: visibility TDS on them (with a PAN) is reported as a SHORTFALL; ' +
     'incentive / gift TDS is borne by the client (194R liability); 194C without a PAN is recovered from the client with the outlet\'s next portal payment (not a shortfall)',
 };
+
+/**
+ * B5a ⚠️P (owner-approved 2026-11-30, SCRATCH-CARD-MODULE-DESIGN.md §6A.4): flags written ONLY by the scratch-card
+ * 194R recorder (never by the register's own upload — they are NOT upload warning categories, never acknowledged, never
+ * counted in a preview). Additive labels: every existing row's flags and their labels are unchanged.
+ */
+export const OFF_PORTAL_SYSTEM_FLAGS = ['SCRATCH_PRIZE', 'TDS_METHOD_PENDING'] as const;
+export type OffPortalSystemFlag = (typeof OFF_PORTAL_SYSTEM_FLAGS)[number];
+export type OffPortalFlag = OffPortalCategory | OffPortalSystemFlag;
+
+export const OFF_PORTAL_SYSTEM_FLAG_LABEL: Record<OffPortalSystemFlag, string> = {
+  SCRATCH_PRIZE: 'Scratch-card prize — paid by Gifsy and recorded here automatically by the scratch-card payout import',
+  TDS_METHOD_PENDING:
+    'TDS method not yet recorded for this scratch prize — counted in the 194R base and threshold like any incentive cash; ' +
+    'any 194R TDS figure shown for it is the client-borne (gross-up) amount under the current formula',
+};
+
+/** Every flag's label (upload categories + scratch system flags) — for the register list / export. */
+export const OFF_PORTAL_FLAG_LABEL: Record<OffPortalFlag, string> = { ...OFF_PORTAL_CATEGORY_LABEL, ...OFF_PORTAL_SYSTEM_FLAG_LABEL };
+
+export { isTdsMethodPending };
+/** Register list wording for a pending row (design §6A.4). */
+export const TDS_METHOD_PENDING_LIST_LABEL = 'TDS method not yet recorded (scratch prize)';
+/**
+ * Register export "TDS method" wording for a pending row (OQ-20 A). The 194R figure for incentive cash is always the
+ * client-borne (gross-up) amount — liability194R never reads the row's method — so it is not "provisional".
+ */
+export const TDS_METHOD_PENDING_EXPORT_LABEL = 'Method not yet recorded (gross-up figure)';
+
+/** A portal outlet of the client matched case-insensitively on its code (with its owner, for PAN / payee resolution). */
+export interface PortalOutletMatch {
+  outletCode: string;
+  name: string;
+  partner: { id: string; panNumber: string | null; businessName: string | null; ownerName: string | null } | null;
+}
+
+/**
+ * B5a (extracted from `analyse()`, behaviour-preserving): the client's portal outlets for these outlet keys
+ * (`outletKeyOf` spelling), case-insensitive on the code, grouped by key. More than one match for a key = codes that
+ * differ only in case (the caller refuses such a row). Reused by the scratch-card 194R recorder.
+ */
+export async function resolvePortalOutlets(db: Prisma.TransactionClient, clientId: string, outletKeys: string[]): Promise<Map<string, PortalOutletMatch[]>> {
+  const outletsByKey = new Map<string, PortalOutletMatch[]>();
+  for (const part of chunks(outletKeys)) {
+    const found = await db.outlet.findMany({
+      where: { clientId, outletCode: { in: part, mode: 'insensitive' } },
+      select: { outletCode: true, name: true, partner: { select: { id: true, panNumber: true, businessName: true, ownerName: true } } },
+    });
+    for (const o of found) {
+      const k = outletKeyOf(o.outletCode);
+      const list = outletsByKey.get(k) ?? [];
+      list.push(o);
+      outletsByKey.set(k, list);
+    }
+  }
+  return outletsByKey;
+}
+
+/** The void reason rule (register wording) — checked by `void()` AND inside `voidOffPortalPaymentTx`. */
+function validVoidReason(reasonRaw: string | null | undefined): string {
+  const reason = (reasonRaw ?? '').trim();
+  if (reason.length < 5) throw new BadRequestException('Give a reason for voiding (at least 5 characters).');
+  if (reason.length > 500) throw new BadRequestException('Reason is longer than 500 characters.');
+  return reason;
+}
+
+type DeductionRow = { panNumber: string | null; tdsDeductedThisPaise: bigint };
+
+/**
+ * B5a: the FY TdsDeductionEntry rows a BULK void needs, read ONCE (see `prefetchVoidTdsDeductions`) instead of once per
+ * void. Coverage is explicit: a void uses the set only for a (section, FY[, PAN]) it was built for, for the SAME client —
+ * anything else falls back to the row's own read (never a silent "nothing withheld").
+ */
+export interface PrefetchedVoidTdsDeductions {
+  clientId: string;
+  /** 194R FY label → that client's SEC_194R rows for the FY (exactly the per-void query). */
+  r194ByFy: Map<string, DeductionRow[]>;
+  /** `${fyLabel}|${normalised PAN}` → SEC_194C rows for that PAN + FY, any client (exactly the per-void query). */
+  c194ByFyPan: Map<string, DeductionRow[]>;
+}
+
+/** Reads, once, every FY deduction row the voids of these payments will look at (same filters as the per-void read). */
+export async function prefetchVoidTdsDeductions(
+  db: Prisma.TransactionClient,
+  clientId: string,
+  payments: Array<{ tdsSection: TdsSection | string; paymentDate: Date; period: string; panNumber: string | null }>,
+): Promise<PrefetchedVoidTdsDeductions> {
+  const out: PrefetchedVoidTdsDeductions = { clientId, r194ByFy: new Map(), c194ByFyPan: new Map() };
+  const fys194R = [...new Set(payments.filter((p) => p.tdsSection === 'SEC_194R').map((p) => financialYear(p.paymentDate).fyLabel))];
+  for (const fyLabel of fys194R) {
+    out.r194ByFy.set(
+      fyLabel,
+      await db.tdsDeductionEntry.findMany({ where: { clientId, section: 'SEC_194R', fyLabel }, select: { panNumber: true, tdsDeductedThisPaise: true } }),
+    );
+  }
+  const pans194CByFy = new Map<string, Set<string>>();
+  for (const p of payments) {
+    if (p.tdsSection === 'SEC_194R' || !p.panNumber) continue;
+    const fy = fyLabelForPeriod(p.period);
+    const set = pans194CByFy.get(fy) ?? new Set<string>();
+    set.add(normalisePan(p.panNumber));
+    pans194CByFy.set(fy, set);
+  }
+  for (const [fyLabel, pans] of pans194CByFy) {
+    for (const pan of pans) out.c194ByFyPan.set(`${fyLabel}|${pan}`, []);
+    for (const part of chunks([...pans])) {
+      const rows = await db.tdsDeductionEntry.findMany({
+        where: { section: 'SEC_194C', fyLabel, panNumber: { in: part, mode: 'insensitive' } },
+        select: { panNumber: true, tdsDeductedThisPaise: true },
+      });
+      for (const r of rows) out.c194ByFyPan.get(`${fyLabel}|${normalisePan(r.panNumber)}`)?.push(r);
+    }
+  }
+  return out;
+}
+
+export interface VoidOffPortalOptions {
+  /**
+   * true → an already-void row is a RESULT (`{ voided: false, alreadyVoided: { voidedAt, voidedById, voidReason } }`),
+   * not a ConflictException; nothing is written. Default (the register's own void): throw Conflict, as before.
+   */
+  alreadyVoidedOk?: boolean;
+  /** A bulk caller's FY deduction set (`prefetchVoidTdsDeductions`) — default: the per-void read, as before. */
+  prefetchedDeductions?: PrefetchedVoidTdsDeductions;
+}
+export type VoidOffPortalDone = { voided: true; id: string; voidedAt: string; message: string };
+export type VoidOffPortalAlready = { voided: false; alreadyVoided: { voidedAt: string; voidedById: string | null; voidReason: string | null } };
+
+/**
+ * B5a (extracted from `void()`, behaviour-preserving): voids ONE live off-portal payment INSIDE the caller's
+ * transaction — same reason rule, same "TDS already withheld" lookup, same conditional update, same AuditLog
+ * `OFF_PORTAL_PAYMENT`, same message. The caller checks the actor's rights. Reused by the scratch-card bank-return
+ * reversal. Throws BadRequest (reason), NotFound (not this client's / no such row) or — unless `alreadyVoidedOk` —
+ * Conflict (already void).
+ */
+export async function voidOffPortalPaymentTx(
+  tx: Prisma.TransactionClient,
+  args: { clientId: string; id: string; actorId: string; reason: string },
+  opts?: VoidOffPortalOptions & { alreadyVoidedOk?: false },
+): Promise<{ id: string; voidedAt: string; message: string }>;
+export async function voidOffPortalPaymentTx(
+  tx: Prisma.TransactionClient,
+  args: { clientId: string; id: string; actorId: string; reason: string },
+  opts: VoidOffPortalOptions & { alreadyVoidedOk: true },
+): Promise<VoidOffPortalDone | VoidOffPortalAlready>;
+export async function voidOffPortalPaymentTx(
+  tx: Prisma.TransactionClient,
+  args: { clientId: string; id: string; actorId: string; reason: string },
+  opts: VoidOffPortalOptions = {},
+): Promise<{ id: string; voidedAt: string; message: string } | VoidOffPortalAlready> {
+  const { clientId, id, actorId } = args;
+  const reason = validVoidReason(args.reason);
+  const alreadyVoided = async (): Promise<VoidOffPortalAlready> => {
+    const v = await tx.offPortalPayment.findFirst({ where: { id, clientId }, select: { voidedAt: true, voidedById: true, voidReason: true } });
+    if (!v?.voidedAt) throw new ConflictException('This off-portal payment is already void.');
+    return { voided: false, alreadyVoided: { voidedAt: v.voidedAt.toISOString(), voidedById: v.voidedById, voidReason: v.voidReason } };
+  };
+  const p = await tx.offPortalPayment.findFirst({
+    where: { id, clientId },
+    select: {
+      id: true, voidedAt: true, amountPaise: true, paymentDate: true, outletCode: true, uploadId: true, supersedesOffPlatformEntryId: true,
+      panNumber: true, tdsSection: true, outletCodeKey: true, period: true,
+    },
+  });
+  if (!p) throw new NotFoundException('Off-portal payment not found.');
+  if (p.voidedAt) {
+    if (opts.alreadyVoidedOk) return alreadyVoided();
+    throw new ConflictException('This off-portal payment is already void.');
+  }
+  const pre = opts.prefetchedDeductions?.clientId === clientId ? opts.prefetchedDeductions : undefined;
+  // TDS already WITHHELD (on portal payouts) from the SAME payee key in the same FY — matched exactly as the ledger
+  // keys it (retailerKeyOfLedgerPan; 194R per client by payment-date FY, 194C per PAN by payout-period FY). Off-portal
+  // amounts never drive withholding, so the void never "gives back" TDS; it can lower the year's TDS due, which the
+  // next payout run nets against what was already withheld. Said, never silent.
+  let withheldPaise = 0n;
+  if (p.tdsSection === 'SEC_194R') {
+    let key = p.panNumber ? normalisePan(p.panNumber) : null;
+    if (!key) {
+      const o = await tx.outlet.findFirst({
+        where: { clientId, outletCode: { equals: p.outletCodeKey, mode: 'insensitive' } },
+        select: { outletCode: true, partnerId: true },
+      });
+      key = offPortalNoPanKey(clientId, p.outletCode, o);
+    }
+    const fyLabel = financialYear(p.paymentDate).fyLabel;
+    const rows: DeductionRow[] =
+      pre?.r194ByFy.get(fyLabel) ??
+      (await tx.tdsDeductionEntry.findMany({
+        where: { clientId, section: 'SEC_194R', fyLabel },
+        select: { panNumber: true, tdsDeductedThisPaise: true },
+      }));
+    for (const r of rows) if (r.panNumber?.trim() && retailerKeyOfLedgerPan(r.panNumber) === key) withheldPaise += r.tdsDeductedThisPaise;
+  } else if (p.panNumber) {
+    const pan = normalisePan(p.panNumber);
+    const fyLabel = fyLabelForPeriod(p.period);
+    const rows: DeductionRow[] =
+      pre?.c194ByFyPan.get(`${fyLabel}|${pan}`) ??
+      (await tx.tdsDeductionEntry.findMany({
+        where: { section: 'SEC_194C', fyLabel, panNumber: { equals: pan, mode: 'insensitive' } },
+        select: { panNumber: true, tdsDeductedThisPaise: true },
+      }));
+    for (const r of rows) if (r.panNumber && normalisePan(r.panNumber) === pan) withheldPaise += r.tdsDeductedThisPaise;
+  }
+  const withheld = withheldPaise > 0n;
+  const now = new Date();
+  const res = await tx.offPortalPayment.updateMany({
+    where: { id, clientId, voidedAt: null },
+    data: { voidedAt: now, voidedById: actorId, voidReason: reason },
+  });
+  if (res.count !== 1) {
+    // Voided concurrently between the read and the write.
+    if (opts.alreadyVoidedOk) return alreadyVoided();
+    throw new ConflictException('This off-portal payment is already void.');
+  }
+  await tx.auditLog.create({
+    data: {
+      action: 'UPDATE',
+      entityType: 'OFF_PORTAL_PAYMENT',
+      entityId: p.id,
+      actorId,
+      oldValues: { voidedAt: null },
+      newValues: {
+        clientId,
+        tdsWithheldThisFyPaise: withheldPaise.toString(),
+        voidedAt: now.toISOString(),
+        reason,
+        amountPaise: p.amountPaise.toString(),
+        paymentDate: istDateKey(p.paymentDate),
+        uploadId: p.uploadId,
+        releasedOffPlatformEntryId: p.supersedesOffPlatformEntryId,
+      },
+      metadata: { action: 'off_portal_payment_void' },
+    },
+  });
+  return {
+    // The discriminant only for a caller that asked for the discriminated result — the default shape is unchanged.
+    ...(opts.alreadyVoidedOk ? { voided: true as const } : {}),
+    id: p.id,
+    voidedAt: now.toISOString(),
+    message:
+      `Voided ${formatINR(p.amountPaise)} paid on ${istDateKey(p.paymentDate)}: it no longer counts in TDS, payout history or the payments report; ` +
+      'Fund Reconciliation shows it returned today.' +
+      (p.supersedesOffPlatformEntryId ? ' The earlier TDS off-platform entry it replaced counts again.' : '') +
+      (withheld
+        ? ` NOTE: ${formatINR(withheldPaise)} TDS was already withheld (${p.tdsSection === 'SEC_194R' ? '194R' : '194C'}) from this payee's portal payouts this financial year — it stays deposited. ` +
+          "This void can lower the year's TDS due (e.g. back below the threshold): the next payout run nets that against what was already withheld, " +
+          'and any part that is never needed is flagged as "TDS taken in excess" in the TDS report (no automatic refund).'
+        : ''),
+  };
+}
 
 /** Owner decision 2026-11-26: a gross-up client's visibility (194C, TDS paid on top) must go through the portal. */
 export const GROSS_UP_194C_REFUSED =
@@ -215,20 +465,8 @@ export class OffPortalPaymentsService {
     const invalid = [...parsed.invalid];
     const keys = [...new Set(parsed.rows.map((r) => r.outletKey))];
 
-    // Portal outlets of THIS client, case-insensitive on the code.
-    const outletsByKey = new Map<string, Array<{ outletCode: string; name: string; partner: { id: string; panNumber: string | null; businessName: string | null; ownerName: string | null } | null }>>();
-    for (const part of chunks(keys)) {
-      const found = await db.outlet.findMany({
-        where: { clientId, outletCode: { in: part, mode: 'insensitive' } },
-        select: { outletCode: true, name: true, partner: { select: { id: true, panNumber: true, businessName: true, ownerName: true } } },
-      });
-      for (const o of found) {
-        const k = outletKeyOf(o.outletCode);
-        const list = outletsByKey.get(k) ?? [];
-        list.push(o);
-        outletsByKey.set(k, list);
-      }
-    }
+    // Portal outlets of THIS client, case-insensitive on the code (B5a: the shared, extracted resolver).
+    const outletsByKey = await resolvePortalOutlets(db, clientId, keys);
 
     // Already-recorded (live) payments for these outlets → duplicate keys.
     const existing = new Map<string, string>();
@@ -727,87 +965,10 @@ export class OffPortalPaymentsService {
 
   async void(user: JwtPayload, id: string, reasonRaw: string | undefined) {
     const clientId = this.writerClient(user);
-    const reason = (reasonRaw ?? '').trim();
-    if (reason.length < 5) throw new BadRequestException('Give a reason for voiding (at least 5 characters).');
-    if (reason.length > 500) throw new BadRequestException('Reason is longer than 500 characters.');
-    return this.prisma.$transaction(async (tx) => {
-      const p = await tx.offPortalPayment.findFirst({
-        where: { id, clientId },
-        select: {
-          id: true, voidedAt: true, amountPaise: true, paymentDate: true, outletCode: true, uploadId: true, supersedesOffPlatformEntryId: true,
-          panNumber: true, tdsSection: true, outletCodeKey: true, period: true,
-        },
-      });
-      if (!p) throw new NotFoundException('Off-portal payment not found.');
-      if (p.voidedAt) throw new ConflictException('This off-portal payment is already void.');
-      // TDS already WITHHELD (on portal payouts) from the SAME payee key in the same FY — matched exactly as the ledger
-      // keys it (retailerKeyOfLedgerPan; 194R per client by payment-date FY, 194C per PAN by payout-period FY). Off-portal
-      // amounts never drive withholding, so the void never "gives back" TDS; it can lower the year's TDS due, which the
-      // next payout run nets against what was already withheld. Said, never silent.
-      let withheldPaise = 0n;
-      if (p.tdsSection === 'SEC_194R') {
-        let key = p.panNumber ? normalisePan(p.panNumber) : null;
-        if (!key) {
-          const o = await tx.outlet.findFirst({
-            where: { clientId, outletCode: { equals: p.outletCodeKey, mode: 'insensitive' } },
-            select: { outletCode: true, partnerId: true },
-          });
-          key = offPortalNoPanKey(clientId, p.outletCode, o);
-        }
-        const rows = await tx.tdsDeductionEntry.findMany({
-          where: { clientId, section: 'SEC_194R', fyLabel: financialYear(p.paymentDate).fyLabel },
-          select: { panNumber: true, tdsDeductedThisPaise: true },
-        });
-        for (const r of rows) if (r.panNumber?.trim() && retailerKeyOfLedgerPan(r.panNumber) === key) withheldPaise += r.tdsDeductedThisPaise;
-      } else if (p.panNumber) {
-        const pan = normalisePan(p.panNumber);
-        const rows = await tx.tdsDeductionEntry.findMany({
-          where: { section: 'SEC_194C', fyLabel: fyLabelForPeriod(p.period), panNumber: { equals: pan, mode: 'insensitive' } },
-          select: { panNumber: true, tdsDeductedThisPaise: true },
-        });
-        for (const r of rows) if (r.panNumber && normalisePan(r.panNumber) === pan) withheldPaise += r.tdsDeductedThisPaise;
-      }
-      const withheld = withheldPaise > 0n;
-      const now = new Date();
-      const res = await tx.offPortalPayment.updateMany({
-        where: { id, clientId, voidedAt: null },
-        data: { voidedAt: now, voidedById: user.sub, voidReason: reason },
-      });
-      if (res.count !== 1) throw new ConflictException('This off-portal payment is already void.');
-      await tx.auditLog.create({
-        data: {
-          action: 'UPDATE',
-          entityType: 'OFF_PORTAL_PAYMENT',
-          entityId: p.id,
-          actorId: user.sub,
-          oldValues: { voidedAt: null },
-          newValues: {
-            clientId,
-            tdsWithheldThisFyPaise: withheldPaise.toString(),
-            voidedAt: now.toISOString(),
-            reason,
-            amountPaise: p.amountPaise.toString(),
-            paymentDate: istDateKey(p.paymentDate),
-            uploadId: p.uploadId,
-            releasedOffPlatformEntryId: p.supersedesOffPlatformEntryId,
-          },
-          metadata: { action: 'off_portal_payment_void' },
-        },
-      });
-      return {
-        id: p.id,
-        voidedAt: now.toISOString(),
-        message:
-          `Voided ${formatINR(p.amountPaise)} paid on ${istDateKey(p.paymentDate)}: it no longer counts in TDS, payout history or the payments report; ` +
-          'Fund Reconciliation shows it returned today.' +
-          (p.supersedesOffPlatformEntryId ? ' The earlier TDS off-platform entry it replaced counts again.' : '') +
-          (withheld
-            ? ` NOTE: ${formatINR(withheldPaise)} TDS was already withheld (${p.tdsSection === 'SEC_194R' ? '194R' : '194C'}) from this payee's portal payouts this financial year — it stays deposited. ` +
-              "This void can lower the year's TDS due (e.g. back below the threshold): the next payout run nets that against what was already withheld, " +
-              'and any part that is never needed is flagged as "TDS taken in excess" in the TDS report (no automatic refund).'
-            : ''),
-      };
-    });
+    // Validated BEFORE the transaction opens (as before); voidOffPortalPaymentTx re-checks it with the same wording.
+    const reason = validVoidReason(reasonRaw);
+    // B5a: the transaction core is the shared, extracted voidOffPortalPaymentTx (behaviour-preserving).
+    return this.prisma.$transaction((tx) => voidOffPortalPaymentTx(tx, { clientId, id, actorId: user.sub, reason }));
   }
 
   // ── Register (list / export / uploads) ───────────────────────────────────────────────────────
@@ -861,6 +1022,8 @@ export class OffPortalPaymentsService {
       narration: p.narration,
       tdsSection: p.tdsSection === 'SEC_194R' ? '194R' : '194C',
       tdsMethodology: p.tdsMethodology,
+      // B5a: only on a "TDS method pending" row (scratch prize) — every row with a method is unchanged.
+      ...(isTdsMethodPending(p.tdsMethodology) ? { tdsMethodPending: true as const, tdsMethodLabel: TDS_METHOD_PENDING_LIST_LABEL } : {}),
       flags: Array.isArray(p.flags) ? p.flags : [],
       replacesTdsEntry: !!p.supersedesOffPlatformEntryId,
       voidedAt: p.voidedAt ? p.voidedAt.toISOString() : null,
@@ -951,15 +1114,17 @@ export class OffPortalPaymentsService {
         'TDS section': s.tdsSection,
         // B6: "not withheld — shortfall" only on rows that carry TDS_NOT_WITHHELD and are on the Deduct method.
         // #4: a no-PAN 194C payment is recovered from the client with the outlet's next portal payment — not a shortfall.
-        'TDS method':
-          r.tdsMethodology === 'DEDUCT'
+        // B5a: NULL = "TDS method not yet recorded" (scratch prizes) — never shown as a recorded gross-up method.
+        'TDS method': isTdsMethodPending(r.tdsMethodology)
+          ? TDS_METHOD_PENDING_EXPORT_LABEL
+          : r.tdsMethodology === 'DEDUCT'
             ? r.tdsSection === 'SEC_194C' && !r.panNumber
               ? 'Deduct — no PAN: recovered from the client (not a shortfall)'
               : (s.flags as string[]).includes('TDS_NOT_WITHHELD')
                 ? 'Deduct — TDS not withheld (shortfall)'
                 : 'Deduct'
             : 'Borne by the client (gross-up)',
-        Warnings: (s.flags as string[]).map((f) => OFF_PORTAL_CATEGORY_LABEL[f as OffPortalCategory] ?? f).join(' | '),
+        Warnings: (s.flags as string[]).map((f) => OFF_PORTAL_FLAG_LABEL[f as OffPortalFlag] ?? f).join(' | '),
         Status: s.voidedAt ? 'VOID' : 'Recorded',
         'Void reason': s.voidReason ?? '',
         'Recorded at': istDateKey(r.createdAt),

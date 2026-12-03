@@ -31,6 +31,9 @@ interface TdsSection {
   outstandingRupees: number;
   /** 194R only — present when imported (vendor) payouts are counted in this FY's figure. */
   importedPayoutsNote?: string;
+  /** 194R only — present only when scratch prizes with the TDS method not yet recorded are in the liability (> 0). */
+  methodPendingRupees?: number;
+  methodPendingNote?: string;
 }
 
 interface FinanceDashboardData {
@@ -161,6 +164,11 @@ function TdsBlock({
       {section.importedPayoutsNote && (
         <p data-testid="finance-tds-imported-note" role="note" className="mt-2 text-[11px] text-amber-800">
           {section.importedPayoutsNote} — liability only, nothing was withheld.
+        </p>
+      )}
+      {section.methodPendingNote && (section.methodPendingRupees ?? 0) > 0 && (
+        <p data-testid="finance-tds-method-pending-note" role="note" className="mt-2 text-[11px] text-amber-800">
+          {section.methodPendingNote} Already included in the liability above.
         </p>
       )}
     </div>

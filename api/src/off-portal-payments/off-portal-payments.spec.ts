@@ -4,11 +4,11 @@
  * payments-report totals) → void. Dates are relative to "now" (never a hardcoded future date).
  */
 import * as XLSX from 'xlsx';
-import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
-import { OffPortalPaymentsService } from './off-portal-payments.service';
+import { BadRequestException, ConflictException, ForbiddenException, InternalServerErrorException, NotFoundException } from '@nestjs/common';
+import { OffPortalPaymentsService, prefetchVoidTdsDeductions, resolvePortalOutlets, voidOffPortalPaymentTx } from './off-portal-payments.service';
 import { parseAmountCell, parseOffPortalFile } from './off-portal-payments.parse';
 import { collect194RBases, liability194R, noPanOutletKey, noPanPartnerKey } from '../tds/tds-194r.shared';
-import { DEFAULT_RESOLVED_TDS_STATUTORY, financialYear } from '../tds/tds.helpers';
+import { DEFAULT_RESOLVED_TDS_STATUTORY, financialYear, fyLabelForPeriod } from '../tds/tds.helpers';
 import { TdsService } from '../tds/tds.service';
 import { offPortalItem, tdsItems } from '../fund/fund-sources.loader';
 import { buildFundStatement } from '../fund/fund-statement.engine';
@@ -90,8 +90,11 @@ interface Store {
   recoveries: any[];
   invoices: any[];
   portalEntries: any[];
+  /** TDS withheld on portal payouts (TdsDeductionEntry) — empty unless a test seeds it (= the fake's earlier default). */
+  deductions: Array<{ clientId: string; panNumber: string; section: string; fyLabel: string; tdsDeductedThisPaise: bigint }>;
+  deductionReads?: number;
 }
-const newStore = (): Store => ({ outlets: [], partners: [], payments: [], legacy: [], uploads: [], payees: [], audits: [], openings: [], recoveries: [], invoices: [], portalEntries: [] });
+const newStore = (): Store => ({ outlets: [], partners: [], payments: [], legacy: [], uploads: [], payees: [], audits: [], openings: [], recoveries: [], invoices: [], portalEntries: [], deductions: [] });
 
 let idSeq = 0;
 function fakeDb(s: Store): any {
@@ -106,6 +109,11 @@ function fakeDb(s: Store): any {
             if (select?.partner) out.partner = partnerOf(o.partnerId) ? pick(partnerOf(o.partnerId), select.partner.select) : null;
             return out;
           }),
+      // B5a: the void's no-PAN key lookup (additive — no earlier test reached it).
+      findFirst: async ({ where, select }: any) => {
+        const o = s.outlets.find((x) => matches(x, where));
+        return o ? pick(o, select) : null;
+      },
     },
     channelPartner: { findMany: async ({ where, select }: any) => s.partners.filter((p) => matches({ isParent: false, ...p }, where)).map((p) => pick(p, select)) },
     offPortalPayment: {
@@ -154,6 +162,16 @@ function fakeDb(s: Store): any {
       },
     },
     tdsOffPlatformEntry: { findMany: async ({ where, select }: any) => s.legacy.filter((l) => matches(l, where)).map((l) => pick(l, select)) },
+    // B5a: seedable (empty by default → identical to the Proxy's earlier `findMany: []` fallback).
+    tdsDeductionEntry: {
+      findMany: async ({ where, select }: any) => {
+        s.deductionReads = (s.deductionReads ?? 0) + 1;
+        return s.deductions.filter((d) => matches(d, where)).map((d) => pick(d, select));
+      },
+      findFirst: async () => null,
+      findUnique: async () => null,
+      aggregate: async () => ({ _count: { _all: 0 }, _sum: {} }),
+    },
     fundReceipt: { findFirst: async ({ where }: any) => s.openings.find((o) => o.clientId === where.clientId) ?? null },
     auditLog: { create: async ({ data }: any) => (s.audits.push(data), data) },
     user: { findMany: async () => [] },
@@ -809,5 +827,399 @@ describe('upload history shows voided counts (B8)', () => {
     await svc.void(gifsy(), s.payments[0].id, 'entered twice');
     const [u] = await svc.uploads(gifsy());
     expect(u).toMatchObject({ recordedCount: 2, voidedCount: 1, countingCount: 1, countingPaise: '20000' });
+  });
+});
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════════
+// B5a ⚠️P (owner-approved 2026-11-30, SCRATCH-CARD-MODULE-DESIGN.md §6A.4) — CHARACTERIZATION: the register's own rows
+// (method ALWAYS present — every Deoleo / Bajaj row) must stay BYTE-IDENTICAL through the "TDS method pending" change.
+// Written BEFORE the change; the snapshots pin every output a live tenant sees (preview, confirm, list masked/unmasked,
+// register export, 194R base / engine base / report / export, 194C rows / export, void message + audit, uploads).
+// Only run-date-relative values are normalised (dates, FY labels, generated ids) — every amount, label, note, flag,
+// column and figure is pinned exactly.
+// ═════════════════════════════════════════════════════════════════════════════════════════════════
+const normaliseB5a = (v: unknown): unknown => {
+  if (v instanceof Date) return '<date>';
+  if (typeof v === 'string') {
+    return v
+      .replace(/\d{4}-\d{2}-\d{2}(T[\d:.]+Z)?/g, '<date>')
+      .replace(/\d{2}\/\d{2}\/\d{4}/g, '<date>')
+      .replace(/\b\d{4}-\d{2}\b/g, '<ym>')
+      .replace(/\b(op|up|pe|inv|rec)\d+\b/g, '<id>')
+      .replace(/\b[0-9a-f]{64}\b/g, '<sha>');
+  }
+  if (Array.isArray(v)) return v.map(normaliseB5a);
+  if (v instanceof Map) return Object.fromEntries([...v].map(([k, x]) => [normaliseB5a(k) as string, normaliseB5a(x)]));
+  if (Buffer.isBuffer(v)) {
+    const wb = XLSX.read(v, { type: 'buffer' });
+    return Object.fromEntries(wb.SheetNames.map((n) => [n, normaliseB5a(XLSX.utils.sheet_to_json(wb.Sheets[n], { defval: '' }))]));
+  }
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [normaliseB5a(k) as string, normaliseB5a(x)]));
+  return v;
+};
+
+const B5A_POLICIES = [
+  { section: 'SEC_194R', methodology: 'GROSS_UP' },
+  { section: 'SEC_194R', methodology: 'DEDUCT' },
+  { section: 'SEC_194C', methodology: 'DEDUCT' },
+] as const;
+
+describe('B5a characterization — register rows WITH a method are byte-identical (Deoleo / Bajaj)', () => {
+  const statutory = { getForFy: async () => DEFAULT_RESOLVED_TDS_STATUTORY } as any;
+  const b5aFile = () =>
+    fileOf([
+      { id: 'OUT1', name: 'Sharma Stores', amount: 10_000, date: fyDay(5), utr: 'C1' }, // incentive cash
+      { id: 'OUT1', name: 'Sharma Stores', amount: 4_000, date: fyDay(6), mode: 'Gift' }, // gift
+      { id: 'OUT1', name: 'Sharma Stores', amount: 7_000, date: fyDay(7), utr: 'V1', type: 'Visibility' }, // visibility cash
+      { id: 'OUT1', name: 'Sharma Stores', amount: 999, date: prevFyDay(), utr: 'OLD' }, // previous FY
+      { id: 'OUT2', name: 'Gupta Traders', amount: 3_000, date: fyDay(8), utr: 'N1', type: 'Visibility' }, // no PAN
+      { id: 'NEW9', name: 'Fresh Mart', amount: 2_000, date: fyDay(9), utr: 'N2', pan: 'PQRSX1234K' }, // not on portal, file PAN
+      { id: 'OUT2', name: 'Wrong Name', amount: 1_500, date: fyDay(10), utr: 'N3', mode: 'Gift', type: 'Visibility' },
+    ]);
+
+  for (const policy of B5A_POLICIES) {
+    it(`${policy.section} · ${policy.methodology}: every register + TDS output`, async () => {
+      const { svc, db, s } = setup(policy as any);
+      const { preview, result } = await previewAndConfirm(svc, b5aFile());
+      const tds = new TdsService(db, statutory, { resolveTdsPolicy: async () => policy } as any);
+      const gifsyList = await svc.list(gifsy(), {});
+      const clientList = await svc.list(gifsy({ role: 'CLIENT_ADMIN', assumed: false }), {});
+      const registerExport = await svc.exportXlsx(gifsy(), {});
+      const maskedExport = await svc.exportXlsx(gifsy({ role: 'CLIENT_ADMIN', assumed: false }), {});
+      const bases = await collect194RBases(db, { clientId: CLIENT, fyLabel: FY.fyLabel, importedCountFrom: null });
+      const sink: unknown[] = [];
+      const engineBases = await collect194RBases(db, {
+        clientId: CLIENT, fyLabel: FY.fyLabel, importedCountFrom: null, offPortalForThresholdOnly: true,
+        offPortalSink: (key, item) => sink.push({ key, ...item }),
+      });
+      const report194R = await tds.report194R(CLIENT, FY.fyLabel);
+      const export194R = await tds.export194R(CLIENT, FY.fyLabel);
+      const rows194C = await tds.compute194C(FY.fyLabel);
+      const export194C = await tds.export194C(FY.fyLabel);
+      expect(
+        normaliseB5a({ preview, result, gifsyList, clientList, registerExport: registerExport.buffer, maskedExport: maskedExport.buffer, bases, engineBases, sink, report194R, export194R: export194R.buffer, rows194C, export194C: export194C.buffer }),
+      ).toMatchSnapshot();
+      // Void (through the public void — the extracted transaction core must keep the message + audit identical).
+      const target = s.payments.find((p) => p.utr === 'C1')!;
+      const voided = await svc.void(gifsy(), target.id, 'entered in error by ops');
+      const audit = s.audits.at(-1);
+      const afterVoid = await svc.list(gifsy(), { status: 'ALL' });
+      expect(normaliseB5a({ voided, audit, afterVoid, row: s.payments.find((p) => p.id === target.id) })).toMatchSnapshot();
+    });
+  }
+});
+
+// B5a audit follow-up — snapshots GENERATED ON THE PRE-B5a CODE (HEAD service + tds files swapped in for the one run that
+// wrote them), then replayed against the current code with --ci: (a) the void's "TDS already withheld" NOTE path with a
+// seeded TdsDeductionEntry (matching + non-matching rows), (b) every export's sheet order + COLUMN ORDER (the object
+// snapshots above sort keys, so they never pinned order).
+const headerOrder = (buf: Buffer) => {
+  const wb = XLSX.read(buf, { type: 'buffer' });
+  return { sheets: wb.SheetNames, headers: wb.SheetNames.map((n) => (XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1 }) as unknown[][])[0] ?? []) };
+};
+describe('B5a characterization (pinned on the pre-B5a code) — withheld-TDS void note + export column order', () => {
+  const statutory = { getForFy: async () => DEFAULT_RESOLVED_TDS_STATUTORY } as any;
+  for (const policy of B5A_POLICIES) {
+    it(`${policy.section} · ${policy.methodology}: void with TDS already withheld + export column order`, async () => {
+      const { svc, db, s } = setup(policy as any);
+      await previewAndConfirm(svc, fileOf([
+        { id: 'OUT1', name: 'Sharma Stores', amount: 10_000, date: fyDay(5), utr: 'C1' },
+        { id: 'OUT1', name: 'Sharma Stores', amount: 4_000, date: fyDay(6), mode: 'Gift' },
+        { id: 'OUT1', name: 'Sharma Stores', amount: 7_000, date: fyDay(7), utr: 'V1', type: 'Visibility' },
+        { id: 'OUT2', name: 'Gupta Traders', amount: 3_000, date: fyDay(8), utr: 'N1', type: 'Visibility' },
+      ]));
+      const tds = new TdsService(db, statutory, { resolveTdsPolicy: async () => policy } as any);
+      const columns = {
+        register: headerOrder((await svc.exportXlsx(gifsy(), {})).buffer),
+        registerMasked: headerOrder((await svc.exportXlsx(gifsy({ role: 'CLIENT_ADMIN', assumed: false }), {})).buffer),
+        export194R: headerOrder((await tds.export194R(CLIENT, FY.fyLabel)).buffer),
+        export194C: headerOrder((await tds.export194C(FY.fyLabel)).buffer),
+      };
+      expect(columns).toMatchSnapshot();
+
+      const target = s.payments.find((p) => p.panNumber && p.tdsSection === policy.section) ?? s.payments.find((p) => p.panNumber)!;
+      const fyLabel = target.tdsSection === 'SEC_194R' ? financialYear(target.paymentDate).fyLabel : fyLabelForPeriod(target.period);
+      s.deductions.push(
+        { clientId: CLIENT, panNumber: target.panNumber, section: target.tdsSection, fyLabel, tdsDeductedThisPaise: 123_400n }, // counts
+        { clientId: CLIENT, panNumber: target.panNumber.toLowerCase(), section: target.tdsSection, fyLabel, tdsDeductedThisPaise: 5_600n }, // same PAN, lower case
+        { clientId: CLIENT, panNumber: 'ZZZZZ9999Z', section: target.tdsSection, fyLabel, tdsDeductedThisPaise: 999_900n }, // other PAN
+        { clientId: CLIENT, panNumber: target.panNumber, section: target.tdsSection, fyLabel: 'FY1999-00', tdsDeductedThisPaise: 777_700n }, // other FY
+      );
+      const voided = await svc.void(gifsy(), target.id, 'entered in error by ops');
+      expect(voided.message).toMatch(/NOTE: ₹/);
+      expect(normaliseB5a({ voided, audit: s.audits.at(-1) })).toMatchSnapshot();
+    });
+  }
+});
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════════
+// B5a — "TDS method pending" (tdsMethodology NULL): how every consumer reads a scratch-prize row. The row is written
+// here directly, exactly as the B5b recorder will (§6A.3: 194R · INCENTIVE · CASH, method NULL, scratch flags).
+// ═════════════════════════════════════════════════════════════════════════════════════════════════
+describe('B5a — "TDS method pending" rows: counted as today, said as "method not yet recorded", never a crash', () => {
+  const statutory = { getForFy: async () => DEFAULT_RESOLVED_TDS_STATUTORY } as any;
+  const paidOn = () => new Date(Math.min(FY.start.getTime() + 12 * 86_400_000, NOW.getTime()));
+  const scratchRow = (over: Record<string, unknown> = {}) => ({
+    id: `opS${++idSeq}`, clientId: CLIENT, uploadId: 'upS', rowNumber: 2, outletCode: 'OUT1', outletCodeKey: 'OUT1', outletName: 'Sharma Stores',
+    onPortalAtUpload: true, phone: '9876543210', filePan: null, portalPan: 'ABCDE1234F', panNumber: 'ABCDE1234F', bankAccountNumber: null, ifsc: null,
+    upiId: 'sharma@upi', amountPaise: 2_500_000n, paymentDate: paidOn(), utr: 'SCR1', payoutStream: 'INCENTIVE', paymentMode: 'CASH',
+    period: istDateKey(paidOn()).slice(0, 7), narration: 'SCRATCH PL0001 · RDM1 · EXP1 · UTR SCR1', tdsSection: 'SEC_194R', tdsMethodology: null,
+    flags: ['SCRATCH_PRIZE', 'TDS_METHOD_PENDING', 'PORTAL_PAN_USED'], supersedesOffPlatformEntryId: null,
+    voidedAt: null, voidedById: null, voidReason: null, createdAt: new Date(), createdById: 'u-gifsy', ...over,
+  });
+  /** The figures that decide TDS — everything except the pending call-out itself. */
+  const figures = (r: any) => {
+    const { note: _n, offPortalMethodPendingPaise: _p, ...rest } = r;
+    return rest;
+  };
+
+  for (const policy of B5A_POLICIES) {
+    it(`${policy.section} · ${policy.methodology}: base, threshold, engine base and every TDS figure equal a client-borne (gross-up) twin — only the call-out differs`, async () => {
+      const pending = setup(policy as any);
+      const twin = setup(policy as any);
+      pending.s.payments.push(scratchRow({ id: 'opP' }));
+      twin.s.payments.push(scratchRow({ id: 'opP', tdsMethodology: 'GROSS_UP', flags: ['PORTAL_PAN_USED'] }));
+      const base = (db: any, extra = {}) => collect194RBases(db, { clientId: CLIENT, fyLabel: FY.fyLabel, importedCountFrom: null, ...extra });
+      expect(await base(pending.db)).toEqual(await base(twin.db));
+      expect(await base(pending.db, { offPortalForThresholdOnly: true })).toEqual(await base(twin.db, { offPortalForThresholdOnly: true }));
+      expect((await base(pending.db)).get('ABCDE1234F')).toMatchObject({ cashPaise: 2_500_000n, visPaise: 0n, nonCashPaise: 0n });
+
+      const sinkOf = async (db: any) => {
+        const items: any[] = [];
+        await base(db, { offPortalSink: (_k: string, i: unknown) => items.push(i) });
+        return items;
+      };
+      expect(await sinkOf(pending.db)).toEqual([expect.objectContaining({ id: 'opP', bucket: 'cashPaise', methodPending: true })]);
+      expect((await sinkOf(twin.db))[0]).not.toHaveProperty('methodPending');
+
+      const tdsP = new TdsService(pending.db, statutory, { resolveTdsPolicy: async () => policy } as any);
+      const tdsT = new TdsService(twin.db, statutory, { resolveTdsPolicy: async () => policy } as any);
+      const rp = await tdsP.report194R(CLIENT, FY.fyLabel);
+      const rt = await tdsT.report194R(CLIENT, FY.fyLabel);
+      expect(rp.rows.map(figures)).toEqual(rt.rows.map(figures));
+      const row = rp.rows.find((r) => r.panNumber === 'ABCDE1234F')!;
+      // ₹25,000 > ₹20,000 → threshold met; client-borne gross-up at 10% (the figure incentive cash always has).
+      expect(row.liabilityPaise).toBeGreaterThan(0n);
+      expect(row.clientBorneLiabilityPaise).toBe(row.liabilityPaise);
+      expect(row.offPortalMethodPendingPaise).toBe(2_500_000n);
+      expect(row.note).toContain(
+        '₹25,000.00 of it is scratch-card prizes. TDS method not yet recorded for this scratch prize — the figure shown is the client-borne (gross-up) amount under the current formula.',
+      );
+      expect(row.note).not.toMatch(/provisional|until the client's method is applied|Phase 2/);
+      expect(row.note).not.toMatch(/SHORTFALL/); // incentive cash is never a Deduct shortfall
+      expect(rp.summary).toMatchObject({ totalOffPortalMethodPendingPaise: 2_500_000n, offPortalMethodPendingRetailerCount: 1 });
+      const { totalOffPortalMethodPendingPaise: _a, offPortalMethodPendingRetailerCount: _b, ...sumRest } = rp.summary;
+      expect(sumRest).toEqual(rt.summary);
+      // The twin (a method present) has no call-out at all.
+      expect(rt.rows[0].note ?? '').not.toMatch(/not yet recorded/);
+      expect(rt.summary).not.toHaveProperty('totalOffPortalMethodPendingPaise');
+
+      // 194R export: the same file except the Note says it.
+      const xp = normaliseB5a((await tdsP.export194R(CLIENT, FY.fyLabel)).buffer) as any;
+      const xt = normaliseB5a((await tdsT.export194R(CLIENT, FY.fyLabel)).buffer) as any;
+      const sheet = Object.keys(xp)[0];
+      expect(xp[sheet][0].Note).toMatch(/TDS method not yet recorded for this scratch prize — the figure shown is the client-borne \(gross-up\) amount under the current formula\./);
+      expect(xp[sheet].map(({ Note: _n, ...r }: any) => r)).toEqual(xt[sheet].map(({ Note: _n, ...r }: any) => r));
+      // Summary sheet: one extra row only on the pending file — every twin row is identical and in the same order.
+      const pendingSummaryRow = { Field: 'Scratch prizes with TDS method not yet recorded (₹)', Value: '₹25,000.00 across 1 retailer — included in the amount paid and TDS amount above' };
+      expect(xp.Summary.filter((r: any) => r.Field !== pendingSummaryRow.Field)).toEqual(xt.Summary);
+      expect(xp.Summary.find((r: any) => r.Field === pendingSummaryRow.Field)).toEqual(pendingSummaryRow);
+      expect(xt.Summary.some((r: any) => /not yet recorded/.test(r.Field))).toBe(false);
+      // 194C: a 194R pending row never enters it.
+      expect(await tdsP.compute194C(FY.fyLabel)).toEqual(await tdsT.compute194C(FY.fyLabel));
+    });
+  }
+
+  it('below the threshold (no liability): the note says only "TDS method not yet recorded" — nothing about a figure', async () => {
+    const { db, s } = setup({ section: 'SEC_194R', methodology: 'GROSS_UP' });
+    s.payments.push(scratchRow({ id: 'opP', amountPaise: 500_000n }));
+    const tds = new TdsService(db, statutory, { resolveTdsPolicy: async () => ({ section: 'SEC_194R', methodology: 'GROSS_UP' }) } as any);
+    const rep = await tds.report194R(CLIENT, FY.fyLabel);
+    const row = rep.rows.find((r) => r.panNumber === 'ABCDE1234F')!;
+    expect(row.liabilityPaise).toBe(0n);
+    expect(row.offPortalMethodPendingPaise).toBe(500_000n);
+    expect(row.note).toContain('₹5,000.00 of it is scratch-card prizes — TDS method not yet recorded.');
+    expect(row.note).not.toMatch(/figure|gross-up|provisional/);
+  });
+
+  it('register list / export: method null → "TDS method pending" wording + flag labels (masked view too); a row with a method has no new field', async () => {
+    const { svc, s } = setup({ section: 'SEC_194R', methodology: 'GROSS_UP' });
+    await previewAndConfirm(svc, fileOf([{ id: 'OUT1', name: 'Sharma Stores', amount: 100, date: fyDay(5), utr: 'U1' }]));
+    s.payments.push(scratchRow({ id: 'opP' }));
+    const l = await svc.list(gifsy(), {});
+    const pend = l.rows.find((r) => r.id === 'opP')!;
+    const own = l.rows.find((r) => r.id !== 'opP')!;
+    expect(pend).toMatchObject({ tdsMethodology: null, tdsMethodPending: true, tdsMethodLabel: 'TDS method not yet recorded (scratch prize)', tdsSection: '194R' });
+    expect(own).not.toHaveProperty('tdsMethodPending');
+    expect(own).not.toHaveProperty('tdsMethodLabel');
+    expect(own.tdsMethodology).toBe('GROSS_UP');
+    const masked = await svc.list(gifsy({ role: 'CLIENT_ADMIN', assumed: false }), {});
+    expect(masked.rows.find((r) => r.id === 'opP')).toMatchObject({ tdsMethodPending: true, upiId: expect.not.stringMatching(/^sharma@upi$/) });
+    const x = normaliseB5a((await svc.exportXlsx(gifsy(), {})).buffer) as any;
+    const rows = x['Off-portal payments'];
+    const p = rows.find((r: any) => r['UTR / reference'] === 'SCR1');
+    expect(p['TDS method']).toBe('Method not yet recorded (gross-up figure)');
+    expect(p.Warnings).toMatch(/^Scratch-card prize — paid by Gifsy .* \| TDS method not yet recorded for this scratch prize — counted in the 194R base and threshold like any incentive cash; .* \| No PAN in the file/);
+    expect(p.Warnings).not.toMatch(/provisional|Phase 2/);
+    expect(rows.find((r: any) => r['UTR / reference'] === 'U1')['TDS method']).toBe('Borne by the client (gross-up)');
+  });
+
+  it('194C guard: a NULL-method 194C row (forbidden by the DB CHECK) FAILS the report closed and loud — names the ids, never silently skipped', async () => {
+    const { db, s } = setup({ section: 'SEC_194C', methodology: 'DEDUCT' });
+    s.payments.push(scratchRow({ id: 'opBad', tdsSection: 'SEC_194C', payoutStream: 'VISIBILITY' }));
+    s.payments.push(scratchRow({ id: 'opBad2', tdsSection: 'SEC_194C', payoutStream: 'VISIBILITY', utr: 'SCR2' }));
+    const tds = new TdsService(db, statutory, {} as any);
+    const err = jest.spyOn((tds as any).logger, 'error').mockImplementation(() => undefined);
+    const msg = /a 194C register row has no TDS method — this should be impossible; fix the row before running the report.*opBad, opBad2/;
+    await expect(tds.compute194C(FY.fyLabel)).rejects.toBeInstanceOf(InternalServerErrorException);
+    await expect(tds.compute194C(FY.fyLabel)).rejects.toThrow(msg);
+    await expect(tds.export194C(FY.fyLabel)).rejects.toThrow(msg);
+    expect(err).toHaveBeenCalledWith(expect.stringMatching(/opBad, opBad2/));
+  });
+
+  it('194C guard: rows WITH a method are untouched by the guard (no throw, no log)', async () => {
+    const { db, s, svc } = setup({ section: 'SEC_194C', methodology: 'DEDUCT' });
+    await previewAndConfirm(svc, fileOf([{ id: 'OUT1', name: 'Sharma Stores', amount: 7_000, date: fyDay(7), utr: 'V1', type: 'Visibility' }]));
+    expect(s.payments.every((p) => p.tdsMethodology != null)).toBe(true);
+    const tds = new TdsService(db, statutory, {} as any);
+    const err = jest.spyOn((tds as any).logger, 'error').mockImplementation(() => undefined);
+    await expect(tds.compute194C(FY.fyLabel)).resolves.toBeInstanceOf(Array);
+    expect(err).not.toHaveBeenCalled();
+  });
+
+  it('other consumers never read the method: payout history, payments-report totals, fund line — a pending row is a normal paid row', async () => {
+    const { db, s } = setup({ section: 'SEC_194R', methodology: 'GROSS_UP' });
+    s.payments.push(scratchRow({ id: 'opP' }));
+    const hist = await buildPayoutStatement(db, CLIENT, 'p-pan');
+    expect(hist).toEqual([expect.objectContaining({ offPortal: true, payoutAmountPaise: 2_500_000, status: 'PAID', utr: 'SCR1' })]);
+    expect(await offPortalTotals(db, offPortalWhere({ clientId: CLIENT } as any))).toEqual({ count: 1, amountPaise: 2_500_000n });
+    expect(offPortalItem(s.payments[0])).toMatchObject({ type: 'OFF_PORTAL_PAYMENT', status: 'PAID' });
+  });
+
+  it('void: a pending row voids through the register void (same message + audit), and stops counting', async () => {
+    const { svc, db, s } = setup({ section: 'SEC_194R', methodology: 'GROSS_UP' });
+    s.payments.push(scratchRow({ id: 'opP' }));
+    const r = await svc.void(gifsy(), 'opP', 'Scratch bank return: PL0001 · account closed');
+    expect(r.message).toMatch(/^Voided ₹25,000\.00 paid on .*: it no longer counts in TDS, payout history or the payments report; Fund Reconciliation shows it returned today\.$/);
+    expect(s.audits.at(-1)).toMatchObject({ action: 'UPDATE', entityType: 'OFF_PORTAL_PAYMENT', entityId: 'opP', actorId: 'u-gifsy', metadata: { action: 'off_portal_payment_void' } });
+    expect((await collect194RBases(db, { clientId: CLIENT, fyLabel: FY.fyLabel, importedCountFrom: null })).has('ABCDE1234F')).toBe(false);
+  });
+});
+
+describe('B5a — extracted reusable functions (zero behaviour change for the register)', () => {
+  it("voidOffPortalPaymentTx inside the caller's transaction: same result as void(), NotFound / Conflict as before, tenant-scoped", async () => {
+    const a = setup({ section: 'SEC_194R', methodology: 'GROSS_UP' });
+    const b = setup({ section: 'SEC_194R', methodology: 'GROSS_UP' });
+    for (const c of [a, b]) await previewAndConfirm(c.svc, fileOf([{ id: 'OUT2', name: 'Gupta Traders', amount: 300, date: fyDay(5), utr: 'U1' }]));
+    const viaVoid = await a.svc.void(gifsy(), a.s.payments[0].id, 'entered twice by ops');
+    const viaTx = await b.db.$transaction((tx: any) => voidOffPortalPaymentTx(tx, { clientId: CLIENT, id: b.s.payments[0].id, actorId: 'u-gifsy', reason: 'entered twice by ops' }));
+    expect(normaliseB5a(viaTx)).toEqual(normaliseB5a(viaVoid));
+    expect(normaliseB5a(b.s.audits.at(-1))).toEqual(normaliseB5a(a.s.audits.at(-1)));
+    expect(normaliseB5a(b.s.payments[0])).toEqual(normaliseB5a(a.s.payments[0]));
+    await expect(b.db.$transaction((tx: any) => voidOffPortalPaymentTx(tx, { clientId: CLIENT, id: b.s.payments[0].id, actorId: 'x', reason: 'again' }))).rejects.toBeInstanceOf(ConflictException);
+    await expect(b.db.$transaction((tx: any) => voidOffPortalPaymentTx(tx, { clientId: OTHER, id: b.s.payments[0].id, actorId: 'x', reason: 'other' }))).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it('voidOffPortalPaymentTx validates the reason itself (5–500 chars, trimmed) with the register wording — nothing written', async () => {
+    const { db, s, svc } = setup({ section: 'SEC_194R', methodology: 'GROSS_UP' });
+    await previewAndConfirm(svc, fileOf([{ id: 'OUT1', name: 'Sharma Stores', amount: 300, date: fyDay(5), utr: 'U1' }]));
+    const id = s.payments[0].id;
+    const run = (reason: string) => db.$transaction((tx: any) => voidOffPortalPaymentTx(tx, { clientId: CLIENT, id, actorId: 'x', reason }));
+    await expect(run('  abc  ')).rejects.toThrow(new BadRequestException('Give a reason for voiding (at least 5 characters).'));
+    await expect(run('x'.repeat(501))).rejects.toThrow(new BadRequestException('Reason is longer than 500 characters.'));
+    expect(s.payments[0].voidedAt).toBeNull();
+    expect(s.audits.filter((a) => a.entityType === 'OFF_PORTAL_PAYMENT' && a.metadata?.action === 'off_portal_payment_void')).toHaveLength(0);
+    // Trimmed before it is stored — exactly as the register void() does.
+    await run('   bank return   ');
+    expect(s.payments[0].voidReason).toBe('bank return');
+    // The register wrapper keeps its own (identical) message.
+    await expect(svc.void(gifsy(), id, 'ab')).rejects.toThrow('Give a reason for voiding (at least 5 characters).');
+  });
+
+  it('voidOffPortalPaymentTx { alreadyVoidedOk: true }: an already-void row is a result (who / when / why), not a Conflict — nothing written; default still throws', async () => {
+    const { db, s, svc } = setup({ section: 'SEC_194R', methodology: 'GROSS_UP' });
+    await previewAndConfirm(svc, fileOf([{ id: 'OUT1', name: 'Sharma Stores', amount: 300, date: fyDay(5), utr: 'U1' }]));
+    const id = s.payments[0].id;
+    const first = await db.$transaction((tx: any) => voidOffPortalPaymentTx(tx, { clientId: CLIENT, id, actorId: 'u-first', reason: 'first void' }, { alreadyVoidedOk: true }));
+    expect(first).toMatchObject({ voided: true, id, message: expect.stringMatching(/^Voided /) });
+    const audits = s.audits.length;
+    const again = await db.$transaction((tx: any) => voidOffPortalPaymentTx(tx, { clientId: CLIENT, id, actorId: 'u-second', reason: 'second void' }, { alreadyVoidedOk: true }));
+    expect(again).toEqual({ voided: false, alreadyVoided: { voidedAt: s.payments[0].voidedAt.toISOString(), voidedById: 'u-first', voidReason: 'first void' } });
+    expect(s.audits).toHaveLength(audits);
+    expect(s.payments[0]).toMatchObject({ voidedById: 'u-first', voidReason: 'first void' });
+    // Default (the register void path) is unchanged: Conflict.
+    await expect(db.$transaction((tx: any) => voidOffPortalPaymentTx(tx, { clientId: CLIENT, id, actorId: 'x', reason: 'third void' }))).rejects.toThrow(
+      new ConflictException('This off-portal payment is already void.'),
+    );
+    await expect(svc.void(gifsy(), id, 'fourth void')).rejects.toBeInstanceOf(ConflictException);
+    // Not this client's → still NotFound even with the option.
+    await expect(db.$transaction((tx: any) => voidOffPortalPaymentTx(tx, { clientId: OTHER, id, actorId: 'x', reason: 'other client' }, { alreadyVoidedOk: true }))).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it('voidOffPortalPaymentTx { alreadyVoidedOk: true }: a row voided concurrently (between read and write) is reported as already void', async () => {
+    const { db, s, svc } = setup({ section: 'SEC_194R', methodology: 'GROSS_UP' });
+    await previewAndConfirm(svc, fileOf([{ id: 'OUT1', name: 'Sharma Stores', amount: 300, date: fyDay(5), utr: 'U1' }]));
+    const id = s.payments[0].id;
+    const racedAt = new Date();
+    const racing = new Proxy(db, {
+      get(t, k: string) {
+        if (k !== 'offPortalPayment') return t[k];
+        return {
+          ...t.offPortalPayment,
+          updateMany: async () => {
+            Object.assign(s.payments[0], { voidedAt: racedAt, voidedById: 'u-race', voidReason: 'raced void' });
+            return { count: 0 };
+          },
+        };
+      },
+    });
+    const r = await voidOffPortalPaymentTx(racing, { clientId: CLIENT, id, actorId: 'x', reason: 'loser void' }, { alreadyVoidedOk: true });
+    expect(r).toEqual({ voided: false, alreadyVoided: { voidedAt: racedAt.toISOString(), voidedById: 'u-race', voidReason: 'raced void' } });
+  });
+
+  it('voidOffPortalPaymentTx with a prefetched FY deduction set: same result + message, no per-void tdsDeductionEntry scan; a set that does not cover the row falls back to the read', async () => {
+    const mk = async () => {
+      const c = setup({ section: 'SEC_194R', methodology: 'GROSS_UP' });
+      await previewAndConfirm(c.svc, fileOf([
+        { id: 'OUT1', name: 'Sharma Stores', amount: 300, date: fyDay(5), utr: 'U1' },
+        { id: 'OUT1', name: 'Sharma Stores', amount: 400, date: fyDay(6), utr: 'U2' },
+      ]));
+      c.s.deductions.push({ clientId: CLIENT, panNumber: 'ABCDE1234F', section: 'SEC_194R', fyLabel: FY.fyLabel, tdsDeductedThisPaise: 50_000n });
+      return c;
+    };
+    const plain = await mk();
+    const bulk = await mk();
+    const viaPlain: any[] = [];
+    for (const p of plain.s.payments) viaPlain.push(await plain.db.$transaction((tx: any) => voidOffPortalPaymentTx(tx, { clientId: CLIENT, id: p.id, actorId: 'u', reason: 'bulk return' })));
+    expect(plain.s.deductionReads).toBe(2);
+
+    const prefetched = await prefetchVoidTdsDeductions(bulk.db, CLIENT, bulk.s.payments);
+    const readsAfterPrefetch = bulk.s.deductionReads;
+    const viaBulk: any[] = [];
+    for (const p of bulk.s.payments) {
+      viaBulk.push(await bulk.db.$transaction((tx: any) => voidOffPortalPaymentTx(tx, { clientId: CLIENT, id: p.id, actorId: 'u', reason: 'bulk return' }, { prefetchedDeductions: prefetched })));
+    }
+    expect(bulk.s.deductionReads).toBe(readsAfterPrefetch);
+    expect(normaliseB5a(viaBulk)).toEqual(normaliseB5a(viaPlain));
+    expect(viaBulk[0].message).toMatch(/NOTE: ₹500\.00 TDS was already withheld \(194R\)/);
+    expect(normaliseB5a(bulk.s.audits.slice(-2))).toEqual(normaliseB5a(plain.s.audits.slice(-2)));
+
+    // A set prefetched for ANOTHER client (or not covering this row's FY) is never trusted — the row's own read runs.
+    const fresh = await mk();
+    const foreign = await prefetchVoidTdsDeductions(fresh.db, OTHER, []);
+    const before = fresh.s.deductionReads ?? 0;
+    const r = await fresh.db.$transaction((tx: any) => voidOffPortalPaymentTx(tx, { clientId: CLIENT, id: fresh.s.payments[0].id, actorId: 'u', reason: 'bulk return' }, { prefetchedDeductions: foreign }));
+    expect(fresh.s.deductionReads).toBe(before + 1);
+    expect(r.message).toMatch(/NOTE: ₹500\.00 TDS was already withheld/);
+  });
+
+  it('resolvePortalOutlets: case-insensitive, this client only, grouped by key (a case-only duplicate returns 2 matches)', async () => {
+    const { db, s } = setup();
+    s.outlets.push({ clientId: CLIENT, outletCode: 'out1', name: 'Case Twin', partnerId: null });
+    const m = await resolvePortalOutlets(db, CLIENT, ['OUT1', 'OUT2', 'OUTX', 'NONE']);
+    expect(m.get('OUT1')).toHaveLength(2);
+    expect(m.get('OUT2')).toEqual([{ outletCode: 'OUT2', name: 'Gupta Traders', partner: { id: 'p-nopan', panNumber: null, businessName: 'Gupta Traders', ownerName: 'S Gupta' } }]);
+    expect(m.has('OUTX')).toBe(false); // another client's outlet
+    expect(m.has('NONE')).toBe(false);
   });
 });

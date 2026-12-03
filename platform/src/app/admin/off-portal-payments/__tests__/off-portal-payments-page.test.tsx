@@ -341,4 +341,39 @@ describe('OFF-PORTAL PAYMENTS — /admin/off-portal-payments', () => {
     render(<OffPortalPaymentsPage />);
     expect(await screen.findByText('No off-portal payments match these filters.')).toBeInTheDocument();
   });
+
+  // B5a ⚠️P (owner-approved 2026-11-30, SCRATCH-CARD-MODULE-DESIGN.md §6A.4).
+  it('B5a-1 (characterization): rows WITH a method keep their exact TDS cell — "194R · Deduct" / "194R · Gross-up" / "194C · Deduct"', async () => {
+    stubFetch(undefined, list({
+      totalRows: 3,
+      rows: [
+        ROW,
+        { ...ROW, id: 'op2', tdsMethodology: 'GROSS_UP', payoutStream: 'INCENTIVE' },
+        { ...ROW, id: 'op3', tdsSection: '194C', tdsMethodology: 'DEDUCT' },
+      ],
+    }));
+    render(<OffPortalPaymentsPage />);
+    const table = await screen.findByTestId('opp-register-table');
+    const cells = within(table).getAllByTestId('opp-tds-cell').map((c) => c.textContent);
+    expect(cells).toEqual(['194R · Deduct', '194R · Gross-up', '194C · Deduct']);
+    expect(within(table).queryByText(/not yet recorded/)).not.toBeInTheDocument();
+  });
+
+  it('B5a-2: a scratch prize with no TDS method (null) shows "Method not yet recorded" — never "Gross-up" / "provisional"; its flags are worded', async () => {
+    stubFetch(undefined, list({
+      rows: [{
+        ...ROW, id: 'op9', payoutStream: 'INCENTIVE', tdsMethodology: null, tdsMethodPending: true,
+        tdsMethodLabel: 'TDS method not yet recorded (scratch prize)', flags: ['SCRATCH_PRIZE', 'TDS_METHOD_PENDING', 'PORTAL_PAN_USED'],
+      }],
+    }));
+    render(<OffPortalPaymentsPage />);
+    const table = await screen.findByTestId('opp-register-table');
+    const cell = within(table).getByTestId('opp-tds-cell');
+    expect(cell).toHaveTextContent('194R · Method not yet recorded');
+    expect(cell).toHaveAttribute('title', 'TDS method not yet recorded (scratch prize)');
+    expect(cell).not.toHaveTextContent(/Gross-up|provisional/);
+    expect(within(table).getByText('Scratch prize')).toBeInTheDocument();
+    expect(within(table).getByText('TDS method not yet recorded')).toBeInTheDocument();
+    expect(within(table).getByText('Portal PAN used')).toBeInTheDocument();
+  });
 });

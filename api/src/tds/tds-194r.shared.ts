@@ -64,6 +64,12 @@ export const NO_PAN_KEY = '__NO_PAN__';
 export const noPanPartnerKey = (partnerId: string): string => `${NO_PAN_KEY}:${partnerId}`;
 export const noPanOutletKey = (clientId: string, outletCode: string): string =>
   `${NO_PAN_KEY}:outlet:${clientId}:${outletCode}`;
+/**
+ * B5a ⚠️P (owner-approved 2026-11-30): `OffPortalPayment.tdsMethodology` NULL = "TDS method pending" (scratch-card
+ * prizes only; a DB CHECK limits NULL to 194R · INCENTIVE · CASH). The register's own upload ALWAYS writes a method.
+ */
+export const isTdsMethodPending = (m: TdsMethodology | null | undefined): m is null | undefined => m == null;
+
 /** True for the bare unattributed key AND every per-deductee no-PAN key. */
 export const isNoPanKey = (key: string): boolean => key === NO_PAN_KEY || key.startsWith(`${NO_PAN_KEY}:`);
 
@@ -313,6 +319,11 @@ export interface OffPortal194RItem {
   amountPaise: bigint;
   paymentDate: Date;
   outletCode: string;
+  /**
+   * B5a ⚠️P (owner-approved 2026-11-30): true when the row's TDS method is pending (`tdsMethodology` NULL — scratch-card
+   * prizes; always 194R incentive cash → cash bucket, client-borne formula). Absent on every row that has a method.
+   */
+  methodPending?: true;
 }
 
 /** A payout taken off the 194R base by a V2 reversal (D1). */
@@ -554,7 +565,9 @@ export async function collect194RBases(db: Tds194RDb, args: Collect194RArgs): Pr
         paymentDate: { gte: start, lt: endExclusive },
         ...(scope ? { OR: [{ panNumber: { in: scopeKeys } }, { panNumber: null, outletCodeKey: { in: scopeCodes } }] } : {}),
       },
-      select: { id: true, outletCode: true, outletCodeKey: true, panNumber: true, amountPaise: true, paymentDate: true, payoutStream: true, paymentMode: true },
+      // B5a: tdsMethodology is read ONLY to tell the report a row is "TDS method pending" (NULL — scratch prizes); the
+      // key, bucket, base and threshold never depend on it (a pending row counts exactly as incentive cash does today).
+      select: { id: true, outletCode: true, outletCodeKey: true, panNumber: true, amountPaise: true, paymentDate: true, payoutStream: true, paymentMode: true, tdsMethodology: true },
     });
     const noPanOp = offPortal.filter((p) => isNoPanCell(p.panNumber)).map((p) => p.outletCode);
     const opOutlets = await outletsByCodeCI(db, noPanOp, clientId);
@@ -576,7 +589,11 @@ export async function collect194RBases(db: Tds194RDb, args: Collect194RArgs): Pr
         p.paymentMode === 'GIFT' ? 'nonCashPaise' : p.payoutStream === 'VISIBILITY' ? 'visPaise' : 'cashPaise';
       add(key, hasPan, args.offPortalForThresholdOnly && bucket === 'visPaise' ? 'nonCashPaise' : bucket, p.amountPaise);
       noteOutlet?.(key, p.outletCode);
-      offPortalSink?.(key, { id: p.id, hasPan, bucket, amountPaise: p.amountPaise, paymentDate: p.paymentDate, outletCode: p.outletCode });
+      offPortalSink?.(key, {
+        id: p.id, hasPan, bucket, amountPaise: p.amountPaise, paymentDate: p.paymentDate, outletCode: p.outletCode,
+        // B5a: present ONLY on a pending row — the item of every row that has a method is unchanged.
+        ...(isTdsMethodPending(p.tdsMethodology) ? { methodPending: true as const } : {}),
+      });
     }
   }
   return out;

@@ -10,7 +10,7 @@ import { JwtPayload } from '../../common/decorators/current-user.decorator';
 import { platformWide } from '../../common/tenant-scope';
 import { REPORTS_CLIENT_ID } from '../../common/report-recipients';
 import { fyOfToday } from '../../tds/tds.helpers';
-import { paiseToRupees } from '../../common/money';
+import { formatINR, paiseToRupees } from '../../common/money';
 import { istMonthKey, istMonthBounds, monthYearIST } from '../../common/ist-date';
 
 /**
@@ -200,6 +200,16 @@ export class FinanceDashboardService {
           outstandingRupees: FinanceDashboardService.round2(paiseToRupees(summary194R.totalOutstandingPaise)),
           // Disclosure — only when imported (vendor) payouts are counted in THIS FY.
           ...(report194R.importedPayoutsNote ? { importedPayoutsNote: report194R.importedPayoutsNote } : {}),
+          // B5a ⚠️P: scratch prizes whose TDS method is not yet recorded — only when there are any (else the tile is
+          // unchanged). They are already inside the liability above.
+          ...((summary194R.totalOffPortalMethodPendingPaise ?? 0n) > 0n
+            ? {
+                methodPendingRupees: FinanceDashboardService.round2(paiseToRupees(summary194R.totalOffPortalMethodPendingPaise!)),
+                methodPendingNote:
+                  `Includes ${formatINR(summary194R.totalOffPortalMethodPendingPaise!)} scratch prizes across ` +
+                  `${summary194R.offPortalMethodPendingRetailerCount ?? 0} retailer${summary194R.offPortalMethodPendingRetailerCount === 1 ? '' : 's'} (TDS method not yet recorded).`,
+              }
+            : {}),
         },
         sec194C,
       },

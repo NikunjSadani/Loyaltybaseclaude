@@ -134,6 +134,31 @@ describe('Admin Finance Dashboard — real data', () => {
     );
   });
 
+  it('B5a: the 194R tile notes scratch prizes with TDS method not yet recorded only when the API sends them (> 0)', async () => {
+    mockFetchOk();
+    const { unmount } = render(<FinanceDashboardPage />);
+    await screen.findByText('Section 194R');
+    expect(screen.queryByTestId('finance-tds-method-pending-note')).not.toBeInTheDocument();
+    unmount();
+
+    const withPending = {
+      ...PAYLOAD,
+      tds: {
+        ...PAYLOAD.tds,
+        sec194R: {
+          ...PAYLOAD.tds.sec194R,
+          methodPendingRupees: 25000,
+          methodPendingNote: 'Includes ₹25,000.00 scratch prizes across 2 retailers (TDS method not yet recorded).',
+        },
+      },
+    };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve(withPending) }));
+    render(<FinanceDashboardPage />);
+    expect(await screen.findByTestId('finance-tds-method-pending-note')).toHaveTextContent(
+      'Includes ₹25,000.00 scratch prizes across 2 retailers (TDS method not yet recorded). Already included in the liability above.',
+    );
+  });
+
   it('RD4: renders a fund balance value', async () => {
     mockFetchOk();
     render(<FinanceDashboardPage />);

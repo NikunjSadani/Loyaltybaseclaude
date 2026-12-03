@@ -463,6 +463,35 @@ describe('TDS — Admin TDS page API wiring', () => {
     expect(screen.queryByTestId('r194-offportal-shortfall')).not.toBeInTheDocument();
   });
 
+  // B5a ⚠️P: scratch prizes whose TDS method is not yet recorded — a line on the 194R summary only when > 0.
+  it('TDS21b: 194R summary says the scratch prizes with TDS method not yet recorded only when > 0', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ success: true, data: CONTRACT.r194 }) }));
+    const { unmount } = render(<AdminTdsPage />);
+    await screen.findByTestId('r194-summary-liability');
+    expect(screen.queryByTestId('r194-method-pending')).not.toBeInTheDocument();
+    unmount();
+
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ success: true, data: { ...CONTRACT.r194,
+        summary: { ...CONTRACT.r194.summary, totalOffPortalMethodPendingPaise: '0', offPortalMethodPendingRetailerCount: 0 } } }),
+    }));
+    const zero = render(<AdminTdsPage />);
+    await screen.findByTestId('r194-summary-liability');
+    expect(screen.queryByTestId('r194-method-pending')).not.toBeInTheDocument();
+    zero.unmount();
+
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ success: true, data: { ...CONTRACT.r194,
+        summary: { ...CONTRACT.r194.summary, totalOffPortalMethodPendingPaise: '2500000', offPortalMethodPendingRetailerCount: 3 } } }),
+    }));
+    render(<AdminTdsPage />);
+    expect(await screen.findByTestId('r194-method-pending')).toHaveTextContent(
+      'Scratch prizes with TDS method not yet recorded: ₹25,000.00 across 3 retailers — included in the liability above.',
+    );
+  });
+
   it('TDS22: 194C rows show the note + off-portal lines; the banner sums the rows', async () => {
     mockUseAdminSession.mockReturnValue({ role: 'GIFSY_ADMIN', name: 'Op', canManageSchemes: false } as ReturnType<typeof useAdminSession>);
     const c = { ...CONTRACT.r194c, rows: [{ ...CONTRACT.r194c.rows[0], offPortalPaidPaise: '300000', offPortalNotWithheldPaise: '300000', offPortalShortfallTdsPaise: '3000', note: 'Includes ₹3,000.00 paid off-portal in full.' }] };
