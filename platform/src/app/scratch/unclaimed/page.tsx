@@ -35,6 +35,11 @@ import { ACCEPTED_STATUSES, deliveryTone, UNTRACKED_NOTE, untrackedOnly } from '
 import { appendUnique, useLatestRequest } from '@/lib/scratch/paging';
 import { ClosedBanner, ErrorBox, Loading, WithScratchCampaign } from '../_components/scratch-shared';
 
+/** From after To (ISO yyyy-mm-dd compares as text) — the filter is refused with an inline error, never sent. */
+function dateRangeError(from?: string, to?: string): string | null {
+  return from && to && from > to ? '“Redeemed from” is after “Redeemed to” — pick a From date on or before the To date.' : null;
+}
+
 export default function ScratchUnclaimedPage() {
   return (
     <WithScratchCampaign>{(me, campaign, picker) => <Unclaimed key={campaign.id} me={me} campaign={campaign} picker={picker} />}</WithScratchCampaign>
@@ -87,8 +92,10 @@ function Unclaimed({ me, campaign, picker }: { me: ScratchMe; campaign: ScratchM
   };
 
   const set = (patch: Partial<ScratchTxFilters>) => setDraft((d) => ({ ...d, ...patch }));
+  const dateError = dateRangeError(draft.from, draft.to);
   const apply = (e?: React.FormEvent) => {
     e?.preventDefault();
+    if (dateError) return; // shown inline next to the dates — never applied
     setFilters({ ...draft });
   };
   const clear = () => {
@@ -159,12 +166,33 @@ function Unclaimed({ me, campaign, picker }: { me: ScratchMe; campaign: ScratchM
         </label>
         <label className="flex flex-col text-xs text-gray-600">
           Redeemed from
-          <input type="date" aria-label="From" className="mt-1 rounded-lg border border-gray-300 px-2 py-2 text-sm" value={draft.from ?? ''} onChange={(e) => set({ from: e.target.value })} />
+          <input
+            type="date"
+            aria-label="From"
+            aria-invalid={dateError ? true : undefined}
+            aria-describedby={dateError ? 'unclaimed-date-error' : undefined}
+            className={`mt-1 rounded-lg border px-2 py-2 text-sm ${dateError ? 'border-red-400' : 'border-gray-300'}`}
+            value={draft.from ?? ''}
+            onChange={(e) => set({ from: e.target.value })}
+          />
         </label>
         <label className="flex flex-col text-xs text-gray-600">
           Redeemed to
-          <input type="date" aria-label="To" className="mt-1 rounded-lg border border-gray-300 px-2 py-2 text-sm" value={draft.to ?? ''} onChange={(e) => set({ to: e.target.value })} />
+          <input
+            type="date"
+            aria-label="To"
+            aria-invalid={dateError ? true : undefined}
+            aria-describedby={dateError ? 'unclaimed-date-error' : undefined}
+            className={`mt-1 rounded-lg border px-2 py-2 text-sm ${dateError ? 'border-red-400' : 'border-gray-300'}`}
+            value={draft.to ?? ''}
+            onChange={(e) => set({ to: e.target.value })}
+          />
         </label>
+        {dateError && (
+          <p id="unclaimed-date-error" role="alert" className="text-xs text-red-700 sm:col-span-2 lg:col-span-4">
+            {dateError} Filters not applied.
+          </p>
+        )}
         <label className="flex flex-col text-xs text-gray-600">
           Search
           <input
@@ -330,7 +358,7 @@ function UnclaimedRow({ row, onChanged }: { row: ScratchUnclaimedRow; onChanged:
         {row.canResend ? (
           <Button size="sm" className="min-h-11 sm:min-h-0" onClick={() => setConfirm(true)} disabled={busy}>
             <RefreshCw className="w-4 h-4 mr-1" aria-hidden="true" />
-            Resend link
+            Send a new link
           </Button>
         ) : (
           row.resendBlockedReason && <p className="text-xs text-gray-500 self-center">{row.resendBlockedReason}</p>

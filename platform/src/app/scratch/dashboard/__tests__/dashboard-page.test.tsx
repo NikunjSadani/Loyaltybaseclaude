@@ -183,6 +183,9 @@ describe('/scratch/dashboard', () => {
     const att = await screen.findByTestId('attention');
     expect(att).toHaveTextContent('2 link messages with no delivery report after 24 h');
     expect(att).not.toHaveTextContent(/link messages? failed/);
+    // plain words for HO / MIS: no vendor name in the delivery copy
+    expect(att).toHaveTextContent('The messaging service accepted these, but no delivery report came back within 24 hours');
+    expect(att).not.toHaveTextContent(/MSG91/);
     const links = screen.getAllByRole('link', { name: 'See them' });
     expect(links.every((l) => l.getAttribute('href') === '/scratch/transactions?delivery=problem')).toBe(true);
     const table = screen.getByRole('table', { name: 'Message counters' });
@@ -190,6 +193,18 @@ describe('/scratch/dashboard', () => {
     const wa = screen.getByRole('row', { name: /WhatsApp/ });
     // Delivered · waiting · no report 24 h · not tracked · report expired · sending · failed · never sent
     expect(wa).toHaveTextContent(/WhatsApp\s*0\s*1\s*2\s*3\s*1\s*0\s*0\s*0/);
+  });
+
+  it('phones: every card in the dashboard grids can shrink (min-w-0) so the wide messages table scrolls inside its card instead of being clipped', async () => {
+    render(page({ status: 'ready', me: meOf() }));
+    const grid = await screen.findByTestId('dashboard-progress-grid');
+    expect(grid.children).toHaveLength(2);
+    for (const card of Array.from(grid.children)) expect(card.className).toMatch(/(^|\s)min-w-0(\s|$)/);
+    // the table's own wrapper is what scrolls
+    const table = screen.getByRole('table', { name: 'Message counters' });
+    expect(table.parentElement!.className).toMatch(/overflow-x-auto/);
+    expect(grid.contains(table)).toBe(true);
+    for (const tile of Array.from(screen.getByTestId('dashboard-stats-grid').children)) expect(tile.className).toMatch(/(^|\s)min-w-0(\s|$)/);
   });
 
   it('counts use Indian digit grouping', async () => {
@@ -208,6 +223,9 @@ describe('/scratch/dashboard', () => {
     expect(t).toHaveTextContent('No zone');
     expect(t).not.toHaveTextContent('UNZONED');
     expect(screen.getByText(/count under the ZNM above them in the sales hierarchy/)).toBeInTheDocument();
+    // every label is joined with a space on both sides (no "ZNMabove" run-on)
+    expect(screen.getByText(/Reps with no ZNM above them, or with a broken reporting chain, count under "No zone"/)).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/ZNMabove|noZNM/);
     // honest column: active people, managers included (not just "sales people" / reps)
     expect(t).toHaveTextContent('Active people (incl. managers)');
     expect(screen.queryByTestId('broken-chains')).not.toBeInTheDocument();
@@ -278,7 +296,7 @@ describe('/scratch/dashboard', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Scratch cards are not switched on for this brand.');
   });
 
-  describe('possible self-dealing (audit 2026-11-30 — HO / Gifsy / MIS only)', () => {
+  describe('flagged redemptions / possible self-dealing (audit 2026-11-30 + 2026-12-04 — HO / Gifsy / MIS only)', () => {
     const RULES = [
       'Outlet mobile is the phone of a staff member of this brand (active, inactive or removed).',
       'The UPI ID is a phone number (e.g. 98xxxxxxxx@ybl) that is the phone of a staff member.',
@@ -292,13 +310,29 @@ describe('/scratch/dashboard', () => {
       render(page({ status: 'ready', me: meOf() }));
       const att = await screen.findByTestId('attention');
       const item = screen.getByTestId('attention-self-dealing');
-      expect(item).toHaveTextContent('Possible self-dealing: 3 redemptions');
+      // honest heading: the total is "to check"; self-dealing is named only because a staff-phone rule matched
+      expect(item).toHaveTextContent('Redemptions to check: 3');
+      expect(item).toHaveTextContent(/possible self-dealing/);
+      expect(item.className).toMatch(/bg-red-50/);
       expect(item).toHaveTextContent('Outlet mobile is a staff phone: 2');
       expect(item).toHaveTextContent('Rep has many not-in-list outlets: 1');
       expect(item).toHaveTextContent("Shares a UPI name with this rep's other outlets: 1");
       expect(item).not.toHaveTextContent('UPI looks like a staff phone'); // zero counts are not listed
       for (const r of RULES) expect(item).toHaveTextContent(r);
       expect(att).not.toHaveTextContent(/STAFF_MOBILE|REP_MANY_NEW_OUTLETS|REP_SHARED_UPI_NAME/);
+      expect(screen.getByRole('link', { name: 'See flagged redemptions' })).toHaveAttribute('href', '/scratch/transactions?flagged=true');
+    });
+
+    it('only "many not-in-list outlets" flagged: an amber "to check" card that never says self-dealing; link still filters', async () => {
+      payload = dash({ needsAttention: { selfDealing: { ...flagged, redemptions: 4, byRule: { STAFF_MOBILE: 0, STAFF_UPI: 0, REP_MANY_NEW_OUTLETS: 4, REP_SHARED_UPI_NAME: 0 } } } });
+      render(page({ status: 'ready', me: meOf() }));
+      const item = await screen.findByTestId('attention-self-dealing');
+      expect(item).toHaveTextContent('Redemptions to check: 4');
+      expect(item).toHaveTextContent('Rep has many not-in-list outlets: 4');
+      expect(item).toHaveTextContent('None matched a staff phone or UPI');
+      expect(item).not.toHaveTextContent(/self-dealing/i);
+      expect(item.className).toMatch(/bg-amber-50/);
+      expect(item.className).not.toMatch(/bg-red-50/);
       expect(screen.getByRole('link', { name: 'See flagged redemptions' })).toHaveAttribute('href', '/scratch/transactions?flagged=true');
     });
 

@@ -203,16 +203,16 @@ describe('self-dealing flags (audit 2026-11-30 — HO / Gifsy / MIS only)', () =
 
   it('Excel: a "Possible self-dealing" column with label + reason when the server sent flags; "None" when clean', () => {
     const rows = exportSheetRows([txRow({ flags: FLAGS }), txRow({ id: 'r2', ref: 'SC-DIW-000002', flags: [] })]);
-    expect(rows[0]['Possible self-dealing']).toBe(
+    expect(rows[0]['Flags to check']).toBe(
       "Outlet mobile is a staff phone — Outlet mobile is the phone of staff member Asha. | Shares a UPI name with this rep's other outlets — 2 of this rep's outlets use UPI IDs with the same name (ram…@…).",
     );
-    expect(rows[1]['Possible self-dealing']).toBe(rows[0]['Possible self-dealing']); // same redemption, second card
-    expect(rows[2]['Possible self-dealing']).toBe('None');
+    expect(rows[1]['Flags to check']).toBe(rows[0]['Flags to check']); // same redemption, second card
+    expect(rows[2]['Flags to check']).toBe('None');
   });
 
   it('Excel: no flags column at all for sales (the server sends flags: null)', () => {
     const rows = exportSheetRows([txRow()]);
-    expect(Object.keys(rows[0])).not.toContain('Possible self-dealing');
+    expect(Object.keys(rows[0])).not.toContain('Flags to check');
   });
 
   it('the flags column survives the formula-safe workbook path', () => {
@@ -221,7 +221,7 @@ describe('self-dealing flags (audit 2026-11-30 — HO / Gifsy / MIS only)', () =
       items: [txRow({ flags: [{ code: 'STAFF_UPI', message: '=cmd|x The UPI ID is the phone number of staff member Ravi.' }] })],
     });
     const rows = XLSX.utils.sheet_to_json<Record<string, string>>(XLSX.read(bytes, { type: 'array' }).Sheets.Redemptions);
-    expect(rows[0]['Possible self-dealing']).toBe('UPI looks like a staff phone — =cmd|x The UPI ID is the phone number of staff member Ravi.');
+    expect(rows[0]['Flags to check']).toBe('UPI looks like a staff phone — =cmd|x The UPI ID is the phone number of staff member Ravi.');
   });
 });
 

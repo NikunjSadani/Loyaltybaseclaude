@@ -1,7 +1,7 @@
 /**
  * 1b B3 / B4 pure rules — unclaimed progress filter, delivery words (never-sent / not delivered / no report /
  * no message at all), manager chain (removed managers kept, tenant rung names), one-row-per-card history rows with
- * the masked amount, unclaimed rows without amounts.
+ * the masked amount, unclaimed rows without amounts; "Paid on" is a DATE (the stored IST day start), never "12:00 am".
  */
 import {
   amountCell,
@@ -10,6 +10,8 @@ import {
   HISTORY_HEADERS,
   historyHeadersFor,
   historyRows,
+  istDateOnlyText,
+  istText,
   managerChainText,
   NO_MESSAGE_TEXT,
   SheetRedemption,
@@ -104,6 +106,27 @@ const red = (over: Partial<SheetRedemption> = {}): SheetRedemption => ({
   ...over,
 });
 
+/** How the payout import stores a "Paid on" date: the start of that IST day (tds.helpers istDayStartInstant). */
+const istDayStart = (y: number, m: number, d: number) => new Date(Date.UTC(y, m - 1, d) - 330 * 60_000);
+
+describe('istDateOnlyText', () => {
+  it('an IST day start → the date only (no made-up 12:00 am)', () => {
+    expect(istDateOnlyText(istDayStart(2026, 12, 3))).toBe('3 Dec 2026');
+    expect(istDateOnlyText(istDayStart(2026, 12, 3).toISOString())).toBe('3 Dec 2026');
+    expect(istText(istDayStart(2026, 12, 3))).toMatch(/12:00\s*am/i); // what the column used to say
+  });
+  it('a real time of day is never hidden — the full date + time is kept', () => {
+    const t = new Date(Date.UTC(2026, 11, 3, 6, 34)); // 3 Dec 2026, 12:04 pm IST
+    expect(istDateOnlyText(t)).toBe(istText(t));
+    expect(istDateOnlyText(t)).toMatch(/12:04/);
+  });
+  it('none / invalid → empty', () => {
+    expect(istDateOnlyText(null)).toBe('');
+    expect(istDateOnlyText(undefined)).toBe('');
+    expect(istDateOnlyText('not a date')).toBe('');
+  });
+});
+
 describe('historyRows (B3)', () => {
   const extras = new Map([
     ['c1', { approvedAt: new Date(NOW), approvalRemark: 'ok', approvalSubRemark: 'checked', utr: 'UTR123', paidAt: new Date(NOW), payoutFailureReason: null }],
@@ -123,6 +146,15 @@ describe('historyRows (B3)', () => {
     expect(rows[0][col('Redeemed by')]).toBe('Rep (removed)');
     expect(rows[0][col('SMS link')]).toBe(NO_MESSAGE_TEXT);
     expect(rows[0][col('WhatsApp link')]).toBe('Delivered');
+  });
+  it('"Paid on (IST)" is the paid DATE only; other date columns keep their time', () => {
+    const x = new Map([['c1', { approvedAt: new Date(NOW), approvalRemark: null, approvalSubRemark: null, utr: 'U', paidAt: istDayStart(2026, 12, 3), payoutFailureReason: null }]]);
+    const rows = historyRows('acme', red(), x);
+    const col = (h: (typeof HISTORY_HEADERS)[number]) => HISTORY_HEADERS.indexOf(h);
+    expect(rows[0][col('Paid on (IST)')]).toBe('3 Dec 2026');
+    expect(rows[0][col('Approved / rejected on (IST)')]).toBe(istText(new Date(NOW)));
+    expect(String(rows[0][col('Approved / rejected on (IST)')])).toMatch(/\d:\d\d/);
+    expect(rows[1][col('Paid on (IST)')]).toBe('');
   });
   it('SALES rows leave out the head-office-only columns (approval remark, payout failure reason), aligned to their headers', () => {
     const x = new Map([['c1', { approvedAt: new Date(NOW), approvalRemark: 'HO only', approvalSubRemark: null, utr: 'U', paidAt: null, payoutFailureReason: 'frozen' }]]);

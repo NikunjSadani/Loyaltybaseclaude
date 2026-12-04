@@ -508,7 +508,16 @@ export class ScratchApprovalsService {
       return { state: 'QUEUED', text: `The "approved" message (${what}) is queued and goes out within a minute. Check its status on this page.`, outcomes };
     }
     if (o.status === 'SENT') {
-      return { state: 'SENT', text: `"Approved" WhatsApp handed to the provider for the outlet (${what}) — delivery shows on this page when the report arrives.`, outcomes };
+      // Only promise a delivery report when receipts are on (same gate as the messenger) — on staging they are off and
+      // no report ever arrives (staging screen pass 2026-12-04).
+      const tracked = process.env.DELIVERY_RECEIPTS_ENABLED === 'true';
+      return {
+        state: 'SENT',
+        text: tracked
+          ? `"Approved" WhatsApp handed to the provider for the outlet (${what}) — delivery shows on this page when the report arrives.`
+          : `"Approved" WhatsApp handed to the provider for the outlet (${what}). Delivery reports are switched off, so delivery can't be confirmed here.`,
+        outcomes,
+      };
     }
     // One reason, said once (the messenger's error already starts with its own words — never "NOT sent: Not sent — …").
     const reason = (o.error ?? '').trim() || `status ${o.status.toLowerCase().replace(/_/g, ' ')}`;

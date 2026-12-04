@@ -35,11 +35,22 @@ export const CARD_INSERT_CHUNK = 1_000;
 export const CARD_NUMBER_MAX_ROUNDS = 5;
 const TX_OPTS = { maxWait: 10_000, timeout: 180_000 } as const;
 
+/** POST …/cards response (form + Excel confirm). `alreadyCreated` = a repeat of the same request key (2026-12-04). */
+export interface BatchCreatedView {
+  batchId: string;
+  source: ScratchStockSource;
+  cardCount: number;
+  totalPaise: string;
+  lines: Array<StoredLine & { clubName: string }>;
+  clubsLocked: string[];
+  alreadyCreated: boolean;
+}
+
 function refuse(intro: string, problems: string[]): never {
   throw new UnprocessableEntityException({ message: `${intro} ${problems.join(' ')}`.trim(), details: { problems } });
 }
 
-interface StoredLine {
+export interface StoredLine {
   clubId: string;
   amountPaise: string;
   count: number;
@@ -264,11 +275,17 @@ export class ScratchCardsService {
     source: ScratchStockSource,
     file: { name: string; sha256: string; previewId: string } | null,
     note: string | undefined,
-  ) {
+    requestKey: string | null = null,
+  ): Promise<BatchCreatedView> {
     const clientId = user.clientId;
     try {
       return await this.prisma.$transaction(async (tx) => {
         const clubs = await this.lockForCards(tx, clientId, campaignId, lines.map((l) => l.clubId));
+        // Same key committed while we waited for the club locks (concurrent double-submit) ⇒ that batch, nothing new.
+        if (requestKey) {
+          const replay = await this.findBatchReplay(tx, clientId, campaignId, requestKey, lines);
+          if (replay) return replay;
+        }
         const campaign = await this.loadCampaign(tx, clientId, campaignId);
         const known = new Map(clubs.map((c) => [c.id, c]));
         const missing = [...new Set(lines.map((l) => l.clubId))].filter((id) => !known.has(id));
@@ -300,6 +317,7 @@ export class ScratchCardsService {
             source,
             fileName: file?.name ?? null,
             fileSha256: file?.sha256 ?? null,
+            requestKey,
             lines: stored as unknown as Prisma.InputJsonValue,
             cardCount: totalCards,
             totalPaise,
@@ -346,17 +364,80 @@ export class ScratchCardsService {
             entityType: 'ScratchStockBatch',
             entityId: batch.id,
             newValues: view as unknown as Prisma.InputJsonValue,
-            metadata: { clientId, module: 'scratch-cards', campaignId, fileName: file?.name ?? null, fileSha256: file?.sha256 ?? null, note: note ?? null },
+            metadata: {
+              clientId,
+              module: 'scratch-cards',
+              campaignId,
+              fileName: file?.name ?? null,
+              fileSha256: file?.sha256 ?? null,
+              note: note ?? null,
+              requestKey,
+            },
           },
         });
-        return view;
+        return { ...view, alreadyCreated: false };
       }, TX_OPTS);
     } catch (e) {
+      // Two same-key requests raced past the in-tx check: the unique (campaignId, requestKey) let exactly one insert;
+      // the loser answers with the winner's batch.
+      if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002' && requestKey) {
+        const replay = await this.findBatchReplay(this.prisma, clientId, campaignId, requestKey, lines);
+        if (replay) return replay;
+      }
       if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002' && file) {
         throw new ConflictException('This file was just applied by someone else. Nothing more was created — check the batches list.');
       }
       throw e;
     }
+  }
+
+  /**
+   * The batch this campaign already created under `requestKey`, answered in the SAME shape as a fresh create (the
+   * audit row written with it holds the exact view) + `alreadyCreated: true`. The key reused for DIFFERENT lines ⇒ a
+   * loud 409 — never a silent replay of something the admin did not ask for. Null when the key is unused.
+   */
+  private async findBatchReplay(db: Db, clientId: string, campaignId: string, requestKey: string, lines: CardLine[] | null): Promise<BatchCreatedView | null> {
+    const b = await db.scratchStockBatch.findFirst({ where: { clientId, campaignId, requestKey } });
+    if (!b) return null;
+    // Audit 2026-12-04 (M1): a batch created under this key and CANCELLED since must never be replayed as "already
+    // created" — the cards no longer exist. Refuse loudly so the admin reloads and creates afresh (new key).
+    if (b.cancelledAt) {
+      throw new ConflictException(
+        `The batch this request created was cancelled on ${b.cancelledAt.toISOString().slice(0, 10)} — its cards no longer exist. ` +
+          'Nothing was created now. Reload the page and create the cards again.',
+      );
+    }
+    const stored = linesOf(b.lines);
+    if (lines) {
+      const same =
+        stored.length === lines.length &&
+        stored.every((s, i) => s.clubId === lines[i].clubId && s.amountPaise === lines[i].amountPaise.toString() && s.count === lines[i].count);
+      if (!same) {
+        throw new ConflictException(
+          'This request was already used to create a DIFFERENT set of cards (see the batches list). Nothing more was created — reload the page and try again.',
+        );
+      }
+    }
+    const audit = await db.auditLog.findFirst({
+      where: { entityType: 'ScratchStockBatch', entityId: b.id, action: { in: [AuditAction.CREATE, AuditAction.IMPORT] } },
+      orderBy: { createdAt: 'asc' },
+      select: { newValues: true },
+    });
+    const logged = (audit?.newValues ?? null) as Partial<Omit<BatchCreatedView, 'alreadyCreated'>> | null;
+    if (logged && logged.batchId === b.id && Array.isArray(logged.lines) && Array.isArray(logged.clubsLocked)) {
+      return { ...(logged as Omit<BatchCreatedView, 'alreadyCreated'>), alreadyCreated: true };
+    }
+    const clubs = await this.clubsOf(db, clientId, campaignId);
+    const names = new Map(clubs.map((c) => [c.id, c.name]));
+    return {
+      batchId: b.id,
+      source: b.source,
+      cardCount: b.cardCount,
+      totalPaise: b.totalPaise.toString(),
+      lines: stored.map((s) => ({ ...s, clubName: names.get(s.clubId) ?? '(deleted club)' })),
+      clubsLocked: [],
+      alreadyCreated: true,
+    };
   }
 
   private alreadyAppliedMessage(b: { id: string; createdAt: Date; cancelledAt: Date | null; cardCount: number }): string {
@@ -367,9 +448,17 @@ export class ScratchCardsService {
     );
   }
 
-  async createFromForm(user: JwtPayload, campaignId: string, dto: CreateScratchCardsDto) {
+  async createFromForm(user: JwtPayload, campaignId: string, dto: CreateScratchCardsDto): Promise<BatchCreatedView> {
     const clubs = await this.clubsOf(this.prisma, user.clientId, campaignId);
     await this.loadCampaign(this.prisma, user.clientId, campaignId);
+    const requestKey = dto.requestKey ?? null;
+    if (requestKey) {
+      // Fast path for a retry after a lost reply — answered BEFORE re-validating, so a club edited since can't turn a
+      // batch that WAS created into a misleading "not created" refusal. Lines are compared exactly (else 409).
+      const want = this.exactLines(dto.lines);
+      const replay = await this.findBatchReplay(this.prisma, user.clientId, campaignId, requestKey, want);
+      if (replay) return replay;
+    }
     const names = new Map(clubs.map((c) => [c.id, c.name]));
     const problems: string[] = [];
     const lines: CardLine[] = [];
@@ -386,7 +475,16 @@ export class ScratchCardsService {
     });
     if (!problems.length) problems.push(...batchProblems(lines, (id) => names.get(id) ?? id));
     if (problems.length) refuse('Cards not created:', problems);
-    return this.createBatch(user, campaignId, lines, 'FORM', null, dto.note?.trim() || undefined);
+    return this.createBatch(user, campaignId, lines, 'FORM', null, dto.note?.trim() || undefined, requestKey);
+  }
+
+  /** The request's lines in stored form for the replay comparison (an unparseable line can never match a stored one). */
+  private exactLines(lines: CreateScratchCardsDto['lines']): CardLine[] {
+    return lines.map((l) => {
+      const d = denominationToPaise(l.amountRupees);
+      const c = countReason(l.count);
+      return { clubId: l.clubId, amountPaise: d.reason ? BigInt(-1) : d.paise!, count: c.reason ? -1 : c.count! };
+    });
   }
 
   // ─── Excel ─────────────────────────────────────────────────────────────────

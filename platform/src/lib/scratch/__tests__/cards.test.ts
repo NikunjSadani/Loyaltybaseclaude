@@ -2,7 +2,7 @@
 /** lib/scratch/cards — money formatting (exact), form checks (every problem), URLs/bodies, formula-safe rejected-rows workbook. */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import * as XLSX from 'xlsx';
-import { buildRejectedCardsWorkbook, formatPaise, formLineProblems, scratchCardsApi, toCreateBody } from '../cards';
+import { buildRejectedCardsWorkbook, createOutcomeUncertain, formatPaise, formLineProblems, scratchCardsApi, toCreateBody } from '../cards';
 
 const fetchMock = vi.fn();
 beforeEach(() => {
@@ -85,5 +85,17 @@ describe('buildRejectedCardsWorkbook', () => {
     const c = wb.Sheets['Rejected rows']['B2'];
     expect(c.f).toBeUndefined();
     expect(String(c.v).startsWith('=')).toBe(false);
+  });
+});
+
+describe('createOutcomeUncertain (audit 2026-12-04)', () => {
+  it('unknown only for no reply / 5xx / timeouts / an empty 2xx — an explicit refusal is definite', () => {
+    expect(createOutcomeUncertain({ ok: false, message: "Couldn't reach the server." })).toBe(true);
+    expect(createOutcomeUncertain({ ok: false, status: 502, message: 'Bad gateway' })).toBe(true);
+    expect(createOutcomeUncertain({ ok: false, status: 408, message: 'Timeout' })).toBe(true);
+    expect(createOutcomeUncertain({ ok: false, status: 200, message: 'The server reply was empty. Please refresh the page.' })).toBe(true);
+    expect(createOutcomeUncertain({ ok: false, status: 200, message: 'Club X is locked.' })).toBe(false);
+    expect(createOutcomeUncertain({ ok: false, status: 409, message: 'The batch this request created was cancelled' })).toBe(false);
+    expect(createOutcomeUncertain({ ok: true, data: {} })).toBe(false);
   });
 });

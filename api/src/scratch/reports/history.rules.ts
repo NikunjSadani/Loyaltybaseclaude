@@ -93,6 +93,22 @@ export function istText(d: Date | string | null | undefined): string {
   return x.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' });
 }
 
+/** IST offset (+05:30) in ms — IST has no daylight saving. */
+const IST_OFFSET_MS = 330 * 60_000;
+
+/**
+ * A date that is stored as the START of an IST day (e.g. a card's `paidAt`: the payout import writes the uploaded
+ * "Paid on" DATE as istDayStartInstant(day) — there is no time of day) → "3 Dec 2026". Any other instant keeps the full
+ * date + time (istText), so a real time is never hidden. '' for none.
+ */
+export function istDateOnlyText(d: Date | string | null | undefined): string {
+  if (!d) return '';
+  const x = d instanceof Date ? d : new Date(d);
+  if (Number.isNaN(x.getTime())) return '';
+  if ((x.getTime() + IST_OFFSET_MS) % 86_400_000 !== 0) return istText(x);
+  return x.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', year: 'numeric' });
+}
+
 /** Whole days since `from` (floor, never negative). */
 export function daysSince(from: Date | null | undefined, now: number): number | '' {
   if (!from) return '';
@@ -263,7 +279,8 @@ function historyRowsAll(clientId: string, r: SheetRedemption, extras: ReadonlyMa
       remark,
       c ? payoutText(c.payoutStatus) : '',
       x?.utr ?? '',
-      istText(x?.paidAt),
+      // `paidAt` is the uploaded paid DATE (IST day start) — a time would be a made-up "12:00 am".
+      istDateOnlyText(x?.paidAt),
       x?.payoutFailureReason ?? '',
       c ? (x?.tds194R ?? '') : '',
       deliveryText(wa),

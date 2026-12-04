@@ -13,9 +13,11 @@
  * unrevealed amount — D1′ scope).
  * Copy (UI/UX audit): plain words for HO / MIS — no vendor names or internal codes; every count in Indian grouping;
  * each removed holder has its own Retrieve link that opens Allocate with that person pre-selected.
- * Possible self-dealing (security audit 2026-11-30): HO / Gifsy / MIS get `needsAttention.selfDealing` — flagged
+ * Flagged redemptions (security audit 2026-11-30): HO / Gifsy / MIS get `needsAttention.selfDealing` — flagged
  * redemptions, counts per rule (plain words, zero counts left out) and the server's rules text — with a link to
- * Transactions filtered to flagged rows. SALES get null and never see it.
+ * Transactions filtered to flagged rows. SALES get null and never see it. Heading is "Redemptions to check: N"; the card
+ * is red and says "possible self-dealing" only when a staff-phone / staff-UPI / shared-UPI rule matched — a
+ * "many not-in-list outlets" match alone is an amber card (audit 2026-12-04).
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
@@ -28,7 +30,7 @@ import { Button } from '@/components/ui/button';
 import { formatInrPaise } from '@/lib/money-format';
 import { LIVE_STATE_LABEL } from '@/lib/scratch/setup';
 import type { ScratchMe, ScratchMeCampaign } from '@/lib/scratch/me';
-import { progressLabel, RISK_FLAG_CODES, riskFlagLabel, scratchReportsApi, zoneLabel, type ScratchDashboard, type ScratchZones } from '@/lib/scratch/reports';
+import { isSelfDealingCode, progressLabel, RISK_FLAG_CODES, riskFlagLabel, scratchReportsApi, zoneLabel, type ScratchDashboard, type ScratchZones } from '@/lib/scratch/reports';
 import { ClosedBanner, ErrorBox, Loading, WithScratchCampaign } from '../_components/scratch-shared';
 
 type Load<T> = { status: 'loading' } | { status: 'error'; message: string } | { status: 'ready'; data: T };
@@ -116,6 +118,9 @@ function Attention({
   );
 }
 
+/** Rules that point at the rep paying themselves / staff — only these make the card red and say "self-dealing". */
+const SELF_DEALING_CODES = RISK_FLAG_CODES.filter(isSelfDealingCode);
+
 function plural(n: number, word: string) {
   return `${n.toLocaleString('en-IN')} ${word}${n === 1 ? '' : 's'}`;
 }
@@ -131,13 +136,21 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
   const selfDealing = sales ? null : (d.needsAttention?.selfDealing ?? null);
   if (selfDealing && selfDealing.redemptions > 0) {
     const counts = RISK_FLAG_CODES.filter((c) => (selfDealing.byRule[c] ?? 0) > 0);
+    // Honest heading (audit 2026-12-04): a redemption flagged only for "rep has many not-in-list outlets" is a pattern
+    // to check, not self-dealing. The card is red + names self-dealing only when a staff-phone / staff-UPI / shared-UPI
+    // rule matched; otherwise it is an amber "to check" card. Same filtered list either way.
+    const selfDealingHits = SELF_DEALING_CODES.reduce((n, c) => n + (selfDealing.byRule[c] ?? 0), 0);
     attention.push(
       <Attention
         key="self-dealing"
         testId="attention-self-dealing"
-        tone="danger"
-        title={`Possible self-dealing: ${plural(selfDealing.redemptions, 'redemption')}`}
-        detail="These redemptions look like the rep may have given cards to themselves or another staff member. Check them before approval."
+        tone={selfDealingHits > 0 ? 'danger' : 'warning'}
+        title={`Redemptions to check: ${inr(selfDealing.redemptions)}`}
+        detail={`${
+          selfDealingHits > 0
+            ? 'Some look like the rep may have given cards to themselves or another staff member (possible self-dealing). '
+            : 'None matched a staff phone or UPI — they match a pattern worth checking. '
+        }A redemption can match more than one rule, so the lines below can add up to more than the total. Check them before approval.`}
         href="/scratch/transactions?flagged=true"
         linkLabel="See flagged redemptions"
       >
@@ -151,7 +164,7 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
         {selfDealing.rules.length > 0 && (
           <div className="mt-1 text-xs">
             <p className="font-medium">How a redemption gets flagged:</p>
-            <ul className="ml-4 list-disc" aria-label="Self-dealing rules">
+            <ul className="ml-4 list-disc" aria-label="Flagging rules">
               {selfDealing.rules.map((r) => (
                 <li key={r}>{r}</li>
               ))}
@@ -186,7 +199,7 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
         key="noreport"
         tone="danger"
         title={`${plural(link.noReport, 'link message')} with no delivery report after 24 h`}
-        detail="MSG91 accepted these, but no delivery report came back within 24 hours — the outlet may not have its link. Check with the outlet or send a new link from Transactions."
+        detail="The messaging service accepted these, but no delivery report came back within 24 hours — the outlet may not have its link. Check with the outlet or send a new link from Transactions."
         href="/scratch/transactions?delivery=problem"
         linkLabel="See them"
       />,
@@ -302,11 +315,11 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
 
   return (
     <div className="space-y-5">
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <StatsCard icon={<Ticket className="w-5 h-5" />} title="Redemptions" value={d.redemptions.total.toLocaleString('en-IN')} />
-        <StatsCard icon={<Link2 className="w-5 h-5" />} title="Links not yet scratched" value={d.redemptions.pendingLinks.toLocaleString('en-IN')} />
-        <StatsCard icon={<Layers className="w-5 h-5" />} title="Cards issued" value={issued.toLocaleString('en-IN')} />
-        <StatsCard icon={<CheckCircle2 className="w-5 h-5" />} title="Cards scratched" value={revealed.toLocaleString('en-IN')} />
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3" data-testid="dashboard-stats-grid">
+        <StatsCard className="min-w-0" icon={<Ticket className="w-5 h-5" />} title="Redemptions" value={d.redemptions.total.toLocaleString('en-IN')} />
+        <StatsCard className="min-w-0" icon={<Link2 className="w-5 h-5" />} title="Links not yet scratched" value={d.redemptions.pendingLinks.toLocaleString('en-IN')} />
+        <StatsCard className="min-w-0" icon={<Layers className="w-5 h-5" />} title="Cards issued" value={issued.toLocaleString('en-IN')} />
+        <StatsCard className="min-w-0" icon={<CheckCircle2 className="w-5 h-5" />} title="Cards scratched" value={revealed.toLocaleString('en-IN')} />
       </div>
 
       <section aria-label="Needs attention">
@@ -378,8 +391,11 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
         </CardContent>
       </Card>
 
-      <div className="grid gap-4 md:grid-cols-2">
-        <Card>
+      {/* min-w-0 on every grid child: a grid item defaults to min-width:auto, so the wide messages table used to stretch
+          its card to ~590 px on a 375 px phone and the page clipped it (no scroll). Now the table's overflow-x-auto
+          wrapper is what scrolls (staging 2026-12-04). */}
+      <div className="grid gap-4 md:grid-cols-2" data-testid="dashboard-progress-grid">
+        <Card className="min-w-0">
           <CardHeader>
             <CardTitle>Outlet progress</CardTitle>
             <CardDescription>Where each redemption’s outlet has got to.</CardDescription>
@@ -387,8 +403,8 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
           <CardContent>
             <ul className="space-y-1 text-sm">
               {d.redemptions.byProgress.map((p) => (
-                <li key={p.progress} className="flex justify-between">
-                  <Link href={`/scratch/transactions?progress=${p.progress}`} className="text-gray-700 hover:underline">
+                <li key={p.progress} className="flex flex-wrap justify-between gap-x-3">
+                  <Link href={`/scratch/transactions?progress=${p.progress}`} className="min-w-0 break-words text-gray-700 hover:underline">
                     {progressLabel(p.progress)}
                   </Link>
                   <span className="text-gray-900 font-medium">
@@ -399,7 +415,7 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
             </ul>
           </CardContent>
         </Card>
-        <Card>
+        <Card className="min-w-0">
           <CardHeader>
             <CardTitle>Messages to outlets</CardTitle>
             <CardDescription>

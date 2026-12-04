@@ -17,7 +17,9 @@
  * WP-W7: once the module is on, the shell loads GET /api/scratch/me and keeps only the items it says apply (e.g. no
  * Allocate for a rep with nobody below them). The menu stays empty until /me answers (no flash of a wrong item); if
  * /me fails, the role-based menu is shown WITH a loud banner + Retry (the backend still refuses anything not allowed).
- * The /me answer is shared with the pages through ScratchMeContext.
+ * The /me answer is shared with the pages through ScratchMeContext; it is re-read in the background after setup
+ * changes and on window focus (throttled) — a failed re-read keeps the old data and shows the amber "may be out of
+ * date" banner (never silent).
  *
  * Routes (owner 2026-11-30 Lane B #5): the dashboard is `/scratch/dashboard`; `/scratch` and `/scratch/setup` are
  * server redirects (to the dashboard / campaigns) so the nav highlight is right on every sub-page — see scratch-nav.ts.
@@ -36,7 +38,7 @@ import type { NavItem } from '@/components/layout/nav-bottom';
 import { Sidebar } from '@/components/layout/sidebar';
 import { SiteFooter } from '@/components/layout/site-footer';
 import { RequireAuth } from '@/components/auth/require-auth';
-import { PORTAL_ROLES, getRoleHome, getStoredUser, logout } from '@/lib/auth-client';
+import { PORTAL_ROLES, getAssumedBrand, getRoleHome, getStoredUser, logout } from '@/lib/auth-client';
 import { useClientConfig } from '@/lib/platform/client-config-context';
 import { appDisplayName } from '@/lib/platform/app-display-name';
 import { useScratchLanding, ScratchLandingFailed } from '@/lib/scratch-landing';
@@ -60,14 +62,20 @@ export default function ScratchLayout({ children }: { children: React.ReactNode 
 
 function ScratchShell({ children }: { children: React.ReactNode }) {
   const clientConfig = useClientConfig();
-  const clientName = appDisplayName(clientConfig.branding);
+  const hostClientName = appDisplayName(clientConfig.branding);
   // Every role needs the tenant flag here (GIFSY_ADMIN included) — no exemptions.
   const landing = useScratchLanding({ exemptRoles: [] });
   // Stored user is client-only: read after mount so SSR and hydration render the same thing.
   const [user, setUser] = useState<{ role?: string; name?: string } | null>(null);
+  // A Gifsy admin working inside a brand on the shared app host (e.g. uat-app) gets the HOST's config ("LoyaltyBase");
+  // the brand they assumed is the one they are working in — show its name, as the tenant's own host does.
+  const [assumedBrand, setAssumedBrand] = useState<string | null>(null);
   useEffect(() => {
-    setUser(getStoredUser());
+    const u = getStoredUser();
+    setUser(u);
+    setAssumedBrand(u?.role?.startsWith('GIFSY_') ? getAssumedBrand()?.trim() || null : null);
   }, []);
+  const clientName = assumedBrand ?? hostClientName;
 
   const role = user?.role ?? '';
   const portalOpen = landing.status === 'ready' && landing.scratchCards;
@@ -132,6 +140,26 @@ function ScratchShell({ children }: { children: React.ReactNode }) {
             </button>
           </div>
         )}
+        {me.status === 'ready' && me.refreshError && (
+          <div
+            role="alert"
+            data-testid="scratch-me-stale"
+            className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 flex items-start gap-2"
+          >
+            <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
+            <div className="flex-1">
+              Couldn&apos;t refresh your campaigns ({me.refreshError}). What you see may be out of date — recent setup
+              changes may not show yet.
+            </div>
+            <button
+              type="button"
+              onClick={() => void me.refresh?.()}
+              className="px-3 py-1 text-xs font-medium border border-amber-300 rounded-md hover:bg-amber-100"
+            >
+              Retry
+            </button>
+          </div>
+        )}
         <ScratchMoreNavContext.Provider value={{ more: mobile.more, all: nav }}>{children}</ScratchMoreNavContext.Provider>
       </ScratchMeContext.Provider>
     );
@@ -145,7 +173,8 @@ function ScratchShell({ children }: { children: React.ReactNode }) {
         userName={user?.name ?? ''}
         userRole={roleLabel}
         logoLabel={clientName}
-        wordmarkWhiteUrl={clientConfig.branding.wordmarkWhiteUrl}
+        // The host's wordmark belongs to the host's brand — not shown while working inside an assumed brand.
+        wordmarkWhiteUrl={assumedBrand ? undefined : clientConfig.branding.wordmarkWhiteUrl}
       />
       <div className="flex-1 flex flex-col min-h-screen min-w-0">
         <header className="sticky top-0 z-30">

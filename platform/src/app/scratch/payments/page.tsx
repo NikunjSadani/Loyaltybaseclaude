@@ -28,6 +28,10 @@
  *   FY + warnings for dates before the file's creation day or in the future) sits right above Apply; a part that could
  *   not be saved names its problem card(s) + every row (also in the "rows not applied" workbook); approved cards with no
  *   amount are listed in red; a failed 194R "voided outside" check is shown in the result.
+ * - UI audit 2026-12-04: Create file asks first (cards + ₹ for the chosen club); a failure with no answer / a 5xx says the
+ *   file (message / UPI change) MAY have happened and re-reads the list — only a 4xx says "not created". A capped preview's
+ *   "rows not applied" download is labelled "first N of M" and carries a PARTIAL sheet. "Send now" asks again when the
+ *   message may already have gone out; message statuses are shown in plain words.
  */
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
@@ -35,14 +39,17 @@ import Link from 'next/link';
 import { Download, Loader2, RefreshCw, Send, Upload } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
+import { Modal } from '@/components/ui/modal';
 import { downloadBlob } from '@/lib/download';
 import { DOWNLOADS_PAGE_HREF } from '@/lib/exports/download';
 import { formatInrPaise } from '@/lib/money-format';
 import type { ScratchMe, ScratchMeCampaign } from '@/lib/scratch/me';
 import { istDateTime } from '@/lib/scratch/reports';
+import { statusLabel } from '@/lib/scratch/redeem';
 import {
   ACTION_TEXT,
   MESSAGE_KIND_TEXT,
+  PAYOUT_EXPORT_MAX_ROWS,
   PAYOUT_IMPORT_MAX_ROWS,
   CONFIRM_CUT_MESSAGE,
   IMPORT_PROGRESS_POLL_MS,
@@ -55,6 +62,9 @@ import {
   UPI_REASON_MIN,
   buildNotAppliedWorkbook,
   dayWords,
+  notAppliedDownloadLabel,
+  outcomeUnknown,
+  unknownOutcomeWhy,
   scratchPaymentsApi,
   voidedOutsideHint,
   type OutletUpiLookup,
@@ -224,17 +234,34 @@ function CreateExport({ campaignId, data, onDone }: { campaignId: string; data: 
   const [maxRows, setMaxRows] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const ready = clubId ? (data.clubs.find((c) => c.clubId === clubId)?.eligible.cards ?? 0) : data.totals.eligible.cards;
+  /** The confirm step: what will go into the file (null = closed). */
+  const [confirm, setConfirm] = useState<{ max: number | undefined } | null>(null);
+  const club = clubId ? data.clubs.find((c) => c.clubId === clubId) : undefined;
+  const readyTile = clubId ? (club?.eligible ?? { cards: 0, amountPaise: 0 }) : data.totals.eligible;
+  const ready = readyTile.cards;
+  const scopeName = clubId ? (club?.name ?? 'this club') : 'all clubs';
 
-  const create = async () => {
+  const ask = () => {
     setError(null);
     const max = maxRows.trim() ? Number(maxRows) : undefined;
     if (max !== undefined && (!Number.isInteger(max) || max < 1)) return setError('“Most cards in this file” must be a whole number of at least 1.');
+    setConfirm({ max });
+  };
+
+  const create = async (max: number | undefined) => {
+    setConfirm(null);
+    setError(null);
     setBusy(true);
     const r = await scratchPaymentsApi.createExport(campaignId, { ...(clubId ? { clubId } : {}), ...(max ? { maxRows: max } : {}) });
     if (!r.ok) {
       setBusy(false);
-      return setError(`No payment file was created: ${r.message}`);
+      if (!outcomeUnknown(r)) return setError(`No payment file was created: ${r.message}`);
+      // No answer / a server error: the file MAY have been created (and its cards claimed) — never say "not created".
+      // Shown in the page banner (survives the reload) and the overview + payment files list are re-read.
+      return onDone({
+        tone: 'bad',
+        text: `We could not confirm whether the payment file was created (${unknownOutcomeWhy(r)}). It MAY have been created — the payment files list below is being reloaded. Check it before trying again (and before pressing Create again); if a new file is there, download it from the list.`,
+      });
     }
     const dl = await scratchPaymentsApi.downloadExport(r.data.export.id);
     setBusy(false);
@@ -278,14 +305,54 @@ function CreateExport({ campaignId, data, onDone }: { campaignId: string; data: 
           />
         </label>
         <div className="flex items-end">
-          <Button onClick={() => void create()} disabled={busy || ready === 0}>
+          <Button onClick={ask} disabled={busy || ready === 0 || !!confirm}>
             {busy ? <Loader2 className="w-4 h-4 animate-spin mr-1" aria-hidden="true" /> : <Download className="w-4 h-4 mr-1" aria-hidden="true" />}
-            Create file ({cardsWord(ready)})
+            {busy ? 'Creating the file…' : `Create file (${cardsWord(ready)})`}
           </Button>
         </div>
       </div>
       {ready === 0 && <p className="text-xs text-gray-600">No card is ready to pay right now.</p>}
       {error && <ErrorBox message={error} />}
+      <Modal
+        open={!!confirm}
+        onOpenChange={(o) => {
+          if (!o) setConfirm(null);
+        }}
+        title="Create this payment file?"
+        description="The cards are claimed by the file: they can’t go into another file until its bank result is uploaded."
+      >
+        {confirm && (
+          <div className="space-y-4" data-testid="create-confirm">
+            {(() => {
+              // The server caps every file at PAYOUT_EXPORT_MAX_ROWS whatever was typed (audit 2026-12-04): show THAT.
+              const cap = Math.min(confirm.max ?? PAYOUT_EXPORT_MAX_ROWS, PAYOUT_EXPORT_MAX_ROWS);
+              const capped = cap < ready;
+              const cards = capped ? cap : ready;
+              return (
+                <p className="text-sm text-gray-800">
+                  {capped ? 'Up to ' : ''}
+                  <strong>{cardsWord(cards)}</strong> from {scopeName}
+                  {capped ? (
+                    <> (of {cardsWord(ready)} ready, {formatInrPaise(readyTile.amountPaise)} in all). The file’s total depends on which cards are taken — it is shown once the file is created.</>
+                  ) : (
+                    <>
+                      , total <strong>{formatInrPaise(readyTile.amountPaise)}</strong>.
+                    </>
+                  )}
+                </p>
+              );
+            })()}
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" onClick={() => setConfirm(null)}>
+                Cancel
+              </Button>
+              <Button onClick={() => void create(confirm.max)} disabled={busy}>
+                Create the file
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
     </section>
   );
 }
@@ -442,7 +509,8 @@ function ImportSection({
     if (fileRef.current) fileRef.current.value = '';
     if (!r.ok) {
       setImp({ step: 'idle' });
-      return setError(`The file was not read: ${r.message}`);
+      // A preview changes nothing either way — but don't claim the server never read it when the reply was only lost.
+      return setError(`The file could not be checked (a check never applies anything): ${r.message}`);
     }
     setImp({ step: 'preview', file, preview: r.data });
   };
@@ -470,17 +538,32 @@ function ImportSection({
     setRun(null);
     setProgress(null);
   };
-  const saveNotApplied = (rows: PayoutSkippedRow[], noStatus: { rowNumber: number; cardNumber: string }[] = []) =>
-    downloadBlob(new Blob([buildNotAppliedWorkbook(rows, noStatus)], { type: XLSX_TYPE }), 'scratch-payments-not-applied.xlsx');
+  const saveNotApplied = (rows: PayoutSkippedRow[], noStatus: { rowNumber: number; cardNumber: string }[], shown: number, total: number, canApply: boolean) =>
+    downloadBlob(
+      new Blob([buildNotAppliedWorkbook(rows, noStatus, [], { shown, total, canApply })], { type: XLSX_TYPE }),
+      shown < total ? 'scratch-payments-not-applied-PARTIAL.xlsx' : 'scratch-payments-not-applied.xlsx',
+    );
 
   const p = imp.step === 'preview' || imp.step === 'applying' ? imp.preview : null;
   const toApply = p ? p.counts.paid + p.counts.failed + p.counts.returned : 0;
+  // The preview lists are capped by the server (PREVIEW_LIST_CAP): the download holds only what is listed — say so.
+  const naShown = p ? p.skipped.length + p.noStatus.length : 0;
+  const naTotal = p
+    ? Math.max(p.skippedTruncated ? (p.skippedTotal ?? p.skipped.length) : p.skipped.length, p.skipped.length) +
+      Math.max(p.noStatusTruncated ? p.counts.noStatus : p.noStatus.length, p.noStatus.length)
+    : 0;
+  const naPartial = naShown < naTotal;
+  const fileBusy = imp.step === 'previewing' || imp.step === 'applying';
 
   return (
     <section className="rounded-xl border border-gray-200 bg-white p-3 space-y-3" aria-label="Upload the bank result">
       <div className="flex flex-wrap items-center gap-2">
         <p className="text-sm font-medium text-gray-900 mr-auto">Upload the bank result</p>
-        <label className="inline-flex">
+        <label
+          className="inline-flex rounded-lg focus-within:outline focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-gray-500"
+          data-testid="upload-label"
+          aria-disabled={fileBusy || undefined}
+        >
           <input
             ref={fileRef}
             type="file"
@@ -488,11 +571,15 @@ function ImportSection({
             aria-label="Upload bank result Excel"
             className="sr-only"
             onChange={(e) => void choose(e.target.files?.[0])}
-            disabled={imp.step === 'previewing' || imp.step === 'applying'}
+            disabled={fileBusy}
           />
-          <span className="inline-flex cursor-pointer items-center rounded-lg border border-gray-300 px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-50">
+          <span
+            className={`inline-flex items-center rounded-lg border border-gray-300 px-3 py-1.5 text-sm text-gray-700 ${
+              fileBusy ? 'cursor-not-allowed bg-gray-100 opacity-60' : 'cursor-pointer hover:bg-gray-50'
+            }`}
+          >
             {imp.step === 'previewing' ? <Loader2 className="w-4 h-4 animate-spin mr-1" aria-hidden="true" /> : <Upload className="w-4 h-4 mr-1" aria-hidden="true" />}
-            Upload result Excel
+            {imp.step === 'previewing' ? 'Checking the file…' : 'Upload result Excel'}
           </span>
         </label>
       </div>
@@ -567,12 +654,12 @@ function ImportSection({
           <SkippedTable rows={p.skipped} />
           {p.skippedTruncated && (
             <p className="text-xs text-gray-600" data-testid="skipped-cap">
-              Rows not applied: {previewCapNote(p.skipped.length, p.skippedTotal ?? p.skipped.length)}
+              Rows not applied: {previewCapNote(p.skipped.length, p.skippedTotal ?? p.skipped.length, toApply > 0)}
             </p>
           )}
           {p.noStatusTruncated && (
             <p className="text-xs text-gray-600" data-testid="no-status-cap">
-              Rows with no status (in “Download rows not applied”): {previewCapNote(p.noStatus.length, p.counts.noStatus)}
+              Rows with no status: {previewCapNote(p.noStatus.length, p.counts.noStatus, toApply > 0)}
             </p>
           )}
           <NotesList rows={p.toApply} />
@@ -582,15 +669,31 @@ function ImportSection({
               {imp.step === 'applying' ? <Loader2 className="w-4 h-4 animate-spin mr-1" aria-hidden="true" /> : null}
               {toApply === 0 ? 'Nothing to apply' : `Apply ${n(toApply)} result${toApply === 1 ? '' : 's'}`}
             </Button>
-            {(p.skipped.length > 0 || p.noStatus.length > 0) && (
-              <Button variant="outline" onClick={() => saveNotApplied(p.skipped, p.noStatus)}>
-                Download rows not applied
+            {naShown > 0 && (
+              <Button variant="outline" onClick={() => saveNotApplied(p.skipped, p.noStatus, naShown, naTotal, toApply > 0)}>
+                {notAppliedDownloadLabel(naShown, naTotal)}
               </Button>
             )}
             <Button variant="outline" onClick={() => setImp({ step: 'idle' })} disabled={imp.step === 'applying'}>
               Cancel
             </Button>
           </div>
+          {naShown > 0 && naPartial && (
+            <p role="status" className="text-xs font-medium text-amber-800" data-testid="not-applied-partial">
+              This download has only the {n(naShown)} rows listed here, not all {n(naTotal)} rows not applied.{' '}
+              {toApply > 0 ? (
+                <>
+                  The full list — every row not applied, with the reason — is in the result report on{' '}
+                  <Link href={DOWNLOADS_PAGE_HREF} className="underline">
+                    Downloads
+                  </Link>{' '}
+                  after you apply.
+                </>
+              ) : (
+                'Nothing in this file can be applied, so no result report will be made — fix these rows and upload the file again to see the rest.'
+              )}
+            </p>
+          )}
           {running && imp.step !== 'applying' && (
             <p role="status" className="text-sm text-amber-800" data-testid="apply-blocked">
               A result file is already being applied for this campaign — wait for it to finish (its progress is shown above) before applying another.
@@ -1028,15 +1131,26 @@ function UnsentMessages({ campaignId }: { campaignId: string }) {
     void load();
   }, [load]);
 
+  /** A message the page itself says may already have reached the outlet waits for an explicit "send again". */
+  const [confirmResend, setConfirmResend] = useState<UnsentMessage | null>(null);
+
   const send = async (m: UnsentMessage) => {
+    setConfirmResend(null);
     setBusy(m.messageId);
     setNote(null);
     const r = await scratchPaymentsApi.sendNow(campaignId, m.messageId);
     setBusy(null);
-    if (!r.ok) setNote({ tone: 'bad', text: `${m.ref}: ${r.message}` });
+    if (!r.ok)
+      setNote({
+        tone: 'bad',
+        text: outcomeUnknown(r)
+          ? `${m.ref}: we could not confirm whether the message was sent (${unknownOutcomeWhy(r)}). It MAY have gone out — the list is being reloaded; check it before sending again.`
+          : `${m.ref}: not sent — ${r.message}`,
+      });
     else setNote({ tone: r.data.outcome.status === 'SENT' || r.data.outcome.status === 'QUEUED' ? 'ok' : 'bad', text: `${m.ref}: ${r.data.message}` });
     void load();
   };
+  const askSend = (m: UnsentMessage) => (m.mayHaveGoneOut ? setConfirmResend(m) : void send(m));
 
   return (
     <section className="rounded-xl border border-gray-200 bg-white p-3 space-y-2" aria-label="Outlet messages not sent">
@@ -1065,10 +1179,13 @@ function UnsentMessages({ campaignId }: { campaignId: string }) {
                     {MESSAGE_KIND_TEXT[m.kind]} — {m.ref} · {m.outletCode}
                     {m.outletName ? ` · ${m.outletName}` : ''} · {m.phoneMasked}
                   </p>
-                  <p className="text-xs text-red-800">{m.error ?? m.status}</p>
+                  <p className="text-xs text-red-800" data-testid={`unsent-status-${m.messageId}`}>
+                    {statusLabel(m.status)}
+                    {m.error && m.error !== m.status ? ` — ${/^[A-Z0-9_]+$/.test(m.error) ? statusLabel(m.error) : m.error}` : ''}
+                  </p>
                   {m.mayHaveGoneOut && <p className="text-xs text-amber-800">The first try was interrupted — the outlet may already have it.</p>}
                 </div>
-                <Button size="sm" onClick={() => void send(m)} disabled={busy === m.messageId} aria-label={`Send now ${m.ref} ${m.kind}`}>
+                <Button size="sm" onClick={() => askSend(m)} disabled={busy !== null || confirmResend !== null} aria-label={`Send now ${m.ref} ${m.kind}`}>
                   {busy === m.messageId ? <Loader2 className="w-4 h-4 animate-spin mr-1" aria-hidden="true" /> : <Send className="w-4 h-4 mr-1" aria-hidden="true" />}
                   Send now
                 </Button>
@@ -1076,6 +1193,29 @@ function UnsentMessages({ campaignId }: { campaignId: string }) {
             ))}
           </ul>
         ))}
+      <Modal
+        open={!!confirmResend}
+        onOpenChange={(o) => {
+          if (!o) setConfirmResend(null);
+        }}
+        title="Send this message again?"
+        description="Its first try was interrupted, so the outlet may already have it."
+      >
+        {confirmResend && (
+          <div className="space-y-4" data-testid="resend-confirm">
+            <p className="text-sm text-gray-800">
+              This message may already have reached the outlet ({MESSAGE_KIND_TEXT[confirmResend.kind]} — {confirmResend.ref} · {confirmResend.outletCode} ·{' '}
+              {confirmResend.phoneMasked}): the first try was interrupted. Sending now may give the outlet the same message twice. Send again anyway?
+            </p>
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" onClick={() => setConfirmResend(null)}>
+                Don’t send
+              </Button>
+              <Button onClick={() => void send(confirmResend)}>Send again anyway</Button>
+            </div>
+          </div>
+        )}
+      </Modal>
     </section>
   );
 }
@@ -1115,7 +1255,14 @@ function UpiCorrection({ campaignId, onDone }: { campaignId: string; onDone: () 
     setBusy(true);
     const r = await scratchPaymentsApi.correctUpi(campaignId, found.outlet.id, upi, reason);
     setBusy(false);
-    if (!r.ok) return setError(r.message);
+    if (!r.ok) {
+      if (!outcomeUnknown(r)) return setError(r.message);
+      // No answer / a server error: the change MAY have been saved — never imply it wasn't.
+      onDone();
+      return setError(
+        `We could not confirm whether the new UPI ID was saved (${unknownOutcomeWhy(r)}). It MAY have been saved — press “Find outlet” again to see the current UPI ID before trying again.`,
+      );
+    }
     setDone(r.data.message);
     setUpi('');
     setUpi2('');

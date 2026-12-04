@@ -19,6 +19,11 @@
  *   reveal   POST — `FOR UPDATE SKIP LOCKED` on the next unrevealed slot + ONE short retry; idempotent when nothing is
  *                   left; returns ONLY the card it revealed plus the already-revealed list. The final reveal marks the
  *                   redemption SCRATCHED with a conditional update and queues ONE amount-revealed outbox message.
+ *                   REVEAL KEY (2026-12-04): the page sends one key per opened scratch dialog (re-sent by "Try again");
+ *                   it is stored on the card in the SAME UPDATE that reveals it (unique per redemption), so a repeat
+ *                   with that key returns THAT card instead of revealing the next one — a lost reply never skips a card.
+ *                   Two concurrent same-key requests: the loser's UPDATE hits the unique index (rolled back, its card
+ *                   stays unrevealed) and it answers with the winner's card. No key ⇒ the old behaviour.
  *
  * Rate limiting: behind the Next rewrite req.ip is one value for every outlet, so the controller uses @SkipThrottle
  * and abuse is capped per token in the DB (publicAttempts — a LIFETIME counter: staff resends do not reset it, only a
@@ -52,6 +57,9 @@ import {
 import { isValidScratchUpi, maskUpi, upiKeyOf } from './scratch-upi';
 
 export const PUBLIC_UPI_ATTEMPT_LIMIT = 10;
+/** Reveal key format (same shape as the module's other request keys — a UUID from the page). */
+export const REVEAL_KEY_RE = /^[A-Za-z0-9_-]{8,100}$/;
+export const isRevealKeyShaped = (k: unknown): k is string => typeof k === 'string' && REVEAL_KEY_RE.test(k);
 export const DEFAULT_SCRATCH_GRADIENT = { from: '#F8BBD0', to: '#D1C4E9' } as const; // pink → lavender (D23)
 export const SCRATCH_GRID_SIZE = 6; // D16
 
@@ -60,6 +68,7 @@ export const PUBLIC_MESSAGES = {
   REPLACED: 'This link has been replaced by a newer one. Please open the latest message we sent you.',
   LOCKED: 'Too many failed attempts on this link. Please contact your sales representative for help.',
   NO_UPI: 'Please confirm your UPI ID before scratching your cards.',
+  BAD_REVEAL_KEY: 'This request could not be read. Please reload the page and try again.',
 } as const;
 
 type ClosedReason = Exclude<CampaignLiveState, 'LIVE'>;
@@ -191,6 +200,14 @@ function rateLimited(message: string): HttpException {
 }
 function closed(reason: ClosedReason): ForbiddenException {
   return new ForbiddenException({ message: CAMPAIGN_LIVE_MESSAGES[reason], details: { state: 'CLOSED', reason } });
+}
+
+/** Postgres unique violation, from a model call (P2002) or a raw query (P2010 carrying SQLSTATE 23505). */
+function isUniqueViolation(e: unknown): boolean {
+  if (!(e instanceof Prisma.PrismaClientKnownRequestError)) return false;
+  if (e.code === 'P2002') return true;
+  const meta = (e.meta ?? {}) as Record<string, unknown>;
+  return e.code === 'P2010' && (meta.code === '23505' || /23505|unique constraint/i.test(String(meta.message ?? e.message)));
 }
 
 /** A refusal caused by the caller's input — counts against the token's publicAttempts. */
@@ -452,31 +469,39 @@ export class ScratchPublicService {
 
   // ── POST /reveal ───────────────────────────────────────────────────────────────────────────────────────────────
 
-  async reveal(token: string, host: string | undefined | null, ip?: string | null): Promise<RevealResult> {
+  async reveal(token: string, host: string | undefined | null, ip?: string | null, revealKey?: string | null): Promise<RevealResult> {
     this.takeWrite(token, SCRATCH_PUBLIC_LIMITS.REVEAL_PER_TOKEN, 'rv', ip);
+    const key = revealKey === undefined || revealKey === null ? null : revealKey;
+    if (key !== null && !isRevealKeyShaped(key)) {
+      throw new BadRequestException({ message: PUBLIC_MESSAGES.BAD_REVEAL_KEY, details: { state: 'BAD_REQUEST' } });
+    }
     const red = await this.resolveLive(token, host, ip);
     if (red.upiIdSnapshot === null) {
       throw new ConflictException({ message: PUBLIC_MESSAGES.NO_UPI, details: { state: 'NO_UPI' } });
     }
 
-    let claimed = await this.claimNext(red.id);
+    // A repeat of a request whose reply was lost: answer with the card THAT key revealed — never claim another.
+    let claimed = await this.claimWithKey(red.id, key);
     if (!claimed) {
       const remaining = await this.prisma.scratchCard.count({ where: { redemptionId: red.id, revealedAt: null } });
       if (remaining > 0) {
         // Another tap holds the row lock (SKIP LOCKED skipped it) — one short retry, then answer with the list.
+        // With a key the lock holder may have been our OWN earlier try: claimWithKey looks the key up first.
         if (this.retryDelayMs > 0) await new Promise((res) => setTimeout(res, this.retryDelayMs));
-        claimed = await this.claimNext(red.id);
+        claimed = await this.claimWithKey(red.id, key);
       }
     }
+    const replay = claimed?.replay ?? false;
 
-    if (claimed) {
+    if (claimed && !replay) {
       await this.prisma.scratchRedemption.updateMany({
         where: { id: red.id, outletProgress: 'UPI_CAPTURED' },
         data: { outletProgress: 'SCRATCHING' },
       });
     }
     // Completion runs AFTER this request's claim committed, so whichever reveal commits last always sees every card
-    // revealed — two concurrent final taps can't both miss it, and the conditional update lets only one win.
+    // revealed — two concurrent final taps can't both miss it, and the conditional update lets only one win. (A replay
+    // runs it too: harmless — conditional — and it heals a first request that died between claim and completion.)
     await this.completeIfAllRevealed(red);
 
     const rows = await this.prisma.scratchCard.findMany({
@@ -486,7 +511,7 @@ export class ScratchPublicService {
     });
     const revealed = rows.map(toCard);
     return {
-      card: claimed,
+      card: claimed ? { slot: claimed.slot, amountPaise: claimed.amountPaise } : null,
       revealed,
       cardCount: red.cardCount,
       done: revealed.length >= red.cardCount,
@@ -494,9 +519,44 @@ export class ScratchPublicService {
     };
   }
 
-  private async claimNext(redemptionId: string): Promise<PublicCard | null> {
+  /** Key already used ⇒ its card (replay); else one claim attempt (storing the key). */
+  private async claimWithKey(redemptionId: string, key: string | null): Promise<(PublicCard & { replay: boolean }) | null> {
+    if (key) {
+      const prior = await this.cardByKey(redemptionId, key);
+      if (prior) return { ...prior, replay: true };
+    }
+    return this.claimOnce(redemptionId, key);
+  }
+
+  /** The card this redemption revealed under `key`, if any. */
+  private async cardByKey(redemptionId: string, key: string): Promise<PublicCard | null> {
+    const row = await this.prisma.scratchCard.findFirst({
+      where: { redemptionId, revealKey: key, revealedAt: { not: null } },
+      select: { slot: true, amountPaise: true },
+    });
+    return row ? toCard(row) : null;
+  }
+
+  /**
+   * One claim attempt. With a key, a unique violation on (redemptionId, revealKey) means a concurrent request with the
+   * SAME key revealed a card first: our UPDATE is rolled back (its card stays unrevealed) and we answer with theirs.
+   */
+  private async claimOnce(redemptionId: string, key: string | null): Promise<(PublicCard & { replay: boolean }) | null> {
+    try {
+      const c = await this.claimNext(redemptionId, key);
+      return c ? { ...c, replay: false } : null;
+    } catch (e) {
+      if (key && isUniqueViolation(e)) {
+        const prior = await this.cardByKey(redemptionId, key);
+        if (prior) return { ...prior, replay: true };
+      }
+      throw e;
+    }
+  }
+
+  private async claimNext(redemptionId: string, key: string | null = null): Promise<PublicCard | null> {
     const rows = await this.prisma.$queryRaw<{ slot: number; amountPaise: bigint }[]>`
-      UPDATE "scratch_cards" SET "revealedAt" = NOW(), "updatedAt" = NOW()
+      UPDATE "scratch_cards" SET "revealedAt" = NOW(), "revealKey" = ${key}, "updatedAt" = NOW()
       WHERE "id" = (
         SELECT "id" FROM "scratch_cards"
         WHERE "redemptionId" = ${redemptionId} AND "status" = 'ISSUED' AND "revealedAt" IS NULL

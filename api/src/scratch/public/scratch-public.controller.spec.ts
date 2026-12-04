@@ -5,6 +5,15 @@ import { ScratchPublicController } from './scratch-public.controller';
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 describe('ScratchPublicController — wiring (§5.3)', () => {
+  it('passes the body revealKey to the service (lost-reply retry, 2026-12-04); no body ⇒ undefined', async () => {
+    const svc = { view: jest.fn(async () => ({})), opened: jest.fn(), captureUpi: jest.fn(), reveal: jest.fn() };
+    const c = new ScratchPublicController(svc as any);
+    await c.reveal('tok', { revealKey: 'k-1234567890' }, 'pladisindia');
+    expect(svc.reveal).toHaveBeenLastCalledWith('tok', 'pladisindia', null, 'k-1234567890');
+    await c.reveal('tok', undefined, 'pladisindia');
+    expect(svc.reveal).toHaveBeenLastCalledWith('tok', 'pladisindia', null, undefined);
+  });
+
   it('is @Public (no session) and skips the shared IP throttler', () => {
     expect(Reflect.getMetadata('isPublic', ScratchPublicController)).toBe(true);
     const keys = Reflect.getMetadataKeys(ScratchPublicController).map(String);
@@ -34,8 +43,8 @@ describe('ScratchPublicController — wiring (§5.3)', () => {
     try {
       const svc = { view: jest.fn(async () => ({})), opened: jest.fn(), captureUpi: jest.fn(), reveal: jest.fn() };
       const c = new ScratchPublicController(svc as any);
-      await c.reveal('tok', 'pladisindia', { 'x-edge-secret': 'edge-s3cret', 'x-edge-client-ip': '203.0.113.9' });
-      expect(svc.reveal).toHaveBeenCalledWith('tok', 'pladisindia', '203.0.113.9');
+      await c.reveal('tok', {}, 'pladisindia', { 'x-edge-secret': 'edge-s3cret', 'x-edge-client-ip': '203.0.113.9' });
+      expect(svc.reveal).toHaveBeenCalledWith('tok', 'pladisindia', '203.0.113.9', undefined);
       await c.opened('tok', 'pladisindia', { 'x-edge-secret': 'forged', 'x-edge-client-ip': '203.0.113.9' });
       expect(svc.opened).toHaveBeenCalledWith('tok', 'pladisindia', null);
     } finally {

@@ -17,10 +17,11 @@ const api = vi.hoisted(() => ({
   list: vi.fn(),
   uploads: vi.fn(),
   lookup: vi.fn(),
+  buildNotApplied: vi.fn((_rows: unknown[]) => new ArrayBuffer(1)),
 }));
 vi.mock('@/lib/scratch/outlets', async (orig) => {
   const actual = await orig<typeof import('@/lib/scratch/outlets')>();
-  return { ...actual, scratchOutletsApi: api };
+  return { ...actual, scratchOutletsApi: api, buildNotAppliedWorkbook: (rows: unknown[]) => api.buildNotApplied(rows) };
 });
 
 import ScratchOutletsPage from '../page';
@@ -43,7 +44,7 @@ const PREVIEW = {
   ],
   conflicts: [{ rowNumber: 5, outletCode: '33333', kind: 'CONFLICT', name: null, mobileMasked: '••••0000', zone: null, changes: [], kept: [], warnings: [], reasons: ['Mobile ••••0000 is already bound to outlet 99999'], kycLinkedTo: null }],
   warnings: [{ rowNumber: 2, outletCode: '12345', kind: 'NEW', name: 'Sharma', mobileMasked: '••••3210', zone: null, changes: [], kept: [], warnings: ['Matches 2 portal outlets that differ only in upper / lower case (12345, 12345a)'], reasons: [], kycLinkedTo: '12345' }],
-  newRows: { rows: [{ rowNumber: 2, outletCode: '12345', kind: 'NEW', name: 'Sharma', mobileMasked: '••••3210', zone: null, changes: [], kept: [], warnings: [], reasons: [], kycLinkedTo: '12345' }], total: 1, truncated: false },
+  newRows: { rows: [{ rowNumber: 2, outletCode: '12345', kind: 'NEW', name: 'Sharma', mobileMasked: '••••3210', mobile: '9876543210', zone: null, changes: [], kept: [], warnings: [], reasons: [], kycLinkedTo: '12345' }], total: 1, truncated: false },
   updateRows: { rows: [{ rowNumber: 3, outletCode: '22222', kind: 'UPDATE', name: 'X', mobileMasked: null, zone: null, changes: ['Name set to "X" (locked for reps)'], kept: [], warnings: [], reasons: [], kycLinkedTo: null }], total: 1, truncated: false },
   unchangedRows: { rows: [], total: 0, truncated: false },
 };
@@ -94,6 +95,8 @@ describe('Scratch outlet list page', () => {
     expect(screen.getByText(/rows that share a mobile/)).toBeInTheDocument();
     expect(screen.getByTestId('count-conflict')).toHaveTextContent('1');
     expect(screen.getByRole('button', { name: /confirm 2 outlets/i })).toBeInTheDocument();
+    // staff see the outlet mobile in full in the preview too (owner 2026-11-30) — same as the outlet list
+    expect(screen.getAllByText('9876543210').length).toBeGreaterThan(0);
   });
 
   it('confirm sends the previewId + same file and shows the result incl. what was not applied', async () => {
@@ -110,6 +113,34 @@ describe('Scratch outlet list page', () => {
     // 1 bad ID + 2 shared-mobile rows + 1 conflict
     expect(screen.getByText(/4 rows were not applied/)).toBeInTheDocument();
     expect(screen.getByText(/used on row 7 \(outlet 77777\)/)).toBeInTheDocument();
+  });
+
+  it('a 10,000-row bad file: only the first 200 not-applied rows are drawn, with a loud note; Download has ALL rows', async () => {
+    const rejected = Array.from({ length: 10_000 }, (_, i) => ({ rowNumber: i + 2, outletCode: `X${i}`, reasons: [`Bad row ${i}`] }));
+    api.preview.mockResolvedValue({ ok: true, data: { ...PREVIEW, rejected, conflicts: [], counts: { ...PREVIEW.counts, rejected: 10_000, conflict: 0 } } });
+    const createObjectURL = vi.fn(() => 'blob:x');
+    const revokeObjectURL = vi.fn();
+    Object.assign(URL, { createObjectURL, revokeObjectURL });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined); // jsdom can't navigate
+    await choose();
+    fireEvent.click(screen.getByRole('button', { name: /preview/i }));
+    expect(await screen.findByText('10000 rows will NOT be applied')).toBeInTheDocument();
+    expect(screen.getByTestId('row-cap-note')).toHaveTextContent('Showing the first 200 of 10,000 rows not applied — use Download for the full list.');
+    expect(screen.getByText('Bad row 199')).toBeInTheDocument();
+    expect(screen.queryByText('Bad row 200')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Download' }));
+    expect(api.buildNotApplied).toHaveBeenCalledTimes(1);
+    expect((api.buildNotApplied.mock.calls[0][0] as unknown[]).length).toBe(10_000);
+    expect(click).toHaveBeenCalledTimes(1);
+    click.mockRestore();
+  });
+
+  it('a small file shows every not-applied row and no cap note', async () => {
+    api.preview.mockResolvedValue({ ok: true, data: PREVIEW });
+    await choose();
+    fireEvent.click(screen.getByRole('button', { name: /preview/i }));
+    await screen.findByText('4 rows will NOT be applied');
+    expect(screen.queryByTestId('row-cap-note')).not.toBeInTheDocument();
   });
 
   it('a stale preview (409) tells the admin to preview again and drops the old preview', async () => {

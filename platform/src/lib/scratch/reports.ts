@@ -13,7 +13,7 @@
  *
  * Self-dealing flags (security audit 2026-11-30, api/src/scratch/reports/risk-flags.ts): HO / Gifsy / MIS get `flags`
  * per row (SALES get `flags: null` — nothing is shown to them), may filter `flagged=true` (the API refuses SALES with a
- * 403, so the filter is never offered to them) and see a "Possible self-dealing" column in the Excel file. The rules
+ * 403, so the filter is never offered to them) and see a "Flags to check" column in the Excel file. The rules
  * are the server's; this file only turns each rule code into plain words.
  */
 import * as XLSX from 'xlsx';
@@ -330,6 +330,12 @@ const RISK_FLAG_TEXT: Record<RiskFlagCode, string> = {
 /** A self-dealing rule in plain words (badge text) — never the code. */
 export const riskFlagLabel = (code: string): string => RISK_FLAG_TEXT[code as RiskFlagCode] ?? humanEnum(code);
 export const RISK_FLAG_CODES: RiskFlagCode[] = ['STAFF_MOBILE', 'STAFF_UPI', 'REP_MANY_NEW_OUTLETS', 'REP_SHARED_UPI_NAME'];
+/**
+ * The rules that point at the rep paying themselves / staff — the ONLY ones shown red as "possible self-dealing"
+ * (dashboard, transactions). Any other code (incl. a future one) is shown amber "to check" (audit 2026-12-04).
+ */
+export const SELF_DEALING_CODES: readonly RiskFlagCode[] = ['STAFF_MOBILE', 'STAFF_UPI', 'REP_SHARED_UPI_NAME'];
+export const isSelfDealingCode = (code: string): boolean => (SELF_DEALING_CODES as readonly string[]).includes(code);
 
 /** ISO → "1 Dec 2026, 3:04 pm" in IST. */
 export function istDateTime(iso: string | null | undefined): string {
@@ -369,7 +375,7 @@ export function exportSheetRows(items: ScratchTxRow[]): Record<string, string | 
       'SMS link': deliveryCell(sms),
       'Links sent': r.linkSendCount,
       ...(withFlags
-        ? { 'Possible self-dealing': r.flags?.length ? r.flags.map((f) => `${riskFlagLabel(f.code)} — ${f.message}`).join(' | ') : 'None' }
+        ? { 'Flags to check': r.flags?.length ? r.flags.map((f) => `${riskFlagLabel(f.code)} — ${f.message}`).join(' | ') : 'None' }
         : {}),
     };
     const cards = r.cards.length ? r.cards : [null];

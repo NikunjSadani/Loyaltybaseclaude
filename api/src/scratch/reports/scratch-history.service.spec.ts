@@ -82,6 +82,19 @@ function makePrisma(opts: { rows?: any[]; cards?: number; count?: number } = {})
 const svcOf = (p = makePrisma()) => new ScratchHistoryService(p, new ScratchReportsService(p, { removedHolders: jest.fn() } as any));
 const sheet = (buf: Buffer, name: string) => XLSX.utils.sheet_to_json<Record<string, unknown>>(XLSX.read(buf, { type: 'buffer' }).Sheets[name]);
 
+describe('B3 history Excel — "Paid on" is a date, not "12:00 am"', () => {
+  it('a card paid on 3 Dec 2026 (stored as the IST day start by the payout import) reads "3 Dec 2026" in the file', async () => {
+    const paidAt = new Date(Date.UTC(2026, 11, 3) - 330 * 60_000);
+    const r = row();
+    const p = makePrisma({ rows: [{ ...r, cards: [{ ...r.cards[0], paidAt }, r.cards[1]] }] });
+    const out = await svcOf(p).historyXlsx(u('CLIENT_ADMIN'), 'camp1', {});
+    const rows = sheet(out.buffer, 'Card history');
+    expect(rows[0]['Paid on (IST)']).toBe('3 Dec 2026');
+    expect(String(rows[0]['Paid on (IST)'])).not.toMatch(/am|pm/i);
+    expect(rows[1]['Paid on (IST)'] ?? '').toBe('');
+  });
+});
+
 describe('B3 history Excel — who may download (OQ-19)', () => {
   it.each(['SALES_ASM', 'SALES_SO', 'SALES_ISR'])('%s → 403 in plain words, nothing read or audited', async (role) => {
     const p = makePrisma();

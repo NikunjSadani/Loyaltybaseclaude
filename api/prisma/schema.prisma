@@ -5497,6 +5497,9 @@ model ScratchStockBatch {
   cancelledAt   DateTime?
   cancelledById String?
   cancelReason  String?
+  /// Client request key of a FORM "Create cards" (2026-12-04): a repeat with the same key (lost reply → retry) returns
+  /// this batch instead of creating another. NULL = no key sent (old callers / Excel), never collides.
+  requestKey    String?
   createdAt     DateTime           @default(now())
   updatedAt     DateTime           @updatedAt
 
@@ -5505,6 +5508,8 @@ model ScratchStockBatch {
 
   /// The same Excel file can't be applied twice (NULL fileSha256 = form batch, never collides).
   @@unique([campaignId, fileSha256])
+  /// One batch per request key per campaign (concurrent same-key creates ⇒ exactly one; P2002 ⇒ replay).
+  @@unique([campaignId, requestKey])
   @@index([clientId])
   @@map("scratch_stock_batches")
 }
@@ -5531,6 +5536,9 @@ model ScratchCard {
   zoneKey             String?
   drawnAt             DateTime?
   revealedAt          DateTime?
+  /// Outlet-page reveal key (2026-12-04): the key of the POST /reveal that revealed this card. A repeat with the same
+  /// key (lost reply → Try again) returns THIS card instead of revealing the next one. NULL = revealed without a key.
+  revealKey           String?
   approvalStatus      ScratchApprovalStatus?
   approvedById        String?
   approvedAt          DateTime?
@@ -5561,6 +5569,8 @@ model ScratchCard {
 
   @@unique([clientId, cardNumber])
   @@unique([redemptionId, slot])
+  /// One card per reveal key per redemption (concurrent same-key reveals ⇒ exactly one card).
+  @@unique([redemptionId, revealKey])
   @@index([campaignId, clubId, status, holderSalesUserId])
   @@index([campaignId, approvalStatus])
   @@index([campaignId, payoutStatus])

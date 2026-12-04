@@ -202,4 +202,30 @@ describe('/scratch/allocate', () => {
       expect((await screen.findAllByText('12,34,567')).length).toBeGreaterThan(0);
     });
   });
+
+  describe('empty team text + removed-users tile (audit 2026-12-04)', () => {
+    const empty = { members: [], removedHolders: [], removedHeldTotal: 0 };
+
+    it('SALES with no team: "Nobody reports to you"; no removed-users tile when nobody removed holds cards', async () => {
+      api.team.mockResolvedValue({ ok: true, data: { ...VIEW, ...empty } });
+      render(<ScratchAllocatePage />);
+      expect(await screen.findByText('Nobody reports to you, so there is nobody to allocate to.')).toBeInTheDocument();
+      expect(screen.queryByText(/Cards held by removed users/)).not.toBeInTheDocument();
+    });
+
+    it('HO / Gifsy (pool): brand-wide wording, never "Nobody reports to you"', async () => {
+      api.team.mockResolvedValue({ ok: true, data: { ...VIEW, ...empty, actor: { kind: 'POOL', canMove: true, me: null }, pool: { g: { inPool: 10, allocatedFromPool: 0 } } } });
+      render(<ScratchAllocatePage />);
+      expect(await screen.findByText(/There is no one in this brand’s sales team yet, so there is nobody to allocate to/)).toBeInTheDocument();
+      expect(screen.queryByText(/Nobody reports to you/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/Cards held by removed users/)).not.toBeInTheDocument();
+    });
+
+    it('MIS (read): brand-wide wording without the allocate hint', async () => {
+      api.team.mockResolvedValue({ ok: true, data: { ...VIEW, ...empty, actor: { kind: 'READ', canMove: false, me: null }, pool: { g: { inPool: 0, allocatedFromPool: 0 } } } });
+      render(<ScratchAllocatePage />);
+      expect(await screen.findByText('There is no one in this brand’s sales team yet.')).toBeInTheDocument();
+      expect(screen.queryByText(/Nobody reports to you/)).not.toBeInTheDocument();
+    });
+  });
 });

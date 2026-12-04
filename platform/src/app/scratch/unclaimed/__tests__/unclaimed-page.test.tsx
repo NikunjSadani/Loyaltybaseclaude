@@ -1,7 +1,7 @@
 /// <reference types="vitest/globals" />
 /**
  * /scratch/unclaimed (1b B4): list with per-channel delivery incl. a channel with no message ("Never sent"); filters
- * reach the API; "Resend link" asks first and says the old link stops; the real per-channel outcome is shown; MIS has
+ * reach the API; "Send a new link" asks first and says the old link stops; the real per-channel outcome is shown; MIS has
  * no resend (server row flag) and is told it is view only; Excel only when /me allows it, and a refused download is
  * shown loudly (never a silent empty file).
  * Run: npx vitest run src/app/scratch/unclaimed/__tests__/unclaimed-page.test.tsx
@@ -92,7 +92,7 @@ describe('/scratch/unclaimed', () => {
   it('Resend asks first (old link stops), then shows the per-channel outcome', async () => {
     render(page(meOf({})));
     const item = await screen.findByTestId('unclaimed-SC-DIW-000001');
-    fireEvent.click(within(item).getByRole('button', { name: /Resend link/ }));
+    fireEvent.click(within(item).getByRole('button', { name: /Send a new link/ }));
     const dialog = await screen.findByRole('dialog');
     expect(dialog).toHaveTextContent("The outlet's current link stops working");
     fireEvent.click(within(dialog).getByRole('button', { name: 'Send new link' }));
@@ -101,12 +101,12 @@ describe('/scratch/unclaimed', () => {
     expect(fetchMock).toHaveBeenCalledWith('/api/scratch/redemptions/r1/resend', expect.objectContaining({ method: 'POST' }));
   });
 
-  it('MIS: view only — no Resend button, the server reason is shown', async () => {
+  it('MIS: view only — no Send-a-new-link button, the server reason is shown', async () => {
     readOnly = true;
     items = [row({ canResend: false, resendBlockedReason: 'View only — MIS users cannot send links.' })];
     render(page(meOf({ role: 'MIS_USER', kind: 'MIS', readOnly: true, seesAmounts: true, canExport: true })));
     const item = await screen.findByTestId('unclaimed-SC-DIW-000001');
-    expect(within(item).queryByRole('button', { name: /Resend/ })).not.toBeInTheDocument();
+    expect(within(item).queryByRole('button', { name: /Send a new link|Resend/ })).not.toBeInTheDocument();
     expect(item).toHaveTextContent('View only — MIS users cannot send links.');
     expect(screen.getByText(/View only — you cannot send links\./)).toBeInTheDocument();
   });
@@ -145,9 +145,33 @@ describe('/scratch/unclaimed', () => {
   it('a resend does not reset "waiting" days (counted from the redemption)', async () => {
     render(page(meOf({})));
     const item = await screen.findByTestId('unclaimed-SC-DIW-000001');
-    fireEvent.click(within(item).getByRole('button', { name: /Resend link/ }));
+    fireEvent.click(within(item).getByRole('button', { name: /Send a new link/ }));
     fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Send new link' }));
     await waitFor(() => expect(item).toHaveTextContent('link sent 2 times'));
     expect(item).toHaveTextContent('Waiting 3 days since redeemed');
+  });
+});
+describe('/scratch/unclaimed — UI defect fixes', () => {
+  it('the row action says "Send a new link" (same words as Redeem / Transactions) — never "Resend link"', async () => {
+    render(page(meOf({})));
+    const item = await screen.findByTestId('unclaimed-SC-DIW-000001');
+    expect(within(item).getByRole('button', { name: /Send a new link/ })).toBeInTheDocument();
+    expect(within(item).queryByRole('button', { name: /Resend link/ })).not.toBeInTheDocument();
+  });
+
+  it('Redeemed from after Redeemed to: inline error, filters are not applied (no request)', async () => {
+    render(page(meOf({})));
+    await screen.findByTestId('unclaimed-SC-DIW-000001');
+    const calls = fetchMock.mock.calls.length;
+    fireEvent.change(screen.getByLabelText('From'), { target: { value: '2026-12-05' } });
+    fireEvent.change(screen.getByLabelText('To'), { target: { value: '2026-12-01' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('is after “Redeemed to”');
+    expect(screen.getByLabelText('To')).toHaveAttribute('aria-invalid', 'true');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fetchMock.mock.calls.length).toBe(calls);
+    fireEvent.change(screen.getByLabelText('From'), { target: { value: '2026-12-01' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }));
+    await waitFor(() => expect(fetchMock.mock.calls.some((c) => String(c[0]).includes('from=2026-12-01') && String(c[0]).includes('to=2026-12-01'))).toBe(true));
   });
 });

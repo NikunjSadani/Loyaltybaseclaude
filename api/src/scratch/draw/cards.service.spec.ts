@@ -1,4 +1,5 @@
-import { InternalServerErrorException, NotFoundException, UnprocessableEntityException } from '@nestjs/common';
+import { ConflictException, InternalServerErrorException, NotFoundException, UnprocessableEntityException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { GUARDS_METADATA } from '@nestjs/common/constants';
 import { ScratchCardsService, CARD_NUMBER_MAX_ROUNDS } from './cards.service';
 import { ScratchCardsController } from './cards.controller';
@@ -6,6 +7,7 @@ import { ScratchFeatureGuard } from '../scratch-feature.guard';
 import { CANCEL_GONE_LIVE, CARD_NUMBER_RE } from './cards.rules';
 import { ScratchDrawService } from './draw.service';
 
+/* eslint-disable @typescript-eslint/no-explicit-any */
 const user = { sub: 'u1', clientId: 't1', role: 'GIFSY_ADMIN', assumed: true } as never;
 
 describe('ScratchCardsService — card number insertion (OQ-11, D15)', () => {
@@ -72,6 +74,92 @@ describe('ScratchCardsService — form validation lists every problem', () => {
       .createFromForm(user, 'k', { lines: [{ clubId: 'c1', amountRupees: 50, count: 1 }, { clubId: 'c1', amountRupees: 50, count: 2 }] })
       .catch((e) => e);
     expect((dup.getResponse() as { details: { problems: string[] } }).details.problems[0]).toMatch(/Gold ₹50 appears 2 times/);
+  });
+});
+
+describe('ScratchCardsService — form create with a request key (lost-reply retry, 2026-12-04)', () => {
+  const KEY = '0f1e2d3c-4b5a-6978-8a9b-acbdcedfe0f1';
+  const LINES = [{ clubId: 'c1', amountRupees: 50, count: 3 }];
+  const VIEW = {
+    batchId: 'b1',
+    source: 'FORM',
+    cardCount: 3,
+    totalPaise: '15000',
+    lines: [{ clubId: 'c1', amountPaise: '5000', count: 3, clubName: 'Gold' }],
+    clubsLocked: ['Gold'],
+  };
+  const storedBatch = (over: Record<string, unknown> = {}) => ({
+    id: 'b1',
+    source: 'FORM',
+    cardCount: 3,
+    totalPaise: 15000n,
+    lines: [{ clubId: 'c1', amountPaise: '5000', count: 3 }],
+    requestKey: KEY,
+    ...over,
+  });
+  function prismaWith(batch: unknown) {
+    const prisma: any = {
+      scratchClub: { findMany: jest.fn(async () => [{ id: 'c1', name: 'Gold', sortOrder: 1, hasCards: true }]) },
+      scratchCampaign: { findFirst: jest.fn(async () => ({ id: 'k', code: 'PL', name: 'x', cardPrefix: 'PL' })) },
+      scratchStockBatch: { findFirst: jest.fn(async () => batch) },
+      auditLog: { findFirst: jest.fn(async () => ({ newValues: VIEW })) },
+      $transaction: jest.fn(async () => {
+        throw new Error('must not open a transaction');
+      }),
+    };
+    return prisma;
+  }
+
+  it('the SAME key again ⇒ the ORIGINAL batch result (same shape) + alreadyCreated, nothing created', async () => {
+    const prisma = prismaWith(storedBatch());
+    const out = await new ScratchCardsService(prisma).createFromForm(user, 'k', { lines: LINES, requestKey: KEY });
+    expect(out).toEqual({ ...VIEW, alreadyCreated: true });
+    expect(prisma.scratchStockBatch.findFirst).toHaveBeenCalledWith({ where: { clientId: 't1', campaignId: 'k', requestKey: KEY } });
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('the replay is answered even if a club changed since (no misleading "not created" re-validation)', async () => {
+    const prisma = prismaWith(storedBatch());
+    prisma.scratchClub.findMany.mockResolvedValue([]); // club gone ⇒ fresh validation would refuse
+    const out = await new ScratchCardsService(prisma).createFromForm(user, 'k', { lines: LINES, requestKey: KEY });
+    expect(out.alreadyCreated).toBe(true);
+  });
+
+  it('the key reused for DIFFERENT lines ⇒ loud 409, nothing created', async () => {
+    const prisma = prismaWith(storedBatch());
+    await expect(
+      new ScratchCardsService(prisma).createFromForm(user, 'k', { lines: [{ clubId: 'c1', amountRupees: 50, count: 4 }], requestKey: KEY }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('a new key ⇒ creates (opens the transaction); no key ⇒ old behaviour, no key lookup', async () => {
+    const created = { ...VIEW, alreadyCreated: false };
+    const prisma = prismaWith(null);
+    prisma.$transaction = jest.fn(async () => created);
+    const svc = new ScratchCardsService(prisma);
+    await expect(svc.createFromForm(user, 'k', { lines: LINES, requestKey: KEY })).resolves.toEqual(created);
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    prisma.scratchStockBatch.findFirst.mockClear();
+    await svc.createFromForm(user, 'k', { lines: LINES });
+    expect(prisma.scratchStockBatch.findFirst).not.toHaveBeenCalled();
+  });
+
+  it('a concurrent same-key create lost the unique race (P2002) ⇒ answers with the winner batch', async () => {
+    const prisma = prismaWith(null);
+    prisma.$transaction = jest.fn(async () => {
+      prisma.scratchStockBatch.findFirst.mockResolvedValue(storedBatch()); // the winner committed meanwhile
+      throw new Prisma.PrismaClientKnownRequestError('Unique constraint failed', { code: 'P2002', clientVersion: 'test', meta: { target: ['campaignId', 'requestKey'] } });
+    });
+    const out = await new ScratchCardsService(prisma).createFromForm(user, 'k', { lines: LINES, requestKey: KEY });
+    expect(out).toEqual({ ...VIEW, alreadyCreated: true });
+  });
+
+  it('no audit row (unexpected) ⇒ rebuilt from the batch itself, still alreadyCreated', async () => {
+    const prisma = prismaWith(storedBatch());
+    prisma.auditLog.findFirst.mockResolvedValue(null);
+    const out = await new ScratchCardsService(prisma).createFromForm(user, 'k', { lines: LINES, requestKey: KEY });
+    expect(out).toEqual({ ...VIEW, clubsLocked: [], alreadyCreated: true });
   });
 });
 

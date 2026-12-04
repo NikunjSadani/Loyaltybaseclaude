@@ -38,6 +38,7 @@ import {
   deliveryLabel,
   exportFileName,
   istDateTime,
+  isSelfDealingCode,
   payoutLabel,
   progressLabel,
   riskFlagLabel,
@@ -51,7 +52,13 @@ import {
   zoneLabel,
 } from '@/lib/scratch/reports';
 import { ACCEPTED_STATUSES, deliveryTone, UNTRACKED_NOTE, untrackedOnly } from '@/lib/scratch/redeem';
+import { appendUnique, useLatestRequest } from '@/lib/scratch/paging';
 import { ClosedBanner, ErrorBox, Loading, WithScratchCampaign } from '../_components/scratch-shared';
+
+/** From after To (ISO yyyy-mm-dd compares as text) — the filter is refused with an inline error, never sent. */
+function dateRangeError(from?: string, to?: string): string | null {
+  return from && to && from > to ? '“From” is after “To” — pick a From date on or before the To date.' : null;
+}
 
 export default function ScratchTransactionsPage() {
   return (
@@ -87,21 +94,30 @@ function Transactions({ me, campaign, picker, initial }: { me: ScratchMe; campai
   const [more, setMore] = useState<{ busy: boolean; error: string | null }>({ busy: false, error: null });
   const [exporting, setExporting] = useState<{ busy: boolean; error: string | null; done: string | null }>({ busy: false, error: null, done: null });
 
+  // "Latest request wins" (audit): every list load and "Load more" goes through one guard, so a slow older reply
+  // (an earlier Apply, or a Load more started before new filters) can never overwrite the newer list.
+  const begin = useLatestRequest();
   const load = useCallback(async () => {
+    const req = begin();
     setList({ status: 'loading' });
+    setMore({ busy: false, error: null });
     const r = await scratchReportsApi.redemptions(campaign.id, filters);
+    if (!req.isLatest()) return; // newer filters were applied — drop this older reply
     setList(r.ok ? { status: 'ready', page: r.data, items: r.data.items } : { status: 'error', message: r.message });
-  }, [campaign.id, filters]);
+  }, [campaign.id, filters, begin]);
   useEffect(() => {
     void load();
   }, [load]);
 
   const loadMore = async () => {
     if (list.status !== 'ready' || !list.page.nextCursor) return;
+    const req = begin();
     setMore({ busy: true, error: null });
     const r = await scratchReportsApi.redemptions(campaign.id, filters, list.page.nextCursor);
+    if (!req.isLatest()) return; // the list was reloaded meanwhile — this page belongs to the old list
     if (!r.ok) return setMore({ busy: false, error: r.message });
-    setList({ status: 'ready', page: r.data, items: [...list.items, ...r.data.items] });
+    // Functional update + de-duplication: append to the list as it is NOW, a row is never shown twice.
+    setList((s) => (s.status === 'ready' ? { status: 'ready', page: r.data, items: appendUnique(s.items, r.data.items, (i) => i.id) } : s));
     setMore({ busy: false, error: null });
   };
 
@@ -124,8 +140,10 @@ function Transactions({ me, campaign, picker, initial }: { me: ScratchMe; campai
   };
 
   const set = (patch: Partial<ScratchTxFilters>) => setDraft((d) => ({ ...d, ...patch }));
+  const dateError = dateRangeError(draft.from, draft.to);
   const apply = (e?: React.FormEvent) => {
     e?.preventDefault();
+    if (dateError) return; // shown inline next to the dates — never applied
     setFilters({ ...draft });
   };
   const clear = () => {
@@ -191,12 +209,33 @@ function Transactions({ me, campaign, picker, initial }: { me: ScratchMe; campai
         </label>
         <label className="flex flex-col text-xs text-gray-600">
           From
-          <input type="date" aria-label="From" className="mt-1 rounded-lg border border-gray-300 px-2 py-2 text-sm" value={draft.from ?? ''} onChange={(e) => set({ from: e.target.value })} />
+          <input
+            type="date"
+            aria-label="From"
+            aria-invalid={dateError ? true : undefined}
+            aria-describedby={dateError ? 'tx-date-error' : undefined}
+            className={`mt-1 rounded-lg border px-2 py-2 text-sm ${dateError ? 'border-red-400' : 'border-gray-300'}`}
+            value={draft.from ?? ''}
+            onChange={(e) => set({ from: e.target.value })}
+          />
         </label>
         <label className="flex flex-col text-xs text-gray-600">
           To
-          <input type="date" aria-label="To" className="mt-1 rounded-lg border border-gray-300 px-2 py-2 text-sm" value={draft.to ?? ''} onChange={(e) => set({ to: e.target.value })} />
+          <input
+            type="date"
+            aria-label="To"
+            aria-invalid={dateError ? true : undefined}
+            aria-describedby={dateError ? 'tx-date-error' : undefined}
+            className={`mt-1 rounded-lg border px-2 py-2 text-sm ${dateError ? 'border-red-400' : 'border-gray-300'}`}
+            value={draft.to ?? ''}
+            onChange={(e) => set({ to: e.target.value })}
+          />
         </label>
+        {dateError && (
+          <p id="tx-date-error" role="alert" className="text-xs text-red-700 sm:col-span-2 lg:col-span-4">
+            {dateError} Filters not applied.
+          </p>
+        )}
         <label className="flex flex-col text-xs text-gray-600">
           Search
           <input
@@ -215,7 +254,7 @@ function Transactions({ me, campaign, picker, initial }: { me: ScratchMe; campai
         {!sales && (
           <label className="flex items-center gap-2 text-sm text-gray-700 self-end pb-2">
             <input type="checkbox" checked={draft.flagged === 'true'} onChange={(e) => set({ flagged: e.target.checked ? 'true' : '' })} />
-            Possible self-dealing only
+            Flagged to check only
           </label>
         )}
         <div className="flex gap-2 sm:col-span-2 lg:col-span-4">
@@ -279,6 +318,7 @@ function TxRow({ row, campaignId, onChanged }: { row: ScratchTxRow; campaignId: 
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ tone: 'success' | 'warning' | 'error'; lines: string[] } | null>(null);
   const [link, setLink] = useState<{ link: string; warning: string } | null>(null);
+  const [copied, setCopied] = useState<{ ok: boolean; text: string } | null>(null);
   const wa = row.delivery.find((d) => d.channel === 'WHATSAPP');
   const sms = row.delivery.find((d) => d.channel === 'SMS');
 
@@ -288,6 +328,8 @@ function TxRow({ row, campaignId, onChanged }: { row: ScratchTxRow; campaignId: 
     setBusy(false);
     setConfirm(null);
     if (!r.ok) return setResult({ tone: 'error', lines: [r.message] });
+    setLink(null); // a fresh link went by WhatsApp/SMS — the row's badges describe it again
+    setCopied(null);
     const fails = r.data.failures.map((f) => `${f.channel === 'WHATSAPP' ? 'WhatsApp' : 'SMS'}: ${deliveryCell(f)}`);
     setResult(
       r.data.allSent
@@ -302,7 +344,7 @@ function TxRow({ row, campaignId, onChanged }: { row: ScratchTxRow; campaignId: 
           }
         : r.data.anySent
           ? { tone: 'warning', lines: ['The new link went out on some channels only. The old link no longer works.', ...fails] }
-          : { tone: 'error', lines: ['The new link did NOT reach the outlet. The old link no longer works — try again or use another channel.', ...fails] },
+          : { tone: 'error', lines: ['The new link did NOT reach the outlet. The old link no longer works — try again.', ...fails] },
     );
     // Show the new link's real per-channel outcome on the row (no reload — the result banner above stays visible).
     const at = new Date().toISOString();
@@ -321,7 +363,20 @@ function TxRow({ row, campaignId, onChanged }: { row: ScratchTxRow; campaignId: 
     setConfirm(null);
     if (!r.ok) return setResult({ tone: 'error', lines: [r.message] });
     setLink(r.data);
+    setCopied(null);
+    setResult(null);
     onChanged({ ...row, linkSendCount: row.linkSendCount + 1, linkIssuedAt: new Date().toISOString() });
+  };
+
+  const copyLink = async () => {
+    if (!link) return;
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('no clipboard');
+      await navigator.clipboard.writeText(link.link);
+      setCopied({ ok: true, text: 'Copied' });
+    } catch {
+      setCopied({ ok: false, text: 'Could not copy — press and hold the link above to select and copy it.' });
+    }
   };
 
   return (
@@ -347,8 +402,17 @@ function TxRow({ row, campaignId, onChanged }: { row: ScratchTxRow; campaignId: 
           {row.club.name} · {row.cardCount.toLocaleString('en-IN')} card{row.cardCount === 1 ? '' : 's'} · {totalLabel(row)}
         </span>
         <Badge variant={row.outletProgress === 'SCRATCHED' ? 'success' : 'info'}>{progressLabel(row.outletProgress)}</Badge>
-        <Badge variant={deliveryVariant(wa?.status)}>WhatsApp: {deliveryLabel(wa)}</Badge>
-        <Badge variant={deliveryVariant(sms?.status)}>SMS: {deliveryLabel(sms)}</Badge>
+        {link ? (
+          // The rotated link was handed to Gifsy, not messaged — the old link's delivery badges would be untrue.
+          <Badge variant="warning" data-testid={`manual-link-${row.ref}`}>
+            New link handed over manually — not sent by WhatsApp/SMS
+          </Badge>
+        ) : (
+          <>
+            <Badge variant={deliveryVariant(wa?.status)}>WhatsApp: {deliveryLabel(wa)}</Badge>
+            <Badge variant={deliveryVariant(sms?.status)}>SMS: {deliveryLabel(sms)}</Badge>
+          </>
+        )}
         <span className="text-xs text-gray-500 ml-auto">
           by {row.redeemedBy.name}
           {row.redeemedBy.removed ? ' (removed)' : ''}
@@ -367,8 +431,20 @@ function TxRow({ row, campaignId, onChanged }: { row: ScratchTxRow; campaignId: 
       {open && (
         <div className="border-t border-gray-100 px-3 py-3 space-y-3">
           {row.flags && row.flags.length > 0 && (
-            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-900">
-              <p className="font-medium">Possible self-dealing — check this redemption before approving it.</p>
+            // Same honesty as the dashboard (screen pass 2026-12-04): "self-dealing" + red only when a staff-phone /
+            // staff-UPI / shared-UPI-name rule matched; "rep has many not-in-list outlets" alone is amber "to check".
+            <div
+              className={
+                row.flags.some((f) => isSelfDealingCode(f.code))
+                  ? 'rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-900'
+                  : 'rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900'
+              }
+            >
+              <p className="font-medium">
+                {row.flags.some((f) => isSelfDealingCode(f.code))
+                  ? 'Possible self-dealing — check this redemption before approving it.'
+                  : 'Check this redemption before approving it — no staff phone or UPI matched, but it fits a pattern worth checking.'}
+              </p>
               <ul className="mt-1 ml-4 list-disc space-y-0.5 text-xs" aria-label="Why this redemption is flagged">
                 {row.flags.map((f) => (
                   <li key={f.code}>
@@ -410,8 +486,9 @@ function TxRow({ row, campaignId, onChanged }: { row: ScratchTxRow; campaignId: 
               Outlet mobile {row.outletMobile} · cases {row.casesBefore} → {row.casesAfter} · zone {zoneLabel(row.zoneKey, row.zoneLabel)} · UPI {row.upiCaptured ? 'given' : 'not given yet'} · link sent{' '}
               {row.linkSendCount} time{row.linkSendCount === 1 ? '' : 's'} (latest {istDateTime(row.linkIssuedAt)})
             </p>
-            {row.delivery.length === 0 && <p className="text-red-700">No link message was recorded for this redemption.</p>}
-            {row.delivery
+            {link && <p className="text-amber-800">The current link was handed over manually (Get link) — it was not sent by WhatsApp or SMS.</p>}
+            {!link && row.delivery.length === 0 && <p className="text-red-700">No link message was recorded for this redemption.</p>}
+            {!link && row.delivery
               .filter((d) => d.problem)
               .map((d) => (
                 <p key={d.channel} className="text-red-700">
@@ -444,6 +521,14 @@ function TxRow({ row, campaignId, onChanged }: { row: ScratchTxRow; campaignId: 
               <p className="font-mono text-xs break-all mt-1" data-testid="rotated-link">
                 {link.link}
               </p>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <Button type="button" size="sm" variant="outline" className="min-h-11 sm:min-h-0" onClick={() => void copyLink()}>
+                  Copy link
+                </Button>
+                <span aria-live="polite" role="status" className={`text-xs ${copied?.ok === false ? 'text-red-700' : 'text-emerald-700'}`}>
+                  {copied?.text ?? ''}
+                </span>
+              </div>
             </div>
           )}
         </div>

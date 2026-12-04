@@ -19,6 +19,8 @@ export interface ScratchOutletPreviewRow {
   kind: ScratchOutletRowKind;
   name: string | null;
   mobileMasked: string | null;
+  /** Full mobile (staff see outlet mobiles in full — owner 2026-11-30). Older API builds don't send it. */
+  mobile?: string | null;
   zone: string | null;
   changes: string[];
   kept: string[];

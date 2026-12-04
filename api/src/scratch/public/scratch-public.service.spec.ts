@@ -86,6 +86,7 @@ function makePrisma(opts: { red?: any; features?: unknown; clientStatus?: string
       findUnique: jest.fn(async () => red?.outlet ?? null),
     },
     scratchCard: {
+      findFirst: jest.fn(async () => null),
       findMany: jest.fn(async () => (red?.cards ?? []).filter((c: any) => c.revealedAt)),
       count: jest.fn(async () => (red?.cards ?? []).filter((c: any) => !c.revealedAt).length),
     },
@@ -521,6 +522,115 @@ describe('ScratchPublicService — POST /reveal', () => {
   it('CLOSED is a ForbiddenException carrying the reason', async () => {
     const p = makePrisma({ features: {} });
     await expect(svc(p).reveal(TOKEN, HOST)).rejects.toBeInstanceOf(ForbiddenException);
+  });
+});
+
+describe('ScratchPublicService — POST /reveal with a reveal key (lost-reply retry, 2026-12-04)', () => {
+  const KEY = '3f2c9a1e-7b4d-4c1a-9e2f-0a1b2c3d4e5f';
+  const uniqueViolation = () =>
+    new Prisma.PrismaClientKnownRequestError('Raw query failed. Code: `23505`. Message: `duplicate key value violates unique constraint`', {
+      code: 'P2010',
+      clientVersion: 'test',
+      meta: { code: '23505', message: 'duplicate key value violates unique constraint "scratch_cards_redemptionId_revealKey_key"' },
+    });
+
+  it('a new key ⇒ claims the next card and stores the key IN THE SAME UPDATE', async () => {
+    const p = makePrisma();
+    p.$queryRaw.mockResolvedValueOnce([{ slot: 2, amountPaise: 777700n }]);
+    const out: any = await svc(p).reveal(TOKEN, HOST, null, KEY);
+    expect(p.scratchCard.findFirst).toHaveBeenCalledWith({
+      where: { redemptionId: 'red1', revealKey: KEY, revealedAt: { not: null } },
+      select: { slot: true, amountPaise: true },
+    });
+    const call = p.$queryRaw.mock.calls[0];
+    expect(sqlOf(call)).toMatch(/SET "revealedAt" = NOW\(\), "revealKey" = \?/);
+    expect(call.slice(1)).toContain(KEY);
+    expect(out.card).toEqual({ slot: 2, amountPaise: 777700 });
+  });
+
+  it('the SAME key again (the first reply was lost) ⇒ that SAME card, NO new claim, no progress write', async () => {
+    const p = makePrisma();
+    p.scratchCard.findFirst.mockResolvedValue({ slot: 2, amountPaise: 777700n });
+    p.scratchCard.findMany.mockResolvedValue([
+      { slot: 1, amountPaise: 5000n },
+      { slot: 2, amountPaise: 777700n },
+    ]);
+    const out: any = await svc(p).reveal(TOKEN, HOST, null, KEY);
+    expect(p.$queryRaw).not.toHaveBeenCalled(); // slot 3 untouched
+    expect(p.scratchRedemption.updateMany).not.toHaveBeenCalled();
+    expect(out.card).toEqual({ slot: 2, amountPaise: 777700 });
+    expect(out.revealed).toEqual([
+      { slot: 1, amountPaise: 5000 },
+      { slot: 2, amountPaise: 777700 },
+    ]);
+    expect(JSON.stringify(out)).not.toContain('8888');
+  });
+
+  it('a DIFFERENT key ⇒ the next card (a new tap is a new reveal)', async () => {
+    const p = makePrisma();
+    p.scratchCard.findFirst.mockResolvedValue(null);
+    p.$queryRaw.mockResolvedValueOnce([{ slot: 3, amountPaise: 888800n }]);
+    const out: any = await svc(p).reveal(TOKEN, HOST, null, 'another-key-123456');
+    expect(p.$queryRaw).toHaveBeenCalledTimes(1);
+    expect(p.$queryRaw.mock.calls[0].slice(1)).toContain('another-key-123456');
+    expect(out.card).toEqual({ slot: 3, amountPaise: 888800 });
+  });
+
+  it('no key ⇒ the old behaviour (no key lookup; the UPDATE stores NULL)', async () => {
+    const p = makePrisma();
+    p.$queryRaw.mockResolvedValueOnce([{ slot: 2, amountPaise: 777700n }]);
+    const out: any = await svc(p).reveal(TOKEN, HOST);
+    expect(p.scratchCard.findFirst).not.toHaveBeenCalled();
+    expect(p.$queryRaw.mock.calls[0].slice(1)).toContain(null);
+    expect(out.card).toEqual({ slot: 2, amountPaise: 777700 });
+  });
+
+  it.each([['short'], ['has spaces in it'], ['x'.repeat(101)], ['semi;colon-key'], [''], ['ünïcode-key-1']])(
+    'an invalid key %p ⇒ 400, nothing looked up or claimed',
+    async (bad) => {
+      const p = makePrisma();
+      const r = await stateOf(svc(p).reveal(TOKEN, HOST, null, bad));
+      expect(r.status).toBe(400);
+      expect(p.scratchRedemption.findUnique).not.toHaveBeenCalled();
+      expect(p.$queryRaw).not.toHaveBeenCalled();
+    },
+  );
+
+  it('an invalid key still uses up the per-link reveal limit (the endpoint stays rate-limited)', async () => {
+    const p = makePrisma();
+    const s = svc(p);
+    s.limiter = new ScratchPublicLimiter();
+    for (let i = 0; i < SCRATCH_PUBLIC_LIMITS.REVEAL_PER_TOKEN.limit; i++) await stateOf(s.reveal(TOKEN, HOST, null, 'bad key'));
+    expect(await stateOf(s.reveal(TOKEN, HOST, null, KEY))).toEqual({ status: 429, state: 'RATE_LIMITED' });
+  });
+
+  it('a concurrent same-key request won first (unique violation on our UPDATE) ⇒ answer with ITS card, no error', async () => {
+    const p = makePrisma();
+    p.scratchCard.findFirst.mockResolvedValueOnce(null).mockResolvedValueOnce({ slot: 2, amountPaise: 777700n });
+    p.$queryRaw.mockRejectedValueOnce(uniqueViolation());
+    const out: any = await svc(p).reveal(TOKEN, HOST, null, KEY);
+    expect(p.$queryRaw).toHaveBeenCalledTimes(1);
+    expect(out.card).toEqual({ slot: 2, amountPaise: 777700 });
+    expect(p.scratchRedemption.updateMany).not.toHaveBeenCalled(); // the winner already moved the progress
+  });
+
+  it('a unique violation WITHOUT a key (or with no card behind the key) is rethrown — never swallowed', async () => {
+    const p = makePrisma();
+    p.$queryRaw.mockRejectedValueOnce(uniqueViolation());
+    await expect(svc(p).reveal(TOKEN, HOST)).rejects.toBeInstanceOf(Prisma.PrismaClientKnownRequestError);
+    const q = makePrisma();
+    q.$queryRaw.mockRejectedValueOnce(uniqueViolation());
+    await expect(svc(q).reveal(TOKEN, HOST, null, KEY)).rejects.toBeInstanceOf(Prisma.PrismaClientKnownRequestError);
+  });
+
+  it('the row lock was held by our OWN first try (SKIP LOCKED skipped it) ⇒ the retry finds the key and returns that card', async () => {
+    const p = makePrisma();
+    p.scratchCard.findFirst.mockResolvedValueOnce(null).mockResolvedValueOnce({ slot: 2, amountPaise: 777700n });
+    p.$queryRaw.mockResolvedValueOnce([]);
+    p.scratchCard.count.mockResolvedValue(1);
+    const out: any = await svc(p).reveal(TOKEN, HOST, null, KEY);
+    expect(p.$queryRaw).toHaveBeenCalledTimes(1); // no second claim
+    expect(out.card).toEqual({ slot: 2, amountPaise: 777700 });
   });
 });
 

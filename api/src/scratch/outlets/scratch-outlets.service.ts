@@ -212,6 +212,7 @@ export class ScratchOutletsService {
       kind: r.kind,
       name: r.name,
       mobileMasked: r.mobileMasked,
+      mobile: r.mobile,
       zone: r.zone,
       changes: r.changes,
       kept: r.kept,

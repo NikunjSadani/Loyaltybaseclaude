@@ -342,6 +342,86 @@ describe('ScratchMicrosite — grid, scratch, reveal, congratulations', () => {
     expect(within(dialog).getByRole('button', { name: /try again/i })).toBeInTheDocument();
   });
 
+  const bodyOf = (i: number) => JSON.parse((fetchMock.mock.calls[i][1] as RequestInit).body as string);
+
+  it('lost reply: "Try again" re-sends the SAME reveal key; a newly opened dialog gets a NEW key', async () => {
+    renderSite(scratching());
+    fireEvent.click(screen.getAllByRole('button', { name: /tap to scratch/i })[3]);
+    const dialog = await screen.findByRole('dialog');
+    replies.push(new Error('timeout')); // the server revealed slot 1, but the reply never arrived
+    fireEvent.click(within(dialog).getByRole('button', { name: /tap to reveal/i }));
+    await within(dialog).findByRole('alert');
+    replies.push(ok({ card: { slot: 1, amountPaise: 50000 }, revealed: [{ slot: 1, amountPaise: 50000 }], cardCount: 2, done: false, totalPaise: 50000 }));
+    fireEvent.click(within(dialog).getByRole('button', { name: /try again/i }));
+    expect(await within(dialog).findByText('₹500')).toBeInTheDocument();
+    const k1 = bodyOf(0).revealKey;
+    expect(k1).toMatch(/^[A-Za-z0-9_-]{8,100}$/);
+    expect(bodyOf(1).revealKey).toBe(k1);
+    fireEvent.click(within(dialog).getByRole('button', { name: /done/i }));
+    // the card landed where the outlet tapped (position 4), and only once
+    expect(screen.getByRole('group', { name: 'Card 4: ₹500' })).toBeInTheDocument();
+    expect(screen.getAllByText('₹500')).toHaveLength(1);
+
+    fireEvent.click(screen.getAllByRole('button', { name: /tap to scratch/i })[0]);
+    const d2 = await screen.findByRole('dialog');
+    replies.push(ok({ card: { slot: 2, amountPaise: 10000 }, revealed: [{ slot: 1, amountPaise: 50000 }, { slot: 2, amountPaise: 10000 }], cardCount: 2, done: true, totalPaise: 60000 }));
+    fireEvent.click(within(d2).getByRole('button', { name: /tap to reveal/i }));
+    expect(await within(d2).findByText('₹100')).toBeInTheDocument();
+    expect(bodyOf(2).revealKey).toMatch(/^[A-Za-z0-9_-]{8,100}$/);
+    expect(bodyOf(2).revealKey).not.toBe(k1);
+  });
+
+  it('the grid shows EVERY card in the server list — a revealed card missing from the grid is never under-shown', async () => {
+    renderSite({ ...scratching(), cardCount: 3 });
+    fireEvent.click(screen.getAllByRole('button', { name: /tap to scratch/i })[4]);
+    const dialog = await screen.findByRole('dialog');
+    replies.push(new Error('timeout'));
+    fireEvent.click(within(dialog).getByRole('button', { name: /tap to reveal/i }));
+    await within(dialog).findByRole('alert');
+    // e.g. an earlier dialog's reveal whose reply was lost: the server list has slot 1 too, the answer card is slot 2
+    replies.push(
+      ok({
+        card: { slot: 2, amountPaise: 10000 },
+        revealed: [
+          { slot: 1, amountPaise: 50000 },
+          { slot: 2, amountPaise: 10000 },
+        ],
+        cardCount: 3,
+        done: false,
+        totalPaise: 60000,
+      }),
+    );
+    fireEvent.click(within(dialog).getByRole('button', { name: /try again/i }));
+    expect(await within(dialog).findByText('₹100')).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: /done/i }));
+    expect(screen.getByRole('group', { name: 'Card 5: ₹100' })).toBeInTheDocument(); // the tapped position
+    expect(screen.getByRole('group', { name: 'Card 1: ₹500' })).toBeInTheDocument(); // the missing one, first free
+    expect(screen.getAllByRole('button', { name: /tap to scratch/i })).toHaveLength(4);
+    expect(screen.getByText(/scratched: 2 \/ 3/i)).toBeInTheDocument();
+  });
+
+  it('a nothing-left answer (card null) shows every revealed card without moving the ones already shown', async () => {
+    renderSite({ ...scratching(), revealed: [{ slot: 1, amountPaise: 50000 }], totalRevealedPaise: 50000, progress: 'SCRATCHING', cardCount: 3 });
+    fireEvent.click(screen.getAllByRole('button', { name: /tap to scratch/i })[2]);
+    const dialog = await screen.findByRole('dialog');
+    replies.push(
+      ok({
+        card: null,
+        revealed: [
+          { slot: 1, amountPaise: 50000 },
+          { slot: 2, amountPaise: 10000 },
+          { slot: 3, amountPaise: 20000 },
+        ],
+        cardCount: 3,
+        done: true,
+        totalPaise: 80000,
+      }),
+    );
+    fireEvent.click(within(dialog).getByRole('button', { name: /tap to reveal/i }));
+    expect(await within(dialog).findByText(/no new card was revealed here/i)).toBeInTheDocument();
+    expect(within(dialog).queryByText(/₹/)).toBeNull();
+  });
+
   it('opening a link whose cards are all scratched shows an "already scratched" summary, not a fake success', () => {
     renderSite({
       ...scratching(),

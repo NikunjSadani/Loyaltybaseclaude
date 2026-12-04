@@ -6,7 +6,8 @@
  *
  * Flow: pick campaign → download template → choose file → Preview (every row classified; EVERY rejected and conflict
  * row shown with its reason; warnings shown) → Confirm (the same file + previewId) → result incl. "not applied" rows
- * (downloadable, formula-injection-safe .xlsx). A stale preview (a newer file previewed elsewhere) → preview again.
+ * (downloadable, formula-injection-safe .xlsx). On screen each not-applied / warnings table shows at most
+ * ON_SCREEN_ROW_CAP rows with a loud "showing N of M — use Download" note; the Download always has every row. A stale preview (a newer file previewed elsewhere) → preview again.
  * Built from components/ui (D24 restyle via the shell's `.scratch-theme`).
  * List: the search is debounced and only the answer to the LATEST request is shown (an older, slower answer for a
  * previous search / campaign is dropped); switching campaign clears the old campaign's rows at once.
@@ -19,6 +20,8 @@ import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Select } from '@/components/ui/select';
+import * as XLSX from 'xlsx';
+import { aoaToSheetSafe } from '@/lib/xlsx-safe';
 import {
   buildNotAppliedWorkbook,
   scratchOutletsApi,
@@ -64,9 +67,39 @@ function Count({ label, value, tone, testId }: { label: string; value: number; t
   );
 }
 
-function NotAppliedTable({ rows }: { rows: NotApplied[] }) {
+/** Rows drawn on screen per table — a 10k-row bad file must not render 10k rows; the Download has them all. */
+const ON_SCREEN_ROW_CAP = 200;
+
+function CapNote({ shown, total, what }: { shown: number; total: number; what: string }) {
+  if (total <= shown) return null;
   return (
-    <div className="overflow-x-auto">
+    <p role="status" className="text-xs font-medium text-amber-800" data-testid="row-cap-note">
+      Showing the first {shown.toLocaleString('en-IN')} of {total.toLocaleString('en-IN')} {what} — use Download for the full list.
+    </p>
+  );
+}
+
+function downloadWarnings(rows: ScratchOutletPreviewRow[], name: string) {
+  const wb = XLSX.utils.book_new();
+  const ws = aoaToSheetSafe([
+    ['Row in file', 'Outlet ID', 'Name', 'Warning'],
+    ...rows.map((r) => [r.rowNumber, r.outletCode, r.name ?? '', [...r.kept, ...r.warnings].join(' · ')]),
+  ]);
+  XLSX.utils.book_append_sheet(wb, ws, 'Warnings');
+  const buf = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+  const url = URL.createObjectURL(new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function NotAppliedTable({ rows: all }: { rows: NotApplied[] }) {
+  const rows = all.slice(0, ON_SCREEN_ROW_CAP);
+  return (
+    <div className="overflow-x-auto space-y-1">
+      <CapNote shown={rows.length} total={all.length} what="rows not applied" />
       <table className="w-full text-sm">
         <thead>
           <tr className="text-left text-xs text-gray-500 border-b">
@@ -93,9 +126,11 @@ function NotAppliedTable({ rows }: { rows: NotApplied[] }) {
   );
 }
 
-function RowsTable({ rows, showChanges }: { rows: ScratchOutletPreviewRow[]; showChanges?: boolean }) {
+function RowsTable({ rows: all, showChanges, capWhat }: { rows: ScratchOutletPreviewRow[]; showChanges?: boolean; capWhat?: string }) {
+  const rows = capWhat ? all.slice(0, ON_SCREEN_ROW_CAP) : all;
   return (
-    <div className="overflow-x-auto">
+    <div className="overflow-x-auto space-y-1">
+      {capWhat && <CapNote shown={rows.length} total={all.length} what={capWhat} />}
       <table className="w-full text-sm">
         <thead>
           <tr className="text-left text-xs text-gray-500 border-b">
@@ -113,7 +148,8 @@ function RowsTable({ rows, showChanges }: { rows: ScratchOutletPreviewRow[]; sho
               <td className="py-1.5 pr-3 tabular-nums">{r.rowNumber}</td>
               <td className="py-1.5 pr-3 font-mono">{r.outletCode}</td>
               <td className="py-1.5 pr-3">{r.name ?? <span className="text-gray-400">—</span>}</td>
-              <td className="py-1.5 pr-3 tabular-nums">{r.mobileMasked ?? <span className="text-gray-400">—</span>}</td>
+              {/* Full mobile, like the outlet list below (owner 2026-11-30: staff see outlet mobiles in full); masked only as a fallback for an older API. */}
+              <td className="py-1.5 pr-3 tabular-nums">{r.mobile ?? r.mobileMasked ?? <span className="text-gray-400">—</span>}</td>
               <td className="py-1.5 pr-3">{r.kycLinkedTo ?? <span className="text-gray-400">—</span>}</td>
               <td className="py-1.5 text-gray-700">
                 {[...(showChanges ? r.changes : []), ...r.kept, ...r.warnings].join(' · ') || <span className="text-gray-400">—</span>}
@@ -353,8 +389,15 @@ export default function ScratchOutletsPage() {
 
             {preview.warnings.length > 0 && (
               <section className="space-y-2">
-                <h3 className="text-sm font-semibold text-amber-800">Applied, but check these ({preview.warnings.length})</h3>
-                <RowsTable rows={preview.warnings} />
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-semibold text-amber-800">Applied, but check these ({preview.warnings.length})</h3>
+                  {preview.warnings.length > ON_SCREEN_ROW_CAP && (
+                    <Button size="sm" variant="outline" onClick={() => downloadWarnings(preview.warnings, `warnings-${preview.campaign.code}.xlsx`)}>
+                      Download
+                    </Button>
+                  )}
+                </div>
+                <RowsTable rows={preview.warnings} capWhat="rows with warnings" />
               </section>
             )}
 
@@ -413,8 +456,15 @@ export default function ScratchOutletsPage() {
             )}
             {result.warnings.length > 0 && (
               <section className="space-y-2">
-                <h3 className="text-sm font-semibold text-amber-800">Applied with warnings ({result.warnings.length})</h3>
-                <RowsTable rows={result.warnings} />
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-semibold text-amber-800">Applied with warnings ({result.warnings.length})</h3>
+                  {result.warnings.length > ON_SCREEN_ROW_CAP && (
+                    <Button size="sm" variant="outline" onClick={() => downloadWarnings(result.warnings, 'warnings.xlsx')}>
+                      Download
+                    </Button>
+                  )}
+                </div>
+                <RowsTable rows={result.warnings} capWhat="rows with warnings" />
               </section>
             )}
           </CardContent>

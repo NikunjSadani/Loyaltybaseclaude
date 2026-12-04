@@ -26,6 +26,7 @@ import {
 } from '@/lib/scratch/setup';
 import type { FundResult } from '@/lib/fund';
 import { CampaignTabs, ProblemList, SuccessNote, WarningList } from '../../campaigns/_components/setup-ui';
+import { useRefreshScratchMe } from '@/lib/scratch/me';
 
 type Outcome = { problems: string[]; warnings: string[]; note: string | null };
 const EMPTY: Outcome = { problems: [], warnings: [], note: null };
@@ -136,6 +137,8 @@ function ClubEditor({ club, onDone }: { club: ScratchClub; onDone: (o: Outcome) 
           </Button>
         </div>
 
+        {/* Scrolls on its own on a phone (the inputs make the bands table wider than 375 px). */}
+        <div className="overflow-x-auto" data-testid={`bands-scroll-${club.id}`}>
         <table className="w-full text-sm" aria-label={`Bands of ${club.name}`}>
           <thead>
             <tr className="text-left text-gray-500">
@@ -202,6 +205,7 @@ function ClubEditor({ club, onDone }: { club: ScratchClub; onDone: (o: Outcome) 
             </tr>
           </tbody>
         </table>
+        </div>
       </CardContent>
       <Modal
         open={confirmDelete !== null}
@@ -290,6 +294,8 @@ export default function ScratchClubsPage() {
   const [detail, setDetail] = useState<ScratchCampaignDetail | null>(null);
   const [loadError, setLoadError] = useState<string[]>([]);
   const [outcome, setOutcome] = useState<Outcome>(EMPTY);
+  // Clubs feed the portal's club filters (/scratch/me) — re-read it after every saved change, no reload needed.
+  const refreshMe = useRefreshScratchMe();
 
   const load = useCallback(async () => {
     const r = await scratchSetupApi.campaign(campaignId);
@@ -305,7 +311,10 @@ export default function ScratchClubsPage() {
 
   const onDone = (o: Outcome) => {
     setOutcome(o);
-    if (!o.problems.length) void load();
+    if (!o.problems.length) {
+      void load();
+      void refreshMe();
+    }
   };
 
   if (!campaignId) return null;

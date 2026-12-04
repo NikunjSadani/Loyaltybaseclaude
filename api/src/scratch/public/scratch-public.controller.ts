@@ -3,7 +3,7 @@ import { trustedClientIp } from './scratch-public-limits';
 import { SkipThrottle } from '@nestjs/throttler';
 import { Public } from '../../common/decorators/roles.decorator';
 import { ScratchPublicService } from './scratch-public.service';
-import { ScratchUpiCaptureDto } from './scratch-public.dto';
+import { ScratchRevealDto, ScratchUpiCaptureDto } from './scratch-public.dto';
 
 /**
  * ScratchPublicController — /v1/public/scratch (SCRATCH-CARD-MODULE-DESIGN.md §5.3). TENANT-SCOPED.
@@ -50,7 +50,12 @@ export class ScratchPublicController {
   @Post(':token/reveal')
   @HttpCode(200)
   @Header('Cache-Control', 'no-store')
-  reveal(@Param('token') token: string, @Headers('x-tenant-slug') host?: string, @Headers() headers?: Record<string, string>) {
-    return this.svc.reveal(token, host, trustedClientIp(headers));
+  reveal(
+    @Param('token') token: string,
+    @Body() dto?: ScratchRevealDto,
+    @Headers('x-tenant-slug') host?: string,
+    @Headers() headers?: Record<string, string>,
+  ) {
+    return this.svc.reveal(token, host, trustedClientIp(headers), dto?.revealKey);
   }
 }

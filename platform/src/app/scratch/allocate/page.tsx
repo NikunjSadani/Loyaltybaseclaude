@@ -344,7 +344,8 @@ function TeamBody({
         )}
       </div>
 
-      <RemovedTile view={view} clubId={clubId} canMove={view.actor.canMove} onRetrieve={onRetrieveFrom} />
+      {/* Only when someone removed still holds cards — a "0" tile is noise (audit 2026-12-04). */}
+      {view.removedHeldTotal > 0 && <RemovedTile view={view} clubId={clubId} canMove={view.actor.canMove} onRetrieve={onRetrieveFrom} />}
 
       {!readOnly && view.campaign.live && club && (
         <Card>
@@ -396,12 +397,19 @@ function TeamBody({
             pageSize={25}
             searchPlaceholder="Search by name or code"
             emptyTitle="No team members"
-            emptyDescription="Nobody reports to you, so there is nobody to allocate to."
+            emptyDescription={emptyTeamText(view.actor.kind)}
           />
         </CardContent>
       </Card>
     </div>
   );
+}
+
+/** Empty team table text — "nobody reports to you" is only true for a sales person; HO / Gifsy / MIS see the brand. */
+function emptyTeamText(kind: ScratchTeamView['actor']['kind']): string {
+  if (kind === 'SALES') return 'Nobody reports to you, so there is nobody to allocate to.';
+  if (kind === 'POOL') return 'There is no one in this brand’s sales team yet, so there is nobody to allocate to. Add the team in the employee hierarchy first.';
+  return 'There is no one in this brand’s sales team yet.';
 }
 
 function Figure({ label, value, strong }: { label: string; value: number; strong?: boolean }) {

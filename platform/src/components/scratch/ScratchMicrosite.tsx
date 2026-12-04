@@ -13,7 +13,11 @@
  *   problems                    — INVALID / REPLACED / CLOSED / NETWORK screens (StatusScreen), each honest.
  *
  * The server reveals slots in order; the grid position the outlet tapped is purely visual. On reload the revealed
- * amounts fill the first grid positions.
+ * amounts fill the first grid positions. Every reveal answer re-syncs the grid with the server's `revealed` list (the
+ * returned card at the tapped position, any other revealed card missing from the grid in the first free position), so
+ * the grid never shows fewer revealed cards than the server has.
+ * Lost replies (2026-12-04): each opened dialog gets ONE reveal key, re-sent by "Try again" — the server answers a
+ * repeat with the card that key already revealed, so a timed-out reveal never skips a card or reveals two.
  * Text drawn straight on the campaign gradient is dark or white by luminance (theme.ts), so any gradient is readable.
  * The outlet may close the scratch dialog while a reveal is in flight; a late answer still lands on the grid (the
  * card WAS revealed) but never drives a dialog opened since for another card.
@@ -26,6 +30,7 @@ import { ScratchCardModal, type RevealPhase } from './ScratchCardModal';
 import { confettiBurst } from './confetti';
 import {
   formatRupees,
+  newRevealKey,
   scratchPublicApi,
   type ApiResult,
   type MicrositeInitial,
@@ -76,6 +81,8 @@ export function ScratchMicrosite({ token, initial }: { token: string; initial: M
   const [phase, setPhase] = useState<RevealPhase>({ kind: 'scratching' });
   /** Bumped whenever a dialog opens (odd) or closes (even): an answer for an older dialog must not drive the current one. */
   const dialogGen = useRef(0);
+  /** The open dialog's reveal key — new per opened dialog, reused by its "Try again". */
+  const revealKey = useRef<string | null>(null);
 
   const gradient = view?.campaign.gradient ?? (initial.state === 'CLOSED' ? initial.gradient : undefined) ?? DEFAULT_GRADIENT;
   const tone = TONE_TEXT[gradientReadability(gradient).tone];
@@ -139,8 +146,9 @@ export function ScratchMicrosite({ token, initial }: { token: string; initial: M
     if (active === null) return;
     const gen = dialogGen.current;
     const at = active;
+    if (!revealKey.current) revealKey.current = newRevealKey();
     setPhase({ kind: 'revealing' });
-    const r = await scratchPublicApi.reveal(token);
+    const r = await scratchPublicApi.reveal(token, revealKey.current);
     const current = dialogGen.current === gen;
     if (!r.ok) {
       if (handleLinkRefusal(r)) return;
@@ -151,29 +159,31 @@ export function ScratchMicrosite({ token, initial }: { token: string; initial: M
     setView((v) => (v ? { ...v, revealed, totalRevealedPaise: r.data.totalPaise } : v));
     if (!current) {
       // The outlet closed this dialog before the answer came: show the card on the grid, nothing else.
-      setPlaced((p) => (card && !Object.values(p).some((c) => c.slot === card.slot) ? { ...p, [firstFree(p, at)]: card } : p));
+      setPlaced((p) => placeRevealed(p, at, card, revealed));
       if (revealed.length >= r.data.cardCount && dialogGen.current % 2 === 0) setStep('done');
       return;
     }
     if (card) {
-      setPlaced((p) => ({ ...p, [at]: card }));
+      setPlaced((p) => placeRevealed(p, at, card, revealed));
       setPhase({ kind: 'revealed', amountPaise: card.amountPaise });
       confettiBurst();
     } else {
-      // Another window revealed it: rebuild positions from the server's list, honestly.
-      setPlaced(initialPlacement(revealed));
+      // Nothing new revealed for this tap (another window / an earlier dialog): show every revealed card, honestly.
+      setPlaced((p) => placeRevealed(p, at, null, revealed));
       setPhase({ kind: 'raced' });
     }
   };
 
   const openCard = (i: number) => {
     dialogGen.current++;
+    revealKey.current = newRevealKey();
     setPhase({ kind: 'scratching' });
     setActive(i);
   };
 
   const closeModal = () => {
     dialogGen.current++;
+    revealKey.current = null;
     setActive(null);
     setPhase({ kind: 'scratching' });
     if (view && view.revealed.length >= view.cardCount) setStep('done');
@@ -278,12 +288,30 @@ function Details({ view }: { view: PublicView }) {
   );
 }
 
-/** Where a card revealed after its dialog closed goes: the tapped position if still free, else the first free one. */
+/** The tapped position if still free, else the first free one. */
 function firstFree(placed: Record<number, PublicCard>, preferred: number): number {
   if (!placed[preferred]) return preferred;
   let i = 0;
   while (placed[i]) i++;
   return i;
+}
+
+/**
+ * Merge a reveal answer into the grid: the returned card goes to the tapped position (or the first free one if that is
+ * taken; never twice if it is already shown), then EVERY other card of the server's `revealed` list that the grid does
+ * not show yet takes the first free position — the grid never under-shows what the server revealed.
+ */
+export function placeRevealed(
+  placed: Record<number, PublicCard>,
+  at: number,
+  card: PublicCard | null,
+  revealed: PublicCard[],
+): Record<number, PublicCard> {
+  const out = { ...placed };
+  const shown = (slot: number) => Object.values(out).some((c) => c.slot === slot);
+  if (card && !shown(card.slot)) out[firstFree(out, at)] = card;
+  for (const c of revealed) if (!shown(c.slot)) out[firstFree(out, 0)] = c;
+  return out;
 }
 
 function Grid({

@@ -7,6 +7,8 @@
  * SP4 clubs: lowering the cap lists outlets already over it
  * SP5 templates: save sends the whole settings object with the link prefix chosen
  * SP6 campaign list renders and create refusal lists every problem
+ * SP7 every successful setup change re-reads /scratch/me (portal pages never stale); refusals don't
+ * SP8 the ENDED badge looks the same on the list and the detail page
  */
 import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -28,6 +30,7 @@ import CampaignsPage from '../page';
 import ClubsPage from '../../clubs/[campaignId]/page';
 import TemplatesPage from '../../templates/[campaignId]/page';
 import { DEFAULT_GRADIENT } from '@/app/sc/[token]/theme';
+import { ScratchMeContext } from '@/lib/scratch/me';
 
 const campaign = {
   id: 'c1', code: 'PL25', name: 'Pladis 25', startsAt: '2026-11-30T18:30:00.000Z', endsAt: '2026-12-31T18:29:59.999Z',
@@ -100,6 +103,14 @@ describe('clubs', () => {
     expect(screen.getByRole('button', { name: /Delete club/ })).toBeDisabled();
   });
 
+  it('SP3b phones: the bands table scrolls inside its own overflow-x-auto wrapper', async () => {
+    routes.push((u, i) => (u === '/api/scratch/setup/campaigns/c1' && !i?.method ? ok(detail()) : undefined));
+    render(<ClubsPage />);
+    const table = await screen.findByRole('table', { name: 'Bands of Silver' });
+    expect(table.parentElement).toBe(screen.getByTestId('bands-scroll-k1'));
+    expect(table.parentElement!.className).toMatch(/overflow-x-auto/);
+  });
+
   it('SP4 lowering the cap lists outlets already over it', async () => {
     routes.push((u, i) => (u === '/api/scratch/setup/campaigns/c1' && !i?.method ? ok(detail({ clubs: [club({ hasCards: true, cardCount: 9 })] })) : undefined));
     routes.push((u, i) =>
@@ -137,6 +148,15 @@ describe('templates', () => {
     expect(await screen.findByText('Templates and look saved.')).toBeInTheDocument();
   });
 
+  it('SP5c template sections are in plain words — no internal "(Phase 1b)" tags', async () => {
+    routes.push((u, i) => (u === '/api/scratch/setup/campaigns/c1' && !i?.method ? ok(detail()) : undefined));
+    render(<TemplatesPage />);
+    await screen.findByLabelText('MSG91 OTP template id');
+    expect(screen.getByText('Approved message (sent once head office approves the cards)')).toBeInTheDocument();
+    expect(screen.getByText('Credited message (sent once the payment is made)')).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/Phase 1[ab]/);
+  });
+
   it('SP5b saves the untouched default gradient (switch-on needs a saved gradient — staging 2026-12-01)', async () => {
     routes.push((u, i) => (u === '/api/scratch/setup/campaigns/c1' && !i?.method ? ok(detail()) : undefined));
     routes.push((u, i) => (u === '/api/scratch/setup/campaigns/c1' && i?.method === 'PATCH' ? ok(campaign) : undefined));
@@ -168,5 +188,101 @@ describe('campaign list', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Create campaign' }));
     expect(await screen.findByText('Problem A.')).toBeInTheDocument();
     expect(screen.getByText('Problem B.')).toBeInTheDocument();
+  });
+});
+
+/** The portal shell's /me handle with a spy refresh — what the setup pages see inside /scratch. */
+const withMe = (ui: React.ReactElement, refresh: () => Promise<void>) => (
+  <ScratchMeContext.Provider value={{ status: 'loading', retry: () => undefined, refresh }}>{ui}</ScratchMeContext.Provider>
+);
+const fillCreate = () => {
+  fireEvent.click(screen.getByRole('button', { name: /New campaign/ }));
+  fireEvent.change(screen.getByLabelText('Campaign name'), { target: { value: 'X' } });
+  fireEvent.change(screen.getByLabelText('Campaign code'), { target: { value: 'PL26' } });
+  fireEvent.change(screen.getByLabelText('Start date (IST)'), { target: { value: '2026-12-01' } });
+  fireEvent.change(screen.getByLabelText('End date (IST, inclusive)'), { target: { value: '2026-12-31' } });
+  fireEvent.change(screen.getByLabelText('Card-number prefix'), { target: { value: 'PL' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Create campaign' }));
+};
+
+describe('SP7 setup changes refresh /scratch/me', () => {
+  it('a created campaign re-reads /me; a refused create does not', async () => {
+    const refresh = vi.fn(async () => undefined);
+    let created = false;
+    routes.push((u, i) => (u === '/api/scratch/setup/campaigns' && !i?.method ? ok([{ ...campaign, clubCount: 1, cardCount: 0 }]) : undefined));
+    routes.push((u, i) => {
+      if (u !== '/api/scratch/setup/campaigns' || i?.method !== 'POST') return undefined;
+      if (!created) return { status: 422, body: { success: false, error: 'x', details: { problems: ['Problem A.'] } } };
+      return ok({ ...campaign, id: 'c2', code: 'PL26' });
+    });
+    render(withMe(<CampaignsPage />, refresh));
+    await screen.findByText(/Pladis 25/);
+    fillCreate();
+    expect(await screen.findByText('Problem A.')).toBeInTheDocument();
+    expect(refresh).not.toHaveBeenCalled();
+    created = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Create campaign' }));
+    expect(await screen.findByText(/Campaign PL26 created/)).toBeInTheDocument();
+    await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+  });
+
+  it('switch on (success) re-reads /me; a refused switch does not', async () => {
+    const refresh = vi.fn(async () => undefined);
+    let allow = false;
+    routes.push((u, i) => (u === '/api/scratch/setup/campaigns/c1' && !i?.method ? ok(detail()) : undefined));
+    routes.push((u, i) => {
+      if (u !== '/api/scratch/setup/campaigns/c1/switch' || i?.method !== 'POST') return undefined;
+      return allow
+        ? ok({ changed: true, warnings: [] })
+        : { status: 422, body: { success: false, error: 'Campaign not switched on.', details: { problems: ['Reason one.'] } } };
+    });
+    render(withMe(<CampaignDetailPage />, refresh));
+    fireEvent.click(await screen.findByRole('button', { name: 'Switch on' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Yes, switch on' }));
+    expect(await screen.findByText('Reason one.')).toBeInTheDocument();
+    expect(refresh).not.toHaveBeenCalled();
+    allow = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Switch on' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Yes, switch on' }));
+    expect(await screen.findByText(/Campaign switched ON/)).toBeInTheDocument();
+    await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+  });
+
+  it('saving campaign details re-reads /me', async () => {
+    const refresh = vi.fn(async () => undefined);
+    routes.push((u, i) => (u === '/api/scratch/setup/campaigns/c1' && !i?.method ? ok(detail()) : undefined));
+    routes.push((u, i) => (u === '/api/scratch/setup/campaigns/c1' && i?.method === 'PATCH' ? ok(campaign) : undefined));
+    render(withMe(<CampaignDetailPage />, refresh));
+    fireEvent.change(await screen.findByLabelText('Campaign name'), { target: { value: 'Pladis 25 renamed' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save details' }));
+    expect(await screen.findByText('Campaign saved.')).toBeInTheDocument();
+    await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+  });
+
+  it('a saved club re-reads /me (club filters on the portal pages)', async () => {
+    const refresh = vi.fn(async () => undefined);
+    routes.push((u, i) => (u === '/api/scratch/setup/campaigns/c1' && !i?.method ? ok(detail({ clubs: [club()] })) : undefined));
+    routes.push((u, i) => (u === '/api/scratch/setup/clubs/k1' && i?.method === 'PATCH' ? ok({ club: club(), warnings: [] }) : undefined));
+    render(withMe(<ClubsPage />, refresh));
+    const cap = await screen.findByLabelText('Cap per outlet (1–6)', { selector: '#c-k1' });
+    fireEvent.change(cap, { target: { value: '2' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save club' }));
+    await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+  });
+});
+
+describe('SP8 live-state badge', () => {
+  it('ENDED uses the same badge colour on the list and the detail page', async () => {
+    const ended = { ...campaign, liveState: 'ENDED' };
+    routes.push((u, i) => (u === '/api/scratch/setup/campaigns' && !i?.method ? ok([{ ...ended, clubCount: 1, cardCount: 0 }]) : undefined));
+    routes.push((u, i) => (u === '/api/scratch/setup/campaigns/c1' && !i?.method ? ok(detail({ campaign: ended })) : undefined));
+    const list = render(<CampaignsPage />);
+    const listBadge = await screen.findByText('Ended');
+    const listClass = listBadge.className;
+    list.unmount();
+    render(<CampaignDetailPage />);
+    const detailBadge = await screen.findByText('Ended');
+    expect(detailBadge.className).toBe(listClass);
+    expect(detailBadge.className).toMatch(/purple/); // `locked`, not the amber `warning`
   });
 });

@@ -35,7 +35,7 @@ const KIND_WORDS: Record<string, string> = {
 };
 const rupees = (p: bigint | number) => paiseToRupees(p);
 
-/** Write the result workbook for one run. Exported for the tests. */
+/** Write the result workbook for one run; returns the number of CARD rows (Applied + Not applied). Exported for the tests. */
 export async function writePayoutApplyWorkbook(r: PayoutApplyRunResult, out: XlsxStreamWriter, now: Date): Promise<number> {
   const b = r.body;
   const sum = new JsonSheet(out, 'Summary');
@@ -73,7 +73,10 @@ export async function writePayoutApplyWorkbook(r: PayoutApplyRunResult, out: Xls
   for (const p of b.parts.filter((x) => !x.ok)) {
     await S(`Part ${p.part} not saved`, `${p.error ?? 'error'}${p.problems.length ? ` — ${p.problems.map((x) => `${x.cardNumber}${x.rowNumber != null ? ` (row ${x.rowNumber})` : ''}: ${x.reason}`).join('; ')}` : ''}`);
   }
-  let rows = await sum.end();
+  await sum.end();
+  // Downloads shows this as the file's "Rows": count only CARD rows (Applied + Not applied), never the Summary
+  // sheet's lines — a one-card result showed "28 rows" (staging screen pass 2026-12-04).
+  let rows = 0;
 
   const ap = new JsonSheet(out, 'Applied');
   for (const a of [...r.applied].sort((x, y) => x.rowNumber - y.rowNumber)) {

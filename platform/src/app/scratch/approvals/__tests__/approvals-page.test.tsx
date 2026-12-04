@@ -130,7 +130,7 @@ describe('/scratch/approvals', () => {
     expect(alert.closest('[role="alert"]')).not.toBeNull();
   });
 
-  it('reject: refuses an empty remark without calling the server; a 409 is shown and refreshes just that row', async () => {
+  it('reject: refuses an empty remark without calling the server; a 409 CLOSES the dialog, refreshes just that row and shows the other decision loudly', async () => {
     fetchMock.mockResolvedValueOnce(json(page([row()])));
     mount(meOf({}));
     fireEvent.click(await screen.findByRole('button', { name: 'Reject PL-AAAA2222' }));
@@ -139,12 +139,100 @@ describe('/scratch/approvals', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     fireEvent.change(screen.getByLabelText('Remark'), { target: { value: 'not our outlet' } });
     fetchMock.mockResolvedValueOnce(json({ message: 'Card PL-AAAA2222 was already approved by Head Office — a decision can’t be changed.' }, false, 409));
-    fetchMock.mockResolvedValueOnce(json(page([row({ approvalStatus: 'APPROVED', decidedBy: 'Head Office' })])));
+    fetchMock.mockResolvedValueOnce(json(page([row({ approvalStatus: 'APPROVED', decidedBy: 'Head Office', approvalRemark: 'checked' })])));
     fireEvent.click(screen.getByRole('button', { name: 'Reject card' }));
-    expect(await screen.findByText(/was already approved by Head Office/)).toBeInTheDocument();
+    // The dialog closes — Approve / Reject can't be pressed again on a card that is already decided.
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Reject card' })).not.toBeInTheDocument());
+    expect(screen.queryByLabelText('Remark')).not.toBeInTheDocument();
+    const alert = await screen.findByText(/It is now: Approved by Head Office — “checked”/);
+    expect(alert.closest('[role="alert"]')).not.toBeNull();
+    // Never claims "someone else" — the server's own reason is shown (audit 2026-12-04, M2).
+    expect(alert).toHaveTextContent(/Your decision for card PL-AAAA2222 was NOT saved: Card PL-AAAA2222 was already approved by Head Office/);
+    expect(alert).not.toHaveTextContent(/someone else/);
     expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ remark: 'not our outlet' });
     await waitFor(() => expect(fetchMock.mock.calls[2][0]).toBe('/api/scratch/campaigns/camp1/approvals?status=ALL&q=PL-AAAA2222&limit=50'));
     await waitFor(() => expect(screen.queryByTestId('card-PL-AAAA2222')).not.toBeInTheDocument()); // left the "awaiting" tab
+  });
+
+  it('a 409 whose fresh copy cannot be loaded still closes the dialog and says so loudly (with the server reason)', async () => {
+    fetchMock.mockResolvedValueOnce(json(page([row()])));
+    mount(meOf({}));
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve PL-AAAA2222' }));
+    fetchMock.mockResolvedValueOnce(json({ message: 'Card PL-AAAA2222 was already rejected.' }, false, 409));
+    fetchMock.mockResolvedValueOnce(json({ message: 'Server busy' }, false, 503));
+    fireEvent.click(screen.getByRole('button', { name: 'Approve card' }));
+    const alert = await screen.findByText(/Its current state couldn't be loaded/);
+    expect(alert).toHaveTextContent(/Your decision for card PL-AAAA2222 was NOT saved: Card PL-AAAA2222 was already rejected\./);
+    expect(alert.closest('[role="alert"]')).not.toBeNull();
+    expect(screen.queryByRole('button', { name: 'Approve card' })).not.toBeInTheDocument();
+  });
+
+  it('a 409 that is NOT "already decided" (card never given to an outlet) shows the server reason, never "someone else"', async () => {
+    fetchMock.mockResolvedValueOnce(json(page([row()])));
+    mount(meOf({}));
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve PL-AAAA2222' }));
+    fetchMock.mockResolvedValueOnce(json({ message: 'Card PL-AAAA2222 has not been given to an outlet yet — only cards sent to an outlet can be approved or rejected.' }, false, 409));
+    fetchMock.mockResolvedValueOnce(json(page([row()])));
+    fireEvent.click(screen.getByRole('button', { name: 'Approve card' }));
+    const alert = await screen.findByText(/has not been given to an outlet yet/);
+    expect(alert).toHaveTextContent(/Your decision for card PL-AAAA2222 was NOT saved/);
+    expect(alert).not.toHaveTextContent(/someone else/);
+    expect(screen.queryByRole('button', { name: 'Approve card' })).not.toBeInTheDocument();
+  });
+
+  it('phones: status tabs are at least 44 px tall (min-h-11 below the sm breakpoint)', async () => {
+    fetchMock.mockResolvedValue(json(page([])));
+    mount(meOf({}));
+    await screen.findByText(/No card is waiting for approval/);
+    for (const tab of screen.getAllByRole('tab')) expect(tab.className).toMatch(/(^|\s)min-h-11(\s|$)/);
+  });
+
+  it('phones: filter fields can shrink (min-w-0 on the grid items and the selects) so a long club name never widens the page', async () => {
+    fetchMock.mockResolvedValue(json(page([])));
+    mount(meOf({}));
+    await screen.findByText(/No card is waiting for approval/);
+    for (const name of ['Outlet list', 'Club']) {
+      const select = screen.getByLabelText(name);
+      expect(select.className).toMatch(/(^|\s)min-w-0(\s|$)/);
+      expect(select.closest('label')!.className).toMatch(/(^|\s)min-w-0(\s|$)/);
+    }
+  });
+
+  it('bulk upload control: visible focus ring on the wrapping label; visibly disabled while the file is read; text says applied filters', async () => {
+    fetchMock.mockResolvedValueOnce(json(page([])));
+    mount(meOf({}));
+    await screen.findByText(/No card is waiting for approval/);
+    expect(screen.getByText(/filters last applied below/)).toBeInTheDocument();
+    const input = screen.getByLabelText('Upload filled Excel');
+    expect(input.closest('label')!.className).toMatch(/focus-within:ring-2/);
+    let resolve!: (v: unknown) => void;
+    fetchMock.mockReturnValueOnce(new Promise((r) => (resolve = r)));
+    fireEvent.change(input, { target: { files: [new File(['b'], 'f.xlsx')] } });
+    await waitFor(() => expect(screen.getByTestId('approvals-upload-button')).toHaveTextContent('Reading the file…'));
+    expect(screen.getByTestId('approvals-upload-button').className).toMatch(/cursor-not-allowed/);
+    expect(input).toBeDisabled();
+    resolve(json(preview));
+    await screen.findByTestId('approvals-preview');
+  });
+
+  it.each([
+    ['SENT_UNTRACKED', /delivery is not tracked for this message \(delivery reports are off\), so it will not show as delivered here\./],
+    ['SENT', /delivery shows on this page when the report arrives\./],
+    [null, /delivery shows on this page if delivery reports are switched on\./],
+  ])('approve: the "delivery shows when the report arrives" promise matches the card’s tracking (%s)', async (status, expected) => {
+    fetchMock.mockResolvedValueOnce(json(page([row()])));
+    mount(meOf({}));
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve PL-AAAA2222' }));
+    fetchMock.mockResolvedValueOnce(
+      json({
+        card: row({ approvalStatus: 'APPROVED', approvedMessage: status ? ({ status, error: null, createdAt: '', sentAt: '' } as ApprovalRow['approvedMessage']) : null }),
+        message: { state: 'SENT', text: '"Approved" WhatsApp handed to the provider for the outlet (₹50.00 for 1 card) — delivery shows on this page when the report arrives.', outcomes: [] },
+      }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Approve card' }));
+    const msg = await screen.findByText(/Card PL-AAAA2222 approved\. "Approved" WhatsApp handed to the provider/);
+    expect(msg).toHaveTextContent(expected);
+    if (status !== 'SENT') expect(msg).not.toHaveTextContent(/when the report arrives/);
   });
 
   it('a decision is sent once even on a double click', async () => {

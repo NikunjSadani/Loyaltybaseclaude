@@ -76,6 +76,26 @@ const STATUS_TABS: { value: ApprovalStatusFilter; label: string }[] = [
 const PANEL_ID = 'approvals-panel';
 const tabId = (v: ApprovalStatusFilter) => `approvals-tab-${v}`;
 
+const REPORT_TAIL = /\s*—\s*delivery shows on this page when the report arrives\.?$/;
+
+/**
+ * The server's "handed to the provider — delivery shows on this page when the report arrives" is only true when delivery
+ * reports are tracked. The card's own message status says which: SENT = tracked (keep the text); SENT_UNTRACKED = no
+ * report will ever come (reports off, e.g. staging) — say so; anything else unknown → neutral wording.
+ */
+function decisionMessageText(res: DecisionResult): string {
+  const text = res.message.text;
+  if (res.message.state !== 'SENT' || !REPORT_TAIL.test(text)) return text;
+  const status = res.card.approvedMessage?.status;
+  if (status === 'SENT' || status === 'DELIVERED' || status === 'READ') return text;
+  return text.replace(
+    REPORT_TAIL,
+    status === 'SENT_UNTRACKED'
+      ? ' — delivery is not tracked for this message (delivery reports are off), so it will not show as delivered here.'
+      : ' — delivery shows on this page if delivery reports are switched on.',
+  );
+}
+
 /** Does a row belong in the list shown for this status tab? */
 const inView = (status: ApprovalStatusFilter | undefined, row: ApprovalRow) => !status || status === 'ALL' || status === row.approvalStatus;
 
@@ -147,19 +167,37 @@ function Approvals({ campaign, picker }: { me: ScratchMe; campaign: ScratchMeCam
   const decided = (before: ApprovalRow, res: DecisionResult) => {
     const verb = res.card.approvalStatus === 'APPROVED' ? 'approved' : 'rejected';
     const tone = res.message.state === 'FAILED' ? 'bad' : 'ok';
-    setOutcome({ tone, text: `Card ${res.card.cardNumber} ${verb}. ${res.message.text}` });
+    setOutcome({ tone, text: `Card ${res.card.cardNumber} ${verb}. ${decisionMessageText(res)}` });
     setSummary((s) => summaryAfter(s, before, res.card));
     placeRow(res.card);
   };
 
-  /** Someone else decided this card (409): re-read just that card and show its real state. */
-  const refreshRow = async (row: ApprovalRow) => {
+  /**
+   * A 409 on a decision: the dialog is already closed; re-read just that card, put its real state on the row and say
+   * LOUDLY that ours was not saved, with the server's reason and the card's current state.
+   */
+  const refreshRow = async (row: ApprovalRow, serverMessage: string) => {
+    // Audit 2026-12-04 (M2): a 409 is not always "someone else decided it" (e.g. the card was never given to an outlet,
+    // or the SAME user decided it in another tab) — always show the server's own reason, and the card's real state.
+    const notSaved = `Your decision for card ${row.cardNumber} was NOT saved: ${serverMessage}`;
+    setOutcome({ tone: 'bad', text: `${notSaved} Loading the card's current state…` });
     const r = await scratchApprovalsApi.list(campaign.id, { status: 'ALL', q: row.cardNumber });
     const fresh = r.ok ? r.data.items.find((i) => i.cardId === row.cardId) : undefined;
-    if (fresh) {
-      setSummary((s) => summaryAfter(s, row, fresh));
-      placeRow(fresh);
+    if (!fresh) {
+      setOutcome({
+        tone: 'bad',
+        text: `${notSaved} Its current state couldn't be loaded${r.ok ? '' : ` (${r.message})`} — reload the list to see it.`,
+      });
+      return;
     }
+    setSummary((s) => summaryAfter(s, row, fresh));
+    placeRow(fresh);
+    const by = [fresh.decidedBy ? `by ${fresh.decidedBy}` : '', fresh.decidedAt ? `on ${istDateTime(fresh.decidedAt)}` : ''].filter(Boolean).join(' ');
+    const status = APPROVAL_STATUS_TEXT[fresh.approvalStatus] ?? fresh.approvalStatus;
+    setOutcome({
+      tone: 'bad',
+      text: `${notSaved} It is now: ${status}${by ? ` ${by}` : ''}${fresh.approvalRemark ? ` — “${fresh.approvalRemark}”` : ''}.`,
+    });
   };
 
   const setTab = (status: ApprovalStatusFilter) => {
@@ -236,7 +274,7 @@ function Approvals({ campaign, picker }: { me: ScratchMe; campaign: ScratchMeCam
               tabIndex={selected ? 0 : -1}
               onClick={() => setTab(t.value)}
               onKeyDown={(e) => onTabKey(e, i)}
-              className={`min-h-9 rounded-full border px-3 text-sm ${selected ? 'border-gray-900 bg-gray-900 text-white' : 'border-gray-300 bg-white text-gray-700'}`}
+              className={`min-h-11 rounded-full border px-4 text-sm sm:min-h-9 sm:px-3 ${selected ? 'border-gray-900 bg-gray-900 text-white' : 'border-gray-300 bg-white text-gray-700'}`}
             >
               {t.label}
             </button>
@@ -253,11 +291,11 @@ function Approvals({ campaign, picker }: { me: ScratchMe; campaign: ScratchMeCam
           className="grid gap-3 rounded-xl border border-gray-200 bg-white p-3 sm:grid-cols-3"
           aria-label="Filters"
         >
-          <label className="flex flex-col text-xs text-gray-600">
+          <label className="flex min-w-0 flex-col text-xs text-gray-600">
             Outlet list
             <select
               aria-label="Outlet list"
-              className="mt-1 rounded-lg border border-gray-300 px-2 py-2 text-sm"
+              className="mt-1 min-w-0 rounded-lg border border-gray-300 px-2 py-2 text-sm"
               value={draft.inList ?? ''}
               onChange={(e) => setDraft((d) => ({ ...d, inList: e.target.value as '' | 'true' | 'false' }))}
             >
@@ -266,9 +304,9 @@ function Approvals({ campaign, picker }: { me: ScratchMe; campaign: ScratchMeCam
               <option value="true">In list only</option>
             </select>
           </label>
-          <label className="flex flex-col text-xs text-gray-600">
+          <label className="flex min-w-0 flex-col text-xs text-gray-600">
             Club
-            <select aria-label="Club" className="mt-1 rounded-lg border border-gray-300 px-2 py-2 text-sm" value={draft.clubId ?? ''} onChange={(e) => setDraft((d) => ({ ...d, clubId: e.target.value }))}>
+            <select aria-label="Club" className="mt-1 min-w-0 rounded-lg border border-gray-300 px-2 py-2 text-sm" value={draft.clubId ?? ''} onChange={(e) => setDraft((d) => ({ ...d, clubId: e.target.value }))}>
               <option value="">Any</option>
               {campaign.clubs.map((c) => (
                 <option key={c.id} value={c.id}>
@@ -277,13 +315,13 @@ function Approvals({ campaign, picker }: { me: ScratchMe; campaign: ScratchMeCam
               ))}
             </select>
           </label>
-          <label className="flex flex-col text-xs text-gray-600">
+          <label className="flex min-w-0 flex-col text-xs text-gray-600">
             Search
             <input
               type="search"
               aria-label="Search"
               placeholder="Card number, ref, outlet ID or name"
-              className="mt-1 rounded-lg border border-gray-300 px-2 py-2 text-sm"
+              className="mt-1 min-w-0 rounded-lg border border-gray-300 px-2 py-2 text-sm"
               value={draft.q ?? ''}
               onChange={(e) => setDraft((d) => ({ ...d, q: e.target.value }))}
             />
@@ -342,7 +380,11 @@ function Approvals({ campaign, picker }: { me: ScratchMe; campaign: ScratchMeCam
           dialog={dialog}
           onClose={() => setDialog(null)}
           onDone={(res) => decided(dialog.row, res)}
-          onConflict={() => void refreshRow(dialog.row)}
+          onConflict={(message) => {
+            const row = dialog.row;
+            setDialog(null);
+            void refreshRow(row, message);
+          }}
         />
       )}
     </div>
@@ -432,7 +474,8 @@ function DecisionDialog({
   dialog: NonNullable<Dialog>;
   onClose: () => void;
   onDone: (r: DecisionResult) => void;
-  onConflict: () => void;
+  /** Any 409 (already decided, card not given to an outlet…) — the parent closes the dialog and shows the reason + fresh state. */
+  onConflict: (message: string) => void;
 }) {
   const { row, decision } = dialog;
   const [remark, setRemark] = useState('');
@@ -451,9 +494,9 @@ function DecisionDialog({
     sending.current = false;
     setBusy(false);
     if (!r.ok) {
+      // A 409 (already decided / not decidable): close (Approve / Reject must not stay live) and show the reason loudly.
+      if (r.status === 409) return onConflict(r.message);
       setError(r.message);
-      // Already decided by someone else: show their decision on the row underneath.
-      if (r.status === 409) onConflict();
       return;
     }
     onClose();
@@ -483,7 +526,7 @@ function DecisionDialog({
             aria-label="Remark"
             maxLength={500}
             rows={3}
-            className="mt-1 rounded-lg border border-gray-300 px-2 py-2 text-sm"
+            className="mt-1 min-w-0 rounded-lg border border-gray-300 px-2 py-2 text-sm"
             value={remark}
             onChange={(e) => setRemark(e.target.value)}
           />
@@ -585,7 +628,7 @@ function BulkSection({ campaignId, filters, onApplied }: { campaignId: string; f
           {dl.busy ? <Loader2 className="w-4 h-4 animate-spin mr-1" aria-hidden="true" /> : <Download className="w-4 h-4 mr-1" aria-hidden="true" />}
           Download Excel
         </Button>
-        <label className="inline-flex">
+        <label className="inline-flex rounded-lg focus-within:outline-none focus-within:ring-2 focus-within:ring-[var(--brand-primary)] focus-within:ring-offset-2">
           <input
             ref={fileRef}
             type="file"
@@ -595,14 +638,21 @@ function BulkSection({ campaignId, filters, onApplied }: { campaignId: string; f
             onChange={(e) => void choose(e.target.files?.[0])}
             disabled={bulk.step === 'previewing' || bulk.step === 'applying'}
           />
-          <span className="inline-flex cursor-pointer items-center rounded-lg border border-gray-300 px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-50">
+          <span
+            data-testid="approvals-upload-button"
+            className={`inline-flex min-h-11 items-center rounded-lg border border-gray-300 px-3 py-1.5 text-sm sm:min-h-0 ${
+              bulk.step === 'previewing' || bulk.step === 'applying'
+                ? 'cursor-not-allowed bg-gray-100 text-gray-400'
+                : 'cursor-pointer text-gray-700 hover:bg-gray-50'
+            }`}
+          >
             {bulk.step === 'previewing' ? <Loader2 className="w-4 h-4 animate-spin mr-1" aria-hidden="true" /> : <Upload className="w-4 h-4 mr-1" aria-hidden="true" />}
-            Upload filled Excel
+            {bulk.step === 'previewing' ? 'Reading the file…' : 'Upload filled Excel'}
           </span>
         </label>
       </div>
       <p className="text-xs text-gray-500">
-        The download has the cards for the status and filters chosen below. Only “Card number”, “Redemption ref”, “Decision” and “Decision
+        The download has the cards for the status tab and the filters last applied below (press “Apply filters” first if you changed them). Only “Card number”, “Redemption ref”, “Decision” and “Decision
         remark” are read from your file — amounts and status columns are ignored.
       </p>
       {dl.done && (

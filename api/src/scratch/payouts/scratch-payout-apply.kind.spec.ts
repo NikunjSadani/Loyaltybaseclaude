@@ -118,7 +118,7 @@ describe('result workbook', () => {
     const summary = sheet('Summary').map((x) => `${x.Item}=${x.Value}`);
     expect(summary).toEqual(expect.arrayContaining(['Parts not saved=1', 'Cards paid (incl. corrections)=1', '194R=194R: 1 prize recorded']));
     expect(summary.some((x) => x.startsWith('Part 1 not saved=') && x.includes('PL-2 (row 3): bad'))).toBe(true);
-    expect(rows).toBe(summary.length + 1 + 2);
+    expect(rows).toBe(1 + 2); // card rows only (Applied 1 + Not applied 2) — never the Summary lines
   });
 });
 

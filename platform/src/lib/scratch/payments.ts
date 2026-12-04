@@ -442,6 +442,9 @@ export const ACTION_TEXT: Record<PayoutApplyRow['action'], string> = { PAY: 'Pai
 /** Q11 (owner 2026-12-03): shown next to every "voided outside scratch" card. */
 export const voidedOutsideHint = (cardNumber: string) =>
   `If you re-add this prize in Off-portal payments, start the narration with SCRATCH ${cardNumber} so scratch can find it later.`;
+/** Most cards in one payment file (same as the backend PAYOUT_EXPORT_MAX_ROWS — the server caps every file at this). */
+export const PAYOUT_EXPORT_MAX_ROWS = 10_000;
+
 /** Most rows in one bank-result file (same as the backend PAYOUT_IMPORT_MAX_ROWS — applied in the background). */
 export const PAYOUT_IMPORT_MAX_ROWS = 50_000;
 /** How often the page asks for the progress of a background apply. */
@@ -466,9 +469,43 @@ export function isConnectionCut(r: { ok: false; status?: number; message?: strin
   return r.message === undefined || NO_SERVER_TEXT.test(r.message);
 }
 
+/**
+ * A failed request whose outcome is UNKNOWN: no reply (network drop), a 5xx / gateway timeout, 408 / 499, or a 2xx
+ * that could not be read. Only a real 4xx refusal (400–499 except 408 / 499) means the server said no and changed
+ * nothing — never claim "not created / not sent / not saved" otherwise.
+ */
+export function outcomeUnknown(r: { ok: false; status?: number; message?: string }): boolean {
+  const s = r.status;
+  if (s === undefined || s === 0) return true;
+  // 2xx + not ok: an explicit `success:false` is a definite refusal; only an empty/unreadable reply is unknown.
+  if (s >= 200 && s < 300) return /reply was empty/i.test(r.message ?? '');
+  if (s === 408 || s === 499) return true;
+  return !(s >= 400 && s < 500);
+}
+
+/** Why the outcome is unknown, in a few words (the generic "check your connection and try again" would invite a blind retry). */
+export const unknownOutcomeWhy = (r: { ok: false; status?: number; message: string }): string =>
+  r.status === undefined || r.status === 0 ? 'no reply from the server' : r.message.replace(/\.?\s*Please try again\.?$/i, '');
+
+/** The "rows not applied" download from a capped preview: the button label (real counts) — never a silent truncation. */
+export function notAppliedDownloadLabel(shown: number, total: number): string {
+  return shown < total
+    ? `Download first ${shown.toLocaleString('en-IN')} of ${total.toLocaleString('en-IN')} rows not applied`
+    : 'Download rows not applied';
+}
+
+/** First sheet of a PARTIAL "rows not applied" workbook (the preview lists are capped). */
+export const partialNotAppliedNote = (shown: number, total: number, canApply = true) =>
+  `PARTIAL LIST: this file has only the first ${shown.toLocaleString('en-IN')} of ${total.toLocaleString('en-IN')} rows not applied (the preview lists are capped). ` +
+  (canApply
+    ? 'The full list — every row not applied, with the reason — is in the result report on Downloads after you apply.'
+    : 'Nothing in the uploaded file can be applied, so no result report will be made: fix these rows and upload the file again to see the rest.');
+
 /** "Showing the first 500 of 1,234 — the full list is in the result report after you apply." */
-export const previewCapNote = (shown: number, total: number) =>
-  `Showing the first ${shown.toLocaleString('en-IN')} of ${total.toLocaleString('en-IN')} — the full list is in the result report after you apply (the counts are complete).`;
+export const previewCapNote = (shown: number, total: number, canApply = true) =>
+  canApply
+    ? `Showing the first ${shown.toLocaleString('en-IN')} of ${total.toLocaleString('en-IN')} — the full list is in the result report after you apply (the counts are complete).`
+    : `Showing the first ${shown.toLocaleString('en-IN')} of ${total.toLocaleString('en-IN')} (the counts are complete). Nothing in this file can be applied, so no result report will be made — fix these rows and upload the file again to see the rest.`;
 
 /**
  * "Nothing was applied" may be said ONLY for an apply that never started and saved no part (ticket QUEUED / NOT_STARTED,
@@ -522,6 +559,8 @@ export function buildNotAppliedWorkbook(
   rows: PayoutSkippedRow[],
   noStatus: { rowNumber: number; cardNumber: string }[] = [],
   parts: PayoutImportPart[] = [],
+  /** Set when the rows are a capped preview list: a "PARTIAL" first sheet says so and where the full list is. */
+  partial?: { shown: number; total: number; canApply?: boolean },
 ): ArrayBuffer {
   const kindWord = (s: PayoutSkippedRow) =>
     s.code === 'PART_FAILED' ? 'Not applied (part not saved)' : s.kind === 'REFUSED' ? 'Refused' : s.kind === 'ALREADY_DONE' ? 'Already done' : 'No status';
@@ -539,6 +578,9 @@ export function buildNotAppliedWorkbook(
     ...noStatus.map((n) => [n.rowNumber, n.cardNumber, '', '', 'No status', '', '', 'No status entered — the card was left as it is.']),
   ].sort((a, b) => Number(a[0]) - Number(b[0]));
   const wb = XLSX.utils.book_new();
+  if (partial && partial.shown < partial.total) {
+    XLSX.utils.book_append_sheet(wb, aoaToSheetSafe([['PARTIAL LIST — read this first'], [partialNotAppliedNote(partial.shown, partial.total, partial.canApply ?? true)]]), 'PARTIAL - read me');
+  }
   XLSX.utils.book_append_sheet(
     wb,
     aoaToSheetSafe([['Row in file', 'Card number', 'Redemption ref', 'Status', 'Result', 'Part', 'Problem card', 'Reason'], ...all]),

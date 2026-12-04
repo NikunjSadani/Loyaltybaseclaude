@@ -128,10 +128,11 @@ describe('outlet copy', () => {
     expect(screen.getByText(/if you did not get a new message, contact your sales representative/i)).toBeInTheDocument();
   });
 
-  it('CLOSED never implies the outlet lost what it scratched', () => {
+  it('CLOSED never implies the outlet lost what it scratched — nor promises payment before head office approves', () => {
     render(<ScratchMicrosite token={TOKEN} initial={{ state: 'CLOSED', reason: 'ENDED', message: 'This campaign has ended.' }} />);
     expect(screen.getByText('This campaign has ended.')).toBeInTheDocument();
-    expect(screen.getByText('Rewards you already scratched will still be paid.')).toBeInTheDocument();
+    expect(screen.getByText('Rewards you already scratched will still be processed, and paid if the company approves them.')).toBeInTheDocument();
+    expect(screen.queryByText(/will still be paid\.$/)).toBeNull(); // no unconditional payment promise (HO can reject a card)
     expect(screen.queryByText(/can no longer be claimed/i)).toBeNull();
   });
 

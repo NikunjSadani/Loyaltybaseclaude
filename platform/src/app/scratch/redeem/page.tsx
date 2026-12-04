@@ -50,6 +50,20 @@ import {
   type RedeemResult,
   type RedemptionView,
 } from '@/lib/scratch/redeem';
+import { appendUnique, useLatestRequest } from '@/lib/scratch/paging';
+
+/**
+ * The server refuses a submit whose outlet OTP verification is no longer usable (api/src/scratch/redeem
+ * scratch-redeem.service.ts, 409): "The outlet mobile is not verified (or the OTP is older than 15 minutes) — verify
+ * the OTP again." (expired) or "This OTP was already used for a redemption — verify the outlet mobile again."
+ * Either way the rep must verify the SAME number again — the page resets step 2 for them.
+ */
+/** "1 card" / "3 cards" (staging screen pass 2026-12-04: no more "card(s)"). */
+const cardsWord = (n: number) => `${n.toLocaleString('en-IN')} card${n === 1 ? '' : 's'}`;
+
+const OTP_EXPIRED_RE = /not verified \(or the OTP is older than|verify the OTP again/i;
+const OTP_USED_RE = /OTP was already used for a redemption/i;
+const OTP_EXPIRED_COPY = "The outlet's OTP expired — verify the number again.";
 
 type Load<T> = { status: 'loading' } | { status: 'error'; message: string } | { status: 'ready'; data: T };
 
@@ -122,17 +136,33 @@ export default function ScratchRedeemPage() {
   const [submitBusy, setSubmitBusy] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [result, setResult] = useState<RedeemResult | null>(null);
+  // The success box sits above the list; on a phone the submit button is far below it, so bring it into view (and
+  // focus it for screen readers) whenever a new result arrives (staging screen pass 2026-12-04).
+  const resultRef = useRef<HTMLDivElement | null>(null);
+  const otpErrorRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!result || !resultRef.current) return;
+    resultRef.current.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+    resultRef.current.focus?.({ preventScroll: true });
+  }, [result?.redemption.id]); // eslint-disable-line react-hooks/exhaustive-deps
   // My redemptions
   const [mine, setMine] = useState<Load<{ items: RedemptionView[]; nextCursor: string | null }>>({ status: 'loading' });
   const [resendFor, setResendFor] = useState<RedemptionView | null>(null);
   const [resendBusy, setResendBusy] = useState(false);
-  const [resendOutcome, setResendOutcome] = useState<{ id: string; ok: true; messages: MessageOutcome[]; allSent: boolean; anySent: boolean } | { id: string; ok: false; message: string } | null>(null);
+  const [mineMore, setMineMore] = useState<{ busy: boolean; error: string | null }>({ busy: false, error: null });
+  const [resendOutcome, setResendOutcome] = useState<
+    | { id: string; label: string; ok: true; messages: MessageOutcome[]; allSent: boolean; anySent: boolean }
+    | { id: string; label: string; ok: false; message: string }
+    | null
+  >(null);
 
-  const loadCampaigns = useCallback(async () => {
-    setCampaigns({ status: 'loading' });
+  // `background`: keep the current list on screen while re-reading (after a submit) — no unmount/remount of the page
+  // under the success box while it scrolls into view (audit 2026-12-04, m2).
+  const loadCampaigns = useCallback(async (background = false) => {
+    if (!background) setCampaigns({ status: 'loading' });
     const r = await scratchRedeemApi.campaigns();
     if (!r.ok) {
-      setCampaigns({ status: 'error', message: r.message });
+      if (!background) setCampaigns({ status: 'error', message: r.message });
       return;
     }
     const list = r.data.campaigns;
@@ -152,12 +182,31 @@ export default function ScratchRedeemPage() {
   const campaign = campaigns.status === 'ready' ? (campaigns.data.find((c) => c.id === campaignId) ?? null) : null;
   const heldTotal = campaign ? campaign.clubs.reduce((s, c) => s + c.held, 0) : 0;
 
-  const loadMine = useCallback(async (id: string) => {
-    if (!id) return;
-    setMine({ status: 'loading' });
-    const r = await scratchRedeemApi.mine(id);
-    setMine(r.ok ? { status: 'ready', data: r.data } : { status: 'error', message: r.message });
-  }, []);
+  // "Latest request wins" for My redemptions: a reload (campaign switch, after a submit / resend) and "Show more"
+  // share one guard, so a slow older reply never overwrites the newer list.
+  const beginMine = useLatestRequest();
+  const loadMine = useCallback(
+    async (id: string) => {
+      if (!id) return;
+      const req = beginMine();
+      setMine({ status: 'loading' });
+      setMineMore({ busy: false, error: null });
+      const r = await scratchRedeemApi.mine(id);
+      if (!req.isLatest()) return;
+      setMine(r.ok ? { status: 'ready', data: r.data } : { status: 'error', message: r.message });
+    },
+    [beginMine],
+  );
+  const loadMoreMine = async () => {
+    if (!campaignId || mine.status !== 'ready' || !mine.data.nextCursor || mineMore.busy) return;
+    const req = beginMine();
+    setMineMore({ busy: true, error: null });
+    const r = await scratchRedeemApi.mine(campaignId, mine.data.nextCursor);
+    if (!req.isLatest()) return; // the list was reloaded meanwhile — this page belongs to the old list
+    if (!r.ok) return setMineMore({ busy: false, error: r.message });
+    setMine((s) => (s.status === 'ready' ? { status: 'ready', data: { items: appendUnique(s.data.items, r.data.items, (i) => i.id), nextCursor: r.data.nextCursor } } : s));
+    setMineMore({ busy: false, error: null });
+  };
 
   useEffect(() => {
     if (campaignId) void loadMine(campaignId);
@@ -235,6 +284,8 @@ export default function ScratchRedeemPage() {
     }
     setLookup(r.data);
     setOutletName(r.data.name ?? '');
+    // The OTP must go to the registered list mobile — pre-fill it (still editable; the server re-checks it).
+    if (r.data.hasListMobile && r.data.listMobile) setMobile(r.data.listMobile);
   };
 
   const sendOtp = async () => {
@@ -305,20 +356,38 @@ export default function ScratchRedeemPage() {
     });
     setSubmitBusy(false);
     if (!r.ok) {
+      const expired = OTP_EXPIRED_RE.test(r.message);
+      if (expired || OTP_USED_RE.test(r.message)) {
+        // The verification can't be used any more: reset step 2 for the SAME number (mobile kept) so Send OTP /
+        // Verify are offered again right there — the rep does not have to find "Change number".
+        clearOtp();
+        setCooldown(0);
+        setOtpError(
+          `${expired ? OTP_EXPIRED_COPY : `${r.message} Send a new OTP to the same number.`} Your cases are kept — press "Check cards" again after verifying.`,
+        );
+        // The Submit button just disappeared: take the rep to the message (audit 2026-12-04, m1).
+        requestAnimationFrame(() => otpErrorRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'center' }));
+        return;
+      }
       setSubmitError(r.message);
       return;
     }
     setResult(r.data);
-    void loadCampaigns();
+    void loadCampaigns(true);
     void loadMine(campaign.id);
   };
 
   const doResend = async () => {
     if (!resendFor) return;
     setResendBusy(true);
+    const label = `${resendFor.outletName ?? resendFor.outletCode} (${resendFor.outletCode}, ref ${resendFor.ref})`;
     const r = await scratchRedeemApi.resend(resendFor.id);
     setResendBusy(false);
-    setResendOutcome(r.ok ? { id: resendFor.id, ok: true, messages: r.data.messages, allSent: r.data.allSent, anySent: r.data.anySent } : { id: resendFor.id, ok: false, message: r.message });
+    setResendOutcome(
+      r.ok
+        ? { id: resendFor.id, label, ok: true, messages: r.data.messages, allSent: r.data.allSent, anySent: r.data.anySent }
+        : { id: resendFor.id, label, ok: false, message: r.message },
+    );
     setResendFor(null);
     if (campaignId) void loadMine(campaignId);
     if (result && r.ok && result.redemption.id === r.data.redemption.id) {
@@ -395,7 +464,15 @@ export default function ScratchRedeemPage() {
               <h2 id="step-outlet" className="text-sm font-semibold text-gray-900">
                 1. Outlet
               </h2>
-              <div className="flex gap-2 items-end">
+              <form
+                className="flex gap-2 items-end"
+                aria-label="Look up the outlet"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!code || lookupBusy) return; // Enter while a lookup is running does not send a second one
+                  void doLookup();
+                }}
+              >
                 <div className="flex-1">
                   <Input
                     label="Outlet ID"
@@ -409,10 +486,10 @@ export default function ScratchRedeemPage() {
                     placeholder={campaign.outletIdHint ?? undefined}
                   />
                 </div>
-                <Button variant="outline" onClick={doLookup} disabled={!code || lookupBusy} loading={lookupBusy}>
+                <Button type="submit" variant="outline" disabled={!code || lookupBusy} loading={lookupBusy}>
                   Look up
                 </Button>
-              </div>
+              </form>
               {campaign.outletIdHint && <p className="text-xs text-gray-500">Format: {campaign.outletIdHint}</p>}
               {lookupError && <ErrorBox message={lookupError} />}
               {lookup && !lookup.format.ok && !lookup.exists && <ErrorBox message={lookup.format.reason ?? 'This outlet ID does not match the campaign format.'} />}
@@ -424,7 +501,7 @@ export default function ScratchRedeemPage() {
                     {lookup.club && <Badge variant="info">Club: {lookup.club.name}</Badge>}
                     {lookup.exists && (
                       <span className="text-gray-600">
-                        {lookup.cumulativeCases} cases so far · {lookup.cardsIssued.toLocaleString('en-IN')} card(s) given
+                        {lookup.cumulativeCases} cases so far · {cardsWord(lookup.cardsIssued)} given
                         {lookup.capPerOutlet != null ? ` of ${lookup.capPerOutlet}` : ''}
                       </span>
                     )}
@@ -471,8 +548,8 @@ export default function ScratchRedeemPage() {
                       error={mobile && !mobileOk ? 'Enter a 10-digit mobile number.' : undefined}
                     />
                   </div>
-                  <Button variant="outline" onClick={sendOtp} disabled={!mobileOk || otpBusy || cooldown > 0 || !!otpRef} loading={otpBusy && !otpSentTo}>
-                    {otpSentTo ? (cooldown > 0 ? `Resend in ${cooldown}s` : 'Resend OTP') : 'Send OTP'}
+                  <Button type="button" variant="outline" onClick={sendOtp} disabled={!mobileOk || otpBusy || cooldown > 0 || !!otpRef} loading={otpBusy && !otpSentTo}>
+                    {otpRef ? 'Verified' : otpSentTo ? (cooldown > 0 ? `Resend in ${cooldown}s` : 'Resend OTP') : 'Send OTP'}
                   </Button>
                 </div>
                 {otpSentTo && !otpRef && otpTestNote && (
@@ -485,14 +562,22 @@ export default function ScratchRedeemPage() {
                   </div>
                 )}
                 {otpSentTo && !otpRef && (
-                  <div className="flex gap-2 items-end">
+                  <form
+                    className="flex gap-2 items-end"
+                    aria-label="Verify the OTP"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (otpBusy || !/^\d{4,8}$/.test(otp.trim())) return; // no double verify on Enter
+                      void verifyOtp();
+                    }}
+                  >
                     <div className="flex-1">
                       <Input label={otpTestNote ? `Test OTP for ${otpSentTo}` : `OTP sent to ${otpSentTo}`} id="redeem-otp" inputMode="numeric" autoComplete="one-time-code" value={otp} onChange={(e) => setOtp(e.target.value)} maxLength={8} />
                     </div>
-                    <Button onClick={verifyOtp} disabled={!/^\d{4,8}$/.test(otp.trim()) || otpBusy} loading={otpBusy}>
+                    <Button type="submit" disabled={!/^\d{4,8}$/.test(otp.trim()) || otpBusy} loading={otpBusy}>
                       Verify
                     </Button>
-                  </div>
+                  </form>
                 )}
                 {otpRef && (
                   <p role="status" className="text-sm text-green-700">
@@ -503,7 +588,11 @@ export default function ScratchRedeemPage() {
                     </button>
                   </p>
                 )}
-                {otpError && <ErrorBox message={otpError} />}
+                {otpError && (
+                  <div ref={otpErrorRef}>
+                    <ErrorBox message={otpError} />
+                  </div>
+                )}
               </section>
             )}
 
@@ -536,7 +625,7 @@ export default function ScratchRedeemPage() {
                 {quote && quote.ok && (
                   <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-900" data-testid="quote">
                     <p className="font-medium">
-                      {quote.club?.name}: {quote.cardCount} card(s) for this outlet now
+                      {quote.club?.name}: {cardsWord(quote.cardCount ?? 0)} for this outlet now
                     </p>
                     <p>
                       {quote.casesBefore} → {quote.casesAfter} cases · earns {quote.entitlement} in total, {quote.alreadyIssued} already given · you hold {quote.youHold}
@@ -566,10 +655,11 @@ export default function ScratchRedeemPage() {
       )}
 
       {result && (
+        <div ref={resultRef} tabIndex={-1} aria-live="polite" className="outline-none">
         <Card>
           <CardHeader>
             <CardTitle>
-              {result.redemption.cardCount} {result.redemption.club.name} card(s) given to {result.redemption.outletName ?? result.redemption.outletCode}
+              {cardsWord(result.redemption.cardCount)} ({result.redemption.club.name}) given to {result.redemption.outletName ?? result.redemption.outletCode}
             </CardTitle>
             <CardDescription>
               Ref {result.redemption.ref} · mobile {result.redemption.mobile}
@@ -589,6 +679,7 @@ export default function ScratchRedeemPage() {
             </div>
           </CardContent>
         </Card>
+        </div>
       )}
 
       {campaign && (
@@ -598,8 +689,13 @@ export default function ScratchRedeemPage() {
             <CardDescription>Amounts stay hidden until the outlet scratches.</CardDescription>
           </CardHeader>
           <CardContent className="space-y-2">
-            {resendOutcome && !resendOutcome.ok && <ErrorBox message={resendOutcome.message} />}
-            {resendOutcome && resendOutcome.ok && <DeliveryResult result={resendOutcome} />}
+            {resendOutcome && !resendOutcome.ok && <ErrorBox message={`New link for ${resendOutcome.label} was not sent: ${resendOutcome.message}`} />}
+            {resendOutcome && resendOutcome.ok && (
+              <div className="space-y-1" data-testid="resend-outcome">
+                <p className="text-sm font-medium text-gray-900">New link for {resendOutcome.label}</p>
+                <DeliveryResult result={resendOutcome} />
+              </div>
+            )}
             {mine.status === 'loading' && <p className="text-sm text-gray-500">Loading…</p>}
             {mine.status === 'error' && <ErrorBox message={mine.message} onRetry={() => loadMine(campaign.id)} />}
             {mine.status === 'ready' && mine.data.items.length === 0 && <p className="text-sm text-gray-600">No redemptions yet.</p>}
@@ -617,7 +713,7 @@ export default function ScratchRedeemPage() {
                         )}
                       </p>
                       <p className="text-gray-600">
-                        {r.ref} · {r.club.name} · {r.cardCount} card(s) · {r.mobile} · {PROGRESS_LABEL[r.outletProgress]}
+                        {r.ref} · {r.club.name} · {cardsWord(r.cardCount)} · {r.mobile} · {PROGRESS_LABEL[r.outletProgress]}
                       </p>
                       <div className="flex flex-wrap gap-1 mt-1">
                         {r.delivery.length === 0 && <Badge variant="danger">No link message recorded</Badge>}
@@ -642,12 +738,26 @@ export default function ScratchRedeemPage() {
                 ))}
               </ul>
             )}
+            {mine.status === 'ready' && mine.data.items.length > 0 && (
+              <p className="text-xs text-gray-600" role="status">
+                Showing {mine.data.items.length.toLocaleString('en-IN')} redemption{mine.data.items.length === 1 ? '' : 's'}
+                {mine.data.nextCursor ? ' — there are more' : ' — all shown'}
+              </p>
+            )}
+            {mineMore.error && <ErrorBox message={`Could not load more redemptions: ${mineMore.error}`} onRetry={() => void loadMoreMine()} />}
+            {mine.status === 'ready' && mine.data.nextCursor && (
+              <Button type="button" variant="outline" size="sm" onClick={() => void loadMoreMine()} disabled={mineMore.busy} loading={mineMore.busy}>
+                Show more
+              </Button>
+            )}
           </CardContent>
         </Card>
       )}
 
       <Modal
         open={!!resendFor}
+        // Closable even while sending (a stalled network must not trap the rep — audit 2026-12-04, m3): the outcome
+        // still lands in the banner above My redemptions when the reply comes.
         onOpenChange={(o) => !o && setResendFor(null)}
         title="Send a new link?"
         description={
@@ -658,8 +768,8 @@ export default function ScratchRedeemPage() {
 
       >
         <div className="flex justify-end gap-2 pt-2">
-          <Button variant="outline" onClick={() => setResendFor(null)} disabled={resendBusy}>
-            Cancel
+          <Button variant="outline" onClick={() => setResendFor(null)}>
+            {resendBusy ? 'Close (still sending — the result shows below)' : 'Cancel'}
           </Button>
           <Button onClick={doResend} loading={resendBusy} disabled={resendBusy}>
             Send new link

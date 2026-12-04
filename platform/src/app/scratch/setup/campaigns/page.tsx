@@ -21,7 +21,8 @@ import {
   type ScratchCampaignListItem,
 } from '@/lib/scratch/setup';
 import { CampaignForm } from './_components/campaign-form';
-import { ProblemList, SuccessNote } from './_components/setup-ui';
+import { liveStateBadgeVariant, ProblemList, SuccessNote } from './_components/setup-ui';
+import { useRefreshScratchMe } from '@/lib/scratch/me';
 
 export default function ScratchCampaignsPage() {
   const [rows, setRows] = useState<ScratchCampaignListItem[] | null>(null);
@@ -30,6 +31,8 @@ export default function ScratchCampaignsPage() {
   const [busy, setBusy] = useState(false);
   const [problems, setProblems] = useState<string[]>([]);
   const [note, setNote] = useState<string | null>(null);
+  // A new campaign must show up on Dashboard / Transactions / Approvals / Payments without a reload.
+  const refreshMe = useRefreshScratchMe();
 
   const load = useCallback(async () => {
     const r = await scratchSetupApi.campaigns();
@@ -58,7 +61,7 @@ export default function ScratchCampaignsPage() {
     }
     setCreating(false);
     setNote(`Campaign ${r.data.code} created. Next: add clubs, templates and cards, then switch it on.`);
-    await load();
+    await Promise.all([load(), refreshMe()]);
   }
 
   return (
@@ -116,7 +119,7 @@ export default function ScratchCampaignsPage() {
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
-                    <Badge variant={c.liveState === 'LIVE' ? 'success' : c.liveState === 'ENDED' ? 'locked' : 'warning'}>
+                    <Badge variant={liveStateBadgeVariant(c.liveState)}>
                       {LIVE_STATE_LABEL[c.liveState]}
                     </Badge>
                     <Link

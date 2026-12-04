@@ -21,3 +21,16 @@ export class ScratchUpiCaptureDto {
   @IsBoolean()
   acceptConsent!: boolean;
 }
+
+/**
+ * POST /v1/public/scratch/:token/reveal (2026-12-04). Shape only — the key FORMAT is checked in ScratchPublicService
+ * (`isRevealKeyShaped`) so a bad key comes back with a human message after the per-link limit was taken.
+ * `revealKey` — one per opened scratch dialog, re-sent by "Try again": the server returns the card that key already
+ * revealed instead of revealing the next one (a lost reply never skips a card). Omitted ⇒ the old behaviour.
+ */
+export class ScratchRevealDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  revealKey?: string;
+}

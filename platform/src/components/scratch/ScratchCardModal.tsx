@@ -18,7 +18,7 @@ export type RevealPhase =
   | { kind: 'scratching' }
   | { kind: 'revealing' }
   | { kind: 'revealed'; amountPaise: number }
-  | { kind: 'raced' } // another window revealed the card this tap was for
+  | { kind: 'raced' } // nothing left to reveal for this tap (another window / an earlier dialog took the last card)
   | { kind: 'error'; message: string };
 
 const BRUSH = 26;
@@ -111,7 +111,8 @@ export function ScratchCardModal({
     onThreshold();
   }, [onThreshold]);
 
-  // An error lets the outlet try again (the server is idempotent).
+  // An error lets the outlet try again. Safe: the parent re-sends this dialog's reveal key, so if the first request did
+  // reveal a card (reply lost) the server answers with THAT card — it never reveals a second one for this dialog.
   useEffect(() => {
     if (phase.kind === 'error') fired.current = false;
   }, [phase.kind]);
@@ -182,7 +183,7 @@ export function ScratchCardModal({
               </>
             ) : phase.kind === 'raced' ? (
               <p className="text-sm font-semibold text-purple-900">
-                This card was already revealed in another window. Your cards below are up to date.
+                No new card was revealed here — another window or an earlier try already revealed it. Your cards below are up to date.
               </p>
             ) : busy ? (
               <p className="text-sm font-semibold text-purple-900">Revealing your reward…</p>

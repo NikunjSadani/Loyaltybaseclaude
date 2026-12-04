@@ -6,9 +6,10 @@
  * unrevealed amount — D1′ scope; the SERVER masks, this flag only drives labels), whether Excel downloads are allowed
  * (OQ-19: SALES only at ZNM / NSM), and the brand's campaigns with their live state.
  *
- * The /scratch layout loads it once and shares it through ScratchMeContext; pages read it with useScratchMe().
+ * The /scratch layout loads it and shares it through ScratchMeContext; pages read it with useScratchMe(). It is re-read
+ * in the background after setup changes (useRefreshScratchMe) and on window focus (throttled) — never stale until reload.
  */
-import React, { useCallback, useContext, useEffect, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { call, type FundResult } from '@/lib/fund';
 import type { ScratchLiveState } from '@/lib/scratch/setup';
 
@@ -88,29 +89,103 @@ export function pickCampaignId(campaigns: Pick<ScratchMeCampaign, 'id' | 'live'>
   return (campaigns.find((c) => c.live) ?? campaigns[0])?.id ?? '';
 }
 
-/** Loads /scratch/me when `enabled` (the layout enables it once the landing check says the module is on). */
-export function useLoadScratchMe(enabled: boolean): ScratchMeState & { retry: () => void } {
+/** How often a window-focus may re-read /scratch/me (ms). */
+export const ME_FOCUS_REFRESH_MS = 30_000;
+
+/**
+ * What the layout shares: the state + `retry` (full reload, shows the loading screen) + `refresh` (background re-read:
+ * keeps showing the old answer while it runs, so no loading flash). `refresh` resolves once the new answer (or the
+ * failure) is in. A failed background re-read keeps the old data AND sets `refreshError` — the layout shows it loudly.
+ * `refresh` / `refreshError` are optional so a bare test provider ({status, me, retry}) still type-checks.
+ */
+export type ScratchMeHandle = ScratchMeState & {
+  retry: () => void;
+  refresh?: () => Promise<void>;
+  refreshError?: string | null;
+};
+
+/**
+ * Loads /scratch/me when `enabled` (the layout enables it once the landing check says the module is on).
+ * Re-reads it in the background after a setup change (`refresh`) and when the window regains focus (at most once per
+ * ME_FOCUS_REFRESH_MS), so campaigns / clubs / switched-off state never go stale until a full reload.
+ */
+export function useLoadScratchMe(enabled: boolean): ScratchMeHandle {
   const [state, setState] = useState<ScratchMeState>({ status: 'loading' });
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const retry = useCallback(() => setAttempt((a) => a + 1), []);
+  const lastLoadRef = useRef(0);
+  // Every load gets a sequence number; only the newest answer is applied (no older response overwriting a newer one).
+  const seqRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   useEffect(() => {
     if (!enabled) return;
-    let cancelled = false;
+    const seq = ++seqRef.current;
     setState({ status: 'loading' });
+    setRefreshError(null);
+    lastLoadRef.current = Date.now();
     void scratchMeApi.me().then((r) => {
-      if (cancelled) return;
+      if (!mountedRef.current || seq !== seqRef.current) return;
       setState(r.ok ? { status: 'ready', me: r.data } : { status: 'error', message: r.message });
     });
-    return () => {
-      cancelled = true;
-    };
   }, [enabled, attempt]);
-  return { ...state, retry };
+
+  const refresh = useCallback(async () => {
+    if (!enabled) return;
+    const seq = ++seqRef.current;
+    lastLoadRef.current = Date.now();
+    const r = await scratchMeApi.me();
+    if (!mountedRef.current || seq !== seqRef.current) return;
+    if (r.ok) {
+      setState({ status: 'ready', me: r.data });
+      setRefreshError(null);
+    } else {
+      // Keep the old answer on screen (no flash) but say loudly that it may be out of date.
+      setState((cur) => (cur.status === 'ready' ? cur : { status: 'error', message: r.message }));
+      setRefreshError(r.message);
+    }
+  }, [enabled]);
+
+  // Re-read on focus / tab visible again — throttled so flicking between windows doesn't hammer the API.
+  useEffect(() => {
+    if (!enabled) return;
+    const onFocus = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (Date.now() - lastLoadRef.current < ME_FOCUS_REFRESH_MS) return;
+      void refresh();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus);
+    };
+  }, [enabled, refresh]);
+
+  return { ...state, retry, refresh, refreshError };
 }
 
-export const ScratchMeContext = React.createContext<(ScratchMeState & { retry: () => void }) | null>(null);
+export const ScratchMeContext = React.createContext<ScratchMeHandle | null>(null);
 
 /** The /scratch/me state shared by the layout. Outside the layout (e.g. a unit test) it is `loading` with a no-op retry. */
-export function useScratchMe(): ScratchMeState & { retry: () => void } {
+export function useScratchMe(): ScratchMeHandle {
   return useContext(ScratchMeContext) ?? { status: 'loading', retry: () => {} };
+}
+
+/**
+ * The background re-read of /scratch/me — setup pages call it after every successful change (new / edited / switched
+ * campaign, clubs, card design) so Dashboard / Transactions / Approvals / Payments see it without a reload.
+ * Outside the layout it is a no-op.
+ */
+export function useRefreshScratchMe(): () => Promise<void> {
+  const ctx = useContext(ScratchMeContext);
+  const refresh = ctx?.refresh;
+  return useCallback(() => (refresh ? refresh() : Promise.resolve()), [refresh]);
 }

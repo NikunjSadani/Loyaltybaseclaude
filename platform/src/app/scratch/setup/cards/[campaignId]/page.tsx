@@ -9,9 +9,13 @@
  *  - Batches: every batch with its state; Cancel (reason required) only until the campaign is first switched on
  *    (owner rule — after that: "gone live, add cards instead") and while all its cards are in the pool — otherwise
  *    the server's reasons (cancelBlockers) are shown next to the disabled button. Never a silent failure.
+ *  - Lost replies (2026-12-04): a form batch carries ONE request key from "Review & create" until it succeeds or its
+ *    lines change, so pressing Create again after a dropped connection returns the SAME batch (never a duplicate).
+ *    A failure with an unknown outcome (no reply / 5xx) says the cards MAY have been created and reloads the batches
+ *    list — never "not created". Same honesty for the Excel confirm (a repeat of the same file is refused anyway).
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
 import { Download, FileSpreadsheet, Plus, Trash2, XCircle } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
@@ -21,12 +25,17 @@ import { Input } from '@/components/ui/input';
 import { Modal } from '@/components/ui/modal';
 import { Spinner } from '@/components/ui/spinner';
 import { problemsOf } from '@/lib/scratch/setup';
+import { istDateTime } from '@/lib/scratch/reports';
 import {
   buildRejectedCardsWorkbook,
   CANCEL_REASON_MIN,
+  createOutcomeUncertain,
+  MAY_HAVE_BEEN_APPLIED,
+  MAY_HAVE_BEEN_CREATED,
   formatCount,
   formatPaise,
   formLineProblems,
+  newRequestKey,
   scratchCardsApi,
   type FormLineInput,
   type ScratchBatch,
@@ -36,6 +45,7 @@ import {
 import { CampaignTabs, ProblemList, SuccessNote, WarningList } from '../../campaigns/_components/setup-ui';
 
 const BLANK: FormLineInput = { clubId: '', amountRupees: '', count: '' };
+
 
 function downloadRejected(p: ScratchCardsPreview) {
   const buf = buildRejectedCardsWorkbook(p.rejectedRows);
@@ -104,10 +114,54 @@ function PoolCard({ data }: { data: ScratchCardsSummary }) {
   );
 }
 
-function FormCard({ data, onCreated }: { data: ScratchCardsSummary; onCreated: (note: string) => void }) {
-  const [lines, setLines] = useState<FormLineInput[]>([{ ...BLANK }]);
+function FormCard({
+  data,
+  onCreated,
+  onReload,
+}: {
+  data: ScratchCardsSummary;
+  onCreated: (note: string) => void;
+  onReload: () => void;
+}) {
+  const [lines, setLinesRaw] = useState<FormLineInput[]>([{ ...BLANK }]);
   const [note, setNote] = useState('');
   const [problems, setProblems] = useState<string[]>([]);
+  const [uncertain, setUncertain] = useState<string[]>([]);
+  /**
+   * ONE key per confirmed batch CONTENT (audit 2026-12-04, m1): the key is tied to the normalised lines it was minted
+   * for (blank lines ignored, "1,000" = "1000"), so touching a field without changing what would be created keeps the
+   * same key and a retry stays safe. A different body ⇒ a new key. Dropped after a success or a definite refusal.
+   */
+  const requestKey = useRef<string | null>(null);
+  const keyBody = useRef<string | null>(null);
+  const bodyOf = (ls: FormLineInput[]) =>
+    JSON.stringify(
+      ls
+        .filter((l) => l.clubId || l.amountRupees.trim() || l.count.trim())
+        .map((l) => [l.clubId, Number(l.amountRupees.replace(/[₹,\s]/g, '')) || l.amountRupees.trim(), Number(l.count.replace(/[,\s]/g, '')) || l.count.trim()]),
+    );
+  const dropKey = () => {
+    requestKey.current = null;
+    keyBody.current = null;
+  };
+  const setLines: typeof setLinesRaw = (v) => {
+    setLinesRaw((prev) => {
+      const next = typeof v === 'function' ? v(prev) : v;
+      // Only a change to WHAT would be created retires the key (and the "may have been created" warning).
+      if (keyBody.current !== null && bodyOf(next) !== keyBody.current) {
+        dropKey();
+        setUncertain([]);
+      }
+      return next;
+    });
+  };
+  const ensureKey = () => {
+    const body = bodyOf(lines);
+    if (!requestKey.current || keyBody.current !== body) {
+      requestKey.current = newRequestKey();
+      keyBody.current = body;
+    }
+  };
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const clubName = (id: string) => data.clubs.find((c) => c.id === id)?.name;
@@ -123,23 +177,44 @@ function FormCard({ data, onCreated }: { data: ScratchCardsSummary; onCreated: (
   function review() {
     const p = formLineProblems(lines, clubName);
     setProblems(p);
-    if (!p.length) setConfirming(true);
+    if (!p.length) {
+      ensureKey();
+      setConfirming(true);
+    }
   }
 
   async function create() {
+    ensureKey();
     setBusy(true);
-    const r = await scratchCardsApi.create(data.campaign.id, lines, note);
+    const r = await scratchCardsApi.create(data.campaign.id, lines, note, requestKey.current!);
     setBusy(false);
     setConfirming(false);
     if (!r.ok) {
-      setProblems(problemsOf(r));
+      if (createOutcomeUncertain(r)) {
+        // The batch may exist: keep the lines AND the key (a retry is answered with that batch), reload the list.
+        setProblems([]);
+        setUncertain([MAY_HAVE_BEEN_CREATED]);
+        onReload();
+      } else {
+        // A definite refusal (e.g. "the batch this request created was cancelled") — nothing exists under this key
+        // for these lines any more, so the next try gets a fresh key.
+        dropKey();
+        setUncertain([]);
+        setProblems(problemsOf(r));
+      }
       return;
     }
+    dropKey(); // the next batch gets a new key
     setLines([{ ...BLANK }]);
     setNote('');
     setProblems([]);
     const locked = r.data.clubsLocked.length ? ` Club identity is now locked for: ${r.data.clubsLocked.join(', ')}.` : '';
-    onCreated(`Created ${formatCount(r.data.cardCount)} cards worth ${formatPaise(r.data.totalPaise)}.${locked}`);
+    const what = `${formatCount(r.data.cardCount)} cards worth ${formatPaise(r.data.totalPaise)}`;
+    onCreated(
+      r.data.alreadyCreated
+        ? `Your earlier try already created these ${what} — nothing was created twice (the note from that first try was kept).${locked}`
+        : `Created ${what}.${locked}`,
+    );
   }
 
   return (
@@ -184,6 +259,7 @@ function FormCard({ data, onCreated }: { data: ScratchCardsSummary; onCreated: (
         ))}
         <Input id="cards-note" label="Note (optional)" value={note} maxLength={500} onChange={(e) => setNote(e.target.value)} />
         <ProblemList title="Cards not created" problems={problems} />
+        <WarningList title="Cards may have been created" warnings={uncertain} />
         <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="outline" onClick={() => setLines((ls) => [...ls, { ...BLANK }])}>
             <Plus className="mr-1 h-4 w-4" aria-hidden /> Add line
@@ -192,7 +268,7 @@ function FormCard({ data, onCreated }: { data: ScratchCardsSummary; onCreated: (
             Review &amp; create
           </Button>
         </div>
-        <Modal open={confirming} onOpenChange={(o) => !busy && setConfirming(o)} title="Create these cards?" description="Check the counts — a typo can only be undone by cancelling the whole batch.">
+        <Modal open={confirming} onOpenChange={(o) => !busy && setConfirming(o)} title="Create these cards?" description="Check the counts. A batch can be cancelled only until the campaign is first switched on, and only while all its cards are still in the pool — after that, wrong cards cannot be removed.">
           <ul className="space-y-1 text-sm">
             {filled.map((l, i) => (
               <li key={i}>
@@ -217,10 +293,19 @@ function FormCard({ data, onCreated }: { data: ScratchCardsSummary; onCreated: (
   );
 }
 
-function ExcelCard({ data, onCreated }: { data: ScratchCardsSummary; onCreated: (note: string) => void }) {
+function ExcelCard({
+  data,
+  onCreated,
+  onReload,
+}: {
+  data: ScratchCardsSummary;
+  onCreated: (note: string) => void;
+  onReload: () => void;
+}) {
   const [file, setFile] = useState<File | null>(null);
   const [preview, setPreview] = useState<ScratchCardsPreview | null>(null);
   const [problems, setProblems] = useState<string[]>([]);
+  const [uncertain, setUncertain] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [inputKey, setInputKey] = useState(0);
 
@@ -243,10 +328,18 @@ function ExcelCard({ data, onCreated }: { data: ScratchCardsSummary; onCreated: 
     const r = await scratchCardsApi.confirm(data.campaign.id, preview.previewId, file);
     setBusy(false);
     if (!r.ok) {
-      setProblems(problemsOf(r));
+      if (createOutcomeUncertain(r)) {
+        setProblems([]);
+        setUncertain([MAY_HAVE_BEEN_APPLIED]);
+        onReload();
+      } else {
+        setUncertain([]);
+        setProblems(problemsOf(r));
+      }
       setPreview(null);
       return;
     }
+    setUncertain([]);
     setFile(null);
     setPreview(null);
     setProblems([]);
@@ -282,6 +375,7 @@ function ExcelCard({ data, onCreated }: { data: ScratchCardsSummary; onCreated: 
                 setFile(e.target.files?.[0] ?? null);
                 setPreview(null);
                 setProblems([]);
+                setUncertain([]);
               }}
             />
           </div>
@@ -290,6 +384,7 @@ function ExcelCard({ data, onCreated }: { data: ScratchCardsSummary; onCreated: 
           </Button>
         </div>
         <ProblemList title="Not applied" problems={problems} />
+        <WarningList title="The file may have been applied" warnings={uncertain} />
         {preview && (
           <div className="space-y-3 rounded-lg border border-gray-200 p-3 text-sm">
             <p>
@@ -370,7 +465,7 @@ function BatchesCard({ data, onCancelled }: { data: ScratchCardsSummary; onCance
             {data.batches.map((b) => (
               <li key={b.id} className="space-y-1 py-3 text-sm">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium">{new Date(b.createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}</span>
+                  <span className="font-medium">{istDateTime(b.createdAt)}</span>
                   <Badge variant="default">{b.source === 'EXCEL' ? `Excel: ${b.fileName ?? ''}` : 'Form'}</Badge>
                   {b.cancelledAt ? (
                     <Badge variant="danger">Cancelled</Badge>
@@ -387,7 +482,7 @@ function BatchesCard({ data, onCancelled }: { data: ScratchCardsSummary; onCance
                 </p>
                 {b.cancelledAt ? (
                   <p className="text-gray-600">
-                    Cancelled {new Date(b.cancelledAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} by {b.cancelledByName ?? 'unknown user'}: {b.cancelReason}
+                    Cancelled {istDateTime(b.cancelledAt)} by {b.cancelledByName ?? 'unknown user'}: {b.cancelReason}
                   </p>
                 ) : (
                   <div className="flex flex-wrap items-start gap-2">
@@ -473,8 +568,8 @@ export default function ScratchCardsPage() {
       {data && (
         <>
           <PoolCard data={data} />
-          <FormCard data={data} onCreated={done} />
-          <ExcelCard data={data} onCreated={done} />
+          <FormCard data={data} onCreated={done} onReload={() => void load()} />
+          <ExcelCard data={data} onCreated={done} onReload={() => void load()} />
           <BatchesCard data={data} onCancelled={done} />
         </>
       )}

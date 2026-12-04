@@ -21,7 +21,8 @@ import {
   type ScratchCampaignDetail,
 } from '@/lib/scratch/setup';
 import { CampaignForm } from '../_components/campaign-form';
-import { CampaignTabs, ProblemList, SuccessNote, WarningList } from '../_components/setup-ui';
+import { CampaignTabs, liveStateBadgeVariant, ProblemList, SuccessNote, WarningList } from '../_components/setup-ui';
+import { useRefreshScratchMe } from '@/lib/scratch/me';
 
 export default function ScratchCampaignDetailPage() {
   const params = useParams<{ campaignId: string }>();
@@ -34,6 +35,8 @@ export default function ScratchCampaignDetailPage() {
   const [note, setNote] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<null | boolean>(null);
   const [formKey, setFormKey] = useState(0);
+  // Name / dates / on-off changes must reach the portal pages (campaign picker, closed banner) without a reload.
+  const refreshMe = useRefreshScratchMe();
 
   const load = useCallback(async () => {
     const r = await scratchSetupApi.campaign(campaignId);
@@ -59,7 +62,7 @@ export default function ScratchCampaignDetailPage() {
       return;
     }
     setNote('Campaign saved.');
-    await load();
+    await Promise.all([load(), refreshMe()]);
     setFormKey((k) => k + 1);
   }
 
@@ -83,7 +86,7 @@ export default function ScratchCampaignDetailPage() {
           : 'Campaign switched OFF — new redemptions and outlet links stop now; approvals and payouts continue.'
         : `The campaign was already ${on ? 'on' : 'off'}.`,
     );
-    await load();
+    await Promise.all([load(), refreshMe()]);
   }
 
   if (!campaignId) return null;
@@ -109,7 +112,7 @@ export default function ScratchCampaignDetailPage() {
         <h1 className="text-xl font-semibold text-gray-900">
           {c.name} <span className="text-gray-400">· {c.code}</span>
         </h1>
-        <Badge variant={c.liveState === 'LIVE' ? 'success' : 'warning'}>{LIVE_STATE_LABEL[c.liveState]}</Badge>
+        <Badge variant={liveStateBadgeVariant(c.liveState)}>{LIVE_STATE_LABEL[c.liveState]}</Badge>
       </div>
 
       {/* A failed refresh (after a save / switch) is shown too — the page keeps the last good copy. */}

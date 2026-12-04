@@ -232,17 +232,32 @@ describe('/scratch/transactions', () => {
       expect(clean).not.toHaveTextContent('staff phone');
     });
 
+    it('opened row: red "possible self-dealing" only when a staff rule matched; the not-in-list rule alone is amber "to check"', async () => {
+      listItems = [
+        { ...hoRow(), flags: FLAGS },
+        { ...hoRow(), id: 'r2', ref: 'SC-DIW-000002', flags: [FLAGS[1]] },
+      ];
+      render(page(HO()));
+      const red = await screen.findByTestId('tx-SC-DIW-000001');
+      fireEvent.click(within(red).getByRole('button', { expanded: false }));
+      expect(red).toHaveTextContent('Possible self-dealing — check this redemption before approving it.');
+      const amber = screen.getByTestId('tx-SC-DIW-000002');
+      fireEvent.click(within(amber).getByRole('button', { expanded: false }));
+      expect(amber).toHaveTextContent(/no staff phone or UPI matched, but it fits a pattern worth checking/);
+      expect(amber).not.toHaveTextContent(/self-dealing/i);
+    });
+
     it('HO: "Flagged only" sends flagged=true; the dashboard deep link (?flagged=true) pre-ticks it', async () => {
       searchRef.current = 'flagged=true';
       render(page(HO()));
       await screen.findByTestId('tx-SC-DIW-000001');
       expect(fetchMock.mock.calls[0][0]).toBe('/api/scratch/campaigns/camp1/redemptions?scope=all&flagged=true&limit=25');
-      const box = screen.getByRole('checkbox', { name: /Possible self-dealing only/ });
+      const box = screen.getByRole('checkbox', { name: /Flagged to check only/ });
       expect(box).toBeChecked();
       fireEvent.click(box);
       fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }));
       await waitFor(() => expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/api/scratch/campaigns/camp1/redemptions?scope=all&limit=25'));
-      fireEvent.click(screen.getByRole('checkbox', { name: /Possible self-dealing only/ }));
+      fireEvent.click(screen.getByRole('checkbox', { name: /Flagged to check only/ }));
       fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }));
       await waitFor(() => expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/api/scratch/campaigns/camp1/redemptions?scope=all&flagged=true&limit=25'));
     });
@@ -252,12 +267,12 @@ describe('/scratch/transactions', () => {
       render(page(meOf({})));
       const item = await screen.findByTestId('tx-SC-DIW-000001');
       expect(fetchMock.mock.calls[0][0]).toBe('/api/scratch/campaigns/camp1/redemptions?scope=team&limit=25');
-      expect(screen.queryByRole('checkbox', { name: /self-dealing/ })).not.toBeInTheDocument();
+      expect(screen.queryByRole('checkbox', { name: /Flagged to check|self-dealing/ })).not.toBeInTheDocument();
       expect(item).not.toHaveTextContent(/staff phone|self-dealing/i);
       expect(screen.queryByText(/permission/i)).not.toBeInTheDocument();
     });
 
-    it('HO Excel carries the "Possible self-dealing" column', async () => {
+    it('HO Excel carries the "Flags to check" column', async () => {
       listItems = [{ ...hoRow(), flags: FLAGS }];
       render(page(HO()));
       await screen.findByTestId('tx-SC-DIW-000001');
@@ -269,8 +284,8 @@ describe('/scratch/transactions', () => {
         fr.readAsArrayBuffer(downloads[0].blob);
       });
       const rows = XLSX.utils.sheet_to_json<Record<string, string>>(XLSX.read(new Uint8Array(buf), { type: 'array' }).Sheets.Redemptions);
-      expect(rows[0]['Possible self-dealing']).toMatch(/^Outlet mobile is a staff phone — Outlet mobile is the phone of staff member Asha/);
-      expect(rows[0]['Possible self-dealing']).toMatch(/Rep has many not-in-list outlets — This rep redeemed to 4 outlets/);
+      expect(rows[0]['Flags to check']).toMatch(/^Outlet mobile is a staff phone — Outlet mobile is the phone of staff member Asha/);
+      expect(rows[0]['Flags to check']).toMatch(/Rep has many not-in-list outlets — This rep redeemed to 4 outlets/);
     });
   });
 
@@ -313,5 +328,144 @@ describe('/scratch/transactions', () => {
     fireEvent.click(within(item).getByRole('button', { name: /Send a new link/ }));
     fireEvent.click(await screen.findByRole('button', { name: 'Send new link' }));
     await waitFor(() => expect(within(item).getByRole('alert')).toHaveTextContent(CAP));
+  });
+});
+
+// ── UI defects (2026-12-04): latest request wins, Get-link copy + honest badges, date range, resend copy ──
+describe('/scratch/transactions — UI defect fixes', () => {
+  type Deferred = { promise: Promise<unknown>; resolve: (v: unknown) => void };
+  const deferred = (): Deferred => {
+    let resolve!: (v: unknown) => void;
+    const promise = new Promise((r) => (resolve = r));
+    return { promise, resolve };
+  };
+  const listOf = (items: ScratchTxRow[], nextCursor: string | null = null) =>
+    json({ campaign, scope: 'team', seesAmounts: false, canExport: false, total: items.length + (nextCursor ? 1 : 0), items, nextCursor });
+
+  it('a slow "Load more" reply that lands after new filters were applied is dropped — the newer list wins', async () => {
+    const more = deferred();
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes('cursor=')) return more.promise;
+      if (url.includes('q=Gupta')) return listOf([row({ id: 'r9', ref: 'SC-DIW-000009', outletName: 'Gupta Mart' })]);
+      return listOf([row()], 'c2');
+    });
+    render(page(meOf({})));
+    fireEvent.click(await screen.findByRole('button', { name: 'Load more' }));
+    fireEvent.change(screen.getByLabelText('Search'), { target: { value: 'Gupta' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }));
+    await screen.findByTestId('tx-SC-DIW-000009');
+    // The old page-2 reply arrives late — it must not be appended to (or replace) the Gupta list.
+    more.resolve(listOf([row({ id: 'r2', ref: 'SC-DIW-000002' })]));
+    await waitFor(() => expect(screen.getByText(/showing 1$/)).toBeInTheDocument());
+    expect(screen.queryByTestId('tx-SC-DIW-000002')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('tx-SC-DIW-000001')).not.toBeInTheDocument();
+  });
+
+  it('two quick Applies: the older reply resolving last never wins', async () => {
+    const first = deferred();
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes('q=Old')) return first.promise;
+      if (url.includes('q=New')) return listOf([row({ id: 'rN', ref: 'SC-DIW-000077', outletName: 'New Stores' })]);
+      return listOf([row()]);
+    });
+    render(page(meOf({})));
+    await screen.findByTestId('tx-SC-DIW-000001');
+    fireEvent.change(screen.getByLabelText('Search'), { target: { value: 'Old' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }));
+    fireEvent.change(screen.getByLabelText('Search'), { target: { value: 'New' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }));
+    await screen.findByTestId('tx-SC-DIW-000077');
+    first.resolve(listOf([row({ id: 'rO', ref: 'SC-DIW-000066', outletName: 'Old Stores' })]));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByTestId('tx-SC-DIW-000066')).not.toBeInTheDocument();
+    expect(screen.getByTestId('tx-SC-DIW-000077')).toBeInTheDocument();
+  });
+
+  it('Load more appends (functional update) without duplicating a row that moved between pages', async () => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.includes('cursor=c2')) return listOf([row(), row({ id: 'r2', ref: 'SC-DIW-000002' })]);
+      return listOf([row()], 'c2');
+    });
+    render(page(meOf({})));
+    fireEvent.click(await screen.findByRole('button', { name: 'Load more' }));
+    await screen.findByTestId('tx-SC-DIW-000002');
+    expect(screen.getAllByTestId('tx-SC-DIW-000001')).toHaveLength(1);
+  });
+
+  it('From after To: inline error, filters are not applied (no request)', async () => {
+    render(page(meOf({})));
+    await screen.findByTestId('tx-SC-DIW-000001');
+    const calls = fetchMock.mock.calls.length;
+    fireEvent.change(screen.getByLabelText('From'), { target: { value: '2026-12-05' } });
+    fireEvent.change(screen.getByLabelText('To'), { target: { value: '2026-12-01' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }));
+    expect(await screen.findByText(/“From” is after “To”/)).toBeInTheDocument();
+    expect(screen.getByLabelText('From')).toHaveAttribute('aria-invalid', 'true');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fetchMock.mock.calls.length).toBe(calls);
+    // Fixing the range applies normally.
+    fireEvent.change(screen.getByLabelText('To'), { target: { value: '2026-12-06' } });
+    expect(screen.queryByText(/“From” is after “To”/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }));
+    await waitFor(() => expect(fetchMock.mock.calls.some((c) => String(c[0]).includes('from=2026-12-05') && String(c[0]).includes('to=2026-12-06'))).toBe(true));
+  });
+
+  it('resend that reached no channel: no promise of "another channel" (none exists)', async () => {
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.includes('/resend') && init?.method === 'POST')
+        return json({ allSent: false, anySent: false, failures: [{ channel: 'WHATSAPP', status: 'FAILED', error: 'x' }, { channel: 'SMS', status: 'FAILED', error: 'y' }], messages: [{ channel: 'WHATSAPP', status: 'FAILED', error: 'x' }, { channel: 'SMS', status: 'FAILED', error: 'y' }] });
+      return listOf([row()]);
+    });
+    render(page(meOf({})));
+    const item = await screen.findByTestId('tx-SC-DIW-000001');
+    fireEvent.click(within(item).getByRole('button', { expanded: false }));
+    fireEvent.click(within(item).getByRole('button', { name: /Send a new link/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Send new link' }));
+    expect(await within(item).findByText(/did NOT reach the outlet/)).toBeInTheDocument();
+    expect(item).not.toHaveTextContent(/another channel/);
+  });
+
+  describe('Get link (Gifsy)', () => {
+    const setup = () => {
+      fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (url.endsWith('/redemptions/r1/link') && init?.method === 'POST') return json({ link: 'https://x.test/s/NEWLINK', warning: 'Shown once — pass it on yourself.' });
+        return listOf([row({ canRotateLink: true })]);
+      });
+    };
+    const rotate = async () => {
+      render(page(meOf({ role: 'GIFSY_ADMIN', kind: 'GIFSY', seesAmounts: true })));
+      const item = await screen.findByTestId('tx-SC-DIW-000001');
+      fireEvent.click(within(item).getByRole('button', { expanded: false }));
+      fireEvent.click(within(item).getByRole('button', { name: 'Get link (Gifsy)' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Get new link' }));
+      await within(item).findByTestId('rotated-link');
+      return item;
+    };
+
+    it('after rotating, the old delivery badges are replaced by a "handed over manually" note', async () => {
+      setup();
+      const item = await rotate();
+      expect(within(item).getByTestId('manual-link-SC-DIW-000001')).toHaveTextContent('New link handed over manually — not sent by WhatsApp/SMS');
+      expect(item).not.toHaveTextContent('SMS: Failed');
+      expect(item).not.toHaveTextContent(/WhatsApp: Sent/);
+    });
+
+    it('Copy link writes the link to the clipboard and announces "Copied"', async () => {
+      setup();
+      const writeText = vi.fn(async () => {});
+      vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+      const item = await rotate();
+      fireEvent.click(within(item).getByRole('button', { name: 'Copy link' }));
+      expect(await within(item).findByText('Copied')).toBeInTheDocument();
+      expect(writeText).toHaveBeenCalledWith('https://x.test/s/NEWLINK');
+    });
+
+    it('Copy link failure is said plainly (copy by hand) — never silent', async () => {
+      setup();
+      vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText: vi.fn(async () => { throw new Error('denied'); }) } });
+      const item = await rotate();
+      fireEvent.click(within(item).getByRole('button', { name: 'Copy link' }));
+      expect(await within(item).findByText(/Could not copy/)).toBeInTheDocument();
+    });
   });
 });

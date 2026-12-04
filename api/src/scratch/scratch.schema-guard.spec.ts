@@ -139,6 +139,33 @@ describe('scratch cards — core migration is additive and keeps its migration-o
   });
 });
 
+describe('scratch cards — request-key migration (lost-reply fixes, 2026-12-04) is additive', () => {
+  const REQUEST_KEYS = '20261204100000_scratch_request_keys';
+  const stmts = statementsOf(readMigration(REQUEST_KEYS));
+
+  it('only adds two nullable columns and two unique indexes on scratch tables (no DROP, no data writes)', () => {
+    expect(stmts).toEqual([
+      `SET lock_timeout = '5s'`,
+      `ALTER TABLE "scratch_cards" ADD COLUMN IF NOT EXISTS "revealKey" TEXT`,
+      `ALTER TABLE "scratch_stock_batches" ADD COLUMN IF NOT EXISTS "requestKey" TEXT`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS "scratch_cards_redemptionId_revealKey_key" ON "scratch_cards"("redemptionId", "revealKey")`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS "scratch_stock_batches_campaignId_requestKey_key" ON "scratch_stock_batches"("campaignId", "requestKey")`,
+    ]);
+  });
+
+  it('schema.prisma declares the same columns + uniques (so a generated migration never drops them)', () => {
+    const schema = readFileSync(join(PRISMA_DIR, 'schema.prisma'), 'utf8').replace(/\r\n/g, '\n');
+    const model = (name: string) => {
+      const from = schema.indexOf(`model ${name} {`);
+      return schema.slice(from, schema.indexOf('\n}', from));
+    };
+    expect(model('ScratchCard')).toMatch(/^\s+revealKey\s+String\?$/m);
+    expect(model('ScratchCard')).toContain('@@unique([redemptionId, revealKey])');
+    expect(model('ScratchStockBatch')).toMatch(/^\s+requestKey\s+String\?$/m);
+    expect(model('ScratchStockBatch')).toContain('@@unique([campaignId, requestKey])');
+  });
+});
+
 describe('scratch cards — module registration', () => {
   it('ScratchModule is imported by AppModule', () => {
     const app = readFileSync(join(__dirname, '..', 'app.module.ts'), 'utf8');

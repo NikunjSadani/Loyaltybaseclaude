@@ -26,7 +26,7 @@ const COPY: Record<LinkProblem['kind'], { icon: string; title: string; body: str
     icon: '⏸️',
     title: 'This campaign is closed',
     // Owner: no summary here, but never imply the outlet lost what it already won.
-    body: 'Rewards you already scratched will still be paid.',
+    body: 'Rewards you already scratched will still be processed, and paid if the company approves them.',
   },
   NETWORK: {
     icon: '📶',

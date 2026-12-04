@@ -79,6 +79,8 @@ export interface ClassifiedScratchOutletRow {
   /** For the preview table. */
   name: string | null;
   mobileMasked: string | null;
+  /** The row's mobile in full — staff see outlet mobiles in full (owner 2026-11-30); the preview showed only the masked one. */
+  mobile: string | null;
   zone: string | null;
 }
 
@@ -239,6 +241,7 @@ export function classifyScratchOutletRows(input: ClassifyInput): ClassifiedScrat
       expectBoundMobile: ex?.boundMobile ?? null,
       name: r.name ?? ex?.name ?? null,
       mobileMasked: maskMobile(r.mobile ?? ex?.uploadMobile ?? null),
+      mobile: r.mobile ?? ex?.uploadMobile ?? null,
       zone: r.zone ?? ex?.uploadZone ?? null,
     };
 

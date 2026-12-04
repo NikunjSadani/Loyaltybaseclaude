@@ -132,6 +132,11 @@ d(`Scratch approvals × real Postgres (B1) [${MODE ?? 'skipped'}]`, () => {
     const b = await svc.decideOne(w.ho, cards[1].id, 'REJECTED', 'outlet did not buy');
     expect(b.message.state).toBe('SENT');
     expect(b.message.text).toMatch(/₹50\.00 for 1 card/);
+    // Receipts off (no DELIVERY_RECEIPTS_ENABLED here, as on staging) ⇒ never promise a report that won't arrive.
+    if (process.env.DELIVERY_RECEIPTS_ENABLED !== 'true') {
+      expect(b.message.text).toMatch(/Delivery reports are switched off, so delivery can't be confirmed here\./);
+      expect(b.message.text).not.toMatch(/when the report arrives/);
+    }
     const msgs = await approvedMsgs(redemption.id);
     expect(msgs).toHaveLength(1);
     expect(msgs[0]).toMatchObject({ status: 'SENT', channel: 'WHATSAPP', templateRef: 'sc_approved' });

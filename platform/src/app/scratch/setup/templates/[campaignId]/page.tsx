@@ -96,6 +96,16 @@ function toSettings(f: FormState): Record<string, unknown> {
   return out;
 }
 
+/**
+ * Plain-words fieldset titles. lib/scratch/setup.ts WHATSAPP_KIND_LABEL still carries the internal "(Phase 1b)" tag on
+ * approved / credited — never shown to the admin.
+ */
+const TEMPLATE_KIND_LABEL: Partial<Record<ScratchWhatsappKind, string>> = {
+  approved: 'Approved message (sent once head office approves the cards)',
+  credited: 'Credited message (sent once the payment is made)',
+};
+const templateKindLabel = (k: ScratchWhatsappKind): string => TEMPLATE_KIND_LABEL[k] ?? WHATSAPP_KIND_LABEL[k].replace(/\s*\(Phase [^)]*\)\s*$/i, '');
+
 export default function ScratchTemplatesPage() {
   const params = useParams<{ campaignId: string }>();
   const campaignId = String(params?.campaignId ?? '');
@@ -218,7 +228,7 @@ export default function ScratchTemplatesPage() {
             <CardContent className="space-y-3">
               {SCRATCH_WHATSAPP_KINDS.map((k) => (
                 <fieldset key={k} className="grid gap-3 rounded-lg border border-gray-200 p-3 sm:grid-cols-2">
-                  <legend className="px-1 text-sm font-medium text-gray-700">{WHATSAPP_KIND_LABEL[k]}</legend>
+                  <legend className="px-1 text-sm font-medium text-gray-700">{templateKindLabel(k)}</legend>
                   <Input id={`wa-${k}-name`} label="Template name" value={form.wa[k].templateName} onChange={(e) => setWa(k, { templateName: e.target.value })} />
                   <Input id={`wa-${k}-vars`} label="Variables, in order (comma separated)" value={form.wa[k].vars} onChange={(e) => setWa(k, { vars: e.target.value })} />
                 </fieldset>

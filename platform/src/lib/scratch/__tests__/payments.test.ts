@@ -12,7 +12,11 @@ import {
   dayWords,
   isConnectionCut,
   nothingApplied,
+  notAppliedDownloadLabel,
+  outcomeUnknown,
+  partialNotAppliedNote,
   previewCapNote,
+  unknownOutcomeWhy,
   progressErrorText,
   progressHeading,
   progressText,
@@ -125,6 +129,38 @@ describe('background apply helpers', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe('UI audit 2026-12-04: unknown outcomes + capped not-applied download', () => {
+  it('outcomeUnknown: only a real 4xx is a refusal', () => {
+    expect(outcomeUnknown({ ok: false })).toBe(true);
+    expect(outcomeUnknown({ ok: false, status: 0 })).toBe(true);
+    expect(outcomeUnknown({ ok: false, status: 500 })).toBe(true);
+    expect(outcomeUnknown({ ok: false, status: 524 })).toBe(true);
+    expect(outcomeUnknown({ ok: false, status: 408 })).toBe(true);
+    expect(outcomeUnknown({ ok: false, status: 200, message: 'The server reply was empty. Please refresh the page.' })).toBe(true); // a 2xx we could not read
+    // an explicit success:false is a definite refusal, never "MAY have been created" (audit 2026-12-04)
+    expect(outcomeUnknown({ ok: false, status: 200, message: 'No cards are ready to pay.' })).toBe(false);
+    expect(outcomeUnknown({ ok: false, status: 400 })).toBe(false);
+    expect(outcomeUnknown({ ok: false, status: 409 })).toBe(false);
+    expect(unknownOutcomeWhy({ ok: false, message: "Couldn't reach the server. Check your connection and try again." })).toBe('no reply from the server');
+    expect(unknownOutcomeWhy({ ok: false, status: 502, message: 'Something went wrong (error 502). Please try again.' })).toBe('Something went wrong (error 502)');
+  });
+
+  it('notAppliedDownloadLabel + the PARTIAL first sheet', () => {
+    expect(notAppliedDownloadLabel(500, 500)).toBe('Download rows not applied');
+    expect(notAppliedDownloadLabel(500, 2345)).toBe('Download first 500 of 2,345 rows not applied');
+    const rows: PayoutSkippedRow[] = [{ rowNumber: 2, cardNumber: 'PL-2', kind: 'REFUSED', reason: 'bad' }];
+    const s = XLSX.read(buildNotAppliedWorkbook(rows, [], [], { shown: 1, total: 900 }), { type: 'array' });
+    expect(s.SheetNames).toEqual(['PARTIAL - read me', 'Not applied']);
+    const note = XLSX.utils.sheet_to_json<string[]>(s.Sheets['PARTIAL - read me'], { header: 1 });
+    expect(note[1][0]).toBe(partialNotAppliedNote(1, 900));
+    expect(note[1][0]).toMatch(/only the first 1 of 900 rows not applied.*result report on Downloads after you apply/);
+    expect(partialNotAppliedNote(1, 900, false)).toMatch(/no result report will be made/);
+    // Not partial ⇒ no extra sheet.
+    expect(XLSX.read(buildNotAppliedWorkbook(rows, [], [], { shown: 1, total: 1 }), { type: 'array' }).SheetNames).toEqual(['Not applied']);
+    expect(previewCapNote(500, 900, false)).toMatch(/no result report will be made/);
   });
 });
 

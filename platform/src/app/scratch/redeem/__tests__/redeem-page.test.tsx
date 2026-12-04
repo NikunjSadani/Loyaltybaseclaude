@@ -7,7 +7,7 @@
  */
 import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, act } from '@testing-library/react';
+import { render, screen, fireEvent, act, waitFor, within } from '@testing-library/react';
 
 const api = vi.hoisted(() => ({
   campaigns: vi.fn(),
@@ -98,13 +98,22 @@ describe('/scratch/redeem', () => {
         failures: [{ channel: 'SMS', status: 'FAILED', error: 'DLT rejected' }],
       },
     });
+    const scrolled = vi.fn();
+    const origScroll = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = scrolled;
     await throughOtp();
     expect(api.sendOtp).toHaveBeenCalledWith('c1', { outletCode: '123456', mobile: '9876543210' });
+    // Once verified the OTP button no longer counts down a pointless resend (screen pass 2026-12-04).
+    expect(screen.getByRole('button', { name: 'Verified' })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: /Resend in/ })).toBeNull();
     type(/Cumulative cases sold/, '25');
     fireEvent.click(screen.getByRole('button', { name: 'Check cards' }));
-    expect(await screen.findByText('Gold: 2 card(s) for this outlet now')).toBeTruthy();
+    expect(await screen.findByText('Gold: 2 cards for this outlet now')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /Submit and send the link/ }));
     expect(await screen.findByText(/went out on some channels only/)).toBeTruthy();
+    // The success box is brought into view on a phone (it sits far above the submit button).
+    await waitFor(() => expect(scrolled).toHaveBeenCalled());
+    HTMLElement.prototype.scrollIntoView = origScroll;
     expect(screen.getByText('SMS: Failed — DLT rejected')).toBeTruthy();
     expect(screen.getAllByRole('button', { name: 'Send a new link' }).length).toBeGreaterThan(0);
     const body = api.redeem.mock.calls[0][1];
@@ -178,7 +187,7 @@ describe('/scratch/redeem', () => {
     expect(await screen.findByText('SMS: Failed — DLT rejected')).toBeTruthy();
     // Accepted by the provider is NOT delivered — the badge says so (§10A).
     expect(screen.getByText('WhatsApp: Sent — waiting for delivery report')).toBeTruthy();
-    expect(screen.getByText(/SC-PL25-000001 · Gold · 2 card\(s\) · 9876543210 ·/)).toBeTruthy(); // full mobile (F-e)
+    expect(screen.getByText(/SC-PL25-000001 · Gold · 2 cards · 9876543210 ·/)).toBeTruthy(); // full mobile (F-e)
     fireEvent.click(screen.getByRole('button', { name: 'Send a new link' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Send new link' }));
     expect(await screen.findByText(/sent on every channel\. Delivery is confirmed only when the delivery report arrives/)).toBeTruthy();
@@ -354,7 +363,190 @@ describe('/scratch/redeem', () => {
       render(<ScratchRedeemPage />);
       fireEvent.click(await screen.findByRole('button', { name: 'Send a new link' }));
       fireEvent.click(await screen.findByRole('button', { name: 'Send new link' }));
-      expect((await screen.findAllByRole('alert')).some((a) => a.textContent === CAP)).toBe(true);
+      // verbatim, and it names the outlet + ref it belongs to
+      expect((await screen.findAllByRole('alert')).some((a) => !!a.textContent?.includes(CAP) && a.textContent.includes('Ravi Stores (123456, ref SC-PL25-000001)'))).toBe(true);
     });
+  });
+});
+
+// ── UI defects (2026-12-04) ──
+describe('/scratch/redeem — UI defect fixes', () => {
+  const deferred = <T,>() => {
+    let resolve!: (v: T) => void;
+    const promise = new Promise<T>((r) => (resolve = r));
+    return { promise, resolve };
+  };
+  const formOf = (el: HTMLElement) => el.closest('form') as HTMLFormElement;
+  const MOBILE = /Outlet mobile number/;
+
+  it('lookup pre-fills the registered list mobile (still editable)', async () => {
+    render(<ScratchRedeemPage />);
+    await screen.findByLabelText(/Outlet ID/);
+    type(/Outlet ID/, '123456');
+    fireEvent.click(await screen.findByRole('button', { name: 'Look up' }));
+    const field = (await screen.findByLabelText(MOBILE)) as HTMLInputElement;
+    expect(field.value).toBe('9876543210');
+    expect(field).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Send OTP' })).toBeEnabled();
+    type(MOBILE, '9000000001');
+    expect((screen.getByLabelText(MOBILE) as HTMLInputElement).value).toBe('9000000001');
+  });
+
+  it('no list mobile: the field stays empty', async () => {
+    outlets.lookup.mockResolvedValue({ ok: true, data: { ...LOOKUP, hasListMobile: false, listMobile: null } });
+    render(<ScratchRedeemPage />);
+    await screen.findByLabelText(/Outlet ID/);
+    type(/Outlet ID/, '123456');
+    fireEvent.click(await screen.findByRole('button', { name: 'Look up' }));
+    expect(((await screen.findByLabelText(MOBILE)) as HTMLInputElement).value).toBe('');
+  });
+
+  it('Outlet ID: the keyboard Go/Enter (form submit) looks up; a second Enter while busy sends nothing', async () => {
+    const slow = deferred<unknown>();
+    outlets.lookup.mockReturnValue(slow.promise);
+    render(<ScratchRedeemPage />);
+    const input = await screen.findByLabelText(/Outlet ID/);
+    type(/Outlet ID/, '123456');
+    expect(screen.getByRole('button', { name: 'Look up' })).toHaveAttribute('type', 'submit');
+    fireEvent.submit(formOf(input));
+    fireEvent.submit(formOf(input));
+    await waitFor(() => expect(outlets.lookup).toHaveBeenCalledTimes(1));
+    expect(outlets.lookup).toHaveBeenCalledWith('c1', '123456');
+    await act(async () => slow.resolve({ ok: true, data: LOOKUP }));
+    expect(await screen.findByLabelText(MOBILE)).toBeTruthy();
+  });
+
+  it('OTP entry: Go/Enter (form submit) verifies once; Send OTP is not a submit button', async () => {
+    render(<ScratchRedeemPage />);
+    await screen.findByLabelText(/Outlet ID/);
+    type(/Outlet ID/, '123456');
+    fireEvent.click(await screen.findByRole('button', { name: 'Look up' }));
+    await screen.findByLabelText(MOBILE);
+    expect(screen.getByRole('button', { name: 'Send OTP' })).toHaveAttribute('type', 'button');
+    fireEvent.click(screen.getByRole('button', { name: 'Send OTP' }));
+    const otp = await screen.findByLabelText(/OTP sent to 9876543210/);
+    fireEvent.submit(formOf(otp)); // empty OTP: nothing sent
+    expect(api.verifyOtp).not.toHaveBeenCalled();
+    type(/OTP sent to/, '123456');
+    fireEvent.submit(formOf(otp));
+    fireEvent.submit(formOf(otp));
+    expect(await screen.findByText(/Mobile verified/)).toBeTruthy();
+    expect(api.verifyOtp).toHaveBeenCalledTimes(1);
+  });
+
+  async function toSubmit() {
+    await throughOtp();
+    type(/Cumulative cases sold/, '25');
+    fireEvent.click(screen.getByRole('button', { name: 'Check cards' }));
+    await screen.findByText('Gold: 2 cards for this outlet now');
+    fireEvent.click(screen.getByRole('button', { name: /Submit and send the link/ }));
+  }
+
+  it('submit refused because the OTP verification expired: step 2 resets for the SAME number, verify again, then submit', async () => {
+    api.redeem.mockResolvedValueOnce({ ok: false, status: 409, message: 'The outlet mobile is not verified (or the OTP is older than 15 minutes) — verify the OTP again.' });
+    await toSubmit();
+    expect((await screen.findAllByRole('alert')).some((a) => a.textContent?.includes("The outlet's OTP expired — verify the number again."))).toBe(true);
+    expect((await screen.findAllByRole('alert')).some((a) => a.textContent?.includes('Your cases are kept — press "Check cards" again after verifying.'))).toBe(true);
+    expect(screen.queryByText(/Mobile verified/)).toBeNull();
+    expect(screen.queryByRole('button', { name: /Submit and send the link/ })).toBeNull();
+    const field = screen.getByLabelText(MOBILE) as HTMLInputElement;
+    expect(field.value).toBe('9876543210');
+    expect(field).toBeEnabled();
+    const send = screen.getByRole('button', { name: 'Send OTP' });
+    expect(send).toBeEnabled();
+    fireEvent.click(send);
+    await screen.findByLabelText(/OTP sent to 9876543210/);
+    expect(api.sendOtp).toHaveBeenLastCalledWith('c1', { outletCode: '123456', mobile: '9876543210' });
+    api.verifyOtp.mockResolvedValueOnce({ ok: true, data: { verified: true, otpRef: 'otp2', mobile: '9876543210', validForSeconds: 900 } });
+    type(/OTP sent to/, '654321');
+    fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
+    await screen.findByText(/Mobile verified/);
+    type(/Cumulative cases sold/, '25');
+    fireEvent.click(screen.getByRole('button', { name: 'Check cards' }));
+    await screen.findByText('Gold: 2 cards for this outlet now');
+    api.redeem.mockResolvedValueOnce({ ok: false, status: 422, message: 'stop here' });
+    fireEvent.click(screen.getByRole('button', { name: /Submit and send the link/ }));
+    await waitFor(() => expect(api.redeem).toHaveBeenCalledTimes(2));
+    expect(api.redeem.mock.calls[1][1].otpRef).toBe('otp2');
+  });
+
+  it('submit refused because the OTP was already used: same reset, the server reason is shown', async () => {
+    api.redeem.mockResolvedValueOnce({ ok: false, status: 409, message: 'This OTP was already used for a redemption — verify the outlet mobile again.' });
+    await toSubmit();
+    expect((await screen.findAllByRole('alert')).some((a) => a.textContent?.includes('already used for a redemption'))).toBe(true);
+    expect(screen.queryByText(/Mobile verified/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Send OTP' })).toBeEnabled();
+  });
+
+  it('any other submit refusal keeps the verification (shown in step 4)', async () => {
+    api.redeem.mockResolvedValueOnce({ ok: false, status: 422, message: 'Outlet name not allowed.' });
+    await toSubmit();
+    expect((await screen.findAllByRole('alert')).some((a) => a.textContent?.includes('Outlet name not allowed.'))).toBe(true);
+    expect(screen.getByText(/Mobile verified/)).toBeTruthy();
+  });
+
+  const V2 = { ...VIEW, id: 'r2', ref: 'SC-PL25-000002', outletCode: '222222', outletName: 'Gupta Mart' };
+  const V3 = { ...VIEW, id: 'r3', ref: 'SC-PL25-000003', outletCode: '333333', outletName: 'Old Page Store' };
+
+  it('My redemptions: "Show more" loads the next page (no duplicates) and the count line updates', async () => {
+    api.mine.mockImplementation(async (_c: string, cursor?: string | null) =>
+      cursor === 'n2' ? { ok: true, data: { items: [VIEW, V2], nextCursor: null } } : { ok: true, data: { items: [VIEW], nextCursor: 'n2' } },
+    );
+    render(<ScratchRedeemPage />);
+    expect(await screen.findByText('Showing 1 redemption — there are more')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Show more' }));
+    expect(await screen.findByText('Showing 2 redemptions — all shown')).toBeTruthy();
+    expect(api.mine).toHaveBeenLastCalledWith('c1', 'n2');
+    const list = screen.getByRole('list', { name: 'My redemptions' });
+    expect(within(list).getAllByText(/Ravi Stores/)).toHaveLength(1);
+    expect(within(list).getByText(/Gupta Mart/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Show more' })).toBeNull();
+  });
+
+  it('My redemptions: a slow "Show more" reply landing after a reload is dropped (latest request wins)', async () => {
+    const page2 = deferred<unknown>();
+    let reloaded = false;
+    api.mine.mockImplementation(async (_c: string, cursor?: string | null) => {
+      if (cursor === 'n2') return page2.promise;
+      return reloaded ? { ok: true, data: { items: [V2], nextCursor: null } } : { ok: true, data: { items: [VIEW], nextCursor: 'n2' } };
+    });
+    api.resend.mockImplementation(async () => {
+      reloaded = true;
+      return { ok: true, data: { redemption: VIEW, messages: [], allSent: true, anySent: true, failures: [] } };
+    });
+    render(<ScratchRedeemPage />);
+    await screen.findByText('Showing 1 redemption — there are more');
+    fireEvent.click(screen.getByRole('button', { name: 'Show more' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Send a new link' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Send new link' }));
+    expect(await screen.findByText('Showing 1 redemption — all shown')).toBeTruthy();
+    await act(async () => page2.resolve({ ok: true, data: { items: [V3], nextCursor: null } }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByText(/Old Page Store/)).toBeNull();
+    expect(screen.getByText('Showing 1 redemption — all shown')).toBeTruthy();
+  });
+
+  it('resend outcome names the outlet and ref it belongs to', async () => {
+    api.mine.mockResolvedValue({ ok: true, data: { items: [VIEW, V2], nextCursor: null } });
+    api.resend.mockResolvedValue({ ok: true, data: { redemption: V2, messages: [{ id: 'm', kind: 'LINK_RESEND', channel: 'SMS', status: 'SENT', error: null }], allSent: true, anySent: true, failures: [] } });
+    render(<ScratchRedeemPage />);
+    const buttons = await screen.findAllByRole('button', { name: 'Send a new link' });
+    fireEvent.click(buttons[1]);
+    fireEvent.click(await screen.findByRole('button', { name: 'Send new link' }));
+    expect(await screen.findByTestId('resend-outcome')).toHaveTextContent('New link for Gupta Mart (222222, ref SC-PL25-000002)');
+  });
+
+  it('the resend dialog can be closed while sending (stalled network never traps the rep); the outcome still shows', async () => {
+    const slow = deferred<unknown>();
+    api.mine.mockResolvedValue({ ok: true, data: { items: [VIEW], nextCursor: null } });
+    api.resend.mockReturnValue(slow.promise);
+    render(<ScratchRedeemPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Send a new link' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Send new link' }));
+    fireEvent.click(await screen.findByRole('button', { name: /Close \(still sending — the result shows below\)/ }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await act(async () => slow.resolve({ ok: true, data: { redemption: VIEW, messages: [], allSent: true, anySent: true, failures: [] } }));
+    expect(await screen.findByTestId('resend-outcome')).toBeTruthy();
+    expect(api.resend).toHaveBeenCalledTimes(1);
   });
 });

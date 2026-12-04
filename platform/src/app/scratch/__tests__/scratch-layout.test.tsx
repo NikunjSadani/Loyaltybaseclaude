@@ -8,7 +8,8 @@
  *   - the tenant must have scratchCards ON (landing read, for every role incl. GIFSY_ADMIN) — otherwise a clear
  *     "not switched on" screen, never an empty portal; a failed read → Retry screen (fail closed);
  *   - WP-W7: GET /api/scratch/me refines the menu per user (e.g. no Allocate for a rep with nobody below); no menu
- *     until it answers; a failed /me → the role menu + a loud banner with Retry.
+ *     until it answers; a failed /me → the role menu + a loud banner with Retry; /me is re-read on window focus
+ *     (throttled 30 s) and a failed background re-read shows a loud "may be out of date" banner.
  * Run: npx vitest run src/app/scratch/__tests__/scratch-layout.test.tsx
  */
 import React from 'react';
@@ -178,6 +179,39 @@ describe('/scratch layout', () => {
     expect(screen.getByTestId('sidebar').textContent).toBe('Dashboard,Redeem,Transactions,Unclaimed,Reports');
   });
 
+  it('window focus (after 30 s) re-reads /me in the background: the menu updates; a failed re-read keeps the page + a loud "may be out of date" banner', async () => {
+    roleRef.current = 'SALES_ISR';
+    render(page());
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('sidebar').textContent).toBe('Dashboard,Allocate,Redeem,Transactions,Unclaimed,Reports');
+    // within 30 s of the last read: focus does nothing
+    act(() => { window.dispatchEvent(new Event('focus')); });
+    await flush(); // also moves the clock 10 s
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(25_000); });
+    meRef.current = { ...ALL_NAV, allocate: false };
+    act(() => { window.dispatchEvent(new Event('focus')); });
+    await flush();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId('sidebar').textContent).toBe('Dashboard,Redeem,Transactions,Unclaimed,Reports');
+    expect(screen.getByTestId('page')).toBeInTheDocument();
+    // a failed background re-read: old menu + page stay, loud banner with Retry
+    await act(async () => { await vi.advanceTimersByTimeAsync(31_000); });
+    meRef.current = 'fail';
+    act(() => { window.dispatchEvent(new Event('focus')); });
+    await flush();
+    expect(screen.getByTestId('scratch-me-stale')).toHaveTextContent(/Couldn.t refresh your campaigns \(Bad Gateway\)\. What you see may be out of date/);
+    expect(screen.queryByTestId('scratch-me-failed')).not.toBeInTheDocument();
+    expect(screen.getByTestId('page')).toBeInTheDocument();
+    expect(screen.getByTestId('sidebar').textContent).toBe('Dashboard,Redeem,Transactions,Unclaimed,Reports');
+    meRef.current = ALL_NAV;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await flush();
+    expect(screen.queryByTestId('scratch-me-stale')).not.toBeInTheDocument();
+    expect(screen.getByTestId('sidebar').textContent).toBe('Dashboard,Allocate,Redeem,Transactions,Unclaimed,Reports');
+  });
+
   it('nav links (Lane B #5): Dashboard is /scratch/dashboard, Setup is the /scratch/setup section', async () => {
     roleRef.current = 'GIFSY_ADMIN';
     render(page());
@@ -212,6 +246,32 @@ describe('/scratch layout', () => {
     await flush();
     expect(screen.getByTestId('sidebar').getAttribute('data-logo')).toBe('Pladis Rewards');
     expect(screen.getByTestId('sidebar').getAttribute('data-user')).toBe('Asha Rao');
+  });
+
+  it('a Gifsy admin working inside a brand on the shared host sees the ASSUMED brand name, not the host brand', async () => {
+    roleRef.current = 'GIFSY_ADMIN';
+    localStorage.setItem('assumedBrand', 'Pladis India');
+    try {
+      render(page());
+      await flush();
+      expect(screen.getByTestId('sidebar').getAttribute('data-logo')).toBe('Pladis India');
+      expect(screen.getByText('Pladis India', { selector: 'header p' })).toBeInTheDocument();
+      expect(screen.queryByText('Pladis Rewards')).not.toBeInTheDocument();
+    } finally {
+      localStorage.removeItem('assumedBrand');
+    }
+  });
+
+  it('a stray assumed-brand hint never renames the portal for a non-Gifsy user', async () => {
+    roleRef.current = 'CLIENT_ADMIN';
+    localStorage.setItem('assumedBrand', 'Other Brand');
+    try {
+      render(page());
+      await flush();
+      expect(screen.getByTestId('sidebar').getAttribute('data-logo')).toBe('Pladis Rewards');
+    } finally {
+      localStorage.removeItem('assumedBrand');
+    }
   });
 
   it('phones: the header shows the user and a Sign out button (the Sidebar is desktop-only)', async () => {

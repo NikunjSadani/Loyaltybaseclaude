@@ -74,8 +74,19 @@ export const TIMEOUT_MESSAGE =
   'This is taking too long. Check your internet connection and tap Try again — your card is safe and will not be lost.';
 /** Never an HTTP code on the outlet page (UI/UX audit): a refusal without a server message gets this. */
 export const FALLBACK_MESSAGE = 'Something went wrong. Please try again in a moment.';
-/** The reveal answers well within this; past it the outlet gets an error with Try again (the server is idempotent). */
+/**
+ * The reveal answers well within this; past it the outlet gets an error with Try again. Try again is safe because
+ * every reveal carries the dialog's reveal key: if the first request DID reveal a card (reply lost), the server
+ * answers the retry with THAT card instead of revealing the next one (2026-12-04).
+ */
 export const REVEAL_TIMEOUT_MS = 15_000;
+
+/** One key per opened scratch dialog; "Try again" re-sends it. Shape matches the server (`[A-Za-z0-9_-]{8,100}`). */
+export function newRevealKey(): string {
+  const c = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
+  if (c?.randomUUID) return c.randomUUID();
+  return `rk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
 
 export function formatRupees(paise: number): string {
   return `₹${(paise / 100).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
@@ -128,5 +139,6 @@ export const scratchPublicApi = {
   opened: (token: string) => call<{ progress: OutletProgress }>(token, '/opened', {}),
   upi: (token: string, body: { upiId?: string; method: 'QR' | 'MANUAL'; acceptTerms: boolean; acceptConsent: boolean }) =>
     call<{ upi: PublicUpi; progress: OutletProgress }>(token, '/upi', body),
-  reveal: (token: string) => call<RevealResult>(token, '/reveal', {}, REVEAL_TIMEOUT_MS),
+  reveal: (token: string, revealKey?: string) =>
+    call<RevealResult>(token, '/reveal', revealKey ? { revealKey } : {}, REVEAL_TIMEOUT_MS),
 };

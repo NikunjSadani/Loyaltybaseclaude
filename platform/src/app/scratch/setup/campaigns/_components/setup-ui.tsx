@@ -9,6 +9,13 @@ import React from 'react';
 import Link from 'next/link';
 import { AlertTriangle, XCircle } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import type { BadgeVariant } from '@/components/ui/badge';
+import type { ScratchLiveState } from '@/lib/scratch/setup';
+
+/** One badge colour per live state — shared by the campaign list and the detail page so they never disagree. */
+export function liveStateBadgeVariant(state: ScratchLiveState): BadgeVariant {
+  return state === 'LIVE' ? 'success' : state === 'ENDED' ? 'locked' : 'warning';
+}
 
 export function ProblemList({ title, problems }: { title: string; problems: string[] }) {
   if (!problems.length) return null;

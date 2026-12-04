@@ -7,6 +7,8 @@
  * pool; values are drawn only when a rep shares the outlet link (D1′). Excel flow: preview(file) → previewId →
  * confirm(previewId, SAME file) — refused if anything changed in between (stale tab) or the file was applied before.
  * Money arrives as paise STRINGS (BigInt on the server) — format with `formatPaise`, never parse to float for maths.
+ * Form create carries a REQUEST KEY (2026-12-04): one per confirmed batch, re-sent on a retry — the server answers a
+ * repeat with the batch that key created (`alreadyCreated: true`), so a lost reply never makes a duplicate batch.
  */
 import * as XLSX from 'xlsx';
 import { call, type FundResult } from '@/lib/fund';
@@ -75,6 +77,8 @@ export interface ScratchBatchCreated {
   totalPaise: string;
   lines: ScratchBatchLine[];
   clubsLocked: string[];
+  /** True when this answer is a repeat of the same request key — the batch was created by the earlier try. */
+  alreadyCreated?: boolean;
 }
 
 export interface ScratchBatchCancelled {
@@ -176,9 +180,39 @@ export function formLineProblems(lines: FormLineInput[], clubName: (id: string) 
   return problems;
 }
 
+/** A per-batch request key: the same key is re-sent on a retry of the SAME batch (server replays the first result). */
+export function newRequestKey(): string {
+  const c = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
+  if (c?.randomUUID) return c.randomUUID();
+  return `k-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+/**
+ * A failed create whose outcome is UNKNOWN: no reply at all (connection / timeout), a server error (5xx) or an empty
+ * reply — the server may have committed the batch before the answer was lost. Never call this "not created".
+ * A 4xx is a definite refusal (nothing was created).
+ */
+export function createOutcomeUncertain(r: FundResult<unknown>): boolean {
+  if (r.ok) return false;
+  const status = r.status;
+  // A 2xx that is not ok is either an explicit `success:false` (a definite refusal — audit 2026-12-04) or an empty /
+  // unreadable reply (unknown). Only the latter is uncertain.
+  if (status !== undefined && status >= 200 && status < 300) return /reply was empty/i.test(r.message);
+  return status === undefined || status === 0 || status >= 500 || status === 408 || status === 499;
+}
+
+/** Shown when the create failed with an UNKNOWN outcome (no reply / server error) — never "not created". */
+export const MAY_HAVE_BEEN_CREATED =
+  'We could not confirm the result, so these cards MAY have been created. The batches list below is being reloaded — check it first. ' +
+  'Pressing Create again with the same lines is safe: if the first try went through, it will not create them twice.';
+export const MAY_HAVE_BEEN_APPLIED =
+  'We could not confirm the result, so this file MAY have been applied. The batches list below is being reloaded — check it first. ' +
+  'Confirming the same file again is safe: a file that was already applied is refused, never applied twice.';
+
 /** Form lines → request body (only call after `formLineProblems` returned []). */
-export function toCreateBody(lines: FormLineInput[], note: string) {
+export function toCreateBody(lines: FormLineInput[], note: string, requestKey?: string) {
   return {
+    ...(requestKey ? { requestKey } : {}),
     lines: lines
       .filter((l) => l.clubId || l.amountRupees.trim() || l.count.trim())
       .map((l) => ({ clubId: l.clubId, amountRupees: Number(l.amountRupees.replace(/[₹,\s]/g, '')), count: Number(l.count.replace(/[,\s]/g, '')) })),
@@ -207,8 +241,8 @@ const json = (body: unknown): RequestInit => ({ method: 'POST', headers: { 'Cont
 export const scratchCardsApi = {
   templateUrl: (campaignId: string) => `${base(campaignId)}/template`,
   summary: (campaignId: string): Promise<FundResult<ScratchCardsSummary>> => call<ScratchCardsSummary>(base(campaignId)),
-  create: (campaignId: string, lines: FormLineInput[], note: string): Promise<FundResult<ScratchBatchCreated>> =>
-    call<ScratchBatchCreated>(base(campaignId), json(toCreateBody(lines, note))),
+  create: (campaignId: string, lines: FormLineInput[], note: string, requestKey?: string): Promise<FundResult<ScratchBatchCreated>> =>
+    call<ScratchBatchCreated>(base(campaignId), json(toCreateBody(lines, note, requestKey))),
   preview: (campaignId: string, file: File): Promise<FundResult<ScratchCardsPreview>> => {
     const form = new FormData();
     form.append('file', file);

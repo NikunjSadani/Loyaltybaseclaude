@@ -7,6 +7,9 @@
  * CP4 form: a server refusal lists every reason
  * CP5 Excel: preview lists rejected rows + blocking; confirm disabled; a clean preview confirms with the same file
  * CP6 batches: non-cancellable batch shows why; cancel needs a reason and posts it
+ * CP8 lost reply (2026-12-04): a network / 5xx create says the cards MAY have been created (never "not created"),
+ *     reloads the batches, keeps the lines AND the request key — the retry re-sends the same key; a replayed answer
+ *     says nothing was created twice; changing the lines or a success starts a new key
  */
 import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -108,10 +111,100 @@ describe('cards page', () => {
     fireEvent.change(screen.getByLabelText('Number of cards'), { target: { value: '1,000' } });
     fireEvent.click(screen.getByRole('button', { name: 'Review & create' }));
     expect(await screen.findByText(/Total: 1,000 cards worth ₹50,000/)).toBeInTheDocument();
+    // Honest about cancelling (staging screen pass 2026-12-04): no "just cancel the batch" promise for a live campaign.
+    expect(within(screen.getByRole('dialog')).getByText(/cancelled only until the campaign is first switched on/)).toBeInTheDocument();
+    expect(screen.queryByText(/typo can only be undone by cancelling/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Create 1,000 cards' }));
     expect(await screen.findByText(/Created 1,000 cards worth ₹50,000\. Club identity is now locked for: Silver\./)).toBeInTheDocument();
-    expect(JSON.parse(posts(BASE)[0][1]!.body as string)).toEqual({ lines: [{ clubId: 'k2', amountRupees: 50, count: 1000 }] });
+    expect(JSON.parse(posts(BASE)[0][1]!.body as string)).toEqual({
+      lines: [{ clubId: 'k2', amountRupees: 50, count: 1000 }],
+      requestKey: expect.stringMatching(/^[A-Za-z0-9_-]{8,100}$/),
+    });
     await waitFor(() => expect(fetchMock.mock.calls.filter(([u, i]) => u === BASE && !(i as RequestInit | undefined)?.method).length).toBe(2));
+  });
+
+  const fillSilver = (count: string) => {
+    fireEvent.change(screen.getByLabelText('Club'), { target: { value: 'k2' } });
+    fireEvent.change(screen.getByLabelText('Denomination (₹)'), { target: { value: '50' } });
+    fireEvent.change(screen.getByLabelText('Number of cards'), { target: { value: count } });
+  };
+  const reviewAndCreate = async (label: string) => {
+    fireEvent.click(screen.getByRole('button', { name: 'Review & create' }));
+    fireEvent.click(await screen.findByRole('button', { name: label }));
+  };
+  const keyOf = (i: number) => JSON.parse(posts(BASE)[i][1]!.body as string).requestKey as string;
+  const gets = () => fetchMock.mock.calls.filter(([u, i]) => u === BASE && !(i as RequestInit | undefined)?.method).length;
+
+  it('CP8a network error: "may have been created" + reload + lines kept; the retry re-sends the SAME key', async () => {
+    let n = 0;
+    routes.unshift((u, i) => {
+      if (u !== BASE || i?.method !== 'POST') return undefined;
+      n++;
+      if (n === 1) throw new TypeError('Failed to fetch'); // the server committed, the reply was lost
+      return ok({ batchId: 'b9', source: 'FORM', cardCount: 10, totalPaise: '50000', lines: [], clubsLocked: [], alreadyCreated: true });
+    });
+    render(<CardsPage />);
+    await screen.findByText('Create cards');
+    fillSilver('10');
+    await reviewAndCreate('Create 10 cards');
+    expect(await screen.findByText(/MAY have been created/)).toBeInTheDocument();
+    expect(screen.queryByText('Cards not created')).toBeNull();
+    await waitFor(() => expect(gets()).toBe(2)); // the batches list was reloaded
+    expect(screen.getByLabelText('Number of cards')).toHaveValue('10'); // lines kept
+    const k1 = keyOf(0);
+    expect(k1).toMatch(/^[A-Za-z0-9_-]{8,100}$/);
+
+    await reviewAndCreate('Create 10 cards');
+    expect(await screen.findByText(/Your earlier try already created these 10 cards worth ₹500 — nothing was created twice \(the note from that first try was kept\)\./)).toBeInTheDocument();
+    expect(keyOf(1)).toBe(k1);
+  });
+
+  it('CP8b a 5xx is also "may have been created"; changing the lines starts a NEW key; a success starts a new key', async () => {
+    let n = 0;
+    routes.unshift((u, i) => {
+      if (u !== BASE || i?.method !== 'POST') return undefined;
+      n++;
+      if (n === 1) return { status: 502, body: { success: false, error: 'Bad gateway' } };
+      return ok({ batchId: `b${n}`, source: 'FORM', cardCount: 11, totalPaise: '55000', lines: [], clubsLocked: [] });
+    });
+    render(<CardsPage />);
+    await screen.findByText('Create cards');
+    fillSilver('10');
+    await reviewAndCreate('Create 10 cards');
+    expect(await screen.findByText(/MAY have been created/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Number of cards'), { target: { value: '11' } }); // the admin changes the lines
+    expect(screen.queryByText(/MAY have been created/)).toBeNull();
+    await reviewAndCreate('Create 11 cards');
+    expect(await screen.findByText(/Created 11 cards worth ₹550\./)).toBeInTheDocument();
+    expect(keyOf(1)).not.toBe(keyOf(0));
+    fillSilver('11');
+    await reviewAndCreate('Create 11 cards');
+    await waitFor(() => expect(posts(BASE)).toHaveLength(3));
+    expect(keyOf(2)).not.toBe(keyOf(1)); // after a success the next batch is a new request
+  });
+
+  it('CP8c Excel confirm with no reply says the file MAY have been applied and reloads (never "not applied")', async () => {
+    const preview = {
+      previewId: 'pv1', fileName: 'stock.xlsx', fileSha256: 'x', rowsInFile: 1, blankRows: 0,
+      validRows: [{ rowNumber: 2, clubId: 'k2', clubName: 'Silver', amountPaise: '5000', count: 5 }],
+      rejectedCount: 0, rejectedRows: [], rejectedRowsTruncated: false,
+      totals: { cards: 5, valuePaise: '25000', perClub: [{ clubId: 'k2', clubName: 'Silver', cards: 5, valuePaise: '25000' }] },
+      canConfirm: true, blocking: [],
+    };
+    routes.unshift((u, i) => {
+      if (u === `${BASE}/upload` && i?.method === 'POST') return ok(preview);
+      if (u === `${BASE}/upload/pv1/confirm` && i?.method === 'POST') throw new TypeError('Failed to fetch');
+      return undefined;
+    });
+    render(<CardsPage />);
+    await screen.findByText('Create cards from Excel');
+    const file = new File(['x'], 'stock.xlsx');
+    fireEvent.change(screen.getByLabelText('Cards file (.xlsx)'), { target: { files: [file] } });
+    fireEvent.click(screen.getByRole('button', { name: /Preview/ }));
+    fireEvent.click(await screen.findByRole('button', { name: /Confirm — create 5 cards/ }));
+    expect(await screen.findByText(/this file MAY have been applied/)).toBeInTheDocument();
+    expect(screen.queryByText('Not applied')).toBeNull();
+    await waitFor(() => expect(gets()).toBe(2));
   });
 
   it('CP4 a server refusal lists every reason', async () => {

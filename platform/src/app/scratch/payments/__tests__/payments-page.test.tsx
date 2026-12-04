@@ -106,6 +106,7 @@ describe('/scratch/payments', () => {
     mount(meOf({}));
     fireEvent.change(await screen.findByLabelText('Most cards in this file'), { target: { value: '50' } });
     fireEvent.click(screen.getByRole('button', { name: /Create file \(3 cards\)/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Create the file' }));
     expect(await screen.findByText(/PAY-DIW-2 created: 3 cards/)).toBeInTheDocument();
     const post = fetchMock.mock.calls.find((c) => c[1]?.method === 'POST')!;
     expect(JSON.parse(post[1].body as string)).toEqual({ maxRows: 50 });
@@ -574,5 +575,149 @@ describe('/scratch/payments', () => {
     expect(await screen.findByText(/changed from old@upi to new@okhdfc/)).toBeInTheDocument();
     const post = fetchMock.mock.calls.find((c) => String(c[0]).includes('upi-correction'))!;
     expect(JSON.parse(post[1].body as string)).toEqual({ newUpiId: 'new@okhdfc', reason: 'outlet typed it wrong' });
+  });
+
+  // ── UI audit 2026-12-04 ──────────────────────────────────────────────────────────────────────────────────────────
+
+  const overviewCalls = () => fetchMock.mock.calls.filter((c) => c[0] === '/api/scratch/campaigns/camp1/payouts').length;
+  const createPosts = () => fetchMock.mock.calls.filter((c) => c[0] === '/api/scratch/campaigns/camp1/payouts/exports').length;
+
+  it('Create file asks first: the confirm shows the club’s cards + ₹ total; Cancel creates nothing', async () => {
+    mount(meOf({}));
+    fireEvent.change(await screen.findByLabelText('Club'), { target: { value: 'club1' } });
+    fireEvent.click(screen.getByRole('button', { name: /Create file \(3 cards\)/ }));
+    const dlg = await screen.findByTestId('create-confirm');
+    expect(dlg).toHaveTextContent('3 cards from Gold, total ₹150.00.');
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByTestId('create-confirm')).toBeNull());
+    expect(createPosts()).toBe(0);
+    expect(fetchMock.mock.calls.some((c) => c[1]?.method === 'POST')).toBe(false);
+  });
+
+  it('Create file with a cap below the ready count: "Up to N cards" and no made-up total', async () => {
+    mount(meOf({}));
+    fireEvent.change(await screen.findByLabelText('Most cards in this file'), { target: { value: '2' } });
+    fireEvent.click(screen.getByRole('button', { name: /Create file \(3 cards\)/ }));
+    const dlg = await screen.findByTestId('create-confirm');
+    expect(dlg).toHaveTextContent(/Up to 2 cards from all clubs \(of 3 cards ready, ₹150\.00 in all\)\. The file’s total depends on which cards are taken/);
+  });
+
+  it.each([
+    ['the network drops (no reply)', () => Promise.reject(new TypeError('Failed to fetch')), /no reply from the server/],
+    ['the server fails (500)', () => json('Internal server error', false, 500), /Internal server error/],
+  ])('Create file: %s ⇒ "MAY have been created", the list is reloaded, never "No payment file was created"', async (_l, fail, why) => {
+    routes['POST /api/scratch/campaigns/camp1/payouts/exports'] = fail as () => unknown;
+    mount(meOf({}));
+    fireEvent.click(await screen.findByRole('button', { name: /Create file \(3 cards\)/ }));
+    const before = overviewCalls();
+    fireEvent.click(await screen.findByRole('button', { name: 'Create the file' }));
+    const msg = await screen.findByText(/We could not confirm whether the payment file was created/);
+    expect(msg).toHaveTextContent(why);
+    expect(msg).toHaveTextContent(/It MAY have been created — the payment files list below is being reloaded\. Check it before trying again/);
+    expect(screen.queryByText(/No payment file was created/)).toBeNull();
+    await waitFor(() => expect(overviewCalls()).toBeGreaterThan(before));
+  });
+
+  it('Create file: a 4xx refusal ⇒ "No payment file was created: <reason>"', async () => {
+    routes['POST /api/scratch/campaigns/camp1/payouts/exports'] = () => json('No card is ready to pay for this club.', false, 400);
+    mount(meOf({}));
+    fireEvent.click(await screen.findByRole('button', { name: /Create file \(3 cards\)/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Create the file' }));
+    expect(await screen.findByText('No payment file was created: No card is ready to pay for this club.')).toBeInTheDocument();
+    expect(screen.queryByText(/MAY have been created/)).toBeNull();
+  });
+
+  it('capped preview: the not-applied download says "first N of M", the file has a PARTIAL sheet, the page sentence agrees', async () => {
+    routes['POST /api/scratch/campaigns/camp1/payouts/import'] = () =>
+      json({
+        campaign: { id: 'camp1', code: 'DIW', name: 'Diwali' }, fileName: 'huge.xlsx', fileSha256: 'h'.repeat(64), rowsInFile: 5000, blankRows: 0, alreadyImported: null,
+        counts: { paid: 100, failed: 0, returned: 0, paidPaise: 1, failedPaise: 0, returnedPaise: 0, alreadyDone: 0, refused: 2000, twoExports: 0, noStatus: 800, paidAfterCredited: 0 },
+        toApply: [], toApplyTruncated: true,
+        skipped: [{ rowNumber: 9, cardNumber: 'PL-9', status: 'PAID', kind: 'REFUSED', reason: 'bad' }], skippedTotal: 2000, skippedTruncated: true,
+        noStatus: [{ rowNumber: 10, cardNumber: 'PL-10' }], noStatusTruncated: true, tdsNotes: [],
+      });
+    mount(meOf({}));
+    fireEvent.change(await screen.findByLabelText('Upload bank result Excel'), { target: { files: [new File(['b'], 'huge.xlsx')] } });
+    const btn = await screen.findByRole('button', { name: 'Download first 2 of 2,800 rows not applied' });
+    expect(screen.queryByRole('button', { name: 'Download rows not applied' })).toBeNull();
+    expect(screen.getByTestId('not-applied-partial')).toHaveTextContent(
+      'This download has only the 2 rows listed here, not all 2,800 rows not applied. The full list — every row not applied, with the reason — is in the result report on Downloads after you apply.',
+    );
+    // The old "(in “Download rows not applied”)" claim is gone.
+    expect(screen.getByTestId('no-status-cap')).toHaveTextContent(/^Rows with no status: Showing the first 1 of 800/);
+    fireEvent.click(btn);
+    await waitFor(() => expect(downloads).toHaveLength(1));
+    expect(downloads[0].name).toBe('scratch-payments-not-applied-PARTIAL.xlsx');
+    const XLSX = await import('xlsx');
+    const buf = await new Promise<ArrayBuffer>((res) => {
+      const fr = new FileReader();
+      fr.onload = () => res(fr.result as ArrayBuffer);
+      fr.readAsArrayBuffer(downloads[0].blob);
+    });
+    const wb = XLSX.read(buf, { type: 'array' });
+    expect(wb.SheetNames[0]).toBe('PARTIAL - read me');
+    const note = XLSX.utils.sheet_to_json<string[]>(wb.Sheets['PARTIAL - read me'], { header: 1 });
+    expect(String(note[1][0])).toMatch(/^PARTIAL LIST: this file has only the first 2 of 2,800 rows not applied .*result report on Downloads after you apply\./);
+  });
+
+  it('an uncapped preview keeps the plain "Download rows not applied" label and no PARTIAL note', async () => {
+    routes['POST /api/scratch/campaigns/camp1/payouts/import'] = () =>
+      json({
+        campaign: { id: 'camp1', code: 'DIW', name: 'Diwali' }, fileName: 'b.xlsx', fileSha256: 'i'.repeat(64), rowsInFile: 2, blankRows: 0, alreadyImported: null,
+        counts: { paid: 1, failed: 0, returned: 0, paidPaise: 1, failedPaise: 0, returnedPaise: 0, alreadyDone: 0, refused: 1, twoExports: 0, noStatus: 0, paidAfterCredited: 0 },
+        toApply: [], toApplyTruncated: false, skipped: [{ rowNumber: 3, cardNumber: 'PL-3', status: 'PAID', kind: 'REFUSED', reason: 'bad' }], noStatus: [], tdsNotes: [],
+      });
+    mount(meOf({}));
+    fireEvent.change(await screen.findByLabelText('Upload bank result Excel'), { target: { files: [new File(['b'], 'b.xlsx')] } });
+    expect(await screen.findByRole('button', { name: 'Download rows not applied' })).toBeInTheDocument();
+    expect(screen.queryByTestId('not-applied-partial')).toBeNull();
+  });
+
+  it('the upload control shows a keyboard focus ring and looks disabled while the file is being checked', async () => {
+    let release: (v: unknown) => void = () => undefined;
+    routes['POST /api/scratch/campaigns/camp1/payouts/import'] = () => new Promise((res) => (release = res));
+    mount(meOf({}));
+    const input = await screen.findByLabelText('Upload bank result Excel');
+    const label = screen.getByTestId('upload-label');
+    expect(label.className).toMatch(/focus-within:outline-2/);
+    fireEvent.change(input, { target: { files: [new File(['b'], 'b.xlsx')] } });
+    expect(await screen.findByText('Checking the file…')).toBeInTheDocument();
+    expect(input).toBeDisabled();
+    expect(label).toHaveAttribute('aria-disabled', 'true');
+    expect(label.querySelector('span')!.className).toMatch(/cursor-not-allowed/);
+    release(json({ campaign: { id: 'camp1', code: 'DIW', name: 'Diwali' }, fileName: 'b.xlsx', fileSha256: 'j'.repeat(64), rowsInFile: 0, blankRows: 0, alreadyImported: null, counts: { paid: 0, failed: 0, returned: 0, paidPaise: 0, failedPaise: 0, returnedPaise: 0, alreadyDone: 0, refused: 0, twoExports: 0, noStatus: 0, paidAfterCredited: 0 }, toApply: [], toApplyTruncated: false, skipped: [], noStatus: [], tdsNotes: [] }));
+    await waitFor(() => expect(input).not.toBeDisabled());
+  });
+
+  const unsentItem = (over: Record<string, unknown> = {}) => ({
+    messageId: 'm1', redemptionId: 'r1', ref: 'SC-DIW-000001', outletCode: '1001', outletName: null, phoneMasked: '••••1234', kind: 'APPROVED',
+    status: 'NEVER_SENT', error: null, createdAt: '', attempts: 1, mayHaveGoneOut: true, ...over,
+  });
+
+  it('Send now on a message that may already have gone out asks first; "Don’t send" sends nothing; the status is in plain words', async () => {
+    routes['GET /api/scratch/campaigns/camp1/messages/unsent'] = () => json({ items: [unsentItem()], truncated: false });
+    routes['POST /api/scratch/campaigns/camp1/messages/m1/send-now'] = () =>
+      json({ outcome: { id: 'm2', kind: 'APPROVED', channel: 'WHATSAPP', status: 'SENT', error: null }, message: 'The "approved" WhatsApp was sent.' });
+    mount(meOf({}));
+    expect(await screen.findByTestId('unsent-status-m1')).toHaveTextContent(/^Never sent$/);
+    expect(screen.getByTestId('unsent-m1')).not.toHaveTextContent('NEVER_SENT');
+    fireEvent.click(screen.getByRole('button', { name: 'Send now SC-DIW-000001 APPROVED' }));
+    expect(await screen.findByTestId('resend-confirm')).toHaveTextContent(/This message may already have reached the outlet .*Send again anyway\?/);
+    fireEvent.click(screen.getByRole('button', { name: 'Don’t send' }));
+    await waitFor(() => expect(screen.queryByTestId('resend-confirm')).toBeNull());
+    expect(fetchMock.mock.calls.some((c) => String(c[0]).endsWith('/send-now'))).toBe(false);
+    fireEvent.click(await screen.findByRole('button', { name: 'Send now SC-DIW-000001 APPROVED' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Send again anyway' }));
+    expect(await screen.findByText(/SC-DIW-000001: The "approved" WhatsApp was sent/)).toBeInTheDocument();
+    expect(fetchMock.mock.calls.filter((c) => String(c[0]).endsWith('/send-now'))).toHaveLength(1);
+  });
+
+  it('Send now: no reply ⇒ "It MAY have gone out", never a plain retry prompt', async () => {
+    routes['GET /api/scratch/campaigns/camp1/messages/unsent'] = () => json({ items: [unsentItem({ mayHaveGoneOut: false, status: 'FAILED', error: 'Number blocked' })], truncated: false });
+    routes['POST /api/scratch/campaigns/camp1/messages/m1/send-now'] = () => Promise.reject(new TypeError('Failed to fetch'));
+    mount(meOf({}));
+    expect(await screen.findByTestId('unsent-status-m1')).toHaveTextContent('Failed — Number blocked');
+    fireEvent.click(screen.getByRole('button', { name: 'Send now SC-DIW-000001 APPROVED' }));
+    expect(await screen.findByText(/SC-DIW-000001: we could not confirm whether the message was sent \(no reply from the server\)\. It MAY have gone out/)).toBeInTheDocument();
   });
 });
