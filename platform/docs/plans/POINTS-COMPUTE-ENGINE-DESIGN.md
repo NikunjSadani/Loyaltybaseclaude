@@ -1,6 +1,8 @@
 # Points Compute Engine — Phase 0 Design (platform capability)
 
-> **Status:** DESIGN / Phase 0 — for owner review. No code written yet.
+> **Status:** ✅ in prod. The payment rules in §3e–§3g (KYC gate, strict pay-once, Bajaj client-format payout file)
+> are in prod since `c9967185` (~2026-12-03); Bajaj November 2026 was the first month paid from it. The Phase 0 text
+> below is the original design.
 > **Author aid:** synthesized from three research threads (rules-engine architecture, loyalty/incentive
 > domain modeling, and a grounded codebase-fit pass). Read `[[platform-real-model]]` first — this
 > *re-introduces a compute layer* the platform deliberately dropped in the P4 de-scaffold, so it is
@@ -474,7 +476,9 @@ One payment per period. The engine has three money paths — **in-portal credit*
   not their payment file); the same layout is offered as **"Download working file (internal)"**
   (`GET …/payout-working-file`, kind `points-payout-working`) — for checking only: never a release, no money gates.
 - **Round 3 (owner decisions 2026-12-02):** the payment file is REFUSED while the tracker holds back ANY outlet for a
-  data problem or puts one on the Exceptions sheet (D1) — KYC-withheld outlets are not a block. The Compute page
+  data problem or puts one on the Exceptions sheet (D1) — KYC-withheld outlets are not a block. Since `c9967185` an
+  Exceptions-sheet outlet blocks only if it could lose money (non-zero engine award or an engine ERROR row); zero
+  earners go to the ops notes. The Compute page
   pre-checks it (`POST …/payout-tracker/check`): blockers, data notes (client + internal), the reconciliation
   "Preview ₹X (already excludes ₹Y not payable for KYC) − ₹Z not on the file (…) → file ₹W" (exact: engine payouts are
   whole ₹, so no rounding difference; preview totals count OK rows only, so KYC-withheld ₹ is already outside them on

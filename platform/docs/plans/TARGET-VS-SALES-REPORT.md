@@ -64,8 +64,9 @@ own current assignments; the ASM / SO / ISR columns follow assignments to the ou
 They can differ when reps are assigned by owner / group. Prod check 2026-11-23: every assignment is a direct outlet
 assignment (Bajaj 7,075, Deoleo 3,179; 0 by owner or group), so today they never differ. The About sheet says this.
 
-**Screens:** the Overview card's "Download Target vs Sales (Excel)" (card filters, current month; disabled while the
-card refetches) and, in a progress-band list, "Download Target vs Sales for this bucket (Excel)". The Behind pace /
+**Screens:** the Overview card's "Download Target vs Sales (Excel)" (the card's filters + the month picked in the
+Month picker; disabled while the card refetches — on `develop` since `a7972f72` these filters sit in the Overview's one
+filter bar, Outlet type and Manager labelled "(billing progress)") and, in a progress-band list, "Download Target vs Sales for this bucket (Excel)". The Behind pace /
 Missed target, No target and Not covered lists say a Target vs Sales file isn't available for them and point to
 "Download outlet list (Excel)" (renamed from "Download Excel"). The Reports page clears the preview on any filter or
 period change, shows "For: …" (the card's words) next to Download Excel, and always offers the 7 bucket options. Params are stored RAW and parsed once on

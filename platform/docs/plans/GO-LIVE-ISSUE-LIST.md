@@ -1,7 +1,7 @@
 # Go-Live Issue List — authoritative master tracker (current-status updated 2026-11-21)
 
 > **📍 Current state, in-progress work and owner to-dos live in [`RESUME.md`](RESUME.md) §1, §3, §4 (updated
-> 2026-11-27).** The banner below is a 2026-11-21 snapshot (historical).
+> 2026-12-04).** The banner below is a 2026-11-21 snapshot (historical).
 >
 > **📍 STATE 2026-11-21 (historical):** prod served **`4a48dc0d`** (release 2026-11-20 night, verified 2026-11-21 ~00:20 IST: Visibility Excel redesign + client-admin download, per-client App name — Bajaj "Bajaj Loyalty Club", capture-form GPS fix, WRE over-reversal debt D1/D2 (engine LEGACY), tickets assign/escalate + remarks email, Help UX, visibility review polish, login refresh race fix, least-privilege deployer + keyless `gifsy-ops`; 8 migrations). **Deoleo** live; **Bajaj** live. 2026-11-20 16:20–16:27 UTC: Cloudflare Workers free-plan cap → Error 1027 on all tenants → owner moved to Workers Paid. Next release **`release/2026-11-21`** (visibility integration, area columns in installed-users export + Usage report, Redemption report): full gates green; on staging and real-login verified 2026-11-21 — all pass; **`main` = `develop` = `97332c95`** (release + docs; gates green on push 2026-11-21) — **READY for the owner's prod deploy** (prod stays `4a48dc0d` until the owner runs "Deploy — Production"). Bajaj prod `requireLocation` + `wholesalerPayoutInclActivation` switched ON by the owner 2026-11-21 (read-only verified). Next batch (local only, not pushed): `fix/gps-photo-overlap` + `fix/hydration-418` (done + audited), `feat/require-location-default`, `feat/ticket-remarks-cc`, `feat/request-volume` (in build / fix rounds).
 >
