@@ -4,6 +4,7 @@
 dialog, rep capture sheet/form, media access check, Visibility Excel export. DORMANT unless a client has an enabled guide
 → Deoleo (and any client without a guide) byte-identical (no `guide` key, nothing rendered, export unchanged).
 Base: main `3e6f7931`. Branch `feat/visibility-guide`.
+Status: ✅ in prod (part of `c9967185`, verified ~2026-12-03; first reached `main` at `21f06c16` on 2026-11-30).
 
 ## 0. Owner decisions
 | # | Decision |

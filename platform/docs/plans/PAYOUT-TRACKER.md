@@ -1,6 +1,7 @@
 # Payout tracker — daily client report + Mon–Sat email
 
 **Status:** LIVE on prod since `44341503` (owner-deployed + verified 2026-11-27 22:45 IST; staging since 20:57 IST).
+Recipients editor + Compute payment file (§9a) in prod since `c9967185`.
 Bajaj prod `payoutTracker` setting written 2026-11-27 (358 recipients, 10:00 Mon–Sat); emails start once the Cloud
 Scheduler job `payout-tracker-prod` exists. Current state lives in [`RESUME.md`](RESUME.md) §1. First user: **Bajaj**. Inert for every other tenant (no setting row ⇒ nothing runs).
 Code: `api/src/reports/payout-tracker/` (each file's header comment is the detailed contract).
@@ -64,6 +65,13 @@ Per-tenant `ProgramSetting(clientId, 'payoutTracker')`:
 - Defaults: `sendTimeIst` `10:00`, `days` Mon–Sat (ISO 1–6), `sendOnHolidays` true. Due = today (IST) is a configured
   weekday AND now (IST) ≥ `sendTimeIst`.
 - At most **1,000** distinct to + cc addresses.
+- **Editing To / CC** (in prod since `c9967185`; owner 2026-12-02 "gifsy admin and client admin"): Gifsy console →
+  client → "Daily payout-tracker email" (`GET/PUT /v1/gifsy/clients/:slug/payout-tracker[/recipients]`; PUT =
+  GIFSY_ADMIN only, staff read-only with a tenant grant) and client admin **Settings** (`GET/PUT
+  /v1/admin/payout-tracker[/recipients]`; CLIENT_ADMIN or an assumed Gifsy admin; tenant from the session). Only
+  recipients + cc change; no row → 422 "not set up" (never creates one); every invalid entry listed (400);
+  compare-and-set version → 409 with "Reload and re-apply my changes"; audited. Time, days and on/off stay with Gifsy.
+  The generic settings PUT refuses the `payoutTracker` key.
 
 ## 5. Endpoints, env vars and secrets
 
@@ -150,6 +158,11 @@ payment record. Column meanings for a closed past month: see §3g of the engine 
 Round 3 (2026-12-02): the payment file is refused while any outlet is held back / on the Exceptions sheet (the Compute
 page lists them first); its About sheet uses month-named wording + the real rule versions + a sales-team-as-of note
 (`generateTrackerPack(…, { paymentFile })`); the daily email workbook is unchanged.
+
+`c9967185` (in prod): an Exceptions-sheet outlet blocks the payment file **only if it could lose money** — a non-zero
+engine award or an engine ERROR row. Zero earners (e.g. the 39 SSS_TOT "TOT" outlets no KPI covers) are listed in the
+ops notes instead. First real use: Bajaj November 2026 payout file sent from prod (export
+`cmx76lfsm009501s6pa78cpj1`, ₹12,27,788, 0 per-outlet mismatches).
 
 ## 10. Known traps
 

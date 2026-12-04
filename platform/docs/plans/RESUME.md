@@ -10,8 +10,9 @@
 > [`archive/RESUME-ARCHIVE-2026-11-15.md`](archive/RESUME-ARCHIVE-2026-11-15.md) (the full chronology up to 2026-11-15,
 > incl. the CUTOVER LEDGER #14–#52). **Never trust a SHA written here over `git log` + the serving image (§7).**
 >
-> Last updated: **2026-11-27 ~23:00 IST** (prod = `main` = `develop` = staging = `44341503`, owner-deployed + verified
-> 22:45 IST 27 Nov; Bajaj payout-tracker setting written on prod; scheduler + WhatsApp console steps left — §1, §3, §4, §8).
+> Last updated: **2026-12-04** (prod = `main` = `c9967185`, owner-deployed ~3 Dec + verified; `develop` = staging =
+> `a8f5ceae` (adds the scratch fixes `3df76022`), waiting for ONE batched release after scratch Phase 1b; **prod still exposed to the Cloudflare
+> download-cache leak** until that release — §1, §3, §4, §8).
 
 Multi-tenant FMCG **trade-loyalty** platform. Operator **Gifsy**; live clients **Deoleo** (since July 2026) and
 **Bajaj Consumer Care** (go-live November 2026). Backend `api/` (NestJS + Prisma 7 — owns the DB and ALL business logic)
@@ -20,47 +21,46 @@ work on **`develop`** (auto-deploys to staging); prod ships from **`main`** by a
 
 ---
 
-## 1. Where things stand (2026-11-27 ~23:00 IST)
+## 1. Where things stand (2026-12-04)
 
 | | SHA | Since | Notes |
 |---|---|---|---|
-| **Production** = **`main` = `develop` = staging** | **`44341503`** | 2026-11-27 22:45 IST | Owner-deployed. Verified: api + frontend images `44341503`, 100% traffic on `gifsy-api-00106-6sj`; migrate exec `gifsy-migrate-stqql` applied `20261127100000_payout_tracker_report_runs`; `PAYOUT_TRACKER_EMAIL_LIVE=true` on `gifsy-api`; 0 ERROR logs after deploy; Bajaj + Deoleo `/login` 200. Staging verified serving it 20:57 IST. |
-| Previous prod | `fe7900af` ("Release 3" = release/next5 + next6 + next7) | 2026-11-26 ~19:20 IST | Rollback target (leaves the additive `tenant_report_runs` table — harmless). Since `763e463b`: migrations `20261125100000` … `20261126140000` (8); any 2026-11-25 intermediate prod deploys are not recorded. Release log in [`../DOCS-INDEX.md`](../DOCS-INDEX.md) |
+| **Production** = **`main`** | **`c9967185`** | ~2026-12-03 (owner-deployed) | Verified: api + frontend images `c9967185`, revisions `gifsy-api-00111-q88` / `gifsy-frontend-00100-bfh` at 100%. No migrations ran in this deploy (the 6 migrations in `06c6e484..c9967185` were already applied by an earlier, unrecorded deploy — see the release log). |
+| **`develop`** | **`a8f5ceae`** | 2026-12-04 | `763bcd9b` was staging-verified 2026-12-04; `a8f5ceae` (scratch fixes `3df76022` + migration `20261204100000_scratch_request_keys`) pushed after — check the serving image (§7). | **NOT on prod.** Waits for ONE batched release (owner 2026-12-04) — see "Next release" below. |
+| Previous prod (last recorded) | `06c6e484` | 2026-11-30 (verified ~13:30 IST) | `main` was also pushed to `21f06c16` (30 Nov) and `5b1eee02` (1 Dec); whether/when those were deployed is not recorded. Release log in [`../DOCS-INDEX.md`](../DOCS-INDEX.md). |
 
-**Prod Bajaj payout tracker setting — WRITTEN 2026-11-27 ~23:00 IST** (owner-approved; job `bajaj-prod-vis-verify` exec
-`w49s6`; backup = no prior row): `program_settings` bajaj / `payoutTracker` = enabled, 358 recipients (unique, well-formed;
-domains bajajconsumer.com + banjaras.co.in), 10:00 IST, days 1–6, sendOnHolidays true. Emails start only once the Cloud
-Scheduler job exists (step 3 below).
+**Shipped in `c9967185` — Points-engine payment work for Bajaj** (→ [`POINTS-COMPUTE-ENGINE-DESIGN.md`](POINTS-COMPUTE-ENGINE-DESIGN.md) §3e–§3g, [`PAYOUT-TRACKER.md`](PAYOUT-TRACKER.md) §9a):
+- ⚠️ Platform-wide, always on: the engine pays **KYC-approved outlets only**; held-back outlets are lost for that month.
+- **STRICT one payment per month per period.** The only correction is a Gifsy-admin void
+  (`POST /v1/admin/points-compute/releases/:id/void`). A file release stays **PENDING until its export is READY**.
+- Held-back outlets from the data check **block the payment-file download** (pre-check
+  `POST /v1/admin/points-compute/payout-tracker/check`). An outlet on the Exceptions sheet blocks only if it could lose
+  money (non-zero award or an engine ERROR row) — `c9967185`; the 39 SSS_TOT "TOT" outlets no longer block.
+- Compute → **"Download payout report"** for Bajaj = the client-format tracker workbook. The old generic layout is
+  **"Download working file (internal)"**.
+- Same range also brought: daily tracker email To/CC editor (Gifsy console + client admin Settings), one shared Month
+  picker on every admin dashboard, Visibility Guide, fulfilment sheet v2 + POD uploads, scheme copy, fund UTR optional,
+  scratch-card Phase 1a code (dormant on prod: flag off, edge worker not deployed). Detail: release log.
 
-**Shipped in `44341503` (`fe7900af..44341503`, all gates green):**
-- `7cad7a6c` **Catalogue fix** (platform-wide, owner-approved 2026-11-27): partner Rewards + sales Catalogue load every
-  page (they asked for one page of 20, sorted by points, so on Bajaj prod the 20 "choose an amount" vouchers hid every
-  physical gift); a failed load shows "Couldn't load…" + Retry; admin Gifts pages through all items; id tiebreak on
-  catalogue ordering. Staging verified 21/21 items.
-- `43179f71` + `03895e46` + `ca2b03dc` + `44341503` **Bajaj Payout Tracker** — daily outlet-level payout report + email
-  Mon–Sat 10:00 IST, tenant-scoped, inert unless the tenant has a `payoutTracker` ProgramSetting (Deoleo none);
-  KYC-currently-approved outlets only; errored outlets held back with a client note; recipients batched ≤ 50 per email
-  with per-batch progress so retries never re-send; prod `deploy.yml` sets `PAYOUT_TRACKER_EMAIL_LIVE=true`. New
-  migration `20261127100000_payout_tracker_report_runs`. → [`PAYOUT-TRACKER.md`](PAYOUT-TRACKER.md)
-- `03895e46` **Per-tenant WhatsApp variable order** (⚠️ PLATFORM-WIDE, owner-approved in-session 2026-11-27; inert unless
-  set): optional `whatsappVariables` per event in the notification-templates config (Gifsy console → Notification
-  templates); an invalid stored override blocks that send loudly. For Bajaj's 4-variable `bajaj_loyalty_points`.
-  → [`BAJAJ-CUSTOMIZATIONS.md`](BAJAJ-CUSTOMIZATIONS.md) §16
+**Bajaj November 2026 payout file** sent to the client from prod: export `cmx76lfsm009501s6pa78cpj1`, total ₹12,27,788;
+checked — 0 per-outlet mismatches.
 
-**Staging test 2026-11-27 (payout tracker):** first run answered "already-done" (an earlier old-code run row was SENT);
-owner approved clearing that one staging row (backup printed, 1 deleted) → re-run SENT on the new code. The email said
-"sales up to 18 Nov" because staging's latest Bajaj sales file (applied 25 Nov) only reaches 18 Nov — expected; prod
-has the 27-Nov file → "26 Nov".
+**Next release (develop `a8f5ceae`, owner decision 2026-12-04):** release develop as ONE batch once scratch-card Phase 1b
+is finished (Pladis UAT + its pending fixes). No cherry-pick release. The batch contains:
+- Scratch Phase 1b — `552ab78f`, `0f95794b`, `d06ee1b2`; migrations `20261203100000_scratch_payout_export_card_utr`,
+  `20261203120000_scratch_cards_paid_utr_idx`, `20261204100000_scratch_request_keys` (with the 2026-12-04 fixes `3df76022`). → [`SCRATCH-CARD-MODULE-PLAN.md`](SCRATCH-CARD-MODULE-PLAN.md)
+- 🚨 `19d8f279` **Cloudflare fix** — API responses default to `private, no-store` (§8). Prod stays exposed until this ships.
+- `29d6d8ee` / `dba638f2` / `4413a50e` **Off-portal upload preview**: "TDS for this file" tile + "Download rows to fix
+  (Excel)" (⚠️ platform-wide, owner-approved 2026-12-03). → [`OFF-PORTAL-PAYMENTS-DESIGN.md`](OFF-PORTAL-PAYMENTS-DESIGN.md)
+- `a7972f72` / `308b6f1a` / `763bcd9b` **Dashboards** (⚠️ platform-wide, owner-approved 2026-12-04): Overview = one
+  filter bar; Outlet type filter on KYC + Program Health. → [`BAJAJ-GO-LIVE-DECISIONS-LOG.md`](BAJAJ-GO-LIVE-DECISIONS-LOG.md) §7b
+- `5410aee9` + `8803d800` cancel out (Unnati TOTAL change made and reverted) — no net change.
 
-**Go-live steps after the prod deploy (owner-gated, in order):** (1) ✅ DONE prod serves `44341503` + migration
-`20261127100000` applied (§7); (2) ✅ DONE prod ProgramSetting write `bajaj / payoutTracker`
-{enabled, 358 recipients, `sendTimeIst` 10:00, Mon–Sat, `sendOnHolidays` true} — backup printed, guarded `gifsy_prod`;
-(3) ⏳ owner creates Cloud Scheduler `payout-tracker-prod` `*/15 9-21 * * 1-6` Asia/Kolkata, POST with
-`REPORTS_RUN_SECRET`; (4) owner sets the Bajaj WhatsApp templates in the console: points `bajaj_loyalty_points` vars
-[ownerName, pointsCredited, redeemableBalance, dateCredited]; payout `bajaj_payout_loyalty`. **First automatic email
-target: Sat 28 Nov 10:00 IST.** Runbook: `PAYOUT-TRACKER.md` §8.
+**Prod Bajaj payout tracker setting** (written 2026-11-27, owner-approved): `bajaj / payoutTracker` = enabled, 10:00 IST,
+Mon–Sat, sendOnHolidays true; recipients now editable in the Gifsy console and on client admin Settings. Emails need
+the Cloud Scheduler job `payout-tracker-prod` (§4 item 0b). Runbook: `PAYOUT-TRACKER.md` §8.
 
-Earlier releases (2026-11-15 → 2026-11-26) — contents, migrations and verification are in the release log in
+Earlier releases — contents, migrations and verification are in the release log in
 [`../DOCS-INDEX.md`](../DOCS-INDEX.md); the long per-release write-ups that used to sit here are in git history
 (`git show 44341503:platform/docs/plans/RESUME.md`) and in each feature's own doc. Still-relevant facts from them are
 kept in §4 (owner queue) and §8 (traps).
@@ -69,29 +69,44 @@ kept in §4 (owner queue) and §8 (traps).
 
 - **Deoleo** (`deoleo`; hosts `deoleo.gifsy.in`, `deoleoloyalty.gifsy.in`) — live since July 2026 (tenant created 2026-07-01). Must stay
   **byte-identical** for every Bajaj-driven change unless the owner approved a platform-wide change.
-  TDS method: GROSS_UP everywhere (₹0 withheld). Reversal engine: the LEGACY engine was retired for every tenant
+  TDS method: GROSS_UP everywhere (₹0 withheld; no `tdsPolicy` row → default 194C + gross-up). Off-portal upload done
+  (1,054 incentive rows, ₹11,68,817, payments 20–23 Nov). September visibility batch `CB-2026-09-001` (6 rows, ₹12,000,
+  paid inside October) CANCELLED by the owner 2026-12-03. Fund reconciliation: no opening balance yet (§4 item 0d).
+  Reversal engine: the LEGACY engine was retired for every tenant
   (owner 2026-11-21, platform-wide, approved; shipped in release/next2, prod 2026-11-22). Deoleo had nothing to backfill (98 wallets, zero wallet transactions — prod dry run 2026-11-21).
 - **Bajaj** (`bajaj`; prod hosts `bajajloyalty.gifsy.in` + `bajaj.gifsy.in`; staging `uat-bajaj.gifsy.in`) — prod data
   imported and verified 2026-11-12/13 (outlets/KYC/docs, visibility, wholesaler points, payout history, partial vendor
   TDS, targets + achievements Apr 2025 → Oct 2026): [`BAJAJ-PROD-OUTLET-IMPORT.md`](BAJAJ-PROD-OUTLET-IMPORT.md).
-  **November 2026 sales applied on prod 2026-11-15** via Sales Import and verified per outlet (6,452 records); the month
-  is **OPEN**. Customisations: [`BAJAJ-CUSTOMIZATIONS.md`](BAJAJ-CUSTOMIZATIONS.md); decisions:
+  **November 2026:** sales applied on prod via Sales Import; the November payout file was built on prod (needs the
+  month CLOSED in Sales Import) and sent to the client (§1). BSC points credit for November is NOT done yet (§4). Customisations: [`BAJAJ-CUSTOMIZATIONS.md`](BAJAJ-CUSTOMIZATIONS.md); decisions:
   [`BAJAJ-GO-LIVE-DECISIONS-LOG.md`](BAJAJ-GO-LIVE-DECISIONS-LOG.md); prod set-up: [`BAJAJ-PROD-GO-LIVE-CHECKLIST.md`](BAJAJ-PROD-GO-LIVE-CHECKLIST.md).
 
 ## 3. In progress (not on prod — do not describe as shipped)
 
 | Work | Branch / worktree | State | Read |
 |---|---|---|---|
-| **Hide achievement-only KPIs** (case KPIs BSC / FB1 / FB2 Cases, `KpiDef.achievementOnly`) from sales / partner screens + offers — ⚠️ PLATFORM-WIDE helper, owner-approved | `feat/payout-tracker` (worktree `rel-next5`), **uncommitted** | Built; independent audit found 9 defects — fixes in progress | this row |
-| **Target "to go" display rules** (same branch): ₹ and counts whole; volumes 1 decimal; target / "to go" = exact gap rounded up (owner reconfirmed 27 Nov: keep the exact gap even when it differs from shown target − achieved); achieved exact once met, with "✓ Achieved · +X over"; charts short (₹5.2K) only; % floored; "No sales yet"; group totals count targeted outlets only | `feat/payout-tracker` (`rel-next5`), **uncommitted** | Same audit / fix round | this row |
-| **Scratch cards module** (Pladis `pladisindia`; tenant-scoped, flag `scratchCards`) — Phase 1a + 1b | merged into `develop`; worktree `scratch-cards` (`feat/scratch-cards`) | **Staging only** (`caa6611c`, 2026-12-03); NOT on prod, edge worker NOT deployed. Money path + role rules tested on staging (much of it via API calls, not the screens); **screen-driven pass of every page × role + independent UI/UX review + dual audit DONE 2026-12-04; fixes PUSHED + LIVE ON STAGING `a8f5ceae` (2026-12-04; full gates 11,701 api tests; migration `20261204100000_scratch_request_keys` applied by gifsy-migrate-staging). Staging-verified: card-create same key ×2 concurrent ⇒ 1 batch (pool +1), repeat ⇒ alreadyCreated, different lines ⇒ 409; outlet reveal same key ⇒ same card, other key ⇒ none, bad key ⇒ 400; 375 px ZNM pages 0 elements past the edge (dashboard was 40); dashboard amber "Redemptions to check" + Transactions "Flagged to check only"; Enter works on redeem; "Verified" label; success box in view; Gifsy header shows Pladis India**. Then Pladis UAT (waiting on their inputs) → prod (owner go) | `SCRATCH-CARD-MODULE-PLAN.md` RESUME row (+ `SCRATCH-RELEASE-NOTES.md` for release) |
+| **Hide achievement-only KPIs** (case KPIs BSC / FB1 / FB2 Cases, `KpiDef.achievementOnly`) from sales / partner screens + offers — ⚠️ PLATFORM-WIDE helper, owner-approved | `feat/payout-tracker` (worktree `rel-next5`), **uncommitted** | Built; audit fixes were in progress on 2026-11-27. No commit for it found in git on 2026-12-04 — status unknown, check the worktree | this row |
+| **Scratch cards module** (Pladis `pladisindia`; tenant-scoped, flag `scratchCards`) — Phase 1b | merged into `develop`; worktree `scratch-cards` (`feat/scratch-cards`) | Phase 1a code is on prod (`c9967185`) but dormant (flag off, edge worker NOT deployed). Phase 1b + the 2026-12-04 screen-pass / UI-UX / dual-audit fixes (`3df76022`, migration `20261204100000_scratch_request_keys`) on **staging only** (`develop`), staging-verified 2026-12-04 (request-key retries, 375 px phone layout, flag wording); + outlet page shows what was paid (2026-12-04). Then Pladis UAT (waiting on their inputs) → the batched release (§1) | `SCRATCH-CARD-MODULE-PLAN.md` RESUME row (+ `SCRATCH-RELEASE-NOTES.md` for release) |
 | **MSG91 webhook "Add Condition"** (receive only portal reports) | — | Owner deferred 2026-11-19. ⚠️ Can't simply filter on `crqid`: scheme sends and some untracked paths carry none (their reports would be lost). Needs a design. | this row |
 
-Everything listed here on 2026-11-24 (delivery address on the fulfilment sheet etc.) shipped in `fe7900af`.
+Everything listed here on 2026-11-24 (delivery address on the fulfilment sheet etc.) shipped in `fe7900af`; the target
+"to go" display rules listed on 2026-11-27 shipped in `06c6e484`.
 
 ## 4. What's next / waiting on the owner
 
-0. **Payout-tracker go-live steps 3–4** (§1: owner creates the prod scheduler; Bajaj WhatsApp in the console). First email Sat 28 Nov 10:00 IST — verify the run row + delivery that morning.
+0. 🚨 **Cloudflare download-cache leak — PROD STILL EXPOSED** (§8). The code fix `19d8f279` ships with the next batched
+   release. Independent of that, the owner can do now: Cloudflare zone Cache Rule "bypass cache for `/api/*`" + Purge
+   Everything (pending).
+0a. **Next prod release = develop as ONE batch** after scratch Phase 1b is finished (Pladis UAT + its pending fixes) —
+   owner decision 2026-12-04; no cherry-pick release (§1).
+0b. **Payout-tracker go-live steps 3–4** (owner creates the prod scheduler `payout-tracker-prod`; Bajaj WhatsApp
+   templates in the console) — status not re-recorded here since 2026-11-27; check before relying on it.
+0c. **Bajaj December points rules (do in this order):** first finish November (BSC points credit not done yet). Only
+   then publish December versions of the 4 SAMT rules WITH the visibility gate, effective 2026-12-01. The SAMT rules
+   have had no visibility gate since 1 Nov. Publishing earlier would archive November's versions. Unnati TOTAL rule
+   v5 (= v3) on prod is the only rule that reads visibility.
+0d. **Deoleo fund reconciliation:** no opening balance and no receipts yet → low-balance e-mails are paused until an
+   opening balance exists. The opening date must be **on or before 1 Sep 2026**, or Aug–Oct payouts drop out.
 1. **Open owner decisions (2026-11-27):**
    - KYC business-document change — estimate only so far.
    - October cases for the Oct–Dec (Q3) consistency bonus.
@@ -101,8 +116,8 @@ Everything listed here on 2026-11-24 (delivery address on the fulfilment sheet e
    - Test outlet `11111111`.
    - WhatsApp number formatting (`12535` vs `12,535`).
    - Disable the staging legacy KPIs.
-   - Excel / email formatting request (coloured header sections + conditional formatting on summary values) — **not
-     started**.
+   - Excel / email formatting request (coloured header sections + conditional formatting on summary values) — tracker
+     workbook part shipped in `06c6e484` (`dbc30731`); check with the owner whether anything else was meant.
 2. **Added 2026-11-24 (still open unless the owner says otherwise):**
    - **Fund reconciliation data per client**: opening balance + as-of date, agency fee (% or flat), discount per voucher
      item, low-balance threshold + recipients (Gifsy console → client → Fund); and whether to switch client alert
@@ -119,7 +134,8 @@ Everything listed here on 2026-11-24 (delivery address on the fulfilment sheet e
    the default `{SEC_194C, GROSS_UP}` (`api/src/tenant/tenant-settings.service.ts`). Owner to confirm on Gifsy → TDS
    Treatment. (Not re-checked since 2026-11-24.)
 4. **Bajaj points (November onward):** rules spec [`BAJAJ-POINTS-RULES-SPEC.md`](BAJAJ-POINTS-RULES-SPEC.md); engine
-   first live month = `2026-11` on prod + staging. Do not close November or credit points without the owner.
+   first live month = `2026-11` on prod + staging. November payout file sent (§1); November BSC points credit still to
+   do — never credit points without the owner.
    **Never run a points compute for Apr 2025 – Oct 2026** (imported, paid by the vendor).
 5. **SAMT ADHO / NON ADHO split** (Bajaj RLP card: Total ≠ ADHO + NON ADHO): Bajaj to re-send SAMT targets with the
    split → widen ADHO applies-to on BOTH the KpiDef and the sales KPI definition to Unnati + SAMT (staging first) →
@@ -205,7 +221,9 @@ Detailed runbooks: [`runbooks/PROD-CUTOVER-RECORD.md`](runbooks/PROD-CUTOVER-REC
 
 ## 8. Known traps (read before touching the area)
 
-**🚨 Cloudflare edge-cached API downloads (found 2026-12-03, staging screen pass)**
+**🚨 Cloudflare edge-cached API downloads (found 2026-12-03, staging screen pass) — ⚠️ PROD STILL EXPOSED**
+- Status 2026-12-04: the code fix `19d8f279` is on `develop` / staging only. Prod (`c9967185`) gets it with the next
+  batched release (§1). The owner's Cloudflare cache rule + purge is still pending and can be done now, independently.
 - API responses had NO `Cache-Control`, so Cloudflare applied its defaults to any `/api/…` URL ending in a
   "static" extension (`.xlsx`, `.csv`): stored at the EDGE for 4 h keyed by URL only and served to the next caller
   **without a login** (`CF-Cache-Status: HIT` on an anonymous curl of the Pladis redemption-history Excel), and told
@@ -261,7 +279,14 @@ Detailed runbooks: [`runbooks/PROD-CUTOVER-RECORD.md`](runbooks/PROD-CUTOVER-REC
 - `CreditPayoutEntry.outletId` is the outlet **CODE** (no FK); the frontend's `outletId` is the Outlet **CUID**.
 - A paid `PayoutTransaction` is `status='SUCCESS'` (no `PAID` in that enum).
 - A partner's Wallet row is created only at KYC approval — pre-KYC point paths must upsert.
-- Absent `tdsPolicy` → `{SEC_194C, GROSS_UP}`; a malformed one throws (fail-closed).
+- Absent `tdsPolicy` → `{SEC_194C, GROSS_UP}`; a malformed one throws (fail-closed). **Deoleo has no `tdsPolicy` row**
+  → 194C + gross-up, so any off-portal VISIBILITY rows for Deoleo would be refused (gross-up 194C must go through the portal).
+- **Points engine pays once per month per period** (since `c9967185`). Released by mistake → only a Gifsy-admin void
+  fixes it. Outlets held back (KYC not approved) are lost for that month.
+- **Stale pending payouts — process only (owner DECLINED system safeguards, 2026-12-03/04):** never fold an unpaid
+  month into the next month's amount; at month-end check Status → Pending; bank-file every field of a batch.
+- **Bajaj points-rule versions:** publishing a new version archives the current one — never publish December rule
+  versions before November is final (§4 item 0c).
 - Points and ₹ payouts are credited in **whole units**, rounded half-up once.
 - 8 Bajaj wallets are intentionally negative (sales returns); the interim rule refuses points reversals on wallets with debt.
 - Liability on dashboards (since `4a48dc0d`) = Σ **positive** balances; "points owed" = how far

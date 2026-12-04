@@ -1,6 +1,6 @@
 # KYC — Government Registration Document (per-tenant) — FINAL DESIGN
 
-Status: FINAL (owner sign-off on all 20 design questions, 2026-11-28; 5 design consequences in §14 pending owner
+Status: ✅ in prod since `06c6e484` (2026-11-30). Design: FINAL (owner sign-off on all 20 design questions, 2026-11-28; 5 design consequences in §14 pending owner
 confirmation). Base: prod `44341503`. This is the single spec the build lanes code against.
 
 Classification: **TENANT-SCOPED behaviour** behind a per-tenant flag (default OFF; Deoleo byte-identical when OFF) +

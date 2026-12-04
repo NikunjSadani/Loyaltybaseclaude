@@ -26,6 +26,17 @@ transaction under a client advisory lock (re-analysed inside), audit row. Void: 
 consumer ignores a void row (fund shows it returned). Register list / export: that admin or the client's CLIENT_ADMIN
 (phone / PAN / bank / UPI masked for anyone but a Gifsy admin; never logged).
 
+**Upload preview helpers** (`29d6d8ee`, `dba638f2`, `4413a50e` — on `develop`/staging, ships with the next batched
+release; display/download only, no data or TDS change):
+- **"TDS for this file"** tile (replaces the fixed "Visibility TDS for this client" tile): one line per payment type +
+  treatment among the rows that will be recorded (rows, total, plain-words treatment from each row's server-resolved
+  section / method). 194C no-PAN rows get their own line: "recovered, not a shortfall".
+- **"Download rows to fix (Excel)"**, built in the browser (nothing sent or stored). Sheet 1 = the refused rows copied
+  cell-for-cell from the chosen file + a last column **"Problem (ignored on upload)"** → fix and re-upload as-is (the
+  server ignores the extra column; round trip verified on staging). Sheet 2 = every warning row with its note. Refused
+  if the file changed since the preview (sha256 check). A warnings-only file shows **"Download warning rows"**. A row
+  the preview reported but the file lacks is listed with its Outlet ID (never dropped silently).
+
 ## TDS treatment (what the code does)
 - **194R** (incentive; visibility when the client's visibility section is 194R): counted in the yearly base by
   PAYMENT DATE (cash → cash, gift → non-cash, visibility cash → visibility). The DEDUCT engine counts them for the
@@ -34,7 +45,11 @@ consumer ignores a void row (fund shows it returned). Register list / export: th
 - **194C** (visibility of a 194C client): only allowed on **DEDUCT** clients. Counted by payout PERIOD; the engine
   counts them for the threshold only (PAN), the 194C report shows the shortfall. Without a PAN: 194C no-PAN is never
   withheld — the outlet's next portal payment records the client recovery on portal + off-portal (not a shortfall).
-- A **GROSS-UP 194C client's** visibility rows are **refused** (whole file, rows listed).
+- A **GROSS-UP 194C client's** visibility rows are **refused** (whole file, rows listed). A client with NO `tdsPolicy`
+  row resolves to 194C + gross-up, so its visibility rows are refused too (Deoleo today).
+- **"TDS method not yet recorded"** (`d06ee1b2`, develop/staging only, for scratch-card prize rows): `tdsMethodology`
+  NULL is allowed only for 194R + INCENTIVE + CASH. Such rows count in the 194R base / threshold; the 194C report fails
+  closed on one. Detail: `SCRATCH-CARD-MODULE-DESIGN.md` §6A.4.
 
 ## Owner decisions
 | Date | Decision |
@@ -48,3 +63,4 @@ consumer ignores a void row (fund shows it returned). Register list / export: th
 | 2026-11-26 | **Off-portal GIFTS carry NO agency fee** in Fund Reconciliation (charged at face value; the line shows the note "No agency fee — gift"). Cash off-portal payments are charged face + agency fee like any payout. |
 | 2026-11-26 | 194C GROSS-UP payouts are always made through the portal itself. |
 | 2026-11-26 | **Off-portal files must NOT contain 194C GROSS-UP payments** (visibility under a gross-up client): the upload REFUSES the whole file — "Visibility payouts for this client (194C, TDS paid on top) must be paid through the portal's payout flow, not recorded as off-portal. Rows: …". This replaces the earlier idea of invoicing off-portal 194C gross-up TDS at recording (removed after the re-audit). |
+| 2026-12-03 | ⚠️ Platform-wide, approved in session: the preview tile shows **TDS for THIS file** (not the client's visibility setting — it confused an incentive-only upload), and the preview offers **"Download rows to fix (Excel)"** (fix and re-upload as-is). Display/download only. |
