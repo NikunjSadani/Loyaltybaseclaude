@@ -144,6 +144,15 @@ describe('Program Health — outlet type filter', () => {
     await waitFor(() => expect(screen.getAllByTestId('not-outlet-type-scoped-note')).toHaveLength(6));
   });
 
+  it('OT8: partner-totals note only while a type is selected (audit 2026-12-04)', async () => {
+    mockOk(PH);
+    render(<ProgramHealthPage />);
+    await screen.findByTestId('program-health-dashboard');
+    expect(screen.queryByTestId('partner-totals-note')).not.toBeInTheDocument();
+    fireEvent.change(await screen.findByTestId('ph-outlet-type-filter'), { target: { value: 'WHOLESALER' } });
+    expect(await screen.findByTestId('partner-totals-note')).toHaveTextContent(/counts under each type/);
+  });
+
   it('OT5: a ?outletType= link is sent on the FIRST load', async () => {
     window.history.replaceState(null, '', '/admin/dashboards/program-health?outletType=WHOLESALER');
     const fn = mockOk(PH);
@@ -209,6 +218,15 @@ describe('KYC — outlet type filter', () => {
     expect(screen.queryByTestId('not-outlet-type-scoped-note')).not.toBeInTheDocument();
     fireEvent.change(await screen.findByTestId('kyc-outlet-type-filter'), { target: { value: 'WHOLESALER' } });
     await waitFor(() => expect(screen.getAllByTestId('not-outlet-type-scoped-note')).toHaveLength(2));
+  });
+
+  it('KOT5: partner-totals note (re-upload rate + rejection reasons) only while a type is selected', async () => {
+    mockOk(KYC);
+    render(<KycDashboardPage />);
+    await screen.findByTestId('kyc-dashboard');
+    expect(screen.queryByTestId('partner-totals-note')).not.toBeInTheDocument();
+    fireEvent.change(await screen.findByTestId('kyc-outlet-type-filter'), { target: { value: 'WHOLESALER' } });
+    expect(await screen.findByTestId('partner-totals-note')).toHaveTextContent(/Re-upload rate and rejection reasons/);
   });
 
   it('KOT4: a type with no addressable outlets → the empty note names the outlet type', async () => {

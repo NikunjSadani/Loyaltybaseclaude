@@ -99,3 +99,17 @@ export function NotOutletTypeScopedNote({ className = '' }: { className?: string
     </p>
   );
 }
+
+/**
+ * Shown while an outlet type is selected (audit 2026-12-04): partner-level figures (points, liability, redemptions,
+ * re-uploads, rejections …) count a partner that owns outlets of several types under EACH of those types — the same
+ * rule as the Program filter — so per-type figures can add up to more than the all-types total.
+ */
+export function PartnerTotalsNote({ what, className = '' }: { what: string; className?: string }) {
+  return (
+    <p data-testid="partner-totals-note" className={`w-full text-right text-[11px] text-amber-700 ${className}`}>
+      {what} are partner totals: a partner with outlets of several types counts under each type, so per-type figures can
+      add up to more than the total.
+    </p>
+  );
+}

@@ -33,7 +33,7 @@ import { ProgramFilter, TenantWideNote } from '@/components/admin/dashboard/Prog
 import { ALL_TIME, dashboardMonthLabel, useDashboardMonth, withMonthParam } from '@/lib/dashboard-month';
 import { MonthPicker, MonthlyCardNote, SnapshotTag } from '@/components/admin/dashboard/MonthPicker';
 import { isNotOutletTypeScoped, useDashboardOutletType, withOutletTypeParam } from '@/lib/dashboard-outlet-type';
-import { NotOutletTypeScopedNote, OutletTypeFilter } from '@/components/admin/dashboard/OutletTypeFilter';
+import { NotOutletTypeScopedNote, OutletTypeFilter, PartnerTotalsNote } from '@/components/admin/dashboard/OutletTypeFilter';
 
 const DARK_NAVY = '#1A1A2E';
 
@@ -343,6 +343,7 @@ export default function AdminProgramHealthDashboardPage() {
         droppedMonth={monthState.droppedMonth}
         onDismissDropped={monthState.dismissDropped}
       />
+      {outletType && <PartnerTotalsNote what="Points, liability, points owed, expiring points and redemptions" />}
     </div>
   );
 

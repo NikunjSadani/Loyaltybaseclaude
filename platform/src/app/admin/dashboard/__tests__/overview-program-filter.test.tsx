@@ -327,6 +327,12 @@ describe('Admin Overview — ONE filter bar + layout (owner 2026-12-04, option A
     fireEvent.change(screen.getByTestId('overview-program-filter'), { target: { value: 'Gold' } });
     await waitFor(() => expect(screen.queryByTestId('kpis-filter-scope-note')).not.toBeInTheDocument());
     expect(screen.queryByTestId('payout-filter-scope-note')).not.toBeInTheDocument();
+
+    // Program + outlet type → the tiles follow the program, so the note names it instead of "Whole client" (audit).
+    fireEvent.change(await screen.findByTestId('billing-outlet-type'), { target: { value: 'RETAIL' } });
+    expect(await screen.findByTestId('kpis-filter-scope-note')).toHaveTextContent(
+      'All outlet types and managers in Gold — the Outlet type / Manager filters apply to Monthly billing progress only',
+    );
   });
 
   it('OV-F4: order — filter bar, then billing progress, then Key metrics, then Payout summary (last)', async () => {

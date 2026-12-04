@@ -21,7 +21,7 @@ import { ProgramFilter } from '@/components/admin/dashboard/ProgramFilter';
 import { ALL_TIME, dashboardMonthLabel, useDashboardMonth, withMonthParam } from '@/lib/dashboard-month';
 import { MonthPicker, SnapshotTag } from '@/components/admin/dashboard/MonthPicker';
 import { isNotOutletTypeScoped, useDashboardOutletType, withOutletTypeParam } from '@/lib/dashboard-outlet-type';
-import { NotOutletTypeScopedNote, OutletTypeFilter } from '@/components/admin/dashboard/OutletTypeFilter';
+import { NotOutletTypeScopedNote, OutletTypeFilter, PartnerTotalsNote } from '@/components/admin/dashboard/OutletTypeFilter';
 
 // Dashboard month (owner 2026-12-02 — ONE Month picker next to the Program filter; default the current IST month):
 //  - follows the month: SLA averages / compliance / sample (KYCs APPROVED in the month), top rejection reasons
@@ -246,6 +246,9 @@ export default function AdminKycDashboardPage() {
   const { month, ready: monthReady, setMonth } = monthState;
   // The month the data ON SCREEN was fetched for (labels never follow the picker ahead of the numbers).
   const [dataMonth, setDataMonth] = useState<string>(month);
+  // The filters the numbers ON SCREEN were fetched for (audit 2026-12-04: the empty state must not use the picker's
+  // new value while the old numbers are still shown during a refetch).
+  const [dataFilters, setDataFilters] = useState<{ programName: string; outletType: string }>({ programName: '', outletType: '' });
   // Outlet type filter ('' = All outlet types → no param). Options from the response's availableOutletTypes;
   // the last-known list is kept across a failed refetch.
   const outletTypeState = useDashboardOutletType();
@@ -285,6 +288,7 @@ export default function AdminKycDashboardPage() {
         if (!reconcileOutletType(outletType, outletTypes)) { dropped = true; return; }
         setData(payload);
         setDataMonth(payload.monthFilter?.month ?? month);
+        setDataFilters({ programName: programName ?? '', outletType: outletType ?? '' });
       })
       .catch((err: unknown) => {
         if (cancelled) return;
@@ -344,6 +348,7 @@ export default function AdminKycDashboardPage() {
         droppedMonth={monthState.droppedMonth}
         onDismissDropped={monthState.dismissDropped}
       />
+      {outletType && <PartnerTotalsNote what="Re-upload rate and rejection reasons" />}
     </div>
   );
   const periodLabel = dashboardMonthLabel(dataMonth);
@@ -402,7 +407,7 @@ export default function AdminKycDashboardPage() {
   // Not-split-by-outlet-type label for a section the backend could not scope (only while a type is selected).
   const nts = (key: string) => isNotOutletTypeScoped(outletType, data.notOutletTypeScoped, key);
 
-  if ((programName || outletType) && universe.addressableOutlets === 0) {
+  if ((dataFilters.programName || dataFilters.outletType) && universe.addressableOutlets === 0) {
     return (
       <div className="space-y-6" data-testid="kyc-dashboard">
         <div className="flex flex-wrap items-end justify-between gap-2">

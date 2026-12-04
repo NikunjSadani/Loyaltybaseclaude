@@ -226,7 +226,10 @@ export default function DashboardPage() {
     }
   }, []);
   const billingScoped = !!(outletType || managerId);
-  const scopeNoteText = 'Whole client — the Outlet type / Manager filters apply to Monthly billing progress only';
+  // Audit 2026-12-04: the tiles DO follow the Program filter — say so instead of "Whole client" when one is set.
+  const scopeNoteText = program
+    ? `All outlet types and managers in ${program} — the Outlet type / Manager filters apply to Monthly billing progress only`
+    : 'Whole client — the Outlet type / Manager filters apply to Monthly billing progress only';
 
   return (
     <div className="space-y-5 fade-in">

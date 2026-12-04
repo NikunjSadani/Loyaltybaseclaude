@@ -330,12 +330,12 @@ export function BillingScopeFilters({
   }, [options.managers]);
   if (options.outletTypes.length === 0 && options.managers.length === 0) return null;
 
-  const selectCls = 'min-w-0 max-w-full border border-gray-200 rounded-lg px-3 py-1.5 text-sm text-gray-800 bg-white focus:outline-none focus:border-[var(--brand-primary)]';
+  const selectCls = 'w-full sm:w-auto min-w-0 max-w-full border border-gray-200 rounded-lg px-3 py-1.5 text-sm text-gray-800 bg-white focus:outline-none focus:border-[var(--brand-primary)]';
   const hint = <span className="font-normal text-gray-400">(billing progress)</span>;
   return (
     <>
       {options.outletTypes.length > 0 && (
-        <div className="flex items-center gap-2 min-w-0 max-w-full">
+        <div className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-2 min-w-0 w-full sm:w-auto">
           <label htmlFor="billing-outlet-type" className="text-xs font-medium text-gray-500 shrink-0">
             Outlet type {hint}
           </label>
@@ -347,12 +347,13 @@ export function BillingScopeFilters({
             onChange={(e) => onOutletTypeChange(e.target.value)}
           >
             <option value="">All outlet types</option>
+            {outletType && !options.outletTypes.includes(outletType) && <option value={outletType}>{outletType} (no longer listed)</option>}
             {options.outletTypes.map((t) => <option key={t} value={t}>{t}</option>)}
           </select>
         </div>
       )}
       {options.managers.length > 0 && (
-        <div className="flex items-center gap-2 min-w-0 max-w-full">
+        <div className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-2 min-w-0 w-full sm:w-auto">
           <label htmlFor="billing-manager" className="text-xs font-medium text-gray-500 shrink-0">
             Manager {hint}
           </label>
@@ -364,6 +365,9 @@ export function BillingScopeFilters({
             onChange={(e) => onManagerChange(e.target.value)}
           >
             <option value="">Everyone</option>
+            {managerId && !options.managers.some((m) => m.id === managerId) && (
+              <option value={managerId}>Selected manager (no longer listed)</option>
+            )}
             {managerGroups.map(([group, list]) => (
               <optgroup key={group} label={group}>
                 {list.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
