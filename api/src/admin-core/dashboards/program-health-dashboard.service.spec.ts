@@ -22,6 +22,7 @@ const PERIOD = '2026-06';
 
 const mockPrisma = {
   outlet: { findMany: jest.fn() },
+  outletType: { findMany: jest.fn() },
   pointsLedger: { findMany: jest.fn(), aggregate: jest.fn() },
   wallet: { aggregate: jest.fn() },
   kpiDef: { findMany: jest.fn() },
@@ -101,6 +102,7 @@ describe('ProgramHealthDashboardService', () => {
     mockTenantSettings.getConversionRate.mockResolvedValue(10); // 10 points = ₹1
 
     mockPrisma.outlet.findMany.mockResolvedValue([]);
+    mockPrisma.outletType.findMany.mockResolvedValue([]);
     mockPrisma.pointsLedger.findMany.mockResolvedValue([]);
     mockPrisma.pointsLedger.aggregate.mockResolvedValue(aggSum('points', 0));
     mockPrisma.wallet.aggregate.mockResolvedValue(aggSum('redeemablePoints', 0));
@@ -475,6 +477,143 @@ describe('ProgramHealthDashboardService', () => {
       expect(g.targetAchievement.primary?.target).toBe(107); // 'Gold' + ' Gold'
       const unknown = await service.programHealth(user, PERIOD, 'Nope');
       expect(unknown.targetAchievement.primary?.target).toBe(0);
+    });
+  });
+
+  describe('outletType filter', () => {
+    const LIVE = { deletedAt: null, deactivatedAt: null, OR: [{ kycIntent: null }, { kycIntent: { notIn: ['NOT_INTERESTED', 'PARKED'] } }] };
+    const sss = { outlets: { some: { outletType: { code: 'SSS' }, ...LIVE } } };
+    const TYPE_ROWS = [{ code: 'WHOLESALER' }, { code: 'SSS' }, { code: 'SSS' }, { code: '' }];
+    const universeWhere = () =>
+      mockPrisma.outlet.findMany.mock.calls.find((c: [{ distinct?: unknown }]) => !c[0].distinct)![0].where;
+
+    /** A roster the mocked DB filters by the where's program variants + outlet-type code (as Prisma would). */
+    const ROSTER = [
+      { id: 'a', outletCode: 'a', programName: 'Gold', type: 'SSS', approved: true },
+      { id: 'b', outletCode: 'b', programName: 'Gold', type: 'WHOLESALER', approved: true },
+      { id: 'c', outletCode: 'c', programName: 'Silver', type: 'SSS', approved: false },
+    ];
+    function wireRoster() {
+      mockPrisma.outletType.findMany.mockResolvedValue(TYPE_ROWS);
+      mockPrisma.kpiDef.findMany.mockResolvedValue([
+        { code: 'TOTAL', label: 'Total', unit: '', isPrimary: true, outletType: null, outletTypes: [], programs: [], subPrograms: [] },
+      ]);
+      mockPrisma.outletTarget.findMany.mockResolvedValue([
+        { outletCode: 'a', targetValues: { TOTAL: 100 } },
+        { outletCode: 'b', targetValues: { TOTAL: 10 } },
+        { outletCode: 'c', targetValues: { TOTAL: 1 } },
+      ]);
+      mockPrisma.outlet.findMany.mockImplementation(
+        (args: { distinct?: unknown; select?: Record<string, unknown>; where?: { programName?: { in: string[] }; outletType?: { code: string } } }) => {
+          if (args.distinct) return Promise.resolve([{ programName: 'Gold' }, { programName: 'Silver' }]);
+          const w = args.where ?? {};
+          const rows = ROSTER.filter(
+            (o) => (!w.programName || w.programName.in.includes(o.programName)) && (!w.outletType || o.type === w.outletType.code),
+          );
+          if (args.select && 'partner' in args.select) {
+            return Promise.resolve(rows.map((o) => outlet({ id: o.id, approved: o.approved, approvedAt: new Date(2026, 5, 3) })));
+          }
+          return Promise.resolve(rows.map((o) => ({ outletCode: o.outletCode })));
+        },
+      );
+    }
+
+    it('scopes every section: universe (activation/participation/targets) + ledger, liability, owed, expiring, redemptions', async () => {
+      wireRoster();
+      const res = await service.programHealth(user, PERIOD, undefined, 'SSS');
+      expect(universeWhere().outletType).toEqual({ code: 'SSS' });
+      expect('isActive' in universeWhere()).toBe(false);
+      expect(res.activation.registered).toBe(2); // a + c
+      expect(res.activation.kycApproved).toBe(1);
+      expect(res.participation.addressable).toBe(2);
+      expect(res.targetAchievement.primary?.target).toBe(101); // a + c (b is WHOLESALER)
+      expect(mockPrisma.pointsLedger.findMany.mock.calls[0][0].where.wallet).toEqual({ partner: { user: { clientId: 'deoleo' }, ...sss } });
+      expect(mockPrisma.pointsLedger.aggregate.mock.calls.length).toBe(4); // issued, redeemed, expired, expiring
+      for (const call of mockPrisma.pointsLedger.aggregate.mock.calls) {
+        expect(call[0].where.wallet).toEqual({ partner: { user: { clientId: 'deoleo' }, ...sss } });
+      }
+      expect(mockPrisma.wallet.aggregate.mock.calls[0][0].where).toEqual({ partner: { user: { clientId: 'deoleo' }, ...sss }, redeemablePoints: { gt: 0 } });
+      expect(mockPrisma.wallet.aggregate.mock.calls[1][0].where).toEqual({ partner: { user: { clientId: 'deoleo' }, ...sss }, redeemablePoints: { lt: 0 } });
+      expect(mockPrisma.redemptionOrder.findMany.mock.calls[0][0].where.partner).toEqual({ user: { clientId: 'deoleo' }, ...sss });
+      expect(mockPrisma.redemptionOrder.groupBy.mock.calls[0][0].where.partner).toEqual({ user: { clientId: 'deoleo' }, ...sss });
+      expect(res.notOutletTypeScoped).toEqual([]);
+      expect(res.notProgramScoped).toEqual([]);
+    });
+
+    it('All time: the lifetime redemption groupBys are type-scoped too', async () => {
+      wireRoster();
+      await service.programHealth(user, 'all', undefined, 'SSS');
+      expect(mockPrisma.redemptionOrder.groupBy.mock.calls.length).toBe(3); // valued, unvalued, fulfilment
+      for (const call of mockPrisma.redemptionOrder.groupBy.mock.calls) {
+        expect(call[0].where.partner).toEqual({ user: { clientId: 'deoleo' }, ...sss });
+      }
+    });
+
+    it('program + outletType = AND on the SAME outlet', async () => {
+      wireRoster();
+      const res = await service.programHealth(user, PERIOD, 'Gold', 'SSS');
+      expect(universeWhere()).toMatchObject({ programName: { in: ['Gold'] }, outletType: { code: 'SSS' } });
+      expect(mockPrisma.wallet.aggregate.mock.calls[0][0].where.partner).toEqual({
+        user: { clientId: 'deoleo' },
+        outlets: { some: { programName: { in: ['Gold'] }, outletType: { code: 'SSS' }, ...LIVE } },
+      });
+      expect(res.activation.registered).toBe(1); // only 'a'
+      expect(res.targetAchievement.primary?.target).toBe(100);
+    });
+
+    it('an unknown outlet type matches nothing → zeros, never an error', async () => {
+      wireRoster();
+      const res = await service.programHealth(user, PERIOD, undefined, 'NOPE');
+      expect(universeWhere().outletType).toEqual({ code: 'NOPE' });
+      expect(res.activation).toMatchObject({ registered: 0, kycApproved: 0, firstEarn: 0, firstRedeem: 0 });
+      expect(res.participation.addressable).toBe(0);
+      expect(res.targetAchievement.primary?.target).toBe(0);
+      expect(res.availableOutletTypes).toEqual(['SSS', 'WHOLESALER']);
+    });
+
+    it('availableOutletTypes = distinct non-blank live-outlet type codes, sorted, unaffected by the filters', async () => {
+      for (const [p, t] of [[undefined, undefined], ['Gold', 'SSS'], [undefined, 'NOPE']] as const) {
+        jest.clearAllMocks();
+        wireRoster();
+        const res = await service.programHealth(user, PERIOD, p, t);
+        expect(res.availableOutletTypes).toEqual(['SSS', 'WHOLESALER']);
+        expect(mockPrisma.outletType.findMany).toHaveBeenCalledTimes(1);
+        expect(mockPrisma.outletType.findMany.mock.calls[0][0]).toEqual({
+          where: { outlets: { some: { clientId: 'deoleo', ...LIVE } } },
+          select: { code: true },
+        });
+      }
+    });
+
+    it('absent / blank outletType → the pre-filter where clauses exactly and the same response', async () => {
+      const responses: unknown[] = [];
+      for (const t of [undefined, '', '  ']) {
+        jest.clearAllMocks();
+        wireRoster();
+        const res = await service.programHealth(user, PERIOD, undefined, t);
+        responses.push({ ...res, scope: { ...res.scope, generatedAt: 'X' } });
+        expect(mockPrisma.outlet.findMany.mock.calls[0][0].where).toEqual({ clientId: 'deoleo', ...LIVE });
+        expect(mockPrisma.pointsLedger.findMany.mock.calls[0][0].where.wallet).toEqual({ partner: { user: { clientId: 'deoleo' } } });
+        expect(mockPrisma.wallet.aggregate.mock.calls[0][0].where).toEqual({ partner: { user: { clientId: 'deoleo' } }, redeemablePoints: { gt: 0 } });
+        expect(mockPrisma.redemptionOrder.findMany.mock.calls[0][0].where.partner).toEqual({ user: { clientId: 'deoleo' } });
+        expect(mockPrisma.redemptionOrder.groupBy.mock.calls[0][0].where.partner).toEqual({ user: { clientId: 'deoleo' } });
+      }
+      expect(responses[1]).toEqual(responses[0]);
+      expect(responses[2]).toEqual(responses[0]);
+      const r0 = responses[0] as { activation: { registered: number }; targetAchievement: { primary: { target: number } } };
+      expect(r0.activation.registered).toBe(3);
+      expect(r0.targetAchievement.primary.target).toBe(111);
+      // The only additions to the payload are the two new keys (after notProgramScoped).
+      expect(Object.keys(responses[0] as object)).toEqual([
+        'scope', 'monthFilter', 'availablePrograms', 'notProgramScoped', 'availableOutletTypes', 'notOutletTypeScoped',
+        'activation', 'participation', 'pointsEconomy', 'targetAchievement', 'redemptions',
+      ]);
+    });
+
+    it('a repeated or over-long outletType → 400 before any query runs', async () => {
+      await expect(service.programHealth(user, PERIOD, undefined, ['SSS', 'WHOLESALER'])).rejects.toThrow(/outletType/);
+      await expect(service.programHealth(user, PERIOD, undefined, 'x'.repeat(201))).rejects.toThrow(/outletType/);
+      expect(mockPrisma.outlet.findMany).not.toHaveBeenCalled();
     });
   });
 });

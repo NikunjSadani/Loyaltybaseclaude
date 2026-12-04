@@ -60,7 +60,8 @@ export class AdminDashboardController {
    *
    * Optional `programName` scopes the ENTIRE dashboard (headline, funnel, SLA,
    * buckets, quality/rejection AND coverageBy) to one program. Empty / 'ALL' /
-   * omitted = no filter (unchanged behaviour).
+   * omitted = no filter (unchanged behaviour). Optional `outletType` (OutletType.code) scopes every section the
+   * same way; '' / absent = all types; repeated / over-long → 400.
    */
   @Get('kyc')
   @RequirePermission('reports:read')
@@ -68,12 +69,13 @@ export class AdminDashboardController {
     @CurrentUser() user: JwtPayload,
     @Query('programName') programName?: string,
     @Query('month') month?: unknown,
+    @Query('outletType') outletType?: unknown,
   ) {
-    return this.svc.kycDashboard(user, programName, parseDashboardMonth(month));
+    return this.svc.kycDashboard(user, programName, parseDashboardMonth(month), outletType);
   }
 
   /** Program Health — brand-admin view (activation, participation, points economy,
-   *  target achievement hero, redemptions). Tenant-scoped. */
+   *  target achievement hero, redemptions). Tenant-scoped. Optional `program` + `outletType` filters (AND). */
   @Get('program-health')
   @RequirePermission('reports:read')
   programHealthDashboard(
@@ -81,11 +83,13 @@ export class AdminDashboardController {
     @Query('period') period?: unknown,
     @Query('program') program?: unknown,
     @Query('month') month?: unknown,
+    @Query('outletType') outletType?: unknown,
   ) {
     return this.programHealth.programHealth(
       user,
       parseDashboardMonth(month, { legacy: period, legacyName: 'period' }),
       program,
+      outletType,
     );
   }
 

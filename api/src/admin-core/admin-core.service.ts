@@ -103,8 +103,11 @@ export const FILL_VACANT_NEEDS_BOTH_MSG =
 import { descendantSalesUserIds } from '../sales/sales-hierarchy-access.helper';
 import { UpdateEmployeeDto } from './dto/sales-users.dto';
 import {
+  loadAvailableOutletTypes,
   loadProgramCatalog,
   normalizeFilterParam,
+  outletTypeWhere,
+  partnerOutletScope,
   partnerProgramScope,
   programNameIn,
 } from './dashboards/dashboard-program-filter';
@@ -2500,9 +2503,18 @@ export class AdminCoreService {
    *   - everything else — universe, headline, funnel, buckets, coverageBy and `quality.reUploadRatePct` (the share of
    *     submissions sitting in RE_UPLOAD_REQUIRED right now) — is a snapshot of today, unchanged by the month.
    * Under All time every figure is exactly the pre-month one.
+   *
+   * Optional `outletType` (OutletType.code, exact): scopes EVERY section exactly as the program filter does (outlet
+   * universe + counts directly; quality/rejection via the submitting partner's live outlets); ANDed with the program
+   * on the same outlet; unknown type → zeros. `availableOutletTypes` = the unfiltered dropdown source;
+   * `notOutletTypeScoped` lists any section that could not be scoped (none today).
    */
-  async kycDashboard(user: JwtPayload, programName?: string, monthInput?: unknown) {
+  async kycDashboard(user: JwtPayload, programName?: string, monthInput?: unknown, outletTypeInput?: unknown) {
     const clientId = user.clientId;
+    // Optional outlet-type scope (OutletType.code, exact — the Overview billing card's definition). Absent / '' /
+    // whitespace = no filter (every where below is then unchanged); repeated / over-long → 400. Validated FIRST so a
+    // bad param never runs a query. ANDed with the program filter on the SAME outlet.
+    const outletType = normalizeFilterParam(outletTypeInput, 'outletType');
     const now = Date.now();
     const dm = toDashboardMonth(monthInput, 'month', new Date(now));
     const inMonth = (d: Date | null | undefined): boolean =>
@@ -2518,7 +2530,11 @@ export class AdminCoreService {
     // below exactly as before (same query), so the default dashboard is unchanged.
     const filterCatalog = programFilter ? await loadProgramCatalog(this.prisma, clientId) : null;
     const programVariants = programFilter && filterCatalog ? filterCatalog.variantsOf(programFilter) : null;
-    const outletProgramWhere = programVariants ? { programName: programNameIn(programVariants) } : {};
+    // Program + outlet-type scope on the outlet itself (each key absent when its filter is off → unchanged where).
+    const outletProgramWhere = {
+      ...(programVariants ? { programName: programNameIn(programVariants) } : {}),
+      ...outletTypeWhere(outletType),
+    };
     // Ties a KycSubmission to the selected program via its owning partner's outlets: a submission
     // carries no programName; its owner ChannelPartner reaches outlets through the OutletOwner
     // relation (Outlet.programName). GRAIN NOTE: quality/rejection are owner(submission)-grain, so
@@ -2527,7 +2543,9 @@ export class AdminCoreService {
     // whose partner is null are excluded from a program-scoped view (no program to attribute to).
     // When unfiltered this contributes nothing. The partner match counts only LIVE outlets (shared
     // `partnerProgramScope`), so Overview "Pending KYC" for a program uses the same rule.
-    const submissionProgramScope = programVariants ? { partner: partnerProgramScope(programVariants) } : {};
+    // Outlet type joins the same way (partner owns ≥1 LIVE outlet in the program AND of the type — same outlet).
+    const submissionProgramScope =
+      programVariants || outletType ? { partner: partnerOutletScope(programVariants, outletType) } : {};
     // KYC SLA ages count BUSINESS hours only (Mon–Fri, minus the national holiday
     // calendar) — the stage targets are business hours, not calendar. The two targets are
     // per-tenant configurable (field 24h / gifsy 96h defaults), resolved once here.
@@ -2544,6 +2562,7 @@ export class AdminCoreService {
       totalSubmissions,
       rejectionHistory,
       programCatalog,
+      availableOutletTypes,
     ] =
       await Promise.all([
         this.prisma.outlet.findMany({
@@ -2619,6 +2638,10 @@ export class AdminCoreService {
         // free-text-independent). Null programNames are excluded (there's no program to select).
         // Same query as before (loadProgramCatalog), folded by trim: distinct TRIMMED, non-empty names.
         filterCatalog ?? loadProgramCatalog(this.prisma, clientId),
+
+        // Outlet-type dropdown source — the tenant's distinct live outlet-type codes, IGNORING every filter
+        // (same list as the Overview billing card).
+        loadAvailableOutletTypes(this.prisma, clientId),
       ]);
 
     const availablePrograms = programCatalog.available;
@@ -2840,6 +2863,11 @@ export class AdminCoreService {
       // Full tenant program list (real distinct outlet.programName values) for the FE dropdown —
       // ALWAYS the complete list, never narrowed by the active filter.
       availablePrograms,
+      // Full tenant outlet-type list for the FE dropdown (never narrowed by the active filters).
+      availableOutletTypes,
+      // Sections that could NOT be scoped to the selected outlet type (none — every query joins to outlets:
+      // the universe/counts directly, quality/rejection via the submitting partner's LIVE outlets).
+      notOutletTypeScoped: [] as string[],
       universe: {
         addressableOutlets: addressableCount,
         notInterested,

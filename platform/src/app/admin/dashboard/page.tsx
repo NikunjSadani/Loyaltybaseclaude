@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   Users,
   Clock,
@@ -17,7 +17,9 @@ import {
 } from '@/lib/dashboard-program';
 import { ProgramFilter, TenantWideNote } from '@/components/admin/dashboard/ProgramFilter';
 import { liabilitySplitNote } from '@/lib/wallet-negative';
-import { BillingProgressCard } from '@/components/admin/dashboard/BillingProgressCard';
+import {
+  BillingProgressCard, BillingScopeFilters, EMPTY_BILLING_FILTER_OPTIONS, type BillingFilterOptions,
+} from '@/components/admin/dashboard/BillingProgressCard';
 import { monthLabel } from '@/lib/visibility-report';
 import {
   ALL_TIME, dashboardMonthLabel, useDashboardMonth, withMonthParam,
@@ -30,9 +32,10 @@ import { MonthPicker, MonthlyCardNote, SnapshotTag } from '@/components/admin/da
 // no mock bases (the old 4821/214/… were fabricated, #40/#47). "Fund Available Balance" was dropped —
 // the payout fund is GIFSY-only (Q1), not a tenant KPI. MoM/YoY trend deltas need time-series we don't
 // aggregate yet, so they're omitted here rather than faked (analytics deferred to P8).
-// Dashboard month (owner 2026-12-02): all four tiles are "right now" snapshots → each carries a SnapshotTag
-// whatever month is picked; the month only drives the Payout Summary (Completed / Failed), the visibility sub-lines
-// and the billing card.
+// Dashboard month (owner 2026-12-02): all four tiles are "right now" snapshots → ONE SnapshotTag on the strip
+// heading (owner 2026-12-04 compact strip) whatever month is picked; the month only drives the Payout Summary
+// (Completed / Failed), the visibility sub-lines and the billing card.
+// Page order (owner 2026-12-04): filter bar → Monthly billing progress → Key metrics → Payout summary.
 interface KpiMeta {
   /** Response key — also the `notProgramScoped` key for the "Tenant-wide" note. */
   key:   'activePartners' | 'pendingKyc' | 'pendingVisibility' | 'totalRedeemablePoints';
@@ -208,45 +211,90 @@ export default function DashboardPage() {
     ];
   }, [liveKpis]);
 
-  const monthPicker = (
-    <MonthPicker
-      id="overview-month-filter"
-      testId="overview-month-filter"
-      value={month}
-      onChange={setMonth}
-      droppedMonth={monthState.droppedMonth}
-      onDismissDropped={monthState.dismissDropped}
-    />
-  );
+  // Outlet type / Manager: filter ONLY the Monthly billing progress card (owner 2026-12-04, option A) — the state
+  // lives here so the ONE filter bar can hold them; the card reports its option lists back.
+  const [outletType, setOutletType] = useState('');
+  const [managerId, setManagerId] = useState('');
+  const [billingFilterOptions, setBillingFilterOptions] = useState<BillingFilterOptions>(EMPTY_BILLING_FILTER_OPTIONS);
+  const onBillingFilterOptions = useCallback((opts: BillingFilterOptions) => {
+    setBillingFilterOptions(opts);
+    // No lists (the card is hidden — the tenant has no enabled KPI): drop any selection, so no scope note is left
+    // pointing at a filter that is no longer on screen.
+    if (opts.outletTypes.length === 0 && opts.managers.length === 0) {
+      setOutletType('');
+      setManagerId('');
+    }
+  }, []);
+  const billingScoped = !!(outletType || managerId);
+  // Audit 2026-12-04: the tiles DO follow the Program filter — say so instead of "Whole client" when one is set.
+  const scopeNoteText = program
+    ? `All outlet types and managers in ${program} — the Outlet type / Manager filters apply to Monthly billing progress only`
+    : 'Whole client — the Outlet type / Manager filters apply to Monthly billing progress only';
 
   return (
     <div className="space-y-5 fade-in">
 
-      {/* ── KPI Cards (real — /admin/dashboard/kpis, #47) ─────────────────────── */}
-      <div className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <p className="text-xs font-semibold text-gray-400 uppercase tracking-wide">Key Metrics</p>
-          <div className="flex items-start gap-2 flex-wrap justify-end min-w-0">
-            {kpiRefetching && (
-              <span className="flex items-center gap-1 text-[11px] text-gray-400 self-center" data-testid="overview-refetching">
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                Updating…
-              </span>
-            )}
-            {showProgramUi && (
-              <ProgramFilter
-                id="overview-program-filter"
-                testId="overview-program-filter"
-                programs={programOptions}
-                value={program}
-                onChange={setProgram}
-                droppedProgram={programState.droppedProgram}
-                onDismissDropped={programState.dismissDropped}
-              />
-            )}
-            {monthPicker}
-          </div>
+      {/* ── ONE filter bar: Program · Month · Outlet type · Manager ──────────── */}
+      <div
+        className="bg-white rounded-xl border border-gray-200 px-4 py-3 flex flex-wrap items-start gap-x-4 gap-y-2 min-w-0"
+        data-testid="overview-filter-bar"
+        role="group"
+        aria-label="Dashboard filters"
+      >
+        {showProgramUi && (
+          <ProgramFilter
+            id="overview-program-filter"
+            testId="overview-program-filter"
+            programs={programOptions}
+            value={program}
+            onChange={setProgram}
+            droppedProgram={programState.droppedProgram}
+            onDismissDropped={programState.dismissDropped}
+          />
+        )}
+        <MonthPicker
+          id="overview-month-filter"
+          testId="overview-month-filter"
+          value={month}
+          onChange={setMonth}
+          droppedMonth={monthState.droppedMonth}
+          onDismissDropped={monthState.dismissDropped}
+        />
+        <BillingScopeFilters
+          options={billingFilterOptions}
+          outletType={outletType}
+          managerId={managerId}
+          onOutletTypeChange={setOutletType}
+          onManagerChange={setManagerId}
+        />
+      </div>
+
+      {/* ── Monthly billing progress (real — /admin/dashboard/billing-progress) ── */}
+      <BillingProgressCard
+        programState={programState}
+        month={month}
+        monthReady={monthReady}
+        outletType={outletType}
+        managerId={managerId}
+        onFilterOptions={onBillingFilterOptions}
+      />
+
+      {/* ── Key metrics — compact strip (real — /admin/dashboard/kpis, #47) ──── */}
+      <div className="space-y-2" data-testid="overview-kpis">
+        <div className="flex flex-wrap items-center gap-2">
+          <p className="text-xs font-semibold text-gray-400 uppercase tracking-wide">Key metrics</p>
+          {/* Every tile's BIG number is today's figure — whatever month is picked (never a silent pass-through). */}
+          <SnapshotTag testId="snapshot-tag-kpis" />
+          {kpiRefetching && (
+            <span className="flex items-center gap-1 text-[11px] text-gray-400" data-testid="overview-refetching">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              Updating…
+            </span>
+          )}
         </div>
+        {billingScoped && (
+          <p className="text-[11px] text-amber-700" data-testid="kpis-filter-scope-note">{scopeNoteText}</p>
+        )}
 
         {kpiError && (
           <div
@@ -260,7 +308,7 @@ export default function DashboardPage() {
         )}
 
         <div
-          className={`grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 transition-opacity ${kpiRefetching ? 'opacity-60' : ''}`}
+          className={`grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 transition-opacity ${kpiRefetching ? 'opacity-60' : ''}`}
           aria-busy={kpiRefetching || undefined}
         >
           {displayedKpiCards.map((card) => {
@@ -269,18 +317,15 @@ export default function DashboardPage() {
             return (
               <div
                 key={card.label}
-                className={`bg-white rounded-xl border ${card.border} p-4 flex flex-col gap-3 hover:shadow-md transition-shadow`}
+                data-testid={`kpi-tile-${card.key}`}
+                className={`bg-white rounded-xl border ${card.border} p-3 flex items-start gap-3 min-w-0`}
               >
-                <div className="flex items-center justify-between">
-                  <div className={`p-2 rounded-lg ${card.color}`}>
-                    <Icon className="w-4 h-4" />
-                  </div>
+                <div className={`p-1.5 rounded-lg shrink-0 ${card.color}`}>
+                  <Icon className="w-4 h-4" />
                 </div>
-                <div>
-                  <p className="text-2xl font-bold text-gray-900">{card.value}</p>
+                <div className="min-w-0">
+                  <p className="text-xl font-bold text-gray-900 leading-tight">{card.value}</p>
                   <p className="text-xs text-gray-500 mt-0.5">{card.label}</p>
-                  {/* Every tile's BIG number is today's figure — whatever month is picked (never a silent pass-through). */}
-                  <SnapshotTag className="mt-1" testId={`snapshot-tag-${card.key}`} />
                   {vis && (
                     // The month split below DOES follow the month — set apart under its own month heading so the
                     // "as of today" tag above reads as belonging to the big number only.
@@ -324,7 +369,10 @@ export default function DashboardPage() {
       </div>
 
       {/* ── Payout Summary (real — overlaid from the KPI endpoint) ────────────── */}
-      <div className={`bg-white rounded-xl border border-gray-200 px-5 py-4 transition-opacity ${kpiRefetching ? 'opacity-60' : ''}`}>
+      <div
+        className={`bg-white rounded-xl border border-gray-200 px-5 py-4 transition-opacity ${kpiRefetching ? 'opacity-60' : ''}`}
+        data-testid="payout-summary"
+      >
         <div className="flex items-start justify-between gap-2 mb-3">
           <div className="min-w-0">
             <div className="flex items-center gap-1.5 flex-wrap">
@@ -337,6 +385,9 @@ export default function DashboardPage() {
             <p className="text-[11px] text-gray-500 mt-0.5" data-testid="payout-summary-subtitle">
               Completed and failed = payouts raised {payoutPeriod === 'All time' ? 'at any time' : `in ${payoutPeriod}`} · pending = today&apos;s queue
             </p>
+            {billingScoped && (
+              <p className="text-[11px] text-amber-700 mt-0.5" data-testid="payout-filter-scope-note">{scopeNoteText}</p>
+            )}
           </div>
           <a href="/admin/payouts" className="text-xs text-[var(--brand-primary)] hover:text-[var(--brand-primary-dark)] font-medium shrink-0">
             Manage →
@@ -359,9 +410,6 @@ export default function DashboardPage() {
           })}
         </div>
       </div>
-
-      {/* ── Monthly billing progress (real — /admin/dashboard/billing-progress) ── */}
-      <BillingProgressCard programState={programState} month={month} monthReady={monthReady} />
     </div>
   );
 }

@@ -22,13 +22,15 @@
  *  - BP20 (N3): totals % floors below 100 (never a misleading 100.0%)
  *  - BP27–BP31: the card follows the PAGE month (no Month select of its own); All time → the current month +
  *    MonthlyCardNote; waits for the page month; a failed month refetch shows no stale numbers
+ *  - BP32–BP35 (owner 2026-12-04): Outlet type / Manager live in the PAGE filter bar (BillingScopeFilters, props in,
+ *    option lists out via onFilterOptions); no KPI → empty lists; last-known lists kept across a failed refetch
  */
 import React from 'react';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { vi, describe, it, expect, afterEach } from 'vitest';
 import {
-  BillingProgressCard, BUCKET_COLORS, fmtBillingAmount, fmtBillingExact, monthWords, pctOf, shiftMonth,
-  type BillingProgressData,
+  BillingProgressCard, BillingScopeFilters, BUCKET_COLORS, EMPTY_BILLING_FILTER_OPTIONS, fmtBillingAmount, fmtBillingExact,
+  monthWords, pctOf, shiftMonth, type BillingFilterOptions, type BillingProgressData,
 } from '../BillingProgressCard';
 import { BILLING_COMPARISON_URL, type BillingComparisonData } from '../BillingComparison';
 import { useDashboardProgram, dashboardProgramStorageKey } from '@/lib/dashboard-program';
@@ -43,13 +45,36 @@ import { monthLabel } from '@/lib/visibility-report';
  * The Overview page owns the month (useDashboardMonth); the card takes it as a prop. `page-month` stands in for the
  * page's Month picker so the tests can change it.
  */
-function Harness({ initialMonth, monthReady = true }: { initialMonth?: string; monthReady?: boolean } = {}) {
+function Harness({
+  initialMonth, monthReady = true, onOptions,
+}: { initialMonth?: string; monthReady?: boolean; onOptions?: (o: BillingFilterOptions) => void } = {}) {
   const programState = useDashboardProgram();
   const [month, setMonth] = React.useState(initialMonth ?? CUR_MONTH);
+  // The Outlet type / Manager selects live in the PAGE's filter bar (owner 2026-12-04) — mirrored here.
+  const [outletType, setOutletType] = React.useState('');
+  const [managerId, setManagerId] = React.useState('');
+  const [opts, setOpts] = React.useState<BillingFilterOptions>(EMPTY_BILLING_FILTER_OPTIONS);
+  const report = React.useCallback((o: BillingFilterOptions) => { setOpts(o); onOptions?.(o); }, [onOptions]);
   return (
     <>
       <input data-testid="page-month" value={month} onChange={(e) => setMonth(e.target.value)} />
-      <BillingProgressCard programState={programState} month={month} monthReady={monthReady} />
+      <div data-testid="page-filter-bar">
+        <BillingScopeFilters
+          options={opts}
+          outletType={outletType}
+          managerId={managerId}
+          onOutletTypeChange={setOutletType}
+          onManagerChange={setManagerId}
+        />
+      </div>
+      <BillingProgressCard
+        programState={programState}
+        month={month}
+        monthReady={monthReady}
+        outletType={outletType}
+        managerId={managerId}
+        onFilterOptions={report}
+      />
     </>
   );
 }
@@ -862,6 +887,79 @@ describe('BillingProgressCard — page month', () => {
     expect(calls(fn, '/api/admin/dashboard/billing-progress')).toHaveLength(0);
     rerender(<Harness monthReady />);
     await waitFor(() => expect(calls(fn, '/api/admin/dashboard/billing-progress?')).toHaveLength(1));
+  });
+
+  it('BP32: Outlet type / Manager render OUTSIDE the card (page filter bar) with a "(billing progress)" hint; changing them refetches with the param', async () => {
+    const fn = mockFetch(() => payload());
+    render(<Harness />);
+    await screen.findByTestId('billing-totals');
+    const bar = screen.getByTestId('page-filter-bar');
+    const card = screen.getByTestId('billing-progress-card');
+    const ot = await screen.findByTestId('billing-outlet-type');
+    const mgr = await screen.findByTestId('billing-manager');
+    expect(bar).toContainElement(ot);
+    expect(bar).toContainElement(mgr);
+    expect(card).not.toContainElement(ot);
+    expect(card).not.toContainElement(mgr);
+    expect(screen.getByRole('combobox', { name: 'Outlet type (billing progress)' })).toBe(ot);
+    expect(screen.getByRole('combobox', { name: 'Manager (billing progress)' })).toBe(mgr);
+    expect(ot).toHaveDisplayValue('All outlet types');
+    expect(mgr).toHaveDisplayValue('Everyone');
+    expect(mgr.querySelector('optgroup[label="Sales Officer"]')).not.toBeNull();
+
+    fireEvent.change(ot, { target: { value: 'WHOLESALE' } });
+    await waitFor(() =>
+      expect(calls(fn, '/api/admin/dashboard/billing-progress?').some((u) => u.includes('outletType=WHOLESALE'))).toBe(true),
+    );
+    fireEvent.change(mgr, { target: { value: 'm2' } });
+    await waitFor(() =>
+      expect(calls(fn, '/api/admin/dashboard/billing-progress?')).toContain(
+        `/api/admin/dashboard/billing-progress?month=${CUR_MONTH}&outletType=WHOLESALE&managerId=m2`,
+      ),
+    );
+  });
+
+  it('BP33: no enabled KPI → the card reports EMPTY option lists (no dead selects in the bar)', async () => {
+    const reported: BillingFilterOptions[] = [];
+    const fn = mockFetch(() => payload({ kpi: null }));
+    render(<Harness onOptions={(o) => reported.push(o)} />);
+    await waitFor(() => expect(calls(fn, '/api/admin/dashboard/billing-progress?').length).toBe(1));
+    await waitFor(() => expect(screen.queryByTestId('billing-progress-card')).not.toBeInTheDocument());
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByTestId('billing-outlet-type')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('billing-manager')).not.toBeInTheDocument();
+    expect(reported.at(-1)).toEqual({ outletTypes: [], managers: [] });
+  });
+
+  it('BP34: a select shows only when its list is non-empty', async () => {
+    mockFetch(() => payload({ availableManagers: [] }));
+    render(<Harness />);
+    await screen.findByTestId('billing-totals');
+    expect(await screen.findByTestId('billing-outlet-type')).toBeInTheDocument();
+    expect(screen.queryByTestId('billing-manager')).not.toBeInTheDocument();
+  });
+
+  it('BP35: the last-known option lists stay across a failed refetch', async () => {
+    let fail = false;
+    const base = mockFetch(() => payload());
+    const inner = base.getMockImplementation()!;
+    base.mockImplementation(async (url: string) => {
+      if (fail && String(url).startsWith('/api/admin/dashboard/billing-progress?')) {
+        return { ok: false, status: 500, json: async () => ({ message: 'boom' }) };
+      }
+      return inner(url);
+    });
+    render(<Harness />);
+    await screen.findByTestId('billing-totals');
+    fail = true;
+    fireEvent.change(await screen.findByTestId('billing-outlet-type'), { target: { value: 'RETAIL' } });
+    expect(await screen.findByTestId('billing-progress-error')).toBeInTheDocument();
+    expect(screen.getByTestId('billing-outlet-type')).toHaveValue('RETAIL');
+    expect(screen.getByTestId('billing-manager')).toBeInTheDocument();
+    // The person can switch back.
+    fail = false;
+    fireEvent.change(screen.getByTestId('billing-outlet-type'), { target: { value: '' } });
+    expect(await screen.findByTestId('billing-totals')).toBeInTheDocument();
   });
 
   it('BP31: a failed refetch for a new month never leaves the old month\'s numbers on screen', async () => {

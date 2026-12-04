@@ -43,6 +43,8 @@ const mockPrisma = {
   salesUserAssignment: { count: jest.fn() },
   salesHierarchyLevel: { findFirst: jest.fn(), findMany: jest.fn() },
   outlet: { findMany: jest.fn(), count: jest.fn() },
+  // KYC dashboard outlet-type dropdown source (loadAvailableOutletTypes).
+  outletType: { findMany: jest.fn() },
   // User Accounts Outlet ID column / search (user-outlet-ids.helper).
   channelPartner: { findMany: jest.fn() },
   kycSubmission: { count: jest.fn() },
@@ -2178,7 +2180,10 @@ describe('AdminCoreService', () => {
       rejectionHistory?: { notes: string | null }[];
       /** Rows returned by the distinct-programs query (the FE dropdown source). */
       programRows?: { programName: string | null }[];
+      /** Rows returned by the outlet-type dropdown query (OutletType rows with a live tenant outlet). */
+      outletTypeRows?: { code: string }[];
     }) => {
+      mockPrisma.outletType.findMany.mockResolvedValue(opts.outletTypeRows ?? []);
       // outlet.findMany serves two queries: the addressable universe and the distinct-programs dropdown
       // source (`distinct` set). Route by shape (with a program filter the catalog is read FIRST).
       mockPrisma.outlet.findMany.mockImplementation((args: { distinct?: unknown }) =>
@@ -2736,6 +2741,155 @@ describe('AdminCoreService', () => {
       });
       const res = await service.kycDashboard(clientAdmin);
       expect(res.availablePrograms).toEqual(['Gold Programme']);
+    });
+
+    describe('outletType filter', () => {
+      /** Emulate the DB applying the universe `where` (program variants + outlet-type code) to a fixture roster. */
+      const wireRoster = (roster: ReturnType<typeof outlet>[], extra: Parameters<typeof wire>[0] = {}) => {
+        wire({ ...extra, outlets: [] });
+        mockPrisma.outlet.findMany.mockImplementation(
+          (args: { distinct?: unknown; where?: { programName?: { in: string[] }; outletType?: { code: string } } }) => {
+            if (args?.distinct) return Promise.resolve(extra.programRows ?? []);
+            const w = args?.where ?? {};
+            return Promise.resolve(
+              roster.filter(
+                (o) =>
+                  (!w.programName || w.programName.in.includes(o.programName as string)) &&
+                  (!w.outletType || o.outletType.code === w.outletType.code),
+              ),
+            );
+          },
+        );
+      };
+      const roster = () => [
+        outlet({ status: 'APPROVED', type: 'SSS', state: 'KA', submittedAt: new Date(now - 10 * HOUR), approvedAt: new Date(now - 2 * HOUR) }),
+        outlet({ status: 'PENDING_GIFSY', type: 'SSS', state: 'KA' }),
+        outlet({ status: null, type: 'WHOLESALER', state: 'MH' }),
+        outlet({ status: 'SUBMITTED', type: 'WHOLESALER', state: 'MH', submittedAt: new Date(now - 2 * HOUR) }),
+        outlet({ status: 'APPROVED', type: 'WHOLESALER', state: 'MH', program: 'Gold Programme', submittedAt: new Date(now - 10 * HOUR), approvedAt: new Date(now - 2 * HOUR) }),
+      ];
+      const TYPE_ROWS = [{ code: 'WHOLESALER' }, { code: 'SSS' }, { code: 'SSS' }, { code: '  ' }];
+      const stripVolatile = (r: Awaited<ReturnType<AdminCoreService['kycDashboard']>>) => ({
+        ...r,
+        scope: { ...r.scope, generatedAt: 'X' },
+      });
+
+      it('scopes EVERY outlet-derived section (universe, headline, funnel, buckets, SLA, coverageBy) to the type', async () => {
+        wireRoster(roster(), { outletTypeRows: TYPE_ROWS });
+        const res = await service.kycDashboard(clientAdmin, undefined, 'all', 'WHOLESALER');
+
+        // Universe query + both informational counts carry the type (exact code match).
+        expect(universeCall().where.outletType).toEqual({ code: 'WHOLESALER' });
+        expect(mockPrisma.outlet.count.mock.calls[0][0].where.outletType).toEqual({ code: 'WHOLESALER' });
+        expect(mockPrisma.outlet.count.mock.calls[1][0].where.outletType).toEqual({ code: 'WHOLESALER' });
+        // Never isActive:true; the live condition stays OR-wrapped.
+        expect('isActive' in universeCall().where).toBe(false);
+        expect(universeCall().where.OR).toEqual(LIVE.OR);
+
+        expect(res.universe.addressableOutlets).toBe(3);
+        expect(res.headline).toMatchObject({ approved: 1, notStarted: 1, pendingField: 1, awaitingGifsy: 0, coveragePct: 33.3 });
+        expect(res.funnel.map((f) => f.count)).toEqual([1, 0, 1, 0, 1]);
+        expect(res.buckets.pendingFieldApproval.count).toBe(1);
+        expect(res.buckets.pendingGifsyApproval.count).toBe(0);
+        expect(res.sla.sampleSize).toBe(1); // only the approved WHOLESALER outlet (the approved SSS one is out of scope)
+        expect(res.coverageBy.outletType).toEqual([{ key: 'WHOLESALER', addressable: 3, approved: 1, coveragePct: 33.3 }]);
+        expect(res.coverageBy.state.map((s) => s.key)).toEqual(['MH']);
+        expect(res.notOutletTypeScoped).toEqual([]);
+      });
+
+      it('scopes quality / rejection through the submitting partner\'s LIVE outlets of that type', async () => {
+        wireRoster([], { outletTypeRows: TYPE_ROWS });
+        await service.kycDashboard(clientAdmin, undefined, 'all', 'SSS');
+        const scope = { partner: { outlets: { some: { outletType: { code: 'SSS' }, ...LIVE } } } };
+        expect(mockPrisma.kycSubmission.count.mock.calls[0][0].where).toEqual({
+          user: { clientId: 'deoleo' },
+          status: 'RE_UPLOAD_REQUIRED',
+          ...scope,
+        });
+        expect(mockPrisma.kycSubmission.count.mock.calls[1][0].where).toEqual({ user: { clientId: 'deoleo' }, ...scope });
+        expect(mockPrisma.kycStatusHistory.findMany.mock.calls[0][0].where).toEqual({
+          toStatus: 'REJECTED',
+          kycSubmission: { user: { clientId: 'deoleo' }, ...scope },
+        });
+      });
+
+      it('program + outletType = AND on the SAME outlet (universe and partner scope)', async () => {
+        wireRoster(roster(), { programRows: GOLD_ROWS, outletTypeRows: TYPE_ROWS });
+        const res = await service.kycDashboard(clientAdmin, 'Gold Programme', 'all', 'WHOLESALER');
+        expect(universeCall().where).toMatchObject({ programName: GOLD_IN, outletType: { code: 'WHOLESALER' } });
+        expect(mockPrisma.kycSubmission.count.mock.calls[0][0].where.partner).toEqual({
+          outlets: { some: { programName: GOLD_IN, outletType: { code: 'WHOLESALER' }, ...LIVE } },
+        });
+        expect(res.universe.addressableOutlets).toBe(1);
+        expect(res.headline.approved).toBe(1);
+      });
+
+      it('an unknown outlet type is not an error — it matches no outlet (zeros)', async () => {
+        wireRoster(roster(), { outletTypeRows: TYPE_ROWS });
+        const res = await service.kycDashboard(clientAdmin, undefined, 'all', 'NOPE');
+        expect(universeCall().where.outletType).toEqual({ code: 'NOPE' });
+        expect(res.universe.addressableOutlets).toBe(0);
+        expect(res.headline).toMatchObject({ approved: 0, inPipeline: 0, notStarted: 0, coveragePct: 0 });
+        expect(res.funnel.every((f) => f.count === 0)).toBe(true);
+        expect(res.coverageBy.outletType).toEqual([]);
+        expect(res.availableOutletTypes).toEqual(['SSS', 'WHOLESALER']);
+      });
+
+      it('availableOutletTypes = distinct non-blank live-outlet type codes, sorted, unaffected by the filters', async () => {
+        for (const args of [[undefined, undefined], ['Gold Programme', 'SSS'], [undefined, 'NOPE']] as const) {
+          jest.clearAllMocks();
+          mockPrisma.programSetting.findMany.mockResolvedValue([]);
+          wireRoster(roster(), { programRows: GOLD_ROWS, outletTypeRows: TYPE_ROWS });
+          const res = await service.kycDashboard(clientAdmin, args[0], 'all', args[1]);
+          expect(res.availableOutletTypes).toEqual(['SSS', 'WHOLESALER']);
+          expect(mockPrisma.outletType.findMany).toHaveBeenCalledTimes(1);
+          expect(mockPrisma.outletType.findMany.mock.calls[0][0]).toEqual({
+            where: { outlets: { some: { clientId: 'deoleo', ...LIVE } } },
+            select: { code: true },
+          });
+        }
+      });
+
+      it('absent / blank outletType → every query exactly as before and the same response', async () => {
+        const responses: unknown[] = [];
+        for (const t of [undefined, '', '   '] as const) {
+          jest.clearAllMocks();
+          mockPrisma.programSetting.findMany.mockResolvedValue([]);
+          wireRoster(roster(), { outletTypeRows: TYPE_ROWS });
+          const res = await service.kycDashboard(clientAdmin, undefined, 'all', t);
+          responses.push(stripVolatile(res));
+          expect(universeCall().where).toEqual({ clientId: 'deoleo', ...LIVE });
+          expect(mockPrisma.outlet.count.mock.calls[0][0].where).toEqual({ clientId: 'deoleo', deletedAt: null, kycIntent: 'NOT_INTERESTED' });
+          expect(mockPrisma.outlet.count.mock.calls[1][0].where).toEqual({
+            clientId: 'deoleo', deletedAt: null, deactivatedAt: { not: null }, OR: LIVE.OR,
+          });
+          expect(mockPrisma.kycSubmission.count.mock.calls[1][0].where).toEqual({ user: { clientId: 'deoleo' } });
+          expect(mockPrisma.kycStatusHistory.findMany.mock.calls[0][0].where).toEqual({
+            toStatus: 'REJECTED',
+            kycSubmission: { user: { clientId: 'deoleo' } },
+          });
+        }
+        expect(responses[1]).toEqual(responses[0]);
+        expect(responses[2]).toEqual(responses[0]);
+        // Unfiltered numbers = the whole roster; the only additions to the payload are the two new keys.
+        const r0 = responses[0] as { universe: { addressableOutlets: number }; notOutletTypeScoped: string[] };
+        expect(r0.universe.addressableOutlets).toBe(5);
+        expect(Object.keys(r0)).toEqual([
+          'scope', 'monthFilter', 'approvedInMonth', 'availablePrograms', 'availableOutletTypes', 'notOutletTypeScoped',
+          'universe', 'headline', 'funnel', 'buckets', 'sla', 'quality', 'coverageBy',
+        ]);
+      });
+
+      it('a repeated or over-long outletType → 400 before any query runs', async () => {
+        await expect(service.kycDashboard(clientAdmin, undefined, 'all', ['SSS', 'WHOLESALER'])).rejects.toBeInstanceOf(
+          BadRequestException,
+        );
+        await expect(service.kycDashboard(clientAdmin, undefined, 'all', 'x'.repeat(201))).rejects.toBeInstanceOf(
+          BadRequestException,
+        );
+        expect(mockPrisma.outlet.findMany).not.toHaveBeenCalled();
+        expect(mockPrisma.kycSubmission.count).not.toHaveBeenCalled();
+      });
     });
   });
 });
