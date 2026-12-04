@@ -19,6 +19,8 @@ function shift(delta: number): string {
 
 const mockPrisma = {
   outlet: { findMany: jest.fn() },
+  // Outlet-type dropdown source (loadAvailableOutletTypes) — returns undefined → [] here.
+  outletType: { findMany: jest.fn() },
   pointsLedger: { findMany: jest.fn(), aggregate: jest.fn() },
   wallet: { aggregate: jest.fn() },
   kpiDef: { findMany: jest.fn() },

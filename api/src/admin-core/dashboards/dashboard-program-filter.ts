@@ -13,6 +13,7 @@ import type { PrismaService } from '../../prisma/prisma.service';
  *   - the dropdown source (`availablePrograms`) is the tenant's distinct TRIMMED, non-empty
  *     Outlet.programName values, never narrowed by the active filter.
  * (The KYC dashboard keeps its own exact-match filter — unchanged.)
+ * The optional `outletType` filter (KYC + Program Health) is defined at the bottom of this file.
  */
 
 /** Longest accepted filter value (program names are short labels; this only blocks abuse). */
@@ -99,4 +100,55 @@ export function partnerProgramScope(
   variants: readonly string[] | null,
 ): { outlets?: { some: Prisma.OutletWhereInput } } {
   return variants ? { outlets: { some: { programName: programNameIn(variants), ...liveOutletWhere() } } } : {};
+}
+
+// ─── Outlet-type filter (KYC + Program Health dashboards) ────────────────────────────────────────
+//
+// The SAME definition of "outlet type" as the Overview billing-progress card (billing-progress.ts): the outlet's
+// OutletType.code, matched EXACTLY as stored (the filter value is only the trimmed query param), and the dropdown
+// is the distinct non-blank codes of the tenant's LIVE roster (liveOutletWhere) — never narrowed by any filter.
+// An unknown type simply matches no outlet (numbers 0), never an error.
+
+/** Outlet `where` fragment for the selected outlet type (`{}` when unfiltered — the where is then unchanged). */
+export function outletTypeWhere(outletType: string | null): Prisma.OutletWhereInput {
+  return outletType ? { outletType: { code: outletType } } : {};
+}
+
+/**
+ * Partner relation filter for the program AND/OR outlet-type filters: the partner OWNS ≥1 LIVE outlet that is in
+ * the program (every raw variant) AND of the outlet type — both conditions on the SAME outlet. With only a program
+ * this is exactly `partnerProgramScope(variants)`; with neither it is `{}` (caller's where unchanged). Same grain
+ * note as partnerProgramScope: a partner owning outlets of two types counts in EACH type.
+ */
+export function partnerOutletScope(
+  variants: readonly string[] | null,
+  outletType: string | null,
+): { outlets?: { some: Prisma.OutletWhereInput } } {
+  if (!variants && !outletType) return {};
+  return {
+    outlets: {
+      some: {
+        ...(variants ? { programName: programNameIn(variants) } : {}),
+        ...outletTypeWhere(outletType),
+        ...liveOutletWhere(),
+      },
+    },
+  };
+}
+
+/**
+ * The outlet-type dropdown source: distinct non-blank OutletType.code values of the tenant's LIVE outlets, sorted —
+ * the same list billing-progress builds from its live roster. One query (OutletType rows that have ≥1 live outlet of
+ * this tenant), deduped by code (codes are not unique across OutletType rows).
+ */
+export async function loadAvailableOutletTypes(prisma: PrismaService, clientId: string): Promise<string[]> {
+  const rows = await prisma.outletType.findMany({
+    where: { outlets: { some: { clientId, ...liveOutletWhere() } } },
+    select: { code: true },
+  });
+  const codes = new Set<string>();
+  for (const r of rows ?? []) {
+    if (typeof r?.code === 'string' && r.code.trim().length > 0) codes.add(r.code);
+  }
+  return [...codes].sort((a, b) => a.localeCompare(b));
 }

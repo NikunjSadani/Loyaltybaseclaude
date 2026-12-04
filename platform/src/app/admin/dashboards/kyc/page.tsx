@@ -20,6 +20,8 @@ import { useDashboardProgram } from '@/lib/dashboard-program';
 import { ProgramFilter } from '@/components/admin/dashboard/ProgramFilter';
 import { ALL_TIME, dashboardMonthLabel, useDashboardMonth, withMonthParam } from '@/lib/dashboard-month';
 import { MonthPicker, SnapshotTag } from '@/components/admin/dashboard/MonthPicker';
+import { isNotOutletTypeScoped, useDashboardOutletType, withOutletTypeParam } from '@/lib/dashboard-outlet-type';
+import { NotOutletTypeScopedNote, OutletTypeFilter } from '@/components/admin/dashboard/OutletTypeFilter';
 
 // Dashboard month (owner 2026-12-02 — ONE Month picker next to the Program filter; default the current IST month):
 //  - follows the month: SLA averages / compliance / sample (KYCs APPROVED in the month), top rejection reasons
@@ -60,6 +62,10 @@ interface KycDashboardData {
   /** KYCs approved in the month (the SLA cohort); null under All time. Older API: absent. */
   approvedInMonth?: number | null;
   availablePrograms: string[];
+  /** The tenant's distinct live outlet types (Outlet type dropdown source). Older API: absent → []. */
+  availableOutletTypes?: string[];
+  /** Section keys that could NOT be split by the selected outlet type (e.g. "quality" / "quality.reUploadRatePct"). */
+  notOutletTypeScoped?: string[];
   universe: { addressableOutlets: number; notInterested: number; inactive: number };
   headline: {
     coveragePct: number;
@@ -240,9 +246,14 @@ export default function AdminKycDashboardPage() {
   const { month, ready: monthReady, setMonth } = monthState;
   // The month the data ON SCREEN was fetched for (labels never follow the picker ahead of the numbers).
   const [dataMonth, setDataMonth] = useState<string>(month);
+  // Outlet type filter ('' = All outlet types → no param). Options from the response's availableOutletTypes;
+  // the last-known list is kept across a failed refetch.
+  const outletTypeState = useDashboardOutletType();
+  const { outletType, ready: outletTypeReady, setOutletType, reconcile: reconcileOutletType } = outletTypeState;
+  const [outletTypeOptions, setOutletTypeOptions] = useState<string[]>([]);
 
   useEffect(() => {
-    if (!programReady || !monthReady) return;
+    if (!programReady || !monthReady || !outletTypeReady) return;
     let cancelled = false;
     let dropped = false; // response discarded because its program isn't usable → a fresh fetch follows
     setLoading(true);
@@ -251,7 +262,7 @@ export default function AdminKycDashboardPage() {
     const base = programName
       ? `/api/admin/dashboard/kyc?programName=${encodeURIComponent(programName)}`
       : '/api/admin/dashboard/kyc';
-    const url = withMonthParam(base, month);
+    const url = withOutletTypeParam(withMonthParam(base, month), outletType);
     fetch(url, { headers: { ...authHeader() } })
       .then(async (r) => {
         if (!r.ok) throw new Error(`Request failed (${r.status})`);
@@ -267,7 +278,11 @@ export default function AdminKycDashboardPage() {
         if (Array.isArray(payload.availablePrograms)) setProgramOptions(payload.availablePrograms);
         // A program this tenant can't use (stale session value / link) → back to All programs, said out loud.
         // KYC keeps its ORIGINAL rule: one listed program is enough (single-program tenants honour ?program=).
+        const outletTypes = Array.isArray(payload.availableOutletTypes) ? payload.availableOutletTypes : [];
+        setOutletTypeOptions(outletTypes);
         if (!reconcile(programName, payload.availablePrograms, KYC_MIN_PROGRAMS)) { dropped = true; return; }
+        // An outlet type this tenant doesn't have (stale link) → back to All outlet types, said out loud.
+        if (!reconcileOutletType(outletType, outletTypes)) { dropped = true; return; }
         setData(payload);
         setDataMonth(payload.monthFilter?.month ?? month);
       })
@@ -279,7 +294,7 @@ export default function AdminKycDashboardPage() {
       })
       .finally(() => { if (!cancelled && !dropped) setLoading(false); });
     return () => { cancelled = true; };
-  }, [programName, programReady, reconcile, month, monthReady]);
+  }, [programName, programReady, reconcile, month, monthReady, outletType, outletTypeReady, reconcileOutletType]);
 
   const funnelMax = useMemo(
     () => (data && data.funnel.length ? Math.max(...data.funnel.map((s) => s.count), 1) : 1),
@@ -311,6 +326,15 @@ export default function AdminKycDashboardPage() {
         droppedProgram={programFilterState.droppedProgram}
         onDismissDropped={programFilterState.dismissDropped}
         minPrograms={0}
+      />
+      <OutletTypeFilter
+        id="kyc-outlet-type-filter"
+        testId="kyc-outlet-type-filter"
+        outletTypes={outletTypeOptions}
+        value={outletType}
+        onChange={setOutletType}
+        droppedOutletType={outletTypeState.droppedOutletType}
+        onDismissDropped={outletTypeState.dismissDropped}
       />
       <MonthPicker
         id="kyc-month-filter"
@@ -375,7 +399,10 @@ export default function AdminKycDashboardPage() {
   /* ── Empty state: a specific program is selected but it has no addressable outlets. Show a light
         note (header + Program filter stay visible so the user can switch back) rather than a whole
         dashboard of zeros. Not shown for "All programs" (a genuinely empty tenant renders normally). ── */
-  if (programName && universe.addressableOutlets === 0) {
+  // Not-split-by-outlet-type label for a section the backend could not scope (only while a type is selected).
+  const nts = (key: string) => isNotOutletTypeScoped(outletType, data.notOutletTypeScoped, key);
+
+  if ((programName || outletType) && universe.addressableOutlets === 0) {
     return (
       <div className="space-y-6" data-testid="kyc-dashboard">
         <div className="flex flex-wrap items-end justify-between gap-2">
@@ -395,10 +422,22 @@ export default function AdminKycDashboardPage() {
         <Card className="border border-gray-100 shadow-sm rounded-2xl" data-testid="kyc-dashboard-empty">
           <CardContent className="py-12 flex flex-col items-center text-center gap-2">
             <Store className="w-8 h-8 text-gray-300" />
-            <p className="text-sm font-semibold text-gray-600">No outlets found for this program.</p>
-            <p className="text-xs text-gray-400 max-w-md">
-              No addressable outlets are tagged to “{programName}”. Pick another program or switch back to All programs.
-            </p>
+            {outletType ? (
+              <>
+                <p className="text-sm font-semibold text-gray-600">No outlets found for these filters.</p>
+                <p className="text-xs text-gray-400 max-w-md">
+                  No addressable outlets match {programName ? <>program “{programName}” and </> : null}outlet type
+                  “{outletType}”. Pick another filter or switch back to All outlet types.
+                </p>
+              </>
+            ) : (
+              <>
+                <p className="text-sm font-semibold text-gray-600">No outlets found for this program.</p>
+                <p className="text-xs text-gray-400 max-w-md">
+                  No addressable outlets are tagged to “{programName}”. Pick another program or switch back to All programs.
+                </p>
+              </>
+            )}
           </CardContent>
         </Card>
       </div>
@@ -429,6 +468,7 @@ export default function AdminKycDashboardPage() {
       <div className="flex flex-wrap items-center gap-2">
         <p className="text-xs font-semibold text-gray-400 uppercase tracking-wide">Where KYC stands today</p>
         <SnapshotTag testId="snapshot-tag-headline" />
+        {(nts('headline') || nts('universe')) && <NotOutletTypeScopedNote />}
       </div>
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4">
         <StatCard
@@ -476,6 +516,7 @@ export default function AdminKycDashboardPage() {
           <div className="flex flex-wrap items-center gap-2">
             <CardTitle>KYC Pipeline</CardTitle>
             <SnapshotTag testId="snapshot-tag-pipeline" />
+            {nts('funnel') && <NotOutletTypeScopedNote />}
           </div>
           <p className="text-xs text-gray-400 mt-0.5">
             Where every addressable outlet stands today (% of {fmtInt(universe.addressableOutlets)} addressable) · {fmtPct(headline.approvalRatePct)} approval rate
@@ -519,6 +560,7 @@ export default function AdminKycDashboardPage() {
             <div className="flex flex-wrap items-center gap-2">
               <CardTitle>Approval Bottlenecks</CardTitle>
               <SnapshotTag testId="snapshot-tag-bottlenecks" />
+              {nts('buckets') && <NotOutletTypeScopedNote />}
             </div>
             <p className="text-xs text-gray-400 mt-0.5">Within-SLA vs breached, per approval stage · business hours (Mon–Fri)</p>
           </CardHeader>
@@ -535,6 +577,7 @@ export default function AdminKycDashboardPage() {
             <p className="text-xs text-gray-400 mt-0.5">
               Average turnaround across {fmtInt(sla.sampleSize)} KYCs approved {periodIn} · field target 24h · Gifsy target 96h · business hours (Mon–Fri)
             </p>
+            {nts('sla') && <NotOutletTypeScopedNote className="mt-1" />}
             {dataMonth !== ALL_TIME && typeof data.approvedInMonth === 'number' && (
               <p className="text-xs font-semibold text-gray-700 mt-1" data-testid="kyc-approved-in-month">
                 Approved in {periodLabel}: {fmtInt(data.approvedInMonth)}
@@ -581,6 +624,7 @@ export default function AdminKycDashboardPage() {
           <CardHeader>
             <CardTitle data-testid="kyc-rejections-title">Top Rejection Reasons · {periodLabel}</CardTitle>
             <p className="text-xs text-gray-400 mt-0.5">Why outlets got rejected or asked to re-upload — rejections recorded {periodIn}</p>
+            {nts('quality.topRejectionReasons') && <NotOutletTypeScopedNote className="mt-1" />}
           </CardHeader>
           <CardContent className="pb-5 space-y-4">
             {quality.topRejectionReasons.length === 0 && (
@@ -614,6 +658,7 @@ export default function AdminKycDashboardPage() {
               <SnapshotTag testId="snapshot-tag-reupload" />
             </div>
             <p className="text-xs text-gray-400 mt-0.5">Share of submissions currently sent back for re-upload</p>
+            {nts('quality.reUploadRatePct') && <NotOutletTypeScopedNote className="mt-1" />}
           </CardHeader>
           <CardContent className="pb-6 flex flex-col items-center justify-center gap-2 py-6">
             <Store className="w-7 h-7 text-amber-500" />
@@ -633,6 +678,7 @@ export default function AdminKycDashboardPage() {
                 <SnapshotTag testId="snapshot-tag-coverage" />
               </div>
               <p className="text-xs text-gray-400 mt-0.5">Approved vs addressable outlets, by dimension</p>
+              {nts('coverageBy') && <NotOutletTypeScopedNote className="mt-1" />}
             </div>
             <div className="flex items-center gap-1 bg-gray-100 rounded-lg p-1" role="tablist">
               {COVERAGE_TABS.map((t) => (

@@ -12,9 +12,11 @@ import { AppliesToOutletFacets } from '../../common/applies-to/applies-to';
 import { scopedKpiPredicates } from '../../sales/outlet-kpi-scope.helper';
 import {
   type ProgramCatalog,
+  loadAvailableOutletTypes,
   loadProgramCatalog,
   normalizeFilterParam,
-  partnerProgramScope,
+  outletTypeWhere,
+  partnerOutletScope,
   programNameIn,
 } from './dashboard-program-filter';
 
@@ -77,7 +79,11 @@ export class ProgramHealthDashboardService {
    * "count" for this tenant. NEVER add isActive:true here (trap 1). The kycIntent `not` is
    * wrapped in OR so the (vast majority) NULL-intent outlets survive (trap 2).
    */
-  private static addressableWhere(clientId: string, programVariants: readonly string[] | null = null): Prisma.OutletWhereInput {
+  private static addressableWhere(
+    clientId: string,
+    programVariants: readonly string[] | null = null,
+    outletType: string | null = null,
+  ): Prisma.OutletWhereInput {
     return {
       clientId,
       deletedAt: null,
@@ -85,6 +91,8 @@ export class ProgramHealthDashboardService {
       // Program filter (no key at all when unfiltered → the where is byte-identical to before).
       // Every stored whitespace variant of the selected program (`in: []` for an unknown one → zeros).
       ...(programVariants ? { programName: programNameIn(programVariants) } : {}),
+      // Outlet-type filter (OutletType.code, exact; no key when unfiltered; unknown type → zeros).
+      ...outletTypeWhere(outletType),
       // Exclude BOTH NOT_INTERESTED (sales-declined) and PARKED (admin-removed from the
       // pipeline) from the addressable universe. notIn drops NULL rows, so the {null} OR
       // branch keeps the common null-intent pending outlets.
@@ -110,15 +118,22 @@ export class ProgramHealthDashboardService {
    *   (activation / participation / target rollup) is filtered by programName; points-economy, liability and redemptions are restricted to
    *   partners owning ≥1 LIVE outlet in the program (KYC-dashboard grain: a multi-program partner counts
    *   in each of its programs). Unknown program → zeros, never an error.
+   * @param outletTypeInput optional OutletType.code (exact — the Overview billing card's definition; '' / absent = all
+   *   types; repeated / over-long → 400). Scopes EVERY section exactly like the program filter (outlet universe
+   *   directly; partner-grain sections via the partner's LIVE outlets), ANDed with the program on the SAME outlet.
+   *   Unknown type → zeros. `availableOutletTypes` is the unfiltered dropdown source; `notOutletTypeScoped` lists
+   *   any section that could not be scoped (none today).
    */
-  async programHealth(user: JwtPayload, monthInput?: unknown, programName?: unknown) {
+  async programHealth(user: JwtPayload, monthInput?: unknown, programName?: unknown, outletTypeInput?: unknown) {
     const clientId = user.clientId;
     const program = normalizeFilterParam(programName, 'program');
+    const outletType = normalizeFilterParam(outletTypeInput, 'outletType');
     // Program catalog (trimmed dropdown + raw variants). Read FIRST only when a program is selected (its
     // variants scope every query); unfiltered it is read at the end, so the universe pull stays call #1.
     let catalog: ProgramCatalog | null = program ? await loadProgramCatalog(this.prisma, clientId) : null;
     const variants = program && catalog ? catalog.variantsOf(program) : null;
-    const partnerScope = partnerProgramScope(variants);
+    // Program-only → exactly the old partnerProgramScope(variants); neither filter → {}.
+    const partnerScope = partnerOutletScope(variants, outletType);
     const now = new Date();
     const dm = toDashboardMonth(monthInput, 'period', now);
     // The month the inherently monthly cards show (the picked month; the current IST month under All time).
@@ -132,7 +147,7 @@ export class ProgramHealthDashboardService {
       wallet: { partner: { user: { clientId }, ...partnerScope } },
     };
 
-    const addressableWhere = ProgramHealthDashboardService.addressableWhere(clientId, variants);
+    const addressableWhere = ProgramHealthDashboardService.addressableWhere(clientId, variants, outletType);
 
     // ── Pull every addressable outlet ONCE with its owner + latest KYC submission ──
     // (mirrors buildOutlets/kycDashboard: latest submission = orderBy createdAt desc take 1).
@@ -523,6 +538,8 @@ export class ProgramHealthDashboardService {
     // AFTER the universe pull so outlet.findMany call #1 stays the universe query.
     catalog = catalog ?? (await loadProgramCatalog(this.prisma, clientId));
     const availablePrograms = catalog.available;
+    // Outlet-type dropdown source — filter-independent (same list as the Overview billing card).
+    const availableOutletTypes = await loadAvailableOutletTypes(this.prisma, clientId);
 
     // ── Resolve tenant slug for the scope echo (mirrors kycDashboard). ──────────
     let tenantSlug = 'ALL';
@@ -549,6 +566,9 @@ export class ProgramHealthDashboardService {
       availablePrograms,
       // Metrics that could NOT be tied to a program (none — every section joins to outlets).
       notProgramScoped: [] as string[],
+      availableOutletTypes,
+      // Metrics that could NOT be tied to an outlet type (none — every section joins to outlets the same way).
+      notOutletTypeScoped: [] as string[],
       activation: {
         registered,
         kycApproved,

@@ -32,6 +32,8 @@ import { useDashboardProgram, withProgramParam, isTenantWideMetric, MIN_PROGRAMS
 import { ProgramFilter, TenantWideNote } from '@/components/admin/dashboard/ProgramFilter';
 import { ALL_TIME, dashboardMonthLabel, useDashboardMonth, withMonthParam } from '@/lib/dashboard-month';
 import { MonthPicker, MonthlyCardNote, SnapshotTag } from '@/components/admin/dashboard/MonthPicker';
+import { isNotOutletTypeScoped, useDashboardOutletType, withOutletTypeParam } from '@/lib/dashboard-outlet-type';
+import { NotOutletTypeScopedNote, OutletTypeFilter } from '@/components/admin/dashboard/OutletTypeFilter';
 
 const DARK_NAVY = '#1A1A2E';
 
@@ -92,6 +94,10 @@ interface ProgramHealthData {
   availablePrograms?: string[];
   /** Metric keys that stay tenant-wide when a program is selected (e.g. "pointsEconomy" / "pointsEconomy.issued"). */
   notProgramScoped?: string[];
+  /** The tenant's distinct live outlet types (Outlet type dropdown source). Older API: absent → []. */
+  availableOutletTypes?: string[];
+  /** Metric keys that could NOT be split by the selected outlet type (section or "section.metric"). */
+  notOutletTypeScoped?: string[];
   targetAchievement: {
     period: string;
     primary: KpiRow | null;
@@ -177,12 +183,14 @@ interface StatCardProps {
   valColor: string;
   /** Show the "Tenant-wide — not split by program" note under the value. */
   tenantWide?: boolean;
+  /** Show the "not split by outlet type" note under the value. */
+  notTypeSplit?: boolean;
   /** A "right now" figure — tagged "As of today — not affected by the month". */
   snapshot?: boolean;
   testId?: string;
 }
 
-function StatCard({ label, value, sub, icon: Icon, iconBg, iconColor, valColor, tenantWide, snapshot, testId }: StatCardProps) {
+function StatCard({ label, value, sub, icon: Icon, iconBg, iconColor, valColor, tenantWide, notTypeSplit, snapshot, testId }: StatCardProps) {
   return (
     // Layout (owner 2026-11-24): the icon sits on the LABEL row so the value gets the card's full width — a big figure
     // ("4,40,968", "₹64,14,997") must never run under the icon or clip on a laptop-width row.
@@ -197,6 +205,7 @@ function StatCard({ label, value, sub, icon: Icon, iconBg, iconColor, valColor, 
         <p className={`text-2xl xl:text-3xl font-bold mt-2 tabular-nums leading-tight whitespace-nowrap ${valColor}`}>{value}</p>
         {sub && <p className="text-[11px] text-gray-400 mt-1 leading-snug">{sub}</p>}
         {tenantWide && <TenantWideNote className="mt-1" />}
+        {notTypeSplit && <NotOutletTypeScopedNote className="mt-1" />}
         {snapshot && <SnapshotTag className="mt-2" />}
       </CardContent>
     </Card>
@@ -240,14 +249,19 @@ export default function AdminProgramHealthDashboardPage() {
   // Shared dashboard month ('YYYY-MM' | 'all'; default the current IST month) — always sent.
   const monthState = useDashboardMonth();
   const { month, ready: monthReady, setMonth } = monthState;
+  // Outlet type filter ('' = All outlet types → no param, request unchanged). Last-known options kept on failure.
+  const outletTypeState = useDashboardOutletType();
+  const { outletType, ready: outletTypeReady, setOutletType, reconcile: reconcileOutletType } = outletTypeState;
+  const [outletTypeOptions, setOutletTypeOptions] = useState<string[]>([]);
 
   useEffect(() => {
-    if (!programReady || !monthReady) return;
+    if (!programReady || !monthReady || !outletTypeReady) return;
     let cancelled = false;
-    let dropped = false; // response discarded because its program isn't usable → a fresh fetch follows
+    let dropped = false; // response discarded because its program / outlet type isn't usable → a fresh fetch follows
     setLoading(true);
     setError(null);
-    fetch(withMonthParam(withProgramParam('/api/admin/dashboard/program-health', program), month), { headers: { ...authHeader() } })
+    const url = withOutletTypeParam(withMonthParam(withProgramParam('/api/admin/dashboard/program-health', program), month), outletType);
+    fetch(url, { headers: { ...authHeader() } })
       .then(async (r) => {
         if (!r.ok) throw await requestError(r);
         const json: unknown = await r.json();
@@ -261,7 +275,11 @@ export default function AdminProgramHealthDashboardPage() {
         if (cancelled) return;
         const available = Array.isArray(payload.availablePrograms) ? payload.availablePrograms : [];
         setProgramOptions(available);
+        const outletTypes = Array.isArray(payload.availableOutletTypes) ? payload.availableOutletTypes : [];
+        setOutletTypeOptions(outletTypes);
         if (!reconcile(program, available)) { dropped = true; return; }
+        // An outlet type this tenant doesn't have (stale link) → back to All outlet types, said out loud.
+        if (!reconcileOutletType(outletType, outletTypes)) { dropped = true; return; }
         setData(payload);
       })
       .catch((err: unknown) => {
@@ -269,7 +287,7 @@ export default function AdminProgramHealthDashboardPage() {
       })
       .finally(() => { if (!cancelled && !dropped) setLoading(false); });
     return () => { cancelled = true; };
-  }, [program, programReady, month, monthReady, reconcile]);
+  }, [program, programReady, month, monthReady, reconcile, outletType, outletTypeReady, reconcileOutletType]);
 
   const funnelMax = useMemo(
     () => (data ? Math.max(data.activation.registered, 1) : 1),
@@ -308,6 +326,15 @@ export default function AdminProgramHealthDashboardPage() {
           onDismissDropped={programState.dismissDropped}
         />
       )}
+      <OutletTypeFilter
+        id="ph-outlet-type-filter"
+        testId="ph-outlet-type-filter"
+        outletTypes={outletTypeOptions}
+        value={outletType}
+        onChange={setOutletType}
+        droppedOutletType={outletTypeState.droppedOutletType}
+        onDismissDropped={outletTypeState.dismissDropped}
+      />
       <MonthPicker
         id="program-health-month-filter"
         testId="program-health-month-filter"
@@ -364,6 +391,7 @@ export default function AdminProgramHealthDashboardPage() {
   const primaryPct = targetAchievement.primary
     ? kpiPct(targetAchievement.primary.achieved, targetAchievement.primary.target) : null;
   const tw = (key: string) => isTenantWideMetric(program, data.notProgramScoped, key);
+  const nts = (key: string) => isNotOutletTypeScoped(outletType, data.notOutletTypeScoped, key);
   // Labels come from the RESPONSE (never the picker), so a refetch in flight never labels the old numbers as the
   // newly picked month. `appliedMonth` = what the server applied ('all' = All time).
   const appliedMonth = data.monthFilter?.month ?? pointsEconomy.period ?? redemptions.period ?? scope.period;
@@ -429,6 +457,7 @@ export default function AdminProgramHealthDashboardPage() {
           </p>
           {allTime && <MonthlyCardNote month={targetAchievement.period} className="mt-2" testId="target-achievement-monthly-note" />}
           {tw('targetAchievement') && <TenantWideNote className="mt-1" />}
+            {nts('targetAchievement') && <NotOutletTypeScopedNote className="mt-1" />}
         </CardHeader>
         <CardContent className="pb-6 space-y-6">
 
@@ -562,6 +591,7 @@ export default function AdminProgramHealthDashboardPage() {
             <p className="text-xs text-gray-400 mt-0.5">Addressable outlets earning in {dashboardMonthLabel(participationMonth)}</p>
             {allTime && <MonthlyCardNote month={participationMonth} className="mt-2" testId="participation-monthly-note" />}
             {tw('participation.activeRatePct') && <TenantWideNote className="mt-1" />}
+            {nts('participation.activeRatePct') && <NotOutletTypeScopedNote className="mt-1" />}
           </CardHeader>
           <CardContent className="pb-6 flex flex-col items-center justify-center gap-1 py-6">
             <p className="text-5xl font-bold text-emerald-600" data-testid="participation-rate">
@@ -581,6 +611,7 @@ export default function AdminProgramHealthDashboardPage() {
             </p>
             {allTime && <MonthlyCardNote month={participationMonth} className="mt-2" testId="trend-monthly-note" />}
             {tw('participation.trend') && <TenantWideNote className="mt-1" />}
+            {nts('participation.trend') && <NotOutletTypeScopedNote className="mt-1" />}
           </CardHeader>
           <CardContent className="pb-6">
             <div style={{ width: '100%', height: 220 }}>
@@ -619,6 +650,7 @@ export default function AdminProgramHealthDashboardPage() {
             </p>
             <div><SnapshotTag className="mt-1" testId="activation-funnel-snapshot" /></div>
             {tw('activation.funnel') && <TenantWideNote className="mt-1" />}
+            {nts('activation.funnel') && <NotOutletTypeScopedNote className="mt-1" />}
           </CardHeader>
           <CardContent className="pb-5 space-y-3">
             {funnelStages.map((s) => (
@@ -636,6 +668,7 @@ export default function AdminProgramHealthDashboardPage() {
             <p className="text-xs text-gray-400 mt-0.5">Median days from outlet creation to KYC approval</p>
             <div><SnapshotTag className="mt-1" testId="time-to-activate-snapshot" /></div>
             {tw('activation.medianTimeToActivateDays') && <TenantWideNote className="mt-1" />}
+            {nts('activation.medianTimeToActivateDays') && <NotOutletTypeScopedNote className="mt-1" />}
           </CardHeader>
           <CardContent className="pb-6 flex flex-col items-center justify-center gap-1 py-8">
             <p className="text-5xl font-bold text-indigo-600">
@@ -659,23 +692,23 @@ export default function AdminProgramHealthDashboardPage() {
         </CardHeader>
         <CardContent className="pb-6">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6 gap-4">
-            <StatCard label={`Issued · ${sumPeriodLabel}`} value={fmtInt(pointsEconomy.issued)} sub="EARN points" tenantWide={tw('pointsEconomy.issued')}
+            <StatCard label={`Issued · ${sumPeriodLabel}`} value={fmtInt(pointsEconomy.issued)} sub="EARN points" tenantWide={tw('pointsEconomy.issued')} notTypeSplit={nts('pointsEconomy.issued')}
               testId="pe-issued"
               icon={TrendingUp} iconBg="bg-green-100" iconColor="text-green-700" valColor="text-green-700" />
-            <StatCard label={`Redeemed · ${sumPeriodLabel}`} value={fmtInt(pointsEconomy.redeemed)} sub="REDEEM points" tenantWide={tw('pointsEconomy.redeemed')}
+            <StatCard label={`Redeemed · ${sumPeriodLabel}`} value={fmtInt(pointsEconomy.redeemed)} sub="REDEEM points" tenantWide={tw('pointsEconomy.redeemed')} notTypeSplit={nts('pointsEconomy.redeemed')}
               testId="pe-redeemed"
               icon={Gift} iconBg="bg-purple-100" iconColor="text-purple-600" valColor="text-purple-700" />
             <StatCard label="Outstanding Liability" value={fmtInt(pointsEconomy.outstandingLiabilityPoints)}
-              sub={`${fmtRupees(pointsEconomy.outstandingLiabilityRupees)} redeemable${liabilitySplitNote(pointsEconomy.owedPoints, pointsEconomy.owedWallets) ? ` · ${liabilitySplitNote(pointsEconomy.owedPoints, pointsEconomy.owedWallets)}` : ''}`} tenantWide={tw('pointsEconomy.outstandingLiabilityPoints')}
+              sub={`${fmtRupees(pointsEconomy.outstandingLiabilityRupees)} redeemable${liabilitySplitNote(pointsEconomy.owedPoints, pointsEconomy.owedWallets) ? ` · ${liabilitySplitNote(pointsEconomy.owedPoints, pointsEconomy.owedWallets)}` : ''}`} tenantWide={tw('pointsEconomy.outstandingLiabilityPoints')} notTypeSplit={nts('pointsEconomy.outstandingLiabilityPoints')}
               snapshot testId="pe-liability"
               icon={Coins} iconBg="bg-blue-100" iconColor="text-blue-600" valColor="text-blue-700" />
-            <StatCard label="Liability (₹)" value={fmtRupees(pointsEconomy.outstandingLiabilityRupees)} sub="at tenant rate" tenantWide={tw('pointsEconomy.outstandingLiabilityRupees')}
+            <StatCard label="Liability (₹)" value={fmtRupees(pointsEconomy.outstandingLiabilityRupees)} sub="at tenant rate" tenantWide={tw('pointsEconomy.outstandingLiabilityRupees')} notTypeSplit={nts('pointsEconomy.outstandingLiabilityRupees')}
               snapshot testId="pe-liability-rupees"
               icon={Coins} iconBg="bg-sky-100" iconColor="text-sky-600" valColor="text-sky-700" />
-            <StatCard label={`Breakage · ${sumPeriodLabel}`} value={fmtPct(pointsEconomy.breakagePct)} sub="expired ÷ issued" tenantWide={tw('pointsEconomy.breakagePct')}
+            <StatCard label={`Breakage · ${sumPeriodLabel}`} value={fmtPct(pointsEconomy.breakagePct)} sub="expired ÷ issued" tenantWide={tw('pointsEconomy.breakagePct')} notTypeSplit={nts('pointsEconomy.breakagePct')}
               testId="pe-breakage"
               icon={ArrowDownCircle} iconBg="bg-red-100" iconColor="text-red-600" valColor="text-red-700" />
-            <StatCard label="Expiring ≤ 30d" value={fmtInt(pointsEconomy.expiringIn30dPoints)} sub="points at risk" tenantWide={tw('pointsEconomy.expiringIn30dPoints')}
+            <StatCard label="Expiring ≤ 30d" value={fmtInt(pointsEconomy.expiringIn30dPoints)} sub="points at risk" tenantWide={tw('pointsEconomy.expiringIn30dPoints')} notTypeSplit={nts('pointsEconomy.expiringIn30dPoints')}
               snapshot testId="pe-expiring"
               icon={Hourglass} iconBg="bg-amber-100" iconColor="text-amber-600" valColor="text-amber-700" />
           </div>
@@ -691,6 +724,7 @@ export default function AdminProgramHealthDashboardPage() {
               Completed redemptions {redemptions.period === ALL_TIME ? 'across all time' : `placed in ${redemptionsLabel}`} (excludes pending/failed/cancelled/returned)
             </p>
             {tw('redemptions.byMode') && <TenantWideNote className="mt-1" />}
+            {nts('redemptions.byMode') && <NotOutletTypeScopedNote className="mt-1" />}
           </CardHeader>
           <CardContent className="pb-5 space-y-4">
             {byModeMerged.length === 0 && (
@@ -725,6 +759,7 @@ export default function AdminProgramHealthDashboardPage() {
               Today&apos;s status of the orders {redemptions.period === ALL_TIME ? 'placed across all time' : `placed in ${redemptionsLabel}`}
             </p>
             {tw('redemptions.fulfilment') && <TenantWideNote className="mt-1" />}
+            {nts('redemptions.fulfilment') && <NotOutletTypeScopedNote className="mt-1" />}
           </CardHeader>
           <CardContent className="pb-5">
             <table className="w-full text-sm">
