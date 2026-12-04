@@ -108,6 +108,12 @@ export interface PublicView {
   upi: PublicUpi;
   revealed: PublicCard[];
   totalRevealedPaise: number;
+  /**
+   * What has actually been PAID to the outlet (2026-12-04, owner): so the done screen can say "Paid to your UPI on …"
+   * instead of repeating the "paid within N days" promise after the money went out. Paid cards only — approval /
+   * rejection is never exposed on the public page. `lastPaidOn` = IST calendar day (YYYY-MM-DD) of the latest payment.
+   */
+  payout: { paidCards: number; paidPaise: number; lastPaidOn: string | null };
 }
 
 export interface PublicClosed {
@@ -155,7 +161,7 @@ const REDEMPTION_SELECT = {
   campaign: { select: { name: true, redemptionOn: true, startsAt: true, endsAt: true, settings: true } },
   outlet: { select: { id: true, outletCode: true, name: true, upiId: true, upiKey: true } },
   club: { select: { name: true } },
-  cards: { select: { slot: true, revealedAt: true, amountPaise: true }, orderBy: { slot: 'asc' } },
+  cards: { select: { slot: true, revealedAt: true, amountPaise: true, payoutStatus: true, paidAt: true }, orderBy: { slot: 'asc' } },
 } satisfies Prisma.ScratchRedemptionSelect;
 
 type LoadedRedemption = Prisma.ScratchRedemptionGetPayload<{ select: typeof REDEMPTION_SELECT }>;
@@ -183,6 +189,11 @@ export function maskMobile(m: string): string {
 
 function toCard(c: { slot: number | null; amountPaise: bigint | null }): PublicCard {
   return { slot: c.slot ?? 0, amountPaise: Number(c.amountPaise ?? 0n) };
+}
+
+/** IST calendar day (YYYY-MM-DD) of an instant — paidAt is stored as the start of an IST day. */
+function istDayOf(d: Date): string {
+  return new Date(d.getTime() + 330 * 60_000).toISOString().slice(0, 10);
 }
 
 function normHost(host: string | undefined | null): string {
@@ -318,6 +329,8 @@ export class ScratchPublicService {
       };
     }
     const revealed = red.cards.filter((c) => c.revealedAt !== null).map(toCard);
+    const paid = red.cards.filter((c) => c.revealedAt !== null && c.payoutStatus === 'PAID');
+    const lastPaidAt = paid.reduce<Date | null>((m, c) => (c.paidAt && (!m || c.paidAt > m) ? c.paidAt : m), null);
     return {
       state: 'OK',
       clientSlug: red.clientId,
@@ -342,6 +355,11 @@ export class ScratchPublicService {
       upi: this.upiView(red.upiIdSnapshot, red.outlet.upiId),
       revealed,
       totalRevealedPaise: revealed.reduce((a, c) => a + c.amountPaise, 0),
+      payout: {
+        paidCards: paid.length,
+        paidPaise: paid.reduce((a, c) => a + Number(c.amountPaise ?? 0n), 0),
+        lastPaidOn: lastPaidAt ? istDayOf(lastPaidAt) : null,
+      },
     };
   }
 

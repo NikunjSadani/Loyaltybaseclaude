@@ -180,6 +180,25 @@ describe('ScratchPublicService — GET (read-only, M6)', () => {
     expect(v.state).toBe('OK');
   });
 
+  it('payout summary: PAID revealed cards only (amount, count, latest IST day) — never approval / rejection (owner 2026-12-04)', async () => {
+    const day = (d: string) => new Date(`${d}T00:00:00+05:30`); // paidAt = start of an IST day
+    const p = makePrisma({
+      red: redemption({
+        cards: [
+          { slot: 1, revealedAt: new Date(), amountPaise: 5000n, payoutStatus: 'PAID', paidAt: day('2026-12-01') },
+          { slot: 2, revealedAt: new Date(), amountPaise: 10000n, payoutStatus: 'PAID', paidAt: day('2026-12-03') },
+          { slot: 3, revealedAt: new Date(), amountPaise: 2000n, payoutStatus: 'FAILED', paidAt: null },
+          { slot: 4, revealedAt: null, amountPaise: 9900n, payoutStatus: 'NONE', paidAt: null },
+        ],
+      }),
+    });
+    const v: any = await svc(p).view(TOKEN, HOST);
+    expect(v.payout).toEqual({ paidCards: 2, paidPaise: 15000, lastPaidOn: '2026-12-03' });
+    expect(JSON.stringify(v)).not.toMatch(/REJECTED|APPROVED|approvalStatus/);
+    const none: any = await svc(makePrisma({ red: redemption({ cards: [{ slot: 1, revealedAt: new Date(), amountPaise: 5000n, payoutStatus: 'NONE', paidAt: null }] }) })).view(TOKEN, HOST);
+    expect(none.payout).toEqual({ paidCards: 0, paidPaise: 0, lastPaidOn: null });
+  });
+
   it.each([
     ['tenant flag off', { features: { scratchCards: false } }, 'MODULE_OFF'],
     ['tenant flag absent', { features: {} }, 'MODULE_OFF'],

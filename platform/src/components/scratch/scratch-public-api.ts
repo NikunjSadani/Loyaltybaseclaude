@@ -43,6 +43,8 @@ export interface PublicView {
   upi: PublicUpi;
   revealed: PublicCard[];
   totalRevealedPaise: number;
+  /** Paid cards only (never approval / rejection). Older API builds may not send it. */
+  payout?: { paidCards: number; paidPaise: number; lastPaidOn: string | null };
 }
 export interface PublicClosed {
   state: 'CLOSED';

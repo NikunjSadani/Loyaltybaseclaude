@@ -393,6 +393,38 @@ function Grid({
   );
 }
 
+/** "1 Dec 2026" from an IST calendar day (YYYY-MM-DD). */
+function dayText(day: string): string {
+  const d = new Date(`${day}T00:00:00+05:30`);
+  return Number.isNaN(d.getTime()) ? day : d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' });
+}
+
+/**
+ * After payment the page says so (owner 2026-12-04) instead of repeating the "paid within N days" promise:
+ * everything paid ⇒ "Paid to your UPI on …"; part paid ⇒ what was paid + the promise for the rest.
+ */
+function PayoutLine({ view, total }: { view: PublicView; total: number }) {
+  const promise = view.campaign.payoutPromiseText ?? 'Your reward will be paid to your UPI ID after approval by the company.';
+  const p = view.payout;
+  if (!p || p.paidCards === 0) return <p>{promise}</p>;
+  const when = p.lastPaidOn ? ` on ${dayText(p.lastPaidOn)}` : '';
+  if (p.paidCards >= view.revealed.length && p.paidPaise >= total) {
+    return (
+      <p className="font-semibold text-green-700" data-testid="payout-paid">
+        ✅ {formatRupees(p.paidPaise)} paid to your UPI ID{when}.
+      </p>
+    );
+  }
+  return (
+    <>
+      <p className="font-semibold text-green-700" data-testid="payout-paid">
+        ✅ {formatRupees(p.paidPaise)} paid to your UPI ID{when}.
+      </p>
+      <p>The rest: {promise}</p>
+    </>
+  );
+}
+
 function Done({ view, total, alreadyDone }: { view: PublicView; total: number; alreadyDone: boolean }) {
   return (
     <section className="mx-auto w-full max-w-md rounded-2xl bg-white/95 p-8 text-center shadow-2xl">
@@ -413,10 +445,7 @@ function Done({ view, total, alreadyDone }: { view: PublicView; total: number; a
       </ul>
       <div className="mt-6 space-y-2 border-t pt-4 text-sm text-gray-700">
         {view.upi.maskedUpi && <p>Payout UPI ID: <span className="font-mono">{view.upi.maskedUpi}</span></p>}
-        <p>
-          {view.campaign.payoutPromiseText ??
-            'Your reward will be paid to your UPI ID after approval by the company.'}
-        </p>
+        <PayoutLine view={view} total={total} />
         <p className="text-xs text-gray-500">Reference: {view.ref}</p>
       </div>
     </section>

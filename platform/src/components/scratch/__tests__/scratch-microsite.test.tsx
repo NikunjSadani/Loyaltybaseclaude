@@ -437,3 +437,38 @@ describe('ScratchMicrosite — grid, scratch, reveal, congratulations', () => {
     expect(screen.queryByRole('button', { name: /tap to scratch/i })).toBeNull();
   });
 });
+
+describe('done screen after payment (owner 2026-12-04)', () => {
+  const doneView = (payout?: PublicView['payout']) =>
+    view({
+      cardCount: 2,
+      progress: 'SCRATCHED',
+      upi: { present: true, maskedUpi: 'sh****as@upi', locked: true },
+      revealed: [{ slot: 1, amountPaise: 5000 }, { slot: 2, amountPaise: 10000 }],
+      totalRevealedPaise: 15000,
+      ...(payout ? { payout } : {}),
+    });
+
+  it('nothing paid yet ⇒ the campaign promise (no "paid" claim)', () => {
+    renderSite(doneView({ paidCards: 0, paidPaise: 0, lastPaidOn: null }));
+    expect(screen.getByText('Paid to your UPI within 15 days of approval.')).toBeInTheDocument();
+    expect(screen.queryByTestId('payout-paid')).toBeNull();
+  });
+
+  it('everything paid ⇒ "₹150 paid to your UPI ID on 3 Dec 2026", the promise is gone', () => {
+    renderSite(doneView({ paidCards: 2, paidPaise: 15000, lastPaidOn: '2026-12-03' }));
+    expect(screen.getByTestId('payout-paid')).toHaveTextContent(/₹150.*paid to your UPI ID on 3 Dec 2026\./);
+    expect(screen.queryByText(/within 15 days/)).toBeNull();
+  });
+
+  it('part paid ⇒ what was paid + the promise for the rest', () => {
+    renderSite(doneView({ paidCards: 1, paidPaise: 5000, lastPaidOn: '2026-12-03' }));
+    expect(screen.getByTestId('payout-paid')).toHaveTextContent(/₹50.*paid to your UPI ID on 3 Dec 2026\./);
+    expect(screen.getByText(/The rest: Paid to your UPI within 15 days of approval\./)).toBeInTheDocument();
+  });
+
+  it('an older API without `payout` ⇒ the promise, unchanged', () => {
+    renderSite(doneView());
+    expect(screen.getByText('Paid to your UPI within 15 days of approval.')).toBeInTheDocument();
+  });
+});
