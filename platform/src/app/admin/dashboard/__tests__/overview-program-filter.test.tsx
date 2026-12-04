@@ -59,7 +59,13 @@ const monthOf = (u: string) => new URL(u, 'http://x').searchParams.get('month') 
 
 function mockFetch(
   kpis: Record<string, unknown> | ((month: string) => Record<string, unknown>),
-  opts: { failKpis?: boolean | ((month: string) => boolean); billingPrograms?: string[]; billingKpi?: boolean } = {},
+  opts: {
+    failKpis?: boolean | ((month: string) => boolean);
+    billingPrograms?: string[];
+    billingKpi?: boolean;
+    billingOutletTypes?: string[];
+    billingManagers?: { id: string; name: string; levelCode: string; levelName: string }[];
+  } = {},
 ) {
   const fn = vi.fn(async (url: string) => {
     const u = String(url);
@@ -89,6 +95,8 @@ function mockFetch(
             month: monthOf(u),
             kpi: opts.billingKpi ? { code: 'SAMT', label: 'Sales', unit: 'INR' } : null,
             availablePrograms: opts.billingPrograms ?? [],
+            availableOutletTypes: opts.billingOutletTypes ?? [],
+            availableManagers: opts.billingManagers ?? [],
           },
         }),
       };
@@ -244,8 +252,124 @@ describe('Admin Overview — program filter', () => {
   });
 });
 
+const OUTLET_TYPES = ['RETAIL', 'WHOLESALE'];
+const MANAGERS = [
+  { id: 'm1', name: 'Asha ASM', levelCode: 'ASM', levelName: 'Area Sales Manager' },
+  { id: 'm2', name: 'Sunil SO', levelCode: 'SO', levelName: 'Sales Officer' },
+];
+const BILLING_URL = '/api/admin/dashboard/billing-progress?';
+
+describe('Admin Overview — ONE filter bar + layout (owner 2026-12-04, option A)', () => {
+  const full = () => mockFetch(
+    { ...KPIS, availablePrograms: ['Gold', 'Silver'], notProgramScoped: [] },
+    { billingKpi: true, billingPrograms: ['Gold', 'Silver'], billingOutletTypes: OUTLET_TYPES, billingManagers: MANAGERS },
+  );
+
+  it('OV-F1: the filter bar holds Program, Month, Outlet type and Manager together (none inside the billing card)', async () => {
+    full();
+    render(<DashboardPage />);
+    const bar = await screen.findByTestId('overview-filter-bar');
+    const ot = await screen.findByTestId('billing-outlet-type');
+    const mgr = await screen.findByTestId('billing-manager');
+    const prog = await screen.findByTestId('overview-program-filter');
+    const month = screen.getByTestId('overview-month-filter');
+    for (const el of [prog, month, ot, mgr]) expect(bar).toContainElement(el);
+    const card = await screen.findByTestId('billing-progress-card');
+    expect(card).not.toContainElement(ot);
+    expect(card).not.toContainElement(mgr);
+    // The scope hint is visible before choosing; managers stay grouped by level; defaults as before.
+    expect(screen.getByRole('combobox', { name: 'Outlet type (billing progress)' })).toBe(ot);
+    expect(screen.getByRole('combobox', { name: 'Manager (billing progress)' })).toBe(mgr);
+    expect(ot).toHaveDisplayValue('All outlet types');
+    expect(mgr).toHaveDisplayValue('Everyone');
+    expect(mgr.querySelector('optgroup[label="Area Sales Manager"]')).not.toBeNull();
+  });
+
+  it('OV-F2: Outlet type / Manager refetch ONLY billing progress with the param (kpis unchanged)', async () => {
+    const fn = full();
+    render(<DashboardPage />);
+    await screen.findByText('4,321');
+    const kpiCalls = urls(fn, KPIS_BASE).length;
+    fireEvent.change(await screen.findByTestId('billing-outlet-type'), { target: { value: 'RETAIL' } });
+    await waitFor(() => expect(urls(fn, BILLING_URL).some((u) => u.includes('outletType=RETAIL'))).toBe(true));
+    fireEvent.change(screen.getByTestId('billing-manager'), { target: { value: 'm1' } });
+    await waitFor(() => expect(urls(fn, BILLING_URL)).toContain(`${BILLING_URL}month=${CUR}&outletType=RETAIL&managerId=m1`));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(urls(fn, KPIS_BASE)).toHaveLength(kpiCalls);
+    expect(urls(fn, KPIS_BASE).some((u) => u.includes('outletType') || u.includes('managerId'))).toBe(false);
+  });
+
+  it('OV-F3: scope notes on Key metrics + Payout summary only while Outlet type or Manager is set', async () => {
+    full();
+    render(<DashboardPage />);
+    await screen.findByText('4,321');
+    const ot = await screen.findByTestId('billing-outlet-type');
+    expect(screen.queryByTestId('kpis-filter-scope-note')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('payout-filter-scope-note')).not.toBeInTheDocument();
+
+    fireEvent.change(ot, { target: { value: 'RETAIL' } });
+    const text = 'Whole client — the Outlet type / Manager filters apply to Monthly billing progress only';
+    expect(await screen.findByTestId('kpis-filter-scope-note')).toHaveTextContent(text);
+    expect(screen.getByTestId('payout-filter-scope-note')).toHaveTextContent(text);
+    expect(screen.getByTestId('overview-kpis')).toContainElement(screen.getByTestId('kpis-filter-scope-note'));
+    expect(screen.getByTestId('payout-summary')).toContainElement(screen.getByTestId('payout-filter-scope-note'));
+
+    fireEvent.change(ot, { target: { value: '' } });
+    await waitFor(() => expect(screen.queryByTestId('kpis-filter-scope-note')).not.toBeInTheDocument());
+    expect(screen.queryByTestId('payout-filter-scope-note')).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByTestId('billing-manager'), { target: { value: 'm2' } });
+    expect(await screen.findByTestId('kpis-filter-scope-note')).toBeInTheDocument();
+    expect(screen.getByTestId('payout-filter-scope-note')).toBeInTheDocument();
+
+    // A program alone is a whole-page filter → no scope note.
+    fireEvent.change(screen.getByTestId('billing-manager'), { target: { value: '' } });
+    fireEvent.change(screen.getByTestId('overview-program-filter'), { target: { value: 'Gold' } });
+    await waitFor(() => expect(screen.queryByTestId('kpis-filter-scope-note')).not.toBeInTheDocument());
+    expect(screen.queryByTestId('payout-filter-scope-note')).not.toBeInTheDocument();
+  });
+
+  it('OV-F4: order — filter bar, then billing progress, then Key metrics, then Payout summary (last)', async () => {
+    full();
+    render(<DashboardPage />);
+    await screen.findByText('4,321');
+    const card = await screen.findByTestId('billing-progress-card');
+    const bar = screen.getByTestId('overview-filter-bar');
+    const kpis = screen.getByTestId('overview-kpis');
+    const payout = screen.getByTestId('payout-summary');
+    const before = (a: Element, b: Element) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(before(bar, card)).toBe(true);
+    expect(before(card, kpis)).toBe(true);
+    expect(before(kpis, payout)).toBe(true);
+    // Key metrics: the four tiles in ONE compact strip (one row on xl).
+    const strip = screen.getByTestId('kpi-tile-activePartners').parentElement!;
+    expect(strip.className).toContain('xl:grid-cols-4');
+    for (const key of ['pendingKyc', 'pendingVisibility', 'totalRedeemablePoints']) {
+      expect(strip).toContainElement(screen.getByTestId(`kpi-tile-${key}`));
+    }
+  });
+
+  it('OV-F5: no enabled KPI (billing card hidden) → no Outlet type / Manager selects in the bar', async () => {
+    const fn = mockFetch(
+      { ...KPIS, availablePrograms: ['Gold', 'Silver'] },
+      { billingKpi: false, billingOutletTypes: OUTLET_TYPES, billingManagers: MANAGERS },
+    );
+    render(<DashboardPage />);
+    await screen.findByText('4,321');
+    await waitFor(() => expect(urls(fn, BILLING_URL).length).toBeGreaterThan(0));
+    await waitFor(() => expect(screen.queryByTestId('billing-progress-card')).not.toBeInTheDocument());
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByTestId('billing-outlet-type')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('billing-manager')).not.toBeInTheDocument();
+    // Program + Month stay in the bar.
+    const bar = screen.getByTestId('overview-filter-bar');
+    expect(bar).toContainElement(screen.getByTestId('overview-month-filter'));
+    expect(bar).toContainElement(await screen.findByTestId('overview-program-filter'));
+  });
+});
+
 describe('Admin Overview — page month', () => {
-  it('OV-M1: the Month picker shows ALWAYS (even with the program filter hidden); default = current IST month; 4 KPI tiles + Pending payouts tagged as snapshots', async () => {
+  it('OV-M1: the Month picker shows ALWAYS (even with the program filter hidden); default = current IST month; ONE snapshot tag on the Key metrics strip + Pending payouts', async () => {
     mockFetch({ ...KPIS, availablePrograms: ['Only'] });
     render(<DashboardPage />);
     await screen.findByText('4,321');
@@ -254,9 +378,16 @@ describe('Admin Overview — page month', () => {
     expect(picker.value).toBe(CUR);
     expect(screen.getByRole('combobox', { name: 'Month' })).toBe(picker);
     expect(screen.getByRole('option', { name: 'All time' })).toBeInTheDocument();
-    for (const key of ['activePartners', 'pendingKyc', 'pendingVisibility', 'totalRedeemablePoints', 'pendingPayouts']) {
+    // ONE tag at the strip heading (replaces the four per-tile tags) + the Pending payouts tile's own tag.
+    for (const key of ['kpis', 'pendingPayouts']) {
       expect(screen.getByTestId(`snapshot-tag-${key}`)).toHaveTextContent('As of today — not affected by the month');
     }
+    expect(screen.getByTestId('overview-kpis')).toContainElement(screen.getByTestId('snapshot-tag-kpis'));
+    for (const key of ['activePartners', 'pendingKyc', 'pendingVisibility', 'totalRedeemablePoints']) {
+      expect(screen.queryByTestId(`snapshot-tag-${key}`)).not.toBeInTheDocument();
+      expect(screen.getByTestId(`kpi-tile-${key}`)).not.toHaveTextContent('As of today');
+    }
+    expect(screen.getAllByText('As of today — not affected by the month')).toHaveLength(2);
     // Completed / Failed are NOT snapshots.
     expect(screen.getByTestId('payout-tile-completed')).not.toHaveTextContent('As of today');
     expect(screen.getByTestId('payout-tile-failed')).not.toHaveTextContent('As of today');
@@ -356,8 +487,8 @@ describe('Admin Overview — page month', () => {
       `Showing ${monthLabel(CUR)} — this card is monthly`,
     );
     expect(screen.getByTestId('kpi-visibility-waiting')).toHaveTextContent(`7 from ${monthLabel(CUR)}`);
-    // The big number is still a snapshot.
-    expect(screen.getByTestId('snapshot-tag-pendingVisibility')).toBeInTheDocument();
+    // The big numbers are still snapshots (the ONE strip tag).
+    expect(screen.getByTestId('snapshot-tag-kpis')).toBeInTheDocument();
   });
 
   it('OV-M8: while a month refetch runs the old numbers keep THEIR label + "Updating…"; a failed refetch shows an error, no numbers', async () => {

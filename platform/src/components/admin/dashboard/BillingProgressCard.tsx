@@ -13,13 +13,15 @@
  * export kind `billing-progress-outlets` — streams instantly, or 202 → Downloads page via useDownloadAction).
  *
  * Program: follows the Overview page's program filter (no dropdown on the card itself); the subtitle names it.
+ * Outlet type / Manager: owned by the Overview page's ONE filter bar (owner 2026-12-04) — passed in as props; the card
+ * reports its option lists back via `onFilterOptions` and the page renders them with `BillingScopeFilters`.
  * Month: follows the Overview page's month picker (`month` prop — no Month select on the card, owner 2026-12-02).
  * The card is inherently monthly, so under "All time" it shows the CURRENT IST month and says so (MonthlyCardNote).
  * Honest states: no enabled KPI → the card is hidden; no sales uploaded yet → says so (no fake zeros, no red
  * "behind pace"); future month → empty state; past month → "missed target"; fetch failure → an error (the previous
  * filter's numbers are never left on screen under new filters).
  */
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BillingComparison } from './BillingComparison';
 import { AlertCircle, ChevronLeft, ChevronRight, Download, Loader2, Receipt, RefreshCw } from 'lucide-react';
 import { authHeader } from '@/lib/api-client';
@@ -297,36 +299,125 @@ export const TVS_NOT_FOR_LIST =
   'A Target vs Sales file isn’t available for this list — “Download outlet list (Excel)” gives these outlets; ' +
   'the Target vs Sales file can only be filtered by a progress bucket.';
 
+/* ─── Outlet type / Manager filters (rendered in the Overview page's filter bar) ─── */
+
+/** The option lists the card reports up to the page (from the billing-progress response). */
+export interface BillingFilterOptions { outletTypes: string[]; managers: BillingManager[] }
+
+export const EMPTY_BILLING_FILTER_OPTIONS: BillingFilterOptions = { outletTypes: [], managers: [] };
+
+/**
+ * The card's Outlet type + Manager selects — owned by the Overview page's ONE filter bar (owner 2026-12-04, option A).
+ * They filter ONLY the Monthly billing progress card, so each label carries a "(billing progress)" hint. A select
+ * shows only when its option list is non-empty; managers are grouped by level (optgroup).
+ */
+export function BillingScopeFilters({
+  options, outletType, managerId, onOutletTypeChange, onManagerChange,
+}: {
+  options: BillingFilterOptions;
+  outletType: string;
+  managerId: string;
+  onOutletTypeChange: (v: string) => void;
+  onManagerChange: (v: string) => void;
+}) {
+  const managerGroups = useMemo(() => {
+    const groups = new Map<string, BillingManager[]>();
+    for (const m of options.managers) {
+      const g = m.levelName || m.levelCode || 'Managers';
+      groups.set(g, [...(groups.get(g) ?? []), m]);
+    }
+    return [...groups.entries()];
+  }, [options.managers]);
+  if (options.outletTypes.length === 0 && options.managers.length === 0) return null;
+
+  const selectCls = 'min-w-0 max-w-full border border-gray-200 rounded-lg px-3 py-1.5 text-sm text-gray-800 bg-white focus:outline-none focus:border-[var(--brand-primary)]';
+  const hint = <span className="font-normal text-gray-400">(billing progress)</span>;
+  return (
+    <>
+      {options.outletTypes.length > 0 && (
+        <div className="flex items-center gap-2 min-w-0 max-w-full">
+          <label htmlFor="billing-outlet-type" className="text-xs font-medium text-gray-500 shrink-0">
+            Outlet type {hint}
+          </label>
+          <select
+            id="billing-outlet-type"
+            data-testid="billing-outlet-type"
+            className={selectCls}
+            value={outletType}
+            onChange={(e) => onOutletTypeChange(e.target.value)}
+          >
+            <option value="">All outlet types</option>
+            {options.outletTypes.map((t) => <option key={t} value={t}>{t}</option>)}
+          </select>
+        </div>
+      )}
+      {options.managers.length > 0 && (
+        <div className="flex items-center gap-2 min-w-0 max-w-full">
+          <label htmlFor="billing-manager" className="text-xs font-medium text-gray-500 shrink-0">
+            Manager {hint}
+          </label>
+          <select
+            id="billing-manager"
+            data-testid="billing-manager"
+            className={`${selectCls} sm:max-w-[16rem]`}
+            value={managerId}
+            onChange={(e) => onManagerChange(e.target.value)}
+          >
+            <option value="">Everyone</option>
+            {managerGroups.map(([group, list]) => (
+              <optgroup key={group} label={group}>
+                {list.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+              </optgroup>
+            ))}
+          </select>
+        </div>
+      )}
+    </>
+  );
+}
+
 /* ─── Card ─────────────────────────────────────────────────────────────────── */
 
 export function BillingProgressCard({
-  programState, month: pageMonth, monthReady = true,
+  programState, month: pageMonth, monthReady = true, outletType = '', managerId = '', onFilterOptions,
 }: {
   programState: DashboardProgram;
   /** The page month (`YYYY-MM` or `all`) — from useDashboardMonth(). Under `all` the card shows the current IST month. */
   month: string;
   /** false until the page month has been read from the URL (the card waits, like the page). */
   monthReady?: boolean;
+  /** Outlet type filter ('' = all) — owned by the page's filter bar. */
+  outletType?: string;
+  /** Manager filter ('' = everyone) — owned by the page's filter bar. */
+  managerId?: string;
+  /**
+   * Reports the Outlet type / Manager option lists to the page (last-known lists, kept across a failed refetch).
+   * Empty lists while the card is hidden because the tenant has no enabled KPI (no dead selects in the bar).
+   */
+  onFilterOptions?: (opts: BillingFilterOptions) => void;
 }) {
-  // The card has NO program or month dropdown of its own — it follows the Overview page's filters.
+  // The card has NO dropdowns of its own — it follows the Overview page's filter bar.
   const { program, ready: programReady, reconcile } = programState;
   const allTime = pageMonth === ALL_TIME;
   // The billing endpoint takes a real month only; "All time" → the current IST month (the card says so).
   const month = effectiveDashboardMonth(pageMonth);
-  const [outletType, setOutletType] = useState('');
-  const [managerId, setManagerId] = useState('');
 
   const [data, setData] = useState<BillingProgressData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   // Last-known option lists — kept across a failed refetch so the filters stay usable.
-  const [opts, setOpts] = useState<{ outletTypes: string[]; managers: BillingManager[] }>({
-    outletTypes: [], managers: [],
-  });
+  const [opts, setOpts] = useState<BillingFilterOptions>(EMPTY_BILLING_FILTER_OPTIONS);
   const [drill, setDrill] = useState<{ key: BillingListKey; label: string } | null>(null);
   // The last GOOD response said the tenant has no enabled KPI → the card stays hidden, even while a refetch is
   // loading or fails (no "Couldn't load" flash for a card that has nothing to show).
   const [noKpi, setNoKpi] = useState(false);
+
+  // Report the option lists up to the page's filter bar (a ref keeps an inline callback from re-firing the effect).
+  const onFilterOptionsRef = useRef(onFilterOptions);
+  useEffect(() => { onFilterOptionsRef.current = onFilterOptions; }, [onFilterOptions]);
+  useEffect(() => {
+    onFilterOptionsRef.current?.(noKpi ? EMPTY_BILLING_FILTER_OPTIONS : opts);
+  }, [opts, noKpi]);
 
   const filters: Filters = useMemo(() => ({ month, program, outletType, managerId }), [month, program, outletType, managerId]);
   // Only roles that can already download the Target vs Sales report see its button (backend guard mirrored).
@@ -368,14 +459,6 @@ export function BillingProgressCard({
   const unit = kpi?.unit ?? '';
   const titleMonth = monthWords(data?.month ?? month);
 
-  const managerGroups = useMemo(() => {
-    const groups = new Map<string, BillingManager[]>();
-    for (const m of opts.managers) {
-      const g = m.levelName || m.levelCode || 'Managers';
-      groups.set(g, [...(groups.get(g) ?? []), m]);
-    }
-    return [...groups.entries()];
-  }, [opts.managers]);
   const managerName = managerId ? opts.managers.find((m) => m.id === managerId)?.name ?? null : null;
 
   const openDrill = useCallback((key: BillingListKey, label: string) => setDrill({ key, label }), []);
@@ -390,8 +473,6 @@ export function BillingProgressCard({
     data?.asOf ? `Data as of ${formatISTDate(data.asOf) || data.asOf}` : null,
   ].filter((p): p is string => !!p);
   const subtitle = subtitleParts.length ? subtitleParts.join(' · ') : null;
-
-  const selectCls = 'w-full sm:w-auto min-w-0 border border-gray-200 rounded-lg px-3 py-1.5 text-sm text-gray-800 bg-white focus:outline-none focus:border-[var(--brand-primary)]';
 
   return (
     <section
@@ -425,43 +506,7 @@ export function BillingProgressCard({
         )}
       </div>
 
-      {/* Filters (the month comes from the page's Month picker) */}
-      {(opts.outletTypes.length > 0 || opts.managers.length > 0) && (
-      <div className="grid grid-cols-1 sm:flex sm:flex-wrap sm:items-end gap-2 sm:gap-3">
-        {opts.outletTypes.length > 0 && (
-          <label className="flex flex-col gap-1 text-xs font-medium text-gray-500 min-w-0">
-            Outlet type
-            <select
-              data-testid="billing-outlet-type"
-              className={selectCls}
-              value={outletType}
-              onChange={(e) => setOutletType(e.target.value)}
-            >
-              <option value="">All outlet types</option>
-              {opts.outletTypes.map((t) => <option key={t} value={t}>{t}</option>)}
-            </select>
-          </label>
-        )}
-        {opts.managers.length > 0 && (
-          <label className="flex flex-col gap-1 text-xs font-medium text-gray-500 min-w-0">
-            Manager
-            <select
-              data-testid="billing-manager"
-              className={`${selectCls} sm:max-w-[16rem]`}
-              value={managerId}
-              onChange={(e) => setManagerId(e.target.value)}
-            >
-              <option value="">Everyone</option>
-              {managerGroups.map(([group, list]) => (
-                <optgroup key={group} label={group}>
-                  {list.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
-                </optgroup>
-              ))}
-            </select>
-          </label>
-        )}
-      </div>
-      )}
+      {/* Filters: Month, Program, Outlet type and Manager all live in the page's filter bar (BillingScopeFilters). */}
 
       {canTvs && data && kpi && !error && (
         <TargetVsSalesDownload
