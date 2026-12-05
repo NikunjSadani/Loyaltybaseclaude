@@ -42,7 +42,9 @@ vi.mock('@/lib/visibility-upload', () => ({
 
 vi.mock('@/lib/api-client', () => ({ authHeader: () => ({}) }));
 
-vi.mock('./SchemeEnrollSheet', () => ({
+// Path is relative to THIS test file (__tests__/), so '../' reaches app/sales/tasks/SchemeEnrollSheet.
+vi.mock('../SchemeEnrollSheet', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../SchemeEnrollSheet')>()),
   SchemeEnrollSheet: () => null,
 }));
 

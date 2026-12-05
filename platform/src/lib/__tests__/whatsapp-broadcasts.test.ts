@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * WhatsApp Broadcasts — pure logic tests.

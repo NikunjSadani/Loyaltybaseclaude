@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * lib/scratch/allocation (WP-W4): fetch URLs/bodies, picker grouping (removed users separate — M3; inactive people

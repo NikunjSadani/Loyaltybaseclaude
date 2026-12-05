@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * The console's NEXT_STATUS must equal the backend's guarded edge-map in

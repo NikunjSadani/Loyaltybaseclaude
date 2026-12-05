@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Pins the console's ticket-remarks email rule to the API's (api/src/tickets/ticket-remarks-inbox.ts):
  * the regex / limit SOURCE must be identical, and the same table of cases must agree.

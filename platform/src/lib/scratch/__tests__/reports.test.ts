@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * lib/scratch/reports + lib/scratch/me (WP-W7): endpoint URLs, query building, the masked-amount labels (a hidden

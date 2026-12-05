@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * §A-DOMAIN "P5" — normalizeFeatures shapes a raw (possibly sparse) DB features
  * blob into a fully-populated FeatureFlags with conservative defaults, so FE

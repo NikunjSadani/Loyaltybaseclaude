@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * api-client tolerant body helpers (memory-safety / proxy-truncation fix).

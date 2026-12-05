@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import * as XLSX from 'xlsx';
 import { buildRosterReportWorkbook, rosterHasProblems } from '@/lib/scheme-roster-report';

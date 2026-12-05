@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Silent refresh must treat a 429 as "retry later", not "session dead" (2026-11-10).
  *

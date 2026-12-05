@@ -1,15 +1,15 @@
 /**
  * TDD tests for KYC form changes:
- * A) OTP verification moves to after form submission
+ * A) Phone uniqueness on the Details step (outlet conflict + team-member conflict; OTP is post-submit)
  * B) T&C + SMS/WhatsApp checkboxes after bank details
  * C) Digital signature pad with clear option
  * D) Post-submit OTP flow: correct → done, wrong → error
  */
 
 import React from 'react';
-import { render, screen, fireEvent, act } from '@testing-library/react';
+import { render, screen, fireEvent, act, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { vi, describe, it, expect, beforeEach } from 'vitest';
+import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 
 // requireLocation is DEFAULT ON since 2026-11-21 (LOCATION-GATE.md). These pre-gate cases model a tenant with the
 // explicit emergency off (`requireLocation: false`) at the ONE shared seam, so their flows stay byte-identical.
@@ -32,60 +32,79 @@ vi.mock('next/link', () => ({
 
 import NewKYCPage from '../page';
 
-/* ─── Helpers ──────────────────────────────────────────────────────────────── */
-
-async function advanceToBasicStep() {
-  // Select first outlet and continue
-  const outletBtn = screen.getByText(/Search outlet name or ID/i);
-  await userEvent.click(outletBtn);
-  const firstOutlet = screen.getByText('Verma Traders');
-  await userEvent.click(firstOutlet);
-  const continueBtn = screen.getByRole('button', { name: /continue/i });
-  await userEvent.click(continueBtn);
-}
-
-async function fillBasicStep() {
-  // Fill owner name
-  await userEvent.type(screen.getByPlaceholderText('Full name'), 'Test Owner');
-  // Fill mobile (10 digits, not in conflict lists)
-  await userEvent.type(screen.getByPlaceholderText('9876543210'), '9111111111');
-  // Docs are required but hard to test upload; skip for now and test separately
-}
-
 /* ─── Test suite ─────────────────────────────────────────────────────────── */
 
-// QUARANTINE (launch CD gate / A-1): pre-existing TDD-red spec for an unbuilt/changed feature. Un-skip when that feature ships. See docs/plans/reconcile/baseline-red-snapshot.txt
-describe.skip('KYC Form — A: No inline OTP on phone number field', () => {
+// A — phone uniqueness on the Details step (rewritten 2026-12-05 on real /api/sales/outlets + /api/kyc/phone-available
+// mocks; the former A1/A2 "no inline OTP" cases were dropped with the retired "Verma Traders" fixture).
+describe('KYC Form — A: phone uniqueness on the Details step', () => {
+  const OUTLETS_RESPONSE = {
+    success: true,
+    data: { outlets: [
+      { id: 'o-new', outletCode: 'OC-NEW', name: 'New Store', district: 'B', type: 'SSS', kycStatus: 'NOT_STARTED' },
+      // Another of the rep's outlets already holding a contact number → client-side outlet conflict.
+      { id: 'o-taken', outletCode: 'OC-TAKEN', name: 'Taken Store', district: 'B', type: 'SSS', kycStatus: 'APPROVED', mobile: '+919876500001' },
+    ] },
+  };
+  const EMPLOYEE_PHONE = '9800000001';
+  let fetchMock: ReturnType<typeof vi.fn>;
+
   beforeEach(() => {
+    fetchMock = vi.fn((url: string) => {
+      const u = String(url);
+      if (u.includes('/api/sales/outlets'))
+        return Promise.resolve({ ok: true, json: () => Promise.resolve(OUTLETS_RESPONSE) });
+      if (u.includes('/api/kyc/phone-available')) {
+        const employee = u.includes(`phone=${EMPLOYEE_PHONE}`);
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({
+          success: true,
+          data: employee ? { available: false, conflictType: 'EMPLOYEE' } : { available: true, conflictType: null },
+        }) });
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: {} }) });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+  });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  async function reachDetailsStep(user: ReturnType<typeof userEvent.setup>) {
     render(<NewKYCPage />);
+    await user.click(screen.getByTestId('outlet-dropdown-trigger'));
+    await user.click(await screen.findByTestId('outlet-option-o-new'));
+    await user.click(screen.getByRole('button', { name: /continue/i }));
+    return screen.findByPlaceholderText('9876543210');
+  }
+
+  it('A3: a number already on another outlet shows "Already registered to <outlet> (<code>)"', async () => {
+    const user = userEvent.setup();
+    const mobile = await reachDetailsStep(user);
+    await user.type(mobile, '9876500001');
+
+    expect(await screen.findByText('Number already in use')).toBeInTheDocument();
+    expect(screen.getByText(
+      'Already registered to Taken Store (OC-TAKEN). Each outlet must have a unique contact number.',
+    )).toBeInTheDocument();
+    // The outlet conflict is decided client-side — no employee lookup for it.
+    expect(fetchMock.mock.calls.some((c) => String(c[0]).includes('/api/kyc/phone-available'))).toBe(false);
   });
 
-  it('does NOT show a "Send OTP" button in Step 2 after entering a mobile number', async () => {
-    await advanceToBasicStep();
-    const mobileInput = await screen.findByPlaceholderText('9876543210');
-    await userEvent.type(mobileInput, '9111111111');
-    expect(screen.queryByRole('button', { name: /send otp/i })).toBeNull();
+  it('A4: a team-member number (server says EMPLOYEE) shows the team-member conflict', async () => {
+    const user = userEvent.setup();
+    const mobile = await reachDetailsStep(user);
+    await user.type(mobile, EMPLOYEE_PHONE);
+
+    expect(await screen.findByText('Employee number not allowed')).toBeInTheDocument();
+    expect(screen.getByText("This number is registered to a team member and can't be used for an outlet.")).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith(`/api/kyc/phone-available?phone=${EMPLOYEE_PHONE}`);
   });
 
-  it('does NOT show an OTP input box in Step 2 after entering mobile', async () => {
-    await advanceToBasicStep();
-    const mobileInput = await screen.findByPlaceholderText('9876543210');
-    await userEvent.type(mobileInput, '9111111111');
-    expect(screen.queryByPlaceholderText(/· · · ·/)).toBeNull();
-  });
+  it('A4b: a free number shows no conflict', async () => {
+    const user = userEvent.setup();
+    const mobile = await reachDetailsStep(user);
+    await user.type(mobile, '9111111111');
 
-  it('shows conflict error when a registered outlet number is entered', async () => {
-    await advanceToBasicStep();
-    const mobileInput = await screen.findByPlaceholderText('9876543210');
-    await userEvent.type(mobileInput, '9876543210'); // conflict number
-    expect(await screen.findByText(/already registered/i)).toBeInTheDocument();
-  });
-
-  it('shows conflict error when an employee number is entered', async () => {
-    await advanceToBasicStep();
-    const mobileInput = await screen.findByPlaceholderText('9876543210');
-    await userEvent.type(mobileInput, '9800000001'); // employee number
-    expect(await screen.findByText(/employee number not allowed/i)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTitle('Number available')).toBeInTheDocument());
+    expect(screen.queryByText('Number already in use')).toBeNull();
+    expect(screen.queryByText('Employee number not allowed')).toBeNull();
   });
 });
 

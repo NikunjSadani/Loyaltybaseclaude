@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * request-outcome — telling "the server said no" apart from "no clear answer arrived" (proxy timeout, gateway error,

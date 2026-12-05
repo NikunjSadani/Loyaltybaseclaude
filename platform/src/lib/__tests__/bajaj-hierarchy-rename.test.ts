@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * Bajaj hierarchy nomenclature rename — Stream FE-CORE.

@@ -1,3 +1,4 @@
+// @vitest-environment node
 ﻿// TDD: outlet-types logic
 // Tests written BEFORE implementation.
 // Run: npx vitest run src/lib/platform/__tests__/outlet-types.test.ts

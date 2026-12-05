@@ -1,5 +1,10 @@
 # 00 · Onboarding (read before any task)
 
+> ⚠️ **Written before the backend split (2026-06).** The Next.js API routes (`src/app/api/**`), Prisma and the
+> domain `lib/` helpers described in §2–§4 have since moved to the NestJS backend `api/` (Prisma schema:
+> `api/prisma/schema.prisma`; tenant scoping: `TenantGuard` + `api/src/common/tenant-scope.ts`; messaging:
+> `api/src/notifications/`). For the current setup read `RESUME.md` and `../spec/04-architecture.md`.
+
 You are skilled, but new to this stack and this business. This doc gets you productive without
 guessing. ~1–2 hours, including the spec reading.
 
@@ -27,7 +32,7 @@ run trade-loyalty programs for their retailers/wholesalers ("partners/outlets").
 | **Prisma** | 7 (+ `@prisma/adapter-pg`) | ORM for Postgres. Schema: `prisma/schema.prisma`. After schema edits: `npx prisma generate`. |
 | **Vitest** | — | Test runner. `npm test` (run once), `npm run test:watch`. See [`01-how-we-test.md`](01-how-we-test.md). |
 | **GCS** | `lib/s3.ts` | Object storage (file is named `s3` for legacy reasons; it's Google Cloud Storage). |
-| **MSG91** | `lib/msg91.ts` | SMS/WhatsApp/OTP. |
+| **MSG91** | backend `api/src/notifications/msg91.service.ts` | SMS/WhatsApp/OTP (the frontend never calls MSG91 directly). |
 
 **API route shape** (every file under `src/app/api/**/route.ts`):
 ```ts
@@ -38,7 +43,7 @@ The house style at the top of most routes:
 const ok  = (data, status = 200) => NextResponse.json({ success: true,  data    }, { status });
 const err = (message, status = 400) => NextResponse.json({ success: false, error: message }, { status });
 const authUser = getAuthUser(req);                 // from '@/lib/auth'
-const clientId = getClientIdFromRequest(req);      // from '@/lib/tenant' — ALWAYS scope queries by this
+const clientId = getClientIdFromRequest(req);      // (historical — lib/tenant.ts is deleted) ALWAYS scope queries by this
 ```
 **Rule:** every DB query must be scoped by `clientId` (directly or via a relation). Forgetting
 this leaks data across tenants (see gap #23).

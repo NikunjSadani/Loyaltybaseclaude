@@ -4,7 +4,7 @@
  * UI1–UI6  : Page structure (heading, tabs, action buttons)
  * UI7–UI12 : Outlet Master upload flow (create/update/reactivate upsert)
  * UI17–UI20 : Re-KYC flag upload flow
- * UI21–UI24 : Outlet list and stats
+ * UI21–UI22 : Outlet stats + search (rows: outlets-pagination.test.tsx)
  * UI25–UI26 : Template & guide downloads
  * UI28–UI31 : Deactivate Outlets upload flow
  */
@@ -165,7 +165,7 @@ describe('re-KYC flag upload flow', () => {
   });
 });
 
-/* ─── UI21–UI24: Outlet list and stats ───────────────────────────────────── */
+/* ─── UI21–UI22: Outlet list and stats ───────────────────────────────────── */
 
 describe('outlet list and stats', () => {
   it('UI21 — stat cards are shown on Outlet Master tab', () => {
@@ -178,20 +178,6 @@ describe('outlet list and stats', () => {
   it('UI22 — outlet search input is present', () => {
     render(<OutletsPage />);
     expect(screen.getByTestId('outlet-search')).toBeInTheDocument();
-  });
-
-  // QUARANTINE (launch CD gate / A-1): pre-existing TDD-red spec for an unbuilt/changed feature. Un-skip when that feature ships. See docs/plans/reconcile/baseline-red-snapshot.txt
-  it.skip('UI23 — outlet rows are rendered in the list', () => {
-    render(<OutletsPage />);
-    const rows = screen.getAllByTestId('outlet-row');
-    expect(rows.length).toBeGreaterThan(0);
-  });
-
-  // QUARANTINE (launch CD gate / A-1): pre-existing TDD-red spec for an unbuilt/changed feature. Un-skip when that feature ships. See docs/plans/reconcile/baseline-red-snapshot.txt
-  it.skip('UI24 — each outlet row shows KYC status badge', () => {
-    render(<OutletsPage />);
-    const badges = screen.getAllByTestId('kyc-status-badge');
-    expect(badges.length).toBeGreaterThan(0);
   });
 });
 

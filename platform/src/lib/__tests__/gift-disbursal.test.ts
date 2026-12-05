@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * gift-disbursal lib — query builder (tenant-scope drops clientId), totals, and the

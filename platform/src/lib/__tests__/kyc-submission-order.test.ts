@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import { kycSubmissionOrderRank } from '../kyc-order';
 import { KYCStatus } from '@/types';

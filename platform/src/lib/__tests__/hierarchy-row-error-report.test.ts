@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * The row-level (Phase-3) hierarchy upload must produce ONE downloadable .xlsx

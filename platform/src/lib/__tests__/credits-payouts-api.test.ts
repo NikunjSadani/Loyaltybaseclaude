@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * TDD — Credits & Payouts FE wiring
@@ -146,18 +147,6 @@ describe('D — Pure compute libs are intact', () => {
     expect(code).toMatch(/export\s+function\s+generatePayoutFileBuffer/);
   });
 
-  it('D8: credits-payouts-utr.ts still exists', () => {
-    expect(exists('src/lib/credits-payouts-utr.ts')).toBe(true);
-  });
-
-  it('D9: utr.ts does NOT import from credits-payouts-payout-store', () => {
-    const code = src('src/lib/credits-payouts-utr.ts');
-    expect(code).not.toMatch(/credits-payouts-payout-store/);
-  });
-
-  it('D10: utr.ts parseUtrUpload accepts batchRows + knownUtrs (injectable)', () => {
-    const code = src('src/lib/credits-payouts-utr.ts');
-    expect(code).toMatch(/batchRows/);
-    expect(code).toMatch(/knownUtrs/);
-  });
+  // D8–D10 (credits-payouts-utr.ts shape) retired 2026-12-05: the FE UTR parser had no
+  // production importer and was deleted — UTR upload is parsed by api/src/payouts.
 });

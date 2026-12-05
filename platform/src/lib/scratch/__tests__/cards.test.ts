@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /** lib/scratch/cards — money formatting (exact), form checks (every problem), URLs/bodies, formula-safe rejected-rows workbook. */
 import { describe, it, expect, vi, beforeEach } from 'vitest';

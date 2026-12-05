@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * visibility-client.test.ts — the canonical `visibilityApi` client: every method maps
  * to the correct `/api/visibility/*` URL + HTTP verb (through the shared api-client),

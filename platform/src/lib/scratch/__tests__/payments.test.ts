@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * Scratch payments helpers (owner 2026-12-03, Q6 / Q11): the "rows not applied" workbook is an ERROR REPORT for a part

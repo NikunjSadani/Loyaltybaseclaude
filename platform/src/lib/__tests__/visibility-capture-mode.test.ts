@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * fetchVisibilityCaptureMode — a failed read is 'UNKNOWN', never a guessed PHOTO_APPROVAL (owner rule: no silent

@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * TDD — MT outlet type: internal key renamed from 'MT' to 'SSS_TOT'
  *

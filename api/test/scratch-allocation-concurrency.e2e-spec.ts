@@ -13,13 +13,13 @@ import { PrismaClient } from '@prisma/client';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { ScratchAllocationService } from '../src/scratch/allocation/scratch-allocation.service';
 import type { JwtPayload } from '../src/common/decorators/current-user.decorator';
-import { DisposableDb, disposableMode, startDisposableDb } from './support/disposable-postgres';
+import { DisposableDb, disposableMode, serverOnly, startDisposableDb } from './support/disposable-postgres';
 
 jest.setTimeout(180_000);
 
 const MODE = disposableMode();
 const d = MODE ? describe : describe.skip;
-const itServer = MODE === 'server' ? it : it.skip;
+const itServer = serverOnly(MODE, 'a true race / storm needs parallel sessions — PGlite runs one serialised session, so it would prove nothing');
 const rid = () => randomBytes(4).toString('hex');
 
 type Outcome = { ok: true; value: any } | { ok: false; error: Error }; // eslint-disable-line @typescript-eslint/no-explicit-any

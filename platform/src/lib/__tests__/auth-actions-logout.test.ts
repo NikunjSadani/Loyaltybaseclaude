@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * ALO — logoutAction cookie clearing.
  *

@@ -13,7 +13,7 @@
  */
 
 import React from 'react'
-import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react'
 import { vi, describe, it, expect, beforeEach } from 'vitest'
 
 vi.mock('next/navigation', () => ({
@@ -112,12 +112,17 @@ describe('/admin/tds-rcm — unregistered / RCM report', () => {
   it('CLIENT_ADMIN sees the access hint and never fetches', async () => {
     asRole('CLIENT_ADMIN')
     const fetchMock = stubFetch()
-    render(<TdsRcmPage />)
+    vi.useFakeTimers()
+    try {
+      render(<TdsRcmPage />)
 
-    expect(screen.getByTestId('tds-rcm-denied')).toBeInTheDocument()
-    // Pass the 250ms debounce window; a non-GIFSY session must not fire the data fetch.
-    await new Promise((r) => setTimeout(r, 300))
-    expect(fetchMock).not.toHaveBeenCalled()
+      expect(screen.getByTestId('tds-rcm-denied')).toBeInTheDocument()
+      // Pass the 250ms debounce window (fake clock — no real sleep); a non-GIFSY session must not fire the data fetch.
+      await act(async () => { await vi.advanceTimersByTimeAsync(300) })
+      expect(fetchMock).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('GIFSY export triggers a blob download from the export endpoint', async () => {

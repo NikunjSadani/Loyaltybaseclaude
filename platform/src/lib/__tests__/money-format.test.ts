@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import { formatInrPaise } from '../money-format';
 import { PAID_ENTRY_OUTCOME, HELD_NOTICE, TDS_CREDIT_NOTICE, TDS_ADJUSTMENT_NOTICE } from '../payout-reversal-copy';

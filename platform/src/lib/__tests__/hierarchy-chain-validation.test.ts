@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * TDD — Hierarchy Chain Upload (denormalized 18-column format)

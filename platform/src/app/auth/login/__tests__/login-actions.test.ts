@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * login verifyOTP — auth cookie TTLs for the rolling 7-day session.
  *

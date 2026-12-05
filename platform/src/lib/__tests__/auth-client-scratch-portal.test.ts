@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Scratch-card module — `PORTAL_ROLES.scratch` (design §7.1/§7.3, owner D25-1): the /scratch staff portal admits the
  * sales roles + CLIENT_ADMIN + MIS_USER (read-only, OQ-10) + GIFSY_ADMIN (no GIFSY_STAFF — OQ-4), and must match the

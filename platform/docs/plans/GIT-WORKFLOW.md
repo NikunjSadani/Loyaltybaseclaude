@@ -5,8 +5,8 @@
 ## Branches
 | Branch | Purpose | On push, triggers | Deploys to |
 |---|---|---|---|
-| **`develop`** | **All ongoing work** (the orchestrator commits here) | `ci.yml` (tsc+tests) + `deploy-staging.yml` | **Staging** Cloud Run (`gifsy-*-staging`) |
-| **`main`** | **Releases only** — promote here when prod-ready | `deploy.yml` (tests → **manual `production` approval** → deploy) | **Production** Cloud Run (`gifsy-api`/`gifsy-frontend`) |
+| **`develop`** | **All ongoing work** (the orchestrator commits here) | `deploy-staging.yml` only (its `test` job runs tsc + the API/platform suites and gates the deploy). `ci.yml` runs on **PRs** only since 2026-12-05 (it duplicated the same run on every develop push) | **Staging** Cloud Run (`gifsy-*-staging`) |
+| **`main`** | **Releases only** — promote here when prod-ready | nothing on push — `deploy.yml` is **manual** (Actions → Run workflow): unit tests **+ the pre-release real-Postgres DB tests** (`pre-release-db-tests.yml`, required) → approval job → deploy | **Production** Cloud Run (`gifsy-api`/`gifsy-frontend`) |
 
 Feature branches off `develop` are optional; for a solo build, committing straight to `develop` is fine.
 
@@ -18,11 +18,11 @@ Feature branches off `develop` are optional; for a solo build, committing straig
 
 ## Day-to-day flow
 1. Work + commit on **`develop`** (executors/auditors/gate as usual). Push `develop`.
-2. CI (`ci.yml`) runs `tsc` + tests; `deploy-staging.yml` deploys to **staging** when the test gate passes.
+2. `deploy-staging.yml` runs `tsc` + tests (its `test` job) and deploys to **staging** only when that gate passes. (`ci.yml` runs on pull requests only.)
 3. Validate on staging.
-4. **Release:** merge `develop` → `main` (PR or fast-forward). The `main` push runs `deploy.yml`: tests →
-   a **manual approval** on the `production` GitHub environment → deploy to **prod**. **A push to `main`
-   IS a production-deploy attempt** — only do it for releases.
+4. **Release:** merge `develop` → `main` (PR or fast-forward). A push to `main` deploys NOTHING; prod ships only when
+   someone runs Actions → "Deploy — Production (main)": unit tests + the required pre-release real-Postgres DB tests →
+   approval job → deploy to **prod** (`skip_db_tests` / `skip_tests` exist for emergencies only).
 5. **Rollback:** revert the commit on the branch, or roll back the Cloud Run revision.
 
 ## ⚠️ Current blocker (fix = MASTER-PLAN P9.1)

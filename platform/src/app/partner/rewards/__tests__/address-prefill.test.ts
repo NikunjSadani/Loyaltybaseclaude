@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * applyAddressPrefill — the "pre-fill NEVER overwrites what the partner typed" rule, in one pure
  * function (PLATFORM-WIDE, outlet address only).

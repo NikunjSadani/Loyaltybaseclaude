@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * TDD — RETAILER outlet type: internal key renamed from 'RETAILER' to 'SSS'
  *

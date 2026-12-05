@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import * as fe from '@/lib/gov-registration';
 // The server contract — the FE copy must never drift from it (KYC-GOV-REGISTRATION-DESIGN §4.1).

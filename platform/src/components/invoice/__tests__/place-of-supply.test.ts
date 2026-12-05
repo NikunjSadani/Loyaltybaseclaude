@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * POS — D3 place of supply: the helper line, and the visibility-invoice PDF prints it only when the snapshot has it.

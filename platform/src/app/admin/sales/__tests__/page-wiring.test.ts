@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * TDD — admin/sales/page.tsx endpoint wiring

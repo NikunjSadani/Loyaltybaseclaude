@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * RBAC Option-X P6 — admin route → permission resolver.

@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * Outlet-page gradient readability (UI/UX audit H): any saved gradient keeps the text on it readable.

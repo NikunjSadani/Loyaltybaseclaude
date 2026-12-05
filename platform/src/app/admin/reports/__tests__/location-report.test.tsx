@@ -81,7 +81,7 @@ describe('Location Report page', () => {
     render(<LocationPage />);
     await screen.findByText('Asha ISR');
     fireEvent.change(screen.getByLabelText('Region'), { target: { value: 'West' } });
-    await waitFor(() => expect(jsonCalls().some((u) => u.includes('region=West'))).toBe(true), { timeout: 3000 });
+    await waitFor(() => expect(jsonCalls().some((u) => u.includes('region=West'))).toBe(true));
   });
 
   it('emergency off → the report stays available with a loud "switched off" banner (with the date); empty state', async () => {

@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 import { readFileSync } from 'fs';
 import { resolve } from 'path';

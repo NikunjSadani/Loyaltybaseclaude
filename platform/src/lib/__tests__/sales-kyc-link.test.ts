@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * K2 — outlet-row KYC links: detail when there is one, START wizard only when the owner has none, and NO link
  * (note instead) when the owner's KYC was filed via another outlet the caller cannot open.

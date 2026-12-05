@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * §A-DOMAIN Phase 2 — DB-aware tenant resolution tests.
  *

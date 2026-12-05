@@ -660,7 +660,7 @@ money rails compile + serve with the canonical KYC resolver + `REVERSED` state l
 - **S6 dead code:** `admin/visibility` `VISIBILITY_QUEUE` dead const; wire the real fraud-log (`GET /v1/visibility/fraud-log`).
 - ~~**S3 NIT:** RE_UPLOAD `ConflictException` logs nothing server-side~~ ✅ DONE (Lane 4, 2026-06-29) — `logger.warn` with the submission id + rejected fields before the blanket-approve 409 (`kyc.service.ts` applyBridgeOutcome path).
 - **scheme-builder** `KYC_OUTLET_IDS = new Set() // TODO` (`scheme-builder.tsx:171`) — targeting-preview only.
-- **lib sample data** (`lib/invoice.ts MOCK_VISIBILITY_INVOICES`, `lib/points-ledger-export.ts DEMO_OUTLETS`, `lib/campaign.ts MOCK_*`) — confirm not imported by a live page (the core-loop audit traced them as not on live surfaces).
+- **lib sample data** (`lib/invoice.ts MOCK_VISIBILITY_INVOICES`) — confirm not imported by a live page (the core-loop audit traced it as not on live surfaces). *(`lib/points-ledger-export.ts` and `lib/campaign.ts` were deleted as dead code in the 2026-12-05 test clean-up.)*
 - **#76 prod data load** — **UNBLOCKED (2026-06-30):** the cutover's bootstrap created the first GIFSY_ADMIN + the 4 OutletType master rows, so prod is bootstrapped + ready. **Awaits only the client's files** — then load the `deoleo` tenant + outlet/hierarchy/catalog/schemes via the tested app UIs (Step 5).
 - **#74 owner ops:** Cloud Monitoring alerts ✅ (2 email channels live, no click-to-verify needed); automated backups + PITR ✅ ON on `gifsy-db`; prod secret rotation = optional.
 

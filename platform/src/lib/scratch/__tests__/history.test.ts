@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /** lib/scratch/history (1b B3/B4) — URLs, file name + error parsing, labels. */
 import { describe, it, expect } from 'vitest';

@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * lib/scratch/redeem (WP-W5): fetch URLs/bodies, mobile + cases input rules, the honest delivery banner (green only on

@@ -2,10 +2,9 @@
 /**
  * LB — Partner Leaderboard page API wiring
  *
- * LB1: renders initial mock data synchronously (before fetch resolves)
  * LB2: renders API partner name after fetch resolves
- * LB3: keeps showing data when fetch fails (graceful fallback)
- * LB4: fetch is called with /api/leaderboard
+ * LB5: rows are re-ranked by primaryKpiValue descending (ported from the retired
+ *      primary-kpi-ranking V2), regardless of the API's row order
  */
 
 import React from 'react';
@@ -43,18 +42,6 @@ import LeaderboardPage from '../page';
 afterEach(() => { vi.unstubAllGlobals(); });
 
 describe('LB — Leaderboard API wiring', () => {
-  // QUARANTINE (launch CD gate / A-1): pre-existing TDD-red spec for an unbuilt/changed feature. Un-skip when that feature ships. See docs/plans/reconcile/baseline-red-snapshot.txt
-  it.skip('LB1: renders initial mock data synchronously (kpi labels present immediately)', () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => new Promise(() => {}),
-    }));
-    render(<LeaderboardPage />);
-    // Initial state is ALL_PARTNERS — kpi labels render before fetch resolves
-    const labels = screen.getAllByTestId('lb-kpi-label');
-    expect(labels.length).toBeGreaterThan(0);
-  });
-
   it('LB2: renders API partner name after fetch resolves', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
       ok: true,
@@ -108,25 +95,19 @@ describe('LB — Leaderboard API wiring', () => {
     expect(values).toEqual(['-5', '—']); // -5 ranks above the null score; the null reads "—", not "0"
   });
 
-  // QUARANTINE (launch CD gate / A-1): pre-existing TDD-red spec for an unbuilt/changed feature. Un-skip when that feature ships. See docs/plans/reconcile/baseline-red-snapshot.txt
-  it.skip('LB3: keeps showing data when fetch fails (graceful fallback)', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Network error')));
+  it('LB5: rows are sorted by primaryKpiValue descending, whatever the API row order', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ success: true, data: {
+      leaderboard: [
+        { rank: 1, partnerId: 'p1', partnerName: 'Low Shop',  score: 50,  rankChange: 0 },
+        { rank: 2, partnerId: 'p2', partnerName: 'High Shop', score: 300, rankChange: 0 },
+        { rank: 3, partnerId: 'p3', partnerName: 'Mid Shop',  score: 120, rankChange: 0 },
+      ], unit: null, pagination: { page: 1, limit: 50, total: 3, pages: 1 } } }) }));
     render(<LeaderboardPage />);
-    // Still shows initial data (no crash, no error thrown)
-    const labels = screen.getAllByTestId('lb-kpi-label');
-    expect(labels.length).toBeGreaterThan(0);
-  });
-
-  // QUARANTINE (launch CD gate / A-1): pre-existing TDD-red spec for an unbuilt/changed feature. Un-skip when that feature ships. See docs/plans/reconcile/baseline-red-snapshot.txt
-  it.skip('LB4: fetch is called with /api/leaderboard endpoint', async () => {
-    const mockFetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({ success: true, data: { leaderboard: [], pagination: { page: 1, limit: 50, total: 0, pages: 0 } } }),
-    });
-    vi.stubGlobal('fetch', mockFetch);
-    render(<LeaderboardPage />);
-    // Wait for fetch to have been called
-    await new Promise(r => setTimeout(r, 0));
-    expect(mockFetch).toHaveBeenCalledWith(expect.stringContaining('/api/leaderboard'));
+    await screen.findAllByText('High Shop');
+    const values = screen.getAllByTestId('lb-kpi-value').map((e) => e.textContent);
+    expect(values).toEqual(['300', '120', '50']);
+    // The full-list rows follow the same order (rank 1 = highest value).
+    const rowNames = screen.getAllByTestId('lb-row').map((r) => r.querySelector('p')?.textContent);
+    expect(rowNames).toEqual(['High Shop', 'Mid Shop', 'Low Shop']);
   });
 });

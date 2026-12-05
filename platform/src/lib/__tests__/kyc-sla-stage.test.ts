@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import { kycStageSla, kycStageOf, latestGifsyEntryMs, type KycSlaTargets } from '../kyc-sla-stage';
 

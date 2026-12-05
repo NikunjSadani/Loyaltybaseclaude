@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * ST — shared sales-task derivation (buildKycSubRows + buildVisibilityTaskItems).

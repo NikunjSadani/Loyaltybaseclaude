@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * TD — target / achievement display rules (owner 2026-11-27, display-only, all tenants).

@@ -16,7 +16,7 @@
  */
 
 import React from 'react'
-import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react'
 import { vi, describe, it, expect, beforeEach } from 'vitest'
 
 vi.mock('next/navigation', () => ({
@@ -133,11 +133,17 @@ describe('/admin/gst-reimbursements — GST-holdback release queue', () => {
   it('CLIENT_ADMIN sees the gated card and never fetches', async () => {
     asRole('CLIENT_ADMIN')
     const { fetchMock } = stubFetch()
-    render(<GstReimbursementsPage />)
+    vi.useFakeTimers()
+    try {
+      render(<GstReimbursementsPage />)
 
-    expect(screen.getByText(/only available to Gifsy Platform Admins/i)).toBeInTheDocument()
-    await new Promise((r) => setTimeout(r, 300))
-    expect(fetchMock).not.toHaveBeenCalled()
+      expect(screen.getByText(/only available to Gifsy Platform Admins/i)).toBeInTheDocument()
+      // Same 300 ms window as before, on a fake clock (no real sleep).
+      await act(async () => { await vi.advanceTimersByTimeAsync(300) })
+      expect(fetchMock).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('Release POSTs { proofUrl, releasePayoutRef } to /:id/release', async () => {

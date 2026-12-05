@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * AFF — the single shared "how many points does this need / can the partner afford it?" rule

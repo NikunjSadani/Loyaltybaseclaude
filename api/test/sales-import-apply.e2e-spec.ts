@@ -27,6 +27,7 @@ d('SalesApplyService × real Postgres (K-6)', () => {
   const month = currentMonthKey(); // the current month is always OPEN (date-relative)
   let typeId = '';
   let actorId = '';
+  let ownActorId = ''; // set when this spec had to create its own actor (a fresh, empty throw-away DB)
   let manualBatchId = '';
   const MAPPING: SalesColumnMapping = {
     headerRow: 'auto', outletCode: 'CODE', invoiceDate: 'DATE', amount: 'AMT', quantity: null,
@@ -37,9 +38,18 @@ d('SalesApplyService × real Postgres (K-6)', () => {
     prisma = new PrismaService();
     const [{ db }] = await prisma.$queryRaw<Array<{ db: string }>>`SELECT current_database() AS db`;
     if (/prod|staging/i.test(db)) throw new Error(`Refusing to run against ${db}`);
-    const actor = await prisma.user.findFirst({ select: { id: true } });
-    if (!actor) throw new Error('Need at least one user row (AuditLog.actorId FK).');
-    actorId = actor.id;
+    // AuditLog.actorId etc. need a real user row: reuse any (a dev DB), else create one under this throw-away clientId
+    // (a freshly migrated DB, e.g. the pre-release run — api/scripts/db-tests.mjs) and delete it in afterAll.
+    const existing = await prisma.user.findFirst({ select: { id: true } });
+    if (existing) {
+      actorId = existing.id;
+    } else {
+      const created = await prisma.user.create({
+        data: { clientId, phone: `9${Date.now() % 1e9}`, name: 'E2E actor', role: 'CLIENT_ADMIN', status: 'ACTIVE' },
+        select: { id: true },
+      });
+      actorId = ownActorId = created.id;
+    }
     const type = await prisma.outletType.create({ data: { code: `E2E_${clientId}`, name: 'E2E' } });
     typeId = type.id;
     for (const code of ['A1', 'A2', 'A3']) {
@@ -87,6 +97,7 @@ d('SalesApplyService × real Postgres (K-6)', () => {
     await prisma.salesUploadBatch.deleteMany({ where: { clientId } }); // cascades outlet_sales_records
     await prisma.outlet.deleteMany({ where: { clientId } });
     if (typeId) await prisma.outletType.delete({ where: { id: typeId } });
+    if (ownActorId) await prisma.user.deleteMany({ where: { id: ownActorId } });
     await prisma.$disconnect();
   });
 

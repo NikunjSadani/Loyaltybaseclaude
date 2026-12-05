@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * fetchOutletVisibilityStatuses — GET /api/visibility/outlet-statuses (AMOUNT_UPLOAD tenants).
  * A failure must come back as null (callers SAY "couldn't load"), never {} (which made every

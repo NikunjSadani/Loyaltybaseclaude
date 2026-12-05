@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * redemptionModeLabel / canonicalRedemptionMode — the shared mapping that unifies

@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * Voucher Dispersal — UI ⇄ server CONTRACT.

@@ -19,7 +19,9 @@ import { AuthService, REFRESH_SERVER_BUDGET_MS, REFRESH_TX_OPTS, ROTATION_GRACE_
 type Row = Record<string, any>;
 
 const tick = () => new Promise<void>((r) => setImmediate(r));
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+// sleep(0) yields one macrotask via setImmediate (never a timer), so a test on fake timers is not stalled by a
+// zero-latency gate read; only real delays (> 0) use setTimeout.
+const sleep = (ms: number) => (ms > 0 ? new Promise<void>((r) => setTimeout(r, ms)) : tick());
 
 function matches(row: Row, where: Row): boolean {
   return Object.entries(where).every(([k, v]) => {
@@ -43,6 +45,12 @@ class FakeDb {
   /** Test hook: how long refresh holds the user-row SHARE lock before claiming (0 = no pause). */
   shareLockHoldMs = 0;
   shareLocksTaken = 0;
+  /** How many statements are currently BLOCKED waiting for a row lock (deterministic sync for the race tests). */
+  lockWaiters = 0;
+  /** Is this row lock currently held by anyone? */
+  isLocked(key: string): boolean {
+    return this.locks.has(key);
+  }
 
   // ── Row locks: S (FOR SHARE) is shared; X (UPDATE / FOR UPDATE) is exclusive. Held until the
   // owning transaction ends (autocommit statements release immediately). ──
@@ -85,8 +93,13 @@ class FakeDb {
       if (remaining <= 0) {
         throw Object.assign(new Error('canceling statement due to lock timeout'), { code: '55P03' });
       }
-      if (remaining === Infinity) await this.changed;
-      else await Promise.race([this.changed, sleep(remaining)]);
+      this.lockWaiters++;
+      try {
+        if (remaining === Infinity) await this.changed;
+        else await Promise.race([this.changed, sleep(remaining)]);
+      } finally {
+        this.lockWaiters--;
+      }
     }
   }
   private unlockAll(owner: symbol) {
@@ -457,11 +470,11 @@ describe('AuthService.refreshToken — concurrent refresh race (real service, ro
   });
 
   // ── S2: a logout-all style stamp + sweep inside ONE transaction vs a concurrent refresh ─────
-  const stampAndSweepInOneTx = (db: FakeDb, userId: string, holdMs: number) =>
+  const stampAndSweepInOneTx = (db: FakeDb, userId: string, hold: () => Promise<void> = async () => undefined) =>
     db.client().$transaction(async (tx: any) => {
       // Same shape as admin-outlets deactivation / KYC phone change: stamp, (work), sweep.
       await tx.user.updateMany({ where: { id: { in: [userId] } }, data: { sessionsInvalidBefore: new Date() } });
-      await sleep(holdMs);
+      await hold();
       await tx.userSession.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: new Date() } });
     });
 
@@ -472,8 +485,12 @@ describe('AuthService.refreshToken — concurrent refresh race (real service, ro
     seedSession(db, { id: 's0', userId: 'u1', clientId: 'deoleo', refreshToken: 'R0' });
     const { svc } = buildService(db);
 
-    const sweep = stampAndSweepInOneTx(db, 'u1', 40);
-    await sleep(5); // the stamp is written (uncommitted) and its user-row lock held
+    // Deterministic (no wall-clock sleeps): the stamper holds its uncommitted stamp until the refresh is provably
+    // BLOCKED on the user-row lock, and the refresh starts only once that lock is held.
+    const sweep = stampAndSweepInOneTx(db, 'u1', async () => {
+      while (db.lockWaiters === 0) await tick();
+    });
+    while (!db.isLocked('user:u1')) await tick(); // the stamp is written (uncommitted) and its user-row lock held
     const refresh = svc.refreshToken('R0').then(() => 'ok', (e) => e);
 
     await sweep;
@@ -493,7 +510,7 @@ describe('AuthService.refreshToken — concurrent refresh race (real service, ro
 
     const refresh = svc.refreshToken('R0').then(() => 'ok', (e) => e);
     while (db.shareLocksTaken === 0) await tick(); // refresh now holds FOR SHARE on the user row
-    const sweep = stampAndSweepInOneTx(db, 'u1', 0);
+    const sweep = stampAndSweepInOneTx(db, 'u1');
 
     await Promise.all([refresh, sweep]);
     // Whatever the refresh returned, NOTHING minted for the pre-stamp lineage is still live.
@@ -508,25 +525,38 @@ describe('AuthService.refreshToken — concurrent refresh race (real service, ro
     seedSession(db, { id: 's0', userId: 'u1', clientId: 'deoleo', refreshToken: 'R0' });
     const { svc } = buildService(db);
 
-    // A long user-row writer (e.g. a slow admin edit) holds the row for 1.6s.
-    const writer = db.client().$transaction(async (tx: any) => {
-      await tx.user.updateMany({ where: { id: { in: ['u1'] } }, data: { name: 'P2' } });
-      await sleep(1_600);
-    });
-    await sleep(5);
-    const started = Date.now();
-    const first = await svc.refreshToken('R0').then(() => 'ok', (e) => e);
-    const took = Date.now() - started;
+    // FAKE clock (Date.now + setTimeout): no real 1.6 s writer sleep and no wall-clock budget that flakes under load.
+    // setImmediate stays real — the fake DB's tick() yields through it.
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] });
+    try {
+      // A long user-row writer (e.g. a slow admin edit) holds the row until we release it — longer than lock_timeout.
+      let releaseWriter!: () => void;
+      const writerHeld = new Promise<void>((r) => (releaseWriter = r));
+      const writer = db.client().$transaction(async (tx: any) => {
+        await tx.user.updateMany({ where: { id: { in: ['u1'] } }, data: { name: 'P2' } });
+        await writerHeld;
+      });
+      while (!db.isLocked('user:u1')) await tick();
+      const started = Date.now();
+      const firstP = svc.refreshToken('R0').then(() => 'ok', (e) => e);
+      while (db.lockWaiters === 0) await tick(); // the refresh is now blocked on the writer's row lock
+      await jest.advanceTimersByTimeAsync(1_000); // lock_timeout (REFRESH_LOCK_TIMEOUT = 1s) elapses; writer still holds
+      const first = await firstP;
+      const took = Date.now() - started;
 
-    expect(first).toBeInstanceOf(ServiceUnavailableException); // transient → the client retries
-    expect(took).toBeLessThan(1_500); // failed fast at lock_timeout (1s), not after the writer
-    expect(db.createCount).toBe(0);
-    expect(db.sessions.get('s0')!.revokedAt).toBeNull(); // claim rolled back — still usable
+      expect(first).toBeInstanceOf(ServiceUnavailableException); // transient → the client retries
+      expect(took).toBeLessThan(1_500); // failed fast at lock_timeout (1s) on the fake clock, while the writer still held
+      expect(db.createCount).toBe(0);
+      expect(db.sessions.get('s0')!.revokedAt).toBeNull(); // claim rolled back — still usable
 
-    await writer;
-    const retry = await svc.refreshToken('R0');
-    expect(retry.refreshToken).toBeTruthy();
-    expect(db.createCount).toBe(1);
+      releaseWriter();
+      await writer;
+      const retry = await svc.refreshToken('R0');
+      expect(retry.refreshToken).toBeTruthy();
+      expect(db.createCount).toBe(1);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('S2: a caller deadline already in the past is FLOORED (500ms from receipt) → the refresh rotates normally, no free 503 probe', async () => {

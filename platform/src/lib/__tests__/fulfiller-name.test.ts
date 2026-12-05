@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import { neutralFulfillerText, VIA_API } from '@/lib/fulfiller-name';
 import { cellSafe } from '@/lib/xlsx-safe';

@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Unit tests for the WhatsApp-confirmation config helpers — the client-side validation
  * (`validateWhatsappConfirm`) that gates the scheme's WhatsApp-settings save, and the

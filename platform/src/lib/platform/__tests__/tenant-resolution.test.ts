@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * TDD tests for tenant resolution from hostname.
  * Run: npx vitest run src/lib/platform/__tests__/tenant-resolution.test.ts

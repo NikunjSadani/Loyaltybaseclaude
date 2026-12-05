@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Regression guard for the edge-proxy role gate (proxy.ts ROLE_ROUTES).
  *

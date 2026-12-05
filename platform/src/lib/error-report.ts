@@ -5,7 +5,7 @@ import { downloadBlob } from '@/lib/download';
 // ─── Shared bulk-upload error report ──────────────────────────────────────────
 //
 // Generalization of `generateHierarchyChainErrorReport` (employee-hierarchy.ts)
-// and `buildErrorReportBuffer` (target-excel-upload.ts): given the parsed input
+// and the old target-upload error report (since removed): given the parsed input
 // rows and a per-row error resolver, emit a single-sheet .xlsx with one row per
 // input row plus an "Errors" column. Clean rows are preserved with an empty
 // Errors cell so the file is re-uploadable after the client fixes the flagged

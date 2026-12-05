@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * M5 — the sales/achievement "Download problem rows" file: summary counts + only the rows to act on,
  * and a "showing the first N of M" line when the API capped the list.

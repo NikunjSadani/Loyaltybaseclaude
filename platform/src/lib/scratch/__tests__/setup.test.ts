@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { istDateOf, problemsOf, scratchSetupApi } from '../setup';

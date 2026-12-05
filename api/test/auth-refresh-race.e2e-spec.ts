@@ -24,14 +24,14 @@ import { PrismaClient } from '@prisma/client';
 import type { Client } from 'pg';
 import { AuthService } from '../src/auth/auth.service';
 import type { PrismaService } from '../src/prisma/prisma.service';
-import { DisposableDb, disposableMode, startDisposableDb } from './support/disposable-postgres';
+import { DisposableDb, disposableMode, serverOnly, startDisposableDb } from './support/disposable-postgres';
 
 jest.setTimeout(180_000);
 
 const MODE = disposableMode();
 const d = MODE ? describe : describe.skip;
 /** Needs truly parallel sessions (real server). */
-const itServer = MODE === 'server' ? it : it.skip;
+const itServer = serverOnly(MODE, 'a true race / storm needs parallel sessions — PGlite runs one serialised session, so it would prove nothing');
 const rid = () => randomBytes(4).toString('hex');
 const HOUR = 60 * 60_000;
 
@@ -226,6 +226,8 @@ d(`AuthService.refreshToken × real Postgres [${MODE ?? 'skipped'}]`, () => {
     expect(c.refreshToken).toBe(replay.refreshToken);
     expect(c.createdFingerprint).toBe(b.createdFingerprint); // bound to the same device
     expect(await liveSessions(userId)).toBe(1);
+    // Handback audit rows are written AFTER the response (fire-and-forget, 8bc3f77c) — wait for them, as the unit spec does.
+    await auth.settleBackgroundWork();
     expect(await prisma.auditLog.count({ where: { entityType: 'SECURITY_EVENT', entityId: userId } })).toBe(0);
     expect(await prisma.auditLog.count({ where: { entityType: 'AUTH_EVENT', entityId: userId, action: 'REFRESH_HANDOFF' } })).toBe(1);
   });
@@ -241,6 +243,7 @@ d(`AuthService.refreshToken × real Postgres [${MODE ?? 'skipped'}]`, () => {
 
     expect(second.refreshToken).not.toBe(first.refreshToken);
     expect(await liveSessions(userId)).toBe(1);
+    await auth.settleBackgroundWork(); // a repeat-handback SECURITY_EVENT would be written in the background
     expect(await prisma.auditLog.count({ where: { entityType: 'SECURITY_EVENT', entityId: userId } })).toBe(0);
   });
 
@@ -266,6 +269,7 @@ d(`AuthService.refreshToken × real Postgres [${MODE ?? 'skipped'}]`, () => {
 
     expect(b).toEqual(a);
     expect(await liveSessions(userId)).toBe(1);
+    await auth.settleBackgroundWork(); // a repeat-handback SECURITY_EVENT would be written in the background
     expect(await prisma.auditLog.count({ where: { entityType: 'SECURITY_EVENT', entityId: userId } })).toBe(0);
   });
 });

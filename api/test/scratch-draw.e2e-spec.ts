@@ -19,13 +19,13 @@ import { PrismaService } from '../src/prisma/prisma.service';
 import { ScratchCardsService } from '../src/scratch/draw/cards.service';
 import { ScratchDrawService } from '../src/scratch/draw/draw.service';
 import { CANCEL_GONE_LIVE, CARD_NUMBER_RE } from '../src/scratch/draw/cards.rules';
-import { DisposableDb, disposableMode, startDisposableDb } from './support/disposable-postgres';
+import { DisposableDb, disposableMode, serverOnly, startDisposableDb } from './support/disposable-postgres';
 
 jest.setTimeout(300_000);
 
 const MODE = disposableMode();
 const d = MODE ? describe : describe.skip;
-const itServer = MODE === 'server' ? it : it.skip;
+const itServer = serverOnly(MODE, 'a true race / storm needs parallel sessions — PGlite runs one serialised session, so it would prove nothing');
 const rid = () => randomBytes(4).toString('hex');
 
 const xlsx = (rows: unknown[][]): Express.Multer.File => {

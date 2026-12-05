@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * Off-portal "Download rows to fix (Excel)" — buildRowsToFixWorkbook (owner 2026-12-03).

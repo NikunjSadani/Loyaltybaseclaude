@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * TDD tests for the ClientConfig type system and pure helper functions.
  * Run: npx vitest run src/lib/platform/__tests__/client-config.test.ts

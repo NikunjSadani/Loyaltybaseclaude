@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Daily payout-tracker email — paste extraction, add/remove plans, review, re-apply, header summary.
  * Run: npx vitest run src/lib/__tests__/payout-tracker-recipients.test.ts

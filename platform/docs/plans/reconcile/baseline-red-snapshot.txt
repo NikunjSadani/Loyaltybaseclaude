@@ -24,28 +24,8 @@
 #
 # Format: <failing-test-count>  <path>   (counts as of capture; update as phases finish them)
 
-  8  src/app/admin/hierarchy/__tests__/hierarchy-page.test.tsx                 # P2
-  2  src/app/admin/users/outlets/__tests__/outlets-page.test.tsx              # P2
-  2  src/app/partner/leaderboard/__tests__/leaderboard-api.test.tsx           # P7
-  1  src/app/partner/leaderboard/__tests__/leaderboard-feature-flag.test.tsx  # P7
-  5  src/app/partner/leaderboard/__tests__/primary-kpi-ranking.test.tsx       # P7
-  3  src/app/sales/kyc/__tests__/filter-dropdown.test.tsx                     # P3
-  5  src/app/sales/kyc/__tests__/filter-mutual-exclusive.test.tsx             # P3
- 13  src/app/sales/kyc/__tests__/kyc-list.test.tsx                            # P3
-  3  src/app/sales/kyc/__tests__/outlet-code-kyc-list.test.tsx                # P3
-  5  src/app/sales/kyc/[id]/__tests__/camera-only-docs.test.tsx               # P3
-  2  src/app/sales/kyc/[id]/__tests__/gst-pan-store-info.test.tsx             # P3
-  5  src/app/sales/kyc/[id]/__tests__/kyc-detail-api.test.tsx                 # P3
-  5  src/app/sales/kyc/[id]/__tests__/outlet-code-kyc-detail.test.tsx         # P3
-  5  src/app/sales/kyc/[id]/__tests__/outlet-quick-actions.test.tsx           # P3
-  2  src/app/sales/kyc/[id]/__tests__/resubmit-flow.test.tsx                  # P3
-  2  src/app/sales/kyc/[id]/__tests__/visibility-photo-flag.test.tsx          # P3
-  6  src/app/sales/kyc/[id]/edit/__tests__/kyc-edit-api.test.tsx              # P3
-  5  src/app/sales/kyc/[id]/ledger/__tests__/kpi-filter-ledger.test.tsx       # P3 (real bug: page.tsx:219 o.name null-deref)
-  4  src/app/sales/kyc/new/__tests__/new-kyc.test.tsx                         # P3
-  9  src/app/sales/kyc/new/__tests__/not-interested.test.tsx                  # P3
-  2  src/app/sales/team/__tests__/member-card-id.test.tsx                     # P2
-  3  src/app/sales/team/[memberId]/__tests__/member-detail.test.tsx           # P2
+  (none — the list is EMPTY as of the 2026-12-05 quarantine cleanup; see the note at the end of this file.
+   A file that turns red from now on is a REGRESSION, not baseline.)
 # (2026-06-18) All 6 src/lib P4 admin/targets+sales redesign test files RESOLVED:
 #   the obsolete geo-hierarchy wizard tests (targets-excel) retired; the rest
 #   updated to the rewired backend endpoints. The old lib/targets.ts geo-compute
@@ -73,3 +53,27 @@
 #     sales/kyc/new/new-kyc: the 4 tests in the "A: No inline OTP" describe (whole block skipped)
 #     sales/kyc/new/not-interested: NI4,NI5,NI6,NI7,NI8,NI9,NI10,NI11,NI12 (kept NI1,NI2,NI3)
 #     sales/kyc/[id]/kyc-detail-api: SKCD1,SKCD2,SKCD5,SKCD6,SKCD7 (kept SKCD3,SKCD4)
+#
+# (2026-12-05) QUARANTINE CLEANUP (owner-approved; branch chore/test-quarantine-cleanup). The 22-file A-1 list above
+#   was REMOVED: the quarantined specs asserted the retired in-page fake data ("Kumar General Store", "Verma Traders",
+#   ids k1/k3, NSM-01, 500 ms mock load), so they could never be un-skipped. Each was deleted (obsolete / covered
+#   elsewhere) or rewritten on a real-API fetch mock. No `.skip` from A-1 remains. Per file:
+#   Already gone before the cleanup (stale entries dropped): sales/kyc/[id]/resubmit-flow,
+#     sales/kyc/[id]/visibility-photo-flag, sales/kyc/[id]/edit/kyc-edit-api.
+#   sales/kyc/[id] + sales/kyc/new lane:
+#     camera-only-docs            → DELETED (no "Fix & Resubmit"/capture="environment" left; re-entry = new-KYC wizard)
+#     ledger/kpi-filter-ledger    → DELETED (KPI filter lives in the shared OutletWalletView, covered there)
+#     kyc-detail-api              → SKCD1/2/5/6/7 DELETED (mock-id guard / mock fallback); SKCD3/4 kept
+#     gst-pan-store-info + outlet-code-kyc-detail + outlet-quick-actions
+#                                 → MERGED + REWRITTEN as sales/kyc/[id]/__tests__/kyc-detail-store-info.test.tsx
+#                                   (KSI1–5 = S9–S12, T1/T2, AD1/AD2 on a /api/kyc/:id mock); S13 (dead
+#                                   OutletPhotoGallery) + AD5 (no `past-performance` in src) DELETED
+#     new/new-kyc "A"             → A1/A2 DELETED; A3/A4 REWRITTEN (phone uniqueness: "Already registered to …" +
+#                                   team-member conflict, on /api/sales/outlets + /api/kyc/phone-available mocks) + A4b
+#     new/not-interested          → NI4–6, NI10–12 DELETED (covered by not-interested-blocked / rekyc-skip-outlet-step);
+#                                   NI7–9 PORTED into not-interested-blocked.test.tsx; NI1–3 kept (active)
+#   Cleaned 2026-12-05 in the parallel lane (see that change for the delete/rewrite detail):
+#     sales/kyc: kyc-list, filter-dropdown, filter-mutual-exclusive, outlet-code-kyc-list
+#     sales/team: member-card-id (AB block) | sales/team/[memberId]: member-detail
+#     partner/leaderboard: leaderboard-api LB1/LB3/LB4, leaderboard-feature-flag PLF2/PLF4, primary-kpi-ranking
+#     admin/hierarchy/hierarchy-page: H37/38/40/45–49 | admin/users/outlets/outlets-page: UI23/UI24

@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * APPLIES-TO D5 — RuleBuilder's non-blocking warning when the rule's audience (attachment program / sub-program AND

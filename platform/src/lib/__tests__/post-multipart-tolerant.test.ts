@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * postMultipart (lib/schemes.ts + lib/visibility.ts) — tolerant of non-JSON responses.

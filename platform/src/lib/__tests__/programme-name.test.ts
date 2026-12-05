@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import { programmeOwnerName, loyaltyProgrammeLabel, tradeLoyaltyProgrammeTitle } from '../programme-name';
 import { DEFAULT_CLIENT_CONFIG } from '../platform/default-client-config';

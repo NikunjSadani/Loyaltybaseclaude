@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * Product-set (multi combo) filter logic — plan §6.2a. Neutral fixtures (dimA / dimB).

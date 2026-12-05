@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * getTenantConfig() — the SERVER-RENDER resolver (root layout, auth layout, PWA head +
  * manifests). It runs in a different module instance from proxy.ts, so it must keep its

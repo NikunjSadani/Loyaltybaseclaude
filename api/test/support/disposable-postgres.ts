@@ -44,6 +44,25 @@ export function disposableMode(
   return null;
 }
 
+/**
+ * `it` for a case that only means something with truly parallel sessions (mode 'server'). On PGlite (ONE serialised
+ * session behind a socket) such a case either proves nothing or deadlocks — e.g. a service query on the pool while a
+ * transaction of the same request holds the only connection. There it is registered as SKIPPED **and the reason is
+ * printed** (never a silent skip); the pre-release CI run (server mode) runs it in full.
+ */
+export function serverOnly(mode: DisposableMode | null, reason: string) {
+  return (title: string, fn: jest.ProvidesCallback, timeout?: number): void => {
+    if (mode === 'server') {
+      it(title, fn, timeout);
+      return;
+    }
+    if (mode === 'pglite') {
+      console.warn(`⚠️ SKIPPED on PGlite (runs on a real server only): "${title}" — ${reason}`);
+    }
+    it.skip(title, fn, timeout);
+  };
+}
+
 /** Refuse anything that is not a local server; refuse database names that look like a real environment. */
 export function assertLocalUrl(raw: string): URL {
   let u: URL;

@@ -3,3 +3,5 @@
 # hook have to run on any platform. (Added with the scripts/gates.sh gate runner.)
 *.sh        text eol=lf
 .githooks/* text eol=lf
+# Vitest writes snapshots with LF; pin them so core.autocrlf=true does not mark them modified after every run.
+*.snap      text eol=lf

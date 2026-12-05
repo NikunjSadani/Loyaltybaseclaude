@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * CRP — Credits upload preview: rounded amounts (owner rule 2026-11-12: points + ₹ payouts are applied in whole

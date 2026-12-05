@@ -236,7 +236,7 @@ intended design. Gap refs point to [gap-register.md](gap-register.md).
 - **Key entities.** `BannerManagement`, `NotificationTemplate`, `NotificationQueue`,
   `NotificationDeliveryLog`, `LeaderboardConfig`, `LeaderboardSnapshot`, `LeaderboardEntry`.
 - **Surface.** `admin/banners`, `partner/leaderboard`, `sales/leaderboard`,
-  `api/partner/banners`, `api/leaderboard`, `api/admin/banner-config`, `lib/msg91`.
+  `api/partner/banners`, `api/leaderboard`, `api/admin/banner-config`; messaging = backend `api/src/notifications/msg91.service.ts`.
 - **Current.** Banner config per tenant; templated notifications (SMS/WhatsApp via MSG91);
   **partner** leaderboard = snapshot/seed-fed (`LeaderboardSnapshot`/`LeaderboardEntry`, per-tenant
   toggle, e.g. Deoleo hides partner leaderboard). The **sales** leaderboard is distinct:

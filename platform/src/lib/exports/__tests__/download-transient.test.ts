@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * LOW (2026-11-20): while the session is alive but the server is unreachable, SessionExpiryGuard hands callers a
  * typed transient 503 `{ error: 'Connection problem — please retry.', transient: true }` instead of the raw 401.

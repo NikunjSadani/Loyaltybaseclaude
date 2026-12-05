@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * visibility-types.test.ts — the PURE form-logic helpers that the capture renderer +
  * the backend both enforce: isFieldVisible / isFieldRequired / orderedFields /

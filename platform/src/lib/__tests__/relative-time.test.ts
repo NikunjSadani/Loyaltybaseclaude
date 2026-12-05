@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * formatRelativeTime — deterministic by injecting the reference `now`

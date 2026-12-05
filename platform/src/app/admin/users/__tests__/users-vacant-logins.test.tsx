@@ -96,7 +96,7 @@ describe('User Accounts — vacant / former logins', () => {
     await userEvent.clear(dlg.getByLabelText('Phone (10 digits)'));
     await userEvent.click(dlg.getByRole('button', { name: /^save changes$/i }));
     const yes = await dlg.findByRole('button', { name: /yes, mark vacant/i });
-    await waitFor(() => expect(yes).toBeEnabled(), { timeout: 2000 });
+    await waitFor(() => expect(yes).toBeEnabled());
     await userEvent.click(yes);
     const alerts = await screen.findAllByRole('alert');
     expect(alerts.some((a) => /could not be signed out/.test(a.textContent ?? ''))).toBe(true);
