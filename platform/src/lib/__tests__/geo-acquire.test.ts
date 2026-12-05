@@ -10,6 +10,8 @@
  * GA6: measures lockMs and always clears the watch exactly once
  * SH1–SH5: concurrent acquires SHARE one in-flight acquisition (same fix, no early settle of the
  *          first caller, joiner waits ≤ remaining time, fresh acquisition after settle, 5 s cap)
+ * PH1–PH4: the visibility photo's per-call 15 s cap (fix at ~12 s kept, null after the cap,
+ *          mixed caps keep their own deadlines on one watch)
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -17,6 +19,7 @@ import {
   acquirePreciseFix,
   startPreciseWatch,
   GEO_ACQUIRE_MAX_MS,
+  GEO_ACQUIRE_PHOTO_MAX_MS,
   GEO_ACQUIRE_TARGET_ACCURACY_M,
   GEO_ACQUIRE_FRESHNESS_MS,
 } from '../geo-acquire';
@@ -292,6 +295,152 @@ describe('acquirePreciseFix', () => {
       const [f1, f2] = await Promise.all([p1, p2]);
       expect(f1!.accuracy).toBe(GEO_ACQUIRE_TARGET_ACCURACY_M + 10);
       expect(f2).toBe(f1);
+    });
+
+    // ── Per-call cap: the visibility PHOTO waits GEO_ACQUIRE_PHOTO_MAX_MS (15 s) ─────────
+    it('PH1: photo cap — an imprecise fix arriving at ~12 s is NOT discarded (own timestamp) and is returned at the 15 s cap', async () => {
+      expect(GEO_ACQUIRE_PHOTO_MAX_MS).toBe(15000);
+      let cb: SuccessCb = () => {};
+      installWatch((success) => { cb = success; return 51; });
+      const handle = startPreciseWatch();
+      let res: unknown = 'pending';
+      handle.acquire({ maxMs: GEO_ACQUIRE_PHOTO_MAX_MS }).then((f) => { res = f; });
+      await vi.advanceTimersByTimeAsync(GEO_ACQUIRE_MAX_MS); // past the old 5 s cap → still waiting
+      expect(res).toBe('pending');
+      await vi.advanceTimersByTimeAsync(12000 - GEO_ACQUIRE_MAX_MS);
+      cb(makePos(GEO_ACQUIRE_TARGET_ACCURACY_M + 40, 13.3, 77.9)); // first (imprecise) lock at t=12 s
+      await vi.advanceTimersByTimeAsync(2999);
+      expect(res).toBe('pending');
+      await vi.advanceTimersByTimeAsync(1); // t=15 s → cap
+      expect((res as { accuracy: number; lat: number; lockMs: number }).accuracy).toBe(GEO_ACQUIRE_TARGET_ACCURACY_M + 40);
+      expect((res as { lat: number }).lat).toBe(13.3);
+      expect((res as { lockMs: number }).lockMs).toBe(12000);
+      handle.stop();
+    });
+
+    it('PH2: photo cap — a GOOD fix at ~12 s early-accepts at once', async () => {
+      let cb: SuccessCb = () => {};
+      installWatch((success) => { cb = success; return 52; });
+      const handle = startPreciseWatch();
+      let res: unknown = 'pending';
+      handle.acquire({ maxMs: GEO_ACQUIRE_PHOTO_MAX_MS }).then((f) => { res = f; });
+      await vi.advanceTimersByTimeAsync(12000);
+      expect(res).toBe('pending');
+      cb(makePos(GEO_ACQUIRE_TARGET_ACCURACY_M - 10));
+      await vi.advanceTimersByTimeAsync(0);
+      expect((res as { accuracy: number }).accuracy).toBe(GEO_ACQUIRE_TARGET_ACCURACY_M - 10);
+      handle.stop();
+    });
+
+    it('PH3: photo cap — no fix at all → null exactly at 15 s (never hangs)', async () => {
+      installWatch(() => 53);
+      let res: unknown = 'pending';
+      acquirePreciseFix({ maxMs: GEO_ACQUIRE_PHOTO_MAX_MS }).then((f) => { res = f; });
+      await vi.advanceTimersByTimeAsync(GEO_ACQUIRE_PHOTO_MAX_MS - 1);
+      expect(res).toBe('pending');
+      await vi.advanceTimersByTimeAsync(1);
+      expect(res).toBeNull();
+    });
+
+    it('PH4: mixed caps share the watch — a 5 s submit fix keeps its own cap while a 15 s photo is waiting; a good fix settles both', async () => {
+      let cb: SuccessCb = () => {};
+      installWatch((success) => { cb = success; return 54; });
+      const handle = startPreciseWatch();
+      let photo: unknown = 'pending';
+      let submit: unknown = 'pending';
+      let photo2: unknown = 'pending';
+      const pPhoto = handle.acquire({ maxMs: GEO_ACQUIRE_PHOTO_MAX_MS });
+      pPhoto.then((f) => { photo = f; });
+      await vi.advanceTimersByTimeAsync(1000);
+      const pPhoto2 = handle.acquire({ maxMs: GEO_ACQUIRE_PHOTO_MAX_MS }); // a 2nd photo JOINS (same promise)
+      expect(pPhoto2).toBe(pPhoto);
+      pPhoto2.then((f) => { photo2 = f; });
+      handle.acquire().then((f) => { submit = f; }); // default 5 s cap, own deadline
+      await vi.advanceTimersByTimeAsync(GEO_ACQUIRE_MAX_MS);
+      expect(submit).toBeNull(); // its own 5 s cap, not bent to 15 s
+      expect(photo).toBe('pending'); // the photo keeps waiting
+      cb(makePos(GEO_ACQUIRE_TARGET_ACCURACY_M - 5)); // t=6 s good fix
+      await vi.advanceTimersByTimeAsync(0);
+      expect((photo as { accuracy: number }).accuracy).toBe(GEO_ACQUIRE_TARGET_ACCURACY_M - 5);
+      expect(photo2).toBe(photo);
+      handle.stop();
+    });
+
+    // ── A longer wait never returns LESS than a shorter one (audit 2026-12-05) ──────────
+    it('LW1: single weak (90 m) reading at 2 s, nothing after, 15 s cap → returns it (not aged out to null)', async () => {
+      let cb: SuccessCb = () => {};
+      installWatch((success) => { cb = success; return 61; });
+      const handle = startPreciseWatch();
+      let res: unknown = 'pending';
+      handle.acquire({ maxMs: GEO_ACQUIRE_PHOTO_MAX_MS }).then((f) => { res = f; });
+      await vi.advanceTimersByTimeAsync(2000);
+      cb(makePos(90));
+      await vi.advanceTimersByTimeAsync(GEO_ACQUIRE_PHOTO_MAX_MS - 2000 - 1);
+      expect(res).toBe('pending');
+      await vi.advanceTimersByTimeAsync(1); // t=15 s: the reading is 13 s old, but taken DURING this wait
+      expect(res).not.toBeNull();
+      expect((res as { accuracy: number }).accuracy).toBe(90);
+      expect((res as { lockMs: number }).lockMs).toBe(2000);
+      handle.stop();
+    });
+
+    it('LW2: the same reading with the default 5 s cap → still returned (unchanged)', async () => {
+      let cb: SuccessCb = () => {};
+      installWatch((success) => { cb = success; return 62; });
+      const handle = startPreciseWatch();
+      let res: unknown = 'pending';
+      handle.acquire().then((f) => { res = f; });
+      await vi.advanceTimersByTimeAsync(2000);
+      cb(makePos(90));
+      await vi.advanceTimersByTimeAsync(GEO_ACQUIRE_MAX_MS - 2000);
+      expect((res as { accuracy: number }).accuracy).toBe(90);
+      expect((res as { lockMs: number }).lockMs).toBe(2000);
+      handle.stop();
+    });
+
+    it('LW3: a pre-warm reading taken BEFORE the waiter started and >10 s old at the cap → still null (stale protection kept)', async () => {
+      let cb: SuccessCb = () => {};
+      installWatch((success) => { cb = success; return 63; });
+      const handle = startPreciseWatch();
+      cb(makePos(90, 12.9, 77.5)); // t=0: pre-warm reading (e.g. before walking to the outlet)
+      await vi.advanceTimersByTimeAsync(1000);
+      let res: unknown = 'pending';
+      handle.acquire({ maxMs: GEO_ACQUIRE_PHOTO_MAX_MS }).then((f) => { res = f; }); // waiter starts t=1 s
+      await vi.advanceTimersByTimeAsync(GEO_ACQUIRE_PHOTO_MAX_MS); // t=16 s: reading 16 s old, pre-wait
+      expect(res).toBeNull();
+      handle.stop();
+    });
+
+    it('LW4: best reading never replaced (later ones slightly worse) then ages out before the cap → still returned', async () => {
+      let cb: SuccessCb = () => {};
+      installWatch((success) => { cb = success; return 64; });
+      const handle = startPreciseWatch();
+      let res: unknown = 'pending';
+      handle.acquire({ maxMs: GEO_ACQUIRE_PHOTO_MAX_MS }).then((f) => { res = f; });
+      await vi.advanceTimersByTimeAsync(1000);
+      cb(makePos(80, 13.1, 77.1)); // t=1 s best
+      await vi.advanceTimersByTimeAsync(2000);
+      cb(makePos(90, 13.2, 77.2)); // t=3 s slightly worse → best not replaced
+      await vi.advanceTimersByTimeAsync(GEO_ACQUIRE_PHOTO_MAX_MS - 3000); // t=15 s: both >10 s old
+      expect((res as { accuracy: number }).accuracy).toBe(80);
+      expect((res as { lat: number }).lat).toBe(13.1);
+      handle.stop();
+    });
+
+    it('LW5: best ages out but a NEWER, less accurate reading is still fresh at the cap → the newer one wins (recency kept)', async () => {
+      let cb: SuccessCb = () => {};
+      installWatch((success) => { cb = success; return 65; });
+      const handle = startPreciseWatch();
+      let res: unknown = 'pending';
+      handle.acquire({ maxMs: GEO_ACQUIRE_PHOTO_MAX_MS }).then((f) => { res = f; });
+      await vi.advanceTimersByTimeAsync(1000);
+      cb(makePos(80, 13.1, 77.1)); // t=1 s best
+      await vi.advanceTimersByTimeAsync(7000);
+      cb(makePos(90, 13.3, 77.3)); // t=8 s, not replacing best (80 still fresh)
+      await vi.advanceTimersByTimeAsync(GEO_ACQUIRE_PHOTO_MAX_MS - 8000); // t=15 s: 80 m is 14 s old, 90 m is 7 s old
+      expect((res as { accuracy: number }).accuracy).toBe(90);
+      expect((res as { lat: number }).lat).toBe(13.3);
+      handle.stop();
     });
 
     // ── Transient errors (cold indoor start) vs PERMISSION_DENIED ───────────────────────

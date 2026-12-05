@@ -120,6 +120,120 @@ describe('CFG-LG — requireLocation', () => {
 });
 
 /**
+ * CFG-HID — prod 2026-12-05 (Bajaj): "Geo Tag 2" is shown only for a Privilege outlet. On a non-Privilege outlet it
+ * is hidden + empty, and a failed submit-time fix used to block the submit with LOCATION_REQUIRED_SUBMIT_MESSAGE even
+ * though the visible "Geo tag 1" already had coordinates. Only VISIBLE GPS fields count (mirrors the server).
+ * HID1: visible GPS filled + hidden GPS empty + no fix → submits (and no fix is even requested).
+ * HID2: visible GPS EMPTY (hidden one also empty) + no fix → still blocked.
+ * HID3: Privilege outlet (Geo Tag 2 visible) + empty + no fix → blocked, as before.
+ * HID4: location working + every visible GPS field filled → no submit-time location request at all.
+ */
+describe('CFG-HID — GPS fields hidden for this outlet never block the submit', () => {
+  const failGps = () => getCurrentPosition.mockImplementation((_s: unknown, err: (e: { code: number }) => void) => err({ code: 2 }));
+  const privilegeOnly = { fieldId: '__subProgram__', op: 'eq', value: 'Privilege' } as const;
+  const bajajSchema: VisibilityFormSchema = {
+    captureGpsOnSubmit: true,
+    fields: [
+      { id: 'geo1', type: 'GPS_POINT', label: 'Geo tag 1', required: true, order: 1, captureTrigger: 'ON_SUBMIT' },
+      {
+        id: 'geo2', type: 'GPS_POINT', label: 'Geo Tag 2', required: false, order: 2, captureTrigger: 'ON_SUBMIT',
+        visibleWhen: privilegeOnly, requiredWhen: privilegeOnly,
+      },
+    ],
+  } as VisibilityFormSchema;
+  const filledGeo1 = { geo1: { lat: 12.9, lng: 77.5, accuracy: 20, capturedAt: new Date().toISOString() } };
+  const submitBtn = (c: HTMLElement) => { const all = c.querySelectorAll('button'); return all[all.length - 1] as HTMLButtonElement; };
+
+  it('HID1: visible GPS filled, hidden GPS empty, no fix → submitted without the hidden field; no fix requested', async () => {
+    failGps();
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    const { container, queryByText } = render(
+      <VisibilityCaptureForm
+        schema={bajajSchema} onSubmit={onSubmit} requireLocation
+        initialValues={filledGeo1} outletContext={{ subProgram: 'Classic' }}
+      />,
+    );
+    fireEvent.click(submitBtn(container));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][0]).toEqual(filledGeo1);
+    expect(getCurrentPosition).not.toHaveBeenCalled();
+    expect(queryByText(/move to open sky and submit again/)).toBeNull();
+  });
+
+  it('HID2: visible GPS EMPTY + no fix → still blocked (unchanged)', async () => {
+    failGps();
+    const onSubmit = vi.fn();
+    const { container, findByText } = render(
+      <VisibilityCaptureForm schema={bajajSchema} onSubmit={onSubmit} requireLocation outletContext={{ subProgram: 'Classic' }} />,
+    );
+    fireEvent.click(submitBtn(container));
+    expect(await findByText(/Couldn't get your location — move to open sky and submit again/)).toBeTruthy();
+    expect(getCurrentPosition).toHaveBeenCalledTimes(1);
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it('HID3: Privilege outlet → Geo Tag 2 is visible; empty + no fix → blocked', async () => {
+    failGps();
+    const onSubmit = vi.fn();
+    const { container, findByText } = render(
+      <VisibilityCaptureForm
+        schema={bajajSchema} onSubmit={onSubmit} requireLocation
+        initialValues={filledGeo1} outletContext={{ subProgram: 'Privilege' }}
+      />,
+    );
+    fireEvent.click(submitBtn(container));
+    expect(await findByText(/Couldn't get your location — move to open sky and submit again/)).toBeTruthy();
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it('HID4: location WORKING + every visible GPS field filled → no location request at all (no needless wait)', async () => {
+    // getCurrentPosition succeeds here (default mock) — before the fix the hidden empty Geo Tag 2 still triggered
+    // one submit-time request; now nothing is requested and the stored Geo tag 1 is submitted as-is.
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    const { container } = render(
+      <VisibilityCaptureForm
+        schema={bajajSchema} onSubmit={onSubmit} requireLocation
+        initialValues={filledGeo1} outletContext={{ subProgram: 'Classic' }}
+      />,
+    );
+    fireEvent.click(submitBtn(container));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(getCurrentPosition).not.toHaveBeenCalled();
+    expect(onSubmit.mock.calls[0][0]).toEqual(filledGeo1);
+  });
+});
+
+/**
+ * CFG-CAP — the PHOTO's shutter-time fix on a geo-fence tenant asks for the longer GEO_ACQUIRE_PHOTO_MAX_MS cap
+ * (indoor GPS); the manual GPS-field capture keeps the default cap.
+ */
+describe('CFG-CAP — photo fix uses the 15 s cap', () => {
+  it('CAP1: geotag photo → gpsWatch.acquire({ maxMs: 15000 })', async () => {
+    const acquire = vi.fn().mockResolvedValue({ lat: 12.9, lng: 77.5, accuracy: 10, lockMs: 100 });
+    const gpsWatch = { acquire, getBest: vi.fn(() => null), stop: vi.fn() };
+    const { container, findByText } = render(
+      <VisibilityCaptureForm schema={schema} onSubmit={vi.fn()} preciseGps gpsWatch={gpsWatch} />,
+    );
+    fireCapture(container);
+    expect(await findByText(/location captured/)).toBeTruthy();
+    expect(acquire).toHaveBeenCalledWith({ maxMs: 15000 });
+  });
+
+  it('CAP2: manual "Capture location" on a GPS field → default cap (no override)', async () => {
+    const acquire = vi.fn().mockResolvedValue({ lat: 12.9, lng: 77.5, accuracy: 10, lockMs: 100 });
+    const gpsWatch = { acquire, getBest: vi.fn(() => null), stop: vi.fn() };
+    const manual: VisibilityFormSchema = {
+      captureGpsOnSubmit: false,
+      fields: [{ id: 'gps', type: 'GPS_POINT', label: 'Location', required: false, order: 1 }],
+    };
+    const { getByRole } = render(<VisibilityCaptureForm schema={manual} onSubmit={vi.fn()} preciseGps gpsWatch={gpsWatch} />);
+    fireEvent.click(getByRole('button', { name: /capture location/i }));
+    await waitFor(() => expect(acquire).toHaveBeenCalledTimes(1));
+    expect(acquire).toHaveBeenCalledWith(undefined);
+  });
+});
+
+/**
  * Audit fixes (LOCATION-GATE.md): #2 a geoFenceRequired photo without `geotag` records a fix on switch-on tenants
  * only; #8 the photo fix uses the gate's budget (20 s, cached ≤ 30 s) on switch-on tenants only; #6 the shutter is
  * held while the programme settings load.

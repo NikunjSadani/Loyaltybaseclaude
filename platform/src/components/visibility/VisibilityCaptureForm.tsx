@@ -49,7 +49,7 @@ import {
   type VisibilityPhotoReviews,
   type VisibilityRejectReasonCode,
 } from '@/lib/visibility-types';
-import { acquirePreciseFix, type PreciseWatchHandle } from '@/lib/geo-acquire';
+import { acquirePreciseFix, GEO_ACQUIRE_PHOTO_MAX_MS, type PreciseWatchHandle } from '@/lib/geo-acquire';
 import { distanceFromOutletLabel } from '@/lib/geo-distance';
 import type { GuideResolution } from '@/lib/visibility-guide-types';
 import { GuidePhotoExpectation } from '@/components/visibility/GuideExpectation';
@@ -435,13 +435,15 @@ export function VisibilityCaptureForm({
   );
 
   // ── GPS capture ───────────────────────────────────────────────────────────
-  const captureGps = useCallback((): Promise<GpsCapture | null> => {
+  const captureGps = useCallback((opts?: { maxMs?: number }): Promise<GpsCapture | null> => {
     // GEO-FENCE TENANTS (Bajaj): timed high-accuracy acquire — keep the best fix, early-accept
-    // a good one, cap at GEO_ACQUIRE_MAX_MS — and carry its accuracy + lock time.
+    // a good one, cap at GEO_ACQUIRE_MAX_MS (or the caller's `maxMs`: the photo shutter fix waits
+    // GEO_ACQUIRE_PHOTO_MAX_MS) — and carry its accuracy + lock time.
     if (preciseGps) {
       // Consume the pre-warmed watch if present (instant when a good fix is already in hand);
       // else a fresh one-shot acquire. lockMs reflects time since the watch started.
-      const fixPromise = gpsWatch ? gpsWatch.acquire() : acquirePreciseFix();
+      const capOpts = opts?.maxMs != null ? { maxMs: opts.maxMs } : undefined;
+      const fixPromise = gpsWatch ? gpsWatch.acquire(capOpts) : acquirePreciseFix(capOpts);
       return fixPromise.then((fix) =>
         fix
           ? {
@@ -516,12 +518,19 @@ export function VisibilityCaptureForm({
     // 1) capture GPS at submit into every empty GPS field. Two triggers fill a single
     //    fix: a field whose own captureTrigger === 'ON_SUBMIT', and the top-level
     //    schema.captureGpsOnSubmit flag (which fills EVERY empty GPS_POINT field).
+    //    ONLY fields VISIBLE for this outlet count (mirrors the server,
+    //    api/src/visibility/visibility-location.helper.ts): a GPS field hidden by `visibleWhen`
+    //    (e.g. "Geo Tag 2" shown only for a Privilege outlet) is never filled, never submitted
+    //    (step 3 drops it) and never blocks the submit when it is empty. No fix is requested at all
+    //    when every visible GPS field to fill already has one (no needless wait).
     let working: Record<string, unknown> = { ...values };
     const allGps = fields.filter((f) => f.type === 'GPS_POINT');
-    const gpsToFill = schema.captureGpsOnSubmit
+    const gpsCandidates = schema.captureGpsOnSubmit
       ? allGps
       : allGps.filter((f) => (f.captureTrigger ?? 'MANUAL') === 'ON_SUBMIT');
-    if (gpsToFill.length > 0) {
+    const visibleGpsToFill = (vals: Record<string, unknown>) =>
+      gpsCandidates.filter((f) => isFieldVisible(f, { ...vals, ...reservedValues }));
+    if (visibleGpsToFill(working).some((f) => working[f.id] == null)) {
       // Submit stays disabled ("Submitting…") across the submit-time fix — no double-tap.
       setBusy(true);
       let fix: GpsCapture | null;
@@ -538,6 +547,8 @@ export function VisibilityCaptureForm({
       // Re-read the form AFTER the await: anything stored meanwhile (e.g. a photo whose own
       // fix landed during this wait) must count, not the snapshot taken at the tap.
       working = { ...valuesRef.current };
+      // Visibility re-evaluated on the re-read form (an answer changed during the wait counts).
+      const gpsToFill = visibleGpsToFill(working);
       if (fix) {
         for (const f of gpsToFill) if (working[f.id] == null) working[f.id] = fix;
       } else if (requireLocation && gpsToFill.some((f) => working[f.id] == null)) {
@@ -722,7 +733,7 @@ interface FieldRendererProps {
   setValue: (id: string, v: unknown) => void;
   uploading: boolean;
   uploadFile: (fieldId: string, file: File, opts?: { store?: boolean }) => Promise<string | null>;
-  captureGps: () => Promise<GpsCapture | null>;
+  captureGps: (opts?: { maxMs?: number }) => Promise<GpsCapture | null>;
   /** Geo-fence tenants (Bajaj): drives the "Getting a precise location…" capture label. */
   preciseGps: boolean;
   /** Location gate: a location-tagged photo without a fix is not kept. */
@@ -927,7 +938,7 @@ function CameraField({ field, values, setValue, uploading, uploadFile, captureGp
     if (localPreviewRef.current) { try { URL.revokeObjectURL(localPreviewRef.current); } catch { /* ignore */ } }
   }, []);
   // Busy across the WHOLE geotag capture (upload + GPS fix). `uploading` alone flips false the
-  // instant the upload finishes, while `captureGps()` can still be pending up to 10s — without
+  // instant the upload finishes, while `captureGps()` can still be pending up to 15–20 s — without
   // this the button re-enables mid-fix (double-capture race) with no "getting location" feedback.
   const [busy, setBusy] = useState(false);
 
@@ -947,7 +958,10 @@ function CameraField({ field, values, setValue, uploading, uploadFile, captureGp
       try {
         const [uploadedKey, fix] = await Promise.all([
           uploadFile(field.id, file, { store: false }),
-          captureGps(),
+          // Geo-fence tenants: the photo waits up to GEO_ACQUIRE_PHOTO_MAX_MS (15 s) for a fix — indoors a
+          // cold GPS often needs >5 s. Early-accept still ends it at once with good signal. Ignored on the
+          // non-gated single-shot path (its own getCurrentPosition timeout applies).
+          captureGps({ maxMs: GEO_ACQUIRE_PHOTO_MAX_MS }),
         ]);
         if (!uploadedKey) return; // upload failed — error already surfaced (submitError)
         // Location gate (requireLocation tenants only): a location-tagged photo with NO fix is not kept.
