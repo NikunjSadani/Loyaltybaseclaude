@@ -1,6 +1,7 @@
-// Same-store sales growth — definitions (same / new / lost, flat band), bridge, period maths (QOQ / YOY incl. year
-// boundaries), in-progress like-for-like + comparable:false, filters incl. manager downline, tenant isolation,
-// hasData:false, the export kind (rows + formula-injection guard), the service.
+// Same-store sales growth — definitions (active = value ≠ 0, same / new / lost / deactivated, signed flat band), bridge,
+// period maths (QOQ / YOY incl. year boundaries), complete-month rule, in-progress like-for-like (same day both sides,
+// outlets missing from day data) + comparable:false, filters incl. manager downline + labels, tenant isolation,
+// hasData / hasKpi, the export kind (rows + formula-injection guard), the service.
 // Run: npx jest src/admin-core/dashboards/same-store-growth.spec.ts
 //
 // Dates: every month / "now" is computed RELATIVE to the real current IST month (never a hard-coded future date).
@@ -26,7 +27,6 @@ import {
   quarterMonths,
   type SameStoreFilters,
   type SameStoreGrowthOptions,
-  summarizeSameStoreGrowth,
   toScaled,
 } from './same-store-growth';
 import { SameStoreGrowthDashboardService } from './same-store-growth-dashboard.service';
@@ -41,6 +41,8 @@ const at = (month: string, day: number) => {
   const [y, mm] = month.split('-').map(Number);
   return new Date(Date.UTC(y, mm - 1, day, 6, 30));
 };
+const SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const dayWords = (month: string, d: number) => `${d} ${SHORT[Number(month.slice(5)) - 1]} ${month.slice(0, 4)}`;
 const OPTS: SameStoreGrowthOptions = { dayDataStartMonth: m(-60), retentionMonths: 4 };
 
 interface O {
@@ -53,7 +55,7 @@ interface O {
   removed?: 'deleted' | 'deactivated' | 'parked';
   clientId?: string;
 }
-interface Rec { clientId?: string; outletCode: string; month: string; kpiValues: Record<string, unknown>; updatedAt?: Date }
+interface Rec { clientId?: string; outletCode: string; month: string; kpiValues: Record<string, unknown>; updatedAt: Date }
 interface DayRow { clientId?: string; outletCode: string; month: string; day: number; mtdValues: Record<string, unknown> }
 interface World {
   kpis: Array<Record<string, unknown>>;
@@ -61,7 +63,8 @@ interface World {
   records: Rec[];
   salesUsers: Array<{ id: string; reportingToId: string | null; level: number; code: string; name: string; clientId?: string }>;
   sets: Array<{ clientId?: string; month: string; lastDay: number; sourceImportId: string }>;
-  imports: Array<{ clientId?: string; id: string; createdAt: Date; monthSummaries: Array<{ month: string }> }>;
+  imports: Array<{ clientId?: string; id: string; createdAt: Date; monthSummaries: Array<{ month: string; lastDate?: string }> }>;
+  applies: Array<{ clientId?: string; month: string; importId: string; createdAt: Date; definitionsSnapshot: Array<{ kpiCode: string }> }>;
   days: DayRow[];
 }
 
@@ -73,12 +76,14 @@ function world(p: Partial<World> = {}): World {
     salesUsers: [],
     sets: [],
     imports: [],
+    applies: [],
     days: [],
     ...p,
   };
 }
-const rec = (code: string, month: string, v: number | null, clientId?: string): Rec => ({
-  outletCode: code, month, kpiValues: v === null ? { OTHER: 1 } : { TOTAL: v }, updatedAt: at(month, 20), ...(clientId ? { clientId } : {}),
+/** A monthly record; by default uploaded after its month ended (a complete month). */
+const rec = (code: string, month: string, v: number | null, clientId?: string, updatedAt = at(shiftMonth(month, 1), 2)): Rec => ({
+  outletCode: code, month, kpiValues: v === null ? { OTHER: 1 } : { TOTAL: v }, updatedAt, ...(clientId ? { clientId } : {}),
 });
 const day = (code: string, month: string, d: number, v: number): DayRow => ({ outletCode: code, month, day: d, mtdValues: { TOTAL: v } });
 function fullSet(w: World, month: string) {
@@ -135,8 +140,19 @@ function makePrisma(w: World) {
       findMany: jest.fn(async ({ where }: { where: { clientId: string; month: { in: string[] } } }) =>
         w.records.filter((r) => tenantOf(r) === where.clientId && where.month.in.includes(r.month)),
       ),
+      findFirst: jest.fn(async ({ where }: { where: { clientId: string } }) => {
+        const r = w.records.find((x) => tenantOf(x) === where.clientId);
+        return r ? { id: 'r' } : null;
+      }),
     },
-    salesImportApply: { findFirst: jest.fn(async () => null) },
+    salesImportApply: {
+      findFirst: jest.fn(async () => null),
+      findMany: jest.fn(async ({ where }: { where: { clientId: string; month: { in: string[] } } }) =>
+        w.applies
+          .filter((a) => tenantOf(a) === where.clientId && where.month.in.includes(a.month))
+          .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime()),
+      ),
+    },
     salesImport: {
       findFirst: jest.fn(async () => null),
       findMany: jest.fn(async ({ where }: { where: { clientId: string; id: { in: string[] } } }) =>
@@ -180,6 +196,8 @@ async function load(w: World, f: SameStoreFilters, now = at(CUR, 5), clientId = 
   const d = await loadSameStoreGrowth(prisma as unknown as PrismaService, clientId, f, now, OPTS);
   return { d, prisma };
 }
+const dayReads = (prisma: ReturnType<typeof makePrisma>) =>
+  prisma.$queryRaw.mock.calls.filter((c) => (c[0] as TemplateStringsArray).join('?').includes('DISTINCT ON'));
 
 // ─── Pure helpers ───────────────────────────────────────────────────────────────────────────────
 
@@ -212,15 +230,25 @@ describe('period maths', () => {
   });
 });
 
-describe('definitions', () => {
-  it('same / new / lost; ≤ 0 is "did not bill"', () => {
+describe('definitions (owner 2026-12-05: active = value ≠ 0; deactivated vs lost)', () => {
+  it('same / new / lost / deactivated', () => {
     expect(classifySameStore(100, 150)).toBe('GROWING');
     expect(classifySameStore(0, 150)).toBe('NEW');
-    expect(classifySameStore(-5, 150)).toBe('NEW');
+    expect(classifySameStore(0, -5)).toBe('NEW'); // returns only — still active
     expect(classifySameStore(100, 0)).toBe('LOST');
-    expect(classifySameStore(100, -1)).toBe('LOST');
+    expect(classifySameStore(-5, 0)).toBe('LOST');
+    expect(classifySameStore(100, 0, false)).toBe('DEACTIVATED');
+    expect(classifySameStore(100, 150, false)).toBe('GROWING'); // removed but active in both → same store
     expect(classifySameStore(0, 0)).toBeNull();
-    expect(classifySameStore(-3, 0)).toBeNull();
+    expect(classifySameStore(0, 0, false)).toBeNull();
+  });
+
+  it('direction from the change, band = 2% of |previous|: negative → positive is growing, positive → negative declining', () => {
+    expect(classifySameStore(-2000, 5000)).toBe('GROWING');
+    expect(classifySameStore(5000, -100)).toBe('DECLINING');
+    expect(classifySameStore(-1000, -1020)).toBe('FLAT'); // |−20| ≤ 2% of 1000
+    expect(classifySameStore(-1000, -1021)).toBe('DECLINING');
+    expect(classifySameStore(-1000, -979)).toBe('GROWING');
   });
 
   it(`flat band = within ±${FLAT_BAND_PCT}% inclusive, exact at the edge`, () => {
@@ -279,10 +307,12 @@ function base(): World {
       { code: 'B2', program: 'Silver' }, // 1000 → 979.99 declining
       { code: 'C', program: 'Silver', type: 'WHOLESALE' }, // 0 → 0.1 new
       { code: 'D', program: 'Silver', type: 'WHOLESALE' }, // — → 0.2 new
-      { code: 'E', program: 'Gold', removed: 'deleted', oldReps: ['so1'] }, // 300 → — lost (removed outlet)
-      { code: 'F' }, // 0 → 0 (neither)
-      { code: 'G', program: 'Silver' }, // −50 (returns) → 70: new, net negative noted
+      { code: 'E', program: 'Gold', removed: 'deleted', oldReps: ['so1'] }, // 300 → — DEACTIVATED (removed)
+      { code: 'F' }, // 0 → 0 (not active)
+      { code: 'G', program: 'Silver' }, // −50 (returns) → 70: same store, growing, no %
       { code: 'H' }, // only another KPI
+      { code: 'L' }, // 40 → — LOST (live)
+      { code: 'N' }, // 200 → −30 declining
     ],
     records: [
       rec('A', PP, 100), rec('A', PM, 150),
@@ -294,70 +324,101 @@ function base(): World {
       rec('F', PP, 0), rec('F', PM, 0),
       rec('G', PP, -50), rec('G', PM, 70),
       rec('H', PP, null), rec('H', PM, null),
+      rec('L', PP, 40),
+      rec('N', PP, 200), rec('N', PM, -30),
       rec('X', PP, 5), rec('X', PM, 7), // not in the outlet master
     ],
   });
 }
 
 describe('loadSameStoreGrowth — past MOM (full vs full)', () => {
-  it('totals, same / new / lost, distribution, bridge sums exactly', async () => {
+  it('totals incl. negatives, same / new / lost / deactivated, distribution, exact bridge', async () => {
     const { d } = await load(base(), F({ month: PM }));
-    expect(d).toMatchObject({ hasData: true, comparable: true, reason: null, inProgress: false, month: PM });
+    expect(d).toMatchObject({ hasData: true, hasKpi: true, comparable: true, reason: null, inProgress: false, month: PM });
     expect(d.periods.current).toEqual({ label: monthLabel(PM), months: [PM], monthsCompared: [PM], partial: null });
     expect(d.periods.previous.months).toEqual([PP]);
     expect(d.kpi).toEqual({ code: 'TOTAL', label: 'Total sales', unit: 'INR' });
-    expect(d.totals).toEqual({ previous: 2400, current: 2220.29 });
-    expect(d.sameStore).toEqual({ outlets: 3, previous: 2100, current: 2149.99, change: 49.99, growthPct: 2.4 });
-    expect(d.new).toEqual({ outlets: 3, value: 70.3 });
-    expect(d.lost).toEqual({ outlets: 1, value: 300 });
-    expect(d.distribution).toEqual({ growing: 1, flat: 1, declining: 1, flatBandPct: FLAT_BAND_PCT });
+    // prev: 100+1000+1000+300−50+40+200 = 2590 · cur: 150+1020+979.99+0.1+0.2+70−30 = 2190.29
+    expect(d.totals).toEqual({ previous: 2590, current: 2190.29 });
+    expect(d.sameStore).toEqual({ outlets: 5, previous: 2250, current: 2189.99, change: -60.01, growthPct: -2.7 });
+    expect(d.new).toEqual({ outlets: 2, value: 0.3 });
+    expect(d.lost).toEqual({ outlets: 1, value: 40 });
+    expect(d.deactivated).toEqual({ outlets: 1, value: 300 });
+    expect(d.distribution).toEqual({ growing: 2, flat: 1, declining: 2, flatBandPct: FLAT_BAND_PCT });
     expect(d.bridge.map((b) => [b.key, b.value])).toEqual([
-      ['PREVIOUS_TOTAL', 2400], ['LOST', -300], ['SAME_STORE_CHANGE', 49.99], ['NEW', 70.3], ['CURRENT_TOTAL', 2220.29],
+      ['PREVIOUS_TOTAL', 2590], ['DEACTIVATED', -300], ['LOST', -40], ['SAME_STORE_CHANGE', -60.01], ['NEW', 0.3], ['CURRENT_TOTAL', 2190.29],
     ]);
-    // Exact in the fixed-point domain: previous + lost + change + new === current.
     const s = d.bridge.map((b) => toScaled(b.value));
-    expect(s[0] + s[1] + s[2] + s[3]).toBe(s[4]);
+    expect(s[0] + s[1] + s[2] + s[3] + s[4]).toBe(s[5]); // exact, negatives included
     expect(d.notCounted).toEqual({
       notInOutletMaster: { outlets: 1, previous: 5, current: 7 },
       outsideKpiScope: { outlets: 0, previous: 0, current: 0 },
-      netNegative: { outlets: 1, previous: -50, current: 0 },
+      notInDayData: { outlets: 0, previous: 0, current: 0 },
     });
-    expect(Object.keys(d.definitions)).toEqual(expect.arrayContaining(['sameStore', 'new', 'lost', 'flat', 'period', 'inProgress']));
-    expect(d.definitions.flat).toContain('±2%');
+    expect(d.notCounted).not.toHaveProperty('netNegative');
+    expect(d.notes).toEqual([]);
+    expect(d.breakdownNotes).toContain(
+      'An outlet with reps under several managers is counted under each of them, so manager rows can add up to more than the total.',
+    );
+    expect(Object.keys(d.definitions)).toEqual(expect.arrayContaining(['active', 'sameStore', 'new', 'lost', 'deactivated', 'flat', 'growthPct', 'totals', 'complete']));
+    expect(d.definitions.totals).toContain('net-negative values are included in totals');
+    expect(d.definitions.growthPct).toContain('zero or negative');
   });
 
-  it('rows: one per counted outlet, removed outlet marked, sorted declining → flat → growing → new → lost', async () => {
+  it('a negative-only change bridge stays exact', async () => {
+    const w = world({ outlets: [{ code: 'A' }, { code: 'B' }, { code: 'C', removed: 'parked' }], records: [rec('A', PP, -10.5), rec('A', PM, -3.25), rec('B', PM, -7), rec('C', PP, -1.1)] });
+    const { d } = await load(w, F({ month: PM }));
+    expect(d.totals).toEqual({ previous: -11.6, current: -10.25 });
+    expect(d.sameStore).toMatchObject({ outlets: 1, previous: -10.5, current: -3.25, growthPct: null });
+    expect(d.deactivated).toEqual({ outlets: 1, value: -1.1 });
+    const s = d.bridge.map((b) => toScaled(b.value));
+    expect(s[0] + s[1] + s[2] + s[3] + s[4]).toBe(s[5]);
+  });
+
+  it('rows: one per counted outlet, sorted declining → flat → growing → new → lost → deactivated', async () => {
     const { d } = await load(base(), F({ month: PM }));
     expect(d.rows.map((r) => [r.outletCode, r.status])).toEqual([
-      ['B2', 'DECLINING'], ['B', 'FLAT'], ['A', 'GROWING'], ['C', 'NEW'], ['D', 'NEW'], ['G', 'NEW'], ['E', 'LOST'],
+      ['N', 'DECLINING'], ['B2', 'DECLINING'], ['B', 'FLAT'], ['A', 'GROWING'], ['G', 'GROWING'], ['C', 'NEW'], ['D', 'NEW'], ['L', 'LOST'], ['E', 'DEACTIVATED'],
     ]);
     const byCode = Object.fromEntries(d.rows.map((r) => [r.outletCode, r]));
     expect(byCode.E).toMatchObject({ live: false, previous: 300, current: 0, change: -300, changePct: -100, managerChain: 'Zed › Asha › Sonu' });
+    expect(byCode.L).toMatchObject({ live: true, status: 'LOST', changePct: -100 });
     expect(byCode.A).toMatchObject({ live: true, changePct: 50, managerChain: 'Zed › Asha › Sonu › Isha' });
-    expect(byCode.G).toMatchObject({ previous: 0, current: 70, changePct: null });
+    expect(byCode.G).toMatchObject({ previous: -50, current: 70, change: 120, changePct: null }); // previous ≤ 0 → no %
+    expect(byCode.N).toMatchObject({ change: -230, changePct: -115 });
     expect(byCode.B2.change).toBe(-20.01);
   });
 
-  it('breakdowns by outlet type / program / top-level manager', async () => {
+  it('breakdowns by outlet type / program / top-level manager (deactivated counted separately)', async () => {
     const { d } = await load(base(), F({ month: PM }));
-    expect(d.breakdown.outletType.find((r) => r.key === 'RETAIL')).toMatchObject({ sameStoreOutlets: 3, previous: 2100, current: 2149.99, growthPct: 2.4, newOutlets: 1, lostOutlets: 1 });
+    expect(d.breakdown.outletType.find((r) => r.key === 'RETAIL')).toEqual({
+      key: 'RETAIL', label: 'RETAIL', sameStoreOutlets: 5, previous: 2250, current: 2189.99, change: -60.01, growthPct: -2.7,
+      newOutlets: 0, lostOutlets: 1, deactivatedOutlets: 1,
+    });
     expect(d.breakdown.outletType.find((r) => r.key === 'WHOLESALE')).toMatchObject({ sameStoreOutlets: 0, newOutlets: 2, growthPct: null });
-    expect(d.breakdown.program.find((r) => r.key === 'Gold')).toMatchObject({ sameStoreOutlets: 2, previous: 1100, current: 1170, lostOutlets: 1 });
+    expect(d.breakdown.program.find((r) => r.key === 'Gold')).toMatchObject({ sameStoreOutlets: 2, previous: 1100, current: 1170, lostOutlets: 0, deactivatedOutlets: 1 });
     expect(d.breakdown.manager.map((r) => r.key)).toEqual(['zsm2', 'zsm1', '']);
-    expect(d.breakdown.manager.find((r) => r.key === 'zsm1')).toMatchObject({ label: 'Zed (ZSM)', sameStoreOutlets: 1, lostOutlets: 1 });
+    expect(d.breakdown.manager.find((r) => r.key === 'zsm1')).toMatchObject({ label: 'Zed (ZSM)', sameStoreOutlets: 1, deactivatedOutlets: 1 });
+    expect(d.breakdown.manager.find((r) => r.key === '')!.label).toBe('Not under a listed manager');
     expect(d.availableManagers.map((x) => x.id)).toEqual(['zsm2', 'zsm1', 'asm1', 'so2', 'so1']);
     expect(d.availablePrograms).toEqual(['Gold', 'Silver']);
     expect(d.availableOutletTypes).toEqual(['RETAIL', 'WHOLESALE']); // live roster only
   });
 
-  it('filters: program, outlet type, manager downline (removed outlet by its last assignment) → breakdown one level down', async () => {
+  it('filters: program, outlet type, manager downline (removed outlet by its last assignment); "Directly under <name>"', async () => {
     expect((await load(base(), F({ month: PM, program: 'Gold' }))).d.totals).toEqual({ previous: 1400, current: 1170 });
     expect((await load(base(), F({ month: PM, outletType: 'WHOLESALE' }))).d.new).toEqual({ outlets: 2, value: 0.3 });
     const mgr = (await load(base(), F({ month: PM, managerId: 'zsm1' }))).d;
     expect(mgr.rows.map((r) => r.outletCode).sort()).toEqual(['A', 'E']);
     expect(mgr.managerName).toBe('Zed');
-    expect(mgr.breakdown.manager.map((r) => [r.key, r.sameStoreOutlets, r.lostOutlets])).toEqual([['asm1', 1, 1]]);
-    // Unknown manager → nothing (never everyone).
+    expect(mgr.breakdown.manager.map((r) => [r.key, r.sameStoreOutlets, r.lostOutlets, r.deactivatedOutlets])).toEqual([['asm1', 1, 0, 1]]);
+
+    const w = base();
+    w.outlets.push({ code: 'K', reps: ['asm1'] }); // assigned directly to the ASM
+    w.records.push(rec('K', PP, 10), rec('K', PM, 12));
+    const asm = (await load(w, F({ month: PM, managerId: 'asm1' }))).d;
+    expect(asm.breakdown.manager.map((r) => [r.key, r.label])).toEqual([['so1', 'Sonu (SO)'], ['', 'Directly under Asha']]);
+
     const none = (await load(base(), F({ month: PM, managerId: 'ghost' }))).d;
     expect(none.totals).toEqual({ previous: 0, current: 0 });
     expect(none.breakdown.manager).toEqual([]);
@@ -368,15 +429,51 @@ describe('loadSameStoreGrowth — past MOM (full vs full)', () => {
     w.kpis[0].outletTypes = ['RETAIL'];
     const { d } = await load(w, F({ month: PM }));
     expect(d.notCounted!.outsideKpiScope).toEqual({ outlets: 2, previous: 0, current: 0.3 });
-    expect(d.new!.outlets).toBe(1); // G only
+    expect(d.new!.outlets).toBe(0);
   });
 
-  it('a full month with no upload for the KPI → comparable:false, no numbers', async () => {
+  it('a full month with no upload for the KPI → MONTH_NOT_UPLOADED, no numbers', async () => {
     const w = base();
     w.records = w.records.filter((r) => r.month !== PP);
     const { d } = await load(w, F({ month: PM }));
-    expect(d).toMatchObject({ hasData: true, comparable: false, reasonCode: 'MONTH_NOT_UPLOADED', totals: null, sameStore: null, bridge: [] });
-    expect(d.reason).toBe(`No Total sales sales have been uploaded for ${monthLabel(PP)}, so ${monthLabel(PM)} can’t be compared with ${monthLabel(PP)}.`);
+    expect(d).toMatchObject({ hasData: true, comparable: false, reasonCode: 'MONTH_NOT_UPLOADED', totals: null, sameStore: null, deactivated: null, bridge: [] });
+    expect(d.reason).toBe(`No sales (Total sales) have been uploaded for ${monthLabel(PP)}, so ${monthLabel(PM)} can’t be compared with ${monthLabel(PP)}.`);
+  });
+
+  describe('audit #1: a past month must be COMPLETE', () => {
+    it('manual upload made during the month → MONTH_INCOMPLETE with the upload date', async () => {
+      const w = base();
+      w.records = w.records.map((r) => (r.month === PP ? { ...r, updatedAt: at(PP, 20) } : r));
+      const { d } = await load(w, F({ month: PM }));
+      expect(d).toMatchObject({ comparable: false, reasonCode: 'MONTH_INCOMPLETE', totals: null });
+      expect(d.reason).toBe(
+        `${monthLabel(PP)} sales (Total sales) were last uploaded on ${dayWords(PP, 20)}, before the month ended, so ${monthLabel(PM)} can’t be compared with ${monthLabel(PP)}.`,
+      );
+    });
+
+    it('importer-owned KPI: file taken before the month ended → "only uploaded up to <last invoice day>"', async () => {
+      const w = base();
+      w.applies.push({ month: PM, importId: 'i1', createdAt: at(PM, 28), definitionsSnapshot: [{ kpiCode: 'TOTAL' }] });
+      w.imports.push({ id: 'i1', createdAt: at(PM, 28), monthSummaries: [{ month: PM, lastDate: `${PM}-27` }] });
+      const { d, prisma } = await load(w, F({ month: PM }));
+      expect(d.reasonCode).toBe('MONTH_INCOMPLETE');
+      expect(d.reason).toBe(
+        `${monthLabel(PM)} sales (Total sales) are only uploaded up to ${dayWords(PM, 27)} (the last sales file was taken before the month ended), so ${monthLabel(PM)} can’t be compared with ${monthLabel(PP)}.`,
+      );
+      expect(prisma.salesImportApply.findMany).toHaveBeenCalledTimes(1); // one read for every month
+    });
+
+    it('importer file taken after the month ended → complete; an apply that does not own the KPI → manual rule', async () => {
+      const w = base();
+      w.applies.push({ month: PM, importId: 'i2', createdAt: at(shiftMonth(PM, 1), 1), definitionsSnapshot: [{ kpiCode: 'TOTAL' }] });
+      w.imports.push({ id: 'i2', createdAt: at(shiftMonth(PM, 1), 1), monthSummaries: [{ month: PM, lastDate: `${PM}-30` }] });
+      expect((await load(w, F({ month: PM }))).d.comparable).toBe(true);
+
+      const w2 = base();
+      w2.applies.push({ month: PP, importId: 'i3', createdAt: at(PP, 10), definitionsSnapshot: [{ kpiCode: 'OTHER' }] });
+      w2.imports.push({ id: 'i3', createdAt: at(PP, 10), monthSummaries: [{ month: PP }] });
+      expect((await load(w2, F({ month: PM }))).d.comparable).toBe(true); // records uploaded after PP ended
+    });
   });
 
   it('YOY past + QOQ past (sum of the quarter’s months)', async () => {
@@ -385,7 +482,6 @@ describe('loadSameStoreGrowth — past MOM (full vs full)', () => {
     expect(yy.periods.previous.months).toEqual([m(-13)]);
     expect(yy.sameStore).toMatchObject({ previous: 40, current: 50, growthPct: 25 });
 
-    // A whole past quarter (the quarter before the one 6 months back — always fully in the past).
     const q = quarterMonths(m(-6));
     const pq = q.map((x) => shiftMonth(x, -3));
     const w = world({ outlets: [{ code: 'A' }, { code: 'B' }], records: [] });
@@ -396,18 +492,17 @@ describe('loadSameStoreGrowth — past MOM (full vs full)', () => {
     expect(d.sameStore).toMatchObject({ outlets: 1, previous: 60, current: 60, growthPct: 0 });
     expect(d.new).toEqual({ outlets: 1, value: 3 });
     expect(d.distribution).toMatchObject({ flat: 1 });
-    // ONE record read for all six months.
     expect(prisma.outletSalesRecord.findMany).toHaveBeenCalledTimes(1);
     expect([...prisma.outletSalesRecord.findMany.mock.calls[0][0].where.month.in].sort()).toEqual([...pq, ...q].sort());
   });
 });
 
-describe('loadSameStoreGrowth — current period in progress (like-for-like to day D)', () => {
+describe('loadSameStoreGrowth — current period in progress (like-for-like to the same day)', () => {
   const now = at(CUR, 20);
   const inProg = () => {
     const w = world({
       outlets: [{ code: 'A' }, { code: 'B' }],
-      records: [rec('A', CUR, 999), rec('A', m(-1), 500), rec('B', m(-1), 80)], // full-month values must NOT be used
+      records: [rec('A', CUR, 999, undefined, now), rec('A', m(-1), 500), rec('B', m(-1), 80)], // full-month values must NOT be used
       days: [day('A', CUR, 10, 200), day('A', CUR, 18, 999), day('A', m(-1), 15, 100), day('A', m(-1), 25, 500), day('B', m(-1), 3, 40)],
     });
     partialSet(w, CUR, 15);
@@ -425,16 +520,54 @@ describe('loadSameStoreGrowth — current period in progress (like-for-like to d
     expect(d.totals).toEqual({ previous: 140, current: 200 });
   });
 
+  it('audit #2: both periods to day = min(D, length of the earlier month)', async () => {
+    const lenCur = daysInMonthOf(CUR);
+    const lenPrev = daysInMonthOf(m(-1));
+    const same = Math.min(lenCur, lenPrev);
+    const w = world({
+      outlets: [{ code: 'A' }],
+      records: [rec('A', CUR, 1000, undefined, at(CUR, lenCur))],
+      days: [day('A', CUR, 1, 10), day('A', CUR, lenCur, 1000), day('A', m(-1), lenPrev, 50)],
+    });
+    fullSet(w, CUR); // covers the whole month (data reaches month end)
+    fullSet(w, m(-1));
+    const { d, prisma } = await load(w, F(), at(CUR, lenCur));
+    expect(d.periods.current.partial).toEqual({ month: CUR, toDay: same });
+    expect(d.periods.previous.partial).toEqual({ month: m(-1), toDay: same });
+    expect(d.sameStore!.current).toBe(lenCur > lenPrev ? 10 : 1000);
+    // The two like-for-like reads (the next two are the presence reads at day 31).
+    expect(dayReads(prisma).slice(0, 2).map((c) => [c[3], c[4]])).toEqual([[CUR, same], [m(-1), same]]);
+  });
+
   it('D is capped at today', async () => {
     const w = inProg();
     w.sets = w.sets.filter((s) => s.month !== CUR);
     partialSet(w, CUR, 25);
     const { d } = await load(w, F(), at(CUR, 12));
     expect(d.periods.current.partial).toEqual({ month: CUR, toDay: 12 });
-    // Day 12: A billed 200 by day 10 now, nothing by day 12 last month (new); B 40 by day 3 last month (lost).
     expect(d.periods.previous.partial).toEqual({ month: m(-1), toDay: 12 });
     expect(d.new).toEqual({ outlets: 1, value: 200 });
     expect(d.lost).toEqual({ outlets: 1, value: 40 });
+  });
+
+  it('audit #3: outlets with monthly sales but no day rows (removed outlets) are left out and counted, never fallen back to', async () => {
+    const w = inProg();
+    w.outlets.push({ code: 'R', removed: 'deleted' }, { code: 'S' });
+    w.records.push(rec('R', m(-1), 500), rec('S', CUR, 50, undefined, now));
+    const { d } = await load(w, F(), now);
+    expect(d.comparable).toBe(true);
+    expect(d.notCounted!.notInDayData).toEqual({ outlets: 2, previous: 500, current: 50 });
+    expect(d.rows.map((r) => r.outletCode).sort()).toEqual(['A', 'B']);
+    expect(d.deactivated).toEqual({ outlets: 0, value: 0 }); // R is NOT a fake "deactivated 500"
+    expect(d.notes.some((n) => n.startsWith('2 outlets with monthly sales but no day-by-day sales'))).toBe(true);
+  });
+
+  it('audit #6: codes not in the outlet master are counted for completed months only (+ a note)', async () => {
+    const w = inProg();
+    w.records.push(rec('X', CUR, 9, undefined, now), rec('X', m(-1), 9));
+    const { d } = await load(w, F(), now);
+    expect(d.notCounted!.notInOutletMaster).toEqual({ outlets: 0, previous: 0, current: 0 });
+    expect(d.notes.some((n) => n.includes('counted for completed months only'))).toBe(true);
   });
 
   it('current month without day data → comparable:false (never partial-vs-full)', async () => {
@@ -453,7 +586,7 @@ describe('loadSameStoreGrowth — current period in progress (like-for-like to d
     expect(d.reason).toContain(`day-by-day sales are kept for 4 months, and ${monthLabel(m(-12))} is older than that`);
   });
 
-  it('previous month’s day data does not reach day D → comparable:false', async () => {
+  it('previous month’s day data does not reach the day → comparable:false', async () => {
     const w = inProg();
     w.sets = w.sets.filter((s) => s.month !== m(-1));
     partialSet(w, m(-1), 9);
@@ -462,7 +595,7 @@ describe('loadSameStoreGrowth — current period in progress (like-for-like to d
     expect(d.reason).toContain(`${monthLabel(m(-1))}'s day-by-day sales only go up to day 9`);
   });
 
-  it('QOQ in progress: earlier months of the quarter full vs full, the current month to day D, later months left out', async () => {
+  it('QOQ in progress: earlier months full vs full, the current month to the same day, later months left out', async () => {
     const positions = planPositions('QOQ', CUR, CUR);
     const w = world({ outlets: [{ code: 'A' }] });
     for (const p of positions) {
@@ -482,11 +615,12 @@ describe('loadSameStoreGrowth — current period in progress (like-for-like to d
   });
 });
 
-describe('loadSameStoreGrowth — no data / isolation', () => {
+describe('loadSameStoreGrowth — no data / no KPI / isolation', () => {
   it('no sales records for the KPI (Deoleo) → hasData:false, nothing fabricated', async () => {
     const w = world({ outlets: [{ code: 'A', clientId: 'deoleo' }], kpis: [{ clientId: 'deoleo', code: 'VOL', label: 'Volume', enabled: true, order: 0 }] });
     const { d, prisma } = await load(w, F({ month: PM }), at(CUR, 5), 'deoleo');
-    expect(d).toMatchObject({ hasData: false, comparable: false, reasonCode: 'NO_SALES_DATA', totals: null, sameStore: null, distribution: null, notCounted: null });
+    expect(d).toMatchObject({ hasData: false, hasKpi: true, comparable: false, reasonCode: 'NO_SALES_DATA', totals: null, sameStore: null, distribution: null, notCounted: null });
+    expect(d.reason).toBe('No sales (Volume) have been uploaded for this client, so sales growth can’t be shown.');
     expect(d.bridge).toEqual([]);
     expect(prisma.$queryRaw.mock.calls[0].slice(1)).toEqual(['deoleo', 'VOL']);
   });
@@ -497,10 +631,12 @@ describe('loadSameStoreGrowth — no data / isolation', () => {
     expect(d).toMatchObject({ hasData: true, comparable: false, reasonCode: 'MONTH_NOT_UPLOADED' });
   });
 
-  it('no enabled KPI → NO_KPI', async () => {
+  it('audit #5: no enabled KPI → NO_KPI with hasKpi:false; hasData still means "has sales records"', async () => {
     const w = base();
     w.kpis = [];
-    expect((await load(w, F({ month: PM }))).d).toMatchObject({ hasData: false, reasonCode: 'NO_KPI', kpi: null });
+    expect((await load(w, F({ month: PM }))).d).toMatchObject({ hasKpi: false, hasData: true, comparable: false, reasonCode: 'NO_KPI', kpi: null });
+    const empty = world({ kpis: [] });
+    expect((await load(empty, F({ month: PM }))).d).toMatchObject({ hasKpi: false, hasData: false, reasonCode: 'NO_KPI' });
   });
 
   it('tenant isolation: another tenant’s rows never count; every read is tenant-scoped', async () => {
@@ -508,10 +644,12 @@ describe('loadSameStoreGrowth — no data / isolation', () => {
     w.records.push(rec('A', PP, 1_000_000, 'deoleo'), rec('A', PM, 1, 'deoleo'));
     w.outlets.push({ code: 'Z', clientId: 'deoleo' });
     w.records.push(rec('Z', PM, 77, 'deoleo'));
+    w.applies.push({ clientId: 'deoleo', month: PM, importId: 'd1', createdAt: at(PM, 3), definitionsSnapshot: [{ kpiCode: 'TOTAL' }] });
     const { d, prisma } = await load(w, F({ month: PM }));
-    expect(d.totals).toEqual({ previous: 2400, current: 2220.29 });
+    expect(d.totals).toEqual({ previous: 2590, current: 2190.29 });
+    expect(d.comparable).toBe(true); // Deoleo's incomplete apply never applies to Bajaj
     expect(d.rows.some((r) => r.outletCode === 'Z')).toBe(false);
-    for (const k of ['outletSalesRecord', 'outlet', 'salesUser', 'kpiDef'] as const) {
+    for (const k of ['outletSalesRecord', 'outlet', 'salesUser', 'kpiDef', 'salesImportApply'] as const) {
       for (const c of prisma[k].findMany.mock.calls) expect((c[0] as { where: { clientId: string } }).where.clientId).toBe(T);
     }
   });
@@ -527,7 +665,8 @@ describe('SameStoreGrowthDashboardService', () => {
     svc.options = OPTS;
     const s = await svc.summary(user, { month: PM });
     expect(s).not.toHaveProperty('rows');
-    expect(s.sameStore?.outlets).toBe(3);
+    expect(s.sameStore?.outlets).toBe(5);
+    expect(s.deactivated).toEqual({ outlets: 1, value: 300 });
     expect(prisma.outletSalesRecord.findMany.mock.calls[0][0].where.clientId).toBe(T);
     await expect(svc.summary(user, { compare: 'X' })).rejects.toBeInstanceOf(BadRequestException);
   });
@@ -564,7 +703,7 @@ describe('same-store-growth export kind', () => {
     const { sheets, out } = sink();
     const p = SAME_STORE_GROWTH_KIND.parseParams({ month: PM }, {} as JwtPayload);
     const res = await SAME_STORE_GROWTH_KIND.run(ctx(base()), p, out as never);
-    expect(res.rowCount).toBe(7);
+    expect(res.rowCount).toBe(9);
     expect(sheets.map((s) => s.name)).toEqual(['About', 'Outlets']);
     expect(sheets[1].headers).toEqual([
       'Outlet Code', 'Outlet Name', 'Outlet Type', 'Program', 'Sales chain (top → rep)', 'Outlet status',
@@ -572,13 +711,16 @@ describe('same-store-growth export kind', () => {
     ]);
     const rows = Object.fromEntries(sheets[1].rows.map((r) => [r[0], r]));
     expect(rows.A).toEqual(['A', 'Outlet A', 'RETAIL', 'Gold', 'Zed › Asha › Sonu › Isha', 'Live', 100, 150, 50, 50, 'Same store – growing']);
-    expect(rows.E).toEqual(['E', 'Outlet E', 'RETAIL', 'Gold', 'Zed › Asha › Sonu', 'Removed', 300, 0, -300, -100, 'Lost']);
+    expect(rows.E).toEqual(['E', 'Outlet E', 'RETAIL', 'Gold', 'Zed › Asha › Sonu', 'Removed', 300, 0, -300, -100, 'Deactivated']);
+    expect(rows.L[10]).toBe('Lost');
+    expect(rows.G.slice(6)).toEqual([-50, 70, 120, '', 'Same store – growing']);
     expect(rows.C[9]).toBe('');
     expect(rows.C[10]).toBe('New');
     expect(rows.B[10]).toBe('Same store – flat');
     const about = Object.fromEntries(sheets[0].rows.map((r) => [r[0], r[1]]));
     expect(about.Status).toBe('Compared');
-    expect(about['Previous total']).toBe('2400');
+    expect(about['Previous total']).toBe('2590');
+    expect(about['Deactivated outlets']).toBe('1 outlets: 300');
   });
 
   it('not comparable → About says why (the card’s text), no rows', async () => {
@@ -588,7 +730,7 @@ describe('same-store-growth export kind', () => {
     const res = await SAME_STORE_GROWTH_KIND.run(ctx(w), SAME_STORE_GROWTH_KIND.parseParams({ month: PM }, {} as JwtPayload), out as never);
     expect(res.rowCount).toBe(0);
     const about = Object.fromEntries(sheets[0].rows.map((r) => [r[0], r[1]]));
-    expect(about.Status).toContain(`No Total sales sales have been uploaded for ${monthLabel(PP)}`);
+    expect(about.Status).toContain(`No sales (Total sales) have been uploaded for ${monthLabel(PP)}`);
   });
 
   it('formula-injection safe: a hostile outlet name is written as text', async () => {

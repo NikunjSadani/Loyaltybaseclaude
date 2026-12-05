@@ -3,8 +3,8 @@
  * (GET /v1/admin/dashboard/same-store-growth/export, or POST admin/exports {kind:'same-store-growth'}).
  *
  * Rows are EXACTLY the outlets the card counts (same loader: admin-core/dashboards/same-store-growth.ts → rows): one
- * row per outlet that billed in either period (same store / new / lost), sorted declining → flat → growing → new →
- * lost, then by change ascending. At most one row per outlet → streams instantly. When there is nothing to compare,
+ * row per outlet active in either period (same store / new / lost / deactivated), sorted declining → flat → growing →
+ * new → lost → deactivated, then by change ascending. At most one row per outlet → streams instantly. When there is nothing to compare,
  * the About sheet says why (the SAME `reason` text the card shows) and the outlet sheet is empty — never a silent
  * blank file. Every string cell is formula-injection-guarded by the stream writer (cellSafe).
  */
@@ -51,22 +51,24 @@ async function run(ctx: ExportRunContext, p: SameStoreGrowthExportParams, out: X
     ['KPI', d.kpi ? `${d.kpi.label} (${d.kpi.code})` : 'No enabled KPI'],
     ['Status', d.comparable ? 'Compared' : (d.reason ?? 'Not available')],
   ];
-  if (d.comparable && d.totals && d.sameStore && d.new && d.lost) {
+  if (d.comparable && d.totals && d.sameStore && d.new && d.lost && d.deactivated) {
     aboutRows.push(
       ['Previous total', String(d.totals.previous)],
       ['Current total', String(d.totals.current)],
       ['Same stores', `${d.sameStore.outlets} outlets: ${d.sameStore.previous} → ${d.sameStore.current} (${d.sameStore.growthPct === null ? '—' : `${d.sameStore.growthPct}%`})`],
       ['New outlets', `${d.new.outlets} outlets: ${d.new.value}`],
-      ['Lost outlets', `${d.lost.outlets} outlets: ${d.lost.value}`],
+      ['Lost outlets (live)', `${d.lost.outlets} outlets: ${d.lost.value}`],
+      ['Deactivated outlets', `${d.deactivated.outlets} outlets: ${d.deactivated.value}`],
     );
     if (d.notCounted) {
       const n = d.notCounted;
       aboutRows.push(
         ['Not counted: not in outlet master', `${n.notInOutletMaster.outlets} codes (previous ${n.notInOutletMaster.previous}, current ${n.notInOutletMaster.current}) — tenant-wide`],
         ['Not counted: outside KPI scope', `${n.outsideKpiScope.outlets} outlets (previous ${n.outsideKpiScope.previous}, current ${n.outsideKpiScope.current})`],
-        ['Not counted: net returns', `${n.netNegative.outlets} outlets (previous ${n.netNegative.previous}, current ${n.netNegative.current})`],
+        ['Not counted: removed outlets not in day-by-day data', `${n.notInDayData.outlets} outlets (monthly values: previous ${n.notInDayData.previous}, current ${n.notInDayData.current})`],
       );
     }
+    d.notes.forEach((t, i) => aboutRows.push([`Note ${i + 1}`, t]));
   }
   aboutRows.push(
     ['Program', p.program ?? 'All programs'],

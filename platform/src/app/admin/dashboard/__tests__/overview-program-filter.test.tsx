@@ -84,7 +84,7 @@ function mockFetch(
       };
     }
     if (u.startsWith(SAME_STORE_BASE)) {
-      return { ok: true, status: 200, json: async () => ({ success: true, data: { hasData: false, comparable: false } }) };
+      return { ok: true, status: 200, json: async () => ({ success: true, data: { hasData: false, hasKpi: true, comparable: true, reason: null } }) };
     }
     if (u.startsWith('/api/admin/dashboard/billing-progress/comparison')) {
       return { ok: true, status: 200, json: async () => ({ success: true, data: { reason: 'NO_DAY_LEVEL_DATA', kpi: null } }) };
