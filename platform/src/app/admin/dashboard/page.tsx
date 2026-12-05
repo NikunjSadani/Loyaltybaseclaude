@@ -25,6 +25,7 @@ import {
   ALL_TIME, dashboardMonthLabel, useDashboardMonth, withMonthParam,
 } from '@/lib/dashboard-month';
 import { MonthPicker, MonthlyCardNote, SnapshotTag } from '@/components/admin/dashboard/MonthPicker';
+import { SameStoreGrowthSection } from '@/components/admin/dashboard/SameStoreGrowthSection';
 
 /* ─── KPI card data ──────────────────────────────────────────────────────────── */
 
@@ -35,7 +36,8 @@ import { MonthPicker, MonthlyCardNote, SnapshotTag } from '@/components/admin/da
 // Dashboard month (owner 2026-12-02): all four tiles are "right now" snapshots → ONE SnapshotTag on the strip
 // heading (owner 2026-12-04 compact strip) whatever month is picked; the month only drives the Payout Summary
 // (Completed / Failed), the visibility sub-lines and the billing card.
-// Page order (owner 2026-12-04): filter bar → Monthly billing progress → Key metrics → Payout summary.
+// Page order (owner 2026-12-04, + same-store 2026-12-05): filter bar → Monthly billing progress → Same-store growth →
+// Key metrics → Payout summary.
 interface KpiMeta {
   /** Response key — also the `notProgramScoped` key for the "Tenant-wide" note. */
   key:   'activePartners' | 'pendingKyc' | 'pendingVisibility' | 'totalRedeemablePoints';
@@ -211,8 +213,9 @@ export default function DashboardPage() {
     ];
   }, [liveKpis]);
 
-  // Outlet type / Manager: filter ONLY the Monthly billing progress card (owner 2026-12-04, option A) — the state
-  // lives here so the ONE filter bar can hold them; the card reports its option lists back.
+  // Outlet type / Manager: filter ONLY the Monthly billing progress card (owner 2026-12-04, option A) and the
+  // Same-store growth section (owner 2026-12-05) — the state lives here so the ONE filter bar can hold them; the
+  // billing card reports its option lists back.
   const [outletType, setOutletType] = useState('');
   const [managerId, setManagerId] = useState('');
   const [billingFilterOptions, setBillingFilterOptions] = useState<BillingFilterOptions>(EMPTY_BILLING_FILTER_OPTIONS);
@@ -228,8 +231,11 @@ export default function DashboardPage() {
   const billingScoped = !!(outletType || managerId);
   // Audit 2026-12-04: the tiles DO follow the Program filter — say so instead of "Whole client" when one is set.
   const scopeNoteText = program
-    ? `All outlet types and managers in ${program} — the Outlet type / Manager filters apply to Monthly billing progress only`
-    : 'Whole client — the Outlet type / Manager filters apply to Monthly billing progress only';
+    ? `All outlet types and managers in ${program} — the Outlet type / Manager filters apply to Monthly billing progress and Same-store growth only`
+    : 'Whole client — the Outlet type / Manager filters apply to Monthly billing progress and Same-store growth only';
+  const selectedManagerName = managerId
+    ? billingFilterOptions.managers.find((m) => m.id === managerId)?.name ?? null
+    : null;
 
   return (
     <div className="space-y-5 fade-in">
@@ -277,6 +283,17 @@ export default function DashboardPage() {
         outletType={outletType}
         managerId={managerId}
         onFilterOptions={onBillingFilterOptions}
+      />
+
+      {/* ── Same-store growth (real — /admin/dashboard/same-store-growth; follows ALL page filters) ── */}
+      <SameStoreGrowthSection
+        program={program}
+        programReady={programReady}
+        month={month}
+        monthReady={monthReady}
+        outletType={outletType}
+        managerId={managerId}
+        managerName={selectedManagerName}
       />
 
       {/* ── Key metrics — compact strip (real — /admin/dashboard/kpis, #47) ──── */}

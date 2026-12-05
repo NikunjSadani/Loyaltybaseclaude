@@ -15,6 +15,7 @@ import { OperationsDashboardService } from './dashboards/operations-dashboard.se
 import { FinanceDashboardService } from './dashboards/finance-dashboard.service';
 import { BillingProgressDashboardService } from './dashboards/billing-progress-dashboard.service';
 import { BillingComparisonDashboardService } from './dashboards/billing-comparison-dashboard.service';
+import { SameStoreGrowthDashboardService } from './dashboards/same-store-growth-dashboard.service';
 import { PayoutsModule } from '../payouts/payouts.module';
 import { TdsModule } from '../tds/tds.module';
 
@@ -46,6 +47,7 @@ import { TdsModule } from '../tds/tds.module';
     FinanceDashboardService,
     BillingProgressDashboardService,
     BillingComparisonDashboardService,
+    SameStoreGrowthDashboardService,
   ],
   // Exported so GifsyModule can reuse the SAME per-tenant settings writes
   // (upsertSetting / setPointsExpiry) for the GIFSY-operator tenant-targeted

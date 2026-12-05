@@ -93,6 +93,13 @@ const CASES: Record<string, Array<Record<string, unknown>>> = {
     { month: '2026-10', program: 'Gold', outletType: 'RETAIL', managerId: 'su-1' },
     { month: '2026-11', program: '' },
   ],
+  // Same-store growth (owner-approved 2026-12-05): the Overview card sends compare + month (or all) + filters.
+  'same-store-growth': [
+    {},
+    { compare: 'QOQ', month: 'all' },
+    { compare: 'yoy', month: '2026-10', program: 'Gold', outletType: 'RETAIL', managerId: 'su-1' },
+    { compare: 'MOM', month: '2026-11', program: '' },
+  ],
 };
 
 const REQ = { headers: { 'x-forwarded-proto': 'https', 'x-forwarded-host': 'bajajloyalty.gifsy.in' } };

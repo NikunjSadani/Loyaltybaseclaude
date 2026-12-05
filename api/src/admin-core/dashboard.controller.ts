@@ -8,6 +8,8 @@ import { BillingProgressDashboardService } from './dashboards/billing-progress-d
 import { BILLING_PROGRESS_OUTLETS_KIND_ID } from '../exports/kinds/batch2/billing-progress.kind';
 import { BillingComparisonDashboardService } from './dashboards/billing-comparison-dashboard.service';
 import { BILLING_COMPARISON_SLOWER_KIND_ID } from '../exports/kinds/batch2/billing-comparison.kind';
+import { SameStoreGrowthDashboardService } from './dashboards/same-store-growth-dashboard.service';
+import { SAME_STORE_GROWTH_KIND_ID } from '../exports/kinds/batch2/same-store-growth.kind';
 import { ExportsService } from '../exports/exports.service';
 import { VisibilityMonthQueryDto } from '../visibility/dto/visibility-report.dto';
 import { CurrentUser, JwtPayload } from '../common/decorators/current-user.decorator';
@@ -32,6 +34,7 @@ export class AdminDashboardController {
     private readonly billingProgress: BillingProgressDashboardService,
     private readonly exports: ExportsService,
     private readonly billingComparisonSvc: BillingComparisonDashboardService,
+    private readonly sameStoreGrowth: SameStoreGrowthDashboardService,
   ) {}
 
   /**
@@ -144,6 +147,27 @@ export class AdminDashboardController {
     @Res({ passthrough: true }) res: Response,
   ) {
     return this.exports.respond(res, user, BILLING_COMPARISON_SLOWER_KIND_ID, q);
+  }
+
+  /**
+   * Same-store sales growth (report KPI): compare=MOM|QOQ|YOY (default MOM) · month=YYYY-MM|all (all / absent = current
+   * IST month) · program · outletType · managerId (billing-progress rules).
+   */
+  @Get('same-store-growth')
+  @RequirePermission('reports:read')
+  sameStoreGrowthSummary(@CurrentUser() user: JwtPayload, @Query() q: Record<string, unknown>) {
+    return this.sameStoreGrowth.summary(user, q);
+  }
+
+  /** Excel: one row per outlet in either period (export kind 'same-store-growth'; streams instantly). */
+  @Get('same-store-growth/export')
+  @RequirePermission('reports:read')
+  sameStoreGrowthExport(
+    @CurrentUser() user: JwtPayload,
+    @Query() q: Record<string, unknown>,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    return this.exports.respond(res, user, SAME_STORE_GROWTH_KIND_ID, q);
   }
 
   /** Operations — Gifsy operator view (payout health, ticket SLA, visibility, settlement). `month` = YYYY-MM | all. */

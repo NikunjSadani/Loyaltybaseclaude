@@ -1,0 +1,258 @@
+/// <reference types="vitest/globals" />
+/**
+ * Same-store growth section (Overview) — request wiring, compare toggle, honest states, bridge, breakdown, export.
+ * Months are computed relative to `new Date()` (never a hardcoded future date).
+ */
+import React from 'react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { vi, describe, it, expect, afterEach } from 'vitest';
+import { SameStoreGrowthSection, normaliseSameStore, SAME_STORE_URL, SAME_STORE_EXPORT_URL } from '../SameStoreGrowthSection';
+import { buildBridgeRows } from '../SameStoreBridgeChart';
+import { currentIstMonth } from '@/lib/visibility-report';
+
+// recharts' ResponsiveContainer measures 0×0 in jsdom — stub it so the chart mounts quietly.
+vi.mock('recharts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('recharts')>();
+  return {
+    ...actual,
+    ResponsiveContainer: ({ children }: { children: React.ReactNode }) => <div style={{ width: 600, height: 220 }}>{children}</div>,
+  };
+});
+
+const CUR = currentIstMonth();
+
+const DATA = {
+  hasData: true,
+  comparable: true,
+  reason: null,
+  periods: { current: { label: 'November 2026', months: ['2026-11'] }, previous: { label: 'October 2026', months: ['2026-10'] } },
+  asOf: '2026-11-30T00:00:00.000Z',
+  kpi: { code: 'SAMT', label: 'Sales', unit: 'INR' },
+  definitions: { sameStore: 'Same-store = outlets that billed in BOTH periods.', flat: 'Flat = within ±2%.' },
+  totals: { previous: 1_000_000, current: 1_150_000 },
+  sameStore: { outlets: 120, previous: 900_000, current: 990_000, growthPct: 10 },
+  new: { outlets: 15, value: 160_000 },
+  lost: { outlets: 9, value: 100_000 },
+  bridge: [
+    { key: 'PREVIOUS_TOTAL', label: 'October 2026 total', value: 1_000_000 },
+    { key: 'LOST', label: 'Lost outlets (9)', value: -100_000 },
+    { key: 'SAME_STORE_CHANGE', label: 'Same-store change', value: 90_000 },
+    { key: 'NEW', label: 'New outlets (15)', value: 160_000 },
+    { key: 'CURRENT_TOTAL', label: 'November 2026 total', value: 1_150_000 },
+  ],
+  distribution: { growing: 60, flat: 30, declining: 30 },
+  breakdown: {
+    outletType: [
+      { key: 'RETAIL', label: 'RETAIL', sameStoreOutlets: 100, previous: 700_000, current: 800_000, growthPct: 14.2857, newOutlets: 10, lostOutlets: 5 },
+      { key: 'WHOLESALE', label: 'WHOLESALE', sameStoreOutlets: 20, previous: 200_000, current: 190_000, growthPct: -5, newOutlets: 5, lostOutlets: 4 },
+    ],
+    program: [{ key: 'Gold', label: 'Gold', sameStoreOutlets: 120, previous: 900_000, current: 990_000, growthPct: 10, newOutlets: 15, lostOutlets: 9 }],
+    manager: [{ key: 'm1', label: 'Asha ASM', sameStoreOutlets: 70, previous: 500_000, current: 450_000, growthPct: -10, newOutlets: 3, lostOutlets: 2 }],
+  },
+};
+
+type Resp = { ok: boolean; status: number; json: () => Promise<unknown> };
+const okJson = (data: unknown): Resp => ({ ok: true, status: 200, json: async () => ({ success: true, data }) });
+
+function mockFetch(handler: (url: string) => Resp | Promise<Resp>) {
+  const fn = vi.fn(async (url: string) => handler(String(url)));
+  vi.stubGlobal('fetch', fn);
+  return fn;
+}
+const calls = (fn: ReturnType<typeof vi.fn>) => fn.mock.calls.map((c) => String(c[0])).filter((u) => u.startsWith(SAME_STORE_URL));
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.clearAllMocks();
+});
+
+describe('SameStoreGrowthSection', () => {
+  it('SS1: the request carries every page filter + compare (MoM default); header, headline and as-of render', async () => {
+    const fn = mockFetch(() => okJson(DATA));
+    render(<SameStoreGrowthSection program="Gold" month="2026-11" outletType="RETAIL" managerId="m1" managerName="Asha ASM" />);
+    expect(await screen.findByTestId('same-store-title')).toHaveTextContent('Same-store growth — November 2026 vs October 2026');
+    expect(calls(fn)).toEqual([`${SAME_STORE_URL}?compare=MOM&month=2026-11&program=Gold&outletType=RETAIL&managerId=m1`]);
+    expect(screen.getByTestId('same-store-growth-pct')).toHaveTextContent('+10.0%');
+    expect(screen.getByTestId('same-store-growth-pct')).toHaveAttribute('data-dir', 'up');
+    expect(screen.getByTestId('same-store-outlets')).toHaveTextContent('120 outlets billed in both periods');
+    expect(screen.getByTestId('same-store-overall-pct')).toHaveTextContent('+15.0%'); // computed from totals
+    expect(screen.getByTestId('same-store-totals')).toHaveTextContent('₹11,50,000');
+    expect(screen.getByTestId('same-store-subtitle')).toHaveTextContent('Data as of');
+    expect(screen.getByRole('button', { name: 'Month on month' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('same-store-download-for')).toHaveTextContent('Program: Gold');
+    expect(screen.getByTestId('same-store-download-for')).toHaveTextContent('Manager: Asha ASM (and team)');
+  });
+
+  it('SS2: the compare toggle refetches with QOQ / YOY; the old numbers stay dimmed under their labels with "Updating…"', async () => {
+    let release: (() => void) | null = null;
+    const fn = mockFetch(async (u) => {
+      if (u.includes('compare=QOQ')) await new Promise<void>((r) => { release = r; });
+      if (u.includes('compare=QOQ')) {
+        return okJson({ ...DATA, periods: { current: { label: 'Q3 FY27', months: [] }, previous: { label: 'Q2 FY27', months: [] } } });
+      }
+      return okJson(DATA);
+    });
+    render(<SameStoreGrowthSection program="" month={CUR} />);
+    await screen.findByTestId('same-store-growth-pct');
+    fireEvent.click(screen.getByRole('button', { name: 'Quarter on quarter' }));
+    expect(await screen.findByTestId('same-store-refetching')).toHaveTextContent('Updating…');
+    // Still the MoM numbers → still the MoM labels (never relabelled before the new data lands).
+    expect(screen.getByTestId('same-store-title')).toHaveTextContent('November 2026 vs October 2026');
+    expect(screen.getByTestId('same-store-download')).toBeDisabled();
+    release!();
+    await waitFor(() => expect(screen.getByTestId('same-store-title')).toHaveTextContent('Same-store growth — Q3 FY27 vs Q2 FY27'));
+    expect(screen.queryByTestId('same-store-refetching')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Year on year' }));
+    await waitFor(() => expect(calls(fn)).toContain(`${SAME_STORE_URL}?compare=YOY&month=${CUR}`));
+    expect(calls(fn)).toContain(`${SAME_STORE_URL}?compare=QOQ&month=${CUR}`);
+    expect(screen.getByRole('button', { name: 'Year on year' })).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('SS3: hasData false → only "No sales data for this client yet" (no toggle, numbers or download)', async () => {
+    mockFetch(() => okJson({ hasData: false, comparable: false, reason: null }));
+    render(<SameStoreGrowthSection program="" month={CUR} />);
+    expect(await screen.findByTestId('same-store-no-data')).toHaveTextContent('No sales data for this client yet');
+    expect(screen.queryByTestId('same-store-compare')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('same-store-headline')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('same-store-download')).not.toBeInTheDocument();
+  });
+
+  it('SS4: comparable false → the reason, no numbers; the toggle stays so another comparison can be picked', async () => {
+    mockFetch(() => okJson({ ...DATA, comparable: false, reason: 'Sales data starts in October 2026, so there is no previous year to compare.' }));
+    render(<SameStoreGrowthSection program="" month={CUR} />);
+    expect(await screen.findByTestId('same-store-not-comparable')).toHaveTextContent('no previous year to compare');
+    expect(screen.queryByTestId('same-store-headline')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('same-store-bridge')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('same-store-download')).not.toBeInTheDocument();
+    expect(screen.getByTestId('same-store-compare')).toBeInTheDocument();
+  });
+
+  it('SS5: bridge — every step with its exact ₹ (Indian grouping) and sign', async () => {
+    mockFetch(() => okJson(DATA));
+    render(<SameStoreGrowthSection program="" month={CUR} />);
+    const list = await screen.findByTestId('same-store-bridge-list');
+    expect(within(list).getByTestId('same-store-bridge-PREVIOUS_TOTAL')).toHaveTextContent('October 2026 total: ₹10,00,000');
+    expect(within(list).getByTestId('same-store-bridge-LOST')).toHaveTextContent('Lost outlets (9): −₹1,00,000');
+    expect(within(list).getByTestId('same-store-bridge-SAME_STORE_CHANGE')).toHaveTextContent('Same-store change: +₹90,000');
+    expect(within(list).getByTestId('same-store-bridge-NEW')).toHaveTextContent('New outlets (15): +₹1,60,000');
+    expect(within(list).getByTestId('same-store-bridge-CURRENT_TOTAL')).toHaveTextContent('November 2026 total: ₹11,50,000');
+  });
+
+  it('SS5b: buildBridgeRows — running totals; a decrease sits at the lower end; unsigned "lost" is still a decrease', () => {
+    const d = normaliseSameStore({ ...DATA, bridge: DATA.bridge.map((s) => (s.key === 'LOST' ? { ...s, value: 100_000 } : s)) })!;
+    const rows = buildBridgeRows(d.bridge, 'INR');
+    expect(rows.map((r) => [r.key, r.base, r.size, r.dir])).toEqual([
+      ['PREVIOUS_TOTAL', 0, 1_000_000, 'total'],
+      ['LOST', 900_000, 100_000, 'down'],
+      ['SAME_STORE_CHANGE', 900_000, 90_000, 'up'],
+      ['NEW', 990_000, 160_000, 'up'],
+      ['CURRENT_TOTAL', 0, 1_150_000, 'total'],
+    ]);
+    // No bridge from the API → derived from the headline figures (same identity).
+    const derived = buildBridgeRows(normaliseSameStore({ ...DATA, bridge: undefined })!.bridge, 'INR');
+    expect(derived.map((r) => r.display)).toEqual(['₹10,00,000', '−₹1,00,000', '+₹90,000', '+₹1,60,000', '₹11,50,000']);
+  });
+
+  it('SS6: distribution counts + shares, and New / Lost', async () => {
+    mockFetch(() => okJson(DATA));
+    render(<SameStoreGrowthSection program="" month={CUR} />);
+    expect(await screen.findByTestId('same-store-dist-growing')).toHaveTextContent('60 outlets');
+    expect(screen.getByTestId('same-store-dist-growing')).toHaveTextContent('50% of same-store');
+    expect(screen.getByTestId('same-store-dist-flat')).toHaveTextContent('Flat (±2%)');
+    expect(screen.getByTestId('same-store-dist-declining')).toHaveTextContent('25% of same-store');
+    expect(screen.getByTestId('same-store-dist-new')).toHaveTextContent('15 outlets');
+    expect(screen.getByTestId('same-store-dist-lost')).toHaveTextContent('9 outlets');
+  });
+
+  it('SS7: breakdown switches Outlet type → Program → Manager', async () => {
+    mockFetch(() => okJson(DATA));
+    render(<SameStoreGrowthSection program="" month={CUR} />);
+    const table = await screen.findByTestId('same-store-breakdown');
+    expect(within(table).getAllByTestId('same-store-breakdown-row')).toHaveLength(2);
+    expect(within(table).getByRole('columnheader', { name: 'Outlet type' })).toBeInTheDocument();
+    const retail = within(table).getByRole('rowheader', { name: 'RETAIL' }).closest('tr')!;
+    expect(retail).toHaveTextContent('100');
+    expect(retail).toHaveTextContent('₹8,00,000');
+    expect(retail).toHaveTextContent('+14.3%');
+    const select = screen.getByRole('combobox', { name: 'Break down by' });
+    fireEvent.change(select, { target: { value: 'program' } });
+    expect(within(table).getByRole('columnheader', { name: 'Program' })).toBeInTheDocument();
+    expect(within(table).getByRole('rowheader', { name: 'Gold' })).toBeInTheDocument();
+    fireEvent.change(select, { target: { value: 'manager' } });
+    const mgr = within(table).getByRole('rowheader', { name: 'Asha ASM' }).closest('tr')!;
+    expect(mgr).toHaveTextContent('−10.0%');
+  });
+
+  it('SS8: error → alert with Retry (no numbers); Retry refetches and recovers', async () => {
+    let fail = true;
+    const fn = mockFetch(() => (fail ? { ok: false, status: 500, json: async () => ({ error: 'Database timeout' }) } : okJson(DATA)));
+    render(<SameStoreGrowthSection program="" month={CUR} />);
+    expect(await screen.findByTestId('same-store-error')).toHaveTextContent('Couldn\'t load same-store growth — Database timeout');
+    expect(screen.queryByTestId('same-store-headline')).not.toBeInTheDocument();
+    fail = false;
+    fireEvent.click(screen.getByTestId('same-store-retry'));
+    expect(await screen.findByTestId('same-store-headline')).toBeInTheDocument();
+    expect(calls(fn)).toHaveLength(2);
+  });
+
+  it('SS9: a failed refetch for a new selection never leaves the old numbers on screen', async () => {
+    mockFetch((u) => (u.includes('outletType=WHOLESALE') ? { ok: false, status: 500, json: async () => ({}) } : okJson(DATA)));
+    const { rerender } = render(<SameStoreGrowthSection program="" month={CUR} />);
+    await screen.findByTestId('same-store-headline');
+    rerender(<SameStoreGrowthSection program="" month={CUR} outletType="WHOLESALE" />);
+    expect(await screen.findByTestId('same-store-error')).toBeInTheDocument();
+    expect(screen.queryByTestId('same-store-headline')).not.toBeInTheDocument();
+  });
+
+  it('SS10: an older API (404, or a body without hasData) → the section is hidden, no crash', async () => {
+    mockFetch(() => ({ ok: false, status: 404, json: async () => ({}) }));
+    const { unmount } = render(<SameStoreGrowthSection program="" month={CUR} />);
+    await waitFor(() => expect(screen.queryByTestId('same-store-growth')).not.toBeInTheDocument());
+    unmount();
+    mockFetch(() => okJson({ something: 'else' }));
+    render(<SameStoreGrowthSection program="" month={CUR} />);
+    await waitFor(() => expect(screen.queryByTestId('same-store-growth')).not.toBeInTheDocument());
+  });
+
+  it('SS11: "How this is calculated" shows the definitions; Download uses the export URL with the same params', async () => {
+    const fn = mockFetch((u) => (u.startsWith(SAME_STORE_EXPORT_URL) ? { ok: false, status: 400, json: async () => ({ error: 'Unknown export' }) } as Resp : okJson(DATA)));
+    render(<SameStoreGrowthSection program="Gold" month="2026-11" outletType="RETAIL" />);
+    const defs = await screen.findByTestId('same-store-definitions');
+    expect(within(defs).getByText('How this is calculated')).toBeInTheDocument();
+    expect(defs).toHaveTextContent('Same-store = outlets that billed in BOTH periods.');
+    fireEvent.click(screen.getByRole('button', { name: /Download outlet list \(Excel\)/ }));
+    await waitFor(() => expect(fn.mock.calls.map((c) => String(c[0]))).toContain(
+      `${SAME_STORE_EXPORT_URL}?compare=MOM&month=2026-11&program=Gold&outletType=RETAIL`,
+    ));
+  });
+
+  it('SS13: outlets left out of the figures are called out (never silently dropped); a like-for-like partial month says so', async () => {
+    mockFetch(() => okJson({
+      ...DATA,
+      periods: {
+        current: { label: 'December 2026 (to day 5)', months: ['2026-12'], partial: { month: '2026-12', toDay: 5 } },
+        previous: { label: 'November 2026 (to day 5)', months: ['2026-11'], partial: { month: '2026-11', toDay: 5 } },
+      },
+      notCounted: {
+        notInOutletMaster: { outlets: 3, previous: 10, current: 20 },
+        outsideKpiScope: { outlets: 0, previous: 0, current: 0 },
+        netNegative: { outlets: 1, previous: 0, current: 0 },
+      },
+    }));
+    render(<SameStoreGrowthSection program="" month={CUR} />);
+    const note = await screen.findByTestId('same-store-not-counted');
+    expect(note).toHaveTextContent('3 outlet codes in the sales data are not in the outlet list');
+    expect(note).toHaveTextContent('1 outlet had returns above sales');
+    expect(screen.queryByTestId('same-store-not-counted-outsideKpiScope')).not.toBeInTheDocument();
+    expect(screen.getByTestId('same-store-partial')).toHaveTextContent('up to day 5 in both periods');
+  });
+
+  it('SS12: waits for the page program / month to be ready before fetching', async () => {
+    const fn = mockFetch(() => okJson(DATA));
+    const { rerender } = render(<SameStoreGrowthSection program="" month={CUR} programReady={false} />);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(calls(fn)).toHaveLength(0);
+    rerender(<SameStoreGrowthSection program="" month={CUR} programReady />);
+    await waitFor(() => expect(calls(fn)).toHaveLength(1));
+  });
+});

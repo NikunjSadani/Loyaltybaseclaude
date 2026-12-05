@@ -308,7 +308,8 @@ export const EMPTY_BILLING_FILTER_OPTIONS: BillingFilterOptions = { outletTypes:
 
 /**
  * The card's Outlet type + Manager selects — owned by the Overview page's ONE filter bar (owner 2026-12-04, option A).
- * They filter ONLY the Monthly billing progress card, so each label carries a "(billing progress)" hint. A select
+ * They filter ONLY the Monthly billing progress card and the Same-store growth section (owner 2026-12-05), so each
+ * label carries a "(billing progress + same-store growth)" hint. A select
  * shows only when its option list is non-empty; managers are grouped by level (optgroup).
  */
 export function BillingScopeFilters({
@@ -331,7 +332,7 @@ export function BillingScopeFilters({
   if (options.outletTypes.length === 0 && options.managers.length === 0) return null;
 
   const selectCls = 'w-full sm:w-auto min-w-0 max-w-full border border-gray-200 rounded-lg px-3 py-1.5 text-sm text-gray-800 bg-white focus:outline-none focus:border-[var(--brand-primary)]';
-  const hint = <span className="font-normal text-gray-400">(billing progress)</span>;
+  const hint = <span className="font-normal text-gray-400">(billing progress + same-store growth)</span>;
   return (
     <>
       {options.outletTypes.length > 0 && (

@@ -27,6 +27,7 @@ const MONTH_KEY = dashboardMonthStorageKey(DASHBOARD_PROGRAM_STORAGE_KEY);
 const CUR = currentIstMonth();
 const PREV = monthOptions(2)[1].value;
 const KPIS_BASE = '/api/admin/dashboard/kpis';
+const SAME_STORE_BASE = '/api/admin/dashboard/same-store-growth';
 const kpisUrl = (month = CUR, program?: string) =>
   `${KPIS_BASE}?${program ? `program=${encodeURIComponent(program)}&` : ''}month=${month}`;
 
@@ -81,6 +82,9 @@ function mockFetch(
         ok: true, status: 200,
         json: async () => ({ success: true, data: { monthFilter: { month: m, currentMonth: CUR }, ...body } }),
       };
+    }
+    if (u.startsWith(SAME_STORE_BASE)) {
+      return { ok: true, status: 200, json: async () => ({ success: true, data: { hasData: false, comparable: false } }) };
     }
     if (u.startsWith('/api/admin/dashboard/billing-progress/comparison')) {
       return { ok: true, status: 200, json: async () => ({ success: true, data: { reason: 'NO_DAY_LEVEL_DATA', kpi: null } }) };
@@ -278,8 +282,8 @@ describe('Admin Overview — ONE filter bar + layout (owner 2026-12-04, option A
     expect(card).not.toContainElement(ot);
     expect(card).not.toContainElement(mgr);
     // The scope hint is visible before choosing; managers stay grouped by level; defaults as before.
-    expect(screen.getByRole('combobox', { name: 'Outlet type (billing progress)' })).toBe(ot);
-    expect(screen.getByRole('combobox', { name: 'Manager (billing progress)' })).toBe(mgr);
+    expect(screen.getByRole('combobox', { name: 'Outlet type (billing progress + same-store growth)' })).toBe(ot);
+    expect(screen.getByRole('combobox', { name: 'Manager (billing progress + same-store growth)' })).toBe(mgr);
     expect(ot).toHaveDisplayValue('All outlet types');
     expect(mgr).toHaveDisplayValue('Everyone');
     expect(mgr.querySelector('optgroup[label="Area Sales Manager"]')).not.toBeNull();
@@ -308,7 +312,7 @@ describe('Admin Overview — ONE filter bar + layout (owner 2026-12-04, option A
     expect(screen.queryByTestId('payout-filter-scope-note')).not.toBeInTheDocument();
 
     fireEvent.change(ot, { target: { value: 'RETAIL' } });
-    const text = 'Whole client — the Outlet type / Manager filters apply to Monthly billing progress only';
+    const text = 'Whole client — the Outlet type / Manager filters apply to Monthly billing progress and Same-store growth only';
     expect(await screen.findByTestId('kpis-filter-scope-note')).toHaveTextContent(text);
     expect(screen.getByTestId('payout-filter-scope-note')).toHaveTextContent(text);
     expect(screen.getByTestId('overview-kpis')).toContainElement(screen.getByTestId('kpis-filter-scope-note'));
@@ -331,7 +335,7 @@ describe('Admin Overview — ONE filter bar + layout (owner 2026-12-04, option A
     // Program + outlet type → the tiles follow the program, so the note names it instead of "Whole client" (audit).
     fireEvent.change(await screen.findByTestId('billing-outlet-type'), { target: { value: 'RETAIL' } });
     expect(await screen.findByTestId('kpis-filter-scope-note')).toHaveTextContent(
-      'All outlet types and managers in Gold — the Outlet type / Manager filters apply to Monthly billing progress only',
+      'All outlet types and managers in Gold — the Outlet type / Manager filters apply to Monthly billing progress and Same-store growth only',
     );
   });
 
@@ -371,6 +375,37 @@ describe('Admin Overview — ONE filter bar + layout (owner 2026-12-04, option A
     const bar = screen.getByTestId('overview-filter-bar');
     expect(bar).toContainElement(screen.getByTestId('overview-month-filter'));
     expect(bar).toContainElement(await screen.findByTestId('overview-program-filter'));
+  });
+
+  it('OV-SS1: Same-store growth sits right after billing progress and follows Program, Month, Outlet type and Manager', async () => {
+    const fn = full();
+    render(<DashboardPage />);
+    await screen.findByText('4,321');
+    const card = await screen.findByTestId('billing-progress-card');
+    const ss = await screen.findByTestId('same-store-growth');
+    const kpis = screen.getByTestId('overview-kpis');
+    const following = (a: Element, b: Element) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(following(card, ss)).toBe(true);
+    expect(following(ss, kpis)).toBe(true);
+    expect(await screen.findByTestId('same-store-no-data')).toHaveTextContent('No sales data for this client yet');
+    expect(urls(fn, SAME_STORE_BASE)[0]).toBe(`${SAME_STORE_BASE}?compare=MOM&month=${CUR}`);
+
+    fireEvent.change(screen.getByTestId('overview-program-filter'), { target: { value: 'Gold' } });
+    fireEvent.change(await screen.findByTestId('billing-outlet-type'), { target: { value: 'RETAIL' } });
+    fireEvent.change(screen.getByTestId('billing-manager'), { target: { value: 'm1' } });
+    fireEvent.change(screen.getByTestId('overview-month-filter'), { target: { value: PREV } });
+    await waitFor(() => expect(urls(fn, SAME_STORE_BASE)).toContain(
+      `${SAME_STORE_BASE}?compare=MOM&month=${PREV}&program=Gold&outletType=RETAIL&managerId=m1`,
+    ));
+  });
+
+  it('OV-SS2: All time → the same-store section is anchored on the current month and says so', async () => {
+    const fn = full();
+    render(<DashboardPage />);
+    await screen.findByText('4,321');
+    fireEvent.change(screen.getByTestId('overview-month-filter'), { target: { value: 'all' } });
+    expect(await screen.findByTestId('same-store-monthly-note')).toHaveTextContent(`Showing ${monthLabel(CUR)}`);
+    expect(urls(fn, SAME_STORE_BASE).some((u) => u.includes('month=all'))).toBe(false);
   });
 });
 

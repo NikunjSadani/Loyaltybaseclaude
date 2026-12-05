@@ -17,6 +17,7 @@ import { TDS_PAYOUTS_KIND } from './batch2/tds-payouts.kind';
 import { USAGE_REPORT_KIND } from './batch2/usage-report.kind';
 import { LOCATION_COMPLIANCE_KIND } from './batch2/location-compliance.kind';
 import { REDEMPTION_REPORT_KIND } from './batch2/redemption-report.kind';
+import { SAME_STORE_GROWTH_KIND } from './batch2/same-store-growth.kind';
 
 export const BATCH2_EXPORT_KINDS: readonly AnyExportKind[] = [
   TARGET_VS_SALES_KIND,
@@ -32,4 +33,5 @@ export const BATCH2_EXPORT_KINDS: readonly AnyExportKind[] = [
   USAGE_REPORT_KIND,
   LOCATION_COMPLIANCE_KIND,
   REDEMPTION_REPORT_KIND,
+  SAME_STORE_GROWTH_KIND,
 ];

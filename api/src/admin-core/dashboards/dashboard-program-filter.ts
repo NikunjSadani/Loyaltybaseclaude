@@ -48,6 +48,11 @@ export function liveOutletWhere(): Prisma.OutletWhereInput {
   };
 }
 
+/** In-memory twin of `liveOutletWhere` for an already-loaded outlet row (keep the two in step). */
+export function isLiveOutletRow(o: { deletedAt: Date | null; deactivatedAt: Date | null; kycIntent: string | null }): boolean {
+  return o.deletedAt == null && o.deactivatedAt == null && (o.kycIntent == null || !['NOT_INTERESTED', 'PARKED'].includes(o.kycIntent));
+}
+
 export interface ProgramCatalog {
   /** Distinct trimmed, non-empty program names, sorted. */
   available: string[];

@@ -368,6 +368,34 @@ export function billingAvailableManagers(
     .map((u) => ({ id: u.id, name: nameOf(u), levelCode: u.hierarchyLevel!.code, levelName: u.hierarchyLevel!.name }));
 }
 
+/**
+ * Data freshness of the report KPI for ONE month (shared with the same-store growth card). The importer's invoice
+ * date counts only when the importer OWNS the report KPI (a manually-uploaded KPI is as fresh as its last upload, not
+ * the DMS file). The upload-time fallback reads ONLY that month's sales records that actually carry the report KPI's
+ * key — another KPI's upload says nothing about this one (→ null → "No sales uploaded"). A future date is clamped to
+ * today everywhere (screen + export). `kpiCode` null (no enabled KPI) → null.
+ */
+export function reportKpiAsOf(
+  kpiCode: string | null,
+  lastApplied: { ownedCodes: readonly string[]; lastInvoiceDate: string | null } | null,
+  salesRows: ReadonlyArray<{ kpiValues: unknown; updatedAt?: unknown }>,
+  now: Date,
+): string | null {
+  const importerOwnsKpi = !!kpiCode && !!lastApplied && lastApplied.ownedCodes.includes(kpiCode);
+  let asOf: string | null = importerOwnsKpi ? lastApplied!.lastInvoiceDate : null;
+  if (!asOf && kpiCode) {
+    let latest = 0;
+    for (const r of salesRows) {
+      const vals = r.kpiValues as Record<string, unknown> | null;
+      if (!vals || typeof vals !== 'object' || !Object.prototype.hasOwnProperty.call(vals, kpiCode)) continue;
+      const t = r.updatedAt instanceof Date ? r.updatedAt.getTime() : 0;
+      if (t > latest) latest = t;
+    }
+    asOf = latest > 0 ? istDateKey(new Date(latest)) : null;
+  }
+  return clampAsOf(asOf, now);
+}
+
 export async function loadBillingProgress(
   prisma: PrismaService,
   clientId: string,
@@ -428,23 +456,7 @@ export async function loadBillingProgress(
 
   const kpiDef = pickReportKpi(kpiRows ?? []);
 
-  // ── data freshness ── the importer's invoice date counts only when the importer OWNS the report KPI
-  // (a manually-uploaded KPI is as fresh as its last upload, not the DMS file). The upload-time fallback reads
-  // ONLY sales records that actually carry the report KPI's key — another KPI's upload says nothing about this
-  // one (→ null → "No sales uploaded"). A future date is clamped to today everywhere (screen + export).
-  const importerOwnsKpi = !!kpiDef && !!lastApplied && lastApplied.ownedCodes.includes(kpiDef.code);
-  let asOf: string | null = importerOwnsKpi ? lastApplied!.lastInvoiceDate : null;
-  if (!asOf && kpiDef) {
-    let latest = 0;
-    for (const r of salesRows) {
-      const vals = r.kpiValues as Record<string, unknown> | null;
-      if (!vals || typeof vals !== 'object' || !Object.prototype.hasOwnProperty.call(vals, kpiDef.code)) continue;
-      const t = r.updatedAt instanceof Date ? r.updatedAt.getTime() : 0;
-      if (t > latest) latest = t;
-    }
-    asOf = latest > 0 ? istDateKey(new Date(latest)) : null;
-  }
-  asOf = clampAsOf(asOf, now);
+  const asOf = reportKpiAsOf(kpiDef?.code ?? null, lastApplied, salesRows, now);
   const pace = paceFor(month, now, asOf);
 
   // ── managers ──

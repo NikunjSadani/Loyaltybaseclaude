@@ -889,7 +889,7 @@ describe('BillingProgressCard — page month', () => {
     await waitFor(() => expect(calls(fn, '/api/admin/dashboard/billing-progress?')).toHaveLength(1));
   });
 
-  it('BP32: Outlet type / Manager render OUTSIDE the card (page filter bar) with a "(billing progress)" hint; changing them refetches with the param', async () => {
+  it('BP32: Outlet type / Manager render OUTSIDE the card (page filter bar) with a "(billing progress + same-store growth)" hint; changing them refetches with the param', async () => {
     const fn = mockFetch(() => payload());
     render(<Harness />);
     await screen.findByTestId('billing-totals');
@@ -901,8 +901,8 @@ describe('BillingProgressCard — page month', () => {
     expect(bar).toContainElement(mgr);
     expect(card).not.toContainElement(ot);
     expect(card).not.toContainElement(mgr);
-    expect(screen.getByRole('combobox', { name: 'Outlet type (billing progress)' })).toBe(ot);
-    expect(screen.getByRole('combobox', { name: 'Manager (billing progress)' })).toBe(mgr);
+    expect(screen.getByRole('combobox', { name: 'Outlet type (billing progress + same-store growth)' })).toBe(ot);
+    expect(screen.getByRole('combobox', { name: 'Manager (billing progress + same-store growth)' })).toBe(mgr);
     expect(ot).toHaveDisplayValue('All outlet types');
     expect(mgr).toHaveDisplayValue('Everyone');
     expect(mgr.querySelector('optgroup[label="Sales Officer"]')).not.toBeNull();
