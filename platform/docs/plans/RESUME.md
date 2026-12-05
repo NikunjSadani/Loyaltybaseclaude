@@ -10,9 +10,8 @@
 > [`archive/RESUME-ARCHIVE-2026-11-15.md`](archive/RESUME-ARCHIVE-2026-11-15.md) (the full chronology up to 2026-11-15,
 > incl. the CUTOVER LEDGER #14–#52). **Never trust a SHA written here over `git log` + the serving image (§7).**
 >
-> Last updated: **2026-12-04** (prod = `main` = `c9967185`, owner-deployed ~3 Dec + verified; `develop` = staging =
-> `a8f5ceae` (adds the scratch fixes `3df76022`), waiting for ONE batched release after scratch Phase 1b; **prod still exposed to the Cloudflare
-> download-cache leak** until that release — §1, §3, §4, §8).
+> Last updated: **2026-12-05** (prod = `main` = `develop` = staging = **`1231b8d6`**, the batched release — owner-dispatched
+> + verified 2026-12-05; the Cloudflare download-cache leak is FIXED on prod — §1, §8).
 
 Multi-tenant FMCG **trade-loyalty** platform. Operator **Gifsy**; live clients **Deoleo** (since July 2026) and
 **Bajaj Consumer Care** (go-live November 2026). Backend `api/` (NestJS + Prisma 7 — owns the DB and ALL business logic)
@@ -25,9 +24,8 @@ work on **`develop`** (auto-deploys to staging); prod ships from **`main`** by a
 
 | | SHA | Since | Notes |
 |---|---|---|---|
-| **Production** = **`main`** | **`c9967185`** | ~2026-12-03 (owner-deployed) | Verified: api + frontend images `c9967185`, revisions `gifsy-api-00111-q88` / `gifsy-frontend-00100-bfh` at 100%. No migrations ran in this deploy (the 6 migrations in `06c6e484..c9967185` were already applied by an earlier, unrecorded deploy — see the release log). |
-| **`develop`** | **`a8f5ceae`** | 2026-12-04 | `763bcd9b` was staging-verified 2026-12-04; `a8f5ceae` (scratch fixes `3df76022` + migration `20261204100000_scratch_request_keys`) pushed after — check the serving image (§7). | **NOT on prod.** Waits for ONE batched release (owner 2026-12-04) — see "Next release" below. |
-| Previous prod (last recorded) | `06c6e484` | 2026-11-30 (verified ~13:30 IST) | `main` was also pushed to `21f06c16` (30 Nov) and `5b1eee02` (1 Dec); whether/when those were deployed is not recorded. Release log in [`../DOCS-INDEX.md`](../DOCS-INDEX.md). |
+| **Production** = **`main`** = **`develop`** | **`1231b8d6`** | 2026-12-05 (owner-dispatched) | Verified 2026-12-05: api + frontend + exports + sales-import + migrate images `1231b8d6`, revisions `gifsy-api-00112-rhc` / `gifsy-frontend-00101-vlm` at 100%; `gifsy-migrate-zhpnz` succeeded, applied `20261203100000_scratch_payout_export_card_utr`, `20261203120000_scratch_cards_paid_utr_idx`, `20261204100000_scratch_request_keys`; no API/frontend errors after the deploy; Cloudflare fix LIVE on prod (anonymous `.xlsx`/`.csv` on bajajloyalty + deoleo → 401 `private, no-store`, CF BYPASS); Bajaj + Deoleo login pages render their own branding. Backup before: `1796406775725`. `voucher-dispersal-drain-prod` paused for the deploy and resumed (ENABLED). | Scratch cards stay OFF on prod (flag off, edge worker NOT deployed). |
+| Previous prod | `c9967185` | ~2026-12-03 | Points-engine payment release (release log in [`../DOCS-INDEX.md`](../DOCS-INDEX.md)). |
 
 **Shipped in `c9967185` — Points-engine payment work for Bajaj** (→ [`POINTS-COMPUTE-ENGINE-DESIGN.md`](POINTS-COMPUTE-ENGINE-DESIGN.md) §3e–§3g, [`PAYOUT-TRACKER.md`](PAYOUT-TRACKER.md) §9a):
 - ⚠️ Platform-wide, always on: the engine pays **KYC-approved outlets only**; held-back outlets are lost for that month.
@@ -45,11 +43,10 @@ work on **`develop`** (auto-deploys to staging); prod ships from **`main`** by a
 **Bajaj November 2026 payout file** sent to the client from prod: export `cmx76lfsm009501s6pa78cpj1`, total ₹12,27,788;
 checked — 0 per-outlet mismatches.
 
-**Next release (develop `a8f5ceae`, owner decision 2026-12-04):** release develop as ONE batch once scratch-card Phase 1b
-is finished (Pladis UAT + its pending fixes). No cherry-pick release. The batch contains:
+**Shipped in `1231b8d6` (2026-12-05) — the batched release** (owner brought it forward 2026-12-04, before Pladis UAT). It contains:
 - Scratch Phase 1b — `552ab78f`, `0f95794b`, `d06ee1b2`; migrations `20261203100000_scratch_payout_export_card_utr`,
   `20261203120000_scratch_cards_paid_utr_idx`, `20261204100000_scratch_request_keys` (with the 2026-12-04 fixes `3df76022`). → [`SCRATCH-CARD-MODULE-PLAN.md`](SCRATCH-CARD-MODULE-PLAN.md)
-- 🚨 `19d8f279` **Cloudflare fix** — API responses default to `private, no-store` (§8). Prod stays exposed until this ships.
+- 🚨 `19d8f279` **Cloudflare fix** — API responses default to `private, no-store` (§8). LIVE + verified on prod 2026-12-05.
 - `29d6d8ee` / `dba638f2` / `4413a50e` **Off-portal upload preview**: "TDS for this file" tile + "Download rows to fix
   (Excel)" (⚠️ platform-wide, owner-approved 2026-12-03). → [`OFF-PORTAL-PAYMENTS-DESIGN.md`](OFF-PORTAL-PAYMENTS-DESIGN.md)
 - `a7972f72` / `308b6f1a` / `763bcd9b` **Dashboards** (⚠️ platform-wide, owner-approved 2026-12-04): Overview = one
@@ -222,7 +219,7 @@ Detailed runbooks: [`runbooks/PROD-CUTOVER-RECORD.md`](runbooks/PROD-CUTOVER-REC
 ## 8. Known traps (read before touching the area)
 
 **🚨 Cloudflare edge-cached API downloads (found 2026-12-03, staging screen pass) — ⚠️ PROD STILL EXPOSED**
-- Status 2026-12-04: the code fix `19d8f279` is on `develop` / staging only. Prod (`c9967185`) gets it with the next
+- Status 2026-12-05: the code fix `19d8f279` is LIVE on prod (`1231b8d6`, verified with anonymous requests). Before that, prod (`c9967185`) was exposed; it got it with the next
   batched release (§1). The owner's Cloudflare cache rule + purge is still pending and can be done now, independently.
 - API responses had NO `Cache-Control`, so Cloudflare applied its defaults to any `/api/…` URL ending in a
   "static" extension (`.xlsx`, `.csv`): stored at the EDGE for 4 h keyed by URL only and served to the next caller
