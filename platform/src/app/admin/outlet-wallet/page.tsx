@@ -58,31 +58,24 @@ interface ApiSummary {
   };
 }
 
-/** A passbook row of GET …/transactions — only its date is read (to find the activity range). */
-interface ApiTransactionDate {
-  date: string;
-}
-
-/** GET …/transactions?page&limit → data.pagination */
-interface Pagination {
-  page:  number;
-  limit: number;
-  total: number;
-  pages: number;
-}
-
-/** Outlet + its default statement period: the first..last month with wallet activity. */
-/** The outlet's first..last POINTS month (null when it has no points rows). */
-interface ActivityBounds {
-  code:     string;
-  minMonth: string | null;
-  maxMonth: string | null;
-}
-
 /** The outlet's ₹ payout ledger (GET …/payouts — the partner /api/partner/payouts shape). */
 interface LoadedPayouts {
   code:    string;
   entries: PayoutLedgerEntry[];
+}
+
+/** The outlet's FULL points statement (GET …/statement with no range), rows NEWEST first. */
+interface LoadedStatement {
+  code: string;
+  rows: WalletTransaction[];
+}
+
+/** A load failure, tagged with the outlet + reload it belongs to. */
+interface LoadError {
+  key:       string;
+  message:   string;
+  /** 403 — the viewer lacks the permission; retrying can't help. */
+  forbidden?: boolean;
 }
 
 /** One row of the combined on-screen statement (points + ₹ payouts), like the partner/sales view. */
@@ -90,25 +83,24 @@ type PassbookRow =
   | { kind: 'points'; date: Date; tx: WalletTransaction }
   | { kind: 'payout'; date: Date; entry: PayoutLedgerEntry };
 
+const STATEMENT_ERROR = "Couldn't load this outlet's statement. Please try again.";
 const PAYOUTS_ERROR =
   "Couldn't load this outlet's ₹ payouts. The list shows points only, and the statement download is unavailable until they load.";
+const PAYOUTS_FORBIDDEN =
+  "You don't have permission to see this outlet's ₹ payouts, so the full statement can't be downloaded.";
 
-/** The on-screen statement for one outlet + period (rows NEWEST first). */
-interface LoadedStatement {
-  key:  string;
-  rows: WalletTransaction[];
+function statementBase(code: string): string {
+  return `/api/wallet/admin/outlet/${encodeURIComponent(code)}/statement`;
 }
-
-const STATEMENT_ERROR = "Couldn't load this outlet's statement. Please try again.";
-
 function statementUrl(code: string, from: string, to: string): string {
   const params = new URLSearchParams({ from, to });
-  return `/api/wallet/admin/outlet/${encodeURIComponent(code)}/statement?${params.toString()}`;
+  return `${statementBase(code)}?${params.toString()}`;
 }
 
-/* The on-screen passbook and the download BOTH come from the admin statement route for the
-   selected month range — the same single source of truth the partner wallet and the sales outlet
-   ledger use (their GET /api/wallet/statement · /api/kyc/:id/ledger/statement), mapped by the
+/* Same model as the partner wallet (/api/wallet/statement) and the sales outlet ledger: the
+   on-screen list is the outlet's FULL statement loaded ONCE with no range (uncapped) plus its ₹
+   payouts, filtered CLIENT-SIDE to the picked months; the default period is the first..last month
+   across both. The download fetches exactly the picked range at click time. Rows are mapped by the
    SAME shared mapper (mapStatementRows → mapApiTransaction: field-name header, raw-narration
    sub-line, upload-deduction text as-is, reversalRef for "Credit reversed" rows). */
 
@@ -134,22 +126,17 @@ export default function OutletWalletPage() {
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [summaryError,   setSummaryError]   = useState<string | null>(null);
 
-  // Passbook = the statement for the selected month range (same model as partner / sales).
-  // The DEFAULT period is the outlet's whole activity range (first..last active month), like the
-  // partner/sales view; once the admin Applies a period of their own it is honoured until Reset
-  // or until another outlet is picked (a new outlet always opens on its own full history).
-  // Every piece of passbook state is TAGGED with the outlet (and period / reload) it belongs to and
-  // only read when the tag matches the current selection — so a stale response or a previous
-  // outlet's range/rows/error can never be shown, with no reset-in-effect needed.
+  // Passbook. Every piece of state is TAGGED with the outlet (and reload) it belongs to and only
+  // read when the tag matches the current selection — so a stale response or a previous outlet's
+  // rows / payouts / error can never be shown, with no reset-in-effect needed. Once the admin
+  // Applies a period it is honoured until Reset or until another outlet is picked.
   const [summaryCode,  setSummaryCode]  = useState('');
-  const [bounds,       setBounds]       = useState<ActivityBounds | null>(null);
-  const [boundsError,  setBoundsError]  = useState<{ key: string; message: string } | null>(null);
   const [picked,       setPicked]       = useState<{ code: string; from: string; to: string } | null>(null);
   const [statement,    setStatement]    = useState<LoadedStatement | null>(null);
-  const [stmtError,    setStmtError]    = useState<{ key: string; message: string } | null>(null);
+  const [stmtError,    setStmtError]    = useState<LoadError | null>(null);
   const [payouts,      setPayouts]      = useState<LoadedPayouts | null>(null);
-  const [payoutsError, setPayoutsError] = useState<{ key: string; message: string } | null>(null);
-  // Bumped after an adjust / on Retry → refetch the activity range + statement.
+  const [payoutsError, setPayoutsError] = useState<LoadError | null>(null);
+  // Bumped after an adjust / on Retry → reload the statement + payouts.
   const [reloadNonce,  setReloadNonce]  = useState(0);
 
   // Adjust modal
@@ -230,51 +217,33 @@ export default function OutletWalletPage() {
     return () => { ignore = true; };
   }, [selectedCode]);
 
-  // ── Activity range (the DEFAULT statement period) ──
-  // The outlet's first..last active month, read from the two ends of the passbook
-  // (`…/transactions`, 1 row per page): the newest row and the oldest row. min/max of the two
-  // dates, so it does not depend on the passbook's sort order. No wallet (pre-KYC) or no rows →
-  // the current month (never a hardcoded date), exactly like the partner/sales view.
   const summaryLoaded = summary !== null && summaryCode === selectedCode;
-  const boundsKey     = `${selectedCode}|${reloadNonce}`;
+  const loadKey       = `${selectedCode}|${reloadNonce}`;
+
+  // ── The outlet's FULL points statement — loaded once per outlet (+ reload), no range ──
+  // Every outlet: a pre-KYC outlet (no wallet) gets the backend's empty statement.
   useEffect(() => {
-    // Pre-KYC (no wallet) needs no fetch — its default period is derived below.
-    if (!selectedCode || !summaryLoaded || !hasWallet) return;
+    if (!selectedCode || !summaryLoaded) return;
     let ignore = false;
     const key = `${selectedCode}|${reloadNonce}`;
-    const pageOf = async (pageNum: number) => {
-      const params = new URLSearchParams({ page: String(pageNum), limit: '1' });
-      const res  = await fetch(`/api/wallet/admin/outlet/${encodeURIComponent(selectedCode)}/transactions?${params.toString()}`);
-      const json = await res.json();
-      if (!json?.success || !json.data) throw new Error(json?.error ?? 'Failed to load passbook.');
-      return {
-        rows:       (json.data.transactions ?? []) as ApiTransactionDate[],
-        pagination: (json.data.pagination ?? null) as Pagination | null,
-      };
-    };
     (async () => {
       try {
-        const first = await pageOf(1);
-        const total = first.pagination?.total ?? first.rows.length;
-        const dates = first.rows.map((r) => r.date);
-        if (total > 1) dates.push(...(await pageOf(total)).rows.map((r) => r.date));
+        const res  = await fetch(statementBase(selectedCode));
+        const json = await res.json();
         if (ignore) return;
-        const keys = dates.map((d) => toMonthKey(new Date(d))).filter((k) => Number.isFinite(k));
-        setBounds(
-          keys.length === 0
-            ? { code: selectedCode, minMonth: null, maxMonth: null }
-            : { code: selectedCode, minMonth: monthKeyToInput(Math.min(...keys)), maxMonth: monthKeyToInput(Math.max(...keys)) },
-        );
+        if (res.ok && json?.success && Array.isArray(json.data?.rows)) {
+          setStatement({ code: selectedCode, rows: mapStatementRows(json.data.rows as ApiWalletTransaction[]) });
+        } else {
+          setStmtError({ key, message: json?.error ?? STATEMENT_ERROR });
+        }
       } catch (e) {
-        if (!ignore) setBoundsError({ key, message: e instanceof Error ? e.message : 'Network error' });
+        if (!ignore) setStmtError({ key, message: e instanceof Error && e.message ? e.message : STATEMENT_ERROR });
       }
     })();
     return () => { ignore = true; };
-  }, [selectedCode, summaryLoaded, hasWallet, reloadNonce]);
+  }, [selectedCode, summaryLoaded, reloadNonce]);
 
   // ── The outlet's ₹ payout ledger (all periods; filtered to the range below, like partner/sales) ──
-  // Fetched per outlet for EVERY outlet (a payout-only / pre-KYC outlet can still have payouts).
-  const payoutsKey = `${selectedCode}|${reloadNonce}`;
   useEffect(() => {
     if (!selectedCode || !summaryLoaded) return;
     let ignore = false;
@@ -282,6 +251,10 @@ export default function OutletWalletPage() {
     (async () => {
       try {
         const res  = await fetch(`/api/wallet/admin/outlet/${encodeURIComponent(selectedCode)}/payouts`);
+        if (res.status === 403) {
+          if (!ignore) setPayoutsError({ key, message: PAYOUTS_FORBIDDEN, forbidden: true });
+          return;
+        }
         const json = await res.json();
         if (ignore) return;
         if (res.ok && json?.success && Array.isArray(json.data?.payouts)) {
@@ -296,84 +269,51 @@ export default function OutletWalletPage() {
     return () => { ignore = true; };
   }, [selectedCode, summaryLoaded, reloadNonce]);
 
-  // This outlet's payouts (the last loaded set stays in use while a reload is in flight).
-  const outletPayouts    = payouts && payouts.code === selectedCode ? payouts.entries : null;
-  const payoutsErrMsg    = payoutsError && payoutsError.key === payoutsKey ? payoutsError.message : null;
-  const payoutsSettled   = outletPayouts !== null || payoutsErrMsg !== null;
-  // Non-FAILED payouts with their statement date — the SAME rule as the partner/sales statement.
-  const datedPayouts = (outletPayouts ?? [])
+  // This outlet's data. The last loaded set stays on screen while a reload is in flight (no
+  // flash after an adjust); an error for the CURRENT load takes precedence over it.
+  const stmtErr        = stmtError && stmtError.key === loadKey ? stmtError : null;
+  const payoutsErr     = payoutsError && payoutsError.key === loadKey ? payoutsError : null;
+  const outletRows     = statement && statement.code === selectedCode ? statement.rows : null;
+  const outletPayouts  = payouts && payouts.code === selectedCode ? payouts.entries : null;
+  const payoutsSettled = outletPayouts !== null || payoutsErr !== null;
+  const txError        = stmtErr?.message ?? null;
+  const txLoading      = !txError && (outletRows === null || !payoutsSettled);
+  // Payouts the download may use: NONE while a payouts error is showing (banner and button agree).
+  const downloadPayouts = payoutsErr ? null : outletPayouts;
+
+  // Rows + non-FAILED payouts with their statement date — the SAME rules as the partner/sales view.
+  const pointsRows = (outletRows ?? []).map((tx): PassbookRow => ({ kind: 'points', date: new Date(tx.createdAt), tx }));
+  const payoutRows = (payoutsErr ? [] : outletPayouts ?? [])
     .filter((p) => p.status !== 'FAILED')
-    .map((p) => ({ entry: p, date: payoutEntryDate(p) }));
+    .map((p): PassbookRow => ({ kind: 'payout', date: payoutEntryDate(p), entry: p }));
+  const allRows = [...pointsRows, ...payoutRows];
 
-  // The DEFAULT period = first..last active month across points AND payouts (partner/sales:
-  // min/max over the combined history), the current month when there is no activity at all.
-  // While a reload re-reads it, the outlet's last known range stays in use (no flicker).
+  // The DEFAULT period = first..last month across the combined history; the current month
+  // (never a hardcoded date) when there is no activity at all.
   const currentMonth = currentMonthInput();
-  const pointsBounds: ActivityBounds | null =
-    !summaryLoaded ? null
-    : !hasWallet   ? { code: selectedCode, minMonth: null, maxMonth: null }
-    : bounds && bounds.code === selectedCode ? bounds
-    : null;
-  const boundsReady = pointsBounds !== null && payoutsSettled;
-  const activityMonths = [
-    ...(pointsBounds?.minMonth ? [pointsBounds.minMonth] : []),
-    ...(pointsBounds?.maxMonth ? [pointsBounds.maxMonth] : []),
-    ...datedPayouts.map((d) => monthKeyToInput(toMonthKey(d.date))),
-  ].sort();
-  const minMonth    = activityMonths[0] ?? currentMonth;
-  const maxMonth    = activityMonths[activityMonths.length - 1] ?? currentMonth;
-  const myPick      = picked && picked.code === selectedCode ? picked : null;
-  const activeFrom  = myPick ? myPick.from : minMonth;
-  const activeTo    = myPick ? myPick.to   : maxMonth;
+  const monthKeys    = allRows.map((r) => toMonthKey(r.date)).filter((k) => Number.isFinite(k));
+  const minMonth     = monthKeys.length ? monthKeyToInput(Math.min(...monthKeys)) : currentMonth;
+  const maxMonth     = monthKeys.length ? monthKeyToInput(Math.max(...monthKeys)) : currentMonth;
+  const myPick       = picked && picked.code === selectedCode ? picked : null;
+  const activeFrom   = myPick ? myPick.from : minMonth;
+  const activeTo     = myPick ? myPick.to   : maxMonth;
   const { pickerMin, pickerMax } = statementPickerBounds(minMonth, maxMonth);
-  const statementKey = `${selectedCode}|${activeFrom}|${activeTo}|${reloadNonce}`;
+  const boundsReady  = !txLoading && !txError;
 
-  // ── The statement for [activeFrom..activeTo] — the on-screen passbook ──
-  useEffect(() => {
-    if (!selectedCode || !boundsReady) return;
-    let ignore = false;
-    const key = `${selectedCode}|${activeFrom}|${activeTo}|${reloadNonce}`;
-    (async () => {
-      try {
-        const res  = await fetch(statementUrl(selectedCode, activeFrom, activeTo));
-        const json = await res.json();
-        if (ignore) return;
-        if (res.ok && json?.success && Array.isArray(json.data?.rows)) {
-          setStatement({ key, rows: mapStatementRows(json.data.rows as ApiWalletTransaction[]) });
-        } else {
-          setStmtError({ key, message: json?.error ?? STATEMENT_ERROR });
-        }
-      } catch (e) {
-        if (!ignore) setStmtError({ key, message: e instanceof Error && e.message ? e.message : STATEMENT_ERROR });
-      }
-    })();
-    return () => { ignore = true; };
-  }, [selectedCode, boundsReady, activeFrom, activeTo, reloadNonce]);
-
-  // Only ever render rows that belong to the CURRENT outlet + period.
-  const stmtRows    = statement && statement.key === statementKey ? statement.rows : null;
-  const txError     =
-    (boundsError && boundsError.key === boundsKey ? boundsError.message : null)
-    ?? (stmtError && stmtError.key === statementKey ? stmtError.message : null);
-  const txLoading   = !txError && (stmtRows === null || !payoutsSettled);
-
-  // The combined on-screen statement — points rows for the period + ₹ payouts dated in the period,
-  // newest first (stable sort keeps same-instant points in reverse-chain order), like partner/sales.
+  // The combined on-screen statement for the period, newest first (stable sort keeps same-instant
+  // points in reverse-chain order), like partner/sales.
   const fromKey = monthInputToKey(activeFrom);
   const toKey   = monthInputToKey(activeTo);
-  const passbookRows: PassbookRow[] = [
-    ...(stmtRows ?? []).map((tx): PassbookRow => ({ kind: 'points', date: new Date(tx.createdAt), tx })),
-    ...datedPayouts
-      .filter((d) => { const k = toMonthKey(d.date); return k >= fromKey && k <= toKey; })
-      .map((d): PassbookRow => ({ kind: 'payout', date: d.date, entry: d.entry })),
-  ].sort((a, b) => +b.date - +a.date);
-  const showPayoutCard = datedPayouts.length > 0;
+  const passbookRows: PassbookRow[] = allRows
+    .filter((r) => { const k = toMonthKey(r.date); return k >= fromKey && k <= toKey; })
+    .sort((a, b) => +b.date - +a.date);
+  const showPayoutCard = payoutRows.length > 0;
 
-  /* Download: the FULL statement for the selected range from the SAME admin route, built by the
-     SHARED statement model (points rows + this outlet's ₹ payouts in the range, merged) and rendered
-     by the shared Excel/PDF renderers (via the shared button) — so the file matches the partner /
-     sales downloads. Refuses (the button shows its error) rather than build a points-only file when
-     the payouts are not loaded. Points fetched fresh at click time; payouts are the page's set. */
+  /* Download: the FULL statement for the picked range, fetched from the admin route at click time
+     (as partner/sales do), built by the SHARED statement model (points rows + this outlet's ₹ payouts
+     in the range, merged) and rendered by the shared Excel/PDF renderers via the shared button.
+     Refuses (the button shows its error) rather than build a points-only file when the payouts are
+     not available. */
   const loadStatementDoc = useCallback(async (
     code: string, from: string, to: string, fallbackName: string, outletPayoutEntries: PayoutLedgerEntry[] | null,
   ): Promise<StatementDoc> => {
@@ -391,11 +331,10 @@ export default function OutletWalletPage() {
   }, []);
 
   // ── Re-fetch summary + the statement after a successful adjust ──
-  // Guarded against a since-changed selection so a late response can't paint
-  // outlet A's numbers while the picker now shows outlet B.
+  // Guarded against a since-changed selection so a late response can't paint outlet A's numbers
+  // while the picker now shows outlet B. The wallet section stays mounted (no "Loading wallet…"
+  // swap): the prior summary/rows remain until the fresh ones arrive.
   const refetchAfterAdjust = useCallback(async (code: string) => {
-    // Summary
-    setSummaryLoading(true);
     try {
       const res  = await fetch(`/api/wallet/admin/outlet/${encodeURIComponent(code)}/summary`);
       const json = await res.json();
@@ -403,12 +342,7 @@ export default function OutletWalletPage() {
         setSummary(json.data as ApiSummary);
       }
     } catch { /* keep prior summary on transient error */ }
-    finally {
-      if (selectedCodeRef.current === code) setSummaryLoading(false);
-    }
-    // Statement — re-read the activity range (the adjust is the newest entry, so the default
-    // period may now reach this month) and the rows for the period; the effects are keyed on the
-    // selection, so a since-changed outlet is never painted.
+    // Statement + payouts — one reload (the adjust is the newest entry).
     if (selectedCodeRef.current !== code) return;
     setReloadNonce((n) => n + 1);
   }, []);
@@ -699,8 +633,8 @@ export default function OutletWalletPage() {
                 {/* Download → Excel / PDF of the FULL statement (points + ₹ payouts) for the period.
                     Disabled when the period is empty, and when the payouts could not be loaded. */}
                 <StatementDownloadButton
-                  disabled={txLoading || !!txError || outletPayouts === null || passbookRows.length === 0}
-                  loadDoc={() => loadStatementDoc(selectedCode, activeFrom, activeTo, summary.outlet.name || selectedCode, outletPayouts)}
+                  disabled={txLoading || !!txError || downloadPayouts === null || passbookRows.length === 0}
+                  loadDoc={() => loadStatementDoc(selectedCode, activeFrom, activeTo, summary.outlet.name || selectedCode, downloadPayouts)}
                   fileBase={`wallet-statement-${selectedCode}-${activeFrom}_${activeTo}`}
                 />
                 {/* Month range (From / To) — the SAME picker as the partner wallet + sales ledger */}
@@ -719,19 +653,22 @@ export default function OutletWalletPage() {
               </div>
             </div>
 
-            {/* Payouts failed → said loudly (never a silent points-only list / file) + Retry. */}
-            {payoutsErrMsg && !txError && (
+            {/* Payouts unavailable → said loudly (never a silent points-only list / file). A 403
+                (no payouts permission) gets a permission message and no Retry — retrying can't help. */}
+            {payoutsErr && !txError && (
               <div data-testid="admin-payouts-error" className="px-4 py-3 flex items-start gap-3 bg-red-50 border-b border-red-100" role="alert">
                 <AlertTriangle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
                 <div className="space-y-2">
-                  <p className="text-xs text-red-700">{payoutsErrMsg}</p>
-                  <button
-                    type="button"
-                    onClick={() => setReloadNonce((n) => n + 1)}
-                    className="px-3 py-1.5 text-xs font-medium border border-red-200 bg-white text-red-700 rounded-lg hover:bg-red-50 transition-colors"
-                  >
-                    Retry
-                  </button>
+                  <p className="text-xs text-red-700">{payoutsErr.message}</p>
+                  {!payoutsErr.forbidden && (
+                    <button
+                      type="button"
+                      onClick={() => setReloadNonce((n) => n + 1)}
+                      className="px-3 py-1.5 text-xs font-medium border border-red-200 bg-white text-red-700 rounded-lg hover:bg-red-50 transition-colors"
+                    >
+                      Retry
+                    </button>
+                  )}
                 </div>
               </div>
             )}
@@ -745,7 +682,7 @@ export default function OutletWalletPage() {
                 <AlertTriangle className="w-5 h-5 text-red-500 shrink-0 mt-0.5" />
                 <div className="space-y-2">
                   <p className="text-xs text-red-600">{txError}</p>
-                  {payoutsErrMsg && <p className="text-xs text-red-600">{payoutsErrMsg}</p>}
+                  {payoutsErr && <p className="text-xs text-red-600">{payoutsErr.message}</p>}
                   <button
                     type="button"
                     onClick={() => setReloadNonce((n) => n + 1)}

@@ -1059,17 +1059,42 @@ describe('WalletService', () => {
         expect(mockPrisma.wallet.findFirst).not.toHaveBeenCalled();
       });
 
-      it('partner but no wallet yet → the partner path\'s empty statement (primary outlet code + name)', async () => {
+      it('partner but no wallet yet → empty statement labelled with the SELECTED outlet', async () => {
         mockPrisma.outlet.findFirst.mockImplementation(outletMock);
         mockPrisma.wallet.findFirst.mockResolvedValue(null);
         await expect(service.adminOutletStatement(gifsy, 'OUT-CHILD', {})).resolves.toEqual({
           openingBalance: 0,
           closingBalance: 0,
           currentBalance: 0,
-          outletCode: 'OUT-1',
-          outletName: 'Shop One',
+          outletCode: 'OUT-CHILD',
+          outletName: 'Child Shop',
           rows: [],
         });
+        // No primary-outlet lookup: only resolveAdminOutlet reads an outlet.
+        expect(mockPrisma.outlet.findFirst).toHaveBeenCalledTimes(1);
+      });
+
+      it('non-primary outlet → labelled with the SELECTED outlet and credit field names resolved for ITS batch rows', async () => {
+        mockPrisma.outlet.findFirst.mockImplementation(outletMock);
+        mockPrisma.wallet.findFirst.mockResolvedValue({ id: 'w1', redeemablePoints: 10 });
+        mockPrisma.walletTransaction.findMany.mockResolvedValue([
+          { ...stmtRow('cb1', '2026-04-10T00:00:00Z', 10, 0, 10), referenceType: 'CREDIT_BATCH', referenceId: 'b1', description: 'Diwali bonus' },
+        ]);
+        // The batch carries a POINTS row for the CHILD (selected) outlet only.
+        mockPrisma.creditBatch.findMany.mockResolvedValue([
+          { id: 'b1', rows: [{ outletId: 'OUT-CHILD', awardType: 'POINTS', amount: 10, narration: 'Diwali bonus', fieldName: 'Festive Incentive' }] },
+        ]);
+        const res = await service.adminOutletStatement(gifsy, 'OUT-CHILD', {});
+        expect(res.outletCode).toBe('OUT-CHILD');
+        expect(res.outletName).toBe('Child Shop');
+        expect(res.rows[0].fieldName).toBe('Festive Incentive');
+
+        // The partner path (primary OUT-1) for the SAME wallet does NOT resolve it — proving the
+        // admin route resolves against the selected outlet, and the partner path is unchanged.
+        mockPrisma.channelPartner.findFirst.mockResolvedValue({ id: 'cp1' });
+        const viaPartner = await service.statement(partner, {});
+        expect(viaPartner.outletCode).toBe('OUT-1');
+        expect(viaPartner.rows[0].fieldName).toBeNull();
       });
 
       it('reuses the shared range rules → a reversed / half range 400s', async () => {
@@ -1084,7 +1109,7 @@ describe('WalletService', () => {
         ).rejects.toBeInstanceOf(BadRequestException);
       });
 
-      it('PARITY: returns exactly what statement() returns for the same partner + range (per-wallet, primary-outlet named)', async () => {
+      it('PARITY: same rows + balances as statement() for the same partner + range; only the label is the selected outlet', async () => {
         const range = { from: '2026-04', to: '2026-05' };
         // Partner path: the active partner is cp1.
         mockPrisma.channelPartner.findFirst.mockResolvedValue({ id: 'cp1' });
@@ -1096,19 +1121,14 @@ describe('WalletService', () => {
         mockPrisma.walletTransaction.findMany.mockResolvedValue(txs());
         const viaAdmin = await service.adminOutletStatement(gifsy, 'OUT-CHILD', range);
 
-        expect(viaAdmin).toEqual(viaPartner);
+        expect(viaAdmin).toEqual({ ...viaPartner, outletCode: 'OUT-CHILD', outletName: 'Child Shop' });
+        expect(viaPartner.outletCode).toBe('OUT-1'); // partner path unchanged: primary outlet
+        expect(viaPartner.outletName).toBe('Shop One');
         expect(viaAdmin.rows.map((r) => r.id)).toEqual(['b', 'c']);
         expect(viaAdmin.openingBalance).toBe(100);
         expect(viaAdmin.closingBalance).toBe(125);
-        expect(viaAdmin.outletCode).toBe('OUT-1');
-        expect(viaAdmin.outletName).toBe('Shop One');
-        // The wallet is the resolved outlet's partner's, and the primary-outlet lookup is tenant-scoped.
+        // The wallet is the resolved outlet's partner's.
         expect(mockPrisma.wallet.findFirst).toHaveBeenLastCalledWith({ where: { partnerId: 'cp1' } });
-        expect(mockPrisma.outlet.findFirst).toHaveBeenLastCalledWith({
-          where: { clientId: 'deoleo', partnerId: 'cp1', deletedAt: null },
-          orderBy: [{ isPrimary: 'desc' }, { createdAt: 'asc' }],
-          select: { outletCode: true, name: true },
-        });
       });
     });
 

@@ -1589,21 +1589,29 @@ export class WalletService {
    * outlet (isPrimary desc, createdAt asc) — the same rule as the sales ledger statement
    * (KycService.resolveLedgerContext). Range rules (both-or-neither, from <= to, row cap) are
    * enforced by the shared loadPointsStatement.
+   *
+   * `labelOutlet` (admin route only): the outlet the GIFSY admin SELECTED. When given, it labels
+   * the statement (code + name, one row) AND is the outlet credit field names are resolved for —
+   * mirroring the admin passbook (loadPassbook(..., outlet.outletCode)). Omitted (partner path) →
+   * the partner's PRIMARY outlet, unchanged.
    */
   private async partnerStatement(
     clientId: string,
     partnerId: string,
     q: StatementQueryDto,
+    labelOutlet?: { outletCode: string; name: string | null },
   ): Promise<StatementApiResponse & { outletName: string | null }> {
     // The statement's outlet — the SAME row supplies the code AND the name, so a downloaded
     // statement can never pair one outlet's name with another's code (the FE used to take the name
     // from the shell identity, which can lag the active-outlet selection). Resolved before the
     // wallet check so a no-wallet (payout-only / pre-KYC) statement carries the matching pair too.
-    const outlet = await this.prisma.outlet.findFirst({
-      where: { clientId, partnerId, deletedAt: null },
-      orderBy: [{ isPrimary: 'desc' }, { createdAt: 'asc' }],
-      select: { outletCode: true, name: true },
-    });
+    const outlet =
+      labelOutlet ??
+      (await this.prisma.outlet.findFirst({
+        where: { clientId, partnerId, deletedAt: null },
+        orderBy: [{ isPrimary: 'desc' }, { createdAt: 'asc' }],
+        select: { outletCode: true, name: true },
+      }));
     const outletCode = outlet?.outletCode ?? '';
     const outletName = outlet?.name ?? null;
 
@@ -1742,11 +1750,12 @@ export class WalletService {
    * statement BY OUTLET. Tenant-scoped via resolveAdminOutlet (foreign/missing code → 404), then
    * the SAME per-partner computation as the partner's GET /v1/wallet/statement (partnerStatement),
    * so the admin, partner and sales-ledger statements are identical in shape and rules. The
-   * statement is per WALLET: for a parent/child group member it is that outlet's partner's wallet,
-   * named by the partner's PRIMARY outlet (same as the partner + sales-ledger statements).
-   * Pre-KYC outlet (no partner) → the empty zero statement (same shape as the partner path's
-   * no-wallet statement, which also names its outlet), carrying the SELECTED outlet's code + name
-   * from the one resolved row, never a 500. Read-only.
+   * statement is per WALLET: for a parent/child group member it is that outlet's partner's wallet
+   * (same rows/balances as the partner + sales-ledger statements), but LABELLED with the outlet the
+   * admin SELECTED (code + name from the resolved row) and with credit field names resolved for
+   * that outlet — mirroring the admin passbook. (The FE refuses a download whose code differs from
+   * the selected outlet.) Pre-KYC outlet (no partner) → the empty zero statement carrying the
+   * SELECTED outlet's code + name, never a 500. Read-only.
    */
   async adminOutletStatement(
     user: JwtPayload,
@@ -1754,10 +1763,11 @@ export class WalletService {
     q: StatementQueryDto,
   ): Promise<StatementApiResponse & { outletName: string | null }> {
     const { outlet, partnerId } = await this.resolveAdminOutlet(user, outletCode);
+    const selected = { outletCode: outlet.outletCode, name: outlet.name ?? null };
     if (!partnerId) {
-      return { ...EMPTY_STATEMENT, outletCode: outlet.outletCode, outletName: outlet.name ?? null, rows: [] };
+      return { ...EMPTY_STATEMENT, outletCode: selected.outletCode, outletName: selected.name, rows: [] };
     }
-    return this.partnerStatement(user.clientId, partnerId, q);
+    return this.partnerStatement(user.clientId, partnerId, q, selected);
   }
 
   /**

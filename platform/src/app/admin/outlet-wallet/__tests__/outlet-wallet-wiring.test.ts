@@ -31,11 +31,11 @@ describe('Outlet Wallet — page wiring', () => {
     expect(code).toMatch(/\/api\/wallet\/admin\/outlet\/\$\{encodeURIComponent\([^)]+\)\}\/summary/);
   });
 
-  it('reads the passbook (activity range) with an encoded outletCode + page/limit params', () => {
+  it('2026-12-05 audit: the on-screen list is the FULL statement loaded once with no range (like partner/sales) — no …/transactions reads', () => {
     const code = src(PAGE);
-    expect(code).toMatch(/\/api\/wallet\/admin\/outlet\/\$\{encodeURIComponent\([^)]+\)\}\/transactions/);
-    expect(code).toMatch(/limit/);
-    expect(code).toMatch(/page/);
+    expect(code).toMatch(/\/api\/wallet\/admin\/outlet\/\$\{encodeURIComponent\(code\)\}\/statement`/);
+    expect(code).toMatch(/fetch\(statementBase\(selectedCode\)\)/);
+    expect(code).not.toMatch(/\/transactions/);
   });
 
   it('posts a manual adjust to POST /api/wallet/adjust with the frozen body fields', () => {
@@ -75,7 +75,9 @@ describe('Outlet Wallet — page wiring', () => {
 
   it('2026-12-05: the passbook + download come from the admin statement route (encoded code, from/to) via the shared pieces', () => {
     const code = src(PAGE);
-    expect(code).toMatch(/\/api\/wallet\/admin\/outlet\/\$\{encodeURIComponent\(code\)\}\/statement\?/);
+    // Download: the picked range at click time.
+    expect(code).toMatch(/`\$\{statementBase\(code\)\}\?\$\{params\.toString\(\)\}`/);
+    expect(code).toMatch(/fetch\(statementUrl\(code, from, to\)\)/);
     expect(code).toMatch(/new URLSearchParams\(\{ from, to \}\)/);
     expect(code).toMatch(/@\/components\/wallet\/statement-download-button/);
     expect(code).toMatch(/@\/components\/wallet\/statement-period-picker/);
