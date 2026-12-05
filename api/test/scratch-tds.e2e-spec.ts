@@ -26,14 +26,22 @@ import { voidOffPortalPaymentTx } from '../src/off-portal-payments/off-portal-pa
 import { TdsService } from '../src/tds/tds.service';
 import { DEFAULT_RESOLVED_TDS_STATUTORY, financialYear } from '../src/tds/tds.helpers';
 import type { JwtPayload } from '../src/common/decorators/current-user.decorator';
-import { DisposableDb, disposableMode, startDisposableDb } from './support/disposable-postgres';
+import { DisposableDb, disposableMode, serverOnly, startDisposableDb } from './support/disposable-postgres';
 import { scratchApplyHarness } from './support/scratch-payout-background';
 
 jest.setTimeout(300_000);
 
 const MODE = disposableMode();
 const d = MODE ? describe : describe.skip;
-const itServer = MODE === 'server' ? it : it.skip;
+const itServer = serverOnly(MODE, 'a true race / storm needs parallel sessions — PGlite runs one serialised session, so it would prove nothing');
+/**
+ * The payout import (ScratchPayoutsService.importConfirm → runBackgroundApply) holds an advisory lock in a transaction
+ * on ONE connection while it runs further queries / transactions on OTHER connections. PGlite has a single connection,
+ * so the inner work waits for the outer transaction until its 60 s timeout ("A commit cannot be executed on an expired
+ * transaction") — a limit of the harness, not of the product. Every case that goes through the import runs on a real
+ * server only (the pre-release CI run), with the reason printed here on PGlite.
+ */
+const itTwoConnections = serverOnly(MODE, 'the payout import holds its lock transaction on one connection while its work runs on others');
 const rid = () => randomBytes(4).toString('hex');
 
 /** The real recorder, but it can be told to fail AFTER writing the register rows (simulated register write failure). */
@@ -169,7 +177,7 @@ d(`Scratch 194R recorder × real Postgres (B5b) [${MODE ?? 'skipped'}]`, () => {
   /** Q4 (owner 2026-12-03): a UTR is ≥ 6 letters / digits only — derive one from a card number. */
   const alnum = (x: unknown) => String(x).replace(/[^A-Za-z0-9]/g, '').toUpperCase();
 
-  it("PAID import ⇒ exactly one register row per card (method NULL); KYC'd outlet ⇒ portal spelling + owner PAN; list-only ⇒ payee + no PAN; same file again ⇒ nothing more", async () => {
+  itTwoConnections("PAID import ⇒ exactly one register row per card (method NULL); KYC'd outlet ⇒ portal spelling + owner PAN; list-only ⇒ payee + no PAN; same file again ⇒ nothing more", async () => {
     const w = await tenant();
     await w.portalOutlet('KYC1', 'abcde1234f');
     const kyc = await w.redeem([5_000n, 7_000n], { code: 'kyc1', name: 'Kyc Shop' });
@@ -257,7 +265,7 @@ d(`Scratch 194R recorder × real Postgres (B5b) [${MODE ?? 'skipped'}]`, () => {
     expect(await prisma.scratchTdsEvent.count({ where: { clientId: w.t, kind: 'RECORDED' } })).toBe(3);
   });
 
-  it('a register write failure rolls back its WHOLE part, with an error report naming the problem card (Q6: ambiguous outlet code; a failure after the rows were written)', async () => {
+  itTwoConnections('a register write failure rolls back its WHOLE part, with an error report naming the problem card (Q6: ambiguous outlet code; a failure after the rows were written)', async () => {
     const w = await tenant();
     await w.portalOutlet('amb1', null);
     await w.portalOutlet('AMB1', 'ABCDE1234F');
@@ -308,7 +316,7 @@ d(`Scratch 194R recorder × real Postgres (B5b) [${MODE ?? 'skipped'}]`, () => {
     expect(await prisma.offPortalPayment.count({ where: { clientId: w2.t } })).toBe(1);
   });
 
-  it('import in parts: ONE register upload per file, exactly one row per PAID card even when part 2 fails after writing its rows and the file is uploaded again', async () => {
+  itTwoConnections('import in parts: ONE register upload per file, exactly one row per PAID card even when part 2 fails after writing its rows and the file is uploaded again', async () => {
     const w = await tenant();
     const reds = [await w.redeem([1_000n, 2_000n]), await w.redeem([3_000n, 4_000n]), await w.redeem([5_000n, 6_000n])];
     const e = await svc.createExport(w.gifsy, w.campaign.id, {});
@@ -358,7 +366,7 @@ d(`Scratch 194R recorder × real Postgres (B5b) [${MODE ?? 'skipped'}]`, () => {
     }
   });
 
-  it('FAILED → PAID correction writes the 194R row (event note carries the reason); a bank-returned card corrected gets a FRESH row', async () => {
+  itTwoConnections('FAILED → PAID correction writes the 194R row (event note carries the reason); a bank-returned card corrected gets a FRESH row', async () => {
     const w = await tenant();
     const a = await w.redeem([5_000n]);
     const e = await svc.createExport(w.gifsy, w.campaign.id, {});
@@ -376,7 +384,7 @@ d(`Scratch 194R recorder × real Postgres (B5b) [${MODE ?? 'skipped'}]`, () => {
     expect(ev.note).toMatch(/correction FAILED → PAID: bank statement shows it paid/);
   });
 
-  it('bank return voids the row (register void, reason, audit); re-export → re-pay writes a FRESH row', async () => {
+  itTwoConnections('bank return voids the row (register void, reason, audit); re-export → re-pay writes a FRESH row', async () => {
     const w = await tenant();
     const a = await w.redeem([5_000n]);
     const { rows } = await payAll(w, () => 'UTR000001');
@@ -412,7 +420,7 @@ d(`Scratch 194R recorder × real Postgres (B5b) [${MODE ?? 'skipped'}]`, () => {
     expect(ev[1].offPortalPaymentId).toBe(rowId);
   });
 
-  it('M8: a row voided in the register while the card is PAID ⇒ "voided outside scratch: 1"; then a bank return never blocks and says "already voided"', async () => {
+  itTwoConnections('M8: a row voided in the register while the card is PAID ⇒ "voided outside scratch: 1"; then a bank return never blocks and says "already voided"', async () => {
     const w = await tenant();
     const a = await w.redeem([5_000n]);
     const b = await w.redeem([6_000n]);
@@ -458,7 +466,7 @@ d(`Scratch 194R recorder × real Postgres (B5b) [${MODE ?? 'skipped'}]`, () => {
     expect(ov2.tds194R.counts.VOIDED.cards).toBe(1);
   });
 
-  it("tenant isolation: rows carry the campaign's clientId; another tenant's portal outlet / PAN is never used; other tenant sees nothing", async () => {
+  itTwoConnections("tenant isolation: rows carry the campaign's clientId; another tenant's portal outlet / PAN is never used; other tenant sees nothing", async () => {
     const a = await tenant();
     const b = await tenant();
     await b.portalOutlet('SAME1', 'ZZZZZ9999Z'); // same code, OTHER tenant
@@ -475,7 +483,7 @@ d(`Scratch 194R recorder × real Postgres (B5b) [${MODE ?? 'skipped'}]`, () => {
     expect((await scratchTdsStatusFor(prisma, a.t, [ax.cards[0].id])).get(ax.cards[0].id)?.status).toBe('RECORDED');
   });
 
-  it('the 194R report counts the prize (cash, client-borne) with the "TDS method not yet recorded" note', async () => {
+  itTwoConnections('the 194R report counts the prize (cash, client-borne) with the "TDS method not yet recorded" note', async () => {
     const w = await tenant();
     await w.portalOutlet('REP1', 'PQRST6789K');
     await w.redeem([2_000_000n], { code: 'REP1' }); // ₹20,000 — above the 194R threshold

@@ -55,7 +55,7 @@ flowchart TB
 - **Web frontend (Next.js)** — thin: UI + input + API calls + display only. **No business logic** (it may mirror
   validation for UX; the backend is authority). Portals: `gifsy/`, `admin/`, `sales/`, `partner/`.
 - **Prisma** → Cloud SQL Postgres (one canonical schema, World-A de-scaffolded). **GCS** (`lib/s3.ts`, ADC) for
-  docs/images + signed URLs. **MSG91** (`lib/msg91.ts`) for messaging/OTP. **Cloudflare worker** = edge proxy
+  docs/images + signed URLs. **MSG91** (backend `api/src/notifications/msg91.service.ts`) for messaging/OTP. **Cloudflare worker** = edge proxy
   (subdomain→origin, `x-forwarded-host` carries tenant).
 
 ## 3 · Multi-tenancy & request lifecycle
@@ -108,8 +108,8 @@ flowchart TB
 | Integration | Lib | Notes |
 |---|---|---|
 | Object storage | `lib/s3.ts` (GCS) → backend **`StorageService`** (Phase S S3) | ADC on Cloud Run; signed URLs need `serviceAccountTokenCreator`; `generateKey`/`uploadFile`/`getSignedUrl` |
-| Messaging/OTP | `lib/msg91.ts` | WhatsApp/SMS/OTP; `DEMO_MODE` simulates |
-| Notifications | `lib/notifications.ts` → backend **`NotificationsService`** (enqueue seam, S3) | DB template/queue model **kept**; Phase S S3 added `NotificationsService.enqueue` (writes QUEUED `NotificationQueue` rows). Delivery worker + retire axios/`nodemailer` (MSG91 sole provider) = **P7** (Gap #21) |
+| Messaging/OTP | backend `api/src/notifications/msg91.service.ts` (`Msg91Service`; the old frontend `lib/msg91.ts` was deleted 2026-12-05) | WhatsApp/SMS/OTP; `DEMO_MODE` simulates |
+| Notifications | backend **`NotificationsService`** (`api/src/notifications/notifications.service.ts`; the frontend `lib/notifications.ts` is gone) (enqueue seam, S3) | DB template/queue model **kept**; Phase S S3 added `NotificationsService.enqueue` (writes QUEUED `NotificationQueue` rows). Delivery worker + retire axios/`nodemailer` (MSG91 sole provider) = **P7** (Gap #21) |
 | Payments | — | **No gateway integrated**; `PayoutTransaction.provider*` unused → payouts are **offline** (bank file + UTR) |
 
 ## 6 · Deployment

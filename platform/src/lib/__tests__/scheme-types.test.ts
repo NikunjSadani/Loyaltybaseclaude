@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * TDD — scheme-types.ts pure form-logic helpers.

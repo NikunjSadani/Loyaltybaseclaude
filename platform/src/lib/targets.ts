@@ -473,29 +473,10 @@ export const CURRENT_MONTH: string = (() => {
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 })();
 
-export function isMonthLocked(month: string): boolean {
-  // Only past months are locked. The current month remains editable so
-  // admins can adjust in-flight targets (e.g. mid-month scheme changes).
-  return month < CURRENT_MONTH;
-}
-
 export function formatMonth(ym: string): string {
   const [year, m] = ym.split('-');
   const names = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
   return `${names[parseInt(m, 10) - 1]} '${year.slice(2)}`;
-}
-
-/** Returns 14 months: past 2 (locked) + current (locked) + next 11 (selectable) */
-export function getMonthOptions(): Array<{ value: string; label: string; locked: boolean }> {
-  const base = new Date();
-  base.setDate(1);
-  const result: Array<{ value: string; label: string; locked: boolean }> = [];
-  for (let i = -2; i <= 11; i++) {
-    const d = new Date(base.getFullYear(), base.getMonth() + i, 1);
-    const value = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-    result.push({ value, label: formatMonth(value), locked: isMonthLocked(value) });
-  }
-  return result;
 }
 
 /**

@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * buildRejectionReason — joins selected preset reasons (and an optional "Others"

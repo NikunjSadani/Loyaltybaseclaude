@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * TDD tests for platform admin helpers — client onboarding validation,
  * feature flag update guards, and slug uniqueness checks.

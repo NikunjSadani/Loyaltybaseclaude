@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Outlet Master upload — Parent ID validation + parked-target flagging.
  *

@@ -9,8 +9,8 @@
  * controlled: the parent owns the schema + campaignType and persists via
  * `schemeApi.upsertEnrollmentForm` (versioned).
  *
- * Supersedes the reward-era `EnrollmentFormBuilder` (which was bound to the old
- * `@/lib/campaign` FormField shape and could not express the net-new palette /
+ * Supersedes the reward-era `EnrollmentFormBuilder` (which was bound to the old,
+ * since-deleted campaign FormField shape and could not express the net-new palette /
  * per-field prefill-lock / conditional-required / LOOKUP / PHONE_OTP-otpRequired /
  * GPS captureTrigger). Renders every §13.1 field type.
  */

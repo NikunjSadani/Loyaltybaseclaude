@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * §A-DOMAIN Phase 6 — ACCEPTANCE regression slice (deterministic, in-gate).
  *

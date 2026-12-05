@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /** fetchSalesBannersResult (owner 2026-11-21): the sales read path through the 60 s session cache. */
 import { vi, describe, it, expect, beforeEach } from 'vitest';

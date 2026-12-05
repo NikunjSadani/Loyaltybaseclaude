@@ -35,8 +35,9 @@ platform** (all 17 bounded contexts + workflows, 9 phases + Phase S, gaps absorb
 - **TDD.** Write the failing test first (RED), make it pass (GREEN), then clean up (REFACTOR).
   No production code without a failing test that demanded it.
 - **DRY.** Before writing a function, `grep`/search for an existing one. This codebase already
-  has helpers for wallets (`lib/wallet.ts`), auth (`lib/auth.ts`), tenancy (`lib/tenant.ts`),
-  uploads (`lib/*-upload.ts`). Reuse them.
+  has helpers — domain logic (wallets, auth, tenancy scoping via `TenantGuard` +
+  `api/src/common/tenant-scope.ts`) now lives in the backend `api/src/**`; the frontend keeps thin
+  `lib/` helpers such as the `lib/*-upload.ts` parsers. Reuse them.
 - **YAGNI.** Build exactly what the task asks. No "while I'm here" extras, no speculative config,
   no abstractions with one caller.
 - **Frequent commits.** Commit at every green test. A commit should be a sentence, not a chapter.

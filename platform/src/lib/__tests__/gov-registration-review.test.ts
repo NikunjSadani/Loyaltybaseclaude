@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * Government Registration Document — review-screen helpers (KYC-GOV-REGISTRATION-DESIGN.md §8.2, §14-4) + the re-KYC

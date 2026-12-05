@@ -3,8 +3,9 @@ name: CI — Tests & Type-check
 on:
   pull_request:
     branches: [main, develop]
-  push:
-    branches: [develop]   # also run on develop pushes before staging deploy
+  # NO `push: develop` (removed 2026-12-05 — GitHub free-plan minutes): a develop push already runs the SAME
+  # API + platform suites AND these type-checks in deploy-staging.yml's `test` job, which BLOCKS the staging deploy
+  # (`needs: test`). Running them here too only duplicated the run on the same commit, without gating anything.
 
 concurrency:
   group: ci-${{ github.ref }}

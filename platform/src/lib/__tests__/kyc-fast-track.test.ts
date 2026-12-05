@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * kyc-fast-track (GIFSY-reject fast-track) — the shared parser + copy.

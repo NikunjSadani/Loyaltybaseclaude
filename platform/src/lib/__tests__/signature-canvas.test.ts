@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * isSignatureCanvasBlank — never send a blank consent signature (LOCATION-GATE.md, release-gate review CRITICAL).
  */

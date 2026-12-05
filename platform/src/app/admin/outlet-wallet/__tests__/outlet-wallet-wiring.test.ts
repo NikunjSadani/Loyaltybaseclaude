@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * Outlet Wallet page — frozen backend contract wiring.

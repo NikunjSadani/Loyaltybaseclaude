@@ -19,13 +19,13 @@ import { PrismaService } from '../src/prisma/prisma.service';
 import { ScratchCardsService } from '../src/scratch/draw/cards.service';
 import { ScratchPublicService } from '../src/scratch/public/scratch-public.service';
 import { mintLinkToken } from '../src/scratch/public/link-token';
-import { DisposableDb, disposableMode, startDisposableDb } from './support/disposable-postgres';
+import { DisposableDb, disposableMode, serverOnly, startDisposableDb } from './support/disposable-postgres';
 
 jest.setTimeout(300_000);
 
 const MODE = disposableMode();
 const d = MODE ? describe : describe.skip;
-const itServer = MODE === 'server' ? it : it.skip;
+const itServer = serverOnly(MODE, 'a true race / storm needs parallel sessions — PGlite runs one serialised session, so it would prove nothing');
 const rid = () => randomBytes(4).toString('hex');
 
 d(`Scratch request keys × real Postgres (lost-reply fixes) [${MODE ?? 'skipped'}]`, () => {

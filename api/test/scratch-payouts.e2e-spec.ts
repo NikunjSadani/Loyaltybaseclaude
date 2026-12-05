@@ -27,7 +27,7 @@ import { ScratchOutletMessagesService } from '../src/scratch/payouts/scratch-out
 import { ScratchApprovalsService } from '../src/scratch/approvals/scratch-approvals.service';
 import { NoopScratchPayoutHook, ScratchPartProblemError, type ScratchPaidCard, type ScratchPaidHookResult, type ScratchPayoutHookContext, type ScratchReturnedCard } from '../src/scratch/payouts/scratch-payout-hook';
 import type { JwtPayload } from '../src/common/decorators/current-user.decorator';
-import { DisposableDb, disposableMode, startDisposableDb } from './support/disposable-postgres';
+import { DisposableDb, disposableMode, serverOnly, startDisposableDb } from './support/disposable-postgres';
 import { scratchApplyHarness } from './support/scratch-payout-background';
 import { setScratchApplyStopForTests } from '../src/scratch/payouts/scratch-apply-stop';
 import { recordedResultText } from '../src/scratch/tds/scratch-tds.rules';
@@ -36,7 +36,15 @@ jest.setTimeout(300_000);
 
 const MODE = disposableMode();
 const d = MODE ? describe : describe.skip;
-const itServer = MODE === 'server' ? it : it.skip;
+const itServer = serverOnly(MODE, 'a true race / storm needs parallel sessions — PGlite runs one serialised session, so it would prove nothing');
+/**
+ * The payout import (ScratchPayoutsService.importConfirm → runBackgroundApply) holds an advisory lock in a transaction
+ * on ONE connection while it runs further queries / transactions on OTHER connections. PGlite has a single connection,
+ * so the inner work waits for the outer transaction until its 60 s timeout ("A commit cannot be executed on an expired
+ * transaction") — a limit of the harness, not of the product. Every case that goes through the import runs on a real
+ * server only (the pre-release CI run), with the reason printed here on PGlite.
+ */
+const itTwoConnections = serverOnly(MODE, 'the payout import holds its lock transaction on one connection while its work runs on others');
 const rid = () => randomBytes(4).toString('hex');
 
 class RecordingHook extends NoopScratchPayoutHook {
@@ -255,7 +263,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     expect(seqs).toEqual([1, 2, 3]);
   });
 
-  it('import: EXPORTED → PAID / FAILED, RECONCILED, idempotent by fileSha256, CREDITED once with the paid total, after close', async () => {
+  itTwoConnections('import: EXPORTED → PAID / FAILED, RECONCILED, idempotent by fileSha256, CREDITED once with the paid total, after close', async () => {
     const w = await tenant();
     const a = await w.redeem([5_000n, 10_000n]);
     const b = await w.redeem([4_000n]);
@@ -331,7 +339,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     expect(await prisma.scratchMessage.count({ where: { campaignId: w.campaign.id, kind: 'CREDITED' } })).toBe(6);
   });
 
-  it('import in PARTS: every part applies; a failed part 2 rolls back only itself (listed loudly); the same file again applies only part 2', async () => {
+  itTwoConnections('import in PARTS: every part applies; a failed part 2 rolls back only itself (listed loudly); the same file again applies only part 2', async () => {
     const w = await tenant();
     const reds = [await w.redeem([1_000n, 2_000n]), await w.redeem([3_000n, 4_000n]), await w.redeem([5_000n, 6_000n])];
     const e = await svc.createExport(w.gifsy, w.campaign.id, {});
@@ -397,7 +405,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     }
   });
 
-  it('FAILED → PAID correction: NO reason needed (Q7) — no open export ⇒ PAID on the FAILED export, audited, CREDITED; refused while in a newer open export', async () => {
+  itTwoConnections('FAILED → PAID correction: NO reason needed (Q7) — no open export ⇒ PAID on the FAILED export, audited, CREDITED; refused while in a newer open export', async () => {
     const w = await tenant();
     const a = await w.redeem([5_000n]);
     const b = await w.redeem([7_000n]);
@@ -439,7 +447,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     expect(await prisma.scratchCard.findUniqueOrThrow({ where: { id: b.cards[0].id } })).toMatchObject({ payoutStatus: 'EXPORTED', currentExportId: e2.export.id });
   });
 
-  it('two unreconciled exports: FAILED → re-export → the OLD file says PAID ⇒ refused with the exact wording, nothing changes', async () => {
+  itTwoConnections('two unreconciled exports: FAILED → re-export → the OLD file says PAID ⇒ refused with the exact wording, nothing changes', async () => {
     const w = await tenant();
     const a = await w.redeem([5_000n]);
     const e1 = await svc.createExport(w.gifsy, w.campaign.id, {});
@@ -458,7 +466,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     expect(c).toMatchObject({ payoutStatus: 'EXPORTED', currentExportId: e2.export.id, utr: null });
   });
 
-  it('bank return: a plain FAILED on a PAID card is refused (Q3); RETURNED needs a reason, calls the void hook point, keeps the returned UTR; then re-export', async () => {
+  itTwoConnections('bank return: a plain FAILED on a PAID card is refused (Q3); RETURNED needs a reason, calls the void hook point, keeps the returned UTR; then re-export', async () => {
     const w = await tenant();
     const a = await w.redeem([5_000n]);
     const e1 = await svc.createExport(w.gifsy, w.campaign.id, {});
@@ -492,7 +500,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     expect((await prisma.scratchCard.findUniqueOrThrow({ where: { id: c.id } })).payoutStatus).toBe('EXPORTED');
   });
 
-  it('UPI correction: blocked while EXPORTED, unique clash 409, then refreshes non-PAID snapshots with an audit row', async () => {
+  itTwoConnections('UPI correction: blocked while EXPORTED, unique clash 409, then refreshes non-PAID snapshots with an audit row', async () => {
     const w = await tenant();
     const a = await w.redeem([5_000n]);
     const other = await w.redeem([1_000n], { approval: 'PENDING' });
@@ -573,7 +581,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     expect(ov.paidAfterCredited.map((x) => x.cardNumber)).toEqual([b.cards[1].cardNumber]);
   });
 
-  it('CREDITED waits for every approval: one card paid, the last PENDING card rejected later ⇒ the approval queues CREDITED once', async () => {
+  itTwoConnections('CREDITED waits for every approval: one card paid, the last PENDING card rejected later ⇒ the approval queues CREDITED once', async () => {
     const w = await tenant();
     const a = await w.redeem([5_000n]);
     // Second card of the SAME redemption still pending approval.
@@ -595,7 +603,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     expect(m[0].bodyVarsRef).toMatchObject({ paidCards: 1, paidTotalPaise: '5000' });
   });
 
-  it('"Send now": a CREDITED message NOT sent (template missing) is listed, re-sent once, never duplicated', async () => {
+  itTwoConnections('"Send now": a CREDITED message NOT sent (template missing) is listed, re-sent once, never duplicated', async () => {
     const w = await tenant({ credited: false });
     const a = await w.redeem([5_000n]);
     const e = await svc.createExport(w.gifsy, w.campaign.id, {});
@@ -619,7 +627,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
 
   // ── owner decisions 2026-12-03 (dual money audit: stale re-saved files, double-pay, 194R) ─────────────────────────
 
-  it('stale re-saved file (Q2/Q3/Q4): paid PAY-1 → RETURNED → re-paid PAY-2; the old PAY-1 rows can never un-pay or re-pay the card', async () => {
+  itTwoConnections('stale re-saved file (Q2/Q3/Q4): paid PAY-1 → RETURNED → re-paid PAY-2; the old PAY-1 rows can never un-pay or re-pay the card', async () => {
     const w = await tenant();
     const a = await w.redeem([5_000n]);
     const e1 = await svc.createExport(w.gifsy, w.campaign.id, {});
@@ -654,7 +662,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     expect(ms.map((m) => [m.outcome, m.utr])).toEqual([['FAILED', 'FIRST00001'], ['PAID', 'SECOND0002']]);
   });
 
-  it('Q4 UTR checks: repeated in the file, already recorded for another card (live paid), or not ≥ 6 letters / digits ⇒ refused', async () => {
+  itTwoConnections('Q4 UTR checks: repeated in the file, already recorded for another card (live paid), or not ≥ 6 letters / digits ⇒ refused', async () => {
     const w = await tenant();
     const a = await w.redeem([1_000n]);
     const b = await w.redeem([2_000n]);
@@ -688,7 +696,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     expect((await prisma.scratchCard.findUniqueOrThrow({ where: { id: b.cards[0].id } })).payoutStatus).toBe('EXPORTED');
   });
 
-  it('Q5 dates: no refusal for a future / pre-file paid date — the preview lists per day + FY and warns', async () => {
+  itTwoConnections('Q5 dates: no refusal for a future / pre-file paid date — the preview lists per day + FY and warns', async () => {
     const w = await tenant();
     const a = await w.redeem([1_000n]);
     const b = await w.redeem([2_000n]);
@@ -708,7 +716,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     expect(result.paid).toBe(2);
   });
 
-  it('Q8: a CREDITED message whose paid total became ₹0 (RETURNED after queuing) is never sent — FAILED with the plain reason, listed', async () => {
+  itTwoConnections('Q8: a CREDITED message whose paid total became ₹0 (RETURNED after queuing) is never sent — FAILED with the plain reason, listed', async () => {
     const w = await tenant();
     const a = await w.redeem([5_000n]);
     const e = await svc.createExport(w.gifsy, w.campaign.id, {});
@@ -724,7 +732,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     expect((await msgs.listUnsent(w.gifsy, w.campaign.id)).items).toEqual([expect.objectContaining({ messageId: m.id, kind: 'CREDITED', error: 'nothing is paid any more (bank return after queuing)' })]);
   });
 
-  it('Q8: "paid after the credited message" is measured against the SENT time — a card paid while it was still queued is in its total', async () => {
+  itTwoConnections('Q8: "paid after the credited message" is measured against the SENT time — a card paid while it was still queued is in its total', async () => {
     const w = await tenant();
     const b = await w.redeem([1_000n, 2_000n]);
     const e1 = await svc.createExport(w.gifsy, w.campaign.id, {});
@@ -777,7 +785,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     }
   });
 
-  it('Q10: a failing "voided outside scratch" check is shown in the import result (not log-only)', async () => {
+  itTwoConnections('Q10: a failing "voided outside scratch" check is shown in the import result (not log-only)', async () => {
     const w = await tenant();
     await w.redeem([5_000n]);
     const e = await svc.createExport(w.gifsy, w.campaign.id, {});
@@ -795,7 +803,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     }
   });
 
-  it('Q6: a failed part names its part number, every row, and the problem card with the exact reason (structured)', async () => {
+  itTwoConnections('Q6: a failed part names its part number, every row, and the problem card with the exact reason (structured)', async () => {
     const w = await tenant();
     const reds = [await w.redeem([1_000n]), await w.redeem([2_000n])];
     const e = await svc.createExport(w.gifsy, w.campaign.id, {});
@@ -830,7 +838,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     }
   });
 
-  it('tenant isolation: an assumed Gifsy admin of ANOTHER brand can’t see or touch this campaign, file, outlet or message', async () => {
+  itTwoConnections('tenant isolation: an assumed Gifsy admin of ANOTHER brand can’t see or touch this campaign, file, outlet or message', async () => {
     const a = await tenant();
     const b = await tenant();
     const x = await a.redeem([5_000n]);
@@ -856,7 +864,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
 
   // ── Background apply (owner 2026-12-03): the REAL Downloads engine, EXPORTS_RUNNER=inline ─────────────────────────
 
-  it('background: confirm = 202 body → the inline worker applies in parts → progress DONE → result workbook (Summary / Applied / Not applied)', async () => {
+  itTwoConnections('background: confirm = 202 body → the inline worker applies in parts → progress DONE → result workbook (Summary / Applied / Not applied)', async () => {
     const w = await tenant();
     const r1 = await w.redeem([1_000n]);
     const r2 = await w.redeem([2_000n]);
@@ -892,7 +900,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     }
   });
 
-  it('background: the generic exports path can never start an apply — forged params, a used ticket, another admin, an expired ticket ⇒ refused, nothing applied', async () => {
+  itTwoConnections('background: the generic exports path can never start an apply — forged params, a used ticket, another admin, an expired ticket ⇒ refused, nothing applied', async () => {
     const w = await tenant();
     await w.redeem([1_000n]);
     const e = await svc.createExport(w.gifsy, w.campaign.id, {});
@@ -935,7 +943,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     expect(await prisma.auditLog.count({ where: { entityType: 'ScratchCard', metadata: { path: ['campaignId'], equals: w.campaign.id } } })).toBe(1);
   });
 
-  it('background: while an apply is queued the page re-attaches (overview.activeImport + progress QUEUED) and a 2nd Apply is a plain 409', async () => {
+  itTwoConnections('background: while an apply is queued the page re-attaches (overview.activeImport + progress QUEUED) and a 2nd Apply is a plain 409', async () => {
     const w = await tenant();
     await w.redeem([1_000n]);
     await w.redeem([2_000n]);
@@ -963,7 +971,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     expect((await bg.confirmAndRun(w.gifsy, w.campaign.id, f2, p2.fileSha256)).paid).toBe(1);
   });
 
-  it('background: the claim taken over between parts ⇒ the run stops cleanly (rest listed, STOPPED); the same file again applies only the rest', async () => {
+  itTwoConnections('background: the claim taken over between parts ⇒ the run stops cleanly (rest listed, STOPPED); the same file again applies only the rest', async () => {
     const w = await tenant();
     const reds = [await w.redeem([1_000n]), await w.redeem([2_000n]), await w.redeem([3_000n])];
     const e = await svc.createExport(w.gifsy, w.campaign.id, {});
@@ -1019,7 +1027,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
   const nv = (t: { newValues: unknown }) => (t.newValues ?? {}) as Record<string, unknown>;
   const paidCount = (campaignId: string) => prisma.scratchCard.count({ where: { campaignId, payoutStatus: 'PAID' } });
 
-  it('A: a first start > 60 min after the confirm is refused (NOT_STARTED, nothing applied) — a superseding FAILED file can never be turned PAID; a QUEUED apply blocks a 2nd confirm for the whole window; a NOT_STARTED ticket is never bindable', async () => {
+  itTwoConnections('A: a first start > 60 min after the confirm is refused (NOT_STARTED, nothing applied) — a superseding FAILED file can never be turned PAID; a QUEUED apply blocks a 2nd confirm for the whole window; a NOT_STARTED ticket is never bindable', async () => {
     const { w, reds, rows, file, p } = await paidFileOf(1);
     const card = reds[0].cards[0];
     const kick = jest.spyOn(bg.runner, 'kick').mockResolvedValue('inline'); // queued — the worker does not start yet
@@ -1075,7 +1083,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     expect(await paidCount(w.campaign.id)).toBe(0);
   });
 
-  it('B: a retry after the apply finished (DONE) never re-applies — it rebuilds the same report from what this confirm applied', async () => {
+  itTwoConnections('B: a retry after the apply finished (DONE) never re-applies — it rebuilds the same report from what this confirm applied', async () => {
     const { w, file, p } = await paidFileOf(3);
     svc.importPartSize = 2;
     let first: Awaited<ReturnType<typeof confirmAndRun>>;
@@ -1102,7 +1110,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     expect(await svc.importProgress(w.gifsy, w.campaign.id, first.importId)).toMatchObject({ state: 'DONE', applied: 3, error: null, result: expect.objectContaining({ paid: 3 }) });
   });
 
-  it('F + B: a shutdown between parts ends STOPPED cleanly; a crashed run (ticket RUNNING) RESUMES — rows it applied before count as "applied by this confirm", never "already done"', async () => {
+  itTwoConnections('F + B: a shutdown between parts ends STOPPED cleanly; a crashed run (ticket RUNNING) RESUMES — rows it applied before count as "applied by this confirm", never "already done"', async () => {
     const { w, file, p } = await paidFileOf(3);
     const orig = hook.onPaid.bind(hook);
     let stopAtPart1 = true;
@@ -1155,7 +1163,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     expect(await prisma.auditLog.count({ where: { entityType: 'ScratchCard', metadata: { path: ['campaignId'], equals: w.campaign.id } } })).toBe(3);
   });
 
-  it('C: a takeover that finds the import lock still held ends with "another run is still applying" — never "nothing was applied"', async () => {
+  itTwoConnections('C: a takeover that finds the import lock still held ends with "another run is still applying" — never "nothing was applied"', async () => {
     const { w, file, p } = await paidFileOf(1);
     const kick = jest.spyOn(bg.runner, 'kick').mockResolvedValue('inline');
     let q: Awaited<ReturnType<typeof svc.importConfirm>>;
@@ -1197,7 +1205,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     expect(pr.error).not.toMatch(/nothing/i);
   });
 
-  it('C: an error after saved parts ends STOPPED (never NOT_STARTED) with a reason that keeps the saved parts', async () => {
+  itTwoConnections('C: an error after saved parts ends STOPPED (never NOT_STARTED) with a reason that keeps the saved parts', async () => {
     const { w, file, p } = await paidFileOf(2);
     const boom = jest.spyOn(svc as unknown as { resultBody: () => never }, 'resultBody').mockImplementationOnce(() => {
       throw new Error('simulated crash after the parts');
@@ -1219,7 +1227,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     expect(pr.error).not.toMatch(/nothing/i);
   });
 
-  it('K: a requester who is no longer an active Gifsy admin when the run starts is refused — nothing applied', async () => {
+  itTwoConnections('K: a requester who is no longer an active Gifsy admin when the run starts is refused — nothing applied', async () => {
     const { w, file, p } = await paidFileOf(1);
     const kick = jest.spyOn(bg.runner, 'kick').mockResolvedValue('inline');
     let q: Awaited<ReturnType<typeof svc.importConfirm>>;
@@ -1240,7 +1248,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     expect(await paidCount(w.campaign.id)).toBe(0);
   });
 
-  it('E: the time budget nearly used ⇒ the run stops cleanly BETWEEN parts (STOPPED, rest listed); the same file again applies the rest', async () => {
+  itTwoConnections('E: the time budget nearly used ⇒ the run stops cleanly BETWEEN parts (STOPPED, rest listed); the same file again applies the rest', async () => {
     const { w, file, p } = await paidFileOf(3);
     svc.importPartSize = 1;
     const orig = hook.onPaid.bind(hook);
@@ -1298,7 +1306,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     }
   };
 
-  it('re-check 1 + 5: a crashed run never resumes on top of a NEWER file — a newer confirm is refused while it may still resume; after the 60-min window the newer file applies and the old request, reclaimed later, ends STOPPED with nothing more applied', async () => {
+  itTwoConnections('re-check 1 + 5: a crashed run never resumes on top of a NEWER file — a newer confirm is refused while it may still resume; after the 60-min window the newer file applies and the old request, reclaimed later, ends STOPPED with nothing more applied', async () => {
     const w = await tenant();
     const reds = [await w.redeem([1_000n]), await w.redeem([2_000n]), await w.redeem([3_000n]), await w.redeem([4_000n])];
     const [c1, c2, c3, c4] = reds.map((r) => r.cards[0]);
@@ -1364,7 +1372,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     expect(await svc.importProgress(w.gifsy, w.campaign.id, qA.importId)).toMatchObject({ state: 'STOPPED', finished: true, applied: 1, error: PAYOUT_APPLY_RESUME_REFUSED_MESSAGE });
   });
 
-  it('re-check 1: a crashed run reclaimed after its 60-min window (no newer file) is not resumed either — STOPPED, nothing more applied', async () => {
+  itTwoConnections('re-check 1: a crashed run reclaimed after its 60-min window (no newer file) is not resumed either — STOPPED, nothing more applied', async () => {
     const { w, file, p } = await paidFileOf(2);
     const q = await applyPart1Only(w.gifsy, w.campaign.id, file, p.fileSha256);
     expect(await paidCount(w.campaign.id)).toBe(1);
@@ -1380,7 +1388,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     expect(await paidCount(w.campaign.id)).toBe(2);
   });
 
-  it('re-check 2: the time budget / a shutdown is checked BEFORE the first part — nothing applied, NOT_STARTED with the plain reason', async () => {
+  itTwoConnections('re-check 2: the time budget / a shutdown is checked BEFORE the first part — nothing applied, NOT_STARTED with the plain reason', async () => {
     const a = await paidFileOf(2);
     svc.runBudgetMs = 0;
     svc.runStopReserveMs = 1;
@@ -1417,7 +1425,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     expect(await paidCount(b.w.campaign.id)).toBe(0);
   });
 
-  it('I: a CREDITED message blocked at ₹0 releases the redemption’s claim — a later re-payment queues it once and it is sent with the paid total', async () => {
+  itTwoConnections('I: a CREDITED message blocked at ₹0 releases the redemption’s claim — a later re-payment queues it once and it is sent with the paid total', async () => {
     const w = await tenant();
     const a = await w.redeem([5_000n]);
     const e = await svc.createExport(w.gifsy, w.campaign.id, {});
@@ -1441,7 +1449,7 @@ d(`Scratch payouts × real Postgres (B2) [${MODE ?? 'skipped'}]`, () => {
     expect((await prisma.scratchRedemption.findUniqueOrThrow({ where: { id: a.redemption.id } })).creditedNotifiedAt).not.toBeNull();
   });
 
-  it('UTR history: a returned UTR overwritten by a later correction can never pay the card again', async () => {
+  itTwoConnections('UTR history: a returned UTR overwritten by a later correction can never pay the card again', async () => {
     const w = await tenant();
     const a = await w.redeem([5_000n]);
     const e1 = await svc.createExport(w.gifsy, w.campaign.id, {});

@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * lib/visibility-guide — the API client's URLs / bodies / 409 detection and the editor's pure helpers

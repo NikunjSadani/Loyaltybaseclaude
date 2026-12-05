@@ -19,13 +19,19 @@ import { PrismaService } from '../src/prisma/prisma.service';
 import { ScratchMessengerService } from '../src/scratch/redeem/scratch-messenger.service';
 import { ScratchApprovalsService } from '../src/scratch/approvals/scratch-approvals.service';
 import type { JwtPayload } from '../src/common/decorators/current-user.decorator';
-import { DisposableDb, disposableMode, startDisposableDb } from './support/disposable-postgres';
+import { DisposableDb, disposableMode, serverOnly, startDisposableDb } from './support/disposable-postgres';
 
 jest.setTimeout(300_000);
 
 const MODE = disposableMode();
 const d = MODE ? describe : describe.skip;
-const itServer = MODE === 'server' ? it : it.skip;
+const itServer = serverOnly(MODE, 'a true race / storm needs parallel sessions — PGlite runs one serialised session, so it would prove nothing');
+/**
+ * importConfirm holds the per-campaign advisory lock in a transaction on ITS OWN connection while the parts run in
+ * their own transactions on OTHER connections (ScratchApprovalsService.importConfirm → applyImport). PGlite has ONE
+ * connection, so the parts wait for the lock holder forever — a deadlock of the harness, not of the product.
+ */
+const itTwoConnections = serverOnly(MODE, 'the import holds its lock transaction on one connection while its parts run on others');
 const rid = () => randomBytes(4).toString('hex');
 
 d(`Scratch approvals × real Postgres (B1) [${MODE ?? 'skipped'}]`, () => {
@@ -234,7 +240,7 @@ d(`Scratch approvals × real Postgres (B1) [${MODE ?? 'skipped'}]`, () => {
     expect(approved.items.map((i) => i.cardId)).toEqual([r1.cards[0].id]);
   });
 
-  it('Excel round trip: export → fill Decision → preview → confirm; sheet amounts ignored; every skipped row listed', async () => {
+  itTwoConnections('Excel round trip: export → fill Decision → preview → confirm; sheet amounts ignored; every skipped row listed', async () => {
     const w = await tenant();
     const r1 = await w.redeem([5_000n, 6_000n]);
     const r2 = await w.redeem([7_000n], false);
@@ -335,7 +341,7 @@ d(`Scratch approvals × real Postgres (B1) [${MODE ?? 'skipped'}]`, () => {
     expect((await prisma.scratchCard.findUniqueOrThrow({ where: { id: r1.cards[0].id } })).approvalStatus).toBe('PENDING');
   });
 
-  it('import in parts: every part applied in its own transaction; one "approved" message per redemption; totals on the record', async () => {
+  itTwoConnections('import in parts: every part applied in its own transaction; one "approved" message per redemption; totals on the record', async () => {
     const w = await tenant();
     const reds: Awaited<ReturnType<typeof w.redeem>>[] = [];
     for (let i = 0; i < 5; i++) reds.push(await w.redeem([1_000n, 2_000n]));
@@ -405,7 +411,7 @@ d(`Scratch approvals × real Postgres (B1) [${MODE ?? 'skipped'}]`, () => {
     expect(await prisma.auditLog.count({ where: { entityType: 'ScratchCard', entityId: { in: reds.flatMap((r) => r.cards.map((c) => c.id)) } } })).toBe(12);
   });
 
-  it('screen lists are capped (counts complete); the full not-applied list is an Excel; record + audit agree', async () => {
+  itTwoConnections('screen lists are capped (counts complete); the full not-applied list is an Excel; record + audit agree', async () => {
     const w = await tenant();
     const r1 = await w.redeem([1_000n]);
     const blanks = Array.from({ length: 205 }, (_, i) => ({ cardNumber: `PL-BLANK${i}`, ref: 'SC-X', decision: '' }));

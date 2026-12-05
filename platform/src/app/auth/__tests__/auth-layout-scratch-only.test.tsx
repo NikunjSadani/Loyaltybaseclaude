@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Sign-in brand panel wording (plan §2 "F-a", owner-approved PLATFORM-WIDE 2026-11-30).
  *

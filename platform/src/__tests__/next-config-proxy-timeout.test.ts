@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * The /api/* → backend rewrite is proxied by Next with a 30 s default limit (next/dist/server/lib/router-utils/

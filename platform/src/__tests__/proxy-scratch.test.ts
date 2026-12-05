@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Scratch-card module — edge proxy touch points (design §7.3, ⚠️ platform-wide, owner-approved D25-1 / D25-2):
  *   - `/sc/*` (outlet microsite) and `/api/public/scratch/*` (its public API) bypass the auth gate;

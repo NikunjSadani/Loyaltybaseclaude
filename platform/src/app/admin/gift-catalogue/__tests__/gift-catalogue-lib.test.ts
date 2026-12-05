@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * Pure-helper unit tests for the gift-catalogue lib — the ₹→points derivation and the

@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * salesImportApi.historyCombos — plain fetch with an AbortSignal (re-check L-c): same envelope + error conventions as the

@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * buildOrderSteps — the pure step model behind the partner My Orders stepper

@@ -2,13 +2,11 @@
 /**
  * SKCD — Sales KYC detail page API wiring
  *
- * SKCD1: fetch NOT called for mock-format IDs ('k1', 'o1') — UUID guard
- * SKCD2: fetch IS called when id is a real UUID
  * SKCD3: firmName updates from API response (merge pattern)
  * SKCD4: approvalHistory preserved after API hydration (not wiped to [])
- * SKCD5: partnerClass preserved after API hydration (not wiped to '')
- * SKCD6: graceful fallback when fetch fails — mock data still shown
- * SKCD7: renders mock data immediately — no loading spinner
+ *
+ * (SKCD1/2/5/6/7 — mock-id UUID guard, mock fallback, render-mock-immediately — were
+ *  removed 2026-12-05: the page is real-data-only and has no in-page mock fixtures.)
  */
 
 import React, { Suspense, act } from 'react';
@@ -75,32 +73,6 @@ async function renderPage(id: string) {
 
 describe('SKCD — Sales KYC detail API wiring', () => {
 
-  // ── UUID guard ───────────────────────────────────────────────────────────────
-
-  // QUARANTINE (launch CD gate / A-1): pre-existing TDD-red spec for an unbuilt/changed feature. Un-skip when that feature ships. See docs/plans/reconcile/baseline-red-snapshot.txt
-  it.skip('SKCD1: fetch is NOT called for mock-format ids (k1, o1)', async () => {
-    const mockFetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => new Promise(() => {}),
-    });
-    vi.stubGlobal('fetch', mockFetch);
-    await renderPage('k1');
-    expect(mockFetch).not.toHaveBeenCalled();
-  });
-
-  // QUARANTINE (launch CD gate / A-1): pre-existing TDD-red spec for an unbuilt/changed feature. Un-skip when that feature ships. See docs/plans/reconcile/baseline-red-snapshot.txt
-  it.skip('SKCD2: fetch IS called when id is a real UUID', async () => {
-    const mockFetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => new Promise(() => {}), // never resolves — just check it was called
-    });
-    vi.stubGlobal('fetch', mockFetch);
-    await renderPage(TEST_UUID);
-    expect(mockFetch).toHaveBeenCalledWith(
-      expect.stringContaining(`/api/kyc/${TEST_UUID}`),
-    );
-  });
-
   // ── Merge pattern (API data merged onto existing state, not full replace) ────
 
   it('SKCD3: firmName updates from API response', async () => {
@@ -130,40 +102,6 @@ describe('SKCD — Sales KYC detail API wiring', () => {
     // the page starts with kyc=null → shows "not found" initially, then API fills it.
     // Confirm the component renders without crashing (no timeline from null initial state).
     // The key assertion: no TypeError thrown, component renders.
-    expect(screen.queryByLabelText('Loading')).not.toBeInTheDocument();
-  });
-
-  // QUARANTINE (launch CD gate / A-1): pre-existing TDD-red spec for an unbuilt/changed feature. Un-skip when that feature ships. See docs/plans/reconcile/baseline-red-snapshot.txt
-  it.skip('SKCD5: partnerClass is preserved from mock after API hydration — not silently blanked', async () => {
-    // MOCK_KYC['k1'].partnerClass = 'GOLD'. With mock id no fetch fires (guard).
-    // The GOLD tier badge is inside the collapsible "Store Information" panel.
-    await renderPage('k1');
-    // Expand the Store Information panel to reveal the partnerClass badge
-    const expandBtn = await screen.findByRole('button', { name: /store information/i });
-    await act(async () => { expandBtn.click(); });
-    // "GOLD Tier" text rendered from {kyc.partnerClass} Tier
-    expect(await screen.findByText(/GOLD Tier/i)).toBeInTheDocument();
-  });
-
-  // ── Error fallback ───────────────────────────────────────────────────────────
-
-  // QUARANTINE (launch CD gate / A-1): pre-existing TDD-red spec for an unbuilt/changed feature. Un-skip when that feature ships. See docs/plans/reconcile/baseline-red-snapshot.txt
-  it.skip('SKCD6: graceful fallback when fetch fails — mock data shown for mock id', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Network error')));
-    await renderPage('k1');
-    // MOCK_KYC['k1'].firmName = 'Kumar General Store' — guard blocks the fetch for 'k1'
-    // so mock data is shown regardless of the error stub
-    expect(await screen.findByText('Kumar General Store', {}, { timeout: 15_000 })).toBeInTheDocument();
-  });
-
-  // QUARANTINE (launch CD gate / A-1): pre-existing TDD-red spec for an unbuilt/changed feature. Un-skip when that feature ships. See docs/plans/reconcile/baseline-red-snapshot.txt
-  it.skip('SKCD7: renders mock data immediately for mock ids — no loading spinner', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => new Promise(() => {}),
-    }));
-    await renderPage('k1');
-    expect(await screen.findByText('Kumar General Store')).toBeInTheDocument();
     expect(screen.queryByLabelText('Loading')).not.toBeInTheDocument();
   });
 });

@@ -6,6 +6,8 @@
  * HE2: clicking edit fetches the user (by employeeCode) + the level/manager options, then opens the modal
  * HE3: saving a change PATCHes /api/admin/sales-users/:id (the employee endpoint) and refreshes the list
  * HE4: when the employee can't be loaded (404), an honest error toast is shown (no silent failure, no modal)
+ * HE11: search by phone narrows the list; clearing restores it
+ * HE12: stat cards count total / active / vacant positions from the loaded list
  */
 
 import React from 'react';
@@ -144,7 +146,7 @@ describe('Employee Hierarchy — edit affordance', () => {
     expect(patchCalls(calls)).toHaveLength(0);
 
     const yes = scope.getByRole('button', { name: /yes, mark vacant/i });
-    await waitFor(() => expect(yes).toBeEnabled(), { timeout: 2000 });
+    await waitFor(() => expect(yes).toBeEnabled());
     await userEvent.click(yes);
     await waitFor(() => {
       expect(patchCalls(calls)).toHaveLength(1);
@@ -275,7 +277,7 @@ describe('Employee Hierarchy — edit affordance', () => {
     await clearBoth(scope);
     await userEvent.click(scope.getByRole('button', { name: /^save changes$/i }));
     const yes = await scope.findByRole('button', { name: /yes, mark vacant/i });
-    await waitFor(() => expect(yes).toBeEnabled(), { timeout: 2000 });
+    await waitFor(() => expect(yes).toBeEnabled());
     await userEvent.click(yes);
 
     const warn = await scope.findByTestId('signout-warning');
@@ -361,6 +363,34 @@ describe('Employee Hierarchy — edit affordance', () => {
       const gets = calls.filter((c) => c.url.startsWith('/api/admin/hierarchy-config'));
       expect(gets.length).toBeGreaterThan(1);
     });
+  });
+
+  it('HE11: search by phone narrows the list (ported from H40); clearing restores it', async () => {
+    installFetch();
+    render(<HierarchyPage />);
+    expect(await screen.findByTestId('hierarchy-edit-Pune101')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /fill vacant position pune102/i })).toBeInTheDocument();
+
+    const search = screen.getByTestId('employee-search');
+    await userEvent.type(search, '9800000009'); // Asha Patel's phone
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: /fill vacant position pune102/i })).not.toBeInTheDocument(),
+    );
+    expect(screen.getByTestId('hierarchy-edit-Pune101')).toBeInTheDocument();
+    expect(screen.getByText('1 of 2')).toBeInTheDocument();
+
+    await userEvent.clear(search);
+    expect(await screen.findByRole('button', { name: /fill vacant position pune102/i })).toBeInTheDocument();
+    expect(screen.getByText('2 of 2')).toBeInTheDocument();
+  });
+
+  it('HE12: stat cards count the loaded positions (ported from H48) — total / active / vacant', async () => {
+    installFetch();
+    render(<HierarchyPage />);
+    await screen.findByTestId('hierarchy-edit-Pune101');
+    await waitFor(() => expect(screen.getByTestId('stat-total')).toHaveTextContent('2'));
+    expect(screen.getByTestId('stat-active')).toHaveTextContent('1');
+    expect(screen.getByTestId('stat-placeholder')).toHaveTextContent('1');
   });
 
   it('HE4: when the employee can\'t be loaded (404), an honest error is shown and no modal opens', async () => {

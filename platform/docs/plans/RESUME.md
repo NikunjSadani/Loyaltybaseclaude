@@ -168,6 +168,14 @@ Everything listed here on 2026-11-24 (delivery address on the fulfilment sheet e
 The committed pre-push hook (`.githooks/pre-push`, enable once with `bash scripts/setup-hooks.sh`) runs the full gates on
 any code push. Gates do not boot the DI container — the staging deploy health check is the boot test.
 
+**Pre-release real-Postgres DB tests (2026-12-05):** the `api/test/*.e2e-spec.ts` suites (wallet reversal engine, refresh
+race, OTP claim, sales apply jobs/apply, scratch module) — the only real-DB proofs of locking on money + auth paths —
+never run per push. They run **before every prod release**: `deploy.yml` calls `pre-release-db-tests.yml` as a REQUIRED
+job (throw-away Postgres 15 container on the runner, real parallel connections; no secrets, no GCP); also dispatchable
+alone. Locally: `cd api && npm run test:db` (one suite: `npm run test:db -- scratch-draw`) — PGlite unless
+`WRE_PG_ADMIN_URL` points at a throw-away local server; on PGlite every case needing parallel connections is SKIPPED with
+its reason printed (not concurrency evidence). `skip_db_tests` on the prod dispatch is for emergencies only.
+
 **Staging:** push to `develop` → `deploy-staging.yml`: tests (`needs: test` — a RED suite silently skips the deploy) →
 preflight (`SALES_IMPORT_DRAIN_SECRET_STAGING` exists) → build → `gifsy-migrate-staging` → Sales Import + Downloads
 worker jobs → jobsExecutor grant → API (1 GiB) → frontend. "Pushed" ≠ "deployed": verify the serving image (§7).
@@ -185,7 +193,7 @@ worker jobs → jobsExecutor grant → API (1 GiB) → frontend. "Pushed" ≠ "d
    push to `main` never deploys. ⚠️ **Never "Re-run" an older run** — it redeploys THAT run's old commit (2026-11-19:
    a re-run put `71df01f7` on prod for ~1 h). Before the deploy: pause `voucher-dispersal-drain-prod` and ask that no
    sales file is applied; resume the scheduler after verification.
-   Order: CI tests → (approve) → **PREFLIGHT** (metadata-only: `HUBBLE_CLIENT_ID`, `HUBBLE_CLIENT_SECRET`,
+   Order: CI tests + pre-release DB tests (in parallel, both required) → (approve) → **PREFLIGHT** (metadata-only: `HUBBLE_CLIENT_ID`, `HUBBLE_CLIENT_SECRET`,
    `HUBBLE_WEBHOOK_SECRET`, `SALES_IMPORT_DRAIN_SECRET` must exist with an ENABLED version — else stop, prod untouched)
    → build → `gifsy-migrate` → `gifsy-sales-import` + `gifsy-exports` jobs → jobsExecutor grant → API (1 GiB, min 1) →
    frontend → health check.
@@ -375,6 +383,12 @@ Detailed runbooks: [`runbooks/PROD-CUTOVER-RECORD.md`](runbooks/PROD-CUTOVER-REC
   disposable test databases** (e.g. the WP7 reversal-engine concurrency suite via `WRE_PG_ADMIN_URL`). Prod and staging
   are Cloud SQL PostgreSQL 15 on `gifsy-db`; never point tests at them.
 - Never hardcode a future date in a test; compute relative to `new Date()`.
+- **Test clean-up (2026-12-05):** logic-only platform tests (no render/DOM/localStorage) start with
+  `// @vitest-environment node` as the FIRST line — skips jsdom setup per file. `platform/vitest.setup.ts` guards its DOM
+  patches (`hasDom`), so node-env files are safe; keep the pragma only if the file passes unchanged under node. The A-1
+  quarantine (`describe.skip`/`it.skip` on mock-era specs) is cleared — no skipped specs remain; don't add new skips.
+  Dead frontend modules + their tests were deleted (messaging lives in the backend `api/src/notifications/`). Debounce /
+  loading-delay checks use fake timers, never real sleeps. `*.snap` is pinned `eol=lf` in `.gitattributes`.
 
 ## 9. Reference
 

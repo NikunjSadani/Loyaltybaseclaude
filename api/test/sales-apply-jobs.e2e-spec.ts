@@ -6,25 +6,30 @@
  *   - a month marked DONE inside a transaction that then rolls back stays RUNNING (DONE commits only with the write);
  *   - the timestamps are UTC (SQL_NOW_UTC) — a fresh RUNNING job is not "stale".
  *
- * Runs under `npm run test:e2e` ONLY when DATABASE_URL is set AND SALES_IMPORT_E2E=1, and refuses staging / prod. Every
- * table lives in a throw-away SCHEMA created from the migration file and dropped in afterAll — nothing else is touched.
+ * Runs on the DISPOSABLE harness (test/support/disposable-postgres.ts — `npm run test:db`, or WRE_PG_ADMIN_URL /
+ * WRE_PG_EMBEDDED=pglite): a brand-new database with EVERY migration applied (so the real migration chain incl.
+ * 20261118170000_sales_apply_jobs is what runs), dropped at the end. Never DATABASE_URL, never a shared DB.
+ * (Redesigned 2026-12-05: the old `?schema=` URL trick is ignored by the Prisma 7 pg driver adapter, so the tables
+ * landed in `public` → "relation already exists".)
  */
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ConflictException } from '@nestjs/common';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { SalesApplyJobsService } from '../src/sales-import/apply/sales-apply-jobs.service';
 import type { JwtPayload } from '../src/common/decorators/current-user.decorator';
+import { DisposableDb, disposableMode, serverOnly, startDisposableDb } from './support/disposable-postgres';
 
-const enabled = !!process.env.DATABASE_URL && process.env.SALES_IMPORT_E2E === '1';
-const d = enabled ? describe : describe.skip;
-const SCHEMA = `e2e_apply_jobs_${randomUUID().slice(0, 8)}`;
+jest.setTimeout(180_000);
+const MODE = disposableMode();
+const d = MODE ? describe : describe.skip;
+const itServer = serverOnly(MODE, 'two claimNext() calls must overlap on separate connections to prove FOR UPDATE SKIP LOCKED');
+const TENANT = `t-e2e-apply-jobs-${randomUUID().slice(0, 8)}`;
 
-d('SalesApplyJobsService × real Postgres', () => {
+d(`SalesApplyJobsService × real Postgres [${MODE ?? 'skipped'}]`, () => {
+  let db: DisposableDb;
   let prisma: PrismaService;
   let svc: SalesApplyJobsService;
-  const user: JwtPayload = { sub: 'u1', role: 'CLIENT_ADMIN', clientId: `t-${SCHEMA}`, phone: '', name: 'Asha' };
+  const user: JwtPayload = { sub: 'u1', role: 'CLIENT_ADMIN', clientId: TENANT, phone: '', name: 'Asha' };
   const apply = {
     precheckApply: jest.fn(async (_u: unknown, _i: unknown, b: { months: string[] }) => [...b.months].sort()),
     precheckRecalculate: jest.fn(async () => undefined),
@@ -33,25 +38,14 @@ d('SalesApplyJobsService × real Postgres', () => {
   };
 
   beforeAll(async () => {
-    const url = new URL(process.env.DATABASE_URL!);
-    const admin = new PrismaService();
-    const [{ db }] = await admin.$queryRaw<Array<{ db: string }>>`SELECT current_database() AS db`;
-    if (/prod|staging/i.test(db)) throw new Error(`Refusing to run against ${db}`);
-    await admin.$executeRawUnsafe(`CREATE SCHEMA "${SCHEMA}"`);
-    await admin.$disconnect();
-    url.searchParams.set('schema', SCHEMA);
-    process.env.DATABASE_URL = url.toString();
-    prisma = new PrismaService();
-    const sql = readFileSync(join(__dirname, '..', 'prisma', 'migrations', '20261118170000_sales_apply_jobs', 'migration.sql'), 'utf8')
-      .split('\n').filter((l) => !l.trim().startsWith('--')).join('\n');
-    for (const stmt of sql.split(';').map((s) => s.trim()).filter(Boolean)) await prisma.$executeRawUnsafe(stmt);
+    db = await startDisposableDb({ poolSize: 10 });
+    prisma = db.prisma() as unknown as PrismaService;
     svc = new SalesApplyJobsService(prisma, apply as never);
+    console.log(`[apply-jobs] ${db.mode} database ${db.databaseName}: ${db.migrationsApplied} migrations applied`);
   });
 
   afterAll(async () => {
-    if (!prisma) return;
-    await prisma.$executeRawUnsafe(`DROP SCHEMA "${SCHEMA}" CASCADE`);
-    await prisma.$disconnect();
+    if (db) await db.dispose();
   });
 
   it('one active job per tenant × month: a second → 409 naming who; a finished month frees it', async () => {
@@ -59,18 +53,31 @@ d('SalesApplyJobsService × real Postgres', () => {
     expect(a.job.months.map((m) => m.status)).toEqual(['QUEUED', 'QUEUED']);
     await expect(svc.enqueueApply({ ...user, name: 'Ravi' }, 'imp2', { months: ['2026-11'], expectedDefinitionsHash: 'h', processingVersion: 1, requestId: 'req-real-0002' }))
       .rejects.toThrow(ConflictException);
-    // the same click resent → the same job, nothing new
-    expect((await svc.enqueueApply(user, 'imp1', { months: ['2026-10'], expectedDefinitionsHash: 'h', processingVersion: 1, requestId: 'req-real-0001' })).job.id).toBe(a.job.id);
+    // the same click resent (SAME import + months) → the same job, nothing new
+    expect((await svc.enqueueApply(user, 'imp1', { months: ['2026-10', '2026-11'], expectedDefinitionsHash: 'h', processingVersion: 1, requestId: 'req-real-0001' })).job.id).toBe(a.job.id);
+    // …but that request id resent for DIFFERENT months is refused, never mapped to the old job (A-L5,
+    // SalesApplyJobsService.assertSameRequest — this line used to resend ['2026-10'] alone, written before A-L5)
+    await expect(svc.enqueueApply(user, 'imp1', { months: ['2026-10'], expectedDefinitionsHash: 'h', processingVersion: 1, requestId: 'req-real-0001' }))
+      .rejects.toThrow(/already used for a different apply/);
     await prisma.$executeRawUnsafe(`UPDATE "sales_apply_job_months" SET "status" = 'DONE' WHERE "jobId" = '${a.job.id}'`);
     const b = await svc.enqueueApply(user, 'imp2', { months: ['2026-11'], expectedDefinitionsHash: 'h', processingVersion: 1, requestId: 'req-real-0003' });
     expect(b.job.status).toBe('QUEUED');
   });
 
-  it('two concurrent claims never take the same job; a fresh RUNNING job is not stale (UTC timestamps)', async () => {
+  itServer('two concurrent claims never take the same job; a fresh RUNNING job is not stale (UTC timestamps)', async () => {
     await prisma.$executeRawUnsafe(`DELETE FROM "sales_apply_jobs"`);
     await svc.enqueueApply(user, 'imp1', { months: ['2026-09'], expectedDefinitionsHash: 'h', processingVersion: 1, requestId: 'req-real-0004' });
     const [x, y] = await Promise.all([svc.claimNext(), svc.claimNext()]);
     expect([x, y].filter(Boolean)).toHaveLength(1);
+    expect(await svc.claimNext()).toBeNull();
+    expect(await svc.hasClaimable()).toBe(false);
+  });
+
+  // The serial half of the case above (runs everywhere): one claim takes the job; a fresh RUNNING job is not stale.
+  it('one claim takes the job; nothing else is claimable while it is fresh (UTC timestamps)', async () => {
+    await prisma.$executeRawUnsafe(`DELETE FROM "sales_apply_jobs"`);
+    await svc.enqueueApply(user, 'imp1', { months: ['2026-09'], expectedDefinitionsHash: 'h', processingVersion: 1, requestId: 'req-real-0004s' });
+    expect(await svc.claimNext()).not.toBeNull();
     expect(await svc.claimNext()).toBeNull();
     expect(await svc.hasClaimable()).toBe(false);
   });

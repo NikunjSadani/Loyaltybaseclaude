@@ -11,17 +11,16 @@
  *  B. Cross-wave 194R ⇄ disbursal reconciliation — a tenant holding BOTH a PLATFORM and
  *     a VENDOR gift, with RETURNED + CANCELLED noise, sums value on the DELIVERED basis
  *     ONLY (== 194R Source-2), grouping platform + vendor separately but into one total.
- *  C. GAP — channel-appropriate required fields: a DIGITAL_VOUCHER order can currently
- *     reach DELIVERED with NO voucher code (no server-side guard). Documented + a skipped
- *     assertion of the desired behaviour.
- *  D. GAP — GiftCategory delete guard is incomplete: it checks child categories + gift
- *     masters but NOT RewardCatalog rows linked via giftCategoryId (vendor items have no
- *     master), and the FK is ON DELETE SET NULL → deleting silently strips the shared-
- *     taxonomy link from live vendor catalogue rows. Documented + a skipped assertion.
+ *  C. BUG-1 (was a GAP, now FIXED) — channel-appropriate required fields: a DIGITAL_VOUCHER
+ *     order must not reach DELIVERED with NO voucher code. Regression-locked below.
+ *  D. BUG-2 (was a GAP, now FIXED) — the GiftCategory delete guard also checks RewardCatalog
+ *     rows linked via giftCategoryId (vendor items have no master; the FK is ON DELETE SET
+ *     NULL, so a delete used to silently strip the taxonomy link). Regression-locked below.
  *  E. Transition state-machine terminality — DELIVERED→PROCESSING is rejected (a
  *     terminal/backwards edge the edge-map must never allow).
  *
- * Known-bug cases are marked it.skip + `// BUG:` and listed in the audit report.
+ * No case is skipped: the known bugs this audit found (BUG-1, BUG-2) are fixed and each is a
+ * live regression test below.
  */
 import { Test, TestingModule } from '@nestjs/testing';
 import { BadRequestException } from '@nestjs/common';

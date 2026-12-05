@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * §A-DOMAIN Phase 2 — tenant-routing-cache tests.
  *

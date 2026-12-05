@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * §A-DOMAIN "P5" — the reduced CLIENT_REGISTRY + DEFAULT_CLIENT_CONFIG contract.
  *

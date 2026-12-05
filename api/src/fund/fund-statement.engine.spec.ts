@@ -637,23 +637,34 @@ describe('fund sources — mapping the source records', () => {
       }
     });
 
-    it('N7: realistic volume — 2,000 recovery rows × 50,000 payout entries — grouped once, runs quickly', () => {
+    it('N7: realistic volume — 2,000 recovery rows × 50,000 payout entries — grouped once (no per-row scan)', () => {
       const runsN = Array.from({ length: 200 }, (_, i) => run('d' + i, new Date(at(0).getTime() + i * 3_600_000)));
+      // Complexity proof instead of a wall-clock budget (a `< 5 s` timing assertion flakes under full-suite load):
+      // count every read of an entry's payeePan. A per-row scan reads it once per (recovery × entry) = 100,000,000
+      // times; the single grouping pass reads it ~once per entry.
+      let panReads = 0;
       const ents: Tds194cEntry[] = [];
       for (let i = 0; i < 50_000; i++) {
         const pan = 'PAN' + String(i % 2_000).padStart(5, '0') + 'X';
-        ents.push(entryOf('e' + i, { payeePan: pan, downloadId: 'd' + (i % 200) }));
+        const e = entryOf('e' + i, { downloadId: 'd' + (i % 200) });
+        Object.defineProperty(e, 'payeePan', {
+          enumerable: true,
+          get: () => {
+            panReads++;
+            return pan;
+          },
+        });
+        ents.push(e);
       }
       const recs = Array.from({ length: 2_000 }, (_, i) =>
         rec('r' + i, 'PAN' + String(i).padStart(5, '0') + 'X', 1_000n, new Date(runsN[i % 200].downloadedAt.getTime() + 1_000), 'd' + (i % 200)),
       );
-      const t0 = Date.now();
       const lines = tdsItems(recs, runsN, ents);
-      const ms = Date.now() - t0;
       expect(lines).toHaveLength(2_000);
       expect(lines.every((l) => !(l.flags ?? []).includes('TDS_RUN_UNMATCHED'))).toBe(true);
-      // A per-row scan of 50k entries would be 100M comparisons; the grouped pass is far below a second.
-      expect(ms).toBeLessThan(5_000);
+      // Linear in the entries (generous ×4 headroom for incidental reads), five orders of magnitude below a per-row scan.
+      expect(panReads).toBeGreaterThan(0);
+      expect(panReads).toBeLessThanOrEqual(4 * ents.length);
     });
 
     it('a negative true-up → a credit line dated when recorded; TDS recorded before the opening date is excluded', () => {

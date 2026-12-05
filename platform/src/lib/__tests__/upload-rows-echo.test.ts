@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 import { describe, it, expect } from 'vitest';
 import { normalizeRowsEcho, type EchoRow, type RowsEcho } from '../upload-rows-echo';

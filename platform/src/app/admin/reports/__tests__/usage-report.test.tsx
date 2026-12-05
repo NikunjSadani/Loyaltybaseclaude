@@ -6,14 +6,14 @@
  */
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within, act } from '@testing-library/react';
 
 const downloadBlob = vi.fn();
 vi.mock('@/lib/download', () => ({ downloadBlob: (...a: unknown[]) => downloadBlob(...a) }));
 
 import UsagePage from '../usage/page';
 import ReportsPage from '../page';
-import { defaultIstRange, rangeProblem, usageQuery, type UsageReportPage } from '@/lib/usage-report';
+import { defaultIstRange, rangeProblem, usageQuery, USAGE_DEBOUNCE_MS, type UsageReportPage } from '@/lib/usage-report';
 
 const fetchMock = vi.fn();
 
@@ -53,6 +53,7 @@ beforeEach(() => {
   vi.stubGlobal('fetch', fetchMock);
 });
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -208,16 +209,21 @@ describe('Usage Report page', () => {
     render(<UsagePage />);
     await screen.findByText('Asha Retail');
     const before = jsonCalls().length;
+    // Fake clock from here on: the debounce window is stepped exactly, never raced against wall-clock time.
+    // (load() calls fetch synchronously when the debounce timer fires, so no waitFor is needed.)
+    vi.useFakeTimers();
     fireEvent.change(screen.getByLabelText('Role'), { target: { value: 'SSS' } });
     fireEvent.change(screen.getByLabelText('Programme'), { target: { value: 'Gold' } });
     fireEvent.change(screen.getByLabelText('Region'), { target: { value: 'Gujarat' } });
-    await new Promise((r) => setTimeout(r, 100));
+    act(() => { vi.advanceTimersByTime(USAGE_DEBOUNCE_MS - 1); });
     expect(jsonCalls().length).toBe(before); // still waiting (debounce)
-    await waitFor(() => expect(jsonCalls().length).toBe(before + 1));
+    act(() => { vi.advanceTimersByTime(1); });
+    expect(jsonCalls().length).toBe(before + 1);
     const q = lastParams();
     expect([q.get('role'), q.get('program'), q.get('region')]).toEqual(['SSS', 'Gold', 'Gujarat']);
-    await new Promise((r) => setTimeout(r, 500));
+    act(() => { vi.advanceTimersByTime(USAGE_DEBOUNCE_MS * 2); });
     expect(jsonCalls().length).toBe(before + 1);
+    await act(async () => {}); // let the answered request settle inside act
   });
 
   it('a superseded request is aborted (AbortController)', async () => {

@@ -71,7 +71,7 @@ describe('GIFS — orders search + Redeemed on', () => {
     fireEvent.change(box, { target: { value: ' amazon ' } });
     // Nothing sent while typing.
     expect(orderUrls(fn).length).toBe(before);
-    await waitFor(() => expect(orderUrls(fn).length).toBe(before + 1), { timeout: 1500 });
+    await waitFor(() => expect(orderUrls(fn).length).toBe(before + 1));
     const url = new URL(orderUrls(fn).at(-1)!, 'http://x');
     expect(url.searchParams.get('q')).toBe('amazon');
     expect(url.searchParams.get('cursor')).toBeNull();
@@ -79,7 +79,7 @@ describe('GIFS — orders search + Redeemed on', () => {
 
   it('GIFS2: a late response for an OLDER term never replaces the newer result', async () => {
     let resolveOld: (v: unknown) => void = () => {};
-    installFetch((url) => {
+    const fn = installFetch((url) => {
       const q = new URL(url, 'http://x').searchParams.get('q');
       if (q === 'old') return new Promise((r) => { resolveOld = r; });
       if (q === 'new') return jsonOk(page([order('2', 'New Match')]));
@@ -88,9 +88,10 @@ describe('GIFS — orders search + Redeemed on', () => {
     await openFulfilment();
     const box = screen.getByLabelText('Search orders');
     fireEvent.change(box, { target: { value: 'old' } });
-    await new Promise((r) => setTimeout(r, 400)); // 'old' request in flight
+    // 'old' request in flight (debounce elapsed, response held open).
+    await waitFor(() => expect(orderUrls(fn).some((u) => new URL(u, 'http://x').searchParams.get('q') === 'old')).toBe(true));
     fireEvent.change(box, { target: { value: 'new' } });
-    expect(await screen.findByText('RDM-2', {}, { timeout: 1500 })).toBeInTheDocument();
+    expect(await screen.findByText('RDM-2')).toBeInTheDocument();
     await act(async () => { resolveOld({ ok: true, json: () => Promise.resolve(page([order('9', 'Stale')])) }); });
     expect(screen.queryByText('RDM-9')).not.toBeInTheDocument();
     expect(screen.getByText('RDM-2')).toBeInTheDocument();
@@ -102,7 +103,7 @@ describe('GIFS — orders search + Redeemed on', () => {
     );
     await openFulfilment();
     fireEvent.change(screen.getByLabelText('Search orders'), { target: { value: 'xyz' } });
-    expect(await screen.findByText("No orders match 'xyz'", {}, { timeout: 1500 })).toBeInTheDocument();
+    expect(await screen.findByText("No orders match 'xyz'")).toBeInTheDocument();
     // Polite announcement of the result count.
     expect(screen.getByTestId('orders-search-status')).toHaveTextContent("0 orders match 'xyz'");
     await userEvent.click(screen.getByRole('button', { name: 'Clear search' }));
@@ -135,7 +136,6 @@ describe('GIFS — orders search + Redeemed on', () => {
       expect(screen.getByTestId('fulfilment-export-scope')).toHaveTextContent(
         /all orders awaiting fulfilment matching “amazon” — not just the rows loaded below\. Vouchers still being issued via API \(no code yet\) are left out/,
       ),
-      { timeout: 1500 },
     );
     await userEvent.click(screen.getByRole('button', { name: /download fulfilment sheet/i }));
     await waitFor(() => {

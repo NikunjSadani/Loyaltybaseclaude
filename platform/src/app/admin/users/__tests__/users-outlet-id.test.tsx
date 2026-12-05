@@ -109,7 +109,7 @@ describe('User Accounts — Outlet ID column', () => {
     await waitFor(() => {
       const last = calls.filter((u) => u.startsWith('/api/admin/users')).at(-1)!;
       expect(new URL(last, 'http://x').searchParams.get('search')).toBe('bj100');
-    }, { timeout: 3000 });
+    });
   });
 
   it('OID5: a search with no match explains that outlets without a login are not listed', async () => {
@@ -124,7 +124,7 @@ describe('User Accounts — Outlet ID column', () => {
     await screen.findByTestId('outlet-id-u1');
     empty = true;
     await userEvent.type(screen.getByPlaceholderText('Name, phone, email or outlet ID'), 'ZZ9');
-    expect(await screen.findByText("No user matches 'ZZ9'. An outlet without a login won't appear here.", {}, { timeout: 3000 }))
+    expect(await screen.findByText("No user matches 'ZZ9'. An outlet without a login won't appear here."))
       .toBeInTheDocument();
     expect(screen.queryByText('No users yet.')).not.toBeInTheDocument();
   });

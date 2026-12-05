@@ -22,13 +22,13 @@ import { hashLinkToken } from '../src/scratch/public/link-token';
 import { ScratchPublicService } from '../src/scratch/public/scratch-public.service';
 import { SCRATCH_MAX_LINK_RESENDS_PER_DAY } from '../src/scratch/redeem/redeem.rules';
 import type { JwtPayload } from '../src/common/decorators/current-user.decorator';
-import { DisposableDb, disposableMode, startDisposableDb } from './support/disposable-postgres';
+import { DisposableDb, disposableMode, serverOnly, startDisposableDb } from './support/disposable-postgres';
 
 jest.setTimeout(300_000);
 
 const MODE = disposableMode();
 const d = MODE ? describe : describe.skip;
-const itServer = MODE === 'server' ? it : it.skip;
+const itServer = serverOnly(MODE, 'a true race / storm needs parallel sessions — PGlite runs one serialised session, so it would prove nothing');
 const rid = () => randomBytes(4).toString('hex');
 
 d(`Scratch redemption × real Postgres (W5) [${MODE ?? 'skipped'}]`, () => {
@@ -452,8 +452,11 @@ d(`Scratch redemption × real Postgres (W5) [${MODE ?? 'skipped'}]`, () => {
   });
 
   it('the rep’s own list: own redemptions only, no amounts, delivery per channel', async () => {
+    // Self-contained: r2's redemptions otherwise come only from server-only (itServer) races, skipped on PGlite.
+    await submit(rep.r2, '930100', nextMobile(), '10');
     const mine = await svc.mine(rep.r2, campaignId, { limit: 100 });
     const all = await prisma.scratchRedemption.count({ where: { campaignId, redeemedBySalesUserId: su.r2 } });
+    expect(all).toBeGreaterThan(0);
     expect(mine.items).toHaveLength(all);
     expect(JSON.stringify(mine)).not.toMatch(/amount/i);
     expect(mine.items[0].delivery.map((x) => x.channel).sort()).toEqual(['SMS', 'WHATSAPP']);
@@ -487,10 +490,28 @@ d(`Scratch redemption × real Postgres (W5) [${MODE ?? 'skipped'}]`, () => {
       const row = mine.items.find((i) => i.id === res.redemption.id)!;
       expect(row.delivery.find((x) => x.channel === 'SMS')).toMatchObject({ status: 'FAILED', error: 'Not delivered: Number blocked by operator', deliveryFailed: true });
 
-      // …and DELIVERED reads "Delivered".
+      // …and that read PERSISTED it on the scratch row (survives the shared 90-day receipt retention).
+      const persisted = await prisma.scratchMessage.findUniqueOrThrow({ where: { id: sms.id } });
+      expect(persisted).toMatchObject({ status: 'FAILED', error: 'Not delivered: Number blocked by operator' });
+
+      // FAILED is FINAL: a later DELIVERED on the receipt is ignored. The shared receipt state machine never revives a
+      // FAILED receipt, so the first read copies it onto the scratch row (src/scratch/redeem/scratch-delivery-status.ts
+      // persistDeliveryFailures, lines 158–166; called from ScratchRedeemService.receiptsOf), and effectiveDelivery then
+      // reads the persisted FAILED without consulting the receipt (scratch-delivery-status.ts lines 91–95).
       await prisma.messageDeliveryReceipt.update({ where: { id: receipt.id }, data: { status: 'DELIVERED', failureReason: null } });
       const again = (await svc.mine(rep.r2, campaignId, { limit: 100 })).items.find((i) => i.id === res.redemption.id)!;
-      expect(again.delivery.find((x) => x.channel === 'SMS')).toMatchObject({ status: 'DELIVERED', deliveryFailed: false });
+      expect(again.delivery.find((x) => x.channel === 'SMS')).toMatchObject({
+        status: 'FAILED',
+        error: 'Not delivered: Number blocked by operator',
+        deliveryFailed: true,
+      });
+
+      // A receipt that is DELIVERED from the start (never FAILED) does read "Delivered".
+      const res2 = await submit(rep.r2, '930002', nextMobile(), '10');
+      const sms2 = await prisma.scratchMessage.findFirstOrThrow({ where: { redemptionId: res2.redemption.id, channel: 'SMS' } });
+      await prisma.messageDeliveryReceipt.update({ where: { id: sms2.receiptId! }, data: { status: 'DELIVERED', failureReason: null } });
+      const ok = (await svc.mine(rep.r2, campaignId, { limit: 100 })).items.find((i) => i.id === res2.redemption.id)!;
+      expect(ok.delivery.find((x) => x.channel === 'SMS')).toMatchObject({ status: 'DELIVERED', deliveryFailed: false });
     } finally {
       if (prev === undefined) delete process.env.DELIVERY_RECEIPTS_ENABLED;
       else process.env.DELIVERY_RECEIPTS_ENABLED = prev;

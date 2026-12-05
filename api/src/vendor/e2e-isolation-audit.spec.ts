@@ -5,8 +5,8 @@
  * Every test asserts a HARD isolation invariant from GIFT-CATALOGUE-AND-DISPATCH-DESIGN.md
  * (§2 isolation invariants, §12 review hardening) + the auditor's edge-case matrix.
  *
- * Known-defect cases are `it.skip`-marked with a `// BUG:` note and enumerated in the
- * audit report (section C) so the suite stays green while the gaps are tracked.
+ * No case is skipped: the known defects this audit found (DEF-1/2/3) are fixed in source and
+ * each is a live regression lock (see "REGRESSION LOCKS" below).
  *
  * Run: cd api && npx jest src/vendor/e2e-isolation-audit.spec.ts --no-coverage
  */

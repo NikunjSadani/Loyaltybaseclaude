@@ -22,43 +22,51 @@ beforeEach(() => {
   __resetSessionCacheForTests();
 });
 
-// Stub browser APIs not available in jsdom
-//
-// IMPORTANT: patch jsdom's *actual* HTMLCanvasElement prototype FIRST (before
-// any globalThis replacement) so that canvas elements created via JSX / DOM
-// parsing (which use jsdom's internal prototype, not globalThis.HTMLCanvasElement)
-// also get a working getContext.  Without this the QR-scan interval bails
-// immediately on `if (!ctx) return` and jsqr is never called in tests.
-const _fakeCtx = {
-  beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(),
-  clearRect: vi.fn(), fillText: vi.fn(), fillRect: vi.fn(),
-  drawImage: vi.fn(),
-  getImageData: vi.fn(() => ({ data: new Uint8ClampedArray(4), width: 1, height: 1 })),
-  strokeStyle: '', lineWidth: 0, lineCap: '',
-};
-Object.defineProperty(globalThis.HTMLCanvasElement.prototype, 'getContext', {
-  value: () => _fakeCtx,
-  configurable: true,
-  writable: true,
-});
-Object.defineProperty(globalThis.HTMLCanvasElement.prototype, 'toDataURL', {
-  value: () => 'data:image/png;base64,stub',
-  configurable: true,
-  writable: true,
-});
+// Logic-only test files opt into vitest's `node` environment with a `// @vitest-environment node`
+// first line (2026-12-05 speed-up). Everything below that touches window/document/navigator or DOM
+// element prototypes is therefore guarded so the setup is a no-op there; under jsdom (the default)
+// the guard is always true and behaviour is byte-for-byte what it was.
+const hasDom = typeof window !== 'undefined' && typeof document !== 'undefined';
 
-// Stub HTMLVideoElement.play / pause (not implemented in jsdom)
-Object.defineProperty(globalThis.HTMLVideoElement.prototype, 'play', {
-  value: vi.fn().mockResolvedValue(undefined),
-  configurable: true,
-});
-Object.defineProperty(globalThis.HTMLVideoElement.prototype, 'pause', {
-  value: vi.fn(),
-  configurable: true,
-});
+if (hasDom) {
+  // Stub browser APIs not available in jsdom
+  //
+  // IMPORTANT: patch jsdom's *actual* HTMLCanvasElement prototype FIRST (before
+  // any globalThis replacement) so that canvas elements created via JSX / DOM
+  // parsing (which use jsdom's internal prototype, not globalThis.HTMLCanvasElement)
+  // also get a working getContext.  Without this the QR-scan interval bails
+  // immediately on `if (!ctx) return` and jsqr is never called in tests.
+  const _fakeCtx = {
+    beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(),
+    clearRect: vi.fn(), fillText: vi.fn(), fillRect: vi.fn(),
+    drawImage: vi.fn(),
+    getImageData: vi.fn(() => ({ data: new Uint8ClampedArray(4), width: 1, height: 1 })),
+    strokeStyle: '', lineWidth: 0, lineCap: '',
+  };
+  Object.defineProperty(globalThis.HTMLCanvasElement.prototype, 'getContext', {
+    value: () => _fakeCtx,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(globalThis.HTMLCanvasElement.prototype, 'toDataURL', {
+    value: () => 'data:image/png;base64,stub',
+    configurable: true,
+    writable: true,
+  });
 
-// jsdom does not implement scrollIntoView — stub it
-Element.prototype.scrollIntoView = vi.fn();
+  // Stub HTMLVideoElement.play / pause (not implemented in jsdom)
+  Object.defineProperty(globalThis.HTMLVideoElement.prototype, 'play', {
+    value: vi.fn().mockResolvedValue(undefined),
+    configurable: true,
+  });
+  Object.defineProperty(globalThis.HTMLVideoElement.prototype, 'pause', {
+    value: vi.fn(),
+    configurable: true,
+  });
+
+  // jsdom does not implement scrollIntoView — stub it
+  Element.prototype.scrollIntoView = vi.fn();
+}
 
 // jsdom does not implement URL.createObjectURL / revokeObjectURL. Tests stub them per file
 // (vi.stubGlobal('URL', …)) and unstub in afterEach, but src/lib/download.ts revokes the blob URL
@@ -73,12 +81,14 @@ if (typeof URL.revokeObjectURL !== 'function') {
   Object.defineProperty(URL, 'revokeObjectURL', { value: () => undefined, configurable: true, writable: true });
 }
 
-Object.defineProperty(globalThis.navigator, 'geolocation', {
-  value: { getCurrentPosition: vi.fn(), watchPosition: vi.fn(), clearWatch: vi.fn() },
-  configurable: true,
-});
+if (hasDom) {
+  Object.defineProperty(globalThis.navigator, 'geolocation', {
+    value: { getCurrentPosition: vi.fn(), watchPosition: vi.fn(), clearWatch: vi.fn() },
+    configurable: true,
+  });
 
-Object.defineProperty(globalThis.navigator, 'mediaDevices', {
-  value: { getUserMedia: vi.fn().mockResolvedValue({ getTracks: () => [] }) },
-  configurable: true,
-});
+  Object.defineProperty(globalThis.navigator, 'mediaDevices', {
+    value: { getUserMedia: vi.fn().mockResolvedValue({ getTracks: () => [] }) },
+    configurable: true,
+  });
+}

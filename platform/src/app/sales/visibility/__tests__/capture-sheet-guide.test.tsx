@@ -19,8 +19,8 @@
  * VCSG12: D-F6 month rollover → silent re-fetch on focus / visibilitychange + "Guide updated for <month>"
  */
 import React from 'react';
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
-import { vi, describe, it, expect, beforeEach } from 'vitest';
+import { render, screen, fireEvent, waitFor, within, act } from '@testing-library/react';
+import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 
 vi.mock('@/lib/location-required', () => ({ isLocationRequired: () => false }));
 vi.mock('@/lib/use-location-setting', async (importOriginal) => ({
@@ -59,7 +59,7 @@ vi.mock('@/components/visibility/VisibilityCaptureForm', () => ({
   },
 }));
 
-import { VisibilityCaptureSheet, GUIDE_CARD_RESERVED_CLASS } from '../VisibilityCaptureSheet';
+import { VisibilityCaptureSheet, GUIDE_CARD_RESERVED_CLASS, GUIDE_LOADING_DELAY_MS } from '../VisibilityCaptureSheet';
 import { istMonthKey } from '@/lib/ist-date';
 import { readSalesGuide } from '@/lib/visibility-sales-guide';
 import type { SalesEligibleOutlet } from '@/lib/visibility-types';
@@ -93,6 +93,12 @@ beforeEach(() => {
   getSalesMe.mockResolvedValue({ success: true, data: {} }); // older API: no visibilityGuideEnabled key
   getSalesForm.mockResolvedValue(SCHEMA);
 });
+afterEach(() => { vi.useRealTimers(); });
+
+// A fake clock that still ticks in real time (so findBy/waitFor keep working) and lets a test jump past
+// the loading-line delay at once instead of sleeping for it.
+const useSteppableClock = () => vi.useFakeTimers({ shouldAdvanceTime: true });
+const passLoadingDelay = () => act(async () => { vi.advanceTimersByTime(GUIDE_LOADING_DELAY_MS + 100); });
 
 describe('VCSG — rep guide card', () => {
   it('VCSG1: a resolved guide → card above the form + guide passed to the form', async () => {
@@ -108,10 +114,11 @@ describe('VCSG — rep guide card', () => {
 
   it('VCSG2: "none" → nothing rendered and the form gets no guide', async () => {
     fetchGuide.mockResolvedValue({ kind: 'none' });
+    useSteppableClock();
     render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
     await screen.findByRole('button', { name: 'mock-capture' });
     await waitFor(() => expect(fetchGuide).toHaveBeenCalled());
-    await new Promise((r) => setTimeout(r, 500)); // past the loading delay
+    await passLoadingDelay();
     expect(screen.queryByTestId('guide-card')).not.toBeInTheDocument();
     expect(screen.queryByTestId('guide-card-loading')).not.toBeInTheDocument();
     expect(screen.queryByTestId('guide-card-error')).not.toBeInTheDocument();
@@ -135,7 +142,7 @@ describe('VCSG — rep guide card', () => {
     fetchGuide.mockReturnValue(new Promise(() => {}));
     render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
     expect(await screen.findByRole('button', { name: 'mock-capture' })).toBeInTheDocument();
-    expect(await screen.findByTestId('guide-card-loading', {}, { timeout: 2000 })).toHaveTextContent(/Loading what to photograph/);
+    expect(await screen.findByTestId('guide-card-loading')).toHaveTextContent(/Loading what to photograph/);
   });
 
   it('VCSG5: outlet switch mid-fetch → the old outlet\'s late answer is discarded', async () => {
@@ -204,10 +211,11 @@ describe('VCSG — rep guide card', () => {
   it('VCSG8: visibilityGuideEnabled=false → no guide request, no loading line, nothing rendered', async () => {
     getSalesMe.mockResolvedValue({ success: true, data: { visibilityGuideEnabled: false } });
     fetchGuide.mockResolvedValue({ kind: 'ok', guide: GUIDE('ADHO') });
+    useSteppableClock();
     render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
     await screen.findByRole('button', { name: 'mock-capture' });
     await waitFor(() => expect(getSalesMe).toHaveBeenCalled());
-    await new Promise((r) => setTimeout(r, 500)); // past the loading delay
+    await passLoadingDelay();
     expect(fetchGuide).not.toHaveBeenCalled();
     expect(screen.queryByTestId('guide-card')).not.toBeInTheDocument();
     expect(screen.queryByTestId('guide-card-loading')).not.toBeInTheDocument();
@@ -245,7 +253,7 @@ describe('VCSG — rep guide card', () => {
     // The placeholder sits ABOVE the camera fields (so the guide arriving never pushes them down by its full height).
     const formBtn = await screen.findByRole('button', { name: 'mock-capture' });
     expect(ph.compareDocumentPosition(formBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(await screen.findByTestId('guide-card-loading', {}, { timeout: 2000 })).toBeInTheDocument();
+    expect(await screen.findByTestId('guide-card-loading')).toBeInTheDocument();
   });
 
   it('VCSG11b (U-F5): the error state keeps the same reserved height; a guide-off client reserves nothing', async () => {

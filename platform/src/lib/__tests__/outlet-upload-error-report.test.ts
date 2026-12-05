@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * outlet-upload-error-report.test.ts
  *

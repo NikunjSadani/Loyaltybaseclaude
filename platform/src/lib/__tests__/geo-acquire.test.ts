@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * geo-acquire.test.ts — the timed high-accuracy GPS acquire used by the capture FEs on
  * geo-fence tenants (Bajaj).

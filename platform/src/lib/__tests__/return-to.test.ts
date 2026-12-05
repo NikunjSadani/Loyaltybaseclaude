@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Return-to after sign-in (`/auth/login?next=…`) — open-redirect safety + role gating.
  * Run: npx vitest run src/lib/__tests__/return-to.test.ts

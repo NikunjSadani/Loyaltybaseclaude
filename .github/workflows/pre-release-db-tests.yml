@@ -1,0 +1,63 @@
+name: Pre-release — real-Postgres DB tests
+
+# The api/test/*.e2e-spec.ts suites: the ONLY real-Postgres proofs of locking / concurrency on money + auth paths
+# (wallet reversal engine, refresh-token race, OTP claim, sales-import apply, scratch-card module). The per-push suite
+# (`npm test`, rootDir src) never runs them. Owner decision 2026-12-05: run them BEFORE EACH PROD RELEASE, not nightly
+# (GitHub free-plan minutes). So this workflow:
+#   • is called by deploy.yml ("Deploy — Production (main)") as a REQUIRED job before the approval/deploy jobs, and
+#   • can be run on its own: Actions → "Pre-release — real-Postgres DB tests" → Run workflow (pick the branch).
+# Local equivalent: `cd api && npm run test:db` (PGlite unless WRE_PG_ADMIN_URL points at a throw-away local server).
+#
+# Database: a throw-away Postgres 15 container (prod Cloud SQL = POSTGRES_15) on this runner only. REAL server mode
+# (WRE_PG_ADMIN_URL) → genuine multi-connection row-lock contention. Every suite creates + drops its own database; no
+# secret, no GCP access, no shared/staging/prod DB is ever involved (the harness refuses non-localhost hosts).
+
+on:
+  workflow_dispatch:
+  workflow_call:
+  push:                                             # TEMP — remove before merge
+    branches: ['chore/test-quarantine-cleanup']     # TEMP — remove before merge (one-off proof of the real-server mode)
+
+permissions:
+  contents: read
+
+jobs:
+  db-tests:
+    name: API — real-Postgres suites (api/test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: api
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: api/package-lock.json
+
+      # docker run (not a `services:` container) so max_connections can be raised: the concurrency suites open
+      # several 10–12-connection pools at once.
+      - name: Start throw-away Postgres 15
+        run: |
+          docker run -d --name e2e-pg -p 5432:5432 -e POSTGRES_PASSWORD=postgres postgres:15 -c max_connections=300
+          for i in $(seq 1 60); do
+            if docker exec e2e-pg pg_isready -U postgres >/dev/null 2>&1; then echo "postgres ready"; exit 0; fi
+            sleep 1
+          done
+          echo "::error::Postgres did not become ready"; docker logs e2e-pg; exit 1
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma client
+        run: npx prisma generate
+
+      # One suite at a time; a suite that runs ZERO tests fails the job (no silent env-gate skip). See scripts/db-tests.mjs.
+      - name: Run real-Postgres suites
+        run: npm run test:db
+        env:
+          WRE_PG_ADMIN_URL: "postgresql://postgres:postgres@localhost:5432/postgres"

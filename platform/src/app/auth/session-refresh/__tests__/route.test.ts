@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * POST /auth/session-refresh — the guard's refresh endpoint maps refreshSession's typed result to a
  * real HTTP status, and refuses requests that are not same-origin guard calls (CSRF).

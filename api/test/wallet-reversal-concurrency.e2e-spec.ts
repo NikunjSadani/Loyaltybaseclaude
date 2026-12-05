@@ -36,6 +36,7 @@ import type { JwtPayload } from '../src/common/decorators/current-user.decorator
 import {
   DisposableDb,
   disposableMode,
+  serverOnly,
   startDisposableDb,
 } from './support/disposable-postgres';
 import {
@@ -48,7 +49,7 @@ jest.setTimeout(180_000);
 const MODE = disposableMode();
 const d = MODE ? describe : describe.skip;
 /** Needs truly parallel sessions (real server) — a storm / pool test on serialised PGlite proves nothing. */
-const itServer = MODE === 'server' ? it : it.skip;
+const itServer = serverOnly(MODE, 'a true race / storm needs parallel sessions — PGlite runs one serialised session, so it would prove nothing');
 
 // ─── outcome helpers ────────────────────────────────────────────────────────────────────────────────────────────
 type Outcome<T = unknown> =
@@ -93,6 +94,11 @@ d(
         {} as never,
         {} as never,
       );
+      // The Gifsy approver every credits.service call acts as (gifsy() below) is a REAL user row: createReversal writes
+      // the one-engine marker / payout audit rows with actorId = this user (audit_logs_actorId_fkey).
+      await prisma.user.create({
+        data: { id: 'wre-e2e-approver', clientId: 'gifsy', phone: '9000000001', name: 'WRE approver', role: 'GIFSY_ADMIN', status: 'ACTIVE' },
+      });
       if (db.concurrent) {
         holder = await db.rawClient();
         monitor = await db.rawClient();
@@ -332,6 +338,26 @@ d(
         fieldId: FIELD,
         outletCode: w.outletCode,
       };
+    }
+
+    /**
+     * A POINTS reversal REQUESTED THE CURRENT WAY (one engine since 2026-11-21): CreditsService.createReversal →
+     * createPointsReversalV2 — capped by the credit positions, and it writes the one-engine marker audit row that
+     * patchReversal's approve REQUIRES (a reversal row without it is refused as "raised under the old reversal engine",
+     * credits.service.ts RAISED_UNDER_OLD_ENGINE gate). Use this for every scenario that approves via credits.service;
+     * `reversal()` (a bare row) is only for scenarios that drive the engine directly (engineApply / approve()).
+     */
+    async function raise(t: Tenant, w: W, batchId: string, points: number): Promise<Rev> {
+      const r = await credits.createReversal(gifsy(t), batchId, {
+        outletId: w.outletCode,
+        outletName: w.outletCode,
+        fieldId: FIELD,
+        fieldName: 'WRE',
+        awardType: 'POINTS',
+        originalPaise: points,
+        requestedPaise: points,
+      });
+      return { id: r.id, batchId, points, fieldId: FIELD, outletCode: w.outletCode };
     }
 
     /**
@@ -834,7 +860,7 @@ d(
           const w = await newWallet(t);
           const b = await batch(t, [{ outletCode: w.outletCode, amount: 500 }]);
           await batchCredit(t, w, b, 500);
-          const r = await reversal(t, w, b, 300);
+          const r = await raise(t, w, b, 300); // requested the current way (marker) — approved via credits.service
           const out = await race(w.walletId, [
             () => patchApprove(t, r),
             () => patchApprove(t, r),
@@ -861,7 +887,7 @@ d(
         const b = await batch(t, [{ outletCode: w.outletCode, amount: 500 }]);
         await batchCredit(t, w, b, 500);
         await redeem(w, 400);
-        const r = await reversal(t, w, b, 500);
+        const r = await raise(t, w, b, 500); // requested the current way (marker) — approved via credits.service
         const out = await race(w.walletId, [
           () => patchApprove(t, r),
           () => patchApprove(t, r),
@@ -975,7 +1001,7 @@ d(
               { outletCode: w.outletCode, amount: 500 },
             ]);
             await batchCredit(t, w, b, 500);
-            const r1 = await reversal(t, w, b, 300);
+            const r1 = await raise(t, w, b, 300); // requested the current way (marker) — approved via credits.service
             const create = () =>
               credits.createReversal(gifsy(t), b, {
                 outletId: w.outletCode,
@@ -1178,13 +1204,55 @@ d(
         await expect(reserve(loser)()).resolves.toBeTruthy();
       });
 
-      // TODO(WP5): un-skip and adapt to the real WP5 interface once it lands (being built in parallel in
-      // .claude/worktrees/reversal-engine). Written against §8: createReversal takes the selected entry ids (P1) and
+      // WP5 (landed: src/credits/payout-reversal-v2.ts). §8: createReversal takes the selected entry ids (P1) and
       // inserts a RESERVED PayoutReversalAllocation (P2); createPayoutDownload must skip entries with a live RESERVED
       // allocation (P3/Q10) — whichever of (create-reservation, download) wins the race, the entry is EITHER in the bank
       // file (download first → reservation refused or approval refused while PROCESSING) OR reserved and absent from
       // it — never both.
-      it.skip('[pending WP5] createReversal(reservation) ∥ createPayoutDownload → entry in the file XOR reserved', async () => {
+      /**
+       * WP5 setup — a payout the CURRENT services can both reserve and bank:
+       *  • the batch's stored rows credit 50,000 paise PAYOUT to (outlet, field) → createReversal's amount cap allows it;
+       *  • NO pre-existing reversal for that (batch, outlet, field) → the reservation is not refused as a duplicate;
+       *  • the outlet's partner is KYC-APPROVED with bank details → the bank download does not hold it.
+       */
+      async function payableFixture() {
+        const t = await tenant('V2');
+        const w = await newWallet(t);
+        const userId = `u_wre_${rid()}`;
+        await prisma.user.create({
+          data: { id: userId, clientId: t.clientId, phone: `9${Date.now() % 1e9}`, name: 'WRE payee', role: 'WHOLESALER', status: 'ACTIVE' },
+        });
+        await prisma.channelPartner.update({
+          where: { id: w.partnerId },
+          data: { userId, bankName: 'WRE Bank', bankAccountNumber: '000111222333', bankAccountHolder: 'WRE', ifscCode: 'WREB0000001' },
+        });
+        await prisma.kycSubmission.create({ data: { userId, partnerId: w.partnerId, status: 'APPROVED' } });
+        const b = await prisma.creditBatch.create({
+          data: {
+            clientId: t.clientId,
+            batchCode: `CB-${rid()}`,
+            period: '2026-11',
+            status: 'CONFIRMED',
+            uploadedBy: 'wre-e2e',
+            rows: [{ outletId: w.outletCode, fieldId: FIELD, amount: 50_000, awardType: 'PAYOUT', status: 'OK' }],
+          },
+        });
+        const entry = await prisma.creditPayoutEntry.create({
+          data: {
+            clientId: t.clientId,
+            batchId: b.id,
+            outletId: w.outletCode,
+            outletName: w.outletCode,
+            fieldId: FIELD,
+            fieldName: 'WRE',
+            period: '2026-11',
+            amountPaise: 50_000n,
+          },
+        });
+        return { t, entry };
+      }
+
+      it('WP5: createReversal(reservation) ∥ createPayoutDownload → entry in the file XOR reserved', async () => {
         const svc = credits as unknown as {
           createReversal(
             u: JwtPayload,
@@ -1197,13 +1265,17 @@ d(
           ): Promise<{ heldEntries: unknown[]; downloadId: string }>;
         };
         for (const order of ['reserve first', 'download first'] as const) {
-          const { t, entry } = await payoutFixture();
+          const { t, entry } = await payableFixture();
           const user = gifsy(t);
           const reserveOp = () =>
             svc.createReversal(user, entry.batchId, {
               outletId: entry.outletId,
+              outletName: entry.outletName,
               fieldId: entry.fieldId,
+              fieldName: entry.fieldName,
               awardType: 'PAYOUT',
+              originalPaise: 50_000,
+              requestedPaise: 50_000, // = the selected entry (a payout reversal covers whole entries)
               payoutEntryIds: [entry.id],
               remarks: 'wp7',
             });

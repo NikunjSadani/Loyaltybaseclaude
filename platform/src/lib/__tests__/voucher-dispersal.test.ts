@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * Voucher Dispersal — pure rules + normalisers (src/lib/voucher-dispersal.ts).

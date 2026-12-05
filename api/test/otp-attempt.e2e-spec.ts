@@ -3,31 +3,33 @@
  * `UPDATE "otp_codes" … RETURNING "attempts"` claim on the real table — post-increment values,
  * the maxAttempts cap, the verifiedAt guard, the expiresAt guard (L1) and 30 PARALLEL claims.
  *
- * Runs under `npm run test:e2e` ONLY when BOTH `DATABASE_URL` is set AND `OTP_CLAIM_E2E=1` (explicit
- * opt-in: the spec writes rows), and refuses to run if `current_database()` looks like staging/prod.
- * Every row it writes uses a unique throw-away phone and is deleted in afterAll.
+ * Runs on the DISPOSABLE harness (test/support/disposable-postgres.ts — `npm run test:db`, or WRE_PG_ADMIN_URL /
+ * WRE_PG_EMBEDDED=pglite): a brand-new, fully migrated database dropped at the end — never DATABASE_URL / a shared DB.
+ * The 30-parallel case needs a real multi-connection server (PGlite = one session; 30 sockets at once break it), so
+ * on PGlite it is SKIPPED with a printed reason; the pre-release CI run (server mode) runs it.
  */
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { claimOtpAttempt } from '../src/common/otp-attempt';
+import { DisposableDb, disposableMode, serverOnly, startDisposableDb } from './support/disposable-postgres';
 
-const enabled = !!process.env.DATABASE_URL && process.env.OTP_CLAIM_E2E === '1';
-const d = enabled ? describe : describe.skip;
+jest.setTimeout(180_000);
+const MODE = disposableMode();
+const d = MODE ? describe : describe.skip;
+const itServer = serverOnly(MODE, '30 claims must run on 30 parallel connections; PGlite is one serialised session');
 
-d('claimOtpAttempt × real Postgres', () => {
+d(`claimOtpAttempt × real Postgres [${MODE ?? 'skipped'}]`, () => {
+  let db: DisposableDb;
   let prisma: PrismaService;
   const phone = `e2e-${randomUUID().slice(0, 8)}`;
 
   beforeAll(async () => {
-    prisma = new PrismaService();
-    const [{ db }] = await prisma.$queryRaw<Array<{ db: string }>>`SELECT current_database() AS db`;
-    if (/prod|staging/i.test(db)) throw new Error(`Refusing to run against ${db}`);
+    db = await startDisposableDb({ poolSize: 30 });
+    prisma = db.prisma({ poolSize: 30 }) as unknown as PrismaService;
   });
 
   afterAll(async () => {
-    if (!prisma) return;
-    await prisma.otpCode.deleteMany({ where: { phone } });
-    await prisma.$disconnect();
+    if (db) await db.dispose();
   });
 
   const row = (over: { expiresAt?: Date; verifiedAt?: Date | null } = {}) =>
@@ -49,7 +51,7 @@ d('claimOtpAttempt × real Postgres', () => {
     expect((await prisma.otpCode.findUnique({ where: { id: r.id } }))!.attempts).toBe(3);
   });
 
-  it('30 parallel claims → exactly 3 win with distinct values 1, 2, 3', async () => {
+  itServer('30 parallel claims → exactly 3 win with distinct values 1, 2, 3', async () => {
     const r = await row();
     const res = await Promise.all(Array.from({ length: 30 }, () => claimOtpAttempt(prisma, { id: r.id, maxAttempts: 3 })));
     expect(res.filter((v): v is number => v !== null).sort()).toEqual([1, 2, 3]);

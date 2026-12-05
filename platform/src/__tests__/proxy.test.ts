@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * Unit tests for the Next.js edge proxy (`src/proxy.ts`).

@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Rolling 7-day session — FE cookie TTL + multi-tab refresh safety.
  *

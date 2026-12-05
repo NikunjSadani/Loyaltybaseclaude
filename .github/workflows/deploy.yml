@@ -13,7 +13,11 @@ on:
   workflow_dispatch:
     inputs:
       skip_tests:
-        description: "Skip tests (emergency deploy only)"
+        description: "Skip tests (emergency deploy only) — skips the unit suites AND the real-Postgres DB tests"
+        type: boolean
+        default: false
+      skip_db_tests:
+        description: "Skip ONLY the real-Postgres DB tests (owner decision; unit suites still run)"
         type: boolean
         default: false
 
@@ -72,14 +76,27 @@ jobs:
           NEXT_PUBLIC_API_URL: "http://localhost:4000"
           NODE_ENV: test
 
+  # ── Pre-release real-Postgres DB tests (api/test/*.e2e-spec.ts) ─────────────
+  # Owner decision 2026-12-05: these run BEFORE EACH PROD RELEASE (never per push — free-plan minutes). Runs in
+  # parallel with `test` on a throw-away Postgres container; no secrets, no GCP. REQUIRED by `approve` below unless
+  # skip_tests / skip_db_tests is ticked. Also dispatchable alone (pre-release-db-tests.yml).
+  db-tests:
+    if: ${{ !inputs.skip_tests && !inputs.skip_db_tests }}
+    name: Pre-release DB tests
+    uses: ./.github/workflows/pre-release-db-tests.yml
+
   # ── Production approval gate ─────────────────────────────────────────────────
   # GitHub Environment "production" has protection rules set in repo Settings →
   # Environments → production → Required reviewers.
   # Any push to main pauses here until a required reviewer approves.
   approve:
     name: Await production approval
-    needs: test
-    if: always() && (needs.test.result == 'success' || inputs.skip_tests)
+    needs: [test, db-tests]
+    if: >-
+      always() && (
+        inputs.skip_tests ||
+        (needs.test.result == 'success' && (needs.db-tests.result == 'success' || inputs.skip_db_tests))
+      )
     runs-on: ubuntu-latest
     environment: production        # ← triggers the approval gate
     steps:
@@ -93,6 +110,10 @@ jobs:
   deploy-api:
     name: Deploy API → gifsy-api
     needs: approve
+    # Explicit: GitHub skips a job when ANY ancestor was skipped (e.g. db-tests via skip_db_tests, or test via
+    # skip_tests) even if `approve` itself succeeded. Gate on approve's own result instead — never weaker: approve only
+    # succeeds when its test conditions above hold.
+    if: ${{ !cancelled() && needs.approve.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -301,6 +322,7 @@ jobs:
     # needs deploy-api: a failed API deploy must never ship a new frontend against the old API
     # (live Deoleo). The frontend build only starts once the API revision is serving.
     needs: [approve, deploy-api]
+    if: ${{ !cancelled() && needs.approve.result == 'success' && needs.deploy-api.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -353,6 +375,7 @@ jobs:
   health-check:
     name: Health check
     needs: [deploy-api, deploy-frontend]
+    if: ${{ !cancelled() && needs.deploy-api.result == 'success' && needs.deploy-frontend.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: Wait for Cloud Run warmup

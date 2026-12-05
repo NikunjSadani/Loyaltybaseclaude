@@ -46,6 +46,16 @@ jobs:
             npx prisma generate
           fi
 
+      # Moved here from ci.yml (which no longer runs on develop pushes — it duplicated this whole job on the same
+      # commit). Same commands as ci.yml; now they also GATE the staging deploy instead of running beside it.
+      - name: TypeScript check
+        run: |
+          if [ "${{ matrix.app }}" = "api" ]; then
+            npx tsc --noEmit -p tsconfig.build.json
+          else
+            npx tsc --noEmit
+          fi
+
       - name: Run tests
         run: |
           if [ "${{ matrix.app }}" = "api" ]; then

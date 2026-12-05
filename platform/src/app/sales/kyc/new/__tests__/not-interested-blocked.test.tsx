@@ -8,7 +8,7 @@
  * Run: npx vitest run src/app/sales/kyc/new/__tests__/not-interested-blocked.test.tsx
  */
 import React from 'react';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 
@@ -90,6 +90,42 @@ describe('G1 — Not interested is disabled, with the reason, for approved / in-
     await user.click(await screen.findByTestId('outlet-option-o-free'));
     await waitFor(() => expect(screen.getByTestId('ni-btn')).not.toBeDisabled());
     expect(screen.queryByTestId('ni-blocked-reason')).toBeNull();
+  });
+});
+
+// NI7–NI9 (ported 2026-12-05 from the quarantined mock-era not-interested.test.tsx onto this real-data harness).
+describe('NI7–NI9 — Not interested confirmation modal', () => {
+  async function openModal(user: ReturnType<typeof userEvent.setup>) {
+    render(<NewKYCPage />);
+    await user.click(screen.getByTestId('outlet-dropdown-trigger'));
+    await user.click(await screen.findByTestId('outlet-option-o-free'));
+    await waitFor(() => expect(screen.getByTestId('ni-btn')).not.toBeDisabled());
+    await user.click(screen.getByTestId('ni-btn'));
+    return screen.findByTestId('not-interested-confirm-dialog');
+  }
+
+  it('NI7: the modal names the selected outlet', async () => {
+    const user = userEvent.setup();
+    const dialog = await openModal(user);
+    expect(within(dialog).getByText('Free Store')).toBeInTheDocument();
+  });
+
+  it('NI8: the modal says the outlet will be removed from the pending KYC list', async () => {
+    const user = userEvent.setup();
+    const dialog = await openModal(user);
+    expect(dialog).toHaveTextContent('Free Store will be removed from your pending KYC list.');
+  });
+
+  it('NI9: Cancel closes the modal without a POST, and the outlet stays selectable', async () => {
+    const user = userEvent.setup();
+    const dialog = await openModal(user);
+    await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
+
+    await waitFor(() => expect(screen.queryByTestId('not-interested-confirm-dialog')).toBeNull());
+    expect(mockFetch).not.toHaveBeenCalledWith('/api/kyc/not-interested', expect.anything());
+    expect(screen.queryByTestId('not-interested-toast')).toBeNull();
+    await user.click(screen.getByTestId('outlet-dropdown-trigger'));
+    expect(await screen.findByTestId('outlet-option-o-free')).toBeInTheDocument();
   });
 });
 

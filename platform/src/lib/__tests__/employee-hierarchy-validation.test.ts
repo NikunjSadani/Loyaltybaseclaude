@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * TDD — Employee Hierarchy Validation (pure logic, no DOM)

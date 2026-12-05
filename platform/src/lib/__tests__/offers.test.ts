@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * Offer tiles — pure formatters + the partner fetcher's shape coercion (OFFER-TILES-PLAN F1).

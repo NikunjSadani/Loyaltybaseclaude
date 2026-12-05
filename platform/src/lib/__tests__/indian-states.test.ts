@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Tests for the canonical Indian states + union territories list that backs the
  * KYC "State" searchable dropdown.

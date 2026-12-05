@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * vendors lib — pure helpers: grant filtering, tenant normalisation, ungranted-tenant

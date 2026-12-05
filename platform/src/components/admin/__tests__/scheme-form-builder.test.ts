@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Unit tests for validateSchemeFormSchema — the client-side mirror of the backend
  * form-schema validation used by the full-palette SchemeFormBuilder.

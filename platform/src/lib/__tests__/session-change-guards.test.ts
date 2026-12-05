@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * Session-change guards (logout / brand switch may be vetoed by an in-flight feature, e.g. a Sales Import upload).

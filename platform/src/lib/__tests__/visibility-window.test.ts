@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * FE mirror tests for visibility-window.ts — MUST stay in lockstep with the

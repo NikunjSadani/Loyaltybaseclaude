@@ -1,4 +1,5 @@
-﻿/**
+﻿// @vitest-environment node
+/**
  * Outlet Upload Validation — Pure Logic Tests
  *
  * Tests cover the upload flows:

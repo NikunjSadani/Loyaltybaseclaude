@@ -1,3 +1,4 @@
+// @vitest-environment node
 /// <reference types="vitest/globals" />
 /**
  * Unit tests for the Cloudflare Worker (`cloudflare-worker/worker.js`).

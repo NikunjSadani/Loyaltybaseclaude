@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * TDD tests for GSTIN helpers (frontend GST format validation).
  *
