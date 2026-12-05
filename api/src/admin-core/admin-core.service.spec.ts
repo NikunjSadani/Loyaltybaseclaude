@@ -18,7 +18,7 @@ import { TenantService } from '../tenant/tenant.service';
 import { TenantSettingsService } from '../tenant/tenant-settings.service';
 import { SalesNotificationsService } from '../notifications/sales-notifications.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
-import { istMonthBounds, istMonthKey } from '../common/ist-date';
+import { istDateKey, istMonthBounds, istMonthKey } from '../common/ist-date';
 
 const mockTx = {
   salesUser: { updateMany: jest.fn(), update: jest.fn(), upsert: jest.fn() },
@@ -1300,6 +1300,39 @@ describe('AdminCoreService', () => {
       expect(call.update.settingValue).toBe(stored);
       expect(call.create.settingValue).toBe(stored);
     });
+
+    // Same-store growth new-outlet cut-off (owner 2026-12-05): a real YYYY-MM-DD date, or empty (stored as '') to clear.
+    // Dates relative to "now" (IST day), never a fixed future date.
+    const istDay = (offsetDays: number) => istDateKey(new Date(Date.now() + offsetDays * 86_400_000));
+    it.each([
+      [istDay(-200), istDay(-200)], [` ${istDay(-1)} `, istDay(-1)], [istDay(0), istDay(0)], ['', ''], ['  ', ''], [null, ''], [undefined, ''],
+    ])('newOutletCutoffDate %j is stored as %j', async (value, stored) => {
+      await service.upsertSetting(gifsy, { key: 'newOutletCutoffDate', value });
+      const call = mockPrisma.programSetting.upsert.mock.calls.at(-1)[0];
+      expect(call.where).toEqual({ clientId_settingKey: { clientId: 'deoleo', settingKey: 'newOutletCutoffDate' } });
+      expect(call.update.settingValue).toBe(stored);
+      expect(call.create.settingValue).toBe(stored);
+      expect(mockTenantSettings.invalidate).toHaveBeenCalledWith('deoleo');
+    });
+
+    it('newOutletCutoffDate in the future (IST) is refused with a clear 400', async () => {
+      mockPrisma.programSetting.upsert.mockClear();
+      await expect(service.upsertSetting(gifsy, { key: 'newOutletCutoffDate', value: istDay(2) })).rejects.toThrow(
+        "The new-outlet cut-off can't be in the future",
+      );
+      expect(mockPrisma.programSetting.upsert).not.toHaveBeenCalled();
+    });
+
+    it.each([['2026-02-30'], ['2026-13-01'], ['01/05/2026'], ['2026-5-1'], ['tomorrow'], [20260501], [true], [{ d: '2026-05-01' }], ['1999-12-31']])(
+      'newOutletCutoffDate %j is refused with a 400 and nothing is written',
+      async (value) => {
+        mockPrisma.programSetting.upsert.mockClear();
+        await expect(service.upsertSetting(gifsy, { key: 'newOutletCutoffDate', value })).rejects.toThrow(
+          'The new-outlet cut-off must be a real date written YYYY-MM-DD',
+        );
+        expect(mockPrisma.programSetting.upsert).not.toHaveBeenCalled();
+      },
+    );
 
     // Wallet Reversal Engine: the POINTS reversal pause and the RETIRED engine-mode key are NEVER written by the generic
     // upsert — not even with allowPlatformOnlyKey (the pause has its dedicated GIFSY_ADMIN endpoint; the mode is gone).

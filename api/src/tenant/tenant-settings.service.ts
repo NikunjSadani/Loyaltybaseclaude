@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { TdsMethodology, TdsSection } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { loadOutletTypeDisplayNames, labelFor } from '../common/outlet-type-display';
+import { isValidIsoDate } from '../common/business-hours';
 
 /**
  * One enabled outlet type for the caller tenant, projected for every front-end that renders an
@@ -68,6 +69,22 @@ export const POINTS_REVERSAL_PAUSE_SETTING_KEY = 'pointsReversalApprovalsPaused'
  * incl. Deoleo). Turned ON for Bajaj only.
  */
 export const CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS_KEY = 'creditUploadNegativeDeductions';
+
+/**
+ * Per-tenant "new-outlet cut-off" (owner 2026-12-05, admin Overview → Same-store growth): an outlet that started
+ * billing counts as NEWLY ONBOARDED when its KYC was approved ON OR AFTER this IST date; older outlets are RESTARTED.
+ * A program_settings row holding 'YYYY-MM-DD', or '' = no cut-off (the default — no split, one "Started billing"
+ * figure). Gifsy-set (PUT /v1/admin/settings is GIFSY_ADMIN-only; validated in AdminCoreService.upsertSetting).
+ * Display/report only — no money path reads it. Bajaj: 2026-05-01 ("added after April 2026").
+ */
+export const NEW_OUTLET_CUTOFF_SETTING_KEY = 'newOutletCutoffDate';
+
+/** A stored cut-off value → 'YYYY-MM-DD', or null (absent / '' / malformed = no cut-off). */
+export function parseNewOutletCutoffDate(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const s = v.trim();
+  return s && isValidIsoDate(s) ? s : null;
+}
 
 export interface PointsReversalPause {
   paused: boolean;
@@ -295,6 +312,11 @@ export interface EffectiveSettings {
    * here — the money path reads getCreditUploadNegativeDeductionsUncached().
    */
   creditUploadNegativeDeductions: boolean;
+  /**
+   * New-outlet cut-off for the Same-store growth split ('YYYY-MM-DD', KYC approved on or after = newly onboarded).
+   * null = not set (default) → no split. See NEW_OUTLET_CUTOFF_SETTING_KEY.
+   */
+  newOutletCutoffDate: string | null;
 }
 
 /**
@@ -326,7 +348,8 @@ type SettingKey =
   | 'visibilityConfig'
   | 'tdsPolicy'
   | 'pointsEngine'
-  | typeof CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS_KEY;
+  | typeof CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS_KEY
+  | typeof NEW_OUTLET_CUTOFF_SETTING_KEY;
 
 const NESTED_KEYS: ReadonlySet<SettingKey> = new Set([
   'redemptionChannels',
@@ -456,6 +479,8 @@ export class TenantSettingsService {
       },
       // Upload negative POINTS → wallet deductions — OFF by default (owner 2026-11-25: Bajaj only).
       creditUploadNegativeDeductions: false,
+      // Same-store growth new-outlet cut-off — EMPTY by default (no "newly onboarded" split).
+      newOutletCutoffDate: null,
     };
   }
 
@@ -848,6 +873,10 @@ export class TenantSettingsService {
         }
         case CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS_KEY: {
           out.creditUploadNegativeDeductions = v === true;
+          break;
+        }
+        case NEW_OUTLET_CUTOFF_SETTING_KEY: {
+          out.newOutletCutoffDate = parseNewOutletCutoffDate(v);
           break;
         }
         case 'tdsPolicy': {

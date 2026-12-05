@@ -6,7 +6,7 @@
 import React from 'react';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { vi, describe, it, expect, afterEach } from 'vitest';
-import { SameStoreGrowthSection, normaliseSameStore, SAME_STORE_URL, SAME_STORE_EXPORT_URL } from '../SameStoreGrowthSection';
+import { SameStoreGrowthSection, normaliseSameStore, sharePctOf, SAME_STORE_URL, SAME_STORE_EXPORT_URL } from '../SameStoreGrowthSection';
 import { buildBridgeRows } from '../SameStoreBridgeChart';
 import { currentIstMonth } from '@/lib/visibility-report';
 
@@ -26,10 +26,27 @@ const DATA = {
   hasKpi: true,
   comparable: true,
   reason: null,
-  periods: { current: { label: 'November 2026', months: ['2026-11'] }, previous: { label: 'October 2026', months: ['2026-10'] } },
+  periods: {
+    current: { label: 'November 2026', months: ['2026-11'], readLabel: 'November 2026', shortLabel: 'Nov' },
+    previous: { label: 'October 2026', months: ['2026-10'], readLabel: 'October 2026', shortLabel: 'Oct' },
+  },
+  newOutletCutoff: null,
+  newlyOnboarded: null,
+  restarted: null,
   asOf: '2026-11-30T00:00:00.000Z',
   kpi: { code: 'SAMT', label: 'Sales', unit: 'INR' },
-  definitions: { sameStore: 'Same-store = outlets that billed in BOTH periods.', flat: 'Flat = within ±2%.' },
+  definitions: {
+    sameStore: 'Same-store = outlets that billed in BOTH periods.',
+    flat: 'Flat = within ±2%.',
+    growing: 'Growing = up by more than 2%.',
+    declining: 'Declining = down by more than 2%.',
+    previousTotal: 'Every counted outlet in October 2026.',
+    currentTotal: 'Every counted outlet in November 2026.',
+    sameStoreChange: 'The change at same stores.',
+    new: 'Started billing: an outlet active in November 2026 but not in October 2026.',
+    lost: 'A live outlet active in October 2026 but not in November 2026.',
+    deactivated: 'A removed outlet active in October 2026 but not in November 2026.',
+  },
   totals: { previous: 1_000_000, current: 1_150_000 },
   sameStore: { outlets: 120, previous: 900_000, current: 990_000, growthPct: 10 },
   new: { outlets: 15, value: 160_000 },
@@ -38,12 +55,12 @@ const DATA = {
   notes: [],
   breakdownNotes: ['Outlets that moved type between periods are counted under their type today.'],
   bridge: [
-    { key: 'PREVIOUS_TOTAL', label: 'October 2026 total', value: 1_000_000 },
-    { key: 'DEACTIVATED', label: 'Deactivated outlets (4)', value: -40_000 },
-    { key: 'LOST', label: 'Lost outlets (9)', value: -60_000 },
-    { key: 'SAME_STORE_CHANGE', label: 'Same-store change', value: 90_000 },
-    { key: 'NEW', label: 'New outlets (15)', value: 160_000 },
-    { key: 'CURRENT_TOTAL', label: 'November 2026 total', value: 1_150_000 },
+    { key: 'PREVIOUS_TOTAL', label: 'October 2026 total', value: 1_000_000, definitionKey: 'previousTotal', shareOfCurrentPct: 87 },
+    { key: 'DEACTIVATED', label: 'Deactivated outlets (4)', value: -40_000, definitionKey: 'deactivated', shareOfCurrentPct: 3.5 },
+    { key: 'LOST', label: 'Lost outlets (9)', value: -60_000, definitionKey: 'lost', shareOfCurrentPct: 5.2 },
+    { key: 'SAME_STORE_CHANGE', label: 'Same-store change', value: 90_000, definitionKey: 'sameStoreChange', shareOfCurrentPct: 7.8 },
+    { key: 'NEW', label: 'Started billing (15)', value: 160_000, definitionKey: 'new', shareOfCurrentPct: 13.9 },
+    { key: 'CURRENT_TOTAL', label: 'November 2026 total', value: 1_150_000, definitionKey: 'currentTotal', shareOfCurrentPct: 100 },
   ],
   distribution: { growing: 60, flat: 30, declining: 30 },
   breakdown: {
@@ -199,7 +216,7 @@ describe('SameStoreGrowthSection', () => {
       'same-store-bridge-SAME_STORE_CHANGE', 'same-store-bridge-NEW', 'same-store-bridge-CURRENT_TOTAL',
     ]);
     expect(within(list).getByTestId('same-store-bridge-SAME_STORE_CHANGE')).toHaveTextContent('Same-store change: +₹90,000');
-    expect(within(list).getByTestId('same-store-bridge-NEW')).toHaveTextContent('New outlets (15): +₹1,60,000');
+    expect(within(list).getByTestId('same-store-bridge-NEW')).toHaveTextContent('Started billing (15): +₹1,60,000');
     expect(within(list).getByTestId('same-store-bridge-CURRENT_TOTAL')).toHaveTextContent('November 2026 total: ₹11,50,000');
   });
 
@@ -226,7 +243,9 @@ describe('SameStoreGrowthSection', () => {
     expect(screen.getByTestId('same-store-dist-growing')).toHaveTextContent('50% of same-store');
     expect(screen.getByTestId('same-store-dist-flat')).toHaveTextContent('Flat (±2%)');
     expect(screen.getByTestId('same-store-dist-declining')).toHaveTextContent('25% of same-store');
+    expect(screen.getByTestId('same-store-dist-new')).toHaveTextContent('Started billing');
     expect(screen.getByTestId('same-store-dist-new')).toHaveTextContent('15 outlets');
+    expect(screen.getByTestId('same-store-dist-lost-sub')).toHaveTextContent('₹60,000 in October 2026 (still live)');
     expect(screen.getByTestId('same-store-dist-lost')).toHaveTextContent('9 outlets');
     expect(screen.getByTestId('same-store-dist-deactivated')).toHaveTextContent('4 outlets');
     expect(screen.getByTestId('same-store-dist-deactivated')).toHaveTextContent('₹40,000');
@@ -244,7 +263,9 @@ describe('SameStoreGrowthSection', () => {
     expect(retail).toHaveTextContent('+14.3%');
     expect(within(table).getByRole('columnheader', { name: 'Deactivated' })).toBeInTheDocument();
     const cells = within(retail).getAllByRole('cell').map((c) => c.textContent);
-    expect(cells.slice(-3)).toEqual(['10', '5', '3']); // New, Lost, Deactivated
+    expect(cells.slice(-3)).toEqual(['10', '5', '3']); // Started billing, Lost, Deactivated
+    expect(within(table).getByRole('columnheader', { name: 'Started billing' })).toBeInTheDocument();
+    expect(within(table).queryByRole('columnheader', { name: 'Newly onboarded' })).not.toBeInTheDocument();
     expect(screen.getByTestId('same-store-breakdown-notes')).toHaveTextContent('counted under their type today');
     const select = screen.getByRole('combobox', { name: 'Break down by' });
     fireEvent.change(select, { target: { value: 'program' } });
@@ -331,5 +352,144 @@ describe('SameStoreGrowthSection', () => {
     expect(calls(fn)).toHaveLength(0);
     rerender(<SameStoreGrowthSection program="" month={CUR} programReady />);
     await waitFor(() => expect(calls(fn)).toHaveLength(1));
+  });
+  it('SS14: every bridge step + direction card shows its backend definition on hover, keyboard focus and tap (Escape closes)', async () => {
+    mockFetch(() => okJson(DATA));
+    render(<SameStoreGrowthSection program="" month={CUR} />);
+    const lost = await screen.findByTestId('same-store-bridge-LOST-def');
+    const tip = screen.getByTestId('same-store-bridge-LOST-def-tip');
+    expect(tip).toHaveAttribute('role', 'tooltip');
+    expect(lost).toHaveAttribute('aria-describedby', tip.id); // read with the control even while hidden
+    expect(tip).toHaveTextContent('A live outlet active in October 2026 but not in November 2026.');
+    expect(tip).not.toBeVisible();
+    // hover
+    fireEvent.mouseEnter(lost.parentElement!);
+    expect(tip).toBeVisible();
+    fireEvent.mouseLeave(lost.parentElement!);
+    expect(tip).not.toBeVisible();
+    // keyboard focus → Escape
+    fireEvent.focus(lost);
+    expect(tip).toBeVisible();
+    fireEvent.keyDown(lost, { key: 'Escape' });
+    expect(tip).not.toBeVisible();
+    // tap pins it open (survives blur / mouse leave) until tapped again
+    fireEvent.click(lost);
+    fireEvent.blur(lost);
+    fireEvent.mouseLeave(lost.parentElement!);
+    expect(tip).toBeVisible();
+    fireEvent.click(lost);
+    expect(tip).not.toBeVisible();
+    // every step + card is a button with a definition
+    for (const k of ['PREVIOUS_TOTAL', 'DEACTIVATED', 'SAME_STORE_CHANGE', 'NEW', 'CURRENT_TOTAL']) {
+      expect(screen.getByTestId(`same-store-bridge-${k}-def`).tagName).toBe('BUTTON');
+    }
+    const card = screen.getByTestId('same-store-dist-new-def');
+    fireEvent.focus(card);
+    expect(screen.getByTestId('same-store-dist-new-def-tip')).toBeVisible();
+    expect(screen.getByTestId('same-store-dist-new-def-tip')).toHaveTextContent('Started billing: an outlet active in November 2026 but not in October 2026.');
+    for (const k of ['growing', 'flat', 'declining', 'lost', 'deactivated']) {
+      expect(screen.getByTestId(`same-store-dist-${k}-def`)).toHaveAccessibleDescription();
+    }
+  });
+
+  it('SS15: each step shows its share of the CURRENT period sales; the current total = 100%; total ≤ 0 → "—"', async () => {
+    mockFetch(() => okJson(DATA));
+    const { unmount } = render(<SameStoreGrowthSection program="" month={CUR} />);
+    expect(await screen.findByTestId('same-store-bridge-LOST-share')).toHaveTextContent('· 5.2% of Nov sales');
+    expect(screen.getByTestId('same-store-bridge-CURRENT_TOTAL-share')).toHaveTextContent('· 100.0% of Nov sales');
+    expect(screen.getByTestId('same-store-bridge-PREVIOUS_TOTAL')).toHaveTextContent('October 2026 total: ₹10,00,000 · 87.0% of Nov sales');
+    unmount();
+    vi.unstubAllGlobals();
+    // A current total ≤ 0 → no share (the backend sends null).
+    mockFetch(() => okJson({
+      ...DATA,
+      totals: { previous: 100, current: -50 },
+      bridge: DATA.bridge.map((b) => ({ ...b, shareOfCurrentPct: null })),
+    }));
+    const r2 = render(<SameStoreGrowthSection program="" month={CUR} />);
+    const share = await screen.findByTestId('same-store-bridge-LOST-share');
+    expect(share).toHaveTextContent('—');
+    expect(share).not.toHaveTextContent('%');
+    expect(share).toHaveTextContent('no share');
+    r2.unmount();
+    vi.unstubAllGlobals();
+    // An API that sends no share → the same rule on screen (|value| ÷ current, 1 dp).
+    mockFetch(() => okJson({ ...DATA, bridge: DATA.bridge.map(({ shareOfCurrentPct: _s, ...b }) => b) }));
+    render(<SameStoreGrowthSection program="" month={CUR} />);
+    expect(await screen.findByTestId('same-store-bridge-NEW-share')).toHaveTextContent('13.9% of Nov sales');
+    expect(sharePctOf(-3_797_625, 1_898_812.5)).toBe(200);
+    expect(sharePctOf(5, 0)).toBeNull();
+  });
+
+  it('SS16: with a new-outlet cut-off — Newly onboarded / Restarted cards, bridge steps and breakdown columns', async () => {
+    mockFetch(() => okJson({
+      ...DATA,
+      newOutletCutoff: '2026-05-01',
+      newlyOnboarded: { outlets: 6, value: 100_000 },
+      restarted: { outlets: 9, value: 60_000, noApprovalDate: 2 },
+      definitions: {
+        ...DATA.definitions,
+        newlyOnboarded: 'Started billing AND KYC first approved on or after 1 May 2026.',
+        restarted: 'Started billing but KYC approved before 1 May 2026 (2 outlets with no approval date).',
+      },
+      bridge: [
+        ...DATA.bridge.slice(0, 4),
+        { key: 'NEW_ONBOARDED', label: 'Newly onboarded (6)', value: 100_000, definitionKey: 'newlyOnboarded', shareOfCurrentPct: 8.7 },
+        { key: 'RESTARTED', label: 'Restarted outlets (9)', value: 60_000, definitionKey: 'restarted', shareOfCurrentPct: 5.2 },
+        DATA.bridge[5],
+      ],
+      breakdown: {
+        ...DATA.breakdown,
+        outletType: [{ ...DATA.breakdown.outletType[0], newlyOnboardedOutlets: 4, restartedOutlets: 6 }],
+      },
+    }));
+    render(<SameStoreGrowthSection program="" month={CUR} />);
+    expect(await screen.findByTestId('same-store-dist-newlyOnboarded')).toHaveTextContent('Newly onboarded');
+    expect(screen.getByTestId('same-store-dist-newlyOnboarded')).toHaveTextContent('6 outlets');
+    expect(screen.getByTestId('same-store-dist-restarted')).toHaveTextContent('9 outlets');
+    expect(screen.getByTestId('same-store-dist-restarted-sub')).toHaveTextContent('₹60,000 in November 2026 · 2 with no approval date');
+    expect(screen.queryByTestId('same-store-dist-new')).not.toBeInTheDocument();
+    fireEvent.mouseEnter(screen.getByTestId('same-store-dist-restarted-def').parentElement!);
+    expect(screen.getByTestId('same-store-dist-restarted-def-tip')).toBeVisible();
+    expect(screen.getByTestId('same-store-dist-restarted-def-tip')).toHaveTextContent('before 1 May 2026');
+    const list = screen.getByTestId('same-store-bridge-list');
+    expect(within(list).getAllByRole('listitem').map((li) => li.getAttribute('data-testid'))).toEqual([
+      'same-store-bridge-PREVIOUS_TOTAL', 'same-store-bridge-DEACTIVATED', 'same-store-bridge-LOST',
+      'same-store-bridge-SAME_STORE_CHANGE', 'same-store-bridge-NEW_ONBOARDED', 'same-store-bridge-RESTARTED', 'same-store-bridge-CURRENT_TOTAL',
+    ]);
+    expect(within(list).getByTestId('same-store-bridge-NEW_ONBOARDED')).toHaveTextContent('Newly onboarded (6): +₹1,00,000 · 8.7% of Nov sales');
+    expect(screen.getByTestId('same-store-bridge-NEW_ONBOARDED-def')).toHaveAccessibleDescription('Started billing AND KYC first approved on or after 1 May 2026.');
+    const table = screen.getByTestId('same-store-breakdown');
+    expect(within(table).getByRole('columnheader', { name: 'Newly onboarded' })).toBeInTheDocument();
+    expect(within(table).getByRole('columnheader', { name: 'Restarted' })).toBeInTheDocument();
+    expect(within(table).queryByRole('columnheader', { name: 'Started billing' })).not.toBeInTheDocument();
+    const retail = within(table).getByRole('rowheader', { name: 'RETAIL' }).closest('tr')!;
+    expect(within(retail).getAllByRole('cell').map((c) => c.textContent).slice(-4)).toEqual(['4', '6', '5', '3']);
+  });
+
+  it('SS17: a half-sent split (cut-off without the parts) is never shown — one "Started billing" card', async () => {
+    mockFetch(() => okJson({ ...DATA, newOutletCutoff: '2026-05-01', newlyOnboarded: null, restarted: null }));
+    render(<SameStoreGrowthSection program="" month={CUR} />);
+    expect(await screen.findByTestId('same-store-dist-new')).toHaveTextContent('Started billing');
+    expect(screen.queryByTestId('same-store-dist-newlyOnboarded')).not.toBeInTheDocument();
+  });
+
+  it('SS18: month in progress — subtitles say "in 1–5 Nov 2026" (not the whole month), shares say "of 1–5 Dec sales"', async () => {
+    mockFetch(() => okJson({
+      ...DATA,
+      periods: {
+        current: { label: 'December 2026', months: ['2026-12'], partial: { month: '2026-12', toDay: 5 }, readLabel: '1–5 Dec 2026', shortLabel: '1–5 Dec' },
+        previous: { label: 'November 2026', months: ['2026-11'], partial: { month: '2026-11', toDay: 5 }, readLabel: '1–5 Nov 2026', shortLabel: '1–5 Nov' },
+      },
+      definitions: { ...DATA.definitions, period: 'December 2026 is still in progress, so both periods are read only up to the same day: 1–5 Nov 2026 vs 1–5 Dec 2026.' },
+    }));
+    render(<SameStoreGrowthSection program="" month={CUR} />);
+    expect(await screen.findByTestId('same-store-dist-lost-sub')).toHaveTextContent('₹60,000 in 1–5 Nov 2026 (still live)');
+    expect(screen.getByTestId('same-store-dist-lost-sub')).not.toHaveTextContent('November 2026 (');
+    expect(screen.getByTestId('same-store-dist-deactivated-sub')).toHaveTextContent('₹40,000 in 1–5 Nov 2026 (removed from the program)');
+    expect(screen.getByTestId('same-store-dist-new-sub')).toHaveTextContent('in 1–5 Dec 2026');
+    expect(screen.getByTestId('same-store-bridge-LOST-share')).toHaveTextContent('5.2% of 1–5 Dec sales');
+    expect(screen.getByTestId('same-store-partial')).toHaveTextContent('(1–5 Nov 2026 vs 1–5 Dec 2026)');
+    expect(screen.getByTestId('same-store-definitions')).toHaveTextContent('1–5 Nov 2026 vs 1–5 Dec 2026');
   });
 });

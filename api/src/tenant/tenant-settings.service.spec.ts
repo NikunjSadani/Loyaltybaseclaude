@@ -1,4 +1,4 @@
-import { TenantSettingsService } from './tenant-settings.service';
+import { parseNewOutletCutoffDate, TenantSettingsService } from './tenant-settings.service';
 
 /**
  * Minimal Prisma mock. findMany serves getEffectiveSettings; findUnique serves the
@@ -105,6 +105,25 @@ describe('TenantSettingsService', () => {
       expect(await new TenantSettingsService(one).getCreditUploadNegativeDeductionsUncached('bajaj')).toBe(false);
       const down = { programSetting: { findUnique: jest.fn().mockRejectedValue(new Error('db down')) } } as any;
       expect(await new TenantSettingsService(down).getCreditUploadNegativeDeductionsUncached('bajaj')).toBe(false);
+    });
+  });
+
+  describe('newOutletCutoffDate (Same-store growth split — default EMPTY)', () => {
+    it('absent → null; a stored real date round-trips; empty / malformed → null', async () => {
+      expect((await new TenantSettingsService(makePrisma([])).getEffectiveSettings('deoleo')).newOutletCutoffDate).toBeNull();
+      const set = makePrisma([{ settingKey: 'newOutletCutoffDate', settingValue: '2026-05-01' }]);
+      expect((await new TenantSettingsService(set).getEffectiveSettings('bajaj')).newOutletCutoffDate).toBe('2026-05-01');
+      for (const bad of ['', '2026-02-30', 'May 2026', 20260501, null]) {
+        const p = makePrisma([{ settingKey: 'newOutletCutoffDate', settingValue: bad }]);
+        expect((await new TenantSettingsService(p).getEffectiveSettings('bajaj')).newOutletCutoffDate).toBeNull();
+      }
+    });
+
+    it('parseNewOutletCutoffDate trims and rejects impossible days', () => {
+      expect(parseNewOutletCutoffDate(' 2026-05-01 ')).toBe('2026-05-01');
+      expect(parseNewOutletCutoffDate('2024-02-29')).toBe('2024-02-29');
+      expect(parseNewOutletCutoffDate('2026-02-29')).toBeNull();
+      expect(parseNewOutletCutoffDate(undefined)).toBeNull();
     });
   });
 

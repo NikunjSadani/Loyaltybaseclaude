@@ -30,9 +30,17 @@
  * see `classifySameStore`. Totals = the real sum incl. negatives. All sums are done in FIXED 4-DECIMAL INTEGER
  * arithmetic (value × 10⁴, rounded per outlet-month cell), so totals and the bridge add up exactly.
  *
- * Queries: ≤ 8 in parallel (KPIs, outlet master + assignments, sales users, levels, programs, the period's sales
- * records in ONE `month IN (…)` read, last applied import, day sets) + 2 completeness reads (past months) + ≤ 4 day
- * reads (current period in progress) + a 1-row probe only when no loaded record carries the KPI. None per outlet.
+ * Started billing (owner 2026-12-05; was "New outlets"): active now, not in the previous period. When the tenant has a
+ * NEW-OUTLET CUT-OFF (Gifsy Settings, program_settings `newOutletCutoffDate`, default empty) it is split into NEWLY
+ * ONBOARDED (KYC first approved on/after the cut-off — `loadOnboardingDates`) and RESTARTED (the rest, incl. outlets
+ * with no approved KYC, counted in `restarted.noApprovalDate`). No cut-off → one "Started billing" figure. The two parts
+ * add up exactly to it, so the bridge identity is unchanged. Every bridge step carries its definition key and its
+ * share of the CURRENT total (`shareOfCurrentPct`).
+ *
+ * Queries: ≤ 9 in parallel (KPIs, outlet master + assignments, sales users, levels, programs, the period's sales
+ * records in ONE `month IN (…)` read, last applied import, day sets, the cut-off setting row) + 2 completeness reads
+ * (past months) + ≤ 4 day reads (current period in progress) + 1 KYC-approval read (only with a cut-off) + a 1-row
+ * probe only when no loaded record carries the KPI. None per outlet.
  */
 import { BadRequestException } from '@nestjs/common';
 import type { PrismaService } from '../../prisma/prisma.service';
@@ -53,6 +61,7 @@ import {
   resolveBillingManagerScope,
 } from './billing-progress';
 import { lastInvoiceDateOf } from '../../sales-import/apply/warnings';
+import { NEW_OUTLET_CUTOFF_SETTING_KEY, parseNewOutletCutoffDate } from '../../tenant/tenant-settings.service';
 import {
   alignedDay,
   coveredTo,
@@ -176,7 +185,24 @@ export function fromScaled(n: number): number {
   return Object.is(v, -0) ? 0 : v;
 }
 
-export type SameStoreStatus = 'GROWING' | 'FLAT' | 'DECLINING' | 'NEW' | 'LOST' | 'DEACTIVATED';
+/**
+ * NEW = started billing (no new-outlet cut-off set for the tenant). With a cut-off, NEW is split (owner 2026-12-05):
+ * NEW_ONBOARDED = its KYC was approved on/after the cut-off · RESTARTED = the rest (older outlets billing again, and
+ * outlets with no approved KYC — no onboarding date).
+ */
+export type SameStoreStatus = 'GROWING' | 'FLAT' | 'DECLINING' | 'NEW' | 'NEW_ONBOARDED' | 'RESTARTED' | 'LOST' | 'DEACTIVATED';
+
+/** True for every "started billing" status (NEW, or its split NEW_ONBOARDED / RESTARTED). */
+export const isStartedBilling = (s: SameStoreStatus): boolean => s === 'NEW' || s === 'NEW_ONBOARDED' || s === 'RESTARTED';
+
+/**
+ * Split a NEW outlet by its onboarding date (IST 'YYYY-MM-DD' of its first KYC approval, null = none) against the
+ * tenant's cut-off. No cut-off → stays NEW. No onboarding date → RESTARTED (it can't be shown to be new).
+ */
+export function splitStartedBilling(onboardedOn: string | null, cutoff: string | null): 'NEW' | 'NEW_ONBOARDED' | 'RESTARTED' {
+  if (!cutoff) return 'NEW';
+  return onboardedOn !== null && onboardedOn >= cutoff ? 'NEW_ONBOARDED' : 'RESTARTED';
+}
 
 /**
  * Where one outlet lands, from its (scaled) previous / current values and whether it is LIVE now (liveOutletWhere).
@@ -202,7 +228,9 @@ export const STATUS_LABEL: Record<SameStoreStatus, string> = {
   GROWING: 'Same store – growing',
   FLAT: 'Same store – flat',
   DECLINING: 'Same store – declining',
-  NEW: 'New',
+  NEW: 'Started billing',
+  NEW_ONBOARDED: 'Newly onboarded',
+  RESTARTED: 'Restarted',
   LOST: 'Lost',
   DEACTIVATED: 'Deactivated',
 };
@@ -217,6 +245,13 @@ export interface SameStorePeriod {
   monthsCompared: string[];
   /** The month read only up to a day (like-for-like); null = every compared month is read in full. */
   partial: { month: string; toDay: number } | null;
+  /**
+   * What was actually read, in words — "November 2026", or while a month is in progress "1–5 Nov 2026" /
+   * "Q4 2026 (Oct–Nov + 1–5 Dec)". Used wherever the screen / Excel says "in <period>".
+   */
+  readLabel: string;
+  /** Short form for "% of <period> sales": "Dec" · "1–5 Dec" · "Dec 2026" (YOY) · "Q4" · "Q4 to 5 Dec". */
+  shortLabel: string;
 }
 
 export interface SameStoreBreakdownRow {
@@ -227,9 +262,37 @@ export interface SameStoreBreakdownRow {
   current: number;
   change: number;
   growthPct: number | null;
+  /** Every outlet that started billing (newly onboarded + restarted when the tenant has a cut-off). */
   newOutlets: number;
+  /** With a new-outlet cut-off: started billing AND KYC approved on/after it (0 when no cut-off). */
+  newlyOnboardedOutlets: number;
+  /** With a new-outlet cut-off: started billing, older (or no approval date) (0 when no cut-off). */
+  restartedOutlets: number;
   lostOutlets: number;
   deactivatedOutlets: number;
+}
+
+export type SameStoreBridgeKey =
+  | 'PREVIOUS_TOTAL'
+  | 'DEACTIVATED'
+  | 'LOST'
+  | 'SAME_STORE_CHANGE'
+  | 'NEW'
+  | 'NEW_ONBOARDED'
+  | 'RESTARTED'
+  | 'CURRENT_TOTAL';
+
+export interface SameStoreBridgeStep {
+  key: SameStoreBridgeKey;
+  label: string;
+  value: number;
+  /** Key into `definitions` — the plain-English definition shown on hover / focus / tap and in the Excel. */
+  definitionKey: string;
+  /**
+   * |value| ÷ the CURRENT period total × 100, 1 dp (the growth-% rounding); the current total itself = 100.
+   * null when the current total is ≤ 0 (no meaningful share → "—").
+   */
+  shareOfCurrentPct: number | null;
 }
 
 export interface SameStoreOutletRow {
@@ -244,9 +307,14 @@ export interface SameStoreOutletRow {
   previous: number;
   current: number;
   change: number;
-  /** null for a NEW outlet (no base). */
+  /** null for an outlet that started billing (no base). */
   changePct: number | null;
   status: SameStoreStatus;
+  /**
+   * IST date ('YYYY-MM-DD') of the outlet's first KYC approval — read only when the tenant has a new-outlet cut-off
+   * (null otherwise, and when the outlet has no approved KYC).
+   */
+  onboardedOn: string | null;
 }
 
 export type SameStoreReasonCode =
@@ -274,16 +342,22 @@ export interface SameStoreGrowthData {
   kpi: { code: string; label: string; unit: string } | null;
   totals: { previous: number; current: number } | null;
   sameStore: { outlets: number; previous: number; current: number; change: number; growthPct: number | null } | null;
+  /** Every outlet that started billing (active now, not in the previous period) — newly onboarded + restarted. */
   new: { outlets: number; value: number } | null;
+  /**
+   * The tenant's new-outlet cut-off ('YYYY-MM-DD'; Gifsy Settings) — null = not set → no split (`newlyOnboarded` /
+   * `restarted` null, one "Started billing" step).
+   */
+  newOutletCutoff: string | null;
+  /** With a cut-off: started billing AND KYC approved on/after it. */
+  newlyOnboarded: { outlets: number; value: number } | null;
+  /** With a cut-off: the rest of started billing; `noApprovalDate` = how many of them have no approved KYC. */
+  restarted: { outlets: number; value: number; noApprovalDate: number } | null;
   /** Live outlets that billed before but not now. */
   lost: { outlets: number; value: number } | null;
   /** Outlets removed from the program (not live now) that billed before but not now. */
   deactivated: { outlets: number; value: number } | null;
-  bridge: Array<{
-    key: 'PREVIOUS_TOTAL' | 'DEACTIVATED' | 'LOST' | 'SAME_STORE_CHANGE' | 'NEW' | 'CURRENT_TOTAL';
-    label: string;
-    value: number;
-  }>;
+  bridge: SameStoreBridgeStep[];
   distribution: { growing: number; flat: number; declining: number; flatBandPct: number } | null;
   breakdown: { outletType: SameStoreBreakdownRow[]; program: SameStoreBreakdownRow[]; manager: SameStoreBreakdownRow[] };
   /** Plain-words caveats for the breakdown tables (always shown with them). */
@@ -311,38 +385,138 @@ export interface SameStoreGrowthData {
   rows: SameStoreOutletRow[];
 }
 
-export function sameStoreDefinitions(compare: SameStoreCompare, kpiLabel: string | null): Record<string, string> {
-  const kpi = kpiLabel ?? 'the report KPI';
+/** "1–5 Nov 2026" (or "1 Nov 2026" for day 1); `withYear: false` → "1–5 Nov". */
+export function dayRangeWords(month: string, toDay: number, withYear = true): string {
+  const [y, mo] = month.split('-').map(Number);
+  const days = toDay <= 1 ? '1' : `1–${toDay}`;
+  return `${days} ${SHORT_MONTHS[mo - 1]}${withYear ? ` ${y}` : ''}`;
+}
+
+/**
+ * The period's `readLabel` / `shortLabel` (see SameStorePeriod) from what is actually read: full months, plus — while
+ * a month is in progress — that month only up to `partial.toDay`.
+ */
+export function periodWords(
+  compare: SameStoreCompare,
+  months: readonly string[],
+  monthsCompared: readonly string[],
+  partial: SameStorePeriod['partial'],
+): { readLabel: string; shortLabel: string } {
+  const label = periodLabel(compare, months);
+  const [y, m] = months[0].split('-').map(Number);
+  if (compare !== 'QOQ') {
+    const shortMonth = SHORT_MONTHS[m - 1];
+    const yy = compare === 'YOY' ? ` ${y}` : '';
+    if (!partial) return { readLabel: label, shortLabel: `${shortMonth}${yy}` };
+    return { readLabel: dayRangeWords(partial.month, partial.toDay), shortLabel: `${dayRangeWords(partial.month, partial.toDay, false)}${yy}` };
+  }
+  const q = `Q${Math.floor((m - 1) / 3) + 1}`;
+  if (!partial) return { readLabel: label, shortLabel: q };
+  const full = monthsCompared.filter((x) => x !== partial.month);
+  const name = (k: string) => SHORT_MONTHS[Number(k.split('-')[1]) - 1];
+  const parts: string[] = [];
+  if (full.length) parts.push(full.length === 1 ? name(full[0]) : `${name(full[0])}–${name(full[full.length - 1])}`);
+  parts.push(dayRangeWords(partial.month, partial.toDay, false));
+  const pm = Number(partial.month.split('-')[1]);
   return {
-    period:
-      compare === 'QOQ'
-        ? 'The calendar quarter (Jan–Mar, Apr–Jun, Jul–Sep, Oct–Dec) containing the picked month, compared with the quarter before it. Each quarter is the sum of its months.'
-        : compare === 'YOY'
-          ? 'The picked month compared with the same month one year earlier.'
-          : 'The picked month compared with the month before it.',
+    readLabel: `${q} ${y} (${parts.join(' + ')})`,
+    shortLabel: `${q} to ${partial.toDay} ${SHORT_MONTHS[pm - 1]}`,
+  };
+}
+
+/** Context that makes the definitions concrete (period words, in-progress day, the tenant's new-outlet cut-off). */
+export interface SameStoreDefinitionContext {
+  current: Pick<SameStorePeriod, 'readLabel' | 'partial'>;
+  previous: Pick<SameStorePeriod, 'readLabel' | 'partial'>;
+  newOutletCutoff: string | null;
+  /** Restarted outlets with no approved KYC (shown in the restarted definition). */
+  noApprovalDate?: number;
+}
+
+/**
+ * Plain-English definitions — ONE source for the screen (hover / focus / tap on every bridge bar and direction card +
+ * "How this is calculated"), and the Excel About sheet. With a context they name the periods actually read (so an
+ * in-progress month says "1–5 Nov 2026 vs 1–5 Dec 2026") and, when the tenant has a new-outlet cut-off, define the
+ * newly-onboarded / restarted split.
+ */
+export function sameStoreDefinitions(
+  compare: SameStoreCompare,
+  kpiLabel: string | null,
+  ctx?: SameStoreDefinitionContext,
+): Record<string, string> {
+  const kpi = kpiLabel ?? 'the report KPI';
+  const P = ctx?.previous.readLabel ?? 'the previous period';
+  const C = ctx?.current.readLabel ?? 'the current period';
+  const cp = ctx?.current.partial;
+  const pp = ctx?.previous.partial;
+  const cutoff = ctx?.newOutletCutoff ?? null;
+  const periodBase =
+    compare === 'QOQ'
+      ? 'The calendar quarter (Jan–Mar, Apr–Jun, Jul–Sep, Oct–Dec) containing the picked month, compared with the quarter before it. Each quarter is the sum of its months.'
+      : compare === 'YOY'
+        ? 'The picked month compared with the same month one year earlier.'
+        : 'The picked month compared with the month before it.';
+  const inProgressWords =
+    cp && pp
+      ? ` ${monthLabel(cp.month)} is still in progress, so both periods are read only up to the same day: ${dayRangeWords(pp.month, pp.toDay)} vs ${dayRangeWords(cp.month, cp.toDay)}.`
+      : '';
+  const defs: Record<string, string> = {
+    period: `${periodBase}${inProgressWords}`,
     inProgress:
       'If the current period is still running, both periods are read only up to the same day of the month using day-by-day sales (like-for-like). If that day-by-day data does not exist for the earlier period, no comparison is shown.',
     value: `An outlet's value is its ${kpi} added up over the period's months, as uploaded.`,
     active:
       'An outlet is active in a period when its value is not zero — sales, or returns larger than sales (a negative value). Exactly zero = not active.',
-    sameStore: 'An outlet active in BOTH periods.',
-    new: 'An outlet active in the current period but not in the previous one.',
-    lost: 'A live outlet active in the previous period but not in the current one.',
-    deactivated:
-      'An outlet removed from the program (deleted, deactivated, parked or not interested) that was active in the previous period but not in the current one. A removed outlet active in both periods still counts as a same store.',
+    previousTotal: `The ${kpi} of every counted outlet in ${P}: same stores, plus the outlets that were lost or deactivated since.`,
+    currentTotal: `The ${kpi} of every counted outlet in ${C}: same stores, plus the outlets that started billing.`,
+    sameStore: `An outlet active in BOTH ${P} and ${C}.`,
+    sameStoreChange: `The change at same stores (outlets active in both periods): their ${C} value minus their ${P} value.`,
+    growing: `A same store whose value went up by more than ${FLAT_BAND_PCT}% of its ${P} value.`,
+    declining: `A same store whose value went down by more than ${FLAT_BAND_PCT}% of its ${P} value.`,
+    new: `Started billing: an outlet active in ${C} but not in ${P}.`,
+    lost: `A live outlet active in ${P} but not in ${C}.`,
+    deactivated: `An outlet removed from the program (deleted, deactivated, parked or not interested) that was active in ${P} but not in ${C}. A removed outlet active in both periods still counts as a same store.`,
     complete:
       'A completed month is compared only when its sales upload covers the whole month (taken after the month ended); otherwise no comparison is shown.',
     flat: `A same store whose change is within ±${FLAT_BAND_PCT}% of its previous value (of its size, ignoring the sign). Growing = the value went up by more than that; declining = it went down by more than that — so going from −2,000 to +5,000 is growing.`,
     growthPct:
       'Growth % = change ÷ previous value × 100, to 1 decimal — for the same-store headline, each breakdown row and each outlet. When the previous value is zero or negative there is no meaningful %, so only the change is shown.',
+    shareOfCurrent: `"% of ${C} sales" next to each step of the bridge = that step's amount (ignoring its sign) ÷ the ${C} total × 100, to 1 decimal; the ${C} total itself is 100%. When that total is zero or negative there is no meaningful share, so "—" is shown.`,
     totals: 'Totals are the real sum of every counted outlet’s value in that period. Returns larger than sales still count: net-negative values are included in totals.',
-    bridge: 'Previous total − deactivated outlets − lost outlets + change at same stores + new outlets = current total (exact).',
+    bridge: cutoff
+      ? 'Previous total − deactivated outlets − lost outlets + change at same stores + newly onboarded outlets + restarted outlets = current total (exact).'
+      : 'Previous total − deactivated outlets − lost outlets + change at same stores + outlets that started billing = current total (exact).',
     universe:
       'Every outlet in the outlet master, including outlets since removed (deleted, deactivated, parked, not interested). Sales for codes not in the outlet master, and outlets outside the KPI’s scope, are not counted and are shown separately.',
     notInDayData:
       'While a period is in progress, an outlet that has monthly sales but no day-by-day sales for the month being compared (removed outlets are not in the day-by-day data) cannot be compared to the same day, so it is left out and counted separately.',
     arithmetic: `Values are added in fixed 4-decimal arithmetic (exact to 1/${VALUE_SCALE} of the unit), so every total and the bridge add up exactly.`,
   };
+  if (cutoff) {
+    const cw = dayWords(cutoff);
+    const n = ctx?.noApprovalDate ?? 0;
+    defs.newlyOnboarded = `Started billing in ${C} (not active in ${P}) AND its KYC was first approved on or after ${cw} (this client's new-outlet cut-off) — an outlet added to the program since then.`;
+    defs.restarted = `Started billing in ${C} (not active in ${P}) but its KYC was first approved before ${cw} — an older outlet billing again. An outlet with no approved KYC has no onboarding date, so it is counted here too${n > 0 ? ` (${n} ${n === 1 ? 'outlet' : 'outlets'} in these figures)` : ''}.`;
+    defs.onboardingDate = `Onboarding date = the earliest KYC approval date of the outlet: the earliest of the KYCs filed for that outlet and, for KYCs not linked to a specific outlet (older or imported records), those of its owner. A KYC approved and later sent for re-KYC keeps its original approval date, so a re-KYC never makes an old outlet "newly onboarded". The new-outlet cut-off (${cw}) is set per client by Gifsy.`;
+  }
+  return defs;
+}
+
+/** Definition key per bridge step (all keys exist in `sameStoreDefinitions`). */
+export const BRIDGE_DEFINITION_KEY: Record<SameStoreBridgeKey, string> = {
+  PREVIOUS_TOTAL: 'previousTotal',
+  DEACTIVATED: 'deactivated',
+  LOST: 'lost',
+  SAME_STORE_CHANGE: 'sameStoreChange',
+  NEW: 'new',
+  NEW_ONBOARDED: 'newlyOnboarded',
+  RESTARTED: 'restarted',
+  CURRENT_TOTAL: 'currentTotal',
+};
+
+/** |part| as a % of a (scaled) current total, 1 dp with the growth-% rounding (deltaPct); null when total ≤ 0. */
+export function shareOfCurrentPct(partScaled: number, totalScaled: number): number | null {
+  return deltaPct(totalScaled + Math.abs(partScaled), totalScaled);
 }
 
 /** JSON response (drops the internal per-outlet rows). */
@@ -366,6 +540,8 @@ interface Acc {
   prev: number;
   cur: number;
   newOutlets: number;
+  newlyOnboardedOutlets: number;
+  restartedOutlets: number;
   lostOutlets: number;
   deactivatedOutlets: number;
 }
@@ -373,11 +549,14 @@ interface Acc {
 function addTo(map: Map<string, Acc>, key: string, label: string, status: SameStoreStatus, prev: number, cur: number): void {
   let a = map.get(key);
   if (!a) {
-    a = { label, sameStoreOutlets: 0, prev: 0, cur: 0, newOutlets: 0, lostOutlets: 0, deactivatedOutlets: 0 };
+    a = { label, sameStoreOutlets: 0, prev: 0, cur: 0, newOutlets: 0, newlyOnboardedOutlets: 0, restartedOutlets: 0, lostOutlets: 0, deactivatedOutlets: 0 };
     map.set(key, a);
   }
-  if (status === 'NEW') a.newOutlets++;
-  else if (status === 'LOST') a.lostOutlets++;
+  if (isStartedBilling(status)) {
+    a.newOutlets++;
+    if (status === 'NEW_ONBOARDED') a.newlyOnboardedOutlets++;
+    else if (status === 'RESTARTED') a.restartedOutlets++;
+  } else if (status === 'LOST') a.lostOutlets++;
   else if (status === 'DEACTIVATED') a.deactivatedOutlets++;
   else {
     a.sameStoreOutlets++;
@@ -397,6 +576,8 @@ function breakdownRows(map: Map<string, Acc>): SameStoreBreakdownRow[] {
       change: fromScaled(a.cur - a.prev),
       growthPct: deltaPct(a.cur, a.prev),
       newOutlets: a.newOutlets,
+      newlyOnboardedOutlets: a.newlyOnboardedOutlets,
+      restartedOutlets: a.restartedOutlets,
       lostOutlets: a.lostOutlets,
       deactivatedOutlets: a.deactivatedOutlets,
       _sort: a.prev,
@@ -410,7 +591,7 @@ function hasKey(values: unknown, code: string): boolean {
 }
 
 /** "2026-11-27" → "27 Nov 2026". */
-function dayWords(isoDate: string): string {
+export function dayWords(isoDate: string): string {
   const [y, mo, d] = isoDate.split('-').map(Number);
   return `${d} ${SHORT_MONTHS[mo - 1] ?? mo} ${y}`;
 }
@@ -480,6 +661,66 @@ export async function loadMonthCompleteness(
   return out;
 }
 
+/**
+ * Onboarding date per outlet = the IST day of the EARLIEST `approvedAt` among the KYC submissions that belong to it —
+ * whatever each submission's status is NOW. `approvedAt` is written only when a KYC is approved (kyc.service
+ * commit-approve; vendor-imported rows carry their original approval date), and re-KYC flips the original APPROVED
+ * row to RE_KYC_REQUIRED in place while keeping its `approvedAt` (the re-KYC itself is a NEW row with a later
+ * approval). Filtering on status = APPROVED would therefore re-date a re-KYC'd outlet to its re-approval (falsely
+ * "newly onboarded") or lose its date while the re-KYC is pending — so the status is deliberately NOT filtered
+ * (the same rule as the visibility scope's `approvedAt` read).
+ *
+ * The submissions that belong to an outlet (ONE tenant-scoped read, no per-outlet queries) — the earliest of:
+ *   1. outlet-linked: `kyc_submissions.outletId = outlets.id` (every KYC filed since the column was added);
+ *   2. owner-level, no outlet link: `outletId` null AND `partnerId = outlets.partnerId` (legacy rows, vendor imports);
+ *   3. login-level, no outlet or owner link: `outletId` null AND `partnerId` null AND `userId` = the owner's login
+ *      (`channel_partners.userId`) — a submission made before the owner record existed (kyc-eligibility.ts).
+ * A submission linked to ANOTHER outlet never dates this one, so a multi-outlet owner's newer shop is not back-dated by
+ * its older shop's KYC. Tenant scope (kyc_submissions has no clientId): 1 via outlet.clientId, 2 via partner.clientId,
+ * 3 via user.clientId.
+ */
+export async function loadOnboardingDates(
+  prisma: PrismaService,
+  clientId: string,
+  outlets: ReadonlyArray<{ id: string; partnerId: string | null; partnerUserId?: string | null }>,
+): Promise<Map<string, string>> {
+  const rows = ((await prisma.kycSubmission.findMany({
+    where: {
+      approvedAt: { not: null },
+      OR: [
+        { outlet: { clientId } },
+        { outletId: null, partner: { clientId } },
+        { outletId: null, partnerId: null, user: { clientId } },
+      ],
+    },
+    select: { outletId: true, partnerId: true, userId: true, approvedAt: true },
+  })) ?? []) as Array<{ outletId: string | null; partnerId: string | null; userId: string | null; approvedAt: Date | null }>;
+  const byOutlet = new Map<string, number>();
+  const byPartner = new Map<string, number>();
+  const byUser = new Map<string, number>();
+  const keepMin = (m: Map<string, number>, k: string, t: number) => {
+    const c = m.get(k);
+    if (c === undefined || t < c) m.set(k, t);
+  };
+  for (const r of rows) {
+    const t = r.approvedAt instanceof Date ? r.approvedAt.getTime() : NaN;
+    if (!Number.isFinite(t)) continue;
+    if (r.outletId) keepMin(byOutlet, r.outletId, t);
+    else if (r.partnerId) keepMin(byPartner, r.partnerId, t);
+    else if (r.userId) keepMin(byUser, r.userId, t);
+  }
+  const out = new Map<string, string>();
+  for (const o of outlets) {
+    const cands = [
+      byOutlet.get(o.id),
+      o.partnerId ? byPartner.get(o.partnerId) : undefined,
+      o.partnerUserId ? byUser.get(o.partnerUserId) : undefined,
+    ].filter((x): x is number => x !== undefined);
+    if (cands.length) out.set(o.id, istDateKey(new Date(Math.min(...cands))));
+  }
+  return out;
+}
+
 export async function loadSameStoreGrowth(
   prisma: PrismaService,
   clientId: string,
@@ -507,7 +748,7 @@ export async function loadSameStoreGrowth(
     retentionMonths,
   };
 
-  const [kpiRows, outlets, salesUsers, levels, availablePrograms, records, lastApplied, daySets] = await Promise.all([
+  const [kpiRows, outlets, salesUsers, levels, availablePrograms, records, lastApplied, daySets, cutoffRow] = await Promise.all([
     prisma.kpiDef.findMany({
       where: { clientId, enabled: true },
       orderBy: [{ order: 'asc' }, { code: 'asc' }],
@@ -520,6 +761,9 @@ export async function loadSameStoreGrowth(
     prisma.outlet.findMany({
       where: { clientId },
       select: {
+        id: true,
+        partnerId: true,
+        partner: { select: { userId: true } },
         outletCode: true,
         name: true,
         programName: true,
@@ -556,7 +800,13 @@ export async function loadSameStoreGrowth(
     }),
     loadLastApplied(prisma, clientId, asOfMonth),
     inProgress ? loadDaySets(prisma, clientId, ctx.cutoff) : Promise.resolve(null),
+    // The tenant's new-outlet cut-off (Gifsy Settings; '' / absent = none → no newly-onboarded split).
+    prisma.programSetting.findUnique({
+      where: { clientId_settingKey: { clientId, settingKey: NEW_OUTLET_CUTOFF_SETTING_KEY } },
+      select: { settingValue: true },
+    }),
   ]);
+  const newOutletCutoff = parseNewOutletCutoffDate(cutoffRow?.settingValue);
 
   // ── dropdowns + manager scope (billing card semantics) ──
   const availableManagers = billingAvailableManagers(salesUsers, levels);
@@ -579,6 +829,7 @@ export async function loadSameStoreGrowth(
     months,
     monthsCompared: comparedMonths,
     partial,
+    ...periodWords(f.compare, months, comparedMonths, partial),
   });
   const notes: string[] = [];
   const base: SameStoreGrowthData = {
@@ -599,6 +850,9 @@ export async function loadSameStoreGrowth(
     totals: null,
     sameStore: null,
     new: null,
+    newOutletCutoff,
+    newlyOnboarded: null,
+    restarted: null,
     lost: null,
     deactivated: null,
     bridge: [],
@@ -610,14 +864,29 @@ export async function loadSameStoreGrowth(
     ],
     notCounted: null,
     notes,
-    definitions: sameStoreDefinitions(f.compare, kpi?.label ?? null),
+    definitions: {},
     managerName,
     availablePrograms,
     availableOutletTypes,
     availableManagers,
     rows: [],
   };
-  const notComparable = (reasonCode: SameStoreReasonCode, reason: string): SameStoreGrowthData => ({ ...base, reasonCode, reason });
+  const definitionsNow = (noApprovalDate?: number) =>
+    sameStoreDefinitions(f.compare, kpi?.label ?? null, {
+      current: base.periods.current,
+      previous: base.periods.previous,
+      newOutletCutoff,
+      noApprovalDate,
+    });
+  base.definitions = definitionsNow();
+  // Definitions are rebuilt at return time, so a result that stops after the in-progress periods were set still says
+  // "1–N Nov" (never the whole month).
+  const notComparable = (reasonCode: SameStoreReasonCode, reason: string): SameStoreGrowthData => ({
+    ...base,
+    definitions: definitionsNow(),
+    reasonCode,
+    reason,
+  });
 
   if (!kpiDef || !kpi) {
     // hasData keeps its meaning ("this client has sales records at all"); the card explains the missing KPI.
@@ -684,6 +953,9 @@ export async function loadSameStoreGrowth(
     D = Math.max(1, D);
     // Both months to the SAME day: min(D, length of the earlier month) — e.g. 1–28 Mar vs 1–28 Feb.
     const day = alignedDay(D, toDay.previous);
+    // The like-for-like window is known from here on — every result (comparable or not) names it ("1–5 Nov").
+    base.periods.current = period(curMonths, compared.map((p) => p.current), { month: toDay.current, toDay: day });
+    base.periods.previous = period(prevMonths, compared.map((p) => p.previous), { month: toDay.previous, toDay: day });
     const ps = priorStatus(sets, toDay.previous, day, ctx);
     if (!ps.available) {
       return notComparable(
@@ -707,8 +979,6 @@ export async function loadSameStoreGrowth(
     dayPrev = scale(rp.byCode);
     inDayCur = new Set(ac.byCode.keys());
     inDayPrev = new Set(ap.byCode.keys());
-    base.periods.current.partial = { month: toDay.current, toDay: day };
-    base.periods.previous.partial = { month: toDay.previous, toDay: day };
     notes.push(
       `Sales for codes not in the outlet master are counted for completed months only — the day-by-day data for ${monthLabel(toDay.current)} and ${monthLabel(toDay.previous)} has no rows for them.`,
     );
@@ -800,6 +1070,11 @@ export async function loadSameStoreGrowth(
     return out;
   };
 
+  // ── onboarding dates (only when the tenant has a new-outlet cut-off — otherwise nothing is split) ──
+  const onboardedOnById = newOutletCutoff
+    ? await loadOnboardingDates(prisma, clientId, outlets.map((o) => ({ id: o.id, partnerId: o.partnerId, partnerUserId: o.partner?.userId ?? null })))
+    : null;
+
   // ── per outlet ──
   const appliesTo = kpiOutletPredicate(kpiDef);
   const rosterCodes = new Set<string>();
@@ -808,6 +1083,7 @@ export async function loadSameStoreGrowth(
   const byProgram = new Map<string, Acc>();
   const byManager = new Map<string, Acc>();
   let samePrev = 0, sameCur = 0, sameN = 0, newN = 0, newV = 0, lostN = 0, lostV = 0, deacN = 0, deacV = 0;
+  let onbN = 0, onbV = 0, restN = 0, restV = 0, noDateN = 0;
   let growing = 0, flat = 0, declining = 0;
   const outsideScope = { outlets: 0, previous: 0, current: 0 };
   const notInDay = { outlets: 0, previous: 0, current: 0 };
@@ -839,11 +1115,21 @@ export async function loadSameStoreGrowth(
       outsideScope.current += cur;
       continue;
     }
-    const status = classifySameStore(prev, cur, live);
-    if (!status) continue;
-    if (status === 'NEW') {
+    const base0 = classifySameStore(prev, cur, live);
+    if (!base0) continue;
+    const onboardedOn = onboardedOnById?.get(o.id) ?? null;
+    const status: SameStoreStatus = base0 === 'NEW' ? splitStartedBilling(onboardedOn, newOutletCutoff) : base0;
+    if (isStartedBilling(status)) {
       newN++;
       newV += cur;
+      if (status === 'NEW_ONBOARDED') {
+        onbN++;
+        onbV += cur;
+      } else if (status === 'RESTARTED') {
+        restN++;
+        restV += cur;
+        if (onboardedOn === null) noDateN++;
+      }
     } else if (status === 'LOST') {
       lostN++;
       lostV += prev;
@@ -878,6 +1164,7 @@ export async function loadSameStoreGrowth(
       change: fromScaled(cur - prev),
       changePct: deltaPct(cur, prev),
       status,
+      onboardedOn,
     });
   }
   if (notInDay.outlets > 0) {
@@ -907,7 +1194,7 @@ export async function loadSameStoreGrowth(
     stray.current += sc;
   }
 
-  const order: Record<SameStoreStatus, number> = { DECLINING: 0, FLAT: 1, GROWING: 2, NEW: 3, LOST: 4, DEACTIVATED: 5 };
+  const order: Record<SameStoreStatus, number> = { DECLINING: 0, FLAT: 1, GROWING: 2, NEW: 3, NEW_ONBOARDED: 3, RESTARTED: 4, LOST: 5, DEACTIVATED: 6 };
   rows.sort((a, b) => order[a.status] - order[b.status] || a.change - b.change || a.outletCode.localeCompare(b.outletCode));
 
   const totalPrev = samePrev + lostV + deacV;
@@ -918,9 +1205,31 @@ export async function loadSameStoreGrowth(
     current: fromScaled(x.current),
   });
 
+  // The bridge (exact: previous − deactivated − lost + same-store change + started billing = current). With a cut-off,
+  // "started billing" is shown as its two parts (newly onboarded + restarted, which add up to it exactly).
+  const step = (key: SameStoreBridgeKey, label: string, scaled: number): SameStoreBridgeStep => ({
+    key,
+    label,
+    value: fromScaled(scaled),
+    definitionKey: BRIDGE_DEFINITION_KEY[key],
+    shareOfCurrentPct: shareOfCurrentPct(scaled, totalCur),
+  });
+  const startedSteps: SameStoreBridgeStep[] = newOutletCutoff
+    ? [step('NEW_ONBOARDED', `Newly onboarded (${onbN})`, onbV), step('RESTARTED', `Restarted outlets (${restN})`, restV)]
+    : [step('NEW', `Started billing (${newN})`, newV)];
+  const bridge: SameStoreBridgeStep[] = [
+    step('PREVIOUS_TOTAL', `${base.periods.previous.label} total`, totalPrev),
+    step('DEACTIVATED', `Deactivated outlets (${deacN})`, -deacV),
+    step('LOST', `Lost outlets (${lostN})`, -lostV),
+    step('SAME_STORE_CHANGE', `Change at same stores (${sameN})`, sameCur - samePrev),
+    ...startedSteps,
+    step('CURRENT_TOTAL', `${base.periods.current.label} total`, totalCur),
+  ];
+
   return {
     ...base,
     comparable: true,
+    definitions: definitionsNow(noDateN),
     totals: { previous: fromScaled(totalPrev), current: fromScaled(totalCur) },
     sameStore: {
       outlets: sameN,
@@ -930,16 +1239,11 @@ export async function loadSameStoreGrowth(
       growthPct: deltaPct(sameCur, samePrev),
     },
     new: { outlets: newN, value: fromScaled(newV) },
+    newlyOnboarded: newOutletCutoff ? { outlets: onbN, value: fromScaled(onbV) } : null,
+    restarted: newOutletCutoff ? { outlets: restN, value: fromScaled(restV), noApprovalDate: noDateN } : null,
     lost: { outlets: lostN, value: fromScaled(lostV) },
     deactivated: { outlets: deacN, value: fromScaled(deacV) },
-    bridge: [
-      { key: 'PREVIOUS_TOTAL', label: `${base.periods.previous.label} total`, value: fromScaled(totalPrev) },
-      { key: 'DEACTIVATED', label: `Deactivated outlets (${deacN})`, value: fromScaled(-deacV) },
-      { key: 'LOST', label: `Lost outlets (${lostN})`, value: fromScaled(-lostV) },
-      { key: 'SAME_STORE_CHANGE', label: `Change at same stores (${sameN})`, value: fromScaled(sameCur - samePrev) },
-      { key: 'NEW', label: `New outlets (${newN})`, value: fromScaled(newV) },
-      { key: 'CURRENT_TOTAL', label: `${base.periods.current.label} total`, value: fromScaled(totalCur) },
-    ],
+    bridge,
     distribution: { growing, flat, declining, flatBandPct: FLAT_BAND_PCT },
     breakdown: { outletType: breakdownRows(byType), program: breakdownRows(byProgram), manager: breakdownRows(byManager) },
     notCounted: { notInOutletMaster: unscale(stray), outsideKpiScope: unscale(outsideScope), notInDayData: unscale(notInDay) },

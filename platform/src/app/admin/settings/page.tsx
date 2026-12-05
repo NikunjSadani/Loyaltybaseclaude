@@ -23,6 +23,7 @@ import {
 import { useAdminSession } from '@/lib/admin-session'
 import { useAssumedContext } from '@/lib/use-assumed-context'
 import { OtpTemplatesCard } from '@/components/admin/otp-templates-card'
+import { NewOutletCutoffCard } from '@/components/admin/new-outlet-cutoff-card'
 import { PayoutTrackerRecipientsSection, UNSAVED_TRACKER_MESSAGE } from '@/components/operator/payout-tracker-recipients-section'
 import { useUnsavedChangesGuard } from '@/lib/use-unsaved-changes-guard'
 import { getStoredUser } from '@/lib/auth-client'
@@ -1180,6 +1181,9 @@ export default function SettingsPage() {
           )}
         </CardContent>
       </Card>
+
+      {/* ── New-outlet cut-off for Same-store growth (per-tenant, Gifsy-set) ── */}
+      <NewOutletCutoffCard isGifsyAdmin={isGifsyAdmin} />
 
       {/* ── Visibility Capture Mode (GIFSY_ADMIN only) ── */}
       {isGifsyAdmin && (

@@ -18,6 +18,10 @@ import { shiftMonth } from './billing-comparison';
 import {
   classifySameStore,
   comparePeriods,
+  dayRangeWords,
+  periodWords,
+  shareOfCurrentPct,
+  splitStartedBilling,
   FLAT_BAND_PCT,
   fromScaled,
   loadSameStoreGrowth,
@@ -54,7 +58,12 @@ interface O {
   oldReps?: string[];
   removed?: 'deleted' | 'deactivated' | 'parked';
   clientId?: string;
+  /** Owner (ChannelPartner id); default `p-<code>`. */
+  partner?: string | null;
+  /** The owner's login (channel_partners.userId); default `u-<partner>`. */
+  partnerUser?: string | null;
 }
+interface Kyc { clientId?: string; outletId?: string | null; partnerId?: string | null; userId?: string | null; status?: string; approvedAt: Date | null }
 interface Rec { clientId?: string; outletCode: string; month: string; kpiValues: Record<string, unknown>; updatedAt: Date }
 interface DayRow { clientId?: string; outletCode: string; month: string; day: number; mtdValues: Record<string, unknown> }
 interface World {
@@ -66,6 +75,9 @@ interface World {
   imports: Array<{ clientId?: string; id: string; createdAt: Date; monthSummaries: Array<{ month: string; lastDate?: string }> }>;
   applies: Array<{ clientId?: string; month: string; importId: string; createdAt: Date; definitionsSnapshot: Array<{ kpiCode: string }> }>;
   days: DayRow[];
+  /** program_settings newOutletCutoffDate (raw stored value); undefined = no row. */
+  cutoff?: unknown;
+  kyc: Kyc[];
 }
 
 function world(p: Partial<World> = {}): World {
@@ -78,6 +90,7 @@ function world(p: Partial<World> = {}): World {
     imports: [],
     applies: [],
     days: [],
+    kyc: [],
     ...p,
   };
 }
@@ -112,6 +125,9 @@ function makePrisma(w: World) {
         const mine = w.outlets.filter((o) => tenantOf(o) === where.clientId);
         if (distinct) return [...new Set(mine.map((o) => o.program).filter((x): x is string => !!x))].sort().map((programName) => ({ programName }));
         return mine.map((o) => ({
+          id: `id-${o.code}`,
+          partnerId: o.partner === undefined ? `p-${o.code}` : o.partner,
+          partner: o.partner === null ? null : { userId: o.partnerUser === undefined ? `u-${o.partner ?? `p-${o.code}`}` : o.partnerUser },
           outletCode: o.code,
           name: o.name ?? `Outlet ${o.code}`,
           programName: o.program ?? null,
@@ -163,6 +179,33 @@ function makePrisma(w: World) {
       findMany: jest.fn(async ({ where }: { where: { clientId: string; month: { gte: string } } }) =>
         w.sets.filter((s) => tenantOf(s) === where.clientId && s.month >= where.month.gte),
       ),
+    },
+    programSetting: {
+      findUnique: jest.fn(async ({ where }: { where: { clientId_settingKey: { clientId: string; settingKey: string } } }) => {
+        const { clientId, settingKey } = where.clientId_settingKey;
+        expect(settingKey).toBe('newOutletCutoffDate');
+        return clientId === T && w.cutoff !== undefined ? { settingValue: w.cutoff } : null;
+      }),
+    },
+    kycSubmission: {
+      // Honours the REAL filter the loader sends (incl. a status filter, should one ever be re-added — the re-KYC test
+      // would then fail): approvedAt not null, optional status, and the three tenant-scoped OR branches.
+      findMany: jest.fn(async ({ where }: { where: Record<string, unknown> & { OR: Array<Record<string, unknown>> } }) => {
+        expect(where.approvedAt).toEqual({ not: null });
+        const tenantOutletIds = (c: string) => new Set(w.outlets.filter((o) => tenantOf(o) === c).map((o) => `id-${o.code}`));
+        const match = (k: Kyc, b: Record<string, unknown>): boolean => {
+          if ('outlet' in b) return !!k.outletId && tenantOutletIds((b.outlet as { clientId: string }).clientId).has(k.outletId);
+          if (b.outletId !== null || k.outletId) return false;
+          if ('partner' in b) return !!k.partnerId && tenantOf(k) === (b.partner as { clientId: string }).clientId;
+          if ('user' in b) return b.partnerId === null && !k.partnerId && !!k.userId && tenantOf(k) === (b.user as { clientId: string }).clientId;
+          throw new Error(`unexpected OR branch ${JSON.stringify(b)}`);
+        };
+        return w.kyc
+          .filter((k) => k.approvedAt !== null)
+          .filter((k) => (where.status === undefined ? true : (k.status ?? 'APPROVED') === where.status))
+          .filter((k) => where.OR.some((b) => match(k, b)))
+          .map((k) => ({ outletId: k.outletId ?? null, partnerId: k.partnerId ?? null, userId: k.userId ?? null, approvedAt: k.approvedAt }));
+      }),
     },
     $queryRaw: jest.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
       const sql = strings.join('?');
@@ -335,7 +378,9 @@ describe('loadSameStoreGrowth — past MOM (full vs full)', () => {
   it('totals incl. negatives, same / new / lost / deactivated, distribution, exact bridge', async () => {
     const { d } = await load(base(), F({ month: PM }));
     expect(d).toMatchObject({ hasData: true, hasKpi: true, comparable: true, reason: null, inProgress: false, month: PM });
-    expect(d.periods.current).toEqual({ label: monthLabel(PM), months: [PM], monthsCompared: [PM], partial: null });
+    expect(d.periods.current).toEqual({
+      label: monthLabel(PM), months: [PM], monthsCompared: [PM], partial: null, readLabel: monthLabel(PM), shortLabel: SHORT[Number(PM.slice(5)) - 1],
+    });
     expect(d.periods.previous.months).toEqual([PP]);
     expect(d.kpi).toEqual({ code: 'TOTAL', label: 'Total sales', unit: 'INR' });
     // prev: 100+1000+1000+300−50+40+200 = 2590 · cur: 150+1020+979.99+0.1+0.2+70−30 = 2190.29
@@ -348,6 +393,17 @@ describe('loadSameStoreGrowth — past MOM (full vs full)', () => {
     expect(d.bridge.map((b) => [b.key, b.value])).toEqual([
       ['PREVIOUS_TOTAL', 2590], ['DEACTIVATED', -300], ['LOST', -40], ['SAME_STORE_CHANGE', -60.01], ['NEW', 0.3], ['CURRENT_TOTAL', 2190.29],
     ]);
+    // No cut-off → no split; the step is "Started billing" (renamed from "New outlets").
+    expect(d.newOutletCutoff).toBeNull();
+    expect(d.newlyOnboarded).toBeNull();
+    expect(d.restarted).toBeNull();
+    expect(d.bridge.find((b) => b.key === 'NEW')!.label).toBe('Started billing (2)');
+    expect(d.definitions.newlyOnboarded).toBeUndefined();
+    // Each step: its definition key + its share of the current total (|value| ÷ 2190.29, 1 dp; the total = 100).
+    expect(d.bridge.map((b) => [b.definitionKey, b.shareOfCurrentPct])).toEqual([
+      ['previousTotal', 118.2], ['deactivated', 13.7], ['lost', 1.8], ['sameStoreChange', 2.7], ['new', 0], ['currentTotal', 100],
+    ]);
+    for (const b of d.bridge) expect(typeof d.definitions[b.definitionKey]).toBe('string');
     const s = d.bridge.map((b) => toScaled(b.value));
     expect(s[0] + s[1] + s[2] + s[3] + s[4]).toBe(s[5]); // exact, negatives included
     expect(d.notCounted).toEqual({
@@ -393,7 +449,7 @@ describe('loadSameStoreGrowth — past MOM (full vs full)', () => {
     const { d } = await load(base(), F({ month: PM }));
     expect(d.breakdown.outletType.find((r) => r.key === 'RETAIL')).toEqual({
       key: 'RETAIL', label: 'RETAIL', sameStoreOutlets: 5, previous: 2250, current: 2189.99, change: -60.01, growthPct: -2.7,
-      newOutlets: 0, lostOutlets: 1, deactivatedOutlets: 1,
+      newOutlets: 0, newlyOnboardedOutlets: 0, restartedOutlets: 0, lostOutlets: 1, deactivatedOutlets: 1,
     });
     expect(d.breakdown.outletType.find((r) => r.key === 'WHOLESALE')).toMatchObject({ sameStoreOutlets: 0, newOutlets: 2, growthPct: null });
     expect(d.breakdown.program.find((r) => r.key === 'Gold')).toMatchObject({ sameStoreOutlets: 2, previous: 1100, current: 1170, lostOutlets: 0, deactivatedOutlets: 1 });
@@ -593,6 +649,11 @@ describe('loadSameStoreGrowth — current period in progress (like-for-like to t
     const { d } = await load(w, F(), now);
     expect(d.comparable).toBe(false);
     expect(d.reason).toContain(`${monthLabel(m(-1))}'s day-by-day sales only go up to day 9`);
+    // audit #8: the not-comparable result still names the like-for-like window, not the whole month.
+    const ps = SHORT[Number(m(-1).slice(5)) - 1];
+    expect(d.periods.previous.readLabel).toBe(`1–${d.periods.previous.partial!.toDay} ${ps} ${m(-1).slice(0, 4)}`);
+    expect(d.definitions.lost).toContain(`active in 1–${d.periods.previous.partial!.toDay} ${ps}`);
+    expect(d.definitions.period).toContain('both periods are read only up to the same day');
   });
 
   it('QOQ in progress: earlier months full vs full, the current month to the same day, later months left out', async () => {
@@ -655,6 +716,232 @@ describe('loadSameStoreGrowth — no data / no KPI / isolation', () => {
   });
 });
 
+// ─── Started billing split: newly onboarded vs restarted (owner 2026-12-05) ──────────────────────────────────────────
+
+describe('periodWords / share of the current total', () => {
+  it('in-progress words: MOM / YOY day ranges, QOQ month list + the partial month', () => {
+    expect(periodWords('MOM', ['2026-12'], ['2026-12'], null)).toEqual({ readLabel: 'December 2026', shortLabel: 'Dec' });
+    expect(periodWords('MOM', ['2026-12'], ['2026-12'], { month: '2026-12', toDay: 5 })).toEqual({ readLabel: '1–5 Dec 2026', shortLabel: '1–5 Dec' });
+    expect(periodWords('YOY', ['2026-12'], ['2026-12'], { month: '2026-12', toDay: 1 })).toEqual({ readLabel: '1 Dec 2026', shortLabel: '1 Dec 2026' });
+    expect(periodWords('YOY', ['2026-12'], ['2026-12'], null).shortLabel).toBe('Dec 2026');
+    const q = ['2026-10', '2026-11', '2026-12'];
+    expect(periodWords('QOQ', q, q, { month: '2026-12', toDay: 5 })).toEqual({ readLabel: 'Q4 2026 (Oct–Nov + 1–5 Dec)', shortLabel: 'Q4 to 5 Dec' });
+    expect(periodWords('QOQ', q, ['2026-10'], { month: '2026-10', toDay: 9 })).toEqual({ readLabel: 'Q4 2026 (1–9 Oct)', shortLabel: 'Q4 to 9 Oct' });
+    expect(periodWords('QOQ', q, ['2026-10', '2026-11'], { month: '2026-11', toDay: 3 }).readLabel).toBe('Q4 2026 (Oct + 1–3 Nov)');
+    expect(periodWords('QOQ', q, q, null)).toEqual({ readLabel: 'Q4 2026 (Oct–Dec)', shortLabel: 'Q4' });
+    expect(dayRangeWords('2026-11', 5)).toBe('1–5 Nov 2026');
+  });
+
+  it('share = |part| ÷ current total, 1 dp (growth-% rounding); total ≤ 0 → null', () => {
+    expect(shareOfCurrentPct(toScaled(-3797625), toScaled(1898812.5))).toBe(200);
+    expect(shareOfCurrentPct(toScaled(1898812.5), toScaled(1898812.5))).toBe(100);
+    expect(shareOfCurrentPct(toScaled(1), toScaled(8))).toBe(12.5);
+    expect(shareOfCurrentPct(toScaled(5), 0)).toBeNull();
+    expect(shareOfCurrentPct(toScaled(5), toScaled(-10))).toBeNull();
+  });
+
+  it('splitStartedBilling: no cut-off → NEW; on/after → NEW_ONBOARDED; before / no date → RESTARTED', () => {
+    expect(splitStartedBilling('2026-06-01', null)).toBe('NEW');
+    expect(splitStartedBilling('2026-05-01', '2026-05-01')).toBe('NEW_ONBOARDED');
+    expect(splitStartedBilling('2026-04-30', '2026-05-01')).toBe('RESTARTED');
+    expect(splitStartedBilling(null, '2026-05-01')).toBe('RESTARTED');
+  });
+});
+
+describe('loadSameStoreGrowth — new-outlet cut-off (newly onboarded vs restarted)', () => {
+  const CUTOFF = `${m(-6)}-01`;
+  /** 20:00 UTC on the day BEFORE the cut-off = 01:30 IST ON the cut-off day. */
+  const justAfterCutoffIst = () => {
+    const [y, mo] = m(-6).split('-').map(Number);
+    return new Date(Date.UTC(y, mo - 1, 0, 20, 0));
+  };
+  function split(): World {
+    const w = base();
+    w.cutoff = CUTOFF;
+    // NEW outlets in base(): C (0.1), D (0.2). Add more started-billing outlets incl. a negative one.
+    w.outlets.push(
+      { code: 'P' }, // no KYC at all → restarted, "no approval date"
+      { code: 'M1', partner: 'pm' }, // multi-outlet owner: its OWN old KYC → restarted
+      { code: 'M2', partner: 'pm' }, // same owner, its own recent KYC → newly onboarded (not back-dated by M1)
+      { code: 'Q' }, // approved 01:30 IST on the cut-off day → newly onboarded
+      { code: 'R2', partner: null }, // no owner, no KYC → restarted
+    );
+    w.records.push(rec('P', PM, 7), rec('M1', PM, 10), rec('M2', PM, -4), rec('Q', PM, 3), rec('R2', PM, 1));
+    w.kyc.push(
+      { outletId: 'id-C', partnerId: 'p-C', approvedAt: at(m(-3), 10) }, // filed for C, after the cut-off
+      { outletId: null, partnerId: 'p-D', approvedAt: at(m(-12), 1) }, // legacy / imported owner-level, before
+      { outletId: null, partnerId: 'p-D', approvedAt: at(m(-1), 1) }, // a later one never moves the FIRST approval
+      { outletId: 'id-M1', partnerId: 'pm', approvedAt: at(m(-20), 1) },
+      { outletId: 'id-M2', partnerId: 'pm', approvedAt: at(m(-2), 3) },
+      { outletId: 'id-M2', partnerId: 'pm', status: 'PENDING_GIFSY', approvedAt: null }, // never approved → ignored
+      { outletId: 'id-Q', partnerId: 'p-Q', approvedAt: justAfterCutoffIst() },
+      { clientId: 'deoleo', outletId: null, partnerId: 'p-P', approvedAt: at(m(-2), 1) }, // another tenant → ignored
+      { outletId: 'id-A', partnerId: 'p-A', approvedAt: at(m(-1), 1) }, // a same store — never split
+    );
+    return w;
+  }
+
+  it('splits started billing; the parts add up; the bridge identity holds exactly (negatives included)', async () => {
+    const { d, prisma } = await load(split(), F({ month: PM }));
+    expect(prisma.kycSubmission.findMany).toHaveBeenCalledTimes(1);
+    expect(d.newOutletCutoff).toBe(CUTOFF);
+    // newly onboarded: C 0.1 + M2 −4 + Q 3 · restarted: D 0.2 + P 7 + M1 10 + R2 1 (P, R2 without approval date)
+    expect(d.newlyOnboarded).toEqual({ outlets: 3, value: -0.9 });
+    expect(d.restarted).toEqual({ outlets: 4, value: 18.2, noApprovalDate: 2 });
+    expect(d.new).toEqual({ outlets: 7, value: 17.3 });
+    expect(d.bridge.map((b) => b.key)).toEqual(['PREVIOUS_TOTAL', 'DEACTIVATED', 'LOST', 'SAME_STORE_CHANGE', 'NEW_ONBOARDED', 'RESTARTED', 'CURRENT_TOTAL']);
+    expect(d.bridge.find((b) => b.key === 'NEW_ONBOARDED')).toMatchObject({ label: 'Newly onboarded (3)', definitionKey: 'newlyOnboarded' });
+    expect(d.bridge.find((b) => b.key === 'RESTARTED')).toMatchObject({ label: 'Restarted outlets (4)', definitionKey: 'restarted' });
+    const s = d.bridge.map((b) => toScaled(b.value));
+    expect(s[0] + s[1] + s[2] + s[3] + s[4] + s[5]).toBe(s[6]);
+    expect(d.totals!.current).toBe(2207.29); // 2190.29 − 0.3 (C, D) + 17.3 (all started billing)
+    const byCode = Object.fromEntries(d.rows.map((r) => [r.outletCode, r]));
+    expect(byCode.C).toMatchObject({ status: 'NEW_ONBOARDED', onboardedOn: `${m(-3)}-10` });
+    expect(byCode.D).toMatchObject({ status: 'RESTARTED', onboardedOn: `${m(-12)}-01` });
+    expect(byCode.M1).toMatchObject({ status: 'RESTARTED', onboardedOn: `${m(-20)}-01` });
+    expect(byCode.M2).toMatchObject({ status: 'NEW_ONBOARDED', onboardedOn: `${m(-2)}-03` });
+    expect(byCode.Q).toMatchObject({ status: 'NEW_ONBOARDED', onboardedOn: CUTOFF });
+    expect(byCode.P).toMatchObject({ status: 'RESTARTED', onboardedOn: null });
+    expect(byCode.R2).toMatchObject({ status: 'RESTARTED', onboardedOn: null });
+    expect(byCode.A.status).toBe('GROWING');
+    // rows: newly onboarded before restarted, both after same stores
+    const order = d.rows.map((r) => r.status);
+    expect(order.indexOf('RESTARTED')).toBeGreaterThan(order.lastIndexOf('NEW_ONBOARDED'));
+    expect(order).not.toContain('NEW');
+    // definitions name the cut-off and count the outlets without an approval date
+    const cw = `1 ${SHORT[Number(CUTOFF.slice(5, 7)) - 1]} ${CUTOFF.slice(0, 4)}`;
+    expect(d.definitions.newlyOnboarded).toContain(`on or after ${cw}`);
+    expect(d.definitions.restarted).toContain(`before ${cw}`);
+    expect(d.definitions.restarted).toContain('(2 outlets in these figures)');
+    expect(d.definitions.onboardingDate).toContain('the earliest KYC approval date of the outlet');
+    expect(d.definitions.bridge).toContain('newly onboarded outlets + restarted outlets');
+  });
+
+  it('audit #1: re-KYC never re-dates an outlet — the earliest approval counts whatever its status is now', async () => {
+    const w = world({
+      cutoff: CUTOFF,
+      outlets: [{ code: 'K1' }, { code: 'K2' }, { code: 'U1', partner: 'pu1' }, { code: 'U2', partner: 'pu2' }, { code: 'X1', partner: 'px' }],
+      records: [rec('K1', PP, 0), ...['K1', 'K2', 'U1', 'U2', 'X1'].map((c) => rec(c, PM, 10))], // PP uploaded (zero = not active)
+      kyc: [
+        // K1: approved long ago, sent for re-KYC (original row flipped in place, approvedAt kept), re-approved recently.
+        { outletId: 'id-K1', partnerId: 'p-K1', status: 'RE_KYC_REQUIRED', approvedAt: at(m(-30), 1) },
+        { outletId: 'id-K1', partnerId: 'p-K1', status: 'APPROVED', approvedAt: at(m(-1), 1) },
+        // K2: approved long ago, re-KYC still pending (new row not approved yet).
+        { outletId: 'id-K2', partnerId: 'p-K2', status: 'RE_KYC_REQUIRED', approvedAt: at(m(-30), 2) },
+        { outletId: 'id-K2', partnerId: 'p-K2', status: 'PENDING_GIFSY', approvedAt: null },
+        // U1: a KYC filed before the owner record existed — linked only by the owner's login (partnerId null).
+        { outletId: null, partnerId: null, userId: 'u-pu1', approvedAt: at(m(-2), 5) },
+        // U2: the same kind of row but in ANOTHER tenant → never counts.
+        { clientId: 'deoleo', outletId: null, partnerId: null, userId: 'u-pu2', approvedAt: at(m(-2), 5) },
+        // X1: a login-level row is ignored when the row has an owner link of its own (owner-level rule applies).
+        { outletId: null, partnerId: 'other-owner', userId: 'u-px', approvedAt: at(m(-2), 5) },
+      ],
+    });
+    const { d, prisma } = await load(w, F({ month: PM }));
+    const where = prisma.kycSubmission.findMany.mock.calls[0][0].where;
+    expect(where).not.toHaveProperty('status');
+    expect(where.OR).toEqual([
+      { outlet: { clientId: T } },
+      { outletId: null, partner: { clientId: T } },
+      { outletId: null, partnerId: null, user: { clientId: T } },
+    ]);
+    const byCode = Object.fromEntries(d.rows.map((r) => [r.outletCode, r]));
+    expect(byCode.K1).toMatchObject({ status: 'RESTARTED', onboardedOn: `${m(-30)}-01` });
+    expect(byCode.K2).toMatchObject({ status: 'RESTARTED', onboardedOn: `${m(-30)}-02` }); // NOT "no approval date"
+    expect(byCode.U1).toMatchObject({ status: 'NEW_ONBOARDED', onboardedOn: `${m(-2)}-05` });
+    expect(byCode.U2).toMatchObject({ status: 'RESTARTED', onboardedOn: null });
+    expect(byCode.X1).toMatchObject({ status: 'RESTARTED', onboardedOn: null });
+    expect(d.restarted).toEqual({ outlets: 4, value: 40, noApprovalDate: 2 });
+    expect(d.definitions.onboardingDate).toContain('keeps its original approval date');
+  });
+
+  it('breakdown rows carry the split (filters still apply)', async () => {
+    const { d } = await load(split(), F({ month: PM }));
+    const retail = d.breakdown.outletType.find((r) => r.key === 'RETAIL')!;
+    expect(retail).toMatchObject({ newOutlets: 5, newlyOnboardedOutlets: 2, restartedOutlets: 3 });
+    const wholesale = d.breakdown.outletType.find((r) => r.key === 'WHOLESALE')!;
+    expect(wholesale).toMatchObject({ newOutlets: 2, newlyOnboardedOutlets: 1, restartedOutlets: 1 });
+    const silver = (await load(split(), F({ month: PM, program: 'Silver' }))).d;
+    expect(silver.newlyOnboarded).toEqual({ outlets: 1, value: 0.1 });
+    expect(silver.restarted).toEqual({ outlets: 1, value: 0.2, noApprovalDate: 0 });
+  });
+
+  it('no cut-off, an empty one or a malformed one → no split, no KYC read', async () => {
+    for (const cutoff of [undefined, '', '2026-02-30', 'May 2026']) {
+      const w = split();
+      w.cutoff = cutoff;
+      const { d, prisma } = await load(w, F({ month: PM }));
+      expect(d.newOutletCutoff).toBeNull();
+      expect(d.newlyOnboarded).toBeNull();
+      expect(d.restarted).toBeNull();
+      expect(d.new).toEqual({ outlets: 7, value: 17.3 });
+      expect(d.bridge.map((b) => b.key)).toContain('NEW');
+      expect(d.rows.find((r) => r.outletCode === 'C')).toMatchObject({ status: 'NEW', onboardedOn: null });
+      expect(prisma.kycSubmission.findMany).not.toHaveBeenCalled();
+    }
+  });
+
+  it('another tenant’s cut-off never applies (the setting read is tenant-scoped)', async () => {
+    const w = split();
+    const { d, prisma } = await load(w, F({ month: PM }), at(CUR, 5), 'deoleo');
+    expect(d.newOutletCutoff).toBeNull();
+    expect(prisma.programSetting.findUnique.mock.calls[0][0].where.clientId_settingKey.clientId).toBe('deoleo');
+  });
+
+  it('current total ≤ 0 → every share is null (screen shows "—")', async () => {
+    const w = world({ cutoff: CUTOFF, outlets: [{ code: 'A' }, { code: 'B' }], records: [rec('A', PP, 10), rec('A', PM, -20), rec('B', PM, 5)] });
+    const { d } = await load(w, F({ month: PM }));
+    expect(d.totals!.current).toBe(-15);
+    expect(d.bridge.every((b) => b.shareOfCurrentPct === null)).toBe(true);
+    const s = d.bridge.map((b) => toScaled(b.value));
+    expect(s.slice(0, -1).reduce((a, b) => a + b, 0)).toBe(s[s.length - 1]);
+  });
+
+  it('in progress: periods + definitions say both sides are read to the same day', async () => {
+    const now = at(CUR, 20);
+    const w = world({
+      cutoff: CUTOFF,
+      outlets: [{ code: 'A' }, { code: 'B' }, { code: 'C' }],
+      records: [rec('A', CUR, 999, undefined, now), rec('A', m(-1), 500), rec('B', m(-1), 80), rec('C', CUR, 1, undefined, now)],
+      days: [day('A', CUR, 10, 200), day('A', m(-1), 15, 100), day('B', m(-1), 3, 40), day('C', CUR, 2, 9)],
+    });
+    partialSet(w, CUR, 15);
+    fullSet(w, m(-1));
+    const { d } = await load(w, F(), now);
+    const cs = SHORT[Number(CUR.slice(5)) - 1];
+    const ps = SHORT[Number(m(-1).slice(5)) - 1];
+    expect(d.periods.current).toMatchObject({ readLabel: `1–15 ${cs} ${CUR.slice(0, 4)}`, shortLabel: `1–15 ${cs}` });
+    expect(d.periods.previous.readLabel).toBe(`1–15 ${ps} ${m(-1).slice(0, 4)}`);
+    expect(d.definitions.period).toContain(`both periods are read only up to the same day: 1–15 ${ps} ${m(-1).slice(0, 4)} vs 1–15 ${cs} ${CUR.slice(0, 4)}`);
+    expect(d.definitions.lost).toBe(`A live outlet active in 1–15 ${ps} ${m(-1).slice(0, 4)} but not in 1–15 ${cs} ${CUR.slice(0, 4)}.`);
+    expect(d.restarted).toEqual({ outlets: 1, value: 9, noApprovalDate: 1 });
+  });
+
+  it('export: Status says "(no approval date)"; a "KYC first approved on" column only with a cut-off', async () => {
+    const sheets: Array<{ name: string; headers: string[]; rows: unknown[][] }> = [];
+    const out = {
+      addSheet: async (name: string, h: string[]) => {
+        const sh = { name, headers: h, rows: [] as unknown[][] };
+        sheets.push(sh);
+        return { addRow: async (r: unknown[]) => void sh.rows.push(r), rowCount: 0 };
+      },
+    };
+    const ctx = { prisma: makePrisma(split()), clientId: T, now: at(CUR, 5), user: {} as JwtPayload, moduleRef: {} } as never;
+    await SAME_STORE_GROWTH_KIND.run(ctx, SAME_STORE_GROWTH_KIND.parseParams({ month: PM }, {} as JwtPayload), out as never);
+    const outlets = sheets.find((s) => s.name === 'Outlets')!;
+    expect(outlets.headers.at(-1)).toBe('KYC first approved on');
+    const rows = Object.fromEntries(outlets.rows.map((r) => [r[0], r]));
+    expect(rows.P.slice(-2)).toEqual(['Restarted (no approval date)', 'no approval date']);
+    expect(rows.C.slice(-2)).toEqual(['Newly onboarded', `${m(-3)}-10`]);
+    expect(rows.M1.slice(-2)).toEqual(['Restarted', `${m(-20)}-01`]);
+    const about = Object.fromEntries(sheets[0].rows.map((r) => [r[0], r[1]]));
+    expect(about['Newly onboarded']).toBe('3 outlets: -0.9');
+    expect(about['Restarted outlets']).toBe('4 outlets: 18.2 (2 with no approval date)');
+    const bridge = sheets.find((s) => s.name === 'Bridge')!;
+    expect(bridge.rows.map((r) => r[0])).toEqual(expect.arrayContaining(['Newly onboarded (3)', 'Restarted outlets (4)']));
+  });
+});
+
 // ─── Service ────────────────────────────────────────────────────────────────────────────────────
 
 describe('SameStoreGrowthDashboardService', () => {
@@ -704,23 +991,38 @@ describe('same-store-growth export kind', () => {
     const p = SAME_STORE_GROWTH_KIND.parseParams({ month: PM }, {} as JwtPayload);
     const res = await SAME_STORE_GROWTH_KIND.run(ctx(base()), p, out as never);
     expect(res.rowCount).toBe(9);
-    expect(sheets.map((s) => s.name)).toEqual(['About', 'Outlets']);
-    expect(sheets[1].headers).toEqual([
+    expect(sheets.map((s) => s.name)).toEqual(['About', 'Bridge', 'Outlets']);
+    expect(sheets[2].headers).toEqual([
       'Outlet Code', 'Outlet Name', 'Outlet Type', 'Program', 'Sales chain (top → rep)', 'Outlet status',
       'Previous (₹)', 'Current (₹)', 'Change (₹)', 'Change %', 'Status',
     ]);
-    const rows = Object.fromEntries(sheets[1].rows.map((r) => [r[0], r]));
+    const rows = Object.fromEntries(sheets[2].rows.map((r) => [r[0], r]));
     expect(rows.A).toEqual(['A', 'Outlet A', 'RETAIL', 'Gold', 'Zed › Asha › Sonu › Isha', 'Live', 100, 150, 50, 50, 'Same store – growing']);
     expect(rows.E).toEqual(['E', 'Outlet E', 'RETAIL', 'Gold', 'Zed › Asha › Sonu', 'Removed', 300, 0, -300, -100, 'Deactivated']);
     expect(rows.L[10]).toBe('Lost');
     expect(rows.G.slice(6)).toEqual([-50, 70, 120, '', 'Same store – growing']);
     expect(rows.C[9]).toBe('');
-    expect(rows.C[10]).toBe('New');
+    expect(rows.C[10]).toBe('Started billing');
     expect(rows.B[10]).toBe('Same store – flat');
     const about = Object.fromEntries(sheets[0].rows.map((r) => [r[0], r[1]]));
     expect(about.Status).toBe('Compared');
     expect(about['Previous total']).toBe('2590');
     expect(about['Deactivated outlets']).toBe('1 outlets: 300');
+    expect(about['Started billing']).toBe('2 outlets: 0.3');
+    expect(about['New-outlet cut-off']).toBe('Not set — started billing is not split');
+    expect(about).not.toHaveProperty('Newly onboarded');
+    // Bridge sheet: step, amount, % of the current period's sales, the on-screen definition.
+    const short = SHORT[Number(PM.slice(5)) - 1];
+    expect(sheets[1].headers).toEqual(['Step', 'Amount (₹)', `% of ${short} sales`, 'Definition']);
+    expect(sheets[1].rows.map((r) => r.slice(0, 3))).toEqual([
+      [`${monthLabel(PP)} total`, 2590, 118.2],
+      ['Deactivated outlets (1)', -300, 13.7],
+      ['Lost outlets (1)', -40, 1.8],
+      ['Change at same stores (5)', -60.01, 2.7],
+      ['Started billing (2)', 0.3, 0],
+      [`${monthLabel(PM)} total`, 2190.29, 100],
+    ]);
+    expect(sheets[1].rows[2][3]).toBe(`A live outlet active in ${monthLabel(PP)} but not in ${monthLabel(PM)}.`);
   });
 
   it('not comparable → About says why (the card’s text), no rows', async () => {

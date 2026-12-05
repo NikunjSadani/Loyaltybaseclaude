@@ -31,6 +31,8 @@ export const DEFAULT_SETTINGS: GifsySettings = {
   kycGstinRequired:        true,
   // Negative POINTS in the credits upload deduct from the wallet — per-tenant, Gifsy-set, OFF by default.
   creditUploadNegativeDeductions: false,
+  // Same-store growth new-outlet cut-off — EMPTY by default (no "newly onboarded" split).
+  newOutletCutoffDate: '',
   redemptionChannels: {
     physicalGifts: true,
     vouchers:      true,
@@ -77,6 +79,8 @@ interface ServerSettings {
   kycGstinRequired:       boolean;
   /** Admin GET /settings only (omitted for partner / sales and on /me). */
   creditUploadNegativeDeductions?: boolean;
+  /** 'YYYY-MM-DD' or null (not set). */
+  newOutletCutoffDate?: string | null;
   redemptionChannels:     GifsySettings['redemptionChannels'];
   salesApp:               GifsySettings['salesApp'];
   creditsPayouts?:        GifsySettings['creditsPayouts'];
@@ -137,6 +141,9 @@ function fromServer(srv: ServerSettings, prev: GifsySettings): GifsySettings {
     // Admin-only key (absent on /me) — keep the cached value then; never undefined.
     creditUploadNegativeDeductions:
       srv.creditUploadNegativeDeductions ?? prev.creditUploadNegativeDeductions ?? false,
+    // null from the server = explicitly NOT set → '' (never keep a stale cached date); absent (older API) → cached.
+    newOutletCutoffDate:
+      srv.newOutletCutoffDate === null ? '' : (srv.newOutletCutoffDate ?? prev.newOutletCutoffDate ?? ''),
     redemptionChannels:    srv.redemptionChannels     ?? prev.redemptionChannels,
     salesApp:               srv.salesApp               ?? prev.salesApp,
     // /me omits creditsPayouts (operator-only) — keep the previous/cached value then.
@@ -208,6 +215,8 @@ const SAVE_KEY_MAP: Partial<Record<keyof GifsySettings, string>> = {
   paceAmberThreshold:     'paceAmberThreshold',
   visibilityEnabled:      'visibilityEnabled',
   kycGstinRequired:       'kycGstinRequired',
+  // Same-store growth new-outlet cut-off ('YYYY-MM-DD' or '' to clear) — validated by the backend (400 on a bad date).
+  newOutletCutoffDate:    'newOutletCutoffDate',
   redemptionChannels:     'redemptionChannels',
   salesApp:               'salesApp',
   creditsPayouts:         'creditsPayouts',

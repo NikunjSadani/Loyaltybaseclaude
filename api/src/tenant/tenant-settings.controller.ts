@@ -3,7 +3,7 @@ import { CurrentUser, JwtPayload } from '../common/decorators/current-user.decor
 import { TenantSettingsService, EffectiveSettings, OutletTypeOption } from './tenant-settings.service';
 import { TenantService, VisibilityCaptureMode } from './tenant.service';
 
-type SettingsResponse = (EffectiveSettings | Omit<EffectiveSettings, 'creditsPayouts' | 'creditUploadNegativeDeductions'>) & {
+type SettingsResponse = (EffectiveSettings | Omit<EffectiveSettings, 'creditsPayouts' | 'creditUploadNegativeDeductions' | 'newOutletCutoffDate'>) & {
   visibilityCaptureMode: VisibilityCaptureMode;
 };
 
@@ -32,9 +32,10 @@ export class TenantSettingsController {
     ]);
     const isAdmin = user.role === 'GIFSY_ADMIN' || user.role === 'CLIENT_ADMIN';
     if (isAdmin) return { ...eff, visibilityCaptureMode };
-    // creditUploadNegativeDeductions (upload deductions switch) is operator-internal too.
+    // creditUploadNegativeDeductions (upload deductions switch) is operator-internal too, and so is the Same-store
+    // growth new-outlet cut-off (admin-only report config; the Overview gets it inside its own dashboard response).
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const { creditsPayouts, creditUploadNegativeDeductions, ...rest } = eff;
+    const { creditsPayouts, creditUploadNegativeDeductions, newOutletCutoffDate, ...rest } = eff;
     return { ...rest, visibilityCaptureMode };
   }
 

@@ -16,6 +16,10 @@
  * an older API (404, or a body without `hasData`) → the section is hidden (no crash, no fake zeros).
  * Owner 2026-12-05: removed outlets are a separate DEACTIVATED bucket (Lost = live outlets only); net-negative outlets
  * ARE counted — direction follows the ₹ change, growthPct null (previous ≤ 0) shows "—" with the signed ₹ change.
+ * Owner 2026-12-05 (v2): every bridge step and direction card shows its backend definition on hover / focus / tap
+ * (DefinitionTooltip); each step shows its share of the CURRENT period's sales; "New outlets" is renamed "Started
+ * billing" and — when the client has a new-outlet cut-off (Gifsy Settings) — split into Newly onboarded / Restarted
+ * (cards, bridge, breakdown columns). In-progress subtitles use what was actually read ("in 1–5 Nov 2026").
  */
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertCircle, ChevronDown, Download, Loader2, RefreshCw, Store } from 'lucide-react';
@@ -29,6 +33,7 @@ import { downloadButtonLabel, useDownloadAction } from '@/lib/exports/use-downlo
 import { DownloadActionStatus } from '@/components/exports/download-action-status';
 import { MonthlyCardNote } from './MonthPicker';
 import { type BridgeStep, SameStoreBridgeChart, fmtSignedAmount } from './SameStoreBridgeChart';
+import { DefinitionTooltip } from './DefinitionTooltip';
 
 /** Backend export kind (api/src/exports — `same-store-growth`). */
 export const SAME_STORE_EXPORT_KIND = 'same-store-growth';
@@ -59,10 +64,17 @@ export interface SameStoreBreakdownRow {
   current: number;
   change: number;
   growthPct: number | null;
+  /** Every outlet that started billing. */
   newOutlets: number;
+  /** With a new-outlet cut-off: newly onboarded / restarted (0 without one). */
+  newlyOnboardedOutlets: number;
+  restartedOutlets: number;
   lostOutlets: number;
   deactivatedOutlets: number;
 }
+
+/** One period: its label, plus what was actually read (`readLabel`) and its short name for "% of … sales". */
+export interface SameStorePeriodView { label: string; months: string[]; readLabel: string; shortLabel: string }
 
 export interface SameStoreGrowthData {
   hasData: boolean;
@@ -70,13 +82,23 @@ export interface SameStoreGrowthData {
   hasKpi: boolean;
   comparable: boolean;
   reason: string | null;
-  periods: { current: { label: string; months: string[] }; previous: { label: string; months: string[] } } | null;
+  periods: { current: SameStorePeriodView; previous: SameStorePeriodView } | null;
   asOf: string | null;
   kpi: { code: string; label: string; unit: string } | null;
+  /** Every definition, in order ("How this is calculated"). */
   definitions: string[];
+  /** The same definitions by key — the source of every hover / focus / tap tooltip (never re-written on screen). */
+  definitionsByKey: Record<string, string>;
   totals: { previous: number; current: number; change: number; growthPct: number | null };
   sameStore: { outlets: number; previous: number; current: number; change: number; growthPct: number | null };
+  /** Every outlet that started billing (active now, not before). */
   newOutlets: { outlets: number; value: number };
+  /** The client's new-outlet cut-off ('YYYY-MM-DD'); null = not set → "Started billing" is not split. */
+  newOutletCutoff: string | null;
+  /** With a cut-off: KYC approved on/after it. */
+  newlyOnboarded: { outlets: number; value: number } | null;
+  /** With a cut-off: the rest (older outlets billing again + those with no approval date). */
+  restarted: { outlets: number; value: number; noApprovalDate: number } | null;
   /** Live outlets that billed before but not now. */
   lostOutlets: { outlets: number; value: number };
   /** Outlets removed from the program (not live now) that billed before but not now — apart from Lost. */
@@ -118,12 +140,41 @@ const DEFAULT_STEP_LABELS: Record<string, string> = {
   deactivated: 'Deactivated outlets',
   lost: 'Lost outlets',
   sameStoreChange: 'Same-store change',
-  new: 'New outlets',
+  new: 'Started billing',
   current: 'Current total',
 };
 
+/** Definition key per bridge step, when an (older) API sends no `definitionKey` — the backend's own mapping. */
+const STEP_DEFINITION_KEY: Record<string, string> = {
+  PREVIOUS_TOTAL: 'previousTotal', previous: 'previousTotal',
+  DEACTIVATED: 'deactivated', deactivated: 'deactivated',
+  LOST: 'lost', lost: 'lost',
+  SAME_STORE_CHANGE: 'sameStoreChange', sameStoreChange: 'sameStoreChange',
+  NEW: 'new', new: 'new',
+  NEW_ONBOARDED: 'newlyOnboarded',
+  RESTARTED: 'restarted',
+  CURRENT_TOTAL: 'currentTotal', current: 'currentTotal',
+};
+
+/**
+ * Share of the current total for an API that sends none — the backend's rule (|value| ÷ current × 100, 1 dp, half away
+ * from zero; null when the current total ≤ 0).
+ */
+export function sharePctOf(value: number, currentTotal: number): number | null {
+  if (!(currentTotal > 0)) return null;
+  const tenths = (Math.abs(value) * 1000) / currentTotal;
+  return Math.round(tenths + 1e-9) / 10;
+}
+
 /** The backend's ordered steps when well-formed; otherwise derived from the headline figures (same identity). */
-function normaliseBridge(raw: unknown, d: Pick<SameStoreGrowthData, 'totals' | 'sameStore' | 'newOutlets' | 'lostOutlets' | 'deactivated'>): BridgeStep[] {
+function normaliseBridge(
+  raw: unknown,
+  d: Pick<SameStoreGrowthData, 'totals' | 'sameStore' | 'newOutlets' | 'lostOutlets' | 'deactivated' | 'definitionsByKey'>,
+): BridgeStep[] {
+  const defOf = (key: string, explicit?: unknown) =>
+    d.definitionsByKey[typeof explicit === 'string' && explicit ? explicit : STEP_DEFINITION_KEY[key] ?? ''] ?? null;
+  const shareOf = (s: Obj, value: number) =>
+    'shareOfCurrentPct' in s ? numOrNull(s.shareOfCurrentPct) : sharePctOf(value, d.totals.current);
   if (Array.isArray(raw) && raw.length >= 2 && raw.every((s) => isObj(s) && typeof s.value === 'number' && Number.isFinite(s.value))) {
     const last = raw.length - 1;
     return (raw as Obj[]).map((s, i) => {
@@ -133,17 +184,27 @@ function normaliseBridge(raw: unknown, d: Pick<SameStoreGrowthData, 'totals' | '
       let value = s.value as number;
       // "−lost" / "−deactivated" — an amount sent unsigned still lowers the total.
       if (!total && /lost|deactivated/i.test(key) && value > 0) value = -value;
-      return { key, label: str(s.label) || DEFAULT_STEP_LABELS[key] || key, value, total };
+      return {
+        key,
+        label: str(s.label) || DEFAULT_STEP_LABELS[key] || key,
+        value,
+        total,
+        definition: defOf(key, s.definitionKey),
+        sharePct: shareOf(s, value),
+      };
     });
   }
-  return [
-    { key: 'previous', label: DEFAULT_STEP_LABELS.previous, value: d.totals.previous, total: true },
-    { key: 'deactivated', label: DEFAULT_STEP_LABELS.deactivated, value: -Math.abs(d.deactivated.value), total: false },
-    { key: 'lost', label: DEFAULT_STEP_LABELS.lost, value: -Math.abs(d.lostOutlets.value), total: false },
-    { key: 'sameStoreChange', label: DEFAULT_STEP_LABELS.sameStoreChange, value: d.sameStore.current - d.sameStore.previous, total: false },
-    { key: 'new', label: DEFAULT_STEP_LABELS.new, value: Math.abs(d.newOutlets.value), total: false },
-    { key: 'current', label: DEFAULT_STEP_LABELS.current, value: d.totals.current, total: true },
+  const derived: Array<[string, number, boolean]> = [
+    ['previous', d.totals.previous, true],
+    ['deactivated', -Math.abs(d.deactivated.value), false],
+    ['lost', -Math.abs(d.lostOutlets.value), false],
+    ['sameStoreChange', d.sameStore.current - d.sameStore.previous, false],
+    ['new', Math.abs(d.newOutlets.value), false],
+    ['current', d.totals.current, true],
   ];
+  return derived.map(([key, value, total]) => ({
+    key, label: DEFAULT_STEP_LABELS[key], value, total, definition: defOf(key), sharePct: sharePctOf(value, d.totals.current),
+  }));
 }
 
 function normaliseRow(raw: unknown, i: number): SameStoreBreakdownRow | null {
@@ -161,6 +222,8 @@ function normaliseRow(raw: unknown, i: number): SameStoreBreakdownRow | null {
     change: num(raw.change ?? ss?.change, current - previous),
     growthPct: 'growthPct' in raw || (ss && 'growthPct' in ss) ? numOrNull(raw.growthPct ?? ss?.growthPct) : growthPctOf(current, previous),
     newOutlets: countOf(raw.newOutlets ?? raw.new),
+    newlyOnboardedOutlets: countOf(raw.newlyOnboardedOutlets),
+    restartedOutlets: countOf(raw.restartedOutlets),
     lostOutlets: countOf(raw.lostOutlets ?? raw.lost),
     deactivatedOutlets: countOf(raw.deactivatedOutlets ?? raw.deactivated),
   };
@@ -178,7 +241,16 @@ export function normaliseSameStore(raw: unknown): SameStoreGrowthData | null {
   const lostRaw = isObj(raw.lost) ? raw.lost : isObj(raw.lostOutlets) ? raw.lostOutlets : {};
   const deactRaw = isObj(raw.deactivated) ? raw.deactivated : {};
   const p = isObj(raw.periods) ? raw.periods : null;
-  const period = (v: unknown) => (isObj(v) ? { label: str(v.label), months: Array.isArray(v.months) ? v.months.map((m) => String(m)) : [] } : null);
+  const period = (v: unknown): SameStorePeriodView | null => {
+    if (!isObj(v)) return null;
+    const label = str(v.label);
+    return {
+      label,
+      months: Array.isArray(v.months) ? v.months.map((m) => String(m)) : [],
+      readLabel: str(v.readLabel) || label,
+      shortLabel: str(v.shortLabel) || label,
+    };
+  };
   const cur = p ? period(p.current) : null;
   const prev = p ? period(p.previous) : null;
   const kpiRaw = isObj(raw.kpi) ? raw.kpi : null;
@@ -205,6 +277,17 @@ export function normaliseSameStore(raw: unknown): SameStoreGrowthData | null {
     : isObj(raw.definitions)
       ? Object.values(raw.definitions).filter((x): x is string => typeof x === 'string' && !!x.trim())
       : [];
+  const definitionsByKey: Record<string, string> = {};
+  if (isObj(raw.definitions)) {
+    for (const [k, v] of Object.entries(raw.definitions)) if (typeof v === 'string' && v.trim()) definitionsByKey[k] = v;
+  }
+  const cutoff = typeof raw.newOutletCutoff === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.newOutletCutoff) ? raw.newOutletCutoff : null;
+  const onbRaw = isObj(raw.newlyOnboarded) ? raw.newlyOnboarded : null;
+  const restRaw = isObj(raw.restarted) ? raw.restarted : null;
+  // The split is shown only when the cut-off AND both parts are present (never half a split).
+  const split = !!cutoff && !!onbRaw && !!restRaw;
+  const newlyOnboarded = split ? { outlets: countOf(onbRaw!.outlets), value: num(onbRaw!.value) } : null;
+  const restarted = split ? { outlets: countOf(restRaw!.outlets), value: num(restRaw!.value), noApprovalDate: countOf(restRaw!.noApprovalDate) } : null;
   const partialOf = (v: unknown) => {
     const pp = isObj(v) && isObj(v.partial) ? v.partial : null;
     return pp && typeof pp.toDay === 'number' ? { month: str(pp.month), toDay: pp.toDay } : null;
@@ -227,12 +310,16 @@ export function normaliseSameStore(raw: unknown): SameStoreGrowthData | null {
     asOf: typeof raw.asOf === 'string' && raw.asOf ? raw.asOf : null,
     kpi: kpiRaw ? { code: str(kpiRaw.code), label: str(kpiRaw.label), unit: str(kpiRaw.unit) } : null,
     definitions,
+    definitionsByKey,
     totals,
     sameStore,
     newOutlets,
+    newOutletCutoff: split ? cutoff : null,
+    newlyOnboarded,
+    restarted,
     lostOutlets,
     deactivated,
-    bridge: normaliseBridge(raw.bridge, { totals, sameStore, newOutlets, lostOutlets, deactivated }),
+    bridge: normaliseBridge(raw.bridge, { totals, sameStore, newOutlets, lostOutlets, deactivated, definitionsByKey }),
     distribution: { growing: countOf(dist.growing), flat: countOf(dist.flat), declining: countOf(dist.declining) },
     breakdown: { outletType: rowsOf(bd.outletType), program: rowsOf(bd.program), manager: rowsOf(bd.manager) },
   };
@@ -523,7 +610,10 @@ function partialText(data: SameStoreGrowthData): string | null {
   const p = data.partial.previous;
   if (!c && !p) return null;
   if (c && p && c.toDay === p.toDay) {
-    return `Compared like for like — the month in progress is read up to day ${c.toDay} in both periods.`;
+    const cr = data.periods?.current;
+    const pr = data.periods?.previous;
+    const words = cr && pr && cr.readLabel !== cr.label ? ` (${pr.readLabel} vs ${cr.readLabel})` : '';
+    return `Compared like for like${words} — the month in progress is read up to day ${c.toDay} in both periods.`;
   }
   const bits = [
     c ? `${data.periods?.current.label ?? 'the current period'} up to day ${c.toDay}` : null,
@@ -547,6 +637,12 @@ function SameStoreBody({
   const share = (n: number) => (distTotal > 0 ? `${Math.round((n / distTotal) * 100)}%` : '—');
   const prevLabel = data.periods?.previous.label ?? 'Previous period';
   const curLabel = data.periods?.current.label ?? 'Current period';
+  // What was actually READ (an in-progress month: "1–5 Nov 2026"), for every "in <period>" subtitle.
+  const prevRead = data.periods?.previous.readLabel ?? prevLabel;
+  const curRead = data.periods?.current.readLabel ?? curLabel;
+  const shareLabel = data.periods?.current.shortLabel ?? curLabel;
+  const defs = data.definitionsByKey;
+  const split = !!data.newlyOnboarded && !!data.restarted;
   const rows = data.breakdown[dim];
   const dimMeta = BREAKDOWN_OPTIONS.find((o) => o.value === dim) ?? BREAKDOWN_OPTIONS[0];
   const u = isInrUnit(unit) ? ' (₹)' : unit.trim() ? ` (${unit.trim()})` : '';
@@ -567,7 +663,7 @@ function SameStoreBody({
           </p>
         </div>
         <div className="rounded-lg bg-gray-50 border border-gray-100 px-3 py-2.5 min-w-0 sm:col-span-2" data-testid="same-store-totals">
-          <p className="text-[11px] text-gray-500">All outlets (incl. new, lost and deactivated)</p>
+          <p className="text-[11px] text-gray-500">All outlets (incl. started billing, lost and deactivated)</p>
           <p className="text-xl font-bold text-gray-900 break-words">
             {amt(data.totals.current)}
             <span className="text-sm font-medium text-gray-500"> {curLabel} vs {amt(data.totals.previous)} {prevLabel}</span>
@@ -602,25 +698,44 @@ function SameStoreBody({
       {/* Growth bridge */}
       <div className="space-y-1.5 min-w-0">
         <p className="text-xs font-semibold text-gray-700">How the total moved</p>
-        <SameStoreBridgeChart steps={data.bridge} unit={unit} />
+        <p className="text-[11px] text-gray-500">Hover, focus or tap a step to see what it means.</p>
+        <SameStoreBridgeChart steps={data.bridge} unit={unit} shareLabel={shareLabel} />
       </div>
 
       {/* Distribution */}
       <div className="space-y-1.5">
         <p className="text-xs font-semibold text-gray-700">Same-store outlets by direction</p>
-        <ul className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2" aria-label="Outlets by growth direction" data-testid="same-store-distribution">
+        <ul
+          className={`grid grid-cols-2 sm:grid-cols-3 ${split ? 'lg:grid-cols-7' : 'lg:grid-cols-6'} gap-2`}
+          aria-label="Outlets by growth direction"
+          data-testid="same-store-distribution"
+        >
           {[
-            { key: 'growing', label: 'Growing', n: growing, cls: 'text-emerald-700', shareText: `${share(growing)} of same-store` },
-            { key: 'flat', label: 'Flat (±2%)', n: flat, cls: 'text-gray-700', shareText: `${share(flat)} of same-store` },
-            { key: 'declining', label: 'Declining', n: declining, cls: 'text-red-700', shareText: `${share(declining)} of same-store` },
-            { key: 'new', label: 'New', n: data.newOutlets.outlets, cls: 'text-gray-700', shareText: `${amt(data.newOutlets.value)} in ${curLabel}` },
-            { key: 'lost', label: 'Lost', n: data.lostOutlets.outlets, cls: 'text-gray-700', shareText: `${amt(data.lostOutlets.value)} in ${prevLabel} (still live)` },
-            { key: 'deactivated', label: 'Deactivated', n: data.deactivated.outlets, cls: 'text-gray-700', shareText: `${amt(data.deactivated.value)} in ${prevLabel} (removed from the program)` },
+            { key: 'growing', def: 'growing', label: 'Growing', n: growing, cls: 'text-emerald-700', shareText: `${share(growing)} of same-store` },
+            { key: 'flat', def: 'flat', label: 'Flat (±2%)', n: flat, cls: 'text-gray-700', shareText: `${share(flat)} of same-store` },
+            { key: 'declining', def: 'declining', label: 'Declining', n: declining, cls: 'text-red-700', shareText: `${share(declining)} of same-store` },
+            ...(split
+              ? [
+                { key: 'newlyOnboarded', def: 'newlyOnboarded', label: 'Newly onboarded', n: data.newlyOnboarded!.outlets, cls: 'text-gray-700', shareText: `${amt(data.newlyOnboarded!.value)} in ${curRead}` },
+                {
+                  key: 'restarted', def: 'restarted', label: 'Restarted', n: data.restarted!.outlets, cls: 'text-gray-700',
+                  shareText: `${amt(data.restarted!.value)} in ${curRead}${data.restarted!.noApprovalDate > 0 ? ` · ${fmtInt(data.restarted!.noApprovalDate)} with no approval date` : ''}`,
+                },
+              ]
+              : [{ key: 'new', def: 'new', label: 'Started billing', n: data.newOutlets.outlets, cls: 'text-gray-700', shareText: `${amt(data.newOutlets.value)} in ${curRead}` }]),
+            { key: 'lost', def: 'lost', label: 'Lost', n: data.lostOutlets.outlets, cls: 'text-gray-700', shareText: `${amt(data.lostOutlets.value)} in ${prevRead} (still live)` },
+            { key: 'deactivated', def: 'deactivated', label: 'Deactivated', n: data.deactivated.outlets, cls: 'text-gray-700', shareText: `${amt(data.deactivated.value)} in ${prevRead} (removed from the program)` },
           ].map((t) => (
-            <li key={t.key} className="rounded-lg border border-gray-200 px-3 py-2 min-w-0" data-testid={`same-store-dist-${t.key}`}>
-              <p className={`text-[11px] font-semibold ${t.cls}`}>{t.label}</p>
-              <p className="text-lg font-bold text-gray-900">{fmtInt(t.n)} <span className="text-xs font-medium text-gray-500">{plural(t.n, 'outlet', 'outlets')}</span></p>
-              <p className="text-[11px] text-gray-500 break-words">{t.shareText}</p>
+            <li key={t.key} className="min-w-0" data-testid={`same-store-dist-${t.key}`}>
+              <DefinitionTooltip
+                definition={defs[t.def]}
+                testId={`same-store-dist-${t.key}-def`}
+                className="block h-full w-full rounded-lg border border-gray-200 px-3 py-2 text-left hover:bg-gray-50"
+              >
+                <span className={`block text-[11px] font-semibold ${t.cls}`}>{t.label}</span>
+                <span className="block text-lg font-bold text-gray-900">{fmtInt(t.n)} <span className="text-xs font-medium text-gray-500">{plural(t.n, 'outlet', 'outlets')}</span></span>
+                <span className="block text-[11px] text-gray-500 break-words" data-testid={`same-store-dist-${t.key}-sub`}>{t.shareText}</span>
+              </DefinitionTooltip>
             </li>
           ))}
         </ul>
@@ -650,14 +765,21 @@ function SameStoreBody({
                 <th scope="col" className={`text-right ${th} whitespace-nowrap`}>{prevLabel}{u}</th>
                 <th scope="col" className={`text-right ${th} whitespace-nowrap`}>{curLabel}{u}</th>
                 <th scope="col" className={`text-right ${th}`}>Growth</th>
-                <th scope="col" className={`text-right ${th}`}>New</th>
+                {split ? (
+                  <>
+                    <th scope="col" className={`text-right ${th}`}>Newly onboarded</th>
+                    <th scope="col" className={`text-right ${th}`}>Restarted</th>
+                  </>
+                ) : (
+                  <th scope="col" className={`text-right ${th}`}>Started billing</th>
+                )}
                 <th scope="col" className={`text-right ${th}`}>Lost</th>
                 <th scope="col" className={`text-right ${th}`}>Deactivated</th>
               </tr>
             </thead>
             <tbody>
               {rows.length === 0 && (
-                <tr><td colSpan={8} className="px-3 py-6 text-center text-gray-400">Nothing to break down for these filters.</td></tr>
+                <tr><td colSpan={split ? 9 : 8} className="px-3 py-6 text-center text-gray-400">Nothing to break down for these filters.</td></tr>
               )}
               {rows.map((r) => (
                 <tr key={r.key} className="border-t border-gray-50" data-testid="same-store-breakdown-row">
@@ -666,7 +788,14 @@ function SameStoreBody({
                   <td className="px-3 py-2 text-right text-gray-600 whitespace-nowrap">{fmtAchievedWithUnit(r.previous, unit)}</td>
                   <td className="px-3 py-2 text-right font-semibold text-gray-800 whitespace-nowrap">{fmtAchievedWithUnit(r.current, unit)}</td>
                   <td className="px-3 py-2 text-right"><Growth pct={r.growthPct} change={r.change} unit={unit} /></td>
-                  <td className="px-3 py-2 text-right text-gray-700">{fmtInt(r.newOutlets)}</td>
+                  {split ? (
+                    <>
+                      <td className="px-3 py-2 text-right text-gray-700">{fmtInt(r.newlyOnboardedOutlets)}</td>
+                      <td className="px-3 py-2 text-right text-gray-700">{fmtInt(r.restartedOutlets)}</td>
+                    </>
+                  ) : (
+                    <td className="px-3 py-2 text-right text-gray-700">{fmtInt(r.newOutlets)}</td>
+                  )}
                   <td className="px-3 py-2 text-right text-gray-700">{fmtInt(r.lostOutlets)}</td>
                   <td className="px-3 py-2 text-right text-gray-700">{fmtInt(r.deactivatedOutlets)}</td>
                 </tr>

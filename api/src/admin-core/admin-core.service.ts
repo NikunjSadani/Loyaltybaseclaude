@@ -11,8 +11,11 @@ import { Prisma, KycStatus, PayoutStatus, UserRole } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { SalesNotificationsService } from '../notifications/sales-notifications.service';
 import { TenantService } from '../tenant/tenant.service';
+import { istDateKey } from '../common/ist-date';
 import {
   CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS_KEY,
+  NEW_OUTLET_CUTOFF_SETTING_KEY,
+  parseNewOutletCutoffDate,
   OtpTemplatePurpose,
   OtpTemplatesSettings,
   POINTS_REVERSAL_PAUSE_SETTING_KEY,
@@ -1698,6 +1701,31 @@ export class AdminCoreService {
     // FAIL TOWARD OFF: only an explicit `true` / 'true' turns deductions on; anything else is stored as false.
     if (dto.key === CREDIT_UPLOAD_NEGATIVE_DEDUCTIONS_KEY) {
       dto.value = dto.value === true || dto.value === 'true';
+    }
+
+    // Same-store growth new-outlet cut-off (owner 2026-12-05): a real calendar date 'YYYY-MM-DD' (KYC approved on or
+    // after it = newly onboarded), or empty to clear it (stored as '' = no cut-off — never a JSON null). Anything else
+    // is refused with a 400 — a typo'd date must never silently switch the split off.
+    if (dto.key === NEW_OUTLET_CUTOFF_SETTING_KEY) {
+      const raw = dto.value;
+      if (raw === null || raw === undefined || (typeof raw === 'string' && raw.trim() === '')) {
+        dto.value = '';
+      } else {
+        const parsed = parseNewOutletCutoffDate(raw);
+        if (!parsed || parsed < '2000-01-01' || parsed > '2100-12-31') {
+          throw new BadRequestException(
+            'The new-outlet cut-off must be a real date written YYYY-MM-DD (e.g. 2026-05-01), or empty for no cut-off. Nothing was changed.',
+          );
+        }
+        // A cut-off in the future would make every outlet that starts billing "Restarted" until that day — refuse it.
+        const todayIst = istDateKey(new Date());
+        if (parsed > todayIst) {
+          throw new BadRequestException(
+            `The new-outlet cut-off can't be in the future (today is ${todayIst}). Pick today or an earlier date. Nothing was changed.`,
+          );
+        }
+        dto.value = parsed;
+      }
     }
 
     // OWNER-ONLY auth config at the DATA boundary: the per-tenant OTP SMS templates (settingKey

@@ -2,9 +2,11 @@
  * Same-store sales growth — the Excel behind the admin Overview card
  * (GET /v1/admin/dashboard/same-store-growth/export, or POST admin/exports {kind:'same-store-growth'}).
  *
- * Rows are EXACTLY the outlets the card counts (same loader: admin-core/dashboards/same-store-growth.ts → rows): one
- * row per outlet active in either period (same store / new / lost / deactivated), sorted declining → flat → growing →
- * new → lost → deactivated, then by change ascending. At most one row per outlet → streams instantly. When there is nothing to compare,
+ * Sheets: About (summary + every definition) · Bridge (each step, its % of the current period's sales, its definition)
+ * · Outlets. Rows are EXACTLY the outlets the card counts (same loader: admin-core/dashboards/same-store-growth.ts →
+ * rows): one row per outlet active in either period (same store / started billing — split into newly onboarded /
+ * restarted when the tenant has a new-outlet cut-off, + a "KYC first approved on" column — / lost / deactivated),
+ * sorted declining → flat → growing → started billing → lost → deactivated, then by change ascending. At most one row per outlet → streams instantly. When there is nothing to compare,
  * the About sheet says why (the SAME `reason` text the card shows) and the outlet sheet is empty — never a silent
  * blank file. Every string cell is formula-injection-guarded by the stream writer (cellSafe).
  */
@@ -13,6 +15,7 @@ import { istDateTimeCell, istMonthKey } from '../../../common/ist-date';
 import type { ExportKindDef, ExportRunContext } from '../../export-kinds';
 import type { XlsxStreamWriter } from '../../../common/xlsx-stream';
 import {
+  dayWords,
   loadSameStoreGrowth,
   parseSameStoreFilters,
   type SameStoreFilters,
@@ -40,7 +43,8 @@ async function run(ctx: ExportRunContext, p: SameStoreGrowthExportParams, out: X
   const suffix = unitSuffix(d.kpi?.unit);
   const cur = d.periods.current;
   const prev = d.periods.previous;
-  const periodWords = (x: typeof cur) => (x.partial ? `${x.label} — up to day ${x.partial.toDay} of ${monthWords(x.partial.month)}` : x.label);
+  const periodWords = (x: typeof cur) => (x.partial ? `${x.label} — read as ${x.readLabel} (up to day ${x.partial.toDay} of ${monthWords(x.partial.month)})` : x.label);
+  const cutoff = d.newOutletCutoff;
 
   const about = await out.addSheet('About', ['Field', 'Value'], { widths: [28, 90] });
   const aboutRows: Array<[string, string]> = [
@@ -56,7 +60,16 @@ async function run(ctx: ExportRunContext, p: SameStoreGrowthExportParams, out: X
       ['Previous total', String(d.totals.previous)],
       ['Current total', String(d.totals.current)],
       ['Same stores', `${d.sameStore.outlets} outlets: ${d.sameStore.previous} → ${d.sameStore.current} (${d.sameStore.growthPct === null ? '—' : `${d.sameStore.growthPct}%`})`],
-      ['New outlets', `${d.new.outlets} outlets: ${d.new.value}`],
+      ['Started billing', `${d.new.outlets} outlets: ${d.new.value}`],
+      ['New-outlet cut-off', cutoff ? `KYC approved on or after ${dayWords(cutoff)} = newly onboarded` : 'Not set — started billing is not split'],
+    );
+    if (cutoff && d.newlyOnboarded && d.restarted) {
+      aboutRows.push(
+        ['Newly onboarded', `${d.newlyOnboarded.outlets} outlets: ${d.newlyOnboarded.value}`],
+        ['Restarted outlets', `${d.restarted.outlets} outlets: ${d.restarted.value}${d.restarted.noApprovalDate > 0 ? ` (${d.restarted.noApprovalDate} with no approval date)` : ''}`],
+      );
+    }
+    aboutRows.push(
       ['Lost outlets (live)', `${d.lost.outlets} outlets: ${d.lost.value}`],
       ['Deactivated outlets', `${d.deactivated.outlets} outlets: ${d.deactivated.value}`],
     );
@@ -80,6 +93,20 @@ async function run(ctx: ExportRunContext, p: SameStoreGrowthExportParams, out: X
   for (const [k, v] of Object.entries(d.definitions)) aboutRows.push([`Definition: ${k}`, v]);
   for (const r of aboutRows) await about.addRow(r);
 
+  // "How the total moved" — the card's bridge, step by step, with each step's share of the current period's total
+  // and its definition (the same text as the on-screen hover). Empty when there is nothing to compare.
+  const bridge = await out.addSheet(
+    'Bridge',
+    ['Step', `Amount${suffix}`, `% of ${cur.shortLabel} sales`, 'Definition'],
+    { widths: [34, 18, 18, 110] },
+  );
+  for (const s of d.bridge) {
+    await bridge.addRow([s.label, s.value, s.shareOfCurrentPct ?? '—', d.definitions[s.definitionKey] ?? '']);
+  }
+
+  const statusWords = (r: (typeof d.rows)[number]) =>
+    r.status === 'RESTARTED' && r.onboardedOn === null ? `${STATUS_LABEL.RESTARTED} (no approval date)` : STATUS_LABEL[r.status];
+
   const headers = [
     'Outlet Code',
     'Outlet Name',
@@ -92,6 +119,8 @@ async function run(ctx: ExportRunContext, p: SameStoreGrowthExportParams, out: X
     `Change${suffix}`,
     'Change %',
     'Status',
+    // Only with a new-outlet cut-off (the split is decided by it); the date is the outlet's first KYC approval (IST).
+    ...(cutoff ? ['KYC first approved on'] : []),
   ];
   const sheet = await out.addSheet('Outlets', headers);
   let rowCount = 0;
@@ -107,7 +136,8 @@ async function run(ctx: ExportRunContext, p: SameStoreGrowthExportParams, out: X
       r.current,
       r.change,
       r.changePct ?? '',
-      STATUS_LABEL[r.status],
+      statusWords(r),
+      ...(cutoff ? [r.onboardedOn ?? 'no approval date'] : []),
     ]);
     rowCount++;
   }

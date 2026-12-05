@@ -486,6 +486,12 @@ export interface GifsySettings {
    */
   creditUploadNegativeDeductions?: boolean;
   /**
+   * Same-store growth new-outlet cut-off ('YYYY-MM-DD'; '' = not set, the default). An outlet that started billing
+   * whose KYC was first approved on/after it counts as "Newly onboarded"; the rest "Restarted". Gifsy-set
+   * (PUT /v1/admin/settings is GIFSY_ADMIN-only; the backend validates the date).
+   */
+  newOutletCutoffDate?: string;
+  /**
    * Controls which redemption channels are visible in the partner rewards catalogue.
    * All three default to true. Disable any to hide that tab entirely for the tenant.
    */
