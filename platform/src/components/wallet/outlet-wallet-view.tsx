@@ -16,14 +16,22 @@
  *   - neither → no cards; the statement below always renders.
  */
 
-import React, { useState, useMemo, useEffect, useId } from 'react';
-import { Coins, Calendar, X } from 'lucide-react';
+import React, { useState, useMemo } from 'react';
+import { Coins } from 'lucide-react';
 import { StatementDownloadButton } from '@/components/wallet/statement-download-button';
+import {
+  StatementPeriodPicker,
+  currentMonthInput,
+  monthInputToKey,
+  monthKeyToInput,
+  rangeLabel,
+  statementPickerBounds,
+  toMonthKey,
+} from '@/components/wallet/statement-period-picker';
 import { isUploadDeductionRow, type StatementDoc } from '@/lib/wallet-statement/statement-model';
 import { BalanceCard } from '@/components/wallet/balance-card';
 import { TransactionItem } from '@/components/wallet/transaction-item';
 import { PayoutStatementRow } from '@/components/wallet/payout-statement-row';
-import { istMonthKey } from '@/lib/ist-date';
 import { TransactionType, WalletBucket, type WalletBalance, type WalletTransaction } from '@/types';
 import type { PayoutLedgerEntry } from '@/types';
 
@@ -147,14 +155,8 @@ function monthLabel(period: string) {
 
 /* ─── Helpers ─────────────────────────────────────────────────────────────────── */
 
-/** A row's statement month (YYYYMM) — its IST calendar month, the SAME bucketing the downloaded
- *  statement uses (backend istMonthBounds) and the date column shows (TransactionItem → IST). */
-function toMonthKey(d: Date): number   { return monthInputToKey(istMonthKey(d)); }
-function monthKeyToInput(key: number)  { const yr = Math.floor(key/100); const mo = key%100; return `${yr}-${String(mo).padStart(2,'0')}`; }
-function monthInputToKey(val: string)  { const [yr,mo] = val.split('-'); return parseInt(yr,10)*100+parseInt(mo,10); }
-const MONTH_SHORT = ['','Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-function mkLabel(key: number) { return `${MONTH_SHORT[key%100]} ${Math.floor(key/100)}`; }
-function rangeLabel(from: string, to: string) { const fk=monthInputToKey(from); const tk=monthInputToKey(to); return fk===tk?mkLabel(fk):`${mkLabel(fk)} – ${mkLabel(tk)}`; }
+/* Month helpers + the period picker are shared with the admin Outlet Wallet page
+   (statement-period-picker). */
 function isMainEntry(tx: WalletTransaction) { return tx.type===TransactionType.CREDIT||tx.type===TransactionType.DEBIT||tx.type===TransactionType.EXPIRE; }
 
 /* ─── Combined statement row model ────────────────────────────────────────────
@@ -171,14 +173,9 @@ type PointsRow = { kind: 'points'; date: Date; label?: string; tx: WalletTransac
 type PayoutRow = { kind: 'payout'; date: Date; label?: string; entry: PayoutLedgerEntry };
 type LedgerRow = PointsRow | PayoutRow;
 
-/** Current calendar month as a `YYYY-MM` month-input value, computed from `new Date()` in IST —
- *  the SAME clock the row months use (toMonthKey) and the download uses, so "this month" and a row's
- *  month can never disagree on a non-IST device near a month edge (deliberate, 2026-11-19).
- *  Used as the FIRST-paint default (before live data arrives) and as the empty-history
- *  fallback — never a hardcoded date, so the wallet opens on "today", not a fixed past month. */
-export function currentMonthInput(): string {
-  return istMonthKey(new Date());
-}
+/* currentMonthInput (IST "this month", never a hardcoded date) is the FIRST-paint default (before
+   live data arrives) and the empty-history fallback; re-exported here for existing importers. */
+export { currentMonthInput };
 
 /* ─── Points summary card ─────────────────────────────────────────────────────── */
 
@@ -297,9 +294,6 @@ export function OutletWalletView({
      take over once the viewer picks a range. */
   const [fromMonth,   setFromMonth]   = useState<string>(currentMonthInput);
   const [toMonth,     setToMonth]     = useState<string>(currentMonthInput);
-  const [pendingFrom, setPendingFrom] = useState<string>(currentMonthInput);
-  const [pendingTo,   setPendingTo]   = useState<string>(currentMonthInput);
-  const [calOpen,     setCalOpen]     = useState(false);
 
   /* Flips true the moment the viewer Applies a period of their own. Until then the
      statement snaps to the full activity range; afterwards their pick is honoured and
@@ -355,9 +349,7 @@ export function OutletWalletView({
      activity is older (max = later of maxMonth / current month); and never let the
      lower bound sit past the current month (min = earlier of minMonth / current month).
      `YYYY-MM` strings order correctly under lexical comparison. */
-  const currentMonth = currentMonthInput();
-  const pickerMax = maxMonth > currentMonth ? maxMonth : currentMonth;
-  const pickerMin = minMonth < currentMonth ? minMonth : currentMonth;
+  const { pickerMin, pickerMax } = statementPickerBounds(minMonth, maxMonth);
 
   /* Rows in the selected period, BEFORE the earn/burn + KPI filters (the download covers all of them). */
   const rangeRows = useMemo(() => {
@@ -400,19 +392,6 @@ export function OutletWalletView({
      prop/derived value changes" pattern), so there is no empty intermediate frame. */
   if (kpiFilter && !kpiOptions.includes(kpiFilter)) setKpiFilter('');
 
-  /* Escape closes the period popover. */
-  useEffect(() => {
-    if (!calOpen) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setCalOpen(false); };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [calOpen]);
-
-  const idBase   = useId();
-  const fromId   = `${idBase}-from`;
-  const toId     = `${idBase}-to`;
-  const dialogId = `${idBase}-period`;
-
   const periodDisp = rangeLabel(activeFrom, activeTo);
 
   return (
@@ -440,67 +419,16 @@ export function OutletWalletView({
               fileBase={`wallet-statement-${outletCode || 'outlet'}-${activeFrom}_${activeTo}`}
             />
 
-            <div className="relative">
-              <button
-                data-testid="period-picker-btn"
-                aria-haspopup="dialog"
-                aria-expanded={calOpen}
-                aria-controls={calOpen ? dialogId : undefined}
-                onClick={() => { setPendingFrom(activeFrom); setPendingTo(activeTo); setCalOpen(o => !o); }}
-                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-all ${
-                  calOpen
-                    ? 'bg-[var(--brand-primary)] text-white border-[var(--brand-primary)]'
-                    : 'bg-white text-gray-600 border-gray-200 hover:border-gray-300'
-                }`}
-              >
-                <Calendar className="h-3.5 w-3.5" />
-                {periodDisp}
-              </button>
-
-              {calOpen && (
-                <>
-                  <div className="fixed inset-0 z-10" onClick={() => setCalOpen(false)} />
-                  <div id={dialogId} role="dialog" aria-label="Select period" className="absolute top-full right-0 mt-2 bg-white rounded-2xl border border-gray-100 shadow-xl p-4 z-20 w-64">
-                    <div className="flex items-center justify-between mb-3">
-                      <p className="text-xs font-bold text-gray-800">Select Period</p>
-                      <button onClick={() => setCalOpen(false)} aria-label="Close period picker" className="p-1 rounded-full hover:bg-gray-100 text-gray-400">
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                    <div className="space-y-3">
-                      <div>
-                        <label htmlFor={fromId} className="text-[10px] font-semibold text-gray-400 uppercase tracking-wide block mb-1">From</label>
-                        <input id={fromId} type="month" value={pendingFrom} min={pickerMin} max={pendingTo}
-                          onChange={e => setPendingFrom(e.target.value)}
-                          className="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm text-gray-700 focus:outline-none focus:border-[var(--brand-primary)] focus:ring-1 focus:ring-[var(--brand-primary)]/20"
-                        />
-                      </div>
-                      <div>
-                        <label htmlFor={toId} className="text-[10px] font-semibold text-gray-400 uppercase tracking-wide block mb-1">To</label>
-                        <input id={toId} type="month" value={pendingTo} min={pendingFrom} max={pickerMax}
-                          onChange={e => setPendingTo(e.target.value)}
-                          className="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm text-gray-700 focus:outline-none focus:border-[var(--brand-primary)] focus:ring-1 focus:ring-[var(--brand-primary)]/20"
-                        />
-                      </div>
-                    </div>
-                    <div className="flex gap-2 mt-4">
-                      <button
-                        onClick={() => { setUserPicked(false); setPendingFrom(minMonth); setPendingTo(maxMonth); setFromMonth(minMonth); setToMonth(maxMonth); setCalOpen(false); }}
-                        className="flex-1 py-2 border border-gray-200 text-gray-500 rounded-xl text-xs font-semibold hover:bg-gray-50 transition-colors"
-                      >
-                        Reset
-                      </button>
-                      <button
-                        onClick={() => { setUserPicked(true); setFromMonth(pendingFrom); setToMonth(pendingTo); setCalOpen(false); }}
-                        className="flex-1 py-2 bg-[var(--brand-primary)] text-white rounded-xl text-xs font-semibold hover:bg-[var(--brand-primary-dark)] transition-colors"
-                      >
-                        Apply
-                      </button>
-                    </div>
-                  </div>
-                </>
-              )}
-            </div>
+            <StatementPeriodPicker
+              activeFrom={activeFrom}
+              activeTo={activeTo}
+              pickerMin={pickerMin}
+              pickerMax={pickerMax}
+              resetFrom={minMonth}
+              resetTo={maxMonth}
+              onReset={() => { setUserPicked(false); setFromMonth(minMonth); setToMonth(maxMonth); }}
+              onApply={(from, to) => { setUserPicked(true); setFromMonth(from); setToMonth(to); }}
+            />
           </div>
           </div>
 

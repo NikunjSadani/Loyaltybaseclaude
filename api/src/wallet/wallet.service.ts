@@ -35,7 +35,13 @@ import { resolveActivePartnerId } from '../common/partner-group.helper';
 import { formatDateIST, istMonthBounds, monthYearIST } from '../common/ist-date';
 import { normOutletCode } from './held-opening-balances/held-balance-facts';
 import { AdjustType, AdjustWalletDto, ListTransactionsQueryDto, StatementQueryDto } from './dto/wallet.dto';
-import { buildStatementResponse, defaultTxDescription, EMPTY_STATEMENT } from '../common/points-statement.helper';
+import {
+  buildStatementResponse,
+  defaultTxDescription,
+  EMPTY_STATEMENT,
+  StatementApiResponse,
+} from '../common/points-statement.helper';
+import { buildPayoutStatement, PayoutRow } from '../common/payout-statement.helper';
 import { negativeBalanceSignals } from './negative-balance.helper';
 import { loadProgramCatalog, normalizeFilterParam, partnerProgramScope } from '../admin-core/dashboards/dashboard-program-filter';
 
@@ -1572,25 +1578,41 @@ export class WalletService {
     });
     if (active.forbidden) throw new ForbiddenException('You cannot act on that outlet.');
     if (!active.partnerId) return { ...EMPTY_STATEMENT, outletName: null, rows: [] };
+    return this.partnerStatement(user.clientId, active.partnerId, q);
+  }
 
+  /**
+   * The ONE per-partner statement computation behind GET /v1/wallet/statement (partner) AND
+   * GET /v1/wallet/admin/outlet/:outletCode/statement (GIFSY admin) — so the two can never drift.
+   * Callers own the access check (partner: login-picker boundary; admin: tenant-scoped outlet
+   * resolve). Statement is per WALLET (= partner): code + name come from the partner's PRIMARY
+   * outlet (isPrimary desc, createdAt asc) — the same rule as the sales ledger statement
+   * (KycService.resolveLedgerContext). Range rules (both-or-neither, from <= to, row cap) are
+   * enforced by the shared loadPointsStatement.
+   */
+  private async partnerStatement(
+    clientId: string,
+    partnerId: string,
+    q: StatementQueryDto,
+  ): Promise<StatementApiResponse & { outletName: string | null }> {
     // The statement's outlet — the SAME row supplies the code AND the name, so a downloaded
     // statement can never pair one outlet's name with another's code (the FE used to take the name
     // from the shell identity, which can lag the active-outlet selection). Resolved before the
     // wallet check so a no-wallet (payout-only / pre-KYC) statement carries the matching pair too.
     const outlet = await this.prisma.outlet.findFirst({
-      where: { clientId: user.clientId, partnerId: active.partnerId, deletedAt: null },
+      where: { clientId, partnerId, deletedAt: null },
       orderBy: [{ isPrimary: 'desc' }, { createdAt: 'asc' }],
       select: { outletCode: true, name: true },
     });
     const outletCode = outlet?.outletCode ?? '';
     const outletName = outlet?.name ?? null;
 
-    const wallet = await this.prisma.wallet.findFirst({ where: { partnerId: active.partnerId } });
+    const wallet = await this.prisma.wallet.findFirst({ where: { partnerId } });
     if (!wallet) return { ...EMPTY_STATEMENT, outletCode, outletName, rows: [] };
 
     const stmt = await buildStatementResponse(this.prisma, this.logger, {
       wallet,
-      clientId: user.clientId,
+      clientId,
       outletCode,
       from: q.from,
       to: q.to,
@@ -1713,6 +1735,44 @@ export class WalletService {
     // Resolve credit field-names against THIS outlet's rows (the one the admin selected),
     // not the partner's primary outlet.
     return this.loadPassbook(partnerId, user.clientId, q, outlet.outletCode);
+  }
+
+  /**
+   * GET /v1/wallet/admin/outlet/:outletCode/statement?from=YYYY-MM&to=YYYY-MM — GIFSY-only
+   * statement BY OUTLET. Tenant-scoped via resolveAdminOutlet (foreign/missing code → 404), then
+   * the SAME per-partner computation as the partner's GET /v1/wallet/statement (partnerStatement),
+   * so the admin, partner and sales-ledger statements are identical in shape and rules. The
+   * statement is per WALLET: for a parent/child group member it is that outlet's partner's wallet,
+   * named by the partner's PRIMARY outlet (same as the partner + sales-ledger statements).
+   * Pre-KYC outlet (no partner) → the empty zero statement (same shape as the partner path's
+   * no-wallet statement, which also names its outlet), carrying the SELECTED outlet's code + name
+   * from the one resolved row, never a 500. Read-only.
+   */
+  async adminOutletStatement(
+    user: JwtPayload,
+    outletCode: string,
+    q: StatementQueryDto,
+  ): Promise<StatementApiResponse & { outletName: string | null }> {
+    const { outlet, partnerId } = await this.resolveAdminOutlet(user, outletCode);
+    if (!partnerId) {
+      return { ...EMPTY_STATEMENT, outletCode: outlet.outletCode, outletName: outlet.name ?? null, rows: [] };
+    }
+    return this.partnerStatement(user.clientId, partnerId, q);
+  }
+
+  /**
+   * GET /v1/wallet/admin/outlet/:outletCode/payouts — GIFSY-only ₹ payout history BY OUTLET,
+   * `{ payouts: PayoutRow[] }` EXACTLY as GET /v1/partner/payouts returns it. Tenant-scoped via
+   * resolveAdminOutlet (foreign/missing code → 404), then the SAME shared buildPayoutStatement the
+   * partner wallet and the sales ledger use, scoped to the outlet's PARTNER (all of that partner's
+   * outlets' credit + off-portal payouts, plus its redemption payouts) — identical to both.
+   * Pre-KYC outlet (no partner) → `{ payouts: [] }`, exactly as the partner path (no partner) and
+   * the sales ledger (submission without partnerId) do. Read-only.
+   */
+  async adminOutletPayouts(user: JwtPayload, outletCode: string): Promise<{ payouts: PayoutRow[] }> {
+    const { partnerId } = await this.resolveAdminOutlet(user, outletCode);
+    if (!partnerId) return { payouts: [] };
+    return { payouts: await buildPayoutStatement(this.prisma, user.clientId, partnerId) };
   }
 
   // ─── Core mutations (composable: pass `tx` to compose inside a caller's $transaction) ─

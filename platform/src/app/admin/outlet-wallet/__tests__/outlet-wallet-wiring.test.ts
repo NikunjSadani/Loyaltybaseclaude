@@ -31,7 +31,7 @@ describe('Outlet Wallet — page wiring', () => {
     expect(code).toMatch(/\/api\/wallet\/admin\/outlet\/\$\{encodeURIComponent\([^)]+\)\}\/summary/);
   });
 
-  it('fetches the passbook with an encoded outletCode + page/limit params', () => {
+  it('reads the passbook (activity range) with an encoded outletCode + page/limit params', () => {
     const code = src(PAGE);
     expect(code).toMatch(/\/api\/wallet\/admin\/outlet\/\$\{encodeURIComponent\([^)]+\)\}\/transactions/);
     expect(code).toMatch(/limit/);
@@ -68,7 +68,28 @@ describe('Outlet Wallet — page wiring', () => {
     expect(code).toMatch(/wallet\.redeemablePoints < 0 \? \(/);
     expect(code).toMatch(/admin-negative-balance-note/);
     expect(code).toMatch(/<TransactionItem key=\{tx\.id\} transaction=\{tx\} showReversalRef \/>/);
-    expect(code).toMatch(/reversalRef:\s+t\.referenceType === 'CREDIT_REVERSAL'/);
+    // Rows are mapped by the SHARED partner/sales mapper (which carries reversalRef for CREDIT_REVERSAL).
+    expect(code).toMatch(/mapStatementRows/);
+    expect(src('components/wallet/outlet-wallet-view.tsx')).toMatch(/reversalRef:\s+t\.referenceType === 'CREDIT_REVERSAL'/);
+  });
+
+  it('2026-12-05: the passbook + download come from the admin statement route (encoded code, from/to) via the shared pieces', () => {
+    const code = src(PAGE);
+    expect(code).toMatch(/\/api\/wallet\/admin\/outlet\/\$\{encodeURIComponent\(code\)\}\/statement\?/);
+    expect(code).toMatch(/new URLSearchParams\(\{ from, to \}\)/);
+    expect(code).toMatch(/@\/components\/wallet\/statement-download-button/);
+    expect(code).toMatch(/@\/components\/wallet\/statement-period-picker/);
+    expect(code).toMatch(/buildStatementDoc\(/);
+    expect(code).toMatch(/fileBase=\{`wallet-statement-\$\{selectedCode\}-\$\{activeFrom\}_\$\{activeTo\}`\}/);
+  });
+
+  it('2026-12-05: ₹ payouts come from the admin payouts route and feed the shared doc builder (never [] / points-only)', () => {
+    const code = src(PAGE);
+    expect(code).toMatch(/\/api\/wallet\/admin\/outlet\/\$\{encodeURIComponent\(selectedCode\)\}\/payouts/);
+    expect(code).toMatch(/buildStatementDoc\(api, outletPayoutEntries,/);
+    expect(code).not.toMatch(/buildStatementDoc\(api, \[\]/);
+    expect(code).toMatch(/if \(!outletPayoutEntries\) throw/);
+    expect(code).toMatch(/@\/components\/wallet\/payout-statement-row/);
   });
 
   it('uses the SearchableSelect outlet picker', () => {

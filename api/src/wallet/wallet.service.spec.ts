@@ -17,6 +17,8 @@ import { PrismaService } from '../prisma/prisma.service';
 import { TenantSettingsService } from '../tenant/tenant-settings.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { AdjustType } from './dto/wallet.dto';
+import { PartnerService } from '../partner/partner.service';
+import { buildPayoutStatement } from '../common/payout-statement.helper';
 
 // Plain object (NOT jest.fn) so the per-tenant rate survives jest.resetAllMocks() in beforeEach.
 const mockTenantSettings = {
@@ -52,9 +54,13 @@ const mockPrisma = {
   wallet: { findFirst: jest.fn() },
   walletTransaction: { findMany: jest.fn(), count: jest.fn() },
   pointsLedger: { findMany: jest.fn() },
-  outlet: { findFirst: jest.fn() },
+  outlet: { findFirst: jest.fn(), findMany: jest.fn() },
   creditBatch: { findMany: jest.fn() },
   auditLog: { create: jest.fn() },
+  // adminOutletPayouts → the shared buildPayoutStatement's three rails.
+  payoutTransaction: { findMany: jest.fn() },
+  creditPayoutEntry: { findMany: jest.fn() },
+  offPortalPayment: { findMany: jest.fn(), findFirst: jest.fn() },
   $transaction: jest.fn(async (cb: (tx: typeof mockTx) => unknown) => cb(mockTx)),
 };
 
@@ -994,6 +1000,192 @@ describe('WalletService', () => {
         expect(mockPrisma.outlet.findFirst).toHaveBeenCalledTimes(1);
         // The passbook wallet belongs to the outlet's partner.
         expect(mockPrisma.wallet.findFirst).toHaveBeenCalledWith({ where: { partnerId: 'cp1' } });
+      });
+    });
+
+    describe('adminOutletStatement (month-range statement)', () => {
+      const stmtRow = (id: string, at: string, points: number, before: number, after: number) => ({
+        id,
+        createdAt: new Date(at),
+        transactionType: points >= 0 ? 'CREDIT_POINTS_EARNED' : 'DEBIT_REDEMPTION',
+        points,
+        balanceBefore: before,
+        balanceAfter: after,
+        description: null,
+        referenceType: null,
+        referenceId: null,
+      });
+      const resolvedChild = { outletCode: 'OUT-CHILD', name: 'Child Shop', ownerName: 'Bob', partnerId: 'cp1' };
+      const primary = { outletCode: 'OUT-1', name: 'Shop One' };
+      // resolveAdminOutlet selects partnerId; partnerStatement's primary-outlet lookup does not.
+      const outletMock = (args: any) =>
+        Promise.resolve(args.select?.partnerId ? resolvedChild : primary);
+      const txs = () => [
+        stmtRow('a', '2026-03-15T00:00:00Z', 100, 0, 100),
+        stmtRow('b', '2026-04-15T00:00:00Z', 45, 100, 145),
+        stmtRow('c', '2026-05-15T00:00:00Z', -20, 145, 125),
+      ];
+      let warnSpy: jest.SpyInstance;
+      beforeEach(() => {
+        warnSpy = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      });
+      afterEach(() => warnSpy.mockRestore());
+
+      it('404s a foreign-tenant / missing outlet code (tenant scope holds), no wallet read', async () => {
+        mockPrisma.outlet.findFirst.mockResolvedValue(null);
+        await expect(service.adminOutletStatement(gifsy, 'OUT-FOREIGN', {})).rejects.toBeInstanceOf(
+          NotFoundException,
+        );
+        expect(mockPrisma.outlet.findFirst).toHaveBeenCalledWith({
+          where: { clientId: 'deoleo', outletCode: 'OUT-FOREIGN', deletedAt: null },
+          select: { outletCode: true, name: true, ownerName: true, partnerId: true },
+        });
+        expect(mockPrisma.wallet.findFirst).not.toHaveBeenCalled();
+        expect(mockPrisma.walletTransaction.findMany).not.toHaveBeenCalled();
+      });
+
+      it('pre-KYC outlet (no partner) → empty zero statement naming the selected outlet, no wallet read', async () => {
+        mockPrisma.outlet.findFirst.mockResolvedValue({
+          outletCode: 'OUT-2', name: 'Shop Two', ownerName: 'Bob', partnerId: null,
+        });
+        await expect(service.adminOutletStatement(gifsy, 'OUT-2', { from: '2026-04', to: '2026-06' })).resolves.toEqual({
+          openingBalance: 0,
+          closingBalance: 0,
+          currentBalance: 0,
+          outletCode: 'OUT-2',
+          outletName: 'Shop Two',
+          rows: [],
+        });
+        expect(mockPrisma.wallet.findFirst).not.toHaveBeenCalled();
+      });
+
+      it('partner but no wallet yet → the partner path\'s empty statement (primary outlet code + name)', async () => {
+        mockPrisma.outlet.findFirst.mockImplementation(outletMock);
+        mockPrisma.wallet.findFirst.mockResolvedValue(null);
+        await expect(service.adminOutletStatement(gifsy, 'OUT-CHILD', {})).resolves.toEqual({
+          openingBalance: 0,
+          closingBalance: 0,
+          currentBalance: 0,
+          outletCode: 'OUT-1',
+          outletName: 'Shop One',
+          rows: [],
+        });
+      });
+
+      it('reuses the shared range rules → a reversed / half range 400s', async () => {
+        mockPrisma.outlet.findFirst.mockImplementation(outletMock);
+        mockPrisma.wallet.findFirst.mockResolvedValue({ id: 'w1', redeemablePoints: 125 });
+        mockPrisma.walletTransaction.findMany.mockResolvedValue(txs());
+        await expect(
+          service.adminOutletStatement(gifsy, 'OUT-CHILD', { from: '2026-05', to: '2026-01' }),
+        ).rejects.toBeInstanceOf(BadRequestException);
+        await expect(
+          service.adminOutletStatement(gifsy, 'OUT-CHILD', { from: '2026-05' }),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      });
+
+      it('PARITY: returns exactly what statement() returns for the same partner + range (per-wallet, primary-outlet named)', async () => {
+        const range = { from: '2026-04', to: '2026-05' };
+        // Partner path: the active partner is cp1.
+        mockPrisma.channelPartner.findFirst.mockResolvedValue({ id: 'cp1' });
+        mockPrisma.outlet.findFirst.mockImplementation(outletMock);
+        mockPrisma.wallet.findFirst.mockResolvedValue({ id: 'w1', redeemablePoints: 125 });
+        mockPrisma.walletTransaction.findMany.mockResolvedValue(txs());
+        const viaPartner = await service.statement(partner, range);
+
+        mockPrisma.walletTransaction.findMany.mockResolvedValue(txs());
+        const viaAdmin = await service.adminOutletStatement(gifsy, 'OUT-CHILD', range);
+
+        expect(viaAdmin).toEqual(viaPartner);
+        expect(viaAdmin.rows.map((r) => r.id)).toEqual(['b', 'c']);
+        expect(viaAdmin.openingBalance).toBe(100);
+        expect(viaAdmin.closingBalance).toBe(125);
+        expect(viaAdmin.outletCode).toBe('OUT-1');
+        expect(viaAdmin.outletName).toBe('Shop One');
+        // The wallet is the resolved outlet's partner's, and the primary-outlet lookup is tenant-scoped.
+        expect(mockPrisma.wallet.findFirst).toHaveBeenLastCalledWith({ where: { partnerId: 'cp1' } });
+        expect(mockPrisma.outlet.findFirst).toHaveBeenLastCalledWith({
+          where: { clientId: 'deoleo', partnerId: 'cp1', deletedAt: null },
+          orderBy: [{ isPrimary: 'desc' }, { createdAt: 'asc' }],
+          select: { outletCode: true, name: true },
+        });
+      });
+    });
+
+    describe('adminOutletPayouts (₹ payout history)', () => {
+      const seedRails = () => {
+        // The partner owns TWO outlets (parent/child group member) → credit + off-portal payouts of BOTH surface.
+        mockPrisma.outlet.findMany.mockResolvedValue([{ outletCode: 'OUT-1' }, { outletCode: 'out-child' }]);
+        mockPrisma.payoutTransaction.findMany.mockResolvedValue([
+          {
+            id: 'px1', status: 'SUCCESS', completedAt: new Date('2026-03-10T00:00:00Z'), createdAt: new Date('2026-03-01T00:00:00Z'),
+            netAmountPaise: 50_000n, providerRefId: 'UTR-R1', batch: { batchCode: 'B1', notes: 'March cash-out', createdAt: new Date('2026-03-01T00:00:00Z') },
+          },
+        ]);
+        mockPrisma.creditPayoutEntry.findMany.mockResolvedValue([
+          {
+            id: 'ce1', period: '2026-04', fieldName: 'Visibility', amountPaise: 100_000n, narration: 'April visibility',
+            status: 'PAID', utr: 'UTR-C1', paidAt: new Date('2026-05-02T00:00:00Z'), createdAt: new Date('2026-04-30T00:00:00Z'), tdsDeductedPaise: 2_000n,
+          },
+        ]);
+        mockPrisma.offPortalPayment.findFirst.mockResolvedValue({ id: 'op-any' });
+        mockPrisma.offPortalPayment.findMany.mockResolvedValue([
+          {
+            id: 'op1', period: '2026-05', payoutStream: 'INCENTIVE', paymentMode: 'BANK', amountPaise: 30_000n,
+            paymentDate: new Date('2026-06-01T00:00:00Z'), utr: 'UTR-O1', narration: null, createdAt: new Date('2026-06-01T00:00:00Z'),
+          },
+        ]);
+      };
+
+      it('404s a foreign-tenant / missing outlet code, never reads a payout rail', async () => {
+        mockPrisma.outlet.findFirst.mockResolvedValue(null);
+        await expect(service.adminOutletPayouts(gifsy, 'OUT-FOREIGN')).rejects.toBeInstanceOf(NotFoundException);
+        expect(mockPrisma.outlet.findFirst).toHaveBeenCalledWith({
+          where: { clientId: 'deoleo', outletCode: 'OUT-FOREIGN', deletedAt: null },
+          select: { outletCode: true, name: true, ownerName: true, partnerId: true },
+        });
+        expect(mockPrisma.payoutTransaction.findMany).not.toHaveBeenCalled();
+        expect(mockPrisma.creditPayoutEntry.findMany).not.toHaveBeenCalled();
+      });
+
+      it('pre-KYC outlet (no partner) → { payouts: [] } (same as partner no-partner + sales ledger no-partner)', async () => {
+        mockPrisma.outlet.findFirst.mockResolvedValue({ outletCode: 'OUT-2', name: 'Shop Two', ownerName: 'Bob', partnerId: null });
+        await expect(service.adminOutletPayouts(gifsy, 'OUT-2')).resolves.toEqual({ payouts: [] });
+        expect(mockPrisma.payoutTransaction.findMany).not.toHaveBeenCalled();
+      });
+
+      it('PARITY: equals GET /v1/partner/payouts (PartnerService.getPayouts) for the same partner — all three rails, all the partner\'s outlets', async () => {
+        seedRails();
+        // Partner path: the caller's active partner is cp1.
+        mockPrisma.channelPartner.findFirst.mockResolvedValue({ id: 'cp1' });
+        const partnerSvc = new PartnerService(mockPrisma as never, {} as never, {} as never, {} as never);
+        const viaPartner = await partnerSvc.getPayouts(partner);
+
+        // Admin path: the selected (child) outlet resolves to the SAME partner cp1.
+        mockPrisma.outlet.findFirst.mockResolvedValue({ outletCode: 'OUT-CHILD', name: 'Child', ownerName: 'Bob', partnerId: 'cp1' });
+        const viaAdmin = await service.adminOutletPayouts(gifsy, 'OUT-CHILD');
+
+        expect(viaAdmin).toEqual(viaPartner);
+        // Sales ledger path builds the SAME list via buildPayoutStatement(prisma, clientId, partnerId).
+        expect(viaAdmin).toEqual({ payouts: await buildPayoutStatement(mockPrisma as never, 'deoleo', 'cp1') });
+        // Newest-first union of redemption + credit (net of TDS) + off-portal.
+        expect(viaAdmin.payouts.map((p) => p.id)).toEqual(['op1', 'ce1', 'px1']);
+        expect(viaAdmin.payouts[1]).toMatchObject({ payoutAmountPaise: 98_000, grossAmountPaise: 100_000, tdsWithheldPaise: 2_000 });
+        expect(viaAdmin.payouts[0]).toMatchObject({ offPortal: true, status: 'PAID' });
+        // Scoping: tenant + partner's outlets; redemption by partnerId; credit by every outlet CODE.
+        expect(mockPrisma.outlet.findMany).toHaveBeenLastCalledWith({
+          where: { clientId: 'deoleo', partnerId: 'cp1', deletedAt: null },
+          select: { outletCode: true },
+        });
+        expect(mockPrisma.creditPayoutEntry.findMany.mock.calls.at(-1)[0].where).toEqual({
+          clientId: 'deoleo',
+          outletId: { in: ['OUT-1', 'out-child'] },
+          status: { in: ['PENDING', 'PROCESSING', 'PAID'] },
+        });
+        expect(mockPrisma.payoutTransaction.findMany.mock.calls.at(-1)[0].where).toEqual({
+          partnerId: 'cp1',
+          status: { notIn: ['FAILED', 'REVERSED'] },
+        });
       });
     });
   });

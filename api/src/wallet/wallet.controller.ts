@@ -115,6 +115,37 @@ export class WalletController {
   }
 
   /**
+   * GET /v1/wallet/admin/outlet/:outletCode/statement?from=YYYY-MM&to=YYYY-MM — GIFSY-only
+   * month-range statement BY OUTLET, in EXACTLY the shape of GET /v1/wallet/statement (same
+   * shared computation + range rules). Same tenant-scope (foreign code → 404) and pre-KYC
+   * (empty zero statement) semantics as the summary/transactions routes above. Read-only.
+   */
+  @Get('admin/outlet/:outletCode/statement')
+  @Roles('GIFSY_ADMIN')
+  @RequirePermission('wallet:read')
+  adminOutletStatement(
+    @CurrentUser() user: JwtPayload,
+    @Param('outletCode') outletCode: string,
+    @Query() query: StatementQueryDto,
+  ) {
+    return this.wallet.adminOutletStatement(user, outletCode, query);
+  }
+
+  /**
+   * GET /v1/wallet/admin/outlet/:outletCode/payouts — GIFSY-only ₹ payout history BY OUTLET, in
+   * EXACTLY the shape of GET /v1/partner/payouts (shared buildPayoutStatement). Permission is
+   * `payouts:read` — the one the partner route and every GIFSY payout read (/v1/payouts/*) require —
+   * not `wallet:read`, since these are money rows. Same tenant-scope (foreign code → 404) and
+   * pre-KYC (empty list) semantics as the sibling admin outlet routes. Read-only.
+   */
+  @Get('admin/outlet/:outletCode/payouts')
+  @Roles('GIFSY_ADMIN')
+  @RequirePermission('payouts:read')
+  adminOutletPayouts(@CurrentUser() user: JwtPayload, @Param('outletCode') outletCode: string) {
+    return this.wallet.adminOutletPayouts(user, outletCode);
+  }
+
+  /**
    * POST /v1/wallet/expire — GIFSY-only manual trigger for the expiry sweep.
    * Idempotent + safe to re-run. Scheduling (cron) is deferred to P7/infra; this
    * lets ops run it on demand until a job is wired up.

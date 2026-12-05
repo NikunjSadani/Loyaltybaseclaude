@@ -118,9 +118,14 @@ function pointsLine(r: StatementApiRow): StatementLine {
   };
 }
 
+/** When a payout sits on the statement: paid date once money hit, else when it was added, else
+ *  00:00 IST on its period's 1st — the SAME dating the on-screen statement uses. */
+export function payoutEntryDate(p: PayoutLedgerEntry): Date {
+  return p.paidAt ? new Date(p.paidAt) : p.uploadedAt ? new Date(p.uploadedAt) : istMonthStart(p.period);
+}
+
 function payoutLine(p: PayoutLedgerEntry): StatementLine {
-  // Same dating as the on-screen statement: paid date once money hit, else when it was added.
-  const date = p.paidAt ? new Date(p.paidAt) : p.uploadedAt ? new Date(p.uploadedAt) : istMonthStart(p.period);
+  const date = payoutEntryDate(p);
   // B-L1: the same TDS note as the on-screen row; a payout settled by TDS has no UTR.
   const tdsNote = payoutTdsNote(p);
   return {
