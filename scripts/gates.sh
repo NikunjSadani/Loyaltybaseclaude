@@ -38,7 +38,12 @@ run() { # run <name> <dir> <cmd...>
   fi
 }
 
-[ "$FAST" -eq 0 ] && run "api jest"        api      npx jest --no-coverage --maxWorkers=50%
+# CPU cap (owner 2026-12-05): the laptop has 18 logical cores; uncapped vitest (~17 workers) + jest (50% = 9) made it
+# unusable for ~30 min per push and caused load timeouts in heavy specs. Default 3 workers per suite (override with
+# GATES_WORKERS=n, 1-8). Slower (~40-50 min) but the machine stays usable and timeouts from overload stop.
+GW="${GATES_WORKERS:-3}"
+case "$GW" in [1-8]) ;; *) GW=3 ;; esac
+[ "$FAST" -eq 0 ] && run "api jest"        api      npx jest --no-coverage --maxWorkers="$GW"
 # A stale incremental tsbuildinfo makes `nest build` (deleteOutDir:true) exit 0 while emitting NOTHING
 # (2026-11-10: a "green" build gate with no dist/ at all). Remove it so the build always really compiles,
 # then assert the entrypoint was actually emitted.
@@ -48,7 +53,7 @@ if [ ! -f "$ROOT/api/dist/main.js" ]; then
   printf '❌ api build emitted no dist/main.js — the build did not really compile\n\n'
   fail=1
 fi
-[ "$FAST" -eq 0 ] && run "platform vitest" platform npx vitest run
+[ "$FAST" -eq 0 ] && run "platform vitest" platform npx vitest run --poolOptions.forks.minForks=1 --poolOptions.forks.maxForks="$GW"
 run                      "platform tsc"    platform npx tsc --noEmit
 
 if [ "$fail" -ne 0 ]; then

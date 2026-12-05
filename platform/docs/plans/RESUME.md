@@ -163,8 +163,8 @@ Everything listed here on 2026-11-24 (delivery address on the fulfilment sheet e
 
 ## 6. How to deploy
 
-**Gates (before every push):** `bash scripts/gates.sh` — api jest (`--maxWorkers=50%`) · api `nest build` (asserts
-`dist/main.js`) · platform vitest · platform `tsc --noEmit`. Read ITS exit code / `GATES:` line; never a piped exit code.
+**Gates (before every push):** `bash scripts/gates.sh` — api jest · api `nest build` (asserts
+`dist/main.js`) · platform vitest · platform `tsc --noEmit`; jest + vitest capped at **3 workers** each (`GATES_WORKERS`, owner 2026-12-05) so the laptop stays usable — a full run takes ~40–50 min. Read ITS exit code / `GATES:` line; never a piped exit code.
 The committed pre-push hook (`.githooks/pre-push`, enable once with `bash scripts/setup-hooks.sh`) runs the full gates on
 any code push. Gates do not boot the DI container — the staging deploy health check is the boot test.
 
@@ -370,7 +370,7 @@ Detailed runbooks: [`runbooks/PROD-CUTOVER-RECORD.md`](runbooks/PROD-CUTOVER-REC
   vitest test 30 s, jest 30 s — raise only); no wall-clock budgets (use fake timers); fake timers always restored; dates
   relative to now. Enforced by `platform/vitest.setup.ts` + `vitest.config.ts`, `api` jest `testTimeout`, and the
   `eslint-plugin-testing-library` rules in `platform/eslint.config.mjs` (sweep shipped in the 2026-11-16 release).
-- Local api jest runs at `--maxWorkers=50%` (all workers starved the 18-thread box).
+- Local gates run jest + vitest at **3 workers** (`GATES_WORKERS`, default 3; owner 2026-12-05). Uncapped vitest (~17 workers) + jest at 50% (9) made the 18-thread laptop unusable and caused load timeouts in heavy specs.
 - A local **PostgreSQL 15** (Windows service `postgresql-x64-15`, port **55432**) exists on the dev machine **only for
   disposable test databases** (e.g. the WP7 reversal-engine concurrency suite via `WRE_PG_ADMIN_URL`). Prod and staging
   are Cloud SQL PostgreSQL 15 on `gifsy-db`; never point tests at them.
