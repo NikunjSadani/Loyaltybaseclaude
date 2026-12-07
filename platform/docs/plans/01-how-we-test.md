@@ -41,57 +41,85 @@ it('leaves an unknown status unchanged', () => {
 });
 ```
 
-## The two test styles in this repo (and when to use each)
+## Where tests live (post backend split)
 
-1. **Pure-function unit tests** *(preferred — use this whenever you can)*.
-   The repo keeps decision logic in pure functions under `lib/` with no DB/browser, e.g.
-   [`src/lib/kyc-approval.ts`](../../src/lib/kyc-approval.ts) and `src/lib/pace.ts`. Their tests
-   (`src/lib/__tests__/*.test.ts`, `src/lib/pace.test.ts`) just call the function with inputs and
-   assert outputs. **Fast, reliable, no mocking.**
-   → **Design rule:** when a task touches a route, push the real logic into a pure `lib/`
-   function and test *that*; keep the route a thin caller. This is how you make DB code testable.
+All business logic and all database access live in the **NestJS backend `api/`**; the Next.js frontend `platform/` is
+a thin UI over the API and has **no Prisma**. So almost every logic test is a backend test.
 
-2. **Source-read wiring tests** *(use for "is it wired correctly" checks)*.
-   See [`src/app/admin/__tests__/admin-pages-wiring.test.ts`](../../src/app/admin/__tests__/admin-pages-wiring.test.ts).
-   These read a file's source text and assert it imports/calls the right thing (e.g. "the page
-   fetches `/api/admin/kpi-config` and does not call the old localStorage helper"). Use them to
-   lock in wiring that's awkward to exercise at runtime — **not** as a substitute for testing
-   logic.
+| Suite | Runner | Location | Runs |
+|---|---|---|---|
+| api unit / service | **jest** | `api/src/**/*.spec.ts` (next to the code) | every push (gates + CI) |
+| platform UI / helpers | **vitest** (+ React Testing Library) | `platform/src/**/*.test.ts(x)`, `__tests__/` | every push (gates + CI) |
+| api real-Postgres | jest (`test/jest-e2e.json`) | `api/test/*.e2e-spec.ts` | before every prod release (`npm run test:db`) |
+| end-to-end | Playwright | `platform/e2e/` | by hand, local or staging ([`../../e2e/README.md`](../../e2e/README.md)) |
 
-## Testing code that touches Prisma
+## The test styles (and when to use each)
 
-Prefer **option A**. Use **option B** only when logic genuinely can't be separated.
+1. **Pure-function unit tests** *(preferred — use whenever you can)*. Keep decision logic in pure functions with no
+   DB / Nest DI / browser and test inputs → outputs. Backend examples: `api/src/common/kyc-sla-stage.ts` +
+   `kyc-sla-stage.spec.ts`, the `*.helper.ts` + `*.helper.spec.ts` pairs. Frontend example: `platform/src/lib/pace.ts` +
+   `pace.test.ts`. **Fast, reliable, no mocking.**
+   → **Design rule:** when a task touches a service or controller, push the decision into a pure helper and test
+   *that*; keep the service a thin caller.
+2. **Service tests with mocked dependencies.** When logic can't be separated, build the service with Nest's
+   `Test.createTestingModule` and provide fakes for its dependencies — including Prisma:
+   ```ts
+   const module = await Test.createTestingModule({
+     providers: [
+       KycService,
+       { provide: PrismaService, useValue: mockPrisma },      // jest.fn() per model method used
+       { provide: NotificationsService, useValue: mockNotifications },
+     ],
+   }).compile();
+   ```
+   (See `api/src/kyc/kyc.service.spec.ts`.) Powerful but brittle — prefer style 1.
+3. **Source-read wiring tests** *(frontend "is it wired correctly" checks)*, e.g.
+   [`src/app/admin/__tests__/admin-pages-wiring.test.ts`](../../src/app/admin/__tests__/admin-pages-wiring.test.ts):
+   read a file's source and assert it calls the right endpoint. Use to lock in wiring — not instead of logic tests.
+4. **Real-Postgres tests** (`api/test/*.e2e-spec.ts`) — only for what mocks cannot prove: locking, concurrency and
+   transactions on money and auth paths (wallet reversal, refresh race, OTP claim, sales apply, scratch cards). Run
+   `cd api && npm run test:db` (one suite: `npm run test:db -- scratch-draw`). Without `WRE_PG_ADMIN_URL` it uses
+   PGlite and SKIPS every concurrency case (printed) — not concurrency evidence; with `WRE_PG_ADMIN_URL` pointing at a
+   throw-away **local** Postgres it runs for real. Your `DATABASE_URL` is ignored. CI runs them as a required job of
+   every prod deploy (`pre-release-db-tests.yml`).
 
-- **A — Extract the pure decision, test it directly.** Example for Milestone B: write a pure
-  `pointsCreditsFromBatch(rows)` that, given batch rows, returns the list of
-  `{ partnerId, amount, … }` to credit. Unit-test that with plain arrays — no DB. The route then
-  just loops the result and calls `creditPoints()`.
-- **B — Mock Prisma.** Vitest can replace the module:
-  ```ts
-  import { vi } from 'vitest';
-  // ⚠️ src/lib/prisma.ts has BOTH a named (`export const prisma`) and a default export.
-  // Mock BOTH — otherwise code that does `import { prisma }` (e.g. lib/wallet.ts) is NOT mocked.
-  const fake = { wallet: { update: vi.fn() } };
-  vi.mock('@/lib/prisma', () => ({ default: fake, prisma: fake }));
-  ```
-  Powerful but brittle and easy to get wrong — avoid unless A is impossible.
+Unit tests never touch a real database — and never point any test at staging/prod (`gifsy-db`).
 
-Note: many routes have a `DEMO_MODE` branch returning canned data. That is for manual/demo runs,
-**not** a test strategy — don't assert against demo output.
+## Rules that keep suites green on CI (enforced — `RESUME.md` §8 "Tests")
+
+- Anything that appears after a request or an `await`: `findBy…` / `await waitFor` — never a synchronous `getBy…`.
+- Never pass a timeout **below** the suite defaults (RTL 15 s, vitest 30 s, jest 30 s); no wall-clock budgets — use fake
+  timers, and always restore them.
+- Dates relative to `new Date()` — never hardcode a future date.
+- Logic-only platform tests (no render / DOM / localStorage) start with `// @vitest-environment node` as the first line.
+- No new `describe.skip` / `it.skip`.
 
 ## Running tests
 
 ```bash
-npm test                                   # whole suite, once
+bash scripts/gates.sh                      # from the repo root: the FULL gates before every push (see below)
+
+cd api
+npx jest path/to/file.spec.ts              # one api spec
+npx jest -t "credits points"               # api tests whose name matches
+npm run test:db                            # real-Postgres suites (pre-release)
+
+cd platform
+npx vitest run path/to/file.test.ts        # one platform file
+npx vitest run -t "credits points"         # platform tests whose name matches
 npm run test:watch                         # re-run on change while you work
-npx vitest run path/to/file.test.ts        # a single file
-npx vitest run -t "credits points"         # tests whose name matches
 ```
+
+**Gates:** `bash scripts/gates.sh` runs api jest · api `nest build` · platform vitest · platform `tsc --noEmit` with
+each command's real exit code (jest/vitest capped at 3 workers, `GATES_WORKERS`). Read the script's exit code /
+`GATES:` line — **never a piped exit code** (`npx nest build | tail` always reports 0). The pre-push hook runs it on
+code pushes. Detail: [`00-onboarding.md`](00-onboarding.md) §6.
 
 ## Per-task testing checklist
 
 - [ ] At least one test fails before the change and passes after.
 - [ ] The happy path **and** one edge/error case are covered.
 - [ ] Tests assert behavior, not internals; names describe the case.
-- [ ] No real network/DB/clock; deterministic.
-- [ ] `npm test` and `npx tsc --noEmit` clean.
+- [ ] No real network / shared DB / wall clock; deterministic.
+- [ ] Money or auth locking changed → the relevant `api/test` real-Postgres suite updated and run.
+- [ ] `bash scripts/gates.sh` green (its own exit code) — then verify the flow at runtime with a real login.

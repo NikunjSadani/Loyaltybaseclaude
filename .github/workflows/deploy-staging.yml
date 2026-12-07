@@ -120,9 +120,7 @@ jobs:
           docker push ${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.AR_REPO }}/api:staging-${{ github.sha }}
           docker push ${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.AR_REPO }}/api:staging
 
-      # NOTE: prod migrations are NOT auto-wired here — the first prod deploy with the
-      # squashed Prisma baseline requires a one-time manual reconcile. See the gated
-      # cutover runbook before touching deploy.yml.
+      # Staging migrations (this job). Prod runs the same step in deploy.yml (gifsy-migrate job).
       - name: Run DB migrations (staging)
         run: |
           gcloud run jobs deploy gifsy-migrate-staging \

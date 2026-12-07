@@ -1,7 +1,8 @@
 # Docs index — every doc, what it covers, and the release log
 
-**Start here:** [`plans/RESUME.md`](plans/RESUME.md) — current state, what's next, known traps, how to deploy and
-verify. Working agreements: root [`CLAUDE.md`](../../CLAUDE.md). Last updated 2026-12-04.
+**Start here:** new to the codebase → [`plans/00-onboarding.md`](plans/00-onboarding.md) (product, architecture, repo
+map, local setup, environments, gates). Then [`plans/RESUME.md`](plans/RESUME.md) — current state, what's next, known
+traps, how to deploy and verify. Working agreements: root [`CLAUDE.md`](../../CLAUDE.md). Last updated 2026-12-07.
 
 ## Maintenance rules (owner, 2026-11-16)
 
@@ -93,7 +94,7 @@ verify. Working agreements: root [`CLAUDE.md`](../../CLAUDE.md). Last updated 20
 | [`DEOLEO-GO-LIVE-CONFIG-CHECKLIST.md`](plans/runbooks/DEOLEO-GO-LIVE-CONFIG-CHECKLIST.md) | Deoleo config checklist + client data templates |
 | [`email-reports-activation.md`](plans/runbooks/email-reports-activation.md) | Activating the daily internal email reports |
 | [`plans/RBAC-ENABLEMENT.md`](plans/RBAC-ENABLEMENT.md) | Enabling RBAC enforcement (runbook) |
-| [`plans/DEV-DB.md`](plans/DEV-DB.md) · [`plans/GIT-WORKFLOW.md`](plans/GIT-WORKFLOW.md) | Dev database ops · git + deploy workflow |
+| [`plans/DEV-DB.md`](plans/DEV-DB.md) · [`plans/GIT-WORKFLOW.md`](plans/GIT-WORKFLOW.md) | Dev database ops · git + deploy workflow (branches → environments; how staging/prod pipelines gate, migrate, deploy) |
 
 ## Feature designs and plans (`plans/`) — status in each file's header
 
@@ -147,11 +148,12 @@ verify. Working agreements: root [`CLAUDE.md`](../../CLAUDE.md). Last updated 20
 
 | Doc | Covers |
 |---|---|
+| [`plans/00-onboarding.md`](plans/00-onboarding.md) | **Current — the start-here doc for a new developer:** product, architecture (NestJS `api/` + thin Next.js `platform/`), repo map, local setup, environments + deploys, gates, key working rules, what to read next |
 | [`plans/VERIFICATION-PROTOCOL.md`](plans/VERIFICATION-PROTOCOL.md) · [`plans/GO-LIVE-READINESS.md`](plans/GO-LIVE-READINESS.md) | Definition of done for user-facing flows; readiness gate |
-| [`plans/01-how-we-test.md`](plans/01-how-we-test.md) · [`../e2e/README.md`](../e2e/README.md) · [`plans/E2E-COVERAGE-PLAN.md`](plans/E2E-COVERAGE-PLAN.md) · [`plans/E2E-HARNESS-REVIVAL.md`](plans/E2E-HARNESS-REVIVAL.md) | Testing approach; Playwright E2E harness |
+| [`plans/01-how-we-test.md`](plans/01-how-we-test.md) · [`../e2e/README.md`](../e2e/README.md) · [`plans/E2E-COVERAGE-PLAN.md`](plans/E2E-COVERAGE-PLAN.md) · [`plans/E2E-HARNESS-REVIVAL.md`](plans/E2E-HARNESS-REVIVAL.md) | Testing approach (where each suite lives, test styles, CI-flake rules, real-Postgres tests); Playwright E2E harness |
 | [`plans/UAT-CHECKLIST.md`](plans/UAT-CHECKLIST.md) | Deoleo UAT checklist |
 | [`plans/08-agent-execution-guide.md`](plans/08-agent-execution-guide.md) | Orchestrator / executor / auditor workflow |
-| [`plans/00-MASTER-PLAN.md`](plans/00-MASTER-PLAN.md) · [`plans/README.md`](plans/README.md) · [`plans/00-onboarding.md`](plans/00-onboarding.md) · [`plans/BACKEND-SPLIT-PLAN.md`](plans/BACKEND-SPLIT-PLAN.md) · [`plans/MODEL-ALIGNMENT.md`](plans/MODEL-ALIGNMENT.md) | Original build plan, onboarding, Phase S, real operating model (historical / foundational) |
+| [`plans/00-MASTER-PLAN.md`](plans/00-MASTER-PLAN.md) · [`plans/README.md`](plans/README.md) · [`plans/BACKEND-SPLIT-PLAN.md`](plans/BACKEND-SPLIT-PLAN.md) · [`plans/MODEL-ALIGNMENT.md`](plans/MODEL-ALIGNMENT.md) | Original build plan + plans index, Phase S, real operating model (historical / foundational) |
 | `plans/02`–`07-*.md` | SUPERSEDED milestone/epic plans (banner → 00-MASTER-PLAN) |
 | `plans/reconcile/*.md` (11 files + `baseline-red-snapshot.txt`) | Per-phase reconcile + build records P0–P6.5, D2 platform-Prisma retirement |
 | [`plans/guides/PAYOUTS-GUIDE.md`](plans/guides/PAYOUTS-GUIDE.md) | Pointer to the in-app payouts guide source |

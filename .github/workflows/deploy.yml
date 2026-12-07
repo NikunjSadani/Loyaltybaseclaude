@@ -86,9 +86,9 @@ jobs:
     uses: ./.github/workflows/pre-release-db-tests.yml
 
   # ── Production approval gate ─────────────────────────────────────────────────
-  # GitHub Environment "production" has protection rules set in repo Settings →
-  # Environments → production → Required reviewers.
-  # Any push to main pauses here until a required reviewer approves.
+  # Runs only after the unit tests AND the pre-release DB tests pass (or are deliberately skipped).
+  # NOTE: the GitHub "production" environment reviewer gate is not enforced on this plan, so this job
+  # does not pause; the real gate is that the workflow runs only on a manual dispatch by the owner.
   approve:
     name: Await production approval
     needs: [test, db-tests]

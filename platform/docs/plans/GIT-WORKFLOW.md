@@ -25,15 +25,28 @@ Feature branches off `develop` are optional; for a solo build, committing straig
    approval job → deploy to **prod** (`skip_db_tests` / `skip_tests` exist for emergencies only).
 5. **Rollback:** revert the commit on the branch, or roll back the Cloud Run revision.
 
-## ⚠️ Current blocker (fix = MASTER-PLAN P9.1)
-CI runs the **full `npm test`** and requires it to PASS, but the suite is **red-by-design** (~105
-TDD-baseline failures until P8). So the test gate **fails** and **neither staging nor prod will deploy**
-until CI is switched to the **differential gate** ("no NEW reds vs `reconcile/baseline-red-snapshot.txt`")
-or the baseline reds are quarantined in CI. Until then, pushes produce red workflow runs but **no deploy**
-(safe). **Do P9.1 before relying on the pipeline to deploy.**
+## How the pipeline gates and migrates (current)
+
+- **Staging is gated on the test job.** `deploy-staging.yml`'s deploy jobs have `needs: test` (api jest + platform
+  vitest + tsc). A RED suite does not fail loudly as a deploy — it **silently skips** the deploy, so a push can look
+  done while staging still serves the old SHA. Run `bash scripts/gates.sh` before pushing (the pre-push hook does it on
+  code pushes) and verify the serving image afterwards (`RESUME.md` §7).
+- **Migrations run in the pipeline, before the new revision serves.** Both deploy workflows build the API image, then
+  deploy and execute a Cloud Run Job running `npx prisma migrate deploy` from that same image inside the VPC
+  (`gifsy-migrate-staging` with `DATABASE_URL_STAGING`; `gifsy-migrate` with `DATABASE_URL` for prod), using
+  `--execute-now --wait` — a failed migration fails the deploy and the new code never serves. Migrations are folders
+  under `api/prisma/migrations/` (idempotent SQL; never edit one already applied). → [`MIGRATIONS.md`](MIGRATIONS.md)
+- **Prod = manual dispatch only.** `deploy.yml` is `workflow_dispatch`-only (the owner runs Actions → "Deploy —
+  Production (main)" on `main`). Its unit-test job and the **required** pre-release real-Postgres DB tests
+  (`pre-release-db-tests.yml`, a throw-away Postgres 15 on the runner) run in parallel; both must pass before the
+  approval job (a no-op on the current plan) → secrets preflight → build → `gifsy-migrate` → worker jobs → API →
+  frontend → health check. `skip_db_tests` / `skip_tests` are emergency-only inputs. Never "Re-run" an old run — it
+  redeploys that run's commit. Full procedure (backup first, owner go): `RESUME.md` §6.
+- `ci.yml` runs the same tests on pull requests; `doc-consistency.yml` runs the docs staleness scan on PRs and
+  `develop` pushes.
 
 ## Rules of thumb
-- Default branch for the agent's commits = **`develop`**. Never push `main` except a deliberate release.
+- Default branch for the agent's commits = **`develop`**. Never push `main` except a deliberate, owner-approved release.
 - Never set `DEMO_MODE=true` in staging/prod env.
-- Prod DB migrations are NOT in the pipeline yet (MASTER-PLAN P9.3/9.5) — apply additively + guarded
-  (see `DEV-DB.md`); prod is private-IP.
+- Never run a migration or DB write against staging/prod by hand without the owner (backup + shown SQL + wait);
+  staging and prod share the private-IP instance `gifsy-db` — guard `current_database()` first.
