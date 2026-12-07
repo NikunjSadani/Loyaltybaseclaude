@@ -32,6 +32,7 @@ import { TenantSettingsService } from '../src/tenant/tenant-settings.service';
 import { WalletService } from '../src/wallet/wallet.service';
 import { CreditsService } from '../src/credits/credits.service';
 import { ReversalAction } from '../src/credits/dto/credits.dto';
+import { SENT_TO_BANK_MESSAGE } from '../src/credits/payout-reversal-v2';
 import type { JwtPayload } from '../src/common/decorators/current-user.decorator';
 import {
   DisposableDb,
@@ -1204,11 +1205,15 @@ d(
         await expect(reserve(loser)()).resolves.toBeTruthy();
       });
 
-      // WP5 (landed: src/credits/payout-reversal-v2.ts). §8: createReversal takes the selected entry ids (P1) and
-      // inserts a RESERVED PayoutReversalAllocation (P2); createPayoutDownload must skip entries with a live RESERVED
-      // allocation (P3/Q10) — whichever of (create-reservation, download) wins the race, the entry is EITHER in the bank
-      // file (download first → reservation refused or approval refused while PROCESSING) OR reserved and absent from
-      // it — never both.
+      // WP5 — PAYOUT reservation vs bank download (src/credits/payout-reversal-v2.ts, WALLET-REVERSAL-ENGINE-DESIGN.md §8).
+      // The design (WALLET-REVERSAL-ENGINE-DESIGN.md line 306): "PROCESSING entries may be reserved (approval refused
+      // until the UTR / failure is recorded)". So the money invariant is NOT "in the file XOR reserved" — an entry already
+      // in a bank file CAN be reserved — it is: a payout is NEVER both in a bank file AND reversed. The guards:
+      //  • reserve first  → the download leaves the RESERVED entry out of the file (P3/Q10, CreditsService.createPayoutDownload);
+      //  • download first → the reservation may succeed, but APPROVING it is refused while the entry is PROCESSING
+      //    (payout-reversal-v2.ts:611, SENT_TO_BANK_MESSAGE); once the bank FAILURE is recorded it approves (P4: FAILED →
+      //    entry REVERSED, allocation APPLIED_CANCELLED).
+      // Both orders run deterministically (serially) in every mode; the true race runs on a real server only.
       /**
        * WP5 setup — a payout the CURRENT services can both reserve and bank:
        *  • the batch's stored rows credit 50,000 paise PAYOUT to (outlet, field) → createReversal's amount cap allows it;
@@ -1252,54 +1257,99 @@ d(
         return { t, entry };
       }
 
-      it('WP5: createReversal(reservation) ∥ createPayoutDownload → entry in the file XOR reserved', async () => {
-        const svc = credits as unknown as {
-          createReversal(
-            u: JwtPayload,
-            batchId: string,
-            dto: Record<string, unknown>,
-          ): Promise<{ id: string }>;
-          createPayoutDownload(
-            u: JwtPayload,
-            dto: Record<string, unknown>,
-          ): Promise<{ heldEntries: unknown[]; downloadId: string }>;
-        };
-        for (const order of ['reserve first', 'download first'] as const) {
+      const reserveOp = (t: Tenant, entry: { batchId: string; outletId: string; outletName: string; fieldId: string; fieldName: string; id: string }) =>
+        credits.createReversal(gifsy(t), entry.batchId, {
+          outletId: entry.outletId,
+          outletName: entry.outletName,
+          fieldId: entry.fieldId,
+          fieldName: entry.fieldName,
+          awardType: 'PAYOUT',
+          originalPaise: 50_000,
+          requestedPaise: 50_000, // = the selected entry (a payout reversal covers whole entries)
+          payoutEntryIds: [entry.id],
+          remarks: 'wp7',
+        });
+      const downloadOp = (t: Tenant, period: string) =>
+        credits.createPayoutDownload(gifsy(t), { period, groupType: 'STANDARD' } as never);
+      const approvePayout = (t: Tenant, reversalId: string) =>
+        credits.patchReversal(gifsy(t), reversalId, { action: ReversalAction.approve, approvedPaise: 50_000 });
+      const entryRow = (id: string) => prisma.creditPayoutEntry.findUniqueOrThrow({ where: { id } });
+      const allocationsOf = (entryId: string) =>
+        prisma.payoutReversalAllocation.findMany({ where: { payoutEntryId: entryId }, orderBy: { id: 'asc' } });
+
+      it('WP5 reserve first: the bank download leaves the RESERVED entry out of the file', async () => {
+        const { t, entry } = await payableFixture();
+        const rev = await reserveOp(t, entry);
+        await expect(downloadOp(t, entry.period)).rejects.toThrow(/held out of bank files because a reversal request is pending/);
+        const e = await entryRow(entry.id);
+        expect([e.status, e.downloadId]).toEqual(['PENDING', null]); // NOT in any bank file
+        const allocs = await allocationsOf(entry.id);
+        expect(allocs.map((a) => [a.creditReversalId, a.state])).toEqual([[rev.id, 'RESERVED']]);
+        expect(await prisma.creditPayoutDownload.count({ where: { clientId: t.clientId } })).toBe(0);
+      });
+
+      it('WP5 download first: the reservation may succeed, but approval is refused while the entry is with the bank; after the bank FAILURE is recorded it approves', async () => {
+        const { t, entry } = await payableFixture();
+        const dl = await downloadOp(t, entry.period);
+        const inFile = await entryRow(entry.id);
+        expect([inFile.status, inFile.downloadId]).toEqual(['PROCESSING', dl.downloadId]);
+
+        // Design line 306: a PROCESSING entry may be reserved.
+        const rev = await reserveOp(t, entry);
+        expect((await allocationsOf(entry.id)).map((a) => a.state)).toEqual(['RESERVED']);
+
+        // …but approving it is refused (payout-reversal-v2.ts:611) and NOTHING changes.
+        await expect(approvePayout(t, rev.id)).rejects.toThrow(SENT_TO_BANK_MESSAGE);
+        expect(await entryRow(entry.id)).toEqual(inFile); // payout NOT reversed, row untouched
+        expect((await allocationsOf(entry.id)).map((a) => a.state)).toEqual(['RESERVED']);
+        expect((await prisma.creditReversal.findUniqueOrThrow({ where: { id: rev.id } })).status).toBe('PENDING_GIFSY');
+        expect(await prisma.tdsDeductionEntry.count({ where: { creditPayoutEntryId: entry.id } })).toBe(0);
+
+        // The bank FAILURE recorded — the exact entry update CreditsService.uploadUtr's FAILED branch writes (PROCESSING → FAILED).
+        const failed = await prisma.creditPayoutEntry.updateMany({
+          where: { id: entry.id, status: 'PROCESSING' },
+          data: { status: 'FAILED', paidAt: null, utr: null, tdsDeductedPaise: 0n, failureReason: 'Account closed', attemptedAt: null },
+        });
+        expect(failed.count).toBe(1);
+
+        // P4: FAILED → the entry is REVERSED, the allocation APPLIED_CANCELLED, the reversal APPROVED.
+        await approvePayout(t, rev.id);
+        expect((await entryRow(entry.id)).status).toBe('REVERSED');
+        expect((await allocationsOf(entry.id)).map((a) => a.state)).toEqual(['APPLIED_CANCELLED']);
+        expect((await prisma.creditReversal.findUniqueOrThrow({ where: { id: rev.id } })).status).toBe('APPROVED');
+      });
+
+      itServer('WP5 race: createReversal ∥ createPayoutDownload, then approve → never both in a bank file AND reversed', async () => {
+        for (let round = 0; round < 3; round++) {
           const { t, entry } = await payableFixture();
-          const user = gifsy(t);
-          const reserveOp = () =>
-            svc.createReversal(user, entry.batchId, {
-              outletId: entry.outletId,
-              outletName: entry.outletName,
-              fieldId: entry.fieldId,
-              fieldName: entry.fieldName,
-              awardType: 'PAYOUT',
-              originalPaise: 50_000,
-              requestedPaise: 50_000, // = the selected entry (a payout reversal covers whole entries)
-              payoutEntryIds: [entry.id],
-              remarks: 'wp7',
-            });
-          const downloadOp = () =>
-            svc.createPayoutDownload(user, {
-              period: entry.period,
-              groupType: 'STANDARD',
-            });
-          const ops: Array<() => Promise<unknown>> =
-            order === 'reserve first'
-              ? [reserveOp, downloadOp]
-              : [downloadOp, reserveOp];
-          // No wallet lock is involved here; WP5's batch/entry locks are the serialisation point → ungated burst.
-          if (db.concurrent) await storm(ops);
-          else for (const op of ops) await settle(op);
-          const e = await prisma.creditPayoutEntry.findUniqueOrThrow({
-            where: { id: entry.id },
-          });
-          const reserved = await prisma.payoutReversalAllocation.count({
-            where: { payoutEntryId: entry.id, state: 'RESERVED' },
-          });
-          const inFile = e.downloadId !== null || e.status === 'PROCESSING';
-          expect(inFile && reserved > 0).toBe(false);
-          expect(inFile || reserved > 0).toBe(true);
+          const [r, d] = await storm([() => reserveOp(t, entry), () => downloadOp(t, entry.period)]);
+          expect(r.ok || d.ok).toBe(true); // something always wins
+          const e = await entryRow(entry.id);
+          const inFile = e.status === 'PROCESSING';
+          if (!inFile) {
+            // the reservation won: the download left the entry out (or refused because nothing else was payable)
+            expect(r.ok).toBe(true);
+            expect(e.downloadId).toBeNull();
+          }
+          if (r.ok) {
+            const id = (r as { ok: true; value: { id: string } }).value.id;
+            const approved = await settle(() => approvePayout(t, id));
+            if (inFile) {
+              // the download won: the guard refuses the approval, nothing is reversed
+              expect(approved.ok).toBe(false);
+              expect((approved as { ok: false; error: Error }).error.message).toBe(SENT_TO_BANK_MESSAGE);
+              expect((await entryRow(entry.id)).status).toBe('PROCESSING');
+              expect((await allocationsOf(entry.id)).map((a) => a.state)).toEqual(['RESERVED']);
+            } else {
+              expect(approved.ok).toBe(true);
+              expect((await entryRow(entry.id)).status).toBe('REVERSED');
+            }
+          }
+          // The invariant in BOTH outcomes: never in a bank file AND reversed / allocation applied.
+          const final = await entryRow(entry.id);
+          const applied = (await allocationsOf(entry.id)).some((a) => a.state !== 'RESERVED' && a.state !== 'RELEASED');
+          if (final.status === 'PROCESSING') expect(applied).toBe(false); // in a bank file ⇒ never applied
+          if (applied) expect(final.downloadId === null || final.status !== 'PROCESSING').toBe(true);
         }
       });
     });
