@@ -5,7 +5,21 @@
  * Run: npx vitest run src/lib/scratch/__tests__/redeem.test.ts
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { casesProblem, deliveryBanner, needsResend, normaliseMobile, scratchRedeemApi, type MessageStatus, type RedemptionView } from '../redeem';
+import {
+  casesProblem,
+  deliveryBanner,
+  LEGACY_REDEEM_CAMPAIGN_KEY,
+  needsResend,
+  normaliseMobile,
+  rememberCampaign,
+  rememberedCampaign,
+  rowStatus,
+  tooManyChecks,
+  scratchRedeemApi,
+  UNTRACKED_NOTE,
+  type MessageStatus,
+  type RedemptionView,
+} from '../redeem';
 
 const ok = (data: unknown) => ({ ok: true, status: 200, json: async () => ({ success: true, data }) });
 
@@ -110,6 +124,95 @@ describe('lib/scratch/redeem', () => {
     // No delivery report after 24 h is a problem; a report that was only removed later is not.
     expect(needsResend(v({ delivery: [{ channel: 'SMS', status: 'NO_REPORT', error: 'x', at: '', neverSent: false }] }))).toBe(true);
     expect(needsResend(v({ delivery: [{ channel: 'SMS', status: 'SENT_REPORT_GONE', error: null, at: '', neverSent: false }] }))).toBe(false);
+  });
+});
+
+describe('rowStatus — one plain status per My-redemptions row (owner 2026-12-07, R9)', () => {
+  const d = (channel: 'WHATSAPP' | 'SMS', status: MessageStatus, error: string | null = null) => ({ channel, status, error, at: '', neverSent: status === 'NEVER_SENT' });
+  const row = (delivery: ReturnType<typeof d>[], outletProgress: RedemptionView['outletProgress'] = 'LINK_SENT') => ({ delivery, outletProgress });
+
+  it('"Reached the outlet" only on a confirmed delivery report (or the outlet opened the link)', () => {
+    expect(rowStatus(row([d('WHATSAPP', 'READ'), d('SMS', 'FAILED', 'DLT')]))).toMatchObject({ tone: 'success', label: 'Reached the outlet' });
+    expect(rowStatus(row([d('SMS', 'DELIVERED')]))).toMatchObject({ tone: 'success', label: 'Reached the outlet', note: null });
+    expect(rowStatus(row([d('SMS', 'FAILED', 'x')], 'OPENED'))).toEqual({ tone: 'success', label: 'Reached the outlet', note: 'The outlet has opened the link.' });
+    expect(rowStatus(row([], 'SCRATCHED')).note).toBe('The outlet has scratched the cards.');
+    // accepted is NOT reached
+    for (const s of ['SENT', 'SENT_UNTRACKED', 'SENT_REPORT_GONE', 'QUEUED', 'NO_REPORT'] as MessageStatus[]) {
+      expect(rowStatus(row([d('SMS', s)])).label).not.toMatch(/Reached/);
+    }
+  });
+
+  it('waiting / sending', () => {
+    expect(rowStatus(row([d('WHATSAPP', 'SENT'), d('SMS', 'FAILED', 'DLT')]))).toMatchObject({ tone: 'info', label: 'Waiting for delivery report' });
+    expect(rowStatus(row([d('WHATSAPP', 'QUEUED')]))).toMatchObject({ tone: 'warning', label: 'Sending…' });
+  });
+
+  it('delivery reports off: never claims delivery; says reports are not switched on (UNTRACKED_NOTE)', () => {
+    const s = rowStatus(row([d('WHATSAPP', 'SENT_UNTRACKED'), d('SMS', 'SENT_UNTRACKED')]));
+    expect(s).toEqual({ tone: 'info', label: "Sent — delivery can't be confirmed", note: UNTRACKED_NOTE });
+    // only partly untracked (the other channel failed): no blanket note, still not "reached"
+    // N1 (audit 2026-12-07): a blue / green status with a failed channel says so in the note.
+    expect(rowStatus(row([d('WHATSAPP', 'SENT_UNTRACKED'), d('SMS', 'FAILED', 'x')]))).toEqual({ tone: 'info', label: "Sent — delivery can't be confirmed", note: 'SMS failed' });
+  });
+
+  it('failures are red and say what to do', () => {
+    expect(rowStatus(row([]))).toMatchObject({ tone: 'danger', label: 'No message recorded — send a new link' });
+    expect(rowStatus(row([d('WHATSAPP', 'FAILED', 'Not delivered: x'), d('SMS', 'NEVER_SENT')]))).toMatchObject({ tone: 'danger', label: 'Not delivered — send a new link' });
+    expect(rowStatus(row([d('SMS', 'NOT_CONFIGURED')]))).toMatchObject({ tone: 'danger', label: 'Not delivered — send a new link' });
+    expect(rowStatus(row([d('SMS', 'INVALID_RECIPIENT')]))).toMatchObject({ tone: 'danger' });
+    expect(rowStatus(row([d('SMS', 'NO_REPORT', 'x'), d('WHATSAPP', 'FAILED')]))).toMatchObject({ tone: 'danger', label: 'No delivery report — send a new link' });
+  });
+
+  it('N1: green / blue status + a failed channel → "<channel> failed" note (never contradicts the resend button)', () => {
+    expect(rowStatus(row([d('WHATSAPP', 'DELIVERED'), d('SMS', 'FAILED', 'DLT')]))).toEqual({ tone: 'success', label: 'Reached the outlet', note: 'SMS failed' });
+    expect(rowStatus(row([d('WHATSAPP', 'SENT'), d('SMS', 'FAILED', 'DLT')])).note).toBe('SMS failed');
+    expect(rowStatus(row([d('WHATSAPP', 'DELIVERED'), d('SMS', 'DELIVERED')])).note).toBeNull();
+    // once the outlet opened the link, a failed channel no longer matters
+    expect(rowStatus(row([d('SMS', 'FAILED', 'x')], 'OPENED')).note).toBe('The outlet has opened the link.');
+  });
+
+  it('closed campaign: no "send a new link" instruction', () => {
+    expect(rowStatus(row([d('SMS', 'FAILED', 'x')]), { closed: true })).toMatchObject({ tone: 'danger', label: 'Not delivered' });
+    expect(rowStatus(row([]), { closed: true }).label).toBe('No message recorded');
+    expect(rowStatus(row([d('SMS', 'FAILED', 'x')])).label).toBe('Not delivered — send a new link');
+  });
+
+  it('N3: plain words for HTTP 429 on look-up / card check', () => {
+    expect(tooManyChecks('Check cards')).toBe('Too many checks — wait a minute, then press Check cards.');
+    expect(tooManyChecks('Look up')).toBe('Too many checks — wait a minute, then press Look up.');
+  });
+});
+
+describe('remembered campaign — one portal-wide memory (bug fix 2026-12-07)', () => {
+  const PORTAL = 'scratch.portal.campaign';
+  beforeEach(() => localStorage.clear());
+
+  it('reads and writes the portal key (the same one every other scratch page uses)', () => {
+    rememberCampaign('c9');
+    expect(localStorage.getItem(PORTAL)).toBe('c9');
+    expect(localStorage.getItem(LEGACY_REDEEM_CAMPAIGN_KEY)).toBeNull();
+    localStorage.setItem(PORTAL, 'c3');
+    expect(rememberedCampaign()).toBe('c3');
+  });
+
+  it('one-time fallback: only the old Redeem key → used, moved to the portal key, old key removed', () => {
+    localStorage.setItem(LEGACY_REDEEM_CAMPAIGN_KEY, 'old1');
+    expect(rememberedCampaign()).toBe('old1');
+    expect(localStorage.getItem(PORTAL)).toBe('old1');
+    expect(localStorage.getItem(LEGACY_REDEEM_CAMPAIGN_KEY)).toBeNull();
+    expect(rememberedCampaign()).toBe('old1');
+  });
+
+  it('both keys: the portal choice wins and the old key is dropped', () => {
+    localStorage.setItem(LEGACY_REDEEM_CAMPAIGN_KEY, 'old1');
+    localStorage.setItem(PORTAL, 'new1');
+    expect(rememberedCampaign()).toBe('new1');
+    expect(localStorage.getItem(PORTAL)).toBe('new1');
+    expect(localStorage.getItem(LEGACY_REDEEM_CAMPAIGN_KEY)).toBeNull();
+  });
+
+  it('nothing remembered → null', () => {
+    expect(rememberedCampaign()).toBeNull();
   });
 });
 

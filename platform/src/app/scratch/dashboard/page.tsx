@@ -2,6 +2,7 @@
 
 /**
  * /scratch/dashboard — the scratch-card dashboard (WP-W7, design §6 rule 4, §7.1; owner Lane B #5 put it here).
+ * Since 2026-12-07 it is "Summary" ("My summary" for SALES) — the landing is the tile Home (/scratch/home).
  *
  * Everyone in the portal (SALES, HO, Gifsy, MIS read-only). Scope comes from the server: SALES see themselves + their
  * team (removed reps included); HO / Gifsy / MIS the whole brand. LOUD by design (owner "no silent pass-through"):
@@ -58,7 +59,8 @@ function Dashboard({ me, campaign, picker }: { me: ScratchMe; campaign: ScratchM
     <div className="space-y-5">
       <div className="flex flex-wrap items-end gap-3">
         <div>
-          <h1 className="text-xl font-semibold text-gray-900">Dashboard</h1>
+          {/* "Summary" in the menu (owner 2026-12-07: the tile Home is the landing; this page is one tap away). */}
+          <h1 className="text-xl font-semibold text-gray-900">{me.kind === 'SALES' ? 'My summary' : 'Summary'}</h1>
           <p className="text-sm text-gray-500">
             {me.kind === 'SALES' ? 'You and your team' : 'Whole brand'}
             {me.readOnly ? ' · view only' : ''}
@@ -333,7 +335,7 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
         <CardHeader>
           <CardTitle>Cards by club</CardTitle>
           <CardDescription>
-            {sales ? 'Cards you and your team hold, issued and scratched.' : 'Every card of the campaign, from the pool to the outlet.'}
+            {sales ? 'Cards in hand with you and your team, issued and scratched.' : 'Every card of the campaign, from the pool to the outlet.'}
             {sales ? ' Amounts appear only once an outlet has scratched.' : ''}
           </CardDescription>
         </CardHeader>
@@ -347,14 +349,14 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
                   <th className="py-2 pr-3">Club</th>
                   {sales ? (
                     <>
-                      <th className="py-2 px-2 text-right">You hold</th>
-                      <th className="py-2 px-2 text-right">Your team holds</th>
+                      <th className="py-2 px-2 text-right">In hand (you)</th>
+                      <th className="py-2 px-2 text-right">In hand (your team)</th>
                     </>
                   ) : (
                     <>
                       <th className="py-2 px-2 text-right">Created</th>
                       <th className="py-2 px-2 text-right">In pool</th>
-                      <th className="py-2 px-2 text-right">Held by sales</th>
+                      <th className="py-2 px-2 text-right">In hand with sales</th>
                     </>
                   )}
                   <th className="py-2 px-2 text-right">Issued</th>

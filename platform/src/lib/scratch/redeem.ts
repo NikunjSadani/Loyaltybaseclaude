@@ -12,6 +12,7 @@
  * is the server's own wording. SALES never receive an amount or the outlet link (design §8.2).
  */
 import { call, type FundResult } from '@/lib/fund';
+import { recallCampaign, rememberPortalCampaign } from '@/lib/scratch/me';
 
 export interface RedeemCampaignClub {
   id: string;
@@ -289,21 +290,86 @@ export function newRequestKey(): string {
   return `k-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
-const CAMPAIGN_KEY = 'scratch.redeem.campaign';
+/**
+ * One row of "My redemptions" in ONE plain status (old-vs-new §3 R9, owner 2026-12-07) — derived only from the data
+ * the row already has (per-channel delivery + the outlet's progress). Honest by construction:
+ *  - "Reached the outlet" ONLY on a confirmed delivery (a DELIVERED / READ report on some channel) or when the outlet
+ *    has since opened the link (that proves it arrived). "Sent" is never "reached".
+ *  - tracking off (SENT_UNTRACKED / SENT_REPORT_GONE) → "Sent — delivery can't be confirmed", with UNTRACKED_NOTE when
+ *    every channel went out untracked.
+ *  - no message at all, every channel failed / never sent, or no report after 24 h → red, "send a new link".
+ * The per-channel detail is still shown under it by the page — a failed channel is never hidden by this summary.
+ */
+export interface RowStatus {
+  tone: 'success' | 'info' | 'warning' | 'danger';
+  label: string;
+  /** Extra plain-words note (e.g. UNTRACKED_NOTE) or null. */
+  note: string | null;
+}
 
-/** Remembered campaign choice — a per-viewer convenience only; every failure is ignored by design (never required). */
-export function rememberedCampaign(): string | null {
-  try {
-    return globalThis.localStorage?.getItem(CAMPAIGN_KEY) ?? null;
-  } catch {
-    return null;
+const CONFIRMED = ['DELIVERED', 'READ'];
+
+export function rowStatus(
+  v: Pick<RedemptionView, 'delivery' | 'outletProgress'>,
+  opts: { closed?: boolean } = {},
+): RowStatus {
+  const st = rowStatusRaw(v);
+  // A closed campaign can't send links any more — never tell the rep to "send a new link" then.
+  const label = opts.closed ? st.label.replace(/ — send a new link$/, '') : st.label;
+  // A green / blue status with a channel that failed (e.g. WhatsApp delivered, SMS failed) says so — the status must
+  // never contradict the per-channel detail or the "Send a new link" button.
+  let note = st.note;
+  if (v.outletProgress === 'LINK_SENT' && (st.tone === 'success' || st.tone === 'info')) {
+    const failed = v.delivery.filter((d) => deliveryTone(d.status) === 'danger').map((d) => `${CHANNEL_LABEL[d.channel]} failed`);
+    if (failed.length) note = [failed.join(', '), note].filter(Boolean).join(' · ');
   }
+  return { ...st, label, note };
+}
+
+function rowStatusRaw(v: Pick<RedemptionView, 'delivery' | 'outletProgress'>): RowStatus {
+  const statuses = v.delivery.map((d) => d.status as string);
+  if (v.outletProgress !== 'LINK_SENT') return { tone: 'success', label: 'Reached the outlet', note: `The outlet has ${v.outletProgress === 'SCRATCHED' ? 'scratched the cards' : 'opened the link'}.` };
+  if (statuses.length === 0) return { tone: 'danger', label: 'No message recorded — send a new link', note: null };
+  if (statuses.some((s) => CONFIRMED.includes(s))) return { tone: 'success', label: 'Reached the outlet', note: null };
+  if (statuses.includes('QUEUED')) return { tone: 'warning', label: 'Sending…', note: null };
+  if (statuses.includes('SENT')) return { tone: 'info', label: 'Waiting for delivery report', note: null };
+  if (statuses.some((s) => NO_REPORT_POSSIBLE.includes(s))) {
+    return { tone: 'info', label: "Sent — delivery can't be confirmed", note: untrackedOnly(statuses) ? UNTRACKED_NOTE : null };
+  }
+  if (statuses.includes('NO_REPORT')) return { tone: 'danger', label: 'No delivery report — send a new link', note: null };
+  return { tone: 'danger', label: 'Not delivered — send a new link', note: null };
+}
+
+/** Plain words for "too many checks" (HTTP 429 on look-up / card check — the rate limits are per rep). */
+export function tooManyChecks(button: 'Look up' | 'Check cards'): string {
+  return `Too many checks — wait a minute, then press ${button}.`;
+}
+
+/** The old, Redeem-only key (before 2026-12-07). Read once and migrated to the portal-wide key, then removed. */
+export const LEGACY_REDEEM_CAMPAIGN_KEY = 'scratch.redeem.campaign';
+
+/**
+ * Remembered campaign choice — the SAME portal-wide memory every scratch page uses (lib/scratch/me.ts), so a campaign
+ * picked anywhere is the one Redeem shows. One-time fallback: if only the old Redeem key exists, it is used and moved
+ * to the portal key. A per-viewer convenience only; every storage failure is ignored by design (never required).
+ */
+export function rememberedCampaign(): string | null {
+  const portal = recallCampaign();
+  let legacy: string | null = null;
+  try {
+    legacy = globalThis.localStorage?.getItem(LEGACY_REDEEM_CAMPAIGN_KEY) ?? null;
+    if (legacy !== null) globalThis.localStorage?.removeItem(LEGACY_REDEEM_CAMPAIGN_KEY);
+  } catch {
+    legacy = null;
+  }
+  if (portal) return portal;
+  if (legacy) {
+    rememberPortalCampaign(legacy);
+    return legacy;
+  }
+  return null;
 }
 
 export function rememberCampaign(id: string): void {
-  try {
-    globalThis.localStorage?.setItem(CAMPAIGN_KEY, id);
-  } catch {
-    /* storage blocked — the picker simply starts empty next time */
-  }
+  rememberPortalCampaign(id);
 }

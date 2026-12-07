@@ -2,8 +2,8 @@
 /**
  * /scratch staff portal shell (design §7.1, owner D25-1).
  *   - RequireAuth with PORTAL_ROLES.scratch (sales + CLIENT_ADMIN + MIS_USER + GIFSY_ADMIN; no GIFSY_STAFF — OQ-4);
- *   - nav per role (Phase 1a): Dashboard + Transactions for all; Allocate for SALES / HO / GIFSY; Redeem for SALES;
- *     Setup for GIFSY_ADMIN; MIS_USER read-only (Dashboard + Transactions only — OQ-10);
+ *   - nav per role (Phase 1a): Home + Summary (the old dashboard) + Transactions for all; Allocate for SALES / HO / GIFSY; Redeem for SALES;
+ *     Setup for GIFSY_ADMIN; MIS_USER read-only (no action screens — OQ-10); Home always on the phone bar;
  *   - client branding (tenant name / wordmark) in the shell;
  *   - the tenant must have scratchCards ON (landing read, for every role incl. GIFSY_ADMIN) — otherwise a clear
  *     "not switched on" screen, never an empty portal; a failed read → Retry screen (fail closed);
@@ -67,11 +67,16 @@ const ok = (data: unknown) => Promise.resolve({ success: true, data });
 const ALL_NAV = { dashboard: true, allocate: true, redeem: true, transactions: true, unclaimed: true, reports: true, setup: true };
 /** /api/scratch/me (fetched with global fetch via lib/fund `call`): a nav object, 'fail' or 'pending'. */
 const meRef: { current: Record<string, boolean> | 'fail' | 'pending' } = { current: ALL_NAV };
+/** Campaigns in the /me answer (header campaign switch tests). */
+const campaignsRef: { current: unknown[] } = { current: [] };
+const lbCamp = (id: string, name: string) => ({
+  id, name, code: id.toUpperCase(), startsAt: '', endsAt: '', liveState: 'LIVE', live: true, closedReason: null, clubs: [],
+});
 const fetchMock = vi.fn(async (url: string) => {
   if (url !== '/api/scratch/me') throw new Error(`unexpected fetch ${url}`);
   if (meRef.current === 'pending') return new Promise(() => {});
   if (meRef.current === 'fail') return { ok: false, status: 502, json: async () => ({ success: false, error: 'Bad Gateway' }) };
-  return { ok: true, status: 200, json: async () => ({ success: true, data: { role: roleRef.current, nav: meRef.current, campaigns: [] } }) };
+  return { ok: true, status: 200, json: async () => ({ success: true, data: { role: roleRef.current, nav: meRef.current, campaigns: campaignsRef.current } }) };
 });
 const flush = () => act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
 const page = () => <ScratchLayout><div data-testid="page">scratch page</div></ScratchLayout>;
@@ -83,6 +88,7 @@ beforeEach(() => {
   roleRef.current = 'SALES_SO';
   allowedRolesSeen.length = 0;
   meRef.current = ALL_NAV;
+  campaignsRef.current = [];
   fetchMock.mockClear();
   vi.stubGlobal('fetch', fetchMock);
 });
@@ -98,11 +104,12 @@ describe('/scratch layout', () => {
 
   it.each([
     // [role, desktop side menu (everything), phone bottom bar (≤ 5: the role's 4 most-used + More)]
-    ['SALES_SO', 'Dashboard,Allocate,Redeem,Transactions,Unclaimed,Reports', 'Dashboard,Allocate,Redeem,Transactions,More'],
-    ['SALES_ISR', 'Dashboard,Allocate,Redeem,Transactions,Unclaimed,Reports', 'Dashboard,Allocate,Redeem,Transactions,More'],
-    ['CLIENT_ADMIN', 'Dashboard,Allocate,Transactions,Unclaimed,Reports,Approvals', 'Dashboard,Transactions,Unclaimed,Approvals,More'],
-    ['MIS_USER', 'Dashboard,Transactions,Unclaimed,Reports', 'Dashboard,Transactions,Unclaimed,Reports'],
-    ['GIFSY_ADMIN', 'Dashboard,Allocate,Transactions,Unclaimed,Reports,Approvals,Payments,Setup', 'Dashboard,Transactions,Approvals,Payments,More'],
+    // Home is first in the menu and ALWAYS on the phone bar (owner 2026-12-07); the old dashboard is "Summary".
+    ['SALES_SO', 'Home,Redeem,Summary,Allocate,Transactions,Unclaimed,Reports', 'Home,Redeem,Summary,Allocate,More'],
+    ['SALES_ISR', 'Home,Redeem,Summary,Allocate,Transactions,Unclaimed,Reports', 'Home,Redeem,Summary,Allocate,More'],
+    ['CLIENT_ADMIN', 'Home,Summary,Allocate,Transactions,Unclaimed,Reports,Approvals', 'Home,Summary,Transactions,Approvals,More'],
+    ['MIS_USER', 'Home,Summary,Transactions,Unclaimed,Reports', 'Home,Summary,Transactions,Unclaimed,Reports'],
+    ['GIFSY_ADMIN', 'Home,Summary,Allocate,Transactions,Unclaimed,Reports,Approvals,Payments,Setup', 'Home,Summary,Transactions,Approvals,More'],
   ])('%s sees nav: %s (phone bar: %s)', async (role, nav, bar) => {
     roleRef.current = role;
     render(page());
@@ -110,6 +117,7 @@ describe('/scratch layout', () => {
     expect(screen.getByTestId('sidebar').textContent).toBe(nav);
     expect(screen.getByTestId('bottom-nav').textContent).toBe(bar);
     expect(screen.getByTestId('bottom-nav').textContent!.split(',').length).toBeLessThanOrEqual(5);
+    expect(screen.getByTestId('bottom-nav').textContent!.split(',')[0]).toBe('Home');
     expect(screen.getByTestId('page')).toBeInTheDocument();
   });
 
@@ -125,6 +133,7 @@ describe('/scratch layout', () => {
     const list = screen.getByRole('list', { name: 'More screens' });
     expect(Array.from(list.querySelectorAll('a')).map((a) => [a.textContent, a.getAttribute('href')])).toEqual([
       ['Allocate', '/scratch/allocate'],
+      ['Unclaimed', '/scratch/unclaimed'],
       ['Reports', '/scratch/reports'],
     ]);
   });
@@ -144,8 +153,8 @@ describe('/scratch layout', () => {
     render(page());
     await flush();
     expect(fetchMock).toHaveBeenCalledWith('/api/scratch/me');
-    expect(screen.getByTestId('sidebar').textContent).toBe('Dashboard,Redeem,Transactions,Unclaimed');
-    expect(screen.getByTestId('bottom-nav').textContent).toBe('Dashboard,Redeem,Transactions,Unclaimed');
+    expect(screen.getByTestId('sidebar').textContent).toBe('Home,Redeem,Summary,Transactions,Unclaimed');
+    expect(screen.getByTestId('bottom-nav').textContent).toBe('Home,Redeem,Summary,Transactions,Unclaimed');
   });
 
   it('/me can only narrow the role menu, never widen it (MIS with a bogus allocate:true still gets no Allocate)', async () => {
@@ -153,7 +162,7 @@ describe('/scratch layout', () => {
     meRef.current = ALL_NAV;
     render(page());
     await flush();
-    expect(screen.getByTestId('sidebar').textContent).toBe('Dashboard,Transactions,Unclaimed,Reports');
+    expect(screen.getByTestId('sidebar').textContent).toBe('Home,Summary,Transactions,Unclaimed,Reports');
   });
 
   it('/me not answered yet → no menu items (no flash of a wrong item), page still shown', async () => {
@@ -171,12 +180,12 @@ describe('/scratch layout', () => {
     render(page());
     await flush();
     expect(screen.getByTestId('scratch-me-failed')).toHaveTextContent(/Couldn.t load your scratch-card profile \(Bad Gateway\)/);
-    expect(screen.getByTestId('sidebar').textContent).toBe('Dashboard,Allocate,Redeem,Transactions,Unclaimed,Reports');
+    expect(screen.getByTestId('sidebar').textContent).toBe('Home,Redeem,Summary,Allocate,Transactions,Unclaimed,Reports');
     meRef.current = { ...ALL_NAV, allocate: false };
     fireEvent.click(screen.getAllByRole('button', { name: 'Retry' })[0]);
     await flush();
     expect(screen.queryByTestId('scratch-me-failed')).not.toBeInTheDocument();
-    expect(screen.getByTestId('sidebar').textContent).toBe('Dashboard,Redeem,Transactions,Unclaimed,Reports');
+    expect(screen.getByTestId('sidebar').textContent).toBe('Home,Redeem,Summary,Transactions,Unclaimed,Reports');
   });
 
   it('window focus (after 30 s) re-reads /me in the background: the menu updates; a failed re-read keeps the page + a loud "may be out of date" banner', async () => {
@@ -184,7 +193,7 @@ describe('/scratch layout', () => {
     render(page());
     await flush();
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(screen.getByTestId('sidebar').textContent).toBe('Dashboard,Allocate,Redeem,Transactions,Unclaimed,Reports');
+    expect(screen.getByTestId('sidebar').textContent).toBe('Home,Redeem,Summary,Allocate,Transactions,Unclaimed,Reports');
     // within 30 s of the last read: focus does nothing
     act(() => { window.dispatchEvent(new Event('focus')); });
     await flush(); // also moves the clock 10 s
@@ -194,7 +203,7 @@ describe('/scratch layout', () => {
     act(() => { window.dispatchEvent(new Event('focus')); });
     await flush();
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(screen.getByTestId('sidebar').textContent).toBe('Dashboard,Redeem,Transactions,Unclaimed,Reports');
+    expect(screen.getByTestId('sidebar').textContent).toBe('Home,Redeem,Summary,Transactions,Unclaimed,Reports');
     expect(screen.getByTestId('page')).toBeInTheDocument();
     // a failed background re-read: old menu + page stay, loud banner with Retry
     await act(async () => { await vi.advanceTimersByTimeAsync(31_000); });
@@ -204,25 +213,26 @@ describe('/scratch layout', () => {
     expect(screen.getByTestId('scratch-me-stale')).toHaveTextContent(/Couldn.t refresh your campaigns \(Bad Gateway\)\. What you see may be out of date/);
     expect(screen.queryByTestId('scratch-me-failed')).not.toBeInTheDocument();
     expect(screen.getByTestId('page')).toBeInTheDocument();
-    expect(screen.getByTestId('sidebar').textContent).toBe('Dashboard,Redeem,Transactions,Unclaimed,Reports');
+    expect(screen.getByTestId('sidebar').textContent).toBe('Home,Redeem,Summary,Transactions,Unclaimed,Reports');
     meRef.current = ALL_NAV;
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     await flush();
     expect(screen.queryByTestId('scratch-me-stale')).not.toBeInTheDocument();
-    expect(screen.getByTestId('sidebar').textContent).toBe('Dashboard,Allocate,Redeem,Transactions,Unclaimed,Reports');
+    expect(screen.getByTestId('sidebar').textContent).toBe('Home,Redeem,Summary,Allocate,Transactions,Unclaimed,Reports');
   });
 
-  it('nav links (Lane B #5): Dashboard is /scratch/dashboard, Setup is the /scratch/setup section', async () => {
+  it('nav links (Lane B #5 + 2026-12-07): Home is /scratch/home, Summary is /scratch/dashboard, Setup is the /scratch/setup section', async () => {
     roleRef.current = 'GIFSY_ADMIN';
     render(page());
     await flush();
     expect(screen.getByTestId('sidebar').getAttribute('data-hrefs')).toBe(
-      '/scratch/dashboard,/scratch/allocate,/scratch/transactions,/scratch/unclaimed,/scratch/reports,/scratch/approvals,/scratch/payments,/scratch/setup',
+      '/scratch/home,/scratch/dashboard,/scratch/allocate,/scratch/transactions,/scratch/unclaimed,/scratch/reports,/scratch/approvals,/scratch/payments,/scratch/setup',
     );
   });
 
   it.each([
-    ['/scratch/dashboard', 'Dashboard'],
+    ['/scratch/home', 'Home'],
+    ['/scratch/dashboard', 'Summary'],
     ['/scratch/allocate', 'Allocate'],
     ['/scratch/redeem', 'Redeem'],
     ['/scratch/transactions', 'Transactions'],
@@ -322,5 +332,28 @@ describe('/scratch layout', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     await flush();
     expect(screen.getByTestId('page')).toBeInTheDocument();
+  });
+  it('header campaign switch (owner item 4): none → nothing; one → plain name; many → one choice for the portal', async () => {
+    const { unmount } = render(page());
+    await flush();
+    expect(screen.queryByTestId('scratch-header-campaign')).toBeNull();
+    unmount();
+
+    campaignsRef.current = [lbCamp('a', 'Diwali')];
+    const second = render(page());
+    await flush();
+    expect(screen.getByTestId('scratch-header-campaign').textContent).toBe('Campaign: Diwali');
+    expect(screen.queryByRole('combobox', { name: 'Campaign' })).toBeNull();
+    second.unmount();
+
+    campaignsRef.current = [lbCamp('a', 'Diwali'), lbCamp('b', 'Holi')];
+    render(page());
+    await flush();
+    const header = screen.getByTestId('scratch-header-campaign');
+    expect(header.className.split(/\s+/)).toEqual(expect.arrayContaining(['order-last', 'w-full'])); // own row on phones
+    fireEvent.click(screen.getByRole('button', { name: 'Holi' }));
+    expect(new URLSearchParams(window.location.search).get('c')).toBe('b');
+    expect(localStorage.getItem('scratch.portal.campaign')).toBe('b');
+    expect(screen.getByRole('button', { name: 'Holi' })).toHaveAttribute('aria-pressed', 'true');
   });
 });

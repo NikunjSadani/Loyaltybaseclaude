@@ -86,7 +86,7 @@ export default function SalesLayout({ children }: { children: React.ReactNode })
   usePrefetchOnce(SESSION_PREFETCH);
 
   // Scratch-card landing (design §7.3 M1, owner D25-1 + OQ-16). A scratch-only tenant's sales staff go to
-  // /scratch/dashboard and never see this nav or page. Fail closed: the nav AND the page stay hidden until the answer
+  // /scratch/home and never see this nav or page. Fail closed: the nav AND the page stay hidden until the answer
   // (Lane B #3), and a failed check shows a Retry screen. Flag-less tenants answer false/false → the usual nav + page.
   const landing = useScratchLanding();
   useEffect(() => {

@@ -50,6 +50,7 @@ describe('returnPathForRole', () => {
       expect(returnPathForRole(deep, r)).toBe(deep);
       expect(returnPathForRole('/scratch', r)).toBe('/scratch');
       expect(returnPathForRole('/scratch/dashboard', r)).toBe('/scratch/dashboard');
+      expect(returnPathForRole('/scratch/home', r)).toBe('/scratch/home');
     }
     // No GIFSY_STAFF (OQ-4), no partner / vendor roles; no look-alike prefix.
     for (const r of ['GIFSY_STAFF', 'WHOLESALER', 'SSS', 'SUB_STOCKIST', 'VENDOR']) expect(returnPathForRole(deep, r)).toBeNull();

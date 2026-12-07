@@ -11,8 +11,22 @@ _Use it for your own run-through first, then to walk Pladis through their UAT._
 |---|---|
 | Staging site | **https://uat-pladisindia.gifsy.in** (opens the "Sign In — Pladis India Loyalty" page) |
 | OTP for every staging login | **123456** (staging never sends a login SMS) |
-| Test campaign | **PLUAT1** — club "Classic": 5 cases or more earns cards, at most 3 cards per outlet; 10 cards in stock (7 × ₹50, 3 × ₹100) |
+| Test campaign | **PLUAT1** "Pladis UAT Test" (live until 31 Dec 2026), 3 clubs — see the table below |
 | Message templates on PLUAT1 | Placeholders (`uat_test_*`). **The outlet's WhatsApp / SMS link will most likely not arrive** until Pladis's real templates are in — see step 4. |
+
+### Clubs and cards on PLUAT1 (set up 2026-12-07)
+
+The rep's **Cumulative cases sold** decides the club and how many cards the outlet gets.
+
+| Club | Cases | Cards the outlet gets | Cards created | With XSR1 (9000000325) |
+|---|---|---|---|---|
+| Classic | 5 – 14 | 1 card | 15 (from 1 Dec) | 4 |
+| Privilege | 15 – 39 | 15–29 cases: 2 cards · 30–39: 3 cards | 22: 10 × ₹50, 8 × ₹100, 4 × ₹200 | 10 |
+| Elite | 40 and above | 40–74: 3 cards · 75–99: 4 · 100+: 6 | 22: 10 × ₹100, 8 × ₹200, 4 × ₹500 | 10 |
+
+The rest stays in the pool (Privilege 12, Elite 12) so you can practise **Allocate** yourself. Classic's pool is empty.
+
+**Try it as XSR1:** redeem with 8 cases (Classic, 1 card), 20 cases (Privilege, 2 cards), 45 cases (Elite, 3 cards). Cases are **cumulative** for the outlet, so using the same outlet ID again counts from its earlier total; use a new outlet ID each time for clean tests.
 
 ### Test logins
 

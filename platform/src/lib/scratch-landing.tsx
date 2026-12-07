@@ -4,7 +4,7 @@
  * Scratch-card landing check (design §5.0 / §7.3 "M1", owner D25-1 + OQ-16).
  *
  * The admin and sales layouts ask `GET /api/scratch/landing` → `{ scratchCards, scratchOnly }` for the signed-in
- * user's tenant. A **scratch-only** tenant's staff (anyone but GIFSY_ADMIN / GIFSY_STAFF) are sent to `/scratch/dashboard` and
+ * user's tenant. A **scratch-only** tenant's staff (anyone but GIFSY_ADMIN / GIFSY_STAFF) are sent to `/scratch/home` and
  * never see the loyalty menus. The shared `/api/admin/settings/features` read is NOT used: it 403s for MIS_USER.
  *
  * Fail CLOSED (OQ-16 — for every tenant, Deoleo/Bajaj included): while the answer is unknown the layouts hide their
@@ -22,8 +22,11 @@ import { api } from '@/lib/api-client';
 import { getStoredUser, logout } from '@/lib/auth-client';
 
 export const SCRATCH_LANDING_URL = '/api/scratch/landing';
-/** Where a scratch-only tenant's staff land (owner 2026-11-30 Lane B #5: the dashboard lives at /scratch/dashboard). */
-export const SCRATCH_PORTAL_HOME = '/scratch/dashboard';
+/**
+ * Where a scratch-only tenant's staff land: the tile Home (owner 2026-12-07 — replaces the dashboard, which stays at
+ * /scratch/dashboard as "Summary"). Kept in step with scratch-nav.ts SCRATCH_HOME_PATH (a test pins both).
+ */
+export const SCRATCH_PORTAL_HOME = '/scratch/home';
 /** Pauses before the two automatic retries (then the Retry screen). */
 export const SCRATCH_LANDING_RETRY_DELAYS_MS: readonly number[] = [1000, 3000];
 /** Operators work across brands and are never redirected by the admin/sales layouts — they need no landing read. */
@@ -141,7 +144,7 @@ export function ScratchLandingPending() {
   );
 }
 
-/** Shown while a scratch-only user is being sent to /scratch/dashboard (never the loyalty page underneath). */
+/** Shown while a scratch-only user is being sent to /scratch/home (never the loyalty page underneath). */
 export function ScratchRedirecting() {
   return (
     <div className="px-4 py-16 text-center text-sm text-gray-500" role="status" data-testid="scratch-redirecting">

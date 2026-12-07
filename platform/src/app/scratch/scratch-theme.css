@@ -1,0 +1,302 @@
+/*
+ * Scratch-card STAFF portal theme (plan D24, 2026-11-30): the old app's look, scoped to the `.scratch-theme` wrapper
+ * rendered by src/app/scratch/layout.tsx. Imported ONCE from that layout. Nothing here leaks to other tenants'
+ * portals: every rule is under `.scratch-theme`, or — for Radix portals (Modal, Select dropdowns), which render into
+ * <body> outside the wrapper — under `body:has(.scratch-theme)`, which only matches while the scratch shell is mounted.
+ * No edits to components/ui/* or components/layout/* (shared with Deoleo / Bajaj).
+ *
+ * Old app reference (vibrant-fire-canvas, shadcn): primary = deep purple hsl(300 40% 25%) on a lavender gradient
+ * (from background hsl(270 60% 97%) to secondary/20), purple-tinted neutrals (border hsl(280 30% 88%), muted text
+ * hsl(280 20% 45%), ink hsl(300 40% 15%)), 0.75rem radius, white cards with border + shadow-sm (shadow-lg on hover
+ * for clickable tiles), system-ui font, bold 3xl page titles, segmented-pill tabs, primary-filled default buttons,
+ * white outline buttons, 2px primary focus ring with 2px offset.
+ *
+ * "Best of both" mapping: the old app's PRIMARY role is the TENANT brand colour (--brand-primary), so Bajaj's purple
+ * reproduces the old app and Pladis keeps its own brand. Neutrals are tinted with the brand the way the old app tinted
+ * them with purple. Darker derivatives keep WCAG AA (white text on --st-primary, brand-ink text on light surfaces).
+ * Honest state colours (amber / red / green / emerald / blue badges and boxes) are deliberately NOT remapped.
+ *
+ * Mechanism: Tailwind v4 utilities read colour variables (`.bg-gray-50 { background-color: var(--color-gray-50) }`),
+ * so re-declaring `--color-gray-*` inside the wrapper re-tints every grey utility (incl. hover/opacity variants)
+ * without touching class names. This file is unlayered, so its rules beat Tailwind's layered utilities — every
+ * overridden background also re-declares its :hover state.
+ */
+
+/* ── 1. Tokens ─────────────────────────────────────────────────────────────────────────────────────────────────── */
+.scratch-theme,
+body:has(.scratch-theme) [role='dialog'],
+body:has(.scratch-theme) [role='alertdialog'],
+body:has(.scratch-theme) [data-radix-popper-content-wrapper] {
+  --st-brand: var(--brand-primary, #592659);
+  /* filled surfaces with white text (old --primary): brand darkened 20% → AA for purple / blue / red / green brands */
+  --st-primary: color-mix(in srgb, var(--st-brand) 80%, #000);
+  /* old `hover:bg-primary/90` */
+  --st-primary-hover: color-mix(in srgb, var(--st-primary) 88%, #fff);
+  /* brand-coloured TEXT on light surfaces (old text-primary): ≥ 4.6:1 even for a yellow brand */
+  --st-ink: color-mix(in srgb, var(--st-brand) 60%, #000);
+  /* old --secondary hsl(280 50% 92%) — light brand tint for hovers / pills */
+  --st-secondary: color-mix(in srgb, var(--st-brand) 12%, #fff);
+  /* old page gradient: from --background to --secondary/20 */
+  --st-bg: color-mix(in srgb, var(--st-brand) 5%, #fff);
+  --st-bg-to: color-mix(in srgb, var(--st-brand) 10%, #fff);
+  /* old --sidebar-background (the dark brand surface) */
+  --st-sidebar: color-mix(in srgb, var(--st-brand) 50%, #000);
+  --st-radius: 0.75rem;
+
+  /* Brand-tinted neutrals (old: purple-tinted). 400/500 are darkened vs Tailwind so grey text passes AA
+     (Tailwind gray-400 on white is 2.5:1; here ≥ 4.5:1 on white, gray-500 ≥ 4.8:1 on the page gradient). */
+  --color-gray-50: color-mix(in srgb, var(--st-brand) 6%, #f9fafb);
+  --color-gray-100: color-mix(in srgb, var(--st-brand) 8%, #f3f4f6);
+  --color-gray-200: color-mix(in srgb, var(--st-brand) 12%, #e5e7eb);
+  --color-gray-300: color-mix(in srgb, var(--st-brand) 12%, #d1d5db);
+  --color-gray-400: color-mix(in srgb, var(--st-brand) 8%, #6b7280);
+  --color-gray-500: color-mix(in srgb, var(--st-brand) 12%, #565e6c);
+  --color-gray-600: color-mix(in srgb, var(--st-brand) 14%, #4b5563);
+  --color-gray-700: color-mix(in srgb, var(--st-brand) 18%, #374151);
+  --color-gray-800: color-mix(in srgb, var(--st-brand) 20%, #1f2937);
+  --color-gray-900: color-mix(in srgb, var(--st-brand) 22%, #111827);
+
+  /* old app: Tailwind's default system font stack (the platform body uses Arial) */
+  font-family: ui-sans-serif, system-ui, sans-serif, 'Apple Color Emoji', 'Segoe UI Emoji', 'Segoe UI Symbol',
+    'Noto Color Emoji';
+  accent-color: var(--st-primary); /* checkboxes / radios in the brand, like the old primary checkboxes */
+}
+
+/* ── 2. Shell ──────────────────────────────────────────────────────────────────────────────────────────────────── */
+.scratch-theme {
+  color: var(--color-gray-900);
+  background: linear-gradient(to bottom right, var(--st-bg), var(--st-bg-to));
+}
+
+/* Header (old AdminHeader: translucent secondary tint + blur + bottom border). Sticky stays (phones). */
+.scratch-theme .st-header {
+  background-color: color-mix(in srgb, var(--st-secondary) 55%, rgb(255 255 255 / 0.85));
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+.scratch-theme .st-brand-ink {
+  color: var(--st-ink);
+}
+/* old "Logged in as" pill: bg-primary/10, text-primary, border-primary/20, rounded */
+.scratch-theme .st-account-pill {
+  background-color: color-mix(in srgb, var(--st-brand) 10%, #fff);
+  border: 1px solid color-mix(in srgb, var(--st-brand) 20%, #fff);
+  border-radius: var(--st-radius);
+  padding: 0.25rem 0.625rem;
+}
+.scratch-theme .st-account-pill > span:first-child {
+  color: var(--st-ink);
+  font-weight: 600;
+}
+
+/* Sidebar (desktop only; the old app had a top header instead) — the old dark brand surface. */
+.scratch-theme > aside {
+  background-color: var(--st-sidebar);
+}
+.scratch-theme > aside a {
+  color: rgb(255 255 255 / 0.88);
+}
+.scratch-theme > aside a:hover {
+  color: #fff;
+  background-color: rgb(255 255 255 / 0.12);
+}
+.scratch-theme > aside a[class~='bg-[var(--brand-primary)]'],
+.scratch-theme > aside a[class~='bg-[var(--brand-primary)]']:hover {
+  background-color: #fff;
+  color: var(--st-ink);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.2);
+}
+.scratch-theme > aside div[class~='bg-[var(--brand-primary)]'] {
+  box-shadow: 0 0 0 1px rgb(255 255 255 / 0.3);
+}
+.scratch-theme > aside :is(a, button):focus-visible {
+  outline-color: #fff;
+}
+
+/* Phone bottom bar (new — the old app had none): active entry in brand ink (AA on white), brand-tinted top edge. */
+.scratch-theme [data-testid='scratch-bottom-nav-mobile'] > nav {
+  border-top-color: color-mix(in srgb, var(--st-brand) 22%, #e5e7eb);
+}
+
+/* "Powered by Gifsy" footer (old Footer: top border) */
+.scratch-theme main > footer {
+  border-top: 1px solid var(--color-gray-200);
+  padding-top: 1rem;
+}
+
+/* ── 3. Typography ─────────────────────────────────────────────────────────────────────────────────────────────── */
+/* Page titles: old `text-3xl font-bold` (smaller on phones so long campaign names never run past 375 px). */
+.scratch-theme main h1 {
+  font-size: 1.5rem;
+  line-height: 1.25;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--color-gray-900);
+  overflow-wrap: anywhere;
+}
+@media (min-width: 640px) {
+  .scratch-theme main h1 {
+    font-size: 1.875rem;
+  }
+}
+
+/* CardTitle (components/ui/card: h3.text-lg.font-semibold.leading-tight) → old CardTitle (2xl, tight tracking).
+   A page that passes its own size (twMerge drops text-lg) keeps it. */
+.scratch-theme h3.text-lg.font-semibold.leading-tight {
+  font-size: 1.25rem;
+  line-height: 1.2;
+  letter-spacing: -0.015em;
+}
+@media (min-width: 640px) {
+  .scratch-theme h3.text-lg.font-semibold.leading-tight {
+    font-size: 1.5rem;
+  }
+}
+
+/* ── 4. Cards / dashboard tiles ────────────────────────────────────────────────────────────────────────────────── */
+/* Card = old shadcn Card (white, border, 0.75rem radius, shadow-sm — the grey remap gives the tinted border).
+   Clickable cards (a Card inside / as a link or button) lift to shadow-lg like the old dashboard tiles. */
+.scratch-theme .bg-white.rounded-xl.border {
+  border-radius: var(--st-radius);
+}
+.scratch-theme .bg-white.rounded-xl.border.shadow-sm {
+  transition: box-shadow 150ms ease, border-color 150ms ease;
+}
+.scratch-theme a:hover > .bg-white.rounded-xl.border.shadow-sm,
+.scratch-theme :is(a, button).bg-white.rounded-xl.border.shadow-sm:hover {
+  box-shadow: 0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1);
+  border-color: color-mix(in srgb, var(--st-brand) 30%, #e5e7eb);
+}
+
+/* ── 5. Buttons ────────────────────────────────────────────────────────────────────────────────────────────────── */
+/* Button component (components/ui/button — its signature class) → old radius (0.75rem - 2px). */
+.scratch-theme button.focus-visible\:outline-offset-2,
+body:has(.scratch-theme) [role='dialog'] button.focus-visible\:outline-offset-2 {
+  border-radius: calc(var(--st-radius) - 2px);
+}
+
+/* Brand fills (Button primary, active setup tab, …) → --st-primary; also replaces Button primary's hard-coded red
+   hover (#a50d26) with the old `primary/90`. */
+:where(.scratch-theme, body:has(.scratch-theme) [role='dialog']) [class~='bg-[var(--brand-primary)]'] {
+  background-color: var(--st-primary);
+}
+:where(.scratch-theme, body:has(.scratch-theme) [role='dialog']) :is(a, button)[class~='bg-[var(--brand-primary)]']:hover:not(:disabled) {
+  background-color: var(--st-primary-hover);
+}
+/* Brand-coloured text (links, active bottom-bar entry) → brand ink, AA on white for any brand. */
+:where(.scratch-theme, body:has(.scratch-theme) [role='dialog']) [class~='text-[var(--brand-primary)]'] {
+  color: var(--st-ink);
+}
+
+/* Default (dark) Button + dark selected chips → old default = primary fill. */
+:where(.scratch-theme, body:has(.scratch-theme) [role='dialog']) button.bg-gray-900 {
+  background-color: var(--st-primary);
+  border-color: var(--st-primary);
+}
+:where(.scratch-theme, body:has(.scratch-theme) [role='dialog']) button.bg-gray-900:hover:not(:disabled) {
+  background-color: var(--st-primary-hover);
+}
+
+/* Destructive (Button variant="destructive" = bg-red-600; Badge variant="danger" = bg-red-50.text-red-700) must never be
+   mistaken for a brand button — and the brand can itself be red (default + primary buttons are brand-filled above).
+   Hue can't be relied on, so destructive uses a different SHAPE of fill: an OUTLINED red button (white background,
+   2px red-600 border, bold red-700 text) that fills red only on hover. Next to a solid brand-filled "Approve" it reads
+   as different at a glance whatever the tenant's colour. Danger badges get the same solid red border + bold weight so
+   they stand apart from a brand-tinted default badge. Plain CSS on the variants' signature classes — no component edits. */
+:where(.scratch-theme, body:has(.scratch-theme) [role='dialog'], body:has(.scratch-theme) [role='alertdialog']) button.bg-red-600 {
+  background-color: #fff;
+  color: #b91c1c;
+  border: 2px solid #dc2626;
+  font-weight: 600;
+}
+:where(.scratch-theme, body:has(.scratch-theme) [role='dialog'], body:has(.scratch-theme) [role='alertdialog']) button.bg-red-600:hover:not(:disabled) {
+  background-color: #dc2626;
+  color: #fff;
+}
+:where(.scratch-theme, body:has(.scratch-theme) [role='dialog'], body:has(.scratch-theme) [role='alertdialog']) span.bg-red-50.text-red-700.border {
+  border-color: #dc2626;
+  font-weight: 600;
+}
+
+/* Outline Button → old outline: white background, brand-tint hover (old used its gold accent; the brand tint keeps
+   one brand per tenant). */
+:where(.scratch-theme, body:has(.scratch-theme) [role='dialog']) button.bg-transparent.border-gray-300 {
+  background-color: #fff;
+}
+:where(.scratch-theme, body:has(.scratch-theme) [role='dialog']) button.bg-transparent.border-gray-300:hover:not(:disabled),
+.scratch-theme .st-btn-outline:hover {
+  background-color: var(--st-secondary);
+  border-color: color-mix(in srgb, var(--st-brand) 35%, #d1d5db);
+  color: var(--st-ink);
+}
+.scratch-theme .st-btn-outline {
+  background-color: #fff;
+  border-radius: calc(var(--st-radius) - 2px);
+}
+
+/* Focus: old 2px primary ring with 2px offset, on every interactive element (also where a component sets
+   focus:outline-none, e.g. the Tabs trigger). */
+/* Elements that draw their own focus ring (`focus-visible:ring-*`, e.g. the Home tiles) keep only that one. */
+:where(.scratch-theme, body:has(.scratch-theme) [role='dialog']) :is(a, button, [role='tab'], summary, [tabindex]):not([class*='focus-visible:ring']):focus-visible {
+  outline: 2px solid var(--st-primary);
+  outline-offset: 2px;
+}
+
+/* ── 6. Form fields ────────────────────────────────────────────────────────────────────────────────────────────── */
+:where(.scratch-theme, body:has(.scratch-theme) [role='dialog'])
+  :is(input:not([type='checkbox'], [type='radio'], [type='range'], [type='file'], [type='color']), select, textarea):not(.rounded-full) {
+  border-radius: calc(var(--st-radius) - 2px);
+}
+:where(.scratch-theme, body:has(.scratch-theme) [role='dialog'])
+  :is(input:not([type='checkbox'], [type='radio'], [type='range'], [type='file'], [type='color']), select, textarea):focus-visible {
+  outline: 2px solid var(--st-primary);
+  outline-offset: 2px;
+  box-shadow: none;
+}
+:where(.scratch-theme, body:has(.scratch-theme) [role='dialog'])
+  :is(input, select, textarea):is([aria-invalid='true'], .border-red-400):focus-visible {
+  outline-color: #dc2626;
+}
+
+/* ── 7. Tabs (components/ui/tabs underline bar → old shadcn segmented pill) ───────────────────────────────────── */
+.scratch-theme [role='tablist'] {
+  width: fit-content;
+  max-width: 100%;
+  gap: 0.25rem;
+  padding: 0.25rem;
+  border: 0;
+  border-radius: calc(var(--st-radius) - 2px);
+  background-color: var(--color-gray-100);
+}
+.scratch-theme [role='tablist'] > [role='tab'] {
+  margin-bottom: 0;
+  border-bottom-width: 0;
+  border-radius: calc(var(--st-radius) - 4px);
+  min-height: 2.75rem;
+  color: var(--color-gray-600);
+}
+.scratch-theme [role='tablist'] > [role='tab'][data-state='active'] {
+  background-color: #fff;
+  color: var(--st-ink);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
+}
+
+/* ── 8. Tables ─────────────────────────────────────────────────────────────────────────────────────────────────── */
+/* Old TableRow: hover:bg-muted/50. Rows that carry their own background (amber / red state rows, selected rows)
+   keep it — honest state colours are never washed out on hover. */
+.scratch-theme tbody tr:not([class*='bg-']):hover {
+  background-color: color-mix(in srgb, var(--st-secondary) 45%, transparent);
+}
+
+/* ── 9. Dialogs (Radix portal → outside the wrapper) ──────────────────────────────────────────────────────────── */
+/* Old DialogContent: border, shadow-lg, 0.75rem radius. */
+body:has(.scratch-theme) [role='dialog'],
+body:has(.scratch-theme) [role='alertdialog'] {
+  color: var(--color-gray-900);
+  border: 1px solid var(--color-gray-200);
+  border-radius: var(--st-radius);
+}
+body:has(.scratch-theme) [data-radix-popper-content-wrapper] > * {
+  border-radius: calc(var(--st-radius) - 2px);
+}

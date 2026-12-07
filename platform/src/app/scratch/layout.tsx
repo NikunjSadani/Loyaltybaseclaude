@@ -11,9 +11,9 @@
  * "not switched on" screen instead of an empty portal whose calls all 404. A failed read shows the Retry screen
  * (fail closed, as in the admin / sales layouts).
  *
- * Nav (Phase 1a pages): Dashboard + Transactions for all; Allocate for SALES / HO / GIFSY; Redeem for SALES;
- * Setup for GIFSY_ADMIN. MIS_USER is read-only (OQ-10) — Dashboard + Transactions only. Phase 1b entries (Approvals,
- * Payments, Reports, Unclaimed) are added with their pages.
+ * Nav (scratch-nav.ts): Home (the tile landing page) + Summary (the figures dashboard) + Transactions for all; Allocate
+ * for SALES / HO / GIFSY; Redeem for SALES; Setup for GIFSY_ADMIN. MIS_USER is read-only (OQ-10) — no action screens.
+ * Phase 1b entries (Approvals, Payments, Reports, Unclaimed) are added with their pages.
  * WP-W7: once the module is on, the shell loads GET /api/scratch/me and keeps only the items it says apply (e.g. no
  * Allocate for a rep with nobody below them). The menu stays empty until /me answers (no flash of a wrong item); if
  * /me fails, the role-based menu is shown WITH a loud banner + Retry (the backend still refuses anything not allowed).
@@ -21,10 +21,15 @@
  * changes and on window focus (throttled) — a failed re-read keeps the old data and shows the amber "may be out of
  * date" banner (never silent).
  *
- * Routes (owner 2026-11-30 Lane B #5): the dashboard is `/scratch/dashboard`; `/scratch` and `/scratch/setup` are
- * server redirects (to the dashboard / campaigns) so the nav highlight is right on every sub-page — see scratch-nav.ts.
+ * Routes: the landing page is the tile Home `/scratch/home` (SCRATCH_HOME_PATH); the figures dashboard ("Summary") is
+ * `/scratch/dashboard`; `/scratch` and `/scratch/setup` are server redirects (to Home / campaigns) so the nav
+ * highlight is right on every sub-page — see scratch-nav.ts.
  *
- * Restyle (D24) hooks onto the `.scratch-theme` wrapper — no edits to components/ui/*.
+ * Restyle (D24): scratch-theme.css styles everything under the `.scratch-theme` wrapper to look like the old app
+ * (brand = the old primary; tinted neutrals; old header / cards / buttons / tabs) — no edits to components/ui/*.
+ * Campaign (owner item 4, SCRATCH-OLD-VS-NEW-UI §1): ONE campaign choice for the whole portal, in the header like the
+ * old app's CampaignToggle (ScratchCampaignSwitch — `?c=` + remembered); pages under WithScratchCampaign follow it and
+ * hide their own picker. One campaign → its name as plain text; none → nothing.
  * Phones (UI/UX audit): the Sidebar (and its user + Sign out) is desktop-only, so the header shows who is signed in
  * and a Sign out button below the lg breakpoint. The phone bottom bar holds at most 5 entries (audit 2026-12-02):
  * the role's 4 most-used + "More" → /scratch/more (scratch-nav.ts mobileNavSplit); the shared NavBottom is unchanged.
@@ -45,6 +50,9 @@ import { useScratchLanding, ScratchLandingFailed } from '@/lib/scratch-landing';
 import { filterNavByMe, ScratchMeContext, useLoadScratchMe } from '@/lib/scratch/me';
 import { mobileNavSplit, SCRATCH_NAV as NAV, SCRATCH_SALES_ROLES as SALES_ROLES } from './scratch-nav';
 import { ScratchMoreNavContext } from './_components/scratch-more-nav';
+import { ScratchCampaignSwitch, ScratchHeaderCampaignContext } from './_components/scratch-campaign-switch';
+// D24 restyle — the old app's look, scoped to the `.scratch-theme` wrapper below (see the file header).
+import './scratch-theme.css';
 
 const ROLE_LABEL: Record<string, string> = {
   CLIENT_ADMIN: 'Head office',
@@ -87,6 +95,9 @@ function ScratchShell({ children }: { children: React.ReactNode }) {
   // Phone bar: at most 5 entries — the role's 4 most-used + "More" (/scratch/more lists the rest). Desktop: everything.
   const mobile = mobileNavSplit(nav, role);
 
+  // The header campaign switch — only once the portal is open and /me has answered.
+  const headerCampaigns = portalOpen && me.status === 'ready' ? me.me.campaigns : null;
+
   const roleLabel = ROLE_LABEL[role] ?? (SALES_ROLES.includes(role) ? 'Sales' : '');
 
   let body: React.ReactNode;
@@ -110,7 +121,7 @@ function ScratchShell({ children }: { children: React.ReactNode }) {
           </p>
           <Link
             href={getRoleHome(role)}
-            className="inline-block mt-5 px-4 py-2 text-sm font-medium border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50"
+            className="st-btn-outline inline-block mt-5 px-4 py-2 text-sm font-medium border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50"
           >
             Go to your home page
           </Link>
@@ -160,13 +171,15 @@ function ScratchShell({ children }: { children: React.ReactNode }) {
             </button>
           </div>
         )}
-        <ScratchMoreNavContext.Provider value={{ more: mobile.more, all: nav }}>{children}</ScratchMoreNavContext.Provider>
+        <ScratchHeaderCampaignContext.Provider value={headerCampaigns !== null}>
+          <ScratchMoreNavContext.Provider value={{ more: mobile.more, all: nav }}>{children}</ScratchMoreNavContext.Provider>
+        </ScratchHeaderCampaignContext.Provider>
       </ScratchMeContext.Provider>
     );
   }
 
   return (
-    <div className="scratch-theme min-h-screen flex bg-gray-50">
+    <div className="scratch-theme min-h-screen flex">
       <Sidebar
         sections={[{ items: nav }]}
         onLogout={() => void logout()}
@@ -179,14 +192,19 @@ function ScratchShell({ children }: { children: React.ReactNode }) {
       <div className="flex-1 flex flex-col min-h-screen min-w-0">
         <header className="sticky top-0 z-30">
           <div aria-hidden="true" style={{ height: 'env(safe-area-inset-top)', backgroundColor: 'var(--brand-primary)' }} />
-          <div className="bg-white border-b border-gray-200 px-4 py-3 flex items-center justify-between gap-3 min-w-0">
+          <div className="st-header border-b border-gray-200 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 min-w-0">
             <div className="min-w-0">
-              <p className="text-sm font-bold text-gray-900 leading-tight truncate">Scratch cards</p>
-              <p className="text-xs text-gray-400 leading-tight truncate">{clientName}</p>
+              <p className="st-brand-ink text-base font-bold leading-tight truncate">Scratch cards</p>
+              <p className="text-xs text-gray-500 leading-tight truncate">{clientName}</p>
             </div>
+            {headerCampaigns && headerCampaigns.length > 0 && (
+              <div data-testid="scratch-header-campaign" className="order-last w-full min-w-0 sm:order-none sm:w-auto sm:flex-1">
+                <ScratchCampaignSwitch campaigns={headerCampaigns} />
+              </div>
+            )}
             <div className="lg:hidden flex items-center gap-2 min-w-0" data-testid="scratch-header-account">
               {user?.name && (
-                <p className="min-w-0 text-right leading-tight">
+                <p className="st-account-pill min-w-0 text-right leading-tight">
                   <span className="block text-xs font-medium text-gray-800 truncate">{user.name}</span>
                   {roleLabel && <span className="block text-[11px] text-gray-500 truncate">{roleLabel}</span>}
                 </p>
@@ -194,7 +212,7 @@ function ScratchShell({ children }: { children: React.ReactNode }) {
               <button
                 type="button"
                 onClick={() => void logout()}
-                className="shrink-0 inline-flex items-center gap-1 min-h-11 px-3 text-sm font-medium border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50"
+                className="st-btn-outline shrink-0 inline-flex items-center gap-1 min-h-11 px-3 text-sm font-medium border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50"
               >
                 <LogOut className="w-4 h-4" aria-hidden="true" />
                 Sign out
@@ -202,7 +220,7 @@ function ScratchShell({ children }: { children: React.ReactNode }) {
             </div>
           </div>
         </header>
-        <main className="flex-1 pb-24 lg:pb-8 px-4 py-5 max-w-5xl mx-auto w-full">
+        <main className="flex-1 pb-24 lg:pb-8 px-4 sm:px-6 py-6 max-w-7xl mx-auto w-full">
           {body}
           <SiteFooter />
         </main>

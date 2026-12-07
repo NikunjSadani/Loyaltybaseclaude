@@ -4,7 +4,7 @@
  * only the network (api-client) and session hooks are mocked.
  *   - flag-less tenant (Deoleo/Bajaj): "Loading…" until GET /api/scratch/landing answers false/false, then exactly
  *     the same menus + page (Lane B #3: the page is hidden until the answer — no loyalty flash);
- *   - scratch-only tenant: CLIENT_ADMIN / MIS_USER → router.replace('/scratch/dashboard'), never the loyalty menus or page;
+ *   - scratch-only tenant: CLIENT_ADMIN / MIS_USER → router.replace('/scratch/home'), never the loyalty menus or page;
  *   - GIFSY_ADMIN / GIFSY_STAFF: exempt (owner Lane B #1) — no landing request, page + full menus at once;
  *   - landing read keeps failing → "Couldn't load your workspace — Retry" screen, no menus, no page (everyone).
  * Run: npx vitest run src/app/admin/__tests__/admin-layout-scratch-landing.test.tsx
@@ -118,14 +118,14 @@ describe('Admin layout — scratch landing', () => {
     expect(screen.getByTestId('scratch-landing-pending')).toBeInTheDocument();
   });
 
-  it.each(['CLIENT_ADMIN', 'MIS_USER'])('scratch-only tenant, %s → /scratch/dashboard; never the loyalty menus or page', async (role) => {
+  it.each(['CLIENT_ADMIN', 'MIS_USER'])('scratch-only tenant, %s → /scratch/home; never the loyalty menus or page', async (role) => {
     roleRef.current = role;
     apiGet.mockImplementation(() => ok({ scratchCards: true, scratchOnly: true }));
     render(page());
     // never a flash of the loyalty page before the answer either
     expect(screen.queryByTestId('page')).not.toBeInTheDocument();
     await flush();
-    expect(replaceSpy).toHaveBeenCalledWith('/scratch/dashboard');
+    expect(replaceSpy).toHaveBeenCalledWith('/scratch/home');
     expect(screen.queryByRole('link', { name: 'Overview' })).not.toBeInTheDocument();
     expect(screen.queryByTestId('page')).not.toBeInTheDocument();
     expect(screen.getByTestId('scratch-redirecting')).toBeInTheDocument();
@@ -145,7 +145,7 @@ describe('Admin layout — scratch landing', () => {
     expect(landingCalls()).toBe(0);
     expect(screen.getByRole('link', { name: 'Overview' })).toBeInTheDocument();
     expect(screen.getByTestId('page')).toBeInTheDocument();
-    expect(replaceSpy).not.toHaveBeenCalledWith('/scratch/dashboard');
+    expect(replaceSpy).not.toHaveBeenCalledWith('/scratch/home');
     expect(replaceSpy).not.toHaveBeenCalledWith('/scratch');
   });
 

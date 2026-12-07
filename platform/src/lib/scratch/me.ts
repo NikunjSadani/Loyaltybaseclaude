@@ -65,9 +65,21 @@ export function filterNavByMe<T extends { navKey?: ScratchNavKey }>(items: T[], 
 }
 
 const CAMPAIGN_KEY = 'scratch.portal.campaign';
+/** `?c=<campaignId>` — the portal campaign in the URL (a shared / reloaded link opens on that campaign). */
+export const PORTAL_CAMPAIGN_PARAM = 'c';
+/** Fired on `window` whenever the portal campaign changes (detail = the new id) — every picker / page follows it. */
+export const PORTAL_CAMPAIGN_EVENT = 'scratch:portal-campaign';
 
-/** Remembered campaign — a per-viewer convenience; storage failures are ignored (never required). */
-export function recallCampaign(): string | null {
+function urlCampaign(): string | null {
+  try {
+    const v = new URLSearchParams(globalThis.location?.search ?? '').get(PORTAL_CAMPAIGN_PARAM);
+    return v && v.trim() ? v.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function storedCampaign(): string | null {
   try {
     return globalThis.localStorage?.getItem(CAMPAIGN_KEY) ?? null;
   } catch {
@@ -75,12 +87,84 @@ export function recallCampaign(): string | null {
   }
 }
 
+/**
+ * The ONE portal campaign choice (owner item 4, SCRATCH-OLD-VS-NEW-UI §1): `?c=` in the URL wins, else the remembered
+ * one. Callers still check it against /scratch/me (pickCampaignId) — an unknown / stale id falls back.
+ */
+export function recallCampaign(): string | null {
+  return urlCampaign() ?? storedCampaign();
+}
+
+/** Remember the portal campaign and tell every open picker / page (same tab: event; other tabs: the storage event). */
 export function rememberPortalCampaign(id: string): void {
   try {
     globalThis.localStorage?.setItem(CAMPAIGN_KEY, id);
   } catch {
     /* storage blocked — the picker falls back to the first live campaign */
   }
+  try {
+    globalThis.dispatchEvent?.(new CustomEvent(PORTAL_CAMPAIGN_EVENT, { detail: id }));
+  } catch {
+    /* no window (SSR) */
+  }
+}
+
+/**
+ * Switch the whole portal to `id`: remembered (above) AND written to the current URL as `?c=` (replaceState — no new
+ * history entry, other query params kept), so a reload or a copied link stays on it.
+ */
+export function choosePortalCampaign(id: string): void {
+  try {
+    const loc = globalThis.location;
+    if (loc && globalThis.history?.replaceState) {
+      const url = new URL(loc.href);
+      if (url.searchParams.get(PORTAL_CAMPAIGN_PARAM) !== id) {
+        url.searchParams.set(PORTAL_CAMPAIGN_PARAM, id);
+        globalThis.history.replaceState(globalThis.history.state, '', url.pathname + url.search + url.hash);
+      }
+    }
+  } catch {
+    /* URL not writable — storage still carries the choice */
+  }
+  rememberPortalCampaign(id);
+}
+
+/**
+ * The portal campaign for `campaigns` (from /scratch/me), kept in step with every other picker: follows the header,
+ * other tabs (storage event) and back / forward (?c=). Returns '' until it has read the choice (no flash of a wrong
+ * campaign) or when there are no campaigns. A `?c=` on arrival is remembered for the next page.
+ */
+export function usePortalCampaign(
+  campaigns: Pick<ScratchMeCampaign, 'id' | 'live'>[] | null,
+): [string, (id: string) => void, string | null] {
+  const [remembered, setRemembered] = useState<string | null | undefined>(undefined);
+  useEffect(() => {
+    const fromUrl = urlCampaign();
+    if (fromUrl && fromUrl !== storedCampaign()) {
+      try {
+        globalThis.localStorage?.setItem(CAMPAIGN_KEY, fromUrl);
+      } catch {
+        /* storage blocked */
+      }
+    }
+    setRemembered(recallCampaign());
+    const onPick = (e: Event) => setRemembered((e as CustomEvent<string>).detail ?? recallCampaign());
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === CAMPAIGN_KEY) setRemembered(urlCampaign() ?? e.newValue);
+    };
+    const onPop = () => setRemembered(recallCampaign());
+    window.addEventListener(PORTAL_CAMPAIGN_EVENT, onPick);
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('popstate', onPop);
+    return () => {
+      window.removeEventListener(PORTAL_CAMPAIGN_EVENT, onPick);
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('popstate', onPop);
+    };
+  }, []);
+  const id = remembered === undefined || !campaigns ? '' : pickCampaignId(campaigns, remembered);
+  // Third: the raw choice (`?c=` / remembered) — lets a page with its OWN campaign list say so when it can't show it.
+  return [id, choosePortalCampaign, remembered ?? null];
 }
 
 /** Remembered campaign if it still exists, else the first live one, else the newest. Pure. */

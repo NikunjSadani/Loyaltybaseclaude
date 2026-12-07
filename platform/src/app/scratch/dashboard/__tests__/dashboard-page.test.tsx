@@ -107,7 +107,8 @@ describe('/scratch/dashboard', () => {
       '/scratch/allocate?campaign=camp1&club=club1&retrieveFrom=su9',
     );
     expect(screen.getByText('Issued value')).toBeInTheDocument();
-    expect(screen.getByText('₹3,000.00')).toBeInTheDocument();
+    expect(screen.getByText('₹3,000.00')).toBeInTheDocument();    // renamed in the menu (owner 2026-12-07): the landing is the tile Home; this page is "Summary"
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(/^Summary$/);
   });
 
   it('SALES view: no created / pool / issued value columns; scratched value only', async () => {
@@ -118,7 +119,10 @@ describe('/scratch/dashboard', () => {
     });
     render(page({ status: 'ready', me: meOf({ role: 'SALES_ISR', kind: 'SALES', seesAmounts: false, canExport: false, nav: { dashboard: true, allocate: false, redeem: true, transactions: true, setup: false, unclaimed: true, reports: false } }) }));
     await screen.findByTestId('attention');
-    expect(screen.getByText('You hold')).toBeInTheDocument();
+    expect(screen.getByText('In hand (you)')).toBeInTheDocument();
+    expect(screen.getByText('In hand (your team)')).toBeInTheDocument();
+    expect(screen.queryByText('You hold')).not.toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(/^My summary$/);
     expect(screen.queryByText('Issued value')).not.toBeInTheDocument();
     expect(screen.queryByText('In pool')).not.toBeInTheDocument();
     expect(screen.queryByText(/UNZONED/)).not.toBeInTheDocument();

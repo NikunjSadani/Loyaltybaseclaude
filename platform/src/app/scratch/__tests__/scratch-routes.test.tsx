@@ -1,6 +1,6 @@
 /// <reference types="vitest/globals" />
 /**
- * /scratch routing (owner 2026-11-30 Lane B #5): /scratch → /scratch/dashboard; /scratch/setup → /scratch/setup/campaigns;
+ * /scratch routing (owner 2026-11-30 Lane B #5; 2026-12-07 tile Home): /scratch → /scratch/home; /scratch/setup → /scratch/setup/campaigns;
  * the dashboard page renders (WP-W7 — its behaviour is covered in dashboard/__tests__).
  * Run: npx vitest run src/app/scratch/__tests__/scratch-routes.test.tsx
  */
@@ -18,9 +18,9 @@ import ScratchDashboardPage from '../dashboard/page';
 beforeEach(() => redirectSpy.mockClear());
 
 describe('/scratch routes', () => {
-  it('/scratch redirects to /scratch/dashboard', () => {
+  it('/scratch redirects to the tile Home /scratch/home (owner 2026-12-07)', () => {
     ScratchRoot();
-    expect(redirectSpy).toHaveBeenCalledWith('/scratch/dashboard');
+    expect(redirectSpy).toHaveBeenCalledWith('/scratch/home');
   });
   it('/scratch/setup redirects to /scratch/setup/campaigns', () => {
     ScratchSetupRoot();

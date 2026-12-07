@@ -278,7 +278,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
     }
   }, [assumed, assumedReady, router]);
 
-  // Scratch-card landing (design §7.3 M1, owner D25-1 + OQ-16). A scratch-only tenant's staff go to /scratch/dashboard
+  // Scratch-card landing (design §7.3 M1, owner D25-1 + OQ-16). A scratch-only tenant's staff go to /scratch/home
   // and never see these menus; GIFSY_ADMIN / GIFSY_STAFF are exempt (no request — owner Lane B #1). Fail closed: the
   // menus AND the page stay hidden until the answer (Lane B #3), and a failed check shows a Retry screen. Flag-less
   // tenants answer false/false → unchanged menus + page.

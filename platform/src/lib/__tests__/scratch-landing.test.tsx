@@ -20,6 +20,7 @@ vi.mock('@/lib/auth-client', () => ({ getStoredUser: () => userRef.current, logo
 import {
   useScratchLanding, parseScratchLanding, SCRATCH_LANDING_URL, ScratchLandingFailed, ScratchLandingPending, SCRATCH_PORTAL_HOME,
 } from '@/lib/scratch-landing';
+import { SCRATCH_HOME_PATH } from '@/app/scratch/scratch-nav';
 
 function Probe(props: { exemptRoles?: readonly string[] }) {
   const s = useScratchLanding(props);
@@ -145,8 +146,9 @@ describe('ScratchLandingPending + portal home', () => {
     expect(screen.getByRole('status')).toHaveTextContent('Loading');
     expect(screen.getByTestId('scratch-landing-pending')).toBeInTheDocument();
   });
-  it('scratch-only users land on /scratch/dashboard (Lane B #5)', () => {
-    expect(SCRATCH_PORTAL_HOME).toBe('/scratch/dashboard');
+  it('scratch-only users land on the tile Home /scratch/home (owner 2026-12-07; Summary stays at /scratch/dashboard)', () => {
+    expect(SCRATCH_PORTAL_HOME).toBe('/scratch/home');
+    expect(SCRATCH_PORTAL_HOME).toBe(SCRATCH_HOME_PATH);
   });
 });
 

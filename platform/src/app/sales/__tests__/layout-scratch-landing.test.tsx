@@ -4,7 +4,7 @@
  * network is a stubbed global fetch (the same route the layout's /api/sales/me read takes).
  *   - flag-less tenant (Deoleo/Bajaj): bottom nav AND page hidden ("Loading…") only until /api/scratch/landing answers
  *     false/false (Lane B #3), then the usual nav + page; /api/sales/me still read exactly once;
- *   - scratch-only tenant: router.replace('/scratch/dashboard'), never the loyalty nav or page;
+ *   - scratch-only tenant: router.replace('/scratch/home'), never the loyalty nav or page;
  *   - landing read keeps failing → Retry screen instead of nav + page (everyone); Retry recovers.
  * Run: npx vitest run src/app/sales/__tests__/layout-scratch-landing.test.tsx
  */
@@ -84,12 +84,12 @@ describe('Sales layout — scratch landing', () => {
     expect(screen.getByTestId('scratch-landing-pending')).toBeInTheDocument();
   });
 
-  it('scratch-only tenant → /scratch/dashboard; never the loyalty nav or page', async () => {
+  it('scratch-only tenant → /scratch/home; never the loyalty nav or page', async () => {
     landing = { scratchCards: true, scratchOnly: true };
     render(page());
     expect(screen.queryByTestId('page')).not.toBeInTheDocument();
     await flush();
-    expect(replaceSpy).toHaveBeenCalledWith('/scratch/dashboard');
+    expect(replaceSpy).toHaveBeenCalledWith('/scratch/home');
     expect(screen.queryByTestId('bottom-nav')).not.toBeInTheDocument();
     expect(screen.queryByTestId('page')).not.toBeInTheDocument();
     expect(screen.getByTestId('scratch-redirecting')).toBeInTheDocument();

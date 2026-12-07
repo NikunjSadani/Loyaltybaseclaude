@@ -21,10 +21,18 @@
  * no SMS was sent. The page says so in amber (the server's message + "use the test OTP") instead of "OTP sent to …";
  * real sends are unchanged. Cap refusals (OTPs per rep per day, resends per day, outlet-name rules, staff phone) are
  * shown verbatim in the step where they happen.
+ *
+ * "Best of both worlds" pass (owner 2026-12-07, old-vs-new §3 R1–R9): the outlet is looked up by itself ~0.5 s after
+ * the rep stops typing the ID, and the club + card count are checked by itself ~0.6 s after the cases stop changing
+ * ("Look up" / "Check cards" stay as retry). Each runs under a latest-request guard AND the asked-for check above, so
+ * an older reply never overwrites a newer one. The outlet-ID format rule itself is not sent to the browser (only its
+ * human hint), so the format is checked by the lookup and its existing message is shown. Big per-club "in hand" tiles,
+ * two big figures "Club" / "Cards now", a plain warning that given cards are used for good, and ONE plain status per
+ * row in My redemptions (per-channel detail still shown under it).
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Loader2, Lock, Send } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Info, Loader2, Lock, Send } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -41,8 +49,9 @@ import {
   newRequestKey,
   normaliseMobile,
   PROGRESS_LABEL,
-  rememberCampaign,
   rememberedCampaign,
+  rowStatus,
+  tooManyChecks,
   scratchRedeemApi,
   type MessageOutcome,
   type RedeemCampaign,
@@ -51,6 +60,8 @@ import {
   type RedemptionView,
 } from '@/lib/scratch/redeem';
 import { appendUnique, useLatestRequest } from '@/lib/scratch/paging';
+import { CampaignFallbackNote, usePageCampaign } from '../_components/scratch-shared';
+import { useRefreshScratchMe } from '@/lib/scratch/me';
 
 /**
  * The server refuses a submit whose outlet OTP verification is no longer usable (api/src/scratch/redeem
@@ -65,6 +76,21 @@ const OTP_EXPIRED_RE = /not verified \(or the OTP is older than|verify the OTP a
 const OTP_USED_RE = /OTP was already used for a redemption/i;
 const OTP_EXPIRED_COPY = "The outlet's OTP expired — verify the number again.";
 
+/** Pause after the last keystroke before the outlet is looked up by itself (old app: 0.5 s). */
+const LOOKUP_DEBOUNCE_MS = 500;
+/** Pause after the last change to the cases before the cards are checked by itself (quote is 10/min per rep). */
+const QUOTE_DEBOUNCE_MS = 1000;
+
+const GIVEN_FOR_GOOD_COPY =
+  'Cards you give are used up for good — even if the company later rejects this redemption, they do not come back to you.';
+
+const STATUS_CLS: Record<'success' | 'info' | 'warning' | 'danger', string> = {
+  success: 'text-green-800',
+  info: 'text-blue-800',
+  warning: 'text-amber-900',
+  danger: 'text-red-700',
+};
+
 type Load<T> = { status: 'loading' } | { status: 'error'; message: string } | { status: 'ready'; data: T };
 
 function ErrorBox({ message, onRetry }: { message: string; onRetry?: () => void }) {
@@ -77,6 +103,16 @@ function ErrorBox({ message, onRetry }: { message: string; onRetry?: () => void 
           Retry
         </Button>
       )}
+    </div>
+  );
+}
+
+/** Amber notice for a normal-but-important state (not a failure) — e.g. no cards in hand, cards are used for good. */
+function InfoBox({ children, testId }: { children: React.ReactNode; testId?: string }) {
+  return (
+    <div role="status" data-testid={testId} className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 flex items-start gap-2">
+      <Info className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
+      <div className="flex-1">{children}</div>
     </div>
   );
 }
@@ -108,13 +144,21 @@ function DeliveryResult({ result }: { result: Pick<RedeemResult, 'messages' | 'a
 
 export default function ScratchRedeemPage() {
   const [campaigns, setCampaigns] = useState<Load<RedeemCampaign[]>>({ status: 'loading' });
-  const [campaignId, setCampaignId] = useState<string>('');
+  // The campaign is the ONE portal choice (header switch, `?c=` / remembered) — Redeem keeps its own list only for
+  // `held` per club. A choice that isn't in this list falls back like the header does, with a plain note on screen.
+  const page = usePageCampaign(campaigns.status === 'ready' ? campaigns.data : null);
+  const campaignId = page.id;
 
   // Step 1 — outlet
   const [outletCode, setOutletCode] = useState('');
   const [lookup, setLookup] = useState<ScratchOutletLookup | null>(null);
   const [lookupBusy, setLookupBusy] = useState(false);
   const [lookupError, setLookupError] = useState<string | null>(null);
+  /** The current look-up answer came from the AUTOMATIC look-up (not the Look up button) — see step 1 below. */
+  const [lookupWasAuto, setLookupWasAuto] = useState(false);
+  /** The background re-read of the campaigns (cards in hand) failed — shown as a small amber note with Retry. */
+  const [heldRefreshError, setHeldRefreshError] = useState<string | null>(null);
+  const refreshMe = useRefreshScratchMe();
   const [outletName, setOutletName] = useState('');
   // Step 2 — mobile + OTP
   const [mobile, setMobile] = useState('');
@@ -163,23 +207,21 @@ export default function ScratchRedeemPage() {
     const r = await scratchRedeemApi.campaigns();
     if (!r.ok) {
       if (!background) setCampaigns({ status: 'error', message: r.message });
+      else setHeldRefreshError(r.message);
       return;
     }
+    setHeldRefreshError(null);
     const list = r.data.campaigns;
     setCampaigns({ status: 'ready', data: list });
-    setCampaignId((cur) => {
-      if (cur && list.some((c) => c.id === cur)) return cur;
-      const remembered = rememberedCampaign();
-      if (remembered && list.some((c) => c.id === remembered)) return remembered;
-      return list.find((c) => c.live)?.id ?? list[0]?.id ?? '';
-    });
+    // One-time migration of the old Redeem-only key → the portal key (announces it, so the header follows).
+    rememberedCampaign();
   }, []);
 
   useEffect(() => {
     void loadCampaigns();
   }, [loadCampaigns]);
 
-  const campaign = campaigns.status === 'ready' ? (campaigns.data.find((c) => c.id === campaignId) ?? null) : null;
+  const campaign = page.campaign;
   const heldTotal = campaign ? campaign.clubs.reduce((s, c) => s + c.held, 0) : 0;
 
   // "Latest request wins" for My redemptions: a reload (campaign switch, after a submit / resend) and "Show more"
@@ -218,8 +260,16 @@ export default function ScratchRedeemPage() {
     return () => clearTimeout(t);
   }, [cooldown]);
 
+  // "Latest request wins" for the outlet lookup and the card check (auto + button share one guard each). A reset
+  // starts a new "request" too, so a reply still in flight for the old input is dropped and never leaves the
+  // spinner stuck.
+  const beginLookup = useLatestRequest();
+  const beginQuote = useLatestRequest();
+
   // ── resets (D7: a change upstream clears everything downstream) ──
   const clearQuote = () => {
+    beginQuote();
+    setQuoteBusy(false);
     setQuote(null);
     setQuoteError(null);
     setSubmitError(null);
@@ -233,25 +283,32 @@ export default function ScratchRedeemPage() {
     setOtpError(null);
     clearQuote();
   };
+  // Another outlet → its own cases (S2, audit 2026-12-07): outlet A's cases must never be offered for outlet B.
+  // (Only the same-outlet "verify the OTP again" path, clearOtp, keeps the cases.)
   const clearOutlet = () => {
+    beginLookup();
+    setLookupBusy(false);
     setLookup(null);
     setLookupError(null);
+    setLookupWasAuto(false);
     setOutletName('');
     setMobile('');
+    setCases('');
     clearOtp();
   };
   const startOver = () => {
     setOutletCode('');
     clearOutlet();
-    setCases('');
     setResult(null);
   };
 
-  const onCampaign = (id: string) => {
-    setCampaignId(id);
-    rememberCampaign(id);
-    startOver();
-  };
+  // A campaign switch (header) starts the form over — never carry an outlet / OTP / cases into another campaign.
+  const shownCampaign = useRef('');
+  useEffect(() => {
+    if (shownCampaign.current && shownCampaign.current !== campaignId) startOver();
+    shownCampaign.current = campaignId;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only on a campaign change
+  }, [campaignId]);
 
   const code = outletCode.trim();
   const mobileOk = normaliseMobile(mobile);
@@ -259,7 +316,7 @@ export default function ScratchRedeemPage() {
   // What the form says RIGHT NOW — read by an answer when it arrives (refs, not the render it was asked in).
   const current = useRef({ campaignId: '', code: '', mobile: null as string | null, cases: '' });
   current.current = { campaignId, code, mobile: mobileOk, cases: cases.trim() };
-  const seq = useRef({ lookup: 0, otp: 0, quote: 0 });
+  const seq = useRef({ otp: 0 });
   type Asked = { campaignId: string; code: string; mobile?: string | null; cases?: string };
   const stillAsked = (a: Asked) =>
     current.current.campaignId === a.campaignId &&
@@ -267,21 +324,22 @@ export default function ScratchRedeemPage() {
     (a.mobile === undefined || current.current.mobile === a.mobile) &&
     (a.cases === undefined || current.current.cases === a.cases);
 
-  const doLookup = async () => {
+  const doLookup = async (auto = false) => {
     if (!campaign || !code) return;
-    const n = ++seq.current.lookup;
+    const req = beginLookup();
     const asked: Asked = { campaignId: campaign.id, code };
     setLookupBusy(true);
     setLookupError(null);
     const r = await scratchOutletsApi.lookup(campaign.id, code);
-    if (n !== seq.current.lookup) return;
+    if (!req.isLatest()) return; // a newer lookup (or a reset) started meanwhile
     setLookupBusy(false);
     if (!stillAsked(asked)) return; // the rep typed another outlet ID meanwhile
     if (!r.ok) {
       setLookup(null);
-      setLookupError(r.message);
+      setLookupError(r.status === 429 ? tooManyChecks('Look up') : r.message);
       return;
     }
+    setLookupWasAuto(auto);
     setLookup(r.data);
     setOutletName(r.data.name ?? '');
     // The OTP must go to the registered list mobile — pre-fill it (still editable; the server re-checks it).
@@ -328,18 +386,46 @@ export default function ScratchRedeemPage() {
 
   const checkCards = async () => {
     if (!campaign || !mobileOk || casesProblem(cases)) return;
-    const n = ++seq.current.quote;
+    const req = beginQuote();
     const asked: Asked = { campaignId: campaign.id, code, mobile: mobileOk, cases: cases.trim() };
     setQuoteBusy(true);
     setQuoteError(null);
     setQuote(null);
     const r = await scratchRedeemApi.quote(campaign.id, { outletCode: code, mobile: mobileOk, cumulativeCases: cases.trim() });
-    if (n !== seq.current.quote) return;
+    if (!req.isLatest()) return; // a newer check (or a reset) started meanwhile
     setQuoteBusy(false);
     if (!stillAsked(asked)) return; // cases / outlet / mobile changed meanwhile — check again
-    if (!r.ok) setQuoteError(r.message);
+    if (!r.ok) setQuoteError(r.status === 429 ? tooManyChecks('Check cards') : r.message);
     else setQuote(r.data);
   };
+
+  // ── automatic look-up / card check (R1, R2) — the buttons stay as retry ──
+  const formOpen = !!campaign && !!campaign.live && heldTotal > 0 && !result;
+  const autoRef = useRef({ doLookup, checkCards });
+  autoRef.current = { doLookup, checkCards };
+
+  // Outlet: once the rep pauses typing. Not again after an answer or a failure for the same ID (Look up = retry);
+  // never while a lookup is already running (a manual Look up cancels the pending timer via `lookupBusy`).
+  const autoLookupDue = formOpen && !!code && !lookup && !lookupError && !lookupBusy;
+  useEffect(() => {
+    if (!autoLookupDue) return;
+    const t = setTimeout(() => void autoRef.current.doLookup(true), LOOKUP_DEBOUNCE_MS);
+    return () => clearTimeout(t);
+  }, [autoLookupDue, code, campaignId]);
+
+  // Cards: once the cases are a valid number and the rep pauses. Not again after an answer / refusal / failure for
+  // the same cases ("Check cards" = retry).
+  const casesNow = cases.trim();
+  // Only once the cases are above the outlet's known total — typing "125" over 100 passes "1" and "12" without a red
+  // refusal (UI/UX audit 2026-12-07); "Check cards" still checks any value on demand.
+  const aboveKnownTotal = !!lookup && Number(casesNow) > Number(lookup.cumulativeCases);
+  const autoQuoteDue =
+    formOpen && !!otpRef && !!mobileOk && !!casesNow && !casesProblem(cases) && aboveKnownTotal && !quote && !quoteError && !quoteBusy;
+  useEffect(() => {
+    if (!autoQuoteDue) return;
+    const t = setTimeout(() => void autoRef.current.checkCards(), QUOTE_DEBOUNCE_MS);
+    return () => clearTimeout(t);
+  }, [autoQuoteDue, casesNow, otpRef]);
 
   const submit = async () => {
     if (!campaign || !mobileOk || !otpRef || !quote?.ok) return;
@@ -355,6 +441,12 @@ export default function ScratchRedeemPage() {
       cumulativeCases: cases.trim(),
     });
     setSubmitBusy(false);
+    if (current.current.campaignId !== campaign.id) {
+      // The campaign was switched (header) while this was sending — its form is gone; only refresh the figures.
+      void loadCampaigns(true);
+      if (r.ok) void refreshMe();
+      return;
+    }
     if (!r.ok) {
       const expired = OTP_EXPIRED_RE.test(r.message);
       if (expired || OTP_USED_RE.test(r.message)) {
@@ -363,7 +455,7 @@ export default function ScratchRedeemPage() {
         clearOtp();
         setCooldown(0);
         setOtpError(
-          `${expired ? OTP_EXPIRED_COPY : `${r.message} Send a new OTP to the same number.`} Your cases are kept — press "Check cards" again after verifying.`,
+          `${expired ? OTP_EXPIRED_COPY : `${r.message} Send a new OTP to the same number.`} Your cases are kept — the cards are checked again once you verify.`,
         );
         // The Submit button just disappeared: take the rep to the message (audit 2026-12-04, m1).
         requestAnimationFrame(() => otpErrorRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'center' }));
@@ -375,21 +467,28 @@ export default function ScratchRedeemPage() {
     setResult(r.data);
     void loadCampaigns(true);
     void loadMine(campaign.id);
+    void refreshMe(); // S3: "cards in hand" on Home / the shell come from /scratch/me — never stale after a redeem
   };
 
   const doResend = async () => {
     if (!resendFor) return;
     setResendBusy(true);
     const label = `${resendFor.outletName ?? resendFor.outletCode} (${resendFor.outletCode}, ref ${resendFor.ref})`;
+    const askedIn = current.current.campaignId;
     const r = await scratchRedeemApi.resend(resendFor.id);
     setResendBusy(false);
+    if (current.current.campaignId !== askedIn) {
+      // Switched campaign meanwhile: the outcome belongs to the other campaign's list — don't show it in this one.
+      setResendFor(null);
+      return;
+    }
     setResendOutcome(
       r.ok
         ? { id: resendFor.id, label, ok: true, messages: r.data.messages, allSent: r.data.allSent, anySent: r.data.anySent }
         : { id: resendFor.id, label, ok: false, message: r.message },
     );
     setResendFor(null);
-    if (campaignId) void loadMine(campaignId);
+    if (askedIn) void loadMine(askedIn);
     if (result && r.ok && result.redemption.id === r.data.redemption.id) {
       setResult({ ...result, redemption: r.data.redemption, messages: r.data.messages, allSent: r.data.allSent, anySent: r.data.anySent, failures: r.data.failures });
     }
@@ -401,7 +500,7 @@ export default function ScratchRedeemPage() {
   const campaignOptions = useMemo(() => (campaigns.status === 'ready' ? campaigns.data : []), [campaigns]);
 
   return (
-    <div className="max-w-3xl mx-auto px-4 py-6 space-y-6">
+    <div className="max-w-3xl mx-auto space-y-6">
       <div>
         <h1 className="text-xl font-semibold text-gray-900">Redeem to an outlet</h1>
         <p className="text-sm text-gray-600 mt-1">Give your scratch cards to an outlet. The outlet gets a link on WhatsApp and SMS to scratch them.</p>
@@ -418,45 +517,54 @@ export default function ScratchRedeemPage() {
         <p className="text-sm text-gray-600">There are no scratch-card campaigns for your brand yet.</p>
       )}
 
-      {campaignOptions.length > 0 && (
-        <div className="space-y-2">
-          <label htmlFor="redeem-campaign" className="block text-sm font-medium text-gray-700">
-            Campaign
-          </label>
-          <select
-            id="redeem-campaign"
-            className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm"
-            value={campaignId}
-            onChange={(e) => onCampaign(e.target.value)}
-          >
-            {campaignOptions.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name} ({c.code}){c.live ? '' : ' — closed'}
-              </option>
+      {campaign && (
+        <p className="text-sm text-gray-700" data-testid="redeem-campaign">
+          Campaign: <span className="font-semibold text-gray-900">{campaign.name}</span> ({campaign.code}){campaign.live ? '' : ' — closed'}
+        </p>
+      )}
+      <CampaignFallbackNote notice={page.notice} />
+
+      {/* R4: big per-club "cards you have" tiles (old app), from the same clubs[].held data. */}
+      {campaign && campaign.clubs.length > 0 && (
+        <section aria-labelledby="redeem-in-hand" className="space-y-2">
+          <h2 id="redeem-in-hand" className="text-sm font-semibold text-gray-900">
+            Cards in hand
+          </h2>
+          <ul className="grid grid-cols-2 sm:grid-cols-3 gap-2" aria-label="Cards in hand per club">
+            {campaign.clubs.map((k) => (
+              <li
+                key={k.id}
+                data-testid="held-tile"
+                className={`min-w-0 rounded-lg border px-3 py-3 ${k.held > 0 ? 'border-blue-200 bg-blue-50 text-blue-900' : 'border-gray-200 bg-gray-50 text-gray-600'}`}
+              >
+                <p className="text-sm font-medium break-words">{k.name}</p>
+                <p className="text-3xl font-bold leading-tight tabular-nums">{k.held.toLocaleString('en-IN')}</p>
+                <p className="text-xs">in hand</p>
+              </li>
             ))}
-          </select>
-          {campaign && (
-            <div className="flex flex-wrap gap-2 text-sm text-gray-700">
-              {campaign.clubs.map((k) => (
-                <Badge key={k.id} variant={k.held > 0 ? 'info' : 'default'}>
-                  {k.name}: you hold {k.held.toLocaleString('en-IN')}
-                </Badge>
-              ))}
-            </div>
+          </ul>
+          {heldRefreshError && (
+            <p role="status" data-testid="held-refresh-failed" className="flex flex-wrap items-center gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              Couldn&apos;t refresh your cards ({heldRefreshError}).
+              <button type="button" className="min-h-11 sm:min-h-0 font-medium underline" onClick={() => void loadCampaigns(true)}>
+                Retry
+              </button>
+            </p>
           )}
-        </div>
+        </section>
       )}
 
       {campaign && !live && <ErrorBox message={`${campaign.closedReason ?? 'This campaign is closed.'} You can't redeem cards in it.`} />}
       {campaign && live && heldTotal === 0 && (
-        <ErrorBox message="You hold no cards for this campaign. Ask your manager to allocate cards before redeeming." />
+        <InfoBox testId="no-cards">No cards in hand for this campaign. Ask your manager to allocate cards before redeeming.</InfoBox>
       )}
 
       {campaign && live && heldTotal > 0 && !result && (
         <Card>
           <CardHeader>
             <CardTitle>New redemption</CardTitle>
-            <CardDescription>All four steps are checked again on the server when you submit.</CardDescription>
+            <CardDescription>Fill the steps in order. Nothing is given until you press Submit.</CardDescription>
           </CardHeader>
           <CardContent className="space-y-6">
             {/* Step 1 — outlet */}
@@ -478,6 +586,7 @@ export default function ScratchRedeemPage() {
                     label="Outlet ID"
                     id="redeem-outlet-id"
                     value={outletCode}
+                    disabled={submitBusy}
                     autoComplete="off"
                     onChange={(e) => {
                       setOutletCode(e.target.value);
@@ -486,14 +595,32 @@ export default function ScratchRedeemPage() {
                     placeholder={campaign.outletIdHint ?? undefined}
                   />
                 </div>
-                <Button type="submit" variant="outline" disabled={!code || lookupBusy} loading={lookupBusy}>
+                <Button type="submit" variant="outline" disabled={!code || lookupBusy || submitBusy} loading={lookupBusy}>
                   Look up
                 </Button>
               </form>
               {campaign.outletIdHint && <p className="text-xs text-gray-500">Format: {campaign.outletIdHint}</p>}
+              {lookupBusy && (
+                <p role="status" className="text-sm text-gray-600" data-testid="lookup-busy">
+                  <Loader2 className="w-4 h-4 animate-spin inline mr-2" aria-hidden="true" />
+                  Finding the outlet…
+                </p>
+              )}
+              <div aria-live="polite" className="space-y-2">
               {lookupError && <ErrorBox message={lookupError} />}
-              {lookup && !lookup.format.ok && !lookup.exists && <ErrorBox message={lookup.format.reason ?? 'This outlet ID does not match the campaign format.'} />}
-              {lookup && (lookup.exists || lookup.format.ok) && (
+              {/* An AUTOMATIC look-up of a half-typed ID is not an error: grey hint; red only after "Look up". */}
+              {lookup && !lookup.format.ok && !lookup.exists && (lookupWasAuto ? (
+                <p className="text-sm text-gray-600" data-testid="lookup-format-hint">{lookup.format.reason ?? 'This outlet ID does not match the campaign format.'}</p>
+              ) : (
+                <ErrorBox message={lookup.format.reason ?? 'This outlet ID does not match the campaign format.'} />
+              ))}
+              {/* A NEW outlet found only by the automatic look-up may be a half-typed ID — ask for "Look up" first. */}
+              {lookup && !lookup.exists && lookup.format.ok && lookupWasAuto && (
+                <p className="text-sm text-gray-600" data-testid="lookup-new-confirm">
+                  No outlet with this ID yet. Finish typing the ID, then press Look up to add it as a new outlet.
+                </p>
+              )}
+              {lookup && (lookup.exists || (lookup.format.ok && !lookupWasAuto)) && (
                 <div className="rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-sm space-y-1" data-testid="outlet-summary">
                   <div className="flex flex-wrap gap-2 items-center">
                     {lookup.inList ? <Badge variant="success">In the outlet list</Badge> : <Badge variant="warning">Not in list</Badge>}
@@ -521,14 +648,15 @@ export default function ScratchRedeemPage() {
                       {lookup.name}
                     </p>
                   ) : (
-                    <Input label="Outlet name (optional)" id="redeem-outlet-name" value={outletName} onChange={(e) => setOutletName(e.target.value)} maxLength={60} />
+                    <Input label="Outlet name (optional)" id="redeem-outlet-name" value={outletName} disabled={submitBusy} onChange={(e) => setOutletName(e.target.value)} maxLength={60} />
                   )}
                 </div>
               )}
+              </div>
             </section>
 
             {/* Step 2 — mobile + OTP */}
-            {lookup && (lookup.exists || lookup.format.ok) && (
+            {lookup && (lookup.exists || (lookup.format.ok && !lookupWasAuto)) && (
               <section aria-labelledby="step-otp" className="space-y-2">
                 <h2 id="step-otp" className="text-sm font-semibold text-gray-900">
                   2. Outlet mobile
@@ -540,7 +668,7 @@ export default function ScratchRedeemPage() {
                       id="redeem-mobile"
                       inputMode="numeric"
                       value={mobile}
-                      disabled={!!otpRef}
+                      disabled={!!otpRef || submitBusy}
                       onChange={(e) => {
                         setMobile(e.target.value);
                         clearOtp();
@@ -609,31 +737,58 @@ export default function ScratchRedeemPage() {
                       id="redeem-cases"
                       inputMode="decimal"
                       value={cases}
+                      disabled={submitBusy}
                       onChange={(e) => {
                         setCases(e.target.value);
                         clearQuote();
                       }}
                       error={casesErr ?? undefined}
+                      aria-describedby="redeem-cases-help"
                     />
                   </div>
-                  <Button variant="outline" onClick={checkCards} disabled={!cases || !!casesErr || quoteBusy} loading={quoteBusy}>
+                  <Button variant="outline" onClick={checkCards} disabled={!cases || !!casesErr || quoteBusy || submitBusy} loading={quoteBusy}>
                     Check cards
                   </Button>
                 </div>
+                <p id="redeem-cases-help" className="text-xs text-gray-600" data-testid="cases-help">
+                  The outlet&apos;s total cases so far in this campaign
+                  {lookup ? ` — must be more than ${lookup.cumulativeCases}` : ''}.
+                </p>
+                <div aria-live="polite" className="space-y-2">
+                  {quoteBusy && (
+                    <p className="text-sm text-gray-600" data-testid="quote-busy">
+                      <Loader2 className="w-4 h-4 animate-spin inline mr-2" aria-hidden="true" />
+                      Checking cards…
+                    </p>
+                  )}
+                  {quote && quote.ok && (
+                    <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-3 text-sm text-blue-900 space-y-2" data-testid="quote">
+                      {/* R3: the two numbers the rep needs, big and labelled; every other fact small underneath. */}
+                      <dl className="grid grid-cols-2 gap-2">
+                        <div className="min-w-0 rounded-md bg-white/70 px-3 py-2">
+                          <dt className="text-xs font-medium uppercase tracking-wide">Club</dt>
+                          <dd className="text-lg sm:text-2xl font-bold leading-tight break-words" data-testid="quote-club">
+                            {quote.club?.name ?? '—'}
+                          </dd>
+                        </div>
+                        <div className="min-w-0 rounded-md bg-white/70 px-3 py-2">
+                          <dt className="text-xs font-medium uppercase tracking-wide">Cards now</dt>
+                          <dd className="text-lg sm:text-2xl font-bold leading-tight tabular-nums" data-testid="quote-cards">
+                            {(quote.cardCount ?? 0).toLocaleString('en-IN')}
+                          </dd>
+                        </div>
+                      </dl>
+                      <p className="text-xs" data-testid="quote-detail">
+                        {cardsWord(quote.cardCount ?? 0)} for this outlet now · cases {quote.casesBefore} → {quote.casesAfter} · earns {quote.entitlement} in total,{' '}
+                        {quote.alreadyIssued} already given · you have {quote.youHold} in hand
+                      </p>
+                      {quote.limitedBy === 'OUTLET_CAP' && <p className="text-xs">Limited by the club cap of {quote.club?.capPerOutlet} cards per outlet.</p>}
+                      {quote.limitedBy === 'MOBILE_CAP' && <p className="text-xs">Limited by the cap of {quote.club?.capPerOutlet} cards per mobile.</p>}
+                    </div>
+                  )}
+                </div>
                 {quoteError && <ErrorBox message={quoteError} />}
                 {quote && !quote.ok && <ErrorBox message={quote.message ?? 'No cards can be given for these cases.'} />}
-                {quote && quote.ok && (
-                  <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-900" data-testid="quote">
-                    <p className="font-medium">
-                      {quote.club?.name}: {cardsWord(quote.cardCount ?? 0)} for this outlet now
-                    </p>
-                    <p>
-                      {quote.casesBefore} → {quote.casesAfter} cases · earns {quote.entitlement} in total, {quote.alreadyIssued} already given · you hold {quote.youHold}
-                    </p>
-                    {quote.limitedBy === 'OUTLET_CAP' && <p>Limited by the club cap of {quote.club?.capPerOutlet} cards per outlet.</p>}
-                    {quote.limitedBy === 'MOBILE_CAP' && <p>Limited by the cap of {quote.club?.capPerOutlet} cards per mobile.</p>}
-                  </div>
-                )}
               </section>
             )}
 
@@ -643,7 +798,9 @@ export default function ScratchRedeemPage() {
                 <h2 id="step-submit" className="text-sm font-semibold text-gray-900">
                   4. Give the cards
                 </h2>
-                <Button onClick={submit} disabled={submitBusy} loading={submitBusy}>
+                {/* R5 (old app): say it BEFORE the rep gives the cards. */}
+                <InfoBox testId="redeem-warning">{GIVEN_FOR_GOOD_COPY}</InfoBox>
+                <Button onClick={submit} disabled={submitBusy} loading={submitBusy} className="min-h-11 w-full sm:w-auto">
                   <Send className="w-4 h-4 mr-1" aria-hidden="true" />
                   Submit and send the link
                 </Button>
@@ -655,7 +812,7 @@ export default function ScratchRedeemPage() {
       )}
 
       {result && (
-        <div ref={resultRef} tabIndex={-1} aria-live="polite" className="outline-none">
+        <div ref={resultRef} tabIndex={-1} aria-live="polite" className="outline-none scroll-mt-32">
         <Card>
           <CardHeader>
             <CardTitle>
@@ -701,9 +858,12 @@ export default function ScratchRedeemPage() {
             {mine.status === 'ready' && mine.data.items.length === 0 && <p className="text-sm text-gray-600">No redemptions yet.</p>}
             {mine.status === 'ready' && mine.data.items.length > 0 && (
               <ul className="divide-y divide-gray-100" aria-label="My redemptions">
-                {mine.data.items.map((r) => (
+                {mine.data.items.map((r) => {
+                  const st = rowStatus(r, { closed: !live });
+                  const anyFailed = r.delivery.length === 0 || r.delivery.some((d) => deliveryTone(d.status) === 'danger');
+                  return (
                   <li key={r.id} className="py-2 text-sm flex flex-wrap items-center gap-2 justify-between">
-                    <div>
+                    <div className="min-w-0">
                       <p className="font-medium text-gray-900">
                         {r.outletName ?? r.outletCode} <span className="text-gray-500 font-normal">({r.outletCode})</span>
                         {!r.inList && (
@@ -715,14 +875,27 @@ export default function ScratchRedeemPage() {
                       <p className="text-gray-600">
                         {r.ref} · {r.club.name} · {cardsWord(r.cardCount)} · {r.mobile} · {PROGRESS_LABEL[r.outletProgress]}
                       </p>
-                      <div className="flex flex-wrap gap-1 mt-1">
-                        {r.delivery.length === 0 && <Badge variant="danger">No link message recorded</Badge>}
-                        {r.delivery.map((d) => (
-                          <Badge key={d.channel} variant={deliveryTone(d.status)} title={d.error ?? undefined}>
-                            {CHANNEL_LABEL[d.channel]}: {deliveryText(d)}
-                          </Badge>
-                        ))}
-                      </div>
+                      {/* R9: ONE plain status for the rep; the per-channel detail stays visible (smaller) under it. */}
+                      <p className={`mt-1 font-semibold ${STATUS_CLS[st.tone]}`} data-testid="row-status">
+                        {st.tone === 'success' ? (
+                          <CheckCircle2 className="w-4 h-4 inline mr-1 -mt-0.5" aria-hidden="true" />
+                        ) : st.tone === 'danger' ? (
+                          <AlertTriangle className="w-4 h-4 inline mr-1 -mt-0.5" aria-hidden="true" />
+                        ) : null}
+                        {st.label}
+                      </p>
+                      {st.note && <p className="text-xs text-gray-600">{st.note}</p>}
+                      <details className="mt-1 text-xs" open={anyFailed} data-testid="delivery-details">
+                        <summary className="cursor-pointer text-gray-600">Delivery details</summary>
+                        <div className="flex flex-wrap gap-1 mt-1" aria-label="Per-channel delivery">
+                          {r.delivery.length === 0 && <Badge variant="danger">No link message recorded</Badge>}
+                          {r.delivery.map((d) => (
+                            <Badge key={d.channel} variant={deliveryTone(d.status)} title={d.error ?? undefined}>
+                              {CHANNEL_LABEL[d.channel]}: {deliveryText(d)}
+                            </Badge>
+                          ))}
+                        </div>
+                      </details>
                     </div>
                     {r.outletProgress !== 'SCRATCHED' && live && (
                       <Button
@@ -735,7 +908,8 @@ export default function ScratchRedeemPage() {
                       </Button>
                     )}
                   </li>
-                ))}
+                  );
+                })}
               </ul>
             )}
             {mine.status === 'ready' && mine.data.items.length > 0 && (

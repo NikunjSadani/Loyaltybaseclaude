@@ -7,7 +7,16 @@
  * assumed GIFSY_ADMIN (pool operators). MIS_USER can open it read-only (balances only). The backend re-checks
  * everything: downline scope, self-allocation, removed / inactive targets, stock, closed campaign (OQ-14).
  *
- * - Balances per club (Received / Allocated / Held / Self-redeemed / Team-redeemed) for the caller and the team.
+ * - "All clubs" table at the top: the caller's figures for EVERY club at once (pool holders: In pool + Given to team;
+ *   sales: In hand / Given to team / Redeemed by you / Redeemed by your team) — the old app's at-a-glance view.
+ * - Balances for the chosen club (Received / Given to team / In hand / Redeemed by you|them / Redeemed by your|their team)
+ *   for the caller and the team — ONE word per concept, same as the all-clubs table and Summary ("In hand", "Given to
+ *   team", "Redeemed by …"). Plus "Redeemed %" per team member ((self + team redeemed) ÷ received; "—" when nothing
+ *   received; floored, "<1%" when above 0 but under 1, so "100%" only when fully redeemed).
+ * - Campaign: the ONE portal choice (usePageCampaign). Inside the /scratch shell the header switch carries it and this
+ *   page shows no picker of its own; rendered outside the shell (ScratchHeaderCampaignContext false) it shows a select.
+ * - Warning (old app): redeemed cards are used up even if the company later rejects; retrieve only takes back cards
+ *   not yet given to an outlet. "Held" is shown as "In hand" (labels only — data keys stay `held`).
  * - "Cards held by removed users" (M3) with a one-click Retrieve per row.
  * - Retrieve shows the server's preview first: exactly which levels' counts drop (OQ-2′ / OQ-13).
  * - Every refusal is shown with the server's own wording (never swallowed). After close, a banner and no forms.
@@ -18,9 +27,9 @@
  * `?campaign=…&club=…&retrieveFrom=<salesUserId>` opens Retrieve with that person (and club) chosen.
  */
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 
-import { AlertTriangle, CheckCircle2, Loader2, Lock, UserX } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Info, Loader2, Lock, UserX } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -43,6 +52,9 @@ import {
   type ScratchTeamView,
 } from '@/lib/scratch/allocation';
 import { LIVE_STATE_LABEL } from '@/lib/scratch/setup';
+import { choosePortalCampaign } from '@/lib/scratch/me';
+import { CampaignFallbackNote, usePageCampaign } from '../_components/scratch-shared';
+import { ScratchHeaderCampaignContext } from '../_components/scratch-campaign-switch';
 
 type Load<T> = { status: 'loading' } | { status: 'error'; message: string } | { status: 'ready'; data: T };
 
@@ -86,7 +98,25 @@ interface BalanceRow extends Record<string, unknown> {
   held: number;
   selfRedeemed: number;
   teamRedeemed: number;
+  /** (selfRedeemed + teamRedeemed) ÷ received × 100 (unrounded), or null when nothing was received. */
+  redeemedPct: number | null;
   status: string;
+}
+
+/** Redeemed % for one member and club: (self + team redeemed) ÷ received × 100, unrounded; null when received is 0 (shown "—"). */
+function redeemedPercent(b: { received: number; selfRedeemed: number; teamRedeemed: number }): number | null {
+  if (!b.received || b.received <= 0) return null;
+  return ((b.selfRedeemed + b.teamRedeemed) / b.received) * 100;
+}
+
+/**
+ * Shown text for a Redeemed % value: floored (so 99.6% never reads "100%" — 100% only when fully redeemed), "<1%" when
+ * above 0 but under 1 (never a misleading "0%"), "—" when nothing was received.
+ */
+function formatRedeemedPct(v: number | null | undefined): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return '—';
+  if (v > 0 && v < 1) return '<1%';
+  return `${Math.floor(v)}%`;
 }
 
 /** Indian digit grouping for every count shown (12,34,567). */
@@ -107,10 +137,17 @@ const BALANCE_COLUMNS: Column<BalanceRow>[] = [
   { key: 'level', header: 'Level' },
   { key: 'reportsTo', header: 'Reports to' },
   { key: 'received', header: 'Received', className: 'text-right', headerClassName: 'text-right', render: (v) => inr(v) },
-  { key: 'allocated', header: 'Allocated', className: 'text-right', headerClassName: 'text-right', render: (v) => inr(v) },
-  { key: 'held', header: 'Held', className: 'text-right font-semibold', headerClassName: 'text-right', render: (v) => inr(v) },
-  { key: 'selfRedeemed', header: 'Self-redeemed', className: 'text-right', headerClassName: 'text-right', render: (v) => inr(v) },
-  { key: 'teamRedeemed', header: 'Team-redeemed', className: 'text-right', headerClassName: 'text-right', render: (v) => inr(v) },
+  { key: 'allocated', header: 'Given to team', className: 'text-right', headerClassName: 'text-right', render: (v) => inr(v) },
+  { key: 'held', header: 'In hand', className: 'text-right font-semibold', headerClassName: 'text-right', render: (v) => inr(v) },
+  { key: 'selfRedeemed', header: 'Redeemed by them', className: 'text-right', headerClassName: 'text-right', render: (v) => inr(v) },
+  { key: 'teamRedeemed', header: 'Redeemed by their team', className: 'text-right', headerClassName: 'text-right', render: (v) => inr(v) },
+  {
+    key: 'redeemedPct',
+    header: 'Redeemed %',
+    className: 'text-right',
+    headerClassName: 'text-right',
+    render: (v) => (v === null || v === undefined ? <span title="No cards received yet">—</span> : formatRedeemedPct(v as number)),
+  },
   {
     key: 'status',
     header: '',
@@ -120,7 +157,12 @@ const BALANCE_COLUMNS: Column<BalanceRow>[] = [
 
 export default function ScratchAllocatePage() {
   const [campaigns, setCampaigns] = useState<Load<ScratchAllocationCampaign[]>>({ status: 'loading' });
-  const [campaignId, setCampaignId] = useState('');
+  // The campaign is the ONE portal choice (header switch, `?c=` / remembered); this page's own list only decides what
+  // it can show — a choice not in it falls back like the header does, with a plain note on screen.
+  const page = usePageCampaign(campaigns.status === 'ready' ? campaigns.data : null);
+  const campaignId = page.id;
+  // Inside the /scratch shell the header switch is the ONE picker — no second one here (same rule as WithScratchCampaign).
+  const headerHasChoice = useContext(ScratchHeaderCampaignContext);
   const [team, setTeam] = useState<Load<ScratchTeamView>>({ status: 'loading' });
   const [clubId, setClubId] = useState('');
   const [tab, setTab] = useState<'allocate' | 'retrieve'>('allocate');
@@ -136,11 +178,10 @@ export default function ScratchAllocatePage() {
     setCampaigns({ status: 'loading' });
     const r = await scratchAllocationApi.campaigns();
     if (!r.ok) return setCampaigns({ status: 'error', message: r.message });
-    setCampaigns({ status: 'ready', data: r.data });
+    // A deep link (`?campaign=`, e.g. from the dashboard) switches the whole portal to it, so the header agrees.
     const wanted = deepLink.current?.campaign;
-    setCampaignId(
-      (cur) => cur || (wanted && r.data.some((c) => c.id === wanted) ? wanted : (r.data.find((c) => c.live) ?? r.data[0])?.id) || '',
-    );
+    if (wanted && r.data.some((c) => c.id === wanted)) choosePortalCampaign(wanted);
+    setCampaigns({ status: 'ready', data: r.data });
   }, []);
 
   /** `quiet`: refresh after a move — keep the screen (and its success message) and swap the figures in place. */
@@ -176,6 +217,12 @@ export default function ScratchAllocatePage() {
   useEffect(() => {
     void loadTeam(campaignId);
   }, [campaignId, loadTeam]);
+  // A campaign switch (header) drops a pending retrieve prefill — it belonged to the other campaign.
+  const shownCampaign = useRef('');
+  useEffect(() => {
+    if (shownCampaign.current && shownCampaign.current !== campaignId) setRetrieveFrom((r) => ({ id: '', n: r.n + 1 }));
+    shownCampaign.current = campaignId;
+  }, [campaignId]);
 
   if (campaigns.status === 'loading') {
     return (
@@ -204,25 +251,30 @@ export default function ScratchAllocatePage() {
           <h1 className="text-xl font-semibold text-gray-900">Allocate cards</h1>
           <p className="text-sm text-gray-500">Hand cards down to your team or take them back.</p>
         </div>
-        <label className="flex w-full min-w-0 flex-col text-sm text-gray-700 sm:ml-auto sm:w-auto">
-          Campaign
-          <select
-            aria-label="Campaign"
-            className="mt-1 w-full max-w-full rounded-lg border border-gray-300 px-3 py-2 text-sm sm:w-auto"
-            value={campaignId}
-            onChange={(e) => {
-              setRetrieveFromId('');
-              setCampaignId(e.target.value);
-            }}
-          >
-            {campaigns.data.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name} ({LIVE_STATE_LABEL[c.liveState]})
-              </option>
-            ))}
-          </select>
-        </label>
+        {!headerHasChoice && campaigns.data.length > 1 && page.campaign ? (
+          <label className="flex w-full min-w-0 flex-col text-sm text-gray-700 sm:ml-auto sm:w-auto">
+            Campaign
+            <select
+              aria-label="Campaign"
+              data-testid="allocate-campaign-select"
+              className="mt-1 w-full max-w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm sm:w-auto"
+              value={page.campaign.id}
+              onChange={(e) => choosePortalCampaign(e.target.value)}
+            >
+              {campaigns.data.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} ({LIVE_STATE_LABEL[c.liveState]})
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : page.campaign && (
+          <p className="text-sm text-gray-700 sm:ml-auto" data-testid="allocate-campaign">
+            Campaign: <span className="font-semibold text-gray-900">{page.campaign.name}</span> ({LIVE_STATE_LABEL[page.campaign.liveState]})
+          </p>
+        )}
       </div>
+      <CampaignFallbackNote notice={page.notice} />
 
       {team.status === 'loading' && (
         <div className="py-10 text-center text-sm text-gray-500" role="status">
@@ -287,6 +339,7 @@ function TeamBody({
         level: p.levelName ?? '—',
         reportsTo: p.reportingToName ?? '—',
         ...b,
+        redeemedPct: redeemedPercent(b),
         status: p.removed ? 'Removed' : p.isActive ? '' : 'Inactive',
       };
     };
@@ -319,6 +372,20 @@ function TeamBody({
         </p>
       )}
 
+      <div
+        role="note"
+        data-testid="allocate-used-for-good-warning"
+        className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 flex items-start gap-2"
+      >
+        <Info className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
+        <span>
+          Cards given to an outlet and redeemed are used up for good — even if the company later rejects the redemption. Retrieving
+          only takes back cards that have not been given to an outlet yet.
+        </span>
+      </div>
+
+      <AllClubsTable view={view} clubId={clubId} />
+
       <div className="flex flex-wrap gap-2" role="group" aria-label="Club">
         {view.clubs.map((c) => (
           <Button key={c.id} size="sm" variant={c.id === clubId ? 'primary' : 'outline'} aria-pressed={c.id === clubId} onClick={() => onClub(c.id)}>
@@ -331,15 +398,15 @@ function TeamBody({
         {me ? (
           <>
             <Figure label="Received" value={myBal.received} />
-            <Figure label="Allocated" value={myBal.allocated} />
-            <Figure label="Held" value={myBal.held} strong />
-            <Figure label="Self-redeemed" value={myBal.selfRedeemed} />
-            <Figure label="Team-redeemed" value={myBal.teamRedeemed} />
+            <Figure label="Given to team" value={myBal.allocated} />
+            <Figure label="In hand" value={myBal.held} strong />
+            <Figure label="Redeemed by you" value={myBal.selfRedeemed} />
+            <Figure label="Redeemed by your team" value={myBal.teamRedeemed} />
           </>
         ) : (
           <>
-            <Figure label="In pool" value={pool?.inPool ?? 0} strong />
-            <Figure label="Allocated from pool" value={pool?.allocatedFromPool ?? 0} />
+            <Figure label="In pool" value={pool ? pool.inPool : null} strong />
+            <Figure label="Given to team" value={pool ? pool.allocatedFromPool : null} />
           </>
         )}
       </div>
@@ -385,8 +452,8 @@ function TeamBody({
         <CardHeader>
           <CardTitle>Team balances — {club?.name}</CardTitle>
           <CardDescription>
-            Received = cards handed to them (minus taken back) · Allocated = cards they passed down (minus taken back) · Held = cards they
-            have now.
+            Received = cards handed to them (minus taken back) · Given to team = cards they passed down (minus taken back) · In hand =
+            cards they have now · Redeemed % = cards redeemed by them and their team ÷ cards they received (— when they received none).
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -412,11 +479,100 @@ function emptyTeamText(kind: ScratchTeamView['actor']['kind']): string {
   return 'There is no one in this brand’s sales team yet.';
 }
 
-function Figure({ label, value, strong }: { label: string; value: number; strong?: boolean }) {
+/**
+ * Every club at once (the old app's "My Card Balance"). Sales: their own figures per club. Pool view (HO / Gifsy, and MIS
+ * who see the same pool figures read-only): In pool + Given to team — the backend sends no personal redeemed figures
+ * for the pool, so none are made up here. Wide on a phone → scrolls sideways inside its own box.
+ */
+function AllClubsTable({ view, clubId }: { view: ScratchTeamView; clubId: string }) {
+  const me = view.actor.me;
+  const poolView = !me && !!view.pool;
+  if (!me && !poolView) return null;
+  const th = 'px-3 py-2 text-right font-medium text-gray-600 whitespace-nowrap';
+  const td = 'px-3 py-2 text-right tabular-nums whitespace-nowrap';
+  const title = me ? 'Your cards — all clubs' : 'Campaign pool — all clubs';
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>{title}</CardTitle>
+      </CardHeader>
+      <CardContent>
+        <div className="max-w-full overflow-x-auto" data-testid="all-clubs-scroll">
+          <table className="w-full text-sm" aria-label={title} data-testid="all-clubs-balances">
+            <thead>
+              <tr className="border-b border-gray-200">
+                <th scope="col" className="px-3 py-2 text-left font-medium text-gray-600 whitespace-nowrap">
+                  Club
+                </th>
+                {poolView && (
+                  <th scope="col" className={th}>
+                    In pool
+                  </th>
+                )}
+                {me && (
+                  <th scope="col" className={th}>
+                    In hand
+                  </th>
+                )}
+                <th scope="col" className={th}>
+                  Given to team
+                </th>
+                {me && (
+                  <>
+                    <th scope="col" className={th}>
+                      Redeemed by you
+                    </th>
+                    <th scope="col" className={th}>
+                      Redeemed by your team
+                    </th>
+                  </>
+                )}
+              </tr>
+            </thead>
+            <tbody>
+              {view.clubs.map((c) => {
+                const b = balanceOf(me, c.id);
+                const p = view.pool?.[c.id];
+                const selected = c.id === clubId;
+                return (
+                  <tr
+                    key={c.id}
+                    data-testid={`all-clubs-row-${c.id}`}
+                    aria-current={selected ? 'true' : undefined}
+                    className={selected ? 'border-b border-gray-100 bg-gray-50 font-semibold' : 'border-b border-gray-100'}
+                  >
+                    <th scope="row" className="px-3 py-2 text-left font-medium text-gray-900 whitespace-nowrap">
+                      {c.name}
+                    </th>
+                    {/* Pool view: a club with no pool entry shows "—", never a made-up 0. */}
+                    {poolView && <td className={td}>{p ? inr(p.inPool) : DASH}</td>}
+                    {me && <td className={td}>{inr(b.held)}</td>}
+                    <td className={td}>{me ? inr(b.allocated) : p ? inr(p.allocatedFromPool) : DASH}</td>
+                    {me && (
+                      <>
+                        <td className={td}>{inr(b.selfRedeemed)}</td>
+                        <td className={td}>{inr(b.teamRedeemed)}</td>
+                      </>
+                    )}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+const DASH = <span title="No figure for this club">—</span>;
+
+/** `value` null → "—" (no figure from the server; never shown as 0). */
+function Figure({ label, value, strong }: { label: string; value: number | null; strong?: boolean }) {
   return (
     <div className="rounded-lg border border-gray-200 bg-white px-3 py-2">
       <div className="text-xs text-gray-500">{label}</div>
-      <div className={strong ? 'text-xl font-semibold text-gray-900' : 'text-lg text-gray-800'}>{value.toLocaleString('en-IN')}</div>
+      <div className={strong ? 'text-xl font-semibold text-gray-900' : 'text-lg text-gray-800'}>{value === null ? '—' : value.toLocaleString('en-IN')}</div>
     </div>
   );
 }
