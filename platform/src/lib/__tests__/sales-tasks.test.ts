@@ -114,6 +114,24 @@ describe('ST — buildPhotoCaptureTaskItems (PHOTO_APPROVAL mode)', () => {
     expect(items.some((i) => /Missed/.test(i.subtitle ?? ''))).toBe(false);
   });
 
+  it('ST9: the task subtitle says WHY — code label, flagged photos, or "No reason recorded"', () => {
+    const items = buildPhotoCaptureTaskItems(resp([
+      outlet({ outletId: 'code', windowState: 'rejected', status: 'REJECTED', captureId: 'c1', rejectionReasonText: 'Incorrect POSM' }),
+      outlet({ outletId: 'none', windowState: 'rejected', status: 'REJECTED', captureId: 'c2', rejectionReasonText: null }),
+      outlet({
+        outletId: 'cr', windowState: 'rejected', status: 'CHANGES_REQUESTED', captureId: 'c3',
+        flaggedPhotos: [{ fieldId: 'w2', label: 'Counter', reason: 'Photo is blurry / unclear' }],
+      }),
+      outlet({ outletId: 'cr0', windowState: 'rejected', status: 'CHANGES_REQUESTED', captureId: 'c4', flaggedPhotos: [] }),
+    ]));
+    expect(items.map((i) => i.subtitle)).toEqual([
+      'Rejected — re-take the photos: Incorrect POSM',
+      'Rejected — re-take the photos: No reason recorded',
+      'Needs re-take — Counter: Photo is blurry / unclear',
+      'Needs re-take — No reason recorded',
+    ]);
+  });
+
   it('ST7: null / empty response → no items', () => {
     expect(buildPhotoCaptureTaskItems(null)).toEqual([]);
     expect(buildPhotoCaptureTaskItems(undefined)).toEqual([]);

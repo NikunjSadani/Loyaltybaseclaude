@@ -407,6 +407,76 @@ export function rejectedPhotoFieldIds(reviews?: VisibilityPhotoReviews | null): 
     .map(([id]) => id);
 }
 
+/** One photo flagged for re-take on a CHANGES_REQUESTED capture — resolved by the backend (display only). */
+export interface VisibilityFlaggedPhoto {
+  fieldId: string;
+  /** The form field label ('Photo' when the field is no longer on the form). */
+  label: string;
+  /** The reviewer's words, else the reason code's label; null when nothing was recorded. */
+  reason: string | null;
+}
+
+/** Shown when a capture / photo was sent back with neither words nor a reason code (never silence). */
+export const VISIBILITY_NO_REASON = 'No reason recorded';
+
+/** The reason words for a reason code (an unknown code is shown as-is; none → ''). */
+export function visibilityReasonCodeLabel(code: string | null | undefined): string {
+  if (!code) return '';
+  return VISIBILITY_REJECT_REASON_LABELS[code as VisibilityRejectReasonCode] ?? code;
+}
+
+/**
+ * A reviewer's reason in the rep-facing words (mirrors the API's reasonDisplayText): "Code label — words" when both
+ * exist (the admin queue's format), the label alone (OTHER with no words → "Other (no details given)"), the words
+ * alone, else ''.
+ */
+export function visibilityReasonDisplay(reason: string | null | undefined, code: string | null | undefined): string {
+  const words = (reason ?? '').trim();
+  const label = code === 'OTHER' && !words ? 'Other (no details given)' : visibilityReasonCodeLabel(code);
+  if (label && words) return `${label} — ${words}`;
+  return label || words;
+}
+
+/** The rep-facing rejection fields a capture row carries (sales list row / outlet-card window). */
+export interface VisibilityRejectionFields {
+  status?: VisibilityCaptureStatus | null;
+  rejectionReason?: string | null;
+  /** Backend-resolved: the reviewer's words, else the reason code's label (REJECTED only). */
+  rejectionReasonText?: string | null;
+  /** Backend-resolved flagged photos (CHANGES_REQUESTED only). */
+  flaggedPhotos?: VisibilityFlaggedPhoto[] | null;
+  photoReviews?: VisibilityPhotoReviews | null;
+}
+
+/**
+ * Why a whole capture was rejected, in words the rep can act on: the backend-resolved text, else the legacy free text,
+ * else "No reason recorded" — never blank.
+ */
+export function visibilityRejectionText(o: VisibilityRejectionFields): string {
+  const t = (o.rejectionReasonText ?? '').trim() || (o.rejectionReason ?? '').trim();
+  return t || VISIBILITY_NO_REASON;
+}
+
+/**
+ * The photos flagged for re-take on a CHANGES_REQUESTED capture: the backend list, else (an older payload) derived
+ * from `photoReviews` with the shared label map (field labels unknown → "Photo").
+ */
+export function visibilityFlaggedPhotos(o: VisibilityRejectionFields): VisibilityFlaggedPhoto[] {
+  if (Array.isArray(o.flaggedPhotos)) return o.flaggedPhotos;
+  return Object.entries(o.photoReviews ?? {})
+    .filter(([, r]) => r?.status === 'REJECTED')
+    .map(([fieldId, r]) => ({
+      fieldId,
+      label: 'Photo',
+      reason: visibilityReasonDisplay(r.reason, r.reasonCode) || null,
+    }));
+}
+
+/** "Counter: Photo is blurry · Window 1: No reason recorded" — one compact line for a list row. */
+export function visibilityFlaggedPhotosSummary(photos: ReadonlyArray<VisibilityFlaggedPhoto>): string {
+  return photos.map((p) => `${p.label}: ${p.reason || VISIBILITY_NO_REASON}`).join(' · ');
+}
+
 /**
  * Whether a capture row is in the per-photo "changes requested" state (some photos
  * flagged for re-capture). Robust to EITHER backend mapping: the authoritative signal is
@@ -454,6 +524,10 @@ export interface SalesEligibleOutlet {
   status: VisibilityCaptureStatus | null;
   currentVersion: number | null;
   rejectionReason: string | null;
+  /** Why the capture was rejected: the reviewer's words, else the reason code's label (REJECTED only; null otherwise). */
+  rejectionReasonText?: string | null;
+  /** CHANGES_REQUESTED: the flagged photos (form label + reason); [] otherwise. */
+  flaggedPhotos?: VisibilityFlaggedPhoto[] | null;
   /**
    * Per-CAMERA-field review state of the current capture — present (from the backend) for a
    * CHANGES_REQUESTED row so the rep can see which photos were flagged (REJECTED, with
@@ -643,6 +717,10 @@ export interface OutletStatusWindow {
   status: VisibilityCaptureStatus | null;
   currentVersion: number | null;
   rejectionReason: string | null;
+  /** Why the capture was rejected: the reviewer's words, else the reason code's label (REJECTED only; null otherwise). */
+  rejectionReasonText?: string | null;
+  /** CHANGES_REQUESTED: the flagged photos (form label + reason); [] otherwise. */
+  flaggedPhotos?: VisibilityFlaggedPhoto[] | null;
   /** Per-CAMERA-field review state of this window's capture (present for CHANGES_REQUESTED). */
   photoReviews?: VisibilityPhotoReviews | null;
   state: CaptureUiState;

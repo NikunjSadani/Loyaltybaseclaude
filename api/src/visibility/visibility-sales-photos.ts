@@ -9,7 +9,7 @@
 import { Prisma } from '@prisma/client';
 import { classifyPhotoFence, PhotoFencePolicy, PhotoFenceStatus } from './geo-fence.helper';
 import { readMediaValue, readPhotoReviews, VisibilityFormSchema } from './visibility-types';
-import { reasonText } from './visibility-report-labels';
+import { reasonDisplayText } from './visibility-report-labels';
 
 /** One photo's review state in the plain sales words: Approved / Needs re-take / Waiting. */
 export type SalesPhotoStatus = 'approved' | 'needs_retake' | 'pending';
@@ -133,6 +133,9 @@ export function buildSalesCapturePhotos(
   const submittedBy = nameOf(capture.submittedBy);
   const versions = [...(opts.submissions ?? [])].sort((a, b) => a.version - b.version);
   const wholeReject = capture.status === 'REJECTED';
+  const captureReason = wholeReject
+    ? reasonDisplayText(capture.rejectionReason, capture.rejectionReasonCode) || null
+    : null;
   const photos: SalesCapturePhoto[] = [];
   for (const f of schema?.fields ?? []) {
     if (f.type !== 'CAMERA') continue;
@@ -144,7 +147,10 @@ export function buildSalesCapturePhotos(
     if (review?.status === 'APPROVED') status = 'approved';
     else if (review?.status === 'REJECTED') {
       status = 'needs_retake';
-      reason = reasonText(review.reason, review.reasonCode) || null;
+      reason = reasonDisplayText(review.reason, review.reasonCode) || null;
+      // A whole-capture reject stamps EVERY photo with the capture's reason — it is given once (captureReason), never
+      // repeated per photo.
+      if (wholeReject && reason === captureReason) reason = null;
     } else if (capture.status === 'APPROVED') status = 'approved';
     else if (wholeReject) status = 'needs_retake';
     // The first stored version holding this exact photo (carried-forward photos keep their original time / submitter).
@@ -177,10 +183,58 @@ export function buildSalesCapturePhotos(
     status: capture.status,
     submittedBy,
     submittedAt,
-    captureReason: wholeReject ? reasonText(capture.rejectionReason, capture.rejectionReasonCode) || null : null,
+    captureReason,
     windowClosed: opts.windowClosed === true,
     photos,
   };
+}
+
+/** One photo the reviewer flagged for re-take on a CHANGES_REQUESTED capture (rep-facing, display only). */
+export interface FlaggedPhoto {
+  fieldId: string;
+  /** The form field label; 'Photo' when the field is not in the form the capture was taken against. */
+  label: string;
+  /** The reviewer's words, else the reason code's label; null when neither was recorded. */
+  reason: string | null;
+}
+
+/** The capture columns captureRejectionDisplay reads. */
+export interface RejectionDisplayRow {
+  status: string | null;
+  rejectionReason: string | null;
+  rejectionReasonCode?: string | null;
+  photoReviews: Prisma.JsonValue | null;
+}
+
+/**
+ * Why a capture was sent back, resolved ONCE for every rep-facing surface (sales Visibility list, capture sheet, outlet
+ * "Visibility — this period" card, Tasks). DISPLAY ONLY — never feeds review / approval.
+ *  - `rejectionReasonText`: a whole-capture REJECTED capture's reason = "Code label — words" / the label (OTHER alone →
+ *    "Other (no details given)") / the words (reasonDisplayText; reject requires a code, words are optional). Null when not REJECTED
+ *    or nothing was recorded (the app then says "no reason recorded" — never silence).
+ *  - `flaggedPhotos`: a CHANGES_REQUESTED capture's per-photo re-takes in form order (photos the form no longer has are
+ *    appended as 'Photo'); [] otherwise (a whole reject stamps every photo with the same reason — shown once above).
+ */
+export function captureRejectionDisplay(
+  capture: RejectionDisplayRow | null | undefined,
+  schema: VisibilityFormSchema | null | undefined,
+): { rejectionReasonText: string | null; flaggedPhotos: FlaggedPhoto[] } {
+  if (!capture) return { rejectionReasonText: null, flaggedPhotos: [] };
+  const rejectionReasonText =
+    capture.status === 'REJECTED' ? reasonDisplayText(capture.rejectionReason, capture.rejectionReasonCode) || null : null;
+  if (capture.status !== 'CHANGES_REQUESTED') return { rejectionReasonText, flaggedPhotos: [] };
+  const reviews = readPhotoReviews(capture.photoReviews);
+  const flaggedPhotos: FlaggedPhoto[] = [];
+  const seen = new Set<string>();
+  const push = (fieldId: string, label: string) => {
+    const r = reviews[fieldId];
+    if (r?.status !== 'REJECTED' || seen.has(fieldId)) return;
+    seen.add(fieldId);
+    flaggedPhotos.push({ fieldId, label, reason: reasonDisplayText(r.reason, r.reasonCode) || null });
+  };
+  for (const f of schema?.fields ?? []) push(f.id, (f.label ?? '').trim() || 'Photo');
+  for (const id of Object.keys(reviews)) push(id, 'Photo');
+  return { rejectionReasonText, flaggedPhotos };
 }
 
 /**

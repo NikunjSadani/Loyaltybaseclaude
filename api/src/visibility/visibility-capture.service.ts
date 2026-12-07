@@ -66,6 +66,7 @@ import {
 } from './geo-fence.helper';
 import {
   buildSalesCapturePhotos,
+  captureRejectionDisplay,
   formValuesHoldKey,
   mediaKeyRefWhere,
   ownUploadMonth,
@@ -426,6 +427,10 @@ export class VisibilityCaptureService {
         status: true,
         currentVersion: true,
         rejectionReason: true,
+        // Reject requires a CODE; the words are optional — the code is what the rep is shown when no words were given.
+        rejectionReasonCode: true,
+        // The form the capture was taken against — labels the flagged photos of a CHANGES_REQUESTED capture.
+        formVersion: true,
         // Per-photo review map — on a CHANGES_REQUESTED capture the rep needs to know WHICH
         // photos to re-shoot (and why); the whole-capture rejectionReason is null for per-photo.
         photoReviews: true,
@@ -434,6 +439,11 @@ export class VisibilityCaptureService {
       },
     });
     const byOutlet = new Map(captures.map((c) => [c.outletId, c]));
+    // Flagged-photo labels: only CHANGES_REQUESTED captures need their form (one batched read for the few versions).
+    const schemas = await this.schemasForCaptures(
+      user.clientId,
+      captures.filter((c) => c.status === 'CHANGES_REQUESTED'),
+    );
 
     return {
       windowKey,
@@ -459,6 +469,8 @@ export class VisibilityCaptureService {
           currentVersion: cap?.currentVersion ?? null,
           rejectionReason: cap?.rejectionReason ?? null,
           photoReviews: cap?.photoReviews ?? null,
+          // Why it was sent back, resolved once (words, else the code's label; flagged photos + their reasons).
+          ...captureRejectionDisplay(cap, cap ? schemas.get(cap.id) : null),
           windowState: this.deriveState(cap?.status ?? null, windowClosed),
           // canCapture (D8): allowed level AND in the caller's subtree (every listed
           // outlet is in-subtree, so this reduces to the level check).
@@ -522,6 +534,8 @@ export class VisibilityCaptureService {
       status: VisibilityCaptureStatus;
       currentVersion: number;
       rejectionReason: string | null;
+      rejectionReasonCode: string | null;
+      formVersion: number;
       photoReviews: Prisma.JsonValue | null;
     }> = await this.prisma.visibilityCapture.findMany({
       where: { clientId: user.clientId, outletId, windowKey: { in: windowKeys } },
@@ -533,13 +547,27 @@ export class VisibilityCaptureService {
             status: true,
             currentVersion: true,
             rejectionReason: true,
+            rejectionReasonCode: true,
+            formVersion: true,
             photoReviews: true,
           },
     });
     const byWindow = new Map(captures.map((c) => [c.windowKey, c]));
+    // Each capture's form (≤ a month's windows — one batched read): labels the flagged photos of a CHANGES_REQUESTED
+    // window; with photo view every capture's form is needed anyway, so it is read once and shared with the photo build.
+    const rejectionSchemas = await this.schemasForCaptures(
+      user.clientId,
+      photoView ? captures : captures.filter((c) => c.status === 'CHANGES_REQUESTED'),
+    );
     // The CURRENT version's photos per window (this month only — windowKeys above), built once per capture.
     const photosByWindow = photoView
-      ? await this.salesPhotosFor(user.clientId, outletId, config, captures as unknown as SalesPhotoCaptureWithForm[])
+      ? await this.salesPhotosFor(
+          user.clientId,
+          outletId,
+          config,
+          captures as unknown as SalesPhotoCaptureWithForm[],
+          rejectionSchemas,
+        )
       : null;
 
     return {
@@ -570,6 +598,8 @@ export class VisibilityCaptureService {
           currentVersion: cap?.currentVersion ?? null,
           rejectionReason: cap?.rejectionReason ?? null,
           photoReviews: cap?.photoReviews ?? null,
+          // Why it was sent back, resolved once (words, else the code's label; flagged photos + their reasons).
+          ...captureRejectionDisplay(cap, cap ? rejectionSchemas.get(cap.id) : null),
           state: this.deriveState(cap?.status ?? null, closed),
           ...(photosByWindow && cap ? { photos: photosByWindow.get(key) ?? null } : {}),
         };
@@ -688,31 +718,12 @@ export class VisibilityCaptureService {
     outletId: string,
     config: VisibilityConfigSettings,
     captures: SalesPhotoCaptureWithForm[],
+    /** Already-read forms keyed by capture id (must cover every capture) — skips the form read. */
+    knownSchemas?: Map<string, VisibilityFormSchema | null>,
   ): Promise<Map<string, SalesCapturePhotos>> {
     const out = new Map<string, SalesCapturePhotos>();
     if (captures.length === 0) return out;
-    const versions = [...new Set(captures.map((c) => c.formVersion).filter((v) => typeof v === 'number'))];
-    const snaps = versions.length
-      ? await this.prisma.visibilityFormVersion.findMany({
-          where: { clientId, version: { in: versions } },
-          select: { version: true, formSchema: true },
-        })
-      : [];
-    const byVersion = new Map<number, VisibilityFormSchema>(
-      (snaps ?? []).map((s) => [s.version, s.formSchema as unknown as VisibilityFormSchema]),
-    );
-    let currentForm: VisibilityFormSchema | null | undefined;
-    const schemaFor = async (v: number): Promise<VisibilityFormSchema | null> => {
-      const snap = byVersion.get(v);
-      if (snap) return snap;
-      if (currentForm === undefined) {
-        const f = await this.prisma.visibilityForm.findUnique({ where: { clientId }, select: { formSchema: true } });
-        currentForm = f ? (f.formSchema as unknown as VisibilityFormSchema) : null;
-      }
-      return currentForm;
-    };
-    const schemas = new Map<string, VisibilityFormSchema | null>();
-    for (const c of captures) schemas.set(c.id, await schemaFor(c.formVersion));
+    const schemas = knownSchemas ?? (await this.schemasForCaptures(clientId, captures));
     const needFence = [...schemas.values()].some((s) => schemaHasFencePhoto(s));
     const fencePolicy = needFence ? await this.photoFencePolicy(clientId, outletId, config) : null;
     // Every stored version of these captures (indexed by captureId; a handful each) — dates / attributes a photo carried
@@ -740,6 +751,44 @@ export class VisibilityCaptureService {
       );
     }
     return out;
+  }
+
+  /**
+   * The form each capture was taken against, keyed by capture id: its stored version snapshot (ONE batched read for all
+   * versions), else the tenant's current form (read at most once). No N+1. [] → empty map, no reads.
+   */
+  private async schemasForCaptures(
+    clientId: string,
+    captures: Array<{ id: string; formVersion: number | null | undefined }>,
+  ): Promise<Map<string, VisibilityFormSchema | null>> {
+    const schemas = new Map<string, VisibilityFormSchema | null>();
+    if (captures.length === 0) return schemas;
+    const versions = [
+      ...new Set(captures.map((c) => c.formVersion).filter((v): v is number => typeof v === 'number')),
+    ];
+    const snaps = versions.length
+      ? await this.prisma.visibilityFormVersion.findMany({
+          where: { clientId, version: { in: versions } },
+          select: { version: true, formSchema: true },
+        })
+      : [];
+    const byVersion = new Map<number, VisibilityFormSchema>(
+      (snaps ?? []).map((s) => [s.version, s.formSchema as unknown as VisibilityFormSchema]),
+    );
+    let currentForm: VisibilityFormSchema | null | undefined;
+    for (const c of captures) {
+      const snap = typeof c.formVersion === 'number' ? byVersion.get(c.formVersion) : undefined;
+      if (snap) {
+        schemas.set(c.id, snap);
+        continue;
+      }
+      if (currentForm === undefined) {
+        const f = await this.prisma.visibilityForm.findUnique({ where: { clientId }, select: { formSchema: true } });
+        currentForm = f ? (f.formSchema as unknown as VisibilityFormSchema) : null;
+      }
+      schemas.set(c.id, currentForm);
+    }
+    return schemas;
   }
 
   /**

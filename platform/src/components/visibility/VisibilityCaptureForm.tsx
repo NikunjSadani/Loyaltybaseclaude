@@ -41,13 +41,13 @@ import {
   readMediaValue,
   rejectedPhotoFieldIds,
   validateVisibilityValues,
-  VISIBILITY_REJECT_REASON_LABELS,
+  visibilityReasonDisplay,
+  VISIBILITY_NO_REASON,
   type GpsCapture,
   type VisibilityFormField,
   type VisibilityFormSchema,
   type VisibilityPhotoReview,
   type VisibilityPhotoReviews,
-  type VisibilityRejectReasonCode,
 } from '@/lib/visibility-types';
 import { acquirePreciseFix, GEO_ACQUIRE_PHOTO_MAX_MS, type PreciseWatchHandle } from '@/lib/geo-acquire';
 import { distanceFromOutletLabel } from '@/lib/geo-distance';
@@ -627,10 +627,8 @@ export function VisibilityCaptureForm({
                   <AlertCircle className="h-3.5 w-3.5 text-red-500 shrink-0 mt-0.5" />
                   <p className="text-[11px] text-red-700">
                     <span className="font-semibold">Flagged for re-capture</span>
-                    {rev?.reasonCode
-                      ? ` · ${VISIBILITY_REJECT_REASON_LABELS[rev.reasonCode as VisibilityRejectReasonCode] ?? rev.reasonCode}`
-                      : ''}
-                    {rev?.reason ? ` — ${rev.reason}` : ''}
+                    {/* "Code label — words" (the shared rep-facing format); never a silent flag. */}
+                    {` · ${visibilityReasonDisplay(rev?.reason, rev?.reasonCode) || VISIBILITY_NO_REASON}`}
                   </p>
                 </div>
                 <FieldRenderer

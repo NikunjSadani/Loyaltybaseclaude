@@ -162,4 +162,41 @@ describe('VPC — Visibility — this period card', () => {
     expect(screen.queryByTestId('visibility-period-card')).toBeNull();
     expect(screen.queryByText(/not part of the visibility programme/)).toBeNull();
   });
+
+  it('VPC6: Rejected / Needs re-take windows show WHY under the chip (code label, flagged photos, no-reason fallback)', async () => {
+    getOutletStatus.mockResolvedValue({
+      success: true,
+      data: status({
+        windows: [
+          { windowKey: '2026-07-P1', startDay: 1, endDay: 15, closed: false, captureId: 'c1', status: 'REJECTED', currentVersion: 1,
+            rejectionReason: null, rejectionReasonText: 'Incorrect POSM', state: 'rejected' },
+          { windowKey: '2026-07-P2', startDay: 16, endDay: 31, closed: false, captureId: 'c2', status: 'CHANGES_REQUESTED', currentVersion: 1,
+            rejectionReason: null, rejectionReasonText: null, state: 'rejected',
+            flaggedPhotos: [{ fieldId: 'w2', label: 'Counter', reason: 'Photo is blurry / unclear' }, { fieldId: 'w3', label: 'Shelf', reason: null }] },
+        ],
+      }),
+    });
+    await renderPage();
+    expect(await screen.findByTestId('visibility-reason-2026-07-P1')).toHaveTextContent('Rejected: Incorrect POSM');
+    const cr = screen.getByTestId('visibility-reason-2026-07-P2');
+    expect(cr).toHaveTextContent('Some photos flagged — re-capture required');
+    expect(cr).toHaveTextContent('Counter: Photo is blurry / unclear');
+    expect(cr).toHaveTextContent('Shelf: No reason recorded');
+  });
+
+  it('VPC7: a Rejected window with nothing recorded says "No reason recorded"; an approved / due window has no reason line', async () => {
+    getOutletStatus.mockResolvedValue({
+      success: true,
+      data: status({
+        windows: [
+          { windowKey: '2026-07-P1', startDay: 1, endDay: 15, closed: true, captureId: 'c1', status: 'APPROVED', currentVersion: 1, rejectionReason: null, state: 'approved' },
+          { windowKey: '2026-07-P2', startDay: 16, endDay: 31, closed: false, captureId: 'c2', status: 'REJECTED', currentVersion: 1,
+            rejectionReason: null, rejectionReasonText: null, state: 'rejected' },
+        ],
+      }),
+    });
+    await renderPage();
+    expect(await screen.findByTestId('visibility-reason-2026-07-P2')).toHaveTextContent('Rejected: No reason recorded');
+    expect(screen.queryByTestId('visibility-reason-2026-07-P1')).toBeNull();
+  });
 });
