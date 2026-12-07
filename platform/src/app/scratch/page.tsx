@@ -4,7 +4,7 @@
  * still work).
  */
 import { redirect } from 'next/navigation';
-import { SCRATCH_HOME_PATH } from './scratch-nav';
+import { SCRATCH_HOME_PATH } from './scratch-paths';
 
 export default function ScratchRootRedirectPage() {
   redirect(SCRATCH_HOME_PATH);

@@ -25,10 +25,9 @@ export const SCRATCH_SALES_ROLES = ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM',
  */
 export type ScratchNavItem = NavItem & { roles: 'all' | string[]; navKey?: ScratchNavKey };
 
-export const SCRATCH_HOME_PATH = '/scratch/home';
-/** The old dashboard — "Summary" in the menu (owner 2026-12-07). */
-export const SCRATCH_DASHBOARD_PATH = '/scratch/dashboard';
-export const SCRATCH_SETUP_HOME = '/scratch/setup/campaigns';
+// Path constants live in the hook-free ./scratch-paths (server redirect pages import them); re-exported here.
+import { SCRATCH_HOME_PATH, SCRATCH_DASHBOARD_PATH, SCRATCH_SETUP_HOME } from './scratch-paths';
+export { SCRATCH_HOME_PATH, SCRATCH_DASHBOARD_PATH, SCRATCH_SETUP_HOME };
 
 export const SCRATCH_NAV: ScratchNavItem[] = [
   // Home: every role, no navKey (/me has no `home` key — filterNavByMe keeps it). Always first + always on the phone bar.
