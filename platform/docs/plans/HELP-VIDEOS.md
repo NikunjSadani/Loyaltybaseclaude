@@ -142,14 +142,23 @@ Video ideas: a 30–90 s screen recording on a real phone, in portrait.
 5. If it says "Your phone's date and time are wrong", turn on automatic date & time in Settings.
 6. Tap "Test again".
 
-**3. Allow camera access** *(added 2026-11-21 at the owner's request; LIVE on Bajaj staging, published)*
-*KYC photos, visibility photos and UPI QR scanning need your phone's camera.*
-1. When the phone asks to use the camera for this site, tap "Allow".
-2. If you see "Camera access is required" or "Camera access denied", the camera is blocked. Follow the step for your phone below.
-3. Android: open Chrome → ⋮ (top right) → Settings → Site settings → Camera → tap this app's site → Allow.
-4. iPhone: open Settings → Safari → Camera → Allow (or in Safari tap "aA" → Website Settings → Camera → Allow).
-5. If it says "The camera is in use by another photo or app", close that app (e.g. a video call) first.
-6. Come back to the app and tap "Retry" under the photo box.
+**3. Allow camera access** *(added 2026-11-21 at the owner's request; LIVE on Bajaj staging, published. Text
+rewritten 2026-12-07 for the in-app "camera is blocked" guide — branch `feat/camera-blocked-guide`. ⚠️ The LIVE guide
+rows in the DB (Bajaj staging + prod) still carry the OLD text and must be edited to match, via the Gifsy console.)*
+*KYC photos, visibility photos and UPI QR scanning need your phone’s camera. It can be blocked in two places: the phone and the browser.*
+1. When the phone asks to use the camera for this site, tap "Allow". If the camera is blocked, the photo box shows numbered steps: follow them, then tap "Retry camera".
+2. Phone (Android): Settings → Apps → Chrome → Permissions → Camera → "Allow only while using the app". Android 12+: in quick settings, make sure "Camera access" is on.
+3. Browser (Android): tap the icon left of the address bar → Permissions → Camera → Allow. Or Chrome ⋮ → Settings → Site settings → Camera → this site → Allow.
+4. iPhone: Settings → Apps → Safari (or Chrome) → Camera → Allow. In Safari also tap "aA" (or •••) → Website Settings → Camera → Allow.
+5. If it says the camera is in use, close the other app (e.g. a video call) or turn "Camera access" on in quick settings, then tap "Retry".
+6. Don’t reload the page first: anything you haven’t submitted would be lost. Reload only as a last resort.
+
+*How the app uses this guide:* when a camera is refused, every camera's blocked-camera panel (KYC photos, KYC / partner
+UPI QR, visibility, scheme photo + UPI QR fields) looks up THIS guide at runtime (`GET /api/sales|partner/help-topics`,
+title containing "camera" + "allow"/"access") and, only if it exists for the tenant and has a video, shows
+"Watch how (video)", which plays the video INLINE (no navigation — an unsaved KYC / scheme form would be lost). Keep
+the title "Allow camera access" (or any title with "camera" and "allow"/"access") so the lookup finds it. The public
+scratch page never looks it up (no login).
 
 **4. Turn on notifications**
 *Get alerts for KYC approvals, rejections and reminders.*

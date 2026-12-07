@@ -4,6 +4,8 @@ import React, { useState, useRef, useEffect, useCallback, useId } from 'react';
 import { CreditCard, Smartphone, QrCode, StopCircle, X, CheckCircle } from 'lucide-react';
 import { parseUpiFromQr } from '@/lib/upi-utils';
 import { getGifsySettings } from '@/lib/gifsy-settings';
+import { CameraErrorPanel } from '@/components/camera/CameraErrorPanel';
+import { classifyCameraError, hasCameraApi, markCameraUserAction, type CameraErrorKind } from '@/lib/camera-guide';
 
 /* ─── Types ──────────────────────────────────────────────────────────────────── */
 
@@ -110,6 +112,17 @@ export function BankOrUpiSection({
   children,
 }: BankOrUpiSectionProps) {
   const [qrScanning, setQrScanning] = useState(false);
+  /* Why the QR camera could not start (shared classification) — null when none / cleared by a new scan or typing. */
+  const [qrError, setQrError] = useState<CameraErrorKind | null>(null);
+  /* The camera opened but its preview failed to start (video.play() rejected) — shown, never silent. */
+  const [qrStartFailed, setQrStartFailed] = useState(false);
+  /* Every Scan / Retry tap: clear old errors, note the user action (focus may move to a guide), start the scan. */
+  const startScan = () => {
+    setQrError(null);
+    setQrStartFailed(false);
+    markCameraUserAction('kyc-upi-qr');
+    setQrScanning(true);
+  };
   /* The UPI ID decoded from a QR scan IN THIS SESSION (null = none). The display only claims
      "UPI ID Scanned" while the current value IS that scanned value — a pre-filled ID (re-KYC /
      group prefill) or one changed by any other path gets the neutral "UPI ID" label. */
@@ -166,10 +179,22 @@ export function BankOrUpiSection({
     let intervalId: ReturnType<typeof setInterval> | undefined;
 
     const startCamera = async () => {
+      let stream: MediaStream;
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
+        if (!hasCameraApi()) throw new Error('no camera API');
+        stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: 'environment' },
         });
+      } catch (err) {
+        // Camera refused / busy / missing → the shared camera error panel (was silent before). Manual UPI entry,
+        // where the tenant allows it, stays available above the scan button.
+        if (isCurrent()) {
+          setQrError(classifyCameraError(err));
+          setQrScanning(false);
+        }
+        return;
+      }
+      try {
         // Stopped while the permission prompt / camera start was pending → release the
         // camera we just got instead of leaking a live stream + an orphaned poll interval.
         if (!isCurrent()) {
@@ -182,6 +207,7 @@ export function BankOrUpiSection({
           await videoRef.current.play();
         }
         if (!isCurrent()) return; // stopped during play(); cleanup already released the stream
+        setQrStartFailed(false);
 
         intervalId = setInterval(() => {
           if (!videoRef.current || !canvasRef.current) return;
@@ -218,7 +244,11 @@ export function BankOrUpiSection({
           });
         }, 300);
       } catch {
-        setQrScanning(false);
+        // The camera opened but the preview didn't start (video.play() refused) — say so instead of silently closing.
+        if (isCurrent()) {
+          setQrStartFailed(true);
+          setQrScanning(false);
+        }
       }
     };
 
@@ -249,6 +279,8 @@ export function BankOrUpiSection({
   const handleModeClick = (mode: PaymentMode) => {
     if (mode === paymentMode) return;
     if (qrScanning) stopCamera();
+    setQrError(null);
+    setQrStartFailed(false);
     onPaymentModeChange(mode);
   };
 
@@ -261,6 +293,8 @@ export function BankOrUpiSection({
     // in-progress scan so no new frames are decoded.
     scanGenRef.current++;
     if (qrScanning) stopCamera();
+    setQrError(null);
+    setQrStartFailed(false);
     if (!manualGeoFiredRef.current && value) {
       manualGeoFiredRef.current = true;
       onPaymentGeoTrigger?.();
@@ -443,7 +477,7 @@ export function BankOrUpiSection({
           {upiLocked ? null : !qrScanning ? (
             <button
               type="button"
-              onClick={() => setQrScanning(true)}
+              onClick={startScan}
               className="flex items-center gap-2 text-sm font-semibold text-[var(--brand-primary)] hover:underline active:opacity-70 transition-opacity"
             >
               <QrCode className="h-4 w-4" />
@@ -482,6 +516,37 @@ export function BankOrUpiSection({
               {/* Hidden canvas for frame capture */}
               <canvas ref={canvasRef} className="hidden" />
             </div>
+          )}
+
+          {/* Camera could not start — the shared panel (step-by-step guide when blocked). Hidden when re-KYC locked. */}
+          {!upiLocked && !qrScanning && qrError && (
+            <CameraErrorPanel
+              kind={qrError}
+              onRetry={startScan}
+              testIdPrefix="kyc-upi-qr"
+              actionLabel={upiId ? 'Re-scan QR Code' : 'Scan QR Code'}
+              footer={
+                upiManualEntry ? (
+                  'Or type the UPI ID in the box above.'
+                ) : upiEnabled && !lockedMode ? (
+                  // QR-only tenant: the other way forward is a bank account (the toggle is visible).
+                  <button
+                    type="button"
+                    data-testid="kyc-upi-qr-use-bank"
+                    onClick={() => handleModeClick('bank')}
+                    className="font-semibold text-[var(--brand-primary)] underline"
+                  >
+                    Or switch to Bank Account instead
+                  </button>
+                ) : undefined
+              }
+            />
+          )}
+          {!upiLocked && !qrScanning && !qrError && qrStartFailed && (
+            <p role="alert" data-testid="kyc-upi-qr-start-failed" className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+              The camera opened but the preview didn’t start. Tap “{upiId ? 'Re-scan QR Code' : 'Scan QR Code'}” to try again
+              {upiManualEntry ? ', or type the UPI ID above' : ''}.
+            </p>
           )}
 
           {/* Helper hint */}

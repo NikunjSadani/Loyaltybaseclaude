@@ -36,6 +36,8 @@ import {
 } from 'lucide-react';
 import { schemeApi, type EnrollInput, type EnrollResult } from '@/lib/schemes';
 import { parseUpiFromQr } from '@/lib/upi-utils';
+import { CameraErrorPanel } from '@/components/camera/CameraErrorPanel';
+import { classifyCameraError, hasCameraApi, markCameraUserAction, type CameraErrorKind } from '@/lib/camera-guide';
 import {
   DISPLAY_ONLY_FIELD_TYPES,
   PREFILLABLE_VALUE_FIELD_TYPES,
@@ -961,6 +963,8 @@ function CameraField({
   const [opening, setOpening] = useState(false);
   const [capturing, setCapturing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Why the camera could not open (shared classification) → the shared camera error panel.
+  const [camErr, setCamErr] = useState<CameraErrorKind | null>(null);
 
   // Read back through readMediaValue so BOTH a legacy bare-key string and a per-photo
   // `{ key, geo }` value resolve to the same shape (full backward-compat).
@@ -991,9 +995,11 @@ function CameraField({
     // already live) so we never start a second getUserMedia over the first → orphaned
     // streams / a stuck camera light.
     if (openingRef.current || live) return;
+    markCameraUserAction(`scheme-camera-${field.id}`); // only reached from a tap (Capture photo / Retake / Retry)
     setError(null);
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      setError('Camera access is required for this field — allow the camera and try again.');
+    setCamErr(null);
+    if (!hasCameraApi()) {
+      setCamErr('notfound');
       return;
     }
     openingRef.current = true;
@@ -1008,17 +1014,13 @@ function CameraField({
       streamRef.current = stream;
       setLive(true);
     } catch (e) {
-      const name = (e as DOMException)?.name;
-      if (name === 'NotFoundError' || name === 'DevicesNotFoundError' || name === 'OverconstrainedError') {
-        setError('No camera found.');
-      } else {
-        setError('Camera access is required for this field — allow the camera and try again.');
-      }
+      // Shared classification: denied → step-by-step guide; busy / no camera → short messages.
+      setCamErr(classifyCameraError(e));
     } finally {
       openingRef.current = false;
       setOpening(false);
     }
-  }, [live, stopStream]);
+  }, [live, stopStream, field.id]);
 
   const cancel = useCallback(() => {
     stopStream();
@@ -1104,7 +1106,37 @@ function CameraField({
 
   return (
     <Labeled field={field} req={req} highlight={highlight}>
-      {key ? (
+      {/* `live` is checked BEFORE `key`: a Retake of a captured photo must show the live camera (it used to keep
+          showing "Captured" with the new stream running unseen — no video, camera light on). */}
+      {live ? (
+        <div className="space-y-2">
+          <video
+            ref={videoRef}
+            autoPlay
+            playsInline
+            muted
+            aria-label={field.label}
+            className="w-full rounded-xl bg-black aspect-[3/4] object-cover"
+          />
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={capture}
+              disabled={busy}
+              className="flex-1 py-2 rounded-xl text-sm font-semibold bg-[var(--brand-primary)] text-white disabled:opacity-50 flex items-center justify-center gap-1.5"
+            >
+              <Camera className="h-4 w-4" /> Capture
+            </button>
+            <button
+              type="button"
+              onClick={cancel}
+              className="px-4 py-2 rounded-xl text-sm bg-gray-100 text-gray-600 flex items-center gap-1.5"
+            >
+              <X className="h-3.5 w-3.5" /> Cancel
+            </button>
+          </div>
+        </div>
+      ) : key ? (
         // Confirmed state — mirrors the other media fields. Retake re-opens the CAMERA
         // (never a file dialog).
         <div className="space-y-1">
@@ -1134,35 +1166,26 @@ function CameraField({
               saved without location — Retake to add it
             </p>
           ) : null}
-        </div>
-      ) : live ? (
-        <div className="space-y-2">
-          <video
-            ref={videoRef}
-            autoPlay
-            playsInline
-            muted
-            aria-label={field.label}
-            className="w-full rounded-xl bg-black aspect-[3/4] object-cover"
-          />
-          <div className="flex gap-2">
-            <button
-              type="button"
-              onClick={capture}
+          {/* Retake refused → the same camera error panel; Cancel keeps the captured photo. */}
+          {camErr && (
+            <CameraErrorPanel
+              kind={camErr}
+              onRetry={() => void openCamera()}
               disabled={busy}
-              className="flex-1 py-2 rounded-xl text-sm font-semibold bg-[var(--brand-primary)] text-white disabled:opacity-50 flex items-center justify-center gap-1.5"
-            >
-              <Camera className="h-4 w-4" /> Capture
-            </button>
-            <button
-              type="button"
-              onClick={cancel}
-              className="px-4 py-2 rounded-xl text-sm bg-gray-100 text-gray-600 flex items-center gap-1.5"
-            >
-              <X className="h-3.5 w-3.5" /> Cancel
-            </button>
-          </div>
+              actionLabel="Retake"
+              testIdPrefix={`scheme-camera-${field.id}`}
+              secondaryAction={{ label: 'Cancel — keep the captured photo', onClick: () => setCamErr(null) }}
+            />
+          )}
         </div>
+      ) : camErr ? (
+        <CameraErrorPanel
+          kind={camErr}
+          onRetry={() => void openCamera()}
+          disabled={busy}
+          actionLabel="Capture photo"
+          testIdPrefix={`scheme-camera-${field.id}`}
+        />
       ) : error ? (
         <div className="space-y-2">
           <p className="text-xs text-red-600 flex items-start gap-1.5 bg-red-50 border border-red-200 rounded-xl px-3 py-2.5">
@@ -1244,7 +1267,8 @@ function UpiQrScanField({
 
   const [live, setLive] = useState(false);
   const [opening, setOpening] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  // Why the camera could not open (shared classification) → the shared camera error panel.
+  const [camErr, setCamErr] = useState<CameraErrorKind | null>(null);
 
   // The stored value is the extracted VPA string (never an object key).
   const vpa = typeof values[field.id] === 'string' ? (values[field.id] as string) : '';
@@ -1272,9 +1296,10 @@ function UpiQrScanField({
 
   const openCamera = useCallback(async () => {
     if (openingRef.current || live) return;
-    setError(null);
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      setError('Camera access is required to scan the QR — allow the camera and try again.');
+    markCameraUserAction(`scheme-qr-${field.id}`); // only reached from a tap (Scan / Rescan / Retry)
+    setCamErr(null);
+    if (!hasCameraApi()) {
+      setCamErr('notfound');
       return;
     }
     openingRef.current = true;
@@ -1288,17 +1313,13 @@ function UpiQrScanField({
       streamRef.current = stream;
       setLive(true);
     } catch (e) {
-      const name = (e as DOMException)?.name;
-      if (name === 'NotFoundError' || name === 'DevicesNotFoundError' || name === 'OverconstrainedError') {
-        setError('No camera found.');
-      } else {
-        setError('Camera access is required to scan the QR — allow the camera and try again.');
-      }
+      // Shared classification: denied → step-by-step guide; busy / no camera → short messages.
+      setCamErr(classifyCameraError(e));
     } finally {
       openingRef.current = false;
       setOpening(false);
     }
-  }, [live, stopStream]);
+  }, [live, stopStream, field.id]);
 
   // Poll frames while live: draw video → canvas → jsqr decode → parseUpiFromQr. On a valid
   // VPA, store the STRING and stop the camera. An invalid / non-UPI QR is ignored (keep
@@ -1368,20 +1389,16 @@ function UpiQrScanField({
             <X className="h-3.5 w-3.5" /> Cancel
           </button>
         </div>
-      ) : error ? (
-        <div className="space-y-2">
-          <p className="text-xs text-red-600 flex items-start gap-1.5 bg-red-50 border border-red-200 rounded-xl px-3 py-2.5">
-            <AlertCircle className="h-3.5 w-3.5 text-red-500 shrink-0 mt-0.5" />
-            {error}
-          </p>
-          <button
-            type="button"
-            onClick={openCamera}
-            className="w-full flex items-center justify-center gap-2 py-2.5 border-2 border-dashed border-gray-200 rounded-xl text-sm text-gray-500 hover:border-[var(--brand-primary)] hover:text-[var(--brand-primary)] transition-colors"
-          >
-            <QrCode className="h-4 w-4" /> Retry
-          </button>
-        </div>
+      ) : camErr ? (
+        <CameraErrorPanel
+          kind={camErr}
+          onRetry={() => void openCamera()}
+          disabled={opening}
+          actionLabel={vpa ? 'Rescan' : 'Scan UPI QR'}
+          testIdPrefix={`scheme-qr-${field.id}`}
+          // A refused Rescan must not strand the rep: Cancel returns to the UPI ID already scanned.
+          secondaryAction={vpa ? { label: 'Cancel — keep the scanned UPI ID', onClick: () => setCamErr(null) } : undefined}
+        />
       ) : vpa ? (
         // Confirmed — the extracted VPA shown read-only; Rescan re-opens the camera and
         // keeps this value until a NEW decode succeeds (or is cleared on a fresh scan).

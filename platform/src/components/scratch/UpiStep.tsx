@@ -7,12 +7,15 @@
  * Two SEPARATE checkboxes (owner decision, plan §2 "Outlet page"): (1) T&C, (2) consent that the reward is paid to
  * this UPI ID. Each has its own id/label (the old app shared one id between two boxes). Submit needs BOTH; the API
  * receives `acceptTerms` from box 1 and `acceptConsent` from box 2.
- * Every failure is shown in a role="alert" box — camera refusals included (never silent). An old error is cleared as
+ * Every failure is shown (never silent): camera refusals via the shared CameraErrorPanel (a step-by-step "camera is
+ * blocked" guide that takes focus; busy / no-camera as a role="alert" box), everything else in a role="alert" box. An old error is cleared as
  * soon as the outlet changes its input or a scan succeeds (UI/UX audit), and a disabled submit always says why.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { isValidUpiId, parseUpiFromQr } from '@/lib/upi-utils';
 import type { PublicUpi } from './scratch-public-api';
+import { CameraErrorPanel } from '@/components/camera/CameraErrorPanel';
+import { classifyCameraError, hasCameraApi, markCameraUserAction, type CameraErrorKind } from '@/lib/camera-guide';
 
 export interface UpiSubmit {
   upiId?: string;
@@ -46,6 +49,8 @@ export function UpiStep({
   const [localError, setLocalError] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
+  /** Why the camera could not start (shared classification) — shown via the shared camera error panel. */
+  const [camKind, setCamKind] = useState<CameraErrorKind | null>(null);
 
   const onEditRef = useRef(onEdit);
   onEditRef.current = onEdit;
@@ -60,6 +65,14 @@ export function UpiStep({
   const streamRef = useRef<MediaStream | null>(null);
   const scanGen = useRef(0);
 
+  /** Scan / Retry tap: clear old messages, note the user action (focus may move to the guide), start scanning. */
+  const startScan = () => {
+    setCameraError(null);
+    setCamKind(null);
+    markCameraUserAction('sc-camera');
+    setScanning(true);
+  };
+
   const stopCamera = useCallback(() => {
     scanGen.current++;
     streamRef.current?.getTracks().forEach((t) => t.stop());
@@ -73,9 +86,20 @@ export function UpiStep({
     const current = () => scanGen.current === gen;
     let timer: ReturnType<typeof setInterval> | undefined;
     (async () => {
+      let stream: MediaStream;
       try {
-        if (!navigator.mediaDevices?.getUserMedia) throw new Error('no camera API');
-        const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+        if (!hasCameraApi()) throw new Error('no camera API');
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+      } catch (err) {
+        // Shared classification → the shared camera error panel (step-by-step guide when blocked). Typing the UPI ID
+        // below stays available.
+        if (current()) {
+          setCamKind(classifyCameraError(err));
+          setScanning(false);
+        }
+        return;
+      }
+      try {
         if (!current()) {
           stream.getTracks().forEach((t) => t.stop());
           return;
@@ -105,6 +129,7 @@ export function UpiStep({
               setConfirm(vpa);
               setMethod('QR');
               setCameraError(null);
+              setCamKind(null);
               edited();
               stopCamera();
             } else {
@@ -114,7 +139,8 @@ export function UpiStep({
         }, 300);
       } catch {
         if (current()) {
-          setCameraError('The camera could not start. Allow camera access in your browser, or type your UPI ID below.');
+          // The camera opened but the preview failed to start (not a permission problem — that is handled above).
+          setCameraError('The camera could not start. Tap Scan UPI QR code to try again, or type your UPI ID below.');
           setScanning(false);
         }
       }
@@ -171,10 +197,7 @@ export function UpiStep({
           {!scanning ? (
             <button
               type="button"
-              onClick={() => {
-                setCameraError(null);
-                setScanning(true);
-              }}
+              onClick={startScan}
               className="h-12 w-full rounded-lg border-2 border-purple-600 font-semibold text-purple-700"
             >
               <span aria-hidden="true">📷</span> {upiId && method === 'QR' ? 'Re-scan UPI QR code' : 'Scan UPI QR code'}
@@ -189,6 +212,18 @@ export function UpiStep({
                 Stop scanning
               </button>
             </div>
+          )}
+          {!scanning && camKind && (
+            <CameraErrorPanel
+              kind={camKind}
+              onRetry={startScan}
+              actionLabel={upiId && method === 'QR' ? 'Re-scan UPI QR code' : 'Scan UPI QR code'}
+              testIdPrefix="sc-camera"
+              footer="Or type your UPI ID below."
+              // The public microsite has no tenant brand colour — use the scratch purple.
+              retryClassName="bg-purple-700 hover:bg-purple-800"
+              linkClassName="text-purple-700"
+            />
           )}
           {cameraError && (
             <p role="alert" className="rounded-md bg-amber-50 p-2 text-sm text-amber-800">
@@ -214,6 +249,7 @@ export function UpiStep({
                 setUpiId(e.target.value);
                 setMethod('MANUAL');
                 setCameraError(null);
+                setCamKind(null);
                 edited();
               }}
               className="h-12 w-full rounded-lg border border-gray-300 px-3"

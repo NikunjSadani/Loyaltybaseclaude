@@ -25,6 +25,8 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, Camera, Loader2, RefreshCw } from 'lucide-react';
+import { CameraErrorPanel } from '@/components/camera/CameraErrorPanel';
+import { classifyCameraError, markCameraUserAction, type CameraErrorKind } from '@/lib/camera-guide';
 
 export interface CameraCaptureProps {
   /** Called with the captured JPEG File (one per shutter press). */
@@ -38,7 +40,7 @@ export interface CameraCaptureProps {
   'aria-label'?: string;
 }
 
-type CamError = 'denied' | 'notfound' | 'busy' | null;
+type CamError = CameraErrorKind | null;
 
 /**
  * Module-level single-active-camera lock. Holds the `release` of the currently-open
@@ -58,6 +60,8 @@ export function CameraCapture({
   testIdPrefix,
   'aria-label': ariaLabel,
 }: CameraCaptureProps) {
+  // Focus key for the blocked-camera guide (also its data-testid prefix).
+  const guideKey = testIdPrefix ?? 'camera';
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const previewUrlRef = useRef<string | null>(null);
@@ -138,17 +142,9 @@ export function CameraCapture({
         }
       } catch (err) {
         if (!active) return;
-        const name = (err as { name?: string } | null)?.name;
-        // NotReadableError / TrackStartError / AbortError → the device is busy (held by another
-        // photo/app), NOT a permission problem. NotFoundError / OverconstrainedError → no usable
-        // camera. Everything else (NotAllowedError / SecurityError / dismissed) → access denied.
-        setError(
-          name === 'NotReadableError' || name === 'TrackStartError' || name === 'AbortError'
-            ? 'busy'
-            : name === 'NotFoundError' || name === 'OverconstrainedError'
-              ? 'notfound'
-              : 'denied',
-        );
+        // Shared classification (lib/camera-guide): busy (held by another photo/app) / notfound (no usable camera) /
+        // denied (NotAllowedError / SecurityError / dismissed) — the same rules as every other in-app camera.
+        setError(classifyCameraError(err));
       } finally {
         if (active) setStarting(false);
       }
@@ -167,11 +163,13 @@ export function CameraCapture({
   const openCamera = useCallback(() => {
     if (activeRelease && activeRelease !== releaseRef.current) activeRelease();
     activeRelease = releaseRef.current;
+    // Only reached from a tap (Open camera / Retake / Retry) → a refusal may move focus to this field's guide.
+    markCameraUserAction(guideKey);
     setCaptureError(null);
     setError(null);
     setCaptured(false);
     setOpened(true);
-  }, []);
+  }, [guideKey]);
 
   const handleCapture = useCallback(() => {
     const video = videoRef.current;
@@ -271,35 +269,18 @@ export function CameraCapture({
   }
 
   // ── Error states (no gallery fallback — camera is the only path) ──────────────
+  // 'denied' (NotAllowedError / SecurityError) → the step-by-step two-level guide; 'busy' / 'notfound' → their own
+  // short messages. All via the shared CameraErrorPanel; every Retry re-runs getUserMedia via the same retry bump.
+  // ('notfound' may be a missing device OR an insecure/unsupported context — Retry is harmless, often a WebView gate.)
   if (error) {
-    const message =
-      error === 'denied'
-        ? 'Camera access is required — allow camera permission and retry.'
-        : error === 'busy'
-          ? 'The camera is in use by another photo or app — finish or close that one, then retry.'
-          : 'No camera is available on this device or browser.';
-    // 'denied' and 'busy' are recoverable (retry); 'notfound' may be a missing device OR an
-    // insecure/unsupported context — still offer Retry (it's harmless and often a WebView gate).
     return (
-      <div
-        className="space-y-2 rounded-xl border border-red-200 bg-red-50 px-3 py-3"
-        data-testid={tid(testIdPrefix, 'error')}
-        role="alert"
-      >
-        <p className="flex items-start gap-1.5 text-xs text-red-700">
-          <AlertCircle className="h-3.5 w-3.5 shrink-0 text-red-500 mt-0.5" />
-          {message}
-        </p>
-        <button
-          type="button"
-          onClick={handleRetry}
-          disabled={disabled}
-          data-testid={tid(testIdPrefix, 'retry')}
-          className="w-full flex items-center justify-center gap-2 py-2 rounded-xl bg-[var(--brand-primary)] text-white text-sm font-medium hover:bg-[var(--brand-primary-dark)] disabled:opacity-50 transition-colors"
-        >
-          <RefreshCw className="h-4 w-4" /> Retry
-        </button>
-      </div>
+      <CameraErrorPanel
+        kind={error}
+        onRetry={handleRetry}
+        disabled={disabled}
+        actionLabel="Open camera"
+        testIdPrefix={guideKey}
+      />
     );
   }
 

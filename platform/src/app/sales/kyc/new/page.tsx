@@ -13,6 +13,8 @@ import {
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { BankOrUpiSection, type PaymentMode, type UpiCaptureMethod } from '@/components/bank-or-upi-section';
+import { CameraErrorPanel } from '@/components/camera/CameraErrorPanel';
+import { classifyCameraError, hasCameraApi, markCameraUserAction, type CameraErrorKind } from '@/lib/camera-guide';
 import { SearchableSelect } from '@/components/ui/searchable-select';
 import { allowedPaymentModes, type OutletPaymentType } from '@/lib/payment-type';
 import { decidePayoutRail, isPayoutFieldEditable, type PayoutRailContext } from '@/lib/payout-rail';
@@ -499,7 +501,9 @@ export default function NewKYCPage() {
   /* Camera */
   const [cameraDocKey, setCameraDocKey] = useState<'ownerPhoto' | 'storeBoardPhoto' | null>(null);
   const [cameraFacing, setCameraFacing] = useState<'user' | 'environment'>('environment');
-  const [cameraErr,    setCameraErr]    = useState('');
+  const [cameraErr,    setCameraErr]    = useState<CameraErrorKind | null>(null);
+  // Bumped by the camera error panel's Retry to re-run the open effect (same doc + facing).
+  const [cameraRetry,  setCameraRetry]  = useState(0);
   const [capturing,    setCapturing]    = useState(false);
   const videoRef  = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -1340,15 +1344,20 @@ export default function NewKYCPage() {
 
   /* ── Camera stream ── */
   useEffect(() => {
-    if (!cameraDocKey) {
+    // ONE live stream at a time: stop whatever the previous run opened before opening another (a Flip / Retry /
+    // doc change re-runs this effect — leaving the old stream live kept the camera light on and made the next
+    // getUserMedia fail as "busy").
+    const stopLive = () => {
       streamRef.current?.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
-      return;
-    }
-    setCameraErr('');
+    };
+    stopLive();
+    if (!cameraDocKey) return;
+    setCameraErr(null);
     let active = true;
     (async () => {
       try {
+        if (!hasCameraApi()) throw new Error('no camera API');
         const stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: cameraFacing, width: { ideal: 1920 }, height: { ideal: 1080 } },
           audio: false,
@@ -1356,12 +1365,13 @@ export default function NewKYCPage() {
         if (!active) { stream.getTracks().forEach((t) => t.stop()); return; }
         streamRef.current = stream;
         if (videoRef.current) { videoRef.current.srcObject = stream; videoRef.current.play().catch(() => {}); }
-      } catch {
-        if (active) setCameraErr('Camera access denied or unavailable.');
+      } catch (err) {
+        // Shared classification: denied → the step-by-step camera guide; busy / no camera → short messages.
+        if (active) setCameraErr(classifyCameraError(err));
       }
     })();
-    return () => { active = false; };
-  }, [cameraDocKey, cameraFacing]);
+    return () => { active = false; stopLive(); };
+  }, [cameraDocKey, cameraFacing, cameraRetry]);
 
   /* ── Helpers ── */
   const set = (key: keyof typeof form) =>
@@ -1445,9 +1455,10 @@ export default function NewKYCPage() {
   };
 
   /* ── Camera helpers ── */
-  const openCamera  = (docKey: 'ownerPhoto' | 'storeBoardPhoto', facing: 'user' | 'environment') => { setCameraFacing(facing); setCameraDocKey(docKey); };
-  const closeCamera = () => { streamRef.current?.getTracks().forEach((t) => t.stop()); streamRef.current = null; setCameraDocKey(null); setCameraErr(''); };
-  const flipCamera  = () => setCameraFacing((f) => (f === 'user' ? 'environment' : 'user'));
+  const openCamera  = (docKey: 'ownerPhoto' | 'storeBoardPhoto', facing: 'user' | 'environment') => { markCameraUserAction('kyc-camera'); setCameraFacing(facing); setCameraDocKey(docKey); };
+  const closeCamera = () => { streamRef.current?.getTracks().forEach((t) => t.stop()); streamRef.current = null; setCameraDocKey(null); setCameraErr(null); };
+  const retryCamera = () => { markCameraUserAction('kyc-camera'); setCameraErr(null); setCameraRetry((n) => n + 1); };
+  const flipCamera  = () => { markCameraUserAction('kyc-camera'); setCameraFacing((f) => (f === 'user' ? 'environment' : 'user')); };
 
   const capturePhoto = () => {
     if (!videoRef.current || !cameraDocKey) return;
@@ -3524,11 +3535,12 @@ export default function NewKYCPage() {
           </div>
           <div className="flex-1 relative overflow-hidden bg-black flex items-center justify-center">
             {cameraErr ? (
-              <div className="flex flex-col items-center gap-3 px-8 text-center">
-                <AlertCircle className="h-10 w-10 text-red-400" />
-                <p className="text-sm text-white font-semibold">Camera unavailable</p>
-                <p className="text-xs text-gray-400 leading-relaxed">{cameraErr}</p>
-                <button onClick={closeCamera} className="mt-2 px-4 py-2 bg-white/10 text-white text-sm rounded-xl hover:bg-white/20 transition-colors">Close</button>
+              // Scrolls inside the full-screen overlay so the whole guide fits a 375px phone.
+              <div className="absolute inset-0 overflow-y-auto px-4 py-4" data-testid="kyc-camera-error-wrap">
+                <div className="mx-auto max-w-md space-y-3">
+                  <CameraErrorPanel kind={cameraErr} onRetry={retryCamera} testIdPrefix="kyc-camera" actionLabel="Tap to open camera" />
+                  <button onClick={closeCamera} className="w-full px-4 py-2.5 bg-white/10 text-white text-sm rounded-xl hover:bg-white/20 transition-colors">Close</button>
+                </div>
               </div>
             ) : (
               <video ref={videoRef} autoPlay playsInline muted aria-label="Camera preview" className="w-full h-full object-cover"
