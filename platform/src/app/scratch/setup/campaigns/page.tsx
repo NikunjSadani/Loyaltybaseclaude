@@ -24,6 +24,8 @@ import { CampaignForm } from './_components/campaign-form';
 import { liveStateBadgeVariant, ProblemList, SuccessNote } from './_components/setup-ui';
 import { useRefreshScratchMe } from '@/lib/scratch/me';
 
+const countOf = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString('en-IN')} ${n === 1 ? one : many}`;
+
 export default function ScratchCampaignsPage() {
   const [rows, setRows] = useState<ScratchCampaignListItem[] | null>(null);
   const [loadError, setLoadError] = useState<string[]>([]);
@@ -114,8 +116,8 @@ export default function ScratchCampaignsPage() {
                       {c.name} <span className="text-gray-400">· {c.code}</span>
                     </p>
                     <p className="text-sm text-gray-500">
-                      {istHumanDate(c.startsAt)} to {istHumanDate(c.endsAt)} (IST) · {c.clubCount.toLocaleString('en-IN')} club(s) ·{' '}
-                      {c.cardCount.toLocaleString('en-IN')} card(s)
+                      {istHumanDate(c.startsAt)} to {istHumanDate(c.endsAt)} (IST) · {countOf(c.clubCount, 'club')} ·{' '}
+                      {countOf(c.cardCount, 'card')}
                     </p>
                   </div>
                   <div className="flex items-center gap-2">

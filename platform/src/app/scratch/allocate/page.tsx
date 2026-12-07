@@ -1,70 +1,75 @@
 'use client';
 
 /**
- * /scratch/allocate — allocate / retrieve scratch cards down the hierarchy (WP-W4, design §4.6, §7.1).
+ * /scratch/allocate — "Allocate/Retrieve Cards" (WP-W4, design §4.6, §7.1), rebuilt to the OLD app's layout and wording
+ * with the new portal's safety kept ("best of both worlds", owner 2026-12-07).
  *
- * Roles (nav + backend): SALES (any rung — someone with no team simply has nobody to pick), CLIENT_ADMIN and
- * assumed GIFSY_ADMIN (pool operators). MIS_USER can open it read-only (balances only). The backend re-checks
- * everything: downline scope, self-allocation, removed / inactive targets, stock, closed campaign (OQ-14).
+ * Roles (nav + backend): SALES (any rung — they move cards they hold to ANYONE below them and take cards back from anyone
+ * below), CLIENT_ADMIN and assumed GIFSY_ADMIN (pool operators — allocate from the pool to any live sales user).
+ * MIS_USER opens it read-only (balances + overview, no Card Management). The backend re-checks everything: downline
+ * scope, self-allocation, removed / inactive targets, stock, closed campaign (OQ-14).
  *
- * - "All clubs" table at the top: the caller's figures for EVERY club at once (pool holders: In pool + Given to team;
- *   sales: In hand / Given to team / Redeemed by you / Redeemed by your team) — the old app's at-a-glance view.
- * - Balances for the chosen club (Received / Given to team / In hand / Redeemed by you|them / Redeemed by your|their team)
- *   for the caller and the team — ONE word per concept, same as the all-clubs table and Summary ("In hand", "Given to
- *   team", "Redeemed by …"). Plus "Redeemed %" per team member ((self + team redeemed) ÷ received; "—" when nothing
- *   received; floored, "<1%" when above 0 but under 1, so "100%" only when fully redeemed).
- * - Campaign: the ONE portal choice (usePageCampaign). Inside the /scratch shell the header switch carries it and this
- *   page shows no picker of its own; rendered outside the shell (ScratchHeaderCampaignContext false) it shows a select.
- * - Warning (old app): redeemed cards are used up even if the company later rejects; retrieve only takes back cards
- *   not yet given to an outlet. "Held" is shown as "In hand" (labels only — data keys stay `held`).
- * - "Cards held by removed users" (M3) with a one-click Retrieve per row.
- * - Retrieve shows the server's preview first: exactly which levels' counts drop (OQ-2′ / OQ-13).
- * - Every refusal is shown with the server's own wording (never swallowed). After close, a banner and no forms.
- * Built from components/ui (D24 restyle via the shell's `.scratch-theme`).
+ * Order (old screen):
+ *  0. Warning at the top (old text): a redeemed card is used up whatever the approval outcome.
+ *  1. "My Card Balance" — every club in one table. Sales: Received · Allocated · Self Redeemed · Total Redeemed ·
+ *     Available to Allocate. Pool viewers (HO / Gifsy / MIS): "Card Balance — campaign pool" with Total cards ·
+ *     Allocated · Total Redeemed · Available to Allocate; "—" when the server sent no figure (never a made-up 0).
+ *  2. "Card Management" — Operation (+ Allocate / − Retrieve), "Allocation to" (role filter = levels below), "Which HQ
+ *     (Filter by)" (managers above that role, tick boxes narrow the list), "Employee HQ" ("ERP ID – Name"), Club
+ *     ("Classic (12 available)"), Number of Cards, one full-width button. Kept from the new app: confirm dialog (retrieve
+ *     shows the server's own preview of which levels drop), idempotency keys, the server's wording on refusals, a
+ *     separate "removed users holding cards" retrieval, the dashboard deep link `?retrieveFrom=` (opens Retrieve with the
+ *     person and club chosen), in-place refresh after a move (the success message stays) + the portal's /scratch/me.
+ *  3. "Card Distribution Overview" — the all-clubs expandable tree (CardDistributionTree).
  *
- * UI/UX audit: after a move the balances refresh IN PLACE (no loading screen, nothing unmounts), so the success
- * message stays; a finished retrieval clears the person it was pre-filled with. Deep link from the dashboard:
- * `?campaign=…&club=…&retrieveFrom=<salesUserId>` opens Retrieve with that person (and club) chosen.
+ * Campaign: the ONE portal choice (usePageCampaign). Inside the /scratch shell the header switch carries it and this page
+ * shows no picker of its own; rendered outside the shell (ScratchHeaderCampaignContext false) it shows a select.
  */
 
 import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 
-import { AlertTriangle, CheckCircle2, Info, Loader2, Lock, UserX } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Filter, Loader2, Lock, Search, UserX } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Modal } from '@/components/ui/modal';
-import { Tabs } from '@/components/ui/tabs';
-import { DataTable, type Column } from '@/components/ui/data-table';
 import { SearchableSelect } from '@/components/ui/searchable-select';
 import {
-  allocateTargets,
   availableToAllocate,
   balanceOf,
   countProblem,
   newRequestKey,
-  retrieveSources,
   scratchAllocationApi,
   type ScratchAllocationCampaign,
   type ScratchMoveResult,
   type ScratchRetrievalPreview,
+  type ScratchTeamPerson,
   type ScratchTeamView,
 } from '@/lib/scratch/allocation';
 import { LIVE_STATE_LABEL } from '@/lib/scratch/setup';
-import { choosePortalCampaign } from '@/lib/scratch/me';
+import { choosePortalCampaign, useRefreshScratchMe } from '@/lib/scratch/me';
 import { CampaignFallbackNote, usePageCampaign } from '../_components/scratch-shared';
 import { ScratchHeaderCampaignContext } from '../_components/scratch-campaign-switch';
+import { CardDistributionTree } from './_components/distribution-tree';
 
 type Load<T> = { status: 'loading' } | { status: 'error'; message: string } | { status: 'ready'; data: T };
+type Op = 'allocate' | 'retrieve';
+/** A request to open Retrieve with a person (and club) chosen — `n` changes on every request so a repeat re-applies. */
+interface RetrievePrefill {
+  id: string;
+  club: string;
+  n: number;
+  /** From the removed-users list: bring Card Management into view and move focus there. */
+  focus: boolean;
+}
 
 function ErrorBox({ message, onRetry }: { message: string; onRetry?: () => void }) {
   return (
     <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 flex items-start gap-2">
       <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
-      <div className="flex-1">{message}</div>
+      <div className="flex-1 min-w-0 break-words">{message}</div>
       {onRetry && (
-        <Button size="sm" variant="outline" onClick={onRetry}>
+        <Button size="sm" variant="outline" onClick={onRetry} className="min-h-11 sm:min-h-0">
           Retry
         </Button>
       )}
@@ -73,50 +78,30 @@ function ErrorBox({ message, onRetry }: { message: string; onRetry?: () => void 
 }
 
 function SuccessBox({ result }: { result: ScratchMoveResult }) {
+  const ref = useRef<HTMLDivElement>(null);
+  // Move focus to the result so keyboard / screen-reader users land on it after the dialog closes.
+  useEffect(() => {
+    ref.current?.focus();
+  }, [result]);
   return (
-    <div role="status" className="rounded-lg border border-green-200 bg-green-50 px-4 py-3 text-sm text-green-800">
+    <div
+      ref={ref}
+      tabIndex={-1}
+      role="status"
+      data-testid="move-success"
+      className="rounded-lg border border-green-200 bg-green-50 px-4 py-3 text-sm text-green-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-green-400"
+    >
       <div className="flex items-start gap-2">
         <CheckCircle2 className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
-        <span>{result.message}</span>
+        <span className="min-w-0 break-words">{result.message}</span>
       </div>
       {result.kind === 'RETRIEVE' && result.levelsDropped.length > 0 && (
-        <p className="mt-1 ml-6 text-green-900">
+        <p className="mt-1 ml-6 text-green-900 break-words">
           Counts reduced: {result.levelsDropped.map((l) => `${l.person.name}${l.person.removed ? ' (removed)' : ''} −${l.count}`).join(', ')}
         </p>
       )}
     </div>
   );
-}
-
-interface BalanceRow extends Record<string, unknown> {
-  id: string;
-  name: string;
-  level: string;
-  reportsTo: string;
-  received: number;
-  allocated: number;
-  held: number;
-  selfRedeemed: number;
-  teamRedeemed: number;
-  /** (selfRedeemed + teamRedeemed) ÷ received × 100 (unrounded), or null when nothing was received. */
-  redeemedPct: number | null;
-  status: string;
-}
-
-/** Redeemed % for one member and club: (self + team redeemed) ÷ received × 100, unrounded; null when received is 0 (shown "—"). */
-function redeemedPercent(b: { received: number; selfRedeemed: number; teamRedeemed: number }): number | null {
-  if (!b.received || b.received <= 0) return null;
-  return ((b.selfRedeemed + b.teamRedeemed) / b.received) * 100;
-}
-
-/**
- * Shown text for a Redeemed % value: floored (so 99.6% never reads "100%" — 100% only when fully redeemed), "<1%" when
- * above 0 but under 1 (never a misleading "0%"), "—" when nothing was received.
- */
-function formatRedeemedPct(v: number | null | undefined): string {
-  if (v === null || v === undefined || !Number.isFinite(v)) return '—';
-  if (v > 0 && v < 1) return '<1%';
-  return `${Math.floor(v)}%`;
 }
 
 /** Indian digit grouping for every count shown (12,34,567). */
@@ -132,28 +117,33 @@ function readDeepLink(): { campaign: string; club: string; retrieveFrom: string 
   }
 }
 
-const BALANCE_COLUMNS: Column<BalanceRow>[] = [
-  { key: 'name', header: 'Name', sortable: true },
-  { key: 'level', header: 'Level' },
-  { key: 'reportsTo', header: 'Reports to' },
-  { key: 'received', header: 'Received', className: 'text-right', headerClassName: 'text-right', render: (v) => inr(v) },
-  { key: 'allocated', header: 'Given to team', className: 'text-right', headerClassName: 'text-right', render: (v) => inr(v) },
-  { key: 'held', header: 'In hand', className: 'text-right font-semibold', headerClassName: 'text-right', render: (v) => inr(v) },
-  { key: 'selfRedeemed', header: 'Redeemed by them', className: 'text-right', headerClassName: 'text-right', render: (v) => inr(v) },
-  { key: 'teamRedeemed', header: 'Redeemed by their team', className: 'text-right', headerClassName: 'text-right', render: (v) => inr(v) },
-  {
-    key: 'redeemedPct',
-    header: 'Redeemed %',
-    className: 'text-right',
-    headerClassName: 'text-right',
-    render: (v) => (v === null || v === undefined ? <span title="No cards received yet">—</span> : formatRedeemedPct(v as number)),
-  },
-  {
-    key: 'status',
-    header: '',
-    render: (v) => (v ? <Badge variant={v === 'Removed' ? 'danger' : 'warning'}>{String(v)}</Badge> : null),
-  },
-];
+/** "ERP ID – Name" (the old app's picker wording). */
+function erpLabel(p: Pick<ScratchTeamPerson, 'employeeCode' | 'name'>): string {
+  return `${p.employeeCode || 'N/A'} – ${p.name}`;
+}
+
+/** Picker labels must be unique (the picker works on text) — a clash gets the level, then the id, appended. */
+function labelled(people: ScratchTeamPerson[], suffix = ''): { label: string; person: ScratchTeamPerson }[] {
+  const seen = new Set<string>();
+  return people.map((p) => {
+    let label = `${erpLabel(p)}${suffix}`;
+    if (seen.has(label) && p.levelName) label = `${erpLabel(p)} (${p.levelName})${suffix}`;
+    if (seen.has(label)) label = `${erpLabel(p)} [${p.id}]${suffix}`;
+    seen.add(label);
+    return { label, person: p };
+  });
+}
+
+/** The level a person sits at, as a filter key + readable name (code shown too when it adds something). */
+function levelKey(p: ScratchTeamPerson): string | null {
+  return p.levelCode ?? p.levelName ?? null;
+}
+function levelText(p: Pick<ScratchTeamPerson, 'levelName' | 'levelCode'>): string {
+  if (p.levelName && p.levelCode && p.levelName.toUpperCase() !== p.levelCode.toUpperCase()) return `${p.levelName} (${p.levelCode})`;
+  return p.levelName ?? p.levelCode ?? '';
+}
+
+const holdsAny = (p: ScratchTeamPerson) => Object.values(p.balances ?? {}).some((b) => b.held > 0);
 
 export default function ScratchAllocatePage() {
   const [campaigns, setCampaigns] = useState<Load<ScratchAllocationCampaign[]>>({ status: 'loading' });
@@ -163,12 +153,12 @@ export default function ScratchAllocatePage() {
   const campaignId = page.id;
   // Inside the /scratch shell the header switch is the ONE picker — no second one here (same rule as WithScratchCampaign).
   const headerHasChoice = useContext(ScratchHeaderCampaignContext);
+  const refreshMe = useRefreshScratchMe();
   const [team, setTeam] = useState<Load<ScratchTeamView>>({ status: 'loading' });
-  const [clubId, setClubId] = useState('');
-  const [tab, setTab] = useState<'allocate' | 'retrieve'>('allocate');
-  // Retrieve prefill from the removed-users tile or the dashboard deep link.
-  const [retrieveFrom, setRetrieveFrom] = useState<{ id: string; n: number }>({ id: '', n: 0 });
-  const setRetrieveFromId = (id: string) => setRetrieveFrom((r) => ({ id, n: r.n + 1 }));
+  // Retrieve prefill from the removed-users list or the dashboard deep link.
+  const [prefill, setPrefill] = useState<RetrievePrefill>({ id: '', club: '', n: 0, focus: false });
+  /** Why a deep-link retrieve was not applied (other campaign / closed / view only) — said on screen, never dropped silently. */
+  const [linkNote, setLinkNote] = useState<string | null>(null);
   const deepLink = useRef<{ campaign: string; club: string; retrieveFrom: string } | null>(null);
   const teamSeq = useRef(0);
   /** A balance refresh failed after a move — the last good balances stay on screen, with this message. */
@@ -199,15 +189,20 @@ export default function ScratchAllocatePage() {
     }
     setTeam({ status: 'ready', data: r.data });
     const link = deepLink.current;
-    setClubId((cur) => {
-      if (link?.club && r.data.clubs.some((c) => c.id === link.club)) return link.club;
-      return r.data.clubs.some((c) => c.id === cur) ? cur : r.data.clubs[0]?.id ?? '';
-    });
+    deepLink.current = null; // consumed by the first team that loads — a Retry / refresh never re-applies it
     if (link?.retrieveFrom) {
-      setRetrieveFrom((cur) => ({ id: link.retrieveFrom, n: cur.n + 1 }));
-      setTab('retrieve');
+      // Only for the campaign the link was made for: a header switch during the first load must not hand the
+      // prefill to another campaign's team.
+      if (link.campaign && link.campaign !== r.data.campaign.id) {
+        setLinkNote('The retrieve link was for a different campaign, so nobody was chosen to take cards back from.');
+      } else if (!r.data.campaign.live) {
+        setLinkNote('Cards cannot be retrieved from the link because this campaign is closed.');
+      } else if (r.data.actor.kind === 'READ') {
+        setLinkNote('View only — cards cannot be retrieved from this account.');
+      } else {
+        setPrefill((cur) => ({ id: link.retrieveFrom, club: link.club, n: cur.n + 1, focus: false }));
+      }
     }
-    deepLink.current = null; // applied once
   }, []);
 
   useEffect(() => {
@@ -220,7 +215,10 @@ export default function ScratchAllocatePage() {
   // A campaign switch (header) drops a pending retrieve prefill — it belonged to the other campaign.
   const shownCampaign = useRef('');
   useEffect(() => {
-    if (shownCampaign.current && shownCampaign.current !== campaignId) setRetrieveFrom((r) => ({ id: '', n: r.n + 1 }));
+    if (shownCampaign.current && shownCampaign.current !== campaignId) {
+      setPrefill((r) => ({ id: '', club: '', n: r.n + 1, focus: false }));
+      setLinkNote(null);
+    }
     shownCampaign.current = campaignId;
   }, [campaignId]);
 
@@ -237,7 +235,7 @@ export default function ScratchAllocatePage() {
     return (
       <Card>
         <CardHeader>
-          <CardTitle>Allocate cards</CardTitle>
+          <CardTitle>Allocate/Retrieve Cards</CardTitle>
           <CardDescription>There is no scratch-card campaign for this brand yet.</CardDescription>
         </CardHeader>
       </Card>
@@ -245,11 +243,11 @@ export default function ScratchAllocatePage() {
   }
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 min-w-0">
       <div className="flex flex-wrap items-end gap-3">
-        <div>
-          <h1 className="text-xl font-semibold text-gray-900">Allocate cards</h1>
-          <p className="text-sm text-gray-500">Hand cards down to your team or take them back.</p>
+        <div className="min-w-0">
+          <h1 className="text-xl font-semibold text-gray-900">Allocate/Retrieve Cards</h1>
+          <p className="text-sm text-gray-500">Manage scratch card allocation to your team.</p>
         </div>
         {!headerHasChoice && campaigns.data.length > 1 && page.campaign ? (
           <label className="flex w-full min-w-0 flex-col text-sm text-gray-700 sm:ml-auto sm:w-auto">
@@ -257,7 +255,7 @@ export default function ScratchAllocatePage() {
             <select
               aria-label="Campaign"
               data-testid="allocate-campaign-select"
-              className="mt-1 w-full max-w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm sm:w-auto"
+              className="mt-1 min-h-11 w-full max-w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm sm:w-auto"
               value={page.campaign.id}
               onChange={(e) => choosePortalCampaign(e.target.value)}
             >
@@ -286,20 +284,21 @@ export default function ScratchAllocatePage() {
       {team.status === 'ready' && refreshError && (
         <ErrorBox message={`The move was saved, but the balances below could not be refreshed: ${refreshError}`} onRetry={() => loadTeam(campaignId, true)} />
       )}
+      {linkNote && (
+        <p role="status" data-testid="allocate-link-note" className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+          {linkNote}
+        </p>
+      )}
       {team.status === 'ready' && (
         <TeamBody
           view={team.data}
-          clubId={clubId}
-          onClub={setClubId}
-          tab={tab}
-          onTab={setTab}
-          retrieveFromId={retrieveFrom.id ? `${retrieveFrom.id}#${retrieveFrom.n}` : ''}
-          onRetrieveFrom={(id) => {
-            setRetrieveFromId(id);
-            setTab('retrieve');
+          prefill={prefill}
+          onRetrieveFrom={(id, club) => setPrefill((r) => ({ id, club, n: r.n + 1, focus: true }))}
+          onPrefillApplied={() => setPrefill((r) => ({ ...r, id: '', club: '' }))}
+          onMoved={() => {
+            void loadTeam(campaignId, true);
+            void refreshMe();
           }}
-          onMoved={() => loadTeam(campaignId, true)}
-          onRetrieved={() => setRetrieveFromId('')}
         />
       )}
     </div>
@@ -308,43 +307,18 @@ export default function ScratchAllocatePage() {
 
 function TeamBody({
   view,
-  clubId,
-  onClub,
-  tab,
-  onTab,
-  retrieveFromId,
+  prefill,
   onRetrieveFrom,
+  onPrefillApplied,
   onMoved,
-  onRetrieved,
 }: {
   view: ScratchTeamView;
-  clubId: string;
-  onClub: (id: string) => void;
-  tab: 'allocate' | 'retrieve';
-  onTab: (t: 'allocate' | 'retrieve') => void;
-  retrieveFromId: string;
-  onRetrieveFrom: (id: string) => void;
+  prefill: RetrievePrefill;
+  onRetrieveFrom: (id: string, club: string) => void;
+  onPrefillApplied: () => void;
   onMoved: () => void;
-  onRetrieved: () => void;
 }) {
-  const club = view.clubs.find((c) => c.id === clubId);
   const readOnly = view.actor.kind === 'READ';
-
-  const rows: BalanceRow[] = useMemo(() => {
-    const toRow = (p: ScratchTeamView['members'][number]): BalanceRow => {
-      const b = balanceOf(p, clubId);
-      return {
-        id: p.id,
-        name: `${p.name} · ${p.employeeCode}`,
-        level: p.levelName ?? '—',
-        reportsTo: p.reportingToName ?? '—',
-        ...b,
-        redeemedPct: redeemedPercent(b),
-        status: p.removed ? 'Removed' : p.isActive ? '' : 'Inactive',
-      };
-    };
-    return [...view.members.map(toRow), ...view.removedHolders.map(toRow)];
-  }, [view, clubId]);
 
   if (view.clubs.length === 0) {
     return (
@@ -354,14 +328,19 @@ function TeamBody({
     );
   }
 
-  const me = view.actor.me;
-  const myBal = balanceOf(me, clubId);
-  const pool = view.pool?.[clubId];
-
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 min-w-0">
+      <div
+        role="note"
+        data-testid="allocate-used-for-good-warning"
+        className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 flex items-start gap-2"
+      >
+        <span className="font-medium">
+          ⚠️ Scratch card will be blocked for future use once it is redeemed, irrespective of whether transaction is approved or declined.
+        </span>
+      </div>
       {!view.campaign.live && (
-        <div role="alert" className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 flex items-start gap-2">
+        <div role="status" data-testid="allocate-closed" className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 flex items-start gap-2">
           <Lock className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
           <span>{view.campaign.closedMessage ?? 'Allocation and retrieval are closed for this campaign.'}</span>
         </div>
@@ -372,131 +351,82 @@ function TeamBody({
         </p>
       )}
 
-      <div
-        role="note"
-        data-testid="allocate-used-for-good-warning"
-        className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 flex items-start gap-2"
-      >
-        <Info className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
-        <span>
-          Cards given to an outlet and redeemed are used up for good — even if the company later rejects the redemption. Retrieving
-          only takes back cards that have not been given to an outlet yet.
-        </span>
-      </div>
-
-      <AllClubsTable view={view} clubId={clubId} />
-
-      <div className="flex flex-wrap gap-2" role="group" aria-label="Club">
-        {view.clubs.map((c) => (
-          <Button key={c.id} size="sm" variant={c.id === clubId ? 'primary' : 'outline'} aria-pressed={c.id === clubId} onClick={() => onClub(c.id)}>
-            {c.name}
-          </Button>
-        ))}
-      </div>
-
-      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3" role="group" aria-label={me ? 'Your balance' : 'Campaign pool'}>
-        {me ? (
-          <>
-            <Figure label="Received" value={myBal.received} />
-            <Figure label="Given to team" value={myBal.allocated} />
-            <Figure label="In hand" value={myBal.held} strong />
-            <Figure label="Redeemed by you" value={myBal.selfRedeemed} />
-            <Figure label="Redeemed by your team" value={myBal.teamRedeemed} />
-          </>
-        ) : (
-          <>
-            <Figure label="In pool" value={pool ? pool.inPool : null} strong />
-            <Figure label="Given to team" value={pool ? pool.allocatedFromPool : null} />
-          </>
-        )}
-      </div>
+      <MyCardBalance view={view} />
 
       {/* Only when someone removed still holds cards — a "0" tile is noise (audit 2026-12-04). */}
-      {view.removedHeldTotal > 0 && <RemovedTile view={view} clubId={clubId} canMove={view.actor.canMove} onRetrieve={onRetrieveFrom} />}
+      {view.removedHeldTotal > 0 && <RemovedHolders view={view} canMove={view.actor.canMove && !readOnly} onRetrieve={onRetrieveFrom} />}
 
-      {!readOnly && view.campaign.live && club && (
-        <Card>
-          <CardContent className="pt-4">
-            <Tabs
-              value={tab}
-              onValueChange={(v) => onTab(v as 'allocate' | 'retrieve')}
-              items={[
-                {
-                  value: 'allocate',
-                  label: 'Allocate',
-                  content: <AllocateForm view={view} clubId={clubId} clubName={club.name} onMoved={onMoved} />,
-                },
-                {
-                  value: 'retrieve',
-                  label: 'Retrieve',
-                  content: (
-                    <RetrieveForm
-                      view={view}
-                      clubId={clubId}
-                      clubName={club.name}
-                      initialFromId={retrieveFromId}
-                      onMoved={() => {
-                        onRetrieved();
-                        onMoved();
-                      }}
-                    />
-                  ),
-                },
-              ]}
-            />
-          </CardContent>
-        </Card>
-      )}
+      {!readOnly && view.campaign.live && <CardManagement view={view} prefill={prefill} onPrefillApplied={onPrefillApplied} onMoved={onMoved} />}
 
-      <Card>
-        <CardHeader>
-          <CardTitle>Team balances — {club?.name}</CardTitle>
-          <CardDescription>
-            Received = cards handed to them (minus taken back) · Given to team = cards they passed down (minus taken back) · In hand =
-            cards they have now · Redeemed % = cards redeemed by them and their team ÷ cards they received (— when they received none).
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <DataTable<BalanceRow>
-            columns={BALANCE_COLUMNS}
-            data={rows}
-            rowKey={(r) => r.id}
-            pageSize={25}
-            searchPlaceholder="Search by name or code"
-            emptyTitle="No team members"
-            emptyDescription={emptyTeamText(view.actor.kind)}
-          />
-        </CardContent>
-      </Card>
+      {/* 3. Card Distribution Overview — the tree brings its own card, title and description. */}
+      <CardDistributionTree view={view} />
     </div>
   );
 }
 
-/** Empty team table text — "nobody reports to you" is only true for a sales person; HO / Gifsy / MIS see the brand. */
-function emptyTeamText(kind: ScratchTeamView['actor']['kind']): string {
-  if (kind === 'SALES') return 'Nobody reports to you, so there is nobody to allocate to.';
-  if (kind === 'POOL') return 'There is no one in this brand’s sales team yet, so there is nobody to allocate to. Add the team in the employee hierarchy first.';
-  return 'There is no one in this brand’s sales team yet.';
-}
+// ── 1. My Card Balance ───────────────────────────────────────────────────────────────────────────
+
+const DASH = <span title="No figure for this club">—</span>;
 
 /**
- * Every club at once (the old app's "My Card Balance"). Sales: their own figures per club. Pool view (HO / Gifsy, and MIS
- * who see the same pool figures read-only): In pool + Given to team — the backend sends no personal redeemed figures
- * for the pool, so none are made up here. Wide on a phone → scrolls sideways inside its own box.
+ * Every club at once (the old "My Card Balance"). Sales: their own figures. Pool view (HO / Gifsy, and MIS read-only):
+ * the campaign pool — Total cards = in pool + allocated from pool, Total Redeemed = allocated from pool − held by anyone. A club with no pool entry shows "—", never a made-up 0. Wide on a phone → scrolls sideways
+ * inside its own box.
  */
-function AllClubsTable({ view, clubId }: { view: ScratchTeamView; clubId: string }) {
+function MyCardBalance({ view }: { view: ScratchTeamView }) {
   const me = view.actor.me;
   const poolView = !me && !!view.pool;
-  if (!me && !poolView) return null;
+  /**
+   * Pool Total Redeemed per club = allocated from pool − cards held by ANYONE (live members + removed holders). A card
+   * is IN_POOL, HELD or ISSUED (redeemed), and every card outside the pool left it through a pool allocation, so this
+   * is exactly the ISSUED count — including cards redeemed by people since removed who now hold nothing (they are not
+   * listed, but they hold 0). null ("—") when the pool figure is missing, a holder has no row for the club, or the
+   * sum comes out negative (inconsistent data — never shown as a made-up number).
+   */
+  const redeemedByClub = useMemo(() => {
+    const out = new Map<string, number | null>();
+    const people = new Map([...view.members, ...view.removedHolders].map((p) => [p.id, p]));
+    for (const c of view.clubs) {
+      const pool = view.pool?.[c.id];
+      if (!pool) {
+        out.set(c.id, null);
+        continue;
+      }
+      let held = 0;
+      let missing = false;
+      for (const p of people.values()) {
+        const b = p.balances?.[c.id];
+        if (!b) {
+          missing = true;
+          break;
+        }
+        held += b.held;
+      }
+      const v = pool.allocatedFromPool - held;
+      out.set(c.id, missing || v < 0 ? null : v);
+    }
+    return out;
+  }, [view]);
+  if (!me && !poolView) {
+    return (
+      <Card>
+        <CardContent className="py-6 text-sm text-gray-600">No balance to show for this campaign.</CardContent>
+      </Card>
+    );
+  }
   const th = 'px-3 py-2 text-right font-medium text-gray-600 whitespace-nowrap';
   const td = 'px-3 py-2 text-right tabular-nums whitespace-nowrap';
-  const title = me ? 'Your cards — all clubs' : 'Campaign pool — all clubs';
+  const title = me ? 'My Card Balance' : 'Card Balance — campaign pool';
+  const headers = me
+    ? ['Received', 'Allocated', 'Self Redeemed', 'Total Redeemed', 'Available to Allocate']
+    : ['Total cards', 'Allocated', 'Total Redeemed', 'Available to Allocate'];
   return (
     <Card>
       <CardHeader>
         <CardTitle>{title}</CardTitle>
+        <CardDescription>{me ? 'Your current card allocation across all clubs' : 'The campaign pool across all clubs'}</CardDescription>
       </CardHeader>
-      <CardContent>
+      <CardContent className="min-w-0">
         <div className="max-w-full overflow-x-auto" data-testid="all-clubs-scroll">
           <table className="w-full text-sm" aria-label={title} data-testid="all-clubs-balances">
             <thead>
@@ -504,54 +434,36 @@ function AllClubsTable({ view, clubId }: { view: ScratchTeamView; clubId: string
                 <th scope="col" className="px-3 py-2 text-left font-medium text-gray-600 whitespace-nowrap">
                   Club
                 </th>
-                {poolView && (
-                  <th scope="col" className={th}>
-                    In pool
+                {headers.map((h) => (
+                  <th key={h} scope="col" className={th}>
+                    {h}
                   </th>
-                )}
-                {me && (
-                  <th scope="col" className={th}>
-                    In hand
-                  </th>
-                )}
-                <th scope="col" className={th}>
-                  Given to team
-                </th>
-                {me && (
-                  <>
-                    <th scope="col" className={th}>
-                      Redeemed by you
-                    </th>
-                    <th scope="col" className={th}>
-                      Redeemed by your team
-                    </th>
-                  </>
-                )}
+                ))}
               </tr>
             </thead>
             <tbody>
               {view.clubs.map((c) => {
                 const b = balanceOf(me, c.id);
                 const p = view.pool?.[c.id];
-                const selected = c.id === clubId;
                 return (
-                  <tr
-                    key={c.id}
-                    data-testid={`all-clubs-row-${c.id}`}
-                    aria-current={selected ? 'true' : undefined}
-                    className={selected ? 'border-b border-gray-100 bg-gray-50 font-semibold' : 'border-b border-gray-100'}
-                  >
+                  <tr key={c.id} data-testid={`all-clubs-row-${c.id}`} className="border-b border-gray-100">
                     <th scope="row" className="px-3 py-2 text-left font-medium text-gray-900 whitespace-nowrap">
                       {c.name}
                     </th>
-                    {/* Pool view: a club with no pool entry shows "—", never a made-up 0. */}
-                    {poolView && <td className={td}>{p ? inr(p.inPool) : DASH}</td>}
-                    {me && <td className={td}>{inr(b.held)}</td>}
-                    <td className={td}>{me ? inr(b.allocated) : p ? inr(p.allocatedFromPool) : DASH}</td>
-                    {me && (
+                    {me ? (
                       <>
+                        <td className={td}>{inr(b.received)}</td>
+                        <td className={td}>{inr(b.allocated)}</td>
                         <td className={td}>{inr(b.selfRedeemed)}</td>
-                        <td className={td}>{inr(b.teamRedeemed)}</td>
+                        <td className={td}>{inr(b.selfRedeemed + b.teamRedeemed)}</td>
+                        <td className={`${td} font-semibold`}>{inr(b.held)}</td>
+                      </>
+                    ) : (
+                      <>
+                        <td className={td}>{p ? inr(p.inPool + p.allocatedFromPool) : DASH}</td>
+                        <td className={td}>{p ? inr(p.allocatedFromPool) : DASH}</td>
+                        <td className={td}>{redeemedByClub.get(c.id) == null ? DASH : inr(redeemedByClub.get(c.id))}</td>
+                        <td className={`${td} font-semibold`}>{p ? inr(p.inPool) : DASH}</td>
                       </>
                     )}
                   </tr>
@@ -565,52 +477,43 @@ function AllClubsTable({ view, clubId }: { view: ScratchTeamView; clubId: string
   );
 }
 
-const DASH = <span title="No figure for this club">—</span>;
+// ── Removed users still holding cards (new-app safety, M3) ───────────────────────────────────────
 
-/** `value` null → "—" (no figure from the server; never shown as 0). */
-function Figure({ label, value, strong }: { label: string; value: number | null; strong?: boolean }) {
-  return (
-    <div className="rounded-lg border border-gray-200 bg-white px-3 py-2">
-      <div className="text-xs text-gray-500">{label}</div>
-      <div className={strong ? 'text-xl font-semibold text-gray-900' : 'text-lg text-gray-800'}>{value === null ? '—' : value.toLocaleString('en-IN')}</div>
-    </div>
-  );
-}
-
-function RemovedTile({ view, clubId, canMove, onRetrieve }: { view: ScratchTeamView; clubId: string; canMove: boolean; onRetrieve: (id: string) => void }) {
-  const holders = view.removedHolders.filter((p) => balanceOf(p, clubId).held > 0);
+function RemovedHolders({ view, canMove, onRetrieve }: { view: ScratchTeamView; canMove: boolean; onRetrieve: (id: string, club: string) => void }) {
+  const holders = view.removedHolders.filter(holdsAny);
   return (
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
           <UserX className="w-4 h-4" aria-hidden="true" />
-          Cards held by removed users: {view.removedHeldTotal.toLocaleString('en-IN')}
+          Cards held by removed users: {inr(view.removedHeldTotal)}
         </CardTitle>
-        {view.removedHeldTotal > 0 && (
-          <CardDescription>These people have left the team but still hold cards. Retrieve them so they can be used.</CardDescription>
-        )}
+        <CardDescription>These people have left the team but still hold cards. Retrieve them so they can be used.</CardDescription>
       </CardHeader>
       {holders.length > 0 && (
         <CardContent>
           <ul className="divide-y divide-gray-100">
-            {holders.map((p) => (
-              <li key={p.id} className="flex flex-wrap items-center gap-3 py-2 text-sm">
-                <span className="min-w-0 flex-1 break-words">
-                  {p.name} · {p.employeeCode} — holds {inr(balanceOf(p, clubId).held)}
-                </span>
-                {canMove && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="min-h-11 sm:min-h-0"
-                    onClick={() => onRetrieve(p.id)}
-                    aria-label={`Retrieve from ${p.name}`}
-                  >
-                    Retrieve
-                  </Button>
-                )}
-              </li>
-            ))}
+            {holders.map((p) => {
+              const clubs = view.clubs.filter((c) => balanceOf(p, c.id).held > 0);
+              return (
+                <li key={p.id} className="flex flex-wrap items-center gap-3 py-2 text-sm">
+                  <span className="min-w-0 flex-1 break-words">
+                    {erpLabel(p)} — holds {clubs.map((c) => `${c.name} ${inr(balanceOf(p, c.id).held)}`).join(', ')}
+                  </span>
+                  {canMove && view.campaign.live && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="min-h-11 sm:min-h-0"
+                      onClick={() => onRetrieve(p.id, clubs[0]?.id ?? '')}
+                      aria-label={`Retrieve from ${p.name}`}
+                    >
+                      Retrieve
+                    </Button>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         </CardContent>
       )}
@@ -618,237 +521,668 @@ function RemovedTile({ view, clubId, canMove, onRetrieve }: { view: ScratchTeamV
   );
 }
 
-function AllocateForm({ view, clubId, clubName, onMoved }: { view: ScratchTeamView; clubId: string; clubName: string; onMoved: () => void }) {
-  const { options, excluded } = useMemo(() => allocateTargets(view), [view]);
-  const [label, setLabel] = useState('');
+// ── 2. Card Management ───────────────────────────────────────────────────────────────────────────
+
+interface HqNode {
+  person: ScratchTeamPerson;
+  children: HqNode[];
+  /** A manager directly above someone at the chosen role — these get the tick box. */
+  tickable: boolean;
+}
+
+const SEARCH_PLACEHOLDER = 'Search by name or ERP ID…';
+
+/** Walk up the reporting line inside `byId` (cycle-safe). */
+function ancestorsOf(p: ScratchTeamPerson, byId: Map<string, ScratchTeamPerson>): ScratchTeamPerson[] {
+  const out: ScratchTeamPerson[] = [];
+  const seen = new Set<string>([p.id]);
+  let cur = p.reportingToId ? byId.get(p.reportingToId) : undefined;
+  while (cur && !seen.has(cur.id)) {
+    out.push(cur);
+    seen.add(cur.id);
+    cur = cur.reportingToId ? byId.get(cur.reportingToId) : undefined;
+  }
+  return out;
+}
+
+/**
+ * The managers above the chosen role as a tree. Built by a visited-set walk from the natural roots, then any manager
+ * not reached (a reportingTo loop) becomes an extra root — every manager appears exactly once and nothing recurses
+ * forever (same approach as the distribution tree).
+ */
+function buildHqTree(people: ScratchTeamPerson[], tickable: Set<string>): HqNode[] {
+  const ids = new Set(people.map((p) => p.id));
+  const kids = new Map<string, ScratchTeamPerson[]>();
+  const naturalRoots: ScratchTeamPerson[] = [];
+  for (const p of people) {
+    if (p.reportingToId && ids.has(p.reportingToId) && p.reportingToId !== p.id) {
+      const list = kids.get(p.reportingToId) ?? [];
+      list.push(p);
+      kids.set(p.reportingToId, list);
+    } else naturalRoots.push(p);
+  }
+  const byName = (a: ScratchTeamPerson, b: ScratchTeamPerson) => a.name.localeCompare(b.name);
+  const seen = new Set<string>();
+  const grow = (p: ScratchTeamPerson): HqNode => {
+    seen.add(p.id);
+    const children = (kids.get(p.id) ?? []).filter((c) => !seen.has(c.id)).sort(byName);
+    children.forEach((c) => seen.add(c.id));
+    return { person: p, tickable: tickable.has(p.id), children: children.map(grow) };
+  };
+  const roots = naturalRoots.sort(byName).map(grow);
+  for (const p of [...people].sort(byName)) if (!seen.has(p.id)) roots.push(grow(p));
+  return roots;
+}
+
+function CardManagement({
+  view,
+  prefill,
+  onPrefillApplied,
+  onMoved,
+}: {
+  view: ScratchTeamView;
+  prefill: RetrievePrefill;
+  onPrefillApplied: () => void;
+  onMoved: () => void;
+}) {
+  const [op, setOp] = useState<Op>('allocate');
+  const [role, setRole] = useState('');
+  const [hqSearch, setHqSearch] = useState('');
+  const [ticked, setTicked] = useState<Set<string>>(() => new Set());
+  const [personId, setPersonId] = useState('');
+  const [removedId, setRemovedId] = useState('');
+  const [clubChoice, setClubChoice] = useState('');
   const [count, setCount] = useState('');
-  const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [confirmAllocate, setConfirmAllocate] = useState(false);
+  const [preview, setPreview] = useState<ScratchRetrievalPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
   const [done, setDone] = useState<ScratchMoveResult | null>(null);
   // One key per intended movement: a retry of the SAME confirm re-sends it (server replays); any edit makes a new one.
   const [requestKey, setRequestKey] = useState(newRequestKey);
-  const available = availableToAllocate(view, clubId);
-  const target = options.find((o) => o.label === label)?.person;
-  const problem = count ? countProblem(count, available) : null;
-  const source = view.actor.kind === 'SALES' ? 'you hold' : 'are in the campaign pool';
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  const clubId = view.clubs.some((c) => c.id === clubChoice) ? clubChoice : view.clubs[0]?.id ?? '';
+  const club = view.clubs.find((c) => c.id === clubId);
+  const pooled = view.actor.kind !== 'SALES';
+
+  // Live people below the caller (members never include the caller).
+  const live = useMemo(() => view.members.filter((m) => !m.removed), [view]);
+  const byId = useMemo(() => new Map(live.map((m) => [m.id, m])), [live]);
+
+  /** "Allocation to": every level that exists below the caller, top level first. */
+  const roleOptions = useMemo(() => {
+    const m = new Map<string, { key: string; text: string; level: number }>();
+    for (const p of live) {
+      const key = levelKey(p);
+      if (!key || m.has(key)) continue;
+      m.set(key, { key, text: levelText(p), level: p.level ?? 99 });
+    }
+    return [...m.values()].sort((a, b) => a.level - b.level || a.text.localeCompare(b.text));
+  }, [live]);
+  const activeRole = roleOptions.some((r) => r.key === role) ? role : '';
+  const atRole = useMemo(() => (activeRole ? live.filter((p) => levelKey(p) === activeRole) : live), [live, activeRole]);
+
+  /** Managers above the chosen role (inside the caller's team); tick boxes on the DIRECT managers (old app rule). */
+  const { hqTree, directManagers } = useMemo(() => {
+    if (!activeRole) return { hqTree: [] as HqNode[], directManagers: new Set<string>() };
+    const direct = new Set<string>();
+    const above = new Map<string, ScratchTeamPerson>();
+    for (const p of atRole) {
+      if (p.reportingToId && byId.has(p.reportingToId)) direct.add(p.reportingToId);
+      for (const a of ancestorsOf(p, byId)) above.set(a.id, a);
+    }
+    return { hqTree: buildHqTree([...above.values()], direct), directManagers: direct };
+  }, [activeRole, atRole, byId]);
+
+  // Ticks only count for managers still directly above someone at the role.
+  const liveTicks = useMemo(() => new Set([...ticked].filter((id) => directManagers.has(id))), [ticked, directManagers]);
+  const ticking = liveTicks.size > 0;
+  const filtersOn = !!activeRole || ticking;
+
+  /** Old rule: with ticks, a person is listed only when their DIRECT manager is ticked. */
+  const filtered = useMemo(
+    () => (ticking ? atRole.filter((p) => !!p.reportingToId && liveTicks.has(p.reportingToId)) : atRole),
+    [atRole, ticking, liveTicks],
+  );
+
+  // Allocate: live + active people (inactive are named with the reason — never a silent drop).
+  const allocOptions = useMemo(() => labelled(filtered.filter((p) => p.isActive)), [filtered]);
+  const excluded = useMemo(() => filtered.filter((p) => !p.isActive), [filtered]);
+  // Retrieve: people below who hold cards (any club — the club list then shows what they hold in each).
+  const retrieveOptions = useMemo(() => labelled(filtered.filter(holdsAny)), [filtered]);
+  const removedOptions = useMemo(() => labelled(view.removedHolders.filter(holdsAny), ' (removed)'), [view]);
+  const options = op === 'allocate' ? allocOptions : retrieveOptions;
+
+  /** People at the role whose direct manager has no tick box (e.g. that manager was removed) — said out loud while ticking. */
+  const unmanaged = useMemo(() => {
+    if (!ticking) return 0;
+    const relevant = atRole.filter((p) => (op === 'allocate' ? p.isActive : holdsAny(p)));
+    return relevant.filter((p) => !p.reportingToId || !directManagers.has(p.reportingToId)).length;
+  }, [ticking, atRole, op, directManagers]);
+
+  const teamPick = options.find((o) => o.person.id === personId);
+  const removedPick = op === 'retrieve' ? removedOptions.find((o) => o.person.id === removedId) : undefined;
+  const chosen = removedPick?.person ?? teamPick?.person;
+
+  // A chosen person who is no longer listed (filtered out, or nothing left to take back) is cleared, not kept hidden.
+  useEffect(() => {
+    if (personId && !teamPick) {
+      setPersonId('');
+      setCount('');
+    }
+  }, [personId, teamPick]);
+  useEffect(() => {
+    if (removedId && !removedPick) {
+      setRemovedId('');
+      setCount('');
+    }
+  }, [removedId, removedPick]);
+
+  /** null = no figure (pool stock unknown, or no person chosen for Retrieve). */
+  const clubAvailable = (cid: string): number | null => {
+    if (op === 'allocate') {
+      if (pooled && !view.pool?.[cid]) return null;
+      return availableToAllocate(view, cid);
+    }
+    return chosen ? balanceOf(chosen, cid).held : null;
+  };
+  const stockUnknown = op === 'allocate' && clubAvailable(clubId) === null;
+  const max = clubAvailable(clubId) ?? 0;
+  const problem = stockUnknown
+    ? `The pool stock for ${club?.name ?? 'this club'} is not known right now, so cards cannot be allocated from it. Reload the page and try again.`
+    : count && chosen
+      ? countProblem(count, max)
+      : null;
 
   useEffect(() => {
     setRequestKey(newRequestKey());
-  }, [label, count, clubId]);
+  }, [op, personId, removedId, clubId, count]);
 
-  if (options.length === 0) {
-    return (
-      <div className="py-3 text-sm text-gray-600 space-y-1">
-        <p>There is nobody in your team you can allocate cards to.</p>
-        {excluded.length > 0 && <p>Not allocatable: {excluded.map((e) => `${e.person.name} (${e.reason})`).join('; ')}.</p>}
-      </div>
-    );
-  }
-
-  async function submit() {
-    if (!target) return;
-    setBusy(true);
+  // Retrieve pre-fill (dashboard deep link / removed-users list): applied once, then cleared in the parent.
+  const appliedPrefill = useRef(0);
+  useEffect(() => {
+    if (!prefill.id || appliedPrefill.current === prefill.n) return;
+    appliedPrefill.current = prefill.n;
+    onPrefillApplied();
+    const person = [...view.members, ...view.removedHolders].find((p) => p.id === prefill.id);
+    setOp('retrieve');
+    setRole('');
+    setTicked(new Set());
+    setHqSearch('');
+    setCount('');
+    setDone(null);
     setError(null);
-    const r = await scratchAllocationApi.allocate(view.campaign.id, { idempotencyKey: requestKey, clubId, toSalesUserId: target.id, count: Number(count) });
-    setBusy(false);
-    setConfirm(false);
-    if (!r.ok) {
-      setError(r.message);
+    if (prefill.focus) {
+      const root = rootRef.current;
+      if (root && typeof root.scrollIntoView === 'function') root.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      root?.querySelector<HTMLButtonElement>('[data-op="retrieve"]')?.focus();
+    }
+    if (!person || !holdsAny(person)) {
+      setPersonId('');
+      setRemovedId('');
+      setNote(person ? `${person.name} holds no cards you can take back right now.` : 'The person from the link is not in your team, so nothing was chosen.');
       return;
     }
+    setNote(null);
+    if (person.removed) {
+      setRemovedId(person.id);
+      setPersonId('');
+    } else {
+      setPersonId(person.id);
+      setRemovedId('');
+    }
+    const c =
+      prefill.club && balanceOf(person, prefill.club).held > 0
+        ? prefill.club
+        : view.clubs.find((x) => balanceOf(person, x.id).held > 0)?.id ?? prefill.club;
+    if (c) setClubChoice(c);
+  }, [prefill, view, onPrefillApplied]);
+
+  const reset = () => {
+    setDone(null);
+    setError(null);
+    setNote(null);
+  };
+
+  /** Retrieve: a person picked by hand who has none of the current club → switch to the first club they hold. */
+  function followHolder(p: ScratchTeamPerson | undefined) {
+    if (!p || op !== 'retrieve' || balanceOf(p, clubId).held > 0) return;
+    const first = view.clubs.find((c) => balanceOf(p, c.id).held > 0);
+    if (first) setClubChoice(first.id);
+  }
+
+  function chooseOp(next: Op) {
+    if (next === op) return;
+    setOp(next);
+    setPersonId('');
+    setRemovedId('');
+    setCount('');
+    reset();
+  }
+
+  const n = Number(count.trim());
+
+  async function submitAllocate() {
+    if (!chosen) return;
+    setBusy(true);
+    setError(null);
+    const r = await scratchAllocationApi.allocate(view.campaign.id, { idempotencyKey: requestKey, clubId, toSalesUserId: chosen.id, count: n });
+    setBusy(false);
+    setConfirmAllocate(false);
+    if (!r.ok) return setError(r.message);
     setDone(r.data);
-    setLabel('');
+    setPersonId('');
     setCount('');
     onMoved();
   }
 
-  return (
-    <div className="space-y-3 pt-3">
-      <p className="text-sm text-gray-600">
-        {available.toLocaleString('en-IN')} {clubName} card{available === 1 ? '' : 's'} {source}.
-      </p>
-      <div className="grid gap-3 sm:grid-cols-[2fr_1fr_auto] sm:items-end">
-        <div>
-          <span className="block text-sm font-medium text-gray-700 mb-1">Give cards to</span>
-          <SearchableSelect value={label} onChange={setLabel} options={options.map((o) => o.label)} placeholder="Search your team" aria-label="Give cards to" testIdPrefix="allocate-target" />
-        </div>
-        <Input id="allocate-count" label="Number of cards" inputMode="numeric" value={count} onChange={(e) => setCount(e.target.value)} error={problem ?? undefined} />
-        <Button variant="primary" disabled={!target || !count || !!problem || busy} onClick={() => { setDone(null); setError(null); setConfirm(true); }}>
-          Allocate
-        </Button>
-      </div>
-      {excluded.length > 0 && (
-        <p className="text-xs text-gray-500">Not listed: {excluded.map((e) => `${e.person.name} (${e.reason})`).join('; ')}.</p>
-      )}
-      {error && <ErrorBox message={error} />}
-      {done && <SuccessBox result={done} />}
-      <Modal open={confirm} onOpenChange={(o) => !busy && setConfirm(o)} title="Allocate cards?" description={`${count} ${clubName} card${count === '1' ? '' : 's'} to ${target?.name ?? ''}.`}>
-        <p className="text-sm text-gray-700">
-          {view.actor.kind === 'SALES'
-            ? 'The cards leave your balance and pass through every level between you and them.'
-            : 'The cards leave the campaign pool and pass down through every level above them.'}
-        </p>
-        <div className="mt-4 flex justify-end gap-2">
-          <Button variant="outline" onClick={() => setConfirm(false)} disabled={busy}>
-            Cancel
-          </Button>
-          <Button variant="primary" onClick={submit} loading={busy}>
-            Confirm allocation
-          </Button>
-        </div>
-      </Modal>
-    </div>
-  );
-}
-
-function RetrieveForm({
-  view,
-  clubId,
-  clubName,
-  initialFromId,
-  onMoved,
-}: {
-  view: ScratchTeamView;
-  clubId: string;
-  clubName: string;
-  initialFromId: string;
-  onMoved: () => void;
-}) {
-  const sources = useMemo(() => retrieveSources(view, clubId), [view, clubId]);
-  const all = useMemo(() => [...sources.team, ...sources.removed], [sources]);
-  const [teamLabel, setTeamLabel] = useState('');
-  const [removedLabel, setRemovedLabel] = useState('');
-  const [count, setCount] = useState('');
-  const [preview, setPreview] = useState<ScratchRetrievalPreview | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [done, setDone] = useState<ScratchMoveResult | null>(null);
-  const [requestKey, setRequestKey] = useState(newRequestKey);
-  /** The pre-fill is applied once per request — a balance refresh must not re-select the person. */
-  const appliedFrom = useRef('');
-
-  useEffect(() => {
-    if (!initialFromId) {
-      appliedFrom.current = '';
-      return;
-    }
-    if (appliedFrom.current === initialFromId) return;
-    // `<id>#<n>`: n changes on every tile click, so picking the same person again re-applies.
-    const personId = initialFromId.split('#')[0];
-    const hit = all.find((o) => o.person.id === personId);
-    if (!hit) return;
-    appliedFrom.current = initialFromId;
-    if (hit.person.removed) {
-      setRemovedLabel(hit.label);
-      setTeamLabel('');
-    } else {
-      setTeamLabel(hit.label);
-      setRemovedLabel('');
-    }
-  }, [initialFromId, all]);
-
-  const chosen = all.find((o) => o.label === (removedLabel || teamLabel))?.person;
-  const held = chosen ? balanceOf(chosen, clubId).held : 0;
-  const problem = count && chosen ? countProblem(count, held) : null;
-
-  useEffect(() => {
-    setRequestKey(newRequestKey());
-  }, [teamLabel, removedLabel, count, clubId]);
-
-  if (all.length === 0) {
-    return <p className="py-3 text-sm text-gray-600">Nobody in your scope holds {clubName} cards right now.</p>;
-  }
-
-  async function review() {
+  async function reviewRetrieve() {
     if (!chosen) return;
     setBusy(true);
     setError(null);
-    setDone(null);
-    const r = await scratchAllocationApi.previewRetrieval(view.campaign.id, { clubId, fromSalesUserId: chosen.id, count: Number(count) });
+    const r = await scratchAllocationApi.previewRetrieval(view.campaign.id, { clubId, fromSalesUserId: chosen.id, count: n });
     setBusy(false);
     if (!r.ok) return setError(r.message);
     if (r.data.short) return setError(r.data.summary);
     setPreview(r.data);
   }
 
-  async function submit() {
+  async function submitRetrieve() {
     if (!chosen) return;
     setBusy(true);
-    const r = await scratchAllocationApi.retrieve(view.campaign.id, { idempotencyKey: requestKey, clubId, fromSalesUserId: chosen.id, count: Number(count) });
+    const r = await scratchAllocationApi.retrieve(view.campaign.id, { idempotencyKey: requestKey, clubId, fromSalesUserId: chosen.id, count: n });
     setBusy(false);
     setPreview(null);
     if (!r.ok) return setError(r.message);
     setDone(r.data);
-    setTeamLabel('');
-    setRemovedLabel('');
+    setPersonId('');
+    setRemovedId('');
     setCount('');
     onMoved();
   }
 
+  const selectCls = 'min-h-11 w-full max-w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900';
+  const opBtn = (value: Op, label: string) => (
+    <Button
+      type="button"
+      size="lg"
+      data-op={value}
+      variant={op === value ? 'primary' : 'outline'}
+      aria-pressed={op === value}
+      onClick={() => chooseOp(value)}
+      className="min-h-11 w-full justify-center"
+    >
+      {label}
+    </Button>
+  );
+
+  const emptyText =
+    op === 'allocate'
+      ? live.length === 0
+        ? emptyTeamText(view.actor.kind)
+        : 'Nobody matches these filters.'
+      : filtersOn
+        ? 'Nobody matching these filters holds cards.'
+        : 'Nobody here holds cards right now.';
+
   return (
-    <div className="space-y-3 pt-3">
-      <div className="grid gap-3 sm:grid-cols-2">
-        <div>
-          <span className="block text-sm font-medium text-gray-700 mb-1">Take back from (team)</span>
-          <SearchableSelect
-            value={teamLabel}
-            onChange={(v) => {
-              setTeamLabel(v);
-              if (v) setRemovedLabel('');
+    <div ref={rootRef} className="scroll-mt-4">
+      <Card>
+        <CardHeader>
+          <CardTitle>Card Management</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-5 min-w-0">
+          <div>
+            <span className="mb-2 block text-sm font-medium text-gray-700" id="op-label">
+              Operation
+            </span>
+            <div className="grid grid-cols-2 gap-3" role="group" aria-labelledby="op-label">
+              {opBtn('allocate', '+ Allocate Cards')}
+              {opBtn('retrieve', '− Retrieve Cards')}
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor="allocate-role" className="mb-1 flex items-center gap-2 text-sm font-medium text-gray-700">
+              <Filter className="w-4 h-4" aria-hidden="true" />
+              Allocation to
+            </label>
+            <select
+              id="allocate-role"
+              className={selectCls}
+              value={activeRole}
+              onChange={(e) => {
+                setRole(e.target.value);
+                setTicked(new Set());
+                setHqSearch('');
+                setPersonId('');
+                reset();
+              }}
+            >
+              <option value="">All Roles</option>
+              {roleOptions.map((r) => (
+                <option key={r.key} value={r.key}>
+                  {r.text}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {activeRole && hqTree.length > 0 && (
+            <HqFilter
+              tree={hqTree}
+              search={hqSearch}
+              onSearch={setHqSearch}
+              ticked={liveTicks}
+              onToggle={(id) => {
+                setTicked((cur) => {
+                  const next = new Set(cur);
+                  if (next.has(id)) next.delete(id);
+                  else next.add(id);
+                  return next;
+                });
+                reset();
+              }}
+              onClear={() => setTicked(new Set())}
+            />
+          )}
+          {unmanaged > 0 && (
+            <p role="status" data-testid="hq-unmanaged" className="text-sm text-amber-900">
+              {inr(unmanaged)} {unmanaged === 1 ? 'person isn’t' : 'people aren’t'} under any listed manager — clear the ticks to see them.
+            </p>
+          )}
+
+          <div>
+            <span className="mb-1 block text-sm font-medium text-gray-700">Employee HQ</span>
+            <SearchableSelect
+              value={teamPick?.label ?? ''}
+              onChange={(v) => {
+                const hit = options.find((o) => o.label === v);
+                setPersonId(hit?.person.id ?? '');
+                if (hit) setRemovedId('');
+                followHolder(hit?.person);
+                reset();
+              }}
+              options={options.map((o) => o.label)}
+              placeholder={options.length ? SEARCH_PLACEHOLDER : emptyText}
+              disabled={options.length === 0}
+              aria-label="Employee HQ"
+              testIdPrefix="employee-hq"
+            />
+            {options.length === 0 && <p className="mt-1 text-xs text-gray-500">{emptyText}</p>}
+            {op === 'allocate' && excluded.length > 0 && (
+              <p className="mt-1 text-xs text-gray-500">
+                Not listed (inactive — cards cannot be allocated to them):{' '}
+                {excluded
+                  .slice(0, 5)
+                  .map((p) => erpLabel(p))
+                  .join('; ')}
+                {excluded.length > 5 ? ` and ${excluded.length - 5} more` : ''}.
+              </p>
+            )}
+          </div>
+
+          {op === 'retrieve' && removedOptions.length > 0 && (
+            <div>
+              <span className="mb-1 block text-sm font-medium text-gray-700">…or from a removed user</span>
+              <SearchableSelect
+                value={removedPick?.label ?? ''}
+                onChange={(v) => {
+                  const hit = removedOptions.find((o) => o.label === v);
+                  setRemovedId(hit?.person.id ?? '');
+                  if (hit) setPersonId('');
+                  followHolder(hit?.person);
+                  reset();
+                }}
+                options={removedOptions.map((o) => o.label)}
+                placeholder={SEARCH_PLACEHOLDER}
+                aria-label="Retrieve from a removed user"
+                testIdPrefix="retrieve-removed"
+              />
+            </div>
+          )}
+
+          <div>
+            <label htmlFor="allocate-club" className="mb-1 block text-sm font-medium text-gray-700">
+              Club
+            </label>
+            <select
+              id="allocate-club"
+              className={selectCls}
+              value={clubId}
+              onChange={(e) => {
+                setClubChoice(e.target.value);
+                reset();
+              }}
+            >
+              {view.clubs.map((c) => {
+                const a = clubAvailable(c.id);
+                return (
+                  <option key={c.id} value={c.id}>
+                    {a === null ? (op === 'allocate' ? `${c.name} (stock not known)` : c.name) : `${c.name} (${inr(a)} available)`}
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+
+          <Input
+            id="allocate-count"
+            label="Number of Cards"
+            inputMode="numeric"
+            placeholder="Enter number of cards"
+            className="min-h-11"
+            value={count}
+            onChange={(e) => {
+              setCount(e.target.value);
+              reset();
             }}
-            options={sources.team.map((o) => o.label)}
-            placeholder={sources.team.length ? 'Search your team' : 'Nobody in your team holds cards'}
-            disabled={sources.team.length === 0}
-            aria-label="Take back from (team)"
-            testIdPrefix="retrieve-team"
+            error={problem ?? undefined}
           />
-        </div>
-        <div>
-          <span className="block text-sm font-medium text-gray-700 mb-1">…or from a removed user</span>
-          <SearchableSelect
-            value={removedLabel}
-            onChange={(v) => {
-              setRemovedLabel(v);
-              if (v) setTeamLabel('');
+
+          <Button
+            variant="primary"
+            size="lg"
+            className="min-h-11 w-full justify-center"
+            disabled={!chosen || !count || !!problem || busy}
+            loading={busy && !preview && !confirmAllocate}
+            onClick={() => {
+              reset();
+              if (op === 'allocate') setConfirmAllocate(true);
+              else void reviewRetrieve();
             }}
-            options={sources.removed.map((o) => o.label)}
-            placeholder={sources.removed.length ? 'Removed users holding cards' : 'No removed users hold cards'}
-            disabled={sources.removed.length === 0}
-            aria-label="Take back from a removed user"
-            testIdPrefix="retrieve-removed"
-          />
-        </div>
-      </div>
-      <div className="grid gap-3 sm:grid-cols-[1fr_auto] sm:items-end">
-        <Input id="retrieve-count" label="Number of cards" inputMode="numeric" value={count} onChange={(e) => setCount(e.target.value)} error={problem ?? undefined} />
-        <Button variant="primary" disabled={!chosen || !count || !!problem || busy} loading={busy && !preview} onClick={review}>
-          Review retrieval
-        </Button>
-      </div>
-      <p className="text-xs text-gray-500">
-        {view.actor.kind === 'SALES'
-          ? 'Retrieved cards come to you. Every level the cards passed through on the way down has its count reduced.'
-          : 'Retrieved cards go back to the campaign pool. Every level the cards passed through has its count reduced.'}
-      </p>
-      {error && <ErrorBox message={error} />}
-      {done && <SuccessBox result={done} />}
-      <Modal open={!!preview} onOpenChange={(o) => !busy && !o && setPreview(null)} title="Retrieve cards?" description={preview?.summary}>
-        {preview && preview.wholePathReversed > 0 && view.actor.kind === 'SALES' && (
-          <p className="text-sm text-gray-700">
-            {preview.wholePathReversed} of these cards reached them through a different manager (the team changed since). Their whole original
-            route is undone.
+          >
+            {op === 'allocate' ? 'Allocate Cards' : 'Retrieve Cards'}
+          </Button>
+
+          <p className="text-xs text-gray-500" data-testid="op-help">
+            {op === 'allocate'
+              ? pooled
+                ? 'Cards leave the campaign pool and pass down through every level above the person.'
+                : 'Cards leave your balance and pass through every level between you and the person.'
+              : `Retrieving only takes back cards that have not been given to an outlet yet. ${
+                  pooled
+                    ? 'Retrieved cards go back to the campaign pool. Every level the cards passed through has its count reduced.'
+                    : 'Retrieved cards come to you. Every level the cards passed through on the way down has its count reduced.'
+                }`}
           </p>
-        )}
-        <div className="mt-4 flex justify-end gap-2">
-          <Button variant="outline" onClick={() => setPreview(null)} disabled={busy}>
-            Cancel
-          </Button>
-          <Button variant="primary" onClick={submit} loading={busy}>
-            Confirm retrieval
-          </Button>
+
+          {note && (
+            <p role="status" className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+              {note}
+            </p>
+          )}
+          {error && <ErrorBox message={error} />}
+          {done && <SuccessBox result={done} />}
+
+          <Modal
+            open={confirmAllocate}
+            onOpenChange={(o) => !busy && setConfirmAllocate(o)}
+            title="Allocate cards?"
+            description={`${n.toLocaleString('en-IN')} ${club?.name ?? ''} card${n === 1 ? '' : 's'} to ${chosen ? erpLabel(chosen) : ''}.`}
+          >
+            <p className="text-sm text-gray-700">
+              {pooled
+                ? 'The cards leave the campaign pool and pass down through every level above them.'
+                : 'The cards leave your balance and pass through every level between you and them.'}
+            </p>
+            <div className="mt-4 flex flex-wrap justify-end gap-2">
+              <Button variant="outline" className="min-h-11 sm:min-h-0" onClick={() => setConfirmAllocate(false)} disabled={busy}>
+                Cancel
+              </Button>
+              <Button variant="primary" className="min-h-11 sm:min-h-0" onClick={submitAllocate} loading={busy}>
+                Confirm allocation
+              </Button>
+            </div>
+          </Modal>
+
+          <Modal open={!!preview} onOpenChange={(o) => !busy && !o && setPreview(null)} title="Retrieve cards?" description={preview?.summary}>
+            {preview && preview.wholePathReversed > 0 && view.actor.kind === 'SALES' && (
+              <p className="text-sm text-gray-700">
+                {preview.wholePathReversed} of these cards reached them through a different manager (the team changed since). Their whole original
+                route is undone.
+              </p>
+            )}
+            <div className="mt-4 flex flex-wrap justify-end gap-2">
+              <Button variant="outline" className="min-h-11 sm:min-h-0" onClick={() => setPreview(null)} disabled={busy}>
+                Cancel
+              </Button>
+              <Button variant="primary" className="min-h-11 sm:min-h-0" onClick={submitRetrieve} loading={busy}>
+                Confirm retrieval
+              </Button>
+            </div>
+          </Modal>
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+
+/** Empty picker text — "nobody reports to you" is only true for a sales person; HO / Gifsy see the brand. */
+function emptyTeamText(kind: ScratchTeamView['actor']['kind']): string {
+  if (kind === 'SALES') return 'Nobody reports to you, so there is nobody to allocate to.';
+  return 'There is no one in this brand’s sales team yet, so there is nobody to allocate to. Add the team in the employee hierarchy first.';
+}
+
+// ── "Which HQ (Filter by)" ───────────────────────────────────────────────────────────────────────
+
+function nodeText(p: ScratchTeamPerson): string {
+  const lvl = levelText(p);
+  return lvl ? `${erpLabel(p)} (${lvl})` : erpLabel(p);
+}
+
+/**
+ * Search + tree of managers. Every level with people under it folds: the top level starts closed (accordion, like the
+ * old app), deeper levels start open; while searching everything matching is open.
+ */
+function HqFilter({
+  tree,
+  search,
+  onSearch,
+  ticked,
+  onToggle,
+  onClear,
+}: {
+  tree: HqNode[];
+  search: string;
+  onSearch: (v: string) => void;
+  ticked: Set<string>;
+  onToggle: (id: string) => void;
+  onClear: () => void;
+}) {
+  /** Nodes the user flipped from their default (top: closed, deeper: open). */
+  const [flipped, setFlipped] = useState<Set<string>>(() => new Set());
+  const q = search.trim().toLowerCase();
+  const matches = useCallback(
+    (nd: HqNode): boolean =>
+      !q || nd.person.name.toLowerCase().includes(q) || (nd.person.employeeCode ?? '').toLowerCase().includes(q) || nd.children.some(matches),
+    [q],
+  );
+
+  const row = (nd: HqNode, depth: number): React.ReactNode => {
+    const kids = nd.children.filter(matches);
+    const id = `hq-${nd.person.id}`;
+    const text = nodeText(nd.person);
+    const expanded = !!q || (depth === 0 ? flipped.has(nd.person.id) : !flipped.has(nd.person.id));
+    const box = nd.tickable && (
+      <input
+        type="checkbox"
+        id={id}
+        aria-label={kids.length > 0 ? text : undefined}
+        className="h-5 w-5 shrink-0 rounded border-gray-300"
+        checked={ticked.has(nd.person.id)}
+        onChange={() => onToggle(nd.person.id)}
+      />
+    );
+    return (
+      <li key={nd.person.id} className={depth === 0 ? 'border-b border-gray-100 last:border-b-0' : undefined}>
+        <div className="flex min-h-11 items-center gap-2 rounded px-2 hover:bg-gray-50" style={{ paddingLeft: `${8 + depth * 16}px` }}>
+          {box}
+          {kids.length > 0 ? (
+            <button
+              type="button"
+              aria-expanded={expanded}
+              onClick={() =>
+                setFlipped((cur) => {
+                  const next = new Set(cur);
+                  if (next.has(nd.person.id)) next.delete(nd.person.id);
+                  else next.add(nd.person.id);
+                  return next;
+                })
+              }
+              className="flex min-h-11 min-w-0 flex-1 items-center gap-2 text-left text-sm font-medium text-gray-800"
+            >
+              <span className="min-w-0 flex-1 break-words">{text}</span>
+              {expanded ? <ChevronDown className="h-4 w-4 shrink-0" aria-hidden="true" /> : <ChevronRight className="h-4 w-4 shrink-0" aria-hidden="true" />}
+            </button>
+          ) : nd.tickable ? (
+            <label htmlFor={id} className="min-w-0 flex-1 cursor-pointer break-words py-2 text-sm">
+              {text}
+            </label>
+          ) : (
+            <span className="min-w-0 flex-1 break-words py-2 text-sm font-medium text-gray-800">{text}</span>
+          )}
         </div>
-      </Modal>
+        {kids.length > 0 && expanded && <ul>{kids.map((k) => row(k, depth + 1))}</ul>}
+      </li>
+    );
+  };
+
+  const roots = tree.filter(matches);
+  return (
+    <div>
+      <span className="mb-1 flex items-center gap-2 text-sm font-medium text-gray-700" id="hq-filter-label">
+        <Filter className="w-4 h-4" aria-hidden="true" />
+        Which HQ (Filter by)
+      </span>
+      <div className="rounded-lg border border-gray-200 bg-gray-50/60" role="group" aria-labelledby="hq-filter-label">
+        <div className="border-b border-gray-200 p-3">
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" aria-hidden="true" />
+            <input
+              type="search"
+              aria-label="Search managers"
+              placeholder={SEARCH_PLACEHOLDER}
+              value={search}
+              onChange={(e) => onSearch(e.target.value)}
+              className="min-h-11 w-full rounded-lg border border-gray-300 bg-white py-2 pl-9 pr-3 text-sm"
+            />
+          </div>
+        </div>
+        <ul className="max-h-96 overflow-y-auto p-2" data-testid="hq-tree">
+          {roots.length === 0 && <li className="px-2 py-2 text-sm text-gray-500">No manager matches “{search}”.</li>}
+          {roots.map((nd) => row(nd, 0))}
+        </ul>
+        {ticked.size > 0 && (
+          <div className="border-t border-gray-200 p-2">
+            <Button type="button" variant="ghost" size="sm" className="min-h-11 w-full justify-center" onClick={onClear}>
+              Clear All ({ticked.size} selected)
+            </Button>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

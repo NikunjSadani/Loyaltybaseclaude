@@ -388,7 +388,7 @@ function ExcelCard({
         {preview && (
           <div className="space-y-3 rounded-lg border border-gray-200 p-3 text-sm">
             <p>
-              <strong>{preview.fileName}</strong>: {preview.rowsInFile} row(s) — {preview.validRows.length} valid, {preview.rejectedCount} rejected
+              <strong>{preview.fileName}</strong>: {preview.rowsInFile} {preview.rowsInFile === 1 ? 'row' : 'rows'} — {preview.validRows.length} valid, {preview.rejectedCount} rejected
               {preview.blankRows ? `, ${preview.blankRows} blank (ignored)` : ''}.
             </p>
             {preview.totals.perClub.length > 0 && (

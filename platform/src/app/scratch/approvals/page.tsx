@@ -67,6 +67,8 @@ export default function ScratchApprovalsPage() {
 type ListState = { status: 'loading' } | { status: 'error'; message: string } | { status: 'ready'; page: ApprovalPage; items: ApprovalRow[] };
 type Dialog = { row: ApprovalRow; decision: 'APPROVED' | 'REJECTED' } | null;
 
+const countOf = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString('en-IN')} ${n === 1 ? one : many}`;
+
 const STATUS_TABS: { value: ApprovalStatusFilter; label: string }[] = [
   { value: 'PENDING', label: 'Awaiting approval' },
   { value: 'APPROVED', label: 'Approved' },
@@ -232,10 +234,10 @@ function Approvals({ campaign, picker }: { me: ScratchMe; campaign: ScratchMeCam
 
       {s && (
         <div className="grid gap-2 sm:grid-cols-4" aria-label="Approval totals">
-          <Tile label="Awaiting approval" value={`${s.pending.cards.toLocaleString('en-IN')} cards`} sub={formatInrPaise(s.pending.amountPaise)} />
-          <Tile label="Not in list (awaiting)" value={`${s.pendingNotInList.toLocaleString('en-IN')} cards`} sub="check before approving" warn={s.pendingNotInList > 0} />
-          <Tile label="Approved" value={`${s.approved.cards.toLocaleString('en-IN')} cards`} sub={formatInrPaise(s.approved.amountPaise)} />
-          <Tile label="Rejected" value={`${s.rejected.cards.toLocaleString('en-IN')} cards`} sub={formatInrPaise(s.rejected.amountPaise)} />
+          <Tile label="Awaiting approval" value={countOf(s.pending.cards, 'card')} sub={formatInrPaise(s.pending.amountPaise)} />
+          <Tile label="Not in list (awaiting)" value={countOf(s.pendingNotInList, 'card')} sub="check before approving" warn={s.pendingNotInList > 0} />
+          <Tile label="Approved" value={countOf(s.approved.cards, 'card')} sub={formatInrPaise(s.approved.amountPaise)} />
+          <Tile label="Rejected" value={countOf(s.rejected.cards, 'card')} sub={formatInrPaise(s.rejected.amountPaise)} />
         </div>
       )}
 

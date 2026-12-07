@@ -260,7 +260,10 @@ body:has(.scratch-theme) [role='dialog'] button.focus-visible\:outline-offset-2 
 }
 
 /* ── 7. Tabs (components/ui/tabs underline bar → old shadcn segmented pill) ───────────────────────────────────── */
-.scratch-theme [role='tablist'] {
+/* Scoped to the shared Tabs component (its triggers carry data-state). Hand-built tab rows (e.g. the Approvals status
+   chips: role="tab" + aria-selected, filled bg-gray-900 + text-white when selected) keep their own colours — the
+   unscoped rule made the selected chip dark-red text on a red fill (staging 2026-12-07). */
+.scratch-theme [role='tablist']:has(> [role='tab'][data-state]) {
   width: fit-content;
   max-width: 100%;
   gap: 0.25rem;
@@ -269,7 +272,7 @@ body:has(.scratch-theme) [role='dialog'] button.focus-visible\:outline-offset-2 
   border-radius: calc(var(--st-radius) - 2px);
   background-color: var(--color-gray-100);
 }
-.scratch-theme [role='tablist'] > [role='tab'] {
+.scratch-theme [role='tablist'] > [role='tab'][data-state] {
   margin-bottom: 0;
   border-bottom-width: 0;
   border-radius: calc(var(--st-radius) - 4px);

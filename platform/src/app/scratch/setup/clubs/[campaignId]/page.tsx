@@ -38,7 +38,7 @@ function outcomeOf(r: FundResult<ClubSaveResult | { deleted: true; id: string }>
   if (d.firstBandMoved) warnings.push(`The first band moved to ${d.firstBandMoved} cases with the club minimum.`);
   if (d.outletsOverCap?.length) {
     warnings.push(
-      `${d.outletsOverCap.length} outlet(s) already hold more cards than the new cap and will get no more: ${d.outletsOverCap
+      `${d.outletsOverCap.length} ${d.outletsOverCap.length === 1 ? 'outlet already holds' : 'outlets already hold'} more cards than the new cap and will get no more: ${d.outletsOverCap
         .map((o) => `${o.outletCode} (${o.cardsIssued})`)
         .join(', ')}.`,
     );
@@ -175,7 +175,7 @@ function ClubEditor({ club, onDone }: { club: ScratchClub; onDone: (o: Outcome) 
                       variant="ghost"
                       disabled={busy}
                       aria-label="Remove band"
-                      onClick={() => setConfirmDelete({ kind: 'band', id: b.id, label: `from ${b.minCases} cases → ${b.cards} card(s)` })}
+                      onClick={() => setConfirmDelete({ kind: 'band', id: b.id, label: `from ${b.minCases} cases → ${b.cards} ${b.cards === 1 ? 'card' : 'cards'}` })}
                     >
                       <Trash2 className="h-4 w-4" aria-hidden />
                     </Button>

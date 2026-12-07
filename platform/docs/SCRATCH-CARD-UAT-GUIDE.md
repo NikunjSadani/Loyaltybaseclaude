@@ -1,6 +1,6 @@
 # Scratch cards — UAT walkthrough on staging (Pladis India)
 
-_Written 2026-12-05 for staging `1231b8d6`. Screen and button names below are taken from the code, word for word._
+_Updated 2026-12-07 for staging `ff437768` (new look, tile Home, simpler Redeem). Screen and button names below are taken from the code, word for word._
 _Use it for your own run-through first, then to walk Pladis through their UAT._
 
 ---
@@ -18,7 +18,7 @@ _Use it for your own run-through first, then to walk Pladis through their UAT._
 
 The rep's **Cumulative cases sold** decides the club and how many cards the outlet gets.
 
-| Club | Cases | Cards the outlet gets | Cards created | With XSR1 (9000000325) |
+| Club | Cases | Cards the outlet gets | Cards created | With XSR1 at set-up (9000000325) |
 |---|---|---|---|---|
 | Classic | 5 – 14 | 1 card | 15 (from 1 Dec) | 4 |
 | Privilege | 15 – 39 | 15–29 cases: 2 cards · 30–39: 3 cards | 22: 10 × ₹50, 8 × ₹100, 4 × ₹200 | 10 |
@@ -32,16 +32,20 @@ The rest stays in the pool (Privilege 12, Elite 12) so you can practise **Alloca
 
 | Who | Mobile | What they see |
 |---|---|---|
-| Pladis HO (client admin) | 9000000310 | Dashboard, Allocate, Transactions, Unclaimed, Reports, **Approvals** |
-| Pladis MIS user | 9000000311 | Dashboard, Transactions, Unclaimed, Reports — **view only**, no Resend |
-| Sales hierarchy, top → bottom | 9000000320 (PLD-NSM) … 9000000324 | Dashboard, Allocate (if they have a team), Redeem, Transactions, Unclaimed, Reports (NSM / ZNM only) |
-| Sales rep **XSR1** | **9000000325** | Redeem, Dashboard, Transactions, Unclaimed (no Allocate — nobody below) |
+| Pladis HO (client admin) | 9000000310 | Home, **Approvals**, Summary, Transactions, Unclaimed, Allocate, Reports |
+| Pladis MIS user | 9000000311 | Home, Summary, Transactions, Unclaimed, Reports — **view only**, no Resend |
+| Sales hierarchy, top → bottom | 9000000320 (PLD-NSM) … 9000000324 | Home, Redeem, Summary, Allocate (if they have a team), Transactions, Unclaimed, Reports (NSM / ZNM only) |
+| Sales rep **XSR1** | **9000000325** | Home, **Redeem**, My summary, Transactions, Unclaimed (no Allocate — nobody below) |
 | Sales rep XSR2 | 9000000326 | Same as XSR1 |
 | Gifsy (you) | your own Gifsy admin login | Everything above **plus Payments and Setup** |
 
-**Gifsy login:** the Gifsy pages have no menu link into scratch cards. Open Pladis India the way you open any client, then go to **`https://uat-pladisindia.gifsy.in/scratch/dashboard`**. The Pladis users land there on their own after signing in.
+**Everyone lands on Home** — big tiles, one per screen you can use, most-used first, with counts on them (e.g. "23 cards in hand" on a rep's Redeem tile, "2 cards to approve" on HO's Approvals tile). The figures page that used to be the landing is now **Summary** ("My summary" for reps), one tap away.
 
-**Phone vs laptop:** every screen works on both. On a phone the bottom bar shows each role's 4 most-used screens plus **More** (the rest).
+**Gifsy login:** the Gifsy pages have no menu link into scratch cards yet. Open Pladis India the way you open any client, then — **in that same tab, keeping its web address** — change the end of the address to **`/scratch/home`**. Sign-ins belong to a web address: if `uat-pladisindia.gifsy.in` is signed in as a Pladis user, links there open as that user.
+
+**Campaign:** the campaign is chosen once, at the top of the screen (with one campaign it just shows its name). Every screen follows it.
+
+**Phone vs laptop:** every screen works on both. On a phone the bottom bar shows Home plus the role's most-used screens (a rep: Home, Redeem, Summary, Transactions, Unclaimed), and **More** for the rest.
 
 **Tip:** use one browser for yourself and a private / incognito window for the second role, so you don't keep signing out.
 
@@ -65,11 +69,12 @@ Menu **Setup** → **Scratch-card campaigns** → open **PLUAT1**.
 
 Sign in as **HO (9000000310)** → **Allocate** → **Allocate cards**.
 
-1. Pick **Campaign** PLUAT1 and the **Club**.
-2. The figures at the top: **In pool**, **Allocated from pool**, **Held**, **Received**, **Self-redeemed**, **Team-redeemed**.
-3. **Give cards to** → the person directly below you → **Number of cards** → confirm "Allocate cards?".
-4. Sign in as each level below in turn and pass cards down until **XSR1 (9000000325)** holds some.
-5. Also try **Take back from (team)** → "Retrieve cards?" — cards come back up one level.
+1. The amber note at the top: cards given to an outlet and redeemed are used up for good, even if the company later rejects them.
+2. The **all-clubs table** shows every club at once (HO / Gifsy: the campaign pool; sales: **In hand**, **Given to team**, **Redeemed by you**, **Redeemed by your team**). Pick the **Club** to work with.
+3. The team table shows each person's figures and a **Redeemed %** column.
+4. **Give cards to** → the person directly below you → **Number of cards** → confirm "Allocate cards?".
+5. Sign in as each level below in turn and pass cards down until **XSR1 (9000000325)** holds some.
+6. Also try **Take back from (team)** → "Retrieve cards?" — cards come back up one level.
 
 ✅ Expect: you can only give to your own team; you can't give more than you hold.
 
@@ -77,15 +82,15 @@ Sign in as **HO (9000000310)** → **Allocate** → **Allocate cards**.
 
 ## 3. Sales rep — redeem cards to an outlet (Redeem)
 
-Sign in as **XSR1 (9000000325)** → **Redeem** → **Redeem to an outlet**. The four steps:
+Sign in as **XSR1 (9000000325)** → tap the big **Redeem** tile on Home. At the top: one tile per club with your **cards in hand**. Then the steps:
 
-1. **Look up the outlet** — type an **Outlet ID**. A known outlet shows "In the outlet list". An unknown one shows "New outlet — it will be added as "not in list"" (you can then type **Outlet name (optional)**).
+1. **Outlet ID** — just type it; the outlet is **found automatically** a moment after you stop typing. A known outlet shows "In the outlet list". For an ID that isn't in the list yet, it says "No outlet with this ID yet. Finish typing the ID, then press Look up to add it as a new outlet." → press **Look up** once (deliberate, so a half-typed ID never creates an outlet). You can then type **Outlet name (optional)**.
 2. **Outlet mobile number** — 10 digits. **To see the outlet side yourself, type your own mobile here** (see step 4).
 3. **Verify the OTP** — on staging the page says in amber "No SMS went to … — this is a test server. Enter the test OTP below." → type **123456**.
-4. **Cumulative cases sold (this campaign)** — e.g. 6. Under 5 shows "No cards can be given for these cases."
-5. Submit → a success box with the reference (e.g. `SC-PLUAT1-00000x`) and **Redeem another outlet**.
+4. **Cumulative cases sold (this campaign)** — the outlet's total so far (the help text shows the last recorded total). The cards are **worked out automatically**: two big figures, **Club** and **Cards now**. E.g. 20 → Privilege, 2 cards. Under 5 shows "No cards can be given for these cases."
+5. Read the amber warning above Submit (cards given are used up even if later rejected) → **Submit** → a success box with the reference (e.g. `SC-PLUAT1-00000x`) and **Redeem another outlet**.
 
-Below it, **My redemptions** lists what you gave. "Amounts stay hidden until the outlet scratches." Each row shows whether the link message went out, and has **Send a new link** (the old link stops working).
+Below it, **My redemptions** lists what you gave. "Amounts stay hidden until the outlet scratches." Each row has **one plain status** — e.g. "Reached the outlet" (delivered, or the outlet opened the link), "Waiting for delivery report", "Not delivered — send a new link" — with **Delivery details** (per channel) underneath, opened automatically when a message failed. **Send a new link** makes a fresh link (the old link stops working).
 
 ✅ Expect: the rep never sees prize amounts. The cards come off the rep's holding. The same OTP can't be used twice ("This OTP was already used for a redemption — verify the outlet mobile again.").
 
@@ -112,11 +117,11 @@ When the link opens, the outlet sees:
 
 ---
 
-## 5. Everyone — follow up (Dashboard, Transactions, Unclaimed, Reports)
+## 5. Everyone — follow up (Summary, Transactions, Unclaimed, Reports)
 
 | Screen | What to check |
 |---|---|
-| **Dashboard** | Cards issued / scratched, Redemptions, **Links not yet scratched**, **Needs attention** (e.g. amber "Redemptions to check", **Removed users holding cards**), Zones, Message counters. |
+| **Summary** ("My summary" for reps) | Cards issued / scratched, Redemptions, **Links not yet scratched**, **Needs attention** (e.g. amber "Redemptions to check", **Removed users holding cards**), Zones, Message counters. |
 | **Transactions** | Every redemption in your area (a manager sees their whole team; HO / MIS see everything). Filters: Whose, Club, From, Search, **Flagged to check only**. Click a flag to see **Why this redemption is flagged**. Download the **Outlet list** / **Outlet progress**. |
 | **Unclaimed** | Links the outlet hasn't finished, with **Where the outlet stopped**. Rep / manager / HO can send a new link; MIS can only look. |
 | **Reports** | The history Excel (NSM, ZNM, HO, MIS, Gifsy). Filters: Whose, Club, From, Search. |
@@ -129,8 +134,8 @@ When the link opens, the outlet sees:
 
 Sign in as **HO (9000000310)** → **Approvals**.
 
-1. The totals: **Awaiting approval**, **Approved**, **Rejected**.
-2. Approve / reject card by card, with a **Remark**.
+1. The totals: **Awaiting approval**, **Not in list (awaiting)**, **Approved**, **Rejected**. Below them, tabs to switch between Awaiting / Approved / Rejected / All. (Known: the selected tab is hard to read in Pladis red — fix pending.)
+2. Approve / reject card by card, with a **Remark**. **Approve** is a filled button; **Reject** is outlined in red, so they can't be confused.
 3. Or in bulk: **Approve in bulk with Excel** → download, fill in, **Upload filled Excel** → the preview shows **Rows not applied** and why, before anything is saved.
 
 ✅ Expect: two people deciding the same card at once → the second gets "Your decision for card X was NOT saved: …".
@@ -153,11 +158,11 @@ Your Gifsy login → **Payments**.
 
 ## 8. Things to try that should be refused
 
-- Rep redeems with no cards held → "You hold no cards for this campaign. Ask your manager to allocate cards before redeeming."
+- Rep redeems with no cards in hand → an amber note to ask the manager to allocate cards before redeeming.
 - Campaign switched OFF → redeem says "This campaign is closed."; the outlet's link says "This campaign is closed", with "Rewards you already scratched will still be processed, and paid if the company approves them."
 - Wrong outlet ID format → "This outlet ID does not match the campaign format."
 - MIS user tries to send a new link → no button.
-- A Pladis user opens `/admin/...` → sent back to the scratch dashboard.
+- A Pladis user opens `/admin/...` → sent back to scratch **Home**.
 
 ---
 

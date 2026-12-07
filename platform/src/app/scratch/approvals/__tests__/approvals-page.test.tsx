@@ -90,7 +90,7 @@ describe('/scratch/approvals', () => {
     expect(within(card).getByText(/Not in list — check before approving/)).toBeInTheDocument();
     expect(within(card).getByText('₹50.00')).toBeInTheDocument();
     expect(within(card).getByRole('button', { name: 'Approve PL-AAAA2222' })).toBeEnabled();
-    expect(screen.getByLabelText('Approval totals')).toHaveTextContent(/Not in list \(awaiting\)1 cards/);
+    expect(screen.getByLabelText('Approval totals')).toHaveTextContent(/Not in list \(awaiting\)1 card(?!s)/);
   });
 
   it('approve: the real outcome; the row leaves "awaiting" IN PLACE (no reload), its sibling gets the message state, tiles move', async () => {
@@ -114,7 +114,7 @@ describe('/scratch/approvals', () => {
     expect(within(screen.getByTestId('card-PL-BBBB3333')).getByText(/Approved message queued/)).toBeInTheDocument();
     expect(listCalls()).toHaveLength(1); // no reload — paging kept
     expect(screen.getByText(/^1 card · showing 1$/)).toBeInTheDocument();
-    expect(screen.getByLabelText('Approval totals')).toHaveTextContent(/Approved1 cards₹50.00/);
+    expect(screen.getByLabelText('Approval totals')).toHaveTextContent(/Approved1 card₹50.00/);
     expect(screen.getByLabelText('Approval totals')).toHaveTextContent(/Not in list \(awaiting\)0 cards/);
   });
 

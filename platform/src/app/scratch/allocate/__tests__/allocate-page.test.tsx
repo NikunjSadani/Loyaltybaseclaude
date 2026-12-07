@@ -1,9 +1,11 @@
 /// <reference types="vitest/globals" />
 /**
- * /scratch/allocate (WP-W4, design §7.1): balances per club, removed-users tile (M3) with one-click Retrieve,
- * allocate → confirm → server result, server refusals shown verbatim, retrieval preview text (OQ-2′ / OQ-13) before
- * confirm, closed-campaign banner with no forms (OQ-14), MIS read-only.
- * Run: npx vitest run src/app/scratch/allocate/__tests__/allocate-page.test.tsx
+ * /scratch/allocate — "Allocate/Retrieve Cards" rebuilt to the old app's layout (owner 2026-12-07, "best of both worlds"):
+ * My Card Balance (sales + pool columns), Card Management (operation buttons, "Allocation to" role filter, "Which HQ"
+ * tick boxes + search, "Employee HQ" picker "ERP ID – Name", club "(N available)", Number of Cards, one button), the
+ * new-app safety (confirm + server preview, idempotency keys, server wording, removed-user retrieval, deep link,
+ * closed campaign, MIS read-only) and the Card Distribution Overview slot.
+ * Run: npx vitest run src/app/scratch/allocate --maxWorkers=2 --minWorkers=1
  */
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -21,337 +23,396 @@ vi.mock('@/lib/scratch/allocation', async (orig) => {
   const actual = await orig<typeof import('@/lib/scratch/allocation')>();
   return { ...actual, scratchAllocationApi: api };
 });
+// The overview tree is built and tested separately — here we only check the page hands it the team view.
+const treeProps = vi.hoisted(() => ({ last: null as unknown }));
+vi.mock('../_components/distribution-tree', () => ({
+  CardDistributionTree: ({ view }: { view: unknown }) => {
+    treeProps.last = view;
+    return <div data-testid="distribution-tree-stub" />;
+  },
+}));
 
 import ScratchAllocatePage from '../page';
 import { ScratchCampaignSwitch, ScratchHeaderCampaignContext } from '../../_components/scratch-campaign-switch';
 
-const bal = (held: number, extra = {}) => ({ g: { received: held, allocated: 0, held, selfRedeemed: 0, teamRedeemed: 0, ...extra } });
+type Bal = { received: number; allocated: number; held: number; selfRedeemed: number; teamRedeemed: number };
+const Z: Bal = { received: 0, allocated: 0, held: 0, selfRedeemed: 0, teamRedeemed: 0 };
+const b = (x: Partial<Bal> = {}): Bal => ({ ...Z, ...x });
 const person = (id: string, name: string, extra: Record<string, unknown> = {}) => ({
-  id, name, employeeCode: `E-${id}`, levelName: 'SO', levelCode: 'SO', level: 4, reportingToId: 'me', reportingToName: 'Me',
-  isActive: true, removed: false, balances: bal(0), ...extra,
+  id, name, employeeCode: `E-${id}`, levelName: 'SO', levelCode: 'SO', level: 3, reportingToId: 'me', reportingToName: 'Asha',
+  isActive: true, removed: false, balances: { g: b(), s: b() }, ...extra,
 });
+const ASM = { levelName: 'ASM', levelCode: 'ASM', level: 2 };
+
+const CLUBS = [{ id: 'g', name: 'Gold', sortOrder: 1 }, { id: 's', name: 'Silver', sortOrder: 2 }];
+const ME = person('me', 'Asha', {
+  levelName: 'RSM', levelCode: 'RSM', level: 1, reportingToId: null,
+  balances: { g: b({ received: 20, allocated: 8, held: 12, selfRedeemed: 1, teamRedeemed: 4 }), s: b() },
+});
+// me → Arun (ASM) → Ravi (SO, holds Gold 3 + Silver 2), Kiran (SO, inactive); me → Anil (ASM) → Meena (SO)
+const MEMBERS = [
+  person('a1', 'Arun', { ...ASM }),
+  person('a2', 'Anil', { ...ASM }),
+  person('s1', 'Ravi', { reportingToId: 'a1', balances: { g: b({ received: 3, held: 3, selfRedeemed: 2 }), s: b({ received: 2, held: 2 }) } }),
+  person('s2', 'Meena', { reportingToId: 'a2' }),
+  person('s3', 'Kiran', { reportingToId: 'a1', isActive: false }),
+];
+const GONE = person('r', 'Gone Guy', { removed: true, reportingToId: 'a1', balances: { g: b({ received: 5, held: 5, selfRedeemed: 1 }), s: b() } });
 
 const VIEW = {
   campaign: { id: 'c1', name: 'Diwali', code: 'DIW', liveState: 'LIVE', live: true, closedMessage: null },
-  clubs: [{ id: 'g', name: 'Gold', sortOrder: 1 }],
-  actor: { kind: 'SALES', canMove: true, me: person('me', 'Asha', { balances: bal(12, { selfRedeemed: 1, teamRedeemed: 4 }) }) },
+  clubs: CLUBS,
+  actor: { kind: 'SALES', canMove: true, me: ME },
   pool: null,
-  members: [person('a', 'Ravi', { balances: bal(3) }), person('b', 'Meena')],
-  removedHolders: [person('r', 'Gone Guy', { removed: true, balances: bal(5) })],
+  members: MEMBERS,
+  removedHolders: [GONE],
   removedHeldTotal: 5,
 };
+const POOL_VIEW = { ...VIEW, actor: { kind: 'POOL', canMove: true, me: null }, pool: { g: { inPool: 40, allocatedFromPool: 60 } } };
 
 const MOVE = (kind: 'ALLOCATE' | 'RETRIEVE', message: string, extra = {}) => ({
   ok: true as const,
   data: { allocationId: 'al1', kind, replayed: false, clubId: 'g', clubName: 'Gold', count: 2, from: null, to: null, hops: [], levelsDropped: [], message, ...extra },
 });
+const PREVIEW = (summary: string, extra = {}) => ({
+  ok: true as const,
+  data: {
+    clubId: 'g', clubName: 'Gold', requested: 2, available: 3, short: false, from: { id: 's1', name: 'Ravi', employeeCode: 'E-s1', removed: false },
+    to: { id: 'me', name: 'Asha', employeeCode: 'E-me', removed: false }, wholePathReversed: 0, levelsDropped: [], summary, ...extra,
+  },
+});
 
 beforeEach(() => {
   vi.clearAllMocks();
+  treeProps.last = null;
   api.campaigns.mockResolvedValue({ ok: true, data: [{ id: 'c1', name: 'Diwali', code: 'DIW', startsAt: '', endsAt: '', liveState: 'LIVE', live: true }] });
   api.team.mockResolvedValue({ ok: true, data: VIEW });
 });
+afterEach(() => window.history.replaceState(null, '', '/'));
 
+const pickerOptions = (prefix: string) => {
+  fireEvent.focus(screen.getByTestId(`${prefix}-input`));
+  fireEvent.click(screen.getByTestId(`${prefix}-input`));
+  const list = screen.queryByTestId(`${prefix}-list`);
+  const opts = list ? within(list).queryAllByRole('option').map((o) => o.textContent) : [];
+  fireEvent.keyDown(screen.getByTestId(`${prefix}-input`), { key: 'Escape' });
+  return opts;
+};
 function pick(prefix: string, label: string) {
   fireEvent.focus(screen.getByTestId(`${prefix}-input`));
   fireEvent.click(screen.getByTestId(`${prefix}-input`));
   fireEvent.mouseDown(screen.getByTestId(`${prefix}-option-${label}`));
 }
+const cells = (row: HTMLElement) => within(row).getAllByRole('cell').map((c) => c.textContent);
+const clubOptions = () => within(screen.getByLabelText('Club') as HTMLSelectElement).getAllByRole('option').map((o) => o.textContent);
+const ready = () => screen.findByRole('heading', { name: 'Card Management' });
 
-describe('/scratch/allocate', () => {
-  it('shows my balance per club, the team table and the removed-users tile', async () => {
-    render(<ScratchAllocatePage />);
-    expect(await screen.findByText('Cards held by removed users: 5')).toBeInTheDocument();
-    expect(screen.getByRole('group', { name: 'Your balance' })).toHaveTextContent(/In hand\s*12/);
-    expect(screen.getByRole('group', { name: 'Your balance' })).toHaveTextContent(/Redeemed by your team\s*4/);
-    expect(screen.getByRole('group', { name: 'Your balance' })).toHaveTextContent(/Redeemed by you\s*1/);
-    expect(screen.getByRole('group', { name: 'Your balance' })).toHaveTextContent(/Given to team\s*0/);
-    expect(screen.getByText('Ravi · E-a')).toBeInTheDocument();
-    expect(screen.getByText('Gone Guy · E-r')).toBeInTheDocument();
-    expect(screen.getByText('Removed')).toBeInTheDocument();
-  });
-
-  it('allocate: pick → count → confirm → server message; balances reloaded', async () => {
-    api.allocate.mockResolvedValue(MOVE('ALLOCATE', '2 Gold cards allocated from Asha to Ravi.'));
-    render(<ScratchAllocatePage />);
-    await screen.findByText('Cards held by removed users: 5');
-    pick('allocate-target', 'Ravi · E-a · SO');
-    fireEvent.change(screen.getByLabelText('Number of cards'), { target: { value: '2' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Allocate' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Confirm allocation' }));
-    expect(await screen.findByText('2 Gold cards allocated from Asha to Ravi.')).toBeInTheDocument();
-    expect(api.allocate).toHaveBeenCalledWith('c1', expect.objectContaining({ clubId: 'g', toSalesUserId: 'a', count: 2, idempotencyKey: expect.any(String) }));
-    expect(api.team).toHaveBeenCalledTimes(2);
-  });
-
-  it('a count above what I hold is stopped early with the reason', async () => {
-    render(<ScratchAllocatePage />);
-    await screen.findByText('Cards held by removed users: 5');
-    pick('allocate-target', 'Ravi · E-a · SO');
-    fireEvent.change(screen.getByLabelText('Number of cards'), { target: { value: '13' } });
-    expect(screen.getByText('Only 12 cards available.')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Allocate' })).toBeDisabled();
-  });
-
-  it('server refusal is shown verbatim (never swallowed)', async () => {
-    api.allocate.mockResolvedValue({ ok: false, status: 409, message: 'You hold only 1 free Gold card right now — 2 requested. Nothing was moved.' });
-    render(<ScratchAllocatePage />);
-    await screen.findByText('Cards held by removed users: 5');
-    pick('allocate-target', 'Ravi · E-a · SO');
-    fireEvent.change(screen.getByLabelText('Number of cards'), { target: { value: '2' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Allocate' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Confirm allocation' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent('You hold only 1 free Gold card right now — 2 requested. Nothing was moved.');
-  });
-
-  it('retrieve from a removed user via the tile: server preview (levels that drop) → confirm', async () => {
-    api.previewRetrieval.mockResolvedValue({
-      ok: true,
-      data: {
-        clubId: 'g', clubName: 'Gold', requested: 2, available: 2, short: false, from: { id: 'r', name: 'Gone Guy', employeeCode: null, removed: true },
-        to: { id: 'me', name: 'Asha', employeeCode: null, removed: false }, wholePathReversed: 0, levelsDropped: [],
-        summary: '2 Gold cards will move from Gone Guy to you. These counts drop: Gone Guy (removed) −2, Ravi −2.',
-      },
+describe('/scratch/allocate — old layout', () => {
+  describe('1. My Card Balance', () => {
+    it('SALES: one table, every club, the old columns and figures; no figure boxes or club buttons', async () => {
+      render(<ScratchAllocatePage />);
+      const table = await screen.findByRole('table', { name: 'My Card Balance' });
+      expect(screen.getByText('Your current card allocation across all clubs')).toBeInTheDocument();
+      expect(within(table).getAllByRole('columnheader').map((h) => h.textContent)).toEqual([
+        'Club', 'Received', 'Allocated', 'Self Redeemed', 'Total Redeemed', 'Available to Allocate',
+      ]);
+      expect(within(screen.getByTestId('all-clubs-row-g')).getByRole('rowheader')).toHaveTextContent('Gold');
+      // Total Redeemed = self 1 + team 4; Available to Allocate = held 12
+      expect(cells(screen.getByTestId('all-clubs-row-g'))).toEqual(['20', '8', '1', '5', '12']);
+      expect(cells(screen.getByTestId('all-clubs-row-s'))).toEqual(['0', '0', '0', '0', '0']);
+      expect(screen.queryByRole('group', { name: 'Your balance' })).toBeNull();
+      expect(screen.queryByRole('group', { name: 'Club' })).toBeNull();
     });
-    api.retrieve.mockResolvedValue(MOVE('RETRIEVE', '2 Gold cards retrieved from Gone Guy to Asha.', { levelsDropped: [{ person: { id: 'r', name: 'Gone Guy', employeeCode: null, removed: true }, count: 2 }] }));
-    render(<ScratchAllocatePage />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Retrieve from Gone Guy' }));
-    await waitFor(() => expect(screen.getByTestId('retrieve-removed-input')).toHaveValue('Gone Guy · E-r · SO (removed) — holds 5'));
-    fireEvent.change(screen.getByLabelText('Number of cards'), { target: { value: '2' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Review retrieval' }));
-    expect(await screen.findByText(/These counts drop: Gone Guy \(removed\) −2, Ravi −2/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Confirm retrieval' }));
-    expect(await screen.findByText('2 Gold cards retrieved from Gone Guy to Asha.')).toBeInTheDocument();
-    expect(screen.getByText(/Counts reduced: Gone Guy \(removed\) −2/)).toBeInTheDocument();
-    expect(api.retrieve).toHaveBeenCalledWith('c1', expect.objectContaining({ fromSalesUserId: 'r', count: 2, clubId: 'g' }));
-  });
 
-  it('closed campaign (OQ-14): banner with the reason, no allocate/retrieve forms', async () => {
-    api.team.mockResolvedValue({
-      ok: true,
-      data: { ...VIEW, campaign: { ...VIEW.campaign, live: false, liveState: 'ENDED', closedMessage: 'Allocation and retrieval are closed: This campaign has ended.' }, actor: { ...VIEW.actor, canMove: false } },
+    it('SALES: counts use Indian digit grouping', async () => {
+      api.team.mockResolvedValue({ ok: true, data: { ...VIEW, actor: { ...VIEW.actor, me: { ...ME, balances: { g: b({ received: 1234567, held: 1234567 }), s: b() } } } } });
+      render(<ScratchAllocatePage />);
+      await screen.findByRole('table', { name: 'My Card Balance' });
+      expect(cells(screen.getByTestId('all-clubs-row-g'))).toEqual(['12,34,567', '0', '0', '0', '12,34,567']);
     });
-    render(<ScratchAllocatePage />);
-    expect(await screen.findByText('Allocation and retrieval are closed: This campaign has ended.')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Allocate' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /Retrieve from/ })).not.toBeInTheDocument();
+
+    it('POOL: Total cards / Allocated / Total Redeemed / Available; "—" where the server sent no pool figure', async () => {
+      api.team.mockResolvedValue({ ok: true, data: POOL_VIEW });
+      render(<ScratchAllocatePage />);
+      const table = await screen.findByRole('table', { name: 'Card Balance — campaign pool' });
+      expect(within(table).getAllByRole('columnheader').map((h) => h.textContent)).toEqual([
+        'Club', 'Total cards', 'Allocated', 'Total Redeemed', 'Available to Allocate',
+      ]);
+      // total = 40 in pool + 60 allocated; redeemed = 60 allocated − held by anyone (Ravi 3 + Gone Guy 5) = 52
+      expect(cells(screen.getByTestId('all-clubs-row-g'))).toEqual(['100', '60', '52', '40']);
+      expect(cells(screen.getByTestId('all-clubs-row-s'))).toEqual(['—', '—', '—', '—']);
+      expect(within(table).queryByText('Self Redeemed')).toBeNull();
+    });
   });
 
-  it('MIS: read-only — pool figures, no forms', async () => {
-    api.team.mockResolvedValue({ ok: true, data: { ...VIEW, actor: { kind: 'READ', canMove: false, me: null }, pool: { g: { inPool: 40, allocatedFromPool: 60 } } } });
-    render(<ScratchAllocatePage />);
-    expect(await screen.findByText(/View only/)).toBeInTheDocument();
-    expect(screen.getByRole('group', { name: 'Campaign pool' })).toHaveTextContent(/In pool\s*40/);
-    expect(screen.queryByRole('button', { name: 'Allocate' })).not.toBeInTheDocument();
+  describe('2. Card Management — filters + picker', () => {
+    it('Operation buttons with aria-pressed; "Allocation to" lists All Roles + every level below me', async () => {
+      render(<ScratchAllocatePage />);
+      await ready();
+      expect(screen.getByRole('button', { name: '+ Allocate Cards', pressed: true })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '− Retrieve Cards', pressed: false })).toBeInTheDocument();
+      const role = screen.getByLabelText('Allocation to') as HTMLSelectElement;
+      expect(within(role).getAllByRole('option').map((o) => o.textContent)).toEqual(['All Roles', 'ASM', 'SO']);
+      // no HQ filter until a role is picked
+      expect(screen.queryByText('Which HQ (Filter by)')).toBeNull();
+    });
+
+    it('Employee HQ shows "ERP ID – Name"; inactive people are named, not silently dropped', async () => {
+      render(<ScratchAllocatePage />);
+      await ready();
+      expect(pickerOptions('employee-hq')).toEqual(['E-a1 – Arun', 'E-a2 – Anil', 'E-s1 – Ravi', 'E-s2 – Meena']);
+      expect(screen.getByText(/Not listed \(inactive — cards cannot be allocated to them\): E-s3 – Kiran/)).toBeInTheDocument();
+    });
+
+    it('role filter narrows the picker; HQ ticks narrow it to the ticked managers; Clear All; search', async () => {
+      render(<ScratchAllocatePage />);
+      await ready();
+      fireEvent.change(screen.getByLabelText('Allocation to'), { target: { value: 'SO' } });
+      expect(pickerOptions('employee-hq')).toEqual(['E-s1 – Ravi', 'E-s2 – Meena']);
+      expect(screen.getByText('Which HQ (Filter by)')).toBeInTheDocument();
+      const arun = screen.getByRole('checkbox', { name: 'E-a1 – Arun (ASM)' });
+      expect(screen.getByRole('checkbox', { name: 'E-a2 – Anil (ASM)' })).not.toBeChecked();
+      fireEvent.click(arun);
+      expect(arun).toBeChecked();
+      expect(pickerOptions('employee-hq')).toEqual(['E-s1 – Ravi']);
+      fireEvent.click(screen.getByRole('button', { name: 'Clear All (1 selected)' }));
+      expect(pickerOptions('employee-hq')).toEqual(['E-s1 – Ravi', 'E-s2 – Meena']);
+      fireEvent.change(screen.getByRole('searchbox', { name: 'Search managers' }), { target: { value: 'e-a2' } });
+      expect(screen.queryByRole('checkbox', { name: 'E-a1 – Arun (ASM)' })).toBeNull();
+      expect(screen.getByRole('checkbox', { name: 'E-a2 – Anil (ASM)' })).toBeInTheDocument();
+      fireEvent.change(screen.getByRole('searchbox', { name: 'Search managers' }), { target: { value: 'zzz' } });
+      expect(screen.getByText('No manager matches “zzz”.')).toBeInTheDocument();
+    });
+
+    it('POOL: managers above the role show as an accordion at the top level, tick boxes on the direct managers', async () => {
+      const r1 = person('r1', 'Rohan', { levelName: 'RSM', levelCode: 'RSM', level: 1, reportingToId: null });
+      const members = [r1, ...MEMBERS.map((m) => (m.levelCode === 'ASM' ? { ...m, reportingToId: 'r1' } : m))];
+      api.team.mockResolvedValue({ ok: true, data: { ...POOL_VIEW, members } });
+      render(<ScratchAllocatePage />);
+      await ready();
+      const role = screen.getByLabelText('Allocation to') as HTMLSelectElement;
+      expect(within(role).getAllByRole('option').map((o) => o.textContent)).toEqual(['All Roles', 'RSM', 'ASM', 'SO']);
+      fireEvent.change(role, { target: { value: 'SO' } });
+      const head = screen.getByRole('button', { name: 'E-r1 – Rohan (RSM)' });
+      expect(head).toHaveAttribute('aria-expanded', 'false');
+      expect(screen.queryByRole('checkbox', { name: 'E-a2 – Anil (ASM)' })).toBeNull();
+      fireEvent.click(head);
+      expect(head).toHaveAttribute('aria-expanded', 'true');
+      fireEvent.click(screen.getByRole('checkbox', { name: 'E-a2 – Anil (ASM)' }));
+      expect(pickerOptions('employee-hq')).toEqual(['E-s2 – Meena']);
+      // Rohan is not directly above an SO — no tick box for him
+      expect(screen.queryByRole('checkbox', { name: 'E-r1 – Rohan (RSM)' })).toBeNull();
+    });
+
+    it('club dropdown: Allocate = what I hold; Retrieve = what the chosen person holds', async () => {
+      render(<ScratchAllocatePage />);
+      await ready();
+      expect(clubOptions()).toEqual(['Gold (12 available)', 'Silver (0 available)']);
+      fireEvent.click(screen.getByRole('button', { name: '− Retrieve Cards' }));
+      expect(screen.getByRole('button', { name: '− Retrieve Cards', pressed: true })).toBeInTheDocument();
+      expect(pickerOptions('employee-hq')).toEqual(['E-s1 – Ravi']); // only people below who hold cards
+      expect(clubOptions()).toEqual(['Gold', 'Silver']); // nobody chosen yet
+      pick('employee-hq', 'E-s1 – Ravi');
+      expect(clubOptions()).toEqual(['Gold (3 available)', 'Silver (2 available)']);
+    });
+
+    it('POOL: club dropdown shows the pool stock; a club without a pool figure shows no made-up number', async () => {
+      api.team.mockResolvedValue({ ok: true, data: POOL_VIEW });
+      render(<ScratchAllocatePage />);
+      await ready();
+      expect(clubOptions()).toEqual(['Gold (40 available)', 'Silver (stock not known)']);
+    });
   });
 
-  it('a failed load shows the server message with Retry', async () => {
-    api.campaigns.mockResolvedValueOnce({ ok: false, message: 'Scratch cards are not switched on for this brand.' });
-    render(<ScratchAllocatePage />);
-    expect(await screen.findByRole('alert')).toHaveTextContent('Scratch cards are not switched on for this brand.');
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-    expect(await screen.findByText('Cards held by removed users: 5')).toBeInTheDocument();
-  });
+  describe('2. Card Management — moves', () => {
+    it('allocate: pick → count → confirm → server message; balances reloaded; one idempotency key per intended move', async () => {
+      api.allocate
+        .mockResolvedValueOnce({ ok: false, status: 409, message: 'You hold only 1 free Gold card right now — 2 requested. Nothing was moved.' })
+        .mockResolvedValueOnce(MOVE('ALLOCATE', '2 Gold cards allocated from Asha to Ravi.'));
+      render(<ScratchAllocatePage />);
+      await ready();
+      pick('employee-hq', 'E-s1 – Ravi');
+      fireEvent.change(screen.getByLabelText('Number of Cards'), { target: { value: '2' } });
+      fireEvent.click(submitButton('Allocate Cards'));
+      fireEvent.click(await screen.findByRole('button', { name: 'Confirm allocation' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent('You hold only 1 free Gold card right now — 2 requested. Nothing was moved.');
+      // retry the SAME move → same key (server replays rather than doubling)
+      fireEvent.click(submitButton('Allocate Cards'));
+      fireEvent.click(await screen.findByRole('button', { name: 'Confirm allocation' }));
+      expect(await screen.findByText('2 Gold cards allocated from Asha to Ravi.')).toBeInTheDocument();
+      expect(api.allocate).toHaveBeenCalledTimes(2);
+      const [k1, k2] = api.allocate.mock.calls.map((c) => c[1].idempotencyKey);
+      expect(k1).toBe(k2);
+      expect(api.allocate).toHaveBeenLastCalledWith('c1', expect.objectContaining({ clubId: 'g', toSalesUserId: 's1', count: 2 }));
+      await waitFor(() => expect(api.team).toHaveBeenCalledTimes(2));
+    });
 
-  describe('UI/UX audit', () => {
-    afterEach(() => window.history.replaceState(null, '', '/'));
+    it('a new move gets a new key', async () => {
+      api.allocate.mockResolvedValue({ ok: false, status: 409, message: 'Nothing was moved.' });
+      render(<ScratchAllocatePage />);
+      await ready();
+      pick('employee-hq', 'E-s1 – Ravi');
+      fireEvent.change(screen.getByLabelText('Number of Cards'), { target: { value: '2' } });
+      fireEvent.click(submitButton('Allocate Cards'));
+      fireEvent.click(await screen.findByRole('button', { name: 'Confirm allocation' }));
+      await screen.findByRole('alert');
+      fireEvent.change(screen.getByLabelText('Number of Cards'), { target: { value: '3' } });
+      fireEvent.click(submitButton('Allocate Cards'));
+      fireEvent.click(await screen.findByRole('button', { name: 'Confirm allocation' }));
+      await waitFor(() => expect(api.allocate).toHaveBeenCalledTimes(2));
+      const [k1, k2] = api.allocate.mock.calls.map((c) => c[1].idempotencyKey);
+      expect(k1).not.toBe(k2);
+    });
 
-    it('the allocate success message survives the balance refresh (no unmount)', async () => {
+    it('a count above what I hold is stopped early with the reason', async () => {
+      render(<ScratchAllocatePage />);
+      await ready();
+      pick('employee-hq', 'E-s1 – Ravi');
+      fireEvent.change(screen.getByLabelText('Number of Cards'), { target: { value: '13' } });
+      expect(screen.getByText('Only 12 cards available.')).toBeInTheDocument();
+      expect(submitButton('Allocate Cards')).toBeDisabled();
+    });
+
+    it('the success message survives the in-place balance refresh (no unmount)', async () => {
       let release!: () => void;
       api.allocate.mockResolvedValue(MOVE('ALLOCATE', '2 Gold cards allocated from Asha to Ravi.'));
       render(<ScratchAllocatePage />);
-      await screen.findByText('Cards held by removed users: 5');
+      await ready();
       api.team.mockImplementationOnce(() => new Promise((res) => (release = () => res({ ok: true, data: VIEW }))));
-      pick('allocate-target', 'Ravi · E-a · SO');
-      fireEvent.change(screen.getByLabelText('Number of cards'), { target: { value: '2' } });
-      fireEvent.click(screen.getByRole('button', { name: 'Allocate' }));
+      pick('employee-hq', 'E-s1 – Ravi');
+      fireEvent.change(screen.getByLabelText('Number of Cards'), { target: { value: '2' } });
+      fireEvent.click(submitButton('Allocate Cards'));
       fireEvent.click(await screen.findByRole('button', { name: 'Confirm allocation' }));
       expect(await screen.findByText('2 Gold cards allocated from Asha to Ravi.')).toBeInTheDocument();
-      expect(screen.queryByText('Loading balances…')).toBeNull(); // refreshing in place
+      expect(screen.queryByText('Loading balances…')).toBeNull();
       await act(async () => release());
-      expect(api.team).toHaveBeenCalledTimes(2);
       expect(screen.getByText('2 Gold cards allocated from Asha to Ravi.')).toBeInTheDocument();
     });
 
-    it('after a retrieval the pre-selected person is cleared even though they still hold cards', async () => {
-      api.previewRetrieval.mockResolvedValue({
-        ok: true,
-        data: { clubId: 'g', clubName: 'Gold', requested: 2, available: 5, short: false, from: { id: 'r', name: 'Gone Guy', employeeCode: null, removed: true }, to: null, wholePathReversed: 0, levelsDropped: [], summary: '2 Gold cards will move.' },
-      });
-      api.retrieve.mockResolvedValue(MOVE('RETRIEVE', '2 Gold cards retrieved from Gone Guy to Asha.'));
-      const after = { ...VIEW, removedHolders: [person('r', 'Gone Guy', { removed: true, balances: bal(3) })], removedHeldTotal: 3 };
+    it('retrieve from the team: server preview (levels that drop) → confirm → server message', async () => {
+      api.previewRetrieval.mockResolvedValue(PREVIEW('2 Gold cards will move from Ravi to you. These counts drop: Ravi −2, Arun −2.'));
+      api.retrieve.mockResolvedValue(MOVE('RETRIEVE', '2 Gold cards retrieved from Ravi to Asha.', { levelsDropped: [{ person: { id: 'a1', name: 'Arun', employeeCode: 'E-a1', removed: false }, count: 2 }] }));
       render(<ScratchAllocatePage />);
-      fireEvent.click(await screen.findByRole('button', { name: 'Retrieve from Gone Guy' }));
-      await waitFor(() => expect(screen.getByTestId('retrieve-removed-input')).toHaveValue('Gone Guy · E-r · SO (removed) — holds 5'));
-      api.team.mockResolvedValue({ ok: true, data: after });
-      fireEvent.change(screen.getByLabelText('Number of cards'), { target: { value: '2' } });
-      fireEvent.click(screen.getByRole('button', { name: 'Review retrieval' }));
-      fireEvent.click(await screen.findByRole('button', { name: 'Confirm retrieval' }));
+      await ready();
+      fireEvent.click(screen.getByRole('button', { name: '− Retrieve Cards' }));
+      pick('employee-hq', 'E-s1 – Ravi');
+      fireEvent.change(screen.getByLabelText('Number of Cards'), { target: { value: '2' } });
+      fireEvent.click(submitButton('Retrieve Cards'));
+      expect(await screen.findByText(/These counts drop: Ravi −2, Arun −2/)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: 'Confirm retrieval' }));
+      expect(await screen.findByText('2 Gold cards retrieved from Ravi to Asha.')).toBeInTheDocument();
+      expect(screen.getByText(/Counts reduced: Arun −2/)).toBeInTheDocument();
+      expect(api.retrieve).toHaveBeenCalledWith('c1', expect.objectContaining({ fromSalesUserId: 's1', count: 2, clubId: 'g', idempotencyKey: expect.any(String) }));
+      expect(screen.getByTestId('employee-hq-input')).toHaveValue('');
+    });
+
+    it('a retrieve above what the person holds is stopped early', async () => {
+      render(<ScratchAllocatePage />);
+      await ready();
+      fireEvent.click(screen.getByRole('button', { name: '− Retrieve Cards' }));
+      pick('employee-hq', 'E-s1 – Ravi');
+      fireEvent.change(screen.getByLabelText('Club'), { target: { value: 's' } });
+      fireEvent.change(screen.getByLabelText('Number of Cards'), { target: { value: '3' } });
+      expect(screen.getByText('Only 2 cards available.')).toBeInTheDocument();
+      expect(submitButton('Retrieve Cards')).toBeDisabled();
+    });
+
+    it('removed user: the list button opens Retrieve with them + their club chosen; preview → confirm', async () => {
+      api.previewRetrieval.mockResolvedValue(PREVIEW('2 Gold cards will move from Gone Guy to you. These counts drop: Gone Guy (removed) −2, Arun −2.'));
+      api.retrieve.mockResolvedValue(MOVE('RETRIEVE', '2 Gold cards retrieved from Gone Guy to Asha.', { levelsDropped: [{ person: { id: 'r', name: 'Gone Guy', employeeCode: null, removed: true }, count: 2 }] }));
+      render(<ScratchAllocatePage />);
+      expect(await screen.findByText('Cards held by removed users: 5')).toBeInTheDocument();
+      expect(screen.getByText('E-r – Gone Guy — holds Gold 5')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: 'Retrieve from Gone Guy' }));
+      await waitFor(() => expect(screen.getByTestId('retrieve-removed-input')).toHaveValue('E-r – Gone Guy (removed)'));
+      expect(screen.getByRole('button', { name: '− Retrieve Cards', pressed: true })).toBeInTheDocument();
+      expect(screen.getByLabelText('Club')).toHaveValue('g');
+      expect(clubOptions()).toEqual(['Gold (5 available)', 'Silver (0 available)']);
+      fireEvent.change(screen.getByLabelText('Number of Cards'), { target: { value: '2' } });
+      fireEvent.click(submitButton('Retrieve Cards'));
+      expect(await screen.findByText(/Gone Guy \(removed\) −2, Arun −2/)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: 'Confirm retrieval' }));
       expect(await screen.findByText('2 Gold cards retrieved from Gone Guy to Asha.')).toBeInTheDocument();
-      await screen.findByText('Cards held by removed users: 3');
-      expect(screen.getByTestId('retrieve-removed-input')).toHaveValue('');
-      expect(screen.getByText('2 Gold cards retrieved from Gone Guy to Asha.')).toBeInTheDocument();
+      expect(api.retrieve).toHaveBeenCalledWith('c1', expect.objectContaining({ fromSalesUserId: 'r', count: 2, clubId: 'g' }));
     });
 
-    it('dashboard deep link ?retrieveFrom= opens Retrieve with that person chosen', async () => {
-      window.history.replaceState(null, '', '/scratch/allocate?campaign=c1&club=g&retrieveFrom=r');
+    it('a short preview is shown as an error, with no confirm', async () => {
+      api.previewRetrieval.mockResolvedValue(PREVIEW('Ravi now holds only 1 Gold card — 2 requested.', { short: true }));
       render(<ScratchAllocatePage />);
-      await waitFor(() => expect(screen.getByTestId('retrieve-removed-input')).toHaveValue('Gone Guy · E-r · SO (removed) — holds 5'));
+      await ready();
+      fireEvent.click(screen.getByRole('button', { name: '− Retrieve Cards' }));
+      pick('employee-hq', 'E-s1 – Ravi');
+      fireEvent.change(screen.getByLabelText('Number of Cards'), { target: { value: '2' } });
+      fireEvent.click(submitButton('Retrieve Cards'));
+      expect(await screen.findByRole('alert')).toHaveTextContent('Ravi now holds only 1 Gold card — 2 requested.');
+      expect(screen.queryByRole('button', { name: 'Confirm retrieval' })).toBeNull();
     });
 
-    it('counts use Indian digit grouping in the team table', async () => {
-      api.team.mockResolvedValue({ ok: true, data: { ...VIEW, members: [person('a', 'Ravi', { balances: bal(1234567) })] } });
+    it('dashboard deep link ?retrieveFrom= preselects Retrieve + person + club', async () => {
+      window.history.replaceState(null, '', '/scratch/allocate?campaign=c1&club=s&retrieveFrom=s1');
       render(<ScratchAllocatePage />);
-      expect((await screen.findAllByText('12,34,567')).length).toBeGreaterThan(0);
+      await waitFor(() => expect(screen.getByTestId('employee-hq-input')).toHaveValue('E-s1 – Ravi'));
+      expect(screen.getByRole('button', { name: '− Retrieve Cards', pressed: true })).toBeInTheDocument();
+      expect(screen.getByLabelText('Club')).toHaveValue('s');
+    });
+
+    it('deep link to someone holding nothing says so loudly (no silent pass-through)', async () => {
+      window.history.replaceState(null, '', '/scratch/allocate?campaign=c1&retrieveFrom=s2');
+      render(<ScratchAllocatePage />);
+      expect(await screen.findByText('Meena holds no cards you can take back right now.')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '− Retrieve Cards', pressed: true })).toBeInTheDocument();
     });
   });
 
-  describe('empty team text + removed-users tile (audit 2026-12-04)', () => {
-    const empty = { members: [], removedHolders: [], removedHeldTotal: 0 };
-
-    it('SALES with no team: "Nobody reports to you"; no removed-users tile when nobody removed holds cards', async () => {
-      api.team.mockResolvedValue({ ok: true, data: { ...VIEW, ...empty } });
+  describe('roles + states', () => {
+    it('MIS: read-only — pool balance, no Card Management, no retrieve buttons', async () => {
+      api.team.mockResolvedValue({ ok: true, data: { ...POOL_VIEW, actor: { kind: 'READ', canMove: false, me: null } } });
       render(<ScratchAllocatePage />);
-      expect(await screen.findByText('Nobody reports to you, so there is nobody to allocate to.')).toBeInTheDocument();
-      expect(screen.queryByText(/Cards held by removed users/)).not.toBeInTheDocument();
+      expect(await screen.findByText(/View only/)).toBeInTheDocument();
+      expect(screen.getByRole('table', { name: 'Card Balance — campaign pool' })).toBeInTheDocument();
+      expect(screen.queryByRole('heading', { name: 'Card Management' })).toBeNull();
+      expect(screen.queryByRole('button', { name: /Retrieve from/ })).toBeNull();
+      expect(screen.getByTestId('distribution-tree-stub')).toBeInTheDocument();
     });
 
-    it('HO / Gifsy (pool): brand-wide wording, never "Nobody reports to you"', async () => {
-      api.team.mockResolvedValue({ ok: true, data: { ...VIEW, ...empty, actor: { kind: 'POOL', canMove: true, me: null }, pool: { g: { inPool: 10, allocatedFromPool: 0 } } } });
-      render(<ScratchAllocatePage />);
-      expect(await screen.findByText(/There is no one in this brand’s sales team yet, so there is nobody to allocate to/)).toBeInTheDocument();
-      expect(screen.queryByText(/Nobody reports to you/)).not.toBeInTheDocument();
-      expect(screen.queryByText(/Cards held by removed users/)).not.toBeInTheDocument();
-    });
-
-    it('MIS (read): brand-wide wording without the allocate hint', async () => {
-      api.team.mockResolvedValue({ ok: true, data: { ...VIEW, ...empty, actor: { kind: 'READ', canMove: false, me: null }, pool: { g: { inPool: 0, allocatedFromPool: 0 } } } });
-      render(<ScratchAllocatePage />);
-      expect(await screen.findByText('There is no one in this brand’s sales team yet.')).toBeInTheDocument();
-      expect(screen.queryByText(/Nobody reports to you/)).not.toBeInTheDocument();
-    });
-  });
-
-  describe('best of both worlds (old-vs-new items 9a, 9b, 6, 8)', () => {
-    const CLUBS = [{ id: 'g', name: 'Gold', sortOrder: 1 }, { id: 's', name: 'Silver', sortOrder: 2 }];
-    const cells = (row: HTMLElement) => within(row).getAllByRole('cell').map((c) => c.textContent);
-    const teamRow = async (name: string) => (await screen.findByText(name)).closest('tr') as HTMLElement;
-
-    it('9a SALES: every club at once — In hand / Given to team / Redeemed by you / by your team; no pool column', async () => {
-      const me = person('me', 'Asha', {
-        balances: {
-          g: { received: 20, allocated: 8, held: 12, selfRedeemed: 1, teamRedeemed: 4 },
-          s: { received: 1500, allocated: 300, held: 1200, selfRedeemed: 7, teamRedeemed: 9 },
-        },
-      });
-      api.team.mockResolvedValue({ ok: true, data: { ...VIEW, clubs: CLUBS, actor: { ...VIEW.actor, me } } });
-      render(<ScratchAllocatePage />);
-      const table = await screen.findByRole('table', { name: 'Your cards — all clubs' });
-      const headers = within(table).getAllByRole('columnheader').map((h) => h.textContent);
-      expect(headers).toEqual(['Club', 'In hand', 'Given to team', 'Redeemed by you', 'Redeemed by your team']);
-      expect(within(screen.getByTestId('all-clubs-row-g')).getByRole('rowheader')).toHaveTextContent('Gold');
-      expect(cells(screen.getByTestId('all-clubs-row-g'))).toEqual(['12', '8', '1', '4']);
-      expect(cells(screen.getByTestId('all-clubs-row-s'))).toEqual(['1,200', '300', '7', '9']);
-      expect(within(table).queryByText('In pool')).toBeNull();
-      expect(screen.queryByRole('table', { name: 'Campaign pool — all clubs' })).toBeNull();
-    });
-
-    it('9a POOL (HO / Gifsy): In pool + Given to team per club; no personal redeemed columns', async () => {
+    it('closed campaign: banner with the reason, no Card Management', async () => {
       api.team.mockResolvedValue({
         ok: true,
-        data: { ...VIEW, clubs: CLUBS, actor: { kind: 'POOL', canMove: true, me: null }, pool: { g: { inPool: 40, allocatedFromPool: 60 }, s: { inPool: 0, allocatedFromPool: 5 } } },
+        data: { ...VIEW, campaign: { ...VIEW.campaign, live: false, liveState: 'ENDED', closedMessage: 'Allocation and retrieval are closed: This campaign has ended.' }, actor: { ...VIEW.actor, canMove: false } },
       });
       render(<ScratchAllocatePage />);
-      const table = await screen.findByRole('table', { name: 'Campaign pool — all clubs' });
-      expect(within(table).getAllByRole('columnheader').map((h) => h.textContent)).toEqual(['Club', 'In pool', 'Given to team']);
-      expect(cells(screen.getByTestId('all-clubs-row-g'))).toEqual(['40', '60']);
-      expect(cells(screen.getByTestId('all-clubs-row-s'))).toEqual(['0', '5']);
-      expect(within(table).queryByText('Redeemed by you')).toBeNull();
+      expect(await screen.findByText('Allocation and retrieval are closed: This campaign has ended.')).toBeInTheDocument();
+      expect(screen.getByTestId('allocate-closed')).toHaveAttribute('role', 'status');
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(screen.queryByRole('heading', { name: 'Card Management' })).toBeNull();
+      expect(screen.queryByRole('button', { name: /Retrieve from/ })).toBeNull();
     });
 
-    it('9b Redeemed % = (self + team redeemed) ÷ received, "—" when nothing received, with a legend', async () => {
-      api.team.mockResolvedValue({
-        ok: true,
-        data: {
-          ...VIEW,
-          members: [
-            person('a', 'Ravi', { balances: { g: { received: 8, allocated: 4, held: 2, selfRedeemed: 1, teamRedeemed: 1 } } }),
-            person('b', 'Meena', { balances: { g: { received: 0, allocated: 0, held: 0, selfRedeemed: 0, teamRedeemed: 0 } } }),
-            person('c', 'Kiran', { balances: { g: { received: 3, allocated: 2, held: 0, selfRedeemed: 1, teamRedeemed: 2 } } }),
-            person('d', 'Neha', { balances: { g: { received: 3, allocated: 0, held: 2, selfRedeemed: 1, teamRedeemed: 0 } } }),
-          ],
-        },
-      });
-      render(<ScratchAllocatePage />);
-      expect(cells(await teamRow('Ravi · E-a'))).toContain('25%');
-      expect(screen.getByRole('columnheader', { name: 'Redeemed %' })).toBeInTheDocument();
-      expect(cells(await teamRow('Meena · E-b'))).toContain('—');
-      expect(cells(await teamRow('Kiran · E-c'))).toContain('100%');
-      expect(cells(await teamRow('Neha · E-d'))).toContain('33%');
-      expect(cells(await teamRow('Gone Guy · E-r'))).toContain('0%'); // received 5, none redeemed
-      expect(screen.getByText(/Redeemed % = cards redeemed by them and their team ÷ cards they received \(— when they received none\)/)).toBeInTheDocument();
-    });
-
-    it('9b Redeemed % is floored: "<1%" for a tiny share, never "100%" unless fully redeemed', async () => {
-      api.team.mockResolvedValue({
-        ok: true,
-        data: {
-          ...VIEW,
-          members: [
-            person('a', 'Ravi', { balances: { g: { received: 1000, allocated: 0, held: 999, selfRedeemed: 1, teamRedeemed: 0 } } }),
-            person('b', 'Meena', { balances: { g: { received: 1000, allocated: 0, held: 1, selfRedeemed: 999, teamRedeemed: 0 } } }),
-            person('c', 'Kiran', { balances: { g: { received: 3, allocated: 0, held: 1, selfRedeemed: 2, teamRedeemed: 0 } } }),
-          ],
-        },
-      });
-      render(<ScratchAllocatePage />);
-      expect(cells(await teamRow('Ravi · E-a'))).toContain('<1%');
-      expect(cells(await teamRow('Meena · E-b'))).toContain('99%');
-      expect(cells(await teamRow('Meena · E-b'))).not.toContain('100%');
-      expect(cells(await teamRow('Kiran · E-c'))).toContain('66%');
-    });
-
-    it('9a POOL: a club with no pool entry shows "—", not a made-up 0 (table + tiles)', async () => {
-      api.team.mockResolvedValue({
-        ok: true,
-        data: { ...VIEW, clubs: CLUBS, actor: { kind: 'POOL', canMove: true, me: null }, pool: { g: { inPool: 40, allocatedFromPool: 60 } } },
-      });
-      render(<ScratchAllocatePage />);
-      await screen.findByRole('table', { name: 'Campaign pool — all clubs' });
-      expect(cells(screen.getByTestId('all-clubs-row-g'))).toEqual(['40', '60']);
-      expect(cells(screen.getByTestId('all-clubs-row-s'))).toEqual(['—', '—']);
-      fireEvent.click(screen.getByRole('button', { name: 'Silver' }));
-      const tiles = screen.getByRole('group', { name: 'Campaign pool' });
-      expect(tiles).toHaveTextContent(/In pool\s*—/);
-      expect(tiles).toHaveTextContent(/Given to team\s*—/);
-      expect(tiles).not.toHaveTextContent(/\b0\b/);
-    });
-
-    it('2 one word per concept: "Given to team" / "Redeemed by …" — never "Allocated" / "Self-redeemed" / "Team-redeemed"', async () => {
-      render(<ScratchAllocatePage />);
-      await screen.findByText('Cards held by removed users: 5');
-      for (const old of ['Allocated', 'Self-redeemed', 'Team-redeemed', 'Allocated from pool']) {
-        expect(screen.queryByText(old)).toBeNull();
-        expect(screen.queryByRole('columnheader', { name: old })).toBeNull();
-      }
-      expect(screen.getAllByRole('columnheader', { name: 'Given to team' }).length).toBe(2); // all-clubs + team
-      expect(screen.getByRole('columnheader', { name: 'Redeemed by them' })).toBeInTheDocument();
-      expect(screen.getByRole('columnheader', { name: 'Redeemed by their team' })).toBeInTheDocument();
-    });
-
-    it('6 warning: redeemed cards are used up even if rejected; retrieve only takes back cards not yet given out', async () => {
+    it('warning at the top (old wording) and the overview tree gets the team view', async () => {
       render(<ScratchAllocatePage />);
       const note = await screen.findByTestId('allocate-used-for-good-warning');
-      expect(note).toHaveTextContent(/used up for good — even if the company later rejects the redemption/);
-      expect(note).toHaveTextContent(/Retrieving only takes back cards that have not been given to an outlet yet/);
+      expect(note).toHaveTextContent('⚠️ Scratch card will be blocked for future use once it is redeemed, irrespective of whether transaction is approved or declined.');
+      expect(note).not.toHaveTextContent(/Retrieving only/);
+      fireEvent.click(screen.getByRole('button', { name: '− Retrieve Cards' }));
+      expect(screen.getByTestId('op-help')).toHaveTextContent(/Retrieving only takes back cards that have not been given to an outlet yet/);
+      expect(screen.getByTestId('distribution-tree-stub')).toBeInTheDocument();
+      expect(treeProps.last).toBe(VIEW);
     });
 
-    it('8 label: "In hand" replaces "Held" on this screen (tile + team table)', async () => {
+    it('SALES with no team: the picker says nobody reports to you', async () => {
+      api.team.mockResolvedValue({ ok: true, data: { ...VIEW, members: [], removedHolders: [], removedHeldTotal: 0 } });
       render(<ScratchAllocatePage />);
-      await screen.findByText('Cards held by removed users: 5');
-      expect(screen.queryByText('Held')).toBeNull();
-      expect(screen.getByRole('group', { name: 'Your balance' })).toHaveTextContent('In hand');
-      expect(screen.getAllByRole('columnheader', { name: 'In hand' }).length).toBeGreaterThanOrEqual(2); // all-clubs + team
+      await ready();
+      expect(screen.getByText('Nobody reports to you, so there is nobody to allocate to.')).toBeInTheDocument();
+      expect(screen.queryByText(/Cards held by removed users/)).toBeNull();
+    });
+
+    it('a failed load shows the server message with Retry', async () => {
+      api.campaigns.mockResolvedValueOnce({ ok: false, message: 'Scratch cards are not switched on for this brand.' });
+      render(<ScratchAllocatePage />);
+      expect(await screen.findByRole('alert')).toHaveTextContent('Scratch cards are not switched on for this brand.');
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      expect(await screen.findByText('Cards held by removed users: 5')).toBeInTheDocument();
     });
   });
 
@@ -364,10 +425,7 @@ describe('/scratch/allocate', () => {
       api.campaigns.mockResolvedValue({ ok: true, data: [C1, C2] });
       api.team.mockImplementation(async (id: string) => ({ ok: true, data: { ...VIEW, campaign: { ...VIEW.campaign, id, name: id === 'c2' ? 'Holi' : 'Diwali' } } }));
     });
-    afterEach(() => {
-      localStorage.clear();
-      window.history.replaceState(null, '', '/');
-    });
+    afterEach(() => localStorage.clear());
 
     it('switching the header campaign switches Allocate; no second picker under the header', async () => {
       render(
@@ -383,7 +441,6 @@ describe('/scratch/allocate', () => {
       fireEvent.click(within(screen.getByRole('group', { name: 'Campaign' })).getByRole('button', { name: 'Holi' }));
       await waitFor(() => expect(api.team).toHaveBeenLastCalledWith('c2'));
       await waitFor(() => expect(screen.getByTestId('allocate-campaign')).toHaveTextContent('Holi'));
-      // the only campaign select on screen is the header's own (phone) one
       expect(screen.getAllByRole('combobox', { name: 'Campaign' })).toHaveLength(1);
     });
 
@@ -398,3 +455,229 @@ describe('/scratch/allocate', () => {
     });
   });
 });
+
+describe('audit fixes (2026-12-07)', () => {
+  const C1 = { id: 'c1', name: 'Diwali', code: 'DIW', startsAt: '', endsAt: '', liveState: 'LIVE', live: true, closedReason: null, clubs: [] };
+  const C2 = { id: 'c2', name: 'Holi', code: 'HOL', startsAt: '', endsAt: '', liveState: 'LIVE', live: true, closedReason: null, clubs: [] };
+  afterEach(() => localStorage.clear());
+
+  it('1 pool Total Redeemed = allocated − held by anyone; "—" when a holder has no row or the sum is negative', async () => {
+    const noRow = { ...MEMBERS[2], balances: { g: b({ held: 3 }) } }; // Ravi has no Silver row
+    api.team.mockResolvedValue({
+      ok: true,
+      data: { ...POOL_VIEW, members: [MEMBERS[0], noRow], removedHolders: [], pool: { g: { inPool: 0, allocatedFromPool: 2 }, s: { inPool: 5, allocatedFromPool: 9 } } },
+    });
+    render(<ScratchAllocatePage />);
+    await screen.findByRole('table', { name: 'Card Balance — campaign pool' });
+    expect(cells(screen.getByTestId('all-clubs-row-g'))[2]).toBe('—'); // 2 − 3 < 0 → inconsistent
+    expect(cells(screen.getByTestId('all-clubs-row-s'))[2]).toBe('—'); // a holder has no Silver row
+  });
+
+  it('15 neither a personal nor a pool balance → a plain line, not an empty card', async () => {
+    api.team.mockResolvedValue({ ok: true, data: { ...POOL_VIEW, pool: null } });
+    render(<ScratchAllocatePage />);
+    expect(await screen.findByText('No balance to show for this campaign.')).toBeInTheDocument();
+  });
+
+  it('2 HQ ticks follow the old DIRECT-manager rule (a ticked grand-manager does not pull in people further down)', async () => {
+    const r1 = person('r1', 'Rohan', { levelName: 'RSM', levelCode: 'RSM', level: 1, reportingToId: null });
+    const sunil = person('s4', 'Sunil', { reportingToId: 'r1' });
+    const members = [r1, ...MEMBERS.map((m) => (m.levelCode === 'ASM' ? { ...m, reportingToId: 'r1' } : m)), sunil];
+    api.team.mockResolvedValue({ ok: true, data: { ...POOL_VIEW, members } });
+    render(<ScratchAllocatePage />);
+    await ready();
+    fireEvent.change(screen.getByLabelText('Allocation to'), { target: { value: 'SO' } });
+    fireEvent.click(screen.getByRole('checkbox', { name: 'E-r1 – Rohan (RSM)' }));
+    expect(pickerOptions('employee-hq')).toEqual(['E-s4 – Sunil']);
+  });
+
+  it('2 every level of the HQ tree folds (top starts closed, deeper levels open)', async () => {
+    const members = [
+      person('r1', 'Rohan', { levelName: 'RSM', levelCode: 'RSM', level: 1, reportingToId: null }),
+      person('a1', 'Arun', { ...ASM, reportingToId: 'r1' }),
+      person('t1', 'Tara', { levelName: 'TL', levelCode: 'TL', level: 3, reportingToId: 'a1' }),
+      person('s1', 'Ravi', { level: 4, reportingToId: 't1' }),
+    ];
+    api.team.mockResolvedValue({ ok: true, data: { ...POOL_VIEW, members, removedHolders: [] } });
+    render(<ScratchAllocatePage />);
+    await ready();
+    fireEvent.change(screen.getByLabelText('Allocation to'), { target: { value: 'SO' } });
+    fireEvent.click(screen.getByRole('button', { name: 'E-r1 – Rohan (RSM)' }));
+    const arun = screen.getByRole('button', { name: 'E-a1 – Arun (ASM)' });
+    expect(arun).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByRole('checkbox', { name: 'E-t1 – Tara (TL)' })).toBeInTheDocument();
+    fireEvent.click(arun);
+    expect(arun).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('checkbox', { name: 'E-t1 – Tara (TL)' })).toBeNull();
+  });
+
+  it('2 a reportingTo loop still shows every manager once (no hang) and ticks still work', async () => {
+    const members = [
+      person('a1', 'Arun', { ...ASM, reportingToId: 'a2' }),
+      person('a2', 'Anil', { ...ASM, reportingToId: 'a1' }),
+      person('s1', 'Ravi', { reportingToId: 'a1' }),
+    ];
+    api.team.mockResolvedValue({ ok: true, data: { ...VIEW, members, removedHolders: [], removedHeldTotal: 0 } });
+    render(<ScratchAllocatePage />);
+    await ready();
+    fireEvent.change(screen.getByLabelText('Allocation to'), { target: { value: 'SO' } });
+    fireEvent.click(screen.getByRole('button', { name: 'E-a2 – Anil (ASM)' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'E-a1 – Arun (ASM)' }));
+    expect(pickerOptions('employee-hq')).toEqual(['E-s1 – Ravi']);
+    expect(screen.getAllByText(/E-a1 – Arun/)).toHaveLength(1);
+  });
+
+  it('3 while ticking, people whose manager is not listed are counted out loud', async () => {
+    const zoe = person('s5', 'Zoe', { reportingToId: 'gone-mgr' });
+    api.team.mockResolvedValue({ ok: true, data: { ...VIEW, members: [...MEMBERS, zoe] } });
+    render(<ScratchAllocatePage />);
+    await ready();
+    fireEvent.change(screen.getByLabelText('Allocation to'), { target: { value: 'SO' } });
+    expect(screen.queryByTestId('hq-unmanaged')).toBeNull();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'E-a1 – Arun (ASM)' }));
+    expect(screen.getByTestId('hq-unmanaged')).toHaveTextContent('1 person isn’t under any listed manager — clear the ticks to see them.');
+  });
+
+  it('4 deep link for another campaign is dropped with a note', async () => {
+    window.history.replaceState(null, '', '/scratch/allocate?campaign=c9&retrieveFrom=s1');
+    render(<ScratchAllocatePage />);
+    expect(await screen.findByTestId('allocate-link-note')).toHaveTextContent(/different campaign/);
+    expect(screen.getByRole('button', { name: '+ Allocate Cards', pressed: true })).toBeInTheDocument();
+    expect(screen.getByTestId('employee-hq-input')).toHaveValue('');
+  });
+
+  it('4 deep link on a closed campaign says retrieval cannot be done', async () => {
+    window.history.replaceState(null, '', '/scratch/allocate?campaign=c1&retrieveFrom=s1');
+    api.team.mockResolvedValue({ ok: true, data: { ...VIEW, campaign: { ...VIEW.campaign, live: false, liveState: 'ENDED', closedMessage: 'Closed.' } } });
+    render(<ScratchAllocatePage />);
+    expect(await screen.findByTestId('allocate-link-note')).toHaveTextContent('Cards cannot be retrieved from the link because this campaign is closed.');
+  });
+
+  it('4 a header switch during the first load does not hand the link to the other campaign', async () => {
+    window.history.replaceState(null, '', '/scratch/allocate?campaign=c1&retrieveFrom=s1');
+    api.campaigns.mockResolvedValue({ ok: true, data: [C1, C2] });
+    let releaseC1!: () => void;
+    api.team.mockImplementation((id: string) =>
+      id === 'c1'
+        ? new Promise((res) => (releaseC1 = () => res({ ok: true, data: VIEW })))
+        : Promise.resolve({ ok: true, data: { ...VIEW, campaign: { ...VIEW.campaign, id: 'c2', name: 'Holi' } } }),
+    );
+    render(
+      <ScratchHeaderCampaignContext.Provider value={true}>
+        <ScratchCampaignSwitch campaigns={[C1, C2] as never} />
+        <ScratchAllocatePage />
+      </ScratchHeaderCampaignContext.Provider>,
+    );
+    await waitFor(() => expect(api.team).toHaveBeenCalledWith('c1'));
+    fireEvent.click(within(screen.getByRole('group', { name: 'Campaign' })).getByRole('button', { name: 'Holi' }));
+    expect(await screen.findByTestId('allocate-link-note')).toHaveTextContent(/different campaign/);
+    await act(async () => releaseC1());
+    expect(screen.getByRole('button', { name: '+ Allocate Cards', pressed: true })).toBeInTheDocument();
+    expect(screen.getByTestId('employee-hq-input')).toHaveValue('');
+  });
+
+  it('4 the prefill is cleared once applied — a reload of the team does not re-apply it', async () => {
+    window.history.replaceState(null, '', '/scratch/allocate?campaign=c1&retrieveFrom=s1');
+    api.campaigns.mockResolvedValue({ ok: true, data: [C1, C2] });
+    api.team.mockImplementation(async (id: string) => ({ ok: true, data: { ...VIEW, campaign: { ...VIEW.campaign, id } } }));
+    render(<ScratchAllocatePage />);
+    await waitFor(() => expect(screen.getByTestId('employee-hq-input')).toHaveValue('E-s1 – Ravi'));
+    const select = screen.getByTestId('allocate-campaign-select');
+    fireEvent.change(select, { target: { value: 'c2' } });
+    await waitFor(() => expect(api.team).toHaveBeenLastCalledWith('c2'));
+    fireEvent.change(screen.getByTestId('allocate-campaign-select'), { target: { value: 'c1' } });
+    await waitFor(() => expect(api.team).toHaveBeenLastCalledWith('c1'));
+    expect(await screen.findByRole('button', { name: '+ Allocate Cards', pressed: true })).toBeInTheDocument();
+    expect(screen.getByTestId('employee-hq-input')).toHaveValue('');
+  });
+
+  it('5 the removed-users Retrieve button scrolls Card Management into view and focuses Retrieve', async () => {
+    const scroll = vi.fn();
+    const orig = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scroll;
+    try {
+      render(<ScratchAllocatePage />);
+      fireEvent.click(await screen.findByRole('button', { name: 'Retrieve from Gone Guy' }));
+      await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: '− Retrieve Cards' })));
+      expect(scroll).toHaveBeenCalled();
+    } finally {
+      Element.prototype.scrollIntoView = orig;
+    }
+  });
+
+  it('6 retrieve: picking someone with none of the current club switches to a club they hold', async () => {
+    const meena = { ...MEMBERS[3], balances: { g: b(), s: b({ received: 4, held: 4 }) } };
+    api.team.mockResolvedValue({ ok: true, data: { ...VIEW, members: [MEMBERS[0], MEMBERS[1], MEMBERS[2], meena] } });
+    render(<ScratchAllocatePage />);
+    await ready();
+    fireEvent.click(screen.getByRole('button', { name: '− Retrieve Cards' }));
+    expect(screen.getByLabelText('Club')).toHaveValue('g');
+    pick('employee-hq', 'E-s2 – Meena');
+    expect(screen.getByLabelText('Club')).toHaveValue('s');
+  });
+
+  it('7 retrieve with a filter on and nobody holding: "Nobody matching these filters holds cards."', async () => {
+    render(<ScratchAllocatePage />);
+    await ready();
+    fireEvent.click(screen.getByRole('button', { name: '− Retrieve Cards' }));
+    fireEvent.change(screen.getByLabelText('Allocation to'), { target: { value: 'ASM' } });
+    expect(screen.getByText('Nobody matching these filters holds cards.')).toBeInTheDocument();
+  });
+
+  it('8 unknown pool stock: no made-up "Only 0"; the submit is blocked with the reason', async () => {
+    api.team.mockResolvedValue({ ok: true, data: POOL_VIEW });
+    render(<ScratchAllocatePage />);
+    await ready();
+    fireEvent.change(screen.getByLabelText('Club'), { target: { value: 's' } });
+    pick('employee-hq', 'E-s1 – Ravi');
+    fireEvent.change(screen.getByLabelText('Number of Cards'), { target: { value: '1' } });
+    expect(screen.getByText(/The pool stock for Silver is not known right now/)).toBeInTheDocument();
+    expect(screen.queryByText(/Only 0 cards/)).toBeNull();
+    expect(submitButton('Allocate Cards')).toBeDisabled();
+  });
+
+  it('9 + 11 confirm shows the count with Indian grouping; after success focus lands on the message', async () => {
+    api.team.mockResolvedValue({ ok: true, data: { ...VIEW, actor: { ...VIEW.actor, me: { ...ME, balances: { g: b({ received: 5000, held: 5000 }), s: b() } } } } });
+    api.allocate.mockResolvedValue(MOVE('ALLOCATE', '1,500 Gold cards allocated.'));
+    render(<ScratchAllocatePage />);
+    await ready();
+    pick('employee-hq', 'E-s1 – Ravi');
+    fireEvent.change(screen.getByLabelText('Number of Cards'), { target: { value: ' 1500 ' } });
+    fireEvent.click(submitButton('Allocate Cards'));
+    expect(await screen.findByText('1,500 Gold cards to E-s1 – Ravi.')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm allocation' }));
+    const msg = await screen.findByTestId('move-success');
+    expect(api.allocate).toHaveBeenCalledWith('c1', expect.objectContaining({ count: 1500 }));
+    await waitFor(() => expect(document.activeElement).toBe(msg));
+  });
+
+  it('10 a chosen person hidden by a new tick is cleared (with the count), not kept invisibly', async () => {
+    render(<ScratchAllocatePage />);
+    await ready();
+    fireEvent.change(screen.getByLabelText('Allocation to'), { target: { value: 'SO' } });
+    pick('employee-hq', 'E-s2 – Meena');
+    fireEvent.change(screen.getByLabelText('Number of Cards'), { target: { value: '2' } });
+    fireEvent.click(screen.getByRole('checkbox', { name: 'E-a1 – Arun (ASM)' }));
+    await waitFor(() => expect(screen.getByTestId('employee-hq-input')).toHaveValue(''));
+    expect(screen.getByLabelText('Number of Cards')).toHaveValue('');
+    expect(submitButton('Allocate Cards')).toBeDisabled();
+  });
+
+  it('14 one search wording on the page', async () => {
+    render(<ScratchAllocatePage />);
+    await ready();
+    expect(screen.getByTestId('employee-hq-input')).toHaveAttribute('placeholder', 'Search by name or ERP ID…');
+    fireEvent.change(screen.getByLabelText('Allocation to'), { target: { value: 'SO' } });
+    expect(screen.getByRole('searchbox', { name: 'Search managers' })).toHaveAttribute('placeholder', 'Search by name or ERP ID…');
+    fireEvent.click(screen.getByRole('button', { name: '− Retrieve Cards' }));
+    expect(screen.getByTestId('retrieve-removed-input')).toHaveAttribute('placeholder', 'Search by name or ERP ID…');
+  });
+});
+
+/** The full-width submit button (not the aria-pressed Operation toggle of the same name). */
+function submitButton(name: string): HTMLElement {
+  const all = screen.getAllByRole('button', { name });
+  const hit = all.find((b) => !b.hasAttribute('aria-pressed'));
+  if (!hit) throw new Error(`no submit button "${name}"`);
+  return hit;
+}
