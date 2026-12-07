@@ -15,8 +15,6 @@ name: Pre-release — real-Postgres DB tests
 on:
   workflow_dispatch:
   workflow_call:
-  push:                                             # TEMP — remove before merge
-    branches: ['chore/test-quarantine-cleanup']     # TEMP — remove before merge (one-off proof of the real-server mode)
 
 permissions:
   contents: read

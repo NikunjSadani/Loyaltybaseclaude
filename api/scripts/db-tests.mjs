@@ -86,6 +86,10 @@ async function startSharedDb() {
   if (mode === 'server') {
     const admin = new URL(adminUrl);
     if (!LOCAL_HOSTS.has(admin.hostname)) throw new Error(`Refusing non-local WRE_PG_ADMIN_URL host "${admin.hostname}"`);
+    // pg lets `?host=` / `?hostaddr=` override the host — refuse them, same as assertLocalUrl in disposable-postgres.ts.
+    if (admin.searchParams.has('host') || admin.searchParams.has('hostaddr')) {
+      throw new Error('Refusing WRE_PG_ADMIN_URL with a ?host= / ?hostaddr= override (must be a local server)');
+    }
     const name = `e2e_shared_${Date.now()}_${randomBytes(3).toString('hex')}`;
     const a = new pg.Client({ connectionString: admin.toString() });
     await a.connect();
@@ -197,9 +201,11 @@ function runJest(file, env) {
     // Zero tests run = FAILED (an env gate silently skipping a whole suite is how these rotted) — except on PGlite, where
     // a suite whose every case is server-only legitimately skips them all (each skip prints its reason); flagged loudly.
     const allServerOnlyOnPglite = mode === 'pglite' && r.code === 0 && r.failed === 0 && r.passed === 0 && r.skipped > 0;
-    const ok = r.code === 0 && r.failed === 0 && (r.passed > 0 || allServerOnlyOnPglite);
+    // On a REAL server nothing may skip: every serverOnly() case registers there, so a skip means a new env gate.
+    const serverSkip = mode === 'server' && r.skipped > 0;
+    const ok = r.code === 0 && r.failed === 0 && !serverSkip && (r.passed > 0 || allServerOnlyOnPglite);
     const why = !ok
-      ? r.code !== 0 ? `exit ${r.code}` : 'ran 0 tests (an env gate skipped everything)'
+      ? r.code !== 0 ? `exit ${r.code}` : serverSkip ? `${r.skipped} test(s) skipped on a real server` : 'ran 0 tests (an env gate skipped everything)'
       : allServerOnlyOnPglite ? '⚠️ every case is server-only — NOT exercised on PGlite' : '';
     results.push({ f, ...r, ok, why });
   }
