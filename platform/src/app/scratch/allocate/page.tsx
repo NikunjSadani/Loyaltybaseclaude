@@ -613,14 +613,31 @@ function CardManagement({
 
   /** "Allocation to": every level that exists below the caller, top level first. */
   const roleOptions = useMemo(() => {
-    const m = new Map<string, { key: string; text: string; level: number }>();
+    // Top of the hierarchy first, like the old app (owner 2026-12-07). The level NUMBER has no fixed direction across
+    // brands (Pladis staging: 1 = XSR, the lowest rung), so order by where each level actually sits in the reporting
+    // chain: its shallowest depth below the top of this list. Ties / unknown depth fall back to the name.
+    const depthOf = new Map<string, number>();
+    const depth = (id: string): number => {
+      const seen = new Set<string>();
+      let d = 0;
+      let cur = byId.get(id);
+      while (cur?.reportingToId && byId.has(cur.reportingToId) && !seen.has(cur.id)) {
+        seen.add(cur.id);
+        cur = byId.get(cur.reportingToId);
+        d += 1;
+      }
+      return d;
+    };
+    const m = new Map<string, { key: string; text: string }>();
     for (const p of live) {
       const key = levelKey(p);
-      if (!key || m.has(key)) continue;
-      m.set(key, { key, text: levelText(p), level: p.level ?? 99 });
+      if (!key) continue;
+      const d = depth(p.id);
+      if (!depthOf.has(key) || d < depthOf.get(key)!) depthOf.set(key, d);
+      if (!m.has(key)) m.set(key, { key, text: levelText(p) });
     }
-    return [...m.values()].sort((a, b) => a.level - b.level || a.text.localeCompare(b.text));
-  }, [live]);
+    return [...m.values()].sort((a, b) => depthOf.get(a.key)! - depthOf.get(b.key)! || a.text.localeCompare(b.text));
+  }, [live, byId]);
   const activeRole = roleOptions.some((r) => r.key === role) ? role : '';
   const atRole = useMemo(() => (activeRole ? live.filter((p) => levelKey(p) === activeRole) : live), [live, activeRole]);
 

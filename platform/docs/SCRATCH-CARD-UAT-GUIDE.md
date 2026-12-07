@@ -65,18 +65,25 @@ Menu **Setup** → **Scratch-card campaigns** → open **PLUAT1**.
 
 ---
 
-## 2. HO and managers — give cards down the team (Allocate)
+## 2. HO and managers — give or take back cards (Allocate)
 
-Sign in as **HO (9000000310)** → **Allocate** → **Allocate cards**.
+Sign in as **HO (9000000310)** → **Allocate** → **Allocate/Retrieve Cards**. The screen has the old app's three sections:
 
-1. The amber note at the top: cards given to an outlet and redeemed are used up for good, even if the company later rejects them.
-2. The **all-clubs table** shows every club at once (HO / Gifsy: the campaign pool; sales: **In hand**, **Given to team**, **Redeemed by you**, **Redeemed by your team**). Pick the **Club** to work with.
-3. The team table shows each person's figures and a **Redeemed %** column.
-4. **Give cards to** → the person directly below you → **Number of cards** → confirm "Allocate cards?".
-5. Sign in as each level below in turn and pass cards down until **XSR1 (9000000325)** holds some.
-6. Also try **Take back from (team)** → "Retrieve cards?" — cards come back up one level.
+1. **The warning** (old wording): "Scratch card will be blocked for future use once it is redeemed, irrespective of whether transaction is approved or declined."
+2. **My Card Balance** — every club at once. Sales: **Received · Allocated · Self Redeemed · Total Redeemed · Available to Allocate**. HO / Gifsy / MIS see **Card Balance — campaign pool**: **Total cards · Allocated · Total Redeemed · Available to Allocate**.
+3. **Card Management** (not shown to MIS):
+   - **+ Allocate Cards** / **− Retrieve Cards**.
+   - **Allocation to** — pick a role (top of the hierarchy first), or All Roles.
+   - **Which HQ (Filter by)** — appears after you pick a role: search, then tick the managers whose people you want (a person shows when their direct manager is ticked). **Clear All** resets.
+   - **Employee HQ** — the person, shown as "ERP ID – Name".
+   - **Club** — e.g. "Privilege (12 available)". In Retrieve it shows what the chosen person holds and switches to a club they actually hold.
+   - **Number of Cards** → **Allocate Cards** / **Retrieve Cards** → confirm. Retrieve first shows which levels lose cards.
+   - Removed users who still hold cards are listed separately with their own **Retrieve** button.
+4. **Card Distribution Overview** — the whole team as an expandable tree, every club side by side with **Allocated** and **Redeemed**. Use **Expand all**, or the arrows, to drill down level by level; search by name or ERP ID.
 
-✅ Expect: you can only give to your own team; you can't give more than you hold.
+Try: HO → Allocate → Allocation to **XSR** → Which HQ: tick the SO above XSR1 → Employee HQ **PLD-XSR1** → Club **Privilege** → 2 → **Allocate Cards**. Then **− Retrieve Cards** the same 2 back.
+
+✅ Expect: you can only give to people below you; you can't give more than is available. People whose manager isn't listed are tagged "(manager not listed)"; removed users' Redeemed shows their own redemptions only (marked *).
 
 ---
 
