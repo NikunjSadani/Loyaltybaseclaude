@@ -25,6 +25,7 @@ import {
   ArrowLeft, Camera, CheckCircle, Clock, Eye, AlertTriangle, XCircle, Loader2, Search, Image as ImageIcon,
 } from 'lucide-react';
 import { SalesCapturePhotosSheet } from '@/components/visibility/SalesPhotoViewer';
+import { VisibilityRejectionNote } from '@/components/visibility/VisibilityRejectionNote';
 import { visibilityApi } from '@/lib/visibility';
 import {
   isResubmitCapture,
@@ -469,6 +470,10 @@ function SalesVisibilityContent() {
             const state = stateOf(o);
             const cfg = STATE_CONFIG[state];
             const actionable = isActionable(state, o.canCapture);
+            // Why it was sent back (reason / flagged photos) — hidden once the rep has just re-captured it (awaiting).
+            const rejectionNote = state === 'awaiting' || state === 'approved' ? null : (
+              <VisibilityRejectionNote row={o} compact testId={`vis-reason-${o.outletId}`} />
+            );
             const captureBtn = actionable ? (
               <button
                 onClick={() => setActiveOutletId(o.outletId)}
@@ -490,14 +495,7 @@ function SalesVisibilityContent() {
                 <p className="text-xs text-gray-400 mt-0.5 truncate">
                   {o.outletCode}{o.outletType ? ` · ${o.outletType.name}` : ''}
                 </p>
-                {state === 'rejected' && o.rejectionReason && (
-                  <p className="text-[11px] text-red-500 mt-0.5 truncate">{o.rejectionReason}</p>
-                )}
-                {state === 'changes_requested' && (
-                  <p className="text-[11px] text-orange-600 mt-0.5 truncate">
-                    Some photos flagged — re-capture required{o.rejectionReason ? `: ${o.rejectionReason}` : ''}
-                  </p>
-                )}
+                {rejectionNote}
               </div>
             );
             // Sales photo view: the action buttons get their OWN line under the name / badge on a phone (below `sm`),
@@ -541,14 +539,7 @@ function SalesVisibilityContent() {
                   <p className="text-xs text-gray-400 mt-0.5 truncate">
                     {o.outletCode}{o.outletType ? ` · ${o.outletType.name}` : ''}
                   </p>
-                  {state === 'rejected' && o.rejectionReason && (
-                    <p className="text-[11px] text-red-500 mt-0.5 truncate">{o.rejectionReason}</p>
-                  )}
-                  {state === 'changes_requested' && (
-                    <p className="text-[11px] text-orange-600 mt-0.5 truncate">
-                      Some photos flagged — re-capture required{o.rejectionReason ? `: ${o.rejectionReason}` : ''}
-                    </p>
-                  )}
+                  {rejectionNote}
                 </div>
                 {actionable ? (
                   <button

@@ -338,3 +338,68 @@ describe('VCS — VisibilityCaptureSheet', () => {
     expect(submitCapture).not.toHaveBeenCalled();
   });
 });
+
+describe('VCS-R — why the previous capture was sent back', () => {
+  it('REJECTED with a code only (no words) → the code label is shown in full', async () => {
+    render(
+      <VisibilityCaptureSheet
+        outlet={{ ...rejectedOutlet, rejectionReason: null, rejectionReasonText: 'Incorrect POSM' }}
+        onCaptured={vi.fn()} onClose={vi.fn()}
+      />,
+    );
+    expect(await screen.findByTestId('sheet-rejection-reason')).toHaveTextContent('Previous capture was rejected: Incorrect POSM');
+  });
+
+  it('REJECTED with words → the words (the backend text wins; long text is not truncated)', async () => {
+    const long = 'The shelf strip is from last quarter and the new Almond Drops danglers are missing on both shelves';
+    render(
+      <VisibilityCaptureSheet
+        outlet={{ ...rejectedOutlet, rejectionReason: long, rejectionReasonText: long }}
+        onCaptured={vi.fn()} onClose={vi.fn()}
+      />,
+    );
+    expect(await screen.findByTestId('sheet-rejection-reason')).toHaveTextContent(`Previous capture was rejected: ${long}`);
+  });
+
+  it('REJECTED with nothing recorded → "No reason recorded" (never a silent rejection)', async () => {
+    render(
+      <VisibilityCaptureSheet
+        outlet={{ ...rejectedOutlet, rejectionReason: null, rejectionReasonText: null }}
+        onCaptured={vi.fn()} onClose={vi.fn()}
+      />,
+    );
+    expect(await screen.findByTestId('sheet-rejection-reason')).toHaveTextContent('Previous capture was rejected: No reason recorded');
+  });
+
+  it('CHANGES_REQUESTED with NO per-photo detail → the banner says "No reason recorded" (never silence)', async () => {
+    render(
+      <VisibilityCaptureSheet
+        outlet={{
+          ...dueOutlet, windowState: 'rejected', captureId: 'cap-cr', status: 'CHANGES_REQUESTED',
+          photoReviews: null, flaggedPhotos: [],
+        }}
+        onCaptured={vi.fn()} onClose={vi.fn()}
+      />,
+    );
+    expect(await screen.findByTestId('sheet-changes-requested')).toHaveTextContent(
+      'Some photos were flagged in review — please re-capture for this window. No reason recorded.',
+    );
+    expect(screen.queryByTestId('sheet-rejection-reason')).not.toBeInTheDocument();
+  });
+
+  it('CHANGES_REQUESTED WITH per-photo detail → no sheet banner/list: the partial form is the single source of reasons', async () => {
+    render(
+      <VisibilityCaptureSheet
+        outlet={{
+          ...dueOutlet, windowState: 'rejected', captureId: 'cap-cr', status: 'CHANGES_REQUESTED',
+          photoReviews: { w2: { status: 'REJECTED', reasonCode: 'BLURRY', reviewedAt: 'x', reviewedByUserId: 'g' } },
+          flaggedPhotos: [{ fieldId: 'w2', label: 'Counter', reason: 'Photo is blurry / unclear' }],
+        }}
+        onCaptured={vi.fn()} onClose={vi.fn()}
+      />,
+    );
+    await screen.findByText('mock-submit');
+    expect(screen.queryByTestId('sheet-changes-requested')).not.toBeInTheDocument();
+    expect(screen.queryByText(/Photo is blurry/)).not.toBeInTheDocument();
+  });
+});

@@ -23,6 +23,7 @@ import { visibilityApi } from '@/lib/visibility';
 import { isChangesRequested, CAPTURE_UI_STATE_LABELS } from '@/lib/visibility-types';
 import type { CaptureUiState, OutletStatusWindow } from '@/lib/visibility-types';
 import { SalesPhotoThumbStrip, SalesPhotoLightbox } from '@/components/visibility/SalesPhotoViewer';
+import { VisibilityRejectionNote } from '@/components/visibility/VisibilityRejectionNote';
 import { hasReKycFlags, isReKycActionable, reKycRemarks, flaggedLabels, flaggedDocTypes, type ReKycFlags } from '@/lib/rekyc-fields';
 import { SignaturePad, SignatureClearButton, type SignaturePadHandle } from '@/components/signature-pad';
 import { SoDeclarationView } from '@/components/so-declaration-view';
@@ -1030,7 +1031,7 @@ function VisibilityPeriodCard({ outletId, enabled }: { outletId: string; enabled
       <CardContent className="pt-0 pb-3 space-y-2">
         {windows.map((w) => {
           const cfg = VIS_STATE_LABEL[effState(w)];
-          const row = (
+          const chip = (
             <div key={w.windowKey} className="flex items-center gap-2">
               <span className="text-xs text-gray-600 flex-1">{visWindowLabel(w)}</span>
               <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${cfg.cls}`}>
@@ -1038,6 +1039,17 @@ function VisibilityPeriodCard({ outletId, enabled }: { outletId: string; enabled
               </span>
             </div>
           );
+          // Rejected / needs re-take: why, under the chip. Any other status → exactly the row of before.
+          // Each reason appears ONCE per card: with the photo strip on, the strip lists the per-photo reasons (so the
+          // note gives only the headline) and the note gives the whole-capture reason (so the strip does not).
+          const sentBack = w.status === 'REJECTED' || w.status === 'CHANGES_REQUESTED';
+          const stripShown = !!w.photos && w.photos.photos.length > 0;
+          const row = sentBack ? (
+            <div key={w.windowKey} className="space-y-0.5">
+              {chip}
+              <VisibilityRejectionNote row={w} hidePhotoList={stripShown} testId={`visibility-reason-${w.windowKey}`} />
+            </div>
+          ) : chip;
           // Sales photo view — only when the backend sent this window's photos (tenant + level allow it);
           // otherwise exactly the row of before.
           if (!w.photos) return row;
@@ -1048,6 +1060,7 @@ function VisibilityPeriodCard({ outletId, enabled }: { outletId: string; enabled
               <SalesPhotoThumbStrip
                 data={photos}
                 testId={`visibility-photos-${w.windowKey}`}
+                hideCaptureReason={w.status === 'REJECTED'}
                 onOpen={(index) => setViewer({ windowKey: w.windowKey, index })}
               />
             </div>

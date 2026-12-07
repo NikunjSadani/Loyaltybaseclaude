@@ -21,7 +21,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, ImageOff, Loader2, RefreshCw, X, AlertTriangle } from 'lucide-react';
 import { visibilityApi, rewriteMediaViewPath } from '@/lib/visibility';
 import { formatISTDateTime } from '@/lib/ist-date';
-import type { SalesCapturePhoto, SalesCapturePhotos, SalesPhotoStatus } from '@/lib/visibility-types';
+import { VISIBILITY_NO_REASON, type SalesCapturePhoto, type SalesCapturePhotos, type SalesPhotoStatus } from '@/lib/visibility-types';
 
 /* ─── Badge ──────────────────────────────────────────────────────────────────── */
 
@@ -172,8 +172,14 @@ function SafeImage({
  * (a whole-capture reason once); who submitted the current version and when. Tapping a thumbnail calls `onOpen(index)`.
  */
 export function SalesPhotoThumbStrip({
-  data, onOpen, testId = 'photo-strip',
-}: { data: SalesCapturePhotos; onOpen: (index: number) => void; testId?: string }) {
+  data, onOpen, testId = 'photo-strip', hideCaptureReason = false,
+}: {
+  data: SalesCapturePhotos;
+  onOpen: (index: number) => void;
+  testId?: string;
+  /** The whole-capture reason is already shown next to the strip (outlet card note) — don't repeat it here. */
+  hideCaptureReason?: boolean;
+}) {
   // Per-thumbnail load failure + retry count (the thumbnail button retries a failed photo instead of opening it).
   const [failed, setFailed] = useState<Record<string, boolean>>({});
   const [attempts, setAttempts] = useState<Record<string, number>>({});
@@ -181,7 +187,10 @@ export function SalesPhotoThumbStrip({
     return <p className="text-[11px] text-gray-500" data-testid={`${testId}-empty`}>No photos in this capture</p>;
   }
   const line = submittedByLine(data);
-  const reasons = data.photos.filter((p) => p.status === 'needs_retake' && p.reason);
+  const wholeReject = data.status === 'REJECTED';
+  // Per-photo re-takes (never silent: a flagged photo with no reason says so). A whole-capture reject's reason is given
+  // once (captureReason), so its photos list no reason of their own unless one differs.
+  const reasons = data.photos.filter((p) => p.status === 'needs_retake' && (p.reason || !wholeReject));
   return (
     <div data-testid={testId} className="space-y-1.5">
       <ul className="flex gap-2 overflow-x-auto pb-1 -mx-1 px-1" aria-label="Visibility photos">
@@ -218,14 +227,14 @@ export function SalesPhotoThumbStrip({
           </li>
         ))}
       </ul>
-      {data.captureReason && (
+      {wholeReject && !hideCaptureReason && (
         <p className="text-[11px] text-orange-700" data-testid={`${testId}-capture-reason`}>
-          Re-take needed: {data.captureReason}
+          Re-take needed: {data.captureReason || VISIBILITY_NO_REASON}
         </p>
       )}
       {reasons.map((p) => (
         <p key={p.fieldId} className="text-[11px] text-orange-700" data-testid={`photo-reason-${p.fieldId}`}>
-          {p.label}: {p.reason}
+          {p.label}: {p.reason || VISIBILITY_NO_REASON}
         </p>
       ))}
       {line && <p className="text-[11px] text-gray-500" data-testid={`${testId}-by`}>{line}</p>}

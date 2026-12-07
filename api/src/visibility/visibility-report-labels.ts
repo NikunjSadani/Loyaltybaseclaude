@@ -74,7 +74,22 @@ export function reasonText(reason: string | null | undefined, code: string | nul
   return r || reasonCodeLabel(code);
 }
 
-const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+/** "Other" chosen with no words — say so instead of a bare "Other". */
+export const OTHER_NO_DETAILS = 'Other (no details given)';
+
+/**
+ * The rep-facing reason (sales app): "Code label — words" when both exist (the admin queue's / re-capture form's
+ * format), the label alone (OTHER with no words → "Other (no details given)"), the words alone, else ''. The Excel /
+ * report text stays `reasonText`.
+ */
+export function reasonDisplayText(reason: string | null | undefined, code: string | null | undefined): string {
+  const words = (reason ?? '').trim();
+  const label = code === 'OTHER' && !words ? OTHER_NO_DETAILS : reasonCodeLabel(code);
+  if (label && words) return `${label} — ${words}`;
+  return label || words;
+}
+
+const MONTHS_SHORT =['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 /** An instant as IST text "20 Nov 2026, 3:05 pm" (empty for null / invalid). */
 export function istHumanDateTime(d: Date | string | null | undefined): string {

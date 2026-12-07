@@ -35,6 +35,8 @@ import {
   isResubmitCapture,
   isChangesRequested,
   rejectedPhotoFieldIds,
+  visibilityRejectionText,
+  VISIBILITY_NO_REASON,
   type CaptureUiState,
   type SalesEligibleOutlet,
   type VisibilityFormSchema,
@@ -426,17 +428,18 @@ export function VisibilityCaptureSheet({
             {changesRequested && !isPartial && (
               <div className="mb-4 flex items-start gap-2 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2.5">
                 <AlertTriangle className="h-3.5 w-3.5 text-amber-500 shrink-0 mt-0.5" />
-                <p className="text-xs text-amber-700">
-                  Some photos were flagged in review — please re-capture for this window.
-                  {outlet.rejectionReason ? ` ${outlet.rejectionReason}` : ''}
+                {/* Per-photo reasons live in the partial form (the single source). This banner only shows when the row
+                    carries NO per-photo detail — so there is no reason to give, and we say so rather than nothing. */}
+                <p data-testid="sheet-changes-requested" className="text-xs text-amber-700">
+                  Some photos were flagged in review — please re-capture for this window. {VISIBILITY_NO_REASON}.
                 </p>
               </div>
             )}
-            {!changesRequested && isResubmit && outlet.rejectionReason && (
+            {!changesRequested && isResubmit && (
               <div className="mb-4 flex items-start gap-2 bg-red-50 border border-red-200 rounded-xl px-3 py-2.5">
                 <AlertTriangle className="h-3.5 w-3.5 text-red-500 shrink-0 mt-0.5" />
-                <p className="text-xs text-red-700">
-                  Previous capture was rejected: {outlet.rejectionReason}
+                <p data-testid="sheet-rejection-reason" className="text-xs text-red-700 break-words">
+                  Previous capture was rejected: {visibilityRejectionText(outlet)}
                 </p>
               </div>
             )}

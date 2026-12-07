@@ -108,6 +108,36 @@ describe('VPP — Visibility card photos', () => {
     expect(screen.queryByTestId('photo-lightbox')).toBeNull();
   });
 
+  it('VPP3: Needs re-take with the strip → each per-photo reason appears ONCE (strip), the note gives the headline only', async () => {
+    const s = status(true);
+    s.windows[0] = { ...s.windows[0], flaggedPhotos: [{ fieldId: 'w2', label: 'Counter', reason: 'Wrong outlet' }] };
+    getOutletStatus.mockResolvedValue({ success: true, data: s });
+    await renderPage();
+    const card = await screen.findByTestId('visibility-period-card');
+    expect(screen.getByTestId('visibility-reason-2026-11-P1')).toHaveTextContent('Some photos flagged — re-capture required');
+    expect(screen.queryByTestId('visibility-reason-2026-11-P1-photos')).toBeNull();
+    expect(card.textContent?.match(/Wrong outlet/g)).toHaveLength(1);
+  });
+
+  it('VPP4: whole Rejected with the strip → the capture reason ONCE (note), not again in the strip', async () => {
+    const s = status(true);
+    const w = s.windows[0];
+    s.windows[0] = {
+      ...w, status: 'REJECTED', rejectionReasonText: 'Incorrect POSM — Old poster',
+      photos: {
+        ...w.photos!, status: 'REJECTED', captureReason: 'Incorrect POSM — Old poster',
+        // The backend gives a whole reject's reason once (captureReason) — the photos carry none of their own.
+        photos: w.photos!.photos.map((p) => ({ ...p, status: 'needs_retake' as const, reason: null })),
+      },
+    };
+    getOutletStatus.mockResolvedValue({ success: true, data: s });
+    await renderPage();
+    const card = await screen.findByTestId('visibility-period-card');
+    expect(screen.getByTestId('visibility-reason-2026-11-P1')).toHaveTextContent('Rejected: Incorrect POSM — Old poster');
+    expect(screen.queryByTestId('visibility-photos-2026-11-P1-capture-reason')).toBeNull();
+    expect(card.textContent?.match(/Old poster/g)).toHaveLength(1);
+  });
+
   it('VPP2: no photo data → no strip, no images (the card of before)', async () => {
     getOutletStatus.mockResolvedValue({ success: true, data: status(false) });
     await renderPage();

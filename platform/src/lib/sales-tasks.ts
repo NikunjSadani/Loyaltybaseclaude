@@ -1,5 +1,13 @@
 import { KYCStatus } from '@/types';
-import { isChangesRequested, VISIBILITY_STATUS_WORDS, type SalesEligibleResponse } from '@/lib/visibility-types';
+import {
+  isChangesRequested,
+  visibilityFlaggedPhotos,
+  visibilityFlaggedPhotosSummary,
+  visibilityRejectionText,
+  VISIBILITY_NO_REASON,
+  VISIBILITY_STATUS_WORDS,
+  type SalesEligibleResponse,
+} from '@/lib/visibility-types';
 
 /**
  * Shared sales-task derivation — consumed by BOTH the sales dashboard
@@ -122,11 +130,13 @@ export function buildPhotoCaptureTaskItems(
     .map((o) => {
       // Lead word = the shared plain status words (VISIBILITY_STATUS_WORDS).
       const subtitle = isChangesRequested(o)
-        ? `${VISIBILITY_STATUS_WORDS.CHANGES_REQUESTED} — re-take the flagged photos${o.rejectionReason ? `: ${o.rejectionReason}` : ''}`
+        ? `${VISIBILITY_STATUS_WORDS.CHANGES_REQUESTED} — ${
+            visibilityFlaggedPhotosSummary(visibilityFlaggedPhotos(o)) || VISIBILITY_NO_REASON
+          }`
         // A late row is still actionable here (it is in this task list) → never "Missed" (owner: Missed
         // only once the window closes for good); it reads by its capture status instead.
         : o.windowState === 'rejected' || (o.windowState === 'late' && o.status === 'REJECTED')
-          ? `${VISIBILITY_STATUS_WORDS.REJECTED} — re-take the photos${o.rejectionReason ? `: ${o.rejectionReason}` : ''}`
+          ? `${VISIBILITY_STATUS_WORDS.REJECTED} — re-take the photos: ${visibilityRejectionText(o)}`
           : o.windowState === 'late' && o.status === 'SUBMITTED'
             ? `${VISIBILITY_STATUS_WORDS.SUBMITTED}`
             : o.windowState === 'late'

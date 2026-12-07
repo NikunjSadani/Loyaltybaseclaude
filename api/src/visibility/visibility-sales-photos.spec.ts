@@ -1,7 +1,7 @@
 /**
  * Sales photo view (owner 2026-11-24) — TENANT-SCOPED via visibilityConfig.salesPhotoViewLevels.
  *
- * Covers: the outlet-status photos (level allowed vs not, reach 403, current month only, OFF = byte-identical),
+ * Covers: the outlet-status photos (level allowed vs not, reach 403, current month only, OFF = no photo keys — only the approved platform-wide rejection-display fields),
  * the on-demand GET sales/captures/:id/photos (403 / 404 / old month), the media-stream tightening for SALES callers
  * (in reach + current month allowed; out of reach / old month / old version / level not listed → 403; the rep's own
  * pre-submit read-back + form sample images still allowed; admin + OFF tenants untouched), and the pure builder.
@@ -19,7 +19,7 @@ import { VisibilityMediaService } from './visibility-media.service';
 import { VisibilityGuideService } from './visibility-guide.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { currentWindowKey, windowsForMonth } from './visibility-window.helper';
-import { buildSalesCapturePhotos, mediaKeyRefWhere } from './visibility-sales-photos';
+import { buildSalesCapturePhotos, captureRejectionDisplay, mediaKeyRefWhere } from './visibility-sales-photos';
 
 const mockPrisma = {
   client: { findUnique: jest.fn() },
@@ -183,20 +183,53 @@ describe('Sales photo view (salesPhotoViewLevels)', () => {
       await expect(service.getOutletStatus(user, 'o1')).rejects.toThrow(ForbiddenException);
     });
 
-    it('setting UNSET (Deoleo) → byte-identical: the old select, no new keys', async () => {
+    it('setting UNSET (Deoleo) → no photo keys; only the rejection-display keys are added (platform-wide)', async () => {
       mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: baseConfig });
-      const row = { id: 'cap1', windowKey: CUR, status: 'SUBMITTED', currentVersion: 1, rejectionReason: null, photoReviews: null };
+      const row = { id: 'cap1', windowKey: CUR, status: 'SUBMITTED', currentVersion: 1, rejectionReason: null, rejectionReasonCode: null, formVersion: 4, photoReviews: null };
       mockPrisma.visibilityCapture.findMany.mockResolvedValue([row]);
       const res = await service.getOutletStatus(user, 'o1');
       expect(mockPrisma.visibilityCapture.findMany.mock.calls[0][0].select).toEqual({
-        id: true, windowKey: true, status: true, currentVersion: true, rejectionReason: true, photoReviews: true,
+        id: true, windowKey: true, status: true, currentVersion: true, rejectionReason: true,
+        rejectionReasonCode: true, formVersion: true, photoReviews: true,
       });
       expect(Object.keys(res)).toEqual(['outlet', 'inScope', 'notInScopeReason', 'notApplicable', 'canCapture', 'windows']);
       const w = res.windows.find((x) => x.windowKey === CUR)!;
       expect(Object.keys(w)).toEqual([
-        'windowKey', 'startDay', 'endDay', 'closed', 'captureId', 'status', 'currentVersion', 'rejectionReason', 'photoReviews', 'state',
+        'windowKey', 'startDay', 'endDay', 'closed', 'captureId', 'status', 'currentVersion', 'rejectionReason', 'photoReviews',
+        'rejectionReasonText', 'flaggedPhotos', 'state',
       ]);
+      expect(w).toMatchObject({ rejectionReasonText: null, flaggedPhotos: [] });
+      // No CHANGES_REQUESTED window → no form read at all.
       expect(mockPrisma.visibilityFormVersion.findMany).not.toHaveBeenCalled();
+    });
+
+    it('whole-capture REJECTED with a code only → rejectionReasonText = the code label; rejectionReason unchanged (null)', async () => {
+      mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: baseConfig });
+      mockPrisma.visibilityCapture.findMany.mockResolvedValue([
+        { id: 'cap1', windowKey: CUR, status: 'REJECTED', currentVersion: 1, rejectionReason: null, rejectionReasonCode: 'INCORRECT_POSM', formVersion: 4, photoReviews: null },
+      ]);
+      const res = await service.getOutletStatus(user, 'o1');
+      const w = res.windows.find((x) => x.windowKey === CUR)!;
+      expect(w).toMatchObject({ rejectionReason: null, rejectionReasonText: 'Incorrect POSM', flaggedPhotos: [] });
+    });
+
+    it('CHANGES_REQUESTED (no photo view) → flaggedPhotos labelled from the capture form version (one form read)', async () => {
+      mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: baseConfig });
+      mockPrisma.visibilityCapture.findMany.mockResolvedValue([captureRow()]);
+      const res = await service.getOutletStatus(user, 'o1');
+      const w = res.windows.find((x) => x.windowKey === CUR)!;
+      expect(w).toMatchObject({
+        rejectionReasonText: null,
+        flaggedPhotos: [{ fieldId: 'w2', label: 'Counter', reason: 'Photo is blurry / unclear' }],
+      });
+      expect(mockPrisma.visibilityFormVersion.findMany).toHaveBeenCalledTimes(1);
+    });
+
+    it('photo view ON → the form is read ONCE and shared by the photo build + flagged photos', async () => {
+      const res = await service.getOutletStatus(user, 'o1');
+      const w = res.windows.find((x) => x.windowKey === CUR)!;
+      expect(w.flaggedPhotos).toEqual([{ fieldId: 'w2', label: 'Counter', reason: 'Photo is blurry / unclear' }]);
+      expect(mockPrisma.visibilityFormVersion.findMany).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -234,7 +267,44 @@ describe('Sales photo view (salesPhotoViewLevels)', () => {
       expect(res.outlets.find((o) => o.outletId === 'o2')).not.toHaveProperty('ownCapture');
     });
 
-    it('UNSET → no photoView key (byte-identical)', async () => {
+    it('rejection display: REJECTED code-only / text wins / CHANGES_REQUESTED flagged photos; form read only for CHANGES_REQUESTED', async () => {
+      mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: baseConfig });
+      mockPrisma.outlet.findMany.mockResolvedValue(
+        ['o1', 'o2', 'o3', 'o4'].map((id) => ({ id, outletCode: id, name: id, zone: null, state: null, outletType: { code: 'SSS', name: 'R' } })),
+      );
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue(['o1', 'o2', 'o3', 'o4'].map((outletId) => ({ outletId })));
+      mockPrisma.visibilityCapture.findMany.mockResolvedValue([
+        { outletId: 'o1', id: 'c1', status: 'REJECTED', currentVersion: 1, formVersion: 4, rejectionReason: null, rejectionReasonCode: 'INCORRECT_POSM', photoReviews: null },
+        { outletId: 'o2', id: 'c2', status: 'REJECTED', currentVersion: 1, formVersion: 4, rejectionReason: 'Shelf strip missing', rejectionReasonCode: 'OTHER', photoReviews: null },
+        { ...captureRow({ id: 'c3', outletId: 'o3' }) },
+        { outletId: 'o4', id: 'c4', status: 'SUBMITTED', currentVersion: 1, formVersion: 4, rejectionReason: null, rejectionReasonCode: null, photoReviews: null },
+      ]);
+      const res = await service.getSalesEligible(user);
+      const by = (id: string) => res.outlets.find((o) => o.outletId === id)!;
+      expect(mockPrisma.visibilityCapture.findMany.mock.calls[0][0].select).toMatchObject({ rejectionReasonCode: true, formVersion: true });
+      expect(by('o1')).toMatchObject({ rejectionReason: null, rejectionReasonText: 'Incorrect POSM', flaggedPhotos: [] });
+      expect(by('o2')).toMatchObject({ rejectionReason: 'Shelf strip missing', rejectionReasonText: 'Other — Shelf strip missing' });
+      expect(by('o3')).toMatchObject({
+        rejectionReasonText: null,
+        flaggedPhotos: [{ fieldId: 'w2', label: 'Counter', reason: 'Photo is blurry / unclear' }],
+      });
+      expect(by('o4')).toMatchObject({ rejectionReasonText: null, flaggedPhotos: [] });
+      // One batched form-version read, for the CHANGES_REQUESTED capture only.
+      expect(mockPrisma.visibilityFormVersion.findMany).toHaveBeenCalledTimes(1);
+      expect(mockPrisma.visibilityFormVersion.findMany.mock.calls[0][0].where).toEqual({ clientId: 't1', version: { in: [4] } });
+    });
+
+    it('no CHANGES_REQUESTED capture → no form read (no extra cost on the list)', async () => {
+      mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: baseConfig });
+      mockPrisma.visibilityCapture.findMany.mockResolvedValue([
+        { outletId: 'o1', id: 'c1', status: 'REJECTED', currentVersion: 1, formVersion: 4, rejectionReason: null, rejectionReasonCode: 'BLURRY', photoReviews: null },
+      ]);
+      await service.getSalesEligible(user);
+      expect(mockPrisma.visibilityFormVersion.findMany).not.toHaveBeenCalled();
+      expect(mockPrisma.visibilityForm.findUnique).not.toHaveBeenCalled();
+    });
+
+    it('UNSET → no photoView key and no photo select (only the approved platform-wide rejection-display fields are added)', async () => {
       mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: baseConfig });
       const res = await service.getSalesEligible(user);
       expect(res).not.toHaveProperty('photoView');
@@ -505,6 +575,23 @@ describe('Sales photo view (salesPhotoViewLevels)', () => {
       expect(out.photos[0]).not.toHaveProperty('fenceStatus'); // no policy → no fence word
     });
 
+    it('whole-capture REJECTED with every photo stamped (the real reject shape) → the reason ONCE, never per photo', () => {
+      const stamp = { status: 'REJECTED', reasonCode: 'INCORRECT_POSM', reason: 'Old poster', reviewedAt: 'x', reviewedByUserId: 'g' };
+      const out = buildSalesCapturePhotos(
+        captureRow({
+          status: 'REJECTED', rejectionReasonCode: 'INCORRECT_POSM', rejectionReason: 'Old poster',
+          photoReviews: { w1: stamp, w2: stamp },
+        }) as never,
+        formSchema as never,
+        null,
+      );
+      expect(out.captureReason).toBe('Incorrect POSM — Old poster');
+      expect(out.photos.map((p) => [p.status, p.reason])).toEqual([
+        ['needs_retake', null],
+        ['needs_retake', null],
+      ]);
+    });
+
     it('SUBMITTED with no reviews → pending; APPROVED whole-capture → approved; windowClosed is passed through', () => {
       const sub = buildSalesCapturePhotos(captureRow({ status: 'SUBMITTED', photoReviews: null }) as never, formSchema as never, null, { windowClosed: true });
       expect(sub.photos.map((p) => p.status)).toEqual(['pending', 'pending']);
@@ -512,6 +599,85 @@ describe('Sales photo view (salesPhotoViewLevels)', () => {
       const ok = buildSalesCapturePhotos(captureRow({ status: 'APPROVED', photoReviews: null }) as never, formSchema as never, null);
       expect(ok.photos.map((p) => p.status)).toEqual(['approved', 'approved']);
       expect(ok.windowClosed).toBe(false);
+    });
+  });
+
+  // ── Pure rejection display (rep-facing "why was this sent back") ─────────────────
+  describe('captureRejectionDisplay', () => {
+    const rej = (over: Record<string, unknown>) =>
+      ({ status: 'REJECTED', rejectionReason: null, rejectionReasonCode: null, photoReviews: null, ...over }) as never;
+
+    it('code only → the code label', () => {
+      expect(captureRejectionDisplay(rej({ rejectionReasonCode: 'INCORRECT_POSM' }), null)).toEqual({
+        rejectionReasonText: 'Incorrect POSM', flaggedPhotos: [],
+      });
+    });
+    it('text only → the text (trimmed)', () => {
+      expect(captureRejectionDisplay(rej({ rejectionReason: '  Board is torn ' }), null).rejectionReasonText).toBe('Board is torn');
+    });
+    it('both → "Code label — words" (the admin queue / re-capture form format)', () => {
+      expect(
+        captureRejectionDisplay(rej({ rejectionReason: 'Old campaign poster', rejectionReasonCode: 'INCORRECT_POSM' }), null).rejectionReasonText,
+      ).toBe('Incorrect POSM — Old campaign poster');
+    });
+    it('OTHER with no words → "Other (no details given)"; OTHER with words → "Other — words"', () => {
+      expect(captureRejectionDisplay(rej({ rejectionReasonCode: 'OTHER' }), null).rejectionReasonText).toBe('Other (no details given)');
+      expect(captureRejectionDisplay(rej({ rejectionReasonCode: 'OTHER', rejectionReason: ' ' }), null).rejectionReasonText).toBe('Other (no details given)');
+      expect(captureRejectionDisplay(rej({ rejectionReasonCode: 'OTHER', rejectionReason: 'Shop shut' }), null).rejectionReasonText).toBe('Other — Shop shut');
+      const cr = captureRejectionDisplay(
+        rej({ status: 'CHANGES_REQUESTED', photoReviews: { w1: { status: 'REJECTED', reasonCode: 'OTHER', reviewedAt: 'x', reviewedByUserId: 'g' } } }),
+        formSchema as never,
+      );
+      expect(cr.flaggedPhotos).toEqual([{ fieldId: 'w1', label: 'Window 1', reason: 'Other (no details given)' }]);
+    });
+    it('unknown code → the raw code (never blank); neither → null (the app shows "no reason recorded")', () => {
+      expect(captureRejectionDisplay(rej({ rejectionReasonCode: 'LEGACY_X' }), null).rejectionReasonText).toBe('LEGACY_X');
+      expect(captureRejectionDisplay(rej({ rejectionReason: '   ' }), null).rejectionReasonText).toBeNull();
+    });
+    it('not REJECTED / no capture → null + [] (a stale reason on another status is never shown)', () => {
+      expect(captureRejectionDisplay(rej({ status: 'SUBMITTED', rejectionReasonCode: 'BLURRY' }), null)).toEqual({
+        rejectionReasonText: null, flaggedPhotos: [],
+      });
+      expect(captureRejectionDisplay(null, null)).toEqual({ rejectionReasonText: null, flaggedPhotos: [] });
+    });
+    it('whole REJECTED stamps every photo → no flaggedPhotos (the reason is shown once)', () => {
+      const out = captureRejectionDisplay(
+        rej({
+          rejectionReasonCode: 'BLURRY',
+          photoReviews: { w1: { status: 'REJECTED', reasonCode: 'BLURRY', reviewedAt: 'x', reviewedByUserId: 'g' } },
+        }),
+        formSchema as never,
+      );
+      expect(out.flaggedPhotos).toEqual([]);
+    });
+    it('CHANGES_REQUESTED per-photo: form order + label, text wins, code label, no reason → null, unknown field → "Photo"', () => {
+      const out = captureRejectionDisplay(
+        rej({
+          status: 'CHANGES_REQUESTED',
+          photoReviews: {
+            gone: { status: 'REJECTED', reasonCode: 'DUPLICATE_PHOTO', reviewedAt: 'x', reviewedByUserId: 'g' },
+            w2: { status: 'REJECTED', reasonCode: 'BLURRY', reason: 'Too dark', reviewedAt: 'x', reviewedByUserId: 'g' },
+            w1: { status: 'REJECTED', reviewedAt: 'x', reviewedByUserId: 'g' },
+            note: { status: 'APPROVED', reviewedAt: 'x', reviewedByUserId: 'g' },
+          },
+        }),
+        formSchema as never,
+      );
+      expect(out).toEqual({
+        rejectionReasonText: null,
+        flaggedPhotos: [
+          { fieldId: 'w1', label: 'Window 1', reason: null },
+          { fieldId: 'w2', label: 'Counter', reason: 'Photo is blurry / unclear — Too dark' },
+          { fieldId: 'gone', label: 'Photo', reason: 'Duplicate photo' },
+        ],
+      });
+    });
+    it('CHANGES_REQUESTED with no form → every flagged photo labelled "Photo"', () => {
+      const out = captureRejectionDisplay(
+        rej({ status: 'CHANGES_REQUESTED', photoReviews: { w2: { status: 'REJECTED', reasonCode: 'GEO_MISMATCH', reviewedAt: 'x', reviewedByUserId: 'g' } } }),
+        null,
+      );
+      expect(out.flaggedPhotos).toEqual([{ fieldId: 'w2', label: 'Photo', reason: 'Location mismatch' }]);
     });
   });
 });

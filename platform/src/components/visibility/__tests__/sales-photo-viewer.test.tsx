@@ -189,4 +189,24 @@ describe('SPV — sales photo viewer', () => {
     expect(screen.getByTestId('photo-badge-not_reviewed')).toHaveTextContent('Not reviewed');
     expect(screen.queryByTestId('photo-badge-pending')).toBeNull();
   });
+
+  it('SPV9: never silent — a flagged photo / whole reject with no reason says "No reason recorded"; hideCaptureReason drops the line', () => {
+    const noReason: SalesCapturePhotos = {
+      ...DATA, photos: DATA.photos.map((p) => (p.fieldId === 'w2' ? { ...p, reason: null } : p)),
+    };
+    const { unmount } = render(<SalesPhotoThumbStrip data={noReason} onOpen={() => {}} />);
+    expect(screen.getByTestId('photo-reason-w2')).toHaveTextContent('Counter: No reason recorded');
+    unmount();
+    const rejectedNoReason: SalesCapturePhotos = {
+      ...DATA, status: 'REJECTED', captureReason: null,
+      photos: DATA.photos.map((p) => ({ ...p, status: 'needs_retake' as const, reason: null })),
+    };
+    const r2 = render(<SalesPhotoThumbStrip data={rejectedNoReason} onOpen={() => {}} />);
+    expect(screen.getByTestId('photo-strip-capture-reason')).toHaveTextContent('Re-take needed: No reason recorded');
+    expect(screen.getAllByText(/No reason recorded/)).toHaveLength(1); // once, not per photo
+    r2.unmount();
+    render(<SalesPhotoThumbStrip data={{ ...rejectedNoReason, captureReason: 'Wrong outlet' }} onOpen={() => {}} hideCaptureReason />);
+    expect(screen.queryByTestId('photo-strip-capture-reason')).toBeNull();
+    expect(screen.queryByText(/Wrong outlet/)).toBeNull();
+  });
 });

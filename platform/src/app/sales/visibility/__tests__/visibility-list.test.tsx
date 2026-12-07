@@ -231,3 +231,98 @@ describe('VIS — Sales Visibility list', () => {
     expect(mockPush).toHaveBeenCalledWith('/sales/kyc/o-due');
   });
 });
+
+describe('VIS-R — the list row says WHY a capture was sent back', () => {
+  const base = {
+    zone: null, state: null, outletType: null, currentVersion: 1, canCapture: true,
+  } as const;
+  const RESP_R: SalesEligibleResponse = {
+    windowKey: '2026-12-P1',
+    window: { startDay: 1, endDay: 31 },
+    levelAllowed: true,
+    members: [],
+    outlets: [
+      // Code only (the common prod case: 148 of 222 Bajaj rejections had no words).
+      { ...base, outletId: 'o-code', outletCode: '50051108', outletName: 'Code Store', captureId: 'c1', status: 'REJECTED',
+        rejectionReason: null, rejectionReasonText: 'Incorrect POSM', windowState: 'rejected' },
+      // Words win (the backend resolved text = the words).
+      { ...base, outletId: 'o-text', outletCode: 'T1', outletName: 'Text Store', captureId: 'c2', status: 'REJECTED',
+        rejectionReason: 'Old campaign poster', rejectionReasonText: 'Old campaign poster', windowState: 'rejected' },
+      // Nothing recorded.
+      { ...base, outletId: 'o-none', outletCode: 'N1', outletName: 'None Store', captureId: 'c3', status: 'REJECTED',
+        rejectionReason: null, rejectionReasonText: null, windowState: 'rejected' },
+      // Per-photo re-take.
+      { ...base, outletId: 'o-cr', outletCode: 'CR1', outletName: 'Retake Store', captureId: 'c4', status: 'CHANGES_REQUESTED',
+        rejectionReason: null, rejectionReasonText: null, windowState: 'rejected',
+        flaggedPhotos: [
+          { fieldId: 'w2', label: 'Counter', reason: 'Photo is blurry / unclear' },
+          { fieldId: 'w3', label: 'Shelf', reason: null },
+        ] },
+      // Approved → no reason line at all.
+      { ...base, outletId: 'o-ok', outletCode: 'OK1', outletName: 'Ok Store', captureId: 'c5', status: 'APPROVED',
+        rejectionReason: null, rejectionReasonText: null, windowState: 'approved' },
+    ],
+  };
+
+  it('REJECTED code-only → the code label; words win; nothing → "No reason recorded"; approved → no line', async () => {
+    getSalesEligible.mockResolvedValue({ success: true, data: RESP_R });
+    render(<SalesVisibilityPage />);
+    expect(await screen.findByTestId('vis-reason-o-code')).toHaveTextContent('Rejected: Incorrect POSM');
+    expect(screen.getByTestId('vis-reason-o-text')).toHaveTextContent('Rejected: Old campaign poster');
+    expect(screen.getByTestId('vis-reason-o-none')).toHaveTextContent('Rejected: No reason recorded');
+    expect(screen.queryByTestId('vis-reason-o-ok')).not.toBeInTheDocument();
+  });
+
+  it('CHANGES_REQUESTED → "Some photos flagged" + which photos and why, on one compact line', async () => {
+    getSalesEligible.mockResolvedValue({ success: true, data: RESP_R });
+    render(<SalesVisibilityPage />);
+    const note = await screen.findByTestId('vis-reason-o-cr');
+    expect(note).toHaveTextContent('Some photos flagged — re-capture required');
+    expect(note).toHaveTextContent('Counter: Photo is blurry / unclear · Shelf: No reason recorded');
+  });
+
+  it('an older payload without flaggedPhotos still lists the flagged photos from photoReviews (code label)', async () => {
+    getSalesEligible.mockResolvedValue({
+      success: true,
+      data: {
+        ...RESP_R,
+        outlets: [{
+          ...base, outletId: 'o-old', outletCode: 'OLD', outletName: 'Old Payload', captureId: 'c9', status: 'CHANGES_REQUESTED',
+          rejectionReason: null, windowState: 'rejected',
+          photoReviews: { w2: { status: 'REJECTED', reasonCode: 'GEO_MISMATCH', reviewedAt: 'x', reviewedByUserId: 'g' } },
+        }],
+      },
+    });
+    render(<SalesVisibilityPage />);
+    expect(await screen.findByTestId('vis-reason-o-old')).toHaveTextContent('Photo: Location mismatch');
+  });
+});
+
+describe('VIS-R2 — the compact reason wraps (two lines) instead of a hover-only truncation', () => {
+  it('rejected reason + flagged-photo line use line-clamp-2, never single-line truncate / title-only text', async () => {
+    const reason = 'Incorrect POSM — the danglers are from the old campaign, put up the new ones';
+    getSalesEligible.mockResolvedValue({
+      success: true,
+      data: {
+        windowKey: '2026-12-P1', window: { startDay: 1, endDay: 31 }, levelAllowed: true, members: [],
+        outlets: [
+          { outletId: 'o-r', outletCode: 'R', outletName: 'R Store', zone: null, state: null, outletType: null, captureId: 'c1',
+            status: 'REJECTED', currentVersion: 1, rejectionReason: null, rejectionReasonText: reason, windowState: 'rejected', canCapture: true },
+          { outletId: 'o-c', outletCode: 'C', outletName: 'C Store', zone: null, state: null, outletType: null, captureId: 'c2',
+            status: 'CHANGES_REQUESTED', currentVersion: 1, rejectionReason: null, windowState: 'rejected', canCapture: true,
+            flaggedPhotos: [{ fieldId: 'w2', label: 'Counter', reason }] },
+        ],
+      } satisfies SalesEligibleResponse,
+    });
+    render(<SalesVisibilityPage />);
+    const rej = await screen.findByTestId('vis-reason-o-r');
+    expect(rej).toHaveTextContent(`Rejected: ${reason}`);
+    expect(rej.className).toContain('line-clamp-2');
+    expect(rej.className).not.toContain('truncate');
+    expect(rej).not.toHaveAttribute('title');
+    const photos = screen.getByTestId('vis-reason-o-c-photos');
+    expect(photos).toHaveTextContent(`Counter: ${reason}`);
+    expect(photos.className).toContain('line-clamp-2');
+    expect(photos.className).not.toContain('truncate');
+  });
+});

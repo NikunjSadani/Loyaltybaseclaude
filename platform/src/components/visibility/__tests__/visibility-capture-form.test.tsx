@@ -399,6 +399,39 @@ describe('VisibilityCaptureForm — partial re-capture (CHANGES_REQUESTED)', () 
     expect(screen.getByText('Note')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /submit capture/i })).toBeInTheDocument();
   });
+
+  it('a flagged photo with neither a code nor words says "No reason recorded" (never a silent flag)', () => {
+    const noReason = {
+      photo1: { status: 'APPROVED' as const, reviewedAt: 'x', reviewedByUserId: 'g1' },
+      photo2: { status: 'REJECTED' as const, reviewedAt: 'x', reviewedByUserId: 'g1' },
+    };
+    render(<VisibilityCaptureForm schema={TWO_PHOTO} photoReviews={noReason} partialRecapture onSubmit={vi.fn()} />);
+    expect(screen.getByText(/Flagged for re-capture/i).closest('p')).toHaveTextContent('Flagged for re-capture · No reason recorded');
+  });
+
+  it('a flagged photo with a code only shows the code label (no "No reason recorded")', () => {
+    const codeOnly = {
+      photo1: { status: 'APPROVED' as const, reviewedAt: 'x', reviewedByUserId: 'g1' },
+      photo2: { status: 'REJECTED' as const, reasonCode: 'INCORRECT_POSM' as const, reviewedAt: 'x', reviewedByUserId: 'g1' },
+    };
+    render(<VisibilityCaptureForm schema={TWO_PHOTO} photoReviews={codeOnly} partialRecapture onSubmit={vi.fn()} />);
+    const note = screen.getByText(/Flagged for re-capture/i).closest('p');
+    expect(note).toHaveTextContent('Flagged for re-capture · Incorrect POSM');
+    expect(note).not.toHaveTextContent(/No reason recorded/);
+  });
+
+  it('code + words → "Code label — words"; OTHER alone → "Other (no details given)"', () => {
+    const both = {
+      photo1: { status: 'REJECTED' as const, reasonCode: 'OTHER' as const, reviewedAt: 'x', reviewedByUserId: 'g1' },
+      photo2: { status: 'REJECTED' as const, reasonCode: 'BLURRY' as const, reason: 'too dark', reviewedAt: 'x', reviewedByUserId: 'g1' },
+    };
+    render(<VisibilityCaptureForm schema={TWO_PHOTO} photoReviews={both} partialRecapture onSubmit={vi.fn()} />);
+    const notes = screen.getAllByText(/Flagged for re-capture/i).map((el) => el.closest('p')?.textContent);
+    expect(notes).toEqual([
+      'Flagged for re-capture · Other (no details given)',
+      'Flagged for re-capture · Photo is blurry / unclear — too dark',
+    ]);
+  });
 });
 
 describe('VisibilityCaptureForm — submit payload', () => {
