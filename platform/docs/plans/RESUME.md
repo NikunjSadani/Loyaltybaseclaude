@@ -124,7 +124,7 @@ Everything listed here on 2026-11-24 (delivery address on the fulfilment sheet e
 
 0. **Cloudflare download-cache leak** — code fix LIVE on prod since `1231b8d6` (§8). Still optional for the owner:
    Cloudflare zone Cache Rule "bypass cache for `/api/*`" + Purge Everything (pending).
-0a. **Next prod release = develop as ONE batch** (now: the Pladis scratch batch `fc174e6b`, READY — owner wants it released now, before Pladis UAT, so other work is not held up; handover = `SCRATCH-RELEASE-NOTES.md` §2) — owner
+0a. **Next prod release = develop as ONE batch** (now: the Pladis scratch batch `fc174e6b`, READY; owner 2026-12-08: goes in the NEXT prod release — NOT in the `e52081b4` release (main got the payout-tracker + CI fixes as cherry-picks); release = clean merge of develop; handover = `SCRATCH-RELEASE-NOTES.md` §2) — owner
    decision 2026-12-04; no cherry-pick release (§1). Exception made: hotfix `46fa90da` (2026-12-07).
 0b. **Payout-tracker go-live steps 3–4** (owner creates the prod scheduler `payout-tracker-prod`; Bajaj WhatsApp
    templates in the console) — status not re-recorded here since 2026-11-27; check before relying on it.

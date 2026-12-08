@@ -69,6 +69,8 @@ through the Next frontend unchanged (`platform/src/proxy.ts` copies all request 
 
 ## 2. Pladis scratch batch `fc174e6b` (release = merge `develop` into `main`, 2026-12-08)
 
+**Timing (owner 2026-12-08): the NEXT production release** — not the `e52081b4` release (payout-tracker + CI fixes only).
+
 Normal deploy — nothing extra beyond the checks below. Word copy given to the owner: `Scratch-Card-Release-Handover-Pladis.docx`.
 
 ### 2.1 What to release
