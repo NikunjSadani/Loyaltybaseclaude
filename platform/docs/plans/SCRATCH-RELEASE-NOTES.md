@@ -67,19 +67,18 @@ through the Next frontend unchanged (`platform/src/proxy.ts` copies all request 
 - `cd api && npx jest src/scratch/public` — includes `scratch-public-limits.spec.ts`: edge-secret mismatch and
   missing client-IP each log ONE warning per process (no secret value printed); EDGE_SECRET unset keeps the boot warning.
 
-## 2. Pladis scratch batch `fc174e6b` (release `fb14bdf5` → `develop`, 2026-12-08)
+## 2. Pladis scratch batch `fc174e6b` (release = merge `develop` into `main`, 2026-12-08)
 
 Normal deploy — nothing extra beyond the checks below. Word copy given to the owner: `Scratch-Card-Release-Handover-Pladis.docx`.
 
 ### 2.1 What to release
 
-- **Production now:** `main` = `fb14bdf5` (released 8 Dec).
-- **Release to:** `develop` at release time (now `55f4a65e`). It is a straight fast-forward of `main` — no merge, no conflicts. The scratch batch is `fc174e6b`; it is inside `develop` from that point on.
-- **What is in the range now (4 commits):**
-  - `fc174e6b` — the Pladis scratch-card batch.
-  - `74f4c716` — scratch docs only (UAT guide, plan, RESUME).
-  - `c03f077e` — docs only (RESUME / DOCS-INDEX / GO-LIVE, from the 8 Dec release session).
-  - `55f4a65e` — Bajaj payout-tracker wording fix (another session's work; no database change).
+- **Production now:** `fb14bdf5` is serving. `main` = `e52081b4` (not yet deployed) = `fb14bdf5` + two cherry-picked fixes: the Bajaj payout-tracker wording fix and the CI test-memory fix.
+- **The scratch batch is NOT on `main`.** It is on `develop` (tip `cb5de4f9`, serving on staging, deploy green after the CI memory fix).
+- **Release = merge `develop` into `main`** (no longer a fast-forward, because `main` has the two cherry-picks). Checked 8 Dec with `git merge-tree`: the merge is **clean**, and the only difference between `main` and `develop` is the scratch batch plus docs (the cherry-picks are identical to `55f4a65e` and `cb5de4f9` on `develop`).
+- **What the merge brings to `main`:**
+  - `fc174e6b` — the Pladis scratch-card batch (the only code change).
+  - `74f4c716`, `c03f077e` — docs only.
 - If more commits land on `develop` before the release, check them separately — this note covers only the scratch batch.
 - **Scope:** tenant-scoped. Everything sits behind the scratch-card feature, which is OFF on production and there is no Pladis client on production yet. Bajaj and Deoleo screens and data are not changed.
 
@@ -111,7 +110,7 @@ Scratch tables on production are empty or near-empty, so the index builds are in
 ### 2.4 Release steps (normal process — nothing extra)
 
 1. Take the usual database backup and note its ID.
-2. Fast-forward `main` to the `develop` tip agreed for the release and push.
+2. Merge `develop` into `main` (clean — see §1) and push.
 3. Run the production deploy as usual (Actions → "Deploy — Production (main)" → Run workflow on `main`; never re-run an old run). Let the pre-release DB tests and CI run as normal.
 4. No new secrets, settings or environment variables are needed for this batch.
 5. Do **not** deploy the scratch-card edge worker or set EDGE_SECRET — that is a separate owner go, at Pladis go-live.
@@ -127,7 +126,7 @@ Scratch tables on production are empty or near-empty, so the index builds are in
 
 ### 2.6 Rollback
 
-- Redeploy the `fb14bdf5` images.
+- Redeploy the previous production images (`fb14bdf5`, or `e52081b4` if that is deployed first).
 - Leave the 6 migrations in place: the old code ignores the new table, columns and indexes, and the partial unique index only covers bulk-allocation keys, which the old code never writes. No database rollback is needed.
 
 ### 2.7 After the release — Pladis go-live (each step needs the owner's go)
