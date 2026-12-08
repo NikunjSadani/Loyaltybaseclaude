@@ -352,6 +352,10 @@ describe('Address step', () => {
     expect(screen.getByTestId('not-on-file-shopAddressDoc')).toHaveTextContent('Not on file — please upload');
     await waitFor(() => expect(gateItems()).toContain('Address proof'));
     expect(screen.getByRole('button', { name: 'Retake' })).toBeDisabled(); // board photo locked
+    // copy: the locked board photo says it is kept, not "replace if it needs changing"
+    expect(screen.getByRole('button', { name: 'Retake' }).closest('.border')).toHaveTextContent(
+      'From previous submission · kept (not part of this re-KYC)',
+    );
   });
 
   it('pincode MISSING on file (server-judged) → editable, "Not on file — please enter", aria-describedby; valid city stays locked', async () => {
@@ -452,6 +456,26 @@ describe('Bank step', () => {
     const input = cardFor(/^Cancelled Cheque/).querySelector('input[type="file"]') as HTMLInputElement;
     fireEvent.change(input, { target: { files: [new File(['%PDF-1.4'], 'cheque.pdf', { type: 'application/pdf' })] } });
     await waitFor(() => expect(gateItems()).not.toContain('A new cancelled cheque for the changed bank account'));
+    // copy follows the real state: once a fresh cheque is in the slot, the notice confirms it (no more "please upload")
+    await waitFor(() => expect(screen.getByTestId('rekyc-bank-notice')).toHaveTextContent('New cancelled cheque added for the changed bank account.'));
+    expect(screen.getByTestId('rekyc-bank-notice')).not.toHaveTextContent(/please upload/i);
+  });
+
+  it('copy: a LOCKED carried-forward cheque says it is kept — never "replace" (owner-photo-only re-KYC)', async () => {
+    const docs = ['GST_CERTIFICATE', 'SELFIE', 'STORE_BOARD_PHOTO', 'SHOP_ESTABLISHMENT', 'CANCELLED_CHEQUE'];
+    await gotoBank(outlet(docs, { ownerPhoto: true }), docs);
+    const card = cardFor(/^Cancelled Cheque/);
+    await waitFor(() => expect(card).toHaveTextContent('From previous submission · kept (not part of this re-KYC)'));
+    expect(card).not.toHaveTextContent('replace if it needs changing');
+    expect(within(card).getByRole('button', { name: 'Change' })).toBeDisabled();
+  });
+
+  it('copy: an EDITABLE carried-forward cheque keeps "replace if it needs changing" (payment group open)', async () => {
+    const docs = ['GST_CERTIFICATE', 'SELFIE', 'STORE_BOARD_PHOTO', 'SHOP_ESTABLISHMENT', 'CANCELLED_CHEQUE'];
+    await gotoBank(outlet(docs, { bankName: true }), docs);
+    const card = cardFor(/^Cancelled Cheque/);
+    await waitFor(() => expect(card).toHaveTextContent('From previous submission · replace if it needs changing'));
+    expect(within(card).getByRole('button', { name: 'Change' })).not.toBeDisabled();
   });
 
   it('M2: cheque on file but NOT previewable + new bank details → new cheque demanded, then the payment-location panel follows', async () => {

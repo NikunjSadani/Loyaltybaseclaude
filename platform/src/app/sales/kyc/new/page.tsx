@@ -2517,7 +2517,13 @@ export default function NewKYCPage() {
           )}
           {file.uploadState === 'uploaded' && file.carriedOver && (
             <p className="text-[11px] text-amber-600 flex items-center gap-1">
-              <RefreshCw className="h-2.5 w-2.5" /> From previous submission · replace if it needs changing
+              <RefreshCw className="h-2.5 w-2.5" aria-hidden="true" />{' '}
+              {/* A LOCKED slot can't be replaced (Change / Retake disabled) — say it is kept, never "replace". */}
+              {!locked
+                ? 'From previous submission · replace if it needs changing'
+                : isSubmitted
+                  ? 'From previous submission'
+                  : 'From previous submission · kept (not part of this re-KYC)'}
             </p>
           )}
           {file.uploadState === 'uploaded' && !file.carriedOver && (
@@ -2828,7 +2834,9 @@ export default function NewKYCPage() {
       cheque = chequeFlaggedItself
         ? ' Please upload a new cancelled cheque.'
         : bankRoutingChanged
-          ? ' The bank account has changed — please upload a new cancelled cheque for it.'
+          ? (newChequeNeeded
+            ? ' The bank account has changed — please upload a new cancelled cheque for it.'
+            : ' New cancelled cheque added for the changed bank account.')
           : chequeKeptByGroup
             ? ' The cancelled cheque on file is kept — replace it if the bank account changes.'
             : isDocOnFile('cheque', reKycOnFile)
