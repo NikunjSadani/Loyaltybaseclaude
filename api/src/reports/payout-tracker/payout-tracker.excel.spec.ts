@@ -140,22 +140,18 @@ describe('writeTrackerWorkbook', () => {
       ws = wb.getWorksheet('Summary')!;
     });
 
-    it('has the title and the red bold provisional line', () => {
-      expect(ws.getCell('A1').value).toBe('Bajaj Consumer Care — Payout Tracker — November 2026');
-      const p = ws.getCell('A2');
-      expect(p.value).toBe(
-        'PROVISIONAL — November 2026 to date (sales up to 27 Nov 2026). Figures will change until the month is closed. Not a payment file.',
-      );
-      expect(p.font?.bold).toBe(true);
-      expect(p.font?.color?.argb).toBe('FFC00000');
+    it('owner 2026-12-08: title "RLP and BSC MTD Tracker — <month>", NO provisional line (open month)', () => {
+      expect(ws.getCell('A1').value).toBe('RLP and BSC MTD Tracker — November 2026');
+      expect(ws.getCell('A2').value).toBeNull();
+      expect(ws.getCell('A3').value).toBe('1. Zone Summary - RLP');
     });
 
-    it('drops the provisional line for a closed month', async () => {
+    it('closed month: same title, same layout', async () => {
       const b = await load(await writeTrackerWorkbook({ ...INPUT, provisional: false }, ROWS, SUMMARY, GENERATED));
       const s = b.getWorksheet('Summary')!;
+      expect(s.getCell('A1').value).toBe('RLP and BSC MTD Tracker — November 2026');
       expect(s.getCell('A2').value).toBeNull();
       expect(s.getCell('A3').value).toBe('1. Zone Summary - RLP');
-      expect(JSON.stringify(rowValues(s, 1, 1))).not.toContain('PROVISIONAL');
     });
 
     it('lays out the five titled tables with exact headers, weights and a blank row between', () => {
@@ -166,8 +162,8 @@ describe('writeTrackerWorkbook', () => {
         ['4. SM Summary - Outlets Not yet Started Billing', notBillingHeaders('SM HQ'), false, SUMMARY.smNotBilling.length],
         ['5. Bottom 10 ASM HQs (by score)', rlpHeaders('ASM HQ'), true, SUMMARY.bottomAsm.length],
       ] as const;
-      expect(findRow(ws, titles[0][0])).toBe(4); // title, provisional, blank
-      let expectedNext = 4;
+      expect(findRow(ws, titles[0][0])).toBe(3); // title, blank
+      let expectedNext = 3;
       for (const [title, headers, weighted, n] of titles) {
         const t = findRow(ws, title);
         expect(t).toBe(expectedNext);
@@ -343,21 +339,22 @@ describe('writeTrackerWorkbook', () => {
   });
 
   describe('About', () => {
-    it('has client, month, status, sales-up-to, IST generated-at and the notes', () => {
+    it('has client, month, sales-up-to, IST generated-at and the notes — NO Status row on the daily tracker', () => {
       const ws = wb.getWorksheet('About')!;
       const all: unknown[][] = [];
       ws.eachRow((r) => all.push([r.getCell(1).value, r.getCell(2).value]));
       const kv = Object.fromEntries(all.filter((r) => r[1] != null).map((r) => [r[0], r[1]]));
       expect(kv['Client']).toBe('Bajaj Consumer Care');
       expect(kv['Month']).toBe('November 2026 (2026-11)');
-      expect(String(kv['Status'])).toMatch(/^PROVISIONAL/);
+      expect(all.map((r) => r[0])).not.toContain('Status');
+      expect(ws.getCell(3, 1).value).toBe('Sales up to');
       expect(kv['Sales up to']).toBe('27 Nov 2026');
       expect(kv['Generated at']).toBe('27 Nov 2026 12:05 IST');
       expect(String(kv['Exceptions'])).toContain('1 outlet');
       const col1 = all.map((r) => r[0]);
       for (const n of ABOUT_NOTES) expect(col1).toContain(n);
       expect(ABOUT_NOTES).toContain('Only outlets whose KYC is currently approved by Gifsy are included.');
-      expect(ABOUT_NOTES).toContain('Gifsy Approval = 1 when the outlet earns a payout / points on the current figures.');
+      expect(ABOUT_NOTES).toContain('Gifsy Approval = 1 when the outlet earns a payout / points in this report.');
       expect(ABOUT_NOTES.some((n) => /KYC not approved|include only KYC-approved/.test(n))).toBe(false);
       expect(ABOUT_NOTES.some((n) => n.startsWith('Score = 30%'))).toBe(true);
     });
@@ -386,9 +383,61 @@ describe('writeTrackerWorkbook', () => {
       expect(none).not.toContain('Data notes');
     });
 
-    it('says FINAL for a closed month', async () => {
+    it('closed month: still no Status row on the daily tracker', async () => {
       const b = await load(await writeTrackerWorkbook({ ...INPUT, provisional: false }, ROWS, SUMMARY, GENERATED));
-      expect(String(b.getWorksheet('About')!.getCell(3, 2).value)).toMatch(/^FINAL/);
+      const col1: unknown[] = [];
+      b.getWorksheet('About')!.eachRow((r) => col1.push(r.getCell(1).value));
+      expect(col1).not.toContain('Status');
+    });
+  });
+
+  /** Every string cell of every sheet in the workbook. */
+  const allText = (b: ExcelJS.Workbook): string => {
+    const out: string[] = [];
+    b.eachSheet((s) => s.eachRow((r) => r.eachCell((c) => out.push(String(c.value ?? '')))));
+    return out.join('\n');
+  };
+
+  it('owner 2026-12-08: the daily tracker workbook carries NO provisional / "will change" / "not a payment file" wording', async () => {
+    for (const provisional of [true, false]) {
+      const b = await load(await writeTrackerWorkbook({ ...INPUT, provisional }, ROWS, SUMMARY, GENERATED));
+      const t = allText(b);
+      expect([provisional, /provisional/i.test(t)]).toEqual([provisional, false]);
+      expect([provisional, /not a payment file/i.test(t)]).toEqual([provisional, false]);
+      expect([provisional, /will change/i.test(t)]).toEqual([provisional, false]);
+      expect([provisional, t.includes('Payout Tracker')]).toEqual([provisional, false]);
+    }
+  });
+
+  describe('PAYMENT FILE keeps its wording (unchanged by the 2026-12-08 tracker rename)', () => {
+    const PF = { prevMonthLabel: 'October 2026', rulesInForce: 'Payouts (₹) and points are calculated by Gifsy using the rules in force for November 2026: X.' };
+
+    it('closed month: old title, no provisional line, About Status row = FINAL in row 3', async () => {
+      const b = await load(await writeTrackerWorkbook({ ...INPUT, provisional: false, paymentFile: PF }, ROWS, SUMMARY, GENERATED));
+      const s = b.getWorksheet('Summary')!;
+      expect(s.getCell('A1').value).toBe('Bajaj Consumer Care — Payout Tracker — November 2026');
+      expect(s.getCell('A2').value).toBeNull();
+      expect(s.getCell('A3').value).toBe('1. Zone Summary - RLP');
+      const a = b.getWorksheet('About')!;
+      expect(a.getCell(3, 1).value).toBe('Status');
+      expect(a.getCell(3, 2).value).toBe('FINAL — November 2026 is closed.');
+      expect(a.getCell(4, 1).value).toBe('Sales up to');
+    });
+
+    it('(defensive — payment.ts refuses an open month) an open month still prints the old provisional line + Status', async () => {
+      const b = await load(await writeTrackerWorkbook({ ...INPUT, provisional: true, paymentFile: PF }, ROWS, SUMMARY, GENERATED));
+      const s = b.getWorksheet('Summary')!;
+      expect(s.getCell('A1').value).toBe('Bajaj Consumer Care — Payout Tracker — November 2026');
+      const p = s.getCell('A2');
+      expect(p.value).toBe(provisionalLine('November 2026', '27 Nov 2026'));
+      expect(p.value).toBe(
+        'PROVISIONAL — November 2026 to date (sales up to 27 Nov 2026). Figures will change until the month is closed. Not a payment file.',
+      );
+      expect(p.font?.color?.argb).toBe('FFC00000');
+      const a = b.getWorksheet('About')!;
+      expect(a.getCell(3, 1).value).toBe('Status');
+      expect(String(a.getCell(3, 2).value)).toMatch(/^PROVISIONAL — November 2026 is still open/);
+      expect(a.getCell(3, 2).font?.color?.argb).toBe('FFC00000');
     });
   });
 

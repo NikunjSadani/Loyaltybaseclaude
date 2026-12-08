@@ -384,9 +384,14 @@ export class PayoutTrackerDataService {
       if (!vs.available) {
         opsNote(`Visibility data for ${monthLong(month)} is unavailable${vs.unavailableReason ? `: ${vs.unavailableReason}` : ''}.`);
       } else if (vs.outletsPending > 0) {
-        clientNote(
-          `Visibility (${monthLong(month)}): ${vs.outletsPending} outlet(s) can still change — ${vs.outletsWaitingReview} waiting for review, ${vs.outletsOpenWindow} with an open window; they count as not approved for now.`,
-        );
+        // Owner 2026-12-08: plain facts, no "can still change" tone (the sales team read it as provisional figures).
+        // A zero count is left out; an outlet may be in both counts (a photo in review AND its window still open).
+        const parts = [
+          vs.outletsWaitingReview > 0 ? `${vs.outletsWaitingReview} outlet(s) have a photo waiting for review` : '',
+          vs.outletsOpenWindow > 0 ? `${vs.outletsOpenWindow} outlet(s) can still submit one` : '',
+        ].filter(Boolean);
+        const what = parts.length ? parts.join(' and ') : `${vs.outletsPending} outlet(s) are not approved yet`;
+        clientNote(`Visibility (${monthLong(month)}): ${what}. They are counted as not approved until approved.`);
       }
     }
 

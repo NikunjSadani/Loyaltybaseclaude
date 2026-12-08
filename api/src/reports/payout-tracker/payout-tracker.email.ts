@@ -26,6 +26,7 @@ import {
   SECTION_FILL,
   summarySection,
   TOTAL_FILL,
+  TRACKER_NAME,
   valueRuleOf,
 } from './payout-tracker.format';
 
@@ -281,21 +282,22 @@ function renderTableHtml(t: TableSpec): string {
   );
 }
 
-export function buildSubject(meta: TrackerEmailMeta): string {
-  return `${meta.provisional ? 'PROVISIONAL – ' : ''}${meta.clientName} Payout Tracker – ${meta.monthLabel} (sales up to ${meta.salesAsOf})`;
+/**
+ * Owner 2026-12-08: the client's sales team was confused by "PROVISIONAL" — the daily tracker carries NO provisional /
+ * "figures will change" / "not a payment file" wording, open or closed month, and no client name / sales date in the
+ * subject. (The month-end PAYMENT FILE is built separately and keeps its own wording — payout-tracker.excel.ts.)
+ */
+export function buildSubject(meta: Pick<TrackerEmailMeta, 'monthLabel'>): string {
+  return `${TRACKER_NAME} – ${meta.monthLabel}`;
 }
 
 function introSentence(meta: TrackerEmailMeta): string {
   return (
-    `Please find below the ${meta.monthLabel} payout tracker summary` +
-    (meta.provisional
-      ? ` (provisional — sales up to ${meta.salesAsOf}; figures will change until the month is closed)`
-      : '') +
-    '. The outlet-level detail is in the attached Excel.'
+    `Please find below the RLP and BSC MTD tracker for ${meta.monthLabel} (sales up to ${meta.salesAsOf}). ` +
+    'The outlet-level detail is in the attached Excel.'
   );
 }
 
-export const PROVISIONAL_NOTE = 'PROVISIONAL – not a payment file';
 export const FOOTER = 'This is an automated report from Gifsy.';
 
 export function renderTrackerEmail(
@@ -305,10 +307,6 @@ export function renderTrackerEmail(
   const subject = buildSubject(meta);
   const tables = buildTables(summary);
   const intro = introSentence(meta);
-
-  const provisionalBox = meta.provisional
-    ? `<div style="margin:16px 0;padding:10px 14px;background-color:#FFF4D6;border:1px solid #D99A00;border-left:4px solid #D99A00;color:#7a4f00;font-weight:bold;">${escapeHtml(PROVISIONAL_NOTE)}</div>`
-    : '';
 
   // Colour key (HTML only — the text fallback is unchanged): green / amber / red chips + the per-column thresholds,
   // so colour is never the only signal (the numbers are always printed too).
@@ -342,7 +340,6 @@ export function renderTrackerEmail(
     `<div style="padding:16px;max-width:100%;font-family:Arial,Helvetica,sans-serif;font-size:14px;color:${C_TEXT};">` +
     `<p style="margin:0 0 12px 0;">Dear Team,</p>` +
     `<p style="margin:0 0 12px 0;">${escapeHtml(intro)}</p>` +
-    provisionalBox +
     colourKey +
     tables.map(renderTableHtml).join('') +
     notesBox +
@@ -368,7 +365,6 @@ function renderTableText(t: TableSpec): string {
 
 function renderText(meta: TrackerEmailMeta, intro: string, tables: TableSpec[]): string {
   const parts = [buildSubject(meta), '', 'Dear Team,', '', intro];
-  if (meta.provisional) parts.push('', `*** ${PROVISIONAL_NOTE} ***`);
   for (const t of tables) parts.push('', renderTableText(t));
   const notes = dataNotesOf(meta);
   if (notes.length) parts.push('', DATA_NOTES_HEADING, ...notes.map((n) => `- ${n}`));

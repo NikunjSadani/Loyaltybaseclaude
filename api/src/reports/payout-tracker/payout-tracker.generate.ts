@@ -28,6 +28,8 @@ export async function generateTrackerPack(
   const workbook = await writeTrackerWorkbook(opts.paymentFile ? { ...input, paymentFile: opts.paymentFile } : input, rows, summary, generatedAt);
   const email = renderTrackerEmail(input, summary);
   const safeClient = input.clientName.replace(/[^A-Za-z0-9]+/g, '-').replace(/^-|-$/g, '');
-  const fileName = `${safeClient}-Payout-Tracker-${input.month}${input.provisional ? '-PROVISIONAL' : ''}.xlsx`;
+  // The DAILY email's attachment name (owner 2026-12-08: renamed, no -PROVISIONAL suffix). The payment file is named by
+  // its export kind (points-compute.kinds.ts trackerFileName), never by this.
+  const fileName = `${safeClient}-RLP-BSC-MTD-Tracker-${input.month}.xlsx`;
   return { rows, summary, workbook, email, fileName };
 }

@@ -52,6 +52,15 @@ are always text; every string passes the formula-injection guard.
 - **Errored outlets are held back:** a per-outlet rule/config problem (engine ERROR rows etc.) removes only those
   outlets; the client email carries a note with the count, ops get the per-outlet list. A tenant-wide problem still
   fails the whole run.
+- **Client-facing name + wording (owner 2026-12-08 — the client's sales team was confused by "PROVISIONAL"):** the
+  daily tracker is the **"RLP and BSC MTD Tracker"** and carries NO provisional / "figures will change" / "not a payment
+  file" wording, open or closed month. Subject `RLP and BSC MTD Tracker – <Month YYYY>` (no client name, no sales date);
+  intro "Please find below the RLP and BSC MTD tracker for <month> (sales up to <date>). …"; Excel Summary title
+  `RLP and BSC MTD Tracker — <month>` (no red provisional line); About sheet has no Status row (keeps "Sales up to");
+  attachment `<Client>-RLP-BSC-MTD-Tracker-<YYYY-MM>.xlsx`. The month-end **payment file** (§9a) is unchanged: title
+  `<Client> — Payout Tracker — <month>`, About Status row ("FINAL — <month> is closed."), its own file name. Internal
+  ops / alert emails ("Bajaj payout tracker NOT sent …", "Payout tracker <client> <month>: N data note(s)") keep the
+  internal name.
 
 ## 4. Schedule and recipients (config)
 

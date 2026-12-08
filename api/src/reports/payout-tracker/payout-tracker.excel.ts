@@ -39,6 +39,7 @@ import {
   SECTION_FILL,
   summarySection,
   TOTAL_FILL,
+  TRACKER_NAME,
   valueRuleOf,
   colourKeyLines,
   COLOUR_KEY_INTRO,
@@ -318,6 +319,13 @@ export function provisionalLine(monthLabel: string, salesAsOf: string): string {
   return `PROVISIONAL — ${monthLabel} to date (sales up to ${salesAsOf}). Figures will change until the month is closed. Not a payment file.`;
 }
 
+/** Summary-sheet title: the daily tracker's new name (owner 2026-12-08); the payment file keeps its own title. */
+export function summaryTitle(input: Pick<TrackerWorkbookInput, 'clientName' | 'monthLabel' | 'paymentFile'>): string {
+  return input.paymentFile
+    ? `${input.clientName} — Payout Tracker — ${input.monthLabel}`
+    : `${TRACKER_NAME} — ${input.monthLabel}`;
+}
+
 export const NO_DATA_TEXT = 'No outlets in this table.';
 
 /** A summary header as printed: the payment file names the month / previous month instead of "this / last month". */
@@ -337,10 +345,12 @@ function writeSummarySheet(wb: ExcelJS.Workbook, input: TrackerWorkbookInput, su
   const prio: Prio = { n: 1 };
 
   const title = ws.getCell(r, 1);
-  title.value = cellSafe(`${input.clientName} — Payout Tracker — ${input.monthLabel}`);
+  title.value = cellSafe(summaryTitle(input));
   title.font = { bold: true, size: 14 };
   r++;
-  if (input.provisional) {
+  // The daily tracker never prints the provisional line (owner 2026-12-08); the payment file keeps today's behaviour
+  // (it is only ever built for a CLOSED month — payout-tracker.payment.ts refuses an open one).
+  if (input.paymentFile && input.provisional) {
     const p = ws.getCell(r, 1);
     p.value = cellSafe(provisionalLine(input.monthLabel, input.salesAsOf));
     p.font = { bold: true, color: { argb: 'FFC00000' } };
@@ -449,7 +459,7 @@ export function formatIst(d: Date): string {
 export const ABOUT_NOTES = [
   'Payouts (₹) and points are calculated by Gifsy using the programme rules in force from 1 Nov 2026.',
   'Only outlets whose KYC is currently approved by Gifsy are included.',
-  'Gifsy Approval = 1 when the outlet earns a payout / points on the current figures.',
+  'Gifsy Approval = 1 when the outlet earns a payout / points in this report.',
   'Ratios: Total Ach % and Line Ach % uncapped; ADHO / Non ADHO / FB Ach % capped at 120%.',
   'WoA = outlets at or above 100% of Total target ÷ outlets. ECO = outlet billed this month (Total Ach > 0). WORKING = visibility photo submitted this month.',
   'Visibility attempted = outlets that submitted a visibility photo this month (approved, pending review or rejected); Approved % = approved ÷ attempted.',
@@ -485,10 +495,12 @@ export function statusText(input: TrackerWorkbookInput): string {
 
 function writeAboutSheet(wb: ExcelJS.Workbook, input: TrackerWorkbookInput, rows: TrackerRows, generatedAt: Date): void {
   const ws = wb.addWorksheet('About');
+  // The 'Status' row (PROVISIONAL / FINAL) is printed on the PAYMENT FILE only — the daily tracker has none, open or
+  // closed month (owner 2026-12-08).
   const kv: Array<[string, string]> = [
     ['Client', input.clientName],
     ['Month', `${input.monthLabel} (${input.month})`],
-    ['Status', statusText(input)],
+    ...(input.paymentFile ? ([['Status', statusText(input)]] as Array<[string, string]>) : []),
     ['Sales up to', input.salesAsOf],
     ['Generated at', formatIst(generatedAt)],
   ];

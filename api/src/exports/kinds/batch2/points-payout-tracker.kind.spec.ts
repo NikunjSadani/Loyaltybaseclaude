@@ -117,13 +117,25 @@ describe('points-payout-tracker kind (client-format PAYMENT FILE)', () => {
     expect(summary).toContain('October 2026 ₹0 - Retail');
     // The email's own workbook keeps its wording — and never gets the payment-file-only lines (L-d).
     const emailAbout = want.sheets['About'].aoa.flat().map(String);
-    expect(emailAbout).toContain('Gifsy Approval = 1 when the outlet earns a payout / points on the current figures.');
+    expect(emailAbout).toContain('Gifsy Approval = 1 when the outlet earns a payout / points in this report.');
     expect(emailAbout.join(' ')).not.toMatch(/Wholesale points \(Ws sheet\)|Sales team \(SM\/ASM\/SO\/ISR\)/);
     expect(about.join(' ')).toMatch(/Wholesale points \(Ws sheet\) are shown for information/);
     const retail = got.sheets['retail'].aoa as unknown[][];
     expect(retail[0]).toContain('Gifsy Approval');
     expect(retail.flat()).not.toContain('K1');
     expect(POINTS_PAYOUT_TRACKER_KIND.fileName(params(), NOW)).toBe('Bajaj payout report - Nov 2026.xlsx');
+    // Owner 2026-12-08: the DAILY tracker was renamed "RLP and BSC MTD Tracker" with no provisional wording — the
+    // payment file keeps its own title + About Status row.
+    expect(got.sheets['Summary'].aoa[0][0]).toBe('Bajaj Consumer Care — Payout Tracker — November 2026');
+    expect(about).toContain('Status');
+    expect(about).toContain('FINAL — November 2026 is closed.');
+    expect(want.sheets['Summary'].aoa[0][0]).toBe('RLP and BSC MTD Tracker — November 2026');
+    expect(emailAbout).not.toContain('Status');
+    expect(email.fileName).toBe('Bajaj-Consumer-Care-RLP-BSC-MTD-Tracker-2026-11.xlsx');
+    const openMonth = await generateTrackerPack({ ...INPUT, provisional: true }, NOW);
+    expect(openMonth.fileName).toBe('Bajaj-Consumer-Care-RLP-BSC-MTD-Tracker-2026-11.xlsx');
+    expect(openMonth.email.subject).toBe('RLP and BSC MTD Tracker – November 2026');
+    expect(openMonth.email.html + openMonth.email.text).not.toMatch(/provisional|not a payment file|will change/i);
   }, XLSX_TIMEOUT);
 
   it('release identity = the FILE hash; recorded PENDING with the paid / withheld pairs; onReady turns it LIVE', async () => {

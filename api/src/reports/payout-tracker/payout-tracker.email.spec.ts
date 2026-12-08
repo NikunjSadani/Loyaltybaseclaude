@@ -73,23 +73,32 @@ describe('renderTrackerEmail', () => {
   const prov = renderTrackerEmail(meta, summary);
   const fin = renderTrackerEmail(closed, summary);
 
-  it('subject in both modes', () => {
-    expect(prov.subject).toBe('PROVISIONAL – Bajaj Consumer Care Payout Tracker – November 2026 (sales up to 27 Nov 2026)');
-    expect(fin.subject).toBe('Bajaj Consumer Care Payout Tracker – November 2026 (sales up to 27 Nov 2026)');
+  it('subject = "RLP and BSC MTD Tracker – <month>" in both modes (no client name, no sales date, no PROVISIONAL)', () => {
+    expect(prov.subject).toBe('RLP and BSC MTD Tracker – November 2026');
+    expect(fin.subject).toBe('RLP and BSC MTD Tracker – November 2026');
   });
 
-  it('intro sentence + provisional box only when provisional', () => {
+  it('intro sentence is the same open or closed; keeps "sales up to"', () => {
+    const intro = 'Please find below the RLP and BSC MTD tracker for November 2026 (sales up to 27 Nov 2026). The outlet-level detail is in the attached Excel.';
     expect(prov.html).toContain('Dear Team,');
-    expect(prov.html).toContain(
-      'Please find below the November 2026 payout tracker summary (provisional — sales up to 27 Nov 2026; figures will change until the month is closed). The outlet-level detail is in the attached Excel.',
-    );
-    expect(fin.html).toContain('Please find below the November 2026 payout tracker summary. The outlet-level detail is in the attached Excel.');
-    expect(prov.html).toContain('PROVISIONAL – not a payment file');
-    expect(prov.html).toMatch(/background-color:#FFF4D6;border:1px solid #D99A00/);
-    expect(fin.html).not.toContain('not a payment file');
-    expect(fin.html).not.toContain('#FFF4D6');
-    expect(prov.text).toContain('PROVISIONAL – not a payment file');
-    expect(fin.text).not.toContain('not a payment file');
+    for (const r of [prov, fin]) {
+      expect(r.html).toContain(intro);
+      expect(r.text).toContain(intro);
+    }
+  });
+
+  it('owner 2026-12-08: NO provisional / "will change" / "not a payment file" wording anywhere, open or closed month', () => {
+    for (const r of [prov, fin]) {
+      for (const s of [r.subject, r.html, r.text]) {
+        expect(s).not.toMatch(/provisional/i);
+        expect(s).not.toMatch(/not a payment file/i);
+        expect(s).not.toMatch(/will change/i);
+        expect(s).not.toContain('Payout Tracker');
+      }
+      expect(r.html).not.toContain('#FFF4D6'); // the old yellow box
+    }
+    expect(prov.html).toBe(fin.html);
+    expect(prov.text).toBe(fin.text);
   });
 
   it('all 5 titles in order + headers present', () => {
@@ -135,7 +144,7 @@ describe('renderTrackerEmail', () => {
     expect(prov.html).toContain('West 1 (MHG) — Sachin Shenoy');
     expect(prov.html).toContain('Pune &amp; &lt;Nashik&gt; &quot;HQ&quot;');
     expect(prov.html).not.toContain('<Nashik>');
-    const nasty = renderTrackerEmail({ ...meta, clientName: 'A&B <x>', monthLabel: '<script>' }, summary);
+    const nasty = renderTrackerEmail({ ...meta, salesAsOf: 'A&B <x>', monthLabel: '<script>' }, summary);
     expect(nasty.html).toContain('A&amp;B &lt;x&gt;');
     expect(nasty.html).not.toMatch(/<script/i);
   });

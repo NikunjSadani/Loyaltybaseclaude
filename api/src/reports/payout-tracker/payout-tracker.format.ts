@@ -248,3 +248,7 @@ export function colourKeyLines(): string[] {
 }
 
 export const COLOUR_KEY_INTRO = 'Colour key (summary values only; Total rows are not coloured):';
+
+/** The daily tracker's client-facing name (email subject / intro, Excel Summary title, attachment) — owner 2026-12-08.
+ *  The month-end payment file keeps its own wording. */
+export const TRACKER_NAME = 'RLP and BSC MTD Tracker';
