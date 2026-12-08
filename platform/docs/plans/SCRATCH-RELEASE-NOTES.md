@@ -66,3 +66,79 @@ through the Next frontend unchanged (`platform/src/proxy.ts` copies all request 
   (The former `cloudflare-worker/worker.test.mjs` was ported here and deleted.)
 - `cd api && npx jest src/scratch/public` — includes `scratch-public-limits.spec.ts`: edge-secret mismatch and
   missing client-IP each log ONE warning per process (no secret value printed); EDGE_SECRET unset keeps the boot warning.
+
+## 2. Pladis scratch batch `fc174e6b` (release `fb14bdf5` → `c03f077e`, 2026-12-08)
+
+Normal deploy — nothing extra beyond the checks below. Word copy given to the owner: `Scratch-Card-Release-Handover-Pladis.docx`.
+### 2.1 What to release
+
+- **Production now:** `main` = `fb14bdf5` (released 8 Dec).
+- **Release to:** `develop` = `c03f077e`. This is a straight fast-forward of `main` — no merge, no conflicts.
+- **What is in the range (3 commits):**
+  - `fc174e6b` — the Pladis scratch-card batch (the only code change).
+  - `74f4c716` — scratch docs only (UAT guide, plan, RESUME).
+  - `c03f077e` — docs only (RESUME / DOCS-INDEX / GO-LIVE, from the 8 Dec release session).
+- **Scope:** tenant-scoped. Everything sits behind the scratch-card feature, which is OFF on production and there is no Pladis client on production yet. Bajaj and Deoleo screens and data are not changed.
+
+### 2.2 What the batch adds (all dormant on production until Pladis is set up)
+
+- MIS user with an approve right (head office grants or removes it).
+- Card History screen with an "All actions" tab; sales managers see only their own team's steps.
+- Client admin can open the Outlet list, Employee hierarchy and Downloads pages.
+- WhatsApp/SMS delivery status hidden from the sales team; resend by WhatsApp, SMS or both.
+- Two Pladis-only switches (set by Gifsy, both OFF by default): hide the tier from ISR and outlet; outlet beats + ISR mapping with a searchable outlet picker and new outlets without an ID.
+- TDS (194R) carry-over for outlets that get their ID later, with Gifsy "same shop" and "undo ID" actions.
+- Bulk card allocation by Excel, run in the background.
+
+### 2.3 Database changes — 6 migrations, all additive
+
+All use `IF NOT EXISTS`; none drop, rename or rewrite existing data.
+
+| Migration | What it does |
+|---|---|
+| `20261207100000_scratch_approver_grants` | New table `scratch_approver_grants` + 2 indexes |
+| `20261207120000_scratch_card_history_idx` | 6 new indexes on scratch tables (Card History speed) |
+| `20261207140000_scratch_outlet_beats_isr_mapping` | 3 new nullable columns on `scratch_outlets` + 1 index |
+| `20261208100000_scratch_outlet_tds_same_as` | 1 new nullable column on `scratch_outlets` |
+| `20261208120000_scratch_outlet_name_keys` | 2 new nullable columns on `scratch_outlets` + 1 index |
+| `20261208140000_scratch_allocation_bulk_key_unique` | Partial unique index on `scratch_allocations` for bulk keys only; a pre-check stops it if duplicates exist (none can exist on production — bulk allocation is new) |
+
+Scratch tables on production are empty or near-empty, so the index builds are instant.
+
+### 2.4 Release steps (normal process — nothing extra)
+
+1. Take the usual database backup and note its ID.
+2. Fast-forward `main` to `c03f077e` and push.
+3. Run the production deploy as usual (Actions → "Deploy — Production (main)" → Run workflow on `main`; never re-run an old run). Let the pre-release DB tests and CI run as normal.
+4. No new secrets, settings or environment variables are needed for this batch.
+5. Do **not** deploy the scratch-card edge worker or set EDGE_SECRET — that is a separate owner go, at Pladis go-live.
+
+### 2.5 Checks after the release
+
+- The serving images (api, frontend, exports, sales-import, migrate) show `c03f077e` (use the keyless ops identity).
+- The migrate job succeeded and applied exactly the 6 migrations above.
+- No new errors in the api or frontend logs in the first 15 minutes.
+- Bajaj and Deoleo login pages load with their own branding; a Bajaj and a Deoleo login works.
+- Scratch cards still OFF on production (no Pladis client exists, feature flag off).
+- Update RESUME.md (production row) and the release log with the new SHA, backup ID and revisions.
+
+### 2.6 Rollback
+
+- Redeploy the `fb14bdf5` images.
+- Leave the 6 migrations in place: the old code ignores the new table, columns and indexes, and the partial unique index only covers bulk-allocation keys, which the old code never writes. No database rollback is needed.
+
+### 2.7 After the release — Pladis go-live (each step needs the owner's go)
+
+1. Create the Pladis client (`pladisindia`) and its campaign on production.
+2. Turn on the two Pladis switches on the Pladis client page.
+3. Load the employee hierarchy and outlet list from Pladis's filled templates.
+4. Deploy the scratch-card edge worker and set EDGE_SECRET.
+5. Waiting on Pladis: hierarchy file, outlet list, clubs and amounts, terms and conditions, WhatsApp templates (approval takes days — urgent), approver names, logo and colours.
+
+### 2.8 Evidence that it is ready
+
+- Full gates green before the batch was pushed (api jest, nest build, platform vitest, tsc).
+- Staging deploy green (it builds the same images production will use); verified per role on staging on 8 Dec — 8 of 8 checks passed (approver grant/revoke, Card History scope, client-admin pages, delivery hiding, tier hiding, beats/ISR mapping incl. a no-ID outlet redemption, a bulk allocation run, Bajaj unaffected).
+- Independent adversarial audits on every item; dual audits on the money and permission paths, all blockers fixed.
+- Real-database proofs (PGlite) for Card History and bulk allocation.
+- UAT guide: `platform/docs/SCRATCH-CARD-UAT-GUIDE.md` (Word copy v5 in Downloads).
