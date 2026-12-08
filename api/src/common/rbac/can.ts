@@ -41,6 +41,8 @@ export const GIFSY_OPERATED_PERMISSIONS: Permission[] = [
   'credits:download_bank_file', 'credits:mark_paid', 'credits:approve_reversal',
   'payouts:manage_fund', 'payouts:process_batch', 'payouts:reconcile', 'payouts:view_tds',
   'schemes:write', 'schemes:delete',
+  // Full voucher codes on operator order reads — a Gifsy-staff grant only (client admins never see codes).
+  'rewards:view_voucher_code',
 ];
 
 // ─────────────────────────────────────────────────────────────────────────────

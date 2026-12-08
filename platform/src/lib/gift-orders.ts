@@ -248,6 +248,19 @@ export interface FulfilmentDraft {
   voucherProvider: string;
 }
 
+/**
+ * The mask character the API uses for a hidden voucher code / PIN ("••••1234", "••••") — shown to a
+ * Gifsy staff who manages orders without the reserved `rewards:view_voucher_code`. No real code or
+ * PIN contains it, so a value carrying it is a MASK and must never be put in a write (the server
+ * refuses it too — voucher-write-guard VOUCHER_MASKED_VALUE_MESSAGE).
+ */
+export const VOUCHER_MASK_CHAR = '•';
+export function isMaskedVoucherValue(v: string | null | undefined): boolean {
+  return typeof v === 'string' && v.includes(VOUCHER_MASK_CHAR);
+}
+/** A stored value usable as draft content — a masked one is not (it would be written back). */
+const unmasked = (v: string | null | undefined) => (isMaskedVoucherValue(v) ? '' : v ?? '');
+
 export function emptyFulfilmentDraft(order?: Partial<GiftOrderDetail>): FulfilmentDraft {
   return {
     fulfilmentChannel: order?.fulfilmentChannel ?? '',
@@ -255,8 +268,9 @@ export function emptyFulfilmentDraft(order?: Partial<GiftOrderDetail>): Fulfilme
     trackingNumber: order?.trackingNumber ?? '',
     trackingUrl: order?.trackingUrl ?? '',
     supplierOrderRef: order?.supplierOrderRef ?? '',
-    voucherCode: order?.voucherCode ?? '',
-    voucherPin: order?.voucherPin ?? '',
+    // A MASKED stored code / PIN is never seeded into the draft (it is display-only).
+    voucherCode: unmasked(order?.voucherCode),
+    voucherPin: unmasked(order?.voucherPin),
     voucherProvider: order?.voucherProvider ?? '',
   };
 }
@@ -309,9 +323,10 @@ export function resetNonApplicableFields(d: FulfilmentDraft, stored: StoredVouch
     return {
       ...d,
       logisticsPartner: '', trackingNumber: '', trackingUrl: '', supplierOrderRef: '',
-      ...(hasText(stored.voucherCode) ? { voucherCode: stored.voucherCode!.trim() } : {}),
+      // (A MASKED stored code / PIN is display-only — never restored into the draft.)
+      ...(hasText(stored.voucherCode) && !isMaskedVoucherValue(stored.voucherCode) ? { voucherCode: stored.voucherCode!.trim() } : {}),
       ...(hasText(stored.voucherProvider) ? { voucherProvider: stored.voucherProvider!.trim() } : {}),
-      ...(hasText(stored.voucherPin) ? { voucherPin: stored.voucherPin!.trim() } : {}),
+      ...(hasText(stored.voucherPin) && !isMaskedVoucherValue(stored.voucherPin) ? { voucherPin: stored.voucherPin!.trim() } : {}),
     };
   }
   // A physical channel carries no voucher — drop voucher fields.
@@ -331,23 +346,39 @@ export function resetNonApplicableFields(d: FulfilmentDraft, stored: StoredVouch
  * (DTO `@ValidateIf(v !== undefined) @IsString` + voucher-write-guard VOUCHER_BLANK), which used to
  * 400 every save of a physical order. So a blank voucherCode / voucherProvider / voucherPin is
  * OMITTED (= "no change"), never sent as null.
+ *
+ * Given `stored` (the order as saved), a voucher value EQUAL to the stored one is omitted too (it is
+ * no change — the server treats it as a no-op anyway), and a stored value that is a MASK ("••••1234",
+ * shown to staff without `rewards:view_voucher_code`) is never sent: a masked value must never be
+ * written back over the real code / PIN.
  */
-export function buildFulfilmentPayload(d: FulfilmentDraft): Record<string, unknown> {
+export function buildFulfilmentPayload(d: FulfilmentDraft, stored: StoredVoucher = {}): Record<string, unknown> {
   const orNull = (s: string) => {
     const t = s.trim();
     return t === '' ? null : t;
   };
+  /** The trimmed draft value to send, or null = omit (blank, unchanged from stored, or the stored mask). */
+  const voucherValue = (draft: string, saved: string | null | undefined): string | null => {
+    const t = draft.trim();
+    if (!t) return null;
+    const s = typeof saved === 'string' ? saved.trim() : '';
+    if (s && t === s) return null; // unchanged — includes an unchanged masked value
+    return t;
+  };
+  const code = voucherValue(d.voucherCode, stored.voucherCode);
+  const provider = voucherValue(d.voucherProvider, stored.voucherProvider);
+  const pin = voucherValue(d.voucherPin, stored.voucherPin);
   return {
     fulfilmentChannel: d.fulfilmentChannel || null,
     logisticsPartner: orNull(d.logisticsPartner),
     trackingNumber: orNull(d.trackingNumber),
     trackingUrl: orNull(d.trackingUrl),
     supplierOrderRef: orNull(d.supplierOrderRef),
-    // Voucher fields: sent only when entered (never a null "clear" — see above). The PIN needs a
-    // voucher code alongside (or one already stored on the order).
-    ...(d.voucherCode.trim() ? { voucherCode: d.voucherCode.trim() } : {}),
-    ...(d.voucherProvider.trim() ? { voucherProvider: d.voucherProvider.trim() } : {}),
-    ...(d.voucherPin.trim() ? { voucherPin: d.voucherPin.trim() } : {}),
+    // Voucher fields: sent only when entered and changed (never a null "clear" — see above). The PIN
+    // needs a voucher code alongside (or one already stored on the order).
+    ...(code ? { voucherCode: code } : {}),
+    ...(provider ? { voucherProvider: provider } : {}),
+    ...(pin ? { voucherPin: pin } : {}),
   };
 }
 
@@ -397,6 +428,12 @@ export interface GiftOrderDetail extends GiftOrderSummary {
   voucherCode?: string | null;
   /** Card PIN (card number + PIN gift cards) — fulfilling operators / the fulfilling vendor only. */
   voucherPin?: string | null;
+  /**
+   * Server: the full code is NOT shown to this viewer. With a non-null voucherCode it is the MASKED
+   * code ("••••1234" / "••••") a Gifsy staff without `rewards:view_voucher_code` sees — display only,
+   * never written back; the PIN is then "••••" when one is stored.
+   */
+  voucherCodeMasked?: boolean;
   voucherProvider?: string | null;
   /**
    * Server-computed: a set-once PIN / provider may still be added to the STORED code (paid, on an

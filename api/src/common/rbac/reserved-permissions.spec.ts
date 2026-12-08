@@ -27,15 +27,22 @@ describe('RESERVED_PERMISSIONS', () => {
     'tenancy:manage_flags',
     'users:manage_roles',
     'users:delete',
+    // Owner 2026-12-08: full voucher codes on operator order reads (masked last-4 without it).
+    'rewards:view_voucher_code',
   ];
 
   it('matches the design-doc reserved set exactly (order-independent)', () => {
     expect([...RESERVED_PERMISSIONS].sort()).toEqual([...EXPECTED].sort());
   });
 
-  it('has 20 entries and no duplicates', () => {
-    expect(RESERVED_PERMISSIONS).toHaveLength(20);
-    expect(new Set(RESERVED_PERMISSIONS).size).toBe(20);
+  it('has 21 entries and no duplicates', () => {
+    expect(RESERVED_PERMISSIONS).toHaveLength(21);
+    expect(new Set(RESERVED_PERMISSIONS).size).toBe(21);
+  });
+
+  it('reserves rewards:view_voucher_code but NOT rewards:manage_orders (fulfilment stays delegable)', () => {
+    expect(isReserved('rewards:view_voucher_code')).toBe(true);
+    expect(isReserved('rewards:manage_orders')).toBe(false);
   });
 
   it('contains only valid Permission keys', () => {

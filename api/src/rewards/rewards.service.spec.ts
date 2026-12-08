@@ -12,8 +12,13 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
-import { RewardsService, decodeOrderCursor, encodeOrderCursor, hiddenVoucherFields, maskVoucherCode } from './rewards.service';
-import { hashVoucherCode } from './voucher-write-guard';
+import {
+  MASKED_VOUCHER_PIN, RewardsService, decodeOrderCursor, encodeOrderCursor, hiddenVoucherFields, maskVoucherCode, maskedVoucherFields,
+} from './rewards.service';
+import {
+  VOUCHER_MASKED_VALUE_MESSAGE, VOUCHER_RESTRICTED_CODE_MESSAGE, VOUCHER_RESTRICTED_PIN_MESSAGE, hashVoucherCode,
+  isMaskedVoucherValue, planVoucherWrite, restrictedVoucherRefusal,
+} from './voucher-write-guard';
 import { PrismaService } from '../prisma/prisma.service';
 import { GifsyRoleService } from '../common/rbac/gifsy-role.service';
 import { WalletService } from '../wallet/wallet.service';
@@ -4163,8 +4168,17 @@ describe('RewardsService', () => {
       expect(JSON.stringify(res)).not.toContain('WXYZ');
     });
 
-    it('GIFSY_STAFF WITH rewards:manage_orders gets the full code (they fulfil)', async () => {
+    it('GIFSY_STAFF WITH rewards:manage_orders only gets the MASKED code (owner 2026-12-08)', async () => {
       mockGifsyRoles.getPermissions.mockResolvedValue(new Set(['rewards:read', 'rewards:manage_orders']));
+      mockPrisma.redemptionOrder.findMany.mockResolvedValue([row]);
+      mockPrisma.redemptionOrder.count.mockResolvedValue(1);
+      const res = await service.listOrders(staff, {});
+      expect(res.orders[0]).toMatchObject({ voucherCode: '••••WXYZ', voucherIssued: true, voucherCodeMasked: true });
+      expect(JSON.stringify(res)).not.toContain('AMZN-1234');
+    });
+
+    it('GIFSY_STAFF WITH rewards:view_voucher_code gets the full code', async () => {
+      mockGifsyRoles.getPermissions.mockResolvedValue(new Set(['rewards:read', 'rewards:manage_orders', 'rewards:view_voucher_code']));
       mockPrisma.redemptionOrder.findMany.mockResolvedValue([row]);
       mockPrisma.redemptionOrder.count.mockResolvedValue(1);
       const res = await service.listOrders(staff, {});
@@ -4347,8 +4361,8 @@ describe('RewardsService', () => {
       }
     });
 
-    it('listOrders: the member (own orders), GIFSY_ADMIN and a fulfilling GIFSY_STAFF get BOTH', async () => {
-      mockGifsyRoles.getPermissions.mockResolvedValue(new Set(['rewards:read', 'rewards:manage_orders']));
+    it('listOrders: the member (own orders), GIFSY_ADMIN and a GIFSY_STAFF with rewards:view_voucher_code get BOTH', async () => {
+      mockGifsyRoles.getPermissions.mockResolvedValue(new Set(['rewards:read', 'rewards:manage_orders', 'rewards:view_voucher_code']));
       mockPrisma.channelPartner.findFirst.mockResolvedValue({ id: 'cp1' });
       for (const u of [partner, gifsy, staff]) {
         mockPrisma.redemptionOrder.findMany.mockResolvedValue([row]);
@@ -4411,6 +4425,281 @@ describe('RewardsService', () => {
       const s = await service.getFulfilmentOrder(staff, 'o1');
       expect(s).toMatchObject({ voucherCode: null, voucherPin: null });
       expect(leaks(s)).toBe(false);
+    });
+  });
+
+  // ─── Full voucher code = reserved rewards:view_voucher_code (owner 2026-12-08, "Mask + permission") ──
+  describe('voucher code access matrix — full / masked / hidden', () => {
+    const staff: JwtPayload = { sub: 'st1', role: 'GIFSY_STAFF', clientId: 'deoleo', assumed: true, gifsyRoleId: 'role-1', phone: '9990004444', name: '' };
+    const clientAdmin: JwtPayload = { sub: 'ca1', role: 'CLIENT_ADMIN', clientId: 'deoleo', phone: '9990002222', name: '' };
+    const CODE = 'AMZN-9876-5432-QRST';
+    const PIN = '771234';
+    const at = new Date();
+    const DELIVERY = {
+      deliveryName: 'Ravi Kumar', deliveryPhone: '9822222222', deliveryAddressLine1: '12 MG Road', deliveryAddressLine2: null,
+      deliveryCity: 'Pune', deliveryState: 'Maharashtra', deliveryPincode: '411001',
+    };
+    const row = {
+      id: 'o1', partnerId: 'cp1', status: 'DISPATCHED', redemptionMode: 'PHYSICAL_GIFT', voucherCode: CODE, voucherPin: PIN,
+      voucherProvider: 'Amazon', pointsDeducted: 500, createdAt: at, updatedAt: at, ...DELIVERY,
+    };
+    const PERMS = {
+      fullStaff: ['rewards:read', 'rewards:manage_orders', 'rewards:view_voucher_code'],
+      maskedStaff: ['rewards:read', 'rewards:manage_orders'],
+      readOnlyStaff: ['rewards:read'],
+      viewOnlyStaff: ['rewards:read', 'rewards:view_voucher_code'],
+    };
+    /** Any fragment of the real code beyond its last 4, or the PIN, in the response. */
+    const leaksCode = (res: unknown) => {
+      const body = JSON.stringify(res);
+      return ['AMZN', '9876', '5432', PIN].some((f) => body.includes(f));
+    };
+    const list = async (u: JwtPayload, perms?: string[], rows: unknown[] = [row]) => {
+      if (perms) mockGifsyRoles.getPermissions.mockResolvedValue(new Set(perms));
+      mockPrisma.redemptionOrder.findMany.mockResolvedValue(rows);
+      mockPrisma.redemptionOrder.count.mockResolvedValue(rows.length);
+      return service.listOrders(u, {});
+    };
+    afterEach(() => mockPrisma.redemptionOrder.findFirst.mockReset());
+
+    it('maskedVoucherFields: last 4 for a 12+ char code; a SHORT code is fully masked; PIN never shown', () => {
+      expect(maskedVoucherFields(CODE, PIN)).toEqual({
+        voucherCode: '••••QRST', voucherPin: MASKED_VOUCHER_PIN, voucherIssued: true, voucherCodeMasked: true,
+      });
+      expect(maskedVoucherFields('AMZ-1234', null)).toEqual({
+        voucherCode: '••••', voucherPin: null, voucherIssued: true, voucherCodeMasked: true,
+      });
+      expect(maskedVoucherFields(null, null)).toEqual({
+        voucherCode: null, voucherPin: null, voucherIssued: false, voucherCodeMasked: false,
+      });
+      // A PIN without a code is not even hinted.
+      expect(maskedVoucherFields('', '1234').voucherPin).toBeNull();
+    });
+
+    it('listOrders: GIFSY_ADMIN + staff with view_voucher_code → full code + PIN', async () => {
+      for (const [u, perms] of [[gifsy, undefined], [staff, PERMS.fullStaff]] as const) {
+        const res = await list(u, perms as string[] | undefined);
+        expect(res.orders[0]).toMatchObject({ voucherCode: CODE, voucherPin: PIN });
+      }
+    });
+
+    it('listOrders: staff with manage_orders only → masked code, masked PIN, keeps delivery + voucherFillable', async () => {
+      const res = await list(staff, PERMS.maskedStaff);
+      expect(res.orders[0]).toMatchObject({
+        voucherCode: '••••QRST', voucherPin: MASKED_VOUCHER_PIN, voucherIssued: true, voucherCodeMasked: true,
+        voucherFillable: true, ...DELIVERY,
+      });
+      expect(leaksCode(res)).toBe(false);
+    });
+
+    it('listOrders: a short code (<12 chars) is FULLY masked for manage_orders-only staff', async () => {
+      const res = await list(staff, PERMS.maskedStaff, [{ ...row, voucherCode: 'AMZ-1234', voucherPin: null }]);
+      expect(res.orders[0]).toMatchObject({ voucherCode: '••••', voucherPin: null, voucherCodeMasked: true });
+      expect(JSON.stringify(res)).not.toContain('1234');
+    });
+
+    it('listOrders: CLIENT_ADMIN + read-only staff → unchanged (null + "issued"), no fillable, no delivery', async () => {
+      for (const [u, perms] of [[clientAdmin, PERMS.readOnlyStaff], [staff, PERMS.readOnlyStaff]] as const) {
+        const res = await list(u, perms);
+        expect(res.orders[0]).toMatchObject({ voucherCode: null, voucherPin: null, voucherIssued: true, voucherCodeMasked: true });
+        expect(res.orders[0]).not.toHaveProperty('voucherFillable');
+        expect(res.orders[0]).not.toHaveProperty('deliveryAddressLine1');
+        expect(JSON.stringify(res)).not.toContain('QRST');
+      }
+    });
+
+    it('listOrders: staff with view_voucher_code but NOT manage_orders → full code, but no delivery address', async () => {
+      const res = await list(staff, PERMS.viewOnlyStaff);
+      expect(res.orders[0]).toMatchObject({ voucherCode: CODE, voucherPin: PIN });
+      expect(res.orders[0]).not.toHaveProperty('deliveryAddressLine1');
+    });
+
+    it('getOrder (operator branch): full / masked (+ delivery) / hidden per permission', async () => {
+      mockPrisma.redemptionOrder.findFirst.mockResolvedValue({ ...row, reward: null, partner: null });
+      expect((await service.getOrder(gifsy, 'o1')).order).toMatchObject({ voucherCode: CODE, voucherPin: PIN });
+
+      mockGifsyRoles.getPermissions.mockResolvedValue(new Set(PERMS.fullStaff));
+      expect((await service.getOrder(staff, 'o1')).order).toMatchObject({ voucherCode: CODE, voucherPin: PIN });
+
+      mockGifsyRoles.getPermissions.mockResolvedValue(new Set(PERMS.maskedStaff));
+      const m = await service.getOrder(staff, 'o1');
+      expect(m.order).toMatchObject({ voucherCode: '••••QRST', voucherPin: MASKED_VOUCHER_PIN, voucherCodeMasked: true, ...DELIVERY });
+      expect(leaksCode(m)).toBe(false);
+
+      mockGifsyRoles.getPermissions.mockResolvedValue(new Set(PERMS.readOnlyStaff));
+      const h = await service.getOrder(staff, 'o1');
+      expect(h.order).toMatchObject({ voucherCode: null, voucherPin: null, voucherIssued: true });
+      expect(h.order).not.toHaveProperty('deliveryAddressLine1');
+      expect(JSON.stringify(h)).not.toContain('QRST');
+    });
+
+    it('getFulfilmentOrder (dispatch console): full for owner / view perm, masked for manage_orders-only staff', async () => {
+      mockPrisma.redemptionOrder.findFirst.mockResolvedValue({
+        ...row, orderNumber: 'RDM-1', quantity: 1, totalPointsCost: 500, valuePaise: 50000n,
+        reward: { name: 'Amazon' }, partner: { businessName: 'S', clientId: null }, fulfilledByVendor: null, statusHistory: [],
+      });
+      expect(await service.getFulfilmentOrder(gifsy, 'o1')).toMatchObject({ voucherCode: CODE, voucherPin: PIN });
+      mockGifsyRoles.getPermissions.mockResolvedValue(new Set(PERMS.fullStaff));
+      expect(await service.getFulfilmentOrder(staff, 'o1')).toMatchObject({ voucherCode: CODE, voucherPin: PIN });
+      mockGifsyRoles.getPermissions.mockResolvedValue(new Set(PERMS.maskedStaff));
+      const m = await service.getFulfilmentOrder(staff, 'o1');
+      expect(m).toMatchObject({ voucherCode: '••••QRST', voucherPin: MASKED_VOUCHER_PIN, voucherCodeMasked: true, voucherFillable: true });
+      expect(m.delivery).toMatchObject({ name: 'Ravi Kumar' }); // delivery stays on manage_orders
+      expect(leaksCode(m)).toBe(false);
+    });
+
+    it('projectOrderEcho (PATCH / transition echoes): masked for manage_orders-only staff, untouched for full access', async () => {
+      const echo = { order: { ...row } };
+      expect(await service.projectOrderEcho(gifsy, echo)).toBe(echo);
+      mockGifsyRoles.getPermissions.mockResolvedValue(new Set(PERMS.fullStaff));
+      expect(await service.projectOrderEcho(staff, echo)).toBe(echo);
+
+      mockGifsyRoles.getPermissions.mockResolvedValue(new Set(PERMS.maskedStaff));
+      const m = await service.projectOrderEcho(staff, { order: { ...row }, skipped: true as const });
+      expect(m.order).toMatchObject({ voucherCode: '••••QRST', voucherPin: MASKED_VOUCHER_PIN, voucherCodeMasked: true });
+      expect(m.skipped).toBe(true);
+      expect(leaksCode(m)).toBe(false);
+
+      mockGifsyRoles.getPermissions.mockResolvedValue(new Set(PERMS.readOnlyStaff));
+      expect((await service.projectOrderEcho(staff, { order: { ...row } })).order).toMatchObject({ voucherCode: null, voucherPin: null });
+
+      // Shapes without a voucher column pass through unchanged.
+      const plain = { orderId: 'o1', outcome: 'X' };
+      expect(await service.projectOrderEcho(staff, plain)).toBe(plain);
+    });
+
+    describe('write-back guard — a masked value is never stored', () => {
+      const paid = (extra: Record<string, unknown> = {}) => ({
+        id: 'o1', status: 'CONFIRMED', partnerId: 'cp1', orderNumber: 'RDM-m', pointsDeducted: 500,
+        redemptionMode: 'GIFT_CARD', voucherCode: null, voucherPin: null, voucherProvider: null,
+        partner: { clientId: 'deoleo' }, updatedAt: at, ...extra,
+      });
+      const noWriteAtAll = () => {
+        expect(mockPrisma.redemptionOrder.updateMany).not.toHaveBeenCalled();
+        expect(mockPrisma.redemptionOrder.update).not.toHaveBeenCalled();
+      };
+      beforeEach(() => {
+        mockPrisma.redemptionOrder.updateMany.mockClear();
+        mockPrisma.redemptionOrder.update.mockClear();
+      });
+
+      it.each([
+        ['the masked echo of the stored code', { voucherCode: '••••QRST' }, { voucherCode: CODE }],
+        ['a fully masked short code', { voucherCode: '••••' }, { voucherCode: 'AMZ-1234' }],
+        ['a masked code on an order with NO code yet (never stored as a "new" code)', { voucherCode: '••••QRST' }, {}],
+        ['the masked PIN', { voucherPin: MASKED_VOUCHER_PIN }, { voucherCode: CODE }],
+        ['the masked code + PIN together', { voucherCode: '••••QRST', voucherPin: MASKED_VOUCHER_PIN }, { voucherCode: CODE, voucherPin: PIN }],
+      ])('updateOrder refuses %s (400, nothing written)', async (_label, dto, stored) => {
+        mockPrisma.redemptionOrder.findFirst.mockResolvedValue(paid(stored));
+        await expect(service.updateOrder(staff, 'o1', dto)).rejects.toThrow(VOUCHER_MASKED_VALUE_MESSAGE);
+        noWriteAtAll();
+      });
+
+      it('transitionOrder refuses a masked code / PIN riding on a status move (400, nothing written)', async () => {
+        mockPrisma.redemptionOrder.findFirst.mockResolvedValue(paid({ voucherCode: CODE }));
+        await expect(service.transitionOrder(staff, 'o1', { toStatus: UpdatableOrderStatus.PROCESSING, voucherCode: '••••QRST' }))
+          .rejects.toThrow(VOUCHER_MASKED_VALUE_MESSAGE);
+        await expect(service.transitionOrder(staff, 'o1', { toStatus: UpdatableOrderStatus.PROCESSING, voucherPin: MASKED_VOUCHER_PIN }))
+          .rejects.toThrow(VOUCHER_MASKED_VALUE_MESSAGE);
+        noWriteAtAll();
+        expect(mockPrisma.redemptionStatusHistory.create).not.toHaveBeenCalled();
+      });
+
+      it('planVoucherWrite: masked values are refused before any comparison; real values are unaffected', () => {
+        expect(isMaskedVoucherValue('••••QRST')).toBe(true);
+        expect(isMaskedVoucherValue('AMZN-QRST')).toBe(false);
+        expect(isMaskedVoucherValue(null)).toBe(false);
+        expect(() => planVoucherWrite(paid({ voucherCode: CODE }) as never, { voucherCode: '••••QRST' })).toThrow(VOUCHER_MASKED_VALUE_MESSAGE);
+        // An identical REAL re-send is still the idempotent no-op it always was.
+        expect(planVoucherWrite(paid({ voucherCode: CODE }) as never, { voucherCode: CODE }).guard).toBeNull();
+      });
+    });
+
+    // Audit 2026-12-08: a masked caller must not be able to CONFIRM a guessed code / PIN (match → 200
+    // no-op vs miss → "already issued" was an oracle). Match and miss must be indistinguishable.
+    describe('no guess oracle for masked callers — match and miss are identical', () => {
+      const paidIssued = (extra: Record<string, unknown> = {}) => ({
+        id: 'o1', status: 'PROCESSING', partnerId: 'cp1', orderNumber: 'RDM-g', pointsDeducted: 500,
+        redemptionMode: 'GIFT_CARD', voucherCode: CODE, voucherPin: PIN, voucherProvider: 'Amazon',
+        partner: { clientId: 'deoleo' }, updatedAt: at, statusHistory: [], createdAt: at, ...extra,
+      });
+      const outcome = async (p: Promise<unknown>) =>
+        p.then(() => ({ ok: true as const, msg: null }), (e: { getStatus?: () => number; message: string }) => ({ ok: false as const, status: e.getStatus?.(), msg: e.message }));
+      beforeEach(() => {
+        mockPrisma.redemptionOrder.updateMany.mockClear();
+        mockPrisma.redemptionOrder.update.mockClear();
+        mockGifsyRoles.getPermissions.mockResolvedValue(new Set(PERMS.maskedStaff));
+      });
+
+      it.each([
+        ['code via PATCH', (v: string) => service.updateOrder(staff, 'o1', { voucherCode: v }), CODE, 'WRONG-CODE-0000', VOUCHER_RESTRICTED_CODE_MESSAGE],
+        ['PIN via PATCH', (v: string) => service.updateOrder(staff, 'o1', { voucherPin: v }), PIN, '000000', VOUCHER_RESTRICTED_PIN_MESSAGE],
+        ['code via transition', (v: string) => service.transitionOrder(staff, 'o1', { toStatus: UpdatableOrderStatus.DISPATCHED, voucherCode: v }), CODE, 'WRONG-CODE-0000', VOUCHER_RESTRICTED_CODE_MESSAGE],
+        ['PIN via transition', (v: string) => service.transitionOrder(staff, 'o1', { toStatus: UpdatableOrderStatus.DISPATCHED, voucherPin: v }), PIN, '000000', VOUCHER_RESTRICTED_PIN_MESSAGE],
+      ])('%s: the right and a wrong value get the SAME 400 + message, nothing written', async (_l, run, right, wrong, message) => {
+        mockPrisma.redemptionOrder.findFirst.mockResolvedValue(paidIssued());
+        const hit = await outcome(run(right));
+        const miss = await outcome(run(wrong));
+        expect(hit).toEqual(miss);
+        expect(hit).toEqual({ ok: false, status: 400, msg: message });
+        expect(mockPrisma.redemptionOrder.updateMany).not.toHaveBeenCalled();
+        expect(mockPrisma.redemptionOrder.update).not.toHaveBeenCalled();
+      });
+
+      it('bulk upload: a row with the right code and a row with a wrong one get the SAME row error (no "skipped")', async () => {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const XLSX = require('xlsx');
+        const ws = XLSX.utils.aoa_to_sheet([
+          ['Order Number', 'Voucher Code', 'Voucher PIN'],
+          ['RDM-g', CODE, ''],
+          ['RDM-g', 'WRONG-CODE-0000', ''],
+          ['RDM-g', '', PIN],
+          ['RDM-g', '', '000000'],
+        ]);
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, 'Fulfilment');
+        const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+        const spyU = jest.spyOn(service, 'updateOrder');
+        const spyT = jest.spyOn(service, 'transitionOrder');
+        mockPrisma.redemptionOrder.findFirst.mockResolvedValue(paidIssued());
+        const res = await service.uploadFulfilment(staff, { buffer, originalname: 'f.xlsx' } as Express.Multer.File);
+        expect(res.skipped).toBe(0);
+        expect(res.succeeded).toBe(0);
+        expect(res.errors.map((e: { message: string }) => e.message)).toEqual([
+          VOUCHER_RESTRICTED_CODE_MESSAGE, VOUCHER_RESTRICTED_CODE_MESSAGE,
+          VOUCHER_RESTRICTED_PIN_MESSAGE, VOUCHER_RESTRICTED_PIN_MESSAGE,
+        ]);
+        expect(spyU).not.toHaveBeenCalled();
+        expect(spyT).not.toHaveBeenCalled();
+        spyU.mockRestore(); spyT.mockRestore();
+      });
+
+      it('a masked caller may still add a set-once PIN to a stored code that has none (no oracle: nothing stored to guess)', async () => {
+        mockPrisma.redemptionOrder.findFirst.mockResolvedValue(paidIssued({ voucherPin: null }));
+        mockPrisma.redemptionOrder.updateMany.mockResolvedValueOnce({ count: 1 });
+        mockPrisma.redemptionOrder.findUniqueOrThrow.mockResolvedValueOnce({ id: 'o1' });
+        await service.updateOrder(staff, 'o1', { voucherPin: '4455' });
+        expect(mockPrisma.redemptionOrder.updateMany.mock.calls[0][0].data).toMatchObject({ voucherPin: '4455' });
+      });
+
+      it('full access is unchanged: an identical re-send is a no-op, a different code is "already issued"', async () => {
+        mockGifsyRoles.getPermissions.mockResolvedValue(new Set(PERMS.fullStaff));
+        mockPrisma.redemptionOrder.findFirst.mockResolvedValue(paidIssued());
+        mockPrisma.redemptionOrder.update.mockResolvedValueOnce({ id: 'o1' });
+        await expect(service.updateOrder(staff, 'o1', { voucherCode: CODE })).resolves.toBeDefined();
+        await expect(service.updateOrder(staff, 'o1', { voucherCode: 'WRONG-CODE-0000' })).rejects.toThrow(/already issued/);
+        mockPrisma.redemptionOrder.update.mockResolvedValueOnce({ id: 'o1' });
+        await expect(service.updateOrder(gifsy, 'o1', { voucherCode: CODE })).resolves.toBeDefined();
+      });
+
+      it('restrictedVoucherRefusal (pure): stored field + supplied value → neutral; nothing stored / nothing supplied → null', () => {
+        expect(restrictedVoucherRefusal({ voucherCode: CODE }, { voucherCode: CODE })).toBe(VOUCHER_RESTRICTED_CODE_MESSAGE);
+        expect(restrictedVoucherRefusal({ voucherCode: CODE }, { voucherCode: 'X' })).toBe(VOUCHER_RESTRICTED_CODE_MESSAGE);
+        expect(restrictedVoucherRefusal({ voucherCode: CODE }, { voucherCode: '  ' })).toBeNull();
+        expect(restrictedVoucherRefusal({ voucherCode: null }, { voucherCode: 'NEW-CODE' })).toBeNull();
+        expect(restrictedVoucherRefusal({ voucherCode: CODE, voucherPin: PIN }, { voucherPin: PIN })).toBe(VOUCHER_RESTRICTED_PIN_MESSAGE);
+        expect(restrictedVoucherRefusal({ voucherCode: CODE, voucherPin: null }, { voucherPin: '1' })).toBeNull();
+      });
     });
   });
 

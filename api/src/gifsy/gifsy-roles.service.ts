@@ -12,6 +12,7 @@ import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { platformWide } from '../common/tenant-scope';
 import {
   PERMISSION_GROUPS,
+  PERMISSION_LABELS,
   permissionsForGroup,
   isPermission,
 } from '../common/rbac/permissions';
@@ -85,6 +86,8 @@ export class GifsyRolesService {
         permissions: permissionsForGroup(g.key).map((p) => ({
           key: p,
           reserved: isReserved(p),
+          // Plain-words label where the key alone isn't clear (editor shows it beside the key).
+          ...(PERMISSION_LABELS[p] ? { label: PERMISSION_LABELS[p] } : {}),
         })),
       })),
       reserved: [...RESERVED_PERMISSIONS],

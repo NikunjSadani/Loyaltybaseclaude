@@ -176,6 +176,10 @@ const REWARDS = {
   WRITE:            'rewards:write',
   MANAGE_INVENTORY: 'rewards:manage_inventory',
   MANAGE_ORDERS:    'rewards:manage_orders',
+  // See the FULL voucher code + PIN (a spendable bearer credential) on operator order reads.
+  // Without it a GIFSY_STAFF who manages orders sees the code MASKED (last 4 only). RESERVED
+  // (owner-only conscious grant) + Gifsy-operated; in NO seed role. GIFSY_ADMIN always sees it.
+  VIEW_VOUCHER_CODE: 'rewards:view_voucher_code',
 } as const;
 
 /**
@@ -432,6 +436,16 @@ export const PERMISSION_GROUPS: PermissionGroupMeta[] = [
     capabilityContext: '§15 · Support (Tickets)',
   },
 ];
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PERMISSION_LABELS — optional plain-words label per key, shown next to the raw
+// key in the Gifsy staff-role editor. Only keys whose meaning isn't obvious from
+// the key itself need one; the editor falls back to the key.
+// ─────────────────────────────────────────────────────────────────────────────
+
+export const PERMISSION_LABELS: Partial<Record<Permission, string>> = {
+  'rewards:view_voucher_code': 'View full voucher codes',
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Pure helpers

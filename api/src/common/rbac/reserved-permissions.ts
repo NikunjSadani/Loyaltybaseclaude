@@ -61,6 +61,10 @@ export const RESERVED_PERMISSIONS: Permission[] = [
   // lightly delegable without intent).
   'users:manage_roles',
   'users:delete',
+  // Full voucher code + PIN on operator order reads (a spendable bearer credential). Without it a
+  // GIFSY_STAFF with rewards:manage_orders still fulfils, but sees the code masked to the last 4
+  // (owner 2026-12-08). Never in a seed role.
+  'rewards:view_voucher_code',
 ];
 
 const _RESERVED_SET = new Set<string>(RESERVED_PERMISSIONS);

@@ -44,22 +44,23 @@ export class DispatchController {
   /** PATCH /v1/admin/gift-orders/:id/fulfilment — non-status update (channel/partner/tracking/POD). */
   @Patch(':id/fulfilment')
   @RequirePermission('rewards:manage_orders')
-  updateFulfilment(
+  async updateFulfilment(
     @CurrentUser() user: JwtPayload,
     @Param('id') id: string,
     @Body() dto: UpdateOrderDto,
   ) {
-    return this.rewards.updateOrder(user, id, dto);
+    // The echoed row follows the caller's voucher-code access (masked without rewards:view_voucher_code).
+    return this.rewards.projectOrderEcho(user, await this.rewards.updateOrder(user, id, dto));
   }
 
   /** POST /v1/admin/gift-orders/:id/transition — guarded status move (incl. DELIVERED→RETURNED). */
   @Post(':id/transition')
   @RequirePermission('rewards:manage_orders')
-  transition(
+  async transition(
     @CurrentUser() user: JwtPayload,
     @Param('id') id: string,
     @Body() dto: TransitionOrderDto,
   ) {
-    return this.rewards.transitionOrder(user, id, dto);
+    return this.rewards.projectOrderEcho(user, await this.rewards.transitionOrder(user, id, dto));
   }
 }
