@@ -395,6 +395,9 @@ approved; outlets with per-outlet rule errors are held back with a client note. 
 true, 358 recipients all visible in To/CC (sent in messages of ≤ 50), KYC-approved outlets only, errored outlets held
 back, MTD provisional. Prod enable = the ProgramSetting write + Cloud Scheduler `payout-tracker-prod` (owner steps in
 RESUME §1). Full design, config, secrets, runbook and traps: **[`PAYOUT-TRACKER.md`](PAYOUT-TRACKER.md)**.
+2026-12-08 (owner): the client-facing daily email + attachment is renamed **"RLP and BSC MTD Tracker"** (subject
+`RLP and BSC MTD Tracker – <month>`) and no longer says PROVISIONAL / "figures will change" / "not a payment file"; the
+month-end payment file keeps its wording (PAYOUT-TRACKER.md §3).
 Not started: the owner's formatting request (coloured header sections + conditional formatting on summary values).
 
 **Per-tenant WhatsApp variable order (⚠️ shared code, owner-approved in-session 2026-11-27; inert unless set).** The

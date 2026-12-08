@@ -81,7 +81,7 @@ function makeWorld(opts: {
     rows: { retail: [], ws: [], exceptions: [] },
     summary: {} as TrackerPack['summary'],
     workbook: Buffer.from('xlsx'),
-    fileName: 'Bajaj-Payout-Tracker-2026-11-PROVISIONAL.xlsx',
+    fileName: 'Bajaj-RLP-BSC-MTD-Tracker-2026-11.xlsx',
     email: { subject: 'Bajaj Loyalty — Payout tracker', html: '<p>h</p>', text: 't' },
   };
   const sender = new PayoutTrackerSender(prisma as never, { sendEmail } as never, source);
@@ -126,11 +126,11 @@ describe('PayoutTrackerSender.runDue', () => {
       subject: 'Bajaj Loyalty — Payout tracker',
       html: '<p>h</p>',
       text: 't',
-      attachments: [{ filename: 'Bajaj-Payout-Tracker-2026-11-PROVISIONAL.xlsx', content: w.pack.workbook, contentType: XLSX_CONTENT_TYPE }],
+      attachments: [{ filename: 'Bajaj-RLP-BSC-MTD-Tracker-2026-11.xlsx', content: w.pack.workbook, contentType: XLSX_CONTENT_TYPE }],
       detectAmbiguousDelivery: true,
     });
     expect(w.runs).toEqual([
-      expect.objectContaining({ clientId: 'bajaj', reportKey: 'payout-tracker', runDate: '2026-11-27', status: 'SENT', month: '2026-11', fileName: 'Bajaj-Payout-Tracker-2026-11-PROVISIONAL.xlsx', recipients: ['a@bajaj.com', 'c@bajaj.com'], error: null }),
+      expect.objectContaining({ clientId: 'bajaj', reportKey: 'payout-tracker', runDate: '2026-11-27', status: 'SENT', month: '2026-11', fileName: 'Bajaj-RLP-BSC-MTD-Tracker-2026-11.xlsx', recipients: ['a@bajaj.com', 'c@bajaj.com'], error: null }),
     ]);
   });
 

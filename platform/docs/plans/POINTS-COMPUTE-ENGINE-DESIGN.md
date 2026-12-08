@@ -490,7 +490,8 @@ One payment per period. The engine has three money paths — **in-portal credit*
   like the email path. The working file opens with "Internal working file — not a payment file". Format name comes from
   the server (no client name in the frontend).
 - **Closed past month — column meanings** (the tracker was built for the current month):
-  - Status / About: a CLOSED month prints "FINAL — <month> is closed." (never the PROVISIONAL banner); "Sales up to"
+  - Status / About (payment file): a CLOSED month prints "FINAL — <month> is closed." (never the PROVISIONAL banner;
+    since 2026-12-08 the daily tracker email has no Status row or provisional wording at all); "Sales up to"
     = that month's last invoice day.
   - Targets / achievements / Ach % / WOA / ECO, visibility status + WORKING, Last month ₹ (= the month before the chosen
     one), payouts / points / Gifsy Approval, the quarterly bonus (only in a quarter-end month): all read THAT month — no

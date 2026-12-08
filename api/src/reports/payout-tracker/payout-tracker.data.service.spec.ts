@@ -558,7 +558,25 @@ describe('PayoutTrackerDataService.buildInput', () => {
       },
     });
     const out = await only(w);
-    expect(notesOf(out, 'client', ' ')).toMatch(/7 outlet\(s\).*3 waiting for review.*5 with an open window/);
+    const note = notesOf(out, 'client', ' ');
+    expect(note).toContain(
+      'Visibility (November 2026): 3 outlet(s) have a photo waiting for review and 5 outlet(s) can still submit one. They are counted as not approved until approved.',
+    );
+    expect(note).not.toMatch(/can still change|for now|provisional/i);
+  });
+
+  it('visibility note leaves out a zero count, and falls back to the pending total when both are zero', async () => {
+    const vis = (waiting: number, open: number, pending: number) => ({
+      month: '2026-11', mode: 'PHOTO_APPROVAL' as const, available: true, windows: 2, openWindowsInMonth: 1, outletsApproved: 10,
+      outletsWithData: 40, outletsWaitingReview: waiting, outletsOpenWindow: open, outletsPending: pending, countedOutsideDatedScope: 0,
+      excluded: { olderFrequency: 0, notInProgramme: 0 } as never, waitingOutletCodes: [], openOutletCodes: [], pendingKey: 'k',
+    });
+    const w1 = baseWorld();
+    w1.monthly = preview([], { visibility: vis(4, 0, 4) });
+    expect(notesOf(await only(w1), 'client', ' ')).toContain('Visibility (November 2026): 4 outlet(s) have a photo waiting for review. They are');
+    const w2 = baseWorld();
+    w2.monthly = preview([], { visibility: vis(0, 0, 2) });
+    expect(notesOf(await only(w2), 'client', ' ')).toContain('Visibility (November 2026): 2 outlet(s) are not approved yet. They are');
   });
 
   it('BSC mapping: TOTAL → base, FOCUS BRAND → fb1, FOCUS BRAND 2 → fb2 (points); missing part = 0 no reason', async () => {
