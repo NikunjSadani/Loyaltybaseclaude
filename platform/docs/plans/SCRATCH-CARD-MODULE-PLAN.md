@@ -374,7 +374,7 @@ Classification: **T** = tenant-scoped (new scratch module, behind tenant flag) �
 | ZTMSE level | 6 | ⚠️P (hierarchy ladder) |
 | Self-service admin console (campaigns, tiers, templates, branding) | 16 | T/⚠️P |
 | Charts + redeemed-rate + login-history reports | 10 | T |
-| Card distribution tree view | 4 | T |
+| Card distribution tree view — ✅ DONE 2026-12-07 (Allocate rebuild, `allocate/_components/distribution-tree.tsx`) | 0 | — |
 | Fraud flags + review queue (UPI number = employee mobile, same UPI on several outlets, speed) | 10 | T |
 | Automatic unclaimed-link reminders | 4 | T |
 | UPI payout via API | 16–24 | T (provider-dependent) |
