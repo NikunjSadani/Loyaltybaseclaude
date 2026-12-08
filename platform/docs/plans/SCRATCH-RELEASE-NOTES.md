@@ -67,17 +67,20 @@ through the Next frontend unchanged (`platform/src/proxy.ts` copies all request 
 - `cd api && npx jest src/scratch/public` — includes `scratch-public-limits.spec.ts`: edge-secret mismatch and
   missing client-IP each log ONE warning per process (no secret value printed); EDGE_SECRET unset keeps the boot warning.
 
-## 2. Pladis scratch batch `fc174e6b` (release `fb14bdf5` → `c03f077e`, 2026-12-08)
+## 2. Pladis scratch batch `fc174e6b` (release `fb14bdf5` → `develop`, 2026-12-08)
 
 Normal deploy — nothing extra beyond the checks below. Word copy given to the owner: `Scratch-Card-Release-Handover-Pladis.docx`.
+
 ### 2.1 What to release
 
 - **Production now:** `main` = `fb14bdf5` (released 8 Dec).
-- **Release to:** `develop` = `c03f077e`. This is a straight fast-forward of `main` — no merge, no conflicts.
-- **What is in the range (3 commits):**
-  - `fc174e6b` — the Pladis scratch-card batch (the only code change).
+- **Release to:** `develop` at release time (now `55f4a65e`). It is a straight fast-forward of `main` — no merge, no conflicts. The scratch batch is `fc174e6b`; it is inside `develop` from that point on.
+- **What is in the range now (4 commits):**
+  - `fc174e6b` — the Pladis scratch-card batch.
   - `74f4c716` — scratch docs only (UAT guide, plan, RESUME).
   - `c03f077e` — docs only (RESUME / DOCS-INDEX / GO-LIVE, from the 8 Dec release session).
+  - `55f4a65e` — Bajaj payout-tracker wording fix (another session's work; no database change).
+- If more commits land on `develop` before the release, check them separately — this note covers only the scratch batch.
 - **Scope:** tenant-scoped. Everything sits behind the scratch-card feature, which is OFF on production and there is no Pladis client on production yet. Bajaj and Deoleo screens and data are not changed.
 
 ### 2.2 What the batch adds (all dormant on production until Pladis is set up)
@@ -108,14 +111,14 @@ Scratch tables on production are empty or near-empty, so the index builds are in
 ### 2.4 Release steps (normal process — nothing extra)
 
 1. Take the usual database backup and note its ID.
-2. Fast-forward `main` to `c03f077e` and push.
+2. Fast-forward `main` to the `develop` tip agreed for the release and push.
 3. Run the production deploy as usual (Actions → "Deploy — Production (main)" → Run workflow on `main`; never re-run an old run). Let the pre-release DB tests and CI run as normal.
 4. No new secrets, settings or environment variables are needed for this batch.
 5. Do **not** deploy the scratch-card edge worker or set EDGE_SECRET — that is a separate owner go, at Pladis go-live.
 
 ### 2.5 Checks after the release
 
-- The serving images (api, frontend, exports, sales-import, migrate) show `c03f077e` (use the keyless ops identity).
+- The serving images (api, frontend, exports, sales-import, migrate) show the released SHA (use the keyless ops identity).
 - The migrate job succeeded and applied exactly the 6 migrations above.
 - No new errors in the api or frontend logs in the first 15 minutes.
 - Bajaj and Deoleo login pages load with their own branding; a Bajaj and a Deoleo login works.
