@@ -59,7 +59,7 @@ jobs:
       - name: Run tests
         run: |
           if [ "${{ matrix.app }}" = "api" ]; then
-            npm test -- --forceExit --no-coverage
+            npm test -- --forceExit --no-coverage --maxWorkers=2 --workerIdleMemoryLimit=1536MB
           else
             npm test
           fi
