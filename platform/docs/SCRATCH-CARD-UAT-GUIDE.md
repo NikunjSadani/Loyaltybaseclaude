@@ -1,6 +1,6 @@
 # Scratch cards — UAT walkthrough on staging (Pladis India)
 
-_Updated 2026-12-07 for staging `ff437768` (new look, tile Home, simpler Redeem). Screen and button names below are taken from the code, word for word._
+_Updated 2026-12-08 for staging `fc174e6b` (approver access, Card history, head office outlet list / hierarchy / Downloads, bulk allocation by Excel, resend by channel, the two Pladis switches). Screen and button names below are taken from the code, word for word._
 _Use it for your own run-through first, then to walk Pladis through their UAT._
 
 ---
@@ -13,6 +13,7 @@ _Use it for your own run-through first, then to walk Pladis through their UAT._
 | OTP for every staging login | **123456** (staging never sends a login SMS) |
 | Test campaign | **PLUAT1** "Pladis UAT Test" (live until 31 Dec 2026), 3 clubs — see the table below |
 | Message templates on PLUAT1 | Placeholders (`uat_test_*`). **The outlet's WhatsApp / SMS link will most likely not arrive** until Pladis's real templates are in — see step 4. |
+| The two Pladis switches | **Both OFF** on staging today. Steps 1–13 describe the screens with them OFF. Section 14 says what changes when Gifsy turns them ON. |
 
 ### Clubs and cards on PLUAT1 (set up 2026-12-07)
 
@@ -24,7 +25,7 @@ The rep's **Cumulative cases sold** decides the club and how many cards the outl
 | Privilege | 15 – 39 | 15–29 cases: 2 cards · 30–39: 3 cards | 22: 10 × ₹50, 8 × ₹100, 4 × ₹200 | 10 |
 | Elite | 40 and above | 40–74: 3 cards · 75–99: 4 · 100+: 6 | 22: 10 × ₹100, 8 × ₹200, 4 × ₹500 | 10 |
 
-The rest stays in the pool (Privilege 12, Elite 12) so you can practise **Allocate** yourself. Classic's pool is empty.
+The rest stays in the pool (Privilege 12, Elite 12) so you can practise **Allocate** yourself. Classic's pool is empty. (Counts change as you test.)
 
 **Try it as XSR1:** redeem with 8 cases (Classic, 1 card), 20 cases (Privilege, 2 cards), 45 cases (Elite, 3 cards). Cases are **cumulative** for the outlet, so using the same outlet ID again counts from its earlier total; use a new outlet ID each time for clean tests.
 
@@ -32,16 +33,17 @@ The rest stays in the pool (Privilege 12, Elite 12) so you can practise **Alloca
 
 | Who | Mobile | What they see |
 |---|---|---|
-| Pladis HO (client admin) | 9000000310 | Home, **Approvals**, Summary, Transactions, Unclaimed, Allocate, Reports |
-| Pladis MIS user | 9000000311 | Home, Summary, Transactions, Unclaimed, Reports — **view only**, no Resend |
-| Sales hierarchy, top → bottom | 9000000320 (PLD-NSM) … 9000000324 | Home, Redeem, Summary, Allocate (if they have a team), Transactions, Unclaimed, Reports (NSM / ZNM only) |
-| Sales rep **XSR1** | **9000000325** | Home, **Redeem**, My summary, Transactions, Unclaimed (no Allocate — nobody below) |
+| Pladis HO (client admin) | 9000000310 | Home, **Approvals**, Summary, Allocate, Transactions, Unclaimed, Reports, **Card history**, **Approver access**, **Outlet list**, **Employee hierarchy** |
+| Pladis MIS user — **without** the approve right (the default) | 9000000311 | Home, Summary, Transactions, Unclaimed, Reports, Card history — **view only**, no Approvals, no resend. Header says "MIS (view only)". |
+| Pladis MIS user — **with** the approve right (after HO turns on "Can approve scratch cards", step 7) | 9000000311 | The same, **plus Approvals** (its tile comes first on Home). Header says "MIS (view + approvals)". Everything else stays view only. |
+| Sales hierarchy, top → bottom | 9000000320 (PLD-NSM) … 9000000324 | Home, Redeem, Summary, Allocate (if they have a team), Transactions, Unclaimed, Reports (NSM / ZNM only), **Card history** (if they have a team) |
+| Sales rep **XSR1** | **9000000325** | Home, **Redeem**, My summary, Transactions, Unclaimed (no Allocate and no Card history — nobody below) |
 | Sales rep XSR2 | 9000000326 | Same as XSR1 |
-| Gifsy (you) | your own Gifsy admin login | Everything above **plus Payments and Setup** |
+| Gifsy (you) | your own Gifsy admin login | Everything HO sees (except the **Outlet list** item — Gifsy uses Setup → outlets) **plus Payments and Setup** |
 
-**Everyone lands on Home** — big tiles, one per screen you can use, most-used first, with counts on them (e.g. "23 cards in hand" on a rep's Redeem tile, "2 cards to approve" on HO's Approvals tile). The figures page that used to be the landing is now **Summary** ("My summary" for reps), one tap away.
+**Everyone lands on Home** — big tiles, one per screen you can use, most-used first, with counts on them (e.g. "23 cards in hand" on a rep's Redeem tile, "2 cards to approve" on HO's Approvals tile). The figures page is **Summary** ("My summary" for reps), one tap away.
 
-**Gifsy login:** the Gifsy pages have no menu link into scratch cards yet. Open Pladis India the way you open any client, then — **in that same tab, keeping its web address** — change the end of the address to **`/scratch/home`**. Sign-ins belong to a web address: if `uat-pladisindia.gifsy.in` is signed in as a Pladis user, links there open as that user.
+**Gifsy login:** open Pladis India the way you open any client (assume it). The admin side menu then has a **Scratch cards** item that opens scratch **Home**. (It shows only for a Gifsy admin inside a client that has the scratch module on.) The old way still works: in that same tab, change the end of the address to **`/scratch/home`**. Sign-ins belong to a web address: if `uat-pladisindia.gifsy.in` is signed in as a Pladis user, links there open as that user.
 
 **Campaign:** the campaign is chosen once, at the top of the screen (with one campaign it just shows its name). Every screen follows it.
 
@@ -61,7 +63,7 @@ Menu **Setup** → **Scratch-card campaigns** → open **PLUAT1**.
 | **Clubs & bands** | Club "Classic": **Minimum cases** 5, **Cap per outlet (1–6)** 3. Bands = how many cards each case count earns. |
 | **Cards** (card stock) | Create cards: **Denomination (₹)** + **Number of cards** → "Create these cards?". A batch can be cancelled only while none of its cards are given out. |
 | **Templates & look** | Message template IDs, **DLT-registered link prefix**, colours, **Payout promise text**, **Terms & conditions link**. Pladis's real template IDs go here when they arrive. |
-| **Outlet list** (Setup → outlets) | Upload Pladis's outlet Excel. The preview shows New / Updated / Unchanged / Rejected / Conflicts / With warnings **before** anything is saved. |
+| **Outlet list** (Setup → outlets) | Upload Pladis's outlet Excel. The preview shows New / Updated / Unchanged / Rejected / Conflicts / With warnings **before** anything is saved. Head office has the same screen as **Outlet list** in its own menu (step 10). |
 
 ---
 
@@ -85,21 +87,27 @@ Try: HO → Allocate → Allocation to **XSR** → Which HQ: tick the SO above X
 
 ✅ Expect: you can only give to people below you; you can't give more than is available. People whose manager isn't listed are tagged "(manager not listed)"; removed users' Redeemed shows their own redemptions only (marked *).
 
+For many people at once, use **Bulk allocate with Excel** on the same screen (step 9).
+
 ---
 
 ## 3. Sales rep — redeem cards to an outlet (Redeem)
 
-Sign in as **XSR1 (9000000325)** → tap the big **Redeem** tile on Home. At the top: one tile per club with your **cards in hand**. Then the steps:
+Sign in as **XSR1 (9000000325)** → tap the big **Redeem** tile on Home. At the top, under **Cards in hand**: one tile per club with your cards. Then the steps:
 
 1. **Outlet ID** — just type it; the outlet is **found automatically** a moment after you stop typing. A known outlet shows "In the outlet list". For an ID that isn't in the list yet, it says "No outlet with this ID yet. Finish typing the ID, then press Look up to add it as a new outlet." → press **Look up** once (deliberate, so a half-typed ID never creates an outlet). You can then type **Outlet name (optional)**.
 2. **Outlet mobile number** — 10 digits. **To see the outlet side yourself, type your own mobile here** (see step 4).
 3. **Verify the OTP** — on staging the page says in amber "No SMS went to … — this is a test server. Enter the test OTP below." → type **123456**.
 4. **Cumulative cases sold (this campaign)** — the outlet's total so far (the help text shows the last recorded total). The cards are **worked out automatically**: two big figures, **Club** and **Cards now**. E.g. 20 → Privilege, 2 cards. Under 5 shows "No cards can be given for these cases."
-5. Read the amber warning above Submit (cards given are used up even if later rejected) → **Submit** → a success box with the reference (e.g. `SC-PLUAT1-00000x`) and **Redeem another outlet**.
+5. Read the amber warning above Submit (cards given are used up even if later rejected) → **Submit** → a success box with the reference (e.g. `SC-PLUAT1-00000x`), "Link sent to the outlet on WhatsApp and SMS." and **Redeem another outlet**.
 
-Below it, **My redemptions** lists what you gave. "Amounts stay hidden until the outlet scratches." Each row has **one plain status** — e.g. "Reached the outlet" (delivered, or the outlet opened the link), "Waiting for delivery report", "Not delivered — send a new link" — with **Delivery details** (per channel) underneath, opened automatically when a message failed. **Send a new link** makes a fresh link (the old link stops working).
+Below it, **My redemptions** lists what you gave. "Amounts stay hidden until the outlet scratches." Each row shows **one plain status: how far the outlet got** — **Link sent**, **Opened**, **UPI given**, **Scratching** or **Scratched**.
 
-✅ Expect: the rep never sees prize amounts. The cards come off the rep's holding. The same OTP can't be used twice ("This OTP was already used for a redemption — verify the outlet mobile again.").
+**The sales team never sees WhatsApp / SMS delivery status** — not here, not on Transactions or Unclaimed. (It caused confusion.) Head office, MIS and Gifsy still see it (step 5).
+
+**Resend:** while the outlet has not scratched everything and the campaign is live, each row has **Send a new link:** with three buttons — **Resend on WhatsApp**, **Resend by SMS**, **Resend on both**. The confirm box says which channel the new link goes on, and that "The outlet's current link stops working — including the one they got by SMS; no new SMS message is sent." (or the WhatsApp version). Afterwards the rep sees only "New link sent on WhatsApp. The old link no longer works." (or by SMS / on WhatsApp and SMS).
+
+✅ Expect: the rep never sees prize amounts or delivery status. The cards come off the rep's holding. The same OTP can't be used twice ("This OTP was already used for a redemption — verify the outlet mobile again.").
 
 ---
 
@@ -108,19 +116,19 @@ Below it, **My redemptions** lists what you gave. "Amounts stay hidden until the
 The outlet gets a WhatsApp + SMS link (`…/sc/<code>`). **On staging the link probably won't arrive**: PLUAT1 still has placeholder templates. Until Pladis's real templates are set, get the link yourself as Gifsy:
 
 1. Your Gifsy login (inside Pladis India) → **Transactions** → click the redemption to open it.
-2. **Get link (Gifsy)** → "Get a new link?" → **Get new link**.
-3. The link appears once in an amber box, with **Copy link**. Open it on your phone (or a phone-sized browser window). The row now shows "New link handed over manually — not sent by WhatsApp/SMS".
+2. **Get link (Gifsy)** → "Get a new link?" ("The outlet's current link stops working. The new link is shown to you once — you pass it on yourself.") → **Get new link**.
+3. The link appears once in an amber box, with **Copy link**. Open it on your phone (or a phone-sized browser window). The row says "New link handed over manually — not sent by WhatsApp/SMS. The current link was given by hand (Get link)." Later, the row's delivery line (and the Excel's WhatsApp / SMS link columns) reads "Link handed over by Gifsy (no message with the current link)" — this is not a delivery failure.
 
 Notes: the outlet's previous link stops working. The button doesn't appear once the redemption can no longer get a new link, for example when every card is scratched or the campaign is closed (the reason shows next to the buttons). Only Gifsy sees it. It works on prod too, for support (an outlet lost its message).
 
 When the link opens, the outlet sees:
 
-1. **Transaction details** — Outlet name, Mobile number, Cases bought, Scratch cards.
+1. **Transaction details** — Outlet ID, Outlet name, Mobile number, Cases bought, Club, Scratch cards. (No Club when "Hide the tier from reps and outlets" is ON — section 14.)
 2. **UPI step** — **Scan UPI QR code**, or type the UPI ID twice (**Type it again**). Tick "Your reward will be paid to this UPI ID." and **I agree to the Terms and Conditions** → **Continue to Scratch Cards**.
 3. **Scratch & Win!** — "Tap any card, then scratch it with your finger to reveal your reward." → **Scratch here!** → "Congratulations! You won ₹X".
 4. Once every card is scratched: **Total amount won**, **Payout UPI ID** (masked), and "Your reward will be paid to your UPI ID after approval by the company." After payment it reads "✅ ₹X paid to your UPI ID on <date>."
 
-✅ Also try: reopen the link (it remembers what was scratched), and open an old link after **Send a new link** ("This link has been replaced").
+✅ Also try: reopen the link (it remembers what was scratched), and open an old link after a resend ("This link has been replaced").
 
 ---
 
@@ -129,27 +137,111 @@ When the link opens, the outlet sees:
 | Screen | What to check |
 |---|---|
 | **Summary** ("My summary" for reps) | Cards issued / scratched, Redemptions, **Links not yet scratched**, **Needs attention** (e.g. amber "Redemptions to check", **Removed users holding cards**), Zones, Message counters. |
-| **Transactions** | Every redemption in your area (a manager sees their whole team; HO / MIS see everything). Filters: Whose, Club, From, Search, **Flagged to check only**. Click a flag to see **Why this redemption is flagged**. Download the **Outlet list** / **Outlet progress**. |
-| **Unclaimed** | Links the outlet hasn't finished, with **Where the outlet stopped**. Rep / manager / HO can send a new link; MIS can only look. |
+| **Transactions** | Every redemption in your area (a manager sees their whole team; HO / MIS see everything). Filters: Whose, Club, From, Search, **Flagged to check only**. Click a flag to see **Why this redemption is flagged**. Open a row for the detail and the resend buttons. Download the **Outlet list** / **Outlet progress**. |
+| **Unclaimed** | Links the outlet hasn't finished, with **Where the outlet stopped**. Rep / manager / HO can resend (**Resend on WhatsApp** / **Resend by SMS** / **Resend on both**); MIS can only look. |
 | **Reports** | The history Excel (NSM, ZNM, HO, MIS, Gifsy). Filters: Whose, Club, From, Search. |
 
-✅ Expect: a rep sees only their own redemptions; a manager sees their whole team; amounts appear only after the outlet scratched.
+**Delivery status — who sees it:** HO, MIS and Gifsy see the WhatsApp / SMS delivery per channel (in the opened row, and "Message failed" / "No delivery report" / "No message sent" on the row when something went wrong). Delivery is shown for the **current** link only. Sales (rep and managers) see only how far the outlet got.
+
+✅ Expect: a rep sees only their own redemptions; a manager sees their whole team; amounts appear only after the outlet scratched; no sales login sees delivery status.
 
 ---
 
 ## 6. HO — approve or reject (Approvals)
 
-Sign in as **HO (9000000310)** → **Approvals**.
+Sign in as **HO (9000000310)** → **Approvals**. (An MIS user with the approve right sees the same screen — step 7.)
 
-1. The totals: **Awaiting approval**, **Not in list (awaiting)**, **Approved**, **Rejected**. Below them, tabs to switch between Awaiting / Approved / Rejected / All. (Known: the selected tab is hard to read in Pladis red — fix pending.)
+1. The totals: **Awaiting approval**, **Not in list (awaiting)**, **Approved**, **Rejected**. Below them, tabs to switch between Awaiting / Approved / Rejected / All.
 2. Approve / reject card by card, with a **Remark**. **Approve** is a filled button; **Reject** is outlined in red, so they can't be confused.
 3. Or in bulk: **Approve in bulk with Excel** → download, fill in, **Upload filled Excel** → the preview shows **Rows not applied** and why, before anything is saved.
 
-✅ Expect: two people deciding the same card at once → the second gets "Your decision for card X was NOT saved: …".
+✅ Expect: two people deciding the same card at once → the second gets "Your decision for card X was NOT saved: …". Every decision is recorded under the name of the person who made it.
 
 ---
 
-## 7. Gifsy — pay the outlets (Payments)
+## 7. HO — let an MIS user approve (Approver access)
+
+By default an MIS user is view only. Head office (or Gifsy) can let chosen MIS users approve.
+
+Sign in as **HO (9000000310)** → **Approver access**.
+
+1. The page lists the brand's MIS users: name, masked mobile, and a switch **Can approve scratch cards**.
+2. Turn the switch on → "Allow <name> to approve scratch cards?" → **Allow to approve**. The row then shows "allowed to approve since <date> by <name>".
+3. Turn it off → "Stop <name> approving scratch cards?" → **Stop approving**. "They can no longer approve or reject cards from the moment you confirm (a decision already being saved finishes first). Decisions they already made stay as they are."
+
+**What the MIS user can then do:** open **Approvals**, approve or reject cards one by one, and download and upload the approvals Excel. Approved cards go on to be paid. **Everything else stays view only** — no allocating, redeeming, payments, setup or resending links.
+
+Notes:
+- Only active users can be turned on ("Only active users can be allowed to approve. Gifsy can reactivate them in User Accounts.").
+- If a user is deactivated, removed, or stops being MIS, the right switches off by itself and the row says so. It never comes back on its own.
+- This screen never creates users: "MIS users are created by Gifsy in User Accounts."
+- An MIS user or rep who opens this page sees "Head office chooses who may approve scratch cards. Your role can't change this."
+
+✅ Try: HO turns it on for 9000000311 → sign in as 9000000311 → the **Approvals** tile is first on Home, header says "MIS (view + approvals)" → approve one card. HO turns it off → 9000000311 refreshes → Approvals is gone (an open Approvals page refuses the next decision).
+
+---
+
+## 8. HO, managers, MIS — where did a card go? (Card history)
+
+Menu **Card history**. For HO, Gifsy, MIS (view only) and sales managers with a team. Not for a rep with nobody below them. Two tabs:
+
+**Cards** — one row per card.
+- Search box **Card number, person, outlet ID or ref**; filters **Club** and **Where the card is now** (e.g. "In the campaign pool", "With a team member", "With an outlet (not scratched)", "Scratched — awaiting approval", "Approved — not paid yet", "Rejected", "Paid", "Payment failed") → **Search** / **Clear**.
+- Click a card → its details (**Now**, **Club**, **Held by**, **Outlet**, **Amount**) and its whole story, oldest first, in plain words: "Card created", "Taken back from …", "The outlet opened its link", "The outlet gave its UPI ID", "The outlet scratched the card", "Approved for payment", "Paid to the outlet", and so on.
+
+**All actions** — the old screen's flat list, newest first. Columns **Card · Action · From → To · Performed by · Date & time**. Filter by action (**Every action**, Created, Given, Taken back, Sent to outlet, Scratched, Approved, Rejected, In payment file, Paid, Payment failed, …), person, card, club and dates. Click a card number to open its story.
+
+**Managers see only their own team.** A card that left their team shows "With another team" (or "Outside your team (with a manager above you)"), and its story ends with "Moved to another team" — "What happened to the card after it left your team is not shown." Amounts appear only after the outlet scratched.
+
+✅ Try: as HO, search a card XSR1 redeemed and read its story. Then as the SO above XSR1: the same card is visible; a card of another team is not.
+
+---
+
+## 9. HO / Gifsy — allocate to many people at once (Bulk allocate with Excel)
+
+On **Allocate**, head office and Gifsy see a card **Bulk allocate with Excel** (only while the campaign is live).
+
+1. **Download template**. It has three sheets: **Allocations** (Employee ID, optional name, Club, Number of cards), **How to fill**, and **Clubs**. Delete the example row.
+2. Choose the file under **Filled-in file (.xlsx)** → **Preview**. Nothing moves yet. The preview shows:
+   - "… rows read — N rows to allocate (X cards), N rows rejected … Nothing has moved yet." The preview can be confirmed for a limited time (about an hour).
+   - A table per club: **To allocate**, **In the pool**, **Short by**. If a club asks for more than the pool has, the file can't be confirmed.
+   - **Rejected rows — these will NOT be allocated** (Row, Employee ID, Club, Cards, Why), with **Download rejected rows**.
+   - **Check these names (the rows are allocated by Employee ID)** — a name that doesn't match the record is a warning only.
+   - **Rows that will be allocated**.
+3. Press **Allocate X cards (N rows)** → "Allocate from the pool?" → **Confirm allocation**.
+4. It runs **in the background**: "Allocating in the background… X of N rows done". You can leave the page. At the end: "Done: X cards allocated on N rows". The cards pass down through every level above each person, exactly like allocating one by one.
+5. The full result (every row allocated / not allocated, with the reason) is on **Downloads** (link on the card; step 12).
+
+**Re-upload warnings:**
+- **The same file again** (even re-saved): "This exact file was already allocated to this campaign … Confirming allocates nothing more." Rows already allocated are never allocated twice, unless you tick **Allocate this file again** on purpose (the dialog then says "Allocate this file AGAIN?").
+- **A run that stopped part-way:** preview the same file again — only the rows not yet allocated go.
+- **A changed file** with people who already got cards of that club from a bulk file: an amber warning lists them (**Row, Person, Club, Now, Given before, Last given**) — "They WILL be allocated again if you confirm." Remove those rows if they were already done.
+
+**Refused rows** include: unknown Employee ID, a club that isn't in the campaign, the same person + club on two rows, and **hidden or filtered rows** — "Hidden row (hidden or filtered out in Excel) — unhide it or delete it, then upload again." What you see in Excel is what gets applied.
+
+✅ Try: a 3-row file (one good row, one row with a wrong club, one hidden row) → preview shows 1 to allocate and 2 rejected → confirm → result on Downloads. Upload the same file again → "already allocated" warning.
+
+---
+
+## 10. HO — the outlet list (Outlet list)
+
+Head office menu **Outlet list** — the same screen Gifsy has under Setup → outlets. Pick the campaign, **download the template**, fill it, upload, check the preview, confirm. Nothing is saved before confirm. Below it: **Upload history** and the list of outlets (search by outlet ID, name or mobile).
+
+---
+
+## 11. HO — the team structure (Employee hierarchy)
+
+Head office menu **Employee hierarchy** — "Your sales team structure — who reports to whom." It opens the shared hierarchy page **without the loyalty menus** (Pladis only has scratch cards), with **← Back to scratch cards** at the top. The back arrow also returns to scratch cards. Head office can't open any other admin page this way.
+
+---
+
+## 12. HO — Downloads
+
+Background results (for example the bulk-allocation result, step 9) are on **Downloads**. Head office opens it from the **Downloads** link on the bulk-allocation card. Like the hierarchy page, it opens without the loyalty menus, with **← Back to scratch cards**.
+
+---
+
+## 13. Gifsy — pay the outlets (Payments)
 
 Your Gifsy login → **Payments**.
 
@@ -163,18 +255,52 @@ Your Gifsy login → **Payments**.
 
 ---
 
-## 8. Things to try that should be refused
+## 14. Gifsy — the two Pladis switches
+
+Gifsy console → **Clients** → Pladis India → **Feature Flags**. Under **Scratch cards module** there are two extra switches (shown only while the scratch module is on). Only Gifsy can change them. **Both are OFF everywhere today.** Turn them on only when Pladis asks.
+
+### Hide the tier from reps and outlets
+
+When ON:
+- **ISR / XSR (the lowest sales level)** never sees the club (Classic / Privilege / Elite). Redeem shows one **Cards in hand** total instead of a tile per club, and only **Cards now** (no Club figure). Refusal messages never name a club.
+- **The outlet page** shows no Club row.
+- The system still picks the right club from the cases, as before.
+- SO and above, head office, MIS and Gifsy still see clubs everywhere.
+- Message templates may not use the club variable while it is on.
+
+### Outlet beats + ISR mapping
+
+When ON:
+- **The outlet Excel** gets four more columns: **Beat ID**, **Beat Name**, **ISR ID** (the employee code of the ISR who looks after the outlet; it must be an active ISR) and **New outlet ref**. The outlet list on screen shows **Beat** and **ISR** ("Unmapped" when no ISR).
+- **Redeem, step 1** becomes a searchable list: **Outlet** — "Type outlet ID or name". It shows only outlets this rep may give cards to, each with its beat and a tag: **Your outlet**, **Your team** or **Open to all**.
+- **A mapped outlet** can get cards only from its ISR or their managers. Anyone else gets: "This outlet is mapped to another ISR — only they or their managers can give it cards." Unmapped outlets: anyone in the sales team.
+- **A new outlet:** pick **Not in the list — add a new outlet** → **Add a new outlet** → type **Outlet name** and **Beat name** → **Use this new outlet**. The outlet ID stays blank — head office adds it later. If an ISR adds it, it is mapped to that ISR; if a manager adds it, it is left open to the whole team.
+- **Duplicate refused:** adding a new outlet with the same name and beat as one already in the list gives "This outlet is already in the list — pick it from the search."
+- **In the lists**, an outlet with no ID shows **— (new, no ID yet)**, and the outlet list shows its **New outlet ref**. Head office gives it its real ID by putting that ref in the **New outlet ref** column of the next upload, with the real Outlet ID. A **Possible duplicate outlets** box (**Check now**) lists same-beat outlets with the same or similar names; nothing is blocked.
+
+**Gifsy fixes and the 194R tax (one paragraph):** prizes won by an outlet with no ID are still recorded for 194R straight away, under a temporary reference. When the outlet gets its real ID, its 194R rows move to that ID automatically and the screen lists them under **194R rows moved to the new Outlet IDs**. If a rep added a shop that already exists, Gifsy presses **Same shop as…** on that row, types the **Outlet ID of that shop** and a **Reason**, and presses **Move to that outlet**: its 194R rows move there. If an upload gave the wrong ID, Gifsy presses **Undo wrong ID** (or **Undo same shop**), with a reason, and the rows move back. Rows from an earlier, already-closed financial year keep what was recorded; the platform never redoes TDS already worked out, and says so loudly when it finds such rows.
+
+✅ Try (only after Gifsy turns the switch on for a test): as XSR1, search an outlet mapped to XSR2 → it is not in your list. Add a new outlet with a name + beat → redeem → it shows "— (new, no ID yet)" in the HO outlet list. Add the same name + beat again → refused.
+
+---
+
+## 15. Things to try that should be refused
 
 - Rep redeems with no cards in hand → an amber note to ask the manager to allocate cards before redeeming.
 - Campaign switched OFF → redeem says "This campaign is closed."; the outlet's link says "This campaign is closed", with "Rewards you already scratched will still be processed, and paid if the company approves them."
 - Wrong outlet ID format → "This outlet ID does not match the campaign format."
 - MIS user tries to send a new link → no button.
-- A Pladis user opens `/admin/...` → sent back to scratch **Home**.
+- MIS user without the approve right → no Approvals in the menu or on Home.
+- MIS user or rep opens Approver access → "Head office chooses who may approve scratch cards. Your role can't change this."
+- Bulk allocation file with a hidden row → that row is rejected.
+- With "Outlet beats + ISR mapping" ON: redeem an outlet mapped to another ISR → refused; add a new outlet that is already in the list → refused.
+- A Pladis user opens `/admin/...` (other than Employee hierarchy and Downloads for head office) → sent back to scratch **Home**.
 
 ---
 
 ## Cautions on staging
 
-- Placeholder message templates: link messages most likely won't deliver (step 4). Once Pladis's real templates are in, messages really go out — **only use your own number as an outlet mobile** and don't press **Send a new link** on other test outlets.
+- Placeholder message templates: link messages most likely won't deliver (step 4). Once Pladis's real templates are in, messages really go out — **only use your own number as an outlet mobile** and don't resend on other test outlets.
 - Payments are not real money on staging: no bank is involved; you upload the bank-result Excel yourself.
+- Don't leave either Pladis switch ON after a test unless Pladis asked for it.
 - Scratch cards are on prod but switched off. Nothing you do on staging touches prod.

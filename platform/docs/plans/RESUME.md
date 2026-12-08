@@ -10,8 +10,10 @@
 > [`archive/RESUME-ARCHIVE-2026-11-15.md`](archive/RESUME-ARCHIVE-2026-11-15.md) (the full chronology up to 2026-11-15,
 > incl. the CUTOVER LEDGER #14–#52). **Never trust a SHA written here over `git log` + the serving image (§7).**
 >
-> Last updated: **2026-12-05** (prod = `main` = `develop` = staging = **`1231b8d6`**, the batched release — owner-dispatched
-> + verified 2026-12-05; the Cloudflare download-cache leak is FIXED on prod — §1, §8).
+> Last updated: **2026-12-08** — prod = `main` = **`fb14bdf5`** (released by another session); `develop` = staging = **`fc174e6b`**
+> = prod + the Pladis scratch batch (verified on staging per role 2026-12-08, 6 additive migrations — see the scratch row in §3;
+> PROD-READY from the scratch side, release = fast-forward). §1 table below still shows the 2026-12-05 release history.
+> (2026-12-05: `1231b8d6` batched release; the Cloudflare download-cache leak is FIXED on prod — §1, §8.)
 
 Multi-tenant FMCG **trade-loyalty** platform. Operator **Gifsy**; live clients **Deoleo** (since July 2026) and
 **Bajaj Consumer Care** (go-live November 2026). Backend `api/` (NestJS + Prisma 7 — owns the DB and ALL business logic)
@@ -83,7 +85,7 @@ kept in §4 (owner queue) and §8 (traps).
 | Work | Branch / worktree | State | Read |
 |---|---|---|---|
 | **Hide achievement-only KPIs** (case KPIs BSC / FB1 / FB2 Cases, `KpiDef.achievementOnly`) from sales / partner screens + offers — ⚠️ PLATFORM-WIDE helper, owner-approved | `feat/payout-tracker` (worktree `rel-next5`), **uncommitted** | Built; audit fixes were in progress on 2026-11-27. No commit for it found in git on 2026-12-04 — status unknown, check the worktree | this row |
-| **Scratch cards module** (Pladis `pladisindia`; tenant-scoped, flag `scratchCards`) — Phase 1b | merged into `develop`; worktree `scratch-cards` (`feat/scratch-cards`) | Phase 1a code is on prod (`c9967185`) but dormant (flag off, edge worker NOT deployed). Phase 1b + the 2026-12-04 screen-pass / UI-UX / dual-audit fixes (`3df76022`, migration `20261204100000_scratch_request_keys`) on **staging only** (`develop`), staging-verified 2026-12-04 (request-key retries, 375 px phone layout, flag wording); + outlet page shows what was paid (2026-12-04). Then Pladis UAT (waiting on their inputs) → the batched release (§1) | `SCRATCH-CARD-MODULE-PLAN.md` RESUME row (+ `SCRATCH-RELEASE-NOTES.md` for release) |
+| **Scratch cards module** (Pladis `pladisindia`; tenant-scoped, flag `scratchCards`) — Phase 1b + Pladis batch | merged into `develop`; worktree `scratch-cards` (`feat/scratch-cards`) | Phase 1a + 1b code is on prod (`1231b8d6`, 2026-12-05) but dormant (flag off, edge worker NOT deployed, no Pladis tenant on prod). **2026-12-08: the Pladis batch `fc174e6b` is LIVE ON STAGING and `develop` contains it** (MIS approve right, Card history, head office Outlet list / Employee hierarchy / Downloads, no delivery status for sales, resend by channel, the two Pladis switches, 194R carry-over for no-ID outlets, bulk allocation by Excel). Verified per role on staging: 8/8 PASS. Both Pladis switches OFF everywhere. Prod-ready from the scratch side. **Its prod migrations are additive only (6):** `20261207100000_scratch_approver_grants`, `20261207120000_scratch_card_history_idx`, `20261207140000_scratch_outlet_beats_isr_mapping`, `20261208100000_scratch_outlet_tds_same_as`, `20261208120000_scratch_outlet_name_keys`, `20261208140000_scratch_allocation_bulk_key_unique`. Next: Pladis UAT (waiting on their inputs; guide `platform/docs/SCRATCH-CARD-UAT-GUIDE.md`) → the next batched prod release from `develop` (owner go) | `SCRATCH-CARD-MODULE-PLAN.md` RESUME row (+ `SCRATCH-RELEASE-NOTES.md` for release) |
 | **MSG91 webhook "Add Condition"** (receive only portal reports) | — | Owner deferred 2026-11-19. ⚠️ Can't simply filter on `crqid`: scheme sends and some untracked paths carry none (their reports would be lost). Needs a design. | this row |
 
 Everything listed here on 2026-11-24 (delivery address on the fulfilment sheet etc.) shipped in `fe7900af`; the target
