@@ -28,7 +28,7 @@ const campaign = { id: 'camp1', name: 'Diwali', code: 'DIW', startsAt: '', endsA
 const meOf = (over: Partial<ScratchMe>): ScratchMe =>
   ({
     role: 'CLIENT_ADMIN', kind: 'HO', readOnly: false, seesAmounts: true, canExport: true, sales: null, campaigns: [campaign],
-    nav: { dashboard: true, allocate: true, redeem: false, transactions: true, setup: false, unclaimed: true, reports: true },
+    nav: { dashboard: true, allocate: true, redeem: false, transactions: true, setup: false, unclaimed: true, reports: true, approvals: true, cardHistory: true },
     ...over,
   }) as ScratchMe;
 
@@ -252,11 +252,57 @@ describe('/scratch/approvals', () => {
   it.each([
     ['MIS', 'MIS_USER'],
     ['SALES', 'SALES_ASM'],
-  ])('%s: a plain note, no list call, no buttons', async (kind, role) => {
-    mount(meOf({ kind: kind as ScratchMe['kind'], role }));
+  ])('%s (without the approve right): a plain note, no list call, no buttons', async (kind, role) => {
+    // /me approvals:false for MIS; a SALES user never gets the screen even with a stray approvals:true (kind check).
+    mount(meOf({ kind: kind as ScratchMe['kind'], role, nav: { ...meOf({}).nav, approvals: kind === 'SALES' } }));
     expect(await screen.findByText(/Card approvals are done by head office/)).toBeInTheDocument();
     expect(fetchMock).not.toHaveBeenCalled();
     expect(screen.queryByRole('button', { name: /Approve/ })).not.toBeInTheDocument();
+  });
+
+  it('MIS without the right is told who can turn it on', async () => {
+    mount(meOf({ kind: 'MIS', role: 'MIS_USER', readOnly: true, nav: { ...meOf({}).nav, approvals: false } }));
+    expect(await screen.findByText(/ask head office to turn on “Can approve scratch cards” for you/)).toBeInTheDocument();
+  });
+
+  it('revoked mid-session: a 403 on a card decision closes the dialog, shows the server reason in red, re-reads /me and shows the MIS note (no dead Retry)', async () => {
+    const misMe = meOf({ kind: 'MIS', role: 'MIS_USER', readOnly: true, nav: { ...meOf({}).nav, allocate: false, approvals: true } });
+    const refresh = vi.fn(async () => undefined);
+    fetchMock.mockResolvedValueOnce(json(page([row()])));
+    render(
+      <ScratchMeContext.Provider value={{ status: 'ready', me: misMe, retry: () => undefined, refresh } as never}>
+        <Page />
+      </ScratchMeContext.Provider>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve PL-AAAA2222' }));
+    const reason = 'You are not allowed to approve scratch cards. Head office can turn on “Can approve scratch cards” for you on the Approver access screen.';
+    fetchMock.mockResolvedValueOnce(json(reason, false, 403));
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve card' }));
+    expect(await screen.findByTestId('approvals-forbidden')).toHaveTextContent(reason);
+    expect(refresh).toHaveBeenCalled();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('card-PL-AAAA2222')).not.toBeInTheDocument();
+    expect(screen.getByText(/ask head office to turn on “Can approve scratch cards” for you/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
+  });
+
+  it('revoked mid-session: a 403 on the list itself shows the reason + note, not an error box with Retry', async () => {
+    const misMe = meOf({ kind: 'MIS', role: 'MIS_USER', readOnly: true, nav: { ...meOf({}).nav, approvals: true } });
+    fetchMock.mockResolvedValueOnce(json('You are not allowed to approve scratch cards.', false, 403));
+    mount(misMe);
+    expect(await screen.findByTestId('approvals-forbidden')).toHaveTextContent('You are not allowed to approve scratch cards.');
+    expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
+  });
+
+  it('MIS WITH the approve right (owner 2026-12-07): the same screen — list, Approve / Reject, Excel download + upload', async () => {
+    fetchMock.mockResolvedValue(json(page([row()])));
+    mount(meOf({ kind: 'MIS', role: 'MIS_USER', readOnly: true, nav: { ...meOf({}).nav, allocate: false, approvals: true } }));
+    const card = await screen.findByTestId('card-PL-AAAA2222');
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/scratch/campaigns/camp1/approvals?status=PENDING&limit=50');
+    expect(within(card).getByRole('button', { name: 'Approve PL-AAAA2222' })).toBeEnabled();
+    expect(within(card).getByRole('button', { name: 'Reject PL-AAAA2222' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: /Download Excel/ })).toBeEnabled();
+    expect(screen.getByLabelText('Upload filled Excel')).toBeEnabled();
   });
 
   it('decided rows show who decided, the remark and the approved-message status', async () => {

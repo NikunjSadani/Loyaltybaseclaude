@@ -1,3 +1,4 @@
+import { CLUB_VARIABLE_HIDDEN_MESSAGE, scratchHideTierOn } from '../tier-visibility';
 import { randomBytes } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
@@ -15,6 +16,7 @@ import type {
   ScratchWhatsappKind,
   ScratchWhatsappTemplate,
 } from '../scratch.types';
+import { outletIdDisplay } from '../outlets/outlet-mapping';
 
 /**
  * ScratchMessenger (SCRATCH-CARD-MODULE-DESIGN.md §6) — TENANT-SCOPED. The ONLY place the scratch module sends
@@ -369,8 +371,9 @@ export class ScratchMessengerService {
 
     const settings: ScratchCampaignSettings = isObj(red.campaign.settings) ? (red.campaign.settings as ScratchCampaignSettings) : {};
     const values: Record<ScratchTemplateToken, string> = {
-      outletName: (red.outlet.name ?? '').trim() || red.outlet.outletCode,
-      outletCode: red.outlet.outletCode,
+      outletName: (red.outlet.name ?? '').trim() || outletIdDisplay(red.outlet.outletCode),
+      // Never an empty template variable: a no-ID outlet reads "— (new, no ID yet)".
+      outletCode: outletIdDisplay(red.outlet.outletCode),
       campaignName: red.campaign.name,
       productLabel: (settings.productLabel ?? '').trim(),
       club: red.club.name,
@@ -380,8 +383,12 @@ export class ScratchMessengerService {
       totalAmount: isLink ? '' : formatINR(total),
       link: link ?? '',
     };
+    const hideTier = scratchHideTierOn(client.features);
     const fill = (tokens: ScratchTemplateToken[]): { vals: string[] } | { error: string } => {
       if (isLink && tokens.includes('totalAmount')) return { error: MSG.secretAmount };
+      // "Hide the tier from reps and outlets" (owner 2026-12-07): never send the club name to the outlet — refused
+      // loudly (FAILED with the reason) instead; campaign setup refuses the variable while the switch is ON.
+      if (hideTier && tokens.includes('club')) return { error: CLUB_VARIABLE_HIDDEN_MESSAGE };
       const vals: string[] = [];
       for (const t of tokens) {
         const v = values[t];

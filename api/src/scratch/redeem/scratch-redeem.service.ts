@@ -29,6 +29,26 @@ import { mintLinkToken } from '../public/link-token';
 import { loadScratchLinkPrefix } from '../setup/link-prefix';
 import { ScratchDrawService } from '../draw/draw.service';
 import { LINK_MESSAGE_KINDS, ScratchMessageOutcome, ScratchMessengerService } from './scratch-messenger.service';
+import { carriesCurrentLink } from '../reports/reports.rules';
+import { hidesTierFor, neutralCode, refusalFor, TIER_HIDDEN_ROLE } from '../tier-visibility';
+import { fillOutletKeys } from '../outlets/outlet-keys';
+import {
+  checkBeatName,
+  mappingForNewOutlet,
+  mayRedeemOutlet,
+  newBlankIdOutletKey,
+  OUTLET_MAPPED_TO_ANOTHER_ISR_MESSAGE,
+  OUTLET_ALREADY_IN_LIST_MESSAGE,
+  OUTLET_CHANGED_MESSAGE,
+  PICK_FROM_SEARCH_MESSAGE,
+  coversWholeTenant,
+  outletKeysFor,
+  outletTextKey,
+  outletIdDisplay,
+  outletMappingEnabled,
+  outletMappingEnabledFrom,
+  pendingNewOutletKey,
+} from '../outlets/outlet-mapping';
 import { effectiveDelivery, loadReceiptStates, persistDeliveryFailures, SCRATCH_ACCEPTED_STATUSES, ScratchReceiptState } from './scratch-delivery-status';
 import {
   centsToCases,
@@ -100,6 +120,8 @@ const OUTLET_SELECT = {
   clubId: true,
   cumulativeCases: true,
   cardsIssued: true,
+  beatName: true,
+  mappedSalesUserId: true,
 } satisfies Prisma.ScratchOutletSelect;
 type OutletRow = Prisma.ScratchOutletGetPayload<{ select: typeof OUTLET_SELECT }>;
 
@@ -119,10 +141,13 @@ const RESULT_SELECT = {
   redeemedBySalesUserId: true,
   // For the idempotency same-request check only — never put in the view.
   otpCodeId: true,
-  outlet: { select: { outletCode: true, outletCodeKey: true, name: true, inList: true } },
+  // Only to pick the messages that carried the CURRENT link (carriesCurrentLink) — never put in the view.
+  linkTokenHash: true,
+  outlet: { select: { id: true, outletCode: true, outletCodeKey: true, name: true, inList: true, beatName: true } },
   club: { select: { id: true, name: true } },
   messages: {
-    select: { id: true, kind: true, channel: true, status: true, error: true, createdAt: true, sentAt: true, attemptedAt: true, receiptId: true },
+    // bodyVarsRef: only its linkTokenHash is read (current-link test) — never put in the view.
+    select: { id: true, kind: true, channel: true, status: true, error: true, createdAt: true, sentAt: true, attemptedAt: true, receiptId: true, bodyVarsRef: true },
     orderBy: { createdAt: 'desc' as const },
   },
 } satisfies Prisma.ScratchRedemptionSelect;
@@ -133,12 +158,16 @@ export interface ScratchRedemptionView {
   id: string;
   ref: string;
   createdAt: Date;
+  /** '' for a rep-added outlet with no ID yet ("Outlet beats + ISR mapping") — shown as "— (new, no ID yet)". */
   outletCode: string;
   outletName: string | null;
   inList: boolean;
+  /** Present (true) only for an outlet with no ID yet. */
+  noIdYet?: true;
   /** In FULL — owner decision 2026-11-30 (plan §2, walkthrough #2 F-e): staff see the outlet mobile unmasked. */
   mobile: string;
-  club: { id: string; name: string };
+  /** null when the tier is hidden from this caller (SALES_ISR + "Hide the tier", owner 2026-12-07). */
+  club: { id: string; name: string } | null;
   cardCount: number;
   casesBefore: string;
   casesAfter: string;
@@ -150,9 +179,14 @@ export interface ScratchRedemptionView {
    * the EFFECTIVE delivery status (scratch-delivery-status.ts): SENT = accepted, waiting for the delivery report;
    * NO_REPORT = still no report after 24 h (a problem); SENT_UNTRACKED / SENT_REPORT_GONE = accepted, no report to
    * show; DELIVERED / READ / FAILED come from the delivery receipt (§10A).
+   * null for SALES (owner 2026-12-07: "we dont need to show whatsapp and sms delivery status to the sales team") —
+   * the rep sees only the outlet's progress.
    */
-  delivery: Array<{ channel: Channel; status: string; error: string | null; at: Date; neverSent: boolean; deliveryFailed: boolean }>;
+  delivery: Array<{ channel: Channel; status: string; error: string | null; at: Date; neverSent: boolean; deliveryFailed: boolean }> | null;
 }
+
+/** True for every SALES_* role — they never get WhatsApp / SMS delivery status (owner 2026-12-07). */
+const isSalesRole = (role: string): boolean => (SCRATCH_SALES_ROLES as readonly string[]).includes(role);
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const settingsOf = (raw: unknown): ScratchCampaignSettings => (isObj(raw) ? (raw as ScratchCampaignSettings) : {});
@@ -171,6 +205,16 @@ export class ScratchRedeemService {
     private readonly draw: ScratchDrawService,
     private readonly messenger: ScratchMessengerService,
   ) {}
+
+  /**
+   * "Hide the tier from reps and outlets" (scratch/tier-visibility.ts): true for a SALES_ISR caller on a tenant with
+   * the switch ON — every reply then leaves the club out and refusals never name it. One read, only for SALES_ISR.
+   */
+  private async tierHidden(user: JwtPayload, clientId: string): Promise<boolean> {
+    if (user.role !== TIER_HIDDEN_ROLE) return false;
+    const client = await this.prisma.client.findUnique({ where: { id: clientId }, select: { features: true } });
+    return hidesTierFor(user.role, client?.features);
+  }
 
   // ── shared guards ─────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -220,6 +264,105 @@ export class ScratchRedeemService {
     return { code, key: outletCodeKeyOf(code) };
   }
 
+  /**
+   * Which outlet the request is about. Switch OFF: the typed `outletCode` only (exactly as before). Switch ON
+   * ("Outlet beats + ISR mapping", outlet-mapping.ts): `outletId` (dropdown pick — its stored key, synthetic for a no-ID
+   * outlet), or `newOutletName` + `newOutletBeat` (a NEW outlet with no ID: a stable pending key until it is saved), or
+   * still a typed `outletCode`. Every later step keys on `key` exactly as for a typed ID.
+   */
+  private async targetOf(
+    db: Db,
+    clientId: string,
+    campaignId: string,
+    dto: { outletCode?: string; outletId?: string; newOutletName?: string; newOutletBeat?: string },
+    mapping: boolean,
+  ): Promise<{ code: string; key: string; newOutlet: { name: string; beatName: string } | null; byId: boolean }> {
+    if (mapping && dto.outletId?.trim()) {
+      const o = await db.scratchOutlet.findFirst({ where: { clientId, campaignId, id: dto.outletId.trim() }, select: { outletCode: true, outletCodeKey: true } });
+      if (!o) throw new NotFoundException('Outlet not found in this campaign — search for it again.');
+      return { code: o.outletCode, key: o.outletCodeKey, newOutlet: null, byId: true };
+    }
+    if (mapping && !dto.outletCode?.trim() && (dto.newOutletName?.trim() || dto.newOutletBeat?.trim())) {
+      const n = checkOutletName(dto.newOutletName);
+      if ('error' in n) throw new UnprocessableEntityException(n.error);
+      if (!n.name) throw new BadRequestException('Enter the outlet name.');
+      const b = checkBeatName(dto.newOutletBeat);
+      if ('error' in b) throw new BadRequestException(b.error);
+      return { code: '', key: pendingNewOutletKey(n.name, b.beatName), newOutlet: { name: n.name, beatName: b.beatName }, byId: false };
+    }
+    const { code, key } = this.outletCodeOf(dto.outletCode ?? '');
+    // Re-audit N7: "NOID-…" is the internal 194R reference of a new outlet, never an Outlet ID.
+    if (mapping && /^NOID-/i.test(code)) throw new BadRequestException(PICK_FROM_SEARCH_MESSAGE);
+    return { code, key, newOutlet: null, byId: false };
+  }
+
+  /**
+   * Pre-migration outlet rows get their canonical name keys in their OWN short transaction, before any check reads them
+   * (outlet-keys.ts — never inside the redemption transaction). A no-op once the campaign is filled.
+   */
+  private async ensureKeys(clientId: string, campaignId: string): Promise<void> {
+    await this.prisma.$transaction((tx) => fillOutletKeys(tx, clientId, campaignId), { timeout: 30_000, maxWait: 10_000 });
+  }
+
+  /** The client's "Outlet beats + ISR mapping" switch (uncached read; fails closed). */
+  private mappingOn(db: Db, clientId: string): Promise<boolean> {
+    return outletMappingEnabled(db, clientId);
+  }
+
+  /**
+   * Switch ON: an outlet mapped to an ISR may be redeemed only by that ISR or someone above them (downline built with
+   * removed reps included — outlet-mapping.ts). 403 with the owner's plain refusal. Unmapped / new ⇒ allowed.
+   */
+  /** The caller's reach for the mapped-outlet rule — the tenant's hierarchy is read ONCE per check (audit nit 2026-12-08). */
+  private async reachOf(db: Db, clientId: string, role: string, salesUserId: string) {
+    const edges = await loadSalesHierarchy(db, clientId);
+    const downline = descendantSalesUserIds(salesUserId, edges, { includeDeleted: true });
+    return { downline, wholeTenant: coversWholeTenant(role, downline, edges) };
+  }
+
+  /**
+   * Switch ON — every outlet target is checked the same way at send-OTP, quote and inside the submit transaction
+   * (audit 2026-12-08):
+   *  - a picked outlet (outletId) that is gone / got its ID meanwhile ⇒ 409 "The outlet changed — search again" (never
+   *    created again);
+   *  - a typed outlet ID that is not in the list ⇒ 400 "Pick the outlet from the search, or add it as a new outlet";
+   *  - a NEW outlet whose canonical name key (outletTextKey: NFKC, punctuation / Unicode spaces ignored, any case) is
+   *    already in the campaign under the same beat key — or under NO beat — ⇒ refused: the mapped-to-another-ISR message
+   *    when the caller may not redeem that outlet, else "already in the list — pick it from the search" (closes the "add
+   *    it again as new to dodge the mapping" bypass);
+   *  - a mapped outlet outside the caller's downline ⇒ 403 (head of sales: every outlet).
+   */
+  private async assertMappedTarget(
+    db: Db,
+    a: { clientId: string; campaignId: string; role: string; salesUserId: string; outlet: OutletRow | null; byId: boolean; newOutlet: { name: string; beatName: string } | null },
+  ): Promise<void> {
+    if (a.byId && !a.outlet) throw new ConflictException(OUTLET_CHANGED_MESSAGE);
+    if (!a.byId && !a.newOutlet && !a.outlet) throw new BadRequestException(PICK_FROM_SEARCH_MESSAGE);
+    let reach: { downline: Set<string>; wholeTenant: boolean } | null = null;
+    const mayRedeem = async (o: { mappedSalesUserId: string | null } | null) => {
+      if (!o?.mappedSalesUserId || o.mappedSalesUserId === a.salesUserId) return true;
+      reach ??= await this.reachOf(db, a.clientId, a.role, a.salesUserId);
+      return mayRedeemOutlet({ salesUserId: a.salesUserId, wholeTenant: reach.wholeTenant }, o, reach.downline);
+    };
+    if (a.newOutlet) {
+      const nameKey = outletTextKey(a.newOutlet.name);
+      const beatKey = outletTextKey(a.newOutlet.beatName);
+      if (nameKey) {
+        // Keys of pre-migration rows were filled BEFORE this check, in their own short transaction (ensureKeys).
+        const same = await db.scratchOutlet.findMany({
+          where: { clientId: a.clientId, campaignId: a.campaignId, nameKey, OR: [{ beatKey }, { beatKey: null }, { beatKey: '' }] },
+          select: { id: true, mappedSalesUserId: true },
+          take: 5,
+        });
+        if (Array.isArray(same) && same.length) {
+          for (const o of same) if (!(await mayRedeem(o))) throw new ForbiddenException(OUTLET_MAPPED_TO_ANOTHER_ISR_MESSAGE);
+          throw new ConflictException(OUTLET_ALREADY_IN_LIST_MESSAGE);
+        }
+      }
+    }
+    if (!(await mayRedeem(a.outlet))) throw new ForbiddenException(OUTLET_MAPPED_TO_ANOTHER_ISR_MESSAGE);
+  }
+
   /** OQ-8 — only a NEW outlet (created on the spot, D6) is checked: listed outlets passed the check at upload. */
   private assertFormat(c: CampaignRow, code: string): void {
     let reason: string | null;
@@ -248,13 +391,15 @@ export class ScratchRedeemService {
     }
     const other = await db.scratchOutlet.findFirst({
       where: { clientId, campaignId, outletCodeKey: { not: outletKey }, OR: [{ boundMobile: mobile }, { uploadMobile: mobile }] },
-      select: { outletCode: true, boundMobile: true },
+      select: { outletCode: true, boundMobile: true, name: true },
     });
     if (other) {
+      // A no-ID outlet is named by its name ("— (new, no ID yet) Ravi Kirana"), never by its internal key.
+      const label = other.outletCode ? other.outletCode : `${outletIdDisplay(other.outletCode)}${other.name ? ` ${other.name}` : ''}`;
       throw new ConflictException(
         other.boundMobile === mobile
-          ? `This mobile is already linked to outlet ${other.outletCode} for this campaign — one mobile per outlet.`
-          : `This mobile is the registered mobile of outlet ${other.outletCode} in the outlet list — one mobile per outlet.`,
+          ? `This mobile is already linked to outlet ${label} for this campaign — one mobile per outlet.`
+          : `This mobile is the registered mobile of outlet ${label} in the outlet list — one mobile per outlet.`,
       );
     }
   }
@@ -329,8 +474,11 @@ export class ScratchRedeemService {
       _count: { _all: true },
     });
     const heldBy = new Map(held.map((h) => [h.clubId, h._count._all]));
+    const hideTier = hidesTierFor(user.role, features);
+    const mapping = outletMappingEnabledFrom(features);
     return {
       campaigns: rows.map((c) => {
+        const cardsInHand = c.clubs.reduce((n, k) => n + (heldBy.get(k.id) ?? 0), 0);
         const state = campaignLiveState(c, features);
         let hint: string | null = null;
         try {
@@ -347,13 +495,21 @@ export class ScratchRedeemService {
           live: state === 'LIVE',
           closedReason: state === 'LIVE' ? null : CAMPAIGN_LIVE_MESSAGES[state],
           outletIdHint: hint,
-          clubs: c.clubs.map((k) => ({
-            id: k.id,
-            name: k.name,
-            minCases: centsToCases(toCents(k.minCases)),
-            capPerOutlet: k.capPerOutlet,
-            held: heldBy.get(k.id) ?? 0,
-          })),
+          /** Every card the rep holds in this campaign, all clubs together. */
+          cardsInHand,
+          /** true ⇒ `clubs` is empty: the tier is hidden from this rep (owner 2026-12-07) — show `cardsInHand` only. */
+          tierHidden: hideTier,
+          // "Outlet beats + ISR mapping" ON: the form picks the outlet from the search list (present only when ON).
+          ...(mapping ? { outletMapping: true as const } : {}),
+          clubs: hideTier
+            ? []
+            : c.clubs.map((k) => ({
+                id: k.id,
+                name: k.name,
+                minCases: centsToCases(toCents(k.minCases)),
+                capPerOutlet: k.capPerOutlet,
+                held: heldBy.get(k.id) ?? 0,
+              })),
         };
       }),
     };
@@ -370,9 +526,12 @@ export class ScratchRedeemService {
       throw new ForbiddenException('You hold no cards for this campaign — ask your manager to allocate cards before redeeming.');
     }
     const mobile = this.mobileOf(dto.mobile);
-    const { code, key } = this.outletCodeOf(dto.outletCode);
+    const mapping = await this.mappingOn(this.prisma, clientId);
+    const { code, key, newOutlet, byId } = await this.targetOf(this.prisma, clientId, campaignId, dto, mapping);
+    if (mapping && newOutlet) await this.ensureKeys(clientId, campaignId);
     const outlet = await this.findOutlet(this.prisma, clientId, campaignId, key);
-    if (!outlet) this.assertFormat(c, code);
+    if (mapping) await this.assertMappedTarget(this.prisma, { clientId, campaignId, role: user.role, salesUserId: su.id, outlet, byId, newOutlet });
+    if (!outlet && !newOutlet) this.assertFormat(c, code);
     await this.assertBinding(this.prisma, clientId, campaignId, key, outlet, mobile);
     await this.assertNotStaffMobile(this.prisma, clientId, mobile);
 
@@ -514,7 +673,7 @@ export class ScratchRedeemService {
     const clientId = this.salesClient(user);
     await this.campaign(this.prisma, clientId, campaignId);
     const mobile = this.mobileOf(dto.mobile);
-    const { key } = this.outletCodeOf(dto.outletCode);
+    const { key } = await this.targetOf(this.prisma, clientId, campaignId, dto, await this.mappingOn(this.prisma, clientId));
     const rec = await this.prisma.otpCode.findFirst({
       where: {
         phone: mobile,
@@ -553,11 +712,14 @@ export class ScratchRedeemService {
     await this.assertLive(this.prisma, clientId, c);
     const su = await this.salesUserOf(this.prisma, user, clientId);
     const mobile = this.mobileOf(dto.mobile);
-    const { code, key } = this.outletCodeOf(dto.outletCode);
+    const mapping = await this.mappingOn(this.prisma, clientId);
+    const { code, key, newOutlet, byId } = await this.targetOf(this.prisma, clientId, campaignId, dto, mapping);
     const cases = parseCases(dto.cumulativeCases);
     if ('error' in cases) throw new BadRequestException(cases.error);
+    if (mapping && newOutlet) await this.ensureKeys(clientId, campaignId);
     const outlet = await this.findOutlet(this.prisma, clientId, campaignId, key);
-    if (!outlet) this.assertFormat(c, code);
+    if (mapping) await this.assertMappedTarget(this.prisma, { clientId, campaignId, role: user.role, salesUserId: su.id, outlet, byId, newOutlet });
+    if (!outlet && !newOutlet) this.assertFormat(c, code);
     await this.assertBinding(this.prisma, clientId, campaignId, key, outlet, mobile);
     await this.assertNotStaffMobile(this.prisma, clientId, mobile);
     const e = computeEntitlement({
@@ -566,14 +728,32 @@ export class ScratchRedeemService {
       casesCents: cases.cents,
       mobileIssuedByClub: await this.mobileIssued(this.prisma, clientId, campaignId, mobile),
     });
-    const clubView = e.club ? { id: e.club.id, name: e.club.name, capPerOutlet: e.club.capPerOutlet } : null;
-    if (!e.ok) return { ok: false as const, code: e.code, message: e.message, club: clubView };
+    const hideTier = await this.tierHidden(user, clientId);
+    const clubView = e.club && !hideTier ? { id: e.club.id, name: e.club.name, capPerOutlet: e.club.capPerOutlet } : null;
+    if (!e.ok) return { ok: false as const, code: hideTier ? neutralCode(e.code) : e.code, message: refusalFor(e.code, e.message, hideTier), club: clubView };
     const youHold = await this.heldCount(this.prisma, clientId, campaignId, su.id, e.club.id);
     const short = youHold < e.net;
+    if (hideTier) {
+      // Tier hidden (owner 2026-12-07, audit 2026-12-08): nothing per club — no club, cap, per-club entitlement / holding
+      // or per-mobile count. Only the cards for this outlet now and the rep's TOTAL in hand (all clubs together).
+      return {
+        ok: !short,
+        code: short ? ('NOT_ENOUGH_CARDS' as const) : null,
+        message: short ? refusalFor('NOT_ENOUGH_CARDS', '', true) : null,
+        club: null,
+        cardCount: e.net,
+        limitedBy: e.limitedBy,
+        casesBefore: centsToCases(outlet ? toCents(outlet.cumulativeCases) : 0),
+        casesAfter: centsToCases(cases.cents),
+        cardsInHand: await this.heldCount(this.prisma, clientId, campaignId, su.id),
+      };
+    }
     return {
       ok: !short,
       code: short ? ('NOT_ENOUGH_CARDS' as const) : null,
-      message: short ? `This outlet gets ${e.net} ${e.club.name} card(s) but you hold only ${youHold}. Ask your manager for more cards.` : null,
+      message: short
+        ? refusalFor('NOT_ENOUGH_CARDS', `This outlet gets ${e.net} ${e.club.name} card(s) but you hold only ${youHold}. Ask your manager for more cards.`, hideTier)
+        : null,
       club: clubView,
       cardCount: e.net,
       entitlement: e.entitlement,
@@ -591,17 +771,29 @@ export class ScratchRedeemService {
   async redeem(user: JwtPayload, campaignId: string, dto: ScratchRedeemDto, callerOrigin = '') {
     const clientId = this.salesClient(user);
     const mobile = this.mobileOf(dto.mobile);
-    const { code, key } = this.outletCodeOf(dto.outletCode);
+    const mapping = await this.mappingOn(this.prisma, clientId);
+    const { code, key, newOutlet, byId } = await this.targetOf(this.prisma, clientId, campaignId, dto, mapping);
     const cases = parseCases(dto.cumulativeCases);
     if ('error' in cases) throw new BadRequestException(cases.error);
-    const named = checkOutletName(dto.outletName);
+    const named = checkOutletName(newOutlet ? newOutlet.name : dto.outletName);
     if ('error' in named) throw new UnprocessableEntityException(named.error);
     const typedName = named.name;
-    const same = { outletCodeKey: key, mobile, casesCents: cases.cents, otpRef: dto.otpRef };
+    // A new no-ID outlet is saved under a fresh key — the same request is recognised by the outlet's name + beat.
+    const sameFor = (row: ResultRow) => ({
+      outletCodeKey:
+        newOutlet && !row.outlet.outletCode && row.outlet.name === newOutlet.name && (row.outlet.beatName ?? '') === newOutlet.beatName
+          ? row.outlet.outletCodeKey
+          : key,
+      mobile,
+      casesCents: cases.cents,
+      otpRef: dto.otpRef,
+    });
+    const hideTier = await this.tierHidden(user, clientId);
+    if (mapping && newOutlet) await this.ensureKeys(clientId, campaignId);
 
     // 1. Idempotency fast path — only for the SAME request (audit 2026-11-30: a reused key for different details ⇒ 409).
     const prior = await this.findByKey(clientId, campaignId, user.sub, dto.idempotencyKey);
-    if (prior) return this.replayChecked(prior, same);
+    if (prior) return this.replayChecked(prior, sameFor(prior), hideTier);
 
     const { token, hash } = mintLinkToken();
     const { prefix } = await loadScratchLinkPrefix(this.prisma, clientId, callerOrigin);
@@ -609,7 +801,7 @@ export class ScratchRedeemService {
     let created: { redemptionId: string; messageIds: string[] } | { replayId: string };
     try {
       created = await this.prisma.$transaction(
-        (tx) => this.redeemTx(tx, { user, clientId, campaignId, mobile, code, key, casesCents: cases.cents, typedName, dto, hash }),
+        (tx) => this.redeemTx(tx, { user, clientId, campaignId, mobile, code, key, casesCents: cases.cents, typedName, dto, hash, hideTier, mapping, newOutlet, byId }),
         TX_OPTS,
       );
     } catch (e) {
@@ -617,7 +809,7 @@ export class ScratchRedeemService {
         const target = JSON.stringify(e.meta?.target ?? '');
         if (target.includes('idempotencyKey')) {
           const again = await this.findByKey(clientId, campaignId, user.sub, dto.idempotencyKey);
-          if (again) return this.replayChecked(again, same);
+          if (again) return this.replayChecked(again, sameFor(again), hideTier);
         }
         if (target.includes('otpCodeId')) throw new ConflictException('This OTP was already used for a redemption — verify the outlet mobile again.');
         if (target.includes('boundMobile')) throw new ConflictException('This mobile was just linked to another outlet for this campaign — one mobile per outlet.');
@@ -627,15 +819,14 @@ export class ScratchRedeemService {
     }
     if ('replayId' in created) {
       const r = await this.prisma.scratchRedemption.findFirst({ where: { id: created.replayId, clientId }, select: RESULT_SELECT });
-      return this.replayChecked(r!, same);
+      return this.replayChecked(r!, sameFor(r!), hideTier);
     }
 
     // 11. After commit: send the link messages (never rolls the redemption back).
-    const outcomes = await this.sendLinks(created.messageIds, `${prefix}${token}`);
+    await this.sendLinks(created.messageIds, `${prefix}${token}`);
     const row = await this.prisma.scratchRedemption.findFirst({ where: { id: created.redemptionId, clientId }, select: RESULT_SELECT });
-    const receipts = await this.receiptsOf([row!]);
-    const effective = this.effectiveOutcomes(outcomes, row!, receipts);
-    return { replayed: false, redemption: this.view(row!, receipts), messages: effective, ...this.banner(effective) };
+    // Redeem is SALES-only: no delivery outcome in the reply (owner 2026-12-07) — only the channels the link went to.
+    return { replayed: false, redemption: this.view(row!, null, hideTier), channels: ['WHATSAPP', 'SMS'] as Channel[], deliveryHidden: true as const };
   }
 
   private async redeemTx(
@@ -651,6 +842,14 @@ export class ScratchRedeemService {
       typedName: string | null;
       dto: ScratchRedeemDto;
       hash: string;
+      /** Tier hidden from this rep — refusals never name the club. */
+      hideTier?: boolean;
+      /** "Outlet beats + ISR mapping" switch ON for this client. */
+      mapping?: boolean;
+      /** Switch ON: a NEW outlet with no ID (name + beat), created by this redemption. */
+      newOutlet?: { name: string; beatName: string } | null;
+      /** Switch ON: the outlet was picked by id — if it is gone under the lock, refuse (never create it again). */
+      byId?: boolean;
     },
   ): Promise<{ redemptionId: string; messageIds: string[] } | { replayId: string }> {
     const { user, clientId, campaignId, mobile, key } = a;
@@ -702,7 +901,10 @@ export class ScratchRedeemService {
     await tx.$queryRaw`
       SELECT id FROM scratch_outlets WHERE "campaignId" = ${campaignId} AND "outletCodeKey" = ${key} FOR UPDATE`;
     let outlet = await this.findOutlet(tx, clientId, campaignId, key);
-    if (!outlet) this.assertFormat(c, a.code);
+    if (a.mapping) {
+      await this.assertMappedTarget(tx, { clientId, campaignId, role: user.role, salesUserId: su.id, outlet, byId: a.byId === true, newOutlet: a.newOutlet ?? null });
+    }
+    if (!outlet && !a.newOutlet) this.assertFormat(c, a.code);
     await this.assertBinding(tx, clientId, campaignId, key, outlet, mobile);
     await this.assertNotStaffMobile(tx, clientId, mobile);
 
@@ -713,7 +915,7 @@ export class ScratchRedeemService {
       casesCents: a.casesCents,
       mobileIssuedByClub: await this.mobileIssued(tx, clientId, campaignId, mobile),
     });
-    if (!e.ok) throw new UnprocessableEntityException(e.message);
+    if (!e.ok) throw new UnprocessableEntityException(refusalFor(e.code, e.message, a.hideTier === true));
     const club = e.club;
     const net = e.net;
 
@@ -729,15 +931,28 @@ export class ScratchRedeemService {
       const held = await this.heldCount(tx, clientId, campaignId, su.id, club.id);
       throw new ConflictException(
         held < net
-          ? `This outlet gets ${net} ${club.name} card(s) but you hold only ${held}. Nothing was saved — ask your manager for more cards.`
-          : `Some of your ${club.name} cards are being moved right now. Nothing was saved — try again in a moment.`,
+          ? a.hideTier === true
+            ? `${refusalFor('NOT_ENOUGH_CARDS', '', true)} Nothing was saved.`
+            : `This outlet gets ${net} ${club.name} card(s) but you hold only ${held}. Nothing was saved — ask your manager for more cards.`
+          : refusalFor('CARDS_MOVING', `Some of your ${club.name} cards are being moved right now. Nothing was saved — try again in a moment.`, a.hideTier === true),
       );
     }
     const cardIds = claimed.map((r) => r.id);
 
     // 9. Draw values at link-share (D1′, D2′ — balanced for the rep's zone).
     const zoneKey = await this.draw.resolveZoneKey(tx, clientId, su.id);
-    const drawn = await this.draw.assignValuesToCards(tx, { clientId, campaignId, clubId: club.id, zoneKey, cardIds });
+    const drawn = await this.draw
+      .assignValuesToCards(tx, { clientId, campaignId, clubId: club.id, zoneKey, cardIds })
+      .catch((e: unknown) => {
+        // Tier hidden (audit 2026-12-08): the pool-exhausted refusal names "the club" and carries its id — a tier-hidden
+        // rep gets the same refusal without the club (nothing was saved either way).
+        if (a.hideTier === true && e instanceof ConflictException) {
+          const body = e.getResponse() as { details?: Record<string, unknown> };
+          const { clubId: _clubId, ...details } = body?.details ?? {};
+          throw new ConflictException({ message: 'Your cards could not be given right now — ask your manager to check with Gifsy. Nothing was saved.', details });
+        }
+        throw e;
+      });
 
     // 10. Write: ref, redemption, cards → ISSUED, outlet, outbox, audit.
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`scratch:ref:${campaignId}`}, 0))`;
@@ -749,12 +964,17 @@ export class ScratchRedeemService {
         data: {
           clientId,
           campaignId,
-          outletCode: a.code,
-          outletCodeKey: key,
+          // Switch ON + new outlet: NO ID (blank code, fresh synthetic key — outlet-mapping.ts); identity = its id.
+          outletCode: a.newOutlet ? '' : a.code,
+          outletCodeKey: a.newOutlet ? newBlankIdOutletKey() : key,
           name: a.typedName,
           nameSource: a.typedName ? 'REP' : 'NONE',
           inList: false,
           createdByUserId: user.sub,
+          // Canonical keys on EVERY write, all clients (re-audit S6 — cheap columns, never stale).
+          ...outletKeysFor({ name: a.typedName, ...(a.mapping ? { beatName: a.newOutlet?.beatName ?? null } : {}) }),
+          // Owner 2026-12-08: mapped to the creator only when the creator is an ISR; a manager leaves it unmapped.
+          ...(a.mapping ? { beatName: a.newOutlet?.beatName ?? null, mappedSalesUserId: mappingForNewOutlet(user.role, su.id) } : {}),
         },
         select: OUTLET_SELECT,
       });
@@ -803,7 +1023,7 @@ export class ScratchRedeemService {
         clubId: club.id,
         cumulativeCases: centsToCases(a.casesCents),
         cardsIssued: { increment: net },
-        ...(renameAllowed ? { name: a.typedName, nameSource: 'REP' as const } : {}),
+        ...(renameAllowed ? { name: a.typedName, nameSource: 'REP' as const, ...outletKeysFor({ name: a.typedName }) } : {}),
       },
     });
     const messageIds = await this.writeLinkOutbox(tx, {
@@ -826,7 +1046,9 @@ export class ScratchRedeemService {
         newValues: {
           ref: redemption.ref,
           outletCode: outlet.outletCode,
+          outletId: outlet.id,
           outletInList: outlet.inList,
+          ...(a.newOutlet ? { newOutletNoId: true, beatName: a.newOutlet.beatName, mappedSalesUserId: outlet.mappedSalesUserId } : {}),
           clubId: club.id,
           cardCount: net,
           cardIds,
@@ -950,7 +1172,7 @@ export class ScratchRedeemService {
   }
 
   /** Replay only when the reused key describes the same redemption; otherwise a loud 409 (never a silent replay). */
-  private async replayChecked(row: ResultRow, now: { outletCodeKey: string; mobile: string; casesCents: number; otpRef: string }) {
+  private async replayChecked(row: ResultRow, now: { outletCodeKey: string; mobile: string; casesCents: number; otpRef: string }, hideTier = false) {
     const diff = idempotencyMismatch(
       { outletCodeKey: row.outlet.outletCodeKey, outletMobile: row.outletMobile, casesAfterCents: toCents(row.casesAfter), otpCodeId: row.otpCodeId },
       now,
@@ -960,27 +1182,24 @@ export class ScratchRedeemService {
         `This form was already submitted for redemption ${row.ref} with a different ${diff.join(', ')}. Nothing new was saved — reload the page and start a new redemption.`,
       );
     }
-    return this.replay(row, await this.receiptsOf([row]));
+    return this.replay(row, hideTier);
   }
 
-  private replay(row: ResultRow, receipts: Map<string, ScratchReceiptState>) {
-    const v = this.view(row, receipts);
-    return {
-      replayed: true,
-      redemption: v,
-      messages: v.delivery.map((d) => ({ id: null, kind: 'LINK', channel: d.channel, status: d.status, error: d.error })),
-      ...this.banner(v.delivery),
-    };
+  /** The same-request replay (SALES — redeem is SALES-only): no delivery outcome (owner 2026-12-07). */
+  private replay(row: ResultRow, hideTier = false) {
+    return { replayed: true, redemption: this.view(row, null, hideTier), channels: ['WHATSAPP', 'SMS'] as Channel[], deliveryHidden: true as const };
   }
 
-  private view(r: ResultRow, receipts: Map<string, ScratchReceiptState>): ScratchRedemptionView {
-    const delivery: ScratchRedemptionView['delivery'] = [];
-    for (const ch of ['WHATSAPP', 'SMS'] as const) {
-      const m = r.messages.find((x) => x.channel === ch && LINK_MESSAGE_KINDS.includes(x.kind));
+  /** `receipts` null = a SALES reader: `delivery: null` (no WhatsApp / SMS delivery status, owner 2026-12-07). */
+  private view(r: ResultRow, receipts: Map<string, ScratchReceiptState> | null, hideTier = false): ScratchRedemptionView {
+    const delivery: NonNullable<ScratchRedemptionView['delivery']> | null = receipts ? [] : null;
+    for (const ch of delivery ? (['WHATSAPP', 'SMS'] as const) : []) {
+      // Only a message that carried the CURRENT link — after an SMS-only resend the older WhatsApp message is a dead link.
+      const m = r.messages.find((x) => x.channel === ch && LINK_MESSAGE_KINDS.includes(x.kind) && carriesCurrentLink(x.bodyVarsRef, r.linkTokenHash));
       if (!m) continue;
       const neverSent = m.status === 'QUEUED' && Date.now() - m.createdAt.getTime() > SCRATCH_NEVER_SENT_AFTER_MS;
-      const eff = effectiveDelivery(m, m.receiptId ? receipts.get(m.receiptId) : null);
-      delivery.push({
+      const eff = effectiveDelivery(m, m.receiptId ? receipts!.get(m.receiptId) : null);
+      delivery!.push({
         channel: ch,
         status: neverSent ? 'NEVER_SENT' : eff.status,
         error: neverSent ? 'Never sent (the send step did not finish). Use Resend to send a new link.' : eff.error,
@@ -996,8 +1215,9 @@ export class ScratchRedeemService {
       outletCode: r.outlet.outletCode,
       outletName: r.outlet.name,
       inList: r.outlet.inList,
+      ...(r.outlet.outletCode ? {} : { noIdYet: true as const }),
       mobile: r.outletMobile,
-      club: r.club,
+      club: hideTier ? null : r.club,
       cardCount: r.cardCount,
       casesBefore: centsToCases(toCents(r.casesBefore)),
       casesAfter: centsToCases(toCents(r.casesAfter)),
@@ -1115,9 +1335,14 @@ export class ScratchRedeemService {
     const { prefix } = await loadScratchLinkPrefix(this.prisma, r.clientId, callerOrigin);
     const outcomes = await this.sendLinks(r.messageIds, `${prefix}${r.token}`);
     const row = await this.prisma.scratchRedemption.findFirst({ where: { id: r.redemptionId, clientId: r.clientId }, select: RESULT_SELECT });
+    // SALES: only which channel(s) the new link went to — no delivery outcome (owner 2026-12-07). HO / Gifsy: the
+    // real per-channel outcome.
+    if (isSalesRole(user.role)) {
+      return { redemption: this.view(row!, null, await this.tierHidden(user, r.clientId)), channels, deliveryHidden: true as const };
+    }
     const receipts = await this.receiptsOf([row!]);
     const effective = this.effectiveOutcomes(outcomes, row!, receipts);
-    return { redemption: this.view(row!, receipts), messages: effective, ...this.banner(effective) };
+    return { redemption: this.view(row!, receipts), channels, deliveryHidden: false as const, messages: effective, ...this.banner(effective) };
   }
 
   /** POST /scratch/campaigns/:cid/redemptions/:id/link — Gifsy only: rotates and returns the new link ONCE (M6). */
@@ -1150,7 +1375,8 @@ export class ScratchRedeemService {
       select: RESULT_SELECT,
     });
     const page = rows.slice(0, limit);
-    const receipts = await this.receiptsOf(page);
-    return { items: page.map((r) => this.view(r, receipts)), nextCursor: rows.length > limit ? page[page.length - 1].id : null };
+    // The rep's own list (SALES-only): outlet progress only — no delivery status (owner 2026-12-07).
+    const hideTier = await this.tierHidden(user, clientId);
+    return { items: page.map((r) => this.view(r, null, hideTier)), nextCursor: rows.length > limit ? page[page.length - 1].id : null };
   }
 }

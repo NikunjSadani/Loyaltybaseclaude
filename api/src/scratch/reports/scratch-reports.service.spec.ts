@@ -51,6 +51,7 @@ const redemptionRow = (over: Record<string, any> = {}) => ({
   scratchCompletedAt: null,
   linkIssuedAt: new Date(NOW - 60_000),
   linkSendCount: 1,
+  linkTokenHash: 'h-cur',
   zoneKey: 'NORTH',
   redeemedBySalesUser: { id: 'su-R', employeeCode: 'E9', deletedAt: new Date(NOW - 1000), user: { name: 'Removed Rep' }, hierarchyLevel: { code: 'XSR', name: 'XSR' } },
   outlet: { outletCode: '123456', name: 'Sharma Stores', inList: false },
@@ -60,15 +61,16 @@ const redemptionRow = (over: Record<string, any> = {}) => ({
     { id: 'c2', cardNumber: 'PL-BBBBBBBB', slot: 2, amountPaise: 777_700n, revealedAt: null, approvalStatus: 'PENDING', payoutStatus: 'NONE' },
   ],
   messages: [
-    { kind: 'LINK', channel: 'WHATSAPP', status: 'SENT', error: null, createdAt: new Date(NOW - 60_000), sentAt: new Date(NOW - 59_000), attemptedAt: new Date(NOW - 60_000) },
-    { kind: 'LINK', channel: 'SMS', status: 'FAILED', error: 'DLT refused', createdAt: new Date(NOW - 60_000), sentAt: null, attemptedAt: new Date(NOW - 60_000) },
+    { kind: 'LINK', bodyVarsRef: { linkTokenHash: 'h-cur' }, channel: 'WHATSAPP', status: 'SENT', error: null, createdAt: new Date(NOW - 60_000), sentAt: new Date(NOW - 59_000), attemptedAt: new Date(NOW - 60_000) },
+    { kind: 'LINK', bodyVarsRef: { linkTokenHash: 'h-cur' }, channel: 'SMS', status: 'FAILED', error: 'DLT refused', createdAt: new Date(NOW - 60_000), sentAt: null, attemptedAt: new Date(NOW - 60_000) },
   ],
   ...over,
 });
 
 function makePrisma(opts: { count?: number; rows?: any[]; staff?: any[] } = {}) {
   const p: any = {
-    user: { findMany: jest.fn(async () => opts.staff ?? []) },
+    user: { findMany: jest.fn(async () => opts.staff ?? []), findFirst: jest.fn(async () => null) },
+    scratchApproverGrant: { findFirst: jest.fn(async () => null) },
     salesUser: {
       findFirst: jest.fn(async ({ where }: any) => {
         const id = ME[where.userId];
@@ -77,6 +79,8 @@ function makePrisma(opts: { count?: number; rows?: any[]; staff?: any[] } = {}) 
       }),
       findMany: jest.fn(async ({ where }: any) => (where.clientId === T ? EDGES.map((e) => ({ ...e, zone: null })) : [])),
     },
+    // Gifsy hand-over lookup (receiptsFor): no ROTATE tokens unless a test says so.
+    scratchLinkToken: { findMany: jest.fn(async () => []) },
     scratchCampaign: {
       findFirst: jest.fn(async ({ where }: any) => (where.id === CAMPAIGN.id && where.clientId === T ? CAMPAIGN : null)),
       findMany: jest.fn(async () => [{ ...CAMPAIGN, clubs: [{ id: 'club1', name: 'Gold', sortOrder: 1 }] }]),
@@ -99,7 +103,7 @@ function makePrisma(opts: { count?: number; rows?: any[]; staff?: any[] } = {}) 
   return p;
 }
 
-const allocation = (total = 0) => ({ removedHolders: jest.fn(async () => ({ total, byClub: [], rows: [] })) });
+const allocation = (total = 0) => ({ removedHoldersInternal: jest.fn(async () => ({ total, byClub: [], rows: [] })) });
 const svcOf = (p = makePrisma()) => new ScratchReportsService(p, allocation() as any);
 
 describe('masking proof (D1′ scope) — transactions list', () => {
@@ -118,6 +122,25 @@ describe('masking proof (D1′ scope) — transactions list', () => {
     expect(p.scratchRedemption.findMany.mock.calls[0][0].select.totalAmountPaise).toBeUndefined();
   });
 
+  it.each(['SALES_ISR', 'SALES_ASM', 'SALES_STATE_HEAD', 'SALES_HO'])(
+    '%s never receives WhatsApp / SMS delivery status — list and export (owner 2026-12-07)',
+    async (role) => {
+      const p = makePrisma();
+      const out = await svcOf(p).redemptions(u(role), 'camp1', {});
+      expect(out.items[0].delivery).toBeNull();
+      expect(out.items[0].deliveryProblem).toBeNull();
+      expect(JSON.stringify(out)).not.toMatch(/DLT refused|"status":"(SENT|FAILED)"|WHATSAPP|"SMS"/);
+      // the dashboard deep link `?delivery=problem` is refused for SALES — never silently ignored
+      await expect(svcOf(makePrisma()).redemptions(u(role), 'camp1', { delivery: 'problem' })).rejects.toThrow('Delivery status is shown to head office, Gifsy and MIS only.');
+    },
+  );
+
+  it('SALES (ZNM) export: no delivery in any row', async () => {
+    const out = await svcOf(makePrisma()).exportRedemptions(u('SALES_STATE_HEAD'), 'camp1', {});
+    expect(out.items.every((r: any) => r.delivery === null && r.deliveryProblem === null)).toBe(true);
+    expect(JSON.stringify(out)).not.toContain('DLT refused');
+  });
+
   it.each([['CLIENT_ADMIN', {}], ['MIS_USER', {}], ['GIFSY_ADMIN', { assumed: true }]] as const)('%s sees every amount and the total', async (role, extra) => {
     const out = await svcOf().redemptions(u(role, extra), 'camp1', {});
     expect(out.seesAmounts).toBe(true);
@@ -130,12 +153,12 @@ describe('masking proof (D1′ scope) — transactions list', () => {
     expect(row.inList).toBe(false);
     expect(row.redeemedBy).toMatchObject({ name: 'Removed Rep', removed: true });
     expect(row.deliveryProblem).toBe(true);
-    expect(row.delivery.find((d: any) => d.channel === 'SMS')).toMatchObject({ status: 'FAILED', error: 'DLT refused', problem: true });
+    expect(row.delivery!.find((d: any) => d.channel === 'SMS')).toMatchObject({ status: 'FAILED', error: 'DLT refused', problem: true });
   });
 
   it('delivery status comes from the delivery receipts — ONE batched, tenant-scoped read for the whole page (§10A)', async () => {
     const msg = (channel: string, receiptId: string) => ({
-      kind: 'LINK', channel, status: 'SENT', error: null, createdAt: new Date(NOW - 60_000), sentAt: new Date(NOW - 59_000), attemptedAt: new Date(NOW - 60_000), receiptId,
+      kind: 'LINK', bodyVarsRef: { linkTokenHash: 'h-cur' }, channel, status: 'SENT', error: null, createdAt: new Date(NOW - 60_000), sentAt: new Date(NOW - 59_000), attemptedAt: new Date(NOW - 60_000), receiptId,
     });
     const rows = [
       redemptionRow({ id: 'r1', messages: [msg('WHATSAPP', 'rc-w1'), msg('SMS', 'rc-s1')] }),
@@ -158,7 +181,7 @@ describe('masking proof (D1′ scope) — transactions list', () => {
       expect.objectContaining({ channel: 'SMS', status: 'FAILED', error: 'Not delivered: Number blocked', deliveryFailed: true, problem: true }),
     ]);
     expect(a.deliveryProblem).toBe(true);
-    expect(b.delivery[0]).toMatchObject({ status: 'SENT', problem: false });
+    expect(b.delivery![0]).toMatchObject({ status: 'SENT', problem: false });
     expect(b.deliveryProblem).toBe(false);
   });
 
@@ -170,6 +193,23 @@ describe('masking proof (D1′ scope) — transactions list', () => {
     expect(sql).toContain('LEFT JOIN message_delivery_receipts d ON d.id = m."receiptId" AND d."clientId" = ?');
     expect(sql).toContain(`t.status = 'SENT' AND t."receiptStatus" = 'FAILED'`);
     expect(call.slice(1)).toContain(T);
+  });
+
+  it('current link only (owner 2026-12-07 — resend on one channel): the row ignores the other channel’s OLD-link message', async () => {
+    const old = { kind: 'LINK', bodyVarsRef: { linkTokenHash: 'h-old' }, channel: 'WHATSAPP', status: 'SENT', error: null, createdAt: new Date(NOW - 600_000), sentAt: new Date(NOW - 599_000), attemptedAt: null, receiptId: null };
+    const fresh = { kind: 'LINK_RESEND', bodyVarsRef: { linkTokenHash: 'h-cur' }, channel: 'SMS', status: 'SENT', error: null, createdAt: new Date(NOW - 5_000), sentAt: new Date(NOW - 4_000), attemptedAt: null, receiptId: null };
+    const p = makePrisma({ rows: [redemptionRow({ messages: [fresh, old] })] });
+    const row = (await svcOf(p).redemptions(u('CLIENT_ADMIN'), 'camp1', {})).items[0];
+    expect(row.delivery).toEqual([expect.objectContaining({ channel: 'SMS', status: 'SENT_UNTRACKED', problem: false })]);
+    expect(JSON.stringify(row)).not.toMatch(/h-cur|h-old|linkTokenHash|bodyVarsRef/); // the hash never leaves the server
+  });
+
+  it('the "delivery problem" filter (and the missing-channel check) look only at messages of the CURRENT link', async () => {
+    const p = makePrisma();
+    await svcOf(p).redemptions(u('CLIENT_ADMIN'), 'camp1', { delivery: 'problem' });
+    const sql = p.$queryRaw.mock.calls.find((c: any[]) => c[0].join('?').includes('DISTINCT ON'))[0].join('?');
+    expect(sql).toContain('JOIN scratch_redemptions r ON r.id = m."redemptionId" AND r."clientId" = ?');
+    expect(sql).toContain(`AND m."bodyVarsRef"->>'linkTokenHash' = r."linkTokenHash"`);
   });
 
   it('the "delivery problem" filter also catches a link with NO delivery report after 24 h (same rule as the row)', async () => {
@@ -189,7 +229,7 @@ describe('masking proof (D1′ scope) — transactions list', () => {
     const rows = [
       redemptionRow({
         id: 'r1',
-        messages: [{ id: 'm-s1', kind: 'LINK', channel: 'SMS', status: 'SENT', error: null, createdAt: new Date(NOW - 60_000), sentAt: new Date(NOW - 59_000), attemptedAt: null, receiptId: 'rc-s1' }],
+        messages: [{ id: 'm-s1', kind: 'LINK', bodyVarsRef: { linkTokenHash: 'h-cur' }, channel: 'SMS', status: 'SENT', error: null, createdAt: new Date(NOW - 60_000), sentAt: new Date(NOW - 59_000), attemptedAt: null, receiptId: 'rc-s1' }],
       }),
     ];
     const p = makePrisma({ rows });
@@ -200,7 +240,7 @@ describe('masking proof (D1′ scope) — transactions list', () => {
       where: { clientId: T, id: { in: ['m-s1'] }, status: 'SENT' },
       data: { status: 'FAILED', error: 'Not delivered: Number blocked' },
     });
-    expect(out.items[0].delivery[0]).toMatchObject({ status: 'FAILED', deliveryFailed: true, problem: true });
+    expect(out.items[0].delivery![0]).toMatchObject({ status: 'FAILED', deliveryFailed: true, problem: true });
   });
 
   // Owner decision 2026-11-30 (plan §2): staff screens + exports show the outlet mobile IN FULL to every staff role.
@@ -290,7 +330,7 @@ describe('Excel export (OQ-19: SALES only at ZNM / NSM; masked)', () => {
 describe('GET /me', () => {
   it('SALES with a team: Allocate + Redeem, no Setup; held per club; export only for ZNM', async () => {
     const z = await svcOf().me(u('SALES_STATE_HEAD'));
-    expect(z.nav).toEqual({ dashboard: true, allocate: true, redeem: true, transactions: true, setup: false, reports: true, unclaimed: true });
+    expect(z.nav).toEqual({ dashboard: true, allocate: true, redeem: true, transactions: true, setup: false, reports: true, unclaimed: true, approvals: false, cardHistory: true });
     expect(z).toMatchObject({ kind: 'SALES', seesAmounts: false, canExport: true, readOnly: false });
     expect(z.sales).toMatchObject({ levelCode: 'ZNM', hasTeam: true });
     expect(z.campaigns[0]).toMatchObject({ id: 'camp1', live: true, liveState: 'LIVE' });
@@ -301,23 +341,60 @@ describe('GET /me', () => {
     expect(x.nav.allocate).toBe(false);
     expect(x.nav.reports).toBe(false); // OQ-19: no Excel for an ISR ⇒ no Reports menu
     expect(x.nav.unclaimed).toBe(true);
+    expect(x.nav.cardHistory).toBe(false); // nobody below ⇒ no Card history item (no dead end)
     expect(x.sales?.hasTeam).toBe(false);
     expect((await svcOf().me(u('SALES_ASM'))).canExport).toBe(false);
   });
   it('HO / Gifsy / MIS', async () => {
-    expect((await svcOf().me(u('CLIENT_ADMIN'))).nav).toEqual({ dashboard: true, allocate: true, redeem: false, transactions: true, setup: false, reports: true, unclaimed: true });
-    expect((await svcOf().me(u('GIFSY_ADMIN', { assumed: true }))).nav.setup).toBe(true);
+    expect((await svcOf().me(u('CLIENT_ADMIN'))).nav).toEqual({ dashboard: true, allocate: true, redeem: false, transactions: true, setup: false, reports: true, unclaimed: true, approvals: true, cardHistory: true });
+    expect((await svcOf().me(u('GIFSY_ADMIN', { assumed: true }))).nav).toMatchObject({ setup: true, approvals: true });
     const mis = await svcOf().me(u('MIS_USER'));
     expect(mis).toMatchObject({ readOnly: true, seesAmounts: true, canExport: true });
-    expect(mis.nav).toEqual({ dashboard: true, allocate: false, redeem: false, transactions: true, setup: false, reports: true, unclaimed: true });
+    expect(mis.nav).toEqual({ dashboard: true, allocate: false, redeem: false, transactions: true, setup: false, reports: true, unclaimed: true, approvals: false, cardHistory: true });
     expect(mis.campaigns[0].clubs[0]).toEqual({ id: 'club1', name: 'Gold', sortOrder: 1 });
   });
   it('a SALES login with no profile is refused loudly', async () => {
     await expect(svcOf().me(u('SALES_SO'))).rejects.toThrow(/profile was not found/);
   });
+  it('MIS with a live approver grant (owner 2026-12-07): Approvals only — still read-only everywhere else', async () => {
+    const p = makePrisma();
+    p.scratchApproverGrant.findFirst.mockImplementation(async ({ where }: any) =>
+      where.clientId === T && where.userId === 'u-MIS_USER' && where.revokedAt === null ? { id: 'g1' } : null,
+    );
+    p.user.findFirst.mockImplementation(async ({ where }: any) =>
+      where.id === 'u-MIS_USER' ? { id: 'u-MIS_USER', clientId: T, role: 'MIS_USER', status: 'ACTIVE', deletedAt: null } : null,
+    );
+    const mis = await svcOf(p).me(u('MIS_USER'));
+    expect(mis.nav).toEqual({ dashboard: true, allocate: false, redeem: false, transactions: true, setup: false, reports: true, unclaimed: true, approvals: true, cardHistory: true });
+    expect(mis.readOnly).toBe(true);
+    // the grant is looked up for THIS tenant + THIS user only
+    expect(p.scratchApproverGrant.findFirst.mock.calls[0][0].where).toEqual({ clientId: T, userId: 'u-MIS_USER', revokedAt: null });
+    // another tenant's MIS user with the same id gets nothing
+    expect((await svcOf(p).me(u('MIS_USER', { clientId: 'other' }))).nav.approvals).toBe(false);
+    // the user was DEACTIVATED since: no Approvals, and the grant is turned off automatically (audited) — never revived
+    p.user.findFirst.mockImplementation(async () => ({ id: 'u-MIS_USER', clientId: T, role: 'MIS_USER', status: 'INACTIVE', deletedAt: null }));
+    p.$queryRaw.mockResolvedValueOnce([{ id: 'g1' }]);
+    expect((await svcOf(p).me(u('MIS_USER'))).nav.approvals).toBe(false);
+    expect(p.auditLog.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ actorId: null, entityType: 'ScratchApproverGrant', metadata: { clientId: T, automatic: true, reason: 'USER_DEACTIVATED' } }),
+    });
+    // SALES / HO never consult the grant table
+    p.scratchApproverGrant.findFirst.mockClear();
+    await svcOf(p).me(u('CLIENT_ADMIN'));
+    expect(p.scratchApproverGrant.findFirst).not.toHaveBeenCalled();
+  });
 });
 
 describe('dashboard', () => {
+  it('LINK message counters are about the CURRENT link only (other kinds unaffected)', async () => {
+    const p = makePrisma();
+    p.$queryRaw = jest.fn(async () => []);
+    await new ScratchReportsService(p, allocation(0) as any).dashboard(u('CLIENT_ADMIN'), 'camp1');
+    const call = p.$queryRaw.mock.calls.find((c: any[]) => c[0].join('?').includes("THEN 'LINK' ELSE"));
+    expect(call).toBeDefined();
+    expect(call[0].join('?')).toContain(`AND (m.kind::text NOT IN ('LINK', 'LINK_RESEND') OR m."bodyVarsRef"->>'linkTokenHash' = r."linkTokenHash")`);
+  });
+
   it('SALES: no created / pool / issued value / UNZONED / OTP figures; removed-holders tile from W4', async () => {
     const p = makePrisma();
     p.$queryRaw = jest.fn(async () => []);
@@ -325,9 +402,13 @@ describe('dashboard', () => {
     const d = await new ScratchReportsService(p, alloc as any).dashboard(u('SALES_ASM'), 'camp1');
     expect(d.clubs[0]).toMatchObject({ created: null, inPool: null, issuedValuePaise: null });
     expect(d.zones).toBeNull();
-    expect(d.messages.otpFailed).toBeNull();
+    // owner 2026-12-07: no WhatsApp / SMS delivery status for the sales team — no message counters at all, and the
+    // message queries never run for them
+    expect(d.messages).toBeNull();
+    expect(p.$queryRaw.mock.calls.some((c: any[]) => c[0].join('?').includes('scratch_messages'))).toBe(false);
+    expect(JSON.stringify(d)).not.toMatch(/deliveryFailed|noReport|byChannel/);
     expect(d.removedHolders.total).toBe(4);
-    expect(alloc.removedHolders).toHaveBeenCalledWith(expect.objectContaining({ role: 'SALES_ASM' }), 'camp1');
+    expect(alloc.removedHoldersInternal).toHaveBeenCalledWith(expect.objectContaining({ role: 'SALES_ASM' }), 'camp1');
     expect(d.notInList).toEqual({ redemptions: 1, outlets: 1 });
     expect(d.redemptions).toMatchObject({ total: 1, pendingLinks: 1 });
   });
@@ -337,8 +418,8 @@ describe('dashboard', () => {
       const sql = strings.join('?');
       if (sql.includes('AS created')) return [{ clubId: 'club1', created: 10, inPool: 4, held: 3, issued: 3, revealed: 1, issuedPaise: '30000', revealedPaise: '5000' }];
       if (sql.includes('DISTINCT ON')) return [
-        { kind: 'LINK', channel: 'SMS', status: 'FAILED', createdAt: new Date(NOW) },
-        { kind: 'LINK', channel: 'WHATSAPP', status: 'QUEUED', createdAt: new Date(NOW - 600_000) },
+        { kind: 'LINK', bodyVarsRef: { linkTokenHash: 'h-cur' }, channel: 'SMS', status: 'FAILED', createdAt: new Date(NOW) },
+        { kind: 'LINK', bodyVarsRef: { linkTokenHash: 'h-cur' }, channel: 'WHATSAPP', status: 'QUEUED', createdAt: new Date(NOW - 600_000) },
       ];
       if (sql.includes('BOOL_OR')) return [{ pending: 2, approved: 0, settled: 0, paid: 0, approvalNotified: false, creditedNotified: false }];
       if (sql.includes('audit_logs')) return [{ n: 2 }];
@@ -353,22 +434,22 @@ describe('dashboard', () => {
     const b = await svcOf(p).dashboard(u('CLIENT_ADMIN', { clientId: 'bajaj' }), 'camp1');
     expect(b.zones?.zoneLevelLabel).toBe('ZH');
     expect(d.messages).toMatchObject({ failed: 1, neverSent: 1, waiting: { total: 1, approval: 1, approvalCards: 2 } });
-    expect(d.messages.otpFailed).toBe(0);
+    expect(d.messages!.otpFailed).toBe(0);
   });
   it('message counters use the delivery receipt (LEFT JOIN, tenant-scoped): delivered vs waiting vs NOT delivered', async () => {
     const p = makePrisma();
     p.$queryRaw = jest.fn(async (strings: TemplateStringsArray) => {
       const sql = strings.join('?');
       if (sql.includes('DISTINCT ON')) return [
-        { kind: 'LINK', channel: 'WHATSAPP', status: 'SENT', createdAt: new Date(NOW), receiptId: 'a', receiptStatus: 'DELIVERED' },
-        { kind: 'LINK', channel: 'SMS', status: 'SENT', createdAt: new Date(NOW), receiptId: 'b', receiptStatus: 'FAILED' },
+        { kind: 'LINK', bodyVarsRef: { linkTokenHash: 'h-cur' }, channel: 'WHATSAPP', status: 'SENT', createdAt: new Date(NOW), receiptId: 'a', receiptStatus: 'DELIVERED' },
+        { kind: 'LINK', bodyVarsRef: { linkTokenHash: 'h-cur' }, channel: 'SMS', status: 'SENT', createdAt: new Date(NOW), receiptId: 'b', receiptStatus: 'FAILED' },
         { kind: 'AMOUNT_REVEALED', channel: 'WHATSAPP', status: 'SENT', createdAt: new Date(NOW), receiptId: 'c', receiptStatus: 'SENT' },
       ];
       return [];
     });
     const d = await svcOf(p).dashboard(u('CLIENT_ADMIN'), 'camp1');
     expect(d.messages).toMatchObject({ delivered: 1, sent: 1, failed: 1, deliveryFailed: 1 });
-    expect(d.messages.byChannel.SMS).toMatchObject({ failed: 1, deliveryFailed: 1 });
+    expect(d.messages!.byChannel.SMS).toMatchObject({ failed: 1, deliveryFailed: 1 });
     const sql = (p.$queryRaw.mock.calls.find((c: any[]) => c[0].join('?').includes('DISTINCT ON')) as any[])[0].join('?');
     expect(sql).toContain('LEFT JOIN message_delivery_receipts d ON d.id = m."receiptId" AND d."clientId" = ?');
   });
@@ -379,8 +460,8 @@ describe('dashboard', () => {
     p.$queryRaw = jest.fn(async (strings: TemplateStringsArray) => {
       const sql = strings.join('?');
       if (sql.includes('DISTINCT ON')) return [
-        { id: 'm1', kind: 'LINK', channel: 'SMS', status: 'SENT', error: null, createdAt: new Date(NOW), sentAt: new Date(NOW), receiptId: 'b', receiptStatus: 'FAILED', receiptFailureReason: 'Number blocked' },
-        { id: 'm2', kind: 'LINK', channel: 'WHATSAPP', status: 'SENT', error: null, createdAt: old, sentAt: old, receiptId: 'c', receiptStatus: 'SENT', receiptFailureReason: null },
+        { id: 'm1', kind: 'LINK', bodyVarsRef: { linkTokenHash: 'h-cur' }, channel: 'SMS', status: 'SENT', error: null, createdAt: new Date(NOW), sentAt: new Date(NOW), receiptId: 'b', receiptStatus: 'FAILED', receiptFailureReason: 'Number blocked' },
+        { id: 'm2', kind: 'LINK', bodyVarsRef: { linkTokenHash: 'h-cur' }, channel: 'WHATSAPP', status: 'SENT', error: null, createdAt: old, sentAt: old, receiptId: 'c', receiptStatus: 'SENT', receiptFailureReason: null },
         { id: 'm3', kind: 'APPROVED', channel: 'WHATSAPP', status: 'FAILED', error: 'Not delivered: x', createdAt: new Date(NOW), sentAt: null, receiptId: 'gone', receiptStatus: null, receiptFailureReason: null },
         { id: 'm4', kind: 'CREDITED', channel: 'WHATSAPP', status: 'SENT', error: null, createdAt: new Date(NOW), sentAt: new Date(NOW), receiptId: null, receiptStatus: null, receiptFailureReason: null },
       ];
@@ -393,8 +474,8 @@ describe('dashboard', () => {
       data: { status: 'FAILED', error: 'Not delivered: Number blocked' },
     });
     expect(d.messages).toMatchObject({ failed: 2, deliveryFailed: 2, noReport: 1, untracked: 1 });
-    expect(d.messages.link).toMatchObject({ failed: 1, deliveryFailed: 1, noReport: 1 });
-    expect(d.messages.other).toMatchObject({ failed: 1, deliveryFailed: 1, untracked: 1 });
+    expect(d.messages!.link).toMatchObject({ failed: 1, deliveryFailed: 1, noReport: 1 });
+    expect(d.messages!.other).toMatchObject({ failed: 1, deliveryFailed: 1, untracked: 1 });
   });
 });
 
@@ -579,5 +660,118 @@ describe('self-dealing flags (audit 2026-11-30) — HO / Gifsy / MIS only', () =
     });
     const s2 = await svcOf(makePrisma({ rows: risky(), staff })).dashboard(u('SALES_HO'), 'camp1');
     expect(s2.needsAttention.selfDealing).toBeNull();
+  });
+});
+
+// ── "Hide the tier from reps and outlets" (owner 2026-12-07, tenant-scoped) ──
+describe('hide the tier (SALES_ISR + scratchHideTier ON)', () => {
+  const withFeatures = (features: Record<string, unknown>) => {
+    const p = makePrisma();
+    p.client.findUnique = jest.fn(async () => ({ features: { scratchCards: true, ...features }, status: 'ACTIVE' }));
+    return p;
+  };
+  const ON = { scratchHideTier: true };
+
+  it('/me: ISR + ON ⇒ no clubs, one cards-in-hand total, tierHidden, no Allocate / Card history; SO and ISR (OFF) unchanged', async () => {
+    const isr = await svcOf(withFeatures(ON)).me(u('SALES_ISR'));
+    expect(isr.tierHidden).toBe(true);
+    expect(isr.campaigns[0].clubs).toEqual([]);
+    expect(isr.campaigns[0]).toMatchObject({ cardsInHand: 3 });
+    expect(isr.nav).toMatchObject({ allocate: false, cardHistory: false });
+    expect(JSON.stringify(isr)).not.toMatch(/Gold|club1/);
+    const so = await svcOf(withFeatures(ON)).me(u('SALES_ASM'));
+    expect(so.tierHidden).toBe(false);
+    expect(so.campaigns[0].clubs).toEqual([expect.objectContaining({ name: 'Gold' })]);
+    const off = await svcOf(withFeatures({})).me(u('SALES_ISR'));
+    expect(off.tierHidden).toBe(false);
+    expect(off.campaigns[0].clubs).toHaveLength(1);
+  });
+
+  it('transactions: ISR + ON ⇒ club null on every row; a club filter is refused (never silently ignored); HO unchanged', async () => {
+    const out = await svcOf(withFeatures(ON)).redemptions(u('SALES_ISR'), 'camp1', {});
+    expect(out.items[0].club).toBeNull();
+    expect(JSON.stringify(out)).not.toMatch(/Gold|club1/);
+    await expect(svcOf(withFeatures(ON)).redemptions(u('SALES_ISR'), 'camp1', { clubId: 'club1' })).rejects.toThrow('Card tiers are not shown on your login');
+    const ho = await svcOf(withFeatures(ON)).redemptions(u('CLIENT_ADMIN'), 'camp1', { clubId: 'club1' });
+    expect(ho.items[0].club).toEqual({ id: 'club1', name: 'Gold' });
+  });
+
+  it('dashboard: ISR + ON ⇒ ONE combined "All cards" row (sums), removed holders without clubs', async () => {
+    const p = withFeatures(ON);
+    p.$queryRaw = jest.fn(async () => []);
+    p.scratchClub.findMany = jest.fn(async () => [{ id: 'club1', name: 'Gold', sortOrder: 1 }, { id: 'club2', name: 'Elite', sortOrder: 2 }]);
+    const alloc = {
+      removedHoldersInternal: jest.fn(async () => ({
+        total: 5,
+        byClub: [{ clubId: 'club1', clubName: 'Gold', count: 2 }, { clubId: 'club2', clubName: 'Elite', count: 3 }],
+        rows: [
+          { salesUserId: 's', name: 'R', employeeCode: null, clubId: 'club1', clubName: 'Gold', count: 2 },
+          { salesUserId: 's', name: 'R', employeeCode: null, clubId: 'club2', clubName: 'Elite', count: 3 },
+        ],
+      })),
+    };
+    const d = await new ScratchReportsService(p, alloc as any).dashboard(u('SALES_ISR'), 'camp1');
+    expect(d.clubs).toEqual([expect.objectContaining({ id: 'ALL', name: 'All cards', created: null, inPool: null, issuedValuePaise: null })]);
+    // ONE row per holder, clubs merged (audit 2026-12-08)
+    expect(d.removedHolders).toMatchObject({ total: 5, byClub: [], rows: [expect.objectContaining({ salesUserId: 's', clubId: '', clubName: '', count: 5 })] });
+    expect(d.removedHolders.rows).toHaveLength(1);
+    expect(JSON.stringify(d)).not.toMatch(/Gold|Elite|club1|club2/);
+    const so = await new ScratchReportsService(withFeatures(ON), allocation() as any).dashboard(u('SALES_ASM'), 'camp1');
+    expect(so.clubs.map((c: any) => c.name)).toEqual(['Gold']);
+  });
+});
+
+describe('"Outlet beats + ISR mapping" — transactions list + export (owner 2026-12-08)', () => {
+  const mapped = (on: boolean) => {
+    const p = makePrisma({ rows: [redemptionRow({ outlet: { outletCode: '', name: 'Ravi Kirana', inList: false, beatName: 'Andheri Mon', mappedSalesUserId: 'su-X' } })] });
+    p.client.findUnique = jest.fn(async () => ({ features: { scratchCards: true, ...(on ? { scratchOutletMapping: true } : {}) }, status: 'ACTIVE' }));
+    const edges = p.salesUser.findMany;
+    p.salesUser.findMany = jest.fn(async (args: any) =>
+      args.where.id?.in
+        ? [{ id: 'su-X', employeeCode: 'ISR1', deletedAt: null, user: { name: 'Ravi' } }].filter((s) => args.where.clientId === T && args.where.id.in.includes(s.id))
+        : edges(args),
+    );
+    return p;
+  };
+
+  it('ON: every row carries beatName + mappedIsr ("Name · CODE"), list + export say mappingEnabled; labels read tenant-scoped', async () => {
+    const p = mapped(true);
+    const out: any = await svcOf(p).redemptions(u('CLIENT_ADMIN'), 'camp1', {});
+    expect(out.mappingEnabled).toBe(true);
+    expect(out.items[0]).toMatchObject({ outletCode: '', beatName: 'Andheri Mon', mappedIsr: 'Ravi · ISR1' });
+    const labelCall = p.salesUser.findMany.mock.calls.find((c: any) => c[0].where.id?.in)[0];
+    expect(labelCall.where.clientId).toBe(T);
+    const ex: any = await svcOf(mapped(true)).exportRedemptions(u('CLIENT_ADMIN'), 'camp1', {});
+    expect(ex.mappingEnabled).toBe(true);
+    expect(ex.items[0]).toMatchObject({ beatName: 'Andheri Mon', mappedIsr: 'Ravi · ISR1' });
+  });
+
+  it('ON: an unmapped outlet reads "Unmapped"', async () => {
+    const p = mapped(true);
+    p.scratchRedemption.findMany = jest.fn(async () => [redemptionRow({ outlet: { outletCode: '1', name: 'X', inList: true, beatName: null, mappedSalesUserId: null } })]);
+    const out: any = await svcOf(p).redemptions(u('CLIENT_ADMIN'), 'camp1', {});
+    expect(out.items[0]).toMatchObject({ beatName: null, mappedIsr: 'Unmapped' });
+  });
+
+  it('OFF: rows and the response are exactly as before (no beat / ISR fields)', async () => {
+    const p = mapped(false);
+    const out: any = await svcOf(p).redemptions(u('CLIENT_ADMIN'), 'camp1', {});
+    expect(out).not.toHaveProperty('mappingEnabled');
+    expect(out.items[0]).not.toHaveProperty('beatName');
+    expect(out.items[0]).not.toHaveProperty('mappedIsr');
+    expect(JSON.stringify(out)).not.toMatch(/Ravi · ISR1|Andheri Mon/);
+  });
+});
+
+// ── Gifsy "Get link" hand-over (audit 2026-12-08): ONE rule everywhere — not a delivery problem, shown as handed over ──
+describe('Gifsy hand-over (current link is a ROTATE token, no message carries it)', () => {
+  it('transactions: linkHandedOver true, no delivery problem; the lookup is one tenant-scoped batch', async () => {
+    const p = makePrisma({ rows: [redemptionRow({ linkTokenHash: 'h-rot', messages: [] })] });
+    p.scratchLinkToken.findMany = jest.fn(async () => [{ hash: 'h-rot' }]);
+    const out = await svcOf(p).redemptions(u('CLIENT_ADMIN'), 'camp1', {});
+    expect(out.items[0]).toMatchObject({ linkHandedOver: true, delivery: [], deliveryProblem: false });
+    expect(p.scratchLinkToken.findMany).toHaveBeenCalledWith({ where: { clientId: T, hash: { in: ['h-rot'] }, source: 'ROTATE' }, select: { hash: true } });
+    const plain = await svcOf().redemptions(u('CLIENT_ADMIN'), 'camp1', {});
+    expect(plain.items[0].linkHandedOver).toBe(false);
   });
 });

@@ -16,10 +16,13 @@
  * Tenants without the flags get `false / false` → the layouts behave exactly as before once the call returns.
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import Link from 'next/link';
 import { AlertTriangle } from 'lucide-react';
 import { api } from '@/lib/api-client';
 import { getStoredUser, logout } from '@/lib/auth-client';
+// Plain path constants (no hooks) — safe from any module.
+import { ADMIN_HIERARCHY_PATH, FROM_SCRATCH_PARAM, FROM_SCRATCH_VALUE } from '@/app/scratch/scratch-paths';
 
 export const SCRATCH_LANDING_URL = '/api/scratch/landing';
 /**
@@ -31,6 +34,60 @@ export const SCRATCH_PORTAL_HOME = '/scratch/home';
 export const SCRATCH_LANDING_RETRY_DELAYS_MS: readonly number[] = [1000, 3000];
 /** Operators work across brands and are never redirected by the admin/sales layouts — they need no landing read. */
 export const SCRATCH_LANDING_EXEMPT_ROLES: readonly string[] = ['GIFSY_ADMIN', 'GIFSY_STAFF'];
+
+/**
+ * The /admin pages a scratch-only tenant's staff may still open (owner 2026-12-07), by role. Everything else under
+ * /admin still sends them to /scratch/home. Such a page is shown WITHOUT the loyalty menus, with a "Back to scratch
+ * cards" link (admin/layout.tsx). Only CLIENT_ADMIN: the Employee Hierarchy page (its APIs are GIFSY_ADMIN +
+ * CLIENT_ADMIN — sales_org:*) and Downloads (2026-12-08 — the bulk-allocation result lands there; its API lists only
+ * the caller's own files in their brand and re-checks each report's roles). Only consulted when the landing answer says
+ * scratch-only, so it changes nothing for any other tenant.
+ */
+export const ADMIN_DOWNLOADS_PATH = '/admin/downloads';
+export const SCRATCH_ONLY_ADMIN_PAGES: readonly { href: string; label: string; roles: readonly string[] }[] = [
+  { href: ADMIN_HIERARCHY_PATH, label: 'Employee Hierarchy', roles: ['CLIENT_ADMIN'] },
+  { href: ADMIN_DOWNLOADS_PATH, label: 'Downloads', roles: ['CLIENT_ADMIN'] },
+];
+
+/** The allowed /admin page (exact path or a sub-path) for this role on a scratch-only tenant, else null. Pure. */
+export function scratchOnlyAdminPage(
+  pathname: string | null | undefined,
+  role: string | null | undefined,
+): { href: string; label: string } | null {
+  if (!pathname || !role) return null;
+  const hit = SCRATCH_ONLY_ADMIN_PAGES.find(
+    (p) => p.roles.includes(role) && (pathname === p.href || pathname.startsWith(p.href + '/')),
+  );
+  return hit ? { href: hit.href, label: hit.label } : null;
+}
+
+/**
+ * True only while the admin layout renders the one /admin page a scratch-only user may open (no loyalty menus). The page
+ * uses it to send its own "back" arrow to the scratch portal instead of /admin/dashboard. Default false ⇒ every other
+ * tenant / role / page is unchanged.
+ */
+export const ScratchOnlyAdminPageContext = createContext(false);
+export const useScratchOnlyAdminPage = () => useContext(ScratchOnlyAdminPageContext);
+
+/**
+ * Mixed tenant (scratch cards on, NOT scratch-only): the scratch menu opens the hierarchy page with `?from=scratch`;
+ * the admin layout then shows "← Back to scratch cards" there. Only for a non-exempt role whose landing answer says
+ * `scratchCards` (so a flag-less tenant such as Deoleo never sees it, whatever the URL says). Pure.
+ */
+export function showMixedScratchBackLink(opts: {
+  pathname: string | null | undefined;
+  search: string;
+  landing: { status: string; scratchCards?: boolean; redirectToScratch: boolean };
+}): boolean {
+  const { pathname, search, landing } = opts;
+  if (landing.status !== 'ready' || landing.redirectToScratch || landing.scratchCards !== true) return false;
+  if (!pathname || !(pathname === ADMIN_HIERARCHY_PATH || pathname.startsWith(ADMIN_HIERARCHY_PATH + '/'))) return false;
+  try {
+    return new URLSearchParams(search).get(FROM_SCRATCH_PARAM) === FROM_SCRATCH_VALUE;
+  } catch {
+    return false;
+  }
+}
 
 export interface ScratchLandingFlags {
   scratchCards: boolean;
@@ -140,6 +197,21 @@ export function ScratchLandingPending() {
   return (
     <div className="px-4 py-16 text-center text-sm text-gray-500" role="status" data-testid="scratch-landing-pending">
       Loading…
+    </div>
+  );
+}
+
+/** The way back to the portal on the /admin page a scratch-only user may open (SCRATCH_ONLY_ADMIN_PAGES). */
+export function BackToScratchCards() {
+  return (
+    <div className="mb-4 print:hidden">
+      <Link
+        href={SCRATCH_PORTAL_HOME}
+        data-testid="back-to-scratch"
+        className="inline-flex items-center gap-1 text-sm font-medium text-[var(--brand-primary)] hover:underline"
+      >
+        ← Back to scratch cards
+      </Link>
     </div>
   );
 }

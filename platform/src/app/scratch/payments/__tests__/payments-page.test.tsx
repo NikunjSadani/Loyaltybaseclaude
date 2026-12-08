@@ -26,7 +26,7 @@ const campaign = { id: 'camp1', name: 'Diwali', code: 'DIW', startsAt: '', endsA
 const meOf = (over: Partial<ScratchMe>): ScratchMe =>
   ({
     role: 'GIFSY_ADMIN', kind: 'GIFSY', readOnly: false, seesAmounts: true, canExport: true, sales: null, campaigns: [campaign],
-    nav: { dashboard: true, allocate: true, redeem: false, transactions: true, setup: true, unclaimed: true, reports: true },
+    nav: { dashboard: true, allocate: true, redeem: false, transactions: true, setup: true, unclaimed: true, reports: true, approvals: true, cardHistory: true },
     ...over,
   }) as ScratchMe;
 

@@ -1001,6 +1001,43 @@ there (as for any register void).
 
 ---
 
+### 6A.7 "Outlet beats + ISR mapping" — no-ID outlets and the 194R register (owner 2026-12-08; Pladis; switch `features.scratchOutletMapping`)
+
+Only for clients with the switch ON; every other client is unchanged (no extra read, no NOID keys).
+
+- **Record now.** A rep-added outlet with no Outlet ID is recorded in Off-portal payments under its internal reference
+  `NOID-<ScratchOutlet.id>` (not on the portal, no PAN) so its 194R is never missed (`off-portal-recorder.service.ts`).
+- **Carry over** (`scratch/tds/scratch-tds-carry-over.ts`) — when head office gives the outlet its real ID (outlet-list
+  upload "New outlet ref"), or Gifsy marks it "same shop as X", its register rows + payee move to that ID in the SAME
+  transaction (register lock; batched across the upload), one audit row per outlet with a full before-snapshot (rows,
+  payee, actor role / assumed):
+  - rows dated in the **current (open) financial year** are re-checked against the portal: on-portal, portal PAN,
+    `panNumber = filePan ?? portalPan`, the register's PAN / payee flags and NAME_DIFFERS recomputed as its upload does;
+  - rows of an **earlier financial year** are only re-keyed — their PAN / on-portal stay as recorded (that year's 194R
+    is already worked out / filed and is **not** redone);
+  - on every moved row the flags that described the OLD key's payments (DUPLICATE, POSSIBLE_DUPLICATE, PAID_ON_PORTAL,
+    PORTAL_UNPAID) are dropped (they are kept in the audit snapshot);
+  - no amount, section, method, date, UTR, void or TDS deduction is ever written; rows whose TDS method was already set
+    (TDS worked out / deposited) are counted and shown loudly ("N rows (₹X) already had TDS worked out") — their past
+    TDS is not recomputed; from now on they count under the linked PAN for every LATER calculation;
+  - the portal ID matching 2+ portal outlets (codes differing only in case) ⇒ no PAN is linked, the NOID payee is kept,
+    and the result says so in red.
+- **Undo** (Gifsy, "Undo wrong ID" / "Undo same shop", reason required): reverses the latest carry-over from its snapshot,
+  putting back exactly the fields the move wrote (key, code, flags; PAN / on-portal only on rows the move re-checked) —
+  rows whose PAN was hand-fixed since are listed. Rows recorded since for that outlet move back to NOID; **later rows of a
+  CLOSED financial year keep the PAN the wrong ID gave them** (the closed-year rule applies to undo too, owner
+  2026-12-08) — they are listed loudly ("N last-year rows keep the PAN the wrong ID gave — correct a filed return
+  manually if needed"). The payee under the ID is touched only when the move put OUR payee there (or the recorder created
+  it for this outlet afterwards with exactly this outlet's details); the new outlet's payee is always re-created from the
+  move's snapshot, never from the live payee — a payee changed since (e.g. the real shop's register upload) is left alone
+  and said loudly. Rows left under the ID are reported. Refused while other new outlets are marked "same shop" as this
+  outlet (undo theirs first).
+- **Register upload guard.** An Off-portal payments upload row on an old `NOID-<id>` whose outlet now has its real ID
+  (or is "same shop") is refused with the ID to use.
+- **Quarterly returns.** The carry-over / undo result lists the financial years and quarters affected. A move touching an
+  already-filed quarter changes only the payee / PAN linkage in the register — a correction return for that quarter, if
+  needed, is a manual accounting step outside the platform.
+
 ## 7. Frontend
 
 Next.js here is v16 with breaking changes (`platform/AGENTS.md`): every FE lane reads the relevant guide in

@@ -3,7 +3,7 @@
 /** lib/scratch/outlets — URL building, campaign-list tolerance, formula-injection-safe "not applied" workbook. */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import * as XLSX from 'xlsx';
-import { buildNotAppliedWorkbook, scratchOutletsApi } from '../outlets';
+import { buildNotAppliedWorkbook, outletIdLabel, scratchOutletsApi } from '../outlets';
 
 const fetchMock = vi.fn();
 beforeEach(() => {
@@ -17,6 +17,24 @@ describe('scratchOutletsApi', () => {
     fetchMock.mockReturnValue(reply({ exists: false }));
     await scratchOutletsApi.lookup('c 1', ' ab/1 ');
     expect(fetchMock.mock.calls[0][0]).toBe('/api/scratch/campaigns/c%201/outlets/lookup?code=ab%2F1');
+  });
+
+  it('search (mapping switch): trimmed q + limit, passes the abort signal; lookupById by internal id', async () => {
+    fetchMock.mockReturnValue(reply({ q: 'x', rows: [], hasMore: false }));
+    const ctrl = new AbortController();
+    await scratchOutletsApi.search('c1', '  sharma & sons ', { limit: 20, signal: ctrl.signal });
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/scratch/campaigns/c1/outlets/search?q=sharma+%26+sons&limit=20');
+    expect(fetchMock.mock.calls[0][1]).toEqual({ signal: ctrl.signal });
+    await scratchOutletsApi.search('c1', '');
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/scratch/campaigns/c1/outlets/search');
+    await scratchOutletsApi.lookupById('c1', 'clx 1');
+    expect(fetchMock.mock.calls[2][0]).toBe('/api/scratch/campaigns/c1/outlets/lookup?outletId=clx%201');
+  });
+
+  it('outletIdLabel: blank ID shows "— (new, no ID yet)"', () => {
+    expect(outletIdLabel('')).toBe('— (new, no ID yet)');
+    expect(outletIdLabel(null)).toBe('— (new, no ID yet)');
+    expect(outletIdLabel('A1')).toBe('A1');
   });
 
   it('confirm posts the same file to upload/:previewId/confirm', async () => {

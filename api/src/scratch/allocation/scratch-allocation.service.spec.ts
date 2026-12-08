@@ -51,6 +51,25 @@ describe('ScratchAllocationService — access', () => {
     await expect(svc.actor(u('MIS_USER'))).resolves.toEqual({ kind: 'READ', clientId: T });
   });
 
+  it('"Hide the tier" ON: a SALES_ISR is refused on the club-based allocate screens (team / campaigns / allocate); OFF + other roles unchanged', async () => {
+    const prisma = makePrisma();
+    prisma.client.findUnique = jest.fn(async () => ({ features: { scratchCards: true, scratchHideTier: true } }));
+    prisma.salesUser.findFirst = jest.fn(async () => ({ id: 'su-isr' }));
+    const svc = new ScratchAllocationService(prisma);
+    await expect(svc.team(u('SALES_ISR'), 'camp1')).rejects.toThrow('Card tiers are not shown on your login');
+    await expect(svc.campaigns(u('SALES_ISR'))).rejects.toThrow('Card tiers are not shown on your login');
+    await expect(svc.allocate(u('SALES_ISR'), 'camp1', ALLOC)).rejects.toThrow('Card tiers are not shown on your login');
+    // the removed-holders ENDPOINT is per club ⇒ refused too (audit 2026-12-08); the dashboard's internal read is not
+    // (the dashboard merges clubs per holder for them instead)
+    await expect(svc.removedHolders(u('SALES_ISR'), 'camp1')).rejects.toThrow('Card tiers are not shown on your login');
+    await expect(svc.removedHoldersInternal(u('SALES_ISR'), 'camp1')).resolves.toBeDefined();
+    // tenant OFF ⇒ not refused for this reason
+    const off = makePrisma();
+    off.salesUser.findFirst = jest.fn(async () => ({ id: 'su-isr' }));
+    off.scratchCampaign.findMany = jest.fn(async () => []);
+    await expect(new ScratchAllocationService(off).campaigns(u('SALES_ISR'))).resolves.toBeDefined();
+  });
+
   it('refuses a SALES login with no live sales profile, and every other role, loudly', async () => {
     const svc = new ScratchAllocationService(makePrisma());
     await expect(svc.actor(u('SALES_SO'))).rejects.toThrow(/profile was not found/);
@@ -123,6 +142,190 @@ describe('ScratchAllocationService — idempotency', () => {
   });
 });
 
+describe('ScratchAllocationService — team(): removed people placed in the tree (2026-12-07)', () => {
+  const GONE = new Date('2026-01-01');
+  const row = (id: string, reportingToId: string | null, level: number, deleted = false) => ({
+    id,
+    employeeCode: `E-${id}`,
+    reportingToId,
+    isActive: true,
+    deletedAt: deleted ? GONE : null,
+    user: { name: `N-${id}` },
+    hierarchyLevel: { name: `L${level}`, code: `L${level}`, level },
+  });
+  /*
+   * ho ─┬─ asm (SALES viewer) ─┬─ soGone (REMOVED, holds 0) ─┬─ isr1 (redeemed 4)
+   *     │                      │                              └─ isr2
+   *     │                      └─ so2 ── isrGone (REMOVED, holds 3, redeemed 2) ── isrUnder (live, redeemed 1)
+   *     └─ asm2 ── soGone2 (REMOVED, holds 5) ── isr9
+   * topGone (REMOVED, no manager) ── isrX
+   * loneGone (REMOVED, holds nothing, nobody under them) — never listed
+   */
+  const PEOPLE = [
+    row('ho', null, 1),
+    row('su-asm', 'ho', 2),
+    row('soGone', 'su-asm', 3, true),
+    row('isr1', 'soGone', 4),
+    row('isr2', 'soGone', 4),
+    row('so2', 'su-asm', 3),
+    row('isrGone', 'so2', 4, true),
+    row('isrUnder', 'isrGone', 5),
+    row('asm2', 'ho', 2),
+    row('soGone2', 'asm2', 3, true),
+    row('isr9', 'soGone2', 4),
+    row('topGone', null, 2, true),
+    row('isrX', 'topGone', 4),
+    row('loneGone', 'so2', 4, true),
+  ];
+  const HELD = [
+    { holderSalesUserId: 'isrGone', clubId: 'g', _count: { _all: 3 } },
+    { holderSalesUserId: 'soGone2', clubId: 'g', _count: { _all: 5 } },
+    { holderSalesUserId: 'isr1', clubId: 'g', _count: { _all: 1 } },
+  ];
+  const REDEEMED = [
+    { redeemedBySalesUserId: 'isr1', clubId: 'g', _sum: { cardCount: 4 } },
+    { redeemedBySalesUserId: 'isrGone', clubId: 'g', _sum: { cardCount: 2 } },
+    { redeemedBySalesUserId: 'isrUnder', clubId: 'g', _sum: { cardCount: 1 } },
+    { redeemedBySalesUserId: 'isr9', clubId: 'g', _sum: { cardCount: 7 } },
+  ];
+
+  function teamPrisma(people: any[] = PEOPLE, held: any[] = HELD, redeemed: any[] = REDEEMED) {
+    const p = makePrisma();
+    p.salesUser.findMany = jest.fn(async () => people);
+    p.scratchClub.findMany = jest.fn(async () => [{ id: 'g', name: 'Gold', sortOrder: 1 }]);
+    p.scratchCard.groupBy = jest.fn(async ({ where }: any) => (where.status === 'HELD' ? held : [{ clubId: 'g', _count: { _all: 10 } }]));
+    p.scratchRedemption.groupBy = jest.fn(async () => redeemed);
+    p.$queryRaw = jest.fn(async () => []); // no hops — Received/Allocated are not under test here
+    return p;
+  }
+  const ids = (xs: { id: string }[]) => xs.map((x) => x.id).sort();
+
+  it('SALES: removed manager on the chain + removed holder listed in removedPeople, with full teamRedeemed', async () => {
+    const svc = new ScratchAllocationService(teamPrisma());
+    const v = await svc.team(u('SALES_ASM'), 'camp1');
+    expect(ids(v.members)).toEqual(['isr1', 'isr2', 'isrUnder', 'so2'].sort());
+    expect(ids(v.removedPeople)).toEqual(['isrGone', 'soGone']);
+    expect(ids(v.removedHolders)).toEqual(['isrGone']);
+    expect(v.removedHeldTotal).toBe(3);
+    const soGone = v.removedPeople.find((p) => p.id === 'soGone')!;
+    expect(soGone).toMatchObject({ removed: true, reportingToId: 'su-asm', employeeCode: 'E-soGone', levelName: 'L3', level: 3 });
+    expect(soGone.balances.g).toMatchObject({ held: 0, selfRedeemed: 0, teamRedeemed: 4 });
+    const isrGone = v.removedPeople.find((p) => p.id === 'isrGone')!;
+    expect(isrGone.balances.g).toMatchObject({ held: 3, selfRedeemed: 2, teamRedeemed: 1 });
+    // The removed holder in the old field now carries the team figure too.
+    expect(v.removedHolders[0].balances.g.teamRedeemed).toBe(1);
+    // The viewer's own team figure counts everything below, removed people included: 4 + 2 + 1.
+    expect(v.actor.me!.balances.g.teamRedeemed).toBe(7);
+    // Live people under the removed manager point at them — the client can place them.
+    expect(v.members.find((m) => m.id === 'isr1')!.reportingToId).toBe('soGone');
+  });
+
+  it('SALES scope never leaks: nobody outside the viewer’s downline (removed or live), not the viewer, not their bosses', async () => {
+    const svc = new ScratchAllocationService(teamPrisma());
+    const v = await svc.team(u('SALES_ASM'), 'camp1');
+    const downline = new Set(['soGone', 'isr1', 'isr2', 'so2', 'isrGone', 'isrUnder', 'loneGone']);
+    const listed = [...v.members, ...v.removedPeople, ...v.removedHolders];
+    for (const p of listed) expect(downline.has(p.id)).toBe(true);
+    for (const outside of ['ho', 'su-asm', 'asm2', 'soGone2', 'isr9', 'topGone', 'isrX']) {
+      expect(listed.some((p) => p.id === outside)).toBe(false);
+    }
+    // Every reportingToId shown points inside the downline or at the viewer.
+    for (const p of listed) expect(p.reportingToId === 'su-asm' || downline.has(p.reportingToId!)).toBe(true);
+    expect(v.pool).toBeNull();
+  });
+
+  it('a removed person with no cards and nobody listed under them is not listed', async () => {
+    const svc = new ScratchAllocationService(teamPrisma());
+    const sales = await svc.team(u('SALES_ASM'), 'camp1');
+    const pool = await svc.team(u('CLIENT_ADMIN'), 'camp1');
+    expect(sales.removedPeople.some((p) => p.id === 'loneGone')).toBe(false);
+    expect(pool.removedPeople.some((p) => p.id === 'loneGone')).toBe(false);
+  });
+
+  it('pool viewers (HO / Gifsy) and MIS see every needed removed person in the brand, with team figures', async () => {
+    for (const role of ['CLIENT_ADMIN', 'MIS_USER']) {
+      const svc = new ScratchAllocationService(teamPrisma());
+      const v = await svc.team(u(role), 'camp1');
+      expect(ids(v.removedPeople)).toEqual(['isrGone', 'soGone', 'soGone2', 'topGone'].sort());
+      expect(ids(v.removedHolders)).toEqual(['isrGone', 'soGone2']);
+      expect(v.removedHeldTotal).toBe(8);
+      expect(v.members.every((m) => !m.removed)).toBe(true);
+      expect(v.removedPeople.find((p) => p.id === 'soGone2')!.balances.g).toMatchObject({ held: 5, teamRedeemed: 7 });
+      expect(v.removedPeople.find((p) => p.id === 'topGone')!.balances.g).toMatchObject({ held: 0, teamRedeemed: 0 });
+      // Live member team figures still walk through removed managers (ho sees all 14 redeemed).
+      expect(v.members.find((m) => m.id === 'ho')!.balances.g.teamRedeemed).toBe(14);
+    }
+  });
+
+  it('removed managers chained above another removed person are both listed (chain walks through removed)', async () => {
+    const people = [row('su-asm', null, 1), row('g1', 'su-asm', 2, true), row('g2', 'g1', 3, true), row('leaf', 'g2', 4)];
+    const svc = new ScratchAllocationService(teamPrisma(people, [], [{ redeemedBySalesUserId: 'leaf', clubId: 'g', _sum: { cardCount: 5 } }]));
+    const v = await svc.team(u('SALES_ASM'), 'camp1');
+    expect(ids(v.members)).toEqual(['leaf']);
+    expect(ids(v.removedPeople)).toEqual(['g1', 'g2']);
+    expect(v.removedPeople.find((p) => p.id === 'g1')!.balances.g.teamRedeemed).toBe(5);
+    expect(v.removedHolders).toEqual([]);
+  });
+
+  it('a removed REDEEMER (holds nothing, nobody under them) is listed so parent Redeemed = Σ visible children', async () => {
+    const people = [
+      ...PEOPLE,
+      row('redGone', 'so2', 4, true), // removed, redeemed 6, holds 0, nobody under
+      row('redGone2', 'asm2', 3, true), // removed redeemer OUTSIDE the SALES viewer's downline
+    ];
+    const redeemed = [
+      ...REDEEMED,
+      { redeemedBySalesUserId: 'redGone', clubId: 'g', _sum: { cardCount: 6 } },
+      { redeemedBySalesUserId: 'redGone2', clubId: 'g', _sum: { cardCount: 9 } },
+    ];
+    const v = await new ScratchAllocationService(teamPrisma(people, HELD, redeemed)).team(u('SALES_ASM'), 'camp1');
+    expect(ids(v.removedPeople)).toEqual(['isrGone', 'redGone', 'soGone']);
+    expect(v.removedHolders.map((p) => p.id)).toEqual(['isrGone']); // the old field keeps its meaning
+    expect(v.removedPeople.some((p) => p.id === 'redGone2' || p.id === 'loneGone')).toBe(false); // scope + no-activity rule
+    // Every visible parent's Redeemed (self + team) = Σ (self + team) of its visible children.
+    const listed = [...v.members, ...v.removedPeople, v.actor.me!];
+    const red = (p: { balances: Record<string, { selfRedeemed: number; teamRedeemed: number }> }) => p.balances.g.selfRedeemed + p.balances.g.teamRedeemed;
+    for (const parent of listed) {
+      const kids = listed.filter((c) => c.reportingToId === parent.id);
+      if (kids.length === 0) continue;
+      expect(parent.balances.g.teamRedeemed).toBe(kids.reduce((n, c) => n + red(c), 0));
+    }
+    const so2 = v.members.find((m) => m.id === 'so2')!;
+    expect(so2.balances.g.teamRedeemed).toBe(2 + 1 + 6); // isrGone + isrUnder + redGone
+    expect(v.actor.me!.balances.g.teamRedeemed).toBe(4 + 2 + 1 + 6);
+
+    const pool = await new ScratchAllocationService(teamPrisma(people, HELD, redeemed)).team(u('CLIENT_ADMIN'), 'camp1');
+    expect(ids(pool.removedPeople)).toEqual(['isrGone', 'redGone', 'redGone2', 'soGone', 'soGone2', 'topGone'].sort());
+  });
+
+  it('fixed query count, independent of team size (2,000 people — no per-person query)', async () => {
+    const big: any[] = [row('ho', null, 1), row('su-asm', 'ho', 2)];
+    for (let i = 0; i < 40; i++) {
+      big.push(row(`so${i}`, 'su-asm', 3, i % 4 === 0));
+      for (let j = 0; j < 49; j++) big.push(row(`isr${i}-${j}`, `so${i}`, 4, j === 0));
+    }
+    const held = big.filter((p) => p.deletedAt && p.id.startsWith('isr')).map((p) => ({ holderSalesUserId: p.id, clubId: 'g', _count: { _all: 1 } }));
+    const redeemed = big.filter((p) => p.id.startsWith('isr')).map((p) => ({ redeemedBySalesUserId: p.id, clubId: 'g', _sum: { cardCount: 1 } }));
+    for (const role of ['SALES_ASM', 'CLIENT_ADMIN']) {
+      const prisma = teamPrisma(big, held, redeemed);
+      const svc = new ScratchAllocationService(prisma);
+      const t0 = Date.now();
+      const v = await svc.team(u(role), 'camp1');
+      const ms = Date.now() - t0;
+      expect(big.length).toBeGreaterThanOrEqual(1_960);
+      expect(prisma.salesUser.findMany).toHaveBeenCalledTimes(1);
+      expect(prisma.$queryRaw).toHaveBeenCalledTimes(1); // the hop aggregate
+      expect(prisma.scratchRedemption.groupBy).toHaveBeenCalledTimes(1);
+      expect(prisma.scratchCard.groupBy).toHaveBeenCalledTimes(role === 'SALES_ASM' ? 1 : 2); // held (+ pool stock)
+      // 10 removed SOs (all have live reports) + 40 removed holder ISRs.
+      expect(v.removedPeople).toHaveLength(50);
+      expect(v.removedHolders).toHaveLength(40);
+      expect(v.removedPeople.find((p) => p.id === 'so0')!.balances.g.teamRedeemed).toBe(49);
+      expect(ms).toBeLessThan(5_000);
+    }
+  });
+});
+
 describe('ScratchAllocationController wiring', () => {
   it('both controllers are behind ScratchFeatureGuard', () => {
     expect(Reflect.getMetadata(GUARDS_METADATA, ScratchAllocationController)).toContain(ScratchFeatureGuard);
@@ -152,5 +355,52 @@ describe('ScratchAllocationController wiring', () => {
       expect(roles(m)).toContain('MIS_USER');
       expect(roles(m)).not.toContain('GIFSY_STAFF');
     }
+  });
+});
+
+describe('ScratchAllocationService — bulk-allocation row keys are campaign-wide (re-audit B1)', () => {
+  const KEY = `bulk-${'a'.repeat(64)}-g0-r2`;
+  const prior = { id: 'a1', clientId: T, kind: 'ALLOCATE', clubId: 'club1', fromSalesUserId: null, toSalesUserId: 'su-so', count: 2 };
+  const priorResult = {
+    id: 'a1', kind: 'ALLOCATE', clubId: 'club1', count: 2, fromSalesUserId: null, toSalesUserId: 'su-so', club: { name: 'Gold' },
+    hops: [{ seq: 1, kind: 'ALLOCATE', fromSalesUserId: null, toSalesUserId: 'su-so', count: 2 }],
+  };
+
+  it('another actor’s movement under the same bulk key is REPLAYED (looked up by campaign + key, not per user) — nothing moves', async () => {
+    const prisma = makePrisma();
+    prisma.scratchAllocation.findFirst.mockImplementation(async ({ where }: any) => (where.idempotencyKey === KEY || where.id === 'a1' ? { ...prior, ...priorResult } : null));
+    const svc = new ScratchAllocationService(prisma);
+    const r = await svc.allocate(u('GIFSY_ADMIN', { assumed: true, sub: 'someone-else' }), 'camp1', { ...ALLOC, idempotencyKey: KEY });
+    expect(r).toMatchObject({ allocationId: 'a1', replayed: true });
+    expect(prisma.scratchAllocation.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { campaignId: 'camp1', idempotencyKey: KEY } }));
+    expect(prisma.scratchAllocation.findUnique).not.toHaveBeenCalled();
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('a new bulk key takes the per-key advisory lock FIRST inside the transaction, then re-checks campaign-wide', async () => {
+    const prisma = makePrisma();
+    const order: string[] = [];
+    prisma.$executeRaw = jest.fn(async (strings: TemplateStringsArray, ...vals: any[]) => {
+      order.push(strings.join('?').includes('pg_advisory_xact_lock') ? `lock:${vals[0]}` : 'exec');
+      return 0;
+    });
+    prisma.$queryRaw = jest.fn(async (strings: TemplateStringsArray) => {
+      order.push(strings.join('?').includes('scratch_campaigns') ? 'campaign' : 'query');
+      return strings.join('?').includes('scratch_campaigns') ? [{ redemptionOn: false, startsAt: LIVE.startsAt, endsAt: LIVE.endsAt }] : [];
+    });
+    const svc = new ScratchAllocationService(prisma);
+    await expect(svc.allocate(u('CLIENT_ADMIN'), 'camp1', { ...ALLOC, idempotencyKey: KEY })).rejects.toThrow(/closed/);
+    expect(order.slice(0, 2)).toEqual([`lock:camp1:${KEY}`, 'campaign']);
+  });
+
+  it('screens can never send a bulk- request id (reserved)', async () => {
+    const { validate } = await import('class-validator');
+    const { plainToInstance } = await import('class-transformer');
+    const { ScratchAllocateDto, ScratchRetrieveDto } = await import('./dto/scratch-allocation.dto');
+    const bad = await validate(plainToInstance(ScratchAllocateDto, { ...ALLOC, idempotencyKey: KEY }));
+    expect(bad.map((e) => Object.values(e.constraints ?? {}).join(' ')).join(' ')).toMatch(/reserved/);
+    expect(await validate(plainToInstance(ScratchAllocateDto, ALLOC))).toEqual([]);
+    const badR = await validate(plainToInstance(ScratchRetrieveDto, { idempotencyKey: KEY, clubId: 'c', fromSalesUserId: 'x', count: 1 }));
+    expect(badR.length).toBeGreaterThan(0);
   });
 });

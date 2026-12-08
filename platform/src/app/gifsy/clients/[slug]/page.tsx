@@ -48,7 +48,16 @@ const FEATURE_META: Record<FeatureKey, { label: string; description: string }> =
   salesImport:              { label: 'Sales Import (DMS file)', description: "Upload the distributor invoice-line file to compute importer-owned KPI achievements per month. Leave OFF unless the tenant's column mapping and KPIs are configured." },
   scratchCards:             { label: 'Scratch cards module', description: 'Turns on the scratch-card module for this client: staff scratch-card pages and the outlet scratch links. When off, the scratch pages are not available and outlet links stop working.' },
   scratchOnly:              { label: 'Scratch-only client (hide loyalty modules)', description: "For a client that uses ONLY scratch cards: staff land on the scratch-card pages and the loyalty menus are hidden. Needs the Scratch cards module ON first; turn this off before turning the module off." },
+  scratchHideTier:          { label: 'Hide the tier from reps and outlets', description: 'Scratch cards: the lowest sales rung (ISR / XSR) and the outlet page never see which club / tier a card is (e.g. Classic / Privilege / Elite) — reps see one "cards in hand" total. SO and above, head office, Gifsy and MIS still see tiers. Message templates may not use the club variable while this is on.' },
+  scratchOutletMapping:     { label: 'Outlet beats + ISR mapping', description: 'Scratch cards: the outlet list gets Beat ID, Beat Name and ISR ID. An outlet mapped to an ISR can get cards only from that ISR or their managers (unmapped outlets: anyone in the sales team). Reps pick the outlet from a search list, and can add a new outlet with just its name and beat — its outlet ID stays blank until head office adds it in the outlet list.' },
 };
+
+/**
+ * Scratch sub-switches: per-client scratch settings shown (indented, under "Scratch cards module") ONLY while that
+ * module is ON — never offered to a tenant without scratch cards. Add a key here to put another scratch switch beside
+ * these (each key also needs a FEATURE_META entry + the backend BOOLEAN_FEATURE_KEYS / console projection).
+ */
+const SCRATCH_SUB_FEATURE_KEYS: readonly FeatureKey[] = ['scratchHideTier', 'scratchOutletMapping'];
 
 const FEATURE_KEYS = Object.keys(FEATURE_META) as FeatureKey[];
 
@@ -1202,12 +1211,17 @@ function FeatureFlagsSection({
 
   return (
     <div className="pt-2 space-y-2">
-      {FEATURE_KEYS.map((key) => {
-        const enabled   = !!(config.features as unknown as Record<string, boolean>)[key];
+      {FEATURE_KEYS.filter((key) => !SCRATCH_SUB_FEATURE_KEYS.includes(key) || config.features.scratchCards === true).map((key) => {
+        const enabled   = (config.features as unknown as Record<string, unknown>)[key] === true;
         const meta      = FEATURE_META[key];
         const isPending = pendingKey === key;
+        const isScratchSub = SCRATCH_SUB_FEATURE_KEYS.includes(key);
         return (
-          <div key={key} className="flex items-center gap-4 px-4 py-3 rounded-xl bg-white/5 border border-white/5">
+          <div
+            key={key}
+            data-testid={isScratchSub ? `scratch-sub-switch-${key}` : undefined}
+            className={`flex items-center gap-4 px-4 py-3 rounded-xl bg-white/5 border border-white/5 ${isScratchSub ? 'ml-6' : ''}`}
+          >
             <div className="flex-1 min-w-0">
               <p className="text-sm font-medium text-white">{meta.label}</p>
               <p className="text-xs text-white/40 mt-0.5">{meta.description}</p>

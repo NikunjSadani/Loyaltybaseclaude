@@ -45,6 +45,7 @@ import {
   type ParsedOffPortalFile,
   type ParsedOffPortalRow,
 } from './off-portal-payments.parse';
+import { movedNoIdReferences } from '../scratch/tds/noid-register-guard';
 
 export const OFF_PORTAL_CATEGORIES = [
   'INVALID',
@@ -567,11 +568,20 @@ export class OffPortalPaymentsService {
 
     const opening = await db.fundReceipt.findFirst({ where: { clientId, entryType: 'OPENING_BALANCE' }, select: { receivedAt: true } });
 
+    // Scratch "Outlet beats + ISR mapping" clients only (owner 2026-12-08): an old NOID-<id> reference of an outlet that
+    // now has its real ID is refused with the ID to use. Any other client: no read (no NOID key), no change.
+    const movedNoId = await movedNoIdReferences(db, clientId, keys);
+
     const seenInFile = new Map<string, number>();
     const seenNear = new Map<string, Array<{ amountPaise: bigint; day: string; row: number }>>();
     const dayGap = (a: string, b: string) => Math.abs(Date.parse(`${a}T00:00:00Z`) - Date.parse(`${b}T00:00:00Z`)) / 86_400_000;
     const rows: AnalysedRow[] = [];
     for (const r of parsed.rows) {
+      const moved = movedNoId.get(r.outletKey);
+      if (moved) {
+        invalid.push({ rowNumber: r.rowNumber, outletCode: r.outletCode, outletName: r.outletName, errors: [moved] });
+        continue;
+      }
       const matches = outletsByKey.get(r.outletKey) ?? [];
       if (matches.length > 1) {
         invalid.push({

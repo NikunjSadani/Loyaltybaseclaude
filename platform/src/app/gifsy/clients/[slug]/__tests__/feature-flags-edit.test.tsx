@@ -190,4 +190,63 @@ describe('Feature Flags editor (real PATCH persistence)', () => {
     });
     expect(screen.getByRole('switch', { name: 'Enable Scratch-only client (hide loyalty modules)' })).toHaveAttribute('aria-checked', 'false');
   });
+
+  // Owner 2026-12-07: "Hide the tier from reps and outlets" — a per-client scratch sub-switch, Gifsy-only (this console).
+  describe('FF7: "Hide the tier from reps and outlets" (scratch sub-switch)', () => {
+    const HIDE = 'Hide the tier from reps and outlets';
+    const withScratch = (features: Record<string, unknown>, patchImpl: (url: string, init: RequestInit) => unknown) =>
+      vi.fn((url: string, init?: RequestInit) => {
+        if (!init || init.method !== 'PATCH') {
+          return Promise.resolve({ status: 200, ok: true, json: async () => ({ success: true, data: { ...CONFIG, features: { ...CONFIG.features, ...features } } }) });
+        }
+        return Promise.resolve(patchImpl(url, init));
+      });
+
+    it('not offered while the scratch module is OFF (every non-scratch tenant)', async () => {
+      vi.stubGlobal('fetch', mockFetch(() => ({ status: 200, ok: true, json: async () => ({ success: true, data: {} }) })));
+      await renderPage();
+      await screen.findByRole('switch', { name: 'Enable Scratch cards module' });
+      expect(screen.queryByRole('switch', { name: `Enable ${HIDE}` })).toBeNull();
+      expect(screen.queryByText(HIDE)).toBeNull();
+    });
+
+    it('module ON: shown OFF (absent key), indented under the module; toggling PATCHes exactly { features: { scratchHideTier: true } }', async () => {
+      const patchSpy = vi.fn();
+      vi.stubGlobal(
+        'fetch',
+        withScratch({ scratchCards: true }, (url, init) => {
+          patchSpy(url, JSON.parse(init.body as string));
+          return { status: 200, ok: true, json: async () => ({ success: true, data: { id: '1', internalName: CONFIG.internalName, status: 'ACTIVE', features: { scratchCards: true, scratchHideTier: true } } }) };
+        }),
+      );
+      await renderPage();
+      const sw = await screen.findByRole('switch', { name: `Enable ${HIDE}` });
+      expect(sw).toHaveAttribute('aria-checked', 'false');
+      expect(screen.getByTestId('scratch-sub-switch-scratchHideTier').className).toMatch(/ml-6/);
+      fireEvent.click(sw);
+      await waitFor(() => expect(patchSpy).toHaveBeenCalled());
+      expect(patchSpy.mock.calls[0][0]).toMatch(/\/api\/gifsy\/clients\/bajaj$/);
+      expect(patchSpy.mock.calls[0][1]).toEqual({ features: { scratchHideTier: true } });
+      await waitFor(() => expect(screen.getByRole('switch', { name: `Disable ${HIDE}` })).toHaveAttribute('aria-checked', 'true'));
+    });
+
+    it('Outlet beats + ISR mapping: a second scratch sub-switch, OFF by default, PATCHes only its own key', async () => {
+      const MAP = 'Outlet beats + ISR mapping';
+      const patchSpy = vi.fn();
+      vi.stubGlobal(
+        'fetch',
+        withScratch({ scratchCards: true }, (url, init) => {
+          patchSpy(url, JSON.parse(init.body as string));
+          return { status: 200, ok: true, json: async () => ({ success: true, data: { id: '1', internalName: CONFIG.internalName, status: 'ACTIVE', features: { scratchCards: true, scratchOutletMapping: true } } }) };
+        }),
+      );
+      await renderPage();
+      const sw = await screen.findByRole('switch', { name: `Enable ${MAP}` });
+      expect(sw).toHaveAttribute('aria-checked', 'false');
+      expect(screen.getByTestId('scratch-sub-switch-scratchOutletMapping').className).toMatch(/ml-6/);
+      fireEvent.click(sw);
+      await waitFor(() => expect(patchSpy).toHaveBeenCalled());
+      expect(patchSpy.mock.calls[0][1]).toEqual({ features: { scratchOutletMapping: true } });
+    });
+  });
 });

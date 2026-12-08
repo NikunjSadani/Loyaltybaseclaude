@@ -24,15 +24,14 @@ import { AlertTriangle } from 'lucide-react';
 import { Card } from '@/components/ui/card';
 import { getStoredUser } from '@/lib/auth-client';
 import { LIVE_STATE_LABEL } from '@/lib/scratch/setup';
-import { usePortalCampaign, useRefreshScratchMe, useScratchMe, type ScratchMe, type ScratchMeCampaign } from '@/lib/scratch/me';
+import { scratchRoleLabel, usePortalCampaign, useRefreshScratchMe, useScratchMe, type ScratchMe, type ScratchMeCampaign } from '@/lib/scratch/me';
 import { scratchApprovalsApi } from '@/lib/scratch/approvals';
 import { scratchHistoryApi } from '@/lib/scratch/history';
 import { scratchPaymentsApi } from '@/lib/scratch/payments';
 import type { FundResult } from '@/lib/fund';
 import { Loading } from '../_components/scratch-shared';
-import { SCRATCH_DASHBOARD_PATH, scratchHomeTiles, scratchKindOf, type ScratchNavItem } from '../scratch-nav';
+import { ADMIN_HIERARCHY_FROM_SCRATCH, SCRATCH_APPROVERS_PATH, SCRATCH_DASHBOARD_PATH, SCRATCH_OUTLETS_PATH, scratchHomeTiles, scratchKindOf, type ScratchNavItem } from '../scratch-nav';
 
-const ROLE_LABEL: Record<string, string> = { CLIENT_ADMIN: 'Head office', MIS_USER: 'MIS (view only)', GIFSY_ADMIN: 'Gifsy admin' };
 
 /** Tile title + one plain line on what you do there. `sales` / `readOnly` pick the wording. Pure. (Not exported: a
  * Next page file may only export the page + route config.) */
@@ -55,27 +54,40 @@ function tileText(href: string, ctx: { sales: boolean; readOnly: boolean }): { t
       };
     case '/scratch/reports':
       return { title: 'Reports', description: 'Download the redemption history as an Excel file.' };
+    case '/scratch/card-history':
+      return {
+        title: 'Card history',
+        description: ctx.sales ? 'Where each of your team’s cards went, step by step.' : 'Where each card went — every hand-over, outlet, approval and payment.',
+      };
     case '/scratch/approvals':
       return { title: 'Approvals', description: 'Approve or reject scratched cards before they are paid.' };
+    case SCRATCH_APPROVERS_PATH:
+      return { title: 'Approver access', description: 'Choose which MIS users may approve scratch cards.' };
     case '/scratch/payments':
       return { title: 'Payments', description: 'Make payment files and record the bank results.' };
     case '/scratch/setup':
       return { title: 'Setup', description: 'Campaigns, outlets, clubs and card designs.' };
+    case SCRATCH_OUTLETS_PATH:
+      return { title: 'Outlet list', description: 'Upload and check the outlets of a campaign.' };
+    case ADMIN_HIERARCHY_FROM_SCRATCH:
+      return { title: 'Employee hierarchy', description: 'Your sales team structure — who reports to whom.' };
     default:
       return { title: '', description: '' };
   }
 }
 
 type BadgeKey = 'approvals' | 'unclaimed' | 'payments';
-type BadgeState = { status: 'loading' } | { status: 'ready'; count: number } | { status: 'error' };
+type BadgeState = { status: 'loading' } | { status: 'ready'; count: number } | { status: 'error'; message: string };
 const BADGE_HREF: Record<BadgeKey, string> = { approvals: '/scratch/approvals', unclaimed: '/scratch/unclaimed', payments: '/scratch/payments' };
 const BADGE_NAME: Record<BadgeKey, string> = { approvals: 'Approvals', unclaimed: 'Unclaimed', payments: 'Payments' };
 
 const n = (v: number) => v.toLocaleString('en-IN');
 
 /** Cards the rep holds in this campaign (sum over clubs), or null when /me sent no holdings (not SALES). Pure. */
-function heldCards(campaign: Pick<ScratchMeCampaign, 'clubs'> | undefined): number | null {
+function heldCards(campaign: Pick<ScratchMeCampaign, 'clubs' | 'cardsInHand'> | undefined): number | null {
   if (!campaign) return null;
+  // Tier hidden from this rep (owner 2026-12-07): no clubs are sent — the server's combined total is the figure.
+  if (campaign.clubs.length === 0 && typeof campaign.cardsInHand === 'number') return campaign.cardsInHand;
   const held = campaign.clubs.map((c) => c.held).filter((h): h is number => typeof h === 'number');
   return held.length ? held.reduce((a, b) => a + b, 0) : null;
 }
@@ -117,9 +129,10 @@ function Home({ me, role, userName }: { me: ScratchMe | null; role: string; user
   const badges = useBadges(campaign?.id ?? null, wanted, sales);
   const held = sales ? heldCards(campaign) : null;
 
+  // One shared label (lib/scratch/me.ts) — "MIS (view + approvals)" for an MIS user head office allowed to approve.
   const who = me?.sales
     ? `${me.sales.name}${me.sales.levelName ? ` · ${me.sales.levelName}` : ''}`
-    : [userName, ROLE_LABEL[role] ?? (sales ? 'Sales' : '')].filter(Boolean).join(' · ');
+    : [userName, scratchRoleLabel(role, me) || (sales ? 'Sales' : '')].filter(Boolean).join(' · ');
   const campaignText = campaign
     ? `${campaign.name}${campaign.live ? '' : ` (${LIVE_STATE_LABEL[campaign.liveState]})`}`
     : me && me.campaigns.length === 0
@@ -168,7 +181,7 @@ function Home({ me, role, userName }: { me: ScratchMe | null; role: string; user
             <li key={t.href} className={primary ? 'sm:col-span-2' : undefined}>
               <Link
                 href={t.href}
-                data-testid={`tile-${t.href.split('/').pop()}`}
+                data-testid={`tile-${t.href.split('?')[0].split('/').pop()}`}
                 className="group block h-full rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand-primary)] focus-visible:ring-offset-2"
               >
                 <Card
@@ -200,8 +213,14 @@ function Home({ me, role, userName }: { me: ScratchMe | null; role: string; user
         <div role="alert" data-testid="home-badges-failed" className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
           <div className="flex-1">
-            Couldn&apos;t load the counts for {failed.map((k) => BADGE_NAME[k]).join(', ')}. The tiles still work — open the screen to see the
-            numbers.
+            Couldn&apos;t load the counts for{' '}
+            {failed
+              .map((k) => {
+                const b = badges.state[k];
+                return `${BADGE_NAME[k]}${b?.status === 'error' && b.message ? ` (${b.message})` : ''}`;
+              })
+              .join(', ')}
+            . The tiles still work — open the screen to see the numbers.
           </div>
           <button type="button" onClick={badges.retry} className="min-h-11 px-3 py-1 text-xs font-medium border border-amber-300 rounded-md hover:bg-amber-100">
             Retry
@@ -249,7 +268,11 @@ function useBadges(campaignId: string | null, wanted: BadgeKey[], sales: boolean
         .then((r) => {
           if (cancelled) return;
           const good = r.ok && typeof r.data === 'number' && Number.isFinite(r.data);
-          setState((cur) => ({ ...cur, [k]: good ? { status: 'ready', count: (r as { data: number }).data } : { status: 'error' } }));
+          // The real reason is kept (e.g. "You are not allowed to approve…" when the approve right was turned off).
+          setState((cur) => ({
+            ...cur,
+            [k]: good ? { status: 'ready', count: (r as { data: number }).data } : { status: 'error', message: r.ok ? 'Unexpected reply' : r.message },
+          }));
         });
     }
     return () => {

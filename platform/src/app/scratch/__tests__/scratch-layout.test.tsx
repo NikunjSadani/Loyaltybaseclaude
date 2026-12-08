@@ -64,7 +64,7 @@ import { SCRATCH_NAV } from '../scratch-nav';
 import { PORTAL_ROLES } from '@/lib/auth-client';
 
 const ok = (data: unknown) => Promise.resolve({ success: true, data });
-const ALL_NAV = { dashboard: true, allocate: true, redeem: true, transactions: true, unclaimed: true, reports: true, setup: true };
+const ALL_NAV = { dashboard: true, allocate: true, redeem: true, transactions: true, unclaimed: true, reports: true, setup: true, approvals: true, cardHistory: true };
 /** /api/scratch/me (fetched with global fetch via lib/fund `call`): a nav object, 'fail' or 'pending'. */
 const meRef: { current: Record<string, boolean> | 'fail' | 'pending' } = { current: ALL_NAV };
 /** Campaigns in the /me answer (header campaign switch tests). */
@@ -105,11 +105,16 @@ describe('/scratch layout', () => {
   it.each([
     // [role, desktop side menu (everything), phone bottom bar (≤ 5: the role's 4 most-used + More)]
     // Home is first in the menu and ALWAYS on the phone bar (owner 2026-12-07); the old dashboard is "Summary".
-    ['SALES_SO', 'Home,Redeem,Summary,Allocate,Transactions,Unclaimed,Reports', 'Home,Redeem,Summary,Allocate,More'],
+    // + Card history (sales managers, HO, Gifsy, MIS — not SALES_ISR): ranks after the most-used, so it sits under More on a phone.
+    ['SALES_SO', 'Home,Redeem,Summary,Allocate,Transactions,Unclaimed,Reports,Card history', 'Home,Redeem,Summary,Allocate,More'],
     ['SALES_ISR', 'Home,Redeem,Summary,Allocate,Transactions,Unclaimed,Reports', 'Home,Redeem,Summary,Allocate,More'],
-    ['CLIENT_ADMIN', 'Home,Summary,Allocate,Transactions,Unclaimed,Reports,Approvals', 'Home,Summary,Transactions,Approvals,More'],
-    ['MIS_USER', 'Home,Summary,Transactions,Unclaimed,Reports', 'Home,Summary,Transactions,Unclaimed,Reports'],
-    ['GIFSY_ADMIN', 'Home,Summary,Allocate,Transactions,Unclaimed,Reports,Approvals,Payments,Setup', 'Home,Summary,Transactions,Approvals,More'],
+    // Owner 2026-12-07: + Outlet list (CLIENT_ADMIN only) and Employee hierarchy (CLIENT_ADMIN + GIFSY_ADMIN → /admin/hierarchy).
+    // + Approvers (owner 2026-12-07 — HO + Gifsy choose which MIS users may approve).
+    ['CLIENT_ADMIN', 'Home,Summary,Allocate,Transactions,Unclaimed,Reports,Card history,Approvals,Approver access,Outlet list,Employee hierarchy', 'Home,Summary,Transactions,Approvals,More'],
+    // MIS (ALL_NAV here = /me says approvals:true, i.e. head office allowed this MIS user to approve): + Approvals, which
+    // ranks first for them; the bar keeps Home + the 3 most-used + More.
+    ['MIS_USER', 'Home,Summary,Transactions,Unclaimed,Reports,Card history,Approvals', 'Home,Summary,Transactions,Approvals,More'],
+    ['GIFSY_ADMIN', 'Home,Summary,Allocate,Transactions,Unclaimed,Reports,Card history,Approvals,Approver access,Employee hierarchy,Payments,Setup', 'Home,Summary,Transactions,Approvals,More'],
   ])('%s sees nav: %s (phone bar: %s)', async (role, nav, bar) => {
     roleRef.current = role;
     render(page());
@@ -135,6 +140,10 @@ describe('/scratch layout', () => {
       ['Allocate', '/scratch/allocate'],
       ['Unclaimed', '/scratch/unclaimed'],
       ['Reports', '/scratch/reports'],
+      ['Card history', '/scratch/card-history'],
+      ['Approver access', '/scratch/approvers'],
+      ['Outlet list', '/scratch/outlets'],
+      ['Employee hierarchy', '/admin/hierarchy?from=scratch'],
     ]);
   });
 
@@ -159,10 +168,19 @@ describe('/scratch layout', () => {
 
   it('/me can only narrow the role menu, never widen it (MIS with a bogus allocate:true still gets no Allocate)', async () => {
     roleRef.current = 'MIS_USER';
-    meRef.current = ALL_NAV;
+    meRef.current = { ...ALL_NAV, approvals: false };
     render(page());
     await flush();
-    expect(screen.getByTestId('sidebar').textContent).toBe('Home,Summary,Transactions,Unclaimed,Reports');
+    expect(screen.getByTestId('sidebar').textContent).toBe('Home,Summary,Transactions,Unclaimed,Reports,Card history');
+  });
+
+  it('an MIS user WITHOUT the approve right never sees Approvals — also when /me fails (grant-only item)', async () => {
+    roleRef.current = 'MIS_USER';
+    meRef.current = 'fail';
+    render(page());
+    await flush();
+    expect(screen.getByTestId('scratch-me-failed')).toBeInTheDocument();
+    expect(screen.getByTestId('sidebar').textContent).toBe('Home,Summary,Transactions,Unclaimed,Reports,Card history');
   });
 
   it('/me not answered yet → no menu items (no flash of a wrong item), page still shown', async () => {
@@ -226,7 +244,7 @@ describe('/scratch layout', () => {
     render(page());
     await flush();
     expect(screen.getByTestId('sidebar').getAttribute('data-hrefs')).toBe(
-      '/scratch/home,/scratch/dashboard,/scratch/allocate,/scratch/transactions,/scratch/unclaimed,/scratch/reports,/scratch/approvals,/scratch/payments,/scratch/setup',
+      '/scratch/home,/scratch/dashboard,/scratch/allocate,/scratch/transactions,/scratch/unclaimed,/scratch/reports,/scratch/card-history,/scratch/approvals,/scratch/approvers,/admin/hierarchy?from=scratch,/scratch/payments,/scratch/setup',
     );
   });
 
@@ -238,13 +256,17 @@ describe('/scratch layout', () => {
     ['/scratch/transactions', 'Transactions'],
     ['/scratch/unclaimed', 'Unclaimed'],
     ['/scratch/reports', 'Reports'],
+    ['/scratch/card-history', 'Card history'],
     ['/scratch/approvals', 'Approvals'],
+    ['/scratch/approvers', 'Approver access'],
     ['/scratch/payments', 'Payments'],
     ['/scratch/setup/campaigns', 'Setup'],
     ['/scratch/setup/campaigns/c1', 'Setup'],
     ['/scratch/setup/outlets', 'Setup'],
     ['/scratch/setup/clubs/c1', 'Setup'],
     ['/scratch/setup/templates/c1', 'Setup'],
+    // Owner 2026-12-07: the client admin's Outlet list has its own path, so it never lights up together with Setup.
+    ['/scratch/outlets', 'Outlet list'],
   ])('on %s exactly one item is highlighted: %s (the Sidebar / NavBottom rule)', (path, label) => {
     // Same rule as components/layout/sidebar.tsx + nav-bottom.tsx: exact match or `href + '/'` prefix.
     const active = SCRATCH_NAV.filter((n) => path === n.href || path.startsWith(n.href + '/')).map((n) => n.label);

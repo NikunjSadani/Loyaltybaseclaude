@@ -13,21 +13,25 @@
  * old dashboard stays at `/scratch/dashboard`, labelled "Summary" in the menu (one label: the layout maps each item's
  * single `label`; the Home tile itself says "My summary" for SALES).
  */
-import { House, LayoutDashboard, Share2, Ticket, ListChecks, Settings, Link2, FileSpreadsheet, BadgeCheck, Banknote, MoreHorizontal } from 'lucide-react';
+import { House, LayoutDashboard, Share2, Ticket, ListChecks, Settings, Link2, FileSpreadsheet, BadgeCheck, Banknote, MoreHorizontal, Store, Network, History, UserCheck } from 'lucide-react';
 import type { NavItem } from '@/components/layout/nav-bottom';
 import { filterNavByMe, type ScratchMe, type ScratchNavKey, type ScratchViewerKind } from '@/lib/scratch/me';
 
 export const SCRATCH_SALES_ROLES = ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR'];
 
+/** Owner 2026-12-07 — the "Approver access" screen (which MIS users may approve). Not a prefix of /scratch/approvals. */
+export const SCRATCH_APPROVERS_PATH = '/scratch/approvers';
+
 /**
  * `roles` = the coarse role gate (before /scratch/me answers, and the backend's own role sets); `navKey` = the
  * per-user refinement from GET /scratch/me (`nav[navKey]` — e.g. no Allocate for a rep with nobody below them).
+ * `grantRoles` = roles that get the item ONLY with a per-person grant /me must confirm (hidden for them if /me failed).
  */
-export type ScratchNavItem = NavItem & { roles: 'all' | string[]; navKey?: ScratchNavKey };
+export type ScratchNavItem = NavItem & { roles: 'all' | string[]; navKey?: ScratchNavKey; grantRoles?: string[] };
 
 // Path constants live in the hook-free ./scratch-paths (server redirect pages import them); re-exported here.
-import { SCRATCH_HOME_PATH, SCRATCH_DASHBOARD_PATH, SCRATCH_SETUP_HOME } from './scratch-paths';
-export { SCRATCH_HOME_PATH, SCRATCH_DASHBOARD_PATH, SCRATCH_SETUP_HOME };
+import { SCRATCH_HOME_PATH, SCRATCH_DASHBOARD_PATH, SCRATCH_SETUP_HOME, SCRATCH_OUTLETS_PATH, ADMIN_HIERARCHY_PATH, ADMIN_HIERARCHY_FROM_SCRATCH } from './scratch-paths';
+export { SCRATCH_HOME_PATH, SCRATCH_DASHBOARD_PATH, SCRATCH_SETUP_HOME, SCRATCH_OUTLETS_PATH, ADMIN_HIERARCHY_PATH, ADMIN_HIERARCHY_FROM_SCRATCH };
 
 export const SCRATCH_NAV: ScratchNavItem[] = [
   // Home: every role, no navKey (/me has no `home` key — filterNavByMe keeps it). Always first + always on the phone bar.
@@ -40,8 +44,39 @@ export const SCRATCH_NAV: ScratchNavItem[] = [
   { href: '/scratch/unclaimed', label: 'Unclaimed', icon: Link2, roles: 'all', navKey: 'unclaimed' },
   // 1b B3 — the history Excel. /me narrows it to the roles that may download (HO / Gifsy / MIS / ZNM / NSM — OQ-19).
   { href: '/scratch/reports', label: 'Reports', icon: FileSpreadsheet, roles: 'all', navKey: 'reports' },
-  // 1b B1 — HO + Gifsy only (the role gate is exact: no per-user refinement, so no navKey — filterNavByMe keeps it).
-  { href: '/scratch/approvals', label: 'Approvals', icon: BadgeCheck, roles: ['CLIENT_ADMIN', 'GIFSY_ADMIN'] },
+  // Card history (old app CardHistory.tsx; owner-approved): HO, Gifsy, MIS and sales MANAGERS — not SALES_ISR (old app:
+  // not isr / vsr). /me `nav.cardHistory` hides it from a manager rung with nobody below them (no dead-end item; the
+  // page + API still refuse them plainly). Own path — no other item's href is a prefix of it (highlight rule).
+  {
+    href: '/scratch/card-history',
+    label: 'Card history',
+    icon: History,
+    roles: ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'CLIENT_ADMIN', 'GIFSY_ADMIN', 'MIS_USER'],
+    navKey: 'cardHistory',
+  },
+  // 1b B1 — HO + Gifsy, and an MIS user head office allowed to approve (owner 2026-12-07 "MIS user + approve right"):
+  // /me `nav.approvals` is true for HO / Gifsy and for a granted MIS only, so an ungranted MIS never sees it (nor when
+  // /me failed — grantRoles). The API re-checks the grant on every call.
+  {
+    href: '/scratch/approvals',
+    label: 'Approvals',
+    icon: BadgeCheck,
+    roles: ['CLIENT_ADMIN', 'GIFSY_ADMIN', 'MIS_USER'],
+    navKey: 'approvals',
+    grantRoles: ['MIS_USER'],
+  },
+  // Owner 2026-12-07 — "Approver access": head office (or Gifsy) chooses which MIS users may approve ("Can approve
+  // scratch cards"). HO + Gifsy only (exact role gate, no navKey). Not a prefix of /scratch/approvals (highlight rule).
+  { href: SCRATCH_APPROVERS_PATH, label: 'Approver access', icon: UserCheck, roles: ['CLIENT_ADMIN', 'GIFSY_ADMIN'] },
+  // Owner 2026-12-07 — head office maintains the campaign outlet list itself. CLIENT_ADMIN only (Gifsy reaches the same
+  // page under Setup → Outlets). Own path, not under /scratch/setup (highlight rule — see scratch-paths.ts). Exact role
+  // gate (the API: GIFSY_ADMIN + CLIENT_ADMIN, own tenant only), so no navKey.
+  { href: SCRATCH_OUTLETS_PATH, label: 'Outlet list', icon: Store, roles: ['CLIENT_ADMIN'] },
+  // Owner 2026-12-07 — the shared Employee Hierarchy admin page (outside /scratch). HO + Gifsy only (not MIS / SALES):
+  // the hierarchy APIs are GIFSY_ADMIN + CLIENT_ADMIN. A scratch-only tenant's CLIENT_ADMIN gets it without the loyalty
+  // menus (admin layout + lib/scratch-landing.tsx). `?from=scratch`: a CLIENT_ADMIN of a mixed tenant (scratch cards on,
+  // not scratch-only) lands in the full admin — the admin layout then shows "← Back to scratch cards" on this page.
+  { href: ADMIN_HIERARCHY_FROM_SCRATCH, label: 'Employee hierarchy', icon: Network, roles: ['CLIENT_ADMIN', 'GIFSY_ADMIN'] },
   // 1b B2 — prize payments: Gifsy only (exact role gate, no navKey).
   { href: '/scratch/payments', label: 'Payments', icon: Banknote, roles: ['GIFSY_ADMIN'] },
   { href: '/scratch/setup', label: 'Setup', icon: Settings, roles: ['GIFSY_ADMIN'], navKey: 'setup' },
@@ -63,7 +98,8 @@ export const SCRATCH_ROLE_PRIORITY: Record<ScratchViewerKind, string[]> = {
   SALES: ['/scratch/redeem', '/scratch/allocate', SCRATCH_DASHBOARD_PATH, '/scratch/transactions', '/scratch/unclaimed', '/scratch/reports'],
   HO: ['/scratch/approvals', SCRATCH_DASHBOARD_PATH, '/scratch/transactions', '/scratch/unclaimed', '/scratch/allocate', '/scratch/reports'],
   GIFSY: [SCRATCH_DASHBOARD_PATH, '/scratch/transactions', '/scratch/approvals', '/scratch/payments', '/scratch/setup', '/scratch/unclaimed'],
-  MIS: [SCRATCH_DASHBOARD_PATH, '/scratch/transactions', '/scratch/unclaimed', '/scratch/reports'],
+  // Approvals first for an MIS user head office allowed to approve (the only work they do); others never have it.
+  MIS: ['/scratch/approvals', SCRATCH_DASHBOARD_PATH, '/scratch/transactions', '/scratch/unclaimed', '/scratch/reports'],
 };
 
 /** The viewer kind for a role (the same split as the backend's /scratch/me `kind`). Pure. */
@@ -97,7 +133,7 @@ export function mobileNavSplit<T extends NavItem>(items: T[], role: string): { b
  */
 export function scratchNavFor(role: string, me: ScratchMe | null): ScratchNavItem[] {
   const roleNav = SCRATCH_NAV.filter((n) => n.roles === 'all' || n.roles.includes(role));
-  return filterNavByMe(roleNav, me);
+  return filterNavByMe(roleNav, me, role);
 }
 
 /** The Home tiles: the user's menu minus Home itself, the role's most-used first. Pure. */

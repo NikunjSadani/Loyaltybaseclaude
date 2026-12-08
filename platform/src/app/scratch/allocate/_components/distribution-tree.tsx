@@ -9,7 +9,14 @@
  *
  * Tree: built once from `reportingToId` (useMemo). Roots = people whose manager is not in the list — for a sales
  * viewer that is their direct reports, for the pool / MIS view the top of the hierarchy. Removed users who still
- * hold cards (`removedHolders`) are merged in and tagged "(removed)". Cycle-safe: the tree is built breadth-first
+ * hold cards (`removedHolders`), plus — from `removedPeople` (server 2026-12-07+) — removed people who redeemed cards
+ * but hold none and removed managers on the chain, are merged in at their real place and tagged "(removed)" (so a
+ * parent's Redeemed adds up from its visible children), so live people under a removed manager sit under them; "(manager not
+ * listed)" is left only for a manager the server genuinely did not send. With `removedPeople` present every removed row
+ * carries a real team figure; from an older server (no `removedPeople`) removed rows show own redemptions only, marked
+ * "*" and a note says totals may include removed people not shown. People caught in a reporting loop (bad data) are
+ * tagged "(reporting loop)" — the server counts each person once per loop, so each of them shows the loop's total.
+ * Cycle-safe: the tree is built breadth-first
  * with a visited set, and any people left unreached (a reportingTo loop) are attached as extra roots.
  * Only rows whose ancestors are all expanded are rendered.
  */
@@ -17,7 +24,7 @@ import React, { useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
-import { balanceOf, type ScratchTeamPerson, type ScratchTeamView } from '@/lib/scratch/allocation';
+import { balanceOf, hasRemovedTeamFigures, removedPeopleOf, type ScratchTeamPerson, type ScratchTeamView } from '@/lib/scratch/allocation';
 
 interface TreeNode {
   person: ScratchTeamPerson;
@@ -27,6 +34,8 @@ interface TreeNode {
   children: string[];
   /** reportingToId is set but that manager is not in the list (e.g. removed / out of scope) — shown as a root. */
   managerMissing: boolean;
+  /** Part of a reportingTo loop (incl. reporting to themselves) among the listed people. */
+  inLoop: boolean;
 }
 
 interface Tree {
@@ -45,11 +54,13 @@ function byLevelThenName(a: ScratchTeamPerson, b: ScratchTeamPerson): number {
 }
 
 /** Pure: build the display tree. Exported for tests. */
-export function buildDistributionTree(view: Pick<ScratchTeamView, 'members' | 'removedHolders'> & { actor?: Pick<ScratchTeamView['actor'], 'me'> }): Tree {
+export function buildDistributionTree(
+  view: Pick<ScratchTeamView, 'members' | 'removedHolders'> & Partial<Pick<ScratchTeamView, 'removedPeople'>> & { actor?: Pick<ScratchTeamView['actor'], 'me'> },
+): Tree {
   const meId = view.actor?.me?.id ?? null;
   const people = new Map<string, ScratchTeamPerson>();
   for (const p of view.members ?? []) people.set(p.id, p);
-  for (const p of view.removedHolders ?? []) if (!people.has(p.id)) people.set(p.id, p);
+  for (const p of removedPeopleOf(view)) if (!people.has(p.id)) people.set(p.id, p);
 
   const sorted = [...people.values()].sort(byLevelThenName);
   const kids = new Map<string, ScratchTeamPerson[]>();
@@ -65,6 +76,22 @@ export function buildDistributionTree(view: Pick<ScratchTeamView, 'members' | 'r
     }
   }
 
+  // Loop members: follow manager pointers inside the list; meeting the current path again closes a loop (O(N)).
+  const loop = new Set<string>();
+  const state = new Map<string, 1 | 2>();
+  for (const p of sorted) {
+    if (state.has(p.id)) continue;
+    const path: string[] = [];
+    let cur: string | null = p.id;
+    while (cur && people.has(cur) && !state.has(cur)) {
+      state.set(cur, 1);
+      path.push(cur);
+      cur = people.get(cur)!.reportingToId;
+    }
+    if (cur && state.get(cur) === 1) for (let i = path.indexOf(cur); i < path.length; i++) loop.add(path[i]);
+    for (const id of path) state.set(id, 2);
+  }
+
   const nodes = new Map<string, TreeNode>();
   const roots: string[] = [];
   // Breadth-first from each root; `nodes` doubles as the visited set, so a loop can never recurse forever.
@@ -74,13 +101,13 @@ export function buildDistributionTree(view: Pick<ScratchTeamView, 'members' | 'r
     const mgr = root.reportingToId;
     // The viewer's own direct reports point at the viewer (never in `members`) — those are real roots.
     const managerMissing = !!mgr && mgr !== root.id && mgr !== meId && !people.has(mgr);
-    nodes.set(root.id, { person: root, parentId: null, depth: 0, children: [], managerMissing });
+    nodes.set(root.id, { person: root, parentId: null, depth: 0, children: [], managerMissing, inLoop: loop.has(root.id) });
     const queue = [root.id];
     for (let i = 0; i < queue.length; i++) {
       const parent = nodes.get(queue[i])!;
       for (const c of kids.get(queue[i]) ?? []) {
         if (nodes.has(c.id)) continue;
-        nodes.set(c.id, { person: c, parentId: queue[i], depth: parent.depth + 1, children: [], managerMissing: false });
+        nodes.set(c.id, { person: c, parentId: queue[i], depth: parent.depth + 1, children: [], managerMissing: false, inLoop: loop.has(c.id) });
         parent.children.push(c.id);
         queue.push(c.id);
       }
@@ -185,7 +212,9 @@ export function CardDistributionTree({ view }: { view: ScratchTeamView }) {
   const stickyHead = `sticky left-0 z-20 bg-gray-50 ${stickyEdge}`;
   // Phone: cap the sticky column so deep teams can't fill the screen; names wrap below sm.
   const stickyCell = `sticky left-0 z-10 bg-white ${stickyEdge} max-w-[55vw] sm:max-w-none`;
-  const anyRemoved = rows.some((n) => n.person.removed);
+  // Older server: no team figure for removed users — their Redeemed is own-only, marked "*" with a footnote.
+  const removedOwnOnly = !hasRemovedTeamFigures(view);
+  const anyRemoved = removedOwnOnly && rows.some((n) => n.person.removed);
 
   return (
     <Card>
@@ -306,6 +335,11 @@ export function CardDistributionTree({ view }: { view: ScratchTeamView }) {
                                 {p.name}
                                 {p.removed && <span className="ml-1 text-xs font-medium text-red-700">(removed)</span>}
                                 {!p.removed && !p.isActive && <span className="ml-1 text-xs font-medium text-amber-700">(inactive)</span>}
+                                {n.inLoop && (
+                                  <span className="ml-1 text-xs font-medium text-amber-700" title="This person's reporting line loops back on itself — fix it in the employee hierarchy.">
+                                    (reporting loop)
+                                  </span>
+                                )}
                                 {n.managerMissing && (
                                   <span className="ml-1 text-xs font-medium text-gray-500" title={p.reportingToName ? `Reports to ${p.reportingToName}` : undefined}>
                                     (manager not listed)
@@ -339,8 +373,8 @@ export function CardDistributionTree({ view }: { view: ScratchTeamView }) {
                                 className="border-r border-gray-200 px-3 py-2 text-right tabular-nums whitespace-nowrap"
                                 data-testid={`redeemed-${p.id}-${c.id}`}
                               >
-                                {p.removed ? (
-                                  // Backend computes no team figure for removed users — own redemptions only, marked.
+                                {p.removed && removedOwnOnly ? (
+                                  // Older server: no team figure for removed users — own redemptions only, marked.
                                   <>
                                     {fmt(b.selfRedeemed)}
                                     <span aria-hidden>*</span>
@@ -364,6 +398,12 @@ export function CardDistributionTree({ view }: { view: ScratchTeamView }) {
               cards they passed on to their team. <strong className="font-medium text-gray-700">Redeemed</strong> = cards
               redeemed by this person or by anyone below them.
               {anyRemoved && <span data-testid="distribution-legend-removed"> * Removed users: their own redemptions only.</span>}
+              {removedOwnOnly && (
+                <span data-testid="distribution-legend-hidden-removed">
+                  {' '}
+                  Redeemed totals may include people who have been removed and are not shown here.
+                </span>
+              )}
             </p>
           </div>
         )}

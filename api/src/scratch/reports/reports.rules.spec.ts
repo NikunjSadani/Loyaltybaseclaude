@@ -6,6 +6,7 @@
  */
 import {
   canExport,
+  carriesCurrentLink,
   countMessages,
   deliveryOf,
   maskCards,
@@ -15,7 +16,9 @@ import {
   seesAmounts,
   viewerKindOf,
   waitingOf,
+  type MessageIn,
 } from './reports.rules';
+import type { ScratchReceiptState } from '../redeem/scratch-delivery-status';
 
 const NOW = new Date('2026-12-01T10:00:00.000Z').getTime();
 const ago = (ms: number) => new Date(NOW - ms);
@@ -52,14 +55,23 @@ describe('seesAmounts / canExport (D1′ scope, OQ-19)', () => {
 
 describe('navFor', () => {
   it('SALES: Allocate only with someone below them; Redeem always; no Setup; Reports only when they may download', () => {
-    expect(navFor('SALES', { hasTeam: true })).toEqual({ dashboard: true, allocate: true, redeem: true, transactions: true, setup: false, reports: false, unclaimed: true });
-    expect(navFor('SALES', { hasTeam: false })).toEqual({ dashboard: true, allocate: false, redeem: true, transactions: true, setup: false, reports: false, unclaimed: true });
+    expect(navFor('SALES', { hasTeam: true })).toEqual({ dashboard: true, allocate: true, redeem: true, transactions: true, setup: false, reports: false, unclaimed: true, approvals: false, cardHistory: true });
+    expect(navFor('SALES', { hasTeam: false })).toEqual({ dashboard: true, allocate: false, redeem: true, transactions: true, setup: false, reports: false, unclaimed: true, approvals: false, cardHistory: false });
     expect(navFor('SALES', { hasTeam: true, canExport: true }).reports).toBe(true);
+    // a stray canApprove never gives SALES Approvals
+    expect(navFor('SALES', { hasTeam: true, canApprove: true }).approvals).toBe(false);
+  });
+  it('MIS: Approvals ONLY with a live approver grant (owner 2026-12-07); nothing else changes', () => {
+    const without = navFor('MIS', { hasTeam: false });
+    const withGrant = navFor('MIS', { hasTeam: false, canApprove: true });
+    expect(without.approvals).toBe(false);
+    expect(withGrant).toEqual({ ...without, approvals: true });
+    expect(withGrant).toMatchObject({ allocate: false, redeem: false, setup: false });
   });
   it('HO: Allocate (pool operator), no Redeem; Gifsy also Setup; MIS read-only = Dashboard + Transactions + Reports + Unclaimed', () => {
-    expect(navFor('HO', { hasTeam: false })).toEqual({ dashboard: true, allocate: true, redeem: false, transactions: true, setup: false, reports: true, unclaimed: true });
-    expect(navFor('GIFSY', { hasTeam: false })).toEqual({ dashboard: true, allocate: true, redeem: false, transactions: true, setup: true, reports: true, unclaimed: true });
-    expect(navFor('MIS', { hasTeam: true })).toEqual({ dashboard: true, allocate: false, redeem: false, transactions: true, setup: false, reports: true, unclaimed: true });
+    expect(navFor('HO', { hasTeam: false })).toEqual({ dashboard: true, allocate: true, redeem: false, transactions: true, setup: false, reports: true, unclaimed: true, approvals: true, cardHistory: true });
+    expect(navFor('GIFSY', { hasTeam: false })).toEqual({ dashboard: true, allocate: true, redeem: false, transactions: true, setup: true, reports: true, unclaimed: true, approvals: true, cardHistory: true });
+    expect(navFor('MIS', { hasTeam: true })).toEqual({ dashboard: true, allocate: false, redeem: false, transactions: true, setup: false, reports: true, unclaimed: true, approvals: false, cardHistory: true });
   });
 });
 
@@ -109,8 +121,12 @@ describe('maskCards — SALES never get an unrevealed amount', () => {
 });
 
 describe('deliveryOf — latest LINK / LINK_RESEND message per channel', () => {
+  // Every message here carried the current link (H); the current-link rule has its own describe below.
+  const H = 'hash-current';
+  const dOf = (m: MessageIn[], now: number, receipts: Map<string, ScratchReceiptState> = new Map()) =>
+    deliveryOf(m.map((x) => ({ bodyVarsRef: { linkTokenHash: H }, ...x })), now, receipts, H);
   it('picks the newest link message per channel; QUEUED older than 2 min = NEVER_SENT', () => {
-    const d = deliveryOf(
+    const d = dOf(
       [
         { kind: 'LINK', channel: 'WHATSAPP', status: 'FAILED', error: 'x', createdAt: ago(600_000), sentAt: null, attemptedAt: ago(600_000) },
         { kind: 'LINK_RESEND', channel: 'WHATSAPP', status: 'SENT', error: null, createdAt: ago(60_000), sentAt: ago(59_000), attemptedAt: ago(60_000) },
@@ -126,7 +142,7 @@ describe('deliveryOf — latest LINK / LINK_RESEND message per channel', () => {
     ]);
   });
   it('a recent QUEUED row is still "sending", not a problem', () => {
-    const d = deliveryOf([{ kind: 'LINK', channel: 'SMS', status: 'QUEUED', error: null, createdAt: ago(10_000), sentAt: null, attemptedAt: null }], NOW);
+    const d = dOf([{ kind: 'LINK', channel: 'SMS', status: 'QUEUED', error: null, createdAt: ago(10_000), sentAt: null, attemptedAt: null }], NOW);
     expect(d[0]).toMatchObject({ status: 'QUEUED', neverSent: false, problem: false });
   });
   it('applies the delivery receipt: delivered / waiting / NOT delivered (a problem, with the reason)', () => {
@@ -137,27 +153,95 @@ describe('deliveryOf — latest LINK / LINK_RESEND message per channel', () => {
       ['rw', { status: 'READ', failureReason: null }],
       ['rs', { status: 'FAILED', failureReason: 'DLT template mismatch' }],
     ]);
-    const d = deliveryOf([row('WHATSAPP', 'rw'), row('SMS', 'rs')], NOW, receipts);
+    const d = dOf([row('WHATSAPP', 'rw'), row('SMS', 'rs')], NOW, receipts);
     expect(d[0]).toMatchObject({ channel: 'WHATSAPP', status: 'READ', problem: false, deliveryFailed: false });
     expect(d[1]).toMatchObject({ channel: 'SMS', status: 'FAILED', problem: true, deliveryFailed: true, error: 'Not delivered: DLT template mismatch' });
-    const waiting = deliveryOf([row('SMS', 'rq')], NOW, new Map([['rq', { status: 'SENT', failureReason: null }]]));
+    const waiting = dOf([row('SMS', 'rq')], NOW, new Map([['rq', { status: 'SENT', failureReason: null }]]));
     expect(waiting[0]).toMatchObject({ status: 'SENT', problem: false });
   });
   it('a receipt still QUEUED/SENT more than 24 h after sentAt ⇒ NO_REPORT, a problem', () => {
     const old = { kind: 'LINK', channel: 'SMS', status: 'SENT', error: null, createdAt: ago(25 * 3_600_000), sentAt: ago(25 * 3_600_000), attemptedAt: null, receiptId: 'rq' };
-    const d = deliveryOf([old], NOW, new Map([['rq', { status: 'SENT', failureReason: null }]]));
+    const d = dOf([old], NOW, new Map([['rq', { status: 'SENT', failureReason: null }]]));
     expect(d[0]).toMatchObject({ status: 'NO_REPORT', problem: true, deliveryFailed: false });
   });
   it('receipt gone ⇒ SENT_REPORT_GONE (not a problem); persisted "Not delivered" stays a problem', () => {
     const base = { kind: 'LINK', channel: 'SMS', error: null, createdAt: ago(60_000), sentAt: ago(59_000), attemptedAt: null, receiptId: 'gone' };
-    expect(deliveryOf([{ ...base, status: 'SENT' }], NOW)[0]).toMatchObject({ status: 'SENT_REPORT_GONE', problem: false });
-    expect(deliveryOf([{ ...base, status: 'FAILED', error: 'Not delivered: blocked' }], NOW)[0]).toMatchObject({
+    expect(dOf([{ ...base, status: 'SENT' }], NOW)[0]).toMatchObject({ status: 'SENT_REPORT_GONE', problem: false });
+    expect(dOf([{ ...base, status: 'FAILED', error: 'Not delivered: blocked' }], NOW)[0]).toMatchObject({
       status: 'FAILED',
       problem: true,
       deliveryFailed: true,
     });
   });
 });
+describe('deliveryOf — only messages that carried the CURRENT link (owner 2026-12-07: resend on one channel)', () => {
+  const OLD = 'hash-old';
+  const NEW = 'hash-new';
+  const msg = (channel: string, hash: unknown, over: Partial<MessageIn> = {}): MessageIn => ({
+    kind: 'LINK', channel, status: 'SENT', error: null, createdAt: ago(600_000), sentAt: ago(599_000), attemptedAt: ago(600_000),
+    receiptId: null, bodyVarsRef: hash === undefined ? {} : { redemptionId: 'r1', linkTokenHash: hash, kind: 'link' }, ...over,
+  });
+
+  it('SMS-only resend: the earlier WhatsApp message (old link, even DELIVERED) is ignored — WhatsApp is left out', () => {
+    const receipts = new Map([['rw', { status: 'DELIVERED', failureReason: null }]]);
+    const d = deliveryOf(
+      [
+        msg('WHATSAPP', OLD, { receiptId: 'rw' }),
+        msg('SMS', OLD, { status: 'FAILED', error: 'DLT refused' }),
+        msg('SMS', NEW, { kind: 'LINK_RESEND', createdAt: ago(10_000), sentAt: ago(9_000), attemptedAt: ago(10_000) }),
+      ],
+      NOW,
+      receipts,
+      NEW,
+    );
+    expect(d).toEqual([expect.objectContaining({ channel: 'SMS', status: 'SENT_UNTRACKED', problem: false })]);
+  });
+
+  it('a "both" resend: both channels come from the NEW link, never the old FAILED rows', () => {
+    const d = deliveryOf(
+      [
+        msg('WHATSAPP', OLD, { status: 'FAILED', error: 'x' }),
+        msg('SMS', OLD, { status: 'FAILED', error: 'y' }),
+        msg('WHATSAPP', NEW, { kind: 'LINK_RESEND', createdAt: ago(5_000), receiptId: 'rw' }),
+        msg('SMS', NEW, { kind: 'LINK_RESEND', createdAt: ago(5_000), receiptId: 'rs' }),
+      ],
+      NOW,
+      new Map([
+        ['rw', { status: 'READ', failureReason: null }],
+        ['rs', { status: 'SENT', failureReason: null }],
+      ]),
+      NEW,
+    );
+    expect(d).toEqual([
+      expect.objectContaining({ channel: 'WHATSAPP', status: 'READ', problem: false }),
+      expect.objectContaining({ channel: 'SMS', status: 'SENT', problem: false }),
+    ]);
+  });
+
+  it('untracked sends (no receipt) on the current link read SENT_UNTRACKED; an old-link untracked row is ignored', () => {
+    const d = deliveryOf([msg('WHATSAPP', OLD), msg('SMS', NEW, { createdAt: ago(1_000) })], NOW, new Map(), NEW);
+    expect(d).toEqual([expect.objectContaining({ channel: 'SMS', status: 'SENT_UNTRACKED', problem: false })]);
+  });
+
+  it('newer message for an OLD link never wins over the current one (order by time is not enough)', () => {
+    const d = deliveryOf([msg('SMS', NEW, { createdAt: ago(60_000) }), msg('SMS', OLD, { status: 'FAILED', error: 'z', createdAt: ago(1_000) })], NOW, new Map(), NEW);
+    expect(d).toEqual([expect.objectContaining({ channel: 'SMS', status: 'SENT_UNTRACKED' })]);
+  });
+
+  it('Gifsy "Get link" (rotation, no message) ⇒ no channel carries the current link ⇒ empty', () => {
+    expect(deliveryOf([msg('WHATSAPP', OLD), msg('SMS', OLD)], NOW, new Map(), NEW)).toEqual([]);
+  });
+
+  it('carriesCurrentLink: exact hash only; missing / malformed bodyVarsRef never counts', () => {
+    expect(carriesCurrentLink({ linkTokenHash: NEW }, NEW)).toBe(true);
+    expect(carriesCurrentLink({ linkTokenHash: OLD }, NEW)).toBe(false);
+    expect(carriesCurrentLink({}, NEW)).toBe(false);
+    expect(carriesCurrentLink(null, NEW)).toBe(false);
+    expect(carriesCurrentLink([NEW], NEW)).toBe(false);
+    expect(carriesCurrentLink('x', NEW)).toBe(false);
+  });
+});
+
 
 describe('countMessages — failed / never sent from the latest message of each (redemption, channel, kind group)', () => {
   it('counts FAILED + NOT_CONFIGURED + INVALID_RECIPIENT as failed; old QUEUED as never sent; recent QUEUED as sending', () => {

@@ -64,6 +64,8 @@ export const DEFAULT_CLIENT_CONFIG: ClientConfig = {
     // Scratch cards (D25-1) — OFF unless the tenant's clients.features sets them.
     scratchCards: false,
     scratchOnly: false,
+    scratchHideTier: false,
+    scratchOutletMapping: false,
     partnerApp: {
       showSchemes: true,
       showInvoices: false,

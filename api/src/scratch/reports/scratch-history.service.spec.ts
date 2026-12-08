@@ -40,6 +40,7 @@ const row = (over: Record<string, any> = {}) => ({
   scratchCompletedAt: null,
   linkIssuedAt: new Date(NOW - 60_000),
   linkSendCount: 1,
+  linkTokenHash: 'h-cur',
   zoneKey: 'su-Z',
   redeemedBySalesUser: { id: 'su-X', employeeCode: 'E-su-X', deletedAt: null, user: { name: 'Rep X' }, hierarchyLevel: { code: 'XSR', name: 'XSR' } },
   outlet: { outletCode: '123456', name: 'Sharma Stores', inList: true },
@@ -48,7 +49,7 @@ const row = (over: Record<string, any> = {}) => ({
     { id: 'c1', cardNumber: 'PL-A', slot: 1, amountPaise: 5_000n, revealedAt: new Date(NOW - 30_000), approvalStatus: 'APPROVED', payoutStatus: 'PAID', approvedAt: new Date(NOW), approvalRemark: null, approvalSubRemark: null, utr: 'UTR9', paidAt: new Date(NOW), payoutFailureReason: null },
     { id: 'c2', cardNumber: 'PL-B', slot: 2, amountPaise: 777_700n, revealedAt: null, approvalStatus: 'PENDING', payoutStatus: 'NONE', approvedAt: null, approvalRemark: null, approvalSubRemark: null, utr: null, paidAt: null, payoutFailureReason: null },
   ],
-  messages: [{ id: 'm1', kind: 'LINK', channel: 'WHATSAPP', status: 'FAILED', error: 'DLT refused', createdAt: new Date(NOW - 60_000), sentAt: null, attemptedAt: new Date(NOW - 60_000), receiptId: null }],
+  messages: [{ id: 'm1', kind: 'LINK', bodyVarsRef: { linkTokenHash: 'h-cur' }, channel: 'WHATSAPP', status: 'FAILED', error: 'DLT refused', createdAt: new Date(NOW - 60_000), sentAt: null, attemptedAt: new Date(NOW - 60_000), receiptId: null }],
   ...over,
 });
 
@@ -64,6 +65,8 @@ function makePrisma(opts: { rows?: any[]; cards?: number; count?: number } = {})
       }),
       findMany: jest.fn(async ({ where }: any) => (where.clientId !== T ? [] : where.id?.in ? PEOPLE.filter((p) => where.id.in.includes(p.id)) : PEOPLE)),
     },
+    // Gifsy hand-over lookup (receiptsFor): no ROTATE tokens unless a test says so.
+    scratchLinkToken: { findMany: jest.fn(async () => []) },
     scratchCampaign: { findFirst: jest.fn(async ({ where }: any) => (where.id === CAMPAIGN.id && where.clientId === T ? CAMPAIGN : null)) },
     client: { findUnique: jest.fn(async () => ({ features: { scratchCards: true }, status: 'ACTIVE' })) },
     scratchRedemption: {
@@ -115,8 +118,11 @@ describe('B3 history Excel — who may download (OQ-19)', () => {
     expect(JSON.stringify(rows)).not.toMatch(/7777/);
     expect(rows[0]).toMatchObject({ 'Card number': 'PL-A', UTR: 'UTR9', Payout: 'Paid', 'Zone': 'Person su-Z · E-su-Z' });
     expect(rows[0]['Managers above']).toBe('SO: Person su-S (E-su-S) › ASM: Person su-A (E-su-A) › ZNM: Person su-Z (E-su-Z) › NSM: Person su-N (E-su-N)');
-    expect(rows[0]['WhatsApp link']).toBe('Failed — DLT refused');
-    expect(rows[0]['SMS link']).toMatch(/^Never sent — no link message/);
+    // owner 2026-12-07: no WhatsApp / SMS delivery columns in a SALES file
+    expect(Object.keys(rows[0])).not.toContain('WhatsApp link');
+    expect(Object.keys(rows[0])).not.toContain('SMS link');
+    expect(JSON.stringify(rows)).not.toMatch(/DLT refused|No message with the current link/);
+    expect(sheet(out.buffer, 'About').map((r: any) => r.Item)).not.toContain('Delivery columns');
     // team scope: the redemption read is restricted to the caller's team
     const where = JSON.stringify(p.scratchRedemption.findMany.mock.calls[0][0].where);
     expect(where).toContain('su-X');
@@ -163,12 +169,40 @@ describe('B4 unclaimed list', () => {
     await expect(svcOf(p).unclaimed(u('CLIENT_ADMIN'), 'camp1', { progress: 'SCRATCHING' })).rejects.toBeInstanceOf(BadRequestException);
   });
 
-  it('SALES (any rung): team-scoped, unrevealed amounts masked, resend allowed; missing channel = delivery problem', async () => {
+  it('SALES (any rung): team-scoped, unrevealed amounts masked, resend allowed; NO delivery status (owner 2026-12-07)', async () => {
     const out = await svcOf().unclaimed(u('SALES_SO'), 'camp1', {});
     expect(out.scope).toBe('team');
     expect(JSON.stringify(out)).not.toContain('777700');
-    expect(out.items[0]).toMatchObject({ canResend: true, deliveryProblem: true, managers: expect.stringContaining('ASM: Person su-A') });
+    expect(out.items[0]).toMatchObject({ canResend: true, delivery: null, deliveryProblem: null, managers: expect.stringContaining('ASM: Person su-A') });
+    expect(JSON.stringify(out)).not.toContain('DLT refused');
     expect(out.canExport).toBe(false);
+    await expect(svcOf().unclaimed(u('SALES_SO'), 'camp1', { delivery: 'problem' })).rejects.toThrow('Delivery status is shown to head office, Gifsy and MIS only.');
+  });
+
+  it('HO: a link Gifsy handed over by hand (no message) is NOT "not delivered" (audit 2026-12-08)', async () => {
+    const p = makePrisma({ rows: [row({ id: 'h', ref: 'R9', linkTokenHash: 'h-rot', messages: [] })] });
+    p.scratchLinkToken.findMany = jest.fn(async () => [{ hash: 'h-rot' }]);
+    const out = await svcOf(p).unclaimed(u('CLIENT_ADMIN'), 'camp1', {});
+    expect(out.items[0]).toMatchObject({ linkHandedOver: true, deliveryProblem: false });
+  });
+
+  it('HO: "link not delivered" = the current link reached the outlet on NO channel (owner 2026-12-07)', async () => {
+    const m = (channel: string, status: string, error: string | null = null) => ({
+      id: `m-${channel}-${status}`, kind: 'LINK', bodyVarsRef: { linkTokenHash: 'h-cur' }, channel, status, error, createdAt: new Date(NOW - 60_000), sentAt: status === 'SENT' ? new Date(NOW - 59_000) : null, attemptedAt: new Date(NOW - 60_000), receiptId: null,
+    });
+    const rows = [
+      row({ id: 'one-ok', ref: 'R1', messages: [m('WHATSAPP', 'FAILED', 'x'), m('SMS', 'SENT')] }), // SMS carried it ⇒ fine
+      row({ id: 'skipped', ref: 'R2', messages: [m('SMS', 'SENT')] }), // WhatsApp skipped by an SMS-only resend ⇒ fine
+      row({ id: 'none-ok', ref: 'R3', messages: [m('WHATSAPP', 'FAILED', 'x'), m('SMS', 'FAILED', 'y')] }), // ⇒ problem
+      row({ id: 'nothing', ref: 'R4', messages: [] }), // no current-link message at all ⇒ problem
+    ];
+    const out = await svcOf(makePrisma({ rows })).unclaimed(u('CLIENT_ADMIN'), 'camp1', {});
+    expect(out.items.map((i: any) => [i.ref, i.deliveryProblem])).toEqual([
+      ['R1', false],
+      ['R2', false],
+      ['R3', true],
+      ['R4', true],
+    ]);
   });
 
   it('MIS: read-only — rows never offer resend', async () => {
@@ -186,7 +220,14 @@ describe('B4 unclaimed Excel', () => {
     const rows = sheet(out.buffer, 'Unclaimed links');
     expect(rows).toHaveLength(1);
     expect(Object.keys(rows[0]).some((k) => /amount/i.test(k))).toBe(false);
-    expect(rows[0]).toMatchObject({ 'Outlet progress': 'Opened', 'WhatsApp link': 'Failed — DLT refused' });
+    expect(rows[0]).toMatchObject({ 'Outlet progress': 'Opened' });
+    // owner 2026-12-07: no delivery columns in a SALES (ZNM) file …
+    expect(Object.keys(rows[0])).not.toContain('WhatsApp link');
+    expect(Object.keys(rows[0])).not.toContain('SMS link');
+    expect(JSON.stringify(rows)).not.toContain('DLT refused');
+    // … HO keeps them
+    const ho = sheet((await svcOf(makePrisma()).unclaimedXlsx(u('CLIENT_ADMIN'), 'camp1', {})).buffer, 'Unclaimed links');
+    expect(ho[0]).toMatchObject({ 'WhatsApp link': 'Failed — DLT refused' });
     expect(p.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ entityType: 'ScratchUnclaimedExport' }) }));
   });
   it('over the redemption cap → refused loudly', async () => {
@@ -246,12 +287,18 @@ describe('audit 2026-12-02 fixes', () => {
     expect(out.items[0].managers).toContain('ZNM: Person su-Z');
   });
 
-  it('"Link not delivered only" on unclaimed also counts a channel with NO link message (same rule as the red rows)', async () => {
+  it('"Link not delivered only" on unclaimed = no channel carried the current link (owner 2026-12-07, same rule as the rows)', async () => {
     const p = makePrisma();
     await svcOf(p).unclaimed(u('CLIENT_ADMIN'), 'camp1', { delivery: 'problem' });
     const sqls = p.$queryRaw.mock.calls.map((c: any[]) => (c[0] as string[]).join('?'));
-    expect(sqls.some((s: string) => s.includes('NOT EXISTS') && s.includes("'SMS'"))).toBe(true);
-    // The transactions list keeps its own rule (no missing-channel query).
+    const sql = sqls.find((s: string) => s.includes('NOT EXISTS'))!;
+    expect(sql).toBeDefined();
+    expect(sql).toContain('SELECT r.id FROM scratch_redemptions r');
+    expect(sql).toContain(`m."bodyVarsRef"->>'linkTokenHash' = r."linkTokenHash"`);
+    expect(sql).toContain('WHERE NOT COALESCE(');
+    // a link Gifsy handed over by hand is not a delivery problem (audit 2026-12-08)
+    expect(sql).toContain(`NOT EXISTS (SELECT 1 FROM scratch_link_tokens h WHERE h."clientId" = ? AND h.hash = r."linkTokenHash" AND h.source = 'ROTATE')`);
+    // The transactions list keeps its own rule (no "no channel reached" query).
     const t = makePrisma();
     await new ScratchReportsService(t, { removedHolders: jest.fn() } as any).redemptions(u('CLIENT_ADMIN'), 'camp1', { delivery: 'problem' });
     expect(t.$queryRaw.mock.calls.map((c: any[]) => (c[0] as string[]).join('?')).some((s: string) => s.includes('NOT EXISTS'))).toBe(false);

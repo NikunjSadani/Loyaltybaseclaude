@@ -14,8 +14,12 @@ import { call, type FundResult } from '@/lib/fund';
 import type { ScratchLiveState } from '@/lib/scratch/setup';
 
 export type ScratchViewerKind = 'SALES' | 'HO' | 'GIFSY' | 'MIS';
-/** `reports` = the 1b history Excel (only roles that may download — OQ-19); `unclaimed` = the 1b unclaimed-links list. */
-export type ScratchNavKey = 'dashboard' | 'allocate' | 'redeem' | 'transactions' | 'unclaimed' | 'reports' | 'setup';
+/**
+ * `reports` = the 1b history Excel (only roles that may download — OQ-19); `unclaimed` = the 1b unclaimed-links list;
+ * `approvals` = card approvals (HO + Gifsy, and an MIS user head office allowed to approve — owner 2026-12-07);
+ * `cardHistory` = Card history (HO / Gifsy / MIS; SALES only with someone below them — no dead-end item).
+ */
+export type ScratchNavKey = 'dashboard' | 'allocate' | 'redeem' | 'transactions' | 'unclaimed' | 'reports' | 'setup' | 'approvals' | 'cardHistory';
 
 export interface ScratchMeCampaign {
   id: string;
@@ -26,8 +30,10 @@ export interface ScratchMeCampaign {
   liveState: ScratchLiveState;
   live: boolean;
   closedReason: string | null;
-  /** `held` = cards the caller holds (SALES only). */
+  /** `held` = cards the caller holds (SALES only). Empty when the tier is hidden from the caller (`ScratchMe.tierHidden`). */
   clubs: { id: string; name: string; sortOrder: number; held?: number }[];
+  /** SALES: every card the caller holds in this campaign, all clubs together. */
+  cardsInHand?: number;
 }
 
 export interface ScratchMe {
@@ -46,6 +52,11 @@ export interface ScratchMe {
     teamSize: number;
   };
   nav: Record<ScratchNavKey, boolean>;
+  /**
+   * "Hide the tier from reps and outlets" (owner 2026-12-07): true for a SALES_ISR on a tenant with the switch ON —
+   * the server sends no club anywhere; screens show one combined "cards in hand" and no club column / filter.
+   */
+  tierHidden?: boolean;
   campaigns: ScratchMeCampaign[];
 }
 
@@ -58,10 +69,32 @@ export type ScratchMeState =
   | { status: 'error'; message: string }
   | { status: 'ready'; me: ScratchMe };
 
-/** Keep only the nav items `/scratch/me` says apply. Items without a key are kept. Pure. */
-export function filterNavByMe<T extends { navKey?: ScratchNavKey }>(items: T[], me: ScratchMe | null): T[] {
-  if (!me) return items;
+/**
+ * Keep only the nav items `/scratch/me` says apply. Items without a key are kept. `me` null (/me failed) keeps the role
+ * menu — EXCEPT items whose `grantRoles` include `role`: those exist for that role only with a per-person grant that
+ * only /me can confirm (e.g. Approvals for an MIS user), so they stay hidden until /me says so. Pure.
+ */
+export function filterNavByMe<T extends { navKey?: ScratchNavKey; grantRoles?: string[] }>(items: T[], me: ScratchMe | null, role?: string): T[] {
+  if (!me) return items.filter((i) => !(role && i.grantRoles?.includes(role)));
   return items.filter((i) => !i.navKey || me.nav[i.navKey] === true);
+}
+
+const SCRATCH_ROLE_LABEL: Record<string, string> = { CLIENT_ADMIN: 'Head office', GIFSY_ADMIN: 'Gifsy admin' };
+const SALES_ROLE_SET = new Set(['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR']);
+
+/**
+ * The ONE role label of the scratch portal (sidebar, phone header pill, Home): "Head office", "Gifsy admin", "Sales",
+ * and for MIS "MIS (view + approvals)" when /me says head office allowed them to approve, else "MIS (view only)". Pure.
+ */
+export function scratchRoleLabel(role: string, me: Pick<ScratchMe, 'nav'> | null): string {
+  if (role === 'MIS_USER') return me?.nav.approvals === true ? 'MIS (view + approvals)' : 'MIS (view only)';
+  return SCRATCH_ROLE_LABEL[role] ?? (SALES_ROLE_SET.has(role) ? 'Sales' : '');
+}
+
+/** The "view only" note for read-only screens: a granted MIS user approves cards, so it says so (never contradictory). Pure. */
+export function scratchAccessNote(me: Pick<ScratchMe, 'readOnly' | 'nav'>): string {
+  if (!me.readOnly) return '';
+  return me.nav.approvals === true ? 'view only here · you can approve cards under Approvals' : 'view only';
 }
 
 const CAMPAIGN_KEY = 'scratch.portal.campaign';

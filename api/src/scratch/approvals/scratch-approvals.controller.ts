@@ -16,7 +16,7 @@ import { LimitedFileInterceptor, SPREADSHEET_UPLOAD_MAX_BYTES } from '../../comm
 import { CurrentUser, JwtPayload } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { ScratchFeatureGuard } from '../scratch-feature.guard';
-import { SCRATCH_GIFSY_ROLES, SCRATCH_HO_ROLES } from '../scratch.types';
+import { SCRATCH_GIFSY_ROLES, SCRATCH_HO_ROLES, SCRATCH_MIS_ROLES } from '../scratch.types';
 import { ScratchApprovalsService } from './scratch-approvals.service';
 import {
   ScratchApprovalConfirmDto,
@@ -28,8 +28,12 @@ import {
 
 const XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
-/** HO (CLIENT_ADMIN, D9) + assumed GIFSY_ADMIN — design §5.2 *1b*. No MIS, no SALES, no GIFSY_STAFF. */
-export const SCRATCH_APPROVER_ROLES = [...SCRATCH_HO_ROLES, ...SCRATCH_GIFSY_ROLES] as const;
+/**
+ * HO (CLIENT_ADMIN, D9) + assumed GIFSY_ADMIN — design §5.2 *1b* — plus MIS_USER, which the SERVICE admits ONLY with a
+ * live "Can approve scratch cards" grant in its tenant (owner 2026-12-07; any other MIS user gets 403). No SALES, no
+ * GIFSY_STAFF.
+ */
+export const SCRATCH_APPROVER_ROLES = [...SCRATCH_HO_ROLES, ...SCRATCH_GIFSY_ROLES, ...SCRATCH_MIS_ROLES] as const;
 
 /**
  * /v1/scratch/campaigns/:campaignId/approvals (WP-B1). ScratchFeatureGuard: module flag on (404), un-assumed Gifsy ⇒

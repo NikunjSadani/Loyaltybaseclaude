@@ -18,6 +18,7 @@ import {
   UNCLAIMED_HEADERS,
   unclaimedDeliveryProblem,
   unclaimedProgressFilter,
+  unclaimedHeadersFor,
   unclaimedRow,
 } from './history.rules';
 
@@ -45,10 +46,15 @@ describe('deliveryText / unclaimedDeliveryProblem', () => {
     expect(deliveryText({ status: 'SENT_UNTRACKED', error: null })).toBe('Sent — delivery not tracked');
     expect(deliveryText(undefined)).toBe(NO_MESSAGE_TEXT);
   });
-  it('a channel with no link message at all is a problem', () => {
-    expect(unclaimedDeliveryProblem([{ channel: 'WHATSAPP', problem: false }])).toBe(true);
+  it('owner 2026-12-07: a problem only when the current link reached the outlet on NO channel', () => {
+    // reached on one channel (the other skipped by a single-channel resend, or failed) ⇒ fine
+    expect(unclaimedDeliveryProblem([{ channel: 'WHATSAPP', problem: false }])).toBe(false);
     expect(unclaimedDeliveryProblem([{ channel: 'WHATSAPP', problem: false }, { channel: 'SMS', problem: false }])).toBe(false);
-    expect(unclaimedDeliveryProblem([{ channel: 'WHATSAPP', problem: false }, { channel: 'SMS', problem: true }])).toBe(true);
+    expect(unclaimedDeliveryProblem([{ channel: 'WHATSAPP', problem: false }, { channel: 'SMS', problem: true }])).toBe(false);
+    // every channel failed, or nothing carried the current link ⇒ problem
+    expect(unclaimedDeliveryProblem([{ channel: 'WHATSAPP', problem: true }, { channel: 'SMS', problem: true }])).toBe(true);
+    expect(unclaimedDeliveryProblem([{ channel: 'SMS', problem: true }])).toBe(true);
+    expect(unclaimedDeliveryProblem([])).toBe(true);
   });
 });
 
@@ -192,5 +198,48 @@ describe('unclaimedRow (B4)', () => {
     expect(r['Days waiting (since redeemed)']).toBe(5);
     expect(r['SMS link']).toBe(NO_MESSAGE_TEXT);
     expect(r['Outlet progress']).toBe('Opened');
+  });
+  it('SALES (owner 2026-12-07): no WhatsApp / SMS delivery columns — in the headers or the row', () => {
+    expect(unclaimedHeadersFor(false)).not.toContain('WhatsApp link');
+    expect(unclaimedHeadersFor(false)).not.toContain('SMS link');
+    expect(unclaimedHeadersFor(true)).toEqual([...UNCLAIMED_HEADERS]);
+    const r = unclaimedRow('acme', red({ delivery: null }), NOW, { internal: false });
+    expect(Object.keys(r)).toEqual(unclaimedHeadersFor(false));
+  });
+});
+
+describe('history SALES files: no delivery columns (owner 2026-12-07)', () => {
+  it('historyHeadersFor(false) drops WhatsApp / SMS link; rows stay aligned', () => {
+    const headers = historyHeadersFor(false);
+    expect(headers).not.toContain('WhatsApp link');
+    expect(headers).not.toContain('SMS link');
+    const rows = historyRows('acme', red({ delivery: null }), new Map(), { internal: false });
+    for (const row of rows) expect(row).toHaveLength(headers.length);
+    expect(JSON.stringify(rows)).not.toContain(NO_MESSAGE_TEXT);
+  });
+});
+
+describe('"Outlet beats + ISR mapping" columns (owner 2026-12-08)', () => {
+  it('switch ON: "Beat name" + "Mapped ISR" right after "Outlet name", for internal and SALES files; OFF unchanged', () => {
+    for (const internal of [true, false]) {
+      const off = historyHeadersFor(internal);
+      const on = historyHeadersFor(internal, true);
+      const at = off.indexOf('Outlet name');
+      expect(on).toEqual([...off.slice(0, at + 1), 'Beat name', 'Mapped ISR', ...off.slice(at + 1)]);
+      const r = red({ beatName: 'Andheri Mon', mappedIsr: 'Ravi · ISR1' });
+      const rows = historyRows('acme', r, new Map(), { internal, mapping: true });
+      expect(rows[0]).toHaveLength(on.length);
+      expect(rows[0][on.indexOf('Beat name')]).toBe('Andheri Mon');
+      expect(rows[0][on.indexOf('Mapped ISR')]).toBe('Ravi · ISR1');
+      // the cells after the insert are unchanged (still line up with their headers)
+      const plain = historyRows('acme', r, new Map(), { internal });
+      expect(rows[0][on.indexOf('Link last sent (IST)')]).toBe(plain[0][off.indexOf('Link last sent (IST)')]);
+      expect(plain[0]).toHaveLength(off.length);
+    }
+    expect(historyRows('acme', red({ beatName: null, mappedIsr: null }), new Map(), { internal: true, mapping: true })[0][historyHeadersFor(true, true).indexOf('Mapped ISR')]).toBe('Unmapped');
+  });
+
+  it('a no-ID outlet reads "— (new, no ID yet)" in the Outlet ID cell', () => {
+    expect(historyRows('acme', red({ outletCode: '' }), new Map())[0][HISTORY_HEADERS.indexOf('Outlet ID')]).toBe('— (new, no ID yet)');
   });
 });

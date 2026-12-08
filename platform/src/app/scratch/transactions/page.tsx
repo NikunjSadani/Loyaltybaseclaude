@@ -14,8 +14,16 @@
  * (shown once, M6). MIS is read-only — no action buttons. Every outcome is shown, failures by channel with the reason.
  * Excel: HO / Gifsy / MIS, and SALES only at the ZNM / NSM levels (OQ-19) — masked exactly like the screen; built in
  * the browser with the formula-safe helpers (lib/xlsx-safe).
- * Self-dealing flags (security audit 2026-11-30): HO / Gifsy / MIS see each row's flags as plain-language badges (the
- * server's reason as the tooltip, and spelled out when the row is opened), a "Possible self-dealing only" filter
+ * Delivery (owner 2026-12-07 — "we dont need to show whatsapp and sms delivery status to the sales team"): SALES get
+ * `delivery: null` from the server — no delivery note, no per-channel lines, no "link not delivered" filter, no
+ * delivery columns in their Excel; a resend just says which channel(s) the new link went to.
+ * Layout (owner 2026-12-07 — "very cluttered … check how earlier it was being shown"): a compact table like the old
+ * app, ONE plain line per redemption (Date · Ref · Outlet · Rep · Club · Cards · Amount · Status; two lines on a
+ * phone). No badges: ONE amber "⚠ Check" / "⚠ Not in list" marker (reasons in the tooltip), and a red delivery note
+ * ONLY when a message went wrong. Opening a row shows everything (cards, flags explained, per-channel delivery, rep,
+ * mobile, actions). Resend offers WhatsApp / SMS / both (owner 2026-12-07); every choice rotates the link.
+ * Self-dealing flags (security audit 2026-11-30): HO / Gifsy / MIS see each row's flags as the marker (the server's
+ * reasons as the tooltip, and spelled out when the row is opened), a "Possible self-dealing only" filter
  * (`flagged=true`, deep link `?flagged=true` from the dashboard) and the flags column in the Excel file. SALES get
  * `flags: null` from the server and are never offered the filter (the API answers 403 to it) — a `?flagged=true`
  * link opened by a sales user is ignored.
@@ -23,9 +31,8 @@
 
 import React, { Suspense, useCallback, useEffect, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
-import { ChevronDown, ChevronRight, Download, Loader2, RefreshCw } from 'lucide-react';
+import { ChevronDown, ChevronRight, Download, Loader2 } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
-import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Modal } from '@/components/ui/modal';
 import { downloadBlob } from '@/lib/download';
@@ -35,7 +42,6 @@ import {
   approvalLabel,
   buildTransactionsWorkbook,
   deliveryCell,
-  deliveryLabel,
   exportFileName,
   istDateTime,
   isSelfDealingCode,
@@ -50,10 +56,14 @@ import {
   type ScratchTxPage,
   type ScratchTxRow,
   zoneLabel,
+  HANDED_OVER_TEXT,
 } from '@/lib/scratch/reports';
-import { ACCEPTED_STATUSES, deliveryTone, UNTRACKED_NOTE, untrackedOnly } from '@/lib/scratch/redeem';
+import { ACCEPTED_STATUSES } from '@/lib/scratch/redeem';
 import { appendUnique, useLatestRequest } from '@/lib/scratch/paging';
 import { ClosedBanner, ErrorBox, Loading, WithScratchCampaign } from '../_components/scratch-shared';
+import { channelName, channelsOf, ResendButtons, resendConfirmText, resendConfirmTitle, resendResultLines, type ResendChoice, type ResendResult } from '../_components/resend-choice';
+import { checkMarker, deliveryAlert, rowStatus } from './row-summary';
+import { outletIdLabel } from '@/lib/scratch/outlet-id';
 
 /** From after To (ISO yyyy-mm-dd compares as text) — the filter is refused with an inline error, never sent. */
 function dateRangeError(from?: string, to?: string): string | null {
@@ -87,8 +97,11 @@ type ListState = { status: 'loading' } | { status: 'error'; message: string } | 
 
 function Transactions({ me, campaign, picker, initial }: { me: ScratchMe; campaign: ScratchMeCampaign; picker: React.ReactNode; initial: ScratchTxFilters }) {
   const sales = me.kind === 'SALES';
+  // "Hide the tier from reps and outlets" (owner 2026-12-07): no Club filter / column for this caller.
+  const tierHidden = me.tierHidden === true;
   // SALES never get the self-dealing filter (the API refuses it with a 403) — drop it from a deep link.
-  const [draft, setDraft] = useState<ScratchTxFilters>({ scope: sales ? 'team' : 'all', ...initial, ...(sales ? { flagged: '' } : {}) });
+  // …nor the "link not delivered" filter (owner 2026-12-07: no delivery status for the sales team — the API refuses it).
+  const [draft, setDraft] = useState<ScratchTxFilters>({ scope: sales ? 'team' : 'all', ...initial, ...(sales ? { flagged: '', delivery: '' } : {}) });
   const [filters, setFilters] = useState<ScratchTxFilters>(draft);
   const [list, setList] = useState<ListState>({ status: 'loading' });
   const [more, setMore] = useState<{ busy: boolean; error: string | null }>({ busy: false, error: null });
@@ -188,17 +201,19 @@ function Transactions({ me, campaign, picker, initial }: { me: ScratchMe; campai
             ))}
           </select>
         </label>
-        <label className="flex flex-col text-xs text-gray-600">
-          Club
-          <select aria-label="Club" className="mt-1 rounded-lg border border-gray-300 px-2 py-2 text-sm" value={draft.clubId ?? ''} onChange={(e) => set({ clubId: e.target.value })}>
-            <option value="">Any</option>
-            {campaign.clubs.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name}
-              </option>
-            ))}
-          </select>
-        </label>
+        {!tierHidden && (
+          <label className="flex flex-col text-xs text-gray-600">
+            Club
+            <select aria-label="Club" className="mt-1 rounded-lg border border-gray-300 px-2 py-2 text-sm" value={draft.clubId ?? ''} onChange={(e) => set({ clubId: e.target.value })}>
+              <option value="">Any</option>
+              {campaign.clubs.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         <label className="flex flex-col text-xs text-gray-600">
           Outlet list
           <select aria-label="Outlet list" className="mt-1 rounded-lg border border-gray-300 px-2 py-2 text-sm" value={draft.inList ?? ''} onChange={(e) => set({ inList: e.target.value as '' | 'true' | 'false' })}>
@@ -247,10 +262,13 @@ function Transactions({ me, campaign, picker, initial }: { me: ScratchMe; campai
             onChange={(e) => set({ q: e.target.value })}
           />
         </label>
-        <label className="flex items-center gap-2 text-sm text-gray-700 self-end pb-2">
-          <input type="checkbox" checked={draft.delivery === 'problem'} onChange={(e) => set({ delivery: e.target.checked ? 'problem' : '' })} />
-          Link not delivered only
-        </label>
+        {/* Delivery status is for head office, Gifsy and MIS only (owner 2026-12-07) — the API refuses it to SALES. */}
+        {!sales && (
+          <label className="flex items-center gap-2 text-sm text-gray-700 self-end pb-2">
+            <input type="checkbox" checked={draft.delivery === 'problem'} onChange={(e) => set({ delivery: e.target.checked ? 'problem' : '' })} />
+            Link not delivered only
+          </label>
+        )}
         {!sales && (
           <label className="flex items-center gap-2 text-sm text-gray-700 self-end pb-2">
             <input type="checkbox" checked={draft.flagged === 'true'} onChange={(e) => set({ flagged: e.target.checked ? 'true' : '' })} />
@@ -292,11 +310,36 @@ function Transactions({ me, campaign, picker, initial }: { me: ScratchMe; campai
               <CardContent className="py-6 text-sm text-gray-600">No redemptions match these filters.</CardContent>
             </Card>
           ) : (
-            <ul className="space-y-2" aria-label="Redemptions">
-              {list.items.map((r) => (
-                <TxRow key={r.id} row={r} campaignId={campaign.id} onChanged={replaceRow} />
-              ))}
-            </ul>
+            // Compact table (owner 2026-12-07: like the old app — one plain line per redemption; detail on demand).
+            <div className="overflow-x-auto rounded-xl border border-gray-200 bg-white">
+              <table className="w-full text-sm" aria-label="Redemptions" data-testid="tx-table">
+                <thead className="hidden md:table-header-group">
+                  <tr className="border-b border-gray-200 text-left text-xs font-medium text-gray-500">
+                    <th scope="col" className="w-8 pl-2 py-2">
+                      <span className="sr-only">Details</span>
+                    </th>
+                    <th scope="col" className="px-2 py-2">Date</th>
+                    <th scope="col" className="px-2 py-2">Ref</th>
+                    <th scope="col" className="px-2 py-2">Outlet</th>
+                    <th scope="col" className="px-2 py-2">Rep</th>
+                    {!tierHidden && (
+                      <th scope="col" className="px-2 py-2">
+                        Club
+                      </th>
+                    )}
+                    <th scope="col" className="px-2 py-2 text-right">Cards</th>
+                    <th scope="col" className="px-2 py-2 text-right">Amount</th>
+                    <th scope="col" className="px-2 py-2">Status</th>
+                    <th scope="col" className="md:hidden">
+                      <span className="sr-only">Redemption</span>
+                    </th>
+                  </tr>
+                </thead>
+                {list.items.map((r) => (
+                  <TxRow key={r.id} row={r} campaignId={campaign.id} onChanged={replaceRow} showClub={!tierHidden} />
+                ))}
+              </table>
+            </div>
           )}
           {more.error && <ErrorBox message={more.error} onRetry={() => void loadMore()} />}
           {list.page.nextCursor && (
@@ -310,51 +353,66 @@ function Transactions({ me, campaign, picker, initial }: { me: ScratchMe; campai
   );
 }
 
-const deliveryVariant = deliveryTone;
+/** Columns of the compact table: expand + Date · Ref · Outlet · Rep · Club · Cards · Amount · Status, + the phone cell. */
+const ALL_COLS = 10;
+const TD = 'hidden md:table-cell px-2 py-2 align-middle';
 
-function TxRow({ row, campaignId, onChanged }: { row: ScratchTxRow; campaignId: string; onChanged: (r: ScratchTxRow) => void }) {
+/** The single amber "check this" marker — reasons in the tooltip (full) and for screen readers (short). */
+function CheckMarker({ row, testId }: { row: ScratchTxRow; testId?: string }) {
+  const m = checkMarker(row);
+  if (!m) return null;
+  return (
+    <span className="whitespace-nowrap text-xs font-medium text-amber-700" title={m.reasons.join('\n')} data-testid={testId}>
+      <span aria-hidden="true">⚠ </span>
+      {m.label}
+      <span className="sr-only">: {m.short.join('; ')}</span>
+    </span>
+  );
+}
+
+/** Red delivery note — only when a message went wrong; the per-channel reasons are the tooltip. */
+function DeliveryAlert({ row, testId }: { row: ScratchTxRow; testId?: string }) {
+  const a = deliveryAlert(row);
+  if (!a) return null;
+  return (
+    <span className="whitespace-nowrap text-xs text-red-700" title={a.details.join('\n')} data-testid={testId}>
+      {a.label}
+    </span>
+  );
+}
+
+function TxRow({ row, campaignId, onChanged, showClub = true }: { row: ScratchTxRow; campaignId: string; onChanged: (r: ScratchTxRow) => void; showClub?: boolean }) {
   const [open, setOpen] = useState(false);
-  const [confirm, setConfirm] = useState<null | 'resend' | 'link'>(null);
+  const [confirm, setConfirm] = useState<null | { kind: 'resend'; choice: ResendChoice } | { kind: 'link' }>(null);
   const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<{ tone: 'success' | 'warning' | 'error'; lines: string[] } | null>(null);
+  const [result, setResult] = useState<ResendResult | null>(null);
   const [link, setLink] = useState<{ link: string; warning: string } | null>(null);
   const [copied, setCopied] = useState<{ ok: boolean; text: string } | null>(null);
-  const wa = row.delivery.find((d) => d.channel === 'WHATSAPP');
-  const sms = row.delivery.find((d) => d.channel === 'SMS');
+  const toggle = () => setOpen((o) => !o);
+  const detailId = `tx-detail-${row.id}`;
+  const outlet = row.outletName || outletIdLabel(row.outletCode);
+  const status = rowStatus(row);
+  const amount = totalLabel(row);
+  const amountMasked = row.totalAmountPaise == null;
+  const cardsText = `${row.cardCount.toLocaleString('en-IN')} card${row.cardCount === 1 ? '' : 's'}`;
+  const rep = `${row.redeemedBy.name}${row.redeemedBy.removed ? ' (removed)' : ''}`;
 
-  const resend = async () => {
+  const resend = async (choice: ResendChoice) => {
     setBusy(true);
-    const r = await scratchReportsApi.resend(row.id);
+    const r = await scratchReportsApi.resend(row.id, channelsOf(choice));
     setBusy(false);
     setConfirm(null);
     if (!r.ok) return setResult({ tone: 'error', lines: [r.message] });
-    setLink(null); // a fresh link went by WhatsApp/SMS — the row's badges describe it again
+    setLink(null); // a fresh link went by WhatsApp/SMS — the row describes it again
     setCopied(null);
-    const fails = r.data.failures.map((f) => `${f.channel === 'WHATSAPP' ? 'WhatsApp' : 'SMS'}: ${deliveryCell(f)}`);
-    setResult(
-      r.data.allSent
-        ? {
-            tone: 'success',
-            lines: [
-              untrackedOnly(r.data.messages.map((m) => m.status))
-                ? `A new link was sent on every channel. ${UNTRACKED_NOTE} The old link no longer works.`
-                : 'A new link was sent on every channel — delivery is confirmed when the delivery report arrives. The old link no longer works.',
-              ...r.data.messages.map((m) => `${m.channel === 'WHATSAPP' ? 'WhatsApp' : 'SMS'}: ${deliveryCell(m)}`),
-            ],
-          }
-        : r.data.anySent
-          ? { tone: 'warning', lines: ['The new link went out on some channels only. The old link no longer works.', ...fails] }
-          : { tone: 'error', lines: ['The new link did NOT reach the outlet. The old link no longer works — try again.', ...fails] },
-    );
-    // Show the new link's real per-channel outcome on the row (no reload — the result banner above stays visible).
+    setResult(resendResultLines(r.data, choice));
     const at = new Date().toISOString();
-    onChanged({
-      ...row,
-      linkSendCount: row.linkSendCount + 1,
-      linkIssuedAt: at,
-      delivery: r.data.messages.map((m) => ({ channel: m.channel, status: m.status, error: m.error, at, neverSent: false, problem: !ACCEPTED_STATUSES.includes(m.status) && m.status !== 'QUEUED' })),
-      deliveryProblem: r.data.messages.some((m) => !ACCEPTED_STATUSES.includes(m.status) && m.status !== 'QUEUED'),
-    });
+    // SALES: no delivery status at all (owner 2026-12-07) — the row stays delivery-free.
+    if (r.data.deliveryHidden) return onChanged({ ...row, linkSendCount: row.linkSendCount + 1, linkIssuedAt: at });
+    // HO / Gifsy: the new link's real per-channel outcome on the row (no reload — the result banner stays visible). Only
+    // the channel(s) just used carry the CURRENT link; the other channel's old message is dead, so it is not shown.
+    const delivery = r.data.messages.map((m) => ({ channel: m.channel, status: m.status, error: m.error, at, neverSent: false, problem: !ACCEPTED_STATUSES.includes(m.status) && m.status !== 'QUEUED' }));
+    onChanged({ ...row, linkSendCount: row.linkSendCount + 1, linkIssuedAt: at, delivery, deliveryProblem: delivery.some((d) => d.problem) });
   };
   const rotate = async () => {
     setBusy(true);
@@ -380,178 +438,221 @@ function TxRow({ row, campaignId, onChanged }: { row: ScratchTxRow; campaignId: 
   };
 
   return (
-    <li className="rounded-xl border border-gray-200 bg-white" data-testid={`tx-${row.ref}`}>
-      <button
-        type="button"
-        className="w-full text-left px-3 py-3 flex flex-wrap items-center gap-x-3 gap-y-1"
-        aria-expanded={open}
-        onClick={() => setOpen((o) => !o)}
-      >
-        {open ? <ChevronDown className="w-4 h-4 text-gray-400" aria-hidden="true" /> : <ChevronRight className="w-4 h-4 text-gray-400" aria-hidden="true" />}
-        <span className="font-medium text-gray-900">{row.outletName || row.outletCode}</span>
-        <span className="text-xs text-gray-500">
-          {row.outletCode} · {row.ref} · {istDateTime(row.createdAt)}
-        </span>
-        {!row.inList && <Badge variant="warning">Not in list</Badge>}
-        {row.flags?.map((f) => (
-          <Badge key={f.code} variant="danger" title={f.message}>
-            {riskFlagLabel(f.code)}
-          </Badge>
-        ))}
-        <span className="text-xs text-gray-600">
-          {row.club.name} · {row.cardCount.toLocaleString('en-IN')} card{row.cardCount === 1 ? '' : 's'} · {totalLabel(row)}
-        </span>
-        <Badge variant={row.outletProgress === 'SCRATCHED' ? 'success' : 'info'}>{progressLabel(row.outletProgress)}</Badge>
-        {link ? (
-          // The rotated link was handed to Gifsy, not messaged — the old link's delivery badges would be untrue.
-          <Badge variant="warning" data-testid={`manual-link-${row.ref}`}>
-            New link handed over manually — not sent by WhatsApp/SMS
-          </Badge>
-        ) : (
-          <>
-            <Badge variant={deliveryVariant(wa?.status)}>WhatsApp: {deliveryLabel(wa)}</Badge>
-            <Badge variant={deliveryVariant(sms?.status)}>SMS: {deliveryLabel(sms)}</Badge>
-          </>
-        )}
-        <span className="text-xs text-gray-500 ml-auto">
-          by {row.redeemedBy.name}
-          {row.redeemedBy.removed ? ' (removed)' : ''}
-        </span>
-      </button>
+    <tbody className="border-b border-gray-100 last:border-0" data-testid={`tx-${row.ref}`}>
+      <tr className={`cursor-pointer hover:bg-gray-50 ${open ? 'bg-gray-50' : ''}`} onClick={toggle} data-testid={`tx-summary-${row.ref}`}>
+        <td className="w-8 pl-2 pr-0 py-2 align-top md:align-middle">
+          <button
+            type="button"
+            className="rounded p-1 text-gray-400 hover:text-gray-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1"
+            aria-expanded={open}
+            aria-controls={open ? detailId : undefined}
+            aria-label={`Details of ${row.ref} — ${outlet}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              toggle();
+            }}
+          >
+            {open ? <ChevronDown className="w-4 h-4" aria-hidden="true" /> : <ChevronRight className="w-4 h-4" aria-hidden="true" />}
+          </button>
+        </td>
+        <td className={`${TD} whitespace-nowrap text-gray-600`}>{istDateTime(row.createdAt)}</td>
+        <td className={`${TD} whitespace-nowrap font-mono text-xs text-gray-600`}>{row.ref}</td>
+        <td className={`${TD} max-w-[18rem]`} data-testid={`tx-outlet-${row.ref}`}>
+          <span className="block truncate text-gray-900" title={`${outletIdLabel(row.outletCode)} – ${outlet}`}>
+            {outletIdLabel(row.outletCode)} – {outlet}
+          </span>
+          <CheckMarker row={row} testId={`tx-check-${row.ref}`} />
+        </td>
+        <td className={`${TD} whitespace-nowrap text-gray-600`} data-testid={`tx-rep-${row.ref}`}>
+          {rep}
+        </td>
+        {showClub && <td className={`${TD} whitespace-nowrap text-gray-600`}>{row.club?.name ?? ''}</td>}
+        <td className={`${TD} text-right tabular-nums text-gray-600`}>{row.cardCount.toLocaleString('en-IN')}</td>
+        <td className={`${TD} text-right tabular-nums ${amountMasked ? 'text-gray-500 italic' : 'text-gray-900'}`} data-testid={`tx-amount-${row.ref}`}>
+          {amount}
+        </td>
+        <td className={`${TD} whitespace-nowrap`} data-testid={`tx-status-${row.ref}`}>
+          <span className="block text-gray-600">{status}</span>
+          {!link && <DeliveryAlert row={row} testId={`tx-alert-${row.ref}`} />}
+        </td>
+        {/* Phone (< md): two compact lines in one cell. */}
+        <td className="md:hidden py-2 pr-3 pl-1 align-top" data-testid={`tx-phone-${row.ref}`}>
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="min-w-0 truncate font-medium text-gray-900">{outlet}</span>
+            <span className="shrink-0 text-right text-xs">
+              <span className={amountMasked ? 'text-gray-500 italic' : 'text-gray-900'}>{amount}</span>
+              <span className="text-gray-500"> · {status}</span>
+            </span>
+          </div>
+          <div className="mt-0.5 flex flex-wrap items-baseline gap-x-2 text-xs text-gray-500">
+            <span>
+              {[istDateTime(row.createdAt), row.ref, row.club?.name, cardsText].filter(Boolean).join(' · ')}
+            </span>
+            <CheckMarker row={row} />
+            {!link && <DeliveryAlert row={row} />}
+          </div>
+        </td>
+      </tr>
       {result && (
-        <div
-          role={result.tone === 'success' ? 'status' : 'alert'}
-          className={`mx-3 mb-2 rounded-lg border px-3 py-2 text-sm ${result.tone === 'success' ? 'border-emerald-200 bg-emerald-50 text-emerald-900' : result.tone === 'warning' ? 'border-amber-200 bg-amber-50 text-amber-900' : 'border-red-200 bg-red-50 text-red-900'}`}
-        >
-          {result.lines.map((l) => (
-            <p key={l}>{l}</p>
-          ))}
-        </div>
+        <tr>
+          <td colSpan={ALL_COLS} className="px-3 pb-2">
+            <div
+              role={result.tone === 'success' ? 'status' : 'alert'}
+              className={`rounded-lg border px-3 py-2 text-sm ${result.tone === 'success' ? 'border-emerald-200 bg-emerald-50 text-emerald-900' : result.tone === 'warning' ? 'border-amber-200 bg-amber-50 text-amber-900' : 'border-red-200 bg-red-50 text-red-900'}`}
+            >
+              {result.lines.map((l) => (
+                <p key={l}>{l}</p>
+              ))}
+            </div>
+          </td>
+        </tr>
       )}
       {open && (
-        <div className="border-t border-gray-100 px-3 py-3 space-y-3">
-          {row.flags && row.flags.length > 0 && (
-            // Same honesty as the dashboard (screen pass 2026-12-04): "self-dealing" + red only when a staff-phone /
-            // staff-UPI / shared-UPI-name rule matched; "rep has many not-in-list outlets" alone is amber "to check".
-            <div
-              className={
-                row.flags.some((f) => isSelfDealingCode(f.code))
-                  ? 'rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-900'
-                  : 'rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900'
-              }
-            >
-              <p className="font-medium">
-                {row.flags.some((f) => isSelfDealingCode(f.code))
-                  ? 'Possible self-dealing — check this redemption before approving it.'
-                  : 'Check this redemption before approving it — no staff phone or UPI matched, but it fits a pattern worth checking.'}
-              </p>
-              <ul className="mt-1 ml-4 list-disc space-y-0.5 text-xs" aria-label="Why this redemption is flagged">
-                {row.flags.map((f) => (
-                  <li key={f.code}>
-                    <span className="font-semibold">{riskFlagLabel(f.code)}:</span> {f.message}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-          {/* Wide card table scrolls sideways on a phone instead of squashing (UI/UX audit). */}
-          <div className="-mx-3 overflow-x-auto px-3" data-testid={`cards-scroll-${row.ref}`}>
-          <table className="w-full min-w-[34rem] text-sm" aria-label={`Cards of ${row.ref}`}>
-            <thead>
-              <tr className="text-left text-xs uppercase text-gray-500 border-b">
-                <th className="py-1 pr-2">#</th>
-                <th className="py-1 px-2">Card</th>
-                <th className="py-1 px-2">Amount</th>
-                <th className="py-1 px-2">Scratched</th>
-                <th className="py-1 px-2">Approval</th>
-                <th className="py-1 pl-2">Payout</th>
-              </tr>
-            </thead>
-            <tbody>
-              {row.cards.map((c) => (
-                <tr key={c.id} className="border-b last:border-0">
-                  <td className="py-1 pr-2">{c.slot ?? ''}</td>
-                  <td className="py-1 px-2 font-mono text-xs">{c.cardNumber}</td>
-                  <td className={`py-1 px-2 ${c.amountHidden ? 'text-gray-400 italic' : ''}`}>{amountLabel(c)}</td>
-                  <td className="py-1 px-2">{c.revealedAt ? istDateTime(c.revealedAt) : 'Not yet'}</td>
-                  <td className="py-1 px-2">{c.approvalStatus ? approvalLabel(c.approvalStatus) : ''}</td>
-                  <td className="py-1 pl-2">{payoutLabel(c.payoutStatus)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          </div>
-          <div className="text-xs text-gray-600 space-y-1">
-            <p>
-              Outlet mobile {row.outletMobile} · cases {row.casesBefore} → {row.casesAfter} · zone {zoneLabel(row.zoneKey, row.zoneLabel)} · UPI {row.upiCaptured ? 'given' : 'not given yet'} · link sent{' '}
-              {row.linkSendCount} time{row.linkSendCount === 1 ? '' : 's'} (latest {istDateTime(row.linkIssuedAt)})
-            </p>
-            {link && <p className="text-amber-800">The current link was handed over manually (Get link) — it was not sent by WhatsApp or SMS.</p>}
-            {!link && row.delivery.length === 0 && <p className="text-red-700">No link message was recorded for this redemption.</p>}
-            {!link && row.delivery
-              .filter((d) => d.problem)
-              .map((d) => (
-                <p key={d.channel} className="text-red-700">
-                  {d.channel === 'WHATSAPP' ? 'WhatsApp' : 'SMS'}: {deliveryLabel(d)}
-                  {d.error ? ` — ${d.error}` : ''}
-                </p>
-              ))}
-            <p>
-              Redeemed by {row.redeemedBy.name} ({row.redeemedBy.employeeCode}
-              {row.redeemedBy.levelCode ? ` · ${row.redeemedBy.levelCode}` : ''}){row.redeemedBy.removed ? ' — removed from the team since' : ''}
-            </p>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            {row.canResend && (
-              <Button size="sm" className="min-h-11 sm:min-h-0" onClick={() => setConfirm('resend')} disabled={busy}>
-                <RefreshCw className="w-4 h-4 mr-1" aria-hidden="true" />
-                Send a new link
-              </Button>
-            )}
-            {row.canRotateLink && (
-              <Button size="sm" variant="outline" className="min-h-11 sm:min-h-0" onClick={() => setConfirm('link')} disabled={busy}>
-                Get link (Gifsy)
-              </Button>
-            )}
-            {!row.canResend && row.resendBlockedReason && <p className="text-xs text-gray-500 self-center">{row.resendBlockedReason}</p>}
-          </div>
-          {link && (
-            <div role="alert" className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
-              <p className="font-medium">{link.warning}</p>
-              <p className="font-mono text-xs break-all mt-1" data-testid="rotated-link">
-                {link.link}
-              </p>
-              <div className="mt-2 flex flex-wrap items-center gap-2">
-                <Button type="button" size="sm" variant="outline" className="min-h-11 sm:min-h-0" onClick={() => void copyLink()}>
-                  Copy link
-                </Button>
-                <span aria-live="polite" role="status" className={`text-xs ${copied?.ok === false ? 'text-red-700' : 'text-emerald-700'}`}>
-                  {copied?.text ?? ''}
-                </span>
+        <tr id={detailId} data-testid={`tx-detail-${row.ref}`}>
+          <td colSpan={ALL_COLS} className="border-t border-gray-100 bg-gray-50/50 px-3 py-3">
+            <div className="space-y-3">
+              {row.flags && row.flags.length > 0 && (
+                // Same honesty as the dashboard (screen pass 2026-12-04): "self-dealing" + red only when a staff-phone /
+                // staff-UPI / shared-UPI-name rule matched; "rep has many not-in-list outlets" alone is amber "to check".
+                <div
+                  className={
+                    row.flags.some((f) => isSelfDealingCode(f.code))
+                      ? 'rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-900'
+                      : 'rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900'
+                  }
+                >
+                  <p className="font-medium">
+                    {row.flags.some((f) => isSelfDealingCode(f.code))
+                      ? 'Possible self-dealing — check this redemption before approving it.'
+                      : 'Check this redemption before approving it — no staff phone or UPI matched, but it fits a pattern worth checking.'}
+                  </p>
+                  <ul className="mt-1 ml-4 list-disc space-y-0.5 text-xs" aria-label="Why this redemption is flagged">
+                    {row.flags.map((f) => (
+                      <li key={f.code}>
+                        <span className="font-semibold">{riskFlagLabel(f.code)}:</span> {f.message}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {!row.inList && <p className="text-sm text-amber-800">Not in list — this outlet is not in the uploaded outlet list.</p>}
+              {/* Wide card table scrolls sideways on a phone instead of squashing (UI/UX audit). */}
+              <div className="-mx-3 overflow-x-auto px-3" data-testid={`cards-scroll-${row.ref}`}>
+                <table className="w-full min-w-[34rem] text-sm" aria-label={`Cards of ${row.ref}`}>
+                  <thead>
+                    <tr className="text-left text-xs uppercase text-gray-500 border-b">
+                      <th scope="col" className="py-1 pr-2">#</th>
+                      <th scope="col" className="py-1 px-2">Card</th>
+                      <th scope="col" className="py-1 px-2">Amount</th>
+                      <th scope="col" className="py-1 px-2">Scratched</th>
+                      <th scope="col" className="py-1 px-2">Approval</th>
+                      <th scope="col" className="py-1 pl-2">Payout</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {row.cards.map((c) => (
+                      <tr key={c.id} className="border-b last:border-0">
+                        <td className="py-1 pr-2">{c.slot ?? ''}</td>
+                        <td className="py-1 px-2 font-mono text-xs">{c.cardNumber}</td>
+                        <td className={`py-1 px-2 ${c.amountHidden ? 'text-gray-400 italic' : ''}`}>{amountLabel(c)}</td>
+                        <td className="py-1 px-2">{c.revealedAt ? istDateTime(c.revealedAt) : 'Not yet'}</td>
+                        <td className="py-1 px-2">{c.approvalStatus ? approvalLabel(c.approvalStatus) : ''}</td>
+                        <td className="py-1 pl-2">{payoutLabel(c.payoutStatus)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
+              <div className="text-xs text-gray-600 space-y-1">
+                <p>
+                  Outlet mobile {row.outletMobile} · cases {row.casesBefore} → {row.casesAfter} · zone {zoneLabel(row.zoneKey, row.zoneLabel)} · UPI {row.upiCaptured ? 'given' : 'not given yet'} · link sent{' '}
+                  {row.linkSendCount} time{row.linkSendCount === 1 ? '' : 's'} (latest {istDateTime(row.linkIssuedAt)})
+                </p>
+                {/* "Outlet beats + ISR mapping" ON only (owner 2026-12-08): the server sends these two fields only then. */}
+                {row.mappedIsr !== undefined && (
+                  <p data-testid={`mapping-${row.ref}`}>
+                    Beat {row.beatName || '—'} · Mapped ISR {row.mappedIsr}
+                  </p>
+                )}
+                {link ? (
+                  // The rotated link was handed to Gifsy, not messaged — the old link's delivery lines would be untrue.
+                  <p className="text-amber-800" data-testid={`manual-link-${row.ref}`}>
+                    New link handed over manually — not sent by WhatsApp/SMS. The current link was given by hand (Get link).
+                  </p>
+                ) : row.delivery === null ? null : row.delivery.length === 0 && row.linkHandedOver ? (
+                  <p className="text-gray-700" data-testid={`handed-over-${row.ref}`}>
+                    {HANDED_OVER_TEXT}
+                  </p>
+                ) : row.delivery.length === 0 ? (
+                  <p className="text-red-700">No link message was recorded for this redemption.</p>
+                ) : (
+                  <ul aria-label="Link delivery by channel" className="space-y-0.5">
+                    {(['WHATSAPP', 'SMS'] as const).map((ch) => {
+                      const d = row.delivery?.find((x) => x.channel === ch);
+                      return (
+                        <li key={ch} className={d?.problem ? 'text-red-700' : ''}>
+                          {channelName(ch)}: {d ? deliveryCell(d) : 'no message with the current link'}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+                <p>
+                  Redeemed by {row.redeemedBy.name} ({row.redeemedBy.employeeCode}
+                  {row.redeemedBy.levelCode ? ` · ${row.redeemedBy.levelCode}` : ''}){row.redeemedBy.removed ? ' — removed from the team since' : ''}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {row.canResend && <ResendButtons onPick={(choice) => setConfirm({ kind: 'resend', choice })} disabled={busy} testId={`resend-${row.ref}`} />}
+                {row.canRotateLink && (
+                  <Button size="sm" variant="outline" className="min-h-11 sm:min-h-0" onClick={() => setConfirm({ kind: 'link' })} disabled={busy}>
+                    Get link (Gifsy)
+                  </Button>
+                )}
+                {!row.canResend && row.resendBlockedReason && <p className="text-xs text-gray-500">{row.resendBlockedReason}</p>}
+              </div>
+              {link && (
+                <div role="alert" className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+                  <p className="font-medium">{link.warning}</p>
+                  <p className="font-mono text-xs break-all mt-1" data-testid="rotated-link">
+                    {link.link}
+                  </p>
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <Button type="button" size="sm" variant="outline" className="min-h-11 sm:min-h-0" onClick={() => void copyLink()}>
+                      Copy link
+                    </Button>
+                    <span aria-live="polite" role="status" className={`text-xs ${copied?.ok === false ? 'text-red-700' : 'text-emerald-700'}`}>
+                      {copied?.text ?? ''}
+                    </span>
+                  </div>
+                </div>
+              )}
+              {/* Portalled dialog — renders outside the table. */}
+              <Modal
+                open={confirm !== null}
+                onOpenChange={(o) => !busy && !o && setConfirm(null)}
+                title={confirm?.kind === 'link' ? 'Get a new link?' : confirm ? resendConfirmTitle(confirm.choice) : ''}
+                description={
+                  confirm?.kind === 'link'
+                    ? `For ${outlet} (${outletIdLabel(row.outletCode)}, ref ${row.ref}). The outlet's current link stops working. The new link is shown to you once — you pass it on yourself.`
+                    : confirm
+                      ? resendConfirmText({ outlet, outletCode: outletIdLabel(row.outletCode), ref: row.ref, mobile: row.outletMobile, choice: confirm.choice })
+                      : undefined
+                }
+              >
+                <div className="flex justify-end gap-2">
+                  <Button variant="outline" size="sm" onClick={() => setConfirm(null)} disabled={busy}>
+                    Cancel
+                  </Button>
+                  <Button size="sm" onClick={() => void (confirm?.kind === 'link' ? rotate() : confirm ? resend(confirm.choice) : undefined)} disabled={busy}>
+                    {busy ? 'Working…' : confirm?.kind === 'link' ? 'Get new link' : 'Send new link'}
+                  </Button>
+                </div>
+              </Modal>
             </div>
-          )}
-        </div>
+          </td>
+        </tr>
       )}
-      <Modal
-        open={confirm !== null}
-        onOpenChange={(o) => !busy && !o && setConfirm(null)}
-        title={confirm === 'link' ? 'Get a new link?' : 'Send a new link?'}
-        description={
-          confirm === 'link'
-            ? `For ${row.outletName || row.outletCode} (${row.outletCode}, ref ${row.ref}). The outlet's current link stops working. The new link is shown to you once — you pass it on yourself.`
-            : `To ${row.outletName || row.outletCode} (${row.outletCode}, ref ${row.ref}) on ${row.outletMobile}. The outlet's current link stops working and a new one goes by WhatsApp and SMS.`
-        }
-      >
-        <div className="flex justify-end gap-2">
-          <Button variant="outline" size="sm" onClick={() => setConfirm(null)} disabled={busy}>
-            Cancel
-          </Button>
-          <Button size="sm" onClick={() => void (confirm === 'link' ? rotate() : resend())} disabled={busy}>
-            {busy ? 'Working…' : confirm === 'link' ? 'Get new link' : 'Send new link'}
-          </Button>
-        </div>
-      </Modal>
-    </li>
+    </tbody>
   );
 }

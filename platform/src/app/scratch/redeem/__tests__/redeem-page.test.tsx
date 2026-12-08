@@ -18,14 +18,14 @@ const api = vi.hoisted(() => ({
   mine: vi.fn(),
   resend: vi.fn(),
 }));
-const outlets = vi.hoisted(() => ({ lookup: vi.fn() }));
+const outlets = vi.hoisted(() => ({ lookup: vi.fn(), lookupById: vi.fn(), search: vi.fn() }));
 vi.mock('@/lib/scratch/redeem', async (orig) => {
   const actual = await orig<typeof import('@/lib/scratch/redeem')>();
   return { ...actual, scratchRedeemApi: api };
 });
 vi.mock('@/lib/scratch/outlets', async (orig) => {
   const actual = await orig<typeof import('@/lib/scratch/outlets')>();
-  return { ...actual, scratchOutletsApi: { ...actual.scratchOutletsApi, lookup: outlets.lookup } };
+  return { ...actual, scratchOutletsApi: { ...actual.scratchOutletsApi, lookup: outlets.lookup, lookupById: outlets.lookupById, search: outlets.search } };
 });
 
 import ScratchRedeemPage from '../page';
@@ -43,10 +43,8 @@ const LOOKUP = {
 const VIEW = {
   id: 'r1', ref: 'SC-PL25-000001', createdAt: '', outletCode: '123456', outletName: 'Ravi Stores', inList: true, mobile: '9876543210',
   club: { id: 'g', name: 'Gold' }, cardCount: 2, casesBefore: '0', casesAfter: '25', outletProgress: 'LINK_SENT', linkIssuedAt: '', linkSendCount: 1,
-  delivery: [
-    { channel: 'WHATSAPP', status: 'SENT', error: null, at: '', neverSent: false },
-    { channel: 'SMS', status: 'FAILED', error: 'DLT rejected', at: '', neverSent: false },
-  ],
+  // SALES never receive delivery status (owner 2026-12-07) — the server sends null.
+  delivery: null,
 };
 
 beforeEach(() => {
@@ -85,21 +83,8 @@ async function throughOtp() {
 }
 
 describe('/scratch/redeem', () => {
-  it('happy path: lookup → OTP → quote → submit; failures named, never a green banner; no amount', async () => {
-    api.redeem.mockResolvedValue({
-      ok: true,
-      data: {
-        replayed: false,
-        redemption: VIEW,
-        messages: [
-          { id: 'm1', kind: 'LINK', channel: 'WHATSAPP', status: 'SENT', error: null },
-          { id: 'm2', kind: 'LINK', channel: 'SMS', status: 'FAILED', error: 'DLT rejected' },
-        ],
-        allSent: false,
-        anySent: true,
-        failures: [{ channel: 'SMS', status: 'FAILED', error: 'DLT rejected' }],
-      },
-    });
+  it('happy path: lookup → OTP → quote → submit; "link sent" on which channels — no delivery status (owner 2026-12-07); no amount', async () => {
+    api.redeem.mockResolvedValue({ ok: true, data: { replayed: false, redemption: VIEW, channels: ['WHATSAPP', 'SMS'], deliveryHidden: true } });
     const scrolled = vi.fn();
     const origScroll = HTMLElement.prototype.scrollIntoView;
     HTMLElement.prototype.scrollIntoView = scrolled;
@@ -112,12 +97,11 @@ describe('/scratch/redeem', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Check cards' }));
     expect(await screen.findByTestId('quote-cards')).toHaveTextContent('2');
     fireEvent.click(screen.getByRole('button', { name: /Submit and send the link/ }));
-    expect(await screen.findByText(/went out on some channels only/)).toBeTruthy();
+    expect(await screen.findByTestId('link-sent')).toHaveTextContent('Link sent to the outlet on WhatsApp and SMS.');
     // The success box is brought into view on a phone (it sits far above the submit button).
     await waitFor(() => expect(scrolled).toHaveBeenCalled());
     HTMLElement.prototype.scrollIntoView = origScroll;
-    expect(screen.getByText('SMS: Failed — DLT rejected')).toBeTruthy();
-    expect(screen.getAllByRole('button', { name: 'Send a new link' }).length).toBeGreaterThan(0);
+    expect(document.body.textContent).not.toMatch(/Failed|delivered|delivery report|waiting for/i);
     const body = api.redeem.mock.calls[0][1];
     expect(body).toMatchObject({ outletCode: '123456', mobile: '9876543210', otpRef: 'otp1', cumulativeCases: '25' });
     expect(body.outletName).toBeUndefined(); // name locked from the list
@@ -179,44 +163,37 @@ describe('/scratch/redeem', () => {
     expect(screen.queryByLabelText(/Outlet ID/)).toBeNull();
   });
 
-  it('my redemptions list: per-channel delivery + resend confirm', async () => {
+  it('my redemptions list: the outlet progress only + resend confirm (no delivery status — owner 2026-12-07)', async () => {
     api.mine.mockResolvedValue({ ok: true, data: { items: [VIEW], nextCursor: null } });
-    api.resend.mockResolvedValue({
-      ok: true,
-      data: { redemption: VIEW, messages: [{ id: 'm3', kind: 'LINK_RESEND', channel: 'WHATSAPP', status: 'SENT', error: null }, { id: 'm4', kind: 'LINK_RESEND', channel: 'SMS', status: 'SENT', error: null }], allSent: true, anySent: true, failures: [] },
-    });
+    api.resend.mockResolvedValue({ ok: true, data: { redemption: VIEW, channels: ['WHATSAPP', 'SMS'], deliveryHidden: true } });
     render(<ScratchRedeemPage />);
-    expect(await screen.findByText('SMS: Failed — DLT rejected')).toBeTruthy();
-    // Accepted by the provider is NOT delivered — the badge says so (§10A).
-    expect(screen.getByText('WhatsApp: Sent — waiting for delivery report')).toBeTruthy();
-    expect(screen.getByText(/SC-PL25-000001 · Gold · 2 cards · 9876543210 ·/)).toBeTruthy(); // full mobile (F-e)
-    fireEvent.click(screen.getByRole('button', { name: 'Send a new link' }));
+    expect(await screen.findByText(/SC-PL25-000001 · Gold · 2 cards · 9876543210$/)).toBeTruthy(); // full mobile (F-e)
+    expect(screen.getByTestId('row-status')).toHaveTextContent(/^Link sent$/);
+    expect(screen.queryByTestId('delivery-details')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Resend on both' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Send new link' }));
-    expect(await screen.findByText(/sent on every channel\. Delivery is confirmed only when the delivery report arrives/)).toBeTruthy();
-    expect(api.resend).toHaveBeenCalledWith('r1');
+    expect(await screen.findByText('New link sent on WhatsApp and SMS. The old link no longer works.')).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/delivered|delivery report|Failed —/i);
+    expect(api.resend).toHaveBeenCalledWith('r1', ['WHATSAPP', 'SMS']);
   });
 
-  it('my redemptions list: real delivery status — Delivered / Read / Failed with the reason (§10A)', async () => {
+  it('my redemptions list: never a WhatsApp / SMS delivery word — even if a row carried delivery (owner 2026-12-07)', async () => {
     api.mine.mockResolvedValue({
       ok: true,
       data: {
         items: [
-          { ...VIEW, id: 'r2', ref: 'SC-PL25-000002', delivery: [{ channel: 'WHATSAPP', status: 'READ', error: null, at: '', neverSent: false }, { channel: 'SMS', status: 'DELIVERED', error: null, at: '', neverSent: false }] },
-          {
-            ...VIEW,
-            id: 'r3',
-            ref: 'SC-PL25-000003',
-            delivery: [{ channel: 'WHATSAPP', status: 'FAILED', error: 'Not delivered: Number not on WhatsApp', at: '', neverSent: false, deliveryFailed: true }],
-          },
+          { ...VIEW, id: 'r2', ref: 'SC-PL25-000002', delivery: [{ channel: 'WHATSAPP', status: 'READ', error: null, at: '', neverSent: false }] },
+          { ...VIEW, id: 'r3', ref: 'SC-PL25-000003', delivery: [{ channel: 'WHATSAPP', status: 'FAILED', error: 'Not delivered: x', at: '', neverSent: false, deliveryFailed: true }] },
         ],
         nextCursor: null,
       },
     });
     render(<ScratchRedeemPage />);
-    expect(await screen.findByText('WhatsApp: Read')).toBeTruthy();
-    expect(screen.getByText('SMS: Delivered')).toBeTruthy();
-    expect(screen.getByText('WhatsApp: Failed — Not delivered: Number not on WhatsApp')).toBeTruthy();
-    expect(document.body.textContent).not.toMatch(/WhatsApp: Sent(?! —)/);
+    const list = await screen.findByRole('list', { name: 'My redemptions' });
+    expect(within(list).getAllByTestId('row-status').map((e) => e.textContent)).toEqual(['Link sent', 'Link sent']);
+    // (the resend buttons name channels; nothing else may)
+    const text = (list.textContent ?? '').replace(/Send a new link:|Resend on WhatsApp|Resend by SMS|Resend on both/g, '');
+    expect(text).not.toMatch(/WhatsApp|SMS|Read|Failed|delivered|Reached/i);
   });
 
   it('campaign load failure is loud with Retry', async () => {
@@ -286,7 +263,7 @@ describe('/scratch/redeem', () => {
     it('the resend dialog names the outlet and the ref', async () => {
       api.mine.mockResolvedValue({ ok: true, data: { items: [VIEW], nextCursor: null } });
       render(<ScratchRedeemPage />);
-      fireEvent.click(await screen.findByRole('button', { name: 'Send a new link' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Resend on both' }));
       expect(await screen.findByRole('dialog')).toHaveTextContent('Ravi Stores (123456, ref SC-PL25-000001)');
     });
   });
@@ -367,7 +344,7 @@ describe('/scratch/redeem', () => {
       api.mine.mockResolvedValue({ ok: true, data: { items: [VIEW], nextCursor: null } });
       api.resend.mockResolvedValue({ ok: false, status: 429, message: CAP });
       render(<ScratchRedeemPage />);
-      fireEvent.click(await screen.findByRole('button', { name: 'Send a new link' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Resend on both' }));
       fireEvent.click(await screen.findByRole('button', { name: 'Send new link' }));
       // verbatim, and it names the outlet + ref it belongs to
       expect((await screen.findAllByRole('alert')).some((a) => !!a.textContent?.includes(CAP) && a.textContent.includes('Ravi Stores (123456, ref SC-PL25-000001)'))).toBe(true);
@@ -518,12 +495,12 @@ describe('/scratch/redeem — UI defect fixes', () => {
     });
     api.resend.mockImplementation(async () => {
       reloaded = true;
-      return { ok: true, data: { redemption: VIEW, messages: [], allSent: true, anySent: true, failures: [] } };
+      return { ok: true, data: { redemption: VIEW, channels: ['SMS'], deliveryHidden: true } };
     });
     render(<ScratchRedeemPage />);
     await screen.findByText('Showing 1 redemption — there are more');
     fireEvent.click(screen.getByRole('button', { name: 'Show more' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Send a new link' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Resend on both' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Send new link' }));
     expect(await screen.findByText('Showing 1 redemption — all shown')).toBeTruthy();
     await act(async () => page2.resolve({ ok: true, data: { items: [V3], nextCursor: null } }));
@@ -534,9 +511,9 @@ describe('/scratch/redeem — UI defect fixes', () => {
 
   it('resend outcome names the outlet and ref it belongs to', async () => {
     api.mine.mockResolvedValue({ ok: true, data: { items: [VIEW, V2], nextCursor: null } });
-    api.resend.mockResolvedValue({ ok: true, data: { redemption: V2, messages: [{ id: 'm', kind: 'LINK_RESEND', channel: 'SMS', status: 'SENT', error: null }], allSent: true, anySent: true, failures: [] } });
+    api.resend.mockResolvedValue({ ok: true, data: { redemption: V2, channels: ['SMS'], deliveryHidden: true } });
     render(<ScratchRedeemPage />);
-    const buttons = await screen.findAllByRole('button', { name: 'Send a new link' });
+    const buttons = await screen.findAllByRole('button', { name: 'Resend on both' });
     fireEvent.click(buttons[1]);
     fireEvent.click(await screen.findByRole('button', { name: 'Send new link' }));
     expect(await screen.findByTestId('resend-outcome')).toHaveTextContent('New link for Gupta Mart (222222, ref SC-PL25-000002)');
@@ -547,11 +524,11 @@ describe('/scratch/redeem — UI defect fixes', () => {
     api.mine.mockResolvedValue({ ok: true, data: { items: [VIEW], nextCursor: null } });
     api.resend.mockReturnValue(slow.promise);
     render(<ScratchRedeemPage />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Send a new link' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Resend on both' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Send new link' }));
     fireEvent.click(await screen.findByRole('button', { name: /Close \(still sending — the result shows below\)/ }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    await act(async () => slow.resolve({ ok: true, data: { redemption: VIEW, messages: [], allSent: true, anySent: true, failures: [] } }));
+    await act(async () => slow.resolve({ ok: true, data: { redemption: VIEW, channels: ['SMS'], deliveryHidden: true } }));
     expect(await screen.findByTestId('resend-outcome')).toBeTruthy();
     expect(api.resend).toHaveBeenCalledTimes(1);
   });
@@ -799,36 +776,23 @@ describe('/scratch/redeem — tiles, plain words, row status, campaign memory', 
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
-  it('R9: one plain status per row; the per-channel detail (incl. any failure) stays visible', async () => {
-    const base = { ...VIEW, outletProgress: 'LINK_SENT' as const };
+  it('R9 (owner 2026-12-07): ONE plain status per row = the outlet progress — Link sent / Opened / UPI given / Scratched', async () => {
     api.mine.mockResolvedValue({
       ok: true,
       data: {
         items: [
-          { ...base, id: 'a', ref: 'SC-A', delivery: [{ channel: 'WHATSAPP', status: 'READ', error: null, at: '', neverSent: false }, { channel: 'SMS', status: 'FAILED', error: 'DLT rejected', at: '', neverSent: false }] },
-          { ...base, id: 'b', ref: 'SC-B', delivery: [{ channel: 'WHATSAPP', status: 'FAILED', error: 'Not delivered: Number not on WhatsApp', at: '', neverSent: false, deliveryFailed: true }, { channel: 'SMS', status: 'NEVER_SENT', error: null, at: '', neverSent: true }] },
-          { ...base, id: 'c', ref: 'SC-C', delivery: [{ channel: 'WHATSAPP', status: 'SENT', error: null, at: '', neverSent: false }] },
-          { ...base, id: 'd', ref: 'SC-D', delivery: [{ channel: 'WHATSAPP', status: 'SENT_UNTRACKED', error: null, at: '', neverSent: false }, { channel: 'SMS', status: 'SENT_UNTRACKED', error: null, at: '', neverSent: false }] },
-          { ...base, id: 'e', ref: 'SC-E', delivery: [] },
+          { ...VIEW, id: 'a', ref: 'SC-A', outletProgress: 'LINK_SENT' },
+          { ...VIEW, id: 'b', ref: 'SC-B', outletProgress: 'OPENED' },
+          { ...VIEW, id: 'c', ref: 'SC-C', outletProgress: 'UPI_CAPTURED' },
+          { ...VIEW, id: 'd', ref: 'SC-D', outletProgress: 'SCRATCHED' },
         ],
         nextCursor: null,
       },
     });
     render(<ScratchRedeemPage />);
     const list = await screen.findByRole('list', { name: 'My redemptions' });
-    const rows = within(list).getAllByRole('listitem');
-    const status = (i: number) => within(rows[i]).getByTestId('row-status');
-    expect(status(0)).toHaveTextContent('Reached the outlet');
-    expect(within(rows[0]).getByText('SMS: Failed — DLT rejected')).toBeTruthy(); // failure never hidden
-    expect(status(1)).toHaveTextContent('Not delivered — send a new link');
-    expect(status(1).className).toMatch(/red/);
-    expect(within(rows[1]).getByText('WhatsApp: Failed — Not delivered: Number not on WhatsApp')).toBeTruthy();
-    expect(status(2)).toHaveTextContent('Waiting for delivery report');
-    expect(status(3)).toHaveTextContent("Sent — delivery can't be confirmed");
-    expect(within(rows[3]).getByText("Delivery reports are not switched on, so delivery can't be confirmed here.")).toBeTruthy();
-    expect(status(4)).toHaveTextContent('No message recorded — send a new link');
-    // only a confirmed delivery says "reached"
-    expect(within(list).getAllByText('Reached the outlet')).toHaveLength(1);
+    expect(within(list).getAllByTestId('row-status').map((e) => e.textContent)).toEqual(['Link sent', 'Opened', 'UPI given', 'Scratched']);
+    expect(within(list).getAllByTestId('row-status')[3].className).toMatch(/green/);
   });
 
   it('campaign: Redeem follows the ONE portal choice (header) — no picker of its own; a header switch reloads it', async () => {
@@ -852,7 +816,7 @@ describe('/scratch/redeem — tiles, plain words, row status, campaign memory', 
     const handle = {
       status: 'ready' as const, retry: () => {},
       me: { role: 'SALES_SO', kind: 'SALES' as const, readOnly: false, seesAmounts: false, canExport: false, sales: null,
-        nav: { dashboard: true, allocate: true, redeem: true, transactions: true, unclaimed: true, reports: true, setup: false },
+        nav: { dashboard: true, allocate: true, redeem: true, transactions: true, unclaimed: true, reports: true, setup: false, approvals: false, cardHistory: true },
         campaigns: [meCamp('elsewhere', 'Monsoon'), meCamp('c1', 'Pilot')] },
     };
     render(<ScratchMeContext.Provider value={handle}><ScratchRedeemPage /></ScratchMeContext.Provider>);
@@ -933,22 +897,20 @@ describe('/scratch/redeem — audit fixes (2026-12-07)', () => {
     await waitFor(() => expect(api.quote).toHaveBeenCalledTimes(1), { timeout: 3000 });
   });
 
-  it('My redemptions: per-channel detail in "Delivery details", open when a channel failed; closed campaign → no "send a new link"', async () => {
-    const ok = { ...VIEW, id: 'ok', ref: 'SC-OK', delivery: [{ channel: 'WHATSAPP', status: 'DELIVERED', error: null, at: '', neverSent: false }] };
-    const bad = { ...VIEW, id: 'bad', ref: 'SC-BAD', delivery: [{ channel: 'WHATSAPP', status: 'FAILED', error: 'x', at: '', neverSent: false }, { channel: 'SMS', status: 'FAILED', error: 'y', at: '', neverSent: false }] };
-    api.mine.mockResolvedValue({ ok: true, data: { items: [ok, bad], nextCursor: null } });
+  it('My redemptions: no "Delivery details"; closed campaign → no "send a new link"', async () => {
+    api.mine.mockResolvedValue({ ok: true, data: { items: [{ ...VIEW, id: 'ok', ref: 'SC-OK' }, { ...VIEW, id: 'bad', ref: 'SC-BAD' }], nextCursor: null } });
     api.campaigns.mockResolvedValue({ ok: true, data: { campaigns: [{ ...CAMPAIGN, live: false, closedReason: 'This campaign has ended.' }] } });
     render(<ScratchRedeemPage />);
-    const details = await screen.findAllByTestId('delivery-details');
-    expect(details[0]).not.toHaveAttribute('open');
-    expect(details[1]).toHaveAttribute('open');
-    const statuses = screen.getAllByTestId('row-status').map((e) => e.textContent);
-    expect(statuses[1]).toBe('Not delivered');
+    await screen.findAllByTestId('row-status');
+    expect(screen.queryAllByTestId('delivery-details')).toHaveLength(0);
+    expect(screen.getAllByTestId('row-status').map((e) => e.textContent)).toEqual(['Link sent', 'Link sent']);
     expect(document.body.textContent).not.toMatch(/send a new link/);
+    expect(screen.queryByRole('group', { name: 'Send a new link' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Resend/ })).toBeNull();
   });
 
   it('a failed background refresh of the cards in hand shows a small amber "Couldn\'t refresh" with Retry', async () => {
-    api.redeem.mockResolvedValue({ ok: true, data: { replayed: false, redemption: VIEW, messages: [], allSent: true, anySent: true, failures: [] } });
+    api.redeem.mockResolvedValue({ ok: true, data: { replayed: false, redemption: VIEW, channels: ['WHATSAPP', 'SMS'], deliveryHidden: true } });
     await throughOtp();
     type(/Cumulative cases sold/, '25');
     fireEvent.click(screen.getByRole('button', { name: 'Check cards' }));
@@ -960,5 +922,157 @@ describe('/scratch/redeem — audit fixes (2026-12-07)', () => {
     expect(note.className).toMatch(/amber/);
     fireEvent.click(within(note).getByRole('button', { name: 'Retry' }));
     await waitFor(() => expect(screen.queryByTestId('held-refresh-failed')).toBeNull());
+  });
+});
+
+// ── Resend channel choice (owner 2026-12-07: "the options should be there to resend whatsapp or text if it is not scratched") ──
+describe('/scratch/redeem — resend on WhatsApp / SMS / both', () => {
+  it('My redemptions row: three choices; "Resend by SMS" confirms channel, mobile and that the WhatsApp link stops; sends [SMS]', async () => {
+    api.mine.mockResolvedValue({ ok: true, data: { items: [VIEW], nextCursor: null } });
+    api.resend.mockResolvedValue({ ok: true, data: { redemption: VIEW, channels: ['SMS'], deliveryHidden: true } });
+    render(<ScratchRedeemPage />);
+    const group = await screen.findByTestId('resend-SC-PL25-000001');
+    expect(group).toHaveAttribute('role', 'group');
+    expect(within(group).getAllByRole('button').map((b) => b.textContent)).toEqual(['Resend on WhatsApp', 'Resend by SMS', 'Resend on both']);
+    fireEvent.click(within(group).getByRole('button', { name: 'Resend by SMS' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent('Send a new link by SMS?');
+    expect(dialog).toHaveTextContent('To Ravi Stores (123456, ref SC-PL25-000001) on 9876543210. A new link goes by SMS.');
+    expect(dialog).toHaveTextContent('including the one they got by WhatsApp; no new WhatsApp message is sent.');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Send new link' }));
+    await waitFor(() => expect(api.resend).toHaveBeenCalledWith('r1', ['SMS']));
+    expect(await screen.findByTestId('resend-outcome')).toHaveTextContent('New link for Ravi Stores (123456, ref SC-PL25-000001)');
+  });
+
+  it('"Resend on WhatsApp" sends [WHATSAPP]; the confirm says the SMS link stops too', async () => {
+    api.mine.mockResolvedValue({ ok: true, data: { items: [VIEW], nextCursor: null } });
+    api.resend.mockResolvedValue({ ok: true, data: { redemption: VIEW, channels: ['SMS'], deliveryHidden: true } });
+    render(<ScratchRedeemPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Resend on WhatsApp' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent('Send a new link on WhatsApp?');
+    expect(dialog).toHaveTextContent('including the one they got by SMS; no new SMS message is sent.');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Send new link' }));
+    await waitFor(() => expect(api.resend).toHaveBeenCalledWith('r1', ['WHATSAPP']));
+  });
+
+  it('a fully scratched redemption offers no resend', async () => {
+    api.mine.mockResolvedValue({ ok: true, data: { items: [{ ...VIEW, outletProgress: 'SCRATCHED' }], nextCursor: null } });
+    render(<ScratchRedeemPage />);
+    await screen.findByRole('list', { name: 'My redemptions' });
+    expect(screen.queryByRole('group', { name: 'Send a new link' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Resend/ })).toBeNull();
+  });
+
+  it('no delivery-based emphasis: the three choices look the same for the rep (no delivery status — owner 2026-12-07)', async () => {
+    api.mine.mockResolvedValue({ ok: true, data: { items: [VIEW], nextCursor: null } });
+    render(<ScratchRedeemPage />);
+    const both = await screen.findByRole('button', { name: 'Resend on both' });
+    expect(both.className).toBe(screen.getByRole('button', { name: 'Resend by SMS' }).className);
+  });
+});
+
+// ── "Hide the tier from reps and outlets" (owner 2026-12-07): the rep sees ONE cards-in-hand total, never a club ──
+describe('/scratch/redeem — tier hidden (SALES_ISR + switch ON)', () => {
+  it('one "Cards in hand" tile, no per-club tiles; the quote shows "Cards now" only — no Club figure, no club name anywhere', async () => {
+    api.campaigns.mockResolvedValue({ ok: true, data: { campaigns: [{ ...CAMPAIGN, clubs: [], cardsInHand: 5, tierHidden: true }] } });
+    outlets.lookup.mockResolvedValue({ ok: true, data: { ...LOOKUP, club: null, capPerOutlet: null } });
+    api.quote.mockResolvedValue({
+      ok: true,
+      // tier hidden (audit 2026-12-08): nothing per club — only the cards now + the TOTAL in hand
+      data: { ok: true, code: null, message: null, club: null, cardCount: 2, limitedBy: 'OUTLET_CAP', casesBefore: '0', casesAfter: '25', cardsInHand: 5 },
+    });
+    await throughOtp();
+    const tile = screen.getByTestId('held-total-tile');
+    expect(tile).toHaveTextContent('Cards in hand');
+    expect(tile).toHaveTextContent('5');
+    expect(screen.queryAllByTestId('held-tile')).toHaveLength(0);
+    type(/Cumulative cases sold/, '25');
+    fireEvent.click(screen.getByRole('button', { name: 'Check cards' }));
+    expect(await screen.findByTestId('quote-cards')).toHaveTextContent('2');
+    expect(screen.queryByTestId('quote-club')).toBeNull();
+    expect(screen.getByTestId('quote')).toHaveTextContent('Limited by the most cards allowed per outlet.');
+    expect(screen.getByTestId('quote-detail')).toHaveTextContent('2 cards for this outlet now · you have 5 cards in hand');
+    expect(screen.getByTestId('quote-detail')).not.toHaveTextContent(/earns|already given|undefined/);
+    expect(document.body.textContent).not.toMatch(/Gold|Club/);
+  });
+
+  it('a redemption with no club (tier hidden) reads without one in My redemptions', async () => {
+    api.campaigns.mockResolvedValue({ ok: true, data: { campaigns: [{ ...CAMPAIGN, clubs: [], cardsInHand: 5, tierHidden: true }] } });
+    api.mine.mockResolvedValue({ ok: true, data: { items: [{ ...VIEW, club: null }], nextCursor: null } });
+    render(<ScratchRedeemPage />);
+    expect(await screen.findByText('SC-PL25-000001 · 2 cards · 9876543210')).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/Gold/);
+  });
+});
+
+describe('/scratch/redeem — "Outlet beats + ISR mapping" switch (owner 2026-12-07 / 12-08)', () => {
+  const MAPPED = { ...CAMPAIGN, outletMapping: true };
+  const ROW = { id: 'o2', outletCode: null, noIdYet: true, name: 'Ravi Kirana', beatId: null, beatName: 'Andheri Mon', inList: false, mapped: 'YOU', cumulativeCases: '4', cardsIssued: 1 };
+  beforeEach(() => {
+    api.campaigns.mockResolvedValue({ ok: true, data: { campaigns: [MAPPED] } });
+    outlets.search.mockResolvedValue({ ok: true, data: { q: '', rows: [ROW], hasMore: false } });
+    outlets.lookupById.mockResolvedValue({
+      ok: true,
+      data: { ...LOOKUP, outletCode: '', name: 'Ravi Kirana', inList: false, hasListMobile: false, listMobile: null, boundMobile: '9876543210', cumulativeCases: '4', cardsIssued: 1, id: 'o2', noIdYet: true, beatName: 'Andheri Mon', mapping: { allowed: true, refusal: null, mappedToYou: true, mapped: true } },
+    });
+  });
+
+  it('switch ON: no typed Outlet ID box — the search list; a pick is looked up by id and every step sends outletId', async () => {
+    render(<ScratchRedeemPage />);
+    const box = await screen.findByRole('combobox', { name: 'Outlet' });
+    expect(screen.queryByLabelText(/Outlet ID/)).toBeNull();
+    fireEvent.focus(box);
+    fireEvent.click(await screen.findByText('Ravi Kirana'));
+    await waitFor(() => expect(outlets.lookupById).toHaveBeenCalledWith('c1', 'o2'));
+    expect(outlets.lookup).not.toHaveBeenCalled();
+    expect(await screen.findByTestId('outlet-chosen')).toHaveTextContent('— (new, no ID yet)');
+    type(/Outlet mobile number/, '9876543210');
+    fireEvent.click(screen.getByRole('button', { name: 'Send OTP' }));
+    await waitFor(() => expect(api.sendOtp).toHaveBeenCalledWith('c1', { outletId: 'o2', mobile: '9876543210' }));
+  });
+
+  it('switch ON: "Not in the list" → name + beat only; OTP sent for the NEW outlet (no ID)', async () => {
+    outlets.search.mockResolvedValue({ ok: true, data: { q: '', rows: [], hasMore: false } });
+    render(<ScratchRedeemPage />);
+    fireEvent.focus(await screen.findByRole('combobox', { name: 'Outlet' }));
+    fireEvent.click(await screen.findByTestId('outlet-option-new'));
+    type(/^Outlet name$/, 'Sharma New');
+    type(/^Beat name$/, 'Tue Beat');
+    fireEvent.click(screen.getByRole('button', { name: 'Use this new outlet' }));
+    expect(await screen.findByTestId('outlet-summary')).toHaveTextContent(/New outlet/);
+    expect(outlets.lookup).not.toHaveBeenCalled();
+    expect(outlets.lookupById).not.toHaveBeenCalled();
+    type(/Outlet mobile number/, '9876543210');
+    fireEvent.click(screen.getByRole('button', { name: 'Send OTP' }));
+    await waitFor(() => expect(api.sendOtp).toHaveBeenCalledWith('c1', { newOutletName: 'Sharma New', newOutletBeat: 'Tue Beat', mobile: '9876543210' }));
+  });
+
+  it('switch ON: an outlet the rep may not redeem shows the plain refusal and no further step', async () => {
+    outlets.lookupById.mockResolvedValue({
+      ok: true,
+      // The server sends ONLY the refusal (audit 2026-12-08) — nothing about the outlet.
+      data: { mapping: { allowed: false, refusal: 'This outlet is mapped to another ISR — only they or their managers can give it cards.', mappedToYou: false, mapped: true } },
+    });
+    outlets.search.mockResolvedValue({ ok: true, data: { q: '', rows: [{ ...ROW, outletCode: '123456', noIdYet: false }], hasMore: false } });
+    render(<ScratchRedeemPage />);
+    fireEvent.focus(await screen.findByRole('combobox', { name: 'Outlet' }));
+    fireEvent.click(await screen.findByText('Ravi Kirana'));
+    expect((await screen.findAllByRole('alert')).some((a) => a.textContent?.includes('mapped to another ISR'))).toBe(true);
+    expect(screen.queryByLabelText(/Outlet mobile number/)).toBeNull();
+  });
+
+  it('switch OFF: the typed Outlet ID box as today, no search list', async () => {
+    api.campaigns.mockResolvedValue({ ok: true, data: { campaigns: [CAMPAIGN] } });
+    render(<ScratchRedeemPage />);
+    await screen.findByLabelText(/Outlet ID/);
+    expect(screen.queryByRole('combobox', { name: 'Outlet' })).toBeNull();
+    expect(outlets.search).not.toHaveBeenCalled();
+  });
+
+  it('My redemptions: a no-ID outlet reads "— (new, no ID yet)"', async () => {
+    api.mine.mockResolvedValue({ ok: true, data: { items: [{ ...VIEW, outletCode: '', outletName: 'Ravi Kirana', noIdYet: true }], nextCursor: null } });
+    render(<ScratchRedeemPage />);
+    expect(await screen.findByText(/\(— \(new, no ID yet\)\)/)).toBeTruthy();
   });
 });

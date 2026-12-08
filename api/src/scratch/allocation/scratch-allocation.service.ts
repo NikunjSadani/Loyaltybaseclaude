@@ -12,6 +12,7 @@
  * → idempotency re-check after the locks → card update + ScratchAllocation + hops + AuditLog in ONE transaction;
  * P2002 on the per-user key ⇒ replay the first result. All or nothing: fewer free cards than asked ⇒ 409, nothing moves.
  */
+import { hidesTierFor, TIER_HIDDEN_ROLE } from '../tier-visibility';
 import {
   ConflictException,
   ForbiddenException,
@@ -73,6 +74,9 @@ export interface MoveResult {
 }
 
 export const ALLOCATION_CLOSED_PREFIX = 'Allocation and retrieval are closed';
+/** Request ids with this prefix are bulk-allocation row keys (campaign-wide, never per user) — refused from the screens' DTOs. */
+export const BULK_KEY_PREFIX = 'bulk-';
+export const isBulkKey = (key: string): boolean => key.startsWith(BULK_KEY_PREFIX);
 
 const POOL_ROLES: readonly string[] = [...SCRATCH_HO_ROLES, ...SCRATCH_GIFSY_ROLES];
 const SALES_ROLES: readonly string[] = SCRATCH_SALES_ROLES;
@@ -138,6 +142,16 @@ export class ScratchAllocationService {
     throw new ForbiddenException('Your role cannot use scratch-card allocation.');
   }
 
+  /**
+   * "Hide the tier from reps and outlets" (owner 2026-12-07): Allocate is built on clubs — a SALES_ISR on a tenant with
+   * the switch ON never uses it (the menu hides it too). Every other caller: one role compare, no read.
+   */
+  private async refuseTierHidden(user: JwtPayload, clientId: string): Promise<void> {
+    if (user.role !== TIER_HIDDEN_ROLE) return;
+    const client = await this.prisma.client.findUnique({ where: { id: clientId }, select: { features: true } });
+    if (hidesTierFor(user.role, client?.features)) throw new ForbiddenException('Card tiers are not shown on your login — ask your manager.');
+  }
+
   private moverOf(a: ScratchActor): AllocationActor {
     if (a.kind === 'READ') throw new ForbiddenException('Read-only access — MIS users cannot allocate or retrieve cards.');
     return a.kind === 'SALES' ? { kind: 'SALES', salesUserId: a.salesUserId } : { kind: 'POOL' };
@@ -191,6 +205,7 @@ export class ScratchAllocationService {
 
   async allocate(user: JwtPayload, campaignId: string, dto: { idempotencyKey: string; clubId: string; toSalesUserId: string; count: number }): Promise<MoveResult> {
     const actor = await this.actor(user);
+    await this.refuseTierHidden(user, actor.clientId);
     const mover = this.moverOf(actor);
     const clientId = actor.clientId;
     await this.campaign(this.prisma, clientId, campaignId);
@@ -200,6 +215,13 @@ export class ScratchAllocationService {
     try {
       return await this.prisma.$transaction(
         async (tx) => {
+          if (isBulkKey(dto.idempotencyKey)) {
+            // Bulk-allocation row key (re-audit B1): ONE movement per (campaign, key) whoever applies it — serialised
+            // per key, then replayed when it already exists (backed by a partial unique index in the database).
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`${campaignId}:${dto.idempotencyKey}`}, 0))`;
+            const done = await this.findReplay(tx, clientId, campaignId, user.sub, dto.idempotencyKey, want);
+            if (done) return done;
+          }
           await this.lockLiveCampaign(tx, clientId, campaignId);
           const club = await this.club(tx, clientId, campaignId, dto.clubId);
           const edges = await loadSalesHierarchy(tx, clientId);
@@ -263,6 +285,7 @@ export class ScratchAllocationService {
 
   async retrieve(user: JwtPayload, campaignId: string, dto: { idempotencyKey: string; clubId: string; fromSalesUserId: string; count: number }): Promise<MoveResult> {
     const actor = await this.actor(user);
+    await this.refuseTierHidden(user, actor.clientId);
     const mover = this.moverOf(actor);
     const clientId = actor.clientId;
     await this.campaign(this.prisma, clientId, campaignId);
@@ -411,10 +434,11 @@ export class ScratchAllocationService {
     idempotencyKey: string,
     want: { kind: 'ALLOCATE' | 'RETRIEVE'; clubId: string; from: string | null; to: string | null; count: number },
   ): Promise<MoveResult | null> {
-    const prior = await db.scratchAllocation.findUnique({
-      where: { campaignId_actorUserId_idempotencyKey: { campaignId, actorUserId, idempotencyKey } },
-      select: { id: true, clientId: true, kind: true, clubId: true, fromSalesUserId: true, toSalesUserId: true, count: true },
-    });
+    const select = { id: true, clientId: true, kind: true, clubId: true, fromSalesUserId: true, toSalesUserId: true, count: true } as const;
+    // A bulk-allocation row key is campaign-wide (any actor — re-audit B1); every other key is per user.
+    const prior = isBulkKey(idempotencyKey)
+      ? await db.scratchAllocation.findFirst({ where: { campaignId, idempotencyKey }, select, orderBy: { createdAt: 'asc' } })
+      : await db.scratchAllocation.findUnique({ where: { campaignId_actorUserId_idempotencyKey: { campaignId, actorUserId, idempotencyKey } }, select });
     if (!prior || prior.clientId !== clientId) return null;
     if (
       prior.kind !== want.kind ||
@@ -495,6 +519,7 @@ export class ScratchAllocationService {
    */
   async campaigns(user: JwtPayload) {
     const actor = await this.actor(user);
+    await this.refuseTierHidden(user, actor.clientId);
     const rows = await this.prisma.scratchCampaign.findMany({
       where: { clientId: actor.clientId },
       select: { id: true, name: true, code: true, redemptionOn: true, startsAt: true, endsAt: true },
@@ -510,6 +535,7 @@ export class ScratchAllocationService {
   /** Read-only preview of a retrieval: which cards would move and which levels drop (no locks, no writes — M6). */
   async previewRetrieval(user: JwtPayload, campaignId: string, q: { clubId: string; fromSalesUserId: string; count: number }) {
     const actor = await this.actor(user);
+    await this.refuseTierHidden(user, actor.clientId);
     const mover = this.moverOf(actor);
     const clientId = actor.clientId;
     await this.campaign(this.prisma, clientId, campaignId);
@@ -551,10 +577,23 @@ export class ScratchAllocationService {
 
   /**
    * Balance + team view (§5.2 `GET …/team`, §7.1 /scratch/allocate). Scope: SALES = their downline (minus self);
-   * pool operators + MIS = the whole tenant. Removed users holding cards are listed SEPARATELY (M3).
+   * pool operators + MIS = the whole tenant. Removed users are never in `members` (live only — old clients unchanged).
+   *
+   * Response (additive since 2026-12-07 — old fields keep their meaning):
+   *   - `members`        live people in scope (unchanged).
+   *   - `removedHolders` removed people in scope who still HOLD cards (M3; unchanged set, now with full `teamRedeemed`).
+   *   - `removedPeople`  NEW — every removed person the screen needs to draw the tree truthfully: removed holders, removed
+   *                      people with any redemption in this campaign (so parent Redeemed = Σ visible children), PLUS
+   *                      removed managers on the reporting chain between a listed person (live member or removed one)
+   *                      and the viewer (SALES) / the top of the brand (pool + MIS). Each carries `removed: true` and
+   *                      full balances INCLUDING `teamRedeemed` (same downline rule as live users — walks through removed).
+   *                      A superset of `removedHolders`. SALES scope is kept exactly: only removed people strictly inside
+   *                      the viewer's own downline (`descendantSalesUserIds … includeDeleted`) can ever appear.
+   * Queries: a fixed number (people once, hops/held/redeemed once each) — no per-person query.
    */
   async team(user: JwtPayload, campaignId: string) {
     const actor = await this.actor(user);
+    await this.refuseTierHidden(user, actor.clientId);
     const clientId = actor.clientId;
     const campaign = await this.campaign(this.prisma, clientId, campaignId);
     const liveState: CampaignLiveState = campaignLiveState(campaign, await this.features(this.prisma, clientId));
@@ -577,8 +616,34 @@ export class ScratchAllocationService {
       scope = new Set(edges.filter((e) => e.deletedAt == null).map((e) => e.id));
       removedScope = new Set(edges.map((e) => e.id));
     }
-    const balances = await this.balanceMap(clientId, campaignId, edges, [...scope, ...(actor.kind === 'SALES' ? [actor.salesUserId] : [])]);
+    // Removed people inside the scope (SALES: strictly within the viewer's downline; pool/MIS: the whole brand).
+    const removedInScope = [...removedScope].filter((id) => peopleAll.get(id)?.deletedAt != null);
+    const balances = await this.balanceMap(clientId, campaignId, edges, [
+      ...scope,
+      ...removedInScope,
+      ...(actor.kind === 'SALES' ? [actor.salesUserId] : []),
+    ]);
     const byClub = (id: string) => Object.fromEntries(clubs.map((c) => [c.id, balances.get(id)?.get(c.id) ?? { ...EMPTY_BALANCE }]));
+    const holdsCards = (id: string) => [...(balances.get(id)?.values() ?? [])].some((b) => b.held > 0);
+
+    // Removed people to list: holders, plus every removed manager on the chain from a listed person up to the viewer /
+    // the top. The walk only ever adds ids inside `removedScope` and stops at the first node outside it (for SALES the
+    // viewer themself, or anything above them) — so nobody outside the viewer's downline can be added. O(N) overall:
+    // each node is climbed through at most once (`climbed`).
+    // Removed redeemers too (owner 2026-12-07): someone who redeemed and left still counts in their managers' Redeemed,
+    // so they are listed — a parent row then adds up from its visible children.
+    const redeemedAny = (id: string) => [...(balances.get(id)?.values() ?? [])].some((b) => b.selfRedeemed > 0);
+    const removedSeedIds = removedInScope.filter((id) => holdsCards(id) || redeemedAny(id));
+    const needed = new Set<string>(removedSeedIds);
+    const climbed = new Set<string>();
+    for (const start of [...scope, ...removedSeedIds]) {
+      let cur = peopleAll.get(start)?.reportingToId ?? null;
+      while (cur && removedScope.has(cur) && !climbed.has(cur)) {
+        climbed.add(cur);
+        if (peopleAll.get(cur)?.deletedAt != null) needed.add(cur);
+        cur = peopleAll.get(cur)?.reportingToId ?? null;
+      }
+    }
 
     const person = (id: string) => {
       const p = peopleAll.get(id)!;
@@ -600,10 +665,10 @@ export class ScratchAllocationService {
     const members = [...scope]
       .map(person)
       .sort((a, b) => (a.level ?? 99) - (b.level ?? 99) || a.name.localeCompare(b.name));
-    const removedHolders = [...removedScope]
-      .filter((id) => peopleAll.get(id)?.deletedAt != null)
+    const removedPeople = [...needed]
       .map(person)
-      .filter((p) => Object.values(p.balances).some((b) => b.held > 0));
+      .sort((a, b) => (a.level ?? 99) - (b.level ?? 99) || a.name.localeCompare(b.name));
+    const removedHolders = removedPeople.filter((p) => Object.values(p.balances).some((b) => b.held > 0));
 
     const poolRows =
       actor.kind === 'SALES'
@@ -626,12 +691,24 @@ export class ScratchAllocationService {
             ),
       members,
       removedHolders,
+      removedPeople,
       removedHeldTotal: removedHolders.reduce((n, p) => n + Object.values(p.balances).reduce((m, b) => m + b.held, 0), 0),
     };
   }
 
   /** M3 dashboard tile: "Cards held by removed users: N" in the caller's scope, per club and per removed user. */
+  /**
+   * GET /scratch/campaigns/:id/removed-holders — per club, so a tier-hidden caller (SALES_ISR + "Hide the tier") is
+   * refused (audit 2026-12-08). The dashboard reads `removedHoldersInternal` and masks the clubs itself.
+   */
   async removedHolders(user: JwtPayload, campaignId: string) {
+    const actor = await this.actor(user);
+    await this.refuseTierHidden(user, actor.clientId);
+    return this.removedHoldersInternal(user, campaignId);
+  }
+
+  /** The removed-holders figures WITHOUT the tier refusal — for the dashboard, which masks clubs for hidden callers. */
+  async removedHoldersInternal(user: JwtPayload, campaignId: string) {
     const actor = await this.actor(user);
     const clientId = actor.clientId;
     await this.campaign(this.prisma, clientId, campaignId);

@@ -7,19 +7,22 @@
  *
  * Scope (server): SALES = themselves + everyone below them (removed reps included; "Only mine" narrows);
  * HO / Gifsy / MIS = the whole brand. Amounts are never shown here.
- * Per row: "Send a new link" (the existing resend — the outlet's CURRENT link stops working, said in the confirm box
- * before sending). MIS is view only: the server marks every row not resendable and the button is never shown.
+ * Delivery per channel + the "Link not delivered only" filter: head office, Gifsy and MIS only (owner 2026-12-07 — SALES
+ * get `delivery: null`). "Not delivered" = the current link reached the outlet on NO channel (a channel skipped by a
+ * single-channel resend is not a problem).
+ * Per row: "Send a new link" on WhatsApp / SMS / both (owner 2026-12-07) — the outlet's CURRENT link stops working on
+ * every channel, said in the confirm box before sending. MIS is view only: the server marks every row not resendable and the button is never shown.
  * Excel: ZNM / NSM (team), HO, Gifsy, MIS — built on the server; errors shown loudly.
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { Download, Loader2, RefreshCw } from 'lucide-react';
+import { Download, Loader2 } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Modal } from '@/components/ui/modal';
 import type { ScratchMe, ScratchMeCampaign } from '@/lib/scratch/me';
-import { deliveryCell, deliveryLabel, istDateTime, progressLabel, scratchReportsApi, type ScratchTxFilters, zoneLabel } from '@/lib/scratch/reports';
+import { deliveryLabel, istDateTime, progressLabel, scratchReportsApi, type ScratchTxFilters, zoneLabel } from '@/lib/scratch/reports';
 import {
   downloadServerXlsx,
   managersLabel,
@@ -31,9 +34,11 @@ import {
   type ScratchUnclaimedRow,
   type UnclaimedProgress,
 } from '@/lib/scratch/history';
-import { ACCEPTED_STATUSES, deliveryTone, UNTRACKED_NOTE, untrackedOnly } from '@/lib/scratch/redeem';
+import { ACCEPTED_STATUSES, deliveryTone } from '@/lib/scratch/redeem';
 import { appendUnique, useLatestRequest } from '@/lib/scratch/paging';
 import { ClosedBanner, ErrorBox, Loading, WithScratchCampaign } from '../_components/scratch-shared';
+import { channelsOf, ResendButtons, resendConfirmText, resendConfirmTitle, resendResultLines, type ResendChoice, type ResendResult } from '../_components/resend-choice';
+import { outletIdLabel } from '@/lib/scratch/outlet-id';
 
 /** From after To (ISO yyyy-mm-dd compares as text) — the filter is refused with an inline error, never sent. */
 function dateRangeError(from?: string, to?: string): string | null {
@@ -51,6 +56,7 @@ type ListState = { status: 'loading' } | { status: 'error'; message: string } | 
 function Unclaimed({ me, campaign, picker }: { me: ScratchMe; campaign: ScratchMeCampaign; picker: React.ReactNode }) {
   const sales = me.kind === 'SALES';
   const [draft, setDraft] = useState<ScratchTxFilters>({ scope: sales ? 'team' : 'all' });
+  // The "link not delivered" filter is head office / Gifsy / MIS only (owner 2026-12-07 — the API refuses it to SALES).
   const [filters, setFilters] = useState<ScratchTxFilters>(draft);
   const [list, setList] = useState<ListState>({ status: 'loading' });
   const [more, setMore] = useState<{ busy: boolean; error: string | null }>({ busy: false, error: null });
@@ -145,17 +151,20 @@ function Unclaimed({ me, campaign, picker }: { me: ScratchMe; campaign: ScratchM
             ))}
           </select>
         </label>
-        <label className="flex flex-col text-xs text-gray-600">
-          Club
-          <select aria-label="Club" className="mt-1 rounded-lg border border-gray-300 px-2 py-2 text-sm" value={draft.clubId ?? ''} onChange={(e) => set({ clubId: e.target.value })}>
-            <option value="">Any</option>
-            {campaign.clubs.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name}
-              </option>
-            ))}
-          </select>
-        </label>
+        {/* "Hide the tier from reps and outlets" (owner 2026-12-07): no Club filter for a tier-hidden rep. */}
+        {me.tierHidden !== true && (
+          <label className="flex flex-col text-xs text-gray-600">
+            Club
+            <select aria-label="Club" className="mt-1 rounded-lg border border-gray-300 px-2 py-2 text-sm" value={draft.clubId ?? ''} onChange={(e) => set({ clubId: e.target.value })}>
+              <option value="">Any</option>
+              {campaign.clubs.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         <label className="flex flex-col text-xs text-gray-600">
           Outlet list
           <select aria-label="Outlet list" className="mt-1 rounded-lg border border-gray-300 px-2 py-2 text-sm" value={draft.inList ?? ''} onChange={(e) => set({ inList: e.target.value as '' | 'true' | 'false' })}>
@@ -204,10 +213,12 @@ function Unclaimed({ me, campaign, picker }: { me: ScratchMe; campaign: ScratchM
             onChange={(e) => set({ q: e.target.value })}
           />
         </label>
-        <label className="flex items-center gap-2 text-sm text-gray-700 self-end pb-2">
-          <input type="checkbox" checked={draft.delivery === 'problem'} onChange={(e) => set({ delivery: e.target.checked ? 'problem' : '' })} />
-          Link not delivered only
-        </label>
+        {!sales && (
+          <label className="flex items-center gap-2 text-sm text-gray-700 self-end pb-2">
+            <input type="checkbox" checked={draft.delivery === 'problem'} onChange={(e) => set({ delivery: e.target.checked ? 'problem' : '' })} />
+            Link not delivered only
+          </label>
+        )}
         <div className="flex flex-wrap gap-2 sm:col-span-2 lg:col-span-4">
           <Button type="submit" size="sm">
             Apply filters
@@ -267,66 +278,64 @@ const CHANNELS = [
 ] as const;
 
 function UnclaimedRow({ row, onChanged }: { row: ScratchUnclaimedRow; onChanged: (r: ScratchUnclaimedRow) => void }) {
-  const [confirm, setConfirm] = useState(false);
+  const [confirm, setConfirm] = useState<ResendChoice | null>(null);
   const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<{ tone: 'success' | 'warning' | 'error'; lines: string[] } | null>(null);
+  const [result, setResult] = useState<ResendResult | null>(null);
 
-  const resend = async () => {
+  const resend = async (choice: ResendChoice) => {
     setBusy(true);
-    const r = await scratchReportsApi.resend(row.id);
+    const r = await scratchReportsApi.resend(row.id, channelsOf(choice));
     setBusy(false);
-    setConfirm(false);
+    setConfirm(null);
     if (!r.ok) return setResult({ tone: 'error', lines: [`The new link was not sent: ${r.message}`] });
-    const name = (c: string) => (c === 'WHATSAPP' ? 'WhatsApp' : 'SMS');
-    const fails = r.data.failures.map((f) => `${name(f.channel)}: ${deliveryCell(f)}`);
-    setResult(
-      r.data.allSent
-        ? {
-            tone: 'success',
-            lines: [
-              untrackedOnly(r.data.messages.map((m) => m.status))
-                ? `A new link was sent on every channel. ${UNTRACKED_NOTE} The old link no longer works.`
-                : 'A new link was sent on every channel — delivery is confirmed when the delivery report arrives. The old link no longer works.',
-              ...r.data.messages.map((m) => `${name(m.channel)}: ${deliveryCell(m)}`),
-            ],
-          }
-        : r.data.anySent
-          ? { tone: 'warning', lines: ['The new link went out on some channels only. The old link no longer works.', ...fails] }
-          : { tone: 'error', lines: ['The new link did NOT reach the outlet. The old link no longer works — try again later.', ...fails] },
-    );
+    setResult(resendResultLines(r.data, choice));
     const at = new Date().toISOString();
+    // SALES: no delivery status at all (owner 2026-12-07) — the row stays delivery-free.
+    if (r.data.deliveryHidden) return onChanged({ ...row, linkSendCount: row.linkSendCount + 1, linkIssuedAt: at });
+    // HO / Gifsy: only the channel(s) just used carry the CURRENT link (a channel left out has no current message).
     const delivery = r.data.messages.map((m) => ({ channel: m.channel, status: m.status, error: m.error, at, neverSent: false, problem: !ACCEPTED_STATUSES.includes(m.status) && m.status !== 'QUEUED' }));
     onChanged({
       ...row,
       linkSendCount: row.linkSendCount + 1,
       linkIssuedAt: at,
       delivery,
-      deliveryProblem: delivery.some((d) => d.problem) || delivery.length < 2,
+      // Owner 2026-12-07: "not delivered" only when NO channel carried the current link.
+      deliveryProblem: !delivery.some((d) => !d.problem),
     });
   };
 
   return (
     <li className="rounded-xl border border-gray-200 bg-white px-3 py-3 space-y-2" data-testid={`unclaimed-${row.ref}`}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-        <span className="font-medium text-gray-900">{row.outletName || row.outletCode}</span>
+        <span className="font-medium text-gray-900">{row.outletName || outletIdLabel(row.outletCode)}</span>
         <span className="text-xs text-gray-500">
-          {row.outletCode} · {row.ref} · redeemed {istDateTime(row.createdAt)}
+          {outletIdLabel(row.outletCode)} · {row.ref} · redeemed {istDateTime(row.createdAt)}
         </span>
         {!row.inList && <Badge variant="warning">Not in list</Badge>}
         <Badge variant="info">{progressLabel(row.outletProgress)}</Badge>
         <span className="text-xs text-gray-600">{waitingLabel(row.daysWaiting)}</span>
       </div>
-      <div className="flex flex-wrap gap-2">
-        {CHANNELS.map((ch) => {
-          const d = row.delivery.find((x) => x.channel === ch.key);
-          return (
-            <Badge key={ch.key} variant={d ? deliveryTone(d.status) : 'danger'}>
-              {ch.label}: {d ? deliveryLabel(d) : 'Never sent — no message on record'}
-            </Badge>
-          );
-        })}
-      </div>
-      {row.delivery
+      {/* Delivery per channel — head office, Gifsy and MIS only (SALES get delivery: null, owner 2026-12-07). A channel
+          with no current-link message is red only when the link reached the outlet on NO channel. */}
+      {row.delivery && row.delivery.length === 0 && row.linkHandedOver && (
+        // Handed over by Gifsy ("Get link") — no message carries the current link; not a delivery problem (audit 2026-12-08).
+        <p className="text-xs text-gray-700" data-testid={`unclaimed-handed-over-${row.ref}`}>
+          Link handed over by Gifsy (no message with the current link)
+        </p>
+      )}
+      {row.delivery && !(row.delivery.length === 0 && row.linkHandedOver) && (
+        <div className="flex flex-wrap gap-2" data-testid={`unclaimed-delivery-${row.ref}`}>
+          {CHANNELS.map((ch) => {
+            const d = row.delivery!.find((x) => x.channel === ch.key);
+            return (
+              <Badge key={ch.key} variant={d ? deliveryTone(d.status) : row.deliveryProblem ? 'danger' : 'default'}>
+                {ch.label}: {d ? deliveryLabel(d) : 'No message with the current link'}
+              </Badge>
+            );
+          })}
+        </div>
+      )}
+      {(row.delivery ?? [])
         .filter((d) => d.problem && d.error)
         .map((d) => (
           <p key={d.channel} className="text-xs text-red-700">
@@ -335,7 +344,7 @@ function UnclaimedRow({ row, onChanged }: { row: ScratchUnclaimedRow; onChanged:
         ))}
       <div className="text-xs text-gray-600 space-y-0.5">
         <p>
-          {row.club.name} · {row.cardCount.toLocaleString('en-IN')} card{row.cardCount === 1 ? '' : 's'} · outlet mobile {row.outletMobile} · link sent {row.linkSendCount} time
+          {row.club ? `${row.club.name} · ` : ''}{row.cardCount.toLocaleString('en-IN')} card{row.cardCount === 1 ? '' : 's'} · outlet mobile {row.outletMobile} · link sent {row.linkSendCount} time
           {row.linkSendCount === 1 ? '' : 's'} (latest {istDateTime(row.linkIssuedAt)})
         </p>
         <p>
@@ -356,25 +365,26 @@ function UnclaimedRow({ row, onChanged }: { row: ScratchUnclaimedRow; onChanged:
       )}
       <div className="flex flex-wrap gap-2">
         {row.canResend ? (
-          <Button size="sm" className="min-h-11 sm:min-h-0" onClick={() => setConfirm(true)} disabled={busy}>
-            <RefreshCw className="w-4 h-4 mr-1" aria-hidden="true" />
-            Send a new link
-          </Button>
+          <ResendButtons onPick={setConfirm} disabled={busy} testId={`resend-${row.ref}`} />
         ) : (
           row.resendBlockedReason && <p className="text-xs text-gray-500 self-center">{row.resendBlockedReason}</p>
         )}
       </div>
       <Modal
-        open={confirm}
-        onOpenChange={(o) => !busy && !o && setConfirm(false)}
-        title="Send a new link?"
-        description={`To ${row.outletName || row.outletCode} (${row.outletCode}, ref ${row.ref}) on ${row.outletMobile}. The outlet's current link stops working and a new one goes by WhatsApp and SMS.`}
+        open={confirm !== null}
+        onOpenChange={(o) => !busy && !o && setConfirm(null)}
+        title={confirm ? resendConfirmTitle(confirm) : ''}
+        description={
+          confirm
+            ? resendConfirmText({ outlet: row.outletName || outletIdLabel(row.outletCode), outletCode: outletIdLabel(row.outletCode), ref: row.ref, mobile: row.outletMobile, choice: confirm })
+            : undefined
+        }
       >
         <div className="flex justify-end gap-2">
-          <Button variant="outline" size="sm" onClick={() => setConfirm(false)} disabled={busy}>
+          <Button variant="outline" size="sm" onClick={() => setConfirm(null)} disabled={busy}>
             Cancel
           </Button>
-          <Button size="sm" onClick={() => void resend()} disabled={busy}>
+          <Button size="sm" onClick={() => void (confirm && resend(confirm))} disabled={busy}>
             {busy ? 'Sending…' : 'Send new link'}
           </Button>
         </div>

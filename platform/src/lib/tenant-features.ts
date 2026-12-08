@@ -88,6 +88,10 @@ export function normalizeFeatures(raw: unknown): FeatureFlags {
     // Scratch cards (D25-1): only an explicit boolean true turns them on.
     scratchCards:            bool(f.scratchCards,            d.scratchCards),
     scratchOnly:             bool(f.scratchOnly,             d.scratchOnly),
+    // Strict: only a real boolean true switches the tier off for reps / outlets (owner 2026-12-07); default OFF.
+    scratchHideTier:         f.scratchHideTier === true,
+    // Strict, default OFF: only a real boolean true turns on outlet beats + ISR mapping (owner 2026-12-07).
+    scratchOutletMapping:    f.scratchOutletMapping === true,
     partnerApp: {
       showSchemes:     bool(pa.showSchemes,     d.partnerApp.showSchemes),
       showInvoices:    bool(pa.showInvoices,    d.partnerApp.showInvoices),

@@ -18,6 +18,7 @@ import * as XLSX from 'xlsx';
 import { normaliseHeader } from '../../off-portal-payments/off-portal-payments.parse';
 import { paiseToRupees } from '../../common/money';
 import { istDateTimeCell, formatDateIST } from '../../common/ist-date';
+import { outletIdDisplay } from '../outlets/outlet-mapping';
 
 export type ApprovalDecision = 'APPROVED' | 'REJECTED';
 
@@ -77,6 +78,20 @@ export interface ApprovalExportSource {
   approvalRemark: string | null;
   decidedBy: string | null;
   decidedAt: Date | null;
+  /** "Outlet beats + ISR mapping" switch ON only. */
+  beatName?: string | null;
+  mappedIsr?: string | null;
+}
+
+/**
+ * Export headers for this client: with the "Outlet beats + ISR mapping" switch ON, "Beat name" + "Mapped ISR" go right
+ * after "Outlet name" (owner 2026-12-08). The import reads columns by NAME, so the extra columns are ignored on upload.
+ */
+export function approvalExportHeaders(mapping = false): string[] {
+  const hs: string[] = [...APPROVAL_EXPORT_HEADERS];
+  if (!mapping) return hs;
+  const at = hs.indexOf('Outlet name') + 1;
+  return [...hs.slice(0, at), 'Beat name', 'Mapped ISR', ...hs.slice(at)];
 }
 
 const STATUS_WORD: Record<string, string> = { PENDING: 'Awaiting approval', APPROVED: 'Approved', REJECTED: 'Rejected' };
@@ -112,13 +127,21 @@ export const APPROVAL_EXPORT_HEADERS = [
   'Decision remark',
 ] as const;
 
-/** One export row as cells, in APPROVAL_EXPORT_HEADERS order. */
-export function approvalExportCells(r: ApprovalExportSource): Array<string | number> {
+/** One export row as cells, in `approvalExportHeaders(mapping)` order. */
+export function approvalExportCells(r: ApprovalExportSource, mapping = false): Array<string | number> {
+  const cells = approvalExportCellsBase(r);
+  if (!mapping) return cells;
+  const at = APPROVAL_EXPORT_HEADERS.indexOf('Outlet name') + 1;
+  return [...cells.slice(0, at), r.beatName ?? '', r.mappedIsr ?? 'Unmapped', ...cells.slice(at)];
+}
+
+function approvalExportCellsBase(r: ApprovalExportSource): Array<string | number> {
   return [
     r.cardNumber,
     r.ref,
     istDateTimeCell(r.redeemedAt),
-    r.outletCode,
+    // A rep-added outlet with no ID yet ("Outlet beats + ISR mapping"): "— (new, no ID yet)", never a blank cell.
+    outletIdDisplay(r.outletCode),
     r.outletName ?? '',
     r.inList ? 'No' : NOT_IN_LIST_CELL,
     r.repName,

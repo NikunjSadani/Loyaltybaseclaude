@@ -727,3 +727,16 @@ describe('trustedClientIp — only an edge-stamped IP is trusted', () => {
     expect(trustedClientIp({ 'x-edge-secret': 's3cret', 'x-forwarded-for': '203.0.113.9' }, env)).toBeNull();
   });
 });
+
+describe('outlet page — "Hide the tier from reps and outlets" (owner 2026-12-07)', () => {
+  it('ON ⇒ no club name anywhere in the outlet view; OFF / absent ⇒ the club as today', async () => {
+    const on: any = await svc(makePrisma({ features: { scratchCards: true, scratchHideTier: true } })).view(TOKEN, HOST);
+    expect(on.state).toBe('OK');
+    expect(on.club).toBeNull();
+    expect(JSON.stringify(on)).not.toContain('Gold');
+    const off: any = await svc(makePrisma({ features: { scratchCards: true } })).view(TOKEN, HOST);
+    expect(off.club).toBe('Gold');
+    const str: any = await svc(makePrisma({ features: { scratchCards: true, scratchHideTier: 'true' } })).view(TOKEN, HOST);
+    expect(str.club).toBe('Gold'); // only a real boolean true switches it on
+  });
+});

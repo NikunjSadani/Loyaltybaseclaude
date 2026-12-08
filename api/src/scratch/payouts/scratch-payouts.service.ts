@@ -97,6 +97,7 @@ import {
   type PayoutUtrInUse,
 } from './payouts.rules';
 import type { ScratchCreatePayoutExportDto } from './dto/scratch-payouts.dto';
+import { outletIdDisplay } from '../outlets/outlet-mapping';
 
 type Tx = Prisma.TransactionClient;
 type Db = PrismaService | Tx;
@@ -2472,8 +2473,13 @@ export class ScratchPayoutsService {
     const c = await this.campaign(this.prisma, clientId, campaignId);
     const key = code.trim().toUpperCase();
     if (!key) throw new BadRequestException('Enter the outlet ID.');
+    // A rep-added outlet with no ID yet is found by its reference NOID-<id> (the 194R register) or its raw "New outlet
+    // ref" (the outlet list) — audit 2026-12-08. Anything else is an Outlet ID, as before.
+    const raw = code.trim();
+    const noId = /^NOID-/i.test(raw) ? raw.slice(5).toLowerCase() : /^c[a-z0-9]{20,30}$/.test(raw) ? raw : null;
+    const byRef = noId ? await this.prisma.scratchOutlet.findFirst({ where: { clientId, campaignId, id: noId, outletCode: '' }, select: { id: true } }) : null;
     const o = await this.prisma.scratchOutlet.findFirst({
-      where: { clientId, campaignId, outletCodeKey: key },
+      where: byRef ? { clientId, campaignId, id: byRef.id } : { clientId, campaignId, outletCodeKey: key },
       select: {
         id: true,
         outletCode: true,
@@ -2553,7 +2559,7 @@ export class ScratchPayoutsService {
         if (blocking.length) throw new ConflictException(`This outlet has cards in payment file ${blocking.join(', ')} — import its result first, then correct the UPI ID.`);
         if (o.upiKey === newKey) throw new BadRequestException('That is already this outlet’s UPI ID — nothing to change.');
         const clash = await tx.scratchOutlet.findFirst({ where: { campaignId, clientId, upiKey: newKey, NOT: { id: o.id } }, select: { outletCode: true } });
-        if (clash) throw new ConflictException(`This UPI ID belongs to another outlet of this campaign (${clash.outletCode}) — one UPI ID per outlet.`);
+        if (clash) throw new ConflictException(`This UPI ID belongs to another outlet of this campaign (${outletIdDisplay(clash.outletCode)}) — one UPI ID per outlet.`);
         const now = new Date();
         await tx.scratchOutlet.update({
           where: { id: o.id },
@@ -2590,7 +2596,7 @@ export class ScratchPayoutsService {
           previousUpiId: o.upiId,
           upiId: newUpi,
           redemptionsRefreshed: refreshed,
-          message: `UPI ID of outlet ${o.outletCode} changed from ${o.upiId} to ${newUpi}. Unpaid and failed cards will be paid to the new UPI ID in the next payment file.`,
+          message: `UPI ID of outlet ${outletIdDisplay(o.outletCode)} changed from ${o.upiId} to ${newUpi}. Unpaid and failed cards will be paid to the new UPI ID in the next payment file.`,
         };
       }, SMALL_TX_OPTS);
     } catch (e) {

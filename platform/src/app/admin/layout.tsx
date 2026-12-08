@@ -21,6 +21,7 @@ import {
   Building2,
   Megaphone,
   TicketCheck,
+  Ticket,
   Target,
   Gift,
   BadgeCheck,
@@ -62,12 +63,21 @@ import {
   ScratchLandingFailed,
   ScratchLandingPending,
   ScratchRedirecting,
+  BackToScratchCards,
+  ScratchOnlyAdminPageContext,
+  scratchOnlyAdminPage,
+  showMixedScratchBackLink,
   SCRATCH_PORTAL_HOME,
 } from '@/lib/scratch-landing';
 
 // All possible nav items — feature flags control which are visible
 const ALL_NAV_ITEMS = [
   { href: '/admin/dashboard', label: 'Overview', icon: LayoutDashboard, featureFlag: null },
+  // Scratch cards portal link (owner 2026-12-07) — ONLY for a GIFSY_ADMIN assumed into a tenant whose `scratchCards`
+  // flag is on. The flag comes from the features read this layout ALREADY makes (/admin/settings/features answers for
+  // the JWT tenant = the assumed one) — no extra request. Not assumed / flag off / read failed → no item. GIFSY_STAFF is
+  // left out on purpose: the /scratch portal refuses GIFSY_STAFF (PORTAL_ROLES.scratch, OQ-4), so it would be a dead link.
+  { href: SCRATCH_PORTAL_HOME, label: 'Scratch cards', icon: Ticket, featureFlag: 'scratchCards' as const, gifsyScratchLink: true },
   {
     href: '/admin/dashboards',
     label: 'Dashboards',
@@ -283,9 +293,23 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
   // menus AND the page stay hidden until the answer (Lane B #3), and a failed check shows a Retry screen. Flag-less
   // tenants answer false/false → unchanged menus + page.
   const landing = useScratchLanding();
+  // Owner 2026-12-07: a scratch-only tenant's CLIENT_ADMIN may still open the Employee Hierarchy page (only that one) —
+  // shown without the loyalty sidebar, with a "Back to scratch cards" link. Consulted ONLY when the answer says
+  // scratch-only, so every other tenant (Deoleo, Bajaj, …) and Gifsy get exactly the previous behaviour.
+  const scratchOnlyPage =
+    landing.status === 'ready' && landing.redirectToScratch ? scratchOnlyAdminPage(pathname, getStoredUser()?.role) : null;
+  const mustRedirectToScratch = landing.redirectToScratch && !scratchOnlyPage;
+  // Mixed tenant (scratch cards on, not scratch-only) CLIENT_ADMIN / MIS who opened the hierarchy page from the scratch
+  // menu (`?from=scratch`): offer the way back. The query is read after mount (hydration-safe) on every path change.
+  const [search, setSearch] = useState('');
   useEffect(() => {
-    if (landing.redirectToScratch) router.replace(SCRATCH_PORTAL_HOME);
-  }, [landing.redirectToScratch, router]);
+    setSearch(typeof window !== 'undefined' ? window.location.search : '');
+  }, [pathname]);
+  const mixedBackLink = !scratchOnlyPage && showMixedScratchBackLink({ pathname, search, landing });
+  useEffect(() => {
+    if (mustRedirectToScratch) router.replace(SCRATCH_PORTAL_HOME);
+  }, [mustRedirectToScratch, router]);
+  // Scratch-only staff never get the loyalty menus — on the allowed page either.
   const menusAllowed = landing.status === 'ready' && !landing.redirectToScratch;
 
   function handleLogout() {
@@ -301,6 +325,8 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
   const navItems = useMemo(
     () =>
       !menusAllowed ? [] : ALL_NAV_ITEMS.filter((item) => {
+        // Scratch cards link — GIFSY_ADMIN while assumed only (the featureFlag check below needs scratchCards on).
+        if ((item as { gifsyScratchLink?: boolean }).gifsyScratchLink && !(adminSession.role === 'GIFSY_ADMIN' && assumed)) return false;
         // gifsyOnly items (e.g. Scheme Management) are hidden from CLIENT_ADMIN
         if ((item as { gifsyOnly?: boolean }).gifsyOnly && !adminSession.canManageSchemes) return false;
         // gifsyAdminOnly items (WhatsApp Broadcasts) are owner-only — hidden from GIFSY_STAFF
@@ -343,7 +369,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
         if (!item.featureFlag) return true;
         return !!(features as unknown as Record<string, boolean>)[item.featureFlag];
       }),
-    [menusAllowed, features, adminSession.canManageSchemes, adminSession.role, visibilityEnabled, offPortalNavVisible],
+    [menusAllowed, features, adminSession.canManageSchemes, adminSession.role, visibilityEnabled, offPortalNavVisible, assumed],
   );
 
   // Auto-expand the parent whose child matches the current path. Scans ALL_NAV_ITEMS (not the
@@ -378,7 +404,8 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
         <OperatorBanner />
       </div>
       <div className="flex flex-1 min-h-0 overflow-hidden print:overflow-visible print:min-h-0 print:block">
-      {/* Sidebar */}
+      {/* Sidebar — not rendered at all on the one /admin page a scratch-only user may open (no loyalty menus). */}
+      {!scratchOnlyPage && (
       <aside
         className={`flex flex-col bg-[#1A1A2E] text-slate-200 transition-all duration-300 ${
           collapsed ? 'w-16' : 'w-64'
@@ -510,6 +537,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
           </button>
         </div>
       </aside>
+      )}
 
       {/* Main content */}
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden print:overflow-visible print:block">
@@ -518,6 +546,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
           <div>
             <h1 className="text-lg font-semibold text-gray-900">
               {(() => {
+                if (scratchOnlyPage) return scratchOnlyPage.label;
                 for (const n of navItems) {
                   if (n.children) {
                     const child = n.children.find((c) => pathname === c.href || pathname.startsWith(c.href + '/'));
@@ -538,7 +567,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
           <div className="flex items-center gap-3">
             {/* In-app bell (shared notifications module). Admin rows today: support-ticket
                 assign / escalate / client-remarks events (SUPPORT-TICKETS.md). */}
-            <NotificationBell tone="light" fallbackUrl="/admin/dashboard" />
+            <NotificationBell tone="light" fallbackUrl={scratchOnlyPage ? SCRATCH_PORTAL_HOME : '/admin/dashboard'} />
 
             {/* User menu */}
             <div className="relative">
@@ -579,7 +608,8 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
         <main className="flex-1 overflow-y-auto p-6 print:overflow-visible print:p-0">
           {/* No silent fallback (owner rule): when the flags read FAILS (network / 5xx) the nav is built from
               defaults, so say so. A 403 (a role that may not read the flags, e.g. MIS_USER) stays quiet. */}
-          {featuresFailure === 'unavailable' && (
+          {/* Not on the scratch-only page: it has no loyalty menu for this banner to talk about. */}
+          {featuresFailure === 'unavailable' && !scratchOnlyPage && (
             <div
               role="alert"
               data-testid="admin-features-error"
@@ -601,12 +631,17 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
             ) : landing.status === 'pending' ? (
               /* Lane B #3: no page until the landing check answers (no loyalty flash for a scratch-only user). */
               <ScratchLandingPending />
-            ) : landing.redirectToScratch ? (
+            ) : mustRedirectToScratch ? (
               <ScratchRedirecting />
             ) : (
               /* RBAC Option-X P6: a GIFSY_STAFF landing on a route their role lacks sees a
                  clear AccessDenied message instead of a raw 403. INERT for every other role. */
-              <AdminRouteGuard>{children}</AdminRouteGuard>
+              <>
+                {(scratchOnlyPage || mixedBackLink) && <BackToScratchCards />}
+                <ScratchOnlyAdminPageContext.Provider value={!!scratchOnlyPage}>
+                  <AdminRouteGuard>{children}</AdminRouteGuard>
+                </ScratchOnlyAdminPageContext.Provider>
+              </>
             )}
           </RequireAuth>
           <SiteFooter />

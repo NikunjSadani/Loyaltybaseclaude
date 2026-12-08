@@ -31,8 +31,21 @@ export interface RedeemCampaign {
   live: boolean;
   closedReason: string | null;
   outletIdHint: string | null;
+  /** Empty when the tier is hidden from this rep (`tierHidden`) — use `cardsInHand`. */
   clubs: RedeemCampaignClub[];
+  /** Every card the rep holds in this campaign, all clubs together. */
+  cardsInHand?: number;
+  /** "Hide the tier from reps and outlets" (owner 2026-12-07): no club name / per-club figure for this rep. */
+  tierHidden?: boolean;
+  /** "Outlet beats + ISR mapping" ON (owner 2026-12-07): pick the outlet from the search list; new outlets have no ID. */
+  outletMapping?: boolean;
 }
+
+/**
+ * Which outlet a redeem step is about: the typed ID (always), or — mapping switch ON — the picked outlet's internal id,
+ * or a NEW outlet's name + beat (no ID yet). Exactly one of the three.
+ */
+export type RedeemOutletTarget = { outletCode: string } | { outletId: string } | { newOutletName: string; newOutletBeat: string };
 
 export interface OtpSent {
   /** false on a test server (fixed test OTP): no SMS was sent — `testMode` + `message` say so. */
@@ -63,7 +76,10 @@ export type QuoteRefusal =
   | 'OUTLET_CAP_REACHED'
   | 'MOBILE_CAP_REACHED'
   | 'NOTHING_NEW'
-  | 'NOT_ENOUGH_CARDS';
+  | 'NOT_ENOUGH_CARDS'
+  // Tier hidden from the rep (owner 2026-12-07): codes that would name a club are replaced by these neutral ones.
+  | 'TOO_FEW_CASES'
+  | 'WRONG_CARDS';
 
 export interface RedeemQuote {
   ok: boolean;
@@ -78,6 +94,11 @@ export interface RedeemQuote {
   casesBefore?: string;
   casesAfter?: string;
   youHold?: number;
+  /**
+   * Tier hidden from the rep: no club, cap, per-club entitlement / holding or per-mobile count is sent — only the cards
+   * for this outlet now (`cardCount`) and the rep's TOTAL cards in hand (all clubs together).
+   */
+  cardsInHand?: number;
 }
 
 /**
@@ -119,14 +140,19 @@ export interface RedemptionView {
   inList: boolean;
   /** In FULL — owner decision 2026-11-30 (walkthrough #2 F-e): staff see the outlet mobile unmasked. */
   mobile: string;
-  club: { id: string; name: string };
+  /** null when the tier is hidden from this rep (owner 2026-12-07). */
+  club: { id: string; name: string } | null;
   cardCount: number;
   casesBefore: string;
   casesAfter: string;
   outletProgress: 'LINK_SENT' | 'OPENED' | 'UPI_CAPTURED' | 'SCRATCHING' | 'SCRATCHED';
   linkIssuedAt: string;
   linkSendCount: number;
-  delivery: RedemptionDelivery[];
+  /**
+   * null for SALES — owner 2026-12-07: "we dont need to show whatsapp and sms delivery status to the sales team"; the
+   * server never sends it to them. HO / Gifsy get the per-channel delivery (resend reply only).
+   */
+  delivery: RedemptionDelivery[] | null;
 }
 
 export interface MessageOutcome {
@@ -137,13 +163,31 @@ export interface MessageOutcome {
   error: string | null;
 }
 
-export interface RedeemResult {
-  replayed?: boolean;
-  redemption: RedemptionView;
+/** A per-channel send outcome (HO / Gifsy resend reply only — never to SALES). */
+export interface DeliveryOutcome {
   messages: MessageOutcome[];
   allSent: boolean;
   anySent: boolean;
   failures: Array<{ channel: MessageChannel; status: MessageStatus; error: string | null }>;
+}
+
+/** Submit reply — redeem is SALES-only, so it carries NO delivery outcome (owner 2026-12-07): only the channels used. */
+export interface RedeemResult {
+  replayed?: boolean;
+  redemption: RedemptionView;
+  channels: MessageChannel[];
+  deliveryHidden: true;
+}
+
+/** Resend reply: SALES get only the channel(s) the new link went to; HO / Gifsy also get the per-channel outcome. */
+export type ResendReply =
+  | { redemption: RedemptionView; channels: MessageChannel[]; deliveryHidden: true }
+  | ({ redemption: RedemptionView; channels: MessageChannel[]; deliveryHidden: false } & DeliveryOutcome);
+
+/** "WhatsApp and SMS" / "SMS" — the channels a link went to, in plain words. */
+export function channelsText(channels: readonly MessageChannel[]): string {
+  const names = (['WHATSAPP', 'SMS'] as const).filter((c) => channels.includes(c)).map((c) => (c === 'WHATSAPP' ? 'WhatsApp' : 'SMS'));
+  return names.length ? names.join(' and ') : 'no channel';
 }
 
 export interface MyRedemptionsPage {
@@ -157,19 +201,19 @@ const post = <T>(url: string, body: unknown) =>
 
 export const scratchRedeemApi = {
   campaigns: (): Promise<FundResult<{ campaigns: RedeemCampaign[] }>> => call(`/api/scratch/redeem/campaigns`),
-  sendOtp: (campaignId: string, b: { outletCode: string; mobile: string }): Promise<FundResult<OtpSent>> =>
+  sendOtp: (campaignId: string, b: RedeemOutletTarget & { mobile: string }): Promise<FundResult<OtpSent>> =>
     post(`/api/scratch/campaigns/${enc(campaignId)}/redeem/send-otp`, b),
-  verifyOtp: (campaignId: string, b: { outletCode: string; mobile: string; otp: string }): Promise<FundResult<OtpVerified>> =>
+  verifyOtp: (campaignId: string, b: RedeemOutletTarget & { mobile: string; otp: string }): Promise<FundResult<OtpVerified>> =>
     post(`/api/scratch/campaigns/${enc(campaignId)}/redeem/verify-otp`, b),
-  quote: (campaignId: string, b: { outletCode: string; mobile: string; cumulativeCases: string }): Promise<FundResult<RedeemQuote>> =>
+  quote: (campaignId: string, b: RedeemOutletTarget & { mobile: string; cumulativeCases: string }): Promise<FundResult<RedeemQuote>> =>
     post(`/api/scratch/campaigns/${enc(campaignId)}/redeem/quote`, b),
   redeem: (
     campaignId: string,
-    b: { idempotencyKey: string; outletCode: string; outletName?: string; mobile: string; otpRef: string; cumulativeCases: string },
+    b: RedeemOutletTarget & { idempotencyKey: string; outletName?: string; mobile: string; otpRef: string; cumulativeCases: string },
   ): Promise<FundResult<RedeemResult>> => post(`/api/scratch/campaigns/${enc(campaignId)}/redeem`, b),
   mine: (campaignId: string, cursor?: string | null): Promise<FundResult<MyRedemptionsPage>> =>
     call(`/api/scratch/campaigns/${enc(campaignId)}/redemptions/mine${cursor ? `?cursor=${enc(cursor)}` : ''}`),
-  resend: (redemptionId: string, channels?: MessageChannel[]): Promise<FundResult<Omit<RedeemResult, 'replayed'>>> =>
+  resend: (redemptionId: string, channels?: MessageChannel[]): Promise<FundResult<ResendReply>> =>
     post(`/api/scratch/redemptions/${enc(redemptionId)}/resend`, channels?.length ? { channels } : {}),
 };
 
@@ -260,7 +304,7 @@ export const PROGRESS_LABEL: Record<RedemptionView['outletProgress'], string> = 
  * "Accepted" is not "delivered" — the title says so, and each channel's line gives its real delivery status. Every
  * failure is named with its reason — nothing is summarised away.
  */
-export function deliveryBanner(r: Pick<RedeemResult, 'messages' | 'allSent' | 'anySent'>): { tone: 'success' | 'warning' | 'error'; title: string; lines: string[] } {
+export function deliveryBanner(r: Pick<DeliveryOutcome, 'messages' | 'allSent' | 'anySent'>): { tone: 'success' | 'warning' | 'error'; title: string; lines: string[] } {
   const lines = r.messages.map((m) => `${CHANNEL_LABEL[m.channel]}: ${deliveryText(m)}`);
   const failed = r.messages.filter((m) => !ACCEPTED_STATUSES.includes(m.status)).map((m) => `${CHANNEL_LABEL[m.channel]}: ${deliveryText(m)}`);
   if (r.allSent) {
@@ -281,6 +325,7 @@ export function deliveryBanner(r: Pick<RedeemResult, 'messages' | 'allSent' | 'a
 
 /** A redemption still needing attention: any channel failed / not sent / not delivered while the outlet hasn't finished. */
 export function needsResend(v: RedemptionView): boolean {
+  if (!v.delivery) return false; // SALES: no delivery status (owner 2026-12-07) — nothing to judge it by
   return v.outletProgress !== 'SCRATCHED' && (v.delivery.length === 0 || v.delivery.some((d) => !ACCEPTED_STATUSES.includes(d.status)));
 }
 
@@ -313,6 +358,8 @@ export function rowStatus(
   v: Pick<RedemptionView, 'delivery' | 'outletProgress'>,
   opts: { closed?: boolean } = {},
 ): RowStatus {
+  // SALES (delivery null, owner 2026-12-07): the outlet's progress only — never a WhatsApp / SMS word.
+  if (!v.delivery) return { tone: v.outletProgress === 'SCRATCHED' ? 'success' : 'info', label: PROGRESS_LABEL[v.outletProgress] ?? v.outletProgress, note: null };
   const st = rowStatusRaw(v);
   // A closed campaign can't send links any more — never tell the rep to "send a new link" then.
   const label = opts.closed ? st.label.replace(/ — send a new link$/, '') : st.label;
@@ -320,14 +367,14 @@ export function rowStatus(
   // never contradict the per-channel detail or the "Send a new link" button.
   let note = st.note;
   if (v.outletProgress === 'LINK_SENT' && (st.tone === 'success' || st.tone === 'info')) {
-    const failed = v.delivery.filter((d) => deliveryTone(d.status) === 'danger').map((d) => `${CHANNEL_LABEL[d.channel]} failed`);
+    const failed = (v.delivery ?? []).filter((d) => deliveryTone(d.status) === 'danger').map((d) => `${CHANNEL_LABEL[d.channel]} failed`);
     if (failed.length) note = [failed.join(', '), note].filter(Boolean).join(' · ');
   }
   return { ...st, label, note };
 }
 
 function rowStatusRaw(v: Pick<RedemptionView, 'delivery' | 'outletProgress'>): RowStatus {
-  const statuses = v.delivery.map((d) => d.status as string);
+  const statuses = (v.delivery ?? []).map((d) => d.status as string);
   if (v.outletProgress !== 'LINK_SENT') return { tone: 'success', label: 'Reached the outlet', note: `The outlet has ${v.outletProgress === 'SCRATCHED' ? 'scratched the cards' : 'opened the link'}.` };
   if (statuses.length === 0) return { tone: 'danger', label: 'No message recorded — send a new link', note: null };
   if (statuses.some((s) => CONFIRMED.includes(s))) return { tone: 'success', label: 'Reached the outlet', note: null };

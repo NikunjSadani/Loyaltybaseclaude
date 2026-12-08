@@ -538,6 +538,57 @@ describe('audit fixes (2026-12-07)', () => {
     expect(screen.getByTestId('hq-unmanaged')).toHaveTextContent('1 person isn’t under any listed manager — clear the ticks to see them.');
   });
 
+  describe('removed managers from removedPeople (server 2026-12-07+)', () => {
+    // me → Arun (ASM) → Ravi ; me → Gone Boss (REMOVED ASM) → Zoe, Zara (live SOs, Zara holds Gold 4)
+    const BOSS = person('gb', 'Gone Boss', { ...ASM, removed: true, balances: { g: b({ teamRedeemed: 3 }), s: b() } });
+    const ZOE = person('z1', 'Zoe', { reportingToId: 'gb' });
+    const ZARA = person('z2', 'Zara', { reportingToId: 'gb', balances: { g: b({ received: 4, held: 4 }), s: b() } });
+    const members = [MEMBERS[0], MEMBERS[2], ZOE, ZARA];
+    const withRemoved = (extra = {}) => ({ ...VIEW, members, removedHolders: [], removedPeople: [BOSS], removedHeldTotal: 0, ...extra });
+
+    it('a removed direct manager is tickable in Which HQ (tagged "(removed)") and reaches their live people', async () => {
+      api.team.mockResolvedValue({ ok: true, data: withRemoved() });
+      render(<ScratchAllocatePage />);
+      await ready();
+      fireEvent.change(screen.getByLabelText('Allocation to'), { target: { value: 'SO' } });
+      const boss = screen.getByRole('checkbox', { name: 'E-gb – Gone Boss (ASM) (removed)' });
+      fireEvent.click(boss);
+      expect(pickerOptions('employee-hq')).toEqual(['E-z1 – Zoe', 'E-z2 – Zara']);
+      expect(screen.queryByTestId('hq-unmanaged')).toBeNull();
+      // Recipients stay live people only — the removed manager is never offered.
+      fireEvent.click(screen.getByRole('button', { name: 'Clear All (1 selected)' }));
+      fireEvent.change(screen.getByLabelText('Allocation to'), { target: { value: '' } });
+      expect(pickerOptions('employee-hq')).not.toContain('E-gb – Gone Boss');
+      expect(pickerOptions('employee-hq').some((o) => o?.includes('Gone Boss'))).toBe(false);
+      // "Allocation to" lists only levels of live people, top level first (depth walks through the removed manager).
+      const role = screen.getByLabelText('Allocation to') as HTMLSelectElement;
+      expect(within(role).getAllByRole('option').map((o) => o.textContent)).toEqual(['All Roles', 'ASM', 'SO']);
+    });
+
+    it('Retrieve: live holders under a removed manager are reachable via the removed manager tick', async () => {
+      api.team.mockResolvedValue({ ok: true, data: withRemoved() });
+      render(<ScratchAllocatePage />);
+      await ready();
+      fireEvent.click(screen.getByRole('button', { name: '− Retrieve Cards' }));
+      fireEvent.change(screen.getByLabelText('Allocation to'), { target: { value: 'SO' } });
+      fireEvent.click(screen.getByRole('checkbox', { name: 'E-gb – Gone Boss (ASM) (removed)' }));
+      expect(pickerOptions('employee-hq')).toEqual(['E-z2 – Zara']);
+    });
+
+    it('the tree receives removedPeople; pool Total Redeemed still = allocated − Σheld (removed managers hold 0)', async () => {
+      const holder = person('rh', 'Gone Rep', { removed: true, reportingToId: 'gb', balances: { g: b({ held: 5 }), s: b() } });
+      api.team.mockResolvedValue({
+        ok: true,
+        data: { ...POOL_VIEW, members, removedPeople: [BOSS, holder], removedHolders: [holder], removedHeldTotal: 5 },
+      });
+      render(<ScratchAllocatePage />);
+      await screen.findByRole('table', { name: 'Card Balance — campaign pool' });
+      // 60 allocated − (Ravi 3 + Zara 4 + Gone Rep 5) = 48 — the removed manager adds nothing, the holder counts once.
+      expect(cells(screen.getByTestId('all-clubs-row-g'))[2]).toBe('48');
+      expect((treeProps.last as { removedPeople: unknown[] }).removedPeople).toHaveLength(2);
+    });
+  });
+
   it('4 deep link for another campaign is dropped with a note', async () => {
     window.history.replaceState(null, '', '/scratch/allocate?campaign=c9&retrieveFrom=s1');
     render(<ScratchAllocatePage />);

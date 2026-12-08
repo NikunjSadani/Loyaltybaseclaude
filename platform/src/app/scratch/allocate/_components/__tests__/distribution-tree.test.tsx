@@ -183,6 +183,18 @@ describe('CardDistributionTree', () => {
     expect(await screen.findByTestId('distribution-row-z')).toBeInTheDocument();
   });
 
+  it('people in a reporting loop are tagged "(reporting loop)"; people merely under a loop are not', async () => {
+    const people = [person('x', 'Xavier', 'y'), person('y', 'Yamini', 'x'), person('k', 'Kid', 'x'), person('self', 'Selfie', 'self'), ...TEAM];
+    const t = buildDistributionTree(view(people));
+    expect(['x', 'y', 'self'].every((id) => t.nodes.get(id)!.inLoop)).toBe(true);
+    expect(t.nodes.get('k')!.inLoop).toBe(false);
+    expect(t.nodes.get('asm')!.inLoop).toBe(false);
+    render(<CardDistributionTree view={view(people)} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Expand all' }));
+    expect(screen.getAllByText('(reporting loop)')).toHaveLength(3);
+    expect(within(row('k')!).queryByText('(reporting loop)')).toBeNull();
+  });
+
   it('tags roots whose manager is not in the list; real roots (reporting to the viewer / top) stay untagged', async () => {
     const orphan = person('orph', 'Orphan Olu', 'someone-removed');
     render(<CardDistributionTree view={view([...TEAM, orphan])} />);
@@ -193,7 +205,47 @@ describe('CardDistributionTree', () => {
     expect(t.nodes.get('orph')!.managerMissing).toBe(true);
   });
 
-  it('removed rows show own redemptions only with a * marker and a legend footnote', async () => {
+  it('removed manager from removedPeople sits in their real place; live people under them nest beneath, no "(manager not listed)"', async () => {
+    // me → soGone (REMOVED) → isr1, isr2 ; me → so2 → isrGone (REMOVED holder)
+    const soGone = person('soGone', 'Gone Manager', 'me', { removed: true, level: 3, balances: { g: b(40, 0, 6) } });
+    const isrGone = person('isrGone', 'Gone Rep', 'so2', { removed: true, balances: { g: b(5, 2, 1) } });
+    const members = [
+      person('isr1', 'Isha', 'soGone', { balances: { g: b(20, 4) } }),
+      person('isr2', 'Imran', 'soGone', { balances: { g: b(20, 2) } }),
+      person('so2', 'Kiran', 'me', { level: 3 }),
+      person('isrUnder', 'Under Gone', 'isrGone', { balances: { g: b(1, 1) } }),
+    ];
+    const v = view(members, { removedPeople: [soGone, isrGone], removedHolders: [isrGone], removedHeldTotal: 5 });
+    const t = buildDistributionTree(v);
+    expect(t.roots.sort()).toEqual(['so2', 'soGone']);
+    expect(t.nodes.get('isr1')!.parentId).toBe('soGone');
+    expect(t.nodes.get('isrUnder')!.parentId).toBe('isrGone');
+    expect([...t.nodes.values()].some((n) => n.managerMissing)).toBe(false);
+
+    render(<CardDistributionTree view={v} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Expand all' }));
+    expect(within(row('soGone')!).getByText('(removed)')).toBeInTheDocument();
+    expect(screen.queryByText('(manager not listed)')).toBeNull();
+    expect(row('isr1')).toHaveAttribute('aria-level', '2');
+    // Full Redeemed for removed people (self + team), no "*" workaround, no footnote.
+    expect(screen.getByTestId('redeemed-soGone-g')).toHaveTextContent(/^6$/);
+    expect(screen.getByTestId('redeemed-isrGone-g')).toHaveTextContent(/^3$/);
+    expect(screen.queryByTestId('distribution-legend-removed')).toBeNull();
+    expect(screen.queryByTestId('distribution-legend-hidden-removed')).toBeNull();
+    // Search reaches a person under a removed manager and opens that manager.
+    fireEvent.change(screen.getByLabelText('Search by name or ERP ID'), { target: { value: 'isha' } });
+    expect(await screen.findByTestId('distribution-row-isr1')).toBeInTheDocument();
+    expect(row('soGone')).toBeInTheDocument();
+  });
+
+  it('with removedPeople present, a genuinely missing manager is still tagged "(manager not listed)"', () => {
+    const orphan = person('orph', 'Orphan Olu', 'not-sent');
+    const t = buildDistributionTree(view([...TEAM, orphan], { removedPeople: [] }));
+    expect(t.nodes.get('orph')!.managerMissing).toBe(true);
+    expect(t.nodes.get('asm')!.managerMissing).toBe(false);
+  });
+
+  it('older server (no removedPeople): removed rows show own redemptions only with a * marker and a legend footnote', async () => {
     const gone = person('gone', 'Gone Guy', 'asm', { removed: true, balances: { g: b(7, 3, 0) } });
     const { unmount } = render(<CardDistributionTree view={view(TEAM)} />);
     await screen.findByTestId('distribution-legend');
@@ -206,6 +258,7 @@ describe('CardDistributionTree', () => {
     expect(cell).toHaveTextContent('own redemptions only');
     expect(screen.getByTestId('redeemed-asm-g')).toHaveTextContent(/^10$/);
     expect(screen.getByTestId('distribution-legend-removed')).toHaveTextContent('Removed users: their own redemptions only');
+    expect(screen.getByTestId('distribution-legend-hidden-removed')).toHaveTextContent('may include people who have been removed and are not shown');
   });
 
   it('accessibility + phone layout: one colgroup per club, aria-level per row, responsive indent, capped sticky column', async () => {

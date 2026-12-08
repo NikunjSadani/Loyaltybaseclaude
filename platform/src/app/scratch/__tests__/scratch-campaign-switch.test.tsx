@@ -21,7 +21,7 @@ const camp = (id: string, name: string, over: Partial<ScratchMeCampaign> = {}): 
 });
 const meWith = (campaigns: ScratchMeCampaign[]): ScratchMe => ({
   role: 'CLIENT_ADMIN', kind: 'HO', readOnly: false, seesAmounts: true, canExport: true, sales: null,
-  nav: { dashboard: true, allocate: true, redeem: false, transactions: true, unclaimed: true, reports: true, setup: false },
+  nav: { dashboard: true, allocate: true, redeem: false, transactions: true, unclaimed: true, reports: true, setup: false, approvals: true, cardHistory: true },
   campaigns,
 });
 const handle = (campaigns: ScratchMeCampaign[]): ScratchMeHandle => ({ status: 'ready', me: meWith(campaigns), retry: () => {} });

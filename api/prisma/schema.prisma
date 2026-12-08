@@ -5511,6 +5511,8 @@ model ScratchStockBatch {
   /// One batch per request key per campaign (concurrent same-key creates ⇒ exactly one; P2002 ⇒ replay).
   @@unique([campaignId, requestKey])
   @@index([clientId])
+  /// Card History "All actions" feed (migration 20261207120000_scratch_card_history_idx).
+  @@index([campaignId, createdAt])
   @@map("scratch_stock_batches")
 }
 
@@ -5576,6 +5578,9 @@ model ScratchCard {
   @@index([campaignId, payoutStatus])
   @@index([holderSalesUserId])
   @@index([stockBatchId])
+  /// Card History "All actions" feed (migration 20261207120000_scratch_card_history_idx).
+  @@index([campaignId, revealedAt])
+  @@index([campaignId, approvedAt])
   // ⚠️ DO NOT DROP: partial index scratch_cards_clientId_utr_paid_idx ("clientId", utr) WHERE "payoutStatus"='PAID' AND utr IS
   // NOT NULL — migration 20261203120000_scratch_cards_paid_utr_idx (Prisma cannot model it); the tenant-wide UTR check
   // in scratch payouts relies on it (2026-12-03).
@@ -5596,7 +5601,7 @@ model ScratchAllocation {
   count           Int
   cardIds         String[]
   actorUserId     String
-  /// Client UUID, scoped per user.
+  /// Client UUID, scoped per user — EXCEPT `bulk-…` keys (bulk allocation row keys), which are campaign-wide.
   idempotencyKey  String
   createdAt       DateTime        @default(now())
   updatedAt       DateTime        @updatedAt
@@ -5607,6 +5612,11 @@ model ScratchAllocation {
 
   @@unique([campaignId, actorUserId, idempotencyKey])
   @@index([campaignId, clubId])
+  /// Card History "All actions" feed (migration 20261207120000_scratch_card_history_idx).
+  @@index([campaignId, createdAt])
+  // ⚠️ DO NOT DROP: partial UNIQUE index scratch_allocations_campaignId_bulk_key_key ("campaignId", "idempotencyKey") WHERE
+  // "idempotencyKey" LIKE 'bulk-%' — migration 20261208140000_scratch_allocation_bulk_key_unique (Prisma cannot model it);
+  // a bulk-allocation row key must allocate ONCE per campaign whoever applies it (re-audit B1, 2026-12-08).
   @@map("scratch_allocations")
 }
 
@@ -5694,6 +5704,19 @@ model ScratchOutlet {
   cardsIssued         Int                      @default(0)
   lastUploadId        String?
   createdByUserId     String?
+  /// "Outlet beats + ISR mapping" (per-client switch, Pladis 2026-12-07). Beat as supplied by the upload / the rep.
+  beatId              String?
+  beatName            String?
+  /// SalesUser.id of the ISR this outlet is mapped to (no FK — like matchedOutletId). Null = unmapped: anyone in
+  /// the sales team may redeem it. Mapped: only that ISR or someone above them (see outlets/outlet-mapping.ts).
+  mappedSalesUserId   String?
+  /// Gifsy "This new outlet is the same shop as X" (no-ID outlets only): its 194R prizes are recorded under outlet X
+  /// (ScratchOutlet.id of X, same campaign; no FK). Null = its own NOID-<id> reference. Undo clears it.
+  tdsSameAsOutletId   String?
+  /// Canonical keys of name / beatName (outlet-mapping.ts outletTextKey — NFKC, punctuation stripped, spaces collapsed,
+  /// lower-cased). Written on every name / beat write; rows written before this column are filled lazily per campaign.
+  nameKey             String?
+  beatKey             String?
   createdAt           DateTime                 @default(now())
   updatedAt           DateTime                 @updatedAt
 
@@ -5701,11 +5724,15 @@ model ScratchOutlet {
   club        ScratchClub?        @relation(fields: [clubId], references: [id], onDelete: Restrict)
   redemptions ScratchRedemption[]
 
+  // A rep-added outlet with NO ID yet (mapping switch on): outletCode = '' and outletCodeKey = '~NO-ID~<random>'
+  // (longer than any real outlet ID, so no upload row / lookup can ever match it) — identity is `id`.
   @@unique([campaignId, outletCodeKey])
   @@unique([campaignId, boundMobile])
   @@unique([campaignId, upiKey])
   @@index([clientId])
   @@index([matchedOutletId])
+  @@index([campaignId, mappedSalesUserId])
+  @@index([campaignId, nameKey])
   @@map("scratch_outlets")
 }
 
@@ -5861,6 +5888,9 @@ model ScratchPayoutExportCard {
   @@unique([exportId, cardId])
   @@index([cardId])
   @@index([clientId, utr])
+  /// Card History "All actions" feed (migration 20261207120000_scratch_card_history_idx).
+  @@index([exportId, createdAt])
+  @@index([exportId, outcomeAt])
   @@map("scratch_payout_export_cards")
 }
 
@@ -5908,6 +5938,29 @@ model ScratchApprovalImport {
 
   @@index([campaignId, createdAt])
   @@map("scratch_approval_imports")
+}
+
+/// "Can approve scratch cards" — an MIS_USER of THIS tenant that head office (CLIENT_ADMIN) or an assumed Gifsy admin
+/// has allowed (any number of MIS users, one row each) to use Approvals (approve / reject card by card + the bulk Excel download / upload). Nothing else for
+/// MIS changes (owner 2026-12-07). TENANT-SCOPED: one row per (clientId, userId); a revoke stamps revokedAt (the row is
+/// kept as history; a re-grant clears it). No FKs: same pattern as the other scratch audit tables (ids only).
+model ScratchApproverGrant {
+  id          String    @id @default(cuid())
+  clientId    String
+  userId      String
+  grantedById String
+  grantedAt   DateTime  @default(now())
+  revokedAt     DateTime?
+  /// Who turned it off (null when the server did it automatically — see revokedReason).
+  revokedById   String?
+  /// null = turned off by a person. Set when the server turned it off by itself because the user stopped being an
+  /// ACTIVE MIS user of this tenant: USER_DEACTIVATED | USER_REMOVED | USER_NOT_MIS. A grant never comes back on its
+  /// own (Gifsy reactivating / re-roling the user does NOT revive it) — head office must turn it on again.
+  revokedReason String?
+
+  @@unique([clientId, userId])
+  @@index([userId])
+  @@map("scratch_approver_grants")
 }
 
 /// Per-card 194R history (1b, §6A).

@@ -15,7 +15,8 @@
  *     Available to Allocate. Pool viewers (HO / Gifsy / MIS): "Card Balance — campaign pool" with Total cards ·
  *     Allocated · Total Redeemed · Available to Allocate; "—" when the server sent no figure (never a made-up 0).
  *  2. "Card Management" — Operation (+ Allocate / − Retrieve), "Allocation to" (role filter = levels below), "Which HQ
- *     (Filter by)" (managers above that role, tick boxes narrow the list), "Employee HQ" ("ERP ID – Name"), Club
+ *     (Filter by)" (managers above that role — removed managers included at their real place, tagged "(removed)" — tick
+ *     boxes narrow the list), "Employee HQ" ("ERP ID – Name"; recipients are live + active people only), Club
  *     ("Classic (12 available)"), Number of Cards, one full-width button. Kept from the new app: confirm dialog (retrieve
  *     shows the server's own preview of which levels drop), idempotency keys, the server's wording on refusals, a
  *     separate "removed users holding cards" retrieval, the dashboard deep link `?retrieveFrom=` (opens Retrieve with the
@@ -39,6 +40,7 @@ import {
   balanceOf,
   countProblem,
   newRequestKey,
+  removedPeopleOf,
   scratchAllocationApi,
   type ScratchAllocationCampaign,
   type ScratchMoveResult,
@@ -51,6 +53,7 @@ import { choosePortalCampaign, useRefreshScratchMe } from '@/lib/scratch/me';
 import { CampaignFallbackNote, usePageCampaign } from '../_components/scratch-shared';
 import { ScratchHeaderCampaignContext } from '../_components/scratch-campaign-switch';
 import { CardDistributionTree } from './_components/distribution-tree';
+import { BulkAllocateCard } from './_components/bulk-allocate';
 
 type Load<T> = { status: 'loading' } | { status: 'error'; message: string } | { status: 'ready'; data: T };
 type Op = 'allocate' | 'retrieve';
@@ -358,6 +361,9 @@ function TeamBody({
 
       {!readOnly && view.campaign.live && <CardManagement view={view} prefill={prefill} onPrefillApplied={onPrefillApplied} onMoved={onMoved} />}
 
+      {/* Pool operators only (HO / assumed Gifsy): many pool allocations from one Excel file (owner 2026-12-07). */}
+      {view.actor.kind === 'POOL' && view.campaign.live && <BulkAllocateCard view={view} onMoved={onMoved} />}
+
       {/* 3. Card Distribution Overview — the tree brings its own card, title and description. */}
       <CardDistributionTree view={view} />
     </div>
@@ -379,13 +385,15 @@ function MyCardBalance({ view }: { view: ScratchTeamView }) {
   /**
    * Pool Total Redeemed per club = allocated from pool − cards held by ANYONE (live members + removed holders). A card
    * is IN_POOL, HELD or ISSUED (redeemed), and every card outside the pool left it through a pool allocation, so this
-   * is exactly the ISSUED count — including cards redeemed by people since removed who now hold nothing (they are not
-   * listed, but they hold 0). null ("—") when the pool figure is missing, a holder has no row for the club, or the
+   * is exactly the ISSUED count — including cards redeemed by people since removed who now hold nothing (a newer server
+   * lists them in `removedPeople`; either way they hold 0, so the figure is the same). null ("—") when the pool figure is missing, a holder has no row for the club, or the
    * sum comes out negative (inconsistent data — never shown as a made-up number).
    */
   const redeemedByClub = useMemo(() => {
     const out = new Map<string, number | null>();
-    const people = new Map([...view.members, ...view.removedHolders].map((p) => [p.id, p]));
+    // `removedPeople` also lists removed managers and removed redeemers who hold nothing — they add 0 here; every
+    // holder (live or removed) is counted exactly once.
+    const people = new Map([...view.members, ...removedPeopleOf(view)].map((p) => [p.id, p]));
     for (const c of view.clubs) {
       const pool = view.pool?.[c.id];
       if (!pool) {
@@ -607,9 +615,11 @@ function CardManagement({
   const club = view.clubs.find((c) => c.id === clubId);
   const pooled = view.actor.kind !== 'SALES';
 
-  // Live people below the caller (members never include the caller).
+  // Live people below the caller (members never include the caller) — the only possible recipients.
   const live = useMemo(() => view.members.filter((m) => !m.removed), [view]);
-  const byId = useMemo(() => new Map(live.map((m) => [m.id, m])), [live]);
+  // Live + removed people the server placed in the hierarchy: used to walk reporting lines, so a removed manager keeps
+  // their real place in "Which HQ" (tickable, tagged "(removed)") and their live people stay reachable.
+  const byId = useMemo(() => new Map([...live, ...removedPeopleOf(view)].map((m) => [m.id, m])), [live, view]);
 
   /** "Allocation to": every level that exists below the caller, top level first. */
   const roleOptions = useMemo(() => {
@@ -641,7 +651,10 @@ function CardManagement({
   const activeRole = roleOptions.some((r) => r.key === role) ? role : '';
   const atRole = useMemo(() => (activeRole ? live.filter((p) => levelKey(p) === activeRole) : live), [live, activeRole]);
 
-  /** Managers above the chosen role (inside the caller's team); tick boxes on the DIRECT managers (old app rule). */
+  /**
+   * Managers above the chosen role (inside the caller's team, removed managers included at their real place); tick boxes
+   * on the DIRECT managers (old app rule) — a removed direct manager is tickable too, so the people under them can be found.
+   */
   const { hqTree, directManagers } = useMemo(() => {
     if (!activeRole) return { hqTree: [] as HqNode[], directManagers: new Set<string>() };
     const direct = new Set<string>();
@@ -1087,7 +1100,8 @@ function emptyTeamText(kind: ScratchTeamView['actor']['kind']): string {
 
 function nodeText(p: ScratchTeamPerson): string {
   const lvl = levelText(p);
-  return lvl ? `${erpLabel(p)} (${lvl})` : erpLabel(p);
+  const text = lvl ? `${erpLabel(p)} (${lvl})` : erpLabel(p);
+  return p.removed ? `${text} (removed)` : text;
 }
 
 /**

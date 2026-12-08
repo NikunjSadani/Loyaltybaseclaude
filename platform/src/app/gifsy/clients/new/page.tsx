@@ -61,9 +61,15 @@ const DEFAULT_FEATURES: Record<FeatureKey, boolean> = {
   helpVideos:              false,
   scratchCards:            false,
   scratchOnly:             false,
+  // Scratch sub-switch — set on the client page once the scratch module is on (not offered at creation).
+  scratchHideTier:         false,
+  scratchOutletMapping:    false,
 };
 
-const FEATURE_META: Record<FeatureKey, { label: string; description: string }> = {
+/** Scratch sub-switches are set on the client page (shown only while the scratch module is on) — not at creation. */
+type CreateFeatureKey = Exclude<FeatureKey, 'scratchHideTier' | 'scratchOutletMapping'>;
+
+const FEATURE_META: Record<CreateFeatureKey, { label: string; description: string }> = {
   visibilityInvoiceModule:  { label: 'Invoice Module',       description: 'GST invoice generation and download for partners' },
   kycApprovalFlow:          { label: 'KYC Approval Flow',    description: 'Multi-level KYC verification workflow for outlets' },
   campaignEnrollmentForm:   { label: 'Enrollment Forms',     description: 'Open / mixed campaigns with custom enrollment forms' },
@@ -522,7 +528,7 @@ function FeaturesStep({
         description={`Choose which modules this client has access to. ${enabledCount}/${Object.keys(FEATURE_META).length} enabled.`}
       />
       <div className="space-y-2">
-        {(Object.keys(FEATURE_META) as FeatureKey[]).map((key) => {
+        {(Object.keys(FEATURE_META) as CreateFeatureKey[]).map((key) => {
           const on   = form.features[key];
           const meta = FEATURE_META[key];
           return (
@@ -605,7 +611,7 @@ function FeaturesStep({
 // ─────────────────────────────────────────────────────────────────────────────
 
 function ReviewStep({ form }: { form: OnboardingForm }) {
-  const enabledFeatures = (Object.keys(FEATURE_META) as FeatureKey[]).filter((k) => form.features[k]);
+  const enabledFeatures = (Object.keys(FEATURE_META) as CreateFeatureKey[]).filter((k) => form.features[k]);
 
   return (
     <div className="space-y-5">

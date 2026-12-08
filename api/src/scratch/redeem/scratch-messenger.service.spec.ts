@@ -175,6 +175,17 @@ describe('ScratchMessengerService', () => {
     expect(o.error).toMatch(/hidden until the outlet scratches/);
   });
 
+  it('"Hide the tier" ON: a template with the club variable is FAILED with the reason — the tier is never sent; OFF sends it', async () => {
+    const s = { ...settings, whatsapp: { ...settings.whatsapp, link: { templateName: 'x', bodyVars: ['club', 'link'] } } };
+    const on = setup({ features: { scratchCards: true, scratchHideTier: true }, red: { campaign: { name: 'P', endsAt: new Date(), settings: s } } });
+    const [o] = await on.svc.sendLinkMessages(['m1'], LINK);
+    expect(o.status).toBe('FAILED');
+    expect(o.error).toMatch(/club \(tier\) variable/);
+    const off = setup({ red: { campaign: { name: 'P', endsAt: new Date(), settings: s } } });
+    const [p] = await off.svc.sendLinkMessages(['m1'], LINK);
+    expect(p.status).not.toBe('FAILED');
+  });
+
   it('an empty template variable is FAILED, never sent blank', async () => {
     const s = { ...settings, productLabel: '', whatsapp: { ...settings.whatsapp, link: { templateName: 'x', bodyVars: ['productLabel', 'link'] } } };
     const t = setup({ red: { campaign: { name: 'P', endsAt: new Date(), settings: s } } });

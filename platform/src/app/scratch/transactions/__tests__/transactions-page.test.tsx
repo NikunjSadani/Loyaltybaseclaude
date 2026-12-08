@@ -30,7 +30,7 @@ import type { ScratchTxRow } from '@/lib/scratch/reports';
 const campaign = { id: 'camp1', name: 'Diwali', code: 'DIW', startsAt: '', endsAt: '', liveState: 'LIVE' as const, live: true, closedReason: null, clubs: [{ id: 'club1', name: 'Gold', sortOrder: 1 }] };
 const meOf = (over: Partial<ScratchMe>): ScratchMe => ({
   role: 'SALES_ASM', kind: 'SALES', readOnly: false, seesAmounts: false, canExport: false, sales: null, campaigns: [campaign],
-  nav: { dashboard: true, allocate: true, redeem: true, transactions: true, setup: false, unclaimed: true, reports: false },
+  nav: { dashboard: true, allocate: true, redeem: true, transactions: true, setup: false, unclaimed: true, reports: false, approvals: false, cardHistory: true },
   ...over,
 });
 
@@ -90,8 +90,13 @@ describe('/scratch/transactions', () => {
     const item = await screen.findByTestId('tx-SC-DIW-000001');
     expect(item).toHaveTextContent('Not in list');
     expect(item).toHaveTextContent('₹50.00 revealed so far (1 of 2)');
-    expect(item).toHaveTextContent('Asha (removed)');
-    expect(item).toHaveTextContent('SMS: Failed');
+    expect(within(item).getByTestId('tx-rep-SC-DIW-000001')).toHaveTextContent('Asha (removed)');
+    // compact row: no delivery badges — only a red "Message failed" note (SMS failed), reasons in the tooltip
+    expect(item).not.toHaveTextContent('SMS: Failed');
+    const alert = within(item).getByTestId('tx-alert-SC-DIW-000001');
+    expect(alert).toHaveTextContent('Message failed');
+    expect(alert).toHaveAttribute('title', 'SMS: Failed — DLT refused');
+    expect(alert.className).toMatch(/text-red-700/);
     fireEvent.click(within(item).getByRole('button', { expanded: false }));
     const cards = within(item).getByRole('table', { name: 'Cards of SC-DIW-000001' });
     expect(cards).toHaveTextContent('₹50.00');
@@ -116,26 +121,29 @@ describe('/scratch/transactions', () => {
     searchRef.current = 'delivery=problem&inList=false';
     render(page(meOf({})));
     await screen.findByTestId('tx-SC-DIW-000001');
-    expect(fetchMock.mock.calls[0][0]).toBe('/api/scratch/campaigns/camp1/redemptions?scope=team&inList=false&delivery=problem&limit=25');
+    // SALES: the "link not delivered" deep link is dropped (owner 2026-12-07 — no delivery status for sales; the API refuses it)
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/scratch/campaigns/camp1/redemptions?scope=team&inList=false&limit=25');
+    expect(screen.queryByLabelText('Link not delivered only')).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText('Whose'), { target: { value: 'mine' } });
     fireEvent.change(screen.getByLabelText('Outlet progress'), { target: { value: 'OPENED' } });
     fireEvent.change(screen.getByLabelText('Search'), { target: { value: '1234' } });
     fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }));
-    await waitFor(() => expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/api/scratch/campaigns/camp1/redemptions?scope=mine&progress=OPENED&q=1234&inList=false&delivery=problem&limit=25'));
+    await waitFor(() => expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/api/scratch/campaigns/camp1/redemptions?scope=mine&progress=OPENED&q=1234&inList=false&limit=25'));
   });
 
   it('resend: confirm, then the real per-channel outcome (amber — SMS failed with its reason)', async () => {
     render(page(meOf({})));
     const item = await screen.findByTestId('tx-SC-DIW-000001');
     fireEvent.click(within(item).getByRole('button', { expanded: false }));
-    fireEvent.click(within(item).getByRole('button', { name: /Send a new link/ }));
+    fireEvent.click(within(item).getByRole('button', { name: 'Resend on both' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Send new link' }));
     await waitFor(() => expect(within(item).getByText(/went out on some channels only/)).toBeInTheDocument());
     expect(within(item).getByText('SMS: Failed — DLT refused', { selector: 'div[role="alert"] p' })).toBeInTheDocument();
-    expect(fetchMock.mock.calls.some((c) => c[0] === '/api/scratch/redemptions/r1/resend')).toBe(true);
+    const call = fetchMock.mock.calls.find((c) => c[0] === '/api/scratch/redemptions/r1/resend')!;
+    expect(JSON.parse(call[1].body)).toEqual({ channels: ['WHATSAPP', 'SMS'] });
   });
 
-  it('delivery badges show the REAL status (§10A): waiting / delivered / read / not delivered with the reason', async () => {
+  it('delivery (§10A): the row says nothing unless a message went wrong; the opened row has the REAL status per channel', async () => {
     listItems = [
       row(),
       row({
@@ -150,22 +158,31 @@ describe('/scratch/transactions', () => {
     ];
     render(page(meOf({})));
     const first = await screen.findByTestId('tx-SC-DIW-000001');
-    expect(first).toHaveTextContent('WhatsApp: Sent — waiting for delivery report');
+    expect(first).not.toHaveTextContent('WhatsApp:');
+    fireEvent.click(within(first).getByRole('button', { expanded: false }));
+    expect(within(first).getByRole('list', { name: 'Link delivery by channel' })).toHaveTextContent('WhatsApp: Sent — waiting for delivery report');
     const second = screen.getByTestId('tx-SC-DIW-000002');
-    expect(second).toHaveTextContent('WhatsApp: Read');
-    expect(second).toHaveTextContent('SMS: Failed');
+    expect(within(second).getByTestId('tx-alert-SC-DIW-000002')).toHaveAttribute('title', 'SMS: Failed — Not delivered: Number blocked');
+    expect(second).not.toHaveTextContent('WhatsApp: Read');
     fireEvent.click(within(second).getByRole('button', { expanded: false }));
-    expect(second).toHaveTextContent('SMS: Failed — Not delivered: Number blocked');
-    expect(screen.getByTestId('tx-SC-DIW-000003')).toHaveTextContent('WhatsApp: Delivered');
+    const lines = within(second).getByRole('list', { name: 'Link delivery by channel' });
+    expect(lines).toHaveTextContent('WhatsApp: Read');
+    expect(within(lines).getByText('SMS: Failed — Not delivered: Number blocked').className).toMatch(/text-red-700/);
+    const third = screen.getByTestId('tx-SC-DIW-000003');
+    expect(within(third).queryByTestId('tx-alert-SC-DIW-000003')).not.toBeInTheDocument(); // delivered: nothing to say
+    expect(third).not.toHaveTextContent(/failed/i);
+    fireEvent.click(within(third).getByRole('button', { expanded: false }));
+    expect(third).toHaveTextContent('WhatsApp: Delivered');
+    expect(third).toHaveTextContent('SMS: no message with the current link');
   });
 
   it('MIS: no action buttons (read-only) — the reason is shown instead', async () => {
     listItems = [hoRow()];
     listItems[0] = { ...listItems[0], canResend: false, resendBlockedReason: 'View only — MIS users cannot send links.' };
-    render(page(meOf({ role: 'MIS_USER', kind: 'MIS', readOnly: true, seesAmounts: true, canExport: true, nav: { dashboard: true, allocate: false, redeem: false, transactions: true, setup: false, unclaimed: true, reports: false } })));
+    render(page(meOf({ role: 'MIS_USER', kind: 'MIS', readOnly: true, seesAmounts: true, canExport: true, nav: { dashboard: true, allocate: false, redeem: false, transactions: true, setup: false, unclaimed: true, reports: false, approvals: false, cardHistory: true } })));
     const item = await screen.findByTestId('tx-SC-DIW-000001');
     fireEvent.click(within(item).getByRole('button', { expanded: false }));
-    expect(within(item).queryByRole('button', { name: /Send a new link/ })).not.toBeInTheDocument();
+    expect(within(item).queryByRole('button', { name: /Resend/ })).not.toBeInTheDocument();
     expect(item).toHaveTextContent('View only — MIS users cannot send links.');
   });
 
@@ -204,7 +221,7 @@ describe('/scratch/transactions', () => {
     expect(item).not.toHaveTextContent('UNZONED');
     expect(item).toHaveTextContent('On hold');
     expect(item).not.toHaveTextContent('ON_HOLD');
-    fireEvent.click(within(item).getByRole('button', { name: /send a new link/i }));
+    fireEvent.click(within(item).getByRole('button', { name: 'Resend on both' }));
     const dialog = await screen.findByRole('dialog');
     expect(dialog).toHaveTextContent('Sharma Stores (123456, ref SC-DIW-000001)');
   });
@@ -220,9 +237,16 @@ describe('/scratch/transactions', () => {
       listItems = [{ ...hoRow(), flags: FLAGS }, { ...hoRow(), id: 'r2', ref: 'SC-DIW-000002', flags: [] }];
       render(page(HO()));
       const item = await screen.findByTestId('tx-SC-DIW-000001');
-      const badge = within(item).getByText('Outlet mobile is a staff phone');
-      expect(badge).toHaveAttribute('title', 'Outlet mobile is the phone of staff member Asha (inactive / removed).');
-      expect(within(item).getByText('Rep has many not-in-list outlets')).toBeInTheDocument();
+      // ONE amber marker (not a pill per flag) — the reasons are its tooltip (and read out to screen readers)
+      const marker = within(item).getByTestId('tx-check-SC-DIW-000001');
+      expect(marker).toHaveTextContent('⚠ Check');
+      expect(marker.className).toMatch(/text-amber-700/);
+      expect(marker.getAttribute('title')).toBe(
+        'Outlet mobile is a staff phone: Outlet mobile is the phone of staff member Asha (inactive / removed).\n' +
+          'Rep has many not-in-list outlets: This rep redeemed to 4 outlets that are not in the uploaded list in this campaign.\n' +
+          'Not in list: the outlet is not in the uploaded outlet list.',
+      );
+      expect(marker).toHaveTextContent('Outlet mobile is a staff phone; Rep has many not-in-list outlets; not in the outlet list');
       fireEvent.click(within(item).getByRole('button', { expanded: false }));
       const why = within(item).getByRole('list', { name: 'Why this redemption is flagged' });
       expect(why).toHaveTextContent('Outlet mobile is a staff phone: Outlet mobile is the phone of staff member Asha (inactive / removed).');
@@ -230,6 +254,7 @@ describe('/scratch/transactions', () => {
       expect(document.body.textContent).not.toMatch(/STAFF_MOBILE|REP_MANY_NEW_OUTLETS/);
       const clean = screen.getByTestId('tx-SC-DIW-000002');
       expect(clean).not.toHaveTextContent('staff phone');
+      expect(within(clean).getByTestId('tx-check-SC-DIW-000002')).toHaveTextContent('⚠ Not in list'); // not-in-list only
     });
 
     it('opened row: red "possible self-dealing" only when a staff rule matched; the not-in-list rule alone is amber "to check"', async () => {
@@ -299,7 +324,7 @@ describe('/scratch/transactions', () => {
     render(page(meOf({})));
     const item = await screen.findByTestId('tx-SC-DIW-000001');
     fireEvent.click(within(item).getByRole('button', { expanded: false }));
-    fireEvent.click(within(item).getByRole('button', { name: /Send a new link/ }));
+    fireEvent.click(within(item).getByRole('button', { name: 'Resend on both' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Send new link' }));
     await waitFor(() => expect(within(item).getByText(/Delivery reports are not switched on, so delivery can't be confirmed here\./)).toBeInTheDocument());
     expect(within(item).queryByText(/when the delivery report arrives/)).not.toBeInTheDocument();
@@ -315,7 +340,11 @@ describe('/scratch/transactions', () => {
     ];
     render(page(meOf({})));
     const item = await screen.findByTestId('tx-SC-DIW-000001');
-    expect(item).toHaveTextContent('No delivery report after 24 h');
+    const alert = within(item).getByTestId('tx-alert-SC-DIW-000001');
+    expect(alert).toHaveTextContent('No delivery report');
+    expect(alert).toHaveAttribute('title', 'WhatsApp: No delivery report after 24 h — Sent, but no delivery report came back within 24 hours.');
+    fireEvent.click(within(item).getByRole('button', { expanded: false }));
+    expect(item).toHaveTextContent('WhatsApp: No delivery report after 24 h');
   });
 
   it('resend cap (429): the server message is shown verbatim on the row', async () => {
@@ -325,7 +354,7 @@ describe('/scratch/transactions', () => {
     render(page(meOf({})));
     const item = await screen.findByTestId('tx-SC-DIW-000001');
     fireEvent.click(within(item).getByRole('button', { expanded: false }));
-    fireEvent.click(within(item).getByRole('button', { name: /Send a new link/ }));
+    fireEvent.click(within(item).getByRole('button', { name: 'Resend on both' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Send new link' }));
     await waitFor(() => expect(within(item).getByRole('alert')).toHaveTextContent(CAP));
   });
@@ -419,7 +448,7 @@ describe('/scratch/transactions — UI defect fixes', () => {
     render(page(meOf({})));
     const item = await screen.findByTestId('tx-SC-DIW-000001');
     fireEvent.click(within(item).getByRole('button', { expanded: false }));
-    fireEvent.click(within(item).getByRole('button', { name: /Send a new link/ }));
+    fireEvent.click(within(item).getByRole('button', { name: 'Resend on both' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Send new link' }));
     expect(await within(item).findByText(/did NOT reach the outlet/)).toBeInTheDocument();
     expect(item).not.toHaveTextContent(/another channel/);
@@ -467,5 +496,267 @@ describe('/scratch/transactions — UI defect fixes', () => {
       fireEvent.click(within(item).getByRole('button', { name: 'Copy link' }));
       expect(await within(item).findByText(/Could not copy/)).toBeInTheDocument();
     });
+  });
+});
+
+// ── Compact row (owner 2026-12-07: "very cluttered … check how earlier it was being shown") + resend channel choice ──
+describe('/scratch/transactions — compact table row', () => {
+  const HO = () => meOf({ role: 'CLIENT_ADMIN', kind: 'HO', seesAmounts: true, canExport: true });
+
+  it('desktop: a real table — column headers with scope, ONE plain line per redemption, ONE status word', async () => {
+    listItems = [hoRow()];
+    render(page(HO()));
+    const item = await screen.findByTestId('tx-SC-DIW-000001');
+    const table = screen.getByRole('table', { name: 'Redemptions' });
+    const heads = within(table).getAllByRole('columnheader').map((h) => h.textContent);
+    expect(heads.slice(1, 9)).toEqual(['Date', 'Ref', 'Outlet', 'Rep', 'Club', 'Cards', 'Amount', 'Status']);
+    within(table).getAllByRole('columnheader').forEach((h) => expect(h).toHaveAttribute('scope', 'col'));
+    const cells = within(within(item).getByTestId('tx-summary-SC-DIW-000001')).getAllByRole('cell');
+    // expand · Date · Ref · Outlet · Rep · Club · Cards · Amount · Status · (phone cell)
+    expect(cells[1]).toHaveTextContent(/^1 Dec 2026/);
+    expect(cells[2]).toHaveTextContent('SC-DIW-000001');
+    expect(cells[3]).toHaveTextContent('123456 – Sharma Stores');
+    expect(cells[4]).toHaveTextContent('Asha (removed)');
+    expect(cells[5]).toHaveTextContent('Gold');
+    expect(cells[6]).toHaveTextContent(/^2$/);
+    expect(cells[7]).toHaveTextContent('₹7,827.00');
+    expect(within(item).getByTestId('tx-status-SC-DIW-000001').firstChild).toHaveTextContent(/^Scratching$/);
+    // no badge soup: no pill per delivery channel, no "by <rep>" line
+    expect(within(item).getByTestId('tx-summary-SC-DIW-000001')).not.toHaveTextContent(/WhatsApp|SMS:|by Asha/);
+  });
+
+  it('phone (< md): desktop cells + header hide, a 2-line cell shows instead (outlet · amount · status / date · ref · club · cards)', async () => {
+    render(page(meOf({})));
+    const item = await screen.findByTestId('tx-SC-DIW-000001');
+    const table = screen.getByRole('table', { name: 'Redemptions' });
+    expect(table.querySelector('thead')!.className).toMatch(/\bhidden md:table-header-group\b/);
+    expect(within(item).getByTestId('tx-outlet-SC-DIW-000001').className).toMatch(/\bhidden md:table-cell\b/);
+    expect(within(item).getByTestId('tx-status-SC-DIW-000001').className).toMatch(/\bhidden md:table-cell\b/);
+    const phone = within(item).getByTestId('tx-phone-SC-DIW-000001');
+    expect(phone.className).toMatch(/\bmd:hidden\b/);
+    const [line1, line2] = Array.from(phone.children);
+    expect(line1).toHaveTextContent('Sharma Stores');
+    expect(line1).toHaveTextContent('₹50.00 revealed so far (1 of 2) · Scratching');
+    expect(line2).toHaveTextContent('1 Dec 2026');
+    expect(line2).toHaveTextContent('SC-DIW-000001 · Gold · 2 cards');
+    expect(line2).toHaveTextContent('⚠ Not in list');
+    expect(line2).toHaveTextContent('Message failed');
+  });
+
+  it('SALES masking: the amount cell never shows a number for unscratched cards', async () => {
+    listItems = [row({ cards: row().cards.map((c) => ({ ...c, revealed: false, revealedAt: null, amountPaise: null, amountHidden: true })), revealedAmountPaise: '0' })];
+    render(page(meOf({})));
+    const item = await screen.findByTestId('tx-SC-DIW-000001');
+    const amount = within(item).getByTestId('tx-amount-SC-DIW-000001');
+    expect(amount).toHaveTextContent('Hidden until scratched');
+    expect(amount.className).toMatch(/italic/);
+    expect(within(item).getByTestId('tx-summary-SC-DIW-000001')).not.toHaveTextContent(/₹/);
+  });
+
+  it('expand: the chevron button (aria-expanded + aria-controls) or a click anywhere on the row opens the full detail', async () => {
+    listItems = [{ ...hoRow(), canRotateLink: true }];
+    render(page(meOf({ role: 'GIFSY_ADMIN', kind: 'GIFSY', seesAmounts: true })));
+    const item = await screen.findByTestId('tx-SC-DIW-000001');
+    const btn = within(item).getByRole('button', { name: /Details of SC-DIW-000001 — Sharma Stores/ });
+    expect(btn).toHaveAttribute('aria-expanded', 'false');
+    expect(within(item).queryByTestId('tx-detail-SC-DIW-000001')).not.toBeInTheDocument();
+    fireEvent.click(within(item).getByTestId('tx-outlet-SC-DIW-000001')); // the row itself
+    expect(btn).toHaveAttribute('aria-expanded', 'true');
+    const detail = within(item).getByTestId('tx-detail-SC-DIW-000001');
+    expect(btn).toHaveAttribute('aria-controls', detail.id);
+    expect(within(detail).getByRole('table', { name: 'Cards of SC-DIW-000001' })).toBeInTheDocument();
+    expect(detail).toHaveTextContent('Outlet mobile 9876543210');
+    expect(detail).toHaveTextContent('Not in list — this outlet is not in the uploaded outlet list.');
+    expect(detail).toHaveTextContent('Redeemed by Asha (E1 · XSR) — removed from the team since');
+    expect(within(detail).getByRole('list', { name: 'Link delivery by channel' })).toHaveTextContent('SMS: Failed — DLT refused');
+    expect(within(detail).getByRole('group', { name: 'Send a new link' })).toBeInTheDocument();
+    expect(within(detail).getByRole('button', { name: 'Get link (Gifsy)' })).toBeInTheDocument();
+    fireEvent.click(btn);
+    expect(btn).toHaveAttribute('aria-expanded', 'false');
+    expect(within(item).queryByTestId('tx-detail-SC-DIW-000001')).not.toBeInTheDocument();
+  });
+
+  it('no flags + in list + delivered: no marker and no delivery note at all', async () => {
+    listItems = [row({ inList: true, flags: [], deliveryProblem: false, delivery: [{ channel: 'WHATSAPP', status: 'SENT_UNTRACKED', error: null, at: '2026-12-01T05:00:00.000Z', neverSent: false, problem: false }, { channel: 'SMS', status: 'DELIVERED', error: null, at: '2026-12-01T05:00:00.000Z', neverSent: false, problem: false }] })];
+    render(page(HO()));
+    const item = await screen.findByTestId('tx-SC-DIW-000001');
+    expect(within(item).queryByTestId('tx-check-SC-DIW-000001')).not.toBeInTheDocument();
+    expect(within(item).queryByTestId('tx-alert-SC-DIW-000001')).not.toBeInTheDocument();
+    expect(item).not.toHaveTextContent('⚠');
+  });
+
+  it('no message on record: the row says "No message sent" in red', async () => {
+    listItems = [row({ delivery: [] })];
+    render(page(meOf({})));
+    const item = await screen.findByTestId('tx-SC-DIW-000001');
+    expect(within(item).getByTestId('tx-alert-SC-DIW-000001')).toHaveTextContent('No message sent');
+  });
+
+  describe('resend channel choice (owner 2026-12-07)', () => {
+    it('three choices; "Resend by SMS" confirms channel + mobile + the WhatsApp link stopping, sends channels=[SMS]', async () => {
+      const base = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (url: string, init?: RequestInit) =>
+        url.includes('/resend')
+          ? json({ allSent: true, anySent: true, failures: [], messages: [{ channel: 'SMS', status: 'SENT', error: null }] })
+          : base(url, init),
+      );
+      render(page(meOf({})));
+      const item = await screen.findByTestId('tx-SC-DIW-000001');
+      fireEvent.click(within(item).getByRole('button', { expanded: false }));
+      const group = within(item).getByRole('group', { name: 'Send a new link' });
+      expect(within(group).getAllByRole('button').map((b) => b.textContent)).toEqual(['Resend on WhatsApp', 'Resend by SMS', 'Resend on both']);
+      fireEvent.click(within(group).getByRole('button', { name: 'Resend by SMS' }));
+      const dialog = await screen.findByRole('dialog');
+      expect(dialog).toHaveTextContent('Send a new link by SMS?');
+      expect(dialog).toHaveTextContent('To Sharma Stores (123456, ref SC-DIW-000001) on 9876543210. A new link goes by SMS.');
+      expect(dialog).toHaveTextContent("The outlet's current link stops working — including the one they got by WhatsApp; no new WhatsApp message is sent.");
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Send new link' }));
+      await waitFor(() => expect(within(item).getByText(/A new link was sent by SMS — delivery is confirmed when the delivery report arrives/)).toBeInTheDocument());
+      const call = fetchMock.mock.calls.find((c) => c[0] === '/api/scratch/redemptions/r1/resend')!;
+      expect(JSON.parse(call[1].body)).toEqual({ channels: ['SMS'] });
+      // the WhatsApp message carried the OLD (now dead) link — never shown as current
+      const lines = within(item).getByRole('list', { name: 'Link delivery by channel' });
+      expect(lines).toHaveTextContent('WhatsApp: no message with the current link');
+      expect(lines).toHaveTextContent('SMS: Sent — waiting for delivery report');
+      expect(within(item).queryByTestId('tx-alert-SC-DIW-000001')).not.toBeInTheDocument();
+    });
+
+    it('"Resend on WhatsApp" sends channels=[WHATSAPP] and says the SMS link stops too', async () => {
+      render(page(meOf({})));
+      const item = await screen.findByTestId('tx-SC-DIW-000001');
+      fireEvent.click(within(item).getByRole('button', { expanded: false }));
+      fireEvent.click(within(item).getByRole('button', { name: 'Resend on WhatsApp' }));
+      const dialog = await screen.findByRole('dialog');
+      expect(dialog).toHaveTextContent('Send a new link on WhatsApp?');
+      expect(dialog).toHaveTextContent('including the one they got by SMS; no new SMS message is sent.');
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Send new link' }));
+      await waitFor(() => expect(fetchMock.mock.calls.some((c) => c[0] === '/api/scratch/redemptions/r1/resend')).toBe(true));
+      const call = fetchMock.mock.calls.find((c) => c[0] === '/api/scratch/redemptions/r1/resend')!;
+      expect(JSON.parse(call[1].body)).toEqual({ channels: ['WHATSAPP'] });
+    });
+
+    it.each([
+      ['fully scratched', 'The outlet has scratched every card — no new link is needed.'],
+      ['campaign closed', 'The campaign has ended. Links can no longer be sent.'],
+      ['MIS', 'View only — MIS users cannot send links.'],
+    ])('hidden when %s — the server reason is shown instead', async (_why, reason) => {
+      listItems = [row({ canResend: false, resendBlockedReason: reason, outletProgress: 'SCRATCHED' })];
+      render(page(meOf({})));
+      const item = await screen.findByTestId('tx-SC-DIW-000001');
+      fireEvent.click(within(item).getByRole('button', { expanded: false }));
+      expect(within(item).queryByRole('group', { name: 'Send a new link' })).not.toBeInTheDocument();
+      expect(within(item).queryByRole('button', { name: /Resend/ })).not.toBeInTheDocument();
+      expect(item).toHaveTextContent(reason);
+    });
+  });
+});
+
+// ── Owner 2026-12-07: "we dont need to show whatsapp and sms delivery status to the sales team" ──
+describe('/scratch/transactions — no delivery status for SALES', () => {
+  const salesRow = () => row({ delivery: null, deliveryProblem: null });
+
+  it('SALES row: no delivery note, no per-channel lines when opened — only the outlet progress', async () => {
+    listItems = [salesRow()];
+    render(page(meOf({})));
+    const item = await screen.findByTestId('tx-SC-DIW-000001');
+    expect(within(item).queryByTestId('tx-alert-SC-DIW-000001')).not.toBeInTheDocument();
+    expect(within(item).getByTestId('tx-status-SC-DIW-000001')).toHaveTextContent(/^Scratching$/);
+    fireEvent.click(within(item).getByRole('button', { expanded: false }));
+    expect(within(item).queryByRole('list', { name: 'Link delivery by channel' })).not.toBeInTheDocument();
+    expect(item).not.toHaveTextContent(/WhatsApp:|SMS:|No link message|Message failed|delivered/i);
+    // the resend choice stays (owner asked for it)
+    expect(within(item).getByRole('group', { name: 'Send a new link' })).toBeInTheDocument();
+  });
+
+  it('SALES resend: says only which channel the new link went to — never delivered / failed', async () => {
+    listItems = [salesRow()];
+    const base = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) =>
+      url.includes('/resend') ? json({ redemption: {}, channels: ['SMS'], deliveryHidden: true }) : base(url, init),
+    );
+    render(page(meOf({})));
+    const item = await screen.findByTestId('tx-SC-DIW-000001');
+    fireEvent.click(within(item).getByRole('button', { expanded: false }));
+    fireEvent.click(within(item).getByRole('button', { name: 'Resend by SMS' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Send new link' }));
+    await waitFor(() => expect(within(item).getByRole('status')).toHaveTextContent('New link sent by SMS. The old link no longer works.'));
+    expect(item).not.toHaveTextContent(/WhatsApp:|SMS:|waiting for delivery|delivered|failed/i);
+  });
+
+  it('SALES (ZNM) Excel: no WhatsApp / SMS link columns', async () => {
+    listItems = [salesRow()];
+    render(page(meOf({ role: 'SALES_STATE_HEAD', canExport: true })));
+    await screen.findByTestId('tx-SC-DIW-000001');
+    fireEvent.click(screen.getByRole('button', { name: /Download Excel/ }));
+    await waitFor(() => expect(downloads).toHaveLength(1));
+    const buf = await new Promise<ArrayBuffer>((res) => {
+      const fr = new FileReader();
+      fr.onload = () => res(fr.result as ArrayBuffer);
+      fr.readAsArrayBuffer(downloads[0].blob);
+    });
+    const rows = XLSX.utils.sheet_to_json<Record<string, string>>(XLSX.read(new Uint8Array(buf), { type: 'array' }).Sheets.Redemptions);
+    expect(Object.keys(rows[0])).not.toContain('WhatsApp link');
+    expect(Object.keys(rows[0])).not.toContain('SMS link');
+  });
+
+  it('HO keeps the "Link not delivered only" filter and the delivery note', async () => {
+    searchRef.current = 'delivery=problem';
+    render(page(meOf({ role: 'CLIENT_ADMIN', kind: 'HO', seesAmounts: true, canExport: true })));
+    const item = await screen.findByTestId('tx-SC-DIW-000001');
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/scratch/campaigns/camp1/redemptions?scope=all&delivery=problem&limit=25');
+    expect(screen.getByLabelText('Link not delivered only')).toBeChecked();
+    expect(within(item).getByTestId('tx-alert-SC-DIW-000001')).toHaveTextContent('Message failed');
+  });
+});
+
+// ── "Hide the tier from reps and outlets" (owner 2026-12-07) ──
+describe('/scratch/transactions — tier hidden (SALES_ISR + switch ON)', () => {
+  it('no Club filter, no Club column, no club in the phone line; SO keeps them', async () => {
+    listItems = [row({ club: null })];
+    render(page(meOf({ role: 'SALES_ISR', tierHidden: true, campaigns: [{ ...campaign, clubs: [] }] })));
+    const item = await screen.findByTestId('tx-SC-DIW-000001');
+    expect(screen.queryByLabelText('Club')).toBeNull();
+    const heads = within(screen.getByRole('table', { name: 'Redemptions' })).getAllByRole('columnheader').map((h) => h.textContent);
+    expect(heads).not.toContain('Club');
+    expect(within(item).getByTestId('tx-phone-SC-DIW-000001')).toHaveTextContent('SC-DIW-000001 · 2 cards');
+    expect(item).not.toHaveTextContent(/Gold/);
+  });
+
+  it('SO (switch ON for the tenant, not hidden for this rung): Club filter + column as today', async () => {
+    render(page(meOf({ role: 'SALES_SO' })));
+    await screen.findByTestId('tx-SC-DIW-000001');
+    expect(screen.getByLabelText('Club')).toBeInTheDocument();
+    expect(within(screen.getByRole('table', { name: 'Redemptions' })).getAllByRole('columnheader').map((h) => h.textContent)).toContain('Club');
+  });
+});
+
+describe('/scratch/transactions — "Outlet beats + ISR mapping" (owner 2026-12-08)', () => {
+  it('ON: the row detail shows Beat + Mapped ISR; a no-ID outlet reads "— (new, no ID yet)"', async () => {
+    listItems = [row({ outletCode: '', outletName: null, beatName: 'Andheri Mon', mappedIsr: 'Ravi · ISR1' })];
+    render(page(meOf({})));
+    const item = await screen.findByTestId('tx-SC-DIW-000001');
+    expect(item).toHaveTextContent('— (new, no ID yet)');
+    fireEvent.click(within(item).getByRole('button', { expanded: false }));
+    expect(within(item).getByTestId('mapping-SC-DIW-000001')).toHaveTextContent('Beat Andheri Mon · Mapped ISR Ravi · ISR1');
+  });
+
+  it('OFF: no Beat / ISR line', async () => {
+    render(page(meOf({})));
+    const item = await screen.findByTestId('tx-SC-DIW-000001');
+    fireEvent.click(within(item).getByRole('button', { expanded: false }));
+    expect(within(item).queryByTestId('mapping-SC-DIW-000001')).toBeNull();
+  });
+});
+
+// ── Gifsy "Get link" hand-over (audit 2026-12-08): not a delivery problem, said in plain words ──
+describe('/scratch/transactions — link handed over by Gifsy', () => {
+  it('no red "No message sent" note; the opened row says the link was handed over by Gifsy', async () => {
+    listItems = [row({ delivery: [], deliveryProblem: false, linkHandedOver: true })];
+    render(page(meOf({ role: 'CLIENT_ADMIN', kind: 'HO', seesAmounts: true, canExport: true })));
+    const item = await screen.findByTestId('tx-SC-DIW-000001');
+    expect(within(item).queryByTestId('tx-alert-SC-DIW-000001')).not.toBeInTheDocument();
+    fireEvent.click(within(item).getByRole('button', { expanded: false }));
+    expect(within(item).getByTestId('handed-over-SC-DIW-000001')).toHaveTextContent('Link handed over by Gifsy (no message with the current link)');
+    expect(item).not.toHaveTextContent('No link message was recorded');
   });
 });

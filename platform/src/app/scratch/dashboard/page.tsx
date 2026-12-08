@@ -30,7 +30,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { formatInrPaise } from '@/lib/money-format';
 import { LIVE_STATE_LABEL } from '@/lib/scratch/setup';
-import type { ScratchMe, ScratchMeCampaign } from '@/lib/scratch/me';
+import { scratchAccessNote, type ScratchMe, type ScratchMeCampaign } from '@/lib/scratch/me';
 import { isSelfDealingCode, progressLabel, RISK_FLAG_CODES, riskFlagLabel, scratchReportsApi, zoneLabel, type ScratchDashboard, type ScratchZones } from '@/lib/scratch/reports';
 import { ClosedBanner, ErrorBox, Loading, WithScratchCampaign } from '../_components/scratch-shared';
 
@@ -63,7 +63,7 @@ function Dashboard({ me, campaign, picker }: { me: ScratchMe; campaign: ScratchM
           <h1 className="text-xl font-semibold text-gray-900">{me.kind === 'SALES' ? 'My summary' : 'Summary'}</h1>
           <p className="text-sm text-gray-500">
             {me.kind === 'SALES' ? 'You and your team' : 'Whole brand'}
-            {me.readOnly ? ' · view only' : ''}
+            {scratchAccessNote(me) ? ` · ${scratchAccessNote(me)}` : ''}
           </p>
         </div>
         <div className="w-full min-w-0 sm:ml-auto sm:w-auto">{picker}</div>
@@ -176,73 +176,77 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
       </Attention>,
     );
   }
-  // Link-message cards: the count, the words and "See them" (`?delivery=problem` = current-link problems) all mean
-  // the same set. The other outlet updates (amount / approved / credited) get their own card — no list to open.
-  const link = m.link;
-  if (link.failed > 0) {
-    attention.push(
-      <Attention
-        key="failed"
-        tone="danger"
-        title={`${plural(link.failed, 'link message')} failed`}
-        detail={`${
-          link.deliveryFailed > 0
-            ? `${plural(link.deliveryFailed, 'link message')} went out but the delivery report says NOT delivered (wrong number or template problem). `
-            : ''
-        }The outlet may not have its link — send a new one from Transactions.`}
-        href="/scratch/transactions?delivery=problem"
-        linkLabel="See them"
-      />,
-    );
-  }
-  if (link.noReport > 0) {
-    attention.push(
-      <Attention
-        key="noreport"
-        tone="danger"
-        title={`${plural(link.noReport, 'link message')} with no delivery report after 24 h`}
-        detail="The messaging service accepted these, but no delivery report came back within 24 hours — the outlet may not have its link. Check with the outlet or send a new link from Transactions."
-        href="/scratch/transactions?delivery=problem"
-        linkLabel="See them"
-      />,
-    );
-  }
-  if (link.neverSent > 0) {
-    attention.push(
-      <Attention
-        key="never"
-        tone="danger"
-        title={`${plural(link.neverSent, 'link message')} never sent`}
-        detail="The send step did not finish (stuck for more than 2 minutes). Open Transactions and use “Send a new link”."
-        href="/scratch/transactions?delivery=problem"
-        linkLabel="See them"
-      />,
-    );
-  }
-  const otherProblems = m.other.failed + m.other.noReport + m.other.neverSent;
-  if (otherProblems > 0) {
-    const parts = [
-      m.other.failed > 0
-        ? `${inr(m.other.failed)} failed${m.other.deliveryFailed > 0 ? ` (${inr(m.other.deliveryFailed)} reported NOT delivered)` : ''}`
-        : null,
-      m.other.noReport > 0 ? `${inr(m.other.noReport)} with no delivery report after 24 h` : null,
-      m.other.neverSent > 0 ? `${inr(m.other.neverSent)} never sent` : null,
-    ].filter(Boolean);
-    attention.push(
-      <Attention
-        key="other"
-        tone="warning"
-        title={`${plural(otherProblems, 'outlet update')} did not reach the outlet`}
-        detail={`The amount / approved / credited messages: ${parts.join(' · ')}. The outlet’s link is not affected. If this keeps growing, ask your Gifsy account manager to check the message set-up.`}
-      />,
-    );
-  }
-  if (m.waiting.total > 0) {
-    const parts = [
-      m.waiting.approval > 0 ? `“approved” message waits for head-office approval of ${plural(m.waiting.approvalCards, 'card')} (${plural(m.waiting.approval, 'redemption')})` : null,
-      m.waiting.payment > 0 ? `“credited” message waits for payment of ${plural(m.waiting.unpaidCards, 'card')} (${plural(m.waiting.payment, 'redemption')})` : null,
-    ].filter(Boolean);
-    attention.push(<Attention key="waiting" tone="warning" title={`${plural(m.waiting.total, 'message')} waiting`} detail={parts.join(' · ')} />);
+  // Message cards — head office, Gifsy and MIS only: SALES get `messages: null` (owner 2026-12-07 — no WhatsApp / SMS
+  // delivery status for the sales team).
+  if (m) {
+    // Link-message cards: the count, the words and "See them" (`?delivery=problem` = current-link problems) all mean
+    // the same set. The other outlet updates (amount / approved / credited) get their own card — no list to open.
+    const link = m.link;
+    if (link.failed > 0) {
+      attention.push(
+        <Attention
+          key="failed"
+          tone="danger"
+          title={`${plural(link.failed, 'link message')} failed`}
+          detail={`${
+            link.deliveryFailed > 0
+              ? `${plural(link.deliveryFailed, 'link message')} went out but the delivery report says NOT delivered (wrong number or template problem). `
+              : ''
+          }The outlet may not have its link — send a new one from Transactions.`}
+          href="/scratch/transactions?delivery=problem"
+          linkLabel="See them"
+        />,
+      );
+    }
+    if (link.noReport > 0) {
+      attention.push(
+        <Attention
+          key="noreport"
+          tone="danger"
+          title={`${plural(link.noReport, 'link message')} with no delivery report after 24 h`}
+          detail="The messaging service accepted these, but no delivery report came back within 24 hours — the outlet may not have its link. Check with the outlet or send a new link from Transactions."
+          href="/scratch/transactions?delivery=problem"
+          linkLabel="See them"
+        />,
+      );
+    }
+    if (link.neverSent > 0) {
+      attention.push(
+        <Attention
+          key="never"
+          tone="danger"
+          title={`${plural(link.neverSent, 'link message')} never sent`}
+          detail="The send step did not finish (stuck for more than 2 minutes). Open Transactions and use “Send a new link”."
+          href="/scratch/transactions?delivery=problem"
+          linkLabel="See them"
+        />,
+      );
+    }
+    const otherProblems = m.other.failed + m.other.noReport + m.other.neverSent;
+    if (otherProblems > 0) {
+      const parts = [
+        m.other.failed > 0
+          ? `${inr(m.other.failed)} failed${m.other.deliveryFailed > 0 ? ` (${inr(m.other.deliveryFailed)} reported NOT delivered)` : ''}`
+          : null,
+        m.other.noReport > 0 ? `${inr(m.other.noReport)} with no delivery report after 24 h` : null,
+        m.other.neverSent > 0 ? `${inr(m.other.neverSent)} never sent` : null,
+      ].filter(Boolean);
+      attention.push(
+        <Attention
+          key="other"
+          tone="warning"
+          title={`${plural(otherProblems, 'outlet update')} did not reach the outlet`}
+          detail={`The amount / approved / credited messages: ${parts.join(' · ')}. The outlet’s link is not affected. If this keeps growing, ask your Gifsy account manager to check the message set-up.`}
+        />,
+      );
+    }
+    if (m.waiting.total > 0) {
+      const parts = [
+        m.waiting.approval > 0 ? `“approved” message waits for head-office approval of ${plural(m.waiting.approvalCards, 'card')} (${plural(m.waiting.approval, 'redemption')})` : null,
+        m.waiting.payment > 0 ? `“credited” message waits for payment of ${plural(m.waiting.unpaidCards, 'card')} (${plural(m.waiting.payment, 'redemption')})` : null,
+      ].filter(Boolean);
+      attention.push(<Attention key="waiting" tone="warning" title={`${plural(m.waiting.total, 'message')} waiting`} detail={parts.join(' · ')} />);
+    }
   }
   if (d.notInList.redemptions > 0) {
     attention.push(
@@ -304,7 +308,7 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
       />,
     );
   }
-  if (m.otpFailed != null && m.otpFailed > 0) {
+  if (m && m.otpFailed != null && m.otpFailed > 0) {
     attention.push(
       <Attention
         key="otp"
@@ -417,51 +421,53 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
             </ul>
           </CardContent>
         </Card>
-        <Card className="min-w-0">
-          <CardHeader>
-            <CardTitle>Messages to outlets</CardTitle>
-            <CardDescription>
-              Latest message of each kind per outlet and channel. “Delivered” counts only messages the delivery report confirmed. “Waiting for
-              report” went out and its report has not come yet; “Not tracked” went out while delivery reports were switched off, so its delivery
-              can’t be confirmed here.{m.reportGone > 0 ? ' “Report expired” went out, but its delivery report has since been removed.' : ''}
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="overflow-x-auto">
-            <table className="w-full text-sm" aria-label="Message counters">
-              <thead>
-                <tr className="text-left text-xs uppercase text-gray-500 border-b">
-                  <th className="py-1 pr-2">Channel</th>
-                  <th className="py-1 px-2 text-right">Delivered</th>
-                  <th className="py-1 px-2 text-right">Sent — waiting for report</th>
-                  <th className="py-1 px-2 text-right">No report after 24 h</th>
-                  <th className="py-1 px-2 text-right">Sent — not tracked</th>
-                  {m.reportGone > 0 && <th className="py-1 px-2 text-right">Report expired</th>}
-                  <th className="py-1 px-2 text-right">Sending</th>
-                  <th className="py-1 px-2 text-right">Failed</th>
-                  <th className="py-1 pl-2 text-right">Never sent</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(['WHATSAPP', 'SMS'] as const).map((ch) => (
-                  <tr key={ch} className="border-b last:border-0">
-                    <td className="py-1 pr-2">{ch === 'WHATSAPP' ? 'WhatsApp' : 'SMS'}</td>
-                    <td className="py-1 px-2 text-right">{inr(m.byChannel[ch].delivered)}</td>
-                    <td className="py-1 px-2 text-right">{inr(m.byChannel[ch].sent)}</td>
-                    <td className={`py-1 px-2 text-right ${m.byChannel[ch].noReport ? 'text-red-700 font-semibold' : ''}`}>{inr(m.byChannel[ch].noReport)}</td>
-                    <td className="py-1 px-2 text-right">{inr(m.byChannel[ch].untracked)}</td>
-                    {m.reportGone > 0 && <td className="py-1 px-2 text-right">{inr(m.byChannel[ch].reportGone)}</td>}
-                    <td className="py-1 px-2 text-right">{inr(m.byChannel[ch].sending)}</td>
-                    <td className={`py-1 px-2 text-right ${m.byChannel[ch].failed ? 'text-red-700 font-semibold' : ''}`}>{inr(m.byChannel[ch].failed)}</td>
-                    <td className={`py-1 pl-2 text-right ${m.byChannel[ch].neverSent ? 'text-red-700 font-semibold' : ''}`}>{inr(m.byChannel[ch].neverSent)}</td>
+        {m && (
+          <Card className="min-w-0">
+            <CardHeader>
+              <CardTitle>Messages to outlets</CardTitle>
+              <CardDescription>
+                Latest message of each kind per outlet and channel. “Delivered” counts only messages the delivery report confirmed. “Waiting for
+                report” went out and its report has not come yet; “Not tracked” went out while delivery reports were switched off, so its delivery
+                can’t be confirmed here.{m.reportGone > 0 ? ' “Report expired” went out, but its delivery report has since been removed.' : ''}
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="overflow-x-auto">
+              <table className="w-full text-sm" aria-label="Message counters">
+                <thead>
+                  <tr className="text-left text-xs uppercase text-gray-500 border-b">
+                    <th className="py-1 pr-2">Channel</th>
+                    <th className="py-1 px-2 text-right">Delivered</th>
+                    <th className="py-1 px-2 text-right">Sent — waiting for report</th>
+                    <th className="py-1 px-2 text-right">No report after 24 h</th>
+                    <th className="py-1 px-2 text-right">Sent — not tracked</th>
+                    {m.reportGone > 0 && <th className="py-1 px-2 text-right">Report expired</th>}
+                    <th className="py-1 px-2 text-right">Sending</th>
+                    <th className="py-1 px-2 text-right">Failed</th>
+                    <th className="py-1 pl-2 text-right">Never sent</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-            <p className="text-xs text-gray-500 mt-2">
-              Waiting: {inr(m.waiting.total)} ({inr(m.waiting.approval)} for approval, {inr(m.waiting.payment)} for payment)
-            </p>
-          </CardContent>
-        </Card>
+                </thead>
+                <tbody>
+                  {(['WHATSAPP', 'SMS'] as const).map((ch) => (
+                    <tr key={ch} className="border-b last:border-0">
+                      <td className="py-1 pr-2">{ch === 'WHATSAPP' ? 'WhatsApp' : 'SMS'}</td>
+                      <td className="py-1 px-2 text-right">{inr(m.byChannel[ch].delivered)}</td>
+                      <td className="py-1 px-2 text-right">{inr(m.byChannel[ch].sent)}</td>
+                      <td className={`py-1 px-2 text-right ${m.byChannel[ch].noReport ? 'text-red-700 font-semibold' : ''}`}>{inr(m.byChannel[ch].noReport)}</td>
+                      <td className="py-1 px-2 text-right">{inr(m.byChannel[ch].untracked)}</td>
+                      {m.reportGone > 0 && <td className="py-1 px-2 text-right">{inr(m.byChannel[ch].reportGone)}</td>}
+                      <td className="py-1 px-2 text-right">{inr(m.byChannel[ch].sending)}</td>
+                      <td className={`py-1 px-2 text-right ${m.byChannel[ch].failed ? 'text-red-700 font-semibold' : ''}`}>{inr(m.byChannel[ch].failed)}</td>
+                      <td className={`py-1 pl-2 text-right ${m.byChannel[ch].neverSent ? 'text-red-700 font-semibold' : ''}`}>{inr(m.byChannel[ch].neverSent)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <p className="text-xs text-gray-500 mt-2">
+                Waiting: {inr(m.waiting.total)} ({inr(m.waiting.approval)} for approval, {inr(m.waiting.payment)} for payment)
+              </p>
+            </CardContent>
+          </Card>
+        )}
       </div>
 
       {d.zones && <ZonesCard campaignId={d.campaign.id} levelLabel={d.zones.zoneLevelLabel} />}

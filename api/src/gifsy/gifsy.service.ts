@@ -1,3 +1,4 @@
+import { clubVariableErrors, SCRATCH_HIDE_TIER_FEATURE } from '../scratch/tier-visibility';
 import {
   BadRequestException,
   ConflictException,
@@ -150,6 +151,10 @@ function consoleFeatures(features: Record<string, unknown>) {
     // (assertValidFeatures only ever stores real booleans for these keys).
     scratchCards: features.scratchCards === true,
     scratchOnly: features.scratchOnly === true,
+    // "Hide the tier from reps and outlets" (owner 2026-12-07, tenant-scoped — scratch/tier-visibility.ts). ON iff true.
+    scratchHideTier: features.scratchHideTier === true,
+    // "Outlet beats + ISR mapping" (owner 2026-12-07, tenant-scoped — scratch/outlets/outlet-mapping.ts). ON iff true.
+    scratchOutletMapping: features.scratchOutletMapping === true,
     // Runtime BEHAVIOUR flags (not console modules) — edited in the console's
     // "Behaviour flags" section through this same PATCH features path.
     outletMasterGeo: !!features.outletMasterGeo,
@@ -177,7 +182,8 @@ const BOOLEAN_FEATURE_KEYS = [
   'hubbleVoucherEnabled', 'rlpBscView', 'catalogueMrpSlash', 'partnerDashboardV2', 'captureBankAtRedemption',
   'offerTiles', 'salesImport', 'outletMasterGeo', 'soDeclarationKyc', 'kycAddressProofWaiver',
   'allowPayoutWithoutPan', 'gifsyRejectFastTrack', 'requireLocation', 'wholesalerPayoutInclActivation', 'helpVideos',
-  'kycGovRegistrationDoc', 'scratchCards', 'scratchOnly',
+  'kycGovRegistrationDoc', 'scratchCards', 'scratchOnly', 'scratchHideTier',
+  'scratchOutletMapping',
 ] as const;
 
 /** Refusal when a PATCH/create would leave `scratchOnly` ON without the `scratchCards` module. */
@@ -941,6 +947,24 @@ export class GifsyService {
    * flags). Returns the same projection as createClient/listClients. 404 if the
    * slug has no client row.
    */
+  /**
+   * "Hide the tier from reps and outlets" (scratch/tier-visibility.ts, audit 2026-12-08): switching it OFF→ON while a
+   * campaign's WhatsApp / SMS template still uses the club variable would make those link messages fail at send time.
+   * Refused up-front with the campaigns to fix, in plain words. Only that one transition reads anything — every other
+   * PATCH (and every other tenant) is a no-op.
+   */
+  private async assertHideTierTemplatesClean(clientId: string, incoming: Record<string, unknown>, existing: Record<string, unknown>) {
+    if (incoming[SCRATCH_HIDE_TIER_FEATURE] !== true || existing[SCRATCH_HIDE_TIER_FEATURE] === true) return;
+    const campaigns = await this.prisma.scratchCampaign.findMany({ where: { clientId }, select: { name: true, code: true, settings: true } });
+    const bad = campaigns.filter((c) => clubVariableErrors(c.settings, true).length > 0);
+    if (bad.length) {
+      throw new BadRequestException(
+        `"Hide the tier from reps and outlets" was not switched on: these campaigns' message templates use the club (tier) variable — ` +
+          `${bad.map((c) => `${c.name} (${c.code})`).join(', ')}. Remove the club variable from their WhatsApp / SMS templates in Scratch setup first.`,
+      );
+    }
+  }
+
   async updateClient(user: JwtPayload, slug: string, dto: UpdateClientDto) {
     this.assertGifsy(user);
 
@@ -998,6 +1022,7 @@ export class GifsyService {
     // shape up-front (cheap 400 before any DB work).
     if (dto.features !== undefined) {
       assertValidFeatures(dto.features as Record<string, unknown>, (existing.features ?? {}) as Record<string, unknown>);
+      await this.assertHideTierTemplatesClean(slug, dto.features as Record<string, unknown>, (existing.features ?? {}) as Record<string, unknown>);
     }
     const featuresAudit: { before: Record<string, unknown> | null } = { before: null };
     const mergeFeaturesLocked = async (db: Prisma.TransactionClient) => {
