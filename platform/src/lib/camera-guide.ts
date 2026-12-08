@@ -36,13 +36,24 @@ import { detectAndroidBrowser } from '@/lib/pwa/notification-guide';
  */
 export type CameraErrorKind = 'denied' | 'busy' | 'notfound';
 
-/** Short, honest messages for the non-permission failures (no permission steps for these). */
-export const CAMERA_ERROR_MESSAGES: Record<Exclude<CameraErrorKind, 'denied'>, string> = {
+/**
+ * Short, honest messages for the non-permission failures (no permission steps for these). `busy` is the Android
+ * wording — only Android has the quick-settings “Camera access” switch; iPhone / computer get `busyNoSwitch`.
+ * Pick with `cameraErrorMessage(kind, os)`.
+ */
+export const CAMERA_ERROR_MESSAGES = {
   busy:
     'The camera is in use by another photo or app, or the phone’s “Camera access” switch in quick settings is off — ' +
     'close the other app or turn Camera access on (pull down from the top of the screen), then retry.',
+  busyNoSwitch: 'The camera is in use by another photo or app — close the other app (for example a video call), then retry.',
   notfound: 'No camera is available on this device or browser.',
-};
+} as const;
+
+/** The short message for a non-permission camera failure on this device. */
+export function cameraErrorMessage(kind: Exclude<CameraErrorKind, 'denied'>, os: CameraGuideOs): string {
+  if (kind === 'busy') return os === 'android' ? CAMERA_ERROR_MESSAGES.busy : CAMERA_ERROR_MESSAGES.busyNoSwitch;
+  return CAMERA_ERROR_MESSAGES.notfound;
+}
 
 /** Does this page have a camera API at all (secure context + mediaDevices.getUserMedia)? */
 export function hasCameraApi(): boolean {

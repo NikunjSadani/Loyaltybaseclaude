@@ -5,15 +5,16 @@
  * owner/board photo, KYC + partner-rewards UPI QR, scheme photo + scheme UPI QR fields, scratch UPI step), driven by
  * `classifyCameraError()` so the cameras never drift:
  *   • 'denied'            → the step-by-step CameraBlockedGuide (phone level + browser/site level) + "Retry camera";
- *   • 'busy' / 'notfound' → a short, honest message + Retry (no permission steps — they wouldn't help).
+ *   • 'busy' / 'notfound' → a short, honest message + Retry (no permission steps — they wouldn't help). The busy message
+ *     mentions the quick-settings "Camera access" switch on Android only (iPhone / computer have no such switch).
  * `footer` carries the flow's own way forward without the camera (e.g. "Or type the UPI ID above"), and
  * `secondaryAction` an optional extra button (e.g. "Cancel — keep the scanned UPI ID"), so existing fallbacks stay
  * visible and reachable.
  */
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { AlertCircle, RefreshCw } from 'lucide-react';
 import { CameraBlockedGuide } from '@/components/camera/CameraBlockedGuide';
-import { CAMERA_ERROR_MESSAGES, type CameraErrorKind } from '@/lib/camera-guide';
+import { cameraErrorMessage, currentCameraGuideEnv, type CameraErrorKind } from '@/lib/camera-guide';
 
 export interface CameraErrorPanelProps {
   kind: CameraErrorKind;
@@ -46,6 +47,8 @@ export function CameraErrorPanel({
   linkClassName,
   className = '',
 }: CameraErrorPanelProps) {
+  // Only Android has the quick-settings "Camera access" switch, so the busy message depends on the device.
+  const [os] = useState(() => currentCameraGuideEnv().os);
   const t = (s: string) => `${testIdPrefix}-${s}`;
   const secondary = secondaryAction ? (
     <button
@@ -84,7 +87,7 @@ export function CameraErrorPanel({
     >
       <p className="flex items-start gap-1.5 text-xs text-red-700">
         <AlertCircle className="h-3.5 w-3.5 shrink-0 text-red-500 mt-0.5" aria-hidden="true" />
-        {CAMERA_ERROR_MESSAGES[kind]}
+        {cameraErrorMessage(kind, os)}
       </p>
       <button
         type="button"

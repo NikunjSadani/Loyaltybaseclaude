@@ -142,9 +142,11 @@ Video ideas: a 30–90 s screen recording on a real phone, in portrait.
 5. If it says "Your phone's date and time are wrong", turn on automatic date & time in Settings.
 6. Tap "Test again".
 
-**3. Allow camera access** *(added 2026-11-21 at the owner's request; LIVE on Bajaj staging, published. Text
-rewritten 2026-12-07 for the in-app "camera is blocked" guide — branch `feat/camera-blocked-guide`. ⚠️ The LIVE guide
-rows in the DB (Bajaj staging + prod) still carry the OLD text and must be edited to match, via the Gifsy console.)*
+**3. Allow camera access (Android)** *(added 2026-11-21 at the owner's request as "Allow camera access". Text
+rewritten 2026-12-07 for the in-app "camera is blocked" guide. 2026-12-08 (owner option A): renamed "Allow camera
+access (Android)" and given a sibling **3b "Allow camera access (iPhone)"**. Bajaj STAGING: both published, both with
+their training video (`Sales - Allow camera (Android).mp4` 69 s / `(iPhone).mp4` 62 s). ⚠️ Bajaj PROD still has the
+single OLD-text "Allow camera access" guide with no video — copy both over via the Gifsy console when the owner says.)*
 *KYC photos, visibility photos and UPI QR scanning need your phone’s camera. It can be blocked in two places: the phone and the browser.*
 1. When the phone asks to use the camera for this site, tap "Allow". If the camera is blocked, the photo box shows numbered steps: follow them, then tap "Retry camera".
 2. Phone (Android): Settings → Apps → Chrome → Permissions → Camera → "Allow only while using the app". Android 12+: in quick settings, make sure "Camera access" is on.
@@ -153,12 +155,23 @@ rows in the DB (Bajaj staging + prod) still carry the OLD text and must be edite
 5. If it says the camera is in use, close the other app (e.g. a video call) or turn "Camera access" on in quick settings, then tap "Retry".
 6. Don’t reload the page first: anything you haven’t submitted would be lost. Reload only as a last resort.
 
-*How the app uses this guide:* when a camera is refused, every camera's blocked-camera panel (KYC photos, KYC / partner
-UPI QR, visibility, scheme photo + UPI QR fields) looks up THIS guide at runtime (`GET /api/sales|partner/help-topics`,
-title containing "camera" + "allow"/"access") and, only if it exists for the tenant and has a video, shows
-"Watch how (video)", which plays the video INLINE (no navigation — an unsaved KYC / scheme form would be lost). Keep
-the title "Allow camera access" (or any title with "camera" and "allow"/"access") so the lookup finds it. The public
-scratch page never looks it up (no login).
+**3b. Allow camera access (iPhone)**
+*KYC photos, visibility photos and UPI QR scanning need your iPhone's camera. It can be blocked in two places: the iPhone and the browser.*
+1. When the iPhone asks to use the camera for this site, tap "Allow". If the camera is blocked, the photo box shows numbered steps: follow them, then tap "Retry camera".
+2. iPhone: Settings → Apps → Safari (or Chrome) → Camera → Allow. Older iPhones: Settings → Safari → Camera.
+3. Browser (Safari): tap "aA" (or •••) in the address bar → Website Settings → Camera → Allow.
+4. App on your home screen? It uses Safari’s setting: Settings → Apps → Safari → Camera → Allow.
+5. If it says the camera is in use, close the other app (e.g. a video call), then tap "Retry".
+6. Don’t reload the page first: anything you haven’t submitted would be lost. Reload only as a last resort.
+
+*How the app uses these guides:* when a camera is refused, every camera's blocked-camera panel (KYC photos, KYC /
+partner UPI QR, visibility, scheme photo + UPI QR fields) looks them up at runtime (`GET /api/sales|partner/help-topics`,
+title containing "camera" + "allow"/"access"; only guides WITH a video count) and shows "Watch how (video)", which plays
+the video INLINE (no navigation — an unsaved KYC / scheme form would be lost). Which video (`lib/camera-help-guide.ts`
+`pickCameraHelpGuide`): iPhone / iPad → the guide whose title also has "iPhone" (or "iPad"/"iOS"); every other device →
+the guide WITHOUT it; if only one has a video, everyone gets that one. The video follows the steps shown, so "Show
+iPhone steps" also switches to the iPhone video. Keep "camera" + "access" in both titles and "iPhone" only in the
+iPhone one. The public scratch page never looks them up (no login).
 
 **4. Turn on notifications**
 *Get alerts for KYC approvals, rejections and reminders.*

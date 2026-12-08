@@ -10,7 +10,8 @@
  * It detects the device itself and asks the Permissions API (site vs phone vs not-yet-asked) itself on every mount —
  * so a retry that is refused again re-checks. "Watch how (video)" appears only when the tenant's Help & videos guide
  * "Allow camera access" exists (runtime lookup, lib/camera-help-guide.ts) and plays INLINE — never a navigation that
- * would wipe an unsaved KYC / scheme form.
+ * would wipe an unsaved KYC / scheme form. With an "(iPhone)" version too, the video follows the device whose steps
+ * are shown.
  */
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { AlertTriangle, CameraOff, PlayCircle, RefreshCw } from 'lucide-react';
@@ -25,7 +26,7 @@ import {
   type CameraGuideEnv,
   type CameraGuideOs,
 } from '@/lib/camera-guide';
-import { findCameraHelpGuide, type CameraHelpGuide } from '@/lib/camera-help-guide';
+import { findCameraHelpGuides, pickCameraHelpGuide, type CameraHelpGuide } from '@/lib/camera-help-guide';
 
 export interface CameraBlockedGuideProps {
   /** Re-requests the camera. */
@@ -69,7 +70,7 @@ export function CameraBlockedGuide({
   const [checkedHint, setCheckedHint] = useState<CameraBlockHint>('unknown');
   const hint = hintProp ?? checkedHint;
   const [os, setOs] = useState<CameraGuideOs>(env.os);
-  const [helpGuide, setHelpGuide] = useState<CameraHelpGuide | null>(null);
+  const [helpGuides, setHelpGuides] = useState<CameraHelpGuide[]>([]);
   const [showVideo, setShowVideo] = useState(false);
 
   // Site-level vs phone-level vs not-yet-asked, where the browser can tell (feature-detected; never rejects).
@@ -84,12 +85,12 @@ export function CameraBlockedGuide({
     };
   }, [hintProp]);
 
-  // The tenant's "Allow camera access" Help & videos guide, if it exists for this app (runtime).
+  // The tenant's "Allow camera access" Help & videos guides (iPhone + Android versions), if they exist (runtime).
   useEffect(() => {
     let live = true;
     const path = typeof window !== 'undefined' ? window.location?.pathname : '';
-    void findCameraHelpGuide(path).then((g) => {
-      if (live) setHelpGuide(g);
+    void findCameraHelpGuides(path).then((g) => {
+      if (live) setHelpGuides(g);
     });
     return () => {
       live = false;
@@ -101,6 +102,8 @@ export function CameraBlockedGuide({
     if (consumeCameraUserAction(testIdPrefix)) headingRef.current?.focus();
   }, [testIdPrefix]);
 
+  // The video follows the device whose steps are shown (so "Show iPhone steps" also switches to the iPhone video).
+  const helpGuide = useMemo(() => pickCameraHelpGuide(helpGuides, os), [helpGuides, os]);
   const shownHint: CameraBlockHint = os === env.os ? hint : 'unknown';
   const guide = useMemo(() => cameraGuide(envForOs(env, os), shownHint, actionLabel), [env, os, shownHint, actionLabel]);
   // The detected device first; on a computer, the phones are the useful alternatives.
@@ -155,6 +158,7 @@ export function CameraBlockedGuide({
           </button>
           {showVideo && (
             <video
+              key={helpGuide.videoUrl}
               data-testid={t('guide-video-player')}
               src={helpGuide.videoUrl}
               controls

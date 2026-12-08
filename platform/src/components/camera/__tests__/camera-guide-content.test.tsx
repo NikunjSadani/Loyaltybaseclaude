@@ -19,7 +19,7 @@ import {
   readCameraBlockHint,
   type CameraGuideEnv,
 } from '@/lib/camera-guide';
-import { isCameraHelpTitle } from '@/lib/camera-help-guide';
+import { isCameraHelpTitle, isIphoneCameraHelpTitle, pickCameraHelpGuide } from '@/lib/camera-help-guide';
 
 const ANDROID: CameraGuideEnv = { os: 'android', browser: 'chrome', installed: false, inApp: false };
 const text = (g: ReturnType<typeof cameraGuide>) =>
@@ -112,8 +112,29 @@ describe('cameraGuide content', () => {
 
   it('isCameraHelpTitle matches the seeded "Allow camera access" title only', () => {
     expect(isCameraHelpTitle('Allow camera access')).toBe(true);
+    expect(isCameraHelpTitle('Allow camera access (Android)')).toBe(true);
+    expect(isCameraHelpTitle('Allow camera access (iPhone)')).toBe(true);
     expect(isCameraHelpTitle('Allow location')).toBe(false);
     expect(isCameraHelpTitle('Scan a UPI QR')).toBe(false);
+  });
+
+  it('isIphoneCameraHelpTitle: only camera guides tagged iPhone / iPad / iOS', () => {
+    expect(isIphoneCameraHelpTitle('Allow camera access (iPhone)')).toBe(true);
+    expect(isIphoneCameraHelpTitle('Allow camera access – iPad')).toBe(true);
+    expect(isIphoneCameraHelpTitle('Allow camera access (Android)')).toBe(false);
+    expect(isIphoneCameraHelpTitle('Allow camera access')).toBe(false);
+    expect(isIphoneCameraHelpTitle('Install the app on iPhone')).toBe(false); // not a camera guide
+  });
+
+  it('pickCameraHelpGuide: iPhone → iPhone guide, others → the non-iPhone guide, either falls back to the only one', () => {
+    const ios = { title: 'Allow camera access (iPhone)' };
+    const and = { title: 'Allow camera access (Android)' };
+    expect(pickCameraHelpGuide([and, ios], 'iphone')).toBe(ios);
+    expect(pickCameraHelpGuide([ios, and], 'android')).toBe(and);
+    expect(pickCameraHelpGuide([ios, and], 'computer')).toBe(and);
+    expect(pickCameraHelpGuide([and], 'iphone')).toBe(and);
+    expect(pickCameraHelpGuide([ios], 'android')).toBe(ios);
+    expect(pickCameraHelpGuide([], 'iphone')).toBeNull();
   });
 });
 
@@ -136,6 +157,46 @@ describe('"Watch how (video)" — runtime Help & videos lookup', () => {
     expect(btn.tagName).toBe('BUTTON'); // not a link away from the unsaved form
     fireEvent.click(btn);
     expect(screen.getByTestId('g-guide-video-player').getAttribute('src')).toBe('/api/help/media?token=cam');
+  });
+
+  it('two versions: iPhone plays the (iPhone) video, Android the (Android) one — ONE lookup; "Show … steps" switches the video', async () => {
+    window.history.replaceState({}, '', '/sales/visibility');
+    const rows = [
+      { id: 'a', title: 'Allow camera access (Android)', videoUrl: '/api/help/media?token=android', steps: [] },
+      { id: 'i', title: 'Allow camera access (iPhone)', videoUrl: '/api/help/media?token=iphone', steps: [] },
+    ];
+    const fetchMock = topics(rows);
+    vi.stubGlobal('fetch', fetchMock);
+    render(<CameraBlockedGuide env={{ os: 'iphone', browser: 'safari', installed: false, inApp: false }} hint="unknown" onRetry={() => {}} testIdPrefix="g" />);
+    await flush();
+    fireEvent.click(screen.getByTestId('g-guide-video'));
+    expect(screen.getByTestId('g-guide-video-player').getAttribute('src')).toBe('/api/help/media?token=iphone');
+    fireEvent.click(screen.getByTestId('g-guide-os-android'));
+    expect(screen.getByTestId('g-guide-video-player').getAttribute('src')).toBe('/api/help/media?token=android');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    cleanup();
+
+    const fetch2 = topics(rows);
+    vi.stubGlobal('fetch', fetch2);
+    render(<CameraBlockedGuide env={ANDROID} hint="unknown" onRetry={() => {}} testIdPrefix="g" />);
+    await flush();
+    fireEvent.click(screen.getByTestId('g-guide-video'));
+    expect(screen.getByTestId('g-guide-video-player').getAttribute('src')).toBe('/api/help/media?token=android');
+  });
+
+  it('only one version with a video → every device gets it (the iPhone version without a video is ignored)', async () => {
+    window.history.replaceState({}, '', '/sales/visibility');
+    vi.stubGlobal(
+      'fetch',
+      topics([
+        { id: 'a', title: 'Allow camera access', videoUrl: '/api/help/media?token=only', steps: [] },
+        { id: 'i', title: 'Allow camera access (iPhone)', videoUrl: null, steps: [] },
+      ]),
+    );
+    render(<CameraBlockedGuide env={{ os: 'iphone', browser: 'safari', installed: false, inApp: false }} hint="unknown" onRetry={() => {}} testIdPrefix="g" />);
+    await flush();
+    fireEvent.click(screen.getByTestId('g-guide-video'));
+    expect(screen.getByTestId('g-guide-video-player').getAttribute('src')).toBe('/api/help/media?token=only');
   });
 
   it('partner app looks up the PARTNER guides', async () => {

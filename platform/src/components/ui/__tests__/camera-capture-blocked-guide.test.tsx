@@ -206,10 +206,24 @@ describe('CameraCapture — blocked-camera guide', () => {
     expect(screen.getByTestId('cam-guide-level-phone').textContent).toContain('quick settings) and make sure “Camera access” is on');
   });
 
-  it('busy message mentions the quick-settings Camera access switch', async () => {
+  it('busy message mentions the quick-settings Camera access switch (Android only)', async () => {
     getUserMedia.mockRejectedValue(domErr('NotReadableError'));
     await openAndFail();
     expect(screen.getByTestId('cam-error').textContent).toContain('“Camera access” switch in quick settings is off');
+  });
+
+  it('busy message on iPhone / computer has NO quick-settings switch (there is none there)', async () => {
+    for (const ua of [IPHONE_SAFARI, IPHONE_CHROME, 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36']) {
+      setUA(ua);
+      getUserMedia.mockRejectedValue(domErr('NotReadableError'));
+      await openAndFail();
+      const msg = screen.getByTestId('cam-error').textContent!;
+      expect(msg).toContain('The camera is in use by another photo or app');
+      expect(msg).toContain('close the other app');
+      expect(msg).not.toContain('quick settings');
+      expect(msg).not.toContain('Camera access');
+      cleanup();
+    }
   });
 
   it('no Help & videos guide outside the sales/partner apps → no "Watch how (video)"', async () => {
