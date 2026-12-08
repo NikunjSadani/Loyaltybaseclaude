@@ -39,8 +39,10 @@ import { NOT_INTERESTED_IN_FLIGHT_STATUSES } from '../kyc/kyc-not-interested.con
 import {
   govRegistrationFromDocs,
   isGovRegistrationEnabled,
+  isGovRegType,
   type GovRegistrationDocType,
 } from '../common/gov-registration';
+import { hasReKycFlags, reKycTextIssues, type ReKycFlags } from '../common/rekyc-fields';
 import { loadGovRegistrationDocs } from '../kyc/gov-registration-scope';
 import { govRegAcceptedSubmissionWhere } from '../kyc/gov-registration-uniqueness';
 
@@ -2961,6 +2963,76 @@ export class SalesService {
       }
     }
 
+    // RE-KYC "nothing on file" (owner-approved platform-wide 2026-12-07): the document types on the SAME previous
+    // submission the server carries forward from (the partner's latest — KycService.create), surfaced as
+    // existingKyc.onFileDocTypes for FIELD-FLAGGED re-KYC rows only. The wizard makes an unflagged document slot with
+    // nothing on file EDITABLE (common/rekyc-fields isDocSlotMissingOnFile) instead of locking an empty required slot.
+    // Flag-ON registration documents follow their own source (the ACCEPTED prior, as planGovRegistration does).
+    // A read failure marks the rows `onFileUnavailable: true` → the wizard BLOCKS with Retry (never a silent guess).
+    let onFileUnavailable = false;
+    const flaggedReEntryPartners = filtered
+      .map((a) => a.outlet!)
+      .filter((o) => !!o.partner && hasReKycFlags(o.reKycFlags as ReKycFlags))
+      .map((o) => o.partner!);
+    let onFileByPartner: Map<string, string[]> | null = null;
+    if (flaggedReEntryPartners.length > 0) {
+      try {
+        // The SAME "on file" submission KycService.loadOnFileSubmission picks: last ACCEPTED, else latest ROUTED
+        // (non-DRAFT), else the latest — an abandoned OTP draft never counts as on file.
+        const pids = flaggedReEntryPartners.map((p) => p.id);
+        const orderBy = [{ createdAt: 'desc' as const }, { id: 'desc' as const }];
+        const accepted =
+          (await this.prisma.kycSubmission.findMany({
+            where: { partnerId: { in: pids }, ...govRegAcceptedSubmissionWhere() },
+            orderBy,
+            select: { id: true, partnerId: true },
+          })) ?? [];
+        const routed =
+          (await this.prisma.kycSubmission.findMany({
+            where: { partnerId: { in: pids }, status: { not: 'DRAFT' } },
+            orderBy,
+            select: { id: true, partnerId: true },
+          })) ?? [];
+        const sourceByPartner = new Map<string, string>();
+        for (const s of [...accepted, ...routed]) {
+          if (s.partnerId && !sourceByPartner.has(s.partnerId)) sourceByPartner.set(s.partnerId, s.id);
+        }
+        for (const p of flaggedReEntryPartners) {
+          const latestId = p.kycSubmissions[0]?.id;
+          if (!sourceByPartner.has(p.id) && latestId) sourceByPartner.set(p.id, latestId);
+        }
+        const sourceIds = [...new Set(sourceByPartner.values())];
+        const rows = sourceIds.length
+          ? await this.prisma.kycDocument.findMany({
+              where: { kycSubmissionId: { in: sourceIds }, documentType: { not: 'SIGNATURE' } },
+              select: { kycSubmissionId: true, documentType: true },
+            })
+          : [];
+        const bySubmission = new Map<string, Set<string>>();
+        for (const r of rows ?? []) {
+          const s = bySubmission.get(r.kycSubmissionId) ?? new Set<string>();
+          s.add(r.documentType);
+          bySubmission.set(r.kycSubmissionId, s);
+        }
+        onFileByPartner = new Map();
+        for (const p of flaggedReEntryPartners) {
+          const types = new Set(bySubmission.get(sourceByPartner.get(p.id) ?? '') ?? []);
+          if (govRegOn && govRegDocsBySubmission) {
+            for (const t of [...types]) if (isGovRegType(t)) types.delete(t);
+            const sourceId = govRegSourceSubmission?.get(p.id);
+            for (const d of (sourceId ? govRegDocsBySubmission.get(sourceId) : undefined) ?? []) {
+              if (isGovRegType(d.documentType)) types.add(d.documentType);
+            }
+          }
+          onFileByPartner.set(p.id, [...types].sort());
+        }
+      } catch (err) {
+        this.logger.warn(`re-KYC on-file documents unavailable: ${(err as Error)?.message ?? err}`);
+        onFileByPartner = null;
+        onFileUnavailable = true;
+      }
+    }
+
     return (
       filtered
         .map((a) => {
@@ -3034,6 +3106,26 @@ export class SalesService {
                   // Flag-ON tenants only: the latest submission's registration document ({type, number, name}, FULL
                   // values like gstNumber here); none + a GSTIN → GST Certificate; none + no GSTIN → null (legacy).
                   ...(govRegUnavailable ? { govRegistrationUnavailable: true as const } : {}),
+                  // Field-flagged re-KYC only: the document types on file (see onFileByPartner above); a failed read
+                  // → onFileUnavailable (the wizard blocks with Retry, like govRegistrationUnavailable).
+                  ...(onFileByPartner?.has(partner.id) ? { onFileDocTypes: onFileByPartner.get(partner.id)! } : {}),
+                  ...(onFileUnavailable && hasReKycFlags(outlet.reKycFlags as ReKycFlags)
+                    ? { onFileUnavailable: true as const }
+                    : {}),
+                  // Field-flagged re-KYC only: required text fields EMPTY / INVALID on file, judged HERE from exactly
+                  // the columns KycService.create() pins (partnerName ← partner.ownerName, address ← addressLine1,
+                  // city / state / pincode ← the outlet) — the wizard uses this verbatim, never re-judges.
+                  ...(hasReKycFlags(outlet.reKycFlags as ReKycFlags)
+                    ? {
+                        onFileTextIssues: reKycTextIssues(outlet.reKycFlags as ReKycFlags, {
+                          partnerName: partner.ownerName,
+                          address: outlet.addressLine1,
+                          city: outlet.city,
+                          state: outlet.state,
+                          pincode: outlet.pincode,
+                        }),
+                      }
+                    : {}),
                   ...(govRegDocsBySubmission
                     ? {
                         // { type, number, name, priorGstness } — legacy (no prior registration doc AND no GSTIN) →

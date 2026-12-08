@@ -19,7 +19,7 @@ import {
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
-import { KycService } from './kyc.service';
+import { KycService, reKycNotOnFileFromHistory } from './kyc.service';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -1579,6 +1579,8 @@ describe('KycService', () => {
           bankName: 'HDFC',
           accountNumber: '50100',
           ifscCode: 'HDFC0001',
+          // new bank account on a re-KYC → a new cheque must ride along (money path), so the dup guard is reached
+          documents: [{ type: 'CANCELLED_CHEQUE', fileKey: 'kyc/deoleo/2026-12/new-cheque.pdf' }],
         } as never),
       ).rejects.toBeInstanceOf(BadRequestException);
       // The dup guard keys on the resolved OUTLET partner, not the rep.
@@ -2049,6 +2051,9 @@ describe('KycService', () => {
       city: 'X',
       state: 'Y',
       pincode: '110011',
+      // A NEW cancelled cheque rides along: a re-KYC that changes the bank account must carry one (money path —
+      // REKYC_NEW_CHEQUE_MESSAGE). UPI submissions drop it; the dedicated cheque tests override `documents`.
+      documents: [{ type: 'CANCELLED_CHEQUE', fileKey: 'kyc/deoleo/2026-12/new-cheque.pdf' }],
     };
     const bankFields = { bankName: 'HDFC', accountNumber: '50100', ifscCode: 'HDFC0001' };
 
@@ -2379,18 +2384,20 @@ describe('KycService', () => {
       for (const k of PAYOUT_KEYS) expect(proposed[k]).toBeUndefined();
     });
 
-    it('R4b: bankName-only flag (bank partner, bank mode) → IN-RAIL edit: only bankName staged, no rail/mode/clear', async () => {
+    // PAYMENT GROUP (owner-approved 2026-12-07): ANY payout flag opens the WHOLE payment section — every bank field,
+    // the UPI ID and the method (within the permitted rails). The R4b/R4c/R4d/FIX 2 cases below used to assert a
+    // single-field (IN-RAIL) edit; they now assert the whole-rail behaviour.
+    it('R4b→GROUP: bankName-only flag (bank partner, bank mode) → the whole bank rail is editable and staged', async () => {
       primeReKyc({ bankName: true }, { bankName: 'Old Bank', bankAccountHolder: 'H', bankAccountNumber: '123', ifscCode: 'IFSC0001' }, 'BANK');
       await service.create(so, {
-        ...dtoBase, bankName: 'New Bank', accountNumber: '123', ifscCode: 'IFSC0001', paymentMode: 'bank',
+        ...dtoBase, bankName: 'New Bank', accountNumber: '456', ifscCode: 'IFSC0002', paymentMode: 'bank',
       } as never);
-      const proposed = stagedProposal();
-      expect(proposed.bankName).toBe('New Bank');
-      // Locked routing fields are never echoed back; no switch → no payoutRail / paymentMode.
-      for (const k of PAYOUT_KEYS.filter((x) => x !== 'bankName')) expect(proposed[k]).toBeUndefined();
+      expect(stagedProposal()).toMatchObject({
+        bankName: 'New Bank', bankAccountNumber: '456', ifscCode: 'IFSC0002', payoutRail: 'bank', paymentMode: 'bank',
+      });
     });
 
-    it('R4b: bankName-only flag on a BOTH-rails partner + paymentMode bank → accepted, no clear, no switch', async () => {
+    it('R4b→GROUP: bankName-only flag on a BOTH-rails partner + bank → rail switch staged; approval REMOVES the UPI (notice)', async () => {
       mockUpiEnabled = true;
       primeReKyc(
         { bankName: true },
@@ -2401,49 +2408,80 @@ describe('KycService', () => {
       } as never);
       expect(res).toMatchObject({ submissionId: 'sub-1' });
       const proposed = stagedProposal();
-      expect(proposed.bankName).toBe('New Bank');
-      expect(proposed.payoutRail).toBeUndefined(); // → approval clears NOTHING (UPI kept)
-      expect(proposed.paymentMode).toBeUndefined(); // → mode NOT switched
+      expect(proposed).toMatchObject({ bankName: 'New Bank', payoutRail: 'bank', paymentMode: 'bank' });
       expect(proposed.upiId).toBeUndefined();
+      // The reviewer "removed rail" notice keys on these clears (getOne removedRail) — still fires on the switch.
+      const { effectiveProposedPayout } = jest.requireActual('../common/payout-rail.helper');
+      expect(effectiveProposedPayout(proposed, { bankName: true }, { upiId: 'shop@upi' }).clears).toEqual({ upiId: null, upiCaptureMethod: null });
     });
 
-    it('R4b: bankName-only flag on a UPI-only partner + paymentMode bank → bank UNREACHABLE → live UPI kept, nothing staged (no 400)', async () => {
+    it('R4b→GROUP: bankName-only flag on a UPI-only partner + bank with no account → 400 the rep CAN fix (fields editable)', async () => {
       mockUpiEnabled = true;
       primeReKyc({ bankName: true }, { upiId: 'shop@upi' });
-      const res = await service.create(so, { ...dtoBase, bankName: 'New Bank', paymentMode: 'bank' } as never);
-      expect(res).toMatchObject({ submissionId: 'sub-1' });
-      for (const k of PAYOUT_KEYS) expect(stagedProposal()[k]).toBeUndefined(); // never strips the UPI
+      await expect(service.create(so, { ...dtoBase, bankName: 'New Bank', paymentMode: 'bank' } as never)).rejects.toThrow(
+        'Enter both account number and IFSC',
+      );
+      expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
     });
 
-    it('R4b: flagged accountNumber ONLY (IFSC locked, none stored) on a UPI-only partner + bank → falls back to the live UPI (no 400)', async () => {
+    it('GROUP: single ifscCode flag on a UPI partner → the rep may switch to bank (whole bank rail staged)', async () => {
       mockUpiEnabled = true;
-      primeReKyc({ accountNumber: true }, { upiId: 'shop@upi' });
-      const res = await service.create(so, {
-        ...dtoBase, accountNumber: '50100', ifscCode: 'HDFC0001', paymentMode: 'bank',
+      primeReKyc({ ifscCode: true }, { upiId: 'shop@upi' });
+      await service.create(so, {
+        ...dtoBase, bankName: 'HDFC', accountHolderName: 'H', accountNumber: '50100', ifscCode: 'HDFC0001', paymentMode: 'bank',
       } as never);
-      expect(res).toMatchObject({ submissionId: 'sub-1' });
+      expect(stagedProposal()).toMatchObject({
+        payoutRail: 'bank', paymentMode: 'bank', bankName: 'HDFC', bankAccountNumber: '50100', ifscCode: 'HDFC0001',
+      });
+    });
+
+    it('GROUP: single ifscCode flag on a BANK partner → the rep may switch to UPI', async () => {
+      mockUpiEnabled = true;
+      mockUpiManualEntry = true;
+      primeReKyc({ ifscCode: true }, { bankName: 'B', bankAccountNumber: '111', ifscCode: 'HDFC0001' });
+      await service.create(so, { ...dtoBase, paymentMode: 'upi', upiId: 'new@upi', upiCaptureMethod: 'MANUAL' } as never);
+      const proposed = stagedProposal();
+      expect(proposed).toMatchObject({ payoutRail: 'upi', paymentMode: 'upi', upiId: 'new@upi' });
+      const { effectiveProposedPayout } = jest.requireActual('../common/payout-rail.helper');
+      expect(effectiveProposedPayout(proposed, { ifscCode: true }).clears).toMatchObject({ bankAccountNumber: null, ifscCode: null });
+    });
+
+    it('GROUP: NO payout flag (ownerPhoto only) → every payout field stays PINNED (nothing staged)', async () => {
+      mockUpiEnabled = true;
+      primeReKyc({ ownerPhoto: true }, { bankName: 'B', bankAccountNumber: '111', ifscCode: 'HDFC0001' });
+      await service.create(so, {
+        ...dtoBase, bankName: 'Tampered', accountNumber: '999', ifscCode: 'SBIN0009', paymentMode: 'bank',
+      } as never);
       for (const k of PAYOUT_KEYS) expect(stagedProposal()[k]).toBeUndefined();
     });
 
-    it('R4b: flagged accountNumber ONLY on a BANK partner → only the account staged; payoutRail=bank (rep set C routing)', async () => {
-      primeReKyc({ accountNumber: true }, { bankName: 'B', bankAccountNumber: '111', ifscCode: 'HDFC0001' });
+    it('R4b→GROUP: flagged accountNumber on a UPI-only partner + bank with account + IFSC → bank rail staged', async () => {
+      mockUpiEnabled = true;
+      primeReKyc({ accountNumber: true }, { upiId: 'shop@upi' });
       await service.create(so, {
-        ...dtoBase, bankName: 'B', accountNumber: '222', ifscCode: 'HDFC0001', paymentMode: 'bank',
+        ...dtoBase, accountNumber: '50100', ifscCode: 'HDFC0001', paymentMode: 'bank',
       } as never);
-      const proposed = stagedProposal();
-      expect(proposed).toMatchObject({ bankAccountNumber: '222', payoutRail: 'bank', paymentMode: 'bank' });
-      // locked fields are never echoed back
-      for (const k of ['ifscCode', 'bankName', 'upiId']) expect(proposed[k]).toBeUndefined();
+      expect(stagedProposal()).toMatchObject({ payoutRail: 'bank', bankAccountNumber: '50100', ifscCode: 'HDFC0001' });
     });
 
-    it('FIX 2: a staged bank rail completed by a LOCKED IFSC records the carried IFSC in payoutCarried (not as ifscCode)', async () => {
+    it('R4b→GROUP: flagged accountNumber on a BANK partner → account, IFSC and bank name are all rep-provided and staged', async () => {
+      primeReKyc({ accountNumber: true }, { bankName: 'B', bankAccountNumber: '111', ifscCode: 'HDFC0001' });
+      await service.create(so, {
+        ...dtoBase, bankName: 'B2', accountNumber: '222', ifscCode: 'HDFC0002', paymentMode: 'bank',
+      } as never);
+      expect(stagedProposal()).toMatchObject({
+        bankName: 'B2', bankAccountNumber: '222', ifscCode: 'HDFC0002', payoutRail: 'bank', paymentMode: 'bank',
+      });
+    });
+
+    it('FIX 2 (group): any payout flag makes the IFSC rep-provided → staged as ifscCode, nothing carried', async () => {
       primeReKyc({ accountNumber: true }, { bankName: 'B', bankAccountNumber: '111', ifscCode: 'HDFC0001' });
       await service.create(so, {
         ...dtoBase, bankName: 'B', accountNumber: '222', ifscCode: 'HDFC0001', paymentMode: 'bank',
       } as never);
       const proposed = stagedProposal();
-      expect(proposed.payoutCarried).toEqual({ ifscCode: 'HDFC0001' });
-      expect(proposed.ifscCode).toBeUndefined(); // still never a writable/staged value
+      expect(proposed.payoutCarried).toBeUndefined();
+      expect(proposed.ifscCode).toBe('HDFC0001');
     });
 
     it('FIX 2: both routing fields rep-entered → nothing carried (no payoutCarried key)', async () => {
@@ -2464,11 +2502,9 @@ describe('KycService', () => {
       expect(stagedProposal().payoutCarried).toBeUndefined();
     });
 
-    it('R4c: flagged accountNumber ONLY on a partner with NO IFSC → bank unreachable, no live rail → 201, nothing staged', async () => {
+    it('R4c→GROUP: flagged accountNumber on a partner with NO IFSC, IFSC not sent → 400 naming the IFSC (now editable)', async () => {
       primeReKyc({ accountNumber: true }, { bankAccountNumber: '111', ifscCode: null });
-      const res = await service.create(so, { ...dtoBase, accountNumber: '222', paymentMode: 'bank' } as never);
-      expect(res).toMatchObject({ submissionId: 'sub-1' });
-      for (const k of PAYOUT_KEYS) expect(stagedProposal()[k]).toBeUndefined();
+      await expect(service.create(so, { ...dtoBase, accountNumber: '222', paymentMode: 'bank' } as never)).rejects.toThrow('Enter the IFSC');
     });
 
     it('R4a/R4c: blanket re-KYC choosing bank with an account number but NO IFSC → 400 naming only the IFSC', async () => {
@@ -2505,10 +2541,10 @@ describe('KycService', () => {
       } as never);
       const proposed = stagedProposal();
       expect(proposed).toMatchObject({ payoutRail: 'bank', paymentMode: 'bank', bankAccountNumber: '50100', ifscCode: 'HDFC0001' });
-      expect(proposed.bankName).toBeUndefined(); // locked → never echoed
+      expect(proposed.bankName).toBe('Stale Bank'); // payment group open → bank name editable and staged
     });
 
-    it('R4d: flagged upiId + bankName, rep keeps bank → the other rail\'s flag is IGNORED (no 400); only bankName staged, no rail', async () => {
+    it('R4d→GROUP: flagged upiId + bankName, rep keeps bank → no 400 for the empty UPI; the bank rail is staged, UPI untouched', async () => {
       mockUpiEnabled = true;
       primeReKyc(
         { upiId: true, bankName: true },
@@ -2519,8 +2555,8 @@ describe('KycService', () => {
       } as never);
       expect(res).toMatchObject({ submissionId: 'sub-1' });
       const proposed = stagedProposal();
-      expect(proposed.bankName).toBe('New B');
-      for (const k of PAYOUT_KEYS.filter((x) => x !== 'bankName')) expect(proposed[k]).toBeUndefined();
+      expect(proposed).toMatchObject({ bankName: 'New B', payoutRail: 'bank', paymentMode: 'bank' });
+      expect(proposed.upiId).toBeUndefined();
     });
 
     it('R4e: mode PINNED by the outlet mandate (no paymentMode in the body) still stages paymentMode = the rail', async () => {
@@ -2598,7 +2634,7 @@ describe('KycService', () => {
     });
 
     // ── Re-KYC rail rules: "the server never rejects for something the rep cannot fix" ──────────
-    it('DEOLEO: UPI off, mandate BANK, live bank, upiId flagged → 201, nothing staged, nothing cleared', async () => {
+    it('DEOLEO→GROUP: UPI off, mandate BANK, live bank, upiId flagged → 201; the (unchanged) bank rail is re-confirmed, no UPI staged', async () => {
       mockUpiEnabled = false;
       primeReKyc(
         { upiId: true },
@@ -2611,9 +2647,8 @@ describe('KycService', () => {
       } as never);
       expect(res).toMatchObject({ submissionId: 'sub-1' });
       const proposed = stagedProposal();
-      for (const k of PAYOUT_KEYS) expect(proposed[k]).toBeUndefined();
-      const { effectiveProposedPayout } = jest.requireActual('../common/payout-rail.helper');
-      expect(effectiveProposedPayout(proposed, { upiId: true }, { bankAccountNumber: '111', ifscCode: 'HDFC0001' }).clears).toEqual({});
+      expect(proposed).toMatchObject({ payoutRail: 'bank', bankAccountNumber: '111', ifscCode: 'HDFC0001' });
+      expect(proposed.upiId).toBeUndefined(); // UPI is off for the tenant → never staged
     });
 
     it('RE-KYC TABLE: every flag combo × live rail × tenant UPI × mandate — no 400 the rep cannot fix', async () => {
@@ -2840,6 +2875,7 @@ describe('KycService', () => {
     const primeReentry = (
       reKycFlags: Record<string, unknown> | null,
       priorDocs: Array<Record<string, unknown>> | null = null,
+      outletOverride: Record<string, unknown> = {},
     ) => {
       mockPrisma.outlet.findFirst.mockResolvedValueOnce({
         id: 'outlet-1',
@@ -2854,6 +2890,7 @@ describe('KycService', () => {
         city: 'Mumbai',
         state: 'Maharashtra',
         pincode: '400058',
+        ...outletOverride,
       });
       // assertPhoneAvailable: partner-clash null + employee-clash null → available.
       mockPrisma.channelPartner.findFirst.mockResolvedValueOnce(null);
@@ -2960,16 +2997,255 @@ describe('KycService', () => {
       expect(persistedDocTypes()).toContain('GST_CERTIFICATE');
     });
 
-    it('an INCOMING document of a NON-flagged type is IGNORED (not trusted from the payload)', async () => {
-      // Only the mobile number is flagged (a text field) → NO document type is allowed, and
-      // no prior submission is mocked → nothing to carry forward → no doc persisted.
-      primeReentry({ mobileNumber: true });
+    it('an INCOMING document of a NON-flagged type whose slot HAS a document on file is IGNORED (prior carried)', async () => {
+      // Only the mobile number is flagged (a text field) → the GST certificate slot is locked because the
+      // prior submission HOLDS one: the crafted upload is ignored and the PRIOR certificate is carried forward.
+      primeReentry({ mobileNumber: true }, [
+        { documentType: 'GST_CERTIFICATE', fileUrl: 'u0', fileKey: 'kyc/deoleo/PRIOR/gst.pdf', fileName: 'g.pdf', mimeType: 'application/pdf', fileSizeBytes: 9 },
+      ]);
       await service.create(so, {
         ...baseDto,
         documents: [{ type: 'GST_CERTIFICATE', fileKey: 'kyc/deoleo/2026-06/uuid.pdf' }],
       } as never);
-      expect(persistedDocTypes()).not.toContain('GST_CERTIFICATE');
-      expect(mockPrisma.kycDocument.create).not.toHaveBeenCalled();
+      const gst = mockPrisma.kycDocument.create.mock.calls.map((c) => c[0].data).filter((d) => d.documentType === 'GST_CERTIFICATE');
+      expect(gst).toHaveLength(1);
+      expect(gst[0].fileKey).toBe('kyc/deoleo/PRIOR/gst.pdf');
+    });
+
+    it('NOTHING ON FILE: an unflagged document slot with no prior document ACCEPTS the upload (imported outlet)', async () => {
+      // Owner-proven Bajaj shape (outlet 50207610): bank fields flagged; the imported prior holds a GST certificate
+      // + store board photo but NO owner photo (SELFIE), NO address proof, NO cancelled cheque.
+      primeReentry(
+        { bankName: true, accountHolderName: true, accountNumber: true, ifscCode: true, upiId: true },
+        [
+          { documentType: 'GST_CERTIFICATE', fileUrl: 'u0', fileKey: 'kyc/deoleo/PRIOR/gst.pdf', fileName: 'g.pdf', mimeType: 'application/pdf', fileSizeBytes: 9 },
+          { documentType: 'STORE_BOARD_PHOTO', fileUrl: 'u2', fileKey: 'kyc/deoleo/PRIOR/board.jpg', fileName: 'b.jpg', mimeType: 'image/jpeg', fileSizeBytes: 20 },
+        ],
+      );
+      await service.create(so, {
+        ...baseDto,
+        documents: [
+          { type: 'SELFIE', fileKey: 'kyc/deoleo/2026-12/selfie.jpg' },
+          { type: 'SHOP_ESTABLISHMENT', fileKey: 'kyc/deoleo/2026-12/addr.pdf' },
+          { type: 'CANCELLED_CHEQUE', fileKey: 'kyc/deoleo/2026-12/cheque.pdf' },
+          // on file + unflagged → must NOT overwrite the prior ones
+          { type: 'GST_CERTIFICATE', fileKey: 'kyc/deoleo/2026-12/gst-TAMPERED.pdf' },
+          { type: 'STORE_BOARD_PHOTO', fileKey: 'kyc/deoleo/2026-12/board-TAMPERED.jpg' },
+        ],
+      } as never);
+      const calls = mockPrisma.kycDocument.create.mock.calls.map((c) => c[0].data);
+      const keysOf = (t: string) => calls.filter((d) => d.documentType === t).map((d) => d.fileKey);
+      expect(keysOf('SELFIE')).toEqual(['kyc/deoleo/2026-12/selfie.jpg']); // nothing on file → accepted
+      expect(keysOf('SHOP_ESTABLISHMENT')).toEqual(['kyc/deoleo/2026-12/addr.pdf']);
+      expect(keysOf('CANCELLED_CHEQUE')).toEqual(['kyc/deoleo/2026-12/cheque.pdf']);
+      expect(keysOf('GST_CERTIFICATE')).toEqual(['kyc/deoleo/PRIOR/gst.pdf']); // on file → carried, tamper ignored
+      expect(keysOf('STORE_BOARD_PHOTO')).toEqual(['kyc/deoleo/PRIOR/board.jpg']);
+    });
+
+    it('S2: docs captured in OPENED slots are tagged (metadata.openedBecause) and recorded on the DRAFT history row', async () => {
+      primeReentry({ bankName: true }, [
+        { documentType: 'GST_CERTIFICATE', fileUrl: 'u0', fileKey: 'kyc/deoleo/PRIOR/gst.pdf', fileName: 'g.pdf', mimeType: 'application/pdf', fileSizeBytes: 9 },
+      ], { pincode: '' });
+      await service.create(so, {
+        ...baseDto,
+        pincode: '400099',
+        documents: [{ type: 'SELFIE', fileKey: 'kyc/deoleo/2026-12/selfie.jpg' }],
+      } as never);
+      const created = mockPrisma.kycDocument.create.mock.calls.map((c) => c[0].data);
+      expect(created.find((d) => d.documentType === 'SELFIE')?.metadata).toEqual({ openedBecause: 'NOT_ON_FILE' });
+      expect(created.find((d) => d.documentType === 'GST_CERTIFICATE')?.metadata).toBeUndefined(); // carried, not opened
+      const hist = mockPrisma.kycStatusHistory.create.mock.calls[0][0].data;
+      expect(hist.metadata).toEqual({ reKycNotOnFile: { fields: ['pincode'], docTypes: ['SELFIE'] } });
+      expect(hist.notes).toContain('Newly captured (nothing was on file): Pincode, Owner photo');
+    });
+
+    it('S2 reviewer surface: getOne exposes reKycNotOnFile from the DRAFT history row (absent when none)', () => {
+      expect(
+        reKycNotOnFileFromHistory([
+          { metadata: { fastTrack: true } },
+          { metadata: { reKycNotOnFile: { fields: ['pincode'], docTypes: ['SELFIE', 7] } } },
+        ]),
+      ).toEqual({ reKycNotOnFile: { fields: ['pincode'], docTypes: ['SELFIE'] } });
+      expect(reKycNotOnFileFromHistory([{ metadata: null }])).toEqual({});
+      expect(reKycNotOnFileFromHistory(undefined)).toEqual({});
+    });
+
+    it('S2: nothing opened → the DRAFT history row is unchanged (no metadata)', async () => {
+      primeReentry({ gstCertificate: true }, [
+        { documentType: 'SELFIE', fileUrl: 'u', fileKey: 'k/s', fileName: null, mimeType: null, fileSizeBytes: null },
+        { documentType: 'SHOP_ESTABLISHMENT', fileUrl: 'u', fileKey: 'k/a', fileName: null, mimeType: null, fileSizeBytes: null },
+        { documentType: 'STORE_BOARD_PHOTO', fileUrl: 'u', fileKey: 'k/b', fileName: null, mimeType: null, fileSizeBytes: null },
+        { documentType: 'CANCELLED_CHEQUE', fileUrl: 'u', fileKey: 'k/c', fileName: null, mimeType: null, fileSizeBytes: null },
+        { documentType: 'SELF_DECLARATION', fileUrl: 'u', fileKey: 'k/d', fileName: null, mimeType: null, fileSizeBytes: null },
+      ]);
+      await service.create(so, { ...baseDto, documents: [{ type: 'GST_CERTIFICATE', fileKey: 'kyc/deoleo/2026-12/gst.pdf' }] } as never);
+      const hist = mockPrisma.kycStatusHistory.create.mock.calls[0][0].data;
+      expect(hist).not.toHaveProperty('metadata');
+      expect(hist.notes).toBe('Saved — awaiting outlet consent (OTP) before routing to the approver');
+    });
+
+    it('S2 stale list (docs): the wizard opened a slot but a document is NOW on file → 400 before any write (never a silent drop)', async () => {
+      primeReentry({ bankName: true }, [
+        { documentType: 'SELFIE', fileUrl: 'u', fileKey: 'kyc/deoleo/PRIOR/selfie.jpg', fileName: null, mimeType: null, fileSizeBytes: null },
+      ]);
+      await expect(
+        service.create(so, {
+          ...baseDto,
+          reKycOpenedDocTypes: ['SELFIE'],
+          documents: [{ type: 'SELFIE', fileKey: 'kyc/deoleo/2026-12/selfie-new.jpg' }],
+        } as never),
+      ).rejects.toThrow('Owner photo is already on file for this outlet');
+      expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
+    });
+
+    it('S1 stale list (text): the wizard opened a field but a valid value is NOW on file → 400 (never pinned silently)', async () => {
+      primeReentry({ bankName: true }); // stored pincode 400058 is valid
+      await expect(
+        service.create(so, { ...baseDto, pincode: '400099', reKycOpenedFields: ['pincode'] } as never),
+      ).rejects.toThrow('Pincode is already on file for this outlet');
+      expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
+    });
+
+    it('Option A: owner-photo-only flags → a missing cheque is NOT opened (upload ignored), even with a bank account on file', async () => {
+      primeReentry({ ownerPhoto: true }, [
+        { documentType: 'GST_CERTIFICATE', fileUrl: 'u', fileKey: 'kyc/deoleo/PRIOR/gst.pdf', fileName: null, mimeType: null, fileSizeBytes: null },
+      ]);
+      await service.create(so, {
+        ...baseDto,
+        documents: [{ type: 'SELFIE', fileKey: 'kyc/deoleo/2026-12/selfie.jpg' }, { type: 'CANCELLED_CHEQUE', fileKey: 'kyc/deoleo/2026-12/cheque.pdf' }],
+      } as never);
+      expect(persistedDocTypes()).toContain('SELFIE');
+      expect(persistedDocTypes()).not.toContain('CANCELLED_CHEQUE');
+    });
+
+    it('Option A + payment group: UPI-only flags + no cheque on file → the cheque IS accepted (payment group open)', async () => {
+      primeReentry({ upiId: true }, [
+        { documentType: 'SELFIE', fileUrl: 'u', fileKey: 'kyc/deoleo/PRIOR/selfie.jpg', fileName: null, mimeType: null, fileSizeBytes: null },
+      ]);
+      await service.create(so, {
+        ...baseDto,
+        documents: [{ type: 'CANCELLED_CHEQUE', fileKey: 'kyc/deoleo/2026-12/cheque.pdf' }],
+      } as never);
+      const cheque = mockPrisma.kycDocument.create.mock.calls.map((c) => c[0].data).find((d) => d.documentType === 'CANCELLED_CHEQUE');
+      expect(cheque).toMatchObject({ fileKey: 'kyc/deoleo/2026-12/cheque.pdf' });
+    });
+
+    it('payment group: a cheque opened only by ANOTHER payout flag keeps the PRIOR cheque when the rep sends none', async () => {
+      primeReentry({ upiId: true }, [
+        { documentType: 'CANCELLED_CHEQUE', fileUrl: 'u', fileKey: 'kyc/deoleo/PRIOR/cheque.pdf', fileName: null, mimeType: null, fileSizeBytes: null },
+      ]);
+      await service.create(so, { ...baseDto, documents: [] } as never);
+      const cheques = mockPrisma.kycDocument.create.mock.calls.map((c) => c[0].data).filter((d) => d.documentType === 'CANCELLED_CHEQUE');
+      expect(cheques.map((d) => d.fileKey)).toEqual(['kyc/deoleo/PRIOR/cheque.pdf']);
+    });
+
+    // ── M1 money path: the cheque on file verifies the OLD bank account ──
+    const PRIOR_CHEQUE = { documentType: 'CANCELLED_CHEQUE', fileUrl: 'u', fileKey: 'kyc/deoleo/PRIOR/cheque.pdf', fileName: null, mimeType: null, fileSizeBytes: null };
+
+    it('M1: bank account CHANGED with no new cheque → 400 before any write (an unchecked account can never reach approval)', async () => {
+      primeReentry({ accountNumber: true }, [PRIOR_CHEQUE]);
+      await expect(
+        service.create(so, { ...baseDto, accountNumber: '99887766', paymentMode: 'bank', documents: [] } as never),
+      ).rejects.toThrow('Upload a cancelled cheque for the new bank account');
+      expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
+      expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('M1: bank account CHANGED but the OLD cheque re-sent (prefilled fileKey) → still 400', async () => {
+      primeReentry({ ifscCode: true }, [PRIOR_CHEQUE]);
+      await expect(
+        service.create(so, {
+          ...baseDto, ifscCode: 'ICIC0000001', paymentMode: 'bank',
+          documents: [{ type: 'CANCELLED_CHEQUE', fileKey: 'kyc/deoleo/PRIOR/cheque.pdf' }],
+        } as never),
+      ).rejects.toThrow('Upload a cancelled cheque for the new bank account');
+    });
+
+    it('M1: bank account CHANGED with a NEW cheque → accepted; the old cheque is not carried', async () => {
+      primeReentry({ accountNumber: true }, [PRIOR_CHEQUE]);
+      await service.create(so, {
+        ...baseDto, accountNumber: '99887766', paymentMode: 'bank',
+        documents: [{ type: 'CANCELLED_CHEQUE', fileKey: 'kyc/deoleo/2026-12/new-cheque.pdf' }],
+      } as never);
+      const keys = mockPrisma.kycDocument.create.mock.calls.map((c) => c[0].data).filter((d) => d.documentType === 'CANCELLED_CHEQUE').map((d) => d.fileKey);
+      expect(keys).toEqual(['kyc/deoleo/2026-12/new-cheque.pdf']);
+    });
+
+    it('M1: payment group open, bank account UNCHANGED, no cheque sent → the cheque on file is kept', async () => {
+      primeReentry({ bankName: true }, [PRIOR_CHEQUE]);
+      await service.create(so, { ...baseDto, bankName: 'HDFC Bank Ltd', paymentMode: 'bank', documents: [] } as never);
+      const keys = mockPrisma.kycDocument.create.mock.calls.map((c) => c[0].data).filter((d) => d.documentType === 'CANCELLED_CHEQUE').map((d) => d.fileKey);
+      expect(keys).toEqual(['kyc/deoleo/PRIOR/cheque.pdf']);
+    });
+
+    it('M1: a UPI submission never carries (or stores) a cheque — the bank rail is cleared at approval', async () => {
+      mockUpiEnabled = true;
+      mockUpiManualEntry = true;
+      primeReentry({ upiId: true }, [PRIOR_CHEQUE], { requiredPaymentType: 'ANY' });
+      const { accountNumber: _a, ifscCode: _i, bankName: _b, accountHolderName: _h, ...noBank } = baseDto;
+      void _a; void _i; void _b; void _h;
+      await service.create(so, {
+        ...noBank, paymentMode: 'upi', upiId: 'new@upi', upiCaptureMethod: 'MANUAL',
+        documents: [{ type: 'CANCELLED_CHEQUE', fileKey: 'kyc/deoleo/PRIOR/cheque.pdf' }],
+      } as never);
+      expect(persistedDocTypes()).not.toContain('CANCELLED_CHEQUE');
+    });
+
+    it('N2: a carried document loses the "nothing on file" tag (it is no longer newly captured)', async () => {
+      primeReentry({ ownerPhoto: true }, [
+        { documentType: 'SHOP_ESTABLISHMENT', fileUrl: 'u', fileKey: 'k/addr', fileName: null, mimeType: null, fileSizeBytes: null, metadata: { openedBecause: 'NOT_ON_FILE', label: 'keep me' } },
+        { documentType: 'STORE_BOARD_PHOTO', fileUrl: 'u', fileKey: 'k/b', fileName: null, mimeType: null, fileSizeBytes: null, metadata: { openedBecause: 'NOT_ON_FILE' } },
+      ]);
+      await service.create(so, { ...baseDto, documents: [{ type: 'SELFIE', fileKey: 'kyc/deoleo/2026-12/s.jpg' }] } as never);
+      const byType = Object.fromEntries(mockPrisma.kycDocument.create.mock.calls.map((c) => [c[0].data.documentType, c[0].data]));
+      expect(byType['SHOP_ESTABLISHMENT'].metadata).toEqual({ label: 'keep me' });
+      expect(byType['STORE_BOARD_PHOTO'].metadata).toBeUndefined();
+    });
+
+    it('N3: "on file" is the last ACCEPTED submission — never an abandoned OTP draft', async () => {
+      primeReentry({ bankName: true }, null);
+      // replace the queued prior with a where-aware fake: accepted → a submission WITHOUT a selfie; the latest
+      // (abandoned draft) holds the selfie the rep captured on the first try.
+      mockPrisma.kycSubmission.findFirst.mockReset();
+      mockPrisma.kycSubmission.findFirst.mockImplementation(async (a: { where: Record<string, unknown> }) =>
+        'OR' in a.where
+          ? { id: 'accepted', documents: [{ documentType: 'STORE_BOARD_PHOTO', fileUrl: 'u', fileKey: 'k/b', fileName: null, mimeType: null, fileSizeBytes: null }] }
+          : { id: 'draft', documents: [{ documentType: 'SELFIE', fileUrl: 'u', fileKey: 'kyc/deoleo/DRAFT/s.jpg', fileName: null, mimeType: null, fileSizeBytes: null }] },
+      );
+      await service.create(so, { ...baseDto, documents: [{ type: 'SELFIE', fileKey: 'kyc/deoleo/DRAFT/s.jpg' }] } as never);
+      // the selfie slot is still "nothing on file" → re-tagged; the accepted board photo is carried
+      const hist = mockPrisma.kycStatusHistory.create.mock.calls[0][0].data;
+      expect(hist.metadata).toEqual({ reKycNotOnFile: { fields: [], docTypes: ['SELFIE'] } });
+      expect(persistedDocTypes()).toContain('STORE_BOARD_PHOTO');
+    });
+
+    it('payment group: the cheque flagged ITSELF → the prior cheque is NOT carried (the rep must supply a new one)', async () => {
+      primeReentry({ cancelledCheque: true }, [
+        { documentType: 'CANCELLED_CHEQUE', fileUrl: 'u', fileKey: 'kyc/deoleo/PRIOR/cheque.pdf', fileName: null, mimeType: null, fileSizeBytes: null },
+      ]);
+      await service.create(so, { ...baseDto, documents: [] } as never);
+      expect(persistedDocTypes()).not.toContain('CANCELLED_CHEQUE');
+    });
+
+    it('NOTHING ON FILE: a missing slot the rep does not upload is simply absent (nothing invented, nothing carried)', async () => {
+      primeReentry({ ownerPhoto: true }, [
+        { documentType: 'STORE_BOARD_PHOTO', fileUrl: 'u2', fileKey: 'kyc/deoleo/PRIOR/board.jpg', fileName: 'b.jpg', mimeType: 'image/jpeg', fileSizeBytes: 20 },
+      ]);
+      await service.create(so, {
+        ...baseDto,
+        documents: [{ type: 'SELFIE', fileKey: 'kyc/deoleo/2026-12/selfie.jpg' }],
+      } as never);
+      expect(persistedDocTypes().sort()).toEqual(['SELFIE', 'STORE_BOARD_PHOTO']);
+    });
+
+    it('NOTHING ON FILE (text): an unflagged required field EMPTY on file accepts the rep value; a valid one stays pinned', async () => {
+      // Imported-outlet shape: state blank + pincode null on file (city valid).
+      primeReentry({ bankName: true }, null, { state: '', pincode: null });
+      await service.create(so, { ...baseDto, state: 'Maharashtra', pincode: '400099', city: 'Tampered' } as never);
+      const data = partnerUpdateData();
+      expect(data.state).toBe('Maharashtra'); // empty on file → accepted
+      expect(data.pincode).toBe('400099'); // null on file → accepted
+      expect(data.city).toBe('Mumbai'); // valid on file → pinned
     });
 
     it('F2: NON-flagged docs are CARRIED FORWARD from the prior submission (not dropped, not trusted)', async () => {
@@ -2996,8 +3272,11 @@ describe('KycService', () => {
       expect(byType['SIGNATURE']).toBeUndefined();                              // signature is re-collected, never carried
     });
 
-    it('mixed docs with NO prior: flagged type kept, non-flagged incoming ignored', async () => {
-      primeReentry({ gstCertificate: true });
+    it('mixed docs with NO prior: flagged type kept, AND a non-flagged type with nothing on file accepted', async () => {
+      // The cheque is accepted because the upiId flag opens the whole PAYMENT GROUP (the cheque is group-flagged) —
+      // NOT via the "nothing on file" branch, which never fires for the cheque under Option A. The bank details are
+      // unchanged (dto = stored), so no new-cheque requirement applies.
+      primeReentry({ gstCertificate: true, upiId: true });
       await service.create(so, {
         ...baseDto,
         documents: [
@@ -3006,8 +3285,8 @@ describe('KycService', () => {
         ],
       } as never);
       const types = persistedDocTypes();
-      expect(types).toContain('GST_CERTIFICATE');       // flagged → kept
-      expect(types).not.toContain('CANCELLED_CHEQUE');  // non-flagged, no prior → nothing
+      expect(types).toContain('GST_CERTIFICATE');  // flagged → kept
+      expect(types).toContain('CANCELLED_CHEQUE'); // unflagged, nothing on file → accepted
     });
 
     it('no flags → all documents processed as today', async () => {
@@ -3043,6 +3322,8 @@ describe('KycService', () => {
       accountNumber: '50100',
       ifscCode: 'HDFC0001',
     };
+    // A re-KYC that sets a (new) bank account must carry a NEW cancelled cheque (money path).
+    const NEW_CHEQUE_DOC = { type: 'CANCELLED_CHEQUE', fileKey: 'kyc/deoleo/2026-12/new-cheque.pdf' };
     // The same submission WITHOUT the bank rail — a UPI-mode submission must not also carry bank
     // details (VPA safeguard: "Provide either UPI or bank details, not both").
     const { bankName: _bn, accountNumber: _an, ifscCode: _ifsc, ...groupedNoBank } = groupedDto;
@@ -3258,7 +3539,7 @@ describe('KycService', () => {
       primeGroupedReKycCreate('GROUPPAN01F'); // group PAN on record
       // Standalone uniqueness scan finds NO outside outlet holding the departing (new) identity.
       mockTx.channelPartner.findMany.mockImplementation(async () => []);
-      const res = await service.create(so, { ...groupedDto, panNumber: 'DIFFERENT9F' } as never);
+      const res = await service.create(so, { ...groupedDto, panNumber: 'DIFFERENT9F', documents: [NEW_CHEQUE_DOC] } as never);
       expect(res).toMatchObject({ submissionId: 'sub-dep', status: 'DRAFT' });
       // Re-KYC never mutates the live partner at draft time — it only STAGES the departing identity.
       expect(mockTx.channelPartner.create).not.toHaveBeenCalled();
@@ -3277,7 +3558,7 @@ describe('KycService', () => {
         args?.where?.partnerCode ? [] : [{ id: 'outsider', isParent: false, outlets: [{ parentId: null }] }],
       );
       await expect(
-        service.create(so, { ...groupedDto, panNumber: 'DIFFERENT9F' } as never),
+        service.create(so, { ...groupedDto, panNumber: 'DIFFERENT9F', documents: [NEW_CHEQUE_DOC] } as never),
       ).rejects.toThrow(/already registered to another outlet/i);
       expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
     });
@@ -3815,6 +4096,8 @@ describe('KycService', () => {
         accountNumber: '50100',
         ifscCode: 'HDFC0001',
         paymentMode: 'bank',
+        // a re-KYC setting a (new) bank account must carry a NEW cheque (money path — REKYC_NEW_CHEQUE_MESSAGE)
+        documents: [{ type: 'CANCELLED_CHEQUE', fileKey: 'kyc/deoleo/2026-12/new-cheque.pdf' }],
       } as never);
 
       // The live partner is NEVER updated (nor snapshot-read) at draft time, and the live outlet

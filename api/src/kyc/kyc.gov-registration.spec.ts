@@ -6,7 +6,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { BadRequestException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
-import { KycService, GOV_REG_NOT_ENABLED_MESSAGE } from './kyc.service';
+import { KycService, GOV_REG_NOT_ENABLED_MESSAGE, GOV_REG_NON_GST_ONLY_MESSAGE } from './kyc.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { SalesNotificationsService } from '../notifications/sales-notifications.service';
@@ -832,6 +832,115 @@ describe('KycService — Government Registration Document (Lane B)', () => {
       // carried non-GST type, no GSTIN stored → only the UNREGISTERED type staged
       expect(stagedProposal()).not.toHaveProperty('gstNumber', null);
       expect(stagedProposal()).toHaveProperty('gstRegistrationType', 'UNREGISTERED');
+    });
+
+    // ── "Nothing on file" (owner-approved platform-wide 2026-12-07): imported outlets carry a GSTIN but NO
+    //    registration document. An unflagged registration slot with nothing on file is EDITABLE + required. ──
+    it('NOTHING ON FILE: unflagged registration slot, GSTIN stored but no document → the uploaded GST certificate is accepted', async () => {
+      primeReKyc({ flags: { ownerPhoto: true, panNumber: true }, priorDocs: [{ documentType: 'STORE_BOARD_PHOTO' }] });
+      await service.create(isr, {
+        ...baseDto,
+        gstNumber: GSTIN,
+        panNumber: 'ABCDE1234F',
+        govRegistration: { type: 'GST_CERTIFICATE' },
+        documents: [regDoc('GST_CERTIFICATE', 'new-gst'), { type: 'SELFIE', fileKey: KEY('selfie') }],
+      } as never);
+      expect(txDocCalls()).toEqual([
+        expect.objectContaining({ documentType: 'GST_CERTIFICATE', fileKey: KEY('new-gst'), metadata: { openedBecause: 'NOT_ON_FILE' } }),
+      ]);
+      const post = postTxDocCalls();
+      expect(post.some((d) => d.documentType === 'SELFIE' && d.fileKey === KEY('selfie'))).toBe(true);
+      expect(post.some((d) => d.documentType === 'STORE_BOARD_PHOTO')).toBe(true); // on file → carried
+    });
+
+    it('NOTHING ON FILE: …and it is REQUIRED — no upload → 400 naming the document', async () => {
+      primeReKyc({ flags: { ownerPhoto: true, panNumber: true }, priorDocs: [] });
+      await expect(
+        service.create(isr, {
+          ...baseDto,
+          gstNumber: GSTIN,
+          panNumber: 'ABCDE1234F',
+          govRegistration: { type: 'GST_CERTIFICATE' },
+          documents: [{ type: 'SELFIE', fileKey: KEY('selfie') }],
+        } as never),
+      ).rejects.toThrow('Upload the Government Registration Document');
+    });
+
+    it('NOTHING ON FILE: a stored GSTIN still forbids switching to a non-GST document while gstNumber is locked', async () => {
+      primeReKyc({ flags: { ownerPhoto: true, panNumber: true }, priorDocs: [] });
+      await expect(service.create(isr, fssai as never)).rejects.toThrow(
+        'Changing between a GST Certificate and another document needs the GST details reopened',
+      );
+    });
+
+    it('S3: opened slot + GSTIN locked AND blank on file → a GST Certificate is refused (non-GST only)', async () => {
+      primeReKyc({ flags: { ownerPhoto: true, panNumber: true }, priorDocs: [], stored: { gstNumber: null } });
+      await expect(
+        service.create(isr, {
+          ...baseDto,
+          panNumber: 'ABCDE1234F',
+          govRegistration: { type: 'GST_CERTIFICATE' },
+          documents: [regDoc('GST_CERTIFICATE', 'gst'), { type: 'SELFIE', fileKey: KEY('selfie') }],
+        } as never),
+      ).rejects.toThrow(GOV_REG_NON_GST_ONLY_MESSAGE);
+    });
+
+    it('S3: …and a non-GST registration document is accepted there (tagged as newly captured)', async () => {
+      primeReKyc({ flags: { ownerPhoto: true, panNumber: true }, priorDocs: [], stored: { gstNumber: null } });
+      await service.create(isr, {
+        ...baseDto,
+        panNumber: 'ABCDE1234F',
+        govRegistration: { type: 'GOVREG_FSSAI_LICENSE', number: '12345678901234' },
+        documents: [regDoc('GOVREG_FSSAI_LICENSE', 'fssai'), { type: 'SELFIE', fileKey: KEY('selfie') }],
+      } as never);
+      expect(txDocCalls()).toEqual([
+        expect.objectContaining({
+          documentType: 'GOVREG_FSSAI_LICENSE',
+          metadata: { govRegistrationNumber: '12345678901234', openedBecause: 'NOT_ON_FILE' },
+        }),
+      ]);
+      const hist = mockPrisma.kycStatusHistory.create.mock.calls[0][0].data;
+      expect(hist.metadata).toEqual({ reKycNotOnFile: { fields: [], docTypes: ['GOVREG_FSSAI_LICENSE'] } });
+    });
+
+    it('stale list: the wizard opened the registration slot but a document is NOW on file → 400 (not a silent drop)', async () => {
+      primeReKyc({ flags: { ownerPhoto: true }, priorDocs: [{ documentType: 'GST_CERTIFICATE', fileKey: KEY('old-gst') }] });
+      await expect(
+        service.create(isr, {
+          ...baseDto,
+          gstNumber: GSTIN,
+          panNumber: 'ABCDE1234F',
+          govRegistration: { type: 'GST_CERTIFICATE' },
+          reKycOpenedDocTypes: ['GST_CERTIFICATE'],
+          documents: [regDoc('GST_CERTIFICATE', 'new'), { type: 'SELFIE', fileKey: KEY('selfie') }],
+        } as never),
+      ).rejects.toThrow('GST certificate is already on file for this outlet');
+      expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('a registration document ON FILE stays locked: an incoming one is ignored and the prior carried', async () => {
+      primeReKyc({ flags: { ownerPhoto: true }, priorDocs: [{ documentType: 'GST_CERTIFICATE', fileKey: KEY('old-gst') }] });
+      await service.create(isr, {
+        ...baseDto,
+        gstNumber: GSTIN,
+        panNumber: 'ABCDE1234F',
+        documents: [regDoc('GST_CERTIFICATE', 'tampered'), { type: 'SELFIE', fileKey: KEY('selfie') }],
+      } as never);
+      expect(txDocCalls()).toEqual([expect.objectContaining({ documentType: 'GST_CERTIFICATE', fileKey: KEY('old-gst') })]);
+      expect(postTxDocCalls().some((d) => d.fileKey === KEY('tampered'))).toBe(false);
+    });
+
+    it('Option A (owner 2026-12-07): owner-photo-only flags → a MISSING registration doc is NOT demanded (no 400, nothing carried)', async () => {
+      primeReKyc({ flags: { ownerPhoto: true }, priorDocs: [] });
+      await expect(
+        service.create(isr, {
+          ...baseDto,
+          gstNumber: GSTIN,
+          panNumber: 'ABCDE1234F',
+          documents: [{ type: 'SELFIE', fileKey: KEY('selfie') }],
+        } as never),
+      ).resolves.toMatchObject({ submissionId: 'sub-2' });
+      expect(txDocCalls()).toEqual([]);
     });
   });
 
@@ -2454,6 +2563,100 @@ describe('SalesService existingKyc.govRegistration', () => {
     const res = await sales.getMyOutlets(caller);
     expect(res.outlets[0].existingKyc).not.toHaveProperty('govRegistration');
     expect(res.outlets[0].existingKyc).not.toHaveProperty('govRegistrationUnavailable');
+  });
+
+  // ── existingKyc.onFileDocTypes (re-KYC "nothing on file", owner-approved platform-wide 2026-12-07) ──
+  const flaggedAssignment = (gstNumber: string | null) => {
+    const a = assignment(gstNumber);
+    (a[0].outlet as Record<string, unknown>).reKycFlags = { bankName: true };
+    return a;
+  };
+
+  it('onFileDocTypes: no field flags → key absent and no extra documents query (flag OFF)', async () => {
+    sp.client.findUnique.mockResolvedValue({ features: {} });
+    sp.salesUserAssignment.findMany.mockResolvedValue(assignment(GSTIN));
+    const res = await sales.getMyOutlets(caller);
+    expect(res.outlets[0].existingKyc).not.toHaveProperty('onFileDocTypes');
+    expect(sp.kycDocument.findMany).not.toHaveBeenCalled();
+  });
+
+  it('onFileDocTypes (flag OFF): the LATEST submission’s document types, signature excluded', async () => {
+    sp.client.findUnique.mockResolvedValue({ features: {} });
+    sp.salesUserAssignment.findMany.mockResolvedValue(flaggedAssignment(GSTIN));
+    sp.kycDocument.findMany.mockResolvedValue([
+      { kycSubmissionId: 'k1', documentType: 'STORE_BOARD_PHOTO' },
+      { kycSubmissionId: 'k1', documentType: 'GST_CERTIFICATE' },
+    ]);
+    const res = await sales.getMyOutlets(caller);
+    expect((res.outlets[0].existingKyc as Record<string, unknown>).onFileDocTypes).toEqual(['GST_CERTIFICATE', 'STORE_BOARD_PHOTO']);
+    const where = sp.kycDocument.findMany.mock.calls[0][0].where;
+    expect(where).toEqual({ kycSubmissionId: { in: ['k1'] }, documentType: { not: 'SIGNATURE' } });
+  });
+
+  it('onFileDocTypes (flag ON): registration types come from the ACCEPTED source submission, others from the latest', async () => {
+    sp.client.findUnique.mockResolvedValue({ features: { kycGovRegistrationDoc: true } });
+    sp.salesUserAssignment.findMany.mockResolvedValue(flaggedAssignment(GSTIN));
+    sp.kycSubmission.findMany.mockResolvedValue([{ id: 'k-approved', partnerId: 'cp1' }]);
+    sp.kycDocument.findMany.mockImplementation(async (a: { where: { kycSubmissionId: { in: string[] }; documentType?: unknown } }) => {
+      if (a.where.kycSubmissionId.in.includes('k-approved')) return []; // accepted source: NO registration document
+      // latest (k1): a registration doc from an unaccepted attempt + a selfie
+      return [
+        { kycSubmissionId: 'k1', documentType: 'GOVREG_FSSAI_LICENSE', metadata: null, createdAt: new Date() },
+        { kycSubmissionId: 'k1', documentType: 'SELFIE', metadata: null, createdAt: new Date() },
+      ];
+    });
+    const res = await sales.getMyOutlets(caller);
+    // N3: "on file" = the last ACCEPTED submission (KycService.loadOnFileSubmission) — the later, unaccepted attempt's
+    // FSSAI doc and selfie do NOT count; the accepted one holds nothing → both slots open.
+    expect((res.outlets[0].existingKyc as Record<string, unknown>).onFileDocTypes).toEqual([]);
+  });
+
+  it('N3: no accepted submission → the latest ROUTED one counts, never an abandoned DRAFT', async () => {
+    sp.client.findUnique.mockResolvedValue({ features: {} });
+    sp.salesUserAssignment.findMany.mockResolvedValue(flaggedAssignment(GSTIN));
+    sp.kycSubmission.findMany.mockImplementation(async (a: { where: Record<string, unknown> }) =>
+      'status' in a.where ? [{ id: 'k-routed', partnerId: 'cp1' }] : [], // routed (non-DRAFT) query → k-routed
+    );
+    sp.kycDocument.findMany.mockImplementation(async (a: { where: { kycSubmissionId: { in: string[] } } }) =>
+      a.where.kycSubmissionId.in.includes('k-routed') ? [{ kycSubmissionId: 'k-routed', documentType: 'SELFIE' }] : [],
+    );
+    const res = await sales.getMyOutlets(caller);
+    expect((res.outlets[0].existingKyc as Record<string, unknown>).onFileDocTypes).toEqual(['SELFIE']);
+    const docWhere = sp.kycDocument.findMany.mock.calls[0][0].where;
+    expect(docWhere.kycSubmissionId.in).toEqual(['k-routed']); // the latest (k1, the draft) is not consulted
+  });
+
+  it('U1: an onFileDocTypes read failure is LOUD — the row is marked onFileUnavailable (the wizard blocks with Retry)', async () => {
+    sp.client.findUnique.mockResolvedValue({ features: {} });
+    sp.salesUserAssignment.findMany.mockResolvedValue(flaggedAssignment(GSTIN));
+    sp.kycDocument.findMany.mockRejectedValue(new Error('db down'));
+    const res = await sales.getMyOutlets(caller);
+    expect(res.outlets).toHaveLength(1);
+    expect(res.outlets[0].existingKyc).not.toHaveProperty('onFileDocTypes');
+    expect(res.outlets[0].existingKyc).toMatchObject({ onFileUnavailable: true });
+  });
+
+  it('S1: onFileTextIssues is judged from the columns create() pins (partner.ownerName, outlet.addressLine1 …), not the prefill', async () => {
+    sp.client.findUnique.mockResolvedValue({ features: {} });
+    const a = flaggedAssignment(GSTIN);
+    const o = a[0].outlet as Record<string, unknown>;
+    // businessName 'Acme' is valid but the pinned ownerName is blank; addressLine1 'ab' is invalid although
+    // addressLine2 makes the prefilled full address look fine; pincode padded → INVALID like the DTO.
+    (o.partner as Record<string, unknown>).ownerName = '';
+    o.addressLine1 = 'ab';
+    o.addressLine2 = 'Long Street Name';
+    o.pincode = ' 110001';
+    o.city = 'Delhi';
+    o.state = 'Delhi';
+    sp.salesUserAssignment.findMany.mockResolvedValue(a);
+    sp.kycDocument.findMany.mockResolvedValue([]);
+    const res = await sales.getMyOutlets(caller);
+    expect((res.outlets[0].existingKyc as Record<string, unknown>).onFileTextIssues).toEqual({
+      partnerName: 'MISSING',
+      address: 'INVALID',
+      pincode: 'INVALID',
+    });
+    expect((res.outlets[0].existingKyc as Record<string, unknown>).partnerName).toBe('Acme'); // prefill unchanged
   });
 });
 

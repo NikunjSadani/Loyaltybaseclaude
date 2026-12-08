@@ -112,6 +112,36 @@ describe('REKYC-SALES — sales KYC detail re-KYC banner + re-entry', () => {
     expect(row).toHaveTextContent('GST Certificate');
     expect(row).toHaveTextContent(/needs re-capture/i);
   });
+
+  it('S2: tags what was captured where NOTHING was on file ("Newly captured — nothing was on file") for the approver', async () => {
+    const sub = {
+      ...REKYC_SUBMISSION,
+      status: 'PENDING_ASM_APPROVAL',
+      reKycFlags: { bankName: true },
+      reKycNotOnFile: { fields: ['pincode'], docTypes: ['SHOP_ESTABLISHMENT'] },
+      documents: [
+        { id: 'd3', documentType: 'SHOP_ESTABLISHMENT', status: 'SUBMITTED', viewUrl: 'data:application/pdf;base64,JVBERi0=' },
+      ],
+    };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ success: true, data: { submission: sub } }),
+    }));
+    const params = Promise.resolve({ id: 'kyc-1' });
+    await act(async () => {
+      render(
+        <Suspense fallback={<div>Loading…</div>}>
+          <SalesKYCDetailPage params={params} />
+        </Suspense>,
+      );
+      await params;
+    });
+    const banner = await screen.findByTestId('newly-captured-banner');
+    expect(banner).toHaveTextContent('Newly captured — nothing was on file');
+    expect(banner).toHaveTextContent('Pincode, Address proof');
+    fireEvent.click(screen.getByText(/store information/i));
+    expect(await screen.findByTestId('newly-captured-tag')).toHaveTextContent('Newly captured — nothing was on file');
+  });
 });
 
 describe('REKYC-REVIEWER — KYCReviewer flagged-document highlight', () => {

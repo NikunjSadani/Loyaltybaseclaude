@@ -5,7 +5,10 @@
  *
  *   routing(upi)  = [upiId]
  *   routing(bank) = [accountNumber, ifscCode]
- *   editable(f)   = brand-new KYC  OR  blanket re-KYC (no field flags)  OR  f is flagged
+ *   editable(f)   = brand-new KYC  OR  blanket re-KYC (no field flags)  OR  f is flagged — where "flagged" is
+ *                   PAYMENT-GROUP aware (lib/rekyc-fields flaggedKeys, owner 2026-12-07): ANY payout flag (a bank
+ *                   field, the UPI ID or the cheque) opens EVERY payout field, so both rails become reachable and
+ *                   the method toggle is free within the permitted rails
  *   rail R REACHABLE ⇔ every routing field of R is editable OR already holds a non-empty stored
  *                      value (the existingKyc prefill)
  *   liveRail      = existingKyc.paymentMode (server-computed: 'upi' | 'bank' | null)
@@ -13,7 +16,7 @@
  * The KYC wizard combines these with the rails the tenant / outlet mandate PERMITS
  * (allowedPaymentModes) via decidePayoutRail(). Pure functions — no React, no I/O.
  */
-import { hasReKycFlags, isWizardFieldFlagged, type ReKycFlags } from './rekyc-fields';
+import { hasReKycFlags, isWizardFieldFlagged, isWizardFieldFlaggedItself, type ReKycFlags } from './rekyc-fields';
 
 export type PayoutRail = 'upi' | 'bank';
 export type RoutingField = 'upiId' | 'accountNumber' | 'ifscCode';
@@ -66,10 +69,20 @@ export function allowedRails(ctx: PayoutRailContext): PayoutRail[] {
   return RAIL_ORDER.filter((r) => ctx.permittedRails.includes(r) && isRailReachable(r, ctx));
 }
 
-/** True when a FIELD-FLAGGED re-KYC flagged at least one routing field of `rail`. */
+/** Every payout field belonging to each rail (routing + non-routing). */
+const RAIL_FIELDS: Record<PayoutRail, readonly string[]> = {
+  upi: ['upiId'],
+  bank: ['bankName', 'accountHolderName', 'accountNumber', 'ifscCode'],
+};
+
+/**
+ * True when a FIELD-FLAGGED re-KYC had a field of `rail` flagged BY THE ADMIN ITSELF (raw flags — not the payment
+ * group expansion, which would mark both rails). Drives only the rail the form OPENS on: exactly one rail flagged →
+ * that rail (when allowed), else the live rail.
+ */
 export function railHasFlaggedRouting(rail: PayoutRail, ctx: EditCtx): boolean {
   if (ctx.isNewKyc || !hasReKycFlags(ctx.flags)) return false;
-  return ROUTING_FIELDS[rail].some((f) => isWizardFieldFlagged(ctx.flags, f));
+  return RAIL_FIELDS[rail].some((f) => isWizardFieldFlaggedItself(ctx.flags, f));
 }
 
 export interface PayoutRailDecision {

@@ -251,6 +251,20 @@ export class CreateKycDto {
   @IsBoolean()
   addressNameMismatch?: boolean;
 
+  // Re-KYC "nothing on file": what the WIZARD opened by that rule (from the outlets list it loaded) — text dtoFields
+  // and document types it lets the rep supply although not flagged. The server re-derives the rule itself; these only
+  // let it REFUSE LOUDLY (400) when the list was stale (something is now on file), instead of silently dropping what
+  // the rep typed / uploaded. Never widens what is accepted.
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  reKycOpenedFields?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  reKycOpenedDocTypes?: string[];
+
   // Consent
   @IsOptional()
   @IsBoolean()

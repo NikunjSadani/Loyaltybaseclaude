@@ -12,7 +12,7 @@
  * the constants below, so its behaviour is independent of the re-KYC apply.
  */
 
-import { hasReKycFlags, type ReKycFlags } from './rekyc-fields';
+import { hasReKycFlags, isReKycFlagSet, type ReKycFlags } from './rekyc-fields';
 
 export type PayoutRail = 'bank' | 'upi';
 
@@ -154,14 +154,16 @@ export const PAYOUT_RAIL_FIELDS: Readonly<Record<PayoutRail, readonly PayoutFiel
 export type PayoutFieldEditable = (field: PayoutField) => boolean;
 
 /**
- * editable(f) = brand-new KYC OR blanket re-KYC (no field flags) OR f is flagged.
+ * editable(f) = brand-new KYC OR blanket re-KYC (no field flags) OR f is flagged — PAYMENT-GROUP aware (owner
+ * 2026-12-07): any payout flag (bank field, UPI ID, cheque) opens every payout field (rekyc-fields isReKycFlagSet).
  * `reKycFlags` is the outlet's Outlet.reKycFlags (ignored for a brand-new KYC).
  */
 export function isPayoutFieldEditable(field: PayoutField, isNewKyc: boolean, reKycFlags: unknown): boolean {
   if (isNewKyc) return true;
   const flags = reKycFlags as ReKycFlags;
   if (!hasReKycFlags(flags)) return true;
-  return (flags as Record<string, unknown>)[field] === true;
+  // Group-aware (owner 2026-12-07): any payment-group flag opens EVERY payout field (rekyc-fields flaggedKeys).
+  return isReKycFlagSet(flags, field);
 }
 
 /** Curried form of isPayoutFieldEditable — the predicate the rail helpers below take. */
@@ -486,6 +488,9 @@ export function effectiveProposedPayout(
     : proposed;
   const flags = outletReKycFlags as ReKycFlags;
   if (!hasReKycFlags(flags)) return { proposal: base, rail: null, clears: {} };
+  // A LEGACY draft (no payoutRail) was created under the PER-FIELD lock, so its non-flagged payout keys are ECHOES of
+  // locked values — filter them by the RAW per-field flags (NOT the 2026-12-07 payment group, which would let a stale
+  // echo overwrite the live bank details). New drafts stage only what the form made editable and carry payoutRail.
   const f = flags as Record<string, unknown>;
   const anyPayoutFlag = PAYOUT_REKYC_FLAG_KEYS.some((k) => f[k] === true);
   const proposal: Record<string, unknown> = { ...base };

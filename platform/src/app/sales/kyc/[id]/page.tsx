@@ -24,7 +24,10 @@ import { isChangesRequested, CAPTURE_UI_STATE_LABELS } from '@/lib/visibility-ty
 import type { CaptureUiState, OutletStatusWindow } from '@/lib/visibility-types';
 import { SalesPhotoThumbStrip, SalesPhotoLightbox } from '@/components/visibility/SalesPhotoViewer';
 import { VisibilityRejectionNote } from '@/components/visibility/VisibilityRejectionNote';
-import { hasReKycFlags, isReKycActionable, reKycRemarks, flaggedLabels, flaggedDocTypes, type ReKycFlags } from '@/lib/rekyc-fields';
+import {
+  hasReKycFlags, isReKycActionable, reKycRemarks, flaggedLabels, flaggedDocTypes, type ReKycFlags,
+  NEWLY_CAPTURED_TAG, NOT_ON_FILE_FIELD_LABELS, NOT_ON_FILE_DOC_LABELS,
+} from '@/lib/rekyc-fields';
 import { SignaturePad, SignatureClearButton, type SignaturePadHandle } from '@/components/signature-pad';
 import { SoDeclarationView } from '@/components/so-declaration-view';
 import { renderSoDeclarationPdf, type SoDeclarationData } from '@/lib/so-declaration';
@@ -86,6 +89,8 @@ interface KYCDetail {
   // Admin's per-field re-KYC request (bulk-upload or reviewer flagged). Drives the
   // amber re-KYC banner + re-entry even when status stays APPROVED.
   reKycFlags?: ReKycFlags;
+  // Re-KYC "nothing on file": fields / document types captured in slots that had NOTHING on file (server getOne).
+  reKycNotOnFile?: { fields: string[]; docTypes: string[] };
   gstNumber?: string;
   panNumber?: string;
   bankName?: string;
@@ -208,6 +213,7 @@ interface ApiSalesKYC {
   submittedAt: string;
   rejectionReason?: string | null;
   reKycFlags?: ReKycFlags;
+  reKycNotOnFile?: { fields: string[]; docTypes: string[] };
   // Wave-3 grouped child: per-field match-with-approved-parent flags (server pre-mask).
   parentVerified?: Record<string, boolean>;
   // Wave-4: server-computed — approving this re-KYC detaches the outlet from its owner group.
@@ -1471,6 +1477,7 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
           rejectionReason: s.rejectionReason                  ?? undefined,
           addressNameMismatch: s.addressNameMismatch === true,
           reKycFlags:      s.reKycFlags                        ?? undefined,
+          reKycNotOnFile:  s.reKycNotOnFile                    ?? undefined,
           gstNumber:       s.partner?.gstNumber,
           panNumber:       s.partner?.panNumber,
           bankName:        s.partner?.bankName,
@@ -1691,6 +1698,11 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
     (hasReKycFlags(kyc.reKycFlags) ? flaggedDocTypes(kyc.reKycFlags) : []).map((t) => t.toLowerCase()),
   );
   const isDocFlagged = (documentType: string) => flaggedDocSet.has(documentType.toLowerCase());
+  /* Re-KYC "nothing on file": documents / fields captured in slots that had NOTHING on file (server getOne
+     reKycNotOnFile) — tagged "Newly captured — nothing was on file" so the approver checks them from scratch. */
+  const newlyCapturedDocSet = new Set((kyc.reKycNotOnFile?.docTypes ?? []).map((t) => t.toLowerCase()));
+  const isDocNewlyCaptured = (documentType: string) => newlyCapturedDocSet.has(documentType.toLowerCase());
+  const newlyCapturedFieldLabels = (kyc.reKycNotOnFile?.fields ?? []).map((f) => NOT_ON_FILE_FIELD_LABELS[f] ?? f);
 
   /* ── "Redeem for Outlet" gate ──────────────────────────────────────────────
      Owner decision: the redeem-on-behalf action lives on the OUTLET DETAIL view
@@ -1829,6 +1841,16 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
               <p className="text-xs text-amber-700 mt-1 italic">{reKycRemarks(kyc.reKycFlags)}</p>
             )}
           </div>
+        </div>
+      )}
+
+      {/* Re-KYC "nothing on file": what the rep captured in slots that had nothing on file — checked from scratch. */}
+      {(newlyCapturedFieldLabels.length > 0 || newlyCapturedDocSet.size > 0) && (
+        <div data-testid="newly-captured-banner" className="bg-sky-50 border border-sky-200 rounded-xl px-4 py-3 text-xs text-sky-800">
+          <p className="font-semibold">{NEWLY_CAPTURED_TAG}</p>
+          <p className="mt-0.5">
+            {[...newlyCapturedFieldLabels, ...(kyc.reKycNotOnFile?.docTypes ?? []).map((t) => NOT_ON_FILE_DOC_LABELS[t] ?? t)].join(', ')}
+          </p>
         </div>
       )}
 
@@ -2191,6 +2213,11 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
                             Re-capture
                           </span>
                         )}
+                        {!flagged && isDocNewlyCaptured(photo.documentType) && (
+                          <span data-testid="newly-captured-tag" className="absolute top-1 right-1 text-[9px] font-semibold text-sky-800 bg-sky-100 border border-sky-200 rounded px-1 py-0.5">
+                            {NEWLY_CAPTURED_TAG}
+                          </span>
+                        )}
                         <span className="absolute bottom-0 inset-x-0 bg-black/55 text-white text-[10px] font-medium px-1.5 py-0.5 text-left truncate">{photo.label}</span>
                       </button>
                       );
@@ -2238,6 +2265,11 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
                         {flagged && (
                           <span className="text-[10px] font-semibold text-amber-700 bg-amber-100 rounded px-1.5 py-0.5 whitespace-nowrap">
                             Needs re-capture
+                          </span>
+                        )}
+                        {!flagged && isDocNewlyCaptured(doc.documentType) && (
+                          <span data-testid="newly-captured-tag" className="text-[10px] font-semibold text-sky-700 bg-sky-100 rounded px-1.5 py-0.5 whitespace-nowrap">
+                            {NEWLY_CAPTURED_TAG}
                           </span>
                         )}
                         {doc.viewUrl ? (

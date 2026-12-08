@@ -87,7 +87,7 @@ describe('payout-rail.helper', () => {
       expect(upi.clears).toEqual({});
     });
 
-    it('legacy draft + field flags → only payout keys whose own flag is true survive; nothing cleared', () => {
+    it('LEGACY draft + field flags → only payout keys whose OWN flag is true survive (per-field, NOT the payment group — legacy echoes)', () => {
       const r = effectiveProposedPayout(
         { gstNumber: 'G', paymentMode: 'upi', upiId: 'a@upi', bankName: 'B', bankAccountNumber: '1', ifscCode: 'I', bankAccountHolder: 'H' },
         { upiId: true, gstNumber: true },
@@ -95,6 +95,11 @@ describe('payout-rail.helper', () => {
       expect(r.rail).toBeNull();
       expect(r.clears).toEqual({});
       expect(r.proposal).toEqual({ gstNumber: 'G', paymentMode: 'upi', upiId: 'a@upi' });
+    });
+
+    it('legacy draft + only NON-payout flags → payout keys still dropped (group closed)', () => {
+      const r = effectiveProposedPayout({ gstNumber: 'G', upiId: 'a@upi', bankName: 'B' }, { gstNumber: true, ownerPhoto: true });
+      expect(r.proposal).toEqual({ gstNumber: 'G' });
     });
 
     it('legacy draft + NO payout flag → every payout key (incl. paymentMode) dropped', () => {
@@ -117,15 +122,18 @@ describe('payout-rail.helper', () => {
     const editableOnly = (...fields: PayoutField[]) => (f: PayoutField) => fields.includes(f);
     const all = () => true;
 
-    it('isPayoutFieldEditable: brand-new / blanket → every field; flagged → only flagged fields', () => {
+    it('isPayoutFieldEditable: brand-new / blanket → every field; ANY payout flag → the WHOLE payment group; none → locked', () => {
       expect(isPayoutFieldEditable('upiId', true, { gstNumber: true })).toBe(true);
       for (const flags of [null, undefined, {}, { remarks: 'x' }]) {
         expect(isPayoutFieldEditable('ifscCode', false, flags)).toBe(true);
       }
       expect(isPayoutFieldEditable('upiId', false, { upiId: true })).toBe(true);
-      expect(isPayoutFieldEditable('ifscCode', false, { upiId: true })).toBe(false);
-      expect(payoutFieldEditability(false, { accountNumber: true })('accountNumber')).toBe(true);
-      expect(payoutFieldEditability(false, { accountNumber: true })('ifscCode')).toBe(false);
+      expect(isPayoutFieldEditable('ifscCode', false, { upiId: true })).toBe(true); // group (owner 2026-12-07)
+      expect(isPayoutFieldEditable('upiId', false, { ifscCode: true })).toBe(true);
+      expect(isPayoutFieldEditable('bankName', false, { cancelledCheque: true })).toBe(true);
+      expect(payoutFieldEditability(false, { accountNumber: true })('ifscCode')).toBe(true);
+      expect(isPayoutFieldEditable('ifscCode', false, { ownerPhoto: true })).toBe(false); // no payout flag → locked
+      expect(isPayoutFieldEditable('upiId', false, { gstNumber: true })).toBe(false);
     });
 
     it('isPayoutRailReachable: each routing field editable OR stored non-empty', () => {

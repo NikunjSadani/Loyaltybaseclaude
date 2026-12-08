@@ -14,6 +14,9 @@ export type PaymentMode = 'bank' | 'upi';
 /** How a UPI ID was captured — QR scan vs typed by hand (VPA-safeguards provenance). */
 export type UpiCaptureMethod = 'QR' | 'MANUAL';
 
+/** A payout field that can carry a re-KYC note. */
+export type PayoutNoteField = 'bankName' | 'accountHolderName' | 'accountNumber' | 'ifscCode' | 'upiId';
+
 export interface BankOrUpiSectionProps {
   /** Controlled mode — parent decides which panel is active */
   paymentMode:          PaymentMode;
@@ -57,6 +60,13 @@ export interface BankOrUpiSectionProps {
    * Omitted / empty → all editable (the normal case).
    */
   disabledFields?: Partial<Record<'bankName' | 'accountHolderName' | 'accountNumber' | 'ifscCode' | 'upiId', boolean>>;
+
+  /**
+   * Re-KYC notes per payout field (optional): `flagged` = the admin flagged THIS field (amber highlight + "Re-enter
+   * required"); otherwise the field is open only because the payment group was opened ("Open in this re-KYC").
+   * Omitted → no notes (byte-identical for every non-re-KYC caller).
+   */
+  fieldNotes?: Partial<Record<PayoutNoteField, { flagged: boolean }>>;
 
   /**
    * Called when a payment geo capture should be triggered in the parent.
@@ -109,8 +119,23 @@ export function BankOrUpiSection({
   onPaymentGeoTrigger,
   paymentGeoCaptured,
   disabledFields,
+  fieldNotes,
   children,
 }: BankOrUpiSectionProps) {
+  /* Re-KYC note for a payout field (badge after the label) + the amber input class when the admin flagged it. */
+  const noteBadge = (f: PayoutNoteField) => {
+    const n = fieldNotes?.[f];
+    if (!n) return null;
+    return (
+      <span id={`payout-note-${f}`} data-testid={`payout-note-${f}`}
+        className="ml-1.5 text-[10px] font-semibold text-amber-700 bg-amber-100 px-1.5 py-0.5 rounded-full border border-amber-200 align-middle">
+        {n.flagged ? 'Re-enter required' : 'Open in this re-KYC'}
+      </span>
+    );
+  };
+  const noteCls = (f: PayoutNoteField) =>
+    fieldNotes?.[f]?.flagged ? ' border-amber-400 bg-amber-50 focus:border-amber-500 focus:ring-amber-200/40' : '';
+  const noteId = (f: PayoutNoteField) => (fieldNotes?.[f] ? `payout-note-${f}` : undefined);
   const [qrScanning, setQrScanning] = useState(false);
   /* Why the QR camera could not start (shared classification) — null when none / cleared by a new scan or typing. */
   const [qrError, setQrError] = useState<CameraErrorKind | null>(null);
@@ -361,50 +386,54 @@ export function BankOrUpiSection({
       {effectiveMode === 'bank' && (
         <div className="space-y-4">
           <div>
-            <label className={labelCls}>Bank Name *</label>
+            <label className={labelCls}>Bank Name *{noteBadge('bankName')}</label>
             <input
-              className={lockedInputCls}
+              className={lockedInputCls + noteCls('bankName')}
               placeholder="HDFC Bank"
               value={bankName}
               onChange={onFieldChange('bankName')}
               disabled={!!disabledFields?.bankName}
               readOnly={!!disabledFields?.bankName}
+              aria-describedby={noteId('bankName')}
             />
           </div>
           <div>
-            <label className={labelCls}>Account Holder Name *</label>
+            <label className={labelCls}>Account Holder Name *{noteBadge('accountHolderName')}</label>
             <input
               data-testid="account-holder-name-input"
-              className={lockedInputCls}
+              className={lockedInputCls + noteCls('accountHolderName')}
               placeholder="As printed on the passbook"
               value={accountHolderName}
               onChange={onFieldChange('accountHolderName')}
               autoComplete="off"
               disabled={!!disabledFields?.accountHolderName}
               readOnly={!!disabledFields?.accountHolderName}
+              aria-describedby={noteId('accountHolderName')}
             />
           </div>
           <div>
-            <label className={labelCls}>Account Number *</label>
+            <label className={labelCls}>Account Number *{noteBadge('accountNumber')}</label>
             <input
-              className={lockedInputCls}
+              className={lockedInputCls + noteCls('accountNumber')}
               placeholder="Account number"
               value={accountNumber}
               onChange={onFieldChange('accountNumber')}
               inputMode="numeric"
               disabled={!!disabledFields?.accountNumber}
               readOnly={!!disabledFields?.accountNumber}
+              aria-describedby={noteId('accountNumber')}
             />
           </div>
           <div>
-            <label className={labelCls}>IFSC Code *</label>
+            <label className={labelCls}>IFSC Code *{noteBadge('ifscCode')}</label>
             <input
-              className={lockedInputCls}
+              className={lockedInputCls + noteCls('ifscCode')}
               placeholder="HDFC0001234"
               value={ifscCode}
               onChange={onFieldChange('ifscCode')}
               disabled={!!disabledFields?.ifscCode}
               readOnly={!!disabledFields?.ifscCode}
+              aria-describedby={noteId('ifscCode')}
             />
           </div>
           {/* Cheque upload slot — provided by parent */}
@@ -421,11 +450,11 @@ export function BankOrUpiSection({
               value. Respects the re-KYC per-field lock (disabledFields.upiId → upiLocked). */}
           {upiManualEntry && (
             <div>
-              <label className={labelCls} htmlFor={manualUpiInputId}>UPI ID *</label>
+              <label className={labelCls} htmlFor={manualUpiInputId}>UPI ID *{noteBadge('upiId')}</label>
               <input
                 id={manualUpiInputId}
                 data-testid="manual-upi-input"
-                className={lockedInputCls}
+                className={lockedInputCls + noteCls('upiId')}
                 placeholder="yourname@bank"
                 value={upiId}
                 onChange={handleManualUpiChange}
@@ -441,6 +470,7 @@ export function BankOrUpiSection({
                 aria-required="true"
                 disabled={upiLocked}
                 readOnly={upiLocked}
+                aria-describedby={noteId('upiId')}
               />
             </div>
           )}

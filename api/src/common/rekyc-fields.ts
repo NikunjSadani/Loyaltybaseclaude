@@ -122,10 +122,40 @@ export function hasReKycFlags(flags: ReKycFlags): boolean {
   return REKYC_FIELD_KEYS.some((k) => flags[k] === true);
 }
 
-/** Flagged keys (true booleans), in canonical order. */
+/**
+ * PAYMENT DETAILS ARE ONE GROUP (owner-approved platform-wide 2026-12-07): any ONE of these flags opens the WHOLE
+ * payment section on that re-KYC — the bank/UPI method (within the permitted rails), every bank field, the UPI ID and
+ * the cheque slot. The per-field flag columns stay accepted (backward compatible); any of them unlocks the group.
+ * MUST match platform/src/lib/rekyc-fields.ts PAYOUT_GROUP_FLAG_KEYS.
+ */
+export const PAYOUT_GROUP_FLAG_KEYS: readonly ReKycFlagKey[] = [
+  'bankName',
+  'accountHolderName',
+  'accountNumber',
+  'ifscCode',
+  'upiId',
+  'cancelledCheque',
+];
+
+/** True when any payment-group flag is set (→ the whole payment section is editable). */
+export function isPayoutGroupOpen(flags: ReKycFlags): boolean {
+  return !!flags && PAYOUT_GROUP_FLAG_KEYS.some((k) => flags[k] === true);
+}
+
+/**
+ * Flagged keys (true booleans), in canonical order — THE single place the payment group is expanded: when any
+ * payment-group flag is set, every payment-group key counts as flagged. Every lock decision (text lock, document
+ * lock, payout editability, canProvide) reads flags through this (or isReKycFlagSet), so they all see the group.
+ */
 export function flaggedKeys(flags: ReKycFlags): ReKycFlagKey[] {
   if (!flags) return [];
-  return REKYC_FIELD_KEYS.filter((k) => flags[k] === true);
+  const group = isPayoutGroupOpen(flags);
+  return REKYC_FIELD_KEYS.filter((k) => flags[k] === true || (group && PAYOUT_GROUP_FLAG_KEYS.includes(k)));
+}
+
+/** Is this flag key set — group-aware (a payment-group key is set when any payment-group flag is)? */
+export function isReKycFlagSet(flags: ReKycFlags, key: string): boolean {
+  return (flaggedKeys(flags) as string[]).includes(key);
 }
 
 /** dtoField names that ARE flagged (editable text fields). */
@@ -138,10 +168,20 @@ export function flaggedDtoFields(flags: ReKycFlags): string[] {
 /**
  * Document `type` values the rep is ALLOWED to (re)submit on this resubmission:
  *   - no field flags (first-time / blanket) → null, meaning "all documents allowed"
- *   - field flags present → only the flagged document types
+ *   - field flags present → the flagged document types PLUS every re-KYC document slot that has
+ *     NOTHING on file (see isDocSlotMissingOnFile) — an unflagged slot with no previous document
+ *     must be capturable, or a re-KYC that requires it can never complete (imported outlets).
  * A null return is the caller's signal to process every document unchanged.
+ *
+ * `onFileDocTypes` = the document types on the previous submission (the SAME submission the
+ * carry-forward copies from). Omitted → only flagged types (the pre-2026-12 behaviour).
+ * A slot that HAS a document on file is never added: it stays locked (carried forward) unless flagged.
  */
-export function allowedDocTypes(flags: ReKycFlags): Set<string> | null {
+export function allowedDocTypes(
+  flags: ReKycFlags,
+  onFileDocTypes?: Iterable<string> | null,
+  ctx?: NotOnFileContext,
+): Set<string> | null {
   if (!hasReKycFlags(flags)) return null;
   const out = new Set<string>();
   for (const k of flaggedKeys(flags)) {
@@ -150,14 +190,151 @@ export function allowedDocTypes(flags: ReKycFlags): Set<string> | null {
     // them and carry-forward excludes all six. Inert for flag-OFF tenants — the server rejects GOVREG_* there (§5.1).
     for (const t of docTypesForFlag(k)) out.add(t);
   }
+  for (const t of notOnFileDocTypes(flags, onFileDocTypes, ctx)) out.add(t);
   return out;
 }
 
+/** KycDocument.metadata key/value marking a document captured in a slot OPENED by the "nothing on file" rule
+ *  (reviewers see "Newly captured — nothing was on file"). The submission's DRAFT status-history row also records
+ *  { reKycNotOnFile: { fields, docTypes } } — see KycService.create(). */
+export const REKYC_OPENED_META_KEY = 'openedBecause';
+export const REKYC_OPENED_NOT_ON_FILE = 'NOT_ON_FILE';
+
+/** Extra facts the "nothing on file" rule needs (all optional → the conservative reading). */
+export interface NotOnFileContext {
+  /**
+   * The BANK rail is reachable on this re-KYC: account number AND IFSC each flagged OR already stored (the
+   * VISIBLE stored value — a hidden self-captured payout counts as empty), exactly as the wizard's
+   * lib/payout-rail isRailReachable('bank'). A cheque only verifies a bank account, so an empty cheque slot is
+   * opened only when there is a bank account to verify. Absent → treated as NOT reachable (cheque stays shut).
+   */
+  bankRailReachable?: boolean;
+}
+
+/**
+ * ⚖️ OWNER DECISION (2026-12-07): Option A — THE one switch for the scope of the "nothing on file" rule.
+ *   'WHEN_RELATED_FIELDS_FLAGGED' (DECIDED, active): owner photo / address proof / board photo / self-declaration
+ *       (and the 5 required text fields) always open when missing; an empty CHEQUE opens only when the re-KYC is
+ *       changing PAYOUT details — any of bankName, accountHolderName, accountNumber, ifscCode OR upiId flagged
+ *       ("bank account details" = bank OR UPI, owner) — and still only when the bank rail is reachable (UPI mode →
+ *       no cheque); an empty GST / registration document opens only when GST number or PAN is flagged.
+ *   'ALWAYS' (previous): every unflagged empty document slot opens on ANY field-flagged re-KYC.
+ * MUST stay equal to platform/src/lib/rekyc-fields.ts notOnFileScope().
+ */
+export type NotOnFileScope = 'ALWAYS' | 'WHEN_RELATED_FIELDS_FLAGGED';
+export function notOnFileScope(): NotOnFileScope {
+  return 'WHEN_RELATED_FIELDS_FLAGGED';
+}
+
+/** Whether the "nothing on file" rule applies to this document flag key on this re-KYC (scope switch above).
+ *  "Changing payout details" = the payment group is open (any of bank fields / UPI / cheque flagged). */
+export function isNotOnFileRuleInScope(k: ReKycFlagKey, flags: ReKycFlags, scope: NotOnFileScope = notOnFileScope()): boolean {
+  if (scope === 'ALWAYS' || !flags) return true;
+  if (k === 'cancelledCheque') return isPayoutGroupOpen(flags);
+  if (k === 'gstCertificate') return isReKycFlagSet(flags, 'gstNumber') || isReKycFlagSet(flags, 'panNumber');
+  return true;
+}
+
+/**
+ * The document types OPENED by the "nothing on file" rule on this re-KYC: unflagged doc slots with nothing on
+ * file and in scope (notOnFileScope). Empty when there are no field flags or the on-file list is unknown.
+ * NOTE (cheque): under Option A the cheque is in scope only when the PAYMENT GROUP is open — and then it is already
+ * (group-)flagged, so the cheque branch below never fires today; it only matters under the 'ALWAYS' scope, where an
+ * empty cheque slot additionally needs a reachable bank rail.
+ */
+export function notOnFileDocTypes(
+  flags: ReKycFlags,
+  onFileDocTypes?: Iterable<string> | null,
+  ctx?: NotOnFileContext,
+): Set<string> {
+  const out = new Set<string>();
+  if (!hasReKycFlags(flags) || !onFileDocTypes) return out;
+  const onFile = new Set(onFileDocTypes);
+  for (const k of REKYC_DOC_FLAG_KEYS) {
+    if (isReKycFlagSet(flags, k)) continue;
+    if (!isDocSlotMissingOnFile(k, onFile) || !isNotOnFileRuleInScope(k, flags)) continue;
+    if (k === 'cancelledCheque' && ctx?.bankRailReachable !== true) continue;
+    for (const t of docTypesForFlag(k)) out.add(t);
+  }
+  return out;
+}
+
+/** The re-KYC flag keys that govern a DOCUMENT slot (ownerPhoto, addressProof, cheque, GST/registration doc …). */
+export const REKYC_DOC_FLAG_KEYS: ReKycFlagKey[] = REKYC_FIELD_KEYS.filter((k) => !!REKYC_FIELDS[k].docType);
+
 /** The document types a flag key governs (gstCertificate → all six registration types). */
-function docTypesForFlag(k: ReKycFlagKey): readonly string[] {
+export function docTypesForFlag(k: ReKycFlagKey): readonly string[] {
   if (k === 'gstCertificate') return GOV_REG_DOC_TYPES;
   const t = REKYC_FIELDS[k].docType;
   return t ? [t] : [];
+}
+
+/**
+ * THE "nothing on file" rule for a re-KYC document slot (mirror: platform/src/lib/rekyc-fields.ts
+ * isWizardFieldMissingOnFile). True when the slot's flag key governs a document and NONE of its
+ * document types is on the previous submission. Such a slot is EDITABLE in a field-flagged re-KYC
+ * even when not flagged (and required wherever the normal rules require it).
+ */
+export function isDocSlotMissingOnFile(k: ReKycFlagKey, onFileDocTypes: Iterable<string>): boolean {
+  const types = docTypesForFlag(k);
+  if (types.length === 0) return false;
+  const onFile = onFileDocTypes instanceof Set ? (onFileDocTypes as Set<string>) : new Set(onFileDocTypes);
+  return !types.some((t) => onFile.has(t));
+}
+
+/**
+ * Required TEXT fields (CreateKycDto validators) whose stored value, when INVALID / EMPTY on file, would
+ * deadlock a field-flagged re-KYC: the field is locked (pinned to the stored value) yet the DTO / wizard
+ * gate demands a valid value. Such a field is treated as editable.
+ * Payout / GST / PAN fields are NOT here — their locked-empty case is already never demanded
+ * (canProvide / resolveReKycPayout). Mobile is deliberately excluded: it is the owner's login identity
+ * and the consent-OTP target, so it changes only when an admin flags it.
+ * SINGLE definition: the server judges it (here) and sends the result to the wizard as
+ * existingKyc.onFileTextIssues (sales.service) — the wizard never re-judges. A value is valid only when the DTO rule
+ * passes on BOTH the raw value (exactly what the wizard pre-fills and re-sends) and the trimmed value (no
+ * whitespace-padded junk), so " 411001" is INVALID (the DTO's /^\d{6}$/ would refuse it on resubmit).
+ */
+export const REQUIRED_TEXT_ON_FILE: Readonly<Record<string, (v: string) => boolean>> = {
+  partnerName: (v) => v.length >= 2,
+  address: (v) => v.length >= 5,
+  city: (v) => v.length >= 2,
+  state: (v) => v.length >= 2,
+  pincode: (v) => /^\d{6}$/.test(v),
+};
+
+/** Why a required text value on file can't stand: nothing there, or something the DTO would refuse. */
+export type TextIssue = 'MISSING' | 'INVALID';
+
+/** The issue with a required text field's stored value, or null when it is valid / not a required field. */
+export function textIssueOnFile(dtoField: string, stored: unknown): TextIssue | null {
+  const valid = REQUIRED_TEXT_ON_FILE[dtoField];
+  if (!valid) return null;
+  const raw = stored === null || stored === undefined ? '' : String(stored);
+  if (raw.trim() === '') return 'MISSING';
+  return valid(raw) && valid(raw.trim()) ? null : 'INVALID';
+}
+
+/** True when a required text field's stored value is empty / invalid (see REQUIRED_TEXT_ON_FILE). */
+export function isTextMissingOnFile(dtoField: string, stored: unknown): boolean {
+  return textIssueOnFile(dtoField, stored) !== null;
+}
+
+/**
+ * The unflagged required text fields OPENED by the "nothing on file" rule on this field-flagged re-KYC, with
+ * their issue. `stored` MUST be keyed by dtoField and hold exactly the columns KycService.create() pins to
+ * (partnerName ← ChannelPartner.ownerName, address ← Outlet.addressLine1, city / state / pincode ← Outlet).
+ * {} when there are no field flags (everything is editable anyway).
+ */
+export function reKycTextIssues(flags: ReKycFlags, stored: Record<string, unknown>): Record<string, TextIssue> {
+  const out: Record<string, TextIssue> = {};
+  if (!hasReKycFlags(flags)) return out;
+  const flagged = new Set(flaggedDtoFields(flags));
+  for (const f of Object.keys(REQUIRED_TEXT_ON_FILE)) {
+    if (flagged.has(f)) continue;
+    const issue = textIssueOnFile(f, stored[f]);
+    if (issue) out[f] = issue;
+  }
+  return out;
 }
 
 /** Normalise a stored/incoming scalar for lock comparison (null/''/undefined collapse). */
@@ -170,6 +347,8 @@ export interface ReKycLockResult<T> {
   effective: T;
   /** dtoFields whose incoming value differed from stored but were LOCKED back (tamper/observability signal). */
   blocked: string[];
+  /** unflagged dtoFields OPENED by the "nothing on file" rule (reKycTextIssues) — taken from `incoming`. */
+  opened: string[];
 }
 
 /**
@@ -193,17 +372,24 @@ export function applyReKycTextLock<T extends Record<string, unknown>>(
   incoming: T,
   stored: Record<string, unknown>,
 ): ReKycLockResult<T> {
-  if (!hasReKycFlags(flags)) return { effective: incoming, blocked: [] };
+  if (!hasReKycFlags(flags)) return { effective: incoming, blocked: [], opened: [] };
   const flagged = new Set(flaggedDtoFields(flags));
+  const issues = reKycTextIssues(flags, stored);
   const effective: Record<string, unknown> = { ...incoming };
   const blocked: string[] = [];
+  const opened: string[] = [];
   for (const key of REKYC_FIELD_KEYS) {
     const dtoField = REKYC_FIELDS[key].dtoField;
     if (!dtoField || flagged.has(dtoField)) continue; // unmapped or flagged → leave as incoming
+    // Nothing valid on file for a REQUIRED text field → editable (else the re-KYC deadlocks).
+    if (issues[dtoField]) {
+      opened.push(dtoField);
+      continue;
+    }
     // Only pin fields the incoming payload actually carries (don't invent keys).
     if (!(dtoField in incoming)) continue;
     if (norm(incoming[dtoField]) !== norm(stored[dtoField])) blocked.push(dtoField);
     effective[dtoField] = stored[dtoField];
   }
-  return { effective: effective as T, blocked };
+  return { effective: effective as T, blocked, opened };
 }

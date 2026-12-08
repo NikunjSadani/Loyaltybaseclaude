@@ -18,6 +18,8 @@ interface SearchableSelectProps {
   /** Stable id prefix for option testids: `${testIdPrefix}-option-<value>`. */
   testIdPrefix?: string;
   'aria-label'?: string;
+  /** Id of a note describing the field (e.g. the re-KYC "Not on file" badge). */
+  'aria-describedby'?: string;
 }
 
 /**
@@ -41,6 +43,7 @@ export function SearchableSelect({
   disabled,
   testIdPrefix = 'searchable-select',
   'aria-label': ariaLabel,
+  'aria-describedby': ariaDescribedBy,
 }: SearchableSelectProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -117,6 +120,7 @@ export function SearchableSelect({
           aria-expanded={open}
           aria-autocomplete="list"
           aria-label={ariaLabel}
+          aria-describedby={ariaDescribedBy}
           data-testid={`${testIdPrefix}-input`}
           className={cn('pr-16', className)}
           placeholder={placeholder}

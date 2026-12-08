@@ -97,6 +97,11 @@ import {
   hasReKycFlags,
   allowedDocTypes,
   applyReKycTextLock,
+  isNotOnFileRuleInScope,
+  isReKycFlagSet,
+  notOnFileDocTypes,
+  REKYC_OPENED_META_KEY,
+  REKYC_OPENED_NOT_ON_FILE,
   type ReKycFlags,
 } from '../common/rekyc-fields';
 // Partner-child owner GROUP uniqueness (docs/plans/PARTNER-MULTI-OUTLET.md). The shared
@@ -288,6 +293,53 @@ export const GOV_REG_LOCK_RETRY_MESSAGE =
   'Please retry — another KYC with the same registration number was being saved at the same moment.';
 const GOV_REG_GSTIN_NOT_UNREGISTERED_MESSAGE =
   'This outlet has a GSTIN — set GST Registration Type to Regular or Composition before approving.';
+/** A carried document's metadata minus the "nothing on file" capture tag (null/empty → omitted). */
+export function withoutOpenedTag(meta: Prisma.JsonValue | null | undefined): Prisma.InputJsonValue | undefined {
+  if (meta === null || meta === undefined) return undefined;
+  if (typeof meta !== 'object' || Array.isArray(meta)) return meta as Prisma.InputJsonValue;
+  const { [REKYC_OPENED_META_KEY]: _drop, ...rest } = meta as Record<string, unknown>;
+  void _drop;
+  return Object.keys(rest).length ? (rest as Prisma.InputJsonValue) : undefined;
+}
+
+/** `{ reKycNotOnFile: { fields, docTypes } }` from the DRAFT history row create() wrote, or {} when none. */
+export function reKycNotOnFileFromHistory(
+  history: Array<{ metadata?: Prisma.JsonValue | null }> | null | undefined,
+): { reKycNotOnFile?: { fields: string[]; docTypes: string[] } } {
+  for (const h of history ?? []) {
+    const m = h?.metadata as Record<string, unknown> | null | undefined;
+    const v = m && typeof m === 'object' ? (m.reKycNotOnFile as Record<string, unknown> | undefined) : undefined;
+    if (v && typeof v === 'object') {
+      const arr = (x: unknown) => (Array.isArray(x) ? x.filter((s): s is string => typeof s === 'string') : []);
+      return { reKycNotOnFile: { fields: arr(v.fields), docTypes: arr(v.docTypes) } };
+    }
+  }
+  return {};
+}
+
+/** Rep-facing names of the re-KYC "nothing on file" text fields (stale-list refusal). */
+const REKYC_TEXT_LABELS: Record<string, string> = {
+  partnerName: 'Owner / contact name',
+  address: 'Street address',
+  city: 'City',
+  state: 'State',
+  pincode: 'Pincode',
+};
+/** Rep-facing names of document types (stale-list refusal for an upload the server can no longer accept). */
+const REKYC_DOC_LABELS: Record<string, string> = {
+  SELFIE: 'Owner photo',
+  SHOP_ESTABLISHMENT: 'Address proof',
+  STORE_BOARD_PHOTO: 'Store board photo',
+  CANCELLED_CHEQUE: 'Cancelled cheque',
+  SELF_DECLARATION: 'Self declaration',
+  GST_CERTIFICATE: 'GST certificate',
+};
+export const REKYC_NEW_CHEQUE_MESSAGE =
+  'Upload a cancelled cheque for the new bank account — the cheque on file is for the old account.';
+export const GOV_REG_NON_GST_ONLY_MESSAGE =
+  'No GSTIN is on file and the GST number can’t be changed in this re-KYC — choose a non-GST registration document (FSSAI, Trade licence, Shop & Establishment, Udyam or Other).';
+export const reKycStaleDocMessage = (types: string[]): string =>
+  `${types.map((t) => REKYC_DOC_LABELS[t] ?? GOV_REG_LABELS[t as GovRegistrationDocType] ?? t).join(', ')} is already on file for this outlet, so a new one can't be accepted in this re-KYC — go back to the KYC list, reopen the outlet and submit again.`;
 const govRegUploadMessage = (t: GovRegistrationDocType): string =>
   `Upload the Government Registration Document (${GOV_REG_LABELS[t]}).`;
 const govRegMismatchMessage = (t: GovRegistrationDocType): string =>
@@ -300,6 +352,8 @@ interface GovRegPlan {
   type: GovRegistrationDocType | null;
   /** E(gstCertificate) — the type/number/name/document are editable this submission. */
   editable: boolean;
+  /** Editable ONLY because nothing is on file (re-KYC "nothing on file" rule, not flagged) — tagged for reviewers. */
+  openedNotOnFile?: boolean;
   /** The incoming registration document (created INSIDE the create transaction). */
   incomingDoc: KycDocumentDto | null;
   /** Normalized non-GST registration number (metadata), when provided. */
@@ -2116,6 +2170,24 @@ export class KycService {
     });
   }
 
+  /**
+   * THE "on file" submission of a partner for a field-flagged re-KYC (documents carried forward + the "nothing on
+   * file" rule): the last ACCEPTED submission (govRegAcceptedSubmissionWhere — APPROVED / RE_KYC_REQUIRED or a bounced
+   * one whose reviewer accepted part of it), else the latest ROUTED (non-DRAFT) one, else the latest. An abandoned
+   * OTP draft therefore never becomes "on file": a retried draft re-opens (and re-tags as "Newly captured") the
+   * slots it filled. MUST match SalesService's existingKyc.onFileDocTypes source.
+   */
+  private async loadOnFileSubmission(partnerId: string) {
+    const include = { documents: true } as const;
+    const orderBy = [{ createdAt: 'desc' as const }, { id: 'desc' as const }];
+    return (
+      (await this.prisma.kycSubmission.findFirst({ where: { partnerId, ...govRegAcceptedSubmissionWhere() }, orderBy, include })) ??
+      (await this.prisma.kycSubmission.findFirst({ where: { partnerId, status: { not: 'DRAFT' } }, orderBy, include })) ??
+      (await this.prisma.kycSubmission.findFirst({ where: { partnerId }, orderBy, include })) ??
+      null
+    );
+  }
+
   // ─── POST /v1/kyc ────────────────────────────────────────────────────────────
   /**
    * Government Registration Document — the create()-time rules (flag-ON tenants only; KYC-GOV-REGISTRATION-DESIGN.md
@@ -2129,11 +2201,12 @@ export class KycService {
     partnerId: string | null;
     canProvide: (field: string) => boolean;
     text: Record<string, unknown>;
+    /** The outlet's re-KYC flags (scope of the "nothing on file" rule). */
+    reKycFlags?: ReKycFlags;
   }): Promise<{ plan: GovRegPlan; text: Record<string, unknown> }> {
     const { user, dto, isSoDeclaration, partnerId, canProvide: E } = args;
     let text = args.text;
     const standard = !isSoDeclaration;
-    const editable = E('gstCertificate');
 
     // Re-KYC: the PRIOR registration state — the live GSTIN + the registration document of the last ACCEPTED
     // submission (audit #5) — decides the carried type (rule 1), the GST ↔ non-GST switch (rule 8) and the rule-10
@@ -2186,6 +2259,19 @@ export class KycService {
       priorName = summary.name;
       carriedDoc = priorDocs.find((d) => d.documentType === summary.type) ?? null;
     }
+    // Editable = flagged (E) OR — re-KYC — NO registration document on file (the accepted prior holds none, e.g. an
+    // imported outlet whose type is only DERIVED from its GSTIN): a locked empty slot would carry nothing and the
+    // reviewer would never get the document. Same rule as allowedDocTypes / isDocSlotMissingOnFile; the sales outlets
+    // list mirrors it (existingKyc.onFileDocTypes from the same source submission).
+    const flaggedOrOpen = E('gstCertificate');
+    const openedNotOnFile =
+      !flaggedOrOpen && !!partnerId && !carriedDoc && isNotOnFileRuleInScope('gstCertificate', args.reKycFlags ?? null);
+    const editable = flaggedOrOpen || openedNotOnFile;
+    // Stale outlets list: the wizard opened the registration slot by the rule, but a document is now on file.
+    if (!editable && (dto.reKycOpenedDocTypes ?? []).some((t) => isGovRegType(t))) {
+      const sent = (dto.documents ?? []).filter((d) => isGovRegType(d?.type)).map((d) => d.type as string);
+      if (sent.length) throw new BadRequestException(reKycStaleDocMessage(sent));
+    }
 
     let type: GovRegistrationDocType | null;
     let carried: GovRegCarriedDoc | null = null;
@@ -2196,7 +2282,8 @@ export class KycService {
     if (!editable) {
       // Rule 1: the registration document is LOCKED this re-KYC — any incoming choice / registration document is
       // ignored (the post-tx loop drops non-allowed document types and carries the prior one forward WITH its
-      // metadata, §6.3). The effective type is the carried one; legacy (none) → nothing demanded.
+      // metadata, §6.3). The effective type is the carried one (always present here: a slot with nothing on file is
+      // editable — see `editable` above).
       if (dto.govRegistration != null) {
         this.logger.warn(
           `re-KYC lock: ignored Government Registration Document choice on partner ${partnerId} (document not flagged)`,
@@ -2249,6 +2336,17 @@ export class KycService {
       }
     }
 
+    // "Nothing on file" + no GSTIN on file + GST number locked: a GST Certificate could never be backed by a GSTIN in
+    // this re-KYC → only the non-GST registration types are accepted (the wizard offers only those).
+    if (
+      openedNotOnFile &&
+      !E('gstNumber') &&
+      !storedGstNumber &&
+      (dto.govRegistration?.type === 'GST_CERTIFICATE' || incomingDoc?.type === 'GST_CERTIFICATE')
+    ) {
+      throw new BadRequestException(GOV_REG_NON_GST_ONLY_MESSAGE);
+    }
+
     // Rule 8 — GST ↔ non-GST switch on a re-KYC needs the GST details (gstNumber) reopened.
     if (partnerId && editable && priorType && type) {
       const priorIsGst = priorType === 'GST_CERTIFICATE';
@@ -2285,7 +2383,10 @@ export class KycService {
       }
     }
 
-    return { plan: { type, editable, incomingDoc, number, name, storedGstNumber, carriedDoc: carried }, text };
+    return {
+      plan: { type, editable, openedNotOnFile, incomingDoc, number, name, storedGstNumber, carriedDoc: carried },
+      text,
+    };
   }
 
   /**
@@ -2556,6 +2657,11 @@ export class KycService {
       | { upiId: string | null; upiCaptureMethod: string | null; bankAccountNumber: string | null; ifscCode: string | null }
       | null
       | undefined;
+    // Re-KYC "nothing on file" (field-flagged re-KYC only): the text fields the rule opened AND the rep filled, and
+    // whether the bank rail is reachable (gates opening an empty cheque slot). Recorded for reviewers below.
+    let openedTextFields: string[] = [];
+    let bankRailReachable = false;
+    const isFilledText = (v: unknown): boolean => typeof v === 'string' && v.trim() !== '';
     if (outlet.partnerId && hasReKycFlags(reKycFlags)) {
       // Load the CURRENTLY-PERSISTED values, keyed by the SAME dtoField names. Stored
       // columns VERIFIED against the Prisma models (schema.prisma):
@@ -2568,9 +2674,16 @@ export class KycService {
         select: {
           ownerName: true, phone: true, gstNumber: true, panNumber: true,
           bankName: true, bankAccountHolder: true, bankAccountNumber: true,
-          ifscCode: true, upiId: true, upiCaptureMethod: true,
+          ifscCode: true, upiId: true, upiCaptureMethod: true, paymentDetailsStatus: true,
         },
       });
+      // "Nothing on file" cheque rule: the bank rail must be reachable — account number AND IFSC each flagged OR
+      // VISIBLY stored (a hidden self-captured payout counts as empty) — the wizard's isRailReachable('bank').
+      const payoutVisible = !this.isPayoutHidden(storedPartner?.paymentDetailsStatus);
+      const filledVisible = (v: string | null | undefined) => payoutVisible && typeof v === 'string' && v.trim() !== '';
+      bankRailReachable =
+        (isReKycFlagSet(reKycFlags, 'accountNumber') || filledVisible(storedPartner?.bankAccountNumber)) &&
+        (isReKycFlagSet(reKycFlags, 'ifscCode') || filledVisible(storedPartner?.ifscCode));
       storedPayout = {
         upiId: storedPartner?.upiId ?? null,
         upiCaptureMethod: storedPartner?.upiCaptureMethod ?? null,
@@ -2594,6 +2707,15 @@ export class KycService {
       };
       const lock = applyReKycTextLock(reKycFlags, incomingText, stored);
       text = lock.effective;
+      openedTextFields = lock.opened.filter((f) => isFilledText(incomingText[f]));
+      // Stale outlets list: the wizard OPENED a field by the "nothing on file" rule, but a valid value is now on
+      // file (so it would be pinned). Never drop what the rep typed silently — refuse with a reason they can act on.
+      const staleText = (dto.reKycOpenedFields ?? []).filter((f) => lock.blocked.includes(f));
+      if (staleText.length) {
+        throw new BadRequestException(
+          `${staleText.map((f) => REKYC_TEXT_LABELS[f] ?? f).join(', ')} is already on file for this outlet and can't be changed in this re-KYC — go back to the KYC list, reopen the outlet and submit again.`,
+        );
+      }
       if (lock.blocked.length) {
         // Pin (not 400) — avoids false positives from formatting drift; the FE pre-fills
         // non-flagged fields from `stored`, so a changed value here is a tamper/observability signal.
@@ -2638,7 +2760,7 @@ export class KycService {
     // to fill — that would deadlock the resubmission.
     const reKycActive = isReKyc && hasReKycFlags(reKycFlags);
     const canProvide = (field: string): boolean =>
-      !reKycActive || (reKycFlags as Record<string, unknown> | null)?.[field] === true;
+      !reKycActive || isReKycFlagSet(reKycFlags, field); // group-aware (payment details are one group)
 
     // Resolve the effective payout mode (brand-new): prefer the DTO's explicit mode (the FE always
     // sends it); otherwise derive it only when the mandate pins exactly one mode. Never silently
@@ -2717,6 +2839,27 @@ export class KycService {
     // Government Registration Document tenants (flag ON) REPLACE this check with §5.2 rule 3 (a GSTIN is required iff
     // the GST Certificate is the chosen document) — `kycGstinRequired` is ignored for them (decision 9). The plan also
     // derives a blank PAN from the GSTIN, so it runs BEFORE partnerDetails is built from `text`.
+    // ── RE-KYC DOCUMENT LOCK inputs (field-flagged re-KYC only) — resolved BEFORE any write so a refusal never
+    //    leaves an orphan draft. The PRIOR submission (the partner's latest) is what is "on file": its documents are
+    //    carried forward below, and an unflagged slot with NOTHING on it is opened by the "nothing on file" rule
+    //    (common/rekyc-fields notOnFileDocTypes — the sales outlets list mirrors it as existingKyc.onFileDocTypes).
+    let priorForCarry: Prisma.KycSubmissionGetPayload<{ include: { documents: true } }> | null = null;
+    let allowedDocs: Set<string> | null = null;
+    let openedDocTypes = new Set<string>();
+    if (hasReKycFlags(reKycFlags) && outlet.partnerId) {
+      priorForCarry = await this.loadOnFileSubmission(outlet.partnerId);
+      const onFile = (priorForCarry?.documents ?? []).map((d) => d.documentType as string);
+      openedDocTypes = notOnFileDocTypes(reKycFlags, onFile, { bankRailReachable });
+      allowedDocs = allowedDocTypes(reKycFlags, onFile, { bankRailReachable }) ?? new Set<string>();
+      // Stale outlets list: the wizard opened a slot by the rule but a document is now on file (or the slot is
+      // otherwise shut) → refuse loudly rather than silently dropping the upload. Registration documents on a
+      // flag-ON tenant are judged by the plan (accepted prior) below.
+      const stale = (dto.reKycOpenedDocTypes ?? []).filter(
+        (t) => !(govRegOn && isGovRegType(t)) && !allowedDocs!.has(t) && (dto.documents ?? []).some((d) => d.type === t),
+      );
+      if (stale.length) throw new BadRequestException(reKycStaleDocMessage(stale));
+    }
+
     let govRegPlan: GovRegPlan | null = null;
     if (govRegOn) {
       const planned = await this.planGovRegistration({
@@ -2726,6 +2869,7 @@ export class KycService {
         partnerId: outlet.partnerId ?? null,
         canProvide,
         text,
+        reKycFlags,
       });
       govRegPlan = planned.plan;
       text = planned.text;
@@ -2870,6 +3014,36 @@ export class KycService {
       // the body carried none). A re-KYC that sets no routing field of C never changes the mode.
       paymentMode: payoutRail,
     };
+
+    // ── RE-KYC CANCELLED CHEQUE vs the bank account it verifies (money path; mirrored by the wizard) ──
+    //  • the submission stages the UPI rail → the bank rail is cleared at approval → NO cheque (none accepted,
+    //    none carried);
+    //  • it stages a bank account / IFSC DIFFERENT from the stored one (normalised: account trimmed, IFSC trimmed +
+    //    upper-cased) → a NEW cheque is REQUIRED — the cheque already on file verifies the old account, and approval
+    //    would otherwise mark an unchecked new account VERIFIED. Refused here, before any write;
+    //  • otherwise (no bank routing staged, or the same account) the cheque on file stays valid.
+    let chequeExcluded = false;
+    if (isReKyc) {
+      const sameAcct = (a: unknown, b: unknown) => String(a ?? '').trim() === String(b ?? '').trim();
+      const sameIfsc = (a: unknown, b: unknown) => String(a ?? '').trim().toUpperCase() === String(b ?? '').trim().toUpperCase();
+      if (payoutRail === 'upi') {
+        chequeExcluded = true;
+      } else if (partnerDetails.bankAccountNumber !== undefined || partnerDetails.ifscCode !== undefined) {
+        const changed =
+          !sameAcct(partnerDetails.bankAccountNumber ?? storedPayout?.bankAccountNumber, storedPayout?.bankAccountNumber) ||
+          !sameIfsc(partnerDetails.ifscCode ?? storedPayout?.ifscCode, storedPayout?.ifscCode);
+        if (changed) {
+          const incoming = (dto.documents ?? []).filter((d) => d.type === 'CANCELLED_CHEQUE');
+          let priorKeys = new Set((priorForCarry?.documents ?? []).map((d) => d.fileKey));
+          if (!priorForCarry && incoming.length) {
+            const p = await this.loadOnFileSubmission(outlet.partnerId!);
+            priorKeys = new Set((p?.documents ?? []).map((d) => d.fileKey));
+          }
+          const hasNewCheque = incoming.some((d) => !d.fileKey || !priorKeys.has(d.fileKey));
+          if (!hasNewCheque) throw new BadRequestException(REKYC_NEW_CHEQUE_MESSAGE);
+        }
+      }
+    }
 
     // Identity details for the GROUP-AWARE uniqueness gate — built from the LOCKED/effective
     // values actually being persisted (so a re-KYC resubmit that pins non-flagged fields to
@@ -3437,6 +3611,7 @@ export class KycService {
           if (govRegPlan.number) meta[GOV_REG_META_NUMBER] = govRegPlan.number;
           if (govRegPlan.type === 'GOVREG_OTHER' && govRegPlan.name) meta[GOV_REG_META_NAME] = govRegPlan.name;
         }
+        if (govRegPlan.openedNotOnFile) meta[REKYC_OPENED_META_KEY] = REKYC_OPENED_NOT_ON_FILE;
         await tx.kycDocument.create({
           data: {
             kycSubmissionId: created.id,
@@ -3465,7 +3640,7 @@ export class KycService {
             mimeType: c.mimeType,
             fileSizeBytes: c.fileSizeBytes,
             status: 'PENDING',
-            metadata: (c.metadata ?? undefined) as Prisma.InputJsonValue | undefined,
+            metadata: withoutOpenedTag(c.metadata as Prisma.JsonValue | null | undefined),
           },
         });
       }
@@ -3502,6 +3677,22 @@ export class KycService {
       return created;
     });
 
+    // Re-KYC "nothing on file": what this submission CAPTURED in slots the rule opened (text the rep filled +
+    // documents actually supplied) — recorded on the DRAFT history row (audit) and surfaced to reviewers
+    // (getOne `reKycNotOnFile`) as "Newly captured — nothing was on file". Absent when nothing was opened.
+    const openedDocsCaptured = [
+      ...new Set([
+        ...(dto.documents ?? [])
+          .filter((d) => !!d.type && openedDocTypes.has(d.type) && !(govRegOn && isGovRegType(d.type)))
+          .map((d) => d.type as string),
+        ...(govRegPlan?.openedNotOnFile && govRegPlan.incomingDoc?.type ? [govRegPlan.incomingDoc.type as string] : []),
+      ]),
+    ].sort();
+    const reKycNotOnFile =
+      openedTextFields.length || openedDocsCaptured.length
+        ? { fields: [...openedTextFields].sort(), docTypes: openedDocsCaptured }
+        : null;
+
     // 6. Log initial status history (DRAFT — not yet routed; consent() records the
     //    transition to the approver bucket once the outlet-owner OTP is verified).
     await this.prisma.kycStatusHistory.create({
@@ -3509,7 +3700,13 @@ export class KycService {
         kycSubmissionId: submission.id,
         toStatus: status as never,
         changedByUserId: user.sub,
-        notes: 'Saved — awaiting outlet consent (OTP) before routing to the approver',
+        notes: reKycNotOnFile
+          ? `Saved — awaiting outlet consent (OTP) before routing to the approver. Newly captured (nothing was on file): ${[
+              ...reKycNotOnFile.fields.map((f) => REKYC_TEXT_LABELS[f] ?? f),
+              ...reKycNotOnFile.docTypes.map((t) => REKYC_DOC_LABELS[t] ?? GOV_REG_LABELS[t as GovRegistrationDocType] ?? t),
+            ].join(', ')}`
+          : 'Saved — awaiting outlet consent (OTP) before routing to the approver',
+        ...(reKycNotOnFile ? { metadata: { reKycNotOnFile } as Prisma.InputJsonValue } : {}),
       },
     });
 
@@ -3517,27 +3714,35 @@ export class KycService {
     const docPromises: Promise<unknown>[] = [];
 
     // RE-KYC LOCK (documents): when the admin flagged specific fields, the rep may only
-    // change documents whose `type` is a flagged doc type. A non-flagged incoming doc is
-    // NOT trusted from the payload; instead the prior submission's document of that type is
-    // CARRIED FORWARD server-side below. null = no field flags → process all docs.
-    const allowedDocs = allowedDocTypes(reKycFlags);
-
+    // change documents whose `type` is a flagged doc type — OR a re-KYC document slot with
+    // NOTHING on the prior submission (isDocSlotMissingOnFile: e.g. an imported outlet with no
+    // owner photo / address proof / cheque / GST certificate — locking an empty required slot
+    // would deadlock the re-KYC). A non-flagged incoming doc whose slot HAS a document is NOT
+    // trusted from the payload; the prior submission's document of that type is CARRIED FORWARD
+    // server-side below. null = no field flags → process all docs.
+    //
     // Carry forward non-flagged documents from the PRIOR submission. A re-KYC resubmit
     // creates a NEW KycSubmission and KycDocument rows are keyed to it, so simply skipping
     // the non-flagged incoming docs would leave the new submission with NO document of that
     // type (the reviewer would see an empty panel — data loss). Copy the prior submission's
     // rows for every non-flagged, non-signature type (server-authoritative: a locked doc can
-    // neither be dropped nor swapped for a crafted fileKey).
+    // neither be dropped nor swapped for a crafted fileKey). The SAME prior submission decides
+    // what is "on file" (the sales outlets list mirrors it as existingKyc.onFileDocTypes). Both were resolved
+    // BEFORE the create transaction (priorForCarry / allowedDocs) so a stale-list refusal never orphans a draft.
     if (allowedDocs && outlet.partnerId) {
-      const prior = await this.prisma.kycSubmission.findFirst({
-        where: { partnerId: outlet.partnerId, id: { not: submission.id } },
-        orderBy: { createdAt: 'desc' },
-        include: { documents: true },
-      });
+      const allowed = allowedDocs;
       const carried = new Set<string>();
-      for (const d of prior?.documents ?? []) {
+      // Payment group (owner 2026-12-07): a cheque opened only because ANOTHER payment field was flagged keeps the
+      // prior cheque when the rep sends none (e.g. switched to UPI, or kept the same account) — never silently lost.
+      const chequeFlaggedItself = (reKycFlags as Record<string, unknown> | null)?.cancelledCheque === true;
+      const chequeSent = (dto.documents ?? []).some((x) => x.type === 'CANCELLED_CHEQUE');
+      for (const d of priorForCarry?.documents ?? []) {
         if (d.documentType === 'SIGNATURE') continue; // signature is always re-collected below
-        if (allowedDocs.has(d.documentType)) continue; // flagged → the rep provides a new one
+        // A UPI submission clears the bank rail at approval → its cheque is never carried (money path above).
+        if (d.documentType === 'CANCELLED_CHEQUE' && chequeExcluded) continue;
+        // Kept only when the bank account is UNCHANGED (a changed one was refused above without a new cheque).
+        const keepGroupCheque = d.documentType === 'CANCELLED_CHEQUE' && !chequeFlaggedItself && !chequeSent;
+        if (allowed.has(d.documentType) && !keepGroupCheque) continue; // flagged → the rep provides a new one
         // Flag ON: registration documents are carried inside the create transaction from the ACCEPTED prior
         // (planGovRegistration / audit #5–#6), never from this latest-any-status submission.
         if (govRegOn && isGovRegType(d.documentType)) continue;
@@ -3556,7 +3761,8 @@ export class KycService {
               status: 'PENDING',
               // Decision 17 (owner-approved platform-wide, §6.3): carry the document's metadata for ALL types — a
               // registration number (GOVREG_*) and a Bajaj imported OTHER's `label` survive the re-KYC. Null → omitted.
-              metadata: (d.metadata ?? undefined) as Prisma.InputJsonValue | undefined,
+              // The "nothing on file" capture tag is NOT carried: a carried document is no longer newly captured.
+              metadata: withoutOpenedTag(d.metadata),
             },
           }),
         );
@@ -3568,9 +3774,21 @@ export class KycService {
         if (!doc.type) continue;
         // Government Registration Document (flag ON): already created inside the create transaction (3c-b).
         if (govRegPlan?.incomingDoc && doc === govRegPlan.incomingDoc) continue;
+        // Flag ON: a registration document is accepted ONLY through the plan above (its editability — flagged or
+        // nothing on file — is decided there against the ACCEPTED prior, §6.3). Any other one is ignored here.
+        if (govRegOn && isGovRegType(doc.type)) {
+          this.logger.warn(
+            `re-KYC lock: ignored registration document ${doc.type} on outlet ${outlet.outletCode} (not the planned document)`,
+          );
+          continue;
+        }
 
-        // Non-flagged types are carried forward from the prior submission above — ignore any
-        // incoming (untrusted) doc of that type on a re-KYC resubmit.
+        // A UPI submission clears the bank rail at approval → no cheque is stored with it (the wizard never sends
+        // one in UPI mode; an old cached form might).
+        if (doc.type === 'CANCELLED_CHEQUE' && chequeExcluded) continue;
+
+        // Locked types (flagged NOT, and a document IS on file) are carried forward from the prior
+        // submission above — ignore any incoming (untrusted) doc of that type on a re-KYC resubmit.
         if (allowedDocs && !allowedDocs.has(doc.type)) {
           this.logger.warn(
             `re-KYC lock: ignored non-flagged document type ${doc.type} on outlet ${outlet.outletCode} (prior carried forward)`,
@@ -3610,6 +3828,10 @@ export class KycService {
               mimeType: doc.mimeType ?? null,
               fileSizeBytes: doc.fileSizeBytes ?? null,
               status: 'PENDING',
+              // Captured in a slot opened by the re-KYC "nothing on file" rule → tagged for reviewers.
+              ...(openedDocTypes.has(doc.type)
+                ? { metadata: { [REKYC_OPENED_META_KEY]: REKYC_OPENED_NOT_ON_FILE } as Prisma.InputJsonValue }
+                : {}),
             },
           }),
         );
@@ -4357,6 +4579,9 @@ export class KycService {
         // D2: the key exists ONLY for a flag-on tenant (decided by the RECORD's tenant) — flag-off JSON unchanged.
         ...(fastTrackOn ? { fastTrack: fastTrackFromHistory(submission.statusHistory) } : {}),
         ...(govRegOn ? { govRegistration } : {}),
+        // Re-KYC "nothing on file": { fields, docTypes } captured in slots the rule opened (from the DRAFT history row
+        // create() wrote) → reviewers tag them "Newly captured — nothing was on file". Absent otherwise.
+        ...reKycNotOnFileFromHistory(submission.statusHistory),
         // UI audit A (flag ON only): the exact GST Registration Types gstDetails / approval accept now + whether a
         // group GSTIN exists. Present for grouped AND ungrouped outlets (classificationLock is null when unlocked).
         ...(govRegOn && classification?.signals ? { govRegClassification: classification.signals } : {}),

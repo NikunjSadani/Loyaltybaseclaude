@@ -166,10 +166,38 @@ export function reKycRemarks(flags: ReKycFlags): string {
   return flags && typeof flags.remarks === 'string' ? flags.remarks : '';
 }
 
-/** The flagged keys (booleans that are true), in canonical order. */
+/**
+ * PAYMENT DETAILS ARE ONE GROUP (owner-approved platform-wide 2026-12-07): any ONE of these flags opens the WHOLE
+ * payment section on that re-KYC — the bank/UPI method (within the permitted rails), every bank field, the UPI ID and
+ * the cheque slot. The per-field flag columns stay accepted; any of them unlocks the group.
+ * MUST match api/src/common/rekyc-fields.ts PAYOUT_GROUP_FLAG_KEYS.
+ */
+export const PAYOUT_GROUP_FLAG_KEYS: readonly ReKycFlagKey[] = [
+  'bankName',
+  'accountHolderName',
+  'accountNumber',
+  'ifscCode',
+  'upiId',
+  'cancelledCheque',
+];
+
+/** The single label the payment group is shown as (rep banner + approver highlight). */
+export const PAYOUT_GROUP_LABEL = 'Payment details (bank or UPI)';
+
+/** True when any payment-group flag is set (→ the whole payment section is editable). */
+export function isPayoutGroupOpen(flags: ReKycFlags): boolean {
+  return !!flags && PAYOUT_GROUP_FLAG_KEYS.some((k) => flags[k] === true);
+}
+
+/**
+ * The flagged keys (booleans that are true), in canonical order — THE single place the payment group is expanded:
+ * when any payment-group flag is set, every payment-group key counts as flagged, so isWizardFieldFlagged /
+ * isWizardFieldEditable / lib/payout-rail (editable fields, reachable rails, the method toggle) all see the group.
+ */
 export function flaggedKeys(flags: ReKycFlags): ReKycFlagKey[] {
   if (!flags) return [];
-  return REKYC_FIELD_KEYS.filter((k) => flags[k] === true);
+  const group = isPayoutGroupOpen(flags);
+  return REKYC_FIELD_KEYS.filter((k) => flags[k] === true || (group && PAYOUT_GROUP_FLAG_KEYS.includes(k)));
 }
 
 /** Is a wizard field (looked up by its form key OR doc key) flagged for re-KYC? */
@@ -181,17 +209,135 @@ export function isWizardFieldFlagged(flags: ReKycFlags, wizardKey: string): bool
   });
 }
 
+/** Why a required text value on file can't stand (server-judged — api/src/common/rekyc-fields textIssueOnFile). */
+export type TextIssue = 'MISSING' | 'INVALID';
+
+/**
+ * What the outlet has ON FILE from its previous KYC (re-KYC only) — BOTH judged by the server, never here:
+ *   - `docTypes`: the document types on the previous submission — existingKyc.onFileDocTypes (the SAME submission
+ *     the server carries documents forward from). Absent / null = unknown (older server) → no relaxation.
+ *   - `textIssues`: existingKyc.onFileTextIssues — the unflagged REQUIRED text fields (partnerName, address, city,
+ *     state, pincode) whose value on file is MISSING / INVALID, judged from exactly the columns the server pins.
+ */
+export interface ReKycOnFile {
+  docTypes?: readonly string[] | null;
+  textIssues?: Partial<Record<string, TextIssue>> | null;
+}
+
+/**
+ * ⚖️ OWNER DECISION (2026-12-07): Option A — THE one switch for the scope of the "nothing on file" rule.
+ *   'WHEN_RELATED_FIELDS_FLAGGED' (DECIDED, active): owner photo / address proof / board photo / self-declaration
+ *       (and the 5 required text fields) always open when missing; an empty CHEQUE opens only when the re-KYC is
+ *       changing PAYOUT details — any of bankName, accountHolderName, accountNumber, ifscCode OR upiId flagged
+ *       ("bank account details" = bank OR UPI, owner) — and only in bank mode with the bank rail reachable (UPI
+ *       mode → no cheque); an empty GST / registration document opens only when GST number or PAN is flagged.
+ *   'ALWAYS' (previous): every unflagged empty document slot opens on ANY field-flagged re-KYC.
+ * MUST stay equal to api/src/common/rekyc-fields.ts notOnFileScope().
+ */
+export type NotOnFileScope = 'ALWAYS' | 'WHEN_RELATED_FIELDS_FLAGGED';
+export function notOnFileScope(): NotOnFileScope {
+  return 'WHEN_RELATED_FIELDS_FLAGGED';
+}
+
+/** Whether the "nothing on file" rule applies to this flag key on this re-KYC (scope switch above).
+ *  "Changing payout details" = the payment group is open (any bank field / UPI / cheque flagged). */
+export function isNotOnFileRuleInScope(k: ReKycFlagKey, flags: ReKycFlags, scope: NotOnFileScope = notOnFileScope()): boolean {
+  if (scope === 'ALWAYS' || !flags) return true;
+  if (k === 'cancelledCheque') return isPayoutGroupOpen(flags);
+  if (k === 'gstCertificate') return flags.gstNumber === true || flags.panNumber === true;
+  return true;
+}
+
+/** The canonical flag key behind a wizard key (form key or doc key), if any. */
+function flagKeyFor(wizardKey: string): ReKycFlagKey | undefined {
+  return REKYC_FIELD_KEYS.find((k) => REKYC_FIELDS[k].formKey === wizardKey || REKYC_FIELDS[k].docKey === wizardKey);
+}
+
+/** The server-judged issue with an unflagged required text field on file (field-flagged re-KYC only), or null. */
+export function wizardTextIssue(flags: ReKycFlags, wizardKey: string, onFile?: ReKycOnFile | null): TextIssue | null {
+  if (!onFile?.textIssues || !hasReKycFlags(flags) || isWizardFieldFlagged(flags, wizardKey)) return null;
+  const issue = onFile.textIssues[wizardKey];
+  return issue === 'MISSING' || issue === 'INVALID' ? issue : null;
+}
+
+/**
+ * THE "nothing on file" rule (mirror of the server's notOnFileDocTypes / reKycTextIssues). True only on a
+ * FIELD-FLAGGED re-KYC, for a slot the admin did NOT flag, when:
+ *   - a DOCUMENT slot has no document of its type(s) on the previous submission (the GST / registration slot
+ *     `businessDoc` counts any registration type) and the rule is in scope (notOnFileScope), or
+ *   - the server reports the REQUIRED text field MISSING / INVALID on file (onFileTextIssues).
+ * Such a slot is EDITABLE (and required wherever the normal rules require it) — the wizard shows a
+ * "Not on file — …" / "Invalid on file — …" note. A slot that HAS a document / a valid value stays locked unless
+ * flagged. (The cheque's extra bank-rail condition lives in the wizard, which owns the rail context.)
+ */
+export function isWizardFieldMissingOnFile(flags: ReKycFlags, wizardKey: string, onFile?: ReKycOnFile | null): boolean {
+  if (!onFile || !hasReKycFlags(flags) || isWizardFieldFlagged(flags, wizardKey)) return false;
+  const k = flagKeyFor(wizardKey);
+  if (!k) return false;
+  const def = REKYC_FIELDS[k];
+  if (def.docKey === wizardKey) {
+    if (!onFile.docTypes || !isNotOnFileRuleInScope(k, flags)) return false;
+    const types: readonly string[] = k === 'gstCertificate' ? GOV_REG_DOC_TYPES : def.docType ? [def.docType] : [];
+    return types.length > 0 && !types.some((t) => onFile.docTypes!.includes(t));
+  }
+  return wizardTextIssue(flags, wizardKey, onFile) !== null;
+}
+
+/** A document slot that HAS a document on file (server list known) — the server carries it forward. */
+export function isDocOnFile(wizardKey: string, onFile?: ReKycOnFile | null): boolean {
+  if (!onFile?.docTypes) return false;
+  const k = flagKeyFor(wizardKey);
+  if (!k) return false;
+  const def = REKYC_FIELDS[k];
+  if (def.docKey !== wizardKey) return false;
+  const types: readonly string[] = k === 'gstCertificate' ? GOV_REG_DOC_TYPES : def.docType ? [def.docType] : [];
+  return types.some((t) => onFile.docTypes!.includes(t));
+}
+
+/** Reviewer tag for a field / document captured in a slot that had NOTHING on file (server getOne reKycNotOnFile). */
+export const NEWLY_CAPTURED_TAG = 'Newly captured — nothing was on file';
+/** Labels for reKycNotOnFile.fields (CreateKycDto names) and .docTypes (KYC document types). */
+export const NOT_ON_FILE_FIELD_LABELS: Readonly<Record<string, string>> = {
+  partnerName: 'Owner / contact name',
+  address: 'Street address',
+  city: 'City',
+  state: 'State',
+  pincode: 'Pincode',
+};
+export const NOT_ON_FILE_DOC_LABELS: Readonly<Record<string, string>> = {
+  SELFIE: 'Owner photo',
+  SHOP_ESTABLISHMENT: 'Address proof',
+  STORE_BOARD_PHOTO: 'Store board photo',
+  CANCELLED_CHEQUE: 'Cancelled cheque',
+  SELF_DECLARATION: 'Self declaration',
+  GST_CERTIFICATE: 'GST certificate',
+  GOVREG_FSSAI_LICENSE: 'FSSAI licence',
+  GOVREG_TRADE_LICENSE: 'Trade licence',
+  GOVREG_SHOP_ESTABLISHMENT: 'Shop & Establishment registration',
+  GOVREG_UDYAM_CERTIFICATE: 'Udyam certificate',
+  GOVREG_OTHER: 'Registration document (other)',
+};
+
+/** Was THIS field flagged by the admin itself (not merely opened by the payment group)? Drives wording only. */
+export function isWizardFieldFlaggedItself(flags: ReKycFlags, wizardKey: string): boolean {
+  if (!flags) return false;
+  return REKYC_FIELD_KEYS.some(
+    (k) => flags[k] === true && (REKYC_FIELDS[k].formKey === wizardKey || REKYC_FIELDS[k].docKey === wizardKey),
+  );
+}
+
 /**
  * Editability of a mapped KYC field during wizard re-entry:
  *   - no field flags present (first-time OR blanket rejection) → editable (full form)
- *   - field flags present → editable ONLY if THIS field is the one the admin flagged
+ *   - field flags present → editable if THIS field is the one the admin flagged, OR (when `onFile` is given) it has
+ *     nothing on file (isWizardFieldMissingOnFile)
  *
  * NOTE: this governs the MAPPED KYC data fields only. The consent step (OTP, signature,
  * terms) is always re-collected on resubmit and must stay active regardless.
  */
-export function isWizardFieldEditable(flags: ReKycFlags, wizardKey: string): boolean {
+export function isWizardFieldEditable(flags: ReKycFlags, wizardKey: string, onFile?: ReKycOnFile | null): boolean {
   if (!hasReKycFlags(flags)) return true;
-  return isWizardFieldFlagged(flags, wizardKey);
+  return isWizardFieldFlagged(flags, wizardKey) || isWizardFieldMissingOnFile(flags, wizardKey, onFile);
 }
 
 /**
@@ -201,9 +347,16 @@ export function isWizardFieldEditable(flags: ReKycFlags, wizardKey: string): boo
  * Omitted / false → exactly today's labels (flag-OFF tenants, incl. Deoleo).
  */
 export function flaggedLabels(flags: ReKycFlags, opts?: { govReg?: boolean }): string[] {
-  return flaggedKeys(flags).map((k) =>
-    opts?.govReg === true && k === 'gstCertificate' ? GOV_REG_HEADING : REKYC_FIELDS[k].label,
-  );
+  const out: string[] = [];
+  for (const k of flaggedKeys(flags)) {
+    // The payment group is listed ONCE (owner 2026-12-07), at the position of its first key.
+    if (PAYOUT_GROUP_FLAG_KEYS.includes(k)) {
+      if (!out.includes(PAYOUT_GROUP_LABEL)) out.push(PAYOUT_GROUP_LABEL);
+      continue;
+    }
+    out.push(opts?.govReg === true && k === 'gstCertificate' ? GOV_REG_HEADING : REKYC_FIELDS[k].label);
+  }
+  return out;
 }
 
 /** Prisma DocumentType values whose flag is set — to badge flagged document tabs/rows in the reviewer. */

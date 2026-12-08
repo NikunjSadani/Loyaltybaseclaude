@@ -3,13 +3,15 @@
  * the backend). allowed = permitted (tenant UPI gate + mandate) ∩ reachable (each routing field
  * editable OR stored). One allowed → locked; two → free; locked fields never block the step.
  *
- *   RR1 Deoleo-like: UPI OFF, live bank, upiId flagged → locked to bank (no re-KYC note), submit OK
- *   RR2 upiId flagged, live bank, UPI on, bank stored → default UPI, toggle FREE
- *   RR3 upiId flagged, live bank but NO stored IFSC → bank unreachable → locked to UPI + note
- *   RR4 accountNumber-only flagged on a live-UPI partner, no stored IFSC → locked to UPI + note
+ *   PAYMENT GROUP (owner-approved 2026-12-07): ANY payout flag opens EVERY payout field, so both rails are
+ *   reachable and only the tenant / outlet PERMITTED rails can lock the toggle.
+ *   RR1 Deoleo-like: UPI OFF, live bank, upiId flagged → locked to bank by the TENANT (no re-KYC note); the bank
+ *       fields are now editable (group) and the submit posts them
+ *   RR2 upiId flagged, live bank, UPI on → toggle FREE, opens on the live rail (bank)
+ *   RR3 upiId flagged, live bank with NO stored IFSC → still FREE (IFSC is editable now), never a re-KYC lock
+ *   RR4 accountNumber-only flagged on a live-UPI partner → FREE; the UPI is editable too
  *   RR5 blanket re-KYC (no field flags) → toggle free, opens on the live rail
- *   RR6 bank routing flagged on a live-UPI partner → bank chosen; the LOCKED (empty) bank name /
- *       holder never block the step → submit posts the typed account + IFSC
+ *   RR6 bank routing flagged on a live-UPI partner → switch to bank; ALL bank fields editable and REQUIRED
  */
 import React from 'react';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
@@ -153,7 +155,7 @@ afterEach(() => {
 });
 
 describe('Re-KYC payout rail — reachability rules (mirrors the backend)', () => {
-  it('RR1: Deoleo-like (UPI off, live bank, upiId flagged) → locked to bank, no re-KYC note, submit not blocked', async () => {
+  it('RR1→GROUP: Deoleo-like (UPI off, live bank, upiId flagged) → locked to bank by the tenant, bank editable, submit OK', async () => {
     tenant.upiEnabled = false;
     const posted = install(existingKyc('bank'), { upiId: true });
     const { container } = await walkToBankStep();
@@ -162,13 +164,13 @@ describe('Re-KYC payout rail — reachability rules (mirrors the backend)', () =
     expect(screen.queryByTestId('manual-upi-input')).not.toBeInTheDocument();
     const acct = await screen.findByPlaceholderText('Account number');
     expect(acct).toHaveValue('123456789012');
-    expect(acct).toBeDisabled();
+    expect(acct).not.toBeDisabled(); // payment group
     await signConsentSubmit(container, posted);
     expect(posted[0].paymentMode).toBe('bank');
     expect(posted[0].accountNumber).toBe('123456789012');
   }, 20000);
 
-  it('RR2: upiId flagged, live bank (complete), UPI on → default UPI and the toggle is free', async () => {
+  it('RR2→GROUP: upiId flagged, live bank (complete), UPI on → toggle free, opens on the FLAGGED rail (UPI)', async () => {
     install(existingKyc('bank'), { upiId: true });
     await walkToBankStep();
     expect(await screen.findByTestId('payment-mode-toggle')).toBeInTheDocument();
@@ -177,23 +179,25 @@ describe('Re-KYC payout rail — reachability rules (mirrors the backend)', () =
     expect(await screen.findByTestId('manual-upi-input')).not.toBeDisabled();
   }, 20000);
 
-  it('RR3: upiId flagged, live bank but NO stored IFSC → bank unreachable → locked to UPI with the note', async () => {
+  it('RR3→GROUP: upiId flagged, live bank but NO stored IFSC → still free (IFSC editable), no re-KYC lock note', async () => {
     install(existingKyc('bank', { ifscCode: '' }), { upiId: true });
     await walkToBankStep();
-    expect(screen.queryByTestId('payment-mode-toggle')).not.toBeInTheDocument();
-    expect(await screen.findByTestId('rekyc-rail-lock-note')).toHaveTextContent(RAIL_LOCK_NOTE);
-    expect(await screen.findByTestId('manual-upi-input')).not.toBeDisabled();
+    expect(await screen.findByTestId('payment-mode-toggle')).toBeInTheDocument();
+    expect(screen.queryByTestId('rekyc-rail-lock-note')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /bank account/i })); // opens on the flagged rail (UPI)
+    expect(await screen.findByPlaceholderText('HDFC0001234')).not.toBeDisabled();
   }, 20000);
 
-  it('RR4: accountNumber-only flagged on a live-UPI partner (no stored IFSC) → locked to UPI with the note', async () => {
+  it('RR4→GROUP: accountNumber-only flagged on a live-UPI partner → free, opens on the FLAGGED rail (bank); UPI editable too', async () => {
     install(existingKyc('upi'), { accountNumber: true });
     await walkToBankStep();
-    expect(screen.queryByTestId('payment-mode-toggle')).not.toBeInTheDocument();
-    expect(await screen.findByTestId('rekyc-rail-lock-note')).toHaveTextContent(RAIL_LOCK_NOTE);
+    expect(await screen.findByTestId('payment-mode-toggle')).toBeInTheDocument();
+    expect(screen.queryByTestId('rekyc-rail-lock-note')).not.toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /bank account/i })).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(screen.getByRole('button', { name: /upi id/i }));
     const upi = await screen.findByTestId('manual-upi-input');
     expect(upi).toHaveValue('verma@okaxis');
-    expect(upi).toBeDisabled();
-    expect(screen.queryByPlaceholderText('Account number')).not.toBeInTheDocument();
+    expect(upi).not.toBeDisabled();
   }, 20000);
 
   it('RR5: blanket re-KYC (no field flags) → toggle free, opens on the live rail (UPI), no note', async () => {
@@ -205,16 +209,32 @@ describe('Re-KYC payout rail — reachability rules (mirrors the backend)', () =
     expect(await screen.findByTestId('manual-upi-input')).not.toBeDisabled();
   }, 20000);
 
-  it('RR6: bank routing flagged on a live-UPI partner → locked empty bank name/holder never block the submit', async () => {
+  it('RR6→GROUP: bank routing flagged on a live-UPI partner → switch to bank; ALL bank fields editable; submit posts them', async () => {
     const posted = install(existingKyc('upi'), { accountNumber: true, ifscCode: true });
     const { container } = await walkToBankStep();
-    expect(await screen.findByRole('button', { name: /bank account/i })).toHaveAttribute('aria-pressed', 'true');
-    expect(await screen.findByPlaceholderText('HDFC Bank')).toBeDisabled();
+    fireEvent.click(await screen.findByRole('button', { name: /bank account/i }));
+    expect(await screen.findByPlaceholderText('HDFC Bank')).not.toBeDisabled(); // group
+    fireEvent.change(screen.getByPlaceholderText('HDFC Bank'), { target: { value: 'ICICI Bank' } });
+    fireEvent.change(screen.getByPlaceholderText('As printed on the passbook'), { target: { value: 'Suresh Verma' } });
     fireEvent.change(screen.getByPlaceholderText('Account number'), { target: { value: '998877665544' } });
     fireEvent.change(screen.getByPlaceholderText('HDFC0001234'), { target: { value: 'ICIC0000001' } });
+    // M1: a NEW bank account needs a NEW cancelled cheque (the carried one verifies the old account)
+    await waitFor(() => expect(screen.getByText('A new cancelled cheque for the changed bank account')).toBeInTheDocument());
+    // the cheque upload re-captures the payment location — answer it immediately
+    Object.defineProperty(navigator, 'geolocation', {
+      configurable: true,
+      value: { getCurrentPosition: (ok: PositionCallback) => ok({ coords: { latitude: 18.52, longitude: 73.85, accuracy: 5 } } as unknown as GeolocationPosition) },
+    });
+    const chequeInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(chequeInput, { target: { files: [new File(['%PDF-1.4'], 'cheque.pdf', { type: 'application/pdf' })] } });
+    await waitFor(() => expect(screen.queryByText('A new cancelled cheque for the changed bank account')).not.toBeInTheDocument());
     await signConsentSubmit(container, posted);
     expect(posted[0].paymentMode).toBe('bank');
     expect(posted[0].accountNumber).toBe('998877665544');
     expect(posted[0].ifscCode).toBe('ICIC0000001');
+    // M1: the cheque posted is the NEW one, never the carried-over cheque of the old account
+    const cheques = (posted[0].documents as Array<{ type: string; fileKey?: string }>).filter((d) => d.type === 'CANCELLED_CHEQUE');
+    expect(cheques).toHaveLength(1);
+    expect(cheques[0].fileKey).not.toBe('k/CANCELLED_CHEQUE.jpg');
   }, 20000);
 });

@@ -12,12 +12,12 @@ import {
 } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
-import { BankOrUpiSection, type PaymentMode, type UpiCaptureMethod } from '@/components/bank-or-upi-section';
+import { BankOrUpiSection, type PaymentMode, type UpiCaptureMethod, type PayoutNoteField } from '@/components/bank-or-upi-section';
 import { CameraErrorPanel } from '@/components/camera/CameraErrorPanel';
 import { classifyCameraError, hasCameraApi, markCameraUserAction, type CameraErrorKind } from '@/lib/camera-guide';
 import { SearchableSelect } from '@/components/ui/searchable-select';
 import { allowedPaymentModes, type OutletPaymentType } from '@/lib/payment-type';
-import { decidePayoutRail, isPayoutFieldEditable, type PayoutRailContext } from '@/lib/payout-rail';
+import { decidePayoutRail, isPayoutFieldEditable, isRailReachable, type PayoutRailContext } from '@/lib/payout-rail';
 import { getGifsySettings } from '@/lib/gifsy-settings';
 import { isValidUpiId } from '@/lib/upi-utils';
 import { INDIAN_STATES } from '@/lib/indian-states';
@@ -25,7 +25,9 @@ import { isValidGstin, panFromGstin, GSTIN_LENGTH } from '@/lib/gstin';
 import { useOutletTypeLabels } from '@/lib/platform/use-outlet-type-labels';
 import {
   hasReKycFlags, isReKycActionable, reKycRemarks, flaggedLabels,
-  isWizardFieldFlagged, isWizardFieldEditable, REKYC_FIELDS,
+  isWizardFieldFlagged, isWizardFieldEditable, isWizardFieldMissingOnFile, isDocOnFile, wizardTextIssue, REKYC_FIELDS,
+  isWizardFieldFlaggedItself, isPayoutGroupOpen, PAYOUT_GROUP_LABEL,
+  type ReKycOnFile, type TextIssue,
 } from '@/lib/rekyc-fields';
 import { useTenantFeatures, normalizeFeatures } from '@/lib/tenant-features';
 import { authHeader } from '@/lib/api-client';
@@ -128,6 +130,14 @@ interface AssignedOutlet {
     /** The server could not read the tenant settings for this outlet's registration summary → treated exactly like a
      *  failed settings read (blocking notice + Retry). */
     govRegistrationUnavailable?: boolean;
+    /** FIELD-FLAGGED re-KYC only: the document types on the previous submission (the one the server carries
+     *  documents forward from). An unflagged document slot with none of its types here is EDITABLE (lib/rekyc-fields
+     *  isWizardFieldMissingOnFile). Absent (older server / failed read) → the strict flag-only lock. */
+    onFileDocTypes?: string[];
+    /** FIELD-FLAGGED re-KYC only, server-judged: unflagged REQUIRED text fields MISSING / INVALID on file. */
+    onFileTextIssues?: Partial<Record<string, TextIssue>>;
+    /** The server could not read what is on file → blocking notice + Retry (like govRegistrationUnavailable). */
+    onFileUnavailable?: boolean;
   };
   reKycRemarks?: string;
   /** Wave-3 grouped-before-KYC child: present ONLY when this outlet has an APPROVED
@@ -546,7 +556,10 @@ export default function NewKYCPage() {
   const featuresReadFailed = !featuresLoading && featuresFailure === 'unavailable';
   /** Same state, reported by the outlet list: the server could not read the tenant settings for this outlet's
    *  registration summary (`existingKyc.govRegistrationUnavailable`) — the pre-fill source is unknown. */
-  const outletGovRegUnavailable = selectedOutlet?.existingKyc?.govRegistrationUnavailable === true;
+  //  Re-KYC "nothing on file": the server could not read what is ON FILE for this outlet (existingKyc.onFileUnavailable)
+  //  → which slots are open is unknown, so the SAME blocking notice + Retry applies (never a silent strict fallback).
+  const outletGovRegUnavailable =
+    selectedOutlet?.existingKyc?.govRegistrationUnavailable === true || selectedOutlet?.existingKyc?.onFileUnavailable === true;
   const featuresUnavailable = featuresReadFailed || outletGovRegUnavailable;
   /** The notice always shows on a failed read; it also HOLDS the flow (SETTINGS_FAILURE_BLOCKS — owner decision). */
   const featuresUnavailableBlocks = featuresUnavailable && SETTINGS_FAILURE_BLOCKS;
@@ -585,7 +598,7 @@ export default function NewKYCPage() {
           setRegisteredPhones(fresh.phones);
           const match = fresh.outlets.find((o) => o.outletId === selectedOutlet.outletId);
           if (match) setSelectedOutlet(match);
-          ok = !!match && match.existingKyc?.govRegistrationUnavailable !== true;
+          ok = !!match && match.existingKyc?.govRegistrationUnavailable !== true && match.existingKyc?.onFileUnavailable !== true;
         }
       } catch {
         ok = false;
@@ -596,7 +609,13 @@ export default function NewKYCPage() {
   useEffect(() => {
     if (!featuresUnavailable) setSettingsRetry('idle');
   }, [featuresUnavailable]);
-  const SETTINGS_UNAVAILABLE_MSG = "Couldn't load settings — check your connection and tap Retry.";
+  /* U6: say WHAT could not be loaded — the outlet's documents on file (re-KYC "nothing on file" read) vs the settings. */
+  const onFileReadFailed =
+    selectedOutlet?.existingKyc?.onFileUnavailable === true && !featuresReadFailed
+    && selectedOutlet?.existingKyc?.govRegistrationUnavailable !== true;
+  const SETTINGS_UNAVAILABLE_MSG = onFileReadFailed
+    ? "Couldn't load this outlet's documents on file — check your connection and tap Retry."
+    : "Couldn't load settings — check your connection and tap Retry.";
   const SETTINGS_RETRY_FAILED_MSG = "Still couldn't load — check your connection and try again.";
   const addressProofRequired = isAddressProofRequired();
   const selfDeclarationRequired = isSelfDeclarationRequired(waiverEnabled, nameMismatch);
@@ -792,7 +811,40 @@ export default function NewKYCPage() {
    *  LOCKED (disabled but pre-filled). A blanket re-KYC (no field flags) or a
    *  first-time KYC keeps everything editable — UNTIL the KYC is submitted, after which
    *  everything locks (KYC-M5: post-submit edits would be silently discarded). */
-  const isFieldLocked = (wizardKey: string) => isSubmitted || !isWizardFieldEditable(selectedOutlet?.reKycFlags, wizardKey);
+  /* "Nothing on file" (owner-approved platform-wide 2026-12-07): on a field-flagged re-KYC an UNFLAGGED slot with
+   * nothing on file — no document of its type on the previous submission (server: existingKyc.onFileDocTypes), or an
+   * empty / invalid required text value — is EDITABLE (and required wherever the normal rules require it) instead of
+   * locked-and-empty, which deadlocked imported outlets (no owner photo / address proof / cheque / GST certificate).
+   * The server applies the SAME rule (api/src/common/rekyc-fields allowedDocTypes / applyReKycTextLock). */
+  const reKycOnFile: ReKycOnFile | null = selectedOutlet?.existingKyc
+    ? {
+        docTypes: selectedOutlet.existingKyc.onFileDocTypes ?? null,
+        // Server-judged from exactly the columns it pins (never re-judged from the prefill here).
+        textIssues: selectedOutlet.existingKyc.onFileTextIssues ?? null,
+      }
+    : null;
+  /** The slot is editable ONLY because nothing is on file (drives the "Not on file" note). Cheque: under Option A the
+   *  cheque is in scope only when the payment group is open, and then it is already group-flagged — so this branch
+   *  never fires today (the group-only cheque note is handled by docFrameState). It is kept for the 'ALWAYS' scope,
+   *  where an empty cheque slot also needs a reachable bank rail (mirrors the server's notOnFileDocTypes). */
+  const isMissingOnFile = (wizardKey: string): boolean => {
+    if (!isWizardFieldMissingOnFile(selectedOutlet?.reKycFlags, wizardKey, reKycOnFile)) return false;
+    if (wizardKey === 'cheque') return isRailReachable('bank', railCtx);
+    return true;
+  };
+  /** THE editability rule for a mapped field / document slot (flagged, blanket / first-time, or nothing on file). */
+  const isSlotEditable = (wizardKey: string): boolean =>
+    isWizardFieldEditable(selectedOutlet?.reKycFlags, wizardKey) || isMissingOnFile(wizardKey);
+  const isFieldLocked = (wizardKey: string) => isSubmitted || !isSlotEditable(wizardKey);
+  /** A LOCKED document slot whose document IS on file (server list): the server carries it forward, so the step
+   *  gates never demand it here — even when its preview could not be loaded (pending:// / foreign / too large /
+   *  storage error / a failed prefill fetch) — and an empty slot reads "On file (kept)" instead of a dead dropzone. */
+  const isKeptOnFile = (docKey: DocKey): boolean => !isSlotEditable(docKey) && isDocOnFile(docKey, reKycOnFile);
+  /** A document requirement is met by a file in the slot, OR the slot is LOCKED on this re-KYC: a locked slot is
+   *  never demanded by the step gates — with a document on file the server carries it forward ("On file (kept)");
+   *  with none (Option A: an unflagged cheque / registration doc when payment / GST-PAN aren't being changed) it is
+   *  simply not part of this re-KYC ("Not on file — not needed in this re-KYC"). First-time / blanket → editable. */
+  const docSatisfied = (docKey: DocKey): boolean => !!docs[docKey] || !isSlotEditable(docKey);
 
   /* ── Pre-fill partner class from outlet ── */
   useEffect(() => {
@@ -878,7 +930,7 @@ export default function NewKYCPage() {
    *   GST-ness is the SERVER's `priorGstness` (mirrors its switch rule exactly); null = none (legacy outlet without a
    *   registration document or GSTIN) → the server allows any type, so every type is offered. An older server without
    *   the field → derived from existingKyc.govRegistration.type (null type → no prior GST-ness). */
-  const govRegEditable = isWizardFieldEditable(selectedOutlet?.reKycFlags, 'businessDoc');
+  const govRegEditable = isSlotEditable('businessDoc');
   const priorGstness: GovRegPriorGstness = (() => {
     const k = selectedOutlet?.existingKyc;
     if (!k) return null;
@@ -887,11 +939,19 @@ export default function NewKYCPage() {
     const t = k.govRegistration?.type;
     return isGovRegType(t) ? (t === 'GST_CERTIFICATE' ? 'GST' : 'NON_GST') : null;
   })();
+  /** "Nothing on file" opened the registration slot while the GST number is LOCKED and BLANK on file: a GST
+   *  Certificate could never carry a GSTIN in this re-KYC → only the non-GST types (the server refuses GST too). */
+  const govRegNonGstOnly =
+    govRegOn && !!selectedOutlet?.existingKyc && isMissingOnFile('businessDoc')
+    && !isWizardFieldEditable(selectedOutlet?.reKycFlags, 'gstNumber')
+    && (selectedOutlet.existingKyc.gstNumber ?? '').trim() === '';
   const govRegOptions: readonly GovRegistrationDocType[] =
-    !!selectedOutlet?.existingKyc && priorGstness !== null
-      && !isWizardFieldEditable(selectedOutlet?.reKycFlags, 'gstNumber')
-      ? GOV_REG_DOC_TYPES.filter((t) => (t === 'GST_CERTIFICATE') === (priorGstness === 'GST'))
-      : GOV_REG_DOC_TYPES;
+    govRegNonGstOnly
+      ? GOV_REG_DOC_TYPES.filter((t) => t !== 'GST_CERTIFICATE')
+      : !!selectedOutlet?.existingKyc && priorGstness !== null
+        && !isWizardFieldEditable(selectedOutlet?.reKycFlags, 'gstNumber')
+        ? GOV_REG_DOC_TYPES.filter((t) => (t === 'GST_CERTIFICATE') === (priorGstness === 'GST'))
+        : GOV_REG_DOC_TYPES;
   /** PAN is TYPED (no GSTIN this submission to derive it from): a non-GST document, OR a GST Certificate whose GST
    *  number is locked on this re-KYC with no GSTIN stored (legacy) — the server then demands the PAN itself. */
   const govRegLegacyGstPan =
@@ -1211,8 +1271,10 @@ export default function NewKYCPage() {
           });
         }
       } catch {
-        // Best-effort prefill — a failure just means the rep re-uploads (text fields
-        // + remark still pre-fill from the outlets list payload).
+        // Best-effort prefill. A failure leaves the slots empty: an EDITABLE slot (flagged / nothing on file) is then
+        // simply captured again, while a LOCKED slot whose document is on file reads "On file (kept)" and is never
+        // demanded by the step gates (isKeptOnFile — the server carries it forward). Text fields + the remark still
+        // pre-fill from the outlets list payload.
         prefilledKycRef.current = null; // allow a retry on re-selection
       }
     })();
@@ -1264,6 +1326,14 @@ export default function NewKYCPage() {
   // reaches the ADDRESS step (where the board photo is captured) so a precise fix is usually
   // already in hand at capture. Non-gated tenants never start a watch (enabled=false).
   const boardPhotoWatch = usePreciseGpsPreWarm(geoFenceTenant && step === 'address');
+  /* A FRESH board fix: stamp it AND move the page clock to the same instant in one batched update. The clock only
+   * ticks (every 30 s) while a fix exists, so after a long-open wizard it could lag the new fix by > 10 minutes and
+   * the fix read as "wrong time" (future) until the next tick. A fresh fix is never "wrong time" now. */
+  const setFreshBoardFix = useCallback((fix: { lat: number; lng: number; accuracy: number }) => {
+    const now = Date.now();
+    setGeoClockMs(now);
+    setBoardPhotoGeo({ ...fix, ts: new Date(now).toISOString() });
+  }, []);
   const captureBoardPhotoGeo = useCallback(() => {
     if (boardPhotoGeoLoadingRef.current) return; // already getting a fix — don't double-fire
     if (!navigator.geolocation) { setBoardPhotoGeoError('Location isn’t supported on this device.'); return; }
@@ -1284,7 +1354,7 @@ export default function NewKYCPage() {
         setBoardPhotoGeoPrecise(false);
         if (fix) {
           boardGeoPrefilledRef.current = false;
-          setBoardPhotoGeo({ lat: fix.lat, lng: fix.lng, accuracy: fix.accuracy, ts: new Date().toISOString() });
+          setFreshBoardFix({ lat: fix.lat, lng: fix.lng, accuracy: fix.accuracy });
           setBoardPhotoLockMs(fix.lockMs);
         } else {
           setBoardPhotoGeoError('Couldn’t get a location fix. Move to open sky and tap Retry.');
@@ -1297,7 +1367,7 @@ export default function NewKYCPage() {
     navigator.geolocation.getCurrentPosition(
       (pos) => {
         boardGeoPrefilledRef.current = false;
-        setBoardPhotoGeo({ lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: Math.round(pos.coords.accuracy), ts: new Date().toISOString() });
+        setFreshBoardFix({ lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: Math.round(pos.coords.accuracy) });
         boardPhotoGeoLoadingRef.current = false;
         setBoardPhotoGeoLoading(false);
       },
@@ -1308,7 +1378,7 @@ export default function NewKYCPage() {
       },
       { timeout: 12000, maximumAge: 0 },
     );
-  }, [geoFenceTenant, boardPhotoWatch]);
+  }, [geoFenceTenant, boardPhotoWatch, setFreshBoardFix]);
 
   const paymentGeoLoadingRef = useRef(false);
   const capturePaymentGeo = useCallback(() => {
@@ -1403,6 +1473,14 @@ export default function NewKYCPage() {
     setFileError('');
     if (next !== 'GST_CERTIFICATE') setForm((f) => (f.gstNumber ? { ...f, gstNumber: '' } : f));
   };
+
+  /* The pre-filled selection is not offered (S3: non-GST only) → move to the first offered type so the picker never
+   * shows (or submits) a type the server would refuse. Only while the slot is editable and nothing is submitted. */
+  useEffect(() => {
+    if (!govRegOn || isSubmitted || !govRegNonGstOnly) return;
+    if (!govRegOptions.includes(govRegType) && govRegOptions.length > 0) changeGovRegType(govRegOptions[0]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [govRegOn, isSubmitted, govRegNonGstOnly, govRegType, govRegOptions.join('|')]);
 
   /** Auto-run conflict check when 10 digits entered. No OTP here. */
   const handleMobileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1888,12 +1966,23 @@ export default function NewKYCPage() {
         return { type: docTypeOf(docKey), dataUrl: doc.dataUrl, fileName: doc.name };
       };
 
+      const reKycOpenedPayload = (): { reKycOpenedFields?: string[]; reKycOpenedDocTypes?: string[] } => {
+        const fields = (['partnerName', 'address', 'city', 'state', 'pincode'] as const).filter((k) => isMissingOnFile(k));
+        const docTypes = (Object.keys(DOC_TYPE_MAP) as DocKey[])
+          .filter((k) => isMissingOnFile(k) && !!docs[k])
+          .map((k) => docTypeOf(k));
+        return {
+          ...(fields.length ? { reKycOpenedFields: [...fields] } : {}),
+          ...(docTypes.length ? { reKycOpenedDocTypes: docTypes } : {}),
+        };
+      };
       const documents: DocPayload[] = [];
       if (docs.businessDoc)    documents.push(buildDocPayload('businessDoc',    docs.businessDoc));
       if (docs.ownerPhoto)     documents.push(buildDocPayload('ownerPhoto',     docs.ownerPhoto));
       if (docs.shopAddressDoc) documents.push(buildDocPayload('shopAddressDoc', docs.shopAddressDoc));
       if (docs.storeBoardPhoto)documents.push(buildDocPayload('storeBoardPhoto',docs.storeBoardPhoto));
-      if (docs.cheque)         documents.push(buildDocPayload('cheque',         docs.cheque));
+      // A cancelled cheque verifies a BANK account — never sent with a UPI submission (the server drops it too).
+      if (docs.cheque && paymentMode === 'bank') documents.push(buildDocPayload('cheque', docs.cheque));
       if (docs.selfDeclaration)documents.push(buildDocPayload('selfDeclaration',docs.selfDeclaration));
 
       // Capture signature from canvas.
@@ -2018,6 +2107,9 @@ export default function NewKYCPage() {
           agreedToComms,
           // Government Registration Document (flag ON only — absent for OFF tenants → identical request).
           ...(govRegOn ? { govRegistration: govRegistrationPayload(govRegType, govRegNumber, govRegName) } : {}),
+          // Re-KYC "nothing on file": what THIS form opened by that rule — lets the server refuse loudly (never drop
+          // silently) when the outlet list was stale. Absent when nothing was opened (request unchanged).
+          ...reKycOpenedPayload(),
           ...(soDeclarationPayload ?? {}),
         }),
       });
@@ -2181,18 +2273,83 @@ export default function NewKYCPage() {
   /** Extra classes for a mapped field, by its wizard key: amber when flagged for
    *  re-entry; a muted/greyed look when LOCKED (non-flagged on a field-level re-KYC). */
   const flagCls = (wizardKey: string) =>
-    isReKYCFlagged(wizardKey)
+    isReKYCFlagged(wizardKey) || (!isSubmitted && isMissingOnFile(wizardKey))
       ? 'border-amber-400 bg-amber-50 focus:border-amber-500 focus:ring-amber-200/40'
       : isFieldLocked(wizardKey)
         ? 'bg-gray-50 text-gray-500 cursor-not-allowed'
         : '';
 
+  /** Whether a document slot is REQUIRED by the normal rules right now (drives "Not on file — optional"). */
+  const isDocSlotRequired = (docKey: string): boolean => {
+    if (docKey === 'businessDoc') return !isSoVariant;
+    if (docKey === 'shopAddressDoc') return addressProofRequiredEff;
+    if (docKey === 'selfDeclaration') return selfDeclarationRequiredEff;
+    return true; // owner photo, board photo, cheque (bank mode — the only place it is shown)
+  };
+
+  /** The "nothing on file" note for a slot: photos are captured, documents uploaded, text entered; an OPTIONAL
+   *  slot says so; a text value that is there but INVALID asks for a correction. */
+  const notOnFileText = (wizardKey: string): string => {
+    if (wizardTextIssue(selectedOutlet?.reKycFlags, wizardKey, reKycOnFile) === 'INVALID') return 'Invalid on file — please correct';
+    if (!(wizardKey in DOC_TYPE_MAP)) return 'Not on file — please enter';
+    if (!isDocSlotRequired(wizardKey)) return 'Not on file — optional';
+    return wizardKey === 'ownerPhoto' || wizardKey === 'storeBoardPhoto'
+      ? 'Not on file — please capture'
+      : 'Not on file — please upload';
+  };
+  /** DOM id of a slot's amber note (the control references it via aria-describedby), or undefined when none shows. */
+  /** The amber frame a DOCUMENT slot shows: 'flagged' (the admin flagged it itself), 'missing' (nothing on file —
+   *  opened by the rule, or a cheque opened by the payment group with none on file), or null. Payment group: a cheque
+   *  opened only because ANOTHER payment field was flagged, with a cheque on file, shows no frame (kept / replaceable). */
+  const docFrameState = (docKey: DocKey): 'flagged' | 'missing' | null => {
+    const groupOnly = isReKYCFlagged(docKey) && !isWizardFieldFlaggedItself(selectedOutlet?.reKycFlags, docKey);
+    if (isReKYCFlagged(docKey) && !groupOnly) return 'flagged';
+    if (isSubmitted) return null;
+    if (isMissingOnFile(docKey) || (groupOnly && !isDocOnFile(docKey, reKycOnFile))) return 'missing';
+    return null;
+  };
+  const reKycNoteId = (wizardKey: string): string | undefined => {
+    if (wizardKey in DOC_TYPE_MAP) return docFrameState(wizardKey as DocKey) ? `rekyc-note-${wizardKey}` : undefined;
+    return isReKYCFlagged(wizardKey) || (!isSubmitted && isMissingOnFile(wizardKey)) ? `rekyc-note-${wizardKey}` : undefined;
+  };
+
+  /** Amber frame + one-line reason around a document slot that the rep must (re)supply on this re-KYC: flagged by
+   *  the admin ("Re-upload / Re-capture required"), or unflagged with nothing on file ("Not on file — …"). */
+  // A plain render helper (not a component) so it adds no remount boundary around the upload / camera cards.
+  const docSlotFrame = (docKey: DocKey, children: React.ReactNode): React.ReactNode => {
+    const photo = docKey === 'ownerPhoto' || docKey === 'storeBoardPhoto';
+    const state = docFrameState(docKey);
+    const flagged = state === 'flagged';
+    const missing = state === 'missing';
+    if (!state) return <>{children}</>;
+    return (
+      <div className="rounded-xl border border-amber-300 p-2 bg-amber-50/40">
+        <p id={`rekyc-note-${docKey}`} data-testid={missing ? `not-on-file-${docKey}` : undefined}
+          className="text-[10px] font-semibold text-amber-700 mb-1.5 flex items-center gap-1">
+          <RefreshCw className="h-2.5 w-2.5" aria-hidden="true" />{' '}
+          {missing ? notOnFileText(docKey) : photo ? 'Re-capture required' : 'Re-upload required'}
+        </p>
+        {children}
+      </div>
+    );
+  };
+
   /** Small badge shown next to a flagged field's label */
   const FlagBadge = ({ field }: { field: string }) =>
     isReKYCFlagged(field) ? (
-      <span className="ml-1.5 text-[10px] font-semibold text-amber-700 bg-amber-100 px-1.5 py-0.5 rounded-full border border-amber-200 align-middle">
-        Re-enter required
+      <span id={field === 'businessDoc' ? undefined : `rekyc-note-${field}`} className="ml-1.5 text-[10px] font-semibold text-amber-700 bg-amber-100 px-1.5 py-0.5 rounded-full border border-amber-200 align-middle">
+        {isWizardFieldFlaggedItself(selectedOutlet?.reKycFlags, field) ? 'Re-enter required' : 'Open in this re-KYC'}
       </span>
+    ) : !isSubmitted && isMissingOnFile(field) ? (
+      // Unflagged, but nothing valid on file → editable; tell the rep why (same amber style as a flag). The
+      // registration document's note is shown ONCE, on its upload frame (docSlotFrame) — not repeated on the picker.
+      field === 'businessDoc' ? null : (
+        // Own line (block, w-fit) so a long note never breaks mid-label in the half-width City / Pincode columns.
+        <span id={`rekyc-note-${field}`} data-testid={`not-on-file-badge-${field}`}
+          className="block w-fit mt-1 text-[10px] font-semibold text-amber-700 bg-amber-100 px-1.5 py-0.5 rounded-full border border-amber-200 leading-tight">
+          {notOnFileText(field)}
+        </span>
+      )
     ) : isFieldLocked(field) ? (
       // KYC-M6: unified locked pill (matches the group-PAN lock) + a one-line reason.
       // Post-submit (KYC-M5) the reason is "Submitted", not re-KYC.
@@ -2200,6 +2357,29 @@ export default function NewKYCPage() {
         {isSubmitted ? 'Locked — submitted' : 'Locked during re-KYC'}
       </span>
     ) : null;
+
+  /** A LOCKED, empty re-KYC slot (server on-file list known): "On file (kept)" when its document is on file but
+   *  could not be previewed (the server carries it), else "Not on file — not needed in this re-KYC". */
+  const keptOnFilePanel = (docKey: DocKey): React.ReactNode => {
+    const kept = isKeptOnFile(docKey);
+    return (
+      <div data-testid={kept ? `kept-on-file-${docKey}` : `not-needed-${docKey}`}
+        className="w-full border border-gray-200 bg-gray-50 rounded-xl p-4 flex items-center gap-3 text-left">
+        <div className="w-10 h-10 bg-gray-100 rounded-full flex items-center justify-center shrink-0">
+          <Lock className="h-5 w-5 text-gray-500" aria-hidden="true" />
+        </div>
+        <div className="min-w-0">
+          <p className="text-xs font-semibold text-gray-700">{kept ? 'On file (kept)' : 'Not on file — not needed in this re-KYC'}</p>
+          <p className="text-[11px] text-gray-500">
+            {kept ? 'The document already on file is used for this re-KYC.' : 'This document is not part of the fields reopened for this re-KYC.'}
+          </p>
+        </div>
+      </div>
+    );
+  };
+  /** Show the locked-empty panel: a locked slot with no file, when the server's on-file list is known. */
+  const showLockedPanel = (docKey: DocKey): boolean =>
+    !docs[docKey] && isFieldLocked(docKey) && !!reKycOnFile?.docTypes && !isSubmitted;
 
   /* ── FileUploadCard ── */
   const FileUploadCard = ({
@@ -2233,6 +2413,8 @@ export default function NewKYCPage() {
         <input ref={inputRef} type="file" accept={accept} className="hidden" disabled={locked} onChange={(e) => handleFileSelect(docKey, e)} />
         {file ? (
           <FilePreview file={file} locked={locked} onRemove={() => removeDoc(docKey)} onReplace={() => inputRef.current?.click()} />
+        ) : showLockedPanel(docKey) ? (
+          keptOnFilePanel(docKey)
         ) : inherited ? (
           <button type="button" data-testid={inheritedTestId} disabled={locked} onClick={() => inputRef.current?.click()}
             className="w-full border-2 border-emerald-200 bg-emerald-50/50 rounded-xl p-4 flex items-center gap-3 text-left hover:bg-emerald-50 transition-colors active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100">
@@ -2245,7 +2427,7 @@ export default function NewKYCPage() {
             </div>
           </button>
         ) : (
-          <button type="button" disabled={locked} onClick={() => inputRef.current?.click()}
+          <button type="button" disabled={locked} onClick={() => inputRef.current?.click()} aria-describedby={reKycNoteId(docKey)}
             className="w-full border-2 border-dashed border-gray-200 rounded-xl p-4 flex flex-col items-center gap-2 hover:border-[var(--brand-primary)]/40 hover:bg-green-50/30 transition-colors active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:border-gray-200 disabled:hover:bg-transparent disabled:active:scale-100">
             <div className="w-10 h-10 bg-gray-100 rounded-full flex items-center justify-center">
               <Upload className="h-5 w-5 text-gray-400" />
@@ -2271,8 +2453,10 @@ export default function NewKYCPage() {
     return (
       <div>
         <label className={labelCls}>{label} {required && <span className="text-[var(--brand-primary)]">*</span>}</label>
-        {!file ? (
-          <button type="button" disabled={locked} onClick={() => openCamera(docKey, facing)}
+        {showLockedPanel(docKey) ? (
+          keptOnFilePanel(docKey)
+        ) : !file ? (
+          <button type="button" disabled={locked} onClick={() => openCamera(docKey, facing)} aria-describedby={reKycNoteId(docKey)}
             className="w-full border-2 border-dashed border-[var(--brand-primary)]/30 rounded-xl p-4 flex flex-col items-center gap-2 hover:border-[var(--brand-primary)]/60 hover:bg-green-50/30 transition-colors active:scale-[0.98] bg-green-50/10 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:border-[var(--brand-primary)]/30 disabled:hover:bg-green-50/10 disabled:active:scale-100">
             <div className="w-10 h-10 bg-[var(--brand-primary)]/10 rounded-full flex items-center justify-center">
               <Camera className="h-5 w-5 text-[var(--brand-primary)]" />
@@ -2530,7 +2714,7 @@ export default function NewKYCPage() {
     basicMissing.push('A different, available mobile number');
   // GST Certificate is OPTIONAL in the SO-Declaration variant (owner won't share documents).
   if (!govRegOn) {
-    if (!docs.businessDoc && !gstCertInherited && !isSoVariant) basicMissing.push('GST Certificate');
+    if (!docSatisfied('businessDoc') && !gstCertInherited && !isSoVariant) basicMissing.push('GST Certificate');
   } else {
     // Government Registration Document (flag ON): the upload is compulsory in STANDARD unless the slot is locked on
     // this re-KYC (the server carries the previous one forward) or the group's GST certificate is inherited.
@@ -2546,7 +2730,7 @@ export default function NewKYCPage() {
     if (panGstMismatchMsg && gstDerivedPan) basicMissing.push(`PAN matching the GSTIN (${gstDerivedPan})`);
   }
   // Settings unreadable: hold the Details step (never a silent fallback to the flag-OFF form).
-  if (featuresUnavailableBlocks) basicMissing.push('KYC settings (tap Retry above)');
+  if (featuresUnavailableBlocks) basicMissing.push(onFileReadFailed ? 'Documents on file (tap Retry above)' : 'KYC settings (tap Retry above)');
   // SO-Declaration variant: the S/o (father's name) field is collected on this step. The owner's
   // residence moved to the Address step (gated there) so the "same as outlet" toggle has a value.
   if (isSoVariant && !soFatherName.trim()) basicMissing.push("Owner's father's name");
@@ -2562,7 +2746,7 @@ export default function NewKYCPage() {
     if (form.gstNumber.trim() === '') basicMissing.push('GST Number');
     else if (!isValidGstin(form.gstNumber)) basicMissing.push('A valid 15-character GSTIN');
   }
-  if (!docs.ownerPhoto) basicMissing.push('Owner photo');
+  if (!docSatisfied('ownerPhoto')) basicMissing.push('Owner photo');
   const basicBlocked = basicMissing.length > 0 || basicBusy !== null;
 
   // Step 3 — Address
@@ -2573,6 +2757,8 @@ export default function NewKYCPage() {
         ? 'Waiting for upload to finish…'
         : null;
   const addressMissing: string[] = [];
+  /** A store board photo is in hand: in the slot, or kept on file (locked, carried forward by the server). */
+  const boardPhotoPresent = docSatisfied('storeBoardPhoto');
   if (!form.address) addressMissing.push('Street address');
   if (!form.city) addressMissing.push('City');
   // KYC-M2: pincode must be a valid 6-digit code (mirrors the GST format gate) —
@@ -2583,14 +2769,15 @@ export default function NewKYCPage() {
   if (!form.state) addressMissing.push('State');
   // SO-Declaration variant: owner's residence (moved here from Details, below the outlet address).
   if (isSoVariant && !ownerResidence.trim()) addressMissing.push("Owner's residence address");
-  if (addressProofRequiredEff && !docs.shopAddressDoc) addressMissing.push('Address proof');
-  if (!docs.storeBoardPhoto) addressMissing.push('Store board photo');
-  if (selfDeclarationRequiredEff && !docs.selfDeclaration) addressMissing.push('Signed self-declaration');
-  // Board location: only actionable once a photo exists (no photo → already blocked above).
+  if (addressProofRequiredEff && !docSatisfied('shopAddressDoc')) addressMissing.push('Address proof');
+  if (!boardPhotoPresent) addressMissing.push('Store board photo');
+  if (selfDeclarationRequiredEff && !docSatisfied('selfDeclaration')) addressMissing.push('Signed self-declaration');
+  // Board location: only actionable once a photo exists (no photo → already blocked above) — a board photo KEPT on
+  // file counts (the server still demands a fresh fix for it under the location gate).
   // Gate tenants: a board fix older than 55 minutes must be refreshed (Retry location) before continuing.
-  if (locationGate.enabled && docs.storeBoardPhoto && boardFixStale && !boardPhotoGeoLoading)
+  if (locationGate.enabled && boardPhotoPresent && boardFixStale && !boardPhotoGeoLoading)
     addressMissing.push('A fresh store board location (tap Retry location)');
-  if (docs.storeBoardPhoto && !boardPhotoGeo && !boardPhotoGeoLoading)
+  if (boardPhotoPresent && !boardPhotoGeo && !boardPhotoGeoLoading)
     addressMissing.push('Store board location (retake photo or tap Retry location)');
   const addressBlocked = addressMissing.length > 0 || addressBusy !== null;
 
@@ -2606,7 +2793,52 @@ export default function NewKYCPage() {
   // field the rep can't change on this re-KYC never blocks the step (the server keeps its stored
   // value). Brand-new / blanket KYCs → every field editable → unchanged gate. The cheque slot
   // follows the same lock the upload card renders (isFieldLocked('cheque'), minus post-submit).
-  const chequeEditable = isWizardFieldEditable(selectedOutlet?.reKycFlags, 'cheque');
+  const chequeEditable = isSlotEditable('cheque');
+  /** Payment group: the cheque is open only because ANOTHER payment field was flagged, and a cheque IS on file → the
+   *  server keeps that cheque when none is sent (KycService.create keepGroupCheque) → not demanded here. */
+  const chequeFlaggedItself = isWizardFieldFlaggedItself(selectedOutlet?.reKycFlags, 'cheque');
+  /* M1 money path (mirrors KycService.create): on a re-KYC in bank mode, a bank account / IFSC DIFFERENT from the one
+   * on file (normalised like chequeInherited) needs a NEW cheque — the cheque on file verifies the OLD account. */
+  const bankRoutingChanged =
+    isReKYC && !!selectedOutlet?.existingKyc && paymentMode === 'bank' && (
+      normTrim(form.accountNumber) !== normTrim(selectedOutlet.existingKyc.accountNumber)
+      || normUpper(form.ifscCode) !== normUpper(selectedOutlet.existingKyc.ifscCode)
+    );
+  /** The cheque in the slot is the one carried over from the previous submission (not a fresh upload). */
+  const chequeIsCarried = !!docs.cheque?.carriedOver;
+  const newChequeNeeded = bankRoutingChanged && chequeEditable && (!docs.cheque || chequeIsCarried);
+  const chequeKeptByGroup =
+    chequeEditable && !chequeFlaggedItself && isDocOnFile('cheque', reKycOnFile) && !bankRoutingChanged;
+  /* Re-KYC payment notice — the payment details are ONE group (owner 2026-12-07): any payout flag opens the whole
+   * section. States ONLY what the rep can actually do (the cheque line follows the real slot + rail state). */
+  const paymentGroupOpen = isPayoutGroupOpen(selectedOutlet?.reKycFlags);
+  const payoutFieldNotes: Partial<Record<PayoutNoteField, { flagged: boolean }>> | undefined =
+    paymentGroupOpen && !isSubmitted
+      ? Object.fromEntries(
+          (['bankName', 'accountHolderName', 'accountNumber', 'ifscCode', 'upiId'] as const).map((f) => [
+            f, { flagged: isWizardFieldFlaggedItself(selectedOutlet?.reKycFlags, f) },
+          ]),
+        )
+      : undefined;
+  const bankFlagNotice: string | null = (() => {
+    if (!paymentGroupOpen) return null;
+    const bankMode = paymentMode === 'bank';
+    let cheque = '';
+    if (bankMode && chequeEditable && !isSubmitted) {
+      cheque = chequeFlaggedItself
+        ? ' Please upload a new cancelled cheque.'
+        : bankRoutingChanged
+          ? ' The bank account has changed — please upload a new cancelled cheque for it.'
+          : chequeKeptByGroup
+            ? ' The cancelled cheque on file is kept — replace it if the bank account changes.'
+            : isDocOnFile('cheque', reKycOnFile)
+              ? ' Please check the cancelled cheque.'
+              : ' Please upload a cancelled cheque (none is on file).';
+    } else if (!bankMode) {
+      cheque = ' No cancelled cheque is needed for UPI.';
+    }
+    return `${PAYOUT_GROUP_LABEL} can be changed in this re-KYC — check or update the highlighted payment fields.${cheque}`;
+  })();
   if (paymentMode === 'bank') {
     if (isPayoutEditable('bankName') && !form.bankName) bankMissing.push('Bank name');
     // KYC-M1: Account Holder Name is a required `*` field but was never in the gate.
@@ -2618,7 +2850,8 @@ export default function NewKYCPage() {
       if (!form.ifscCode) bankMissing.push('IFSC code');
       else if (!isValidIfsc(form.ifscCode)) bankMissing.push('A valid IFSC code');
     }
-    if (chequeEditable && !docs.cheque && !chequeInherited) bankMissing.push('Cancelled cheque');
+    if (newChequeNeeded) bankMissing.push('A new cancelled cheque for the changed bank account');
+    else if (chequeEditable && !docs.cheque && !chequeInherited && !chequeKeptByGroup) bankMissing.push('Cancelled cheque');
   } else if (isPayoutEditable('upiId')) {
     // Trim first: a whitespace-only manual entry blocks as the REQUIRED item, not "valid".
     const upiTrimmed = form.upiId.trim();
@@ -3058,7 +3291,7 @@ export default function NewKYCPage() {
             <div>
               <label className={labelCls}>Owner / Contact Name *<FlagBadge field="partnerName" /></label>
               <input className={`${inputCls} ${flagCls('partnerName')}`} placeholder="Full name" value={form.partnerName} onChange={set('partnerName')}
-                disabled={isFieldLocked('partnerName')} readOnly={isFieldLocked('partnerName')} />
+                disabled={isFieldLocked('partnerName')} readOnly={isFieldLocked('partnerName')} aria-describedby={reKycNoteId('partnerName')} />
             </div>
 
             {/* Mobile — conflict check only, OTP happens after final submit */}
@@ -3272,13 +3505,9 @@ export default function NewKYCPage() {
               <p className="text-xs font-semibold text-gray-700 flex items-center gap-1.5">
                 <FileText className="h-3.5 w-3.5 text-[var(--brand-primary)]" /> KYC Documents
               </p>
-              {/* Wrap flagged docs in an amber outline */}
-              <div className={isReKYCFlagged('businessDoc') ? 'rounded-xl border border-amber-300 p-2 bg-amber-50/40' : ''}>
-                {isReKYCFlagged('businessDoc') && (
-                  <p className="text-[10px] font-semibold text-amber-700 mb-1.5 flex items-center gap-1">
-                    <RefreshCw className="h-2.5 w-2.5" /> Re-upload required
-                  </p>
-                )}
+              {/* Wrap flagged / nothing-on-file docs in an amber outline (docSlotFrame) */}
+              <div>
+                {docSlotFrame('businessDoc', <>
                 <FileUploadCard docKey="businessDoc"
                   label={govRegOn ? `${GOV_REG_HEADING} (${govRegDisplayLabel(govRegType, govRegName)})` : 'GST Certificate'}
                   required={!isSoVariant} inherited={gstCertInherited}
@@ -3286,15 +3515,12 @@ export default function NewKYCPage() {
                   hint={isSoVariant ? 'Optional · PDF or image · Max 5 MB' : 'PDF or image · Max 5 MB · Auto-compressed'} inputRef={businessDocRef} />
                 {/* KYC-M2: the standalone "Inherited from group" note was removed — the
                     inherited state is now shown ONCE, on the FileUploadCard panel. */}
+                </>)}
               </div>
-              <div className={isReKYCFlagged('ownerPhoto') ? 'rounded-xl border border-amber-300 p-2 bg-amber-50/40' : ''}>
-                {isReKYCFlagged('ownerPhoto') && (
-                  <p className="text-[10px] font-semibold text-amber-700 mb-1.5 flex items-center gap-1">
-                    <RefreshCw className="h-2.5 w-2.5" /> Re-capture required
-                  </p>
-                )}
-                <CameraCard docKey="ownerPhoto" label="Owner Photo" required
-                  hint="Front-facing camera · Auto-compressed to JPEG" facing="user" />
+              <div>
+                {docSlotFrame('ownerPhoto',
+                  <CameraCard docKey="ownerPhoto" label="Owner Photo" required
+                    hint="Front-facing camera · Auto-compressed to JPEG" facing="user" />)}
               </div>
             </div>
 
@@ -3321,13 +3547,13 @@ export default function NewKYCPage() {
             <div>
               <label className={labelCls}>Street Address *<FlagBadge field="address" /></label>
               <input className={`${inputCls} ${flagCls('address')}`} placeholder="Shop no., street name" value={form.address} onChange={set('address')}
-                disabled={isFieldLocked('address')} readOnly={isFieldLocked('address')} />
+                disabled={isFieldLocked('address')} readOnly={isFieldLocked('address')} aria-describedby={reKycNoteId('address')} />
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className={labelCls}>City *<FlagBadge field="city" /></label>
                 <input className={`${inputCls} ${flagCls('city')}`} placeholder="City" value={form.city} onChange={set('city')}
-                  disabled={isFieldLocked('city')} readOnly={isFieldLocked('city')} />
+                  disabled={isFieldLocked('city')} readOnly={isFieldLocked('city')} aria-describedby={reKycNoteId('city')} />
               </div>
               <div>
                 <label className={labelCls}>Pincode *<FlagBadge field="pincode" /></label>
@@ -3336,7 +3562,7 @@ export default function NewKYCPage() {
                     ? 'border-red-300 bg-red-50/40 focus:border-red-400 focus:ring-red-200/40'
                     : ''
                 }`} placeholder="400001" maxLength={6} value={form.pincode} onChange={set('pincode')} inputMode="numeric"
-                  disabled={isFieldLocked('pincode')} readOnly={isFieldLocked('pincode')} />
+                  disabled={isFieldLocked('pincode')} readOnly={isFieldLocked('pincode')} aria-describedby={reKycNoteId('pincode')} />
                 {form.pincode.length > 0 && !isValidPincode(form.pincode) && (
                   <p className="text-[11px] text-red-600 mt-1 flex items-center gap-1"><AlertCircle className="h-3 w-3" /> Enter a valid 6-digit pincode</p>
                 )}
@@ -3351,6 +3577,7 @@ export default function NewKYCPage() {
                 placeholder="Maharashtra"
                 className={`${inputCls} ${flagCls('state')}`}
                 disabled={isFieldLocked('state')}
+                aria-describedby={reKycNoteId('state')}
                 testIdPrefix="state-select"
                 aria-label="State"
               />
@@ -3381,9 +3608,10 @@ export default function NewKYCPage() {
               </p>
 
               {/* Address Proof upload — OPTIONAL in the SO-Declaration variant. */}
-              <FileUploadCard docKey="shopAddressDoc" label="Address Proof" required={addressProofRequiredEff}
-                hint="Accepted: GST certificate, trade license, food license, drug license, GST purchase bill, electricity bill, telephone bill, rent agreement, Aadhaar card (if sole proprietor) · PDF or image · Max 5 MB"
-                inputRef={shopAddressDocRef} />
+              {docSlotFrame('shopAddressDoc',
+                <FileUploadCard docKey="shopAddressDoc" label="Address Proof" required={addressProofRequiredEff}
+                  hint="Accepted: GST certificate, trade license, food license, drug license, GST purchase bill, electricity bill, telephone bill, rent agreement, Aadhaar card (if sole proprietor) · PDF or image · Max 5 MB"
+                  inputRef={shopAddressDocRef} />)}
 
               {/* ── Name mismatch checkbox ── */}
               <label className="flex items-start gap-3 cursor-pointer group">
@@ -3440,23 +3668,25 @@ export default function NewKYCPage() {
                     className="hidden"
                     onChange={(e) => handleFileSelect('selfDeclaration', e)}
                   />
-                  <FileUploadCard
-                    docKey="selfDeclaration"
-                    label="Self Declaration (signed)"
-                    required
-                    hint="Upload the completed &amp; signed declaration · PDF or image · Max 5 MB"
-                    inputRef={selfDeclarationRef}
-                  />
+                  {docSlotFrame('selfDeclaration',
+                    <FileUploadCard
+                      docKey="selfDeclaration"
+                      label="Self Declaration (signed)"
+                      required
+                      hint="Upload the completed &amp; signed declaration · PDF or image · Max 5 MB"
+                      inputRef={selfDeclarationRef}
+                    />)}
                 </div>
               )}
 
               {/* Store Board Photo */}
-              <CameraCard docKey="storeBoardPhoto" label="Store Board Photo" required
-                hint="Rear camera · Capture the shop signboard clearly · Location is captured automatically"
-                facing="environment" />
+              {docSlotFrame('storeBoardPhoto',
+                <CameraCard docKey="storeBoardPhoto" label="Store Board Photo" required
+                  hint="Rear camera · Capture the shop signboard clearly · Location is captured automatically"
+                  facing="environment" />)}
 
               {/* Board photo geo status — shown after photo is taken */}
-              {docs.storeBoardPhoto && (
+              {boardPhotoPresent && (
                 <div className="space-y-2">
                   <div className={`flex items-center gap-2 px-3 py-2.5 rounded-xl border text-xs ${
                     boardPhotoGeo && !(locationGate.enabled && boardFixStale)
@@ -3592,10 +3822,10 @@ export default function NewKYCPage() {
             )}
 
             {/* Re-KYC bank flag notice */}
-            {(isReKYCFlagged('bankName') || isReKYCFlagged('accountHolderName') || isReKYCFlagged('accountNumber') || isReKYCFlagged('ifscCode') || isReKYCFlagged('upiId') || isReKYCFlagged('cheque')) && (
-              <div className="flex items-start gap-2 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-700">
-                <RefreshCw className="h-3.5 w-3.5 shrink-0 mt-0.5" />
-                <span>Bank details have been flagged for re-entry. Please re-fill the highlighted fields and re-upload the cancelled cheque.</span>
+            {bankFlagNotice && (
+              <div data-testid="rekyc-bank-notice" className="flex items-start gap-2 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-700">
+                <RefreshCw className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{bankFlagNotice}</span>
               </div>
             )}
 
@@ -3638,6 +3868,9 @@ export default function NewKYCPage() {
                 upiId:             isSubmitted || !isPayoutEditable('upiId'),
               }}
               upiId={form.upiId}
+              // U5: re-KYC notes — the admin-FLAGGED payout field(s) are amber "Re-enter required"; the rest of an
+              // opened payment group reads "Open in this re-KYC". Absent outside a field-flagged re-KYC.
+              fieldNotes={payoutFieldNotes}
               // Stable identities (useCallback / state setter) — they feed the section's
               // camera/QR-poll effect deps, so an inline arrow would restart the camera per render.
               onUpiChange={handleUpiChange}
@@ -3649,17 +3882,14 @@ export default function NewKYCPage() {
               paymentGeoCaptured={!!paymentGeo}
             >
               {/* Cheque upload — shown inside bank mode */}
-              <div className={isReKYCFlagged('cheque') ? 'rounded-xl border border-amber-300 p-2 bg-amber-50/40' : ''}>
-                {isReKYCFlagged('cheque') && (
-                  <p className="text-[10px] font-semibold text-amber-700 mb-1.5 flex items-center gap-1">
-                    <RefreshCw className="h-2.5 w-2.5" /> Re-upload required
-                  </p>
-                )}
+              <div>
+                {docSlotFrame('cheque', <>
                 <FileUploadCard docKey="cheque" label="Cancelled Cheque" required inherited={chequeInherited}
                   inheritedTestId="cheque-inherited-note"
                   hint="Upload a cancelled cheque leaf · PDF or image · Max 5 MB · Auto-compressed"
                   inputRef={chequeRef} />
                 {/* KYC-M2: standalone inherited note removed — stated once on the panel. */}
+                </>)}
               </div>
               <p className="text-xs text-gray-400 -mt-1">Used to verify bank account details before payout.</p>
             </BankOrUpiSection>

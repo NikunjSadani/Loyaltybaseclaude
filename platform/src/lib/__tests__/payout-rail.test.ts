@@ -22,12 +22,15 @@ describe('isPayoutFieldEditable', () => {
     expect(isPayoutFieldEditable('accountNumber', { isNewKyc: false, flags: { remarks: 'x' } })).toBe(true);
     expect(isPayoutFieldEditable('ifscCode', { isNewKyc: false, flags: null })).toBe(true);
   });
-  it('field-flagged re-KYC → only the flagged field (and cheque maps to cancelledCheque)', () => {
-    const f = { isNewKyc: false, flags: { upiId: true, cancelledCheque: true } };
-    expect(isPayoutFieldEditable('upiId', f)).toBe(true);
-    expect(isPayoutFieldEditable('cheque', f)).toBe(true);
-    expect(isPayoutFieldEditable('accountNumber', f)).toBe(false);
-    expect(isPayoutFieldEditable('bankName', f)).toBe(false);
+  it('PAYMENT GROUP (owner 2026-12-07): ANY payout flag opens EVERY payout field (incl. the cheque); none → locked', () => {
+    const f = { isNewKyc: false, flags: { upiId: true } };
+    for (const k of ['upiId', 'cheque', 'accountNumber', 'ifscCode', 'bankName', 'accountHolderName'] as const) {
+      expect(isPayoutFieldEditable(k, f)).toBe(true);
+    }
+    expect(isPayoutFieldEditable('upiId', { isNewKyc: false, flags: { cancelledCheque: true } })).toBe(true);
+    const none = { isNewKyc: false, flags: { ownerPhoto: true } };
+    expect(isPayoutFieldEditable('accountNumber', none)).toBe(false);
+    expect(isPayoutFieldEditable('cheque', none)).toBe(false);
   });
 });
 
@@ -39,23 +42,25 @@ describe('reachability', () => {
     expect(isRailReachable('bank', c)).toBe(true);
     expect(reachableRails(c)).toEqual(['bank', 'upi']);
   });
-  it('bank needs BOTH accountNumber and ifscCode: one editable + the other empty → unreachable', () => {
+  it('payment group: a single accountNumber flag makes the WHOLE bank rail reachable (IFSC editable too)', () => {
     const c = ctx({ flags: { accountNumber: true }, stored: UPI_STORED, liveRail: 'upi' });
-    expect(isRailReachable('bank', c)).toBe(false);
+    expect(isRailReachable('bank', c)).toBe(true);
     expect(isRailReachable('upi', c)).toBe(true);
   });
-  it('whitespace-only stored values do not count', () => {
-    const c = ctx({ flags: { bankName: true }, stored: { upiId: '   ' } });
-    expect(isRailReachable('upi', c)).toBe(false);
+  it('no payout flag: bank needs BOTH routing values stored; whitespace-only stored values do not count', () => {
+    expect(isRailReachable('bank', ctx({ flags: { ownerPhoto: true }, stored: { accountNumber: '1', ifscCode: '' } }))).toBe(false);
+    expect(isRailReachable('upi', ctx({ flags: { ownerPhoto: true }, stored: { upiId: '   ' } }))).toBe(false);
   });
   it('allowed = reachable ∩ permitted', () => {
     const c = ctx({ flags: { upiId: true }, stored: BANK_STORED, permittedRails: ['bank'] });
     expect(allowedRails(c)).toEqual(['bank']);
   });
-  it('railHasFlaggedRouting ignores new / blanket KYCs', () => {
+  it('railHasFlaggedRouting = the ADMIN-flagged rail (raw flags, never the group expansion); ignores new / blanket', () => {
     expect(railHasFlaggedRouting('upi', { isNewKyc: false, flags: { upiId: true } })).toBe(true);
-    expect(railHasFlaggedRouting('bank', { isNewKyc: false, flags: { ifscCode: true } })).toBe(true);
-    expect(railHasFlaggedRouting('bank', { isNewKyc: false, flags: { bankName: true } })).toBe(false);
+    expect(railHasFlaggedRouting('bank', { isNewKyc: false, flags: { upiId: true } })).toBe(false); // not the group
+    expect(railHasFlaggedRouting('bank', { isNewKyc: false, flags: { bankName: true } })).toBe(true); // any bank field
+    expect(railHasFlaggedRouting('upi', { isNewKyc: false, flags: { bankName: true } })).toBe(false);
+    expect(railHasFlaggedRouting('bank', { isNewKyc: false, flags: { ownerPhoto: true } })).toBe(false);
     expect(railHasFlaggedRouting('upi', { isNewKyc: true, flags: { upiId: true } })).toBe(false);
   });
 });
@@ -65,25 +70,28 @@ describe('decidePayoutRail', () => {
     const d = decidePayoutRail(ctx({ flags: { upiId: true }, stored: BANK_STORED, liveRail: 'bank', permittedRails: ['bank'] }));
     expect(d).toEqual({ allowed: ['bank'], lockedRail: 'bank', lockedByReKyc: false, defaultRail: 'bank' });
   });
-  it('upiId flagged, live bank, UPI on → free, default UPI', () => {
+  it('U5: upiId flagged, live bank, UPI on → free, opens on the FLAGGED rail (UPI)', () => {
     const d = decidePayoutRail(ctx({ flags: { upiId: true }, stored: BANK_STORED, liveRail: 'bank' }));
     expect(d).toEqual({ allowed: ['bank', 'upi'], lockedRail: null, lockedByReKyc: false, defaultRail: 'upi' });
   });
-  it('upiId flagged, live bank but NO stored IFSC → bank unreachable → locked to UPI (re-KYC lock)', () => {
+  it('payment group: upiId flagged, live bank with NO stored IFSC → still free (IFSC editable), never a re-KYC lock', () => {
     const d = decidePayoutRail(ctx({
       flags: { upiId: true }, stored: { accountNumber: '123456789012', ifscCode: '' }, liveRail: 'bank',
     }));
-    expect(d.lockedRail).toBe('upi');
-    expect(d.lockedByReKyc).toBe(true);
-    expect(d.defaultRail).toBe('upi');
+    expect(d.lockedRail).toBeNull();
+    expect(d.lockedByReKyc).toBe(false);
   });
-  it('accountNumber-only flagged on a live-UPI partner with no stored IFSC → locked to UPI', () => {
-    const d = decidePayoutRail(ctx({ flags: { accountNumber: true }, stored: UPI_STORED, liveRail: 'upi' }));
-    expect(d).toEqual({ allowed: ['upi'], lockedRail: 'upi', lockedByReKyc: true, defaultRail: 'upi' });
-  });
-  it('accountNumber + ifscCode flagged on a live-UPI partner → free, default bank', () => {
-    const d = decidePayoutRail(ctx({ flags: { accountNumber: true, ifscCode: true }, stored: UPI_STORED, liveRail: 'upi' }));
+  it('payment group: a single ifscCode flag on a live-bank partner → the rep can switch to UPI', () => {
+    const d = decidePayoutRail(ctx({ flags: { ifscCode: true }, stored: BANK_STORED, liveRail: 'bank' }));
     expect(d).toEqual({ allowed: ['bank', 'upi'], lockedRail: null, lockedByReKyc: false, defaultRail: 'bank' });
+  });
+  it('U5: accountNumber flagged on a live-UPI partner → free, opens on the FLAGGED rail (bank)', () => {
+    const d = decidePayoutRail(ctx({ flags: { accountNumber: true }, stored: UPI_STORED, liveRail: 'upi' }));
+    expect(d).toEqual({ allowed: ['bank', 'upi'], lockedRail: null, lockedByReKyc: false, defaultRail: 'bank' });
+  });
+  it('U5: fields of BOTH rails flagged → the live rail', () => {
+    const d = decidePayoutRail(ctx({ flags: { upiId: true, ifscCode: true }, stored: BANK_STORED, liveRail: 'bank' }));
+    expect(d.defaultRail).toBe('bank');
   });
   it('routing flagged on BOTH rails → free, default liveRail', () => {
     const d = decidePayoutRail(ctx({ flags: { upiId: true, accountNumber: true, ifscCode: true }, stored: BANK_STORED, liveRail: 'bank' }));
@@ -103,19 +111,18 @@ describe('decidePayoutRail', () => {
     expect(d.lockedRail).toBe('upi');
     expect(d.lockedByReKyc).toBe(false);
   });
-  it('zero allowed (both permitted) → locked to liveRail, as a re-KYC lock', () => {
-    // Only bankName flagged; stored IFSC missing and no UPI → neither rail reachable.
-    const d = decidePayoutRail(ctx({ flags: { bankName: true }, stored: { accountNumber: '1234', ifscCode: '' }, liveRail: 'upi' }));
+  it('zero allowed (no payout flag, nothing usable stored, both permitted) → locked to liveRail, as a re-KYC lock', () => {
+    const d = decidePayoutRail(ctx({ flags: { ownerPhoto: true }, stored: { accountNumber: '1234', ifscCode: '' }, liveRail: 'upi' }));
     expect(d.allowed).toEqual([]);
     expect(d.lockedRail).toBe('upi');
     expect(d.lockedByReKyc).toBe(true);
   });
   it('zero allowed, no liveRail → bank', () => {
-    const d = decidePayoutRail(ctx({ flags: { bankName: true }, stored: null, liveRail: null }));
+    const d = decidePayoutRail(ctx({ flags: { ownerPhoto: true }, stored: null, liveRail: null }));
     expect(d.lockedRail).toBe('bank');
   });
   it('zero allowed under a mandate → the mandated rail (never a non-permitted liveRail)', () => {
-    const d = decidePayoutRail(ctx({ flags: { bankName: true }, stored: UPI_STORED, liveRail: 'upi', permittedRails: ['bank'] }));
+    const d = decidePayoutRail(ctx({ flags: { ownerPhoto: true }, stored: UPI_STORED, liveRail: 'upi', permittedRails: ['bank'] }));
     expect(d.allowed).toEqual([]);
     expect(d.lockedRail).toBe('bank');
     expect(d.lockedByReKyc).toBe(false);

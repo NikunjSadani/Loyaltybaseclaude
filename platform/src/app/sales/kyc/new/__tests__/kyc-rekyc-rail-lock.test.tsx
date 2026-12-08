@@ -3,10 +3,9 @@
  *
  * `existingKyc.paymentMode` = the partner's CURRENT payout rail. On a re-KYC the Bank step opens
  * on that rail, adjusted by WHICH payout fields the admin flagged:
- *   RL1: only non-routing payout flags (bankName)        → toggle LOCKED to the current rail (UPI) + note
- *   RL2: just ONE of accountNumber / ifscCode flagged    → LOCKED to the current rail (bank) + note
- *   RL3: only bank routing flagged (accountNumber+IFSC)  → default 'bank', toggle free, no note
- *   RL4: only UPI routing flagged (upiId) on a bank partner (bank stored → reachable) → default 'upi', toggle free, no note
+ *   PAYMENT GROUP (owner 2026-12-07): ANY payout flag opens the whole payment section → both rails reachable,
+ *   toggle FREE within the permitted rails, the form opens on the LIVE rail (RL1–RL4 now assert this);
+ *   no payout flag → payout locked to the live rail.
  *   (Reachability rules in full — lib/payout-rail — are covered by kyc-rekyc-rail-rules.test.tsx.)
  *   RL5: an outlet MANDATE pins the mode                 → mandate wins over the rail lock (no note)
  *   RL6: a server 400 on submit is shown to the rep VERBATIM
@@ -151,43 +150,62 @@ afterEach(() => {
 });
 
 describe('Re-KYC payout rail — default + lock', () => {
-  it('RL1: only a non-routing payout field flagged (bankName) on a UPI partner → locked to UPI with the note', async () => {
+  // PAYMENT DETAILS ARE ONE GROUP (owner-approved platform-wide 2026-12-07): ANY payout flag opens the whole payment
+  // section — both rails become reachable, so the toggle is FREE (within the permitted rails) and the form opens on
+  // the partner's LIVE rail. RL1–RL4 used to assert per-field locks; they now assert the group behaviour.
+  it('RL1→GROUP: bankName flagged on a UPI partner → toggle FREE, opens on the FLAGGED rail (bank); UPI editable too', async () => {
     install({ rail: 'upi', flags: { bankName: true } });
-    await walkToBankStep();
-    expect(await screen.findByTestId('rekyc-rail-lock-note')).toHaveTextContent(RAIL_LOCK_NOTE);
-    expect(screen.queryByTestId('payment-mode-toggle')).not.toBeInTheDocument();
-    // UPI panel (the current rail) with the existing ID, locked (upiId not flagged).
-    const upi = await screen.findByTestId('manual-upi-input');
-    expect(upi).toHaveValue('verma@okaxis');
-    expect(upi).toBeDisabled();
-    expect(screen.queryByPlaceholderText('HDFC Bank')).not.toBeInTheDocument();
-  }, 20000);
-
-  it('RL2: just ONE of accountNumber / ifscCode flagged on a bank partner → locked to bank with the note', async () => {
-    install({ rail: 'bank', flags: { ifscCode: true } });
-    await walkToBankStep();
-    expect(await screen.findByTestId('rekyc-rail-lock-note')).toHaveTextContent(RAIL_LOCK_NOTE);
-    expect(screen.queryByTestId('payment-mode-toggle')).not.toBeInTheDocument();
-    expect(await screen.findByPlaceholderText('HDFC0001234')).not.toBeDisabled(); // the flagged IFSC
-    expect(await screen.findByPlaceholderText('Account number')).toBeDisabled();
-    expect(screen.queryByTestId('manual-upi-input')).not.toBeInTheDocument();
-  }, 20000);
-
-  it('RL3: only bank routing flagged (accountNumber + ifscCode) on a UPI partner → defaults to bank, toggle free', async () => {
-    install({ rail: 'upi', flags: { accountNumber: true, ifscCode: true } });
     await walkToBankStep();
     expect(screen.queryByTestId('rekyc-rail-lock-note')).not.toBeInTheDocument();
     expect(await screen.findByTestId('payment-mode-toggle')).toBeInTheDocument();
     expect(await screen.findByRole('button', { name: /bank account/i })).toHaveAttribute('aria-pressed', 'true');
+    // U5: the admin-flagged field is highlighted; the rest of the opened group says so
+    expect(screen.getByTestId('payout-note-bankName')).toHaveTextContent('Re-enter required');
+    expect(screen.getByPlaceholderText('HDFC Bank')).toHaveAttribute('aria-describedby', 'payout-note-bankName');
+    expect(screen.getByTestId('payout-note-accountNumber')).toHaveTextContent('Open in this re-KYC');
+    fireEvent.click(screen.getByRole('button', { name: /upi id/i }));
+    const upi = await screen.findByTestId('manual-upi-input');
+    expect(upi).toHaveValue('verma@okaxis');
+    expect(upi).not.toBeDisabled();
+    expect(screen.getByTestId('payout-note-upiId')).toHaveTextContent('Open in this re-KYC');
+  }, 20000);
+
+  it('RL2→GROUP: ONE of accountNumber / ifscCode flagged on a bank partner → every bank field editable + can switch to UPI', async () => {
+    install({ rail: 'bank', flags: { ifscCode: true } });
+    await walkToBankStep();
+    expect(screen.queryByTestId('rekyc-rail-lock-note')).not.toBeInTheDocument();
+    expect(await screen.findByPlaceholderText('HDFC0001234')).not.toBeDisabled();
+    expect(await screen.findByPlaceholderText('Account number')).not.toBeDisabled();
+    expect(await screen.findByPlaceholderText('HDFC Bank')).not.toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: /upi id/i }));
+    expect(await screen.findByTestId('manual-upi-input')).not.toBeDisabled();
+  }, 20000);
+
+  it('RL3→GROUP: bank routing flagged on a UPI partner → toggle free, opens on the live rail (UPI); bank editable on switch', async () => {
+    install({ rail: 'upi', flags: { accountNumber: true, ifscCode: true } });
+    await walkToBankStep();
+    expect(screen.queryByTestId('rekyc-rail-lock-note')).not.toBeInTheDocument();
+    expect(await screen.findByTestId('payment-mode-toggle')).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole('button', { name: /bank account/i }));
     expect(await screen.findByPlaceholderText('Account number')).not.toBeDisabled();
   }, 20000);
 
-  it('RL4: only UPI routing flagged (upiId) on a bank partner → defaults to UPI, toggle free', async () => {
+  it('RL4→GROUP: upiId flagged on a bank partner → opens on the FLAGGED rail (UPI), toggle free, bank AND UPI editable', async () => {
     install({ rail: 'bank', flags: { upiId: true } });
     await walkToBankStep();
     expect(screen.queryByTestId('rekyc-rail-lock-note')).not.toBeInTheDocument();
     expect(await screen.findByRole('button', { name: /upi id/i })).toHaveAttribute('aria-pressed', 'true');
     expect(await screen.findByTestId('manual-upi-input')).not.toBeDisabled();
+    expect(screen.getByTestId('payout-note-upiId')).toHaveTextContent('Re-enter required');
+    fireEvent.click(screen.getByRole('button', { name: /bank account/i }));
+    expect(await screen.findByPlaceholderText('HDFC Bank')).not.toBeDisabled();
+  }, 20000);
+
+  it('GROUP: NO payout flag (ownerPhoto only) on a both-permitted tenant → payout stays locked to the live rail', async () => {
+    install({ rail: 'bank', flags: { ownerPhoto: true } });
+    await walkToBankStep();
+    expect(await screen.findByPlaceholderText('Account number')).toBeDisabled();
+    expect(screen.queryByTestId('rekyc-bank-notice')).not.toBeInTheDocument();
   }, 20000);
 
   it('RL5: an outlet mandate (BANK) wins over the rail lock of a UPI partner — bank panel, no lock note', async () => {
@@ -208,7 +226,7 @@ describe('U8 — stable UPI handlers: the QR camera survives a parent re-render'
     const origPlay = HTMLMediaElement.prototype.play;
     HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
     try {
-      install({ rail: 'bank', flags: { upiId: true } }); // defaults to UPI mode
+      install({ rail: 'bank', flags: { upiId: true } }); // opens on the flagged rail (UPI)
       await walkToBankStep();
       fireEvent.click(screen.getByRole('button', { name: /scan qr code/i }));
       await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(1));
@@ -254,6 +272,8 @@ describe('KYC submit — server rejection shown verbatim', () => {
 
     await waitFor(() => expect(posted.length).toBe(1));
     expect(posted[0].paymentMode).toBe('upi');
+    // M1: the carried-over cancelled cheque is NEVER posted with a UPI submission
+    expect((posted[0].documents as Array<{ type: string }>).map((d) => d.type)).not.toContain('CANCELLED_CHEQUE');
     expect(await screen.findByText(MSG)).toBeInTheDocument();
     // Never advanced to the OTP step.
     expect(screen.queryByText(/enter the otp/i)).not.toBeInTheDocument();

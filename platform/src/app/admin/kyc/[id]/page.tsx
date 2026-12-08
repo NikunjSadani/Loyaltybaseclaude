@@ -26,7 +26,7 @@ import { GOV_REG_HEADING } from '@/lib/gov-registration';
 import { readUnassumedGifsy } from '@/lib/kyc-doc-label';
 import { getAssumedBrand, getStoredUser } from '@/lib/auth-client';
 import {
-  hasReKycFlags, reKycRemarks, flaggedLabels, flaggedDocTypes, type ReKycFlags,
+  hasReKycFlags, reKycRemarks, flaggedLabels, flaggedDocTypes, type ReKycFlags, NOT_ON_FILE_FIELD_LABELS,
 } from '@/lib/rekyc-fields';
 import type { EntityType, GSTRegistrationType } from '@/lib/invoice';
 import { SoDeclarationView } from '@/components/so-declaration-view';
@@ -116,6 +116,8 @@ interface ApiKycDetail {
   // (address proof skipped for waiver-enabled tenants).
   addressNameMismatch?: boolean;
   reKycFlags?: ReKycFlags;
+  // Re-KYC "nothing on file": captured where NOTHING was on file (server getOne). Absent when none.
+  reKycNotOnFile?: { fields: string[]; docTypes: string[] };
   // Wave-3 grouped child: per-field "current value matches the approved parent" map,
   // server-computed PRE-MASK (safe under PII masking). Keyed on panNumber/gstNumber/
   // bankAccountNumber/ifscCode/upiId/bankName/bankAccountHolder/ownerName/businessName/phone.
@@ -256,6 +258,7 @@ type KycDetailShape = {
   documents: Array<{ id: string; type: string; label: string; url: string; status: 'pending' | 'verified' | 'rejected' }>;
   verificationItems: Array<{ fieldKey: string; decision: string; remark?: string | null; source?: string | null }>;
   reKycFlags: ReKycFlags;
+  reKycNotOnFile?: { fields: string[]; docTypes: string[] };
   addressNameMismatch: boolean;
   // Re-KYC staged identity/payout changes (proposed vs current), or undefined when none.
   proposedChanges?: ProposedChanges;
@@ -649,6 +652,7 @@ function mapApiKycDetail(s: ApiKycDetail): KycDetailShape {
   return {
     id:               s.id,
     reKycFlags:       s.reKycFlags ?? null,
+    reKycNotOnFile:   s.reKycNotOnFile ?? undefined,
     addressNameMismatch: s.addressNameMismatch === true,
     proposedChanges,
     parentVerified:   s.parentVerified ?? undefined,
@@ -1875,6 +1879,8 @@ export default function KYCDetailPage({ params }: { params: Promise<{ id: string
               flaggedDocTypes={hasReKycFlags(kyc.reKycFlags) ? flaggedDocTypes(kyc.reKycFlags) : undefined}
               flaggedLabels={hasReKycFlags(kyc.reKycFlags) ? flaggedLabels(kyc.reKycFlags, { govReg: !!kyc.govRegistration }) : undefined}
               reKycRemarks={reKycRemarks(kyc.reKycFlags) || undefined}
+              newlyCapturedDocTypes={kyc.reKycNotOnFile?.docTypes}
+              newlyCapturedFieldLabels={kyc.reKycNotOnFile?.fields.map((f) => NOT_ON_FILE_FIELD_LABELS[f] ?? f)}
               approveDisabled={approveBlocked}
               approveDisabledReason={approveBlockedReason}
             />

@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { KYC_REJECTION_REASONS, KYC_REJECTION_OTHER_OPTION, buildRejectionReason } from '@/lib/kyc-rejection-reasons';
 import { GOV_REG_HEADING, isNonGstGovRegType } from '@/lib/gov-registration';
+import { NEWLY_CAPTURED_TAG } from '@/lib/rekyc-fields';
 
 interface KYCDocument {
   id: string;
@@ -39,6 +40,11 @@ interface KYCReviewerProps {
   flaggedLabels?: string[];
   /** The admin's free-text re-KYC remark, shown in the banner. Optional. */
   reKycRemarks?: string;
+  /** Re-KYC "nothing on file": Prisma document types captured in slots that had NOTHING on file (server getOne
+   *  reKycNotOnFile.docTypes) → tagged "Newly captured — nothing was on file". Optional. */
+  newlyCapturedDocTypes?: string[];
+  /** Human labels of text fields captured where nothing valid was on file (reKycNotOnFile.fields). Optional. */
+  newlyCapturedFieldLabels?: string[];
   /** When true the Approve control is blocked (e.g. the Gifsy classification isn't set +
    *  saved yet). The Reject / Re-upload actions stay available. Optional (default false). */
   approveDisabled?: boolean;
@@ -86,6 +92,8 @@ export function KYCReviewer({
   flaggedDocTypes,
   flaggedLabels,
   reKycRemarks,
+  newlyCapturedDocTypes,
+  newlyCapturedFieldLabels,
   approveDisabled = false,
   approveDisabledReason,
 }: KYCReviewerProps) {
@@ -94,6 +102,12 @@ export function KYCReviewer({
   const flaggedSet = new Set((flaggedDocTypes ?? []).map((t) => t.toLowerCase()));
   const isDocFlagged = (doc: KYCDocument) => flaggedSet.has(doc.type.toLowerCase());
   const hasReKyc = (flaggedLabels?.length ?? 0) > 0 || flaggedSet.size > 0;
+  const newlySet = new Set((newlyCapturedDocTypes ?? []).map((t) => t.toLowerCase()));
+  const isDocNew = (doc: KYCDocument) => newlySet.has(doc.type.toLowerCase());
+  const newlyLabels = [
+    ...(newlyCapturedFieldLabels ?? []),
+    ...documents.filter((d) => isDocNew(d)).map((d) => d.label),
+  ];
   const [selectedDoc, setSelectedDoc] = useState<KYCDocument | null>(documents[0] ?? null);
   const [zoomedDoc, setZoomedDoc] = useState<KYCDocument | null>(null);
   const [actionModal, setActionModal] = useState<'reject' | 'reupload' | null>(null);
@@ -181,6 +195,14 @@ export function KYCReviewer({
         </div>
       )}
 
+      {/* Re-KYC "nothing on file": captured where NOTHING was on file — verify from scratch (no previous copy). */}
+      {newlyLabels.length > 0 && (
+        <div data-testid="newly-captured-banner" className="bg-sky-50 border border-sky-200 rounded-xl px-4 py-3 text-xs text-sky-800">
+          <p className="font-semibold">{NEWLY_CAPTURED_TAG}</p>
+          <p className="mt-0.5">{newlyLabels.join(', ')}</p>
+        </div>
+      )}
+
     <div className="flex gap-4 h-full">
       {/* Left: Document list + viewer */}
       <div className="flex-1 flex flex-col gap-3">
@@ -204,6 +226,9 @@ export function KYCReviewer({
               {docStatusIcon(doc.status)}
               {doc.label}
               {flagged && <span className="text-[10px] font-semibold text-amber-700">Re-KYC</span>}
+              {!flagged && isDocNew(doc) && (
+                <span data-testid="newly-captured-tag" className="text-[10px] font-semibold text-sky-700">{NEWLY_CAPTURED_TAG}</span>
+              )}
             </button>
             );
           })}
@@ -289,6 +314,8 @@ export function KYCReviewer({
                 <span className={`text-xs flex-1 ${flagged ? 'text-amber-800 font-medium' : 'text-gray-700'}`}>{doc.label}</span>
                 {flagged ? (
                   <span className="text-xs text-amber-700 font-semibold">Re-KYC</span>
+                ) : isDocNew(doc) ? (
+                  <span className="text-[10px] text-sky-700 font-semibold">New — nothing on file</span>
                 ) : doc.status === 'pending' && (
                   <span className="text-xs text-amber-600 font-medium">Review</span>
                 )}
