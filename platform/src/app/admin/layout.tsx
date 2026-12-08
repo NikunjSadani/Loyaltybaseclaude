@@ -293,13 +293,13 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
   // menus AND the page stay hidden until the answer (Lane B #3), and a failed check shows a Retry screen. Flag-less
   // tenants answer false/false → unchanged menus + page.
   const landing = useScratchLanding();
-  // Owner 2026-12-07: a scratch-only tenant's CLIENT_ADMIN may still open the Employee Hierarchy page (only that one) —
+  // Owner 2026-12-07: a scratch-only tenant's CLIENT_ADMIN may still open the Employee Hierarchy and Downloads pages (SCRATCH_ONLY_ADMIN_PAGES) —
   // shown without the loyalty sidebar, with a "Back to scratch cards" link. Consulted ONLY when the answer says
   // scratch-only, so every other tenant (Deoleo, Bajaj, …) and Gifsy get exactly the previous behaviour.
   const scratchOnlyPage =
     landing.status === 'ready' && landing.redirectToScratch ? scratchOnlyAdminPage(pathname, getStoredUser()?.role) : null;
   const mustRedirectToScratch = landing.redirectToScratch && !scratchOnlyPage;
-  // Mixed tenant (scratch cards on, not scratch-only) CLIENT_ADMIN / MIS who opened the hierarchy page from the scratch
+  // Mixed tenant (scratch cards on, not scratch-only) CLIENT_ADMIN / MIS who opened the hierarchy or Downloads page from the scratch
   // menu (`?from=scratch`): offer the way back. The query is read after mount (hydration-safe) on every path change.
   const [search, setSearch] = useState('');
   useEffect(() => {

@@ -110,11 +110,12 @@ describe('/scratch layout', () => {
     ['SALES_ISR', 'Home,Redeem,Summary,Allocate,Transactions,Unclaimed,Reports', 'Home,Redeem,Summary,Allocate,More'],
     // Owner 2026-12-07: + Outlet list (CLIENT_ADMIN only) and Employee hierarchy (CLIENT_ADMIN + GIFSY_ADMIN → /admin/hierarchy).
     // + Approvers (owner 2026-12-07 — HO + Gifsy choose which MIS users may approve).
-    ['CLIENT_ADMIN', 'Home,Summary,Allocate,Transactions,Unclaimed,Reports,Card history,Approvals,Approver access,Outlet list,Employee hierarchy', 'Home,Summary,Transactions,Approvals,More'],
+    // + Downloads (2026-12-08 — /admin/downloads?from=scratch): CLIENT_ADMIN + GIFSY_ADMIN only (MIS / SALES cannot open it).
+    ['CLIENT_ADMIN', 'Home,Summary,Allocate,Transactions,Unclaimed,Reports,Card history,Approvals,Approver access,Outlet list,Employee hierarchy,Downloads', 'Home,Summary,Transactions,Approvals,More'],
     // MIS (ALL_NAV here = /me says approvals:true, i.e. head office allowed this MIS user to approve): + Approvals, which
     // ranks first for them; the bar keeps Home + the 3 most-used + More.
     ['MIS_USER', 'Home,Summary,Transactions,Unclaimed,Reports,Card history,Approvals', 'Home,Summary,Transactions,Approvals,More'],
-    ['GIFSY_ADMIN', 'Home,Summary,Allocate,Transactions,Unclaimed,Reports,Card history,Approvals,Approver access,Employee hierarchy,Payments,Setup', 'Home,Summary,Transactions,Approvals,More'],
+    ['GIFSY_ADMIN', 'Home,Summary,Allocate,Transactions,Unclaimed,Reports,Card history,Approvals,Approver access,Employee hierarchy,Payments,Setup,Downloads', 'Home,Summary,Transactions,Approvals,More'],
   ])('%s sees nav: %s (phone bar: %s)', async (role, nav, bar) => {
     roleRef.current = role;
     render(page());
@@ -144,6 +145,7 @@ describe('/scratch layout', () => {
       ['Approver access', '/scratch/approvers'],
       ['Outlet list', '/scratch/outlets'],
       ['Employee hierarchy', '/admin/hierarchy?from=scratch'],
+      ['Downloads', '/admin/downloads?from=scratch'],
     ]);
   });
 
@@ -244,8 +246,17 @@ describe('/scratch layout', () => {
     render(page());
     await flush();
     expect(screen.getByTestId('sidebar').getAttribute('data-hrefs')).toBe(
-      '/scratch/home,/scratch/dashboard,/scratch/allocate,/scratch/transactions,/scratch/unclaimed,/scratch/reports,/scratch/card-history,/scratch/approvals,/scratch/approvers,/admin/hierarchy?from=scratch,/scratch/payments,/scratch/setup',
+      '/scratch/home,/scratch/dashboard,/scratch/allocate,/scratch/transactions,/scratch/unclaimed,/scratch/reports,/scratch/card-history,/scratch/approvals,/scratch/approvers,/admin/hierarchy?from=scratch,/scratch/payments,/scratch/setup,/admin/downloads?from=scratch',
     );
+  });
+
+  it.each(['SALES_HO', 'SALES_SO', 'SALES_ISR', 'MIS_USER'])('Downloads is NOT in the menu or the phone bar for %s', async (role) => {
+    roleRef.current = role;
+    render(page());
+    await flush();
+    expect(screen.getByTestId('sidebar').getAttribute('data-hrefs')).not.toContain('/admin/downloads');
+    expect(screen.getByTestId('sidebar').textContent).not.toContain('Downloads');
+    expect(screen.getByTestId('bottom-nav').textContent).not.toContain('Downloads');
   });
 
   it.each([

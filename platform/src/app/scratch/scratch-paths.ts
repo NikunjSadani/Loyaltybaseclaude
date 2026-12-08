@@ -26,3 +26,12 @@ export const FROM_SCRATCH_VALUE = 'scratch';
  * for a CLIENT_ADMIN of a tenant that has scratch cards but is NOT scratch-only (they land in the full admin).
  */
 export const ADMIN_HIERARCHY_FROM_SCRATCH = `${ADMIN_HIERARCHY_PATH}?${FROM_SCRATCH_PARAM}=${FROM_SCRATCH_VALUE}`;
+/**
+ * The shared Downloads page (the caller's own background files: bulk-allocation results, payment-apply results, …).
+ * A scratch-only tenant's CLIENT_ADMIN may open it (lib/scratch-landing.tsx SCRATCH_ONLY_ADMIN_PAGES).
+ */
+export const ADMIN_DOWNLOADS_PATH = '/admin/downloads';
+/** The scratch menu's link to Downloads — `?from=scratch` as for the hierarchy page (mixed tenant: the way back). */
+export const ADMIN_DOWNLOADS_FROM_SCRATCH = `${ADMIN_DOWNLOADS_PATH}?${FROM_SCRATCH_PARAM}=${FROM_SCRATCH_VALUE}`;
+/** The /admin pages the scratch menu opens with `?from=scratch` (the admin layout offers "← Back to scratch cards"). */
+export const ADMIN_PAGES_FROM_SCRATCH: readonly string[] = [ADMIN_HIERARCHY_PATH, ADMIN_DOWNLOADS_PATH];

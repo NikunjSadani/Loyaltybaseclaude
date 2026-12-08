@@ -390,9 +390,14 @@ describe('Mixed tenant (scratch cards on, not scratch-only) — way back from th
     expect(screen.getByRole('link', { name: 'Scratch cards' })).toBeInTheDocument();
   });
 
-  it('showMixedScratchBackLink (pure): only hierarchy, only from=scratch, only scratchCards on and not redirected', () => {
+  it('showMixedScratchBackLink (pure): only hierarchy + downloads, only from=scratch, only scratchCards on and not redirected', () => {
     const ready = { status: 'ready', scratchCards: true, redirectToScratch: false };
     expect(showMixedScratchBackLink({ pathname: '/admin/hierarchy', search: '?from=scratch', landing: ready })).toBe(true);
+    // 2026-12-08: the scratch menu's Downloads item opens /admin/downloads?from=scratch — same way back.
+    expect(showMixedScratchBackLink({ pathname: '/admin/downloads', search: '?from=scratch', landing: ready })).toBe(true);
+    expect(showMixedScratchBackLink({ pathname: '/admin/downloads', search: '', landing: ready })).toBe(false);
+    expect(showMixedScratchBackLink({ pathname: '/admin/downloads', search: '?from=scratch', landing: { ...ready, scratchCards: false } })).toBe(false);
+    expect(showMixedScratchBackLink({ pathname: '/admin/downloadsx', search: '?from=scratch', landing: ready })).toBe(false);
     expect(showMixedScratchBackLink({ pathname: '/admin/users', search: '?from=scratch', landing: ready })).toBe(false);
     expect(showMixedScratchBackLink({ pathname: '/admin/hierarchy', search: '', landing: ready })).toBe(false);
     expect(showMixedScratchBackLink({ pathname: '/admin/hierarchy', search: '?from=scratch', landing: { ...ready, scratchCards: false } })).toBe(false);

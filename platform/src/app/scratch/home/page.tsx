@@ -30,7 +30,7 @@ import { scratchHistoryApi } from '@/lib/scratch/history';
 import { scratchPaymentsApi } from '@/lib/scratch/payments';
 import type { FundResult } from '@/lib/fund';
 import { Loading } from '../_components/scratch-shared';
-import { ADMIN_HIERARCHY_FROM_SCRATCH, SCRATCH_APPROVERS_PATH, SCRATCH_DASHBOARD_PATH, SCRATCH_OUTLETS_PATH, scratchHomeTiles, scratchKindOf, type ScratchNavItem } from '../scratch-nav';
+import { ADMIN_DOWNLOADS_FROM_SCRATCH, ADMIN_HIERARCHY_FROM_SCRATCH, SCRATCH_APPROVERS_PATH, SCRATCH_DASHBOARD_PATH, SCRATCH_OUTLETS_PATH, scratchHomeTiles, scratchKindOf, type ScratchNavItem } from '../scratch-nav';
 
 
 /** Tile title + one plain line on what you do there. `sales` / `readOnly` pick the wording. Pure. (Not exported: a
@@ -71,6 +71,8 @@ function tileText(href: string, ctx: { sales: boolean; readOnly: boolean }): { t
       return { title: 'Outlet list', description: 'Upload and check the outlets of a campaign.' };
     case ADMIN_HIERARCHY_FROM_SCRATCH:
       return { title: 'Employee hierarchy', description: 'Your sales team structure — who reports to whom.' };
+    case ADMIN_DOWNLOADS_FROM_SCRATCH:
+      return { title: 'Downloads', description: 'Files made in the background for you, such as bulk-allocation and payment results.' };
     default:
       return { title: '', description: '' };
   }

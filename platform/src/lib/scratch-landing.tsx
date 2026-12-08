@@ -22,7 +22,13 @@ import { AlertTriangle } from 'lucide-react';
 import { api } from '@/lib/api-client';
 import { getStoredUser, logout } from '@/lib/auth-client';
 // Plain path constants (no hooks) — safe from any module.
-import { ADMIN_HIERARCHY_PATH, FROM_SCRATCH_PARAM, FROM_SCRATCH_VALUE } from '@/app/scratch/scratch-paths';
+import {
+  ADMIN_DOWNLOADS_PATH,
+  ADMIN_HIERARCHY_PATH,
+  ADMIN_PAGES_FROM_SCRATCH,
+  FROM_SCRATCH_PARAM,
+  FROM_SCRATCH_VALUE,
+} from '@/app/scratch/scratch-paths';
 
 export const SCRATCH_LANDING_URL = '/api/scratch/landing';
 /**
@@ -43,7 +49,7 @@ export const SCRATCH_LANDING_EXEMPT_ROLES: readonly string[] = ['GIFSY_ADMIN', '
  * the caller's own files in their brand and re-checks each report's roles). Only consulted when the landing answer says
  * scratch-only, so it changes nothing for any other tenant.
  */
-export const ADMIN_DOWNLOADS_PATH = '/admin/downloads';
+export { ADMIN_DOWNLOADS_PATH };
 export const SCRATCH_ONLY_ADMIN_PAGES: readonly { href: string; label: string; roles: readonly string[] }[] = [
   { href: ADMIN_HIERARCHY_PATH, label: 'Employee Hierarchy', roles: ['CLIENT_ADMIN'] },
   { href: ADMIN_DOWNLOADS_PATH, label: 'Downloads', roles: ['CLIENT_ADMIN'] },
@@ -70,9 +76,10 @@ export const ScratchOnlyAdminPageContext = createContext(false);
 export const useScratchOnlyAdminPage = () => useContext(ScratchOnlyAdminPageContext);
 
 /**
- * Mixed tenant (scratch cards on, NOT scratch-only): the scratch menu opens the hierarchy page with `?from=scratch`;
- * the admin layout then shows "← Back to scratch cards" there. Only for a non-exempt role whose landing answer says
- * `scratchCards` (so a flag-less tenant such as Deoleo never sees it, whatever the URL says). Pure.
+ * Mixed tenant (scratch cards on, NOT scratch-only): the scratch menu opens the hierarchy and Downloads pages with
+ * `?from=scratch` (ADMIN_PAGES_FROM_SCRATCH); the admin layout then shows "← Back to scratch cards" there. Only for a
+ * non-exempt role whose landing answer says `scratchCards` (so a flag-less tenant such as Deoleo never sees it,
+ * whatever the URL says). Pure.
  */
 export function showMixedScratchBackLink(opts: {
   pathname: string | null | undefined;
@@ -81,7 +88,7 @@ export function showMixedScratchBackLink(opts: {
 }): boolean {
   const { pathname, search, landing } = opts;
   if (landing.status !== 'ready' || landing.redirectToScratch || landing.scratchCards !== true) return false;
-  if (!pathname || !(pathname === ADMIN_HIERARCHY_PATH || pathname.startsWith(ADMIN_HIERARCHY_PATH + '/'))) return false;
+  if (!pathname || !ADMIN_PAGES_FROM_SCRATCH.some((p) => pathname === p || pathname.startsWith(p + '/'))) return false;
   try {
     return new URLSearchParams(search).get(FROM_SCRATCH_PARAM) === FROM_SCRATCH_VALUE;
   } catch {

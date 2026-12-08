@@ -16,7 +16,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Button } from '@/components/ui/button';
 import { Modal } from '@/components/ui/modal';
 import { downloadBlob } from '@/lib/download';
-import { DOWNLOADS_PAGE_HREF } from '@/lib/exports/download';
+import { ADMIN_DOWNLOADS_FROM_SCRATCH } from '../../scratch-paths';
 import {
   bulkFileProblem,
   confirmFailure,
@@ -128,7 +128,7 @@ function RunPanel({ run }: { run: BulkAllocationRun }) {
       {run.mine ? (
         <p>
           {ended ? 'The full result (every row allocated / not allocated, with the reason) is on ' : 'When it finishes, the full result will be on '}
-          <Link href={DOWNLOADS_PAGE_HREF} className="font-medium underline">
+          <Link href={ADMIN_DOWNLOADS_FROM_SCRATCH} className="font-medium underline">
             Downloads
           </Link>
           .

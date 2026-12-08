@@ -166,7 +166,7 @@ describe('BulkAllocateCard', () => {
     });
     await waitFor(() => expect(screen.getByTestId('bulk-run')).toHaveAttribute('data-state', 'DONE'));
     expect(screen.getByTestId('bulk-run')).toHaveTextContent('Done: 8 cards allocated on 2 rows.');
-    expect(within(screen.getByTestId('bulk-run')).getByRole('link', { name: 'Downloads' })).toHaveAttribute('href', '/admin/downloads');
+    expect(within(screen.getByTestId('bulk-run')).getByRole('link', { name: 'Downloads' })).toHaveAttribute('href', '/admin/downloads?from=scratch');
     expect(onMoved).toHaveBeenCalledTimes(1);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(10_000);

@@ -13,7 +13,7 @@
  * old dashboard stays at `/scratch/dashboard`, labelled "Summary" in the menu (one label: the layout maps each item's
  * single `label`; the Home tile itself says "My summary" for SALES).
  */
-import { House, LayoutDashboard, Share2, Ticket, ListChecks, Settings, Link2, FileSpreadsheet, BadgeCheck, Banknote, MoreHorizontal, Store, Network, History, UserCheck } from 'lucide-react';
+import { House, LayoutDashboard, Share2, Ticket, ListChecks, Settings, Link2, FileSpreadsheet, BadgeCheck, Banknote, MoreHorizontal, Store, Network, History, UserCheck, FolderDown } from 'lucide-react';
 import type { NavItem } from '@/components/layout/nav-bottom';
 import { filterNavByMe, type ScratchMe, type ScratchNavKey, type ScratchViewerKind } from '@/lib/scratch/me';
 
@@ -30,8 +30,8 @@ export const SCRATCH_APPROVERS_PATH = '/scratch/approvers';
 export type ScratchNavItem = NavItem & { roles: 'all' | string[]; navKey?: ScratchNavKey; grantRoles?: string[] };
 
 // Path constants live in the hook-free ./scratch-paths (server redirect pages import them); re-exported here.
-import { SCRATCH_HOME_PATH, SCRATCH_DASHBOARD_PATH, SCRATCH_SETUP_HOME, SCRATCH_OUTLETS_PATH, ADMIN_HIERARCHY_PATH, ADMIN_HIERARCHY_FROM_SCRATCH } from './scratch-paths';
-export { SCRATCH_HOME_PATH, SCRATCH_DASHBOARD_PATH, SCRATCH_SETUP_HOME, SCRATCH_OUTLETS_PATH, ADMIN_HIERARCHY_PATH, ADMIN_HIERARCHY_FROM_SCRATCH };
+import { SCRATCH_HOME_PATH, SCRATCH_DASHBOARD_PATH, SCRATCH_SETUP_HOME, SCRATCH_OUTLETS_PATH, ADMIN_HIERARCHY_PATH, ADMIN_HIERARCHY_FROM_SCRATCH, ADMIN_DOWNLOADS_FROM_SCRATCH } from './scratch-paths';
+export { SCRATCH_HOME_PATH, SCRATCH_DASHBOARD_PATH, SCRATCH_SETUP_HOME, SCRATCH_OUTLETS_PATH, ADMIN_HIERARCHY_PATH, ADMIN_HIERARCHY_FROM_SCRATCH, ADMIN_DOWNLOADS_FROM_SCRATCH };
 
 export const SCRATCH_NAV: ScratchNavItem[] = [
   // Home: every role, no navKey (/me has no `home` key — filterNavByMe keeps it). Always first + always on the phone bar.
@@ -80,6 +80,15 @@ export const SCRATCH_NAV: ScratchNavItem[] = [
   // 1b B2 — prize payments: Gifsy only (exact role gate, no navKey).
   { href: '/scratch/payments', label: 'Payments', icon: Banknote, roles: ['GIFSY_ADMIN'] },
   { href: '/scratch/setup', label: 'Setup', icon: Settings, roles: ['GIFSY_ADMIN'], navKey: 'setup' },
+  // 2026-12-08 — the shared Downloads page (outside /scratch): the bulk-allocation result and the payment-apply result
+  // land there. CLIENT_ADMIN + GIFSY_ADMIN only — the roles that can really open it from every scratch tenant:
+  //  - /admin is RequireAuth'd to PORTAL_ROLES.admin, so SALES_* would be refused (and they make no background files).
+  //  - a scratch-only tenant's staff are sent back to /scratch/home from every /admin page except SCRATCH_ONLY_ADMIN_PAGES
+  //    (lib/scratch-landing.tsx), which allows Downloads for CLIENT_ADMIN only — so MIS_USER would bounce there (and
+  //    makes no background files in the portal). GIFSY_ADMIN is exempt from that redirect.
+  // No navKey (/scratch/me has none for it — exact role gate). `?from=scratch`: on a mixed tenant the admin layout then
+  // shows "← Back to scratch cards" (lib/scratch-landing.tsx showMixedScratchBackLink).
+  { href: ADMIN_DOWNLOADS_FROM_SCRATCH, label: 'Downloads', icon: FolderDown, roles: ['CLIENT_ADMIN', 'GIFSY_ADMIN'] },
 ];
 
 // ── Phone bottom bar (audit 2026-12-02): at most SCRATCH_BOTTOM_BAR_MAX entries ───────────────────────────────────

@@ -237,7 +237,7 @@ Head office menu **Employee hierarchy** — "Your sales team structure — who r
 
 ## 12. HO — Downloads
 
-Background results (for example the bulk-allocation result, step 9) are on **Downloads**. Head office opens it from the **Downloads** link on the bulk-allocation card. Like the hierarchy page, it opens without the loyalty menus, with **← Back to scratch cards**.
+Background results (for example the bulk-allocation result, step 9) are on **Downloads**. Head office (and Gifsy) open it from the **Downloads** item in the scratch menu (also a Home tile; under **More** on a phone) or from the link on the bulk-allocation card. Sales users and MIS do not see this item. Like the hierarchy page, it opens without the loyalty menus, with **← Back to scratch cards**.
 
 ---
 

@@ -116,11 +116,15 @@ describe('/scratch/home', () => {
       '/scratch/card-history',
       // owner 2026-12-07: Approvers (which MIS users may approve), the client admin's Outlet list + the shared Employee Hierarchy page
       '/scratch/approvers', '/scratch/outlets', '/admin/hierarchy?from=scratch',
+      // 2026-12-08: the shared Downloads page (bulk-allocation / payment results) — HO + Gifsy only
+      '/admin/downloads?from=scratch',
     ]);
     expect(screen.getByTestId('tile-approvers')).toHaveTextContent('Choose which MIS users may approve scratch cards.');
     expect(screen.getByTestId('tile-outlets')).toHaveTextContent('Outlet list');
     expect(screen.getByTestId('tile-hierarchy')).toHaveTextContent('Employee hierarchy');
     expect(screen.getByTestId('tile-hierarchy')).toHaveAttribute('href', '/admin/hierarchy?from=scratch');
+    expect(screen.getByTestId('tile-downloads')).toHaveTextContent('Downloads');
+    expect(screen.getByTestId('tile-downloads')).toHaveAttribute('href', '/admin/downloads?from=scratch');
     expect(await screen.findByTestId('badge-approvals')).toHaveTextContent('14 cards to approve');
     expect(await screen.findByTestId('badge-unclaimed')).toHaveTextContent('1,234 not scratched yet');
     expect(fetchMock).toHaveBeenCalledWith(expect.stringMatching(/\/approvals\?status=PENDING/));
@@ -138,7 +142,7 @@ describe('/scratch/home', () => {
     render(page({ status: 'ready', me: meOf({ role: 'GIFSY_ADMIN', kind: 'GIFSY', nav: { ...ALL, redeem: false } }) }));
     expect(await tileLabels()).toEqual([
       '/scratch/dashboard', '/scratch/transactions', '/scratch/approvals', '/scratch/payments', '/scratch/setup', '/scratch/unclaimed',
-      '/scratch/allocate', '/scratch/reports', '/scratch/card-history', '/scratch/approvers', '/admin/hierarchy?from=scratch',
+      '/scratch/allocate', '/scratch/reports', '/scratch/card-history', '/scratch/approvers', '/admin/hierarchy?from=scratch', '/admin/downloads?from=scratch',
     ]);
     expect(screen.queryByTestId('tile-outlets')).not.toBeInTheDocument(); // Gifsy has Setup → Outlets
     expect(await screen.findByTestId('badge-payments')).toHaveTextContent('8 ready to pay');
@@ -162,6 +166,7 @@ describe('/scratch/home', () => {
     expect(await screen.findByTestId('badge-approvals')).toHaveTextContent('14 cards to approve');
     expect(fetchMock).toHaveBeenCalledWith(expect.stringMatching(/\/approvals\?status=PENDING/));
     expect(screen.queryByTestId('tile-approvers')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('tile-downloads')).not.toBeInTheDocument(); // MIS cannot open /admin/downloads on a scratch-only tenant
     expect(screen.queryByTestId('tile-payments')).not.toBeInTheDocument();
     expect(screen.queryByTestId('tile-allocate')).not.toBeInTheDocument();
     expect(screen.getByTestId('home-who')).toHaveTextContent('Mo · MIS (view + approvals)');
@@ -171,7 +176,7 @@ describe('/scratch/home', () => {
     replies.approvals = 'pending';
     replies.unclaimed = 'pending';
     render(page({ status: 'ready', me: meOf() }));
-    expect(await tileLabels()).toHaveLength(10); // HO: 6 + Card history + Approvers + Outlet list + Employee hierarchy
+    expect(await tileLabels()).toHaveLength(11); // HO: 6 + Card history + Approvers + Outlet list + Employee hierarchy + Downloads
     expect(screen.queryByTestId('badge-approvals')).not.toBeInTheDocument();
     expect(screen.queryByTestId('badge-unclaimed')).not.toBeInTheDocument();
     expect(screen.queryByTestId('home-badges-failed')).not.toBeInTheDocument();
