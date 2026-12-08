@@ -1,7 +1,7 @@
 # Go-Live Issue List — authoritative master tracker (current-status updated 2026-11-21)
 
 > **📍 Current state, in-progress work and owner to-dos live in [`RESUME.md`](RESUME.md) §1, §3, §4 (updated
-> 2026-12-04).** The banner below is a 2026-11-21 snapshot (historical).
+> 2026-12-08 — prod `fb14bdf5`).** The banner below is a 2026-11-21 snapshot (historical).
 >
 > **📍 STATE 2026-11-21 (historical):** prod served **`4a48dc0d`** (release 2026-11-20 night, verified 2026-11-21 ~00:20 IST: Visibility Excel redesign + client-admin download, per-client App name — Bajaj "Bajaj Loyalty Club", capture-form GPS fix, WRE over-reversal debt D1/D2 (engine LEGACY), tickets assign/escalate + remarks email, Help UX, visibility review polish, login refresh race fix, least-privilege deployer + keyless `gifsy-ops`; 8 migrations). **Deoleo** live; **Bajaj** live. 2026-11-20 16:20–16:27 UTC: Cloudflare Workers free-plan cap → Error 1027 on all tenants → owner moved to Workers Paid. Next release **`release/2026-11-21`** (visibility integration, area columns in installed-users export + Usage report, Redemption report): full gates green; on staging and real-login verified 2026-11-21 — all pass; **`main` = `develop` = `97332c95`** (release + docs; gates green on push 2026-11-21) — **READY for the owner's prod deploy** (prod stays `4a48dc0d` until the owner runs "Deploy — Production"). Bajaj prod `requireLocation` + `wholesalerPayoutInclActivation` switched ON by the owner 2026-11-21 (read-only verified). Next batch (local only, not pushed): `fix/gps-photo-overlap` + `fix/hydration-418` (done + audited), `feat/require-location-default`, `feat/ticket-remarks-cc`, `feat/request-volume` (in build / fix rounds).
 >
@@ -32,6 +32,18 @@
 > *(History: FIX WAVE COMPLETE → owner-driven UAT → cutover #1 → cutover #2 → cutover #3 → login-logo/`/brand/*` deploy → cutover #4 → cutover #5 → cutover #6 → post-cutover-#6 bug-fix sweep on develop [last CODE commit `58a302c`; verify the live HEAD via `git log`; pending next cutover].)*
 
 ## ▶ THINGS TO BE DONE — START HERE (present this first; ask the owner which to pick up)
+
+▶ **2026-12-08 — prod `fb14bdf5` (+ hotfix `46fa90da` 2026-12-07).** Contents: `RESUME.md` §1.
+- ✅ CLOSED: reps couldn't see WHY a visibility capture was rejected (148/222 Bajaj rejections showed nothing) —
+  `rejectionReasonText` + `flaggedPhotos`. Hidden GPS field (Privilege-only "Geo Tag 2") blocked non-Privilege submits;
+  the visibility photo shutter waited only 5 s for a location — now up to 15 s on precise-GPS tenants. Re-KYC dead-ended
+  on imported outlets (owner photo / address proof never on file). Camera-blocked reps had no guidance — step-by-step
+  guide on all six cameras. Same-store growth: "New outlets" is now split into Newly onboarded vs Restarted by a
+  per-tenant cut-off date ("Started billing" when none is set).
+- 🟠 OPEN: **multi-outlet partner re-KYC** — on-file docs are computed per partner, not per outlet; approval writes the
+  address to the partner's PRIMARY outlet. Not fixed (`RESUME.md` §8, `PARTNER-MULTI-OUTLET.md` §2.5b).
+- ⏳ OWNER (prod one-offs, `RESUME.md` §4 item 0e): Bajaj `newOutletCutoffDate` = 2026-05-01; copy the two "Allow
+  camera access" help guides + videos (Android / iPhone) to Bajaj prod.
 
 ▶ **2026-11-21 snapshot (historical — the live owner queue is `RESUME.md` §4)** — prod was `97332c95` (deployed + verified 2026-11-21; deploy is now a single Run-workflow click). **Done 2026-11-21:** Bajaj prod `requireLocation` ON + `wholesalerPayoutInclActivation` ON (owner; read-only verified, probe exec `n9vdj`; `helpVideos` still OFF; Deoleo all absent); server-side location test on Bajaj staging passed. **Owner decisions 2026-11-21 (platform-wide approved):** location required ON BY DEFAULT for every client incl. No Deoleo heads-up needed (owner 2026-11-21). **Still pending owner:** Bajaj prod ticket remarks inbox (unset); remove the prod-deploy approval click. **Request volume / edge quota:** the Cloudflare Workers FREE cap (100k req/day) was hit 2026-11-20 (Error 1027 on all tenants, 7 min); owner moved to Workers Paid. Root cause = ~30k req/h with 87 concurrent Bajaj reps, ~42% Next.js RSC prefetch (outlet links on `/sales/kyc`, bottom nav) + per-screen refetch of `/sales/me`, `/auth/me`, `/settings`, `/settings/outlet-types`, `/partner/banners`, `/notifications/unread-count`. Fix `feat/request-volume` in build, local only → `REQUEST-VOLUME.md`. Owner pending: switch ON `helpVideos` for Bajaj prod after the content load (prod read-back in `BAJAJ-PROD-FOLLOWUPS-RUNBOOK.md` A); OK to load Help content on prod; OK on the non-Privilege "Unverifiable" visibility corrections; Bajaj prod wallet backfill APPLY → V2 (before any reversal); Bajaj TDS method before the first live Bajaj credit payout; Bajaj November points rules (dedicated session); October rewards + cases files. **In progress:** see `RESUME.md` §3. **Open process items:** stray `gifsy` `tdsPolicy` row · rotate the Hubble client secret · MSG91 webhook "Add Condition" (deferred). _(DONE: `gifsy-deployer` over-privilege review 2026-11-20 — least-privilege deployer + keyless `gifsy-ops`, shipped with `4a48dc0d`; the 2026-11-20 next-release items — WRE debt, tickets assign/escalate, login renewal race, Help UX, visibility review polish — SHIPPED in `4a48dc0d`; the 2026-11-16 NOW items Metro/Non-Metro, flaky-test sweep, Daily Ops Digest.)_
 
@@ -238,6 +250,7 @@ Open: plan Task 0 staging audit. D9 decided: the PDF keeps "Rs." + English-lette
 | **Login-logo follow-up + `/brand/*` fix** | Commit `0780d1f` (Deoleo login wordmark) fast-forwarded onto main; then the `/brand/*` matcher fix (`eb841e9`); owner approved the `production` gate | ✅ DEPLOYED — prod moved **`9d366f9` → `eb841e9`**; both services serve `eb841e9`; `/brand/deoleo-wordmark-white.png` 200 image/png + the wordmark renders on the login page |
 
 **Cutover #3 payload (this session's re-KYC batch — all now in prod; the login logo + `/brand/*` fix followed in `eb841e9`):**
+- *(Superseded in part by `150ed301`, prod `fb14bdf5` 2026-12-08: a non-flagged slot / required field with NOTHING valid on file is now editable + required; payment details open as one group — see `RESUME.md` §1.)*
 - **Field-level re-KYC** (`267da65`, `e1e4ba5`) — the resubmit reuses the 4-step wizard with NON-flagged fields **LOCKED** (flagged
   fields pre-filled + editable); **BACKEND-ENFORCED** (non-flagged text pinned to stored values; non-flagged documents carried forward
   from the PRIOR submission); approver **HIGHLIGHT** of flagged fields + admin remark on the sales-senior detail AND the Gifsy reviewer.

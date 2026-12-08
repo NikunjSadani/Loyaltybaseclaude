@@ -610,10 +610,20 @@ required ON BY DEFAULT for every client incl. Deoleo (`feat/require-location-def
 but is NOT distance-blocked (visibility blocks only under `outletMasterGeo` or its own `geoFence.enabled` + radius).
 Detail: `LOCATION-GATE.md`.
 
-**Photo-GPS overlap — `fix/gps-photo-overlap` (`0003f706`, LOCAL ONLY, not pushed; owner-approved platform-wide
-2026-11-21; audited + fixed; waiting for the next batch):** concurrent precise-GPS acquires share ONE lookup (no early settle); TIMEOUT /
+**Photo-GPS overlap — `fix/gps-photo-overlap` (`0003f706`; owner-approved platform-wide 2026-11-21; shipped in
+release/next → prod `13f5c555`):** concurrent precise-GPS acquires share ONE lookup (no early settle); TIMEOUT /
 POSITION_UNAVAILABLE are transient, PERMISSION_DENIED latches; a reading > 10 s old is never returned; a second photo
-waits only the first lookup's remaining time (≤ 5 s cap) — no added wait.
+waits only the first lookup's remaining time — no added wait. **Changed by `89ce4fe0` (prod `fb14bdf5`, 2026-12-08):**
+the visibility shutter's cap is 15 s (`GEO_ACQUIRE_PHOTO_MAX_MS`, precise-GPS tenants; other callers 5 s) and a reading
+taken during the caller's own wait is kept even if > 10 s old; hidden GPS fields never block submit
+(`LOCATION-GATE.md`).
+
+**Rejection reason for reps (`732d3df3`, prod hotfix `46fa90da` 2026-12-07, ⚠️ platform-wide, owner-approved):** reject
+needs a reason code (note optional), but rep screens showed only the note (148/222 Bajaj rejections showed nothing).
+The sales list + outlet-card endpoints now add `rejectionReasonText` ("Code label — note", note-only / code-only,
+"Other (no details given)") and `flaggedPhotos` for changes-requested; the visibility list, capture sheet, re-capture
+form, outlet card and Tasks show it once each (2 lines on phones) and say "No reason recorded" instead of nothing.
+Display-only; review logic unchanged.
 
 ## 18. Sales photo view (2026-11-24, TENANT-SCOPED — `feat/sales-visibility-photos`)
 
