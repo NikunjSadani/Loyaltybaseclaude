@@ -44,7 +44,7 @@ jobs:
         run: npx tsc --noEmit -p tsconfig.build.json
 
       - name: Run tests
-        run: npm test -- --forceExit --no-coverage
+        run: npm test -- --forceExit --no-coverage --maxWorkers=2 --workerIdleMemoryLimit=1536MB
         env:
           DATABASE_URL: "postgresql://test:test@127.0.0.1:5432/test"
           JWT_SECRET: "ci-test-secret"
