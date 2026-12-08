@@ -166,6 +166,12 @@ Everything listed here on 2026-11-24 (delivery address on the fulfilment sheet e
 3. **Bajaj TDS method — decide BEFORE the first live Bajaj credit payout.** With no `tdsPolicy` row Bajaj resolves to
    the default `{SEC_194C, GROSS_UP}` (`api/src/tenant/tenant-settings.service.ts`). Owner to confirm on Gifsy → TDS
    Treatment. (Not re-checked since 2026-11-24.)
+3a. **Central TDS system (owner 2026-12-08) — for the TDS work stream.** The owner wants TDS to be ONE central system
+   that applies the client's Deduct / Gross-up selection across EVERY benefit type (loyalty incentives, cash
+   redemptions, gifts, visibility, off-portal payments, scratch-card prizes), not per module. Scratch prizes (an
+   incentive, additional to the other types) are recorded today with "TDS method not yet recorded" and shown at the
+   client-borne gross-up figure — nothing blocks Pladis go-live. Current state, code pointers and the open questions:
+   [`SCRATCH-CARD-MODULE-DESIGN.md`](SCRATCH-CARD-MODULE-DESIGN.md) §6A.8.
 4. **Bajaj points (November onward):** rules spec [`BAJAJ-POINTS-RULES-SPEC.md`](BAJAJ-POINTS-RULES-SPEC.md); engine
    first live month = `2026-11` on prod + staging. November payout file sent (§1); November BSC points credit still to
    do — never credit points without the owner.

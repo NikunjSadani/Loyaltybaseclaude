@@ -1038,6 +1038,41 @@ Only for clients with the switch ON; every other client is unchanged (no extra r
   already-filed quarter changes only the payee / PAN linkage in the register — a correction return for that quarter, if
   needed, is a manual accounting step outside the platform.
 
+### 6A.8 TDS method for scratch prizes — handed to a CENTRAL TDS system (owner 2026-12-08)
+
+**Owner decision (2026-12-08):** the TDS method (Deduct / Gross-up) for scratch prizes is **not** decided inside the
+scratch module. A scratch prize is an **incentive, in addition to the client's other benefit types**, and TDS should be
+**one central system** that applies the client's selection across every benefit type (loyalty incentives, cash
+redemptions, gifts, visibility, off-portal payments, scratch prizes) — not a scratch-only rule. That work is handed to
+the TDS work stream (another session). The Phase 2 item "Apply client TDS method" is therefore **closed here** and
+tracked there.
+
+**State today (unchanged, prod-safe — nothing blocks Pladis go-live):**
+- Each PAID prize is written to the off-portal payments register (§6A.1–6A.3) with `tdsMethodology = NULL`
+  ("TDS method not yet recorded"); the DB CHECK `off_portal_payments_method_pending_scope` allows NULL only for
+  194R · INCENTIVE · CASH. The 194C report fails closed if one ever appears (`api/src/tds/tds.service.ts` ~1139).
+- The prize counts in the 194R base and ₹20,000/FY threshold as **cash** (`api/src/tds/tds-194r.shared.ts` ~580–596,
+  `methodPending` on the item). `liability194R` never reads a row's method, so the TDS shown is the **client-borne
+  gross-up** figure (10/90 with PAN, 20/80 without) — the 194R report row says so in a note
+  (`tds.service.ts` ~716–730). The outlet is always paid the **full** prize.
+- No-ID outlets are recorded under `NOID-<id>` and carried over when the ID is assigned (§6A.7).
+
+**How the loyalty portal decides today (for the central design):** the Gifsy TDS settings screen holds a per-client
+`tdsPolicy` (section + methodology), but it governs **visibility payouts only**. Incentive cash, cash redemptions and
+gifts are **always GROSS_UP under 194R** (owner 2026-11-18, rule 12) — see `off-portal-payments.service.ts` ~700
+(`INCENTIVE || GIFT ⇒ GROSS_UP, else policy.methodology`) and `tds-methodology.helper.ts` `deriveFrozenSection`.
+
+**What the central TDS design must settle for scratch prizes (questions to put to the owner there):**
+1. Is the method chosen per client once, or per benefit type (incentive / scratch / visibility / gifts)?
+2. If Deduct applies to scratch prizes: the TDS comes off the prize only once the outlet crosses ₹20,000 in the FY
+   for that client; the scratch payout export (`api/src/scratch/payouts/*`) must carry the **net** amount; the
+   AMOUNT_REVEALED / CREDITED WhatsApp messages and the outlet page would show prize, TDS and net (template
+   variables in `api/src/scratch/scratch.types.ts` `SCRATCH_TEMPLATE_TOKENS` have no TDS/net value today); the
+   bank-result import's amount checks (`payouts/*.rules.ts`) compare against the net.
+3. FY of a prize = the bank-file date (owner rule 19) — scratch payout files follow the same rule?
+4. Backfill: existing pending (NULL) register rows get the method the central system decides (staging has some;
+   production has none until Pladis goes live).
+
 ## 7. Frontend
 
 Next.js here is v16 with breaking changes (`platform/AGENTS.md`): every FE lane reads the relevant guide in
