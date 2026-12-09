@@ -585,6 +585,17 @@ describe('VisibilityGuideService', () => {
         .rejects.toThrow('This guide has 2 photos');
     });
 
+    it('update: End now + a replaceSlot change in ONE request → both saved', async () => {
+      const row = campaignRow({ startMonth: PREV, endMonth: LATER, replaceSlot: null });
+      db.visibilityGuideCampaign.findFirst.mockResolvedValue(row);
+      db.visibilityGuideVersion.findMany.mockResolvedValue([{ grid: goodGrid() }]);
+      tx.visibilityGuideCampaign.updateMany.mockResolvedValue({ count: 1 });
+      tx.visibilityGuideCampaign.findUniqueOrThrow.mockResolvedValue({ ...row, endMonth: CUR, replaceSlot: 1 });
+      const c = await svc.updateCampaign(gifsy, 'c1', { endNow: true, replaceSlot: 1, expectedUpdatedAt: STAMP.toISOString() });
+      expect(tx.visibilityGuideCampaign.updateMany.mock.calls[0][0].data).toEqual({ endMonth: CUR, replaceSlot: 1, updatedById: 'g1' });
+      expect(c).toMatchObject({ endMonth: CUR, replaceSlot: 1 });
+    });
+
     it('update: replaceSlot unchanged is not re-validated (kept even if the guide later shrank)', async () => {
       const row = campaignRow({ startMonth: PREV, replaceSlot: 2 });
       db.visibilityGuideCampaign.findFirst.mockResolvedValue(row);

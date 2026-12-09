@@ -3,14 +3,17 @@
  * GEX — GuideExpectation (Visibility Guide display, VISIBILITY-GUIDE-DESIGN.md §7 / §8; D1 display only).
  *
  * GEX1: reviewer strip — "Expected: Self Talker — ADHO + Self Talker — CNO Blue" with 40 px thumbnails + alt text
- * GEX2: campaigns (D5/D5a) → "Either: … OR: <campaign>" + "<campaign> can be photographed instead of Photo n."; listed once
+ * GEX2: reviewer strip — one row per photo; a campaign under the photo it can replace ("Photo 1: …, or <campaign>")
  * GEX3: status ≠ OK → amber banner with the API's plain message; no expected line when there are no slots
  * GEX4: imageKey null → "No reference image yet" (D7); BRAND_MISSING slot message shown once (not repeated)
  * GEX5: count-mismatch warnings render as warning lines
  * GEX6: thumbnail → full-size viewer; Escape closes it (without bubbling), focus returns to the thumbnail; Tab trapped
  * GEX7: per-photo line by fieldId (+ OR alternatives); unmapped field → nothing
- * GEX8 (D2a): rep view — no "What to photograph this month" card; per-photo rows, the campaign only on ITS photo
- * GEX15 (D2a): GuideRepNotice — only what no camera field carries (no-guide banner, also-valid, warnings); else nothing
+ * GEX8 (D2a): rep view — no "What to photograph this month" card; a box per RENDERED field, the campaign only on ITS photo
+ * GEX15 (D2a): GuideRepNotice — only what no rendered camera field carries; else nothing
+ * GEX16 (audit 1): a guide photo whose field is NOT rendered → listed in the notice with its expected + campaign
+ * GEX17 (audit 4): a campaign for a photo the outlet doesn't take → "doesn't apply here" (rep notice + reviewer strip)
+ * GEX18 (audit 2): GuidePhotoBox — one fixed height for skeleton / guide / message; nothing when no guide + not loading
  * GEX9: guideExtraRem — 0 without a guide; counts every rendered line
  * GEX10: top-level `campaignAlternatives` → "Also valid this month: …" (reviewer + rep); POSM unknown → both images
  * GEX10c: POSM known → one image; a campaign already shown as a slot alternative is not repeated
@@ -24,8 +27,8 @@ vi.mock('@/lib/visibility', () => ({
 }));
 
 import {
-  GuideExpectation, GuidePhotoExpectation, GuideRepNotice, guideExtraRem, NO_REFERENCE_IMAGE_TEXT, campaignReplaceNote,
-  campaignReplaceTarget, ALSO_VALID_LABEL, photoSlotHeading, REFERENCE_IMAGE_FAILED_TEXT,
+  GuideExpectation, GuidePhotoExpectation, GuidePhotoBox, GuideRepNotice, guideExtraRem, NO_REFERENCE_IMAGE_TEXT,
+  campaignReplaceTarget, unplaceableText, GUIDE_PHOTO_BOX_CLASS, ALSO_VALID_LABEL, photoSlotHeading, REFERENCE_IMAGE_FAILED_TEXT,
 } from '../GuideExpectation';
 import type { GuideResolution, GuideSlot } from '@/lib/visibility-guide-types';
 
@@ -57,10 +60,10 @@ const withPhoto1Alt = (g: GuideResolution): GuideResolution => ({
 });
 
 describe('GEX — GuideExpectation', () => {
-  it('GEX1: reviewer strip reads "Expected: A + B" with 40 px thumbnails + alt text', () => {
+  it('GEX1: reviewer strip — one row per photo ("Photo 1: A", "Photo 2: B") with 40 px thumbnails + alt text', () => {
     render(<GuideExpectation guide={OK_GUIDE} variant="reviewer" />);
-    const line = screen.getByTestId('guide-expected');
-    expect(line).toHaveTextContent(/Expected:\s*Self Talker — ADHO\s*\+\s*and\s*Self Talker — CNO Blue/);
+    expect(screen.getByTestId('guide-expected-row-1')).toHaveTextContent(/^Photo 1:\s*Self Talker — ADHO$/);
+    expect(screen.getByTestId('guide-expected-row-2')).toHaveTextContent(/^Photo 2:\s*Self Talker — CNO Blue$/);
     const thumb = screen.getByTestId('guide-expected-1-thumb');
     expect(thumb.className).toMatch(/h-10 w-10/); // 40 px
     expect(thumb).toHaveAccessibleName('View reference image: Self Talker — ADHO — reference');
@@ -70,20 +73,19 @@ describe('GEX — GuideExpectation', () => {
     expect(screen.queryByTestId('guide-banner')).not.toBeInTheDocument();
   });
 
-  it('GEX2: campaigns → "Either: … OR: campaign", listed once, with "<campaign> can be photographed instead of any photo."', () => {
+  it('GEX2: an "any photo" campaign sits under EVERY photo row: "Photo n: …, or <campaign>"', () => {
     const g: GuideResolution = { ...OK_GUIDE, slots: OK_GUIDE.slots.map((s) => ({ ...s, alternatives: [ALT] })) };
     render(<GuideExpectation guide={g} variant="reviewer" />);
-    const line = screen.getByTestId('guide-expected');
-    expect(line).toHaveTextContent(/^Either:/);
-    expect(line).toHaveTextContent(/OR:\s*Abhyanga Snan: Self Talker — Almond/);
-    expect(screen.getAllByTestId('guide-alt-camp1')).toHaveLength(1);
-    expect(screen.getByTestId('guide-alt-note-camp1')).toHaveTextContent('Abhyanga Snan can be photographed instead of any photo.');
+    expect(screen.getByTestId('guide-expected-row-1')).toHaveTextContent(/Photo 1:\s*Self Talker — ADHO\s*, or\s*Abhyanga Snan: Self Talker — Almond/);
+    expect(screen.getByTestId('guide-expected-row-2')).toHaveTextContent(/Photo 2:\s*Self Talker — CNO Blue\s*, or\s*Abhyanga Snan/);
+    expect(screen.queryByText(/Either:/)).not.toBeInTheDocument();
   });
 
-  it('GEX2b (D5a): a Photo-1 campaign → the reviewer note names Photo 1', () => {
+  it('GEX2b (audit 6): a Photo-1 campaign sits under Photo 1 only — "Photo 1: Self Talker — ADHO, or ADHO Abhyanga Snan…"', () => {
     render(<GuideExpectation guide={withPhoto1Alt(OK_GUIDE)} variant="reviewer" />);
-    expect(screen.getByTestId('guide-alt-note-camp1')).toHaveTextContent('Abhyanga Snan can be photographed instead of Photo 1.');
-    expect(screen.queryByText(/any photo/)).not.toBeInTheDocument();
+    expect(screen.getByTestId('guide-expected-row-1')).toHaveTextContent(/Photo 1:\s*Self Talker — ADHO\s*, or\s*Abhyanga Snan: Self Talker — Almond/);
+    expect(screen.getByTestId('guide-alt-1-camp1')).toBeInTheDocument();
+    expect(screen.getByTestId('guide-expected-row-2')).not.toHaveTextContent('Abhyanga');
   });
 
   it('GEX3: a non-OK status shows the amber banner with the plain message', () => {
@@ -102,7 +104,7 @@ describe('GEX — GuideExpectation', () => {
     const { unmount } = render(<GuideExpectation guide={{ ...OK_GUIDE, status: 'NO_VERSION', message: null, slots: [] }} variant="rep" />);
     expect(screen.getByTestId('guide-banner')).toHaveTextContent(/No guide yet/);
     unmount();
-    render(<GuideRepNotice guide={{ ...OK_GUIDE, status: 'NO_VERSION', message: null, slots: [] }} />);
+    render(<GuideRepNotice guide={{ ...OK_GUIDE, status: 'NO_VERSION', message: null, slots: [] }} renderedFieldIds={[]} />);
     expect(screen.getByTestId('guide-banner')).toHaveTextContent(/No guide yet/);
   });
 
@@ -185,20 +187,20 @@ describe('GEX — GuideExpectation', () => {
     expect(container.querySelectorAll('[data-testid^="guide-photo-"][data-testid$="-expected"]')).toHaveLength(1);
   });
 
-  it('GEX8 (D2a): rep view — no top card; one row per photo; the Photo-1 campaign only on the Photo 1 row', () => {
+  it('GEX8 (D2a): rep view — no top card; a box per rendered field; the Photo-1 campaign only in the Photo 1 box', () => {
     render(<GuideExpectation guide={withPhoto1Alt(OK_GUIDE)} variant="rep" />);
     expect(screen.queryByText('What to photograph this month')).not.toBeInTheDocument();
     expect(screen.queryByTestId('guide-card')).not.toBeInTheDocument();
     const view = screen.getByTestId('guide-rep-view');
     expect(within(view).getByText('Photo 1')).toBeInTheDocument(); // U-F4: never "Photo 1 · Photo 1"
-    expect(within(view).getByTestId('guide-expected-2-expected')).toHaveTextContent('Self Talker — CNO Blue');
-    expect(within(view).getByTestId('guide-expected-1-alt-camp1')).toHaveTextContent('Abhyanga Snan: Self Talker — Almond');
-    expect(within(view).queryByTestId('guide-expected-2-alt-camp1')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('guide-rep-notice')).not.toBeInTheDocument(); // OK guide → nothing extra
+    expect(within(view).getByTestId('guide-box-np9d0cc-expected')).toHaveTextContent('Self Talker — CNO Blue');
+    expect(within(view).getByTestId('guide-box-wtk11hn-alt-camp1')).toHaveTextContent(/Or Abhyanga Snan\s*Self Talker — Almond/);
+    expect(within(view).queryByTestId('guide-box-np9d0cc-alt-camp1')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('guide-rep-notice')).not.toBeInTheDocument(); // every photo has its field → nothing extra
   });
 
-  it('GEX15 (D2a): GuideRepNotice — nothing for an OK guide; banner / also-valid (+ "instead of Photo n") / warnings otherwise', () => {
-    const { container, unmount } = render(<GuideRepNotice guide={withPhoto1Alt(OK_GUIDE)} />);
+  it('GEX15 (D2a): GuideRepNotice — nothing when every photo has its field; banner / also-valid / warnings otherwise', () => {
+    const { container, unmount } = render(<GuideRepNotice guide={withPhoto1Alt(OK_GUIDE)} renderedFieldIds={['wtk11hn', 'np9d0cc']} />);
     expect(container).toBeEmptyDOMElement();
     unmount();
     const g: GuideResolution = {
@@ -208,38 +210,109 @@ describe('GEX — GuideExpectation', () => {
         { campaignId: 'camp1', name: 'Abhyanga Snan', brandName: 'Almond', posmType: null, posmLabel: null, imageKey: null, images: {}, replaceSlot: 1 },
       ],
     };
-    const r = render(<GuideRepNotice guide={g} />);
+    // No camera field on screen → the banner is said here (each field box says it otherwise).
+    const r = render(<GuideRepNotice guide={g} renderedFieldIds={[]} />);
     expect(screen.getByTestId('guide-banner')).toHaveTextContent('No guide yet for Goa / SAMT Elite');
     expect(screen.getByTestId('guide-also-camp1')).toHaveTextContent(/Abhyanga Snan — Almond\s*\(instead of Photo 1\)/);
     expect(screen.getByTestId('guide-warnings')).toHaveTextContent('Guide expects 2 photos');
     r.unmount();
-    // BRAND_MISSING: the per-photo field already says it → not repeated as a banner.
+    const r2 = render(<GuideRepNotice guide={g} renderedFieldIds={['wtk11hn']} />);
+    expect(screen.queryByTestId('guide-banner')).not.toBeInTheDocument();
+    r2.unmount();
+    // BRAND_MISSING with both fields shown: each field box already says it → nothing here.
     const bm: GuideResolution = { ...OK_GUIDE, status: 'BRAND_MISSING', message: 'No guide yet for photo 2 (Delhi / SAMT Privilege)' };
-    const { container: c2 } = render(<GuideRepNotice guide={bm} />);
+    const { container: c2 } = render(<GuideRepNotice guide={bm} renderedFieldIds={['wtk11hn', 'np9d0cc']} />);
     expect(c2).toBeEmptyDOMElement();
+  });
+
+  it('GEX16 (audit 1): a guide photo whose field is NOT rendered → in the notice with expected POSM, image and its campaign', () => {
+    const g = withPhoto1Alt(OK_GUIDE);
+    // Photo 1's field hidden (visibleWhen) — only Photo 2 is on the form.
+    render(<GuideRepNotice guide={g} renderedFieldIds={['np9d0cc']} />);
+    const hidden = screen.getByTestId('guide-hidden-slot-1');
+    expect(hidden).toHaveTextContent('Photo 1 (not on this form for this outlet)');
+    expect(hidden).toHaveTextContent(/Expected:\s*Self Talker — ADHO\s*OR:\s*Abhyanga Snan: Self Talker — Almond/);
+    expect(within(hidden).getByTestId('guide-hidden-1-expected-thumb')).toBeInTheDocument();
+    expect(screen.queryByTestId('guide-hidden-slot-2')).not.toBeInTheDocument();
+    // The campaign is shown (under its photo) → not repeated as "Also valid".
+    expect(screen.queryByTestId('guide-also-accepted')).not.toBeInTheDocument();
+  });
+
+  it('GEX16b (audit 1): a slot with no field mapped (fieldId null) + its "No guide yet for photo n" message → in the notice', () => {
+    const g: GuideResolution = {
+      ...OK_GUIDE, status: 'BRAND_MISSING', message: 'No guide yet for photo 2 (Delhi / SAMT Privilege)',
+      slots: [OK_GUIDE.slots[0], slot(2, null, null, null, { message: 'No guide yet for photo 2 (Delhi / SAMT Privilege)' })],
+    };
+    render(<GuideRepNotice guide={g} renderedFieldIds={['wtk11hn']} />);
+    expect(screen.getByTestId('guide-hidden-slot-2')).toHaveTextContent('No guide yet for photo 2 (Delhi / SAMT Privilege)');
+  });
+
+  it('GEX16c (audit 7): the rep preview mirrors the form — only the given photo fields get a box, the rest go to the notice', () => {
+    render(<GuideExpectation guide={withPhoto1Alt(OK_GUIDE)} variant="rep" photoFields={[{ id: 'np9d0cc', label: 'Photo 2' }]} />);
+    expect(screen.getByTestId('guide-box-np9d0cc')).toBeInTheDocument();
+    expect(screen.queryByTestId('guide-box-wtk11hn')).not.toBeInTheDocument();
+    expect(screen.getByTestId('guide-hidden-slot-1')).toHaveTextContent('Abhyanga Snan');
+  });
+
+  it('GEX17 (audit 4): a campaign for a photo the outlet doesn’t take → said plainly (rep notice + reviewer strip), not "Also valid"', () => {
+    const g: GuideResolution = {
+      ...OK_GUIDE, slots: [OK_GUIDE.slots[0]],
+      campaignAlternatives: [
+        { campaignId: 'c2', name: 'Diwali', brandName: 'ADHO', posmType: 'SELF_TALKER', posmLabel: 'Self Talker', imageKey: null, images: {}, replaceSlot: 2 },
+      ],
+    };
+    expect(unplaceableText({ name: 'Diwali', replaceSlot: 2 }, 1)).toBe('Diwali can replace Photo 2 — this outlet takes 1 photo, so it doesn\'t apply here.');
+    const { unmount } = render(<GuideRepNotice guide={g} renderedFieldIds={['wtk11hn']} />);
+    expect(screen.getByTestId('guide-unplaceable-c2')).toHaveTextContent("Diwali can replace Photo 2 — this outlet takes 1 photo, so it doesn't apply here.");
+    expect(screen.queryByTestId('guide-also-accepted')).not.toBeInTheDocument();
+    unmount();
+    render(<GuideExpectation guide={g} variant="reviewer" />);
+    expect(screen.getByTestId('guide-unplaceable-c2')).toBeInTheDocument();
+    expect(screen.queryByTestId('guide-also-accepted')).not.toBeInTheDocument();
+    // 0.5 + one photo row 3 + the "doesn't apply" line 1.25
+    expect(guideExtraRem(g, [])).toBe(4.75);
+  });
+
+  it('GEX18 (audit 2): GuidePhotoBox keeps ONE fixed height — skeleton while loading, then the guide; nothing without a guide', () => {
+    const { rerender, container } = render(<GuidePhotoBox guide={null} fieldId="wtk11hn" loading />);
+    const sk = screen.getByTestId('guide-box-wtk11hn-skeleton');
+    expect(sk.className).toContain(GUIDE_PHOTO_BOX_CLASS);
+    expect(sk).toHaveAttribute('aria-busy', 'true');
+    rerender(<GuidePhotoBox guide={withPhoto1Alt(OK_GUIDE)} fieldId="wtk11hn" />);
+    const box = screen.getByTestId('guide-box-wtk11hn');
+    expect(box.className).toContain(GUIDE_PHOTO_BOX_CLASS);
+    expect(box.className).toMatch(/overflow-x-auto/); // several campaigns scroll sideways, never grow the box
+    expect(within(box).getByTestId('guide-box-wtk11hn-expected-thumb')).toBeInTheDocument();
+    // A non-OK guide (no photos) → the same box with the plain message (never blank).
+    rerender(<GuidePhotoBox guide={{ ...OK_GUIDE, status: 'NO_VERSION', message: 'No guide yet for Dec 2026', slots: [] }} fieldId="wtk11hn" />);
+    expect(screen.getByTestId('guide-box-wtk11hn')).toHaveTextContent('No guide yet for Dec 2026');
+    expect(screen.getByTestId('guide-box-wtk11hn').className).toContain(GUIDE_PHOTO_BOX_CLASS);
+    // Off / failed (no guide, not loading) → collapses to nothing.
+    rerender(<GuidePhotoBox guide={null} fieldId="wtk11hn" />);
+    expect(container).toBeEmptyDOMElement();
   });
 
   it('GEX9: guideExtraRem is 0 without a guide and counts every rendered line (no cap)', () => {
     expect(guideExtraRem(null, ['wtk11hn'])).toBe(0);
-    // strip margin 0.5 + expected row 3
-    expect(guideExtraRem(OK_GUIDE, [])).toBe(3.5);
+    // strip margin 0.5 + one row per photo (2 × 3)
+    expect(guideExtraRem(OK_GUIDE, [])).toBe(6.5);
     // + the per-photo line 3
-    expect(guideExtraRem(OK_GUIDE, ['wtk11hn'])).toBe(6.5);
+    expect(guideExtraRem(OK_GUIDE, ['wtk11hn'])).toBe(9.5);
     // banner 2.5 + one warning 1.5 (no slots, no per-photo line)
     expect(guideExtraRem({ ...OK_GUIDE, status: 'NO_VERSION', message: 'x', slots: [], warnings: ['w'] }, ['wtk11hn'])).toBe(4.5);
   });
 
-  it('GEX9b: campaigns wrap the expected row + add the note; slot messages + per-photo alternative/message count', () => {
+  it('GEX9b: a photo row with a campaign wraps (6); slot messages + per-photo alternative/message count', () => {
     const withAlt: GuideResolution = { ...OK_GUIDE, slots: OK_GUIDE.slots.map((s) => ({ ...s, alternatives: [ALT] })) };
-    // 0.5 + expected 2 rows (6) + one note line per campaign 1.25 + tallest photo line (3 + alt row 3) = 13.75
-    expect(guideExtraRem(withAlt, ['wtk11hn', 'np9d0cc'])).toBe(13.75);
+    // 0.5 + two wrapped photo rows (2 × 6) + tallest photo line (3 + alt row 3) = 18.5
+    expect(guideExtraRem(withAlt, ['wtk11hn', 'np9d0cc'])).toBe(18.5);
     const brandMissing: GuideResolution = {
       ...OK_GUIDE, status: 'BRAND_MISSING', message: 'No guide yet (banner)',
       slots: [slot(1, 'wtk11hn', 'ADHO', null), slot(2, 'np9d0cc', null, null, { message: 'Photo 2: no brand set' })],
       warnings: ['Guide expects 2 photos; this capture has 1'],
     };
-    // 0.5 + banner 2.5 + expected 3 + slot message 1.25 + warning 1.5 + photo line (3 + message 1.25) = 13
-    expect(guideExtraRem(brandMissing, ['wtk11hn', 'np9d0cc'])).toBe(13);
+    // 0.5 + banner 2.5 + photo rows 6 + slot message 1.25 + warning 1.5 + photo line (3 + message 1.25) = 16
+    expect(guideExtraRem(brandMissing, ['wtk11hn', 'np9d0cc'])).toBe(16);
     // A slot message identical to the banner is not rendered twice → not counted twice.
     const same: GuideResolution = { ...brandMissing, slots: [slot(1, null, null, null, { message: 'No guide yet (banner)' })], warnings: [] };
     expect(guideExtraRem(same, [])).toBe(6);
@@ -269,7 +342,7 @@ describe('GEX — GuideExpectation', () => {
     // 0.5 + banner 2.5 + also-accepted row 3 + wrap (two images) 3
     expect(guideExtraRem(g, [])).toBe(9);
     unmount();
-    render(<GuideExpectation guide={g} variant="rep" />);
+    render(<GuideExpectation guide={g} variant="rep" photoFields={[]} />);
     expect(screen.getByTestId('guide-also-accepted')).toHaveTextContent('Diwali — ADHO');
   });
 
@@ -303,7 +376,7 @@ describe('GEX — GuideExpectation', () => {
     expect(photoSlotHeading(1, null)).toBe('Photo 1');
     const g: GuideResolution = { ...OK_GUIDE, slots: [OK_GUIDE.slots[0], { ...OK_GUIDE.slots[1], fieldLabel: 'Shelf' }] };
     render(<GuideExpectation guide={g} variant="rep" />);
-    const list = screen.getByTestId('guide-expected');
+    const list = screen.getByTestId('guide-rep-fields');
     expect(within(list).getByText('Photo 1')).toBeInTheDocument();
     expect(within(list).queryByText('Photo 1 · Photo 1')).not.toBeInTheDocument();
     expect(within(list).getByText('Photo 2 · Shelf')).toBeInTheDocument();
@@ -336,11 +409,11 @@ describe('GEX — GuideExpectation', () => {
   });
 
   it('GEX14 (copy, D5a): the campaign note names the chosen photo and never implies an automatic check', () => {
-    expect(campaignReplaceNote({ name: 'ADHO Abhyanga Snan', replaceSlot: 1 })).toBe('ADHO Abhyanga Snan can be photographed instead of Photo 1.');
-    expect(campaignReplaceNote({ name: 'X', replaceSlot: 2 })).toBe('X can be photographed instead of Photo 2.');
-    expect(campaignReplaceNote({ name: 'X', replaceSlot: null })).toBe('X can be photographed instead of any photo.');
+    expect(campaignReplaceTarget(1)).toBe('Photo 1');
+    expect(campaignReplaceTarget(2)).toBe('Photo 2');
+    expect(campaignReplaceTarget(null)).toBe('any photo');
     expect(campaignReplaceTarget(undefined)).toBe('any photo');
-    expect(campaignReplaceNote({ name: 'X', replaceSlot: 1 })).not.toMatch(/accepted/i);
+    expect(unplaceableText({ name: 'X', replaceSlot: 2 }, 1)).not.toMatch(/accepted/i);
     expect(ALSO_VALID_LABEL).toBe('Also valid this month:');
   });
 });

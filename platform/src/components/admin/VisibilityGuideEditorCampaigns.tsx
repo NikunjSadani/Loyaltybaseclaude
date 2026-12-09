@@ -48,10 +48,23 @@ function replaceSlotValue(v: number | null | undefined): string {
   return typeof v === 'number' && v >= 1 ? String(v) : 'any';
 }
 
-function draftErrors(d: GuideCampaignInput, currentMonth: string, started: boolean, photoSlots: number): string[] {
+/** D5a — a "Can replace" photo the guide no longer has (e.g. the 2-photo rule was removed after the campaign was made). */
+function replaceSlotOutOfRange(v: number | null | undefined, photoSlots: number): boolean {
+  return typeof v === 'number' && v > photoSlots;
+}
+
+function replaceSlotMessage(photoSlots: number): string {
+  return `This guide has ${photoSlots === 1 ? '1 photo' : `${photoSlots} photos`} — pick a photo it has, or Any photo.`;
+}
+
+/**
+ * Save-blocking checks. D5a: like the server, a "Can replace" photo is only checked when it was CHANGED — an unchanged
+ * out-of-range value never blocks e.g. an end-month-only save (it is still shown as a warning next to the select).
+ */
+function draftErrors(d: GuideCampaignInput, initial: GuideCampaignInput, currentMonth: string, started: boolean, photoSlots: number): string[] {
   const e: string[] = [];
-  if (typeof d.replaceSlot === 'number' && d.replaceSlot > photoSlots) {
-    e.push(`This guide has ${photoSlots === 1 ? '1 photo' : `${photoSlots} photos`} — pick a photo it has, or Any photo.`);
+  if ((d.replaceSlot ?? null) !== (initial.replaceSlot ?? null) && replaceSlotOutOfRange(d.replaceSlot, photoSlots)) {
+    e.push(replaceSlotMessage(photoSlots));
   }
   if (!started) {
     if (!d.name.trim()) e.push('Give the campaign a name.');
@@ -89,7 +102,8 @@ function CampaignForm({
   const [tried, setTried] = useState(false);
   /** Image uploads in flight — Save waits for them (their keys land in the draft when they finish). */
   const [uploads, setUploads] = useState(0);
-  const errors = draftErrors(d, currentMonth, started, photoSlots);
+  const errors = draftErrors(d, initial, currentMonth, started, photoSlots);
+  const slotWarning = replaceSlotOutOfRange(d.replaceSlot, photoSlots);
   // A stored slot beyond today's slot count still shows (as itself) so the admin sees and fixes it.
   const slotOptions = Array.from(
     { length: Math.max(photoSlots, typeof d.replaceSlot === 'number' ? d.replaceSlot : 0) },
@@ -154,6 +168,12 @@ function CampaignForm({
         <p className="mt-0.5 text-[11px] text-gray-500">
           Reps and reviewers see the campaign POSM as an alternative to {campaignReplaceTarget(d.replaceSlot)} only.
         </p>
+        {slotWarning && (
+          <p role="status" data-testid="guide-campaign-slot-warning" className="mt-0.5 flex items-start gap-1 text-[11px] text-amber-800">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden />
+            {replaceSlotMessage(photoSlots)} Until then reps and reviewers are told it doesn&apos;t apply to their outlet.
+          </p>
+        )}
       </div>
       {!started && (
         <>

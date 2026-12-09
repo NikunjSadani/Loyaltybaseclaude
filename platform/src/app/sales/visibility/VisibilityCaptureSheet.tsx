@@ -53,7 +53,6 @@ import {
   fetchSalesOutletGuide, readGuideEnabledFlag, GUIDE_LOAD_FAILED_MESSAGE, type SalesGuideResult,
 } from '@/lib/visibility-sales-guide';
 import { getSalesMe } from '@/lib/cached-reads';
-import { GuideRepNotice } from '@/components/visibility/GuideExpectation';
 import { istMonthKey } from '@/lib/ist-date';
 
 /** Human labels for the non-blocking server flags surfaced on a successful capture. */
@@ -83,9 +82,6 @@ function guideMonthLabel(m: string): string {
   const i = x ? Number(x[2]) - 1 : -1;
   return x && i >= 0 && i < 12 ? `${MONTHS[i]} ${x[1]}` : m;
 }
-
-/** The guide card's loading line waits this long before showing (no flash for a fast "no guide"). */
-export const GUIDE_LOADING_DELAY_MS = 400;
 
 /**
  * VISIBILITY GUIDE (display only — D1/D2): the rep's guide for this outlet (current IST month — re-fetched each time
@@ -179,37 +175,15 @@ function useSalesOutletGuide(outletId: string) {
 }
 
 /**
- * Above the form: loading · failure (+ Retry, never blank) · "Guide updated for …" + the notice · nothing (no guide).
- * D2a: no space is reserved any more (U-F5 reserved it for the removed top card) — the guide now lives on each camera
- * field, so a reserved block would only collapse (jump) when the answer lands.
+ * D2a — the guide lines the sheet hands to the form as `guideFooter` (shown with the guide notice just ABOVE Submit,
+ * below the cameras, so they never push a camera button): failure (+ Retry, never blank) and "Guide updated for …".
+ * Loading has no line at all — each camera field shows a same-height skeleton instead (`guideLoading`).
  */
-function SalesGuideCard({ result, onRetry, updatedNote }: { result: SalesGuideResult | null; onRetry: () => void; updatedNote?: string | null }) {
-  // The loading line appears only after a short delay, so a fast "no guide" answer (every client without a guide)
-  // shows nothing at all instead of a flash.
-  const loading = result === null;
-  const [showLoading, setShowLoading] = useState(false);
-  useEffect(() => {
-    if (!loading) return;
-    const t = setTimeout(() => setShowLoading(true), GUIDE_LOADING_DELAY_MS);
-    return () => { clearTimeout(t); setShowLoading(false); };
-  }, [loading]);
-  if (loading) {
-    // The loading words appear only after the short delay (nothing is reserved — D2a).
-    return (
-      <div role="status" aria-live="polite" aria-busy="true" data-testid="guide-card-placeholder">
-        {showLoading && (
-          <span data-testid="guide-card-loading" className="mb-3 flex items-center gap-2 text-xs text-gray-500">
-            <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden />
-            Loading what to photograph…
-          </span>
-        )}
-      </div>
-    );
-  }
-  if (result.kind === 'none') return null;
+function SalesGuideFooter({ result, onRetry, updatedNote }: { result: SalesGuideResult | null; onRetry: () => void; updatedNote?: string | null }) {
+  if (!result || result.kind === 'none') return null;
   if (result.kind === 'error') {
     return (
-      <div role="alert" data-testid="guide-card-error" className={`mb-4 flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-800`}>
+      <div role="alert" data-testid="guide-card-error" className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-800">
         <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" aria-hidden />
         <span className="min-w-0">
           {GUIDE_LOAD_FAILED_MESSAGE}
@@ -228,15 +202,11 @@ function SalesGuideCard({ result, onRetry, updatedNote }: { result: SalesGuideRe
       </div>
     );
   }
+  if (!updatedNote) return null;
   return (
-    <>
-      {updatedNote && (
-        <p role="status" data-testid="guide-card-updated" className="mb-2 text-xs font-medium text-[var(--brand-primary)]">
-          Guide updated for {guideMonthLabel(updatedNote)}
-        </p>
-      )}
-      <GuideRepNotice guide={result.guide} />
-    </>
+    <p role="status" data-testid="guide-card-updated" className="text-xs font-medium text-[var(--brand-primary)]">
+      Guide updated for {guideMonthLabel(updatedNote)}
+    </p>
   );
 }
 
@@ -456,9 +426,6 @@ export function VisibilityCaptureSheet({
               </p>
             )}
             <div hidden={locationGate.blocking} data-testid="visibility-form-area">
-            {!guideLoad.checking && (
-              <SalesGuideCard result={guideLoad.result} onRetry={guideLoad.retry} updatedNote={guideLoad.updatedNote} />
-            )}
             {loadError ? (
               // OUTAGE — the load failed. Distinct from "nothing configured": offer a retry.
               <div
@@ -516,8 +483,11 @@ export function VisibilityCaptureSheet({
                 captureHold={locationSetting.captureHold}
                 // "Distance from outlet" under each fenced photo — the server fence's own number, never ±accuracy.
                 measureFenceDistance={measureFenceDistance}
-                // Visibility Guide: the per-photo "Expected: …" line (display only; null = no guide).
+                // Visibility Guide (display only; null = no guide): a fixed-height box per camera field (D2a) — a skeleton
+                // while it loads (only once sales/me said the guide may be on: a guide-off client never sees one).
                 guide={guide}
+                guideLoading={!guideLoad.checking && guideLoad.result === null}
+                guideFooter={<SalesGuideFooter result={guideLoad.result} onRetry={guideLoad.retry} updatedNote={guideLoad.updatedNote} />}
               />
             )}
             </div>

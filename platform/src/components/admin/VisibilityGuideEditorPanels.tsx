@@ -184,7 +184,8 @@ export function GuidePreviewPanel({
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3" data-testid="guide-preview-result">
               <div className="min-w-0">
                 <p className="text-[11px] font-medium text-gray-500 mb-1">The rep sees</p>
-                <GuideExpectation guide={result.resolution} variant="rep" />
+                {/* D2a: only the camera fields the rep's form shows for this outlet get a box; the rest → the notice. */}
+                <GuideExpectation guide={result.resolution} variant="rep" photoFields={result.photoFields} />
               </div>
               <div className="min-w-0">
                 <p className="text-[11px] font-medium text-gray-500">The reviewer sees</p>

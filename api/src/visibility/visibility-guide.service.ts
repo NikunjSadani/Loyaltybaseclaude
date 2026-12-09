@@ -786,7 +786,7 @@ export class VisibilityGuideService {
       if (!started) throw new BadRequestException('This campaign has not started yet — delete it instead of ending it.');
       // Keeps the CURRENT month (reps were already told; this month's captures are reviewed against it) and stops
       // from next month. started ⇒ startMonth <= current, so endMonth never precedes startMonth.
-      data = { endMonth: current };
+      data = { endMonth: current, ...replaceSlotData }; // audit item 5: both saved in one request
     } else if (started) {
       const changed = (k: keyof UpdateGuideCampaignDto, stored: unknown) => {
         const v = dto[k];

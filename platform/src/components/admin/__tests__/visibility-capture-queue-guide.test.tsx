@@ -114,7 +114,8 @@ describe('VISQG — guide in the review dialog', () => {
     const strip = within(header).getByTestId('guide-strip');
     // Sits after the Program / State chips.
     expect(within(header).getByTestId('capture-review-program').compareDocumentPosition(strip) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(within(strip).getByTestId('guide-expected')).toHaveTextContent(/Expected:\s*Self Talker — ADHO.*Self Talker — CNO Blue/);
+    // One row per photo (audit 6): "Photo 1: …", "Photo 2: …".
+    expect(within(strip).getByTestId('guide-expected')).toHaveTextContent(/Photo 1:\s*Self Talker — ADHO.*Photo 2:\s*Self Talker — CNO Blue/);
     const c1 = screen.getByTestId('photo-card-wtk11hn');
     const c2 = screen.getByTestId('photo-card-np9d0cc');
     expect(within(c1).getByTestId('guide-photo-wtk11hn')).toHaveTextContent('Self Talker — ADHO');
@@ -128,8 +129,8 @@ describe('VISQG — guide in the review dialog', () => {
     const img = await screen.findByTestId('photo-img-wtk11hn');
     expect(img.className).toMatch(/sm:h-\[var\(--guide-photo-h\)\]/);
     expect(img.className).toMatch(/min-h-\[10rem\]/);
-    // estimate: strip 0.5 + 3 rem + per-photo line 3 rem = 6.5 rem = 104 px off the usual 23 rem chrome.
-    expect(img.style.getPropertyValue('--guide-photo-h')).toBe('calc(90vh - 23rem - 104px)');
+    // estimate: strip 0.5 + one row per photo (2 × 3 rem) + per-photo line 3 rem = 9.5 rem = 152 px off the 23 rem chrome.
+    expect(img.style.getPropertyValue('--guide-photo-h')).toBe('calc(90vh - 23rem - 152px)');
   });
 
   it('VISQG3b: once laid out, the MEASURED strip + tallest per-photo line height is used', async () => {

@@ -632,4 +632,34 @@ describe('VGE — Visibility guide editor', () => {
     await waitFor(() => expect(api.updateCampaign).toHaveBeenCalled());
     expect(api.updateCampaign).toHaveBeenCalledWith('c1', { endMonth: '2027-01', replaceSlot: 1, expectedUpdatedAt: T1 });
   });
+
+  it('VGE-R4 (audit 4): a stored "Can replace" photo the guide no longer has → amber warning, but an end-month save is NOT blocked; changing to it is', async () => {
+    const camp: GuideCampaign = {
+      id: 'c1', name: 'Diwali', brandCode: null, brandLabel: 'ADHO', startMonth: '2026-11', endMonth: '2027-01',
+      states: [], subPrograms: [], images: {}, replaceSlot: 2, archivedAt: null, started: true, updatedAt: T1,
+    };
+    api.getOverview.mockResolvedValue({ success: true, data: overview({ campaigns: [camp], photoSlots: 1 }) });
+    api.updateCampaign.mockResolvedValue({ success: true, data: camp });
+    const user = await renderLoaded();
+    await user.click(within(await screen.findByTestId('guide-campaign-c1')).getByRole('button', { name: 'Change end month or photo' }));
+    const form = screen.getByRole('form', { name: 'Change campaign end month or photo' });
+    expect(within(form).getByTestId('guide-campaign-slot-warning')).toHaveTextContent('This guide has 1 photo');
+    // The stored value still shows as itself.
+    expect((within(form).getByLabelText('Can replace') as HTMLSelectElement).value).toBe('2');
+    fireEvent.change(within(form).getByLabelText('End month (included)'), { target: { value: '2027-02' } });
+    await user.click(within(form).getByRole('button', { name: 'Save campaign' }));
+    await waitFor(() => expect(api.updateCampaign).toHaveBeenCalledWith('c1', { endMonth: '2027-02', replaceSlot: 2, expectedUpdatedAt: T1 }));
+  });
+
+  it('VGE-R5 (audit 4): choosing a photo the guide does not have (new campaign) is blocked with the plain message', async () => {
+    api.getOverview.mockResolvedValue({ success: true, data: overview({ photoSlots: 1 }) });
+    const user = await renderLoaded();
+    const card = screen.getByTestId('guide-campaigns');
+    await user.click(within(card).getByRole('button', { name: /Add campaign/ }));
+    // Only Photo 1 + Any photo are offered for a 1-photo guide, so the select itself prevents it.
+    const sel = within(card).getByLabelText('Can replace') as HTMLSelectElement;
+    expect(Array.from(sel.options).map((o) => o.value)).toEqual(['1', 'any']);
+    expect(within(card).queryByTestId('guide-campaign-slot-warning')).not.toBeInTheDocument();
+  });
 });
+

@@ -52,7 +52,7 @@ import {
 import { acquirePreciseFix, GEO_ACQUIRE_PHOTO_MAX_MS, type PreciseWatchHandle } from '@/lib/geo-acquire';
 import { distanceFromOutletLabel } from '@/lib/geo-distance';
 import type { GuideResolution } from '@/lib/visibility-guide-types';
-import { GuidePhotoExpectation } from '@/components/visibility/GuideExpectation';
+import { GuidePhotoBox, GuideRepNotice } from '@/components/visibility/GuideExpectation';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Props contract (implemented EXACTLY so the sales stream can code against it)
@@ -134,6 +134,13 @@ export interface VisibilityCaptureFormProps {
    * validation or submit.
    */
   guide?: GuideResolution | null;
+  /**
+   * D2a: the guide is still loading for a guide-enabled client → each CAMERA field shows a FIXED-HEIGHT skeleton where
+   * its guide box will be (so the camera buttons never move when the guide lands). Default false.
+   */
+  guideLoading?: boolean;
+  /** D2a: extra guide lines (load failure + Retry, "Guide updated for …") shown with the guide notice above Submit. */
+  guideFooter?: React.ReactNode;
 }
 
 /** The server fence's answer for one fix (see `measureFenceDistance`). */
@@ -352,6 +359,8 @@ export function VisibilityCaptureForm({
   captureHold = false,
   measureFenceDistance,
   guide = null,
+  guideLoading = false,
+  guideFooter = null,
 }: VisibilityCaptureFormProps) {
   const [values, setValues] = useState<Record<string, unknown>>(() => ({ ...(initialValues ?? {}) }));
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -599,6 +608,12 @@ export function VisibilityCaptureForm({
   const locatingAny = !uploadingAny && Object.values(capturePending).some(Boolean);
   const disabled = submitting || busy || uploadingAny || locatingAny;
 
+  // D2a: the CAMERA fields on screen for this outlet (visible; in partial re-capture the carried-forward ones count —
+  // they are shown and need no shot). Any guide photo NOT among them is listed in the notice above Submit.
+  const renderedCameraIds = fields
+    .filter((f) => f.type === 'CAMERA' && isFieldVisible(f, evalValues))
+    .map((f) => f.id);
+
   // ── Render ────────────────────────────────────────────────────────────────
   return (
     <div className="space-y-4">
@@ -645,6 +660,7 @@ export function VisibilityCaptureForm({
                   markCapturePending={markCapturePending}
                   measureDistance={measuredIds.has(field.id) ? measureFenceDistance : undefined}
                   guide={guide}
+                  guideLoading={guideLoading}
                 />
               </div>
             );
@@ -668,9 +684,13 @@ export function VisibilityCaptureForm({
             markCapturePending={markCapturePending}
             measureDistance={measuredIds.has(field.id) ? measureFenceDistance : undefined}
             guide={guide}
+            guideLoading={guideLoading}
           />
         );
       })}
+
+      {guide && <GuideRepNotice guide={guide} renderedFieldIds={renderedCameraIds} />}
+      {guideFooter}
 
       <button
         type="button"
@@ -744,8 +764,10 @@ interface FieldRendererProps {
   markCapturePending?: (fieldId: string, pending: boolean) => void;
   /** Display only: the server fence distance for this field's fix (fenced fields only; see fenceMeasuredFieldIds). */
   measureDistance?: (fix: GpsCapture) => Promise<FenceDistance>;
-  /** Visibility Guide (display only): drives this CAMERA field's "Expected: …" line. */
+  /** Visibility Guide (display only): drives this CAMERA field's fixed-height guide box (D2a). */
   guide?: GuideResolution | null;
+  /** D2a: the guide is loading → the box shows a same-height skeleton. */
+  guideLoading?: boolean;
 }
 
 function FieldRenderer(props: FieldRendererProps) {
@@ -905,7 +927,7 @@ function Labeled({
 
 // ── Camera field (native rear-camera, instruction + sample thumbnail, D9/D16) ──
 
-function CameraField({ field, values, setValue, uploading, uploadFile, captureGps, preciseGps, requireLocation = false, cameraPaused = false, captureHold = false, markCapturePending, measureDistance, guide = null, req }: FieldRendererProps & { req: boolean }) {
+function CameraField({ field, values, setValue, uploading, uploadFile, captureGps, preciseGps, requireLocation = false, cameraPaused = false, captureHold = false, markCapturePending, measureDistance, guide = null, guideLoading = false, req }: FieldRendererProps & { req: boolean }) {
   const inputRef = useRef<HTMLInputElement>(null);
   // Read back through readMediaValue so BOTH a legacy bare-key string and a per-photo
   // `{ key, geo }` value resolve to the same shape (full backward-compat).
@@ -1025,7 +1047,7 @@ function CameraField({ field, values, setValue, uploading, uploadFile, captureGp
           className="mb-2 h-24 w-auto rounded-lg border border-gray-200 object-cover"
         />
       )}
-      {guide && <GuidePhotoExpectation guide={guide} fieldId={field.id} className="mb-2" />}
+      {(guide || guideLoading) && <GuidePhotoBox guide={guide} fieldId={field.id} loading={guideLoading} className="mb-2" />}
       {key ? (
         <div className="space-y-1.5">
           {/* Show the captured photo back to the rep (KYC-enrollment parity). Prefer the local blob

@@ -116,7 +116,8 @@ export interface GuideCampaignInput {
   images: Partial<Record<GuidePosmCode, string>>;
   /**
    * D5a: the ONE photo slot (1-based) the campaign POSM can be photographed instead of; null / absent = any photo.
-   * The campaign is an alternative only on that slot (an outlet with fewer photos does not get it at all).
+   * The campaign is an alternative only on that slot. An outlet with fewer photos gets it on no slot, but it stays in
+   * the top-level `campaignAlternatives` so the UI says "doesn't apply here" (never silently dropped).
    */
   replaceSlot?: number | null;
   /** Archived campaigns never apply. ISO string or Date (DB row) both accepted. */
@@ -185,7 +186,10 @@ export interface GuideCampaignAlternative {
   posmLabel: string | null;
   imageKey: string | null;
   images: Partial<Record<GuidePosmCode, string>>;
-  /** D5a: the photo slot this campaign can replace (null = any photo). */
+  /**
+   * D5a: the photo slot this campaign can replace (null = any photo). With slots resolved, a value above the photo
+   * count = "doesn't apply to this outlet" (UI says so).
+   */
   replaceSlot: number | null;
 }
 

@@ -772,11 +772,12 @@ describe('resolveExpectedPosm — campaign "Can replace" photo (D5a)', () => {
     expect(r.slots[0].alternatives[0].replaceSlot).toBeNull();
   });
 
-  it('replaceSlot beyond the outlet’s photo count → on no slot AND dropped from the top-level list', () => {
+  it('replaceSlot beyond the outlet’s photo count → on no slot, but KEPT in the top-level list (UI says "doesn’t apply")', () => {
     const r = resolveExpectedPosm([V1], [campaign({ replaceSlot: 2 })], elite, M0, [P1]);
     expect(r.status).toBe('OK');
+    expect(r.slots).toHaveLength(1);
     expect(r.slots[0].alternatives).toEqual([]);
-    expect(r.campaignAlternatives).toEqual([]);
+    expect(r.campaignAlternatives!.map((a) => [a.campaignId, a.replaceSlot])).toEqual([['c1', 2]]);
   });
 
   it('mixed campaigns: each lands only on its own slot', () => {

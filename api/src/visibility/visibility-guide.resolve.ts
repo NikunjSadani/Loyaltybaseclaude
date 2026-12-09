@@ -243,18 +243,11 @@ export function resolveExpectedPosm(
   // D5 (top level): campaigns active this month whose state / sub-programme filters admit the outlet — returned
   // for EVERY status, so "Also valid this month: <campaign>" shows even when the base guide has no rule / state
   // for the outlet. The POSM type is unknown until a rule resolves → posmType/posmLabel/imageKey null + all images.
-  // D5a: once a rule resolves, a campaign whose replaceSlot is beyond the rule's photo count applies to no photo of
-  // this outlet → it is dropped (`photoCount`); before that (unknown photo count) every active campaign is listed.
+  // D5a: a campaign whose replaceSlot is beyond the outlet's photo count sits on no slot but STAYS in this list (with
+  // its replaceSlot) so the UI can say "doesn't apply here" — never a silent drop (no-silent-pass-through rule).
   const active = activeGuideCampaigns(campaigns, month, outletState, subProgram);
-  const campaignAlternatives = (
-    posm: { code: string; label: string } | null,
-    photoCount: number | null = null,
-  ): GuideCampaignAlternative[] =>
+  const campaignAlternatives = (posm: { code: string; label: string } | null): GuideCampaignAlternative[] =>
     active
-      .filter((c) => {
-        const rs = campaignReplaceSlot(c);
-        return photoCount === null || rs === null || rs <= photoCount;
-      })
       .map((c) => {
       const imgs = asRecord<string>(c.images);
       const images: Partial<Record<GuidePosmCode, string>> = {};
@@ -369,7 +362,7 @@ export function resolveExpectedPosm(
     base.warnings.push(`Guide expects ${plural(photoCount, 'photo')}; this capture has ${fields.length}`);
   }
 
-  const resolvedCampaigns = campaignAlternatives({ code: rule.posmType, label: posmLabel }, photoCount);
+  const resolvedCampaigns = campaignAlternatives({ code: rule.posmType, label: posmLabel });
   if (missingSlots.length > 0) {
     const message =
       missingSlots.length === photoCount
