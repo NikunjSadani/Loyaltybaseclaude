@@ -2200,7 +2200,7 @@ model VisibilityGuideVersion {
   @@map("visibility_guide_versions")
 }
 
-// Optional campaign POSM accepted IN PLACE OF any expected photo (D5) for startMonth..endMonth (inclusive).
+// Optional campaign POSM accepted IN PLACE OF the photo named by replaceSlot (D5a; null = any photo) for startMonth..endMonth (inclusive).
 // states / subPrograms: JSON string[] (empty = all). images: { WINDOW?: mediaKey, SELF_TALKER?: mediaKey }.
 model VisibilityGuideCampaign {
   id          String    @id @default(cuid())
@@ -2213,6 +2213,9 @@ model VisibilityGuideCampaign {
   states      Json      @default("[]")
   subPrograms Json      @default("[]")
   images      Json      @default("{}")
+  /// Which photo slot (1-based) the campaign POSM can replace; null = any photo. DISPLAY ONLY (D1).
+  /// DB default 1 = "Photo 1" (existing rows were back-filled to 1 by 20261209100000_visibility_guide_campaign_replace_slot).
+  replaceSlot Int?      @default(1)
   archivedAt  DateTime?
   createdById String?
   updatedById String?

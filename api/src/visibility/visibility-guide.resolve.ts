@@ -187,6 +187,20 @@ export function activeGuideCampaigns(
     );
 }
 
+/**
+ * D5a — a campaign's "Can replace" photo slot: a positive integer, or null = any photo. Anything else (absent in an old
+ * fixture, 0, a non-integer) reads as null — never guessed as a specific slot.
+ */
+export function campaignReplaceSlot(c: { replaceSlot?: number | null } | null | undefined): number | null {
+  const v = c?.replaceSlot;
+  return typeof v === 'number' && Number.isInteger(v) && v >= 1 ? v : null;
+}
+
+/** D5a — true when a campaign with this replaceSlot is an alternative on photo `slot`. */
+export function campaignAppliesToSlot(replaceSlot: number | null, slot: number): boolean {
+  return replaceSlot === null || replaceSlot === slot;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Resolver (§3)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -229,9 +243,19 @@ export function resolveExpectedPosm(
   // D5 (top level): campaigns active this month whose state / sub-programme filters admit the outlet — returned
   // for EVERY status, so "Also valid this month: <campaign>" shows even when the base guide has no rule / state
   // for the outlet. The POSM type is unknown until a rule resolves → posmType/posmLabel/imageKey null + all images.
+  // D5a: once a rule resolves, a campaign whose replaceSlot is beyond the rule's photo count applies to no photo of
+  // this outlet → it is dropped (`photoCount`); before that (unknown photo count) every active campaign is listed.
   const active = activeGuideCampaigns(campaigns, month, outletState, subProgram);
-  const campaignAlternatives = (posm: { code: string; label: string } | null): GuideCampaignAlternative[] =>
-    active.map((c) => {
+  const campaignAlternatives = (
+    posm: { code: string; label: string } | null,
+    photoCount: number | null = null,
+  ): GuideCampaignAlternative[] =>
+    active
+      .filter((c) => {
+        const rs = campaignReplaceSlot(c);
+        return photoCount === null || rs === null || rs <= photoCount;
+      })
+      .map((c) => {
       const imgs = asRecord<string>(c.images);
       const images: Partial<Record<GuidePosmCode, string>> = {};
       for (const code of ['WINDOW', 'SELF_TALKER'] as GuidePosmCode[]) {
@@ -246,6 +270,7 @@ export function resolveExpectedPosm(
         posmLabel: posm ? posm.label : null,
         imageKey: nonEmptyString(img) ? img : null,
         images,
+        replaceSlot: campaignReplaceSlot(c),
       };
     });
   const notOk = (status: GuideStatus, message: string): GuideResolution => ({
@@ -310,6 +335,7 @@ export function resolveExpectedPosm(
       posmLabel,
       brandName: c.brandLabel,
       imageKey: nonEmptyString(img) ? img : null,
+      replaceSlot: campaignReplaceSlot(c),
     };
   });
 
@@ -333,8 +359,8 @@ export function resolveExpectedPosm(
         brandName: brand ? brand.name : null,
         imageKey: nonEmptyString(img) ? img : null,
       },
-      // D5: a campaign POSM can be photographed in place of ANY expected photo → same list on every slot.
-      alternatives: alternatives.map((a) => ({ ...a })),
+      // D5a: a campaign POSM can be photographed instead of the photo slot it names (null = any photo).
+      alternatives: alternatives.filter((a) => campaignAppliesToSlot(a.replaceSlot, slot)).map((a) => ({ ...a })),
       message: brand ? null : `No guide yet for photo ${slot} (${where})`,
     });
   }
@@ -343,7 +369,7 @@ export function resolveExpectedPosm(
     base.warnings.push(`Guide expects ${plural(photoCount, 'photo')}; this capture has ${fields.length}`);
   }
 
-  const resolvedCampaigns = campaignAlternatives({ code: rule.posmType, label: posmLabel });
+  const resolvedCampaigns = campaignAlternatives({ code: rule.posmType, label: posmLabel }, photoCount);
   if (missingSlots.length > 0) {
     const message =
       missingSlots.length === photoCount

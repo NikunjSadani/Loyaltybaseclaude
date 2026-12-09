@@ -5,6 +5,8 @@
  */
 import {
   activeGuideCampaigns,
+  campaignAppliesToSlot,
+  campaignReplaceSlot,
   formatGuideMonth,
   guideImageKey,
   isGuideMediaKey,
@@ -448,10 +450,10 @@ describe('resolveExpectedPosm — slot → field mapping + count warning', () =>
 });
 
 describe('resolveExpectedPosm — campaigns (D5)', () => {
-  it('an active campaign is an alternative on EVERY slot, image by the outlet’s POSM type', () => {
+  it('an "any photo" campaign (replaceSlot null / absent) is an alternative on EVERY slot, image by the outlet’s POSM type', () => {
     const r = resolveExpectedPosm([V1], [campaign()], priv, M0, [P1, P2]);
     expect(r.status).toBe('OK');
-    const alt = { campaignId: 'c1', name: 'Festive', posmLabel: 'Self Talker', brandName: 'Festive Pack', imageKey: img('fests') };
+    const alt = { campaignId: 'c1', name: 'Festive', posmLabel: 'Self Talker', brandName: 'Festive Pack', imageKey: img('fests'), replaceSlot: null };
     expect(r.slots[0].alternatives).toEqual([alt]);
     expect(r.slots[1].alternatives).toEqual([alt]);
     expect(r.slots[0].alternatives).not.toBe(r.slots[1].alternatives); // independent copies
@@ -712,6 +714,7 @@ describe('resolveExpectedPosm — top-level campaignAlternatives (shown for ever
         campaignId: 'c1', name: 'Festive', brandName: 'Festive Pack',
         posmType: null, posmLabel: null, imageKey: null,
         images: { WINDOW: img('festw'), SELF_TALKER: img('fests') },
+        replaceSlot: null,
       },
     ]);
   });
@@ -742,8 +745,64 @@ describe('resolveExpectedPosm — top-level campaignAlternatives (shown for ever
         campaignId: 'c1', name: 'Festive', brandName: 'Festive Pack',
         posmType: 'SELF_TALKER', posmLabel: 'Self Talker', imageKey: img('fests'),
         images: { WINDOW: img('festw'), SELF_TALKER: img('fests') },
+        replaceSlot: null,
       },
     ]);
     expect(r.slots[0].alternatives.map((a) => a.campaignId)).toEqual(['c1']);
+  });
+});
+
+describe('resolveExpectedPosm — campaign "Can replace" photo (D5a)', () => {
+  it('replaceSlot 1 → alternative on Photo 1 only (a 2-photo Privilege outlet)', () => {
+    const r = resolveExpectedPosm([V1], [campaign({ replaceSlot: 1 })], priv, M0, [P1, P2]);
+    expect(r.slots[0].alternatives.map((a) => [a.campaignId, a.replaceSlot])).toEqual([['c1', 1]]);
+    expect(r.slots[1].alternatives).toEqual([]);
+    expect(r.campaignAlternatives!.map((a) => [a.campaignId, a.replaceSlot])).toEqual([['c1', 1]]);
+  });
+
+  it('replaceSlot 2 → alternative on Photo 2 only', () => {
+    const r = resolveExpectedPosm([V1], [campaign({ replaceSlot: 2 })], priv, M0, [P1, P2]);
+    expect(r.slots[0].alternatives).toEqual([]);
+    expect(r.slots[1].alternatives.map((a) => a.campaignId)).toEqual(['c1']);
+  });
+
+  it('replaceSlot null → every slot (any photo)', () => {
+    const r = resolveExpectedPosm([V1], [campaign({ replaceSlot: null })], priv, M0, [P1, P2]);
+    expect(r.slots.map((s) => s.alternatives.length)).toEqual([1, 1]);
+    expect(r.slots[0].alternatives[0].replaceSlot).toBeNull();
+  });
+
+  it('replaceSlot beyond the outlet’s photo count → on no slot AND dropped from the top-level list', () => {
+    const r = resolveExpectedPosm([V1], [campaign({ replaceSlot: 2 })], elite, M0, [P1]);
+    expect(r.status).toBe('OK');
+    expect(r.slots[0].alternatives).toEqual([]);
+    expect(r.campaignAlternatives).toEqual([]);
+  });
+
+  it('mixed campaigns: each lands only on its own slot', () => {
+    const cs = [campaign({ id: 'p1', name: 'A', replaceSlot: 1 }), campaign({ id: 'p2', name: 'B', replaceSlot: 2 }), campaign({ id: 'any', name: 'C', replaceSlot: null })];
+    const r = resolveExpectedPosm([V1], cs, priv, M0, [P1, P2]);
+    expect(r.slots[0].alternatives.map((a) => a.campaignId)).toEqual(['p1', 'any']);
+    expect(r.slots[1].alternatives.map((a) => a.campaignId)).toEqual(['p2', 'any']);
+  });
+
+  it('no rule resolved (photo count unknown) → every active campaign stays in the top-level list with its replaceSlot', () => {
+    const goa = { state: 'Goa', programName: 'SAMT', programCategory: 'Elite' };
+    const r = resolveExpectedPosm([V1], [campaign({ replaceSlot: 2 })], goa, M0, [P1]);
+    expect(r.status).toBe('STATE_NOT_IN_GUIDE');
+    expect(r.campaignAlternatives!.map((a) => [a.campaignId, a.replaceSlot])).toEqual([['c1', 2]]);
+  });
+
+  it('campaignReplaceSlot: positive integers kept; absent / 0 / fractional / junk → null (any photo)', () => {
+    expect(campaignReplaceSlot({ replaceSlot: 1 })).toBe(1);
+    expect(campaignReplaceSlot({ replaceSlot: 2 })).toBe(2);
+    expect(campaignReplaceSlot({})).toBeNull();
+    expect(campaignReplaceSlot({ replaceSlot: null })).toBeNull();
+    expect(campaignReplaceSlot({ replaceSlot: 0 })).toBeNull();
+    expect(campaignReplaceSlot({ replaceSlot: 1.5 })).toBeNull();
+    expect(campaignReplaceSlot(null)).toBeNull();
+    expect(campaignAppliesToSlot(null, 2)).toBe(true);
+    expect(campaignAppliesToSlot(1, 1)).toBe(true);
+    expect(campaignAppliesToSlot(1, 2)).toBe(false);
   });
 });

@@ -1,21 +1,21 @@
 /// <reference types="vitest/globals" />
 /**
- * VCSG — the rep's "What to photograph this month" card in VisibilityCaptureSheet (VISIBILITY-GUIDE-DESIGN.md §7;
- * D1 display only, D2 shown to the rep).
+ * VCSG — the rep's guide in VisibilityCaptureSheet (VISIBILITY-GUIDE-DESIGN.md §7; D1 display only, D2 shown to the
+ * rep, D2a no top "What to photograph this month" card — the guide lives on each camera field).
  *
- * VCSG1: a resolved guide → the card above the form + the guide handed to the form (per-photo lines)
+ * VCSG1 (D2a): a resolved OK guide → NO top card / notice; the guide is handed to the form (per-photo lines)
  * VCSG2: "none" (client without a guide) → nothing rendered, form unchanged (guide null)
  * VCSG3: a failed read → "Couldn't load the guide · Retry" (never blank); Retry re-fetches + recovers; the form
  *        stays usable throughout (never blocks capture)
  * VCSG4: loading → a loading line (after the short delay) while the form is already usable
  * VCSG5: outlet switch mid-fetch → the old outlet's late answer is discarded
- * VCSG6: a non-OK guide → the amber "No guide yet …" banner in the card
+ * VCSG6: a non-OK guide → the amber "No guide yet …" banner in the notice above the form (nothing else carries it)
  * VCSG7: readSalesGuide — accepted shapes + contract break → error; ONLY the feature-off 403s → none; any other
  *        403 / 404 → error with the server's message
  * VCSG7b: the error card shows the server's reason (never swallowed)
  * VCSG8: /sales/me visibilityGuideEnabled=false → NO guide request, no loading line, nothing rendered
  * VCSG9: visibilityGuideEnabled=true → fetched; null / key absent (older API) / failed sales-me read → fetched (old behaviour)
- * VCSG11: U-F5 reserved-height placeholder while loading / on error (none for a guide-off client)
+ * VCSG11 (D2a): loading / error reserve NO height any more (the reserved block was for the removed card)
  * VCSG12: D-F6 month rollover → silent re-fetch on focus / visibilitychange + "Guide updated for <month>"
  */
 import React from 'react';
@@ -59,7 +59,7 @@ vi.mock('@/components/visibility/VisibilityCaptureForm', () => ({
   },
 }));
 
-import { VisibilityCaptureSheet, GUIDE_CARD_RESERVED_CLASS, GUIDE_LOADING_DELAY_MS } from '../VisibilityCaptureSheet';
+import { VisibilityCaptureSheet, GUIDE_LOADING_DELAY_MS } from '../VisibilityCaptureSheet';
 import { istMonthKey } from '@/lib/ist-date';
 import { readSalesGuide } from '@/lib/visibility-sales-guide';
 import type { SalesEligibleOutlet } from '@/lib/visibility-types';
@@ -97,19 +97,38 @@ afterEach(() => { vi.useRealTimers(); });
 
 // A fake clock that still ticks in real time (so findBy/waitFor keep working) and lets a test jump past
 // the loading-line delay at once instead of sleeping for it.
+/** The brand of photo 1 in the guide most recently handed to the (mocked) capture form. */
+const formBrand = () => (formGuides.at(-1) as GuideResolution | null | undefined)?.slots?.[0]?.expected.brandName ?? null;
+const expectFormBrand = (brand: string) => waitFor(() => expect(formBrand()).toBe(brand));
+
 const useSteppableClock = () => vi.useFakeTimers({ shouldAdvanceTime: true });
 const passLoadingDelay = () => act(async () => { vi.advanceTimersByTime(GUIDE_LOADING_DELAY_MS + 100); });
 
 describe('VCSG — rep guide card', () => {
-  it('VCSG1: a resolved guide → card above the form + guide passed to the form', async () => {
+  it('VCSG1 (D2a): an OK guide → no top card / notice above the form; the guide goes to the form (per-photo lines)', async () => {
     fetchGuide.mockResolvedValue({ kind: 'ok', guide: GUIDE('ADHO') });
     render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
-    const card = await screen.findByRole('region', { name: 'What to photograph this month' });
-    expect(within(card).getByTestId('guide-expected-1')).toHaveTextContent('Window — ADHO');
-    const formBtn = await screen.findByRole('button', { name: 'mock-capture' });
-    expect(card.compareDocumentPosition(formBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await screen.findByRole('button', { name: 'mock-capture' });
     await waitFor(() => expect(formGuides.at(-1)).toMatchObject({ status: 'OK' }));
+    expect(formBrand()).toBe('ADHO');
+    expect(screen.queryByText('What to photograph this month')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('guide-card')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('guide-rep-notice')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('guide-expected')).not.toBeInTheDocument();
     expect(fetchGuide).toHaveBeenCalledWith('o1');
+  });
+
+  it('VCSG1b (D2a): campaigns active but not on any photo (no rule for the outlet) → "Also valid this month" notice with its photo', async () => {
+    fetchGuide.mockResolvedValue({ kind: 'ok', guide: {
+      ...GUIDE('X'), status: 'STATE_NOT_IN_GUIDE', message: 'No guide yet for Goa / TOT', slots: [],
+      campaignAlternatives: [{ campaignId: 'c1', name: 'ADHO Abhyanga Snan', brandName: 'ADHO', posmType: null, posmLabel: null, imageKey: null, images: {}, replaceSlot: 1 }],
+    } });
+    render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
+    const notice = await screen.findByTestId('guide-rep-notice');
+    expect(within(notice).getByTestId('guide-banner')).toHaveTextContent('No guide yet for Goa / TOT');
+    expect(within(notice).getByTestId('guide-also-c1')).toHaveTextContent(/ADHO Abhyanga Snan — ADHO\s*\(instead of Photo 1\)/);
+    const formBtn = await screen.findByRole('button', { name: 'mock-capture' });
+    expect(notice.compareDocumentPosition(formBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it('VCSG2: "none" → nothing rendered and the form gets no guide', async () => {
@@ -119,7 +138,7 @@ describe('VCSG — rep guide card', () => {
     await screen.findByRole('button', { name: 'mock-capture' });
     await waitFor(() => expect(fetchGuide).toHaveBeenCalled());
     await passLoadingDelay();
-    expect(screen.queryByTestId('guide-card')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('guide-rep-notice')).not.toBeInTheDocument();
     expect(screen.queryByTestId('guide-card-loading')).not.toBeInTheDocument();
     expect(screen.queryByTestId('guide-card-error')).not.toBeInTheDocument();
     expect(formGuides.every((g) => g == null)).toBe(true);
@@ -133,7 +152,7 @@ describe('VCSG — rep guide card', () => {
     expect(err).toHaveTextContent("Couldn't load the guide");
     expect(screen.getByRole('button', { name: 'mock-capture' })).toBeEnabled();
     fireEvent.click(within(err).getByRole('button', { name: 'Retry loading the guide' }));
-    expect(await screen.findByTestId('guide-expected-1')).toHaveTextContent('Window — CNO Blue');
+    await expectFormBrand('CNO Blue');
     expect(fetchGuide).toHaveBeenCalledTimes(2);
     expect(screen.queryByTestId('guide-card-error')).not.toBeInTheDocument();
   });
@@ -153,18 +172,17 @@ describe('VCSG — rep guide card', () => {
     const { rerender } = render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
     await waitFor(() => expect(fetchGuide).toHaveBeenCalledWith('o1'));
     rerender(<VisibilityCaptureSheet outlet={outlet('o2')} onCaptured={vi.fn()} onClose={vi.fn()} />);
-    expect(await screen.findByTestId('guide-expected-1')).toHaveTextContent('Window — NEW');
+    await expectFormBrand('NEW');
     resolveOld({ kind: 'ok', guide: GUIDE('OLD') });
     await new Promise((r) => setTimeout(r, 20));
-    expect(screen.getByTestId('guide-expected-1')).toHaveTextContent('Window — NEW');
-    expect(screen.queryByText(/Window — OLD/)).not.toBeInTheDocument();
+    expect(formBrand()).toBe('NEW');
   });
 
-  it('VCSG6: a non-OK guide → the amber "No guide yet" banner inside the card', async () => {
+  it('VCSG6: a non-OK guide → the amber "No guide yet" banner in the notice above the form', async () => {
     fetchGuide.mockResolvedValue({ kind: 'ok', guide: { ...GUIDE('X'), status: 'OUTLET_PROGRAMME_MISSING', message: 'No guide yet — this outlet has no programme set', slots: [] } });
     render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
-    const card = await screen.findByTestId('guide-card');
-    expect(within(card).getByTestId('guide-banner')).toHaveTextContent('No guide yet — this outlet has no programme set');
+    const notice = await screen.findByTestId('guide-rep-notice');
+    expect(within(notice).getByTestId('guide-banner')).toHaveTextContent('No guide yet — this outlet has no programme set');
   });
 
   it('VCSG7: readSalesGuide shapes; fetch maps 403/404 → none, 5xx → error', async () => {
@@ -217,7 +235,7 @@ describe('VCSG — rep guide card', () => {
     await waitFor(() => expect(getSalesMe).toHaveBeenCalled());
     await passLoadingDelay();
     expect(fetchGuide).not.toHaveBeenCalled();
-    expect(screen.queryByTestId('guide-card')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('guide-rep-notice')).not.toBeInTheDocument();
     expect(screen.queryByTestId('guide-card-loading')).not.toBeInTheDocument();
     expect(formGuides.every((g) => g == null)).toBe(true);
   });
@@ -231,7 +249,7 @@ describe('VCSG — rep guide card', () => {
     getSalesMe.mockImplementation(me);
     fetchGuide.mockResolvedValue({ kind: 'ok', guide: GUIDE('ADHO') });
     render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
-    expect(await screen.findByTestId('guide-expected-1')).toHaveTextContent('Window — ADHO');
+    await expectFormBrand('ADHO');
     expect(fetchGuide).toHaveBeenCalledWith('o1');
   });
 
@@ -244,22 +262,21 @@ describe('VCSG — rep guide card', () => {
     expect(readGuideEnabledFlag({ data: { visibilityGuideEnabled: 'no' } })).toBeUndefined();
   });
 
-  it('VCSG11 (U-F5): while the guide loads, a fixed-height placeholder holds its space from the first frame', async () => {
+  it('VCSG11 (D2a): while the guide loads nothing is reserved (empty, no min-height); the words come after the delay', async () => {
     fetchGuide.mockReturnValue(new Promise(() => {}));
     render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
     const ph = await screen.findByTestId('guide-card-placeholder');
-    expect(ph.className).toContain(GUIDE_CARD_RESERVED_CLASS);
-    expect(screen.queryByTestId('guide-card-loading')).not.toBeInTheDocument(); // words only after the delay
-    // The placeholder sits ABOVE the camera fields (so the guide arriving never pushes them down by its full height).
+    expect(ph.className).not.toMatch(/min-h/);
+    expect(ph).toBeEmptyDOMElement(); // words only after the delay
     const formBtn = await screen.findByRole('button', { name: 'mock-capture' });
     expect(ph.compareDocumentPosition(formBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(await screen.findByTestId('guide-card-loading')).toBeInTheDocument();
   });
 
-  it('VCSG11b (U-F5): the error state keeps the same reserved height; a guide-off client reserves nothing', async () => {
+  it('VCSG11b (D2a): the error line reserves no height; a guide-off client renders no placeholder', async () => {
     fetchGuide.mockResolvedValue({ kind: 'error', error: 'Network error' });
     const { unmount } = render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
-    expect((await screen.findByTestId('guide-card-error')).className).toContain(GUIDE_CARD_RESERVED_CLASS);
+    expect((await screen.findByTestId('guide-card-error')).className).not.toMatch(/min-h/);
     unmount();
     getSalesMe.mockResolvedValue({ success: true, data: { visibilityGuideEnabled: false } });
     render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
@@ -278,14 +295,15 @@ describe('VCSG — rep guide card', () => {
     let release!: (v: unknown) => void;
     fetchGuide.mockImplementationOnce(() => new Promise((r) => { release = r; }));
     render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
-    expect(await screen.findByTestId('guide-expected-1')).toHaveTextContent('Window — OLD');
+    await expectFormBrand('OLD');
     fireEvent.focus(window);
     await waitFor(() => expect(fetchGuide).toHaveBeenCalledTimes(2));
-    // Silent: the old card stays while the new answer is on its way (no loading flash).
-    expect(screen.getByTestId('guide-expected-1')).toHaveTextContent('Window — OLD');
+    // Silent: the old guide stays while the new answer is on its way (no loading flash).
+    expect(formBrand()).toBe('OLD');
+    expect(screen.queryByTestId('guide-card-loading')).not.toBeInTheDocument();
     release({ kind: 'ok', guide: { ...GUIDE('NEW'), month: now } });
     expect(await screen.findByTestId('guide-card-updated')).toHaveTextContent(`Guide updated for ${MONTHS[m - 1]} ${y}`);
-    expect(screen.getByTestId('guide-expected-1')).toHaveTextContent('Window — NEW');
+    expect(formBrand()).toBe('NEW');
     // Now current → another focus does not re-fetch.
     fireEvent.focus(window);
     await new Promise((r) => setTimeout(r, 20));
@@ -295,7 +313,7 @@ describe('VCSG — rep guide card', () => {
   it('VCSG12b (D-F6): a guide for the current month → focus / visibilitychange never re-fetch', async () => {
     fetchGuide.mockResolvedValue({ kind: 'ok', guide: { ...GUIDE('ADHO'), month: istMonthKey(new Date()) } });
     render(<VisibilityCaptureSheet outlet={outlet('o1')} onCaptured={vi.fn()} onClose={vi.fn()} />);
-    await screen.findByTestId('guide-expected-1');
+    await expectFormBrand('ADHO');
     fireEvent.focus(window);
     document.dispatchEvent(new Event('visibilitychange'));
     await new Promise((r) => setTimeout(r, 20));

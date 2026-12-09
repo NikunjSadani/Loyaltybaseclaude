@@ -607,7 +607,7 @@ export class VisibilityCaptureService {
     };
   }
 
-  // ── Visibility Guide: "What to photograph this month" (display only — D1/D2) ─────────
+  // ── Visibility Guide: the rep's guide (per-photo lines, D2a) (display only — D1/D2) ─────────
 
   /**
    * GET sales/outlets/:outletId/guide — what the rep is expected to photograph at this outlet in the CURRENT IST month.

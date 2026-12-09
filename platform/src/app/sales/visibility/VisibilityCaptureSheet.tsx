@@ -53,7 +53,7 @@ import {
   fetchSalesOutletGuide, readGuideEnabledFlag, GUIDE_LOAD_FAILED_MESSAGE, type SalesGuideResult,
 } from '@/lib/visibility-sales-guide';
 import { getSalesMe } from '@/lib/cached-reads';
-import { GuideExpectation } from '@/components/visibility/GuideExpectation';
+import { GuideRepNotice } from '@/components/visibility/GuideExpectation';
 import { istMonthKey } from '@/lib/ist-date';
 
 /** Human labels for the non-blocking server flags surfaced on a successful capture. */
@@ -88,8 +88,10 @@ function guideMonthLabel(m: string): string {
 export const GUIDE_LOADING_DELAY_MS = 400;
 
 /**
- * VISIBILITY GUIDE (display only — D1/D2): the rep's "What to photograph this month" for this outlet (current IST
- * month — re-fetched each time the sheet opens). Keyed on the outlet: switching outlet mid-fetch discards the old
+ * VISIBILITY GUIDE (display only — D1/D2): the rep's guide for this outlet (current IST month — re-fetched each time
+ * the sheet opens). D2a (owner 2026-12-09): no top "What to photograph this month" card — each camera field shows its
+ * own "Expected: …" line + image + the campaign that can replace THAT photo; above the form only `GuideRepNotice`
+ * (what no field can carry) + the loading / failure / "Guide updated" lines. Keyed on the outlet: switching outlet mid-fetch discards the old
  * answer (it can never show on another outlet). `result` null = loading. Never blocks the capture form.
  * Gated on /api/sales/me `visibilityGuideEnabled` (session-cached): `false` → NO guide request, nothing rendered;
  * `true` or absent (older API) / failed read → fetch as before.
@@ -177,13 +179,10 @@ function useSalesOutletGuide(outletId: string) {
 }
 
 /**
- * U-F5 — the space the guide card takes while it loads / fails / shows a 1-photo guide, so the camera fields below do
- * not jump when it arrives (a 2-photo guide or a campaign only grows it). Only while a guide is expected (sales/me
- * said on / unknown) — a client without a guide reserves nothing.
+ * Above the form: loading · failure (+ Retry, never blank) · "Guide updated for …" + the notice · nothing (no guide).
+ * D2a: no space is reserved any more (U-F5 reserved it for the removed top card) — the guide now lives on each camera
+ * field, so a reserved block would only collapse (jump) when the answer lands.
  */
-export const GUIDE_CARD_RESERVED_CLASS = 'min-h-[6.5rem]';
-
-/** The guide card above the form: loading · failure (+ Retry, never blank) · the guide · nothing (no guide). */
 function SalesGuideCard({ result, onRetry, updatedNote }: { result: SalesGuideResult | null; onRetry: () => void; updatedNote?: string | null }) {
   // The loading line appears only after a short delay, so a fast "no guide" answer (every client without a guide)
   // shows nothing at all instead of a flash.
@@ -195,12 +194,11 @@ function SalesGuideCard({ result, onRetry, updatedNote }: { result: SalesGuideRe
     return () => { clearTimeout(t); setShowLoading(false); };
   }, [loading]);
   if (loading) {
-    // U-F5: a fixed-height placeholder from the first frame (the loading words appear after the short delay).
+    // The loading words appear only after the short delay (nothing is reserved — D2a).
     return (
-      <div role="status" aria-live="polite" aria-busy="true" data-testid="guide-card-placeholder"
-        className={`mb-4 ${GUIDE_CARD_RESERVED_CLASS} rounded-xl border border-gray-200 bg-gray-50 px-3 py-2.5`}>
+      <div role="status" aria-live="polite" aria-busy="true" data-testid="guide-card-placeholder">
         {showLoading && (
-          <span data-testid="guide-card-loading" className="flex items-center gap-2 text-xs text-gray-500">
+          <span data-testid="guide-card-loading" className="mb-3 flex items-center gap-2 text-xs text-gray-500">
             <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden />
             Loading what to photograph…
           </span>
@@ -211,7 +209,7 @@ function SalesGuideCard({ result, onRetry, updatedNote }: { result: SalesGuideRe
   if (result.kind === 'none') return null;
   if (result.kind === 'error') {
     return (
-      <div role="alert" data-testid="guide-card-error" className={`mb-4 ${GUIDE_CARD_RESERVED_CLASS} flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-800`}>
+      <div role="alert" data-testid="guide-card-error" className={`mb-4 flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-800`}>
         <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" aria-hidden />
         <span className="min-w-0">
           {GUIDE_LOAD_FAILED_MESSAGE}
@@ -237,7 +235,7 @@ function SalesGuideCard({ result, onRetry, updatedNote }: { result: SalesGuideRe
           Guide updated for {guideMonthLabel(updatedNote)}
         </p>
       )}
-      <GuideExpectation guide={result.guide} variant="rep" />
+      <GuideRepNotice guide={result.guide} />
     </>
   );
 }

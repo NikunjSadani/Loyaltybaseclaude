@@ -2,7 +2,7 @@
 /**
  * VGE — Visibility GUIDE editor (VISIBILITY-GUIDE-DESIGN.md §7): load / version picker + locks, grid edit → save with
  * expectedUpdatedAt, client-side validation, 409 → reload, image upload (compress → guide media), campaigns
- * (overlap + End now), on/off switch, Test an outlet, Unmapped states, client-admin audience.
+ * (overlap + End now + D5a "Can replace" photo), on/off switch, Test an outlet, Unmapped states, client-admin audience.
  */
 import React from 'react';
 import { render, screen, within, waitFor, fireEvent } from '@testing-library/react';
@@ -78,6 +78,7 @@ function overview(over: Partial<GuideOverview> = {}): GuideOverview {
       { id: 'v-dec', validFromMonth: '2026-12', locked: false, updatedAt: T1, updatedById: 'u1', updatedByName: 'Asha' },
     ],
     campaigns: [],
+    photoSlots: 2,
     ...over,
   };
 }
@@ -236,7 +237,7 @@ describe('VGE — Visibility guide editor', () => {
   it('VGE7: campaigns — overlap warning; a started campaign can only End now', async () => {
     const c = (over: Partial<GuideCampaign>): GuideCampaign => ({
       id: 'c1', name: 'Winter', brandCode: null, brandLabel: 'ADHO', startMonth: '2026-12', endMonth: '2027-01',
-      states: [], subPrograms: [], images: {}, archivedAt: null, started: true, updatedAt: T1, ...over,
+      states: [], subPrograms: [], images: {}, replaceSlot: 1, archivedAt: null, started: true, updatedAt: T1, ...over,
     });
     api.getOverview.mockResolvedValue({ success: true, data: overview({ campaigns: [c({}), c({ id: 'c2', name: 'Diwali', startMonth: '2027-01', endMonth: '2027-01', started: false })] }) });
     api.endCampaign.mockResolvedValue({ success: true, data: c({ archivedAt: T1 }) });
@@ -282,8 +283,8 @@ describe('VGE — Visibility guide editor', () => {
     const panel = screen.getByTestId('guide-preview');
     await user.type(within(panel).getByLabelText('Outlet code'), ' BJ001 ');
     await user.click(within(panel).getByRole('button', { name: 'Test' }));
-    // Rendered by the SAME GuideExpectation component the rep card + reviewer strip use.
-    await within(panel).findByTestId('guide-card');
+    // Rendered by the SAME GuideExpectation display the rep (per-photo lines + notice, D2a) + reviewer strip use.
+    await within(panel).findByTestId('guide-rep-view');
     expect(within(panel).getByTestId('guide-strip')).toBeInTheDocument();
     expect(within(panel).getAllByText('No guide yet for Bihar / TOT')).toHaveLength(2);
     expect(within(panel).getByTestId('guide-preview-outlet')).toHaveTextContent('BJ001 · Sharma Stores');
@@ -367,7 +368,7 @@ describe('VGE — Visibility guide editor', () => {
   it('VGA3: a campaign 409 is local — grid edits survive and Save stays usable; Reload campaigns reloads only the list', async () => {
     const camp: GuideCampaign = {
       id: 'c1', name: 'Winter', brandCode: null, brandLabel: 'ADHO', startMonth: '2026-12', endMonth: '2027-01',
-      states: [], subPrograms: [], images: {}, archivedAt: null, started: true, updatedAt: T1,
+      states: [], subPrograms: [], images: {}, replaceSlot: 1, archivedAt: null, started: true, updatedAt: T1,
     };
     api.getOverview.mockResolvedValue({ success: true, data: overview({ campaigns: [camp] }) });
     api.endCampaign.mockResolvedValue({ success: false, status: 409, error: GUIDE_CONFLICT_MESSAGE });
@@ -520,13 +521,13 @@ describe('VGE — Visibility guide editor', () => {
   it('VGE17 (U-F9): "End now" is hidden for a running campaign that already ends this month', async () => {
     const camp: GuideCampaign = {
       id: 'c1', name: 'Winter', brandCode: null, brandLabel: 'ADHO', startMonth: '2026-11', endMonth: '2026-12',
-      states: [], subPrograms: [], images: {}, archivedAt: null, started: true, updatedAt: T1,
+      states: [], subPrograms: [], images: {}, replaceSlot: 1, archivedAt: null, started: true, updatedAt: T1,
     };
     api.getOverview.mockResolvedValue({ success: true, data: overview({ campaigns: [camp] }) });
     await renderLoaded();
     const card = await screen.findByTestId('guide-campaign-c1');
     expect(within(card).queryByRole('button', { name: 'End now' })).not.toBeInTheDocument();
-    expect(within(card).getByRole('button', { name: 'Change end month' })).toBeInTheDocument();
+    expect(within(card).getByRole('button', { name: 'Change end month or photo' })).toBeInTheDocument();
   });
 
   it('VGE18 (U-F9): history — a "Load more" reply that lands after a refresh is dropped; rows de-duplicated by id', async () => {
@@ -576,5 +577,59 @@ describe('VGE — Visibility guide editor', () => {
     await user.click(within(camps).getByRole('button', { name: /add campaign/i }));
     expect(await within(camps).findByRole('checkbox', { name: 'Include state Bihar (40) in the campaign' })).toBeInTheDocument();
     expect(within(camps).getByRole('checkbox', { name: 'Include sub-programme Privilege (30) in the campaign' })).toBeInTheDocument();
+  });
+
+  // ── D5a "Can replace" photo ────────────────────────────────────────────────
+  it('VGE-R1 (D5a): Add campaign defaults "Can replace" to Photo 1 (options Photo 1, Photo 2, Any photo) and sends it', async () => {
+    api.createCampaign.mockResolvedValue({ success: true, data: {} });
+    const user = await renderLoaded();
+    const card = screen.getByTestId('guide-campaigns');
+    await user.click(within(card).getByRole('button', { name: /Add campaign/ }));
+    const sel = within(card).getByLabelText('Can replace') as HTMLSelectElement;
+    expect(sel.value).toBe('1');
+    expect(Array.from(sel.options).map((o) => o.textContent)).toEqual(['Photo 1', 'Photo 2', 'Any photo']);
+    expect(within(card).getByText(/alternative to Photo 1 only/)).toBeInTheDocument();
+    await user.type(within(card).getByLabelText('Campaign name'), 'ADHO Abhyanga Snan');
+    await user.type(within(card).getByLabelText('Brand shown'), 'ADHO');
+    await user.click(within(card).getByRole('button', { name: 'Save campaign' }));
+    await waitFor(() => expect(api.createCampaign).toHaveBeenCalled());
+    expect(api.createCampaign.mock.calls[0][0]).toMatchObject({ name: 'ADHO Abhyanga Snan', replaceSlot: 1 });
+  });
+
+  it('VGE-R2 (D5a): "Any photo" → replaceSlot null; a 1-photo guide offers only Photo 1 + Any photo', async () => {
+    api.createCampaign.mockResolvedValue({ success: true, data: {} });
+    api.getOverview.mockResolvedValue({ success: true, data: overview({ photoSlots: 1 }) });
+    const user = await renderLoaded();
+    const card = screen.getByTestId('guide-campaigns');
+    await user.click(within(card).getByRole('button', { name: /Add campaign/ }));
+    const sel = within(card).getByLabelText('Can replace') as HTMLSelectElement;
+    expect(Array.from(sel.options).map((o) => o.textContent)).toEqual(['Photo 1', 'Any photo']);
+    await user.selectOptions(sel, 'any');
+    await user.type(within(card).getByLabelText('Campaign name'), 'Festive');
+    await user.type(within(card).getByLabelText('Brand shown'), 'ADHO');
+    await user.click(within(card).getByRole('button', { name: 'Save campaign' }));
+    await waitFor(() => expect(api.createCampaign).toHaveBeenCalled());
+    expect(api.createCampaign.mock.calls[0][0].replaceSlot).toBeNull();
+  });
+
+  it('VGE-R3 (D5a): the list shows "Can replace"; a STARTED campaign can change it (sent with endMonth only)', async () => {
+    const camp: GuideCampaign = {
+      id: 'c1', name: 'ADHO Abhyanga Snan', brandCode: null, brandLabel: 'ADHO', startMonth: '2026-11', endMonth: '2027-01',
+      states: [], subPrograms: [], images: {}, replaceSlot: null, archivedAt: null, started: true, updatedAt: T1,
+    };
+    api.getOverview.mockResolvedValue({ success: true, data: overview({ campaigns: [camp] }) });
+    api.updateCampaign.mockResolvedValue({ success: true, data: { ...camp, replaceSlot: 1 } });
+    const user = await renderLoaded();
+    const row = await screen.findByTestId('guide-campaign-c1');
+    expect(within(row).getByTestId('guide-campaign-c1-replace')).toHaveTextContent('Can replace: any photo');
+    await user.click(within(row).getByRole('button', { name: 'Change end month or photo' }));
+    const form = screen.getByRole('form', { name: 'Change campaign end month or photo' });
+    expect(within(form).getByLabelText('Campaign name')).toBeDisabled();
+    const sel = within(form).getByLabelText('Can replace');
+    expect(sel).toBeEnabled();
+    await user.selectOptions(sel, '1');
+    await user.click(within(form).getByRole('button', { name: 'Save campaign' }));
+    await waitFor(() => expect(api.updateCampaign).toHaveBeenCalled());
+    expect(api.updateCampaign).toHaveBeenCalledWith('c1', { endMonth: '2027-01', replaceSlot: 1, expectedUpdatedAt: T1 });
   });
 });

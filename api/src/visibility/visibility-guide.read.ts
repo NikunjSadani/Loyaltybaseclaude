@@ -55,6 +55,7 @@ export async function loadEnabledGuide(prisma: GuidePrisma, clientId: string): P
         states: true,
         subPrograms: true,
         images: true,
+        replaceSlot: true,
         archivedAt: true,
       },
     }),
@@ -78,6 +79,7 @@ export async function loadEnabledGuide(prisma: GuidePrisma, clientId: string): P
         c.images && typeof c.images === 'object' && !Array.isArray(c.images)
           ? (c.images as GuideCampaignInput['images'])
           : {},
+      replaceSlot: c.replaceSlot ?? null,
       archivedAt: c.archivedAt,
     })),
   };

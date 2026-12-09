@@ -11,9 +11,11 @@ Status: ✅ in prod (part of `c9967185`, verified ~2026-12-03; first reached `ma
 |---|---|
 | D1 | Display only — never blocks/auto-flags a capture. Reviewer decides (uses existing reject reasons e.g. INCORRECT_POSM). Automatic POSM checking = separate pilot later. |
 | D2 | Shown to the AUDITOR (review dialog) AND the REP (capture sheet, before shooting). |
+| D2a | **Amended 2026-12-09 (owner):** the rep's top "What to photograph this month" card is REMOVED — it repeated what each camera field already shows. The rep's guide = each CAMERA field's own "Expected: <POSM — brand>" line + reference image + "OR: <campaign>" + image for a campaign that can replace THAT photo (D5a). Above the form only a small notice for what no field can carry: the "No guide yet …" banner when the outlet has no photo slots (status ≠ OK, D6 — never blank), "Also valid this month:" campaigns not on any photo (photo count unknown), and photo-count warnings; plus the existing loading / "Couldn't load the guide · Retry" / "Guide updated for <month>" lines. No height is reserved any more (U-F5 reserved it for the card). Reviewer displays unchanged. |
 | D3 | Editors: Gifsy admin + client admin. Every change audit-logged. Client-admin edits apply immediately (no approval). **On/off switch = Gifsy ONLY** (owner 2026-11-29): a client admin edits content but never the switch (API 403 "Only Gifsy can switch the guide on or off."; incl. creating the row switched on). |
 | D4 | Versioned by month (`validFromMonth`): past months LOCKED (audits keep their rule); current + future months editable. |
-| D5 | Campaigns: optional extra POSM with start/end month, state filter (empty = all), shown as an ALTERNATIVE ("Either … OR …"); a campaign POSM can be photographed in place of ANY expected photo (owner: "any photo"). UI copy never implies an automatic check: "A campaign POSM can be photographed in place of any photo." / "Also valid this month:"; the reviewer decides (D1). |
+| D5 | Campaigns: optional extra POSM with start/end month, state filter (empty = all), shown as an ALTERNATIVE ("Either … OR …"). ~~a campaign POSM can be photographed in place of ANY expected photo~~ → **amended 2026-12-09 by D5a** (per-campaign "Can replace" photo). UI copy never implies an automatic check: "<campaign> can be photographed instead of Photo 1." / "Also valid this month:"; the reviewer decides (D1). |
+| D5a | **"Can replace" photo (owner 2026-12-09):** each campaign names the photo it can replace — Photo 1 / Photo 2 / … (1..N = the guide's photo slots) or **Any photo**. Stored as `VisibilityGuideCampaign.replaceSlot Int?` (null = any photo; DB default 1). The resolver adds the campaign alternative ONLY on that slot (every slot for "any"); once a rule resolves, a campaign whose slot is beyond the outlet's photo count applies to no photo and is dropped from the top-level list too. **Existing rows → Photo 1** (migration `20261209100000_visibility_guide_campaign_replace_slot`: ADD COLUMN … DEFAULT 1 back-fills every existing row atomically; owner: the live "ADHO Abhyanga Snan" campaign replaces only Photo 1); new campaigns default to Photo 1 in the editor and in the API (field absent on create = 1). Validation: a whole number 1..<guide photo slots> (= max programme-rule photoCount over every version; 2 = the cap when no rule exists yet) or null; only a CHANGED value is validated. **Lock exception:** `replaceSlot` stays editable on a STARTED campaign (it is display-only — the owner must be able to fix the live one); audited + cache-busted like every campaign field. Reviewer strip, per-photo lines, rep form and the Excel "Expected POSM" columns all follow the same per-slot rule. |
 | D6 | Programmes are admin-configurable: any programme/sub-programme can have a rule (Unnati, SAMT Privilege, SAMT Elite, Unnati Lite, TOT, …). ANYTHING not configured (programme, state, brand, image) shows "No guide yet" — never blank, never guessed. |
 | D7 | Missing reference image (e.g. CNO Green Self Talker) → text shown + "No reference image yet". |
 | D8 | Bajaj guide starts **Dec 2026** (no Nov version; Abhyanga Snan campaign NOT loaded). |
@@ -50,9 +52,10 @@ Status: ✅ in prod (part of `c9967185`, verified ~2026-12-03; first reached `ma
   ```
 - `VisibilityGuideCampaign` { id, clientId, name, brandCode?, brandLabel, startMonth, endMonth (inclusive),
   states Json (empty = all), subPrograms Json (empty = all), images Json {WINDOW?, SELF_TALKER?}, archivedAt?,
-  createdById, updatedById, timestamps; @@index([clientId, startMonth]) } — D5: alternative to ANY expected photo.
+  replaceSlot Int? (D5a — photo slot it can replace; null = any; DB default 1), createdById, updatedById, timestamps;
+  @@index([clientId, startMonth]) } — D5/D5a: alternative to the photo it names (or any photo).
 - Locks: version with validFromMonth < current IST month → read-only; campaign started → only endMonth (≥ current
-  month) editable or "End now" (endMonth := current month; hidden when it already ends this month); delete only before
+  month) and replaceSlot (D5a, display only) editable or "End now" (endMonth := current month; hidden when it already ends this month); delete only before
   start. Future versions act as drafts (deletable). "Copy to new version from <month>".
 - **Current-month version (as built, audit r2 D-F2):** it is live at once, so POST `/versions` with
   validFromMonth = current month and NO copy source → 400 "A version that starts this month must copy an existing
@@ -76,13 +79,15 @@ Status: ✅ in prod (part of `c9967185`, verified ~2026-12-03; first reached `ma
   message,               // plain words when not OK, e.g. "No guide yet for West Bengal / TOT"
   stateLabel, programmeLabel, posmType,
   slots:[{ slot, fieldId, fieldLabel, expected:{posmLabel, brandCode, brandName, imageKey|null},
-           alternatives:[{campaignId, name, posmLabel, brandName, imageKey|null}] }],
+           alternatives:[{campaignId, name, posmLabel, brandName, imageKey|null, replaceSlot|null}] }],
   warnings:[] }          // e.g. "Guide expects 2 photos; this capture has 1"
 ```
 - State match: trim, case-insensitive, collapse spaces, "&"≡"and"; a state value may appear in only one row (save rejects dupes).
 - Programme match: subProgram first, optional programName guard.
 - Brand per slot = stateRows[i].brands[rule.id][slot-1]; image = images[brand|posmType] or null (D7).
-- Campaigns active in M matching state/subProgram filters → alternatives on EVERY slot (D5), image by the outlet's posmType.
+- Campaigns active in M matching state/subProgram filters → alternative on the slot named by `replaceSlot` (every slot
+  when null — D5a), image by the outlet's posmType. Top-level `campaignAlternatives` (any status) carry `replaceSlot`
+  for the "(instead of Photo n)" wording; with a resolved rule, campaigns whose slot exceeds the photo count are dropped.
 - Client without enabled guide → helper not called; no `guide` key anywhere. **Tenant gate (as built, D-F3):** every
   guide READ (review detail, rep endpoint, `/sales/me` hint, export) first requires visibility ON (cached effective
   settings) AND capture mode PHOTO_APPROVAL — there is no guide-specific tenant flag (the guide row is the switch), so
@@ -96,13 +101,13 @@ New `VisibilityGuideController` `/v1/visibility/guide` — GIFSY_ADMIN + CLIENT_
 visibility enabled + PHOTO_APPROVAL; reads `visibility:read`, writes `visibility:write`.
 | Endpoint | Purpose |
 |---|---|
-| GET `/` | enabled, versions (validFrom, locked, updatedBy/at), campaigns, current IST month |
+| GET `/` | enabled, versions (validFrom, locked, updatedBy/at), campaigns (+ replaceSlot), current IST month, `photoSlots` (D5a "Can replace" choices) |
 | PUT `/settings {enabled}` | on/off — Gifsy operators only (client admin → 403) |
 | GET `/versions/:id` | full grid |
 | POST `/versions {validFromMonth, copyFromVersionId?}` | validFromMonth ≥ current month; current month needs a copy source unless it is the first version |
 | PUT `/versions/:id {grid, expectedUpdatedAt}` | validate brands/types/rules/duplicate states/image keys in own guide folder |
 | DELETE `/versions/:id` | future versions; a current-month version only while still an unchanged copy (§2) |
-| POST/PUT/DELETE `/campaigns[/:id]` | lock rules above |
+| POST/PUT/DELETE `/campaigns[/:id]` | lock rules above; `replaceSlot` (D5a): int ≥ 1 or null, ≤ guide photo slots; absent on create = 1 |
 | POST `/media` (multipart) | upload guide image |
 | GET `/outlet-values?versionId=` | in-scope states / programmes / sub-programmes with counts + UNMAPPED states (+ outlet counts) |
 | GET `/preview?outletCode=` or `?state=&programName=&subProgram=&month=` | "Test an outlet" |
@@ -156,16 +161,20 @@ Rename form fields to "Photo 1"/"Photo 2" (D9).
   `useUnsavedChangesGuard` (tab close, in-app links, browser / Android Back) + the page's tab switch.
 - Editor: version picker (locked badges, copy to new version), programme-rules card (add any programme), brand list,
   grid (rows=states, cols=rules × brand dropdown per photo, zone, state multi-select), image cells (brand × POSM upload/replace/thumbnail),
-  campaigns card (overlap warning), Unmapped states panel, "Test an outlet" preview, change history.
+  campaigns card (overlap warning; D5a "Can replace" select Photo 1..N / Any photo — default Photo 1, also on a started
+  campaign via "Change end month or photo"; list shows "Can replace: Photo 1"), Unmapped states panel, "Test an outlet" preview, change history.
 - Reviewer: under Program/State chips "Expected: Self Talker — ADHO + Self Talker — CNO Blue" with 40 px thumbnails
   (click → full view, Esc closes); campaigns "Either: … OR: …"; per-photo card its own expected line (by fieldId);
   amber banner when not OK; warning line on count mismatch; counts in the tight height rule.
-- Rep: "What to photograph this month" card above the form + per-photo "Expected: …" line + thumbnail via optional
-  `guide` prop on VisibilityCaptureForm; loading state; failure "Couldn't load the guide · Retry" (never blank); never blocks capture.
+- Rep (as amended by D2a, 2026-12-09): ~~"What to photograph this month" card above the form~~ — per-photo "Expected: …"
+  line + thumbnail + "OR: <campaign>" (only on the photo the campaign can replace, D5a) via optional `guide` prop on
+  VisibilityCaptureForm; above the form only `GuideRepNotice` (no-guide banner / unplaced campaigns / warnings); loading
+  state; failure "Couldn't load the guide · Retry" (never blank); never blocks capture. The editor's "Test an outlet"
+  "The rep sees" column renders the same per-photo lines + notice.
   - Per-photo heading: "Photo n" alone when the form field is itself called "Photo n" (trimmed, case-insensitive),
     otherwise "Photo n · <field label>".
-  - Layout: while loading / on error the card holds a fixed minimum height (`min-h-[6.5rem]`, ≈ a 1-photo card) from the
-    first frame, so the camera fields don't jump (a 2-photo / campaign card only grows it; a guide-off client reserves nothing).
+  - Layout: ~~while loading / on error the card holds a fixed minimum height (`min-h-[6.5rem]`)~~ — removed with the card
+    (D2a): nothing is reserved; the loading words appear after a short delay.
   - Month rollover (D-F6): on visibilitychange → visible, window focus, or submit, a shown guide whose month ≠ the
     current IST month is re-fetched silently (old card stays until the answer lands) and the card says
     "Guide updated for <Mon YYYY>". Never blocks the submit.
@@ -179,7 +188,8 @@ old imported captures before first version → NO_VERSION message; frequency > 1
 visibility off / amount-upload mode → guide routes 403.
 
 ## 9. Tests (minimum)
-Helper: version by month, normalisation, every status, missing brand/image, campaign spans + filters + any-slot alternative,
+Helper: version by month, normalisation, every status, missing brand/image, campaign spans + filters + per-slot / any-slot
+alternative (D5a),
 slot→field mapping, count warning, NO_VERSION. Validation: duplicate state, unknown codes, foreign image keys, brand count.
 Service: locks, 409, audit in same tx, client-admin pinned (other client → 404), MIS/sales 403 on writes, Gifsy assumed OK.
 Integration: adminGetCapture no `guide` key for a client without guide (Deoleo snapshot), present for Bajaj with capture month;

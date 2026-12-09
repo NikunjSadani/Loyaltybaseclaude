@@ -7,6 +7,7 @@ import {
   IsObject,
   IsOptional,
   IsString,
+  Max,
   MaxLength,
   Min,
   ValidateIf,
@@ -89,11 +90,23 @@ export class CreateGuideCampaignDto {
   @IsOptional()
   @IsObject()
   images?: Record<string, unknown>;
+
+  /**
+   * D5a "Can replace": the photo slot (1-based) the campaign POSM can be photographed instead of; null = any photo.
+   * Absent on create = Photo 1. The service checks it against the guide's photo slot count.
+   */
+  @IsOptional()
+  @ValidateIf((_o, v) => v !== null)
+  @IsInt()
+  @Min(1)
+  @Max(99)
+  replaceSlot?: number | null;
 }
 
 /**
  * PUT /guide/campaigns/:id — every field optional (a field left out keeps its stored value).
- * Once a campaign has started only `endMonth` (>= current month) may change, or `endNow: true`.
+ * Once a campaign has started only `endMonth` (>= current month) and `replaceSlot` (display only, D5a) may change,
+ * or `endNow: true`.
  */
 export class UpdateGuideCampaignDto {
   @IsOptional()
@@ -135,6 +148,17 @@ export class UpdateGuideCampaignDto {
   @IsOptional()
   @IsObject()
   images?: Record<string, unknown>;
+
+  /**
+   * D5a "Can replace": the photo slot (1-based) the campaign POSM can be photographed instead of; null = any photo.
+   * Absent = unchanged. Editable even after the campaign started (display only). The service checks it against the guide's photo slot count.
+   */
+  @IsOptional()
+  @ValidateIf((_o, v) => v !== null)
+  @IsInt()
+  @Min(1)
+  @Max(99)
+  replaceSlot?: number | null;
 
   /** "End now": endMonth = current IST month — still shown this month, stops from next month. */
   @IsOptional()

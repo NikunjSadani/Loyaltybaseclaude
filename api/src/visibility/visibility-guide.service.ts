@@ -29,6 +29,7 @@ import {
   DEFAULT_GUIDE_POSM_TYPES,
   GUIDE_CONFLICT_MESSAGE,
   GUIDE_CURRENT_MONTH_NEEDS_COPY,
+  GUIDE_MAX_PHOTO_SLOTS,
   GUIDE_SWITCH_GIFSY_ONLY,
   GuideAuditEntityType,
   GuideCampaign,
@@ -94,9 +95,26 @@ type CampaignRow = {
   states: Prisma.JsonValue;
   subPrograms: Prisma.JsonValue;
   images: Prisma.JsonValue;
+  replaceSlot: number | null;
   archivedAt: Date | null;
   updatedAt: Date;
 };
+
+/**
+ * D5a — the guide's photo slot count: the largest programme-rule photoCount over the given grids; GUIDE_MAX_PHOTO_SLOTS
+ * when no grid has a rule yet (a campaign can be prepared before the guide's rules exist).
+ */
+export function guidePhotoSlotCount(grids: unknown[]): number {
+  let max = 0;
+  for (const g of grids) {
+    const rules = g && typeof g === 'object' ? (g as { programmeRules?: unknown }).programmeRules : undefined;
+    for (const r of Array.isArray(rules) ? rules : []) {
+      const n = (r as { photoCount?: unknown })?.photoCount;
+      if (typeof n === 'number' && Number.isInteger(n) && n > max) max = n;
+    }
+  }
+  return max > 0 ? Math.min(max, GUIDE_MAX_PHOTO_SLOTS) : GUIDE_MAX_PHOTO_SLOTS;
+}
 
 function campaignInput(c: CampaignRow): GuideCampaignInput {
   return {
@@ -109,6 +127,7 @@ function campaignInput(c: CampaignRow): GuideCampaignInput {
     states: stringList(c.states),
     subPrograms: stringList(c.subPrograms),
     images: imageMap(c.images),
+    replaceSlot: c.replaceSlot ?? null,
     archivedAt: c.archivedAt,
   };
 }
@@ -405,6 +424,7 @@ export class VisibilityGuideService {
       states: stringList(c.states),
       subPrograms: stringList(c.subPrograms),
       images: imageMap(c.images),
+      replaceSlot: c.replaceSlot ?? null,
       archivedAt: c.archivedAt ? c.archivedAt.toISOString() : null,
       started: c.startMonth <= current,
       updatedAt: c.updatedAt.toISOString(),
@@ -430,7 +450,7 @@ export class VisibilityGuideService {
       this.prisma.visibilityGuide.findUnique({ where: { clientId } }),
       this.prisma.visibilityGuideVersion.findMany({
         where: { clientId },
-        select: { id: true, validFromMonth: true, updatedAt: true, updatedById: true },
+        select: { id: true, validFromMonth: true, updatedAt: true, updatedById: true, grid: true },
         orderBy: { validFromMonth: 'asc' },
       }),
       this.prisma.visibilityGuideCampaign.findMany({
@@ -445,6 +465,7 @@ export class VisibilityGuideService {
       updatedAt: guide ? guide.updatedAt.toISOString() : null,
       versions: versions.map((v) => this.versionSummary(v, names, current)),
       campaigns: campaigns.map((c) => this.campaignOut(c, current)),
+      photoSlots: guidePhotoSlotCount(versions.map((v) => v.grid)),
     };
   }
 
@@ -683,12 +704,34 @@ export class VisibilityGuideService {
     if (end < start) throw new BadRequestException('The end month must be the same as or after the start month.');
   }
 
+  /** D5a — this client's guide photo slot count (see guidePhotoSlotCount). */
+  private async photoSlotCount(clientId: string): Promise<number> {
+    const versions = await this.prisma.visibilityGuideVersion.findMany({ where: { clientId }, select: { grid: true } });
+    return guidePhotoSlotCount(versions.map((v) => v.grid));
+  }
+
+  /** D5a — "Can replace": null (any photo) or a whole number 1..<the guide's photo slots>. */
+  private async checkReplaceSlot(clientId: string, v: number | null): Promise<number | null> {
+    if (v === null) return null;
+    const slots = await this.photoSlotCount(clientId);
+    if (!Number.isInteger(v) || v < 1 || v > slots) {
+      throw new BadRequestException(
+        slots === 1
+          ? 'This guide has 1 photo — the campaign can replace Photo 1 or any photo.'
+          : `This guide has ${slots} photos — the campaign can replace Photo 1 to Photo ${slots}, or any photo.`,
+      );
+    }
+    return v;
+  }
+
   async createCampaign(user: JwtPayload, dto: CreateGuideCampaignDto): Promise<GuideCampaign> {
     const clientId = await this.assertAccess(user);
     const current = this.currentMonth();
     this.checkCampaignText(dto.name, dto.brandLabel, dto.brandCode);
     this.checkFutureSpan(dto.startMonth, dto.endMonth, current);
     const images = this.checkCampaignImages(clientId, dto.images);
+    // D5a: absent = Photo 1 (the owner's default for a new campaign); null = any photo.
+    const replaceSlot = await this.checkReplaceSlot(clientId, dto.replaceSlot === undefined ? 1 : dto.replaceSlot);
     const data = {
       name: dto.name.trim(),
       brandCode: dto.brandCode ? dto.brandCode : null,
@@ -698,6 +741,7 @@ export class VisibilityGuideService {
       states: cleanValues(dto.states),
       subPrograms: cleanValues(dto.subPrograms),
       images,
+      replaceSlot,
     };
     const row = await this.prisma.$transaction(async (tx) => {
       const c = await tx.visibilityGuideCampaign.create({
@@ -712,7 +756,8 @@ export class VisibilityGuideService {
 
   /**
    * PUT /campaigns/:id. Not started (startMonth > current): any field. Started: only `endMonth` (>= current
-   * month) or `endNow`. Ended (endMonth < current) or archived: read-only.
+   * month), `replaceSlot` (D5a — display only, so the owner can correct a live campaign) or `endNow`.
+   * Ended (endMonth < current) or archived: read-only.
    * End now = endMonth := current IST month — the campaign still shows for the rest of THIS month (reps were
    * already told; reviewers of this month's captures still see it) and stops from next month. A campaign that
    * has not started yet is deleted instead (DELETE), never "ended".
@@ -729,6 +774,12 @@ export class VisibilityGuideService {
         `This campaign ended in ${formatGuideMonth(existing.endMonth)} — past months are locked.`,
       );
     }
+
+    // D5a: a CHANGED "Can replace" is validated against the guide's photo slots (an unchanged one is kept as stored).
+    const replaceSlotData: { replaceSlot?: number | null } =
+      dto.replaceSlot === undefined || dto.replaceSlot === existing.replaceSlot
+        ? {}
+        : { replaceSlot: await this.checkReplaceSlot(clientId, dto.replaceSlot) };
 
     let data: Prisma.VisibilityGuideCampaignUpdateManyMutationInput;
     if (dto.endNow) {
@@ -749,11 +800,11 @@ export class VisibilityGuideService {
         .filter((k) => changed(k, existing[k]));
       if (locked.length > 0) {
         throw new BadRequestException(
-          `This campaign has started — only its end month can change (tried to change: ${locked.join(', ')}).`,
+          `This campaign has started — only its end month and the photo it can replace can change (tried to change: ${locked.join(', ')}).`,
         );
       }
       if (dto.endMonth === undefined) {
-        data = {};
+        data = { ...replaceSlotData };
       } else {
         if (!isGuideMonth(dto.endMonth)) throw new BadRequestException('Months must be YYYY-MM.');
         if (dto.endMonth < current) {
@@ -761,7 +812,7 @@ export class VisibilityGuideService {
             `The end month can be ${formatGuideMonth(current)} at the earliest — use "End now" to stop it this month.`,
           );
         }
-        data = { endMonth: dto.endMonth };
+        data = { endMonth: dto.endMonth, ...replaceSlotData };
       }
     } else {
       const name = dto.name ?? existing.name;
@@ -780,6 +831,7 @@ export class VisibilityGuideService {
         ...(dto.states !== undefined ? { states: cleanValues(dto.states) } : {}),
         ...(dto.subPrograms !== undefined ? { subPrograms: cleanValues(dto.subPrograms) } : {}),
         ...(dto.images !== undefined ? { images: this.checkCampaignImages(clientId, dto.images) } : {}),
+        ...replaceSlotData,
       };
     }
 

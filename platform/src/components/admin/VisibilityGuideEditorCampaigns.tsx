@@ -3,9 +3,10 @@
 /**
  * Campaigns card of the Visibility GUIDE editor (VISIBILITY-GUIDE-DESIGN.md D5 / §2 locks).
  * A campaign is an optional extra POSM with a start/end month and a state / sub-programme filter (empty = all),
- * shown to reps and reviewers as an ALTERNATIVE to any expected photo ("Either … OR …").
+ * shown to reps and reviewers as an ALTERNATIVE ("Either … OR …") to the ONE photo its "Can replace" setting names
+ * (Photo 1 / Photo 2 / Any photo — D5a; new campaigns default to Photo 1).
  * Locks (server-enforced; mirrored here): before it starts → full edit + delete; once started → only the end month
- * (≥ current month) or "End now".
+ * (≥ current month), "Can replace" (display only — D5a) or "End now".
  */
 
 import React, { useEffect, useState } from 'react';
@@ -13,6 +14,7 @@ import { AlertTriangle, Plus } from 'lucide-react';
 import type { ApiResponse } from '@/lib/api-client';
 import { ScopeMultiSelect } from '@/components/admin/scope-multi-select';
 import { GUIDE_CONFLICT_MESSAGE } from '@/lib/visibility-guide-types';
+import { campaignReplaceTarget } from '@/components/visibility/GuideExpectation';
 import { PendingValues } from './VisibilityGuideEditorGrid';
 import {
   campaignOverlaps,
@@ -37,11 +39,20 @@ import {
 const CAMPAIGN_POSM: GuidePosmCode[] = ['WINDOW', 'SELF_TALKER'];
 
 function emptyDraft(currentMonth: string): GuideCampaignInput {
-  return { name: '', brandCode: null, brandLabel: '', startMonth: currentMonth, endMonth: currentMonth, states: [], subPrograms: [], images: {} };
+  // D5a: a new campaign can replace Photo 1 by default (owner 2026-12-09).
+  return { name: '', brandCode: null, brandLabel: '', startMonth: currentMonth, endMonth: currentMonth, states: [], subPrograms: [], images: {}, replaceSlot: 1 };
 }
 
-function draftErrors(d: GuideCampaignInput, currentMonth: string, started: boolean): string[] {
+/** D5a — "Can replace" option value: '1'..'n' or 'any' (null). */
+function replaceSlotValue(v: number | null | undefined): string {
+  return typeof v === 'number' && v >= 1 ? String(v) : 'any';
+}
+
+function draftErrors(d: GuideCampaignInput, currentMonth: string, started: boolean, photoSlots: number): string[] {
   const e: string[] = [];
+  if (typeof d.replaceSlot === 'number' && d.replaceSlot > photoSlots) {
+    e.push(`This guide has ${photoSlots === 1 ? '1 photo' : `${photoSlots} photos`} — pick a photo it has, or Any photo.`);
+  }
   if (!started) {
     if (!d.name.trim()) e.push('Give the campaign a name.');
     if (!d.brandLabel.trim()) e.push('Say which brand the campaign POSM shows.');
@@ -57,11 +68,13 @@ function draftErrors(d: GuideCampaignInput, currentMonth: string, started: boole
 }
 
 function CampaignForm({
-  initial, started, currentMonth, brands, posmTypes, outletValues, outletValuesPending, busy, onSave, onCancel, onDirtyChange,
+  initial, started, currentMonth, brands, posmTypes, photoSlots, outletValues, outletValuesPending, busy, onSave, onCancel, onDirtyChange,
 }: {
   initial: GuideCampaignInput;
   started: boolean;
   currentMonth: string;
+  /** D5a: the guide's photo slot count — the "Can replace" choices are Photo 1..n + Any photo. */
+  photoSlots: number;
   brands: GuideBrand[];
   posmTypes: GuidePosmType[];
   outletValues: GuideOutletValues | null;
@@ -76,7 +89,12 @@ function CampaignForm({
   const [tried, setTried] = useState(false);
   /** Image uploads in flight — Save waits for them (their keys land in the draft when they finish). */
   const [uploads, setUploads] = useState(0);
-  const errors = draftErrors(d, currentMonth, started);
+  const errors = draftErrors(d, currentMonth, started, photoSlots);
+  // A stored slot beyond today's slot count still shows (as itself) so the admin sees and fixes it.
+  const slotOptions = Array.from(
+    { length: Math.max(photoSlots, typeof d.replaceSlot === 'number' ? d.replaceSlot : 0) },
+    (_, i) => i + 1,
+  );
   const id = React.useId();
   // Functional updates of the LATEST draft — an upload finishing while the admin types never loses either change.
   const set = (p: Partial<GuideCampaignInput> | ((x: GuideCampaignInput) => Partial<GuideCampaignInput>)) =>
@@ -92,7 +110,7 @@ function CampaignForm({
   return (
     <form
       className="rounded-lg border border-gray-200 p-3 space-y-3"
-      aria-label={started ? 'Change campaign end month' : 'Campaign details'}
+      aria-label={started ? 'Change campaign end month or photo' : 'Campaign details'}
       onSubmit={(e) => {
         e.preventDefault();
         if (uploads > 0) return;
@@ -101,7 +119,9 @@ function CampaignForm({
       }}
     >
       {started && (
-        <p className="text-xs text-gray-600">This campaign has started — only its end month can change.</p>
+        <p className="text-xs text-gray-600">
+          This campaign has started — only its end month and the photo it can replace can change.
+        </p>
       )}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
         <div className="min-w-0">
@@ -123,6 +143,17 @@ function CampaignForm({
           <input id={`${id}-end`} type="month" className={inputCls} value={d.endMonth} min={d.startMonth > currentMonth ? d.startMonth : currentMonth}
             onChange={(e) => set({ endMonth: e.target.value })} />
         </div>
+      </div>
+      <div className="max-w-xs">
+        <label htmlFor={`${id}-replaceSlot`} className="block text-[11px] font-medium text-gray-600">Can replace</label>
+        <select id={`${id}-replaceSlot`} className={inputCls} value={replaceSlotValue(d.replaceSlot)}
+          onChange={(e) => set({ replaceSlot: e.target.value === 'any' ? null : Number(e.target.value) })}>
+          {slotOptions.map((n) => <option key={n} value={String(n)}>Photo {n}</option>)}
+          <option value="any">Any photo</option>
+        </select>
+        <p className="mt-0.5 text-[11px] text-gray-500">
+          Reps and reviewers see the campaign POSM as an alternative to {campaignReplaceTarget(d.replaceSlot)} only.
+        </p>
       </div>
       {!started && (
         <>
@@ -192,10 +223,12 @@ function CampaignForm({
 }
 
 export function VisibilityGuideEditorCampaigns({
-  campaigns, currentMonth, brands, posmTypes, outletValues, outletValuesPending, onChanged, onDirtyChange,
+  campaigns, currentMonth, brands, posmTypes, photoSlots, outletValues, outletValuesPending, onChanged, onDirtyChange,
 }: {
   campaigns: GuideCampaign[];
   currentMonth: string;
+  /** D5a: the guide's photo slot count (GET / → photoSlots). */
+  photoSlots: number;
   /** Brands of the selected version (for the optional brand link). */
   brands: GuideBrand[];
   posmTypes: GuidePosmType[];
@@ -241,7 +274,7 @@ export function VisibilityGuideEditorCampaigns({
     <GuideCard
       title="Campaigns"
       testId="guide-campaigns"
-      subtitle="Optional extra POSM for a few months. Reps and reviewers see it as an alternative to any expected photo (“Either … OR …”)."
+      subtitle="Optional extra POSM for a few months. Reps and reviewers see it as an alternative (“Either … OR …”) to the photo it can replace — Photo 1, Photo 2 or any photo."
       actions={editing === null && (
         <button type="button" className={btnCls} onClick={() => setEditing('new')}><Plus className="w-3.5 h-3.5" aria-hidden /> Add campaign</button>
       )}
@@ -258,7 +291,7 @@ export function VisibilityGuideEditorCampaigns({
       {error && <ErrorLine message={error} testId="guide-campaign-error" />}
       {editing === 'new' && (
         <CampaignForm initial={emptyDraft(currentMonth)} started={false} currentMonth={currentMonth} brands={brands}
-          posmTypes={posmTypes} outletValues={outletValues} outletValuesPending={outletValuesPending} busy={busy}
+          posmTypes={posmTypes} photoSlots={photoSlots} outletValues={outletValues} outletValuesPending={outletValuesPending} busy={busy}
           onDirtyChange={onDirtyChange}
           onCancel={() => setEditing(null)}
           onSave={(d) => void run(() => visibilityGuideApi.createCampaign({ ...d, name: d.name.trim(), brandLabel: d.brandLabel.trim() }), () => setEditing(null))} />
@@ -272,14 +305,14 @@ export function VisibilityGuideEditorCampaigns({
             return (
               <li key={c.id}>
                 <CampaignForm
-                  initial={{ name: c.name, brandCode: c.brandCode, brandLabel: c.brandLabel, startMonth: c.startMonth, endMonth: c.endMonth, states: c.states, subPrograms: c.subPrograms, images: c.images }}
-                  started={c.started} currentMonth={currentMonth} brands={brands} posmTypes={posmTypes} outletValues={outletValues} outletValuesPending={outletValuesPending} busy={busy}
+                  initial={{ name: c.name, brandCode: c.brandCode, brandLabel: c.brandLabel, startMonth: c.startMonth, endMonth: c.endMonth, states: c.states, subPrograms: c.subPrograms, images: c.images, replaceSlot: c.replaceSlot ?? null }}
+                  started={c.started} currentMonth={currentMonth} brands={brands} posmTypes={posmTypes} photoSlots={photoSlots} outletValues={outletValues} outletValuesPending={outletValuesPending} busy={busy}
                   onDirtyChange={onDirtyChange}
                   onCancel={() => setEditing(null)}
                   onSave={(d) =>
                     void run(
                       () => visibilityGuideApi.updateCampaign(c.id, c.started
-                        ? { endMonth: d.endMonth, expectedUpdatedAt: c.updatedAt }
+                        ? { endMonth: d.endMonth, replaceSlot: d.replaceSlot ?? null, expectedUpdatedAt: c.updatedAt }
                         : { ...d, name: d.name.trim(), brandLabel: d.brandLabel.trim(), expectedUpdatedAt: c.updatedAt }),
                       () => setEditing(null),
                     )
@@ -302,11 +335,14 @@ export function VisibilityGuideEditorCampaigns({
                     {monthLabel(c.startMonth)} – {monthLabel(c.endMonth)} · {c.states.length ? c.states.join(', ') : 'All states'} ·{' '}
                     {c.subPrograms.length ? c.subPrograms.join(', ') : 'All sub-programmes'}
                   </p>
+                  <p className="text-xs text-gray-600" data-testid={`guide-campaign-${c.id}-replace`}>
+                    Can replace: <span className="font-medium text-gray-800">{campaignReplaceTarget(c.replaceSlot)}</span>
+                  </p>
                 </div>
                 {!ended && (
                   <div className="flex flex-wrap gap-2">
                     <button type="button" className={btnCls} disabled={busy || editing !== null} onClick={() => setEditing(c.id)}>
-                      {c.started ? 'Change end month' : 'Edit'}
+                      {c.started ? 'Change end month or photo' : 'Edit'}
                     </button>
                     {c.started ? (
                       // U-F9: ending in the current month is what End now does — nothing to do when it already ends now.

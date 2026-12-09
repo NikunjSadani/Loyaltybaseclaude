@@ -5,6 +5,8 @@
  * VCFG1: each CAMERA field mapped by fieldId shows its "Expected: …" line after the instruction / sample
  * VCFG2: no guide → no expected line (every other client unchanged)
  * VCFG3: partial re-capture — the flagged photo still shows its expected line
+ * VCFG4 (D5a/D2a): a "Photo 1" campaign → "OR: <campaign>" + its image on the Photo 1 field ONLY (nothing lost from
+ *        the removed top card); an "any photo" campaign → on both fields
  */
 import React from 'react';
 import { render, screen, within } from '@testing-library/react';
@@ -71,5 +73,21 @@ describe('VCFG — capture form guide lines', () => {
     expect(screen.getByTestId('guide-photo-np9d0cc')).toHaveTextContent('Self Talker — CNO Blue');
     // The carried-forward (not re-shot) photo shows no camera, so no expected line either.
     expect(screen.queryByTestId('guide-photo-wtk11hn')).not.toBeInTheDocument();
+  });
+
+  it('VCFG4 (D5a/D2a): a Photo-1 campaign shows on the Photo 1 field only (text + image); "any photo" on both', () => {
+    const camp = { campaignId: 'c1', name: 'ADHO Abhyanga Snan', posmLabel: 'Self Talker', brandName: 'ADHO', imageKey: 'visibility-media/c1/guide/2026-12/camp.jpg' };
+    const photo1: GuideResolution = { ...GUIDE, slots: GUIDE.slots.map((s) => ({ ...s, alternatives: s.slot === 1 ? [{ ...camp, replaceSlot: 1 }] : [] })) };
+    const { unmount } = render(<VisibilityCaptureForm schema={SCHEMA} onSubmit={vi.fn()} guide={photo1} />);
+    const l1 = screen.getByTestId('guide-photo-wtk11hn');
+    expect(l1).toHaveTextContent(/Expected:\s*Self Talker — ADHO\s*OR:\s*ADHO Abhyanga Snan: Self Talker — ADHO/);
+    expect(within(l1).getByRole('button', { name: 'View reference image: ADHO Abhyanga Snan: Self Talker — ADHO — reference' })).toBeInTheDocument();
+    expect(screen.getByTestId('guide-photo-np9d0cc')).not.toHaveTextContent('Abhyanga');
+    expect(screen.queryByText('What to photograph this month')).not.toBeInTheDocument();
+    unmount();
+    const any: GuideResolution = { ...GUIDE, slots: GUIDE.slots.map((s) => ({ ...s, alternatives: [{ ...camp, replaceSlot: null }] })) };
+    render(<VisibilityCaptureForm schema={SCHEMA} onSubmit={vi.fn()} guide={any} />);
+    expect(screen.getByTestId('guide-photo-wtk11hn')).toHaveTextContent('OR:');
+    expect(screen.getByTestId('guide-photo-np9d0cc')).toHaveTextContent(/OR:\s*ADHO Abhyanga Snan/);
   });
 });
