@@ -114,8 +114,9 @@ describe('VISQG — guide in the review dialog', () => {
     const strip = within(header).getByTestId('guide-strip');
     // Sits after the Program / State chips.
     expect(within(header).getByTestId('capture-review-program').compareDocumentPosition(strip) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    // One row per photo (audit 6): "Photo 1: …", "Photo 2: …".
-    expect(within(strip).getByTestId('guide-expected')).toHaveTextContent(/Photo 1:\s*Self Talker — ADHO.*Photo 2:\s*Self Talker — CNO Blue/);
+    // Audit r2 #9: the strip is a compact TEXT summary (no thumbnails); each photo card has the full line + image.
+    expect(within(strip).getByTestId('guide-expected')).toHaveTextContent(/Expected:\s*Photo 1 Self Talker — ADHO · Photo 2 Self Talker — CNO Blue/);
+    expect(within(strip).queryAllByRole('button')).toHaveLength(0);
     const c1 = screen.getByTestId('photo-card-wtk11hn');
     const c2 = screen.getByTestId('photo-card-np9d0cc');
     expect(within(c1).getByTestId('guide-photo-wtk11hn')).toHaveTextContent('Self Talker — ADHO');
@@ -129,8 +130,8 @@ describe('VISQG — guide in the review dialog', () => {
     const img = await screen.findByTestId('photo-img-wtk11hn');
     expect(img.className).toMatch(/sm:h-\[var\(--guide-photo-h\)\]/);
     expect(img.className).toMatch(/min-h-\[10rem\]/);
-    // estimate: strip 0.5 + one row per photo (2 × 3 rem) + per-photo line 3 rem = 9.5 rem = 152 px off the 23 rem chrome.
-    expect(img.style.getPropertyValue('--guide-photo-h')).toBe('calc(90vh - 23rem - 152px)');
+    // estimate: strip 0.5 + one-line summary 1.25 + per-photo line 3 rem = 4.75 rem = 76 px off the 23 rem chrome.
+    expect(img.style.getPropertyValue('--guide-photo-h')).toBe('calc(90vh - 23rem - 76px)');
   });
 
   it('VISQG3b: once laid out, the MEASURED strip + tallest per-photo line height is used', async () => {
@@ -176,8 +177,9 @@ describe('VISQG — guide in the review dialog', () => {
   it('VISQG5: Escape in the image viewer closes only the viewer', async () => {
     getCapture.mockResolvedValue({ success: true, data: { capture: { ...DETAIL, guide: GUIDE } } });
     await openReview();
-    const strip = await screen.findByTestId('guide-strip');
-    fireEvent.click(within(strip).getByTestId('guide-expected-1-thumb'));
+    // The thumbnail lives on the photo card's own guide line (the strip is text only — audit r2 #9).
+    const card = await screen.findByTestId('photo-card-wtk11hn');
+    fireEvent.click(within(card).getByTestId('guide-photo-wtk11hn-expected-thumb'));
     const viewer = await screen.findByRole('dialog', { name: /Reference image/ });
     fireEvent.keyDown(within(viewer).getByRole('button', { name: /close/i }), { key: 'Escape' });
     await waitFor(() => expect(screen.queryByTestId('guide-image-viewer')).not.toBeInTheDocument());

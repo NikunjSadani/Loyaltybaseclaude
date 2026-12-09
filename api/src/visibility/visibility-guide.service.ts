@@ -781,13 +781,9 @@ export class VisibilityGuideService {
         ? {}
         : { replaceSlot: await this.checkReplaceSlot(clientId, dto.replaceSlot) };
 
-    let data: Prisma.VisibilityGuideCampaignUpdateManyMutationInput;
-    if (dto.endNow) {
-      if (!started) throw new BadRequestException('This campaign has not started yet — delete it instead of ending it.');
-      // Keeps the CURRENT month (reps were already told; this month's captures are reviewed against it) and stops
-      // from next month. started ⇒ startMonth <= current, so endMonth never precedes startMonth.
-      data = { endMonth: current, ...replaceSlotData }; // audit item 5: both saved in one request
-    } else if (started) {
+    // A started campaign: only endMonth / replaceSlot (/ End now) may change — a changed locked field is refused, with or
+    // without End now (audit r2 #11: End now never silently ignores other edits).
+    if (started) {
       const changed = (k: keyof UpdateGuideCampaignDto, stored: unknown) => {
         const v = dto[k];
         if (v === undefined) return false;
@@ -803,6 +799,15 @@ export class VisibilityGuideService {
           `This campaign has started — only its end month and the photo it can replace can change (tried to change: ${locked.join(', ')}).`,
         );
       }
+    }
+
+    let data: Prisma.VisibilityGuideCampaignUpdateManyMutationInput;
+    if (dto.endNow) {
+      if (!started) throw new BadRequestException('This campaign has not started yet — delete it instead of ending it.');
+      // Keeps the CURRENT month (reps were already told; this month's captures are reviewed against it) and stops
+      // from next month. started ⇒ startMonth <= current, so endMonth never precedes startMonth.
+      data = { endMonth: current, ...replaceSlotData }; // audit item 5: both saved in one request
+    } else if (started) {
       if (dto.endMonth === undefined) {
         data = { ...replaceSlotData };
       } else {

@@ -596,6 +596,13 @@ describe('VisibilityGuideService', () => {
       expect(c).toMatchObject({ endMonth: CUR, replaceSlot: 1 });
     });
 
+    it('update (audit r2 #11): End now + a change to a locked field → the same "tried to change" 400, nothing written', async () => {
+      db.visibilityGuideCampaign.findFirst.mockResolvedValue(campaignRow({ startMonth: PREV, endMonth: LATER }));
+      await expect(svc.updateCampaign(gifsy, 'c1', { endNow: true, name: 'Renamed', expectedUpdatedAt: STAMP.toISOString() }))
+        .rejects.toThrow('This campaign has started — only its end month and the photo it can replace can change (tried to change: name).');
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+
     it('update: replaceSlot unchanged is not re-validated (kept even if the guide later shrank)', async () => {
       const row = campaignRow({ startMonth: PREV, replaceSlot: 2 });
       db.visibilityGuideCampaign.findFirst.mockResolvedValue(row);
