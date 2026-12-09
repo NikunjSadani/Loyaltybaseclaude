@@ -306,12 +306,12 @@ describe('needsAttention', () => {
     const t = quietTenant('bajaj', 'Bajaj');
     t.points = ok({ credited: 0, redeemed: 463476, redemptionRefunds: 48201, expired: 0, negativeWallets: 0 });
     const html = buildDailyOpsDigest(input([t])).html;
-    expect(html).toContain('refunded (failed/cancelled redemptions)');
+    expect(html).toContain('refunded (failed / cancelled / returned redemptions)');
     expect(html).toContain('48,201');
     t.points = ok({ credited: 0, redeemed: 0, redemptionRefunds: 10, expired: 0, negativeWallets: 0 });
     expect(buildDailyOpsDigest(input([t])).html).toContain('data-section="Points"'); // a refund-only day is not "quiet"
     t.points = ok({ credited: 0, redeemed: 5, expired: 0, negativeWallets: 0 });
-    expect(buildDailyOpsDigest(input([t])).html).not.toContain('refunded (failed/cancelled redemptions)');
+    expect(buildDailyOpsDigest(input([t])).html).not.toContain('refunded (failed / cancelled / returned redemptions)');
   });
 
   it('reversal readiness renders the Points section even when nothing else moved (never an empty-looking tenant)', () => {

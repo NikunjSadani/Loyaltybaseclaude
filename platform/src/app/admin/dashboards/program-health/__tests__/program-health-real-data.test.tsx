@@ -185,6 +185,24 @@ describe('Admin Program Health Dashboard — real data', () => {
       expect(card).toHaveTextContent('1,000 deducted − 300 refunded (4 orders: 2 failed, 1 cancelled, 1 other)');
     });
 
+    it('refunds the API could not net are said out loud, never hidden (audit fix 2026-12-09)', async () => {
+      const card = await renderWith({
+        redeemed: 900, redeemedGross: 1000, refunded: 100, refundedOrders: 1, refundedOrdersByStatus: { FAILED: 1 },
+        refundsNotNetted: { count: 2, points: 85 },
+      });
+      expect(card).toHaveTextContent(
+        '1,000 deducted − 100 refunded (1 failed order) · 85 more refunded (2 refunds) not subtracted — no matching deduction record',
+      );
+    });
+
+    it('zero not-netted refunds → no "not subtracted" part', async () => {
+      const zero = await renderWith({
+        redeemed: 500, redeemedGross: 500, refunded: 0, refundedOrders: 0, refundedOrdersByStatus: {}, refundsNotNetted: { count: 0, points: 0 },
+      });
+      expect(zero).toHaveTextContent('points deducted for redemptions');
+      expect(zero).not.toHaveTextContent('not subtracted');
+    });
+
     it('no refunds → no refund part; an older API (no breakdown) keeps the old sub', async () => {
       const none = await renderWith({ redeemed: 500, redeemedGross: 500, refunded: 0, refundedOrders: 0, refundedOrdersByStatus: {} });
       expect(none).toHaveTextContent('points deducted for redemptions');

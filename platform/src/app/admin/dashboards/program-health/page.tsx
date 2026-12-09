@@ -85,11 +85,13 @@ interface ProgramHealthData {
     redeemed: number;
     /** Σ REDEEM deductions in the period. Older API: absent. */
     redeemedGross?: number;
-    /** Points refunded for the period's redemption orders (failed / cancelled / returned). Older API: absent. */
+    /** Points refunded whose deduction is dated in the period (failed / cancelled / returned orders). Older API: absent. */
     refunded?: number;
     refundedOrders?: number;
     /** Distinct refunded orders by CURRENT status (FAILED / CANCELLED / RETURNED; UNKNOWN = order not found). */
     refundedOrdersByStatus?: Record<string, number>;
+    /** Refunds in the period NOT subtracted (no deduction record / no order reference / above the deduction). */
+    refundsNotNetted?: { count: number; points: number };
     outstandingLiabilityPoints: number;
     outstandingLiabilityRupees: number;
     /** Owner D1/D2 (2026-11-19): Σ |negative balances| + how many wallets — reported separately, never netted. */
@@ -147,7 +149,17 @@ const REFUND_STATUS_WORD: Record<string, string> = { FAILED: 'failed', CANCELLED
  */
 function redeemedSubLine(pe: ProgramHealthData['pointsEconomy']): string {
   if (pe.redeemedGross === undefined || pe.refunded === undefined) return 'REDEEM points';
-  if (pe.refunded === 0) return 'points deducted for redemptions';
+  // Refunds the API could not net against a deduction are said out loud, never hidden (audit fix 2026-12-09).
+  const nn = pe.refundsNotNetted;
+  const notNetted =
+    nn && nn.count > 0
+      ? ` · ${fmtInt(nn.points)} more refunded (${fmtInt(nn.count)} ${nn.count === 1 ? 'refund' : 'refunds'}) not subtracted — no matching deduction record`
+      : '';
+  return redeemedRefundPart(pe, pe.redeemedGross, pe.refunded) + notNetted;
+}
+
+function redeemedRefundPart(pe: ProgramHealthData['pointsEconomy'], gross: number, refunded: number): string {
+  if (refunded === 0) return 'points deducted for redemptions';
   const orders = pe.refundedOrders ?? 0;
   const by = pe.refundedOrdersByStatus ?? {};
   const words = new Map<string, number>();
@@ -165,7 +177,7 @@ function redeemedSubLine(pe: ProgramHealthData['pointsEconomy']): string {
   } else {
     detail = `${fmtInt(orders)} ${noun(orders)}`;
   }
-  return `${fmtInt(pe.redeemedGross)} deducted − ${fmtInt(pe.refunded)} refunded (${detail})`;
+  return `${fmtInt(gross)} deducted − ${fmtInt(refunded)} refunded (${detail})`;
 }
 
 function fmtTimestamp(iso: string): string {

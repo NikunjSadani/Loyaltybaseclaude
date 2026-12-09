@@ -165,8 +165,9 @@ Everything listed here on 2026-11-24 (delivery address on the fulfilment sheet e
    - **Program Health (optional)**: "Redeemed (period)" includes imported vendor burns; held balances are not in the
      liability. Offered: split the card / show held next to liability. *(2026-12-09, branch `feat/voucher-code-permission`,
      not yet pushed: "Redeemed" is now NET of redemption-order refunds, with a "deducted − refunded (N failed orders)"
-     sub-line — definition in `GO-LIVE-ISSUE-LIST.md` (dashboards row) + `program-health-dashboard.service.ts`.
-     Imported vendor burns are still inside the gross.)*
+     sub-line; each refund comes off the month of its DEDUCTION (OTP confirm), never the order's creation month, so
+     net ≥ 0 by construction; un-nettable refunds are shown as "not subtracted" — definition in `GO-LIVE-ISSUE-LIST.md`
+     (dashboards row) + `program-health-dashboard.service.ts`. Imported vendor burns are still inside the gross.)*
    - **Edge**: estimate only — needs screenshots of what client users see.
 3. **Bajaj TDS method — decide BEFORE the first live Bajaj credit payout.** With no `tdsPolicy` row Bajaj resolves to
    the default `{SEC_194C, GROSS_UP}` (`api/src/tenant/tenant-settings.service.ts`). Owner to confirm on Gifsy → TDS

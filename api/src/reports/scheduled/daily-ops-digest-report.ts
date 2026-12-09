@@ -780,7 +780,7 @@ function tenantSections(t: TenantDigest): string {
         metricLine('In window', [
           ['credited', intIN(p.credited)],
           ['redeemed', intIN(p.redeemed)],
-          ...(p.redemptionRefunds ? [['refunded (failed/cancelled redemptions)', intIN(p.redemptionRefunds)] as [string, string]] : []),
+          ...(p.redemptionRefunds ? [['refunded (failed / cancelled / returned redemptions)', intIN(p.redemptionRefunds)] as [string, string]] : []),
           ['expired', intIN(p.expired)],
           ...(p.deductedUploads ? [['points deducted (uploads)', intIN(p.deductedUploads)] as [string, string]] : []),
           ...(p.deductionsGivenBack ? [['given back', intIN(p.deductionsGivenBack)] as [string, string]] : []),

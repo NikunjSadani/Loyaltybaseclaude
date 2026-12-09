@@ -75,7 +75,7 @@ describe('ProgramHealthDashboardService — dashboard month', () => {
     expect(mockPrisma.outletSalesRecord.findMany.mock.calls[0][0].where).toEqual({ clientId: 'deoleo', month: m });
     expect(mockPrisma.redemptionOrder.findMany.mock.calls[0][0].where.createdAt).toEqual(range);
     expect(mockPrisma.redemptionOrder.groupBy.mock.calls[0][0].where.createdAt).toEqual(range);
-    // Redemption refunds: read from the month start onward (a month's orders can be refunded later); attributed by order month.
+    // Redemption refunds: read from the month start onward (a refund follows its deduction); attributed by DEDUCTION month.
     expect(mockPrisma.walletTransaction.findMany.mock.calls[0][0].where.createdAt).toEqual({ gte: start });
     expect(res.scope.period).toBe(m);
     expect(res.monthFilter).toEqual({ month: m, currentMonth: istMonthKey(new Date()) });

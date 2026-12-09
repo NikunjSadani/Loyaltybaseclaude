@@ -545,55 +545,207 @@ export class ProgramHealthDashboardService {
     // referenceType 'CREDIT_REVERSAL' (+ ledger sourceType 'CREDIT_FIELD'). So the WalletTransaction reference is the
     // one reliable marker; it is written on both the legacy and the sequenced (v2) wallet paths.
     //
-    // Which period a refund belongs to: the month the ORDER was created (not the month of the refund), so that for
-    // any month   NET redeemed = Σ REDEEM deductions − refunds of that month's orders   reconciles with "Redemptions
-    // by Mode" (completed orders created in the month; a refunded order has pointsDeducted 0 and a FAILED / CANCELLED
-    // / RETURNED status, so it is in neither). Consequence (stated on purpose): a refund in December of a November
-    // order lowers NOVEMBER's net, i.e. a past month's figure can drop after the fact. Residual differences that
-    // remain between the two cards, all genuine: (1) an order created just before a month boundary and confirmed
-    // (debited) just after it; (2) REDEEM ledger rows with no order (e.g. imported vendor burns); (3) a
-    // FAILED/CANCELLED/RETURNED order whose points were NOT refunded (issued-voucher block) — deducted, not completed.
-    // A refund whose order no longer exists in scope is attributed by the refund's own date (never dropped silently)
-    // and counted under status 'UNKNOWN'.
-    // Scale: refunds are rare events; a month reads only refunds dated on/after its start (a month's orders can only
-    // be refunded after they were created); the order lookup is chunked.
+    // Which period a refund belongs to (audit fix 2026-12-09, supersedes "the month the ORDER was created"): the month
+    // of the DEDUCTION it gives back. Points leave the wallet at OTP confirm (RewardsService → WalletService.debitRedeem
+    // → WalletTransaction DEBIT_REDEMPTION / referenceType 'REDEMPTION_ORDER' / referenceId <order id> + a PointsLedger
+    // REDEEM row), NOT at order creation — an order created 30 Nov and confirmed 2 Dec is in DECEMBER's gross, so its
+    // refund must come off December too. The rule, per refunded order:
+    //   1. its DEBIT_REDEMPTION transaction's linked REDEEM ledger row (WalletTransaction.pointsLedgerId — every
+    //      sequenced movement, and every legacy one once the wallet backfill paired it);
+    //   2. else the REDEEM ledger row on the same wallet whose notes equal the deduction's description
+    //      ("Redemption <orderNumber>" — debitRedeem writes the same text to both rows), i.e. an unpaired legacy debit;
+    //   The refund is NETTED in the month of THAT ledger row — the very row the gross above counts — for at most that
+    //   row's own points (one row is never used twice). Hence, for every month and for All time,
+    //     netted refunds ≤ Σ |matched REDEEM rows dated in the period| ≤ redeemedGross   ⇒   redeemed ≥ 0 STRUCTURALLY
+    //   (no clamp; REDEEM rows are debits — a non-negative REDEEM row is never accepted as a match).
+    //   3. NOT NETTED, but reported (owner rule: no silent pass-through) in `refundsNotNetted`:
+    //      · noDeductionRecord — no REDEEM ledger row could be tied to the order (only pre-ledger / imported data); shown
+    //        in the month of the debit transaction if one exists, else the order's creation month, else the refund's own
+    //        date. Netting it could subtract points the period's gross never counted (→ a negative month).
+    //      · noOrderReference — a CREDIT_REVERSAL / REDEMPTION_ORDER with a NULL referenceId; shown by its own date.
+    //      · exceedsDeduction — the part of an order's refunds above its matched deduction (should never happen: every
+    //        refund path claims pointsDeducted > 0 → 0 once).
+    // Consequences, stated on purpose: a refund in December of a November-confirmed deduction lowers NOVEMBER's net
+    // (a past month can drop after the fact). Residual differences vs "Redemptions by Mode" (completed orders by
+    // creation month), all genuine: an order created in one month and confirmed in the next; REDEEM rows with no order
+    // (imported vendor burns); FAILED/CANCELLED/RETURNED orders whose points were NOT refunded (issued-voucher block).
+    // refundedOrdersByStatus counts the netted orders by CURRENT status ('UNKNOWN' = the order row is gone).
+    // Scale: refunds are rare; a month reads only refunds dated on/after its start (a refund follows its deduction);
+    // every per-order lookup is chunked.
+    const walletScope = { partner: { user: { clientId }, ...partnerScope } };
     const refundTxs =
       (await this.prisma.walletTransaction.findMany({
         where: {
-          wallet: { partner: { user: { clientId }, ...partnerScope } },
+          wallet: walletScope,
           transactionType: 'CREDIT_REVERSAL',
           referenceType: 'REDEMPTION_ORDER',
-          referenceId: { not: null },
           ...(periodRange ? { createdAt: { gte: periodRange.gte } } : {}),
         },
-        select: { referenceId: true, points: true, createdAt: true },
+        select: { referenceId: true, walletId: true, points: true, createdAt: true },
       })) ?? [];
+    const inPeriod = (d: Date) => !periodRange || (d >= periodRange.gte && d < periodRange.lt);
     let refunded = 0;
-    const refundedOrderStatus = new Map<string, string>(); // orderId → status (distinct orders)
-    if (refundTxs.length > 0) {
-      const ids = [...new Set(refundTxs.map((r) => r.referenceId!))];
-      const orderById = new Map<string, { status: string; createdAt: Date }>();
-      const CHUNK = 5000;
-      for (let i = 0; i < ids.length; i += CHUNK) {
-        const rows =
-          (await this.prisma.redemptionOrder.findMany({
-            where: { ...redemptionTenant, id: { in: ids.slice(i, i + CHUNK) } },
-            select: { id: true, status: true, createdAt: true },
-          })) ?? [];
-        for (const o of rows) orderById.set(o.id, { status: o.status, createdAt: o.createdAt });
+    const refundedOrderStatus = new Map<string, string>(); // orderId → status (distinct NETTED orders)
+    const notNetted = {
+      noDeductionRecord: { count: 0, points: 0 },
+      noOrderReference: { count: 0, points: 0 },
+      exceedsDeduction: { count: 0, points: 0 },
+    };
+    const matchedBy = { linkedLedgerRow: 0, ledgerNoteMatch: 0 };
+    const CHUNK = 5000;
+    // Refunds with no order reference: never dropped — reported by their own date.
+    for (const r of refundTxs) {
+      if (r.referenceId) continue;
+      if (!inPeriod(r.createdAt)) continue;
+      notNetted.noOrderReference.count += 1;
+      notNetted.noOrderReference.points += Math.abs(r.points);
+    }
+    const refundsByOrder = new Map<string, { points: number; walletId: string; firstAt: Date }>();
+    for (const r of refundTxs) {
+      if (!r.referenceId) continue;
+      const e = refundsByOrder.get(r.referenceId);
+      if (e) {
+        e.points += Math.abs(r.points);
+        if (r.createdAt < e.firstAt) e.firstAt = r.createdAt;
+      } else {
+        refundsByOrder.set(r.referenceId, { points: Math.abs(r.points), walletId: r.walletId, firstAt: r.createdAt });
       }
-      const inPeriod = (d: Date) => !periodRange || (d >= periodRange.gte && d < periodRange.lt);
-      for (const r of refundTxs) {
-        const o = orderById.get(r.referenceId!);
-        if (!inPeriod(o ? o.createdAt : r.createdAt)) continue;
-        refunded += Math.abs(r.points);
-        refundedOrderStatus.set(r.referenceId!, o ? o.status : 'UNKNOWN');
+    }
+    if (refundsByOrder.size > 0) {
+      const ids = [...refundsByOrder.keys()];
+      type Ded = { at: Date; points: number; ledgerId: string };
+      type Debit = { walletId: string; createdAt: Date; description: string | null; ledger: Ded | null };
+      const orderById = new Map<string, { status: string; createdAt: Date; orderNumber: string | null }>();
+      const debitByOrder = new Map<string, Debit>(); // earliest DEBIT_REDEMPTION per order
+      for (let i = 0; i < ids.length; i += CHUNK) {
+        const slice = ids.slice(i, i + CHUNK);
+        const [orders, debits] = await Promise.all([
+          this.prisma.redemptionOrder.findMany({
+            where: { ...redemptionTenant, id: { in: slice } },
+            select: { id: true, status: true, createdAt: true, orderNumber: true },
+          }),
+          this.prisma.walletTransaction.findMany({
+            where: {
+              wallet: walletScope,
+              transactionType: 'DEBIT_REDEMPTION',
+              referenceType: 'REDEMPTION_ORDER',
+              referenceId: { in: slice },
+            },
+            select: {
+              referenceId: true,
+              walletId: true,
+              createdAt: true,
+              description: true,
+              pointsLedger: { select: { id: true, createdAt: true, points: true, transactionType: true } },
+            },
+          }),
+        ]);
+        for (const o of orders ?? []) {
+          orderById.set(o.id, { status: o.status, createdAt: o.createdAt, orderNumber: o.orderNumber ?? null });
+        }
+        for (const d of debits ?? []) {
+          const prev = debitByOrder.get(d.referenceId!);
+          if (prev && prev.createdAt <= d.createdAt) continue;
+          const l = d.pointsLedger;
+          debitByOrder.set(d.referenceId!, {
+            walletId: d.walletId,
+            createdAt: d.createdAt,
+            description: d.description ?? null,
+            ledger:
+              l && l.transactionType === 'REDEEM' && l.points < 0
+                ? { at: l.createdAt, points: Math.abs(l.points), ledgerId: l.id }
+                : null,
+          });
+        }
+      }
+      // Rule 2 — orders with no linked REDEEM row: find it by (wallet, notes = the deduction description).
+      const dedByOrder = new Map<string, { ded: Ded; via: 'linkedLedgerRow' | 'ledgerNoteMatch' }>();
+      const usedLedger = new Set<string>();
+      const needNote: { orderId: string; walletId: string; notes: string[] }[] = [];
+      for (const id of ids) {
+        const dbt = debitByOrder.get(id);
+        if (dbt?.ledger && !usedLedger.has(dbt.ledger.ledgerId)) {
+          usedLedger.add(dbt.ledger.ledgerId);
+          dedByOrder.set(id, { ded: dbt.ledger, via: 'linkedLedgerRow' });
+          continue;
+        }
+        const notes = new Set<string>();
+        if (dbt?.description) notes.add(dbt.description);
+        const num = orderById.get(id)?.orderNumber;
+        if (num) notes.add(`Redemption ${num}`);
+        if (notes.size > 0) {
+          needNote.push({ orderId: id, walletId: dbt?.walletId ?? refundsByOrder.get(id)!.walletId, notes: [...notes] });
+        }
+      }
+      if (needNote.length > 0) {
+        const cand = new Map<string, { id: string; createdAt: Date; points: number }[]>(); // `${walletId}|${notes}` → rows
+        for (let i = 0; i < needNote.length; i += CHUNK) {
+          const slice = needNote.slice(i, i + CHUNK);
+          const rows =
+            (await this.prisma.pointsLedger.findMany({
+              where: {
+                ...ledgerTenant,
+                transactionType: 'REDEEM',
+                points: { lt: 0 },
+                walletId: { in: [...new Set(slice.map((n) => n.walletId))] },
+                notes: { in: [...new Set(slice.flatMap((n) => n.notes))] },
+              },
+              select: { id: true, walletId: true, notes: true, createdAt: true, points: true },
+              orderBy: { createdAt: 'asc' },
+            })) ?? [];
+          for (const l of rows) {
+            const k = `${l.walletId}|${l.notes}`;
+            const list = cand.get(k) ?? [];
+            list.push({ id: l.id, createdAt: l.createdAt, points: l.points });
+            cand.set(k, list);
+          }
+        }
+        for (const n of needNote) {
+          let hit: { id: string; createdAt: Date; points: number } | undefined;
+          for (const note of n.notes) {
+            hit = (cand.get(`${n.walletId}|${note}`) ?? []).find((l) => !usedLedger.has(l.id) && l.points < 0);
+            if (hit) break;
+          }
+          if (!hit) continue;
+          usedLedger.add(hit.id);
+          dedByOrder.set(n.orderId, {
+            ded: { at: hit.createdAt, points: Math.abs(hit.points), ledgerId: hit.id },
+            via: 'ledgerNoteMatch',
+          });
+        }
+      }
+      for (const [id, rf] of refundsByOrder) {
+        const m = dedByOrder.get(id);
+        if (!m) {
+          // Rule 3 — no deduction row: reported in the month of the debit txn → order creation → first refund.
+          const at = debitByOrder.get(id)?.createdAt ?? orderById.get(id)?.createdAt ?? rf.firstAt;
+          if (!inPeriod(at)) continue;
+          notNetted.noDeductionRecord.count += 1;
+          notNetted.noDeductionRecord.points += rf.points;
+          continue;
+        }
+        if (!inPeriod(m.ded.at)) continue;
+        const net = Math.min(rf.points, m.ded.points);
+        refunded += net;
+        matchedBy[m.via] += 1;
+        refundedOrderStatus.set(id, orderById.get(id)?.status ?? 'UNKNOWN');
+        if (rf.points > net) {
+          notNetted.exceedsDeduction.count += 1;
+          notNetted.exceedsDeduction.points += rf.points - net;
+        }
       }
     }
     const refundedOrdersByStatus: Record<string, number> = {};
     for (const s of refundedOrderStatus.values()) refundedOrdersByStatus[s] = (refundedOrdersByStatus[s] ?? 0) + 1;
     const refundedOrders = refundedOrderStatus.size;
-    // NET redeemed (the card's big number). Not clamped: it can only go below 0 through the boundary case (1) above.
+    const refundsNotNetted = {
+      count:
+        notNetted.noDeductionRecord.count + notNetted.noOrderReference.count + notNetted.exceedsDeduction.count,
+      points:
+        notNetted.noDeductionRecord.points + notNetted.noOrderReference.points + notNetted.exceedsDeduction.points,
+      ...notNetted,
+    };
+    // NET redeemed (the card's big number) — ≥ 0 by construction (see the rule above); never clamped.
     const redeemed = redeemedGross - refunded;
 
     // Program dropdown source — the tenant's full real program list (filter-independent). Read
@@ -656,11 +808,21 @@ export class ProgramHealthDashboardService {
         redeemed,
         /** Σ |REDEEM ledger points| dated in the period (the pre-2026-12-09 `redeemed`). */
         redeemedGross,
-        /** Points refunded (WalletService.reverse → CREDIT_REVERSAL / REDEMPTION_ORDER) for orders created in the period. */
+        /**
+         * Points refunded (WalletService.reverse → CREDIT_REVERSAL / REDEMPTION_ORDER) whose DEDUCTION (the order's
+         * REDEEM ledger row) is dated in the period — each capped at that deduction, so redeemed ≥ 0 by construction.
+         */
         refunded,
         /** Distinct orders behind `refunded`, and their CURRENT status (FAILED / CANCELLED / RETURNED; UNKNOWN = order not found). */
         refundedOrders,
         refundedOrdersByStatus,
+        /** How each netted order's deduction was found: the debit txn's linked ledger row, or a (wallet, notes) match. */
+        refundMatchedBy: matchedBy,
+        /**
+         * Redemption refunds in the period that are NOT in `refunded` (no deduction row to net against / no order
+         * reference / above the matched deduction) — reported so nothing is silently dropped.
+         */
+        refundsNotNetted,
         outstandingLiabilityPoints,
         outstandingLiabilityRupees,
         owedPoints,

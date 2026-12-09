@@ -230,92 +230,192 @@ describe('ProgramHealthDashboardService', () => {
     expect(guarded.pointsEconomy.breakagePct).toBe(0);
   });
 
-  describe('Redeemed = NET of redemption refunds (owner 2026-12-09)', () => {
+  describe('Redeemed = NET of redemption refunds, attributed to the DEDUCTION month (owner 2026-12-09 + audit fix)', () => {
     const d = (m: number, day: number) => new Date(Date.UTC(2026, m - 1, day, 6, 0, 0)); // mid-day IST, no boundary
-    // Wallet transactions as the DB holds them; the mock applies the service's where like Prisma would.
-    const TXS = [
-      // June orders refunded in June (2 FAILED gift cards, 1 CANCELLED)
-      { transactionType: 'CREDIT_REVERSAL', referenceType: 'REDEMPTION_ORDER', referenceId: 'o1', points: 300, createdAt: d(6, 10) },
-      { transactionType: 'CREDIT_REVERSAL', referenceType: 'REDEMPTION_ORDER', referenceId: 'o2', points: 200, createdAt: d(6, 11) },
-      { transactionType: 'CREDIT_REVERSAL', referenceType: 'REDEMPTION_ORDER', referenceId: 'o3', points: 100, createdAt: d(6, 12) },
-      // a MAY order refunded in June → belongs to May, not June
-      { transactionType: 'CREDIT_REVERSAL', referenceType: 'REDEMPTION_ORDER', referenceId: 'oMay', points: 999, createdAt: d(6, 2) },
-      // UNRELATED REVERSE: an upload-deduction undo (also CREDIT_REVERSAL / ledger REVERSE) — never a redemption refund
-      { transactionType: 'CREDIT_REVERSAL', referenceType: 'CREDIT_REVERSAL', referenceId: 'cr1', points: 5000, createdAt: d(6, 13) },
-      // a refund whose order is gone → attributed by its own (June) date, status UNKNOWN
-      { transactionType: 'CREDIT_REVERSAL', referenceType: 'REDEMPTION_ORDER', referenceId: 'oGone', points: 50, createdAt: d(6, 14) },
-      // a refund dated before June (its order is older still) → never read for June
-      { transactionType: 'CREDIT_REVERSAL', referenceType: 'REDEMPTION_ORDER', referenceId: 'oApr', points: 7, createdAt: d(5, 1) },
-    ];
-    const ORDERS = [
-      { id: 'o1', status: 'FAILED', createdAt: d(6, 9) },
-      { id: 'o2', status: 'FAILED', createdAt: d(6, 10) },
-      { id: 'o3', status: 'CANCELLED', createdAt: d(6, 11) },
-      { id: 'oMay', status: 'RETURNED', createdAt: d(5, 28) },
-      { id: 'oApr', status: 'FAILED', createdAt: d(4, 20) },
-    ];
+    type L = { id: string; walletId: string; transactionType: string; points: number; notes: string | null; createdAt: Date };
+    type T = {
+      transactionType: string; referenceType: string | null; referenceId: string | null; walletId: string;
+      points: number; createdAt: Date; description?: string | null; pointsLedgerId?: string | null;
+    };
+    type O = { id: string; status: string; createdAt: Date; orderNumber: string };
+    let LEDGER: L[] = [];
+    let TXS: T[] = [];
+    let ORDERS: O[] = [];
+    const inRange = (at: Date, r?: { gte?: Date; lt?: Date }) => !r || ((!r.gte || at >= r.gte) && (!r.lt || at < r.lt));
+
+    /** Prisma-like doubles over the three fixtures (the service's where clauses applied as Prisma would). */
     function wire() {
-      mockPrisma.walletTransaction.findMany.mockImplementation(
-        (args: { where: { transactionType: string; referenceType: string; createdAt?: { gte: Date } } }) =>
-          Promise.resolve(
-            TXS.filter(
-              (t) =>
-                t.transactionType === args.where.transactionType &&
-                t.referenceType === args.where.referenceType &&
-                (!args.where.createdAt || t.createdAt >= args.where.createdAt.gte),
-            ),
-          ),
-      );
+      mockPrisma.walletTransaction.findMany.mockImplementation((args: { where: any }) => {
+        const w = args.where;
+        return Promise.resolve(
+          TXS.filter(
+            (t) =>
+              t.transactionType === w.transactionType &&
+              t.referenceType === w.referenceType &&
+              inRange(t.createdAt, w.createdAt) &&
+              (!w.referenceId?.in || (t.referenceId !== null && w.referenceId.in.includes(t.referenceId))),
+          ).map((t) => {
+            const l = t.pointsLedgerId ? LEDGER.find((x) => x.id === t.pointsLedgerId) : undefined;
+            return { ...t, pointsLedger: l ? { id: l.id, createdAt: l.createdAt, points: l.points, transactionType: l.transactionType } : null };
+          }),
+        );
+      });
       mockPrisma.redemptionOrder.findMany.mockImplementation((args: { where: { id?: { in: string[] } } }) =>
         Promise.resolve(args.where.id ? ORDERS.filter((o) => args.where.id!.in.includes(o.id)) : []),
       );
-      mockPrisma.pointsLedger.aggregate.mockImplementation((args: { where: { transactionType?: unknown } }) =>
-        Promise.resolve({ _sum: { points: args.where.transactionType === 'REDEEM' ? -10_000 : 0, remainingPoints: 0 } }),
-      );
+      mockPrisma.pointsLedger.aggregate.mockImplementation((args: { where: any }) => {
+        const pts =
+          args.where.transactionType === 'REDEEM'
+            ? LEDGER.filter((l) => l.transactionType === 'REDEEM' && inRange(l.createdAt, args.where.createdAt)).reduce((n, l) => n + l.points, 0)
+            : 0;
+        return Promise.resolve({ _sum: { points: pts, remainingPoints: 0 } });
+      });
+      mockPrisma.pointsLedger.findMany.mockImplementation((args: { where: any }) => {
+        const w = args.where;
+        if (w.transactionType !== 'REDEEM' || !w.notes) return Promise.resolve([]);
+        return Promise.resolve(
+          LEDGER.filter(
+            (l) => l.transactionType === 'REDEEM' && l.points < 0 && w.walletId.in.includes(l.walletId) && w.notes.in.includes(l.notes),
+          ).sort((a, b) => +a.createdAt - +b.createdAt),
+        );
+      });
     }
 
-    it('month: net = gross REDEEM − refunds of THIS month\'s orders; unrelated REVERSE + other-month orders excluded', async () => {
-      wire();
+    /** A confirmed redemption: the DEBIT_REDEMPTION txn + its REDEEM ledger row (linked unless `legacy`). */
+    function deduct(orderId: string, num: string, pts: number, at: Date, legacy = false) {
+      const lid = `L_${orderId}`;
+      LEDGER.push({ id: lid, walletId: 'w1', transactionType: 'REDEEM', points: -pts, notes: `Redemption ${num}`, createdAt: at });
+      TXS.push({
+        transactionType: 'DEBIT_REDEMPTION', referenceType: 'REDEMPTION_ORDER', referenceId: orderId, walletId: 'w1',
+        points: -pts, createdAt: at, description: `Redemption ${num}`, pointsLedgerId: legacy ? null : lid,
+      });
+    }
+    const refund = (orderId: string | null, pts: number, at: Date) =>
+      TXS.push({ transactionType: 'CREDIT_REVERSAL', referenceType: 'REDEMPTION_ORDER', referenceId: orderId, walletId: 'w1', points: pts, createdAt: at });
+
+    function fixture() {
+      LEDGER = []; TXS = []; ORDERS = [];
+      const order = (id: string, status: string, createdAt: Date) => ORDERS.push({ id, status, createdAt, orderNumber: `R_${id}` });
+      // June orders deducted + refunded in June
+      order('o1', 'FAILED', d(6, 9)); deduct('o1', 'R_o1', 300, d(6, 9)); refund('o1', 300, d(6, 10));
+      order('o2', 'FAILED', d(6, 10)); deduct('o2', 'R_o2', 200, d(6, 10)); refund('o2', 200, d(6, 11));
+      // a LEGACY (un-paired) debit: no pointsLedgerId → matched by (wallet, notes)
+      order('o3', 'CANCELLED', d(6, 11)); deduct('o3', 'R_o3', 100, d(6, 11), true); refund('o3', 100, d(6, 12));
+      // THE AUDIT CASE: created 30 May, confirmed (deducted) 2 June, failed 5 June → JUNE, never May
+      order('oX', 'FAILED', d(5, 30)); deduct('oX', 'R_oX', 400, d(6, 2)); refund('oX', 400, d(6, 5));
+      // a May deduction refunded in June → May
+      order('oMay', 'RETURNED', d(5, 20)); deduct('oMay', 'R_oMay', 999, d(5, 20)); refund('oMay', 999, d(6, 2));
+      // the order row is gone but its deduction is known → netted, status UNKNOWN
+      deduct('oGone', 'R_oGone', 50, d(6, 13)); refund('oGone', 50, d(6, 14));
+      // refund ABOVE its deduction (should never happen) → only the deduction is netted, the excess reported
+      order('o5', 'RETURNED', d(6, 14)); deduct('o5', 'R_o5', 70, d(6, 14)); refund('o5', 80, d(6, 15));
+      // no deduction record at all → NOT netted, reported (order month = June)
+      order('oNoDed', 'FAILED', d(6, 12)); refund('oNoDed', 60, d(6, 15));
+      // a refund with NO order reference → NOT netted, reported (own date = June)
+      refund(null, 25, d(6, 14));
+      // UNRELATED REVERSE: an upload-deduction undo (also CREDIT_REVERSAL) — never a redemption refund
+      TXS.push({ transactionType: 'CREDIT_REVERSAL', referenceType: 'CREDIT_REVERSAL', referenceId: 'cr1', walletId: 'w1', points: 5000, createdAt: d(6, 13) });
+      // April deduction refunded 1 May → never read for June
+      order('oApr', 'FAILED', d(4, 20)); deduct('oApr', 'R_oApr', 7, d(4, 20)); refund('oApr', 7, d(5, 1));
+      // an imported vendor burn with no order (gross only)
+      LEDGER.push({ id: 'Lburn', walletId: 'w1', transactionType: 'REDEEM', points: -1000, notes: 'vendor burn', createdAt: d(6, 3) });
+    }
+
+    it('month: refunds come off the month of their DEDUCTION; not-netted refunds reported, never dropped', async () => {
+      fixture(); wire();
       const res = await service.programHealth(user, PERIOD);
       expect(res.pointsEconomy).toMatchObject({
-        redeemedGross: 10_000,
-        refunded: 650, // 300 + 200 + 100 + 50 (orphan, June-dated) — not 999 (May order), not 5000 (deduction undo)
-        redeemed: 9_350,
-        refundedOrders: 4,
-        refundedOrdersByStatus: { FAILED: 2, CANCELLED: 1, UNKNOWN: 1 },
+        redeemedGross: 300 + 200 + 100 + 400 + 50 + 70 + 1000, // 2120 — June REDEEM rows
+        refunded: 300 + 200 + 100 + 400 + 50 + 70, // 1120 — incl. oX (May order, June deduction); not oMay / oApr / undo
+        redeemed: 1000,
+        refundedOrders: 6,
+        refundedOrdersByStatus: { FAILED: 3, CANCELLED: 1, RETURNED: 1, UNKNOWN: 1 },
+        refundMatchedBy: { linkedLedgerRow: 5, ledgerNoteMatch: 1 },
+        refundsNotNetted: {
+          count: 3,
+          points: 60 + 25 + 10,
+          noDeductionRecord: { count: 1, points: 60 },
+          noOrderReference: { count: 1, points: 25 },
+          exceedsDeduction: { count: 1, points: 10 },
+        },
       });
-      // The refund marker + tenant scope + "on/after the month start" window are on the query.
+      // The refund marker + tenant scope + "on/after the month start" window; null references are READ (not filtered).
       const w = mockPrisma.walletTransaction.findMany.mock.calls[0][0].where;
       expect(w).toMatchObject({
         transactionType: 'CREDIT_REVERSAL',
         referenceType: 'REDEMPTION_ORDER',
-        referenceId: { not: null },
         wallet: { partner: { user: { clientId: 'deoleo' } } },
       });
+      expect(w.referenceId).toBeUndefined();
       expect(w.createdAt.lt).toBeUndefined();
-      // Order lookup is tenant-scoped.
+      // The deduction lookup: DEBIT_REDEMPTION of those orders, same tenant scope.
+      const dw = mockPrisma.walletTransaction.findMany.mock.calls.find((c: any) => c[0].where.transactionType === 'DEBIT_REDEMPTION')![0].where;
+      expect(dw).toMatchObject({ referenceType: 'REDEMPTION_ORDER', wallet: { partner: { user: { clientId: 'deoleo' } } } });
+      // Order + note-match lookups are tenant-scoped.
       const ow = mockPrisma.redemptionOrder.findMany.mock.calls.find((c: [{ where: { id?: unknown } }]) => c[0].where.id)![0].where;
       expect(ow.partner).toEqual({ user: { clientId: 'deoleo' } });
+      const lw = mockPrisma.pointsLedger.findMany.mock.calls.find((c: any) => c[0].where.notes)![0].where;
+      expect(lw).toMatchObject({ transactionType: 'REDEEM', points: { lt: 0 }, wallet: { partner: { user: { clientId: 'deoleo' } } } });
     });
 
-    it('All time: every redemption refund ever (still never the deduction undo)', async () => {
-      wire();
+    it('the audit case: the month an order was CREATED but not deducted is never pushed down (May net ≥ 0)', async () => {
+      fixture(); wire();
+      const res = await service.programHealth(user, '2026-05');
+      // May: only oMay was deducted (999) and it was refunded; oX (created 30 May) was deducted in June.
+      expect(res.pointsEconomy).toMatchObject({ redeemedGross: 999, refunded: 999, redeemed: 0, refundedOrders: 1 });
+      // Under the superseded "order month" rule May would read 999 − 999 − 400 = −400.
+      expect(res.pointsEconomy.redeemed).toBeGreaterThanOrEqual(0);
+    });
+
+    it('All time: every netted refund ever; the not-netted ones still reported', async () => {
+      fixture(); wire();
       const res = await service.programHealth(user, 'all');
       expect(mockPrisma.walletTransaction.findMany.mock.calls[0][0].where.createdAt).toBeUndefined();
       expect(res.pointsEconomy).toMatchObject({
-        redeemedGross: 10_000,
-        refunded: 300 + 200 + 100 + 999 + 50 + 7,
-        redeemed: 10_000 - 1656,
-        refundedOrders: 6,
-        refundedOrdersByStatus: { FAILED: 3, CANCELLED: 1, RETURNED: 1, UNKNOWN: 1 },
+        redeemedGross: 2120 + 999 + 7,
+        refunded: 1120 + 999 + 7,
+        redeemed: 1000,
+        refundedOrders: 8,
+        refundsNotNetted: { count: 3, points: 95 },
       });
     });
 
-    it('no refunds → net = gross, zero refund fields, no order lookup', async () => {
+    it('STRUCTURAL: for random create / deduct / refund dates across months, every month and All time has 0 ≤ refunded ≤ gross', async () => {
+      let seed = 42;
+      const rnd = (n: number) => { seed = (seed * 1103515245 + 12345) % 2 ** 31; return seed % n; };
+      for (let run = 0; run < 25; run++) {
+        LEDGER = []; TXS = []; ORDERS = [];
+        for (let i = 0; i < 12; i++) {
+          const id = `r${run}_${i}`;
+          const created = d(3 + rnd(4), 1 + rnd(28));
+          const deducted = new Date(+created + rnd(5) * 86_400_000); // confirm 0–4 days after creation
+          const pts = 1 + rnd(500);
+          ORDERS.push({ id, status: 'FAILED', createdAt: created, orderNumber: `N${id}` });
+          deduct(id, `N${id}`, pts, deducted, rnd(3) === 0);
+          if (rnd(2) === 0) refund(id, pts + (rnd(6) === 0 ? 5 : 0), new Date(+deducted + rnd(20) * 86_400_000));
+        }
+        if (rnd(2) === 0) refund(null, 10, d(5, 15));
+        wire();
+        for (const m of ['2026-03', '2026-04', '2026-05', '2026-06', 'all']) {
+          jest.clearAllMocks(); wire();
+          mockPrisma.outlet.findMany.mockResolvedValue([]);
+          const pe = (await service.programHealth(user, m)).pointsEconomy;
+          expect(pe.refunded).toBeLessThanOrEqual(pe.redeemedGross);
+          expect(pe.redeemed).toBeGreaterThanOrEqual(0);
+          expect(pe.redeemed).toBe(pe.redeemedGross - pe.refunded);
+        }
+      }
+    });
+
+    it('no refunds → net = gross, zero refund fields, no order / deduction lookup', async () => {
       mockPrisma.pointsLedger.aggregate.mockResolvedValue({ _sum: { points: -400, remainingPoints: 0 } });
       const res = await service.programHealth(user, PERIOD);
-      expect(res.pointsEconomy).toMatchObject({ redeemed: 400, redeemedGross: 400, refunded: 0, refundedOrders: 0, refundedOrdersByStatus: {} });
+      expect(res.pointsEconomy).toMatchObject({
+        redeemed: 400, redeemedGross: 400, refunded: 0, refundedOrders: 0, refundedOrdersByStatus: {},
+        refundsNotNetted: { count: 0, points: 0 },
+      });
       expect(mockPrisma.redemptionOrder.findMany.mock.calls.some((c: [{ where: { id?: unknown } }]) => c[0].where.id)).toBe(false);
+      expect(mockPrisma.walletTransaction.findMany).toHaveBeenCalledTimes(1);
     });
   });
 

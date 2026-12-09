@@ -246,6 +246,38 @@ describe('ScheduledReportsService — Daily Operations Digest', () => {
     });
   });
 
+  describe('Points: redemption refunds aggregate (owner 2026-12-09, audit minor)', () => {
+    it('Σ CREDIT_REVERSAL / REDEMPTION_ORDER in the window, per tenant → "refunded" line; deduction undo never counted', async () => {
+      prisma.walletTransaction.aggregate.mockImplementation(async ({ where }: any) => {
+        const tenant = where.wallet.partner.clientId;
+        if (where.referenceType === 'REDEMPTION_ORDER') return { _sum: { points: tenant === 'bajaj' ? 48201 : null } };
+        // the upload-deduction undo is ALSO a CREDIT_REVERSAL — a different line, never the refund figure
+        if (where.metadata?.equals === 'UPLOAD_DEDUCTION_UNDO') return { _sum: { points: tenant === 'bajaj' ? 777 : null } };
+        return { _sum: { points: null } };
+      });
+      setRecipients({ dailyDigest: ['ops@gifsy.in'] });
+      await svc.runDailyReports(NOW);
+      const html: string = sendEmail.mock.calls[0][0].html;
+      const bajaj = html.slice(html.indexOf('data-tenant="bajaj"'), html.indexOf('data-tenant="deoleo"'));
+      const deoleo = html.slice(html.indexOf('data-tenant="deoleo"'));
+      expect(bajaj).toContain('refunded (failed / cancelled / returned redemptions)');
+      expect(bajaj).toContain('48,201');
+      expect(bajaj).toContain('777'); // the give-back keeps its own line
+      expect(deoleo).not.toContain('refunded (failed / cancelled / returned redemptions)');
+      // The query: the refund marker, windowed, tenant-scoped; NOT filtered on referenceId (a null-reference refund
+      // still counts — never silently dropped).
+      const calls = prisma.walletTransaction.aggregate.mock.calls.filter(([a]: any) => a.where.referenceType === 'REDEMPTION_ORDER');
+      expect(calls).toHaveLength(2);
+      expect([...new Set(calls.map(([a]: any) => a.where.wallet.partner.clientId))].sort()).toEqual(['bajaj', 'deoleo']);
+      for (const [a] of calls as any[]) {
+        expect(a.where.transactionType).toBe('CREDIT_REVERSAL');
+        expect(a.where.createdAt).toEqual({ gte: expect.any(Date), lt: expect.any(Date) });
+        expect(a.where.referenceId).toBeUndefined();
+        expect(a._sum).toEqual({ points: true });
+      }
+    });
+  });
+
   describe('recipients', () => {
     it('legacy fallback: no dailyDigest key → ONE email to the union of creditsPayouts + kycActionables', async () => {
       setRecipients({ creditsPayouts: ['Finance@gifsy.in', 'ops@gifsy.in'], kycActionables: ['ops@gifsy.in', 'kyc@gifsy.in'] });
