@@ -29,6 +29,7 @@ const mockPrisma = {
   outletTarget: { findMany: jest.fn() },
   outletSalesRecord: { findMany: jest.fn() },
   redemptionOrder: { findMany: jest.fn(), groupBy: jest.fn() },
+  walletTransaction: { findMany: jest.fn() },
 };
 
 const mockTenant = { resolveClient: jest.fn() };
@@ -111,6 +112,7 @@ describe('ProgramHealthDashboardService', () => {
     mockPrisma.outletSalesRecord.findMany.mockResolvedValue([]);
     mockPrisma.redemptionOrder.findMany.mockResolvedValue([]);
     mockPrisma.redemptionOrder.groupBy.mockResolvedValue([]);
+    mockPrisma.walletTransaction.findMany.mockResolvedValue([]);
   });
 
   afterEach(() => {
@@ -226,6 +228,95 @@ describe('ProgramHealthDashboardService', () => {
       .mockResolvedValueOnce(aggSum('points', 0)); // expiring
     const guarded = await service.programHealth(user, PERIOD);
     expect(guarded.pointsEconomy.breakagePct).toBe(0);
+  });
+
+  describe('Redeemed = NET of redemption refunds (owner 2026-12-09)', () => {
+    const d = (m: number, day: number) => new Date(Date.UTC(2026, m - 1, day, 6, 0, 0)); // mid-day IST, no boundary
+    // Wallet transactions as the DB holds them; the mock applies the service's where like Prisma would.
+    const TXS = [
+      // June orders refunded in June (2 FAILED gift cards, 1 CANCELLED)
+      { transactionType: 'CREDIT_REVERSAL', referenceType: 'REDEMPTION_ORDER', referenceId: 'o1', points: 300, createdAt: d(6, 10) },
+      { transactionType: 'CREDIT_REVERSAL', referenceType: 'REDEMPTION_ORDER', referenceId: 'o2', points: 200, createdAt: d(6, 11) },
+      { transactionType: 'CREDIT_REVERSAL', referenceType: 'REDEMPTION_ORDER', referenceId: 'o3', points: 100, createdAt: d(6, 12) },
+      // a MAY order refunded in June → belongs to May, not June
+      { transactionType: 'CREDIT_REVERSAL', referenceType: 'REDEMPTION_ORDER', referenceId: 'oMay', points: 999, createdAt: d(6, 2) },
+      // UNRELATED REVERSE: an upload-deduction undo (also CREDIT_REVERSAL / ledger REVERSE) — never a redemption refund
+      { transactionType: 'CREDIT_REVERSAL', referenceType: 'CREDIT_REVERSAL', referenceId: 'cr1', points: 5000, createdAt: d(6, 13) },
+      // a refund whose order is gone → attributed by its own (June) date, status UNKNOWN
+      { transactionType: 'CREDIT_REVERSAL', referenceType: 'REDEMPTION_ORDER', referenceId: 'oGone', points: 50, createdAt: d(6, 14) },
+      // a refund dated before June (its order is older still) → never read for June
+      { transactionType: 'CREDIT_REVERSAL', referenceType: 'REDEMPTION_ORDER', referenceId: 'oApr', points: 7, createdAt: d(5, 1) },
+    ];
+    const ORDERS = [
+      { id: 'o1', status: 'FAILED', createdAt: d(6, 9) },
+      { id: 'o2', status: 'FAILED', createdAt: d(6, 10) },
+      { id: 'o3', status: 'CANCELLED', createdAt: d(6, 11) },
+      { id: 'oMay', status: 'RETURNED', createdAt: d(5, 28) },
+      { id: 'oApr', status: 'FAILED', createdAt: d(4, 20) },
+    ];
+    function wire() {
+      mockPrisma.walletTransaction.findMany.mockImplementation(
+        (args: { where: { transactionType: string; referenceType: string; createdAt?: { gte: Date } } }) =>
+          Promise.resolve(
+            TXS.filter(
+              (t) =>
+                t.transactionType === args.where.transactionType &&
+                t.referenceType === args.where.referenceType &&
+                (!args.where.createdAt || t.createdAt >= args.where.createdAt.gte),
+            ),
+          ),
+      );
+      mockPrisma.redemptionOrder.findMany.mockImplementation((args: { where: { id?: { in: string[] } } }) =>
+        Promise.resolve(args.where.id ? ORDERS.filter((o) => args.where.id!.in.includes(o.id)) : []),
+      );
+      mockPrisma.pointsLedger.aggregate.mockImplementation((args: { where: { transactionType?: unknown } }) =>
+        Promise.resolve({ _sum: { points: args.where.transactionType === 'REDEEM' ? -10_000 : 0, remainingPoints: 0 } }),
+      );
+    }
+
+    it('month: net = gross REDEEM − refunds of THIS month\'s orders; unrelated REVERSE + other-month orders excluded', async () => {
+      wire();
+      const res = await service.programHealth(user, PERIOD);
+      expect(res.pointsEconomy).toMatchObject({
+        redeemedGross: 10_000,
+        refunded: 650, // 300 + 200 + 100 + 50 (orphan, June-dated) — not 999 (May order), not 5000 (deduction undo)
+        redeemed: 9_350,
+        refundedOrders: 4,
+        refundedOrdersByStatus: { FAILED: 2, CANCELLED: 1, UNKNOWN: 1 },
+      });
+      // The refund marker + tenant scope + "on/after the month start" window are on the query.
+      const w = mockPrisma.walletTransaction.findMany.mock.calls[0][0].where;
+      expect(w).toMatchObject({
+        transactionType: 'CREDIT_REVERSAL',
+        referenceType: 'REDEMPTION_ORDER',
+        referenceId: { not: null },
+        wallet: { partner: { user: { clientId: 'deoleo' } } },
+      });
+      expect(w.createdAt.lt).toBeUndefined();
+      // Order lookup is tenant-scoped.
+      const ow = mockPrisma.redemptionOrder.findMany.mock.calls.find((c: [{ where: { id?: unknown } }]) => c[0].where.id)![0].where;
+      expect(ow.partner).toEqual({ user: { clientId: 'deoleo' } });
+    });
+
+    it('All time: every redemption refund ever (still never the deduction undo)', async () => {
+      wire();
+      const res = await service.programHealth(user, 'all');
+      expect(mockPrisma.walletTransaction.findMany.mock.calls[0][0].where.createdAt).toBeUndefined();
+      expect(res.pointsEconomy).toMatchObject({
+        redeemedGross: 10_000,
+        refunded: 300 + 200 + 100 + 999 + 50 + 7,
+        redeemed: 10_000 - 1656,
+        refundedOrders: 6,
+        refundedOrdersByStatus: { FAILED: 3, CANCELLED: 1, RETURNED: 1, UNKNOWN: 1 },
+      });
+    });
+
+    it('no refunds → net = gross, zero refund fields, no order lookup', async () => {
+      mockPrisma.pointsLedger.aggregate.mockResolvedValue({ _sum: { points: -400, remainingPoints: 0 } });
+      const res = await service.programHealth(user, PERIOD);
+      expect(res.pointsEconomy).toMatchObject({ redeemed: 400, redeemedGross: 400, refunded: 0, refundedOrders: 0, refundedOrdersByStatus: {} });
+      expect(mockPrisma.redemptionOrder.findMany.mock.calls.some((c: [{ where: { id?: unknown } }]) => c[0].where.id)).toBe(false);
+    });
   });
 
   it('rolls up targets over addressable outlets, selects primary, and nulls pct on target≤0', async () => {

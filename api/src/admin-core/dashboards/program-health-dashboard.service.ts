@@ -273,7 +273,8 @@ export class ProgramHealthDashboardService {
         _sum: { points: true },
         where: { ...ledgerTenant, transactionType: 'EARN', ...(periodRange ? { createdAt: periodRange } : {}) },
       }),
-      // redeemed = Σ |REDEEM points| in period (REDEEM rows are stored negative)
+      // GROSS redeemed = Σ |REDEEM points| in period (REDEEM rows are stored negative). The card's NET figure subtracts
+      // the points refunded for this period's redemption orders — see "REDEMPTION REFUNDS" below.
       this.prisma.pointsLedger.aggregate({
         _sum: { points: true },
         where: { ...ledgerTenant, transactionType: 'REDEEM', ...(periodRange ? { createdAt: periodRange } : {}) },
@@ -306,7 +307,7 @@ export class ProgramHealthDashboardService {
     ]);
 
     const issued = issuedAgg._sum.points ?? 0;
-    const redeemed = Math.abs(redeemAgg._sum.points ?? 0);
+    const redeemedGross = Math.abs(redeemAgg._sum.points ?? 0);
     const expiredInPeriod = Math.abs(expireAgg._sum.points ?? 0);
     const outstandingLiabilityPoints = liabilityAgg._sum.redeemablePoints ?? 0;
     // Owner decisions D1/D2 (2026-11-19, every tenant): "points owed" = Σ |negative balances| (how far below zero), with
@@ -323,7 +324,8 @@ export class ProgramHealthDashboardService {
       conversionRate > 0
         ? ProgramHealthDashboardService.round1(outstandingLiabilityPoints / conversionRate)
         : 0;
-    // PERIOD-ONLY breakage = EXPIRE ÷ EARN in the period (guard /0 → 0).
+    // PERIOD-ONLY breakage = EXPIRE ÷ EARN in the period (guard /0 → 0). It does NOT use redeemed (gross or net), so
+    // the redeemed-net change leaves it untouched.
     const breakagePct = ProgramHealthDashboardService.round1(
       ProgramHealthDashboardService.pctOf(expiredInPeriod, issued),
     );
@@ -534,6 +536,66 @@ export class ProgramHealthDashboardService {
       .map((g) => ({ status: g.status, count: g._count._all }))
       .sort((a, b) => b.count - a.count);
 
+    // ── REDEMPTION REFUNDS (owner 2026-12-09: the Redeemed card shows NET + the breakdown) ──────────────────────
+    // How a redemption refund is identified: EVERY refund path (order transition to FAILED/CANCELLED/RETURNED,
+    // Hubble failure, Hubble no-order refund, payout UTR FAILED upload) goes through WalletService.reverse(), which
+    // writes a WalletTransaction { transactionType: CREDIT_REVERSAL, referenceType: 'REDEMPTION_ORDER',
+    // referenceId: <order id> } next to its PointsLedger REVERSE row. The ledger row itself carries NO link to the
+    // order (sourceType/sourceId stay null), and the only OTHER REVERSE writer — the upload-deduction undo — uses
+    // referenceType 'CREDIT_REVERSAL' (+ ledger sourceType 'CREDIT_FIELD'). So the WalletTransaction reference is the
+    // one reliable marker; it is written on both the legacy and the sequenced (v2) wallet paths.
+    //
+    // Which period a refund belongs to: the month the ORDER was created (not the month of the refund), so that for
+    // any month   NET redeemed = Σ REDEEM deductions − refunds of that month's orders   reconciles with "Redemptions
+    // by Mode" (completed orders created in the month; a refunded order has pointsDeducted 0 and a FAILED / CANCELLED
+    // / RETURNED status, so it is in neither). Consequence (stated on purpose): a refund in December of a November
+    // order lowers NOVEMBER's net, i.e. a past month's figure can drop after the fact. Residual differences that
+    // remain between the two cards, all genuine: (1) an order created just before a month boundary and confirmed
+    // (debited) just after it; (2) REDEEM ledger rows with no order (e.g. imported vendor burns); (3) a
+    // FAILED/CANCELLED/RETURNED order whose points were NOT refunded (issued-voucher block) — deducted, not completed.
+    // A refund whose order no longer exists in scope is attributed by the refund's own date (never dropped silently)
+    // and counted under status 'UNKNOWN'.
+    // Scale: refunds are rare events; a month reads only refunds dated on/after its start (a month's orders can only
+    // be refunded after they were created); the order lookup is chunked.
+    const refundTxs =
+      (await this.prisma.walletTransaction.findMany({
+        where: {
+          wallet: { partner: { user: { clientId }, ...partnerScope } },
+          transactionType: 'CREDIT_REVERSAL',
+          referenceType: 'REDEMPTION_ORDER',
+          referenceId: { not: null },
+          ...(periodRange ? { createdAt: { gte: periodRange.gte } } : {}),
+        },
+        select: { referenceId: true, points: true, createdAt: true },
+      })) ?? [];
+    let refunded = 0;
+    const refundedOrderStatus = new Map<string, string>(); // orderId → status (distinct orders)
+    if (refundTxs.length > 0) {
+      const ids = [...new Set(refundTxs.map((r) => r.referenceId!))];
+      const orderById = new Map<string, { status: string; createdAt: Date }>();
+      const CHUNK = 5000;
+      for (let i = 0; i < ids.length; i += CHUNK) {
+        const rows =
+          (await this.prisma.redemptionOrder.findMany({
+            where: { ...redemptionTenant, id: { in: ids.slice(i, i + CHUNK) } },
+            select: { id: true, status: true, createdAt: true },
+          })) ?? [];
+        for (const o of rows) orderById.set(o.id, { status: o.status, createdAt: o.createdAt });
+      }
+      const inPeriod = (d: Date) => !periodRange || (d >= periodRange.gte && d < periodRange.lt);
+      for (const r of refundTxs) {
+        const o = orderById.get(r.referenceId!);
+        if (!inPeriod(o ? o.createdAt : r.createdAt)) continue;
+        refunded += Math.abs(r.points);
+        refundedOrderStatus.set(r.referenceId!, o ? o.status : 'UNKNOWN');
+      }
+    }
+    const refundedOrdersByStatus: Record<string, number> = {};
+    for (const s of refundedOrderStatus.values()) refundedOrdersByStatus[s] = (refundedOrdersByStatus[s] ?? 0) + 1;
+    const refundedOrders = refundedOrderStatus.size;
+    // NET redeemed (the card's big number). Not clamped: it can only go below 0 through the boundary case (1) above.
+    const redeemed = redeemedGross - refunded;
+
     // Program dropdown source — the tenant's full real program list (filter-independent). Read
     // AFTER the universe pull so outlet.findMany call #1 stays the universe query.
     catalog = catalog ?? (await loadProgramCatalog(this.prisma, clientId));
@@ -590,7 +652,15 @@ export class ProgramHealthDashboardService {
         /** issued / redeemed / breakage cover this: a `YYYY-MM` month, or 'all' (lifetime). Liability / owed / expiring = today. */
         period: dm.kind === 'month' ? dm.month : 'all',
         issued,
+        /** NET redeemed = redeemedGross − refunded (owner 2026-12-09). */
         redeemed,
+        /** Σ |REDEEM ledger points| dated in the period (the pre-2026-12-09 `redeemed`). */
+        redeemedGross,
+        /** Points refunded (WalletService.reverse → CREDIT_REVERSAL / REDEMPTION_ORDER) for orders created in the period. */
+        refunded,
+        /** Distinct orders behind `refunded`, and their CURRENT status (FAILED / CANCELLED / RETURNED; UNKNOWN = order not found). */
+        refundedOrders,
+        refundedOrdersByStatus,
         outstandingLiabilityPoints,
         outstandingLiabilityRupees,
         owedPoints,

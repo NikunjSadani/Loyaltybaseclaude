@@ -163,7 +163,10 @@ Everything listed here on 2026-11-24 (delivery address on the fulfilment sheet e
    - **MSG91 WhatsApp report webhook** auto-paused 2026-11-24 (burst from direct MSG91 campaigns). Prevention options,
      none chosen: keep 2 API instances warm / schedule the missed-report reconcile / big campaigns from a separate number.
    - **Program Health (optional)**: "Redeemed (period)" includes imported vendor burns; held balances are not in the
-     liability. Offered: split the card / show held next to liability.
+     liability. Offered: split the card / show held next to liability. *(2026-12-09, branch `feat/voucher-code-permission`,
+     not yet pushed: "Redeemed" is now NET of redemption-order refunds, with a "deducted − refunded (N failed orders)"
+     sub-line — definition in `GO-LIVE-ISSUE-LIST.md` (dashboards row) + `program-health-dashboard.service.ts`.
+     Imported vendor burns are still inside the gross.)*
    - **Edge**: estimate only — needs screenshots of what client users see.
 3. **Bajaj TDS method — decide BEFORE the first live Bajaj credit payout.** With no `tdsPolicy` row Bajaj resolves to
    the default `{SEC_194C, GROSS_UP}` (`api/src/tenant/tenant-settings.service.ts`). Owner to confirm on Gifsy → TDS

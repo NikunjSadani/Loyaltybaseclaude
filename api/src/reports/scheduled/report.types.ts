@@ -60,8 +60,16 @@ export interface KycSection {
 export interface PointsSection {
   /** Σ PointsLedger EARN points in the window. */
   credited: number;
-  /** |Σ PointsLedger REDEEM points| in the window. */
+  /**
+   * |Σ PointsLedger REDEEM points| in the window — GROSS deductions (a ledger-movement figure; refunds are shown
+   * beside it as `redemptionRefunds`, so the window's movements add up). The Program Health card shows NET instead.
+   */
   redeemed: number;
+  /**
+   * Points refunded for failed / cancelled / returned redemption orders in the window (WalletTransaction
+   * CREDIT_REVERSAL / referenceType REDEMPTION_ORDER, dated in the window). Present only when > 0.
+   */
+  redemptionRefunds?: number;
   /** |Σ PointsLedger EXPIRE points| in the window. */
   expired: number;
   /** Upload deductions (negative upload points) in the window, in points. Present only when > 0. */

@@ -81,7 +81,15 @@ interface ProgramHealthData {
     /** 'YYYY-MM' | 'all' — issued / redeemed / breakage cover this period (lifetime under 'all'). */
     period?: string;
     issued: number;
+    /** NET redeemed = redeemedGross − refunded (owner 2026-12-09). Older API: the gross figure. */
     redeemed: number;
+    /** Σ REDEEM deductions in the period. Older API: absent. */
+    redeemedGross?: number;
+    /** Points refunded for the period's redemption orders (failed / cancelled / returned). Older API: absent. */
+    refunded?: number;
+    refundedOrders?: number;
+    /** Distinct refunded orders by CURRENT status (FAILED / CANCELLED / RETURNED; UNKNOWN = order not found). */
+    refundedOrdersByStatus?: Record<string, number>;
     outstandingLiabilityPoints: number;
     outstandingLiabilityRupees: number;
     /** Owner D1/D2 (2026-11-19): Σ |negative balances| + how many wallets — reported separately, never netted. */
@@ -128,6 +136,37 @@ const fmtInt = (n: number) => n.toLocaleString('en-IN');
 const fmtPct = (n: number) => `${n.toFixed(1)}%`;
 const fmtRupees = (n: number) =>
   `₹${n.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`;
+
+/** Refund statuses in display order; anything else (incl. UNKNOWN = the order was not found) reads "other". */
+const REFUND_STATUS_WORD: Record<string, string> = { FAILED: 'failed', CANCELLED: 'cancelled', RETURNED: 'returned' };
+
+/**
+ * Sub-line under the NET "Redeemed" figure (owner 2026-12-09: "Show net + breakdown"):
+ *   "4,63,476 deducted − 48,201 refunded (9 failed orders)"  ·  mixed statuses → "(3 orders: 2 failed, 1 cancelled)".
+ * No refunds → just the deductions. An older API without the breakdown → the old "REDEEM points".
+ */
+function redeemedSubLine(pe: ProgramHealthData['pointsEconomy']): string {
+  if (pe.redeemedGross === undefined || pe.refunded === undefined) return 'REDEEM points';
+  if (pe.refunded === 0) return 'points deducted for redemptions';
+  const orders = pe.refundedOrders ?? 0;
+  const by = pe.refundedOrdersByStatus ?? {};
+  const words = new Map<string, number>();
+  const known = Object.keys(REFUND_STATUS_WORD).filter((s) => (by[s] ?? 0) > 0);
+  for (const s of known) words.set(REFUND_STATUS_WORD[s], by[s]);
+  const other = Object.entries(by).filter(([s]) => !REFUND_STATUS_WORD[s]).reduce((n, [, c]) => n + c, 0);
+  if (other > 0) words.set('other', other);
+  const noun = (n: number) => (n === 1 ? 'order' : 'orders');
+  let detail: string;
+  if (words.size === 1) {
+    const [word] = [...words.keys()];
+    detail = word === 'other' ? `${fmtInt(orders)} ${noun(orders)}` : `${fmtInt(orders)} ${word} ${noun(orders)}`;
+  } else if (words.size > 1) {
+    detail = `${fmtInt(orders)} ${noun(orders)}: ${[...words].map(([w, c]) => `${fmtInt(c)} ${w}`).join(', ')}`;
+  } else {
+    detail = `${fmtInt(orders)} ${noun(orders)}`;
+  }
+  return `${fmtInt(pe.redeemedGross)} deducted − ${fmtInt(pe.refunded)} refunded (${detail})`;
+}
 
 function fmtTimestamp(iso: string): string {
   const d = new Date(iso);
@@ -696,7 +735,7 @@ export default function AdminProgramHealthDashboardPage() {
             <StatCard label={`Issued · ${sumPeriodLabel}`} value={fmtInt(pointsEconomy.issued)} sub="EARN points" tenantWide={tw('pointsEconomy.issued')} notTypeSplit={nts('pointsEconomy.issued')}
               testId="pe-issued"
               icon={TrendingUp} iconBg="bg-green-100" iconColor="text-green-700" valColor="text-green-700" />
-            <StatCard label={`Redeemed · ${sumPeriodLabel}`} value={fmtInt(pointsEconomy.redeemed)} sub="REDEEM points" tenantWide={tw('pointsEconomy.redeemed')} notTypeSplit={nts('pointsEconomy.redeemed')}
+            <StatCard label={`Redeemed · ${sumPeriodLabel}`} value={fmtInt(pointsEconomy.redeemed)} sub={redeemedSubLine(pointsEconomy)} tenantWide={tw('pointsEconomy.redeemed')} notTypeSplit={nts('pointsEconomy.redeemed')}
               testId="pe-redeemed"
               icon={Gift} iconBg="bg-purple-100" iconColor="text-purple-600" valColor="text-purple-700" />
             <StatCard label="Outstanding Liability" value={fmtInt(pointsEconomy.outstandingLiabilityPoints)}

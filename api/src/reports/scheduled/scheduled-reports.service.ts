@@ -718,7 +718,7 @@ export class ScheduledReportsService {
     ]);
     // L3 (upload deductions): deductions + give-backs move the balance too — shown so the figures add up. Present only
     // when > 0 (every tenant without deductions renders exactly as before).
-    const [ded, back] = await Promise.all([
+    const [ded, back, refunds] = await Promise.all([
       this.prisma.walletTransaction.aggregate({
         where: {
           createdAt: this.range(w), transactionType: 'DEBIT_ADJUSTMENT', referenceType: 'CREDIT_BATCH',
@@ -733,12 +733,23 @@ export class ScheduledReportsService {
         },
         _sum: { points: true },
       }),
+      // Redemption refunds (WalletService.reverse — the only writer of CREDIT_REVERSAL / REDEMPTION_ORDER), shown next
+      // to the GROSS "redeemed" so the window's movements add up (owner 2026-12-09, Redeemed net + breakdown).
+      this.prisma.walletTransaction.aggregate({
+        where: {
+          createdAt: this.range(w), transactionType: 'CREDIT_REVERSAL', referenceType: 'REDEMPTION_ORDER',
+          wallet: { partner: { clientId } },
+        },
+        _sum: { points: true },
+      }),
     ]);
     const deductedUploads = Math.abs(num(ded?._sum?.points));
     const deductionsGivenBack = Math.abs(num(back?._sum?.points));
+    const redemptionRefunds = Math.abs(num(refunds?._sum?.points));
     return {
       credited: sum('EARN'),
       redeemed: Math.abs(sum('REDEEM')),
+      ...(redemptionRefunds > 0 ? { redemptionRefunds } : {}),
       expired: Math.abs(sum('EXPIRE')),
       ...(deductedUploads > 0 ? { deductedUploads } : {}),
       ...(deductionsGivenBack > 0 ? { deductionsGivenBack } : {}),
