@@ -103,7 +103,9 @@ function makePrisma(opts: { count?: number; rows?: any[]; staff?: any[] } = {}) 
   return p;
 }
 
-const allocation = (total = 0) => ({ removedHoldersInternal: jest.fn(async () => ({ total, byClub: [], rows: [] })) });
+/** No hops / redemptions unless a test says so (summary insights read the Allocate tree's balances through this). */
+const noBalances = () => jest.fn(async () => ({ people: [], edges: [], balances: new Map() }));
+const allocation = (total = 0) => ({ removedHoldersInternal: jest.fn(async () => ({ total, byClub: [], rows: [] })), distributionBalances: noBalances() });
 const svcOf = (p = makePrisma()) => new ScratchReportsService(p, allocation() as any);
 
 describe('masking proof (D1′ scope) — transactions list', () => {
@@ -701,6 +703,7 @@ describe('hide the tier (SALES_ISR + scratchHideTier ON)', () => {
     p.$queryRaw = jest.fn(async () => []);
     p.scratchClub.findMany = jest.fn(async () => [{ id: 'club1', name: 'Gold', sortOrder: 1 }, { id: 'club2', name: 'Elite', sortOrder: 2 }]);
     const alloc = {
+      distributionBalances: noBalances(),
       removedHoldersInternal: jest.fn(async () => ({
         total: 5,
         byClub: [{ clubId: 'club1', clubName: 'Gold', count: 2 }, { clubId: 'club2', clubName: 'Elite', count: 3 }],
@@ -773,5 +776,134 @@ describe('Gifsy hand-over (current link is a ROTATE token, no message carries it
     expect(p.scratchLinkToken.findMany).toHaveBeenCalledWith({ where: { clientId: T, hash: { in: ['h-rot'] }, source: 'ROTATE' }, select: { hash: true } });
     const plain = await svcOf().redemptions(u('CLIENT_ADMIN'), 'camp1', {});
     expect(plain.items[0].linkHandedOver).toBe(false);
+  });
+});
+
+describe('summary insights (owner 2026-12-09) — rates, people / zone tables, charts', () => {
+  // Real Allocate-tree balances (computeBalances) over EDGES: pool→N→Z→A→X ×10, pool→N→Z→A→R (removed) ×4; X redeemed 6
+  // (4 scratched), R redeemed 3 (3 scratched). Stored zone of every redemption: su-Z.
+  const { computeBalances } = jest.requireActual('../allocation/allocation.rules');
+  const hop = (path: (string | null)[], count: number) =>
+    path.slice(1).map((to, i) => ({ clubId: 'club1', kind: 'ALLOCATE', from: path[i], to, count }));
+  const balances = computeBalances({
+    hops: [...hop([null, 'su-N', 'su-Z', 'su-A', 'su-X'], 10), ...hop([null, 'su-N', 'su-Z', 'su-A', 'su-R'], 4)],
+    held: [{ salesUserId: 'su-X', clubId: 'club1', count: 4 }, { salesUserId: 'su-R', clubId: 'club1', count: 1 }],
+    redeemed: [{ salesUserId: 'su-X', clubId: 'club1', count: 6 }, { salesUserId: 'su-R', clubId: 'club1', count: 3 }],
+    edges: EDGES,
+  });
+  const people = EDGES.map((e, i) => ({
+    id: e.id, name: e.id, employeeCode: `E-${e.id}`, reportingToId: e.reportingToId, isActive: e.isActive, removed: e.deletedAt != null,
+    levelCode: LEVEL[e.id] ?? 'XSR', levelName: LEVEL[e.id] ?? 'XSR', level: i + 1,
+  }));
+  const alloc = () => ({
+    removedHoldersInternal: jest.fn(async () => ({ total: 0, byClub: [], rows: [] })),
+    distributionBalances: jest.fn(async () => ({ people, edges: EDGES, balances })),
+  });
+  const prismaWith = (features: Record<string, unknown> = {}) => {
+    const p = makePrisma();
+    p.client.findUnique = jest.fn(async () => ({ features: { scratchCards: true, ...features }, status: 'ACTIVE' }));
+    p.$queryRaw = jest.fn(async (strings: TemplateStringsArray) => {
+      const sql = strings.join('?');
+      if (sql.includes('"revealedAt" IS NOT NULL') && sql.includes('GROUP BY 1, 2, 3')) return [
+        { salesUserId: 'su-X', clubId: 'club1', zoneKey: 'su-Z', count: 4 },
+        { salesUserId: 'su-R', clubId: 'club1', zoneKey: 'su-Z', count: 3 },
+      ];
+      if (sql.includes('to_char')) return [{ day: new Date(NOW + 330 * 60_000).toISOString().slice(0, 10), cards: 9, redemptions: 2 }];
+      return [];
+    });
+    p.scratchRedemption.groupBy = jest.fn(async ({ by }: any) =>
+      by.includes('zoneKey') ? [{ zoneKey: 'su-Z', _sum: { cardCount: 9 } }] : [{ outletProgress: 'SCRATCHING', _count: { _all: 1 }, _sum: { cardCount: 2 } }],
+    );
+    // Zone labels: one read of the stored ZNM ids only (zoneLabeller); the viewer reads the plain edges.
+    p.salesUser.findMany = jest.fn(async ({ where }: any) => {
+      if (where.clientId !== T) return [];
+      if (where.id?.in) return EDGES.filter((e) => where.id.in.includes(e.id)).map((e) => ({ ...e, employeeCode: `E-${e.id}`, user: { name: `Name ${e.id}` } }));
+      return EDGES;
+    });
+    return p;
+  };
+  const dash = async (role: string, features: Record<string, unknown> = {}) => {
+    const p = prismaWith(features);
+    const a = alloc();
+    const d = await new ScratchReportsService(p, a as any).dashboard(u(role), 'camp1');
+    return { d, p, a };
+  };
+
+  it('HO: brand rates (pool-allocated base), one row per top person, zone table, club chart, IST days', async () => {
+    const { d, a, p } = await dash('CLIENT_ADMIN');
+    expect(a.distributionBalances).toHaveBeenCalledWith(T, 'camp1');
+    const i = d.insights;
+    expect(i.basis).toBe('BRAND');
+    expect(i.scope).toMatchObject({ received: 14, redeemed: 9, scratched: 7, redeemedRate: { count: 9, of: 14, pct: 64.3 }, scratchedRate: { count: 7, of: 9, pct: 77.8 } });
+    expect(i.people).toMatchObject({ level: 'TOP', rows: [expect.objectContaining({ salesUserId: 'su-N', received: 14, redeemed: 9, scratched: 7 })] });
+    expect(i.people!.rows).toHaveLength(1);
+    // Zones: ONLY the zone stored on each redemption — redeemed / scratched / scratched %, no received, no hierarchy walk.
+    expect(i.zones!.rows).toEqual([{ zoneKey: 'su-Z', zoneLabel: 'Name su-Z · E-su-Z', redeemed: 9, scratched: 7, scratchedRate: { count: 7, of: 9, pct: 77.8 } }]);
+    expect(p.salesUser.findMany.mock.calls.some((c: any[]) => c[0].select?.hierarchyLevel)).toBe(false);
+    expect(i.clubs).toEqual([{ id: 'club1', name: 'Gold', allocated: 14, redeemed: 9, scratched: 7 }]);
+    expect(i.daily.days.length).toBeGreaterThanOrEqual(2);
+    expect(i.daily.days[i.daily.days.length - 1]).toMatchObject({ cards: 9, redemptions: 2 });
+    expect(JSON.stringify(i)).not.toMatch(/Paise|amount/i);
+  });
+
+  it('manager (ASM): own figures incl. the whole downline (removed rep too); one row per DIRECT report; no zones; days scoped to the team', async () => {
+    const { d, p } = await dash('SALES_ASM');
+    const i = d.insights;
+    expect(i.basis).toBe('TEAM');
+    expect(i.scope).toMatchObject({ received: 14, redeemed: 9, scratched: 7 });
+    expect(i.people!.level).toBe('DIRECT');
+    expect(i.people!.rows.map((r: any) => r.salesUserId).sort()).toEqual(['su-R', 'su-X']);
+    expect(i.people!.rows.find((r: any) => r.salesUserId === 'su-R')).toMatchObject({ removed: true, received: 4, redeemed: 3, scratched: 3 });
+    expect(i.zones).toBeNull();
+    const dayCall = p.$queryRaw.mock.calls.find((c: any[]) => c[0].join('?').includes('to_char'));
+    // The team filter is the dashboard's own scope fragment (Prisma.Sql): me + everyone below me, removed rep included.
+    const scope = dayCall.slice(1).find((x: any) => x && typeof x.sql === 'string');
+    expect(scope.sql).toContain('"redeemedBySalesUserId" = ANY(');
+    expect(dayCall[0].join('?')).toContain('r."createdAt" >= ? AND r."createdAt" < ?');
+    expect([...scope.values[0]].sort()).toEqual(['su-A', 'su-R', 'su-X']);
+  });
+
+  it('a manager above sees the same person totals the Allocate tree shows for them (ZNM → ASM row = 14 / 9)', async () => {
+    const { d } = await dash('SALES_STATE_HEAD');
+    expect(d.insights.people!.rows).toEqual([expect.objectContaining({ salesUserId: 'su-A', received: 14, redeemed: 9, scratched: 7 })]);
+  });
+
+  it('rep: own figures only, no table, no zones', async () => {
+    const { d } = await dash('SALES_ISR');
+    expect(d.insights.basis).toBe('SELF');
+    expect(d.insights.people).toBeNull();
+    expect(d.insights.zones).toBeNull();
+    expect(d.insights.scope).toMatchObject({ received: 10, redeemed: 6, scratched: 4, redeemedRate: { pct: 60 } });
+    expect(d.insights.clubs).toEqual([expect.objectContaining({ name: 'Gold', allocated: 10 })]);
+  });
+
+  it('MIS (read-only): the same brand view as HO — rates, top rows, zones, club chart', async () => {
+    const { d } = await dash('MIS_USER');
+    expect(d.kind).toBe('MIS');
+    expect(d.insights.basis).toBe('BRAND');
+    expect(d.insights.scope).toMatchObject({ received: 14, redeemed: 9, scratched: 7 });
+    expect(d.insights.people).toMatchObject({ level: 'TOP', rows: [expect.objectContaining({ salesUserId: 'su-N', received: 14 })] });
+    expect(d.insights.zones!.rows).toHaveLength(1);
+    expect(d.insights.clubs).toEqual([expect.objectContaining({ name: 'Gold', allocated: 14 })]);
+  });
+
+  it('hide the tier: ISR + switch ON ⇒ the WHOLE dashboard response is club-free (real, non-empty balances); SO with the switch ON still gets clubs', async () => {
+    const { d, a } = await dash('SALES_ISR', { scratchHideTier: true });
+    expect(a.distributionBalances).toHaveBeenCalled();
+    // the balances really carry club1 figures — they must not leave the server for this login
+    expect(d.insights.scope).toMatchObject({ received: 10, redeemed: 6, scratched: 4 });
+    expect(d.insights.clubs).toBeNull();
+    expect(JSON.stringify(d)).not.toMatch(/Gold|club1/);
+    const so = await dash('SALES_ASM', { scratchHideTier: true });
+    expect(so.d.insights.clubs).toEqual([expect.objectContaining({ name: 'Gold' })]);
+  });
+
+  it('nothing allocated yet ⇒ rates have no base (pct null, shown "—")', async () => {
+    const p = prismaWith();
+    const a = { ...alloc(), distributionBalances: jest.fn(async () => ({ people, edges: EDGES, balances: new Map() })) };
+    p.$queryRaw = jest.fn(async () => []);
+    const d = await new ScratchReportsService(p, a as any).dashboard(u('CLIENT_ADMIN'), 'camp1');
+    expect(d.insights.scope).toMatchObject({ received: 0, redeemedRate: { pct: null }, scratchedRate: { pct: null } });
+    expect(d.insights.daily.days.every((x: any) => x.cards === 0)).toBe(true);
   });
 });

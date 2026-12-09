@@ -13,7 +13,7 @@
  * old dashboard stays at `/scratch/dashboard`, labelled "Summary" in the menu (one label: the layout maps each item's
  * single `label`; the Home tile itself says "My summary" for SALES).
  */
-import { House, LayoutDashboard, Share2, Ticket, ListChecks, Settings, Link2, FileSpreadsheet, BadgeCheck, Banknote, MoreHorizontal, Store, Network, History, UserCheck, FolderDown } from 'lucide-react';
+import { House, LayoutDashboard, Share2, Ticket, ListChecks, Settings, Link2, FileSpreadsheet, BadgeCheck, Banknote, MoreHorizontal, Store, Network, History, UserCheck, FolderDown, LogIn } from 'lucide-react';
 import type { NavItem } from '@/components/layout/nav-bottom';
 import { filterNavByMe, type ScratchMe, type ScratchNavKey, type ScratchViewerKind } from '@/lib/scratch/me';
 
@@ -21,6 +21,9 @@ export const SCRATCH_SALES_ROLES = ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM',
 
 /** Owner 2026-12-07 — the "Approver access" screen (which MIS users may approve). Not a prefix of /scratch/approvals. */
 export const SCRATCH_APPROVERS_PATH = '/scratch/approvers';
+
+/** Owner 2026-12-09 — "Login history" (who signed in when, active days per month). HO + Gifsy only. */
+export const SCRATCH_LOGIN_HISTORY_PATH = '/scratch/login-history';
 
 /**
  * `roles` = the coarse role gate (before /scratch/me answers, and the backend's own role sets); `navKey` = the
@@ -77,6 +80,10 @@ export const SCRATCH_NAV: ScratchNavItem[] = [
   // menus (admin layout + lib/scratch-landing.tsx). `?from=scratch`: a CLIENT_ADMIN of a mixed tenant (scratch cards on,
   // not scratch-only) lands in the full admin — the admin layout then shows "← Back to scratch cards" on this page.
   { href: ADMIN_HIERARCHY_FROM_SCRATCH, label: 'Employee hierarchy', icon: Network, roles: ['CLIENT_ADMIN', 'GIFSY_ADMIN'] },
+  // Owner 2026-12-09 — "Login history": last sign-in, sign-ins and active days per person of the brand. Head office +
+  // Gifsy only (exact role gate, no navKey — the API: CLIENT_ADMIN + assumed GIFSY_ADMIN); not MIS, not sales. Ranks after
+  // the most-used screens, so it sits under "More" on the phone bar.
+  { href: SCRATCH_LOGIN_HISTORY_PATH, label: 'Login history', icon: LogIn, roles: ['CLIENT_ADMIN', 'GIFSY_ADMIN'] },
   // 1b B2 — prize payments: Gifsy only (exact role gate, no navKey).
   { href: '/scratch/payments', label: 'Payments', icon: Banknote, roles: ['GIFSY_ADMIN'] },
   { href: '/scratch/setup', label: 'Setup', icon: Settings, roles: ['GIFSY_ADMIN'], navKey: 'setup' },

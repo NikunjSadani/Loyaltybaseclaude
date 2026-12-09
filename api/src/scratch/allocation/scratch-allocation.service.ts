@@ -745,6 +745,30 @@ export class ScratchAllocationService {
     };
   }
 
+  /**
+   * The Card Distribution Overview's figures for EVERY person of the brand (removed included) — the SAME `balanceMap`
+   * `team()` uses (tree Allocated = `received`, Redeemed = `selfRedeemed + teamRedeemed`), so the Summary rates
+   * (ScratchReportsService.dashboard → summary-insights.ts) always agree with the Allocate screen. No access check and
+   * no scope here: the caller has already resolved its viewer and picks the rows its scope allows. Tenant-scoped.
+   */
+  async distributionBalances(clientId: string, campaignId: string) {
+    const peopleAll = await this.people(this.prisma, clientId);
+    const edges = [...peopleAll.values()].map((p) => ({ id: p.id, reportingToId: p.reportingToId, deletedAt: p.deletedAt, isActive: p.isActive }));
+    const balances = await this.balanceMap(clientId, campaignId, edges, edges.map((e) => e.id));
+    const people = [...peopleAll.values()].map((p) => ({
+      id: p.id,
+      name: p.user?.name ?? 'Unknown person',
+      employeeCode: p.employeeCode ?? null,
+      reportingToId: p.reportingToId,
+      isActive: p.isActive,
+      removed: p.deletedAt != null,
+      levelCode: p.hierarchyLevel?.code ?? null,
+      levelName: p.hierarchyLevel?.name ?? null,
+      level: p.hierarchyLevel?.level ?? null,
+    }));
+    return { people, edges, balances };
+  }
+
   /** Derived balances (§2.3) for the given users (team-redeemed computed for them only). */
   private async balanceMap(
     clientId: string,

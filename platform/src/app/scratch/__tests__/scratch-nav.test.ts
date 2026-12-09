@@ -37,7 +37,7 @@ describe('scratch-nav — Home', () => {
       expect(hrefs[0]).toBe(SCRATCH_HOME_PATH);
       expect(hrefs).not.toContain('/scratch/approvals');
       expect(hrefs).not.toContain('/scratch/card-history');
-      expect(hrefs.filter((h) => !['/scratch/payments', '/scratch/outlets', '/admin/hierarchy?from=scratch', '/scratch/approvers', '/admin/downloads?from=scratch'].includes(h))).toEqual([SCRATCH_HOME_PATH]);
+      expect(hrefs.filter((h) => !['/scratch/payments', '/scratch/outlets', '/admin/hierarchy?from=scratch', '/scratch/approvers', '/scratch/login-history', '/admin/downloads?from=scratch'].includes(h))).toEqual([SCRATCH_HOME_PATH]);
     }
   });
 
@@ -79,13 +79,13 @@ describe('scratchHomeTiles — one tile per screen the user has, most-used first
 
   it('HO: Approvals, Summary, Transactions, Unclaimed, Allocate, Reports, then Approvers + Outlet list + Employee hierarchy + Downloads', () => {
     expect(labels(scratchHomeTiles('CLIENT_ADMIN', meOf('CLIENT_ADMIN', 'HO', { redeem: false, setup: false })))).toBe(
-      'Approvals,Summary,Transactions,Unclaimed,Allocate,Reports,Card history,Approver access,Outlet list,Employee hierarchy,Downloads',
+      'Approvals,Summary,Transactions,Unclaimed,Allocate,Reports,Card history,Approver access,Outlet list,Employee hierarchy,Login history,Downloads',
     );
   });
 
   it('Gifsy: Summary, Transactions, Approvals, Payments, Setup, Unclaimed, then the rest', () => {
     expect(labels(scratchHomeTiles('GIFSY_ADMIN', meOf('GIFSY_ADMIN', 'GIFSY', { redeem: false })))).toBe(
-      'Summary,Transactions,Approvals,Payments,Setup,Unclaimed,Allocate,Reports,Card history,Approver access,Employee hierarchy,Downloads',
+      'Summary,Transactions,Approvals,Payments,Setup,Unclaimed,Allocate,Reports,Card history,Approver access,Employee hierarchy,Login history,Downloads',
     );
   });
 
@@ -98,7 +98,7 @@ describe('scratchHomeTiles — one tile per screen the user has, most-used first
   });
 
   it('/me failed (null) → the role menu, ordered by the role — but never a grant-only item (MIS gets no Approvals)', () => {
-    expect(labels(scratchHomeTiles('CLIENT_ADMIN', null))).toBe('Approvals,Summary,Transactions,Unclaimed,Allocate,Reports,Card history,Approver access,Outlet list,Employee hierarchy,Downloads');
+    expect(labels(scratchHomeTiles('CLIENT_ADMIN', null))).toBe('Approvals,Summary,Transactions,Unclaimed,Allocate,Reports,Card history,Approver access,Outlet list,Employee hierarchy,Login history,Downloads');
     expect(labels(scratchHomeTiles('MIS_USER', null))).toBe('Summary,Transactions,Unclaimed,Reports,Card history');
   });
 });
@@ -247,5 +247,46 @@ describe('scratchRoleLabel / scratchAccessNote — one label everywhere (audit 2
     expect(scratchAccessNote(meOf('MIS_USER', 'MIS', { approvals: false }))).toBe('view only');
     expect(scratchAccessNote(meOf('MIS_USER', 'MIS', { approvals: true }))).toMatch(/you can approve cards under Approvals/);
     expect(scratchAccessNote(meOf('CLIENT_ADMIN', 'HO'))).toBe('');
+  });
+});
+
+describe('scratch-nav — Login history (/scratch/login-history, owner 2026-12-09)', () => {
+  const LH = '/scratch/login-history';
+  const hrefsFor = (role: string, me: ScratchMe | null) => scratchNavFor(role, me).map((i) => i.href);
+
+  it('the item: exact role gate CLIENT_ADMIN + GIFSY_ADMIN, no navKey', () => {
+    expect(SCRATCH_NAV.find((n) => n.href === LH)).toMatchObject({ label: 'Login history', roles: ['CLIENT_ADMIN', 'GIFSY_ADMIN'] });
+    expect(SCRATCH_NAV.find((n) => n.href === LH)?.navKey).toBeUndefined();
+  });
+
+  it.each([
+    ['CLIENT_ADMIN', 'HO'],
+    ['GIFSY_ADMIN', 'GIFSY'],
+  ] as const)('shown to %s — with /me, on the failed-/me fallback and as a Home tile', (role, kind) => {
+    expect(hrefsFor(role, meOf(role, kind))).toContain(LH);
+    expect(hrefsFor(role, null)).toContain(LH);
+    expect(scratchHomeTiles(role, meOf(role, kind)).map((i) => i.href)).toContain(LH);
+  });
+
+  it.each([
+    ['MIS_USER', 'MIS'],
+    ['SALES_HO', 'SALES'],
+    ['SALES_STATE_HEAD', 'SALES'],
+    ['SALES_ASM', 'SALES'],
+    ['SALES_SO', 'SALES'],
+    ['SALES_ISR', 'SALES'],
+    ['GIFSY_STAFF', 'GIFSY'],
+  ] as const)('hidden from %s — whatever /me says, and on the fallback', (role, kind) => {
+    expect(hrefsFor(role, meOf(role, kind))).not.toContain(LH);
+    expect(hrefsFor(role, null)).not.toContain(LH);
+    expect(scratchHomeTiles(role, meOf(role, kind)).map((i) => i.href)).not.toContain(LH);
+  });
+
+  it('the HO / Gifsy phone bars are unchanged — Login history sits under More', () => {
+    for (const [role, kind] of [['CLIENT_ADMIN', 'HO'], ['GIFSY_ADMIN', 'GIFSY']] as const) {
+      const split = mobileNavSplit(scratchNavFor(role, meOf(role, kind)), role);
+      expect(labels(split.bar)).toBe('Home,Summary,Transactions,Approvals,More');
+      expect(split.more.map((m) => m.href)).toContain(LH);
+    }
   });
 });

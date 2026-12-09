@@ -368,21 +368,21 @@ Classification: **T** = tenant-scoped (new scratch module, behind tenant flag) �
 ### Phase 2 — incremental (after go-live; hours each)
 | Item | Hours | Class |
 |---|---|---|
-| Global server guard for scratch-only clients (D22′) | 5 | ⚠️P |
+| Global server guard for scratch-only clients (D22′) — ⏳ **owner to decide** (2026-12-09: runtime cost negligible with an in-memory list; the gap reaches only the scratch-only client's own account; my recommendation: not now) | 5 | ⚠️P |
 | ~~Apply client TDS method — deduct / gross-up (D17′)~~ — **handed to a CENTRAL TDS system (owner 2026-12-08)**: TDS method decided in one place across every benefit type, not scratch-only; picked up by the TDS work stream. State + open questions: design §6A.8 | 0 here | — |
 | ~~**Background apply of bank-result files**~~ — **moved into Phase 1b on 2026-12-03 via the Downloads pipeline (see §2); the sales-import-worker design below is NOT used** (owner 2026-12-02: deferred; safe in-request limit set now). Design (verified): run in the existing sales-import worker job using the SalesApplyJobs pattern (claim token + heartbeat, one tx per part marked DONE inside it), queued `scratch_payout_import_runs` + `_parts` tables (additive migration), confirm returns 202 + polling progress page, scratch-only 25 MB cap. ⚠️P: `api/src/sales-import/worker.main.ts`, `ingest/sales-import-worker.module.ts`, `sales-import-drain.controller.ts` (scratch failures isolated from Bajaj); uploads >15 MB also need either `platform/next.config.ts proxyClientMaxBodySize` (⚠️P) or scratch chunked upload (+4–5 h); 100k-row preview may also need to move to the background. No new infra/IAM/scheduler | 14–18 (+4–5) | ⚠️P |
 | WhatsApp delivery tracking — ✅ DONE 2026-12-01 (receipts ON in prod, verified) | 0 | — |
-| ZTMSE level | 6 | ⚠️P (hierarchy ladder) |
-| Self-service admin console (campaigns, tiers, templates, branding) | 16 | T/⚠️P |
-| Charts + redeemed-rate + login-history reports | 10 | T |
+| ZTMSE level — ⏳ owner to decide | 6 | ⚠️P (hierarchy ladder) |
+| ~~Self-service admin console~~ — keep setup with Gifsy (owner 2026-12-09) | 0 | — |
+| Charts + redeemed-rate + login-history reports — ✅ **BUILT 2026-12-09** (Summary rates + people/zone tables + 2 charts; Login history screen for HO/Gifsy; 3 audit rounds each; UAT guide 14A–14B) | 10 | T |
 | Card distribution tree view — ✅ DONE 2026-12-07 (Allocate rebuild, `allocate/_components/distribution-tree.tsx`) | 0 | — |
-| Fraud flags + review queue (UPI number = employee mobile, same UPI on several outlets, speed) | 10 | T |
-| Automatic unclaimed-link reminders | 4 | T |
-| UPI payout via API | 16–24 | T (provider-dependent) |
-| Outlet-facing status page | 5 | T |
-| Regional languages | 8 | T |
-| Maker-checker approvals | 6 | T |
-| Migrate old-app campaign data (if needed) | 10 | T |
+| ~~Fraud flags + review queue~~ — not needed (owner 2026-12-09); the 4 existing flags + "Flagged to check only" stay | 0 | — |
+| ~~Automatic unclaimed-link reminders~~ — not needed (owner 2026-12-09); manual resend stays | 0 | — |
+| ~~UPI payout via API~~ — keep the bank file for now (owner 2026-12-09) | 0 | — |
+| ~~Outlet-facing status page~~ — leave as it is (owner 2026-12-09) | 0 | — |
+| ~~Regional languages~~ — not required now (owner 2026-12-09) | 0 | — |
+| ~~Maker-checker approvals~~ — not needed (owner 2026-12-09); one-step approval stays | 0 | — |
+| ~~Migrate old-app campaign data~~ — not needed (owner 2026-12-09); Pladis starts fresh | 0 | — |
 
 ## 5. Calendar view (secondary — derived from hours)
 

@@ -1,6 +1,6 @@
 # Scratch cards — UAT walkthrough on staging (Pladis India)
 
-_Updated 2026-12-08 for staging `fc174e6b` (approver access, Card history, head office outlet list / hierarchy / Downloads, bulk allocation by Excel, resend by channel, the two Pladis switches). Screen and button names below are taken from the code, word for word._
+_Updated 2026-12-09: + Summary rates and charts, Login history (14A–14B). Earlier: staging `fc174e6b` (approver access, Card history, head office outlet list / hierarchy / Downloads, bulk allocation by Excel, resend by channel, the two Pladis switches). Screen and button names below are taken from the code, word for word._
 _Use it for your own run-through first, then to walk Pladis through their UAT._
 
 ---
@@ -281,6 +281,27 @@ When ON:
 **Gifsy fixes and the 194R tax (one paragraph):** prizes won by an outlet with no ID are still recorded for 194R straight away, under a temporary reference. When the outlet gets its real ID, its 194R rows move to that ID automatically and the screen lists them under **194R rows moved to the new Outlet IDs**. If a rep added a shop that already exists, Gifsy presses **Same shop as…** on that row, types the **Outlet ID of that shop** and a **Reason**, and presses **Move to that outlet**: its 194R rows move there. If an upload gave the wrong ID, Gifsy presses **Undo wrong ID** (or **Undo same shop**), with a reason, and the rows move back. Rows from an earlier, already-closed financial year keep what was recorded; the platform never redoes TDS already worked out, and says so loudly when it finds such rows.
 
 ✅ Try (only after Gifsy turns the switch on for a test): as XSR1, search an outlet mapped to XSR2 → it is not in your list. Add a new outlet with a name + beat → redeem → it shows "— (new, no ID yet)" in the HO outlet list. Add the same name + beat again → refused.
+
+---
+
+## 14A. Everyone — rates and charts (Summary)
+
+Menu **Summary** ("My summary" for reps), below "Needs attention". Counts only — never amounts.
+- **Rates:** **Redeemed rate** = cards redeemed ÷ cards that reached you (and your team), and **Scratched rate** = cards scratched ÷ cards redeemed, e.g. "62% — 310 of 500". "—" when there is nothing to divide by. Head office, MIS and Gifsy see the whole campaign.
+- **People table:** head office / MIS / Gifsy see the top of the team; a manager sees their direct reports — each row includes that person's whole team. A vacant manager post is replaced by the people below it (their own cards show on a "(removed) — own cards only" row); a manager's own cards show on "You — own cards". The rows add up to the Rates figure. Over 100% is marked ⚠ ("people moved between teams after receiving cards").
+- **Zones** (head office / MIS / Gifsy): Redeemed, Scratched, Scratched % by the zone recorded on each redemption — the same as the Zones list.
+- **Charts:** **Redemptions per day** (the last 90 days of the campaign, or the campaign so far) and **Cards by club** (Allocated / Redeemed / Scratched). Each chart has **Show as a table**. The club chart is not shown to ISR / XSR when "Hide the tier" is on.
+
+✅ Try: as HO, the people rows add up to the Rates card. As the SO above XSR1, only your team appears. As XSR1, only your own rates (no table).
+
+---
+
+## 14B. HO / Gifsy — who signs in (Login history)
+
+Menu **Login history** (head office and Gifsy only; under **More** on a phone). One row per person: Name, Employee ID, Role / level, Mobile (masked), Status, **Last sign-in**, **Sign-ins** (each OTP sign-in — staying signed in is not a new one), **Active days** this month, last month and per month for 6 months (a day the person used the app; counted from 30 Jun 2026).
+- Filters: Role / level, Search (name, employee ID, or the **last 1–4 digits** of the mobile), **Never signed in**, **Not active in the last 30 days**, **Hide removed / left people (N)** (on by default). **Download Excel** gives the same filtered rows (mobiles masked).
+
+✅ Try: tick "Never signed in" — the count next to it matches the rows. MIS / sales users don't see this menu item.
 
 ---
 

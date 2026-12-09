@@ -62,6 +62,7 @@ import {
 } from './reports.rules';
 import { SCRATCH_PROGRESS_VALUES, ScratchRedemptionFiltersDto, ScratchRedemptionListQueryDto } from './dto/scratch-reports.dto';
 import { outletMappingEnabledFrom } from '../outlets/outlet-mapping';
+import { dailySeries, dailyWindow, figureReader, personRows, scratchedTotals, topLevelIds, withRates, zoneRows } from './summary-insights';
 import { mappedIsrLabels, mappedIsrText } from '../outlets/isr-labels';
 
 type Db = PrismaService | Prisma.TransactionClient;
@@ -789,10 +790,14 @@ export class ScratchReportsService {
     // Tier hidden: the removed-holders tile keeps its counts but loses every club — ONE row per holder, clubs merged.
     const removed = v.hideTier ? { ...removedAll, byClub: [], rows: mergeHolderClubs(removedAll.rows) } : removedAll;
 
+    // Rates, per-person / per-zone tables, chart series (owner 2026-12-09) — counts only (summary-insights.ts).
+    const insights = await this.insights(v, c, clubs, scopeSql);
+
     return {
       campaign: { id: c.id, name: c.name, code: c.code, startsAt: c.startsAt, endsAt: c.endsAt, ...ScratchReportsService.liveOf(state) },
       kind: v.kind,
       scope: v.sales ? 'team' : 'all',
+      insights,
       seesAmounts: seesAmounts(v.kind),
       clubs: clubRows,
       redemptions: { total: redemptionsTotal, pendingLinks, byProgress: progress },
@@ -801,6 +806,85 @@ export class ScratchReportsService {
       zones,
       removedHolders: removed,
       needsAttention: { selfDealing },
+    };
+  }
+
+  /**
+   * Summary rates + tables + chart series (owner decision 2026-12-09; definitions in summary-insights.ts). COUNTS ONLY.
+   * Per-person figures come from ScratchAllocationService.distributionBalances — the Card Distribution Overview's own
+   * `balanceMap` — so Summary and Allocate always agree. Scope:
+   *   HO / Gifsy / MIS — brand figures (cards allocated out of the pool), one row per top-of-brand person, zone table
+   *                      (by the zone stored on each redemption only — redeemed / scratched / scratched %).
+   *   SALES            — their own figures incl. their whole downline (removed people included); one row per DIRECT
+   *                      report; a rep with nobody below gets no table. No zone table.
+   * Tier hidden (SALES_ISR + switch ON): `clubs: null` — the club chart's data never leaves the server.
+   */
+  private async insights(v: ScratchViewer, c: CampaignRow, clubs: Array<{ id: string; name: string }>, scopeSql: Prisma.Sql) {
+    const clientId = v.clientId;
+    const campaignId = c.id;
+    const { people, edges, balances } = await this.allocation.distributionBalances(clientId, campaignId);
+    const scratchedRaw = await this.prisma.$queryRaw<{ salesUserId: string; clubId: string; zoneKey: string; count: number | bigint }[]>`
+      SELECT r."redeemedBySalesUserId" AS "salesUserId", c."clubId" AS "clubId", r."zoneKey" AS "zoneKey", COUNT(*)::int AS count
+      FROM scratch_cards c JOIN scratch_redemptions r ON r.id = c."redemptionId" AND r."clientId" = ${clientId}
+      WHERE c."clientId" = ${clientId} AND c."campaignId" = ${campaignId} AND c."revealedAt" IS NOT NULL
+      GROUP BY 1, 2, 3`;
+    const scratchedRows = scratchedRaw.map((r) => ({ salesUserId: r.salesUserId, clubId: r.clubId, zoneKey: r.zoneKey, count: num(r.count) }));
+    const fig = figureReader(balances, scratchedTotals(edges, scratchedRows), scratchedRows);
+    const me = v.sales?.id ?? null;
+    const scopeOf = (clubId?: string) => (me ? fig.person(me, clubId) : fig.brand(clubId));
+
+    // People table: HO / Gifsy / MIS = top of the brand; a manager = direct reports; a rep (nobody below) = none.
+    const top = topLevelIds(people, me, (id) => fig.person(id), (id) => fig.own(id));
+    const peopleTable =
+      // A rep (nobody below) gets no table — their own figures are the Rates card; the "You" row is not a reason.
+      v.sales && v.sales.liveBelow.size === 0 && top.every((r) => r.self)
+        ? null
+        : { level: me ? ('DIRECT' as const) : ('TOP' as const), rows: personRows(people, top, (id) => fig.person(id), (id) => fig.own(id)) };
+
+    // Zone table — HO / Gifsy / MIS only. ONLY the zone stored on each redemption (as GET …/zones): no hierarchy walk.
+    let zoneTable: null | { zoneLevelLabel: string; rows: ReturnType<typeof zoneRows> } = null;
+    if (!v.sales) {
+      const draws = await this.prisma.scratchRedemption.groupBy({ by: ['zoneKey'], where: { clientId, campaignId }, _sum: { cardCount: true } });
+      const redeemedByZone = new Map<string, number>();
+      for (const d of draws) redeemedByZone.set(d.zoneKey, (redeemedByZone.get(d.zoneKey) ?? 0) + (d._sum.cardCount ?? 0));
+      const scratchedByZone = new Map<string, number>();
+      for (const r of scratchedRows) scratchedByZone.set(r.zoneKey, (scratchedByZone.get(r.zoneKey) ?? 0) + r.count);
+      const labelOf = await this.zoneLabeller(clientId, [...redeemedByZone.keys(), ...scratchedByZone.keys()]);
+      zoneTable = {
+        zoneLevelLabel: rungDisplayLabel(clientId, ZONE_LEVEL_CODE),
+        rows: zoneRows({ labelOf, redeemedByZone, scratchedByZone, unzonedKey: UNZONED }),
+      };
+    }
+
+    // Redemptions per IST day — the last 90 days of the campaign up to today / its end, within scope.
+    const range = { startsAt: c.startsAt, endsAt: c.endsAt, now: new Date() };
+    const window = dailyWindow(range);
+    const dayRows = window.from
+      ? await this.prisma.$queryRaw<{ day: string; cards: number | bigint; redemptions: number | bigint }[]>`
+          SELECT to_char((r."createdAt" + interval '330 minutes')::date, 'YYYY-MM-DD') AS day,
+            COALESCE(SUM(r."cardCount"), 0)::int AS cards, COUNT(*)::int AS redemptions
+          FROM scratch_redemptions r
+          WHERE r."clientId" = ${clientId} AND r."campaignId" = ${campaignId}
+            AND r."createdAt" >= ${window.startsAt} AND r."createdAt" < ${window.endsBefore} ${scopeSql}
+          GROUP BY 1`
+      : [];
+    const daily = dailySeries(
+      dayRows.map((r) => ({ day: String(r.day), cards: num(r.cards), redemptions: num(r.redemptions) })),
+      range,
+    );
+
+    return {
+      /** BRAND = HO / Gifsy / MIS; TEAM = a manager (them + everyone below); SELF = a rep with nobody below. */
+      basis: !v.sales ? ('BRAND' as const) : peopleTable ? ('TEAM' as const) : ('SELF' as const),
+      scope: withRates(scopeOf()),
+      people: peopleTable,
+      zones: zoneTable,
+      daily,
+      /** null when the tier is hidden from this caller — never a club name or a per-club figure. */
+      clubs: v.hideTier ? null : clubs.map((k) => {
+        const f = scopeOf(k.id);
+        return { id: k.id, name: k.name, allocated: f.received, redeemed: f.redeemed, scratched: f.scratched };
+      }),
     };
   }
 

@@ -19,6 +19,8 @@
  * Transactions filtered to flagged rows. SALES get null and never see it. Heading is "Redemptions to check: N"; the card
  * is red and says "possible self-dealing" only when a staff-phone / staff-UPI / shared-UPI rule matched — a
  * "many not-in-list outlets" match alone is an amber card (audit 2026-12-04).
+ * Rates + per-person / per-zone tables + redemptions-per-day and by-club charts (owner 2026-12-09): see
+ * ./_components/summary-insights.tsx — counts only; the server decides scope and hides club data for tier-hidden logins.
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
@@ -33,6 +35,7 @@ import { LIVE_STATE_LABEL } from '@/lib/scratch/setup';
 import { scratchAccessNote, type ScratchMe, type ScratchMeCampaign } from '@/lib/scratch/me';
 import { isSelfDealingCode, progressLabel, RISK_FLAG_CODES, riskFlagLabel, scratchReportsApi, zoneLabel, type ScratchDashboard, type ScratchZones } from '@/lib/scratch/reports';
 import { ClosedBanner, ErrorBox, Loading, WithScratchCampaign } from '../_components/scratch-shared';
+import { SummaryInsights } from './_components/summary-insights';
 
 type Load<T> = { status: 'loading' } | { status: 'error'; message: string } | { status: 'ready'; data: T };
 
@@ -334,6 +337,9 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
           {attention.length ? attention : <Attention tone="ok" title="Nothing needs attention right now." />}
         </ul>
       </section>
+
+      {/* Rates, people / zone tables, charts (owner 2026-12-09) — absent from an older server, then nothing is drawn. */}
+      {d.insights && <SummaryInsights insights={d.insights} />}
 
       <Card>
         <CardHeader>

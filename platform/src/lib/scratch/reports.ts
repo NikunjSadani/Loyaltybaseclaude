@@ -212,6 +212,82 @@ export interface ScratchDashboard {
   needsAttention: {
     selfDealing: null | { redemptions: number; byRule: Record<RiskFlagCode, number>; rules: string[] };
   };
+  /** Rates, people / zone tables, chart series (owner 2026-12-09) — counts only. Absent from an older server. */
+  insights?: ScratchInsights;
+}
+
+/** count ÷ of; `pct` (1 decimal) is null when there is nothing to divide by — shown as "—". */
+export interface ScratchRate {
+  count: number;
+  of: number;
+  pct: number | null;
+}
+
+export interface ScratchRateFigures {
+  received: number;
+  redeemed: number;
+  scratched: number;
+  /** redeemed ÷ received */
+  redeemedRate: ScratchRate;
+  /** scratched ÷ redeemed */
+  scratchedRate: ScratchRate;
+}
+
+export interface ScratchPersonRateRow extends ScratchRateFigures {
+  salesUserId: string;
+  name: string;
+  employeeCode: string | null;
+  levelCode: string | null;
+  levelName: string | null;
+  removed: boolean;
+  inactive: boolean;
+  /** A removed manager's own cards only (its team is in the rows of the people promoted in its place). */
+  ownOnly?: boolean;
+  /** The viewer's own cards (kept + own redemptions) — "You — own cards"; the rows then add up to the Rates card. */
+  self?: boolean;
+}
+
+/** By the zone STORED on each redemption only (a card has no zone until it is redeemed) — no received / redeemed %. */
+export interface ScratchZoneRateRow {
+  zoneKey: string;
+  zoneLabel: string;
+  redeemed: number;
+  scratched: number;
+  /** scratched ÷ redeemed */
+  scratchedRate: ScratchRate;
+}
+
+export interface ScratchInsights {
+  /** BRAND = HO / Gifsy / MIS; TEAM = a manager and everyone below; SELF = a rep with nobody below. */
+  basis: 'BRAND' | 'TEAM' | 'SELF';
+  scope: ScratchRateFigures;
+  /** TOP = one row per top-of-brand person; DIRECT = one row per direct report. null for a rep. */
+  people: null | { level: 'TOP' | 'DIRECT'; rows: ScratchPersonRateRow[] };
+  /** HO / Gifsy / MIS only. */
+  zones: null | { zoneLevelLabel: string; rows: ScratchZoneRateRow[] };
+  /** Cards redeemed per IST day (YYYY-MM-DD), the campaign's last `maxDays` days at most; `capped` = it ran longer. */
+  daily: {
+    days: { day: string; cards: number; redemptions: number }[];
+    capped: boolean;
+    maxDays: number;
+    /** Started and not yet ended — the period ends today ("Campaign so far"). */
+    running?: boolean;
+    /** The period shown — the last `maxDays` days of the campaign up to today / its end; null before it starts. */
+    from?: string | null;
+    to?: string | null;
+  };
+  /** null when the tier (club) is hidden from this login. */
+  clubs: null | { id: string; name: string; allocated: number; redeemed: number; scratched: number }[];
+}
+
+/** "62%" / "66.7%"; "—" when there is nothing to divide by. Pure. */
+export function pctLabel(r: Pick<ScratchRate, 'pct'>): string {
+  return r.pct == null ? '—' : `${r.pct.toLocaleString('en-IN', { maximumFractionDigits: 1 })}%`;
+}
+
+/** "62% — 310 of 500"; "— (none yet)" when there is nothing to divide by. Pure. */
+export function rateLabel(r: ScratchRate): string {
+  return r.pct == null ? '— (none yet)' : `${pctLabel(r)} — ${r.count.toLocaleString('en-IN')} of ${r.of.toLocaleString('en-IN')}`;
 }
 
 export type ZoneBreakReason = 'DANGLING' | 'CYCLE' | 'TOO_DEEP';
