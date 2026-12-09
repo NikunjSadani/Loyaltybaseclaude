@@ -136,6 +136,25 @@ describe('Admin Overview — program filter', () => {
     await waitFor(() => expect(screen.queryByTestId('billing-progress-card')).not.toBeInTheDocument());
   });
 
+  it('OV-KYC: approved-KYC note with the excluded count on the key metrics + payout summary; Pending KYC says it is not limited', async () => {
+    mockFetch({ ...KPIS, availablePrograms: ['Only'], notProgramScoped: [], kycScope: 'APPROVED', notKycScoped: ['pendingKyc'], kycNotApprovedOutlets: 1290 });
+    render(<DashboardPage />);
+    expect(await screen.findByTestId('kpis-kyc-note')).toHaveTextContent(
+      'Approved-KYC outlets only · 1,290 outlets with KYC not yet approved are not counted (except Pending KYC)',
+    );
+    expect(screen.getByTestId('payout-kyc-note')).toHaveTextContent('Approved-KYC outlets only');
+    expect(screen.getByTestId('kpi-not-kyc-scoped-pendingKyc')).toHaveTextContent('not limited to approved outlets');
+    expect(screen.queryByTestId('kpi-not-kyc-scoped-activePartners')).not.toBeInTheDocument();
+  });
+
+  it('OV-KYC2: an older API without kycScope shows no approved-only claim', async () => {
+    mockFetch({ ...KPIS, availablePrograms: ['Only'], notProgramScoped: [] });
+    render(<DashboardPage />);
+    expect(await screen.findByText('4,321')).toBeInTheDocument();
+    expect(screen.queryByTestId('kpis-kyc-note')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('payout-kyc-note')).not.toBeInTheDocument();
+  });
+
   it('OV1b: older API without availablePrograms still renders today\'s tiles', async () => {
     mockFetch(KPIS);
     render(<DashboardPage />);

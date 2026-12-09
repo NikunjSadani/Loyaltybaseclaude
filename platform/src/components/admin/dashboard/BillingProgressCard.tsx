@@ -38,6 +38,7 @@ import { usePermissions } from '@/lib/use-permissions';
 import {
   TVS_REPORT_URL, canDownloadTargetVsSales, describeTvsFilters, isTvsBucketKey, tvsQueryString,
 } from '@/lib/target-vs-sales';
+import { kycScopeNoteText } from '@/lib/overview-kyc-scope';
 
 /** Backend: BILLING_PROGRESS_OUTLETS_KIND_ID (api/src/exports/kinds/batch2/billing-progress.kind.ts). */
 export const BILLING_PROGRESS_EXPORT_KIND = 'billing-progress-outlets';
@@ -76,8 +77,10 @@ export interface BillingProgressData {
   paceAsOf?: string | null;
   /** Past month whose data reaches its last day ("missed target"); false = data stops early. */
   fullMonth?: boolean;
-  /** Outlets with a positive target (KYC-pending included). */
+  /** Outlets with a positive target — approved-KYC outlets only (owner 2026-12-09). */
   outletsInScope: number;
+  /** Live outlets in the filters left out because their KYC is not approved (older API: absent). */
+  outletsKycNotApproved?: number;
   outletsWithoutTarget: number;
   outletsNotCovered?: number;
   targetsOutsideRoster?: number;
@@ -255,6 +258,8 @@ export function TargetVsSalesDownload({
       outletType: filters.outletType,
       managerId: filters.managerId,
       bucket: bucket?.key ?? null,
+      // Launched from the Overview → the same approved-KYC outlets as the card (the Reports page omits it).
+      kycScope: 'APPROVED',
     });
     void run(`${TVS_REPORT_URL}?${qs}`, {
       fallbackFileName: `target-vs-sales-${filters.month}-to-${filters.month}${bucket ? `-${bucket.key.toLowerCase().replace(/_/g, '-')}` : ''}.xlsx`,
@@ -633,7 +638,7 @@ function BillingBody({
     </p>
   ) : null;
   const kycNote = (
-    <p className="text-[11px] text-gray-500" data-testid="billing-kyc-note">Includes outlets whose KYC is still pending.</p>
+    <p className="text-[11px] text-amber-700" data-testid="billing-kyc-note">{kycScopeNoteText(data.outletsKycNotApproved)}</p>
   );
   const sideLines = (
     <div className="flex flex-col items-start gap-1">

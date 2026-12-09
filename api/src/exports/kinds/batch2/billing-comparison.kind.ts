@@ -14,6 +14,7 @@ import type { XlsxStreamWriter } from '../../../common/xlsx-stream';
 import { type BillingProgressFilters, parseBillingProgressFilters } from '../../../admin-core/dashboards/billing-progress';
 import { loadBillingComparison, type BillingComparisonData } from '../../../admin-core/dashboards/billing-comparison';
 import { unitSuffix } from './billing-progress.kind';
+import { OVERVIEW_KYC_SCOPE_DEFINITION, OVERVIEW_KYC_SCOPE_NOTE } from '../../../admin-core/dashboards/overview-kyc-scope';
 import { monthWords } from './kind-support';
 
 export const BILLING_COMPARISON_SLOWER_KIND_ID = 'billing-comparison-slower';
@@ -57,6 +58,11 @@ async function run(ctx: ExportRunContext, p: BillingComparisonExportParams, out:
     ['Program', p.program ?? 'All programs'],
     ['Outlet type', p.outletType ?? 'All outlet types'],
     ['Manager', p.managerId ? (data.managerName ?? 'Unknown manager') + ' (and their team)' : 'Everyone'],
+    ['Outlets counted', OVERVIEW_KYC_SCOPE_NOTE],
+    [
+      'Outlets with KYC not yet approved',
+      `${data.kycNotApproved} — left out of every figure and this list (for the filters above). ${OVERVIEW_KYC_SCOPE_DEFINITION}`,
+    ],
     ['Generated at (IST)', istDateTimeCell(ctx.now)],
   ];
   for (const r of aboutRows) await about.addRow(r);

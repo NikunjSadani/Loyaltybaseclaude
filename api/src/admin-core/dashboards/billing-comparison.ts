@@ -374,6 +374,8 @@ export interface BillingComparisonData {
   slowerThanUsual: { count: number; thresholdPct: number };
   slowerRows: SlowerRow[];
   managerName: string | null;
+  /** Live outlets in the filters left out because their KYC is not approved (the billing loader's count; 0 before it ran). */
+  kycNotApproved: number;
 }
 
 export interface BillingComparisonOptions {
@@ -427,6 +429,7 @@ export async function loadBillingComparison(
     slowerThanUsual: { count: 0, thresholdPct: SLOWER_THRESHOLD_PCT },
     slowerRows: [] as SlowerRow[],
     managerName: null as string | null,
+    kycNotApproved: 0,
   };
 
   // C6: the cheap check FIRST — a tenant with no kept day data that doesn't import sales stops here (no billing load).
@@ -444,6 +447,7 @@ export async function loadBillingComparison(
   const population = billing.inScope;
   base.kpi = kpi;
   base.managerName = billing.managerName;
+  base.kycNotApproved = billing.kycNotApproved;
   base.current.outlets = population.length;
 
   if (!kpi) return { ...base, reason: 'NO_KPI', message: 'No enabled KPI — nothing to compare.' };

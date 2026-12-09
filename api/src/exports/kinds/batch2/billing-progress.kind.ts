@@ -23,6 +23,7 @@ import {
   parseBillingProgressFilters,
   selectBillingRows,
 } from '../../../admin-core/dashboards/billing-progress';
+import { OVERVIEW_KYC_SCOPE_DEFINITION, OVERVIEW_KYC_SCOPE_NOTE } from '../../../admin-core/dashboards/overview-kyc-scope';
 import { monthWords } from './kind-support';
 
 export const BILLING_PROGRESS_OUTLETS_KIND_ID = 'billing-progress-outlets';
@@ -86,8 +87,13 @@ async function run(ctx: ExportRunContext, p: BillingProgressExportParams, out: X
       'Target rows not in the live roster (tenant-wide)',
       `${data.targetsOutsideRoster} — for outlets deleted, parked or not interested; not counted in this report`,
     ],
+    ['Outlets counted', OVERVIEW_KYC_SCOPE_NOTE],
+    [
+      'Outlets with KYC not yet approved',
+      `${data.kycNotApproved} — left out of every count and this list (for the filters above). ${OVERVIEW_KYC_SCOPE_DEFINITION}`,
+    ],
     ['Generated at (IST)', istDateTimeCell(ctx.now)],
-    ['Note', 'Includes outlets whose KYC is still pending (they can bill). Billed = achieved value of the KPI.'],
+    ['Note', 'Billed = achieved value of the KPI.'],
   ];
   for (const r of aboutRows) await about.addRow(r);
 

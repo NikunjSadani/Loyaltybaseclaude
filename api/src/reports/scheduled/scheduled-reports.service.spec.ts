@@ -986,6 +986,8 @@ describe('ScheduledReportsService — Daily Operations Digest', () => {
       'bajaj',
       { month: null, program: null, outletType: null, managerId: null },
       new Date(NOW),
+      // The internal digest keeps every live outlet (KYC-pending included) — only the Overview is approved-only.
+      { kycScope: 'ALL' },
     ]);
     expect(bajaj.billing).toEqual({
       ok: true,

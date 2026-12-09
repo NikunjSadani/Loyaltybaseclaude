@@ -21,6 +21,7 @@ import {
   type SameStoreFilters,
   STATUS_LABEL,
 } from '../../../admin-core/dashboards/same-store-growth';
+import { OVERVIEW_KYC_SCOPE_NOTE } from '../../../admin-core/dashboards/overview-kyc-scope';
 import { unitSuffix } from './billing-progress.kind';
 import { monthWords } from './kind-support';
 
@@ -53,6 +54,7 @@ async function run(ctx: ExportRunContext, p: SameStoreGrowthExportParams, out: X
     ['Current period', periodWords(cur)],
     ['Previous period', periodWords(prev)],
     ['KPI', d.kpi ? `${d.kpi.label} (${d.kpi.code})` : 'No enabled KPI'],
+    ['Outlets counted', d.kycScope === 'APPROVED' ? OVERVIEW_KYC_SCOPE_NOTE : 'Every outlet in the outlet master'],
     ['Status', d.comparable ? 'Compared' : (d.reason ?? 'Not available')],
   ];
   if (d.comparable && d.totals && d.sameStore && d.new && d.lost && d.deactivated) {
@@ -79,6 +81,7 @@ async function run(ctx: ExportRunContext, p: SameStoreGrowthExportParams, out: X
         ['Not counted: not in outlet master', `${n.notInOutletMaster.outlets} codes (previous ${n.notInOutletMaster.previous}, current ${n.notInOutletMaster.current}) — tenant-wide`],
         ['Not counted: outside KPI scope', `${n.outsideKpiScope.outlets} outlets (previous ${n.outsideKpiScope.previous}, current ${n.outsideKpiScope.current})`],
         ['Not counted: removed outlets not in day-by-day data', `${n.notInDayData.outlets} outlets (monthly values: previous ${n.notInDayData.previous}, current ${n.notInDayData.current})`],
+        ['Not counted: KYC not yet approved', `${n.kycNotApproved.outlets} outlets (previous ${n.kycNotApproved.previous}, current ${n.kycNotApproved.current})`],
       );
     }
     d.notes.forEach((t, i) => aboutRows.push([`Note ${i + 1}`, t]));

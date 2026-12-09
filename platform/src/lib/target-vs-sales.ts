@@ -57,6 +57,8 @@ export interface TvsQuery {
   outletType?: string | null;
   managerId?: string | null;
   bucket?: string | null;
+  /** 'APPROVED' = approved-KYC outlets only — sent ONLY by the Overview card's download (owner 2026-12-09). */
+  kycScope?: 'APPROVED' | null;
 }
 
 /** Query string for the report; empty filters are left out (absent = all). */
@@ -69,6 +71,7 @@ export function tvsQueryString(q: TvsQuery): string {
   if (q.outletType) sp.set('outletType', q.outletType);
   if (q.managerId) sp.set('managerId', q.managerId);
   if (q.bucket) sp.set('bucket', q.bucket);
+  if (q.kycScope) sp.set('kycScope', q.kycScope);
   return sp.toString();
 }
 

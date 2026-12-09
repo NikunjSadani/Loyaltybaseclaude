@@ -19,12 +19,16 @@ function monthBack(back: number): string {
 }
 
 const mockPrisma = {
-  channelPartner: { count: jest.fn() },
-  kycSubmission: { count: jest.fn() },
+  // Approved-KYC scope (2026-12-09): one approved owner.
+  channelPartner: { count: jest.fn(), findMany: jest.fn(async () => [{ id: 'cp1', isActive: true, deletedAt: null }]) },
+  kycSubmission: {
+    count: jest.fn(),
+    findMany: jest.fn(async () => [{ id: 'k1', partnerId: 'cp1', status: 'APPROVED', createdAt: new Date(1), updatedAt: new Date(1) }]),
+  },
   visibilityCapture: { count: jest.fn() },
   wallet: { aggregate: jest.fn() },
   payoutTransaction: { groupBy: jest.fn(), aggregate: jest.fn() },
-  outlet: { findMany: jest.fn() },
+  outlet: { findMany: jest.fn(), count: jest.fn(async () => 0) },
 };
 const mockTenantSettings = { getVisibilityEnabledUncached: jest.fn(), getEffectiveSettings: jest.fn() };
 const mockTenant = { resolveClient: jest.fn(), resolveVisibilityCaptureMode: jest.fn() };
@@ -80,7 +84,8 @@ describe('AdminCoreService.dashboardKpis — dashboard month', () => {
 
   it('All time → the exact pre-month payout query (no createdAt)', async () => {
     const res = await svc.dashboardKpis(user, undefined, parseDashboardMonth('all'));
-    expect(mockPrisma.payoutTransaction.groupBy.mock.calls[0][0].where).toEqual({ partner: { clientId: 'bajaj' } });
+    // Approved-KYC owners only (2026-12-09) — otherwise the exact pre-month query.
+    expect(mockPrisma.payoutTransaction.groupBy.mock.calls[0][0].where).toEqual({ partner: { clientId: 'bajaj', id: { in: ['cp1'] } } });
     expect(res.monthFilter.month).toBe('all');
   });
 
@@ -105,7 +110,7 @@ describe('AdminCoreService.dashboardKpis — dashboard month', () => {
     expect(seen[1]).toEqual(seen[0]);
     expect(seen[2]).toEqual(seen[0]);
     expect((seen[0] as unknown[])[0]).toEqual({
-      partner: { clientId: 'bajaj' },
+      partner: { clientId: 'bajaj', id: { in: ['cp1'] } },
       status: { in: ['PENDING', 'INITIATED', 'PROCESSING'] },
     });
   });

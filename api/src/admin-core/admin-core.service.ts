@@ -113,7 +113,9 @@ import {
   partnerOutletScope,
   partnerProgramScope,
   programNameIn,
+  liveOutletWhere,
 } from './dashboards/dashboard-program-filter';
+import { loadApprovedPartnerIds } from './dashboards/overview-kyc-scope';
 import { resolveVisibilityProgramLists } from '../visibility/visibility-scope.helper';
 import { resolveSalesPhotoViewLevels } from '../visibility/visibility-photo-levels';
 import { loadMonthStatusCounts } from '../visibility/visibility-metrics';
@@ -2294,6 +2296,13 @@ export class AdminCoreService {
    *   - `pendingPayouts` = TODAY's pending queue (PENDING / INITIATED / PROCESSING, any month) — a snapshot.
    *   - `visibility` = the picked month; under All time the CURRENT month (the page says so — the split is monthly).
    *   - Everything else (active partners, pending KYC, pending visibility queue, liability, owed) is a snapshot.
+   *
+   * APPROVED-KYC ONLY (owner 2026-12-09 — "show all the information as per the approved outlets only in the Overview",
+   * every client): active partners, points liability / owed, payouts (summary + pending) count only APPROVED owners
+   * (overview-kyc-scope.ts `loadApprovedPartnerIds` — the engine's canonical isPartnerPayable gate), and pending
+   * visibility only captures of their outlets. EXCEPTION: `pendingKyc` is by definition the not-yet-approved queue, so
+   * it is NOT approved-scoped (`notKycScoped: ['pendingKyc']`). `kycNotApprovedOutlets` = live outlets (in the program)
+   * whose KYC is not approved — shown on the page so the exclusion is never silent.
    */
   async dashboardKpis(user: JwtPayload, programName?: unknown, monthInput?: unknown) {
     const clientId = user.clientId;
@@ -2307,9 +2316,17 @@ export class AdminCoreService {
     // when a program is selected; unfiltered it runs in parallel with them.
     const catalogP = loadProgramCatalog(this.prisma, clientId);
     const variants = program ? (await catalogP).variantsOf(program) : null;
-    const partnerScope = partnerProgramScope(variants);
+    // Approved owners (canonical KYC gate) — ANDed into every partner-grain figure below.
+    const approvedIds = [...(await loadApprovedPartnerIds(this.prisma, clientId))];
+    const approvedOwner = { id: { in: approvedIds } };
+    const partnerScope = { ...partnerProgramScope(variants), ...approvedOwner };
+    const liveProgramOutlet: Prisma.OutletWhereInput = {
+      clientId,
+      ...liveOutletWhere(),
+      ...(variants ? { programName: programNameIn(variants) } : {}),
+    };
 
-    const [activePartners, pendingKyc, pendingVisibilityRaw, walletAggregate, payoutGroups, pendingPayoutAgg, visibilityEnabled, catalog] =
+    const [activePartners, pendingKyc, pendingVisibilityRaw, walletAggregate, payoutGroups, pendingPayoutAgg, visibilityEnabled, catalog, liveOutlets, liveApprovedOutlets] =
       await Promise.all([
         this.prisma.channelPartner.count({
           // isParent:false — parents (owner-group anchors) are non-operating; they must not
@@ -2317,11 +2334,12 @@ export class AdminCoreService {
           where: { clientId, isActive: true, deletedAt: null, isParent: false, ...partnerScope },
         }),
 
+        // NOT approved-scoped (the not-yet-approved queue itself) — program scope only, exactly as before.
         this.prisma.kycSubmission.count({
           where: {
             user: { clientId },
             status: { in: AdminCoreService.PENDING_KYC_STATUSES },
-            ...(variants ? { partner: partnerScope } : {}),
+            ...(variants ? { partner: partnerProgramScope(variants) } : {}),
           },
         }),
 
@@ -2333,7 +2351,7 @@ export class AdminCoreService {
               where: {
                 clientId,
                 status: 'SUBMITTED',
-                ...(variants ? { outlet: { programName: programNameIn(variants) } } : {}),
+                outlet: { partnerId: { in: approvedIds }, ...(variants ? { programName: programNameIn(variants) } : {}) },
               },
             }),
 
@@ -2367,6 +2385,10 @@ export class AdminCoreService {
 
         // Program dropdown source — full tenant list, independent of the active filter.
         catalogP,
+
+        // The "N outlets with KYC not yet approved are not counted" note: live outlets (in the program) − approved ones.
+        this.prisma.outlet.count({ where: liveProgramOutlet }),
+        this.prisma.outlet.count({ where: { ...liveProgramOutlet, partnerId: { in: approvedIds } } }),
       ]);
     const availablePrograms = catalog.available;
 
@@ -2387,7 +2409,7 @@ export class AdminCoreService {
       const counts = await loadMonthStatusCounts(this.prisma, clientId, cfg, vMonth, {
         now,
         freq: cfg.frequencyPerMonth,
-        extraOutlet: variants ? { programName: programNameIn(variants) } : undefined,
+        extraOutlet: { partnerId: { in: approvedIds }, ...(variants ? { programName: programNameIn(variants) } : {}) },
       });
       // The tile = Gifsy's WHOLE review queue (every month) — a capture from an earlier month still waiting is
       // still work to do; the picked month's share is shown beside it.
@@ -2448,6 +2470,10 @@ export class AdminCoreService {
       program,
       availablePrograms,
       notProgramScoped: [] as string[],
+      // Approved-KYC scope (owner 2026-12-09): every figure but pendingKyc counts approved-KYC owners / outlets only.
+      kycScope: 'APPROVED' as const,
+      notKycScoped: ['pendingKyc'],
+      kycNotApprovedOutlets: Math.max(0, (liveOutlets ?? 0) - (liveApprovedOutlets ?? 0)),
     };
   }
 

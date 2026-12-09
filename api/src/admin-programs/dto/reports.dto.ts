@@ -46,6 +46,15 @@ export class TargetVsSalesQueryDto {
   @IsOptional()
   @IsString()
   bucket?: string;
+
+  /**
+   * APPROVED = approved-KYC outlets only — sent by the Overview's "Download Target vs Sales (Excel)" (owner 2026-12-09:
+   * everything launched from the Overview counts approved-KYC outlets only). Absent / ALL = every outlet (the Reports
+   * page — unchanged). Validated in parseTargetVsSalesParams (parseKycScope).
+   */
+  @IsOptional()
+  @IsString()
+  kycScope?: string;
 }
 
 /**

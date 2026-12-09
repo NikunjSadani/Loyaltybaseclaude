@@ -34,6 +34,7 @@ import { DownloadActionStatus } from '@/components/exports/download-action-statu
 import { MonthlyCardNote } from './MonthPicker';
 import { type BridgeStep, SameStoreBridgeChart, fmtSignedAmount } from './SameStoreBridgeChart';
 import { DefinitionTooltip } from './DefinitionTooltip';
+import { KYC_SCOPE_LABEL } from '@/lib/overview-kyc-scope';
 
 /** Backend export kind (api/src/exports — `same-store-growth`). */
 export const SAME_STORE_EXPORT_KIND = 'same-store-growth';
@@ -120,6 +121,8 @@ const NOT_COUNTED_TEXT: Record<string, (n: number) => string> = {
   notInOutletMaster: (n) => `${fmtInt(n)} ${plural(n, 'outlet code', 'outlet codes')} in the sales data ${plural(n, 'is', 'are')} not in the outlet list (whole client)`,
   outsideKpiScope: (n) => `${fmtInt(n)} ${plural(n, 'outlet is', 'outlets are')} outside this KPI’s scope`,
   notInDayData: (n) => `${fmtInt(n)} removed ${plural(n, 'outlet is', 'outlets are')} not in the day-by-day data, so ${plural(n, 'it is', 'they are')} left out of the month in progress`,
+  // Owner 2026-12-09: the Overview counts approved-KYC outlets only (filtered on the server).
+  kycNotApproved: (n) => `${fmtInt(n)} ${plural(n, 'outlet', 'outlets')} with KYC not yet approved ${plural(n, 'is', 'are')} not counted (billed in either period)`,
 };
 
 type Obj = Record<string, unknown>;
@@ -561,6 +564,7 @@ export function SameStoreGrowthSection({
               ].filter(Boolean).join(' · ')}
             </p>
           )}
+          <p className="text-[11px] text-amber-700 mt-0.5" data-testid="same-store-kyc-note">{KYC_SCOPE_LABEL}</p>
           {allTime && <MonthlyCardNote month={month} className="mt-1.5" testId="same-store-monthly-note" />}
         </div>
         {refetching && (

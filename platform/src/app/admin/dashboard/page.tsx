@@ -26,6 +26,7 @@ import {
 } from '@/lib/dashboard-month';
 import { MonthPicker, MonthlyCardNote, SnapshotTag } from '@/components/admin/dashboard/MonthPicker';
 import { SameStoreGrowthSection } from '@/components/admin/dashboard/SameStoreGrowthSection';
+import { KYC_SCOPE_LABEL, kycScopeNoteText } from '@/lib/overview-kyc-scope';
 
 /* ─── KPI card data ──────────────────────────────────────────────────────────── */
 
@@ -119,6 +120,12 @@ interface ApiKpiData {
   availablePrograms?:    string[];
   /** Metric keys that stay tenant-wide when a program is selected. Older API: absent → []. */
   notProgramScoped?:     string[];
+  /** 'APPROVED' = every figure counts approved-KYC owners / outlets only (owner 2026-12-09). Older API: absent. */
+  kycScope?:             'APPROVED' | 'ALL';
+  /** Metric keys NOT limited to approved-KYC outlets (Pending KYC — the not-yet-approved queue itself). */
+  notKycScoped?:         string[];
+  /** Live outlets (in the program) whose KYC is not approved — left out of the approved-only figures. */
+  kycNotApprovedOutlets?: number;
 }
 
 /* ─── Page ───────────────────────────────────────────────────────────────────── */
@@ -312,6 +319,11 @@ export default function DashboardPage() {
         {billingScoped && (
           <p className="text-[11px] text-amber-700" data-testid="kpis-filter-scope-note">{scopeNoteText}</p>
         )}
+        {liveKpis?.kycScope === 'APPROVED' && (
+          <p className="text-[11px] text-amber-700" data-testid="kpis-kyc-note">
+            {kycScopeNoteText(liveKpis.kycNotApprovedOutlets)} (except Pending KYC)
+          </p>
+        )}
 
         {kpiError && (
           <div
@@ -373,6 +385,11 @@ export default function DashboardPage() {
                     </div>
                   )}
                   {tenantWide(card.key) && <TenantWideNote className="mt-1" />}
+                  {liveKpis?.kycScope === 'APPROVED' && (liveKpis.notKycScoped ?? []).includes(card.key) && (
+                    <p className="text-[11px] text-gray-500 mt-1" data-testid={`kpi-not-kyc-scoped-${card.key}`}>
+                      Outlets waiting for KYC approval — not limited to approved outlets
+                    </p>
+                  )}
                   {card.key === 'totalRedeemablePoints' && liveKpis && liabilitySplitNote(liveKpis.totalOwedPoints, liveKpis.owedWallets) && (
                     <p data-testid="kpi-liability-split" className="text-[11px] text-amber-700 mt-1">
                       {liabilitySplitNote(liveKpis.totalOwedPoints, liveKpis.owedWallets)}
@@ -404,6 +421,9 @@ export default function DashboardPage() {
             </p>
             {billingScoped && (
               <p className="text-[11px] text-amber-700 mt-0.5" data-testid="payout-filter-scope-note">{scopeNoteText}</p>
+            )}
+            {liveKpis?.kycScope === 'APPROVED' && (
+              <p className="text-[11px] text-amber-700 mt-0.5" data-testid="payout-kyc-note">{KYC_SCOPE_LABEL} (owners whose KYC is currently approved)</p>
             )}
           </div>
           <a href="/admin/payouts" className="text-xs text-[var(--brand-primary)] hover:text-[var(--brand-primary-dark)] font-medium shrink-0">

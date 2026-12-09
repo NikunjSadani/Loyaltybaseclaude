@@ -92,6 +92,7 @@ function payload(over: Partial<BillingProgressData> = {}): BillingProgressData {
     pacePct: 53,
     paceAsOf: '2026-11-16',
     outletsInScope: 300,
+    outletsKycNotApproved: 1290,
     outletsWithoutTarget: 42,
     outletsNotCovered: 0,
     targetsOutsideRoster: 0,
@@ -225,7 +226,11 @@ describe('BillingProgressCard', () => {
     // round-7 #1: a met bucket shows the exact pair (ACHIEVED: ₹9,50,000 billed vs ₹9,00,000 target → exact).
     expect(await screen.findByTestId('billing-bucket-ACHIEVED')).toHaveTextContent('Target ₹9,00,000 · Billed ₹9,50,000');
     expect(ns).toHaveAttribute('aria-label', expect.stringContaining('Not started: 120 outlets'));
-    expect(await screen.findByTestId('billing-kyc-note')).toHaveTextContent('Includes outlets whose KYC is still pending.');
+    // Owner 2026-12-09: approved-KYC outlets only; the excluded count is shown (never silent).
+    expect(await screen.findByTestId('billing-kyc-note')).toHaveTextContent(
+      'Approved-KYC outlets only · 1,290 outlets with KYC not yet approved are not counted',
+    );
+    expect(screen.getByTestId('billing-progress-card')).not.toHaveTextContent('KYC is still pending');
     expect(await screen.findByTestId('billing-totals-label')).toHaveTextContent('Billed vs target (outlets with a target)');
     expect(await screen.findByTestId('billing-no-target')).toHaveTextContent(
       '42 active outlets have no Sales target this month',
@@ -711,7 +716,7 @@ describe('BillingProgressCard — Target vs Sales download', () => {
     fireEvent.click(btn);
     await waitFor(() => expect(calls(fn, '/api/admin/reports/target-vs-sales?').length).toBe(1));
     expect(calls(fn, '/api/admin/reports/target-vs-sales?')[0]).toBe(
-      `/api/admin/reports/target-vs-sales?fromMonth=${prev}&toMonth=${prev}&format=xlsx&program=Gold&outletType=RETAIL&managerId=m1`,
+      `/api/admin/reports/target-vs-sales?fromMonth=${prev}&toMonth=${prev}&format=xlsx&program=Gold&outletType=RETAIL&managerId=m1&kycScope=APPROVED`,
     );
   });
 
@@ -726,7 +731,7 @@ describe('BillingProgressCard — Target vs Sales download', () => {
     fireEvent.click(btn);
     await waitFor(() => expect(calls(fn, '/api/admin/reports/target-vs-sales?').length).toBe(1));
     expect(calls(fn, '/api/admin/reports/target-vs-sales?')[0]).toBe(
-      `/api/admin/reports/target-vs-sales?fromMonth=${CUR_MONTH}&toMonth=${CUR_MONTH}&format=xlsx`,
+      `/api/admin/reports/target-vs-sales?fromMonth=${CUR_MONTH}&toMonth=${CUR_MONTH}&format=xlsx&kycScope=APPROVED`,
     );
   });
 
@@ -741,7 +746,7 @@ describe('BillingProgressCard — Target vs Sales download', () => {
     fireEvent.click(bucketBtn);
     await waitFor(() => expect(calls(fn, '/api/admin/reports/target-vs-sales?').length).toBe(1));
     expect(calls(fn, '/api/admin/reports/target-vs-sales?')[0]).toBe(
-      `/api/admin/reports/target-vs-sales?fromMonth=${CUR_MONTH}&toMonth=${CUR_MONTH}&format=xlsx&bucket=P20_40`,
+      `/api/admin/reports/target-vs-sales?fromMonth=${CUR_MONTH}&toMonth=${CUR_MONTH}&format=xlsx&bucket=P20_40&kycScope=APPROVED`,
     );
   });
 

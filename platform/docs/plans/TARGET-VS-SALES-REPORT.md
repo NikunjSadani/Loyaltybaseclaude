@@ -3,7 +3,7 @@
 Admin → Reports → **Target vs Sales Performance** (`/admin/reports/target-vs-sales`) and the Overview
 "Monthly billing progress" card's **Download Target vs Sales (Excel)**.
 
-- Endpoint: `GET /v1/admin/reports/target-vs-sales?fromMonth=YYYY-MM&toMonth=YYYY-MM[&format=xlsx][&program=][&outletType=][&managerId=][&bucket=]`
+- Endpoint: `GET /v1/admin/reports/target-vs-sales?fromMonth=YYYY-MM&toMonth=YYYY-MM[&format=xlsx][&program=][&outletType=][&managerId=][&bucket=][&kycScope=APPROVED|ALL]`
   (CLIENT_ADMIN / GIFSY_ADMIN + `targets:read`; GIFSY_STAFF with `targets:read`). JSON = on-screen preview (≤ 3 months);
   `format=xlsx` = export kind `target-vs-sales` (≤ 3 months streams now, 4–15 months → Downloads page).
 - Filter dropdowns: `GET /v1/admin/reports/target-vs-sales/filters` (same lists as the billing card).
@@ -11,6 +11,11 @@ Admin → Reports → **Target vs Sales Performance** (`/admin/reports/target-vs
   preview and the Excel), `api/src/reports/area/outlet-hierarchy.ts`, shared rules in
   `api/src/admin-core/dashboards/billing-progress.ts`. FE: `platform/src/app/admin/reports/target-vs-sales/page.tsx`,
   `platform/src/components/admin/dashboard/BillingProgressCard.tsx`, `platform/src/lib/target-vs-sales.ts`.
+- **Approved-KYC outlets only from the Overview (owner 2026-12-09, platform-wide):** the Overview card's download sends
+  `kycScope=APPROVED` → only outlets whose KYC is currently approved by Gifsy (the canonical points / payout gate,
+  `api/src/admin-core/dashboards/overview-kyc-scope.ts` → `loadOutletPayability` / `isPartnerPayable`); every other
+  outlet code (KYC not approved, or not in the outlet master) is left out and **counted on the About sheet**
+  ("Outlets with KYC not yet approved"). The Reports page sends nothing (= `ALL`, unchanged). An unknown value → 400.
 
 ## Columns (2026-11-23, owner-approved PLATFORM-WIDE — every tenant incl. Deoleo)
 

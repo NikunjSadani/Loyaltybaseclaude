@@ -39,6 +39,8 @@ type OutletSeed = {
   sub?: string | null;
   reps?: string[];
   clientId?: string;
+  /** The owner's CURRENT KYC status (default APPROVED — every pre-2026-12-09 fixture); null = no owner linked. */
+  kyc?: string | null;
 };
 
 interface World {
@@ -78,8 +80,18 @@ function makePrisma(w: World) {
           programCategory: o.sub ?? null,
           outletType: { code: o.type ?? 'RETAIL' },
           salesAssignments: (o.reps ?? []).map((salesUserId) => ({ salesUserId })),
+          partnerId: o.kyc === null ? null : `p-${o.code}`,
+          partner: o.kyc === null ? null : { clientId: tenantOf(o), isActive: true, deletedAt: null },
         }));
       }),
+    },
+    // The approved-KYC gate (loadOutletPayability): one submission per owner with the seed's status.
+    kycSubmission: {
+      findMany: jest.fn(async ({ where }: { where: { partnerId: { in: string[] } } }) =>
+        w.outlets
+          .filter((o) => o.kyc !== null && where.partnerId.in.includes(`p-${o.code}`))
+          .map((o) => ({ partnerId: `p-${o.code}`, status: o.kyc ?? 'APPROVED', createdAt: new Date(0), updatedAt: new Date(0), id: `k-${o.code}` })),
+      ),
     },
     salesUser: {
       findMany: jest.fn(async ({ where }: { where: { clientId: string; deletedAt?: null } }) =>
@@ -753,8 +765,15 @@ describe('billing-progress-outlets export kind', () => {
     const prisma = makePrisma(
       world({
         kpis: [{ clientId: T, code: 'CS', label: 'Cases', unit: 'cases', isPrimary: true, enabled: true }],
-        outlets: [{ code: 'A', program: 'Gold', reps: ['so1'] }],
-        targets: [{ outletCode: 'A', month: PAST, targetValues: { CS: 10 } }],
+        outlets: [
+          { code: 'A', program: 'Gold', reps: ['so1'] },
+          // KYC pending (awaiting Gifsy) — left out of the list, counted on the About sheet.
+          { code: 'P', program: 'Gold', reps: ['so1'], kyc: 'PENDING_GIFSY' },
+        ],
+        targets: [
+          { outletCode: 'A', month: PAST, targetValues: { CS: 10 } },
+          { outletCode: 'P', month: PAST, targetValues: { CS: 10 } },
+        ],
         sales: [{ outletCode: 'A', month: PAST, kpiValues: { CS: 2 }, updatedAt: new Date() }],
         salesUsers: [
           { id: 'asm1', reportingToId: null, level: 3, code: 'ASM', name: 'Asha' },
@@ -791,8 +810,97 @@ describe('billing-progress-outlets export kind', () => {
     expect(about.Manager).toBe('Asha (and their team)');
     expect(about['Data as of']).toBe(istDateKeyNow());
     expect(about['Generated at (IST)']).toBe(istDateTimeCell(now));
-    expect(String(about.Note)).toContain('KYC is still pending');
+    expect(String(about.Note)).not.toContain('KYC is still pending');
+    expect(about['Outlets counted']).toBe('Approved-KYC outlets only');
+    expect(String(about['Outlets with KYC not yet approved'])).toMatch(/^1 — left out/);
+    expect(sheets[1].rows.map((r) => r[0])).toEqual(['A']); // the pending-KYC outlet is not on the list
     expect(String(about['Target rows not in the live roster (tenant-wide)'])).toMatch(/^0 — /);
     expect(sheets[1].headers.slice(6, 8)).toEqual(['Target (cases)', 'Billed (cases)']);
+  });
+});
+
+describe('approved-KYC outlets only (owner 2026-12-09 — the Overview)', () => {
+  const kycWorld = () =>
+    world({
+      outlets: [
+        { code: 'OK1', program: 'Gold' },
+        { code: 'OK2', program: 'Gold' },
+        { code: 'PEND', program: 'Gold', kyc: 'PENDING_GIFSY' },
+        { code: 'REKYC', program: 'Gold', kyc: 'RE_KYC_REQUIRED' },
+        { code: 'NOKYC', program: 'Silver', kyc: null },
+        { code: 'NOTAR', program: 'Gold', kyc: 'SUBMITTED' },
+      ],
+      targets: ['OK1', 'OK2', 'PEND', 'REKYC', 'NOKYC'].map((c) => ({ outletCode: c, month: PAST, targetValues: { TOTAL: 100 } })),
+      sales: [
+        { outletCode: 'OK1', month: PAST, kpiValues: { TOTAL: 100 } },
+        { outletCode: 'OK2', month: PAST, kpiValues: { TOTAL: 10 } },
+        { outletCode: 'PEND', month: PAST, kpiValues: { TOTAL: 1000 } },
+        { outletCode: 'REKYC', month: PAST, kpiValues: { TOTAL: 50 } },
+        { outletCode: 'NOKYC', month: PAST, kpiValues: { TOTAL: 5 } },
+      ],
+    });
+
+  it('default (APPROVED): pending / re-KYC / no-KYC outlets are excluded from every count and ₹ sum, and counted', async () => {
+    const d = await load(kycWorld());
+    expect(d.kycScope).toBe('APPROVED');
+    expect(d.inScope.map((r) => r.outletCode).sort()).toEqual(['OK1', 'OK2']);
+    expect(d.noTarget).toEqual([]); // NOTAR (KYC submitted, no target) is excluded, not "No target"
+    expect(d.kycNotApproved).toBe(4);
+    const s = summarizeBillingProgress(d);
+    expect(s.outletsInScope).toBe(2);
+    expect(s.totals).toEqual({ targetSum: 200, achievedSum: 110 });
+    expect(s.outletsKycNotApproved).toBe(4);
+    expect(s.kycScope).toBe('APPROVED');
+    expect(s.buckets.find((b) => b.key === 'ACHIEVED')!.count).toBe(1);
+    expect(s.behindPace.count).toBe(1); // OK2 only — PEND / REKYC never reach the behind-pace list
+    expect(selectBillingRows(d, 'BEHIND_PACE').map((r) => r.outletCode)).toEqual(['OK2']);
+  });
+
+  it('the excluded count follows the filters (program)', async () => {
+    const d = await load(kycWorld(), { program: 'Silver' });
+    expect(d.inScope).toEqual([]);
+    expect(d.kycNotApproved).toBe(1); // NOKYC only
+  });
+
+  it('an APPROVED KYC whose owner account is inactive / removed is NOT approved (isPartnerPayable)', async () => {
+    const w = kycWorld();
+    const prisma = makePrisma(w);
+    const base = prisma.outlet.findMany;
+    prisma.outlet.findMany = jest.fn(async (args: never) => {
+      const rows = (await base(args)) as Array<Record<string, unknown>>;
+      return rows.map((r) => (r.outletCode === 'OK2' ? { ...r, partner: { clientId: T, isActive: false, deletedAt: null } } : r));
+    }) as never;
+    const d = await loadBillingProgress(prisma as unknown as PrismaService, T, { month: PAST, program: null, outletType: null, managerId: null }, new Date());
+    expect(d.inScope.map((r) => r.outletCode)).toEqual(['OK1']);
+    expect(d.kycNotApproved).toBe(5);
+  });
+
+  it('kycScope ALL (the daily digest) keeps every live outlet — no KYC read', async () => {
+    const w = kycWorld();
+    const prisma = makePrisma(w);
+    const d = await loadBillingProgress(
+      prisma as unknown as PrismaService, T, { month: PAST, program: null, outletType: null, managerId: null }, new Date(), { kycScope: 'ALL' },
+    );
+    expect(d.inScope).toHaveLength(5);
+    expect(d.noTarget.map((r) => r.outletCode)).toEqual(['NOTAR']);
+    expect(d.kycNotApproved).toBe(0);
+    expect(prisma.kycSubmission.findMany).not.toHaveBeenCalled();
+  });
+
+  it('the KYC read is tenant-scoped', async () => {
+    const prisma = makePrisma(kycWorld());
+    await loadBillingProgress(prisma as unknown as PrismaService, T, { month: PAST, program: null, outletType: null, managerId: null }, new Date());
+    const where = (prisma.kycSubmission.findMany.mock.calls[0] as unknown as [{ where: { partner: { clientId: string } } }])[0].where;
+    expect(where.partner).toEqual({ clientId: T });
+  });
+
+  it('the dashboard endpoints (summary + drill-down) are approved-only', async () => {
+    const svc = new BillingProgressDashboardService(makePrisma(kycWorld()) as unknown as PrismaService);
+    const user = { clientId: T } as JwtPayload;
+    const s = await svc.summary(user, { month: PAST });
+    expect(s.outletsInScope).toBe(2);
+    expect(s.outletsKycNotApproved).toBe(4);
+    const list = await svc.outlets(user, { month: PAST, bucket: 'BEHIND_PACE' });
+    expect(list.rows.map((r) => r.outletCode)).toEqual(['OK2']);
   });
 });

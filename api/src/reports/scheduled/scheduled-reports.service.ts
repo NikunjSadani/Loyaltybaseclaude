@@ -1124,8 +1124,11 @@ export class ScheduledReportsService {
   }
 
   /**
-   * Current-month billing progress — the admin dashboard's own loader + summary (unfiltered), so the digest and
-   * the "Billing progress" card can never disagree. ≈9 parallel queries per Sales-Import tenant, none per outlet.
+   * Current-month billing progress — the admin dashboard's own loader + summary (unfiltered). ≈9 parallel queries per
+   * Sales-Import tenant, none per outlet. kycScope ALL (every live outlet, KYC-pending included): the owner's
+   * 2026-12-09 "approved outlets only" rule was scoped to the Overview screen — this internal ops email keeps its
+   * pre-change figures until the owner decides otherwise (so it can differ from the Overview card by the
+   * not-yet-approved outlets).
    */
   private async billing(clientId: string, nowMs: number): Promise<BillingSection> {
     const now = new Date(nowMs);
@@ -1134,6 +1137,7 @@ export class ScheduledReportsService {
       clientId,
       { month: null, program: null, outletType: null, managerId: null },
       now,
+      { kycScope: 'ALL' },
     );
     const s = summarizeBillingProgress(data);
     return {

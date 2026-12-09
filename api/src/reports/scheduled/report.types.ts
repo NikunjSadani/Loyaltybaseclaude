@@ -248,8 +248,9 @@ export interface SalesImportSection {
 }
 
 /**
- * Current-month billing progress for the tenant's report KPI — the SAME numbers as the admin "Billing progress"
- * dashboard card (`loadBillingProgress` + `summarizeBillingProgress`, unfiltered).
+ * Current-month billing progress for the tenant's report KPI — the admin "Billing progress" dashboard card's loader
+ * (`loadBillingProgress` + `summarizeBillingProgress`, unfiltered) but with kycScope ALL: every live outlet, incl.
+ * KYC-pending ones (the Overview card counts approved-KYC outlets only since 2026-12-09).
  */
 export interface BillingSection {
   /** 'YYYY-MM' (the current IST month). */

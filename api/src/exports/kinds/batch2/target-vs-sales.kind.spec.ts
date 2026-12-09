@@ -564,7 +564,9 @@ describe('Overview billing card ⇔ Target vs Sales billing bucket — the same 
     it(`every outlet row agrees with the card, and every band lists the same outlets — filters ${JSON.stringify(f)}`, async () => {
       const prisma = equivalenceWorld();
       const filters: BillingProgressFilters = { month: M, program: null, outletType: null, managerId: null, ...f };
-      const card = await loadBillingProgress(prisma as unknown as PrismaService, 'bajaj', filters, new Date());
+      // The report's default universe = every outlet (Reports page) → the card under kycScope ALL. The approved-KYC
+      // universe (Overview download ⇔ Overview card) is pinned in its own test below.
+      const card = await loadBillingProgress(prisma as unknown as PrismaService, 'bajaj', filters, new Date(), { kycScope: 'ALL' });
       const cardLabels = cardLabelByOutlet(card);
 
       const { sheet } = await render(prisma, { fromMonth: M, toMonth: M, ...f });
@@ -673,7 +675,7 @@ describe('target-vs-sales — hand-computed buckets + Pace %, and more card ⇔ 
   async function card(prisma: ReturnType<typeof db>, month: string, f: Partial<BillingProgressFilters> = {}) {
     const d = await loadBillingProgress(prisma as unknown as PrismaService, 'bajaj', {
       month, program: null, outletType: null, managerId: null, ...f,
-    }, new Date());
+    }, new Date(), { kycScope: 'ALL' }); // the report's default universe (every outlet)
     const labels = new Map<string, string>();
     for (const r of d.inScope) labels.set(r.outletCode, BILLING_BUCKETS.find((b) => b.key === r.bucket)!.label);
     for (const r of d.noTarget) labels.set(r.outletCode, billingListLabel('NO_TARGET'));
@@ -807,4 +809,56 @@ describe('target-vs-sales — header collisions (tenant level names)', () => {
     expect((await render(world({ ASM: 'ASM', SO: 'SO', XSR: 'XSR' }), { fromMonth: M, toMonth: M })).sheet[0].slice(11, 13)).toEqual(['XSR Name', 'XSR Employee ID']);
     expect((await render(world({ ASM: 'ASM', SO: 'SO', XSR: 'ISR' }), { fromMonth: M, toMonth: M })).sheet[0].slice(11, 13)).toEqual(['ISR Name', 'ISR Employee ID']);
   }, XLSX_TIMEOUT);
+});
+
+describe('target-vs-sales — kycScope=APPROVED (the Overview card download, owner 2026-12-09)', () => {
+  const M = monthOffset(-2);
+  const partner = { clientId: 'bajaj', isActive: true, deletedAt: null };
+  function kycDb() {
+    const prisma = db({
+      kpis: [{ clientId: 'bajaj', code: 'TOTAL', label: 'Total', unit: 'INR', isPrimary: true, order: 0 }],
+      outlets: [
+        { clientId: 'bajaj', outletCode: 'OK', partnerId: 'pOK', partner, outletType: { code: 'RETAIL' }, programName: 'Gold' },
+        { clientId: 'bajaj', outletCode: 'PEND', partnerId: 'pPEND', partner, outletType: { code: 'RETAIL' }, programName: 'Gold' },
+        { clientId: 'bajaj', outletCode: 'NOOWN', partnerId: null, partner: null, outletType: { code: 'RETAIL' }, programName: 'Gold' },
+      ],
+      targets: ['OK', 'PEND', 'NOOWN', 'GHOST'].map((c) => ({ clientId: 'bajaj', outletCode: c, month: M, outletName: c, targetValues: { TOTAL: 100 } })),
+      sales: ['OK', 'PEND', 'NOOWN', 'GHOST'].map((c) => ({ clientId: 'bajaj', outletCode: c, month: M, kpiValues: { TOTAL: 50 } })),
+      levels: BAJAJ_LEVELS,
+    });
+    return {
+      ...prisma,
+      kycSubmission: fakeModel([
+        { id: 'k1', partnerId: 'pOK', status: 'APPROVED', createdAt: new Date(0), updatedAt: new Date(0) },
+        { id: 'k2', partnerId: 'pPEND', status: 'APPROVED', createdAt: new Date(0), updatedAt: new Date(0) },
+        // PEND's LATEST submission is a re-KYC → not approved now (canonical resolver: latest wins).
+        { id: 'k3', partnerId: 'pPEND', status: 'RE_KYC_REQUIRED', createdAt: new Date(1000), updatedAt: new Date(1000) },
+      ]),
+    };
+  }
+
+  it('only approved-KYC outlets are rows; the rest are counted on the About sheet; the Overview card agrees', async () => {
+    const prisma = kycDb();
+    const { sheet, about } = await render(prisma, { fromMonth: M, toMonth: M, kycScope: 'APPROVED' });
+    expect(sheet.slice(1).map((r) => r[0])).toEqual(['OK']);
+    const a = Object.fromEntries(about.map((r) => [r[0], r[1]]));
+    expect(String(a['Outlets counted'])).toContain('Approved-KYC outlets only');
+    expect(a['Outlets with KYC not yet approved']).toBe('3 left out of this file (incl. 1 outlet codes not in the outlet master, so no KYC).');
+    const card = await loadBillingProgress(prisma as unknown as PrismaService, 'bajaj', { month: M, program: null, outletType: null, managerId: null }, new Date());
+    expect(card.inScope.map((r) => r.outletCode)).toEqual(['OK']);
+    expect(card.kycNotApproved).toBe(2); // PEND + NOOWN (GHOST is not on the live roster → targetsOutsideRoster)
+  }, XLSX_TIMEOUT);
+
+  it('absent / ALL (the Reports page) is unchanged: every outlet, no About KYC rows', async () => {
+    const prisma = kycDb();
+    for (const raw of [{}, { kycScope: 'ALL' }, { kycScope: '' }]) {
+      const { sheet, about } = await render(prisma, { fromMonth: M, toMonth: M, ...raw });
+      expect(sheet.slice(1).map((r) => r[0]).sort()).toEqual(['GHOST', 'NOOWN', 'OK', 'PEND']);
+      expect(about.map((r) => r[0])).not.toContain('Outlets counted');
+    }
+  }, XLSX_TIMEOUT);
+
+  it('an unknown kycScope is a 400, never silently ignored', () => {
+    expect(() => parseTargetVsSalesParams({ fromMonth: M, toMonth: M, kycScope: 'PENDING' })).toThrow('`kycScope` must be APPROVED or ALL.');
+  });
 });

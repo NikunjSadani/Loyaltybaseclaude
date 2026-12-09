@@ -55,6 +55,8 @@ interface World {
   sets: SetRow[];
   imports: ImportRow[];
   days: DayRow[];
+  /** Outlet codes whose owner's KYC is NOT approved (PENDING_GIFSY); every other outlet is approved. */
+  kycPending?: string[];
 }
 
 function world(p: Partial<World> = {}): World {
@@ -105,8 +107,20 @@ function makePrisma(w: World) {
           programCategory: null,
           outletType: { code: o.type ?? 'RETAIL' },
           salesAssignments: (o.reps ?? []).map((salesUserId) => ({ salesUserId })),
+          partnerId: `p-${o.code}`,
+          partner: { clientId: tenantOf(o), isActive: true, deletedAt: null },
         }));
       }),
+    },
+    // Approved-KYC gate: every outlet's owner approved unless listed in w.kycPending (owner 2026-12-09).
+    kycSubmission: {
+      findMany: jest.fn(async ({ where }: { where: { partnerId: { in: string[] } } }) =>
+        where.partnerId.in.map((pid) => ({
+          partnerId: pid,
+          status: (w.kycPending ?? []).includes(pid.slice(2)) ? 'PENDING_GIFSY' : 'APPROVED',
+          createdAt: new Date(0), updatedAt: new Date(0), id: `k-${pid}`,
+        })),
+      ),
     },
     salesUser: {
       findMany: jest.fn(async ({ where }: { where: { clientId: string } }) =>
@@ -350,6 +364,25 @@ describe('loadBillingComparison', () => {
     expect(d.slowerRows.map((r) => r.outletCode)).toEqual(['B', 'E']);
     expect(d.slowerRows[1]).toMatchObject({ currentMtd: 79.99, lastMonthMtd: 100, ratioPct: 79.9 });
     expect(d.slowerThanUsual).toEqual({ count: 2, thresholdPct: SLOWER_THRESHOLD_PCT });
+  });
+
+  it('approved-KYC only (owner 2026-12-09): a pending-KYC outlet is never in the MTD sums or the slower list; counted', async () => {
+    const w = base();
+    w.outlets.push({ code: 'E' }, { code: 'PEND' });
+    w.targets.push(target('E', SEL), target('PEND', SEL));
+    w.days.push(
+      day('E', SEL, 17, 79.99), day('E', P1, 17, 100),
+      day('PEND', SEL, 17, 1), day('PEND', P1, 17, 5000), // would be the slowest outlet + swing the MTD
+    );
+    w.kycPending = ['PEND'];
+    const { d } = await load(w, SEL);
+    expect(d.slowerRows.map((r) => r.outletCode)).toEqual(['B', 'E']);
+    expect(d.kycNotApproved).toBe(1);
+    const { d: all } = await load({ ...w, kycPending: [] }, SEL);
+    expect(all.slowerRows.map((r) => r.outletCode)).toContain('PEND');
+    expect(all.current.outlets).toBe(d.current.outlets + 1);
+    expect(all.current.mtd! - d.current.mtd!).toBeCloseTo(1);
+    expect(all.lastMonth.mtd! - d.lastMonth.mtd!).toBeCloseTo(5000);
   });
 
   it('day alignment: D=31 reads a 30-day prior month at 30', async () => {
