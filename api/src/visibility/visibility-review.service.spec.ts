@@ -317,6 +317,13 @@ describe('VisibilityReviewService', () => {
     expect(where).toMatchObject({ clientId: 't1', windowKey: '2026-07-P1', status: 'SUBMITTED', outletCode: 'OC1' });
   });
 
+  it('adminListCaptures lists oldest received first (first-come-first-served review), id as tie-break', async () => {
+    mockPrisma.visibilityCapture.findMany.mockResolvedValue([]);
+    mockPrisma.visibilityCapture.count.mockResolvedValue(0);
+    await service.adminListCaptures(gifsy, {});
+    expect(mockPrisma.visibilityCapture.findMany.mock.calls[0][0].orderBy).toEqual([{ receivedAt: 'asc' }, { id: 'asc' }]);
+  });
+
   // ── Programme / sub-programme (review-layout, 2026-11-19) — additive fields ──────
   it('adminListCaptures adds the outlet programme + sub-programme to each row (flattened, no nested outlet)', async () => {
     mockPrisma.visibilityCapture.findMany.mockResolvedValue([
