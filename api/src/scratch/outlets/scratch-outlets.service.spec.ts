@@ -497,12 +497,13 @@ describe('ScratchOutletsService — "Outlet beats + ISR mapping" switch (owner 2
     return { svc, prisma };
   }
 
-  it('switch OFF: template has the old 4 columns, search is 404, lookup response is the old shape', async () => {
+  it('switch OFF: template has the old 4 columns, search works (campaign list), lookup response is the old shape', async () => {
     const { svc, prisma } = mapped(false);
     const t = await svc.template(GIFSY, 'camp1');
     const head = XLSX.utils.sheet_to_json<unknown[]>(XLSX.read(t.buffer).Sheets.Outlets, { header: 1 })[0];
     expect(head).toEqual(['Outlet ID', 'Outlet name', 'Mobile', 'Zone']);
-    await expect(svc.search(SALES, 'camp1', 'sh')).rejects.toBeInstanceOf(NotFoundException);
+    await expect(svc.search(SALES, 'camp1', 'sh')).resolves.toMatchObject({ mapping: false, rows: [] });
+    prisma.scratchOutlet.findMany.mockClear();
     const res = await svc.lookup(SALES, 'camp1', '12345', 'some-id');
     expect(res).not.toHaveProperty('mapping');
     // outletId is ignored when off — looked up by the typed code as before.
@@ -605,32 +606,134 @@ describe('ScratchOutletsService — "Outlet beats + ISR mapping" switch (owner 2
     expect(where.OR).toEqual(expect.arrayContaining([{ outletCode: { contains: 'no-id', mode: 'insensitive' } }, { beatName: { contains: 'no-id', mode: 'insensitive' } }]));
   });
 
-  it('search: only outlets mapped to the caller\'s downline, then unmapped ones — tenant + campaign scoped, limited, no mobiles', async () => {
+  // Search rows by the query's where (the exact-name query, then the mine / open split of each part).
+  const exactKeyOf = (where: any): string | undefined => where.OR?.find((c: any) => typeof c.nameKey === 'string')?.nameKey;
+  const SHARMA = { id: 'o1', outletCode: 'A1', name: 'Sharma', nameKey: 'sharma', beatId: null, beatName: 'Mon', inList: true, mappedSalesUserId: 'su-isr1', uploadMobile: '9876543210', boundMobile: null, cumulativeCases: { toString: () => '2' }, cardsIssued: 1 };
+  const SHARMA_NEW = { id: 'o2', outletCode: '', name: 'Sharma New', nameKey: 'sharma new', beatId: null, beatName: 'Tue', inList: false, mappedSalesUserId: null, uploadMobile: null, boundMobile: '9000000001', cumulativeCases: { toString: () => '0' }, cardsIssued: 0 };
+
+  it('search (ON): only outlets mapped to the caller\'s downline, then unmapped ones — tenant + campaign scoped, ID prefix / canonical name, masked mobile hint only', async () => {
     const { svc, prisma } = mapped();
-    prisma.scratchOutlet.findMany
-      .mockResolvedValueOnce([{ id: 'o1', outletCode: 'A1', name: 'Sharma', beatId: null, beatName: 'Mon', inList: true, mappedSalesUserId: 'su-isr1', cumulativeCases: { toString: () => '2' }, cardsIssued: 1 }])
-      .mockResolvedValueOnce([{ id: 'o2', outletCode: '', name: 'Sharma New', beatId: null, beatName: 'Tue', inList: false, mappedSalesUserId: null, cumulativeCases: { toString: () => '0' }, cardsIssued: 0 }]);
-    const res = await svc.search(SALES, 'camp1', ' shar ', 2);
-    const [mineQ, openQ] = prisma.scratchOutlet.findMany.mock.calls.map((c: any) => c[0]);
+    prisma.scratchOutlet.findMany.mockImplementation(async ({ where }: any) => {
+      if (exactKeyOf(where)) return []; // no exact-name match for "shar"
+      return where.mappedSalesUserId === null ? [SHARMA_NEW] : [SHARMA];
+    });
+    const res: any = await svc.search(SALES, 'camp1', ' shar ', 2);
+    const calls = prisma.scratchOutlet.findMany.mock.calls.map((c: any) => c[0]);
+    const [exactMine, exactOpen, mineQ, openQ] = calls;
+    // Exact = canonical key equal, or (key not filled yet) the name equal to q in any case.
+    const exactOr = [{ nameKey: 'shar' }, { nameKey: null, name: { equals: 'shar', mode: 'insensitive' } }];
+    expect(exactMine.where).toMatchObject({ clientId: 'pladisindia', campaignId: 'camp1', OR: exactOr });
+    expect(exactOpen.where).toMatchObject({ clientId: 'pladisindia', campaignId: 'camp1', OR: exactOr, mappedSalesUserId: null });
     expect(mineQ.where).toMatchObject({ clientId: 'pladisindia', campaignId: 'camp1' });
     expect([...mineQ.where.mappedSalesUserId.in].sort()).toEqual(['su-isr1', 'su-isr2', 'su-so1']); // SO1's downline, not SO2 / ISR3 / HO
     expect(openQ.where).toMatchObject({ clientId: 'pladisindia', campaignId: 'camp1', mappedSalesUserId: null });
-    expect(mineQ.where.OR).toEqual([{ outletCode: { contains: 'shar', mode: 'insensitive' } }, { name: { contains: 'shar', mode: 'insensitive' } }]);
+    expect(mineQ.where.OR).toEqual([
+      { outletCode: { startsWith: 'shar', mode: 'insensitive' } },
+      { nameKey: { contains: 'shar' } },
+      { nameKey: null, name: { contains: 'shar', mode: 'insensitive' } },
+    ]);
     expect(mineQ.take).toBe(3);
     expect(res.rows).toEqual([
-      expect.objectContaining({ id: 'o1', outletCode: 'A1', noIdYet: false, mapped: 'TEAM' }),
-      expect.objectContaining({ id: 'o2', outletCode: null, noIdYet: true, mapped: 'UNMAPPED' }),
+      expect.objectContaining({ id: 'o1', outletId: 'o1', outletCode: 'A1', noIdYet: false, mapped: 'TEAM', tag: 'TEAM', beatName: 'Mon', mobileHint: '••••3210', exactNameMatch: false, cumulativeCases: '2', cardsIssued: 1 }),
+      expect.objectContaining({ id: 'o2', outletId: 'o2', outletCode: null, noIdYet: true, mapped: 'UNMAPPED', tag: 'OPEN', mobileHint: '••••0001' }),
     ]);
-    expect(JSON.stringify(res)).not.toMatch(/Mobile|mobile/);
-    expect(res.hasMore).toBe(false);
+    // Never a full mobile in the list (the lookup of the picked outlet returns it).
+    expect(JSON.stringify(res)).not.toMatch(/9876543210|9000000001|uploadMobile|boundMobile/);
+    expect(res).toMatchObject({ mapping: true, hasMore: false, exactNameMatch: false });
   });
 
-  it('search: SALES-only, needs an active sales profile, caps the limit at 50', async () => {
+  it('search (ON): the caller\'s own mapped outlet is tagged MINE; an exact canonical-name match comes FIRST', async () => {
+    const { svc, prisma } = mapped();
+    const mine = { ...SHARMA, id: 'o3', name: 'Sharma  Stores!', nameKey: 'sharma stores', mappedSalesUserId: 'su-so1' };
+    prisma.scratchOutlet.findMany.mockImplementation(async ({ where }: any) => {
+      if (exactKeyOf(where) === 'sharma stores') return where.mappedSalesUserId === null ? [] : [mine];
+      if (where.id?.notIn) expect(where.id.notIn).toEqual(['o3']); // never twice
+      return where.mappedSalesUserId === null ? [SHARMA_NEW] : [SHARMA];
+    });
+    const res: any = await svc.search(SALES, 'camp1', 'SHARMA-stores');
+    expect(res.rows.map((r: any) => r.id)).toEqual(['o3', 'o1', 'o2']);
+    expect(res.rows[0]).toMatchObject({ tag: 'MINE', mapped: 'YOU', exactNameMatch: true });
+    expect(res.exactNameMatch).toBe(true);
+  });
+
+  it('search (ON): empty q still lists the rep\'s outlets (older dropdown); SALES-only, needs an active sales profile, limit clamped to 20', async () => {
     const { svc, prisma } = mapped();
     await expect(svc.search(GIFSY, 'camp1', 'a')).rejects.toBeInstanceOf(ForbiddenException);
     await expect(svc.search({ ...SALES, sub: 'u-nobody' }, 'camp1', 'a')).rejects.toBeInstanceOf(ForbiddenException);
+    prisma.scratchOutlet.findMany.mockClear();
     await svc.search(SALES, 'camp1', 'a', 500);
-    expect(prisma.scratchOutlet.findMany.mock.calls[0][0].take).toBe(51);
+    // exact-name query first (take 21), then the rest (take 21)
+    expect(prisma.scratchOutlet.findMany.mock.calls.map((c: any) => c[0].take)).toEqual([21, 21, 21, 21]);
+    prisma.scratchOutlet.findMany.mockClear();
+    await svc.search(SALES, 'camp1', '');
+    const q = prisma.scratchOutlet.findMany.mock.calls[0][0];
+    expect(q.where).not.toHaveProperty('OR');
+    expect(q.where).not.toHaveProperty('nameKey');
+    expect(q.take).toBe(21);
+  });
+
+  it('search (OFF): any outlet of the campaign list WITH an ID — no hierarchy read, tenant + campaign scoped, tag null, empty q ⇒ no rows', async () => {
+    const { svc, prisma } = mapped(false);
+    prisma.scratchOutlet.findMany.mockImplementation(async ({ where }: any) =>
+      exactKeyOf(where) === '1234' ? [] : [{ ...SHARMA, id: 'o9', outletCode: '12345', mappedSalesUserId: 'su-isr3' }],
+    );
+    const res: any = await svc.search(SALES, 'camp1', '1234', 5);
+    const calls = prisma.scratchOutlet.findMany.mock.calls.map((c: any) => c[0]);
+    expect(calls).toHaveLength(2); // exact + rest, no mine / open split
+    for (const c of calls) {
+      expect(c.where).toMatchObject({ clientId: 'pladisindia', campaignId: 'camp1', outletCode: { not: '' } });
+      expect(c.where).not.toHaveProperty('mappedSalesUserId');
+    }
+    expect(calls[1].where.OR[0]).toEqual({ outletCode: { startsWith: '1234', mode: 'insensitive' } });
+    expect(calls[1].take).toBe(6);
+    // Mapped to ANOTHER ISR is fine when the switch is off (anyone may redeem any outlet) — and no hierarchy read.
+    expect(prisma.salesUser.findMany).not.toHaveBeenCalled();
+    expect(res).toMatchObject({ mapping: false, hasMore: false });
+    // Data minimisation (owner 2026-12-09): no figures / mobile hint of other reps' outlets when the switch is OFF.
+    expect(res.rows).toEqual([
+      expect.objectContaining({ id: 'o9', outletId: 'o9', outletCode: '12345', name: 'Sharma', beatName: 'Mon', mapped: null, tag: null, mobileHint: null, cumulativeCases: null, cardsIssued: null }),
+    ]);
+    expect(JSON.stringify(res)).not.toMatch(/3210|"2"/);
+
+    prisma.scratchOutlet.findMany.mockClear();
+    await expect(svc.search(SALES, 'camp1', '   ')).resolves.toEqual({ q: '', mapping: false, hasMore: false, exactNameMatch: false, rows: [] });
+    expect(prisma.scratchOutlet.findMany).not.toHaveBeenCalled();
+  });
+
+  it('search: a row whose name key is NOT filled yet but whose name equals q (any case) is an exact match and comes first', async () => {
+    const { svc, prisma } = mapped(false);
+    const unkeyed = { ...SHARMA, id: 'o7', outletCode: '70007', name: 'RAM STORES', nameKey: null };
+    const other = { ...SHARMA, id: 'o8', outletCode: '70008', name: 'Aaa Ram Stores Annexe', nameKey: 'aaa ram stores annexe' };
+    prisma.scratchOutlet.findMany.mockImplementation(async ({ where }: any) => {
+      if (exactKeyOf(where)) {
+        expect(where.OR).toContainEqual({ nameKey: null, name: { equals: 'ram stores', mode: 'insensitive' } });
+        return [unkeyed];
+      }
+      expect(where.id.notIn).toEqual(['o7']);
+      return [other];
+    });
+    const res: any = await svc.search(SALES, 'camp1', 'ram stores');
+    expect(res.rows.map((r: any) => [r.id, r.exactNameMatch])).toEqual([['o7', true], ['o8', false]]);
+  });
+
+  it('search (OFF): still SALES-only with an ACTIVE sales profile; another tenant\'s campaign ⇒ 404', async () => {
+    const { svc } = mapped(false);
+    await expect(svc.search(GIFSY, 'camp1', 'a')).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(svc.search({ ...SALES, sub: 'u-i2' }, 'camp1', 'a')).rejects.toBeInstanceOf(ForbiddenException); // ISR2 inactive
+    await expect(svc.search({ ...SALES, clientId: 'other' }, 'camp1', 'a')).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it('search (OFF): hasMore + limit; a punctuation-only q matches by ID prefix only (no name-key query)', async () => {
+    const { svc, prisma } = mapped(false);
+    prisma.scratchOutlet.findMany.mockResolvedValue([SHARMA, { ...SHARMA, id: 'o5' }, { ...SHARMA, id: 'o6' }]);
+    const res: any = await svc.search(SALES, 'camp1', 'sha', 2);
+    expect(res.rows).toHaveLength(2);
+    expect(res.hasMore).toBe(true);
+    prisma.scratchOutlet.findMany.mockClear();
+    await svc.search(SALES, 'camp1', '--');
+    const calls = prisma.scratchOutlet.findMany.mock.calls.map((c: any) => c[0]);
+    expect(calls).toHaveLength(1); // no exact-name query
+    expect(calls[0].where.OR).toEqual([{ outletCode: { startsWith: '--', mode: 'insensitive' } }, { nameKey: null, name: { contains: '--', mode: 'insensitive' } }]);
   });
 
   it('lookup: an outlet mapped OUTSIDE the caller\'s downline is refused with the plain message and no mobile / club', async () => {

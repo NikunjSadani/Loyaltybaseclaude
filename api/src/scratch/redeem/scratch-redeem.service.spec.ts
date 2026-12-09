@@ -640,6 +640,12 @@ describe('ScratchRedeemService — mapping switch, audit fixes 2026-12-08', () =
     // Canonical keys (case / space / punctuation-insensitive); an existing outlet with NO beat matches any beat.
     expect(q).toEqual({ clientId: 'pladis', campaignId: 'c1', nameKey: 'ravi kirana', OR: [{ beatKey: 'andheri mon' }, { beatKey: null }, { beatKey: '' }] });
     await expect(on({}, [{ id: 'o1', mappedSalesUserId: null }]).svc.quote(REP as never, 'c1', { ...NEW, cumulativeCases: '10' } as never)).rejects.toThrow(/already in the list/);
+    // One-screen redeem (2026-12-09): shown next to Outlet ("Search again"), not next to the new-outlet name box.
+    const e = await on({}, [{ id: 'o1', mappedSalesUserId: null }]).svc.sendOtp(REP as never, 'c1', NEW as never).catch((x) => x);
+    expect((e.getResponse() as { details: { field: string } }).details.field).toBe('outlet');
+    // Other new-outlet name problems stay on the name box.
+    const bad = await on().svc.sendOtp(REP as never, 'c1', { ...NEW, newOutletName: 'Visit www.win.com' } as never).catch((x) => x);
+    expect((bad.getResponse() as { details: { field: string } }).details.field).toBe('newOutletName');
   });
 
   it('duplicate of an outlet mapped to ANOTHER ISR ⇒ the mapped-to-another-ISR refusal (no hint it exists for someone else)', async () => {

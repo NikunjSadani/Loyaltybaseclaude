@@ -212,20 +212,35 @@ export interface ScratchOutletLookup {
   mapping?: { allowed: boolean; refusal: string | null; mappedToYou: boolean; mapped: boolean };
 }
 
-/** One match of the redeem dropdown search (mapping switch on) — only outlets the rep may redeem. No mobiles. */
+/**
+ * One match of the redeem outlet search (one-screen Redeem, owner 2026-12-09: BOTH switch modes). Mapping ON: only
+ * outlets the rep may redeem; OFF: any outlet of the campaign's list. `id` is the internal row id (the server may send
+ * it as `id` or `outletId` — `scratchOutletsApi.search` normalises to `id`).
+ */
 export interface ScratchOutletSearchRow {
   id: string;
   /** null = a rep-added outlet with no ID yet (find it by name). */
   outletCode: string | null;
-  noIdYet: boolean;
+  noIdYet?: boolean;
   name: string | null;
   beatId: string | null;
   beatName: string | null;
-  inList: boolean;
-  /** Mapped to the caller (YOU), to someone in their team (TEAM), or to nobody (UNMAPPED). */
-  mapped: 'YOU' | 'TEAM' | 'UNMAPPED';
-  cumulativeCases: string;
-  cardsIssued: number;
+  inList?: boolean;
+  /** Mapped to the caller (YOU), to someone in their team (TEAM), or to nobody (UNMAPPED); null/absent when the switch is off. */
+  mapped?: 'YOU' | 'TEAM' | 'UNMAPPED' | null;
+  /** Same as `mapped` in the one-screen contract's words (MINE / TEAM / OPEN); null when the switch is off. */
+  tag?: 'MINE' | 'TEAM' | 'OPEN' | null;
+  /** The outlet's registered mobile as the server chooses to show it (may be masked), or null. */
+  mobileHint?: string | null;
+  /** The outlet's canonical name equals the typed text exactly — the UI lists it first. */
+  exactNameMatch?: boolean;
+  cumulativeCases?: string;
+  cardsIssued?: number;
+}
+
+/** Row id under either name (`id` today, `outletId` in the one-screen contract). */
+function normaliseSearchRow(r: ScratchOutletSearchRow & { outletId?: string }): ScratchOutletSearchRow {
+  return { ...r, id: r.id ?? r.outletId ?? '' };
 }
 
 export interface ScratchOutletSearchResult {
@@ -312,13 +327,16 @@ export const scratchOutletsApi = {
   lookupById: (campaignId: string, outletId: string): Promise<FundResult<ScratchOutletLookupResult>> =>
     call<ScratchOutletLookupResult>(`/api/scratch/campaigns/${enc(campaignId)}/outlets/lookup?outletId=${enc(outletId)}`),
 
-  /** Redeem dropdown search (mapping switch on; 404 when off). `signal` lets the caller abort a superseded request. */
-  search: (campaignId: string, q: string, opts: { limit?: number; signal?: AbortSignal } = {}): Promise<FundResult<ScratchOutletSearchResult>> => {
+  /** Redeem outlet search (both switch modes — one-screen Redeem). `signal` lets the caller abort a superseded request. */
+  search: async (campaignId: string, q: string, opts: { limit?: number; signal?: AbortSignal } = {}): Promise<FundResult<ScratchOutletSearchResult>> => {
     const p = new URLSearchParams();
     if (q.trim()) p.set('q', q.trim());
     if (opts.limit) p.set('limit', String(opts.limit));
     const s = p.toString();
-    return call<ScratchOutletSearchResult>(`/api/scratch/campaigns/${enc(campaignId)}/outlets/search${s ? `?${s}` : ''}`, opts.signal ? { signal: opts.signal } : undefined);
+    const r = await call<ScratchOutletSearchResult>(`/api/scratch/campaigns/${enc(campaignId)}/outlets/search${s ? `?${s}` : ''}`, opts.signal ? { signal: opts.signal } : undefined);
+    if (!r.ok) return r;
+    const rows = Array.isArray(r.data?.rows) ? r.data.rows.map(normaliseSearchRow) : [];
+    return { ok: true, data: { q: r.data?.q ?? q.trim(), rows, hasMore: !!r.data?.hasMore } };
   },
 };
 

@@ -5,7 +5,8 @@
  *   POST /api/scratch/campaigns/:campaignId/redeem/send-otp            {outletCode, mobile}
  *   POST /api/scratch/campaigns/:campaignId/redeem/verify-otp          {outletCode, mobile, otp} → {otpRef}
  *   POST /api/scratch/campaigns/:campaignId/redeem/quote               {outletCode, mobile, cumulativeCases}
- *   POST /api/scratch/campaigns/:campaignId/redeem                     {idempotencyKey, outletCode, outletName?, mobile, otpRef, cumulativeCases}
+ *   POST /api/scratch/campaigns/:campaignId/redeem                     {idempotencyKey, <target>, outletName?, mobile, otp | otpRef, cumulativeCases}
+ * Every 400/409/422 from send-otp / quote / redeem carries `details.field` (see `errorField`).
  *   GET  /api/scratch/campaigns/:campaignId/redemptions/mine           the rep's own redemptions (cursor)
  *   POST /api/scratch/redemptions/:redemptionId/resend                 {channels?} — new link, the old one stops
  * proxied to backend /v1/… (api/src/scratch/redeem). Never throws — every call returns a FundResult whose `message`
@@ -195,6 +196,28 @@ export interface MyRedemptionsPage {
   nextCursor: string | null;
 }
 
+/** Submit body: the outlet target + the redemption, proven by EITHER the OTP itself (`otp`) or a verify-otp `otpRef`. */
+export type RedeemBody = RedeemOutletTarget & {
+  idempotencyKey: string;
+  outletName?: string;
+  mobile: string;
+  cumulativeCases: string;
+} & ({ otp: string; otpRef?: never } | { otpRef: string; otp?: never });
+
+/**
+ * Which box a server refusal belongs to (`details.field` on every 400/409/422 from send-otp, quote and redeem —
+ * one-screen contract 2026-12-09). `campaign` / null = not one box (shown above Submit).
+ */
+export type RedeemField = 'outlet' | 'newOutletName' | 'newOutletBeat' | 'mobile' | 'otp' | 'cases' | 'campaign';
+const REDEEM_FIELDS: readonly RedeemField[] = ['outlet', 'newOutletName', 'newOutletBeat', 'mobile', 'otp', 'cases', 'campaign'];
+
+/** `details.field` of a failed call when it names a known box; `undefined` = not sent (older server); null = general. */
+export function errorField(r: { details?: Record<string, unknown> }): RedeemField | null | undefined {
+  const f = r.details?.field;
+  if (f === undefined) return undefined;
+  return typeof f === 'string' && (REDEEM_FIELDS as readonly string[]).includes(f) ? (f as RedeemField) : null;
+}
+
 const enc = encodeURIComponent;
 const post = <T>(url: string, body: unknown) =>
   call<T>(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -207,10 +230,12 @@ export const scratchRedeemApi = {
     post(`/api/scratch/campaigns/${enc(campaignId)}/redeem/verify-otp`, b),
   quote: (campaignId: string, b: RedeemOutletTarget & { mobile: string; cumulativeCases: string }): Promise<FundResult<RedeemQuote>> =>
     post(`/api/scratch/campaigns/${enc(campaignId)}/redeem/quote`, b),
-  redeem: (
-    campaignId: string,
-    b: RedeemOutletTarget & { idempotencyKey: string; outletName?: string; mobile: string; otpRef: string; cumulativeCases: string },
-  ): Promise<FundResult<RedeemResult>> => post(`/api/scratch/campaigns/${enc(campaignId)}/redeem`, b),
+  /**
+   * Exactly ONE of `otp` (one-screen Redeem, owner 2026-12-09: the server verifies the OTP and redeems in one go) or
+   * `otpRef` (the older verify-otp path, kept for other callers).
+   */
+  redeem: (campaignId: string, b: RedeemBody): Promise<FundResult<RedeemResult>> =>
+    post(`/api/scratch/campaigns/${enc(campaignId)}/redeem`, b),
   mine: (campaignId: string, cursor?: string | null): Promise<FundResult<MyRedemptionsPage>> =>
     call(`/api/scratch/campaigns/${enc(campaignId)}/redemptions/mine${cursor ? `?cursor=${enc(cursor)}` : ''}`),
   resend: (redemptionId: string, channels?: MessageChannel[]): Promise<FundResult<ResendReply>> =>

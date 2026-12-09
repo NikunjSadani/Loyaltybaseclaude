@@ -43,7 +43,7 @@ import {
 } from '../tds/scratch-tds-carry-over';
 import { newBlankIdOutletKey, outletKeysFor, possibleDuplicates } from './outlet-mapping';
 import { fillOutletKeys } from './outlet-keys';
-import { coversWholeTenant, isBlankIdOutlet, mayRedeemOutlet, OUTLET_MAPPED_TO_ANOTHER_ISR_MESSAGE, outletMappingEnabled } from './outlet-mapping';
+import { coversWholeTenant, isBlankIdOutlet, mayRedeemOutlet, OUTLET_MAPPED_TO_ANOTHER_ISR_MESSAGE, outletMappingEnabled, outletTextKey } from './outlet-mapping';
 import {
   buildScratchOutletTemplate,
   checkOutletIdFormat,
@@ -72,7 +72,7 @@ export const SCRATCH_OUTLET_SETUP_ROLES = ['GIFSY_ADMIN', 'CLIENT_ADMIN'] as con
 
 /** Outlet search (redeem dropdown): default / max matches per request. */
 export const SCRATCH_OUTLET_SEARCH_DEFAULT_LIMIT = 20;
-export const SCRATCH_OUTLET_SEARCH_MAX_LIMIT = 50;
+export const SCRATCH_OUTLET_SEARCH_MAX_LIMIT = 20;
 /** Search text is cut to this many characters (longer than any outlet ID or name is useless). */
 const SEARCH_Q_MAX = 60;
 
@@ -1098,61 +1098,116 @@ export class ScratchOutletsService {
     };
   }
 
-  // ── Search (redeem dropdown, SALES; mapping switch only) ────────────────────────────────────
+  // ── Search (redeem dropdown, SALES; both switch modes) ───────────────────────────────────────
 
   /**
-   * Outlets whose ID or name contains `q` (ignoring case), ONLY those the rep may redeem: mapped to them or anyone in
-   * their downline first, then unmapped ones. Tenant + campaign scoped; at most `limit` (≤ 50) rows + `hasMore`. No
-   * mobiles in the list (PII — the lookup of the picked outlet returns it). A blank-ID outlet comes back with
-   * outletCode null + noIdYet, found by its name. Switch off ⇒ 404 (the redeem form keeps the typed Outlet ID box).
+   * Redeem-form outlet search (one-screen redeem, owner 2026-12-09). Matches the outlet ID by PREFIX (any case) or the
+   * name by CONTAINS on the canonical name key (outletTextKey — NFKC, punctuation / spaces ignored, any case; a row
+   * whose key is not filled yet falls back to a plain any-case name match). Rows whose canonical name EQUALS the typed
+   * text come first (`exactNameMatch`). Tenant + campaign scoped; at most `limit` (≤ 20) rows + `hasMore`.
+   *  - Switch ON ("Outlet beats + ISR mapping"): ONLY outlets the rep may redeem — mapped to them / their downline
+   *    (head of sales: every mapped outlet), then unmapped ones; never another ISR's mapped outlet. Unchanged scoping.
+   *    Empty q still lists them (the older dropdown opens on focus).
+   *  - Switch OFF: any outlet of the campaign's list that has an outlet ID (a blank-ID outlet can only be picked by id,
+   *    which the OFF redeem path does not take). q is required (≥ 1 char) — an empty q returns no rows (no browsing
+   *    of the whole list).
+   * Mobiles: only a masked hint (`••••3210`, registered mobile else the one already linked) — the lookup of the
+   * picked outlet returns the full number. Switch OFF: mobileHint, cumulativeCases and cardsIssued are null (data
+   * minimisation — a rep must not list other reps' outlets' figures).
+   *
+   * Row shape (both modes): { id, outletId (= id), outletCode | null, noIdYet, name, beatId, beatName, inList,
+   *   mapped: 'YOU'|'TEAM'|'UNMAPPED'|null, tag: 'MINE'|'TEAM'|'OPEN'|null, mobileHint, exactNameMatch,
+   *   cumulativeCases | null, cardsIssued | null }  — `mapped` / `tag` / `mobileHint` / `cumulativeCases` /
+   *   `cardsIssued` are null when the switch is OFF.
    */
   async search(user: JwtPayload, campaignId: string, rawQ: string | undefined, rawLimit?: number) {
-    const clientId = await this.salesClient(user);
+    const clientId = this.salesClient(user);
     await this.campaign(this.prisma, clientId, campaignId);
-    if (!(await this.mappingOn(clientId))) throw new NotFoundException('Outlet search is not switched on for this brand — type the outlet ID.');
-    const { salesUserId, downline, wholeTenant } = await this.callerDownline(this.prisma, clientId, user.sub, user.role);
+    const mapping = await this.mappingOn(clientId);
+    // Switch ON: the rep's reach. Switch OFF: still an ACTIVE sales profile of this brand (same 403 as ON).
+    const reach = mapping
+      ? await this.callerDownline(this.prisma, clientId, user.sub, user.role)
+      : { ...(await this.activeSalesUser(clientId, user.sub)), downline: new Set<string>(), wholeTenant: false };
     const q = (rawQ ?? '').trim().slice(0, SEARCH_Q_MAX);
-    const limit = Math.min(Math.max(Math.trunc(rawLimit ?? SCRATCH_OUTLET_SEARCH_DEFAULT_LIMIT), 1), SCRATCH_OUTLET_SEARCH_MAX_LIMIT);
-    const base: Prisma.ScratchOutletWhereInput = { clientId, campaignId };
-    // On the stored outlet ID, never the key (a blank-ID outlet's synthetic key must not match).
-    if (q) base.OR = [{ outletCode: { contains: q, mode: 'insensitive' } }, { name: { contains: q, mode: 'insensitive' } }];
+    const limit = Math.min(Math.max(Math.trunc(Number.isFinite(rawLimit) ? (rawLimit as number) : SCRATCH_OUTLET_SEARCH_DEFAULT_LIMIT), 1), SCRATCH_OUTLET_SEARCH_MAX_LIMIT);
+    const qKey = outletTextKey(q);
+    if (!mapping && !q) return { q, mapping, hasMore: false, exactNameMatch: false, rows: [] };
+
+    const base: Prisma.ScratchOutletWhereInput = { clientId, campaignId, ...(mapping ? {} : { outletCode: { not: '' } }) };
+    const matches: Prisma.ScratchOutletWhereInput[] = [];
+    if (q) {
+      // On the stored outlet ID, never the key (a blank-ID outlet's synthetic key must not match).
+      matches.push({ outletCode: { startsWith: q, mode: 'insensitive' } });
+      if (qKey) matches.push({ nameKey: { contains: qKey } });
+      matches.push({ nameKey: null, name: { contains: q, mode: 'insensitive' } });
+    }
     const select = {
       id: true,
       outletCode: true,
       name: true,
+      nameKey: true,
       beatId: true,
       beatName: true,
       inList: true,
       mappedSalesUserId: true,
+      uploadMobile: true,
+      boundMobile: true,
       cumulativeCases: true,
       cardsIssued: true,
     } as const;
+    type Row = Prisma.ScratchOutletGetPayload<{ select: typeof select }>;
     const orderBy: Prisma.ScratchOutletOrderByWithRelationInput[] = [{ name: 'asc' }, { outletCodeKey: 'asc' }];
-    // Head of sales (whole team): every mapped outlet, orphaned subtrees included (audit 2026-12-08).
-    const mine = await this.prisma.scratchOutlet.findMany({
-      where: { ...base, mappedSalesUserId: wholeTenant ? { not: null } : { in: [...downline] } },
-      orderBy,
-      take: limit + 1,
-      select,
-    });
-    const open =
-      mine.length > limit ? [] : await this.prisma.scratchOutlet.findMany({ where: { ...base, mappedSalesUserId: null }, orderBy, take: limit + 1 - mine.length, select });
-    const all = [...mine, ...open];
-    return {
-      q,
-      hasMore: all.length > limit,
-      rows: all.slice(0, limit).map((o) => ({
+    // Switch ON: mapped-to-my-team first, then unmapped (head of sales: every mapped outlet — audit 2026-12-08).
+    // Switch OFF: the whole campaign list.
+    const scoped = async (where: Prisma.ScratchOutletWhereInput, take: number): Promise<Row[]> => {
+      if (take <= 0) return [];
+      if (!mapping) return this.prisma.scratchOutlet.findMany({ where: { ...base, ...where }, orderBy, take, select });
+      const mine = await this.prisma.scratchOutlet.findMany({
+        where: { ...base, ...where, mappedSalesUserId: reach.wholeTenant ? { not: null } : { in: [...reach.downline] } },
+        orderBy,
+        take,
+        select,
+      });
+      const open = mine.length >= take ? [] : await this.prisma.scratchOutlet.findMany({ where: { ...base, ...where, mappedSalesUserId: null }, orderBy, take: take - mine.length, select });
+      return [...mine, ...open];
+    };
+    // Exact canonical-name matches first (the UI suggests them on top), then the rest. A row whose key is not filled
+    // yet counts as exact when its name equals q (any case).
+    const exact = qKey ? await scoped({ OR: [{ nameKey: qKey }, { nameKey: null, name: { equals: q, mode: 'insensitive' } }] }, limit + 1) : [];
+    const exactIds = exact.map((o) => o.id);
+    const rest = await scoped(
+      { ...(matches.length ? { OR: matches } : {}), ...(exactIds.length ? { id: { notIn: exactIds } } : {}) },
+      limit + 1 - exact.length,
+    );
+    const all = [...exact, ...rest];
+    const rows = all.slice(0, limit).map((o) => {
+      const mapped = !mapping ? null : !o.mappedSalesUserId ? ('UNMAPPED' as const) : o.mappedSalesUserId === reach.salesUserId ? ('YOU' as const) : ('TEAM' as const);
+      return {
         id: o.id,
+        outletId: o.id,
         outletCode: isBlankIdOutlet(o) ? null : o.outletCode,
         noIdYet: isBlankIdOutlet(o),
         name: o.name,
         beatId: o.beatId,
         beatName: o.beatName,
         inList: o.inList,
-        mapped: !o.mappedSalesUserId ? ('UNMAPPED' as const) : o.mappedSalesUserId === salesUserId ? ('YOU' as const) : ('TEAM' as const),
-        cumulativeCases: o.cumulativeCases.toString(),
-        cardsIssued: o.cardsIssued,
-      })),
-    };
+        mapped,
+        tag: mapped === null ? null : mapped === 'YOU' ? ('MINE' as const) : mapped === 'TEAM' ? ('TEAM' as const) : ('OPEN' as const),
+        // Switch OFF (any rep may search the whole list): no figures or mobile hint of other reps' outlets — data
+        // minimisation (owner 2026-12-09). Same keys, null values, so the reply type stays stable.
+        mobileHint: mapping ? maskMobile(o.uploadMobile ?? o.boundMobile) : null,
+        exactNameMatch: !!qKey && (o.nameKey ?? outletTextKey(o.name)) === qKey,
+        cumulativeCases: mapping ? o.cumulativeCases.toString() : null,
+        cardsIssued: mapping ? o.cardsIssued : null,
+      };
+    });
+    return { q, mapping, hasMore: all.length > limit, exactNameMatch: rows.some((r) => r.exactNameMatch), rows };
+  }
+
+  /** An ACTIVE sales profile of this brand (switch-OFF search — the ON path gets it from callerDownline). */
+  private async activeSalesUser(clientId: string, userId: string): Promise<{ salesUserId: string }> {
+    const su = await this.prisma.salesUser.findFirst({ where: { userId, clientId, deletedAt: null }, select: { id: true, isActive: true } });
+    if (!su || su.isActive === false) throw new ForbiddenException('Your sales profile is not active for this brand.');
+    return { salesUserId: su.id };
   }
 }

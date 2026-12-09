@@ -93,13 +93,15 @@ For many people at once, use **Bulk allocate with Excel** on the same screen (st
 
 ## 3. Sales rep — redeem cards to an outlet (Redeem)
 
-Sign in as **XSR1 (9000000325)** → tap the big **Redeem** tile on Home. At the top, under **Cards in hand**: one tile per club with your cards. Then the steps:
+Sign in as **XSR1 (9000000325)** → tap the big **Redeem** tile on Home. At the top, under **Cards in hand**: one tile per club with your cards. Then:
 
-1. **Outlet ID** — just type it; the outlet is **found automatically** a moment after you stop typing. A known outlet shows "In the outlet list". For an ID that isn't in the list yet, it says "No outlet with this ID yet. Finish typing the ID, then press Look up to add it as a new outlet." → press **Look up** once (deliberate, so a half-typed ID never creates an outlet). You can then type **Outlet name (optional)**.
-2. **Outlet mobile number** — 10 digits. **To see the outlet side yourself, type your own mobile here** (see step 4).
-3. **Verify the OTP** — on staging the page says in amber "No SMS went to … — this is a test server. Enter the test OTP below." → type **123456**.
-4. **Cumulative cases sold (this campaign)** — the outlet's total so far (the help text shows the last recorded total). The cards are **worked out automatically**: two big figures, **Club** and **Cards now**. E.g. 20 → Privilege, 2 cards. Under 5 shows "No cards can be given for these cases."
-5. Read the amber warning above Submit (cards given are used up even if later rejected) → **Submit** → a success box with the reference (e.g. `SC-PLUAT1-00000x`), "Link sent to the outlet on WhatsApp and SMS." and **Redeem another outlet**.
+It is **one screen** — every box is visible from the start (owner 2026-12-09):
+
+1. **Outlet** — type part of the outlet's **name or ID**; matching outlets appear as you type ("Name · ID · Beat"). Pick one — its **beat** is filled in. With "Outlet beats + ISR mapping" ON you see only your own / your team's outlets and unmapped ones. Not there? The last option **Not in the list — add …**: switch ON → type the **Outlet name** and **Beat name** (the ID stays blank — head office adds it later); switch OFF → type the new outlet's ID (+ optional name). The add option works only once the search has answered. **Change outlet** reopens the search; **Keep <name>** (or Escape) goes back.
+2. **Outlet mobile number** — 10 digits (filled in from the outlet list when known). **To see the outlet side yourself, type your own mobile here** (see step 4). Press **Send OTP** — the only extra tap; on staging the page says in amber "No SMS went to … — this is a test server. Enter the test OTP below."
+3. **OTP** — type **123456** in the OTP box. There is **no Verify button** — Submit checks it.
+4. **Cumulative cases sold (this campaign)** — the cards are **worked out automatically** a moment after you stop typing: **Club** and **Cards now** (no club for ISR when "Hide the tier" is on). Under 5 shows "No cards can be given for these cases."
+5. Read the amber warning (cards given are used up even if later rejected) → **Submit**. If the cards weren't on screen yet, the first tap only works them out ("Check the cards, then press Submit again.") — cards are never given before you've seen the count. A wrong OTP or any problem shows **next to its box**, and everything you typed stays. Success: the reference (e.g. `SC-PLUAT1-00000x`), "Link sent to the outlet on WhatsApp and SMS." and **Redeem another outlet**.
 
 Below it, **My redemptions** lists what you gave. "Amounts stay hidden until the outlet scratches." Each row shows **one plain status: how far the outlet got** — **Link sent**, **Opened**, **UPI given**, **Scratching** or **Scratched**.
 

@@ -39,7 +39,7 @@ export const SCRATCH_OUTLET_LOOKUP_THROTTLE = { default: { limit: 60, ttl: 60_00
  */
 /**
  * Outlet search (redeem dropdown, mapping switch): 120 per minute per rep — the page debounces typing (~300 ms) so a
- * normal search is a handful of requests; the cap still stops bulk enumeration (≤ 50 rows per request).
+ * normal search is a handful of requests; the cap still stops bulk enumeration (≤ 20 rows per request).
  */
 export const SCRATCH_OUTLET_SEARCH_THROTTLE = { default: { limit: 120, ttl: 60_000 } };
 /** Possible-duplicates check: 6 per minute per signed-in user — it compares a whole campaign's outlets (CPU). */
@@ -138,7 +138,7 @@ export class ScratchOutletsLookupController {
     return this.svc.lookup(user, campaignId, q.code, q.outletId);
   }
 
-  /** Searchable outlet dropdown ("Outlet beats + ISR mapping" switch only — 404 when off). */
+  /** Searchable outlet dropdown — both switch modes (ON: only outlets the rep may redeem; OFF: the campaign's list). */
   @Get('search')
   @Roles(...SCRATCH_SALES_ROLES)
   @Throttle(SCRATCH_OUTLET_SEARCH_THROTTLE)

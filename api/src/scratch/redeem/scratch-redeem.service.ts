@@ -17,7 +17,7 @@ import type { JwtPayload } from '../../common/decorators/current-user.decorator'
 import { Msg91Service } from '../../notifications/msg91.service';
 import { captureOtpDeliveryHandle } from '../../notifications/otp-delivery';
 import { generateNumericOtp } from '../../common/otp';
-import { claimOtpAttempt, markOtpUsed, whyOtpClaimRefused } from '../../common/otp-attempt';
+import { claimOtpAttempt, markOtpUsed, refundOtpAttempt, whyOtpClaimRefused } from '../../common/otp-attempt';
 import { isFixedOtpAllowed } from '../../common/fixed-otp';
 import { startOfIstDay } from '../../common/ist-date';
 import { loadSalesHierarchy } from '../../sales/sales-hierarchy.loader';
@@ -49,6 +49,7 @@ import {
   outletMappingEnabledFrom,
   pendingNewOutletKey,
 } from '../outlets/outlet-mapping';
+import { fieldError, fieldHttpError, type RedeemField } from './redeem-field-errors';
 import { effectiveDelivery, loadReceiptStates, persistDeliveryFailures, SCRATCH_ACCEPTED_STATUSES, ScratchReceiptState } from './scratch-delivery-status';
 import {
   centsToCases,
@@ -91,6 +92,24 @@ type Db = PrismaService | Tx;
 type Channel = 'WHATSAPP' | 'SMS';
 
 const OTP_PURPOSE = 'SCRATCH_OUTLET' as const;
+
+/** The form field an entitlement refusal is shown next to (one-screen redeem, 2026-12-09). */
+const ENTITLEMENT_FIELD: Record<string, RedeemField> = {
+  CASES_DOWN: 'cases',
+  BELOW_LOWEST_CLUB: 'cases',
+  OTHER_CLUB: 'cases',
+  NOTHING_NEW: 'cases',
+  NO_BAND: 'campaign',
+  OUTLET_CAP_REACHED: 'outlet',
+  MOBILE_CAP_REACHED: 'mobile',
+};
+
+const OTP_NOT_FOUND_MESSAGE = 'OTP not found or expired — send a new OTP.';
+const OTP_LOCKED_MESSAGE = 'OTP locked after too many wrong attempts. Send a new OTP.';
+const wrongOtpMessage = (remaining: number) => `Wrong OTP. ${remaining} attempt(s) left.`;
+/** The OTP box format (same rule + text as the verify-otp DTO). */
+const OTP_FORMAT = /^\d{4,8}$/;
+const OTP_ENTER_MESSAGE = 'Enter the OTP the outlet received.';
 const TX_OPTS = { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, timeout: 15_000, maxWait: 10_000 };
 
 const CAMPAIGN_SELECT = {
@@ -248,19 +267,19 @@ export class ScratchRedeemService {
 
   private async assertLive(db: Db, clientId: string, c: CampaignRow): Promise<void> {
     const s = await this.liveState(db, clientId, c);
-    if (s !== 'LIVE') throw new ConflictException(`${CAMPAIGN_LIVE_MESSAGES[s]} Redemption is closed.`);
+    if (s !== 'LIVE') throw fieldError(ConflictException, `${CAMPAIGN_LIVE_MESSAGES[s]} Redemption is closed.`, 'campaign');
   }
 
   private mobileOf(raw: string): string {
     const m = normaliseOutletMobile(raw);
-    if ('error' in m) throw new BadRequestException(m.error);
+    if ('error' in m) throw fieldError(BadRequestException, m.error, 'mobile');
     return m.mobile;
   }
 
   private outletCodeOf(raw: string): { code: string; key: string } {
     const code = (raw ?? '').trim();
-    if (!code) throw new BadRequestException('Enter the outlet ID.');
-    if (code.length > OUTLET_ID_MAX_CHARS) throw new BadRequestException(`Outlet ID is longer than ${OUTLET_ID_MAX_CHARS} characters.`);
+    if (!code) throw fieldError(BadRequestException, 'Enter the outlet ID.', 'outlet');
+    if (code.length > OUTLET_ID_MAX_CHARS) throw fieldError(BadRequestException, `Outlet ID is longer than ${OUTLET_ID_MAX_CHARS} characters.`, 'outlet');
     return { code, key: outletCodeKeyOf(code) };
   }
 
@@ -279,20 +298,20 @@ export class ScratchRedeemService {
   ): Promise<{ code: string; key: string; newOutlet: { name: string; beatName: string } | null; byId: boolean }> {
     if (mapping && dto.outletId?.trim()) {
       const o = await db.scratchOutlet.findFirst({ where: { clientId, campaignId, id: dto.outletId.trim() }, select: { outletCode: true, outletCodeKey: true } });
-      if (!o) throw new NotFoundException('Outlet not found in this campaign — search for it again.');
+      if (!o) throw fieldError(NotFoundException, 'Outlet not found in this campaign — search for it again.', 'outlet');
       return { code: o.outletCode, key: o.outletCodeKey, newOutlet: null, byId: true };
     }
     if (mapping && !dto.outletCode?.trim() && (dto.newOutletName?.trim() || dto.newOutletBeat?.trim())) {
       const n = checkOutletName(dto.newOutletName);
-      if ('error' in n) throw new UnprocessableEntityException(n.error);
-      if (!n.name) throw new BadRequestException('Enter the outlet name.');
+      if ('error' in n) throw fieldError(UnprocessableEntityException, n.error, 'newOutletName');
+      if (!n.name) throw fieldError(BadRequestException, 'Enter the outlet name.', 'newOutletName');
       const b = checkBeatName(dto.newOutletBeat);
-      if ('error' in b) throw new BadRequestException(b.error);
+      if ('error' in b) throw fieldError(BadRequestException, b.error, 'newOutletBeat');
       return { code: '', key: pendingNewOutletKey(n.name, b.beatName), newOutlet: { name: n.name, beatName: b.beatName }, byId: false };
     }
     const { code, key } = this.outletCodeOf(dto.outletCode ?? '');
     // Re-audit N7: "NOID-…" is the internal 194R reference of a new outlet, never an Outlet ID.
-    if (mapping && /^NOID-/i.test(code)) throw new BadRequestException(PICK_FROM_SEARCH_MESSAGE);
+    if (mapping && /^NOID-/i.test(code)) throw fieldError(BadRequestException, PICK_FROM_SEARCH_MESSAGE, 'outlet');
     return { code, key, newOutlet: null, byId: false };
   }
 
@@ -336,8 +355,8 @@ export class ScratchRedeemService {
     db: Db,
     a: { clientId: string; campaignId: string; role: string; salesUserId: string; outlet: OutletRow | null; byId: boolean; newOutlet: { name: string; beatName: string } | null },
   ): Promise<void> {
-    if (a.byId && !a.outlet) throw new ConflictException(OUTLET_CHANGED_MESSAGE);
-    if (!a.byId && !a.newOutlet && !a.outlet) throw new BadRequestException(PICK_FROM_SEARCH_MESSAGE);
+    if (a.byId && !a.outlet) throw fieldError(ConflictException, OUTLET_CHANGED_MESSAGE, 'outlet');
+    if (!a.byId && !a.newOutlet && !a.outlet) throw fieldError(BadRequestException, PICK_FROM_SEARCH_MESSAGE, 'outlet');
     let reach: { downline: Set<string>; wholeTenant: boolean } | null = null;
     const mayRedeem = async (o: { mappedSalesUserId: string | null } | null) => {
       if (!o?.mappedSalesUserId || o.mappedSalesUserId === a.salesUserId) return true;
@@ -355,12 +374,13 @@ export class ScratchRedeemService {
           take: 5,
         });
         if (Array.isArray(same) && same.length) {
-          for (const o of same) if (!(await mayRedeem(o))) throw new ForbiddenException(OUTLET_MAPPED_TO_ANOTHER_ISR_MESSAGE);
-          throw new ConflictException(OUTLET_ALREADY_IN_LIST_MESSAGE);
+          for (const o of same) if (!(await mayRedeem(o))) throw fieldError(ForbiddenException, OUTLET_MAPPED_TO_ANOTHER_ISR_MESSAGE, 'newOutletName');
+          // 'outlet': the screen shows it next to Outlet with "Search again" (2026-12-09).
+          throw fieldError(ConflictException, OUTLET_ALREADY_IN_LIST_MESSAGE, 'outlet');
         }
       }
     }
-    if (!(await mayRedeem(a.outlet))) throw new ForbiddenException(OUTLET_MAPPED_TO_ANOTHER_ISR_MESSAGE);
+    if (!(await mayRedeem(a.outlet))) throw fieldError(ForbiddenException, OUTLET_MAPPED_TO_ANOTHER_ISR_MESSAGE, 'outlet');
   }
 
   /** OQ-8 — only a NEW outlet (created on the spot, D6) is checked: listed outlets passed the check at upload. */
@@ -371,7 +391,7 @@ export class ScratchRedeemService {
     } catch (e) {
       reason = (e as Error).message;
     }
-    if (reason) throw new UnprocessableEntityException(`${reason}. Check the outlet ID.`);
+    if (reason) throw fieldError(UnprocessableEntityException, `${reason}. Check the outlet ID.`, 'outlet');
   }
 
   /**
@@ -380,14 +400,10 @@ export class ScratchRedeemService {
    */
   private async assertBinding(db: Db, clientId: string, campaignId: string, outletKey: string, outlet: OutletRow | null, mobile: string) {
     if (outlet?.uploadMobile && outlet.uploadMobile !== mobile) {
-      throw new ConflictException(
-        `This outlet's registered mobile is ${outlet.uploadMobile} — the OTP must go to that number.`,
-      );
+      throw fieldError(ConflictException, `This outlet's registered mobile is ${outlet.uploadMobile} — the OTP must go to that number.`, 'mobile');
     }
     if (outlet?.boundMobile && outlet.boundMobile !== mobile) {
-      throw new ConflictException(
-        `This outlet is already linked to mobile ${outlet.boundMobile} for this campaign — use that number.`,
-      );
+      throw fieldError(ConflictException, `This outlet is already linked to mobile ${outlet.boundMobile} for this campaign — use that number.`, 'mobile');
     }
     const other = await db.scratchOutlet.findFirst({
       where: { clientId, campaignId, outletCodeKey: { not: outletKey }, OR: [{ boundMobile: mobile }, { uploadMobile: mobile }] },
@@ -396,10 +412,12 @@ export class ScratchRedeemService {
     if (other) {
       // A no-ID outlet is named by its name ("— (new, no ID yet) Ravi Kirana"), never by its internal key.
       const label = other.outletCode ? other.outletCode : `${outletIdDisplay(other.outletCode)}${other.name ? ` ${other.name}` : ''}`;
-      throw new ConflictException(
+      throw fieldError(
+        ConflictException,
         other.boundMobile === mobile
           ? `This mobile is already linked to outlet ${label} for this campaign — one mobile per outlet.`
           : `This mobile is the registered mobile of outlet ${label} in the outlet list — one mobile per outlet.`,
+        'mobile',
       );
     }
   }
@@ -420,7 +438,7 @@ export class ScratchRedeemService {
       },
       select: { id: true },
     });
-    if (hit) throw new UnprocessableEntityException(STAFF_MOBILE_MESSAGE);
+    if (hit) throw fieldError(UnprocessableEntityException, STAFF_MOBILE_MESSAGE, 'mobile');
   }
 
   private async findOutlet(db: Db, clientId: string, campaignId: string, key: string): Promise<OutletRow | null> {
@@ -537,7 +555,7 @@ export class ScratchRedeemService {
 
     const templateId = settingsOf(c.settings).otp?.msg91TemplateId?.trim();
     if (!templateId) {
-      throw new ConflictException('The OTP message template is not set for this campaign — ask Gifsy to complete the campaign setup.');
+      throw fieldError(ConflictException, 'The OTP message template is not set for this campaign — ask Gifsy to complete the campaign setup.', 'campaign');
     }
     const fixedOtpActive = isFixedOtpAllowed() && !!process.env.FIXED_OTP;
     if (!fixedOtpActive && !this.msg91.isWhatsappConfigured()) {
@@ -674,34 +692,61 @@ export class ScratchRedeemService {
     await this.campaign(this.prisma, clientId, campaignId);
     const mobile = this.mobileOf(dto.mobile);
     const { key } = await this.targetOf(this.prisma, clientId, campaignId, dto, await this.mappingOn(this.prisma, clientId));
-    const rec = await this.prisma.otpCode.findFirst({
+    const r = await this.checkOtp(user, campaignId, key, mobile, dto.otp);
+    if (!r.ok) {
+      if (r.why === 'LOCKED') throw fieldHttpError(OTP_LOCKED_MESSAGE, HttpStatus.TOO_MANY_REQUESTS, 'otp');
+      throw fieldError(BadRequestException, r.why === 'WRONG' ? wrongOtpMessage(r.remaining) : OTP_NOT_FOUND_MESSAGE, 'otp');
+    }
+    if (!(await markOtpUsed(this.prisma, r.rec.id))) throw fieldError(BadRequestException, OTP_NOT_FOUND_MESSAGE, 'otp');
+    return { verified: true, otpRef: r.rec.id, mobile, validForSeconds: SCRATCH_OTP_VERIFIED_WINDOW_MS / 1000 };
+  }
+
+  /** The live (unverified, unexpired) outlet OTP of this rep for (campaign, outlet target, mobile) — newest first. */
+  private findLiveOtp(db: Db, userId: string, campaignId: string, key: string, mobile: string) {
+    return db.otpCode.findFirst({
       where: {
         phone: mobile,
         purpose: OTP_PURPOSE,
         referenceId: otpReferenceOf(campaignId, key),
-        userId: user.sub,
+        userId,
         verifiedAt: null,
         expiresAt: { gt: new Date() },
       },
       orderBy: { createdAt: 'desc' },
     });
-    if (!rec) throw new BadRequestException('OTP not found or expired — send a new OTP.');
-    if (rec.attempts >= rec.maxAttempts) {
-      throw new HttpException('OTP locked after too many wrong attempts. Send a new OTP.', HttpStatus.TOO_MANY_REQUESTS);
-    }
+  }
+
+  /** The typed code against the stored one (or the fixed test OTP where it is allowed — never prod). */
+  private otpMatches(stored: string, typed: string): boolean {
+    const fixedOtp = isFixedOtpAllowed() ? process.env.FIXED_OTP : undefined;
+    return stored === typed || (!!fixedOtp && typed === fixedOtp);
+  }
+
+  /**
+   * THE outlet-OTP check — verify-otp AND redeem-with-otp (one-screen redeem, 2026-12-09) both go through it, so there
+   * is ONE counter and ONE lockout: the newest live OTP row of this rep for (campaign, outlet target, mobile); attempts
+   * capped at its maxAttempts (SCRATCH_OTP_MAX_ATTEMPTS); claim-before-compare (common/otp-attempt.ts) so parallel
+   * guesses can never compare more than maxAttempts times. The claim is committed ON ITS OWN (this.prisma, never a
+   * redemption transaction), so a wrong guess counts even though nothing else is saved. Does NOT mark the OTP used —
+   * verify-otp marks it at once; redeem marks it inside the redemption transaction.
+   */
+  private async checkOtp(
+    user: JwtPayload,
+    campaignId: string,
+    key: string,
+    mobile: string,
+    typed: string,
+  ): Promise<{ ok: true; rec: { id: string; maxAttempts: number } } | { ok: false; why: 'NOT_FOUND' | 'LOCKED' } | { ok: false; why: 'WRONG'; remaining: number }> {
+    const rec = await this.findLiveOtp(this.prisma, user.sub, campaignId, key, mobile);
+    if (!rec) return { ok: false, why: 'NOT_FOUND' };
+    if (rec.attempts >= rec.maxAttempts) return { ok: false, why: 'LOCKED' };
     const claimed = await claimOtpAttempt(this.prisma, rec);
     if (claimed === null) {
       const why = await whyOtpClaimRefused(this.prisma, rec.id);
-      if (why !== 'SPENT') throw new BadRequestException('OTP not found or expired — send a new OTP.');
-      throw new HttpException('OTP locked after too many wrong attempts. Send a new OTP.', HttpStatus.TOO_MANY_REQUESTS);
+      return { ok: false, why: why === 'SPENT' ? 'LOCKED' : 'NOT_FOUND' };
     }
-    const fixedOtp = isFixedOtpAllowed() ? process.env.FIXED_OTP : undefined;
-    if (!(rec.code === dto.otp || (!!fixedOtp && dto.otp === fixedOtp))) {
-      const remaining = Math.max(0, rec.maxAttempts - claimed);
-      throw new BadRequestException(`Wrong OTP. ${remaining} attempt(s) left.`);
-    }
-    if (!(await markOtpUsed(this.prisma, rec.id))) throw new BadRequestException('OTP not found or expired — send a new OTP.');
-    return { verified: true, otpRef: rec.id, mobile, validForSeconds: SCRATCH_OTP_VERIFIED_WINDOW_MS / 1000 };
+    if (!this.otpMatches(rec.code, typed)) return { ok: false, why: 'WRONG', remaining: Math.max(0, rec.maxAttempts - claimed) };
+    return { ok: true, rec: { id: rec.id, maxAttempts: rec.maxAttempts } };
   }
 
   // ── Quote (entitlement preview) ───────────────────────────────────────────────────────────────────────────────────
@@ -715,7 +760,7 @@ export class ScratchRedeemService {
     const mapping = await this.mappingOn(this.prisma, clientId);
     const { code, key, newOutlet, byId } = await this.targetOf(this.prisma, clientId, campaignId, dto, mapping);
     const cases = parseCases(dto.cumulativeCases);
-    if ('error' in cases) throw new BadRequestException(cases.error);
+    if ('error' in cases) throw fieldError(BadRequestException, cases.error, 'cases');
     if (mapping && newOutlet) await this.ensureKeys(clientId, campaignId);
     const outlet = await this.findOutlet(this.prisma, clientId, campaignId, key);
     if (mapping) await this.assertMappedTarget(this.prisma, { clientId, campaignId, role: user.role, salesUserId: su.id, outlet, byId, newOutlet });
@@ -768,32 +813,68 @@ export class ScratchRedeemService {
 
   // ── Submit (§4.3) ─────────────────────────────────────────────────────────────────────────────────────────────────
 
+  /**
+   * Submit (§4.3). The outlet mobile is proven by EITHER `otpRef` (verified earlier through verify-otp — the older
+   * two-step form) OR `otp` (one-screen redeem, owner 2026-12-09: the typed code is checked HERE and the cards are given
+   * in one go). Exactly one of them (400 otherwise).
+   *
+   * `otp` path — all or nothing:
+   *  - the code is checked by THE same check as verify-otp (checkOtp: same OTP row, same attempt counter / lockout); the
+   *    attempt claim commits on its own, so a wrong / expired / locked code gives NOTHING but still counts;
+   *  - a correct code is marked used INSIDE the redemption transaction (markOtpUsed, conditional) — a refusal or crash
+   *    rolls it back with everything else (and the attempt a correct code took is given back: refundOtpAttempt, only
+   *    reachable with the right code, so it never buys guesses);
+   *  - the same idempotencyKey replays the first result (double Submit), checked before the code is looked at — and
+   *    again after a refused check, for a parallel double tap whose twin just committed.
+   */
   async redeem(user: JwtPayload, campaignId: string, dto: ScratchRedeemDto, callerOrigin = '') {
     const clientId = this.salesClient(user);
+    const otpRef = typeof dto.otpRef === 'string' ? dto.otpRef.trim() : '';
+    const otpTyped = typeof dto.otp === 'string' ? dto.otp.trim() : '';
+    if (otpRef && otpTyped) throw fieldError(BadRequestException, 'Send the OTP or a verified OTP reference, not both.', 'otp');
+    if (!otpRef && !otpTyped) throw fieldError(BadRequestException, OTP_ENTER_MESSAGE, 'otp');
+    if (otpTyped && !OTP_FORMAT.test(otpTyped)) throw fieldError(BadRequestException, OTP_ENTER_MESSAGE, 'otp');
     const mobile = this.mobileOf(dto.mobile);
     const mapping = await this.mappingOn(this.prisma, clientId);
     const { code, key, newOutlet, byId } = await this.targetOf(this.prisma, clientId, campaignId, dto, mapping);
     const cases = parseCases(dto.cumulativeCases);
-    if ('error' in cases) throw new BadRequestException(cases.error);
+    if ('error' in cases) throw fieldError(BadRequestException, cases.error, 'cases');
     const named = checkOutletName(newOutlet ? newOutlet.name : dto.outletName);
-    if ('error' in named) throw new UnprocessableEntityException(named.error);
+    if ('error' in named) throw fieldError(UnprocessableEntityException, named.error, 'newOutletName');
     const typedName = named.name;
     // A new no-ID outlet is saved under a fresh key — the same request is recognised by the outlet's name + beat.
-    const sameFor = (row: ResultRow) => ({
+    // OTP: the otpRef path compares the reference; the otp path compares the typed code with the code of the OTP the
+    // first submit used (a different code ⇒ "different OTP").
+    const sameFor = async (row: ResultRow) => ({
       outletCodeKey:
         newOutlet && !row.outlet.outletCode && row.outlet.name === newOutlet.name && (row.outlet.beatName ?? '') === newOutlet.beatName
           ? row.outlet.outletCodeKey
           : key,
       mobile,
       casesCents: cases.cents,
-      otpRef: dto.otpRef,
+      otpRef: otpTyped ? await this.otpRefOfTypedCode(row.otpCodeId, user.sub, otpTyped) : otpRef,
     });
     const hideTier = await this.tierHidden(user, clientId);
     if (mapping && newOutlet) await this.ensureKeys(clientId, campaignId);
 
     // 1. Idempotency fast path — only for the SAME request (audit 2026-11-30: a reused key for different details ⇒ 409).
     const prior = await this.findByKey(clientId, campaignId, user.sub, dto.idempotencyKey);
-    if (prior) return this.replayChecked(prior, sameFor(prior), hideTier);
+    if (prior) return this.replayChecked(prior, await sameFor(prior), hideTier);
+
+    // 1b. `otp` path: check the typed code (THE verify-otp check — same counter). Nothing is given on a refusal.
+    let otpRec: { id: string } | null = null;
+    if (otpTyped) {
+      await this.campaign(this.prisma, clientId, campaignId); // tenant check before an attempt is spent
+      const r = await this.checkOtp(user, campaignId, key, mobile, otpTyped);
+      if (!r.ok) {
+        // A parallel double tap whose twin committed first (and used the OTP) ⇒ the twin's result, not a refusal.
+        const twin = await this.findByKey(clientId, campaignId, user.sub, dto.idempotencyKey);
+        if (twin) return this.replayChecked(twin, await sameFor(twin), hideTier);
+        if (r.why === 'LOCKED') throw fieldHttpError(OTP_LOCKED_MESSAGE, HttpStatus.TOO_MANY_REQUESTS, 'otp');
+        throw fieldError(UnprocessableEntityException, r.why === 'WRONG' ? wrongOtpMessage(r.remaining) : OTP_NOT_FOUND_MESSAGE, 'otp');
+      }
+      otpRec = { id: r.rec.id };
+    }
 
     const { token, hash } = mintLinkToken();
     const { prefix } = await loadScratchLinkPrefix(this.prisma, clientId, callerOrigin);
@@ -801,25 +882,29 @@ export class ScratchRedeemService {
     let created: { redemptionId: string; messageIds: string[] } | { replayId: string };
     try {
       created = await this.prisma.$transaction(
-        (tx) => this.redeemTx(tx, { user, clientId, campaignId, mobile, code, key, casesCents: cases.cents, typedName, dto, hash, hideTier, mapping, newOutlet, byId }),
+        (tx) =>
+          this.redeemTx(tx, { user, clientId, campaignId, mobile, code, key, casesCents: cases.cents, typedName, dto, otpRef, otpRecId: otpRec?.id ?? null, hash, hideTier, mapping, newOutlet, byId }),
         TX_OPTS,
       );
     } catch (e) {
+      // Nothing was saved (the transaction rolled back — the OTP is unused again): give back the attempt the CORRECT
+      // code took, so fixing e.g. the cases and submitting again does not eat into the wrong-guess allowance.
+      if (otpRec) await this.refundAttempt(otpRec.id);
       if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') {
         const target = JSON.stringify(e.meta?.target ?? '');
         if (target.includes('idempotencyKey')) {
           const again = await this.findByKey(clientId, campaignId, user.sub, dto.idempotencyKey);
-          if (again) return this.replayChecked(again, sameFor(again), hideTier);
+          if (again) return this.replayChecked(again, await sameFor(again), hideTier);
         }
-        if (target.includes('otpCodeId')) throw new ConflictException('This OTP was already used for a redemption — verify the outlet mobile again.');
-        if (target.includes('boundMobile')) throw new ConflictException('This mobile was just linked to another outlet for this campaign — one mobile per outlet.');
-        throw new ConflictException('Another redemption was saved at the same moment — nothing was saved. Submit again.');
+        if (target.includes('otpCodeId')) throw fieldError(ConflictException, 'This OTP was already used for a redemption — verify the outlet mobile again.', 'otp');
+        if (target.includes('boundMobile')) throw fieldError(ConflictException, 'This mobile was just linked to another outlet for this campaign — one mobile per outlet.', 'mobile');
+        throw fieldError(ConflictException, 'Another redemption was saved at the same moment — nothing was saved. Submit again.', null);
       }
       throw e;
     }
     if ('replayId' in created) {
       const r = await this.prisma.scratchRedemption.findFirst({ where: { id: created.replayId, clientId }, select: RESULT_SELECT });
-      return this.replayChecked(r!, sameFor(r!), hideTier);
+      return this.replayChecked(r!, await sameFor(r!), hideTier);
     }
 
     // 11. After commit: send the link messages (never rolls the redemption back).
@@ -827,6 +912,24 @@ export class ScratchRedeemService {
     const row = await this.prisma.scratchRedemption.findFirst({ where: { id: created.redemptionId, clientId }, select: RESULT_SELECT });
     // Redeem is SALES-only: no delivery outcome in the reply (owner 2026-12-07) — only the channels the link went to.
     return { replayed: false, redemption: this.view(row!, null, hideTier), channels: ['WHATSAPP', 'SMS'] as Channel[], deliveryHidden: true as const };
+  }
+
+  /**
+   * Idempotency check of the `otp` path: the OTP row the first submit used, when its code is the typed one (same rep);
+   * otherwise a value that never equals an otpCodeId, so the replay check reports "different OTP".
+   */
+  private async otpRefOfTypedCode(otpCodeId: string, userId: string, typed: string): Promise<string> {
+    const rec = await this.prisma.otpCode.findFirst({ where: { id: otpCodeId, userId, purpose: OTP_PURPOSE }, select: { id: true, code: true } });
+    return rec && this.otpMatches(rec.code, typed) ? rec.id : '';
+  }
+
+  /** Give back one attempt after a correct code whose redemption was not saved (logged, never masks the real error). */
+  private async refundAttempt(otpId: string): Promise<void> {
+    try {
+      await refundOtpAttempt(this.prisma, otpId);
+    } catch (e) {
+      this.logger.error(`[scratch-redeem] could not give back the OTP attempt of ${otpId}: ${String(e)}`);
+    }
   }
 
   private async redeemTx(
@@ -841,6 +944,10 @@ export class ScratchRedeemService {
       casesCents: number;
       typedName: string | null;
       dto: ScratchRedeemDto;
+      /** The older path: an OTP verified earlier through verify-otp ('' on the `otp` path). */
+      otpRef?: string;
+      /** The `otp` path: the OTP row whose typed code was just checked — marked used HERE, inside this transaction. */
+      otpRecId?: string | null;
       hash: string;
       /** Tier hidden from this rep — refusals never name the club. */
       hideTier?: boolean;
@@ -881,21 +988,37 @@ export class ScratchRedeemService {
 
     const su = await this.salesUserOf(tx, user, clientId);
 
-    // 5. OTP: verified for THIS phone + outlet + rep within 15 min, never used by another redemption.
-    const otp = await tx.otpCode.findFirst({
-      where: {
-        id: a.dto.otpRef,
-        phone: mobile,
-        purpose: OTP_PURPOSE,
-        referenceId: otpReferenceOf(campaignId, key),
-        userId: user.sub,
-        verifiedAt: { gte: new Date(Date.now() - SCRATCH_OTP_VERIFIED_WINDOW_MS) },
-      },
-      select: { id: true },
-    });
-    if (!otp) throw new ConflictException('The outlet mobile is not verified (or the OTP is older than 15 minutes) — verify the OTP again.');
+    // 5. OTP.
+    let otp: { id: string };
+    if (a.otpRecId) {
+      // `otp` path: the code was checked just before (checkOtp). Mark it used HERE — conditional, so of two parallel
+      // submits only one can; rolled back with everything else if anything below refuses.
+      const live = await this.findLiveOtp(tx, user.sub, campaignId, key, mobile);
+      if (!live || live.id !== a.otpRecId || !(await markOtpUsed(tx, a.otpRecId))) {
+        throw fieldError(UnprocessableEntityException, OTP_NOT_FOUND_MESSAGE, 'otp');
+      }
+      otp = { id: a.otpRecId };
+    } else {
+      // otpRef path: verified for THIS phone + outlet + rep within 15 min, never used by another redemption.
+      // Never an id-less lookup (Prisma would drop an undefined `id` and match ANY verified OTP).
+      const ref = (a.otpRef ?? a.dto.otpRef ?? '').trim();
+      if (!ref) throw fieldError(BadRequestException, OTP_ENTER_MESSAGE, 'otp');
+      const found = await tx.otpCode.findFirst({
+        where: {
+          id: ref,
+          phone: mobile,
+          purpose: OTP_PURPOSE,
+          referenceId: otpReferenceOf(campaignId, key),
+          userId: user.sub,
+          verifiedAt: { gte: new Date(Date.now() - SCRATCH_OTP_VERIFIED_WINDOW_MS) },
+        },
+        select: { id: true },
+      });
+      if (!found) throw fieldError(ConflictException, 'The outlet mobile is not verified (or the OTP is older than 15 minutes) — verify the OTP again.', 'otp');
+      otp = found;
+    }
     const used = await tx.scratchRedemption.findUnique({ where: { otpCodeId: otp.id }, select: { id: true } });
-    if (used) throw new ConflictException('This OTP was already used for a redemption — verify the outlet mobile again.');
+    if (used) throw fieldError(ConflictException, 'This OTP was already used for a redemption — verify the outlet mobile again.', 'otp');
 
     // 6. Outlet: lock the row, or create it (D6 "not in list"; format checked — OQ-8).
     await tx.$queryRaw`
@@ -915,7 +1038,7 @@ export class ScratchRedeemService {
       casesCents: a.casesCents,
       mobileIssuedByClub: await this.mobileIssued(tx, clientId, campaignId, mobile),
     });
-    if (!e.ok) throw new UnprocessableEntityException(refusalFor(e.code, e.message, a.hideTier === true));
+    if (!e.ok) throw fieldError(UnprocessableEntityException, refusalFor(e.code, e.message, a.hideTier === true), ENTITLEMENT_FIELD[e.code] ?? null);
     const club = e.club;
     const net = e.net;
 
@@ -1178,8 +1301,10 @@ export class ScratchRedeemService {
       now,
     );
     if (diff) {
-      throw new ConflictException(
+      throw fieldError(
+        ConflictException,
         `This form was already submitted for redemption ${row.ref} with a different ${diff.join(', ')}. Nothing new was saved — reload the page and start a new redemption.`,
+        null,
       );
     }
     return this.replay(row, hideTier);

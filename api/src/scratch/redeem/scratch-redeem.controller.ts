@@ -1,4 +1,4 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Param, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, HttpStatus, Param, Post, Query, Req, UseGuards, UseInterceptors } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import type { Request } from 'express';
 import { CurrentUser, JwtPayload } from '../../common/decorators/current-user.decorator';
@@ -7,6 +7,7 @@ import { externalOrigin } from '../../exports/exports.service';
 import { ScratchFeatureGuard } from '../scratch-feature.guard';
 import { SCRATCH_GIFSY_ROLES, SCRATCH_HO_ROLES, SCRATCH_SALES_ROLES } from '../scratch.types';
 import { ScratchRedeemService } from './scratch-redeem.service';
+import { RedeemFieldErrorInterceptor } from './redeem-field-errors';
 import {
   ScratchMyRedemptionsQueryDto,
   ScratchQuoteDto,
@@ -17,6 +18,8 @@ import {
 } from './dto/scratch-redeem.dto';
 
 /** Per-user throttle on the redeem steps (design §5.2) — keyed by IdentityThrottlerGuard. */
+// RedeemFieldErrorInterceptor (send-otp / verify-otp / quote / redeem): every 400 / 409 / 422 carries `details.field`
+// (one-screen redeem, 2026-12-09) — body-validation errors included; scoped to these handlers only.
 const REDEEM_THROTTLE = { default: { limit: 10, ttl: 60_000 } };
 
 /**
@@ -30,6 +33,7 @@ export class ScratchRedeemController {
   constructor(private readonly svc: ScratchRedeemService) {}
 
   @Post('redeem/send-otp')
+  @UseInterceptors(RedeemFieldErrorInterceptor)
   @HttpCode(HttpStatus.OK)
   @Roles(...SCRATCH_SALES_ROLES)
   @Throttle(REDEEM_THROTTLE)
@@ -38,6 +42,7 @@ export class ScratchRedeemController {
   }
 
   @Post('redeem/verify-otp')
+  @UseInterceptors(RedeemFieldErrorInterceptor)
   @HttpCode(HttpStatus.OK)
   @Roles(...SCRATCH_SALES_ROLES)
   @Throttle(REDEEM_THROTTLE)
@@ -46,6 +51,7 @@ export class ScratchRedeemController {
   }
 
   @Post('redeem/quote')
+  @UseInterceptors(RedeemFieldErrorInterceptor)
   @HttpCode(HttpStatus.OK)
   @Roles(...SCRATCH_SALES_ROLES)
   @Throttle(REDEEM_THROTTLE)
@@ -54,6 +60,7 @@ export class ScratchRedeemController {
   }
 
   @Post('redeem')
+  @UseInterceptors(RedeemFieldErrorInterceptor)
   @HttpCode(HttpStatus.OK)
   @Roles(...SCRATCH_SALES_ROLES)
   @Throttle(REDEEM_THROTTLE)

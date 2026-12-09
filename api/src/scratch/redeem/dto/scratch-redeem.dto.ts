@@ -33,12 +33,21 @@ export class ScratchQuoteDto extends OutletTargetDto {
   @IsString() @MaxLength(20) cumulativeCases!: string;
 }
 
-/** POST /v1/scratch/campaigns/:campaignId/redeem (design §4.3) */
+/**
+ * POST /v1/scratch/campaigns/:campaignId/redeem (design §4.3). EXACTLY ONE of:
+ *  - `otpRef` — an OTP verified earlier through verify-otp (the older two-step form; unchanged);
+ *  - `otp` — the code the outlet received (4–8 digits; one-screen redeem, owner 2026-12-09): checked and the cards given
+ *    in ONE go (all or nothing). Wrong / expired / used ⇒ 422 `details.field: 'otp'` (locked ⇒ 429, field 'otp').
+ * Both or neither ⇒ 400 field 'otp'. The 4–8 digit rule is checked by the service (so the refusal carries the field).
+ * Every 400 / 409 / 422 carries `details.field` ∈ outlet | newOutletName | newOutletBeat | mobile | otp | cases |
+ * campaign | null (redeem-field-errors.ts).
+ */
 export class ScratchRedeemDto extends OutletTargetDto {
   @IsString() @MinLength(8) @MaxLength(100) @Matches(KEY) idempotencyKey!: string;
   @IsOptional() @IsString() @MaxLength(200) outletName?: string;
   @IsString() @MaxLength(20) mobile!: string;
-  @IsString() @MaxLength(64) otpRef!: string;
+  @IsOptional() @IsString() @MaxLength(64) otpRef?: string;
+  @IsOptional() @IsString() @MaxLength(20) otp?: string;
   @IsString() @MaxLength(20) cumulativeCases!: string;
 }
 
