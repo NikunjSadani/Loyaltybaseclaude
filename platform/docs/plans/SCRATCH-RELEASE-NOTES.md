@@ -162,3 +162,10 @@ Pladis is not created there yet), so Deoleo and Bajaj behave exactly as before.
 - **Verified on staging 2026-12-09:** Pladis HO / MIS / SO / XSR1 — scratch + allowed pages 200, loyalty pages 403
   SCRATCH_ONLY_BLOCKED; Gifsy assumed into Pladis 200 everywhere; Deoleo admin/sales and Bajaj partner unchanged.
 - **Rollback:** redeploy the previous images; no database change is involved.
+
+## 4. Also in the next release (scratch module only, verified on staging 2026-12-09)
+
+- **Summary rates + charts and Login history** (`1166acaa`) — no database change.
+- **One-screen Redeem** (`e5659eed`) — no database change. Redeem accepts the OTP with Submit (the old verify step still works). Outlet search works with or without the beats + ISR mapping switch.
+- **Fixed scratch PGlite specs** — `scratch-redeem-concurrency`, `scratch-reports`, `scratch-history` were stale since the 12-07 "no delivery status for sales" change; all scratch e2e specs now pass, so the required pre-release DB tests are green for this batch.
+- **Pladis go-live:** turn ON "Outlet beats + ISR mapping" (Pladis needs it for name + beat new outlets) together with "Hide the tier" if Pladis wants it.
