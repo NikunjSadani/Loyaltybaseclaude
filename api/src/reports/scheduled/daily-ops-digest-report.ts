@@ -684,7 +684,9 @@ function billingBody(b: BillingSection): string {
   }
   const lines: string[] = [];
   if (b.withTarget === 0) {
-    lines.push(note(`No outlet has a ${b.kpiLabel} target for ${month} — nothing to measure.`, '#b45309'));
+    // Approved scope (kycNotApproved present): say whose targets are missing — approved-KYC outlets.
+    const whose = b.kycNotApproved !== undefined ? 'approved-KYC outlet' : 'outlet';
+    lines.push(note(`No ${whose} has a ${b.kpiLabel} target for ${month} — nothing to measure.`, '#b45309'));
   } else {
     lines.push(
       metricLine(month, [
@@ -702,7 +704,8 @@ function billingBody(b: BillingSection): string {
   if (notCounted.length > 0) lines.push(note(`Not counted above: ${notCounted.join('; ')}.`));
   // Owner 2026-12-09: approved-KYC outlets only — said in one line, with how many were left out.
   if (b.kycNotApproved !== undefined) {
-    lines.push(note(`Approved-KYC outlets only · ${intIN(b.kycNotApproved)} with KYC not yet approved not counted.`));
+    const n = b.kycNotApproved;
+    lines.push(note(`Approved-KYC outlets only · ${intIN(n)} ${n === 1 ? 'outlet' : 'outlets'} with KYC not yet approved ${n === 1 ? 'is' : 'are'} not counted`));
   }
   return lines.join('');
 }

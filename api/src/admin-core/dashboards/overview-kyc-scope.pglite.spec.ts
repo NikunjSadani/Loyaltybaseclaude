@@ -8,7 +8,7 @@
  *     with the program filter and the dashboard month; Pending KYC stays unscoped.
  * The unit specs mock Prisma, so SQL Postgres refuses only shows up here.
  */
-import { PrismaClient } from '@prisma/client';
+import { Prisma, PrismaClient } from '@prisma/client';
 import { Test } from '@nestjs/testing';
 import { startPglitePrisma, type PglitePrisma } from '../../common/testing/pglite-prisma-testkit-spec';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -16,7 +16,7 @@ import { AdminCoreService } from '../admin-core.service';
 import { TenantService } from '../../tenant/tenant.service';
 import { TenantSettingsService } from '../../tenant/tenant-settings.service';
 import { SalesNotificationsService } from '../../notifications/sales-notifications.service';
-import { approvedPartnerIdsSql, loadApprovedOutletCodes, loadApprovedOutletIds } from './overview-kyc-scope';
+import { approvedPartnerIdsSql, loadApprovedOutletCodes, loadApprovedOutletIds, localeIdOrderSql } from './overview-kyc-scope';
 import { parseDashboardMonth } from './dashboard-month';
 
 jest.setTimeout(240_000);
@@ -41,10 +41,24 @@ const PARTNERS: Record<string, [string, boolean, boolean, Array<[string, number,
   other: ['acme', true, false, [['APPROVED', 1, 1]]],
 };
 
+/**
+ * Identical createdAt AND updatedAt → the id decides (ids are `<partnerId><suffix>`; the shared lowercase prefix leaves
+ * the suffix to decide) (resolver: b.id.localeCompare(a.id), ICU: case-insensitive first,
+ * then lowercase before uppercase). A byte-wise ("C") order would pick the OTHER row in each pair.
+ *   case1: 'kA' (APPROVED) vs 'ka' (PENDING)  — localeCompare: ka < kA → latest = kA → approved   (C: ka latest)
+ *   case2: 'Kb' (APPROVED) vs 'ka' (PENDING)  — localeCompare: ka < Kb → latest = Kb → approved   (C: ka latest)
+ *   case3: 'k_1' (APPROVED) vs 'k1' (PENDING) — localeCompare: k_1 < k1 → latest = k1 → NOT approved (C: k_1 latest)
+ */
+const TIES: Record<string, Array<[string, string]>> = {
+  case1: [['kA', 'APPROVED'], ['ka', 'PENDING_GIFSY']],
+  case2: [['Kb', 'APPROVED'], ['ka', 'PENDING_GIFSY']],
+  case3: [['k_1', 'APPROVED'], ['k1', 'PENDING_GIFSY']],
+};
+
 beforeAll(async () => {
   db = await startPglitePrisma();
   prisma = db.prisma;
-  for (const c of [T, 'acme']) {
+  for (const c of [T, 'acme', 'tie2']) {
     await q(`INSERT INTO clients (id,"internalName",status,"onboardedAt",branding,features,"approvalHierarchy",notifications,invoicing,wallet,"updatedAt")
              VALUES ($1,$1,'ACTIVE',now(),'{}','{}','{}','{}','{}','{}',now())`, [c]);
   }
@@ -67,6 +81,15 @@ beforeAll(async () => {
       await q(`INSERT INTO kyc_submissions (id,"userId","partnerId",status,"createdAt","updatedAt") VALUES ($1,$2,$3,$4,$5,$6)`, [
         `k-${id}-${k}`, `u-${id}`, id, status, at(c), at(u),
       ]);
+    }
+  }
+  for (const [pid, subs] of Object.entries(TIES)) {
+    n++;
+    await q(`INSERT INTO users (id,"clientId",phone,name,role,status,"updatedAt") VALUES ($1,'tie2',$2,$1,'WHOLESALER','ACTIVE',now())`, [`u-${pid}`, `91000000${String(n).padStart(2, '0')}`]);
+    await q(`INSERT INTO channel_partners (id,"clientId","userId","partnerCode","businessName","ownerName","updatedAt") VALUES ($1,'tie2',$2,$1,$1,$1,now())`, [pid, `u-${pid}`]);
+    await q(`INSERT INTO outlets (id,"clientId","outletTypeId","outletCode",name,city,state,"partnerId","updatedAt") VALUES ($1,'tie2','ot1',$1,$1,'Pune','MH',$2,now())`, [`o-${pid}`, pid]);
+    for (const [kid, status] of subs) {
+      await q(`INSERT INTO kyc_submissions (id,"userId","partnerId",status,"createdAt","updatedAt") VALUES ($1,$2,$3,$4,$5,$5)`, [`${pid}${kid}`, `u-${pid}`, pid, status, at(7)]);
     }
   }
   await q(`INSERT INTO outlets (id,"clientId","outletTypeId","outletCode",name,city,state,"partnerId","programName","kycIntent","updatedAt")
@@ -116,6 +139,36 @@ describe('approvedPartnerIdsSql ⇔ the canonical JS gate (same data, real Postg
     expect(js).toEqual(sqlIds);
     const ids = await loadApprovedOutletIds(prisma as unknown as PrismaService, T);
     expect([...ids].sort()).toEqual(['o-ok', 'o-ok-parked', 'o-ok2', 'o-tie']);
+  });
+});
+
+describe('id tie-break parity with the JS resolver (identical createdAt + updatedAt, mixed-case ids)', () => {
+  it('the SQL picks the same latest submission as resolveEffectiveKycStatus', async () => {
+    const sqlIds = (await prisma.$queryRaw<Array<{ id: string }>>`${approvedPartnerIdsSql('tie2')}`).map((r) => r.id).sort();
+    const outlets = await prisma.outlet.findMany({
+      where: { clientId: 'tie2' },
+      select: { outletCode: true, partnerId: true, partner: { select: { clientId: true, isActive: true, deletedAt: true } } },
+    });
+    const js = [...(await loadApprovedOutletCodes(prisma as unknown as PrismaService, 'tie2', outlets))].map((c) => c.slice(2)).sort();
+    expect(js).toEqual(['case1', 'case2']);
+    expect(sqlIds).toEqual(js);
+  });
+
+  it('localeIdOrderSql sorts exactly like localeCompare over random [A-Za-z0-9_-] ids (incl. case-only differences)', async () => {
+    const chars = 'aAbBkKzZ09_-';
+    let seed = 7;
+    const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+    const ids = new Set<string>(['ka', 'kA', 'Ka', 'KA', 'k_1', 'k-1', 'k1', 'K1', 'a', 'A', 'ab', 'aB', 'Ab']);
+    while (ids.size < 400) {
+      let s = '';
+      const len = 1 + Math.floor(rnd() * 5);
+      for (let i = 0; i < len; i++) s += chars[Math.floor(rnd() * chars.length)];
+      ids.add(s);
+    }
+    await q('CREATE TEMP TABLE ord_ids (id text)');
+    for (const id of ids) await q('INSERT INTO ord_ids VALUES ($1)', [id]);
+    const rows = await prisma.$queryRaw<Array<{ id: string }>>`SELECT id FROM ord_ids ORDER BY ${localeIdOrderSql(Prisma.sql`id`, 'ASC')}`;
+    expect(rows.map((r) => r.id)).toEqual([...ids].sort((a, b) => a.localeCompare(b)));
   });
 });
 

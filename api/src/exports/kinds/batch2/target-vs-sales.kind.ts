@@ -449,8 +449,8 @@ export function targetVsSalesAbout(
           [
             'Outlets with KYC not yet approved',
             p.bucket
-              ? `${meta.kycNotApproved} would have been in the "${bucketLabel(p.bucket)}" bucket${p.months.length > 1 ? ' in at least one month' : ''} and are left out of this file.`
-              : `${meta.kycNotApproved} live outlets (for the filters above) are left out of this file — the same number the Overview card shows.`,
+              ? `${meta.kycNotApproved} live ${meta.kycNotApproved === 1 ? 'outlet' : 'outlets'} with KYC not yet approved would have been in the "${bucketLabel(p.bucket)}" bucket${p.months.length > 1 ? ' in at least one month' : ''} and ${meta.kycNotApproved === 1 ? 'is' : 'are'} not in this file (same as the Overview card).`
+              : `${meta.kycNotApproved} live ${meta.kycNotApproved === 1 ? 'outlet' : 'outlets'} with KYC not yet approved ${meta.kycNotApproved === 1 ? 'is' : 'are'} not counted (same as the Overview card, for the filters above); only those with a target or sales row would have appeared in this file.`,
           ],
         ] as Array<[string, string]>)
       : []),

@@ -852,7 +852,7 @@ describe('target-vs-sales — kycScope=APPROVED (the Overview card download, own
     expect(card.targetsOutsideRoster).toBe(1);
     // The SAME number on the card and in the Excel.
     expect(a['Outlets with KYC not yet approved']).toBe(
-      `${card.kycNotApproved} live outlets (for the filters above) are left out of this file — the same number the Overview card shows.`,
+      `${card.kycNotApproved} live outlets with KYC not yet approved are not counted (same as the Overview card, for the filters above); only those with a target or sales row would have appeared in this file.`,
     );
   }, XLSX_TIMEOUT);
 
@@ -862,12 +862,12 @@ describe('target-vs-sales — kycScope=APPROVED (the Overview card download, own
     const mid = await render(prisma, { fromMonth: M, toMonth: M, kycScope: 'APPROVED', bucket: 'P40_60' });
     expect(mid.sheet.slice(1).map((r) => r[0])).toEqual(['OK']);
     const aMid = Object.fromEntries(mid.about.map((r) => [r[0], r[1]]));
-    expect(aMid['Outlets with KYC not yet approved']).toBe('2 would have been in the "40–59%" bucket and are left out of this file.');
+    expect(aMid['Outlets with KYC not yet approved']).toBe('2 live outlets with KYC not yet approved would have been in the "40–59%" bucket and are not in this file (same as the Overview card).');
     const card = await loadBillingProgress(prisma as unknown as PrismaService, 'bajaj', { month: M, program: null, outletType: null, managerId: null }, new Date());
     expect(selectKycExcludedRows(card, 'P40_60')).toHaveLength(2);
     const hi = await render(prisma, { fromMonth: M, toMonth: M, kycScope: 'APPROVED', bucket: 'ACHIEVED' });
     const aHi = Object.fromEntries(hi.about.map((r) => [r[0], r[1]]));
-    expect(aHi['Outlets with KYC not yet approved']).toBe('0 would have been in the "Achieved (100%+)" bucket and are left out of this file.');
+    expect(aHi['Outlets with KYC not yet approved']).toBe('0 live outlets with KYC not yet approved would have been in the "Achieved (100%+)" bucket and are not in this file (same as the Overview card).');
   }, XLSX_TIMEOUT);
 
   it('a longer range with a bucket counts the outlets in that bucket in at least one month', async () => {
@@ -875,7 +875,7 @@ describe('target-vs-sales — kycScope=APPROVED (the Overview card download, own
     const prev = monthOffset(-3);
     const { about } = await render(prisma, { fromMonth: prev, toMonth: M, kycScope: 'APPROVED', bucket: 'P40_60' });
     const a = Object.fromEntries(about.map((r) => [r[0], r[1]]));
-    expect(a['Outlets with KYC not yet approved']).toBe('2 would have been in the "40–59%" bucket in at least one month and are left out of this file.');
+    expect(a['Outlets with KYC not yet approved']).toBe('2 live outlets with KYC not yet approved would have been in the "40–59%" bucket in at least one month and are not in this file (same as the Overview card).');
   }, XLSX_TIMEOUT);
 
   it('absent / ALL (the Reports page) is unchanged: every outlet, no About KYC rows', async () => {

@@ -31,9 +31,9 @@ describe('overview-kyc-scope', () => {
 
   it('approvedPartnerIdsSql: one tenant-bound subquery — latest submission (createdAt → updatedAt → id DESC) APPROVED, active, not removed', () => {
     const q = approvedPartnerIdsSql('bajaj');
-    expect(q.values).toEqual(['bajaj']);
+    expect(q.values).toEqual(['bajaj', 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ', 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz']);
     expect(q.sql).toContain('acp."deletedAt" IS NULL AND acp."isActive" = true');
-    expect(q.sql).toContain(`ORDER BY ks."createdAt" DESC, ks."updatedAt" DESC, ks."id" COLLATE "C" DESC LIMIT 1) = 'APPROVED'`);
+    expect(q.sql).toContain(`ORDER BY ks."createdAt" DESC, ks."updatedAt" DESC, translate(lower(ks."id"), '_-', chr(1) || chr(2)) COLLATE "C" DESC, translate(ks."id", ?, ?) COLLATE "C" DESC LIMIT 1) = 'APPROVED'`);
     // (The semantics against the JS resolver are proven on real Postgres: overview-kyc-scope.pglite.spec.ts.)
   });
 

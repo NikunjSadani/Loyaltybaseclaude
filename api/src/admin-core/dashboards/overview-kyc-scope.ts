@@ -69,11 +69,28 @@ export async function loadApprovedOutletCodes(
   return out;
 }
 
+const LOWER = 'abcdefghijklmnopqrstuvwxyz';
+const UPPER = LOWER.toUpperCase();
+
+/**
+ * SQL ORDER BY keys (ascending) that reproduce JavaScript `a.localeCompare(b)` (ICU, the resolver's id tie-break —
+ * kyc-eligibility.ts `resolveEffectiveKycStatus`) for ids made of [A-Za-z0-9_-] (cuids, seed / import ids):
+ *   1. primary  — case-insensitive, with ICU's punctuation order `_` < `-` < digits < letters: lower(id) with `_` / `-`
+ *      mapped to chr(1) / chr(2), compared byte-wise ("C");
+ *   2. tertiary — on a primary tie, lowercase sorts BEFORE uppercase (ICU default): id with the case swapped, byte-wise.
+ * Proven against localeCompare on real Postgres (overview-kyc-scope.pglite.spec.ts, randomized + mixed-case ties).
+ * Ids with other characters are outside this guarantee (none exist: ids are cuids or [A-Za-z0-9_-] imports).
+ */
+export function localeIdOrderSql(col: Prisma.Sql, dir: 'ASC' | 'DESC'): Prisma.Sql {
+  const d = Prisma.raw(dir);
+  return Prisma.sql`translate(lower(${col}), '_-', chr(1) || chr(2)) COLLATE "C" ${d}, translate(${col}, ${LOWER + UPPER}, ${UPPER + LOWER}) COLLATE "C" ${d}`;
+}
+
 /**
  * The tenant's APPROVED channel partners as ONE reusable SQL subquery (selects `"id"`) — the canonical
  * `isPartnerPayable(resolveEffectiveKycStatus(...))` rule evaluated in the database, for the partner-grain Overview
- * figures (/kpis): the partner's LATEST submission (createdAt → updatedAt → id, all DESC — the resolver's order; ids are
- * lowercase cuids, so "C" collation = the resolver's localeCompare) is exactly APPROVED, the account is active
+ * figures (/kpis): the partner's LATEST submission (createdAt → updatedAt → id, all DESC — the resolver's order, the id
+ * tie-break via `localeIdOrderSql` = the resolver's localeCompare) is exactly APPROVED, the account is active
  * (`isActive` is NOT NULL, so `= true` ≡ the predicate's `!== false`) and not removed. Join it
  * (`JOIN (${approvedPartnerIdsSql(c)}) ap ON ap."id" = …`) — no id list is ever sent, nothing is loaded into Node.
  * Served by kyc_submissions(partnerId) + channel_partners(clientId).
@@ -82,7 +99,7 @@ export function approvedPartnerIdsSql(clientId: string): Prisma.Sql {
   return Prisma.sql`SELECT acp."id" FROM "channel_partners" acp
     WHERE acp."clientId" = ${clientId} AND acp."deletedAt" IS NULL AND acp."isActive" = true
       AND (SELECT ks."status"::text FROM "kyc_submissions" ks WHERE ks."partnerId" = acp."id"
-           ORDER BY ks."createdAt" DESC, ks."updatedAt" DESC, ks."id" COLLATE "C" DESC LIMIT 1) = 'APPROVED'`;
+           ORDER BY ks."createdAt" DESC, ks."updatedAt" DESC, ${localeIdOrderSql(Prisma.sql`ks."id"`, 'DESC')} LIMIT 1) = 'APPROVED'`;
 }
 
 /** Ids of the tenant's outlets owned by an approved partner (resolved in the DB; ids only — the visibility counts). */

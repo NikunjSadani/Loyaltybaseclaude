@@ -864,7 +864,7 @@ describe('buildDailyOpsDigest', () => {
     expect(busy).toContain('KPI Total Sales · data up to 12 Nov 2026');
     expect(busy).toContain('Not counted above: 35 outlets have no target; 2 targets are for outlets not in the live roster.');
     // Owner 2026-12-09: approved-KYC outlets only, said in one line with the left-out count.
-    expect(busy).toContain('Approved-KYC outlets only · 1,290 with KYC not yet approved not counted.');
+    expect(busy).toContain('Approved-KYC outlets only · 1,290 outlets with KYC not yet approved are not counted');
 
     const base = { month: '2026-11', asOf: null, withTarget: 0, notStarted: 0, noTarget: 0, notCovered: 0, targetsOutsideRoster: 0 };
     const t1 = quietTenant('a', 'A');
@@ -875,6 +875,12 @@ describe('buildDailyOpsDigest', () => {
     const h2 = buildDailyOpsDigest(input([t2])).html;
     expect(h2).toContain('No outlet has a Total Sales target for November 2026 — nothing to measure.');
     expect(h2).toContain('no sales uploaded for November 2026 yet');
+    // Approved scope (owner 2026-12-09): the empty state names approved-KYC outlets; the scope line has the count.
+    const t3 = quietTenant('c', 'C');
+    t3.billing = ok({ ...base, kpiLabel: 'Total Sales', kycNotApproved: 1 });
+    const h3 = buildDailyOpsDigest(input([t3])).html;
+    expect(h3).toContain('No approved-KYC outlet has a Total Sales target for November 2026 — nothing to measure.');
+    expect(h3).toContain('Approved-KYC outlets only · 1 outlet with KYC not yet approved is not counted');
   });
 
   /**
