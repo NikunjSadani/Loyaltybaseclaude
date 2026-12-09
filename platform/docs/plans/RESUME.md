@@ -10,9 +10,11 @@
 > [`archive/RESUME-ARCHIVE-2026-11-15.md`](archive/RESUME-ARCHIVE-2026-11-15.md) (the full chronology up to 2026-11-15,
 > incl. the CUTOVER LEDGER #14–#52). **Never trust a SHA written here over `git log` + the serving image (§7).**
 >
-> Last updated: **2026-12-08** — prod = `main` = **`fb14bdf5`** (released 2026-12-08; hotfix `46fa90da` 2026-12-07 is
-> inside it — §1); `develop` = staging = **`fc174e6b`** (+ docs) = prod + the Pladis scratch batch (verified on staging per
-> role 2026-12-08, 6 additive migrations — see the scratch row in §3; PROD-READY from the scratch side, release = fast-forward).
+> Last updated: **2026-12-09** — prod = `main` = **`e52081b4`** (serving, verified 2026-12-09 09:33 IST = `fb14bdf5` + cherry-picked
+> payout-tracker fix + CI jest-memory fix; hotfix `46fa90da` inside — §1); `develop` = staging = **`2f4fa2de`** (serving, verified
+> 2026-12-09) = prod + the Pladis scratch batch `fc174e6b` (verified per role 2026-12-08, 6 additive migrations — scratch row §3)
+> + scratch Downloads menu item (checked on staging as HO ✅ / XSR1 hidden ✅) + docs. Scratch batch → the NEXT prod release
+> (owner 2026-12-08); release = clean merge of `develop` into `main` (not a fast-forward any more).
 
 Multi-tenant FMCG **trade-loyalty** platform. Operator **Gifsy**; live clients **Deoleo** (since July 2026) and
 **Bajaj Consumer Care** (go-live November 2026). Backend `api/` (NestJS + Prisma 7 — owns the DB and ALL business logic)
@@ -25,7 +27,7 @@ work on **`develop`** (auto-deploys to staging); prod ships from **`main`** by a
 
 | | SHA | Since | Notes |
 |---|---|---|---|
-| **Production** = **`main`** | **`fb14bdf5`** | 2026-12-08 | Release of `1231b8d6..fb14bdf5` (25 commits; contents below). **No migrations** in the range. Includes the 2026-12-07 hotfix `46fa90da`. Scratch cards still dormant on prod. `develop` is ahead by the Pladis scratch batch (§3). |
+| **Production** = **`main`** | **`e52081b4`** | 2026-12-08/09 | **Now serving `e52081b4`** (seen 2026-12-09 09:33 IST: api + frontend images) = `fb14bdf5` + 2 cherry-picks (payout-tracker wording `b0d59429`, CI jest worker recycling `e52081b4`); release record for it is with the releasing session. Before that: Release of `1231b8d6..fb14bdf5` (25 commits; contents below). **No migrations** in the range. Includes the 2026-12-07 hotfix `46fa90da`. Scratch cards still dormant on prod. `develop` is ahead by the Pladis scratch batch (§3). |
 | Hotfix | `46fa90da` | 2026-12-07 | Visibility rejection reason shown to reps (item 1 below) — `1231b8d6` + this fix; merged back into `develop` (`171db764`) so the 12-08 release was a fast-forward. |
 | Previous prod | `1231b8d6` | 2026-12-05 (owner-dispatched) | Verified 2026-12-05: api + frontend + exports + sales-import + migrate images `1231b8d6`, revisions `gifsy-api-00112-rhc` / `gifsy-frontend-00101-vlm` at 100%; `gifsy-migrate-zhpnz` succeeded, applied `20261203100000_scratch_payout_export_card_utr`, `20261203120000_scratch_cards_paid_utr_idx`, `20261204100000_scratch_request_keys`; no API/frontend errors after the deploy; Cloudflare fix LIVE on prod (anonymous `.xlsx`/`.csv` on bajajloyalty + deoleo → 401 `private, no-store`, CF BYPASS); Bajaj + Deoleo login pages render their own branding. Backup before: `1796406775725`. `voucher-dispersal-drain-prod` paused for the deploy and resumed (ENABLED). | Scratch cards stay OFF on prod (flag off, edge worker NOT deployed). |
 | Earlier prod | `c9967185` | ~2026-12-03 | Points-engine payment release (release log in [`../DOCS-INDEX.md`](../DOCS-INDEX.md)). |
