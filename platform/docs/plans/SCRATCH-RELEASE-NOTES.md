@@ -146,3 +146,19 @@ Scratch tables on production are empty or near-empty, so the index builds are in
 - Independent adversarial audits on every item; dual audits on the money and permission paths, all blockers fixed.
 - Real-database proofs (PGlite) for Card History and bulk allocation.
 - UAT guide: `platform/docs/SCRATCH-CARD-UAT-GUIDE.md` (Word copy v5 in Downloads).
+
+## 3. ⚠️ PLATFORM-WIDE: server-side block for scratch-only clients (`be9d61b0`, owner-approved 2026-12-09)
+
+Ships with the next production release (it is on `develop`). It is shared code: a global guard that runs on every
+request for every client. It only acts on clients with `features.scratchOnly = true` (none on production today —
+Pladis is not created there yet), so Deoleo and Bajaj behave exactly as before.
+
+- **What it does:** a scratch-only client's non-Gifsy staff can reach only the scratch screens and 23 named shared
+  endpoints (sign-in details, notifications, settings, Employee hierarchy, Downloads — scratch files only); every other
+  API returns 403 "This brand uses scratch cards only — this part of the platform isn't available." Gifsy is never
+  blocked. No database query per request (in-memory list, refreshed in the background every 60 s).
+- **Checks after the release:** Deoleo admin + sales and a Bajaj partner sign in and open their usual screens (no
+  "scratch cards only" errors); api logs show no `ScratchOnly` ERROR lines ("could not load the scratch-only list").
+- **Verified on staging 2026-12-09:** Pladis HO / MIS / SO / XSR1 — scratch + allowed pages 200, loyalty pages 403
+  SCRATCH_ONLY_BLOCKED; Gifsy assumed into Pladis 200 everywhere; Deoleo admin/sales and Bajaj partner unchanged.
+- **Rollback:** redeploy the previous images; no database change is involved.
