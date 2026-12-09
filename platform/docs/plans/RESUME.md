@@ -11,7 +11,7 @@
 > incl. the CUTOVER LEDGER #14–#52). **Never trust a SHA written here over `git log` + the serving image (§7).**
 >
 > Last updated: **2026-12-09** — prod = `main` = **`e52081b4`** (serving, verified 2026-12-09 09:33 IST = `fb14bdf5` + cherry-picked
-> payout-tracker fix + CI jest-memory fix; hotfix `46fa90da` inside — §1); `develop` = staging = **`2f4fa2de`** (serving, verified
+> payout-tracker fix + CI jest-memory fix; hotfix `46fa90da` inside — §1); `develop` = staging = **`1166acaa`** (serving, verified 2026-12-09 per role: Summary rates/people/zone tables + 2 charts, Login history for HO/Gifsy — HO ✅ SO ✅ XSR1 ✅ (no menu, API 403); earlier `2f4fa2de` verified
 > 2026-12-09) = prod + the Pladis scratch batch `fc174e6b` (verified per role 2026-12-08, 6 additive migrations — scratch row §3)
 > + scratch Downloads menu item (checked on staging as HO ✅ / XSR1 hidden ✅) + docs. Scratch batch → the NEXT prod release
 > (owner 2026-12-08); release = clean merge of `develop` into `main` (not a fast-forward any more).
