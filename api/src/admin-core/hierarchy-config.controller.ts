@@ -5,6 +5,7 @@ import { CurrentUser, JwtPayload } from '../common/decorators/current-user.decor
 import { Roles } from '../common/decorators/roles.decorator';
 import { RequirePermission } from '../common/decorators/require-permission.decorator';
 import { HierarchyConfigDto } from './dto/config.dto';
+import { ScratchOnlyAllowed } from '../scratch/scratch-only/scratch-only-allowed.decorator';
 
 /**
  * Employee-hierarchy config — re-homed from
@@ -19,6 +20,8 @@ import { HierarchyConfigDto } from './dto/config.dto';
 export class AdminHierarchyConfigController {
   constructor(private readonly svc: AdminCoreService) {}
 
+  // ⚠️ scratch-only allow-list (ScratchOnlyGuard, 2026-12-09) — called by: Employee Hierarchy page (load)
+  @ScratchOnlyAllowed()
   @Get()
   @RequirePermission('sales_org:read')
   get(@CurrentUser() user: JwtPayload) {
@@ -40,6 +43,8 @@ export class AdminHierarchyConfigController {
    * Reading `req.body` (the raw Express-parsed JSON, untouched by the pipe) is the reliable bypass.
    * `saveHierarchyConfig` validates `Array.isArray(employees)`; `persistHierarchy` validates shape.
    */
+  // ⚠️ scratch-only allow-list (ScratchOnlyGuard, 2026-12-09) — called by: Employee Hierarchy page (save)
+  @ScratchOnlyAllowed()
   @Put()
   @RequirePermission('sales_org:manage_hierarchy')
   save(@CurrentUser() user: JwtPayload, @Req() req: Request) {

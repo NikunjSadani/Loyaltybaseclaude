@@ -19,6 +19,7 @@ import { TenantService } from '../tenant/tenant.service';
 import { GifsyTenantGrantService } from '../common/rbac/gifsy-tenant-grant.service';
 import { TenantSettingsService } from '../tenant/tenant-settings.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
+import { ScratchOnlyClientsService } from '../scratch/scratch-only/scratch-only-clients.service';
 
 const mockPrisma = {
   client: { findMany: jest.fn(), findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn(), create: jest.fn() },
@@ -62,6 +63,9 @@ const mockTenant = {
   invalidateCache: jest.fn(),
 };
 
+// Scratch-only API block (2026-12-09): create / features save set the brand's scratch-only answer at once.
+const mockScratchOnly = { invalidate: jest.fn() };
+
 const gifsy: JwtPayload = { sub: 'admin1', role: 'GIFSY_ADMIN', clientId: 'deoleo', phone: '', name: '' };
 const partner: JwtPayload = { sub: 'user1', role: 'RETAILER', clientId: 'deoleo', phone: '', name: '' };
 
@@ -98,6 +102,8 @@ describe('GifsyService', () => {
         { provide: AdminCoreService, useValue: mockAdminCore },
         { provide: TenantSettingsService, useValue: mockTenantSettings },
         { provide: TenantService, useValue: mockTenant },
+        // Scratch-only API block (2026-12-09): required dependency; the save paths call invalidate(clientId, value).
+        { provide: ScratchOnlyClientsService, useValue: mockScratchOnly },
         // P5 tenant-grant resolver — used by myAssumableClients (owner path returns 'ALL').
         {
           provide: GifsyTenantGrantService,
@@ -196,6 +202,8 @@ describe('GifsyService', () => {
 
       expect(mockPrisma.client.create).toHaveBeenCalled();
       expect(res.slug).toBe('acme');
+      // Scratch-only set: the new brand's answer is set at once (strict boolean from the stored features).
+      expect(mockScratchOnly.invalidate).toHaveBeenLastCalledWith('acme', false);
     });
   });
 
@@ -225,7 +233,9 @@ describe('GifsyService', () => {
         features: {},
       }));
 
+      mockScratchOnly.invalidate.mockClear();
       const res = await service.updateClient(gifsy, 'deoleo', { primaryColor: '#16a34a' });
+      expect(mockScratchOnly.invalidate).toHaveBeenCalledWith('deoleo', false);
 
       const written = mockPrisma.client.update.mock.calls[0][0].data.branding;
       // Only primaryColor changed; logoUrl + productBrands + displayName survive.
@@ -839,9 +849,12 @@ describe('GifsyService', () => {
       it('scratchOnly ON with scratchCards already ON → stored + echoed', async () => {
         const stored = { scratchCards: true };
         mockTenant(stored);
+        mockScratchOnly.invalidate.mockClear();
         const res = await service.updateClient(gifsy, 'acme', { features: { scratchOnly: true } });
         expect(mockPrisma.client.update.mock.calls[0][0].data.features).toEqual({ scratchCards: true, scratchOnly: true });
         expect((res.features as Record<string, unknown>).scratchOnly).toBe(true);
+        // The API block switches on at once on this instance (scratch-only set answer for 'acme' = true).
+        expect(mockScratchOnly.invalidate).toHaveBeenCalledWith('acme', true);
       });
 
       it('scratchOnly ON + scratchCards ON in the SAME PATCH → allowed', async () => {

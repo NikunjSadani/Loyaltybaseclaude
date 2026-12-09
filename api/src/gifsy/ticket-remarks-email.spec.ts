@@ -29,7 +29,7 @@ function makeService() {
     auditLog: { findFirst: jest.fn().mockResolvedValue(null) },
     $transaction: jest.fn(async (cb: (t: typeof tx) => unknown) => cb(tx)),
   };
-  const svc = new GifsyService(prisma as never, {} as never, {} as never, {} as never, {} as never, {} as never);
+  const svc = new GifsyService(prisma as never, {} as never, {} as never, {} as never, {} as never, {} as never, { invalidate: jest.fn() } as never);
   return { svc, prisma, tx };
 }
 

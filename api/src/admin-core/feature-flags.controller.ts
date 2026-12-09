@@ -3,6 +3,7 @@ import { CurrentUser, JwtPayload } from '../common/decorators/current-user.decor
 import { Roles } from '../common/decorators/roles.decorator';
 import { TenantService } from '../tenant/tenant.service';
 import { GifsyTenantGrantService } from '../common/rbac/gifsy-tenant-grant.service';
+import { ScratchOnlyAllowed } from '../scratch/scratch-only/scratch-only-allowed.decorator';
 
 /**
  * GET /v1/admin/settings/features — the caller's tenant FEATURE SWITCHES only (owner-approved
@@ -36,6 +37,8 @@ export class AdminFeatureFlagsController {
     private readonly grants: GifsyTenantGrantService,
   ) {}
 
+  // ⚠️ scratch-only allow-list (ScratchOnlyGuard, 2026-12-09) — called by: admin layout useTenantFeatures(ADMIN_FEATURES_URL)
+  @ScratchOnlyAllowed()
   @Get('features')
   @Roles('GIFSY_ADMIN', 'CLIENT_ADMIN', 'GIFSY_STAFF')
   async getFeatures(@CurrentUser() user: JwtPayload): Promise<{ features: Record<string, unknown> }> {

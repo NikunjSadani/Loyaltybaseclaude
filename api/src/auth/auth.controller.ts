@@ -11,6 +11,7 @@ import { Public, Roles } from '../common/decorators/roles.decorator';
 import { CurrentUser } from '../common/decorators/current-user.decorator'
 import { ThrottleByPhone } from '../common/guards/identity-throttler.guard';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
+import { ScratchOnlyAllowed } from '../scratch/scratch-only/scratch-only-allowed.decorator';
 
 @Controller('auth')
 export class AuthController {
@@ -98,6 +99,8 @@ export class AuthController {
 
   /** Verify token is valid and return current user info */
   @UseGuards(JwtAuthGuard)
+  // ⚠️ scratch-only allow-list (ScratchOnlyGuard, 2026-12-09) — called by: lib/use-permissions.ts:128, lib/platform/use-auth-tenant.ts:22, components/pwa/PushSubscriptionManager.tsx:76
+  @ScratchOnlyAllowed()
   @Get('me')
   me(@CurrentUser() user: JwtPayload) {
     // Flat `assumed`/`clientId` drive the operator "Working in <Brand>" banner (A2); the nested
@@ -112,6 +115,8 @@ export class AuthController {
    * (any logged-in role); the service scopes strictly to the caller's own user id.
    */
   @UseGuards(JwtAuthGuard)
+  // ⚠️ scratch-only allow-list (ScratchOnlyGuard, 2026-12-09) — called by: self-service "log out from all devices" (app/sales/profile/page.tsx:155 — the caller's own sessions)
+  @ScratchOnlyAllowed()
   @Post('logout-all')
   @HttpCode(HttpStatus.OK)
   logoutAll(@CurrentUser() user: JwtPayload) {

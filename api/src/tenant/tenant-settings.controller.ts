@@ -2,6 +2,7 @@ import { Controller, Get } from '@nestjs/common';
 import { CurrentUser, JwtPayload } from '../common/decorators/current-user.decorator';
 import { TenantSettingsService, EffectiveSettings, OutletTypeOption } from './tenant-settings.service';
 import { TenantService, VisibilityCaptureMode } from './tenant.service';
+import { ScratchOnlyAllowed } from '../scratch/scratch-only/scratch-only-allowed.decorator';
 
 type SettingsResponse = (EffectiveSettings | Omit<EffectiveSettings, 'creditsPayouts' | 'creditUploadNegativeDeductions' | 'newOutletCutoffDate'>) & {
   visibilityCaptureMode: VisibilityCaptureMode;
@@ -22,6 +23,8 @@ export class TenantSettingsController {
     private readonly tenant: TenantService,
   ) {}
 
+  // ⚠️ scratch-only allow-list (ScratchOnlyGuard, 2026-12-09) — called by: admin layout useGifsySettings (lib/gifsy-settings.ts)
+  @ScratchOnlyAllowed()
   @Get()
   async get(@CurrentUser() user: JwtPayload): Promise<SettingsResponse> {
     const [eff, visibilityCaptureMode] = await Promise.all([

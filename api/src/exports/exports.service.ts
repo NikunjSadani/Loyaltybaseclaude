@@ -142,6 +142,14 @@ export function exportDedupeKey(parsed: unknown): string {
  *  request(user, kind, rawParams)       — queue one (validates, checks access, de-dupes, 3-active cap, kicks the worker).
  *  list / get / download                — the Downloads page (the requester's own requests only).
  */
+/**
+ * Optional Downloads-page kind restriction: `onlyKinds` set ⇒ list / get / download see ONLY those kinds (the
+ * scratch-only block passes SCRATCH_ONLY_EXPORT_KINDS for a scratch-only brand's own staff). Absent ⇒ unchanged.
+ */
+export interface VisibleKinds {
+  onlyKinds?: readonly string[];
+}
+
 @Injectable()
 export class ExportsService {
   private readonly logger = new Logger(ExportsService.name);
@@ -363,10 +371,14 @@ export class ExportsService {
   // ─── Downloads page ────────────────────────────────────────────────────────────────────────────
 
   /** The caller's own requests in their (assumed) tenant, newest first. Also runs the retention sweep + self-heal. */
-  async list(user: JwtPayload, cursor?: string): Promise<ExportList> {
+  async list(user: JwtPayload, cursor?: string, opts: VisibleKinds = {}): Promise<ExportList> {
     void this.sweepIfDue();
     const rows = await this.prisma.exportRequest.findMany({
-      where: { requestedById: user.sub, clientId: user.clientId },
+      where: {
+        requestedById: user.sub,
+        clientId: user.clientId,
+        ...(opts.onlyKinds ? { kind: { in: [...opts.onlyKinds] } } : {}),
+      },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       take: EXPORT_LIST_PAGE_SIZE + 1,
       ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
@@ -379,13 +391,13 @@ export class ExportsService {
     };
   }
 
-  async get(user: JwtPayload, id: string): Promise<ExportRequestDto> {
-    return this.toDto(await this.loadVisible(user, id));
+  async get(user: JwtPayload, id: string, opts: VisibleKinds = {}): Promise<ExportRequestDto> {
+    return this.toDto(await this.loadVisible(user, id, opts));
   }
 
   /** Stream a READY file from storage (never buffered). Requester only, same tenant, the report's access re-checked now. */
-  async download(user: JwtPayload, id: string): Promise<StreamableFile> {
-    const row = await this.loadVisible(user, id);
+  async download(user: JwtPayload, id: string, opts: VisibleKinds = {}): Promise<StreamableFile> {
+    const row = await this.loadVisible(user, id, opts);
     if (row.status === 'EXPIRED') throw new GoneException('This file has expired. Please request it again.');
     if (row.status !== 'READY' || !row.storagePath) {
       throw new ConflictException(row.status === 'FAILED' ? row.error ?? "This file couldn't be prepared." : "This file isn't ready yet.");
@@ -418,9 +430,15 @@ export class ExportsService {
    * revealing it exists — an un-assumed owner's all-tenant file is invisible to other 'gifsy' users), and the report's
    * access re-checked now (a revoked permission also revokes the requester's old files → 403).
    */
-  private async loadVisible(user: JwtPayload, id: string): Promise<ExportRequest> {
+  private async loadVisible(user: JwtPayload, id: string, opts: VisibleKinds = {}): Promise<ExportRequest> {
     const row = typeof id === 'string' && id.length <= 64 ? await this.prisma.exportRequest.findUnique({ where: { id } }) : null;
-    if (!row || row.clientId !== user.clientId || row.requestedById !== user.sub) {
+    if (
+      !row ||
+      row.clientId !== user.clientId ||
+      row.requestedById !== user.sub ||
+      // Scratch-only brand staff: a non-scratch kind is invisible (404, never revealing that it exists).
+      (opts.onlyKinds !== undefined && !opts.onlyKinds.includes(row.kind))
+    ) {
       throw new NotFoundException('Download not found.');
     }
     const def = this.kinds.get(row.kind);

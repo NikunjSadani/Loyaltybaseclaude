@@ -4,6 +4,7 @@ import { SalesBannersService } from './sales-banners.service';
 import { CurrentUser, JwtPayload } from '../common/decorators/current-user.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
 import { RequirePermission } from '../common/decorators/require-permission.decorator';
+import { ScratchOnlyAllowed } from '../scratch/scratch-only/scratch-only-allowed.decorator';
 
 /**
  * Sales Organization API — re-homed from platform/src/app/api/sales/* onto /v1.
@@ -50,6 +51,9 @@ export class SalesController {
   }
 
   // The caller's own sales-org identity (header employee ID + profile). Self-info.
+  // ⚠️ scratch-only allow-list (ScratchOnlyGuard, 2026-12-09) — called by: app/sales/layout.tsx:64 (getSalesMe), which a
+  // scratch-only brand's sales user passes through before the landing check sends them to /scratch/home.
+  @ScratchOnlyAllowed()
   @Get('me')
   getMe(@CurrentUser() user: JwtPayload) {
     return this.sales.getMe(user);

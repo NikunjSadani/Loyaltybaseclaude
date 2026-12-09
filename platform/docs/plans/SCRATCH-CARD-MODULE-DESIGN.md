@@ -1455,7 +1455,7 @@ resolved by a decision or a design fix.
    the fix is to add the missing ZNM in the Employee Hierarchy.
 7. **[OPEN] Public rate limiting:** IP throttling ineffective behind the rewrite; 128-bit tokens + per-token
    counters. A token-keyed throttle is ⚠️P, not approved.
-8. **[ACCEPTED — D22′] Menus-only hiding:** scratch-only staff can still call other modules' APIs of their own
+8. **[CLOSED 2026-12-09 — server-side ScratchOnlyGuard built (⚠️P, owner-approved); see plan §4 Phase 2] Was: menus-only hiding:** scratch-only staff can still call other modules' APIs of their own
    tenant by URL until the Phase-2 guard. Applies to MIS too.
 9. **[ACCEPTED — D21′/D25-3] OtpPurpose enum migration:** additive, isolated, irreversible; ships in the shared
    prod release.

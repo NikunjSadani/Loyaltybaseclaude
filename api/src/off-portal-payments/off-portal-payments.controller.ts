@@ -19,6 +19,7 @@ import { Roles } from '../common/decorators/roles.decorator';
 import { RequirePermission } from '../common/decorators/require-permission.decorator';
 import { OffPortalPaymentsService } from './off-portal-payments.service';
 import { OffPortalConfirmDto, OffPortalListQueryDto, OffPortalVoidDto } from './dto/off-portal-payments.dto';
+import { ScratchOnlyAllowed } from '../scratch/scratch-only/scratch-only-allowed.decorator';
 
 const XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
@@ -74,6 +75,8 @@ export class OffPortalPaymentsController {
     return this.svc.list(user, q);
   }
 
+  // ⚠️ scratch-only allow-list (ScratchOnlyGuard, 2026-12-09) — called by: admin layout useOffPortalNavVisible (CLIENT_ADMIN)
+  @ScratchOnlyAllowed()
   @Get('presence')
   @Roles('GIFSY_ADMIN', 'CLIENT_ADMIN')
   @RequirePermission('payouts:read')

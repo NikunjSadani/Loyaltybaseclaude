@@ -17,6 +17,7 @@ import { EXPORT_KIND_REGISTRY, ExportsProcessorService } from './exports-process
 import { ExportsRunnerService } from './exports-runner.service';
 import { ExportsController } from './exports.controller';
 import { ExportsService } from './exports.service';
+import { ScratchOnlyClientsService } from '../scratch/scratch-only/scratch-only-clients.service';
 
 /**
  * Through the REAL Nest HTTP stack (global TransformInterceptor + AllExceptionsFilter): the report-endpoint pattern
@@ -110,6 +111,8 @@ describe('Downloads — HTTP contract through the Nest stack', () => {
         { provide: ExportsRunnerService, useValue: { isConfigured: () => true, kick: async () => 'job' } },
         { provide: GifsyRoleService, useValue: { getPermissions: async () => new Set() } },
         { provide: TenantService, useValue: { isFeatureEnabled: async () => false } },
+        // Downloads-page scratch-only kind filter (ExportsController) — no brand is scratch-only here.
+        { provide: ScratchOnlyClientsService, useValue: { isScratchOnly: async () => false } },
         {
           provide: EXPORT_KIND_REGISTRY,
           useValue: new Map([kind, emptyKind, auditFailKind].map((k) => [k.kind, k] as const)),

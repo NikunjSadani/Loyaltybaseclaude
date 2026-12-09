@@ -1,4 +1,5 @@
 import { clubVariableErrors, SCRATCH_HIDE_TIER_FEATURE } from '../scratch/tier-visibility';
+import { scratchFlagsOf } from '../scratch/campaign-live';
 import {
   BadRequestException,
   ConflictException,
@@ -7,6 +8,7 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
+import { ScratchOnlyClientsService } from '../scratch/scratch-only/scratch-only-clients.service';
 import {
   TICKET_REMARKS_EMAIL_AUDIT,
   TICKET_REMARKS_EMAIL_KEY,
@@ -371,6 +373,10 @@ export class GifsyService {
     private readonly tenant: TenantService,
     // RBAC Option-X (P5) — resolve a staff's granted tenants for the brand switcher.
     private readonly grants: GifsyTenantGrantService,
+    // Scratch-only API block (⚠️ PLATFORM-WIDE, 2026-12-09): reload the scratch-only brand set at once after a client
+    // create / features save, so switching `scratchOnly` takes effect immediately on this instance (others ≤ 60 s).
+    // Required (security audit M4): a missing provider must fail the boot, never silently skip the invalidation.
+    private readonly scratchOnly: ScratchOnlyClientsService,
   ) {}
 
   private assertGifsy(user: JwtPayload): void {
@@ -892,6 +898,7 @@ export class GifsyService {
     // Bust the resolveClient cache so the new tenant's features/status resolve
     // immediately rather than after the 5-min TTL.
     this.tenant.invalidateCache(client.id);
+    this.scratchOnly.invalidate(client.id, scratchFlagsOf(client.features).scratchOnly);
 
     // Audit trail (log-only, best-effort): the tenant's INITIAL features blob as created.
     const initialFeatures = (client.features ?? {}) as Record<string, unknown>;
@@ -1090,6 +1097,7 @@ export class GifsyService {
     // Bust the resolveClient cache so an edited feature flag / status / branding
     // takes effect immediately rather than after the 5-min TTL.
     this.tenant.invalidateCache(slug);
+    this.scratchOnly.invalidate(client.id, scratchFlagsOf(client.features).scratchOnly);
 
     // Audit trail for feature-flag changes (LOG-ONLY): one AuditLog row per PATCH that actually
     // changed a features key — actor, tenant slug, before→after per changed key. Generic for every
