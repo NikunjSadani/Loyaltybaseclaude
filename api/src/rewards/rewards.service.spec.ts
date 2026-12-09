@@ -4508,10 +4508,11 @@ describe('RewardsService', () => {
       }
     });
 
-    it('listOrders: staff with view_voucher_code but NOT manage_orders → full code, but no delivery address', async () => {
+    it('listOrders: staff with view_voucher_code but NOT manage_orders → hidden (full codes need BOTH), no delivery address', async () => {
       const res = await list(staff, PERMS.viewOnlyStaff);
-      expect(res.orders[0]).toMatchObject({ voucherCode: CODE, voucherPin: PIN });
+      expect(res.orders[0]).toMatchObject({ voucherCode: null, voucherPin: null, voucherIssued: true });
       expect(res.orders[0]).not.toHaveProperty('deliveryAddressLine1');
+      expect(JSON.stringify(res)).not.toContain('QRST');
     });
 
     it('getOrder (operator branch): full / masked (+ delivery) / hidden per permission', async () => {

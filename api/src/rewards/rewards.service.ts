@@ -989,9 +989,9 @@ export class RewardsService {
     if (user.role === 'GIFSY_STAFF' && this.gifsyRoles) {
       const perms = await this.gifsyRoles.getPermissions(user.gifsyRoleId);
       const manageOrders = perms.has('rewards:manage_orders');
-      // THE full-code rule. OWNER DECISION PENDING: today view_voucher_code alone grants full codes
-      // (even without manage_orders). To require both, append `&& manageOrders` — that one line.
-      const fullCodes = perms.has('rewards:view_voucher_code');
+      // THE full-code rule (2026-12-09, recommended option taken): full codes need BOTH the reserved
+      // view_voucher_code AND manage_orders — a viewer who cannot fulfil orders never sees a code.
+      const fullCodes = perms.has('rewards:view_voucher_code') && manageOrders;
       const codes: VoucherCodeAccess = fullCodes ? 'full' : manageOrders ? 'masked' : 'hidden';
       return { manageOrders, codes };
     }

@@ -444,7 +444,7 @@ export const PERMISSION_GROUPS: PermissionGroupMeta[] = [
 // ─────────────────────────────────────────────────────────────────────────────
 
 export const PERMISSION_LABELS: Partial<Record<Permission, string>> = {
-  'rewards:view_voucher_code': 'View full voucher codes',
+  'rewards:view_voucher_code': 'View full voucher codes (only together with Manage orders)',
 };
 
 // ─────────────────────────────────────────────────────────────────────────────

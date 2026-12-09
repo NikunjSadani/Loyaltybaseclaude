@@ -57,7 +57,7 @@ A voucher code (and its PIN) is a spendable bearer credential. On every OPERATOR
 | Viewer | Code | PIN | Delivery address |
 |---|---|---|---|
 | GIFSY_ADMIN (owner) | full | full | yes (physical gifts) |
-| GIFSY_STAFF with `rewards:view_voucher_code` | full | full | only with `rewards:manage_orders` |
+| GIFSY_STAFF with `rewards:view_voucher_code` AND `rewards:manage_orders` | full | full | yes |
 | GIFSY_STAFF with `rewards:manage_orders`, without it (e.g. Project Manager) | masked: `••••` + last 4 for a 12+ char code, `••••` for a shorter one (`maskVoucherCodeForAudit`) | `••••` if stored | yes (physical gifts) |
 | CLIENT_ADMIN / read-only staff / others | `null` + `voucherIssued` ("Voucher issued") — unchanged | `null` | no |
 
@@ -71,8 +71,9 @@ stores one gets ONE neutral 400 — "A voucher code / PIN is already saved on th
 whether or not it matches (`restrictStoredVoucher` → `restrictedVoucherRefusal`, checked before any comparison; the bulk sheet
 checks it per row BEFORE `changedFill`, so an identical value is never a silent "skipped"). A first code / set-once PIN on an
 empty field is still allowed. Full-access and vendor-portal behaviour unchanged.
-**Pending owner decision:** today `rewards:view_voucher_code` alone grants full codes (even without `rewards:manage_orders`);
-to require both, append `&& manageOrders` to the single `fullCodes` line in `RewardsService.operatorOrderAccess`.
+**Full codes need BOTH (2026-12-09, recommended option taken):** `rewards:view_voucher_code` only takes effect together with
+`rewards:manage_orders` (the single `fullCodes` line in `RewardsService.operatorOrderAccess`); holding it without
+`manage_orders` → `hidden` ("Voucher issued"), like any read-only staff.
 **Enforcement (owner-locked 2026-08-18 — LOCK 1 ONLY):** the create/update-role endpoint REJECTS a reserved-key grant unless the request carries `allowReserved: true` (the value the UI warn-ack sets). This makes the backend — not the greying-out — the real persistence gate: a raw API call can't silently grant a reserved perm; granting one is a deliberate, acknowledged act. **Once granted, the permission is fully usable by that staff member** (no route-level owner-only hard-block — the earlier "Lock 2" was DROPPED per the owner: a knowingly-delegated power must actually work, else the grant is pointless). Safety comes from (a) the conscious-override gate on the grant + (b) always-on GIFSY_STAFF permission enforcement (see Architecture) so a staff member can only reach a reserved action if the owner deliberately gave them that exact key.
 
 ## Staff & role management surface (platform-only, un-assumed GIFSY, Owner-gated)
