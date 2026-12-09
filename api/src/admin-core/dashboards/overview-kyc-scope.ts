@@ -8,14 +8,15 @@
  * is exactly APPROVED (final Gifsy approval) AND the owner account is active and not removed. An outlet with no owner
  * linked = no KYC = not approved. An owner of ANOTHER client is never approved here. `Outlet.isActive` is NOT used.
  *
- * Applied ON THE SERVER to the Overview call paths only (billing progress + its comparison + drill-downs + Excel,
- * same-store growth + Excel, the key-metric tiles + payout summary, and the Target vs Sales download when launched
- * from the Overview with `kycScope=APPROVED`). Every excluded outlet is COUNTED and shown ("N outlets with KYC not yet
+ * Applied ON THE SERVER (owner 2026-12-09 "approved only everywhere"): billing progress + its comparison + drill-downs
+ * + Excel, same-store growth + Excel, the key-metric tiles (all but Pending KYC — the approval queue itself) + payout
+ * summary, the Target vs Sales download launched from the Overview (`kycScope=APPROVED`), and the Daily Ops Digest's
+ * billing block. Every excluded outlet is COUNTED and shown ("N outlets with KYC not yet
  * approved are not counted") — never silently dropped.
  */
 import { BadRequestException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import type { PrismaService } from '../../prisma/prisma.service';
-import { isPartnerPayable, resolveEffectiveKycStatus, type KycSubmissionCandidate } from '../../kyc/kyc-eligibility';
 import { loadOutletPayability, type OutletPartnerFacts } from '../../points-engine/points-compute-kyc';
 
 /** APPROVED = approved-KYC outlets only (the Overview); ALL = every live outlet (the pre-2026-12-09 behaviour). */
@@ -69,28 +70,25 @@ export async function loadApprovedOutletCodes(
 }
 
 /**
- * The tenant's APPROVED channel partners (owner grain — for the partner-level tiles: active partners, points liability,
- * payouts): `isPartnerPayable` over each partner's own submissions. Two reads (partners + their submissions).
+ * The tenant's APPROVED channel partners as ONE reusable SQL subquery (selects `"id"`) — the canonical
+ * `isPartnerPayable(resolveEffectiveKycStatus(...))` rule evaluated in the database, for the partner-grain Overview
+ * figures (/kpis): the partner's LATEST submission (createdAt → updatedAt → id, all DESC — the resolver's order; ids are
+ * lowercase cuids, so "C" collation = the resolver's localeCompare) is exactly APPROVED, the account is active
+ * (`isActive` is NOT NULL, so `= true` ≡ the predicate's `!== false`) and not removed. Join it
+ * (`JOIN (${approvedPartnerIdsSql(c)}) ap ON ap."id" = …`) — no id list is ever sent, nothing is loaded into Node.
+ * Served by kyc_submissions(partnerId) + channel_partners(clientId).
  */
-export async function loadApprovedPartnerIds(prisma: PrismaService, clientId: string): Promise<Set<string>> {
-  const [partners, subs] = await Promise.all([
-    prisma.channelPartner.findMany({ where: { clientId }, select: { id: true, isActive: true, deletedAt: true } }),
-    prisma.kycSubmission.findMany({
-      where: { partnerId: { not: null }, partner: { clientId } },
-      select: { partnerId: true, status: true, createdAt: true, updatedAt: true, id: true },
-    }),
-  ]);
-  const byPartner = new Map<string, KycSubmissionCandidate[]>();
-  for (const s of subs ?? []) {
-    if (!s.partnerId) continue;
-    let list = byPartner.get(s.partnerId);
-    if (!list) byPartner.set(s.partnerId, (list = []));
-    list.push({ status: String(s.status), createdAt: s.createdAt, updatedAt: s.updatedAt, id: s.id });
-  }
-  const out = new Set<string>();
-  for (const p of partners ?? []) {
-    const effectiveKyc = resolveEffectiveKycStatus(byPartner.get(p.id) ?? []);
-    if (isPartnerPayable({ isActive: p.isActive, deletedAt: p.deletedAt, effectiveKyc })) out.add(p.id);
-  }
-  return out;
+export function approvedPartnerIdsSql(clientId: string): Prisma.Sql {
+  return Prisma.sql`SELECT acp."id" FROM "channel_partners" acp
+    WHERE acp."clientId" = ${clientId} AND acp."deletedAt" IS NULL AND acp."isActive" = true
+      AND (SELECT ks."status"::text FROM "kyc_submissions" ks WHERE ks."partnerId" = acp."id"
+           ORDER BY ks."createdAt" DESC, ks."updatedAt" DESC, ks."id" COLLATE "C" DESC LIMIT 1) = 'APPROVED'`;
+}
+
+/** Ids of the tenant's outlets owned by an approved partner (resolved in the DB; ids only — the visibility counts). */
+export async function loadApprovedOutletIds(prisma: PrismaService, clientId: string): Promise<Set<string>> {
+  const rows = await prisma.$queryRaw<Array<{ id: string }>>`/* kpi:approvedOutletIds */
+    SELECT o."id" FROM "outlets" o JOIN (${approvedPartnerIdsSql(clientId)}) ap ON ap."id" = o."partnerId"
+    WHERE o."clientId" = ${clientId}`;
+  return new Set((rows ?? []).map((r) => r.id));
 }

@@ -81,7 +81,7 @@ async function run(ctx: ExportRunContext, p: SameStoreGrowthExportParams, out: X
         ['Not counted: not in outlet master', `${n.notInOutletMaster.outlets} codes (previous ${n.notInOutletMaster.previous}, current ${n.notInOutletMaster.current}) — tenant-wide`],
         ['Not counted: outside KPI scope', `${n.outsideKpiScope.outlets} outlets (previous ${n.outsideKpiScope.previous}, current ${n.outsideKpiScope.current})`],
         ['Not counted: removed outlets not in day-by-day data', `${n.notInDayData.outlets} outlets (monthly values: previous ${n.notInDayData.previous}, current ${n.notInDayData.current})`],
-        ['Not counted: KYC not yet approved', `${n.kycNotApproved.outlets} outlets (previous ${n.kycNotApproved.previous}, current ${n.kycNotApproved.current})`],
+        ['Not counted: KYC not yet approved', `${n.kycNotApproved.outlets} outlets with sales in either period, removed outlets included (previous ${n.kycNotApproved.previous}, current ${n.kycNotApproved.current})`],
       );
     }
     d.notes.forEach((t, i) => aboutRows.push([`Note ${i + 1}`, t]));

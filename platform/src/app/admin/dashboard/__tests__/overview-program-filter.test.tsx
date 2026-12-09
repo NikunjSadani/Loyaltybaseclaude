@@ -140,11 +140,18 @@ describe('Admin Overview — program filter', () => {
     mockFetch({ ...KPIS, availablePrograms: ['Only'], notProgramScoped: [], kycScope: 'APPROVED', notKycScoped: ['pendingKyc'], kycNotApprovedOutlets: 1290 });
     render(<DashboardPage />);
     expect(await screen.findByTestId('kpis-kyc-note')).toHaveTextContent(
-      'Approved-KYC outlets only · 1,290 outlets with KYC not yet approved are not counted (except Pending KYC)',
+      'Approved-KYC outlets only · 1,290 outlets with KYC not yet approved are not counted · Pending KYC shows every pending submission.',
     );
     expect(screen.getByTestId('payout-kyc-note')).toHaveTextContent('Approved-KYC outlets only');
-    expect(screen.getByTestId('kpi-not-kyc-scoped-pendingKyc')).toHaveTextContent('not limited to approved outlets');
-    expect(screen.queryByTestId('kpi-not-kyc-scoped-activePartners')).not.toBeInTheDocument();
+    expect(screen.getByTestId('kpi-not-kyc-scoped-pendingKyc')).toHaveTextContent('Every pending submission — not limited to approved outlets');
+    expect(screen.queryByTestId('kpi-kyc-scoped-pendingKyc')).not.toBeInTheDocument();
+    // Every scoped tile carries the note (owner 2026-12-09: approved only everywhere but Pending KYC).
+    for (const k of ['activePartners', 'pendingVisibility', 'totalRedeemablePoints']) {
+      expect(screen.getByTestId(`kpi-kyc-scoped-${k}`)).toHaveTextContent('Approved-KYC outlets only');
+    }
+    for (const k of ['completed', 'pending', 'failed']) {
+      expect(screen.getByTestId(`payout-kyc-scoped-${k}`)).toHaveTextContent('Approved-KYC outlets only');
+    }
   });
 
   it('OV-KYC2: an older API without kycScope shows no approved-only claim', async () => {
@@ -153,6 +160,8 @@ describe('Admin Overview — program filter', () => {
     expect(await screen.findByText('4,321')).toBeInTheDocument();
     expect(screen.queryByTestId('kpis-kyc-note')).not.toBeInTheDocument();
     expect(screen.queryByTestId('payout-kyc-note')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('kpi-kyc-scoped-activePartners')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('payout-kyc-scoped-pending')).not.toBeInTheDocument();
   });
 
   it('OV1b: older API without availablePrograms still renders today\'s tiles', async () => {

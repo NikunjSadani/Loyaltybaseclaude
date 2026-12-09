@@ -212,27 +212,40 @@ export async function loadMonthStatusCounts(
   clientId: string,
   config: ScopeConfig,
   month: string,
-  opts: { now: Date; freq: number; extraOutlet?: Prisma.OutletWhereInput },
+  opts: {
+    now: Date;
+    freq: number;
+    extraOutlet?: Prisma.OutletWhereInput;
+    /**
+     * Keep only captures of outlets this says yes to (the admin Overview's approved-KYC scope, owner 2026-12-09). The
+     * groupBys then also group by outletId (one row per outlet × status × window — no id list sent to the DB).
+     * Absent → the queries are exactly as before.
+     */
+    includeOutlet?: (outletId: string) => boolean;
+  },
 ): Promise<MonthStatusCounts> {
   if (!config.outletScope?.length) return foldStatusCounts(month, [], undefined, []);
   const universe = visibilityUniverseWhere(clientId, config);
   const outlet = opts.extraOutlet ? { AND: [universe, opts.extraOutlet] } : universe;
+  const keep = opts.includeOutlet;
+  const byOutlet = <T extends string>(by: T[]) => (keep ? [...by, 'outletId' as T] : by);
+  const only = <R>(rows: R[]): R[] => (keep ? rows.filter((r) => keep(String((r as { outletId?: unknown }).outletId))) : rows);
   const rows = await prisma.visibilityCapture.groupBy({
-    by: ['status', 'windowKey'],
+    by: byOutlet(['status', 'windowKey']) as ['status', 'windowKey'], // + 'outletId' when filtering by outlet
     where: { ...monthCaptureWhere(clientId, month), outlet },
     _count: { _all: true },
   });
   // Gifsy's queue is month-independent: every capture still waiting, whichever month it belongs to.
   const waitingRows = await prisma.visibilityCapture.groupBy({
-    by: ['windowKey'],
+    by: byOutlet(['windowKey']) as ['windowKey'],
     where: { clientId, status: 'SUBMITTED', outlet },
     _count: { _all: true },
   });
   return foldStatusCounts(
     month,
-    rows as unknown as StatusWindowRow[],
+    only(rows as unknown as StatusWindowRow[]),
     (wk) => windowClosedSafe(wk, opts.now, opts.freq),
-    waitingRows as unknown as Array<{ windowKey: string; _count: { _all: number } }>,
+    only(waitingRows as unknown as Array<{ windowKey: string; _count: { _all: number } }>),
   );
 }
 

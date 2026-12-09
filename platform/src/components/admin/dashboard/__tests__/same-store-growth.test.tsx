@@ -319,9 +319,17 @@ describe('SameStoreGrowthSection', () => {
     ));
   });
 
+  it('SS13b: an older API without kycScope → no approved-only claim', async () => {
+    mockFetch(() => okJson({ ...DATA }));
+    render(<SameStoreGrowthSection program="" month={CUR} />);
+    expect(await screen.findByTestId('same-store-title')).toBeInTheDocument();
+    expect(screen.queryByTestId('same-store-kyc-note')).not.toBeInTheDocument();
+  });
+
   it('SS13: outlets left out of the figures are called out (never silently dropped); a like-for-like partial month says so', async () => {
     mockFetch(() => okJson({
       ...DATA,
+      kycScope: 'APPROVED',
       periods: {
         current: { label: 'December 2026 (to day 5)', months: ['2026-12'], partial: { month: '2026-12', toDay: 5 } },
         previous: { label: 'November 2026 (to day 5)', months: ['2026-11'], partial: { month: '2026-11', toDay: 5 } },
@@ -343,7 +351,7 @@ describe('SameStoreGrowthSection', () => {
     // Owner 2026-12-09: approved-KYC outlets only — the scope note + the excluded count.
     expect(screen.getByTestId('same-store-kyc-note')).toHaveTextContent('Approved-KYC outlets only');
     expect(screen.getByTestId('same-store-not-counted-kycNotApproved')).toHaveTextContent(
-      '1,290 outlets with KYC not yet approved are not counted',
+      '1,290 outlets with KYC not yet approved have sales in either period and are not counted (removed outlets included)',
     );
     expect(note).not.toHaveTextContent('returns above sales');
     expect(screen.queryByTestId('same-store-not-counted-netNegative')).not.toBeInTheDocument();

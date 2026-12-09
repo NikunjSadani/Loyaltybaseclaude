@@ -113,9 +113,8 @@ import {
   partnerOutletScope,
   partnerProgramScope,
   programNameIn,
-  liveOutletWhere,
 } from './dashboards/dashboard-program-filter';
-import { loadApprovedPartnerIds } from './dashboards/overview-kyc-scope';
+import { approvedPartnerIdsSql, loadApprovedOutletIds } from './dashboards/overview-kyc-scope';
 import { resolveVisibilityProgramLists } from '../visibility/visibility-scope.helper';
 import { resolveSalesPhotoViewLevels } from '../visibility/visibility-photo-levels';
 import { loadMonthStatusCounts } from '../visibility/visibility-metrics';
@@ -2299,8 +2298,8 @@ export class AdminCoreService {
    *
    * APPROVED-KYC ONLY (owner 2026-12-09 — "show all the information as per the approved outlets only in the Overview",
    * every client): active partners, points liability / owed, payouts (summary + pending) count only APPROVED owners
-   * (overview-kyc-scope.ts `loadApprovedPartnerIds` — the engine's canonical isPartnerPayable gate), and pending
-   * visibility only captures of their outlets. EXCEPTION: `pendingKyc` is by definition the not-yet-approved queue, so
+   * (overview-kyc-scope.ts `approvedPartnerIdsSql` — the engine's canonical isPartnerPayable gate as ONE SQL subquery),
+   * and pending visibility only captures of their outlets. EXCEPTION: `pendingKyc` is by definition the not-yet-approved queue, so
    * it is NOT approved-scoped (`notKycScoped: ['pendingKyc']`). `kycNotApprovedOutlets` = live outlets (in the program)
    * whose KYC is not approved — shown on the page so the exclusion is never silent.
    */
@@ -2316,23 +2315,31 @@ export class AdminCoreService {
     // when a program is selected; unfiltered it runs in parallel with them.
     const catalogP = loadProgramCatalog(this.prisma, clientId);
     const variants = program ? (await catalogP).variantsOf(program) : null;
-    // Approved owners (canonical KYC gate) — ANDed into every partner-grain figure below.
-    const approvedIds = [...(await loadApprovedPartnerIds(this.prisma, clientId))];
-    const approvedOwner = { id: { in: approvedIds } };
-    const partnerScope = { ...partnerProgramScope(variants), ...approvedOwner };
-    const liveProgramOutlet: Prisma.OutletWhereInput = {
-      clientId,
-      ...liveOutletWhere(),
-      ...(variants ? { programName: programNameIn(variants) } : {}),
-    };
+    // Approved owners (canonical KYC gate, owner 2026-12-09 "approved only everywhere") — ONE reusable SQL subquery
+    // (overview-kyc-scope.ts `approvedPartnerIdsSql`: latest submission APPROVED, account active, not removed), joined
+    // in the database: no id list is sent and no partners / submissions are loaded per request.
+    const approved = approvedPartnerIdsSql(clientId);
+    const live = (o: string) =>
+      Prisma.raw(
+        `${o}."deletedAt" IS NULL AND ${o}."deactivatedAt" IS NULL AND (${o}."kycIntent" IS NULL OR ${o}."kycIntent"::text NOT IN ('NOT_INTERESTED', 'PARKED'))`,
+      );
+    // Program filter on a partner = owns ≥1 LIVE outlet in the program (every raw whitespace variant) — partnerProgramScope.
+    const partnerInProgram = variants
+      ? Prisma.sql`AND EXISTS (SELECT 1 FROM "outlets" po WHERE po."partnerId" = cp."id" AND po."programName" = ANY(${variants}) AND ${live('po')})`
+      : Prisma.empty;
+    const outletInProgram = variants ? Prisma.sql`AND o."programName" = ANY(${variants})` : Prisma.empty;
+    const scopedPartners = Prisma.sql`("channel_partners" cp JOIN (${approved}) ap ON ap."id" = cp."id")`;
+    const pendingStatuses = Prisma.join(AdminCoreService.PENDING_PAYOUT_STATUSES.map((st) => Prisma.sql`${st}`));
 
-    const [activePartners, pendingKyc, pendingVisibilityRaw, walletAggregate, payoutGroups, pendingPayoutAgg, visibilityEnabled, catalog, liveOutlets, liveApprovedOutlets] =
+    type PayoutRow = { status: string; n: number; amt: bigint | number | null };
+    const [activeRows, pendingKyc, visRows, walletRows, payoutGroups, pendingRows, visibilityEnabled, catalog, outletRows] =
       await Promise.all([
-        this.prisma.channelPartner.count({
-          // isParent:false — parents (owner-group anchors) are non-operating; they must not
-          // inflate the active-partners KPI (docs/plans/PARTNER-MULTI-OUTLET.md §9).
-          where: { clientId, isActive: true, deletedAt: null, isParent: false, ...partnerScope },
-        }),
+        // isParent:false — parents (owner-group anchors) are non-operating; they must not inflate the active-partners
+        // KPI (docs/plans/PARTNER-MULTI-OUTLET.md §9).
+        this.prisma.$queryRaw<Array<{ n: number }>>`/* kpi:activePartners */
+          SELECT COUNT(*)::int AS "n" FROM ${scopedPartners}
+          WHERE cp."clientId" = ${clientId} AND cp."isActive" = true AND cp."deletedAt" IS NULL AND cp."isParent" = false
+          ${partnerInProgram}`,
 
         // NOT approved-scoped (the not-yet-approved queue itself) — program scope only, exactly as before.
         this.prisma.kycSubmission.count({
@@ -2344,40 +2351,37 @@ export class AdminCoreService {
         }),
 
         // Visibility (POSM) captures awaiting Gifsy approval. PHOTO_APPROVAL: month-wise in-scope counts (below);
-        // AMOUNT_UPLOAD: the unchanged all-time SUBMITTED count (keyed per-outlet, clientId direct).
+        // AMOUNT_UPLOAD: every SUBMITTED capture of an approved owner's outlet (keyed per-outlet, clientId direct).
         photoMode
           ? Promise.resolve(null)
-          : this.prisma.visibilityCapture.count({
-              where: {
-                clientId,
-                status: 'SUBMITTED',
-                outlet: { partnerId: { in: approvedIds }, ...(variants ? { programName: programNameIn(variants) } : {}) },
-              },
-            }),
+          : this.prisma.$queryRaw<Array<{ n: number }>>`/* kpi:pendingVisibility */
+              SELECT COUNT(*)::int AS "n" FROM "visibility_captures" vc
+              JOIN "outlets" o ON o."id" = vc."outletId"
+              JOIN (${approved}) ap ON ap."id" = o."partnerId"
+              WHERE vc."clientId" = ${clientId} AND vc."status"::text = 'SUBMITTED' ${outletInProgram}`,
 
-        // Audit item 1 (2026-11-19): liability = Σ POSITIVE balances only — a negative wallet (debt) never nets
-        // against what other wallets can redeem. Unchanged for a tenant with no negative wallet (every Deoleo wallet).
-        this.prisma.wallet.aggregate({
-          _sum: { redeemablePoints: true },
-          where: { partner: { clientId, ...partnerScope }, redeemablePoints: { gt: 0 } },
-        }),
+        // Audit item 1 (2026-11-19): liability = Σ POSITIVE balances only — a negative wallet (debt) never nets against
+        // what other wallets can redeem. D1/D2: points owed = Σ |negative balances| + how many wallets, apart.
+        this.prisma.$queryRaw<Array<{ pos: bigint | number | null; neg: bigint | number | null; negN: number }>>`/* kpi:wallets */
+          SELECT COALESCE(SUM(w."redeemablePoints") FILTER (WHERE w."redeemablePoints" > 0), 0)::bigint AS "pos",
+                 COALESCE(SUM(w."redeemablePoints") FILTER (WHERE w."redeemablePoints" < 0), 0)::bigint AS "neg",
+                 (COUNT(*) FILTER (WHERE w."redeemablePoints" < 0))::int AS "negN"
+          FROM "wallets" w JOIN ${scopedPartners} ON cp."id" = w."partnerId"
+          WHERE cp."clientId" = ${clientId} ${partnerInProgram}`,
 
-        this.prisma.payoutTransaction.groupBy({
-          by: ['status'],
-          where: { partner: { clientId, ...partnerScope }, ...(createdInMonth ? { createdAt: createdInMonth } : {}) },
-          _count: { id: true },
-          _sum: { netAmountPaise: true },
-        }),
+        // Payouts RAISED in the dashboard month (every payout under All time), by status.
+        this.prisma.$queryRaw<PayoutRow[]>`/* kpi:payoutSummary */
+          SELECT p."status"::text AS "status", COUNT(*)::int AS "n", COALESCE(SUM(p."netAmountPaise"), 0)::bigint AS "amt"
+          FROM "payout_transactions" p JOIN ${scopedPartners} ON cp."id" = p."partnerId"
+          WHERE cp."clientId" = ${clientId} ${partnerInProgram}
+          ${createdInMonth ? Prisma.sql`AND p."createdAt" >= ${createdInMonth.gte} AND p."createdAt" < ${createdInMonth.lt}` : Prisma.empty}
+          GROUP BY p."status"`,
 
         // Pending payouts = today's queue, whatever month they were raised in (snapshot — not month-filtered).
-        this.prisma.payoutTransaction.aggregate({
-          where: {
-            partner: { clientId, ...partnerScope },
-            status: { in: AdminCoreService.PENDING_PAYOUT_STATUSES },
-          },
-          _count: { id: true },
-          _sum: { netAmountPaise: true },
-        }),
+        this.prisma.$queryRaw<Array<{ n: number; amt: bigint | number | null }>>`/* kpi:pendingPayouts */
+          SELECT COUNT(*)::int AS "n", COALESCE(SUM(p."netAmountPaise"), 0)::bigint AS "amt"
+          FROM "payout_transactions" p JOIN ${scopedPartners} ON cp."id" = p."partnerId"
+          WHERE cp."clientId" = ${clientId} AND p."status"::text IN (${pendingStatuses}) ${partnerInProgram}`,
 
         // Master visibility switch — when OFF, the visibility KPI is suppressed so a
         // disabled tenant's residual SUBMITTED rows are not surfaced on the dashboard.
@@ -2387,13 +2391,17 @@ export class AdminCoreService {
         catalogP,
 
         // The "N outlets with KYC not yet approved are not counted" note: live outlets (in the program) − approved ones.
-        this.prisma.outlet.count({ where: liveProgramOutlet }),
-        this.prisma.outlet.count({ where: { ...liveProgramOutlet, partnerId: { in: approvedIds } } }),
+        this.prisma.$queryRaw<Array<{ total: number; approved: number }>>`/* kpi:kycNotApprovedOutlets */
+          SELECT COUNT(*)::int AS "total", COUNT(ap."id")::int AS "approved"
+          FROM "outlets" o LEFT JOIN (${approved}) ap ON ap."id" = o."partnerId"
+          WHERE o."clientId" = ${clientId} AND ${live('o')} ${outletInProgram}`,
       ]);
     const availablePrograms = catalog.available;
+    const big = (v: bigint | number | null | undefined) => Number(v ?? 0);
+    const activePartners = activeRows?.[0]?.n ?? 0;
 
     // Suppress the visibility KPI for a tenant whose visibility module is OFF.
-    let pendingVisibility = visibilityEnabled ? pendingVisibilityRaw ?? 0 : 0;
+    let pendingVisibility = visibilityEnabled ? visRows?.[0]?.n ?? 0 : 0;
     let visibility: {
       month: string;
       waiting: number;
@@ -2406,10 +2414,13 @@ export class AdminCoreService {
     } | null = null;
     if (visibilityEnabled && photoMode) {
       const cfg = (await this.tenantSettings.getEffectiveSettings(clientId)).visibilityConfig;
+      // Approved owners' outlets (ids only, resolved in the DB) — the month counts keep only their captures.
+      const approvedOutlets = await loadApprovedOutletIds(this.prisma, clientId);
       const counts = await loadMonthStatusCounts(this.prisma, clientId, cfg, vMonth, {
         now,
         freq: cfg.frequencyPerMonth,
-        extraOutlet: { partnerId: { in: approvedIds }, ...(variants ? { programName: programNameIn(variants) } : {}) },
+        extraOutlet: variants ? { programName: programNameIn(variants) } : undefined,
+        includeOutlet: (id) => approvedOutlets.has(id),
       });
       // The tile = Gifsy's WHOLE review queue (every month) — a capture from an earlier month still waiting is
       // still work to do; the picked month's share is shown beside it.
@@ -2426,24 +2437,17 @@ export class AdminCoreService {
       };
     }
 
-    const totalRedeemablePoints = walletAggregate._sum.redeemablePoints ?? 0;
-    // Owner decisions D1/D2 (2026-11-19, every tenant): "points owed" = how far below zero balances are — Σ |negative
-    // balances| over the scoped wallets, with how many wallets — shown next to the liability, never netted into it.
-    const owedAggregate = await this.prisma.wallet.aggregate({
-      _sum: { redeemablePoints: true },
-      _count: { _all: true },
-      where: { partner: { clientId, ...partnerScope }, redeemablePoints: { lt: 0 } },
-    });
-    const negSum = owedAggregate?._sum?.redeemablePoints ?? 0;
-    const totalOwedPoints = Math.max(0, -negSum);
-    const owedWallets = totalOwedPoints > 0 ? owedAggregate?._count?._all ?? 0 : 0;
+    const w = walletRows?.[0];
+    const totalRedeemablePoints = big(w?.pos);
+    const totalOwedPoints = Math.max(0, -big(w?.neg));
+    const owedWallets = totalOwedPoints > 0 ? w?.negN ?? 0 : 0;
+    const pendingPayoutAgg = pendingRows?.[0];
+    const liveOutlets = outletRows?.[0]?.total ?? 0;
+    const liveApprovedOutlets = outletRows?.[0]?.approved ?? 0;
 
     const payoutSummary: Record<string, { count: number; amountPaise: number }> = {};
-    for (const g of payoutGroups) {
-      payoutSummary[g.status] = {
-        count: g._count.id,
-        amountPaise: Number(g._sum.netAmountPaise ?? 0),
-      };
+    for (const g of payoutGroups ?? []) {
+      payoutSummary[g.status] = { count: g.n, amountPaise: big(g.amt) };
     }
 
     return {
@@ -2462,8 +2466,8 @@ export class AdminCoreService {
       payoutSummary,
       // Snapshot: every payout still PENDING / INITIATED / PROCESSING today (any month).
       pendingPayouts: {
-        count: pendingPayoutAgg?._count?.id ?? 0,
-        amountPaise: Number(pendingPayoutAgg?._sum?.netAmountPaise ?? 0),
+        count: pendingPayoutAgg?.n ?? 0,
+        amountPaise: big(pendingPayoutAgg?.amt),
       },
       // Additive (program filter): the echo of the applied filter, the dropdown source, and the
       // metrics that could NOT be program-scoped (none — every figure joins to an outlet).

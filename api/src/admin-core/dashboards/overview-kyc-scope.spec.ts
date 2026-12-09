@@ -4,8 +4,8 @@ import { BadRequestException } from '@nestjs/common';
 import type { PrismaService } from '../../prisma/prisma.service';
 import {
   kycNotCountedWords,
+  approvedPartnerIdsSql,
   loadApprovedOutletCodes,
-  loadApprovedPartnerIds,
   parseKycScope,
 } from './overview-kyc-scope';
 
@@ -29,37 +29,12 @@ describe('overview-kyc-scope', () => {
     expect(() => parseKycScope(['APPROVED'], 'ALL')).toThrow(BadRequestException);
   });
 
-  it('loadApprovedPartnerIds = isPartnerPayable over the LATEST submission (re-KYC, inactive, removed, none → out)', async () => {
-    const prisma = {
-      channelPartner: {
-        findMany: jest.fn(async () => [
-          { id: 'ok', isActive: true, deletedAt: null },
-          { id: 'rekyc', isActive: true, deletedAt: null },
-          { id: 'inactive', isActive: false, deletedAt: null },
-          { id: 'removed', isActive: true, deletedAt: new Date() },
-          { id: 'none', isActive: true, deletedAt: null },
-          { id: 'reapproved', isActive: true, deletedAt: null },
-        ]),
-      },
-      kycSubmission: {
-        findMany: jest.fn(async () => [
-          sub('ok', 'APPROVED', 1),
-          sub('rekyc', 'APPROVED', 1),
-          sub('rekyc', 'RE_KYC_REQUIRED', 2),
-          sub('inactive', 'APPROVED', 1),
-          sub('removed', 'APPROVED', 1),
-          sub('reapproved', 'REJECTED', 1),
-          sub('reapproved', 'APPROVED', 2),
-        ]),
-      },
-    };
-    const ids = await loadApprovedPartnerIds(prisma as unknown as PrismaService, 'bajaj');
-    expect([...ids].sort()).toEqual(['ok', 'reapproved']);
-    expect(prisma.channelPartner.findMany.mock.calls[0]).toEqual([{ where: { clientId: 'bajaj' }, select: { id: true, isActive: true, deletedAt: true } }]);
-    expect((prisma.kycSubmission.findMany.mock.calls[0] as unknown as [{ where: unknown }])[0].where).toEqual({
-      partnerId: { not: null },
-      partner: { clientId: 'bajaj' },
-    });
+  it('approvedPartnerIdsSql: one tenant-bound subquery — latest submission (createdAt → updatedAt → id DESC) APPROVED, active, not removed', () => {
+    const q = approvedPartnerIdsSql('bajaj');
+    expect(q.values).toEqual(['bajaj']);
+    expect(q.sql).toContain('acp."deletedAt" IS NULL AND acp."isActive" = true');
+    expect(q.sql).toContain(`ORDER BY ks."createdAt" DESC, ks."updatedAt" DESC, ks."id" COLLATE "C" DESC LIMIT 1) = 'APPROVED'`);
+    // (The semantics against the JS resolver are proven on real Postgres: overview-kyc-scope.pglite.spec.ts.)
   });
 
   it('loadApprovedOutletCodes: the engine gate per outlet — no owner / another client’s owner are never approved; no read for no outlets', async () => {

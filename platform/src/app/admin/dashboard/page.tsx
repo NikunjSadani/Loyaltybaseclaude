@@ -321,7 +321,7 @@ export default function DashboardPage() {
         )}
         {liveKpis?.kycScope === 'APPROVED' && (
           <p className="text-[11px] text-amber-700" data-testid="kpis-kyc-note">
-            {kycScopeNoteText(liveKpis.kycNotApprovedOutlets)} (except Pending KYC)
+            {kycScopeNoteText(liveKpis.kycNotApprovedOutlets)} · Pending KYC shows every pending submission.
           </p>
         )}
 
@@ -385,10 +385,14 @@ export default function DashboardPage() {
                     </div>
                   )}
                   {tenantWide(card.key) && <TenantWideNote className="mt-1" />}
-                  {liveKpis?.kycScope === 'APPROVED' && (liveKpis.notKycScoped ?? []).includes(card.key) && (
-                    <p className="text-[11px] text-gray-500 mt-1" data-testid={`kpi-not-kyc-scoped-${card.key}`}>
-                      Outlets waiting for KYC approval — not limited to approved outlets
-                    </p>
+                  {liveKpis?.kycScope === 'APPROVED' && (
+                    (liveKpis.notKycScoped ?? []).includes(card.key) ? (
+                      <p className="text-[11px] text-gray-500 mt-1" data-testid={`kpi-not-kyc-scoped-${card.key}`}>
+                        Every pending submission — not limited to approved outlets
+                      </p>
+                    ) : (
+                      <p className="text-[11px] text-amber-700 mt-1" data-testid={`kpi-kyc-scoped-${card.key}`}>{KYC_SCOPE_LABEL}</p>
+                    )
                   )}
                   {card.key === 'totalRedeemablePoints' && liveKpis && liabilitySplitNote(liveKpis.totalOwedPoints, liveKpis.owedWallets) && (
                     <p data-testid="kpi-liability-split" className="text-[11px] text-amber-700 mt-1">
@@ -442,6 +446,9 @@ export default function DashboardPage() {
                 <p className="text-sm font-bold text-gray-900">{p.amount}</p>
                 <p className="text-[10px] text-gray-400 mt-0.5">{p.count === null ? '—' : `${p.count.toLocaleString('en-IN')} txns`}</p>
                 {p.snapshot && <SnapshotTag className="mt-1" testId="snapshot-tag-pendingPayouts" />}
+                {liveKpis?.kycScope === 'APPROVED' && (
+                  <p className="text-[10px] text-amber-700 mt-0.5" data-testid={`payout-kyc-scoped-${p.key}`}>{KYC_SCOPE_LABEL}</p>
+                )}
               </div>
             );
           })}

@@ -21,10 +21,13 @@
  *     "Not on the live outlet list" instead of a bucket.
  *   - Filters program / outletType / managerId (the card's own `outletPassesBillingFilters` +
  *     `resolveBillingManagerScope`) and bucket (one of the BILLING_BUCKETS keys) — all optional; absent = unchanged.
- *   - `kycScope=APPROVED` (owner 2026-12-09 — sent ONLY by the Overview card's download): approved-KYC outlets only
- *     (admin-core/dashboards/overview-kyc-scope.ts — the engine's canonical gate). Every other outlet code (KYC not
- *     approved, or not in the outlet master) is left out and COUNTED on the About sheet. Absent / ALL = every outlet
- *     (the Reports page — unchanged; "Not on the live outlet list" rows stay either way for approved removed outlets).
+ *   - `kycScope=APPROVED` (owner 2026-12-09 — sent ONLY by the Overview card's download): the card's own universe —
+ *     a LIVE outlet whose KYC is not approved (admin-core/dashboards/overview-kyc-scope.ts — the engine's canonical
+ *     gate) is left out. Codes not in the outlet master / removed outlets are untouched ("Not on the live outlet list",
+ *     exactly like the card's "outside the live roster"). The About sheet's count is the CARD's number: a one-month
+ *     file reads it from the card's own loader (whole card, or the bucket's own count for a bucket download); a longer
+ *     range with a bucket counts the outlets in that bucket in at least one month. Absent / ALL = every outlet (the
+ *     Reports page — unchanged).
  *
  * Paging: the qualifying outlet CODES (outlets with a target or sales row in the range) are read with GROUP BY and
  * sorted in Node (localeCompare — the row order cannot drift with the DB collation). The codes are walked in chunks so
@@ -47,8 +50,10 @@ import {
   billingListLabel,
   classifyBillingOutlet,
   outletPassesBillingFilters,
+  loadBillingProgress,
   pickReportKpi,
   resolveBillingManagerScope,
+  selectKycExcludedRows,
   type BillingBucketKey,
 } from '../../../admin-core/dashboards/billing-progress';
 import { liveOutletWhere, normalizeFilterParam } from '../../../admin-core/dashboards/dashboard-program-filter';
@@ -188,10 +193,8 @@ export interface TargetVsSalesMeta {
   bucketKpi: { code: string; label: string } | null;
   managerName: string | null;
   hierarchy: OutletHierarchyResolver;
-  /** kycScope APPROVED: outlet codes (in the filters) left out because their KYC is not approved (0 under ALL). */
+  /** kycScope APPROVED: live outlets (in the filters / bucket) left out because their KYC is not approved (0 under ALL). */
   kycNotApproved: number;
-  /** kycScope APPROVED: of those, codes with no outlet master row (no KYC at all). */
-  kycNotInMaster: number;
 }
 
 export interface TargetVsSalesSink {
@@ -245,8 +248,9 @@ export async function runTargetVsSales(
     managerName,
     hierarchy,
     kycNotApproved: 0,
-    kycNotInMaster: 0,
   };
+  /** Longer range + bucket: the not-approved live outlets in that bucket in at least one month. */
+  const kycExcludedInBucket = new Set<string>();
   const approvedOnly = p.kycScope === 'APPROVED';
 
   const monthWhere = { clientId, month: { in: months } };
@@ -303,12 +307,6 @@ export async function runTargetVsSales(
         const repIds = (o.salesAssignments ?? []).map((a) => a.salesUserId);
         if (!outletPassesBillingFilters({ programName: o.programName ?? null, outletType: typeCode, repIds }, p, downline)) continue;
       }
-      if (approvedCodes && !approvedCodes.has(code)) {
-        // Overview download: KYC not approved (or no outlet master row → no KYC) → left out, counted on the About sheet.
-        meta.kycNotApproved++;
-        if (!o) meta.kycNotInMaster++;
-        continue;
-      }
       const facets = o ? { outletType: typeCode, program: o.programName ?? null, subProgram: o.programCategory ?? null } : undefined;
       const type = o?.outletType?.code || '';
       const master = (v: string | null | undefined) => (typeof v === 'string' && v.trim() ? v.trim() : AREA_NOT_SET);
@@ -319,6 +317,24 @@ export async function runTargetVsSales(
         master(o?.state),
         ...hierarchy.cellsFor(o?.id),
       ];
+      if (approvedCodes && o && liveCodes.has(code) && !approvedCodes.has(code)) {
+        // Overview download: a LIVE outlet whose KYC is not approved is not on the card → left out of the file.
+        if (p.bucket && bucketKpi) {
+          for (const month of months) {
+            const cls = classifyBillingOutlet(
+              bucketAppliesTo,
+              facets!,
+              billingKpiValue(tIdx.get(`${month}::${code}`)?.targetValues, bucketKpi.code),
+              billingKpiValue(sIdx.get(`${month}::${code}`)?.kpiValues, bucketKpi.code),
+            );
+            if (cls.kind === 'BUCKET' && cls.bucket === p.bucket) {
+              kycExcludedInBucket.add(code);
+              break;
+            }
+          }
+        }
+        continue;
+      }
       // Name = the first month (in range order) the outlet appears in — getPace's outletName, then `|| code`.
       let name = code;
       for (const m of months) {
@@ -389,6 +405,22 @@ export async function runTargetVsSales(
       }
     }
   }
+  if (approvedOnly) {
+    if (months.length === 1 || !p.bucket) {
+      // The CARD's own number (its loader, same filters): the whole card's not-approved count, or — for a one-month
+      // bucket download — the not-approved outlets the card would have put in that bucket. (The count does not depend
+      // on the month without a bucket: live roster + current KYC.)
+      const card = await loadBillingProgress(
+        prisma,
+        clientId,
+        { month: p.fromMonth, program: p.program, outletType: p.outletType, managerId: p.managerId },
+        new Date(),
+      );
+      meta.kycNotApproved = p.bucket ? selectKycExcludedRows(card, p.bucket).length : card.kycNotApproved;
+    } else {
+      meta.kycNotApproved = kycExcludedInBucket.size;
+    }
+  }
   return { rowCount, meta };
 }
 
@@ -416,7 +448,9 @@ export function targetVsSalesAbout(
           ['Outlets counted', `${OVERVIEW_KYC_SCOPE_NOTE} (downloaded from the Overview). ${OVERVIEW_KYC_SCOPE_DEFINITION}`],
           [
             'Outlets with KYC not yet approved',
-            `${meta.kycNotApproved} left out of this file${meta.kycNotInMaster > 0 ? ` (incl. ${meta.kycNotInMaster} outlet codes not in the outlet master, so no KYC)` : ''}.`,
+            p.bucket
+              ? `${meta.kycNotApproved} would have been in the "${bucketLabel(p.bucket)}" bucket${p.months.length > 1 ? ' in at least one month' : ''} and are left out of this file.`
+              : `${meta.kycNotApproved} live outlets (for the filters above) are left out of this file — the same number the Overview card shows.`,
           ],
         ] as Array<[string, string]>)
       : []),

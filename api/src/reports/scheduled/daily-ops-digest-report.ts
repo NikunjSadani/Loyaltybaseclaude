@@ -700,6 +700,10 @@ function billingBody(b: BillingSection): string {
     notCounted.push(plural(b.targetsOutsideRoster, 'target is for an outlet not in the live roster', 'targets are for outlets not in the live roster'));
   }
   if (notCounted.length > 0) lines.push(note(`Not counted above: ${notCounted.join('; ')}.`));
+  // Owner 2026-12-09: approved-KYC outlets only — said in one line, with how many were left out.
+  if (b.kycNotApproved !== undefined) {
+    lines.push(note(`Approved-KYC outlets only · ${intIN(b.kycNotApproved)} with KYC not yet approved not counted.`));
+  }
   return lines.join('');
 }
 

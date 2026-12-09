@@ -93,6 +93,7 @@ function payload(over: Partial<BillingProgressData> = {}): BillingProgressData {
     paceAsOf: '2026-11-16',
     outletsInScope: 300,
     outletsKycNotApproved: 1290,
+    kycScope: 'APPROVED',
     outletsWithoutTarget: 42,
     outletsNotCovered: 0,
     targetsOutsideRoster: 0,
@@ -119,6 +120,7 @@ function payload(over: Partial<BillingProgressData> = {}): BillingProgressData {
 
 function rowsPage(page: number, total = 60) {
   return {
+    kycNotApprovedInList: 7,
     rows: Array.from({ length: 2 }, (_, i) => ({
       outletCode: `OUT-${page}-${i}`,
       outletName: `Shop ${page}-${i}`,
@@ -233,7 +235,7 @@ describe('BillingProgressCard', () => {
     expect(screen.getByTestId('billing-progress-card')).not.toHaveTextContent('KYC is still pending');
     expect(await screen.findByTestId('billing-totals-label')).toHaveTextContent('Billed vs target (outlets with a target)');
     expect(await screen.findByTestId('billing-no-target')).toHaveTextContent(
-      '42 active outlets have no Sales target this month',
+      '42 active approved outlets have no Sales target this month',
     );
     // No program dropdown on the card (it follows the page-level filter); managers grouped by level.
     expect(screen.queryByTestId('billing-program-filter')).not.toBeInTheDocument();
@@ -263,7 +265,7 @@ describe('BillingProgressCard', () => {
     expect(screen.queryByTestId('billing-pace')).not.toBeInTheDocument();
     expect(screen.queryByTestId('billing-behind-pace')).not.toBeInTheDocument();
     expect(screen.queryByTestId('billing-totals')).not.toBeInTheDocument(); // no fake "₹0 billed"
-    expect(await screen.findByTestId('billing-no-target')).toHaveTextContent('42 active outlets have no Sales target');
+    expect(await screen.findByTestId('billing-no-target')).toHaveTextContent('42 active approved outlets have no Sales target');
     expect(await screen.findByTestId('billing-not-covered')).toHaveTextContent("3 outlets aren't covered by the Sales target");
     expect(screen.getByTestId('billing-progress-subtitle')).not.toHaveTextContent('Data as of');
   });
@@ -277,11 +279,24 @@ describe('BillingProgressCard', () => {
       buckets: payload().buckets.map((b) => ({ ...b, count: 0, pctOfOutlets: 0, targetSum: 0, achievedSum: 0 })),
     }));
     render(<Harness />);
+    // Audit 2026-12-09: the empty state says it is about APPROVED outlets.
+    expect(await screen.findByTestId('billing-progress-empty')).toHaveTextContent(
+      `No outlets with approved KYC have a Sales target for ${monthWords(CUR_MONTH)} with these filters.`,
+    );
+    expect(await screen.findByTestId('billing-no-target')).toHaveTextContent('5 active approved outlets have no Sales target this month');
+    expect(screen.getByTestId('billing-kyc-note')).toHaveTextContent('1,290 outlets with KYC not yet approved are not counted');
+    expect(screen.queryByTestId('billing-totals')).not.toBeInTheDocument();
+  });
+
+  it('BP4b: an older API without kycScope → no approved-only claim anywhere on the card', async () => {
+    const { kycScope: _k, outletsKycNotApproved: _n, ...older } = payload();
+    mockFetch(() => ({ ...older, outletsInScope: 0, outletsWithoutTarget: 0 }));
+    render(<Harness />);
     expect(await screen.findByTestId('billing-progress-empty')).toHaveTextContent(
       `No outlets have a Sales target for ${monthWords(CUR_MONTH)} with these filters.`,
     );
-    expect(await screen.findByTestId('billing-no-target')).toHaveTextContent('5 active outlets have no Sales target this month');
-    expect(screen.queryByTestId('billing-totals')).not.toBeInTheDocument();
+    expect(screen.getByTestId('billing-no-target')).toHaveTextContent('Every active outlet has a Sales target this month');
+    expect(screen.queryByTestId('billing-kyc-note')).not.toBeInTheDocument();
   });
 
   it('BP5: first request = current IST month, no other filters; changing filters refetches', async () => {
@@ -327,6 +342,10 @@ describe('BillingProgressCard', () => {
     expect(await screen.findByText('Shop 1-0')).toBeInTheDocument();
     expect((await screen.findAllByText('₹12,34,567')).length).toBeGreaterThan(0);
     expect(await screen.findByTestId('billing-drilldown-count')).toHaveTextContent('Showing 1–25 of 60 outlets');
+    // Bucket-accurate (audit 2026-12-09): how many not-approved outlets would have been in THIS list.
+    expect(screen.getByTestId('billing-drilldown-kyc-note')).toHaveTextContent(
+      'Approved-KYC outlets only · 7 outlets with KYC not yet approved would have been in this list and are not shown',
+    );
 
     const first = calls(fn, '/api/admin/dashboard/billing-progress/outlets?')[0];
     const sp = new URL(first, 'http://x').searchParams;

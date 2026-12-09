@@ -12,10 +12,13 @@ Admin → Reports → **Target vs Sales Performance** (`/admin/reports/target-vs
   `api/src/admin-core/dashboards/billing-progress.ts`. FE: `platform/src/app/admin/reports/target-vs-sales/page.tsx`,
   `platform/src/components/admin/dashboard/BillingProgressCard.tsx`, `platform/src/lib/target-vs-sales.ts`.
 - **Approved-KYC outlets only from the Overview (owner 2026-12-09, platform-wide):** the Overview card's download sends
-  `kycScope=APPROVED` → only outlets whose KYC is currently approved by Gifsy (the canonical points / payout gate,
-  `api/src/admin-core/dashboards/overview-kyc-scope.ts` → `loadOutletPayability` / `isPartnerPayable`); every other
-  outlet code (KYC not approved, or not in the outlet master) is left out and **counted on the About sheet**
-  ("Outlets with KYC not yet approved"). The Reports page sends nothing (= `ALL`, unchanged). An unknown value → 400.
+  `kycScope=APPROVED` → the card's own universe: a LIVE outlet whose KYC is not currently approved by Gifsy (the
+  canonical points / payout gate, `api/src/admin-core/dashboards/overview-kyc-scope.ts` → `loadOutletPayability` /
+  `isPartnerPayable`) is left out. Codes not in the outlet master / removed outlets keep their "Not on the live outlet
+  list" rows (the card's "outside the live roster"). The About sheet's "Outlets with KYC not yet approved" is the
+  CARD's number (its own loader): the whole card's count, or — for a bucket download — the not-approved outlets the
+  card would have put in that bucket (a longer range: in that bucket in at least one month). The Reports page sends
+  nothing (= `ALL`, unchanged). An unknown value → 400.
 
 ## Columns (2026-11-23, owner-approved PLATFORM-WIDE — every tenant incl. Deoleo)
 

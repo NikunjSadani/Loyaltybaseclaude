@@ -378,7 +378,11 @@ export interface SameStoreGrowthData {
      * month (full earlier month / current month to date), for information only.
      */
     notInDayData: { outlets: number; previous: number; current: number };
-    /** Outlets in the filters with sales in either period whose KYC is not approved (kycScope APPROVED) — left out. */
+    /**
+     * Outlets in the filters (removed ones included) whose KYC is not approved (kycScope APPROVED) and that had sales in
+     * either period — a non-zero compared value, or monthly sales missing from the day-by-day data — left out.
+     * previous / current = their compared values (day-by-day while a month is in progress).
+     */
     kycNotApproved: { outlets: number; previous: number; current: number };
   } | null;
   /** APPROVED = approved-KYC outlets only (the Overview); ALL = every outlet in the outlet master. */

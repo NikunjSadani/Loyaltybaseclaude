@@ -15,6 +15,7 @@ import {
   parseBillingListKey,
   parseBillingProgressFilters,
   selectBillingRows,
+  selectKycExcludedRows,
   summarizeBillingProgress,
 } from './billing-progress';
 import {
@@ -812,7 +813,8 @@ describe('billing-progress-outlets export kind', () => {
     expect(about['Generated at (IST)']).toBe(istDateTimeCell(now));
     expect(String(about.Note)).not.toContain('KYC is still pending');
     expect(about['Outlets counted']).toBe('Approved-KYC outlets only');
-    expect(String(about['Outlets with KYC not yet approved'])).toMatch(/^1 — left out/);
+    // Bucket-accurate (audit 2026-12-09): P (no sales, behind pace) would have been in THIS list.
+    expect(String(about['Outlets with KYC not yet approved'])).toMatch(/^1 would have been in this list and is left out \(1 in all, for the filters above\)/);
     expect(sheets[1].rows.map((r) => r[0])).toEqual(['A']); // the pending-KYC outlet is not on the list
     expect(String(about['Target rows not in the live roster (tenant-wide)'])).toMatch(/^0 — /);
     expect(sheets[1].headers.slice(6, 8)).toEqual(['Target (cases)', 'Billed (cases)']);
@@ -894,6 +896,26 @@ describe('approved-KYC outlets only (owner 2026-12-09 — the Overview)', () => 
     expect(where.partner).toEqual({ clientId: T });
   });
 
+  it('audit 2026-12-09: the left-out outlets are classified by the card rule — per-list (bucket-accurate) counts', async () => {
+    const d = await load(kycWorld());
+    // PEND 1000/100 → Achieved · REKYC 50/100 → 40–59% · NOKYC 5/100 → Under 20% · NOTAR → No target.
+    expect(selectKycExcludedRows(d, 'ACHIEVED').map((r) => r.outletCode)).toEqual(['PEND']);
+    expect(selectKycExcludedRows(d, 'P40_60').map((r) => r.outletCode)).toEqual(['REKYC']);
+    expect(selectKycExcludedRows(d, 'P0_20').map((r) => r.outletCode)).toEqual(['NOKYC']);
+    expect(selectKycExcludedRows(d, 'NO_TARGET').map((r) => r.outletCode)).toEqual(['NOTAR']);
+    expect(selectKycExcludedRows(d, 'P80_100')).toEqual([]);
+    expect(selectKycExcludedRows(d, 'BEHIND_PACE').map((r) => r.outletCode).sort()).toEqual(['NOKYC', 'REKYC']);
+  });
+
+  it('no enabled KPI: the card is hidden, but the not-approved count is still the card definition (live roster ∩ filters)', async () => {
+    const w = kycWorld();
+    w.kpis = [];
+    const d = await load(w);
+    expect(d.kpi).toBeNull();
+    expect(d.kycNotApproved).toBe(4);
+    expect((await load(w, { program: 'Silver' })).kycNotApproved).toBe(1);
+  });
+
   it('the dashboard endpoints (summary + drill-down) are approved-only', async () => {
     const svc = new BillingProgressDashboardService(makePrisma(kycWorld()) as unknown as PrismaService);
     const user = { clientId: T } as JwtPayload;
@@ -902,5 +924,7 @@ describe('approved-KYC outlets only (owner 2026-12-09 — the Overview)', () => 
     expect(s.outletsKycNotApproved).toBe(4);
     const list = await svc.outlets(user, { month: PAST, bucket: 'BEHIND_PACE' });
     expect(list.rows.map((r) => r.outletCode)).toEqual(['OK2']);
+    expect(list.kycNotApprovedInList).toBe(2); // REKYC + NOKYC would have been behind pace
+    expect((await svc.outlets(user, { month: PAST, bucket: 'P80_100' })).kycNotApprovedInList).toBe(0);
   });
 });

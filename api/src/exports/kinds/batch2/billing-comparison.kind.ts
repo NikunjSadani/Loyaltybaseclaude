@@ -61,7 +61,7 @@ async function run(ctx: ExportRunContext, p: BillingComparisonExportParams, out:
     ['Outlets counted', OVERVIEW_KYC_SCOPE_NOTE],
     [
       'Outlets with KYC not yet approved',
-      `${data.kycNotApproved} — left out of every figure and this list (for the filters above). ${OVERVIEW_KYC_SCOPE_DEFINITION}`,
+      `${data.kycNotApproved} in these filters are left out of every figure and of this list (a total for the whole card — not only the outlets that would have billed slower than usual). ${OVERVIEW_KYC_SCOPE_DEFINITION}`,
     ],
     ['Generated at (IST)', istDateTimeCell(ctx.now)],
   ];

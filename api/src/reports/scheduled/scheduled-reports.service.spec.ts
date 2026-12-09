@@ -26,6 +26,7 @@ function billingData() {
     noTarget: [row('D', 0, 0, null)],
     notCovered: [row('E', 0, 0, null)],
     targetsOutsideRoster: 1,
+    kycScope: 'APPROVED', kycNotApproved: 4, kycExcluded: { inScope: [], noTarget: [], notCovered: [] },
     managerName: null, availablePrograms: [], availableOutletTypes: [], availableManagers: [],
   };
 }
@@ -986,12 +987,12 @@ describe('ScheduledReportsService — Daily Operations Digest', () => {
       'bajaj',
       { month: null, program: null, outletType: null, managerId: null },
       new Date(NOW),
-      // The internal digest keeps every live outlet (KYC-pending included) — only the Overview is approved-only.
-      { kycScope: 'ALL' },
+      // Owner 2026-12-09 "approved only everywhere": the digest uses the card's approved-KYC scope.
+      { kycScope: 'APPROVED' },
     ]);
     expect(bajaj.billing).toEqual({
       ok: true,
-      data: { month: '2026-11', kpiLabel: 'Total Sales', asOf: '2026-11-12', withTarget: 3, notStarted: 2, noTarget: 1, notCovered: 1, targetsOutsideRoster: 1 },
+      data: { month: '2026-11', kpiLabel: 'Total Sales', asOf: '2026-11-12', withTarget: 3, notStarted: 2, noTarget: 1, notCovered: 1, targetsOutsideRoster: 1, kycNotApproved: 4 },
     });
   });
 

@@ -1031,7 +1031,7 @@ describe('loadSameStoreGrowth — approved-KYC outlets only (the Overview)', () 
     await SAME_STORE_GROWTH_KIND.run(ctx, SAME_STORE_GROWTH_KIND.parseParams({ month: PM }, {} as JwtPayload), out as never);
     const about = Object.fromEntries(sheets[0].rows.map((r) => [r[0], r[1]]));
     expect(about['Outlets counted']).toBe('Approved-KYC outlets only');
-    expect(about['Not counted: KYC not yet approved']).toBe('4 outlets (previous 1070, current 519)');
+    expect(about['Not counted: KYC not yet approved']).toBe('4 outlets with sales in either period, removed outlets included (previous 1070, current 519)');
     const outlets = sheets.find((x) => x.name === 'Outlets')!;
     expect(outlets.rows.map((r) => r[0])).toEqual(['A']);
   });
