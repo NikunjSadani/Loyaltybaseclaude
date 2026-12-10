@@ -55,6 +55,7 @@ import {
 import { getSalesMe } from '@/lib/cached-reads';
 import { GuideRepNotice, guideShownFieldIds } from '@/components/visibility/GuideExpectation';
 import { istMonthKey } from '@/lib/ist-date';
+import { useLastCapturePhotos } from '@/components/visibility/RecapturePhotos';
 
 /** Human labels for the non-blocking server flags surfaced on a successful capture. */
 const FLAG_LABELS: Record<string, string> = {
@@ -279,6 +280,9 @@ export function VisibilityCaptureSheet({
   // REJECTED photo on the outlet row; without it we fall back to a full re-capture.
   const changesRequested = isChangesRequested(outlet);
   const isPartial = changesRequested && rejectedPhotoFieldIds(outlet.photoReviews).length > 0;
+  // Owner 2026-12-10 (every client): the partial re-capture shows the kept (approved) photos and each flagged photo as
+  // thumbnails — loaded once when the sheet opens, in parallel with the form + guide; never blocks the capture.
+  const lastPhotos = useLastCapturePhotos(outlet.captureId, isPartial);
 
   // DISPLAY ONLY (owner 2026-11-28): the server fence's distance (whole metres) + radius for a photo's fix — the
   // "Distance from outlet" line. distanceMeters null = the fence doesn't apply (no outlet coordinates, fence off) →
@@ -515,6 +519,8 @@ export function VisibilityCaptureSheet({
                 measureFenceDistance={measureFenceDistance}
                 // Visibility Guide (display only; null = no guide / off / failed): a guide box per mapped camera field (D2a).
                 guide={guide}
+                // Partial re-capture: the kept + flagged photos of the last submission as tap-to-enlarge thumbnails.
+                lastPhotos={lastPhotos}
               />
               </>
             )}

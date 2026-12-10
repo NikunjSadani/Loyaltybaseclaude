@@ -661,6 +661,7 @@ when a request leaves the key out, so an older editor tab never switches it off 
 - `GET /v1/visibility/sales/eligible` — adds only the `photoView: true` flag (photos are never inlined in the list).
 - `GET /v1/visibility/sales/captures/:captureId/photos` — one capture's photos. 403 when the level is not listed, the
   outlet is outside the caller's team, or the capture is from another month; 404 when the capture does not exist.
+  Since 2026-12-10 it is ALSO open, on every client, to the rep who may re-capture that capture (§19).
 - Photos are read through the same signed-in media stream the admin review queue uses
   (`GET /v1/visibility/captures/media?key=`).
 
@@ -698,3 +699,40 @@ reads "Not reviewed".
 reads the form version(s), the capture's stored versions (by capture id) and, only if a photo needs a location word,
 the outlet reference — a fixed number of reads. Each image request = cached settings + cached photo field ids (60 s
 per client) + one capture lookup on the (client, window) index + one sales-user read + cached team reach (60 s).
+
+## 19. Re-capture sheet shows the photos (2026-12-10, ⚠️ PLATFORM-WIDE — owner-approved in session: "Approved + flagged photo, all clients" — `feat/recapture-show-photos`)
+
+**Problem.** On "Re-capture flagged photos" (a `CHANGES_REQUESTED` capture with per-photo reviews) the kept photo said
+only "Approved — kept from your last submission" and the flagged one only "Flagged for re-capture · <reason>" above an
+empty camera box — the rep could not tell which POSM was approved or what was wrong with the flagged shot.
+
+**What the rep sees now (every client, no flag; reviewer side unchanged).**
+- **Kept photo:** the approved photo itself as a 64 px thumbnail beside the same "Approved — kept from your last
+  submission" words. Tap → the shared full-screen viewer (`SalesPhotoLightbox`, swipe / arrows between the capture's
+  photos, status badge, reason, "Taken by").
+- **Each flagged photo:** under its red "Flagged for re-capture · <reason>" banner, a small **"Your last photo"**
+  thumbnail (tap to enlarge), then the camera as before. Several flagged photos → one row each.
+- **States (never block capture):** loading → a fixed 64 × 64 placeholder (no layout jump; the sheet still shows the
+  form only once the guide settles); the photo list failed / offline → "Couldn't load photo · Retry" (Retry re-fetches);
+  one image failed → the same line for that row (Retry reloads with a cache-buster); an older capture with no photo for
+  that field → "No photo on record". Alt text: "Approved photo 2" / "Your last photo 3" (label "Photo N"), otherwise
+  "Approved photo: <label>"; thumbnails are buttons named "<alt> — tap to enlarge".
+- Only the partial re-capture loads photos; a whole-capture REJECTED re-shoot and a fresh capture make no photo request.
+
+**API (minimal extension, same endpoint — no new path).** `GET /v1/visibility/sales/captures/:captureId/photos`
+already returns the CURRENT version's photos per `fieldId` (the flagged photo is still on the current version, status
+`needs_retake`; kept ones `approved`). New grant — the **re-capture right** (`mayRecapture`), mirroring
+`resubmitCapture`'s gate exactly: the capture is `REJECTED` / `CHANGES_REQUESTED`, in the CURRENT window, the caller's
+level is in `allowedSalesLevels`, and its outlet is in the caller's team. It applies on every client (with or without
+`salesPhotoViewLevels`). Everything else is unchanged: on a client without the photo view, anything other than the
+re-capture right → 403 (the "own submitter" A3 rule stays a photo-view-client rule); the month check, tenant-pinned
+lookup (404) and the photo-view rules are as before. The media stream (`GET captures/media`) on photo-view clients
+accepts the same re-capture right for a key on that capture's current version (its row read now also selects
+`status` + `windowKey`); on clients without the setting the stream is unchanged.
+
+**Tests.** `api/src/visibility/visibility-sales-photos.spec.ts` (re-capture right: OFF-tenant grant, REJECTED too,
+SUBMITTED/APPROVED refused, capture level / team / current window required, submitter alone not enough on OFF clients,
+photo-view client with an unlisted level, tenant-pinned 404; media stream grant + each missing condition).
+`platform/src/components/visibility/__tests__/recapture-photos.test.tsx` (thumbnails, alt text, viewer, loading /
+failed / image-failed / no-photo states, several flagged photos, hook) and `capture-sheet.test.tsx` VCS-P (requests
+only on the partial re-capture, failure never blocks submit).

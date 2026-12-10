@@ -665,6 +665,23 @@ export class VisibilityCaptureService {
     return (config.salesPhotoViewLevels ?? []).includes(levelCode);
   }
 
+  /**
+   * The RE-CAPTURE right (owner 2026-12-10, every client): the caller could resubmit this capture right now — it is sent
+   * back (REJECTED / CHANGES_REQUESTED), in the CURRENT window, the caller's level may capture, and its outlet is in the
+   * caller's team. Mirrors resubmitCapture's gate exactly, so it grants photo reads only to the rep who may re-shoot.
+   */
+  private mayRecapture(
+    config: VisibilityConfigSettings,
+    caller: { levelCode: string },
+    capture: { status: string | null; windowKey: string; outletId: string },
+    reach: Set<string>,
+  ): boolean {
+    if (capture.status !== 'REJECTED' && capture.status !== 'CHANGES_REQUESTED') return false;
+    if (!config.allowedSalesLevels.includes(caller.levelCode)) return false;
+    if (capture.windowKey !== currentWindowKey(new Date(), this.freqOf(config))) return false;
+    return reach.has(capture.outletId);
+  }
+
   /** The current calendar month's window keys (IST, the tenant's frequency) — the only windows a sales viewer sees. */
   private currentMonthWindowKeys(config: VisibilityConfigSettings): string[] {
     const freq = this.freqOf(config);
@@ -672,31 +689,35 @@ export class VisibilityCaptureService {
   }
 
   /**
-   * One capture's CURRENT photos for a sales viewer (the Visibility screen's "View photos"). Gated exactly like the
-   * outlet card: Visibility on, the caller's level in salesPhotoViewLevels (else 403), the capture exists in this
-   * tenant (else 404), its outlet is in the caller's team (else 403) and its window is in the current month (else 403).
+   * One capture's CURRENT photos for a sales viewer (the Visibility screen's "View photos") and for the rep re-capturing
+   * a sent-back capture (the re-capture sheet's approved / "Your last photo" thumbnails — every client). Visibility on,
+   * the capture exists in this tenant (else 404), its window is in the current month (else 403), and the caller is
+   * EITHER able to re-capture it now (mayRecapture — the resubmit gate) OR — photo-view tenants only — its submitter,
+   * or a listed salesPhotoViewLevels level (else 403) with the outlet in the caller's team (else 403).
    */
   async getSalesCapturePhotos(user: JwtPayload, captureId: string): Promise<SalesCapturePhotos> {
     await this.assertEnabled(user.clientId);
     const config = await this.getConfig(user.clientId);
     const caller = await this.requireCallerSalesUser(user);
-    if ((config.salesPhotoViewLevels ?? []).length === 0) {
-      throw new ForbiddenException('Your role cannot view visibility photos.');
-    }
+    const viewOn = (config.salesPhotoViewLevels ?? []).length > 0;
     const capture = await this.prisma.visibilityCapture.findFirst({
       where: { id: captureId, clientId: user.clientId },
       select: SALES_PHOTO_CAPTURE_SELECT,
     });
     if (!capture) throw new NotFoundException('Capture not found.');
-    // The capture's own submitter may always see its photos (A3); everyone else needs a listed level + team reach.
-    const isSubmitter = capture.submittedBySalesUserId === caller.id;
+    // Photo-view tenants: the capture's own submitter may always see its photos (A3). Everyone else needs EITHER the
+    // re-capture right (owner 2026-12-10, every client: the rep re-shooting a sent-back capture sees the approved +
+    // flagged photos — exactly the resubmit gate) OR a listed level + team reach (photo-view tenants only).
+    const isSubmitter = viewOn && capture.submittedBySalesUserId === caller.id;
     if (!isSubmitter) {
-      if (!this.canViewPhotos(config, caller.levelCode)) {
-        throw new ForbiddenException('Your role cannot view visibility photos.');
-      }
       const reach = await this.reachOutletIds(user.clientId, caller.id);
-      if (!reach.has(capture.outletId)) {
-        throw new ForbiddenException('This outlet is not within your team.');
+      if (!this.mayRecapture(config, caller, capture, reach)) {
+        if (!viewOn || !this.canViewPhotos(config, caller.levelCode)) {
+          throw new ForbiddenException('Your role cannot view visibility photos.');
+        }
+        if (!reach.has(capture.outletId)) {
+          throw new ForbiddenException('This outlet is not within your team.');
+        }
       }
     }
     if (!this.currentMonthWindowKeys(config).includes(capture.windowKey)) {
@@ -864,7 +885,8 @@ export class VisibilityCaptureService {
    *   • the caller's OWN upload of this month — `visibility-media/<cid>/u/<caller>/<YYYY-MM>/…` (the capture form's
    *     pre-submit read-back; the form shows the local photo first anyway), OR
    *   • a photo of the CURRENT version of a CURRENT-MONTH capture that the caller submitted, or whose outlet is in the
-   *     caller's team while the caller's level is listed.
+   *     caller's team while the caller's level is listed, OR which the caller may re-capture right now (mayRecapture —
+   *     sent back, current window, capture level, in team; owner 2026-12-10).
    * Everything else → 403: another team's photo, an older month, a replaced older photo, a level not listed, an
    * old-format upload (ownership cannot be proven), a `/vendor-import/` key. A key outside the caller's tenant folder
    * is left to viewMedia's existing check (unchanged). Cost per image: the cached settings / field ids / reach, one
@@ -899,10 +921,16 @@ export class VisibilityCaptureService {
 
     if (fieldIds.length === 0) throw deny();
     const monthKeys = this.currentMonthWindowKeys(config);
-    const rowSelect = { outletId: true, formValues: true, submittedBySalesUserId: true } as const;
+    const rowSelect = { outletId: true, formValues: true, submittedBySalesUserId: true, status: true, windowKey: true } as const;
     // A2: the sales viewer sends the capture id (`c`) with each photo URL → one primary-key read, then verify the key is
     // really on that capture's current version. A missing / wrong hint falls back to the current-month scan.
-    let current: Array<{ outletId: string; formValues: Prisma.JsonValue | null; submittedBySalesUserId: string | null }> = [];
+    let current: Array<{
+      outletId: string;
+      formValues: Prisma.JsonValue | null;
+      submittedBySalesUserId: string | null;
+      status?: string | null;
+      windowKey?: string;
+    }> = [];
     if (typeof captureHint === 'string' && captureHint) {
       const row = await this.prisma.visibilityCapture.findFirst({
         where: { id: captureHint, clientId: user.clientId, windowKey: { in: monthKeys } },
@@ -922,8 +950,16 @@ export class VisibilityCaptureService {
 
     const caller = await this.requireCallerSalesUser(user);
     if (current.some((c) => c.submittedBySalesUserId === caller.id)) return; // A3: the capture's own submitter
-    if (!viewLevels.includes(caller.levelCode)) throw deny();
     const reach = await this.cachedReach(user.clientId, caller.id);
+    // The re-capture right (owner 2026-12-10): the rep who may re-shoot this sent-back capture sees its photos.
+    if (
+      current.some((c) =>
+        this.mayRecapture(config, caller, { status: c.status ?? null, windowKey: c.windowKey ?? '', outletId: c.outletId }, reach),
+      )
+    ) {
+      return;
+    }
+    if (!viewLevels.includes(caller.levelCode)) throw deny();
     if (!current.some((c) => reach.has(c.outletId))) throw deny();
   }
 
