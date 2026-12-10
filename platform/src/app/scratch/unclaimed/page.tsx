@@ -38,7 +38,7 @@ import { ACCEPTED_STATUSES, deliveryTone } from '@/lib/scratch/redeem';
 import { appendUnique, useLatestRequest } from '@/lib/scratch/paging';
 import { ClosedBanner, ErrorBox, Loading, WithScratchCampaign } from '../_components/scratch-shared';
 import { channelsOf, ResendButtons, resendConfirmText, resendConfirmTitle, resendResultLines, type ResendChoice, type ResendResult } from '../_components/resend-choice';
-import { outletIdLabel } from '@/lib/scratch/outlet-id';
+import { NEW_OUTLET_NO_ID } from '@/lib/scratch/outlet-id';
 
 /** From after To (ISO yyyy-mm-dd compares as text) — the filter is refused with an inline error, never sent. */
 function dateRangeError(from?: string, to?: string): string | null {
@@ -308,9 +308,9 @@ function UnclaimedRow({ row, onChanged }: { row: ScratchUnclaimedRow; onChanged:
   return (
     <li className="rounded-xl border border-gray-200 bg-white px-3 py-3 space-y-2" data-testid={`unclaimed-${row.ref}`}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-        <span className="font-medium text-gray-900">{row.outletName || outletIdLabel(row.outletCode)}</span>
+        <span className="font-medium text-gray-900">{row.outletName || row.outletCode || 'New outlet'}</span>
         <span className="text-xs text-gray-500">
-          {outletIdLabel(row.outletCode)} · {row.ref} · redeemed {istDateTime(row.createdAt)}
+          {row.outletCode || NEW_OUTLET_NO_ID} · {row.ref} · redeemed {istDateTime(row.createdAt)}
         </span>
         {!row.inList && <Badge variant="warning">Not in list</Badge>}
         <Badge variant="info">{progressLabel(row.outletProgress)}</Badge>
@@ -377,7 +377,7 @@ function UnclaimedRow({ row, onChanged }: { row: ScratchUnclaimedRow; onChanged:
         title={confirm ? resendConfirmTitle(confirm) : ''}
         description={
           confirm
-            ? resendConfirmText({ outlet: row.outletName || outletIdLabel(row.outletCode), outletCode: outletIdLabel(row.outletCode), ref: row.ref, mobile: row.outletMobile, choice: confirm })
+            ? resendConfirmText({ outlet: row.outletName, outletCode: row.outletCode, ref: row.ref, mobile: row.outletMobile, choice: confirm })
             : undefined
         }
       >

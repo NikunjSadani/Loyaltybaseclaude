@@ -63,7 +63,7 @@ import { appendUnique, useLatestRequest } from '@/lib/scratch/paging';
 import { ClosedBanner, ErrorBox, Loading, WithScratchCampaign } from '../_components/scratch-shared';
 import { channelName, channelsOf, ResendButtons, resendConfirmText, resendConfirmTitle, resendResultLines, type ResendChoice, type ResendResult } from '../_components/resend-choice';
 import { checkMarker, deliveryAlert, rowStatus } from './row-summary';
-import { outletIdLabel } from '@/lib/scratch/outlet-id';
+import { outletListLabel } from '@/lib/scratch/outlet-id';
 
 /** From after To (ISO yyyy-mm-dd compares as text) — the filter is refused with an inline error, never sent. */
 function dateRangeError(from?: string, to?: string): string | null {
@@ -390,7 +390,9 @@ function TxRow({ row, campaignId, onChanged, showClub = true }: { row: ScratchTx
   const [copied, setCopied] = useState<{ ok: boolean; text: string } | null>(null);
   const toggle = () => setOpen((o) => !o);
   const detailId = `tx-detail-${row.id}`;
-  const outlet = row.outletName || outletIdLabel(row.outletCode);
+  const outlet = row.outletName || row.outletCode || 'New outlet';
+  // "A1 – Ravi Kirana", or for a rep-added outlet with no ID yet "Ravi Kirana (new outlet, no ID yet)".
+  const outletCell = row.outletCode ? `${row.outletCode} – ${outlet}` : outletListLabel(row.outletName, null);
   const status = rowStatus(row);
   const amount = totalLabel(row);
   const amountMasked = row.totalAmountPaise == null;
@@ -458,8 +460,8 @@ function TxRow({ row, campaignId, onChanged, showClub = true }: { row: ScratchTx
         <td className={`${TD} whitespace-nowrap text-gray-600`}>{istDateTime(row.createdAt)}</td>
         <td className={`${TD} whitespace-nowrap font-mono text-xs text-gray-600`}>{row.ref}</td>
         <td className={`${TD} max-w-[18rem]`} data-testid={`tx-outlet-${row.ref}`}>
-          <span className="block truncate text-gray-900" title={`${outletIdLabel(row.outletCode)} – ${outlet}`}>
-            {outletIdLabel(row.outletCode)} – {outlet}
+          <span className="block truncate text-gray-900" title={outletCell}>
+            {outletCell}
           </span>
           <CheckMarker row={row} testId={`tx-check-${row.ref}`} />
         </td>
@@ -634,9 +636,9 @@ function TxRow({ row, campaignId, onChanged, showClub = true }: { row: ScratchTx
                 title={confirm?.kind === 'link' ? 'Get a new link?' : confirm ? resendConfirmTitle(confirm.choice) : ''}
                 description={
                   confirm?.kind === 'link'
-                    ? `For ${outlet} (${outletIdLabel(row.outletCode)}, ref ${row.ref}). The outlet's current link stops working. The new link is shown to you once — you pass it on yourself.`
+                    ? `For ${outletListLabel(row.outletName, row.outletCode, `ref ${row.ref}`)}. The outlet's current link stops working. The new link is shown to you once — you pass it on yourself.`
                     : confirm
-                      ? resendConfirmText({ outlet, outletCode: outletIdLabel(row.outletCode), ref: row.ref, mobile: row.outletMobile, choice: confirm.choice })
+                      ? resendConfirmText({ outlet: row.outletName, outletCode: row.outletCode, ref: row.ref, mobile: row.outletMobile, choice: confirm.choice })
                       : undefined
                 }
               >

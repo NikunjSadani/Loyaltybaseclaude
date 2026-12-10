@@ -48,7 +48,7 @@ import {
 } from '@/lib/scratch/card-history';
 import { appendUnique, useLatestRequest } from '@/lib/scratch/paging';
 import { ErrorBox, Loading, WithScratchCampaign } from '../_components/scratch-shared';
-import { outletIdLabel } from '@/lib/scratch/outlet-id';
+import { outletListLabel } from '@/lib/scratch/outlet-id';
 
 export default function ScratchCardHistoryPage() {
   return (
@@ -375,7 +375,7 @@ function CardsTab({
 function whereNow(r: CardHistoryRow): string {
   if (r.otherTeam) return '';
   if (r.stage === 'HELD' && r.holder) return `With ${personLabel(r.holder)}`;
-  if (r.outlet) return `Outlet ${r.outlet.name ? `${r.outlet.name} (${outletIdLabel(r.outlet.code)})` : outletIdLabel(r.outlet.code)}${r.ref ? ` · ${r.ref}` : ''} · ${amountText(r, true)}`;
+  if (r.outlet) return `Outlet ${outletListLabel(r.outlet.name, r.outlet.code)}${r.ref ? ` · ${r.ref}` : ''} · ${amountText(r, true)}`;
   return '';
 }
 
@@ -433,7 +433,7 @@ function Trail({ data }: { data: CardHistoryDetail }) {
           <>
             <dt className="text-gray-500">Outlet</dt>
             <dd className="text-gray-900 break-words">
-              {c.outlet.name ? `${c.outlet.name} (${outletIdLabel(c.outlet.code)})` : outletIdLabel(c.outlet.code)}
+              {outletListLabel(c.outlet.name, c.outlet.code)}
               {c.ref ? ` · ${c.ref}` : ''}
             </dd>
           </>

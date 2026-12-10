@@ -3,7 +3,7 @@
 /** lib/scratch/outlets — URL building, campaign-list tolerance, formula-injection-safe "not applied" workbook. */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import * as XLSX from 'xlsx';
-import { buildNotAppliedWorkbook, outletIdLabel, scratchOutletsApi } from '../outlets';
+import { buildNotAppliedWorkbook, outletIdLabel, outletIdLine, outletListLabel, scratchOutletsApi } from '../outlets';
 
 const fetchMock = vi.fn();
 beforeEach(() => {
@@ -35,6 +35,30 @@ describe('scratchOutletsApi', () => {
     expect(outletIdLabel('')).toBe('— (new, no ID yet)');
     expect(outletIdLabel(null)).toBe('— (new, no ID yet)');
     expect(outletIdLabel('A1')).toBe('A1');
+  });
+
+  it('outletIdLine (one outlet card): "ID A1" or "New outlet — ID to be added by head office" (server text mapped too)', () => {
+    expect(outletIdLine('A1')).toBe('ID A1');
+    expect(outletIdLine(null)).toBe('New outlet — ID to be added by head office');
+    expect(outletIdLine('')).toBe('New outlet — ID to be added by head office');
+    expect(outletIdLine('  ')).toBe('New outlet — ID to be added by head office');
+    expect(outletIdLine('— (new, no ID yet)')).toBe('New outlet — ID to be added by head office');
+  });
+
+  it('outletListLabel (lists / sentences): "Name (A1)" or "Name (new outlet, no ID yet)", extras in the same brackets', () => {
+    expect(outletListLabel('Ravi Kirana', 'A1')).toBe('Ravi Kirana (A1)');
+    expect(outletListLabel('Ravi Kirana', null)).toBe('Ravi Kirana (new outlet, no ID yet)');
+    expect(outletListLabel('Ravi Kirana', '')).toBe('Ravi Kirana (new outlet, no ID yet)');
+    expect(outletListLabel(null, 'A1')).toBe('A1');
+    expect(outletListLabel(null, null)).toBe('New outlet, no ID yet');
+    expect(outletListLabel('Ravi Kirana', 'A1', 'ref R1')).toBe('Ravi Kirana (A1, ref R1)');
+    expect(outletListLabel('Ravi Kirana', null, 'ref R1')).toBe('Ravi Kirana (new outlet, no ID yet, ref R1)');
+    expect(outletListLabel(null, 'A1', 'ref R1')).toBe('A1 (ref R1)');
+    expect(outletListLabel(null, null, 'ref R1')).toBe('New outlet, no ID yet (ref R1)');
+    expect(outletListLabel('Ravi', 'A1', null, false, undefined)).toBe('Ravi (A1)');
+    // the server's own no-ID text (e.g. a public page's outletCode) is mapped, never shown raw
+    expect(outletListLabel('Ravi Kirana', '— (new, no ID yet)')).toBe('Ravi Kirana (new outlet, no ID yet)');
+    expect(outletListLabel('— (new, no ID yet)', '')).toBe('New outlet, no ID yet');
   });
 
   it('confirm posts the same file to upload/:previewId/confirm', async () => {

@@ -46,7 +46,7 @@ import {
   type DecisionResult,
 } from '@/lib/scratch/approvals';
 import { ErrorBox, Loading, WithScratchCampaign } from '../_components/scratch-shared';
-import { outletIdLabel } from '@/lib/scratch/outlet-id';
+import { outletListLabel } from '@/lib/scratch/outlet-id';
 
 export default function ScratchApprovalsPage() {
   // Audit 2026-12-07 #7: a 403 from ANY approvals call (e.g. head office turned this MIS user's approve right off
@@ -461,7 +461,9 @@ function CardRow({ row, onDecide }: { row: ApprovalRow; onDecide: (d: 'APPROVED'
             </span>
           </p>
           <p className="text-sm text-gray-700">
-            {row.outletName ? `${row.outletName} · ` : ''}Outlet {outletIdLabel(row.outletCode)}
+            {row.outletCode
+              ? `${row.outletName ? `${row.outletName} · ` : ''}Outlet ${row.outletCode}`
+              : outletListLabel(row.outletName, null)}
             {row.notInList && (
               <Badge variant="warning" className="ml-2">
                 Not in list — check before approving
@@ -558,7 +560,7 @@ function DecisionDialog({
       open
       onOpenChange={(o) => (!o && !busy ? onClose() : undefined)}
       title={reject ? `Reject card ${row.cardNumber}?` : `Approve card ${row.cardNumber}?`}
-      description={`${row.ref} · Outlet ${outletIdLabel(row.outletCode)}${row.outletName ? ` (${row.outletName})` : ''} · ${row.amountPaise == null ? '' : formatInrPaise(row.amountPaise)}`}
+      description={`${row.ref} · ${row.outletCode ? `Outlet ${row.outletCode}${row.outletName ? ` (${row.outletName})` : ''}` : `Outlet ${outletListLabel(row.outletName, null)}`} ·${row.amountPaise == null ? '' : formatInrPaise(row.amountPaise)}`}
     >
       <form onSubmit={submit} className="space-y-3">
         {row.notInList && (

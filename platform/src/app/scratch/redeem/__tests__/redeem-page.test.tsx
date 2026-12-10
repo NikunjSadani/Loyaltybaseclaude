@@ -172,7 +172,7 @@ describe('/scratch/redeem — one screen', () => {
     render(<ScratchRedeemPage />);
     await searchFor('kira');
     const opt = await screen.findByText('Ravi Kirana');
-    expect(opt.closest('[role="option"]')).toHaveTextContent('Ravi Kirana · — (new, no ID yet) · Beat Andheri Mon');
+    expect(opt.closest('[role="option"]')).toHaveTextContent('Ravi Kirana (new outlet, no ID yet) · Beat Andheri Mon');
     expect(opt.closest('[role="option"]')).toHaveTextContent('Your outlet');
     fireEvent.click(opt);
     await waitFor(() => expect(outlets.lookupById).toHaveBeenCalledWith('c1', 'o2'));
@@ -187,7 +187,7 @@ describe('/scratch/redeem — one screen', () => {
   it('switch ON, "Not in the list — add “typed”": Outlet name pre-filled, Beat name right there; OTP / quote / submit send name + beat', async () => {
     api.campaigns.mockResolvedValue({ ok: true, data: { campaigns: [MAPPED] } });
     outlets.search.mockImplementation(async (_c: string, q: string) => ({ ok: true, data: { q, rows: [], hasMore: false } }));
-    api.redeem.mockResolvedValue(REDEEMED);
+    api.redeem.mockResolvedValue({ ...REDEEMED, data: { ...REDEEMED.data, redemption: { ...VIEW, outletCode: '', outletName: 'Sharma New', noIdYet: true } } });
     render(<ScratchRedeemPage />);
     await searchFor('Sharma New');
     const add = await addOption();
@@ -213,6 +213,10 @@ describe('/scratch/redeem — one screen', () => {
     await screen.findByTestId('link-sent');
     expect(api.redeem.mock.calls[0][1]).toMatchObject({ newOutletName: 'Sharma New', newOutletBeat: 'Tue Beat', mobile: '9876543210', otp: '4321', cumulativeCases: '25' });
     expect(api.redeem.mock.calls[0][1].outletCode).toBeUndefined();
+    // the success box: the outlet's name, and its ID line in plain words (never "— (new, no ID yet)")
+    expect(screen.getByText(/given to Sharma New/)).toBeTruthy();
+    expect(screen.getByTestId('result-outlet-id')).toHaveTextContent('New outlet — ID to be added by head office');
+    expect(screen.getByTestId('result-outlet-id').closest('[aria-live]')!.textContent).not.toMatch(/no ID yet\)/);
   });
 
   it('switch ON, same name + beat already in the list: the server refusal sits next to Outlet; everything typed is kept', async () => {
@@ -682,10 +686,22 @@ describe('/scratch/redeem — My redemptions + resend', () => {
     expect(screen.queryByRole('group', { name: 'Send a new link' })).toBeNull();
     expect(screen.queryByRole('button', { name: /Resend/ })).toBeNull();
   });
-  it('My redemptions: a no-ID outlet reads "— (new, no ID yet)"', async () => {
-    api.mine.mockResolvedValue({ ok: true, data: { items: [{ ...VIEW, outletCode: '', outletName: 'Ravi Kirana', noIdYet: true }], nextCursor: null } });
+  it('My redemptions: a no-ID outlet reads "Name (new outlet, no ID yet)"; a coded one "Name (ID)"', async () => {
+    api.mine.mockResolvedValue({
+      ok: true,
+      data: {
+        items: [
+          { ...VIEW, id: 'n', ref: 'SC-N', outletCode: '', outletName: 'Ravi Kirana', noIdYet: true },
+          { ...VIEW, id: 'c', ref: 'SC-C', outletCode: 'A77', outletName: 'Sharma Stores' },
+        ],
+        nextCursor: null,
+      },
+    });
     render(<ScratchRedeemPage />);
-    expect(await screen.findByText(/\(— \(new, no ID yet\)\)/)).toBeTruthy();
+    const list = await screen.findByRole('list', { name: 'My redemptions' });
+    await waitFor(() => expect(list).toHaveTextContent('Ravi Kirana (new outlet, no ID yet)'));
+    expect(list).toHaveTextContent('Sharma Stores (A77)');
+    expect(list.textContent).not.toMatch(/— \(new, no ID yet\)/);
   });
 });
 

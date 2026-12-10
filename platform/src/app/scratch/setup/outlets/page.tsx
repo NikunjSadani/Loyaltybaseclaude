@@ -46,6 +46,7 @@ import {
   type ScratchOutletListRow,
   type ScratchTdsCarriedOver,
   outletIdLabel,
+  outletListLabel,
 } from '@/lib/scratch/outlets';
 
 type NotApplied = { rowNumber: number; outletCode: string; kind?: string; reasons: string[] };
@@ -283,7 +284,7 @@ function PossibleDuplicates({ campaignId }: { campaignId: string }) {
     if (r.ok) setData(r.data);
     else setError(r.message);
   };
-  const who = (o: ScratchOutletDuplicates['pairs'][number]['a']) => `${o.name ?? '—'} (${o.outletCode ?? `${outletIdLabel(null)}, ref ${o.newOutletRef}`})`;
+  const who = (o: ScratchOutletDuplicates['pairs'][number]['a']) => o.outletCode ? `${o.name ?? '—'} (${o.outletCode})` : outletListLabel(o.name, null, `ref ${o.newOutletRef}`);
   return (
     <Card>
       <CardHeader>

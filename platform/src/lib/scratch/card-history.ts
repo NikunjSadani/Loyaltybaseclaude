@@ -14,7 +14,7 @@
  */
 import { call, type FundResult } from '@/lib/fund';
 import { amountLabel, HIDDEN_AMOUNT_LABEL, istDateTime } from '@/lib/scratch/reports';
-import { outletIdLabel } from './outlet-id';
+import { outletListLabel } from './outlet-id';
 import { isSideLevel } from '@/lib/zonal';
 
 export type CardStage = 'IN_POOL' | 'HELD' | 'WITH_OUTLET' | 'SCRATCHED' | 'APPROVED' | 'REJECTED' | 'PAID' | 'PAYMENT_FAILED';
@@ -400,7 +400,7 @@ export function partyLabel(p: ActionParty): string {
     case 'POOL':
       return POOL_LABEL;
     case 'OUTLET':
-      return `Outlet ${p.name ? `${p.name} (${outletIdLabel(p.code)})` : outletIdLabel(p.code)}${p.ref ? ` · ${p.ref}` : ''}`;
+      return `Outlet ${outletListLabel(p.name, p.code)}${p.ref ? ` · ${p.ref}` : ''}`;
     case 'FILE':
       return `Payment file ${p.file}`;
     default:

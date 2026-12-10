@@ -164,7 +164,7 @@ export interface ScratchOutletList {
 }
 
 /** Where an outlet with no ID yet shows its ID (lists, reports, Excel). */
-export { NO_OUTLET_ID_LABEL, outletIdLabel } from './outlet-id';
+export { NEW_OUTLET_ID_PENDING, NO_OUTLET_ID_LABEL, outletIdLabel, outletIdLine, outletListLabel } from './outlet-id';
 
 export interface ScratchOutletUploadSummary {
   id: string;

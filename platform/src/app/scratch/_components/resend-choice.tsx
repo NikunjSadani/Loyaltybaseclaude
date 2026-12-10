@@ -14,6 +14,7 @@ import { RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { deliveryCell } from '@/lib/scratch/reports';
 import { UNTRACKED_NOTE, untrackedOnly, type MessageChannel } from '@/lib/scratch/redeem';
+import { outletListLabel } from '@/lib/scratch/outlet-id';
 
 export type ResendChoice = 'WHATSAPP' | 'SMS' | 'BOTH';
 
@@ -39,8 +40,15 @@ export function resendConfirmTitle(choice: ResendChoice): string {
 }
 
 /** The confirm text: which channel(s), the outlet mobile, and that the old link stops — on EVERY channel. */
-export function resendConfirmText(a: { outlet: string; outletCode: string; ref: string; mobile: string; choice: ResendChoice }): string {
-  const head = `To ${a.outlet} (${a.outletCode}, ref ${a.ref}) on ${a.mobile}. A new link goes ${choiceWords(a.choice)}.`;
+/** `outlet` = the outlet's name, `outletCode` = its raw ID (null / '' for a new outlet with no ID yet). */
+export function resendConfirmText(a: {
+  outlet: string | null | undefined;
+  outletCode: string | null | undefined;
+  ref: string;
+  mobile: string;
+  choice: ResendChoice;
+}): string {
+  const head = `To ${outletListLabel(a.outlet, a.outletCode, `ref ${a.ref}`)} on ${a.mobile}. A new link goes ${choiceWords(a.choice)}.`;
   if (a.choice === 'BOTH') return `${head} The outlet's current link stops working.`;
   const other = a.choice === 'WHATSAPP' ? 'SMS' : 'WhatsApp';
   return `${head} The outlet's current link stops working — including the one they got by ${other}; no new ${other} message is sent.`;

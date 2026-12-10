@@ -236,7 +236,7 @@ describe('Scratch outlet list page — audit fixes 2026-12-08', () => {
     api.duplicates.mockResolvedValue({ ok: true, data: { checkedOutlets: 2, truncated: false, beatsNotChecked: [], pairs: [{ beat: 'Mon', why: 'SAME_NAME', a: { id: 'a', outletCode: '111', noIdYet: false, newOutletRef: null, name: 'Ravi Kirana' }, b: { id: 'b', outletCode: null, noIdYet: true, newOutletRef: 'b', name: 'ravi kirana' } }] } });
     render(<ScratchOutletsPage />);
     fireEvent.click(await screen.findByRole('button', { name: 'Check now' }));
-    expect(await screen.findByTestId('possible-duplicates')).toHaveTextContent('Beat Mon · Same name: Ravi Kirana (111) ↔ ravi kirana (— (new, no ID yet), ref b)');
+    expect(await screen.findByTestId('possible-duplicates')).toHaveTextContent('Beat Mon · Same name: Ravi Kirana (111) ↔ ravi kirana (new outlet, no ID yet, ref b)');
   });
 
   it('switch OFF: no duplicates card', async () => {

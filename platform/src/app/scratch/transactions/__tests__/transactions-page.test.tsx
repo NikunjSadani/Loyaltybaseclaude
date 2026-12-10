@@ -731,13 +731,21 @@ describe('/scratch/transactions — tier hidden (SALES_ISR + switch ON)', () => 
 });
 
 describe('/scratch/transactions — "Outlet beats + ISR mapping" (owner 2026-12-08)', () => {
-  it('ON: the row detail shows Beat + Mapped ISR; a no-ID outlet reads "— (new, no ID yet)"', async () => {
-    listItems = [row({ outletCode: '', outletName: null, beatName: 'Andheri Mon', mappedIsr: 'Ravi · ISR1' })];
+  it('ON: the row detail shows Beat + Mapped ISR; a no-ID outlet reads "Name (new outlet, no ID yet)"', async () => {
+    listItems = [row({ outletCode: '', outletName: 'Ravi Kirana', beatName: 'Andheri Mon', mappedIsr: 'Ravi · ISR1' })];
     render(page(meOf({})));
     const item = await screen.findByTestId('tx-SC-DIW-000001');
-    expect(item).toHaveTextContent('— (new, no ID yet)');
+    expect(within(item).getByTestId('tx-outlet-SC-DIW-000001')).toHaveTextContent('Ravi Kirana (new outlet, no ID yet)');
+    expect(item.textContent).not.toMatch(/— \(new, no ID yet\)/);
     fireEvent.click(within(item).getByRole('button', { expanded: false }));
     expect(within(item).getByTestId('mapping-SC-DIW-000001')).toHaveTextContent('Beat Andheri Mon · Mapped ISR Ravi · ISR1');
+  });
+
+  it('a no-ID outlet with no name either reads "New outlet, no ID yet"', async () => {
+    listItems = [row({ outletCode: '', outletName: null })];
+    render(page(meOf({})));
+    const item = await screen.findByTestId('tx-SC-DIW-000001');
+    expect(within(item).getByTestId('tx-outlet-SC-DIW-000001')).toHaveTextContent('New outlet, no ID yet');
   });
 
   it('OFF: no Beat / ISR line', async () => {

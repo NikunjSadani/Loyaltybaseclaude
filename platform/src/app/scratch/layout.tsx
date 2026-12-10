@@ -189,7 +189,8 @@ function ScratchShell({ children }: { children: React.ReactNode }) {
         wordmarkWhiteUrl={assumedBrand ? undefined : clientConfig.branding.wordmarkWhiteUrl}
       />
       <div className="flex-1 flex flex-col min-h-screen min-w-0">
-        <header className="sticky top-0 z-30">
+        {/* data-scratch-header: fields that scroll themselves to the top (the Redeem outlet search) stop below it. */}
+        <header className="sticky top-0 z-30" data-scratch-header="">
           <div aria-hidden="true" style={{ height: 'env(safe-area-inset-top)', backgroundColor: 'var(--brand-primary)' }} />
           <div className="st-header border-b border-gray-200 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 min-w-0">
             <div className="min-w-0">

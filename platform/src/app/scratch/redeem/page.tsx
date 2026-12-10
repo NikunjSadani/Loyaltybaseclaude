@@ -75,7 +75,11 @@ import {
   isLookupRefused,
   type ScratchOutletLookup,
 } from "@/lib/scratch/outlets";
-import { outletIdLabel } from "@/lib/scratch/outlet-id";
+import {
+  NEW_OUTLET_NO_ID,
+  outletIdLine,
+  outletListLabel,
+} from "@/lib/scratch/outlet-id";
 import {
   NEW_OUTLET_BEAT_MAX,
   NEW_OUTLET_NAME_MAX,
@@ -960,7 +964,7 @@ function RedeemScreen() {
   const doResend = async () => {
     if (!resendFor) return;
     setResendBusy(true);
-    const label = `${resendFor.outletName ?? outletIdLabel(resendFor.outletCode)} (${outletIdLabel(resendFor.outletCode)}, ref ${resendFor.ref})`;
+    const label = outletListLabel(resendFor.outletName, resendFor.outletCode, `ref ${resendFor.ref}`);
     const askedIn = current.current.campaignId;
     const r = await scratchRedeemApi.resend(
       resendFor.id,
@@ -1763,10 +1767,14 @@ function RedeemScreen() {
                   ? ` (${result.redemption.club.name})`
                   : ""}{" "}
                 given to{" "}
-                {result.redemption.outletName ??
-                  outletIdLabel(result.redemption.outletCode)}
+                {result.redemption.outletName ||
+                  result.redemption.outletCode ||
+                  "the new outlet"}
               </CardTitle>
               <CardDescription>
+                <span className="block" data-testid="result-outlet-id">
+                  {outletIdLine(result.redemption.outletCode)}
+                </span>
                 Ref {result.redemption.ref} · mobile {result.redemption.mobile}
                 {result.redemption.inList ? "" : " · not in list"}
                 {result.replayed
@@ -1846,10 +1854,12 @@ function RedeemScreen() {
                     >
                       <div className="min-w-0">
                         <p className="font-medium text-gray-900">
-                          {r.outletName ?? outletIdLabel(r.outletCode)}{" "}
-                          <span className="text-gray-500 font-normal">
-                            ({outletIdLabel(r.outletCode)})
-                          </span>
+                          {r.outletName || (r.outletCode ?? "New outlet")}{" "}
+                          {(r.outletName || !r.outletCode) && (
+                            <span className="text-gray-500 font-normal">
+                              ({r.outletCode || NEW_OUTLET_NO_ID})
+                            </span>
+                          )}
                           {!r.inList && (
                             <Badge variant="warning" className="ml-2">
                               Not in list
@@ -1938,8 +1948,8 @@ function RedeemScreen() {
         description={
           resendFor
             ? resendConfirmText({
-                outlet: resendFor.outletName ?? outletIdLabel(resendFor.outletCode),
-                outletCode: outletIdLabel(resendFor.outletCode),
+                outlet: resendFor.outletName,
+                outletCode: resendFor.outletCode,
                 ref: resendFor.ref,
                 mobile: resendFor.mobile,
                 choice: resendChoice,

@@ -6,9 +6,17 @@
  * Run: npx vitest run src/app/scratch/_components/__tests__/outlet-search-select.test.tsx
  */
 import React, { useState } from 'react';
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
-import { OutletSearchSelect, looksLikeOutletId, outletLine, type OutletSearchSelection } from '../outlet-search-select';
+import {
+  HEADER_GAP_PX,
+  OutletSearchSelect,
+  looksLikeOutletId,
+  outletLine,
+  scrollBelowStickyHeader,
+  stickyHeaderBottom,
+  type OutletSearchSelection,
+} from '../outlet-search-select';
 import type { ScratchOutletSearchRow, ScratchOutletSearchResult } from '@/lib/scratch/outlets';
 
 const row = (over: Partial<ScratchOutletSearchRow>): ScratchOutletSearchRow => ({
@@ -78,7 +86,8 @@ describe('OutletSearchSelect', () => {
     const opts = screen.getAllByRole('option');
     expect(opts).toHaveLength(3);
     expect(opts[0]).toHaveTextContent('Sharma Stores · A100 · Beat Andheri Mon');
-    expect(opts[1]).toHaveTextContent('Ravi Kirana · — (new, no ID yet)');
+    expect(opts[1]).toHaveTextContent('Ravi Kirana (new outlet, no ID yet) · Beat Andheri Mon');
+    expect(opts[1]).not.toHaveTextContent('— (new, no ID yet)');
     expect(opts[1]).toHaveTextContent('Open to all');
     expect(opts[2]).toHaveTextContent('Not in the list — add “ra”');
   });
@@ -301,8 +310,84 @@ describe('OutletSearchSelect', () => {
     expect(looksLikeOutletId('')).toBe(false);
   });
 
-  it('outletLine reads "Name · ID · Beat"', () => {
+  it('outletLine reads "Name · ID · Beat" (no ID yet: "Name (new outlet, no ID yet) · Beat")', () => {
     expect(outletLine({ name: 'A', outletCode: '12', beatName: 'B' })).toBe('A · 12 · Beat B');
-    expect(outletLine({ name: null, outletCode: null, beatName: null })).toBe('Outlet · — (new, no ID yet)');
+    expect(outletLine({ name: 'Ravi', outletCode: null, beatName: 'Mon' })).toBe('Ravi (new outlet, no ID yet) · Beat Mon');
+    expect(outletLine({ name: null, outletCode: null, beatName: null })).toBe('Outlet (new outlet, no ID yet)');
+  });
+
+  it('a picked outlet with no ID yet reads "New outlet — ID to be added by head office" (and a coded one "ID A100")', async () => {
+    const search = vi.fn(async (_c: string, q: string) =>
+      ok([row({}), row({ id: 'o2', outletCode: null, noIdYet: true, name: 'Ravi Kirana', mapped: 'UNMAPPED' })], false, q),
+    );
+    render(<Harness search={search} />);
+    fireEvent.focus(box());
+    typeIn('ra');
+    fireEvent.click(await screen.findByText('Ravi Kirana'));
+    expect(await screen.findByTestId('outlet-chosen-id')).toHaveTextContent('New outlet — ID to be added by head office · Open to all');
+    expect(screen.getByTestId('outlet-chosen')).not.toHaveTextContent('no ID yet)');
+    fireEvent.click(screen.getByRole('button', { name: 'Change outlet' }));
+    fireEvent.click(await screen.findByText('Sharma Stores'));
+    expect(await screen.findByTestId('outlet-chosen-id')).toHaveTextContent('ID A100 · Your outlet');
+  });
+
+  describe('focus scroll clears the sticky scratch header (phone keyboard)', () => {
+    afterEach(() => {
+      document.querySelectorAll('[data-scratch-header]').forEach((h) => h.remove());
+    });
+
+    const mountHeader = (bottom: number) => {
+      const h = document.createElement('header');
+      h.setAttribute('data-scratch-header', '');
+      h.getBoundingClientRect = () => ({ top: 0, bottom, height: bottom, left: 0, right: 375, width: 375, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+      document.body.prepend(h);
+    };
+
+    it('stickyHeaderBottom: the header\'s real bottom edge, 0 when there is none', () => {
+      expect(stickyHeaderBottom()).toBe(0);
+      mountHeader(112.4);
+      expect(stickyHeaderBottom()).toBe(113);
+    });
+
+    it('focusing the box sets scroll-margin-top = header height + gap, then scrolls it to the top', () => {
+      mountHeader(120);
+      let marginAtScroll = '';
+      const scrollIntoView = vi.fn(function (this: HTMLElement) {
+        marginAtScroll = this.style.scrollMarginTop;
+      });
+      const proto = HTMLElement.prototype as unknown as { scrollIntoView?: unknown };
+      const had = proto.scrollIntoView;
+      proto.scrollIntoView = scrollIntoView;
+      try {
+        render(<Harness search={vi.fn(async () => ok([]))} />);
+        fireEvent.focus(box());
+        expect(box().style.scrollMarginTop).toBe(`${120 + HEADER_GAP_PX}px`);
+        expect(scrollIntoView).toHaveBeenCalledWith({ block: 'start', behavior: 'smooth' });
+        // the margin is in place BEFORE the scroll is asked for
+        expect(marginAtScroll).toBe(`${120 + HEADER_GAP_PX}px`);
+      } finally {
+        proto.scrollIntoView = had;
+      }
+    });
+
+    it('the header height is measured at focus time (it grows when the campaign switch wraps)', () => {
+      mountHeader(60);
+      const el = document.createElement('input');
+      el.scrollIntoView = vi.fn();
+      scrollBelowStickyHeader(el, document);
+      expect(el.style.scrollMarginTop).toBe(`${60 + HEADER_GAP_PX}px`);
+      document.querySelector('[data-scratch-header]')!.remove();
+      mountHeader(140);
+      scrollBelowStickyHeader(el, document);
+      expect(el.style.scrollMarginTop).toBe(`${140 + HEADER_GAP_PX}px`);
+    });
+
+    it('no header on the page: only the small gap', () => {
+      const el = document.createElement('input');
+      el.scrollIntoView = vi.fn();
+      scrollBelowStickyHeader(el, document);
+      expect(el.style.scrollMarginTop).toBe(`${HEADER_GAP_PX}px`);
+      expect(el.scrollIntoView).toHaveBeenCalled();
+    });
   });
 });

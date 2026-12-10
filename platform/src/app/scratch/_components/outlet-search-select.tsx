@@ -22,7 +22,8 @@
 
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Plus, Search, X } from 'lucide-react';
-import { outletIdLabel, scratchOutletsApi, type ScratchOutletSearchRow } from '@/lib/scratch/outlets';
+import { scratchOutletsApi, type ScratchOutletSearchRow } from '@/lib/scratch/outlets';
+import { NEW_OUTLET_NO_ID, outletIdLine, outletListLabel } from '@/lib/scratch/outlet-id';
 
 export const OUTLET_SEARCH_DEBOUNCE_MS = 250;
 export const OUTLET_SEARCH_LIMIT = 20;
@@ -81,12 +82,38 @@ const tagOf = (o: ScratchOutletSearchRow): string | null => {
   return t ? (TAG_LABEL[t] ?? null) : null;
 };
 
-/** "Name · ID · Beat X" — the one line the rep reads for every outlet. */
+/** "Name · ID · Beat X" (or "Name (new outlet, no ID yet) · Beat X") — the one line the rep reads for every outlet. */
 export function outletLine(o: Pick<ScratchOutletSearchRow, 'name' | 'outletCode' | 'beatName'>): string {
-  return [o.name ?? 'Outlet', outletIdLabel(o.outletCode), o.beatName ? `Beat ${o.beatName}` : null].filter(Boolean).join(' · ');
+  const head = o.outletCode ? `${o.name ?? 'Outlet'} · ${o.outletCode}` : outletListLabel(o.name ?? 'Outlet', null);
+  return [head, o.beatName ? `Beat ${o.beatName}` : null].filter(Boolean).join(' · ');
 }
 
-const chosenName = (v: OutletSearchSelection) => (v.kind === 'existing' ? (v.outlet.name ?? 'this outlet') : 'the new outlet');
+/** Space left between the sticky header and the search box once it has scrolled up. */
+export const HEADER_GAP_PX = 8;
+
+/**
+ * How far below the top of the screen the sticky scratch header ends (its bottom edge, incl. the phone's safe-area strip
+ * and the campaign switch when it wraps). Measured at focus time, so it is always the header's real height on this
+ * screen. 0 when there is no header (or it has scrolled away, which a sticky header never does).
+ */
+export function stickyHeaderBottom(doc: Document | null = typeof document === 'undefined' ? null : document): number {
+  const el = doc?.querySelector<HTMLElement>('[data-scratch-header]');
+  if (!el) return 0;
+  const bottom = el.getBoundingClientRect().bottom;
+  return Number.isFinite(bottom) && bottom > 0 ? Math.ceil(bottom) : 0;
+}
+
+/**
+ * Phone: tapping the search box scrolls it to the top so the on-screen keyboard can't cover it or its list — but it must
+ * stop just BELOW the sticky header, not under it. `scroll-margin-top` is what `scrollIntoView({ block: 'start' })`
+ * honours, and it works in whatever element actually scrolls.
+ */
+export function scrollBelowStickyHeader(el: HTMLElement, doc: Document | null = el.ownerDocument): void {
+  el.style.scrollMarginTop = `${stickyHeaderBottom(doc) + HEADER_GAP_PX}px`;
+  el.scrollIntoView?.({ block: 'start', behavior: 'smooth' });
+}
+
+const chosenName =(v: OutletSearchSelection) => (v.kind === 'existing' ? (v.outlet.name ?? 'this outlet') : 'the new outlet');
 
 export function OutletSearchSelect({
   campaignId,
@@ -323,8 +350,14 @@ export function OutletSearchSelect({
           {o ? (
             <div className="min-w-0 space-y-0.5">
               <p className="font-medium text-gray-900 break-words">{o.name ?? 'Outlet'}</p>
-              <p className="text-xs text-gray-600">
-                ID <span className={o.outletCode ? 'font-mono' : ''}>{outletIdLabel(o.outletCode)}</span>
+              <p className="text-xs text-gray-600" data-testid="outlet-chosen-id">
+                {o.outletCode ? (
+                  <>
+                    ID <span className="font-mono">{o.outletCode}</span>
+                  </>
+                ) : (
+                  outletIdLine(null)
+                )}
                 {tag ? ` · ${tag}` : ''}
               </p>
               <p className="text-sm text-gray-800" data-testid="outlet-chosen-beat">
@@ -402,8 +435,8 @@ export function OutletSearchSelect({
           }}
           onFocus={(e) => {
             setOpen(true);
-            // Phone: keep the box (and its list) above the on-screen keyboard.
-            e.currentTarget.scrollIntoView?.({ block: 'start', behavior: 'smooth' });
+            // Phone: keep the box (and its list) above the on-screen keyboard — and just below the sticky header.
+            scrollBelowStickyHeader(e.currentTarget);
           }}
           onKeyDown={onKeyDown}
           onBlur={(e) => {
@@ -479,8 +512,14 @@ export function OutletSearchSelect({
                     <p className="min-w-0 text-sm text-gray-900 break-words">
                       <span className="font-medium">{o.name ?? 'Outlet'}</span>
                       <span className="text-gray-600">
-                        {' · '}
-                        <span className={o.outletCode ? 'font-mono' : ''}>{outletIdLabel(o.outletCode)}</span>
+                        {o.outletCode ? (
+                          <>
+                            {' · '}
+                            <span className="font-mono">{o.outletCode}</span>
+                          </>
+                        ) : (
+                          ` (${NEW_OUTLET_NO_ID})`
+                        )}
                         {o.beatName ? ` · Beat ${o.beatName}` : ''}
                       </span>
                     </p>
