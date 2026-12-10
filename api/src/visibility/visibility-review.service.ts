@@ -15,6 +15,7 @@ import { VisibilityFormSchema } from './visibility-types';
 import {
   MEDIA_FIELD_TYPES,
   readMediaValue,
+  parseGpsPoint,
   GpsCapture,
   outletContextValues,
   readPhotoReviews,
@@ -26,6 +27,7 @@ import {
 } from './visibility-form.helper';
 import {
   classifyPhotoFence,
+  fenceDistanceMeters,
   outletMasterFencePolicy,
   PhotoFencePolicy,
   PhotoFenceStatus,
@@ -495,7 +497,7 @@ export class VisibilityReviewService {
     // review (APPROVED/REJECTED/null=pending) so the FE can render per-photo controls.
     const reviews = readPhotoReviews(capture.photoReviews);
     const media = this.extractMedia(capture.formValues, schema, fencePolicy).map((m) => ({ ...m, review: reviews[m.fieldId] ?? null }));
-    const geo = this.extractGeo(capture.formValues, schema);
+    const geo = this.extractGeo(capture.formValues, schema, fencePolicy);
 
     const dupMatches = await this.findDuplicateMatches(
       capture.clientId,
@@ -792,14 +794,41 @@ export class VisibilityReviewService {
     return { lat: Number(sub.boardPhotoLat), lng: Number(sub.boardPhotoLng) };
   }
 
+  /**
+   * GPS_POINT values of the capture's OWN form snapshot (old form versions keep their pins).
+   *
+   * `usedForFence` mirrors the capture service's path choice: the capture-level verdict / distance
+   * (geoFenceOk / distanceMeters) describe a GPS field ONLY on the legacy path — the form has no
+   * fence-required CAMERA field — and only the FIRST GPS_POINT (the one extractCaptureGeo fences).
+   * Any other GPS field (e.g. a separate "Geo tag" on a per-photo-fenced form) is informational:
+   * it gets `usedForFence: false` and its OWN distance to the same fence reference the per-photo
+   * badges use (null when the fence cannot measure it), so the reviewer never sees the photos'
+   * verdict presented as this pin's.
+   */
   private extractGeo(
     formValues: Prisma.JsonValue | null,
     schema: VisibilityFormSchema | null,
-  ): Array<{ fieldId: string; label: string; value: unknown }> {
+    fencePolicy: PhotoFencePolicy,
+  ): Array<{ fieldId: string; label: string; value: unknown; usedForFence: boolean; ownDistanceMeters?: number | null }> {
     if (!formValues || typeof formValues !== 'object' || !schema) return [];
     const vals = formValues as Record<string, unknown>;
-    return (schema.fields ?? [])
+    const fields = schema.fields ?? [];
+    const perPhotoPath = fields.some((f) => f.type === 'CAMERA' && f.geoFenceRequired === true);
+    const fencedGpsId = perPhotoPath ? null : (fields.find((f) => f.type === 'GPS_POINT')?.id ?? null);
+    return fields
       .filter((f) => f.type === 'GPS_POINT' && vals[f.id] != null)
-      .map((f) => ({ fieldId: f.id, label: f.label, value: vals[f.id] }));
+      .map((f) => {
+        const value = vals[f.id];
+        if (f.id === fencedGpsId) return { fieldId: f.id, label: f.label, value, usedForFence: true };
+        const pt = parseGpsPoint(value);
+        let ownDistanceMeters: number | null = null;
+        if (pt) {
+          const rawAcc = value && typeof value === 'object' ? (value as Record<string, unknown>).accuracy : undefined;
+          const geo: GpsCapture = { lat: pt.lat, lng: pt.lng };
+          if (typeof rawAcc === 'number' && Number.isFinite(rawAcc)) geo.accuracy = rawAcc;
+          ownDistanceMeters = fenceDistanceMeters(geo, fencePolicy);
+        }
+        return { fieldId: f.id, label: f.label, value, usedForFence: false, ownDistanceMeters };
+      });
   }
 }
