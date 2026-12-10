@@ -21,6 +21,7 @@ import { ScratchRedeemService } from '../src/scratch/redeem/scratch-redeem.servi
 import { hashLinkToken } from '../src/scratch/public/link-token';
 import { ScratchPublicService } from '../src/scratch/public/scratch-public.service';
 import { SCRATCH_MAX_LINK_RESENDS_PER_DAY } from '../src/scratch/redeem/redeem.rules';
+import { effectiveDelivery, loadReceiptStates, persistDeliveryFailures } from '../src/scratch/redeem/scratch-delivery-status';
 import type { JwtPayload } from '../src/common/decorators/current-user.decorator';
 import { DisposableDb, disposableMode, serverOnly, startDisposableDb } from './support/disposable-postgres';
 
@@ -187,9 +188,11 @@ d(`Scratch redemption × real Postgres (W5) [${MODE ?? 'skipped'}]`, () => {
     const res = await submit(rep.r1, '100001', mobile, '25');
     expect(res.replayed).toBe(false);
     expect(res.redemption).toMatchObject({ outletCode: '100001', inList: false, cardCount: 2, casesBefore: '0', casesAfter: '25', ref: 'SC-PL25-000001' });
-    expect(res.allSent).toBe(true);
-    // Accepted by MSG91, delivery tracking off in this harness ⇒ "sent, no delivery report" — never "delivered" (§10A).
-    expect(res.messages.map((m) => m.status)).toEqual(['SENT_UNTRACKED', 'SENT_UNTRACKED']);
+    // SALES reply (owner 2026-12-07): only the channels the link went to — no delivery status, no per-channel outcome.
+    expect(res).toMatchObject({ deliveryHidden: true, channels: ['WHATSAPP', 'SMS'] });
+    expect(res.redemption.delivery).toBeNull();
+    expect(res).not.toHaveProperty('messages');
+    expect(res).not.toHaveProperty('allSent');
     expect(JSON.stringify(res, (_k, v) => (typeof v === 'bigint' ? v.toString() : v))).not.toMatch(/amount/i); // D1′: no amount to SALES
 
     const red = await prisma.scratchRedemption.findFirstOrThrow({ where: { id: res.redemption.id }, include: { cards: true, messages: true, outlet: true } });
@@ -311,8 +314,12 @@ d(`Scratch redemption × real Postgres (W5) [${MODE ?? 'skipped'}]`, () => {
     await expect(svc.resend(rep.r2, before.id, {})).rejects.toThrow(ForbiddenException); // not the redeemer's upline
     await expect(svc.resend(otherTenantRep, before.id, {})).rejects.toThrow(NotFoundException);
     const res = await svc.resend(rep.mgr, before.id, { channels: ['WHATSAPP'] }, 'http://localhost:3000');
-    expect(res.messages).toHaveLength(1);
-    expect(res.messages[0]).toMatchObject({ kind: 'LINK_RESEND', channel: 'WHATSAPP', status: 'SENT_UNTRACKED' });
+    // SALES (the ASM): only the channel — no delivery outcome (owner 2026-12-07). The outcome is on the DB row.
+    expect(res).toMatchObject({ deliveryHidden: true, channels: ['WHATSAPP'] });
+    expect(res).not.toHaveProperty('messages');
+    const resent = await prisma.scratchMessage.findMany({ where: { redemptionId: before.id, kind: 'LINK_RESEND' } });
+    expect(resent).toHaveLength(1);
+    expect(resent[0]).toMatchObject({ channel: 'WHATSAPP', status: 'SENT' });
     const after = await prisma.scratchRedemption.findFirstOrThrow({ where: { id: before.id } });
     expect(after.linkTokenHash).not.toBe(before.linkTokenHash);
     expect(after.publicAttempts).toBe(7); // owner: the UPI wrong-attempt lock is NOT reset by a resend
@@ -459,22 +466,40 @@ d(`Scratch redemption × real Postgres (W5) [${MODE ?? 'skipped'}]`, () => {
     expect(all).toBeGreaterThan(0);
     expect(mine.items).toHaveLength(all);
     expect(JSON.stringify(mine)).not.toMatch(/amount/i);
-    expect(mine.items[0].delivery.map((x) => x.channel).sort()).toEqual(['SMS', 'WHATSAPP']);
+    // Sales never see WhatsApp / SMS delivery status (owner 2026-12-07) — the link went out on both channels (DB rows).
+    expect(mine.items.every((i) => i.delivery === null)).toBe(true);
+    const sent = await prisma.scratchMessage.findMany({ where: { redemptionId: mine.items[0].id, kind: 'LINK' }, select: { channel: true } });
+    expect(sent.map((x) => x.channel).sort()).toEqual(['SMS', 'WHATSAPP']);
     await poolInvariant();
   });
 
-  it('SMS delivery receipt (§10A): crqid receipt written, then the delivery report decides what the rep sees', async () => {
+  /**
+   * What a STAFF reader (HO / Gifsy — reports, approvals, HO resend) sees per channel, through the same shared
+   * machinery those readers use: batched receipt read → persist a terminal FAILED onto the scratch row (§10A) →
+   * effectiveDelivery. Since 2026-12-07 the rep's own screens carry no delivery status, so this is where §10A shows.
+   */
+  const staffDelivery = async (redemptionId: string): Promise<Array<[string, string, string | null]>> => {
+    const read = () => prisma.scratchMessage.findMany({ where: { redemptionId, clientId: T }, orderBy: { createdAt: 'asc' } });
+    const receipts = await loadReceiptStates(prisma, T, (await read()).map((m) => m.receiptId));
+    await persistDeliveryFailures(prisma, T, await read(), receipts);
+    return (await read()).map((m) => {
+      const eff = effectiveDelivery(m, m.receiptId ? receipts.get(m.receiptId) : null);
+      return [m.channel, eff.status, eff.error];
+    });
+  };
+
+  it('SMS delivery receipt (§10A): crqid receipt written, then the delivery report decides what STAFF see (never the rep)', async () => {
     const prev = process.env.DELIVERY_RECEIPTS_ENABLED;
     process.env.DELIVERY_RECEIPTS_ENABLED = 'true';
     try {
       const mobile = nextMobile();
       const res = await submit(rep.r2, '930001', mobile, '10');
+      expect(res).toMatchObject({ deliveryHidden: true }); // the rep never sees it (owner 2026-12-07)
       // WhatsApp: the (mocked) shared sender returned no receipt ⇒ no report; SMS: our own receipt ⇒ waiting for the report.
-      expect(res.messages.map((m) => [m.channel, m.status])).toEqual([
-        ['WHATSAPP', 'SENT_UNTRACKED'],
-        ['SMS', 'SENT'],
+      expect(await staffDelivery(res.redemption.id)).toEqual([
+        ['WHATSAPP', 'SENT_UNTRACKED', null],
+        ['SMS', 'SENT', null],
       ]);
-      expect(res.allSent).toBe(true);
       const sms = await prisma.scratchMessage.findFirstOrThrow({ where: { redemptionId: res.redemption.id, channel: 'SMS' } });
       expect(sms.receiptId).toBeTruthy();
       const receipt = await prisma.messageDeliveryReceipt.findUniqueOrThrow({ where: { id: sms.receiptId! } });
@@ -484,11 +509,11 @@ d(`Scratch redemption × real Postgres (W5) [${MODE ?? 'skipped'}]`, () => {
       const smsCall = sendSmsMock.mock.calls.at(-1)!;
       expect(smsCall[3]).toMatchObject({ crqid: receipt.crqid });
 
-      // The shared MSG91 DLR webhook marks it FAILED ⇒ the rep's list says so, with the reason.
+      // The shared MSG91 DLR webhook marks it FAILED ⇒ the staff read says so, with the reason; the rep's list never does.
       await prisma.messageDeliveryReceipt.update({ where: { id: receipt.id }, data: { status: 'FAILED', failureReason: 'Number blocked by operator' } });
+      expect((await staffDelivery(res.redemption.id)).find((x) => x[0] === 'SMS')).toEqual(['SMS', 'FAILED', 'Not delivered: Number blocked by operator']);
       const mine = await svc.mine(rep.r2, campaignId, { limit: 100 });
-      const row = mine.items.find((i) => i.id === res.redemption.id)!;
-      expect(row.delivery.find((x) => x.channel === 'SMS')).toMatchObject({ status: 'FAILED', error: 'Not delivered: Number blocked by operator', deliveryFailed: true });
+      expect(mine.items.find((i) => i.id === res.redemption.id)!.delivery).toBeNull();
 
       // …and that read PERSISTED it on the scratch row (survives the shared 90-day receipt retention).
       const persisted = await prisma.scratchMessage.findUniqueOrThrow({ where: { id: sms.id } });
@@ -499,19 +524,13 @@ d(`Scratch redemption × real Postgres (W5) [${MODE ?? 'skipped'}]`, () => {
       // persistDeliveryFailures, lines 158–166; called from ScratchRedeemService.receiptsOf), and effectiveDelivery then
       // reads the persisted FAILED without consulting the receipt (scratch-delivery-status.ts lines 91–95).
       await prisma.messageDeliveryReceipt.update({ where: { id: receipt.id }, data: { status: 'DELIVERED', failureReason: null } });
-      const again = (await svc.mine(rep.r2, campaignId, { limit: 100 })).items.find((i) => i.id === res.redemption.id)!;
-      expect(again.delivery.find((x) => x.channel === 'SMS')).toMatchObject({
-        status: 'FAILED',
-        error: 'Not delivered: Number blocked by operator',
-        deliveryFailed: true,
-      });
+      expect((await staffDelivery(res.redemption.id)).find((x) => x[0] === 'SMS')).toEqual(['SMS', 'FAILED', 'Not delivered: Number blocked by operator']);
 
       // A receipt that is DELIVERED from the start (never FAILED) does read "Delivered".
       const res2 = await submit(rep.r2, '930002', nextMobile(), '10');
       const sms2 = await prisma.scratchMessage.findFirstOrThrow({ where: { redemptionId: res2.redemption.id, channel: 'SMS' } });
       await prisma.messageDeliveryReceipt.update({ where: { id: sms2.receiptId! }, data: { status: 'DELIVERED', failureReason: null } });
-      const ok = (await svc.mine(rep.r2, campaignId, { limit: 100 })).items.find((i) => i.id === res2.redemption.id)!;
-      expect(ok.delivery.find((x) => x.channel === 'SMS')).toMatchObject({ status: 'DELIVERED', deliveryFailed: false });
+      expect((await staffDelivery(res2.redemption.id)).find((x) => x[0] === 'SMS')).toEqual(['SMS', 'DELIVERED', null]);
     } finally {
       if (prev === undefined) delete process.env.DELIVERY_RECEIPTS_ENABLED;
       else process.env.DELIVERY_RECEIPTS_ENABLED = prev;

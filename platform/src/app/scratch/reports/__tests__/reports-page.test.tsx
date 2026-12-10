@@ -21,7 +21,7 @@ import { ScratchMeContext, type ScratchMe } from '@/lib/scratch/me';
 const campaign = { id: 'camp1', name: 'Diwali', code: 'DIW', startsAt: '', endsAt: '', liveState: 'LIVE' as const, live: true, closedReason: null, clubs: [{ id: 'club1', name: 'Gold', sortOrder: 1 }] };
 const meOf = (over: Partial<ScratchMe>): ScratchMe => ({
   role: 'SALES_STATE_HEAD', kind: 'SALES', readOnly: false, seesAmounts: false, canExport: true, sales: null, campaigns: [campaign],
-  nav: { dashboard: true, allocate: true, redeem: true, transactions: true, setup: false, unclaimed: true, reports: true },
+  nav: { dashboard: true, allocate: true, redeem: true, transactions: true, setup: false, unclaimed: true, reports: true, approvals: false, cardHistory: true },
   ...over,
 });
 const page = (me: ScratchMe) => (

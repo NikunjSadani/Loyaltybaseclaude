@@ -12,7 +12,9 @@
  * (fail closed, as in the admin / sales layouts).
  *
  * Nav (scratch-nav.ts): Home (the tile landing page) + Summary (the figures dashboard) + Transactions for all; Allocate
- * for SALES / HO / GIFSY; Redeem for SALES; Setup for GIFSY_ADMIN. MIS_USER is read-only (OQ-10) — no action screens.
+ * for SALES / HO / GIFSY; Redeem for SALES; Setup for GIFSY_ADMIN. MIS_USER is read-only (OQ-10) — no action screens —
+ * except Approvals when head office allowed that MIS user to approve (owner 2026-12-07; /me `nav.approvals`, hidden
+ * on the failed-/me fallback). The role label comes from lib/scratch/me.ts scratchRoleLabel (one label everywhere).
  * Phase 1b entries (Approvals, Payments, Reports, Unclaimed) are added with their pages.
  * WP-W7: once the module is on, the shell loads GET /api/scratch/me and keeps only the items it says apply (e.g. no
  * Allocate for a rep with nobody below them). The menu stays empty until /me answers (no flash of a wrong item); if
@@ -47,18 +49,13 @@ import { PORTAL_ROLES, getAssumedBrand, getRoleHome, getStoredUser, logout } fro
 import { useClientConfig } from '@/lib/platform/client-config-context';
 import { appDisplayName } from '@/lib/platform/app-display-name';
 import { useScratchLanding, ScratchLandingFailed } from '@/lib/scratch-landing';
-import { filterNavByMe, ScratchMeContext, useLoadScratchMe } from '@/lib/scratch/me';
-import { mobileNavSplit, SCRATCH_NAV as NAV, SCRATCH_SALES_ROLES as SALES_ROLES } from './scratch-nav';
+import { filterNavByMe, ScratchMeContext, scratchRoleLabel, useLoadScratchMe } from '@/lib/scratch/me';
+import { mobileNavSplit, SCRATCH_NAV as NAV } from './scratch-nav';
 import { ScratchMoreNavContext } from './_components/scratch-more-nav';
 import { ScratchCampaignSwitch, ScratchHeaderCampaignContext } from './_components/scratch-campaign-switch';
 // D24 restyle — the old app's look, scoped to the `.scratch-theme` wrapper below (see the file header).
 import './scratch-theme.css';
 
-const ROLE_LABEL: Record<string, string> = {
-  CLIENT_ADMIN: 'Head office',
-  MIS_USER: 'MIS (view only)',
-  GIFSY_ADMIN: 'Gifsy admin',
-};
 
 export default function ScratchLayout({ children }: { children: React.ReactNode }) {
   return (
@@ -90,7 +87,8 @@ function ScratchShell({ children }: { children: React.ReactNode }) {
   const me = useLoadScratchMe(portalOpen);
   const roleNav = NAV.filter((n) => n.roles === 'all' || n.roles.includes(role));
   // /me pending → no menu yet; /me failed → the role menu (with the banner below); /me ready → only what applies.
-  const navItems = !portalOpen || !role || me.status === 'loading' ? [] : filterNavByMe(roleNav, me.status === 'ready' ? me.me : null);
+  // (A grant-only item — Approvals for an MIS user — stays hidden on the failed-/me fallback: filterNavByMe's role arg.)
+  const navItems = !portalOpen || !role || me.status === 'loading' ? [] : filterNavByMe(roleNav, me.status === 'ready' ? me.me : null, role);
   const nav: NavItem[] = navItems.map(({ href, label, icon }) => ({ href, label, icon }));
   // Phone bar: at most 5 entries — the role's 4 most-used + "More" (/scratch/more lists the rest). Desktop: everything.
   const mobile = mobileNavSplit(nav, role);
@@ -98,7 +96,8 @@ function ScratchShell({ children }: { children: React.ReactNode }) {
   // The header campaign switch — only once the portal is open and /me has answered.
   const headerCampaigns = portalOpen && me.status === 'ready' ? me.me.campaigns : null;
 
-  const roleLabel = ROLE_LABEL[role] ?? (SALES_ROLES.includes(role) ? 'Sales' : '');
+  // One shared label (lib/scratch/me.ts): an MIS user head office allowed to approve shows "MIS (view + approvals)".
+  const roleLabel = scratchRoleLabel(role, me.status === 'ready' ? me.me : null);
 
   let body: React.ReactNode;
   if (landing.status === 'failed') {

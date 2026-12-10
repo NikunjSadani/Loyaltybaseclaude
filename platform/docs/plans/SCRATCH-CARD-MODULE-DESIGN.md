@@ -1001,6 +1001,78 @@ there (as for any register void).
 
 ---
 
+### 6A.7 "Outlet beats + ISR mapping" — no-ID outlets and the 194R register (owner 2026-12-08; Pladis; switch `features.scratchOutletMapping`)
+
+Only for clients with the switch ON; every other client is unchanged (no extra read, no NOID keys).
+
+- **Record now.** A rep-added outlet with no Outlet ID is recorded in Off-portal payments under its internal reference
+  `NOID-<ScratchOutlet.id>` (not on the portal, no PAN) so its 194R is never missed (`off-portal-recorder.service.ts`).
+- **Carry over** (`scratch/tds/scratch-tds-carry-over.ts`) — when head office gives the outlet its real ID (outlet-list
+  upload "New outlet ref"), or Gifsy marks it "same shop as X", its register rows + payee move to that ID in the SAME
+  transaction (register lock; batched across the upload), one audit row per outlet with a full before-snapshot (rows,
+  payee, actor role / assumed):
+  - rows dated in the **current (open) financial year** are re-checked against the portal: on-portal, portal PAN,
+    `panNumber = filePan ?? portalPan`, the register's PAN / payee flags and NAME_DIFFERS recomputed as its upload does;
+  - rows of an **earlier financial year** are only re-keyed — their PAN / on-portal stay as recorded (that year's 194R
+    is already worked out / filed and is **not** redone);
+  - on every moved row the flags that described the OLD key's payments (DUPLICATE, POSSIBLE_DUPLICATE, PAID_ON_PORTAL,
+    PORTAL_UNPAID) are dropped (they are kept in the audit snapshot);
+  - no amount, section, method, date, UTR, void or TDS deduction is ever written; rows whose TDS method was already set
+    (TDS worked out / deposited) are counted and shown loudly ("N rows (₹X) already had TDS worked out") — their past
+    TDS is not recomputed; from now on they count under the linked PAN for every LATER calculation;
+  - the portal ID matching 2+ portal outlets (codes differing only in case) ⇒ no PAN is linked, the NOID payee is kept,
+    and the result says so in red.
+- **Undo** (Gifsy, "Undo wrong ID" / "Undo same shop", reason required): reverses the latest carry-over from its snapshot,
+  putting back exactly the fields the move wrote (key, code, flags; PAN / on-portal only on rows the move re-checked) —
+  rows whose PAN was hand-fixed since are listed. Rows recorded since for that outlet move back to NOID; **later rows of a
+  CLOSED financial year keep the PAN the wrong ID gave them** (the closed-year rule applies to undo too, owner
+  2026-12-08) — they are listed loudly ("N last-year rows keep the PAN the wrong ID gave — correct a filed return
+  manually if needed"). The payee under the ID is touched only when the move put OUR payee there (or the recorder created
+  it for this outlet afterwards with exactly this outlet's details); the new outlet's payee is always re-created from the
+  move's snapshot, never from the live payee — a payee changed since (e.g. the real shop's register upload) is left alone
+  and said loudly. Rows left under the ID are reported. Refused while other new outlets are marked "same shop" as this
+  outlet (undo theirs first).
+- **Register upload guard.** An Off-portal payments upload row on an old `NOID-<id>` whose outlet now has its real ID
+  (or is "same shop") is refused with the ID to use.
+- **Quarterly returns.** The carry-over / undo result lists the financial years and quarters affected. A move touching an
+  already-filed quarter changes only the payee / PAN linkage in the register — a correction return for that quarter, if
+  needed, is a manual accounting step outside the platform.
+
+### 6A.8 TDS method for scratch prizes — handed to a CENTRAL TDS system (owner 2026-12-08)
+
+**Owner decision (2026-12-08):** the TDS method (Deduct / Gross-up) for scratch prizes is **not** decided inside the
+scratch module. A scratch prize is an **incentive, in addition to the client's other benefit types**, and TDS should be
+**one central system** that applies the client's selection across every benefit type (loyalty incentives, cash
+redemptions, gifts, visibility, off-portal payments, scratch prizes) — not a scratch-only rule. That work is handed to
+the TDS work stream (another session). The Phase 2 item "Apply client TDS method" is therefore **closed here** and
+tracked there.
+
+**State today (unchanged, prod-safe — nothing blocks Pladis go-live):**
+- Each PAID prize is written to the off-portal payments register (§6A.1–6A.3) with `tdsMethodology = NULL`
+  ("TDS method not yet recorded"); the DB CHECK `off_portal_payments_method_pending_scope` allows NULL only for
+  194R · INCENTIVE · CASH. The 194C report fails closed if one ever appears (`api/src/tds/tds.service.ts` ~1139).
+- The prize counts in the 194R base and ₹20,000/FY threshold as **cash** (`api/src/tds/tds-194r.shared.ts` ~580–596,
+  `methodPending` on the item). `liability194R` never reads a row's method, so the TDS shown is the **client-borne
+  gross-up** figure (10/90 with PAN, 20/80 without) — the 194R report row says so in a note
+  (`tds.service.ts` ~716–730). The outlet is always paid the **full** prize.
+- No-ID outlets are recorded under `NOID-<id>` and carried over when the ID is assigned (§6A.7).
+
+**How the loyalty portal decides today (for the central design):** the Gifsy TDS settings screen holds a per-client
+`tdsPolicy` (section + methodology), but it governs **visibility payouts only**. Incentive cash, cash redemptions and
+gifts are **always GROSS_UP under 194R** (owner 2026-11-18, rule 12) — see `off-portal-payments.service.ts` ~700
+(`INCENTIVE || GIFT ⇒ GROSS_UP, else policy.methodology`) and `tds-methodology.helper.ts` `deriveFrozenSection`.
+
+**What the central TDS design must settle for scratch prizes (questions to put to the owner there):**
+1. Is the method chosen per client once, or per benefit type (incentive / scratch / visibility / gifts)?
+2. If Deduct applies to scratch prizes: the TDS comes off the prize only once the outlet crosses ₹20,000 in the FY
+   for that client; the scratch payout export (`api/src/scratch/payouts/*`) must carry the **net** amount; the
+   AMOUNT_REVEALED / CREDITED WhatsApp messages and the outlet page would show prize, TDS and net (template
+   variables in `api/src/scratch/scratch.types.ts` `SCRATCH_TEMPLATE_TOKENS` have no TDS/net value today); the
+   bank-result import's amount checks (`payouts/*.rules.ts`) compare against the net.
+3. FY of a prize = the bank-file date (owner rule 19) — scratch payout files follow the same rule?
+4. Backfill: existing pending (NULL) register rows get the method the central system decides (staging has some;
+   production has none until Pladis goes live).
+
 ## 7. Frontend
 
 Next.js here is v16 with breaking changes (`platform/AGENTS.md`): every FE lane reads the relevant guide in
@@ -1383,7 +1455,7 @@ resolved by a decision or a design fix.
    the fix is to add the missing ZNM in the Employee Hierarchy.
 7. **[OPEN] Public rate limiting:** IP throttling ineffective behind the rewrite; 128-bit tokens + per-token
    counters. A token-keyed throttle is ⚠️P, not approved.
-8. **[ACCEPTED — D22′] Menus-only hiding:** scratch-only staff can still call other modules' APIs of their own
+8. **[CLOSED 2026-12-09 — server-side ScratchOnlyGuard built (⚠️P, owner-approved); see plan §4 Phase 2] Was: menus-only hiding:** scratch-only staff can still call other modules' APIs of their own
    tenant by URL until the Phase-2 guard. Applies to MIS too.
 9. **[ACCEPTED — D21′/D25-3] OtpPurpose enum migration:** additive, isolated, irreversible; ships in the shared
    prod release.

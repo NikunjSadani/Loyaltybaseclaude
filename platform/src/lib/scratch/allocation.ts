@@ -2,6 +2,7 @@
  * Scratch cards — allocate / retrieve (WP-W4): client types, fetch helpers and pure view helpers for
  *   GET  /api/scratch/allocation/campaigns                          campaign picker (reader roles)
  *   GET  /api/scratch/campaigns/:campaignId/team                    balances per club + team + removed holders (M3)
+ *                                                                   + removed people placed in the tree (`removedPeople`)
  *   GET  /api/scratch/campaigns/:campaignId/removed-holders         M3 tile ("Cards held by removed users: N")
  *   POST /api/scratch/campaigns/:campaignId/allocations             {idempotencyKey, clubId, toSalesUserId, count}
  *   GET  /api/scratch/campaigns/:campaignId/retrievals/preview      which levels drop (OQ-2′ / OQ-13) — read-only
@@ -41,9 +42,32 @@ export interface ScratchTeamView {
   actor: { kind: 'SALES' | 'POOL' | 'READ'; canMove: boolean; me: ScratchTeamPerson | null };
   /** Pool operators + MIS only: clubId → { inPool, allocatedFromPool } */
   pool: Record<string, { inPool: number; allocatedFromPool: number }> | null;
+  /** Live people in scope (never removed, never the viewer). */
   members: ScratchTeamPerson[];
+  /** Removed people in scope who still hold cards (M3). */
   removedHolders: ScratchTeamPerson[];
+  /**
+   * Removed people the tree needs (server 2026-12-07+): removed holders, removed people with any redemption in the
+   * campaign (so a parent's Redeemed = Σ its visible children), PLUS removed managers on the reporting chain
+   * between a listed person and the viewer / the top — with full balances INCLUDING `teamRedeemed`. A superset of
+   * `removedHolders`; only ever people inside the viewer's own scope. Absent from an older server (then removed rows
+   * carry own redemptions only — see `hasRemovedTeamFigures`).
+   */
+  removedPeople?: ScratchTeamPerson[];
   removedHeldTotal: number;
+}
+
+/** The server sent `removedPeople` ⇒ every removed person carries a real `teamRedeemed` and removed managers are known. */
+export function hasRemovedTeamFigures(view: Pick<ScratchTeamView, 'removedPeople'>): boolean {
+  return Array.isArray(view.removedPeople);
+}
+
+/** Every removed person the view knows about (removedPeople ∪ removedHolders), each once. */
+export function removedPeopleOf(view: Pick<ScratchTeamView, 'removedPeople' | 'removedHolders'>): ScratchTeamPerson[] {
+  const out = new Map<string, ScratchTeamPerson>();
+  for (const p of view.removedPeople ?? []) out.set(p.id, p);
+  for (const p of view.removedHolders ?? []) if (!out.has(p.id)) out.set(p.id, p);
+  return [...out.values()];
 }
 
 export interface ScratchAllocationCampaign {
@@ -182,4 +206,178 @@ export function countProblem(raw: string, max: number): string | null {
   if (n > 10_000) return 'At most 10,000 cards can be moved in one go.';
   if (n > max) return `Only ${max} card${max === 1 ? '' : 's'} available.`;
   return null;
+}
+
+// ── Bulk allocation from the pool by Excel (owner 2026-12-07; background run 2026-12-08) ────────────
+//   GET  /api/scratch/campaigns/:id/bulk-allocations/template.xlsx
+//   POST /api/scratch/campaigns/:id/bulk-allocations/preview                    (file)       nothing moves
+//   POST /api/scratch/campaigns/:id/bulk-allocations/preview/not-applied.xlsx   (file)       every rejected row
+//   POST /api/scratch/campaigns/:id/bulk-allocations/confirm                    {previewId, fileSha256, acceptRepeatToken?} → 202 background run
+//   GET  /api/scratch/campaigns/:id/bulk-allocations/runs/latest                the campaign's latest run (or null)
+//   GET  /api/scratch/campaigns/:id/bulk-allocations/runs/:runId                live progress (poll)
+// Pool operators only (CLIENT_ADMIN / assumed GIFSY_ADMIN). The full result is on Downloads. Rows already allocated by
+// the same file are never allocated twice; allocating the same file AGAIN needs the preview's explicit token.
+
+export interface BulkClubTotal {
+  clubId: string;
+  clubName: string;
+  requested: number;
+  inPool: number;
+  short: number;
+}
+
+export interface BulkRow {
+  rowNumber: number;
+  employeeCode: string;
+  employeeName: string | null;
+  clubName: string;
+  count: number | null;
+}
+
+export interface BulkAllocationPreview {
+  campaign: { id: string; code: string; name: string; live: boolean };
+  previewId: string;
+  previewValidMinutes: number;
+  fileName: string;
+  fileSha256: string;
+  rowsInFile: number;
+  blankRows: number;
+  counts: { ok: number; rejected: number; warnings: number; cards: number; toAllocate: number; alreadyDone: number };
+  clubTotals: BulkClubTotal[];
+  canConfirm: boolean;
+  blockers: string[];
+  earlierRunsWarning: string | null;
+  /**
+   * Owner 2026-12-08 ("only warn"): rows to allocate whose person + club ALREADY received cards from any bulk file in this
+   * campaign. They are still allocated if confirmed — the screen lists them loudly and repeats the count in the dialog.
+   */
+  priorBulk: {
+    rows: (BulkRow & { cardsBefore: number; lastAt: string; lastBy: string | null })[];
+    total: number;
+    truncated: boolean;
+    cards: number;
+  };
+  priorBulkWarning: string | null;
+  /** Present when this file was allocated before: allocating it AGAIN on purpose needs `token`. */
+  repeat: { token: string; clubTotals: BulkClubTotal[]; canConfirm: boolean; blockers: string[]; cards: number } | null;
+  toApply: BulkRow[];
+  toApplyTotal: number;
+  toApplyTruncated: boolean;
+  rejected: (BulkRow & { reason: string | null })[];
+  rejectedTotal: number;
+  rejectedTruncated: boolean;
+  warnings: { rowNumber: number; employeeCode: string; warning: string }[];
+  warningsTotal: number;
+  warningsTruncated: boolean;
+}
+
+export interface BulkAllocationQueued {
+  runId: string;
+  exportRequestId: string;
+  rowsToAllocate: number;
+  background: true;
+  message: string;
+}
+
+export type BulkRunState = 'QUEUED' | 'RUNNING' | 'DONE' | 'STOPPED' | 'NOT_STARTED';
+
+export interface BulkAllocationRun {
+  runId: string;
+  fileName: string;
+  confirmedAt: string;
+  /** Who confirmed it (null when unknown) and whether that was the signed-in user — the result is on THEIR Downloads. */
+  confirmedBy: string | null;
+  mine: boolean;
+  state: BulkRunState;
+  interrupted: boolean;
+  repeat: boolean;
+  rowsToAllocate: number;
+  rowsDone: number;
+  allocatedNow: number;
+  cardsAllocatedNow: number;
+  alreadyDone: number;
+  notAppliedTotal: number;
+  notApplied: (BulkRow & { reason: string })[];
+  byClub: { clubId: string; clubName: string; cards: number; rows: number }[];
+  stoppedReason: string | null;
+  error: string | null;
+  exportRequestId: string | null;
+  downloadReady: boolean;
+}
+
+export type BlobResult = FundResult<{ blob: Blob; fileName: string }>;
+
+async function failureText(res: Response): Promise<string> {
+  try {
+    const b = (await res.json()) as { error?: unknown; message?: unknown } | null;
+    const raw = b?.error ?? b?.message;
+    if (typeof raw === 'string' && raw.trim()) return raw;
+    if (Array.isArray(raw)) return raw.join(', ');
+    if (raw && typeof raw === 'object' && typeof (raw as { message?: unknown }).message === 'string') return (raw as { message: string }).message;
+  } catch {
+    /* not JSON */
+  }
+  if (res.status === 403) return "You don't have permission to download this.";
+  return `The download failed (error ${res.status}). Please try again.`;
+}
+
+/** A server-built file as a Blob + its name, or the server's reason (never an error page saved as a file). */
+async function blobOf(url: string, init: RequestInit | undefined, fallback: string): Promise<BlobResult> {
+  let res: Response;
+  try {
+    res = await (init ? fetch(url, init) : fetch(url));
+  } catch {
+    return { ok: false, message: "Couldn't reach the server. Check your connection and try again." };
+  }
+  const type = res.headers?.get?.('content-type') ?? '';
+  if (!res.ok || type.includes('application/json')) return { ok: false, status: res.status, message: await failureText(res) };
+  const cd = res.headers?.get?.('content-disposition') ?? '';
+  const m = /filename="?([^";]+)"?/i.exec(cd);
+  return { ok: true, data: { blob: await res.blob(), fileName: m?.[1] ?? fallback } };
+}
+
+const B = (campaignId: string) => `${C(campaignId)}/bulk-allocations`;
+const withFile = (file: File): RequestInit => {
+  const form = new FormData();
+  form.append('file', file);
+  return { method: 'POST', body: form };
+};
+
+export const scratchBulkAllocationApi = {
+  template: (campaignId: string): Promise<BlobResult> => blobOf(`${B(campaignId)}/template.xlsx`, undefined, 'scratch-bulk-allocation-template.xlsx'),
+  preview: (campaignId: string, file: File) => call<BulkAllocationPreview>(`${B(campaignId)}/preview`, withFile(file)),
+  previewRejectedXlsx: (campaignId: string, file: File): Promise<BlobResult> =>
+    blobOf(`${B(campaignId)}/preview/not-applied.xlsx`, withFile(file), 'scratch-bulk-allocation-rejected.xlsx'),
+  confirm: (campaignId: string, body: { previewId: string; fileSha256: string; acceptRepeatToken?: string }) =>
+    call<BulkAllocationQueued>(`${B(campaignId)}/confirm`, post(body)),
+  latest: (campaignId: string) => call<{ run: BulkAllocationRun | null }>(`${B(campaignId)}/runs/latest`),
+  run: (campaignId: string, runId: string) => call<BulkAllocationRun>(`${B(campaignId)}/runs/${id(runId)}`),
+};
+
+/** Client-side file check before upload — the server re-checks everything (10 MiB = the server's multer limit). */
+export function bulkFileProblem(file: File | null): string | null {
+  if (!file) return 'Choose the filled-in Excel file first.';
+  if (!/\.xlsx$/i.test(file.name)) return 'Upload the Excel file (.xlsx) made from the template.';
+  if (file.size > 10 * 1024 * 1024) return 'The file is too large — the limit is 10 MB.';
+  return null;
+}
+
+export type ConfirmFailureKind = 'EXPIRED' | 'RUNNING' | 'SHORTAGE' | 'CLOSED' | 'CHANGED' | 'NETWORK' | 'OTHER';
+
+/** S8: what a failed confirm means for the screen — the copy and whether the preview must be redone. */
+export function confirmFailure(r: { status?: number; message: string }): { kind: ConfirmFailureKind; message: string; clearPreview: boolean } {
+  const m = r.message;
+  if (r.status === undefined || r.status === 0 || r.status >= 500) {
+    return {
+      kind: 'NETWORK',
+      message: `${m} Check the progress below or on Downloads before trying again — a run that started is never doubled (rows already allocated are skipped).`,
+      clearPreview: false,
+    };
+  }
+  if (/more than an hour old|not previewed here|Preview the file again before confirming/i.test(m)) return { kind: 'EXPIRED', message: `${m}`, clearPreview: true };
+  if (/in progress|interrupted and may still resume/i.test(m)) return { kind: 'RUNNING', message: m, clearPreview: false };
+  if (/short by/i.test(m)) return { kind: 'SHORTAGE', message: m, clearPreview: true };
+  if (/closed/i.test(m)) return { kind: 'CLOSED', message: m, clearPreview: true };
+  if (/since your preview|already allocated by an earlier run/i.test(m)) return { kind: 'CHANGED', message: m, clearPreview: true };
+  return { kind: 'OTHER', message: m, clearPreview: false };
 }

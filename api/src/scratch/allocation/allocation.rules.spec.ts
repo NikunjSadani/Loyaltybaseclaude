@@ -7,7 +7,9 @@ import {
   planRetrieval,
   POOL_KEY,
   retrievalOrder,
+  teamRedeemedTotals,
 } from './allocation.rules';
+import { descendantSalesUserIds, SalesUserEdge } from '../../sales/sales-hierarchy-access.helper';
 
 // N (NSM) → Z (ZNM) → A (ASM) → S (SO) → X (XSR); plus a second SO branch S2 → X2.
 const edges = () => [
@@ -311,5 +313,104 @@ describe('computeBalances', () => {
     expect(b.get('A')!.get('c1')).toMatchObject({ selfRedeemed: 1, teamRedeemed: 5 });
     expect(b.get('S')!.get('c1')).toMatchObject({ teamRedeemed: 2 });
     expect(b.get('X2')!.get('c1')).toMatchObject({ selfRedeemed: 3, teamRedeemed: 0 });
+  });
+});
+
+describe('teamRedeemedTotals — one bottom-up pass (2026-12-07), identical to the per-user downline walk', () => {
+  type Red = { salesUserId: string; clubId: string; count: number };
+  /** The OLD per-user algorithm, kept here as the reference. */
+  function reference(edgesIn: SalesUserEdge[], redeemed: Red[], users: string[]) {
+    const out = new Map<string, Map<string, number>>();
+    for (const u of users) {
+      const below = descendantSalesUserIds(u, edgesIn, { includeDeleted: true });
+      below.delete(u);
+      for (const r of redeemed) {
+        if (!below.has(r.salesUserId)) continue;
+        let m = out.get(u);
+        if (!m) out.set(u, (m = new Map()));
+        m.set(r.clubId, (m.get(r.clubId) ?? 0) + r.count);
+      }
+    }
+    return out;
+  }
+  /** Deterministic PRNG so a failure is reproducible. */
+  function rng(seed: number) {
+    let x = seed >>> 0;
+    return () => ((x = (x * 1664525 + 1013904223) >>> 0) / 2 ** 32);
+  }
+  function randomCase(seed: number, n: number, opts: { loops: boolean }) {
+    const r = rng(seed);
+    const e: SalesUserEdge[] = [];
+    for (let i = 0; i < n; i++) {
+      // Mostly a forest (manager = an earlier person); some dangling managers, some removed people (removed chains).
+      let mgr: string | null = i === 0 || r() < 0.05 ? null : `p${Math.floor(r() * i)}`;
+      if (r() < 0.02) mgr = `ghost${Math.floor(r() * 3)}`;
+      e.push({ id: `p${i}`, reportingToId: mgr, deletedAt: r() < 0.25 ? new Date() : null, isActive: true });
+    }
+    if (opts.loops) {
+      // A 3-loop with a subtree hanging off it, a self-loop, and a 2-loop.
+      e.push({ id: 'L1', reportingToId: 'L3', deletedAt: null }, { id: 'L2', reportingToId: 'L1', deletedAt: new Date() }, { id: 'L3', reportingToId: 'L2', deletedAt: null });
+      e.push({ id: 'H1', reportingToId: 'L2', deletedAt: null }, { id: 'H2', reportingToId: 'H1', deletedAt: null });
+      e.push({ id: 'SELF', reportingToId: 'SELF', deletedAt: null }, { id: 'SK', reportingToId: 'SELF', deletedAt: null });
+      e.push({ id: 'T1', reportingToId: 'T2', deletedAt: null }, { id: 'T2', reportingToId: 'T1', deletedAt: null });
+    }
+    const ids = e.map((x) => x.id);
+    const red: Red[] = [];
+    for (let k = 0; k < n * 2; k++) red.push({ salesUserId: r() < 0.03 ? 'stranger' : ids[Math.floor(r() * ids.length)], clubId: r() < 0.5 ? 'g' : 's', count: Math.floor(r() * 4) });
+    if (opts.loops) for (const id of ['L1', 'L2', 'L3', 'H1', 'H2', 'SELF', 'SK', 'T1', 'T2']) red.push({ salesUserId: id, clubId: 'g', count: 1 + ids.indexOf(id) });
+    return { e, red, users: [...ids, 'ghost0', 'ghost1', 'ghost2', 'nobody'] };
+  }
+  const asObj = (m: Map<string, Map<string, number>>) => Object.fromEntries([...m].map(([k, v]) => [k, Object.fromEntries(v)]));
+
+  it.each([1, 2, 3, 4, 5, 6, 7, 8])('random tree seed %i (removed chains, dangling managers): same as the walk', (seed) => {
+    const { e, red, users } = randomCase(seed, 300, { loops: false });
+    const ref = reference(e, red, users);
+    const got = teamRedeemedTotals(e, red);
+    expect(asObj(new Map(users.filter((u) => got.has(u)).map((u) => [u, got.get(u)!])))).toEqual(asObj(ref));
+  });
+
+  it.each([11, 12, 13])('random tree + reporting loops seed %i: same as the walk; a loop member counts each person once', (seed) => {
+    const { e, red, users } = randomCase(seed, 200, { loops: true });
+    const ref = reference(e, red, users);
+    const got = teamRedeemedTotals(e, red);
+    expect(asObj(new Map(users.filter((u) => got.has(u)).map((u) => [u, got.get(u)!])))).toEqual(asObj(ref));
+  });
+
+  it('loops by hand: everyone in a loop gets the group total minus own — never double counted', () => {
+    const e: SalesUserEdge[] = [
+      { id: 'a', reportingToId: 'b' },
+      { id: 'b', reportingToId: 'a' },
+      { id: 'c', reportingToId: 'a' },
+      { id: 's', reportingToId: 's' },
+    ];
+    const red = [
+      { salesUserId: 'a', clubId: 'g', count: 1 },
+      { salesUserId: 'b', clubId: 'g', count: 10 },
+      { salesUserId: 'c', clubId: 'g', count: 100 },
+      { salesUserId: 's', clubId: 'g', count: 5 },
+    ];
+    const t = teamRedeemedTotals(e, red);
+    expect(t.get('a')!.get('g')).toBe(110);
+    expect(t.get('b')!.get('g')).toBe(101);
+    expect(t.has('c')).toBe(false);
+    expect(t.has('s')).toBe(false); // a self-loop has nobody below
+  });
+
+  it('perf: 5,000 people + 20,000 redemption rows in well under a second', () => {
+    const r = rng(99);
+    const e: SalesUserEdge[] = [];
+    for (let i = 0; i < 5_000; i++) e.push({ id: `p${i}`, reportingToId: i < 5 ? null : `p${Math.floor(r() * Math.min(i, 1 + i / 2))}`, deletedAt: r() < 0.3 ? new Date() : null });
+    const red = Array.from({ length: 20_000 }, () => ({ salesUserId: `p${Math.floor(r() * 5_000)}`, clubId: ['g', 's', 'b'][Math.floor(r() * 3)], count: 1 }));
+    const t0 = Date.now();
+    const t = teamRedeemedTotals(e, red);
+    const b = computeBalances({ hops: [], held: [], redeemed: red, edges: e, teamFor: e.map((x) => x.id) });
+    const ms = Date.now() - t0;
+    expect(ms).toBeLessThan(1_000);
+    const tops = ['p0', 'p1', 'p2', 'p3', 'p4'];
+    // Every row is somebody's own or below exactly one top (forest): Σ over tops of (own + team) = all rows.
+    const sum = tops.reduce((n, id) => n + [...(t.get(id)?.values() ?? [])].reduce((a, x) => a + x, 0), 0);
+    const own = red.filter((x) => tops.includes(x.salesUserId)).length;
+    expect(sum + own).toBe(20_000);
+    expect(b.size).toBeGreaterThan(4_000);
   });
 });

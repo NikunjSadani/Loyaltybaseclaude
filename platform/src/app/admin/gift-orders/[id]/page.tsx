@@ -311,7 +311,8 @@ function FulfilmentForm({
     }
     setValidationErr(null);
     setSaving(true);
-    const res = await api.patch(`/api/admin/gift-orders/${order.id}/fulfilment`, buildFulfilmentPayload(draft));
+    // `order` = what is stored: an unchanged (or masked) voucher value is never re-sent.
+    const res = await api.patch(`/api/admin/gift-orders/${order.id}/fulfilment`, buildFulfilmentPayload(draft, order));
     setSaving(false);
     if (res.success) {
       onSaved();
@@ -374,6 +375,7 @@ function FulfilmentForm({
         <VoucherFulfilmentFields
           storedCode={order.voucherCode}
           storedPin={order.voucherPin}
+          codeMasked={order.voucherCodeMasked === true}
           fillable={order.voucherFillable === true}
           orderNumber={order.orderNumber}
           draft={draft}
@@ -388,6 +390,7 @@ function FulfilmentForm({
             readOnly
             storedCode={order.voucherCode}
             storedPin={order.voucherPin}
+            codeMasked={order.voucherCodeMasked === true}
             orderNumber={order.orderNumber}
             draft={draft}
             set={set}

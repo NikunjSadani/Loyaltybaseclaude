@@ -117,11 +117,16 @@ describe('normalizeFeatures', () => {
       'catalogueMrpSlash', 'partnerDashboardV2', 'captureBankAtRedemption', 'offerTiles', 'salesImport',
       'wholesalerPayoutInclActivation', 'helpVideos', 'partnerApp',
     ];
-    expect(Object.keys(out).sort()).toEqual([...PRE_SCRATCH_KEYS, 'scratchCards', 'scratchOnly'].sort());
-    expect(out).toMatchObject({ scratchCards: false, scratchOnly: false });
+    // + scratchHideTier ("Hide the tier from reps and outlets", owner 2026-12-07) — OFF unless stored exactly true.
+    // + scratchOutletMapping ("Outlet beats + ISR mapping", owner 2026-12-07) — OFF unless stored exactly true.
+    expect(Object.keys(out).sort()).toEqual([...PRE_SCRATCH_KEYS, 'scratchCards', 'scratchOnly', 'scratchHideTier', 'scratchOutletMapping'].sort());
+    expect(out).toMatchObject({ scratchCards: false, scratchOnly: false, scratchHideTier: false, scratchOutletMapping: false });
+    expect(normalizeFeatures({ ...existing, scratchHideTier: 'true' }).scratchHideTier).toBe(false);
+    expect(normalizeFeatures({ ...existing, scratchOutletMapping: 'true' }).scratchOutletMapping).toBe(false);
+    expect(normalizeFeatures({ ...existing, scratchOutletMapping: true }).scratchOutletMapping).toBe(true);
     // Adding the scratch keys to the blob changes nothing else.
-    const { scratchCards: _a, scratchOnly: _b, ...rest } = normalizeFeatures({ ...existing, scratchCards: true, scratchOnly: true });
-    const { scratchCards: _c, scratchOnly: _d, ...restBefore } = out;
+    const { scratchCards: _a, scratchOnly: _b, scratchHideTier: _e, scratchOutletMapping: _g, ...rest } = normalizeFeatures({ ...existing, scratchCards: true, scratchOnly: true, scratchHideTier: true, scratchOutletMapping: true });
+    const { scratchCards: _c, scratchOnly: _d, scratchHideTier: _f, scratchOutletMapping: _h, ...restBefore } = out;
     expect(rest).toEqual(restBefore);
     // And every existing key still reads the stored value (spot-check across module, behaviour and nested flags).
     expect(out).toMatchObject({ visibilityInvoiceModule: true, captureBankAtRedemption: true, kycGovRegistrationDoc: true });

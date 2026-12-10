@@ -20,7 +20,7 @@ import type { ScratchUnclaimedRow } from '@/lib/scratch/history';
 const campaign = { id: 'camp1', name: 'Diwali', code: 'DIW', startsAt: '', endsAt: '', liveState: 'LIVE' as const, live: true, closedReason: null, clubs: [{ id: 'club1', name: 'Gold', sortOrder: 1 }] };
 const meOf = (over: Partial<ScratchMe>): ScratchMe => ({
   role: 'SALES_SO', kind: 'SALES', readOnly: false, seesAmounts: false, canExport: false, sales: null, campaigns: [campaign],
-  nav: { dashboard: true, allocate: true, redeem: true, transactions: true, setup: false, unclaimed: true, reports: false },
+  nav: { dashboard: true, allocate: true, redeem: true, transactions: true, setup: false, unclaimed: true, reports: false, approvals: false, cardHistory: true },
   ...over,
 });
 const row = (over: Partial<ScratchUnclaimedRow> = {}): ScratchUnclaimedRow => ({
@@ -69,7 +69,7 @@ describe('/scratch/unclaimed', () => {
     render(page(meOf({})));
     const item = await screen.findByTestId('unclaimed-SC-DIW-000001');
     expect(item).toHaveTextContent('WhatsApp: Never sent');
-    expect(item).toHaveTextContent('SMS: Never sent — no message on record');
+    expect(item).toHaveTextContent('SMS: No message with the current link');
     expect(item).toHaveTextContent('Opened');
     expect(item).toHaveTextContent('Waiting 3 days since redeemed');
     expect(item).toHaveTextContent('Managers above: SO: Sam (E-S) › ASM: Ann (E-A)');
@@ -78,27 +78,29 @@ describe('/scratch/unclaimed', () => {
     expect(screen.queryByRole('button', { name: /Download Excel/ })).not.toBeInTheDocument();
   });
 
-  it('filters reach the API (progress limited to the unclaimed stages, delivery problem, team scope)', async () => {
-    render(page(meOf({})));
+  it('filters reach the API (progress limited to the unclaimed stages, delivery problem — HO only)', async () => {
+    render(page(meOf({ role: 'CLIENT_ADMIN', kind: 'HO', seesAmounts: true })));
     await screen.findByTestId('unclaimed-SC-DIW-000001');
     const options = within(screen.getByLabelText('Where the outlet stopped')).getAllByRole('option').map((o) => o.textContent);
     expect(options).toEqual(['Any (not scratched yet)', 'Link sent', 'Opened', 'UPI given']);
     fireEvent.change(screen.getByLabelText('Where the outlet stopped'), { target: { value: 'UPI_CAPTURED' } });
     fireEvent.click(screen.getByLabelText('Link not delivered only'));
     fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }));
-    await waitFor(() => expect(fetchMock.mock.calls.map((c) => c[0]).some((u: string) => u.includes('progress=UPI_CAPTURED') && u.includes('delivery=problem') && u.includes('scope=team'))).toBe(true));
+    await waitFor(() => expect(fetchMock.mock.calls.map((c) => c[0]).some((u: string) => u.includes('progress=UPI_CAPTURED') && u.includes('delivery=problem') && u.includes('scope=all'))).toBe(true));
   });
 
-  it('Resend asks first (old link stops), then shows the per-channel outcome', async () => {
+  it('Resend asks first (channel, mobile, old link stops), then shows the per-channel outcome', async () => {
     render(page(meOf({})));
     const item = await screen.findByTestId('unclaimed-SC-DIW-000001');
-    fireEvent.click(within(item).getByRole('button', { name: /Send a new link/ }));
+    fireEvent.click(within(item).getByRole('button', { name: 'Resend on both' }));
     const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent('Send a new link on WhatsApp and SMS?');
+    expect(dialog).toHaveTextContent('A new link goes on WhatsApp and SMS.');
     expect(dialog).toHaveTextContent("The outlet's current link stops working");
     fireEvent.click(within(dialog).getByRole('button', { name: 'Send new link' }));
     await waitFor(() => expect(item).toHaveTextContent('The new link went out on some channels only. The old link no longer works.'));
     expect(item).toHaveTextContent('SMS: Failed — DLT refused');
-    expect(fetchMock).toHaveBeenCalledWith('/api/scratch/redemptions/r1/resend', expect.objectContaining({ method: 'POST' }));
+    expect(fetchMock).toHaveBeenCalledWith('/api/scratch/redemptions/r1/resend', expect.objectContaining({ method: 'POST', body: JSON.stringify({ channels: ['WHATSAPP', 'SMS'] }) }));
   });
 
   it('MIS: view only — no Send-a-new-link button, the server reason is shown', async () => {
@@ -130,7 +132,7 @@ describe('/scratch/unclaimed', () => {
       }
       return json({ campaign, scope: 'team', seesAmounts: false, canExport: false, readOnly: false, total: 2, items: [row({ id: 'new', ref: 'SC-NEW' })], nextCursor: 'new' });
     });
-    render(page(meOf({})));
+    render(page(meOf({ role: 'CLIENT_ADMIN', kind: 'HO', seesAmounts: true })));
     fireEvent.click(screen.getByLabelText('Link not delivered only'));
     fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }));
     expect(await screen.findByTestId('unclaimed-SC-NEW')).toBeInTheDocument();
@@ -145,18 +147,48 @@ describe('/scratch/unclaimed', () => {
   it('a resend does not reset "waiting" days (counted from the redemption)', async () => {
     render(page(meOf({})));
     const item = await screen.findByTestId('unclaimed-SC-DIW-000001');
-    fireEvent.click(within(item).getByRole('button', { name: /Send a new link/ }));
+    fireEvent.click(within(item).getByRole('button', { name: 'Resend on both' }));
     fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Send new link' }));
     await waitFor(() => expect(item).toHaveTextContent('link sent 2 times'));
     expect(item).toHaveTextContent('Waiting 3 days since redeemed');
   });
 });
 describe('/scratch/unclaimed — UI defect fixes', () => {
-  it('the row action says "Send a new link" (same words as Redeem / Transactions) — never "Resend link"', async () => {
+  it('the row action is the "Send a new link" group with a channel choice (same as Redeem / Transactions)', async () => {
     render(page(meOf({})));
     const item = await screen.findByTestId('unclaimed-SC-DIW-000001');
-    expect(within(item).getByRole('button', { name: /Send a new link/ })).toBeInTheDocument();
+    const group = within(item).getByRole('group', { name: 'Send a new link' });
+    expect(within(group).getAllByRole('button').map((b) => b.textContent)).toEqual(['Resend on WhatsApp', 'Resend by SMS', 'Resend on both']);
     expect(within(item).queryByRole('button', { name: /Resend link/ })).not.toBeInTheDocument();
+  });
+
+  it('"Resend by SMS": the confirm says the WhatsApp link stops too; channels=[SMS] is sent; WhatsApp then shows no current message', async () => {
+    const base = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) =>
+      url.includes('/resend') && init?.method === 'POST'
+        ? json({ allSent: true, anySent: true, failures: [], messages: [{ channel: 'SMS', status: 'SENT', error: null }] })
+        : base(url, init),
+    );
+    render(page(meOf({})));
+    const item = await screen.findByTestId('unclaimed-SC-DIW-000001');
+    fireEvent.click(within(item).getByRole('button', { name: 'Resend by SMS' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent('Send a new link by SMS?');
+    expect(dialog).toHaveTextContent('on 9876543210. A new link goes by SMS.');
+    expect(dialog).toHaveTextContent('including the one they got by WhatsApp; no new WhatsApp message is sent.');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Send new link' }));
+    await waitFor(() => expect(item).toHaveTextContent('A new link was sent by SMS'));
+    const call = fetchMock.mock.calls.find((c) => c[0] === '/api/scratch/redemptions/r1/resend')!;
+    expect(JSON.parse(call[1].body)).toEqual({ channels: ['SMS'] });
+    expect(item).toHaveTextContent('WhatsApp: No message with the current link');
+  });
+
+  it('a row the server marks not resendable (scratched / campaign closed) has no resend choice — the reason instead', async () => {
+    items = [row({ canResend: false, resendBlockedReason: 'The campaign has ended. Links can no longer be sent.' })];
+    render(page(meOf({})));
+    const item = await screen.findByTestId('unclaimed-SC-DIW-000001');
+    expect(within(item).queryByRole('group', { name: 'Send a new link' })).not.toBeInTheDocument();
+    expect(item).toHaveTextContent('The campaign has ended. Links can no longer be sent.');
   });
 
   it('Redeemed from after Redeemed to: inline error, filters are not applied (no request)', async () => {
@@ -173,5 +205,61 @@ describe('/scratch/unclaimed — UI defect fixes', () => {
     fireEvent.change(screen.getByLabelText('From'), { target: { value: '2026-12-01' } });
     fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }));
     await waitFor(() => expect(fetchMock.mock.calls.some((c) => String(c[0]).includes('from=2026-12-01') && String(c[0]).includes('to=2026-12-01'))).toBe(true));
+  });
+});
+
+// ── Owner 2026-12-07: "we dont need to show whatsapp and sms delivery status to the sales team" ──
+describe('/scratch/unclaimed — no delivery status for SALES; HO "not delivered" = reached on NO channel', () => {
+  it('SALES: no per-channel badges, no delivery notes, no "Link not delivered only" filter; resend says only the channel', async () => {
+    items = [row({ delivery: null, deliveryProblem: null })];
+    const base = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) =>
+      url.includes('/resend') && init?.method === 'POST' ? json({ redemption: {}, channels: ['SMS'], deliveryHidden: true }) : base(url, init),
+    );
+    render(page(meOf({})));
+    const item = await screen.findByTestId('unclaimed-SC-DIW-000001');
+    expect(within(item).queryByTestId('unclaimed-delivery-SC-DIW-000001')).not.toBeInTheDocument();
+    expect(item).not.toHaveTextContent(/WhatsApp:|SMS:|Never sent|delivered|Failed/);
+    expect(screen.queryByLabelText('Link not delivered only')).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls[0][0]).not.toContain('delivery=');
+    fireEvent.click(within(item).getByRole('button', { name: 'Resend by SMS' }));
+    fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Send new link' }));
+    await waitFor(() => expect(item).toHaveTextContent('New link sent by SMS. The old link no longer works.'));
+    expect(item).not.toHaveTextContent(/WhatsApp:|SMS:|waiting for delivery|delivered/i);
+    expect(item).toHaveTextContent('link sent 2 times');
+  });
+
+  it('HO: a channel with no current-link message is neutral when the other channel reached the outlet; red only when none did', async () => {
+    items = [
+      row({ id: 'a', ref: 'SC-A', delivery: [{ channel: 'SMS', status: 'DELIVERED', error: null, at: '2026-12-01T05:00:00.000Z', neverSent: false, problem: false }], deliveryProblem: false }),
+      row({ id: 'b', ref: 'SC-B', delivery: [{ channel: 'SMS', status: 'FAILED', error: 'x', at: '2026-12-01T05:00:00.000Z', neverSent: false, problem: true }], deliveryProblem: true }),
+    ];
+    render(page(meOf({ role: 'CLIENT_ADMIN', kind: 'HO', seesAmounts: true })));
+    const a = await screen.findByTestId('unclaimed-delivery-SC-A');
+    expect(within(a).getByText('WhatsApp: No message with the current link').className).not.toMatch(/red|danger/);
+    const b = screen.getByTestId('unclaimed-delivery-SC-B');
+    expect(within(b).getByText('WhatsApp: No message with the current link').className).toMatch(/red|danger/);
+    expect(screen.getByLabelText('Link not delivered only')).toBeInTheDocument();
+  });
+});
+
+describe('/scratch/unclaimed — tier hidden (SALES_ISR + switch ON, owner 2026-12-07)', () => {
+  it('no Club filter and no club on the row', async () => {
+    items = [row({ club: null, delivery: null, deliveryProblem: null })];
+    render(page(meOf({ role: 'SALES_ISR', tierHidden: true, campaigns: [{ ...campaign, clubs: [] }] })));
+    const item = await screen.findByTestId('unclaimed-SC-DIW-000001');
+    expect(screen.queryByLabelText('Club')).toBeNull();
+    expect(item).not.toHaveTextContent('Gold');
+    expect(item).toHaveTextContent('2 cards · outlet mobile 9876543210');
+  });
+});
+
+describe('/scratch/unclaimed — link handed over by Gifsy (audit 2026-12-08)', () => {
+  it('HO: says "Link handed over by Gifsy", no red per-channel badges', async () => {
+    items = [row({ delivery: [], deliveryProblem: false, linkHandedOver: true })];
+    render(page(meOf({ role: 'CLIENT_ADMIN', kind: 'HO', seesAmounts: true })));
+    const item = await screen.findByTestId('unclaimed-SC-DIW-000001');
+    expect(within(item).getByTestId('unclaimed-handed-over-SC-DIW-000001')).toHaveTextContent('Link handed over by Gifsy (no message with the current link)');
+    expect(within(item).queryByTestId('unclaimed-delivery-SC-DIW-000001')).not.toBeInTheDocument();
   });
 });

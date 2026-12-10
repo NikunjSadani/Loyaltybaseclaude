@@ -35,16 +35,45 @@ this changes nothing live. Builds on the existing (built-but-off) RBAC engine
 **Project Manager** — Ops + finance-view + dashboards/reports + gift catalogue
 = all of Ops, plus `credits:read`, `payouts:read`, `payouts:view_tds`, `invoices:read`,
 `reports:read/export`, `rewards:read/write/manage_inventory/manage_orders`
+(PM fulfils gift orders but does **NOT** hold `rewards:view_voucher_code` — it sees voucher codes MASKED; see below.)
 
 ## Reserved set (Owner-only sensitive — greyed + warn-to-grant)
 `wallet:adjust`, `wallet:manage_expiry`,
 `credits:upload/confirm_payout/download_bank_file/mark_paid/request_reversal/approve_reversal/manage_fields`,
 `payouts:manage_fund/process_batch/reconcile`,
 `invoices:manage`, `invoices:upload`,
-`tenancy:read/write/manage_flags`,
-`users:manage_roles`, `users:delete`.
+`tenancy:read/write/write_finance/manage_flags`,
+`users:manage_roles`, `users:delete`,
+`rewards:view_voucher_code` ("View full voucher codes").
 (Read-only finance — `credits:read`, `payouts:read/view_tds`, `invoices:read` — is NOT reserved; PM holds it.)
-The reserved list is a code constant (`reserved-permissions.ts`, 19 keys — `users:delete` added in P2 per the red-team audit: a destructive user-lifecycle op, sibling of `users:manage_roles`) shared by the editor (grey/warn) and surfaced via `GET /v1/gifsy/permissions`.
+The reserved list is a code constant (`reserved-permissions.ts`, 21 keys — `users:delete` added in P2 per the red-team audit: a destructive user-lifecycle op, sibling of `users:manage_roles`; `tenancy:write_finance` split out of `tenancy:write` (D-B2); `rewards:view_voucher_code` added 2026-12-08) shared by the editor (grey/warn) and surfaced via `GET /v1/gifsy/permissions`. The catalogue also carries an optional plain-words `label` per key (`PERMISSION_LABELS` in `permissions.ts`) that the editor shows beside the raw key — today only `rewards:view_voucher_code` → "View full voucher codes".
+
+### Voucher codes — "Mask + permission" (owner 2026-12-08, PLATFORM-WIDE, approved in-session)
+A voucher code (and its PIN) is a spendable bearer credential. On every OPERATOR order read and write echo
+(`GET /v1/rewards/orders`, `GET /v1/rewards/orders/:id`, `GET /v1/admin/gift-orders/:id`, and the echoes of
+`PATCH /v1/rewards/orders/:id`, `POST /v1/rewards/orders/:id/transition`, `PATCH /v1/admin/gift-orders/:id/fulfilment`,
+`POST /v1/admin/gift-orders/:id/transition`) — `RewardsService.operatorOrderAccess` / `voucherFieldsFor`:
+
+| Viewer | Code | PIN | Delivery address |
+|---|---|---|---|
+| GIFSY_ADMIN (owner) | full | full | yes (physical gifts) |
+| GIFSY_STAFF with `rewards:view_voucher_code` AND `rewards:manage_orders` | full | full | yes |
+| GIFSY_STAFF with `rewards:manage_orders`, without it (e.g. Project Manager) | masked: `••••` + last 4 for a 12+ char code, `••••` for a shorter one (`maskVoucherCodeForAudit`) | `••••` if stored | yes (physical gifts) |
+| CLIENT_ADMIN / read-only staff / others | `null` + `voucherIssued` ("Voucher issued") — unchanged | `null` | no |
+
+`voucherCodeMasked: true` marks any not-full value. The member's own orders and the vendor portal are unchanged.
+`rewards:view_voucher_code` is in **no** seed role and is Gifsy-operated (`GIFSY_OPERATED_PERMISSIONS` — never a client-admin default).
+**Write-back trap closed twice:** the console never seeds a masked value into an editable draft nor re-sends an unchanged stored
+value (`emptyFulfilmentDraft` / `buildFulfilmentPayload(draft, stored)`), and the server's voucher guard refuses ANY incoming
+code / PIN containing `•` (`VOUCHER_MASKED_VALUE_MESSAGE`, `planVoucherWrite`) — console, dispatch, bulk sheet and vendor paths alike.
+**No guess oracle (audit 2026-12-08):** a caller without full access who sends a code (resp. PIN) for an order that already
+stores one gets ONE neutral 400 — "A voucher code / PIN is already saved on this order — only a Gifsy admin can change it." —
+whether or not it matches (`restrictStoredVoucher` → `restrictedVoucherRefusal`, checked before any comparison; the bulk sheet
+checks it per row BEFORE `changedFill`, so an identical value is never a silent "skipped"). A first code / set-once PIN on an
+empty field is still allowed. Full-access and vendor-portal behaviour unchanged.
+**Full codes need BOTH (2026-12-09, recommended option taken):** `rewards:view_voucher_code` only takes effect together with
+`rewards:manage_orders` (the single `fullCodes` line in `RewardsService.operatorOrderAccess`); holding it without
+`manage_orders` → `hidden` ("Voucher issued"), like any read-only staff.
 **Enforcement (owner-locked 2026-08-18 — LOCK 1 ONLY):** the create/update-role endpoint REJECTS a reserved-key grant unless the request carries `allowReserved: true` (the value the UI warn-ack sets). This makes the backend — not the greying-out — the real persistence gate: a raw API call can't silently grant a reserved perm; granting one is a deliberate, acknowledged act. **Once granted, the permission is fully usable by that staff member** (no route-level owner-only hard-block — the earlier "Lock 2" was DROPPED per the owner: a knowingly-delegated power must actually work, else the grant is pointless). Safety comes from (a) the conscious-override gate on the grant + (b) always-on GIFSY_STAFF permission enforcement (see Architecture) so a staff member can only reach a reserved action if the owner deliberately gave them that exact key.
 
 ## Staff & role management surface (platform-only, un-assumed GIFSY, Owner-gated)

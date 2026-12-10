@@ -35,7 +35,8 @@ export interface PublicView {
   outletCode: string;
   outletName: string | null;
   maskedMobile: string;
-  club: string;
+  /** null when the client hides the tier from outlets (owner 2026-12-07). */
+  club: string | null;
   casesBought: string;
   cardCount: number;
   gridSize: number;

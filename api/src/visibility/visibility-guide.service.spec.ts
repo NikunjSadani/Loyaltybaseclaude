@@ -96,7 +96,7 @@ function versionRow(over: Record<string, unknown> = {}) {
 function campaignRow(over: Record<string, unknown> = {}) {
   return {
     id: 'c1', clientId: T, name: 'Abhyanga', brandCode: null, brandLabel: 'Abhyanga Snan',
-    startMonth: NEXT, endMonth: LATER, states: [], subPrograms: [], images: {}, archivedAt: null,
+    startMonth: NEXT, endMonth: LATER, states: [], subPrograms: [], images: {}, replaceSlot: 1, archivedAt: null,
     createdById: 'g1', updatedById: 'g1', createdAt: STAMP, updatedAt: STAMP, ...over,
   };
 }
@@ -183,6 +183,22 @@ describe('VisibilityGuideService', () => {
     expect(o.versions[0].updatedByName).toBe('Gifsy Ops');
     expect(o.versions[1].updatedByName).toBeNull();
     expect(o.campaigns.map((c) => c.started)).toEqual([true, false]);
+    expect(o.campaigns.map((c) => c.replaceSlot)).toEqual([1, 1]);
+    expect(o.photoSlots).toBe(2); // versions without a grid → no rule → the cap
+  });
+
+  it('overview photoSlots (D5a): the largest rule photoCount over every version', async () => {
+    db.visibilityGuide.findUnique.mockResolvedValue(null);
+    const oneOnly = goodGrid({ programmeRules: [{ id: 'unnati', subProgram: 'Unnati', label: 'Unnati', posmType: 'WINDOW', photoCount: 1 }] });
+    db.visibilityGuideVersion.findMany.mockResolvedValue([
+      { id: 'a', validFromMonth: CUR, updatedAt: STAMP, updatedById: null, grid: oneOnly },
+    ]);
+    expect((await svc.getOverview(clientAdmin)).photoSlots).toBe(1);
+    db.visibilityGuideVersion.findMany.mockResolvedValue([
+      { id: 'a', validFromMonth: CUR, updatedAt: STAMP, updatedById: null, grid: oneOnly },
+      { id: 'b', validFromMonth: NEXT, updatedAt: STAMP, updatedById: null, grid: goodGrid() },
+    ]);
+    expect((await svc.getOverview(clientAdmin)).photoSlots).toBe(2);
   });
 
   // ── Settings ───────────────────────────────────────────────────────────────
@@ -515,6 +531,103 @@ describe('VisibilityGuideService', () => {
       db.visibilityGuideCampaign.findFirst.mockResolvedValue(campaignRow());
       await expect(svc.updateCampaign(gifsy, 'c1', { endNow: true, expectedUpdatedAt: STAMP.toISOString() }))
         .rejects.toThrow(/delete it/);
+    });
+
+    // ── D5a "Can replace" ──
+    it('create: replaceSlot absent → Photo 1 (stored + audited); null → any photo', async () => {
+      tx.visibilityGuideCampaign.create.mockImplementation(({ data }) => Promise.resolve({ ...campaignRow(), ...data }));
+      const c = await svc.createCampaign(gifsy, { ...base });
+      expect(tx.visibilityGuideCampaign.create.mock.calls[0][0].data.replaceSlot).toBe(1);
+      expect(c.replaceSlot).toBe(1);
+      expect(tx.auditLog.create.mock.calls[0][0].data.newValues).toMatchObject({ replaceSlot: 1 });
+      const any = await svc.createCampaign(gifsy, { ...base, replaceSlot: null });
+      expect(tx.visibilityGuideCampaign.create.mock.calls[1][0].data.replaceSlot).toBeNull();
+      expect(any.replaceSlot).toBeNull();
+    });
+
+    it('create: replaceSlot beyond the guide\'s photo slots → 400 (plain words)', async () => {
+      db.visibilityGuideVersion.findMany.mockResolvedValue([{ grid: goodGrid() }]); // max photoCount 2
+      await expect(svc.createCampaign(gifsy, { ...base, replaceSlot: 3 })).rejects.toThrow('This guide has 2 photos');
+      db.visibilityGuideVersion.findMany.mockResolvedValue([
+        { grid: goodGrid({ programmeRules: [{ id: 'unnati', subProgram: 'Unnati', label: 'Unnati', posmType: 'WINDOW', photoCount: 1 }] }) },
+      ]);
+      await expect(svc.createCampaign(gifsy, { ...base, replaceSlot: 2 })).rejects.toThrow('This guide has 1 photo');
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('update: a STARTED campaign may change replaceSlot (display only) — persisted, audited, cache busted', async () => {
+      const row = campaignRow({ startMonth: PREV, replaceSlot: null });
+      db.visibilityGuideCampaign.findFirst.mockResolvedValue(row);
+      db.visibilityGuideVersion.findMany.mockResolvedValue([{ grid: goodGrid() }]);
+      tx.visibilityGuideCampaign.updateMany.mockResolvedValue({ count: 1 });
+      tx.visibilityGuideCampaign.findUniqueOrThrow.mockResolvedValue({ ...row, replaceSlot: 1 });
+      const invalidate = jest.spyOn(svc, 'invalidate');
+      const c = await svc.updateCampaign(gifsy, 'c1', { replaceSlot: 1, expectedUpdatedAt: STAMP.toISOString() });
+      expect(tx.visibilityGuideCampaign.updateMany.mock.calls[0][0].data).toEqual({ replaceSlot: 1, updatedById: 'g1' });
+      expect(c.replaceSlot).toBe(1);
+      expect(tx.auditLog.create.mock.calls[0][0].data).toMatchObject({
+        action: 'UPDATE',
+        oldValues: expect.objectContaining({ replaceSlot: null }),
+        newValues: expect.objectContaining({ replaceSlot: 1 }),
+      });
+      expect(invalidate).toHaveBeenCalledWith(T);
+    });
+
+    it('update: a started campaign — replaceSlot + endMonth together; an invalid slot → 400', async () => {
+      const row = campaignRow({ startMonth: PREV });
+      db.visibilityGuideCampaign.findFirst.mockResolvedValue(row);
+      db.visibilityGuideVersion.findMany.mockResolvedValue([{ grid: goodGrid() }]);
+      tx.visibilityGuideCampaign.updateMany.mockResolvedValue({ count: 1 });
+      tx.visibilityGuideCampaign.findUniqueOrThrow.mockResolvedValue({ ...row, replaceSlot: 2, endMonth: NEXT });
+      await svc.updateCampaign(gifsy, 'c1', { replaceSlot: 2, endMonth: NEXT, expectedUpdatedAt: STAMP.toISOString() });
+      expect(tx.visibilityGuideCampaign.updateMany.mock.calls[0][0].data).toEqual({ endMonth: NEXT, replaceSlot: 2, updatedById: 'g1' });
+      await expect(svc.updateCampaign(gifsy, 'c1', { replaceSlot: 5, expectedUpdatedAt: STAMP.toISOString() }))
+        .rejects.toThrow('This guide has 2 photos');
+    });
+
+    it('update: End now + a replaceSlot change in ONE request → both saved', async () => {
+      const row = campaignRow({ startMonth: PREV, endMonth: LATER, replaceSlot: null });
+      db.visibilityGuideCampaign.findFirst.mockResolvedValue(row);
+      db.visibilityGuideVersion.findMany.mockResolvedValue([{ grid: goodGrid() }]);
+      tx.visibilityGuideCampaign.updateMany.mockResolvedValue({ count: 1 });
+      tx.visibilityGuideCampaign.findUniqueOrThrow.mockResolvedValue({ ...row, endMonth: CUR, replaceSlot: 1 });
+      const c = await svc.updateCampaign(gifsy, 'c1', { endNow: true, replaceSlot: 1, expectedUpdatedAt: STAMP.toISOString() });
+      expect(tx.visibilityGuideCampaign.updateMany.mock.calls[0][0].data).toEqual({ endMonth: CUR, replaceSlot: 1, updatedById: 'g1' });
+      expect(c).toMatchObject({ endMonth: CUR, replaceSlot: 1 });
+    });
+
+    it('update (audit r2 #11): End now + a change to a locked field → the same "tried to change" 400, nothing written', async () => {
+      db.visibilityGuideCampaign.findFirst.mockResolvedValue(campaignRow({ startMonth: PREV, endMonth: LATER }));
+      await expect(svc.updateCampaign(gifsy, 'c1', { endNow: true, name: 'Renamed', expectedUpdatedAt: STAMP.toISOString() }))
+        .rejects.toThrow('This campaign has started — only its end month and the photo it can replace can change (tried to change: name).');
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('update: replaceSlot unchanged is not re-validated (kept even if the guide later shrank)', async () => {
+      const row = campaignRow({ startMonth: PREV, replaceSlot: 2 });
+      db.visibilityGuideCampaign.findFirst.mockResolvedValue(row);
+      tx.visibilityGuideCampaign.updateMany.mockResolvedValue({ count: 1 });
+      tx.visibilityGuideCampaign.findUniqueOrThrow.mockResolvedValue({ ...row, endMonth: NEXT });
+      await svc.updateCampaign(gifsy, 'c1', { replaceSlot: 2, endMonth: NEXT, expectedUpdatedAt: STAMP.toISOString() });
+      expect(db.visibilityGuideVersion.findMany).not.toHaveBeenCalled();
+      expect(tx.visibilityGuideCampaign.updateMany.mock.calls[0][0].data).toEqual({ endMonth: NEXT, updatedById: 'g1' });
+    });
+
+    it('update: not started — replaceSlot change rides with the full edit', async () => {
+      db.visibilityGuideCampaign.findFirst.mockResolvedValue(campaignRow());
+      tx.visibilityGuideCampaign.updateMany.mockResolvedValue({ count: 1 });
+      tx.visibilityGuideCampaign.findUniqueOrThrow.mockResolvedValue(campaignRow({ replaceSlot: null }));
+      await svc.updateCampaign(gifsy, 'c1', { replaceSlot: null, expectedUpdatedAt: STAMP.toISOString() });
+      expect(tx.visibilityGuideCampaign.updateMany.mock.calls[0][0].data).toMatchObject({ replaceSlot: null, name: 'Abhyanga' });
+    });
+
+    it('resolveForOutlet: the stored replaceSlot reaches the resolver (Photo 1 only on a 2-photo outlet)', async () => {
+      db.visibilityGuide.findUnique.mockResolvedValue({ enabled: true });
+      db.visibilityGuideVersion.findMany.mockResolvedValue([{ id: 'v1', validFromMonth: PREV, grid: goodGrid() }]);
+      db.visibilityGuideCampaign.findMany.mockResolvedValue([campaignRow({ startMonth: PREV, endMonth: CUR, replaceSlot: 1 })]);
+      const r = await svc.resolveForOutlet(T, { state: 'Delhi', programName: 'SAMT', programCategory: 'Privilege' }, CUR,
+        [{ id: 'p1', label: 'Photo 1' }, { id: 'p2', label: 'Photo 2' }]);
+      expect(r!.slots.map((s) => s.alternatives.map((a) => a.campaignId))).toEqual([['c1'], []]);
     });
 
     it('update: not started — full edit; stale → 409', async () => {

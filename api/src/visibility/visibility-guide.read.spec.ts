@@ -11,6 +11,7 @@ import {
   guidePhotoFields,
   isGuideFolderKey,
   loadEnabledGuide,
+  resolveGuideFor,
 } from './visibility-guide.read';
 import type { GuideResolution, GuideSlot } from './visibility-guide.types';
 
@@ -19,7 +20,7 @@ const slot = (fieldId: string, brandName: string | null, alts: string[] = [], me
   fieldId,
   fieldLabel: fieldId,
   expected: { posmType: 'SELF_TALKER', posmLabel: 'Self Talker', brandCode: brandName, brandName, imageKey: null },
-  alternatives: alts.map((name, i) => ({ campaignId: `c${i}`, name, posmLabel: 'Self Talker', brandName: name, imageKey: null })),
+  alternatives: alts.map((name, i) => ({ campaignId: `c${i}`, name, posmLabel: 'Self Talker', brandName: name, imageKey: null, replaceSlot: null })),
   message,
 });
 const res = (over: Partial<GuideResolution>): GuideResolution => ({
@@ -107,6 +108,44 @@ describe('loadEnabledGuide', () => {
     expect(p.visibilityGuideVersion.findMany.mock.calls[0][0].where).toEqual({ clientId: 't1' });
     expect(p.visibilityGuideCampaign.findMany.mock.calls[0][0].where).toEqual({ clientId: 't1', archivedAt: null });
     expect(g!.versions).toEqual([{ id: 'v1', validFromMonth: '2026-12', grid: { brands: [] } }]);
-    expect(g!.campaigns[0]).toMatchObject({ states: ['Delhi'], subPrograms: [], images: {} });
+    expect(g!.campaigns[0]).toMatchObject({ states: ['Delhi'], subPrograms: [], images: {}, replaceSlot: null });
+    expect(p.visibilityGuideCampaign.findMany.mock.calls[0][0].select).toMatchObject({ replaceSlot: true });
+  });
+
+  it('D5a: the stored replaceSlot is passed through', async () => {
+    const p = prisma({ enabled: true });
+    p.visibilityGuideCampaign.findMany.mockResolvedValue([
+      { id: 'c1', name: 'Diwali', brandCode: null, brandLabel: 'D', startMonth: '2026-12', endMonth: '2026-12', states: [], subPrograms: [], images: {}, replaceSlot: 1, archivedAt: null },
+    ]);
+    expect((await loadEnabledGuide(p as never, 't1'))!.campaigns[0].replaceSlot).toBe(1);
+  });
+});
+
+describe('D5a — Excel "Expected POSM" cells follow the campaign “Can replace” photo', () => {
+  const grid = {
+    brands: [{ code: 'ADHO', name: 'ADHO' }, { code: 'CNO', name: 'CNO Blue' }],
+    posmTypes: [{ code: 'SELF_TALKER', label: 'Self Talker' }],
+    images: {},
+    programmeRules: [{ id: 'priv', subProgram: 'Privilege', label: 'SAMT Privilege', posmType: 'SELF_TALKER', photoCount: 2 as const }],
+    stateRows: [{ label: 'Delhi', outletStates: ['Delhi'], brands: { priv: ['ADHO', 'CNO'] } }],
+    slotFieldIds: ['p1', 'p2'],
+  };
+  const guide = (replaceSlot: number | null) => ({
+    versions: [{ id: 'v1', validFromMonth: '2026-12', grid }],
+    campaigns: [{ id: 'c1', name: 'ADHO Abhyanga Snan', brandLabel: 'ADHO', startMonth: '2026-12', endMonth: '2027-01', states: [], subPrograms: [], images: {}, replaceSlot }],
+  });
+  const outlet = { state: 'Delhi', programName: 'SAMT', programCategory: 'Privilege' };
+  const fields = [{ id: 'p1', label: 'Photo 1' }, { id: 'p2', label: 'Photo 2' }];
+
+  it('replaceSlot 1 → "(or: …)" only in the Photo 1 column', () => {
+    const r = resolveGuideFor(guide(1), outlet, '2026-12', fields);
+    expect(expectedPosmCellText(r, 'p1', true)).toBe('Self Talker — ADHO (or: ADHO Abhyanga Snan)');
+    expect(expectedPosmCellText(r, 'p2', true)).toBe('Self Talker — CNO Blue');
+  });
+
+  it('replaceSlot null (any photo) → both columns', () => {
+    const r = resolveGuideFor(guide(null), outlet, '2026-12', fields);
+    expect(expectedPosmCellText(r, 'p1', true)).toBe('Self Talker — ADHO (or: ADHO Abhyanga Snan)');
+    expect(expectedPosmCellText(r, 'p2', true)).toBe('Self Talker — CNO Blue (or: ADHO Abhyanga Snan)');
   });
 });

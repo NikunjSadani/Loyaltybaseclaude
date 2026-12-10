@@ -78,6 +78,8 @@ interface World {
   /** program_settings newOutletCutoffDate (raw stored value); undefined = no row. */
   cutoff?: unknown;
   kyc: Kyc[];
+  /** Outlet codes whose owner's CURRENT KYC is not approved (the approved-KYC gate); every other owner is approved. */
+  kycNotApproved?: string[];
 }
 
 function world(p: Partial<World> = {}): World {
@@ -110,6 +112,12 @@ function partialSet(w: World, month: string, lastDay: number) {
   w.imports.push({ id, createdAt: at(month, Math.min(lastDay + 1, daysInMonthOf(month))), monthSummaries: [{ month }] });
 }
 
+/** The approved-KYC gate's submission read (vs the onboarding-date read, which filters on approvedAt). */
+const isGateRead = (where: Record<string, unknown>) => !!(where.partnerId && typeof where.partnerId === 'object' && 'in' in (where.partnerId as object));
+/** The onboarding-date reads only (the gate's read filtered out). */
+const onboardingReads = (prisma: { kycSubmission: { findMany: jest.Mock } }) =>
+  prisma.kycSubmission.findMany.mock.calls.filter((c) => !isGateRead((c[0] as { where: Record<string, unknown> }).where));
+
 function makePrisma(w: World) {
   const tenantOf = (r: { clientId?: string }) => r.clientId ?? T;
   return {
@@ -127,7 +135,15 @@ function makePrisma(w: World) {
         return mine.map((o) => ({
           id: `id-${o.code}`,
           partnerId: o.partner === undefined ? `p-${o.code}` : o.partner,
-          partner: o.partner === null ? null : { userId: o.partnerUser === undefined ? `u-${o.partner ?? `p-${o.code}`}` : o.partnerUser },
+          partner:
+            o.partner === null
+              ? null
+              : {
+                  userId: o.partnerUser === undefined ? `u-${o.partner ?? `p-${o.code}`}` : o.partnerUser,
+                  clientId: tenantOf(o),
+                  isActive: true,
+                  deletedAt: null,
+                },
           outletCode: o.code,
           name: o.name ?? `Outlet ${o.code}`,
           programName: o.program ?? null,
@@ -191,6 +207,16 @@ function makePrisma(w: World) {
       // Honours the REAL filter the loader sends (incl. a status filter, should one ever be re-added — the re-KYC test
       // would then fail): approvedAt not null, optional status, and the three tenant-scoped OR branches.
       findMany: jest.fn(async ({ where }: { where: Record<string, unknown> & { OR: Array<Record<string, unknown>> } }) => {
+        if (isGateRead(where)) {
+          // The approved-KYC gate (loadOutletPayability): one CURRENT submission per owner.
+          expect(where.partner).toEqual({ clientId: T });
+          const notApproved = new Set(
+            w.outlets.filter((o) => (w.kycNotApproved ?? []).includes(o.code)).map((o) => (o.partner === undefined ? `p-${o.code}` : o.partner)),
+          );
+          return (where.partnerId as { in: string[] }).in.map((pid) => ({
+            partnerId: pid, status: notApproved.has(pid) ? 'PENDING_GIFSY' : 'APPROVED', createdAt: new Date(0), updatedAt: new Date(0), id: `k-${pid}`,
+          }));
+        }
         expect(where.approvedAt).toEqual({ not: null });
         const tenantOutletIds = (c: string) => new Set(w.outlets.filter((o) => tenantOf(o) === c).map((o) => `id-${o.code}`));
         const match = (k: Kyc, b: Record<string, unknown>): boolean => {
@@ -410,6 +436,7 @@ describe('loadSameStoreGrowth — past MOM (full vs full)', () => {
       notInOutletMaster: { outlets: 1, previous: 5, current: 7 },
       outsideKpiScope: { outlets: 0, previous: 0, current: 0 },
       notInDayData: { outlets: 0, previous: 0, current: 0 },
+      kycNotApproved: { outlets: 0, previous: 0, current: 0 },
     });
     expect(d.notCounted).not.toHaveProperty('netNegative');
     expect(d.notes).toEqual([]);
@@ -764,7 +791,9 @@ describe('loadSameStoreGrowth — new-outlet cut-off (newly onboarded vs restart
       { code: 'M1', partner: 'pm' }, // multi-outlet owner: its OWN old KYC → restarted
       { code: 'M2', partner: 'pm' }, // same owner, its own recent KYC → newly onboarded (not back-dated by M1)
       { code: 'Q' }, // approved 01:30 IST on the cut-off day → newly onboarded
-      { code: 'R2', partner: null }, // no owner, no KYC → restarted
+      // Approved now but no approval DATE on record (imported live) → restarted, "no approval date". (An outlet with NO
+      // owner has no KYC at all, so since 2026-12-09 it is not approved and never on the Overview — see the KYC tests.)
+      { code: 'R2' },
     );
     w.records.push(rec('P', PM, 7), rec('M1', PM, 10), rec('M2', PM, -4), rec('Q', PM, 3), rec('R2', PM, 1));
     w.kyc.push(
@@ -783,7 +812,7 @@ describe('loadSameStoreGrowth — new-outlet cut-off (newly onboarded vs restart
 
   it('splits started billing; the parts add up; the bridge identity holds exactly (negatives included)', async () => {
     const { d, prisma } = await load(split(), F({ month: PM }));
-    expect(prisma.kycSubmission.findMany).toHaveBeenCalledTimes(1);
+    expect(onboardingReads(prisma)).toHaveLength(1);
     expect(d.newOutletCutoff).toBe(CUTOFF);
     // newly onboarded: C 0.1 + M2 −4 + Q 3 · restarted: D 0.2 + P 7 + M1 10 + R2 1 (P, R2 without approval date)
     expect(d.newlyOnboarded).toEqual({ outlets: 3, value: -0.9 });
@@ -877,7 +906,7 @@ describe('loadSameStoreGrowth — new-outlet cut-off (newly onboarded vs restart
       expect(d.new).toEqual({ outlets: 7, value: 17.3 });
       expect(d.bridge.map((b) => b.key)).toContain('NEW');
       expect(d.rows.find((r) => r.outletCode === 'C')).toMatchObject({ status: 'NEW', onboardedOn: null });
-      expect(prisma.kycSubmission.findMany).not.toHaveBeenCalled();
+      expect(onboardingReads(prisma)).toHaveLength(0); // only the approved-KYC gate's read
     }
   });
 
@@ -939,6 +968,72 @@ describe('loadSameStoreGrowth — new-outlet cut-off (newly onboarded vs restart
     expect(about['Restarted outlets']).toBe('4 outlets: 18.2 (2 with no approval date)');
     const bridge = sheets.find((s) => s.name === 'Bridge')!;
     expect(bridge.rows.map((r) => r[0])).toEqual(expect.arrayContaining(['Newly onboarded (3)', 'Restarted outlets (4)']));
+  });
+});
+
+// ─── Approved-KYC outlets only (owner 2026-12-09) ───────────────────────────────────────────────
+
+describe('loadSameStoreGrowth — approved-KYC outlets only (the Overview)', () => {
+  const kycWorld = () =>
+    world({
+      outlets: [
+        { code: 'A' }, // approved: 100 → 150 (same store, growing)
+        { code: 'PS' }, // KYC pending: 1000 → 10 (would be a big declining same store)
+        { code: 'PN' }, // KYC pending: 0 → 500 (would be "started billing")
+        { code: 'PL' }, // KYC pending: 70 → 0 (would be "lost")
+        { code: 'NO', partner: null }, // no owner → no KYC: 0 → 9
+        { code: 'Z' }, // KYC pending, no sales either period → not counted at all
+      ],
+      kycNotApproved: ['PS', 'PN', 'PL', 'Z'],
+      records: [
+        rec('A', PP, 100), rec('A', PM, 150),
+        rec('PS', PP, 1000), rec('PS', PM, 10),
+        rec('PN', PM, 500),
+        rec('PL', PP, 70),
+        rec('NO', PM, 9),
+      ],
+    });
+
+  it('pending / no-KYC outlets are left out of every figure (totals, same store, new, lost, bridge, rows) and counted', async () => {
+    const { d } = await load(kycWorld(), F({ month: PM }));
+    expect(d.kycScope).toBe('APPROVED');
+    expect(d.comparable).toBe(true);
+    expect(d.totals).toEqual({ previous: 100, current: 150 });
+    expect(d.sameStore).toMatchObject({ outlets: 1, previous: 100, current: 150, growthPct: 50 });
+    expect(d.new).toEqual({ outlets: 0, value: 0 });
+    expect(d.lost).toEqual({ outlets: 0, value: 0 });
+    expect(d.rows.map((r) => r.outletCode)).toEqual(['A']);
+    expect(d.notCounted!.kycNotApproved).toEqual({ outlets: 4, previous: 1070, current: 519 });
+    expect(d.definitions.universe).toContain('KYC is currently approved');
+    expect(d.definitions.kycApproved).toContain('approved by Gifsy');
+    const s = d.bridge.map((x) => toScaled(x.value));
+    expect(s.slice(0, -1).reduce((a, x) => a + x, 0)).toBe(s[s.length - 1]); // the bridge stays exact
+  });
+
+  it('kycScope ALL keeps every outlet (no KYC gate read)', async () => {
+    const prisma = makePrisma(kycWorld());
+    const d = await loadSameStoreGrowth(prisma as unknown as PrismaService, T, F({ month: PM }), at(CUR, 5), { ...OPTS, kycScope: 'ALL' });
+    expect(d.totals).toEqual({ previous: 1170, current: 669 });
+    expect(d.notCounted!.kycNotApproved).toEqual({ outlets: 0, previous: 0, current: 0 });
+    expect(prisma.kycSubmission.findMany).not.toHaveBeenCalled();
+  });
+
+  it('export: About sheet says approved-KYC only and gives the not-approved count; the outlet sheet lists approved outlets only', async () => {
+    const sheets: Array<{ name: string; headers: string[]; rows: unknown[][] }> = [];
+    const out = {
+      addSheet: async (name: string, h: string[]) => {
+        const sh = { name, headers: h, rows: [] as unknown[][] };
+        sheets.push(sh);
+        return { addRow: async (r: unknown[]) => void sh.rows.push(r), rowCount: 0 };
+      },
+    };
+    const ctx = { prisma: makePrisma(kycWorld()), clientId: T, now: at(CUR, 5), user: {} as JwtPayload, moduleRef: {} } as never;
+    await SAME_STORE_GROWTH_KIND.run(ctx, SAME_STORE_GROWTH_KIND.parseParams({ month: PM }, {} as JwtPayload), out as never);
+    const about = Object.fromEntries(sheets[0].rows.map((r) => [r[0], r[1]]));
+    expect(about['Outlets counted']).toBe('Approved-KYC outlets only');
+    expect(about['Not counted: KYC not yet approved']).toBe('4 outlets with sales in either period, removed outlets included (previous 1070, current 519)');
+    const outlets = sheets.find((x) => x.name === 'Outlets')!;
+    expect(outlets.rows.map((r) => r[0])).toEqual(['A']);
   });
 });
 

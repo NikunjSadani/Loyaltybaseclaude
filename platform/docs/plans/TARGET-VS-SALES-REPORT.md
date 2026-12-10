@@ -3,7 +3,7 @@
 Admin → Reports → **Target vs Sales Performance** (`/admin/reports/target-vs-sales`) and the Overview
 "Monthly billing progress" card's **Download Target vs Sales (Excel)**.
 
-- Endpoint: `GET /v1/admin/reports/target-vs-sales?fromMonth=YYYY-MM&toMonth=YYYY-MM[&format=xlsx][&program=][&outletType=][&managerId=][&bucket=]`
+- Endpoint: `GET /v1/admin/reports/target-vs-sales?fromMonth=YYYY-MM&toMonth=YYYY-MM[&format=xlsx][&program=][&outletType=][&managerId=][&bucket=][&kycScope=APPROVED|ALL]`
   (CLIENT_ADMIN / GIFSY_ADMIN + `targets:read`; GIFSY_STAFF with `targets:read`). JSON = on-screen preview (≤ 3 months);
   `format=xlsx` = export kind `target-vs-sales` (≤ 3 months streams now, 4–15 months → Downloads page).
 - Filter dropdowns: `GET /v1/admin/reports/target-vs-sales/filters` (same lists as the billing card).
@@ -11,6 +11,14 @@ Admin → Reports → **Target vs Sales Performance** (`/admin/reports/target-vs
   preview and the Excel), `api/src/reports/area/outlet-hierarchy.ts`, shared rules in
   `api/src/admin-core/dashboards/billing-progress.ts`. FE: `platform/src/app/admin/reports/target-vs-sales/page.tsx`,
   `platform/src/components/admin/dashboard/BillingProgressCard.tsx`, `platform/src/lib/target-vs-sales.ts`.
+- **Approved-KYC outlets only from the Overview (owner 2026-12-09, platform-wide):** the Overview card's download sends
+  `kycScope=APPROVED` → the card's own universe: a LIVE outlet whose KYC is not currently approved by Gifsy (the
+  canonical points / payout gate, `api/src/admin-core/dashboards/overview-kyc-scope.ts` → `loadOutletPayability` /
+  `isPartnerPayable`) is left out. Codes not in the outlet master / removed outlets keep their "Not on the live outlet
+  list" rows (the card's "outside the live roster"). The About sheet's "Outlets with KYC not yet approved" is the
+  CARD's number (its own loader): the whole card's count, or — for a bucket download — the not-approved outlets the
+  card would have put in that bucket (a longer range: in that bucket in at least one month). The Reports page sends
+  nothing (= `ALL`, unchanged). An unknown value → 400.
 
 ## Columns (2026-11-23, owner-approved PLATFORM-WIDE — every tenant incl. Deoleo)
 

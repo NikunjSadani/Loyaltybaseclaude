@@ -10,8 +10,10 @@ import {
   allocateTargets,
   availableToAllocate,
   countProblem,
+  hasRemovedTeamFigures,
   newRequestKey,
   personLabel,
+  removedPeopleOf,
   retrieveSources,
   scratchAllocationApi,
   type ScratchTeamPerson,
@@ -100,5 +102,26 @@ describe('availability + count', () => {
     const a = newRequestKey();
     expect(a).not.toBe(newRequestKey());
     expect(a).toMatch(/^[A-Za-z0-9_-]{8,100}$/);
+  });
+});
+
+describe('removedPeople (server 2026-12-07+)', () => {
+  it('hasRemovedTeamFigures only when the server sent removedPeople (an empty list counts)', () => {
+    expect(hasRemovedTeamFigures(view())).toBe(false);
+    expect(hasRemovedTeamFigures(view({ removedPeople: [] }))).toBe(true);
+  });
+
+  it('removedPeopleOf = removedPeople ∪ removedHolders, each person once (removedPeople wins)', () => {
+    const mgr = person('m', { removed: true });
+    const r2 = person('r', { removed: true, balances: held(3), name: 'from removedPeople' });
+    expect(removedPeopleOf(view()).map((p) => p.id)).toEqual(['r']);
+    const both = removedPeopleOf(view({ removedPeople: [mgr, r2] }));
+    expect(both.map((p) => p.id)).toEqual(['m', 'r']);
+    expect(both[1].name).toBe('from removedPeople');
+  });
+
+  it('allocate targets never include removed people, even when removedPeople is sent', () => {
+    const v = view({ removedPeople: [person('m', { removed: true })] });
+    expect(allocateTargets(v).options.map((o) => o.person.id)).toEqual(['a', 'b']);
   });
 });

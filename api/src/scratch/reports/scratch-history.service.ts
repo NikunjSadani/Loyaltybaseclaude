@@ -34,7 +34,7 @@ import { managerChainOf, type SalesUserEdge } from '../../sales/sales-hierarchy-
 import { campaignLiveState } from '../campaign-live';
 import { scratchTdsStatusFor } from '../tds/scratch-tds-status';
 import { voidedOutsideText } from '../tds/scratch-tds.rules';
-import { canExport, seesAmounts } from './reports.rules';
+import { canExport, seesAmounts, seesDelivery } from './reports.rules';
 import {
   exportRefusedMessage,
   ROW_SELECT,
@@ -58,6 +58,7 @@ import {
   unclaimedProgressFilter,
   unclaimedRow,
 } from './history.rules';
+import { outletMappingEnabledFrom } from '../outlets/outlet-mapping';
 
 /** History Excel cap (card rows). Above it the download is refused with the count — never silently truncated. */
 export const SCRATCH_HISTORY_MAX_CARDS = 100_000;
@@ -151,7 +152,9 @@ export class ScratchHistoryService {
     const v = await this.reports.viewer(user);
     this.refuseUnlessExporter(v);
     const c = await this.reports.campaign(v.clientId, campaignId);
-    const state = campaignLiveState(c, await this.reports.features(v.clientId));
+    const features = await this.reports.features(v.clientId);
+    const state = campaignLiveState(c, features);
+    const mapping = outletMappingEnabledFrom(features);
     const { scope, where } = await this.reports.where(v, campaignId, q);
     const [redemptions, cards] = await Promise.all([
       this.prisma.scratchRedemption.count({ where }),
@@ -166,7 +169,7 @@ export class ScratchHistoryService {
 
     // HO / Gifsy / MIS see the head-office-only columns; SALES (ZNM / NSM) files leave them out.
     const internal = v.kind !== 'SALES';
-    const headers = historyHeadersFor(internal);
+    const headers = historyHeadersFor(internal, mapping);
     const people = await this.peopleFor(v);
     const now = Date.now();
     const sink = new PassThrough();
@@ -196,11 +199,12 @@ export class ScratchHistoryService {
       await this.loadChains(v.clientId, people, batch.map((r) => r.redeemedBySalesUser.id));
       // B5b: 194R state per card (internal readers only — the column is head-office-only), read-time join.
       const tds = internal ? await scratchTdsStatusFor(this.prisma, v.clientId, batch.flatMap((r) => r.cards.map((k) => k.id))) : null;
+      const isrLabels = await this.reports.isrLabelsFor(v.clientId, features, batch);
       for (const r of batch) {
-        const row = this.reports.toRow(r, v, state, now, null, receipts);
+        const row = this.reports.toRow(r, v, state, now, null, receipts, isrLabels);
         const extras = new Map<string, CardExtra>(r.cards.map((k) => [k.id, { ...k, tds194R: tds?.get(k.id)?.text }]));
         for (const k of r.cards) if (tds?.get(k.id)?.status === 'VOIDED_OUTSIDE') voidedOutside++;
-        for (const cells of historyRows(v.clientId, this.sheetOf(v, row, zoneLabel(r.zoneKey), people), extras, { internal })) {
+        for (const cells of historyRows(v.clientId, this.sheetOf(v, row, zoneLabel(r.zoneKey), people), extras, { internal, mapping })) {
           await sheet.addRow(cells);
           written++;
         }
@@ -226,7 +230,9 @@ export class ScratchHistoryService {
       ...(internal
         ? ([['194R (Off-portal payments)', voidedOutside ? `${voidedOutsideText(voidedOutside)} — those cards are still paid; fix them by hand in Off-portal payments.` : voidedOutsideText(0)]] as Array<[string, string]>)
         : []),
-      ['Delivery columns', 'The latest link on each channel. "Sent" means the provider accepted it — only "Delivered" / "Read" confirm delivery.'],
+      ...(internal
+        ? ([['Delivery columns', 'The latest message of the CURRENT link on each channel. "Sent" means the provider accepted it — only "Delivered" / "Read" confirm delivery.']] as Array<[string, string]>)
+        : []),
     ] as Array<[string, string | number]>) {
       await about.addRow([k, val]);
     }
@@ -275,8 +281,9 @@ export class ScratchHistoryService {
       managers: managerChainText(v.clientId, row.redeemedBy.id, people.edges, people.byId),
       /** Whole days since the redemption (a resend does NOT reset it — `linkIssuedAt` is the last-sent date). */
       daysWaiting: daysSince(r.createdAt, now),
-      /** Includes a channel with NO link message at all (shown as never sent). */
-      deliveryProblem: unclaimedDeliveryProblem(row.delivery),
+      /** The current link reached the outlet on NO channel (owner 2026-12-07); null for SALES (no delivery status). */
+      // A link Gifsy handed over by hand is not a delivery problem (audit 2026-12-08).
+      deliveryProblem: row.delivery ? !row.linkHandedOver && unclaimedDeliveryProblem(row.delivery) : null,
     };
   }
 
@@ -285,7 +292,7 @@ export class ScratchHistoryService {
     const v = await this.reports.viewer(user);
     const c = await this.reports.campaign(v.clientId, campaignId);
     const state = campaignLiveState(c, await this.reports.features(v.clientId));
-    const { scope, where } = await this.reports.where(v, campaignId, this.unclaimedFilters(q), { missingLinkIsProblem: true });
+    const { scope, where } = await this.reports.where(v, campaignId, this.unclaimedFilters(q), { linkNotReached: true });
     const limit = q.limit ?? 25;
     if (q.cursor) {
       const anchor = await this.prisma.scratchRedemption.findFirst({ where: { id: q.cursor, clientId: v.clientId, campaignId }, select: { id: true } });
@@ -326,7 +333,7 @@ export class ScratchHistoryService {
     const c = await this.reports.campaign(v.clientId, campaignId);
     const state = campaignLiveState(c, await this.reports.features(v.clientId));
     const filters = this.unclaimedFilters(q);
-    const { scope, where } = await this.reports.where(v, campaignId, filters, { missingLinkIsProblem: true });
+    const { scope, where } = await this.reports.where(v, campaignId, filters, { linkNotReached: true });
     const total = await this.prisma.scratchRedemption.count({ where });
     if (total > SCRATCH_EXPORT_MAX_REDEMPTIONS) {
       throw new UnprocessableEntityException(
@@ -341,7 +348,9 @@ export class ScratchHistoryService {
     const people = await this.peopleFor(v);
     await this.loadChains(v.clientId, people, rows.map((r) => r.redeemedBySalesUser.id));
     const sheetRows = rows.map((r) =>
-      unclaimedRow(v.clientId, this.sheetOf(v, this.reports.toRow(r, v, state, now, null, receipts), zoneLabel(r.zoneKey), people), now),
+      unclaimedRow(v.clientId, this.sheetOf(v, this.reports.toRow(r, v, state, now, null, receipts), zoneLabel(r.zoneKey), people), now, {
+        internal: seesDelivery(v.kind),
+      }),
     );
     const buffer = buildXlsx([
       { name: 'Unclaimed links', rows: sheetRows.length ? sheetRows : [{ [UNCLAIMED_HEADERS[0]]: 'No unclaimed links match these filters.' }] },

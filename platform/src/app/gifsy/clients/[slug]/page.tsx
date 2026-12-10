@@ -16,6 +16,7 @@ import { getToken } from '@/lib/auth-client';
 import { useCanManageHelpVideos } from '@/lib/help-videos-access';
 import { useIsGifsyAdmin } from '@/lib/use-is-gifsy-admin';
 import { BehaviourFlagConfirm } from '@/components/operator/behaviour-flag-confirm';
+import { Modal } from '@/components/ui/modal';
 import { TicketRemarksEmailCard } from '@/components/operator/ticket-remarks-email-card';
 import { FundConsoleSection } from '@/components/operator/fund-console-section';
 import { NotificationTemplatesEditor, UNSAVED_NOTIFICATIONS_MESSAGE } from '@/components/operator/notification-templates-editor';
@@ -47,10 +48,23 @@ const FEATURE_META: Record<FeatureKey, { label: string; description: string }> =
   offerTiles:               { label: "This month's offers", description: "Turns on the whole offers feature: the This Month's Offers admin page and the offer tiles on the partner dashboard. When off, partners see no offers section." },
   salesImport:              { label: 'Sales Import (DMS file)', description: "Upload the distributor invoice-line file to compute importer-owned KPI achievements per month. Leave OFF unless the tenant's column mapping and KPIs are configured." },
   scratchCards:             { label: 'Scratch cards module', description: 'Turns on the scratch-card module for this client: staff scratch-card pages and the outlet scratch links. When off, the scratch pages are not available and outlet links stop working.' },
-  scratchOnly:              { label: 'Scratch-only client (hide loyalty modules)', description: "For a client that uses ONLY scratch cards: staff land on the scratch-card pages and the loyalty menus are hidden. Needs the Scratch cards module ON first; turn this off before turning the module off." },
+  scratchOnly:              { label: 'Scratch-only client', description: 'Staff can use only scratch cards; every other screen and API is blocked (Gifsy is never blocked). Needs the Scratch cards module ON first; turn this off before turning the module off.' },
+  scratchHideTier:          { label: 'Hide the tier from reps and outlets', description: 'Scratch cards: the lowest sales rung (ISR / XSR) and the outlet page never see which club / tier a card is (e.g. Classic / Privilege / Elite) — reps see one "cards in hand" total. SO and above, head office, Gifsy and MIS still see tiers. Message templates may not use the club variable while this is on.' },
+  scratchOutletMapping:     { label: 'Outlet beats + ISR mapping', description: 'Scratch cards: the outlet list gets Beat ID, Beat Name and ISR ID. An outlet mapped to an ISR can get cards only from that ISR or their managers (unmapped outlets: anyone in the sales team). Reps pick the outlet from a search list, and can add a new outlet with just its name and beat — its outlet ID stays blank until head office adds it in the outlet list.' },
 };
 
+/**
+ * Scratch sub-switches: per-client scratch settings shown (indented, under "Scratch cards module") ONLY while that
+ * module is ON — never offered to a tenant without scratch cards. Add a key here to put another scratch switch beside
+ * these (each key also needs a FEATURE_META entry + the backend BOOLEAN_FEATURE_KEYS / console projection).
+ */
+const SCRATCH_SUB_FEATURE_KEYS: readonly FeatureKey[] = ['scratchHideTier', 'scratchOutletMapping'];
+
 const FEATURE_KEYS = Object.keys(FEATURE_META) as FeatureKey[];
+
+/** Confirm copy before switching `scratchOnly` ON (the backend ScratchOnlyGuard then refuses everything else). */
+const SCRATCH_ONLY_CONFIRM_TEXT =
+  "Scratch-only blocks every non-scratch screen and API for this brand's staff (Gifsy is never blocked). Turn it on?";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Platform self-bill invoicing identity — PLATFORM-FIXED (no per-tenant store).
@@ -1180,6 +1194,9 @@ function FeatureFlagsSection({
 }) {
   const [pendingKey, setPendingKey] = useState<FeatureKey | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Switching scratchOnly ON blocks this brand's staff on every non-scratch screen AND API (ScratchOnlyGuard) —
+  // ask first. Switching it OFF, and every other flag, saves at once as before.
+  const [confirmScratchOnly, setConfirmScratchOnly] = useState(false);
 
   const toggle = async (key: FeatureKey, next: boolean) => {
     if (saving) return;
@@ -1202,12 +1219,17 @@ function FeatureFlagsSection({
 
   return (
     <div className="pt-2 space-y-2">
-      {FEATURE_KEYS.map((key) => {
-        const enabled   = !!(config.features as unknown as Record<string, boolean>)[key];
+      {FEATURE_KEYS.filter((key) => !SCRATCH_SUB_FEATURE_KEYS.includes(key) || config.features.scratchCards === true).map((key) => {
+        const enabled   = (config.features as unknown as Record<string, unknown>)[key] === true;
         const meta      = FEATURE_META[key];
         const isPending = pendingKey === key;
+        const isScratchSub = SCRATCH_SUB_FEATURE_KEYS.includes(key);
         return (
-          <div key={key} className="flex items-center gap-4 px-4 py-3 rounded-xl bg-white/5 border border-white/5">
+          <div
+            key={key}
+            data-testid={isScratchSub ? `scratch-sub-switch-${key}` : undefined}
+            className={`flex items-center gap-4 px-4 py-3 rounded-xl bg-white/5 border border-white/5 ${isScratchSub ? 'ml-6' : ''}`}
+          >
             <div className="flex-1 min-w-0">
               <p className="text-sm font-medium text-white">{meta.label}</p>
               <p className="text-xs text-white/40 mt-0.5">{meta.description}</p>
@@ -1220,7 +1242,10 @@ function FeatureFlagsSection({
               aria-label={`${enabled ? 'Disable' : 'Enable'} ${meta.label}`}
               aria-busy={isPending}
               disabled={saving}
-              onClick={() => toggle(key, !enabled)}
+              onClick={() => {
+                if (key === 'scratchOnly' && !enabled) setConfirmScratchOnly(true);
+                else void toggle(key, !enabled);
+              }}
               className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
                 enabled ? 'bg-green-500/80' : 'bg-white/15'
               }`}
@@ -1234,6 +1259,37 @@ function FeatureFlagsSection({
           </div>
         );
       })}
+
+      <Modal
+        open={confirmScratchOnly}
+        onOpenChange={(open) => { if (!open) setConfirmScratchOnly(false); }}
+        title="Turn on scratch-only?"
+        description={`Tenant: ${config.internalName}`}
+      >
+        <div data-testid="scratch-only-confirm" className="space-y-4">
+          <p className="text-sm text-gray-700">{SCRATCH_ONLY_CONFIRM_TEXT}</p>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setConfirmScratchOnly(false)}
+              className="px-4 py-2 rounded-lg text-sm font-medium text-gray-700 bg-gray-100 hover:bg-gray-200"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => {
+                setConfirmScratchOnly(false);
+                void toggle('scratchOnly', true);
+              }}
+              className="px-4 py-2 rounded-lg text-sm font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-50"
+            >
+              Turn on scratch-only
+            </button>
+          </div>
+        </div>
+      </Modal>
 
       {error && (
         <p data-testid="feature-flags-error" role="alert" className="text-xs text-red-400 pt-1 px-1">

@@ -104,6 +104,11 @@ Brand-new KYC is unchanged (still creates the partner at draft). **Reserve-at-fo
 stale-draft cleanup** (`POST /v1/kyc/cleanup-stale-drafts`, secret-gated; reclaims an abandoned
 brand-new draft's throwaway partner + reuses its orphan owner-User on retry).
 
+⚠️ **Known issue — OPEN, not fixed (recorded 2026-12-08):** for a partner with several outlets, re-KYC's "on file" docs
+(used since `150ed301`, prod `fb14bdf5`, to decide which slots are locked vs "Not on file — please capture") are computed
+per **partner**, not per outlet; and Gifsy approval writes the staged outlet address to the partner's **PRIMARY**
+outlet, not necessarily the outlet being re-KYC'd. Tracked in `RESUME.md` §8.
+
 ### 2.6 Wallet
 - Each child keeps its **own wallet + ledger + redemption**, paid out to its **own bank** (per the
   per-outlet payout mandate already shipped).

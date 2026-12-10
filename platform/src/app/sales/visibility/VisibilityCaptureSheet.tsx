@@ -50,11 +50,12 @@ import { LocationGatePanel } from '@/components/location/LocationGatePanel';
 import { SETTINGS_FAILED_LOCATION_NOTE, useLocationSetting } from '@/lib/use-location-setting';
 import { distanceFromOutletLabel } from '@/lib/geo-distance';
 import {
-  fetchSalesOutletGuide, readGuideEnabledFlag, GUIDE_LOAD_FAILED_MESSAGE, type SalesGuideResult,
+  fetchSalesOutletGuide, readGuideEnabledState, GUIDE_LOAD_FAILED_MESSAGE, type SalesGuideResult,
 } from '@/lib/visibility-sales-guide';
 import { getSalesMe } from '@/lib/cached-reads';
-import { GuideExpectation } from '@/components/visibility/GuideExpectation';
+import { GuideRepNotice, guideShownFieldIds } from '@/components/visibility/GuideExpectation';
 import { istMonthKey } from '@/lib/ist-date';
+import { useLastCapturePhotos } from '@/components/visibility/RecapturePhotos';
 
 /** Human labels for the non-blocking server flags surfaced on a successful capture. */
 const FLAG_LABELS: Record<string, string> = {
@@ -84,12 +85,11 @@ function guideMonthLabel(m: string): string {
   return x && i >= 0 && i < 12 ? `${MONTHS[i]} ${x[1]}` : m;
 }
 
-/** The guide card's loading line waits this long before showing (no flash for a fast "no guide"). */
-export const GUIDE_LOADING_DELAY_MS = 400;
-
 /**
- * VISIBILITY GUIDE (display only — D1/D2): the rep's "What to photograph this month" for this outlet (current IST
- * month — re-fetched each time the sheet opens). Keyed on the outlet: switching outlet mid-fetch discards the old
+ * VISIBILITY GUIDE (display only — D1/D2): the rep's guide for this outlet (current IST month — re-fetched each time
+ * the sheet opens). D2a (owner 2026-12-09): no top "What to photograph this month" card — each camera field shows its
+ * own "Expected: …" line + image + the campaign that can replace THAT photo; above the form only `GuideRepNotice`
+ * (what no field can carry) + the loading / failure / "Guide updated" lines. Keyed on the outlet: switching outlet mid-fetch discards the old
  * answer (it can never show on another outlet). `result` null = loading. Never blocks the capture form.
  * Gated on /api/sales/me `visibilityGuideEnabled` (session-cached): `false` → NO guide request, nothing rendered;
  * `true` or absent (older API) / failed read → fetch as before.
@@ -115,7 +115,8 @@ function useSalesOutletGuide(outletId: string) {
     let live = true;
     Promise.resolve()
       .then(() => getSalesMe())
-      .then((env) => { if (live) setShouldFetch(readGuideEnabledFlag(env) !== false); })
+      // Audit r2: absent key / false → off (no request, no wait); true / null / a failed read → ask the guide route.
+      .then((env) => { if (live) setShouldFetch(readGuideEnabledState(env) !== 'off'); })
       .catch(() => { if (live) setShouldFetch(true); });
     return () => { live = false; };
   }, []);
@@ -173,45 +174,28 @@ function useSalesOutletGuide(outletId: string) {
   const updatedNote = updatedFor && shownMonth === updatedFor ? updatedFor : null;
 
   // While the flag is still being read nothing shows (a guide-off client never sees a loading line).
-  return { result, retry, checking: shouldFetch === null, recheckMonth, updatedNote };
+  // Settled = the sheet may show the form: the guide is off, or its first answer (ok / none / error) is in.
+  const settled = shouldFetch === false || (shouldFetch === true && result !== null);
+  return { result, retry, checking: shouldFetch === null, settled, recheckMonth, updatedNote };
 }
 
 /**
- * U-F5 — the space the guide card takes while it loads / fails / shows a 1-photo guide, so the camera fields below do
- * not jump when it arrives (a 2-photo guide or a campaign only grows it). Only while a guide is expected (sales/me
- * said on / unknown) — a client without a guide reserves nothing.
+ * Audit r2 — the form waits at most this long for the guide; then it shows anyway (the guide, if it lands later, fills
+ * the boxes — rare; a deliberate Retry may do the same).
  */
-export const GUIDE_CARD_RESERVED_CLASS = 'min-h-[6.5rem]';
+export const GUIDE_WAIT_CAP_MS = 4000;
 
-/** The guide card above the form: loading · failure (+ Retry, never blank) · the guide · nothing (no guide). */
-function SalesGuideCard({ result, onRetry, updatedNote }: { result: SalesGuideResult | null; onRetry: () => void; updatedNote?: string | null }) {
-  // The loading line appears only after a short delay, so a fast "no guide" answer (every client without a guide)
-  // shows nothing at all instead of a flash.
-  const loading = result === null;
-  const [showLoading, setShowLoading] = useState(false);
-  useEffect(() => {
-    if (!loading) return;
-    const t = setTimeout(() => setShowLoading(true), GUIDE_LOADING_DELAY_MS);
-    return () => { clearTimeout(t); setShowLoading(false); };
-  }, [loading]);
-  if (loading) {
-    // U-F5: a fixed-height placeholder from the first frame (the loading words appear after the short delay).
-    return (
-      <div role="status" aria-live="polite" aria-busy="true" data-testid="guide-card-placeholder"
-        className={`mb-4 ${GUIDE_CARD_RESERVED_CLASS} rounded-xl border border-gray-200 bg-gray-50 px-3 py-2.5`}>
-        {showLoading && (
-          <span data-testid="guide-card-loading" className="flex items-center gap-2 text-xs text-gray-500">
-            <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden />
-            Loading what to photograph…
-          </span>
-        )}
-      </div>
-    );
-  }
-  if (result.kind === 'none') return null;
+/**
+ * D2a (audit r2) — the guide lines ABOVE the form: failure (+ Retry, never blank), "Guide updated for …", and the guide
+ * notice (what no camera field carries). Static once the form is shown (the form waits for the guide to settle).
+ */
+function SalesGuideNotice({ result, onRetry, updatedNote, shownFieldIds }: {
+  result: SalesGuideResult | null; onRetry: () => void; updatedNote?: string | null; shownFieldIds: string[];
+}) {
+  if (!result || result.kind === 'none') return null;
   if (result.kind === 'error') {
     return (
-      <div role="alert" data-testid="guide-card-error" className={`mb-4 ${GUIDE_CARD_RESERVED_CLASS} flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-800`}>
+      <div role="alert" data-testid="guide-card-error" className="mb-4 flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-800">
         <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" aria-hidden />
         <span className="min-w-0">
           {GUIDE_LOAD_FAILED_MESSAGE}
@@ -237,7 +221,7 @@ function SalesGuideCard({ result, onRetry, updatedNote }: { result: SalesGuideRe
           Guide updated for {guideMonthLabel(updatedNote)}
         </p>
       )}
-      <GuideExpectation guide={result.guide} variant="rep" />
+      <GuideRepNotice guide={result.guide} shownFieldIds={shownFieldIds} />
     </>
   );
 }
@@ -296,6 +280,9 @@ export function VisibilityCaptureSheet({
   // REJECTED photo on the outlet row; without it we fall back to a full re-capture.
   const changesRequested = isChangesRequested(outlet);
   const isPartial = changesRequested && rejectedPhotoFieldIds(outlet.photoReviews).length > 0;
+  // Owner 2026-12-10 (every client): the partial re-capture shows the kept (approved) photos and each flagged photo as
+  // thumbnails — loaded once when the sheet opens, in parallel with the form + guide; never blocks the capture.
+  const lastPhotos = useLastCapturePhotos(outlet.captureId, isPartial);
 
   // DISPLAY ONLY (owner 2026-11-28): the server fence's distance (whole metres) + radius for a photo's fix — the
   // "Distance from outlet" line. distanceMeters null = the fence doesn't apply (no outlet coordinates, fence off) →
@@ -304,6 +291,15 @@ export function VisibilityCaptureSheet({
   // Visibility Guide (guide-enabled clients only; every other client gets `none` → nothing rendered).
   const guideLoad = useSalesOutletGuide(outletId);
   const guide = guideLoad.result?.kind === 'ok' ? guideLoad.result.guide : null;
+  // Audit r2: the form shows only once the guide has SETTLED (off, or its first answer in) or after GUIDE_WAIT_CAP_MS —
+  // then nothing appears or disappears around the camera buttons. Latched: a later Retry never hides the form again.
+  const [guideCapPassed, setGuideCapPassed] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => setGuideCapPassed(true), GUIDE_WAIT_CAP_MS);
+    return () => clearTimeout(t);
+  }, []);
+  const [formReleased, setFormReleased] = useState(false);
+  if (!formReleased && (guideLoad.settled || guideCapPassed)) setFormReleased(true); // derived-state latch (render-time)
   const measureFenceDistance = useCallback(async (fix: { lat: number; lng: number; accuracy?: number }) => {
     const res = await visibilityApi.getFenceDistance({
       outletId,
@@ -458,9 +454,6 @@ export function VisibilityCaptureSheet({
               </p>
             )}
             <div hidden={locationGate.blocking} data-testid="visibility-form-area">
-            {!guideLoad.checking && (
-              <SalesGuideCard result={guideLoad.result} onRetry={guideLoad.retry} updatedNote={guideLoad.updatedNote} />
-            )}
             {loadError ? (
               // OUTAGE — the load failed. Distinct from "nothing configured": offer a retry.
               <div
@@ -477,9 +470,12 @@ export function VisibilityCaptureSheet({
                   <RefreshCw className="h-3.5 w-3.5" /> Retry
                 </button>
               </div>
-            ) : schema === undefined ? (
-              <div className="flex items-center justify-center py-16">
-                <Loader2 className="h-6 w-6 animate-spin text-[var(--brand-primary)]" />
+            ) : schema === undefined || !formReleased ? (
+              // Form schema and/or the guide still loading — one short loading state, then the whole form at once.
+              <div role="status" aria-live="polite" data-testid="capture-form-loading"
+                className="flex flex-col items-center justify-center gap-2 py-16 text-xs text-gray-500">
+                <Loader2 className="h-6 w-6 animate-spin text-[var(--brand-primary)]" aria-hidden />
+                Loading…
               </div>
             ) : schema === null ? (
               // Genuinely nothing configured (success:true + null/empty form).
@@ -494,6 +490,9 @@ export function VisibilityCaptureSheet({
                 </p>
               </div>
             ) : (
+              <>
+              <SalesGuideNotice result={guideLoad.result} onRetry={guideLoad.retry} updatedNote={guideLoad.updatedNote}
+                shownFieldIds={guideShownFieldIds(schema, { programCategory: outlet.programCategory })} />
               <VisibilityCaptureForm
                 schema={schema}
                 mode="SALES"
@@ -518,9 +517,12 @@ export function VisibilityCaptureSheet({
                 captureHold={locationSetting.captureHold}
                 // "Distance from outlet" under each fenced photo — the server fence's own number, never ±accuracy.
                 measureFenceDistance={measureFenceDistance}
-                // Visibility Guide: the per-photo "Expected: …" line (display only; null = no guide).
+                // Visibility Guide (display only; null = no guide / off / failed): a guide box per mapped camera field (D2a).
                 guide={guide}
+                // Partial re-capture: the kept + flagged photos of the last submission as tap-to-enlarge thumbnails.
+                lastPhotos={lastPhotos}
               />
+              </>
             )}
             </div>
           </div>

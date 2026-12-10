@@ -10,6 +10,7 @@ import { ScratchApprovalsModule } from './scratch-approvals.module';
 import { ScratchApprovalsService } from './scratch-approvals.service';
 import { ScratchApprovalsController, ScratchCardDecisionController } from './scratch-approvals.controller';
 import type { JwtPayload } from '../../common/decorators/current-user.decorator';
+import { ScratchApproversController } from './scratch-approvers.controller';
 
 @Global()
 @Module({
@@ -31,11 +32,12 @@ describe('ScratchApprovalsModule (WP-B1)', () => {
     expect(mod.get(ScratchApprovalsService)).toBeInstanceOf(ScratchApprovalsService);
     expect(mod.get(ScratchApprovalsController)).toBeDefined();
     expect(mod.get(ScratchCardDecisionController)).toBeDefined();
+    expect(mod.get(ScratchApproversController)).toBeDefined();
     await mod.close();
   });
 
-  it('role matrix: HO + Gifsy only on every route; never MIS, SALES or GIFSY_STAFF; module-flag guard on both', () => {
-    const want = ['CLIENT_ADMIN', 'GIFSY_ADMIN'];
+  it('role matrix: HO + Gifsy + MIS (MIS only with a grant — checked in the service); never SALES or GIFSY_STAFF; module-flag guard on both', () => {
+    const want = ['CLIENT_ADMIN', 'GIFSY_ADMIN', 'MIS_USER'];
     for (const n of ['list', 'export', 'preview', 'confirm']) expect(roles(ScratchApprovalsController.prototype, n)).toEqual(want);
     for (const n of ['approve', 'reject']) expect(roles(ScratchCardDecisionController.prototype, n)).toEqual(want);
     expect(guards(ScratchApprovalsController)).toContain(ScratchFeatureGuard);
@@ -44,7 +46,13 @@ describe('ScratchApprovalsModule (WP-B1)', () => {
 });
 
 describe('ScratchApprovalsService — refusals before any DB work', () => {
-  const prisma = { $transaction: jest.fn(), scratchCampaign: { findFirst: jest.fn() } } as unknown as PrismaService;
+  // No approver grant exists ⇒ an MIS user is refused like any other read-only role (scratch-approvers.spec.ts has the grant cases).
+  const prisma = {
+    $transaction: jest.fn(),
+    scratchCampaign: { findFirst: jest.fn() },
+    scratchApproverGrant: { findFirst: jest.fn(async () => null) },
+    user: { findFirst: jest.fn(async () => null) },
+  } as unknown as PrismaService;
   const svc = new ScratchApprovalsService(prisma, {} as never);
   const u = (role: string, assumed?: boolean): JwtPayload => ({ sub: 'u1', role, clientId: 't1', phone: '', name: 'x', ...(assumed ? { assumed } : {}) }) as JwtPayload;
 

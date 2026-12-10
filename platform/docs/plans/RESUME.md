@@ -10,8 +10,11 @@
 > [`archive/RESUME-ARCHIVE-2026-11-15.md`](archive/RESUME-ARCHIVE-2026-11-15.md) (the full chronology up to 2026-11-15,
 > incl. the CUTOVER LEDGER #14–#52). **Never trust a SHA written here over `git log` + the serving image (§7).**
 >
-> Last updated: **2026-12-05** (prod = `main` = `develop` = staging = **`1231b8d6`**, the batched release — owner-dispatched
-> + verified 2026-12-05; the Cloudflare download-cache leak is FIXED on prod — §1, §8).
+> Last updated: **2026-12-09** — prod = `main` = **`e52081b4`** (serving, verified 2026-12-09 09:33 IST = `fb14bdf5` + cherry-picked
+> payout-tracker fix + CI jest-memory fix; hotfix `46fa90da` inside — §1); `develop` = staging = **`e5659eed`** (serving, verified 2026-12-09 as XSR1 at phone width: one-screen Redeem — new outlet by name + beat, wrong OTP refused next to the OTP box, first Submit only shows the cards, double tap = one redemption, new outlet found by name with its beat; Pladis "beats + ISR mapping" switch now ON on staging). Before that `be9d61b0` (verified: ⚠️ PLATFORM-WIDE scratch-only server block, owner-approved — Pladis roles blocked on loyalty APIs, Deoleo/Bajaj/Gifsy unaffected; release notes §3). Before that `1166acaa` (verified per role: Summary rates/people/zone tables + 2 charts, Login history for HO/Gifsy — HO ✅ SO ✅ XSR1 ✅ (no menu, API 403); earlier `2f4fa2de` verified
+> 2026-12-09) = prod + the Pladis scratch batch `fc174e6b` (verified per role 2026-12-08, 6 additive migrations — scratch row §3)
+> + scratch Downloads menu item (checked on staging as HO ✅ / XSR1 hidden ✅) + docs. Scratch batch → the NEXT prod release
+> (owner 2026-12-08); release = clean merge of `develop` into `main` (not a fast-forward any more).
 
 Multi-tenant FMCG **trade-loyalty** platform. Operator **Gifsy**; live clients **Deoleo** (since July 2026) and
 **Bajaj Consumer Care** (go-live November 2026). Backend `api/` (NestJS + Prisma 7 — owns the DB and ALL business logic)
@@ -20,12 +23,42 @@ work on **`develop`** (auto-deploys to staging); prod ships from **`main`** by a
 
 ---
 
-## 1. Where things stand (2026-12-04)
+## 1. Where things stand (2026-12-08)
 
 | | SHA | Since | Notes |
 |---|---|---|---|
-| **Production** = **`main`** = **`develop`** | **`1231b8d6`** | 2026-12-05 (owner-dispatched) | Verified 2026-12-05: api + frontend + exports + sales-import + migrate images `1231b8d6`, revisions `gifsy-api-00112-rhc` / `gifsy-frontend-00101-vlm` at 100%; `gifsy-migrate-zhpnz` succeeded, applied `20261203100000_scratch_payout_export_card_utr`, `20261203120000_scratch_cards_paid_utr_idx`, `20261204100000_scratch_request_keys`; no API/frontend errors after the deploy; Cloudflare fix LIVE on prod (anonymous `.xlsx`/`.csv` on bajajloyalty + deoleo → 401 `private, no-store`, CF BYPASS); Bajaj + Deoleo login pages render their own branding. Backup before: `1796406775725`. `voucher-dispersal-drain-prod` paused for the deploy and resumed (ENABLED). | Scratch cards stay OFF on prod (flag off, edge worker NOT deployed). |
-| Previous prod | `c9967185` | ~2026-12-03 | Points-engine payment release (release log in [`../DOCS-INDEX.md`](../DOCS-INDEX.md)). |
+| **Production** = **`main`** | **`e52081b4`** | 2026-12-08/09 | **Now serving `e52081b4`** (seen 2026-12-09 09:33 IST: api + frontend images) = `fb14bdf5` + 2 cherry-picks (payout-tracker wording `b0d59429`, CI jest worker recycling `e52081b4`); release record for it is with the releasing session. Before that: Release of `1231b8d6..fb14bdf5` (25 commits; contents below). **No migrations** in the range. Includes the 2026-12-07 hotfix `46fa90da`. Scratch cards still dormant on prod. `develop` is ahead by the Pladis scratch batch (§3). |
+| Hotfix | `46fa90da` | 2026-12-07 | Visibility rejection reason shown to reps (item 1 below) — `1231b8d6` + this fix; merged back into `develop` (`171db764`) so the 12-08 release was a fast-forward. |
+| Previous prod | `1231b8d6` | 2026-12-05 (owner-dispatched) | Verified 2026-12-05: api + frontend + exports + sales-import + migrate images `1231b8d6`, revisions `gifsy-api-00112-rhc` / `gifsy-frontend-00101-vlm` at 100%; `gifsy-migrate-zhpnz` succeeded, applied `20261203100000_scratch_payout_export_card_utr`, `20261203120000_scratch_cards_paid_utr_idx`, `20261204100000_scratch_request_keys`; no API/frontend errors after the deploy; Cloudflare fix LIVE on prod (anonymous `.xlsx`/`.csv` on bajajloyalty + deoleo → 401 `private, no-store`, CF BYPASS); Bajaj + Deoleo login pages render their own branding. Backup before: `1796406775725`. `voucher-dispersal-drain-prod` paused for the deploy and resumed (ENABLED). | Scratch cards stay OFF on prod (flag off, edge worker NOT deployed). |
+| Earlier prod | `c9967185` | ~2026-12-03 | Points-engine payment release (release log in [`../DOCS-INDEX.md`](../DOCS-INDEX.md)). |
+
+**Shipped in `fb14bdf5` (2026-12-08) + hotfix `46fa90da` (2026-12-07)** — every item ⚠️ platform-wide, owner-approved in session:
+1. **Visibility rejection reason for reps** (`732d3df3` / hotfix `46fa90da`): sales list + outlet-card endpoints add
+   `rejectionReasonText` ("Code label — note"; "Other (no details given)"; "No reason recorded") and `flaggedPhotos`;
+   shown once per rep screen (list, capture sheet, re-capture form, outlet card, Tasks). Display-only.
+2. **Visibility location** (`89ce4fe0`): GPS fields hidden for the outlet (`visibleWhen`) never block submit; the photo
+   shutter fix waits up to 15 s (`GEO_ACQUIRE_PHOTO_MAX_MS`, precise-GPS tenants; others 5 s) and keeps a reading taken
+   during that wait. → [`LOCATION-GATE.md`](LOCATION-GATE.md)
+3. **Same-store sales growth on Overview** (`45f099cd`, `1b4ea08d`, v2 `08abd0a7`): MoM/QoQ/YoY, growth bridge with hover
+   definitions and % of current sales per step; NEW split into **Newly onboarded** (earliest KYC approval on/after the
+   per-tenant `newOutletCutoffDate` — Gifsy-admin setting, no future dates) vs **Restarted**; no cut-off → one "Started
+   billing" step; in-progress months read "1–N Mon"; Excel has a Bridge sheet.
+4. **Camera-blocked guide on all six cameras** (`8dccfd67`, `fb14bdf5`): shared `lib/camera-guide.ts`,
+   `CameraErrorPanel`, `CameraBlockedGuide` — two levels (phone + browser), device-aware, a "most likely" hint only when
+   the browser proves it, **Retry camera**, inline "Watch how" video from the Help guide "Allow camera access (Android)"
+   or "(iPhone)", picked by device. → [`HELP-VIDEOS.md`](HELP-VIDEOS.md) entries 3 / 3b
+5. **Re-KYC fix** (`150ed301`, `6062275d`): a doc slot / required text field with nothing (valid) on file is editable +
+   required even if not flagged; on-file items stay locked + carried forward; the server computes on-file docs + text
+   issues; a read failure shows a blocking Retry. Opened slots are recorded `NOT_ON_FILE` and tagged "Newly captured"
+   for reviewers. Option A: a missing cheque is demanded only when payment details change, a missing registration doc
+   only when GST/PAN change. **Payment details = one group** (any payout flag opens bank + UPI + cheque; the flagged field
+   is highlighted; the form opens on the flagged rail). A changed bank account/IFSC needs a NEW cancelled cheque (server
+   400 + wizard); UPI sends no cheque. Legacy drafts keep per-field filtering at approval.
+6. **Admin Outlet Wallet statement** (`86e49c68`, `3e7b0dc7`): month-range statement + Excel/PDF with payout lines.
+7. **Tests + CI** (`d4ab03b5`, `ecbd2788`, `36e80636`): develop pushes run the suites once; **required pre-release
+   real-Postgres DB tests** in the prod deploy (`pre-release-db-tests.yml`, `npm run test:db`; `skip_db_tests` = emergency
+   only — §6); local gates capped at 3 workers.
+8. Scratch-card module changes (old-app look, Allocate rebuild, Approvals tab) — still **dormant** on prod.
 
 **Shipped in `c9967185` — Points-engine payment work for Bajaj** (→ [`POINTS-COMPUTE-ENGINE-DESIGN.md`](POINTS-COMPUTE-ENGINE-DESIGN.md) §3e–§3g, [`PAYOUT-TRACKER.md`](PAYOUT-TRACKER.md) §9a):
 - ⚠️ Platform-wide, always on: the engine pays **KYC-approved outlets only**; held-back outlets are lost for that month.
@@ -83,7 +116,12 @@ kept in §4 (owner queue) and §8 (traps).
 | Work | Branch / worktree | State | Read |
 |---|---|---|---|
 | **Hide achievement-only KPIs** (case KPIs BSC / FB1 / FB2 Cases, `KpiDef.achievementOnly`) from sales / partner screens + offers — ⚠️ PLATFORM-WIDE helper, owner-approved | `feat/payout-tracker` (worktree `rel-next5`), **uncommitted** | Built; audit fixes were in progress on 2026-11-27. No commit for it found in git on 2026-12-04 — status unknown, check the worktree | this row |
-| **Scratch cards module** (Pladis `pladisindia`; tenant-scoped, flag `scratchCards`) — Phase 1b | merged into `develop`; worktree `scratch-cards` (`feat/scratch-cards`) | Phase 1a code is on prod (`c9967185`) but dormant (flag off, edge worker NOT deployed). Phase 1b + the 2026-12-04 screen-pass / UI-UX / dual-audit fixes (`3df76022`, migration `20261204100000_scratch_request_keys`) on **staging only** (`develop`), staging-verified 2026-12-04 (request-key retries, 375 px phone layout, flag wording); + outlet page shows what was paid (2026-12-04). Then Pladis UAT (waiting on their inputs) → the batched release (§1) | `SCRATCH-CARD-MODULE-PLAN.md` RESUME row (+ `SCRATCH-RELEASE-NOTES.md` for release) |
+| **Scratch cards module** (Pladis `pladisindia`; tenant-scoped, flag `scratchCards`) — Phase 1b + Pladis batch | merged into `develop`; worktree `scratch-cards` (`feat/scratch-cards`) | Phase 1a + 1b code is on prod (`1231b8d6`, 2026-12-05) but dormant (flag off, edge worker NOT deployed, no Pladis tenant on prod). **2026-12-08: the Pladis batch `fc174e6b` is LIVE ON STAGING and `develop` contains it** (MIS approve right, Card history, head office Outlet list / Employee hierarchy / Downloads, no delivery status for sales, resend by channel, the two Pladis switches, 194R carry-over for no-ID outlets, bulk allocation by Excel). Verified per role on staging: 8/8 PASS. Both Pladis switches OFF everywhere. Prod-ready from the scratch side. **Its prod migrations are additive only (6):** `20261207100000_scratch_approver_grants`, `20261207120000_scratch_card_history_idx`, `20261207140000_scratch_outlet_beats_isr_mapping`, `20261208100000_scratch_outlet_tds_same_as`, `20261208120000_scratch_outlet_name_keys`, `20261208140000_scratch_allocation_bulk_key_unique`. Next: Pladis UAT (waiting on their inputs; guide `platform/docs/SCRATCH-CARD-UAT-GUIDE.md`) → the next batched prod release from `develop` (owner go) | `SCRATCH-CARD-MODULE-PLAN.md` RESUME row (+ `SCRATCH-RELEASE-NOTES.md` for release) |
+| **Overview = approved-KYC outlets only** (owner 2026-12-09: "show all the information as per the approved outlets only in the Overview") — ⚠️ PLATFORM-WIDE, owner-approved in session ("All clients", incl. Deoleo) | `feat/overview-approved-only` (worktree `.claude/worktrees/overview-approved`), 2 commits (build + audit/owner-decision round), **not pushed** | Every Overview card is filtered ON THE SERVER to outlets whose KYC is currently approved (the canonical points / payout gate — `api/src/admin-core/dashboards/overview-kyc-scope.ts` reusing `loadOutletPayability` / `isPartnerPayable`): Monthly billing progress (+ comparison, "slower than usual", behind-pace / bucket drill-downs + Excel), Same-store growth (+ Excel), Key metrics (active partners, points liability / owed, pending visibility) + Payout summary incl. pending payouts (the /kpis figures use ONE SQL subquery `approvedPartnerIdsSql` — no id lists; proven against the JS gate on real Postgres in `overview-kyc-scope.pglite.spec.ts`), the card's **Download Target vs Sales** (`kycScope=APPROVED`; same not-approved number as the card, bucket-accurate for bucket downloads; the Reports page is unchanged) and the **Daily Ops Digest** billing block (owner 2026-12-09 "approved only everywhere"). **Pending KYC tile is NOT scoped** (the approval queue). Every scoped tile/card says "Approved-KYC outlets only" (+ "N outlets with KYC not yet approved are not counted"; drill-downs say how many would have been in that list); notes only when the API returns `kycScope`. Not changed: the Dashboards sub-pages (KYC / Program Health / Operations / Finance). Disclosed, left as-is: money figures (liability, payouts) follow TODAY's approval; per-owner latest-submission rule for multi-outlet owners (prod has 0); userId-only legacy submissions ignored (same as the engine). Next: gates → staging runtime check on Bajaj → owner go to push | this row |
+| **Visibility Guide: campaign "Can replace" photo + rep top card removed** (D5a / D2a) — ⚠️ shared code, owner-approved 2026-12-09 (only Bajaj has a guide) | `feat/guide-campaign-slot` (worktree `.claude/worktrees/guide-slot`), committed, **not pushed** | Built + targeted tests green. Each campaign names the photo it can replace (Photo 1 / Photo 2 / Any photo; started campaigns may change it); resolver, reviewer strip, rep per-photo lines and Excel "Expected POSM" follow it; the rep's "What to photograph this month" card is gone (per-photo lines + a small notice only when there is no photo to put it on). **One additive migration:** `20261209100000_visibility_guide_campaign_replace_slot` (`replaceSlot INTEGER DEFAULT 1` — existing rows incl. live "ADHO Abhyanga Snan" → Photo 1). Next: full gates, audit, staging check as Bajaj (rep + reviewer + editor), then the batched release | `VISIBILITY-GUIDE-DESIGN.md` D2a / D5a |
+| **Visibility Guide: campaign "Can replace" photo + rep top card removed** (D5a / D2a) — ⚠️ shared code, owner-approved 2026-12-09 (only Bajaj has a guide) | `feat/guide-campaign-slot` (worktree `.claude/worktrees/guide-slot`), committed, **not pushed** | Built + targeted tests green. Each campaign names the photo it can replace (Photo 1 / Photo 2 / Any photo; started campaigns may change it); resolver, reviewer strip, rep per-photo lines and Excel "Expected POSM" follow it; the rep's "What to photograph this month" card is gone — each camera field has a fixed-height guide box (skeleton while loading, so no button moves), and a notice just above Submit lists guide photos whose field isn't shown, campaigns for a photo the outlet doesn't take, unplaced campaigns and load errors. Audit round 1 fixed (hidden-field photos, layout jump, editor/end-now edge cases, reviewer "Photo 1: …, or <campaign>" rows, preview mirrors the form). **One additive migration:** `20261209100000_visibility_guide_campaign_replace_slot` (`replaceSlot INTEGER DEFAULT 1` — existing rows incl. live "ADHO Abhyanga Snan" → Photo 1). Next: full gates, audit, staging check as Bajaj (rep + reviewer + editor), then the batched release | `VISIBILITY-GUIDE-DESIGN.md` D2a / D5a |
+| **Visibility Guide: campaign "Can replace" photo + rep top card removed** (D5a / D2a) — ⚠️ shared code, owner-approved 2026-12-09 (only Bajaj has a guide) | `feat/guide-campaign-slot` (worktree `.claude/worktrees/guide-slot`), committed, **not pushed** | Built + targeted tests green. Each campaign names the photo it can replace (Photo 1 / Photo 2 / Any photo; started campaigns may change it); resolver, reviewer strip, rep per-photo lines and Excel "Expected POSM" follow it; the rep's "What to photograph this month" card is gone — the sheet shows "Loading…" until the guide settles (≤ 4 s) and then the whole form: a plain guide box per camera field ("Expected: …" + image, "or: <campaign>" + image), and above the form the notice (no-guide banner, photos the outlet hides, "doesn't apply here" campaigns, also-valid, warnings) + load error/Retry. Reviewer strip = compact text summary. Audits r1 + r2 fixed. **One additive migration:** `20261209100000_visibility_guide_campaign_replace_slot` (`replaceSlot INTEGER DEFAULT 1` — existing rows incl. live "ADHO Abhyanga Snan" → Photo 1). Next: full gates, audit, staging check as Bajaj (rep + reviewer + editor), then the batched release | `VISIBILITY-GUIDE-DESIGN.md` D2a / D5a |
+| **Re-capture sheet shows the photos** (kept/approved photo as a thumbnail + "Your last photo" under each flagged reason; tap → full-screen viewer) — ⚠️ PLATFORM-WIDE, owner-approved in session 2026-12-10 ("Approved + flagged photo, all clients") | `feat/recapture-show-photos` (worktree `.claude/worktrees/recap-photos`, on top of `feat/overview-approved-only` + the guide changes), committed, **not pushed** | Built + audit round 1 fixed; targeted tests green (api `src/visibility` 27 suites / 669; platform visibility dirs 13 files / 189; api + platform type-check clean). API: `GET sales/captures/:id/photos` + the photo-view media stream also accept the **re-capture right** (`mayRecapture` = the FULL resubmit gate: sent back, current window, capture level, photo-approval mode, in team, outlet still in visibility scope — owner: anyone who may resubmit may see the photos) — every client; no new path; on clients without `salesPhotoViewLevels` an unknown capture id = the same 403 as denied. FE: `RecapturePhotos.tsx` (`useLastCapturePhotos`, `LastPhotosNotice`, `LastPhotoRow`) in the partial re-capture form only; fixed 64 px placeholder + one live region; 4xx = server message once, no Retry; offline/5xx = one list Retry; per-image Retry; "Not in your last submission"; viewer portalled with current labels. Next: full gates, independent re-audit, runtime check as a Bajaj rep on staging (CHANGES_REQUESTED capture; also a Deoleo-like client without `salesPhotoViewLevels`), then the batched release | `VISIBILITY-POSM-DESIGN.md` §19 |
 | **MSG91 webhook "Add Condition"** (receive only portal reports) | — | Owner deferred 2026-11-19. ⚠️ Can't simply filter on `crqid`: scheme sends and some untracked paths carry none (their reports would be lost). Needs a design. | this row |
 
 Everything listed here on 2026-11-24 (delivery address on the fulfilment sheet etc.) shipped in `fe7900af`; the target
@@ -91,11 +129,10 @@ Everything listed here on 2026-11-24 (delivery address on the fulfilment sheet e
 
 ## 4. What's next / waiting on the owner
 
-0. 🚨 **Cloudflare download-cache leak — PROD STILL EXPOSED** (§8). The code fix `19d8f279` ships with the next batched
-   release. Independent of that, the owner can do now: Cloudflare zone Cache Rule "bypass cache for `/api/*`" + Purge
-   Everything (pending).
-0a. **Next prod release = develop as ONE batch** after scratch Phase 1b is finished (Pladis UAT + its pending fixes) —
-   owner decision 2026-12-04; no cherry-pick release (§1).
+0. **Cloudflare download-cache leak** — code fix LIVE on prod since `1231b8d6` (§8). Still optional for the owner:
+   Cloudflare zone Cache Rule "bypass cache for `/api/*`" + Purge Everything (pending).
+0a. **Next prod release = develop as ONE batch** (now: the Pladis scratch batch `fc174e6b`, READY; owner 2026-12-08: goes in the NEXT prod release — NOT in the `e52081b4` release (main got the payout-tracker + CI fixes as cherry-picks); release = clean merge of develop; handover = `SCRATCH-RELEASE-NOTES.md` §2) — owner
+   decision 2026-12-04; no cherry-pick release (§1). Exception made: hotfix `46fa90da` (2026-12-07).
 0b. **Payout-tracker go-live steps 3–4** (owner creates the prod scheduler `payout-tracker-prod`; Bajaj WhatsApp
    templates in the console) — status not re-recorded here since 2026-11-27; check before relying on it.
 0c. **Bajaj December points rules (do in this order):** first finish November (BSC points credit not done yet). Only
@@ -104,6 +141,12 @@ Everything listed here on 2026-11-24 (delivery address on the fulfilment sheet e
    v5 (= v3) on prod is the only rule that reads visibility.
 0d. **Deoleo fund reconciliation:** no opening balance and no receipts yet → low-balance e-mails are paused until an
    opening balance exists. The opening date must be **on or before 1 Sep 2026**, or Aug–Oct payouts drop out.
+0e. **Pending prod one-offs after the 2026-12-08 release** (owner go for each — prod writes):
+   - **Bajaj `newOutletCutoffDate` = 2026-05-01** (Gifsy Settings card) — until set, prod same-store shows one "Started
+     billing" step instead of Newly onboarded vs Restarted.
+   - **Two camera help guides + videos on Bajaj prod**: "Allow camera access (Android)" + "Allow camera access (iPhone)".
+     Prod still has the single old-text "Allow camera access" guide with no video, so "Watch how" doesn't show — copy
+     both via the Gifsy console (`HELP-VIDEOS.md` entries 3 / 3b).
 1. **Open owner decisions (2026-11-27):**
    - KYC business-document change — estimate only so far.
    - October cases for the Oct–Dec (Q3) consistency bonus.
@@ -125,11 +168,21 @@ Everything listed here on 2026-11-24 (delivery address on the fulfilment sheet e
    - **MSG91 WhatsApp report webhook** auto-paused 2026-11-24 (burst from direct MSG91 campaigns). Prevention options,
      none chosen: keep 2 API instances warm / schedule the missed-report reconcile / big campaigns from a separate number.
    - **Program Health (optional)**: "Redeemed (period)" includes imported vendor burns; held balances are not in the
-     liability. Offered: split the card / show held next to liability.
+     liability. Offered: split the card / show held next to liability. *(2026-12-09, branch `feat/voucher-code-permission`,
+     not yet pushed: "Redeemed" is now NET of redemption-order refunds, with a "deducted − refunded (N failed orders)"
+     sub-line; each refund comes off the month of its DEDUCTION (OTP confirm), never the order's creation month, so
+     net ≥ 0 by construction; un-nettable refunds are shown as "not subtracted" — definition in `GO-LIVE-ISSUE-LIST.md`
+     (dashboards row) + `program-health-dashboard.service.ts`. Imported vendor burns are still inside the gross.)*
    - **Edge**: estimate only — needs screenshots of what client users see.
 3. **Bajaj TDS method — decide BEFORE the first live Bajaj credit payout.** With no `tdsPolicy` row Bajaj resolves to
    the default `{SEC_194C, GROSS_UP}` (`api/src/tenant/tenant-settings.service.ts`). Owner to confirm on Gifsy → TDS
    Treatment. (Not re-checked since 2026-11-24.)
+3a. **Central TDS system (owner 2026-12-08) — for the TDS work stream.** The owner wants TDS to be ONE central system
+   that applies the client's Deduct / Gross-up selection across EVERY benefit type (loyalty incentives, cash
+   redemptions, gifts, visibility, off-portal payments, scratch-card prizes), not per module. Scratch prizes (an
+   incentive, additional to the other types) are recorded today with "TDS method not yet recorded" and shown at the
+   client-borne gross-up figure — nothing blocks Pladis go-live. Current state, code pointers and the open questions:
+   [`SCRATCH-CARD-MODULE-DESIGN.md`](SCRATCH-CARD-MODULE-DESIGN.md) §6A.8.
 4. **Bajaj points (November onward):** rules spec [`BAJAJ-POINTS-RULES-SPEC.md`](BAJAJ-POINTS-RULES-SPEC.md); engine
    first live month = `2026-11` on prod + staging. November payout file sent (§1); November BSC points credit still to
    do — never credit points without the owner.
@@ -226,9 +279,8 @@ Detailed runbooks: [`runbooks/PROD-CUTOVER-RECORD.md`](runbooks/PROD-CUTOVER-REC
 
 ## 8. Known traps (read before touching the area)
 
-**🚨 Cloudflare edge-cached API downloads (found 2026-12-03, staging screen pass) — ⚠️ PROD STILL EXPOSED**
-- Status 2026-12-05: the code fix `19d8f279` is LIVE on prod (`1231b8d6`, verified with anonymous requests). Before that, prod (`c9967185`) was exposed; it got it with the next
-  batched release (§1). The owner's Cloudflare cache rule + purge is still pending and can be done now, independently.
+**🚨 Cloudflare edge-cached API downloads (found 2026-12-03, staging screen pass) — ✅ fixed on prod since `1231b8d6`**
+- Status 2026-12-05: the code fix `19d8f279` is LIVE on prod (`1231b8d6`, verified with anonymous requests). Before that, prod (`c9967185`) was exposed. The owner's Cloudflare cache rule + purge is still pending (optional, independent).
 - API responses had NO `Cache-Control`, so Cloudflare applied its defaults to any `/api/…` URL ending in a
   "static" extension (`.xlsx`, `.csv`): stored at the EDGE for 4 h keyed by URL only and served to the next caller
   **without a login** (`CF-Cache-Status: HIT` on an anonymous curl of the Pladis redemption-history Excel), and told
@@ -241,7 +293,7 @@ Detailed runbooks: [`runbooks/PROD-CUTOVER-RECORD.md`](runbooks/PROD-CUTOVER-REC
   **Plus** a Cloudflare zone Cache Rule "bypass cache for `/api/*`" + Purge Everything (owner, in the dashboard —
   no Cloudflare token with cache permissions exists on the laptop). The zone rule may NOT cover the
   `gifsy-proxy` worker's own `fetch()` to `*.run.app`; the origin header is what closes it for good.
-- **Status:** LIVE + verified on staging (`16951e27`, 2026-12-03). **PROD still exposed — owner decided 2026-12-04: no hotfix; it MUST ship in the next prod release** (then anonymous-curl proof on bajaj/deoleo hosts). Owner's Cloudflare rule + purge: pending.
+- **Status:** LIVE + verified on staging (`16951e27`, 2026-12-03) and on prod (`1231b8d6`, 2026-12-05, anonymous-curl proof on bajaj/deoleo hosts). Owner's Cloudflare rule + purge: pending.
 - **Rule:** never return per-user data without `private, no-store`; never name a download route with a file
   extension unless the response is public. After any deploy touching downloads, prove it with an ANONYMOUS
   `curl -sI https://<host>/api/<download>.xlsx` (no `HIT`, header = `private, no-store`).
@@ -327,6 +379,15 @@ Detailed runbooks: [`runbooks/PROD-CUTOVER-RECORD.md`](runbooks/PROD-CUTOVER-REC
 - Bulk write loops in one interactive `$transaction` time out at tenant scale → chunk, or raise the timeout for money paths.
 - Re-KYC has two entry paths (in-app flips the submission; bulk upload sets only `Outlet.reKycFlags`) → gate on
   `isReKycActionable(flags, latestStatus)`.
+- **Re-KYC on imported outlets:** imported outlets (e.g. the Bajaj prod import) never had an owner photo / address proof
+  on file. Before `150ed301` (prod `fb14bdf5`) a re-KYC that didn't flag those slots dead-ended; now any slot / required
+  text with nothing valid on file opens as "Not on file — please capture" and is recorded `NOT_ON_FILE`. "On file" is
+  computed by the server from the last accepted submission — never re-derive it on the phone.
+- **Re-KYC payment details are ONE group:** any payout flag opens bank + UPI + cheque; a changed bank account/IFSC needs a
+  NEW cancelled cheque (server 400) — the old cheque is never carried to a new account or a UPI submission.
+- ⚠️ **Known issue, OPEN (not fixed) — re-KYC for a multi-outlet partner:** the on-file docs are computed per
+  PARTNER, not per outlet; and approval writes the staged address to the
+  partner's **PRIMARY** outlet, not necessarily the outlet being re-KYC'd. → [`PARTNER-MULTI-OUTLET.md`](PARTNER-MULTI-OUTLET.md) §2.5b
 - Staging and prod share the private-IP Cloud SQL instance `gifsy-db` (DBs `gifsy_staging` / `gifsy_prod`): every
   one-off op guards `current_database()` first. One-off jobs use raw `pg` (Prisma 7 driver adapter: bare `new PrismaClient()` fails).
 - Never `prisma migrate dev`. Run `prisma generate` before gating a schema change.
@@ -358,6 +419,12 @@ Detailed runbooks: [`runbooks/PROD-CUTOVER-RECORD.md`](runbooks/PROD-CUTOVER-REC
   GIFSY_STAFF went to `/gifsy` on hard refresh) — wait for a ready flag.
 - **Photo GPS:** two photos taken close together share ONE precise-GPS lookup; never reuse a reading > 10 s old;
   PERMISSION_DENIED latches, TIMEOUT / POSITION_UNAVAILABLE are transient (`fix/gps-photo-overlap`, shipped in release/next).
+  Exception since `89ce4fe0` (prod `fb14bdf5`): the visibility shutter waits up to 15 s (`GEO_ACQUIRE_PHOTO_MAX_MS`) on
+  precise-GPS tenants and keeps a reading taken DURING its own wait even if > 10 s old; readings from before the wait
+  are still rejected. Visibility submit only requires location on GPS fields VISIBLE for the outlet.
+- **Camera blocked:** all six cameras share `lib/camera-guide.ts` + `CameraErrorPanel` / `CameraBlockedGuide`. The
+  "Watch how" video is found by Help-guide TITLE (camera + allow/access; "iPhone" picks the iPhone guide) and needs a
+  guide WITH a video — renaming those guides breaks it (`HELP-VIDEOS.md` §3).
 - **Location required ≠ distance blocking.** `requireLocation` only requires a real fix (and records
   `LOCATION_FENCE_BLOCK` audit rows where a fence already blocks). The 200 m block is separate: KYC blocks only under
   `outletMasterGeo`; visibility only under `outletMasterGeo` or the tenant's own `visibilityConfig.geoFence.enabled` +

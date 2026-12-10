@@ -20,7 +20,7 @@ const camp = (over: Partial<ScratchMeCampaign> = {}): ScratchMeCampaign => ({
 });
 const meWith = (campaigns: ScratchMeCampaign[]) => ({
   role: 'GIFSY_ADMIN', kind: 'GIFSY', readOnly: false, seesAmounts: true, canExport: true, sales: null,
-  nav: { dashboard: true, allocate: true, redeem: false, transactions: true, unclaimed: true, reports: true, setup: true }, campaigns,
+  nav: { dashboard: true, allocate: true, redeem: false, transactions: true, unclaimed: true, reports: true, setup: true, approvals: true, cardHistory: true }, campaigns,
 });
 
 type Reply = { ok: true; campaigns: ScratchMeCampaign[] } | { ok: false; message: string } | { pending: Promise<unknown> };

@@ -10,6 +10,7 @@ import { SalesNotificationsService } from '../notifications/sales-notifications.
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { istMonthBounds, istMonthKey } from '../common/ist-date';
 import { parseDashboardMonth } from './dashboards/dashboard-month';
+import { joinsApprovedOwners, kpiRawCall, kpiRawMock } from './kpis-raw-mock-spec';
 
 /** The IST month `back` months before the current one (relative to today — never hardcoded). */
 function monthBack(back: number): string {
@@ -18,12 +19,16 @@ function monthBack(back: number): string {
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
 }
 
+const raw = kpiRawMock(() => ({
+  activePartners: 7,
+  pendingVisibility: 2,
+  wallets: { pos: 900, neg: 0, negN: 0 },
+  payoutSummary: [{ status: 'SUCCESS', n: 4, amt: BigInt(40000) }, { status: 'FAILED', n: 1, amt: BigInt(1000) }],
+  pendingPayouts: { n: 6, amt: BigInt(77700) },
+}));
 const mockPrisma = {
-  channelPartner: { count: jest.fn() },
+  $queryRaw: raw,
   kycSubmission: { count: jest.fn() },
-  visibilityCapture: { count: jest.fn() },
-  wallet: { aggregate: jest.fn() },
-  payoutTransaction: { groupBy: jest.fn(), aggregate: jest.fn() },
   outlet: { findMany: jest.fn() },
 };
 const mockTenantSettings = { getVisibilityEnabledUncached: jest.fn(), getEffectiveSettings: jest.fn() };
@@ -35,15 +40,7 @@ describe('AdminCoreService.dashboardKpis — dashboard month', () => {
 
   beforeEach(async () => {
     jest.clearAllMocks();
-    mockPrisma.channelPartner.count.mockResolvedValue(7);
     mockPrisma.kycSubmission.count.mockResolvedValue(3);
-    mockPrisma.visibilityCapture.count.mockResolvedValue(2);
-    mockPrisma.wallet.aggregate.mockResolvedValue({ _sum: { redeemablePoints: 900 }, _count: { _all: 0 } });
-    mockPrisma.payoutTransaction.groupBy.mockResolvedValue([
-      { status: 'SUCCESS', _count: { id: 4 }, _sum: { netAmountPaise: BigInt(40000) } },
-      { status: 'FAILED', _count: { id: 1 }, _sum: { netAmountPaise: BigInt(1000) } },
-    ]);
-    mockPrisma.payoutTransaction.aggregate.mockResolvedValue({ _count: { id: 6 }, _sum: { netAmountPaise: BigInt(77700) } });
     mockPrisma.outlet.findMany.mockResolvedValue([]);
     mockTenantSettings.getVisibilityEnabledUncached.mockResolvedValue(true);
     mockTenant.resolveVisibilityCaptureMode.mockResolvedValue('AMOUNT_UPLOAD');
@@ -63,7 +60,10 @@ describe('AdminCoreService.dashboardKpis — dashboard month', () => {
     const m = monthBack(2);
     const { start, endExclusive } = istMonthBounds(m);
     const res = await svc.dashboardKpis(user, undefined, parseDashboardMonth(m));
-    expect(mockPrisma.payoutTransaction.groupBy.mock.calls[0][0].where.createdAt).toEqual({ gte: start, lt: endExclusive });
+    const q = kpiRawCall(raw, 'payoutSummary')!;
+    expect(q.sql).toContain('p."createdAt" >= ? AND p."createdAt" < ?');
+    expect(q.values).toEqual(expect.arrayContaining([start, endExclusive]));
+    expect(joinsApprovedOwners(q.sql)).toBe(true);
     expect(res.payoutSummary).toEqual({
       SUCCESS: { count: 4, amountPaise: 40000 },
       FAILED: { count: 1, amountPaise: 1000 },
@@ -75,12 +75,14 @@ describe('AdminCoreService.dashboardKpis — dashboard month', () => {
     const m = monthBack(1);
     const res = await svc.dashboardKpis(user, undefined, m);
     expect(res.monthFilter.month).toBe(m);
-    expect(mockPrisma.payoutTransaction.groupBy.mock.calls[0][0].where.createdAt.gte).toEqual(istMonthBounds(m).start);
+    expect(kpiRawCall(raw, 'payoutSummary')!.values).toContainEqual(istMonthBounds(m).start);
   });
 
-  it('All time → the exact pre-month payout query (no createdAt)', async () => {
+  it('All time → no createdAt window (approved owners only)', async () => {
     const res = await svc.dashboardKpis(user, undefined, parseDashboardMonth('all'));
-    expect(mockPrisma.payoutTransaction.groupBy.mock.calls[0][0].where).toEqual({ partner: { clientId: 'bajaj' } });
+    const q = kpiRawCall(raw, 'payoutSummary')!;
+    expect(q.sql).not.toContain('p."createdAt"');
+    expect(joinsApprovedOwners(q.sql)).toBe(true);
     expect(res.monthFilter.month).toBe('all');
   });
 
@@ -95,19 +97,20 @@ describe('AdminCoreService.dashboardKpis — dashboard month', () => {
       expect(res.pendingVisibility).toBe(2);
       expect(res.totalRedeemablePoints).toBe(900);
       seen.push([
-        mockPrisma.payoutTransaction.aggregate.mock.calls[0][0].where,
-        mockPrisma.channelPartner.count.mock.calls[0][0].where,
+        kpiRawCall(raw, 'pendingPayouts'),
+        kpiRawCall(raw, 'activePartners'),
         mockPrisma.kycSubmission.count.mock.calls[0][0].where,
-        mockPrisma.wallet.aggregate.mock.calls[0][0].where,
-        mockPrisma.visibilityCapture.count.mock.calls[0][0].where,
+        kpiRawCall(raw, 'wallets'),
+        kpiRawCall(raw, 'pendingVisibility'),
       ]);
     }
     expect(seen[1]).toEqual(seen[0]);
     expect(seen[2]).toEqual(seen[0]);
-    expect((seen[0] as unknown[])[0]).toEqual({
-      partner: { clientId: 'bajaj' },
-      status: { in: ['PENDING', 'INITIATED', 'PROCESSING'] },
-    });
+    const pending = (seen[0] as Array<{ sql: string; values: unknown[] }>)[0];
+    expect(pending.sql).toContain('p."status"::text IN (?,?,?)');
+    expect(pending.values).toEqual(expect.arrayContaining(['PENDING', 'INITIATED', 'PROCESSING']));
+    expect(pending.sql).not.toContain('p."createdAt"');
+    expect(joinsApprovedOwners(pending.sql)).toBe(true);
   });
 
   it('a future month / garbage → 400 (never a silent fall back)', async () => {
@@ -116,6 +119,6 @@ describe('AdminCoreService.dashboardKpis — dashboard month', () => {
     const future = `${next.getUTCFullYear()}-${String(next.getUTCMonth() + 1).padStart(2, '0')}`;
     await expect(svc.dashboardKpis(user, undefined, future)).rejects.toBeInstanceOf(BadRequestException);
     await expect(svc.dashboardKpis(user, undefined, 'last-month')).rejects.toBeInstanceOf(BadRequestException);
-    expect(mockPrisma.payoutTransaction.groupBy).not.toHaveBeenCalled();
+    expect(raw).not.toHaveBeenCalled();
   });
 });

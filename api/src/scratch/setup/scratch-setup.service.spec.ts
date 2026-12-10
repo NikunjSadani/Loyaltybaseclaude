@@ -158,6 +158,22 @@ describe('ScratchSetupService — campaigns', () => {
     ).rejects.toThrow(/before the start/);
   });
 
+  it('"Hide the tier" ON: a template using the club variable is refused (listed with the reason); OFF ⇒ allowed past this rule', async () => {
+    const settings = { whatsapp: { link: { templateName: 'sc_link', bodyVars: ['club', 'link'] } } };
+    const on = makePrisma({}) as any;
+    on.client = { findUnique: jest.fn(async () => ({ features: { scratchCards: true, scratchHideTier: true } })) };
+    const e = (await errorText(
+      svc(on).createCampaign(user, { code: 'PL25', name: 'x', startDate: '2026-12-01', endDate: '2026-12-31', cardPrefix: 'PL', settings }),
+    )) as UnprocessableEntityException;
+    expect(e).toBeInstanceOf(UnprocessableEntityException);
+    expect(JSON.stringify((e.getResponse() as any).details.problems)).toMatch(/club \(tier\) variable/);
+    expect(on.scratchCampaign.create).not.toHaveBeenCalled();
+    const off = makePrisma({}) as any;
+    off.client = { findUnique: jest.fn(async () => ({ features: { scratchCards: true } })) };
+    const r = await svc(off).createCampaign(user, { code: 'PL25', name: 'x', startDate: '2026-12-01', endDate: '2026-12-31', cardPrefix: 'PL', settings }).catch((x) => x);
+    expect(JSON.stringify(r?.getResponse?.() ?? r)).not.toMatch(/club \(tier\) variable/);
+  });
+
   it('create: duplicate code ⇒ 409 with a clear message', async () => {
     const p = makePrisma({});
     p.scratchCampaign.create.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError('dup', { code: 'P2002', clientVersion: 'x' }));

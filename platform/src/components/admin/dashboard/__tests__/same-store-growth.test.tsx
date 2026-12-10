@@ -319,9 +319,17 @@ describe('SameStoreGrowthSection', () => {
     ));
   });
 
+  it('SS13b: an older API without kycScope → no approved-only claim', async () => {
+    mockFetch(() => okJson({ ...DATA }));
+    render(<SameStoreGrowthSection program="" month={CUR} />);
+    expect(await screen.findByTestId('same-store-title')).toBeInTheDocument();
+    expect(screen.queryByTestId('same-store-kyc-note')).not.toBeInTheDocument();
+  });
+
   it('SS13: outlets left out of the figures are called out (never silently dropped); a like-for-like partial month says so', async () => {
     mockFetch(() => okJson({
       ...DATA,
+      kycScope: 'APPROVED',
       periods: {
         current: { label: 'December 2026 (to day 5)', months: ['2026-12'], partial: { month: '2026-12', toDay: 5 } },
         previous: { label: 'November 2026 (to day 5)', months: ['2026-11'], partial: { month: '2026-11', toDay: 5 } },
@@ -331,6 +339,7 @@ describe('SameStoreGrowthSection', () => {
         notInOutletMaster: { outlets: 3, previous: 10, current: 20 },
         outsideKpiScope: { outlets: 0, previous: 0, current: 0 },
         notInDayData: { outlets: 2, previous: 4_000, current: 1_000 },
+        kycNotApproved: { outlets: 1_290, previous: 50_000, current: 40_000 },
         netNegative: { outlets: 1, previous: 0, current: 0 }, // removed from the contract — must not be shown
       },
     }));
@@ -339,6 +348,11 @@ describe('SameStoreGrowthSection', () => {
     expect(note).toHaveTextContent('3 outlet codes in the sales data are not in the outlet list');
     expect(note).toHaveTextContent('December is in progress: both periods are read up to day 5.');
     expect(screen.getByTestId('same-store-not-counted-notInDayData')).toHaveTextContent('2 removed outlets are not in the day-by-day data');
+    // Owner 2026-12-09: approved-KYC outlets only — the scope note + the excluded count.
+    expect(screen.getByTestId('same-store-kyc-note')).toHaveTextContent('Approved-KYC outlets only');
+    expect(screen.getByTestId('same-store-not-counted-kycNotApproved')).toHaveTextContent(
+      '1,290 outlets with KYC not yet approved have sales in either period and are not counted (removed outlets included)',
+    );
     expect(note).not.toHaveTextContent('returns above sales');
     expect(screen.queryByTestId('same-store-not-counted-netNegative')).not.toBeInTheDocument();
     expect(screen.queryByTestId('same-store-not-counted-outsideKpiScope')).not.toBeInTheDocument();

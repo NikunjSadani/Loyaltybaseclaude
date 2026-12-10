@@ -22,6 +22,7 @@ import { jsonToSheetSafe } from '@/lib/xlsx-safe';
 import { formatInrPaise } from '@/lib/money-format';
 import type { ScratchLiveState } from '@/lib/scratch/setup';
 import { deliveryText, statusLabel, type MessageChannel } from '@/lib/scratch/redeem';
+import { outletIdLabel } from './outlet-id';
 
 export type ScratchProgress = 'LINK_SENT' | 'OPENED' | 'UPI_CAPTURED' | 'SCRATCHING' | 'SCRATCHED';
 export const SCRATCH_PROGRESS: ScratchProgress[] = ['LINK_SENT', 'OPENED', 'UPI_CAPTURED', 'SCRATCHING', 'SCRATCHED'];
@@ -67,7 +68,8 @@ export interface ScratchTxRow {
   inList: boolean;
   /** In full — owner decision 2026-11-30 (plan §2): staff see the outlet mobile unmasked. */
   outletMobile: string;
-  club: { id: string; name: string };
+  /** null when the tier is hidden from the caller (SALES_ISR + "Hide the tier", owner 2026-12-07). */
+  club: { id: string; name: string } | null;
   cardCount: number;
   casesBefore: string;
   casesAfter: string;
@@ -85,13 +87,25 @@ export interface ScratchTxRow {
   cards: ScratchTxCard[];
   totalAmountPaise: string | null;
   revealedAmountPaise: string;
-  delivery: ScratchTxDelivery[];
-  deliveryProblem: boolean;
+  /**
+   * null for SALES (owner 2026-12-07: "we dont need to show whatsapp and sms delivery status to the sales team") — the
+   * server never sends it to them; HO / Gifsy / MIS get it per channel.
+   */
+  delivery: ScratchTxDelivery[] | null;
+  deliveryProblem: boolean | null;
+  /**
+   * The current link was handed over by Gifsy ("Get link") — no WhatsApp / SMS message carries it. NOT a delivery
+   * problem (audit 2026-12-08): shown as "Link handed over by Gifsy (no message with the current link)".
+   */
+  linkHandedOver?: boolean;
   canResend: boolean;
   resendBlockedReason: string | null;
   canRotateLink: boolean;
   /** Self-dealing flags — null for SALES (never shown to them); [] = nothing flagged. */
   flags: RiskFlag[] | null;
+  /** "Outlet beats + ISR mapping" switch ON only (owner 2026-12-08): the outlet's beat + mapped ISR ("Name · CODE" / "Unmapped"). */
+  beatName?: string | null;
+  mappedIsr?: string;
 }
 
 export interface ScratchCampaignRef {
@@ -111,6 +125,8 @@ export interface ScratchTxPage {
   total: number;
   items: ScratchTxRow[];
   nextCursor: string | null;
+  /** true when the client's "Outlet beats + ISR mapping" switch is on (absent when off). */
+  mappingEnabled?: boolean;
 }
 
 export interface ScratchTxExport {
@@ -120,6 +136,8 @@ export interface ScratchTxExport {
   generatedAt: string;
   total: number;
   items: ScratchTxRow[];
+  /** true when the client's "Outlet beats + ISR mapping" switch is on (absent when off). */
+  mappingEnabled?: boolean;
 }
 
 export interface ScratchTxFilters {
@@ -172,7 +190,8 @@ export interface ScratchDashboard {
     revealedValuePaise: string;
   }[];
   redemptions: { total: number; pendingLinks: number; byProgress: { progress: ScratchProgress; redemptions: number; cards: number }[] };
-  messages: Counter & {
+  /** null for SALES (owner 2026-12-07 — no WhatsApp / SMS delivery status for the sales team). */
+  messages: null | (Counter & {
     byChannel: Record<MessageChannel, Counter>;
     /** The outlet's LINK messages only — what `?delivery=problem` lists. */
     link: Counter;
@@ -180,7 +199,7 @@ export interface ScratchDashboard {
     other: Counter;
     waiting: { total: number; approval: number; payment: number; approvalCards: number; unpaidCards: number };
     otpFailed: number | null;
-  };
+  });
   notInList: { redemptions: number; outlets: number };
   /** `zoneLevelLabel` = the tenant's name for the ZNM rung (Bajaj: "ZH") — copy never hardcodes "ZNM". */
   zones: null | { unzonedRedemptions: number; unzonedCards: number; forcedOffRatio: number; zoneLevelLabel: string };
@@ -193,6 +212,82 @@ export interface ScratchDashboard {
   needsAttention: {
     selfDealing: null | { redemptions: number; byRule: Record<RiskFlagCode, number>; rules: string[] };
   };
+  /** Rates, people / zone tables, chart series (owner 2026-12-09) — counts only. Absent from an older server. */
+  insights?: ScratchInsights;
+}
+
+/** count ÷ of; `pct` (1 decimal) is null when there is nothing to divide by — shown as "—". */
+export interface ScratchRate {
+  count: number;
+  of: number;
+  pct: number | null;
+}
+
+export interface ScratchRateFigures {
+  received: number;
+  redeemed: number;
+  scratched: number;
+  /** redeemed ÷ received */
+  redeemedRate: ScratchRate;
+  /** scratched ÷ redeemed */
+  scratchedRate: ScratchRate;
+}
+
+export interface ScratchPersonRateRow extends ScratchRateFigures {
+  salesUserId: string;
+  name: string;
+  employeeCode: string | null;
+  levelCode: string | null;
+  levelName: string | null;
+  removed: boolean;
+  inactive: boolean;
+  /** A removed manager's own cards only (its team is in the rows of the people promoted in its place). */
+  ownOnly?: boolean;
+  /** The viewer's own cards (kept + own redemptions) — "You — own cards"; the rows then add up to the Rates card. */
+  self?: boolean;
+}
+
+/** By the zone STORED on each redemption only (a card has no zone until it is redeemed) — no received / redeemed %. */
+export interface ScratchZoneRateRow {
+  zoneKey: string;
+  zoneLabel: string;
+  redeemed: number;
+  scratched: number;
+  /** scratched ÷ redeemed */
+  scratchedRate: ScratchRate;
+}
+
+export interface ScratchInsights {
+  /** BRAND = HO / Gifsy / MIS; TEAM = a manager and everyone below; SELF = a rep with nobody below. */
+  basis: 'BRAND' | 'TEAM' | 'SELF';
+  scope: ScratchRateFigures;
+  /** TOP = one row per top-of-brand person; DIRECT = one row per direct report. null for a rep. */
+  people: null | { level: 'TOP' | 'DIRECT'; rows: ScratchPersonRateRow[] };
+  /** HO / Gifsy / MIS only. */
+  zones: null | { zoneLevelLabel: string; rows: ScratchZoneRateRow[] };
+  /** Cards redeemed per IST day (YYYY-MM-DD), the campaign's last `maxDays` days at most; `capped` = it ran longer. */
+  daily: {
+    days: { day: string; cards: number; redemptions: number }[];
+    capped: boolean;
+    maxDays: number;
+    /** Started and not yet ended — the period ends today ("Campaign so far"). */
+    running?: boolean;
+    /** The period shown — the last `maxDays` days of the campaign up to today / its end; null before it starts. */
+    from?: string | null;
+    to?: string | null;
+  };
+  /** null when the tier (club) is hidden from this login. */
+  clubs: null | { id: string; name: string; allocated: number; redeemed: number; scratched: number }[];
+}
+
+/** "62%" / "66.7%"; "—" when there is nothing to divide by. Pure. */
+export function pctLabel(r: Pick<ScratchRate, 'pct'>): string {
+  return r.pct == null ? '—' : `${r.pct.toLocaleString('en-IN', { maximumFractionDigits: 1 })}%`;
+}
+
+/** "62% — 310 of 500"; "— (none yet)" when there is nothing to divide by. Pure. */
+export function rateLabel(r: ScratchRate): string {
+  return r.pct == null ? '— (none yet)' : `${pctLabel(r)} — ${r.count.toLocaleString('en-IN')} of ${r.of.toLocaleString('en-IN')}`;
 }
 
 export type ZoneBreakReason = 'DANGLING' | 'CYCLE' | 'TOO_DEEP';
@@ -215,12 +310,20 @@ export interface ScratchZones {
 }
 
 
-export interface ScratchResendResult {
-  allSent: boolean;
-  anySent: boolean;
-  failures: { channel: MessageChannel; status: string; error: string | null }[];
-  messages: { channel: MessageChannel; status: string; error: string | null }[];
-}
+/**
+ * Resend reply: SALES get only the channel(s) the new link went to (`deliveryHidden: true`, owner 2026-12-07); HO /
+ * Gifsy also get the real per-channel outcome.
+ */
+export type ScratchResendResult =
+  | { channels: MessageChannel[]; deliveryHidden: true }
+  | {
+      channels: MessageChannel[];
+      deliveryHidden: false;
+      allSent: boolean;
+      anySent: boolean;
+      failures: { channel: MessageChannel; status: string; error: string | null }[];
+      messages: { channel: MessageChannel; status: string; error: string | null }[];
+    };
 
 const enc = encodeURIComponent;
 const C = (campaignId: string) => `/api/scratch/campaigns/${enc(campaignId)}`;
@@ -300,6 +403,9 @@ export const payoutLabel = (s: string): string => PAYOUT_LABEL[s] ?? humanEnum(s
 export const APPROVAL_LABEL: Record<string, string> = { PENDING: 'Awaiting approval', APPROVED: 'Approved', REJECTED: 'Rejected' };
 export const PAYOUT_LABEL: Record<string, string> = { NONE: 'Not paid', EXPORTED: 'In a payment file', PAID: 'Paid', FAILED: 'Payment failed' };
 
+/** A link Gifsy handed over by hand ("Get link") — no message carries it; not a delivery problem (audit 2026-12-08). */
+export const HANDED_OVER_TEXT = 'Link handed over by Gifsy (no message with the current link)';
+
 /** The delivery status in plain words (shared with the redeem screen) — "Sent" never implies delivered (§10A). */
 export function deliveryLabel(d: Pick<ScratchTxDelivery, 'status'> | undefined): string {
   if (!d) return 'No message';
@@ -349,21 +455,25 @@ export function istDateTime(iso: string | null | undefined): string {
  * Excel rows — ONE ROW PER CARD (the redemption repeated on each). Amounts come straight from the server's masked
  * values: a hidden amount is written as the text "Hidden until scratched", never a number. Pure.
  */
-export function exportSheetRows(items: ScratchTxRow[]): Record<string, string | number>[] {
+export function exportSheetRows(items: ScratchTxRow[], mapping = false): Record<string, string | number>[] {
   const rows: Record<string, string | number>[] = [];
   // The flags column exists only when the server sent flags (HO / Gifsy / MIS); SALES files never carry it.
   const withFlags = items.some((r) => r.flags != null);
+  // Delivery columns only when the server sent delivery (HO / Gifsy / MIS); SALES files never carry them (owner 2026-12-07).
+  const withDelivery = items.some((r) => r.delivery != null);
   for (const r of items) {
-    const wa = r.delivery.find((d) => d.channel === 'WHATSAPP');
-    const sms = r.delivery.find((d) => d.channel === 'SMS');
+    const wa = r.delivery?.find((d) => d.channel === 'WHATSAPP');
+    const sms = r.delivery?.find((d) => d.channel === 'SMS');
     const base = {
       'Redemption ref': r.ref,
       'Redeemed on (IST)': istDateTime(r.createdAt),
-      'Outlet ID': r.outletCode,
+      'Outlet ID': outletIdLabel(r.outletCode),
       'Outlet name': r.outletName ?? '',
+      // "Outlet beats + ISR mapping" ON only (owner 2026-12-08) — off, the file is exactly as before.
+      ...(mapping ? { 'Beat name': r.beatName ?? '', 'Mapped ISR': r.mappedIsr ?? 'Unmapped' } : {}),
       'In outlet list': r.inList ? 'Yes' : 'NOT IN LIST',
       'Outlet mobile': r.outletMobile,
-      Club: r.club.name,
+      Club: r.club?.name ?? '',
       'Cases before': r.casesBefore,
       'Cases after': r.casesAfter,
       'Outlet progress': progressLabel(r.outletProgress),
@@ -371,8 +481,11 @@ export function exportSheetRows(items: ScratchTxRow[]): Record<string, string | 
       'Employee code': r.redeemedBy.employeeCode,
       Level: r.redeemedBy.levelCode ?? '',
       Zone: zoneLabel(r.zoneKey, r.zoneLabel),
-      'WhatsApp link': deliveryCell(wa),
-      'SMS link': deliveryCell(sms),
+      ...(withDelivery
+        ? r.linkHandedOver && !wa && !sms
+          ? { 'WhatsApp link': HANDED_OVER_TEXT, 'SMS link': HANDED_OVER_TEXT }
+          : { 'WhatsApp link': deliveryCell(wa), 'SMS link': deliveryCell(sms) }
+        : {}),
       'Links sent': r.linkSendCount,
       ...(withFlags
         ? { 'Flags to check': r.flags?.length ? r.flags.map((f) => `${riskFlagLabel(f.code)} — ${f.message}`).join(' | ') : 'None' }
@@ -397,7 +510,7 @@ export function exportSheetRows(items: ScratchTxRow[]): Record<string, string | 
 /** Workbook bytes (formula-injection safe via jsonToSheetSafe). Pure. */
 export function buildTransactionsWorkbook(data: ScratchTxExport): Uint8Array {
   const wb = XLSX.utils.book_new();
-  const rows = exportSheetRows(data.items);
+  const rows = exportSheetRows(data.items, data.mappingEnabled === true);
   const ws = rows.length ? jsonToSheetSafe(rows) : jsonToSheetSafe([{ Note: 'No redemptions match these filters.' }]);
   XLSX.utils.book_append_sheet(wb, ws, 'Redemptions');
   const about = jsonToSheetSafe([

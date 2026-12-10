@@ -7,7 +7,7 @@
  */
 import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 
 const api = vi.hoisted(() => ({
   templateUrl: (id: string) => `/api/scratch/setup/campaigns/${id}/outlets/template`,
@@ -17,6 +17,9 @@ const api = vi.hoisted(() => ({
   list: vi.fn(),
   uploads: vi.fn(),
   lookup: vi.fn(),
+  duplicates: vi.fn(),
+  sameShop: vi.fn(),
+  undoId: vi.fn(),
   buildNotApplied: vi.fn((_rows: unknown[]) => new ArrayBuffer(1)),
 }));
 vi.mock('@/lib/scratch/outlets', async (orig) => {
@@ -174,5 +177,137 @@ describe('Scratch outlet list page', () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(screen.queryByText('OLD11')).toBeNull();
     expect(screen.getByText('NEW111')).toBeInTheDocument();
+  });
+});
+
+describe('Scratch outlet list page — "Outlet beats + ISR mapping" switch (owner 2026-12-07)', () => {
+  const listRow = {
+    id: 'clnew0000000001', outletCode: '', name: 'Ravi Kirana', nameLocked: false, inList: false, listMobile: null, boundMobileMasked: '••••0001',
+    zone: null, kycLinked: false, hasUpi: false, redeemed: true, cardsIssued: 1, cumulativeCases: '4', updatedAt: '2026-12-07T00:00:00Z',
+    noIdYet: true, newOutletRef: 'clnew0000000001', beatId: null, beatName: 'Andheri Mon', isr: 'ISR1 · Ravi',
+  };
+
+  it('switch ON: list shows Beat + ISR, and a no-ID outlet shows "— (new, no ID yet)" with its New outlet ref', async () => {
+    api.list.mockResolvedValue({ ok: true, data: { total: 1, page: 1, pageSize: 50, rows: [listRow], mappingEnabled: true } });
+    render(<ScratchOutletsPage />);
+    const cell = await screen.findByTestId('no-id-yet');
+    expect(cell).toHaveTextContent('— (new, no ID yet)');
+    expect(cell).toHaveTextContent('New outlet ref: clnew0000000001');
+    expect(screen.getByRole('columnheader', { name: 'Beat' })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: 'ISR' })).toBeInTheDocument();
+    expect(screen.getByText('ISR1 · Ravi')).toBeInTheDocument();
+  });
+
+  it('switch OFF: no Beat / ISR columns (as before)', async () => {
+    api.list.mockResolvedValue({ ok: true, data: { total: 1, page: 1, pageSize: 50, rows: [{ ...listRow, outletCode: 'A1', noIdYet: undefined, isr: undefined }] } });
+    render(<ScratchOutletsPage />);
+    await screen.findByText('A1');
+    expect(screen.queryByRole('columnheader', { name: 'Beat' })).toBeNull();
+    expect(screen.queryByRole('columnheader', { name: 'ISR' })).toBeNull();
+  });
+
+  it('preview with the switch ON shows the Beat and ISR of each row (unmapped said plainly)', async () => {
+    api.preview.mockResolvedValue({
+      ok: true,
+      data: {
+        ...PREVIEW,
+        mappingEnabled: true,
+        newRows: { rows: [{ ...PREVIEW.newRows.rows[0], beatId: 'B1', beatName: 'Mon', isr: null, newOutletRef: null }], total: 1, truncated: false },
+      },
+    });
+    await choose();
+    fireEvent.click(screen.getByRole('button', { name: /preview/i }));
+    expect(await screen.findByText('B1 · Mon')).toBeInTheDocument();
+    expect(screen.getAllByText('Unmapped (anyone)').length).toBeGreaterThan(0);
+  });
+});
+
+describe('Scratch outlet list page — audit fixes 2026-12-08', () => {
+  const listRow = {
+    id: 'clnew0000000001', outletCode: '', name: 'Ravi Kirana', nameLocked: false, inList: false, listMobile: null, boundMobileMasked: null,
+    zone: null, kycLinked: false, hasUpi: false, redeemed: false, cardsIssued: 0, cumulativeCases: '0', updatedAt: '2026-12-07T00:00:00Z',
+    noIdYet: true, newOutletRef: 'clnew0000000001', beatId: null, beatName: 'Mon', isr: null, sameShopAs: null, undo: null,
+  };
+  const coded = { ...listRow, id: 'o2', outletCode: '55555', noIdYet: false, newOutletRef: null, undo: { id: 'a1', kind: 'ID_GIVEN' } };
+  const asGifsy = () => localStorage.setItem('user', JSON.stringify({ role: 'GIFSY_ADMIN' }));
+
+  it('possible duplicates: "Check now" lists same-beat look-alikes (non-blocking)', async () => {
+    api.list.mockResolvedValue({ ok: true, data: { total: 1, page: 1, pageSize: 50, rows: [listRow], mappingEnabled: true } });
+    api.duplicates.mockResolvedValue({ ok: true, data: { checkedOutlets: 2, truncated: false, beatsNotChecked: [], pairs: [{ beat: 'Mon', why: 'SAME_NAME', a: { id: 'a', outletCode: '111', noIdYet: false, newOutletRef: null, name: 'Ravi Kirana' }, b: { id: 'b', outletCode: null, noIdYet: true, newOutletRef: 'b', name: 'ravi kirana' } }] } });
+    render(<ScratchOutletsPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Check now' }));
+    expect(await screen.findByTestId('possible-duplicates')).toHaveTextContent('Beat Mon · Same name: Ravi Kirana (111) ↔ ravi kirana (— (new, no ID yet), ref b)');
+  });
+
+  it('switch OFF: no duplicates card', async () => {
+    api.list.mockResolvedValue({ ok: true, data: { total: 0, page: 1, pageSize: 50, rows: [] } });
+    render(<ScratchOutletsPage />);
+    await screen.findByRole('link', { name: /download template/i });
+    expect(screen.queryByText('Possible duplicate outlets')).toBeNull();
+  });
+
+  it('Gifsy: "Same shop as…" (needs ID + reason) and "Undo wrong ID"; head office never sees them', async () => {
+    asGifsy();
+    api.list.mockResolvedValue({ ok: true, data: { total: 2, page: 1, pageSize: 50, rows: [listRow, coded], mappingEnabled: true } });
+    api.sameShop.mockResolvedValue({ ok: true, data: { outletId: listRow.id, sameShopAs: { outletCode: '111', name: 'X' }, tds: { registerRows: 2 } } });
+    api.undoId.mockResolvedValue({ ok: true, data: { outletId: 'o2', kind: 'ID_GIVEN', removedOutletId: '55555', tds: { restoredRows: 1, notRestored: [], laterRows: 0, payee: 'LEFT_ALONE', notes: ["The payee under Outlet ID 55555 is not provably this outlet's — it was left alone."] } } });
+    render(<ScratchOutletsPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Same shop as…' }));
+    const go = screen.getByRole('button', { name: 'Move to that outlet' });
+    expect(go).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('Outlet ID of that shop'), { target: { value: '111' } });
+    expect(screen.getByLabelText('Reason')).toHaveAttribute('aria-describedby', 'gifsy-action-reason-hint');
+    expect(screen.getByText(/At least 5 characters/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Reason'), { target: { value: 'owner confirmed same shop' } });
+    fireEvent.click(go);
+    await waitFor(() => expect(api.sameShop).toHaveBeenCalledWith('c1', listRow.id, { outletCode: '111', reason: 'owner confirmed same shop' }));
+    expect(await screen.findByTestId('gifsy-action-done')).toHaveTextContent('same shop as 111 — 2 194R row(s) moved');
+    fireEvent.click(screen.getByRole('button', { name: 'Undo wrong ID' }));
+    fireEvent.change(screen.getByLabelText('Reason'), { target: { value: 'wrong ID typed' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+    await waitFor(() => expect(api.undoId).toHaveBeenCalledWith('c1', 'o2', { reason: 'wrong ID typed' }));
+    expect(await screen.findByTestId('gifsy-action-done')).toHaveTextContent('Outlet ID 55555 removed');
+    expect(screen.getByTestId('gifsy-action-done')).toHaveTextContent("⚠ The payee under Outlet ID 55555 is not provably this outlet's — it was left alone.");
+    localStorage.clear();
+  });
+
+  it('head office: no Gifsy column', async () => {
+    api.list.mockResolvedValue({ ok: true, data: { total: 1, page: 1, pageSize: 50, rows: [listRow], mappingEnabled: true } });
+    render(<ScratchOutletsPage />);
+    await screen.findByTestId('no-id-yet');
+    expect(screen.queryByRole('button', { name: 'Same shop as…' })).toBeNull();
+  });
+
+  it('confirm result: 194R rows moved, PAN linkage, FY / quarters, and a LOUD line when no PAN could be linked', async () => {
+    api.preview.mockResolvedValue({ ok: true, data: PREVIEW });
+    api.confirm.mockResolvedValue({
+      ok: true,
+      data: {
+        repeat: false, uploadId: 'up1', created: 0, updated: 2, unchanged: 0, notApplied: 0, rejected: [], conflicts: [], warnings: [],
+        tdsCarriedOver: [
+          { outletCode: '55555', registerRows: 2, movedAmountPaise: '150000', payee: 'DROPPED_ON_PORTAL', pan: 'PORTAL_PAN', onPortal: true, fys: [{ fy: '2026-27', quarters: ['Q3'], rows: 2, amountPaise: '150000', panReChecked: true }], alreadyWorkedOut: { rows: 1, amountPaise: '50000' } },
+          { outletCode: '66666', registerRows: 1, movedAmountPaise: '100', payee: 'KEPT_NOID', pan: 'AMBIGUOUS', onPortal: false, fys: [], ambiguous: 'Outlet ID "66666" matches 2 portal outlets' },
+        ],
+      },
+    });
+    await choose();
+    fireEvent.click(screen.getByRole('button', { name: /preview/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /^Confirm/ }));
+    const box = await screen.findByTestId('tds-carried-over');
+    expect(box).toHaveTextContent("55555: 2 rows (₹1,500.00) moved · linked to the portal outlet's PAN · FY 2026-27 Q3");
+    expect(box).toHaveTextContent('PAN NOT linked');
+    expect(box).toHaveTextContent('1 row (₹500.00) already had TDS worked out — they now count under the portal PAN; the TDS already worked out is not redone.');
+    expect(within(box).getAllByRole('alert')[1]).toHaveTextContent('matches 2 portal outlets — the rows were moved but NO PAN was linked');
+  });
+});
+
+describe('Scratch outlet list page — duplicates card notes (audit 2026-12-08)', () => {
+  it('says how many outlets have no beat and which big beats were not compared', async () => {
+    api.list.mockResolvedValue({ ok: true, data: { total: 0, page: 1, pageSize: 50, rows: [], mappingEnabled: true } });
+    api.duplicates.mockResolvedValue({ ok: true, data: { checkedOutlets: 900, truncated: false, beatsNotChecked: [{ beat: 'Huge', outlets: 700 }], outletsWithoutBeat: 3, beatMax: 500, pairs: [] } });
+    render(<ScratchOutletsPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Check now' }));
+    expect(await screen.findByTestId('beats-not-checked')).toHaveTextContent('more than 500 outlets in one beat');
+    expect(screen.getByTestId('outlets-without-beat')).toHaveTextContent('3 outlets have no beat');
   });
 });

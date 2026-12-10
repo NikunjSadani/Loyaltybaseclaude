@@ -81,6 +81,7 @@ import {
   type UnsentMessage,
 } from '@/lib/scratch/payments';
 import { ErrorBox, Loading, WithScratchCampaign } from '../_components/scratch-shared';
+import { outletIdLabel } from '@/lib/scratch/outlet-id';
 
 const XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 const n = (x: number) => x.toLocaleString('en-IN');
@@ -200,7 +201,7 @@ function Totals({ data }: { data: PaymentsOverview }) {
           <ul className="text-xs list-disc pl-5">
             {data.unpayable.map((u) => (
               <li key={u.cardId}>
-                {u.outletCode}
+                {outletIdLabel(u.outletCode)}
                 {u.outletName ? ` · ${u.outletName}` : ''} — {u.ref} · {u.cardNumber} · {formatInrPaise(u.amountPaise)}
               </li>
             ))}
@@ -215,7 +216,7 @@ function Totals({ data }: { data: PaymentsOverview }) {
           <ul className="text-xs list-disc pl-5">
             {(data.noAmount ?? []).map((u) => (
               <li key={u.cardId}>
-                {u.cardNumber} — {u.ref} · {u.outletCode}
+                {u.cardNumber} — {u.ref} · {outletIdLabel(u.outletCode)}
                 {u.outletName ? ` · ${u.outletName}` : ''}
               </li>
             ))}
@@ -1023,7 +1024,7 @@ function FailedList({ data }: { data: PaymentsOverview }) {
       <ul className="text-sm list-disc pl-5">
         {data.failed.map((f) => (
           <li key={f.cardId}>
-            {f.outletCode}
+            {outletIdLabel(f.outletCode)}
             {f.outletName ? ` · ${f.outletName}` : ''} — {f.ref} · {f.cardNumber} · {formatInrPaise(f.amountPaise)} · {f.lastExportCode ?? ''}: {f.reason ?? 'no reason'}
             {!f.hasUpi && <span className="ml-1 font-medium text-red-700">(no UPI — unpayable)</span>}
           </li>
@@ -1043,7 +1044,7 @@ function PaidAfterCredited({ data }: { data: PaymentsOverview }) {
       <ul className="text-sm list-disc pl-5">
         {data.paidAfterCredited.map((p) => (
           <li key={p.cardId}>
-            {p.outletCode} — {p.ref} · {p.cardNumber} · {formatInrPaise(p.amountPaise)}
+            {outletIdLabel(p.outletCode)} — {p.ref} · {p.cardNumber} · {formatInrPaise(p.amountPaise)}
           </li>
         ))}
       </ul>
@@ -1098,7 +1099,7 @@ function Tds194R({ data }: { data: PaymentsOverview }) {
                       {c.cardNumber}
                       {c.ref ? ` · ${c.ref}` : ''}
                     </td>
-                    <td className="py-1 pr-3">{c.outletCode ?? ''}</td>
+                    <td className="py-1 pr-3">{c.outletCode == null ? '' : outletIdLabel(c.outletCode)}</td>
                     <td className="py-1 pr-3">{formatInrPaise(c.amountPaise)}</td>
                     <td className={`py-1 ${TDS_ATTENTION.has(c.status) ? 'font-medium text-red-800' : ''}`}>
                       {c.text}
@@ -1176,7 +1177,7 @@ function UnsentMessages({ campaignId }: { campaignId: string }) {
               <li key={m.messageId} className="flex flex-wrap items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-2 text-sm" data-testid={`unsent-${m.messageId}`}>
                 <div className="flex-1 min-w-0">
                   <p className="font-medium text-red-800">
-                    {MESSAGE_KIND_TEXT[m.kind]} — {m.ref} · {m.outletCode}
+                    {MESSAGE_KIND_TEXT[m.kind]} — {m.ref} · {outletIdLabel(m.outletCode)}
                     {m.outletName ? ` · ${m.outletName}` : ''} · {m.phoneMasked}
                   </p>
                   <p className="text-xs text-red-800" data-testid={`unsent-status-${m.messageId}`}>
@@ -1204,7 +1205,7 @@ function UnsentMessages({ campaignId }: { campaignId: string }) {
         {confirmResend && (
           <div className="space-y-4" data-testid="resend-confirm">
             <p className="text-sm text-gray-800">
-              This message may already have reached the outlet ({MESSAGE_KIND_TEXT[confirmResend.kind]} — {confirmResend.ref} · {confirmResend.outletCode} ·{' '}
+              This message may already have reached the outlet ({MESSAGE_KIND_TEXT[confirmResend.kind]} — {confirmResend.ref} · {outletIdLabel(confirmResend.outletCode)} ·{' '}
               {confirmResend.phoneMasked}): the first try was interrupted. Sending now may give the outlet the same message twice. Send again anyway?
             </p>
             <div className="flex justify-end gap-2">
@@ -1296,7 +1297,7 @@ function UpiCorrection({ campaignId, onDone }: { campaignId: string; onDone: () 
       {found && (
         <div className="space-y-2" data-testid="upi-outlet">
           <p className="text-sm text-gray-800">
-            <strong>{found.outlet.outletCode}</strong>
+            <strong>{outletIdLabel(found.outlet.outletCode)}</strong>
             {found.outlet.name ? ` · ${found.outlet.name}` : ''} — current UPI ID: <strong>{found.outlet.upiId ?? 'none'}</strong>
           </p>
           {found.outlet.lastCorrection && (

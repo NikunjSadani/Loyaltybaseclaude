@@ -22,7 +22,9 @@ import {
   parseBillingListKey,
   parseBillingProgressFilters,
   selectBillingRows,
+  selectKycExcludedRows,
 } from '../../../admin-core/dashboards/billing-progress';
+import { OVERVIEW_KYC_SCOPE_DEFINITION, OVERVIEW_KYC_SCOPE_NOTE } from '../../../admin-core/dashboards/overview-kyc-scope';
 import { monthWords } from './kind-support';
 
 export const BILLING_PROGRESS_OUTLETS_KIND_ID = 'billing-progress-outlets';
@@ -70,6 +72,8 @@ async function run(ctx: ExportRunContext, p: BillingProgressExportParams, out: X
   const { bucket, ...filters } = p;
   const data = await loadBillingProgress(ctx.prisma, ctx.clientId, filters, ctx.now);
   const suffix = unitSuffix(data.kpi?.unit);
+  // Not-approved outlets the card would have put in THIS list (bucket-accurate — audit 2026-12-09).
+  const inList = selectKycExcludedRows(data, bucket).length;
 
   // Sheet 1 — "About": what this file is, so it still makes sense once forwarded.
   const about = await out.addSheet('About', ['Field', 'Value'], { widths: [24, 60] });
@@ -86,8 +90,13 @@ async function run(ctx: ExportRunContext, p: BillingProgressExportParams, out: X
       'Target rows not in the live roster (tenant-wide)',
       `${data.targetsOutsideRoster} — for outlets deleted, parked or not interested; not counted in this report`,
     ],
+    ['Outlets counted', OVERVIEW_KYC_SCOPE_NOTE],
+    [
+      'Outlets with KYC not yet approved',
+      `${inList} would have been in this list and ${inList === 1 ? 'is' : 'are'} left out (${data.kycNotApproved} in all, for the filters above). ${OVERVIEW_KYC_SCOPE_DEFINITION}`,
+    ],
     ['Generated at (IST)', istDateTimeCell(ctx.now)],
-    ['Note', 'Includes outlets whose KYC is still pending (they can bill). Billed = achieved value of the KPI.'],
+    ['Note', 'Billed = achieved value of the KPI.'],
   ];
   for (const r of aboutRows) await about.addRow(r);
 

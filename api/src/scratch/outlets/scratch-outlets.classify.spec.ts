@@ -3,7 +3,7 @@
  * redeemed outlets keep binding/UPI/club ("kept"), list-mobile vs bound-mobile conflicts (M4), shared list mobiles
  * REJECTED (owner 2026-11-30 — every row of that mobile, in the file or vs an existing outlet, with a reason).
  */
-import { classifyScratchOutletRows, type ExistingScratchOutlet, type PortalOutletMatch } from './scratch-outlets.classify';
+import { classifyScratchOutletRows, type ClassifyInput, type ExistingScratchOutlet, type IsrResolution, type PortalOutletMatch } from './scratch-outlets.classify';
 import type { ParsedScratchOutletRow } from './scratch-outlets.parse';
 
 const row = (n: number, code: string, over: Partial<ParsedScratchOutletRow> = {}): ParsedScratchOutletRow => ({
@@ -207,5 +207,99 @@ describe('classifyScratchOutletRows', () => {
     expect(run([row(2, 'X1')], [ex]).unchangedRows).toHaveLength(1);
     const c = run([row(2, 'X1')], [ex], { X1: [{ id: 'o-new', outletCode: 'X1', partnerId: null }] });
     expect(c.updateRows[0].data).toEqual({ matchedOutletId: 'o-new', matchedPartnerId: null });
+  });
+});
+
+describe('"Outlet beats + ISR mapping" (switch on — owner 2026-12-07)', () => {
+  const ISR: Record<string, IsrResolution> = {
+    ISR1: { salesUserId: 'su-isr1', label: 'ISR1 · Ravi' },
+    ISR2: { salesUserId: 'su-isr2', label: 'ISR2 · Asha' },
+    GONE: { error: 'ISR ID "gone" was removed from the sales team. Not applied' },
+  };
+  const m = (rows: ParsedScratchOutletRow[], ex: ExistingScratchOutlet[] = [], over: Partial<ClassifyInput> = {}) =>
+    classifyScratchOutletRows({
+      rows,
+      existingByKey: new Map(ex.filter((e) => e.outletCode).map((e) => [e.outletCodeKey, e])),
+      portalByKey: new Map(),
+      mobileHolders: ex,
+      mapping: true,
+      existingByRef: new Map(ex.map((e) => [e.id, e])),
+      isrByCode: new Map(Object.entries(ISR)),
+      isrLabelById: new Map([['su-isr1', 'ISR1 · Ravi']]),
+      ...over,
+    });
+  const keep = { kind: 'keep' } as const;
+  const set = (code: string) => ({ kind: 'set' as const, code });
+
+  it('NEW: beat + mapped ISR stored', () => {
+    const c = m([row(2, 'N1', { beatId: 'B1', beatName: 'Mon', isr: set('isr1') })]);
+    expect(c.newRows[0].data).toMatchObject({ beatId: 'B1', beatName: 'Mon', mappedSalesUserId: 'su-isr1' });
+    expect(c.newRows[0]).toMatchObject({ isr: 'ISR1 · Ravi', beatName: 'Mon' });
+  });
+
+  it('unknown / removed ISR ID → REJECTED with the reason (never half-applied)', () => {
+    const c = m([row(2, 'N1', { isr: set('nobody') }), row(3, 'N2', { isr: set('gone') })]);
+    expect(c.newRows).toEqual([]);
+    expect(c.rejectedRows.map((r) => r.reasons.join())).toEqual([expect.stringMatching(/not a sales user of this brand/), expect.stringMatching(/removed/)]);
+  });
+
+  it('UPDATE: ISR change / removal and beat changes listed in plain words; blank keeps', () => {
+    const ex1 = existing('E1', { mappedSalesUserId: 'su-isr1', beatName: 'Mon' });
+    const ex2 = existing('E2', { mappedSalesUserId: 'su-isr1' });
+    const ex3 = existing('E3', { mappedSalesUserId: 'su-isr1', beatName: 'Mon' });
+    const c = m([row(2, 'E1', { isr: set('ISR2'), beatName: 'Tue' }), row(3, 'E2', { isr: { kind: 'clear' } }), row(4, 'E3', { isr: keep, beatName: null })], [ex1, ex2, ex3]);
+    expect(c.updateRows.map((r) => r.outletCode)).toEqual(['E1', 'E2']);
+    expect(c.updateRows[0].data).toEqual({ mappedSalesUserId: 'su-isr2', beatName: 'Tue' });
+    expect(c.updateRows[0].changes.join(' | ')).toMatch(/ISR ISR1 · Ravi → ISR2 · Asha/);
+    expect(c.updateRows[1].data).toEqual({ mappedSalesUserId: null });
+    expect(c.updateRows[1].changes.join()).toMatch(/removed — anyone in the sales team/);
+    expect(c.unchangedRows.map((r) => r.outletCode)).toEqual(['E3']);
+    expect(c.unchangedRows[0].isr).toBe('ISR1 · Ravi');
+  });
+
+  it('switch OFF: mapping fields on a row are ignored entirely (old behaviour)', () => {
+    const ex = existing('E1', { mappedSalesUserId: 'su-isr1' });
+    const c = m([row(2, 'E1', { isr: { kind: 'clear' }, beatName: 'Tue' })], [ex], { mapping: false });
+    expect(c.unchangedRows).toHaveLength(1);
+    expect(c.unchangedRows[0]).not.toHaveProperty('isr');
+  });
+
+  describe('New outlet ref (blank-ID outlet gets its real Outlet ID)', () => {
+    const blank = existing('', { id: 'clnew0000000001', outletCode: '', outletCodeKey: '~NO-ID~abc', inList: false, name: 'Ravi Kirana', beatName: 'Mon', uploadMobile: '9000000001', boundMobile: '9000000001', mappedSalesUserId: 'su-isr1' });
+
+    it('assigns the ID (UPDATE with outletCode + key), keeps its own mobile (not "shared with itself")', () => {
+      const c = m([row(2, 'R100', { newOutletRef: blank.id, mobile: '9000000001', isr: keep })], [blank]);
+      expect(c.rejectedRows).toEqual([]);
+      expect(c.conflictRows).toEqual([]);
+      expect(c.updateRows[0]).toMatchObject({ existingId: blank.id, expectBoundMobile: '9000000001' });
+      expect(c.updateRows[0].data).toMatchObject({ outletCode: 'R100', outletCodeKey: 'R100', inList: true });
+      expect(c.updateRows[0].changes[0]).toMatch(/Outlet ID set to R100/);
+    });
+
+    it('re-uploading the same file after it was applied is UNCHANGED', () => {
+      const done = { ...blank, outletCode: 'R100', outletCodeKey: 'R100', inList: true };
+      const c = m([row(2, 'R100', { newOutletRef: blank.id, mobile: '9000000001', isr: keep })], [done]);
+      expect(c.unchangedRows).toHaveLength(1);
+    });
+
+    it('a ref that already has another ID, or is not in this campaign → REJECTED', () => {
+      const done = { ...blank, outletCode: 'R100', outletCodeKey: 'R100' };
+      const c = m([row(2, 'R200', { newOutletRef: blank.id, isr: keep }), row(3, 'R300', { newOutletRef: 'clnotmine000001', isr: keep })], [done]);
+      expect(c.rejectedRows.map((r) => r.reasons.join())).toEqual([expect.stringMatching(/already has Outlet ID R100/), expect.stringMatching(/not an outlet of this campaign/)]);
+    });
+
+    it('an ID already used by ANOTHER outlet → CONFLICT (never merged), the other outlet untouched', () => {
+      const other = existing('R100', { uploadMobile: '9000000009' });
+      const c = m([row(2, 'R100', { newOutletRef: blank.id, isr: keep })], [blank, other]);
+      expect(c.updateRows).toEqual([]);
+      expect(c.conflictRows).toHaveLength(1);
+      expect(c.conflictRows[0].reasons.join()).toMatch(/already belongs to another outlet/);
+    });
+
+    it("its mobile can't be taken by another row while it keeps it", () => {
+      const c = m([row(2, 'N9', { mobile: '9000000001', isr: keep })], [blank]);
+      expect(c.conflictRows.concat(c.rejectedRows)).toHaveLength(1);
+      expect(c.conflictRows.concat(c.rejectedRows)[0].reasons.join()).toMatch(/new, no ID yet/);
+    });
   });
 });

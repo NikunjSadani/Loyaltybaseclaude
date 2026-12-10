@@ -8,6 +8,9 @@ import {
   capForScreen,
   notAppliedCells,
   buildApprovalExportRows,
+  approvalExportCells,
+  approvalExportHeaders,
+  APPROVAL_EXPORT_HEADERS,
   checkDecision,
   classifyApprovalRows,
   parseApprovalDecision,
@@ -239,5 +242,30 @@ describe('approvals.rules — audit 2026-12-02 fixes', () => {
     it('delivered → fine', () => {
       expect(approvedMessageView({ status: 'SENT', createdAt: at(1), sentAt: at(1), attemptedAt: at(1) }, { status: 'DELIVERED', error: null }, NOW)).toMatchObject({ status: 'DELIVERED', problem: false });
     });
+  });
+});
+describe('approvals export — "Outlet beats + ISR mapping" columns (owner 2026-12-08)', () => {
+  const src = {
+    cardNumber: 'PL-1', ref: 'SC-1', redeemedAt: new Date(), outletCode: '', outletName: 'Ravi', inList: false, repName: 'Rep', repCode: 'R1',
+    club: 'Gold', amountPaise: null, revealed: false, upiCaptured: false, approvalStatus: 'PENDING', approvalRemark: null, decidedBy: null, decidedAt: null,
+    beatName: 'Mon', mappedIsr: 'Ravi · ISR1',
+  };
+  it('OFF: headers + cells exactly as before; ON: Beat name + Mapped ISR after Outlet name, cells line up', () => {
+    expect(approvalExportHeaders()).toEqual([...APPROVAL_EXPORT_HEADERS]);
+    expect(approvalExportCells(src)).toHaveLength(APPROVAL_EXPORT_HEADERS.length);
+    const hs = approvalExportHeaders(true);
+    const cells = approvalExportCells(src, true);
+    expect(cells).toHaveLength(hs.length);
+    expect(hs.slice(hs.indexOf('Outlet name'), hs.indexOf('Outlet name') + 3)).toEqual(['Outlet name', 'Beat name', 'Mapped ISR']);
+    expect(cells[hs.indexOf('Beat name')]).toBe('Mon');
+    expect(cells[hs.indexOf('Mapped ISR')]).toBe('Ravi · ISR1');
+    expect(cells[hs.indexOf('Outlet ID')]).toBe('— (new, no ID yet)');
+    expect(cells[hs.indexOf('Card number')]).toBe('PL-1');
+  });
+  it('the upload still reads the file with the extra columns (columns are matched by name)', () => {
+    const hs = approvalExportHeaders(true);
+    const row = approvalExportCells(src, true).map((c, i) => (hs[i] === 'Decision' ? 'APPROVED' : c));
+    const parsed = parseApprovalSheet(sheet([hs, row]));
+    expect(JSON.stringify(parsed)).toMatch(/PL-1/);
   });
 });

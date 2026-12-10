@@ -2,8 +2,9 @@
 
 /**
  * /scratch/approvals — head office approves or rejects each scratch card (WP-B1; design §1 Phase 1b, §5.2 *1b*, §6 M9,
- * §7.1). HO (CLIENT_ADMIN) and an assumed Gifsy admin only; MIS / SALES see a plain "not for your role" note (the API
- * refuses them too).
+ * §7.1). HO (CLIENT_ADMIN), an assumed Gifsy admin, and an MIS user head office allowed to approve (owner 2026-12-07 —
+ * /scratch/me `nav.approvals`; same screen, same actions, decisions recorded under their name). Anyone else (SALES, an MIS
+ * user without the right) sees a plain note (the API refuses them too).
  *
  * - One row per card sent to an outlet: outlet, "Not in list" flag (check those against your own sales records first),
  *   ref, rep, club, amount, scratched?, approval status + remark + who decided, and the outlet's "approved" WhatsApp
@@ -26,7 +27,7 @@ import { Button } from '@/components/ui/button';
 import { Modal } from '@/components/ui/modal';
 import { downloadBlob } from '@/lib/download';
 import { formatInrPaise } from '@/lib/money-format';
-import type { ScratchMe, ScratchMeCampaign } from '@/lib/scratch/me';
+import { useRefreshScratchMe, type ScratchMe, type ScratchMeCampaign } from '@/lib/scratch/me';
 import { istDateTime } from '@/lib/scratch/reports';
 import { appendUnique, useLatestRequest } from '@/lib/scratch/paging';
 import {
@@ -45,24 +46,52 @@ import {
   type DecisionResult,
 } from '@/lib/scratch/approvals';
 import { ErrorBox, Loading, WithScratchCampaign } from '../_components/scratch-shared';
+import { outletIdLabel } from '@/lib/scratch/outlet-id';
 
 export default function ScratchApprovalsPage() {
+  // Audit 2026-12-07 #7: a 403 from ANY approvals call (e.g. head office turned this MIS user's approve right off
+  // mid-session) closes whatever was open, shows the server's reason in red, re-reads /scratch/me (the menu drops
+  // Approvals) and replaces the list with the plain note — never a dead Retry.
+  const refreshMe = useRefreshScratchMe();
+  const [forbidden, setForbidden] = useState<string | null>(null);
+  const onForbidden = useCallback(
+    (message: string) => {
+      setForbidden(message);
+      void refreshMe();
+    },
+    [refreshMe],
+  );
   return (
     <WithScratchCampaign>
       {(me, campaign, picker) =>
-        me.kind === 'HO' || me.kind === 'GIFSY' ? (
-          <Approvals key={campaign.id} me={me} campaign={campaign} picker={picker} />
+        canApprove(me) && !forbidden ? (
+          <Approvals key={campaign.id} me={me} campaign={campaign} picker={picker} onForbidden={onForbidden} />
         ) : (
-          <Card>
-            <CardContent className="py-6 text-sm text-gray-700" role="status">
-              Card approvals are done by head office. Your role can see redemptions under Transactions.
-            </CardContent>
-          </Card>
+          <div className="space-y-3">
+            {forbidden && (
+              <div role="alert" data-testid="approvals-forbidden" className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
+                Nothing more can be approved from this account: {forbidden}
+              </div>
+            )}
+            <Card>
+              <CardContent className="py-6 text-sm text-gray-700" role="status">
+                {me.kind === 'MIS'
+                  ? 'Card approvals are done by head office. You can see redemptions under Transactions. If you should approve cards, ask head office to turn on “Can approve scratch cards” for you.'
+                  : 'Card approvals are done by head office. Your role can see redemptions under Transactions.'}
+              </CardContent>
+            </Card>
+          </div>
         )
       }
     </WithScratchCampaign>
   );
 }
+
+/** A refused call because of who you are (403): the parent switches the page to the note (see above). */
+const isForbidden = (r: { ok: boolean; status?: number }) => !r.ok && r.status === 403;
+
+/** HO / Gifsy, or an MIS user with the approve right (/me `nav.approvals` — the server decides; the API re-checks). */
+const canApprove = (me: ScratchMe): boolean => me.kind === 'HO' || me.kind === 'GIFSY' || (me.kind === 'MIS' && me.nav.approvals === true);
 
 type ListState = { status: 'loading' } | { status: 'error'; message: string } | { status: 'ready'; page: ApprovalPage; items: ApprovalRow[] };
 type Dialog = { row: ApprovalRow; decision: 'APPROVED' | 'REJECTED' } | null;
@@ -114,7 +143,16 @@ function summaryAfter(s: ApprovalSummary | null, before: ApprovalRow, after: App
   };
 }
 
-function Approvals({ campaign, picker }: { me: ScratchMe; campaign: ScratchMeCampaign; picker: React.ReactNode }) {
+function Approvals({
+  campaign,
+  picker,
+  onForbidden,
+}: {
+  me: ScratchMe;
+  campaign: ScratchMeCampaign;
+  picker: React.ReactNode;
+  onForbidden: (message: string) => void;
+}) {
   const [draft, setDraft] = useState<ApprovalFilters>({ status: 'PENDING', inList: '', clubId: '', q: '' });
   const [filters, setFilters] = useState<ApprovalFilters>(draft);
   const [list, setList] = useState<ListState>({ status: 'loading' });
@@ -131,9 +169,10 @@ function Approvals({ campaign, picker }: { me: ScratchMe; campaign: ScratchMeCam
     setMore({ busy: false, error: null });
     const r = await scratchApprovalsApi.list(campaign.id, filters, null, req.signal);
     if (!req.isLatest()) return; // a newer list was asked for — drop this reply
+    if (isForbidden(r)) return onForbidden(r.ok ? '' : r.message);
     if (r.ok && r.data.summary) setSummary(r.data.summary);
     setList(r.ok ? { status: 'ready', page: r.data, items: r.data.items } : { status: 'error', message: r.message });
-  }, [campaign.id, filters, begin]);
+  }, [campaign.id, filters, begin, onForbidden]);
   useEffect(() => {
     void load();
   }, [load]);
@@ -144,6 +183,7 @@ function Approvals({ campaign, picker }: { me: ScratchMe; campaign: ScratchMeCam
     setMore({ busy: true, error: null });
     const r = await scratchApprovalsApi.list(campaign.id, filters, list.page.nextCursor, req.signal);
     if (!req.isLatest()) return;
+    if (!r.ok && r.status === 403) return onForbidden(r.message);
     if (!r.ok) return setMore({ busy: false, error: r.message });
     setList((s) => (s.status === 'ready' ? { status: 'ready', page: { ...r.data, summary: s.page.summary }, items: appendUnique(s.items, r.data.items, (i) => i.cardId) } : s));
     setMore({ busy: false, error: null });
@@ -184,6 +224,7 @@ function Approvals({ campaign, picker }: { me: ScratchMe; campaign: ScratchMeCam
     const notSaved = `Your decision for card ${row.cardNumber} was NOT saved: ${serverMessage}`;
     setOutcome({ tone: 'bad', text: `${notSaved} Loading the card's current state…` });
     const r = await scratchApprovalsApi.list(campaign.id, { status: 'ALL', q: row.cardNumber });
+    if (!r.ok && r.status === 403) return onForbidden(r.message);
     const fresh = r.ok ? r.data.items.find((i) => i.cardId === row.cardId) : undefined;
     if (!fresh) {
       setOutcome({
@@ -257,7 +298,7 @@ function Approvals({ campaign, picker }: { me: ScratchMe; campaign: ScratchMeCam
         </div>
       )}
 
-      <BulkSection campaignId={campaign.id} filters={filters} onApplied={() => void load()} />
+      <BulkSection campaignId={campaign.id} filters={filters} onApplied={() => void load()} onForbidden={onForbidden} />
 
       <div className="flex flex-wrap gap-2" role="tablist" aria-label="Approval status">
         {STATUS_TABS.map((t, i) => {
@@ -387,6 +428,10 @@ function Approvals({ campaign, picker }: { me: ScratchMe; campaign: ScratchMeCam
             setDialog(null);
             void refreshRow(row, message);
           }}
+          onForbidden={(message) => {
+            setDialog(null);
+            onForbidden(message);
+          }}
         />
       )}
     </div>
@@ -416,7 +461,7 @@ function CardRow({ row, onDecide }: { row: ApprovalRow; onDecide: (d: 'APPROVED'
             </span>
           </p>
           <p className="text-sm text-gray-700">
-            {row.outletName ? `${row.outletName} · ` : ''}Outlet {row.outletCode}
+            {row.outletName ? `${row.outletName} · ` : ''}Outlet {outletIdLabel(row.outletCode)}
             {row.notInList && (
               <Badge variant="warning" className="ml-2">
                 Not in list — check before approving
@@ -472,10 +517,13 @@ function DecisionDialog({
   onClose,
   onDone,
   onConflict,
+  onForbidden,
 }: {
   dialog: NonNullable<Dialog>;
   onClose: () => void;
   onDone: (r: DecisionResult) => void;
+  /** 403 — e.g. the approve right was turned off: the dialog closes, the page shows the reason + the note. */
+  onForbidden: (message: string) => void;
   /** Any 409 (already decided, card not given to an outlet…) — the parent closes the dialog and shows the reason + fresh state. */
   onConflict: (message: string) => void;
 }) {
@@ -498,6 +546,7 @@ function DecisionDialog({
     if (!r.ok) {
       // A 409 (already decided / not decidable): close (Approve / Reject must not stay live) and show the reason loudly.
       if (r.status === 409) return onConflict(r.message);
+      if (r.status === 403) return onForbidden(r.message);
       setError(r.message);
       return;
     }
@@ -509,7 +558,7 @@ function DecisionDialog({
       open
       onOpenChange={(o) => (!o && !busy ? onClose() : undefined)}
       title={reject ? `Reject card ${row.cardNumber}?` : `Approve card ${row.cardNumber}?`}
-      description={`${row.ref} · Outlet ${row.outletCode}${row.outletName ? ` (${row.outletName})` : ''} · ${row.amountPaise == null ? '' : formatInrPaise(row.amountPaise)}`}
+      description={`${row.ref} · Outlet ${outletIdLabel(row.outletCode)}${row.outletName ? ` (${row.outletName})` : ''} · ${row.amountPaise == null ? '' : formatInrPaise(row.amountPaise)}`}
     >
       <form onSubmit={submit} className="space-y-3">
         {row.notInList && (
@@ -557,7 +606,17 @@ type Bulk =
   | { step: 'applying'; file: File; preview: ApprovalPreview }
   | { step: 'done'; result: ApprovalConfirmResult };
 
-function BulkSection({ campaignId, filters, onApplied }: { campaignId: string; filters: ApprovalFilters; onApplied: () => void }) {
+function BulkSection({
+  campaignId,
+  filters,
+  onApplied,
+  onForbidden,
+}: {
+  campaignId: string;
+  filters: ApprovalFilters;
+  onApplied: () => void;
+  onForbidden: (message: string) => void;
+}) {
   const [bulk, setBulk] = useState<Bulk>({ step: 'idle' });
   const [error, setError] = useState<string | null>(null);
   const [dl, setDl] = useState<{ busy: boolean; done: string | null }>({ busy: false, done: null });
@@ -571,6 +630,7 @@ function BulkSection({ campaignId, filters, onApplied }: { campaignId: string; f
     const r = await scratchApprovalsApi.exportXlsx(campaignId, { ...filters, status: filters.status ?? 'ALL' });
     if (!r.ok) {
       setDl({ busy: false, done: null });
+      if (r.status === 403) return onForbidden(r.message);
       return setError(`Excel download failed: ${r.message}`);
     }
     downloadBlob(r.data.blob, r.data.fileName);
@@ -586,6 +646,7 @@ function BulkSection({ campaignId, filters, onApplied }: { campaignId: string; f
     if (fileRef.current) fileRef.current.value = '';
     if (!r.ok) {
       setBulk({ step: 'idle' });
+      if (r.status === 403) return onForbidden(r.message);
       return setError(`The file was not read: ${r.message}`);
     }
     setBulk({ step: 'preview', file, preview: r.data });
@@ -599,6 +660,7 @@ function BulkSection({ campaignId, filters, onApplied }: { campaignId: string; f
     applying.current = false;
     if (!r.ok) {
       setBulk({ step: 'preview', file: bulk.file, preview: bulk.preview });
+      if (r.status === 403) return onForbidden(`nothing from your file was applied. ${r.message}`);
       return setError(`Nothing was applied: ${r.message}`);
     }
     setNotApplied({ busy: false, error: null });
@@ -610,6 +672,7 @@ function BulkSection({ campaignId, filters, onApplied }: { campaignId: string; f
   const saveNotApplied = async (source: { file: File } | { importId: string }) => {
     setNotApplied({ busy: true, error: null });
     const r = 'file' in source ? await scratchApprovalsApi.previewNotAppliedXlsx(campaignId, source.file) : await scratchApprovalsApi.importNotAppliedXlsx(campaignId, source.importId);
+    if (!r.ok && r.status === 403) return onForbidden(r.message);
     if (!r.ok) return setNotApplied({ busy: false, error: `The list of rows not applied could not be downloaded: ${r.message}` });
     downloadBlob(r.data.blob, r.data.fileName);
     setNotApplied({ busy: false, error: null });

@@ -4,6 +4,7 @@ import { CurrentUser, JwtPayload } from '../common/decorators/current-user.decor
 import { Roles } from '../common/decorators/roles.decorator';
 import { RequirePermission } from '../common/decorators/require-permission.decorator';
 import { RetrySignOutDto, UpdateEmployeeDto } from './dto/sales-users.dto';
+import { ScratchOnlyAllowed } from '../scratch/scratch-only/scratch-only-allowed.decorator';
 
 /**
  * Single-record EMPLOYEE edit — PATCH /v1/admin/sales-users/:id (`:id` = the
@@ -23,6 +24,8 @@ export class AdminSalesUsersController {
   constructor(private readonly svc: AdminCoreService) {}
 
   /** Dropdown sources for the employee edit form: hierarchy levels + candidate managers. */
+  // ⚠️ scratch-only allow-list (ScratchOnlyGuard, 2026-12-09) — called by: Employee Hierarchy page (edit dropdowns)
+  @ScratchOnlyAllowed()
   @Get('options')
   @RequirePermission('sales_org:manage_hierarchy')
   options(@CurrentUser() user: JwtPayload) {
@@ -35,6 +38,8 @@ export class AdminSalesUsersController {
    * open→edit round-trip needs only that one permission (no separate users:read), and it's
    * an exact lookup (no search-pagination cap). Static path declared before `:id`.
    */
+  // ⚠️ scratch-only allow-list (ScratchOnlyGuard, 2026-12-09) — called by: Employee Hierarchy page (open editor)
+  @ScratchOnlyAllowed()
   @Get('by-code/:code')
   @RequirePermission('sales_org:manage_hierarchy')
   byCode(@CurrentUser() user: JwtPayload, @Param('code') code: string) {
@@ -45,6 +50,8 @@ export class AdminSalesUsersController {
    * "Retry sign-out" after a vacate / fill whose after-commit session revoke failed. Only a
    * login belonging to THIS position (current, or its closed vacant/former record) qualifies.
    */
+  // ⚠️ scratch-only allow-list (ScratchOnlyGuard, 2026-12-09) — called by: EditUserModal on the Employee Hierarchy page
+  @ScratchOnlyAllowed()
   @Post(':id/revoke-sessions')
   @RequirePermission('sales_org:manage_hierarchy')
   retrySignOut(
@@ -55,6 +62,8 @@ export class AdminSalesUsersController {
     return this.svc.retryEmployeeSignOut(user, id, dto.userId);
   }
 
+  // ⚠️ scratch-only allow-list (ScratchOnlyGuard, 2026-12-09) — called by: EditUserModal on the Employee Hierarchy page
+  @ScratchOnlyAllowed()
   @Patch(':id')
   @RequirePermission('sales_org:manage_hierarchy')
   update(

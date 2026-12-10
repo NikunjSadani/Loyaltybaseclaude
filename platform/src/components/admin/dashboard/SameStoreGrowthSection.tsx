@@ -34,6 +34,7 @@ import { DownloadActionStatus } from '@/components/exports/download-action-statu
 import { MonthlyCardNote } from './MonthPicker';
 import { type BridgeStep, SameStoreBridgeChart, fmtSignedAmount } from './SameStoreBridgeChart';
 import { DefinitionTooltip } from './DefinitionTooltip';
+import { KYC_SCOPE_LABEL } from '@/lib/overview-kyc-scope';
 
 /** Backend export kind (api/src/exports — `same-store-growth`). */
 export const SAME_STORE_EXPORT_KIND = 'same-store-growth';
@@ -110,6 +111,8 @@ export interface SameStoreGrowthData {
   partial: { current: { month: string; toDay: number } | null; previous: { month: string; toDay: number } | null };
   /** Outlets left out of the figures — called out on screen, never silently dropped. */
   notCounted: Array<{ key: string; outlets: number; text: string }>;
+  /** 'APPROVED' = approved-KYC outlets only (owner 2026-12-09); absent (older API) → no approved-only claim. */
+  kycScope: 'APPROVED' | 'ALL' | null;
   /** Plain-words notes about what the figures cover (shown in the amber box). */
   notes: string[];
   /** Plain-words caveats for the breakdown table (shown under it). */
@@ -120,6 +123,8 @@ const NOT_COUNTED_TEXT: Record<string, (n: number) => string> = {
   notInOutletMaster: (n) => `${fmtInt(n)} ${plural(n, 'outlet code', 'outlet codes')} in the sales data ${plural(n, 'is', 'are')} not in the outlet list (whole client)`,
   outsideKpiScope: (n) => `${fmtInt(n)} ${plural(n, 'outlet is', 'outlets are')} outside this KPI’s scope`,
   notInDayData: (n) => `${fmtInt(n)} removed ${plural(n, 'outlet is', 'outlets are')} not in the day-by-day data, so ${plural(n, 'it is', 'they are')} left out of the month in progress`,
+  // Owner 2026-12-09: the Overview counts approved-KYC outlets only (filtered on the server).
+  kycNotApproved: (n) => `${fmtInt(n)} ${plural(n, 'outlet', 'outlets')} with KYC not yet approved ${plural(n, 'has', 'have')} sales in either period and ${plural(n, 'is', 'are')} not counted (removed outlets included)`,
 };
 
 type Obj = Record<string, unknown>;
@@ -303,6 +308,7 @@ export function normaliseSameStore(raw: unknown): SameStoreGrowthData | null {
     notes: strings(raw.notes),
     breakdownNotes: strings(raw.breakdownNotes),
     hasData: raw.hasData,
+    kycScope: raw.kycScope === 'APPROVED' || raw.kycScope === 'ALL' ? raw.kycScope : null,
     hasKpi: raw.hasKpi !== false,
     comparable: raw.comparable !== false,
     reason: typeof raw.reason === 'string' && raw.reason.trim() ? raw.reason : null,
@@ -560,6 +566,9 @@ export function SameStoreGrowthSection({
                 data.asOf ? `Data as of ${formatISTDate(data.asOf) || data.asOf}` : null,
               ].filter(Boolean).join(' · ')}
             </p>
+          )}
+          {data?.kycScope === 'APPROVED' && (
+            <p className="text-[11px] text-amber-700 mt-0.5" data-testid="same-store-kyc-note">{KYC_SCOPE_LABEL}</p>
           )}
           {allTime && <MonthlyCardNote month={month} className="mt-1.5" testId="same-store-monthly-note" />}
         </div>

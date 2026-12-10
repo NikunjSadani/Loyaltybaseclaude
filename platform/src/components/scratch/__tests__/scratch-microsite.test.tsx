@@ -472,3 +472,12 @@ describe('done screen after payment (owner 2026-12-04)', () => {
     expect(screen.getByText('Paid to your UPI within 15 days of approval.')).toBeInTheDocument();
   });
 });
+
+describe('ScratchMicrosite — "Hide the tier from reps and outlets" (owner 2026-12-07)', () => {
+  it('club null ⇒ no Club row and no tier name anywhere on the page', () => {
+    const { container } = renderSite(view({ club: null }));
+    expect(screen.getByText('123456')).toBeInTheDocument();
+    expect(screen.queryByText('Club')).toBeNull();
+    expect(container.textContent).not.toMatch(/Gold|Club/);
+  });
+});

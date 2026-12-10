@@ -10,6 +10,7 @@ import {
   parseBillingProgressFilters,
   publicBillingRow,
   selectBillingRows,
+  selectKycExcludedRows,
   summarizeBillingProgress,
 } from './billing-progress';
 
@@ -87,13 +88,16 @@ export class BillingProgressDashboardService {
     const key = parseBillingListKey(q.bucket);
     const page = intParam(q.page, 'page', 1, 1, Number.MAX_SAFE_INTEGER);
     const pageSize = intParam(q.pageSize, 'pageSize', BILLING_LIST_DEFAULT_PAGE_SIZE, 1, BILLING_LIST_MAX_PAGE_SIZE);
-    const rows = selectBillingRows(await this.load(user, f), key);
+    const data = await this.load(user, f);
+    const rows = selectBillingRows(data, key);
     const start = (page - 1) * pageSize;
     return {
       rows: rows.slice(start, start + pageSize).map(publicBillingRow),
       total: rows.length,
       page,
       pageSize,
+      /** Outlets with KYC not yet approved that would have been in THIS list (left out — owner 2026-12-09). */
+      kycNotApprovedInList: selectKycExcludedRows(data, key).length,
     };
   }
 }

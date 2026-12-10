@@ -34,6 +34,7 @@ const getSalesForm = vi.fn();
 const submitCapture = vi.fn();
 const resubmitCapture = vi.fn();
 const getFenceDistance = vi.fn();
+const getSalesCapturePhotos = vi.fn();
 // Visibility Guide card (Lane D): a client without a guide → the guide read answers "none" (nothing rendered).
 vi.mock('@/lib/visibility-sales-guide', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/visibility-sales-guide')>()),
@@ -42,6 +43,7 @@ vi.mock('@/lib/visibility-sales-guide', async (importOriginal) => ({
 vi.mock('@/lib/visibility', () => ({
   visibilityApi: {
     getFenceDistance: (i: unknown) => getFenceDistance(i),
+    getSalesCapturePhotos: (id: string) => getSalesCapturePhotos(id),
     getSalesForm: () => getSalesForm(),
     submitCapture: (i: unknown) => submitCapture(i),
     resubmitCapture: (id: string, i: unknown) => resubmitCapture(id, i),
@@ -55,9 +57,10 @@ vi.mock('@/lib/visibility', () => ({
 // Mock the shared form: a button that forwards onSubmit and surfaces a thrown error
 // inline (mirroring the real renderer's onSubmit contract).
 vi.mock('@/components/visibility/VisibilityCaptureForm', () => ({
-  VisibilityCaptureForm: ({ onSubmit, measureFenceDistance }: {
+  VisibilityCaptureForm: ({ onSubmit, measureFenceDistance, lastPhotos }: {
     onSubmit: (v: Record<string, unknown>) => Promise<void> | void;
     measureFenceDistance?: (fix: { lat: number; lng: number; accuracy?: number }) => Promise<unknown>;
+    lastPhotos?: { kind: string; data?: { photos: Array<{ fieldId: string }> } } | null;
   }) => {
     const [err, setErr] = useState<string | null>(null);
     const [measured, setMeasured] = useState<string>('');
@@ -84,6 +87,9 @@ vi.mock('@/components/visibility/VisibilityCaptureForm', () => ({
           mock-measure
         </button>
         <p data-testid="measured">{measured}</p>
+        <p data-testid="last-photos">
+          {lastPhotos ? `${lastPhotos.kind}:${(lastPhotos.data?.photos ?? []).map((p) => p.fieldId).join(',')}` : 'none'}
+        </p>
         {err && <p role="alert">{err}</p>}
       </div>
     );
@@ -401,5 +407,49 @@ describe('VCS-R — why the previous capture was sent back', () => {
     await screen.findByText('mock-submit');
     expect(screen.queryByTestId('sheet-changes-requested')).not.toBeInTheDocument();
     expect(screen.queryByText(/Photo is blurry/)).not.toBeInTheDocument();
+  });
+});
+
+describe('VCS-P — re-capture sheet loads the last capture photos (owner 2026-12-10, every client)', () => {
+  const partialOutlet: SalesEligibleOutlet = {
+    ...dueOutlet, windowState: 'rejected', captureId: 'cap-cr', status: 'CHANGES_REQUESTED',
+    photoReviews: {
+      w1: { status: 'APPROVED', reviewedAt: 'x', reviewedByUserId: 'g' },
+      w2: { status: 'REJECTED', reasonCode: 'BLURRY', reviewedAt: 'x', reviewedByUserId: 'g' },
+    },
+  };
+  // Braces: a function returned from beforeEach is run as a cleanup hook (mockReset returns the mock itself).
+  beforeEach(() => { getSalesCapturePhotos.mockReset(); });
+
+  it('partial re-capture → GET sales/captures/:id/photos for THIS capture; the form gets the photos', async () => {
+    getSalesCapturePhotos.mockResolvedValue({
+      success: true,
+      data: { captureId: 'cap-cr', windowKey: 'k', version: 2, status: 'CHANGES_REQUESTED', submittedBy: null, submittedAt: null,
+        captureReason: null, windowClosed: false, photos: [{ fieldId: 'w1' }, { fieldId: 'w2' }] },
+    });
+    render(<VisibilityCaptureSheet outlet={partialOutlet} onCaptured={vi.fn()} onClose={vi.fn()} />);
+    await waitFor(() => expect(screen.getByTestId('last-photos')).toHaveTextContent('ready:w1,w2'));
+    expect(getSalesCapturePhotos).toHaveBeenCalledTimes(1);
+    expect(getSalesCapturePhotos).toHaveBeenCalledWith('cap-cr');
+  });
+
+  it('a failed photo load never blocks the form (error state handed to the form; submit still works)', async () => {
+    getSalesCapturePhotos.mockRejectedValue(new Error('offline'));
+    resubmitCapture.mockResolvedValue({ success: true, data: { captureId: 'cap-cr', status: 'SUBMITTED', flags: [] } });
+    render(<VisibilityCaptureSheet outlet={partialOutlet} onCaptured={vi.fn()} onClose={vi.fn()} />);
+    await waitFor(() => expect(screen.getByTestId('last-photos')).toHaveTextContent('error:'));
+    fireEvent.click(screen.getByText('mock-submit'));
+    await waitFor(() => expect(resubmitCapture).toHaveBeenCalledWith('cap-cr', expect.anything()));
+  });
+
+  it('a whole-capture REJECTED re-shoot and a fresh capture never request photos', async () => {
+    const { unmount } = render(<VisibilityCaptureSheet outlet={rejectedOutlet} onCaptured={vi.fn()} onClose={vi.fn()} />);
+    await screen.findByText('mock-submit');
+    expect(screen.getByTestId('last-photos')).toHaveTextContent('none');
+    unmount();
+    render(<VisibilityCaptureSheet outlet={dueOutlet} onCaptured={vi.fn()} onClose={vi.fn()} />);
+    await screen.findByText('mock-submit');
+    expect(screen.getByTestId('last-photos')).toHaveTextContent('none');
+    expect(getSalesCapturePhotos).not.toHaveBeenCalled();
   });
 });

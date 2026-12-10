@@ -19,7 +19,7 @@ vi.mock('@/lib/auth-client', () => ({ getStoredUser: () => userRef.current, logo
 import Page from '../page';
 import { choosePortalCampaign, ScratchMeContext, type ScratchMe, type ScratchMeState, type ScratchNavKey } from '@/lib/scratch/me';
 
-const ALL: Record<ScratchNavKey, boolean> = { dashboard: true, allocate: true, redeem: true, transactions: true, unclaimed: true, reports: true, setup: true };
+const ALL: Record<ScratchNavKey, boolean> = { dashboard: true, allocate: true, redeem: true, transactions: true, unclaimed: true, reports: true, setup: true, approvals: true, cardHistory: true };
 const c1 = {
   id: 'camp1', name: 'Diwali', code: 'DIW', startsAt: '', endsAt: '', liveState: 'LIVE' as const, live: true, closedReason: null,
   clubs: [{ id: 'g', name: 'Gold', sortOrder: 1 }, { id: 's', name: 'Silver', sortOrder: 2 }],
@@ -96,6 +96,13 @@ describe('/scratch/home', () => {
     expect(screen.getByTestId('home-who')).toHaveTextContent('Diwali · Ravi Kumar · Sales rep');
   });
 
+  it('tier hidden (owner 2026-12-07): no clubs from /me — the badge uses the combined cards-in-hand total, no club name', async () => {
+    userRef.current = { role: 'SALES_ISR', name: 'Ravi Kumar' };
+    render(page({ status: 'ready', me: rep({ tierHidden: true, campaigns: [{ ...c1, clubs: [], cardsInHand: 9 }] }) }));
+    expect(await screen.findByTestId('badge-redeem')).toHaveTextContent('9 cards in hand');
+    expect(document.body.textContent).not.toMatch(/Gold|Silver/);
+  });
+
   it('a tile is never shown when /me denies the screen (rep with nobody below: no Allocate; no Excel rung: no Reports)', async () => {
     userRef.current = { role: 'SALES_ISR' };
     render(page({ status: 'ready', me: rep({ nav: { ...ALL, setup: false, allocate: false, reports: false } }) }));
@@ -106,7 +113,22 @@ describe('/scratch/home', () => {
     render(page({ status: 'ready', me: meOf() }));
     expect(await tileLabels()).toEqual([
       '/scratch/approvals', '/scratch/dashboard', '/scratch/transactions', '/scratch/unclaimed', '/scratch/allocate', '/scratch/reports',
+      '/scratch/card-history',
+      // owner 2026-12-07: Approvers (which MIS users may approve), the client admin's Outlet list + the shared Employee Hierarchy page
+      '/scratch/approvers', '/scratch/outlets', '/admin/hierarchy?from=scratch',
+      // owner 2026-12-09: Login history — HO + Gifsy only
+      '/scratch/login-history',
+      // 2026-12-08: the shared Downloads page (bulk-allocation / payment results) — HO + Gifsy only
+      '/admin/downloads?from=scratch',
     ]);
+    expect(screen.getByTestId('tile-approvers')).toHaveTextContent('Choose which MIS users may approve scratch cards.');
+    expect(screen.getByTestId('tile-outlets')).toHaveTextContent('Outlet list');
+    expect(screen.getByTestId('tile-hierarchy')).toHaveTextContent('Employee hierarchy');
+    expect(screen.getByTestId('tile-hierarchy')).toHaveAttribute('href', '/admin/hierarchy?from=scratch');
+    expect(screen.getByTestId('tile-downloads')).toHaveTextContent('Downloads');
+    expect(screen.getByTestId('tile-downloads')).toHaveAttribute('href', '/admin/downloads?from=scratch');
+    expect(screen.getByTestId('tile-login-history')).toHaveTextContent('Login history');
+    expect(screen.getByTestId('tile-login-history')).toHaveTextContent('Who signed in when, and how many days each person used the app.');
     expect(await screen.findByTestId('badge-approvals')).toHaveTextContent('14 cards to approve');
     expect(await screen.findByTestId('badge-unclaimed')).toHaveTextContent('1,234 not scratched yet');
     expect(fetchMock).toHaveBeenCalledWith(expect.stringMatching(/\/approvals\?status=PENDING/));
@@ -124,24 +146,42 @@ describe('/scratch/home', () => {
     render(page({ status: 'ready', me: meOf({ role: 'GIFSY_ADMIN', kind: 'GIFSY', nav: { ...ALL, redeem: false } }) }));
     expect(await tileLabels()).toEqual([
       '/scratch/dashboard', '/scratch/transactions', '/scratch/approvals', '/scratch/payments', '/scratch/setup', '/scratch/unclaimed',
-      '/scratch/allocate', '/scratch/reports',
+      '/scratch/allocate', '/scratch/reports', '/scratch/card-history', '/scratch/approvers', '/admin/hierarchy?from=scratch', '/scratch/login-history', '/admin/downloads?from=scratch',
     ]);
+    expect(screen.queryByTestId('tile-outlets')).not.toBeInTheDocument(); // Gifsy has Setup → Outlets
     expect(await screen.findByTestId('badge-payments')).toHaveTextContent('8 ready to pay');
   });
 
   it('MIS (view only): Summary, Transactions, Unclaimed, Reports — no action-only tiles; unclaimed copy has no "send"', async () => {
     userRef.current = { role: 'MIS_USER', name: 'Mo' };
-    render(page({ status: 'ready', me: meOf({ role: 'MIS_USER', kind: 'MIS', readOnly: true, nav: ALL }) }));
-    expect(await tileLabels()).toEqual(['/scratch/dashboard', '/scratch/transactions', '/scratch/unclaimed', '/scratch/reports']);
+    render(page({ status: 'ready', me: meOf({ role: 'MIS_USER', kind: 'MIS', readOnly: true, nav: { ...ALL, approvals: false } }) }));
+    expect(await tileLabels()).toEqual(['/scratch/dashboard', '/scratch/transactions', '/scratch/unclaimed', '/scratch/reports', '/scratch/card-history']);
     expect(screen.getByTestId('tile-unclaimed')).not.toHaveTextContent(/send/i);
     expect(fetchMock).not.toHaveBeenCalledWith(expect.stringContaining('/approvals'));
+    expect(screen.getByTestId('home-who')).toHaveTextContent('Mo · MIS (view only)');
+  });
+
+  it('MIS allowed to approve (owner 2026-12-07): Approvals tile first with the "N cards to approve" badge; still no action tiles', async () => {
+    userRef.current = { role: 'MIS_USER', name: 'Mo' };
+    render(page({ status: 'ready', me: meOf({ role: 'MIS_USER', kind: 'MIS', readOnly: true, nav: ALL }) }));
+    expect(await tileLabels()).toEqual([
+      '/scratch/approvals', '/scratch/dashboard', '/scratch/transactions', '/scratch/unclaimed', '/scratch/reports', '/scratch/card-history',
+    ]);
+    expect(await screen.findByTestId('badge-approvals')).toHaveTextContent('14 cards to approve');
+    expect(fetchMock).toHaveBeenCalledWith(expect.stringMatching(/\/approvals\?status=PENDING/));
+    expect(screen.queryByTestId('tile-approvers')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('tile-login-history')).not.toBeInTheDocument(); // owner 2026-12-09: HO + Gifsy only
+    expect(screen.queryByTestId('tile-downloads')).not.toBeInTheDocument(); // MIS cannot open /admin/downloads on a scratch-only tenant
+    expect(screen.queryByTestId('tile-payments')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('tile-allocate')).not.toBeInTheDocument();
+    expect(screen.getByTestId('home-who')).toHaveTextContent('Mo · MIS (view + approvals)');
   });
 
   it('badges still loading show nothing (no 0); tiles work', async () => {
     replies.approvals = 'pending';
     replies.unclaimed = 'pending';
     render(page({ status: 'ready', me: meOf() }));
-    expect(await tileLabels()).toHaveLength(6);
+    expect(await tileLabels()).toHaveLength(12); // HO: 6 + Card history + Approvers + Outlet list + Employee hierarchy + Login history + Downloads
     expect(screen.queryByTestId('badge-approvals')).not.toBeInTheDocument();
     expect(screen.queryByTestId('badge-unclaimed')).not.toBeInTheDocument();
     expect(screen.queryByTestId('home-badges-failed')).not.toBeInTheDocument();
@@ -151,7 +191,7 @@ describe('/scratch/home', () => {
     replies.approvals = json('Bad Gateway', false, 502);
     render(page({ status: 'ready', me: meOf() }));
     const alert = await screen.findByTestId('home-badges-failed');
-    expect(alert).toHaveTextContent("Couldn't load the counts for Approvals");
+    expect(alert).toHaveTextContent("Couldn't load the counts for Approvals (Bad Gateway)"); // the real reason, e.g. a revoked approve right
     expect(alert).toHaveTextContent('The tiles still work');
     expect(screen.queryByTestId('badge-approvals')).not.toBeInTheDocument();
     expect(screen.getByTestId('tile-approvals')).toHaveAttribute('href', '/scratch/approvals');
@@ -178,7 +218,7 @@ describe('/scratch/home', () => {
     unmount();
     userRef.current = { role: 'MIS_USER', name: 'Mo' };
     render(page({ status: 'error', message: 'Bad Gateway' }));
-    expect(await tileLabels()).toEqual(['/scratch/dashboard', '/scratch/transactions', '/scratch/unclaimed', '/scratch/reports']);
+    expect(await tileLabels()).toEqual(['/scratch/dashboard', '/scratch/transactions', '/scratch/unclaimed', '/scratch/reports', '/scratch/card-history']);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 

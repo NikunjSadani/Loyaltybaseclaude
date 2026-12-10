@@ -61,9 +61,15 @@ const DEFAULT_FEATURES: Record<FeatureKey, boolean> = {
   helpVideos:              false,
   scratchCards:            false,
   scratchOnly:             false,
+  // Scratch sub-switch — set on the client page once the scratch module is on (not offered at creation).
+  scratchHideTier:         false,
+  scratchOutletMapping:    false,
 };
 
-const FEATURE_META: Record<FeatureKey, { label: string; description: string }> = {
+/** Scratch sub-switches are set on the client page (shown only while the scratch module is on) — not at creation. */
+type CreateFeatureKey = Exclude<FeatureKey, 'scratchHideTier' | 'scratchOutletMapping'>;
+
+const FEATURE_META: Record<CreateFeatureKey, { label: string; description: string }> = {
   visibilityInvoiceModule:  { label: 'Invoice Module',       description: 'GST invoice generation and download for partners' },
   kycApprovalFlow:          { label: 'KYC Approval Flow',    description: 'Multi-level KYC verification workflow for outlets' },
   campaignEnrollmentForm:   { label: 'Enrollment Forms',     description: 'Open / mixed campaigns with custom enrollment forms' },
@@ -84,7 +90,7 @@ const FEATURE_META: Record<FeatureKey, { label: string; description: string }> =
   wholesalerPayoutInclActivation: { label: 'Wallet: "Incl. Activation" (wholesalers)', description: 'Show a small "Incl. Activation" line under "Lifetime Payout" on a wholesaler\'s wallet card. Display only; retailers never see it.' },
   helpVideos:               { label: 'Help & videos', description: 'Show a "Help & videos" entry on the sales and partner Profile: short how-to videos with numbered steps. Manage the guides from the Help & videos link at the top of the client page. When off, no entry is shown and the help endpoints refuse.' },
   scratchCards:             { label: 'Scratch cards module', description: 'Turns on the scratch-card module for this client: staff scratch-card pages and the outlet scratch links. When off, the scratch pages are not available and outlet links stop working.' },
-  scratchOnly:              { label: 'Scratch-only client (hide loyalty modules)', description: 'For a client that uses ONLY scratch cards: staff land on the scratch-card pages and the loyalty menus are hidden. Needs the Scratch cards module ON as well.' },
+  scratchOnly:              { label: 'Scratch-only client', description: 'Staff can use only scratch cards; every other screen and API is blocked (Gifsy is never blocked). Needs the Scratch cards module ON as well.' },
 };
 
 const STEPS: { key: Step; label: string }[] = [
@@ -522,7 +528,7 @@ function FeaturesStep({
         description={`Choose which modules this client has access to. ${enabledCount}/${Object.keys(FEATURE_META).length} enabled.`}
       />
       <div className="space-y-2">
-        {(Object.keys(FEATURE_META) as FeatureKey[]).map((key) => {
+        {(Object.keys(FEATURE_META) as CreateFeatureKey[]).map((key) => {
           const on   = form.features[key];
           const meta = FEATURE_META[key];
           return (
@@ -605,7 +611,7 @@ function FeaturesStep({
 // ─────────────────────────────────────────────────────────────────────────────
 
 function ReviewStep({ form }: { form: OnboardingForm }) {
-  const enabledFeatures = (Object.keys(FEATURE_META) as FeatureKey[]).filter((k) => form.features[k]);
+  const enabledFeatures = (Object.keys(FEATURE_META) as CreateFeatureKey[]).filter((k) => form.features[k]);
 
   return (
     <div className="space-y-5">

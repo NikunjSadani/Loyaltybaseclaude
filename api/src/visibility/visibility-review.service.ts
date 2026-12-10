@@ -438,7 +438,9 @@ export class VisibilityReviewService {
           // The outlet's programme / sub-programme (reviewer context) — flattened below.
           outlet: { select: { programName: true, programCategory: true, state: true, zone: true } },
         },
-        orderBy: { receivedAt: 'desc' },
+        // Oldest first (owner 2026-12-09): the review queue works first-come-first-served; id breaks timestamp ties
+        // so paging is stable.
+        orderBy: [{ receivedAt: 'asc' }, { id: 'asc' }],
         skip: (page - 1) * limit,
         take: limit,
       }),

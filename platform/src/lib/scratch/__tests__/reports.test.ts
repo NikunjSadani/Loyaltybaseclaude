@@ -166,7 +166,7 @@ describe('Excel export rows', () => {
 describe('lib/scratch/me', () => {
   const me = (nav: Partial<ScratchMe['nav']>): ScratchMe => ({
     role: 'SALES_ISR', kind: 'SALES', readOnly: false, seesAmounts: false, canExport: false, sales: null, campaigns: [],
-    nav: { dashboard: true, allocate: false, redeem: true, transactions: true, setup: false, unclaimed: true, reports: false, ...nav } as ScratchMe['nav'],
+    nav: { dashboard: true, allocate: false, redeem: true, transactions: true, setup: false, unclaimed: true, reports: false, approvals: false, cardHistory: true, ...nav } as ScratchMe['nav'],
   });
   it('filterNavByMe keeps only the items /me says apply (items without a key stay)', () => {
     const items = [{ navKey: 'dashboard' as const }, { navKey: 'allocate' as const }, { navKey: 'redeem' as const }, {}];
@@ -241,5 +241,18 @@ describe('plain words (UI/UX audit)', () => {
     expect(r.zoneLabel('su-znm-n', 'Test ZNM North · PLD-ZNM')).toBe('Test ZNM North · PLD-ZNM');
     expect(r.zoneLabel('UNZONED', 'anything')).toBe('No zone');
     expect(r.zoneLabel('su-znm-n', '')).toBe('su-znm-n');
+  });
+});
+
+describe('transactions Excel — "Outlet beats + ISR mapping" (owner 2026-12-08)', () => {
+  it('ON: Beat name + Mapped ISR right after Outlet name; a no-ID outlet reads "— (new, no ID yet)"; OFF: no such columns', () => {
+    const r = txRow({ outletCode: '', beatName: 'Mon', mappedIsr: 'Ravi · ISR1' });
+    const on = exportSheetRows([r], true)[0];
+    const keys = Object.keys(on);
+    expect(keys.slice(keys.indexOf('Outlet name'), keys.indexOf('Outlet name') + 3)).toEqual(['Outlet name', 'Beat name', 'Mapped ISR']);
+    expect(on).toMatchObject({ 'Outlet ID': '— (new, no ID yet)', 'Beat name': 'Mon', 'Mapped ISR': 'Ravi · ISR1' });
+    const off = exportSheetRows([r])[0];
+    expect(off).not.toHaveProperty('Beat name');
+    expect(off).not.toHaveProperty('Mapped ISR');
   });
 });

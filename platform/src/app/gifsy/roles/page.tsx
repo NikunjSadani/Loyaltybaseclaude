@@ -14,6 +14,8 @@ import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
 interface PermissionItem {
   key: string;
   reserved: boolean;
+  /** Plain-words label for a key whose meaning isn't obvious (e.g. "View full voucher codes"). */
+  label?: string;
 }
 interface PermissionGroup {
   key: string;
@@ -335,7 +337,7 @@ function RoleEditorModal({
               onChange={(e) => toggleAllowReserved(e.target.checked)}
             />
             <span className="text-sm font-medium text-gray-700">
-              Allow granting reserved (sensitive) permissions — money, tenancy, and role administration
+              Allow granting reserved (sensitive) permissions — money, tenancy, role administration, and full voucher codes
             </span>
           </label>
           {allowReserved && (
@@ -373,7 +375,14 @@ function RoleEditorModal({
                         disabled={disabled}
                         onChange={() => togglePermission(p.key)}
                       />
-                      <span className="font-mono text-xs">{p.key}</span>
+                      {p.label ? (
+                        <span className="text-xs">
+                          <span className="font-medium">{p.label}</span>{' '}
+                          <span className="font-mono text-[11px] opacity-70">({p.key})</span>
+                        </span>
+                      ) : (
+                        <span className="font-mono text-xs">{p.key}</span>
+                      )}
                       {isReservedKey && <Lock className="w-3 h-3 shrink-0 text-amber-500" />}
                     </label>
                   );

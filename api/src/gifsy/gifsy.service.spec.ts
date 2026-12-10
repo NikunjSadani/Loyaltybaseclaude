@@ -19,9 +19,12 @@ import { TenantService } from '../tenant/tenant.service';
 import { GifsyTenantGrantService } from '../common/rbac/gifsy-tenant-grant.service';
 import { TenantSettingsService } from '../tenant/tenant-settings.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
+import { ScratchOnlyClientsService } from '../scratch/scratch-only/scratch-only-clients.service';
 
 const mockPrisma = {
   client: { findMany: jest.fn(), findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn(), create: jest.fn() },
+  // "Hide the tier" OFF→ON reads the tenant's campaign templates (none by default).
+  scratchCampaign: { findMany: jest.fn(async () => []) },
   outletType: { findMany: jest.fn(), findFirst: jest.fn() },
   outletTypeClientConfig: { findMany: jest.fn(), upsert: jest.fn() },
   auditLog: { count: jest.fn(), findMany: jest.fn(), create: jest.fn() },
@@ -60,6 +63,9 @@ const mockTenant = {
   invalidateCache: jest.fn(),
 };
 
+// Scratch-only API block (2026-12-09): create / features save set the brand's scratch-only answer at once.
+const mockScratchOnly = { invalidate: jest.fn() };
+
 const gifsy: JwtPayload = { sub: 'admin1', role: 'GIFSY_ADMIN', clientId: 'deoleo', phone: '', name: '' };
 const partner: JwtPayload = { sub: 'user1', role: 'RETAILER', clientId: 'deoleo', phone: '', name: '' };
 
@@ -96,6 +102,8 @@ describe('GifsyService', () => {
         { provide: AdminCoreService, useValue: mockAdminCore },
         { provide: TenantSettingsService, useValue: mockTenantSettings },
         { provide: TenantService, useValue: mockTenant },
+        // Scratch-only API block (2026-12-09): required dependency; the save paths call invalidate(clientId, value).
+        { provide: ScratchOnlyClientsService, useValue: mockScratchOnly },
         // P5 tenant-grant resolver — used by myAssumableClients (owner path returns 'ALL').
         {
           provide: GifsyTenantGrantService,
@@ -194,6 +202,8 @@ describe('GifsyService', () => {
 
       expect(mockPrisma.client.create).toHaveBeenCalled();
       expect(res.slug).toBe('acme');
+      // Scratch-only set: the new brand's answer is set at once (strict boolean from the stored features).
+      expect(mockScratchOnly.invalidate).toHaveBeenLastCalledWith('acme', false);
     });
   });
 
@@ -223,7 +233,9 @@ describe('GifsyService', () => {
         features: {},
       }));
 
+      mockScratchOnly.invalidate.mockClear();
       const res = await service.updateClient(gifsy, 'deoleo', { primaryColor: '#16a34a' });
+      expect(mockScratchOnly.invalidate).toHaveBeenCalledWith('deoleo', false);
 
       const written = mockPrisma.client.update.mock.calls[0][0].data.branding;
       // Only primaryColor changed; logoUrl + productBrands + displayName survive.
@@ -837,9 +849,12 @@ describe('GifsyService', () => {
       it('scratchOnly ON with scratchCards already ON → stored + echoed', async () => {
         const stored = { scratchCards: true };
         mockTenant(stored);
+        mockScratchOnly.invalidate.mockClear();
         const res = await service.updateClient(gifsy, 'acme', { features: { scratchOnly: true } });
         expect(mockPrisma.client.update.mock.calls[0][0].data.features).toEqual({ scratchCards: true, scratchOnly: true });
         expect((res.features as Record<string, unknown>).scratchOnly).toBe(true);
+        // The API block switches on at once on this instance (scratch-only set answer for 'acme' = true).
+        expect(mockScratchOnly.invalidate).toHaveBeenCalledWith('acme', true);
       });
 
       it('scratchOnly ON + scratchCards ON in the SAME PATCH → allowed', async () => {
@@ -887,6 +902,69 @@ describe('GifsyService', () => {
           }
         }
         expect(mockPrisma.client.update).not.toHaveBeenCalled();
+      });
+
+      it('scratchHideTier (owner 2026-12-07): absent ⇒ OFF for every tenant; PATCH merges ONE key + echoes it; non-boolean → 400; audited', async () => {
+        const stored = { scratchCards: true, walletModule: true };
+        mockTenant(stored);
+        const off = await service.updateClient(gifsy, 'acme', { status: 'ACTIVE' });
+        expect((off.features as Record<string, unknown>).scratchHideTier).toBe(false);
+        expect(mockPrisma.client.update.mock.calls[0][0].data.features).toBeUndefined(); // nothing switched on by itself
+        mockPrisma.client.update.mockClear();
+        mockPrisma.auditLog.create.mockResolvedValue({});
+        const on = await service.updateClient(gifsy, 'acme', { features: { scratchHideTier: true } });
+        expect(mockPrisma.client.update.mock.calls[0][0].data.features).toEqual({ ...stored, scratchHideTier: true });
+        expect((on.features as Record<string, unknown>).scratchHideTier).toBe(true);
+        expect(mockPrisma.auditLog.create).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({ entityType: 'ClientFeatures', oldValues: { scratchHideTier: null }, newValues: { scratchHideTier: true } }),
+          }),
+        );
+        for (const v of ['true', 1, null]) {
+          await expect(service.updateClient(gifsy, 'acme', { features: { scratchHideTier: v } } as never)).rejects.toBeInstanceOf(BadRequestException);
+        }
+      });
+
+      it('scratchOutletMapping (owner 2026-12-07): absent ⇒ OFF; PATCH merges ONE key + echoes it; non-boolean → 400; audited', async () => {
+        const stored = { scratchCards: true };
+        mockTenant(stored);
+        const off = await service.updateClient(gifsy, 'acme', { status: 'ACTIVE' });
+        expect((off.features as Record<string, unknown>).scratchOutletMapping).toBe(false);
+        mockPrisma.client.update.mockClear();
+        mockPrisma.auditLog.create.mockResolvedValue({});
+        const on = await service.updateClient(gifsy, 'acme', { features: { scratchOutletMapping: true } });
+        expect(mockPrisma.client.update.mock.calls[0][0].data.features).toEqual({ ...stored, scratchOutletMapping: true });
+        expect((on.features as Record<string, unknown>).scratchOutletMapping).toBe(true);
+        expect(mockPrisma.auditLog.create).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({ entityType: 'ClientFeatures', oldValues: { scratchOutletMapping: null }, newValues: { scratchOutletMapping: true } }),
+          }),
+        );
+        for (const v of ['true', 1, null]) {
+          await expect(service.updateClient(gifsy, 'acme', { features: { scratchOutletMapping: v } } as never)).rejects.toBeInstanceOf(BadRequestException);
+        }
+      });
+
+      it('scratchHideTier OFF→ON while a campaign template uses the club variable → 400 naming the campaigns; nothing written', async () => {
+        mockTenant({ scratchCards: true });
+        mockPrisma.scratchCampaign.findMany.mockResolvedValueOnce([
+          { name: 'Diwali', code: 'DIW', settings: { whatsapp: { link: { templateName: 'sc', bodyVars: ['club', 'link'] } } } },
+          { name: 'Holi', code: 'HOL', settings: { whatsapp: { link: { templateName: 'sc', bodyVars: ['link'] } } } },
+        ] as never);
+        const err = await service.updateClient(gifsy, 'acme', { features: { scratchHideTier: true } }).catch((e) => e);
+        expect(err).toBeInstanceOf(BadRequestException);
+        expect(err.message).toMatch(/was not switched on: .*club \(tier\) variable — Diwali \(DIW\)\. Remove the club variable/);
+        expect(err.message).not.toContain('Holi');
+        expect(mockPrisma.scratchCampaign.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { clientId: 'acme' } }));
+        expect(mockPrisma.client.update).not.toHaveBeenCalled();
+      });
+
+      it('the template check runs only on OFF→ON (already ON, OFF, or an unrelated PATCH read nothing)', async () => {
+        mockTenant({ scratchCards: true, scratchHideTier: true });
+        await service.updateClient(gifsy, 'acme', { features: { scratchHideTier: true } });
+        await service.updateClient(gifsy, 'acme', { features: { scratchHideTier: false } });
+        await service.updateClient(gifsy, 'acme', { features: { walletModule: true } });
+        expect(mockPrisma.scratchCampaign.findMany).not.toHaveBeenCalled();
       });
 
       it('create: scratchOnly without scratchCards → 400; a string flag → 400; nothing created', async () => {

@@ -152,6 +152,70 @@ describe('Admin Program Health Dashboard — real data', () => {
     expect(await screen.findByText(/12,50,000/)).toBeInTheDocument();
   });
 
+  describe('Redeemed card = NET + breakdown (owner 2026-12-09)', () => {
+    async function renderWith(pe: Record<string, unknown>) {
+      const p = JSON.parse(JSON.stringify(PAYLOAD));
+      p.pointsEconomy = { ...p.pointsEconomy, ...pe };
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve(p) }));
+      render(<ProgramHealthPage />);
+      return screen.findByTestId('pe-redeemed');
+    }
+
+    it('net big number + "deducted − refunded (9 failed orders)" sub-line, Indian formatting', async () => {
+      const card = await renderWith({
+        redeemed: 415275, redeemedGross: 463476, refunded: 48201, refundedOrders: 9, refundedOrdersByStatus: { FAILED: 9 },
+      });
+      expect(card).toHaveTextContent('4,15,275');
+      expect(card).toHaveTextContent('4,63,476 deducted − 48,201 refunded (9 failed orders)');
+      expect(card).not.toHaveTextContent('REDEEM points');
+    });
+
+    it('one refunded order → singular wording', async () => {
+      const one = await renderWith({
+        redeemed: 900, redeemedGross: 1000, refunded: 100, refundedOrders: 1, refundedOrdersByStatus: { CANCELLED: 1 },
+      });
+      expect(one).toHaveTextContent('1,000 deducted − 100 refunded (1 cancelled order)');
+    });
+
+    it('mixed statuses list each one; an unknown status reads "other"', async () => {
+      const card = await renderWith({
+        redeemed: 700, redeemedGross: 1000, refunded: 300, refundedOrders: 4,
+        refundedOrdersByStatus: { CANCELLED: 1, FAILED: 2, UNKNOWN: 1 },
+      });
+      expect(card).toHaveTextContent('1,000 deducted − 300 refunded (4 orders: 2 failed, 1 cancelled, 1 other)');
+    });
+
+    it('refunds the API could not net are said out loud, never hidden (audit fix 2026-12-09)', async () => {
+      const card = await renderWith({
+        redeemed: 900, redeemedGross: 1000, refunded: 100, refundedOrders: 1, refundedOrdersByStatus: { FAILED: 1 },
+        refundsNotNetted: { count: 2, points: 85 },
+      });
+      expect(card).toHaveTextContent(
+        '1,000 deducted − 100 refunded (1 failed order) · 85 more refunded (2 refunds) not subtracted — no matching deduction record',
+      );
+    });
+
+    it('zero not-netted refunds → no "not subtracted" part', async () => {
+      const zero = await renderWith({
+        redeemed: 500, redeemedGross: 500, refunded: 0, refundedOrders: 0, refundedOrdersByStatus: {}, refundsNotNetted: { count: 0, points: 0 },
+      });
+      expect(zero).toHaveTextContent('points deducted for redemptions');
+      expect(zero).not.toHaveTextContent('not subtracted');
+    });
+
+    it('no refunds → no refund part; an older API (no breakdown) keeps the old sub', async () => {
+      const none = await renderWith({ redeemed: 500, redeemedGross: 500, refunded: 0, refundedOrders: 0, refundedOrdersByStatus: {} });
+      expect(none).toHaveTextContent('points deducted for redemptions');
+      expect(none).not.toHaveTextContent('refunded');
+    });
+
+    it('older API payload (no breakdown fields) → "REDEEM points"', async () => {
+      const old = await renderWith({});
+      expect(old).toHaveTextContent('4,80,000');
+      expect(old).toHaveTextContent('REDEEM points');
+    });
+  });
+
   it('RD4: on fetch failure shows an error state and NO fabricated numbers', async () => {
     const fetchMock = vi.fn().mockRejectedValue(new Error('network down'));
     vi.stubGlobal('fetch', fetchMock);

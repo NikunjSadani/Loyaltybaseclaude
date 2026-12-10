@@ -684,7 +684,9 @@ function billingBody(b: BillingSection): string {
   }
   const lines: string[] = [];
   if (b.withTarget === 0) {
-    lines.push(note(`No outlet has a ${b.kpiLabel} target for ${month} — nothing to measure.`, '#b45309'));
+    // Approved scope (kycNotApproved present): say whose targets are missing — approved-KYC outlets.
+    const whose = b.kycNotApproved !== undefined ? 'approved-KYC outlet' : 'outlet';
+    lines.push(note(`No ${whose} has a ${b.kpiLabel} target for ${month} — nothing to measure.`, '#b45309'));
   } else {
     lines.push(
       metricLine(month, [
@@ -700,6 +702,11 @@ function billingBody(b: BillingSection): string {
     notCounted.push(plural(b.targetsOutsideRoster, 'target is for an outlet not in the live roster', 'targets are for outlets not in the live roster'));
   }
   if (notCounted.length > 0) lines.push(note(`Not counted above: ${notCounted.join('; ')}.`));
+  // Owner 2026-12-09: approved-KYC outlets only — said in one line, with how many were left out.
+  if (b.kycNotApproved !== undefined) {
+    const n = b.kycNotApproved;
+    lines.push(note(`Approved-KYC outlets only · ${intIN(n)} ${n === 1 ? 'outlet' : 'outlets'} with KYC not yet approved ${n === 1 ? 'is' : 'are'} not counted`));
+  }
   return lines.join('');
 }
 
@@ -774,11 +781,13 @@ function tenantSections(t: TenantDigest): string {
       t.points,
       (p) =>
         p.credited === 0 && p.redeemed === 0 && p.expired === 0 && p.negativeWallets === 0 &&
-        !p.walletsNotSequenced && !p.walletsBlocked && !p.deductedUploads && !p.deductionsGivenBack,
+        !p.walletsNotSequenced && !p.walletsBlocked && !p.deductedUploads && !p.deductionsGivenBack &&
+        !p.redemptionRefunds,
       (p) =>
         metricLine('In window', [
           ['credited', intIN(p.credited)],
           ['redeemed', intIN(p.redeemed)],
+          ...(p.redemptionRefunds ? [['refunded (failed / cancelled / returned redemptions)', intIN(p.redemptionRefunds)] as [string, string]] : []),
           ['expired', intIN(p.expired)],
           ...(p.deductedUploads ? [['points deducted (uploads)', intIN(p.deductedUploads)] as [string, string]] : []),
           ...(p.deductionsGivenBack ? [['given back', intIN(p.deductionsGivenBack)] as [string, string]] : []),

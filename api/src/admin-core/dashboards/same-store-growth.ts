@@ -25,6 +25,10 @@
  * outlet with no current assignment is attributed (manager filter / breakdown) to its most recent assignment. Nothing
  * is dropped silently: sales for codes NOT in the outlet master, outlets outside the KPI's applies-to scope and
  * outlets missing from the day data are counted in `notCounted`.
+ * APPROVED-KYC ONLY (owner 2026-12-09, "approved outlets only in the Overview"; default `kycScope` APPROVED): an outlet
+ * counts only when its KYC is approved NOW (overview-kyc-scope.ts — the engine's canonical `loadOutletPayability` gate);
+ * the rest (with sales in either period) are counted in `notCounted.kycNotApproved`. This is the same KYC system the
+ * newly-onboarded split reads (`approvedAt`), so every "started billing" outlet here is an approved one.
  *
  * Numbers: per outlet × period value = Σ over the period's months; ACTIVE = value ≠ 0 (net-negative returns count);
  * see `classifySameStore`. Totals = the real sum incl. negatives. All sums are done in FIXED 4-DECIMAL INTEGER
@@ -61,6 +65,7 @@ import {
   resolveBillingManagerScope,
 } from './billing-progress';
 import { lastInvoiceDateOf } from '../../sales-import/apply/warnings';
+import { OVERVIEW_KYC_SCOPE_DEFINITION, loadApprovedOutletCodes, type OverviewKycScope } from './overview-kyc-scope';
 import { NEW_OUTLET_CUTOFF_SETTING_KEY, parseNewOutletCutoffDate } from '../../tenant/tenant-settings.service';
 import {
   alignedDay,
@@ -373,7 +378,15 @@ export interface SameStoreGrowthData {
      * month (full earlier month / current month to date), for information only.
      */
     notInDayData: { outlets: number; previous: number; current: number };
+    /**
+     * Outlets in the filters (removed ones included) whose KYC is not approved (kycScope APPROVED) and that had sales in
+     * either period — a non-zero compared value, or monthly sales missing from the day-by-day data — left out.
+     * previous / current = their compared values (day-by-day while a month is in progress).
+     */
+    kycNotApproved: { outlets: number; previous: number; current: number };
   } | null;
+  /** APPROVED = approved-KYC outlets only (the Overview); ALL = every outlet in the outlet master. */
+  kycScope: OverviewKycScope;
   /** Plain-words notes about what the figures cover (e.g. in-progress caveats). */
   notes: string[];
   definitions: Record<string, string>;
@@ -487,7 +500,8 @@ export function sameStoreDefinitions(
       ? 'Previous total − deactivated outlets − lost outlets + change at same stores + newly onboarded outlets + restarted outlets = current total (exact).'
       : 'Previous total − deactivated outlets − lost outlets + change at same stores + outlets that started billing = current total (exact).',
     universe:
-      'Every outlet in the outlet master, including outlets since removed (deleted, deactivated, parked, not interested). Sales for codes not in the outlet master, and outlets outside the KPI’s scope, are not counted and are shown separately.',
+      'Every outlet in the outlet master whose KYC is currently approved, including outlets since removed (deleted, deactivated, parked, not interested). Sales for codes not in the outlet master, outlets whose KYC is not approved, and outlets outside the KPI’s scope, are not counted and are shown separately.',
+    kycApproved: OVERVIEW_KYC_SCOPE_DEFINITION,
     notInDayData:
       'While a period is in progress, an outlet that has monthly sales but no day-by-day sales for the month being compared (removed outlets are not in the day-by-day data) cannot be compared to the same day, so it is left out and counted separately.',
     arithmetic: `Values are added in fixed 4-decimal arithmetic (exact to 1/${VALUE_SCALE} of the unit), so every total and the bridge add up exactly.`,
@@ -532,6 +546,8 @@ export interface SameStoreGrowthOptions {
   dayDataStartMonth?: string;
   /** Override of the retention window length (default: the sales-import setting). */
   retentionMonths?: number;
+  /** Default APPROVED (the Overview — owner 2026-12-09). ALL = every outlet in the outlet master. */
+  kycScope?: OverviewKycScope;
 }
 
 interface Acc {
@@ -763,7 +779,8 @@ export async function loadSameStoreGrowth(
       select: {
         id: true,
         partnerId: true,
-        partner: { select: { userId: true } },
+        // userId: the onboarding-date read; clientId / isActive / deletedAt: the approved-KYC gate (APPROVED_OUTLET_SELECT).
+        partner: { select: { userId: true, clientId: true, isActive: true, deletedAt: true } },
         outletCode: true,
         name: true,
         programName: true,
@@ -863,6 +880,7 @@ export async function loadSameStoreGrowth(
       'An outlet removed from the program is shown under the manager it was last assigned to.',
     ],
     notCounted: null,
+    kycScope: opts.kycScope ?? 'APPROVED',
     notes,
     definitions: {},
     managerName,
@@ -1075,6 +1093,10 @@ export async function loadSameStoreGrowth(
     ? await loadOnboardingDates(prisma, clientId, outlets.map((o) => ({ id: o.id, partnerId: o.partnerId, partnerUserId: o.partner?.userId ?? null })))
     : null;
 
+  // ── approved-KYC outlets only (the canonical engine gate — ONE kycSubmission read); null = every outlet (ALL) ──
+  const approvedCodes = base.kycScope === 'APPROVED' ? await loadApprovedOutletCodes(prisma, clientId, outlets) : null;
+  const kycOut = { outlets: 0, previous: 0, current: 0 };
+
   // ── per outlet ──
   const appliesTo = kpiOutletPredicate(kpiDef);
   const rosterCodes = new Set<string>();
@@ -1096,6 +1118,17 @@ export async function loadSameStoreGrowth(
     // A removed outlet usually lost its assignment when it was removed → its most recent assignment.
     const reps = currentReps.length > 0 || live ? currentReps : o.salesAssignments.slice(0, 1).map((a) => a.salesUserId);
     if (!outletPassesBillingFilters({ programName: o.programName ?? null, outletType: type, repIds: reps }, f, downline)) continue;
+    if (approvedCodes && !approvedCodes.has(o.outletCode)) {
+      // KYC not approved → left out of every figure; counted (with its sales) when it billed in either period.
+      const kp = valueOf(o.outletCode, 'previous');
+      const kc = valueOf(o.outletCode, 'current');
+      if (kp !== 0 || kc !== 0 || missingFromDayData(o.outletCode)) {
+        kycOut.outlets++;
+        kycOut.previous += kp;
+        kycOut.current += kc;
+      }
+      continue;
+    }
     const inScope = !appliesTo || appliesTo({ outletType: type, program: o.programName ?? null, subProgram: o.programCategory ?? null });
 
     if (inScope && missingFromDayData(o.outletCode)) {
@@ -1246,7 +1279,12 @@ export async function loadSameStoreGrowth(
     bridge,
     distribution: { growing, flat, declining, flatBandPct: FLAT_BAND_PCT },
     breakdown: { outletType: breakdownRows(byType), program: breakdownRows(byProgram), manager: breakdownRows(byManager) },
-    notCounted: { notInOutletMaster: unscale(stray), outsideKpiScope: unscale(outsideScope), notInDayData: unscale(notInDay) },
+    notCounted: {
+      notInOutletMaster: unscale(stray),
+      outsideKpiScope: unscale(outsideScope),
+      notInDayData: unscale(notInDay),
+      kycNotApproved: unscale(kycOut),
+    },
     rows,
   };
 }

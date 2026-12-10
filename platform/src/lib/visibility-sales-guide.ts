@@ -64,6 +64,25 @@ export function readGuideEnabledFlag(envelope: unknown): boolean | undefined {
 }
 
 /**
+ * Audit r2 — whether the capture sheet should ask for the guide:
+ *   'on'      → `visibilityGuideEnabled: true`;
+ *   'off'     → `false`, or the key ABSENT (older API / non-guide client) → no request, no loading, no flash;
+ *   'unknown' → explicit `null` (the server couldn't tell, D-F3) or the /sales/me read itself failed → ask the guide
+ *               route (it answers "none" for a client without a guide).
+ */
+export function readGuideEnabledState(envelope: unknown): 'on' | 'off' | 'unknown' {
+  const env = envelope as { success?: unknown; data?: unknown } | null | undefined;
+  if (!env || env.success === false || !env.data || typeof env.data !== 'object') return 'unknown';
+  const data = env.data as { visibilityGuideEnabled?: unknown; features?: { visibilityGuideEnabled?: unknown } | null };
+  const top = data.visibilityGuideEnabled;
+  const nested = data.features?.visibilityGuideEnabled;
+  const v = top !== undefined ? top : nested;
+  if (v === true) return 'on';
+  if (v === null) return 'unknown';
+  return 'off';
+}
+
+/**
  * The guide route's feature-off 403s (VisibilityCaptureService.assertEnabled / assertPhotoMode) — the ONLY denials that
  * mean "this client has no guide here". Matched on the server's message (the API sends no error code); any other 403
  * (outlet outside the team, missing permission) is a real error the rep must see.

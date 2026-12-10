@@ -21,7 +21,7 @@ const c1 = { id: 'camp1', name: 'Diwali', code: 'DIW', startsAt: '', endsAt: '',
 const c2 = { ...c1, id: 'camp2', name: 'Holi', code: 'HOL', liveState: 'ENDED' as const, live: false, closedReason: 'This campaign has ended.' };
 const meOf = (over: Partial<ScratchMe> = {}): ScratchMe => ({
   role: 'CLIENT_ADMIN', kind: 'HO', readOnly: false, seesAmounts: true, canExport: true, sales: null, campaigns: [c1, c2],
-  nav: { dashboard: true, allocate: true, redeem: false, transactions: true, setup: false, unclaimed: true, reports: false },
+  nav: { dashboard: true, allocate: true, redeem: false, transactions: true, setup: false, unclaimed: true, reports: false, approvals: true, cardHistory: true },
   ...over,
 });
 const zero = { failed: 0, deliveryFailed: 0, neverSent: 0, sending: 0, sent: 0, noReport: 0, untracked: 0, reportGone: 0, delivered: 0 };
@@ -115,9 +115,10 @@ describe('/scratch/dashboard', () => {
     payload = dash({
       kind: 'SALES', scope: 'team', seesAmounts: false, zones: null,
       clubs: [{ id: 'club1', name: 'Gold', created: null, inPool: null, held: 4, heldByTeam: 6, issued: 3, revealed: 1, issuedValuePaise: null, revealedValuePaise: '5000' }],
-      messages: { ...dash().messages, otpFailed: null },
+      // owner 2026-12-07: the server sends SALES no message counters at all
+      messages: null,
     });
-    render(page({ status: 'ready', me: meOf({ role: 'SALES_ISR', kind: 'SALES', seesAmounts: false, canExport: false, nav: { dashboard: true, allocate: false, redeem: true, transactions: true, setup: false, unclaimed: true, reports: false } }) }));
+    render(page({ status: 'ready', me: meOf({ role: 'SALES_ISR', kind: 'SALES', seesAmounts: false, canExport: false, nav: { dashboard: true, allocate: false, redeem: true, transactions: true, setup: false, unclaimed: true, reports: false, approvals: false, cardHistory: true } }) }));
     await screen.findByTestId('attention');
     expect(screen.getByText('In hand (you)')).toBeInTheDocument();
     expect(screen.getByText('In hand (your team)')).toBeInTheDocument();
@@ -128,6 +129,11 @@ describe('/scratch/dashboard', () => {
     expect(screen.queryByText(/UNZONED/)).not.toBeInTheDocument();
     // no Allocate for this rep → the removed-holders tile has no Retrieve link
     expect(screen.queryByRole('link', { name: /^Retrieve/ })).not.toBeInTheDocument();
+    // owner 2026-12-07: no WhatsApp / SMS delivery status for the sales team — no message table, no link-message cards
+    expect(screen.queryByRole('table', { name: 'Message counters' })).not.toBeInTheDocument();
+    expect(screen.queryByText('Messages to outlets')).not.toBeInTheDocument();
+    expect(screen.getByTestId('attention')).not.toHaveTextContent(/link message|delivery|WhatsApp|SMS|OTP|messages? waiting/i);
+    expect(screen.queryByRole('link', { name: 'See them' })).not.toBeInTheDocument();
   });
 
   it('"Nothing needs attention" only when every counter is zero', async () => {
@@ -144,7 +150,7 @@ describe('/scratch/dashboard', () => {
   it('a message reported NOT delivered is loud in Needs attention; the counter table has a Delivered column (§10A)', async () => {
     payload = dash({
       messages: {
-        ...dash().messages,
+        ...dash().messages!,
         failed: 3, deliveryFailed: 2, neverSent: 0, sent: 4, delivered: 7,
         byChannel: { WHATSAPP: { ...zero, failed: 1, deliveryFailed: 1, sent: 2, delivered: 5 }, SMS: { ...zero, failed: 2, deliveryFailed: 1, sent: 2, delivered: 2 } },
         link: { ...zero, failed: 2, deliveryFailed: 1 },
@@ -175,7 +181,7 @@ describe('/scratch/dashboard', () => {
   it('§10A: no delivery report after 24 h is loud (link card → the problem list); untracked and expired reports are split honestly', async () => {
     payload = dash({
       messages: {
-        ...dash().messages,
+        ...dash().messages!,
         ...zero,
         noReport: 2, untracked: 3, reportGone: 1, sent: 1,
         byChannel: { WHATSAPP: { ...zero, noReport: 2, untracked: 3, reportGone: 1, sent: 1 }, SMS: zero },

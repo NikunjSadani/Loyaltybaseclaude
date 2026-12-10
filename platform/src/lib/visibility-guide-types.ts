@@ -23,6 +23,12 @@ export const DEFAULT_GUIDE_POSM_TYPES: GuidePosmType[] = [
 /** Campaign images are keyed by POSM type code. */
 export type GuidePosmCode = 'WINDOW' | 'SELF_TALKER';
 
+/**
+ * The most photo slots a guide can have (a programme rule's photoCount is 1 or 2). A campaign's `replaceSlot` is
+ * validated against the guide's own slot count (max photoCount over its versions) — this cap when it has no rule yet.
+ */
+export const GUIDE_MAX_PHOTO_SLOTS = 2;
+
 export interface GuideBrand {
   /** Stable code, e.g. 'ADHO', 'CNO_BLUE'. Unique within the grid. */
   code: string;
@@ -108,6 +114,12 @@ export interface GuideCampaignInput {
   /** Sub-programme values (`Outlet.programCategory`); empty = all. */
   subPrograms: string[];
   images: Partial<Record<GuidePosmCode, string>>;
+  /**
+   * D5a: the ONE photo slot (1-based) the campaign POSM can be photographed instead of; null / absent = any photo.
+   * The campaign is an alternative only on that slot. An outlet with fewer photos gets it on no slot, but it stays in
+   * the top-level `campaignAlternatives` so the UI says "doesn't apply here" (never silently dropped).
+   */
+  replaceSlot?: number | null;
   /** Archived campaigns never apply. ISO string or Date (DB row) both accepted. */
   archivedAt?: string | Date | null;
 }
@@ -156,6 +168,8 @@ export interface GuideAlternative {
   posmLabel: string;
   brandName: string;
   imageKey: string | null;
+  /** D5a: the photo slot this campaign can replace (null = any photo) — for the "instead of Photo n" wording. */
+  replaceSlot: number | null;
 }
 
 /**
@@ -172,6 +186,11 @@ export interface GuideCampaignAlternative {
   posmLabel: string | null;
   imageKey: string | null;
   images: Partial<Record<GuidePosmCode, string>>;
+  /**
+   * D5a: the photo slot this campaign can replace (null = any photo). With slots resolved, a value above the photo
+   * count = "doesn't apply to this outlet" (UI says so).
+   */
+  replaceSlot: number | null;
 }
 
 export interface GuideSlot {
@@ -182,7 +201,10 @@ export interface GuideSlot {
   /** That field's label when it applies to this outlet/capture; null otherwise. */
   fieldLabel: string | null;
   expected: GuideExpected;
-  /** D5: campaign POSM that can be photographed IN PLACE OF this photo ("Either … OR …"). Same list on every slot. */
+  /**
+   * D5 / D5a: campaign POSM that can be photographed IN PLACE OF this photo ("Either … OR …") — only the campaigns whose
+   * `replaceSlot` is this slot or null (any photo).
+   */
   alternatives: GuideAlternative[];
   /** Plain words when this slot has no brand configured, else null. */
   message: string | null;
@@ -247,8 +269,13 @@ export interface GuideCampaign {
   states: string[];
   subPrograms: string[];
   images: Partial<Record<GuidePosmCode, string>>;
+  /** D5a: photo slot (1-based) the campaign can replace; null = any photo. */
+  replaceSlot: number | null;
   archivedAt: string | null;
-  /** startMonth <= current IST month → only endMonth (>= current month) editable / "End now". */
+  /**
+   * startMonth <= current IST month → only endMonth (>= current month) and replaceSlot (display-only, D5a) editable /
+   * "End now".
+   */
   started: boolean;
   updatedAt: string;
 }
@@ -261,6 +288,11 @@ export interface GuideOverview {
   updatedAt: string | null;
   versions: GuideVersionSummary[];
   campaigns: GuideCampaign[];
+  /**
+   * D5a: how many photo slots the guide has (max programme-rule photoCount over every version; GUIDE_MAX_PHOTO_SLOTS
+   * when no rule exists yet) — the choices of a campaign's "Can replace" setting.
+   */
+  photoSlots: number;
 }
 
 export interface GuideValueCount {

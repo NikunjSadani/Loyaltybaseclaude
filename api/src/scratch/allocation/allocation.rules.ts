@@ -300,11 +300,106 @@ export function computeBalances(input: {
   for (const r of input.redeemed) cell(r.salesUserId, r.clubId).selfRedeemed += r.count;
   const teamFor = input.teamFor ? [...input.teamFor] : [...out.keys()].filter((k) => k !== POOL_KEY);
   if (input.redeemed.length > 0) {
+    const totals = teamRedeemedTotals(input.edges, input.redeemed);
     for (const u of teamFor) {
-      const below = descendantSalesUserIds(u, input.edges, { includeDeleted: true });
-      below.delete(u);
-      for (const r of input.redeemed) if (below.has(r.salesUserId)) cell(u, r.clubId).teamRedeemed += r.count;
+      const t = totals.get(u);
+      if (t) for (const [club, n] of t) cell(u, club).teamRedeemed += n;
     }
+  }
+  return out;
+}
+
+/**
+ * Team-redeemed for EVERY node in ONE bottom-up pass (O(people + redemption rows)) — replaces a per-user downline walk
+ * that was quadratic in team size (it grew with staff turnover, since removed people are in the tree too).
+ *
+ * Same result as Σ selfRedeemed over `descendantSalesUserIds(u, edges, { includeDeleted: true }) \ {u}`, cycles included:
+ * each person has ONE manager, so a reporting loop can only be the TOP of its group (nobody outside can report into a
+ * loop member's slot above it). Everyone in a loop reaches the whole group → their team = group total − own; anyone
+ * else gets their plain subtree. Every person is counted ONCE per total — never twice around a loop.
+ * Dangling manager ids (reportingToId not in the list) are kept as nodes so their reports still roll up to them.
+ * Returns userId → clubId → team-redeemed (only for nodes with at least one redemption row below them).
+ */
+export function teamRedeemedTotals(
+  edges: SalesUserEdge[],
+  redeemed: { salesUserId: string; clubId: string; count: number }[],
+): Map<string, Map<string, number>> {
+  const parentOf = new Map<string, string | null>();
+  for (const e of edges) if (!parentOf.has(e.id)) parentOf.set(e.id, e.reportingToId ?? null);
+  for (const e of edges) if (e.reportingToId && !parentOf.has(e.reportingToId)) parentOf.set(e.reportingToId, null);
+  const childrenOf = new Map<string, string[]>();
+  for (const [id, p] of parentOf) {
+    if (!p) continue;
+    const arr = childrenOf.get(p);
+    if (arr) arr.push(id);
+    else childrenOf.set(p, [id]);
+  }
+
+  // Loops: follow manager pointers; meeting the current path again closes a loop (functional graph, O(N)).
+  const loopOf = new Map<string, string>(); // loop member → loop key (its first member found)
+  const state = new Map<string, 1 | 2>(); // 1 = on the current path, 2 = done
+  for (const start of parentOf.keys()) {
+    if (state.has(start)) continue;
+    const path: string[] = [];
+    let cur: string | null = start;
+    while (cur && parentOf.has(cur) && !state.has(cur)) {
+      state.set(cur, 1);
+      path.push(cur);
+      cur = parentOf.get(cur) ?? null;
+    }
+    if (cur && state.get(cur) === 1) for (let i = path.indexOf(cur); i < path.length; i++) loopOf.set(path[i], cur);
+    for (const id of path) state.set(id, 2);
+  }
+
+  // Own redemptions per node (only people in the list count — same as the downline walk). `rows` = how many
+  // redemption rows the figure is made of, so a club with only zero-count rows below still gets its (0) entry.
+  type Acc = Map<string, { n: number; rows: number }>;
+  const self = new Map<string, Acc>();
+  for (const r of redeemed) {
+    if (!parentOf.has(r.salesUserId)) continue;
+    let m = self.get(r.salesUserId);
+    if (!m) self.set(r.salesUserId, (m = new Map()));
+    const v = m.get(r.clubId) ?? { n: 0, rows: 0 };
+    m.set(r.clubId, { n: v.n + r.count, rows: v.rows + 1 });
+  }
+  const add = (into: Map<string, Acc>, key: string, from: Acc | undefined) => {
+    if (!from) return;
+    let m = into.get(key);
+    if (!m) into.set(key, (m = new Map()));
+    for (const [c, v] of from) {
+      const cur = m.get(c) ?? { n: 0, rows: 0 };
+      m.set(c, { n: cur.n + v.n, rows: cur.rows + v.rows });
+    }
+  };
+
+  // Subtree totals (incl. own) for non-loop nodes: breadth-first from the tops, then accumulate in reverse.
+  const subtree = new Map<string, Acc>();
+  const loopTotal = new Map<string, Acc>();
+  const order: string[] = [];
+  for (const [id, p] of parentOf) if (!loopOf.has(id) && (!p || !parentOf.has(p) || loopOf.has(p))) order.push(id);
+  for (let i = 0; i < order.length; i++) for (const c of childrenOf.get(order[i]) ?? []) if (!loopOf.has(c)) order.push(c);
+  for (const id of order) add(subtree, id, self.get(id));
+  for (let i = order.length - 1; i >= 0; i--) {
+    const id = order[i];
+    const p = parentOf.get(id);
+    if (!p || !parentOf.has(p)) continue;
+    if (loopOf.has(p)) add(loopTotal, loopOf.get(p)!, subtree.get(id));
+    else add(subtree, p, subtree.get(id));
+  }
+  for (const [id, key] of loopOf) add(loopTotal, key, self.get(id));
+
+  // Team = (subtree, or the whole loop group) − own; an entry only where at least one row sits BELOW the person.
+  const out = new Map<string, Map<string, number>>();
+  for (const id of parentOf.keys()) {
+    const total = loopOf.has(id) ? loopTotal.get(loopOf.get(id)!) : subtree.get(id);
+    if (!total) continue;
+    const own = self.get(id);
+    const m = new Map<string, number>();
+    for (const [c, v] of total) {
+      const o = own?.get(c);
+      if (v.rows - (o?.rows ?? 0) > 0) m.set(c, v.n - (o?.n ?? 0));
+    }
+    if (m.size) out.set(id, m);
   }
   return out;
 }

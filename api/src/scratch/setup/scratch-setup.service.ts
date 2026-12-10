@@ -1,3 +1,4 @@
+import { clubVariableErrors, scratchHideTierOn } from '../tier-visibility';
 import {
   ConflictException,
   Injectable,
@@ -190,6 +191,13 @@ export class ScratchSetupService {
     return { startsAt, endsAt };
   }
 
+  /** "Hide the tier from reps and outlets" for this tenant (scratch/tier-visibility.ts) — templates may not use `club`. */
+  private async clubVariableProblems(clientId: string, settings: unknown): Promise<string[]> {
+    if (clubVariableErrors(settings, true).length === 0) return []; // no template uses `club` — nothing to read
+    const c = await this.prisma.client.findUnique({ where: { id: clientId }, select: { features: true } });
+    return clubVariableErrors(settings, scratchHideTierOn(c?.features));
+  }
+
   async createCampaign(user: JwtPayload, dto: CreateScratchCampaignDto) {
     const problems: string[] = [];
     const { startsAt, endsAt } = this.dates(dto.startDate, dto.endDate);
@@ -197,6 +205,7 @@ export class ScratchSetupService {
     problems.push(...validateOutletIdFormat({ ...fmt, samples: dto.outletIdSamples }));
     const parsed = parseCampaignSettings(dto.settings ?? {});
     problems.push(...parsed.errors);
+    problems.push(...(await this.clubVariableProblems(user.clientId!, parsed.settings)));
     if (problems.length) refuse('Campaign not saved:', problems);
     try {
       return await this.prisma.$transaction(async (tx) => {
@@ -271,6 +280,7 @@ export class ScratchSetupService {
         if (dto.settings !== undefined) {
           const parsed = parseCampaignSettings(dto.settings);
           problems.push(...parsed.errors);
+          problems.push(...(await this.clubVariableProblems(user.clientId!, parsed.settings)));
           newSettings = parsed.settings;
         }
         if (dto.settings !== undefined || fmtTouched) {

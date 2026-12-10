@@ -106,7 +106,63 @@ describe('Gift order detail', () => {
     fireEvent.change(screen.getByLabelText('PIN (if the card has one)'), { target: { value: ' 4455 ' } });
     fireEvent.click(screen.getByTestId('ff-save'));
     await waitFor(() => expect(patch).toHaveBeenCalledTimes(1));
-    expect(patch.mock.calls[0][1]).toMatchObject({ voucherCode: 'CARD-1111-2222', voucherPin: '4455', voucherProvider: 'Croma' });
+    // Only the NEW value rides the write: the unchanged stored code / provider are not re-sent
+    // (identical = a server no-op anyway; never re-sending stored values closes the masked write-back).
+    expect(patch.mock.calls[0][1]).toMatchObject({ voucherPin: '4455' });
+    expect(patch.mock.calls[0][1]).not.toHaveProperty('voucherCode');
+    expect(patch.mock.calls[0][1]).not.toHaveProperty('voucherProvider');
+  });
+
+  it('OD-M1: MASKED code (staff without "View full voucher codes"): shown "•••• 1234" + hint, PIN hidden with no Show, Save never sends the mask', async () => {
+    get.mockResolvedValue({
+      success: true,
+      data: orderWith({
+        fulfilmentChannel: 'DIGITAL_VOUCHER', voucherCode: '••••2222', voucherPin: '••••', voucherCodeMasked: true,
+        voucherProvider: 'Croma', voucherFillable: true,
+      }),
+    });
+    patch.mockResolvedValue({ success: true, data: {} });
+    render(<GiftOrderDetailPage />);
+    await screen.findByText('DEO-26-000123');
+    expect(await screen.findByTestId('ff-voucher-code-readonly')).toHaveTextContent('•••• 2222');
+    expect(screen.getByText('Voucher code ending in 2222 (full code hidden)')).toHaveClass('sr-only');
+    // The single order page keeps the hint per field.
+    expect(screen.getByTestId('ff-voucher-code-masked-hint')).toHaveTextContent("needs the 'View full voucher codes' permission");
+    expect(screen.getByTestId('ff-voucher-pin-readonly')).toHaveTextContent('Saved (hidden)');
+    expect(screen.queryByRole('button', { name: /show/i })).toBeNull();
+    expect(screen.queryByTestId('ff-voucher-code')).toBeNull();
+    expect(screen.queryByTestId('ff-voucher-pin')).toBeNull();
+    // A channel round-trip (physical and back) and a save: no voucher value is sent, and no "•" anywhere.
+    fireEvent.change(screen.getByTestId('ff-channel'), { target: { value: 'GIFSY_WAREHOUSE' } });
+    expect(screen.getByTestId('ff-voucher-code-readonly')).toHaveTextContent('•••• 2222');
+    fireEvent.change(screen.getByTestId('ff-channel'), { target: { value: 'DIGITAL_VOUCHER' } });
+    fireEvent.click(screen.getByTestId('ff-save'));
+    await waitFor(() => expect(patch).toHaveBeenCalledTimes(1));
+    const body = patch.mock.calls[0][1];
+    expect(body).not.toHaveProperty('voucherCode');
+    expect(body).not.toHaveProperty('voucherPin');
+    expect(JSON.stringify(body)).not.toContain('•');
+  });
+
+  it('OD-M2: MASKED code with no PIN yet: the set-once PIN box works and only the typed PIN is sent', async () => {
+    get.mockResolvedValue({
+      success: true,
+      data: orderWith({
+        fulfilmentChannel: 'DIGITAL_VOUCHER', voucherCode: '••••', voucherPin: null, voucherCodeMasked: true,
+        voucherProvider: 'Croma', voucherFillable: true,
+      }),
+    });
+    patch.mockResolvedValue({ success: true, data: {} });
+    render(<GiftOrderDetailPage />);
+    await screen.findByText('DEO-26-000123');
+    const code = await screen.findByTestId('ff-voucher-code-readonly');
+    expect(code.querySelector('[aria-hidden="true"]')!.textContent).toBe('••••');
+    expect(code).toHaveTextContent('Voucher code (full code hidden)');
+    fireEvent.change(screen.getByLabelText('PIN (if the card has one)'), { target: { value: '7788' } });
+    fireEvent.click(screen.getByTestId('ff-save'));
+    await waitFor(() => expect(patch).toHaveBeenCalledTimes(1));
+    expect(patch.mock.calls[0][1]).toMatchObject({ voucherPin: '7788' });
+    expect(patch.mock.calls[0][1]).not.toHaveProperty('voucherCode');
   });
 
   it('F4: a stored code the server would NOT take a PIN on (voucherFillable false — e.g. Hubble / unpaid / closed) shows no PIN box', async () => {

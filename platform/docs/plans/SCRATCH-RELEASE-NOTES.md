@@ -66,3 +66,109 @@ through the Next frontend unchanged (`platform/src/proxy.ts` copies all request 
   (The former `cloudflare-worker/worker.test.mjs` was ported here and deleted.)
 - `cd api && npx jest src/scratch/public` — includes `scratch-public-limits.spec.ts`: edge-secret mismatch and
   missing client-IP each log ONE warning per process (no secret value printed); EDGE_SECRET unset keeps the boot warning.
+
+## 2. Pladis scratch work (release = merge `develop` into `main`; updated 2026-12-09)
+
+**Timing (owner): the NEXT production release.** Word copy given to the owner: `Scratch-Card-Release-Handover-Pladis.docx`.
+
+### 2.1 What to release
+
+- **Production now:** `main` = `e52081b4` (serving since 9 Dec) = `fb14bdf5` + the payout-tracker and CI-memory cherry-picks.
+- **Release = merge `develop` into `main`** (tip `ef4a197f` on 9 Dec). Checked 9 Dec with `git merge-tree`: **clean**.
+- **What the merge brings (code commits):**
+  - Scratch (this work stream): `fc174e6b` Pladis batch · `aaa2421c` Downloads in the scratch menu · `1166acaa` Summary rates/charts + Login history · ⚠️ `be9d61b0` **PLATFORM-WIDE** server-side block for scratch-only clients (owner-approved) · `e5659eed` one-screen Redeem + fixed scratch DB specs.
+  - **Other sessions' work, also on `develop` — check with their owners before releasing:** `61ada5f9` / `79c2c937` (rewards: voucher codes masked unless reserved permission), `2a1e3163` / `9f287eb0` (Program Health "Redeemed" net of refunds), `26a5f290` (visibility captures queue order). Already on `main` as cherry-picks: `55f4a65e`, `cb5de4f9` (identical).
+  - Everything else in the range is docs only.
+- **Scope:** scratch items are behind the scratch-card feature (OFF on production; no Pladis client there yet) — **except** `be9d61b0`, a global check on every request for every client. It only acts on clients marked scratch-only (none on production), so Deoleo and Bajaj behave as before; see §5 for the checks.
+
+### 2.2 What the scratch work adds (all dormant on production until Pladis is set up)
+
+- MIS user with an approve right (head office grants or removes it).
+- Card History screen with an "All actions" tab; sales managers see only their own team's steps.
+- Client admin can open the Outlet list, Employee hierarchy and Downloads pages (Downloads also in the scratch menu).
+- WhatsApp/SMS delivery status hidden from the sales team; resend by WhatsApp, SMS or both.
+- Two Pladis-only switches (set by Gifsy, both OFF by default): hide the tier from ISR and outlet; outlet beats + ISR mapping (new outlets by name + beat, without an ID).
+- TDS (194R) carry-over for outlets that get their ID later, with Gifsy "same shop" and "undo ID" actions.
+- Bulk card allocation by Excel, run in the background.
+- Summary: redeemed and scratched rates, people and zone tables, two charts; Login history for head office and Gifsy.
+- One-screen Redeem: outlet search by name or ID, Send OTP, Submit verifies the OTP and gives the cards; cards never given before the rep has seen the count.
+- ⚠️ Server-side block: staff of a scratch-only client can use only scratch cards and a few shared pages.
+
+### 2.3 Database changes — 6 migrations, all additive
+
+All use `IF NOT EXISTS`; none drop, rename or rewrite existing data.
+
+| Migration | What it does |
+|---|---|
+| `20261207100000_scratch_approver_grants` | New table `scratch_approver_grants` + 2 indexes |
+| `20261207120000_scratch_card_history_idx` | 6 new indexes on scratch tables (Card History speed) |
+| `20261207140000_scratch_outlet_beats_isr_mapping` | 3 new nullable columns on `scratch_outlets` + 1 index |
+| `20261208100000_scratch_outlet_tds_same_as` | 1 new nullable column on `scratch_outlets` |
+| `20261208120000_scratch_outlet_name_keys` | 2 new nullable columns on `scratch_outlets` + 1 index |
+| `20261208140000_scratch_allocation_bulk_key_unique` | Partial unique index on `scratch_allocations` for bulk keys only; a pre-check stops it if duplicates exist (none can exist on production — bulk allocation is new) |
+
+Scratch tables on production are empty or near-empty, so the index builds are instant.
+
+### 2.4 Release steps (normal process — nothing extra)
+
+1. Take the usual database backup and note its ID.
+2. Merge `develop` into `main` (clean — see §1) and push.
+3. Run the production deploy as usual (Actions → "Deploy — Production (main)" → Run workflow on `main`; never re-run an old run). Let the pre-release DB tests and CI run as normal.
+4. No new secrets, settings or environment variables are needed for this batch.
+5. Do **not** deploy the scratch-card edge worker or set EDGE_SECRET — that is a separate owner go, at Pladis go-live.
+
+### 2.5 Checks after the release
+
+- The serving images (api, frontend, exports, sales-import, migrate) show the released SHA (use the keyless ops identity).
+- The migrate job succeeded and applied exactly the 6 migrations above.
+- No new errors in the api or frontend logs in the first 15 minutes.
+- Bajaj and Deoleo login pages load with their own branding; a Bajaj and a Deoleo login works.
+- Scratch cards still OFF on production (no Pladis client exists, feature flag off).
+- ⚠️ Server-side block: a Deoleo admin, a Deoleo sales user and a Bajaj partner open their usual screens with no "This brand uses scratch cards only" errors; api logs show no ScratchOnly ERROR lines.
+- The pre-release DB-test workflow is green (all scratch PGlite specs pass since `e5659eed`).
+- Update RESUME.md (production row) and the release log with the new SHA, backup ID and revisions.
+
+### 2.6 Rollback
+
+- Redeploy the previous production images (`e52081b4`).
+- Leave the 6 migrations in place: the old code ignores the new table, columns and indexes, and the partial unique index only covers bulk-allocation keys, which the old code never writes. No database rollback is needed.
+
+### 2.7 After the release — Pladis go-live (each step needs the owner's go)
+
+1. Create the Pladis client (`pladisindia`) and its campaign on production.
+2. On the Pladis client page: turn on scratch-only (Gifsy asks to confirm), "Outlet beats + ISR mapping", and "Hide the tier" if Pladis wants it.
+3. Load the employee hierarchy and outlet list from Pladis's filled templates.
+4. Deploy the scratch-card edge worker and set EDGE_SECRET.
+5. Waiting on Pladis: hierarchy file, outlet list, clubs and amounts, terms and conditions, WhatsApp templates (approval takes days — urgent), approver names, logo and colours.
+
+### 2.8 Evidence that it is ready
+
+- Full gates green before the batch was pushed (api jest, nest build, platform vitest, tsc).
+- Staging deploy green (it builds the same images production will use); verified per role on staging on 8 Dec — 8 of 8 checks passed (approver grant/revoke, Card History scope, client-admin pages, delivery hiding, tier hiding, beats/ISR mapping incl. a no-ID outlet redemption, a bulk allocation run, Bajaj unaffected).
+- Independent adversarial audits on every item; dual audits on the money and permission paths, all blockers fixed.
+- Real-database proofs (PGlite) for Card History and bulk allocation.
+- 9 Dec: Summary/Login history verified per role (HO, SO, XSR1); server-side block verified per role plus Gifsy, Deoleo and Bajaj; one-screen Redeem verified as XSR1 at phone width (new outlet, wrong OTP, double tap = one redemption). Each item had independent reviews (dual for the block), all findings fixed; full gates green on every push.
+- UAT guide: `platform/docs/SCRATCH-CARD-UAT-GUIDE.md` (sections 3, 12, 14A, 14B updated 9 Dec).
+
+## 3. ⚠️ PLATFORM-WIDE: server-side block for scratch-only clients (`be9d61b0`, owner-approved 2026-12-09)
+
+Ships with the next production release (it is on `develop`). It is shared code: a global guard that runs on every
+request for every client. It only acts on clients with `features.scratchOnly = true` (none on production today —
+Pladis is not created there yet), so Deoleo and Bajaj behave exactly as before.
+
+- **What it does:** a scratch-only client's non-Gifsy staff can reach only the scratch screens and 23 named shared
+  endpoints (sign-in details, notifications, settings, Employee hierarchy, Downloads — scratch files only); every other
+  API returns 403 "This brand uses scratch cards only — this part of the platform isn't available." Gifsy is never
+  blocked. No database query per request (in-memory list, refreshed in the background every 60 s).
+- **Checks after the release:** Deoleo admin + sales and a Bajaj partner sign in and open their usual screens (no
+  "scratch cards only" errors); api logs show no `ScratchOnly` ERROR lines ("could not load the scratch-only list").
+- **Verified on staging 2026-12-09:** Pladis HO / MIS / SO / XSR1 — scratch + allowed pages 200, loyalty pages 403
+  SCRATCH_ONLY_BLOCKED; Gifsy assumed into Pladis 200 everywhere; Deoleo admin/sales and Bajaj partner unchanged.
+- **Rollback:** redeploy the previous images; no database change is involved.
+
+## 4. Also in the next release (scratch module only, verified on staging 2026-12-09)
+
+- **Summary rates + charts and Login history** (`1166acaa`) — no database change.
+- **One-screen Redeem** (`e5659eed`) — no database change. Redeem accepts the OTP with Submit (the old verify step still works). Outlet search works with or without the beats + ISR mapping switch.
+- **Fixed scratch PGlite specs** — `scratch-redeem-concurrency`, `scratch-reports`, `scratch-history` were stale since the 12-07 "no delivery status for sales" change; all scratch e2e specs now pass, so the required pre-release DB tests are green for this batch.
+- **Pladis go-live:** turn ON "Outlet beats + ISR mapping" (Pladis needs it for name + beat new outlets) together with "Hide the tier" if Pladis wants it.

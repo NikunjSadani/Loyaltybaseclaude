@@ -3,14 +3,21 @@
 /**
  * GuideExpectation — DISPLAY of the API-resolved Visibility GUIDE (VISIBILITY-GUIDE-DESIGN.md §3 / §7 / §8; D1 display
  * only — it never blocks or flags a capture). Renders a `GuideResolution` for:
- *   - the REVIEWER strip (review dialog, under the Program / State chips) — `variant="reviewer"`,
- *   - the REP card "What to photograph this month" (capture sheet, above the form) — `variant="rep"`,
- *   - the per-photo "Expected: …" line (review photo card by fieldId; rep capture field) — `GuidePhotoExpectation`.
+ *   - the REVIEWER strip (review dialog, under the Program / State chips) — `variant="reviewer"`: a COMPACT text
+ *     summary (no thumbnails; audit r2 #9) — each review photo card carries its own full per-photo line,
+ *   - the per-photo "Expected: …" line on a review photo card (by fieldId) — `GuidePhotoExpectation`,
+ *   - D2a (owner 2026-12-09; audit r2): the rep's top "What to photograph this month" card is GONE. The capture sheet
+ *     shows the form only once the guide has SETTLED (or after a ~4 s cap), so nothing appears or disappears around
+ *     the camera buttons afterwards. Each camera field mapped to a guide photo shows `GuidePhotoBox` — plain text, no
+ *     fixed height, no scroller: "Expected: Self Talker — ADHO" + thumbnail, then for a campaign that can replace THAT
+ *     photo "or: ADHO Abhyanga Snan: Self Talker — ADHO" + thumbnail (wraps at 360 px). `GuideRepNotice` (ABOVE the
+ *     form — static once shown) carries the rest: "No guide yet …", guide photos whose field the OUTLET hides
+ *     ("not on this form for this outlet"), campaigns for a photo the outlet's guide doesn't have, "Also valid" campaigns,
+ *     warnings. `variant="rep"` (editor "Test an outlet") = the same boxes + notice, i.e. what the rep sees.
  *
  * Wording rules:
- *   - "Expected: Self Talker — ADHO + Self Talker — CNO Blue"; with campaigns (D5, can be photographed in place of ANY
- *     photo — the reviewer decides; nothing is checked automatically):
- *     "Either: … OR: <campaign> …" plus a one-line gloss.
+ *   - a campaign (D5 / D5a) sits under the ONE photo it can replace (every photo for "any photo"); the reviewer
+ *     decides, nothing is checked automatically. A campaign for a photo the outlet's guide doesn't have is said plainly.
  *   - status ≠ OK → an amber banner with the API's plain message ("No guide yet …"; never blank, never guessed — D6).
  *   - imageKey null → "No reference image yet" (D7); a slot without a brand shows its own message.
  *   - warnings (e.g. "Guide expects 2 photos; this capture has 1") → an amber warning line each.
@@ -22,11 +29,13 @@
  * No `guide` (client without an enabled guide, e.g. Deoleo) → the callers render nothing at all.
  */
 
-import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertTriangle, ImageOff, X } from 'lucide-react';
 import { mediaViewUrl } from '@/lib/visibility';
 import { DEFAULT_GUIDE_POSM_TYPES } from '@/lib/visibility-guide-types';
+import { isFieldVisible, OUTLET_CONTEXT_FIELD_IDS, outletContextValues } from '@/lib/visibility-types';
+import type { VisibilityFormSchema } from '@/lib/visibility-types';
 import type {
   GuideAlternative,
   GuideCampaignAlternative,
@@ -38,7 +47,11 @@ import type {
 
 export const NO_REFERENCE_IMAGE_TEXT = 'No reference image yet';
 export const NO_GUIDE_FALLBACK_MESSAGE = 'No guide yet for this outlet';
-export const CAMPAIGN_ANY_PHOTO_NOTE = 'A campaign POSM can be photographed in place of any photo.';
+/** D5a — "Photo 1" for a campaign that can replace photo slot 1; "any photo" when replaceSlot is null. */
+export function campaignReplaceTarget(replaceSlot: number | null | undefined): string {
+  return typeof replaceSlot === 'number' && replaceSlot >= 1 ? `Photo ${replaceSlot}` : 'any photo';
+}
+
 export const REFERENCE_IMAGE_FAILED_TEXT = 'Reference image couldn’t load';
 
 /**
@@ -77,7 +90,7 @@ export function guideSlotForField(guide: GuideResolution | null | undefined, fie
   return guide.slots.find((s) => s.fieldId != null && s.fieldId === fieldId) ?? null;
 }
 
-/** Campaign alternatives (D5: the same list on every slot) — de-duplicated by campaign, in slot order. */
+/** Campaign alternatives over every slot (D5a: each sits on the slot it can replace) — de-duplicated, in slot order. */
 export function guideAlternatives(guide: GuideResolution | null | undefined): GuideAlternative[] {
   if (!guide) return [];
   const seen = new Set<string>();
@@ -95,12 +108,62 @@ export function guideAlternatives(guide: GuideResolution | null | undefined): Gu
 export const ALSO_VALID_LABEL = 'Also valid this month:';
 
 /**
+ * D5a — campaigns that name a photo this outlet doesn't take (replaceSlot > the resolved photo count). The API keeps
+ * them in `campaignAlternatives` so they are SAID ("doesn't apply here"), never silently dropped. [] without slots.
+ */
+export function unplaceableCampaigns(guide: GuideResolution | null | undefined): GuideCampaignAlternative[] {
+  if (!guide || guide.slots.length === 0) return [];
+  const seen = new Set<string>();
+  return (guide.campaignAlternatives ?? []).filter((a) => {
+    if (seen.has(a.campaignId)) return false;
+    seen.add(a.campaignId);
+    return typeof a.replaceSlot === 'number' && a.replaceSlot > guide.slots.length;
+  });
+}
+
+/** "ADHO Abhyanga Snan can replace Photo 2 — this outlet's guide has 1 photo, so it doesn't apply here." */
+export function unplaceableText(a: { name: string; replaceSlot: number | null }, photoCount: number): string {
+  return `${a.name} can replace ${campaignReplaceTarget(a.replaceSlot)} — this outlet's guide has ${photoCount === 1 ? '1 photo' : `${photoCount} photos`}, so it doesn't apply here.`;
+}
+
+/**
+ * Audit r2 #8 — the CAMERA field ids the rep's form can show for this outlet: every CAMERA field EXCEPT one hidden by
+ * an OUTLET-context clause (`visibleWhen` on `__subProgram__` etc. that is false for this outlet). A field hidden only
+ * by an unanswered rep question still counts (its guide box shows as soon as the rep reveals it).
+ */
+export function guideShownFieldIds(
+  schema: VisibilityFormSchema | null | undefined,
+  outlet: { programCategory?: string | null },
+): string[] {
+  const ctx = outletContextValues(outlet);
+  const outletIds = new Set<string>(OUTLET_CONTEXT_FIELD_IDS);
+  return (schema?.fields ?? [])
+    .filter((f) => f.type === 'CAMERA')
+    .filter((f) => !(f.visibleWhen && outletIds.has(f.visibleWhen.fieldId) && !isFieldVisible(f, ctx)))
+    .map((f) => f.id);
+}
+
+/**
+ * D2a — guide photos whose camera field is NOT rendered for this outlet (no field mapped, or the mapped field is hidden
+ * / not on the form): their guide must still be shown (in the notice), never lost.
+ */
+export function unrenderedSlots(guide: GuideResolution | null | undefined, renderedFieldIds: Iterable<string>): GuideSlot[] {
+  if (!guide) return [];
+  const shown = new Set(renderedFieldIds);
+  return guide.slots.filter((s) => !s.fieldId || !shown.has(s.fieldId));
+}
+
+/**
  * Top-level `campaignAlternatives` (campaigns active this month for the outlet, any status) — the "Also valid this
- * month" row. A campaign already shown as a slot alternative ("Either … OR …") is not repeated. [] when none.
+ * month" row: campaigns NOT already shown under a photo (every slot is shown somewhere — on its field or in the
+ * notice) and not "doesn't apply here" (listed separately). [] when none.
  */
 export function guideCampaignAlternatives(guide: GuideResolution | null | undefined): GuideCampaignAlternative[] {
   if (!guide) return [];
-  const shown = new Set(guideAlternatives(guide).map((a) => a.campaignId));
+  const shown = new Set([
+    ...guideAlternatives(guide).map((a) => a.campaignId),
+    ...unplaceableCampaigns(guide).map((a) => a.campaignId),
+  ]);
   const seen = new Set<string>();
   const out: GuideCampaignAlternative[] = [];
   for (const a of guide.campaignAlternatives ?? []) {
@@ -132,8 +195,9 @@ function photoLineRem(slot: GuideSlot): number {
 
 /**
  * Review dialog "tight" rule — the FALLBACK ESTIMATE (rem) of the vertical space the guide adds: every line the
- * reviewer strip renders (banner, the expected row with 40 px thumbnails + a 2nd wrapped row when a campaign
- * alternative is present, the campaign note, each slot message not already said by the banner, each warning) plus
+ * COMPACT reviewer strip renders (banner, the one-line text summary — a 2nd line when a campaign makes it longer,
+ * each "doesn't apply here" line, the "Also valid" row, each slot message not already said by the banner, each
+ * warning) plus
  * the TALLEST per-photo line on the cards (cards sit side by side). No cap. 0 without a guide. The review dialog
  * replaces it with the MEASURED height as soon as layout is known (ResizeObserver); this covers first paint / no
  * layout (tests).
@@ -141,11 +205,10 @@ function photoLineRem(slot: GuideSlot): number {
 export function guideExtraRem(guide: GuideResolution | null | undefined, photoFieldIds: string[]): number {
   if (!guide) return 0;
   const banner = guideBannerMessage(guide);
-  const alternatives = guideAlternatives(guide).length > 0;
   let rem = 0.5; // the strip's top margin
   if (banner) rem += 2.5;
-  if (guide.slots.length > 0) rem += alternatives ? 6 : 3;
-  if (alternatives) rem += 1.25;
+  if (guide.slots.length > 0) rem += guideAlternatives(guide).length > 0 ? 2.5 : 1.25; // text summary (wraps once with a campaign)
+  rem += 1.25 * unplaceableCampaigns(guide).length;
   rem += 1.25 * new Set(guide.slots.map((s) => s.message).filter((m) => !!m && m !== banner)).size;
   rem += 1.5 * guide.warnings.length;
   const also = guideCampaignAlternatives(guide);
@@ -301,11 +364,14 @@ function AlternativeItem({ a, testId }: { a: GuideAlternative; testId?: string }
  * (posmType null — no rule for the outlet) → "Name — Brand" + EVERY campaign image, each labelled Window / Self Talker.
  */
 function CampaignAlsoItem({ a, testId }: { a: GuideCampaignAlternative; testId: string }) {
+  // D5a: which photo the campaign can replace ("instead of Photo 1" / "instead of any photo").
+  const target = <span className="text-xs font-normal text-gray-600">(instead of {campaignReplaceTarget(a.replaceSlot)})</span>;
   if (a.posmType) {
     const text = `${a.name}: ${a.posmLabel ?? posmCodeLabel(a.posmType)} — ${a.brandName}`;
     return (
-      <span className="inline-flex items-center gap-1.5 min-w-0" data-testid={testId}>
+      <span className="inline-flex flex-wrap items-center gap-1.5 min-w-0" data-testid={testId}>
         <span className="font-semibold text-gray-900 break-words">{text}</span>
+        {target}
         <GuideThumb imageKey={a.imageKey} alt={`${text} — reference`} testId={`${testId}-thumb`} />
       </span>
     );
@@ -316,6 +382,7 @@ function CampaignAlsoItem({ a, testId }: { a: GuideCampaignAlternative; testId: 
   return (
     <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0" data-testid={testId}>
       <span className="font-semibold text-gray-900 break-words">{title}</span>
+      {target}
       {images.length === 0 && <GuideThumb imageKey={null} alt={title} testId={`${testId}-thumb`} />}
       {images.map(([code, key]) => {
         const label = posmCodeLabel(code);
@@ -354,42 +421,42 @@ function Warnings({ warnings, testId }: { warnings: string[]; testId: string }) 
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Summary (reviewer strip / rep card)
+// Summary (reviewer strip / rep preview)
 // ─────────────────────────────────────────────────────────────────────────────
 
-export function GuideExpectation({ guide, variant }: { guide: GuideResolution; variant: 'reviewer' | 'rep' }) {
+export function GuideExpectation({
+  guide, variant, photoFields,
+}: {
+  guide: GuideResolution;
+  variant: 'reviewer' | 'rep';
+  /** REP view only: the camera fields the rep's form shows for this outlet, in form order (default: the mapped slots). */
+  photoFields?: Array<{ id: string; label: string }>;
+}) {
   const banner = guideBannerMessage(guide);
-  const alternatives = guideAlternatives(guide);
   const alsoAccepted = guideCampaignAlternatives(guide);
   // Per-slot "no brand" messages, minus any already said by the banner (never the same sentence twice).
   const slotMessages = Array.from(new Set(guide.slots.map((s) => s.message).filter((m): m is string => !!m && m !== banner)));
-  const titleId = useId();
 
   if (variant === 'reviewer') {
     return (
       <div className="mt-2 space-y-1.5" data-testid="guide-strip">
         {banner && <Banner text={banner} testId="guide-banner" />}
         {guide.slots.length > 0 && (
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 text-sm text-gray-700" data-testid="guide-expected">
-            <span className="text-[11px] uppercase tracking-wide font-medium text-gray-500">
-              {alternatives.length > 0 ? 'Either:' : 'Expected:'}
-            </span>
+          // Audit r2 #9: a compact TEXT summary — the images + full line are on each review photo card (no duplicate).
+          <p className="text-xs text-gray-700 break-words" data-testid="guide-expected">
+            <span className="text-[11px] uppercase tracking-wide font-medium text-gray-500">Expected: </span>
             {guide.slots.map((s, i) => (
               <React.Fragment key={s.slot}>
-                {i > 0 && <span className="text-gray-400" aria-hidden>+</span>}
-                {i > 0 && <span className="sr-only">and</span>}
-                <ExpectedItem e={s.expected} testId={`guide-expected-${s.slot}`} />
+                {i > 0 && <span className="text-gray-400"> · </span>}
+                <span data-testid={`guide-expected-row-${s.slot}`}>
+                  <span className="font-medium">Photo {s.slot}</span> {expectedText(s.expected)}
+                  {(s.alternatives ?? []).map((a) => <React.Fragment key={a.campaignId}> (or {a.name})</React.Fragment>)}
+                </span>
               </React.Fragment>
             ))}
-            {alternatives.map((a) => (
-              <React.Fragment key={a.campaignId}>
-                <span className="text-[11px] uppercase tracking-wide font-medium text-gray-500">OR:</span>
-                <AlternativeItem a={a} testId={`guide-alt-${a.campaignId}`} />
-              </React.Fragment>
-            ))}
-          </div>
+          </p>
         )}
-        {alternatives.length > 0 && <p className="text-[11px] text-gray-500">{CAMPAIGN_ANY_PHOTO_NOTE}</p>}
+        <UnplaceableLines guide={guide} />
         {alsoAccepted.length > 0 && (
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 text-sm text-gray-700" data-testid="guide-also-accepted">
             <span className="text-[11px] uppercase tracking-wide font-medium text-gray-500">{ALSO_VALID_LABEL}</span>
@@ -407,40 +474,88 @@ export function GuideExpectation({ guide, variant }: { guide: GuideResolution; v
     );
   }
 
-  // REP card — a list (readable at 360 px), one row per expected photo.
+  // REP view (D2a) — exactly what the rep's form shows: a guide box on each rendered camera field + the notice for the
+  // rest. Used by the editor's "Test an outlet" ("The rep sees").
+  const fields = photoFields
+    ?? guide.slots.filter((s) => s.fieldId && s.fieldLabel).map((s) => ({ id: s.fieldId as string, label: s.fieldLabel as string }));
   return (
-    <section
-      aria-labelledby={titleId}
-      data-testid="guide-card"
-      className="mb-4 rounded-xl border border-gray-200 bg-white px-3 py-3 space-y-2"
-    >
-      <h3 id={titleId} className="text-sm font-bold text-gray-900">What to photograph this month</h3>
-      {banner && <Banner text={banner} testId="guide-banner" />}
-      {guide.slots.length > 0 && (
-        <ul className="space-y-2" data-testid="guide-expected">
-          {guide.slots.map((s) => (
-            <li key={s.slot} className="text-sm text-gray-700">
-              <p className="text-[11px] font-medium text-gray-500 mb-0.5">
-                {photoSlotHeading(s.slot, s.fieldLabel)}
-              </p>
-              <ExpectedItem e={s.expected} testId={`guide-expected-${s.slot}`} />
-              {s.message && s.message !== banner && <p className="mt-0.5 text-xs text-amber-700">{s.message}</p>}
+    <div data-testid="guide-rep-view" className="space-y-2">
+      {fields.length > 0 && (
+        <ul className="space-y-2" data-testid="guide-rep-fields">
+          {fields.map((f, i) => (
+            <li key={f.id} className="text-sm text-gray-700">
+              <p className="text-[11px] font-medium text-gray-500 mb-0.5">{rowHeading(guide, f, i)}</p>
+              <GuidePhotoBox guide={guide} fieldId={f.id} />
             </li>
           ))}
         </ul>
       )}
-      {alternatives.length > 0 && (
-        <div className="space-y-1.5 border-t border-gray-100 pt-2" data-testid="guide-alternatives">
-          <p className="text-[11px] font-medium text-gray-500">OR (campaign) — {CAMPAIGN_ANY_PHOTO_NOTE}</p>
-          {alternatives.map((a) => (
-            <div key={a.campaignId} className="text-sm text-gray-700">
-              <AlternativeItem a={a} testId={`guide-alt-${a.campaignId}`} />
-            </div>
+      <GuideRepNotice guide={guide} shownFieldIds={fields.map((f) => f.id)} />
+    </div>
+  );
+}
+
+/** Rep preview row heading: "Photo n" / "Photo n · <label>" (U-F4) for a guide photo; the field label otherwise. */
+function rowHeading(guide: GuideResolution, f: { id: string; label: string }, i: number): string {
+  const slot = guideSlotForField(guide, f.id);
+  return slot ? photoSlotHeading(slot.slot, f.label) : f.label || `Photo ${i + 1}`;
+}
+
+/** "X can replace Photo 2 — this outlet takes 1 photo, so it doesn't apply here." — one line each (D5a, never silent). */
+function UnplaceableLines({ guide }: { guide: GuideResolution }) {
+  const list = unplaceableCampaigns(guide);
+  if (list.length === 0) return null;
+  return (
+    <ul className="space-y-0.5" data-testid="guide-unplaceable">
+      {list.map((a) => (
+        <li key={a.campaignId} className="text-xs text-gray-600" data-testid={`guide-unplaceable-${a.campaignId}`}>
+          {unplaceableText(a, guide.slots.length)}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/**
+ * D2a — the rep's guide notice, ABOVE the capture form (static: the sheet shows the form only once the guide settled).
+ * Null when there is nothing to say. Everything no camera field carries — never lost, never silent:
+ *   - the "No guide yet …" banner when the guide has no photos for the outlet;
+ *   - each guide photo whose field the OUTLET hides / that has no field ("Photo 2 (not on this form for this outlet)")
+ *     with its expected POSM/brand + image and its campaign;
+ *   - campaigns for a photo the outlet's guide doesn't have; "Also valid this month:" campaigns not under any photo,
+ *     each with "(instead of Photo n)"; photo-count warnings.
+ */
+export function GuideRepNotice({
+  guide, shownFieldIds,
+}: {
+  guide: GuideResolution | null | undefined;
+  /** The camera field ids the form can show for this outlet (`guideShownFieldIds`). */
+  shownFieldIds: string[];
+}) {
+  if (!guide) return null;
+  const banner = guide.slots.length === 0 ? guideBannerMessage(guide) : null;
+  const hidden = unrenderedSlots(guide, shownFieldIds);
+  const unplaceable = unplaceableCampaigns(guide);
+  const alsoAccepted = guideCampaignAlternatives(guide);
+  if (!banner && hidden.length === 0 && unplaceable.length === 0 && alsoAccepted.length === 0 && guide.warnings.length === 0) {
+    return null;
+  }
+  return (
+    <section aria-label="Photo guide notes" data-testid="guide-rep-notice" className="mb-4 space-y-2">
+      {banner && <Banner text={banner} testId="guide-banner" />}
+      {hidden.length > 0 && (
+        <ul className="space-y-2 rounded-xl border border-gray-200 bg-white px-3 py-2" data-testid="guide-hidden-slots">
+          {hidden.map((s) => (
+            <li key={s.slot} className="text-sm text-gray-700" data-testid={`guide-hidden-slot-${s.slot}`}>
+              <p className="text-[11px] font-medium text-gray-500 mb-0.5">Photo {s.slot} (not on this form for this outlet)</p>
+              <SlotExpectation slot={s} testIdBase={`guide-hidden-${s.slot}`} />
+            </li>
           ))}
-        </div>
+        </ul>
       )}
+      <UnplaceableLines guide={guide} />
       {alsoAccepted.length > 0 && (
-        <div className="space-y-1.5 border-t border-gray-100 pt-2" data-testid="guide-also-accepted">
+        <div className="space-y-1.5 rounded-xl border border-gray-200 bg-white px-3 py-2" data-testid="guide-also-accepted">
           <p className="text-[11px] font-medium text-gray-500">{ALSO_VALID_LABEL}</p>
           {alsoAccepted.map((a) => (
             <div key={a.campaignId} className="text-sm text-gray-700">
@@ -451,6 +566,50 @@ export function GuideExpectation({ guide, variant }: { guide: GuideResolution; v
       )}
       <Warnings warnings={guide.warnings} testId="guide-warnings" />
     </section>
+  );
+}
+
+/** One line of the rep guide box: plain readable text (wraps, never clipped) + a tappable 40 px thumbnail. */
+function BoxLine({ label, text, imageKey, alt, testId, tone = 'normal' }: {
+  label: string; text: string; imageKey: string | null; alt: string; testId: string; tone?: 'normal' | 'warn';
+}) {
+  return (
+    <div className="flex items-start gap-2" data-testid={testId}>
+      <p className={`min-w-0 flex-1 break-words text-xs leading-snug ${tone === 'warn' ? 'text-amber-700' : 'text-gray-800'}`}>
+        <span className="font-medium text-gray-500">{label} </span>
+        <span className={tone === 'warn' ? '' : 'font-semibold text-gray-900'}>{text}</span>
+      </p>
+      <GuideThumb imageKey={imageKey} alt={`${alt} — reference`} testId={`${testId}-thumb`} />
+    </div>
+  );
+}
+
+/**
+ * D2a (audit r2) — the guide box on a rep CAMERA field: line 1 "Expected: Self Talker — ADHO" + thumbnail; one more
+ * line per campaign that can replace THIS photo — "or: ADHO Abhyanga Snan: Self Talker — ADHO" + thumbnail. Plain
+ * text, natural height, wraps at 360 px (no fixed height, no sideways scroller). A photo without a brand shows its
+ * "No guide yet for photo n" message. Nothing when there is no guide or no guide photo for this field.
+ */
+export function GuidePhotoBox({
+  guide, fieldId, className = '',
+}: {
+  guide: GuideResolution | null | undefined;
+  fieldId: string;
+  className?: string;
+}) {
+  const slot = guideSlotForField(guide, fieldId);
+  if (!slot) return null;
+  const e = slot.expected;
+  const missing = !e.brandName;
+  return (
+    <div className={`rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-2 space-y-1.5 ${className}`} data-testid={`guide-box-${fieldId}`}>
+      <BoxLine label="Expected:" text={missing ? slot.message ?? expectedText(e) : expectedText(e)} imageKey={e.imageKey}
+        alt={expectedText(e)} tone={missing ? 'warn' : 'normal'} testId={`guide-box-${fieldId}-expected`} />
+      {(slot.alternatives ?? []).map((a) => (
+        <BoxLine key={a.campaignId} label="or:" text={alternativeText(a)} imageKey={a.imageKey} alt={alternativeText(a)}
+          testId={`guide-box-${fieldId}-alt-${a.campaignId}`} />
+      ))}
+    </div>
   );
 }
 
@@ -468,20 +627,33 @@ export function GuidePhotoExpectation({
 }) {
   const slot = guideSlotForField(guide, fieldId);
   if (!slot) return null;
+  return (
+    <div className={`text-xs text-gray-700 ${className}`} data-testid={`guide-photo-${fieldId}`}>
+      <SlotExpectation slot={slot} testIdBase={`guide-photo-${fieldId}`} />
+    </div>
+  );
+}
+
+/**
+ * One photo's guide: "Expected: <POSM — brand> [image]" + "OR: <campaign> [image]" for each campaign that can replace
+ * THIS photo (D5a — the API puts a campaign only on the slot it names, or on every slot for "any photo") + the slot's
+ * own "No guide yet for photo n" message. Shared by the form field line and the editor's rep preview.
+ */
+function SlotExpectation({ slot, testIdBase }: { slot: GuideSlot; testIdBase: string }) {
   const alternatives = slot.alternatives ?? [];
   return (
-    <div className={`text-xs text-gray-700 space-y-1 ${className}`} data-testid={`guide-photo-${fieldId}`}>
+    <div className="space-y-1">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <span className="text-[11px] uppercase tracking-wide font-medium text-gray-500">Expected:</span>
-        <ExpectedItem e={slot.expected} testId={`guide-photo-${fieldId}-expected`} />
+        <ExpectedItem e={slot.expected} testId={`${testIdBase}-expected`} />
         {alternatives.map((a) => (
           <React.Fragment key={a.campaignId}>
             <span className="text-[11px] uppercase tracking-wide font-medium text-gray-500">OR:</span>
-            <AlternativeItem a={a} testId={`guide-photo-${fieldId}-alt-${a.campaignId}`} />
+            <AlternativeItem a={a} testId={`${testIdBase}-alt-${a.campaignId}`} />
           </React.Fragment>
         ))}
       </div>
-      {slot.message && <p className="text-amber-700">{slot.message}</p>}
+      {slot.message && <p className="text-xs text-amber-700">{slot.message}</p>}
     </div>
   );
 }

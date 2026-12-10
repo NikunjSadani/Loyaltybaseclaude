@@ -31,6 +31,7 @@
  * /reveal and /opened per link (always on) and, when the trusted edge stamps the client IP, wrong-token lookups and
  * total writes per client IP. A REPLACED (old) link resolves by the indexed scratch_link_tokens.hash.
  */
+import { scratchHideTierOn } from '../tier-visibility';
 import {
   BadRequestException,
   ConflictException,
@@ -55,6 +56,7 @@ import {
   ScratchPublicLimiter,
 } from './scratch-public-limits';
 import { isValidScratchUpi, maskUpi, upiKeyOf } from './scratch-upi';
+import { outletIdDisplay } from '../outlets/outlet-mapping';
 
 export const PUBLIC_UPI_ATTEMPT_LIMIT = 10;
 /** Reveal key format (same shape as the module's other request keys — a UUID from the page). */
@@ -100,7 +102,8 @@ export interface PublicView {
   outletCode: string;
   outletName: string | null;
   maskedMobile: string;
-  club: string;
+  /** null when the client hides the tier from outlets ("Hide the tier from reps and outlets", owner 2026-12-07). */
+  club: string | null;
   casesBought: string;
   cardCount: number;
   gridSize: number;
@@ -169,7 +172,7 @@ type LoadedRedemption = Prisma.ScratchRedemptionGetPayload<{ select: typeof REDE
 type Resolved =
   | { kind: 'INVALID' }
   | { kind: 'REPLACED' }
-  | { kind: 'FOUND'; red: LoadedRedemption; live: CampaignLiveState };
+  | { kind: 'FOUND'; red: LoadedRedemption; live: CampaignLiveState; hideTier: boolean };
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 
@@ -299,7 +302,7 @@ export class ScratchPublicService {
       select: { features: true, status: true },
     });
     const features = client && client.status !== 'INACTIVE' ? client.features : {};
-    return { kind: 'FOUND', red, live: campaignLiveState(red.campaign, features) };
+    return { kind: 'FOUND', red, live: campaignLiveState(red.campaign, features), hideTier: scratchHideTierOn(features) };
   }
 
   /** Resolve for a WRITE: anything but a live campaign is refused with a typed, honest error. */
@@ -344,10 +347,11 @@ export class ScratchPublicService {
         endsAt: red.campaign.endsAt.toISOString(),
       },
       ref: red.ref,
-      outletCode: red.outlet.outletCode,
+      // A rep-added outlet with no ID yet shows "— (new, no ID yet)" on its own page.
+      outletCode: outletIdDisplay(red.outlet.outletCode),
       outletName: red.outlet.name,
       maskedMobile: maskMobile(red.outletMobile),
-      club: red.club.name,
+      club: r.hideTier ? null : red.club.name,
       casesBought: new Prisma.Decimal(red.casesAfter).minus(red.casesBefore).toString(),
       cardCount: red.cardCount,
       gridSize: SCRATCH_GRID_SIZE,

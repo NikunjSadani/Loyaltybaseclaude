@@ -28,8 +28,9 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
-  AlertCircle, Camera, CheckCircle, Loader2, MapPin,
+  AlertCircle, Camera, CheckCircle, Loader2, MapPin, MinusCircle,
 } from 'lucide-react';
 import { mediaViewUrl, visibilityApi } from '@/lib/visibility';
 import { CameraCapture } from '@/components/ui/camera-capture';
@@ -52,7 +53,11 @@ import {
 import { acquirePreciseFix, GEO_ACQUIRE_PHOTO_MAX_MS, type PreciseWatchHandle } from '@/lib/geo-acquire';
 import { distanceFromOutletLabel } from '@/lib/geo-distance';
 import type { GuideResolution } from '@/lib/visibility-guide-types';
-import { GuidePhotoExpectation } from '@/components/visibility/GuideExpectation';
+import { GuidePhotoBox } from '@/components/visibility/GuideExpectation';
+import {
+  LastPhotoRow, LastPhotosNotice, lastPhotoAlt, lastPhotoFor, type LastPhotosState,
+} from '@/components/visibility/RecapturePhotos';
+import { SalesPhotoLightbox } from '@/components/visibility/SalesPhotoViewer';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Props contract (implemented EXACTLY so the sales stream can code against it)
@@ -134,6 +139,12 @@ export interface VisibilityCaptureFormProps {
    * validation or submit.
    */
   guide?: GuideResolution | null;
+  /**
+   * PARTIAL re-capture only (owner 2026-12-10, every client): the sent-back capture's current photos (loaded by the
+   * sheet). Each kept photo shows its thumbnail and each flagged photo a small "Your last photo" thumbnail, both opening
+   * the full-screen viewer. Display only — never affects validation or submit; absent → the plain kept / flagged rows.
+   */
+  lastPhotos?: LastPhotosState | null;
 }
 
 /** The server fence's answer for one fix (see `measureFenceDistance`). */
@@ -352,7 +363,24 @@ export function VisibilityCaptureForm({
   captureHold = false,
   measureFenceDistance,
   guide = null,
+  lastPhotos = null,
 }: VisibilityCaptureFormProps) {
+  // Full-screen viewer over the last capture's photos (partial re-capture thumbnails); index into its photo list.
+  const [viewer, setViewer] = useState<number | null>(null);
+  // The viewer's header uses the CURRENT form's label for each field (the row's label), falling back to the stored one.
+  const viewerPhotos = useMemo(() => {
+    if (lastPhotos?.kind !== 'ready') return null;
+    const labels = new Map((schema?.fields ?? []).map((f) => [f.id, f.label]));
+    return lastPhotos.data.photos.map((p) => {
+      const label = labels.get(p.fieldId)?.trim();
+      return label ? { ...p, label } : p;
+    });
+  }, [lastPhotos, schema]);
+  const openLastPhoto = useCallback((fieldId: string) => {
+    if (!viewerPhotos) return;
+    const i = viewerPhotos.findIndex((p) => p.fieldId === fieldId);
+    if (i >= 0) setViewer(i);
+  }, [viewerPhotos]);
   const [values, setValues] = useState<Record<string, unknown>>(() => ({ ...(initialValues ?? {}) }));
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<string[]>([]);
@@ -611,6 +639,8 @@ export function VisibilityCaptureForm({
           </p>
         </div>
       )}
+      {/* The last-photos list status, ONCE above the rows (one live region; a failure's message + at most one Retry). */}
+      {partial && lastPhotos && <LastPhotosNotice state={lastPhotos} />}
 
       {fields.map((field) => {
         if (!isFieldVisible(field, evalValues)) return null;
@@ -631,6 +661,17 @@ export function VisibilityCaptureForm({
                     {` · ${visibilityReasonDisplay(rev?.reason, rev?.reasonCode) || VISIBILITY_NO_REASON}`}
                   </p>
                 </div>
+                {lastPhotos && (
+                  // The flagged photo itself, small — so the rep sees what went wrong before re-shooting.
+                  <LastPhotoRow
+                    state={lastPhotos}
+                    fieldId={field.id}
+                    alt={lastPhotoAlt('Your last', field.label)}
+                    caption={<p className="text-xs font-medium text-gray-700">Your last photo <span className="font-normal text-gray-500">· {field.label}</span></p>}
+                    onOpen={openLastPhoto}
+                    testId={`last-photo-${field.id}`}
+                  />
+                )}
                 <FieldRenderer
                   field={field}
                   values={evalValues}
@@ -649,7 +690,15 @@ export function VisibilityCaptureForm({
               </div>
             );
           }
-          return <CarriedForwardPhoto key={field.id} field={field} review={photoReviews?.[field.id]} />;
+          return (
+            <CarriedForwardPhoto
+              key={field.id}
+              field={field}
+              review={photoReviews?.[field.id]}
+              lastPhotos={lastPhotos}
+              onOpen={openLastPhoto}
+            />
+          );
         }
 
         return (
@@ -717,6 +766,21 @@ export function VisibilityCaptureForm({
           <p className="text-xs text-red-700">{submitError}</p>
         </div>
       )}
+
+      {/* Portalled to <body> (like GuideImageViewer): the form sits inside the sheet's `hidden={locationGate.blocking}`
+          area, and a viewer hidden there would keep the body scroll lock + focus trap with nothing on screen. */}
+      {viewer !== null && viewerPhotos && typeof document !== 'undefined' &&
+        createPortal(
+          <SalesPhotoLightbox
+            photos={viewerPhotos}
+            index={viewer}
+            onIndexChange={setViewer}
+            onClose={() => setViewer(null)}
+            windowClosed={lastPhotos?.kind === 'ready' ? lastPhotos.data.windowClosed : false}
+            captureReason={lastPhotos?.kind === 'ready' ? lastPhotos.data.captureReason : null}
+          />,
+          document.body,
+        )}
     </div>
   );
 }
@@ -744,7 +808,7 @@ interface FieldRendererProps {
   markCapturePending?: (fieldId: string, pending: boolean) => void;
   /** Display only: the server fence distance for this field's fix (fenced fields only; see fenceMeasuredFieldIds). */
   measureDistance?: (fix: GpsCapture) => Promise<FenceDistance>;
-  /** Visibility Guide (display only): drives this CAMERA field's "Expected: …" line. */
+  /** Visibility Guide (display only): drives this CAMERA field's guide box (D2a). */
   guide?: GuideResolution | null;
 }
 
@@ -1025,7 +1089,7 @@ function CameraField({ field, values, setValue, uploading, uploadFile, captureGp
           className="mb-2 h-24 w-auto rounded-lg border border-gray-200 object-cover"
         />
       )}
-      {guide && <GuidePhotoExpectation guide={guide} fieldId={field.id} className="mb-2" />}
+      {guide && <GuidePhotoBox guide={guide} fieldId={field.id} className="mb-2" />}
       {key ? (
         <div className="space-y-1.5">
           {/* Show the captured photo back to the rep (KYC-enrollment parity). Prefer the local blob
@@ -1131,24 +1195,47 @@ function CameraField({ field, values, setValue, uploading, uploadFile, captureGp
 /**
  * A CAMERA field that was APPROVED (or left pending) in the prior review and is carried
  * forward by the server on a partial re-capture — shown read-only so the rep sees it is
- * kept and must NOT re-shoot it. We render a status chip rather than the stored image,
- * because sales-side read-back of another capture's media is not guaranteed.
+ * kept and must NOT re-shoot it. With `lastPhotos` (owner 2026-12-10) the kept photo itself shows as a thumbnail
+ * (tap → full-screen viewer) beside the same words; without it, just the status chip.
  */
 function CarriedForwardPhoto({
-  field, review,
+  field, review, lastPhotos, onOpen,
 }: {
   field: VisibilityFormField;
   review?: VisibilityPhotoReview;
+  lastPhotos?: LastPhotosState | null;
+  onOpen: (fieldId: string) => void;
 }) {
   const approved = review?.status === 'APPROVED';
+  // Once the last photos are known, a field with no photo on record must not claim a photo was "kept".
+  const notInLast = lastPhotos?.kind === 'ready' && !lastPhotoFor(lastPhotos, field.id);
+  const text = notInLast ? (
+    <span className="flex items-start gap-1.5 text-xs text-gray-600 font-medium">
+      <MinusCircle className="h-3.5 w-3.5 shrink-0 mt-px text-gray-400" aria-hidden />
+      Not in your last submission
+    </span>
+  ) : (
+    <span className="flex items-start gap-1.5 text-xs text-gray-600 font-medium">
+      <CheckCircle className={`h-3.5 w-3.5 shrink-0 mt-px ${approved ? 'text-green-500' : 'text-gray-400'}`} />
+      {approved ? 'Approved — kept from your last submission' : 'Kept from your last submission'}
+    </span>
+  );
   return (
     <div data-testid={`carried-forward-${field.id}`}>
       <label className={labelCls}>{field.label}</label>
-      <div className="flex items-center gap-2 px-3 py-2.5 bg-gray-50 border border-gray-200 rounded-xl">
-        <CheckCircle className={`h-3.5 w-3.5 shrink-0 ${approved ? 'text-green-500' : 'text-gray-400'}`} />
-        <span className="text-xs text-gray-600 font-medium">
-          {approved ? 'Approved — kept from your last submission' : 'Kept from your last submission'}
-        </span>
+      <div className="px-3 py-2.5 bg-gray-50 border border-gray-200 rounded-xl">
+        {lastPhotos ? (
+          <LastPhotoRow
+            state={lastPhotos}
+            fieldId={field.id}
+            alt={lastPhotoAlt(approved ? 'Approved' : 'Your last', field.label)}
+            caption={text}
+            onOpen={onOpen}
+            testId={`kept-photo-${field.id}`}
+          />
+        ) : (
+          text
+        )}
       </div>
     </div>
   );

@@ -200,24 +200,25 @@ export class RewardsController {
   @Patch('orders/:id')
   @Roles('GIFSY_ADMIN')
   @RequirePermission('rewards:manage_orders')
-  updateOrder(
+  async updateOrder(
     @CurrentUser() user: JwtPayload,
     @Param('id') id: string,
     @Body() dto: UpdateOrderDto,
   ) {
-    return this.rewards.updateOrder(user, id, dto);
+    // The echoed row follows the caller's voucher-code access (masked without rewards:view_voucher_code).
+    return this.rewards.projectOrderEcho(user, await this.rewards.updateOrder(user, id, dto));
   }
 
   /** GIFSY-only guarded status transition (+ inline voucher/tracking + refund-on-cancel). */
   @Post('orders/:id/transition')
   @Roles('GIFSY_ADMIN')
   @RequirePermission('rewards:manage_orders')
-  transitionOrder(
+  async transitionOrder(
     @CurrentUser() user: JwtPayload,
     @Param('id') id: string,
     @Body() dto: TransitionOrderDto,
   ) {
-    return this.rewards.transitionOrder(user, id, dto);
+    return this.rewards.projectOrderEcho(user, await this.rewards.transitionOrder(user, id, dto));
   }
 
   /**

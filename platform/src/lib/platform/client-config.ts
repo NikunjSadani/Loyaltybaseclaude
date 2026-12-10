@@ -119,6 +119,15 @@ export interface FeatureFlags {
   // refuses scratchOnly ON unless scratchCards is ON. Default OFF; Deoleo/Bajaj stay OFF.
   scratchCards: boolean;
   scratchOnly: boolean;
+  // "Hide the tier from reps and outlets" (owner-approved 2026-12-07, TENANT-SCOPED — Pladis first): when ON the lowest
+  // sales rung (SALES_ISR) and the outlet page never see a card's club / tier; SO and above, HO, Gifsy, MIS see tiers as
+  // today. Gifsy-only console toggle, shown while scratchCards is ON (a scratch sub-switch). Default OFF (absent = OFF).
+  // Enforced server-side (api/src/scratch/tier-visibility.ts).
+  scratchHideTier?: boolean;
+  // "Outlet beats + ISR mapping" (owner-approved 2026-12-07, TENANT-SCOPED — Pladis): Beat / ISR columns in the scratch
+  // outlet list, redemption restricted to the mapped ISR + their managers, searchable outlet picker + blank-ID new
+  // outlets. Gifsy-only scratch sub-switch. Default OFF (absent = OFF). Enforced server-side (scratch/outlets/outlet-mapping.ts).
+  scratchOutletMapping?: boolean;
 
   // Partner app tab visibility (CLIENT_ADMIN cannot change these)
   partnerApp: {

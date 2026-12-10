@@ -38,6 +38,7 @@ import {
 } from '@/lib/visibility-guide';
 import {
   DEFAULT_GUIDE_POSM_TYPES,
+  GUIDE_MAX_PHOTO_SLOTS,
   GUIDE_CONFLICT_MESSAGE,
   GUIDE_CURRENT_MONTH_NEEDS_COPY,
   GUIDE_SWITCH_GIFSY_ONLY,
@@ -638,6 +639,7 @@ export function VisibilityGuideEditor({
         currentMonth={currentMonth}
         brands={grid.brands}
         posmTypes={grid.posmTypes.length ? grid.posmTypes : DEFAULT_GUIDE_POSM_TYPES}
+        photoSlots={overview.photoSlots ?? GUIDE_MAX_PHOTO_SLOTS}
         outletValues={outletValues}
         outletValuesPending={outletValuesPending}
         onChanged={async () => { setHistoryKey((k) => k + 1); await loadOverview({ keepSelection: selectedId }); }}

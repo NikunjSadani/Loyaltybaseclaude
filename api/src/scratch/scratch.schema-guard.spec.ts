@@ -166,6 +166,29 @@ describe('scratch cards — request-key migration (lost-reply fixes, 2026-12-04)
   });
 });
 
+describe('scratch cards — approver-grants migration (MIS user + approve right, 2026-12-07) is additive', () => {
+  const GRANTS = '20261207100000_scratch_approver_grants';
+  const stmts = statementsOf(readMigration(GRANTS));
+
+  it('only creates the scratch_approver_grants table + its indexes (no other table touched, no DROP, no data writes)', () => {
+    expect(stmts[0]).toBe(`SET lock_timeout = '5s'`);
+    expect(stmts[1]).toMatch(/^CREATE TABLE IF NOT EXISTS "scratch_approver_grants" \(/);
+    expect(stmts.slice(2)).toEqual([
+      `CREATE UNIQUE INDEX IF NOT EXISTS "scratch_approver_grants_clientId_userId_key" ON "scratch_approver_grants"("clientId", "userId")`,
+      `CREATE INDEX IF NOT EXISTS "scratch_approver_grants_userId_idx" ON "scratch_approver_grants"("userId")`,
+    ]);
+  });
+
+  it('schema.prisma declares the same model + unique (so a generated migration never drops it)', () => {
+    const schema = readFileSync(join(PRISMA_DIR, 'schema.prisma'), 'utf8').replace(/\r\n/g, '\n');
+    const from = schema.indexOf('model ScratchApproverGrant {');
+    const model = schema.slice(from, schema.indexOf('\n}', from));
+    expect(model).toContain('@@unique([clientId, userId])');
+    expect(model).toContain('@@map("scratch_approver_grants")');
+    expect(model).toMatch(/^\s+revokedAt\s+DateTime\?$/m);
+  });
+});
+
 describe('scratch cards — module registration', () => {
   it('ScratchModule is imported by AppModule', () => {
     const app = readFileSync(join(__dirname, '..', 'app.module.ts'), 'utf8');

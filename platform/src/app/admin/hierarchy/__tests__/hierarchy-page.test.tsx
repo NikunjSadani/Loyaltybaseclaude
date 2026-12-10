@@ -110,3 +110,24 @@ describe('H — Employee Hierarchy Management Page', () => {
     expect(screen.queryByTestId('confirm-upload-btn')).not.toBeInTheDocument();
   });
 });
+
+// Owner 2026-12-07 — on a scratch-only tenant the admin layout renders this page without the loyalty menus and tells it
+// so (ScratchOnlyAdminPageContext); the ← arrow then goes back to the scratch portal. Everyone else: unchanged.
+describe('H — back arrow (scratch-only vs everyone else)', () => {
+  it('default (every non-scratch-only tenant / role): ← goes to /admin/dashboard', () => {
+    render(<HierarchyPage />);
+    expect(screen.getByTestId('hierarchy-back')).toHaveAttribute('href', '/admin/dashboard');
+  });
+
+  it('scratch-only page: ← goes to /scratch/home and says so', async () => {
+    const { ScratchOnlyAdminPageContext } = await import('@/lib/scratch-landing');
+    render(
+      <ScratchOnlyAdminPageContext.Provider value={true}>
+        <HierarchyPage />
+      </ScratchOnlyAdminPageContext.Provider>,
+    );
+    const back = screen.getByTestId('hierarchy-back');
+    expect(back).toHaveAttribute('href', '/scratch/home');
+    expect(back).toHaveAttribute('aria-label', 'Back to scratch cards');
+  });
+});

@@ -9,6 +9,8 @@ import { ScratchApprovalsModule } from './approvals/scratch-approvals.module';
 import { ScratchPayoutsModule } from './payouts/scratch-payouts.module';
 import { ScratchReportsModule } from './reports/scratch-reports.module';
 import { ScratchTdsModule } from './tds/scratch-tds.module';
+import { ScratchCardHistoryModule } from './history/card-history.module';
+import { ScratchLoginHistoryModule } from './logins/login-history.module';
 import { ScratchLandingController } from './landing.controller';
 
 /**
@@ -28,6 +30,8 @@ import { ScratchLandingController } from './landing.controller';
     ScratchPayoutsModule,
     ScratchReportsModule,
     ScratchTdsModule,
+    ScratchCardHistoryModule,
+    ScratchLoginHistoryModule,
   ],
   // §5.0 landing (every staff role, NOT behind ScratchFeatureGuard). Sub-module controllers apply
   // @UseGuards(ScratchFeatureGuard) and list it in their own module's providers (PrismaService is global).

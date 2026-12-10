@@ -58,6 +58,7 @@ import {
   rethrowUnlessIdempotentPinRace,
   VOUCHER_WRITE_CONFLICT_MESSAGE,
   VoucherWriteOptions,
+  restrictedVoucherRefusal,
   withPinRaceRetry,
 } from './voucher-write-guard';
 import {
@@ -187,6 +188,49 @@ export function hiddenVoucherFields(code: string | null | undefined): {
   const issued = code != null && code !== '';
   // The PIN is hidden exactly like the code (no character, no "has PIN" hint).
   return { voucherCode: null, voucherPin: null, voucherIssued: issued, voucherCodeMasked: issued };
+}
+
+/** What a stored PIN reads as for a viewer who sees only the masked code: present, no character of it. */
+export const MASKED_VOUCHER_PIN = '••••';
+
+/**
+ * How much of a voucher code an OPERATOR / admin viewer may see on an order read or write echo:
+ *  - 'full'   — GIFSY_ADMIN, or GIFSY_STAFF whose role holds rewards:view_voucher_code (reserved);
+ *  - 'masked' — GIFSY_STAFF with rewards:manage_orders but WITHOUT view_voucher_code: they fulfil,
+ *               but see "••••" + last 4 (fully "••••" for a code under 12 chars) and a PIN as "••••";
+ *  - 'hidden' — everyone else (CLIENT_ADMIN, read-only staff): no character, "issued" flag only.
+ * (A member's own order and the vendor portal are separate paths and unaffected.)
+ */
+export type VoucherCodeAccess = 'full' | 'masked' | 'hidden';
+
+/**
+ * The order-read projection for a viewer who may see only the MASKED code (owner 2026-12-08): the
+ * code as maskVoucherCodeForAudit (last 4 only for a 12+ char code, else fully "••••") and a stored
+ * PIN as "••••" — never more visible than the code. Spread over the row (overrides both columns).
+ * voucherCodeMasked = true tells the console the full code is not shown (and must never be written back).
+ */
+export function maskedVoucherFields(
+  code: string | null | undefined,
+  pin: string | null | undefined,
+): { voucherCode: string | null; voucherPin: string | null; voucherIssued: boolean; voucherCodeMasked: boolean } {
+  const issued = typeof code === 'string' && code.trim() !== '';
+  const hasPin = issued && typeof pin === 'string' && pin.trim() !== '';
+  return {
+    voucherCode: issued ? maskVoucherCodeForAudit(code) : null,
+    voucherPin: hasPin ? MASKED_VOUCHER_PIN : null,
+    voucherIssued: issued,
+    voucherCodeMasked: issued,
+  };
+}
+
+/** The voucher columns for a viewer at `access` ({} = leave the row's real values). */
+export function voucherFieldsFor(
+  access: VoucherCodeAccess,
+  code: string | null | undefined,
+  pin: string | null | undefined,
+): Partial<ReturnType<typeof maskedVoucherFields>> {
+  if (access === 'full') return {};
+  return access === 'masked' ? maskedVoucherFields(code, pin) : hiddenVoucherFields(code);
 }
 
 /** Sales hierarchy roles (mirrors rewards.controller SALES_ROLES). */
@@ -548,7 +592,7 @@ export function orderPartnerContact(p: OrderPartnerContactRow | null | undefined
   };
 }
 
-/** RedemptionOrder delivery columns — shipping PII (see DELIVERY_FIELDS_SELECT / canSeeFullVoucherCode). */
+/** RedemptionOrder delivery columns — shipping PII (see DELIVERY_FIELDS_SELECT / operatorOrderAccess). */
 type OrderDeliveryRow = {
   deliveryName: string | null;
   deliveryPhone: string | null;
@@ -931,18 +975,48 @@ export class RewardsService {
   ) {}
 
   /**
-   * May this OPERATOR see a full voucher code (a spendable bearer credential)? Only those who
-   * fulfil orders: GIFSY_ADMIN, or GIFSY_STAFF whose resolved GifsyRole grants
-   * rewards:manage_orders. Everyone else on an operator/admin read (CLIENT_ADMIN, read-only
-   * staff) gets the "issued" indicator only. (The member's OWN orders are a separate path.)
+   * The operator's order-handling access, in ONE permission read:
+   *  - manageOrders: may fulfil orders → also gates the DELIVERY ADDRESS (shipping PII) and the
+   *    `voucherFillable` hint. GIFSY_ADMIN, or GIFSY_STAFF with rewards:manage_orders.
+   *  - codes: how much of a voucher code (a spendable bearer credential) they see — see
+   *    VoucherCodeAccess. Full ONLY for GIFSY_ADMIN or staff holding the reserved
+   *    rewards:view_voucher_code; staff who merely manage orders see it masked (owner 2026-12-08).
+   * Everyone else (CLIENT_ADMIN, read-only staff, any other role) → { false, 'hidden' }. Fail closed:
+   * no role resolver → staff get nothing. (The member's OWN orders are a separate path.)
    */
-  private async canSeeFullVoucherCode(user: JwtPayload): Promise<boolean> {
-    if (user.role === 'GIFSY_ADMIN') return true;
+  private async operatorOrderAccess(user: JwtPayload): Promise<{ manageOrders: boolean; codes: VoucherCodeAccess }> {
+    if (user.role === 'GIFSY_ADMIN') return { manageOrders: true, codes: 'full' };
     if (user.role === 'GIFSY_STAFF' && this.gifsyRoles) {
       const perms = await this.gifsyRoles.getPermissions(user.gifsyRoleId);
-      return perms.has('rewards:manage_orders');
+      const manageOrders = perms.has('rewards:manage_orders');
+      // THE full-code rule (2026-12-09, recommended option taken): full codes need BOTH the reserved
+      // view_voucher_code AND manage_orders — a viewer who cannot fulfil orders never sees a code.
+      const fullCodes = perms.has('rewards:view_voucher_code') && manageOrders;
+      const codes: VoucherCodeAccess = fullCodes ? 'full' : manageOrders ? 'masked' : 'hidden';
+      return { manageOrders, codes };
     }
-    return false;
+    return { manageOrders: false, codes: 'hidden' };
+  }
+
+  /**
+   * Apply the caller's voucher-code access to a WRITE ECHO ({ order } from updateOrder /
+   * transitionOrder) before it leaves the API — the write paths return the raw row (the bulk
+   * fulfilment upload reads the real code from it internally), so the HTTP controllers project it
+   * here. A staff who fulfils without rewards:view_voucher_code gets the masked code back, never the
+   * full one they did not type (a code they just typed is masked too — one rule).
+   */
+  async projectOrderEcho<T>(user: JwtPayload, result: T): Promise<T> {
+    const order = (result as { order?: Record<string, unknown> } | null | undefined)?.order;
+    if (!order || typeof order !== 'object' || !('voucherCode' in order)) return result;
+    const { codes } = await this.operatorOrderAccess(user);
+    if (codes === 'full') return result;
+    return {
+      ...(result as object),
+      order: {
+        ...order,
+        ...voucherFieldsFor(codes, order.voucherCode as string | null, order.voucherPin as string | null),
+      },
+    } as T;
   }
 
   private isGifsy(user: JwtPayload): boolean {
@@ -1455,17 +1529,19 @@ export class RewardsService {
 
     // No dedicated returnedAt column — surface it (member-safe) when the order is RETURNED.
     // VOUCHER CODES: a code is a spendable bearer credential. The member's OWN list keeps it; on
-    // the operator/admin view only a fulfilling operator (canSeeFullVoucherCode) gets it — every
-    // other viewer (CLIENT_ADMIN, read-only staff) gets NO character of it: voucherCode null +
-    // voucherIssued/voucherCodeMasked true.
+    // the operator/admin view (operatorOrderAccess): GIFSY_ADMIN / staff with the reserved
+    // rewards:view_voucher_code get it in full; staff who manage orders without it get it MASKED
+    // (last 4 / "••••"); every other viewer (CLIENT_ADMIN, read-only staff) gets NO character of it:
+    // voucherCode null + voucherIssued/voucherCodeMasked true.
     const memberView = !this.isGifsy(user) && !tenantAdmin;
-    // Card number + PIN: member (own) and fulfilling operator only. A SALES rep never — even on the
-    // member branch (their login resolves to no partner today; this pins it regardless).
-    const operatorManagesOrders = !memberView && (await this.canSeeFullVoucherCode(user));
-    const hideCodes = isSalesViewer(user.role) || (!memberView && !operatorManagesOrders);
-    // DELIVERY ADDRESS (shipping PII): the same rule as the full voucher code — GIFSY_ADMIN, or
-    // GIFSY_STAFF with rewards:manage_orders — and only on PHYSICAL_GIFT orders. Everyone else
-    // (CLIENT_ADMIN, read-only staff, sales, the member's own list) gets the fields OMITTED.
+    const access = memberView ? null : await this.operatorOrderAccess(user);
+    // Card number + PIN: never to a SALES rep — even on the member branch (their login resolves to no
+    // partner today; this pins it regardless).
+    const codeAccess: VoucherCodeAccess = isSalesViewer(user.role) ? 'hidden' : access ? access.codes : 'full';
+    const operatorManagesOrders = !!access?.manageOrders;
+    // DELIVERY ADDRESS (shipping PII): GIFSY_ADMIN, or GIFSY_STAFF with rewards:manage_orders (NOT the
+    // voucher-code permission) — and only on PHYSICAL_GIFT orders. Everyone else (CLIENT_ADMIN,
+    // read-only staff, sales, the member's own list) gets the fields OMITTED.
     const showDelivery = operatorManagesOrders && !isSalesViewer(user.role);
     // Proof of delivery (2026-11-30): operator / client-admin list flags a Delivered physical gift with no POD
     // ("No POD"). One extra query for the page's Delivered rows; never on the member view.
@@ -1490,15 +1566,18 @@ export class RewardsService {
           ? { id: partner.id, businessName: partner.businessName }
           : { id: partner.id, businessName: partner.businessName, ...orderPartnerContact(partner) }
         : partner,
-      ...(hideCodes ? hiddenVoucherFields(o.voucherCode) : {}),
+      ...voucherFieldsFor(codeAccess, o.voucherCode, o.voucherPin),
       // Operator console only: a Hubble order stuck for ops ("Needs reconcile" + reason). The raw
       // metadata blob (redeem snapshot etc.) is never returned to anyone from this list.
       ...(memberView ? {} : hubbleReconcileFlags(metadata)),
       // Operator console only: handed to Hubble + still open → "Retry with Hubble" + "Waiting since".
       ...(memberView ? {} : hubbleWaitInfo({ ...o, metadata })),
-      // Fulfilling operator only (sees the code): the server would accept a set-once PIN / provider
-      // on the stored code (F4 — one rule, canFillStoredVoucher; the console row's PIN box uses it).
-      ...(memberView || hideCodes ? {} : { voucherFillable: canFillStoredVoucher({ ...o, pointsDeducted, metadata }) }),
+      // Fulfilling operator only (manages orders — full OR masked code): the server would accept a
+      // set-once PIN / provider on the stored code (F4 — one rule, canFillStoredVoucher; the console
+      // row's PIN box uses it).
+      ...(!operatorManagesOrders || codeAccess === 'hidden'
+        ? {}
+        : { voucherFillable: canFillStoredVoucher({ ...o, pointsDeducted, metadata }) }),
       ...(noPodIds ? { noPod: noPodIds.has(o.id) } : {}),
       // Operator/admin only: the SAME rule the POD upload uses (physical gift, not sent as a digital voucher),
       // so the console never offers "Proof of delivery…" on an order the server would refuse.
@@ -1534,17 +1613,19 @@ export class RewardsService {
         },
       });
       if (!order) throw new NotFoundException('Order not found');
-      // Read-only staff get the "issued" indicator, never the code itself — and no delivery
-      // address (shipping PII follows the same manage-orders rule as the list + fulfilment sheet).
-      if (!(await this.canSeeFullVoucherCode(user))) {
+      // Voucher code per operatorOrderAccess (full / masked last-4 / "issued" only). The delivery
+      // address (shipping PII) follows the manage-orders rule, as on the list + fulfilment sheet.
+      const access = await this.operatorOrderAccess(user);
+      const codeFields = voucherFieldsFor(access.codes, order.voucherCode, order.voucherPin);
+      if (!access.manageOrders) {
         const {
           deliveryName: _n, deliveryPhone: _p, deliveryAddressLine1: _a1, deliveryAddressLine2: _a2,
           deliveryCity: _c, deliveryState: _s, deliveryPincode: _pin,
           ...rest
         } = order;
-        return { order: { ...rest, ...hiddenVoucherFields(order.voucherCode) } };
+        return { order: { ...rest, ...codeFields } };
       }
-      return { order };
+      return { order: { ...order, ...codeFields } };
     }
 
     const order = await this.prisma.redemptionOrder.findFirst({
@@ -1684,7 +1765,7 @@ export class RewardsService {
     const voucherPlan = planVoucherWrite(
       existingOrder,
       voucherInput,
-      this.voucherWriteOptions(user, dto),
+      await this.voucherWriteOptions(user, dto),
     );
     const data = {
       trackingNumber: dto.trackingNumber,
@@ -1754,12 +1835,15 @@ export class RewardsService {
 
   /**
    * The identity half of the voucher guard:
-   *  - manual override (the ops exit for a Hubble-handed order): GIFSY_ADMIN only, reason required.
+   *  - manual override (the ops exit for a Hubble-handed order): GIFSY_ADMIN only, reason required;
+   *  - restrictStoredVoucher: a caller WITHOUT full voucher-code access (staff who manage orders but
+   *    lack rewards:view_voucher_code) may not send a code / PIN for an order that already stores one —
+   *    one neutral refusal whether or not it matches, so the write can't confirm a guess.
    */
-  private voucherWriteOptions(
+  private async voucherWriteOptions(
     user: JwtPayload,
     dto: { manualOverride?: boolean; overrideReason?: string },
-  ): VoucherWriteOptions {
+  ): Promise<VoucherWriteOptions> {
     let manualOverride: VoucherWriteOptions['manualOverride'] = null;
     if (dto.manualOverride === true) {
       if (user.role !== 'GIFSY_ADMIN') {
@@ -1769,7 +1853,7 @@ export class RewardsService {
     }
     // The tenant-wide cancelled-code check runs INSIDE each write transaction (under an advisory
     // lock — assertVoucherCodeReusableInTx), not here, so it can't race a concurrent cancel.
-    return { manualOverride };
+    return { manualOverride, restrictStoredVoucher: (await this.operatorOrderAccess(user)).codes !== 'full' };
   }
 
   // ───────────────────────────────────────────────────────────────────────────
@@ -3426,7 +3510,7 @@ export class RewardsService {
     const voucherPlan = planVoucherWrite(
       order,
       voucherInput,
-      this.voucherWriteOptions(user, dto),
+      await this.voucherWriteOptions(user, dto),
     );
 
     // BUG-1 — a DIGITAL_VOUCHER order cannot be marked DELIVERED without an actual voucher
@@ -3855,9 +3939,10 @@ export class RewardsService {
       },
       orderBy: { createdAt: 'asc' },
     });
-    // Delivery address = shipping PII: only a caller who may manage orders (the SAME predicate as the
-    // full voucher code). The route already requires rewards:manage_orders — defence in depth.
-    const showDelivery = await this.canSeeFullVoucherCode(user);
+    // Delivery address = shipping PII: only a caller who may manage orders (operatorOrderAccess —
+    // NOT the voucher-code permission). The route already requires rewards:manage_orders — defence
+    // in depth. (The sheet carries no voucher code at all.)
+    const showDelivery = (await this.operatorOrderAccess(user)).manageOrders;
     // Client column: display name (branding.displayName → internalName → clientId) — an un-assumed
     // owner's sheet mixes tenants. One batched read.
     const clientIds = [...new Set(orders.map((o) => o.partner?.clientId).filter((c): c is string => !!c))];
@@ -3965,6 +4050,8 @@ export class RewardsService {
     let skipped = 0;
     // Tenant scope by partner.clientId (§12); platformWide OWNER → cross-tenant.
     const scope = tenantScope(user);
+    // The uploader's voucher-code access, read once for the whole file (see the per-row oracle check).
+    const restrictStoredVoucher = (await this.operatorOrderAccess(user)).codes !== 'full';
 
     for (const r of parsed.rows) {
       const fail = (message: string) => errors.push({ row: r.rowIndex, orderNumber: r.orderNumber, message });
@@ -4020,6 +4107,16 @@ export class RewardsService {
           }
           target = norm.status as RedemptionStatus;
           steps = plan.steps as RedemptionStatus[];
+        }
+        // NO GUESS ORACLE: an uploader without full voucher-code access may not put a code / PIN on a row
+        // whose order already stores one — ONE neutral row error whether it matches or not (checked BEFORE
+        // changedFill, which would otherwise silently skip an identical value and confirm the guess).
+        const restrictedRefusal = restrictStoredVoucher
+          ? restrictedVoucherRefusal(order, { voucherCode: r.voucherCode, voucherPin: r.voucherPin })
+          : null;
+        if (restrictedRefusal) {
+          fail(restrictedRefusal);
+          continue;
         }
         // Only values that DIFFER from what the order stores are written — a re-uploaded identical
         // voucher / tracking value is no change (no write, no re-notification).
@@ -4368,7 +4465,7 @@ export class RewardsService {
       const h = order.statusHistory.find((x) => x.toStatus === status);
       return h ? historyEffectiveAt(h) : null;
     };
-    const canSeeCodes = await this.canSeeFullVoucherCode(user);
+    const { codes } = await this.operatorOrderAccess(user);
 
     return {
       id: order.id,
@@ -4394,9 +4491,10 @@ export class RewardsService {
       // console offers the "Add the PIN…" box only then).
       voucherFillable: canFillStoredVoucher(order),
       fulfilledByVendorId: order.fulfilledByVendorId,
-      // The route already requires rewards:manage_orders (= canSeeFullVoucherCode); defence in
-      // depth: any other operator gets neither the card number nor the PIN.
-      ...(canSeeCodes ? {} : hiddenVoucherFields(order.voucherCode)),
+      // The route requires rewards:manage_orders. Full card number + PIN only with the reserved
+      // rewards:view_voucher_code (or GIFSY_ADMIN); otherwise masked (last 4 / "••••"). Defence in
+      // depth: any other operator gets neither.
+      ...voucherFieldsFor(codes, order.voucherCode, order.voucherPin),
       fulfilledByVendorName: order.fulfilledByVendor?.name ?? null,
       delivery,
       statusHistory,

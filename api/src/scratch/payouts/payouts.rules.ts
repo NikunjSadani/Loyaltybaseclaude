@@ -30,6 +30,7 @@ import { normaliseHeader, parseAmountCell } from '../../off-portal-payments/off-
 import { financialYear, istDayStartInstant, parseDateCell } from '../../tds/tds.helpers';
 import { formatINR, paiseToRupees } from '../../common/money';
 import { formatDateIST, istDateKey } from '../../common/ist-date';
+import { outletIdDisplay } from '../outlets/outlet-mapping';
 
 /** Most cards in one payment file (bank upload limits; more eligible cards ⇒ another file). */
 export const PAYOUT_EXPORT_MAX_ROWS = 10_000;
@@ -103,7 +104,7 @@ export function buildPayoutExportRows(src: PayoutExportSource[]): Record<string,
     'Export code': r.exportCode,
     'Card number': r.cardNumber,
     'Redemption ref': r.ref,
-    'Outlet ID': r.outletCode,
+    'Outlet ID': outletIdDisplay(r.outletCode),
     'Outlet name': r.outletName ?? '',
     'UPI ID': r.upi,
     'Amount (₹)': paiseToRupees(r.amountPaise),

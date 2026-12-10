@@ -16,8 +16,11 @@ import { aoaToSheetSafe } from '../../common/xlsx';
 import { normaliseHeader, outletKeyOf, parsePhoneCell } from '../../off-portal-payments/off-portal-payments.parse';
 import { describeOutletIdFormat, outletIdSamplesOf } from '../setup/outlet-id-format';
 import { checkOutletName, OUTLET_NAME_MAX_CHARS as REDEEM_OUTLET_NAME_MAX_CHARS } from '../redeem/redeem.rules';
+import { BEAT_MAX_CHARS, ISR_CLEAR_TOKEN } from './outlet-mapping';
 
 export const SCRATCH_OUTLET_TEMPLATE_HEADERS = ['Outlet ID', 'Outlet name', 'Mobile', 'Zone'] as const;
+/** Extra template columns when the client's "Outlet beats + ISR mapping" switch is ON (owner 2026-12-07, Pladis). */
+export const SCRATCH_OUTLET_MAPPING_HEADERS = ['Beat ID', 'Beat Name', 'ISR ID', 'New outlet ref'] as const;
 
 /** Rows per file. */
 export const SCRATCH_OUTLET_MAX_ROWS = 20_000;
@@ -34,13 +37,27 @@ export const ZONE_MAX_CHARS = 100;
 const EXTRA_MAX_COLUMNS = 20;
 const EXTRA_MAX_CHARS = 200;
 
-type Field = 'outletCode' | 'name' | 'mobile' | 'zone';
-const HEADER_ALIASES: Record<Field, string[]> = {
+type BaseField = 'outletCode' | 'name' | 'mobile' | 'zone';
+type MappingField = 'beatId' | 'beatName' | 'isrCode' | 'newOutletRef';
+type Field = BaseField | MappingField;
+const BASE_ALIASES: Record<BaseField, string[]> = {
   outletCode: ['outlet id', 'outlet code', 'outletid', 'outlet', 'retailer id', 'retailer code', 'customer code'],
   name: ['outlet name', 'name', 'retailer name', 'shop name', 'store name'],
   mobile: ['mobile', 'phone', 'mobile number', 'phone number', 'mobile no', 'phone no', 'contact', 'contact number'],
   zone: ['zone', 'region'],
 };
+/** Read ONLY when the mapping switch is on — off, such columns stay plain reference columns exactly as before. */
+const MAPPING_ALIASES: Record<MappingField, string[]> = {
+  beatId: ['beat id', 'beat code', 'beatid'],
+  beatName: ['beat name', 'beat', 'beatname'],
+  isrCode: ['isr id', 'isr code', 'isr employee code', 'isr emp code', 'isr'],
+  newOutletRef: ['new outlet ref', 'new outlet reference', 'outlet ref'],
+};
+
+/** Options of the upload parse / template. `mapping` = the client's "Outlet beats + ISR mapping" switch. */
+export interface ScratchOutletParseOptions {
+  mapping?: boolean;
+}
 
 /** Upper-cased trimmed outlet code — THE case-insensitive key (D5). */
 export const outletCodeKeyOf = (code: string): string => outletKeyOf(code);
@@ -101,7 +118,7 @@ export function checkOutletIdFormat(code: string, f: OutletIdFormat): string | n
 
 // ── Template ────────────────────────────────────────────────────────────────────────────────────
 
-export function buildScratchOutletTemplate(fmt: OutletIdFormatSource): Buffer {
+export function buildScratchOutletTemplate(fmt: OutletIdFormatSource, opts: ScratchOutletParseOptions = {}): Buffer {
   let hint: string | null = null;
   try {
     hint = compileOutletIdFormat(fmt).hint;
@@ -111,7 +128,14 @@ export function buildScratchOutletTemplate(fmt: OutletIdFormatSource): Buffer {
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(
     wb,
-    aoaToSheetSafe([[...SCRATCH_OUTLET_TEMPLATE_HEADERS], ['100234', 'Sharma Stores', '9876543210', 'North']]),
+    aoaToSheetSafe(
+      opts.mapping
+        ? [
+            [...SCRATCH_OUTLET_TEMPLATE_HEADERS, ...SCRATCH_OUTLET_MAPPING_HEADERS],
+            ['100234', 'Sharma Stores', '9876543210', 'North', 'B-101', 'Andheri East Mon', 'ISR0042', ''],
+          ]
+        : [[...SCRATCH_OUTLET_TEMPLATE_HEADERS], ['100234', 'Sharma Stores', '9876543210', 'North']],
+    ),
     'Outlets',
   );
   const help = aoaToSheetSafe([
@@ -120,6 +144,22 @@ export function buildScratchOutletTemplate(fmt: OutletIdFormatSource): Buffer {
     ['Outlet name', 'No', `When given, reps see this name and cannot change it. Up to ${OUTLET_NAME_MAX_CHARS} characters: letters, numbers, spaces and . , & ' - / only — no web address, no phone or account numbers (6+ digits in a row). Blank → the rep may type a name.`],
     ['Mobile', 'No', "10-digit mobile. When given, the outlet's OTP can ONLY go to this number. Blank on an existing outlet keeps its current mobile."],
     ['Zone', 'No', 'Reference only.'],
+    ...(opts.mapping
+      ? [
+          ['Beat ID', 'No', `The beat's ID. Up to ${BEAT_MAX_CHARS} characters. Blank on an existing outlet keeps its current beat ID.`],
+          ['Beat Name', 'No', `The beat's name. Up to ${BEAT_MAX_CHARS} characters. Reps see it when they search for the outlet. Blank keeps the current one.`],
+          [
+            'ISR ID',
+            'No',
+            `The employee code of the ISR (lowest-level sales rep) who looks after this outlet. Only that ISR or their managers can give this outlet cards. Blank on an existing outlet keeps its current ISR; type ${ISR_CLEAR_TOKEN} to remove the ISR (then anyone in the sales team can give it cards). The code must be an active ISR of this brand, or the row is not applied.`,
+          ],
+          [
+            'New outlet ref',
+            'No',
+            'Only to give an outlet that a rep added WITHOUT an ID its real Outlet ID: copy the outlet\'s "New outlet ref" from the outlet list and fill its Outlet ID. Leave blank for every other row.',
+          ],
+        ]
+      : []),
     ['Other columns', 'No', 'Kept as reference against the outlet (up to 20 columns).'],
     ['', '', 'Delete the example row before uploading. Blank cells on an outlet that is already in the list keep its current value.'],
   ]);
@@ -139,6 +179,13 @@ export interface ParsedScratchOutletRow {
   zone: string | null;
   /** Other columns of the file, header → text. Null when none are filled. */
   extra: Record<string, string> | null;
+  /** Mapping switch ON only (absent otherwise). Blank cell = null = keep the current value. */
+  beatId?: string | null;
+  beatName?: string | null;
+  /** 'keep' (blank cell) · 'clear' (NONE) · the ISR employee code as typed. */
+  isr?: { kind: 'keep' } | { kind: 'clear' } | { kind: 'set'; code: string };
+  /** ScratchOutlet.id of a blank-ID (rep-added) outlet this row gives its Outlet ID to. */
+  newOutletRef?: string | null;
 }
 
 export interface RejectedScratchOutletRow {
@@ -159,8 +206,10 @@ export interface ParsedScratchOutletFile {
 }
 
 const str = (v: unknown): string => (v == null ? '' : String(v)).replace(/ /g, ' ').trim();
+/** An ID-like cell: a numeric cell (e.g. 100234) must not become "100234.0" or 1.00234e5. */
+const cellText = (v: unknown): string => (typeof v === 'number' && Number.isInteger(v) ? String(v) : str(v));
 
-export function parseScratchOutletFile(buf: Buffer, fmt: OutletIdFormat): ParsedScratchOutletFile {
+export function parseScratchOutletFile(buf: Buffer, fmt: OutletIdFormat, opts: ScratchOutletParseOptions = {}): ParsedScratchOutletFile {
   const sha256 = createHash('sha256').update(buf).digest('hex');
   const empty = (fileError: string, rowsInFile = 0): ParsedScratchOutletFile => ({
     fileError,
@@ -183,8 +232,9 @@ export function parseScratchOutletFile(buf: Buffer, fmt: OutletIdFormat): Parsed
   if (!data.length || (data[0] ?? []).every((c) => str(c) === '')) return empty('The file has no header row — use the template.');
   const header = (data[0] ?? []).map((h) => str(h));
   const norm = header.map((h) => normaliseHeader(h));
-  const col = {} as Record<Field, number>;
-  for (const f of Object.keys(HEADER_ALIASES) as Field[]) col[f] = norm.findIndex((h) => h !== '' && HEADER_ALIASES[f].includes(h));
+  const aliases: Partial<Record<Field, string[]>> = opts.mapping ? { ...BASE_ALIASES, ...MAPPING_ALIASES } : { ...BASE_ALIASES };
+  const col = { beatId: -1, beatName: -1, isrCode: -1, newOutletRef: -1 } as Record<Field, number>;
+  for (const f of Object.keys(aliases) as Field[]) col[f] = norm.findIndex((h) => h !== '' && aliases[f]!.includes(h));
   if (col.outletCode < 0) return empty('The file has no "Outlet ID" column — use the template. No rows were read.', Math.max(0, data.length - 1));
   if (data.length < 2) return empty('The file has no data rows.');
   if (data.length - 1 > SCRATCH_OUTLET_MAX_ROWS) {
@@ -212,13 +262,17 @@ export function parseScratchOutletFile(buf: Buffer, fmt: OutletIdFormat): Parsed
     const reasons: string[] = [];
     // A numeric ID cell (e.g. 100234) must not become "100234.0" or 1.00234e5.
     const rawCode = cell(row, 'outletCode');
-    const outletCode = typeof rawCode === 'number' && Number.isInteger(rawCode) ? String(rawCode) : str(rawCode);
+    const outletCode = cellText(rawCode);
     const rawName = str(cell(row, 'name'));
     const checkedName = checkOutletName(rawName);
     const name = 'name' in checkedName ? (checkedName.name ?? '') : rawName;
     const zone = str(cell(row, 'zone'));
     if (!outletCode) reasons.push('Outlet ID is required');
     else if (outletCode.length > OUTLET_ID_MAX_CHARS) reasons.push(`Outlet ID is longer than ${OUTLET_ID_MAX_CHARS} characters`);
+    // Re-audit N7 (mapping switch): "NOID-…" is a new outlet's internal 194R reference, never an Outlet ID.
+    else if (opts.mapping && /^NOID-/i.test(outletCode)) {
+      reasons.push(`Outlet ID "${outletCode}" is an internal reference of a new outlet, not an Outlet ID — put the outlet's real ID here (and its ref in "New outlet ref").`);
+    }
     else {
       const bad = checkOutletIdFormat(outletCode, fmt);
       if (bad) reasons.push(bad);
@@ -227,6 +281,17 @@ export function parseScratchOutletFile(buf: Buffer, fmt: OutletIdFormat): Parsed
     if (zone.length > ZONE_MAX_CHARS) reasons.push(`Zone is longer than ${ZONE_MAX_CHARS} characters`);
     const phone = parsePhoneCell(cell(row, 'mobile'));
     if ('error' in phone) reasons.push(`Mobile "${str(cell(row, 'mobile'))}" is not a 10-digit mobile number`);
+    // Mapping columns (switch ON only — col = -1 otherwise, so these are all blank).
+    const beatId = cellText(cell(row, 'beatId'));
+    const beatName = str(cell(row, 'beatName'));
+    const isrRaw = cellText(cell(row, 'isrCode'));
+    const newOutletRef = str(cell(row, 'newOutletRef'));
+    if (beatId.length > BEAT_MAX_CHARS) reasons.push(`Beat ID is longer than ${BEAT_MAX_CHARS} characters`);
+    if (beatName.length > BEAT_MAX_CHARS) reasons.push(`Beat Name is longer than ${BEAT_MAX_CHARS} characters`);
+    if (isrRaw.length > OUTLET_ID_MAX_CHARS) reasons.push(`ISR ID is longer than ${OUTLET_ID_MAX_CHARS} characters`);
+    if (newOutletRef && !/^[a-z0-9]{10,40}$/i.test(newOutletRef)) {
+      reasons.push(`New outlet ref "${newOutletRef.slice(0, 50)}" is not a ref from the outlet list — copy it from the outlet list, or leave it blank`);
+    }
 
     if (reasons.length || 'error' in phone) {
       rejected.push({ rowNumber, outletCode, name, reasons });
@@ -237,7 +302,7 @@ export function parseScratchOutletFile(buf: Buffer, fmt: OutletIdFormat): Parsed
       const v = str(row[ci]).slice(0, EXTRA_MAX_CHARS);
       if (v) (extra ??= {})[h] = v;
     }
-    candidates.push({
+    const parsedRow: ParsedScratchOutletRow = {
       rowNumber,
       outletCode,
       outletCodeKey: outletCodeKeyOf(outletCode),
@@ -245,27 +310,42 @@ export function parseScratchOutletFile(buf: Buffer, fmt: OutletIdFormat): Parsed
       mobile: phone.phone,
       zone: zone || null,
       extra,
-    });
+    };
+    if (opts.mapping) {
+      parsedRow.beatId = beatId || null;
+      parsedRow.beatName = beatName || null;
+      parsedRow.isr = !isrRaw ? { kind: 'keep' } : isrRaw.toUpperCase() === ISR_CLEAR_TOKEN ? { kind: 'clear' } : { kind: 'set', code: isrRaw };
+      parsedRow.newOutletRef = newOutletRef || null;
+    }
+    candidates.push(parsedRow);
   }
 
-  // In-file duplicates (ignoring case): reject every row of that ID, each naming all its rows.
+  // In-file duplicates (ignoring case): reject every row of that ID, each naming all its rows. Same for a repeated
+  // "New outlet ref" (mapping switch on) — one blank-ID outlet can be given only one Outlet ID.
   const byKey = new Map<string, ParsedScratchOutletRow[]>();
-  for (const r of candidates) byKey.set(r.outletCodeKey, [...(byKey.get(r.outletCodeKey) ?? []), r]);
+  const byRef = new Map<string, ParsedScratchOutletRow[]>();
+  for (const r of candidates) {
+    byKey.set(r.outletCodeKey, [...(byKey.get(r.outletCodeKey) ?? []), r]);
+    if (r.newOutletRef) byRef.set(r.newOutletRef, [...(byRef.get(r.newOutletRef) ?? []), r]);
+  }
   const rows: ParsedScratchOutletRow[] = [];
   for (const r of candidates) {
     const same = byKey.get(r.outletCodeKey)!;
-    if (same.length === 1) {
+    const sameRef = r.newOutletRef ? byRef.get(r.newOutletRef)! : [r];
+    if (same.length === 1 && sameRef.length === 1) {
       rows.push(r);
       continue;
     }
-    rejected.push({
-      rowNumber: r.rowNumber,
-      outletCode: r.outletCode,
-      name: r.name ?? '',
-      reasons: [
+    const reasons: string[] = [];
+    if (same.length > 1) {
+      reasons.push(
         `Outlet ID "${r.outletCode}" appears more than once in the file (rows ${same.map((x) => x.rowNumber).join(', ')}; upper / lower case is ignored) — keep one row per outlet`,
-      ],
-    });
+      );
+    }
+    if (sameRef.length > 1) {
+      reasons.push(`New outlet ref "${r.newOutletRef}" appears more than once in the file (rows ${sameRef.map((x) => x.rowNumber).join(', ')}) — one new outlet gets one Outlet ID`);
+    }
+    rejected.push({ rowNumber: r.rowNumber, outletCode: r.outletCode, name: r.name ?? '', reasons });
   }
   rejected.sort((a, b) => a.rowNumber - b.rowNumber);
   return { fileError: null, rowsInFile: data.length - 1, blankRows, rows, rejected, sha256 };

@@ -19,6 +19,7 @@ import { PushDeliveryWorker } from './push-delivery.worker';
 import { PwaAdoptionService, AdoptionReport } from './pwa-adoption.service';
 import { SubscribeDto, UnsubscribeDto, ReportInstallDto, InstalledUsersQueryDto } from './dto/push.dto';
 import { ExportsService } from '../exports/exports.service';
+import { ScratchOnlyAllowed } from '../scratch/scratch-only/scratch-only-allowed.decorator';
 
 /**
  * Web Push (PWA) API — re-homed onto /v1/push. Auth (JWT) + tenant scope come from
@@ -43,6 +44,8 @@ export class PushController {
    * detects the app is running standalone (home-screen install). Records who has
    * installed, per platform; userId/clientId come from the JWT, never the body.
    */
+  // ⚠️ scratch-only allow-list (ScratchOnlyGuard, 2026-12-09) — called by: root-layout InstallBeacon
+  @ScratchOnlyAllowed()
   @Post('installed')
   reportInstall(
     @CurrentUser() user: JwtPayload,
@@ -118,12 +121,16 @@ export class PushController {
   }
 
   /** GET /v1/push/vapid-public-key — the platform-wide VAPID public key (or "" if unset). */
+  // ⚠️ scratch-only allow-list (ScratchOnlyGuard, 2026-12-09) — called by: root-layout PushSubscriptionManager (lib/pwa/push.ts)
+  @ScratchOnlyAllowed()
   @Get('vapid-public-key')
   getVapidPublicKey(): { publicKey: string } {
     return { publicKey: this.sender.publicKey };
   }
 
   /** POST /v1/push/subscribe — UPSERT this browser's subscription for the current user. */
+  // ⚠️ scratch-only allow-list (ScratchOnlyGuard, 2026-12-09) — called by: root-layout PushSubscriptionManager (lib/pwa/push.ts)
+  @ScratchOnlyAllowed()
   @Post('subscribe')
   subscribe(@CurrentUser() user: JwtPayload, @Body() dto: SubscribeDto): Promise<{ id: string }> {
     return this.subscriptions.upsert({
@@ -137,6 +144,8 @@ export class PushController {
   }
 
   /** POST /v1/push/unsubscribe — delete this endpoint's subscription for the current user. */
+  // ⚠️ scratch-only allow-list (ScratchOnlyGuard, 2026-12-09) — called by: lib/pwa/push.ts (sign-out)
+  @ScratchOnlyAllowed()
   @Post('unsubscribe')
   unsubscribe(
     @CurrentUser() user: JwtPayload,

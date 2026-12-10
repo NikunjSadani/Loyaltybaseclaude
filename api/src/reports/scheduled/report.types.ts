@@ -60,8 +60,16 @@ export interface KycSection {
 export interface PointsSection {
   /** Σ PointsLedger EARN points in the window. */
   credited: number;
-  /** |Σ PointsLedger REDEEM points| in the window. */
+  /**
+   * |Σ PointsLedger REDEEM points| in the window — GROSS deductions (a ledger-movement figure; refunds are shown
+   * beside it as `redemptionRefunds`, so the window's movements add up). The Program Health card shows NET instead.
+   */
   redeemed: number;
+  /**
+   * Points refunded for failed / cancelled / returned redemption orders in the window (WalletTransaction
+   * CREDIT_REVERSAL / referenceType REDEMPTION_ORDER, dated in the window). Present only when > 0.
+   */
+  redemptionRefunds?: number;
   /** |Σ PointsLedger EXPIRE points| in the window. */
   expired: number;
   /** Upload deductions (negative upload points) in the window, in points. Present only when > 0. */
@@ -241,7 +249,8 @@ export interface SalesImportSection {
 
 /**
  * Current-month billing progress for the tenant's report KPI — the SAME numbers as the admin "Billing progress"
- * dashboard card (`loadBillingProgress` + `summarizeBillingProgress`, unfiltered).
+ * dashboard card (`loadBillingProgress` + `summarizeBillingProgress`, unfiltered): approved-KYC outlets only (owner
+ * 2026-12-09 "approved only everywhere"), with the not-approved count shown.
  */
 export interface BillingSection {
   /** 'YYYY-MM' (the current IST month). */
@@ -260,6 +269,8 @@ export interface BillingSection {
   notCovered: number;
   /** Positive-target rows whose outlet is not in the live roster (not counted). */
   targetsOutsideRoster: number;
+  /** Live outlets whose KYC is not approved — left out of every figure above (approved-KYC only). Older rows: absent. */
+  kycNotApproved?: number;
 }
 
 /**

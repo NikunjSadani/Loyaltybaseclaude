@@ -88,6 +88,8 @@ const CASES: Record<string, Array<Record<string, unknown>>> = {
   'fund-reconciliation': [{}, { from: '2026-10-01', to: '2026-10-31' }],
   // Scratch background apply (owner-approved test-only line, 2026-12-03): parseParams round-trip of a ticket's params.
   'scratch-payout-apply': [{ campaignId: 'k1', importId: 'i1', fileSha256: 'a'.repeat(64), ticketId: 't1', campaignCode: 'DIW', fileName: 'result.xlsx' }],
+  // Scratch bulk allocation from the pool (background run, 2026-12-08): parseParams round-trip of a ticket's params.
+  'scratch-bulk-allocation': [{ campaignId: 'k1', previewId: 'p1', ticketId: 't1', fileSha256: 'a'.repeat(64), campaignCode: 'DIW', fileName: 'alloc.xlsx' }],
   'billing-comparison-slower': [
     {},
     { month: '2026-10', program: 'Gold', outletType: 'RETAIL', managerId: 'su-1' },

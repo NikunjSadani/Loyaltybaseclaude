@@ -27,6 +27,7 @@ import {
 import type { FundResult } from '@/lib/fund';
 import { CampaignTabs, ProblemList, SuccessNote, WarningList } from '../../campaigns/_components/setup-ui';
 import { useRefreshScratchMe } from '@/lib/scratch/me';
+import { outletIdLabel } from '@/lib/scratch/outlet-id';
 
 type Outcome = { problems: string[]; warnings: string[]; note: string | null };
 const EMPTY: Outcome = { problems: [], warnings: [], note: null };
@@ -39,7 +40,7 @@ function outcomeOf(r: FundResult<ClubSaveResult | { deleted: true; id: string }>
   if (d.outletsOverCap?.length) {
     warnings.push(
       `${d.outletsOverCap.length} ${d.outletsOverCap.length === 1 ? 'outlet already holds' : 'outlets already hold'} more cards than the new cap and will get no more: ${d.outletsOverCap
-        .map((o) => `${o.outletCode} (${o.cardsIssued})`)
+        .map((o) => `${outletIdLabel(o.outletCode)} (${o.cardsIssued})`)
         .join(', ')}.`,
     );
   }

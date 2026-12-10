@@ -27,6 +27,7 @@ const mockPrisma = {
   outletTarget: { findMany: jest.fn() },
   outletSalesRecord: { findMany: jest.fn() },
   redemptionOrder: { findMany: jest.fn(), groupBy: jest.fn() },
+  walletTransaction: { findMany: jest.fn() },
 };
 const mockTenant = { resolveClient: jest.fn() };
 const mockTenantSettings = { getConversionRate: jest.fn() };
@@ -61,6 +62,7 @@ describe('ProgramHealthDashboardService — dashboard month', () => {
     mockPrisma.outletSalesRecord.findMany.mockResolvedValue([]);
     mockPrisma.redemptionOrder.findMany.mockResolvedValue([]);
     mockPrisma.redemptionOrder.groupBy.mockResolvedValue([]);
+    mockPrisma.walletTransaction.findMany.mockResolvedValue([]);
   });
 
   it('a picked month: issued / redeemed / expired, targets and redemptions use that IST month', async () => {
@@ -73,6 +75,8 @@ describe('ProgramHealthDashboardService — dashboard month', () => {
     expect(mockPrisma.outletSalesRecord.findMany.mock.calls[0][0].where).toEqual({ clientId: 'deoleo', month: m });
     expect(mockPrisma.redemptionOrder.findMany.mock.calls[0][0].where.createdAt).toEqual(range);
     expect(mockPrisma.redemptionOrder.groupBy.mock.calls[0][0].where.createdAt).toEqual(range);
+    // Redemption refunds: read from the month start onward (a refund follows its deduction); attributed by DEDUCTION month.
+    expect(mockPrisma.walletTransaction.findMany.mock.calls[0][0].where.createdAt).toEqual({ gte: start });
     expect(res.scope.period).toBe(m);
     expect(res.monthFilter).toEqual({ month: m, currentMonth: istMonthKey(new Date()) });
     expect(res.pointsEconomy.period).toBe(m);

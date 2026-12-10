@@ -270,7 +270,8 @@ function Details({ view }: { view: PublicView }) {
     ...(view.outletName ? ([['Outlet name', view.outletName]] as [string, string][]) : []),
     ['Mobile number', view.maskedMobile],
     ['Cases bought', view.casesBought],
-    ['Club', view.club],
+    // "Hide the tier from reps and outlets" (owner 2026-12-07): no Club row when the server leaves it out.
+    ...(view.club ? ([['Club', view.club]] as [string, string][]) : []),
     ['Scratch cards', String(view.cardCount)],
   ];
   return (

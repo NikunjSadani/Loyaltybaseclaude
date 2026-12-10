@@ -8,20 +8,24 @@
  *  - Unclaimed = the outlet has not finished: LINK_SENT / OPENED / UPI_CAPTURED (design §5.2). A partly scratched
  *    redemption (SCRATCHING) is NOT unclaimed — the outlet has the link and is using it.
  *  - Delivery per channel is the reports `deliveryOf` (effective status incl. NEVER_SENT, "Not delivered: …",
- *    NO_REPORT after 24 h, delivery not tracked). A channel with NO link message at all is shown as never sent —
- *    nothing is silently blank.
+ *    NO_REPORT after 24 h, delivery not tracked). A channel with NO message for the current link says so — nothing
+ *    is silently blank. HO / Gifsy / MIS only: SALES files carry NO delivery columns (owner 2026-12-07 — "we dont
+ *    need to show whatsapp and sms delivery status to the sales team"); the reports `toRow` gives them `delivery: null`.
  *  - The status WORDS mirror platform/src/lib/scratch/redeem.ts STATUS_LABEL (the screens) so the server-built Excel
  *    reads exactly like the screen. Keep the two in step.
  */
 import { managerChainOf, type SalesUserEdge } from '../../sales/sales-hierarchy-access.helper';
 import { rungDisplayLabel } from '../../common/hierarchy-labels';
 import type { DeliveryOut } from './reports.rules';
+import { outletIdDisplay } from '../outlets/outlet-mapping';
 
 /** Outlet progress values that count as "unclaimed" (design §5.2 B4). */
 export const UNCLAIMED_PROGRESS = ['LINK_SENT', 'OPENED', 'UPI_CAPTURED'] as const;
 
 export const HIDDEN_AMOUNT_TEXT = 'Hidden until scratched';
-export const NO_MESSAGE_TEXT = 'Never sent — no link message on record for this channel';
+/** A link Gifsy handed over by hand ("Get link") — no message carries it; not a delivery problem (audit 2026-12-08). */
+export const HANDED_OVER_TEXT = 'Link handed over by Gifsy (no message with the current link)';
+export const NO_MESSAGE_TEXT = 'No message with the current link on this channel (never sent, or the link was re-sent on the other channel only)';
 
 /**
  * The `progress` filter for the unclaimed list: default = all three; a caller-supplied list must stay inside the
@@ -59,16 +63,19 @@ export function humanEnum(code: string | null | undefined): string {
 }
 
 /** One channel's delivery cell: "Delivered", "Failed — Not delivered: Number blocked", or the never-sent text. */
-export function deliveryText(d: Pick<DeliveryOut, 'status' | 'error'> | undefined): string {
-  if (!d) return NO_MESSAGE_TEXT;
+export function deliveryText(d: Pick<DeliveryOut, 'status' | 'error'> | undefined, handedOver = false): string {
+  if (!d) return handedOver ? HANDED_OVER_TEXT : NO_MESSAGE_TEXT;
   const label = STATUS_TEXT[d.status] ?? humanEnum(d.status);
   return d.error && ['FAILED', 'NOT_CONFIGURED', 'INVALID_RECIPIENT', 'NO_REPORT', 'NEVER_SENT'].includes(d.status) ? `${label} — ${d.error}` : label;
 }
 
-/** true = the outlet may not have the current link on some channel (a problem, or no message at all on a channel). */
+/**
+ * true = the current link reached the outlet on NO channel (owner 2026-12-07): every channel that carried it has a
+ * problem, or none carried it. Reached on WhatsApp OR SMS ⇒ fine — a channel skipped on purpose by a single-channel
+ * resend is not a problem. Same rule as the server filter (`linkNotReachedIds`).
+ */
 export function unclaimedDeliveryProblem(delivery: Pick<DeliveryOut, 'channel' | 'problem'>[]): boolean {
-  if (delivery.some((d) => d.problem)) return true;
-  return !(['WHATSAPP', 'SMS'] as const).every((ch) => delivery.some((d) => d.channel === ch));
+  return !delivery.some((d) => !d.problem);
 }
 
 const PROGRESS_TEXT: Record<string, string> = {
@@ -148,7 +155,8 @@ export interface SheetRedemption {
   outletName: string | null;
   inList: boolean;
   outletMobile: string;
-  club: { name: string };
+  /** null when the tier is hidden from the reader (SALES_ISR — who can never download these files anyway). */
+  club: { name: string } | null;
   cardCount: number;
   casesBefore: string;
   casesAfter: string;
@@ -162,8 +170,19 @@ export interface SheetRedemption {
   redeemedBy: { name: string; employeeCode: string; levelCode: string | null; removed: boolean };
   managers: string;
   cards: Array<{ id: string; cardNumber: string; slot: number | null; revealedAt: Date | null; amountPaise: string | null; amountHidden: boolean; approvalStatus: string | null; payoutStatus: string }>;
-  delivery: Pick<DeliveryOut, 'channel' | 'status' | 'error'>[];
+  /** null for SALES — their files carry no delivery columns. */
+  delivery: Pick<DeliveryOut, 'channel' | 'status' | 'error'>[] | null;
+  /** The current link was handed over by Gifsy ("Get link") — no message carries it. */
+  linkHandedOver?: boolean;
+  /** "Outlet beats + ISR mapping" switch ON only (toRow sets them); absent otherwise. */
+  beatName?: string | null;
+  mappedIsr?: string | null;
 }
+
+/** Switch ON only: two columns right after "Outlet name" (owner 2026-12-08). Off ⇒ the file is exactly as before. */
+export const MAPPING_HEADERS = ['Beat name', 'Mapped ISR'] as const;
+const withMapping = <T>(row: T[], after: number, cells: T[]): T[] => [...row.slice(0, after + 1), ...cells, ...row.slice(after + 1)];
+const mappingCells = (r: SheetRedemption): string[] => [r.beatName ?? '', r.mappedIsr ?? 'Unmapped'];
 
 /** Approval / payout details per card (not money — the amount only ever comes from the masked card). */
 export interface CardExtra {
@@ -224,11 +243,19 @@ export const HISTORY_HEADERS = [
  * Head-office-only columns (audit 2026-12-02): HO's free-text approval remark and the payout failure reason never go
  * into a SALES (ZNM / NSM) file — the columns are left OUT of their file entirely (not blanked).
  */
-export const HISTORY_INTERNAL_ONLY_HEADERS: readonly string[] = ['Approval remark', 'Payout failure reason', '194R (Off-portal payments)'];
+export const HISTORY_INTERNAL_ONLY_HEADERS: readonly string[] = [
+  'Approval remark',
+  'Payout failure reason',
+  '194R (Off-portal payments)',
+  // WhatsApp / SMS delivery — head office, Gifsy and MIS only (owner 2026-12-07).
+  'WhatsApp link',
+  'SMS link',
+];
 
-/** The header list for this reader: SALES files leave out HISTORY_INTERNAL_ONLY_HEADERS. */
-export function historyHeadersFor(internal: boolean): string[] {
-  return HISTORY_HEADERS.filter((h) => internal || !HISTORY_INTERNAL_ONLY_HEADERS.includes(h));
+/** The header list for this reader: SALES files leave out HISTORY_INTERNAL_ONLY_HEADERS; `mapping` adds Beat / ISR. */
+export function historyHeadersFor(internal: boolean, mapping = false): string[] {
+  const hs = HISTORY_HEADERS.filter((h) => internal || !HISTORY_INTERNAL_ONLY_HEADERS.includes(h));
+  return mapping ? withMapping(hs, hs.indexOf('Outlet name'), [...MAPPING_HEADERS]) : hs;
 }
 
 const HIDDEN_INDEXES = HISTORY_HEADERS.map((h, i) => (HISTORY_INTERNAL_ONLY_HEADERS.includes(h) ? i : -1)).filter((i) => i >= 0);
@@ -241,15 +268,19 @@ export function historyRows(
   clientId: string,
   r: SheetRedemption,
   extras: ReadonlyMap<string, CardExtra>,
-  opts: { internal: boolean } = { internal: true },
+  opts: { internal: boolean; mapping?: boolean } = { internal: true },
 ): Array<Array<string | number>> {
   const full = historyRowsAll(clientId, r, extras);
-  return opts.internal ? full : full.map((row) => row.filter((_, i) => !HIDDEN_INDEXES.includes(i)));
+  const rows = opts.internal ? full : full.map((row) => row.filter((_, i) => !HIDDEN_INDEXES.includes(i)));
+  if (!opts.mapping) return rows;
+  const at = historyHeadersFor(opts.internal).indexOf('Outlet name');
+  return rows.map((row) => withMapping<string | number>(row, at, mappingCells(r)));
 }
 
 function historyRowsAll(clientId: string, r: SheetRedemption, extras: ReadonlyMap<string, CardExtra>): Array<Array<string | number>> {
-  const wa = r.delivery.find((d) => d.channel === 'WHATSAPP');
-  const sms = r.delivery.find((d) => d.channel === 'SMS');
+  // SALES rows (delivery null) drop these cells via HISTORY_INTERNAL_ONLY_HEADERS — never a delivery word in their file.
+  const wa = r.delivery?.find((d) => d.channel === 'WHATSAPP');
+  const sms = r.delivery?.find((d) => d.channel === 'SMS');
   const cards = r.cards.length ? r.cards : [null];
   return cards.map((c) => {
     const x = c ? extras.get(c.id) : undefined;
@@ -259,11 +290,11 @@ function historyRowsAll(clientId: string, r: SheetRedemption, extras: ReadonlyMa
       c?.slot ?? '',
       r.ref,
       istText(r.createdAt),
-      r.outletCode,
+      outletIdDisplay(r.outletCode),
       r.outletName ?? '',
       r.inList ? 'Yes' : 'NOT IN LIST',
       r.outletMobile,
-      r.club.name,
+      r.club?.name ?? '',
       r.casesBefore,
       r.casesAfter,
       `${r.redeemedBy.name}${r.redeemedBy.removed ? ' (removed)' : ''}`,
@@ -283,8 +314,8 @@ function historyRowsAll(clientId: string, r: SheetRedemption, extras: ReadonlyMa
       istDateOnlyText(x?.paidAt),
       x?.payoutFailureReason ?? '',
       c ? (x?.tds194R ?? '') : '',
-      deliveryText(wa),
-      deliveryText(sms),
+      deliveryText(wa, r.linkHandedOver),
+      deliveryText(sms, r.linkHandedOver),
       r.linkSendCount,
       istText(r.linkIssuedAt),
     ];
@@ -316,17 +347,26 @@ export const UNCLAIMED_HEADERS = [
   'Zone',
 ] as const;
 
-export function unclaimedRow(clientId: string, r: SheetRedemption, now: number): Record<string, string | number> {
-  const wa = r.delivery.find((d) => d.channel === 'WHATSAPP');
-  const sms = r.delivery.find((d) => d.channel === 'SMS');
+/** Unclaimed delivery columns — head office, Gifsy and MIS only (owner 2026-12-07). */
+export const UNCLAIMED_DELIVERY_HEADERS: readonly string[] = ['WhatsApp link', 'SMS link'];
+
+/** The unclaimed header list for this reader: SALES files leave out the delivery columns. */
+export function unclaimedHeadersFor(internal: boolean): string[] {
+  return UNCLAIMED_HEADERS.filter((h) => internal || !UNCLAIMED_DELIVERY_HEADERS.includes(h));
+}
+
+/** One unclaimed row; `internal` = HO / Gifsy / MIS (SALES rows have no delivery columns at all). */
+export function unclaimedRow(clientId: string, r: SheetRedemption, now: number, opts: { internal: boolean } = { internal: true }): Record<string, string | number> {
+  const wa = r.delivery?.find((d) => d.channel === 'WHATSAPP');
+  const sms = r.delivery?.find((d) => d.channel === 'SMS');
   const cells: Array<string | number> = [
     r.ref,
     istText(r.createdAt),
-    r.outletCode,
+    outletIdDisplay(r.outletCode),
     r.outletName ?? '',
     r.inList ? 'Yes' : 'NOT IN LIST',
     r.outletMobile,
-    r.club.name,
+    r.club?.name ?? '',
     r.cardCount,
     progressText(r.outletProgress),
     r.firstOpenedAt ? istText(r.firstOpenedAt) : 'Not opened',
@@ -335,13 +375,15 @@ export function unclaimedRow(clientId: string, r: SheetRedemption, now: number):
     // Days the outlet has been waiting since the redemption — a resend does NOT reset it (the last-sent date is beside it).
     daysSince(r.createdAt, now),
     r.linkSendCount,
-    deliveryText(wa),
-    deliveryText(sms),
+    deliveryText(wa, r.linkHandedOver),
+    deliveryText(sms, r.linkHandedOver),
     `${r.redeemedBy.name}${r.redeemedBy.removed ? ' (removed)' : ''}`,
     r.redeemedBy.employeeCode,
     levelText(clientId, r.redeemedBy.levelCode),
     r.managers,
     r.zoneLabel,
   ];
-  return Object.fromEntries(UNCLAIMED_HEADERS.map((h, i) => [h, cells[i]]));
+  return Object.fromEntries(
+    UNCLAIMED_HEADERS.map((h, i) => [h, cells[i]] as const).filter(([h]) => opts.internal || !UNCLAIMED_DELIVERY_HEADERS.includes(h)),
+  );
 }

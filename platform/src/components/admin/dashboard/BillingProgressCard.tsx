@@ -38,6 +38,7 @@ import { usePermissions } from '@/lib/use-permissions';
 import {
   TVS_REPORT_URL, canDownloadTargetVsSales, describeTvsFilters, isTvsBucketKey, tvsQueryString,
 } from '@/lib/target-vs-sales';
+import { kycScopeNoteText } from '@/lib/overview-kyc-scope';
 
 /** Backend: BILLING_PROGRESS_OUTLETS_KIND_ID (api/src/exports/kinds/batch2/billing-progress.kind.ts). */
 export const BILLING_PROGRESS_EXPORT_KIND = 'billing-progress-outlets';
@@ -76,8 +77,12 @@ export interface BillingProgressData {
   paceAsOf?: string | null;
   /** Past month whose data reaches its last day ("missed target"); false = data stops early. */
   fullMonth?: boolean;
-  /** Outlets with a positive target (KYC-pending included). */
+  /** Outlets with a positive target — approved-KYC outlets only (owner 2026-12-09). */
   outletsInScope: number;
+  /** Live outlets in the filters left out because their KYC is not approved (older API: absent). */
+  outletsKycNotApproved?: number;
+  /** 'APPROVED' = approved-KYC outlets only. Absent (older API) → the card never claims approved-only. */
+  kycScope?: 'APPROVED' | 'ALL';
   outletsWithoutTarget: number;
   outletsNotCovered?: number;
   targetsOutsideRoster?: number;
@@ -104,7 +109,14 @@ export interface BillingOutletRow {
   note?: string | null;
 }
 
-interface BillingOutletsPage { rows: BillingOutletRow[]; total: number; page: number; pageSize: number }
+interface BillingOutletsPage {
+  rows: BillingOutletRow[];
+  total: number;
+  page: number;
+  pageSize: number;
+  /** Outlets with KYC not yet approved that would have been in THIS list (older API: absent). */
+  kycNotApprovedInList?: number;
+}
 
 interface Filters { month: string; program: string; outletType: string; managerId: string }
 
@@ -255,6 +267,8 @@ export function TargetVsSalesDownload({
       outletType: filters.outletType,
       managerId: filters.managerId,
       bucket: bucket?.key ?? null,
+      // Launched from the Overview → the same approved-KYC outlets as the card (the Reports page omits it).
+      kycScope: 'APPROVED',
     });
     void run(`${TVS_REPORT_URL}?${qs}`, {
       fallbackFileName: `target-vs-sales-${filters.month}-to-${filters.month}${bucket ? `-${bucket.key.toLowerCase().replace(/_/g, '-')}` : ''}.xlsx`,
@@ -598,6 +612,9 @@ function BillingBody({
   const outsideRoster = data.targetsOutsideRoster ?? 0;
 
   const linkCls = 'text-left text-xs text-gray-600 underline decoration-dotted underline-offset-2 hover:text-gray-900 disabled:opacity-60';
+  // Only claim approved-only when the API says so (an older API without kycScope counts every live outlet).
+  const approvedOnly = data.kycScope === 'APPROVED';
+  const activeWord = approvedOnly ? 'active approved' : 'active';
   const noTargetLabel = `No ${kpiLabel} target`;
   const noTargetLine = data.outletsWithoutTarget > 0 ? (
     <button
@@ -607,11 +624,11 @@ function BillingBody({
       data-testid="billing-no-target"
       className={linkCls}
     >
-      {fmtInt(data.outletsWithoutTarget)} active {plural(data.outletsWithoutTarget, 'outlet has', 'outlets have')} no {kpiLabel} target this month
+      {fmtInt(data.outletsWithoutTarget)} {activeWord} {plural(data.outletsWithoutTarget, 'outlet has', 'outlets have')} no {kpiLabel} target this month
     </button>
   ) : (
     <p className="text-xs text-gray-500" data-testid="billing-no-target">
-      Every active outlet has a {kpiLabel} target this month
+      Every {activeWord} outlet has a {kpiLabel} target this month
     </p>
   );
   const notCoveredLine = notCovered > 0 ? (
@@ -632,9 +649,10 @@ function BillingBody({
       {filtered ? ' (tenant-wide)' : ''}
     </p>
   ) : null;
-  const kycNote = (
-    <p className="text-[11px] text-gray-500" data-testid="billing-kyc-note">Includes outlets whose KYC is still pending.</p>
-  );
+  const kycNote = approvedOnly ? (
+    <p className="text-[11px] text-amber-700" data-testid="billing-kyc-note">{kycScopeNoteText(data.outletsKycNotApproved)}</p>
+  ) : null;
+
   const sideLines = (
     <div className="flex flex-col items-start gap-1">
       {noTargetLine}
@@ -657,7 +675,9 @@ function BillingBody({
     return (
       <div className="space-y-3" data-testid="billing-progress-empty">
         <p className="py-6 text-center text-sm text-gray-500">
-          No outlets have a {kpiLabel} target for {monthLabel} with these filters.
+          {approvedOnly
+            ? `No outlets with approved KYC have a ${kpiLabel} target for ${monthLabel} with these filters.`
+            : `No outlets have a ${kpiLabel} target for ${monthLabel} with these filters.`}
         </p>
         {sideLines}
       </div>
@@ -927,6 +947,14 @@ function BillingDrillDown({
               {loading && !result
                 ? 'Loading outlets…'
                 : `Showing ${fmtInt(from)}–${fmtInt(to)} of ${fmtInt(result?.total ?? total)} ${plural(result?.total ?? total, 'outlet', 'outlets')}`}
+            </p>
+          )}
+          {!error && typeof result?.kycNotApprovedInList === 'number' && (
+            <p className="w-full text-[11px] text-amber-700" data-testid="billing-drilldown-kyc-note">
+              Approved-KYC outlets only
+              {result.kycNotApprovedInList > 0
+                ? ` · ${fmtInt(result.kycNotApprovedInList)} ${plural(result.kycNotApprovedInList, 'outlet', 'outlets')} with KYC not yet approved would have been in this list and ${result.kycNotApprovedInList === 1 ? 'is' : 'are'} not shown`
+                : ''}
             </p>
           )}
           <button

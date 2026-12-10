@@ -46,8 +46,17 @@ const MOCK_CATALOG = {
         { key: 'finance:adjust', reserved: true },
       ],
     },
+    {
+      key: 'REWARDS',
+      label: 'Rewards & Redemption',
+      capabilityContext: 'rewards',
+      permissions: [
+        { key: 'rewards:manage_orders', reserved: false },
+        { key: 'rewards:view_voucher_code', reserved: true, label: 'View full voucher codes' },
+      ],
+    },
   ],
-  reserved: ['finance:adjust'],
+  reserved: ['finance:adjust', 'rewards:view_voucher_code'],
 };
 
 const MOCK_ROLES = [
@@ -105,6 +114,18 @@ describe('GR — Gifsy Role Editor', () => {
     expect(await screen.findByText('KYC')).toBeInTheDocument();
     expect(await screen.findByText('Finance')).toBeInTheDocument();
     expect(await screen.findByLabelText('kyc:approve')).toBeInTheDocument();
+  });
+
+  it('GR3b: a labelled permission shows its plain-words label beside the key; reserved → locked until the ack', async () => {
+    stubDefaultFetch();
+    render(<GifsyRolesPage />);
+    await screen.findByText('Operations Manager');
+    fireEvent.click(screen.getByRole('button', { name: /new role/i }));
+    const box = await screen.findByLabelText(/View full voucher codes/);
+    expect(box.closest('label')).toHaveTextContent('View full voucher codes (rewards:view_voucher_code)');
+    expect(box).toBeDisabled();
+    // An unlabelled key still renders as the raw key.
+    expect(await screen.findByLabelText('rewards:manage_orders')).toBeEnabled();
   });
 
   it('GR4: reserved checkbox is disabled until the ack is toggled on', async () => {

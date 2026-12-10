@@ -56,6 +56,7 @@ import type { GifsySettings } from '@/types';
 import { pointsForAmount, type HubbleProductLookup } from '@/lib/hubble-product';
 import { WHOLE_RUPEE_INVALID_MESSAGE, useWholeRupeeField } from '@/lib/whole-rupee-input';
 import { MaskedPin } from '@/components/operator/masked-pin';
+import { MASKED_CODE_HINT, MaskedVoucherCode } from '@/components/operator/voucher-fulfilment-fields';
 import { UploadTruncationNote, TRUNCATION_NEXT } from '@/components/admin/UploadTruncationNote';
 import { FULFILMENT_MAX_ROWS, FulfilmentUploadNotices, type FulfilmentUploadResult } from '@/components/admin/FulfilmentUploadNotices';
 import { formatISTDateTime } from '@/lib/ist-date';
@@ -124,7 +125,11 @@ interface OrderItem {
   voucherPin?: string | null;
   /** Server (fulfilling operator only): a set-once PIN / provider may still be added to the stored code. */
   voucherFillable?: boolean;
-  /** True when the server withheld the code (voucherCode null) — CLIENT_ADMIN / read-only staff. */
+  /**
+   * True when the full code is NOT shown to this viewer: voucherCode null (CLIENT_ADMIN / read-only
+   * staff — "Voucher issued"), or the MASKED code "••••1234" / "••••" (Gifsy staff who manage orders
+   * without the reserved `rewards:view_voucher_code`; the PIN is then "••••"). Display only.
+   */
   voucherCodeMasked?: boolean;
   /** Server indicator that a code is issued, for viewers who don't receive the code itself. */
   voucherIssued?: boolean;
@@ -1731,7 +1736,18 @@ interface TransitionDraft {
 type OrderPatch = Pick<OrderItem, 'id'> &
   Partial<Pick<OrderItem,
     'status' | 'voucherCode' | 'voucherPin' | 'voucherProvider' | 'trackingNumber' | 'trackingUrl' | 'updatedAt'
-    | 'hubbleNeedsReconcile' | 'hubbleReconcileReason' | 'hubbleLatestReason'>>;
+    | 'hubbleNeedsReconcile' | 'hubbleReconcileReason' | 'hubbleLatestReason'
+    | 'voucherCodeMasked' | 'voucherIssued'>>;
+
+/**
+ * The voucher-visibility flags that travel WITH a voucherCode in a response. The server sends them
+ * only when the code is not shown in full (masked / withheld); a response carrying a code but no flag
+ * is a full-access echo — so the row's flags are reset, never left stale from an earlier read.
+ */
+function voucherFlagsFrom(r: { voucherCode?: string | null; voucherCodeMasked?: boolean; voucherIssued?: boolean }): Partial<OrderItem> {
+  if (r.voucherCode === undefined && r.voucherCodeMasked === undefined && r.voucherIssued === undefined) return {};
+  return { voucherCodeMasked: r.voucherCodeMasked ?? undefined, voucherIssued: r.voucherIssued ?? undefined };
+}
 
 /** Human copy for the backend's Hubble reconcile reasons (fallback: the raw code). */
 const HUBBLE_REASON_LABEL: Record<string, string> = {
@@ -2094,7 +2110,21 @@ function OrderRow({
           {/* View-only list (no Action column): the proof-of-delivery toggle sits under the status. */}
           {!canManage && podToggle}
           {/* View-only viewers never receive the code — the server sends only an "issued" flag. */}
-          {hasIssuedVoucher(order.voucherCode) ? (
+          {hasIssuedVoucher(order.voucherCode) && order.voucherCodeMasked ? (
+            // Staff without 'View full voucher codes': the server sent only the last 4 (or all dots).
+            // (The "needs the permission" hint is ONE note above the table + this cell's tooltip.)
+            <>
+              <MaskedVoucherCode
+                code={order.voucherCode!}
+                title={MASKED_CODE_HINT}
+                className="block mt-1 text-[10px] font-mono text-emerald-600"
+                testId="order-voucher-code"
+              />
+              {order.voucherPin && (
+                <span className="block text-[10px] text-emerald-600" data-testid="order-voucher-pin">PIN saved (hidden)</span>
+              )}
+            </>
+          ) : hasIssuedVoucher(order.voucherCode) ? (
             <>
               <span className="block mt-1 text-[10px] font-mono text-emerald-600" data-testid="order-voucher-code">
                 {order.voucherCode}
@@ -2358,7 +2388,13 @@ function OrderRow({
           <td colSpan={canManage ? 9 : 8} className="px-4 py-4 bg-red-50/40">
             <div className="space-y-2 max-w-2xl">
               <p className="text-xs text-gray-700">
-                Record that voucher <span className="font-mono">{order.voucherCode}</span> was cancelled with the vendor.
+                Record that voucher{' '}
+                <span className="font-mono">
+                  {order.voucherCode
+                    ? order.voucherCodeMasked ? <MaskedVoucherCode code={order.voucherCode} /> : order.voucherCode
+                    : `on order ${order.orderNumber ?? order.id.slice(-8)}`}
+                </span>{' '}
+                was cancelled with the vendor.
                 This clears the code so the order can be refunded. It is logged with your reason.
               </p>
               <label className="text-xs font-medium text-gray-700" htmlFor={`vc-reason-${order.id}`}>Reason *</label>
@@ -2416,14 +2452,20 @@ function OrderRow({
                       {/* A stored code is read-only (only "Voucher cancelled with vendor" clears it). */}
                       <span className="text-xs font-medium text-gray-700">Card no. / code</span>
                       <p className="text-sm font-mono text-gray-700 px-3 py-2" data-testid="voucher-code-readonly">
-                        {order.voucherCode}
+                        {order.voucherCodeMasked && order.voucherCode
+                          ? <MaskedVoucherCode code={order.voucherCode} title={MASKED_CODE_HINT} />
+                          : order.voucherCode ?? 'Voucher issued'}
                       </p>
                     </div>
                     {order.voucherPin ? (
                       <div className="space-y-1">
                         <span className="text-xs font-medium text-gray-700">PIN (if the card has one)</span>
                         <p className="text-sm text-gray-700 px-3 py-2">
-                          <MaskedPin pin={order.voucherPin} label="PIN" orderNumber={order.orderNumber} testId="voucher-pin-readonly" />
+                          {order.voucherCodeMasked ? (
+                            <span className="text-gray-600" data-testid="voucher-pin-readonly">Saved (hidden)</span>
+                          ) : (
+                            <MaskedPin pin={order.voucherPin} label="PIN" orderNumber={order.orderNumber} testId="voucher-pin-readonly" />
+                          )}
                         </p>
                       </div>
                     ) : addingPinToStoredCode ? (
@@ -2792,6 +2834,8 @@ function FulfilmentQueue({
     for (const k of ['status', 'voucherCode', 'voucherPin', 'voucherProvider', 'trackingNumber', 'trackingUrl', 'updatedAt', 'hubbleNeedsReconcile', 'hubbleReconcileReason', 'hubbleLatestReason'] as const) {
       if (updated[k] !== undefined) (patch as Record<string, unknown>)[k] = updated[k];
     }
+    // Masked / withheld code flags travel with the code (a masked staff's echo is "••••1234" + masked).
+    Object.assign(patch, voucherFlagsFrom(updated));
     // `voucherFillable` (may the set-once PIN be added?) is SERVER-derived (canFillStoredVoucher)
     // and the transition / PATCH / voucher-cancel responses don't carry it — so the in-place row
     // drops the stale value (PIN box hidden, never a stale "yes") and re-reads it from the server.
@@ -2805,12 +2849,21 @@ function FulfilmentQueue({
     if (leaves) { setTotal((t) => (t == null ? t : Math.max(0, t - 1))); return; }
     const seq = (fillableSeqRef.current[updated.id] ?? 0) + 1;
     fillableSeqRef.current[updated.id] = seq;
-    void apiJson<{ voucherFillable?: boolean; noPod?: boolean } | null>(`/api/admin/gift-orders/${updated.id}`)
+    void apiJson<{
+      voucherFillable?: boolean; noPod?: boolean;
+      voucherCode?: string | null; voucherPin?: string | null; voucherCodeMasked?: boolean; voucherIssued?: boolean;
+    } | null>(`/api/admin/gift-orders/${updated.id}`)
       .then((d) => {
         if (fillableSeqRef.current[updated.id] !== seq) return;
         const reread: Partial<OrderItem> = {};
         if (typeof d?.voucherFillable === 'boolean') reread.voucherFillable = d.voucherFillable;
         if (typeof d?.noPod === 'boolean') reread.noPod = d.noPod;
+        // The re-read carries the code at the caller's access level — take code, PIN and flags TOGETHER.
+        if (d && d.voucherCode !== undefined) {
+          reread.voucherCode = d.voucherCode;
+          reread.voucherPin = d.voucherPin ?? null;
+          Object.assign(reread, voucherFlagsFrom(d));
+        }
         if (!Object.keys(reread).length) return;
         setOrders((prev) => prev.map((o) => (o.id === updated.id ? { ...o, ...reread } : o)));
       })
@@ -3101,6 +3154,12 @@ function FulfilmentQueue({
           )
         ) : (
           <div className="overflow-x-auto">
+            {/* ONE note for the whole queue (not per row) when any code is shown masked to this viewer. */}
+            {orders.some((o) => o.voucherCodeMasked && hasIssuedVoucher(o.voucherCode)) && (
+              <p className="mx-4 mt-3 text-xs text-gray-500" data-testid="orders-voucher-masked-note">
+                Voucher codes show only the last 4 characters. {MASKED_CODE_HINT}.
+              </p>
+            )}
             <table className="w-full text-sm">
               <thead>
                 <tr className="border-b border-gray-100 text-left text-xs text-gray-400">

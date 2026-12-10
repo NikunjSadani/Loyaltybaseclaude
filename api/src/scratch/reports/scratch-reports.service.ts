@@ -43,6 +43,8 @@ import { centsToCases, SCRATCH_NEVER_SENT_AFTER_MS, SCRATCH_STAFF_ROLES, toCents
 import { loadReceiptStates, persistDeliveryFailures, SCRATCH_NO_REPORT_AFTER_MS, ScratchReceiptState } from '../redeem/scratch-delivery-status';
 import { computeRiskFlags, RiskFlag, RiskFlagCode, SELF_DEALING_RULES } from './risk-flags';
 import { ScratchAllocationService } from '../allocation/scratch-allocation.service';
+import { hasActiveApproverGrant } from '../approvals/approver-grant';
+import { hidesTierFor, TIER_HIDDEN_ROLE } from '../tier-visibility';
 import {
   canExport,
   countMessages,
@@ -53,10 +55,15 @@ import {
   ScopeError,
   ScratchViewerKind,
   seesAmounts,
+  seesDelivery,
+  DELIVERY_REFUSED_MESSAGE,
   viewerKindOf,
   waitingOf,
 } from './reports.rules';
 import { SCRATCH_PROGRESS_VALUES, ScratchRedemptionFiltersDto, ScratchRedemptionListQueryDto } from './dto/scratch-reports.dto';
+import { outletMappingEnabledFrom } from '../outlets/outlet-mapping';
+import { dailySeries, dailyWindow, figureReader, personRows, scratchedTotals, topLevelIds, withRates, zoneRows } from './summary-insights';
+import { mappedIsrLabels, mappedIsrText } from '../outlets/isr-labels';
 
 type Db = PrismaService | Prisma.TransactionClient;
 
@@ -88,7 +95,25 @@ export interface ScratchViewer {
     /** live people below me (excl. me). */
     liveBelow: Set<string>;
   };
+  /**
+   * The tier (club) is hidden from this caller — role SALES_ISR on a tenant with "Hide the tier from reps and outlets"
+   * ON (scratch/tier-visibility.ts, owner 2026-12-07). Every reply then leaves the club out. Absent = false.
+   */
+  hideTier?: boolean;
 }
+
+/** One row per removed holder with every club's cards added up and no club left (tier-hidden callers). Pure. */
+export function mergeHolderClubs<R extends { salesUserId: string; count: number; clubId: string; clubName: string }>(rows: R[]): R[] {
+  const by = new Map<string, R>();
+  for (const r of rows) {
+    const prev = by.get(r.salesUserId);
+    by.set(r.salesUserId, prev ? { ...prev, count: prev.count + r.count } : { ...r, clubId: '', clubName: '' });
+  }
+  return [...by.values()];
+}
+
+/** Refusal for a club filter / club-only screen asked by a tier-hidden caller. */
+export const TIER_HIDDEN_REFUSAL = 'Card tiers are not shown on your login — ask your manager.';
 
 export const ROW_SELECT = {
   id: true,
@@ -104,20 +129,30 @@ export const ROW_SELECT = {
   scratchCompletedAt: true,
   linkIssuedAt: true,
   linkSendCount: true,
+  // Only to pick the messages that carried the CURRENT link (deliveryOf / carriesCurrentLink) — never put in a row.
+  linkTokenHash: true,
   zoneKey: true,
   // NB: totalAmountPaise is deliberately NOT selected — totals are rebuilt from the masked cards (D1′).
   redeemedBySalesUser: {
     select: { id: true, employeeCode: true, deletedAt: true, user: { select: { name: true } }, hierarchyLevel: { select: { code: true, name: true } } },
   },
-  outlet: { select: { outletCode: true, name: true, inList: true } },
+  outlet: { select: { outletCode: true, name: true, inList: true, beatName: true, mappedSalesUserId: true } },
   club: { select: { id: true, name: true } },
   cards: { select: { id: true, cardNumber: true, slot: true, amountPaise: true, revealedAt: true, approvalStatus: true, payoutStatus: true } },
   messages: {
-    select: { id: true, kind: true, channel: true, status: true, error: true, createdAt: true, sentAt: true, attemptedAt: true, receiptId: true },
+    // bodyVarsRef: only its linkTokenHash is read (current-link test) — never put in a row.
+    select: { id: true, kind: true, channel: true, status: true, error: true, createdAt: true, sentAt: true, attemptedAt: true, receiptId: true, bodyVarsRef: true },
     orderBy: { createdAt: 'desc' as const },
   },
 } satisfies Prisma.ScratchRedemptionSelect;
-export type RowIn = Prisma.ScratchRedemptionGetPayload<{ select: typeof ROW_SELECT }>;
+export type RowIn = Prisma.ScratchRedemptionGetPayload<{ select: typeof ROW_SELECT }> & {
+  /**
+   * The CURRENT link was handed over by Gifsy ("Get link", a ROTATE link token — no WhatsApp / SMS message carries it).
+   * Set by `receiptsFor` (one batched read per page). Rule (audit 2026-12-08, everywhere): a hand-over is NOT a delivery
+   * problem — Transactions / Unclaimed say "Link handed over by Gifsy", the filters and counters leave it out.
+   */
+  linkHandedOver?: boolean;
+};
 
 const CAMPAIGN_SELECT = { id: true, name: true, code: true, redemptionOn: true, startsAt: true, endsAt: true } as const;
 export type CampaignRow = Prisma.ScratchCampaignGetPayload<{ select: typeof CAMPAIGN_SELECT }>;
@@ -149,6 +184,8 @@ export class ScratchReportsService {
     if (!su) {
       throw new ForbiddenException('Your sales-team profile was not found in this brand — ask your admin to add you to the hierarchy.');
     }
+    const hideTier =
+      user.role === TIER_HIDDEN_ROLE && hidesTierFor(user.role, (await db.client.findUnique({ where: { id: clientId }, select: { features: true } }))?.features);
     const edges = await loadSalesHierarchy(db, clientId);
     const team = descendantSalesUserIds(su.id, edges, { includeDeleted: true });
     const liveBelow = descendantSalesUserIds(su.id, edges);
@@ -168,6 +205,7 @@ export class ScratchReportsService {
         team,
         liveBelow,
       },
+      hideTier,
     };
   }
 
@@ -206,6 +244,8 @@ export class ScratchReportsService {
       : [];
     const heldOf = (campaignId: string, clubId: string) => held.find((h) => h.campaignId === campaignId && h.clubId === clubId)?._count._all ?? 0;
     const hasTeam = v.sales ? v.sales.team.size > 1 : false;
+    // Owner 2026-12-07: an MIS user head office allowed to approve also gets Approvals (the same check the approvals API makes).
+    const canApprove = v.kind === 'MIS' ? await hasActiveApproverGrant(this.prisma, v.clientId, v.userId) : false;
     return {
       role: v.role,
       kind: v.kind,
@@ -223,7 +263,10 @@ export class ScratchReportsService {
             teamSize: v.sales.liveBelow.size,
           }
         : null,
-      nav: navFor(v.kind, { hasTeam, canExport: canExport(v.kind, v.sales?.levelCode) }),
+      // Tier hidden (SALES_ISR + switch ON): no Allocate / Card history — both are built on clubs.
+      nav: { ...navFor(v.kind, { hasTeam, canExport: canExport(v.kind, v.sales?.levelCode), canApprove }), ...(v.hideTier ? { allocate: false, cardHistory: false } : {}) },
+      /** true ⇒ every campaign's `clubs` is empty and no club appears anywhere for this caller (owner 2026-12-07). */
+      tierHidden: v.hideTier === true,
       campaigns: campaigns.map((c) => ({
         id: c.id,
         name: c.name,
@@ -231,7 +274,8 @@ export class ScratchReportsService {
         startsAt: c.startsAt,
         endsAt: c.endsAt,
         ...ScratchReportsService.liveOf(campaignLiveState(c, features)),
-        clubs: c.clubs.map((k) => ({ id: k.id, name: k.name, sortOrder: k.sortOrder, ...(v.sales ? { held: heldOf(c.id, k.id) } : {}) })),
+        clubs: v.hideTier ? [] : c.clubs.map((k) => ({ id: k.id, name: k.name, sortOrder: k.sortOrder, ...(v.sales ? { held: heldOf(c.id, k.id) } : {}) })),
+        ...(v.sales ? { cardsInHand: c.clubs.reduce((n, k) => n + heldOf(c.id, k.id), 0) } : {}),
       })),
     };
   }
@@ -286,10 +330,13 @@ export class ScratchReportsService {
   }
 
   /**
-   * `missingLinkIsProblem` (the unclaimed list, audit 2026-12-02): a channel with NO link message at all also counts as
-   * "not delivered" — the same rule as the red rows there (history.rules `unclaimedDeliveryProblem`).
+   * `linkNotReached` (the unclaimed list — owner 2026-12-07): "link not delivered" = NO channel carried the current
+   * link successfully (a redemption reached on WhatsApp OR SMS is fine; a channel skipped on purpose by a
+   * single-channel resend is not a problem) — the same rule as the rows there (history.rules
+   * `unclaimedDeliveryProblem`). Without it (Transactions): any channel of the current link with a problem.
+   * `delivery=problem` is refused for SALES (owner 2026-12-07: no delivery status for the sales team).
    */
-  async where(v: ScratchViewer, campaignId: string, q: ScratchRedemptionFiltersDto, opts: { missingLinkIsProblem?: boolean } = {}) {
+  async where(v: ScratchViewer, campaignId: string, q: ScratchRedemptionFiltersDto, opts: { linkNotReached?: boolean } = {}) {
     const { scope, salesUserIds } = this.scope(v, q.scope);
     // Loaded here only for the `flagged` filter; otherwise the list / export load it for their own rows (riskFor).
     const risk = v.kind !== 'SALES' && q.flagged === 'true' ? await this.riskMap(v.clientId, campaignId) : null;
@@ -307,7 +354,10 @@ export class ScratchReportsService {
       if (bad.length) throw new BadRequestException(`Unknown progress value(s): ${bad.join(', ')}.`);
       and.push({ outletProgress: { in: list as ScratchOutletProgress[] } });
     }
-    if (q.clubId) and.push({ clubId: q.clubId });
+    if (q.clubId) {
+      if (v.hideTier) throw new ForbiddenException(TIER_HIDDEN_REFUSAL);
+      and.push({ clubId: q.clubId });
+    }
     const range = istDayRangeFilter(q.from, q.to);
     if (range) and.push({ createdAt: range });
     const text = q.q?.trim();
@@ -321,7 +371,12 @@ export class ScratchReportsService {
       });
     }
     if (q.inList) and.push({ outlet: { inList: q.inList === 'true' } });
-    if (q.delivery === 'problem') and.push({ id: { in: await this.problemRedemptionIds(v.clientId, campaignId, opts.missingLinkIsProblem === true) } });
+    if (q.delivery === 'problem') {
+      if (!seesDelivery(v.kind)) throw new ForbiddenException(DELIVERY_REFUSED_MESSAGE);
+      and.push({
+        id: { in: opts.linkNotReached ? await this.linkNotReachedIds(v.clientId, campaignId) : await this.problemRedemptionIds(v.clientId, campaignId) },
+      });
+    }
     if (q.flagged === 'true') {
       if (!risk) throw new ForbiddenException('Flagged redemptions are shown to head office, Gifsy and MIS only.');
       and.push({ id: { in: [...risk.keys()] } });
@@ -332,10 +387,10 @@ export class ScratchReportsService {
   /**
    * Redemptions whose CURRENT link failed, was never sent, was accepted but reported NOT delivered (delivery receipt
    * FAILED — or already persisted as FAILED on the scratch row, §10A), or has had NO delivery report for 24 h on a
-   * channel (latest LINK/LINK_RESEND per channel). Same rules as reports.rules `deliveryOf`. Receipt joined
-   * tenant-scoped.
+   * channel (latest LINK/LINK_RESEND per channel that carried the CURRENT link — its bodyVarsRef.linkTokenHash is the
+   * redemption's linkTokenHash). Same rules as reports.rules `deliveryOf`. Receipt joined tenant-scoped.
    */
-  private async problemRedemptionIds(clientId: string, campaignId: string, missingLinkIsProblem = false): Promise<string[]> {
+  private async problemRedemptionIds(clientId: string, campaignId: string): Promise<string[]> {
     const now = Date.now();
     const cutoff = new Date(now - SCRATCH_NEVER_SENT_AFTER_MS);
     const noReportCutoff = new Date(now - SCRATCH_NO_REPORT_AFTER_MS);
@@ -344,29 +399,51 @@ export class ScratchReportsService {
         SELECT DISTINCT ON (m."redemptionId", m.channel) m."redemptionId", m.status::text AS status, m."createdAt",
           COALESCE(m."sentAt", m."createdAt") AS "sentOrCreatedAt", d.status::text AS "receiptStatus"
         FROM scratch_messages m
+        JOIN scratch_redemptions r ON r.id = m."redemptionId" AND r."clientId" = ${clientId}
         LEFT JOIN message_delivery_receipts d ON d.id = m."receiptId" AND d."clientId" = ${clientId}
         WHERE m."clientId" = ${clientId} AND m."campaignId" = ${campaignId} AND m."redemptionId" IS NOT NULL
           AND m.kind::text IN ('LINK', 'LINK_RESEND')
+          AND m."bodyVarsRef"->>'linkTokenHash' = r."linkTokenHash"
         ORDER BY m."redemptionId", m.channel, m."createdAt" DESC
       ) t
       WHERE t.status IN ('FAILED', 'NOT_CONFIGURED', 'INVALID_RECIPIENT') OR (t.status = 'QUEUED' AND t."createdAt" < ${cutoff})
         OR (t.status = 'SENT' AND t."receiptStatus" = 'FAILED')
         OR (t.status = 'SENT' AND t."receiptStatus" IN ('QUEUED', 'SENT') AND t."sentOrCreatedAt" <= ${noReportCutoff})`;
-    const ids = new Set(rows.map((r) => r.id));
-    if (missingLinkIsProblem) {
-      // A redemption with no LINK / LINK_RESEND message on WhatsApp or on SMS (shown as "never sent" on that channel).
-      const missing = await this.prisma.$queryRaw<{ id: string }[]>`
-        SELECT r.id FROM scratch_redemptions r
-        WHERE r."clientId" = ${clientId} AND r."campaignId" = ${campaignId}
-          AND (
-            NOT EXISTS (SELECT 1 FROM scratch_messages m WHERE m."clientId" = ${clientId} AND m."redemptionId" = r.id
-                          AND m.channel::text = 'WHATSAPP' AND m.kind::text IN ('LINK', 'LINK_RESEND'))
-            OR NOT EXISTS (SELECT 1 FROM scratch_messages m WHERE m."clientId" = ${clientId} AND m."redemptionId" = r.id
-                          AND m.channel::text = 'SMS' AND m.kind::text IN ('LINK', 'LINK_RESEND'))
-          )`;
-      for (const m of missing) ids.add(m.id);
-    }
-    return [...ids];
+    return [...new Set(rows.map((r) => r.id))];
+  }
+
+  /**
+   * Unclaimed "link not delivered" (owner 2026-12-07): redemptions where NO channel's latest current-link message is
+   * fine — i.e. every channel that carried the current link has a problem (same conditions as problemRedemptionIds),
+   * or no channel carried it at all (never sent / Gifsy hand-over). Reached on WhatsApp OR SMS ⇒ not listed.
+   */
+  private async linkNotReachedIds(clientId: string, campaignId: string): Promise<string[]> {
+    const now = Date.now();
+    const cutoff = new Date(now - SCRATCH_NEVER_SENT_AFTER_MS);
+    const noReportCutoff = new Date(now - SCRATCH_NO_REPORT_AFTER_MS);
+    const rows = await this.prisma.$queryRaw<{ id: string }[]>`
+      SELECT r.id FROM scratch_redemptions r
+      WHERE r."clientId" = ${clientId} AND r."campaignId" = ${campaignId}
+        -- a link Gifsy handed over by hand ("Get link") is not a delivery problem (audit 2026-12-08)
+        AND NOT EXISTS (SELECT 1 FROM scratch_link_tokens h WHERE h."clientId" = ${clientId} AND h.hash = r."linkTokenHash" AND h.source = 'ROTATE')
+        AND NOT EXISTS (
+          SELECT 1 FROM (
+            SELECT DISTINCT ON (m.channel) m.status::text AS status, m."createdAt",
+              COALESCE(m."sentAt", m."createdAt") AS "sentOrCreatedAt", d.status::text AS "receiptStatus"
+            FROM scratch_messages m
+            LEFT JOIN message_delivery_receipts d ON d.id = m."receiptId" AND d."clientId" = ${clientId}
+            WHERE m."clientId" = ${clientId} AND m."redemptionId" = r.id
+              AND m.kind::text IN ('LINK', 'LINK_RESEND')
+              AND m."bodyVarsRef"->>'linkTokenHash' = r."linkTokenHash"
+            ORDER BY m.channel, m."createdAt" DESC
+          ) t
+          WHERE NOT COALESCE(
+            t.status IN ('FAILED', 'NOT_CONFIGURED', 'INVALID_RECIPIENT') OR (t.status = 'QUEUED' AND t."createdAt" < ${cutoff})
+              OR (t.status = 'SENT' AND t."receiptStatus" = 'FAILED')
+              OR (t.status = 'SENT' AND t."receiptStatus" IN ('QUEUED', 'SENT') AND t."sentOrCreatedAt" <= ${noReportCutoff}),
+            false)
+        )`;
+    return rows.map((r) => r.id);
   }
 
   /** Flags for these rows: null for SALES (never shown); reuse the campaign-wide map when the filter already loaded it. */
@@ -384,6 +461,13 @@ export class ScratchReportsService {
    * receipt either way, so it is identical whether or not the write lands.
    */
   async receiptsFor(clientId: string, rows: RowIn[]): Promise<Map<string, ScratchReceiptState>> {
+    // Also marks rows whose current link Gifsy handed over by hand (no message carries it) — see RowIn.linkHandedOver.
+    const hashes = rows.map((r) => r.linkTokenHash).filter(Boolean);
+    if (hashes.length) {
+      const rotated = await this.prisma.scratchLinkToken.findMany({ where: { clientId, hash: { in: hashes }, source: 'ROTATE' }, select: { hash: true } });
+      const set = new Set(rotated.map((t) => t.hash));
+      for (const r of rows) r.linkHandedOver = set.has(r.linkTokenHash);
+    }
     const messages = rows.flatMap((r) => r.messages);
     const receipts = await loadReceiptStates(this.prisma, clientId, messages.map((m) => m.receiptId));
     await persistDeliveryFailures(this.prisma, clientId, messages, receipts);
@@ -397,9 +481,12 @@ export class ScratchReportsService {
     now: number,
     risk: Map<string, RiskFlag[]> | null,
     receipts: Map<string, ScratchReceiptState>,
+    /** "Outlet beats + ISR mapping" ON: mapped-ISR labels (mappedIsrLabels) ⇒ the row gets beatName + mappedIsr. Off: null. */
+    isrLabels: ReadonlyMap<string, string> | null = null,
   ) {
     const masked = maskCards(r.cards, seesAmounts(v.kind));
-    const delivery = deliveryOf(r.messages, now, receipts);
+    // SALES never get delivery (owner 2026-12-07) — null, like `flags`; HO / Gifsy / MIS get it per channel.
+    const delivery = seesDelivery(v.kind) ? deliveryOf(r.messages, now, receipts, r.linkTokenHash) : null;
     let resendBlockedReason: string | null = null;
     if (v.kind === 'MIS') resendBlockedReason = 'View only — MIS users cannot send links.';
     else if (r.outletProgress === 'SCRATCHED') resendBlockedReason = 'The outlet has scratched every card — no new link is needed.';
@@ -415,7 +502,8 @@ export class ScratchReportsService {
       // Owner decision 2026-11-30 (plan §2): staff screens + exports show the outlet mobile IN FULL to every staff
       // role. (The PUBLIC outlet page keeps masking — that is a different path.)
       outletMobile: r.outletMobile,
-      club: r.club,
+      /** null when the tier is hidden from this caller (owner 2026-12-07). */
+      club: v.hideTier ? null : r.club,
       cardCount: r.cardCount,
       casesBefore: centsToCases(toCents(r.casesBefore)),
       casesAfter: centsToCases(toCents(r.casesAfter)),
@@ -437,13 +525,23 @@ export class ScratchReportsService {
       totalAmountPaise: masked.totalAmountPaise,
       revealedAmountPaise: masked.revealedAmountPaise,
       delivery,
-      deliveryProblem: delivery.some((d) => d.problem),
+      deliveryProblem: delivery ? delivery.some((d) => d.problem) : null,
+      /** The current link was handed over by Gifsy ("Get link") — no message carries it; NOT a delivery problem. */
+      linkHandedOver: r.linkHandedOver === true,
       canResend: resendBlockedReason === null,
       resendBlockedReason,
       canRotateLink: v.kind === 'GIFSY' && resendBlockedReason === null,
       /** Self-dealing flags (risk-flags.ts) — null for SALES (never shown to them); [] = nothing flagged. */
       flags: risk ? (risk.get(r.id) ?? []) : null,
+      // Switch ON only (owner 2026-12-08): the outlet's beat + mapped ISR ("Name · CODE", "Unmapped" when none).
+      ...(isrLabels ? { beatName: r.outlet.beatName ?? null, mappedIsr: mappedIsrText(r.outlet.mappedSalesUserId, isrLabels) } : {}),
     };
+  }
+
+  /** Mapping switch ON ⇒ the labels of these rows' mapped ISRs (tenant-scoped); OFF ⇒ null (rows stay as before). */
+  async isrLabelsFor(clientId: string, features: unknown, rows: Array<{ outlet: { mappedSalesUserId: string | null } }>): Promise<Map<string, string> | null> {
+    if (!outletMappingEnabledFrom(features)) return null;
+    return mappedIsrLabels(this.prisma, clientId, rows.map((r) => r.outlet.mappedSalesUserId));
   }
 
   // ── GET /scratch/campaigns/:id/redemptions ──────────────────────────────────────────────────────
@@ -451,7 +549,8 @@ export class ScratchReportsService {
   async redemptions(user: JwtPayload, campaignId: string, q: ScratchRedemptionListQueryDto) {
     const v = await this.viewer(user);
     const c = await this.campaign(v.clientId, campaignId);
-    const state = campaignLiveState(c, await this.features(v.clientId));
+    const features = await this.features(v.clientId);
+    const state = campaignLiveState(c, features);
     const { scope, where, risk } = await this.where(v, campaignId, q);
     const limit = q.limit ?? 25;
     if (q.cursor) {
@@ -473,13 +572,16 @@ export class ScratchReportsService {
     const flags = await this.riskFor(v, campaignId, page, risk);
     const receipts = await this.receiptsFor(v.clientId, page);
     const zoneLabel = await this.zoneLabeller(v.clientId, page.map((r) => r.zoneKey));
+    const isrLabels = await this.isrLabelsFor(v.clientId, features, page);
     return {
       campaign: { id: c.id, name: c.name, code: c.code, ...ScratchReportsService.liveOf(state) },
       scope,
       seesAmounts: seesAmounts(v.kind),
       canExport: canExport(v.kind, v.sales?.levelCode),
+      // "Outlet beats + ISR mapping" ON: rows carry beatName + mappedIsr (present only when ON).
+      ...(isrLabels ? { mappingEnabled: true as const } : {}),
       total,
-      items: page.map((r) => ({ ...this.toRow(r, v, state, now, flags, receipts), zoneLabel: zoneLabel(r.zoneKey) })),
+      items: page.map((r) => ({ ...this.toRow(r, v, state, now, flags, receipts, isrLabels), zoneLabel: zoneLabel(r.zoneKey) })),
       nextCursor: rows.length > limit ? page[page.length - 1].id : null,
     };
   }
@@ -490,7 +592,8 @@ export class ScratchReportsService {
     const v = await this.viewer(user);
     if (!canExport(v.kind, v.sales?.levelCode)) throw new ForbiddenException(exportRefusedMessage(v.clientId));
     const c = await this.campaign(v.clientId, campaignId);
-    const state = campaignLiveState(c, await this.features(v.clientId));
+    const features = await this.features(v.clientId);
+    const state = campaignLiveState(c, features);
     const { scope, where, risk } = await this.where(v, campaignId, q);
     const total = await this.prisma.scratchRedemption.count({ where });
     if (total > SCRATCH_EXPORT_MAX_REDEMPTIONS) {
@@ -514,13 +617,15 @@ export class ScratchReportsService {
     const flags = await this.riskFor(v, campaignId, rows, risk);
     const receipts = await this.receiptsFor(v.clientId, rows);
     const zoneLabel = await this.zoneLabeller(v.clientId, rows.map((r) => r.zoneKey));
+    const isrLabels = await this.isrLabelsFor(v.clientId, features, rows);
     return {
       campaign: { id: c.id, name: c.name, code: c.code },
       scope,
       seesAmounts: seesAmounts(v.kind),
       generatedAt: new Date(now),
+      ...(isrLabels ? { mappingEnabled: true as const } : {}),
       total: rows.length,
-      items: rows.map((r) => ({ ...this.toRow(r, v, state, now, flags, receipts), zoneLabel: zoneLabel(r.zoneKey) })),
+      items: rows.map((r) => ({ ...this.toRow(r, v, state, now, flags, receipts, isrLabels), zoneLabel: zoneLabel(r.zoneKey) })),
     };
   }
 
@@ -578,7 +683,7 @@ export class ScratchReportsService {
         GROUP BY c."clubId"`;
     }
     const aggOf = (id: string) => clubAgg.find((a) => a.clubId === id) ?? ({ clubId: id } as ClubAgg);
-    const clubRows = clubs.map((k) => {
+    const perClub = clubs.map((k) => {
       const a = aggOf(k.id);
       return v.sales
         ? {
@@ -607,6 +712,27 @@ export class ScratchReportsService {
           };
     });
 
+    // Tier hidden (SALES_ISR + switch ON): ONE combined row — never a club name or a per-club figure.
+    const sumOf = (key: 'held' | 'heldByTeam' | 'issued' | 'revealed') => perClub.reduce((n, r) => n + (r[key] ?? 0), 0);
+    const clubRows = v.hideTier
+      ? perClub.length === 0
+        ? []
+        : [
+          {
+            id: 'ALL',
+            created: null,
+            inPool: null,
+            issuedValuePaise: null,
+            name: 'All cards',
+            held: sumOf('held'),
+            heldByTeam: sumOf('heldByTeam'),
+            issued: sumOf('issued'),
+            revealed: sumOf('revealed'),
+            revealedValuePaise: perClub.reduce((n, r) => n + BigInt(r.revealedValuePaise), 0n).toString(),
+          },
+        ]
+      : perClub;
+
     // Redemptions by outlet progress.
     const byProgress = await this.prisma.scratchRedemption.groupBy({
       by: ['outletProgress'],
@@ -621,61 +747,9 @@ export class ScratchReportsService {
     const redemptionsTotal = progress.reduce((n, p) => n + p.redemptions, 0);
     const pendingLinks = progress.filter((p) => p.progress !== 'SCRATCHED').reduce((n, p) => n + p.redemptions, 0);
 
-    // Message counters (latest per redemption × channel × kind group).
-    // The delivery receipt (§10A) is LEFT JOINed tenant-scoped in the same query — no per-row read.
-    const latest = await this.prisma.$queryRaw<
-      {
-        id: string;
-        kind: string;
-        channel: string;
-        status: string;
-        error: string | null;
-        createdAt: Date;
-        sentAt: Date | null;
-        receiptId: string | null;
-        receiptStatus: string | null;
-        receiptFailureReason: string | null;
-      }[]
-    >`
-      SELECT DISTINCT ON (m."redemptionId", m.channel, CASE WHEN m.kind::text IN ('LINK', 'LINK_RESEND') THEN 'LINK' ELSE m.kind::text END)
-        m.id AS id, m.kind::text AS kind, m.channel::text AS channel, m.status::text AS status, m.error AS error,
-        m."createdAt" AS "createdAt", m."sentAt" AS "sentAt",
-        m."receiptId" AS "receiptId", d.status::text AS "receiptStatus", d."failureReason" AS "receiptFailureReason"
-      FROM scratch_messages m JOIN scratch_redemptions r ON r.id = m."redemptionId"
-      LEFT JOIN message_delivery_receipts d ON d.id = m."receiptId" AND d."clientId" = ${clientId}
-      WHERE m."clientId" = ${clientId} AND m."campaignId" = ${campaignId} AND r."clientId" = ${clientId} ${scopeSql}
-      ORDER BY m."redemptionId", m.channel, CASE WHEN m.kind::text IN ('LINK', 'LINK_RESEND') THEN 'LINK' ELSE m.kind::text END, m."createdAt" DESC`;
-    const counts = countMessages(latest);
-    // §10A: persist any terminal FAILED receipt onto its scratch row (guarded, tenant-scoped; never throws).
-    await persistDeliveryFailures(
-      this.prisma,
-      clientId,
-      latest,
-      new Map(
-        latest
-          .filter((l) => l.receiptId && l.receiptStatus)
-          .map((l) => [l.receiptId!, { status: l.receiptStatus!, failureReason: l.receiptFailureReason }] as const),
-      ),
-    );
-    const waitRows = await this.prisma.$queryRaw<
-      { pending: number; approved: number; settled: number; paid: number; approvalNotified: boolean; creditedNotified: boolean }[]
-    >`
-      SELECT
-        COUNT(*) FILTER (WHERE c."approvalStatus" = 'PENDING')::int AS pending,
-        COUNT(*) FILTER (WHERE c."approvalStatus" = 'APPROVED')::int AS approved,
-        COUNT(*) FILTER (WHERE c."approvalStatus" = 'APPROVED' AND c."payoutStatus" IN ('PAID', 'FAILED'))::int AS settled,
-        COUNT(*) FILTER (WHERE c."approvalStatus" = 'APPROVED' AND c."payoutStatus" = 'PAID')::int AS paid,
-        BOOL_OR(r."approvalNotifiedAt" IS NOT NULL) AS "approvalNotified",
-        BOOL_OR(r."creditedNotifiedAt" IS NOT NULL) AS "creditedNotified"
-      FROM scratch_redemptions r JOIN scratch_cards c ON c."redemptionId" = r.id AND c."clientId" = ${clientId}
-      WHERE r."clientId" = ${clientId} AND r."campaignId" = ${campaignId} ${scopeSql}
-      GROUP BY r.id`;
-    const waiting = waitingOf(waitRows.map((w) => ({ ...w, pending: num(w.pending), approved: num(w.approved), settled: num(w.settled), paid: num(w.paid) })));
-    const otpFailed = v.sales
-      ? null
-      : await this.prisma.scratchMessage.count({
-          where: { clientId, campaignId, kind: 'OTP', status: { in: ['FAILED', 'NOT_CONFIGURED', 'INVALID_RECIPIENT'] } },
-        });
+    // Message counters — HO / Gifsy / MIS only. SALES get `messages: null` (owner 2026-12-07: no WhatsApp / SMS
+    // delivery status for the sales team), so none of these reads run for them.
+    const messages = seesDelivery(v.kind) ? await this.messageCounters(clientId, campaignId, scopeSql) : null;
 
     // "Not in list" outlets (D6).
     const [notInListRedemptions, notInListOutlets] = await Promise.all([
@@ -712,37 +786,182 @@ export class ScratchReportsService {
     }
 
     // M3 tile — cards held by removed users, inside the caller's scope.
-    const removed = await this.allocation.removedHolders(user, campaignId);
+    const removedAll = await this.allocation.removedHoldersInternal(user, campaignId);
+    // Tier hidden: the removed-holders tile keeps its counts but loses every club — ONE row per holder, clubs merged.
+    const removed = v.hideTier ? { ...removedAll, byClub: [], rows: mergeHolderClubs(removedAll.rows) } : removedAll;
+
+    // Rates, per-person / per-zone tables, chart series (owner 2026-12-09) — counts only (summary-insights.ts).
+    const insights = await this.insights(v, c, clubs, scopeSql);
 
     return {
       campaign: { id: c.id, name: c.name, code: c.code, startsAt: c.startsAt, endsAt: c.endsAt, ...ScratchReportsService.liveOf(state) },
       kind: v.kind,
       scope: v.sales ? 'team' : 'all',
+      insights,
       seesAmounts: seesAmounts(v.kind),
       clubs: clubRows,
       redemptions: { total: redemptionsTotal, pendingLinks, byProgress: progress },
-      messages: {
-        // All kinds (the "Messages to outlets" table) …
-        failed: counts.failed,
-        deliveryFailed: counts.deliveryFailed,
-        neverSent: counts.neverSent,
-        sending: counts.sending,
-        sent: counts.sent,
-        noReport: counts.noReport,
-        untracked: counts.untracked,
-        reportGone: counts.reportGone,
-        delivered: counts.delivered,
-        byChannel: counts.byChannel,
-        // … and split: the outlet's LINK (Needs attention link cards ↔ `?delivery=problem`) vs the other updates.
-        link: counts.link,
-        other: counts.other,
-        waiting,
-        otpFailed,
-      },
+      messages,
       notInList: { redemptions: notInListRedemptions, outlets: notInListOutlets },
       zones,
       removedHolders: removed,
       needsAttention: { selfDealing },
+    };
+  }
+
+  /**
+   * Summary rates + tables + chart series (owner decision 2026-12-09; definitions in summary-insights.ts). COUNTS ONLY.
+   * Per-person figures come from ScratchAllocationService.distributionBalances — the Card Distribution Overview's own
+   * `balanceMap` — so Summary and Allocate always agree. Scope:
+   *   HO / Gifsy / MIS — brand figures (cards allocated out of the pool), one row per top-of-brand person, zone table
+   *                      (by the zone stored on each redemption only — redeemed / scratched / scratched %).
+   *   SALES            — their own figures incl. their whole downline (removed people included); one row per DIRECT
+   *                      report; a rep with nobody below gets no table. No zone table.
+   * Tier hidden (SALES_ISR + switch ON): `clubs: null` — the club chart's data never leaves the server.
+   */
+  private async insights(v: ScratchViewer, c: CampaignRow, clubs: Array<{ id: string; name: string }>, scopeSql: Prisma.Sql) {
+    const clientId = v.clientId;
+    const campaignId = c.id;
+    const { people, edges, balances } = await this.allocation.distributionBalances(clientId, campaignId);
+    const scratchedRaw = await this.prisma.$queryRaw<{ salesUserId: string; clubId: string; zoneKey: string; count: number | bigint }[]>`
+      SELECT r."redeemedBySalesUserId" AS "salesUserId", c."clubId" AS "clubId", r."zoneKey" AS "zoneKey", COUNT(*)::int AS count
+      FROM scratch_cards c JOIN scratch_redemptions r ON r.id = c."redemptionId" AND r."clientId" = ${clientId}
+      WHERE c."clientId" = ${clientId} AND c."campaignId" = ${campaignId} AND c."revealedAt" IS NOT NULL
+      GROUP BY 1, 2, 3`;
+    const scratchedRows = scratchedRaw.map((r) => ({ salesUserId: r.salesUserId, clubId: r.clubId, zoneKey: r.zoneKey, count: num(r.count) }));
+    const fig = figureReader(balances, scratchedTotals(edges, scratchedRows), scratchedRows);
+    const me = v.sales?.id ?? null;
+    const scopeOf = (clubId?: string) => (me ? fig.person(me, clubId) : fig.brand(clubId));
+
+    // People table: HO / Gifsy / MIS = top of the brand; a manager = direct reports; a rep (nobody below) = none.
+    const top = topLevelIds(people, me, (id) => fig.person(id), (id) => fig.own(id));
+    const peopleTable =
+      // A rep (nobody below) gets no table — their own figures are the Rates card; the "You" row is not a reason.
+      v.sales && v.sales.liveBelow.size === 0 && top.every((r) => r.self)
+        ? null
+        : { level: me ? ('DIRECT' as const) : ('TOP' as const), rows: personRows(people, top, (id) => fig.person(id), (id) => fig.own(id)) };
+
+    // Zone table — HO / Gifsy / MIS only. ONLY the zone stored on each redemption (as GET …/zones): no hierarchy walk.
+    let zoneTable: null | { zoneLevelLabel: string; rows: ReturnType<typeof zoneRows> } = null;
+    if (!v.sales) {
+      const draws = await this.prisma.scratchRedemption.groupBy({ by: ['zoneKey'], where: { clientId, campaignId }, _sum: { cardCount: true } });
+      const redeemedByZone = new Map<string, number>();
+      for (const d of draws) redeemedByZone.set(d.zoneKey, (redeemedByZone.get(d.zoneKey) ?? 0) + (d._sum.cardCount ?? 0));
+      const scratchedByZone = new Map<string, number>();
+      for (const r of scratchedRows) scratchedByZone.set(r.zoneKey, (scratchedByZone.get(r.zoneKey) ?? 0) + r.count);
+      const labelOf = await this.zoneLabeller(clientId, [...redeemedByZone.keys(), ...scratchedByZone.keys()]);
+      zoneTable = {
+        zoneLevelLabel: rungDisplayLabel(clientId, ZONE_LEVEL_CODE),
+        rows: zoneRows({ labelOf, redeemedByZone, scratchedByZone, unzonedKey: UNZONED }),
+      };
+    }
+
+    // Redemptions per IST day — the last 90 days of the campaign up to today / its end, within scope.
+    const range = { startsAt: c.startsAt, endsAt: c.endsAt, now: new Date() };
+    const window = dailyWindow(range);
+    const dayRows = window.from
+      ? await this.prisma.$queryRaw<{ day: string; cards: number | bigint; redemptions: number | bigint }[]>`
+          SELECT to_char((r."createdAt" + interval '330 minutes')::date, 'YYYY-MM-DD') AS day,
+            COALESCE(SUM(r."cardCount"), 0)::int AS cards, COUNT(*)::int AS redemptions
+          FROM scratch_redemptions r
+          WHERE r."clientId" = ${clientId} AND r."campaignId" = ${campaignId}
+            AND r."createdAt" >= ${window.startsAt} AND r."createdAt" < ${window.endsBefore} ${scopeSql}
+          GROUP BY 1`
+      : [];
+    const daily = dailySeries(
+      dayRows.map((r) => ({ day: String(r.day), cards: num(r.cards), redemptions: num(r.redemptions) })),
+      range,
+    );
+
+    return {
+      /** BRAND = HO / Gifsy / MIS; TEAM = a manager (them + everyone below); SELF = a rep with nobody below. */
+      basis: !v.sales ? ('BRAND' as const) : peopleTable ? ('TEAM' as const) : ('SELF' as const),
+      scope: withRates(scopeOf()),
+      people: peopleTable,
+      zones: zoneTable,
+      daily,
+      /** null when the tier is hidden from this caller — never a club name or a per-club figure. */
+      clubs: v.hideTier ? null : clubs.map((k) => {
+        const f = scopeOf(k.id);
+        return { id: k.id, name: k.name, allocated: f.received, redeemed: f.redeemed, scratched: f.scratched };
+      }),
+    };
+  }
+
+  /** The dashboard's message counters (HO / Gifsy / MIS only — see dashboard). */
+  private async messageCounters(clientId: string, campaignId: string, scopeSql: Prisma.Sql) {
+    // Message counters (latest per redemption × channel × kind group). LINK counters are about the CURRENT link only:
+    // a link message for an older link (replaced by a resend on the other channel, or a Gifsy hand-over) is skipped,
+    // so "link not delivered" cards agree with `?delivery=problem` and the rows (owner 2026-12-07 channel choice).
+    // The delivery receipt (§10A) is LEFT JOINed tenant-scoped in the same query — no per-row read.
+    const latest = await this.prisma.$queryRaw<
+      {
+        id: string;
+        kind: string;
+        channel: string;
+        status: string;
+        error: string | null;
+        createdAt: Date;
+        sentAt: Date | null;
+        receiptId: string | null;
+        receiptStatus: string | null;
+        receiptFailureReason: string | null;
+      }[]
+    >`
+      SELECT DISTINCT ON (m."redemptionId", m.channel, CASE WHEN m.kind::text IN ('LINK', 'LINK_RESEND') THEN 'LINK' ELSE m.kind::text END)
+        m.id AS id, m.kind::text AS kind, m.channel::text AS channel, m.status::text AS status, m.error AS error,
+        m."createdAt" AS "createdAt", m."sentAt" AS "sentAt",
+        m."receiptId" AS "receiptId", d.status::text AS "receiptStatus", d."failureReason" AS "receiptFailureReason"
+      FROM scratch_messages m JOIN scratch_redemptions r ON r.id = m."redemptionId"
+      LEFT JOIN message_delivery_receipts d ON d.id = m."receiptId" AND d."clientId" = ${clientId}
+      WHERE m."clientId" = ${clientId} AND m."campaignId" = ${campaignId} AND r."clientId" = ${clientId} ${scopeSql}
+        AND (m.kind::text NOT IN ('LINK', 'LINK_RESEND') OR m."bodyVarsRef"->>'linkTokenHash' = r."linkTokenHash")
+      ORDER BY m."redemptionId", m.channel, CASE WHEN m.kind::text IN ('LINK', 'LINK_RESEND') THEN 'LINK' ELSE m.kind::text END, m."createdAt" DESC`;
+    const counts = countMessages(latest);
+    // §10A: persist any terminal FAILED receipt onto its scratch row (guarded, tenant-scoped; never throws).
+    await persistDeliveryFailures(
+      this.prisma,
+      clientId,
+      latest,
+      new Map(
+        latest
+          .filter((l) => l.receiptId && l.receiptStatus)
+          .map((l) => [l.receiptId!, { status: l.receiptStatus!, failureReason: l.receiptFailureReason }] as const),
+      ),
+    );
+    const waitRows = await this.prisma.$queryRaw<
+      { pending: number; approved: number; settled: number; paid: number; approvalNotified: boolean; creditedNotified: boolean }[]
+    >`
+      SELECT
+        COUNT(*) FILTER (WHERE c."approvalStatus" = 'PENDING')::int AS pending,
+        COUNT(*) FILTER (WHERE c."approvalStatus" = 'APPROVED')::int AS approved,
+        COUNT(*) FILTER (WHERE c."approvalStatus" = 'APPROVED' AND c."payoutStatus" IN ('PAID', 'FAILED'))::int AS settled,
+        COUNT(*) FILTER (WHERE c."approvalStatus" = 'APPROVED' AND c."payoutStatus" = 'PAID')::int AS paid,
+        BOOL_OR(r."approvalNotifiedAt" IS NOT NULL) AS "approvalNotified",
+        BOOL_OR(r."creditedNotifiedAt" IS NOT NULL) AS "creditedNotified"
+      FROM scratch_redemptions r JOIN scratch_cards c ON c."redemptionId" = r.id AND c."clientId" = ${clientId}
+      WHERE r."clientId" = ${clientId} AND r."campaignId" = ${campaignId} ${scopeSql}
+      GROUP BY r.id`;
+    const waiting = waitingOf(waitRows.map((w) => ({ ...w, pending: num(w.pending), approved: num(w.approved), settled: num(w.settled), paid: num(w.paid) })));
+    return {
+      // All kinds (the "Messages to outlets" table) …
+      failed: counts.failed,
+      deliveryFailed: counts.deliveryFailed,
+      neverSent: counts.neverSent,
+      sending: counts.sending,
+      sent: counts.sent,
+      noReport: counts.noReport,
+      untracked: counts.untracked,
+      reportGone: counts.reportGone,
+      delivered: counts.delivered,
+      byChannel: counts.byChannel,
+      // … and split: the outlet's LINK (Needs attention link cards ↔ `?delivery=problem`) vs the other updates.
+      link: counts.link,
+      other: counts.other,
+      waiting,
+      otpFailed: await this.prisma.scratchMessage.count({
+        where: { clientId, campaignId, kind: 'OTP', status: { in: ['FAILED', 'NOT_CONFIGURED', 'INVALID_RECIPIENT'] } },
+      }),
     };
   }
 

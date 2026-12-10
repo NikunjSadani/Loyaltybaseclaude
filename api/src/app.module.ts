@@ -60,6 +60,8 @@ import { ExportsModule }      from './exports/exports.module';
 import { VoucherDispersalModule } from './voucher-dispersal/voucher-dispersal.module';
 import { HelpModule }         from './help/help.module';
 import { ScratchModule }      from './scratch/scratch.module';
+import { ScratchOnlyModule }  from './scratch/scratch-only/scratch-only.module';
+import { ScratchOnlyGuard }   from './scratch/scratch-only/scratch-only.guard';
 // Phase S (S1): World-A domain modules deleted. The real domain (users, partners,
 // kyc, outlets, sales, wallet, payouts, schemes/campaigns, targets, admin, visibility,
 // leaderboard, notifications) is rebuilt from platform/lib as services in S3/S4.
@@ -141,6 +143,8 @@ import { ScratchModule }      from './scratch/scratch.module';
     VoucherDispersalModule,
     // Scratch cards (tenant-scoped; inert unless features.scratchCards) — platform/docs/plans/SCRATCH-CARD-MODULE-DESIGN.md.
     ScratchModule,
+    // ⚠️ PLATFORM-WIDE (owner-approved 2026-12-09): the scratch-only brand set read by the global ScratchOnlyGuard below.
+    ScratchOnlyModule,
   ],
   controllers: [AppController],
   providers: [
@@ -159,6 +163,9 @@ import { ScratchModule }      from './scratch/scratch.module';
     // resolved on every authenticated request + stamps req.tenantId. Defense-in-depth;
     // DB-level isolation (RLS / Prisma auto-scope) is Gap #23 → P8.6.
     { provide: APP_GUARD, useClass: TenantGuard },
+    // ⚠️ PLATFORM-WIDE (owner-approved 2026-12-09): a scratch-only brand's own (non-Gifsy) staff may call only the
+    // scratch module + the shared handlers on its pinned allow-list, else 403 SCRATCH_ONLY_BLOCKED. Every other brand passes.
+    { provide: APP_GUARD, useClass: ScratchOnlyGuard },
     // RBAC permission enforcement — flag-gated, no-op unless @RequirePermission + flags on
     { provide: APP_GUARD, useClass: PermissionGuard },
     // RBAC Option-X — GifsyRoleService (resolves a GIFSY_STAFF user's GifsyRole permissions,

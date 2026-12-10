@@ -213,3 +213,69 @@ describe('parseScratchOutletFile', () => {
     expect(p.rejected[1].reasons.join()).toMatch(/60 characters/);
   });
 });
+
+describe('"Outlet beats + ISR mapping" columns (switch on only — owner 2026-12-07)', () => {
+  const file = () =>
+    xlsx([
+      ['Outlet ID', 'Outlet name', 'Beat ID', 'Beat Name', 'ISR ID', 'New outlet ref'],
+      ['A1', 'Sharma', 101, 'Andheri Mon', 'isr0042', ''],
+      ['A2', '', '', '', 'none', ''],
+      ['A3', '', '', '', '', 'clxyz12345abcdefghij'],
+    ]);
+
+  it('switch OFF: the columns stay plain reference columns, exactly as before', () => {
+    const p = parseScratchOutletFile(file(), NO_FORMAT);
+    expect(p.rows[0]).not.toHaveProperty('isr');
+    expect(p.rows[0]).not.toHaveProperty('beatId');
+    expect(p.rows[0].extra).toEqual({ 'Beat ID': '101', 'Beat Name': 'Andheri Mon', 'ISR ID': 'isr0042' });
+  });
+
+  it('switch ON: beat ID (numeric cell kept as typed), beat name, ISR set / NONE = clear / blank = keep, new outlet ref', () => {
+    const p = parseScratchOutletFile(file(), NO_FORMAT, { mapping: true });
+    expect(p.rejected).toEqual([]);
+    expect(p.rows[0]).toMatchObject({ beatId: '101', beatName: 'Andheri Mon', isr: { kind: 'set', code: 'isr0042' }, newOutletRef: null, extra: null });
+    expect(p.rows[1]).toMatchObject({ beatId: null, beatName: null, isr: { kind: 'clear' } });
+    expect(p.rows[2]).toMatchObject({ isr: { kind: 'keep' }, newOutletRef: 'clxyz12345abcdefghij' });
+  });
+
+  it('rejects over-long beat / ISR values, a malformed ref, and a ref repeated in the file (every row of it)', () => {
+    const p = parseScratchOutletFile(
+      xlsx([
+        ['Outlet ID', 'Beat ID', 'Beat Name', 'ISR ID', 'New outlet ref'],
+        ['B1', 'x'.repeat(101), '', '', ''],
+        ['B2', '', 'y'.repeat(101), '', ''],
+        ['B3', '', '', 'z'.repeat(41), ''],
+        ['B4', '', '', '', 'not a ref!'],
+        ['B5', '', '', '', 'clref0000000001'],
+        ['B6', '', '', '', 'clref0000000001'],
+      ]),
+      NO_FORMAT,
+      { mapping: true },
+    );
+    expect(p.rows).toEqual([]);
+    const why = Object.fromEntries(p.rejected.map((r) => [r.outletCode, r.reasons.join(' ')]));
+    expect(why.B1).toMatch(/Beat ID is longer than 100/);
+    expect(why.B2).toMatch(/Beat Name is longer than 100/);
+    expect(why.B3).toMatch(/ISR ID is longer than 40/);
+    expect(why.B4).toMatch(/not a ref from the outlet list/);
+    expect(why.B5).toMatch(/rows 6, 7/);
+    expect(why.B6).toMatch(/one new outlet gets one Outlet ID/);
+  });
+
+  it('template: the 4 extra columns + help only when ON', () => {
+    const headers = (buf: Buffer) => (XLSX.utils.sheet_to_json<unknown[]>(XLSX.read(buf).Sheets.Outlets, { header: 1 })[0] as string[]);
+    expect(headers(buildScratchOutletTemplate({ outletIdPattern: null, outletIdMinLen: null, outletIdMaxLen: null }))).toEqual([...SCRATCH_OUTLET_TEMPLATE_HEADERS]);
+    const on = buildScratchOutletTemplate({ outletIdPattern: null, outletIdMinLen: null, outletIdMaxLen: null }, { mapping: true });
+    expect(headers(on)).toEqual([...SCRATCH_OUTLET_TEMPLATE_HEADERS, 'Beat ID', 'Beat Name', 'ISR ID', 'New outlet ref']);
+    const help = XLSX.utils.sheet_to_json<string[]>(XLSX.read(on).Sheets['How to fill'], { header: 1 }).map((r) => r[0]);
+    expect(help).toEqual(expect.arrayContaining(['Beat ID', 'Beat Name', 'ISR ID', 'New outlet ref']));
+  });
+});
+
+describe('NOID- is never an Outlet ID (re-audit N7, mapping switch only)', () => {
+  it('ON: rejected with the reason; OFF: unchanged', () => {
+    const f = () => xlsx([['Outlet ID'], ['NOID-clabc123']]);
+    expect(parseScratchOutletFile(f(), NO_FORMAT, { mapping: true }).rejected[0].reasons.join()).toMatch(/internal reference of a new outlet/);
+    expect(parseScratchOutletFile(f(), NO_FORMAT).rows).toHaveLength(1);
+  });
+});

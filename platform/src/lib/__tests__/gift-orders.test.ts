@@ -22,6 +22,7 @@ import {
   resetNonApplicableFields,
   validateFulfilment,
   emptyFulfilmentDraft,
+  isMaskedVoucherValue,
   isVoucherChannel,
   channelLabel,
   buildTimeline,
@@ -218,6 +219,55 @@ describe('channel toggle field reset', () => {
     expect(body.trackingNumber).toBeNull();
     expect(body.trackingUrl).toBeNull();
     expect(body.voucherCode).toBe('AMZ-1');
+  });
+});
+
+describe('masked voucher values are never written back (owner 2026-12-08)', () => {
+  const maskedOrder = {
+    id: 'o1', status: 'DISPATCHED', createdAt: '', fulfilmentChannel: 'DIGITAL_VOUCHER',
+    voucherCode: '••••WXYZ', voucherPin: '••••', voucherProvider: 'Amazon', voucherCodeMasked: true,
+  } as GiftOrderDetail;
+
+  it('isMaskedVoucherValue spots the mask character only', () => {
+    expect(isMaskedVoucherValue('••••WXYZ')).toBe(true);
+    expect(isMaskedVoucherValue('••••')).toBe(true);
+    expect(isMaskedVoucherValue('AMZN-1234-WXYZ')).toBe(false);
+    expect(isMaskedVoucherValue(null)).toBe(false);
+  });
+
+  it('emptyFulfilmentDraft never seeds a masked code / PIN into the editable draft', () => {
+    const d = emptyFulfilmentDraft(maskedOrder);
+    expect(d.voucherCode).toBe('');
+    expect(d.voucherPin).toBe('');
+    expect(d.voucherProvider).toBe('Amazon');
+  });
+
+  it('a save of the masked order (any channel round-trip) carries no voucher code / PIN at all', () => {
+    const d = emptyFulfilmentDraft(maskedOrder);
+    const body = buildFulfilmentPayload({ ...d, trackingNumber: '' }, maskedOrder);
+    expect(body).not.toHaveProperty('voucherCode');
+    expect(body).not.toHaveProperty('voucherPin');
+    expect(body).not.toHaveProperty('voucherProvider'); // unchanged from stored
+    const away = resetNonApplicableFields({ ...d, fulfilmentChannel: 'BRAND' }, maskedOrder);
+    const back = resetNonApplicableFields({ ...away, fulfilmentChannel: 'DIGITAL_VOUCHER' }, maskedOrder);
+    expect(back.voucherCode).toBe('');
+    expect(back.voucherPin).toBe('');
+    expect(JSON.stringify(buildFulfilmentPayload(back, maskedOrder))).not.toContain('•');
+  });
+
+  it('even a draft that somehow holds the stored mask is not re-sent (equal to stored = no change)', () => {
+    const d = { ...emptyFulfilmentDraft(maskedOrder), voucherCode: '••••WXYZ', voucherPin: '••••' };
+    const body = buildFulfilmentPayload(d, maskedOrder);
+    expect(body).not.toHaveProperty('voucherCode');
+    expect(body).not.toHaveProperty('voucherPin');
+  });
+
+  it('a full-access operator: an unchanged stored code is omitted, a newly typed PIN is still sent', () => {
+    const stored = { voucherCode: 'AMZN-1234-WXYZ', voucherPin: null, voucherProvider: 'Amazon' };
+    const d = { ...emptyFulfilmentDraft({ ...stored, id: 'o', status: 'DISPATCHED', createdAt: '', fulfilmentChannel: 'DIGITAL_VOUCHER' }), voucherPin: ' 4821 ' };
+    const body = buildFulfilmentPayload(d, stored);
+    expect(body).not.toHaveProperty('voucherCode');
+    expect(body.voucherPin).toBe('4821');
   });
 });
 

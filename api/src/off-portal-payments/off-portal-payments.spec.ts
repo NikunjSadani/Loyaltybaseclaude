@@ -1223,3 +1223,30 @@ describe('B5a — extracted reusable functions (zero behaviour change for the re
     expect(m.has('NONE')).toBe(false);
   });
 });
+
+describe('scratch NOID guard inside analyse() (owner 2026-12-08, decision c — beats-switch clients only)', () => {
+  const withScratch = (on: boolean) => {
+    const t = setup();
+    const client = { findUnique: jest.fn(async () => ({ features: { scratchCards: true, ...(on ? { scratchOutletMapping: true } : {}) } })) };
+    const scratchOutlet = { findMany: jest.fn(async ({ where }: any) => (where.id.in.includes('abc') ? [{ id: 'abc', outletCode: '55555', tdsSameAsOutletId: null }] : [])) };
+    // Explicit models (the fake's auto-stub would answer "off" silently — this test needs the REAL switch read).
+    Object.assign(t.db, { client, scratchOutlet });
+    return { ...t, client, scratchOutlet };
+  };
+
+  it('switch ON: a row on an old NOID-<id> whose outlet now has an ID is NOT recorded — "this outlet is now 55555"', async () => {
+    const { svc, client, scratchOutlet } = withScratch(true);
+    const p: any = await svc.preview(gifsy(), fileOf([{ id: 'NOID-abc', name: 'Ravi', amount: 100, date: fyDay(5), utr: 'U1' }, { id: 'OUT1', name: 'Sharma Stores', amount: 200, date: fyDay(5), utr: 'U2' }]));
+    expect(client.findUnique).toHaveBeenCalledWith({ where: { id: CLIENT }, select: { features: true } });
+    expect(scratchOutlet.findMany.mock.calls[0][0].where).toEqual({ clientId: CLIENT, id: { in: ['abc'] } });
+    expect(JSON.stringify(p.invalid)).toMatch(/NOID-abc\\" is an old reference — this outlet is now 55555\. Use Outlet ID 55555\./);
+    expect(p.rows.map((r: any) => r.outletCode)).toEqual(['OUT1']);
+  });
+
+  it('switch OFF (every other client): the NOID row is just a new payee as before — no scratch read', async () => {
+    const { svc, scratchOutlet } = withScratch(false);
+    const p: any = await svc.preview(gifsy(), fileOf([{ id: 'NOID-abc', name: 'Ravi', amount: 100, date: fyDay(5), utr: 'U1' }]));
+    expect(scratchOutlet.findMany).not.toHaveBeenCalled();
+    expect(p.rows.map((r: any) => r.outletCode)).toEqual(['NOID-abc']);
+  });
+});

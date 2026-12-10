@@ -62,6 +62,13 @@ describe('Project Manager seed role', () => {
     PROJECT_MANAGER_PERMISSIONS.forEach((p) => expect(isPermission(p)).toBe(true));
   });
 
+  it('does NOT hold rewards:view_voucher_code — PM fulfils orders but sees voucher codes masked', () => {
+    expect(PROJECT_MANAGER_PERMISSIONS).toContain('rewards:manage_orders');
+    expect(PROJECT_MANAGER_PERMISSIONS).not.toContain('rewards:view_voucher_code');
+    expect(OPS_PERMISSIONS).not.toContain('rewards:view_voucher_code');
+    GIFSY_SEED_ROLES.forEach((r) => expect(r.permissions).not.toContain('rewards:view_voucher_code'));
+  });
+
   it('holds NO reserved permission (read-only finance is not reserved)', () => {
     const reserved = new Set<string>(RESERVED_PERMISSIONS);
     PROJECT_MANAGER_PERMISSIONS.forEach((p) => expect(reserved.has(p)).toBe(false));

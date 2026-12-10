@@ -57,6 +57,14 @@ describe('ScratchOffPortalRecorder (B5b)', () => {
       expect(err.problems).toEqual([{ cardNumber: 'PL-1', reason: expect.stringMatching(/^194R: Outlet ID "Amb1" matches 2 portal outlets that differ only in upper \/ lower case/) }]);
       expect(err.message).toMatch(/Nothing in this part was applied/);
     });
+    it('a NO-ID outlet (owner 2026-12-08, record now / carry over) is recorded under its internal reference NOID-<id>, never a blank code', async () => {
+      (resolvePortalOutlets as jest.Mock).mockClear();
+      (resolvePortalOutlets as jest.Mock).mockResolvedValueOnce(new Map([['NOID-O9', [{}, {}]]]));
+      const blank = { id: 'c1', cardNumber: 'PL-1', payoutStatus: 'PAID', offPortalPaymentId: null, redemption: { outletMobile: '9876543210', outlet: { id: 'o9', outletCode: '', outletCodeKey: '~NO-ID~abc', name: 'Ravi' } } };
+      const err = await rec.onPaid(txWith([blank]), [paidCard(1, '')]).catch((e) => e);
+      expect((resolvePortalOutlets as jest.Mock).mock.calls[0][2]).toEqual(['NOID-O9']);
+      expect(err.problems[0].reason).toMatch(/Outlet ID "NOID-o9"/);
+    });
     it('a card that is no longer paid-and-unrecorded ⇒ named', async () => {
       const c = txWith([dbCard(1, 'X1', 'EXPORTED'), dbCard(2, 'X2')]);
       const err = await rec.onPaid(c, [paidCard(1, 'X1'), paidCard(2, 'X2')]).catch((e) => e);

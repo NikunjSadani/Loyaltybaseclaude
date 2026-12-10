@@ -14,6 +14,8 @@ import { noIssuedVoucherGuard } from './order-status-transition';
  * Concretely, for an incoming voucherCode / voucherProvider (compared TRIMMED):
  *  - omitted (undefined)        → no change;
  *  - null / blank after trim    → 400 (a "clear" is never a write — it would lift the refund block);
+ *  - a MASKED value (contains "•" — the masked echo a staff without rewards:view_voucher_code sees)
+ *    as a code or PIN → 400 VOUCHER_MASKED_VALUE_MESSAGE (never written back, never "idempotent");
  *  - identical to the stored    → no-op (an idempotent re-send, e.g. a re-uploaded filled sheet);
  *  - 'Hubble' is never hand-set as a provider;
  *  - an order HANDED TO HUBBLE (a Hubble marker: provider 'Hubble' in any case, hubbleStatus /
@@ -102,6 +104,19 @@ export const VOUCHER_PIN_ADDABLE_STATUSES: readonly RedemptionStatus[] = [
   RedemptionStatus.DELIVERED,
 ];
 
+export const VOUCHER_MASKED_VALUE_MESSAGE =
+  'This is the hidden (masked) voucher code or PIN — it cannot be saved. Leave the stored code as it is, or enter the real code.';
+
+/**
+ * The mask character the API uses for a hidden voucher code / PIN (maskVoucherCodeForAudit →
+ * "••••1234", MASKED_VOUCHER_PIN "••••"). No real voucher code or PIN contains it, so any incoming
+ * value carrying it is a masked echo being written back — refused (never stored, never compared).
+ */
+export const VOUCHER_MASK_CHAR = '•';
+export function isMaskedVoucherValue(v: string | null | undefined): boolean {
+  return typeof v === 'string' && v.includes(VOUCHER_MASK_CHAR);
+}
+
 /** Default provider label for a manual override that names none. */
 export const MANUAL_OVERRIDE_PROVIDER = 'Manual';
 
@@ -127,6 +142,34 @@ export interface VoucherOrderState {
 export interface VoucherWriteOptions {
   /** A GIFSY_ADMIN's explicit, reasoned manual fulfilment of a Hubble-handed order. */
   manualOverride?: { reason: string; actorId: string; at: Date } | null;
+  /**
+   * The caller does NOT have full voucher-code access (sees codes masked). Any code / PIN sent for an
+   * order that already stores one is refused with ONE neutral message (restrictedVoucherRefusal) —
+   * never the idempotent "identical = no-op" vs "different = already issued" split, which would let a
+   * masked caller confirm a guessed code / PIN. Vendor portal callers never set it (unchanged).
+   */
+  restrictStoredVoucher?: boolean;
+}
+
+export const VOUCHER_RESTRICTED_CODE_MESSAGE =
+  'A voucher code is already saved on this order — only a Gifsy admin can change it.';
+export const VOUCHER_RESTRICTED_PIN_MESSAGE =
+  'A PIN is already saved on this order — only a Gifsy admin can change it.';
+
+/**
+ * For a caller without full voucher-code access: the neutral refusal for a code (resp. PIN) supplied
+ * while the order already stores one — identical whether or not the value matches. null = allowed
+ * (nothing supplied for a stored field; a first code / a set-once PIN on an empty field stays allowed).
+ * Used by planVoucherWrite (restrictStoredVoucher) and the bulk upload's per-row pre-check.
+ */
+export function restrictedVoucherRefusal(
+  order: { voucherCode?: string | null; voucherPin?: string | null },
+  input: { voucherCode?: string | null; voucherPin?: string | null },
+): string | null {
+  const supplied = (v: string | null | undefined) => typeof v === 'string' && v.trim() !== '';
+  if (norm(order.voucherCode) !== null && supplied(input.voucherCode)) return VOUCHER_RESTRICTED_CODE_MESSAGE;
+  if (norm(order.voucherPin) !== null && supplied(input.voucherPin)) return VOUCHER_RESTRICTED_PIN_MESSAGE;
+  return null;
 }
 
 export interface VoucherWritePlan {
@@ -281,6 +324,17 @@ export function planVoucherWrite(
 
   if (input.voucherCode !== undefined && isBlank(input.voucherCode)) throw new BadRequestException(VOUCHER_BLANK_MESSAGE);
   if (input.voucherProvider !== undefined && isBlank(input.voucherProvider)) throw new BadRequestException(VOUCHER_BLANK_MESSAGE);
+  // A MASKED value ("••••1234" / "••••" — what a staff without rewards:view_voucher_code is shown)
+  // must never be written back as a code or PIN: it would replace / be stored instead of the real one.
+  if (isMaskedVoucherValue(input.voucherCode) || isMaskedVoucherValue(pin)) {
+    throw new BadRequestException(VOUCHER_MASKED_VALUE_MESSAGE);
+  }
+  // NO GUESS ORACLE: a caller who can't see the full code may not send a code / PIN for an order that
+  // already stores one — refused BEFORE any comparison, with one neutral message whether it matches or not.
+  if (opts.restrictStoredVoucher) {
+    const refusal = restrictedVoucherRefusal(order, { voucherCode: input.voucherCode, voucherPin: pin });
+    if (refusal) throw new BadRequestException(refusal);
+  }
 
   const storedCode = norm(order.voucherCode);
   const storedProvider = norm(order.voucherProvider);

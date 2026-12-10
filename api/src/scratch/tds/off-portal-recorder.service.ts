@@ -58,6 +58,7 @@ import {
   scratchUploadFileName,
   type ScratchPayeeResolution,
 } from './scratch-tds.rules';
+import { noIdTdsRef } from '../outlets/outlet-mapping';
 
 type Tx = Prisma.TransactionClient;
 const CHUNK = 1_000;
@@ -467,18 +468,30 @@ export class ScratchOffPortalRecorder extends ScratchPayoutHook {
           cardNumber: true,
           payoutStatus: true,
           offPortalPaymentId: true,
-          redemption: { select: { outletMobile: true, outlet: { select: { outletCode: true, outletCodeKey: true, name: true } } } },
+          redemption: { select: { outletMobile: true, outlet: { select: { id: true, outletCode: true, outletCodeKey: true, name: true, tdsSameAsOutletId: true } } } },
         },
       });
+      // Gifsy "same shop as X" (owner 2026-12-08): a no-ID outlet's prizes are recorded under outlet X's ID.
+      const sameAsIds = [...new Set(rows.map((r) => (r.redemption && !r.redemption.outlet.outletCode ? r.redemption.outlet.tdsSameAsOutletId : null)).filter((x): x is string => !!x))];
+      const sameAs = new Map(
+        (sameAsIds.length ? await db.scratchOutlet.findMany({ where: { clientId, id: { in: sameAsIds } }, select: { id: true, outletCode: true, outletCodeKey: true } }) : [])
+          .filter((x) => !!x.outletCode)
+          .map((x) => [x.id, x]),
+      );
       for (const r of rows) {
         if (!r.redemption) continue;
+        // A rep-added outlet with no ID yet: recorded under its internal reference NOID-<id> ("record now, carry over",
+        // owner 2026-12-08) — re-keyed to the real ID when head office assigns it (scratch-tds-carry-over.ts).
+        const o = r.redemption.outlet;
+        const same = !o.outletCode && o.tdsSameAsOutletId ? sameAs.get(o.tdsSameAsOutletId) : undefined;
+        const ref = o.outletCode ? { code: o.outletCode, key: o.outletCodeKey } : same ? { code: same.outletCode, key: same.outletCodeKey } : noIdTdsRef(o.id);
         out.set(r.id, {
           id: r.id,
           cardNumber: r.cardNumber,
           payoutStatus: r.payoutStatus,
           offPortalPaymentId: r.offPortalPaymentId,
-          outletCode: r.redemption.outlet.outletCode,
-          outletCodeKey: r.redemption.outlet.outletCodeKey,
+          outletCode: ref.code,
+          outletCodeKey: ref.key,
           outletName: r.redemption.outlet.name,
           outletMobile: r.redemption.outletMobile,
         });

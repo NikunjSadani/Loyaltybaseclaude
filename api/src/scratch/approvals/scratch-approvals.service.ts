@@ -12,8 +12,10 @@
  *   POST /scratch/cards/:cardId/approve {remark?}            one card
  *   POST /scratch/cards/:cardId/reject  {remark}             one card (remark required)
  *
- * Who: CLIENT_ADMIN (HO, D9) and an ASSUMED GIFSY_ADMIN. MIS and SALES never (design §5.2 / §7.1; MIS read-only is
- * for dashboard / transactions / reports only — OQ-10).
+ * Who: CLIENT_ADMIN (HO, D9), an ASSUMED GIFSY_ADMIN, and an MIS_USER that head office has given "Can approve scratch
+ * cards" (owner 2026-12-07 — a live row in scratch_approver_grants for this tenant, re-read on every call: approver-grant.ts).
+ * SALES never; an MIS user without the grant never (MIS stays read-only everywhere else — OQ-10). A granted MIS user's
+ * decisions are recorded exactly like head office's (approvedById, AuditLog actor, the outlet's "approved" message).
  * When: any time after the link was shared (D11b), and ALSO after switch-off / end date (OQ-9) — the campaign-live
  * predicate is deliberately NOT used here; only the tenant module flag (ScratchFeatureGuard).
  *
@@ -63,6 +65,7 @@ import type { ScratchCampaignSettings } from '../scratch.types';
 import { queueCreditedMessages } from '../payouts/credited-message';
 import {
   APPROVAL_EXPORT_HEADERS,
+  approvalExportHeaders,
   APPROVAL_EXPORT_HELP,
   APPROVAL_EXPORT_MAX_ROWS,
   APPROVED_RESEND_HINT,
@@ -83,6 +86,18 @@ import {
   parseApprovalSheet,
 } from './approvals.rules';
 import type { ScratchApprovalFiltersDto, ScratchApprovalListQueryDto } from './dto/scratch-approvals.dto';
+import {
+  APPROVALS_MIS_NO_GRANT_MESSAGE,
+  APPROVER_GRANT_ROLE,
+  ApproverGrantMissingException,
+  approverActorMeta,
+  hasActiveApproverGrant,
+  lockApproverGrant,
+} from './approver-grant';
+import { outletMappingEnabled } from '../outlets/outlet-mapping';
+import { mappedIsrLabels, mappedIsrText } from '../outlets/isr-labels';
+
+export { APPROVALS_MIS_NO_GRANT_MESSAGE };
 
 type Tx = Prisma.TransactionClient;
 type Db = PrismaService | Tx;
@@ -100,7 +115,8 @@ const PREVIEW_APPLY_LIST_MAX = 500;
 export const PREVIEW_VALID_MS = 60 * 60_000;
 export const PREVIEW_ENTITY = 'ScratchApprovalImportPreview';
 
-export const APPROVALS_ROLE_MESSAGE = 'Only head office (client admin) or Gifsy can approve or reject scratch cards.';
+export const APPROVALS_ROLE_MESSAGE =
+  'Only head office (client admin), Gifsy, or an MIS user head office has allowed to approve can approve or reject scratch cards.';
 export const IMPORT_RUNNING_MESSAGE =
   'An approvals import is already running for this campaign. Wait for it to finish, then preview your file again — nothing from your file was applied.';
 
@@ -130,7 +146,7 @@ const ROW_SELECT = {
       upiCapturedAt: true,
       approvalNotifiedAt: true,
       redeemedBySalesUser: { select: { employeeCode: true, deletedAt: true, user: { select: { name: true } } } },
-      outlet: { select: { outletCode: true, name: true, inList: true, upiId: true } },
+      outlet: { select: { outletCode: true, name: true, inList: true, upiId: true, beatName: true, mappedSalesUserId: true } },
       messages: {
         where: { kind: 'APPROVED' as const },
         select: { id: true, channel: true, status: true, error: true, createdAt: true, sentAt: true, attemptedAt: true, receiptId: true },
@@ -204,12 +220,19 @@ export class ScratchApprovalsService {
 
   // ── access ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
-  /** HO (CLIENT_ADMIN) or an ASSUMED GIFSY_ADMIN; tenant = JWT clientId only. */
-  private clientOf(user: JwtPayload): string {
-    const ho = user.role === 'CLIENT_ADMIN';
-    const gifsy = user.role === 'GIFSY_ADMIN' && user.assumed === true;
-    if (!(ho || gifsy) || !user.clientId) throw new ForbiddenException(APPROVALS_ROLE_MESSAGE);
-    return user.clientId;
+  /**
+   * HO (CLIENT_ADMIN), an ASSUMED GIFSY_ADMIN, or an MIS_USER with a LIVE approver grant in this tenant (owner
+   * 2026-12-07 — re-read on every call, so a revoke stops the next request); tenant = JWT clientId only.
+   */
+  private async clientOf(user: JwtPayload, db: Db = this.prisma): Promise<string> {
+    if (!user.clientId) throw new ForbiddenException(APPROVALS_ROLE_MESSAGE);
+    if (user.role === 'CLIENT_ADMIN') return user.clientId;
+    if (user.role === 'GIFSY_ADMIN' && user.assumed === true) return user.clientId;
+    if (user.role === APPROVER_GRANT_ROLE) {
+      if (await hasActiveApproverGrant(db, user.clientId, user.sub)) return user.clientId;
+      throw new ApproverGrantMissingException();
+    }
+    throw new ForbiddenException(APPROVALS_ROLE_MESSAGE);
   }
 
   private async campaign(db: Db, clientId: string, campaignId: string): Promise<CampaignRow> {
@@ -246,13 +269,15 @@ export class ScratchApprovalsService {
   private async deciderNames(clientId: string, ids: (string | null)[]): Promise<Map<string, string>> {
     const uniq = [...new Set(ids.filter((x): x is string => !!x))];
     if (!uniq.length) return new Map();
-    // Deciders are this tenant's HO or a Gifsy admin (whose user row is NOT in this tenant) — only those two kinds of
-    // user are read, so no other tenant's staff name can ever leak.
+    // Deciders are this tenant's HO / granted MIS user or a Gifsy admin (whose user row is NOT in this tenant) — only
+    // those users are read, so no other tenant's staff name can ever leak.
     const users = await this.prisma.user.findMany({
       where: { id: { in: uniq }, OR: [{ clientId }, { role: 'GIFSY_ADMIN' }] },
-      select: { id: true, name: true, clientId: true },
+      select: { id: true, name: true, clientId: true, role: true },
     });
-    return new Map(users.map((u) => [u.id, u.clientId === clientId ? u.name || 'Head office' : `Gifsy (${u.name || 'admin'})`]));
+    const label = (u: { name: string | null; clientId: string; role: string }) =>
+      u.clientId !== clientId ? `Gifsy (${u.name || 'admin'})` : u.role === APPROVER_GRANT_ROLE ? `${u.name || 'MIS user'} (MIS)` : u.name || 'Head office';
+    return new Map(users.map((u) => [u.id, label(u)]));
   }
 
   /** §10A receipts for the rows' APPROVED messages (one tenant-scoped batch) + persist terminal "not delivered". */
@@ -308,7 +333,7 @@ export class ScratchApprovalsService {
   // ── GET list ────────────────────────────────────────────────────────────────────────────────────────────────────
 
   async list(user: JwtPayload, campaignId: string, q: ScratchApprovalListQueryDto) {
-    const clientId = this.clientOf(user);
+    const clientId = await this.clientOf(user);
     const c = await this.campaign(this.prisma, clientId, campaignId);
     const where = this.where(clientId, campaignId, q, 'PENDING');
     const limit = q.limit ?? 50;
@@ -368,7 +393,7 @@ export class ScratchApprovalsService {
 
   /** Streamed: cards are read LOOKUP_CHUNK at a time and written row by row (never all rows in memory). */
   async exportXlsx(user: JwtPayload, campaignId: string, q: ScratchApprovalFiltersDto): Promise<{ buffer: Buffer; filename: string; rows: number }> {
-    const clientId = this.clientOf(user);
+    const clientId = await this.clientOf(user);
     const c = await this.campaign(this.prisma, clientId, campaignId);
     const where = this.where(clientId, campaignId, q, 'ALL');
     const total = await this.prisma.scratchCard.count({ where });
@@ -379,9 +404,12 @@ export class ScratchApprovalsService {
       );
     }
     let written = 0;
+    // "Outlet beats + ISR mapping" ON (owner 2026-12-08): Beat name + Mapped ISR columns; OFF ⇒ the file as before.
+    const mapping = await outletMappingEnabled(this.prisma, clientId);
+    const headers = approvalExportHeaders(mapping);
     const buffer = await xlsxBuffer(async (xw) => {
-      const sheet = await xw.addSheet('Approvals', APPROVAL_EXPORT_HEADERS, {
-        widths: APPROVAL_EXPORT_HEADERS.map((h) => Math.min(Math.max(h.length + 2, 12), 40)),
+      const sheet = await xw.addSheet('Approvals', headers, {
+        widths: headers.map((h) => Math.min(Math.max(h.length + 2, 12), 40)),
       });
       let cursor: string | null = null;
       for (;;) {
@@ -394,6 +422,7 @@ export class ScratchApprovalsService {
         });
         if (!batch.length) break;
         const names = await this.deciderNames(clientId, batch.map((r) => r.approvedById));
+        const isrLabels = mapping ? await mappedIsrLabels(this.prisma, clientId, batch.map((r) => r.redemption?.outlet.mappedSalesUserId)) : null;
         for (const r of batch) {
           const red = r.redemption!;
           const by = red.redeemedBySalesUser;
@@ -415,7 +444,8 @@ export class ScratchApprovalsService {
               approvalRemark: r.approvalRemark,
               decidedBy: r.approvedById ? (names.get(r.approvedById) ?? 'Unknown person') : null,
               decidedAt: r.approvedAt,
-            }),
+              ...(isrLabels ? { beatName: red.outlet.beatName, mappedIsr: mappedIsrText(red.outlet.mappedSalesUserId, isrLabels) } : {}),
+            }, mapping),
           );
           written++;
         }
@@ -433,7 +463,7 @@ export class ScratchApprovalsService {
         action: 'EXPORT',
         entityType: 'ScratchApprovals',
         entityId: c.id,
-        metadata: { clientId, campaignId: c.id, rows: written, filters: { ...q } } as Prisma.InputJsonValue,
+        metadata: { clientId, campaignId: c.id, rows: written, filters: { ...q }, ...approverActorMeta(user) } as Prisma.InputJsonValue,
       },
     });
     return { buffer, filename: `scratch-approvals-${c.code}-${istDateKey(new Date())}.xlsx`, rows: written };
@@ -442,10 +472,12 @@ export class ScratchApprovalsService {
   // ── POST one card ───────────────────────────────────────────────────────────────────────────────────────────────
 
   async decideOne(user: JwtPayload, cardId: string, decision: ApprovalDecision, rawRemark: string | undefined) {
-    const clientId = this.clientOf(user);
+    const clientId = await this.clientOf(user);
     const checked = checkDecision(decision, rawRemark ?? '');
     if ('error' in checked) throw new BadRequestException(checked.error);
     const result = await this.prisma.$transaction(async (tx) => {
+      // Granted MIS: the grant row is read FOR SHARE, so a concurrent revoke waits for this decision (audit #1).
+      if (user.role === APPROVER_GRANT_ROLE) await lockApproverGrant(tx, clientId, user.sub);
       const card = await tx.scratchCard.findFirst({
         where: { id: cardId, clientId },
         select: { id: true, campaignId: true, cardNumber: true, status: true, redemptionId: true, approvalStatus: true, approvedAt: true, approvedById: true },
@@ -581,6 +613,7 @@ export class ScratchApprovalsService {
             cardNumber: a.cardNumber,
             amountPaise: a.amountPaise.toString(),
             source: meta.source,
+            ...approverActorMeta(user),
             ...(meta.importId ? { importId: meta.importId } : {}),
           },
         })),
@@ -694,7 +727,7 @@ export class ScratchApprovalsService {
    * the confirm must send). No card is touched. Lists sent to the screen are capped (counts complete).
    */
   async importPreview(user: JwtPayload, campaignId: string, file: Express.Multer.File | undefined) {
-    const clientId = this.clientOf(user);
+    const clientId = await this.clientOf(user);
     const c = await this.campaign(this.prisma, clientId, campaignId);
     const parsed = this.fileOf(file);
     const cls = await this.classify(clientId, campaignId, parsed);
@@ -716,7 +749,7 @@ export class ScratchApprovalsService {
         entityType: PREVIEW_ENTITY,
         entityId: c.id,
         newValues: counts,
-        metadata: { clientId, campaignId: c.id, fileSha256: parsed.sha256, fileName, rowsInFile: parsed.rowsInFile },
+        metadata: { clientId, campaignId: c.id, fileSha256: parsed.sha256, fileName, rowsInFile: parsed.rowsInFile, ...approverActorMeta(user) },
       },
       select: { id: true },
     });
@@ -751,7 +784,7 @@ export class ScratchApprovalsService {
 
   /** Every row of THIS file that would not be applied right now (preview step) — the full list as Excel. */
   async previewNotAppliedXlsx(user: JwtPayload, campaignId: string, file: Express.Multer.File | undefined) {
-    const clientId = this.clientOf(user);
+    const clientId = await this.clientOf(user);
     const c = await this.campaign(this.prisma, clientId, campaignId);
     const parsed = this.fileOf(file);
     const cls = await this.classify(clientId, campaignId, parsed);
@@ -763,7 +796,7 @@ export class ScratchApprovalsService {
 
   /** Every row an import did NOT apply (from its stored record) — the full list as Excel. */
   async importNotAppliedXlsx(user: JwtPayload, campaignId: string, importId: string) {
-    const clientId = this.clientOf(user);
+    const clientId = await this.clientOf(user);
     const c = await this.campaign(this.prisma, clientId, campaignId);
     const imp = await this.prisma.scratchApprovalImport.findFirst({ where: { id: importId, clientId, campaignId: c.id }, select: { skippedRows: true } });
     if (!imp) throw new NotFoundException('That import was not found for this campaign.');
@@ -793,7 +826,7 @@ export class ScratchApprovalsService {
   }
 
   async importConfirm(user: JwtPayload, campaignId: string, file: Express.Multer.File | undefined, fileSha256: string, previewId?: string) {
-    const clientId = this.clientOf(user);
+    const clientId = await this.clientOf(user);
     const parsed = this.fileOf(file);
     if (parsed.sha256 !== fileSha256) {
       throw new ConflictException('This is not the file you previewed (it changed since). Preview it again before applying.');
@@ -831,11 +864,15 @@ export class ScratchApprovalsService {
     const queued: ApplyResult['queued'] = [];
     const notApplied: ApprovalSkippedRow[] = [];
     const parts: ImportPartResult[] = [];
+    let stoppedReason: 'APPROVER_GRANT_REVOKED' | null = null;
     for (const [i, ids] of partIds.entries()) {
       const rows = ids.flatMap((id) => byRedemption.get(id)!);
       const label = `part ${i + 1} of ${partIds.length}`;
       try {
         const r = await this.prisma.$transaction(async (tx) => {
+          // A granted MIS user's right is re-checked (FOR SHARE) for EVERY part: head office turning it off mid-file
+          // STOPS the import here — this part and every later one are listed as stopped (audit #2).
+          if (user.role === APPROVER_GRANT_ROLE) await lockApproverGrant(tx, clientId, user.sub);
           const res = await this.applyDecisions(
             tx,
             user,
@@ -866,6 +903,21 @@ export class ScratchApprovalsService {
         }
         parts.push({ part: i + 1, redemptions: ids.length, rows: rows.length, applied: r.applied.length, messagesQueued: r.queued.length, ok: true, error: null });
       } catch (e) {
+        if (e instanceof ApproverGrantMissingException) {
+          stoppedReason = 'APPROVER_GRANT_REVOKED';
+          const before = parts.filter((p) => p.ok).length;
+          const reason =
+            'Stopped — your approve right was turned off by head office while this file was applied. ' +
+            (i === 0 ? 'Nothing from this file was applied.' : `Parts 1–${i} of ${partIds.length} were applied before that (${plural(before, 'part')} saved); this row was not.`);
+          this.logger.warn(`[scratch-approvals] import ${imp.id} stopped at ${label}: approver grant turned off`);
+          for (const [j, restIds] of partIds.entries()) {
+            if (j < i) continue;
+            const restRows = restIds.flatMap((id) => byRedemption.get(id)!);
+            for (const a of restRows) notApplied.push({ rowNumber: a.rowNumber, cardNumber: a.cardNumber, ref: a.ref, decision: a.decision, kind: 'REFUSED', reason });
+            parts.push({ part: j + 1, redemptions: restIds.length, rows: restRows.length, applied: 0, messagesQueued: 0, ok: false, error: 'stopped — approve right turned off' });
+          }
+          break;
+        }
         const why = e instanceof HttpException ? e.message : 'the database did not accept it';
         this.logger.error(`[scratch-approvals] import ${imp.id} ${label} failed: ${String((e as Error)?.message ?? e)}`);
         for (const a of rows) {
@@ -917,8 +969,9 @@ export class ScratchApprovalsService {
           messagesQueued: queued.length,
           parts: parts.length,
           partsFailed,
+          stoppedReason,
         },
-        metadata: { clientId, campaignId: c.id, fileSha256: parsed.sha256, fileName },
+        metadata: { clientId, campaignId: c.id, fileSha256: parsed.sha256, fileName, ...approverActorMeta(user) },
       },
     });
 
@@ -939,9 +992,12 @@ export class ScratchApprovalsService {
       noDecisionTruncated: shownNoDecision.truncated,
       parts,
       partsFailed,
-      partsNote: partsFailed
-        ? `${plural(partsFailed, 'part')} of ${parts.length} could not be saved — their rows are listed as not applied. Upload the same file again to apply them (cards already decided are skipped).`
-        : null,
+      stoppedReason,
+      partsNote: stoppedReason
+        ? `Stopped — your approve right was turned off by head office while this file was applied. ${plural(parts.length - partsFailed, 'part')} of ${parts.length} were applied before that; the rest are listed as not applied.`
+        : partsFailed
+          ? `${plural(partsFailed, 'part')} of ${parts.length} could not be saved — their rows are listed as not applied. Upload the same file again to apply them (cards already decided are skipped).`
+          : null,
       // Sent by the messenger's drain (every ~30 s); outcomes show per card on the approvals list.
       messagesQueued: queued.length,
       messageNote: queued.length

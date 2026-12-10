@@ -30,6 +30,14 @@ export function viewerKindOf(role: string, assumed: boolean): ScratchViewerKind 
 
 export const seesAmounts = (kind: ScratchViewerKind): boolean => kind !== 'SALES';
 
+/**
+ * WhatsApp / SMS delivery status (per channel, message counters, "link not delivered") — head office, Gifsy and MIS
+ * only. Owner 2026-12-07: "we dont need to show whatsapp and sms delivery status to the sales team. It will create
+ * confusion." SALES see only the outlet's progress; the server never sends them delivery fields.
+ */
+export const seesDelivery = (kind: ScratchViewerKind): boolean => kind !== 'SALES';
+export const DELIVERY_REFUSED_MESSAGE = 'Delivery status is shown to head office, Gifsy and MIS only.';
+
 export function canExport(kind: ScratchViewerKind, levelCode: string | null | undefined): boolean {
   if (kind !== 'SALES') return true;
   const code = (levelCode ?? '').trim().toUpperCase();
@@ -46,14 +54,19 @@ export interface ScratchNav {
   reports: boolean;
   /** 1b B4 — the unclaimed-links list: every staff reader (SALES team-scoped). */
   unclaimed: boolean;
+  /** 1b B1 — card approvals: HO + Gifsy, and an MIS user head office allowed to approve (owner 2026-12-07). */
+  approvals: boolean;
+  /** Card history: HO / Gifsy / MIS; SALES only with someone below them (a manager with no team has nothing to see). */
+  cardHistory: boolean;
 }
 
 /**
  * Which /scratch menu items apply. Allocate: pool operators (HO, Gifsy) and SALES with anyone below them (incl. a
- * removed rep still holding cards — retrieval). Redeem: SALES only (OQ-3). Setup: Gifsy only (OQ-4). MIS: read-only.
+ * removed rep still holding cards — retrieval). Redeem: SALES only (OQ-3). Setup: Gifsy only (OQ-4). MIS: read-only,
+ * except Approvals when head office gave them "Can approve scratch cards" (`canApprove` — a live approver grant).
  * Reports (history Excel): HO / Gifsy / MIS + SALES at ZNM / NSM only (OQ-19). Unclaimed: every reader.
  */
-export function navFor(kind: ScratchViewerKind, opts: { hasTeam: boolean; canExport?: boolean }): ScratchNav {
+export function navFor(kind: ScratchViewerKind, opts: { hasTeam: boolean; canExport?: boolean; canApprove?: boolean }): ScratchNav {
   return {
     dashboard: true,
     allocate: kind === 'HO' || kind === 'GIFSY' || (kind === 'SALES' && opts.hasTeam),
@@ -62,6 +75,8 @@ export function navFor(kind: ScratchViewerKind, opts: { hasTeam: boolean; canExp
     setup: kind === 'GIFSY',
     reports: kind !== 'SALES' || opts.canExport === true,
     unclaimed: true,
+    approvals: kind === 'HO' || kind === 'GIFSY' || (kind === 'MIS' && opts.canApprove === true),
+    cardHistory: kind !== 'SALES' || opts.hasTeam,
   };
 }
 
@@ -161,6 +176,19 @@ export interface MessageIn {
   attemptedAt: Date | null;
   /** MessageDeliveryReceipt id (no FK) — the real delivery outcome lives there (§10A). */
   receiptId?: string | null;
+  /** The message's bodyVarsRef — a link message carries the `linkTokenHash` of the link it was sent with. */
+  bodyVarsRef?: unknown;
+}
+
+/**
+ * True when this link message carried the redemption's CURRENT link: its `bodyVarsRef.linkTokenHash` equals the
+ * redemption's `linkTokenHash` (the same test the messenger uses to refuse a stale send). Every resend / Gifsy "Get
+ * link" rotates the hash, so after an SMS-only resend the earlier WhatsApp message (now a dead link) is NOT the
+ * current link's delivery (owner 2026-12-07 channel choice). Exact match — no timestamps (DB vs app clocks differ).
+ */
+export function carriesCurrentLink(bodyVarsRef: unknown, currentLinkHash: string): boolean {
+  if (!bodyVarsRef || typeof bodyVarsRef !== 'object' || Array.isArray(bodyVarsRef)) return false;
+  return (bodyVarsRef as Record<string, unknown>).linkTokenHash === currentLinkHash;
 }
 
 export interface DeliveryOut {
@@ -181,18 +209,21 @@ const isNeverSent = (status: string, createdAt: Date, now: number) =>
   status === 'QUEUED' && now - createdAt.getTime() > SCRATCH_NEVER_SENT_AFTER_MS;
 
 /**
- * The current link's delivery per channel (the newest LINK / LINK_RESEND row of each channel), with the delivery
- * receipt applied. `receipts` = the batch-loaded receipt map (loadReceiptStates); absent ⇒ SENT reads "no report".
+ * The current link's delivery per channel (the newest LINK / LINK_RESEND row of each channel that carried the
+ * CURRENT link — `currentLinkHash`, see carriesCurrentLink), with the delivery receipt applied. A channel with no
+ * message for the current link is left out (the screens say "no message with the current link"). `receipts` = the
+ * batch-loaded receipt map (loadReceiptStates); absent ⇒ SENT reads "no report".
  */
 export function deliveryOf(
   messages: MessageIn[],
-  now: number = Date.now(),
-  receipts: Map<string, ScratchReceiptState> = new Map(),
+  now: number,
+  receipts: Map<string, ScratchReceiptState>,
+  currentLinkHash: string,
 ): DeliveryOut[] {
   const out: DeliveryOut[] = [];
   for (const ch of ['WHATSAPP', 'SMS'] as const) {
     const m = messages
-      .filter((x) => x.channel === ch && LINK_KINDS.includes(x.kind))
+      .filter((x) => x.channel === ch && LINK_KINDS.includes(x.kind) && carriesCurrentLink(x.bodyVarsRef, currentLinkHash))
       .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0];
     if (!m) continue;
     const neverSent = isNeverSent(m.status, m.createdAt, now);

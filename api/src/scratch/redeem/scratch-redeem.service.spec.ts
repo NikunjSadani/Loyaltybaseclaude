@@ -296,6 +296,7 @@ describe('ScratchRedeemService — security audit 2026-11-30', () => {
     outletProgress: 'LINK_SENT',
     linkIssuedAt: new Date(),
     linkSendCount: 1,
+    linkTokenHash: 'h-cur',
     redeemedBySalesUserId: 'su-rep',
     otpCodeId: 'otp1',
     outlet: { outletCode: '123456', outletCodeKey: '123456', name: null, inList: false },
@@ -310,57 +311,63 @@ describe('ScratchRedeemService — security audit 2026-11-30', () => {
     await expect(t.svc.redeem(REP as never, 'c1', redeemDto() as never)).resolves.toMatchObject({ replayed: true, redemption: { id: 'r1' } });
   });
 
-  it('the redemption view shows the REAL delivery status from the receipts (§10A): read / not delivered / waiting', async () => {
+  it('owner 2026-12-07: the SALES redeem reply carries NO delivery status — only the channels the link went to', async () => {
     const t = setup();
     const at = new Date();
     const m = (id: string, channel: string, receiptId: string | null) => ({
-      id, kind: 'LINK', channel, status: 'SENT', error: null, createdAt: at, sentAt: at, attemptedAt: at, receiptId,
+      id, kind: 'LINK', bodyVarsRef: { linkTokenHash: 'h-cur' }, channel, status: 'FAILED', error: 'DLT refused', createdAt: at, sentAt: at, attemptedAt: at, receiptId,
     });
     t.prisma.scratchRedemption.findFirst.mockResolvedValueOnce(prior({ clientId: 'pladis', messages: [m('m1', 'WHATSAPP', 'rw'), m('m2', 'SMS', 'rs')] }));
-    t.prisma.messageDeliveryReceipt = {
-      findMany: jest.fn().mockResolvedValue([
-        { id: 'rw', status: 'READ', failureReason: null },
-        { id: 'rs', status: 'FAILED', failureReason: 'Invalid number' },
-      ]),
-    };
+    t.prisma.messageDeliveryReceipt = { findMany: jest.fn().mockResolvedValue([]) };
     const r = await t.svc.redeem(REP as never, 'c1', redeemDto() as never);
-    expect(t.prisma.messageDeliveryReceipt.findMany).toHaveBeenCalledTimes(1);
-    expect(t.prisma.messageDeliveryReceipt.findMany.mock.calls[0][0].where).toEqual({ clientId: 'pladis', id: { in: ['rw', 'rs'] } });
-    expect(r.redemption.delivery).toEqual([
-      expect.objectContaining({ channel: 'WHATSAPP', status: 'READ', deliveryFailed: false }),
-      expect.objectContaining({ channel: 'SMS', status: 'FAILED', error: 'Not delivered: Invalid number', deliveryFailed: true }),
-    ]);
-    // Accepted by MSG91 on one channel, not delivered on the other ⇒ not "all sent"; the failure is named.
-    expect(r).toMatchObject({ allSent: false, anySent: true, failures: [{ channel: 'SMS', status: 'FAILED', error: 'Not delivered: Invalid number' }] });
-    expect(JSON.stringify(r.redemption)).not.toContain('clientId');
+    expect(r).toMatchObject({ replayed: true, deliveryHidden: true, channels: ['WHATSAPP', 'SMS'], redemption: { id: 'r1', delivery: null } });
+    expect(r).not.toHaveProperty('messages');
+    expect(r).not.toHaveProperty('failures');
+    expect(r).not.toHaveProperty('allSent');
+    expect(JSON.stringify(r)).not.toMatch(/DLT refused|FAILED|clientId|h-cur/);
+    expect(t.prisma.messageDeliveryReceipt.findMany).not.toHaveBeenCalled(); // no receipt read for a rep
   });
 
-  it('§10A: the FAILED receipt is persisted onto the scratch row (survives retention); a 24 h-old pending receipt reads NO_REPORT', async () => {
+  it('My redemptions (the rep’s own list): outlet progress only — delivery is null, no receipt read', async () => {
     const t = setup();
+    t.prisma.scratchRedemption.findMany = jest.fn().mockResolvedValue([
+      prior({ clientId: 'pladis', messages: [{ id: 'm1', kind: 'LINK', bodyVarsRef: { linkTokenHash: 'h-cur' }, channel: 'SMS', status: 'FAILED', error: 'DLT refused', createdAt: new Date(), sentAt: null, attemptedAt: null, receiptId: 'rs' }] }),
+    ]);
+    t.prisma.messageDeliveryReceipt = { findMany: jest.fn() };
+    const out = await t.svc.mine(REP as never, 'c1', {} as never);
+    expect(out.items[0]).toMatchObject({ id: 'r1', outletProgress: 'LINK_SENT', delivery: null });
+    expect(JSON.stringify(out)).not.toMatch(/DLT refused|FAILED/);
+    expect(t.prisma.messageDeliveryReceipt.findMany).not.toHaveBeenCalled();
+  });
+
+  describe('resend reply by role (owner 2026-12-07)', () => {
     const at = new Date();
-    const old = new Date(Date.now() - 25 * 3_600_000);
-    t.prisma.scratchRedemption.findFirst.mockResolvedValueOnce(
-      prior({
-        clientId: 'pladis',
-        messages: [
-          { id: 'm1', kind: 'LINK', channel: 'WHATSAPP', status: 'SENT', error: null, createdAt: old, sentAt: old, attemptedAt: old, receiptId: 'rw' },
-          { id: 'm2', kind: 'LINK', channel: 'SMS', status: 'SENT', error: null, createdAt: at, sentAt: at, attemptedAt: at, receiptId: 'rs' },
-        ],
-      }),
-    );
-    t.prisma.messageDeliveryReceipt = {
-      findMany: jest.fn().mockResolvedValue([
-        { id: 'rw', status: 'SENT', failureReason: null },
-        { id: 'rs', status: 'FAILED', failureReason: 'Invalid number' },
-      ]),
+    const resendSetup = (rowMessages: unknown[]) => {
+      const t = setup();
+      jest.spyOn(t.svc as any, 'rotate').mockResolvedValue({ redemptionId: 'r1', clientId: 'pladis', token: 'tok', messageIds: ['m3'] });
+      jest.spyOn(t.svc as any, 'sendLinks').mockResolvedValue([{ id: 'm3', kind: 'LINK_RESEND', channel: 'SMS', status: 'SENT', error: null }]);
+      t.prisma.clientDomain = { findMany: jest.fn().mockResolvedValue([]) };
+      t.prisma.messageDeliveryReceipt = { findMany: jest.fn().mockResolvedValue([]) };
+      t.prisma.scratchRedemption.findFirst.mockResolvedValue(prior({ clientId: 'pladis', messages: rowMessages }));
+      return t;
     };
-    (t.prisma.scratchMessage as Record<string, unknown>).updateMany = jest.fn().mockResolvedValue({ count: 1 });
-    const r = await t.svc.redeem(REP as never, 'c1', redeemDto() as never);
-    expect((t.prisma.scratchMessage as unknown as { updateMany: jest.Mock }).updateMany).toHaveBeenCalledWith({
-      where: { clientId: 'pladis', id: { in: ['m2'] }, status: 'SENT' },
-      data: { status: 'FAILED', error: 'Not delivered: Invalid number' },
+    const fresh = { id: 'm3', kind: 'LINK_RESEND', bodyVarsRef: { linkTokenHash: 'h-cur' }, channel: 'SMS', status: 'SENT', error: null, createdAt: at, sentAt: at, attemptedAt: at, receiptId: null };
+    const old = { id: 'm1', kind: 'LINK', bodyVarsRef: { linkTokenHash: 'h-old' }, channel: 'WHATSAPP', status: 'SENT', error: null, createdAt: new Date(at.getTime() - 600_000), sentAt: null, attemptedAt: null, receiptId: null };
+
+    it.each(['SALES_ISR', 'SALES_SO', 'SALES_ASM', 'SALES_STATE_HEAD', 'SALES_HO'])('%s: only the channels — no delivery, no per-channel outcome', async (role) => {
+      const t = resendSetup([fresh, old]);
+      const r = await t.svc.resend({ ...REP, role } as never, 'r1', { channels: ['SMS'] });
+      expect(r).toEqual({ redemption: expect.objectContaining({ id: 'r1', delivery: null }), channels: ['SMS'], deliveryHidden: true });
+      expect(JSON.stringify(r)).not.toMatch(/"status"|"SENT"|SENT_UNTRACKED|h-cur|h-old/);
     });
-    expect(r.redemption.delivery[0]).toMatchObject({ channel: 'WHATSAPP', status: 'NO_REPORT' });
+
+    it('HO: the real per-channel outcome; the view counts only messages of the CURRENT link (old WhatsApp left out)', async () => {
+      const t = resendSetup([fresh, old]);
+      const r = await t.svc.resend({ ...REP, role: 'CLIENT_ADMIN' } as never, 'r1', { channels: ['SMS'] });
+      expect(r).toMatchObject({ channels: ['SMS'], deliveryHidden: false, allSent: true, anySent: true, failures: [] });
+      expect(r.redemption.delivery).toEqual([expect.objectContaining({ channel: 'SMS', status: 'SENT_UNTRACKED' })]);
+      expect(JSON.stringify(r)).not.toMatch(/h-cur|h-old|linkTokenHash/);
+    });
   });
 
   it('idempotency: a reused key for a DIFFERENT outlet / mobile / cases / OTP ⇒ loud 409, never a silent replay', async () => {
@@ -377,5 +384,346 @@ describe('ScratchRedeemService — security audit 2026-11-30', () => {
       expect((e as Error).message).toMatch(word);
       expect((e as Error).message).toMatch(/SC-PL25-000007/);
     }
+  });
+});
+
+// ── "Hide the tier from reps and outlets" (owner 2026-12-07, tenant-scoped) ──
+describe('ScratchRedeemService — hide the tier (SALES_ISR + scratchHideTier ON)', () => {
+  const ON = { scratchCards: true, scratchHideTier: true };
+  const OFF = { scratchCards: true };
+  const clubs = [
+    { id: 'k-classic', name: 'Classic', sortOrder: 1, minCases: '10', capPerOutlet: 2, bands: [{ minCases: '10', cards: 2 }] },
+    { id: 'k-elite', name: 'Elite', sortOrder: 2, minCases: '50', capPerOutlet: 5, bands: [{ minCases: '50', cards: 5 }] },
+  ];
+  const withClubs = (features: unknown, held = 4) => {
+    const t = setup({ features, held });
+    t.prisma.scratchClub = { findMany: jest.fn().mockResolvedValue(clubs) };
+    t.prisma.scratchRedemption.groupBy = jest.fn().mockResolvedValue([]);
+    return t;
+  };
+  const campaignsOf = (features: unknown) => {
+    const t = setup({ features });
+    const base = { id: 'c1', code: 'PL25', name: 'Pilot', startsAt: new Date(now - 86_400_000), endsAt: new Date(now + 86_400_000), redemptionOn: true, outletIdPattern: null, outletIdMinLen: null, outletIdMaxLen: null, settings: {} };
+    t.prisma.scratchCampaign.findMany = jest.fn().mockResolvedValue([{ ...base, clubs: clubs.map(({ bands, ...k }) => k) }]);
+    t.prisma.scratchCard.groupBy = jest.fn().mockResolvedValue([
+      { clubId: 'k-classic', _count: { _all: 3 } },
+      { clubId: 'k-elite', _count: { _all: 2 } },
+    ]);
+    return t;
+  };
+
+  it('campaigns: ISR + ON ⇒ no clubs at all, ONE "cards in hand" total; SO (ON) and ISR (OFF) unchanged', async () => {
+    const isrOn = await campaignsOf(ON).svc.campaigns(REP as never);
+    expect(isrOn.campaigns[0]).toMatchObject({ tierHidden: true, clubs: [], cardsInHand: 5 });
+    expect(JSON.stringify(isrOn)).not.toMatch(/Classic|Elite|k-classic|k-elite/);
+
+    const soOn = await campaignsOf(ON).svc.campaigns({ ...REP, role: 'SALES_SO' } as never);
+    expect(soOn.campaigns[0]).toMatchObject({ tierHidden: false, cardsInHand: 5 });
+    expect(soOn.campaigns[0].clubs.map((k) => [k.name, k.held])).toEqual([['Classic', 3], ['Elite', 2]]);
+
+    const isrOff = await campaignsOf(OFF).svc.campaigns(REP as never);
+    expect(isrOff.campaigns[0].tierHidden).toBe(false);
+    expect(isrOff.campaigns[0].clubs).toHaveLength(2);
+  });
+
+  it('quote: ISR + ON ⇒ the club is left out (name, id, cap) and refusals never name it; OFF ⇒ as today', async () => {
+    const ok = await withClubs(ON).svc.quote(REP as never, 'c1', { outletCode: '123456', mobile: '9876543210', cumulativeCases: '12' });
+    expect(ok).toMatchObject({ ok: true, club: null, cardCount: 2, cardsInHand: 4 });
+    // nothing per club (audit 2026-12-08): no per-club entitlement / holding / per-mobile count
+    for (const k of ['entitlement', 'youHold', 'mobileIssued', 'alreadyIssued']) expect(ok).not.toHaveProperty(k);
+    expect(JSON.stringify(ok)).not.toMatch(/Classic|Elite|k-classic/);
+
+    const short = await withClubs(ON, 1).svc.quote(REP as never, 'c1', { outletCode: '123456', mobile: '9876543210', cumulativeCases: '12' });
+    expect(short).toMatchObject({ ok: false, code: 'NOT_ENOUGH_CARDS', club: null });
+    expect(short.message).toBe("You don't have the right cards for this outlet's cases — ask your manager to allocate more.");
+
+    const below = await withClubs(ON).svc.quote(REP as never, 'c1', { outletCode: '123456', mobile: '9876543210', cumulativeCases: '5' });
+    expect(below).toMatchObject({ ok: false, code: 'TOO_FEW_CASES', club: null }); // neutral code — never "CLUB"
+    expect(below.message).not.toMatch(/Classic|Elite|club/i);
+
+    const off = await withClubs(OFF, 1).svc.quote(REP as never, 'c1', { outletCode: '123456', mobile: '9876543210', cumulativeCases: '12' });
+    expect(off.club).toMatchObject({ name: 'Classic' });
+    expect(off.message).toMatch(/Classic/);
+    const so = await withClubs(ON, 1).svc.quote({ ...REP, role: 'SALES_SO' } as never, 'c1', { outletCode: '123456', mobile: '9876543210', cumulativeCases: '12' });
+    expect(so.club).toMatchObject({ name: 'Classic' });
+  });
+
+  it('My redemptions: ISR + ON ⇒ club null on every row; SO sees it', async () => {
+    const rowOf = (over: Record<string, unknown> = {}) => ({
+      id: 'r1', clientId: 'pladis', ref: 'SC-PL25-000001', createdAt: new Date(), cardCount: 2, casesBefore: '0', casesAfter: '12', outletMobile: '9876543210',
+      outletProgress: 'LINK_SENT', linkIssuedAt: new Date(), linkSendCount: 1, linkTokenHash: 'h', redeemedBySalesUserId: 'su-rep', otpCodeId: 'o',
+      outlet: { outletCode: '123456', outletCodeKey: '123456', name: null, inList: true }, club: { id: 'k-elite', name: 'Elite' }, messages: [], ...over,
+    });
+    const isr = setup({ features: ON });
+    isr.prisma.scratchRedemption.findMany = jest.fn().mockResolvedValue([rowOf()]);
+    const a = await isr.svc.mine(REP as never, 'c1', {} as never);
+    expect(a.items[0].club).toBeNull();
+    expect(JSON.stringify(a)).not.toContain('Elite');
+    const so = setup({ features: ON });
+    so.prisma.scratchRedemption.findMany = jest.fn().mockResolvedValue([rowOf()]);
+    const b = await so.svc.mine({ ...REP, role: 'SALES_SO' } as never, 'c1', {} as never);
+    expect(b.items[0].club).toEqual({ id: 'k-elite', name: 'Elite' });
+  });
+});
+
+describe('ScratchRedeemService — "Outlet beats + ISR mapping" switch (owner 2026-12-07 / 12-08, Pladis)', () => {
+  const ON = { scratchCards: true, scratchOutletMapping: true };
+  // HO ← SO(su-rep when the caller is an SO) ; su-rep ← su-isr1 ; su-other ← su-isr3
+  const edges = [
+    { id: 'su-ho', reportingToId: null, userId: 'u-ho', isActive: true, deletedAt: null },
+    { id: 'su-rep', reportingToId: 'su-ho', userId: 'u-rep', isActive: true, deletedAt: null },
+    { id: 'su-isr1', reportingToId: 'su-rep', userId: 'u-i1', isActive: true, deletedAt: null },
+    { id: 'su-other', reportingToId: 'su-ho', userId: 'u-o', isActive: true, deletedAt: null },
+    { id: 'su-isr3', reportingToId: 'su-other', userId: 'u-i3', isActive: true, deletedAt: null },
+  ];
+  const on = (over: Parameters<typeof setup>[0] = {}) => {
+    const t = setup({ features: ON, ...over });
+    t.prisma.salesUser.findMany = jest.fn().mockResolvedValue(edges);
+    // No same-name + beat outlet in the list (the key query); nothing to fill lazily.
+    t.prisma.scratchOutlet.findMany = jest.fn().mockResolvedValue([]);
+    t.prisma.$queryRaw = jest.fn().mockResolvedValue([]);
+    return t;
+  };
+  const SO = { ...REP, role: 'SALES_SO' };
+  const NEW = { newOutletName: 'Ravi Kirana', newOutletBeat: 'Andheri  Mon' };
+
+  it('switch OFF: outletId / new-outlet fields are ignored — the typed outlet ID is required as today', async () => {
+    const t = setup();
+    await expect(t.svc.sendOtp(REP as never, 'c1', { outletId: 'o1', mobile: '9876543210' } as never)).rejects.toThrow('Enter the outlet ID.');
+    await expect(t.svc.sendOtp(REP as never, 'c1', { ...NEW, mobile: '9876543210' } as never)).rejects.toThrow('Enter the outlet ID.');
+    expect(t.prisma.salesUser.findMany).toBeUndefined();
+  });
+
+  it('switch OFF: a mapped outlet is redeemable by anyone (no hierarchy read)', async () => {
+    const t = setup({ outlet: { outletCode: '123456', uploadMobile: null, boundMobile: null, mappedSalesUserId: 'su-isr3' } });
+    await expect(send(t)).resolves.toMatchObject({ sent: true });
+  });
+
+  it('ON: an outlet mapped to an ISR OUTSIDE the caller’s downline is refused at send-otp and quote with the plain message', async () => {
+    const msg = 'This outlet is mapped to another ISR — only they or their managers can give it cards.';
+    const t = on({ outlet: { outletCode: '123456', uploadMobile: null, boundMobile: null, mappedSalesUserId: 'su-isr3' } });
+    const e = await t.svc.sendOtp(SO as never, 'c1', { outletCode: '123456', mobile: '9876543210' }).catch((x) => x);
+    expect(e).toBeInstanceOf(ForbiddenException);
+    expect((e as Error).message).toBe(msg);
+    expect(t.msg91.sendOtp).not.toHaveBeenCalled();
+    const q = on({ outlet: { outletCode: '123456', uploadMobile: null, boundMobile: null, mappedSalesUserId: 'su-isr3' } });
+    await expect(q.svc.quote(SO as never, 'c1', { outletCode: '123456', mobile: '9876543210', cumulativeCases: '10' })).rejects.toThrow(msg);
+  });
+
+  it('ON: the mapped ISR’s manager (and the ISR itself) may redeem; unmapped outlets: anyone', async () => {
+    await expect(send(on({ outlet: { outletCode: '123456', uploadMobile: null, boundMobile: null, mappedSalesUserId: 'su-isr1' } }))).resolves.toMatchObject({ sent: true });
+    await expect(send(on({ outlet: { outletCode: '123456', uploadMobile: null, boundMobile: null, mappedSalesUserId: 'su-rep' } }))).resolves.toMatchObject({ sent: true });
+    await expect(send(on({ outlet: { outletCode: '123456', uploadMobile: null, boundMobile: null, mappedSalesUserId: null } }))).resolves.toMatchObject({ sent: true });
+  });
+
+  it('ON: a dropdown pick (outletId) keys the OTP on the outlet’s own stored key — a no-ID outlet included', async () => {
+    const t = on();
+    // 1st findFirst = the pick by id (tenant + campaign scoped); later = the outlet by key / other-outlet checks.
+    t.prisma.scratchOutlet.findFirst = jest
+      .fn()
+      .mockResolvedValueOnce({ outletCode: '', outletCodeKey: '~NO-ID~abc' })
+      .mockResolvedValueOnce({ id: 'o2', outletCode: '', outletCodeKey: '~NO-ID~abc', uploadMobile: null, boundMobile: null, mappedSalesUserId: null })
+      .mockResolvedValue(null);
+    await expect(t.svc.sendOtp(REP as never, 'c1', { outletId: 'o2', mobile: '9876543210' } as never)).resolves.toMatchObject({ sent: true });
+    expect(t.prisma.scratchOutlet.findFirst.mock.calls[0][0].where).toEqual({ clientId: 'pladis', campaignId: 'c1', id: 'o2' });
+    expect(t.prisma.otpCode.create.mock.calls[0][0].data.referenceId).toBe('c1:~NO-ID~abc');
+    const gone = on();
+    gone.prisma.scratchOutlet.findFirst = jest.fn().mockResolvedValue(null);
+    await expect(gone.svc.sendOtp(REP as never, 'c1', { outletId: 'nope', mobile: '9876543210' } as never)).rejects.toThrow(/Outlet not found/);
+  });
+
+  it('ON: a NEW outlet (name + beat, no ID) skips the outlet-ID format check, keys the OTP on a stable pending key, and needs both fields', async () => {
+    const t = on();
+    await expect(t.svc.sendOtp(REP as never, 'c1', { ...NEW, mobile: '9876543210' } as never)).resolves.toMatchObject({ sent: true });
+    const ref = t.prisma.otpCode.create.mock.calls[0][0].data.referenceId as string;
+    expect(ref).toMatch(/^c1:~NEW~[0-9a-f]{40}$/);
+    const again = on();
+    await again.svc.sendOtp(REP as never, 'c1', { newOutletName: ' ravi  kirana', newOutletBeat: 'ANDHERI MON', mobile: '9876543210' } as never);
+    expect(again.prisma.otpCode.create.mock.calls[0][0].data.referenceId).toBe(ref); // same outlet, any spacing / case
+    await expect(on().svc.sendOtp(REP as never, 'c1', { newOutletName: 'Ravi Kirana', mobile: '9876543210' } as never)).rejects.toThrow('Enter the beat name.');
+    await expect(on().svc.sendOtp(REP as never, 'c1', { newOutletBeat: 'Mon', mobile: '9876543210' } as never)).rejects.toThrow('Enter the outlet name.');
+  });
+
+  it('ON: a mobile already linked to a no-ID outlet names it by its name, never by its internal key', async () => {
+    const t = on({ outlet: null, other: { outletCode: '', boundMobile: '9876543210', name: 'Ravi Kirana' } });
+    await expect(t.svc.sendOtp(REP as never, 'c1', { ...NEW, mobile: '9876543210' } as never)).rejects.toThrow(
+      'This mobile is already linked to outlet — (new, no ID yet) Ravi Kirana for this campaign — one mobile per outlet.',
+    );
+  });
+
+  describe('submit: the new outlet is created with no ID, mapped only when an ISR creates it (owner 2026-12-08)', () => {
+    const fullRedeem = (user: typeof REP, features: unknown = ON) => {
+      const t = setup({ features });
+      const p = t.prisma;
+      p.salesUser.findMany = jest.fn().mockResolvedValue(edges);
+      p.scratchOutlet.findFirst = jest.fn().mockResolvedValue(null);
+      p.scratchOutlet.create = jest.fn(async ({ data }: any) => ({ id: 'o-new', cumulativeCases: '0', cardsIssued: 0, clubId: null, uploadMobile: null, boundMobile: null, nameSource: data.nameSource, ...data }));
+      p.scratchOutlet.update = jest.fn().mockResolvedValue({});
+      p.$queryRaw = jest.fn(async (strings: TemplateStringsArray) => {
+        const q = strings.join('');
+        if (q.includes('"nameKey" IS NULL')) return []; // name-key fill: nothing to fill
+        return q.includes('scratch_cards') ? [{ id: 'card1' }] : [{ id: 'c1' }];
+      });
+      p.scratchOutlet.findMany = jest.fn().mockResolvedValue([]); // no same-name + beat outlet; nothing to fill
+      p.scratchRedemption.findUnique = jest.fn().mockResolvedValue(null);
+      p.scratchRedemption.count = jest.fn().mockResolvedValue(0);
+      p.scratchRedemption.create = jest.fn().mockResolvedValue({ id: 'r-new', ref: 'SC-PL25-000001' });
+      p.scratchRedemption.groupBy = jest.fn().mockResolvedValue([]);
+      p.scratchRedemption.findFirst = jest.fn().mockResolvedValueOnce(null).mockResolvedValue({
+        id: 'r-new', clientId: 'pladis', ref: 'SC-PL25-000001', createdAt: new Date(), cardCount: 1, casesBefore: '0', casesAfter: '12', outletMobile: '9876543210',
+        outletProgress: 'LINK_SENT', linkIssuedAt: new Date(), linkSendCount: 1, linkTokenHash: 'h', redeemedBySalesUserId: 'su-rep', otpCodeId: 'otp1',
+        outlet: { id: 'o-new', outletCode: '', outletCodeKey: '~NO-ID~x', name: 'Ravi Kirana', inList: false, beatName: 'Andheri Mon' }, club: { id: 'k1', name: 'Silver' }, messages: [],
+      });
+      p.scratchClub = { findMany: jest.fn().mockResolvedValue([{ id: 'k1', name: 'Silver', sortOrder: 1, minCases: '10', capPerOutlet: 3, bands: [{ minCases: '10', cards: 1 }] }]) };
+      p.scratchCard.updateMany = jest.fn().mockResolvedValue({ count: 1 });
+      p.otpCode.findFirst = jest.fn().mockResolvedValue({ id: 'otp1' });
+      p.auditLog = { create: jest.fn().mockResolvedValue({}) };
+      p.clientDomain = { findMany: jest.fn().mockResolvedValue([]) };
+      const draw = { resolveZoneKey: jest.fn().mockResolvedValue('Z'), assignValuesToCards: jest.fn().mockResolvedValue({ zoneKey: 'Z', totalPaise: 1000n, forcedOffRatio: 0 }) };
+      const messenger = { sendLinkMessages: jest.fn().mockResolvedValue([]) };
+      const svc = new ScratchRedeemService(p as never, t.msg91 as never, draw as never, messenger as never);
+      return { svc, p };
+    };
+    const dto = { idempotencyKey: 'key-12345678', mobile: '9876543210', otpRef: 'otp1', cumulativeCases: '12', ...NEW };
+
+    it('ISR creator ⇒ mapped to that ISR; ID blank + synthetic key; beat stored; view says no ID yet', async () => {
+      const { svc, p } = fullRedeem(REP);
+      const r = await svc.redeem(REP as never, 'c1', dto as never);
+      const data = p.scratchOutlet.create.mock.calls[0][0].data;
+      expect(data).toMatchObject({ outletCode: '', name: 'Ravi Kirana', nameSource: 'REP', beatName: 'Andheri Mon', mappedSalesUserId: 'su-rep', inList: false });
+      expect(data.outletCodeKey).toMatch(/^~NO-ID~[0-9a-f]{36}$/);
+      expect(r.redemption).toMatchObject({ outletCode: '', noIdYet: true, outletName: 'Ravi Kirana' });
+      expect(p.auditLog.create.mock.calls[0][0].data.newValues).toMatchObject({ outletId: 'o-new', newOutletNoId: true });
+    });
+
+    it('a manager (SO) creator ⇒ left UNMAPPED', async () => {
+      const { svc, p } = fullRedeem(SO);
+      await svc.redeem(SO as never, 'c1', dto as never);
+      expect(p.scratchOutlet.create.mock.calls[0][0].data).toMatchObject({ outletCode: '', mappedSalesUserId: null });
+    });
+
+    it('switch OFF: a typed new outlet is created exactly as before (code + key, no beat / mapping fields)', async () => {
+      const { svc, p } = fullRedeem(REP, { scratchCards: true });
+      await svc.redeem(REP as never, 'c1', { ...dto, newOutletName: undefined, newOutletBeat: undefined, outletCode: '123456', outletName: 'Sharma' } as never);
+      const data = p.scratchOutlet.create.mock.calls[0][0].data;
+      expect(data).toMatchObject({ outletCode: '123456', outletCodeKey: '123456', name: 'Sharma' });
+      expect(data).not.toHaveProperty('beatName');
+      expect(data).not.toHaveProperty('mappedSalesUserId');
+    });
+  });
+});
+
+describe('ScratchRedeemService — mapping switch, audit fixes 2026-12-08', () => {
+  const ON = { scratchCards: true, scratchOutletMapping: true };
+  const edges = [
+    { id: 'su-ho', reportingToId: null, userId: 'u-ho', isActive: true, deletedAt: null },
+    { id: 'su-rep', reportingToId: 'su-ho', userId: 'u-rep', isActive: true, deletedAt: null },
+    { id: 'su-other', reportingToId: 'su-ho', userId: 'u-o', isActive: true, deletedAt: null },
+    { id: 'su-isr3', reportingToId: 'su-other', userId: 'u-i3', isActive: true, deletedAt: null },
+    { id: 'su-orphan', reportingToId: 'su-gone', userId: 'u-x', isActive: true, deletedAt: null }, // chain broken
+  ];
+  const on = (over: Parameters<typeof setup>[0] = {}, same: unknown[] = []) => {
+    const t = setup({ features: ON, ...over });
+    t.prisma.salesUser.findMany = jest.fn().mockResolvedValue(edges);
+    // The lazy key fill ($queryRaw: nothing to fill), then the canonical-key duplicate query.
+    t.prisma.$queryRaw = jest.fn().mockResolvedValue([]);
+    t.prisma.scratchOutlet.findMany = jest.fn(async ({ where }: any) => (where.nameKey ? same : []));
+    return t;
+  };
+  const NEW = { newOutletName: 'Ravi  Kirana', newOutletBeat: 'andheri mon', mobile: '9876543210' };
+
+  it('duplicate bypass: a NEW outlet whose name + beat is already in the list is refused — "pick it from the search"', async () => {
+    const t = on({}, [{ id: 'o1', mappedSalesUserId: null }]);
+    await expect(t.svc.sendOtp(REP as never, 'c1', NEW as never)).rejects.toThrow('This outlet is already in the list — pick it from the search.');
+    expect(t.msg91.sendOtp).not.toHaveBeenCalled();
+    const q = t.prisma.scratchOutlet.findMany.mock.calls.find((c: any) => c[0].where.nameKey)[0].where;
+    // Canonical keys (case / space / punctuation-insensitive); an existing outlet with NO beat matches any beat.
+    expect(q).toEqual({ clientId: 'pladis', campaignId: 'c1', nameKey: 'ravi kirana', OR: [{ beatKey: 'andheri mon' }, { beatKey: null }, { beatKey: '' }] });
+    await expect(on({}, [{ id: 'o1', mappedSalesUserId: null }]).svc.quote(REP as never, 'c1', { ...NEW, cumulativeCases: '10' } as never)).rejects.toThrow(/already in the list/);
+    // One-screen redeem (2026-12-09): shown next to Outlet ("Search again"), not next to the new-outlet name box.
+    const e = await on({}, [{ id: 'o1', mappedSalesUserId: null }]).svc.sendOtp(REP as never, 'c1', NEW as never).catch((x) => x);
+    expect((e.getResponse() as { details: { field: string } }).details.field).toBe('outlet');
+    // Other new-outlet name problems stay on the name box.
+    const bad = await on().svc.sendOtp(REP as never, 'c1', { ...NEW, newOutletName: 'Visit www.win.com' } as never).catch((x) => x);
+    expect((bad.getResponse() as { details: { field: string } }).details.field).toBe('newOutletName');
+  });
+
+  it('duplicate of an outlet mapped to ANOTHER ISR ⇒ the mapped-to-another-ISR refusal (no hint it exists for someone else)', async () => {
+    const t = on({}, [{ id: 'o1', mappedSalesUserId: 'su-isr3' }]);
+    await expect(t.svc.sendOtp({ ...REP, role: 'SALES_SO' } as never, 'c1', NEW as never)).rejects.toThrow('This outlet is mapped to another ISR — only they or their managers can give it cards.');
+  });
+
+  it('a typed outlet ID that is not in the list is refused (switch ON) — before the format check', async () => {
+    const t = on({ outlet: null });
+    await expect(t.svc.sendOtp(REP as never, 'c1', { outletCode: 'AB', mobile: '9876543210' })).rejects.toThrow('Pick the outlet from the search, or add it as a new outlet.');
+  });
+
+  it('a picked outlet that vanished (or got its ID) ⇒ 409 "The outlet changed — search again", never created', async () => {
+    const t = on();
+    t.prisma.scratchOutlet.findFirst = jest.fn().mockResolvedValueOnce({ outletCode: '', outletCodeKey: '~NO-ID~abc' }).mockResolvedValue(null);
+    const e = await t.svc.sendOtp(REP as never, 'c1', { outletId: 'o2', mobile: '9876543210' } as never).catch((x) => x);
+    expect(e).toBeInstanceOf(ConflictException);
+    expect((e as Error).message).toBe('The outlet changed — search again.');
+  });
+
+  it('SALES_HO may redeem every mapped outlet — an orphaned subtree included', async () => {
+    const HO = { ...REP, role: 'SALES_HO', sub: 'u-ho' };
+    const t = on({ outlet: { outletCode: '123456', uploadMobile: null, boundMobile: null, mappedSalesUserId: 'su-orphan' } });
+    t.prisma.salesUser.findFirst = jest.fn().mockResolvedValue({ id: 'su-ho', isActive: true });
+    await expect(t.svc.sendOtp(HO as never, 'c1', { outletCode: '123456', mobile: '9876543210' })).resolves.toMatchObject({ sent: true });
+    const so = on({ outlet: { outletCode: '123456', uploadMobile: null, boundMobile: null, mappedSalesUserId: 'su-orphan' } });
+    so.prisma.salesUser.findFirst = jest.fn().mockResolvedValue({ id: 'su-ho', isActive: true });
+    await expect(so.svc.sendOtp({ ...HO, role: 'SALES_STATE_HEAD' } as never, 'c1', { outletCode: '123456', mobile: '9876543210' })).rejects.toThrow(/mapped to another ISR/);
+  });
+});
+
+describe('ScratchRedeemService — canonical-key duplicate check (audit 2026-12-08)', () => {
+  const ON = { scratchCards: true, scratchOutletMapping: true };
+  const keyed = (rows: Array<{ id: string; name: string | null; beatName: string | null; mappedSalesUserId?: string | null }>) => {
+    const t = setup({ features: ON });
+    t.prisma.salesUser.findMany = jest.fn().mockResolvedValue([{ id: 'su-rep', reportingToId: null, userId: 'u-rep', isActive: true, deletedAt: null }]);
+    // A tiny in-memory "table" with the SAME key rule the API writes (outletTextKey).
+    const { outletTextKey } = require('../outlets/outlet-mapping');
+    const table = rows.map((r) => ({ ...r, nameKey: null as string | null, beatKey: null as string | null, mappedSalesUserId: r.mappedSalesUserId ?? null }));
+    // The fill reads unkeyed rows with $queryRaw (id order, SKIP LOCKED); the check reads by key.
+    t.prisma.$queryRaw = jest.fn(async (strings: TemplateStringsArray) =>
+      strings.join('').includes('"nameKey" IS NULL') ? table.filter((r) => (r.nameKey == null && r.name != null) || (r.beatKey == null && r.beatName != null)) : [],
+    );
+    t.prisma.scratchOutlet.findMany = jest.fn(async ({ where }: any) => table.filter((r) => r.nameKey === where.nameKey && where.OR.some((o: any) => o.beatKey === r.beatKey)));
+    t.prisma.$executeRaw = jest.fn(async (_s: unknown, ids: string[], nks: string[], bks: string[]) => {
+      if (Array.isArray(ids)) ids.forEach((id, i) => Object.assign(table.find((r) => r.id === id)!, { nameKey: nks[i] ?? null, beatKey: bks[i] ?? null }));
+      return 1;
+    });
+    void outletTextKey;
+    return t;
+  };
+  const send = (t: ReturnType<typeof setup>, name: string, beat: string) => t.svc.sendOtp(REP as never, 'c1', { newOutletName: name, newOutletBeat: beat, mobile: '9876543210' } as never);
+  const REFUSED = 'This outlet is already in the list — pick it from the search.';
+
+  it.each([
+    ['Sharma Stores.', 'Mon'],
+    ['Sharma-Stores', 'mon'],
+    ['Sharma Stores', 'MON'],
+    ['	Sharma Stores', ' Mon '],
+  ])('"%s" / "%s" matches the listed "Sharma Stores" (beat Mon) — refused', async (name, beat) => {
+    await expect(send(keyed([{ id: 'o1', name: 'Sharma Stores', beatName: 'Mon' }]), name, beat)).rejects.toThrow(REFUSED);
+  });
+
+  it('an existing outlet with a BLANK beat matches the same name under ANY typed beat', async () => {
+    await expect(send(keyed([{ id: 'o1', name: 'Sharma Stores', beatName: null }]), 'sharma stores', 'Tue')).rejects.toThrow(REFUSED);
+    await expect(send(keyed([{ id: 'o1', name: 'Sharma Stores', beatName: '   ' }]), 'sharma stores', 'Tue')).rejects.toThrow(REFUSED);
+  });
+
+  it('a different beat with a beat set is NOT a match (a real second shop); keys were filled lazily', async () => {
+    const t = keyed([{ id: 'o1', name: 'Sharma Stores', beatName: 'Mon' }]);
+    await expect(send(t, 'Sharma Stores', 'Tue')).resolves.toMatchObject({ sent: true });
+    expect(t.prisma.$executeRaw).toHaveBeenCalled();
+  });
+});
+
+describe('ScratchRedeemService — NOID- is never an Outlet ID (re-audit N7)', () => {
+  it('switch ON: a typed "NOID-…" code is refused; switch OFF: unchanged', async () => {
+    const t = setup({ features: { scratchCards: true, scratchOutletMapping: true } });
+    await expect(t.svc.sendOtp(REP as never, 'c1', { outletCode: 'NOID-clabc', mobile: '9876543210' })).rejects.toThrow('Pick the outlet from the search, or add it as a new outlet.');
   });
 });

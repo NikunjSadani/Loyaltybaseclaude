@@ -14,7 +14,11 @@
  * keyed by KpiDef.code; outlet codes match EXACTLY as stored.
  *
  * Universe = the LIVE roster (`liveOutletWhere`: not deleted / deactivated / PARKED / NOT_INTERESTED —
- * never `isActive:true`, so KYC-pending outlets, which DO bill, are included). Nothing is dropped silently:
+ * never `isActive:true`) AND — by default, owner 2026-12-09 "approved outlets only in the Overview" — only outlets
+ * whose KYC is APPROVED (overview-kyc-scope.ts: the engine's canonical `loadOutletPayability` gate). The excluded
+ * outlets (in the filters) are COUNTED in `kycNotApproved` and classified by the same rule in `kycExcluded` (so each
+ * list can say how many not-approved outlets would have been in it). `kycScope: 'ALL'` keeps the old every-live-outlet
+ * universe (no caller uses it since the owner's 2026-12-09 "approved only everywhere"; kept for tests / tooling). Nothing is dropped silently:
  *   - outlets outside the KPI's APPLIES-TO scope → `notCovered` (count + drill-down `NOT_COVERED`);
  *   - target rows whose outlet is not in the live roster → `targetsOutsideRoster` (count, tenant-wide).
  *
@@ -29,6 +33,7 @@ import { kpiOutletPredicate } from '../../sales/outlet-kpi-scope.helper';
 import { descendantSalesUserIds } from '../../sales/sales-hierarchy-access.helper';
 import { loadLastApplied } from '../../sales-import/apply/last-applied';
 import { liveOutletWhere, loadAvailablePrograms, normalizeFilterParam } from './dashboard-program-filter';
+import { APPROVED_OUTLET_SELECT, loadApprovedOutletCodes, type OverviewKycScope } from './overview-kyc-scope';
 
 // ─── Buckets ────────────────────────────────────────────────────────────────────────────────────
 
@@ -239,6 +244,16 @@ export interface BillingProgressData extends BillingPace {
   notCovered: BillingOutletRow[];
   /** Positive-target rows for this KPI + month whose outlet is NOT in the live roster (tenant-wide; never counted above). */
   targetsOutsideRoster: number;
+  /** APPROVED = approved-KYC outlets only (the Overview); ALL = every live outlet. */
+  kycScope: OverviewKycScope;
+  /** Live outlets in the filters left out because their KYC is not approved (0 under kycScope ALL). */
+  kycNotApproved: number;
+  /**
+   * The left-out (not-approved) outlets, classified by the SAME rule as the card — so a bucket / behind-pace list or
+   * its Excel can say how many not-approved outlets would have been in THAT list (`selectKycExcludedRows`). Empty when
+   * there is no enabled KPI (only the count is known then).
+   */
+  kycExcluded: { inScope: BillingOutletRow[]; noTarget: BillingOutletRow[]; notCovered: BillingOutletRow[] };
   /** The selected manager's display name (null when unfiltered / unknown). */
   managerName: string | null;
   availablePrograms: string[];
@@ -396,13 +411,20 @@ export function reportKpiAsOf(
   return clampAsOf(asOf, now);
 }
 
+export interface BillingProgressOptions {
+  /** Default APPROVED (the Overview — owner 2026-12-09). ALL = every live outlet (the daily-digest email). */
+  kycScope?: OverviewKycScope;
+}
+
 export async function loadBillingProgress(
   prisma: PrismaService,
   clientId: string,
   f: BillingProgressFilters,
   now: Date,
+  opts: BillingProgressOptions = {},
 ): Promise<BillingProgressData> {
   const month = f.month ?? istMonthKey(now);
+  const kycScope: OverviewKycScope = opts.kycScope ?? 'APPROVED';
 
   const [kpiRows, outlets, salesUsers, levels, targetRows, salesRows, availablePrograms, lastApplied] = await Promise.all([
     prisma.kpiDef.findMany({
@@ -421,6 +443,7 @@ export async function loadBillingProgress(
         name: true,
         programName: true,
         programCategory: true,
+        ...APPROVED_OUTLET_SELECT,
         outletType: { select: { code: true } },
         salesAssignments: {
           where: { unassignedAt: null },
@@ -474,12 +497,27 @@ export async function loadBillingProgress(
     month,
     asOf,
     ...pace,
+    kycScope,
     managerName,
     availablePrograms,
     availableOutletTypes,
     availableManagers,
   };
-  if (!kpiDef) return { ...base, kpi: null, inScope: [], noTarget: [], notCovered: [], targetsOutsideRoster: 0 };
+  // Approved-KYC outlets only (the canonical engine gate — ONE kycSubmission read). null = every live outlet (ALL).
+  const approvedCodes = kycScope === 'APPROVED' ? await loadApprovedOutletCodes(prisma, clientId, outlets) : null;
+  const notApproved = (outletCode: string) => !!approvedCodes && !approvedCodes.has(outletCode);
+  const emptyExcluded = { inScope: [], noTarget: [], notCovered: [] };
+
+  if (!kpiDef) {
+    // No KPI → the card is hidden; the not-approved count (same definition: live roster ∩ filters) is still exact.
+    let n = 0;
+    for (const o of outlets) {
+      const reps = o.salesAssignments.map((a) => a.salesUserId);
+      if (!outletPassesBillingFilters({ programName: o.programName ?? null, outletType: o.outletType?.code ?? null, repIds: reps }, f, downline)) continue;
+      if (notApproved(o.outletCode)) n++;
+    }
+    return { ...base, kpi: null, inScope: [], noTarget: [], notCovered: [], targetsOutsideRoster: 0, kycNotApproved: n, kycExcluded: emptyExcluded };
+  }
 
   /**
    * Nearest LIVE self-or-ancestor with level code `code` (cycle-safe). G3: the walk passes THROUGH a deleted
@@ -507,13 +545,14 @@ export async function loadBillingProgress(
   let targetsOutsideRoster = 0;
   for (const [outletCode, t] of targetByCode) if (t > 0 && !rosterCodes.has(outletCode)) targetsOutsideRoster++;
 
-  const inScope: BillingOutletRow[] = [];
-  const noTarget: BillingOutletRow[] = [];
-  const notCovered: BillingOutletRow[] = [];
+  const counted = { inScope: [] as BillingOutletRow[], noTarget: [] as BillingOutletRow[], notCovered: [] as BillingOutletRow[] };
+  // KYC not approved → classified by the same rule but kept OFF the card (counted, and per list for the drill-downs).
+  const excluded = { inScope: [] as BillingOutletRow[], noTarget: [] as BillingOutletRow[], notCovered: [] as BillingOutletRow[] };
   for (const o of outlets) {
     const type = o.outletType?.code ?? null;
     const reps = o.salesAssignments.map((a) => a.salesUserId);
     if (!outletPassesBillingFilters({ programName: o.programName ?? null, outletType: type, repIds: reps }, f, downline)) continue;
+    const dest = notApproved(o.outletCode) ? excluded : counted;
     const row: BillingOutletRow = {
       outletCode: o.outletCode,
       outletName: o.name,
@@ -543,7 +582,7 @@ export async function loadBillingProgress(
       // Outside the KPI's applies-to scope: listed with its REAL stored values (never silently dropped, never a
       // fake 0), but NOT counted in any total — the platform rule for out-of-scope (outlet, KPI) values.
       row.note = NOT_COVERED_NOTE;
-      notCovered.push(row);
+      dest.notCovered.push(row);
       continue;
     }
     if (cls.kind === 'BUCKET') {
@@ -552,19 +591,21 @@ export async function loadBillingProgress(
       row.bucket = bucket;
       row.pct = displayPct(target, achieved, bucket);
       row.behindPace = pace.pacePct !== null && !isMet(target, achieved) && rawPct < pace.pacePct;
-      inScope.push(row);
+      dest.inScope.push(row);
     } else {
-      noTarget.push(row);
+      dest.noTarget.push(row);
     }
   }
 
   return {
     ...base,
     kpi: { code: kpiDef.code, label: kpiDef.label, unit: kpiDef.unit ?? '' },
-    inScope,
-    noTarget,
-    notCovered,
+    inScope: counted.inScope,
+    noTarget: counted.noTarget,
+    notCovered: counted.notCovered,
     targetsOutsideRoster,
+    kycNotApproved: excluded.inScope.length + excluded.noTarget.length + excluded.notCovered.length,
+    kycExcluded: excluded,
   };
 }
 
@@ -584,11 +625,14 @@ export function summarizeBillingProgress(d: BillingProgressData) {
     pacePct: d.pacePct,
     paceAsOf: d.paceAsOf,
     fullMonth: d.fullMonth,
-    /** Outlets with a positive target for the KPI (KYC-pending outlets included — they bill). */
+    /** Outlets with a positive target for the KPI (approved-KYC outlets only under kycScope APPROVED). */
     outletsInScope: total,
     outletsWithoutTarget: d.noTarget.length,
     outletsNotCovered: d.notCovered.length,
     targetsOutsideRoster: d.targetsOutsideRoster,
+    kycScope: d.kycScope,
+    /** Live outlets in the filters left out because their KYC is not approved (shown, never silent). */
+    outletsKycNotApproved: d.kycNotApproved,
     /** Σ over the outlets WITH a target only (`outletsInScope`). */
     totals: { targetSum: sum(d.inScope, 'target'), achievedSum: sum(d.inScope, 'achieved') },
     behindPace: { count: behind.length, targetSum: sum(behind, 'target'), achievedSum: sum(behind, 'achieved') },
@@ -610,7 +654,7 @@ export function summarizeBillingProgress(d: BillingProgressData) {
 }
 
 /** The rows behind one tile, sorted pct ascending then target descending (then code, for a stable page order). */
-export function selectBillingRows(d: BillingProgressData, key: BillingListKey): BillingOutletRow[] {
+export function selectBillingRows(d: Pick<BillingProgressData, 'inScope' | 'noTarget' | 'notCovered'>, key: BillingListKey): BillingOutletRow[] {
   const rows =
     key === 'NO_TARGET'
       ? d.noTarget
@@ -622,6 +666,11 @@ export function selectBillingRows(d: BillingProgressData, key: BillingListKey): 
   return [...rows].sort(
     (a, b) => a.rawPct - b.rawPct || b.target - a.target || a.outletCode.localeCompare(b.outletCode),
   );
+}
+
+/** The NOT-approved outlets that would have been in one list (bucket / behind pace / no target / not covered). */
+export function selectKycExcludedRows(d: BillingProgressData, key: BillingListKey): BillingOutletRow[] {
+  return selectBillingRows(d.kycExcluded, key);
 }
 
 /** Public row shape (drops the internal sort/bucket fields). */

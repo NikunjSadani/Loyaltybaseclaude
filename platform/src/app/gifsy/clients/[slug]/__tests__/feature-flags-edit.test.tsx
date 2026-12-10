@@ -158,10 +158,10 @@ describe('Feature Flags editor (real PATCH persistence)', () => {
       'Enable Hubble Voucher Auto-Issue', 'Enable RLP/BSC Sales Toggle', 'Enable Catalogue MRP Slash',
       'Enable Partner Dashboard V2 (Trade)', 'Enable Capture bank/UPI at redemption', 'Enable Help & videos',
       'Enable Wallet: "Incl. Activation" (wholesalers)', "Enable This month's offers", 'Enable Sales Import (DMS file)',
-      'Enable Scratch cards module', 'Enable Scratch-only client (hide loyalty modules)',
+      'Enable Scratch cards module', 'Enable Scratch-only client',
     ]);
     expect(screen.getByRole('switch', { name: 'Enable Scratch cards module' })).toHaveAttribute('aria-checked', 'false');
-    expect(screen.getByRole('switch', { name: 'Enable Scratch-only client (hide loyalty modules)' })).toHaveAttribute('aria-checked', 'false');
+    expect(screen.getByRole('switch', { name: 'Enable Scratch-only client' })).toHaveAttribute('aria-checked', 'false');
   });
 
   it('FF5: toggling Scratch cards module ON PATCHes exactly { features: { scratchCards: true } }', async () => {
@@ -177,17 +177,153 @@ describe('Feature Flags editor (real PATCH persistence)', () => {
     await waitFor(() => {
       expect(screen.getByRole('switch', { name: 'Disable Scratch cards module' })).toHaveAttribute('aria-checked', 'true');
     });
-    expect(screen.getByRole('switch', { name: 'Enable Scratch-only client (hide loyalty modules)' })).toHaveAttribute('aria-checked', 'false');
+    expect(screen.getByRole('switch', { name: 'Enable Scratch-only client' })).toHaveAttribute('aria-checked', 'false');
   });
 
   it('FF6: Scratch-only refused by the server (module OFF) → reason shown, switch stays OFF', async () => {
     const MSG = 'Scratch-only client needs the Scratch cards module ON.';
     vi.stubGlobal('fetch', mockFetch(() => ({ status: 400, ok: false, json: async () => ({ success: false, error: MSG }) })));
     await renderPage();
-    fireEvent.click(await screen.findByRole('switch', { name: 'Enable Scratch-only client (hide loyalty modules)' }));
+    fireEvent.click(await screen.findByRole('switch', { name: 'Enable Scratch-only client' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Turn on scratch-only' })); // confirm (FF6b)
     await waitFor(() => {
       expect(screen.getByTestId('feature-flags-error')).toHaveTextContent(MSG);
     });
-    expect(screen.getByRole('switch', { name: 'Enable Scratch-only client (hide loyalty modules)' })).toHaveAttribute('aria-checked', 'false');
+    expect(screen.getByRole('switch', { name: 'Enable Scratch-only client' })).toHaveAttribute('aria-checked', 'false');
+  });
+
+  // Audit 2026-12-09 (lane 2): switching scratch-only ON now also blocks the brand's staff at the API (ScratchOnlyGuard) —
+  // the console asks first. OFF (and every other flag) saves at once, unchanged.
+  describe('FF6b: Scratch-only ON asks for confirmation first', () => {
+    const SO = 'Scratch-only client';
+    const COPY = "Scratch-only blocks every non-scratch screen and API for this brand's staff (Gifsy is never blocked). Turn it on?";
+    const withFeatures = (features: Record<string, unknown>, patchSpy: ReturnType<typeof vi.fn>) =>
+      vi.fn((url: string, init?: RequestInit) => {
+        if (!init || init.method !== 'PATCH') {
+          return Promise.resolve({ status: 200, ok: true, json: async () => ({ success: true, data: { ...CONFIG, features: { ...CONFIG.features, ...features } } }) });
+        }
+        const body = JSON.parse(init.body as string);
+        patchSpy(url, body);
+        return Promise.resolve({
+          status: 200, ok: true,
+          json: async () => ({ success: true, data: { id: '1', internalName: CONFIG.internalName, status: 'ACTIVE', features: { ...features, ...body.features } } }),
+        });
+      });
+
+    it('click → dialog with the warning; Cancel → NO PATCH, switch stays OFF', async () => {
+      const patchSpy = vi.fn();
+      vi.stubGlobal('fetch', withFeatures({ scratchCards: true }, patchSpy));
+      await renderPage();
+      fireEvent.click(await screen.findByRole('switch', { name: `Enable ${SO}` }));
+      const dialog = await screen.findByTestId('scratch-only-confirm');
+      expect(dialog).toHaveTextContent(COPY);
+      expect(screen.getByText('Tenant: Bajaj Consumer Care Ltd')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      await waitFor(() => expect(screen.queryByTestId('scratch-only-confirm')).not.toBeInTheDocument());
+      expect(patchSpy).not.toHaveBeenCalled();
+      expect(screen.getByRole('switch', { name: `Enable ${SO}` })).toHaveAttribute('aria-checked', 'false');
+    });
+
+    it('Confirm → PATCHes exactly { features: { scratchOnly: true } } and the switch flips ON', async () => {
+      const patchSpy = vi.fn();
+      vi.stubGlobal('fetch', withFeatures({ scratchCards: true }, patchSpy));
+      await renderPage();
+      fireEvent.click(await screen.findByRole('switch', { name: `Enable ${SO}` }));
+      expect(patchSpy).not.toHaveBeenCalled(); // nothing saved before the confirm
+      fireEvent.click(await screen.findByRole('button', { name: 'Turn on scratch-only' }));
+      await waitFor(() => expect(patchSpy).toHaveBeenCalledTimes(1));
+      expect(patchSpy.mock.calls[0][1]).toEqual({ features: { scratchOnly: true } });
+      await waitFor(() => expect(screen.getByRole('switch', { name: `Disable ${SO}` })).toHaveAttribute('aria-checked', 'true'));
+    });
+
+    it('M-d: Escape closes the dialog — NO PATCH, switch stays OFF', async () => {
+      const patchSpy = vi.fn();
+      vi.stubGlobal('fetch', withFeatures({ scratchCards: true }, patchSpy));
+      await renderPage();
+      fireEvent.click(await screen.findByRole('switch', { name: `Enable ${SO}` }));
+      const dialog = await screen.findByTestId('scratch-only-confirm');
+      fireEvent.keyDown(dialog, { key: 'Escape', code: 'Escape' });
+      await waitFor(() => expect(screen.queryByTestId('scratch-only-confirm')).not.toBeInTheDocument());
+      expect(patchSpy).not.toHaveBeenCalled();
+      expect(screen.getByRole('switch', { name: `Enable ${SO}` })).toHaveAttribute('aria-checked', 'false');
+    });
+
+    it('M-c: the switch description says every other screen AND API is blocked (Gifsy never)', async () => {
+      vi.stubGlobal('fetch', withFeatures({ scratchCards: true }, vi.fn()));
+      await renderPage();
+      await screen.findByRole('switch', { name: `Enable ${SO}` });
+      expect(
+        screen.getByText(/^Staff can use only scratch cards; every other screen and API is blocked \(Gifsy is never blocked\)\./),
+      ).toBeInTheDocument();
+    });
+
+    it('switching scratch-only OFF saves at once — no dialog', async () => {
+      const patchSpy = vi.fn();
+      vi.stubGlobal('fetch', withFeatures({ scratchCards: true, scratchOnly: true }, patchSpy));
+      await renderPage();
+      fireEvent.click(await screen.findByRole('switch', { name: `Disable ${SO}` }));
+      await waitFor(() => expect(patchSpy).toHaveBeenCalledTimes(1));
+      expect(patchSpy.mock.calls[0][1]).toEqual({ features: { scratchOnly: false } });
+      expect(screen.queryByTestId('scratch-only-confirm')).not.toBeInTheDocument();
+    });
+  });
+
+  // Owner 2026-12-07: "Hide the tier from reps and outlets" — a per-client scratch sub-switch, Gifsy-only (this console).
+  describe('FF7: "Hide the tier from reps and outlets" (scratch sub-switch)', () => {
+    const HIDE = 'Hide the tier from reps and outlets';
+    const withScratch = (features: Record<string, unknown>, patchImpl: (url: string, init: RequestInit) => unknown) =>
+      vi.fn((url: string, init?: RequestInit) => {
+        if (!init || init.method !== 'PATCH') {
+          return Promise.resolve({ status: 200, ok: true, json: async () => ({ success: true, data: { ...CONFIG, features: { ...CONFIG.features, ...features } } }) });
+        }
+        return Promise.resolve(patchImpl(url, init));
+      });
+
+    it('not offered while the scratch module is OFF (every non-scratch tenant)', async () => {
+      vi.stubGlobal('fetch', mockFetch(() => ({ status: 200, ok: true, json: async () => ({ success: true, data: {} }) })));
+      await renderPage();
+      await screen.findByRole('switch', { name: 'Enable Scratch cards module' });
+      expect(screen.queryByRole('switch', { name: `Enable ${HIDE}` })).toBeNull();
+      expect(screen.queryByText(HIDE)).toBeNull();
+    });
+
+    it('module ON: shown OFF (absent key), indented under the module; toggling PATCHes exactly { features: { scratchHideTier: true } }', async () => {
+      const patchSpy = vi.fn();
+      vi.stubGlobal(
+        'fetch',
+        withScratch({ scratchCards: true }, (url, init) => {
+          patchSpy(url, JSON.parse(init.body as string));
+          return { status: 200, ok: true, json: async () => ({ success: true, data: { id: '1', internalName: CONFIG.internalName, status: 'ACTIVE', features: { scratchCards: true, scratchHideTier: true } } }) };
+        }),
+      );
+      await renderPage();
+      const sw = await screen.findByRole('switch', { name: `Enable ${HIDE}` });
+      expect(sw).toHaveAttribute('aria-checked', 'false');
+      expect(screen.getByTestId('scratch-sub-switch-scratchHideTier').className).toMatch(/ml-6/);
+      fireEvent.click(sw);
+      await waitFor(() => expect(patchSpy).toHaveBeenCalled());
+      expect(patchSpy.mock.calls[0][0]).toMatch(/\/api\/gifsy\/clients\/bajaj$/);
+      expect(patchSpy.mock.calls[0][1]).toEqual({ features: { scratchHideTier: true } });
+      await waitFor(() => expect(screen.getByRole('switch', { name: `Disable ${HIDE}` })).toHaveAttribute('aria-checked', 'true'));
+    });
+
+    it('Outlet beats + ISR mapping: a second scratch sub-switch, OFF by default, PATCHes only its own key', async () => {
+      const MAP = 'Outlet beats + ISR mapping';
+      const patchSpy = vi.fn();
+      vi.stubGlobal(
+        'fetch',
+        withScratch({ scratchCards: true }, (url, init) => {
+          patchSpy(url, JSON.parse(init.body as string));
+          return { status: 200, ok: true, json: async () => ({ success: true, data: { id: '1', internalName: CONFIG.internalName, status: 'ACTIVE', features: { scratchCards: true, scratchOutletMapping: true } } }) };
+        }),
+      );
+      await renderPage();
+      const sw = await screen.findByRole('switch', { name: `Enable ${MAP}` });
+      expect(sw).toHaveAttribute('aria-checked', 'false');
+      expect(screen.getByTestId('scratch-sub-switch-scratchOutletMapping').className).toMatch(/ml-6/);
+      fireEvent.click(sw);
+      await waitFor(() => expect(patchSpy).toHaveBeenCalled());
+      expect(patchSpy.mock.calls[0][1]).toEqual({ features: { scratchOutletMapping: true } });
+    });
   });
 });

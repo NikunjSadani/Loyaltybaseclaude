@@ -28,6 +28,7 @@ import {
   buildHierarchyChainExportRows,
 } from '@/lib/employee-hierarchy';
 import { useClientConfig } from '@/lib/platform/client-config-context';
+import { SCRATCH_PORTAL_HOME, useScratchOnlyAdminPage } from '@/lib/scratch-landing';
 import { useAuthClientId } from '@/lib/platform/use-auth-tenant';
 import type {
   TenantHierarchyLevel,
@@ -265,6 +266,7 @@ export default function HierarchyPage() {
   // session instead (/auth/me → clientId; also correct for a GIFSY operator assumed into a
   // tenant, where clientId is the assumed tenant), falling back to the SSR slug until it resolves.
   const clientConfig = useClientConfig();
+  const scratchOnly = useScratchOnlyAdminPage();
   const slug = useAuthClientId() ?? clientConfig.slug;
   const config = useMemo(() => hierarchyConfigForTenant(slug), [slug]);
 
@@ -548,7 +550,14 @@ export default function HierarchyPage() {
     <div className="space-y-5 fade-in">
       {/* Header */}
       <div className="flex items-center gap-3">
-        <Link href="/admin/dashboard" className="p-2 rounded-lg hover:bg-gray-100 transition-colors">
+        {/* Scratch-only tenant (owner 2026-12-07): the admin layout shows this page without the loyalty menus, so the
+            arrow goes back to the scratch portal; everyone else keeps /admin/dashboard. */}
+        <Link
+          href={scratchOnly ? SCRATCH_PORTAL_HOME : '/admin/dashboard'}
+          aria-label={scratchOnly ? 'Back to scratch cards' : undefined}
+          data-testid="hierarchy-back"
+          className="p-2 rounded-lg hover:bg-gray-100 transition-colors"
+        >
           <ArrowLeft className="h-4 w-4 text-gray-600" />
         </Link>
         <div className="flex-1">

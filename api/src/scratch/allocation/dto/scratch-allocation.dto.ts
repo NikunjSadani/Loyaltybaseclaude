@@ -6,10 +6,13 @@ export const SCRATCH_MOVE_MAX = 10_000;
 
 /** Client request id — a UUID from the form; replaying the same id returns the first result (per user). */
 const KEY = /^[A-Za-z0-9_-]+$/;
+/** `bulk-…` is reserved for the bulk-allocation run's campaign-wide row keys (re-audit B1). */
+const NOT_BULK = /^(?!bulk-)/;
+const NOT_BULK_MSG = { message: 'This request id is reserved — reload the page and try again.' };
 
 /** POST /v1/scratch/campaigns/:campaignId/allocations (design §4.6) */
 export class ScratchAllocateDto {
-  @IsString() @MinLength(8) @MaxLength(100) @Matches(KEY) idempotencyKey!: string;
+  @IsString() @MinLength(8) @MaxLength(100) @Matches(KEY) @Matches(NOT_BULK, NOT_BULK_MSG) idempotencyKey!: string;
   @IsString() @MaxLength(64) clubId!: string;
   @IsString() @MaxLength(64) toSalesUserId!: string;
   @Type(() => Number) @IsInt() @Min(1) @Max(SCRATCH_MOVE_MAX) count!: number;
@@ -17,7 +20,7 @@ export class ScratchAllocateDto {
 
 /** POST /v1/scratch/campaigns/:campaignId/retrievals (design §4.6, OQ-2′, OQ-13, M3) */
 export class ScratchRetrieveDto {
-  @IsString() @MinLength(8) @MaxLength(100) @Matches(KEY) idempotencyKey!: string;
+  @IsString() @MinLength(8) @MaxLength(100) @Matches(KEY) @Matches(NOT_BULK, NOT_BULK_MSG) idempotencyKey!: string;
   @IsString() @MaxLength(64) clubId!: string;
   @IsString() @MaxLength(64) fromSalesUserId!: string;
   @Type(() => Number) @IsInt() @Min(1) @Max(SCRATCH_MOVE_MAX) count!: number;

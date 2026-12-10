@@ -15,6 +15,15 @@ KYC / visibility). The 200 m blocking is unaffected (it stays driven only by `ou
 Superseded: the 403 "only for switch-on programmes" (audit #4 of 2026-11-19). Older notes below that say "Deoleo OFF / byte-identical" now describe an **emergency-off** tenant
 (explicit `false`), which stays byte-identical to the pre-gate behaviour.
 
+## Visibility phone fixes (`89ce4fe0`, ✅ prod `fb14bdf5` 2026-12-08, ⚠️ platform-wide, owner-approved 2026-12-05)
+
+- **Hidden GPS fields never block submit:** the capture form fills / requires location only on GPS fields VISIBLE for
+  the outlet (mirrors the server's `visibility-location.helper`). A hidden Privilege-only "Geo Tag 2" no longer blocks a
+  non-Privilege Bajaj outlet; no fix is requested when every visible GPS field is already filled.
+- **Photo shutter waits up to 15 s** (`GEO_ACQUIRE_PHOTO_MAX_MS`) on precise-GPS tenants; every other caller keeps 5 s.
+  Waiters are grouped per cap; at the cap a reading taken during the caller's own wait is kept even if > 10 s old (a
+  longer wait never returns less than a shorter one); readings from before the wait are still rejected.
+
 ## Default ON (2026-11-21, `feat/require-location-default`)
 
 - ONE read per side: api `isLocationRequired(features)` (`common/location-gate.helper.ts`; `isLocationRequiredFor` adds

@@ -83,6 +83,8 @@ export interface GuideCampaignInput {
   states: string[];
   subPrograms: string[];
   images: Partial<Record<GuidePosmCode, string>>;
+  /** D5a "Can replace": photo slot (1-based) or null = any photo. Absent on create → the API stores Photo 1. */
+  replaceSlot?: number | null;
 }
 
 export interface GuidePreviewQuery {
@@ -127,7 +129,7 @@ export const visibilityGuideApi = {
   createCampaign(input: GuideCampaignInput) {
     return api.post<GuideCampaign>(`${BASE}/campaigns`, input);
   },
-  /** PUT /campaigns/:id — a started campaign accepts only `endMonth` (server-enforced lock). */
+  /** PUT /campaigns/:id — a started campaign accepts only `endMonth` + `replaceSlot` (server-enforced lock; D5a). */
   updateCampaign(id: string, input: Partial<GuideCampaignInput> & { expectedUpdatedAt: string }) {
     return api.put<GuideCampaign>(`${BASE}/campaigns/${encodeURIComponent(id)}`, input);
   },
