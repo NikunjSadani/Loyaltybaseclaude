@@ -24,7 +24,7 @@ import { AlertTriangle } from 'lucide-react';
 import { Card } from '@/components/ui/card';
 import { getStoredUser } from '@/lib/auth-client';
 import { LIVE_STATE_LABEL } from '@/lib/scratch/setup';
-import { scratchRoleLabel, usePortalCampaign, useRefreshScratchMe, useScratchMe, type ScratchMe, type ScratchMeCampaign } from '@/lib/scratch/me';
+import { scratchRoleLabel, zonalZoneText, zoneIsSet, usePortalCampaign, useRefreshScratchMe, useScratchMe, type ScratchMe, type ScratchMeCampaign } from '@/lib/scratch/me';
 import { scratchApprovalsApi } from '@/lib/scratch/approvals';
 import { scratchHistoryApi } from '@/lib/scratch/history';
 import { scratchPaymentsApi } from '@/lib/scratch/payments';
@@ -173,6 +173,17 @@ function Home({ me, role, userName }: { me: ScratchMe | null; role: string; user
           <p className="text-sm text-gray-500" data-testid="home-who">
             {[campaignText, who].filter(Boolean).join(' · ')}
           </p>
+          {/* Zonal admin (ZTMSE): its zone — or, loudly, that head office has not set it yet — and its own stock. */}
+          {me?.sales?.zonal && (
+            <p
+              className={`text-sm ${zoneIsSet(me.sales.zonal) ? 'text-gray-700' : 'rounded-md border border-amber-300 bg-amber-50 px-2 py-1 text-amber-900'}`}
+              data-testid="home-zone"
+              role={zoneIsSet(me.sales.zonal) ? undefined : 'alert'}
+            >
+              {zonalZoneText(me.sales.zonal)}
+              {held != null ? ` · ${n(held)} card${held === 1 ? '' : 's'} in your stock` : ''}
+            </p>
+          )}
         </div>
       </div>
 

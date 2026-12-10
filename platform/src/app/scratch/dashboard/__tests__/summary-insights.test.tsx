@@ -339,3 +339,68 @@ describe('/scratch/dashboard — summary insights', () => {
     expect(people).not.toHaveTextContent('No one below you yet.');
   });
 });
+
+// ── ZTMSE phase 1 (owner 2026-12-10): the zonal admin ───────────────────────────────────────────────────────────────
+describe('zonal admin (ZTMSE) rows', () => {
+  const zonalMe = (zone: 'OK' | 'NO_ZONE' = 'OK') =>
+    meOf({
+      role: 'ZONAL_ADMIN', kind: 'SALES', seesAmounts: false, canExport: true,
+      nav: { dashboard: true, allocate: true, redeem: false, transactions: true, setup: false, unclaimed: true, reports: true, approvals: false, cardHistory: zone === 'OK' },
+      sales: {
+        salesUserId: 't1', name: 'Tara', employeeCode: 'T1', levelCode: 'ZONAL', levelName: 'ZTMSE', hasTeam: zone === 'OK', teamSize: 3,
+        zonal: zone === 'OK'
+          ? { znmId: 'z1', zoneStatus: 'OK', label: 'ZTMSE', znm: { id: 'z1', name: 'Zeb', employeeCode: 'Z9', removed: false } }
+          : { znmId: null, zoneStatus: 'NO_ZONE', label: 'ZTMSE', znm: null },
+      },
+    });
+
+  it("its own Summary: zone line, the ZNM's reports + \"<ZNM> — own cards\" + \"You — own cards\"", async () => {
+    payload = dash(
+      hoInsights({
+        basis: 'TEAM',
+        scope: figs(70, 6, 0),
+        people: {
+          level: 'DIRECT',
+          rows: [
+            person('a1', 'Asha', figs(10, 6, 0)),
+            person('z1', 'Zeb', figs(40, 0, 0), { levelCode: 'ZNM', levelName: 'ZNM', ownOnly: true, zoneHead: true }),
+            person('t1', 'Tara', figs(20, 0, 0), { levelCode: 'ZONAL', levelName: 'ZTMSE', ownOnly: true, self: true }),
+          ],
+        },
+        zones: null,
+      }),
+      { kind: 'SALES', scope: 'team' },
+    );
+    render(page({ status: 'ready', me: zonalMe() }));
+    const people = await screen.findByTestId('people-rates');
+    expect(people).toHaveTextContent('Your zone — reporting to Zeb');
+    expect(screen.getByText(/Your zone: Zeb \(Z9\)/)).toBeInTheDocument();
+    const head = screen.getByTestId('people-rates-row-z1-own');
+    expect(head).toHaveTextContent('Zeb — own cards');
+    expect(head).not.toHaveTextContent('(removed)');
+    expect(screen.getByTestId('people-rates-row-you-own')).toHaveTextContent('You — own cards');
+  });
+
+  it('an NSM table: a LIVE ZTMSE row says "own cards only", never "(removed)"', async () => {
+    payload = dash(
+      hoInsights({
+        basis: 'TEAM',
+        people: { level: 'DIRECT', rows: [person('z1', 'Zeb', figs(50, 6, 0)), person('t1', 'Tara', figs(20, 0, 0), { levelCode: 'ZONAL', levelName: 'ZTMSE', ownOnly: true })] },
+        zones: null,
+      }),
+      { kind: 'SALES', scope: 'team' },
+    );
+    render(page({ status: 'ready', me: salesMe('NSM') }));
+    const row = await screen.findByTestId('people-rates-row-t1-own');
+    expect(row).toHaveTextContent('own cards only');
+    expect(row).toHaveTextContent('ZTMSE');
+    expect(row).not.toHaveTextContent('(removed)');
+  });
+
+  it('no zone: told loudly to ask head office', async () => {
+    payload = dash(hoInsights({ basis: 'SELF', scope: figs(0, 0, 0), people: null, zones: null }), { kind: 'SALES', scope: 'team' });
+    render(page({ status: 'ready', me: zonalMe('NO_ZONE') }));
+    expect(await screen.findByText(/Zone not set — ask head office to pick your ZNM/)).toBeInTheDocument();
+    expect(screen.queryByTestId('people-rates')).not.toBeInTheDocument();
+  });
+});

@@ -1,10 +1,10 @@
-import { Controller, Get, Put, Req } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Post, Put, Req } from '@nestjs/common';
 import type { Request } from 'express';
 import { AdminCoreService } from './admin-core.service';
 import { CurrentUser, JwtPayload } from '../common/decorators/current-user.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
 import { RequirePermission } from '../common/decorators/require-permission.decorator';
-import { HierarchyConfigDto } from './dto/config.dto';
+import { CreateZonalEmployeeDto, HierarchyConfigDto, ZonalLevelDto, ZonalZoneDto } from './dto/config.dto';
 import { ScratchOnlyAllowed } from '../scratch/scratch-only/scratch-only-allowed.decorator';
 
 /**
@@ -49,5 +49,39 @@ export class AdminHierarchyConfigController {
   @RequirePermission('sales_org:manage_hierarchy')
   save(@CurrentUser() user: JwtPayload, @Req() req: Request) {
     return this.svc.saveHierarchyConfig(user, (req.body ?? {}) as HierarchyConfigDto);
+  }
+
+  // ── Zonal admin (ZTMSE, owner-approved ⚠️ PLATFORM-WIDE 2026-12-10) — same roles + permission as the save ──
+
+  // ⚠️ scratch-only allow-list (ScratchOnlyGuard, 2026-12-10) — called by: Employee Hierarchy page (zonal panel: turn on / rename)
+  @ScratchOnlyAllowed()
+  @Post('zonal-level')
+  @RequirePermission('sales_org:manage_hierarchy')
+  enableZonalLevel(@CurrentUser() user: JwtPayload, @Body() dto: ZonalLevelDto) {
+    return this.svc.enableZonalLevel(user, dto);
+  }
+
+  // ⚠️ scratch-only allow-list (ScratchOnlyGuard, 2026-12-10) — called by: Employee Hierarchy page (zonal panel: turn off)
+  @ScratchOnlyAllowed()
+  @Delete('zonal-level')
+  @RequirePermission('sales_org:manage_hierarchy')
+  disableZonalLevel(@CurrentUser() user: JwtPayload) {
+    return this.svc.disableZonalLevel(user);
+  }
+
+  // ⚠️ scratch-only allow-list (ScratchOnlyGuard, 2026-12-10) — called by: Employee Hierarchy page (zonal panel: add)
+  @ScratchOnlyAllowed()
+  @Post('zonal-employee')
+  @RequirePermission('sales_org:manage_hierarchy')
+  createZonalEmployee(@CurrentUser() user: JwtPayload, @Body() dto: CreateZonalEmployeeDto) {
+    return this.svc.createZonalEmployee(user, dto);
+  }
+
+  // ⚠️ scratch-only allow-list (ScratchOnlyGuard, 2026-12-10) — called by: Employee Hierarchy page (zonal panel: change zone)
+  @ScratchOnlyAllowed()
+  @Put('zonal-zone')
+  @RequirePermission('sales_org:manage_hierarchy')
+  setZonalZone(@CurrentUser() user: JwtPayload, @Body() dto: ZonalZoneDto) {
+    return this.svc.setZonalZone(user, dto);
   }
 }

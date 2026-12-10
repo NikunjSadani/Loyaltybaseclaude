@@ -10,6 +10,7 @@ import { getAssumedBrand } from '@/lib/auth-client';
 import {
   EditUserModal,
   ROLE_META,
+  roleDisplayLabel,
   VACANT_LOGIN_REACTIVATE_MSG,
   isVacantPlaceholderPhone,
   vacantLoginLabel,
@@ -58,11 +59,11 @@ function assignableRoles(callerRole: AdminRole | string, platformContext: boolea
   return []; // MIS_USER and any other admin role cannot create users
 }
 
-function roleBadge(role: string) {
+function roleBadge(role: string, levelName?: string | null) {
   const meta = ROLE_META[role] ?? { label: role, color: 'bg-gray-50 text-gray-600 border-gray-200' };
   return (
     <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium border ${meta.color}`}>
-      {meta.label}
+      {roleDisplayLabel(role, levelName)}
     </span>
   );
 }
@@ -513,7 +514,7 @@ export default function AdminUsersPage() {
                       <span className="text-gray-300">—</span>
                     )}
                   </td>
-                  <td className="px-5 py-3">{roleBadge(u.role)}</td>
+                  <td className="px-5 py-3">{roleBadge(u.role, u.salesUser?.hierarchyLevel?.name)}</td>
                   <td className="px-5 py-3">
                     {u.status === 'ACTIVE' ? (
                       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-green-50 text-green-700 text-xs font-medium border border-green-200">

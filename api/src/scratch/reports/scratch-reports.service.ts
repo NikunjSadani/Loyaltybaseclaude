@@ -13,6 +13,9 @@
  * D1′ scope: SALES (every rung) never receive an unrevealed amount — `maskCards` is the only path a card amount
  * takes to the output, and the redemption total is never selected (it is recomputed from the masked cards).
  * Scope: SALES = themselves + everyone below them INCLUDING removed reps (owner, plan §2); HO / Gifsy / MIS = brand.
+ * Zonal admin (ZTMSE, owner 2026-12-10): a SALES-kind viewer whose "team" is THEMSELVES + their ZONE (the ONE zone rule,
+ * sales/zonal.ts `zoneMembers` — the ZNM + everyone below, removed people included), never the NSM's other zones and
+ * never another ZTMSE. No zone set ⇒ only themselves. See `viewer`.
  * Self-dealing FLAGS (audit 2026-11-30, risk-flags.ts): HO / Gifsy / MIS only — per row (`flags`), `flagged=true`
  * filter on the list + export, and the dashboard "Needs attention" counts. SALES never receive them (`flags: null`).
  */
@@ -23,6 +26,7 @@ import type { JwtPayload } from '../../common/decorators/current-user.decorator'
 import { istDayRangeFilter } from '../../common/ist-date';
 import { loadSalesHierarchy, SalesHierarchyNode } from '../../sales/sales-hierarchy.loader';
 import { descendantSalesUserIds } from '../../sales/sales-hierarchy-access.helper';
+import { isSideLevel, isZonalLevel, loadZonalInfo, ZNM_LEVEL_CODE, ZONAL_LEVEL_CODE, ZoneStatus, zoneMembers } from '../../sales/zonal';
 import { CAMPAIGN_LIVE_MESSAGES, campaignLiveState, CampaignLiveState } from '../campaign-live';
 import { UNZONED } from '../draw/pick-denominations';
 import {
@@ -58,11 +62,12 @@ import {
   seesDelivery,
   DELIVERY_REFUSED_MESSAGE,
   viewerKindOf,
+  isZonalRole,
   waitingOf,
 } from './reports.rules';
 import { SCRATCH_PROGRESS_VALUES, ScratchRedemptionFiltersDto, ScratchRedemptionListQueryDto } from './dto/scratch-reports.dto';
 import { outletMappingEnabledFrom } from '../outlets/outlet-mapping';
-import { dailySeries, dailyWindow, figureReader, personRows, scratchedTotals, topLevelIds, withRates, zoneRows } from './summary-insights';
+import { dailySeries, dailyWindow, figureReader, Figures, personRows, scratchedTotals, topLevelIds, withRates, zonalTopRows, zoneRows } from './summary-insights';
 import { mappedIsrLabels, mappedIsrText } from '../outlets/isr-labels';
 
 type Db = PrismaService | Prisma.TransactionClient;
@@ -94,6 +99,11 @@ export interface ScratchViewer {
     team: Set<string>;
     /** live people below me (excl. me). */
     liveBelow: Set<string>;
+    /**
+     * Set ONLY for the zonal admin (ZTMSE): `team` = me + zoneMembers(znmId, removed included), `liveBelow` = the live
+     * zone members. Absent / null for every other viewer.
+     */
+    zonal?: ScratchZonal | null;
   };
   /**
    * The tier (club) is hidden from this caller — role SALES_ISR on a tenant with "Hide the tier from reps and outlets"
@@ -101,6 +111,24 @@ export interface ScratchViewer {
    */
   hideTier?: boolean;
 }
+
+/** The zonal admin's zone, as /scratch/me and the screens see it. */
+export interface ScratchZonal {
+  /** The ZNM position the zone hangs from (null = no zone set). */
+  znmId: string | null;
+  zoneStatus: ZoneStatus;
+  /** The client's name for the side level (Pladis: "ZTMSE"). */
+  label: string;
+  /** The ZNM, for "Your zone: …" (null when no zone is set or the position is gone). */
+  znm: { id: string; name: string; employeeCode: string; removed: boolean } | null;
+}
+
+/** The zonal admin's zone holds people the screens can show (a set ZNM, still a ZNM position). Pure. */
+export const zoneUsable = (z: Pick<ScratchZonal, 'znmId' | 'zoneStatus'> | null | undefined): boolean =>
+  !!z && !!z.znmId && z.zoneStatus !== 'NO_ZONE' && z.zoneStatus !== 'ZNM_INVALID';
+
+export const ZONAL_NO_PROFILE_MESSAGE =
+  'Your zonal position was not found in this brand — ask head office to add you on the Employee hierarchy page.';
 
 /** One row per removed holder with every club's cards added up and no club left (tier-hidden callers). Pure. */
 export function mergeHolderClubs<R extends { salesUserId: string; count: number; clubId: string; clubName: string }>(rows: R[]): R[] {
@@ -177,19 +205,38 @@ export class ScratchReportsService {
     const kind = viewerKindOf(user.role, user.assumed === true);
     if (!kind) throw new ForbiddenException('Your role cannot open scratch cards.');
     if (kind !== 'SALES') return { kind, clientId, userId: user.sub, role: user.role, sales: null };
+    const zonalRole = isZonalRole(user.role);
     const su = await db.salesUser.findFirst({
       where: { userId: user.sub, clientId, deletedAt: null },
       select: { id: true, employeeCode: true, user: { select: { name: true } }, hierarchyLevel: { select: { code: true, name: true } } },
     });
     if (!su) {
-      throw new ForbiddenException('Your sales-team profile was not found in this brand — ask your admin to add you to the hierarchy.');
+      throw new ForbiddenException(
+        zonalRole ? ZONAL_NO_PROFILE_MESSAGE : 'Your sales-team profile was not found in this brand — ask your admin to add you to the hierarchy.',
+      );
     }
     const hideTier =
       user.role === TIER_HIDDEN_ROLE && hidesTierFor(user.role, (await db.client.findUnique({ where: { id: clientId }, select: { features: true } }))?.features);
     const edges = await loadSalesHierarchy(db, clientId);
-    const team = descendantSalesUserIds(su.id, edges, { includeDeleted: true });
-    const liveBelow = descendantSalesUserIds(su.id, edges);
-    liveBelow.delete(su.id);
+    // The zonal admin (role ZONAL_ADMIN, or — defensively — any login sitting on a ZONAL position): its team is its ZONE.
+    const zonal = zonalRole || isZonalLevel(su.hierarchyLevel?.code) ? await this.zonalOf(db, clientId, su.id, zonalRole) : null;
+    let team: Set<string>;
+    let liveBelow: Set<string>;
+    if (zonal) {
+      const sideIds = await this.sideLevelIds(db, clientId);
+      const zone = zoneUsable(zonal) ? zonal.znmId : null;
+      // loadZonalInfo only hands out a usable znmId when that position IS a ZNM (else NO_ZONE / ZNM_INVALID), so the
+      // root reads as 'ZNM'; side-level people read as 'ZONAL' (never members, never walked through).
+      const levelCodeOf = (id: string) => (id === zone ? ZNM_LEVEL_CODE : sideIds.has(id) ? ZONAL_LEVEL_CODE : null);
+      // THE zone rule (sales/zonal.ts) — never a side-level person (another ZTMSE), never outside the ZNM's subtree.
+      team = new Set([su.id, ...[...zoneMembers(zone, edges, { includeDeleted: true, levelCodeOf })].filter((id) => !sideIds.has(id))]);
+      liveBelow = new Set([...zoneMembers(zone, edges, { levelCodeOf })].filter((id) => !sideIds.has(id)));
+      liveBelow.delete(su.id);
+    } else {
+      team = descendantSalesUserIds(su.id, edges, { includeDeleted: true });
+      liveBelow = descendantSalesUserIds(su.id, edges);
+      liveBelow.delete(su.id);
+    }
     return {
       kind,
       clientId,
@@ -204,8 +251,39 @@ export class ScratchReportsService {
         edges,
         team,
         liveBelow,
+        ...(zonal ? { zonal } : {}),
       },
       hideTier,
+    };
+  }
+
+  /** Every side-level (ZONAL) position of the tenant, removed included — kept out of every zone (one indexed read). */
+  private async sideLevelIds(db: Db, clientId: string): Promise<Set<string>> {
+    const rows = await db.salesUser.findMany({ where: { clientId, hierarchyLevel: { code: ZONAL_LEVEL_CODE } }, select: { id: true } });
+    return new Set((Array.isArray(rows) ? rows : []).map((r) => r.id));
+  }
+
+  /**
+   * The zonal admin's zone (sales/zonal.ts loadZonalInfo) + the ZNM's name for "Your zone: …". A ZONAL_ADMIN login
+   * whose position is not a zonal position is refused (never falls back to a downline scope).
+   */
+  private async zonalOf(db: Db, clientId: string, salesUserId: string, zonalRole: boolean): Promise<ScratchZonal | null> {
+    const info = await loadZonalInfo(db, clientId, salesUserId);
+    if (!info) {
+      if (zonalRole) throw new ForbiddenException(ZONAL_NO_PROFILE_MESSAGE);
+      return null;
+    }
+    const znm = info.znmSalesUserId
+      ? await db.salesUser.findFirst({
+          where: { id: info.znmSalesUserId, clientId },
+          select: { id: true, employeeCode: true, deletedAt: true, user: { select: { name: true } } },
+        })
+      : null;
+    return {
+      znmId: info.znmSalesUserId,
+      zoneStatus: info.zoneStatus,
+      label: info.label,
+      znm: znm ? { id: znm.id, name: znm.user?.name ?? '', employeeCode: znm.employeeCode, removed: znm.deletedAt != null } : null,
     };
   }
 
@@ -261,10 +339,15 @@ export class ScratchReportsService {
             levelName: v.sales.levelName,
             hasTeam,
             teamSize: v.sales.liveBelow.size,
+            // The zonal admin only (additive): its zone — "Your zone: …" / "Zone not set — ask head office".
+            ...(v.sales.zonal ? { zonal: v.sales.zonal } : {}),
           }
         : null,
       // Tier hidden (SALES_ISR + switch ON): no Allocate / Card history — both are built on clubs.
-      nav: { ...navFor(v.kind, { hasTeam, canExport: canExport(v.kind, v.sales?.levelCode), canApprove }), ...(v.hideTier ? { allocate: false, cardHistory: false } : {}) },
+      nav: {
+        ...navFor(v.kind, { hasTeam, canExport: canExport(v.kind, v.sales?.levelCode), canApprove, zonal: !!v.sales?.zonal }),
+        ...(v.hideTier ? { allocate: false, cardHistory: false } : {}),
+      },
       /** true ⇒ every campaign's `clubs` is empty and no club appears anywhere for this caller (owner 2026-12-07). */
       tierHidden: v.hideTier === true,
       campaigns: campaigns.map((c) => ({
@@ -489,6 +572,8 @@ export class ScratchReportsService {
     const delivery = seesDelivery(v.kind) ? deliveryOf(r.messages, now, receipts, r.linkTokenHash) : null;
     let resendBlockedReason: string | null = null;
     if (v.kind === 'MIS') resendBlockedReason = 'View only — MIS users cannot send links.';
+    // The zonal admin sees its zone's links but never sends them (the resend endpoint does not admit it either).
+    else if (v.sales?.zonal) resendBlockedReason = `View only — a ${v.sales.zonal.label} cannot send links. Ask the rep who redeemed.`;
     else if (r.outletProgress === 'SCRATCHED') resendBlockedReason = 'The outlet has scratched every card — no new link is needed.';
     else if (state !== 'LIVE') resendBlockedReason = `${CAMPAIGN_LIVE_MESSAGES[state]} Links can no longer be sent.`;
     const by = r.redeemedBySalesUser;
@@ -817,6 +902,10 @@ export class ScratchReportsService {
    *                      (by the zone stored on each redemption only — redeemed / scratched / scratched %).
    *   SALES            — their own figures incl. their whole downline (removed people included); one row per DIRECT
    *                      report; a rep with nobody below gets no table. No zone table.
+   *   Zonal admin      — headline = the ZNM's figures + its own kept cards; rows = the ZNM's direct reports + "<ZNM> —
+   *   (ZTMSE)            own cards" + "You — own cards" (summary-insights `zonalTopRows`). No zone set ⇒ own figures only.
+   *   Every table      — a ZTMSE row is its OWN kept cards only (its gifts are already in the ZNM's row), so an NSM's rows
+   *                      still add up to the NSM (summary-insights `topLevelIds` ownOnlyOf).
    * Tier hidden (SALES_ISR + switch ON): `clubs: null` — the club chart's data never leaves the server.
    */
   private async insights(v: ScratchViewer, c: CampaignRow, clubs: Array<{ id: string; name: string }>, scopeSql: Prisma.Sql) {
@@ -831,13 +920,32 @@ export class ScratchReportsService {
     const scratchedRows = scratchedRaw.map((r) => ({ salesUserId: r.salesUserId, clubId: r.clubId, zoneKey: r.zoneKey, count: num(r.count) }));
     const fig = figureReader(balances, scratchedTotals(edges, scratchedRows), scratchedRows);
     const me = v.sales?.id ?? null;
-    const scopeOf = (clubId?: string) => (me ? fig.person(me, clubId) : fig.brand(clubId));
+    const zonal = v.sales?.zonal ?? null;
+    const zoneZnm = zonal && zoneUsable(zonal) ? zonal.znmId : null;
+    const sum = (a: Figures, b: Figures): Figures => ({ received: a.received + b.received, redeemed: a.redeemed + b.redeemed, scratched: a.scratched + b.scratched });
+    const scopeOf = (clubId?: string): Figures =>
+      !me
+        ? fig.brand(clubId)
+        : zonal
+          ? zoneZnm
+            ? sum(fig.person(zoneZnm, clubId), fig.own(me, clubId))
+            : fig.own(me, clubId)
+          : fig.person(me, clubId);
+    // Side-level people (ZTMSE) are own-cards-only rows in every table (their gifts are already in the ZNM's row).
+    const sideIds = new Set(people.filter((p) => isSideLevel(p.levelCode)).map((p) => p.id));
+    const ownOnlyOf = (id: string) => sideIds.has(id);
 
-    // People table: HO / Gifsy / MIS = top of the brand; a manager = direct reports; a rep (nobody below) = none.
-    const top = topLevelIds(people, me, (id) => fig.person(id), (id) => fig.own(id));
+    // People table: HO / Gifsy / MIS = top of the brand; a manager = direct reports; a rep (nobody below) = none;
+    // the zonal admin = its ZNM's direct reports + the ZNM's / its own kept cards (none when no zone is set).
+    const top = zonal
+      ? zoneZnm
+        ? zonalTopRows(people, zoneZnm, me!, (id) => fig.person(id), (id) => fig.own(id), ownOnlyOf)
+        : []
+      : topLevelIds(people, me, (id) => fig.person(id), (id) => fig.own(id), ownOnlyOf);
     const peopleTable =
       // A rep (nobody below) gets no table — their own figures are the Rates card; the "You" row is not a reason.
-      v.sales && v.sales.liveBelow.size === 0 && top.every((r) => r.self)
+      // The zonal admin with no zone (or nobody in it) likewise.
+      (zonal && (!zoneZnm || v.sales!.liveBelow.size === 0)) || (v.sales && v.sales.liveBelow.size === 0 && top.every((r) => r.self))
         ? null
         : { level: me ? ('DIRECT' as const) : ('TOP' as const), rows: personRows(people, top, (id) => fig.person(id), (id) => fig.own(id)) };
 

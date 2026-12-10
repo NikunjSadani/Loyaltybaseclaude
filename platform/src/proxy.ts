@@ -150,7 +150,8 @@ export const ROLE_ROUTES: Record<string, string[]> = {
   // Scratch-card staff portal (design §7.1/§7.3, owner D25-1) — must match PORTAL_ROLES.scratch. GIFSY_STAFF is
   // deliberately absent (OQ-4); MIS_USER is admitted read-only (OQ-10 — the backend refuses its writes). Note the
   // public outlet pages live under `/sc/` (PUBLIC_PATHS), which this `/scratch` prefix never matches.
-  '/scratch': ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR', 'CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN'],
+  // ZONAL_ADMIN (ZTMSE phase 1, owner-approved 2026-12-10): admitted here and NOWHERE else.
+  '/scratch': ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR', 'CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN', 'ZONAL_ADMIN'],
   // (No entry for /visibility or /schemes — the photo viewers behind the Excel reports' "Open photo" links
   // (/visibility/photo, /schemes/photo) render for ANY
   // signed-in role so a person without access reads "You don't have access to this photo" instead of a silent bounce;

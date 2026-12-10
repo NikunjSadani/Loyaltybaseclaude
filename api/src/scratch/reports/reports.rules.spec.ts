@@ -19,6 +19,7 @@ import {
   type MessageIn,
 } from './reports.rules';
 import type { ScratchReceiptState } from '../redeem/scratch-delivery-status';
+import * as rules from './reports.rules';
 
 const NOW = new Date('2026-12-01T10:00:00.000Z').getTime();
 const ago = (ms: number) => new Date(NOW - ms);
@@ -328,5 +329,40 @@ describe('waitingOf — APPROVED / CREDITED messages waiting for their condition
       { pending: 0, approved: 1, settled: 0, paid: 0, approvalNotified: true, creditedNotified: true }, // done
     ]);
     expect(w).toEqual({ total: 4, approval: 2, payment: 2, approvalCards: 3, unpaidCards: 2 });
+  });
+});
+
+// ── ZTMSE phase 1 (owner 2026-12-10): the zonal admin ──────────────────────────────────────────────────────────────
+describe('zonal admin (ZONAL_ADMIN / level ZONAL)', () => {
+  it('reads as a SALES-kind viewer: amounts masked, no delivery status', () => {
+    expect(rules.viewerKindOf('ZONAL_ADMIN', false)).toBe('SALES');
+    expect(rules.isZonalRole('ZONAL_ADMIN')).toBe(true);
+    expect(rules.isZonalRole('SALES_HO')).toBe(false);
+    expect(rules.seesAmounts('SALES')).toBe(false);
+    expect(rules.seesDelivery('SALES')).toBe(false);
+  });
+  it('Excel allowed at the zonal level (its scope is its zone, like a ZNM); other rungs unchanged', () => {
+    expect(rules.canExport('SALES', 'ZONAL')).toBe(true);
+    expect(rules.canExport('SALES', ' zonal ')).toBe(true);
+    expect(rules.canExport('SALES', 'ZNM')).toBe(true);
+    expect(rules.canExport('SALES', 'ASM')).toBe(false);
+  });
+  it('nav: never Redeem / Approvals / Setup; Allocate + Reports always; Card history only with someone in the zone', () => {
+    expect(rules.navFor('SALES', { hasTeam: true, canExport: true, zonal: true })).toEqual({
+      dashboard: true,
+      allocate: true,
+      redeem: false,
+      transactions: true,
+      setup: false,
+      reports: true,
+      unclaimed: true,
+      approvals: false,
+      cardHistory: true,
+    });
+    expect(rules.navFor('SALES', { hasTeam: false, zonal: true, canApprove: true })).toMatchObject({ cardHistory: false, redeem: false, approvals: false, allocate: true });
+  });
+  it('a ZNM / rep nav is unchanged (zonal absent or false)', () => {
+    expect(rules.navFor('SALES', { hasTeam: true, canExport: true, zonal: false })).toEqual(rules.navFor('SALES', { hasTeam: true, canExport: true }));
+    expect(rules.navFor('SALES', { hasTeam: true }).redeem).toBe(true);
   });
 });

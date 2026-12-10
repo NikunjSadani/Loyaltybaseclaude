@@ -30,9 +30,12 @@ import {
 import { useClientConfig } from '@/lib/platform/client-config-context';
 import { SCRATCH_PORTAL_HOME, useScratchOnlyAdminPage } from '@/lib/scratch-landing';
 import { useAuthClientId } from '@/lib/platform/use-auth-tenant';
+import { isSideLevel } from '@/lib/zonal';
+import { ZonalPanel, type ZnmOption } from './_components/zonal-panel';
 import type {
   TenantHierarchyLevel,
   HierarchyEmployee,
+  HierarchyZonalPanel,
   EmployeeUploadValidationResult,
   EmployeeRowValidationResult,
   HierarchyChainParseResult,
@@ -271,6 +274,9 @@ export default function HierarchyPage() {
   const config = useMemo(() => hierarchyConfigForTenant(slug), [slug]);
 
   const [employees, setEmployees] = useState<HierarchyEmployee[]>([]);
+  // ZTMSE (owner 2026-12-10): the zonal admin panel — only when the API sends it (role on / scratch-card tenant /
+  // Gifsy operator). Zonal admins are never chain rows: never in `employees`, the export or the upload.
+  const [zonal, setZonal] = useState<HierarchyZonalPanel | null>(null);
   const [search, setSearch] = useState('');
   // Phase 1: chain parse result (cross-row conflicts, missing IDs, etc.)
   const [chainResult, setChainResult] = useState<HierarchyChainParseResult | null>(null);
@@ -302,7 +308,11 @@ export default function HierarchyPage() {
     return fetch('/api/admin/hierarchy-config')
       .then((r) => r.json())
       .then((j) => {
-        if (j?.success) { setEmployees(j.data.employees ?? []); return true; }
+        if (j?.success) {
+          setEmployees(((j.data.employees ?? []) as HierarchyEmployee[]).filter((e) => !isSideLevel(e?.roleCode)));
+          setZonal((j.data.zonal as HierarchyZonalPanel | undefined) ?? null);
+          return true;
+        }
         return false;
       })
       .catch(() => false);
@@ -455,7 +465,15 @@ export default function HierarchyPage() {
         if (cr.hasErrors) return; // show chain errors + download button; stop here
 
         // Pass 3: employee-level validation (outlet guards, circular deps, etc.)
-        const empResult = validateEmployeeUpload(cr.employeeRows, employees, config);
+        const empResult = validateEmployeeUpload(cr.employeeRows, employees, config, {
+          zonal: zonal?.enabled
+            ? {
+                label: zonal.label,
+                people: zonal.rows.map((r) => ({ code: r.code, mobile: r.mobile })),
+                removedCodes: zonal.removedCodes ?? [],
+              }
+            : undefined,
+        });
         setValidation(empResult);
       } catch (err) {
         // Surface the real cause instead of a blanket "not a valid file" — the catch wraps the
@@ -467,7 +485,17 @@ export default function HierarchyPage() {
       }
     };
     reader.readAsArrayBuffer(file);
-  }, [employees, config]);
+  }, [employees, config, zonal]);
+
+  // ZNM picker for the zonal panel: the chain's ZNM positions (vacant ones included — the zone still exists).
+  const znmOptions = useMemo<ZnmOption[]>(
+    () =>
+      employees
+        .filter((e) => (e.roleCode ?? '').toUpperCase() === 'ZNM')
+        .map((e) => ({ code: e.id, name: e.name, vacant: e.status === 'PLACEHOLDER' }))
+        .sort((a, b) => a.code.localeCompare(b.code)),
+    [employees],
+  );
 
   const onFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -605,6 +633,33 @@ export default function HierarchyPage() {
         <StatCard label="Active"           value={activeCount}      testId="stat-active" />
         <StatCard label="Vacant positions" value={placeholderCount} testId="stat-placeholder" accent />
       </div>
+
+      {zonal && (
+        <ZonalPanel
+          zonal={zonal}
+          znmOptions={znmOptions}
+          znmLabel={displayLabelForTenant(slug, 'ZNM')}
+          onReload={loadEmployees}
+          editingCode={loadingEditCode}
+          onEdit={(code) => {
+            const row = zonal.rows.find((r) => r.code === code);
+            if (!row) return;
+            void openEditForEmployee({
+              id: row.code,
+              tenantId: slug,
+              roleCode: 'ZONAL',
+              roleLabel: zonal.label,
+              reportsToId: row.nsmCode,
+              hierarchyPath: `/${row.code}/`,
+              name: row.name,
+              mobile: row.mobile,
+              status: row.status === 'VACANT' ? 'PLACEHOLDER' : 'ACTIVE',
+              hasOutlets: false,
+              hasSubReports: false,
+            });
+          }}
+        />
+      )}
 
       {/* Success banner */}
       {successMsg && (

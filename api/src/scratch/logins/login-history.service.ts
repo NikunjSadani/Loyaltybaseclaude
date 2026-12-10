@@ -17,6 +17,7 @@
  * Filtering / sorting / paging run in memory on the server over those ~1k rows so the screen and the Excel agree.
  */
 import { ForbiddenException, Injectable } from '@nestjs/common';
+import { ZONAL_LEVEL_CODE } from '../../sales/zonal';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import type { JwtPayload } from '../../common/decorators/current-user.decorator';
@@ -119,7 +120,7 @@ export class ScratchLoginHistoryService {
         deletedAt: true,
         lastLoginAt: true,
         loginCount: true,
-        salesUser: { select: { employeeCode: true, deletedAt: true, hierarchyLevel: { select: { code: true, level: true, clientId: true } } } },
+        salesUser: { select: { employeeCode: true, deletedAt: true, hierarchyLevel: { select: { code: true, level: true, clientId: true, name: true } } } },
       },
       orderBy: [{ name: 'asc' }, { id: 'asc' }],
     })) as UserIn[];
@@ -162,7 +163,11 @@ export class ScratchLoginHistoryService {
       aggregates.push(...part);
     }
     const tallies = tallyAggregates(aggregates);
-    const { rows, hiddenVacant } = buildRows(clientId, users, tallies, months);
+    // The zonal admins' option label = the tenant's name for the zonal level (one read, only when there are any).
+    const zonalLabel = users.some((u) => u.role === 'ZONAL_ADMIN')
+      ? ((await this.prisma.salesHierarchyLevel.findFirst({ where: { clientId, code: ZONAL_LEVEL_CODE }, select: { name: true } }))?.name ?? null)
+      : null;
+    const { rows, hiddenVacant } = buildRows(clientId, users, tallies, months, { zonalLabel });
     return { months, rows, hiddenVacant, phones: new Map(users.map((u) => [u.id, u.phone])), now };
   }
 

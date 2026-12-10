@@ -15,6 +15,7 @@
 import { call, type FundResult } from '@/lib/fund';
 import { amountLabel, HIDDEN_AMOUNT_LABEL, istDateTime } from '@/lib/scratch/reports';
 import { outletIdLabel } from './outlet-id';
+import { isSideLevel } from '@/lib/zonal';
 
 export type CardStage = 'IN_POOL' | 'HELD' | 'WITH_OUTLET' | 'SCRATCHED' | 'APPROVED' | 'REJECTED' | 'PAID' | 'PAYMENT_FAILED';
 /** A row's stage: a real stage, or (SALES only) the card is now with another team / with a manager above them. */
@@ -265,6 +266,10 @@ export const POOL_LABEL = 'Campaign pool';
 export const OUTSIDE_LABEL = 'Outside your team';
 
 /** Shown to a sales user with nobody below them (the server refuses them too — old app: not ISR / VSR). */
+/** The zonal admin (ZTMSE) whose zone is not set (the server refuses it with the same words). */
+export const ZONE_NOT_SET_TEXT =
+  'Your zone is not set — ask head office to pick your ZNM on the Employee hierarchy page. Card history shows your zone’s cards once it is set.';
+
 export const LONE_REP_TEXT =
   'Card history is for managers and head office — you have nobody below you. Your own redemptions are under Transactions.';
 
@@ -330,6 +335,11 @@ export function eventText(e: TrailEvent, opts: { internal?: boolean } = {}): { t
     case 'RETRIEVED': {
       if (e.routeKnown === false) lines.push(ROUTE_NOT_RECORDED);
       else if (e.route && e.route.length > 2) lines.push(`Went back through: ${routeLabel(e.route)}.`);
+      // A zonal admin (ZTMSE) taking cards back in its zone: "Taken back by ZTMSE Tara (T1) from Ravi (E12)".
+      if (e.to && !e.to.outside && isSideLevel(e.to.levelCode)) {
+        const by = `${e.to.levelLabel || e.to.levelCode} ${e.to.name}${e.to.employeeCode ? ` (${e.to.employeeCode})` : ''}`;
+        return { title: `Taken back by ${by} from ${personLabel(e.from)}`, lines: [`Now with ${personLabel(e.to)}.`, ...lines] };
+      }
       return { title: `Taken back from ${personLabel(e.from)}`, lines: [e.to ? `Now with ${personLabel(e.to)}.` : 'Back in the campaign pool.', ...lines] };
     }
     case 'REDEEMED':

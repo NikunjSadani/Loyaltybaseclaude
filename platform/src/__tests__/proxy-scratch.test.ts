@@ -112,11 +112,22 @@ describe('proxy — scratch prefixes are NARROW (regression)', () => {
 describe('proxy — ROLE_ROUTES["/scratch"] (OQ-4 / OQ-10)', () => {
   const SALES = ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR'];
 
-  it('admits sales roles + CLIENT_ADMIN + MIS_USER + GIFSY_ADMIN — and NOT GIFSY_STAFF / partner / vendor', () => {
-    expect([...ROLE_ROUTES['/scratch']].sort()).toEqual([...SALES, 'CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN'].sort());
+  it('admits sales roles + CLIENT_ADMIN + MIS_USER + GIFSY_ADMIN + ZONAL_ADMIN — and NOT GIFSY_STAFF / partner / vendor', () => {
+    expect([...ROLE_ROUTES['/scratch']].sort()).toEqual([...SALES, 'CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN', 'ZONAL_ADMIN'].sort());
   });
 
-  it.each([...SALES, 'CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN'])('%s reaches /scratch with injected auth', async (role) => {
+  // ZTMSE phase 1 (owner-approved ⚠️ PLATFORM-WIDE 2026-12-10): the zonal admin reaches /scratch and nothing else.
+  it.each(['/admin/dashboard', '/admin/hierarchy', '/sales/dashboard', '/partner/dashboard', '/admin/gifsy'])(
+    'ZONAL_ADMIN is bounced from %s to login',
+    async (p) => {
+      mockJwt.mockResolvedValue({ payload: { role: 'ZONAL_ADMIN', sub: 'u1', sid: 's1' } } as never);
+      const res = await run(makeReq(p, { cookies: { token: 'jwt.a.b' } }));
+      expect(res.status).toBe(307);
+      expect(new URL(res.headers.get('location') as string).pathname).toBe('/auth/login');
+    },
+  );
+
+  it.each([...SALES, 'CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN', 'ZONAL_ADMIN'])('%s reaches /scratch with injected auth', async (role) => {
     mockJwt.mockResolvedValue({ payload: { role, sub: 'u1', sid: 's1' } } as never);
     const res = await run(makeReq('/scratch/redeem', { cookies: { token: 'jwt.a.b' } }));
     expect(isNext(res)).toBe(true);

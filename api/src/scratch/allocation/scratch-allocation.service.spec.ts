@@ -14,6 +14,12 @@ import type { JwtPayload } from '../../common/decorators/current-user.decorator'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
+// The zonal-admin resolver is mocked per test (the real one is pinned by api/src/sales/zonal.spec.ts); every other
+// export of the shared zone module (zoneMembers, isZonalLevel …) is the real code.
+jest.mock('../../sales/zonal', () => ({ ...jest.requireActual('../../sales/zonal'), loadZonalByUser: jest.fn(async () => null) }));
+import { loadZonalByUser } from '../../sales/zonal';
+const zonalByUser = loadZonalByUser as jest.MockedFunction<typeof loadZonalByUser>;
+
 const T = 'pladisindia';
 const u = (role: string, extra: Partial<JwtPayload> = {}): JwtPayload => ({ sub: `u-${role}`, role, clientId: T, phone: '', name: role, ...extra });
 const NOW = Date.now();
@@ -402,5 +408,210 @@ describe('ScratchAllocationService — bulk-allocation row keys are campaign-wid
     expect(await validate(plainToInstance(ScratchAllocateDto, ALLOC))).toEqual([]);
     const badR = await validate(plainToInstance(ScratchRetrieveDto, { idempotencyKey: KEY, clubId: 'c', fromSalesUserId: 'x', count: 1 }));
     expect(badR.length).toBeGreaterThan(0);
+  });
+});
+
+describe('ScratchAllocationService — ZTMSE (zonal admin, 2026-12-10)', () => {
+  const ZT = u('ZONAL_ADMIN', { sub: 'u-zt' });
+  const row = (id: string, reportingToId: string | null, code: string, extra: Partial<{ deletedAt: Date | null; isActive: boolean }> = {}) => ({
+    id,
+    employeeCode: `E-${id}`,
+    reportingToId,
+    isActive: extra.isActive ?? true,
+    deletedAt: extra.deletedAt ?? null,
+    user: { name: `N-${id}` },
+    hierarchyLevel: { name: code === 'ZONAL' ? 'ZTMSE' : code, code, level: code === 'ZONAL' ? 50 : 1 },
+  });
+  /* nsm ─┬─ znm ── rsm ─┬─ xsr ;  └─ gone (REMOVED, holds 2)
+   *      ├─ znm2 ── y
+   *      ├─ zt (ZONAL, zone znm) ;  zt2 (ZONAL, zone znm) */
+  const PEOPLE = [
+    row('nsm', null, 'NSM'),
+    row('znm', 'nsm', 'ZNM'),
+    row('rsm', 'znm', 'RSM'),
+    row('xsr', 'rsm', 'XSR'),
+    row('gone', 'rsm', 'XSR', { deletedAt: new Date('2026-01-01') }),
+    row('znm2', 'nsm', 'ZNM'),
+    row('y', 'znm2', 'XSR'),
+    row('zt', 'nsm', 'ZONAL'),
+    row('zt2', 'nsm', 'ZONAL'),
+  ];
+  const HELD = [
+    { holderSalesUserId: 'gone', clubId: 'g', _count: { _all: 2 } },
+    { holderSalesUserId: 'zt', clubId: 'g', _count: { _all: 7 } },
+    { holderSalesUserId: 'y', clubId: 'g', _count: { _all: 4 } },
+  ];
+  function zPrisma(people: any[] = PEOPLE) {
+    const p = makePrisma();
+    p.salesUser.findFirst = jest.fn(async ({ where }: any) => {
+      const r = people.find((x) => x.id === where.id && where.clientId === T && (where.deletedAt === undefined || x.deletedAt == null));
+      return r ? { id: r.id, isActive: r.isActive } : null;
+    });
+    p.salesUser.findMany = jest.fn(async ({ where }: any) => (where.clientId === T ? people : []));
+    p.scratchClub.findMany = jest.fn(async () => [{ id: 'g', name: 'Gold', sortOrder: 1 }]);
+    p.scratchCard.groupBy = jest.fn(async ({ where }: any) => (where.status === 'HELD' ? HELD.filter((h) => !where.holderSalesUserId || where.holderSalesUserId.in.includes(h.holderSalesUserId)) : []));
+    p.$queryRaw = jest.fn(async (strings: TemplateStringsArray, ...vals: any[]) => {
+      const text = strings.join('?');
+      if (text.includes('scratch_campaigns')) return [{ redemptionOn: true, startsAt: LIVE.startsAt, endsAt: LIVE.endsAt }];
+      if (text.includes('FROM sales_users')) return people.filter((x) => x.id === vals[0]).map((x) => ({ id: x.id, isActive: x.isActive, deletedAt: x.deletedAt }));
+      return [];
+    });
+    return p;
+  }
+  const zone = (over: Partial<{ znmSalesUserId: string | null; zoneStatus: any }> = {}) =>
+    zonalByUser.mockResolvedValue({ salesUserId: 'zt', znmSalesUserId: 'znm', zoneStatus: 'OK', label: 'ZTMSE', ...over });
+  beforeEach(() => zonalByUser.mockReset().mockResolvedValue(null));
+
+  it('actor(): a ZONAL_ADMIN login resolves to ZONAL with its zone; tenant-scoped lookup; no zonal position / inactive ⇒ 403', async () => {
+    zone();
+    const prisma = zPrisma();
+    await expect(new ScratchAllocationService(prisma).actor(ZT)).resolves.toEqual({
+      kind: 'ZONAL', salesUserId: 'zt', clientId: T, znmId: 'znm', zoneStatus: 'OK', label: 'ZTMSE',
+    });
+    expect(zonalByUser).toHaveBeenCalledWith(prisma, T, 'u-zt');
+    zonalByUser.mockResolvedValue(null);
+    await expect(new ScratchAllocationService(zPrisma()).actor(ZT)).rejects.toThrow(/zonal profile was not found/);
+    zone();
+    await expect(new ScratchAllocationService(zPrisma(PEOPLE.map((p) => (p.id === 'zt' ? { ...p, isActive: false } : p)))).actor(ZT)).rejects.toThrow(/inactive/);
+  });
+
+  it('refusals map to the contract’s HTTP codes: outside zone 403, no zone 422, zone broken 409 — before any card is claimed', async () => {
+    const cases: [() => void, any[], number, RegExp][] = [
+      [() => zone(), PEOPLE, 403, /not in your zone/],
+      [() => zone({ znmSalesUserId: null, zoneStatus: 'NO_ZONE' }), PEOPLE, 422, /Your zone is not set/],
+      [() => zone(), PEOPLE.map((p) => (p.id === 'zt' ? { ...p, reportingToId: 'rsm' } : p)), 409, /broken/],
+    ];
+    for (const [setup, people, status, re] of cases) {
+      setup();
+      const prisma = zPrisma(people);
+      const err = await new ScratchAllocationService(prisma).allocate(ZT, 'camp1', { ...ALLOC, toSalesUserId: people === PEOPLE && status === 403 ? 'y' : 'xsr' }).catch((e) => e);
+      expect(err.getStatus?.()).toBe(status);
+      expect(err.message).toMatch(re);
+      expect(prisma.$executeRaw).not.toHaveBeenCalled();
+    }
+  });
+
+  it('give: claims from the ZTMSE’s OWN stock and appends ZNM → … → target to the stored path', async () => {
+    zone();
+    const prisma = zPrisma();
+    const sql: { text: string; vals: any[] }[] = [];
+    prisma.$queryRaw = jest.fn(async (strings: TemplateStringsArray, ...vals: any[]) => {
+      const text = strings.join('?');
+      sql.push({ text, vals });
+      if (text.includes('scratch_campaigns')) return [{ redemptionOn: true, startsAt: LIVE.startsAt, endsAt: LIVE.endsAt }];
+      if (text.includes('FROM sales_users')) return [{ id: 'zt', isActive: true, deletedAt: null }];
+      return [{ id: 'card1' }, { id: 'card2' }];
+    });
+    prisma.$executeRaw = jest.fn(async (strings: TemplateStringsArray, ...vals: any[]) => {
+      sql.push({ text: strings.join('?'), vals });
+      return 2;
+    });
+    prisma.scratchAllocation.create = jest.fn(async () => ({ id: 'a1' }));
+    prisma.scratchAllocation.findFirst = jest.fn(async () => ({
+      id: 'a1', kind: 'ALLOCATE', clubId: 'club1', count: 2, fromSalesUserId: 'zt', toSalesUserId: 'xsr', club: { name: 'Gold' }, hops: [],
+    }));
+    await new ScratchAllocationService(prisma).allocate(ZT, 'camp1', { ...ALLOC, toSalesUserId: 'xsr' });
+    const claim = sql.find((q) => q.text.includes('FROM scratch_cards'))!;
+    expect(claim.text).toContain(`status = 'HELD' AND "holderSalesUserId" =`);
+    expect(claim.vals).toContain('zt');
+    const upd = sql.find((q) => q.text.includes('UPDATE scratch_cards'))!;
+    expect(upd.text).toContain('"allocPath" || ');
+    expect(upd.vals).toEqual(expect.arrayContaining([['znm', 'rsm', 'xsr']]));
+    expect(prisma.scratchAllocationHop.createMany).toHaveBeenCalledWith({
+      data: [
+        expect.objectContaining({ fromSalesUserId: 'zt', toSalesUserId: 'znm', count: 2, kind: 'ALLOCATE' }),
+        expect.objectContaining({ fromSalesUserId: 'znm', toSalesUserId: 'rsm', count: 2 }),
+        expect.objectContaining({ fromSalesUserId: 'rsm', toSalesUserId: 'xsr', count: 2 }),
+      ],
+    });
+    expect(prisma.scratchAllocation.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ fromSalesUserId: 'zt', toSalesUserId: 'xsr' }) }));
+  });
+
+  it('zone re-read INSIDE the transaction after locking the ZTMSE row (review MINOR 2/4): changed ⇒ 409, now invalid ⇒ 422, nothing moves', async () => {
+    const base = { salesUserId: 'zt', znmSalesUserId: 'znm', zoneStatus: 'OK' as const, label: 'ZTMSE' };
+    // 1) the zone moved to znm2 between actor() and the transaction
+    zonalByUser.mockResolvedValueOnce(base).mockResolvedValueOnce({ ...base, znmSalesUserId: 'znm2' });
+    let prisma = zPrisma();
+    let err = await new ScratchAllocationService(prisma).allocate(ZT, 'camp1', { ...ALLOC, toSalesUserId: 'xsr' }).catch((e) => e);
+    expect(err).toBeInstanceOf(ConflictException);
+    expect(err.message).toBe('Your zone was just changed — reload and try again. Nothing was moved.');
+    expect(prisma.$executeRaw).not.toHaveBeenCalled();
+    const lock = (prisma.$queryRaw as jest.Mock).mock.calls.map((c: any[]) => (c[0] as string[]).join('?')).find((t: string) => t.includes('FROM sales_users'));
+    expect(lock).toMatch(/FOR SHARE/);
+    // 2) the ZNM's level changed meanwhile ⇒ ZNM_INVALID ⇒ NO_ZONE wording (never "not in your zone")
+    zonalByUser.mockResolvedValueOnce(base).mockResolvedValueOnce({ ...base, znmSalesUserId: null, zoneStatus: 'ZNM_INVALID' });
+    prisma = zPrisma();
+    err = await new ScratchAllocationService(prisma).retrieve(ZT, 'camp1', { ...ALLOC, fromSalesUserId: 'xsr' }).catch((e) => e);
+    expect(err.getStatus()).toBe(422);
+    expect(err.message).toMatch(/^Your zone is not set/);
+    expect(prisma.$executeRaw).not.toHaveBeenCalled();
+    // 3) the preview re-reads too (no lock — nothing moves)
+    zonalByUser.mockResolvedValueOnce(base).mockResolvedValueOnce({ ...base, znmSalesUserId: 'znm2' });
+    err = await new ScratchAllocationService(zPrisma()).previewRetrieval(ZT, 'camp1', { clubId: 'club1', fromSalesUserId: 'xsr', count: 1 }).catch((e) => e);
+    expect(err).toBeInstanceOf(ConflictException);
+    // 4) the ZTMSE position removed meanwhile ⇒ 403
+    zone();
+    prisma = zPrisma(PEOPLE.map((p) => (p.id === 'zt' ? { ...p, deletedAt: new Date() } : p)));
+    prisma.salesUser.findFirst = jest.fn(async () => ({ id: 'zt', isActive: true })); // actor() saw it live
+    err = await new ScratchAllocationService(prisma).allocate(ZT, 'camp1', { ...ALLOC, toSalesUserId: 'xsr' }).catch((e) => e);
+    expect(err).toBeInstanceOf(ForbiddenException);
+    expect(prisma.$executeRaw).not.toHaveBeenCalled();
+  });
+
+  it('take back: a holder outside the zone / another ZTMSE / self is refused before any lock; removed rep in zone is allowed', async () => {
+    zone();
+    for (const [from, re] of [['y', /not in your zone/], ['zt2', /not in your zone/], ['zt', /yourself/], ['nsm', /not in your zone/]] as const) {
+      const prisma = zPrisma();
+      const err = await new ScratchAllocationService(prisma).retrieve(ZT, 'camp1', { ...ALLOC, fromSalesUserId: from }).catch((e) => e);
+      expect(err.message).toMatch(re);
+      expect(prisma.$executeRaw).not.toHaveBeenCalled();
+    }
+    const prisma = zPrisma();
+    // the removed rep passes the zone check and reaches the (empty) card claim → loud short-stock 409
+    await expect(new ScratchAllocationService(prisma).retrieve(ZT, 'camp1', { ...ALLOC, fromSalesUserId: 'gone' })).rejects.toThrow(/holds only 0 free Gold cards/);
+  });
+
+  it('team(): scope = live zone members, removed holders of the zone, me = the ZTMSE, actor.zone + isZonal; no pool', async () => {
+    zone();
+    const v = await new ScratchAllocationService(zPrisma()).team(ZT, 'camp1');
+    expect(v.actor).toMatchObject({ kind: 'ZONAL', zone: { znm: { id: 'znm', name: 'N-znm', removed: false }, status: 'OK', label: 'ZTMSE' } });
+    expect(v.actor.me).toMatchObject({ id: 'zt', isZonal: true, levelName: 'ZTMSE' });
+    expect(v.actor.me!.balances.g.held).toBe(7);
+    expect(v.members.map((m) => m.id).sort()).toEqual(['rsm', 'xsr', 'znm']);
+    expect(v.members.every((m) => m.isZonal === false)).toBe(true);
+    expect(v.removedHolders.map((m) => m.id)).toEqual(['gone']);
+    expect(v.pool).toBeNull();
+    // never another zone, the NSM, another ZTMSE
+    for (const id of ['y', 'znm2', 'nsm', 'zt2']) expect([...v.members, ...v.removedPeople].some((p) => p.id === id)).toBe(false);
+  });
+
+  it('team(): no zone ⇒ nobody in scope, zone.znm null, status NO_ZONE (the screen says "Zone not set")', async () => {
+    zone({ znmSalesUserId: null, zoneStatus: 'NO_ZONE' });
+    const v = await new ScratchAllocationService(zPrisma()).team(ZT, 'camp1');
+    expect(v.members).toEqual([]);
+    expect(v.removedPeople).toEqual([]);
+    expect(v.actor.zone).toEqual({ znm: null, status: 'NO_ZONE', label: 'ZTMSE' });
+    expect(v.actor.me!.id).toBe('zt');
+  });
+
+  it('team() for the NSM / HO lists the ZTMSE under its NSM, tagged isZonal; other actors carry zone: null', async () => {
+    const prisma = zPrisma();
+    prisma.salesUser.findFirst = jest.fn(async () => ({ id: 'nsm', isActive: true }));
+    const nsm = await new ScratchAllocationService(prisma).team(u('SALES_HO'), 'camp1');
+    const zt = nsm.members.find((m) => m.id === 'zt')!;
+    expect(zt).toMatchObject({ reportingToId: 'nsm', isZonal: true, levelName: 'ZTMSE' });
+    expect(nsm.actor.zone).toBeNull();
+    const ho = await new ScratchAllocationService(zPrisma()).team(u('CLIENT_ADMIN'), 'camp1');
+    expect(ho.members.filter((m) => m.isZonal).map((m) => m.id).sort()).toEqual(['zt', 'zt2']);
+    expect(ho.actor.zone).toBeNull();
+  });
+
+  it('removed-holders tile for a ZTMSE: only removed holders inside the zone', async () => {
+    zone();
+    const people = [...PEOPLE, row('gone2', 'znm2', 'XSR', { deletedAt: new Date('2026-01-01') })];
+    const prisma = zPrisma(people);
+    const r = await new ScratchAllocationService(prisma).removedHoldersInternal(ZT, 'camp1');
+    expect(prisma.scratchCard.groupBy).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ holderSalesUserId: { in: ['gone'] } }) }));
+    expect(r.total).toBe(2);
   });
 });

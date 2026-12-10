@@ -30,6 +30,10 @@ enum UserRole {
   // tenant via User.vendorId + a VendorTenantGrant. Additive enum value (ALTER TYPE ADD VALUE,
   // isolated migration). See docs/plans/GIFT-CATALOGUE-AND-DISPATCH-DESIGN.md §3.
   VENDOR
+  // Zonal admin ("ZTMSE" at Pladis, owner 2026-12-10) — the login of a SIDE position in the Employee
+  // hierarchy (level code 'ZONAL'), linked to one zone via SalesUser.zoneZnmId. Phase 1: scratch-card portal
+  // only; never an admin role. Additive enum value (ALTER TYPE ADD VALUE, isolated migration).
+  ZONAL_ADMIN
 }
 
 enum UserStatus {
@@ -865,11 +869,16 @@ model SalesUser {
   createdAt        DateTime  @default(now())
   updatedAt        DateTime  @updatedAt
   deletedAt        DateTime?
+  // Zonal admin only (level code 'ZONAL'): the ZNM whose zone this position covers (ZNM + all descendants —
+  // api/src/sales/zonal.ts). Set on the Employee hierarchy page. NULL for every ladder position.
+  zoneZnmId        String?
 
   user             User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
   hierarchyLevel   SalesHierarchyLevel   @relation(fields: [hierarchyLevelId], references: [id])
   reportingTo      SalesUser?            @relation("SalesUserReporting", fields: [reportingToId], references: [id])
   subordinates     SalesUser[]           @relation("SalesUserReporting")
+  zoneZnm          SalesUser?            @relation("SalesUserZone", fields: [zoneZnmId], references: [id], onDelete: SetNull)
+  zonalAdmins      SalesUser[]           @relation("SalesUserZone")
   assignments      SalesUserAssignment[]
   // Wave-0 scheme data-collection: roster rows tagging this employee (Mode B Excel).
   schemeRosterTags SchemeOutlet[]        @relation("SchemeRosterSalesUser")
@@ -888,6 +897,7 @@ model SalesUser {
   @@index([reportingToId])
   @@index([employeeCode])
   @@index([deletedAt])
+  @@index([clientId, zoneZnmId])
   @@map("sales_users")
 }
 

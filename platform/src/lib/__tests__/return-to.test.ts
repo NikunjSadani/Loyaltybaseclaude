@@ -47,7 +47,7 @@ describe('returnPathForRole', () => {
   });
   it('scratch portal: a signed-out deep link into /scratch survives login for exactly the /scratch roles', () => {
     const deep = '/scratch/setup/outlets?campaign=c1';
-    for (const r of ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR', 'CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN']) {
+    for (const r of ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR', 'CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN', 'ZONAL_ADMIN']) {
       expect(returnPathForRole(deep, r)).toBe(deep);
       expect(returnPathForRole('/scratch', r)).toBe('/scratch');
       expect(returnPathForRole('/scratch/dashboard', r)).toBe('/scratch/dashboard');
@@ -70,6 +70,9 @@ describe('returnPathForRole', () => {
     for (const r of ['WHOLESALER', 'SSS', 'SUB_STOCKIST']) expect(returnPathForRole('/partner/x', r)).toBeNull();
     expect(returnPathForRole('/gifsy', 'GIFSY_ADMIN')).toBeNull();
     expect(returnPathForRole('/vendor/catalogue', 'VENDOR')).toBeNull();
+    // ZTMSE: a zonal admin's deep link into /admin or /sales is never honoured (scratch portal only).
+    expect(returnPathForRole('/admin/hierarchy', 'ZONAL_ADMIN')).toBeNull();
+    expect(returnPathForRole('/sales/dashboard', 'ZONAL_ADMIN')).toBeNull();
   });
   it('an unsafe next is never honoured', () => {
     expect(returnPathForRole('//evil.example/admin', 'CLIENT_ADMIN')).toBeNull();

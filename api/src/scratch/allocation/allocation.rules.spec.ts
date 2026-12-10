@@ -1,15 +1,20 @@
 import {
+  AllocationActor,
   AllocationRuleError,
   allocationChain,
   allocationHops,
+  assertZonalRetrievable,
   computeBalances,
+  holderIdOf,
   HopAggregate,
   planRetrieval,
   POOL_KEY,
   retrievalOrder,
   teamRedeemedTotals,
+  ZonalActor,
 } from './allocation.rules';
 import { descendantSalesUserIds, SalesUserEdge } from '../../sales/sales-hierarchy-access.helper';
+import type { ZoneStatus } from '../../sales/zonal';
 
 // N (NSM) → Z (ZNM) → A (ASM) → S (SO) → X (XSR); plus a second SO branch S2 → X2.
 const edges = () => [
@@ -412,5 +417,374 @@ describe('teamRedeemedTotals — one bottom-up pass (2026-12-07), identical to t
     const own = red.filter((x) => tops.includes(x.salesUserId)).length;
     expect(sum + own).toBe(20_000);
     expect(b.size).toBeGreaterThan(4_000);
+  });
+});
+
+// ── Zonal admin (ZTMSE, ZTMSE phase 1 — owner 2026-12-10) ─────────────────────────────────────────────────────
+//
+// Every movement below is replayed card by card through a tiny in-memory model of the service (the same rule
+// functions the service applies: allocationChain / allocationHops / planRetrieval / retrievalOrder /
+// assertZonalRetrievable), and after EVERY step the money-like invariants are asserted:
+//   per person + club:  Received − Allocated = Held + Self-redeemed   (and Received, Allocated ≥ 0)
+//   pool:               In-pool + Allocated-from-pool = cards in the club
+//   every HELD card's stored path ends at its holder, a REDEEMED card left its holder, no card is counted twice.
+
+describe('ZTMSE (zonal admin) — allocation rules + invariants', () => {
+  type Node = { id: string; reportingToId: string | null; deletedAt: Date | null; isActive: boolean; levelCode: string };
+  /*
+   *   N (NSM) ─┬─ Z (ZNM) ── R (RSM) ─┬─ X (XSR)
+   *            │                      └─ X2 (XSR)
+   *            ├─ Z2 (ZNM) ── Y (XSR)              ← another zone
+   *            ├─ T  (ZONAL, zone Z)                ← the ZTMSE under test
+   *            └─ T2 (ZONAL, zone Z)                ← a second ZTMSE of the same zone
+   *   T3 (ZONAL, zone Z, reports to nobody — no NSM above the zone)
+   */
+  const world = (): Node[] => [
+    { id: 'N', reportingToId: null, deletedAt: null, isActive: true, levelCode: 'NSM' },
+    { id: 'Z', reportingToId: 'N', deletedAt: null, isActive: true, levelCode: 'ZNM' },
+    { id: 'R', reportingToId: 'Z', deletedAt: null, isActive: true, levelCode: 'RSM' },
+    { id: 'X', reportingToId: 'R', deletedAt: null, isActive: true, levelCode: 'XSR' },
+    { id: 'X2', reportingToId: 'R', deletedAt: null, isActive: true, levelCode: 'XSR' },
+    { id: 'Z2', reportingToId: 'N', deletedAt: null, isActive: true, levelCode: 'ZNM' },
+    { id: 'Y', reportingToId: 'Z2', deletedAt: null, isActive: true, levelCode: 'XSR' },
+    { id: 'T', reportingToId: 'N', deletedAt: null, isActive: true, levelCode: 'ZONAL' },
+    { id: 'T2', reportingToId: 'N', deletedAt: null, isActive: true, levelCode: 'ZONAL' },
+    { id: 'T3', reportingToId: null, deletedAt: null, isActive: true, levelCode: 'ZONAL' },
+  ];
+  const ZONAL = (id: string, znmId: string | null = 'Z', zoneStatus: ZoneStatus = 'OK'): ZonalActor => ({ kind: 'ZONAL', salesUserId: id, znmId, zoneStatus });
+  const T = ZONAL('T');
+
+  type Card = { id: string; cardNumber: string; allocPath: string[]; allocFromPool: boolean; holder: string | null; status: 'IN_POOL' | 'HELD' | 'REDEEMED'; redeemedBy?: string };
+
+  /** The service's write path, in memory — the SAME rule functions, card by card. */
+  class Sim {
+    cards: Card[];
+    hops: HopAggregate[] = [];
+    constructor(public edges: Node[], total = 60) {
+      this.cards = Array.from({ length: total }, (_, i) => ({ id: `c${i}`, cardNumber: `PL-${String(i).padStart(4, '0')}`, allocPath: [], allocFromPool: false, holder: null, status: 'IN_POOL' }));
+    }
+    private node = (id: string) => this.edges.find((e) => e.id === id)!;
+    allocate(actor: AllocationActor, to: string, count: number): string[] {
+      const chain = allocationChain(actor, to, this.edges);
+      const holder = holderIdOf(actor);
+      const free = this.cards
+        .filter((c) => (holder ? c.status === 'HELD' && c.holder === holder : c.status === 'IN_POOL'))
+        .sort((a, b) => (a.cardNumber < b.cardNumber ? -1 : 1));
+      if (free.length < count) throw new Error(`short: ${free.length} < ${count}`);
+      for (const c of free.slice(0, count)) {
+        c.allocPath = holder ? [...c.allocPath, ...chain] : [...chain];
+        if (!holder) c.allocFromPool = true;
+        c.status = 'HELD';
+        c.holder = to;
+      }
+      for (const h of allocationHops(actor, chain, count)) this.hops.push({ clubId: 'c1', kind: 'ALLOCATE', from: h.from, to: h.to, count: h.count });
+      return chain;
+    }
+    retrieve(actor: AllocationActor, from: string, count: number) {
+      if (!this.edges.some((e) => e.id === from)) throw new Error('unknown');
+      if (actor.kind === 'ZONAL') assertZonalRetrievable(actor, from, this.edges);
+      if (actor.kind === 'SALES') {
+        if (actor.salesUserId === from || !descendantSalesUserIds(actor.salesUserId, this.edges, { includeDeleted: true }).has(from)) {
+          throw new AllocationRuleError('NOT_IN_TEAM', 'not in team');
+        }
+      }
+      const caller = holderIdOf(actor);
+      const held = retrievalOrder(this.cards.filter((c) => c.status === 'HELD' && c.holder === from), caller);
+      if (held.length < count) throw new Error(`short: ${held.length} < ${count}`);
+      const picked = held.slice(0, count);
+      const plan = planRetrieval(actor, from, picked, this.edges);
+      for (const g of plan.groups) {
+        for (const id of g.cardIds) {
+          const c = this.cards.find((x) => x.id === id)!;
+          if (caller) {
+            c.holder = caller;
+            c.allocPath = [...g.newPath];
+            c.allocFromPool = g.newFromPool;
+          } else {
+            c.status = 'IN_POOL';
+            c.holder = null;
+            c.allocPath = [];
+            c.allocFromPool = false;
+          }
+        }
+      }
+      for (const h of plan.hops) this.hops.push({ clubId: 'c1', kind: h.kind ?? 'RETRIEVE', from: h.from, to: h.to, count: h.count });
+      return plan;
+    }
+    redeem(who: string, count: number) {
+      const held = this.cards.filter((c) => c.status === 'HELD' && c.holder === who).slice(0, count);
+      for (const c of held) {
+        c.status = 'REDEEMED';
+        c.redeemedBy = who;
+        c.holder = null;
+      }
+    }
+    heldBy = (id: string) => this.cards.filter((c) => c.status === 'HELD' && c.holder === id).length;
+    balances() {
+      const held = new Map<string, number>();
+      const red = new Map<string, number>();
+      for (const c of this.cards) {
+        if (c.status === 'HELD') held.set(c.holder!, (held.get(c.holder!) ?? 0) + 1);
+        if (c.status === 'REDEEMED') red.set(c.redeemedBy!, (red.get(c.redeemedBy!) ?? 0) + 1);
+      }
+      return computeBalances({
+        hops: this.hops,
+        held: [...held].map(([salesUserId, count]) => ({ salesUserId, clubId: 'c1', count })),
+        redeemed: [...red].map(([salesUserId, count]) => ({ salesUserId, clubId: 'c1', count })),
+        edges: this.edges,
+      });
+    }
+    bal = (id: string) => this.balances().get(id)?.get('c1') ?? { received: 0, allocated: 0, held: 0, selfRedeemed: 0, teamRedeemed: 0 };
+    /** THE invariants — after every step. */
+    check() {
+      const b = this.balances();
+      const people = new Set([...this.edges.map((e) => e.id), ...[...b.keys()].filter((k) => k !== POOL_KEY)]);
+      for (const id of people) {
+        const c = b.get(id)?.get('c1') ?? { received: 0, allocated: 0, held: 0, selfRedeemed: 0 };
+        const held = this.heldBy(id);
+        const redeemed = this.cards.filter((x) => x.status === 'REDEEMED' && x.redeemedBy === id).length;
+        expect({ id, net: c.received - c.allocated, held: c.held }).toEqual({ id, net: held + redeemed, held });
+        expect({ id, receivedNonNeg: c.received >= 0, allocatedNonNeg: c.allocated >= 0 }).toEqual({ id, receivedNonNeg: true, allocatedNonNeg: true });
+      }
+      const inPool = this.cards.filter((c) => c.status === 'IN_POOL').length;
+      expect(inPool + (b.get(POOL_KEY)?.get('c1')?.allocated ?? 0)).toBe(this.cards.length);
+      for (const c of this.cards) {
+        if (c.status === 'HELD') expect({ card: c.id, end: c.allocPath[c.allocPath.length - 1] }).toEqual({ card: c.id, end: c.holder });
+        if (c.status === 'HELD') expect(new Set(c.allocPath).size).toBe(c.allocPath.length); // nobody twice on a card's path
+      }
+    }
+  }
+
+  describe('giving TO a ZTMSE — existing NSM / pool rules unchanged', () => {
+    it('NSM → ZTMSE: one hop, the ZTMSE holds them', () => {
+      const s = new Sim(world());
+      s.allocate(POOL, 'N', 20);
+      expect(s.allocate(SALES('N'), 'T', 8)).toEqual(['T']);
+      expect(s.heldBy('T')).toBe(8);
+      expect(s.cards.find((c) => c.holder === 'T')!.allocPath).toEqual(['N', 'T']);
+      s.check();
+    });
+
+    it('pool → ZTMSE with an NSM above: passes through the NSM; without an NSM: straight to the ZTMSE', () => {
+      const s = new Sim(world());
+      expect(s.allocate(POOL, 'T', 5)).toEqual(['N', 'T']);
+      expect(s.allocate(POOL, 'T3', 4)).toEqual(['T3']);
+      expect(s.bal('N')).toMatchObject({ received: 5, allocated: 5, held: 0 });
+      expect(s.bal('T3')).toMatchObject({ received: 4, allocated: 0, held: 4 });
+      s.check();
+    });
+
+    it('a ZNM (or anyone but the NSM chain) giving to a ZTMSE is refused NOT_IN_TEAM', () => {
+      const e = world();
+      for (const giver of ['Z', 'R', 'X', 'Z2']) {
+        expect(() => allocationChain(SALES(giver), 'T', e)).toThrow(expect.objectContaining({ code: 'NOT_IN_TEAM' }));
+      }
+    });
+  });
+
+  describe('giving FROM a ZTMSE — only to their zone, cards pass THROUGH the ZNM', () => {
+    it('ZTMSE → ZNM / RSM / XSR: chain = ZNM → … → target', () => {
+      const e = world();
+      expect(allocationChain(T, 'Z', e)).toEqual(['Z']);
+      expect(allocationChain(T, 'R', e)).toEqual(['Z', 'R']);
+      expect(allocationChain(T, 'X', e)).toEqual(['Z', 'R', 'X']);
+      expect(allocationHops(T, ['Z', 'R', 'X'], 3)).toEqual([
+        { from: 'T', to: 'Z', count: 3 },
+        { from: 'Z', to: 'R', count: 3 },
+        { from: 'R', to: 'X', count: 3 },
+      ]);
+    });
+
+    it('a REMOVED RSM between is walked through with no hop; removed reps are still in the zone for take-back only', () => {
+      const e = world();
+      e.find((n) => n.id === 'R')!.deletedAt = new Date();
+      expect(allocationChain(T, 'X', e)).toEqual(['Z', 'X']);
+      expect(() => allocationChain(T, 'R', e)).toThrow(expect.objectContaining({ code: 'TARGET_REMOVED' }));
+    });
+
+    it('full flow pool → NSM → ZTMSE → XSR: every level adds up', () => {
+      const s = new Sim(world());
+      s.allocate(POOL, 'N', 30);
+      s.check();
+      s.allocate(SALES('N'), 'T', 12);
+      s.check();
+      s.allocate(T, 'X', 5);
+      s.check();
+      expect(s.cards.find((c) => c.holder === 'X')!.allocPath).toEqual(['N', 'T', 'Z', 'R', 'X']);
+      expect(s.bal('T')).toMatchObject({ received: 12, allocated: 5, held: 7 });
+      expect(s.bal('Z')).toMatchObject({ received: 5, allocated: 5, held: 0 });
+      expect(s.bal('R')).toMatchObject({ received: 5, allocated: 5, held: 0 });
+      expect(s.bal('N')).toMatchObject({ received: 30, allocated: 12, held: 18 });
+      s.redeem('X', 2);
+      s.check();
+    });
+
+    it('refusals: outside the zone, no zone, invalid / removed ZNM, self, inactive / removed target, unknown', () => {
+      const e = world();
+      expect(() => allocationChain(T, 'Y', e)).toThrow(expect.objectContaining({ code: 'NOT_IN_ZONE', message: 'That person is not in your zone.' }));
+      expect(() => allocationChain(T, 'N', e)).toThrow(expect.objectContaining({ code: 'NOT_IN_ZONE' })); // above the zone
+      expect(() => allocationChain(T, 'T2', e)).toThrow(expect.objectContaining({ code: 'NOT_IN_ZONE' })); // another ZTMSE
+      expect(() => allocationChain(ZONAL('T', null, 'NO_ZONE'), 'X', e)).toThrow(
+        expect.objectContaining({ code: 'NO_ZONE', message: 'Your zone is not set — ask head office to pick your ZNM on the Employee hierarchy page.' }),
+      );
+      expect(() => allocationChain(ZONAL('T', null, 'ZNM_INVALID'), 'X', e)).toThrow(expect.objectContaining({ code: 'NO_ZONE' }));
+      expect(() => allocationChain(ZONAL('T', 'Z', 'ZNM_REMOVED'), 'X', e)).toThrow(expect.objectContaining({ code: 'NO_ZONE', message: expect.stringMatching(/removed/) }));
+      expect(() => allocationChain(T, 'T', e)).toThrow(expect.objectContaining({ code: 'SELF' }));
+      expect(() => allocationChain(T, 'nope', e)).toThrow(expect.objectContaining({ code: 'UNKNOWN_USER' }));
+      const e2 = world();
+      e2.find((n) => n.id === 'X')!.isActive = false;
+      e2.find((n) => n.id === 'X2')!.deletedAt = new Date();
+      expect(() => allocationChain(T, 'X', e2)).toThrow(expect.objectContaining({ code: 'TARGET_INACTIVE' }));
+      expect(() => allocationChain(T, 'X2', e2)).toThrow(expect.objectContaining({ code: 'TARGET_REMOVED' }));
+    });
+
+    it('the ZNM no longer at the ZNM level / gone from the tree ⇒ NO_ZONE wording (never "not in your zone")', () => {
+      const e = world();
+      e.find((n) => n.id === 'Z')!.levelCode = 'RSM';
+      expect(() => allocationChain(T, 'X', e)).toThrow(expect.objectContaining({ code: 'NO_ZONE', message: expect.stringMatching(/^Your zone is not set/) }));
+      expect(() => assertZonalRetrievable(T, 'X', e)).toThrow(expect.objectContaining({ code: 'NO_ZONE' }));
+      expect(() => allocationChain(T, 'X', world().filter((n) => n.id !== 'Z'))).toThrow(expect.objectContaining({ code: 'NO_ZONE' }));
+    });
+
+    it('an INACTIVE (vacant) ZNM is passed through like any inactive manager; giving to the ZNM itself is refused', () => {
+      const e = world();
+      e.find((n) => n.id === 'Z')!.isActive = false;
+      const t = ZONAL('T', 'Z', 'ZNM_INACTIVE');
+      expect(allocationChain(t, 'X', e)).toEqual(['Z', 'R', 'X']);
+      expect(() => allocationChain(t, 'Z', e)).toThrow(expect.objectContaining({ code: 'TARGET_INACTIVE' }));
+    });
+
+    it('loop → ZONE_BROKEN: the ZTMSE inside its own zone, or linked to itself — nothing moves', () => {
+      const e = world();
+      e.find((n) => n.id === 'T')!.reportingToId = 'R'; // T now sits inside zone Z
+      expect(() => allocationChain(T, 'X', e)).toThrow(expect.objectContaining({ code: 'ZONE_BROKEN' }));
+      expect(() => assertZonalRetrievable(T, 'X', e)).toThrow(expect.objectContaining({ code: 'ZONE_BROKEN' }));
+      // a reporting loop through the ZTMSE: Z → T → R → Z
+      const loop = world();
+      loop.find((n) => n.id === 'T')!.reportingToId = 'R';
+      loop.find((n) => n.id === 'Z')!.reportingToId = 'T';
+      expect(() => allocationChain(T, 'X', loop)).toThrow(expect.objectContaining({ code: 'ZONE_BROKEN' }));
+      expect(() => allocationChain(ZONAL('T', 'T'), 'X', world())).toThrow(expect.objectContaining({ code: 'ZONE_BROKEN' }));
+    });
+  });
+
+  describe('taking back by a ZTMSE — anyone in the zone, into their own stock', () => {
+    it('cards the ZTMSE gave: on-path segment reversal back to the ZTMSE', () => {
+      const s = new Sim(world());
+      s.allocate(POOL, 'T', 10);
+      s.allocate(T, 'X', 6);
+      const plan = s.retrieve(T, 'X', 4);
+      expect(plan.groups.every((g) => g.callerOnPath)).toBe(true);
+      expect(plan.levelsDropped.map((l) => l.salesUserId)).toEqual(['X', 'R', 'Z']);
+      expect(s.heldBy('T')).toBe(8);
+      expect(s.cards.filter((c) => c.holder === 'T').every((c) => c.allocPath.join() === 'N,T')).toBe(true);
+      s.check();
+    });
+
+    it('cards the NSM gave into the zone: meeting point = the NSM, then NSM → ZTMSE', () => {
+      const s = new Sim(world());
+      s.allocate(POOL, 'N', 10);
+      s.allocate(SALES('N'), 'X', 6);
+      const plan = s.retrieve(T, 'X', 2);
+      expect(plan.hops).toEqual([
+        { from: 'X', to: 'R', count: 2 },
+        { from: 'R', to: 'Z', count: 2 },
+        { from: 'Z', to: 'N', count: 2 },
+        { from: 'N', to: 'T', count: 2, kind: 'ALLOCATE' },
+      ]);
+      expect(s.bal('T')).toMatchObject({ received: 2, allocated: 0, held: 2 });
+      expect(s.bal('N')).toMatchObject({ received: 10, allocated: 6, held: 4 }); // meeting point unchanged
+      s.check();
+    });
+
+    it('pool cards with a top-level ZTMSE (no NSM above them): whole path into the pool, then pool → ZTMSE', () => {
+      const s = new Sim(world());
+      s.allocate(POOL, 'X', 5);
+      const plan = s.retrieve(ZONAL('T3'), 'X', 3);
+      expect(plan.hops.slice(-2)).toEqual([
+        { from: 'N', to: null, count: 3 },
+        { from: null, to: 'T3', count: 3, kind: 'ALLOCATE' },
+      ]);
+      expect(s.cards.filter((c) => c.holder === 'T3').every((c) => c.allocFromPool && c.allocPath.join() === 'T3')).toBe(true);
+      s.check();
+    });
+
+    it('cards ANOTHER ZTMSE gave into the zone: meeting point = the NSM above both', () => {
+      const s = new Sim(world());
+      s.allocate(POOL, 'T2', 8);
+      s.allocate(ZONAL('T2'), 'X2', 8);
+      const plan = s.retrieve(T, 'X2', 5);
+      expect(plan.levelsDropped.map((l) => l.salesUserId)).toEqual(['X2', 'R', 'Z', 'T2']);
+      expect(s.bal('T2')).toMatchObject({ received: 3, allocated: 3, held: 0 });
+      expect(s.bal('T')).toMatchObject({ received: 5, held: 5 });
+      s.check();
+      // and the other ZTMSE's OWN stock is never reachable
+      s.allocate(POOL, 'T2', 2);
+      expect(() => s.retrieve(T, 'T2', 1)).toThrow(expect.objectContaining({ code: 'NOT_IN_ZONE' }));
+      s.check();
+    });
+
+    it('from a REMOVED rep in the zone (M3) — and with the ZNM removed too; never outside the zone / from self', () => {
+      const s = new Sim(world());
+      s.allocate(POOL, 'X', 6);
+      s.edges.find((n) => n.id === 'X')!.deletedAt = new Date();
+      s.retrieve(T, 'X', 2);
+      s.check();
+      s.edges.find((n) => n.id === 'Z')!.deletedAt = new Date();
+      s.retrieve(ZONAL('T', 'Z', 'ZNM_REMOVED'), 'X', 2); // the zone of a removed ZNM still gives its cards back
+      s.check();
+      expect(s.heldBy('T')).toBe(4);
+      expect(() => s.retrieve(ZONAL('T', null, 'NO_ZONE'), 'X', 1)).toThrow(expect.objectContaining({ code: 'NO_ZONE' }));
+      s.allocate(POOL, 'Y', 1);
+      expect(() => s.retrieve(T, 'Y', 1)).toThrow(expect.objectContaining({ code: 'NOT_IN_ZONE', message: expect.stringMatching(/not in your zone/) }));
+      expect(() => s.retrieve(T, 'T', 1)).toThrow(expect.objectContaining({ code: 'SELF' }));
+      s.check();
+    });
+
+    it('the NSM / ZNM taking back cards a ZTMSE gave: the ZTMSE’s figures drop exactly', () => {
+      const s = new Sim(world());
+      s.allocate(POOL, 'N', 20);
+      s.allocate(SALES('N'), 'T', 10);
+      s.allocate(T, 'X', 10);
+      s.retrieve(SALES('Z'), 'X', 3); // ZNM on the path ⇒ segment back to the ZNM
+      s.check();
+      s.retrieve(SALES('N'), 'X', 4); // NSM on the path ⇒ back through Z, T to the NSM
+      expect(s.bal('T')).toMatchObject({ received: 6, allocated: 6, held: 0 });
+      s.check();
+      s.retrieve(POOL, 'X', 3); // HO ⇒ back into the pool
+      s.check();
+      expect(s.heldBy('X')).toBe(0);
+    });
+  });
+
+  it('property: 400 random moves (pool / NSM / ZNM / RSM / three ZTMSEs, refusals included) — invariants after EVERY step', () => {
+    let seed = 20261210;
+    const rnd = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed % n;
+    };
+    const s = new Sim(world(), 200);
+    const actors: AllocationActor[] = [POOL, SALES('N'), SALES('Z'), SALES('R'), T, ZONAL('T2'), ZONAL('T3')];
+    const people = ['N', 'Z', 'R', 'X', 'X2', 'Z2', 'Y', 'T', 'T2', 'T3'];
+    const tally = { ok: 0, refused: 0 };
+    for (let step = 0; step < 400; step++) {
+      const actor = actors[rnd(actors.length)];
+      const who = people[rnd(people.length)];
+      const count = 1 + rnd(6);
+      try {
+        const op = rnd(10);
+        if (op < 5) s.allocate(actor, who, count);
+        else if (op < 9) s.retrieve(actor, who, count);
+        else s.redeem(who, count);
+        tally.ok++;
+      } catch (e) {
+        if (!(e instanceof AllocationRuleError) && !/^short|^unknown/.test((e as Error).message)) throw e;
+        tally.refused++;
+      }
+      s.check();
+      if (step === 200) s.edges.find((n) => n.id === 'R')!.deletedAt = new Date(); // a manager leaves mid-campaign
+    }
+    expect(tally.ok).toBeGreaterThan(100);
+    expect(tally.refused).toBeGreaterThan(20);
   });
 });

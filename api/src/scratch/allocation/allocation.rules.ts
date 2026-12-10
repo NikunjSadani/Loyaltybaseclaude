@@ -5,19 +5,44 @@
  * included) and the locked card rows, then applies the plan these functions return.
  */
 import { descendantSalesUserIds, managerChainOf, SalesUserEdge } from '../../sales/sales-hierarchy-access.helper';
+import { ZNM_LEVEL_CODE, zoneMembers, type ZoneStatus } from '../../sales/zonal';
 
 /** A refusal the service turns into a 4xx with this exact (user-facing) message. */
 export class AllocationRuleError extends Error {
   constructor(
-    readonly code: 'NOT_IN_TEAM' | 'SELF' | 'TARGET_REMOVED' | 'TARGET_INACTIVE' | 'UNKNOWN_USER' | 'PATH_INCONSISTENT',
+    readonly code:
+      | 'NOT_IN_TEAM'
+      | 'SELF'
+      | 'TARGET_REMOVED'
+      | 'TARGET_INACTIVE'
+      | 'UNKNOWN_USER'
+      | 'PATH_INCONSISTENT'
+      | 'NOT_IN_ZONE'
+      | 'NO_ZONE'
+      | 'ZONE_BROKEN',
     message: string,
   ) {
     super(message);
   }
 }
 
-/** Who is moving cards: a SalesUser (manager / holder) or a pool operator (CLIENT_ADMIN / assumed GIFSY_ADMIN). */
-export type AllocationActor = { kind: 'SALES'; salesUserId: string } | { kind: 'POOL' };
+/**
+ * A zonal admin (UserRole ZONAL_ADMIN — Pladis "ZTMSE"; side level code 'ZONAL', api/src/sales/zonal.ts): a HOLDER like
+ * a SalesUser, but their reach is the ZONE (the linked ZNM + everyone below, `zoneMembers`) instead of a downline.
+ * They give only from their own stock and take back from anyone in the zone; they never redeem or approve.
+ */
+export type ZonalActor = { kind: 'ZONAL'; salesUserId: string; znmId: string | null; zoneStatus: ZoneStatus };
+
+/**
+ * Who is moving cards: a SalesUser (manager / holder), a zonal admin (holder whose reach is their zone) or a pool
+ * operator (CLIENT_ADMIN / assumed GIFSY_ADMIN).
+ */
+export type AllocationActor = { kind: 'SALES'; salesUserId: string } | ZonalActor | { kind: 'POOL' };
+
+/** The holder an actor moves cards FROM / takes them back TO — the SalesUser id (SALES or ZONAL), null = the pool. */
+export function holderIdOf(actor: AllocationActor): string | null {
+  return actor.kind === 'POOL' ? null : actor.salesUserId;
+}
 
 /** One movement between two levels (null = the campaign pool). */
 export interface HopSpec {
@@ -34,6 +59,63 @@ export interface HopSpec {
 
 interface EdgeNode extends SalesUserEdge {
   isActive?: boolean;
+  /** The person's hierarchy-level code — only read for a ZONAL actor (another zonal admin is never in a zone). */
+  levelCode?: string | null;
+}
+
+// ── Zonal admin (ZTMSE) rules ───────────────────────────────────────────────────────────────────────────────
+
+export const ZONE_MESSAGES = {
+  NO_ZONE: 'Your zone is not set — ask head office to pick your ZNM on the Employee hierarchy page.',
+  ZNM_REMOVED: 'The ZNM of your zone has been removed — ask head office to pick your ZNM on the Employee hierarchy page.',
+  NOT_IN_ZONE_GIVE: 'That person is not in your zone.',
+  NOT_IN_ZONE_TAKE: 'That person is not in your zone — you can only take back cards from people in your zone.',
+  ZONE_BROKEN: 'Your zone’s reporting lines are broken (you are inside your own zone) — ask head office to fix your zone on the Employee hierarchy page. Nothing was moved.',
+  SELF_TAKE: 'You cannot take back cards from yourself.',
+} as const;
+
+/**
+ * The zone a zonal admin reaches, by THE shared zone rule (`zoneMembers`, api/src/sales/zonal.ts):
+ *   - GIVE: the zone must have a live ZNM (`OK`, or `ZNM_INACTIVE` — a vacant / inactive ZNM position is passed
+ *     THROUGH exactly like an inactive manager on any allocation chain) — live members only (removed people never
+ *     receive cards). A REMOVED ZNM ⇒ refused until head office picks the new ZNM.
+ *   - TAKE: also works while the zone's ZNM is removed (so cards stuck in that zone can still come back) — members
+ *     INCLUDING removed people (a removed rep's cards are retrievable, M3).
+ * No ZNM / an invalid ZNM ⇒ NO_ZONE (422). The zonal admin found INSIDE their own zone (or linked to themselves) ⇒
+ * ZONE_BROKEN (409) — their cards would pass through them twice, so nothing moves until head office fixes it.
+ * Another zonal admin is never a member (`levelCodeOf` — edges carry `levelCode`).
+ */
+export function zonalZone(actor: ZonalActor, edges: EdgeNode[], purpose: 'GIVE' | 'TAKE'): Set<string> {
+  const status = actor.zoneStatus;
+  if (actor.znmId == null || status === 'NO_ZONE' || status === 'ZNM_INVALID') {
+    throw new AllocationRuleError('NO_ZONE', ZONE_MESSAGES.NO_ZONE);
+  }
+  if (purpose === 'GIVE' && status === 'ZNM_REMOVED') throw new AllocationRuleError('NO_ZONE', ZONE_MESSAGES.ZNM_REMOVED);
+  if (status !== 'OK' && status !== 'ZNM_REMOVED' && status !== 'ZNM_INACTIVE') {
+    throw new AllocationRuleError('NO_ZONE', ZONE_MESSAGES.NO_ZONE); // an unknown status is never treated as usable
+  }
+  if (actor.znmId === actor.salesUserId) throw new AllocationRuleError('ZONE_BROKEN', ZONE_MESSAGES.ZONE_BROKEN);
+  // The ZNM as the tree knows it NOW (review MINOR 4): gone from the tenant, or no longer at the ZNM level (when the
+  // edges carry level codes) ⇒ the zone is not usable — NO_ZONE wording, never "not in your zone".
+  const znmNode = edges.find((e) => e.id === actor.znmId);
+  if (!znmNode) throw new AllocationRuleError('NO_ZONE', ZONE_MESSAGES.NO_ZONE);
+  if (znmNode.levelCode !== undefined && (znmNode.levelCode ?? '').trim().toUpperCase() !== ZNM_LEVEL_CODE) {
+    throw new AllocationRuleError('NO_ZONE', ZONE_MESSAGES.NO_ZONE);
+  }
+  // Loop check on the RAW walk (no level filter, removed included): the actor anywhere below their own ZNM.
+  if (zoneMembers(actor.znmId, edges, { includeDeleted: true }).has(actor.salesUserId)) {
+    throw new AllocationRuleError('ZONE_BROKEN', ZONE_MESSAGES.ZONE_BROKEN);
+  }
+  const levelOf = new Map(edges.map((e) => [e.id, e.levelCode ?? null]));
+  const zone = zoneMembers(actor.znmId, edges, { includeDeleted: purpose === 'TAKE', levelCodeOf: (id) => levelOf.get(id) ?? null });
+  zone.delete(actor.salesUserId); // belt and braces — never their own member
+  return zone;
+}
+
+/** A zonal admin taking cards back from `fromId`: anyone in their zone (removed included), never themselves. */
+export function assertZonalRetrievable(actor: ZonalActor, fromId: string, edges: EdgeNode[]): void {
+  if (fromId === actor.salesUserId) throw new AllocationRuleError('SELF', ZONE_MESSAGES.SELF_TAKE);
+  if (!zonalZone(actor, edges, 'TAKE').has(fromId)) throw new AllocationRuleError('NOT_IN_ZONE', ZONE_MESSAGES.NOT_IN_ZONE_TAKE);
 }
 
 /**
@@ -44,12 +126,15 @@ interface EdgeNode extends SalesUserEdge {
  * show the stock that went through them — design §4.6 "cut at the caller" with no caller in the chain).
  * Soft-deleted (vacant) managers between the two ends are walked THROUGH and get NO hop (a removed person holds
  * nothing and must not show movements). The target must be live (not deleted) and active.
+ * A zonal admin (ZTMSE): the target must be in their zone (`zonalZone` GIVE); the cards PASS THROUGH the zone's ZNM
+ * and every live level between the ZNM and the target (ZTMSE → ZNM → … → target), so every person's Received /
+ * Allocated keep adding up exactly as for a manager's allocation.
  */
 export function allocationChain(actor: AllocationActor, targetId: string, edges: EdgeNode[]): string[] {
   const byId = new Map(edges.map((e) => [e.id, e]));
   const target = byId.get(targetId);
   if (!target) throw new AllocationRuleError('UNKNOWN_USER', 'That person is not in this brand’s sales team.');
-  if (actor.kind === 'SALES' && actor.salesUserId === targetId) {
+  if (actor.kind !== 'POOL' && actor.salesUserId === targetId) {
     throw new AllocationRuleError('SELF', 'You cannot allocate cards to yourself — pick someone in your team.');
   }
   if (target.deletedAt != null) {
@@ -67,6 +152,17 @@ export function allocationChain(actor: AllocationActor, targetId: string, edges:
     const idx = above.indexOf(actor.salesUserId);
     if (idx < 0) throw new AllocationRuleError('NOT_IN_TEAM', 'That person is not in your team — you can only allocate to people below you.');
     cut = above.slice(0, idx);
+  } else if (actor.kind === 'ZONAL') {
+    const zone = zonalZone(actor, edges, 'GIVE');
+    if (!zone.has(targetId)) throw new AllocationRuleError('NOT_IN_ZONE', ZONE_MESSAGES.NOT_IN_ZONE_GIVE);
+    if (targetId === actor.znmId) {
+      cut = [];
+    } else {
+      const idx = above.indexOf(actor.znmId!);
+      // In the zone but the ZNM is not on the (hop-bounded) chain above ⇒ a broken / too-deep line: never guessed.
+      if (idx < 0) throw new AllocationRuleError('ZONE_BROKEN', ZONE_MESSAGES.ZONE_BROKEN);
+      cut = above.slice(0, idx + 1); // up to AND including the ZNM
+    }
   } else {
     cut = above;
   }
@@ -77,7 +173,7 @@ export function allocationChain(actor: AllocationActor, targetId: string, edges:
 /** Hops for an allocation: actor → chain[0] → … → target, all carrying `count`. Pool actor ⇒ first hop from null. */
 export function allocationHops(actor: AllocationActor, chain: string[], count: number): HopSpec[] {
   const hops: HopSpec[] = [];
-  let prev: string | null = actor.kind === 'SALES' ? actor.salesUserId : null;
+  let prev: string | null = holderIdOf(actor);
   for (const id of chain) {
     hops.push({ from: prev, to: id, count });
     prev = id;
@@ -130,12 +226,16 @@ export interface RetrievalPlan {
  *   Invariants this keeps (asserted by the specs): per user per club, Received − Allocated = Held + Self-redeemed;
  *   pool: Allocated-from-pool = cards HELD + ISSUED, so In-pool + Allocated-from-pool = cards in the club.
  * - Pool operator ⇒ reverse the WHOLE stored path (plus the pool hop when `allocFromPool`); path reset to `[]`.
+ * - Zonal admin (ZTMSE) caller ⇒ exactly the SalesUser rules with the ZTMSE as the caller: cards they gave have them
+ *   on the path (segment reversal); cards the NSM / the pool / another ZTMSE put into the zone are a re-parent case
+ *   (meeting point = the ZTMSE's NSM when that NSM is on the stored path; otherwise via the pool / path[0]).
+ *   The caller's REACH (zone) is checked by `assertZonalRetrievable` before this runs.
  * `edges` (today's tree, deleted included) is required for the re-parent case.
  * Cards with identical hop sequences are grouped into ONE set of hop rows with the group's count.
  * A card whose stored path does not end at its holder is refused loudly (provenance broken — never guessed).
  */
 export function planRetrieval(actor: AllocationActor, holderId: string, cards: RetrievalCard[], edges: EdgeNode[] = []): RetrievalPlan {
-  const callerId = actor.kind === 'SALES' ? actor.salesUserId : null;
+  const callerId = holderIdOf(actor); // SALES or ZONAL: the cards land with them (ZTMSE: meeting point = their NSM)
   const bad = cards.filter((c) => c.allocPath.length === 0 || c.allocPath[c.allocPath.length - 1] !== holderId);
   if (bad.length > 0) {
     throw new AllocationRuleError(

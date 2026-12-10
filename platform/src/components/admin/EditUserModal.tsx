@@ -2,6 +2,7 @@
 
 import { useState, useMemo, useRef, useEffect } from 'react';
 import { X, AlertTriangle } from 'lucide-react';
+import { isSideLevel } from '@/lib/zonal';
 
 // ── Shared admin-user types + edit modal ────────────────────────────────────────
 //
@@ -25,6 +26,8 @@ export interface AdminUser {
     employeeCode?: string;
     hierarchyLevelId: string | null;
     reportingToId: string | null;
+    /** The position's level display name (GET /admin/users) — the zonal admin badge shows it (e.g. "ZTMSE"). */
+    hierarchyLevel?: { name: string } | null;
   } | null;
   // Outlet/partner logins only (GET /admin/users list): the client's outlet code of the
   // PRIMARY outlet, plus how many further outlets this login owns (shown as " +N"). Null/0
@@ -46,7 +49,15 @@ export const ROLE_META: Record<string, { label: string; color: string }> = {
   GIFSY_ADMIN:  { label: 'Gifsy Admin',   color: 'bg-purple-50 text-purple-700 border-purple-200' },
   CLIENT_ADMIN: { label: 'Client Admin',  color: 'bg-blue-50 text-blue-700 border-blue-200'       },
   MIS_USER:     { label: 'MIS User',      color: 'bg-amber-50 text-amber-700 border-amber-200'    },
+  // ZTMSE (2026-12-10): generic fallback — the badge shows the client's own label when the row carries it.
+  ZONAL_ADMIN:  { label: 'Zonal admin',   color: 'bg-teal-50 text-teal-700 border-teal-200'       },
 };
+
+/** Badge label for a login: a zonal admin shows its client's label (its position's level name), never the raw role. */
+export function roleDisplayLabel(role: string, levelName?: string | null): string {
+  if (role === 'ZONAL_ADMIN') return levelName?.trim() || ROLE_META.ZONAL_ADMIN.label;
+  return ROLE_META[role]?.label ?? role;
+}
 
 /** The synthetic login phone a vacant hierarchy position carries (api hierarchy-persistence.ts). */
 export const VACANT_PHONE_PREFIX = '__vacant__:';
@@ -117,6 +128,9 @@ export function EditUserModal({
   const [reportsTo, setReportsTo] = useState(user.salesUser?.reportingToId ?? '');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // ZTMSE: the server's plain warning when this edit would move a zonal admin to another NSM — shown BEFORE anything
+  // is saved; "Save anyway" resends with confirmZonalMove.
+  const [zonalMoveWarning, setZonalMoveWarning] = useState<string | null>(null);
   // Name/phone rule error — shown only after a Save attempt (never flashes while typing).
   const [fieldError, setFieldError] = useState<string | null>(null);
   // Two-step save when the admin clears BOTH name and phone (marks the position vacant).
@@ -163,16 +177,34 @@ export function EditUserModal({
     return code ?? levelName ?? 'this position';
   })();
 
+  // ZTMSE (owner 2026-12-10): side levels (the zonal admin level) are never offered as a chain level, and a zonal
+  // admin is never offered as a manager (nobody reports to one). A zonal admin's own level + reporting line are
+  // fixed here — both are managed in the zonal panel on the Employee hierarchy page (the backend refuses them too).
+  const sideLevelIds = useMemo(
+    () => new Set((employeeOptions?.levels ?? []).filter((l) => isSideLevel(l.code)).map((l) => l.id)),
+    [employeeOptions],
+  );
+  const isZonalPosition = !!user.salesUser?.hierarchyLevelId && sideLevelIds.has(user.salesUser.hierarchyLevelId);
+  const levelOptions = useMemo(
+    () =>
+      (employeeOptions?.levels ?? []).filter((l) =>
+        isZonalPosition ? l.id === user.salesUser?.hierarchyLevelId : !sideLevelIds.has(l.id),
+      ),
+    [employeeOptions, sideLevelIds, isZonalPosition, user.salesUser?.hierarchyLevelId],
+  );
+
   // Reports-to options: active managers AND vacant positions (shown "Vacant (code)"), PLUS the
   // current manager if it has since been deactivated (otherwise the select would falsely read "None").
   const managerOptions = useMemo(() => {
-    const list = employeeOptions?.managers ?? [];
+    const list = (employeeOptions?.managers ?? []).filter(
+      (m) => !(m.hierarchyLevelId && sideLevelIds.has(m.hierarchyLevelId)),
+    );
     const cur = user.salesUser?.reportingToId ?? '';
     if (cur && !list.some((m) => m.id === cur)) {
       return [{ id: cur, name: 'Current manager (inactive)', employeeCode: '—', hierarchyLevelId: null }, ...list];
     }
     return list;
-  }, [employeeOptions, user.salesUser?.reportingToId]);
+  }, [employeeOptions, user.salesUser?.reportingToId, sideLevelIds]);
 
   // Confirm step: announce + focus it, and arm the confirm button only after a short delay so a
   // double-click / double-Enter on Save can never confirm by accident.
@@ -217,9 +249,10 @@ export function EditUserModal({
     await save();
   }
 
-  async function save() {
+  async function save(confirmZonalMove = false) {
     setSubmitting(true);
     setError(null);
+    setZonalMoveWarning(null);
     const successMessage = vacating
       ? `${positionLabel} marked vacant`
       : filling
@@ -246,6 +279,7 @@ export function EditUserModal({
               ...(reportsTo !== (user.salesUser?.reportingToId ?? '')
                 ? { reportingToId: reportsTo === '' ? null : reportsTo }
                 : {}),
+              ...(confirmZonalMove ? { confirmZonalMove: true } : {}),
             }),
           })
         : await fetch(`/api/admin/users/${user.id}`, {
@@ -277,6 +311,9 @@ export function EditUserModal({
         }
         onSaved(successMessage ? { message: successMessage } : undefined);
         onClose();
+      } else if (res.status === 409 && body?.details?.code === 'ZONAL_MOVE_CONFIRM') {
+        // Nothing was saved: show the warning and let the admin confirm.
+        setZonalMoveWarning(String(body.details.warning ?? body.error ?? ''));
       } else {
         // Surface the backend's real message (e.g. phone-clash 409, "changed by someone else"
         // 409, disallowed-role 403) verbatim — never swallow it.
@@ -387,15 +424,22 @@ export function EditUserModal({
                   value={levelId}
                   onChange={(e) => { setLevelId(e.target.value); edited(); }}
                   aria-label="Level"
-                  disabled={!employeeOptions}
+                  disabled={!employeeOptions || isZonalPosition}
                   className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm text-gray-900 bg-white focus:outline-none focus:border-[var(--brand-primary)] disabled:bg-gray-50"
                 >
                   {!levelId && <option value="">Select a level…</option>}
-                  {(employeeOptions?.levels ?? []).map((l) => (
+                  {levelOptions.map((l) => (
                     <option key={l.id} value={l.id}>{l.name}</option>
                   ))}
                 </select>
-                <p className="text-[11px] text-gray-400 mt-1">Changing the level updates the employee&apos;s role and signs them out on next refresh.</p>
+                {isZonalPosition ? (
+                  <p className="text-[11px] text-gray-500 mt-1" data-testid="zonal-fixed-note">
+                    A {levelName ?? 'zonal admin'}&apos;s level and reporting line are set in the {levelName ?? 'zonal admin'} panel on
+                    the Employee hierarchy page (pick their ZNM there).
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-gray-400 mt-1">Changing the level updates the employee&apos;s role and signs them out on next refresh.</p>
+                )}
               </div>
 
               <div>
@@ -404,7 +448,7 @@ export function EditUserModal({
                   value={reportsTo}
                   onChange={(e) => { setReportsTo(e.target.value); edited(); }}
                   aria-label="Reports to"
-                  disabled={!employeeOptions}
+                  disabled={!employeeOptions || isZonalPosition}
                   className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm text-gray-900 bg-white focus:outline-none focus:border-[var(--brand-primary)] disabled:bg-gray-50"
                 >
                   <option value="">— None (top of hierarchy) —</option>
@@ -454,6 +498,27 @@ export function EditUserModal({
             <div role="alert" className="flex items-start gap-2 bg-red-50 border border-red-200 rounded-xl px-3 py-2.5 text-xs text-red-700">
               <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
               <span>{error}</span>
+            </div>
+          )}
+
+          {zonalMoveWarning && (
+            <div role="alert" data-testid="zonal-move-warning" className="space-y-2 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2.5 text-xs text-amber-800">
+              <p className="font-semibold">Not saved yet — this change moves a zonal admin to another NSM.</p>
+              <p>{zonalMoveWarning}</p>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  data-testid="zonal-move-confirm"
+                  disabled={submitting}
+                  onClick={() => void save(true)}
+                  className="px-3 py-1.5 rounded-lg bg-amber-600 text-white font-semibold disabled:opacity-50"
+                >
+                  Save anyway
+                </button>
+                <button type="button" onClick={() => setZonalMoveWarning(null)} className="px-3 py-1.5 text-amber-800">
+                  Don&apos;t save
+                </button>
+              </div>
             </div>
           )}
 

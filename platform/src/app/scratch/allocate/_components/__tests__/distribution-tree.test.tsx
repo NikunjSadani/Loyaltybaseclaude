@@ -294,3 +294,49 @@ describe('CardDistributionTree', () => {
     expect(screen.getAllByTestId(/^distribution-row-/)).toHaveLength(40);
   });
 });
+
+describe('CardDistributionTree — zonal admin (ZTMSE, 2026-12-10)', () => {
+  // nsm → znm → rsm → xsr ; nsm → zt (ZONAL, label "ZTMSE")
+  const ZNM = person('znm', 'Zara', 'nsm', { levelName: 'ZNM', levelCode: 'ZNM', level: 2, balances: { g: b(5) } });
+  const RSM = person('rsm', 'Ravi', 'znm', { levelName: 'RSM', levelCode: 'RSM', level: 3, balances: { g: b(5) } });
+  const XSR = person('xsr', 'Xavi', 'rsm', { levelName: 'XSR', levelCode: 'XSR', level: 5, balances: { g: b(5, 2) } });
+  const ZT = person('zt', 'Tara', 'nsm', { levelName: 'ZTMSE', levelCode: 'ZONAL', level: 50, isZonal: true, balances: { g: b(12) } });
+  const zonalView = (members: ScratchTeamPerson[], znm: string | null): ScratchTeamView => ({
+    ...view(members),
+    actor: {
+      kind: 'ZONAL',
+      canMove: true,
+      me: ZT,
+      zone: { znm: znm ? { id: znm, name: 'Zara', employeeCode: 'E-znm', removed: false } : null, status: znm ? 'OK' : 'NO_ZONE', label: 'ZTMSE' },
+    },
+  });
+
+  it('a ZTMSE sees their zone: the ZNM is the (real) root — never "(manager not listed)" — with zone wording', async () => {
+    const v = zonalView([ZNM, RSM, XSR], 'znm');
+    const t = buildDistributionTree(v);
+    expect(t.roots).toEqual(['znm']);
+    expect(t.nodes.get('znm')!.managerMissing).toBe(false);
+    render(<CardDistributionTree view={v} />);
+    expect(await screen.findByText('Hierarchical view of card allocation for your zone')).toBeInTheDocument();
+    expect(within(row('znm')!).queryByText('(manager not listed)')).toBeNull();
+  });
+
+  it('a ZTMSE with no zone: says the zone is not set (not "nobody below you")', async () => {
+    render(<CardDistributionTree view={zonalView([], null)} />);
+    expect(await screen.findByTestId('distribution-empty')).toHaveTextContent('Your zone is not set — ask head office to pick your ZNM on the Employee hierarchy page');
+  });
+
+  it('NSM / HO trees list the ZTMSE under its NSM, tagged with the client label (never the internal code)', async () => {
+    const nsm = person('nsm', 'Nina', null, { levelName: 'NSM', levelCode: 'NSM', level: 1 });
+    const v = view([nsm, ZNM, RSM, XSR, ZT], {}, 'POOL');
+    const t = buildDistributionTree(v);
+    expect(t.nodes.get('zt')!.parentId).toBe('nsm');
+    render(<CardDistributionTree view={v} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Show team of Nina' }));
+    const tag = within(row('zt')!).getByText('ZTMSE');
+    expect(tag).toHaveAttribute('data-zonal', 'true');
+    expect(tag).toHaveAttribute('title', 'ZTMSE — gives and takes back cards in their zone');
+    expect(within(row('zt')!).queryByText('ZONAL')).toBeNull();
+    expect(within(row('zt')!).getByTestId('alloc-zt-g')).toHaveTextContent('12');
+  });
+});

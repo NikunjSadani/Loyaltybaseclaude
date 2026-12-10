@@ -12,6 +12,7 @@
  */
 import { call, type FundResult } from '@/lib/fund';
 import type { ScratchLiveState } from '@/lib/scratch/setup';
+import type { ZoneStatus } from '@/lib/zonal';
 
 export interface ScratchClubBalance {
   received: number;
@@ -32,6 +33,11 @@ export interface ScratchTeamPerson {
   reportingToName: string | null;
   isActive: boolean;
   removed: boolean;
+  /**
+   * A zonal admin (ZTMSE at Pladis — server 2026-12-10+; absent from an older server). Their `levelName` is the
+   * client's label for the level, so the screens show that name as their role.
+   */
+  isZonal?: boolean;
   /** clubId → balance */
   balances: Record<string, ScratchClubBalance>;
 }
@@ -39,7 +45,13 @@ export interface ScratchTeamPerson {
 export interface ScratchTeamView {
   campaign: { id: string; name: string; code: string; liveState: ScratchLiveState; live: boolean; closedMessage: string | null };
   clubs: { id: string; name: string; sortOrder: number }[];
-  actor: { kind: 'SALES' | 'POOL' | 'READ'; canMove: boolean; me: ScratchTeamPerson | null };
+  actor: {
+    kind: 'SALES' | 'ZONAL' | 'POOL' | 'READ';
+    canMove: boolean;
+    me: ScratchTeamPerson | null;
+    /** ZONAL only (null / absent for everyone else): the zone the zonal admin works in. */
+    zone?: ScratchZone | null;
+  };
   /** Pool operators + MIS only: clubId → { inPool, allocatedFromPool } */
   pool: Record<string, { inPool: number; allocatedFromPool: number }> | null;
   /** Live people in scope (never removed, never the viewer). */
@@ -68,6 +80,45 @@ export function removedPeopleOf(view: Pick<ScratchTeamView, 'removedPeople' | 'r
   for (const p of view.removedPeople ?? []) out.set(p.id, p);
   for (const p of view.removedHolders ?? []) if (!out.has(p.id)) out.set(p.id, p);
   return [...out.values()];
+}
+
+/** A zonal admin's zone: its ZNM (null when not set / invalid), the status, and the client's label (e.g. "ZTMSE"). */
+export interface ScratchZone {
+  znm: ScratchPersonRef | null;
+  status: ZoneStatus;
+  label: string;
+}
+
+/** The caller moves cards from their OWN stock (a sales person or a zonal admin) — not from the pool. */
+export function isHolderActor(view: Pick<ScratchTeamView, 'actor'>): boolean {
+  return view.actor.kind === 'SALES' || view.actor.kind === 'ZONAL';
+}
+
+/**
+ * A zonal admin can GIVE cards only while their zone has a ZNM that is not removed (`OK`, or `ZNM_INACTIVE` — a vacant
+ * ZNM position is passed through like any inactive manager). Taking back also works for a removed ZNM. Everyone else: true.
+ */
+export function canGiveInZone(view: Pick<ScratchTeamView, 'actor'>): boolean {
+  if (view.actor.kind !== 'ZONAL') return true;
+  const s = view.actor.zone?.status;
+  return s === 'OK' || s === 'ZNM_INACTIVE';
+}
+
+/** The banner a zonal admin sees on the allocate screen (null for everyone else) — says exactly what they can do. */
+export function zoneBanner(view: Pick<ScratchTeamView, 'actor'>): { tone: 'info' | 'warn'; text: string } | null {
+  if (view.actor.kind !== 'ZONAL') return null;
+  const z = view.actor.zone;
+  const znm = z?.znm ? `${z.znm.name}${z.znm.employeeCode ? ` (${z.znm.employeeCode})` : ''}` : null;
+  switch (z?.status) {
+    case 'OK':
+      return { tone: 'info', text: `Your zone: ${znm ?? 'your ZNM'} and everyone below them. You can give cards from your own stock to anyone in your zone and take back unredeemed cards from them.` };
+    case 'ZNM_INACTIVE':
+      return { tone: 'warn', text: `Your zone: ${znm ?? 'your ZNM'} — the ZNM position is vacant or inactive. You can still give cards to the people below it and take cards back.` };
+    case 'ZNM_REMOVED':
+      return { tone: 'warn', text: `The ZNM of your zone${znm ? ` (${znm})` : ''} has been removed. You can take back cards from your zone, but cannot give cards until head office picks your new ZNM on the Employee hierarchy page.` };
+    default:
+      return { tone: 'warn', text: 'Zone not set — ask head office to pick your ZNM on the Employee hierarchy page. Until then you cannot give or take back cards.' };
+  }
 }
 
 export interface ScratchAllocationCampaign {
@@ -191,9 +242,9 @@ export function retrieveSources(view: ScratchTeamView, clubId: string): { team: 
   };
 }
 
-/** What the caller can hand out for a club right now: their Held (SALES) or the pool (operators). */
+/** What the caller can hand out for a club right now: their Held (SALES / ZONAL) or the pool (operators). */
 export function availableToAllocate(view: ScratchTeamView, clubId: string): number {
-  if (view.actor.kind === 'SALES') return balanceOf(view.actor.me, clubId).held;
+  if (isHolderActor(view)) return balanceOf(view.actor.me, clubId).held;
   return view.pool?.[clubId]?.inPool ?? 0;
 }
 

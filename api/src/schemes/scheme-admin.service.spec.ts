@@ -567,6 +567,27 @@ describe('SchemeAdminService', () => {
       expect(res.problemRowsTruncated).toBe(false);
     });
 
+    // ZTMSE (2026-12-10): a zonal admin is never tagged to an outlet — its code is reported as not matched.
+    it('a Tagged Employee that is a zonal admin (ZTMSE) is not tagged and is listed as unmatched', async () => {
+      mockPrisma.scheme.findFirst.mockResolvedValue(activeScheme);
+      mockPrisma.outlet.findMany.mockResolvedValue([{ id: 'o1', outletCode: 'OUT001', partnerId: 'p1' }]);
+      mockPrisma.salesUser.findMany.mockResolvedValue([
+        { id: 'zt1', employeeCode: 'ZT1', hierarchyLevel: { code: 'ZONAL' } },
+        { id: 'su1', employeeCode: 'EMP01', hierarchyLevel: { code: 'XSR' } },
+      ]);
+      mockPrisma.schemeOutlet.upsert.mockReturnValue(Promise.resolve({}));
+      const buf = xlsxBuffer([
+        ['Outlet ID', 'Outlet Name', 'Tagged Employee', 'Slab'],
+        ['OUT001', 'Shop One', 'ZT1', 'Gold'],
+        ['OUT002', 'Shop Two', 'EMP01', 'Gold'],
+      ]);
+      const res = await service.uploadRoster(user, 's1', { buffer: buf } as Express.Multer.File, {});
+      expect(res.unmatchedEmployeeCodes).toEqual(['ZT1']);
+      const tags = mockPrisma.schemeOutlet.upsert.mock.calls.map((c: Array<{ create: { taggedSalesUserId: string | null } }>) => c[0].create.taggedSalesUserId);
+      expect(tags).not.toContain('zt1');
+      expect(tags).toContain('su1');
+    });
+
     it('reports blankNameCount = UNMATCHED rows with an empty/whitespace name (matched blanks excluded)', async () => {
       mockPrisma.scheme.findFirst.mockResolvedValue(activeScheme);
       // OUT003 matches a loyalty outlet → its blank name recovers from the master, so it

@@ -1,4 +1,4 @@
-import { IsEmail, IsOptional, IsString, Matches, MinLength, ValidateIf } from 'class-validator';
+import { IsBoolean, IsEmail, IsOptional, IsString, Matches, MinLength, ValidateIf } from 'class-validator';
 
 /**
  * DTO for the single-record EMPLOYEE edit endpoint
@@ -56,4 +56,12 @@ export class UpdateEmployeeDto {
   @IsOptional()
   @IsString()
   reportingToId?: string | null;
+
+  /**
+   * ZTMSE: set to true to confirm an edit that moves a zonal admin to a different NSM (the first save is refused with
+   * 409 `details.code = 'ZONAL_MOVE_CONFIRM'` + the plain warning).
+   */
+  @IsOptional()
+  @IsBoolean()
+  confirmZonalMove?: boolean;
 }

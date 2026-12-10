@@ -307,6 +307,36 @@ Menu **Login history** (head office and Gifsy only; under **More** on a phone). 
 
 ---
 
+## 14C. Head office + ZTMSE — zonal quota (ZTMSE)
+
+A **ZTMSE** looks after one zone (one ZNM's area). Head office or the NSM gives them a **quota** of cards; they give
+cards only from that quota to anyone in their zone (the ZNM included) and can take back any unused card in their
+zone (it returns to their quota). They see their zone's Summary, Transactions, Unclaimed (view only), Card history and
+Reports. They can **never** redeem to an outlet or approve prizes, and never see another zone.
+
+**Set up (head office or Gifsy)** — Employee hierarchy → **ZTMSE** panel (shown only for clients with scratch cards):
+1. Turn the level on (the name can be changed — Pladis: "ZTMSE").
+2. **Add a ZTMSE**: Employee ID, name, mobile, and **Zone** = pick the ZNM. Their NSM is set automatically (the NSM
+   above that ZNM). ZTMSEs are added and changed only on this panel — never through the hierarchy Excel.
+3. **Change zone**: the panel first shows what will happen (cards they hold stay with them; cards the old NSM gave
+   them stay counted under the old NSM) and saves only after **Change zone anyway**.
+4. Moving a ZNM to another NSM in Edit user shows the same kind of warning and saves only after **Save anyway**.
+
+**Try (staging):**
+1. As HO, add a ZTMSE for the ZNM's zone → Allocate → give the ZTMSE 20 cards (from the pool, through the NSM).
+2. Sign in as the ZTMSE → lands on scratch Home ("Your zone: …", "20 cards in your stock"). Allocate → give 5 to an
+   XSR in the zone (the cards pass through the ZNM, so the ZNM's "received" goes up too). Try someone outside the zone
+   → "That person is not in your zone."
+3. As the ZTMSE, take back 2 unused cards from someone in the zone → back in the ZTMSE's stock.
+4. Redeem is not in the menu; opening it shows "A ZTMSE gives and takes back cards in their zone but cannot redeem".
+5. Summary as the NSM: the rows (the ZNM and the ZTMSE's own cards) add up to the NSM's received.
+6. Card history shows "Taken back by ZTMSE <name> from <holder>". Login history (HO) lists the ZTMSE.
+
+✅ Expect: a ZTMSE can open only the scratch-card portal (every other page sends them back); nothing outside their
+zone is visible; every figure adds up for the ZNM, NSM and head office.
+
+---
+
 ## 15. Things to try that should be refused
 
 - Rep redeems with no cards in hand → an amber note to ask the manager to allocate cards before redeeming.

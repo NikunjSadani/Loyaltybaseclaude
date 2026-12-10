@@ -676,6 +676,20 @@ describe('AdminOutletsService', () => {
       expect(mockTx.outlet.upsert).not.toHaveBeenCalled();
     });
 
+    // ZTMSE (2026-12-10): a zonal admin never holds outlets.
+    it('marks a row ERROR when the XSR column names a zonal admin (ZTMSE) — nothing written', async () => {
+      mockPrisma.outletTypeClientConfig.findMany.mockResolvedValue([
+        { outletType: { id: 'type1', code: 'SSS', isActive: true } },
+      ]);
+      mockPrisma.salesUser.findUnique.mockResolvedValue({ id: 'zt1', hierarchyLevel: { code: 'ZONAL', name: 'ZTMSE' } });
+      const res = await service.upsert(admin, {
+        rows: [{ rowNum: 2, outletId: 'OUT-1', outletType: 'SSS', xsrId: 'ZT1' }],
+      });
+      expect(res.rows[0].status).toBe('ERROR');
+      expect(res.rows[0].errors.join(' ')).toMatch(/^ZT1 is a ZTMSE, not a .+ — outlets can only be tagged to a /);
+      expect(mockTx.outlet.upsert).not.toHaveBeenCalled();
+    });
+
     it('creates a new outlet (PENDING) scoped on (clientId, outletCode) and tags the XSR', async () => {
       mockPrisma.outletTypeClientConfig.findMany.mockResolvedValue([
         { outletType: { id: 'type1', code: 'SSS', isActive: true } },

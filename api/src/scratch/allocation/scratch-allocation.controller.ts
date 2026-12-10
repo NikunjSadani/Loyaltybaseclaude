@@ -2,12 +2,16 @@ import { Body, Controller, Get, HttpCode, HttpStatus, Param, Post, Query, UseGua
 import { CurrentUser, JwtPayload } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { ScratchFeatureGuard } from '../scratch-feature.guard';
-import { SCRATCH_GIFSY_ROLES, SCRATCH_HO_ROLES, SCRATCH_MIS_ROLES, SCRATCH_SALES_ROLES } from '../scratch.types';
+import { SCRATCH_GIFSY_ROLES, SCRATCH_HO_ROLES, SCRATCH_MIS_ROLES, SCRATCH_SALES_ROLES, SCRATCH_ZONAL_ROLES } from '../scratch.types';
 import { ScratchAllocationService } from './scratch-allocation.service';
 import { ScratchAllocateDto, ScratchRetrieveDto, ScratchRetrievePreviewQueryDto } from './dto/scratch-allocation.dto';
 
-/** Movers (design §5.2): SALES (any rung — the downline check refuses a rep with no team), HO, assumed GIFSY. */
-const MOVER_ROLES = [...SCRATCH_SALES_ROLES, ...SCRATCH_HO_ROLES, ...SCRATCH_GIFSY_ROLES] as const;
+/**
+ * Movers (design §5.2): SALES (any rung — the downline check refuses a rep with no team), HO, assumed GIFSY, and the
+ * zonal admin (ZTMSE — gives from their own stock to anyone in their zone, takes back from anyone in it; the service
+ * refuses outside the zone).
+ */
+const MOVER_ROLES = [...SCRATCH_SALES_ROLES, ...SCRATCH_ZONAL_ROLES, ...SCRATCH_HO_ROLES, ...SCRATCH_GIFSY_ROLES] as const;
 /** Readers of the balances / removed-holders tile: the movers + MIS (read-only, OQ-10). */
 const READER_ROLES = [...MOVER_ROLES, ...SCRATCH_MIS_ROLES] as const;
 

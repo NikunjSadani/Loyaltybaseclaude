@@ -15,7 +15,7 @@ import {
   scratchHomeTiles,
   scratchNavFor,
 } from '../scratch-nav';
-import { scratchAccessNote, scratchRoleLabel, type ScratchMe, type ScratchNavKey } from '@/lib/scratch/me';
+import { scratchAccessNote, scratchRoleLabel, zonalZoneText, zoneIsSet, type ScratchMe, type ScratchNavKey } from '@/lib/scratch/me';
 
 const ALL: Record<ScratchNavKey, boolean> = { dashboard: true, allocate: true, redeem: true, transactions: true, unclaimed: true, reports: true, setup: true, approvals: true, cardHistory: true };
 const meOf = (role: string, kind: ScratchMe['kind'], nav: Partial<Record<ScratchNavKey, boolean>> = {}): ScratchMe => ({
@@ -288,5 +288,41 @@ describe('scratch-nav — Login history (/scratch/login-history, owner 2026-12-0
       expect(labels(split.bar)).toBe('Home,Summary,Transactions,Approvals,More');
       expect(split.more.map((m) => m.href)).toContain(LH);
     }
+  });
+});
+
+// ── ZTMSE phase 1 (owner 2026-12-10): the zonal admin login ─────────────────────────────────────────────────────────
+describe('scratch-nav — the zonal admin (ZONAL_ADMIN)', () => {
+  // /me for a zonal admin: kind SALES, nav from the server (redeem / approvals / setup false).
+  const zonalNav = { redeem: false, approvals: false, setup: false };
+  const zonal = (z: Partial<NonNullable<NonNullable<ScratchMe['sales']>['zonal']>> = {}): ScratchMe => ({
+    ...meOf('ZONAL_ADMIN', 'SALES', zonalNav),
+    sales: {
+      salesUserId: 'su-t', name: 'Tara', employeeCode: 'T1', levelCode: 'ZONAL', levelName: 'ZTMSE', hasTeam: true, teamSize: 3,
+      zonal: { znmId: 'su-z', zoneStatus: 'OK', label: 'ZTMSE', znm: { id: 'su-z', name: 'Zeb', employeeCode: 'Z9', removed: false }, ...z },
+    },
+  });
+
+  it('menu snapshot: Home, Summary, Allocate, Transactions, Unclaimed, Reports, Card history — never Redeem / Approvals / Payments / Setup / HO pages', () => {
+    expect(labels(scratchNavFor('ZONAL_ADMIN', zonal()))).toBe('Home,Summary,Allocate,Transactions,Unclaimed,Reports,Card history');
+    // Even if /me failed (role gate only): no Redeem, Approvals, Payments, Setup, Outlet list, hierarchy, logins, downloads.
+    const roleOnly = scratchNavFor('ZONAL_ADMIN', null).map((i) => i.href);
+    for (const href of ['/scratch/redeem', '/scratch/approvals', '/scratch/payments', '/scratch/setup', '/scratch/outlets', '/scratch/approvers', '/scratch/login-history', '/admin/hierarchy?from=scratch', '/admin/downloads?from=scratch']) {
+      expect(roleOnly).not.toContain(href);
+    }
+  });
+  it('Home tiles: Allocate first (no Redeem tile)', () => {
+    expect(labels(scratchHomeTiles('ZONAL_ADMIN', zonal()))).toBe('Allocate,Summary,Transactions,Unclaimed,Reports,Card history');
+  });
+  it('role label = the client’s name for the level; "Zonal admin" before /me answers', () => {
+    expect(scratchRoleLabel('ZONAL_ADMIN', zonal())).toBe('ZTMSE');
+    expect(scratchRoleLabel('ZONAL_ADMIN', null)).toBe('Zonal admin');
+    expect(scratchRoleLabel('SALES_ISR', null)).toBe('Sales');
+  });
+  it('zone line: "Your zone: …", or zone not set → ask head office', () => {
+    expect(zonalZoneText(zonal().sales!.zonal!)).toBe('Your zone: Zeb (Z9)');
+    expect(zonalZoneText(zonal({ znmId: null, zoneStatus: 'NO_ZONE', znm: null }).sales!.zonal!)).toMatch(/^Zone not set — ask head office/);
+    expect(zoneIsSet(zonal({ znmId: null, zoneStatus: 'ZNM_INVALID', znm: null }).sales!.zonal!)).toBe(false);
+    expect(zonalZoneText(zonal({ zoneStatus: 'ZNM_REMOVED' }).sales!.zonal!)).toMatch(/^Your zone: Zeb \(Z9\) — znm was removed/);
   });
 });

@@ -18,6 +18,12 @@ import type { NavItem } from '@/components/layout/nav-bottom';
 import { filterNavByMe, type ScratchMe, type ScratchNavKey, type ScratchViewerKind } from '@/lib/scratch/me';
 
 export const SCRATCH_SALES_ROLES = ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR'];
+/**
+ * ZTMSE phase 1 (owner 2026-12-10): the zonal admin login — a ZNM-like viewer of its zone that gives / takes back
+ * cards in it. Gets Home, Summary, Allocate, Transactions, Unclaimed (view only), Reports and Card history; NEVER
+ * Redeem, Approvals, Payments, Setup or the head-office pages. /me (kind SALES + nav) refines it like any sales user.
+ */
+export const SCRATCH_ZONAL_ROLE = 'ZONAL_ADMIN';
 
 /** Owner 2026-12-07 — the "Approver access" screen (which MIS users may approve). Not a prefix of /scratch/approvals. */
 export const SCRATCH_APPROVERS_PATH = '/scratch/approvers';
@@ -41,7 +47,7 @@ export const SCRATCH_NAV: ScratchNavItem[] = [
   { href: SCRATCH_HOME_PATH, label: 'Home', icon: House, roles: 'all' },
   { href: '/scratch/redeem', label: 'Redeem', icon: Ticket, roles: SCRATCH_SALES_ROLES, navKey: 'redeem' },
   { href: SCRATCH_DASHBOARD_PATH, label: 'Summary', icon: LayoutDashboard, roles: 'all', navKey: 'dashboard' },
-  { href: '/scratch/allocate', label: 'Allocate', icon: Share2, roles: [...SCRATCH_SALES_ROLES, 'CLIENT_ADMIN', 'GIFSY_ADMIN'], navKey: 'allocate' },
+  { href: '/scratch/allocate', label: 'Allocate', icon: Share2, roles: [...SCRATCH_SALES_ROLES, SCRATCH_ZONAL_ROLE, 'CLIENT_ADMIN', 'GIFSY_ADMIN'], navKey: 'allocate' },
   { href: '/scratch/transactions', label: 'Transactions', icon: ListChecks, roles: 'all', navKey: 'transactions' },
   // 1b B4 — every reader (SALES team-scoped; MIS view only — no resend).
   { href: '/scratch/unclaimed', label: 'Unclaimed', icon: Link2, roles: 'all', navKey: 'unclaimed' },
@@ -54,7 +60,7 @@ export const SCRATCH_NAV: ScratchNavItem[] = [
     href: '/scratch/card-history',
     label: 'Card history',
     icon: History,
-    roles: ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'CLIENT_ADMIN', 'GIFSY_ADMIN', 'MIS_USER'],
+    roles: ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', SCRATCH_ZONAL_ROLE, 'CLIENT_ADMIN', 'GIFSY_ADMIN', 'MIS_USER'],
     navKey: 'cardHistory',
   },
   // 1b B1 — HO + Gifsy, and an MIS user head office allowed to approve (owner 2026-12-07 "MIS user + approve right"):
@@ -118,7 +124,7 @@ export const SCRATCH_ROLE_PRIORITY: Record<ScratchViewerKind, string[]> = {
   MIS: ['/scratch/approvals', SCRATCH_DASHBOARD_PATH, '/scratch/transactions', '/scratch/unclaimed', '/scratch/reports'],
 };
 
-/** The viewer kind for a role (the same split as the backend's /scratch/me `kind`). Pure. */
+/** The viewer kind for a role (the same split as the backend's /scratch/me `kind` — the zonal admin reads as SALES). Pure. */
 export const scratchKindOf = (role: string): ScratchViewerKind =>
   role === 'CLIENT_ADMIN' ? 'HO' : role === 'GIFSY_ADMIN' ? 'GIFSY' : role === 'MIS_USER' ? 'MIS' : 'SALES';
 

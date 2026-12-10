@@ -230,7 +230,18 @@ export const SCRATCH_STAFF_ROLES = [
   'SALES_ASM',
   'SALES_SO',
   'SALES_ISR',
+  // The zonal admin (ZTMSE, 2026-12-10) is staff too: its own mobile can never take an outlet's cards.
+  'ZONAL_ADMIN',
 ] as const;
+
+/**
+ * The zonal admin (ZTMSE) gives and takes back cards in its zone but NEVER redeems (owner 2026-12-10) — every redeem
+ * step (campaigns, OTP, quote, submit, my redemptions, resend) refuses it with this, in the client's own name for it.
+ */
+export function zonalRedeemRefusal(label: string | null | undefined): string {
+  const l = (label ?? '').trim() || 'Zonal admin';
+  return `A ${l} gives and takes back cards in their zone but cannot redeem — give the cards to a rep.`;
+}
 
 export const STAFF_MOBILE_MESSAGE =
   'This mobile number belongs to a staff member of this brand, so cards cannot be redeemed to it. Use the outlet owner’s own mobile number.';

@@ -19,6 +19,9 @@
  * Cycle-safe: the tree is built breadth-first
  * with a visited set, and any people left unreached (a reportingTo loop) are attached as extra roots.
  * Only rows whose ancestors are all expanded are rendered.
+ * Zonal admin (ZTMSE, 2026-12-10): a zonal admin viewer sees their ZONE — the zone's ZNM is the (real) root, never
+ * "(manager not listed)". In a manager / HO tree a zonal admin is listed under their NSM, their role shown by the
+ * client's label (e.g. "ZTMSE").
  */
 import React, { useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
@@ -55,9 +58,12 @@ function byLevelThenName(a: ScratchTeamPerson, b: ScratchTeamPerson): number {
 
 /** Pure: build the display tree. Exported for tests. */
 export function buildDistributionTree(
-  view: Pick<ScratchTeamView, 'members' | 'removedHolders'> & Partial<Pick<ScratchTeamView, 'removedPeople'>> & { actor?: Pick<ScratchTeamView['actor'], 'me'> },
+  view: Pick<ScratchTeamView, 'members' | 'removedHolders'> &
+    Partial<Pick<ScratchTeamView, 'removedPeople'>> & { actor?: Pick<ScratchTeamView['actor'], 'me' | 'zone'> },
 ): Tree {
   const meId = view.actor?.me?.id ?? null;
+  /** A zonal admin's zone root (their ZNM): its manager is outside the zone by design — a real root. */
+  const zoneRootId = view.actor?.zone?.znm?.id ?? null;
   const people = new Map<string, ScratchTeamPerson>();
   for (const p of view.members ?? []) people.set(p.id, p);
   for (const p of removedPeopleOf(view)) if (!people.has(p.id)) people.set(p.id, p);
@@ -100,7 +106,7 @@ export function buildDistributionTree(
     roots.push(root.id);
     const mgr = root.reportingToId;
     // The viewer's own direct reports point at the viewer (never in `members`) — those are real roots.
-    const managerMissing = !!mgr && mgr !== root.id && mgr !== meId && !people.has(mgr);
+    const managerMissing = !!mgr && mgr !== root.id && mgr !== meId && root.id !== zoneRootId && !people.has(mgr);
     nodes.set(root.id, { person: root, parentId: null, depth: 0, children: [], managerMissing, inLoop: loop.has(root.id) });
     const queue = [root.id];
     for (let i = 0; i < queue.length; i++) {
@@ -134,7 +140,8 @@ function matches(p: ScratchTeamPerson, q: string): boolean {
 }
 
 export function CardDistributionTree({ view }: { view: ScratchTeamView }) {
-  const wholeTeam = view.actor.kind !== 'SALES';
+  const zonal = view.actor.kind === 'ZONAL';
+  const wholeTeam = view.actor.kind === 'POOL' || view.actor.kind === 'READ';
   const tree = useMemo(() => buildDistributionTree(view), [view]);
   const clubs = useMemo(() => [...view.clubs].sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name)), [view.clubs]);
 
@@ -200,10 +207,18 @@ export function CardDistributionTree({ view }: { view: ScratchTeamView }) {
     }
   }
 
-  const description = wholeTeam
-    ? 'Hierarchical view of card allocation for the whole sales team'
-    : 'Hierarchical view of card allocation for users below you';
-  const emptyText = wholeTeam ? "No one in this brand's sales team yet" : 'No users found below your level in the hierarchy';
+  const description = zonal
+    ? 'Hierarchical view of card allocation for your zone'
+    : wholeTeam
+      ? 'Hierarchical view of card allocation for the whole sales team'
+      : 'Hierarchical view of card allocation for users below you';
+  const emptyText = zonal
+    ? view.actor.zone?.znm
+      ? 'No one in your zone yet'
+      : 'Your zone is not set — ask head office to pick your ZNM on the Employee hierarchy page'
+    : wholeTeam
+      ? "No one in this brand's sales team yet"
+      : 'No users found below your level in the hierarchy';
   const total = tree.order.length;
 
   const thBase = 'px-3 py-2 font-medium text-gray-600 whitespace-nowrap';
@@ -312,7 +327,7 @@ export function CardDistributionTree({ view }: { view: ScratchTeamView }) {
                     const p = n.person;
                     const kids = hasVisibleChildren(n);
                     const open = kids && isOpen(p.id);
-                    const role = p.levelName ?? p.levelCode;
+                    const role = p.isZonal ? p.levelName ?? 'Zonal admin' : p.levelName ?? p.levelCode;
                     return (
                       <tr key={p.id} data-testid={`distribution-row-${p.id}`} aria-level={n.depth + 1} className="border-b border-gray-100 hover:bg-gray-50">
                         <th scope="row" aria-level={n.depth + 1} className={`${stickyCell} px-2 py-1 text-left font-normal`}>
@@ -353,8 +368,17 @@ export function CardDistributionTree({ view }: { view: ScratchTeamView }) {
                         <td className="border-r border-gray-200 px-3 py-2">
                           {role ? (
                             <span
-                              className="inline-block whitespace-nowrap rounded bg-gray-100 px-2 py-0.5 text-xs font-semibold text-gray-700"
-                              title={p.levelName && p.levelCode && p.levelName !== p.levelCode ? p.levelCode : undefined}
+                              data-zonal={p.isZonal ? 'true' : undefined}
+                              className={`inline-block whitespace-nowrap rounded px-2 py-0.5 text-xs font-semibold ${
+                                p.isZonal ? 'bg-blue-50 text-blue-800' : 'bg-gray-100 text-gray-700'
+                              }`}
+                              title={
+                                p.isZonal
+                                  ? `${p.levelName ?? 'Zonal admin'} — gives and takes back cards in their zone`
+                                  : p.levelName && p.levelCode && p.levelName !== p.levelCode
+                                    ? p.levelCode
+                                    : undefined
+                              }
                             >
                               {role}
                             </span>

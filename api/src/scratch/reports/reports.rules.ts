@@ -2,7 +2,8 @@
  * Scratch cards — pure rules for the staff screens (WP-W7, SCRATCH-CARD-MODULE-DESIGN.md §5.2, §6 rule 4, §7.1,
  * §8.2, plan §2 D1′ scope + OQ-10 + OQ-19). TENANT-SCOPED, no DB access — unit-tested in reports.rules.spec.ts.
  *
- *  - Viewer kinds: SALES (5 sales roles) · HO (CLIENT_ADMIN) · GIFSY (assumed GIFSY_ADMIN) · MIS (MIS_USER, read-only).
+ *  - Viewer kinds: SALES (5 sales roles + the zonal admin ZONAL_ADMIN — a ZNM-like viewer of their zone that never
+ *    redeems / approves) · HO (CLIENT_ADMIN) · GIFSY (assumed GIFSY_ADMIN) · MIS (MIS_USER, read-only).
  *  - Amounts (D1′ scope): HO, Gifsy and MIS see every amount; SALES (every rung) NEVER receive an unrevealed amount —
  *    masked here, server-side, before anything leaves the API.
  *  - Excel (OQ-19): HO / Gifsy / MIS always; SALES only at the ZNM and NSM levels (masked like the screen).
@@ -13,15 +14,22 @@
  */
 import { SCRATCH_NEVER_SENT_AFTER_MS } from '../redeem/redeem.rules';
 import { effectiveDelivery, SCRATCH_FAILED_STATUSES, SCRATCH_PROBLEM_STATUSES, type ScratchReceiptState } from '../redeem/scratch-delivery-status';
-import { SCRATCH_SALES_ROLES } from '../scratch.types';
+import { SCRATCH_SALES_ROLES, SCRATCH_ZONAL_ROLES } from '../scratch.types';
 
 export type ScratchViewerKind = 'SALES' | 'HO' | 'GIFSY' | 'MIS';
 
-/** SALES levels that may download Excel (OQ-19 — ZNM and NSM). Hierarchy level CODES (machine ids, every tenant). */
-export const SALES_EXPORT_LEVEL_CODES = ['ZNM', 'NSM'] as const;
+/**
+ * SALES levels that may download Excel (OQ-19 — ZNM and NSM; ZTMSE 2026-12-10 — the zonal side level 'ZONAL', whose
+ * scope is its zone, the same as the ZNM's). Hierarchy level CODES (machine ids, every tenant).
+ */
+export const SALES_EXPORT_LEVEL_CODES = ['ZNM', 'NSM', 'ZONAL'] as const;
+
+/** The zonal admin login (ZTMSE). Reads like a SALES manager scoped to its zone; never redeems, never approves. */
+export const isZonalRole = (role: string): boolean => (SCRATCH_ZONAL_ROLES as readonly string[]).includes(role);
 
 export function viewerKindOf(role: string, assumed: boolean): ScratchViewerKind | null {
   if ((SCRATCH_SALES_ROLES as readonly string[]).includes(role)) return 'SALES';
+  if (isZonalRole(role)) return 'SALES';
   if (role === 'CLIENT_ADMIN') return 'HO';
   if (role === 'MIS_USER') return 'MIS';
   if (role === 'GIFSY_ADMIN' && assumed) return 'GIFSY';
@@ -60,13 +68,38 @@ export interface ScratchNav {
   cardHistory: boolean;
 }
 
+export interface ScratchNavOpts {
+  hasTeam: boolean;
+  canExport?: boolean;
+  canApprove?: boolean;
+  /**
+   * The caller is the zonal admin (ZTMSE, owner 2026-12-10): Allocate (give / take back in the zone) and Reports (zone
+   * Excel) always; Card history once the zone has anyone in it; NEVER Redeem, NEVER Approvals.
+   */
+  zonal?: boolean;
+}
+
 /**
  * Which /scratch menu items apply. Allocate: pool operators (HO, Gifsy) and SALES with anyone below them (incl. a
  * removed rep still holding cards — retrieval). Redeem: SALES only (OQ-3). Setup: Gifsy only (OQ-4). MIS: read-only,
  * except Approvals when head office gave them "Can approve scratch cards" (`canApprove` — a live approver grant).
  * Reports (history Excel): HO / Gifsy / MIS + SALES at ZNM / NSM only (OQ-19). Unclaimed: every reader.
+ * Zonal admin (`opts.zonal`): see ScratchNavOpts.zonal.
  */
-export function navFor(kind: ScratchViewerKind, opts: { hasTeam: boolean; canExport?: boolean; canApprove?: boolean }): ScratchNav {
+export function navFor(kind: ScratchViewerKind, opts: ScratchNavOpts): ScratchNav {
+  if (opts.zonal) {
+    return {
+      dashboard: true,
+      allocate: true,
+      redeem: false,
+      transactions: true,
+      setup: false,
+      reports: true,
+      unclaimed: true,
+      approvals: false,
+      cardHistory: opts.hasTeam,
+    };
+  }
   return {
     dashboard: true,
     allocate: kind === 'HO' || kind === 'GIFSY' || (kind === 'SALES' && opts.hasTeam),

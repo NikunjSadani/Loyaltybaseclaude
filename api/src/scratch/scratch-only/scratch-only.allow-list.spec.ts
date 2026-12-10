@@ -22,6 +22,7 @@ import { AdminSalesUsersController } from '../../admin-core/sales-users.controll
 import { SalesController } from '../../sales/sales.controller';
 import { ExportsController } from '../../exports/exports.controller';
 import { SCRATCH_ONLY_ALLOWED_KEY } from './scratch-only-allowed.decorator';
+import { ROLES_KEY } from '../../common/decorators/roles.decorator';
 import { SCRATCH_MODULE_CONTROLLERS, collectModuleControllers } from './scratch-only.guard';
 
 type Ctor = abstract new (...args: never[]) => unknown;
@@ -50,6 +51,10 @@ const SHARED_ALLOW_LIST: Array<{ controller: Ctor; handler: string; file: string
   { controller: OffPortalPaymentsController, handler: 'presence', file: 'off-portal-payments/off-portal-payments.controller.ts', route: 'GET /v1/admin/off-portal-payments/presence', calledBy: 'admin/layout.tsx:274 → lib/off-portal-payments.ts:273' },
   { controller: AdminHierarchyConfigController, handler: 'get', file: 'admin-core/hierarchy-config.controller.ts', route: 'GET /v1/admin/hierarchy-config', calledBy: 'admin/hierarchy/page.tsx:302' },
   { controller: AdminHierarchyConfigController, handler: 'save', file: 'admin-core/hierarchy-config.controller.ts', route: 'PUT /v1/admin/hierarchy-config', calledBy: 'admin/hierarchy/page.tsx:365' },
+  { controller: AdminHierarchyConfigController, handler: 'enableZonalLevel', file: 'admin-core/hierarchy-config.controller.ts', route: 'POST /v1/admin/hierarchy-config/zonal-level', calledBy: 'admin/hierarchy/_components/zonal-panel.tsx (turn on / rename — ZTMSE 2026-12-10)' },
+  { controller: AdminHierarchyConfigController, handler: 'disableZonalLevel', file: 'admin-core/hierarchy-config.controller.ts', route: 'DELETE /v1/admin/hierarchy-config/zonal-level', calledBy: 'admin/hierarchy/_components/zonal-panel.tsx (turn off)' },
+  { controller: AdminHierarchyConfigController, handler: 'createZonalEmployee', file: 'admin-core/hierarchy-config.controller.ts', route: 'POST /v1/admin/hierarchy-config/zonal-employee', calledBy: 'admin/hierarchy/_components/zonal-panel.tsx (add a ZTMSE)' },
+  { controller: AdminHierarchyConfigController, handler: 'setZonalZone', file: 'admin-core/hierarchy-config.controller.ts', route: 'PUT /v1/admin/hierarchy-config/zonal-zone', calledBy: 'admin/hierarchy/_components/zonal-panel.tsx (change zone)' },
   { controller: AdminSalesUsersController, handler: 'options', file: 'admin-core/sales-users.controller.ts', route: 'GET /v1/admin/sales-users/options', calledBy: 'admin/hierarchy/page.tsx:328' },
   { controller: AdminSalesUsersController, handler: 'byCode', file: 'admin-core/sales-users.controller.ts', route: 'GET /v1/admin/sales-users/by-code/:code', calledBy: 'admin/hierarchy/page.tsx:341' },
   { controller: AdminSalesUsersController, handler: 'update', file: 'admin-core/sales-users.controller.ts', route: 'PATCH /v1/admin/sales-users/:id', calledBy: 'components/admin/EditUserModal.tsx:232' },
@@ -93,6 +98,28 @@ describe('Scratch-only shared allow-list — runtime metadata over the REAL app 
     expect(appControllers.length).toBeGreaterThan(80);
     for (const e of SHARED_ALLOW_LIST) expect(appControllers).toContain(e.controller);
     for (const c of SCRATCH_MODULE_CONTROLLERS) expect(appControllers).toContain(c);
+  });
+
+  // ZTMSE (owner-approved ⚠️ PLATFORM-WIDE 2026-12-10): the zonal admin login is never an admin / sales role. Outside
+  // the scratch module it appears in NO @Roles list (class or handler), so RolesGuard refuses it on every admin / sales
+  // route; the ScratchOnlyGuard refuses it on every role-open non-allow-listed route (SCRATCH_PORTAL_ONLY_ROLES).
+  it('ZONAL_ADMIN is in no @Roles list outside the scratch module', () => {
+    const hits: string[] = [];
+    for (const c of appControllers) {
+      if (SCRATCH_MODULE_CONTROLLERS.has(c)) continue;
+      const cls = (Reflect.getMetadata(ROLES_KEY, c) as string[] | undefined) ?? [];
+      if (cls.includes('ZONAL_ADMIN')) hits.push(c.name);
+      const proto = (c as unknown as { prototype: Record<string, object> }).prototype;
+      for (const h of handlerNames(c)) {
+        const roles = (Reflect.getMetadata(ROLES_KEY, proto[h]) as string[] | undefined) ?? [];
+        if (roles.includes('ZONAL_ADMIN')) hits.push(`${c.name}.${h}`);
+      }
+    }
+    expect(hits).toEqual([]);
+  });
+
+  it('the zonal-admin hierarchy endpoints are admin-only (GIFSY_ADMIN + CLIENT_ADMIN, class-level)', () => {
+    expect(Reflect.getMetadata(ROLES_KEY, AdminHierarchyConfigController)).toEqual(['GIFSY_ADMIN', 'CLIENT_ADMIN']);
   });
 
   it('NO controller carries a class-level (whole-controller) allowance', () => {

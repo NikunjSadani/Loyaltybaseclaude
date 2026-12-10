@@ -179,7 +179,7 @@ describe('/scratch/login-history', () => {
   it('empty states: no people at all vs nobody matching the filters (with Clear filters)', async () => {
     fetchMock.mockResolvedValueOnce(json(pageOf([], { totalPeople: 0 })));
     const { unmount } = mount();
-    expect(await screen.findByText(/This brand has no head office, MIS or sales users yet/)).toBeInTheDocument();
+    expect(await screen.findByText(/This brand has no head office, MIS, sales or zonal users yet/)).toBeInTheDocument();
     unmount();
     fetchMock.mockResolvedValue(json(pageOf([], { totalPeople: 40, total: 0 })));
     mount();
@@ -265,5 +265,24 @@ describe('/scratch/login-history', () => {
     fireEvent.click(screen.getByRole('button', { name: /Download Excel/ }));
     expect(await screen.findByText(/The Excel could not be made: Scratch cards are not switched on/)).toBeInTheDocument();
     expect(downloadSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ── ZTMSE phase 1 (owner 2026-12-10): zonal admins are listed under the client's own label ──────────────────────────
+describe('login history page — zonal admins (ZTMSE)', () => {
+  it('shows the ZTMSE option (server order: after the ladder) and its rows; picking it filters on the server', async () => {
+    const z = row({ userId: 'z1', name: 'Tara', employeeId: 'ZT-1', roleKey: 'LEVEL:ZONAL', roleLabel: 'ZTMSE' });
+    fetchMock.mockResolvedValue(
+      json(pageOf([row(), z], { roles: [{ key: 'ROLE:CLIENT_ADMIN', label: 'Head office' }, { key: 'LEVEL:NSM', label: 'NSM' }, { key: 'LEVEL:ISR', label: 'ISR' }, { key: 'LEVEL:ZONAL', label: 'ZTMSE' }] })),
+    );
+    mount();
+    const r = await screen.findByTestId('login-row-z1');
+    expect(r).toHaveTextContent('Tara');
+    expect(r).toHaveTextContent('ZT-1');
+    expect(r).toHaveTextContent('ZTMSE');
+    const select = screen.getByRole('combobox', { name: 'Role / level' }) as HTMLSelectElement;
+    expect(Array.from(select.options).map((o) => o.textContent)).toEqual(['Everyone', 'Head office', 'NSM', 'ISR', 'ZTMSE']);
+    fireEvent.change(select, { target: { value: 'LEVEL:ZONAL' } });
+    await waitFor(() => expect(urls().at(-1)).toContain('role=LEVEL%3AZONAL'));
   });
 });

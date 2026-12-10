@@ -2,13 +2,16 @@ import { Controller, Get, Param, Query, StreamableFile, UseGuards } from '@nestj
 import { CurrentUser, JwtPayload } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { ScratchFeatureGuard } from '../scratch-feature.guard';
-import { SCRATCH_GIFSY_ROLES, SCRATCH_HO_ROLES, SCRATCH_MIS_ROLES, SCRATCH_SALES_ROLES } from '../scratch.types';
+import { SCRATCH_GIFSY_ROLES, SCRATCH_HO_ROLES, SCRATCH_MIS_ROLES, SCRATCH_SALES_ROLES, SCRATCH_ZONAL_ROLES } from '../scratch.types';
 import { ScratchReportsService } from './scratch-reports.service';
 import { ScratchHistoryService } from './scratch-history.service';
 import { ScratchRedemptionFiltersDto, ScratchRedemptionListQueryDto } from './dto/scratch-reports.dto';
 
-/** Every staff reader (design §5.2): SALES, HO, assumed GIFSY, MIS (read-only — GET only, OQ-10). No GIFSY_STAFF. */
-const READERS = [...SCRATCH_SALES_ROLES, ...SCRATCH_HO_ROLES, ...SCRATCH_GIFSY_ROLES, ...SCRATCH_MIS_ROLES] as const;
+/**
+ * Every staff reader (design §5.2): SALES, the zonal admin (their zone only — like a ZNM), HO, assumed GIFSY, MIS
+ * (read-only — GET only, OQ-10). No GIFSY_STAFF.
+ */
+const READERS = [...SCRATCH_SALES_ROLES, ...SCRATCH_ZONAL_ROLES, ...SCRATCH_HO_ROLES, ...SCRATCH_GIFSY_ROLES, ...SCRATCH_MIS_ROLES] as const;
 /** The zone list (UNZONED visibility, §3.2): HO, Gifsy, MIS. */
 const ZONE_READERS = [...SCRATCH_HO_ROLES, ...SCRATCH_GIFSY_ROLES, ...SCRATCH_MIS_ROLES] as const;
 const XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';

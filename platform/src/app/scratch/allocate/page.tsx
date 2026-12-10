@@ -6,7 +6,9 @@
  *
  * Roles (nav + backend): SALES (any rung — they move cards they hold to ANYONE below them and take cards back from anyone
  * below), CLIENT_ADMIN and assumed GIFSY_ADMIN (pool operators — allocate from the pool to any live sales user).
- * MIS_USER opens it read-only (balances + overview, no Card Management). The backend re-checks everything: downline
+ * MIS_USER opens it read-only (balances + overview, no Card Management). A zonal admin (ZONAL_ADMIN — Pladis "ZTMSE",
+ * 2026-12-10) moves cards from their OWN stock to anyone in their zone (the ZNM + everyone below) and takes cards back from
+ * anyone in it; a banner names the zone (or says it is not set). The backend re-checks everything: downline / zone
  * scope, self-allocation, removed / inactive targets, stock, closed campaign (OQ-14).
  *
  * Order (old screen):
@@ -38,6 +40,7 @@ import { SearchableSelect } from '@/components/ui/searchable-select';
 import {
   availableToAllocate,
   balanceOf,
+  canGiveInZone,
   countProblem,
   newRequestKey,
   removedPeopleOf,
@@ -47,6 +50,7 @@ import {
   type ScratchRetrievalPreview,
   type ScratchTeamPerson,
   type ScratchTeamView,
+  zoneBanner,
 } from '@/lib/scratch/allocation';
 import { LIVE_STATE_LABEL } from '@/lib/scratch/setup';
 import { choosePortalCampaign, useRefreshScratchMe } from '@/lib/scratch/me';
@@ -141,7 +145,9 @@ function labelled(people: ScratchTeamPerson[], suffix = ''): { label: string; pe
 function levelKey(p: ScratchTeamPerson): string | null {
   return p.levelCode ?? p.levelName ?? null;
 }
-function levelText(p: Pick<ScratchTeamPerson, 'levelName' | 'levelCode'>): string {
+function levelText(p: Pick<ScratchTeamPerson, 'levelName' | 'levelCode' | 'isZonal'>): string {
+  // A zonal admin's level is shown by the client's own label only (e.g. "ZTMSE") — never the internal code.
+  if (p.isZonal && p.levelName) return p.levelName;
   if (p.levelName && p.levelCode && p.levelName.toUpperCase() !== p.levelCode.toUpperCase()) return `${p.levelName} (${p.levelCode})`;
   return p.levelName ?? p.levelCode ?? '';
 }
@@ -353,6 +359,7 @@ function TeamBody({
           View only — MIS users can see balances but cannot move cards.
         </p>
       )}
+      <ZoneBanner view={view} />
 
       <MyCardBalance view={view} />
 
@@ -366,6 +373,19 @@ function TeamBody({
 
       {/* 3. Card Distribution Overview — the tree brings its own card, title and description. */}
       <CardDistributionTree view={view} />
+    </div>
+  );
+}
+
+/** Zonal admin only: which zone they work in, or that it is not set (never a silent empty screen). */
+function ZoneBanner({ view }: { view: ScratchTeamView }) {
+  const b = zoneBanner(view);
+  if (!b) return null;
+  const cls =
+    b.tone === 'info' ? 'border-blue-200 bg-blue-50 text-blue-900' : 'border-amber-300 bg-amber-50 text-amber-900';
+  return (
+    <div role="status" data-testid="allocate-zone-banner" data-tone={b.tone} className={`rounded-lg border px-4 py-3 text-sm ${cls}`}>
+      {b.text}
     </div>
   );
 }
@@ -613,7 +633,10 @@ function CardManagement({
 
   const clubId = view.clubs.some((c) => c.id === clubChoice) ? clubChoice : view.clubs[0]?.id ?? '';
   const club = view.clubs.find((c) => c.id === clubId);
-  const pooled = view.actor.kind !== 'SALES';
+  // Pool operators (and MIS) hand out pool stock; a sales person or a zonal admin hands out their own Held.
+  const pooled = view.actor.kind === 'POOL' || view.actor.kind === 'READ';
+  /** A zonal admin whose zone has no usable ZNM cannot give (the banner says why); taking back may still work. */
+  const giveBlocked = !canGiveInZone(view);
 
   // Live people below the caller (members never include the caller) — the only possible recipients.
   const live = useMemo(() => view.members.filter((m) => !m.removed), [view]);
@@ -678,7 +701,7 @@ function CardManagement({
   );
 
   // Allocate: live + active people (inactive are named with the reason — never a silent drop).
-  const allocOptions = useMemo(() => labelled(filtered.filter((p) => p.isActive)), [filtered]);
+  const allocOptions = useMemo(() => (giveBlocked ? [] : labelled(filtered.filter((p) => p.isActive))), [filtered, giveBlocked]);
   const excluded = useMemo(() => filtered.filter((p) => !p.isActive), [filtered]);
   // Retrieve: people below who hold cards (any club — the club list then shows what they hold in each).
   const retrieveOptions = useMemo(() => labelled(filtered.filter(holdsAny)), [filtered]);
@@ -752,7 +775,7 @@ function CardManagement({
     if (!person || !holdsAny(person)) {
       setPersonId('');
       setRemovedId('');
-      setNote(person ? `${person.name} holds no cards you can take back right now.` : 'The person from the link is not in your team, so nothing was chosen.');
+      setNote(person ? `${person.name} holds no cards you can take back right now.` : `The person from the link is not in your ${view.actor.kind === 'ZONAL' ? 'zone' : 'team'}, so nothing was chosen.`);
       return;
     }
     setNote(null);
@@ -850,7 +873,9 @@ function CardManagement({
 
   const emptyText =
     op === 'allocate'
-      ? live.length === 0
+      ? giveBlocked
+        ? 'You cannot give cards until head office sets your zone’s ZNM on the Employee hierarchy page.'
+        : live.length === 0
         ? emptyTeamText(view.actor.kind)
         : 'Nobody matches these filters.'
       : filtersOn
@@ -1075,6 +1100,12 @@ function CardManagement({
                 route is undone.
               </p>
             )}
+            {preview && preview.wholePathReversed > 0 && view.actor.kind === 'ZONAL' && (
+              <p className="text-sm text-gray-700" data-testid="zonal-retrieve-note">
+                {preview.wholePathReversed} of these cards were given into your zone by someone else (the NSM, head office or another{' '}
+                {view.actor.zone?.label ?? 'zonal admin'}). They come back to you through the person who gave them, so everyone’s counts stay right.
+              </p>
+            )}
             <div className="mt-4 flex flex-wrap justify-end gap-2">
               <Button variant="outline" className="min-h-11 sm:min-h-0" onClick={() => setPreview(null)} disabled={busy}>
                 Cancel
@@ -1093,6 +1124,7 @@ function CardManagement({
 /** Empty picker text — "nobody reports to you" is only true for a sales person; HO / Gifsy see the brand. */
 function emptyTeamText(kind: ScratchTeamView['actor']['kind']): string {
   if (kind === 'SALES') return 'Nobody reports to you, so there is nobody to allocate to.';
+  if (kind === 'ZONAL') return 'There is nobody in your zone yet, so there is nobody to give cards to.';
   return 'There is no one in this brand’s sales team yet, so there is nobody to allocate to. Add the team in the employee hierarchy first.';
 }
 

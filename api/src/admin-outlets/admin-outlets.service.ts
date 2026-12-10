@@ -8,6 +8,7 @@ import { isReKycPending, isKycInFlight } from '../common/kyc-rekyc.helper';
 import { parseOutletPaymentType } from '../common/payment-type.helper';
 import { istDateKey } from '../common/ist-date';
 import { rungDisplayLabel } from '../common/hierarchy-labels';
+import { isSideLevel } from '../sales/zonal';
 import {
   acquireIdentityLocks,
   checkGroupUniqueness,
@@ -1003,10 +1004,14 @@ export class AdminOutletsService {
       if (xsrId) {
         const su = await this.prisma.salesUser.findUnique({
           where: { clientId_employeeCode: { clientId, employeeCode: xsrId } },
-          select: { id: true },
+          select: { id: true, hierarchyLevel: { select: { code: true, name: true } } },
         });
+        const suLevel = (su as { hierarchyLevel?: { code?: string | null; name?: string | null } | null } | null)?.hierarchyLevel;
         if (!su) {
           errors.push(`${leafLabel} ${xsrId} not found — upload the sales hierarchy first`);
+        } else if (isSideLevel(suLevel?.code)) {
+          // ZTMSE: a zonal admin (side position) never holds outlets.
+          errors.push(`${xsrId} is a ${suLevel?.name?.trim() || 'zonal admin'}, not a ${leafLabel} — outlets can only be tagged to a ${leafLabel}`);
         } else {
           salesUserId = su.id;
         }

@@ -254,7 +254,31 @@ function LinkSentNote({ text, testId }: { text: string; testId?: string }) {
   );
 }
 
+/**
+ * The zonal admin (ZTMSE, owner 2026-12-10) never redeems: the menu has no Redeem for it and the server refuses every
+ * redeem call — an old link / bookmark lands here on a plain explanation, without calling the redeem APIs at all.
+ */
+function zonalRedeemText(label: string): string {
+  return `A ${label || "Zonal admin"} gives and takes back cards in their zone but cannot redeem — give the cards to a rep.`;
+}
+
 export default function ScratchRedeemPage() {
+  const me = useScratchMe();
+  const zonal = me.status === "ready" ? me.me.sales?.zonal : undefined;
+  if (zonal) {
+    return (
+      <div className="space-y-3" data-testid="redeem-zonal-refusal">
+        <h1 className="text-xl font-semibold text-gray-900">Redeem</h1>
+        <p className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900" role="alert">
+          {zonalRedeemText(zonal.label)}
+        </p>
+      </div>
+    );
+  }
+  return <RedeemScreen />;
+}
+
+function RedeemScreen() {
   const [campaigns, setCampaigns] = useState<Load<RedeemCampaign[]>>({
     status: "loading",
   });

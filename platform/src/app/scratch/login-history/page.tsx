@@ -2,7 +2,8 @@
 
 /**
  * /scratch/login-history — "Login history" (owner 2026-12-09). Head office (CLIENT_ADMIN) and an assumed Gifsy admin
- * see, for every person of the brand who uses scratch cards (all sales rungs, head office, MIS — inactive / removed
+ * see, for every person of the brand who uses scratch cards (all sales rungs, zonal admins such as Pladis' ZTMSE —
+ * one option under the client's own name, after the ladder — head office, MIS; inactive / removed
  * people included and marked): last sign-in, number of sign-ins and active days per month (last 6 months).
  *
  * - Filters: role / level, search (name / employee ID / mobile last digits — debounced), "Never signed in",
@@ -253,7 +254,7 @@ function LoginHistory() {
           {data.totalPeople === 0 && data.hiddenLeftCount === 0 && !role && !q ? (
             <Card>
               <CardContent className="py-6 text-sm text-gray-600" role="status">
-                This brand has no head office, MIS or sales users yet. They appear here once they are added (sales people through the employee hierarchy).
+                This brand has no head office, MIS, sales or zonal users yet. They appear here once they are added (sales people through the employee hierarchy).
               </CardContent>
             </Card>
           ) : data.rows.length === 0 ? (

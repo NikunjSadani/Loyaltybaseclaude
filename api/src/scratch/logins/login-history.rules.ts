@@ -19,10 +19,19 @@ import { istDateKey, istDateTimeCell, istMonthKey } from '../../common/ist-date'
 import { rungDisplayLabel } from '../../common/hierarchy-labels';
 import { isSyntheticPlaceholderPhone, mapRoleCodeToUserRole } from '../../admin-core/hierarchy-persistence';
 import { maskMobile } from '../redeem/redeem.rules';
-import { SCRATCH_HO_ROLES, SCRATCH_MIS_ROLES, SCRATCH_SALES_ROLES } from '../scratch.types';
+import { SCRATCH_HO_ROLES, SCRATCH_MIS_ROLES, SCRATCH_SALES_ROLES, SCRATCH_ZONAL_ROLES } from '../scratch.types';
+import { isSideLevel, ZONAL_DEFAULT_LABEL, ZONAL_LEVEL_CODE } from '../../sales/zonal';
 
-/** The brand's people who use scratch cards: every sales rung, head office and MIS. */
-export const LOGIN_HISTORY_USER_ROLES = [...SCRATCH_SALES_ROLES, ...SCRATCH_HO_ROLES, ...SCRATCH_MIS_ROLES] as const;
+/** The brand's people who use scratch cards: every sales rung, the zonal admins (ZTMSE), head office and MIS. */
+export const LOGIN_HISTORY_USER_ROLES = [...SCRATCH_SALES_ROLES, ...SCRATCH_ZONAL_ROLES, ...SCRATCH_HO_ROLES, ...SCRATCH_MIS_ROLES] as const;
+
+/**
+ * The zonal admin (ZTMSE, owner 2026-12-10) is ONE role/level option, labelled with the client's name for the level,
+ * ranked right AFTER the whole ladder (rungs rank 60 − level, i.e. 54…59) and before "level unknown" (100) — a side
+ * position, never in the middle of the ladder.
+ */
+export const ZONAL_ROLE_KEY = `LEVEL:${ZONAL_LEVEL_CODE}`;
+export const ZONAL_ROLE_RANK = 90;
 export const LOGIN_HISTORY_MONTHS = 6;
 export const NOT_ACTIVE_DAYS = 30;
 export const LOGIN_HISTORY_DEFAULT_PAGE_SIZE = 50;
@@ -131,7 +140,7 @@ export interface UserIn {
   deletedAt: Date | null;
   lastLoginAt: Date | null;
   loginCount: number;
-  salesUser: { employeeCode: string; deletedAt: Date | null; hierarchyLevel: { code: string; level: number; clientId?: string } | null } | null;
+  salesUser: { employeeCode: string; deletedAt: Date | null; hierarchyLevel: { code: string; level: number; clientId?: string; name?: string | null } | null } | null;
   /**
    * For a sales login with NO hierarchy row (the old login of a position since filled by someone new — the position
    * was re-pointed): the rung + code it held, resolved by the service (`resolveFormerRungs`), so its role key/label is
@@ -228,6 +237,8 @@ export function buildRows(
   users: UserIn[],
   tallies: Map<string, ActivityTally>,
   months: LoginMonth[],
+  /** The tenant's name for the zonal side level (e.g. "ZTMSE") — for a zonal login whose position row is gone. */
+  opts: { zonalLabel?: string | null } = {},
 ): { rows: LoginHistoryRow[]; hiddenVacant: number } {
   const rows: LoginHistoryRow[] = [];
   let hiddenVacant = 0;
@@ -249,6 +260,10 @@ export function buildRows(
       [roleKey, roleLabel, roleRank] = ['ROLE:CLIENT_ADMIN', 'Head office', 0];
     } else if (u.role === 'MIS_USER') {
       [roleKey, roleLabel, roleRank] = ['ROLE:MIS_USER', 'MIS', 1];
+    } else if (u.role === 'ZONAL_ADMIN' || (level && isSideLevel(level.code))) {
+      // The zonal admin (ZTMSE): one option, the client's label, after the whole ladder (see ZONAL_ROLE_RANK).
+      const ownName = own && isSideLevel(own.code) ? own.name?.trim() : '';
+      [roleKey, roleLabel, roleRank] = [ZONAL_ROLE_KEY, ownName || opts.zonalLabel?.trim() || ZONAL_DEFAULT_LABEL, ZONAL_ROLE_RANK];
     } else if (level) {
       [roleKey, roleLabel, roleRank] = [`LEVEL:${level.code}`, rungDisplayLabel(clientId, level.code), 60 - level.level]; // level 1 = bottom rung (ISR) → top rung first
     } else {

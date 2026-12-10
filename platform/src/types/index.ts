@@ -720,6 +720,34 @@ export interface HierarchyEmployee {
   hasSubReports: boolean;     // whether any employee directly reports to this one
 }
 
+/**
+ * ZTMSE (owner 2026-12-10) — one zonal admin on the Employee hierarchy page's zonal panel (GET
+ * /admin/hierarchy-config → `zonal.rows`). A zonal admin is a side position, never a HierarchyEmployee chain row.
+ */
+export interface HierarchyZonalRow {
+  salesUserId: string;
+  code: string;
+  name: string | null;
+  mobile: string | null;
+  status: 'ACTIVE' | 'INACTIVE' | 'VACANT';
+  znmCode: string | null;
+  znmName: string | null;
+  zoneStatus: 'OK' | 'NO_ZONE' | 'ZNM_INACTIVE' | 'ZNM_REMOVED' | 'ZNM_INVALID';
+  nsmCode: string | null;
+  nsmName: string | null;
+  cardsHeld: number;
+}
+
+/** The zonal panel block (absent when the tenant has not turned the level on and may not). */
+export interface HierarchyZonalPanel {
+  enabled: boolean;
+  /** The client's label for the role, e.g. "ZTMSE". */
+  label: string;
+  rows: HierarchyZonalRow[];
+  /** IDs of removed zonal admins — the chain upload refuses them ("use a new ID"). */
+  removedCodes?: string[];
+}
+
 /** Raw row parsed from the hierarchy upload Excel */
 export interface EmployeeUploadRow {
   rowNum: number;

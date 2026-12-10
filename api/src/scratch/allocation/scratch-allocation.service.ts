@@ -7,6 +7,10 @@
  *     them, incl. removed reps (descendantSalesUserIds … includeDeleted — M3); retrieved cards land with them (OQ-2′).
  *   - Pool operators CLIENT_ADMIN / assumed GIFSY_ADMIN: allocate from the campaign pool to any live SalesUser;
  *     retrieve from any SalesUser (removed included) back INTO the pool.
+ *   - ZONAL (UserRole ZONAL_ADMIN — Pladis "ZTMSE", api/src/sales/zonal.ts): a HOLDER whose reach is their ZONE (the
+ *     linked ZNM + everyone below — `zoneMembers`). Receives from the NSM above / the pool like anyone; gives ONLY from
+ *     their own stock to anyone in the zone (cards pass THROUGH the ZNM); takes back any unredeemed card held in the
+ *     zone (removed reps included) into their own stock. Never redeems, never approves (other services).
  *   - MIS_USER: read-only (balances, team, removed holders).
  * Writes: campaign row FOR SHARE (vs the switch's FOR UPDATE) + live check (OQ-14) → cards `FOR UPDATE SKIP LOCKED`
  * → idempotency re-check after the locks → card update + ScratchAllocation + hops + AuditLog in ONE transaction;
@@ -24,8 +28,9 @@ import {
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import type { JwtPayload } from '../../common/decorators/current-user.decorator';
-import { loadSalesHierarchy } from '../../sales/sales-hierarchy.loader';
+import { loadSalesHierarchy, SALES_HIERARCHY_SELECT } from '../../sales/sales-hierarchy.loader';
 import { descendantSalesUserIds } from '../../sales/sales-hierarchy-access.helper';
+import { isZonalLevel, loadZonalByUser, ZONAL_ADMIN_ROLE, zoneMembers, type ZoneStatus } from '../../sales/zonal';
 import { CAMPAIGN_LIVE_MESSAGES, campaignLiveState, CampaignLiveState } from '../campaign-live';
 import { SCRATCH_GIFSY_ROLES, SCRATCH_HO_ROLES, SCRATCH_MIS_ROLES, SCRATCH_SALES_ROLES } from '../scratch.types';
 import {
@@ -33,19 +38,24 @@ import {
   allocationChain,
   allocationHops,
   AllocationRuleError,
+  assertZonalRetrievable,
   ClubBalance,
   computeBalances,
   EMPTY_BALANCE,
   HopAggregate,
+  holderIdOf,
   HopSpec,
   planRetrieval,
   POOL_KEY,
+  ZONE_MESSAGES,
 } from './allocation.rules';
 
 type Db = Prisma.TransactionClient | PrismaService;
 
 export type ScratchActor =
   | { kind: 'SALES'; salesUserId: string; clientId: string }
+  /** A zonal admin (ZTMSE): their own SalesUser position + the zone link (`znmId` null = no zone), `label` = the client's name for the level. */
+  | { kind: 'ZONAL'; salesUserId: string; clientId: string; znmId: string | null; zoneStatus: ZoneStatus; label: string }
   | { kind: 'POOL'; clientId: string }
   | { kind: 'READ'; clientId: string };
 
@@ -81,6 +91,8 @@ export const isBulkKey = (key: string): boolean => key.startsWith(BULK_KEY_PREFI
 const POOL_ROLES: readonly string[] = [...SCRATCH_HO_ROLES, ...SCRATCH_GIFSY_ROLES];
 const SALES_ROLES: readonly string[] = SCRATCH_SALES_ROLES;
 const READ_ROLES: readonly string[] = SCRATCH_MIS_ROLES;
+/** A hierarchy edge as the zonal rules need it (`levelCode` keeps other zonal admins out of a zone). */
+type ZonalEdge = { id: string; reportingToId: string | null; deletedAt: Date | null; isActive: boolean; levelCode: string | null };
 
 const RULE_STATUS: Record<AllocationRuleError['code'], (m: string) => HttpException> = {
   NOT_IN_TEAM: (m) => new ForbiddenException(m),
@@ -89,6 +101,9 @@ const RULE_STATUS: Record<AllocationRuleError['code'], (m: string) => HttpExcept
   TARGET_INACTIVE: (m) => new UnprocessableEntityException(m),
   UNKNOWN_USER: (m) => new NotFoundException(m),
   PATH_INCONSISTENT: (m) => new ConflictException(m),
+  NOT_IN_ZONE: (m) => new ForbiddenException(m),
+  NO_ZONE: (m) => new UnprocessableEntityException(m),
+  ZONE_BROKEN: (m) => new ConflictException(m),
 };
 
 function ruleToHttp(e: unknown): never {
@@ -139,6 +154,17 @@ export class ScratchAllocationService {
       if (su.isActive === false) throw new ForbiddenException('Your sales-team profile is inactive in this brand — ask your admin to reactivate it.');
       return { kind: 'SALES', salesUserId: su.id, clientId };
     }
+    if (user.role === ZONAL_ADMIN_ROLE) {
+      const z = await loadZonalByUser(db, clientId, user.sub);
+      const su = z
+        ? await db.salesUser.findFirst({ where: { id: z.salesUserId, clientId, deletedAt: null }, select: { id: true, isActive: true } })
+        : null;
+      if (!z || !su) {
+        throw new ForbiddenException('Your zonal profile was not found in this brand — ask head office to add you on the Employee hierarchy page.');
+      }
+      if (su.isActive === false) throw new ForbiddenException('Your profile is inactive in this brand — ask head office to reactivate it.');
+      return { kind: 'ZONAL', salesUserId: su.id, clientId, znmId: z.znmSalesUserId, zoneStatus: z.zoneStatus, label: z.label };
+    }
     throw new ForbiddenException('Your role cannot use scratch-card allocation.');
   }
 
@@ -154,7 +180,73 @@ export class ScratchAllocationService {
 
   private moverOf(a: ScratchActor): AllocationActor {
     if (a.kind === 'READ') throw new ForbiddenException('Read-only access — MIS users cannot allocate or retrieve cards.');
+    if (a.kind === 'ZONAL') return { kind: 'ZONAL', salesUserId: a.salesUserId, znmId: a.znmId, zoneStatus: a.zoneStatus };
     return a.kind === 'SALES' ? { kind: 'SALES', salesUserId: a.salesUserId } : { kind: 'POOL' };
+  }
+
+  /**
+   * The tenant's reporting tree for a move (removed people included). A zonal admin's rules also need each person's
+   * level code (another zonal admin is never part of a zone), so their read selects it; every other actor keeps the
+   * shared `loadSalesHierarchy` read unchanged.
+   */
+  private async hierarchyFor(db: Db, clientId: string, mover: AllocationActor): Promise<ZonalEdge[]> {
+    if (mover.kind !== 'ZONAL') return (await loadSalesHierarchy(db, clientId)).map((e) => ({ ...e, levelCode: null }));
+    const rows = (await db.salesUser.findMany({
+      where: { clientId },
+      select: { ...SALES_HIERARCHY_SELECT, hierarchyLevel: { select: { code: true } } },
+    })) as { id: string; reportingToId: string | null; isActive: boolean; deletedAt: Date | null; hierarchyLevel: { code: string } | null }[];
+    return (Array.isArray(rows) ? rows : []).map((r) => ({
+      id: r.id,
+      reportingToId: r.reportingToId,
+      isActive: r.isActive,
+      deletedAt: r.deletedAt,
+      levelCode: r.hierarchyLevel?.code ?? null,
+    }));
+  }
+
+  /**
+   * The zone a ZONAL mover acts in, re-read INSIDE the move's transaction (review MINOR 2/4, 2026-12-10): `actor()` read
+   * it before the transaction, so a concurrent zone change (Employee hierarchy → "Change zone") could otherwise let a
+   * give land in the OLD zone. With `lock`, the zonal admin's own position row is taken FOR SHARE first — the zone write
+   * (an UPDATE of that row) waits for this move, or this move waits for it and then reads the committed zone.
+   *   - position gone / inactive / no longer zonal ⇒ 403;
+   *   - zone now unset or its ZNM no longer valid (e.g. its level changed) ⇒ 422 with the NO_ZONE wording;
+   *   - a DIFFERENT ZNM than when the request started ⇒ 409 "Your zone was just changed — reload and try again.";
+   *   - same ZNM ⇒ the FRESH status (a ZNM removed / made inactive meanwhile is ruled on by the current state).
+   * Every other actor is returned unchanged (no read).
+   */
+  private async zoneNow(db: Db, clientId: string, user: JwtPayload, mover: AllocationActor, lock: boolean): Promise<AllocationActor> {
+    if (mover.kind !== 'ZONAL') return mover;
+    if (lock) {
+      const rows = await db.$queryRaw<{ id: string; isActive: boolean | null; deletedAt: Date | null }[]>`
+        SELECT id, "isActive", "deletedAt" FROM sales_users WHERE id = ${mover.salesUserId} AND "clientId" = ${clientId} FOR SHARE`;
+      const row = rows[0];
+      if (!row || row.deletedAt != null) {
+        throw new ForbiddenException('Your zonal profile was not found in this brand — ask head office to add you on the Employee hierarchy page.');
+      }
+      if (row.isActive === false) throw new ForbiddenException('Your profile is inactive in this brand — ask head office to reactivate it.');
+    }
+    const z = await loadZonalByUser(db, clientId, user.sub);
+    if (!z || z.salesUserId !== mover.salesUserId) {
+      throw new ForbiddenException('Your zonal profile changed in the Employee hierarchy — reload and try again. Nothing was moved.');
+    }
+    if (z.zoneStatus === 'NO_ZONE' || z.zoneStatus === 'ZNM_INVALID' || z.znmSalesUserId == null) {
+      throw new UnprocessableEntityException(ZONE_MESSAGES.NO_ZONE);
+    }
+    if (z.znmSalesUserId !== mover.znmId) throw new ConflictException('Your zone was just changed — reload and try again. Nothing was moved.');
+    return { ...mover, zoneStatus: z.zoneStatus };
+  }
+
+  /**
+   * A zonal admin's VIEW scope (team / removed-holders tiles) — never throws: no zone / an invalid ZNM ⇒ nobody; a
+   * removed / inactive ZNM still shows the zone (its cards can still be taken back). Never the zonal admin themself.
+   */
+  private static zonalViewScope(actor: { salesUserId: string; znmId: string | null; zoneStatus: ZoneStatus }, edges: ZonalEdge[], includeDeleted: boolean): Set<string> {
+    if (actor.znmId == null || actor.zoneStatus === 'NO_ZONE' || actor.zoneStatus === 'ZNM_INVALID') return new Set();
+    const levelOf = new Map(edges.map((e) => [e.id, e.levelCode]));
+    const zone = zoneMembers(actor.znmId, edges, { includeDeleted, levelCodeOf: (id) => levelOf.get(id) ?? null });
+    zone.delete(actor.salesUserId);
+    return zone;
   }
 
   private async campaign(db: Db, clientId: string, campaignId: string) {
@@ -209,7 +301,8 @@ export class ScratchAllocationService {
     const mover = this.moverOf(actor);
     const clientId = actor.clientId;
     await this.campaign(this.prisma, clientId, campaignId);
-    const want = { kind: 'ALLOCATE' as const, clubId: dto.clubId, from: mover.kind === 'SALES' ? mover.salesUserId : null, to: dto.toSalesUserId, count: dto.count };
+    const holderId = holderIdOf(mover); // SALES / ZONAL: their own stock; null = the campaign pool
+    const want = { kind: 'ALLOCATE' as const, clubId: dto.clubId, from: holderId, to: dto.toSalesUserId, count: dto.count };
     const fast = await this.findReplay(this.prisma, clientId, campaignId, user.sub, dto.idempotencyKey, want);
     if (fast) return fast;
     try {
@@ -224,19 +317,20 @@ export class ScratchAllocationService {
           }
           await this.lockLiveCampaign(tx, clientId, campaignId);
           const club = await this.club(tx, clientId, campaignId, dto.clubId);
-          const edges = await loadSalesHierarchy(tx, clientId);
+          const mv = await this.zoneNow(tx, clientId, user, mover, true);
+          const edges = await this.hierarchyFor(tx, clientId, mv);
           let chain: string[];
           try {
-            chain = allocationChain(mover, dto.toSalesUserId, edges);
+            chain = allocationChain(mv, dto.toSalesUserId, edges);
           } catch (e) {
             ruleToHttp(e);
           }
           const claimed =
-            mover.kind === 'SALES'
+            holderId != null
               ? await tx.$queryRaw<{ id: string }[]>`
                   SELECT id FROM scratch_cards
                   WHERE "clientId" = ${clientId} AND "campaignId" = ${campaignId} AND "clubId" = ${dto.clubId}
-                    AND status = 'HELD' AND "holderSalesUserId" = ${mover.salesUserId}
+                    AND status = 'HELD' AND "holderSalesUserId" = ${holderId}
                   ORDER BY "cardNumber" LIMIT ${dto.count} FOR UPDATE SKIP LOCKED`
               : await tx.$queryRaw<{ id: string }[]>`
                   SELECT id FROM scratch_cards
@@ -244,7 +338,7 @@ export class ScratchAllocationService {
                     AND status = 'IN_POOL' AND "holderSalesUserId" IS NULL
                   ORDER BY "cardNumber" LIMIT ${dto.count} FOR UPDATE SKIP LOCKED`;
           if (claimed.length < dto.count) {
-            const owner = mover.kind === 'SALES' ? 'You hold' : 'The campaign pool has';
+            const owner = holderId != null ? 'You hold' : 'The campaign pool has';
             throw new ConflictException(
               `${owner} only ${plural(claimed.length, `free ${club.name} card`)} right now — ${dto.count} requested. Nothing was moved. ` +
                 `(Cards being redeemed or moved by someone else at this moment are not counted; try again in a moment if that may be the case.)`,
@@ -254,7 +348,8 @@ export class ScratchAllocationService {
           const again = await this.findReplay(tx, clientId, campaignId, user.sub, dto.idempotencyKey, want);
           if (again) return again;
           const ids = claimed.map((c) => c.id);
-          if (mover.kind === 'SALES') {
+          if (holderId != null) {
+            // The holder's stored path ends at them (SALES or ZONAL) ⇒ append the chain below them.
             await tx.$executeRaw`
               UPDATE scratch_cards SET "holderSalesUserId" = ${dto.toSalesUserId},
                 "allocPath" = "allocPath" || ${chain}::text[], "updatedAt" = now()
@@ -265,7 +360,7 @@ export class ScratchAllocationService {
                 "allocPath" = ${chain}::text[], "allocFromPool" = true, "updatedAt" = now()
               WHERE id = ANY(${ids}::text[])`;
           }
-          const hops = allocationHops(mover, chain, dto.count);
+          const hops = allocationHops(mv, chain, dto.count);
           const alloc = await this.writeMove(tx, user, clientId, campaignId, dto.idempotencyKey, {
             kind: 'ALLOCATE',
             clubId: dto.clubId,
@@ -289,7 +384,7 @@ export class ScratchAllocationService {
     const mover = this.moverOf(actor);
     const clientId = actor.clientId;
     await this.campaign(this.prisma, clientId, campaignId);
-    const callerId = mover.kind === 'SALES' ? mover.salesUserId : null;
+    const callerId = holderIdOf(mover);
     const want = { kind: 'RETRIEVE' as const, clubId: dto.clubId, from: dto.fromSalesUserId, to: callerId, count: dto.count };
     const fast = await this.findReplay(this.prisma, clientId, campaignId, user.sub, dto.idempotencyKey, want);
     if (fast) return fast;
@@ -298,8 +393,9 @@ export class ScratchAllocationService {
         async (tx) => {
           await this.lockLiveCampaign(tx, clientId, campaignId);
           const club = await this.club(tx, clientId, campaignId, dto.clubId);
-          const edges = await loadSalesHierarchy(tx, clientId);
-          this.assertRetrievable(mover, dto.fromSalesUserId, edges);
+          const mv = await this.zoneNow(tx, clientId, user, mover, true);
+          const edges = await this.hierarchyFor(tx, clientId, mv);
+          this.assertRetrievable(mv, dto.fromSalesUserId, edges);
           const cards = await this.claimForRetrieval(tx, clientId, campaignId, dto.clubId, dto.fromSalesUserId, callerId, dto.count, true);
           if (cards.length < dto.count) {
             const people = await this.people(tx, clientId, [dto.fromSalesUserId]);
@@ -313,7 +409,7 @@ export class ScratchAllocationService {
           if (again) return again;
           let plan: ReturnType<typeof planRetrieval>;
           try {
-            plan = planRetrieval(mover, dto.fromSalesUserId, cards, edges);
+            plan = planRetrieval(mv, dto.fromSalesUserId, cards, edges);
           } catch (e) {
             ruleToHttp(e);
           }
@@ -347,9 +443,19 @@ export class ScratchAllocationService {
     }
   }
 
-  /** SALES: holder must be strictly below the caller (removed reps included — M3). Pool operator: any tenant SalesUser. */
-  private assertRetrievable(mover: AllocationActor, fromId: string, edges: { id: string; reportingToId: string | null; deletedAt: Date | null }[]): void {
+  /**
+   * SALES: holder must be strictly below the caller (removed reps included — M3). ZONAL: holder in the caller's zone
+   * (removed included), never the caller (`assertZonalRetrievable`). Pool operator: any tenant SalesUser.
+   */
+  private assertRetrievable(mover: AllocationActor, fromId: string, edges: ZonalEdge[]): void {
     if (!edges.some((e) => e.id === fromId)) throw new NotFoundException('That person is not in this brand’s sales team.');
+    if (mover.kind === 'ZONAL') {
+      try {
+        assertZonalRetrievable(mover, fromId, edges);
+      } catch (e) {
+        ruleToHttp(e);
+      }
+    }
     if (mover.kind === 'SALES') {
       if (mover.salesUserId === fromId) throw new UnprocessableEntityException('You cannot retrieve cards from yourself.');
       if (!descendantSalesUserIds(mover.salesUserId, edges, { includeDeleted: true }).has(fromId)) {
@@ -540,13 +646,14 @@ export class ScratchAllocationService {
     const clientId = actor.clientId;
     await this.campaign(this.prisma, clientId, campaignId);
     const club = await this.club(this.prisma, clientId, campaignId, q.clubId);
-    const edges = await loadSalesHierarchy(this.prisma, clientId);
-    this.assertRetrievable(mover, q.fromSalesUserId, edges);
-    const callerId = mover.kind === 'SALES' ? mover.salesUserId : null;
+    const mv = await this.zoneNow(this.prisma, clientId, user, mover, false);
+    const edges = await this.hierarchyFor(this.prisma, clientId, mv);
+    this.assertRetrievable(mv, q.fromSalesUserId, edges);
+    const callerId = holderIdOf(mover);
     const cards = await this.claimForRetrieval(this.prisma, clientId, campaignId, q.clubId, q.fromSalesUserId, callerId, q.count, false);
     let plan: ReturnType<typeof planRetrieval>;
     try {
-      plan = planRetrieval(mover, q.fromSalesUserId, cards, edges);
+      plan = planRetrieval(mv, q.fromSalesUserId, cards, edges);
     } catch (e) {
       ruleToHttp(e);
     }
@@ -603,11 +710,23 @@ export class ScratchAllocationService {
       orderBy: { sortOrder: 'asc' },
     });
     const peopleAll = await this.people(this.prisma, clientId);
-    const edges = [...peopleAll.values()].map((p) => ({ id: p.id, reportingToId: p.reportingToId, deletedAt: p.deletedAt, isActive: p.isActive }));
+    const edges = [...peopleAll.values()].map((p) => ({
+      id: p.id,
+      reportingToId: p.reportingToId,
+      deletedAt: p.deletedAt,
+      isActive: p.isActive,
+      levelCode: p.hierarchyLevel?.code ?? null,
+    }));
+    /** The viewer's own position (SALES or ZONAL) — listed as `actor.me`, never in `members`. */
+    const selfId = actor.kind === 'SALES' || actor.kind === 'ZONAL' ? actor.salesUserId : null;
 
     let scope: Set<string>;
     let removedScope: Set<string>;
-    if (actor.kind === 'SALES') {
+    if (actor.kind === 'ZONAL') {
+      // THE zone rule: live zone members (givable / shown) and the zone incl. removed people (their cards come back).
+      scope = ScratchAllocationService.zonalViewScope(actor, edges, false);
+      removedScope = ScratchAllocationService.zonalViewScope(actor, edges, true);
+    } else if (actor.kind === 'SALES') {
       scope = descendantSalesUserIds(actor.salesUserId, edges);
       scope.delete(actor.salesUserId);
       removedScope = descendantSalesUserIds(actor.salesUserId, edges, { includeDeleted: true });
@@ -621,7 +740,7 @@ export class ScratchAllocationService {
     const balances = await this.balanceMap(clientId, campaignId, edges, [
       ...scope,
       ...removedInScope,
-      ...(actor.kind === 'SALES' ? [actor.salesUserId] : []),
+      ...(selfId ? [selfId] : []),
     ]);
     const byClub = (id: string) => Object.fromEntries(clubs.map((c) => [c.id, balances.get(id)?.get(c.id) ?? { ...EMPTY_BALANCE }]));
     const holdsCards = (id: string) => [...(balances.get(id)?.values() ?? [])].some((b) => b.held > 0);
@@ -659,6 +778,8 @@ export class ScratchAllocationService {
         reportingToName: mgr?.user?.name ?? null,
         isActive: p.isActive,
         removed: p.deletedAt != null,
+        /** A zonal admin (ZTMSE) — the screens tag the row with the level's name (the client's label). */
+        isZonal: isZonalLevel(p.hierarchyLevel?.code),
         balances: byClub(id),
       };
     };
@@ -670,8 +791,9 @@ export class ScratchAllocationService {
       .sort((a, b) => (a.level ?? 99) - (b.level ?? 99) || a.name.localeCompare(b.name));
     const removedHolders = removedPeople.filter((p) => Object.values(p.balances).some((b) => b.held > 0));
 
+    const holderView = actor.kind === 'SALES' || actor.kind === 'ZONAL';
     const poolRows =
-      actor.kind === 'SALES'
+      holderView
         ? []
         : await this.prisma.scratchCard.groupBy({ by: ['clubId'], where: { campaignId, clientId, status: 'IN_POOL' }, _count: { _all: true } });
     const poolBal = balances.get(POOL_KEY);
@@ -681,10 +803,24 @@ export class ScratchAllocationService {
       actor: {
         kind: actor.kind,
         canMove: actor.kind !== 'READ' && liveState === 'LIVE',
-        me: actor.kind === 'SALES' ? person(actor.salesUserId) : null,
+        me: selfId ? person(selfId) : null,
+        /**
+         * ZONAL only (additive 2026-12-10; null for everyone else): the zone the zonal admin works in — its ZNM (null
+         * when not set) and the zone status (`OK` | `NO_ZONE` | `ZNM_INACTIVE` | `ZNM_REMOVED` | `ZNM_INVALID`); `label` =
+         * the client's name for the level (Pladis "ZTMSE"). Giving needs `OK` or `ZNM_INACTIVE`; taking back also works
+         * for a removed ZNM.
+         */
+        zone:
+          actor.kind === 'ZONAL'
+            ? {
+                znm: ScratchAllocationService.ref(actor.znmId, peopleAll), // null when no zone / an invalid link
+                status: actor.zoneStatus,
+                label: actor.label,
+              }
+            : null,
       },
       pool:
-        actor.kind === 'SALES'
+        holderView
           ? null
           : Object.fromEntries(
               clubs.map((c) => [c.id, { inPool: poolRows.find((r) => r.clubId === c.id)?._count._all ?? 0, allocatedFromPool: poolBal?.get(c.id)?.allocated ?? 0 }]),
@@ -712,10 +848,13 @@ export class ScratchAllocationService {
     const actor = await this.actor(user);
     const clientId = actor.clientId;
     await this.campaign(this.prisma, clientId, campaignId);
-    const edges = await loadSalesHierarchy(this.prisma, clientId);
+    const edges = actor.kind === 'ZONAL' ? await this.hierarchyFor(this.prisma, clientId, this.moverOf(actor)) : await loadSalesHierarchy(this.prisma, clientId);
     const removed = new Set(edges.filter((e) => e.deletedAt != null).map((e) => e.id));
     let scope = removed;
-    if (actor.kind === 'SALES') {
+    if (actor.kind === 'ZONAL') {
+      const zone = ScratchAllocationService.zonalViewScope(actor, edges as ZonalEdge[], true);
+      scope = new Set([...removed].filter((id) => zone.has(id)));
+    } else if (actor.kind === 'SALES') {
       const below = descendantSalesUserIds(actor.salesUserId, edges, { includeDeleted: true });
       scope = new Set([...removed].filter((id) => below.has(id) && id !== actor.salesUserId));
     }

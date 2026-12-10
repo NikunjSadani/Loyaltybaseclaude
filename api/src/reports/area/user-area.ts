@@ -36,6 +36,7 @@
  * query per row. Resolution is in memory.
  */
 import { HIERARCHY_RUNG_CODES, rungDisplayLabel } from '../../common/hierarchy-labels';
+import { isSideLevel } from '../../sales/zonal';
 import { HIERARCHY_MAX_HOPS } from '../../sales/sales-hierarchy-access.helper';
 
 export const AREA_NOT_SET = 'Not set';
@@ -235,7 +236,8 @@ function pushTo<K, V>(m: Map<K, V[]>, k: K, v: V): void {
 export function hierarchyRankByCode(levels: readonly LevelRow[]): Map<string, number> {
   const rankByCode = new Map<string, number>();
   HIERARCHY_RUNG_CODES.forEach((c, i) => rankByCode.set(c, i + 1));
-  const ownLevels = (levels ?? []).filter((l) => l && typeof l.level === 'number' && l.level > 0);
+  // A side level (the zonal admin / ZTMSE, ZTMSE 2026-12-10) is never a rung — it never ranks anyone.
+  const ownLevels = (levels ?? []).filter((l) => l && typeof l.level === 'number' && l.level > 0 && !isSideLevel(l.code));
   if (ownLevels.some((l) => clean(l.code).toUpperCase() === ASM_CODE)) {
     rankByCode.clear();
     for (const l of ownLevels) rankByCode.set(clean(l.code).toUpperCase(), l.level);
@@ -287,7 +289,8 @@ export function buildUserAreaResolver(
   assignments: AssignmentRow[],
   outlets: OutletRow[],
 ): UserAreaResolver {
-  levels = (levels ?? []).filter(Boolean);
+  // Side levels (the zonal admin / ZTMSE) are never a rung: no rank, no employee-ID column (ZTMSE 2026-12-10).
+  levels = (levels ?? []).filter((l) => l && !isSideLevel(l.code));
   outlets = (outlets ?? []).filter(Boolean);
 
   // ── rung ranks: the tenant's own level numbers, else the canonical code order ──

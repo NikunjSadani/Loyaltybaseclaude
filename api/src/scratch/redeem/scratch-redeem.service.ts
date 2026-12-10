@@ -77,7 +77,9 @@ import {
   SCRATCH_OTP_TTL_MS,
   SCRATCH_OTP_VERIFIED_WINDOW_MS,
   toCents,
+  zonalRedeemRefusal,
 } from './redeem.rules';
+import { isZonalLevel, loadZonalByUser, ZONAL_ADMIN_ROLE } from '../../sales/zonal';
 import type {
   ScratchMyRedemptionsQueryDto,
   ScratchQuoteDto,
@@ -237,7 +239,12 @@ export class ScratchRedeemService {
 
   // ── shared guards ─────────────────────────────────────────────────────────────────────────────────────────────────
 
-  private salesClient(user: JwtPayload): string {
+  private async salesClient(user: JwtPayload): Promise<string> {
+    // The zonal admin (ZTMSE) never redeems — refused in plain words, in the client's own name for it.
+    if (user.role === ZONAL_ADMIN_ROLE) {
+      const z = user.clientId ? await loadZonalByUser(this.prisma, user.clientId, user.sub) : null;
+      throw new ForbiddenException(zonalRedeemRefusal(z?.label));
+    }
     if (!(SCRATCH_SALES_ROLES as readonly string[]).includes(user.role)) {
       throw new ForbiddenException('Only sales team members holding cards can redeem to outlets.');
     }
@@ -246,10 +253,15 @@ export class ScratchRedeemService {
   }
 
   private async salesUserOf(db: Db, user: JwtPayload, clientId: string): Promise<{ id: string }> {
-    const su = await db.salesUser.findFirst({ where: { userId: user.sub, clientId, deletedAt: null }, select: { id: true, isActive: true } });
+    const su = await db.salesUser.findFirst({
+      where: { userId: user.sub, clientId, deletedAt: null },
+      select: { id: true, isActive: true, hierarchyLevel: { select: { code: true, name: true } } },
+    });
     if (!su || su.isActive === false) {
       throw new ForbiddenException('Your sales profile is not active for this brand — only reps holding cards can redeem.');
     }
+    // A zonal (ZTMSE) POSITION never redeems, whatever its login role (defence in depth behind salesClient).
+    if (isZonalLevel(su.hierarchyLevel?.code)) throw new ForbiddenException(zonalRedeemRefusal(su.hierarchyLevel?.name));
     return { id: su.id };
   }
 
@@ -477,7 +489,7 @@ export class ScratchRedeemService {
 
   /** GET /scratch/redeem/campaigns — the tenant's campaigns with live state + the caller's held cards per club. */
   async campaigns(user: JwtPayload) {
-    const clientId = this.salesClient(user);
+    const clientId = await this.salesClient(user);
     const su = await this.salesUserOf(this.prisma, user, clientId);
     const client = await this.prisma.client.findUnique({ where: { id: clientId }, select: { features: true, status: true } });
     const features = client && client.status !== 'INACTIVE' ? client.features : {};
@@ -536,7 +548,7 @@ export class ScratchRedeemService {
   // ── OTP (§4.2) ────────────────────────────────────────────────────────────────────────────────────────────────────
 
   async sendOtp(user: JwtPayload, campaignId: string, dto: ScratchSendOtpDto) {
-    const clientId = this.salesClient(user);
+    const clientId = await this.salesClient(user);
     const c = await this.campaign(this.prisma, clientId, campaignId);
     await this.assertLive(this.prisma, clientId, c);
     const su = await this.salesUserOf(this.prisma, user, clientId);
@@ -688,7 +700,7 @@ export class ScratchRedeemService {
   }
 
   async verifyOtp(user: JwtPayload, campaignId: string, dto: ScratchVerifyOtpDto) {
-    const clientId = this.salesClient(user);
+    const clientId = await this.salesClient(user);
     await this.campaign(this.prisma, clientId, campaignId);
     const mobile = this.mobileOf(dto.mobile);
     const { key } = await this.targetOf(this.prisma, clientId, campaignId, dto, await this.mappingOn(this.prisma, clientId));
@@ -752,7 +764,7 @@ export class ScratchRedeemService {
   // ── Quote (entitlement preview) ───────────────────────────────────────────────────────────────────────────────────
 
   async quote(user: JwtPayload, campaignId: string, dto: ScratchQuoteDto) {
-    const clientId = this.salesClient(user);
+    const clientId = await this.salesClient(user);
     const c = await this.campaign(this.prisma, clientId, campaignId);
     await this.assertLive(this.prisma, clientId, c);
     const su = await this.salesUserOf(this.prisma, user, clientId);
@@ -828,7 +840,7 @@ export class ScratchRedeemService {
    *    again after a refused check, for a parallel double tap whose twin just committed.
    */
   async redeem(user: JwtPayload, campaignId: string, dto: ScratchRedeemDto, callerOrigin = '') {
-    const clientId = this.salesClient(user);
+    const clientId = await this.salesClient(user);
     const otpRef = typeof dto.otpRef === 'string' ? dto.otpRef.trim() : '';
     const otpTyped = typeof dto.otp === 'string' ? dto.otp.trim() : '';
     if (otpRef && otpTyped) throw fieldError(BadRequestException, 'Send the OTP or a verified OTP reference, not both.', 'otp');
@@ -1370,6 +1382,8 @@ export class ScratchRedeemService {
     const isSales = (SCRATCH_SALES_ROLES as readonly string[]).includes(user.role);
     const isHo = (SCRATCH_HO_ROLES as readonly string[]).includes(user.role);
     const isGifsy = (SCRATCH_GIFSY_ROLES as readonly string[]).includes(user.role) && user.assumed === true;
+    // The zonal admin (ZTMSE) sees its zone's unclaimed links but never sends one (view-only Unclaimed).
+    if (user.role === ZONAL_ADMIN_ROLE) await this.salesClient(user);
     if (!isSales && !isHo && !isGifsy) throw new ForbiddenException('Forbidden');
     const clientId = user.clientId;
     if (!clientId) throw new ForbiddenException('Forbidden');
@@ -1488,7 +1502,7 @@ export class ScratchRedeemService {
   // ── The rep's own transactions ────────────────────────────────────────────────────────────────────────────────────
 
   async mine(user: JwtPayload, campaignId: string, q: ScratchMyRedemptionsQueryDto) {
-    const clientId = this.salesClient(user);
+    const clientId = await this.salesClient(user);
     await this.campaign(this.prisma, clientId, campaignId);
     const su = await this.salesUserOf(this.prisma, user, clientId);
     const limit = q.limit ?? 25;

@@ -15,6 +15,15 @@
 import { BadRequestException } from '@nestjs/common';
 import type { Prisma, UserRole } from '@prisma/client';
 import { isBajajTenant, rungDisplayLabel } from '../common/hierarchy-labels';
+import {
+  isSideLevel,
+  isZonalLevel,
+  NSM_LEVEL_CODE,
+  SIDE_LEVEL_CODES,
+  ZONAL_DEFAULT_LABEL,
+  ZONAL_LEVEL_CODE,
+  zonalReportingTargetId,
+} from '../sales/zonal';
 
 // ─── Ported types (from platform/src/types) ───────────────────────────────────
 
@@ -109,6 +118,9 @@ export function buildLevelRows(
 
 export function mapRoleCodeToUserRole(roleCode: string): UserRole {
   switch (roleCode.trim().toUpperCase()) {
+    // ZTMSE (owner 2026-12-10): the zonal side level's login is a ZONAL_ADMIN — never a sales ladder role.
+    case ZONAL_LEVEL_CODE:
+      return 'ZONAL_ADMIN';
     case 'NSM':
       return 'SALES_HO';
     case 'ZNM':
@@ -212,6 +224,179 @@ export interface PersistHierarchyResult {
    * working, exactly like resign / deactivate). Not part of the HTTP response.
    */
   vacatedUserIds: string[];
+  /**
+   * ZTMSE: how many zonal admins' reporting line was re-synced to their zone's NSM after the save. Present ONLY
+   * when the tenant has the zonal side level turned on (absent for Deoleo / Bajaj → response unchanged).
+   */
+  zonalReportingResynced?: number;
+}
+
+// ─── Zonal side level (ZTMSE, owner-approved ⚠️ PLATFORM-WIDE 2026-12-10) ─────
+
+/** The zonal level row of a tenant (null when the client has not turned it on). */
+export async function loadZonalLevel(
+  tx: { salesHierarchyLevel: Pick<Prisma.TransactionClient['salesHierarchyLevel'], 'findMany'> },
+  clientId: string,
+): Promise<{ id: string; code: string; name: string } | null> {
+  const rows = ((await tx.salesHierarchyLevel.findMany({
+    where: { clientId, code: { in: [...SIDE_LEVEL_CODES] } },
+    select: { id: true, code: true, name: true },
+  })) ?? []) as Array<{ id: string; code: string; name: string }>;
+  return rows.find((l) => isZonalLevel(l.code)) ?? null;
+}
+
+/** The display label of the zonal level ("ZTMSE" at Pladis). */
+export function zonalLabelOf(level: { name?: string | null } | null | undefined): string {
+  return level?.name?.trim() || ZONAL_DEFAULT_LABEL;
+}
+
+/**
+ * Re-sync EVERY live zonal admin's reporting line to the nearest NSM above its zone's ZNM (null when it has no
+ * usable zone or there is no NSM above). Run in the SAME transaction after every hierarchy save and every zone
+ * change, so a re-parented ZNM moves its zonal admins with it. Writes only rows that change. Returns the count.
+ */
+export async function resyncZonalReporting(tx: Prisma.TransactionClient, clientId: string): Promise<number> {
+  const rows = ((await tx.salesUser.findMany({
+    where: { clientId },
+    select: {
+      id: true,
+      reportingToId: true,
+      isActive: true,
+      deletedAt: true,
+      zoneZnmId: true,
+      hierarchyLevel: { select: { code: true } },
+    },
+  })) ?? []) as Array<{
+    id: string;
+    reportingToId: string | null;
+    isActive: boolean;
+    deletedAt: Date | null;
+    zoneZnmId: string | null;
+    hierarchyLevel: { code: string } | null;
+  }>;
+  const levelOf = new Map(rows.map((r) => [r.id, r.hierarchyLevel?.code ?? null]));
+  const lv = (id: string) => levelOf.get(id) ?? null;
+  let changed = 0;
+  for (const r of rows) {
+    if (r.deletedAt != null || !isZonalLevel(lv(r.id))) continue;
+    const znmOk = !!r.zoneZnmId && String(lv(r.zoneZnmId) ?? '').trim().toUpperCase() === 'ZNM';
+    const target = znmOk ? zonalReportingTargetId(r.zoneZnmId, rows, lv) : null;
+    if ((r.reportingToId ?? null) !== target) {
+      await tx.salesUser.update({ where: { id: r.id }, data: { reportingToId: target } });
+      changed++;
+    }
+  }
+  return changed;
+}
+
+/**
+ * Upload rules when the tenant has the zonal level (never reached by a tenant without it):
+ *  - a position never changes between the chain and the zonal side level through an upload (both directions,
+ *    removed positions included) — the download→upload round trip can never turn a ZTMSE into an XSR;
+ *  - nobody reports to a zonal admin;
+ *  - a zonal admin reports to an NSM (a row of the upload or an existing NSM of this tenant), or to nobody (the save
+ *    then re-syncs it);
+ *  - PANEL ONLY: a ZONAL row may only carry an EXISTING, live zonal admin through UNCHANGED (same name, mobile,
+ *    vacancy and reports-to) — the raw PUT never creates, revives or edits one (the zonal panel / edit dialog does:
+ *    login role, zone, audit). A chain row reusing a REMOVED zonal admin's ID is refused (use a new ID).
+ */
+async function assertZonalUploadRules(
+  tx: Prisma.TransactionClient,
+  clientId: string,
+  employees: HierarchyEmployee[],
+  zonalLevel: { id: string; name: string },
+): Promise<void> {
+  const label = zonalLabelOf(zonalLevel);
+  const rows = employees.filter((e) => e != null && typeof e === 'object');
+  const roleOf = new Map(rows.map((e) => [String(e.id ?? '').trim(), String(e.roleCode ?? '').trim().toUpperCase()]));
+  const mgrCodes = [...new Set(rows.map((e) => (e.reportsToId ? String(e.reportsToId).trim() : '')).filter(Boolean))];
+  const codes = [...new Set([...roleOf.keys(), ...mgrCodes])];
+  const existing = ((await tx.salesUser.findMany({
+    where: { clientId, OR: [{ employeeCode: { in: codes } }, { hierarchyLevelId: zonalLevel.id }] },
+    select: {
+      employeeCode: true,
+      deletedAt: true,
+      hierarchyLevel: { select: { code: true } },
+      user: { select: { name: true, phone: true, status: true } },
+      reportingTo: { select: { employeeCode: true } },
+    },
+  })) ?? []) as Array<{
+    employeeCode: string;
+    deletedAt?: Date | null;
+    hierarchyLevel: { code: string } | null;
+    user?: { name: string | null; phone: string | null; status: string | null } | null;
+    reportingTo?: { employeeCode: string } | null;
+  }>;
+  const existingByCode = new Map(existing.map((s) => [s.employeeCode, s]));
+  const existingLevel = new Map(existing.map((s) => [s.employeeCode, s.hierarchyLevel?.code ?? null]));
+  const existingLive = new Set(existing.filter((s) => s.deletedAt == null).map((s) => s.employeeCode));
+
+  const problems: string[] = [];
+  const changedZonal = new Set<string>();
+  for (const [code, role] of roleOf) {
+    if (!existingLevel.has(code)) continue;
+    const wasSide = isSideLevel(existingLevel.get(code));
+    if (wasSide && !isSideLevel(role)) {
+      problems.push(
+        existingLive.has(code)
+          ? `${code} is a ${label} — manage ${label}s in the ${label} panel on this page, not in the chain file`
+          : `${code} belonged to a removed ${label} — use a new ID`,
+      );
+    } else if (!wasSide && isSideLevel(role)) {
+      problems.push(`${code} is in the reporting chain and cannot be turned into a ${label} by upload`);
+    }
+  }
+  for (const [code, role] of roleOf) {
+    if (!isZonalLevel(role)) continue;
+    const isLiveZonal = isZonalLevel(existingLevel.get(code)) && existingLive.has(code);
+    if (!isLiveZonal && !(existingLevel.has(code) && !isSideLevel(existingLevel.get(code)))) {
+      problems.push(
+        `${code}: add a ${label} from the ${label} panel. A removed ${label} can't be brought back by upload — add them as a new ${label} with a new ID`,
+      );
+    }
+    if (isLiveZonal && zonalRowChanged(rows.find((e) => String(e.id ?? '').trim() === code), existingByCode.get(code))) {
+      changedZonal.add(code);
+      problems.push(`${code}: change a ${label} on the ${label} panel`);
+    }
+  }
+  const isZonalCode = (code: string) =>
+    roleOf.has(code) ? isZonalLevel(roleOf.get(code)) : isZonalLevel(existingLevel.get(code));
+  for (const e of rows) {
+    const code = String(e.id ?? '').trim();
+    const mgr = e.reportsToId ? String(e.reportsToId).trim() : '';
+    if (!mgr) continue;
+    if (isZonalCode(mgr)) {
+      problems.push(`${code} cannot report to ${mgr}: a ${label} is a side position and nobody reports to them`);
+    } else if (
+      !changedZonal.has(code) &&
+      isZonalLevel(roleOf.get(code)) &&
+      (roleOf.get(mgr) ?? String(existingLevel.get(mgr) ?? '').trim().toUpperCase()) !== NSM_LEVEL_CODE
+    ) {
+      problems.push(`${label} ${code} can only report to an NSM (or nobody) — it reports to ${mgr}`);
+    }
+  }
+  if (problems.length > 0) {
+    throw new BadRequestException(`Upload rejected — ${problems.join('; ')}.`);
+  }
+}
+
+/** True when a file row would change a live zonal admin (name, mobile, vacancy or reports-to). */
+function zonalRowChanged(
+  row: HierarchyEmployee | undefined,
+  db: { user?: { name: string | null; phone: string | null; status: string | null } | null; reportingTo?: { employeeCode: string } | null } | undefined,
+): boolean {
+  if (!row || !db) return false;
+  const norm = (v: unknown) => {
+    const t = v == null ? '' : String(v).trim();
+    return t === '' ? null : t;
+  };
+  const dbVacant = isVacantPlaceholderUser(db.user ?? null);
+  const fileName = norm(row.name);
+  const fileMobile = norm(row.mobile);
+  const fileVacant = row.status === 'PLACEHOLDER' || (!fileName && !fileMobile);
+  if (fileVacant !== dbVacant) return true;
+  if (!dbVacant && (fileName !== norm(db.user?.name) || fileMobile !== norm(db.user?.phone))) return true;
+  return norm(row.reportsToId) !== norm(db.reportingTo?.employeeCode);
 }
 
 /**
@@ -312,6 +497,21 @@ export async function persistHierarchy(
     }
   }
 
+  // ── 0c. Zonal side level (ZTMSE) ─────────────────────────────────────────
+  // Read the tenant's side level (if turned on). A ZONAL row needs it (clean 400, never a silent skip); the
+  // upload rules run only when it exists — a tenant without it (Deoleo, Bajaj) takes exactly the old path.
+  const zonalLevel = await loadZonalLevel(tx, clientId);
+  const zonalCodesInFile = employees
+    .filter((e) => e != null && typeof e === 'object' && isZonalLevel(String(e.roleCode ?? '')))
+    .map((e) => String(e.id ?? '').trim());
+  if (zonalCodesInFile.length > 0 && !zonalLevel) {
+    throw new BadRequestException(
+      `Upload rejected — ${zonalCodesInFile.join(', ')} ${zonalCodesInFile.length === 1 ? 'has' : 'have'} the zonal admin level, ` +
+        `but the zonal admin level is not turned on for this client. Turn it on on the Employee hierarchy page first.`,
+    );
+  }
+  if (zonalLevel) await assertZonalUploadRules(tx, clientId, employees, zonalLevel);
+
   // ── 1. Levels ────────────────────────────────────────────────────────────
   // The level upsert below re-assigns each code to its config `level`. SalesHierarchyLevel has a
   // SECOND unique on (clientId, level), so if the tenant already has rows with a DIFFERENT
@@ -323,12 +523,15 @@ export async function persistHierarchy(
   // negative by a previous upload (an orphan code no longer in the config) is NOT shifted again —
   // the offset never accumulates across repeated uploads. UPDATE-only (never delete), so
   // SalesUser.hierarchyLevelId FKs stay valid.
+  // SIDE levels (ZONAL, level 50) are never parked: they are not part of the config ladder, so parking would
+  // leave them negative for good. Their level number can never collide with the 1..6 ladder.
   await tx.salesHierarchyLevel.updateMany({
-    where: { clientId, level: { gte: 0 } },
+    where: { clientId, level: { gte: 0 }, code: { notIn: [...SIDE_LEVEL_CODES] } },
     data: { level: { decrement: 1_000_000 } },
   });
 
   const levelIdByCode = new Map<string, string>();
+  if (zonalLevel) levelIdByCode.set(ZONAL_LEVEL_CODE, zonalLevel.id);
   for (const lr of levelRows) {
     const level = await tx.salesHierarchyLevel.upsert({
       where: { clientId_code: { clientId, code: lr.code } },
@@ -475,6 +678,9 @@ export async function persistHierarchy(
     if (managerId) reportingLinksSet++;
   }
 
+  // ── 4. Zonal admins follow their zone (same tx) ──────────────────────────
+  const zonalReportingResynced = zonalLevel ? await resyncZonalReporting(tx, clientId) : undefined;
+
   return {
     levelsUpserted: levelRows.length,
     usersUpserted,
@@ -482,5 +688,6 @@ export async function persistHierarchy(
     reportingLinksSet,
     placeholders,
     vacatedUserIds,
+    ...(zonalReportingResynced !== undefined ? { zonalReportingResynced } : {}),
   };
 }

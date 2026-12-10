@@ -5,9 +5,21 @@ import { ScratchModule } from '../scratch.module';
 import { SCRATCH_ONLY_ALLOWED_KEY } from './scratch-only-allowed.decorator';
 import { SCRATCH_ONLY_CLOCK, ScratchOnlyClientsService } from './scratch-only-clients.service';
 
-import { SCRATCH_ONLY_BLOCKED_CODE, SCRATCH_ONLY_BLOCKED_MESSAGE, SCRATCH_ONLY_EXEMPT_ROLES } from './scratch-only.constants';
+import {
+  SCRATCH_ONLY_BLOCKED_CODE,
+  SCRATCH_ONLY_BLOCKED_MESSAGE,
+  SCRATCH_ONLY_EXEMPT_ROLES,
+  SCRATCH_PORTAL_ONLY_ROLE_MESSAGE,
+  SCRATCH_PORTAL_ONLY_ROLES,
+} from './scratch-only.constants';
 
-export { SCRATCH_ONLY_BLOCKED_CODE, SCRATCH_ONLY_BLOCKED_MESSAGE, SCRATCH_ONLY_EXEMPT_ROLES };
+export {
+  SCRATCH_ONLY_BLOCKED_CODE,
+  SCRATCH_ONLY_BLOCKED_MESSAGE,
+  SCRATCH_ONLY_EXEMPT_ROLES,
+  SCRATCH_PORTAL_ONLY_ROLE_MESSAGE,
+  SCRATCH_PORTAL_ONLY_ROLES,
+};
 /** One WARN per (brand, route) per this window. */
 export const SCRATCH_ONLY_WARN_EVERY_MS = 60_000;
 const WARN_KEYS_MAX = 2_000;
@@ -63,7 +75,11 @@ export const SCRATCH_MODULE_CONTROLLERS: ReadonlySet<unknown> = collectModuleCon
  * → 403 `{ success:false, error: SCRATCH_ONLY_BLOCKED_MESSAGE, details: { code: 'SCRATCH_ONLY_BLOCKED' } }` + a WARN
  * (route + role + clientId, at most once a minute per brand+route).
  *
- * Every other brand (Deoleo, Bajaj, …) is never in the set → always passes. The allowed-route check is metadata only
+ * ZONAL_ADMIN (ZTMSE phase 1, ⚠️ PLATFORM-WIDE owner-approved 2026-12-10 — SCRATCH_PORTAL_ONLY_ROLES): that login is
+ * refused the same way on EVERY brand (mixed brands included), with SCRATCH_PORTAL_ONLY_ROLE_MESSAGE — a defence in
+ * depth behind RolesGuard (ZONAL_ADMIN is in no @Roles outside the scratch module), covering the role-open handlers.
+ *
+ * Every other brand (Deoleo, Bajaj, …) is never in the set → always passes (no ZONAL_ADMIN login exists there). The allowed-route check is metadata only
  * and runs first, so an allowed route never even consults the set.
  *
  * SHARED ALLOW-LIST (@ScratchOnlyAllowed — each entry is called by the scratch portal, the two /admin pages a
@@ -111,10 +127,14 @@ export class ScratchOnlyGuard implements CanActivate {
     if (!user || typeof user.clientId !== 'string' || user.clientId === '') return true;
     if (SCRATCH_ONLY_EXEMPT_ROLES.includes(user.role)) return true;
     if (this.isAllowedRoute(context)) return true;
-    if (!(await this.clients.isScratchOnly(user.clientId))) return true;
+    const portalOnlyRole = SCRATCH_PORTAL_ONLY_ROLES.includes(user.role);
+    if (!portalOnlyRole && !(await this.clients.isScratchOnly(user.clientId))) return true;
 
     this.warnRefusal(context, req, user);
-    throw new ForbiddenException({ message: SCRATCH_ONLY_BLOCKED_MESSAGE, details: { code: SCRATCH_ONLY_BLOCKED_CODE } });
+    throw new ForbiddenException({
+      message: portalOnlyRole ? SCRATCH_PORTAL_ONLY_ROLE_MESSAGE : SCRATCH_ONLY_BLOCKED_MESSAGE,
+      details: { code: SCRATCH_ONLY_BLOCKED_CODE },
+    });
   }
 
   private warnRefusal(

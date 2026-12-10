@@ -312,6 +312,18 @@ describe('HelpAdminService — CRUD + audit', () => {
     expect(out.SALES.map((o) => o.code)).toEqual(expect.arrayContaining(['SO', 'SALES_SO', 'SALES_ASM']));
     expect(out.PARTNER.map((o) => o.code)).toEqual(expect.arrayContaining(['RETAILER', 'WHOLESALER']));
   });
+
+  it('role options never offer a side level (the zonal admin / ZTMSE never uses the Sales app)', async () => {
+    const deps = makeDeps();
+    (deps as unknown as { prisma: { salesHierarchyLevel: { findMany: jest.Mock } } }).prisma.salesHierarchyLevel.findMany.mockResolvedValueOnce([
+      { code: 'SO', name: 'Sales Officer' },
+      { code: 'ZONAL', name: 'ZTMSE' },
+    ]);
+    const out = await deps.admin.roleOptions(gifsy, 'bajaj');
+    expect(out.SALES.map((o) => o.code)).toContain('SO');
+    expect(out.SALES.map((o) => o.code)).not.toContain('ZONAL');
+    expect(out.SALES.map((o) => o.label).join(' ')).not.toMatch(/ZTMSE/);
+  });
 });
 
 // ─── upload validation ─────────────────────────────────────────────────────────

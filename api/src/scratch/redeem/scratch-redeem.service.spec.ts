@@ -727,3 +727,42 @@ describe('ScratchRedeemService — NOID- is never an Outlet ID (re-audit N7)', (
     await expect(t.svc.sendOtp(REP as never, 'c1', { outletCode: 'NOID-clabc', mobile: '9876543210' })).rejects.toThrow('Pick the outlet from the search, or add it as a new outlet.');
   });
 });
+
+// ── ZTMSE phase 1 (owner 2026-12-10): the zonal admin NEVER redeems ────────────────────────────────────────────────
+describe('ScratchRedeemService — the zonal admin (ZONAL_ADMIN) is refused at every redeem step', () => {
+  const ZTMSE = { sub: 'u-ztmse', role: 'ZONAL_ADMIN', clientId: 'pladis', phone: '', name: 'Zed' };
+  const MSG = 'A ZTMSE gives and takes back cards in their zone but cannot redeem — give the cards to a rep.';
+  const zonalSetup = () => {
+    const t = setup();
+    // loadZonalByUser: the login's live position is a ZONAL position named "ZTMSE" (no zone needed to be refused).
+    t.prisma.salesUser.findFirst = jest.fn(async () => ({ id: 'su-z', zoneZnmId: null, isActive: true, hierarchyLevel: { code: 'ZONAL', name: 'ZTMSE' } }));
+    return t;
+  };
+  const steps: Array<[string, (t: ReturnType<typeof setup>) => Promise<unknown>]> = [
+    ['campaigns', (t) => t.svc.campaigns(ZTMSE as never)],
+    ['send OTP', (t) => t.svc.sendOtp(ZTMSE as never, 'c1', { outletCode: '123456', mobile: '9876543210' })],
+    ['verify OTP', (t) => t.svc.verifyOtp(ZTMSE as never, 'c1', { outletCode: '123456', mobile: '9876543210', otp: '123456' } as never)],
+    ['quote', (t) => t.svc.quote(ZTMSE as never, 'c1', { outletCode: '123456', mobile: '9876543210', cumulativeCases: '10' } as never)],
+    ['submit', (t) => t.svc.redeem(ZTMSE as never, 'c1', { outletCode: '123456', mobile: '9876543210', cumulativeCases: '10', otp: '123456', idempotencyKey: 'k' } as never)],
+    ['my redemptions', (t) => t.svc.mine(ZTMSE as never, 'c1', {} as never)],
+    ['resend', (t) => t.svc.resend(ZTMSE as never, 'r1', { channels: ['WHATSAPP'] } as never)],
+  ];
+  it.each(steps)('%s → 403 in the client’s own name, nothing sent or written', async (_n, run) => {
+    const t = zonalSetup();
+    await expect(run(t)).rejects.toThrow(ForbiddenException);
+    await expect(run(zonalSetup())).rejects.toThrow(MSG);
+    expect(t.msg91.sendOtp).not.toHaveBeenCalled();
+    expect(t.prisma.otpCode.create).not.toHaveBeenCalled();
+    expect(t.prisma.$transaction).not.toHaveBeenCalled();
+  });
+  it('a SALES-role login sitting on a ZONAL position is refused too (defence in depth at salesUserOf)', async () => {
+    const t = zonalSetup();
+    await expect(t.svc.sendOtp(REP as never, 'c1', { outletCode: '123456', mobile: '9876543210' })).rejects.toThrow(MSG);
+    expect(t.msg91.sendOtp).not.toHaveBeenCalled();
+  });
+  it('no zonal position found ⇒ the generic name, still refused', async () => {
+    const t = setup();
+    t.prisma.salesUser.findFirst = jest.fn(async () => null);
+    await expect(t.svc.quote(ZTMSE as never, 'c1', {} as never)).rejects.toThrow('A Zonal admin gives and takes back cards in their zone but cannot redeem');
+  });
+});

@@ -32,6 +32,7 @@ import { createXlsxStreamWriter } from '../../common/xlsx-stream';
 import { loadSalesHierarchy } from '../../sales/sales-hierarchy.loader';
 import { managerChainOf, type SalesUserEdge } from '../../sales/sales-hierarchy-access.helper';
 import { campaignLiveState } from '../campaign-live';
+import { rungDisplayLabel } from '../../common/hierarchy-labels';
 import { scratchTdsStatusFor } from '../tds/scratch-tds-status';
 import { voidedOutsideText } from '../tds/scratch-tds.rules';
 import { canExport, seesAmounts, seesDelivery } from './reports.rules';
@@ -133,7 +134,10 @@ export class ScratchHistoryService {
     return parts.length ? parts.join(' · ') : 'None';
   }
 
-  private static scopeText(scope: string): string {
+  private static scopeText(scope: string, v?: ScratchViewer): string {
+    // The zonal admin's "team" is its zone (the ZNM + everyone below, removed people included) — never "below you".
+    const zonal = v?.sales?.zonal;
+    if (zonal && scope === 'team') return `Your zone${zonal.znm ? ` (${zonal.znm.name})` : ''} — the ${rungDisplayLabel(v!.clientId, 'ZNM')} and everyone below (removed people included)`;
     return scope === 'all' ? 'Whole brand' : scope === 'team' ? 'You and everyone below you (removed people included)' : 'Your own';
   }
 
@@ -218,7 +222,7 @@ export class ScratchHistoryService {
     for (const [k, val] of [
       ['Campaign', `${c.name} (${c.code})`],
       ['Downloaded (IST)', istText(new Date(now))],
-      ['Scope', ScratchHistoryService.scopeText(scope)],
+      ['Scope', ScratchHistoryService.scopeText(scope, v)],
       ['Filters', ScratchHistoryService.filtersText(q)],
       ['Redemptions', redemptionsWritten],
       ['Card rows', written],
@@ -319,7 +323,8 @@ export class ScratchHistoryService {
       scope,
       seesAmounts: seesAmounts(v.kind),
       canExport: canExport(v.kind, v.sales?.levelCode),
-      readOnly: v.kind === 'MIS',
+      // MIS and the zonal admin (ZTMSE) see the links but never send them (view-only Unclaimed).
+      readOnly: v.kind === 'MIS' || !!v.sales?.zonal,
       total,
       items: page.map((r) => this.unclaimedItem(v, r, this.reports.toRow(r, v, state, now, null, receipts), zoneLabel(r.zoneKey), people, now)),
       nextCursor: rows.length > limit ? page[page.length - 1].id : null,
@@ -359,7 +364,7 @@ export class ScratchHistoryService {
         rows: [
           { Item: 'Campaign', Value: `${c.name} (${c.code})` },
           { Item: 'Downloaded (IST)', Value: istText(new Date(now)) },
-          { Item: 'Scope', Value: ScratchHistoryService.scopeText(scope) },
+          { Item: 'Scope', Value: ScratchHistoryService.scopeText(scope, v) },
           { Item: 'Filters', Value: ScratchHistoryService.filtersText(filters) },
           { Item: 'Unclaimed links', Value: rows.length },
           { Item: 'What "unclaimed" means', Value: 'The outlet has not scratched yet: link sent, opened, or UPI given.' },

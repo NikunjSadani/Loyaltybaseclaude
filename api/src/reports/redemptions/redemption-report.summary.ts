@@ -17,6 +17,7 @@ import {
   resolveRedemptionWhere,
 } from './redemption-report.query';
 import { STATUS_LABEL, levelHeader } from './redemption-report.rows';
+import { isSideLevel } from '../../sales/zonal';
 
 export interface RedemptionScreenSummary {
   clientId: string;
@@ -91,7 +92,9 @@ export async function redemptionScreenSummary(
     .filter((s) => s.orders > 0);
   const uniq = (xs: Array<string | null>) =>
     [...new Set(xs.map((x) => (x ?? '').trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b));
-  const asm = levels.find((l) => l.code.toUpperCase() === 'ASM') ?? levels.find((l) => l.level === 3) ?? null;
+  // A side level (the zonal admin / ZTMSE) is never a rung — never the ASM-level section.
+  const rungs = levels.filter((l) => !isSideLevel(l.code));
+  const asm = rungs.find((l) => l.code.toUpperCase() === 'ASM') ?? rungs.find((l) => l.level === 3) ?? null;
   const orders = byStatus.reduce((s, x) => s + x.orders, 0);
   return {
     clientId: p.clientId,

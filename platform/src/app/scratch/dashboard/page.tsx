@@ -32,7 +32,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { formatInrPaise } from '@/lib/money-format';
 import { LIVE_STATE_LABEL } from '@/lib/scratch/setup';
-import { scratchAccessNote, type ScratchMe, type ScratchMeCampaign } from '@/lib/scratch/me';
+import { scratchAccessNote, zonalZoneText, zoneIsSet, type ScratchMe, type ScratchMeCampaign } from '@/lib/scratch/me';
 import { isSelfDealingCode, progressLabel, RISK_FLAG_CODES, riskFlagLabel, scratchReportsApi, zoneLabel, type ScratchDashboard, type ScratchZones } from '@/lib/scratch/reports';
 import { ClosedBanner, ErrorBox, Loading, WithScratchCampaign } from '../_components/scratch-shared';
 import { SummaryInsights } from './_components/summary-insights';
@@ -65,7 +65,7 @@ function Dashboard({ me, campaign, picker }: { me: ScratchMe; campaign: ScratchM
           {/* "Summary" in the menu (owner 2026-12-07: the tile Home is the landing; this page is one tap away). */}
           <h1 className="text-xl font-semibold text-gray-900">{me.kind === 'SALES' ? 'My summary' : 'Summary'}</h1>
           <p className="text-sm text-gray-500">
-            {me.kind === 'SALES' ? 'You and your team' : 'Whole brand'}
+            {me.sales?.zonal ? zonalZoneText(me.sales.zonal) : me.kind === 'SALES' ? 'You and your team' : 'Whole brand'}
             {scratchAccessNote(me) ? ` · ${scratchAccessNote(me)}` : ''}
           </p>
         </div>
@@ -339,7 +339,12 @@ function DashboardBody({ me, d }: { me: ScratchMe; d: ScratchDashboard }) {
       </section>
 
       {/* Rates, people / zone tables, charts (owner 2026-12-09) — absent from an older server, then nothing is drawn. */}
-      {d.insights && <SummaryInsights insights={d.insights} />}
+      {d.insights && (
+        <SummaryInsights
+          insights={d.insights}
+          zoneName={me.sales?.zonal && zoneIsSet(me.sales.zonal) ? (me.sales.zonal.znm?.name || 'your ZNM') : null}
+        />
+      )}
 
       <Card>
         <CardHeader>
