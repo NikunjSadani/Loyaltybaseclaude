@@ -21,7 +21,7 @@ import { useAdminSession } from '@/lib/admin-session';
 import type { PointsRuleRow, RuleStatus } from '@/lib/points-engine/types';
 import {
   StatusBadge, ruleTitle, creditFieldLabel, ruleNameIssue, duplicateRuleNameWarning, cleanRuleName,
-  RULE_NAME_PLACEHOLDER, inputCls, programCell, sortRules, type RuleSortKey, BLANK_LABEL, SUB_BLANK, versionWindowLabel, versionPhase,
+  RULE_NAME_PLACEHOLDER, inputCls, programCell, sortRules, type RuleSortKey, BLANK_LABEL, SUB_BLANK, versionWindowLabel, versionPhase, ARCHIVED_PAYS_NOTHING,
 } from './_components/kit';
 
 type CreditFieldLite = { id: string; name: string; isActive: boolean };
@@ -227,8 +227,8 @@ export default function PointsRulesPage() {
 
       <p className="-mt-2 text-[11px] text-gray-500" data-testid="rules-versions-caption">
         Each row is one VERSION of a rule (counts are versions). A rule can have several published versions — each pays
-        only its own dates (Active = in force today, Scheduled = starts later, Ended = an earlier version kept for the
-        months it covered).
+        only its own dates (Active = in force today, Scheduled = starts later, Ended = its end date has passed (an earlier
+        version keeps paying the dates it covered); an archived version pays nothing).
       </p>
 
       {notice && (
@@ -386,7 +386,7 @@ export default function PointsRulesPage() {
                       )}
                     </td>
                     <td className="px-2 py-3 text-xs text-gray-500" data-testid="rule-window">
-                      {versionWindowLabel(r.effectiveFrom, r.effectiveTo)}
+                      {r.status === 'archived' ? ARCHIVED_PAYS_NOTHING : versionWindowLabel(r.effectiveFrom, r.effectiveTo)}
                     </td>
                     <td className="px-2 py-3 text-xs" data-testid="rule-output-field">
                       {creditFields ? (

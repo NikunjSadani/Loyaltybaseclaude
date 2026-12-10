@@ -27,7 +27,7 @@ import {
   blankDraft, rowToDraft, defaultNode, firstNumericVar, draftIssues, inputCls, labelCls,
   RULE_NAME_MAX, RULE_NAME_PLACEHOLDER, ruleNameIssue, duplicateRuleNameWarning, ruleTitle, creditFieldLabel,
   duplicateDraft, cleanRuleName, programCell, versionHandover, archiveVersionConfirm, versionWindowLabel,
-  nextVersionStart, versionPhase, longDayYmd,
+  nextVersionStart, versionPhase, longDayYmd, latestPublishedVersion, applyPublishedHandover, ARCHIVED_PAYS_NOTHING,
 } from './kit';
 import { InputsCard } from './InputsCard';
 import { NodeCard } from './NodeCard';
@@ -234,15 +234,25 @@ export function RuleBuilder({ ruleId, duplicateFromId }: { ruleId: string; dupli
   // Every rule in scope — to warn when this name is already used by ANOTHER rule (duplicates are allowed), and to show
   // this rule's versions / publish hand-over / archive consequences.
   const [allRules, setAllRules] = useState<PointsRuleRow[]>([]);
+  // 'error' → the versions panel / hand-over preview are unavailable and "Edit as new version" is not offered (it
+  // could start from a version that is not the latest). Said out loud, never a silent catch.
+  const [listState, setListState] = useState<'loading' | 'ok' | 'error'>('loading');
+  // Set when the post-publish refetch fails: the on-screen list is the PREDICTED one until a reload.
+  const [versionsRefreshError, setVersionsRefreshError] = useState<string | null>(null);
   useEffect(() => {
     let cancelled = false;
     void (async () => {
+      let ok = false;
       try {
         const res = await listRules();
-        if (!cancelled && res.success && Array.isArray(res.data)) setAllRules(res.data);
+        if (!cancelled && res?.success && Array.isArray(res.data)) {
+          setAllRules(res.data);
+          ok = true;
+        }
       } catch {
-        /* no duplicate warning without the list — never blocks */
+        ok = false;
       }
+      if (!cancelled) setListState(ok ? 'ok' : 'error');
     })();
     return () => { cancelled = true; };
   }, []);
@@ -414,13 +424,17 @@ export function RuleBuilder({ ruleId, duplicateFromId }: { ruleId: string; dupli
   // Every version of this logical rule (for the hand-over preview, the versions panel and the archive confirm).
   const siblings = storedRuleId ? allRules.filter((r) => r.ruleId === storedRuleId) : [];
   // What publishing this draft does to the rule's other published versions (mirrors the server's planSupersede).
-  const handover = !isNew && status === 'draft' && version !== null && version > 1
+  const handover = !isNew && status === 'draft' && version !== null && version > 1 && listState === 'ok'
     ? versionHandover({ id: ruleId, effectiveFrom: draft.effectiveFrom, effectiveTo: draft.effectiveTo ?? null, quarterly }, siblings)
-    : { notes: [], refusals: [] };
-  // "Edit as new version" only from the rule's LATEST published version (an older, closed version would seed a draft
-  // that replaces history). Unknown siblings (list not loaded) → offered, the server still guards.
-  const latestPublished = siblings.filter((s) => s.status === 'published').sort((a, b) => b.version - a.version)[0];
-  const canEditAsNewVersion = !latestPublished || latestPublished.id === ruleId;
+    : { notes: [], refusals: [], actions: [], gaps: [] };
+  // "Edit as new version" only from the rule's LATEST published version (latest Effective from; ties → highest version) —
+  // an older, closed version would seed a draft that replaces history. Not offered until the list has loaded, and not
+  // at all if it failed (we cannot tell which version is the latest).
+  const latestPublished = latestPublishedVersion(siblings);
+  const canEditAsNewVersion = listState === 'ok' && (!latestPublished || latestPublished.id === ruleId);
+  const publishRefusal = handover.refusals.length > 0
+    ? `Can't publish yet: ${handover.refusals[0]}${handover.refusals.length > 1 ? ` (and ${handover.refusals.length - 1} more — see the red box)` : ''}`
+    : null;
   const selfRow = siblings.find((s) => s.id === ruleId);
   const phase = status === 'published' && selfRow ? versionPhase(selfRow, siblings) : null;
   const endedNote = phase && phase.phase === 'Ended'
@@ -428,9 +442,11 @@ export function RuleBuilder({ ruleId, duplicateFromId }: { ruleId: string; dupli
       ? `Ended — superseded by v${phase.supersededBy.version} from ${longDayYmd(phase.supersededBy.effectiveFrom)}. This version still applies to ${versionWindowLabel(selfRow!.effectiveFrom, selfRow!.effectiveTo)} (e.g. a re-run of those months).`
       : `Ended on ${longDayYmd(selfRow!.effectiveTo!)}. This version still applies to ${versionWindowLabel(selfRow!.effectiveFrom, selfRow!.effectiveTo)}.`
     : null;
+  // Refusals get their own red alert box; the "When you publish…" lines are NOT shown alongside a refusal (that
+  // publish will not happen). Uncovered-day gaps are always shown.
   const gapWarnings = [
-    ...handover.refusals.map((m) => `Publishing will be refused: ${m}`),
-    ...handover.notes,
+    ...handover.gaps,
+    ...(handover.refusals.length > 0 ? [] : handover.notes),
   ];
   // Name: REQUIRED for a new rule (soft — Save draft is blocked with a clear issue), optional for an existing one.
   const nameIssue = ruleNameIssue(draft.name, isNew);
@@ -471,13 +487,29 @@ export function RuleBuilder({ ruleId, duplicateFromId }: { ruleId: string; dupli
   };
 
   const handlePublish = async () => {
-    if (isNew) return;
+    if (isNew || publishRefusal) return;
     setPublishing(true);
     setPublishError(null);
+    setVersionsRefreshError(null);
+    const predicted = handover.actions;
     const res = await publishRule(ruleId);
     if (res.success) {
-      // Refresh the versions list: publishing may have closed or archived the rule's earlier versions.
-      void listRules().then((r) => { if (r.success && Array.isArray(r.data)) setAllRules(r.data); }).catch(() => undefined);
+      // Show the versions list as publishing left it RIGHT AWAY (this version published; priors closed to the day
+      // before or archived — the preview's prediction), then replace it with the server's list.
+      setAllRules((rs) => applyPublishedHandover(rs, res.data, predicted));
+      void (async () => {
+        let ok = false;
+        try {
+          const r = await listRules();
+          if (r?.success && Array.isArray(r.data)) {
+            setAllRules(r.data);
+            ok = true;
+          }
+        } catch {
+          ok = false;
+        }
+        if (!ok) setVersionsRefreshError('Couldn’t refresh the versions list — reload to see the latest.');
+      })();
       // Refresh the editor from the publish response so the on-screen config matches what is now live.
       setDraft(rowToDraft(res.data));
       setStatus(res.data.status);
@@ -522,12 +554,12 @@ export function RuleBuilder({ ruleId, duplicateFromId }: { ruleId: string; dupli
   const handleEditAsNewVersion = async () => {
     setSaving(true);
     setSaveError(null);
-    // Carry the same ruleId → the backend mints version+1 as a fresh draft. Effective-from defaults to the NEXT month's
-    // 1st (next quarter start for a quarterly rule), never before the source's own start (2026-12-10 hand-over): the
-    // source version keeps paying the months already run, and the date is a month boundary (the server refuses a
-    // mid-month / mid-quarter hand-over). Never TODAY (owner trap 2026-11-26). The author may change it; the "Heads up"
-    // box shows exactly what publishing will do to the other versions.
-    const from = nextVersionStart(draft.effectiveFrom, quarterly);
+    // Carry the same ruleId → the backend mints version+1 as a fresh draft. Effective-from defaults to the 1st of the
+    // CURRENT IST month (current quarter start for a quarterly rule) — or the day after the source's end date if that
+    // has passed and is later — never before the source's own start (2026-12-10 audit; see nextVersionStart). A month
+    // boundary, so the source keeps paying earlier months; never TODAY (owner trap 2026-11-26). The author may change
+    // it; the "Heads up" box shows exactly what publishing will do to the other versions.
+    const from = nextVersionStart({ effectiveFrom: draft.effectiveFrom, effectiveTo: draft.effectiveTo }, quarterly);
     const to = draft.effectiveTo && draft.effectiveTo < from ? null : draft.effectiveTo ?? null;
     // name omitted → the new version starts with the rule's CURRENT server-side name (never a stale tab's copy).
     const res = await createRule({ ...draft, name: undefined, ruleId: storedRuleId ?? draft.ruleId, effectiveFrom: from, effectiveTo: to });
@@ -659,13 +691,19 @@ export function RuleBuilder({ ruleId, duplicateFromId }: { ruleId: string; dupli
                   <button
                     type="button"
                     onClick={() => void handlePublish()}
-                    disabled={publishing || dirty}
-                    title={dirty ? 'Save your changes before publishing.' : undefined}
+                    disabled={publishing || dirty || !!publishRefusal}
+                    title={dirty ? 'Save your changes before publishing.' : publishRefusal ?? undefined}
+                    aria-describedby={publishRefusal ? 'rule-publish-refusal' : undefined}
                     className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--brand-primary)] px-3 py-2 text-sm font-semibold text-[var(--brand-primary)] transition hover:bg-[var(--brand-primary)]/5 disabled:opacity-60"
                   >
                     {publishing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Rocket className="h-4 w-4" />}
                     Publish
                   </button>
+                  {publishRefusal && !dirty && (
+                    <span className="text-xs font-semibold text-red-700" data-testid="publish-blocked-reason">
+                      Can&apos;t publish — fix the dates in the red box below.
+                    </span>
+                  )}
                   <button
                     type="button"
                     onClick={openDuplicate}
@@ -711,8 +749,38 @@ export function RuleBuilder({ ruleId, duplicateFromId }: { ruleId: string; dupli
           </ul>
         </div>
       )}
+      {!readOnly && handover.refusals.length > 0 && (
+        <div
+          id="rule-publish-refusal"
+          role="alert"
+          data-testid="rule-publish-refusal"
+          className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700"
+        >
+          <p className="mb-1 flex items-center gap-2 font-semibold">
+            <AlertCircle className="h-4 w-4 shrink-0" /> Publishing will be refused — change the dates first
+          </p>
+          <ul className="ml-6 list-disc space-y-0.5 text-xs">
+            {handover.refusals.map((m, i) => (
+              <li key={i}>{m}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {!isNew && listState === 'error' && (
+        <div role="alert" data-testid="rule-versions-load-error"
+          className="flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-sm text-red-700">
+          <AlertCircle className="h-4 w-4 shrink-0" /> Couldn&apos;t load this rule&apos;s other versions — the preview is unavailable.
+          Reload the page to try again.
+        </div>
+      )}
+      {versionsRefreshError && (
+        <div role="alert" data-testid="rule-versions-refresh-error"
+          className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-800">
+          <AlertCircle className="h-4 w-4 shrink-0" /> {versionsRefreshError}
+        </div>
+      )}
       {!readOnly && issues.warnings.length > 0 && (
-        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
+        <div role="status" className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
           <p className="mb-1 flex items-center gap-2 font-semibold">
             <AlertCircle className="h-4 w-4 shrink-0" /> Heads up
           </p>
@@ -729,7 +797,7 @@ export function RuleBuilder({ ruleId, duplicateFromId }: { ruleId: string; dupli
         </div>
       )}
       {publishError && (
-        <div className="flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-sm text-red-700">
+        <div role="alert" data-testid="rule-publish-error" className="flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-sm text-red-700">
           <AlertCircle className="h-4 w-4 shrink-0" /> {publishError}
         </div>
       )}
@@ -747,12 +815,14 @@ export function RuleBuilder({ ruleId, duplicateFromId }: { ruleId: string; dupli
         <div className="flex items-center gap-2 rounded-xl border border-gray-200 bg-gray-50 px-4 py-2.5 text-sm text-gray-600">
           <Lock className="h-4 w-4 shrink-0" />
           {status === 'published'
-            ? endedNote
-              ? `${endedNote} Published versions are immutable${canEditAsNewVersion ? '.' : ` — to change the rule, open v${latestPublished!.version} and use “Edit as new version”.`}`
-              : canEditAsNewVersion
-                ? 'Published versions are immutable. Use “Edit as new version” to change the logic.'
-                : `Published versions are immutable. To change the rule, open the latest version (v${latestPublished!.version}) and use “Edit as new version”.`
-            : 'This rule is archived and read-only.'}
+            ? listState !== 'ok' || !latestPublished
+              ? 'Published versions are immutable.'
+              : endedNote
+                ? `${endedNote} Published versions are immutable${canEditAsNewVersion ? '.' : ` — to change the rule, open v${latestPublished.version} and use “Edit as new version”.`}`
+                : canEditAsNewVersion
+                  ? 'Published versions are immutable. Use “Edit as new version” to change the logic.'
+                  : `Published versions are immutable. To change the rule, open the latest version (v${latestPublished.version}) and use “Edit as new version”.`
+            : 'This rule is archived and read-only. An archived version pays nothing.'}
         </div>
       )}
 
@@ -778,7 +848,11 @@ export function RuleBuilder({ ruleId, duplicateFromId }: { ruleId: string; dupli
                   )}
                   <StatusBadge status={s.status} />
                   <span className="text-gray-600">
-                    {s.status === 'draft' ? 'not published yet' : versionWindowLabel(s.effectiveFrom, s.effectiveTo)}
+                    {s.status === 'draft'
+                      ? 'not published yet'
+                      : s.status === 'archived'
+                        ? ARCHIVED_PAYS_NOTHING
+                        : versionWindowLabel(s.effectiveFrom, s.effectiveTo)}
                   </span>
                   {s.id === ruleId && <span className="text-[10px] text-gray-400">(this version)</span>}
                 </li>

@@ -138,7 +138,9 @@ Everything listed here on 2026-11-24 (delivery address on the fulfilment sheet e
    templates in the console) — status not re-recorded here since 2026-11-27; check before relying on it.
 0c. **Bajaj December points rules (do in this order):** first finish November (BSC points credit not done yet). Only
    then publish December versions of the 4 SAMT rules WITH the visibility gate, effective 2026-12-01. The SAMT rules
-   have had no visibility gate since 1 Nov. Publishing earlier would archive November's versions. Unnati TOTAL rule
+   have had no visibility gate since 1 Nov. With `feat/rule-version-keeps-window` live, a version effective 1 Dec
+   closes November's version to 30 Nov and keeps it paying November (an effective-from of 1 Nov or earlier would
+   REPLACE it — check the date); on a build WITHOUT that branch, publishing archives November's versions. Unnati TOTAL rule
    v5 (= v3) on prod is the only rule that reads visibility.
 0d. **Deoleo fund reconciliation:** no opening balance and no receipts yet → low-balance e-mails are paused until an
    opening balance exists. The opening date must be **on or before 1 Sep 2026**, or Aug–Oct payouts drop out.
@@ -343,8 +345,13 @@ Detailed runbooks: [`runbooks/PROD-CUTOVER-RECORD.md`](runbooks/PROD-CUTOVER-REC
   fixes it. Outlets held back (KYC not approved) are lost for that month.
 - **Stale pending payouts — process only (owner DECLINED system safeguards, 2026-12-03/04):** never fold an unpaid
   month into the next month's amount; at month-end check Status → Pending; bank-file every field of a batch.
-- **Bajaj points-rule versions:** publishing a new version archives the current one — never publish December rule
-  versions before November is final (§4 item 0c).
+- **Bajaj points-rule versions (branch `feat/rule-version-keeps-window`):** publishing a version that starts LATER
+  than the current one closes the current one to the day before and keeps it published — it keeps paying its own
+  months (e.g. a November recompute). A version starting on the SAME day or EARLIER replaces the current one (it is
+  archived and pays nothing; re-runs of its months use the new version). So check the **Effective from** date before
+  publishing (December versions → 1 Dec 2026; "Edit as new version" defaults to the 1st of the current IST month). Read
+  the builder's "Heads up" / red box — it shows exactly what publishing will do (§4 item 0c). Only true once this
+  branch is deployed — an older build still archives the current version on publish.
 - Points and ₹ payouts are credited in **whole units**, rounded half-up once.
 - 8 Bajaj wallets are intentionally negative (sales returns); the interim rule refuses points reversals on wallets with debt.
 - Liability on dashboards (since `4a48dc0d`) = Σ **positive** balances; "points owed" = how far
