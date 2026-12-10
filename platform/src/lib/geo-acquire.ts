@@ -5,8 +5,9 @@
  * the board-photo step / when the capture sheet opens) and keeps the recent readings in the
  * background, choosing the fix to use RECENCY-AWARE: the most accurate reading ≤
  * `GEO_ACQUIRE_ACCURACY_WINDOW_MS` (10 s) old that agrees with the newest one (a single newest reading
- * that disagrees with all the others is an uncorroborated jump: the older cluster's pick is kept and
- * nothing early-accepts until a 2nd reading corroborates it); else (sparse indoor
+ * that disagrees with all the others while they form a CONFIRMED cluster — ≥ 2 agreeing readings — is
+ * an uncorroborated jump: the cluster's pick is kept and nothing early-accepts until a 2nd reading
+ * corroborates it; one-vs-one sparse scatter is not a jump — the newest wins); else (sparse indoor
  * readings) the newest reading up to `GEO_ACQUIRE_FRESHNESS_MS` (20 s) old. At capture time the caller
  * awaits `handle.acquire()`:
  *   • if the chosen fix is at or under `GEO_ACQUIRE_TARGET_ACCURACY_M` ALREADY → use it at once;
@@ -201,14 +202,16 @@ export function startPreciseWatch(opts: AcquirePreciseFixOptions = {}): PreciseW
    *     NEWEST reading (distance ≤ the sum of both accuracy radii, each capped at
    *     GEO_AGREEMENT_RADIUS_CAP_M) — the newest always qualifies, so a precise reading from before the
    *     rep moved never beats a newer one from here;
-   *   • EXCEPT an uncorroborated jump: when the newest disagrees with EVERY other reading ≤ 10 s old, it
-   *     is a possible single outlier — the older cluster's most accurate pick is kept and the result is
-   *     NOT settled (no early-accept) until a 2nd reading agrees with the newest (it then wins) or the
-   *     cluster ages past 10 s (the newest then wins — a real move still resolves within 10 s);
+   *   • EXCEPT an uncorroborated jump: when the newest disagrees with EVERY other reading ≤ 10 s old AND
+   *     the most recent of those is itself CONFIRMED (≥ 1 other reading ≤ 10 s old agrees with it — a
+   *     real cluster), the newest is a possible single outlier — the cluster's most accurate pick is kept
+   *     and the result is NOT settled (no early-accept) until a 2nd reading agrees with the newest (it
+   *     then wins) or the cluster ages past 10 s (the newest then wins — a real move still resolves
+   *     within 10 s). An UNCONFIRMED anchor (sparse one-vs-one scatter) never out-votes the newest;
    *   • else (sparse indoor readings): the NEWEST reading, even if 10–20 s old — nothing newer exists.
    * The CAP path uses `capResult`, which additionally allows a reading taken during that waiter's OWN wait.
    */
-  const select = (): { fix: PreciseFix; settled: boolean } | null => {
+  const select = (): { fix: PreciseFix; settled: boolean; jump: boolean } | null => {
     const now = Date.now();
     let newest: { fix: PreciseFix; at: number } | null = null;
     for (const r of readings) {
@@ -217,7 +220,7 @@ export function startPreciseWatch(opts: AcquirePreciseFixOptions = {}): PreciseW
     }
     if (!newest) return null;
     // sparse: only 10–20 s old readings → the newest.
-    if (now - newest.at > accuracyWindowMs) return { fix: newest.fix, settled: true };
+    if (now - newest.at > accuracyWindowMs) return { fix: newest.fix, settled: true, jump: false };
     const others = readings.filter((r) => r !== newest && now - r.at <= accuracyWindowMs);
     /** Most accurate of `anchor` and the `others` that agree with it. */
     const mostAccurateAgreeing = (anchor: { fix: PreciseFix; at: number }) => {
@@ -231,14 +234,22 @@ export function startPreciseWatch(opts: AcquirePreciseFixOptions = {}): PreciseW
     };
     // The newest is CORROBORATED when no other recent reading exists, or ≥ 1 agrees with it.
     if (others.length === 0 || others.some((r) => agrees(r.fix, newest!.fix))) {
-      return { fix: mostAccurateAgreeing(newest).fix, settled: true };
+      return { fix: mostAccurateAgreeing(newest).fix, settled: true, jump: false };
     }
-    // UNCORROBORATED JUMP: the newest disagrees with every other reading ≤ 10 s old. A single outlier
-    // must not win (nor early-accept) — keep the older cluster's pick (anchored on the most recent older
-    // reading), unsettled, until a second reading corroborates the jump or the cluster ages past 10 s.
+    // The newest disagrees with every other reading ≤ 10 s old. Anchor = the most recent older reading.
     let anchor = others[0];
     for (const r of others) if (r.at >= anchor.at) anchor = r;
-    return { fix: mostAccurateAgreeing(anchor).fix, settled: false };
+    // Only a CONFIRMED anchor (≥ 1 other reading ≤ 10 s old agrees with it) forms a cluster that can
+    // out-vote the newest. With sparse readings (one reading vs one reading) nothing confirms either
+    // side, so the old rule applies: the NEWEST wins and may early-accept — otherwise every scattered
+    // indoor reading would be an "unconfirmed jump", early-accept would never fire, and the cap would
+    // hand back the OLDER reading.
+    const anchorConfirmed = others.some((r) => r !== anchor && agrees(r.fix, anchor.fix));
+    if (!anchorConfirmed) return { fix: newest.fix, settled: true, jump: false };
+    // UNCORROBORATED JUMP against a CONFIRMED cluster: a single outlier must not win (nor early-accept) —
+    // keep the cluster's pick, unsettled, until a second reading corroborates the jump or the cluster
+    // ages past 10 s.
+    return { fix: mostAccurateAgreeing(anchor).fix, settled: false, jump: true };
   };
   const freshBest = (): PreciseFix | null => select()?.fix ?? null;
 
@@ -248,7 +259,9 @@ export function startPreciseWatch(opts: AcquirePreciseFixOptions = {}): PreciseW
    * previous shop) from being used — a reading taken DURING this waiter's own wait (the rep is standing
    * at the outlet taking the photo) is legitimate for it even when the cap (15 s) is longer than the
    * window. Order:
-   *   1. the fresh best (`freshBest` — ≤ freshnessMs, recency-aware selection);
+   *   1. the fresh best (`select` — ≤ freshnessMs, recency-aware selection); when that is the cluster's
+   *      pick against an uncorroborated jump, the newest reading taken during this wait instead if its
+   *      accuracy is no worse than the cluster pick;
    *   2. else the most RECENT reading taken during this wait, if still fresh (a newer, less accurate
    *      reading beats an aged-out precise one — same rule as onPos);
    *   3. else the most accurate reading taken during this wait (however old within the wait).
@@ -256,9 +269,16 @@ export function startPreciseWatch(opts: AcquirePreciseFixOptions = {}): PreciseW
    * ≤ freshnessMs (the default 5 s) steps 2–3 can never add anything → byte-identical to before.
    */
   const capResult = (w: Waiter): PreciseFix | null => {
-    const fresh = freshBest();
-    if (fresh) return fresh;
     const now = Date.now();
+    const s = select();
+    if (s) {
+      // At the cap on an unconfirmed-jump pick (the cluster's), prefer the newest reading taken during
+      // THIS wait when it is at least as accurate — the rep is at the outlet taking the photo now.
+      if (s.jump && w.waitLatest && now - w.waitLatest.at <= freshnessMs && w.waitLatest.fix.accuracy <= s.fix.accuracy) {
+        return w.waitLatest.fix;
+      }
+      return s.fix;
+    }
     if (w.waitLatest && now - w.waitLatest.at <= freshnessMs) return w.waitLatest.fix;
     return w.waitBest ? w.waitBest.fix : null;
   };
