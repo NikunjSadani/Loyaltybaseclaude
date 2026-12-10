@@ -359,8 +359,9 @@ export function defaultNode(type: NodeType, firstVar: string): PipelineNode {
 }
 
 /** A blank draft for create mode — seeds a single `value` input (bound later to the attachment KPI). */
-export function blankDraft(): RuleConfigDraft {
-  const today = new Date().toISOString().slice(0, 10);
+export function blankDraft(now: Date = new Date()): RuleConfigDraft {
+  // The business date (IST) — a UTC date would default to YESTERDAY between 00:00 and 05:30 IST.
+  const today = todayIstYmd(now);
   return {
     name: '',
     effectiveFrom: today,
@@ -472,12 +473,13 @@ export function copyRuleName(name: string | null | undefined): string {
 export function duplicateDraft(row: PointsRuleRow, now: Date = new Date()): RuleConfigDraft {
   const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
   const base = rowToDraft(row);
-  // A source version that has already ENDED (e.g. closed by a later version) must not hand its past end date to a
-  // new rule — the copy would be born expired. Its end date is cleared (open-ended); a live end date is kept.
+  // A source version that has already ENDED (e.g. closed by a later version) must not hand its past window to a new
+  // rule — the copy would be born expired (or start in the past). Its start defaults to the 1st of the CURRENT IST
+  // month and its end date is cleared (open-ended); a live source keeps its own dates.
   const ended = !!base.effectiveTo && base.effectiveTo < todayIstYmd(now);
   return {
     name: copyRuleName(row.name),
-    effectiveFrom: base.effectiveFrom,
+    effectiveFrom: ended ? `${todayIstYmd(now).slice(0, 7)}-01` : base.effectiveFrom,
     effectiveTo: ended ? null : base.effectiveTo ?? null,
     evaluationBasis: base.evaluationBasis,
     attachsTo: clone(base.attachsTo),
@@ -773,18 +775,47 @@ export function todayIstYmd(now: Date = new Date()): string {
 }
 
 /**
- * Default "Effective from" for "Edit as new version": the 1st of NEXT month (monthly) or the next FY-quarter start
- * (quarterly) — a month/quarter boundary, so the source version keeps the months already run — but never earlier than
- * the source version's own start (a scheduled source is then replaced, not split).
+ * Default "Effective from" for "Edit as new version" (2026-12-10 audit): the 1st of the CURRENT month in IST (monthly)
+ * or the current FY-quarter start (quarterly) — the month being worked on, so a new version created on 10 Dec defaults
+ * to 1 Dec and the source keeps every earlier month. Never silently skips a month:
+ *  - a source whose end date is already PAST defaults to the day after that end date when that is later (no gap);
+ *  - never earlier than the source version's own start (a scheduled source is then replaced, not split).
+ * The author may change it; the "Heads up" box shows exactly what publishing will do.
  */
-export function nextVersionStart(sourceFrom: string, quarterly: boolean, now: Date = new Date()): string {
-  const [y, m] = todayIstYmd(now).split('-').map(Number);
+export function nextVersionStart(
+  source: { effectiveFrom: string; effectiveTo?: string | null },
+  quarterly: boolean,
+  now: Date = new Date(),
+): string {
+  const today = todayIstYmd(now);
+  const [y, m] = today.split('-').map(Number);
   const mi = m - 1;
-  const next = quarterly
-    ? new Date(Date.UTC(y, mi - (mi % 3) + 3, 1)).toISOString().slice(0, 10)
-    : new Date(Date.UTC(y, mi + 1, 1)).toISOString().slice(0, 10);
-  const src = sourceFrom.slice(0, 10);
-  return src > next ? src : next;
+  let start = quarterly
+    ? new Date(Date.UTC(y, mi - (mi % 3), 1)).toISOString().slice(0, 10)
+    : `${today.slice(0, 7)}-01`;
+  const srcTo = source.effectiveTo ? source.effectiveTo.slice(0, 10) : null;
+  if (srcTo && srcTo < today) {
+    const after = addDaysYmd(srcTo, 1);
+    if (after > start) start = after;
+  }
+  const src = source.effectiveFrom.slice(0, 10);
+  return src > start ? src : start;
+}
+
+/**
+ * The rule's LATEST published version: the one with the latest Effective from (ties → highest version number). Not the
+ * highest version number — an older-numbered version can start later (e.g. a back-dated replacement).
+ */
+export function latestPublishedVersion<T extends VersionLike>(siblings: ReadonlyArray<T>): T | undefined {
+  return siblings
+    .filter((s) => s.status === 'published')
+    .slice()
+    .sort((a, b) => {
+      const fa = a.effectiveFrom.slice(0, 10);
+      const fb = b.effectiveFrom.slice(0, 10);
+      if (fa !== fb) return fa < fb ? 1 : -1;
+      return b.version - a.version;
+    })[0];
 }
 
 /**
@@ -817,24 +848,44 @@ function windowWords(from: string, to: string | null | undefined): string {
 
 type VersionLike = Pick<PointsRuleRow, 'id' | 'version' | 'status' | 'effectiveFrom' | 'effectiveTo'>;
 
+/** What publishing does to one prior published version (mirror of the server's SupersedeAction). */
+export type HandoverAction = { id: string; kind: 'close' | 'archive'; effectiveTo: string };
+
 /**
  * What publishing this draft will do to the rule's other PUBLISHED versions:
  *  - `notes`: plain-language hand-over (version N keeps its window / is replaced);
- *  - `refusals`: shapes the server will refuse (a gap after this version ends; a quarterly version starting mid-quarter).
+ *  - `refusals`: shapes the server will refuse (a gap after this version ends; a quarterly version starting mid-quarter);
+ *  - `actions`: the predicted close / archive of each prior (used to update the versions list right after publishing);
+ *  - `gaps`: days left with NO rule between the latest earlier version's end and this version's start (allowed, but
+ *    compute shows "No rule" for them — never silent).
  */
 export function versionHandover(
   draft: { id?: string; effectiveFrom: string; effectiveTo: string | null; quarterly: boolean },
   siblings: ReadonlyArray<VersionLike>,
-): { notes: string[]; refusals: string[] } {
+): { notes: string[]; refusals: string[]; actions: HandoverAction[]; gaps: string[] } {
   const notes: string[] = [];
   const refusals: string[] = [];
+  const actions: HandoverAction[] = [];
+  const gaps: string[] = [];
   const nf = draft.effectiveFrom?.slice(0, 10);
-  if (!nf) return { notes, refusals };
+  if (!nf) return { notes, refusals, actions, gaps };
   const nt = draft.effectiveTo ? draft.effectiveTo.slice(0, 10) : null;
   const priors = siblings
     .filter((s) => s.status === 'published' && s.id !== draft.id)
     .slice()
     .sort((a, b) => a.version - b.version);
+  // Uncovered days BEFORE this version: the latest-starting earlier version ends before the day before nf.
+  const earlier = latestPublishedVersion(priors.filter((p) => p.effectiveFrom.slice(0, 10) < nf));
+  const earlierTo = earlier?.effectiveTo ? earlier.effectiveTo.slice(0, 10) : null;
+  if (earlier && earlierTo && addDaysYmd(earlierTo, 1) < nf) {
+    const gapFrom = addDaysYmd(earlierTo, 1);
+    const gapTo = addDaysYmd(nf, -1);
+    gaps.push(
+      `Version ${earlier.version} ends ${longDayYmd(earlierTo)} and this version starts ${longDayYmd(nf)} — ` +
+        `${gapFrom === gapTo ? longDayYmd(gapFrom) : `${longDayYmd(gapFrom)} – ${longDayYmd(gapTo)}`} will have NO rule ` +
+        `(compute shows "No rule" for those dates). To cover them, set "Effective from" to ${longDayYmd(gapFrom)}.`,
+    );
+  }
   for (const p of priors) {
     const pf = p.effectiveFrom.slice(0, 10);
     const pt = p.effectiveTo ? p.effectiveTo.slice(0, 10) : null;
@@ -874,19 +925,41 @@ export function versionHandover(
         continue;
       }
       const closeTo = addDaysYmd(nf, -1);
+      actions.push({ id: p.id, kind: 'close', effectiveTo: closeTo });
       notes.push(
         `When you publish, version ${p.version} stays published for ${longDayYmd(pf)} – ${longDayYmd(closeTo)} ` +
           `(it keeps paying those dates, e.g. a recompute) and this version applies ${nt ? `${longDayYmd(nf)} – ${longDayYmd(nt)}` : `from ${longDayYmd(nf)}`}.`,
       );
     } else {
+      // Server: archived, effectiveTo set to the prior's own start day.
+      actions.push({ id: p.id, kind: 'archive', effectiveTo: pf });
       notes.push(
         `When you publish, this version replaces version ${p.version} (${versionWindowLabel(pf, pt)}) entirely — version ${p.version} will be archived, ` +
           `and any re-run of its months (including months already paid) will use THIS version.`,
       );
     }
   }
-  return { notes, refusals };
+  return { notes, refusals, actions, gaps };
 }
+
+/**
+ * The versions list as it stands right after a successful publish, predicted from the hand-over (this version published
+ * with the server's returned row; each prior closed to the day before or archived). Shown immediately; a refetch then
+ * replaces it with the server's truth.
+ */
+export function applyPublishedHandover<T extends VersionLike>(rows: ReadonlyArray<T>, published: T, actions: ReadonlyArray<HandoverAction>): T[] {
+  const byId = new Map(actions.map((a) => [a.id, a]));
+  const out = rows.map((r) => {
+    if (r.id === published.id) return { ...r, ...published };
+    const a = byId.get(r.id);
+    if (!a) return r;
+    return { ...r, effectiveTo: a.effectiveTo, status: a.kind === 'archive' ? 'archived' : r.status } as T;
+  });
+  return out.some((r) => r.id === published.id) ? out : [published, ...out];
+}
+
+/** Label for an ARCHIVED version in place of its date window — an archived version never pays. */
+export const ARCHIVED_PAYS_NOTHING = 'Archived — pays nothing';
 
 /**
  * Confirm text for archiving a PUBLISHED version: its dates will have NO rule afterwards, and the earlier version it
