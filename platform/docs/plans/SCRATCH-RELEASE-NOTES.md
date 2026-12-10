@@ -172,3 +172,11 @@ Pladis is not created there yet), so Deoleo and Bajaj behave exactly as before.
 - **One-screen Redeem** (`e5659eed`) — no database change. Redeem accepts the OTP with Submit (the old verify step still works). Outlet search works with or without the beats + ISR mapping switch.
 - **Fixed scratch PGlite specs** — `scratch-redeem-concurrency`, `scratch-reports`, `scratch-history` were stale since the 12-07 "no delivery status for sales" change; all scratch e2e specs now pass, so the required pre-release DB tests are green for this batch.
 - **Pladis go-live:** turn ON "Outlet beats + ISR mapping" (Pladis needs it for name + beat new outlets) together with "Hide the tier" if Pladis wants it.
+
+## 5. ⚠️ PLATFORM-WIDE: ZTMSE (zonal admin) phase 1 (`b555bb21`, owner-approved 2026-12-10; verified on staging 2026-12-10)
+
+- **Database (2 additive migrations):** `20261210100000_zonal_admin_role` (`ALTER TYPE "UserRole" ADD VALUE IF NOT EXISTS 'ZONAL_ADMIN'`), `20261210100100_sales_user_zone_znm` (nullable `sales_users."zoneZnmId"` + index + self-FK ON DELETE SET NULL). Both `SET lock_timeout`.
+- **Dormant on production until head office turns the ZTMSE level on** (Employee hierarchy → ZTMSE panel, scratch-card clients only). Deoleo/Bajaj: no panel, hierarchy reply unchanged, reports byte-identical.
+- **Checks after the release:** migrate job applied exactly these 2 (plus any others in the range); Deoleo admin + sales and a Bajaj partner open their usual screens; Deoleo's Employee hierarchy shows no ZTMSE panel; api logs show no ScratchOnly ERROR lines.
+- **Rollback:** redeploy the previous images; leave the migrations (old code ignores the new enum value and column; no ZONAL_ADMIN users exist until the panel creates one).
+- **Staging evidence (2026-12-10):** HO enabled the level + created a ZTMSE (NSM auto-set) and gave 6 cards; the ZTMSE gave 3 into the zone, was refused outside the zone and above its stock, took 1 back; every person's counts and the pool reconcile (0 mismatches); NSM Summary rows = NSM received; ZTMSE Summary = ZNM + own; card history + login history show the ZTMSE; redeem / approvals / admin / sales APIs refused; browser login lands on scratch Home and /admin redirects back; Deoleo/Bajaj unchanged.

@@ -189,7 +189,8 @@ function Home({ me, role, userName }: { me: ScratchMe | null; role: string; user
 
       <ul className="grid grid-cols-1 gap-3 sm:grid-cols-2" aria-label="Your screens" data-testid="home-tiles">
         {tiles.map((t, i) => {
-          const { title, description } = tileText(t.href, { sales, readOnly });
+          // A zonal admin (ZTMSE) only views Unclaimed links — never "send a new one" (resend is refused for them).
+          const { title, description } = tileText(t.href, { sales, readOnly: readOnly || !!me?.sales?.zonal });
           const primary = i === 0 && t.href === '/scratch/redeem';
           const Icon = t.icon;
           return (

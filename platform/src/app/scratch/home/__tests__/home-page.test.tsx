@@ -297,6 +297,13 @@ describe('/scratch/home — the zonal admin (ZTMSE)', () => {
     expect(hrefs).not.toContain('/scratch/redeem');
     expect(hrefs).not.toContain('/scratch/approvals');
   });
+  it('Unclaimed tile is view-only wording for a zonal admin (never "send a new one")', async () => {
+    userRef.current = { role: 'ZONAL_ADMIN', name: 'Tara' };
+    render(page({ status: 'ready', me: zonal(true) }));
+    await screen.findByTestId('home-zone');
+    expect(screen.queryByText(/send a new one/)).toBeNull();
+    expect(screen.getByText('Links the outlet has not scratched yet.')).toBeInTheDocument();
+  });
   it('zone not set: a loud alert to ask head office', async () => {
     userRef.current = { role: 'ZONAL_ADMIN', name: 'Tara' };
     render(page({ status: 'ready', me: zonal(false) }));
