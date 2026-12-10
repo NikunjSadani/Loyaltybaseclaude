@@ -736,6 +736,8 @@ export function VisibilityCaptureForm({
         type="button"
         onClick={handleSubmit}
         disabled={disabled}
+        // Geo-fence tenants only (undefined → no attribute → Deoleo's DOM byte-identical).
+        data-testid={preciseGps ? 'visibility-submit' : undefined}
         className="w-full py-3 rounded-xl text-sm font-bold transition-all
           disabled:opacity-40 disabled:cursor-not-allowed
           bg-[var(--brand-primary)] text-white hover:bg-[var(--brand-primary-dark)]

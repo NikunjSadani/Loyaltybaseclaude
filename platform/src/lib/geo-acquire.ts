@@ -4,7 +4,9 @@
  * `startPreciseWatch()` begins a high-accuracy `watchPosition` EARLY (e.g. when the rep reaches
  * the board-photo step / when the capture sheet opens) and keeps the recent readings in the
  * background, choosing the fix to use RECENCY-AWARE: the most accurate reading ≤
- * `GEO_ACQUIRE_ACCURACY_WINDOW_MS` (10 s) old that agrees with the newest one; else (sparse indoor
+ * `GEO_ACQUIRE_ACCURACY_WINDOW_MS` (10 s) old that agrees with the newest one (a single newest reading
+ * that disagrees with all the others is an uncorroborated jump: the older cluster's pick is kept and
+ * nothing early-accepts until a 2nd reading corroborates it); else (sparse indoor
  * readings) the newest reading up to `GEO_ACQUIRE_FRESHNESS_MS` (20 s) old. At capture time the caller
  * awaits `handle.acquire()`:
  *   • if the chosen fix is at or under `GEO_ACQUIRE_TARGET_ACCURACY_M` ALREADY → use it at once;
@@ -61,7 +63,8 @@ export const GEO_ACQUIRE_FRESHNESS_MS = 20000;
  * Accuracy-wins window (ms). Among readings at most this old, the most ACCURATE one is used (a
  * precise reading beats a slightly newer, vaguer one at the same spot). A reading older than this is
  * never preferred over a newer one, whatever its accuracy, and neither is a reading that disagrees
- * with the newest by more than their combined accuracy radii (the rep has moved). Capped at the
+ * with the newest by more than their combined accuracy radii (the rep has moved) — unless the newest is
+ * an uncorroborated jump (it disagrees with every other reading ≤ this old; see `select`). Capped at the
  * freshness window when a caller narrows that. FE-only.
  */
 export const GEO_ACQUIRE_ACCURACY_WINDOW_MS = 10000;
@@ -92,6 +95,20 @@ function distanceM(a: { lat: number; lng: number }, b: { lat: number; lng: numbe
   const dLng = rad(b.lng - a.lng);
   const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng / 2) ** 2;
   return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+/**
+ * Max accuracy radius (metres) a single reading contributes to the AGREEMENT check. Without it a vague
+ * cell/Wi-Fi fix (e.g. 1,500 m) would "agree" with every reading in town and let a stale precise fix win.
+ * Used only for agreement — never changes a reading's reported accuracy. FE-only.
+ */
+export const GEO_AGREEMENT_RADIUS_CAP_M = 100;
+
+/** Two readings AGREE (same spot) when their distance ≤ the sum of their accuracy radii (each capped). */
+function agrees(a: PreciseFix, b: PreciseFix): boolean {
+  const ra = Math.min(a.accuracy, GEO_AGREEMENT_RADIUS_CAP_M);
+  const rb = Math.min(b.accuracy, GEO_AGREEMENT_RADIUS_CAP_M);
+  return distanceM(a, b) <= ra + rb;
 }
 
 /** A live background GPS watch that keeps recent readings (recency-aware choice) and can be awaited + stopped. */
@@ -181,12 +198,17 @@ export function startPreciseWatch(opts: AcquirePreciseFixOptions = {}): PreciseW
    *   • only readings ≤ `freshnessMs` old count — an older one (the previous shop's) is never handed
    *     out; with none, null (the caller shows its clear retake / location message);
    *   • if any reading is ≤ `accuracyWindowMs` old: the most ACCURATE of those that agree with the
-   *     NEWEST reading (distance ≤ the sum of both accuracy radii) — the newest always qualifies, so a
-   *     precise reading from before the rep moved never beats a newer one from here;
+   *     NEWEST reading (distance ≤ the sum of both accuracy radii, each capped at
+   *     GEO_AGREEMENT_RADIUS_CAP_M) — the newest always qualifies, so a precise reading from before the
+   *     rep moved never beats a newer one from here;
+   *   • EXCEPT an uncorroborated jump: when the newest disagrees with EVERY other reading ≤ 10 s old, it
+   *     is a possible single outlier — the older cluster's most accurate pick is kept and the result is
+   *     NOT settled (no early-accept) until a 2nd reading agrees with the newest (it then wins) or the
+   *     cluster ages past 10 s (the newest then wins — a real move still resolves within 10 s);
    *   • else (sparse indoor readings): the NEWEST reading, even if 10–20 s old — nothing newer exists.
    * The CAP path uses `capResult`, which additionally allows a reading taken during that waiter's OWN wait.
    */
-  const freshBest = (): PreciseFix | null => {
+  const select = (): { fix: PreciseFix; settled: boolean } | null => {
     const now = Date.now();
     let newest: { fix: PreciseFix; at: number } | null = null;
     for (const r of readings) {
@@ -194,16 +216,31 @@ export function startPreciseWatch(opts: AcquirePreciseFixOptions = {}): PreciseW
       if (!newest || r.at >= newest.at) newest = r;
     }
     if (!newest) return null;
-    if (now - newest.at > accuracyWindowMs) return newest.fix; // sparse: only 10–20 s old readings
-    let pick = newest;
-    for (const r of readings) {
-      if (now - r.at > accuracyWindowMs) continue;
-      if (r.fix.accuracy >= pick.fix.accuracy) continue;
-      if (distanceM(r.fix, newest.fix) > r.fix.accuracy + newest.fix.accuracy) continue; // rep moved
-      pick = r;
+    // sparse: only 10–20 s old readings → the newest.
+    if (now - newest.at > accuracyWindowMs) return { fix: newest.fix, settled: true };
+    const others = readings.filter((r) => r !== newest && now - r.at <= accuracyWindowMs);
+    /** Most accurate of `anchor` and the `others` that agree with it. */
+    const mostAccurateAgreeing = (anchor: { fix: PreciseFix; at: number }) => {
+      let pick = anchor;
+      for (const r of others) {
+        if (r === anchor || r.fix.accuracy >= pick.fix.accuracy) continue;
+        if (!agrees(r.fix, anchor.fix)) continue; // rep moved
+        pick = r;
+      }
+      return pick;
+    };
+    // The newest is CORROBORATED when no other recent reading exists, or ≥ 1 agrees with it.
+    if (others.length === 0 || others.some((r) => agrees(r.fix, newest!.fix))) {
+      return { fix: mostAccurateAgreeing(newest).fix, settled: true };
     }
-    return pick.fix;
+    // UNCORROBORATED JUMP: the newest disagrees with every other reading ≤ 10 s old. A single outlier
+    // must not win (nor early-accept) — keep the older cluster's pick (anchored on the most recent older
+    // reading), unsettled, until a second reading corroborates the jump or the cluster ages past 10 s.
+    let anchor = others[0];
+    for (const r of others) if (r.at >= anchor.at) anchor = r;
+    return { fix: mostAccurateAgreeing(anchor).fix, settled: false };
   };
+  const freshBest = (): PreciseFix | null => select()?.fix ?? null;
 
   /**
    * What a waiter gets when ITS cap fires. A longer wait must never return LESS than a shorter one
@@ -226,10 +263,10 @@ export function startPreciseWatch(opts: AcquirePreciseFixOptions = {}): PreciseW
     return w.waitBest ? w.waitBest.fix : null;
   };
 
-  /** True when a fresh best fix exists AND is good enough to early-accept. */
+  /** True when a fresh best fix exists, is SETTLED (not an uncorroborated jump) AND is good enough to early-accept. */
   const freshGood = () => {
-    const f = freshBest();
-    return f !== null && f.accuracy <= targetAccuracyM;
+    const s = select();
+    return s !== null && s.settled && s.fix.accuracy <= targetAccuracyM; // never on an uncorroborated jump
   };
 
   const onPos = (pos: GeolocationPosition) => {
@@ -239,6 +276,9 @@ export function startPreciseWatch(opts: AcquirePreciseFixOptions = {}): PreciseW
     const ts = typeof pos.timestamp === 'number' && Number.isFinite(pos.timestamp) ? pos.timestamp : now;
     const takenAt = Math.min(ts, now);
     if (now - takenAt > freshnessMs) return; // a cached/old reading is useless — ignore it outright.
+    const { latitude, longitude, accuracy } = pos.coords;
+    // A malformed reading (NaN / Infinity / non-number) would poison every distance + accuracy comparison.
+    if (![latitude, longitude, accuracy].every((v) => typeof v === 'number' && Number.isFinite(v))) return;
     denied = false; // a position arrived → permission is (now) granted; clear any latch.
     const candidate: PreciseFix = {
       lat: pos.coords.latitude,

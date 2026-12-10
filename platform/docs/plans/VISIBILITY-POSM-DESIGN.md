@@ -628,7 +628,12 @@ window discarded valid at-the-outlet readings. Now:
   wins only among readings ≤ 10 s old that agree with the newest one (distance ≤ the two accuracy radii combined —
   otherwise the rep moved); a 10–20 s old reading is used only when nothing newer exists (sparse indoor readings) and
   never early-accepts over a newer one. So a precise reading from the previous shop never beats a newer local one.
-  FE-only: the api has no such constant (its `GEO_ACQUIRE_MAX_MS` /
+  Outlier guard (re-audit 2026-12-10): a SINGLE newest reading that disagrees with every other reading ≤ 10 s old is
+  an uncorroborated jump — the older cluster's most accurate reading is kept and nothing early-accepts until a 2nd
+  reading agrees with the jump (it then wins) or the cluster passes 10 s old (the newest then wins, so a real move
+  still resolves within 10 s). Each reading's radius in the agreement check is capped at 100 m
+  (`GEO_AGREEMENT_RADIUS_CAP_M`) so a 1,500 m cell fix does not "agree" with everything; readings with non-finite
+  lat / lng / accuracy are ignored. FE-only: the api has no such constant (its `GEO_ACQUIRE_MAX_MS` /
   `GEO_ACQUIRE_TARGET_ACCURACY_M` in `geo-fence.helper.ts` are documentation mirrors, never read); the server's own
   fix-age rule is `capturedAt` ≤ 60 min / ≤ 10 min future (`visibility-location.helper.ts`), unchanged.
 - The GPS field's manual **Capture location / Re-capture** and the **submit-time fill** (`ON_SUBMIT` /
