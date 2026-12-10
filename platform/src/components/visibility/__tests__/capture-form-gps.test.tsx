@@ -344,10 +344,10 @@ describe('CFG-CAP — location captures use the 15 s cap on geo-fence tenants', 
     let finishSubmit!: () => void;
     const onSubmit = vi.fn(() => new Promise<void>((r) => { finishSubmit = r; }));
     const onSubmitSchema: VisibilityFormSchema = { ...manual, captureGpsOnSubmit: true };
-    const { container } = render(
+    const { getByTestId } = render(
       <VisibilityCaptureForm schema={onSubmitSchema} onSubmit={onSubmit} preciseGps gpsWatch={w.gpsWatch} />,
     );
-    const submitBtn = () => { const all = container.querySelectorAll('button'); return all[all.length - 1] as HTMLButtonElement; };
+    const submitBtn = () => getByTestId('visibility-submit') as HTMLButtonElement;
     fireEvent.click(submitBtn());
     await waitFor(() => expect(submitBtn().textContent).toMatch(/getting location…/i));
     expect(submitBtn().textContent).not.toMatch(/submitting/i);
@@ -367,6 +367,7 @@ describe('CFG-CAP — location captures use the 15 s cap on geo-fence tenants', 
     const onSubmitSchema: VisibilityFormSchema = { ...manual, captureGpsOnSubmit: true };
     const { container } = render(<VisibilityCaptureForm schema={onSubmitSchema} onSubmit={onSubmit} />);
     const submitBtn = () => { const all = container.querySelectorAll('button'); return all[all.length - 1] as HTMLButtonElement; };
+    expect(submitBtn().hasAttribute('data-testid')).toBe(false); // Deoleo DOM unchanged (no test id)
     fireEvent.click(submitBtn());
     await waitFor(() => expect(submitBtn().textContent).toMatch(/submitting…/i));
     expect(submitBtn().textContent).not.toMatch(/getting location/i);

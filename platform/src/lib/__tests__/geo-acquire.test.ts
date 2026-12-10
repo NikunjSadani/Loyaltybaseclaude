@@ -17,6 +17,9 @@
  *          rejected — explicit timestamps + fake timers, no wall-clock sleeps
  * RC1–RC5: recency-aware choice — accuracy wins only among readings ≤ 10 s old that agree with the
  *          newest; an older (10–20 s) reading is used only when nothing newer exists
+ * OC1–OC4: outlier resistance — a single uncorroborated jump never wins/early-accepts while an older
+ *          agreeing cluster is ≤ 10 s old; a corroborated move wins; older-precise + newer-vague agree
+ * NF1: non-finite readings ignored · VG1–VG2: agreement radius capped at 100 m per reading
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -27,6 +30,7 @@ import {
   GEO_ACQUIRE_PHOTO_MAX_MS,
   GEO_ACQUIRE_TARGET_ACCURACY_M,
   GEO_ACQUIRE_FRESHNESS_MS,
+  GEO_AGREEMENT_RADIUS_CAP_M,
 } from '../geo-acquire';
 
 type SuccessCb = (p: GeolocationPosition) => void;
@@ -228,7 +232,7 @@ describe('acquirePreciseFix', () => {
       // The second call did NOT settle the first early.
       expect(settled).toEqual([]);
       vi.advanceTimersByTime(1000);
-      cb(makePos(GEO_ACQUIRE_TARGET_ACCURACY_M - 15, 13.1, 77.7)); // good fix → early-accept
+      cb(makePos(GEO_ACQUIRE_TARGET_ACCURACY_M - 15)); // good fix (same spot — agrees) → early-accept
       const [f1, f2] = await Promise.all([p1, p2]);
       expect(f1).not.toBeNull();
       expect(f1!.accuracy).toBe(GEO_ACQUIRE_TARGET_ACCURACY_M - 15);
@@ -641,13 +645,16 @@ describe('acquirePreciseFix', () => {
       handle.stop();
     });
 
-    it('RC3: rep moved within 10 s — a precise reading far from the newest is NOT preferred', async () => {
+    it('RC3: rep moved within 10 s — once a 2nd reading corroborates the move, a precise reading far from the newest is NOT preferred', async () => {
       let cb: SuccessCb = () => {};
       installWatch((success) => { cb = success; return 83; });
       const handle = startPreciseWatch();
       cb(makePos(8, A.lat, A.lng)); // t=0 at A
       await vi.advanceTimersByTimeAsync(5_000);
-      cb(makePos(60, B.lat, B.lng)); // t=5 s at B: 150 m > 8 + 60 → moved
+      cb(makePos(60, B.lat, B.lng)); // t=5 s at B: 150 m > 8 + 60 → disagrees, but uncorroborated
+      expect(handle.getBest()!.lat).toBe(A.lat); // a single jump does not win yet
+      await vi.advanceTimersByTimeAsync(1_000);
+      cb(makePos(60, B.lat, B.lng + 0.00002)); // t=6 s a 2nd reading at B → move corroborated
       expect(handle.getBest()!.lat).toBe(B.lat);
       expect(handle.getBest()!.accuracy).toBe(60);
       handle.stop();
@@ -673,6 +680,137 @@ describe('acquirePreciseFix', () => {
       (cached as { timestamp: number }).timestamp = Date.now() - 12_000; // precise, 12 s old, at A
       cb(cached);
       expect(handle.getBest()!.lat).toBe(B.lat);
+      handle.stop();
+    });
+
+    // ── Outlier resistance + agreement-radius cap + malformed readings (re-audit 2026-12-10) ─────
+    // ~250 m apart at lat 12.9: 0.00225° of latitude ≈ 250 m.
+    const C = { lat: 12.90225, lng: 77.5 };
+
+    it('OC1: 15 m cluster at A, then ONE 20 m reading 250 m away → cluster pick, no early-accept; the jump wins only once the cluster ages past 10 s', async () => {
+      let cb: SuccessCb = () => {};
+      installWatch((success) => { cb = success; return 91; });
+      const handle = startPreciseWatch();
+      cb(makePos(15, A.lat, A.lng)); // t=0
+      await vi.advanceTimersByTimeAsync(2_000);
+      cb(makePos(15, A.lat, A.lng + 0.00003)); // t=2 s, ~3 m away → cluster
+      await vi.advanceTimersByTimeAsync(2_000);
+      cb(makePos(20, C.lat, C.lng)); // t=4 s: 250 m > 15 + 20 → disagrees with the whole cluster
+      expect(handle.getBest()!.lat).toBe(A.lat);
+      let res: unknown = 'pending';
+      handle.acquire().then((f) => { res = f; });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(res).toBe('pending'); // neither the 15 m cluster nor the 20 m jump early-accepts
+      await vi.advanceTimersByTimeAsync(GEO_ACQUIRE_MAX_MS - 1);
+      expect(res).toBe('pending');
+      await vi.advanceTimersByTimeAsync(1); // t=9 s cap: cluster still ≤ 10 s old
+      expect((res as { lat: number; accuracy: number }).lat).toBe(A.lat);
+      expect((res as { accuracy: number }).accuracy).toBe(15);
+      await vi.advanceTimersByTimeAsync(3_500); // t=12.5 s: cluster 12.5 s / 10.5 s old → newest wins
+      expect(handle.getBest()!.lat).toBe(C.lat);
+      handle.stop();
+    });
+
+    it('OC2: corroborated move — two agreeing readings at the new spot → the new spot wins (and early-accepts)', async () => {
+      let cb: SuccessCb = () => {};
+      installWatch((success) => { cb = success; return 92; });
+      const handle = startPreciseWatch();
+      cb(makePos(15, A.lat, A.lng)); // t=0
+      await vi.advanceTimersByTimeAsync(2_000);
+      cb(makePos(15, A.lat, A.lng)); // t=2 s
+      await vi.advanceTimersByTimeAsync(2_000);
+      cb(makePos(20, C.lat, C.lng)); // t=4 s jump (uncorroborated)
+      let res: unknown = 'pending';
+      handle.acquire().then((f) => { res = f; });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(res).toBe('pending');
+      cb(makePos(20, C.lat, C.lng + 0.00003)); // t=5 s, ~3 m from the jump → corroborated
+      await vi.advanceTimersByTimeAsync(0);
+      expect((res as { lat: number }).lat).toBe(C.lat);
+      expect((res as { accuracy: number }).accuracy).toBe(20);
+      expect(handle.getBest()!.lat).toBe(C.lat);
+      handle.stop();
+    });
+
+    it('OC3: an OLDER precise reading that agrees with a NEWER vague one → the precise one early-accepts at once', async () => {
+      let cb: SuccessCb = () => {};
+      installWatch((success) => { cb = success; return 93; });
+      const handle = startPreciseWatch();
+      cb(makePos(10, A.lat, A.lng)); // t=0 precise
+      await vi.advanceTimersByTimeAsync(3_000);
+      cb(makePos(120, A.lat + 0.00027, A.lng)); // t=3 s, ~30 m away, vague (30 ≤ 10 + 100) → agrees
+      const fix = await handle.acquire({ maxMs: GEO_ACQUIRE_PHOTO_MAX_MS }); // no timer advance needed
+      expect(fix!.accuracy).toBe(10);
+      expect(fix!.lat).toBe(A.lat);
+      handle.stop();
+    });
+
+    it('OC4: a cached out-of-order reading < 10 s old that agrees with the newest wins (and early-accepts)', async () => {
+      let cb: SuccessCb = () => {};
+      installWatch((success) => { cb = success; return 94; });
+      const handle = startPreciseWatch();
+      let res: unknown = 'pending';
+      handle.acquire().then((f) => { res = f; });
+      cb(makePos(60, B.lat, B.lng)); // t=0 newest, too vague to accept
+      await vi.advanceTimersByTimeAsync(0);
+      expect(res).toBe('pending');
+      const cached = makePos(5, B.lat + 0.00009, B.lng); // ~10 m from the newest, precise
+      (cached as { timestamp: number }).timestamp = Date.now() - 5_000; // delivered late, taken 5 s ago
+      cb(cached);
+      await vi.advanceTimersByTimeAsync(0);
+      expect((res as { accuracy: number }).accuracy).toBe(5);
+      expect(handle.getBest()!.accuracy).toBe(5);
+      handle.stop();
+    });
+
+    it('NF1: readings with NaN / Infinity accuracy or coordinates are ignored outright', async () => {
+      let cb: SuccessCb = () => {};
+      installWatch((success) => { cb = success; return 95; });
+      const handle = startPreciseWatch();
+      cb(makePos(NaN, A.lat, A.lng));
+      cb(makePos(10, NaN, A.lng));
+      cb(makePos(10, A.lat, Infinity));
+      cb(makePos(Infinity, A.lat, A.lng));
+      expect(handle.getBest()).toBeNull();
+      cb(makePos(30, A.lat, A.lng)); // a valid reading
+      cb(makePos(NaN, C.lat, C.lng)); // a later malformed one does not displace / poison it
+      expect(handle.getBest()!.accuracy).toBe(30);
+      let res: unknown = 'pending';
+      handle.acquire().then((f) => { res = f; });
+      await vi.advanceTimersByTimeAsync(GEO_ACQUIRE_MAX_MS);
+      expect((res as { accuracy: number }).accuracy).toBe(30);
+      handle.stop();
+    });
+
+    it('VG1: a 1,500 m cell fix 250 m away does NOT "agree" with a stale precise fix (radius capped at 100 m) — no early-accept, and the precise fix is dropped once > 10 s old', async () => {
+      expect(GEO_AGREEMENT_RADIUS_CAP_M).toBe(100);
+      let cb: SuccessCb = () => {};
+      installWatch((success) => { cb = success; return 96; });
+      const handle = startPreciseWatch();
+      cb(makePos(8, A.lat, A.lng)); // t=0 precise at A
+      await vi.advanceTimersByTimeAsync(5_000);
+      cb(makePos(1500, C.lat, C.lng)); // t=5 s: uncapped 250 ≤ 8 + 1500 would "agree" → A would early-accept
+      let res: unknown = 'pending';
+      handle.acquire({ maxMs: GEO_ACQUIRE_PHOTO_MAX_MS }).then((f) => { res = f; });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(res).toBe('pending'); // capped: 250 > 8 + 100 → uncorroborated jump → no early-accept
+      await vi.advanceTimersByTimeAsync(6_000); // t=11 s: the precise A fix is 11 s old
+      expect(handle.getBest()!.accuracy).toBe(1500); // newest wins, A never wins beyond the 10 s window
+      await vi.advanceTimersByTimeAsync(GEO_ACQUIRE_PHOTO_MAX_MS);
+      expect((res as { accuracy: number }).accuracy).toBe(1500);
+      expect((res as { lat: number }).lat).toBe(C.lat);
+      handle.stop();
+    });
+
+    it('VG2: a 1,500 m fix NEAR the precise one (50 m) still agrees → the precise fix early-accepts', async () => {
+      let cb: SuccessCb = () => {};
+      installWatch((success) => { cb = success; return 97; });
+      const handle = startPreciseWatch();
+      cb(makePos(8, A.lat, A.lng)); // t=0
+      await vi.advanceTimersByTimeAsync(2_000);
+      cb(makePos(1500, A.lat + 0.00045, A.lng)); // t=2 s, ~50 m away (≤ 8 + 100)
+      const fix = await handle.acquire();
+      expect(fix!.accuracy).toBe(8);
       handle.stop();
     });
   });
