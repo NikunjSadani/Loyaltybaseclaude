@@ -1028,19 +1028,40 @@ function CaptureReview({
               In fence = the photo&apos;s location is within the outlet&apos;s allowed radius. Outside = it was taken too far away. Unverifiable = the phone couldn&apos;t confirm where the photo was taken.
             </p>
             <div className="space-y-2">
-              {/* A GPS field carries the capture's fence verdict/distance only when the server says it was the
-                  fenced fix (legacy single-GPS forms). Any other GPS field (a separate "Geo tag" on a form whose
-                  photos carry their own location) is informational: plain label, no verdict colour, and only its
-                  OWN distance — never the photos' verdict presented as this pin's. */}
+              {/* Each GPS pin shows its OWN distance. The capture's verdict dot goes only on the fenced fix
+                  (legacy single-GPS forms) — the verdict IS from that field. Any other GPS field (a separate "Geo
+                  tag" on a form whose photos carry their own location) is informational: plain label, no verdict
+                  colour. The STORED capture location can be a different fix from the fenced field (location-gate
+                  tenants store a representative fix: new tagged photo → submit-time fix → GPS field), so it gets
+                  its own "Capture location" pin whenever no pin already shows it. */}
               {detail.geo.map((g) => (g.usedForFence === false ? (
                 <GeoPin key={g.fieldId} geo={{ ...g, label: `${g.label} (not used for the geo-fence check)` }}
                   distanceMeters={g.ownDistanceMeters ?? null} geoFenceOk={null} informational />
               ) : (
-                <GeoPin key={g.fieldId} geo={g} distanceMeters={detail.geoFence.distanceMeters} geoFenceOk={detail.geoFence.geoFenceOk} />
+                <GeoPin key={g.fieldId} geo={g}
+                  distanceMeters={g.ownDistanceMeters !== undefined ? g.ownDistanceMeters : detail.geoFence.distanceMeters}
+                  geoFenceOk={detail.geoFence.geoFenceOk} />
               )))}
-              {!detail.geo.some((g) => g.usedForFence !== false) && detail.geoFence.captureLat != null && detail.geoFence.captureLng != null && (
-                <GeoPin geo={{ fieldId: 'submit', label: 'Capture location', value: { lat: detail.geoFence.captureLat, lng: detail.geoFence.captureLng, accuracy: detail.geoFence.captureAccuracy ?? undefined } }} distanceMeters={detail.geoFence.distanceMeters} geoFenceOk={detail.geoFence.geoFenceOk} />
-              )}
+              {(() => {
+                // The stored columns are Prisma Decimals → they arrive as JSON STRINGS ("12.95000000"); coerce.
+                const gf = detail.geoFence;
+                if (gf.captureLat == null || gf.captureLng == null) return null;
+                const captureLat = Number(gf.captureLat);
+                const captureLng = Number(gf.captureLng);
+                if (!Number.isFinite(captureLat) || !Number.isFinite(captureLng)) return null;
+                const captureAccuracy = gf.captureAccuracy != null && Number.isFinite(Number(gf.captureAccuracy)) ? Number(gf.captureAccuracy) : undefined;
+                const fenced = detail.geo.find((g) => g.usedForFence !== false);
+                const submitPin = { fieldId: 'submit', label: 'Capture location', value: { lat: captureLat, lng: captureLng, accuracy: captureAccuracy } };
+                // No fenced GPS field → the stored location carries the capture's verdict (as before).
+                if (!fenced) return <GeoPin geo={submitPin} distanceMeters={detail.geoFence.distanceMeters} geoFenceOk={detail.geoFence.geoFenceOk} />;
+                // The fenced field's pin already shows the stored location → nothing extra.
+                if (isGps(fenced.value) && sameFix(fenced.value, { lat: captureLat, lng: captureLng })) return null;
+                // A different fix was stored: show it with ITS distance, but no verdict dot (the verdict is the field's).
+                return (
+                  <GeoPin geo={{ ...submitPin, label: 'Capture location (saved with the capture; not used for the geo-fence check)' }}
+                    distanceMeters={detail.geoFence.distanceMeters} geoFenceOk={null} informational />
+                );
+              })()}
             </div>
           </Section>
 
@@ -1237,6 +1258,11 @@ function formatValue(v: unknown): string {
 
 function isGps(v: unknown): v is { lat: number; lng: number; accuracy?: number } {
   return !!v && typeof v === 'object' && typeof (v as { lat: unknown }).lat === 'number' && typeof (v as { lng: unknown }).lng === 'number';
+}
+
+/** Same fix within ~1 cm (the stored columns are decimals; the form value is the raw float). */
+function sameFix(a: { lat: number; lng: number }, b: { lat: number; lng: number }): boolean {
+  return Math.abs(a.lat - b.lat) < 1e-7 && Math.abs(a.lng - b.lng) < 1e-7;
 }
 
 function GeoPin({ geo, distanceMeters, geoFenceOk, informational = false }: { geo: VisibilityGeoRef; distanceMeters: number | null; geoFenceOk: boolean | null; informational?: boolean }) {

@@ -12,6 +12,7 @@ import {
   orderedFields,
   validateVisibilityValues,
   formCapturesLocation,
+  fenceLocationMayBeMissing,
   isResubmitCapture,
   isChangesRequested,
   hasRejectedPhoto,
@@ -86,6 +87,29 @@ describe('formCapturesLocation (M4 geo-fence cross-check)', () => {
   it('the flags only count on a CAMERA field', () => {
     const txt = { id: 't', type: 'TEXT', label: 'Note', required: false, order: 2, geotag: true, geoFenceRequired: true } as VisibilityFormField;
     expect(formCapturesLocation({ captureGpsOnSubmit: false, fields: [cam, txt] })).toBe(false);
+  });
+});
+
+describe('fenceLocationMayBeMissing (non-blocking builder warning)', () => {
+  const tagged: VisibilityFormField = { id: 'w1', type: 'CAMERA', label: 'W1', required: true, order: 0, geotag: true, geoFenceRequired: true };
+  const gps: VisibilityFormField = { id: 'g', type: 'GPS_POINT', label: 'Loc', required: false, order: 1 };
+  const cond = { fieldId: '__subProgram__', op: 'eq', value: 'Premium' } as VisibilityFormField['visibleWhen'];
+
+  it('true when every fence-required photo is optional or conditional and there is no GPS field', () => {
+    expect(fenceLocationMayBeMissing({ captureGpsOnSubmit: false, fields: [{ ...tagged, required: false }] })).toBe(true);
+    expect(fenceLocationMayBeMissing({ captureGpsOnSubmit: false, fields: [{ ...tagged, visibleWhen: cond }] })).toBe(true);
+    expect(fenceLocationMayBeMissing({ captureGpsOnSubmit: false, fields: [
+      { ...tagged, required: false }, { ...tagged, id: 'w2', visibleWhen: cond },
+    ] })).toBe(true);
+  });
+  it('false when one fence-required photo is required with no condition', () => {
+    expect(fenceLocationMayBeMissing({ captureGpsOnSubmit: false, fields: [tagged, { ...tagged, id: 'w2', required: false }] })).toBe(false);
+  });
+  it('false when a GPS field exists, when no photo is fence-required + geotagged, or for no schema', () => {
+    expect(fenceLocationMayBeMissing({ captureGpsOnSubmit: false, fields: [{ ...tagged, required: false }, gps] })).toBe(false);
+    expect(fenceLocationMayBeMissing({ captureGpsOnSubmit: false, fields: [{ ...tagged, required: false, geotag: false }] })).toBe(false);
+    expect(fenceLocationMayBeMissing({ captureGpsOnSubmit: false, fields: [] })).toBe(false);
+    expect(fenceLocationMayBeMissing(null)).toBe(false);
   });
 });
 
