@@ -198,7 +198,8 @@ describe('VisibilityReviewService', () => {
     ]);
     // Legacy single-GPS form (no fence-required photo): the GPS field IS the fenced fix.
     expect(res.capture.geo[0]).toEqual(expect.objectContaining({ fieldId: 'geo', usedForFence: true }));
-    expect(res.capture.geo[0]).not.toHaveProperty('ownDistanceMeters');
+    // Every GPS ref (the fenced one too) carries its OWN distance — see the gated-tenant case below.
+    expect(res.capture.geo[0]).toHaveProperty('ownDistanceMeters');
   });
 
   // ── Admin detail: GPS pins on a per-photo-fenced form (Geo tag fields are informational) ──
@@ -286,6 +287,57 @@ describe('VisibilityReviewService', () => {
       const res = await service.adminGetCapture(gifsy, 'cap1');
       expect(res.capture.geo).toEqual([]);
       expect(res.capture.geoFence).toEqual(expect.objectContaining({ captureLat: 12.9, captureLng: 77.5, geoFenceOk: true }));
+    });
+
+    it('legacy GPS form, location gate on, submit-time fix differs from the field: the fenced pin gets its OWN distance (not the stored one)', async () => {
+      // Location-gate tenants re-point the STORED location to firstRealFix (new tagged photo → submit-time
+      // captureGeo → GPS field), so captureLat/Lng + distanceMeters here describe the submit fix (~5.5 km away),
+      // while the verdict (geoFenceOk) came from the GPS field itself (~11 m away).
+      mockPrisma.client.findUnique.mockResolvedValue({ features: { requireLocation: true } });
+      mockPrisma.outlet.findFirst.mockResolvedValue({ partnerId: 'p1' });
+      mockPrisma.channelPartner.findFirst.mockResolvedValue({ kycSubmissions: [{ boardPhotoLat: 12.9, boardPhotoLng: 77.5 }] });
+      mockPrisma.visibilityCapture.findFirst.mockResolvedValue({
+        ...baseCapture({ photo: 'visibility-media/t1/x.jpg', geo: { lat: 12.9001, lng: 77.5, accuracy: 5 } }),
+        geoFenceOk: true, distanceMeters: 5559.75, captureLat: 12.95, captureLng: 77.5, captureAccuracy: 9,
+      });
+      mockPrisma.visibilityFormVersion.findUnique.mockResolvedValue({
+        formSchema: { captureGpsOnSubmit: true, fields: [
+          { id: 'photo', type: 'CAMERA', label: 'Shelf', required: true, order: 1 },
+          { id: 'geo', type: 'GPS_POINT', label: 'Location', required: true, order: 2 },
+        ] },
+      });
+      mockPrisma.visibilityImageHash.findMany.mockResolvedValue([]);
+
+      const res = await service.adminGetCapture(gifsy, 'cap1');
+      const [g] = res.capture.geo;
+      expect(g).toEqual(expect.objectContaining({ fieldId: 'geo', usedForFence: true }));
+      // ~0.0001° latitude ≈ 11 m — the FIELD's own distance, never the stored 5.5 km of the submit fix.
+      expect(g.ownDistanceMeters).toBeGreaterThan(10);
+      expect(g.ownDistanceMeters).toBeLessThan(12);
+      // The stored (different) location is still returned for the FE's separate "Capture location" pin.
+      expect(res.capture.geoFence).toEqual(expect.objectContaining({ captureLat: 12.95, captureLng: 77.5, distanceMeters: 5559.75 }));
+    });
+
+    it('a 0,0 "no location" GPS value is not a real fix → no own distance (fenced or informational)', async () => {
+      mockPrisma.client.findUnique.mockResolvedValue({ features: {} });
+      mockPrisma.outlet.findFirst.mockResolvedValue({ partnerId: 'p1' });
+      mockPrisma.channelPartner.findFirst.mockResolvedValue({ kycSubmissions: [{ boardPhotoLat: 12.9, boardPhotoLng: 77.5 }] });
+      mockPrisma.visibilityCapture.findFirst.mockResolvedValue(baseCapture({
+        photo: 'visibility-media/t1/x.jpg', a: { lat: 0, lng: 0 }, b: { lat: 0, lng: 0, accuracy: 5 },
+      }));
+      mockPrisma.visibilityFormVersion.findUnique.mockResolvedValue({
+        formSchema: { captureGpsOnSubmit: false, fields: [
+          { id: 'photo', type: 'CAMERA', label: 'Shelf', required: true, order: 1 },
+          { id: 'a', type: 'GPS_POINT', label: 'A', required: false, order: 2 },
+          { id: 'b', type: 'GPS_POINT', label: 'B', required: false, order: 3 },
+        ] },
+      });
+      mockPrisma.visibilityImageHash.findMany.mockResolvedValue([]);
+      const res = await service.adminGetCapture(gifsy, 'cap1');
+      expect(res.capture.geo).toEqual([
+        expect.objectContaining({ fieldId: 'a', usedForFence: true, ownDistanceMeters: null }),
+        expect.objectContaining({ fieldId: 'b', usedForFence: false, ownDistanceMeters: null }),
+      ]);
     });
   });
 

@@ -140,6 +140,21 @@ export function formCapturesLocation(schema: VisibilityFormSchema | null | undef
   return fields.some((f) => f.type === 'GPS_POINT');
 }
 
+/**
+ * True when the form's location comes ONLY from photos that may not be taken: it has at least one
+ * geotagged + fence-required CAMERA field, EVERY such photo is optional (not `required`) or
+ * conditionally shown (`visibleWhen`), and there is no GPS_POINT field to fall back on. A capture
+ * without those photos is saved with no location (flagged unverifiable when the geo-fence is on).
+ * The builder shows a NON-blocking warning for it (the admin may intend it).
+ */
+export function fenceLocationMayBeMissing(schema: VisibilityFormSchema | null | undefined): boolean {
+  if (!schema) return false;
+  const fields = schema.fields ?? [];
+  if (fields.some((f) => f.type === 'GPS_POINT')) return false;
+  const fenced = fields.filter((f) => f.type === 'CAMERA' && f.geotag === true && f.geoFenceRequired === true);
+  return fenced.length > 0 && fenced.every((f) => f.required !== true || f.visibleWhen != null);
+}
+
 /** A captured GPS fix (a GPS_POINT field's value). */
 export interface GpsCapture {
   lat: number;
@@ -886,13 +901,17 @@ export interface VisibilityGeoRef {
   label: string;
   value: unknown;
   /**
-   * Whether the capture-level fence verdict / distance describe THIS GPS field (legacy single-GPS
+   * Whether the capture-level fence VERDICT (geoFenceOk) describes THIS GPS field (legacy single-GPS
    * path: the form has no fence-required photo and this is its first GPS field). `false` = an
    * informational GPS field (e.g. a separate "Geo tag" on a per-photo-fenced form) — the reviewer
    * must not see the photos' verdict as this pin's. Absent (older API) = treated as used.
    */
   usedForFence?: boolean;
-  /** For an informational GPS field: its OWN distance (m) to the fence reference; null = not measurable. */
+  /**
+   * This GPS field's OWN distance (m) to the fence reference; null = not measurable. Sent for every
+   * GPS field (the fenced one too — the capture's STORED distance/location may describe a different
+   * fix on location-gate tenants). Absent (older API) = fall back to the capture-level distance.
+   */
   ownDistanceMeters?: number | null;
 }
 

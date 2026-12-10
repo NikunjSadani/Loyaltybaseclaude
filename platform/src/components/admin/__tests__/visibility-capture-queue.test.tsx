@@ -791,6 +791,38 @@ describe('VISQ — VisibilityCaptureQueue', () => {
     expect(screen.getByText(/35 m from the outlet/)).toBeInTheDocument();
   });
 
+  it('VISQ40: legacy GPS form, location gate on, stored submit-time fix differs from the field → field pin keeps the verdict with its OWN distance; the stored location gets its own pin', async () => {
+    getCapture.mockResolvedValue({ success: true, data: { capture: {
+      ...DETAIL,
+      geo: [{ fieldId: 'gps', label: 'Location', value: { lat: 19.1, lng: 72.8, accuracy: 6 }, usedForFence: true, ownDistanceMeters: 11 }],
+      // Stored representative fix = the submit-time captureGeo (Decimal columns arrive as JSON strings).
+      geoFence: { geoFenceOk: true, distanceMeters: '5559.75', captureLat: '19.15000000', captureLng: '72.80000000', captureAccuracy: '9.00' },
+    } } });
+    render(<VisibilityCaptureQueue />);
+    fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+    // The verdict IS the field's → its dot stays; the distance is the field's own, not the stored 5.6 km.
+    expect((await screen.findByTestId('geo-pin-dot-gps')).className).toMatch(/bg-green-500/);
+    expect(screen.getByText(/^11 m from the outlet/)).toBeInTheDocument();
+    // The different stored location renders separately, with its own distance and no verdict dot.
+    expect(screen.getByText('Capture location (saved with the capture; not used for the geo-fence check)')).toBeInTheDocument();
+    expect(screen.queryByTestId('geo-pin-dot-submit')).toBeNull();
+    expect(screen.getByText(/19\.150000, 72\.800000/)).toBeInTheDocument();
+    expect(screen.getByText(/5\.6 km from the outlet/)).toBeInTheDocument();
+  });
+
+  it('VISQ41: the fenced GPS field IS the stored location → one pin, its own distance, no extra capture-location pin', async () => {
+    getCapture.mockResolvedValue({ success: true, data: { capture: {
+      ...DETAIL,
+      geo: [{ fieldId: 'gps', label: 'Location', value: { lat: 19.1, lng: 72.8, accuracy: 12 }, usedForFence: true, ownDistanceMeters: 1200 }],
+      geoFence: { geoFenceOk: false, distanceMeters: '1200.00', captureLat: '19.10000000', captureLng: '72.80000000', captureAccuracy: '12.00' },
+    } } });
+    render(<VisibilityCaptureQueue />);
+    fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+    expect((await screen.findByTestId('geo-pin-dot-gps')).className).toMatch(/bg-red-500/);
+    expect(screen.getByText(/1\.2 km from the outlet/)).toBeInTheDocument();
+    expect(screen.queryByText(/^Capture location/)).toBeNull();
+  });
+
   it('VISQ29: Program / Sub-Program chip labels use the -700 shades (contrast)', async () => {
     getCapture.mockResolvedValue({ success: true, data: { capture: { ...DETAIL, ...PROG } } });
     render(<VisibilityCaptureQueue />);

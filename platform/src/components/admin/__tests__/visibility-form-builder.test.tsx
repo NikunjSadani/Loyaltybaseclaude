@@ -180,4 +180,51 @@ describe('VISFORM — VisibilityFormBuilder', () => {
     expect(await screen.findByTestId('geo-fence-no-gps-warning')).toBeInTheDocument();
     expect(await screen.findByRole('button', { name: /save form/i })).toBeDisabled();
   });
+
+  it('VISFORM9: every fence-required photo optional/conditional + no GPS field → NON-blocking "may have no location" warning; save allowed', async () => {
+    getConfig.mockResolvedValue({ success: true, data: { geoFence: { enabled: true, radiusMeters: 50 } } });
+    upsertForm.mockResolvedValue({ success: true, data: { version: 2 } });
+    getForm.mockResolvedValue({
+      success: true,
+      data: { id: 'f', clientId: 'c', version: 1, createdAt: '', updatedAt: '',
+        formSchema: { captureGpsOnSubmit: false, fields: [
+          { id: 'w1', type: 'CAMERA', label: 'Window 1', required: false, order: 0, geotag: true, geoFenceRequired: true },
+          { id: 'w2', type: 'CAMERA', label: 'Window 2', required: true, order: 1, geotag: true, geoFenceRequired: true,
+            visibleWhen: { fieldId: '__subProgram__', op: 'eq', value: 'Premium' } },
+        ] } },
+    });
+    render(<VisibilityFormBuilder />);
+
+    const warn = await screen.findByTestId('geo-location-may-be-missing-warning');
+    expect(warn).toHaveTextContent(/no location/i);
+    expect(warn).toHaveTextContent(/unverifiable/i);
+    expect(screen.queryByTestId('geo-fence-no-gps-warning')).not.toBeInTheDocument();
+    const saveBtn = screen.getByRole('button', { name: /save form/i });
+    expect(saveBtn).not.toBeDisabled();
+    fireEvent.click(saveBtn);
+    await waitFor(() => expect(upsertForm).toHaveBeenCalledTimes(1));
+  });
+
+  it('VISFORM10: one unconditional REQUIRED fence-required photo, or a GPS field → no "may have no location" warning', async () => {
+    getConfig.mockResolvedValue({ success: true, data: { geoFence: { enabled: true, radiusMeters: 50 } } });
+    for (const fields of [
+      [
+        { id: 'w1', type: 'CAMERA', label: 'Window 1', required: true, order: 0, geotag: true, geoFenceRequired: true },
+        { id: 'w2', type: 'CAMERA', label: 'Window 2', required: false, order: 1, geotag: true, geoFenceRequired: true },
+      ],
+      [
+        { id: 'w1', type: 'CAMERA', label: 'Window 1', required: false, order: 0, geotag: true, geoFenceRequired: true },
+        { id: 'g', type: 'GPS_POINT', label: 'Location', required: false, order: 1 },
+      ],
+    ]) {
+      getForm.mockResolvedValue({
+        success: true,
+        data: { id: 'f', clientId: 'c', version: 1, createdAt: '', updatedAt: '', formSchema: { captureGpsOnSubmit: false, fields } },
+      });
+      const { unmount } = render(<VisibilityFormBuilder />);
+      await screen.findByRole('button', { name: /save form/i });
+      expect(screen.queryByTestId('geo-location-may-be-missing-warning')).not.toBeInTheDocument();
+      unmount();
+    }
+  });
 });

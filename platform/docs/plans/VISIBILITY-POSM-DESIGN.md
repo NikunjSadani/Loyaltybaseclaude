@@ -789,11 +789,27 @@ or turn it off."
 **Review screen pins** (`adminGetCapture` → `capture.geo[]`, built from the capture's OWN `formVersion` snapshot, so
 captures taken on an older form version keep their Geo tag pins from stored values): each GPS ref now carries
 `usedForFence` — true only on the legacy path (no fence-required photo) for the FIRST `GPS_POINT` (the one
-`extractCaptureGeo` fences). Any other GPS field (e.g. a Geo tag on a per-photo-fenced form) is labelled
-"<label> (not used for the geo-fence check)", has no verdict dot, and shows only `ownDistanceMeters` — its OWN distance
-to the same fence reference the per-photo badges use (`fenceDistanceMeters`; none when not measurable). The
-"Capture location" pin (captureLat/Lng + capture verdict + distance — the photos' fix) shows whenever no GPS ref is the
-fenced fix. Per-photo badges unchanged. An older API response without `usedForFence` renders exactly as before.
+`extractCaptureGeo` fences) — and EVERY GPS ref (the fenced one too) carries `ownDistanceMeters`: its OWN distance to
+the same fence reference the per-photo badges use (`fenceDistanceMeters`; null when not measurable or when the value is
+not a real fix — `isRealFix`, so a 0,0 "no location" value never reads as thousands of km).
+- The **fenced** GPS pin keeps the capture's verdict dot (the verdict IS from that field) but shows its OWN distance.
+  The stored capture distance / captureLat/Lng can NOT be used for it: on location-gate tenants the stored location is
+  re-pointed to a representative fix (`firstRealFix`: a new tagged photo → the submit-time `captureGeo` → a GPS field),
+  which can be a different fix from the field — e.g. a GPS form with "Capture GPS on submit" where the submit-time fix
+  differs from the field's value.
+- Any **other** GPS field (e.g. a Geo tag on a per-photo-fenced form) is labelled "<label> (not used for the geo-fence
+  check)", has no verdict dot, and shows only its own distance.
+- The **"Capture location"** pin (stored captureLat/Lng + stored distance): with no fenced GPS ref it carries the capture
+  verdict as before (the photos' fix); with a fenced GPS ref whose value differs from the stored location it renders
+  as "Capture location (saved with the capture; not used for the geo-fence check)" — its own distance, no verdict dot;
+  when they are the same fix it is not repeated. The stored columns are Prisma Decimals and arrive as JSON strings —
+  the drawer coerces them with `Number()` (previously a string lat/lng rendered "no fix captured").
+Per-photo badges unchanged. An older API response without `usedForFence` / `ownDistanceMeters` renders as before.
+
+**Builder warning (non-blocking).** When every geotagged + fence-required photo is optional or conditionally shown
+(`visibleWhen`) and the form has no GPS field (`fenceLocationMayBeMissing`), the builder shows an amber
+"may have no location" warning: a capture submitted without those photos is saved with no location (flagged
+unverifiable when the geo-fence is on). Save stays allowed.
 
 **Consumers checked (no change needed):** submit fence (`visibility-capture.service.ts` per-photo path never reads a GPS
 field; captureLat/Lng = worst photo, or on location-gate tenants the first fresh photo fix), `visibility-location.helper.ts`
@@ -802,10 +818,15 @@ skipped, no wait), the sales capture sheet (`captureGeo` only), export `visibili
 capture-level location only), location-compliance report / digest / operations dashboard (captureLat/Lng + per-photo
 `geoFenceRequired`).
 
-**To do after release (Bajaj):** save a new Visibility form version without "Geo tag 1" / "Geo tag 2".
+**To do after release (Bajaj):** (1) in the Form builder turn OFF "Capture GPS on submit" first (it requires a GPS
+field — the builder refuses to save it without one), then (2) delete "Geo tag 1" / "Geo tag 2" and save the new form
+version, then (3) on staging open an OLD capture in the review drawer and verify its Geo tag pins still show (they come
+from that capture's own form-version snapshot — confirm the snapshot row is present).
 
 **Tests.** platform `visibility-types.test.ts` (formCapturesLocation: tagged+fenced counts, geotag-only / fence-only /
-non-CAMERA do not), `visibility-form-builder.test.tsx` VISFORM7/8, `visibility-config-editor.test.tsx` VISCFG4b,
-`visibility-capture-queue.test.tsx` VISQ37–39; api `visibility-review.service.spec.ts` (usedForFence / ownDistanceMeters,
+non-CAMERA do not; fenceLocationMayBeMissing), `visibility-form-builder.test.tsx` VISFORM7–10,
+`visibility-config-editor.test.tsx` VISCFG4b, `visibility-capture-queue.test.tsx` VISQ37–41 (VISQ40: fenced GPS field
+vs a different stored submit-time fix; VISQ41: same fix → one pin); api `visibility-review.service.spec.ts`
+(usedForFence / ownDistanceMeters incl. the fenced ref on a location-gate GPS form whose stored fix differs, 0,0 → null,
 snapshot version, two-GPS legacy form, no-GPS form), `visibility-capture.service.spec.ts` (zero-GPS form accepted on a
 non-gated tenant and on a location-gate tenant, stored fix = first photo), `visibility-form.helper.spec.ts`.

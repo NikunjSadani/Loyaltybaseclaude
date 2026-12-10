@@ -32,6 +32,7 @@ import {
   PhotoFencePolicy,
   PhotoFenceStatus,
 } from './geo-fence.helper';
+import { isRealFix } from '../common/location-gate.helper';
 import {
   AdminListCapturesQueryDto,
   VISIBILITY_REJECT_REASON_CODES,
@@ -797,19 +798,25 @@ export class VisibilityReviewService {
   /**
    * GPS_POINT values of the capture's OWN form snapshot (old form versions keep their pins).
    *
-   * `usedForFence` mirrors the capture service's path choice: the capture-level verdict / distance
-   * (geoFenceOk / distanceMeters) describe a GPS field ONLY on the legacy path — the form has no
-   * fence-required CAMERA field — and only the FIRST GPS_POINT (the one extractCaptureGeo fences).
-   * Any other GPS field (e.g. a separate "Geo tag" on a per-photo-fenced form) is informational:
-   * it gets `usedForFence: false` and its OWN distance to the same fence reference the per-photo
-   * badges use (null when the fence cannot measure it), so the reviewer never sees the photos'
-   * verdict presented as this pin's.
+   * `usedForFence` mirrors the capture service's path choice: the capture-level VERDICT (geoFenceOk)
+   * describes a GPS field ONLY on the legacy path — the form has no fence-required CAMERA field — and
+   * only the FIRST GPS_POINT (the one extractCaptureGeo fences). Any other GPS field (e.g. a separate
+   * "Geo tag" on a per-photo-fenced form) is informational (`usedForFence: false`), so the reviewer
+   * never sees the photos' verdict presented as this pin's.
+   *
+   * EVERY GPS ref — the fenced one included — carries `ownDistanceMeters`: its OWN distance to the
+   * same fence reference the per-photo badges use (null when the fence cannot measure it, or the
+   * value is not a real fix). The capture-level stored distance / captureLat/Lng can NOT be used for
+   * the fenced pin: on location-gate tenants the stored location is re-pointed to a representative
+   * fix (visibility-capture.service firstRealFix: a new tagged photo → the submit-time captureGeo →
+   * a GPS field), which can be a different fix from this field. The FE shows the stored location as
+   * a separate "Capture location" pin when it differs from the fenced field's value.
    */
   private extractGeo(
     formValues: Prisma.JsonValue | null,
     schema: VisibilityFormSchema | null,
     fencePolicy: PhotoFencePolicy,
-  ): Array<{ fieldId: string; label: string; value: unknown; usedForFence: boolean; ownDistanceMeters?: number | null }> {
+  ): Array<{ fieldId: string; label: string; value: unknown; usedForFence: boolean; ownDistanceMeters: number | null }> {
     if (!formValues || typeof formValues !== 'object' || !schema) return [];
     const vals = formValues as Record<string, unknown>;
     const fields = schema.fields ?? [];
@@ -819,16 +826,16 @@ export class VisibilityReviewService {
       .filter((f) => f.type === 'GPS_POINT' && vals[f.id] != null)
       .map((f) => {
         const value = vals[f.id];
-        if (f.id === fencedGpsId) return { fieldId: f.id, label: f.label, value, usedForFence: true };
         const pt = parseGpsPoint(value);
         let ownDistanceMeters: number | null = null;
-        if (pt) {
+        // A 0,0 / out-of-range "no location" value is not a fix → no distance (it would read as thousands of km).
+        if (pt && isRealFix(pt)) {
           const rawAcc = value && typeof value === 'object' ? (value as Record<string, unknown>).accuracy : undefined;
           const geo: GpsCapture = { lat: pt.lat, lng: pt.lng };
           if (typeof rawAcc === 'number' && Number.isFinite(rawAcc)) geo.accuracy = rawAcc;
           ownDistanceMeters = fenceDistanceMeters(geo, fencePolicy);
         }
-        return { fieldId: f.id, label: f.label, value, usedForFence: false, ownDistanceMeters };
+        return { fieldId: f.id, label: f.label, value, usedForFence: f.id === fencedGpsId, ownDistanceMeters };
       });
   }
 }
