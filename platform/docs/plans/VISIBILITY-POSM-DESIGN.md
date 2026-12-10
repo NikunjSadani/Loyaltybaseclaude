@@ -612,23 +612,32 @@ Detail: `LOCATION-GATE.md`.
 
 **Photo-GPS overlap — `fix/gps-photo-overlap` (`0003f706`; owner-approved platform-wide 2026-11-21; shipped in
 release/next → prod `13f5c555`):** concurrent precise-GPS acquires share ONE lookup (no early settle); TIMEOUT /
-POSITION_UNAVAILABLE are transient, PERMISSION_DENIED latches; a reading > 10 s old is never returned; a second photo
+POSITION_UNAVAILABLE are transient, PERMISSION_DENIED latches; a reading older than the freshness window
+(`GEO_ACQUIRE_FRESHNESS_MS`: 10 s then, 20 s from `fix/geo-freshness-20s` below) is never returned; a second photo
 waits only the first lookup's remaining time — no added wait. **Changed by `89ce4fe0` (prod `fb14bdf5`, 2026-12-08):**
 the visibility shutter's cap is 15 s (`GEO_ACQUIRE_PHOTO_MAX_MS`, precise-GPS tenants; other callers 5 s) and a reading
-taken during the caller's own wait is kept even if > 10 s old; hidden GPS fields never block submit
-(`LOCATION-GATE.md`).
+taken during the caller's own wait is kept even if older than the window (the cap fallback); hidden GPS fields never
+block submit (`LOCATION-GATE.md`).
 
 **Freshness 20 s + 15 s manual / submit-time fix — `fix/geo-freshness-20s` (owner-approved 2026-12-10; geo-fence
 tenants only; not yet on staging/prod):** reps' phones deliver GPS readings only intermittently indoors, so the 10 s
 window discarded valid at-the-outlet readings. Now:
 - `GEO_ACQUIRE_FRESHNESS_MS` = **20 s** (`platform/src/lib/geo-acquire.ts`; matches the live Kwality app). A reading
-  whose own timestamp is ≤ 20 s old is used; older is ignored / aged out. Walking pace moves a rep ≤ ~28 m in 20 s —
-  well inside the 200 m fence. FE-only: the api has no such constant (its `GEO_ACQUIRE_MAX_MS` /
+  whose own timestamp is ≤ 20 s old may be used; older is ignored / aged out. A rep can move a long way in 20 s (bike,
+  next shop), so the choice is **recency-aware** (`GEO_ACQUIRE_ACCURACY_WINDOW_MS` = 10 s): the most accurate reading
+  wins only among readings ≤ 10 s old that agree with the newest one (distance ≤ the two accuracy radii combined —
+  otherwise the rep moved); a 10–20 s old reading is used only when nothing newer exists (sparse indoor readings) and
+  never early-accepts over a newer one. So a precise reading from the previous shop never beats a newer local one.
+  FE-only: the api has no such constant (its `GEO_ACQUIRE_MAX_MS` /
   `GEO_ACQUIRE_TARGET_ACCURACY_M` in `geo-fence.helper.ts` are documentation mirrors, never read); the server's own
   fix-age rule is `capturedAt` ≤ 60 min / ≤ 10 min future (`visibility-location.helper.ts`), unchanged.
 - The GPS field's manual **Capture location / Re-capture** and the **submit-time fill** (`ON_SUBMIT` /
   `captureGpsOnSubmit`) wait up to **15 s** (`GEO_ACQUIRE_PHOTO_MAX_MS`) like the photo (were 5 s). With a 20 s window
-  the 15 s photo cap now sits inside the window, so the "reading taken during the wait" fallback rarely matters.
+  the 15 s photo cap now sits inside the window, so the cap fallback (a reading taken during the caller's own wait,
+  kept even if older than the window) rarely matters — it still applies to any caller whose window is narrower than
+  its cap. While waiting, the geo-fence **Re-capture** button is disabled + `aria-busy` with a spinner and "Getting
+  location…", and **Submit** reads "Getting location…" (not "Submitting…") during the submit-time fill. The capture
+  sheet is keyed by outlet (`sales/visibility/page.tsx`) so no form state carries across outlets.
 - A failed Re-capture with an earlier location stored says **"Couldn't refresh your location — your earlier location is
   kept."** (the earlier value stays); a failed first capture keeps "Could not get location. Please try again."
 - Gate = `preciseGps` (`features.outletMasterGeo`), NOT `requireLocation` — the location gate defaults ON for every

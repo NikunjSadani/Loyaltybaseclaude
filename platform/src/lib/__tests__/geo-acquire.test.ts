@@ -15,6 +15,8 @@
  *          mixed caps keep their own deadlines on one watch)
  * FR1–FR4: the 20 s freshness window (owner 2026-12-10): a reading 15 s old is accepted, 25 s old is
  *          rejected — explicit timestamps + fake timers, no wall-clock sleeps
+ * RC1–RC5: recency-aware choice — accuracy wins only among readings ≤ 10 s old that agree with the
+ *          newest; an older (10–20 s) reading is used only when nothing newer exists
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -600,6 +602,77 @@ describe('acquirePreciseFix', () => {
       expect((res as { lat: number }).lat).toBe(13.5);
       await vi.advanceTimersByTimeAsync(5_000); // now 25 s old
       expect(handle.getBest()).toBeNull();
+      handle.stop();
+    });
+
+    // ── Recency-aware choice inside the 20 s window (audit 2026-12-10) ──────────────────
+    // ~150 m apart at lat 12.9: 0.00135° of latitude ≈ 150 m.
+    const A = { lat: 12.9, lng: 77.5 };
+    const B = { lat: 12.90135, lng: 77.5 };
+
+    it('RC1: precise 8 m at shop A, then 15 s later a 60 m reading 150 m away at B → acquire returns B (A never wins)', async () => {
+      let cb: SuccessCb = () => {};
+      installWatch((success) => { cb = success; return 81; });
+      const handle = startPreciseWatch();
+      cb(makePos(8, A.lat, A.lng)); // t=0 at shop A
+      await vi.advanceTimersByTimeAsync(15_000);
+      cb(makePos(60, B.lat, B.lng)); // t=15 s at shop B; A is 15 s old (inside 20 s, outside 10 s)
+      expect(handle.getBest()!.lat).toBe(B.lat);
+      let res: unknown = 'pending';
+      handle.acquire({ maxMs: GEO_ACQUIRE_PHOTO_MAX_MS }).then((f) => { res = f; });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(res).toBe('pending'); // the 8 m A reading does NOT early-accept — a newer reading exists
+      await vi.advanceTimersByTimeAsync(GEO_ACQUIRE_PHOTO_MAX_MS);
+      expect((res as { lat: number; accuracy: number }).lat).toBe(B.lat);
+      expect((res as { accuracy: number }).accuracy).toBe(60);
+      handle.stop();
+    });
+
+    it('RC2: same-spot readings — after the precise one passes 10 s old, a newer vaguer one is used', async () => {
+      let cb: SuccessCb = () => {};
+      installWatch((success) => { cb = success; return 82; });
+      const handle = startPreciseWatch();
+      cb(makePos(8, A.lat, A.lng)); // t=0
+      await vi.advanceTimersByTimeAsync(3_000);
+      cb(makePos(30, A.lat, A.lng + 0.00005)); // t=3 s, ~5 m away (same spot), less accurate
+      expect(handle.getBest()!.accuracy).toBe(8); // both ≤ 10 s old → accuracy wins
+      await vi.advanceTimersByTimeAsync(8_000); // t=11 s: 8 m reading is 11 s old, 30 m is 8 s old
+      expect(handle.getBest()!.accuracy).toBe(30); // the newer reading wins
+      handle.stop();
+    });
+
+    it('RC3: rep moved within 10 s — a precise reading far from the newest is NOT preferred', async () => {
+      let cb: SuccessCb = () => {};
+      installWatch((success) => { cb = success; return 83; });
+      const handle = startPreciseWatch();
+      cb(makePos(8, A.lat, A.lng)); // t=0 at A
+      await vi.advanceTimersByTimeAsync(5_000);
+      cb(makePos(60, B.lat, B.lng)); // t=5 s at B: 150 m > 8 + 60 → moved
+      expect(handle.getBest()!.lat).toBe(B.lat);
+      expect(handle.getBest()!.accuracy).toBe(60);
+      handle.stop();
+    });
+
+    it('RC4: sparse indoors — a single 15 s old reading with nothing newer is still used (early-accept)', async () => {
+      let cb: SuccessCb = () => {};
+      installWatch((success) => { cb = success; return 84; });
+      const handle = startPreciseWatch();
+      cb(makePos(GEO_ACQUIRE_TARGET_ACCURACY_M - 20, A.lat, A.lng)); // t=0
+      await vi.advanceTimersByTimeAsync(15_000); // nothing newer arrives
+      expect(handle.getBest()!.lat).toBe(A.lat);
+      await expect(handle.acquire({ maxMs: GEO_ACQUIRE_PHOTO_MAX_MS })).resolves.toMatchObject({ lat: A.lat });
+      handle.stop();
+    });
+
+    it('RC5: an out-of-order cached reading older than the current newest never displaces it once > 10 s old', async () => {
+      let cb: SuccessCb = () => {};
+      installWatch((success) => { cb = success; return 85; });
+      const handle = startPreciseWatch();
+      cb(makePos(60, B.lat, B.lng)); // t=0 newest at B
+      const cached = makePos(5, A.lat, A.lng);
+      (cached as { timestamp: number }).timestamp = Date.now() - 12_000; // precise, 12 s old, at A
+      cb(cached);
+      expect(handle.getBest()!.lat).toBe(B.lat);
       handle.stop();
     });
   });

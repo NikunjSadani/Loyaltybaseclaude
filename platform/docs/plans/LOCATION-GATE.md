@@ -21,11 +21,15 @@ Superseded: the 403 "only for switch-on programmes" (audit #4 of 2026-11-19). Ol
   the outlet (mirrors the server's `visibility-location.helper`). A hidden Privilege-only "Geo Tag 2" no longer blocks a
   non-Privilege Bajaj outlet; no fix is requested when every visible GPS field is already filled.
 - **Photo shutter waits up to 15 s** (`GEO_ACQUIRE_PHOTO_MAX_MS`) on precise-GPS tenants; every other caller keeps 5 s.
-  Waiters are grouped per cap; at the cap a reading taken during the caller's own wait is kept even if > 10 s old (a
-  longer wait never returns less than a shorter one); readings from before the wait are still rejected.
+  Waiters are grouped per cap; at the cap a reading taken during the caller's own wait is kept even if older than the
+  freshness window (the cap fallback — a longer wait never returns less than a shorter one); readings from before the
+  wait that are older than the window are still rejected.
 - **`fix/geo-freshness-20s` (owner-approved 2026-12-10, geo-fence tenants only, not yet shipped):** freshness window
-  10 s → 20 s; the GPS field's manual Capture / Re-capture and the submit-time fill also wait up to 15 s; a failed
-  Re-capture says the earlier location is kept. → `VISIBILITY-POSM-DESIGN.md` "Freshness 20 s".
+  10 s → 20 s, with a recency-aware choice: accuracy wins only among readings ≤ 10 s old that agree with the newest; a
+  10–20 s old reading is used only when nothing newer exists. With the 20 s window the 15 s cap sits inside it, so the
+  cap fallback above rarely applies. The GPS field's manual Capture / Re-capture and the submit-time fill also wait up
+  to 15 s (busy Re-capture button; Submit reads "Getting location…"); a failed Re-capture says the earlier location is
+  kept. → `VISIBILITY-POSM-DESIGN.md` "Freshness 20 s".
 
 ## Default ON (2026-11-21, `feat/require-location-default`)
 
