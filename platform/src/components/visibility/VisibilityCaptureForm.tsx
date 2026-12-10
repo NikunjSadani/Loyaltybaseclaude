@@ -28,8 +28,9 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
-  AlertCircle, Camera, CheckCircle, Loader2, MapPin,
+  AlertCircle, Camera, CheckCircle, Loader2, MapPin, MinusCircle,
 } from 'lucide-react';
 import { mediaViewUrl, visibilityApi } from '@/lib/visibility';
 import { CameraCapture } from '@/components/ui/camera-capture';
@@ -53,7 +54,9 @@ import { acquirePreciseFix, GEO_ACQUIRE_PHOTO_MAX_MS, type PreciseWatchHandle } 
 import { distanceFromOutletLabel } from '@/lib/geo-distance';
 import type { GuideResolution } from '@/lib/visibility-guide-types';
 import { GuidePhotoBox } from '@/components/visibility/GuideExpectation';
-import { LastPhotoRow, lastPhotoAlt, type LastPhotosState } from '@/components/visibility/RecapturePhotos';
+import {
+  LastPhotoRow, LastPhotosNotice, lastPhotoAlt, lastPhotoFor, type LastPhotosState,
+} from '@/components/visibility/RecapturePhotos';
 import { SalesPhotoLightbox } from '@/components/visibility/SalesPhotoViewer';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -364,11 +367,20 @@ export function VisibilityCaptureForm({
 }: VisibilityCaptureFormProps) {
   // Full-screen viewer over the last capture's photos (partial re-capture thumbnails); index into its photo list.
   const [viewer, setViewer] = useState<number | null>(null);
+  // The viewer's header uses the CURRENT form's label for each field (the row's label), falling back to the stored one.
+  const viewerPhotos = useMemo(() => {
+    if (lastPhotos?.kind !== 'ready') return null;
+    const labels = new Map((schema?.fields ?? []).map((f) => [f.id, f.label]));
+    return lastPhotos.data.photos.map((p) => {
+      const label = labels.get(p.fieldId)?.trim();
+      return label ? { ...p, label } : p;
+    });
+  }, [lastPhotos, schema]);
   const openLastPhoto = useCallback((fieldId: string) => {
-    if (lastPhotos?.kind !== 'ready') return;
-    const i = lastPhotos.data.photos.findIndex((p) => p.fieldId === fieldId);
+    if (!viewerPhotos) return;
+    const i = viewerPhotos.findIndex((p) => p.fieldId === fieldId);
     if (i >= 0) setViewer(i);
-  }, [lastPhotos]);
+  }, [viewerPhotos]);
   const [values, setValues] = useState<Record<string, unknown>>(() => ({ ...(initialValues ?? {}) }));
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<string[]>([]);
@@ -627,6 +639,8 @@ export function VisibilityCaptureForm({
           </p>
         </div>
       )}
+      {/* The last-photos list status, ONCE above the rows (one live region; a failure's message + at most one Retry). */}
+      {partial && lastPhotos && <LastPhotosNotice state={lastPhotos} />}
 
       {fields.map((field) => {
         if (!isFieldVisible(field, evalValues)) return null;
@@ -753,16 +767,20 @@ export function VisibilityCaptureForm({
         </div>
       )}
 
-      {viewer !== null && lastPhotos?.kind === 'ready' && (
-        <SalesPhotoLightbox
-          photos={lastPhotos.data.photos}
-          index={viewer}
-          onIndexChange={setViewer}
-          onClose={() => setViewer(null)}
-          windowClosed={lastPhotos.data.windowClosed}
-          captureReason={lastPhotos.data.captureReason}
-        />
-      )}
+      {/* Portalled to <body> (like GuideImageViewer): the form sits inside the sheet's `hidden={locationGate.blocking}`
+          area, and a viewer hidden there would keep the body scroll lock + focus trap with nothing on screen. */}
+      {viewer !== null && viewerPhotos && typeof document !== 'undefined' &&
+        createPortal(
+          <SalesPhotoLightbox
+            photos={viewerPhotos}
+            index={viewer}
+            onIndexChange={setViewer}
+            onClose={() => setViewer(null)}
+            windowClosed={lastPhotos?.kind === 'ready' ? lastPhotos.data.windowClosed : false}
+            captureReason={lastPhotos?.kind === 'ready' ? lastPhotos.data.captureReason : null}
+          />,
+          document.body,
+        )}
     </div>
   );
 }
@@ -1189,7 +1207,14 @@ function CarriedForwardPhoto({
   onOpen: (fieldId: string) => void;
 }) {
   const approved = review?.status === 'APPROVED';
-  const text = (
+  // Once the last photos are known, a field with no photo on record must not claim a photo was "kept".
+  const notInLast = lastPhotos?.kind === 'ready' && !lastPhotoFor(lastPhotos, field.id);
+  const text = notInLast ? (
+    <span className="flex items-start gap-1.5 text-xs text-gray-600 font-medium">
+      <MinusCircle className="h-3.5 w-3.5 shrink-0 mt-px text-gray-400" aria-hidden />
+      Not in your last submission
+    </span>
+  ) : (
     <span className="flex items-start gap-1.5 text-xs text-gray-600 font-medium">
       <CheckCircle className={`h-3.5 w-3.5 shrink-0 mt-px ${approved ? 'text-green-500' : 'text-gray-400'}`} />
       {approved ? 'Approved — kept from your last submission' : 'Kept from your last submission'}

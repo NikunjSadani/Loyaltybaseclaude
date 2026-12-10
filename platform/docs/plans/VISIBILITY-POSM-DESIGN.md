@@ -709,30 +709,59 @@ empty camera box — the rep could not tell which POSM was approved or what was 
 **What the rep sees now (every client, no flag; reviewer side unchanged).**
 - **Kept photo:** the approved photo itself as a 64 px thumbnail beside the same "Approved — kept from your last
   submission" words. Tap → the shared full-screen viewer (`SalesPhotoLightbox`, swipe / arrows between the capture's
-  photos, status badge, reason, "Taken by").
+  photos, status badge, reason, "Taken by"). The viewer header shows the CURRENT form's label for each field (the same
+  label as the row), falling back to the stored label.
 - **Each flagged photo:** under its red "Flagged for re-capture · <reason>" banner, a small **"Your last photo"**
   thumbnail (tap to enlarge), then the camera as before. Several flagged photos → one row each.
-- **States (never block capture):** loading → a fixed 64 × 64 placeholder (no layout jump; the sheet still shows the
-  form only once the guide settles); the photo list failed / offline → "Couldn't load photo · Retry" (Retry re-fetches);
-  one image failed → the same line for that row (Retry reloads with a cache-buster); an older capture with no photo for
-  that field → "No photo on record". Alt text: "Approved photo 2" / "Your last photo 3" (label "Photo N"), otherwise
-  "Approved photo: <label>"; thumbnails are buttons named "<alt> — tap to enlarge".
+- **States (never block capture):**
+  - loading → a fixed 64 × 64 placeholder per row (no layout jump; the sheet still shows the form only once the guide
+    settles) + ONE screen-reader live region for the whole list ("Loading your last photos…"), never one per row;
+  - the list was **refused** (a 4xx — e.g. the capture is no longer re-capturable) → the server's message shown ONCE,
+    plainly, above the photo rows; **no Retry** (retrying cannot change the answer); rows keep their fixed box;
+  - the list **failed** (offline / 5xx / 408 / 429 / a cut-off reply) → "Couldn't load your last photos" ONCE above
+    the rows with ONE **Retry** for the whole list (one refetch per tap);
+  - one image failed → that row alone says "Couldn't load photo · Retry" (reloads that image with a cache-buster);
+  - the capture holds no photo for a field → "No photo on record" in the row, and a carried-forward field then reads
+    **"Not in your last submission"** (never "kept"); "Approved — kept from your last submission" only where a photo
+    exists (or while the list is still loading / failed, when it is unknown).
+- Alt text: "Approved photo 2" / "Your last photo 3" (label "Photo N"), otherwise "Approved photo: <label>"; thumbnails
+  are buttons named "<alt> — tap to enlarge" (the visual "Tap to enlarge" hint is `aria-hidden`), `loading="lazy"` +
+  `decoding="async"`. The media stream's `Cache-Control: no-store` is deliberate (the Cloudflare edge-cache leak) and is
+  NOT relaxed for these thumbnails.
+- The viewer is portalled to `<body>` (like `GuideImageViewer`): the form sits inside the sheet's
+  `hidden={locationGate.blocking}` area, and a viewer inside it could vanish while still holding the body scroll lock and
+  focus trap.
 - Only the partial re-capture loads photos; a whole-capture REJECTED re-shoot and a fresh capture make no photo request.
+  A late answer for an earlier capture id / attempt is dropped.
 
-**API (minimal extension, same endpoint — no new path).** `GET /v1/visibility/sales/captures/:captureId/photos`
-already returns the CURRENT version's photos per `fieldId` (the flagged photo is still on the current version, status
-`needs_retake`; kept ones `approved`). New grant — the **re-capture right** (`mayRecapture`), mirroring
-`resubmitCapture`'s gate exactly: the capture is `REJECTED` / `CHANGES_REQUESTED`, in the CURRENT window, the caller's
-level is in `allowedSalesLevels`, and its outlet is in the caller's team. It applies on every client (with or without
-`salesPhotoViewLevels`). Everything else is unchanged: on a client without the photo view, anything other than the
-re-capture right → 403 (the "own submitter" A3 rule stays a photo-view-client rule); the month check, tenant-pinned
-lookup (404) and the photo-view rules are as before. The media stream (`GET captures/media`) on photo-view clients
-accepts the same re-capture right for a key on that capture's current version (its row read now also selects
-`status` + `windowKey`); on clients without the setting the stream is unchanged.
+**Access rule (owner 2026-12-10): anyone who may resubmit the capture may see its photos** — on every client, including
+clients with `salesPhotoViewLevels`. `GET /v1/visibility/sales/captures/:captureId/photos` (same endpoint, no new path)
+returns the CURRENT version's photos per `fieldId` (the flagged photo is still on the current version, status
+`needs_retake`; kept ones `approved`). The **re-capture right** (`mayRecapture`) mirrors `resubmitCapture`'s WHOLE gate
+and returns false rather than throwing: Visibility on, a sales caller, the capture is `REJECTED` / `CHANGES_REQUESTED`,
+in the CURRENT window, the caller's level is in `allowedSalesLevels`, the tenant is in **photo-approval mode**, the outlet
+is in the caller's team AND **still in visibility scope** (`isOutletInScope` — the same `visibilityUniverseWhere` rule as
+`loadInScopeOutlet`: a deleted / deactivated / not-interested / parked / out-of-scope-type outlet grants nothing). Checks
+run cheap-first: status → level → window (in memory), then the team reach, then mode + outlet scope — reach and scope are
+loaded lazily, only when the earlier checks pass.
+- **Clients WITHOUT `salesPhotoViewLevels`:** the re-capture right is the ONLY way in. Anything else → 403 "Your role
+  cannot view visibility photos." — and an unknown / other-tenant capture id gets the SAME 403 (no existence probe).
+  The "own submitter" A3 rule stays a photo-view-client rule.
+- **Photo-view clients:** unchanged otherwise — unknown capture → 404, another month → 403 "Only this month's visibility
+  photos can be viewed." (checked first), then the submitter (A3), OR the re-capture right, OR a listed level (else 403
+  "Your role cannot view visibility photos.") with the outlet in the caller's team (else 403 "This outlet is not within
+  your team.").
+- **Media stream** (`GET captures/media`): on photo-view clients it accepts the same re-capture right for a key on that
+  capture's current version (its row read selects `status` + `windowKey`); team reach and the (mode + outlet-scope)
+  result are cached per (tenant, user) / (tenant, outlet) for 60 s. On clients without the setting the stream is a
+  no-op, exactly as before.
 
 **Tests.** `api/src/visibility/visibility-sales-photos.spec.ts` (re-capture right: OFF-tenant grant, REJECTED too,
-SUBMITTED/APPROVED refused, capture level / team / current window required, submitter alone not enough on OFF clients,
-photo-view client with an unlisted level, tenant-pinned 404; media stream grant + each missing condition).
-`platform/src/components/visibility/__tests__/recapture-photos.test.tsx` (thumbnails, alt text, viewer, loading /
-failed / image-failed / no-photo states, several flagged photos, hook) and `capture-sheet.test.tsx` VCS-P (requests
-only on the partial re-capture, failure never blocks submit).
+SUBMITTED/APPROVED refused, capture level / team / current window / photo-approval mode / outlet in scope (deactivated,
+empty scope) required, submitter alone not enough on OFF clients, OFF-tenant unknown id = the same 403 as denied,
+photo-view client with an unlisted level, photo-view 404; every refusal asserted by its message; cheap checks skip the
+reach / scope reads; media stream grant + each missing condition + caching + still a no-op on OFF tenants).
+`platform/src/components/visibility/__tests__/recapture-photos.test.tsx` (thumbnails, alt text, lazy/async, viewer
+current label + portal, one live region, 4xx message once without Retry, 5xx one Retry refetching once, image-failed,
+"No photo on record" / "Not in your last submission", stale answer dropped, hook) and `capture-sheet.test.tsx` VCS-P
+(requests only on the partial re-capture, failure never blocks submit).

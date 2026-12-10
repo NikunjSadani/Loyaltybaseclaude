@@ -325,7 +325,7 @@ describe('Sales photo view (salesPhotoViewLevels)', () => {
 
     it('level not listed → 403', async () => {
       mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: { ...ON, salesPhotoViewLevels: ['XSR'] } });
-      await expect(service.getSalesCapturePhotos(user, 'cap1')).rejects.toThrow(ForbiddenException);
+      await expect(service.getSalesCapturePhotos(user, 'cap1')).rejects.toThrow('Your role cannot view visibility photos.');
     });
 
     it("level not listed BUT the caller submitted this capture → its own photos are shown (A3)", async () => {
@@ -358,17 +358,17 @@ describe('Sales photo view (salesPhotoViewLevels)', () => {
 
     it('feature OFF (unset) → 403', async () => {
       mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: baseConfig });
-      await expect(service.getSalesCapturePhotos(user, 'cap1')).rejects.toThrow(ForbiddenException);
+      await expect(service.getSalesCapturePhotos(user, 'cap1')).rejects.toThrow('Your role cannot view visibility photos.');
     });
 
-    it('unknown capture → 404', async () => {
+    it('photo-view tenant: unknown capture → 404', async () => {
       mockPrisma.visibilityCapture.findFirst.mockResolvedValue(null);
       await expect(service.getSalesCapturePhotos(user, 'nope')).rejects.toThrow(NotFoundException);
     });
 
     it('outlet outside the team → 403', async () => {
       mockPrisma.salesUserAssignment.findMany.mockResolvedValue([{ outletId: 'o9' }]);
-      await expect(service.getSalesCapturePhotos(user, 'cap1')).rejects.toThrow(ForbiddenException);
+      await expect(service.getSalesCapturePhotos(user, 'cap1')).rejects.toThrow('This outlet is not within your team.');
     });
 
     it('a capture of another month → 403', async () => {
@@ -404,21 +404,24 @@ describe('Sales photo view (salesPhotoViewLevels)', () => {
         }
       });
 
-      it('feature OFF: level may NOT capture → 403', async () => {
+      it('feature OFF: level may NOT capture → 403 (before any team-reach read)', async () => {
         mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: baseConfig }); // ASM not in XSR/SO
-        await expect(service.getSalesCapturePhotos(user, 'cap1')).rejects.toThrow(ForbiddenException);
+        await expect(service.getSalesCapturePhotos(user, 'cap1')).rejects.toThrow('Your role cannot view visibility photos.');
+        expect(mockPrisma.salesUserAssignment.findMany).not.toHaveBeenCalled();
+        expect(mockPrisma.outlet.findFirst).not.toHaveBeenCalled();
       });
 
-      it('feature OFF: outlet outside the team → 403', async () => {
+      it('feature OFF: outlet outside the team → 403 (same refusal; the scope read is skipped)', async () => {
         mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: RECAP_OFF });
         mockPrisma.salesUserAssignment.findMany.mockResolvedValue([{ outletId: 'o9' }]);
-        await expect(service.getSalesCapturePhotos(user, 'cap1')).rejects.toThrow(ForbiddenException);
+        await expect(service.getSalesCapturePhotos(user, 'cap1')).rejects.toThrow('Your role cannot view visibility photos.');
+        expect(mockPrisma.outlet.findFirst).not.toHaveBeenCalled();
       });
 
       it('feature OFF: the submitter alone (no re-capture right) is NOT enough — A3 is a photo-view-tenant rule', async () => {
         mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: baseConfig });
         mockPrisma.visibilityCapture.findFirst.mockResolvedValue(captureRow({ submittedBySalesUserId: 'su1' }));
-        await expect(service.getSalesCapturePhotos(user, 'cap1')).rejects.toThrow(ForbiddenException);
+        await expect(service.getSalesCapturePhotos(user, 'cap1')).rejects.toThrow('Your role cannot view visibility photos.');
       });
 
       it('an earlier window of this month (frequency 2) is no longer re-capturable → 403', async () => {
@@ -428,7 +431,7 @@ describe('Sales photo view (salesPhotoViewLevels)', () => {
         const now2 = currentWindowKey(new Date(), 2);
         const other = keys.find((k) => k !== now2)!;
         mockPrisma.visibilityCapture.findFirst.mockResolvedValue(captureRow({ windowKey: other }));
-        await expect(service.getSalesCapturePhotos(user, 'cap1')).rejects.toThrow(ForbiddenException);
+        await expect(service.getSalesCapturePhotos(user, 'cap1')).rejects.toThrow('Your role cannot view visibility photos.');
         mockPrisma.visibilityCapture.findFirst.mockResolvedValue(captureRow({ windowKey: now2 }));
         await expect(service.getSalesCapturePhotos(user, 'cap1')).resolves.toMatchObject({ captureId: 'cap1' });
       });
@@ -440,11 +443,58 @@ describe('Sales photo view (salesPhotoViewLevels)', () => {
         await expect(service.getSalesCapturePhotos(user, 'cap1')).resolves.toMatchObject({ captureId: 'cap1' });
       });
 
-      it('another tenant capture id → 404 (the lookup is tenant-pinned)', async () => {
+      it('feature OFF: an unknown / other-tenant capture id → the SAME 403 as a denied one (no existence probe)', async () => {
         mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: RECAP_OFF });
         mockPrisma.visibilityCapture.findFirst.mockResolvedValue(null);
-        await expect(service.getSalesCapturePhotos(user, 'capOther')).rejects.toThrow(NotFoundException);
+        const err = await service.getSalesCapturePhotos(user, 'capOther').catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(ForbiddenException);
+        expect(err).not.toBeInstanceOf(NotFoundException);
+        expect((err as Error).message).toBe('Your role cannot view visibility photos.');
         expect(mockPrisma.visibilityCapture.findFirst.mock.calls[0][0].where).toEqual({ id: 'capOther', clientId: 't1' });
+        // …and identical to a denied existing capture.
+        mockPrisma.visibilityCapture.findFirst.mockResolvedValue(captureRow({ status: 'SUBMITTED' }));
+        await expect(service.getSalesCapturePhotos(user, 'cap1')).rejects.toThrow((err as Error).message);
+      });
+
+      it('photo-view tenant: an unknown capture id → 404 (unchanged)', async () => {
+        mockPrisma.visibilityCapture.findFirst.mockResolvedValue(null);
+        await expect(service.getSalesCapturePhotos(user, 'capOther')).rejects.toThrow(NotFoundException);
+      });
+
+      it('feature OFF: outlet no longer in visibility scope (deactivated / not-interested / parked / type) → 403', async () => {
+        mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: RECAP_OFF });
+        mockPrisma.outlet.findFirst.mockResolvedValue(null); // visibilityUniverseWhere excludes it
+        await expect(service.getSalesCapturePhotos(user, 'cap1')).rejects.toThrow('Your role cannot view visibility photos.');
+        const where = mockPrisma.outlet.findFirst.mock.calls[0][0].where;
+        expect(where.AND[0]).toEqual({ id: 'o1' });
+      });
+
+      it('feature OFF: an empty outletScope (nothing in scope) → 403 without an outlet read', async () => {
+        mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: { ...RECAP_OFF, outletScope: [] } });
+        await expect(service.getSalesCapturePhotos(user, 'cap1')).rejects.toThrow('Your role cannot view visibility photos.');
+        expect(mockPrisma.outlet.findFirst).not.toHaveBeenCalled();
+      });
+
+      it('feature OFF: tenant not in photo-approval mode → 403', async () => {
+        mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: RECAP_OFF });
+        mockTenant.resolveVisibilityCaptureMode.mockResolvedValue('AMOUNT_UPLOAD');
+        await expect(service.getSalesCapturePhotos(user, 'cap1')).rejects.toThrow('Your role cannot view visibility photos.');
+      });
+
+      it('photo-view tenant: re-capture level but outlet out of scope → falls back to the view rule (level not listed → 403)', async () => {
+        mockSettings.getEffectiveSettings.mockResolvedValue({
+          visibilityConfig: { ...ON, allowedSalesLevels: ['ASM'], salesPhotoViewLevels: ['XSR'] },
+        });
+        mockPrisma.outlet.findFirst.mockResolvedValue(null);
+        await expect(service.getSalesCapturePhotos(user, 'cap1')).rejects.toThrow('Your role cannot view visibility photos.');
+      });
+
+      it('photo-view tenant: re-capture level but not photo-approval mode → falls back to the view rule (403)', async () => {
+        mockSettings.getEffectiveSettings.mockResolvedValue({
+          visibilityConfig: { ...ON, allowedSalesLevels: ['ASM'], salesPhotoViewLevels: ['XSR'] },
+        });
+        mockTenant.resolveVisibilityCaptureMode.mockResolvedValue('AMOUNT_UPLOAD');
+        await expect(service.getSalesCapturePhotos(user, 'cap1')).rejects.toThrow('Your role cannot view visibility photos.');
       });
     });
   });
@@ -523,6 +573,40 @@ describe('Sales photo view (salesPhotoViewLevels)', () => {
       await expect(service.assertSalesMediaAccess(user, KEY1)).rejects.toThrow(ForbiddenException);
     });
 
+    it('re-capture right needs the outlet still in visibility scope + photo-approval mode (else 403)', async () => {
+      const cfg = { ...ON, allowedSalesLevels: ['ASM'], salesPhotoViewLevels: ['XSR'] };
+      mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: cfg });
+      mockPrisma.visibilityCapture.findMany.mockResolvedValue([
+        { outletId: 'o1', formValues: captureRow().formValues, submittedBySalesUserId: 'su9', status: 'CHANGES_REQUESTED', windowKey: CUR },
+      ]);
+      mockPrisma.outlet.findFirst.mockResolvedValue(null); // deactivated / out of scope
+      await expect(service.assertSalesMediaAccess(user, KEY1)).rejects.toThrow(ForbiddenException);
+    });
+
+    it('re-capture right: not in photo-approval mode → 403', async () => {
+      mockSettings.getEffectiveSettings.mockResolvedValue({
+        visibilityConfig: { ...ON, allowedSalesLevels: ['ASM'], salesPhotoViewLevels: ['XSR'] },
+      });
+      mockTenant.resolveVisibilityCaptureMode.mockResolvedValue('AMOUNT_UPLOAD');
+      mockPrisma.visibilityCapture.findMany.mockResolvedValue([
+        { outletId: 'o1', formValues: captureRow().formValues, submittedBySalesUserId: 'su9', status: 'CHANGES_REQUESTED', windowKey: CUR },
+      ]);
+      await expect(service.assertSalesMediaAccess(user, KEY1)).rejects.toThrow(ForbiddenException);
+    });
+
+    it('re-capture right: reach + mode/scope are cached — a second image needs no hierarchy / outlet reads', async () => {
+      mockSettings.getEffectiveSettings.mockResolvedValue({
+        visibilityConfig: { ...ON, allowedSalesLevels: ['ASM'], salesPhotoViewLevels: ['XSR'] },
+      });
+      mockPrisma.visibilityCapture.findMany.mockResolvedValue([
+        { outletId: 'o1', formValues: captureRow().formValues, submittedBySalesUserId: 'su9', status: 'CHANGES_REQUESTED', windowKey: CUR },
+      ]);
+      await expect(service.assertSalesMediaAccess(user, KEY1)).resolves.toBeUndefined();
+      await expect(service.assertSalesMediaAccess(user, KEY2)).resolves.toBeUndefined();
+      expect(mockPrisma.salesUserAssignment.findMany).toHaveBeenCalledTimes(1);
+      expect(mockPrisma.outlet.findFirst).toHaveBeenCalledTimes(1);
+    });
+
     it('not on a current-month current version (old month / replaced photo / unknown) → 403', async () => {
       mockPrisma.visibilityCapture.findMany.mockResolvedValue([]);
       await expect(service.assertSalesMediaAccess(user, KEY1)).rejects.toThrow(ForbiddenException);
@@ -594,6 +678,15 @@ describe('Sales photo view (salesPhotoViewLevels)', () => {
       await expect(service.assertSalesMediaAccess(user, `visibility-media/t1/${CUR_MONTH}/new.jpg`)).resolves.toBeUndefined();
       expect(mockPrisma.visibilityForm.findUnique).not.toHaveBeenCalled();
       expect(mockPrisma.visibilityCapture.findMany).not.toHaveBeenCalled();
+    });
+
+    it('tenant with the setting UNSET → still a no-op even for a re-capture key (no reach / scope / mode reads)', async () => {
+      mockSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: { ...baseConfig, allowedSalesLevels: ['ASM'] } });
+      await expect(service.assertSalesMediaAccess(user, KEY1, 'cap1')).resolves.toBeUndefined();
+      expect(mockPrisma.visibilityCapture.findFirst).not.toHaveBeenCalled();
+      expect(mockPrisma.salesUserAssignment.findMany).not.toHaveBeenCalled();
+      expect(mockPrisma.outlet.findFirst).not.toHaveBeenCalled();
+      expect(mockTenant.resolveVisibilityCaptureMode).not.toHaveBeenCalled();
     });
 
     it('another tenant key is left to viewMedia (its existing 403)', async () => {

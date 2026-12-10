@@ -1,9 +1,11 @@
 /**
  * recapture-photos.test.tsx — owner 2026-12-10 (every client): the "Re-capture flagged photos" form shows the kept
  * (approved) photo itself and each flagged photo as "Your last photo", tap → full-screen viewer. Covers the loaded /
- * loading (fixed-size placeholder) / list-failed (+ Retry) / image-failed (+ Retry, cache-buster) / no-photo-on-record
- * states, several flagged photos, accessibility names, that capture is never blocked, and the useLastCapturePhotos
- * hook (loading → ready, failure → Retry, disabled → no request).
+ * loading (fixed-size placeholder + ONE live region) / list refused (4xx: the server's message once, no Retry) / list
+ * failed (offline / 5xx: one Retry for the list) / image-failed (+ per-image Retry, cache-buster) / no-photo-on-record
+ * ("Not in your last submission") states, several flagged photos, accessibility names, the viewer (portalled, current
+ * form labels), that capture is never blocked, and the useLastCapturePhotos hook (loading → ready, 4xx vs 5xx, a stale
+ * answer for an earlier capture id is dropped, disabled → no request).
  */
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -89,22 +91,38 @@ describe('Re-capture form — last capture photos', () => {
     expect(screen.getByTestId('photo-lightbox-label')).toHaveTextContent('Photo 2');
   });
 
-  it('loading → a FIXED 64 px placeholder per photo (no layout jump) and the camera is not blocked', () => {
+  it('loading → a FIXED 64 px placeholder per photo (no layout jump), ONE live region, and the camera is not blocked', () => {
     renderForm({ kind: 'loading', retry: vi.fn() });
     for (const id of ['kept-photo-p2', 'last-photo-p1', 'last-photo-p3']) {
       expect(screen.getByTestId(`${id}-loading`).className).toMatch(/\bh-16\b.*\bw-16\b/);
     }
+    // One polite status for the whole list — never one per row.
+    const live = screen.getAllByRole('status');
+    expect(live).toHaveLength(1);
+    expect(live[0]).toHaveTextContent('Loading your last photos…');
     expect(screen.getByTestId('camera-p1-open')).not.toBeDisabled();
     expect(screen.getByRole('button', { name: /submit re-capture/i })).toBeInTheDocument();
   });
 
-  it('the photo list failed (e.g. offline) → "Couldn\'t load photo · Retry" on each row; Retry re-fetches', () => {
-    const retry = vi.fn();
-    renderForm({ kind: 'error', error: 'Network down', retry });
-    expect(screen.getByTestId('kept-photo-p2')).toHaveTextContent("Couldn't load photo");
-    expect(screen.getByTestId('kept-photo-p2')).toHaveTextContent('Approved — kept from your last submission');
+  it('the list was REFUSED (4xx) → the server message ONCE above the rows, no Retry anywhere', () => {
+    renderForm({ kind: 'error', error: 'This capture can no longer be re-captured.', retryable: false, retry: vi.fn() });
+    expect(screen.getAllByText('This capture can no longer be re-captured.')).toHaveLength(1);
+    expect(screen.getByTestId('last-photos-error')).toBeVisible();
+    expect(screen.queryByRole('button', { name: /retry/i })).not.toBeInTheDocument();
+    // Rows keep their fixed box; the kept words are unchanged; capture is still offered.
     expect(screen.getByTestId('kept-photo-p2-error').className).toMatch(/\bh-16\b/);
-    fireEvent.click(screen.getByRole('button', { name: "Your last photo 1 — couldn't load. Retry" }));
+    expect(screen.getByTestId('kept-photo-p2')).toHaveTextContent('Approved — kept from your last submission');
+    expect(screen.getByTestId('kept-photo-p2')).not.toHaveTextContent("Couldn't load");
+    expect(screen.getByTestId('camera-p1-open')).toBeInTheDocument();
+  });
+
+  it('the list FAILED (offline / 5xx) → "Couldn\'t load your last photos" once + ONE Retry for the list', () => {
+    const retry = vi.fn();
+    renderForm({ kind: 'error', error: "Couldn't load your last photos", retryable: true, retry });
+    expect(screen.getAllByText("Couldn't load your last photos")).toHaveLength(1);
+    const buttons = screen.getAllByRole('button', { name: /retry/i });
+    expect(buttons).toHaveLength(1);
+    fireEvent.click(buttons[0]);
     expect(retry).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId('camera-p1-open')).toBeInTheDocument();
   });
@@ -127,6 +145,58 @@ describe('Re-capture form — last capture photos', () => {
     expect(screen.getByAltText('Your last photo 1')).toBeInTheDocument();
   });
 
+  it('a carried-forward field with no photo on record → "Not in your last submission" (never "kept")', () => {
+    renderForm(ready({ ...DATA, photos: [DATA.photos[0]] }));
+    const kept = screen.getByTestId('carried-forward-p2');
+    expect(kept).toHaveTextContent('Not in your last submission');
+    expect(kept).not.toHaveTextContent(/kept from your last submission/i);
+  });
+
+  it('a kept photo that exists keeps "Approved — kept from your last submission"; while loading the words are unchanged', () => {
+    const { unmount } = renderForm(ready());
+    expect(screen.getByTestId('carried-forward-p2')).toHaveTextContent('Approved — kept from your last submission');
+    unmount();
+    renderForm({ kind: 'loading', retry: vi.fn() });
+    expect(screen.getByTestId('carried-forward-p2')).toHaveTextContent('Approved — kept from your last submission');
+  });
+
+  it('thumbnails load lazily + decode async; the visual "Tap to enlarge" is hidden from screen readers', () => {
+    renderForm(ready());
+    const img = screen.getByAltText('Approved photo 2');
+    expect(img).toHaveAttribute('loading', 'lazy');
+    expect(img).toHaveAttribute('decoding', 'async');
+    for (const hint of screen.getAllByText('Tap to enlarge')) expect(hint).toHaveAttribute('aria-hidden', 'true');
+  });
+
+  it('the viewer header uses the CURRENT form label (matching the row), not the stored one', () => {
+    const renamed = { ...DATA, photos: DATA.photos.map((p) => (p.fieldId === 'p3' ? { ...p, label: 'Old label' } : p)) };
+    render(
+      <VisibilityCaptureForm
+        schema={{ ...SCHEMA, fields: SCHEMA.fields.map((f) => (f.id === 'p3' ? { ...f, label: 'Shelf strip' } : f)) }}
+        photoReviews={REVIEWS}
+        partialRecapture
+        onSubmit={vi.fn()}
+        lastPhotos={ready(renamed)}
+      />,
+    );
+    fireEvent.click(screen.getByTestId('last-photo-p3-open'));
+    expect(screen.getByTestId('photo-lightbox-label')).toHaveTextContent('Shelf strip');
+    expect(screen.getByTestId('photo-lightbox-label')).not.toHaveTextContent('Old label');
+  });
+
+  it('the viewer is portalled to <body> — it stays visible even when the form area is hidden (location gate)', () => {
+    const { container } = render(
+      <div hidden data-testid="gate-hidden-area">
+        <VisibilityCaptureForm schema={SCHEMA} photoReviews={REVIEWS} partialRecapture onSubmit={vi.fn()} lastPhotos={ready()} />
+      </div>,
+    );
+    fireEvent.click(screen.getByTestId('kept-photo-p2-open'));
+    const box = screen.getByTestId('photo-lightbox');
+    expect(container.contains(box)).toBe(false);
+    expect(box.parentElement).toBe(document.body);
+    expect(screen.getByTestId('gate-hidden-area').contains(box)).toBe(false);
+  });
+
   it('without lastPhotos the rows are exactly as before (no thumbnails)', () => {
     renderForm(null);
     expect(screen.getByTestId('carried-forward-p2')).toHaveTextContent('Approved — kept from your last submission');
@@ -141,6 +211,33 @@ describe('Re-capture form — last capture photos', () => {
   });
 });
 
+describe('Re-capture form + useLastCapturePhotos together', () => {
+  function Harness({ id }: { id: string }) {
+    const state = useLastCapturePhotos(id, true);
+    return <VisibilityCaptureForm schema={SCHEMA} photoReviews={REVIEWS} partialRecapture onSubmit={vi.fn()} lastPhotos={state} />;
+  }
+
+  it('5xx → one Retry; tapping it refetches the list exactly once and shows the photos', async () => {
+    getSalesCapturePhotos.mockResolvedValueOnce({ success: false, error: 'Bad Gateway', status: 502 });
+    getSalesCapturePhotos.mockResolvedValueOnce({ success: true, data: DATA });
+    render(<Harness id="cap1" />);
+    const retry = await screen.findByRole('button', { name: /retry/i });
+    expect(screen.getAllByRole('button', { name: /retry/i })).toHaveLength(1);
+    fireEvent.click(retry);
+    expect(await screen.findByAltText('Approved photo 2')).toBeInTheDocument();
+    expect(getSalesCapturePhotos).toHaveBeenCalledTimes(2);
+  });
+
+  it('403 → the server message once, no Retry', async () => {
+    getSalesCapturePhotos.mockResolvedValueOnce({ success: false, error: 'Your role cannot view visibility photos.', status: 403 });
+    render(<Harness id="cap1" />);
+    expect(await screen.findByText('Your role cannot view visibility photos.')).toBeVisible();
+    expect(screen.getAllByText('Your role cannot view visibility photos.')).toHaveLength(1);
+    expect(screen.queryByRole('button', { name: /retry/i })).not.toBeInTheDocument();
+    expect(getSalesCapturePhotos).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('useLastCapturePhotos', () => {
   it('loading → ready with the capture photos (one request for the capture id)', async () => {
     getSalesCapturePhotos.mockResolvedValue({ success: true, data: DATA });
@@ -151,17 +248,57 @@ describe('useLastCapturePhotos', () => {
     expect(getSalesCapturePhotos).toHaveBeenCalledTimes(1);
   });
 
-  it('a failure (success:false or a throw) → error; retry re-fetches and recovers', async () => {
-    getSalesCapturePhotos.mockResolvedValueOnce({ success: false, error: 'Forbidden' });
+  it('a 4xx → error with the SERVER message, not retryable', async () => {
+    getSalesCapturePhotos.mockResolvedValueOnce({ success: false, error: 'Your role cannot view visibility photos.', status: 403 });
+    const { result } = renderHook(() => useLastCapturePhotos('cap1', true));
+    await waitFor(() => expect(result.current?.kind).toBe('error'));
+    expect(result.current).toMatchObject({ kind: 'error', error: 'Your role cannot view visibility photos.', retryable: false });
+  });
+
+  it('a 5xx / a throw (offline) → the generic message, retryable; retry refetches ONCE per tap and recovers', async () => {
+    getSalesCapturePhotos.mockResolvedValueOnce({ success: false, error: 'Internal Server Error', status: 500 });
     getSalesCapturePhotos.mockRejectedValueOnce(new Error('offline'));
     getSalesCapturePhotos.mockResolvedValueOnce({ success: true, data: DATA });
     const { result } = renderHook(() => useLastCapturePhotos('cap1', true));
     await waitFor(() => expect(result.current?.kind).toBe('error'));
+    expect(result.current).toMatchObject({ error: "Couldn't load your last photos", retryable: true });
     act(() => result.current!.retry());
-    await waitFor(() => expect(result.current?.kind).toBe('error'));
+    await waitFor(() => expect(getSalesCapturePhotos).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(result.current).toMatchObject({ kind: 'error', retryable: true }));
     act(() => result.current!.retry());
     await waitFor(() => expect(result.current?.kind).toBe('ready'));
     expect(getSalesCapturePhotos).toHaveBeenCalledTimes(3);
+  });
+
+  it('a 408 / 429 / a status-less failure are retryable (not a definite refusal)', async () => {
+    for (const r of [
+      { success: false, error: 'Request Timeout', status: 408 },
+      { success: false, error: 'Too Many Requests', status: 429 },
+      { success: false, error: 'The server’s reply was cut off' },
+    ]) {
+      getSalesCapturePhotos.mockReset();
+      getSalesCapturePhotos.mockResolvedValueOnce(r);
+      const { result, unmount } = renderHook(() => useLastCapturePhotos('cap1', true));
+      await waitFor(() => expect(result.current?.kind).toBe('error'));
+      expect(result.current).toMatchObject({ error: "Couldn't load your last photos", retryable: true });
+      unmount();
+    }
+  });
+
+  it('a stale answer (the capture id changed mid-flight) is ignored — only the current capture photos are shown', async () => {
+    let resolveFirst!: (v: unknown) => void;
+    getSalesCapturePhotos.mockImplementationOnce(() => new Promise((r) => { resolveFirst = r; }));
+    const second = { ...DATA, captureId: 'cap2', photos: [photo('p2', 'Photo 2', 'approved')] };
+    getSalesCapturePhotos.mockResolvedValueOnce({ success: true, data: second });
+    const { result, rerender } = renderHook(({ id }) => useLastCapturePhotos(id, true), { initialProps: { id: 'cap1' } });
+    await waitFor(() => expect(getSalesCapturePhotos).toHaveBeenCalledWith('cap1'));
+    rerender({ id: 'cap2' });
+    await waitFor(() => expect(result.current?.kind).toBe('ready'));
+    expect(result.current).toMatchObject({ kind: 'ready', data: { captureId: 'cap2' } });
+    // The earlier capture's answer lands late → dropped.
+    await act(async () => { resolveFirst({ success: true, data: DATA }); });
+    expect(result.current).toMatchObject({ kind: 'ready', data: { captureId: 'cap2' } });
+    expect(getSalesCapturePhotos).toHaveBeenCalledTimes(2);
   });
 
   it('disabled or no capture id → null and no request', () => {

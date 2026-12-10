@@ -666,20 +666,46 @@ export class VisibilityCaptureService {
   }
 
   /**
-   * The RE-CAPTURE right (owner 2026-12-10, every client): the caller could resubmit this capture right now — it is sent
-   * back (REJECTED / CHANGES_REQUESTED), in the CURRENT window, the caller's level may capture, and its outlet is in the
-   * caller's team. Mirrors resubmitCapture's gate exactly, so it grants photo reads only to the rep who may re-shoot.
+   * The RE-CAPTURE right (owner 2026-12-10, every client): the caller could resubmit this capture right now. Mirrors
+   * resubmitCapture's whole gate (Visibility on + a sales caller are checked by the callers): the capture is sent back
+   * (REJECTED / CHANGES_REQUESTED), in the CURRENT window, the caller's level may capture, the tenant is in
+   * photo-approval mode, the outlet is in the caller's team AND still in visibility scope (loadInScopeOutlet's rule —
+   * a deactivated / not-interested / parked / out-of-scope-type outlet cannot be re-captured, so it grants nothing).
+   * Returns false instead of throwing. Cheap checks first; reach + scope are loaded lazily, only when everything else holds.
    */
-  private mayRecapture(
+  private async mayRecapture(
     config: VisibilityConfigSettings,
     caller: { levelCode: string },
     capture: { status: string | null; windowKey: string; outletId: string },
-    reach: Set<string>,
-  ): boolean {
+    loaders: { reach: () => Promise<Set<string>>; inScope: (outletId: string) => Promise<boolean> },
+  ): Promise<boolean> {
     if (capture.status !== 'REJECTED' && capture.status !== 'CHANGES_REQUESTED') return false;
     if (!config.allowedSalesLevels.includes(caller.levelCode)) return false;
     if (capture.windowKey !== currentWindowKey(new Date(), this.freqOf(config))) return false;
-    return reach.has(capture.outletId);
+    if (!(await loaders.reach()).has(capture.outletId)) return false;
+    return loaders.inScope(capture.outletId);
+  }
+
+  /** photo-approval mode AND the outlet in visibility scope — the non-row half of the re-capture right (uncached). */
+  private async recaptureOutletOk(clientId: string, outletId: string, config: VisibilityConfigSettings): Promise<boolean> {
+    if ((await this.tenant.resolveVisibilityCaptureMode(clientId)) !== 'PHOTO_APPROVAL') return false;
+    return this.isOutletInScope(clientId, outletId, config);
+  }
+
+  /** recaptureOutletOk cached per (tenant, outlet) for REACH_TTL_MS — used ONLY by the media-stream check. */
+  private async cachedRecaptureOutletOk(clientId: string, outletId: string, config: VisibilityConfigSettings): Promise<boolean> {
+    const k = `${clientId}:${outletId}`;
+    const hit = this.recaptureOutletCache.get(k);
+    if (hit && hit.exp > Date.now()) return hit.value;
+    const value = await this.recaptureOutletOk(clientId, outletId, config);
+    boundedSet(this.recaptureOutletCache, k, { value, exp: Date.now() + REACH_TTL_MS });
+    return value;
+  }
+
+  /** A memoised loader — the first call runs `load`, later calls reuse its promise. */
+  private lazy<T>(load: () => Promise<T>): () => Promise<T> {
+    let p: Promise<T> | undefined;
+    return () => (p ??= load());
   }
 
   /** The current calendar month's window keys (IST, the tenant's frequency) — the only windows a sales viewer sees. */
@@ -691,9 +717,13 @@ export class VisibilityCaptureService {
   /**
    * One capture's CURRENT photos for a sales viewer (the Visibility screen's "View photos") and for the rep re-capturing
    * a sent-back capture (the re-capture sheet's approved / "Your last photo" thumbnails — every client). Visibility on,
-   * the capture exists in this tenant (else 404), its window is in the current month (else 403), and the caller is
-   * EITHER able to re-capture it now (mayRecapture — the resubmit gate) OR — photo-view tenants only — its submitter,
-   * or a listed salesPhotoViewLevels level (else 403) with the outlet in the caller's team (else 403).
+   * then:
+   *   • tenants WITHOUT salesPhotoViewLevels: ONLY the re-capture right (mayRecapture — the full resubmit gate) opens
+   *     it; an unknown capture id gets the SAME 403 as a denied one (no existence probe).
+   *   • photo-view tenants: the capture exists in this tenant (else 404), its window is in the current month (else 403),
+   *     and the caller is its submitter (A3), OR may re-capture it now, OR has a listed salesPhotoViewLevels level
+   *     (else 403) with the outlet in the caller's team (else 403).
+   * Cheap checks (status / level / window) run before the team reach and the outlet-scope read.
    */
   async getSalesCapturePhotos(user: JwtPayload, captureId: string): Promise<SalesCapturePhotos> {
     await this.assertEnabled(user.clientId);
@@ -704,25 +734,33 @@ export class VisibilityCaptureService {
       where: { id: captureId, clientId: user.clientId },
       select: SALES_PHOTO_CAPTURE_SELECT,
     });
-    if (!capture) throw new NotFoundException('Capture not found.');
-    // Photo-view tenants: the capture's own submitter may always see its photos (A3). Everyone else needs EITHER the
-    // re-capture right (owner 2026-12-10, every client: the rep re-shooting a sent-back capture sees the approved +
-    // flagged photos — exactly the resubmit gate) OR a listed level + team reach (photo-view tenants only).
-    const isSubmitter = viewOn && capture.submittedBySalesUserId === caller.id;
-    if (!isSubmitter) {
-      const reach = await this.reachOutletIds(user.clientId, caller.id);
-      if (!this.mayRecapture(config, caller, capture, reach)) {
-        if (!viewOn || !this.canViewPhotos(config, caller.levelCode)) {
-          throw new ForbiddenException('Your role cannot view visibility photos.');
-        }
-        if (!reach.has(capture.outletId)) {
-          throw new ForbiddenException('This outlet is not within your team.');
+    const roleDenied = () => new ForbiddenException('Your role cannot view visibility photos.');
+    const reach = this.lazy(() => this.reachOutletIds(user.clientId, caller.id));
+    const loaders = {
+      reach,
+      inScope: (outletId: string) => this.recaptureOutletOk(user.clientId, outletId, config),
+    };
+    if (!viewOn) {
+      // Feature OFF: the re-capture right is the only way in; a missing capture is indistinguishable from a denied one.
+      if (!capture || !(await this.mayRecapture(config, caller, capture, loaders))) throw roleDenied();
+    } else {
+      if (!capture) throw new NotFoundException('Capture not found.');
+      if (!this.currentMonthWindowKeys(config).includes(capture.windowKey)) {
+        throw new ForbiddenException("Only this month's visibility photos can be viewed.");
+      }
+      // The capture's own submitter may always see its photos (A3). Everyone else needs EITHER the re-capture right
+      // (owner 2026-12-10: the rep re-shooting a sent-back capture sees the approved + flagged photos) OR a listed
+      // level + team reach.
+      if (capture.submittedBySalesUserId !== caller.id) {
+        if (!(await this.mayRecapture(config, caller, capture, loaders))) {
+          if (!this.canViewPhotos(config, caller.levelCode)) throw roleDenied();
+          if (!(await reach()).has(capture.outletId)) {
+            throw new ForbiddenException('This outlet is not within your team.');
+          }
         }
       }
     }
-    if (!this.currentMonthWindowKeys(config).includes(capture.windowKey)) {
-      throw new ForbiddenException("Only this month's visibility photos can be viewed.");
-    }
+    // (A re-capture grant is always the CURRENT window, so every path above is current-month only.)
     const photos = await this.salesPhotosFor(user.clientId, capture.outletId, config, [
       capture as unknown as SalesPhotoCaptureWithForm,
     ]);
@@ -876,6 +914,8 @@ export class VisibilityCaptureService {
 
   private readonly photoFieldCache = new Map<string, { value: { fieldIds: string[]; sampleKeys: Set<string> }; exp: number }>();
   private readonly reachCache = new Map<string, { value: Set<string>; exp: number }>();
+  /** (tenant, outlet) → photo-approval mode AND outlet in visibility scope — the media check's re-capture half. */
+  private readonly recaptureOutletCache = new Map<string, { value: boolean; exp: number }>();
 
   /**
    * Media-stream tightening for SALES callers (GET /visibility/captures/media) — FAIL-CLOSED, and applied ONLY when the
@@ -886,7 +926,8 @@ export class VisibilityCaptureService {
    *     pre-submit read-back; the form shows the local photo first anyway), OR
    *   • a photo of the CURRENT version of a CURRENT-MONTH capture that the caller submitted, or whose outlet is in the
    *     caller's team while the caller's level is listed, OR which the caller may re-capture right now (mayRecapture —
-   *     sent back, current window, capture level, in team; owner 2026-12-10).
+   *     the full resubmit gate: sent back, current window, capture level, photo-approval mode, in team, outlet still in
+   *     visibility scope; owner 2026-12-10 — reach and the mode+scope result are cached for REACH_TTL_MS).
    * Everything else → 403: another team's photo, an older month, a replaced older photo, a level not listed, an
    * old-format upload (ownership cannot be proven), a `/vendor-import/` key. A key outside the caller's tenant folder
    * is left to viewMedia's existing check (unchanged). Cost per image: the cached settings / field ids / reach, one
@@ -950,17 +991,19 @@ export class VisibilityCaptureService {
 
     const caller = await this.requireCallerSalesUser(user);
     if (current.some((c) => c.submittedBySalesUserId === caller.id)) return; // A3: the capture's own submitter
-    const reach = await this.cachedReach(user.clientId, caller.id);
+    const reach = this.lazy(() => this.cachedReach(user.clientId, caller.id));
+    const loaders = {
+      reach,
+      inScope: (outletId: string) => this.cachedRecaptureOutletOk(user.clientId, outletId, config),
+    };
     // The re-capture right (owner 2026-12-10): the rep who may re-shoot this sent-back capture sees its photos.
-    if (
-      current.some((c) =>
-        this.mayRecapture(config, caller, { status: c.status ?? null, windowKey: c.windowKey ?? '', outletId: c.outletId }, reach),
-      )
-    ) {
-      return;
+    for (const c of current) {
+      const row = { status: c.status ?? null, windowKey: c.windowKey ?? '', outletId: c.outletId };
+      if (await this.mayRecapture(config, caller, row, loaders)) return;
     }
     if (!viewLevels.includes(caller.levelCode)) throw deny();
-    if (!current.some((c) => reach.has(c.outletId))) throw deny();
+    const team = await reach();
+    if (!current.some((c) => team.has(c.outletId))) throw deny();
   }
 
   /** Map a capture status + window-closed flag to a UI state (D7). */
