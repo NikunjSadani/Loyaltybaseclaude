@@ -96,10 +96,17 @@ const RETRY_CLS =
  * ONE Retry for the whole list. A fragment: when there is nothing to show it adds no gap to the form's spacing.
  */
 export function LastPhotosNotice({ state }: { state: LastPhotosState }) {
+  // Screen readers often skip text that is already inside a live region when the region itself appears, so the
+  // region mounts EMPTY and the loading text is inserted on the next tick (after the region exists).
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => setArmed(true), 0);
+    return () => clearTimeout(t);
+  }, []);
   return (
     <>
       <p role="status" aria-live="polite" className="sr-only" data-testid="last-photos-status">
-        {state.kind === 'loading' ? LAST_PHOTOS_LOADING : ''}
+        {armed && state.kind === 'loading' ? LAST_PHOTOS_LOADING : ''}
       </p>
       {state.kind === 'error' && (
         <div

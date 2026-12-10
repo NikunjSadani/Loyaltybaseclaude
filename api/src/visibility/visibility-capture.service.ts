@@ -99,6 +99,9 @@ export const GUIDE_IMAGE_AS_PHOTO_MESSAGE = 'That photo is a guide reference ima
 
 /** 409 text when a resubmit lost a race with a review of the same capture (lost-update guard). */
 export const CAPTURE_JUST_REVIEWED_MESSAGE = 'This visit was just reviewed — reload';
+/** Re-capture photo list refused on a tenant without photo-view levels (capture missing OR no longer re-capturable). */
+export const RECAPTURE_PHOTOS_UNAVAILABLE =
+  "Your last photos aren't available — this visit can no longer be re-taken. Close and reopen to refresh.";
 
 /** Object-key tenant folder for all visibility media (mirrors VisibilityMediaService). */
 const MEDIA_FOLDER_PREFIX = 'visibility-media/';
@@ -667,7 +670,9 @@ export class VisibilityCaptureService {
 
   /**
    * The RE-CAPTURE right (owner 2026-12-10, every client): the caller could resubmit this capture right now. Mirrors
-   * resubmitCapture's whole gate (Visibility on + a sales caller are checked by the callers): the capture is sent back
+   * resubmitCapture's gate (a sales caller is required by both callers; "Visibility on" is asserted by
+   * getSalesCapturePhotos — which hands out the photo URLs — but NOT re-checked per image by assertSalesMediaAccess,
+   * the same as the existing view-level media path): the capture is sent back
    * (REJECTED / CHANGES_REQUESTED), in the CURRENT window, the caller's level may capture, the tenant is in
    * photo-approval mode, the outlet is in the caller's team AND still in visibility scope (loadInScopeOutlet's rule —
    * a deactivated / not-interested / parked / out-of-scope-type outlet cannot be re-captured, so it grants nothing).
@@ -742,7 +747,11 @@ export class VisibilityCaptureService {
     };
     if (!viewOn) {
       // Feature OFF: the re-capture right is the only way in; a missing capture is indistinguishable from a denied one.
-      if (!capture || !(await this.mayRecapture(config, caller, capture, loaders))) throw roleDenied();
+      // The message is about the CAPTURE, not the role: the usual cause is a stale list (already approved, the window
+      // rolled over, the outlet was parked) — the rep's role is fine. Same text for missing vs denied (no existence probe).
+      if (!capture || !(await this.mayRecapture(config, caller, capture, loaders))) {
+        throw new ForbiddenException(RECAPTURE_PHOTOS_UNAVAILABLE);
+      }
     } else {
       if (!capture) throw new NotFoundException('Capture not found.');
       if (!this.currentMonthWindowKeys(config).includes(capture.windowKey)) {

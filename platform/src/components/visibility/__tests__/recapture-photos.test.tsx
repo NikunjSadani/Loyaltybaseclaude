@@ -91,15 +91,17 @@ describe('Re-capture form — last capture photos', () => {
     expect(screen.getByTestId('photo-lightbox-label')).toHaveTextContent('Photo 2');
   });
 
-  it('loading → a FIXED 64 px placeholder per photo (no layout jump), ONE live region, and the camera is not blocked', () => {
+  it('loading → a FIXED 64 px placeholder per photo (no layout jump), ONE live region, and the camera is not blocked', async () => {
     renderForm({ kind: 'loading', retry: vi.fn() });
     for (const id of ['kept-photo-p2', 'last-photo-p1', 'last-photo-p3']) {
       expect(screen.getByTestId(`${id}-loading`).className).toMatch(/\bh-16\b.*\bw-16\b/);
     }
-    // One polite status for the whole list — never one per row.
+    // One polite status for the whole list — never one per row. It mounts EMPTY and the text is inserted after
+    // (screen readers skip text already present when a live region appears).
     const live = screen.getAllByRole('status');
     expect(live).toHaveLength(1);
-    expect(live[0]).toHaveTextContent('Loading your last photos…');
+    expect(live[0]).toHaveTextContent('');
+    await waitFor(() => expect(live[0]).toHaveTextContent('Loading your last photos…'), { timeout: 3000 });
     expect(screen.getByTestId('camera-p1-open')).not.toBeDisabled();
     expect(screen.getByRole('button', { name: /submit re-capture/i })).toBeInTheDocument();
   });

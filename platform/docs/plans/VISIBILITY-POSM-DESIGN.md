@@ -744,8 +744,10 @@ is in the caller's team AND **still in visibility scope** (`isOutletInScope` —
 `loadInScopeOutlet`: a deleted / deactivated / not-interested / parked / out-of-scope-type outlet grants nothing). Checks
 run cheap-first: status → level → window (in memory), then the team reach, then mode + outlet scope — reach and scope are
 loaded lazily, only when the earlier checks pass.
-- **Clients WITHOUT `salesPhotoViewLevels`:** the re-capture right is the ONLY way in. Anything else → 403 "Your role
-  cannot view visibility photos." — and an unknown / other-tenant capture id gets the SAME 403 (no existence probe).
+- **Clients WITHOUT `salesPhotoViewLevels`:** the re-capture right is the ONLY way in. Anything else → 403 "Your last
+  photos aren't available — this visit can no longer be re-taken. Close and reopen to refresh." (about the capture, not
+  the role — the usual cause is a stale list) — and an unknown / other-tenant capture id gets the SAME 403 (no existence
+  probe). The live region mounts empty and inserts "Loading your last photos…" a tick later so screen readers announce it.
   The "own submitter" A3 rule stays a photo-view-client rule.
 - **Photo-view clients:** unchanged otherwise — unknown capture → 404, another month → 403 "Only this month's visibility
   photos can be viewed." (checked first), then the submitter (A3), OR the re-capture right, OR a listed level (else 403
