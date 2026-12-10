@@ -139,8 +139,17 @@ export const PORTAL_ROLES: Record<'admin' | 'partner' | 'sales' | 'gifsy' | 'ven
   // Scratch-card staff portal /scratch (design §7.1, owner D25-1) — mirrors proxy ROLE_ROUTES['/scratch'].
   // No GIFSY_STAFF (OQ-4); MIS_USER is read-only (OQ-10). Not a role HOME (getRoleHome is unchanged): a scratch-only
   // tenant's staff are sent here by the admin / sales layouts after the landing check (GET /api/scratch/landing).
-  scratch: ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR', 'CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN'],
+  // ZONAL_ADMIN (ZTMSE phase 1, owner-approved ⚠️ PLATFORM-WIDE 2026-12-10): the zonal admin login is admitted to the
+  // scratch portal ONLY (no admin / sales / partner portal) and its home is the scratch Home (getRoleHome).
+  scratch: ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR', 'CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN', 'ZONAL_ADMIN'],
 };
+
+/**
+ * Roles whose ONLY portal is the scratch-card portal (ZTMSE phase 1): they land on the scratch Home
+ * (scratch-landing.tsx SCRATCH_PORTAL_HOME — a test pins the two equal; a literal here avoids an import cycle).
+ */
+export const SCRATCH_PORTAL_ONLY_ROLES: readonly string[] = ['ZONAL_ADMIN'];
+export const SCRATCH_PORTAL_ONLY_HOME = '/scratch/home';
 
 /** The home dashboard for a role — where the guard sends a user who lands on a portal they can't use. */
 export function getRoleHome(role?: string | null): string {
@@ -149,6 +158,7 @@ export function getRoleHome(role?: string | null): string {
   // admitted to the admin shell while assuming a brand. Check it before admin so a
   // portal bounce lands staff on their launchpad, not an un-assumed admin dashboard.
   if (role === 'GIFSY_STAFF') return '/gifsy';
+  if (SCRATCH_PORTAL_ONLY_ROLES.includes(role)) return SCRATCH_PORTAL_ONLY_HOME;
   if (PORTAL_ROLES.vendor.includes(role)) return '/vendor/catalogue';
   if (PORTAL_ROLES.admin.includes(role)) return '/admin/dashboard';
   if (PORTAL_ROLES.partner.includes(role)) return '/partner/dashboard';

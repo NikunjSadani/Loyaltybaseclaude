@@ -582,10 +582,10 @@ describe('redemption rows — zone label', () => {
 describe('controllers — role matrix + guards', () => {
   const roles = (proto: object, name: string): string[] => Reflect.getMetadata(ROLES_KEY, (proto as any)[name]) ?? [];
   const sales = ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR'];
-  it('every route is a GET (MIS read-only, OQ-10); readers = SALES + HO + Gifsy + MIS; zones = HO + Gifsy + MIS; never GIFSY_STAFF', () => {
-    expect(roles(ScratchMeController.prototype, 'me')).toEqual([...sales, 'CLIENT_ADMIN', 'GIFSY_ADMIN', 'MIS_USER']);
+  it('every route is a GET (MIS read-only, OQ-10); readers = SALES + ZONAL_ADMIN + HO + Gifsy + MIS; zones = HO + Gifsy + MIS; never GIFSY_STAFF', () => {
+    expect(roles(ScratchMeController.prototype, 'me')).toEqual([...sales, 'ZONAL_ADMIN', 'CLIENT_ADMIN', 'GIFSY_ADMIN', 'MIS_USER']);
     for (const m of ['dashboard', 'redemptions', 'exportRedemptions', 'redemptionHistory', 'unclaimed', 'unclaimedXlsx']) {
-      expect(roles(ScratchReportsController.prototype, m)).toEqual([...sales, 'CLIENT_ADMIN', 'GIFSY_ADMIN', 'MIS_USER']);
+      expect(roles(ScratchReportsController.prototype, m)).toEqual([...sales, 'ZONAL_ADMIN', 'CLIENT_ADMIN', 'GIFSY_ADMIN', 'MIS_USER']);
     }
     expect(roles(ScratchReportsController.prototype, 'zones')).toEqual(['CLIENT_ADMIN', 'GIFSY_ADMIN', 'MIS_USER']);
     for (const [proto, names] of [

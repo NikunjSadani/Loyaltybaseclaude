@@ -38,7 +38,14 @@ export const SCRATCH_LANDING_URL = '/api/scratch/landing';
 export const SCRATCH_PORTAL_HOME = '/scratch/home';
 /** Pauses before the two automatic retries (then the Retry screen). */
 export const SCRATCH_LANDING_RETRY_DELAYS_MS: readonly number[] = [1000, 3000];
-/** Operators work across brands and are never redirected by the admin/sales layouts — they need no landing read. */
+/**
+ * Operators work across brands and are never redirected by the admin/sales layouts — they need no landing read.
+ * ZONAL_ADMIN (ZTMSE phase 1, 2026-12-10) is deliberately NOT exempt and needs no special case here: its only portal is
+ * /scratch (PORTAL_ROLES.scratch, proxy ROLE_ROUTES), it signs in straight to SCRATCH_PORTAL_HOME
+ * (auth-client SCRATCH_PORTAL_ONLY_HOME — a test pins the two equal) and never renders the admin / sales layouts; the
+ * /scratch shell reads the landing flags for everyone (exemptRoles []), so a brand without scratch cards still shows
+ * its "not available" state to a zonal admin.
+ */
 export const SCRATCH_LANDING_EXEMPT_ROLES: readonly string[] = ['GIFSY_ADMIN', 'GIFSY_STAFF'];
 
 /**

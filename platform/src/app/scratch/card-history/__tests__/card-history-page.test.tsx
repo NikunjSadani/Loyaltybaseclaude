@@ -16,6 +16,7 @@ import {
   cardHistoryQuery,
   eventText,
   LONE_REP_TEXT,
+  ZONE_NOT_SET_TEXT,
   personLabel,
   stageLabel,
   type CardActionRow,
@@ -336,5 +337,36 @@ describe('/scratch/card-history — All actions tab', () => {
     fireEvent.change(within(panel).getByLabelText('To'), { target: { value: '2026-12-01' } });
     expect(within(panel).getByRole('alert')).toHaveTextContent('“From” is after “To”');
     expect(await within(panel).findByText('No card has been with you or your team yet.')).toBeInTheDocument();
+  });
+});
+
+// ── ZTMSE phase 1 (owner 2026-12-10): the zonal admin ───────────────────────────────────────────────────────────────
+describe('card history — the zonal admin (ZTMSE)', () => {
+  const zonalMe = (set: boolean) =>
+    meOf({
+      role: 'ZONAL_ADMIN', kind: 'SALES', seesAmounts: false,
+      sales: {
+        salesUserId: 't1', name: 'Tara', employeeCode: 'T1', levelCode: 'ZONAL', levelName: 'ZTMSE', hasTeam: set, teamSize: set ? 3 : 0,
+        zonal: set
+          ? { znmId: 'z1', zoneStatus: 'OK', label: 'ZTMSE', znm: { id: 'z1', name: 'Zeb', employeeCode: 'Z9', removed: false } }
+          : { znmId: null, zoneStatus: 'NO_ZONE', label: 'ZTMSE', znm: null },
+      },
+    });
+  it('no zone set: told to ask head office (not the lone-rep text), nothing requested', async () => {
+    render(page(zonalMe(false)));
+    expect(await screen.findByText(ZONE_NOT_SET_TEXT)).toBeInTheDocument();
+    expect(screen.queryByText(LONE_REP_TEXT)).not.toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+  it('a take-back by a ZTMSE reads "Taken back by ZTMSE Tara (T1) from …"; any other take-back is unchanged', () => {
+    const z = { ...P('t1', 'Tara'), employeeCode: 'T1', levelCode: 'ZONAL', levelLabel: 'ZTMSE' };
+    const r = eventText({ type: 'RETRIEVED', at: '', dateOnly: false, by: null, from: P('X', 'Ravi'), to: z, route: [P('X', 'Ravi'), z], routeKnown: true });
+    expect(r.title).toBe('Taken back by ZTMSE Tara (T1) from Ravi (E-X)');
+    expect(r.lines[0]).toBe('Now with Tara (T1) · ZTMSE.');
+    const m = eventText({ type: 'RETRIEVED', at: '', dateOnly: false, by: null, from: P('X', 'Ravi'), to: { ...P('A', 'Asha'), levelCode: 'ASM', levelLabel: 'ASM' }, route: [], routeKnown: true });
+    expect(m.title).toBe('Taken back from Ravi (E-X)');
+    // A ZTMSE outside the viewer's team stays "Outside your team" — no name in the title.
+    const o = eventText({ type: 'RETRIEVED', at: '', dateOnly: false, by: null, from: P('X', 'Ravi'), to: { ...z, outside: true }, route: [], routeKnown: true });
+    expect(o.title).toBe('Taken back from Ravi (E-X)');
   });
 });

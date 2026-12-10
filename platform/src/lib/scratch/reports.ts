@@ -245,6 +245,11 @@ export interface ScratchPersonRateRow extends ScratchRateFigures {
   ownOnly?: boolean;
   /** The viewer's own cards (kept + own redemptions) — "You — own cards"; the rows then add up to the Rates card. */
   self?: boolean;
+  /**
+   * Zonal admin viewer only (ZTMSE, 2026-12-10): the ZNM's own cards — "<name> — own cards". In any table a zonal admin's
+   * own row is `ownOnly` while it is live too (its gifts are already in the ZNM's row).
+   */
+  zoneHead?: boolean;
 }
 
 /** By the zone STORED on each redemption only (a card has no zone until it is redeemed) — no received / redeemed %. */

@@ -14,6 +14,7 @@
 
 import * as XLSX from 'xlsx';
 import { aoaToSheetSafe } from '@/lib/xlsx-safe';
+import { isSideLevel } from '@/lib/zonal';
 import type {
   TenantHierarchyLevel,
   HierarchyEmployee,
@@ -304,7 +305,28 @@ export function validateEmployeeUpload(
   rows: EmployeeUploadRow[],
   existingEmployees: HierarchyEmployee[],
   hierarchyConfig: TenantHierarchyLevel[],
+  /**
+   * ZTMSE (owner 2026-12-10): the tenant's zonal admins (from GET /admin/hierarchy-config → `zonal`). They are
+   * managed in the zonal panel, never in the chain file: a row using a zonal admin's ID, reporting to one, or
+   * reusing one's phone is refused here (the backend refuses it too). Omitted → no zonal checks (unchanged).
+   */
+  opts: {
+    zonal?: {
+      label: string;
+      people: ReadonlyArray<{ code: string; mobile: string | null }>;
+      /** IDs of removed zonal admins — never reusable in the chain file. */
+      removedCodes?: ReadonlyArray<string>;
+    };
+  } = {},
 ): EmployeeUploadValidationResult {
+  const zonalLabel = opts.zonal?.label ?? '';
+  const zonalCodes = new Set((opts.zonal?.people ?? []).map(p => p.code));
+  const removedZonalCodes = new Set(opts.zonal?.removedCodes ?? []);
+  const zonalPhones = new Map<string, string>(
+    (opts.zonal?.people ?? [])
+      .filter(p => p.mobile)
+      .map(p => [normalisePhone(p.mobile as string), p.code]),
+  );
 
   // ── Build lookups ──────────────────────────────────────────────────────────
   const existingById = new Map<string, HierarchyEmployee>(
@@ -354,6 +376,13 @@ export function validateEmployeeUpload(
     // placed in a URL — so arbitrary strings are safe. Still required + unique.
     if (!employeeId) {
       errors.push('Employee ID is required.');
+    } else if (removedZonalCodes.has(employeeId)) {
+      errors.push(`"${employeeId}" belonged to a removed ${zonalLabel} — use a new ID.`);
+    } else if (zonalCodes.has(employeeId)) {
+      errors.push(
+        `"${employeeId}" is a ${zonalLabel}. ${zonalLabel}s are managed in the ${zonalLabel} panel on this page, ` +
+        `not in the chain file — remove this row.`,
+      );
     } else {
       if (seenIds.has(employeeId)) {
         errors.push(
@@ -383,6 +412,11 @@ export function validateEmployeeUpload(
         `Phone "${phone}" must be exactly 10 digits or left blank (no spaces, no +91).`,
       );
     } else if (normPhone !== '') {
+      // Phone uniqueness vs the zonal admins (managed outside the chain)
+      const zonalOwner = zonalPhones.get(normPhone);
+      if (zonalOwner && zonalOwner !== employeeId) {
+        errors.push(`Phone ${phone} is already registered to ${zonalLabel} "${zonalOwner}".`);
+      }
       // Phone uniqueness vs existing employees
       const existingOwner = existingPhones.get(normPhone);
       if (existingOwner && existingOwner !== employeeId) {
@@ -430,7 +464,11 @@ export function validateEmployeeUpload(
         }
 
         // Manager must exist and be the right level
-        if (mgrId) {
+        if (mgrId && zonalCodes.has(mgrId)) {
+          errors.push(
+            `"${mgrId}" is a ${zonalLabel} — nobody reports to a ${zonalLabel}. Pick their manager in the reporting chain.`,
+          );
+        } else if (mgrId) {
           const existingMgr = existingById.get(mgrId);
           const uploadMgr   = uploadById.get(mgrId);
 
@@ -1071,6 +1109,11 @@ export function buildHierarchyChainExportRows(
   const colByRole = new Map<string, number>();                  // roleCode → first of its 3 cols
   sorted.forEach((l, i) => colByRole.set(l.roleCode.toUpperCase(), i * 3));
   const width = sorted.length * 3;
+
+  // ZTMSE (owner 2026-12-10): side-level positions (zonal admins) are never part of the chain file — not as a row
+  // start, not as a link, and not in the safety net below (which would otherwise drop them into the LEAF columns and
+  // the next upload would turn them into XSRs). They are managed in the zonal panel.
+  employees = employees.filter(e => !isSideLevel(e.roleCode));
 
   const byId = new Map(employees.map(e => [e.id, e]));
   const isManager = new Set(

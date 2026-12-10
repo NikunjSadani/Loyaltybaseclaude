@@ -81,4 +81,25 @@ describe('login ?next= return-to', () => {
     await loginWithOtp('SALES_ISR');
     await waitFor(() => expect(window.location.href).toBe('/sales/dashboard'));
   });
+
+  // ZTMSE phase 1 (owner-approved ⚠️ PLATFORM-WIDE 2026-12-10): a zonal admin's OTP login lands on the scratch Home —
+  // never /admin/dashboard (the old fallback, which the proxy would bounce straight back to sign-in).
+  it('ZONAL_ADMIN: after OTP (no next) lands on /scratch/home', async () => {
+    setSearch('');
+    await loginWithOtp('ZONAL_ADMIN');
+    await waitFor(() => expect(window.location.href).toBe('/scratch/home'));
+  });
+
+  it('ZONAL_ADMIN: an /admin next is ignored → /scratch/home; a /scratch next is honoured', async () => {
+    setSearch(NEXT);
+    await loginWithOtp('ZONAL_ADMIN');
+    await waitFor(() => expect(window.location.href).toBe('/scratch/home'));
+  });
+
+  it('ZONAL_ADMIN: a live session with a /scratch deep link goes there', async () => {
+    setSearch(`?next=${encodeURIComponent('/scratch/allocate')}`);
+    apiGet.mockResolvedValue({ success: true, data: { role: 'ZONAL_ADMIN', user: { id: 'u', name: 'U', phone: '9' } } });
+    render(<LoginPage />);
+    await waitFor(() => expect(window.location.href).toBe('/scratch/allocate'));
+  });
 });

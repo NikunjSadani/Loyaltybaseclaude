@@ -15,6 +15,7 @@ import {
   scratchedTotals,
   topLevelIds,
   withRates,
+  zonalTopRows,
   zoneRows,
 } from './summary-insights';
 
@@ -312,5 +313,94 @@ describe('redemptions per IST day', () => {
   it('SQL bounds are 00:00 IST of the first day to 00:00 IST after the last day', () => {
     const w = dailyWindow({ startsAt: new Date('2026-12-01T00:00:00Z'), endsAt: new Date('2027-01-01T00:00:00Z'), now: new Date('2026-12-09T06:00:00Z'), maxDays: 1 });
     expect(w).toMatchObject({ from: '2026-12-09', to: '2026-12-09', startsAt: new Date('2026-12-08T18:30:00Z'), endsBefore: new Date('2026-12-09T18:30:00Z') });
+  });
+});
+
+// ── ZTMSE phase 1 (owner 2026-12-10): the zonal admin's cards PASS THROUGH the ZNM, so its rows are own-cards-only ──
+describe('zonal admin (ZTMSE) — every table adds up', () => {
+  // N (NSM) → Z1 (ZNM) → A1 → X1 ; N → Z2 (ZNM) → X2 ; T1 = ZTMSE (zone Z1, reports to N) ; T2 = ZTMSE (zone Z2).
+  // pool→N ×100 ; N→Z1 ×40 ; N→T1 ×30 (NSM quota) ; T1→Z1→A1→X1 ×10 (gift into the zone) ; X1 redeems 6 ;
+  // N→Z2 ×5 ; pool→N→T2 ×8 (pool quota through the NSM) ; T2→Z2→X2 ×3.
+  const ZE = [
+    { id: 'N', reportingToId: null, deletedAt: null, isActive: true },
+    { id: 'Z1', reportingToId: 'N', deletedAt: null, isActive: true },
+    { id: 'A1', reportingToId: 'Z1', deletedAt: null, isActive: true },
+    { id: 'X1', reportingToId: 'A1', deletedAt: null, isActive: true },
+    { id: 'Z2', reportingToId: 'N', deletedAt: null, isActive: true },
+    { id: 'X2', reportingToId: 'Z2', deletedAt: null, isActive: true },
+    { id: 'T1', reportingToId: 'N', deletedAt: null, isActive: true },
+    { id: 'T2', reportingToId: 'N', deletedAt: null, isActive: true },
+  ];
+  const zp = (id: string, to: string | null, level: number, levelCode: string): InsightPerson => ({
+    id, name: `P-${id}`, employeeCode: `E-${id}`, reportingToId: to, isActive: true, removed: false, levelCode, levelName: levelCode, level,
+  });
+  const ZP = [zp('N', null, 1, 'NSM'), zp('Z1', 'N', 2, 'ZNM'), zp('Z2', 'N', 2, 'ZNM'), zp('A1', 'Z1', 3, 'ASM'), zp('X1', 'A1', 4, 'XSR'), zp('X2', 'Z2', 4, 'XSR'), zp('T1', 'N', 50, 'ZONAL'), zp('T2', 'N', 50, 'ZONAL')];
+  const ZH = [
+    ...chain([null, 'N'], 100),
+    ...chain(['N', 'Z1'], 40),
+    ...chain(['N', 'T1'], 30),
+    ...chain(['T1', 'Z1', 'A1', 'X1'], 10),
+    ...chain(['N', 'Z2'], 5),
+    ...chain([null, 'N', 'T2'], 8),
+    ...chain(['T2', 'Z2', 'X2'], 3),
+  ];
+  const ZR = [{ salesUserId: 'X1', clubId: 'k1', count: 6 }];
+  const zb = computeBalances({ hops: ZH, held: [], redeemed: ZR, edges: ZE });
+  const zf = figureReader(zb, scratchedTotals(ZE, ZR), ZR);
+  const side = (id: string) => id === 'T1' || id === 'T2';
+  const add = (rows: { salesUserId?: string; received: number; redeemed: number }[]) =>
+    rows.reduce((a, r) => ({ received: a.received + r.received, redeemed: a.redeemed + r.redeemed }), { received: 0, redeemed: 0 });
+
+  it('the NSM table: a ZTMSE row is its OWN kept cards only — ZNM (m+k) + ZTMSE own (n−k) + … = the NSM', () => {
+    const top = topLevelIds(ZP, 'N', (id) => zf.person(id), (id) => zf.own(id), side);
+    const rows = personRows(ZP, top, (id) => zf.person(id), (id) => zf.own(id));
+    const t1 = rows.find((r) => r.salesUserId === 'T1')!;
+    expect(t1).toMatchObject({ ownOnly: true, received: 20 }); // 30 received − 10 given into the zone
+    expect(rows.find((r) => r.salesUserId === 'Z1')).toMatchObject({ ownOnly: false, received: 50 }); // 40 + 10 through
+    expect(rows.find((r) => r.salesUserId === 'T2')).toMatchObject({ ownOnly: true, received: 5 }); // 8 − 3
+    expect(add(rows)).toEqual({ received: zf.person('N').received, redeemed: zf.person('N').redeemed });
+    expect(zf.person('N').received).toBe(108);
+  });
+
+  it('the head-office table (top of the brand) still adds up to the brand with ZTMSEs present', () => {
+    const top = topLevelIds(ZP, null, (id) => zf.person(id), (id) => zf.own(id), side);
+    expect(add(personRows(ZP, top, (id) => zf.person(id), (id) => zf.own(id)))).toMatchObject({ received: zf.brand().received });
+  });
+
+  it('a zone with no NSM above (ZNM and ZTMSE both tops of the brand): the ZTMSE is an own-only row and the brand adds up', () => {
+    // The ZTMSE reports to the nearest NSM above its ZNM — none here, so both are tops (Lane H keeps this in sync).
+    const E2 = ZE.map((e) => (e.id === 'T1' || e.id === 'Z1' ? { ...e, reportingToId: null } : e));
+    const P2 = ZP.map((p) => (p.id === 'T1' || p.id === 'Z1' ? { ...p, reportingToId: null } : p));
+    const H2 = [...chain([null, 'N'], 100), ...chain([null, 'Z1'], 40), ...chain([null, 'T1'], 30), ...chain(['T1', 'Z1', 'A1', 'X1'], 10)];
+    const b2 = computeBalances({ hops: H2, held: [], redeemed: ZR, edges: E2 });
+    const f2 = figureReader(b2, scratchedTotals(E2, ZR), ZR);
+    const top = topLevelIds(P2, null, (id) => f2.person(id), (id) => f2.own(id), side);
+    expect(top.find((r) => r.id === 'T1')).toEqual({ id: 'T1', ownOnly: true });
+    expect(add(personRows(P2, top, (id) => f2.person(id), (id) => f2.own(id))).received).toBe(f2.brand().received);
+  });
+
+  it("the ZTMSE's own table: the ZNM's direct reports + \"<ZNM> — own cards\" + \"You — own cards\" = person(ZNM) + own(ZTMSE)", () => {
+    const top = zonalTopRows(ZP, 'Z1', 'T1', (id) => zf.person(id), (id) => zf.own(id), side);
+    expect(top).toEqual([
+      { id: 'A1', ownOnly: false },
+      { id: 'Z1', ownOnly: true, zoneHead: true },
+      { id: 'T1', ownOnly: true, self: true },
+    ]);
+    const rows = personRows(ZP, top, (id) => zf.person(id), (id) => zf.own(id));
+    expect(rows[1]).toMatchObject({ zoneHead: true, received: 40 });
+    expect(rows[2]).toMatchObject({ self: true, received: 20 });
+    expect(add(rows).received).toBe(zf.person('Z1').received + zf.own('T1').received); // 70
+    // Never another zone, the NSM, or another ZTMSE.
+    expect(rows.map((r) => r.salesUserId)).not.toEqual(expect.arrayContaining(['N']));
+    for (const id of ['N', 'Z2', 'X2', 'T2']) expect(rows.some((r) => r.salesUserId === id)).toBe(false);
+  });
+
+  it('own(id, clubId) narrows to one club; no side people ⇒ the old rows exactly (Deoleo / Bajaj unchanged)', () => {
+    expect(zf.own('T1', 'k1')).toEqual(zf.own('T1'));
+    expect(zf.own('T1', 'other')).toEqual({ received: 0, redeemed: 0, scratched: 0 });
+    expect(topLevelIds(PEOPLE, null, (id) => fig.person(id), (id) => fig.own(id))).toEqual(
+      topLevelIds(PEOPLE, null, (id) => fig.person(id), (id) => fig.own(id), () => false),
+    );
+    expect(JSON.stringify(personRows(PEOPLE, topLevelIds(PEOPLE, 'N', (id) => fig.person(id), (id) => fig.own(id)), (id) => fig.person(id), (id) => fig.own(id)))).not.toContain('zoneHead');
   });
 });

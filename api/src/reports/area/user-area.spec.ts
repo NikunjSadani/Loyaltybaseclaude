@@ -5,6 +5,7 @@ import {
   areasFullRow,
   areaValues,
   buildUserAreaResolver,
+  hierarchyRankByCode,
   cachedUserAreaResolver,
   clearUserAreaCache,
   loadUserAreaResolver,
@@ -373,5 +374,24 @@ describe('cachedUserAreaResolver — per-tenant ~60 s cache', () => {
     const ok = jest.fn(async () => fake('ok'));
     await expect(cachedUserAreaResolver('bajaj', ok, 3)).resolves.toMatchObject({ asmHeader: 'ok' });
     expect(ok).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ── ZTMSE phase 1 (owner 2026-12-10): a side level (zonal admin) is never a rung ─────────────────────────────────────
+describe('user area — side level (ZONAL / "ZTMSE")', () => {
+  const ZONAL = { code: 'ZONAL', name: 'ZTMSE', level: 50 };
+  it('never ranked, never an employee-ID column; everything else byte-identical', () => {
+    expect(hierarchyRankByCode([...LEVELS, ZONAL]).has('ZONAL')).toBe(false);
+    expect([...hierarchyRankByCode([...LEVELS, ZONAL])]).toEqual([...hierarchyRankByCode(LEVELS)]);
+    // A tenant with FEWER than five rungs (where a level-50 row would otherwise get the last ID column).
+    const few = LEVELS.slice(0, 3);
+    const a = resolver('deoleo', few);
+    const b = resolver('deoleo', [...few, ZONAL]);
+    expect(b.idLevels.map((l) => l.code)).toEqual(['XSR', 'SO', 'ASM']);
+    expect(JSON.stringify(b.idLevels)).toBe(JSON.stringify(a.idLevels));
+    for (const who of [{ id: 'u-isr1', role: 'SALES_ISR' }, { id: 'u-ret1', role: 'SSS' }, { id: 'u-sm', role: 'SALES_STATE_HEAD' }]) {
+      expect(JSON.stringify(b.resolve(who))).toBe(JSON.stringify(a.resolve(who)));
+      expect(JSON.stringify(b.resolveIds(who))).toBe(JSON.stringify(a.resolveIds(who)));
+    }
   });
 });

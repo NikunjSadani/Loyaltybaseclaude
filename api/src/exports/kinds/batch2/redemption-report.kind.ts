@@ -26,6 +26,7 @@
  * BEFORE any byte, exactly like the usage / installed-users exports.
  */
 import { ConfigService } from '@nestjs/config';
+import { isSideLevel } from '../../../sales/zonal';
 import { Prisma } from '@prisma/client';
 import type { JwtPayload } from '../../../common/decorators/current-user.decorator';
 import { istDateTimeCell } from '../../../common/ist-date';
@@ -269,11 +270,13 @@ export async function runIn(
   const clientId = p.clientId;
 
   // ── Tenant-level lookups (once) ──
-  const levels: LevelDef[] = await db.salesHierarchyLevel.findMany({
-    where: { clientId, level: { gte: 0 } }, // negative = parked rows mid-upload, never real levels
-    orderBy: { level: 'asc' },
-    select: { id: true, code: true, name: true, level: true },
-  });
+  const levels: LevelDef[] = (
+    await db.salesHierarchyLevel.findMany({
+      where: { clientId, level: { gte: 0 } }, // negative = parked rows mid-upload, never real levels
+      orderBy: { level: 'asc' },
+      select: { id: true, code: true, name: true, level: true },
+    })
+  ).filter((l: LevelDef) => !isSideLevel(l.code)); // a side level (zonal admin / ZTMSE) is never a hierarchy column
   const salesUsers: SalesNode[] = await db.salesUser.findMany({
     where: { clientId },
     select: {

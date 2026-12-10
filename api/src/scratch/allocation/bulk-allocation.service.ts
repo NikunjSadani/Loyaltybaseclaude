@@ -422,7 +422,7 @@ export class ScratchBulkAllocationService {
       ['2. Employee name is optional — it is only checked against the record (a different name is shown as a warning).'],
       [`3. Club must be one of this campaign’s clubs (see the "Clubs" sheet): ${clubs.map((x) => x.name).join(', ')}.`],
       [`4. Number of cards: a whole number from 1 to ${SCRATCH_MOVE_MAX.toLocaleString('en-IN')}.`],
-      ['5. You can name ANYONE live and active in the sales team. The cards leave the campaign pool and pass down through every level above that person — exactly like allocating from the screen.'],
+      ['5. You can name ANYONE live and active in the sales team — a zonal admin (e.g. a ZTMSE) too: their cards go into their own stock, to give out in their zone. The cards leave the campaign pool and pass down through every level above that person — exactly like allocating from the screen.'],
       ['6. The same person + club on two rows is refused (all such rows) — put one row with the total. Hidden or filtered rows are refused — unhide or delete them.'],
       ['7. Delete the example row before uploading. Upload → check the preview → confirm within an hour. Nothing moves until you confirm.'],
       [`8. If a club asks for more cards than the pool has, the file cannot be confirmed until it fits. At most ${BULK_ALLOC_MAX_ROWS.toLocaleString('en-IN')} filled rows per file.`],

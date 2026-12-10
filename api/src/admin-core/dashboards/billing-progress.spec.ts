@@ -1,6 +1,7 @@
 // Billing progress (admin dashboard) — loader, buckets, pace, filters, outlets list + export kind.
 // Run: npx jest src/admin-core/dashboards/billing-progress.spec.ts
 import { BadRequestException } from '@nestjs/common';
+import { billingAvailableManagers as availableManagersForSide } from './billing-progress';
 import type { PrismaService } from '../../prisma/prisma.service';
 import type { JwtPayload } from '../../common/decorators/current-user.decorator';
 import { istDateTimeCell, istMonthKey } from '../../common/ist-date';
@@ -926,5 +927,19 @@ describe('approved-KYC outlets only (owner 2026-12-09 — the Overview)', () => 
     expect(list.rows.map((r) => r.outletCode)).toEqual(['OK2']);
     expect(list.kycNotApprovedInList).toBe(2); // REKYC + NOKYC would have been behind pace
     expect((await svc.outlets(user, { month: PAST, bucket: 'P80_100' })).kycNotApprovedInList).toBe(0);
+  });
+});
+
+// ── ZTMSE phase 1 (owner 2026-12-10): a side-level person is never in the manager dropdown ─────────────────────────
+describe('billing manager dropdown — side level (zonal admin / ZTMSE)', () => {
+  const u = (id: string, code: string, level: number, name = id) => ({
+    id, reportingToId: null, deletedAt: null, isActive: true, employeeCode: `E-${id}`, user: { name }, hierarchyLevel: { code, name: code === 'ZONAL' ? 'ZTMSE' : code, level },
+  });
+  it('lists real managers only; the rest of the list is unchanged', () => {
+    const levels = [{ level: 1 }, { level: 3 }, { level: 6 }, { level: 50 }];
+    const base = [u('x', 'XSR', 1), u('a', 'ASM', 3), u('n', 'NSM', 6)];
+    const withSide = [...base, u('t', 'ZONAL', 50)];
+    expect(availableManagersForSide(withSide as never, levels).map((m) => m.id)).toEqual(['n', 'a']);
+    expect(JSON.stringify(availableManagersForSide(withSide as never, levels))).toBe(JSON.stringify(availableManagersForSide(base as never, levels)));
   });
 });

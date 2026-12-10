@@ -19,7 +19,7 @@ import { ArrowLeft, Search } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import type { ScratchMe, ScratchMeCampaign } from '@/lib/scratch/me';
+import { zoneIsSet, type ScratchMe, type ScratchMeCampaign } from '@/lib/scratch/me';
 import { istDateTime } from '@/lib/scratch/reports';
 import {
   actionLabel,
@@ -29,6 +29,7 @@ import {
   cardHistoryApi,
   eventText,
   LONE_REP_TEXT,
+  ZONE_NOT_SET_TEXT,
   partyLabel,
   personLabel,
   STAGE_TONE,
@@ -64,6 +65,8 @@ type DetailState = { status: 'loading'; row: CardRef } | { status: 'error'; row:
 
 function CardHistory({ me, campaign, picker }: { me: ScratchMe; campaign: ScratchMeCampaign; picker: React.ReactNode }) {
   const sales = me.kind === 'SALES';
+  // The zonal admin (ZTMSE) with no zone set is told so — not the lone-rep text (it has a zone to wait for).
+  const zoneNotSet = !!me.sales?.zonal && !zoneIsSet(me.sales.zonal);
   const loneRep = sales && me.sales?.hasTeam !== true;
   const [tab, setTab] = useState<Tab>('cards');
   const [detail, setDetail] = useState<DetailState | null>(null);
@@ -125,7 +128,11 @@ function CardHistory({ me, campaign, picker }: { me: ScratchMe; campaign: Scratc
           <h1 className="text-xl font-semibold text-gray-900">Card history</h1>
           <p className="text-sm text-gray-500">
             Where each card went — created, handed down the team, taken back, sent to an outlet, scratched, approved and paid.
-            {sales ? ' Cards that are or were with you or your team; what happens in another team is not shown.' : ' Every card in the brand.'}
+            {me.sales?.zonal
+              ? ' Cards that are or were with you or anyone in your zone; what happens outside your zone is not shown.'
+              : sales
+                ? ' Cards that are or were with you or your team; what happens in another team is not shown.'
+                : ' Every card in the brand.'}
             {me.readOnly ? ' View only.' : ''}
           </p>
         </div>
@@ -135,7 +142,7 @@ function CardHistory({ me, campaign, picker }: { me: ScratchMe; campaign: Scratc
       {loneRep ? (
         <Card>
           <CardContent className="py-6 text-sm text-gray-700" role="status">
-            {LONE_REP_TEXT}
+            {zoneNotSet ? ZONE_NOT_SET_TEXT : LONE_REP_TEXT}
           </CardContent>
         </Card>
       ) : (

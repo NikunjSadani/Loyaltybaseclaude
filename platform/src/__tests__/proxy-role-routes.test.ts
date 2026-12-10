@@ -21,6 +21,7 @@ const USER_ROLE = new Set([
   'GIFSY_ADMIN', 'GIFSY_STAFF', 'CLIENT_ADMIN', 'MIS_USER',
   'SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR',
   'SSS', 'WHOLESALER', 'SUB_STOCKIST', 'VENDOR',
+  'ZONAL_ADMIN', // 2026-12-10 — zonal admin (ZTMSE); scratch portal only in phase 1
 ]);
 
 const SALES_ROLES = ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR'];

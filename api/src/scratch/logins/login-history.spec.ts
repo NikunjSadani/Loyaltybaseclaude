@@ -60,13 +60,16 @@ interface Position { clientId: string; employeeCode: string; hierarchyLevel: { c
  * — with the same semantics (IST month = the stored day's YYYY-MM; recent = day ≥ cutoff), so the service is tested
  * end to end; the SQL text itself is asserted separately.
  */
-function fakePrisma(users: U[], activity: { userId: string; activityDate: Date }[], extra: { levels?: { clientId: string; code: string; level: number }[]; positions?: Position[] } = {}) {
+function fakePrisma(users: U[], activity: { userId: string; activityDate: Date }[], extra: { levels?: { clientId: string; code: string; level: number; name?: string }[]; positions?: Position[] } = {}) {
   const p: any = {
     user: {
       findMany: jest.fn(async ({ where }: any) => users.filter((u) => u.clientId === where.clientId && where.role.in.includes(u.role)).map((u) => ({ ...u }))),
     },
     userActivityDay: { findMany: jest.fn(async () => { throw new Error('raw day rows must not be read'); }) },
-    salesHierarchyLevel: { findMany: jest.fn(async ({ where }: any) => (extra.levels ?? []).filter((l) => l.clientId === where.clientId)) },
+    salesHierarchyLevel: {
+      findMany: jest.fn(async ({ where }: any) => (extra.levels ?? []).filter((l) => l.clientId === where.clientId)),
+      findFirst: jest.fn(async ({ where }: any) => (extra.levels ?? []).find((l) => l.clientId === where.clientId && l.code === where.code) ?? null),
+    },
     salesUser: {
       findMany: jest.fn(async ({ where }: any) => (extra.positions ?? []).filter((x) => x.clientId === where.clientId && where.employeeCode.in.includes(x.employeeCode))),
     },
@@ -269,7 +272,7 @@ describe('ScratchLoginHistoryService', () => {
   it('HO: only this tenant’s scratch people (sales / HO / MIS — removed + inactive included), activity by userId IN them', async () => {
     const { p, s } = svc();
     const r = await s.list(jwt('CLIENT_ADMIN'), {});
-    expect(p.user.findMany.mock.calls[0][0].where).toEqual({ clientId: A, role: { in: ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR', 'CLIENT_ADMIN', 'MIS_USER'] } });
+    expect(p.user.findMany.mock.calls[0][0].where).toEqual({ clientId: A, role: { in: ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR', 'ZONAL_ADMIN', 'CLIENT_ADMIN', 'MIS_USER'] } });
     expect(p.user.findMany.mock.calls[0][0].where.deletedAt).toBeUndefined();
     expect(p.$queryRaw.mock.calls[0][0].values.slice(1, -1).sort()).toEqual(['u1', 'u2', 'u3', 'u4', 'u5']);
     // Removed / left people are hidden by default ("Hide removed / left people" on); showLeft lists them.
@@ -439,5 +442,58 @@ describe('ScratchLoginHistoryController — guards + role metadata', () => {
     for (const m of ['list', 'export']) {
       expect(Reflect.getMetadata(ROLES_KEY, (ScratchLoginHistoryController.prototype as any)[m])).toEqual(['CLIENT_ADMIN', 'GIFSY_ADMIN']);
     }
+  });
+});
+
+// ── ZTMSE phase 1 (owner 2026-12-10): the zonal admins' sign-ins are listed ────────────────────────────────────────
+describe('login history — the zonal admin (ZONAL_ADMIN / "ZTMSE")', () => {
+  const now = new Date();
+  const ladder = (id: string, code: string, level: number, name = id) =>
+    user(id, { name, role: code === 'NSM' ? 'SALES_HO' : 'SALES_ISR', salesUser: { employeeCode: `E-${id}`, deletedAt: null, hierarchyLevel: { code, level, clientId: A } } });
+  const ztmse = (id: string, name: string, over: Partial<U> = {}) =>
+    user(id, {
+      name, role: 'ZONAL_ADMIN', lastLoginAt: new Date(now.getTime() - 3_600_000), loginCount: 4,
+      salesUser: { employeeCode: `ZT-${id}`, deletedAt: null, hierarchyLevel: { code: 'ZONAL', level: 50, clientId: A, name: 'ZTMSE' } },
+      ...over,
+    });
+  const people = () => [
+    user('ho', { name: 'Hema', role: 'CLIENT_ADMIN', salesUser: null }),
+    ladder('n', 'NSM', 6, 'Neha'),
+    ladder('i', 'ISR', 1, 'Ishan'),
+    ztmse('t1', 'Tara'),
+    ztmse('t2', 'Tanu'),
+    // A zonal login whose position row is gone: still the ZTMSE option (tenant's label), no employee ID.
+    ztmse('t3', 'Tom', { salesUser: null, status: 'INACTIVE' }),
+  ];
+  const levels = [{ clientId: A, code: 'ZONAL', level: 50, name: 'ZTMSE' }];
+
+  it('rows: label = the client’s name for the level, Employee ID from the position; one filter option, after the whole ladder', async () => {
+    const p = fakePrisma(people(), [], { levels });
+    expect(p.user.findMany).not.toHaveBeenCalled();
+    const r = await new ScratchLoginHistoryService(p).list(jwt('CLIENT_ADMIN'), {});
+    expect(p.user.findMany.mock.calls[0][0].where.role.in).toContain('ZONAL_ADMIN');
+    const t1 = r.rows.find((x) => x.userId === 't1')!;
+    expect(t1).toMatchObject({ roleKey: 'LEVEL:ZONAL', roleLabel: 'ZTMSE', employeeId: 'ZT-t1', signIns: 4, neverSignedIn: false });
+    expect(r.rows.find((x) => x.userId === 't3')).toMatchObject({ roleKey: 'LEVEL:ZONAL', roleLabel: 'ZTMSE', employeeId: null });
+    expect(r.roles.map((o) => o.label)).toEqual(['Head office', 'NSM', 'ISR', 'ZTMSE']);
+    expect(r.roles.filter((o) => o.key === 'LEVEL:ZONAL')).toHaveLength(1);
+    // The filter keeps exactly the zonal admins.
+    const only = await new ScratchLoginHistoryService(fakePrisma(people(), [], { levels })).list(jwt('CLIENT_ADMIN'), { role: 'LEVEL:ZONAL' });
+    expect(only.rows.map((x) => x.name).sort()).toEqual(['Tanu', 'Tara', 'Tom']); // inactive is still listed (only removed / left are hidden)
+  });
+
+  it('Excel: the ZTMSE rows carry the label + Employee ID; the filter is named in words', async () => {
+    const out = await new ScratchLoginHistoryService(fakePrisma(people(), [], { levels })).exportXlsx(jwt('CLIENT_ADMIN'), { role: 'LEVEL:ZONAL' });
+    const wb = XLSX.read(out.buffer, { type: 'buffer' });
+    const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets['Login history']);
+    expect(rows.map((x) => [x.Name, x['Employee ID'] ?? '', x['Role / level']]).sort()).toEqual([['Tanu', 'ZT-t2', 'ZTMSE'], ['Tara', 'ZT-t1', 'ZTMSE'], ['Tom', '', 'ZTMSE']]);
+    expect(JSON.stringify(XLSX.utils.sheet_to_json(wb.Sheets.About))).toContain('Role / level: ZTMSE');
+  });
+
+  it('no zonal logins: no extra read, options unchanged (Deoleo / Bajaj byte-identical)', async () => {
+    const p = fakePrisma([ladder('n', 'NSM', 6, 'Neha'), ladder('i', 'ISR', 1, 'Ishan')], []);
+    const r = await new ScratchLoginHistoryService(p).list(jwt('CLIENT_ADMIN'), {});
+    expect(p.salesHierarchyLevel.findFirst).not.toHaveBeenCalled();
+    expect(r.roles.map((o) => o.label)).toEqual(['NSM', 'ISR']);
   });
 });

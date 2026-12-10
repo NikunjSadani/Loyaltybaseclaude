@@ -10,14 +10,15 @@ import { describe, it, expect, vi } from 'vitest';
 vi.mock('@/lib/platform/tenant-resolution', () => ({ resolveTenantSync: vi.fn() }));
 vi.mock('@/lib/platform/tenant-routing-cache', () => ({ ensureWarm: vi.fn(), refreshIfStale: vi.fn() }));
 
-import { PORTAL_ROLES, getRoleHome } from '@/lib/auth-client';
+import { PORTAL_ROLES, getRoleHome, SCRATCH_PORTAL_ONLY_HOME } from '@/lib/auth-client';
+import { SCRATCH_PORTAL_HOME } from '@/lib/scratch-landing';
 import { ROLE_ROUTES } from '@/proxy';
 
 const SALES = ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR'];
 
 describe('PORTAL_ROLES.scratch', () => {
-  it('admits sales roles + CLIENT_ADMIN + MIS_USER + GIFSY_ADMIN only', () => {
-    expect([...PORTAL_ROLES.scratch].sort()).toEqual([...SALES, 'CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN'].sort());
+  it('admits sales roles + CLIENT_ADMIN + MIS_USER + GIFSY_ADMIN + ZONAL_ADMIN (ZTMSE) only', () => {
+    expect([...PORTAL_ROLES.scratch].sort()).toEqual([...SALES, 'CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN', 'ZONAL_ADMIN'].sort());
     expect(PORTAL_ROLES.scratch).not.toContain('GIFSY_STAFF');
   });
 
@@ -41,5 +42,13 @@ describe('PORTAL_ROLES.scratch', () => {
     for (const r of SALES) expect(getRoleHome(r)).toBe('/sales/dashboard');
     expect(getRoleHome('SSS')).toBe('/partner/dashboard');
     expect(getRoleHome('VENDOR')).toBe('/vendor/catalogue');
+  });
+
+  // ZTMSE phase 1 (owner-approved ⚠️ PLATFORM-WIDE 2026-12-10).
+  it('ZONAL_ADMIN: home is the scratch Home; admitted to the scratch portal and to NO other portal', () => {
+    expect(getRoleHome('ZONAL_ADMIN')).toBe('/scratch/home');
+    expect(SCRATCH_PORTAL_ONLY_HOME).toBe(SCRATCH_PORTAL_HOME);
+    expect(PORTAL_ROLES.scratch).toContain('ZONAL_ADMIN');
+    for (const p of ['admin', 'partner', 'sales', 'gifsy', 'vendor'] as const) expect(PORTAL_ROLES[p]).not.toContain('ZONAL_ADMIN');
   });
 });

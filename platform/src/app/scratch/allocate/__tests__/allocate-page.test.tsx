@@ -725,6 +725,84 @@ describe('audit fixes (2026-12-07)', () => {
   });
 });
 
+describe('zonal admin (ZTMSE, 2026-12-10)', () => {
+  // ZTMSE Tara holds Gold 9; zone = Zara (ZNM) → Ravi (RSM) → Xavi (XSR, holds Gold 3)
+  const ZT = person('zt', 'Tara', { levelName: 'ZTMSE', levelCode: 'ZONAL', level: 50, isZonal: true, reportingToId: 'nsm', balances: { g: b({ received: 12, allocated: 3, held: 9 }), s: b() } });
+  const ZONE = [
+    person('znm', 'Zara', { levelName: 'ZNM', levelCode: 'ZNM', level: 2, reportingToId: 'nsm' }),
+    person('rsm', 'Ravi', { levelName: 'RSM', levelCode: 'RSM', level: 3, reportingToId: 'znm' }),
+    person('xsr', 'Xavi', { levelName: 'XSR', levelCode: 'XSR', level: 5, reportingToId: 'rsm', balances: { g: b({ received: 3, held: 3 }), s: b() } }),
+  ];
+  const zonal = (status: string, znm = true, members = ZONE) => ({
+    ...VIEW,
+    actor: { kind: 'ZONAL', canMove: true, me: ZT, zone: { znm: znm ? { id: 'znm', name: 'Zara', employeeCode: 'E-znm', removed: false } : null, status, label: 'ZTMSE' } },
+    pool: null,
+    members,
+    removedHolders: [],
+    removedHeldTotal: 0,
+  });
+
+  it('banner names the zone; My Card Balance = own stock; picker = zone members; allocate sends the request', async () => {
+    api.team.mockResolvedValue({ ok: true, data: zonal('OK') });
+    api.allocate.mockResolvedValue(MOVE('ALLOCATE', '2 Gold cards allocated from Tara to Xavi.'));
+    render(<ScratchAllocatePage />);
+    await ready();
+    expect(screen.getByTestId('allocate-zone-banner')).toHaveTextContent('Your zone: Zara (E-znm) and everyone below them.');
+    expect(screen.getByTestId('allocate-zone-banner')).toHaveAttribute('data-tone', 'info');
+    expect(cells(screen.getByTestId('all-clubs-row-g'))).toEqual(['12', '3', '0', '0', '9']);
+    expect(pickerOptions('employee-hq')).toEqual(['E-znm – Zara', 'E-rsm – Ravi', 'E-xsr – Xavi']);
+    expect(clubOptions()[0]).toMatch(/Gold.*9/);
+    pick('employee-hq', 'E-xsr – Xavi');
+    fireEvent.change(screen.getByLabelText('Number of Cards'), { target: { value: '2' } });
+    fireEvent.click(submitButton('Allocate Cards'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirm allocation' }));
+    await waitFor(() => expect(api.allocate).toHaveBeenCalledWith('c1', expect.objectContaining({ clubId: 'g', toSalesUserId: 'xsr', count: 2 })));
+  });
+
+  it('zone not set: a loud banner, nobody to give to, and the reason in place of the picker list', async () => {
+    api.team.mockResolvedValue({ ok: true, data: zonal('NO_ZONE', false, []) });
+    render(<ScratchAllocatePage />);
+    await ready();
+    expect(screen.getByTestId('allocate-zone-banner')).toHaveTextContent('Zone not set — ask head office to pick your ZNM on the Employee hierarchy page.');
+    expect(screen.getByTestId('allocate-zone-banner')).toHaveAttribute('data-tone', 'warn');
+    expect(pickerOptions('employee-hq')).toEqual([]);
+    expect(screen.getByText(/You cannot give cards until head office sets your zone/)).toBeInTheDocument();
+  });
+
+  it('removed ZNM: cannot give (says why) but can still take back from the zone', async () => {
+    api.team.mockResolvedValue({ ok: true, data: zonal('ZNM_REMOVED') });
+    render(<ScratchAllocatePage />);
+    await ready();
+    expect(screen.getByTestId('allocate-zone-banner')).toHaveTextContent(/has been removed/);
+    expect(pickerOptions('employee-hq')).toEqual([]);
+    fireEvent.click(screen.getByRole('button', { name: '− Retrieve Cards' }));
+    expect(pickerOptions('employee-hq')).toEqual(['E-xsr – Xavi']);
+  });
+
+  it('retrieve preview for cards someone else gave into the zone explains the route', async () => {
+    api.team.mockResolvedValue({ ok: true, data: zonal('OK') });
+    api.previewRetrieval.mockResolvedValue(PREVIEW('2 Gold cards will move from Xavi to you.', { wholePathReversed: 2 }));
+    render(<ScratchAllocatePage />);
+    await ready();
+    fireEvent.click(screen.getByRole('button', { name: '− Retrieve Cards' }));
+    pick('employee-hq', 'E-xsr – Xavi');
+    fireEvent.change(screen.getByLabelText('Number of Cards'), { target: { value: '2' } });
+    fireEvent.click(submitButton('Retrieve Cards'));
+    expect(await screen.findByTestId('zonal-retrieve-note')).toHaveTextContent('given into your zone by someone else (the NSM, head office or another ZTMSE)');
+  });
+
+  it('an NSM sees the ZTMSE as a recipient labelled with the client label only', async () => {
+    const nsmView = { ...VIEW, members: [...MEMBERS, person('zt', 'Tara', { levelName: 'ZTMSE', levelCode: 'ZONAL', level: 50, isZonal: true })] };
+    api.team.mockResolvedValue({ ok: true, data: nsmView });
+    render(<ScratchAllocatePage />);
+    await ready();
+    const role = screen.getByLabelText('Allocation to') as HTMLSelectElement;
+    expect(within(role).getAllByRole('option').map((o) => o.textContent)).toContain('ZTMSE');
+    expect(within(role).getAllByRole('option').map((o) => o.textContent)).not.toContain('ZTMSE (ZONAL)');
+    expect(screen.queryByTestId('allocate-zone-banner')).toBeNull();
+  });
+});
+
 /** The full-width submit button (not the aria-pressed Operation toggle of the same name). */
 function submitButton(name: string): HTMLElement {
   const all = screen.getAllByRole('button', { name });

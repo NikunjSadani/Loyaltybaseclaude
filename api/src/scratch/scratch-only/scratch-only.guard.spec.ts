@@ -24,6 +24,7 @@ import {
   SCRATCH_ONLY_BLOCKED_CODE,
   SCRATCH_ONLY_BLOCKED_MESSAGE,
   SCRATCH_ONLY_WARN_EVERY_MS,
+  SCRATCH_PORTAL_ONLY_ROLE_MESSAGE,
   ScratchOnlyGuard,
 } from './scratch-only.guard';
 
@@ -123,6 +124,27 @@ describe('ScratchOnlyGuard — decision table', () => {
     const { guard, isScratchOnly } = makeGuard([SCRATCH_ONLY]);
     await expect(guard.canActivate(ctx({ ...BLOCKED, user }))).resolves.toBe(true);
     expect(isScratchOnly).not.toHaveBeenCalled();
+  });
+
+  // ZTMSE (owner-approved ⚠️ PLATFORM-WIDE 2026-12-10): the ZONAL_ADMIN login is scratch-portal-only on EVERY brand.
+  it.each([
+    ['a scratch-only brand', SCRATCH_ONLY, [SCRATCH_ONLY]],
+    ['a MIXED brand (not scratch-only)', 'mixedco', [SCRATCH_ONLY]],
+    ['a brand with no scratch flags at all', 'deoleo', [] as string[]],
+  ])('ZONAL_ADMIN on %s × non-scratch route → 403 with the portal-only message', async (_l, clientId, set) => {
+    const { guard } = makeGuard(set as string[]);
+    for (const r of [BLOCKED, BLOCKED_2, { controller: SalesController as Ctor, handler: 'getTeam' }]) {
+      const e = await refusal(guard.canActivate(ctx({ ...r, user: u('ZONAL_ADMIN', clientId as string) })));
+      expect(e).toBeInstanceOf(ForbiddenException);
+      expect(e.getResponse()).toEqual({ message: SCRATCH_PORTAL_ONLY_ROLE_MESSAGE, details: { code: SCRATCH_ONLY_BLOCKED_CODE } });
+    }
+  });
+
+  it('ZONAL_ADMIN on a mixed brand × scratch-module / landing / shared allow-list / auth route → passes this guard', async () => {
+    const { guard } = makeGuard([]);
+    for (const r of [SCRATCH, LANDING, SHARED, AUTH_ME]) {
+      await expect(guard.canActivate(ctx({ ...r, user: u('ZONAL_ADMIN', 'mixedco') }))).resolves.toBe(true);
+    }
   });
 
   it('@Public route → untouched, with or without a user (outlet pages /public/scratch/**, webhooks, health)', async () => {

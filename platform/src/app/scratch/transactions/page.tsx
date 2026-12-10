@@ -171,7 +171,7 @@ function Transactions({ me, campaign, picker, initial }: { me: ScratchMe; campai
         <div>
           <h1 className="text-xl font-semibold text-gray-900">Transactions</h1>
           <p className="text-sm text-gray-500">
-            {sales ? 'Redemptions by you and your team.' : 'Every redemption of the brand.'}
+            {me.sales?.zonal ? 'Redemptions in your zone.' : sales ? 'Redemptions by you and your team.' : 'Every redemption of the brand.'}
             {me.seesAmounts ? '' : ' Amounts show only after the outlet scratches.'}
             {me.readOnly ? ' View only.' : ''}
           </p>

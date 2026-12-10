@@ -21,7 +21,7 @@ const RETURN_TO_PORTALS: Record<string, string[]> = {
   '/sales': ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR'],
   // Scratch-card staff portal (owner 2026-11-30, platform-wide approved) — mirrors PORTAL_ROLES.scratch / proxy
   // ROLE_ROUTES['/scratch'] (no GIFSY_STAFF, OQ-4). A signed-out deep link to /scratch/... survives sign-in.
-  '/scratch': ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR', 'CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN'],
+  '/scratch': ['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR', 'CLIENT_ADMIN', 'MIS_USER', 'GIFSY_ADMIN', 'ZONAL_ADMIN'],
 };
 
 /**

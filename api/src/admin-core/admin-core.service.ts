@@ -79,7 +79,13 @@ import {
   SetVisibilityCaptureModeDto,
   UpsertSettingDto,
 } from './dto/settings.dto';
-import { HierarchyConfigDto, TaskConfigDto } from './dto/config.dto';
+import {
+  CreateZonalEmployeeDto,
+  HierarchyConfigDto,
+  TaskConfigDto,
+  ZonalLevelDto,
+  ZonalZoneDto,
+} from './dto/config.dto';
 import {
   DEOLEO_HIERARCHY,
   HierarchyEmployee,
@@ -87,6 +93,8 @@ import {
   isVacantPlaceholderUser,
   mapRoleCodeToUserRole,
   persistHierarchy,
+  resyncZonalReporting,
+  zonalLabelOf,
   formerEmployeeName,
   syntheticPlaceholderPhone,
   vacatedUserData,
@@ -101,9 +109,46 @@ export const VACATE_NEEDS_BOTH_MSG =
 export const VACANT_LOGIN_REACTIVATE_MSG =
   'This login belongs to a vacant position and cannot be reactivated. To give the position to someone, use "Fill vacant position" on the Employee Hierarchy page.';
 export const POSITION_CHANGED_MSG = 'This position was changed by someone else — reload and try again.';
+/** 409 `details.code` when an employee edit would move a zonal admin to another NSM — resend with confirmZonalMove. */
+export const ZONAL_MOVE_CONFIRM_CODE = 'ZONAL_MOVE_CONFIRM';
 export const FILL_VACANT_NEEDS_BOTH_MSG =
   "To fill this vacant position, enter both the new person's name and a 10-digit phone.";
 import { descendantSalesUserIds } from '../sales/sales-hierarchy-access.helper';
+import {
+  isSideLevel,
+  isZonalLevel,
+  ZONAL_DEFAULT_LABEL,
+  ZONAL_LEVEL_CODE,
+  ZONAL_LEVEL_NUMBER,
+  ZNM_LEVEL_CODE,
+  zonalReportingTargetId,
+  zoneMembers,
+  zoneStatusOf,
+  type ZoneStatus,
+} from '../sales/zonal';
+import { scratchFlagsOf } from '../scratch/campaign-live';
+
+/** One zonal admin on the Employee hierarchy page's panel (GET /admin/hierarchy-config → `zonal.rows`). */
+export interface ZonalPanelRow {
+  salesUserId: string;
+  code: string;
+  name: string | null;
+  mobile: string | null;
+  status: 'ACTIVE' | 'INACTIVE' | 'VACANT';
+  znmCode: string | null;
+  znmName: string | null;
+  zoneStatus: ZoneStatus;
+  nsmCode: string | null;
+  nsmName: string | null;
+  cardsHeld: number;
+}
+export interface ZonalPanel {
+  enabled: boolean;
+  label: string;
+  rows: ZonalPanelRow[];
+  /** IDs of REMOVED zonal admins (enabled panel only) — the chain upload refuses them ("use a new ID"). */
+  removedCodes?: string[];
+}
 import { UpdateEmployeeDto } from './dto/sales-users.dto';
 import {
   loadAvailableOutletTypes,
@@ -233,6 +278,22 @@ export class AdminCoreService {
     if (caller.role === 'GIFSY_ADMIN') return;
     if (target.role === 'GIFSY_ADMIN' || target.role === 'GIFSY_STAFF') {
       throw new ForbiddenException('Operator accounts can only be managed by the platform owner.');
+    }
+  }
+
+  /**
+   * ZTMSE (owner 2026-12-10): the ZONAL_ADMIN role belongs to a zonal POSITION (Employee hierarchy page → zonal panel)
+   * and moves only with it. The generic User Accounts surface may neither mint it nor change a zonal admin's login to
+   * another role (that would leave a zonal position with a sales / admin login — role ↔ position drift). Every caller,
+   * the platform owner included. A no-op for every other role change.
+   */
+  private assertNotZonalRoleChange(currentRole: UserRole | null, nextRole: UserRole | undefined): void {
+    if (nextRole === undefined || nextRole === currentRole) return;
+    if (nextRole === 'ZONAL_ADMIN') {
+      throw new BadRequestException('A zonal admin login is created on the Employee hierarchy page (zonal admin panel), not here.');
+    }
+    if (currentRole === 'ZONAL_ADMIN') {
+      throw new BadRequestException("A zonal admin's role follows their position — manage it on the Employee hierarchy page.");
     }
   }
 
@@ -406,7 +467,16 @@ export class AdminCoreService {
           // employee edit form (Level + Reports-to) without a second fetch per row.
           // employeeCode lets the Employee Hierarchy tab match the fetched row to the clicked
           // row EXACTLY (the search is a `contains`, so an exact-code check disambiguates).
-          salesUser: { select: { id: true, employeeCode: true, hierarchyLevelId: true, reportingToId: true } },
+          // hierarchyLevel name: lets the role badge show the client's label for a zonal admin (e.g. "ZTMSE").
+          salesUser: {
+            select: {
+              id: true,
+              employeeCode: true,
+              hierarchyLevelId: true,
+              reportingToId: true,
+              hierarchyLevel: { select: { name: true } },
+            },
+          },
         },
         skip,
         take: limit,
@@ -457,6 +527,7 @@ export class AdminCoreService {
 
     // GLB-4: reject disallowed role assignments before any write
     this.assertRoleAssignable(user, dto.role);
+    this.assertNotZonalRoleChange(null, dto.role);
 
     // The ACTIVE-scoped pre-check above no longer pre-blocks an INACTIVE/PENDING holder, so a
     // race (two concurrent creates, or a create racing a reactivation) can reach the partial
@@ -584,6 +655,7 @@ export class AdminCoreService {
     // the guard when no role change is requested (dto.role is absent).
     if (dto.role !== undefined) {
       this.assertRoleAssignable(user, dto.role);
+      this.assertNotZonalRoleChange(target.role, dto.role);
     }
 
     const phoneChanged = Boolean(dto.phone && dto.phone !== target.phone);
@@ -736,12 +808,15 @@ export class AdminCoreService {
       const salesUserIds = salesUsers.map((s) => s.id);
       const userIds = salesUsers.map((s) => s.userId);
       const now = new Date();
+      // ZTMSE: removing an NSM moves the zonal admins below it to the next NSM up (same transaction).
+      const resyncZonal = await this.tenantHasZonalLevel(clientId);
 
       await this.prisma.$transaction(async (tx) => {
         await tx.salesUser.updateMany({
           where: { id: { in: salesUserIds } },
           data: { isActive: false, deletedAt: now },
         });
+        if (resyncZonal) await resyncZonalReporting(tx, clientId);
 
         await tx.user.updateMany({
           where: { id: { in: userIds } },
@@ -802,11 +877,18 @@ export class AdminCoreService {
       // Validate new XSR — MUST be tenant-scoped (no cross-tenant assignment).
       const newXsr = await this.prisma.salesUser.findFirst({
         where: { employeeCode: newXsrEmployeeCode.trim(), deletedAt: null, isActive: true, clientId },
-        select: { id: true },
+        select: { id: true, hierarchyLevel: { select: { code: true, name: true } } },
       });
       if (!newXsr) {
         throw new BadRequestException(
           `XSR with employee code ${newXsrEmployeeCode} not found or inactive`,
+        );
+      }
+      // ZTMSE: a zonal admin (side position) never holds outlets.
+      const newLevel = (newXsr as { hierarchyLevel?: { code?: string | null; name?: string | null } | null }).hierarchyLevel;
+      if (isSideLevel(newLevel?.code)) {
+        throw new BadRequestException(
+          `${newXsrEmployeeCode.trim()} is a ${newLevel?.name?.trim() || 'zonal admin'} — outlets can only be given to someone in the reporting chain.`,
         );
       }
 
@@ -899,10 +981,14 @@ export class AdminCoreService {
     // unknown id or one in another tenant (never leak / edit a cross-tenant employee).
     const salesUser = await this.prisma.salesUser.findFirst({
       where: { id: salesUserId, clientId },
-      include: { user: true },
+      include: { user: true, hierarchyLevel: { select: { code: true, name: true } } },
     });
     if (!salesUser || !salesUser.user) throw new NotFoundException('Employee not found');
     const target = salesUser.user;
+    // ZTMSE (owner 2026-12-10): a zonal admin is a SIDE position — its reporting line follows its zone.
+    const currentLevelCode = (salesUser as { hierarchyLevel?: { code?: string | null } | null }).hierarchyLevel?.code ?? null;
+    const isZonalPosition = isSideLevel(currentLevelCode);
+    const ownLevelName = (salesUser as { hierarchyLevel?: { name?: string | null } | null }).hierarchyLevel?.name?.trim() || 'zonal admin';
 
     // Operator-row guard — a non-owner (e.g. a GIFSY_STAFF with the hierarchy permission)
     // must never mutate a platform-operator login through this surface (Finding A family).
@@ -960,16 +1046,27 @@ export class AdminCoreService {
     const levelChanged =
       dto.hierarchyLevelId !== undefined && dto.hierarchyLevelId !== salesUser.hierarchyLevelId;
     let newUserRole: UserRole | undefined;
+    let newLevelCode: string | undefined;
     if (levelChanged) {
       // The target level MUST belong to this tenant (SalesHierarchyLevel is per-tenant).
       const level = await this.prisma.salesHierarchyLevel.findFirst({
         where: { id: dto.hierarchyLevelId, clientId },
-        select: { id: true, code: true },
+        select: { id: true, code: true, name: true },
       });
       if (!level) throw new BadRequestException('Hierarchy level not found in this tenant');
+      // ZTMSE: a position never moves between the reporting chain and the zonal side level here (both ways) —
+      // zonal admins are added on the Employee hierarchy page's own panel (they need a zone, a ZONAL_ADMIN login).
+      if (isSideLevel(level.code) !== isZonalPosition) {
+        throw new BadRequestException(
+          isZonalPosition
+            ? `A ${ownLevelName} cannot be moved into the reporting chain. Remove them and add the person to the chain instead.`
+            : `Someone in the reporting chain cannot be made a ${(level as { name?: string }).name?.trim() || 'zonal admin'} here. Add them in the ${(level as { name?: string }).name?.trim() || 'zonal admin'} panel on the Employee hierarchy page instead.`,
+        );
+      }
       // Role is stored in TWO places — keep the coarse User.role bucket in lock-step with the
       // fine SalesUser level, exactly as the bulk upload does (persistHierarchy).
       newUserRole = mapRoleCodeToUserRole(level.code);
+      newLevelCode = level.code;
       // Defense-in-depth: the derived bucket is always a sales role, but re-assert the caller
       // is permitted to assign it (never lets this path mint a privileged role).
       this.assertRoleAssignable(caller, newUserRole);
@@ -1003,6 +1100,11 @@ export class AdminCoreService {
     // undefined → no change; null → clear (top of tree); a string → validate + cycle-check.
     const reportingProvided = dto.reportingToId !== undefined;
     const newReportingToId: string | null = dto.reportingToId ?? null;
+    if (reportingProvided && isZonalPosition && newReportingToId !== (salesUser.reportingToId ?? null)) {
+      throw new BadRequestException(
+        `A ${ownLevelName}'s reporting line follows their zone — change their zone (pick a ZNM) instead.`,
+      );
+    }
     if (reportingProvided && newReportingToId !== null) {
       // (b) must not be the employee itself.
       if (newReportingToId === salesUserId) {
@@ -1020,10 +1122,17 @@ export class AdminCoreService {
             { user: { phone: { startsWith: VACANT_PHONE_PREFIX }, status: { not: 'ACTIVE' } } },
           ],
         },
-        select: { id: true },
+        select: { id: true, hierarchyLevel: { select: { code: true, name: true } } },
       });
       if (!manager) {
         throw new BadRequestException('Reporting manager not found or is inactive in this tenant');
+      }
+      // ZTMSE: nobody reports to a zonal admin (a side position, never on anyone's upward chain).
+      const mgrLevel = (manager as { hierarchyLevel?: { code?: string | null; name?: string | null } | null }).hierarchyLevel;
+      if (isSideLevel(mgrLevel?.code)) {
+        throw new BadRequestException(
+          `Nobody can report to a ${mgrLevel?.name?.trim() || 'zonal admin'}. Pick someone in the reporting chain.`,
+        );
       }
       // (c) must NOT be inside the employee's own descendant subtree (would create a cycle).
       const edges = await this.prisma.salesUser.findMany({
@@ -1063,6 +1172,22 @@ export class AdminCoreService {
     // activity / installs. The position (SalesUser) is re-pointed — code / level / reporting line /
     // outlet assignments unchanged.
     let filledUserId: string | null = null;
+    // ZTMSE: a level / reports-to change can move a ZNM (or an NSM) — every zonal admin's reporting line follows its
+    // zone's NSM, re-synced in the SAME transaction (only on a tenant with the zonal level).
+    const resyncZonal = (levelChanged || reportingProvided) && (await this.tenantHasZonalLevel(clientId));
+    // ZTMSE review: a move that changes a zonal admin's NSM (a ZNM moved to another NSM, a ZNM's level changed, …)
+    // is shown BEFORE saving — refused with the plain warning until the caller confirms (`confirmZonalMove`).
+    if (resyncZonal) {
+      const zonalWarning = await this.zonalMovePreview(
+        clientId,
+        salesUserId,
+        reportingProvided ? newReportingToId : undefined,
+        levelChanged ? newLevelCode : undefined,
+      );
+      if (zonalWarning && dto.confirmZonalMove !== true) {
+        throw new ConflictException({ message: zonalWarning, details: { code: ZONAL_MOVE_CONFIRM_CODE, warning: zonalWarning } });
+      }
+    }
 
     // ── ONE transaction: User + SalesUser together (can't drift) + audit ──────────────────────
     // M3: every write is CONDITIONAL on the state we validated against (the login's phone + status
@@ -1107,6 +1232,7 @@ export class AdminCoreService {
           // No push may ever reach a departed person (H1).
           if (vacating) await tx.pushSubscription.deleteMany({ where: { userId: target.id } });
         }
+        if (resyncZonal) await resyncZonalReporting(tx, clientId);
 
         await tx.auditLog.create({
           data: {
@@ -2068,12 +2194,16 @@ export class AdminCoreService {
   // HIERARCHY-CONFIG — admin/hierarchy-config
   // ════════════════════════════════════════════════════════════════════════
 
-  async getHierarchyConfig(user: JwtPayload): Promise<{ employees: unknown[] }> {
+  async getHierarchyConfig(user: JwtPayload): Promise<{ employees: unknown[]; zonal?: ZonalPanel }> {
     const setting = await this.prisma.programSetting.findFirst({
       where: { clientId: user.clientId, settingKey: AdminCoreService.HIERARCHY_KEY },
     });
     const snapshot = (setting?.settingValue as HierarchyEmployeeSnapshot[]) ?? [];
-    if (snapshot.length === 0) return { employees: snapshot };
+    // ZTMSE: the additive zonal panel — absent (response unchanged) for a tenant that has not turned the level on
+    // and is neither a scratch-card tenant nor viewed by a Gifsy operator (Deoleo / Bajaj client admins).
+    const zonal = await this.zonalPanel(user);
+    const withZonal = <T extends { employees: unknown[] }>(r: T) => (zonal ? { ...r, zonal } : r);
+    if (snapshot.length === 0) return withZonal({ employees: snapshot });
 
     // The snapshot is a denormalized blob rewritten only by the bulk Excel upload. A
     // single-employee edit (updateEmployee) writes the RELATIONAL tables, not this blob,
@@ -2094,7 +2224,14 @@ export class AdminCoreService {
     });
     const liveByCode = new Map(salesUsers.map((s) => [s.employeeCode, s]));
 
-    const employees = snapshot.map((e) => {
+    // ZTMSE: a zonal admin is never a chain row (it is listed in `zonal.rows`) — drop any that a file carried.
+    const chainSnapshot = snapshot.filter(
+      (e) =>
+        !(e && typeof e === 'object') ||
+        !(isSideLevel(liveByCode.get(e.id)?.hierarchyLevel?.code) || isSideLevel(e.roleCode as string | undefined)),
+    );
+
+    const employees = chainSnapshot.map((e) => {
       if (!e || typeof e !== 'object') return e;
       const live = liveByCode.get(e.id);
       if (!live) return e; // no linked SalesUser → as-is
@@ -2123,7 +2260,459 @@ export class AdminCoreService {
         reportsToId: live.reportingTo?.employeeCode ?? null,
       };
     });
-    return { employees };
+    return withZonal({ employees });
+  }
+
+  // ════════════════════════════════════════════════════════════════════════
+  // ZONAL ADMIN (ZTMSE) — owner-approved ⚠️ PLATFORM-WIDE 2026-12-10
+  // A side position beside the ZNM (level code 'ZONAL', level 50, name = the client's label) whose login is a
+  // ZONAL_ADMIN. Zone = SalesUser.zoneZnmId (the ZNM + all descendants — api/src/sales/zonal.ts). Its reporting line
+  // is always derived: the nearest NSM above the zone (resyncZonalReporting), never set by hand.
+  // ════════════════════════════════════════════════════════════════════════
+
+  /**
+   * True when the tenant has the zonal level turned on — gates every zonal re-sync on the shared write paths, so a
+   * tenant without it (Deoleo / Bajaj) takes exactly the old path (one cheap probe, no tenant-wide read).
+   */
+  private async tenantHasZonalLevel(clientId: string): Promise<boolean> {
+    const row = (await this.prisma.salesHierarchyLevel.findFirst({
+      where: { clientId, code: ZONAL_LEVEL_CODE },
+      select: { id: true, code: true },
+    })) as { code?: string } | null | undefined;
+    return !!row && isZonalLevel(row.code);
+  }
+
+  /**
+   * The plain warning for an edit that would change some zonal admin's NSM (same wording as a zone change): who moves
+   * from which NSM to which, the cards they hold (kept), and the cards their old NSM gave them (they stay counted as
+   * given by the old NSM, so that NSM's Summary table no longer adds up for them). undefined when nobody's NSM changes.
+   */
+  private async zonalMovePreview(
+    clientId: string,
+    movedId: string,
+    newManagerId: string | null | undefined,
+    newLevelCode: string | undefined,
+  ): Promise<string | undefined> {
+    const rows = ((await this.prisma.salesUser.findMany({
+      where: { clientId },
+      select: {
+        id: true,
+        employeeCode: true,
+        reportingToId: true,
+        isActive: true,
+        deletedAt: true,
+        zoneZnmId: true,
+        hierarchyLevel: { select: { code: true, name: true } },
+        user: { select: { name: true } },
+      },
+    })) ?? []) as Array<{
+      id: string;
+      employeeCode: string;
+      reportingToId: string | null;
+      isActive: boolean;
+      deletedAt: Date | null;
+      zoneZnmId: string | null;
+      hierarchyLevel: { code: string; name: string } | null;
+      user: { name: string | null } | null;
+    }>;
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    const lvAfter = new Map(rows.map((r) => [r.id, r.hierarchyLevel?.code ?? null]));
+    if (newLevelCode !== undefined) lvAfter.set(movedId, newLevelCode);
+    const edgesAfter = rows.map((r) => (r.id === movedId && newManagerId !== undefined ? { ...r, reportingToId: newManagerId } : r));
+    const nameOf = (id: string | null) => {
+      const r = id ? byId.get(id) : undefined;
+      return r ? (r.user?.name ? `${r.user.name}, ${r.employeeCode}` : r.employeeCode) : null;
+    };
+    const sentences: string[] = [];
+    for (const zt of rows) {
+      if (zt.deletedAt != null || !isZonalLevel(zt.hierarchyLevel?.code)) continue;
+      const before = zt.reportingToId ?? null;
+      const znmOk = !!zt.zoneZnmId && String(lvAfter.get(zt.zoneZnmId) ?? '').trim().toUpperCase() === ZNM_LEVEL_CODE;
+      const after = znmOk ? zonalReportingTargetId(zt.zoneZnmId, edgesAfter, (id) => lvAfter.get(id) ?? null) : null;
+      if (before === after) continue;
+      const label = zt.hierarchyLevel?.name?.trim() || ZONAL_DEFAULT_LABEL;
+      const [held, fromOld] = await Promise.all([
+        this.prisma.scratchCard.count({ where: { clientId, status: 'HELD', holderSalesUserId: zt.id } }),
+        before ? this.prisma.scratchCard.count({ where: { clientId, allocPath: { hasEvery: [before, zt.id] } } }) : Promise.resolve(0),
+      ]);
+      let s = `${label} ${zt.user?.name ?? zt.employeeCode} (${zt.employeeCode}) will report to ${nameOf(after) ?? 'no NSM'} instead of ${nameOf(before) ?? 'no NSM'}.`;
+      if (held > 0) s += ` They hold ${held} card${held === 1 ? '' : 's'} — they keep them.`;
+      if (fromOld > 0) {
+        s += ` ${fromOld} card${fromOld === 1 ? '' : 's'} came to them from ${nameOf(before)}; those stay counted as given by that NSM, so that NSM's Summary table will no longer add up for them.`;
+      }
+      sentences.push(s);
+    }
+    return sentences.length ? sentences.join(' ') : undefined;
+  }
+
+  private async loadZonalLevelRow(clientId: string): Promise<{ id: string; name: string } | null> {
+    return this.prisma.salesHierarchyLevel.findFirst({
+      where: { clientId, code: ZONAL_LEVEL_CODE },
+      select: { id: true, name: true },
+    });
+  }
+
+  private async scratchCardsOn(clientId: string): Promise<boolean> {
+    try {
+      const config = await this.tenant.resolveClient(clientId);
+      return scratchFlagsOf((config as { features?: unknown } | undefined)?.features).scratchCards;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * The Employee hierarchy page's zonal panel. null (key omitted) when the level is off AND the tenant has no
+   * scratch cards AND the caller is not a Gifsy operator — so every existing tenant's page is unchanged.
+   */
+  private async zonalPanel(user: JwtPayload): Promise<ZonalPanel | null> {
+    const clientId = user.clientId;
+    const level = await this.loadZonalLevelRow(clientId);
+    if (!level) {
+      // Offered only where it can be used: a scratch-card tenant (phase 1 = scratch cards). Deoleo / Bajaj (no
+      // scratch cards) get exactly `{ employees }` — for Gifsy operators too.
+      return (await this.scratchCardsOn(clientId)) ? { enabled: false, label: ZONAL_DEFAULT_LABEL, rows: [] } : null;
+    }
+    const label = zonalLabelOf(level);
+    const removedCodes = (
+      ((await this.prisma.salesUser.findMany({
+        where: { clientId, hierarchyLevelId: level.id, deletedAt: { not: null } },
+        select: { employeeCode: true },
+        orderBy: { employeeCode: 'asc' },
+      })) ?? []) as Array<{ employeeCode: string }>
+    ).map((r) => r.employeeCode);
+    const people = await this.prisma.salesUser.findMany({
+      where: { clientId, hierarchyLevelId: level.id, deletedAt: null },
+      select: {
+        id: true,
+        employeeCode: true,
+        isActive: true,
+        zoneZnmId: true,
+        user: { select: { name: true, phone: true, status: true } },
+        reportingTo: { select: { employeeCode: true, user: { select: { name: true } } } },
+      },
+      orderBy: { employeeCode: 'asc' },
+    });
+    if (people.length === 0) return { enabled: true, label, rows: [], removedCodes };
+    const znmIds = [...new Set(people.map((p) => p.zoneZnmId).filter((x): x is string => !!x))];
+    const [znms, held] = await Promise.all([
+      this.prisma.salesUser.findMany({
+        where: { clientId, id: { in: znmIds } },
+        select: {
+          id: true,
+          employeeCode: true,
+          isActive: true,
+          deletedAt: true,
+          user: { select: { name: true, phone: true, status: true } },
+          hierarchyLevel: { select: { code: true } },
+        },
+      }),
+      this.prisma.scratchCard.groupBy({
+        by: ['holderSalesUserId'],
+        where: { clientId, status: 'HELD', holderSalesUserId: { in: people.map((p) => p.id) } },
+        _count: { _all: true },
+      }),
+    ]);
+    const znmById = new Map(znms.map((z) => [z.id, z]));
+    const heldBy = new Map(held.map((h) => [h.holderSalesUserId, h._count._all]));
+    const rows: ZonalPanelRow[] = people.map((p) => {
+      const z = p.zoneZnmId ? znmById.get(p.zoneZnmId) : undefined;
+      const zoneStatus = zoneStatusOf(
+        p.zoneZnmId,
+        z ? { deletedAt: z.deletedAt, isActive: z.isActive, levelCode: z.hierarchyLevel?.code ?? null } : undefined,
+      );
+      const vacant = isVacantPlaceholderUser(p.user);
+      return {
+        salesUserId: p.id,
+        code: p.employeeCode,
+        name: vacant ? null : (p.user?.name ?? null),
+        mobile: vacant ? null : (p.user?.phone ?? null),
+        status: vacant ? 'VACANT' : p.isActive && p.user?.status === 'ACTIVE' ? 'ACTIVE' : 'INACTIVE',
+        znmCode: z && zoneStatus !== 'ZNM_INVALID' ? z.employeeCode : null,
+        znmName: z && zoneStatus !== 'ZNM_INVALID' && !isVacantPlaceholderUser(z.user) ? (z.user?.name ?? null) : null,
+        zoneStatus,
+        nsmCode: p.reportingTo?.employeeCode ?? null,
+        nsmName: p.reportingTo?.user?.name ?? null,
+        cardsHeld: heldBy.get(p.id) ?? 0,
+      };
+    });
+    return { enabled: true, label, rows, removedCodes };
+  }
+
+  /** Validate a ZNM pick for a zone: a live (non-removed) ZNM-level position of THIS tenant. */
+  private async resolveZnmForZone(clientId: string, znmEmployeeCode: string) {
+    const code = znmEmployeeCode.trim();
+    const znm = await this.prisma.salesUser.findFirst({
+      where: { clientId, employeeCode: code, deletedAt: null },
+      select: { id: true, employeeCode: true, isActive: true, deletedAt: true, hierarchyLevel: { select: { code: true, name: true } } },
+    });
+    if (!znm) throw new BadRequestException(`No employee with ID ${code} in this hierarchy.`);
+    if ((znm.hierarchyLevel?.code ?? '').trim().toUpperCase() !== ZNM_LEVEL_CODE) {
+      throw new BadRequestException(
+        `${code} is ${znm.hierarchyLevel?.name ? `a ${znm.hierarchyLevel.name}` : 'not a ZNM'} — a zone is picked by its ZNM.`,
+      );
+    }
+    return znm;
+  }
+
+  /**
+   * POST /admin/hierarchy-config/zonal-level { label? } — turn the zonal side level on (level 50, code ZONAL), or
+   * rename it when already on. Idempotent. AuditLog.
+   */
+  async enableZonalLevel(user: JwtPayload, dto: ZonalLevelDto) {
+    const clientId = user.clientId;
+    const label = (dto?.label ?? '').trim() || ZONAL_DEFAULT_LABEL;
+    const existing = await this.loadZonalLevelRow(clientId);
+    if (!existing && !(await this.scratchCardsOn(clientId))) {
+      throw new ConflictException(
+        'Zonal admins work with scratch cards, which are not switched on for this client. Switch on scratch cards first.',
+      );
+    }
+    let level: { id: string; name: string };
+    try {
+      level = existing
+        ? await this.prisma.salesHierarchyLevel.update({ where: { id: existing.id }, data: { name: label }, select: { id: true, name: true } })
+        : await this.prisma.salesHierarchyLevel.create({
+            data: { clientId, code: ZONAL_LEVEL_CODE, name: label, level: ZONAL_LEVEL_NUMBER },
+            select: { id: true, name: true },
+          });
+    } catch (e) {
+      if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') {
+        throw new ConflictException('This hierarchy already has a level in the zonal admin slot — contact Gifsy support.');
+      }
+      throw e;
+    }
+    await this.prisma.auditLog.create({
+      data: {
+        action: existing ? 'UPDATE' : 'CREATE',
+        entityType: 'SALES_HIERARCHY_LEVEL',
+        entityId: level.id,
+        actorId: user.sub,
+        metadata: { event: existing ? 'zonal_level_renamed' : 'zonal_level_enabled', label, previousLabel: existing?.name ?? null },
+      },
+    });
+    return { zonal: (await this.zonalPanel(user)) ?? { enabled: true, label, rows: [] } };
+  }
+
+  /**
+   * DELETE /admin/hierarchy-config/zonal-level — turn the level off. 409 while any position (live OR removed — a
+   * removed one keeps its card history) uses it: the level row is the FK of those positions.
+   */
+  async disableZonalLevel(user: JwtPayload) {
+    const clientId = user.clientId;
+    const level = await this.loadZonalLevelRow(clientId);
+    if (!level) return { zonal: (await this.zonalPanel(user)) ?? null };
+    const label = zonalLabelOf(level);
+    const [live, removed] = await Promise.all([
+      this.prisma.salesUser.count({ where: { clientId, hierarchyLevelId: level.id, deletedAt: null } }),
+      this.prisma.salesUser.count({ where: { clientId, hierarchyLevelId: level.id, deletedAt: { not: null } } }),
+    ]);
+    if (live > 0) {
+      throw new ConflictException(`${live} ${label}${live === 1 ? '' : 's'} still hold${live === 1 ? 's' : ''} this role — remove them first.`);
+    }
+    if (removed > 0) {
+      throw new ConflictException(
+        `The ${label} role can't be turned off: ${removed} removed ${label}${removed === 1 ? '' : 's'} still keep${removed === 1 ? 's' : ''} their card history under it.`,
+      );
+    }
+    await this.prisma.salesHierarchyLevel.delete({ where: { id: level.id } });
+    await this.prisma.auditLog.create({
+      data: {
+        action: 'DELETE',
+        entityType: 'SALES_HIERARCHY_LEVEL',
+        entityId: level.id,
+        actorId: user.sub,
+        metadata: { event: 'zonal_level_disabled', label },
+      },
+    });
+    return { zonal: (await this.zonalPanel(user)) ?? null };
+  }
+
+  /**
+   * POST /admin/hierarchy-config/zonal-employee — add a zonal admin: a SalesUser on the ZONAL level + a brand-new
+   * ACTIVE login with role ZONAL_ADMIN (the same User ↔ SalesUser 1:1 link the hierarchy upload writes), optional
+   * zone, reporting line re-synced to the zone's NSM — one transaction, AuditLog. Not part of the chain snapshot.
+   * Phone rule = the upload's: only an ACTIVE login reserves (clientId, phone).
+   */
+  async createZonalEmployee(user: JwtPayload, dto: CreateZonalEmployeeDto) {
+    const clientId = user.clientId;
+    const level = await this.loadZonalLevelRow(clientId);
+    if (!level) throw new BadRequestException('Turn on the zonal admin role first.');
+    const label = zonalLabelOf(level);
+    const code = (dto.employeeCode ?? '').trim();
+    const name = (dto.name ?? '').trim();
+    const phone = (dto.phone ?? '').trim();
+    if (!code) throw new BadRequestException('Employee ID is required.');
+    if (!name) throw new BadRequestException('Name is required.');
+    if (!/^\d{10}$/.test(phone)) throw new BadRequestException('Phone must be 10 digits.');
+
+    const taken = await this.prisma.salesUser.findFirst({
+      where: { clientId, employeeCode: code },
+      select: { id: true, deletedAt: true },
+    });
+    if (taken) {
+      throw new ConflictException(
+        (taken as { deletedAt?: Date | null }).deletedAt
+          ? `Employee ID ${code} belonged to someone who was removed, and a removed ${label} can't be brought back. Add them as a new ${label} with a new ID.`
+          : `Employee ID ${code} is already used in this hierarchy.`,
+      );
+    }
+    const phoneHolder = await this.prisma.user.findFirst({ where: { clientId, phone, status: 'ACTIVE' }, select: { id: true } });
+    if (phoneHolder) throw new ConflictException('Phone number already in use');
+    const znmCode = (dto.znmEmployeeCode ?? '').trim();
+    const znm = znmCode ? await this.resolveZnmForZone(clientId, znmCode) : null;
+
+    let createdId = '';
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        const login = await tx.user.create({
+          data: { clientId, phone, name, role: 'ZONAL_ADMIN', status: 'ACTIVE' },
+          select: { id: true },
+        });
+        const su = await tx.salesUser.create({
+          data: {
+            clientId,
+            employeeCode: code,
+            userId: login.id,
+            hierarchyLevelId: level.id,
+            isActive: true,
+            zoneZnmId: znm?.id ?? null,
+          },
+          select: { id: true },
+        });
+        createdId = su.id;
+        await resyncZonalReporting(tx, clientId);
+        await tx.auditLog.create({
+          data: {
+            action: 'CREATE',
+            entityType: 'SALES_USER',
+            entityId: su.id,
+            actorId: user.sub,
+            metadata: { event: 'zonal_admin_created', label, employeeCode: code, userId: login.id, phone, znmEmployeeCode: znm?.employeeCode ?? null },
+          },
+        });
+      });
+    } catch (e) {
+      if (isActivePhoneConflict(e)) throw new ConflictException('Phone number already in use');
+      if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') {
+        throw new ConflictException(`Employee ID ${code} is already used in this hierarchy.`);
+      }
+      throw e;
+    }
+    return { salesUserId: createdId, zonal: await this.zonalPanel(user) };
+  }
+
+  /**
+   * PUT /admin/hierarchy-config/zonal-zone { zonalEmployeeCode, znmEmployeeCode | null } — set / change / clear a
+   * zonal admin's zone. Validates the ZNM (live, ZNM level, this tenant), writes SalesUser.zoneZnmId (conditional on
+   * the zone read — a concurrent change → 409), re-syncs the reporting line, AuditLog. Returns a plain-words
+   * `warning` when the move leaves cards behind: cards the person holds, and cards they gave that are still held
+   * inside the OLD zone (they can no longer take those back).
+   */
+  async setZonalZone(
+    user: JwtPayload,
+    dto: ZonalZoneDto,
+  ): Promise<{ zonal?: ZonalPanel | null; warning?: string; dryRun?: true }> {
+    const clientId = user.clientId;
+    const level = await this.loadZonalLevelRow(clientId);
+    if (!level) throw new BadRequestException('Turn on the zonal admin role first.');
+    const label = zonalLabelOf(level);
+    const code = (dto.zonalEmployeeCode ?? '').trim();
+    const position = await this.prisma.salesUser.findFirst({
+      where: { clientId, employeeCode: code, deletedAt: null },
+      select: {
+        id: true,
+        employeeCode: true,
+        zoneZnmId: true,
+        reportingToId: true,
+        hierarchyLevel: { select: { code: true } },
+        user: { select: { name: true } },
+      },
+    });
+    if (!position || !isZonalLevel(position.hierarchyLevel?.code)) {
+      throw new NotFoundException(`No ${label} with ID ${code}.`);
+    }
+    const znmCode = (dto.znmEmployeeCode ?? '').trim();
+    const znm = znmCode ? await this.resolveZnmForZone(clientId, znmCode) : null;
+    const oldZnmId = position.zoneZnmId ?? null;
+    const newZnmId = znm?.id ?? null;
+
+    let warning: string | undefined;
+    if (oldZnmId !== newZnmId) {
+      const edges = await this.prisma.salesUser.findMany({
+        where: { clientId },
+        select: { id: true, reportingToId: true, isActive: true, deletedAt: true, hierarchyLevel: { select: { code: true } } },
+      });
+      const lv = new Map(edges.map((e) => [e.id, e.hierarchyLevel?.code ?? null]));
+      const oldZone = oldZnmId ? zoneMembers(oldZnmId, edges, { includeDeleted: true, levelCodeOf: (id) => lv.get(id) ?? null }) : new Set<string>();
+      const [heldOwn, givenInOldZone] = await Promise.all([
+        this.prisma.scratchCard.count({ where: { clientId, status: 'HELD', holderSalesUserId: position.id } }),
+        oldZone.size
+          ? this.prisma.scratchCard.count({
+              where: { clientId, status: 'HELD', allocPath: { has: position.id }, holderSalesUserId: { in: [...oldZone] } },
+            })
+          : Promise.resolve(0),
+      ]);
+      // The NSM this person reports to now vs after the move (the re-sync rule). Cards the old NSM gave them stay counted
+      // as "given by the old NSM" — after a move to another NSM's zone those no longer add up in the old NSM's table.
+      const oldNsmId = position.reportingToId ?? null;
+      const newNsmId =
+        newZnmId && (lv.get(newZnmId) ?? '').trim().toUpperCase() === ZNM_LEVEL_CODE
+          ? zonalReportingTargetId(newZnmId, edges, (id) => lv.get(id) ?? null)
+          : null;
+      let receivedFromOldNsm = 0;
+      let oldNsmName: string | null = null;
+      if (oldNsmId && oldNsmId !== newNsmId) {
+        const [n, nsm] = await Promise.all([
+          this.prisma.scratchCard.count({ where: { clientId, allocPath: { hasEvery: [oldNsmId, position.id] } } }),
+          this.prisma.salesUser.findFirst({ where: { id: oldNsmId, clientId }, select: { employeeCode: true, user: { select: { name: true } } } }),
+        ]);
+        receivedFromOldNsm = n;
+        oldNsmName = nsm ? (nsm.user?.name ? `${nsm.user.name}, ${nsm.employeeCode}` : nsm.employeeCode) : null;
+      }
+      const parts: string[] = [];
+      if (heldOwn > 0) parts.push(`${position.user?.name ?? code} holds ${heldOwn} card${heldOwn === 1 ? '' : 's'} — they keep them and can give them in the new zone`);
+      if (receivedFromOldNsm > 0) {
+        parts.push(
+          `${receivedFromOldNsm} card${receivedFromOldNsm === 1 ? '' : 's'} came to them from their current NSM${oldNsmName ? ` (${oldNsmName})` : ''}. The new zone is under ${newNsmId ? 'a different NSM' : 'no NSM'}, so those cards stay counted as given by the old NSM and the old NSM's Summary table will no longer add up for them`,
+        );
+      }
+      if (givenInOldZone > 0) {
+        parts.push(
+          `${givenInOldZone} card${givenInOldZone === 1 ? '' : 's'} they gave ${givenInOldZone === 1 ? 'is' : 'are'} still with people in the old zone — they can no longer take ${givenInOldZone === 1 ? 'it' : 'those'} back (the NSM or head office can)`,
+        );
+      }
+      if (parts.length) warning = `${parts.join('. ')}.`;
+    }
+    // Preview (the panel asks to confirm BEFORE saving): nothing is written.
+    if (dto.dryRun === true) return { dryRun: true as const, ...(warning ? { warning } : {}) };
+
+    await this.prisma.$transaction(async (tx) => {
+      const moved = await tx.salesUser.updateMany({
+        where: { id: position.id, clientId, zoneZnmId: oldZnmId },
+        data: { zoneZnmId: newZnmId },
+      });
+      if (moved.count !== 1) throw new ConflictException(POSITION_CHANGED_MSG);
+      await resyncZonalReporting(tx, clientId);
+      await tx.auditLog.create({
+        data: {
+          action: 'UPDATE',
+          entityType: 'SALES_USER',
+          entityId: position.id,
+          actorId: user.sub,
+          metadata: {
+            event: 'zonal_zone_changed',
+            label,
+            employeeCode: position.employeeCode,
+            previousZnmId: oldZnmId,
+            znmId: newZnmId,
+            znmEmployeeCode: znm?.employeeCode ?? null,
+            ...(warning ? { warning } : {}),
+          },
+        },
+      });
+    });
+    return { zonal: await this.zonalPanel(user), ...(warning ? { warning } : {}) };
   }
 
   /**

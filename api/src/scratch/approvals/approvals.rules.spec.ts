@@ -1,4 +1,6 @@
 import * as XLSX from 'xlsx';
+import { ForbiddenException } from '@nestjs/common';
+import { ScratchApprovalsService } from './scratch-approvals.service';
 import {
   APPROVAL_IMPORT_MAX_ROWS,
   APPROVAL_REMARK_MAX,
@@ -267,5 +269,27 @@ describe('approvals export — "Outlet beats + ISR mapping" columns (owner 2026-
     const row = approvalExportCells(src, true).map((c, i) => (hs[i] === 'Decision' ? 'APPROVED' : c));
     const parsed = parseApprovalSheet(sheet([hs, row]));
     expect(JSON.stringify(parsed)).toMatch(/PL-1/);
+  });
+});
+
+// ── ZTMSE phase 1 (owner 2026-12-10): the zonal admin NEVER approves ───────────────────────────────────────────────
+describe('approvals — the zonal admin (ZONAL_ADMIN) is refused (403) on every entry, nothing read or written', () => {
+  const ZTMSE = { sub: 'u-ztmse', role: 'ZONAL_ADMIN', clientId: 'pladis', phone: '', name: 'Zed' };
+  const db = () => {
+    const touched = jest.fn(() => {
+      throw new Error('no database access expected');
+    });
+    return new Proxy({}, { get: () => new Proxy(touched, { get: () => touched }) });
+  };
+  const svc = () => new ScratchApprovalsService(db() as never, {} as never);
+  const calls: Array<[string, (s: ScratchApprovalsService) => Promise<unknown>]> = [
+    ['list', (s) => s.list(ZTMSE as never, 'c1', {} as never)],
+    ['export', (s) => s.exportXlsx(ZTMSE as never, 'c1', {} as never)],
+    ['approve one', (s) => s.decideOne(ZTMSE as never, 'card1', 'APPROVED', undefined)],
+    ['import preview', (s) => s.importPreview(ZTMSE as never, 'c1', undefined)],
+    ['import confirm', (s) => s.importConfirm(ZTMSE as never, 'c1', undefined, 'sha')],
+  ];
+  it.each(calls)('%s', async (_n, run) => {
+    await expect(run(svc())).rejects.toThrow(ForbiddenException);
   });
 });

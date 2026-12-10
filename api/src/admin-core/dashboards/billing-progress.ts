@@ -25,6 +25,7 @@
  * Queries: ≈9, all parallel, none per outlet (Bajaj ≈ 6.5k outlets aggregates in memory).
  */
 import { BadRequestException } from '@nestjs/common';
+import { isSideLevel } from '../../sales/zonal';
 import { flooredTargetPct, isTargetMet, snap6 } from '../../common/target-math';
 import type { Prisma } from '@prisma/client';
 import type { PrismaService } from '../../prisma/prisma.service';
@@ -378,7 +379,8 @@ export function billingAvailableManagers(
       ? Math.min(...liveUsers.map((u) => u.hierarchyLevel?.level ?? Infinity))
       : Infinity;
   return liveUsers
-    .filter((u) => u.isActive && u.hierarchyLevel && u.hierarchyLevel.level > minLevel)
+    // A side-level person (the zonal admin / ZTMSE) has no downline of its own — never a manager to filter by.
+    .filter((u) => u.isActive && u.hierarchyLevel && u.hierarchyLevel.level > minLevel && !isSideLevel(u.hierarchyLevel.code))
     .sort((a, b) => b.hierarchyLevel!.level - a.hierarchyLevel!.level || nameOf(a).localeCompare(nameOf(b)))
     .map((u) => ({ id: u.id, name: nameOf(u), levelCode: u.hierarchyLevel!.code, levelName: u.hierarchyLevel!.name }));
 }

@@ -273,3 +273,35 @@ describe('/scratch/home', () => {
     }
   });
 });
+
+// ── ZTMSE phase 1 (owner 2026-12-10): the zonal admin ───────────────────────────────────────────────────────────────
+describe('/scratch/home — the zonal admin (ZTMSE)', () => {
+  const zonal = (set: boolean): ScratchMe =>
+    rep({
+      role: 'ZONAL_ADMIN',
+      canExport: true,
+      sales: {
+        salesUserId: 't1', name: 'Tara', employeeCode: 'T1', levelCode: 'ZONAL', levelName: 'ZTMSE', hasTeam: set, teamSize: set ? 3 : 0,
+        zonal: set
+          ? { znmId: 'z1', zoneStatus: 'OK', label: 'ZTMSE', znm: { id: 'z1', name: 'Zeb', employeeCode: 'Z9', removed: false } }
+          : { znmId: null, zoneStatus: 'NO_ZONE', label: 'ZTMSE', znm: null },
+      },
+      nav: { ...ALL, redeem: false, approvals: false, setup: false, cardHistory: set },
+    });
+  it('zone line + own stock; no Redeem tile; Allocate first', async () => {
+    userRef.current = { role: 'ZONAL_ADMIN', name: 'Tara' };
+    render(page({ status: 'ready', me: zonal(true) }));
+    expect(await screen.findByTestId('home-zone')).toHaveTextContent('Your zone: Zeb (Z9) · 12 cards in your stock');
+    const hrefs = await tileLabels();
+    expect(hrefs[0]).toBe('/scratch/allocate');
+    expect(hrefs).not.toContain('/scratch/redeem');
+    expect(hrefs).not.toContain('/scratch/approvals');
+  });
+  it('zone not set: a loud alert to ask head office', async () => {
+    userRef.current = { role: 'ZONAL_ADMIN', name: 'Tara' };
+    render(page({ status: 'ready', me: zonal(false) }));
+    const z = await screen.findByTestId('home-zone');
+    expect(z).toHaveAttribute('role', 'alert');
+    expect(z).toHaveTextContent(/^Zone not set — ask head office to pick your ZNM on the Employee hierarchy page\./);
+  });
+});

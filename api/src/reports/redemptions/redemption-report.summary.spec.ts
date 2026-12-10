@@ -43,3 +43,20 @@ describe('redemption screen summary', () => {
     await expect(redemptionScreenSummary(prisma() as never, OWNER, { clientId: 'nope' }, new Date())).rejects.toThrow('Unknown client: nope');
   });
 });
+
+describe('redemption screen summary — side level (zonal admin / ZTMSE, 2026-12-10)', () => {
+  it('a ZONAL level is never the ASM-level section, even on a tenant with no ASM and no level 3', async () => {
+    const sideOnly = prisma({
+      salesHierarchyLevel: { findMany: jest.fn(async () => [{ id: 'l1', code: 'XSR', name: 'ISR', level: 1 }, { id: 'lz', code: 'ZONAL', name: 'ZTMSE', level: 3 }]) },
+    });
+    const s = await redemptionScreenSummary(sideOnly as never, CA, { from: '2025-11-01', to: '2025-11-30' }, new Date());
+    expect(s.asmLevelLabel).toBeNull();
+    // With a real ASM level: unchanged.
+    const both = prisma({
+      salesHierarchyLevel: {
+        findMany: jest.fn(async () => [{ id: 'l1', code: 'XSR', name: 'ISR', level: 1 }, { id: 'l3', code: 'ASM', name: 'ASM', level: 3 }, { id: 'lz', code: 'ZONAL', name: 'ZTMSE', level: 50 }]),
+      },
+    });
+    expect((await redemptionScreenSummary(both as never, CA, { from: '2025-11-01', to: '2025-11-30' }, new Date())).asmLevelLabel).toBe('ASM');
+  });
+});

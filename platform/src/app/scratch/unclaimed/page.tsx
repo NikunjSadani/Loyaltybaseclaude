@@ -117,8 +117,9 @@ function Unclaimed({ me, campaign, picker }: { me: ScratchMe; campaign: ScratchM
           <h1 className="text-xl font-semibold text-gray-900">Unclaimed links</h1>
           <p className="text-sm text-gray-500">
             Outlets that have not scratched yet — the link was sent, opened, or the UPI was given.
-            {sales ? ' You and your team.' : ' The whole brand.'}
-            {me.readOnly ? ' View only — you cannot send links.' : ''}
+            {me.sales?.zonal ? ' Your zone.' : sales ? ' You and your team.' : ' The whole brand.'}
+            {/* MIS and the zonal admin (ZTMSE) see the links but never send them (the server refuses too). */}
+            {me.readOnly || me.sales?.zonal ? ' View only — you cannot send links.' : ''}
           </p>
         </div>
         <div className="w-full min-w-0 sm:ml-auto sm:w-auto">{picker}</div>

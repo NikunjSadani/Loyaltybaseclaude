@@ -9,6 +9,7 @@ import {
 import { Prisma, type HelpTopic } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
+import { isSideLevel } from '../sales/zonal';
 import { StorageService } from '../storage/storage.service';
 import { TenantService } from '../tenant/tenant.service';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
@@ -230,7 +231,8 @@ export class HelpAdminService {
     };
     return {
       SALES: merge(
-        levels.map((l) => ({ code: l.code.toUpperCase(), label: `${l.name} (level)` })),
+        // A side level (the zonal admin / ZTMSE) never uses the Sales app → never a Sales-app guide audience.
+        levels.filter((l) => !isSideLevel(l.code)).map((l) => ({ code: l.code.toUpperCase(), label: `${l.name} (level)` })),
         SALES_USER_ROLES.map((r) => ({ code: r, label: SALES_LABELS[r] })),
       ),
       PARTNER: merge(

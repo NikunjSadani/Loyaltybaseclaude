@@ -42,16 +42,22 @@ export function shortDay(day: string): string {
   return `${d} ${MONTHS[(m ?? 1) - 1] ?? ''}`.trim();
 }
 
-export function SummaryInsights({ insights }: { insights: ScratchInsights }) {
+/**
+ * `zoneName` — set for the zonal admin (ZTMSE): the table is its ZNM's direct reports + "<ZNM> — own cards" + "You —
+ * own cards" (the server builds the rows; this only words the heading).
+ */
+export function SummaryInsights({ insights, zoneName }: { insights: ScratchInsights; zoneName?: string | null }) {
   return (
     <div className="space-y-5" data-testid="summary-insights">
       <RatesCard insights={insights} />
       {insights.people && (
         <RateTable
           testId="people-rates"
-          title={insights.people.level === 'DIRECT' ? 'Your direct reports' : 'By person'}
+          title={zoneName ? `Your zone — reporting to ${zoneName}` : insights.people.level === 'DIRECT' ? 'Your direct reports' : 'By person'}
           description={
-            insights.people.level === 'DIRECT'
+            zoneName
+              ? `One row per person reporting to ${zoneName}, with everyone below them added in, then the cards ${zoneName} and you kept yourselves. Same figures as Allocated and Redeemed on the Allocate screen.`
+              : insights.people.level === 'DIRECT'
               ? 'One row per person reporting to you, with everyone below them added in. Same figures as Allocated and Redeemed on the Allocate screen. A removed manager is replaced by the people below them; any cards they kept or redeemed themselves show on an “own cards only” row.'
               : 'One row per person at the top of the sales team, with everyone below them added in. Same figures as Allocated and Redeemed on the Allocate screen. A removed manager is replaced by the people below them; any cards they kept or redeemed themselves show on an “own cards only” row.'
           }
@@ -59,11 +65,12 @@ export function SummaryInsights({ insights }: { insights: ScratchInsights }) {
           empty={insights.people.level === 'DIRECT' ? 'No one below you yet.' : 'No one in the sales team yet.'}
           rows={insights.people.rows.map((r) => ({
             key: r.self ? 'you-own' : r.ownOnly ? `${r.salesUserId}-own` : r.salesUserId,
-            label: r.self ? 'You — own cards' : r.name,
+            label: r.self ? 'You — own cards' : r.zoneHead ? `${r.name} — own cards` : r.name,
             // Own-card rows stay at the end whatever the sort (they complete the totals, they are not people to rank).
             pinned: r.ownOnly === true || r.self === true,
             sub: [r.employeeCode, r.levelName ?? r.levelCode].filter(Boolean).join(' · '),
-            tag: r.self ? null : r.ownOnly ? '(removed) — own cards only' : r.removed ? '(removed)' : r.inactive ? '(inactive)' : null,
+            // A live zonal admin's row is own-cards-only too (the cards it gave are in its ZNM's row) — never "(removed)".
+            tag: r.self || r.zoneHead ? null : r.ownOnly ? (r.removed ? '(removed) — own cards only' : 'own cards only') : r.removed ? '(removed)' : r.inactive ? '(inactive)' : null,
             f: r,
           }))}
         />

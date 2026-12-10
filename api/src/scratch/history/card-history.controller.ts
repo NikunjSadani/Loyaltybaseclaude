@@ -2,15 +2,16 @@ import { Controller, Get, Param, Query, UseGuards } from '@nestjs/common';
 import { CurrentUser, JwtPayload } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { ScratchFeatureGuard } from '../scratch-feature.guard';
-import { SCRATCH_GIFSY_ROLES, SCRATCH_HO_ROLES, SCRATCH_MIS_ROLES, SCRATCH_SALES_ROLES } from '../scratch.types';
+import { SCRATCH_GIFSY_ROLES, SCRATCH_HO_ROLES, SCRATCH_MIS_ROLES, SCRATCH_SALES_ROLES, SCRATCH_ZONAL_ROLES } from '../scratch.types';
 import { ScratchCardHistoryService } from './card-history.service';
 import { CardActionsQueryDto, CardHistoryQueryDto } from './dto/card-history.dto';
 
 /**
- * Card History (old app `CardHistory.tsx`) — READ-ONLY. HO, assumed Gifsy, MIS and SALES managers (the service refuses a
- * SALES user with nobody below them, and scopes SALES to cards that are / were in their team). No GIFSY_STAFF.
+ * Card History (old app `CardHistory.tsx`) — READ-ONLY. HO, assumed Gifsy, MIS, SALES managers and the zonal admin (their
+ * zone, like a ZNM; the service refuses one whose zone is not set). The service refuses a
+ * SALES user with nobody below them, and scopes SALES to cards that are / were in their team. No GIFSY_STAFF.
  */
-const READERS = [...SCRATCH_SALES_ROLES, ...SCRATCH_HO_ROLES, ...SCRATCH_GIFSY_ROLES, ...SCRATCH_MIS_ROLES] as const;
+const READERS = [...SCRATCH_SALES_ROLES, ...SCRATCH_ZONAL_ROLES, ...SCRATCH_HO_ROLES, ...SCRATCH_GIFSY_ROLES, ...SCRATCH_MIS_ROLES] as const;
 
 @Controller('scratch/campaigns/:campaignId/card-history')
 @UseGuards(ScratchFeatureGuard)

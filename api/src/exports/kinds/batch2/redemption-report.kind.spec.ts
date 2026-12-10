@@ -1157,3 +1157,17 @@ describe('redemption report — proof of delivery columns', () => {
     expect((bad as { requestOrigin?: string }).requestOrigin).toBeUndefined();
   });
 });
+
+// ─── ZTMSE phase 1 (owner 2026-12-10): a side level is never a hierarchy column ────────────────────────────────────
+describe('redemption report — side level (zonal admin / ZTMSE)', () => {
+  it('a ZONAL level (Pladis "ZTMSE") adds no column; the file is byte-identical with or without it', async () => {
+    const w = emptyWorld();
+    for (let i = 0; i < 3; i++) addOrder(w, 'bajaj');
+    const before = await exportAs(BAJAJ_ADMIN, w);
+    expect(before.rs.rows.length).toBe(3);
+    w.levels.push({ id: 'bajaj-LZONAL', clientId: 'bajaj', code: 'ZONAL', name: 'ZTMSE', level: 50 });
+    const after = await exportAs(BAJAJ_ADMIN, w);
+    expect(after.rs.headers).not.toEqual(expect.arrayContaining(['ZTMSE', 'ZTMSE code']));
+    expect(JSON.stringify(after.cap.sheets)).toBe(JSON.stringify(before.cap.sheets));
+  });
+});

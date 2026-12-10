@@ -11,7 +11,9 @@
  *   GET /scratch/campaigns/:id/card-history/:cardId    one card: summary + its whole trail, oldest first
  *
  * Who (old app: gifsy, admin, approver, ztmse, sm, asm, so — not isr/vsr): HO (CLIENT_ADMIN), assumed Gifsy, MIS
- * (read-only — nothing here writes) and SALES managers. A SALES user with nobody below them is refused in plain words.
+ * (read-only — nothing here writes), SALES managers and the zonal admin (ZTMSE — its "team" is its zone, see
+ * ScratchReportsService.viewer). A SALES user with nobody below them is refused in plain words; a zonal admin whose
+ * zone is not set is told so.
  *
  * SALES scope = cards that ARE or WERE in their team (me + everyone below me, removed reps included — the reports
  * `team`): held by the team now, on the stored path (allocPath), redeemed by the team, or moved by a movement that
@@ -42,8 +44,9 @@ import { istDayRangeFilter } from '../../common/ist-date';
 import { managerChainOf } from '../../sales/sales-hierarchy-access.helper';
 import { CARD_NUMBER_RE } from '../draw/cards.rules';
 import { seesAmounts } from '../reports/reports.rules';
-import { ScratchReportsService, ScratchViewer, TIER_HIDDEN_REFUSAL } from '../reports/scratch-reports.service';
-import { SCRATCH_SALES_ROLES } from '../scratch.types';
+import { ScratchReportsService, ScratchViewer, TIER_HIDDEN_REFUSAL, zoneUsable } from '../reports/scratch-reports.service';
+import { SCRATCH_SALES_ROLES, SCRATCH_ZONAL_ROLES } from '../scratch.types';
+import { isSideLevel } from '../../sales/zonal';
 import {
   buildTrail,
   CardStage,
@@ -66,6 +69,9 @@ export const CARD_ACTIONS_DEFAULT_LIMIT = 50;
 
 export const LONE_REP_MESSAGE =
   'Card history is for managers and head office — you have nobody below you. Your own redemptions are under Transactions.';
+/** The zonal admin (ZTMSE) whose zone is not set — nothing to show until head office picks the ZNM. */
+export const ZONE_NOT_SET_MESSAGE =
+  'Your zone is not set — ask head office to pick your ZNM on the Employee hierarchy page. Card history shows your zone’s cards once it is set.';
 export const CARD_NOT_FOUND_MESSAGE = 'That card is not in this campaign, or it was never with you or your team.';
 export const BAD_CURSOR_MESSAGE = 'The page marker is no longer valid — reload the list.';
 
@@ -75,7 +81,7 @@ const PERSON_SELECT = {
   employeeCode: true,
   deletedAt: true,
   user: { select: { name: true } },
-  hierarchyLevel: { select: { code: true } },
+  hierarchyLevel: { select: { code: true, name: true } },
 } satisfies Prisma.SalesUserSelect;
 type PersonRow = Prisma.SalesUserGetPayload<{ select: typeof PERSON_SELECT }>;
 
@@ -231,6 +237,7 @@ export class ScratchCardHistoryService {
 
   /** The SALES gate: a rep with nobody below them does not get this screen (old app: not isr / vsr). */
   private refuseLoneRep(v: ScratchViewer): void {
+    if (v.sales?.zonal && !zoneUsable(v.sales.zonal)) throw new ForbiddenException(ZONE_NOT_SET_MESSAGE);
     if (v.kind === 'SALES' && (!v.sales || v.sales.team.size <= 1)) throw new ForbiddenException(LONE_REP_MESSAGE);
     // "Hide the tier from reps and outlets" (owner 2026-12-07): card history is built on clubs — a tier-hidden caller
     // (SALES_ISR + switch ON) never reaches it, even with a team below them.
@@ -260,7 +267,8 @@ export class ScratchCardHistoryService {
       name: p.user?.name || 'Unknown person',
       employeeCode: p.employeeCode ?? null,
       levelCode: code,
-      levelLabel: code ? rungDisplayLabel(clientId, code) : null,
+      // A side level (the zonal admin) shows the client's own name for it (Pladis: "ZTMSE"); rungs keep the rung label.
+      levelLabel: code ? (isSideLevel(code) ? p.hierarchyLevel?.name || code : rungDisplayLabel(clientId, code)) : null,
       removed: p.deletedAt != null,
     };
   }
@@ -287,7 +295,7 @@ export class ScratchCardHistoryService {
       // Audit N2: ANY person with a sales-team record is masked by team membership, whatever their login role now.
       const su = suByUser.get(id);
       if (team && su && !team.has(su.id)) return OUTSIDE_LABEL;
-      if (team && !su && (SCRATCH_SALES_ROLES as readonly string[]).includes(u.role)) return OUTSIDE_LABEL;
+      if (team && !su && ([...SCRATCH_SALES_ROLES, ...SCRATCH_ZONAL_ROLES] as readonly string[]).includes(u.role)) return OUTSIDE_LABEL;
       if (u.role === 'CLIENT_ADMIN') return `${u.name || 'Head office'} (head office)`;
       if (u.role === 'MIS_USER') return `${u.name || 'MIS'} (MIS)`;
       if (su) {

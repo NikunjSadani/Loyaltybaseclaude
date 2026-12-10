@@ -9,7 +9,10 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   allocateTargets,
   availableToAllocate,
+  canGiveInZone,
   countProblem,
+  isHolderActor,
+  zoneBanner,
   hasRemovedTeamFigures,
   newRequestKey,
   personLabel,
@@ -123,5 +126,41 @@ describe('removedPeople (server 2026-12-07+)', () => {
   it('allocate targets never include removed people, even when removedPeople is sent', () => {
     const v = view({ removedPeople: [person('m', { removed: true })] });
     expect(allocateTargets(v).options.map((o) => o.person.id)).toEqual(['a', 'b']);
+  });
+});
+
+describe('zonal admin (ZTMSE, 2026-12-10)', () => {
+  const zonal = (status: 'OK' | 'NO_ZONE' | 'ZNM_INACTIVE' | 'ZNM_REMOVED' | 'ZNM_INVALID', znm = true) =>
+    view({
+      actor: {
+        kind: 'ZONAL',
+        canMove: true,
+        me: person('zt', { isZonal: true, levelName: 'ZTMSE', levelCode: 'ZONAL', balances: held(9) }),
+        zone: { znm: znm ? { id: 'z', name: 'Zara', employeeCode: 'E-Z', removed: status === 'ZNM_REMOVED' } : null, status, label: 'ZTMSE' },
+      },
+    });
+
+  it('a ZTMSE hands out its OWN held stock (never the pool)', () => {
+    expect(availableToAllocate(zonal('OK'), 'g')).toBe(9);
+    expect(isHolderActor(zonal('OK'))).toBe(true);
+    expect(isHolderActor(view({ actor: { kind: 'POOL', canMove: true, me: null }, pool: { g: { inPool: 4, allocatedFromPool: 0 } } }))).toBe(false);
+  });
+
+  it('giving needs a usable zone (OK / vacant ZNM); everyone else is never blocked', () => {
+    expect(canGiveInZone(zonal('OK'))).toBe(true);
+    expect(canGiveInZone(zonal('ZNM_INACTIVE'))).toBe(true);
+    expect(canGiveInZone(zonal('ZNM_REMOVED'))).toBe(false);
+    expect(canGiveInZone(zonal('NO_ZONE', false))).toBe(false);
+    expect(canGiveInZone(zonal('ZNM_INVALID', false))).toBe(false);
+    expect(canGiveInZone(view())).toBe(true);
+  });
+
+  it('banner: names the zone, or says plainly that it is not set (never silent); nothing for other roles', () => {
+    expect(zoneBanner(zonal('OK'))).toEqual({ tone: 'info', text: expect.stringMatching(/^Your zone: Zara \(E-Z\)/) });
+    expect(zoneBanner(zonal('NO_ZONE', false))!.text).toMatch(/^Zone not set — ask head office/);
+    expect(zoneBanner(zonal('ZNM_INVALID', false))!.tone).toBe('warn');
+    expect(zoneBanner(zonal('ZNM_REMOVED'))!.text).toMatch(/has been removed.*cannot give/);
+    expect(zoneBanner(zonal('ZNM_INACTIVE'))!.text).toMatch(/vacant or inactive/);
+    expect(zoneBanner(view())).toBeNull();
   });
 });

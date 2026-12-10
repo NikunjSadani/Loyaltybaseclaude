@@ -7,7 +7,12 @@ import { Input } from '@/components/ui/input';
 import { useToast } from '@/components/ui/toast';
 import { sendOTP, verifyOTP } from './actions';
 import { cn } from '@/lib/utils';
-import { clearAssumedContext, storedUserFromAuthMe } from '@/lib/auth-client';
+import {
+  clearAssumedContext,
+  SCRATCH_PORTAL_ONLY_HOME,
+  SCRATCH_PORTAL_ONLY_ROLES,
+  storedUserFromAuthMe,
+} from '@/lib/auth-client';
 import { clearSessionCache } from '@/lib/session-cache';
 import { isStaleDeploymentError, recoverFromStaleDeployment } from '@/lib/stale-deploy';
 import { api } from '@/lib/api-client';
@@ -27,6 +32,9 @@ function getRoleDashboard(role?: string): string {
   // VENDOR (Gift Catalogue & Dispatch, Wave-2) — a hard-scoped third-party fulfiller
   // lands in its own scoped portal.
   if (r === 'VENDOR') return '/vendor/catalogue';
+  // ZONAL_ADMIN (ZTMSE phase 1) — a scratch-portal-only login lands on the scratch Home (never /admin: the proxy would
+  // bounce it back to sign-in).
+  if (SCRATCH_PORTAL_ONLY_ROLES.includes(r)) return SCRATCH_PORTAL_ONLY_HOME;
   // Wave 3 — partner logins go through the outlet picker (/partner/select) first. It
   // auto-forwards single-outlet logins straight to /partner/dashboard (today's behaviour),
   // and shows a picker only when the login operates multiple outlets or has a group overview.

@@ -1147,3 +1147,30 @@ describe('/scratch/redeem — UI/UX audit fixes (2026-12-09)', () => {
     expect(document.body.textContent).not.toMatch(/Gold/);
   });
 });
+
+// ── ZTMSE phase 1 (owner 2026-12-10): the zonal admin never redeems ────────────────────────────────────────────────
+describe('Redeem — the zonal admin (ZTMSE)', () => {
+  it('lands on a plain refusal and never calls the redeem APIs', () => {
+    vi.clearAllMocks();
+    const me = {
+      role: 'ZONAL_ADMIN', kind: 'SALES' as const, readOnly: false, seesAmounts: false, canExport: true, campaigns: [],
+      nav: { dashboard: true, allocate: true, redeem: false, transactions: true, setup: false, unclaimed: true, reports: true, approvals: false, cardHistory: true },
+      sales: {
+        salesUserId: 't1', name: 'Tara', employeeCode: 'T1', levelCode: 'ZONAL', levelName: 'ZTMSE', hasTeam: true, teamSize: 3,
+        zonal: { znmId: 'z1', zoneStatus: 'OK' as const, label: 'ZTMSE', znm: { id: 'z1', name: 'Zeb', employeeCode: 'Z9', removed: false } },
+      },
+    };
+    render(
+      <ScratchMeContext.Provider value={{ status: 'ready', me, retry: vi.fn() }}>
+        <ScratchRedeemPage />
+      </ScratchMeContext.Provider>,
+    );
+    expect(screen.getByTestId('redeem-zonal-refusal')).toHaveTextContent(
+      'A ZTMSE gives and takes back cards in their zone but cannot redeem — give the cards to a rep.',
+    );
+    expect(api.campaigns).not.toHaveBeenCalled();
+    expect(api.sendOtp).not.toHaveBeenCalled();
+    expect(api.quote).not.toHaveBeenCalled();
+    expect(api.redeem).not.toHaveBeenCalled();
+  });
+});

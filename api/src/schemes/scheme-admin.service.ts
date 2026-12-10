@@ -62,6 +62,7 @@ import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { Msg91Service } from '../notifications/msg91.service';
 import { formatDateIST, istDateKey } from '../common/ist-date';
+import { isSideLevel } from '../sales/zonal';
 import { phoneLast10, isValidPhone } from '../common/audience/audience.helpers';
 
 /**
@@ -882,11 +883,14 @@ export class SchemeAdminService {
     const salesUsers = employeeCodes.length
       ? await this.prisma.salesUser.findMany({
           where: { clientId: user.clientId, employeeCode: { in: employeeCodes }, deletedAt: null },
-          select: { id: true, employeeCode: true },
+          select: { id: true, employeeCode: true, hierarchyLevel: { select: { code: true } } },
         })
       : [];
+    // ZTMSE: a zonal admin (side position) is never tagged to an outlet — its code is reported as not matched.
     const salesUsersByCode = new Map<string, string>(
-      salesUsers.map((s) => [s.employeeCode, s.id]),
+      salesUsers
+        .filter((s) => !isSideLevel((s as { hierarchyLevel?: { code?: string | null } | null }).hierarchyLevel?.code))
+        .map((s) => [s.employeeCode, s.id]),
     );
 
     const matched = matchRosterRows(rawRows, outletsByCode, salesUsersByCode);

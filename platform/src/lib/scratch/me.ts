@@ -12,6 +12,7 @@
 import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { call, type FundResult } from '@/lib/fund';
 import type { ScratchLiveState } from '@/lib/scratch/setup';
+import { ZONAL_ADMIN_ROLE, ZONAL_DEFAULT_LABEL, zoneStatusText, type ZoneStatus } from '@/lib/zonal';
 
 export type ScratchViewerKind = 'SALES' | 'HO' | 'GIFSY' | 'MIS';
 /**
@@ -36,6 +37,18 @@ export interface ScratchMeCampaign {
   cardsInHand?: number;
 }
 
+/**
+ * The zonal admin's zone (ZTMSE, owner 2026-12-10) — only on a zonal admin's /me. Its screens cover the ZNM + everyone
+ * below (the server scopes everything); it never redeems or approves (nav.redeem / nav.approvals are false).
+ */
+export interface ScratchZonal {
+  znmId: string | null;
+  zoneStatus: ZoneStatus;
+  /** The client's name for the level (Pladis: "ZTMSE"). */
+  label: string;
+  znm: { id: string; name: string; employeeCode: string; removed: boolean } | null;
+}
+
 export interface ScratchMe {
   role: string;
   kind: ScratchViewerKind;
@@ -50,6 +63,8 @@ export interface ScratchMe {
     levelName: string | null;
     hasTeam: boolean;
     teamSize: number;
+    /** Zonal admin only (absent for everyone else). */
+    zonal?: ScratchZonal;
   };
   nav: Record<ScratchNavKey, boolean>;
   /**
@@ -86,9 +101,25 @@ const SALES_ROLE_SET = new Set(['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ASM', 'SA
  * The ONE role label of the scratch portal (sidebar, phone header pill, Home): "Head office", "Gifsy admin", "Sales",
  * and for MIS "MIS (view + approvals)" when /me says head office allowed them to approve, else "MIS (view only)". Pure.
  */
-export function scratchRoleLabel(role: string, me: Pick<ScratchMe, 'nav'> | null): string {
+export function scratchRoleLabel(role: string, me: (Pick<ScratchMe, 'nav'> & { sales?: ScratchMe['sales'] }) | null): string {
+  if (role === ZONAL_ADMIN_ROLE) return me?.sales?.zonal?.label || ZONAL_DEFAULT_LABEL;
   if (role === 'MIS_USER') return me?.nav.approvals === true ? 'MIS (view + approvals)' : 'MIS (view only)';
   return SCRATCH_ROLE_LABEL[role] ?? (SALES_ROLE_SET.has(role) ? 'Sales' : '');
+}
+
+/** The zone is set and usable (a ZNM is picked and still a ZNM position). Pure. */
+export function zoneIsSet(z: Pick<ScratchZonal, 'znmId' | 'zoneStatus'> | null | undefined): boolean {
+  return !!z && !!z.znmId && z.zoneStatus !== 'NO_ZONE' && z.zoneStatus !== 'ZNM_INVALID';
+}
+
+/**
+ * The zonal admin's zone line, in plain words: "Your zone: Ravi (E12)" (+ a note when the ZNM position is vacant or
+ * removed), or "Zone not set — ask head office …" when there is none. Pure.
+ */
+export function zonalZoneText(z: ScratchZonal): string {
+  if (!zoneIsSet(z)) return 'Zone not set — ask head office to pick your ZNM on the Employee hierarchy page.';
+  const who = z.znm ? `${z.znm.name || 'Unnamed'}${z.znm.employeeCode ? ` (${z.znm.employeeCode})` : ''}` : 'your ZNM';
+  return z.zoneStatus === 'OK' ? `Your zone: ${who}` : `Your zone: ${who} — ${zoneStatusText(z.zoneStatus).toLowerCase()}`;
 }
 
 /** The "view only" note for read-only screens: a granted MIS user approves cards, so it says so (never contradictory). Pure. */

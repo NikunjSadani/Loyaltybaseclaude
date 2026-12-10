@@ -97,16 +97,19 @@ export function figureReader(balances: Balances, scratched: Map<string, Map<stri
   };
   /**
    * The person's OWN figures, downline left out: cards received and kept (`received − allocated` — held or redeemed by
-   * them), their own redemptions, and cards scratched on their own redemptions. For a removed manager's "own cards" row.
+   * them), their own redemptions, and cards scratched on their own redemptions. For a removed manager's "own cards" row,
+   * and for every zonal admin (ZTMSE) row — its cards PASS THROUGH the ZNM, so only its own kept cards are its row's.
+   * `clubId` narrows to one club (the club chart).
    */
-  const own = (id: string): Figures => {
+  const own = (id: string, clubId?: string): Figures => {
     let received = 0;
     let redeemed = 0;
-    for (const b of balances.get(id)?.values() ?? []) {
+    for (const [c, b] of balances.get(id) ?? []) {
+      if (clubId && c !== clubId) continue;
       received += b.received - b.allocated;
       redeemed += b.selfRedeemed;
     }
-    const s = scratchedRows.reduce((n, r) => n + (r.salesUserId === id ? r.count : 0), 0);
+    const s = scratchedRows.reduce((n, r) => n + (r.salesUserId === id && (!clubId || r.clubId === clubId) ? r.count : 0), 0);
     return { received, redeemed, scratched: s };
   };
   return { person, brand, own };
@@ -141,6 +144,9 @@ const byLevelThenName = (a: InsightPerson, b: InsightPerson) =>
  * A removed manager that is replaced but has OWN figures (`ownOf` — cards it kept, its own redemptions / scratches)
  * also gets an `ownOnly` row carrying only those, placed after its reports.
  * A manager viewer's own cards (kept + own redemptions) are one last `self` row ("You — own cards") when non-zero.
+ * A zonal admin (ZTMSE — `ownOnlyOf`, ZTMSE 2026-12-10) is ALWAYS an `ownOnly` row (live: always; removed: when it has
+ * own figures): the cards it gave PASS THROUGH the ZNM into the zone and are already in the ZNM's row, so its row
+ * carries only what it kept — ZNM (m + k) + ZTMSE own (n − k) = what the NSM passed on. Nobody reports to a ZTMSE.
  * A reporting loop (bad data) is ONE row for the whole group — a live member carries it (else the first member, as a
  * removed row); `teamRedeemedTotals` already gives every member the whole group plus everything hanging off it, so the
  * group is never descended into and no loop member ever gets an own-only row (it would count twice).
@@ -152,6 +158,8 @@ export interface TopRow {
   ownOnly: boolean;
   /** The manager viewer's own cards ("You — own cards"). */
   self?: boolean;
+  /** The zonal admin viewer's ZNM's own cards ("<ZNM> — own cards") — set only by `zonalTopRows`. */
+  zoneHead?: boolean;
 }
 
 const NO_FIGURES: Figures = { received: 0, redeemed: 0, scratched: 0 };
@@ -161,6 +169,8 @@ export function topLevelIds(
   me: string | null,
   figuresOf: (id: string) => Figures,
   ownOf: (id: string) => Figures = () => NO_FIGURES,
+  /** Side-level people (the zonal admin / ZTMSE) — always an own-cards-only row (see above). Absent ⇒ none. */
+  ownOnlyOf: (id: string) => boolean = () => false,
 ): TopRow[] {
   const sorted = [...people].sort(byLevelThenName);
   const byId = new Map(sorted.map((p) => [p.id, p]));
@@ -235,6 +245,10 @@ export function topLevelIds(
     }
     visited.add(id);
     const p = byId.get(id)!;
+    if (ownOnlyOf(id)) {
+      if (!p.removed || nonZero(ownOf(id))) out.push({ id, ownOnly: true });
+      return;
+    }
     const below = (kids.get(id) ?? []).filter((c) => c !== id);
     if (!p.removed) out.push({ id, ownOnly: false });
     else if (below.length) {
@@ -245,6 +259,27 @@ export function topLevelIds(
   for (const id of start) place(id);
   if (me && !loopOf.has(me) && nonZero(ownOf(me))) out.push({ id: me, ownOnly: true, self: true });
   return out;
+}
+
+/**
+ * The zonal admin's (ZTMSE) own Summary table (owner 2026-12-10): the ZNM's DIRECT reports (removed managers replaced by
+ * their reports, exactly like a ZNM's own table), then "<ZNM> — own cards" (`zoneHead`, when non-zero) and "You — own
+ * cards" (`self`, when non-zero). They add up to the ZTMSE's headline: person(ZNM) + own(ZTMSE). Pure.
+ */
+export function zonalTopRows(
+  people: InsightPerson[],
+  znmId: string,
+  meId: string,
+  figuresOf: (id: string) => Figures,
+  ownOf: (id: string) => Figures,
+  ownOnlyOf: (id: string) => boolean = () => false,
+): TopRow[] {
+  const nonZero = (f: Figures) => f.received !== 0 || f.redeemed !== 0 || f.scratched !== 0;
+  const rows = topLevelIds(people, znmId, figuresOf, ownOf, ownOnlyOf).map((r) =>
+    r.id === znmId ? { id: znmId, ownOnly: true, zoneHead: true } : r,
+  );
+  if (nonZero(ownOf(meId))) rows.push({ id: meId, ownOnly: true, self: true });
+  return rows;
 }
 
 export interface PersonRateRow extends RateFigures {
@@ -259,6 +294,8 @@ export interface PersonRateRow extends RateFigures {
   ownOnly: boolean;
   /** The viewer's own cards — shown "You — own cards". */
   self: boolean;
+  /** Zonal admin viewer only: the ZNM's own cards — shown "<name> — own cards". Absent for everyone else. */
+  zoneHead?: boolean;
 }
 
 export function personRows(
@@ -268,9 +305,10 @@ export function personRows(
   ownOf: (id: string) => Figures = () => NO_FIGURES,
 ): PersonRateRow[] {
   const byId = new Map(people.map((p) => [p.id, p]));
-  return rows.map(({ id, ownOnly, self }) => {
+  return rows.map(({ id, ownOnly, self, zoneHead }) => {
     const p = byId.get(id)!;
     return {
+      ...(zoneHead ? { zoneHead: true } : {}),
       salesUserId: id,
       name: p.name,
       employeeCode: p.employeeCode,

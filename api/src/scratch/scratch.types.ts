@@ -15,9 +15,17 @@ export const SCRATCH_SALES_ROLES = [
 export const SCRATCH_GIFSY_ROLES = ['GIFSY_ADMIN'] as const;
 export const SCRATCH_HO_ROLES = ['CLIENT_ADMIN'] as const;
 export const SCRATCH_MIS_ROLES = ['MIS_USER'] as const;
+/**
+ * ZTMSE phase 1 (owner 2026-12-10, ⚠️ platform-wide): the "Zonal admin" login (Pladis calls it "ZTMSE"). A ZNM-like
+ * VIEWER of their zone + a giver / taker-back of cards inside it — NEVER redeems, NEVER approves. Added ONLY to the
+ * scratch @Roles listed in scratch-roles.pin.spec.ts (me / landing / summary / transactions / unclaimed (view) /
+ * reports / card history / allocation) — nowhere else.
+ */
+export const SCRATCH_ZONAL_ROLES = ['ZONAL_ADMIN'] as const;
 /** §5.0 — every staff role may read the landing flags (incl. MIS and un-assumed Gifsy staff). */
 export const SCRATCH_LANDING_ROLES = [
   ...SCRATCH_SALES_ROLES,
+  ...SCRATCH_ZONAL_ROLES,
   ...SCRATCH_HO_ROLES,
   ...SCRATCH_MIS_ROLES,
   'GIFSY_ADMIN',

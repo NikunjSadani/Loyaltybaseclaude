@@ -14,6 +14,7 @@ import {
   BAJAJ_HIERARCHY,
   buildLevelRows,
   hierarchyConfigForTenant,
+  mapRoleCodeToUserRole,
   syntheticPlaceholderPhone,
   type HierarchyEmployee,
 } from './hierarchy-persistence';
@@ -30,7 +31,10 @@ type ExistingUser = { phone: string; salesUser: { employeeCode: string } | null 
 function makeTx(
   existingUsers: ExistingUser[] = [],
   existingSalesUsersByCode: Record<string, { userId: string; user?: { phone: string; status: string } }> = {},
+  /** ZTMSE: the tenant's side levels (none = Deoleo / Bajaj) and the salesUser.findMany answers, in call order. */
+  zonal: { sideLevels?: Array<{ id: string; code: string; name: string }>; salesUserFindMany?: unknown[][] } = {},
 ) {
+  const suFindMany = [...(zonal.salesUserFindMany ?? [])];
   const upsertedUserPhones: string[] = [];
   let userSeq = 0;
   let salesSeq = 0;
@@ -49,6 +53,7 @@ function makeTx(
         .mockImplementation((args: any) => Promise.resolve({ id: args.where.id })),
     },
     salesHierarchyLevel: {
+      findMany: jest.fn().mockResolvedValue(zonal.sideLevels ?? []),
       updateMany: jest.fn().mockResolvedValue({ count: 0 }),
       upsert: jest
         .fn()
@@ -62,8 +67,11 @@ function makeTx(
         const code = args.where.clientId_employeeCode.employeeCode;
         return Promise.resolve(existingSalesUsersByCode[code] ?? null);
       }),
-      upsert: jest.fn().mockImplementation(() => Promise.resolve({ id: `su-${salesSeq++}` })),
+      upsert: jest.fn().mockImplementation((args: any) =>
+        Promise.resolve({ id: `su-${args.where.clientId_employeeCode.employeeCode}-${salesSeq++}` }),
+      ),
       update: jest.fn().mockResolvedValue({}),
+      findMany: jest.fn().mockImplementation(() => Promise.resolve(suFindMany.shift() ?? [])),
     },
   };
   return { tx: tx as any, upsertedUserPhones };
@@ -301,5 +309,267 @@ describe('buildLevelRows — tenant-aware level names (Bajaj rename)', () => {
     expect(hierarchyConfigForTenant('bajaj')).toBe(BAJAJ_HIERARCHY);
     expect(hierarchyConfigForTenant('deoleo')).toBe(DEOLEO_HIERARCHY);
     expect(hierarchyConfigForTenant(null)).toBe(DEOLEO_HIERARCHY);
+  });
+});
+
+// ─── ZTMSE (owner-approved ⚠️ PLATFORM-WIDE 2026-12-10) ──────────────────────────
+describe('persistHierarchy — zonal side level (ZTMSE)', () => {
+  const ZONAL = { id: 'lvl-zonal', code: 'ZONAL', name: 'ZTMSE' };
+  const chain = () => [
+    emp({ id: 'N1', roleCode: 'NSM', mobile: '9900000001' }),
+    emp({ id: 'Z1', roleCode: 'ZNM', reportsToId: 'N1', mobile: '9900000002' }),
+    emp({ id: 'X1', roleCode: 'XSR', reportsToId: 'Z1', mobile: '9900000003' }),
+  ];
+
+  it('Deoleo / Bajaj (no side level): the park + level upserts + reporting writes are exactly as before, no zonal reads', async () => {
+    for (const client of ['deoleo', 'bajaj']) {
+      const { tx } = makeTx([]);
+      const result = await persistHierarchy(client, chain(), DEOLEO_HIERARCHY, tx);
+      expect(tx.salesHierarchyLevel.updateMany).toHaveBeenCalledWith({
+        where: { clientId: client, level: { gte: 0 }, code: { notIn: ['ZONAL'] } },
+        data: { level: { decrement: 1_000_000 } },
+      });
+      expect(tx.salesHierarchyLevel.upsert).toHaveBeenCalledTimes(6);
+      expect(tx.salesUser.findMany).not.toHaveBeenCalled(); // no upload-rule read, no re-sync
+      expect(result).not.toHaveProperty('zonalReportingResynced');
+      expect(Object.keys(result).sort()).toEqual(
+        ['levelsUpserted', 'placeholders', 'reportingLinksSet', 'salesUsersUpserted', 'usersUpserted', 'vacatedUserIds'].sort(),
+      );
+      // Users keep their ladder roles.
+      expect(tx.user.create.mock.calls.map((c: any[]) => c[0].data.role)).toEqual(['SALES_HO', 'SALES_STATE_HEAD', 'SALES_ISR']);
+    }
+  });
+
+  it('a ZONAL row on a tenant WITHOUT the level → 400 (never a silent skip)', async () => {
+    const { tx } = makeTx([]);
+    await expect(
+      persistHierarchy('deoleo', [...chain(), emp({ id: 'ZT1', roleCode: 'ZONAL', mobile: '9900000009' })], DEOLEO_HIERARCHY, tx),
+    ).rejects.toThrow(/ZT1 has the zonal admin level, but the zonal admin level is not turned on/);
+    expect(tx.salesUser.upsert).not.toHaveBeenCalled();
+  });
+
+  it('with the level: an EXISTING live ZTMSE row passes through on the side level with a ZONAL_ADMIN login; the side level is never parked', async () => {
+    const { tx } = makeTx([], {}, {
+      sideLevels: [ZONAL],
+      salesUserFindMany: [[{
+        employeeCode: 'ZT1', deletedAt: null, hierarchyLevel: { code: 'ZONAL' },
+        user: { name: 'Anil', phone: '9900000009', status: 'ACTIVE' }, reportingTo: { employeeCode: 'N1' },
+      }], []],
+    });
+    const result = await persistHierarchy(
+      'pladis',
+      [...chain(), emp({ id: 'ZT1', roleCode: 'zonal', reportsToId: 'N1', mobile: '9900000009' })],
+      DEOLEO_HIERARCHY,
+      tx,
+    );
+    expect(tx.salesHierarchyLevel.updateMany.mock.calls[0][0].where.code).toEqual({ notIn: ['ZONAL'] });
+    expect(tx.salesHierarchyLevel.upsert).toHaveBeenCalledTimes(6); // ladder only — the side level is not re-written
+    const zt = tx.user.create.mock.calls.find((c: any[]) => c[0].data.phone === '9900000009');
+    expect(zt[0].data.role).toBe('ZONAL_ADMIN');
+    expect(tx.salesUser.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { clientId_employeeCode: { clientId: 'pladis', employeeCode: 'ZT1' } },
+        create: expect.objectContaining({ hierarchyLevelId: 'lvl-zonal' }),
+        update: expect.not.objectContaining({ zoneZnmId: expect.anything() }), // zone link is never touched by a save
+      }),
+    );
+    expect(result.zonalReportingResynced).toBe(0);
+  });
+
+  it('refuses turning an existing ZTMSE into a chain row (the download→upload round trip can never make it an XSR)', async () => {
+    const { tx } = makeTx([], {}, {
+      sideLevels: [ZONAL],
+      salesUserFindMany: [[{ employeeCode: 'ZT1', hierarchyLevel: { code: 'ZONAL' } }]],
+    });
+    await expect(
+      persistHierarchy('pladis', [...chain(), emp({ id: 'ZT1', roleCode: 'XSR', reportsToId: 'Z1', mobile: '9900000009' })], DEOLEO_HIERARCHY, tx),
+    ).rejects.toThrow(/ZT1 is a ZTMSE — manage ZTMSEs in the ZTMSE panel/);
+    expect(tx.salesUser.upsert).not.toHaveBeenCalled();
+  });
+
+  it('refuses turning a chain person into a ZTMSE by upload', async () => {
+    const { tx } = makeTx([], {}, {
+      sideLevels: [ZONAL],
+      salesUserFindMany: [[{ employeeCode: 'X1', hierarchyLevel: { code: 'XSR' } }]],
+    });
+    await expect(
+      persistHierarchy('pladis', [chain()[0], chain()[1], emp({ id: 'X1', roleCode: 'ZONAL', mobile: '9900000003' })], DEOLEO_HIERARCHY, tx),
+    ).rejects.toThrow(/X1 is in the reporting chain and cannot be turned into a ZTMSE/);
+  });
+
+  it('refuses anyone reporting to a ZTMSE (in the file or an existing one), and a ZTMSE reporting to a non-NSM', async () => {
+    const reportsToFileZt = makeTx([], {}, { sideLevels: [ZONAL], salesUserFindMany: [[]] });
+    await expect(
+      persistHierarchy(
+        'pladis',
+        [...chain(), emp({ id: 'ZT1', roleCode: 'ZONAL', mobile: '9900000009' }), emp({ id: 'X2', roleCode: 'XSR', reportsToId: 'ZT1', mobile: '9900000010' })],
+        DEOLEO_HIERARCHY,
+        reportsToFileZt.tx,
+      ),
+    ).rejects.toThrow(/X2 cannot report to ZT1: a ZTMSE is a side position/);
+
+    const reportsToDbZt = makeTx([], {}, {
+      sideLevels: [ZONAL],
+      salesUserFindMany: [[{ employeeCode: 'ZT9', hierarchyLevel: { code: 'ZONAL' } }]],
+    });
+    await expect(
+      persistHierarchy('pladis', [...chain(), emp({ id: 'X2', roleCode: 'XSR', reportsToId: 'ZT9', mobile: '9900000010' })], DEOLEO_HIERARCHY, reportsToDbZt.tx),
+    ).rejects.toThrow(/X2 cannot report to ZT9/);
+
+    const ztUnderZnm = makeTx([], {}, { sideLevels: [ZONAL], salesUserFindMany: [[]] });
+    await expect(
+      persistHierarchy('pladis', [...chain(), emp({ id: 'ZT1', roleCode: 'ZONAL', reportsToId: 'Z1', mobile: '9900000009' })], DEOLEO_HIERARCHY, ztUnderZnm.tx),
+    ).rejects.toThrow(/ZTMSE ZT1 can only report to an NSM \(or nobody\) — it reports to Z1/);
+  });
+
+  it('after the save, every live ZTMSE is re-synced to the NSM above its zone (same tx); unchanged rows are not written', async () => {
+    const now = new Date();
+    const edges = [
+      { id: 'n1', reportingToId: null, isActive: true, deletedAt: null, zoneZnmId: null, hierarchyLevel: { code: 'NSM' } },
+      { id: 'n2', reportingToId: null, isActive: true, deletedAt: null, zoneZnmId: null, hierarchyLevel: { code: 'NSM' } },
+      { id: 'z1', reportingToId: 'n2', isActive: true, deletedAt: null, zoneZnmId: null, hierarchyLevel: { code: 'ZNM' } },
+      // moved: its ZNM now sits under n2 → re-pointed n1 → n2
+      { id: 'zt1', reportingToId: 'n1', isActive: true, deletedAt: null, zoneZnmId: 'z1', hierarchyLevel: { code: 'ZONAL' } },
+      // already right → no write
+      { id: 'zt2', reportingToId: 'n2', isActive: true, deletedAt: null, zoneZnmId: 'z1', hierarchyLevel: { code: 'ZONAL' } },
+      // no zone → reports to nobody
+      { id: 'zt3', reportingToId: 'n1', isActive: true, deletedAt: null, zoneZnmId: null, hierarchyLevel: { code: 'ZONAL' } },
+      // zone points at a non-ZNM → nobody
+      { id: 'zt4', reportingToId: 'n1', isActive: true, deletedAt: null, zoneZnmId: 'n1', hierarchyLevel: { code: 'ZONAL' } },
+      // removed → untouched
+      { id: 'zt5', reportingToId: 'n1', isActive: false, deletedAt: now, zoneZnmId: 'z1', hierarchyLevel: { code: 'ZONAL' } },
+    ];
+    const { tx } = makeTx([], {}, { sideLevels: [ZONAL], salesUserFindMany: [[], edges] });
+    const result = await persistHierarchy('pladis', chain(), DEOLEO_HIERARCHY, tx);
+    const zonalWrites = tx.salesUser.update.mock.calls.map((c: any[]) => c[0]).filter((a: any) => a.where.id.startsWith('zt'));
+    expect(zonalWrites).toEqual([
+      { where: { id: 'zt1' }, data: { reportingToId: 'n2' } },
+      { where: { id: 'zt3' }, data: { reportingToId: null } },
+      { where: { id: 'zt4' }, data: { reportingToId: null } },
+    ]);
+    expect(result.zonalReportingResynced).toBe(3);
+  });
+});
+
+describe('persistHierarchy — zonal rows are PANEL ONLY (review B #3)', () => {
+  const ZONAL = { id: 'lvl-zonal', code: 'ZONAL', name: 'ZTMSE' };
+  const base = () => [
+    emp({ id: 'N1', roleCode: 'NSM', mobile: '9900000001' }),
+    emp({ id: 'Z1', roleCode: 'ZNM', reportsToId: 'N1', mobile: '9900000002' }),
+  ];
+
+  it('a NEW ZONAL row → 400 "add or restore … from the … panel"; nothing written', async () => {
+    const { tx } = makeTx([], {}, { sideLevels: [ZONAL], salesUserFindMany: [[]] });
+    await expect(
+      persistHierarchy('pladis', [...base(), emp({ id: 'ZT9', roleCode: 'ZONAL', mobile: '9900000009' })], DEOLEO_HIERARCHY, tx),
+    ).rejects.toThrow(
+      "Upload rejected — ZT9: add a ZTMSE from the ZTMSE panel. A removed ZTMSE can't be brought back by upload — add them as a new ZTMSE with a new ID.",
+    );
+    expect(tx.salesUser.upsert).not.toHaveBeenCalled();
+  });
+
+  it('a REMOVED ZTMSE in the file → 400 (the PUT never revives one)', async () => {
+    const { tx } = makeTx([], {}, {
+      sideLevels: [ZONAL],
+      salesUserFindMany: [[{ employeeCode: 'ZT1', deletedAt: new Date(), hierarchyLevel: { code: 'ZONAL' } }]],
+    });
+    await expect(
+      persistHierarchy('pladis', [...base(), emp({ id: 'ZT1', roleCode: 'ZONAL', mobile: '9900000009' })], DEOLEO_HIERARCHY, tx),
+    ).rejects.toThrow(/ZT1: add a ZTMSE from the ZTMSE panel\. A removed ZTMSE can't be brought back by upload — add them as a new ZTMSE with a new ID/);
+  });
+
+  it('a live ZTMSE reporting to an existing NSM that is NOT in the file passes (checked against the tenant tree)', async () => {
+    const { tx } = makeTx([], {}, {
+      sideLevels: [ZONAL],
+      salesUserFindMany: [
+        [
+          {
+            employeeCode: 'ZT1', deletedAt: null, hierarchyLevel: { code: 'ZONAL' },
+            user: { name: 'Anil', phone: '9900000009', status: 'ACTIVE' }, reportingTo: { employeeCode: 'N7' },
+          },
+          { employeeCode: 'N7', deletedAt: null, hierarchyLevel: { code: 'NSM' } },
+          { employeeCode: 'R7', deletedAt: null, hierarchyLevel: { code: 'RSM' } },
+        ],
+        [],
+      ],
+    });
+    await expect(
+      persistHierarchy('pladis', [...base(), emp({ id: 'ZT1', roleCode: 'ZONAL', reportsToId: 'N7', mobile: '9900000009' })], DEOLEO_HIERARCHY, tx),
+    ).resolves.toBeDefined();
+    // The tree read covers the manager codes too, tenant-scoped.
+    expect(tx.salesUser.findMany.mock.calls[0][0].where.clientId).toBe('pladis');
+    expect(tx.salesUser.findMany.mock.calls[0][0].where.OR[0].employeeCode.in).toEqual(expect.arrayContaining(['ZT1', 'N7']));
+
+    const bad = makeTx([], {}, {
+      sideLevels: [ZONAL],
+      salesUserFindMany: [[
+        {
+          employeeCode: 'ZT1', deletedAt: null, hierarchyLevel: { code: 'ZONAL' },
+          user: { name: 'Anil', phone: '9900000009', status: 'ACTIVE' }, reportingTo: { employeeCode: 'R7' },
+        },
+        { employeeCode: 'R7', deletedAt: null, hierarchyLevel: { code: 'RSM' } },
+      ]],
+    });
+    await expect(
+      persistHierarchy('pladis', [...base(), emp({ id: 'ZT1', roleCode: 'ZONAL', reportsToId: 'R7', mobile: '9900000009' })], DEOLEO_HIERARCHY, bad.tx),
+    ).rejects.toThrow(/can only report to an NSM/);
+  });
+});
+
+describe('persistHierarchy — a live ZTMSE is carried through UNCHANGED (final review #1, #3)', () => {
+  const ZONAL = { id: 'lvl-zonal', code: 'ZONAL', name: 'ZTMSE' };
+  const base = () => [
+    emp({ id: 'N1', roleCode: 'NSM', mobile: '9900000001' }),
+    emp({ id: 'Z1', roleCode: 'ZNM', reportsToId: 'N1', mobile: '9900000002' }),
+  ];
+  const dbZt = {
+    employeeCode: 'ZT1', deletedAt: null, hierarchyLevel: { code: 'ZONAL' },
+    user: { name: 'Tara', phone: '9900000009', status: 'ACTIVE' }, reportingTo: { employeeCode: 'N1' },
+  };
+  const ztRow = (o: Partial<HierarchyEmployee> = {}) =>
+    emp({ id: 'ZT1', roleCode: 'ZONAL', name: 'Tara', mobile: '9900000009', reportsToId: 'N1', ...o });
+  const run = (row: HierarchyEmployee, db: object = dbZt) => {
+    const { tx } = makeTx([], {}, { sideLevels: [ZONAL], salesUserFindMany: [[db], []] });
+    return { tx, p: persistHierarchy('pladis', [...base(), row], DEOLEO_HIERARCHY, tx) };
+  };
+
+  it('unchanged → passes', async () => {
+    await expect(run(ztRow()).p).resolves.toBeDefined();
+  });
+
+  it.each([
+    ['name', { name: 'Tara K' }],
+    ['mobile', { mobile: '9900000088' }],
+    ['vacate (PLACEHOLDER)', { name: null, mobile: null, status: 'PLACEHOLDER' as HierarchyEmployee['status'] }],
+    ['reports-to', { reportsToId: null }],
+  ])('a change to the %s → "change a ZTMSE on the ZTMSE panel", nothing written', async (_l, o) => {
+    const { tx, p } = run(ztRow(o as Partial<HierarchyEmployee>));
+    await expect(p).rejects.toThrow('Upload rejected — ZT1: change a ZTMSE on the ZTMSE panel.');
+    expect(tx.salesUser.upsert).not.toHaveBeenCalled();
+  });
+
+  it('a vacant ZTMSE carried as vacant → passes', async () => {
+    const vacantDb = { ...dbZt, user: { name: '(vacant) ZT1', phone: '__vacant__:ZT1', status: 'INACTIVE' } };
+    await expect(run(ztRow({ name: null, mobile: null, status: 'PLACEHOLDER' as HierarchyEmployee['status'] }), vacantDb).p).resolves.toBeDefined();
+  });
+
+  it("a chain row reusing a REMOVED ZTMSE's ID → \"<code> belonged to a removed ZTMSE — use a new ID\"", async () => {
+    const { tx } = makeTx([], {}, {
+      sideLevels: [ZONAL],
+      salesUserFindMany: [[{ ...dbZt, deletedAt: new Date() }]],
+    });
+    await expect(
+      persistHierarchy('pladis', [...base(), emp({ id: 'ZT1', roleCode: 'XSR', reportsToId: 'Z1', mobile: '9900000077' })], DEOLEO_HIERARCHY, tx),
+    ).rejects.toThrow('Upload rejected — ZT1 belonged to a removed ZTMSE — use a new ID.');
+  });
+});
+
+describe('mapRoleCodeToUserRole — ZONAL', () => {
+  it('ZONAL → ZONAL_ADMIN (trim / case); the ladder mapping is unchanged', () => {
+    expect(mapRoleCodeToUserRole('ZONAL')).toBe('ZONAL_ADMIN');
+    expect(mapRoleCodeToUserRole(' zonal ')).toBe('ZONAL_ADMIN');
+    expect(['NSM', 'ZNM', 'RSM', 'ASM', 'SO', 'XSR', 'WHATEVER'].map(mapRoleCodeToUserRole)).toEqual([
+      'SALES_HO', 'SALES_STATE_HEAD', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR', 'SALES_ISR',
+    ]);
   });
 });
