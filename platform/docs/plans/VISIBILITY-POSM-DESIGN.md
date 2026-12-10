@@ -618,6 +618,25 @@ the visibility shutter's cap is 15 s (`GEO_ACQUIRE_PHOTO_MAX_MS`, precise-GPS te
 taken during the caller's own wait is kept even if > 10 s old; hidden GPS fields never block submit
 (`LOCATION-GATE.md`).
 
+**Freshness 20 s + 15 s manual / submit-time fix — `fix/geo-freshness-20s` (owner-approved 2026-12-10; geo-fence
+tenants only; not yet on staging/prod):** reps' phones deliver GPS readings only intermittently indoors, so the 10 s
+window discarded valid at-the-outlet readings. Now:
+- `GEO_ACQUIRE_FRESHNESS_MS` = **20 s** (`platform/src/lib/geo-acquire.ts`; matches the live Kwality app). A reading
+  whose own timestamp is ≤ 20 s old is used; older is ignored / aged out. Walking pace moves a rep ≤ ~28 m in 20 s —
+  well inside the 200 m fence. FE-only: the api has no such constant (its `GEO_ACQUIRE_MAX_MS` /
+  `GEO_ACQUIRE_TARGET_ACCURACY_M` in `geo-fence.helper.ts` are documentation mirrors, never read); the server's own
+  fix-age rule is `capturedAt` ≤ 60 min / ≤ 10 min future (`visibility-location.helper.ts`), unchanged.
+- The GPS field's manual **Capture location / Re-capture** and the **submit-time fill** (`ON_SUBMIT` /
+  `captureGpsOnSubmit`) wait up to **15 s** (`GEO_ACQUIRE_PHOTO_MAX_MS`) like the photo (were 5 s). With a 20 s window
+  the 15 s photo cap now sits inside the window, so the "reading taken during the wait" fallback rarely matters.
+- A failed Re-capture with an earlier location stored says **"Couldn't refresh your location — your earlier location is
+  kept."** (the earlier value stays); a failed first capture keeps "Could not get location. Please try again."
+- Gate = `preciseGps` (`features.outletMasterGeo`), NOT `requireLocation` — the location gate defaults ON for every
+  tenant incl. Deoleo. Deoleo / non-geo-fence tenants: no watch, the exact single `getCurrentPosition` call + copy.
+- Other consumers: the KYC board photo (`app/sales/kyc/new/page.tsx`, also geo-fence-gated) uses the 20 s window via its
+  pre-warm watch / one-shot acquire; its cap stays 5 s. `use-precise-gps.ts` only starts the watch (default options);
+  `location-gate.ts` does not use `geo-acquire` (its own `getCurrentPosition` budget, unchanged).
+
 **Rejection reason for reps (`732d3df3`, prod hotfix `46fa90da` 2026-12-07, ⚠️ platform-wide, owner-approved):** reject
 needs a reason code (note optional), but rep screens showed only the note (148/222 Bajaj rejections showed nothing).
 The sales list + outlet-card endpoints now add `rejectionReasonText` ("Code label — note", note-only / code-only,

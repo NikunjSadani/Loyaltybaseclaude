@@ -563,7 +563,12 @@ export function VisibilityCaptureForm({
       setBusy(true);
       let fix: GpsCapture | null;
       try {
-        fix = await captureGps();
+        // Geo-fence tenants (preciseGps = features.outletMasterGeo, Bajaj): the submit-time fix waits up
+        // to GEO_ACQUIRE_PHOTO_MAX_MS (15 s) like the photo — indoors 5 s is often not enough (owner
+        // 2026-12-10). Gated on preciseGps, NOT requireLocation: the location gate defaults ON for every
+        // tenant (incl. Deoleo), and `maxMs` only means anything on the timed path anyway. Every other
+        // tenant: the exact existing call.
+        fix = await (preciseGps ? captureGps({ maxMs: GEO_ACQUIRE_PHOTO_MAX_MS }) : captureGps());
       } finally {
         setBusy(false);
       }
@@ -619,7 +624,7 @@ export function VisibilityCaptureForm({
     } finally {
       setBusy(false);
     }
-  }, [values, fields, schema, captureGps, onSubmit, reservedValues, partial, rejectedIds, requireLocation]);
+  }, [values, fields, schema, captureGps, onSubmit, reservedValues, partial, rejectedIds, requireLocation, preciseGps]);
 
   // Block submit while ANY field is still uploading (L2): an optional CAMERA photo mid-
   // upload would otherwise be silently omitted from formValues by a submit that races it.
@@ -1243,7 +1248,13 @@ function CarriedForwardPhoto({
 
 // ── GPS field ─────────────────────────────────────────────────────────────────
 
-function GpsField({ field, values, setValue, captureGps, markCapturePending, measureDistance, req }: FieldRendererProps & { req: boolean }) {
+/** Geo-fence tenants: a manual Re-capture that got no fix while an earlier location is still stored. */
+export const GPS_RECAPTURE_KEPT_MESSAGE = "Couldn't refresh your location — your earlier location is kept.";
+
+function GpsField({ field, values, setValue, captureGps, preciseGps, markCapturePending, measureDistance, req }: FieldRendererProps & { req: boolean }) {
+  // Geo-fence tenants only (`preciseGps` = features.outletMasterGeo, i.e. Bajaj). NOT requireLocation: the
+  // location gate defaults ON for every tenant incl. Deoleo, which must keep the exact existing call + copy.
+  const gated = preciseGps;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const v = values[field.id] as GpsCapture | undefined;
@@ -1258,13 +1269,19 @@ function GpsField({ field, values, setValue, captureGps, markCapturePending, mea
     markCapturePending?.(field.id, true);
     let fix: GpsCapture | null = null;
     try {
-      fix = await captureGps();
+      // Gated tenants: the manual capture waits up to GEO_ACQUIRE_PHOTO_MAX_MS (15 s), same as the photo.
+      fix = await (gated ? captureGps({ maxMs: GEO_ACQUIRE_PHOTO_MAX_MS }) : captureGps());
     } finally {
       setLoading(false);
       markCapturePending?.(field.id, false);
     }
     if (fix) setValue(field.id, fix);
-    else setError('Could not get location. Please try again.');
+    else {
+      // Say plainly when a failed RE-capture leaves the earlier stored location in place (gated tenants).
+      // `v` = the value at tap time; a failed capture never clears it, so it is what stays stored.
+      const hadEarlier = !!v && typeof v.lat === 'number';
+      setError(gated && hadEarlier ? GPS_RECAPTURE_KEPT_MESSAGE : 'Could not get location. Please try again.');
+    }
   };
 
   return (
