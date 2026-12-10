@@ -13,6 +13,8 @@
  *          first caller, joiner waits ≤ remaining time, fresh acquisition after settle, 5 s cap)
  * PH1–PH4: the visibility photo's per-call 15 s cap (fix at ~12 s kept, null after the cap,
  *          mixed caps keep their own deadlines on one watch)
+ * FR1–FR4: the 20 s freshness window (owner 2026-12-10): a reading 15 s old is accepted, 25 s old is
+ *          rejected — explicit timestamps + fake timers, no wall-clock sleeps
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -39,6 +41,8 @@ function makePos(accuracy: number, lat = 12.9, lng = 77.5): GeolocationPosition 
 }
 
 const realGeo = navigator.geolocation;
+/** A window shorter than the 15 s photo cap (the pre-2026-12-10 default) — pinned where a test needs cap > window. */
+const SHORT_WINDOW = 10_000;
 
 describe('acquirePreciseFix', () => {
   beforeEach(() => {
@@ -399,10 +403,12 @@ describe('acquirePreciseFix', () => {
       handle.stop();
     });
 
-    it('LW3: a pre-warm reading taken BEFORE the waiter started and >10 s old at the cap → still null (stale protection kept)', async () => {
+    // LW3–LW5 pin a 10 s window (SHORT_WINDOW) — shorter than the 15 s photo cap — so the cap fallback
+    // (capResult steps 2–3) stays exercised; with the 20 s default the photo cap fits inside the window.
+    it('LW3: a pre-warm reading taken BEFORE the waiter started and older than the window at the cap → still null (stale protection kept)', async () => {
       let cb: SuccessCb = () => {};
       installWatch((success) => { cb = success; return 63; });
-      const handle = startPreciseWatch();
+      const handle = startPreciseWatch({ freshnessMs: SHORT_WINDOW });
       cb(makePos(90, 12.9, 77.5)); // t=0: pre-warm reading (e.g. before walking to the outlet)
       await vi.advanceTimersByTimeAsync(1000);
       let res: unknown = 'pending';
@@ -415,7 +421,7 @@ describe('acquirePreciseFix', () => {
     it('LW4: best reading never replaced (later ones slightly worse) then ages out before the cap → still returned', async () => {
       let cb: SuccessCb = () => {};
       installWatch((success) => { cb = success; return 64; });
-      const handle = startPreciseWatch();
+      const handle = startPreciseWatch({ freshnessMs: SHORT_WINDOW });
       let res: unknown = 'pending';
       handle.acquire({ maxMs: GEO_ACQUIRE_PHOTO_MAX_MS }).then((f) => { res = f; });
       await vi.advanceTimersByTimeAsync(1000);
@@ -431,7 +437,7 @@ describe('acquirePreciseFix', () => {
     it('LW5: best ages out but a NEWER, less accurate reading is still fresh at the cap → the newer one wins (recency kept)', async () => {
       let cb: SuccessCb = () => {};
       installWatch((success) => { cb = success; return 65; });
-      const handle = startPreciseWatch();
+      const handle = startPreciseWatch({ freshnessMs: SHORT_WINDOW });
       let res: unknown = 'pending';
       handle.acquire({ maxMs: GEO_ACQUIRE_PHOTO_MAX_MS }).then((f) => { res = f; });
       await vi.advanceTimersByTimeAsync(1000);
@@ -509,7 +515,7 @@ describe('acquirePreciseFix', () => {
     });
 
     // ── Never hand out a stale reading ──────────────────────────────────────────────────
-    it('ST1: rep moved (no reading for >10 s) → a new acquire does NOT return the old shop\'s fix', async () => {
+    it('ST1: rep moved (no reading for longer than the freshness window) → a new acquire does NOT return the old shop\'s fix', async () => {
       let cb: SuccessCb = () => {};
       installWatch((success) => { cb = success; return 41; });
       const handle = startPreciseWatch();
@@ -528,21 +534,71 @@ describe('acquirePreciseFix', () => {
       installWatch((success) => { cb = success; return 42; });
       const handle = startPreciseWatch();
       cb(makePos(GEO_ACQUIRE_TARGET_ACCURACY_M + 30));
-      await vi.advanceTimersByTimeAsync(GEO_ACQUIRE_FRESHNESS_MS - 1000); // 9 s old
+      await vi.advanceTimersByTimeAsync(GEO_ACQUIRE_FRESHNESS_MS - 1000); // 1 s inside the window
       const p = handle.acquire();
-      await vi.advanceTimersByTimeAsync(2000); // now 11 s old
+      await vi.advanceTimersByTimeAsync(2000); // now 1 s past the window
       handle.stop();
       expect(await p).toBeNull();
       await expect(handle.acquire()).resolves.toBeNull(); // stopped path also fresh-checked
     });
 
-    it('ST3: a cached reading whose own timestamp is >10 s old is ignored', async () => {
+    it('ST3: a cached reading whose own timestamp is older than the window is ignored', async () => {
       let cb: SuccessCb = () => {};
       installWatch((success) => { cb = success; return 43; });
       const handle = startPreciseWatch();
       const old = makePos(5);
       (old as { timestamp: number }).timestamp = Date.now() - GEO_ACQUIRE_FRESHNESS_MS - 5000;
       cb(old);
+      expect(handle.getBest()).toBeNull();
+      handle.stop();
+    });
+
+    // ── The 20 s freshness window (owner 2026-12-10; was 10 s) ──────────────────────────
+    it('FR1: the default window is 20 s', () => {
+      expect(GEO_ACQUIRE_FRESHNESS_MS).toBe(20_000);
+    });
+
+    it('FR2: a reading whose own timestamp is 15 s old is ACCEPTED (getBest + instant early-accept)', async () => {
+      let cb: SuccessCb = () => {};
+      installWatch((success) => { cb = success; return 71; });
+      const handle = startPreciseWatch();
+      const pos = makePos(GEO_ACQUIRE_TARGET_ACCURACY_M - 10, 13.4, 77.4);
+      (pos as { timestamp: number }).timestamp = Date.now() - 15_000;
+      cb(pos);
+      expect(handle.getBest()).not.toBeNull();
+      expect(handle.getBest()!.lat).toBe(13.4);
+      await expect(handle.acquire()).resolves.toMatchObject({ lat: 13.4 });
+      handle.stop();
+    });
+
+    it('FR3: a reading whose own timestamp is 25 s old is REJECTED (ignored outright → null at the cap)', async () => {
+      let cb: SuccessCb = () => {};
+      installWatch((success) => { cb = success; return 72; });
+      const handle = startPreciseWatch();
+      const pos = makePos(GEO_ACQUIRE_TARGET_ACCURACY_M - 10);
+      (pos as { timestamp: number }).timestamp = Date.now() - 25_000;
+      cb(pos);
+      expect(handle.getBest()).toBeNull();
+      let res: unknown = 'pending';
+      handle.acquire().then((f) => { res = f; });
+      await vi.advanceTimersByTimeAsync(GEO_ACQUIRE_MAX_MS);
+      expect(res).toBeNull();
+      handle.stop();
+    });
+
+    it('FR4: a fresh reading ages — still served 15 s later, gone 25 s later', async () => {
+      let cb: SuccessCb = () => {};
+      installWatch((success) => { cb = success; return 73; });
+      const handle = startPreciseWatch();
+      cb(makePos(GEO_ACQUIRE_TARGET_ACCURACY_M + 30, 13.5, 77.5)); // imprecise, taken now
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(handle.getBest()!.lat).toBe(13.5); // 15 s old → still fresh
+      // A 5 s acquire started now: the reading is ≤ 20 s old at its cap → returned.
+      let res: unknown = 'pending';
+      handle.acquire().then((f) => { res = f; });
+      await vi.advanceTimersByTimeAsync(GEO_ACQUIRE_MAX_MS);
+      expect((res as { lat: number }).lat).toBe(13.5);
+      await vi.advanceTimersByTimeAsync(5_000); // now 25 s old
       expect(handle.getBest()).toBeNull();
       handle.stop();
     });

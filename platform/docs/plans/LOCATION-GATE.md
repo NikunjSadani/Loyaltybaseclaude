@@ -23,6 +23,9 @@ Superseded: the 403 "only for switch-on programmes" (audit #4 of 2026-11-19). Ol
 - **Photo shutter waits up to 15 s** (`GEO_ACQUIRE_PHOTO_MAX_MS`) on precise-GPS tenants; every other caller keeps 5 s.
   Waiters are grouped per cap; at the cap a reading taken during the caller's own wait is kept even if > 10 s old (a
   longer wait never returns less than a shorter one); readings from before the wait are still rejected.
+- **`fix/geo-freshness-20s` (owner-approved 2026-12-10, geo-fence tenants only, not yet shipped):** freshness window
+  10 s → 20 s; the GPS field's manual Capture / Re-capture and the submit-time fill also wait up to 15 s; a failed
+  Re-capture says the earlier location is kept. → `VISIBILITY-POSM-DESIGN.md` "Freshness 20 s".
 
 ## Default ON (2026-11-21, `feat/require-location-default`)
 

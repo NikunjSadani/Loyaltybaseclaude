@@ -204,13 +204,23 @@ describe('CFG-HID — GPS fields hidden for this outlet never block the submit',
 });
 
 /**
- * CFG-CAP — the PHOTO's shutter-time fix on a geo-fence tenant asks for the longer GEO_ACQUIRE_PHOTO_MAX_MS cap
- * (indoor GPS); the manual GPS-field capture keeps the default cap.
+ * CFG-CAP — on a geo-fence tenant (preciseGps) every capture of a location — the PHOTO's shutter-time fix, the manual
+ * "Capture location" / "Re-capture", and the submit-time fill — asks for the longer GEO_ACQUIRE_PHOTO_MAX_MS (15 s) cap
+ * (indoor GPS; owner 2026-12-10). Non-gated tenants (Deoleo) keep the exact single getCurrentPosition call + copy.
  */
-describe('CFG-CAP — photo fix uses the 15 s cap', () => {
+describe('CFG-CAP — location captures use the 15 s cap on geo-fence tenants', () => {
+  const manual: VisibilityFormSchema = {
+    captureGpsOnSubmit: false,
+    fields: [{ id: 'gps', type: 'GPS_POINT', label: 'Location', required: false, order: 1 }],
+  };
+  const earlier = { gps: { lat: 11.1, lng: 76.6, accuracy: 20, capturedAt: new Date().toISOString() } };
+  const watchWith = (fix: unknown) => {
+    const acquire = vi.fn().mockResolvedValue(fix);
+    return { acquire, gpsWatch: { acquire, getBest: vi.fn(() => null), stop: vi.fn() } };
+  };
+
   it('CAP1: geotag photo → gpsWatch.acquire({ maxMs: 15000 })', async () => {
-    const acquire = vi.fn().mockResolvedValue({ lat: 12.9, lng: 77.5, accuracy: 10, lockMs: 100 });
-    const gpsWatch = { acquire, getBest: vi.fn(() => null), stop: vi.fn() };
+    const { acquire, gpsWatch } = watchWith({ lat: 12.9, lng: 77.5, accuracy: 10, lockMs: 100 });
     const { container, findByText } = render(
       <VisibilityCaptureForm schema={schema} onSubmit={vi.fn()} preciseGps gpsWatch={gpsWatch} />,
     );
@@ -219,17 +229,72 @@ describe('CFG-CAP — photo fix uses the 15 s cap', () => {
     expect(acquire).toHaveBeenCalledWith({ maxMs: 15000 });
   });
 
-  it('CAP2: manual "Capture location" on a GPS field → default cap (no override)', async () => {
-    const acquire = vi.fn().mockResolvedValue({ lat: 12.9, lng: 77.5, accuracy: 10, lockMs: 100 });
-    const gpsWatch = { acquire, getBest: vi.fn(() => null), stop: vi.fn() };
-    const manual: VisibilityFormSchema = {
-      captureGpsOnSubmit: false,
-      fields: [{ id: 'gps', type: 'GPS_POINT', label: 'Location', required: false, order: 1 }],
-    };
-    const { getByRole } = render(<VisibilityCaptureForm schema={manual} onSubmit={vi.fn()} preciseGps gpsWatch={gpsWatch} />);
+  it('CAP2: manual "Capture location" on a GPS field → the 15 s cap too', async () => {
+    const { acquire, gpsWatch } = watchWith({ lat: 12.9, lng: 77.5, accuracy: 10, lockMs: 100 });
+    const { getByRole, findByText } = render(<VisibilityCaptureForm schema={manual} onSubmit={vi.fn()} preciseGps gpsWatch={gpsWatch} />);
     fireEvent.click(getByRole('button', { name: /capture location/i }));
-    await waitFor(() => expect(acquire).toHaveBeenCalledTimes(1));
-    expect(acquire).toHaveBeenCalledWith(undefined);
+    expect(await findByText(/12\.900000, 77\.500000/)).toBeTruthy();
+    expect(acquire).toHaveBeenCalledTimes(1);
+    expect(acquire).toHaveBeenCalledWith({ maxMs: 15000 });
+  });
+
+  it('CAP3: manual "Re-capture" fails with an earlier location stored → says the earlier one is kept (and it is)', async () => {
+    const { acquire, gpsWatch } = watchWith(null);
+    const { getByRole, findByText, getByText, queryByText } = render(
+      <VisibilityCaptureForm schema={manual} onSubmit={vi.fn()} preciseGps gpsWatch={gpsWatch} initialValues={earlier} />,
+    );
+    fireEvent.click(getByRole('button', { name: /re-capture/i }));
+    expect(await findByText("Couldn't refresh your location — your earlier location is kept.")).toBeTruthy();
+    expect(acquire).toHaveBeenCalledWith({ maxMs: 15000 });
+    expect(getByText(/11\.100000, 76\.600000/)).toBeTruthy(); // the earlier value is still shown + stored
+    expect(queryByText('Could not get location. Please try again.')).toBeNull();
+  });
+
+  it('CAP4: manual first capture fails (no earlier value) → the existing "try again" message', async () => {
+    const { gpsWatch } = watchWith(null);
+    const { getByRole, findByText, queryByText } = render(
+      <VisibilityCaptureForm schema={manual} onSubmit={vi.fn()} preciseGps gpsWatch={gpsWatch} />,
+    );
+    fireEvent.click(getByRole('button', { name: /capture location/i }));
+    expect(await findByText('Could not get location. Please try again.')).toBeTruthy();
+    expect(queryByText(/earlier location is kept/)).toBeNull();
+  });
+
+  it('CAP5: non-gated (Deoleo) Re-capture failure → exact existing getCurrentPosition call + existing copy', async () => {
+    getCurrentPosition.mockImplementation((_s: unknown, err: (e: { code: number }) => void) => err({ code: 2 }));
+    const { getByRole, findByText, queryByText } = render(
+      <VisibilityCaptureForm schema={manual} onSubmit={vi.fn()} initialValues={earlier} />,
+    );
+    fireEvent.click(getByRole('button', { name: /re-capture/i }));
+    expect(await findByText('Could not get location. Please try again.')).toBeTruthy();
+    expect(queryByText(/earlier location is kept/)).toBeNull();
+    expect(getCurrentPosition).toHaveBeenCalledTimes(1);
+    expect(getCurrentPosition.mock.calls[0][2]).toEqual({ enableHighAccuracy: true, timeout: 10_000 });
+    expect(watchPosition).not.toHaveBeenCalled();
+  });
+
+  it('CAP6: submit-time GPS fill on a geo-fence tenant → acquire({ maxMs: 15000 }) and the fix is submitted', async () => {
+    const { acquire, gpsWatch } = watchWith({ lat: 12.9, lng: 77.5, accuracy: 10, lockMs: 100 });
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    const onSubmitSchema: VisibilityFormSchema = { ...manual, captureGpsOnSubmit: true };
+    const { getByRole } = render(
+      <VisibilityCaptureForm schema={onSubmitSchema} onSubmit={onSubmit} preciseGps gpsWatch={gpsWatch} />,
+    );
+    fireEvent.click(getByRole('button', { name: /submit/i }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(acquire).toHaveBeenCalledWith({ maxMs: 15000 });
+    expect(onSubmit.mock.calls[0][0].gps).toMatchObject({ lat: 12.9, lng: 77.5 });
+  });
+
+  it('CAP7: submit-time GPS fill on a non-gated tenant → exact existing getCurrentPosition call (no cap override)', async () => {
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    const onSubmitSchema: VisibilityFormSchema = { ...manual, captureGpsOnSubmit: true };
+    const { getByRole } = render(<VisibilityCaptureForm schema={onSubmitSchema} onSubmit={onSubmit} />);
+    fireEvent.click(getByRole('button', { name: /submit/i }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(getCurrentPosition).toHaveBeenCalledTimes(1);
+    expect(getCurrentPosition.mock.calls[0][2]).toEqual({ enableHighAccuracy: true, timeout: 10_000 });
+    expect(watchPosition).not.toHaveBeenCalled();
   });
 });
 

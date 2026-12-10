@@ -19,8 +19,12 @@
  * GATING: used ONLY on geo-fence tenants (`features.outletMasterGeo`). Non-gated tenants
  * (Deoleo) keep their exact existing single `getCurrentPosition` call → byte-identical capture.
  *
- * The two knobs mirror the backend `api/src/visibility/geo-fence.helper.ts` constants of the
- * same name (the FE cannot import from the api package). Keep them in sync if tuned.
+ * `GEO_ACQUIRE_MAX_MS` and `GEO_ACQUIRE_TARGET_ACCURACY_M` mirror the backend
+ * `api/src/visibility/geo-fence.helper.ts` constants of the same name (documentation only — the
+ * backend never reads them; the FE cannot import from the api package). Keep them in sync if tuned.
+ * `GEO_ACQUIRE_FRESHNESS_MS` and `GEO_ACQUIRE_PHOTO_MAX_MS` are FE-ONLY: the backend's own fix-age
+ * rule is the much wider ≤ 60 min / ≤ 10 min-future `capturedAt` window
+ * (`api/src/visibility/visibility-location.helper.ts`), so a 20 s FE window never conflicts with it.
  */
 
 /** Hard cap (ms) on how long an `acquire()` waits for a fix before resolving with the best seen. */
@@ -40,8 +44,11 @@ export const GEO_ACQUIRE_TARGET_ACCURACY_M = 50;
  * is AGED OUT, so a rep who moved after pre-warm started (e.g. got a precise fix 400 m away at an
  * earlier step, then walked to the outlet) is scored on a RECENT fix — not the stale precise one,
  * which would wrongly compute a large distance and FALSE-BLOCK a rep standing at the outlet.
+ * 20 s (owner 2026-12-10, was 10 s): indoors reps' phones deliver readings only intermittently, so a
+ * 10 s window discarded too many valid at-the-outlet readings. 20 s matches the live Kwality app;
+ * walking pace (~1.4 m/s) moves a rep ≤ ~28 m in 20 s — well inside the 200 m fence. Gated tenants only.
  */
-export const GEO_ACQUIRE_FRESHNESS_MS = 10000;
+export const GEO_ACQUIRE_FRESHNESS_MS = 20000;
 
 export interface PreciseFix {
   lat: number;
@@ -149,7 +156,7 @@ export function startPreciseWatch(opts: AcquirePreciseFixOptions = {}): PreciseW
    * would have: the freshness window exists to stop a reading taken BEFORE this wait (pre-warm, the
    * previous shop) from being used — a reading taken DURING this waiter's own wait (the rep is standing
    * at the outlet taking the photo) is legitimate for it even when the cap (15 s) is longer than the
-   * window (10 s). Order:
+   * window. Order:
    *   1. the fresh best (≤ freshnessMs) — unchanged, incl. the recency-aware replacement in onPos;
    *   2. else the most RECENT reading taken during this wait, if still fresh (a newer, less accurate
    *      reading beats an aged-out precise one — same rule as onPos);
