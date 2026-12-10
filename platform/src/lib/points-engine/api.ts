@@ -60,9 +60,11 @@ export function renameRule(id: string, name: string): Promise<ApiResponse<Points
   const t = name.trim();
   return api.patch<PointsRuleRow>(`${RULES}/${id}/name`, { name: t === '' ? null : t });
 }
-/** 412 = VERSION_GAP (already-started periods would have no rule) — resend with `confirmGap: true` after the author confirms. */
-export const publishRule = (id: string, opts: { confirmGap?: boolean } = {}) =>
-  api.post<PointsRuleRow>(`${RULES}/${id}/publish`, opts.confirmGap ? { confirmGap: true } : {});
+/**
+ * Publish a draft. An earlier version is closed the day before (kept published) or archived if fully replaced; a shape
+ * that would leave dates with no rule / split a quarter is refused with a 400 + plain reason.
+ */
+export const publishRule = (id: string) => api.post<PointsRuleRow>(`${RULES}/${id}/publish`, {});
 export const archiveRule = (id: string) => api.post<PointsRuleRow>(`${RULES}/${id}/archive`, {});
 
 // ── Simulate (authoring aid) ────────────────────────────────────────────────────────

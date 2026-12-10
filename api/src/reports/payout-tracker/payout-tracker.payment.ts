@@ -116,11 +116,15 @@ async function rulesInForceText(prisma: Pick<PrismaService, 'pointsRule'>, clien
   if (used.length === 0) return `${head}.`;
   const rows = (await prisma.pointsRule.findMany({
     where: { clientId, OR: used.map((u) => ({ ruleId: u.ruleId, version: u.version })) },
-    select: { ruleId: true, version: true, name: true, effectiveFrom: true },
-  })) as Array<{ ruleId: string; version: number; name: string | null; effectiveFrom: Date }>;
+    select: { ruleId: true, version: true, name: true, effectiveFrom: true, effectiveTo: true },
+  })) as Array<{ ruleId: string; version: number; name: string | null; effectiveFrom: Date; effectiveTo?: Date | null }>;
+  // A version closed by a later one (2026-12-10 hand-over) shows its whole window, e.g. "(1 Nov 2026 – 30 Nov 2026)".
   const parts = (rows ?? [])
     .sort((a, b) => (a.name ?? a.ruleId).localeCompare(b.name ?? b.ruleId) || a.version - b.version)
-    .map((r) => `${(r.name ?? '').trim() || r.ruleId} v${r.version} (from ${dayLabel(r.effectiveFrom)})`);
+    .map(
+      (r) =>
+        `${(r.name ?? '').trim() || r.ruleId} v${r.version} (${r.effectiveTo ? `${dayLabel(r.effectiveFrom)} – ${dayLabel(r.effectiveTo)}` : `from ${dayLabel(r.effectiveFrom)}`})`,
+    );
   return parts.length ? `${head}: ${parts.join('; ')}.` : `${head}.`;
 }
 

@@ -145,7 +145,11 @@ export class RenamePointsRuleDto {
   name!: string | null;
 }
 
-/** Publish options. `confirmGap` = the author confirmed publishing a version that leaves a coverage gap (412 VERSION_GAP). */
+/**
+ * Publish options. `confirmGap` is RETIRED (2026-12-10: publishing no longer opens a gap — an earlier version is closed
+ * and kept, and gap-making shapes are refused). Still accepted and ignored so an already-open browser tab that sends it
+ * is not rejected by the whitelist pipe.
+ */
 export class PublishPointsRuleDto {
   @IsOptional()
   @IsBoolean()

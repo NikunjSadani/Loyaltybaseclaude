@@ -327,6 +327,29 @@ describe('PointsComputeService — QUARTER runs', () => {
     expect(p.emptyReason).toBe('No published quarterly rule covers Oct–Dec 2026. BSC_CASES: Rule rule_bsc_q v1 starts 1 Jan 2027, after the quarter began 1 Oct 2026 — back-date its effective-from to 1 Oct 2026 to cover this quarter.');
   });
 
+  it('hand-over 2026-12-10: an empty quarter run leaves out versions that ENDED before the quarter (closed by a later version)', async () => {
+    mockPrisma.pointsRule.findMany
+      .mockResolvedValueOnce([{ kpiCode: 'TOTAL', evaluationBasis: 'PERIOD_AGGREGATE' }])
+      .mockResolvedValueOnce([
+        { ruleId: 'rule_bsc_q', version: 1, kpiCode: 'BSC_CASES', effectiveFrom: new Date('2026-04-01T00:00:00.000Z'), effectiveTo: new Date('2026-09-30T00:00:00.000Z') },
+        { ruleId: 'rule_bsc_q', version: 2, kpiCode: 'BSC_CASES', effectiveFrom: new Date('2027-01-01T00:00:00.000Z'), effectiveTo: null },
+      ]);
+    load({ W1: [[1000, 1000, 10], [1000, 1000, 10], [1000, 1000, 10]] });
+    const p = await service.previewCompute(admin, { period: '2026-Q3' });
+    expect(p.emptyReason).toBe('No published quarterly rule covers Oct–Dec 2026. BSC_CASES: Rule rule_bsc_q v2 starts 1 Jan 2027, after the quarter began 1 Oct 2026 — back-date its effective-from to 1 Oct 2026 to cover this quarter.');
+  });
+
+  it('hand-over 2026-12-10: only ended versions → says every version ended before the quarter', async () => {
+    mockPrisma.pointsRule.findMany
+      .mockResolvedValueOnce([{ kpiCode: 'TOTAL', evaluationBasis: 'PERIOD_AGGREGATE' }])
+      .mockResolvedValueOnce([
+        { ruleId: 'rule_bsc_q', version: 1, kpiCode: 'BSC_CASES', effectiveFrom: new Date('2026-04-01T00:00:00.000Z'), effectiveTo: new Date('2026-09-30T00:00:00.000Z') },
+      ]);
+    load({ W1: [[1000, 1000, 10], [1000, 1000, 10], [1000, 1000, 10]] });
+    const p = await service.previewCompute(admin, { period: '2026-Q3' });
+    expect(p.emptyReason).toBe('No published quarterly rule covers Oct–Dec 2026 — every published quarterly version ended before Oct–Dec 2026 began.');
+  });
+
   it('AUDIT 4: prior batches are named + classified; only the same quarter crediting the same field is a likely duplicate', async () => {
     load({ W1: [[1000, 1000, 10], [1600, 1000, 20], [1150, 1000, 30]] });
     mockPrisma.creditBatch.count.mockResolvedValue(3);

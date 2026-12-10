@@ -12,9 +12,11 @@
  *     ruleId at a time.
  *   - `updateDraft` mutates a row ONLY while status === 'draft'. A PUBLISHED version is never
  *     mutated — you edit a published rule by creating a new draft version and publishing it.
- *   - `publish` promotes the draft in place to 'published' and SUPERSEDES any prior published
- *     version of the same ruleId whose effective window overlaps (archives it + closes its
- *     effectiveTo), so editing can never silently restate already-credited history.
+ *   - `publish` promotes the draft in place to 'published' and hands over from any prior published
+ *     version of the same ruleId whose window overlaps (planSupersede): a prior that started EARLIER
+ *     is closed the day before and STAYS published for its own window (so already-paid months keep
+ *     resolving to the version that paid them); a prior the new version fully covers is archived.
+ *     Several published versions of one ruleId may therefore exist, but their windows never overlap.
  *
  * TENANCY: every read is scoped via platformWide()/tenantScope() (un-assumed GIFSY_ADMIN =
  * platform-wide; everyone else — incl. assumed staff — pinned to their tenant). Writes bind
@@ -30,7 +32,6 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
-  PreconditionFailedException,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { Prisma, PointsRule } from '@prisma/client';
@@ -112,8 +113,8 @@ export class PointsEngineService {
       if (existing.length === 0) {
         throw new NotFoundException(`No rule ${ruleId} exists for this tenant.`);
       }
-      // Publishing a version archives the prior versions — so a version must never switch monthly ↔ quarterly
-      // (that would retire the other kind of rule). A quarterly bonus is its own rule.
+      // Publishing a version closes or archives the prior versions — so a version must never switch monthly ↔
+      // quarterly (that would retire the other kind of rule). A quarterly bonus is its own rule.
       assertSameBasis(existing, dto.evaluationBasis);
       if (existing.some((r) => r.status === 'draft')) {
         throw new ConflictException(
@@ -271,12 +272,13 @@ export class PointsEngineService {
   // ─── publish ────────────────────────────────────────────────────────────────
 
   /**
-   * Publish a DRAFT. Re-validates, then — atomically — supersedes any prior PUBLISHED version
-   * of the same ruleId whose effective window overlaps this one (archives it + closes its
-   * effectiveTo to the day before this rule's effectiveFrom) and flips this row to 'published'.
-   * A published version is never mutated afterwards.
+   * Publish a DRAFT. Re-validates, then — atomically — hands over from every prior PUBLISHED version of the
+   * same ruleId whose window overlaps this one (see planSupersede): a prior that started EARLIER is closed the
+   * day before this version starts and STAYS published (it still pays its own window); a prior this version fully
+   * covers is archived. Shapes that would leave a gap / split a quarter are refused (400, nothing written).
+   * A published version's LOGIC is never mutated afterwards (only its end date may be closed by a later version).
    */
-  async publish(user: JwtPayload, id: string, opts: { confirmGap?: boolean } = {}): Promise<PointsRule> {
+  async publish(user: JwtPayload, id: string): Promise<PointsRule> {
     const row = await this.loadForWrite(user, id);
     if (row.status === 'published') {
       throw new BadRequestException('Rule is already published.');
@@ -295,7 +297,6 @@ export class PointsEngineService {
 
     const newFrom = row.effectiveFrom;
     const newTo = row.effectiveTo; // null = open-ended
-    const supersedeBoundary = dayBeforeUtc(newFrom);
 
     return this.prisma.$transaction(async (tx) => {
       // Block a DIFFERENT logical rule already governing the SAME attachment (program × kpi) over an
@@ -322,8 +323,9 @@ export class PointsEngineService {
           row.programCategory === null;
         if (progClash && catClash && windowsOverlap(other.effectiveFrom, other.effectiveTo, newFrom, newTo)) {
           throw new ConflictException(
-            `Another rule (${other.ruleId}) already governs ${row.program ?? 'all programs'} × ${row.kpiCode} ` +
-              `for an overlapping period — archive it before publishing this one.`,
+            `Another rule (${other.ruleId} v${other.version}, ${windowText(other)}) already governs ` +
+              `${row.program ?? 'all programs'} × ${row.kpiCode} for an overlapping period — archive that version ` +
+              `(or change this version's dates so they don't overlap) before publishing this one.`,
           );
         }
       }
@@ -347,31 +349,18 @@ export class PointsEngineService {
             .join(', ')} of this rule are ${isQuarterBasis(row.evaluationBasis) ? 'monthly' : 'quarterly'} — publishing would retire them. Create a new rule for a quarterly bonus instead.`,
         );
       }
-      // VERSION GAP (owner trap 2026-11-26): superseding ARCHIVES the prior version, and archived versions never
-      // resolve — so a new version starting AFTER the prior's start leaves [prior start, new start − 1] with NO rule.
-      // If that gap touches a period that has already started (gap start ≤ today), require an explicit confirmation.
-      if (!opts.confirmGap) {
-        const today = todayIst();
-        const gaps = priors
-          .filter((p) => windowsOverlap(p.effectiveFrom, p.effectiveTo, newFrom, newTo))
-          .filter((p) => p.effectiveFrom < newFrom && p.effectiveFrom <= today)
-          .map((p) => versionGapMessage(p, row));
-        if (gaps.length > 0) {
-          throw new PreconditionFailedException({
-            message: `${gaps.join(' ')} Confirm to publish anyway, or set this version's effective-from back.`,
-            code: 'VERSION_GAP',
-          });
-        }
+      // VERSION HAND-OVER (owner-approved 2026-12-10, replaces the 2026-11-26 VERSION_GAP confirm): a version that
+      // starts LATER than a prior keeps the prior PUBLISHED for its own (now closed) window, so already-paid months
+      // still resolve to the version that paid them; a version that starts on/before the prior's start replaces it
+      // (archived). Shapes that would leave a gap or split a quarter are refused with a plain reason — nothing written.
+      const plan = planSupersede(row, priors);
+      if (plan.refusals.length > 0) {
+        throw new BadRequestException(`Not published. ${plan.refusals.join(' ')}`);
       }
-      for (const prior of priors) {
-        if (!windowsOverlap(prior.effectiveFrom, prior.effectiveTo, newFrom, newTo)) continue;
-        // Close the prior's window to just before the new one begins (keeps the historical,
-        // already-credited window intact) and archive it.
-        const closedTo =
-          supersedeBoundary >= prior.effectiveFrom ? supersedeBoundary : prior.effectiveFrom;
+      for (const a of plan.actions) {
         await tx.pointsRule.update({
-          where: { id: prior.id },
-          data: { status: 'archived', effectiveTo: closedTo },
+          where: { id: a.prior.id },
+          data: a.kind === 'close' ? { effectiveTo: a.effectiveTo } : { status: 'archived', effectiveTo: a.effectiveTo },
         });
       }
 
@@ -520,7 +509,13 @@ export class PointsEngineService {
 
   // ─── archive ──────────────────────────────────────────────────────────────────
 
-  /** Archive a rule (draft or published) — removes it from active resolution. Idempotent. */
+  /**
+   * Archive a rule (draft or published) — removes it from active resolution. Idempotent.
+   * Archiving a LATER version does NOT reopen the earlier version it closed (owner-approved 2026-12-10): silently
+   * re-extending an old rule could start paying it for months it was deliberately ended for. The archived version's
+   * window is left with no rule (compute shows "No rule"); the builder's confirm says so, and the fix is to publish
+   * a new version covering those dates.
+   */
   async archive(user: JwtPayload, id: string): Promise<PointsRule> {
     const row = await this.loadForWrite(user, id);
     if (row.status === 'archived') return row;
@@ -746,23 +741,106 @@ export function dmy(d: Date): string {
   return `${String(d.getUTCDate()).padStart(2, '0')}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${d.getUTCFullYear()}`;
 }
 
-/** Today's business date (Asia/Kolkata) as a UTC-midnight Date, comparable with @db.Date columns. */
-function todayIst(): Date {
-  const ist = new Date(Date.now() + 330 * 60 * 1000);
-  return new Date(Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate()));
+type VersionWindow = Pick<PointsRule, 'version' | 'effectiveFrom' | 'effectiveTo' | 'evaluationBasis'>;
+
+/** One prior version's fate when a new version of the same rule is published. */
+export type SupersedeAction<T extends VersionWindow> =
+  | { kind: 'close'; prior: T; effectiveTo: Date } // stays PUBLISHED, window ends the day before the new version
+  | { kind: 'archive'; prior: T; effectiveTo: Date }; // fully replaced by the new version
+
+/** "from 1 Nov 2026 to 30 Nov 2026" / "from 1 Nov 2026 with no end date". */
+export function windowText(r: Pick<PointsRule, 'effectiveFrom' | 'effectiveTo'>): string {
+  return r.effectiveTo
+    ? `from ${longDay(r.effectiveFrom)} to ${longDay(r.effectiveTo)}`
+    : `from ${longDay(r.effectiveFrom)} with no end date`;
 }
 
-/** "Version 1 covered from 01-11-2026; this version starts 26-11-2026 — periods in between will have no rule." */
-export function versionGapMessage(
-  prior: Pick<PointsRule, 'version' | 'effectiveFrom'>,
-  next: Pick<PointsRule, 'effectiveFrom'>,
-): string {
-  return `Version ${prior.version} covered from ${dmy(prior.effectiveFrom)}; this version starts ${dmy(next.effectiveFrom)} — periods in between will have no rule.`;
+/** 1 Jan / 1 Apr / 1 Jul / 1 Oct (the FY quarter starts) of a @db.Date. */
+function isQuarterStartDay(d: Date): boolean {
+  return d.getUTCDate() === 1 && d.getUTCMonth() % 3 === 0;
+}
+/** The first day of the quarter containing `d`, and of the next quarter. */
+function quarterStartsAround(d: Date): { thisQ: Date; nextQ: Date } {
+  const m = d.getUTCMonth() - (d.getUTCMonth() % 3);
+  return { thisQ: new Date(Date.UTC(d.getUTCFullYear(), m, 1)), nextQ: new Date(Date.UTC(d.getUTCFullYear(), m + 3, 1)) };
+}
+
+/**
+ * VERSION HAND-OVER (owner-approved 2026-12-10). Decide what publishing `next` does to each prior PUBLISHED version
+ * of the same rule (same kind — the caller already refused a monthly/quarterly mix). Pure; nothing is written.
+ *
+ *   prior does not overlap next                       → untouched
+ *   next starts AFTER prior starts                    → CLOSE prior to (next start − 1), prior stays PUBLISHED
+ *   next starts ON/BEFORE prior starts                → ARCHIVE prior (fully replaced; effectiveTo kept as before)
+ *   next has an end date and prior runs past it       → REFUSE (nothing would cover the days after next ends)
+ *   quarterly: next starts mid-quarter while closing a prior → REFUSE (the split quarter would be paid by neither)
+ *   monthly: next starts mid-month while closing a prior   → REFUSE (runs resolve on the 1st, so the prior would still
+ *                                                             pay that whole month — pick a month boundary)
+ *
+ * Result: two published versions of one rule never overlap, and publishing never opens a gap that was covered before.
+ */
+export function planSupersede<T extends VersionWindow>(
+  next: Pick<PointsRule, 'effectiveFrom' | 'effectiveTo' | 'evaluationBasis'>,
+  priors: T[],
+): { actions: SupersedeAction<T>[]; refusals: string[] } {
+  const newFrom = next.effectiveFrom;
+  const newTo = next.effectiveTo;
+  const actions: SupersedeAction<T>[] = [];
+  const refusals: string[] = [];
+  for (const p of [...priors].sort((a, b) => a.version - b.version)) {
+    if (!windowsOverlap(p.effectiveFrom, p.effectiveTo, newFrom, newTo)) continue;
+    const startsLater = newFrom.getTime() > p.effectiveFrom.getTime();
+    // Tail: this version ends while the prior would have kept going → those days would lose their rule.
+    if (newTo && (p.effectiveTo === null || p.effectiveTo.getTime() > newTo.getTime())) {
+      refusals.push(
+        `Version ${p.version} runs ${windowText(p)}, but this version ends ${longDay(newTo)} — after publishing, ` +
+          `${p.effectiveTo ? `${longDay(dayAfterUtc(newTo))} to ${longDay(p.effectiveTo)}` : `${longDay(dayAfterUtc(newTo))} onwards`} ` +
+          `would have no rule (version ${p.version} ${startsLater ? `would end ${longDay(dayBeforeUtc(newFrom))}` : 'would be archived'}). ` +
+          (p.effectiveTo
+            ? `Set this version's "Effective to" to ${longDay(p.effectiveTo)} or later, or leave it blank.`
+            : `Leave this version's "Effective to" blank (no end date); to change the rule again later, publish another version then.`),
+      );
+      continue;
+    }
+    if (startsLater) {
+      if (isQuarterBasis(next.evaluationBasis) && !isQuarterStartDay(newFrom)) {
+        const { thisQ, nextQ } = quarterStartsAround(newFrom);
+        refusals.push(
+          `Version ${p.version} is quarterly and runs ${windowText(p)}. This version starts ${longDay(newFrom)}, which is not the ` +
+            `first day of a quarter — the quarter starting ${longDay(thisQ)} would be split between the two versions and NEITHER would pay it. ` +
+            `Start this version on ${longDay(nextQ)} (or ${longDay(thisQ)} to replace version ${p.version} for that whole quarter).`,
+        );
+        continue;
+      }
+      if (!isQuarterBasis(next.evaluationBasis) && newFrom.getUTCDate() !== 1) {
+        // Monthly runs resolve the version in force on the 1st, so a mid-month start would silently not apply to its
+        // own first month (version N would still pay all of it). Make the author pick a month boundary.
+        const thisM = new Date(Date.UTC(newFrom.getUTCFullYear(), newFrom.getUTCMonth(), 1));
+        const nextM = new Date(Date.UTC(newFrom.getUTCFullYear(), newFrom.getUTCMonth() + 1, 1));
+        refusals.push(
+          `This version starts ${longDay(newFrom)}, in the middle of a month. A monthly run uses the version in force on the 1st, ` +
+            `so version ${p.version} would still pay all of ${MONTH_LONG[thisM.getUTCMonth()]} ${thisM.getUTCFullYear()}. ` +
+            `Start this version on ${longDay(nextM)}` +
+            (thisM.getTime() > p.effectiveFrom.getTime() ? ` (or ${longDay(thisM)} to take over that month too).` : '.'),
+        );
+        continue;
+      }
+      actions.push({ kind: 'close', prior: p, effectiveTo: dayBeforeUtc(newFrom) });
+    } else {
+      // Fully replaced. effectiveTo is set exactly as before this change (the prior's own start day).
+      actions.push({ kind: 'archive', prior: p, effectiveTo: p.effectiveFrom });
+    }
+  }
+  return { actions, refusals };
 }
 
 /** Why an overlapping quarterly version does not pay a quarter (it starts after / ends before it), with the fix. */
 export function notCoveringReason(r: Pick<PointsRule, 'ruleId' | 'version' | 'effectiveFrom' | 'effectiveTo'>, qStart: Date, qEnd: Date): string {
   const who = `${r.ruleId} v${r.version}`;
+  // A version closed by a later version (window entirely before this quarter) — say so, no "fix" advice.
+  if (r.effectiveTo && r.effectiveTo < qStart) {
+    return `Rule ${who} ended ${longDay(r.effectiveTo)}, before the quarter began ${longDay(qStart)}.`;
+  }
   if (r.effectiveFrom > qStart) {
     return `Rule ${who} starts ${longDay(r.effectiveFrom)}, after the quarter began ${longDay(qStart)} — back-date its effective-from to ${longDay(qStart)} to cover this quarter.`;
   }
@@ -898,6 +976,12 @@ function collectKpiRefs(config: PointsRuleConfig): string[] {
 function dayBeforeUtc(d: Date): Date {
   const out = new Date(d.getTime());
   out.setUTCDate(out.getUTCDate() - 1);
+  return out;
+}
+
+function dayAfterUtc(d: Date): Date {
+  const out = new Date(d.getTime());
+  out.setUTCDate(out.getUTCDate() + 1);
   return out;
 }
 
