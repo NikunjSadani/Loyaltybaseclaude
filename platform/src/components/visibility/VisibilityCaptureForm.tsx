@@ -396,6 +396,9 @@ export function VisibilityCaptureForm({
     setCapturePending((p) => ({ ...p, [id]: pending }));
   }, []);
   const [busy, setBusy] = useState(false);
+  // Geo-fence tenants only: true while Submit waits (up to 15 s) for the submit-time location fill, so the
+  // button says "Getting location…" rather than "Submitting…". Never set on other tenants (Deoleo).
+  const [submitLocating, setSubmitLocating] = useState(false);
   // Latest values, readable after an await inside handleSubmit (the closure's `values` is the
   // snapshot from the tap; a photo stored while the submit-time GPS fix was pending would be missed).
   const valuesRef = useRef(values);
@@ -559,8 +562,10 @@ export function VisibilityCaptureForm({
     const visibleGpsToFill = (vals: Record<string, unknown>) =>
       gpsCandidates.filter((f) => isFieldVisible(f, { ...vals, ...reservedValues }));
     if (visibleGpsToFill(working).some((f) => working[f.id] == null)) {
-      // Submit stays disabled ("Submitting…") across the submit-time fix — no double-tap.
+      // Submit stays disabled across the submit-time fix — no double-tap. Label: "Submitting…"; on
+      // geo-fence tenants (a wait of up to 15 s) "Getting location…" so the rep knows what it waits for.
       setBusy(true);
+      if (preciseGps) setSubmitLocating(true);
       let fix: GpsCapture | null;
       try {
         // Geo-fence tenants (preciseGps = features.outletMasterGeo, Bajaj): the submit-time fix waits up
@@ -571,6 +576,7 @@ export function VisibilityCaptureForm({
         fix = await (preciseGps ? captureGps({ maxMs: GEO_ACQUIRE_PHOTO_MAX_MS }) : captureGps());
       } finally {
         setBusy(false);
+        if (preciseGps) setSubmitLocating(false);
       }
       // A photo started during that wait is still mid-capture: don't validate a half-stored form.
       if (Object.values(capturePendingRef.current).some(Boolean)) {
@@ -735,7 +741,11 @@ export function VisibilityCaptureForm({
           bg-[var(--brand-primary)] text-white hover:bg-[var(--brand-primary-dark)]
           active:scale-[0.98] flex items-center justify-center gap-2"
       >
-        {submitting || busy ? (
+        {submitLocating ? (
+          <>
+            <Loader2 className="h-4 w-4 animate-spin" /> Getting location…
+          </>
+        ) : submitting || busy ? (
           <>
             <Loader2 className="h-4 w-4 animate-spin" /> Submitting…
           </>
@@ -1292,9 +1302,25 @@ function GpsField({ field, values, setValue, captureGps, preciseGps, markCapture
           <span className="text-xs text-green-700 font-medium">
             {v.lat.toFixed(6)}, {v.lng.toFixed(6)}
           </span>
-          <button type="button" onClick={capture} className="ml-auto text-[10px] text-green-600 underline">
-            Re-capture
-          </button>
+          {gated ? (
+            // Geo-fence tenants: the re-capture can wait up to 15 s — show it is working and block a
+            // second tap (which would only join the same acquisition). Deoleo keeps the exact link below.
+            <button
+              type="button"
+              onClick={capture}
+              disabled={loading}
+              aria-busy={loading}
+              data-testid={`gps-${field.id}-recapture`}
+              className="ml-auto inline-flex items-center gap-1 text-[10px] text-green-600 underline disabled:opacity-60 disabled:no-underline"
+            >
+              {loading && <Loader2 className="h-3 w-3 animate-spin" />}
+              {loading ? 'Getting location…' : 'Re-capture'}
+            </button>
+          ) : (
+            <button type="button" onClick={capture} className="ml-auto text-[10px] text-green-600 underline">
+              Re-capture
+            </button>
+          )}
         </div>
       ) : (
         <button

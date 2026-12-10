@@ -21,6 +21,7 @@ vi.mock('@/lib/visibility', () => ({
 
 import { VisibilityCaptureForm } from '../VisibilityCaptureForm';
 import type { VisibilityFormSchema } from '@/lib/visibility-types';
+import type { PreciseFix } from '@/lib/geo-acquire';
 
 const schema: VisibilityFormSchema = {
   captureGpsOnSubmit: false,
@@ -207,6 +208,8 @@ describe('CFG-HID — GPS fields hidden for this outlet never block the submit',
  * CFG-CAP — on a geo-fence tenant (preciseGps) every capture of a location — the PHOTO's shutter-time fix, the manual
  * "Capture location" / "Re-capture", and the submit-time fill — asks for the longer GEO_ACQUIRE_PHOTO_MAX_MS (15 s) cap
  * (indoor GPS; owner 2026-12-10). Non-gated tenants (Deoleo) keep the exact single getCurrentPosition call + copy.
+ * CAP8–CAP11: during that wait the Re-capture button is busy (disabled, aria-busy, spinner) and Submit reads
+ * "Getting location…" on geo-fence tenants; Deoleo keeps the plain link and "Submitting…".
  */
 describe('CFG-CAP — location captures use the 15 s cap on geo-fence tenants', () => {
   const manual: VisibilityFormSchema = {
@@ -295,6 +298,80 @@ describe('CFG-CAP — location captures use the 15 s cap on geo-fence tenants', 
     expect(getCurrentPosition).toHaveBeenCalledTimes(1);
     expect(getCurrentPosition.mock.calls[0][2]).toEqual({ enableHighAccuracy: true, timeout: 10_000 });
     expect(watchPosition).not.toHaveBeenCalled();
+  });
+
+  /** A watch whose acquire stays pending until the test resolves it (the up-to-15 s wait). */
+  const pendingWatch = () => {
+    let resolve!: (f: PreciseFix | null) => void;
+    const acquire = vi.fn(() => new Promise<PreciseFix | null>((r) => { resolve = r; }));
+    return { acquire, resolve: (f: PreciseFix | null) => resolve(f), gpsWatch: { acquire, getBest: vi.fn(() => null), stop: vi.fn() } };
+  };
+
+  it('CAP8: geo-fence Re-capture while waiting → disabled, aria-busy, spinner + "Getting location…"; a 2nd tap does nothing', async () => {
+    const w = pendingWatch();
+    const { getByTestId } = render(
+      <VisibilityCaptureForm schema={manual} onSubmit={vi.fn()} preciseGps gpsWatch={w.gpsWatch} initialValues={earlier} />,
+    );
+    const btn = getByTestId('gps-gps-recapture') as HTMLButtonElement;
+    expect(btn.textContent).toBe('Re-capture');
+    expect(btn.disabled).toBe(false);
+    fireEvent.click(btn);
+    await waitFor(() => expect(btn.textContent).toBe('Getting location…'));
+    expect(btn.disabled).toBe(true);
+    expect(btn.getAttribute('aria-busy')).toBe('true');
+    expect(btn.querySelector('.animate-spin')).not.toBeNull();
+    fireEvent.click(btn);
+    expect(w.acquire).toHaveBeenCalledTimes(1);
+    w.resolve({ lat: 13.2, lng: 77.8, accuracy: 10, lockMs: 100 });
+    await waitFor(() => expect(getByTestId('gps-gps-recapture').textContent).toBe('Re-capture'));
+    expect((getByTestId('gps-gps-recapture') as HTMLButtonElement).disabled).toBe(false);
+    expect(getByTestId('gps-gps-recapture').getAttribute('aria-busy')).toBe('false');
+  });
+
+  it('CAP9: non-gated (Deoleo) Re-capture → the exact existing plain link (no busy state, no test id)', () => {
+    const { getByRole, queryByTestId } = render(
+      <VisibilityCaptureForm schema={manual} onSubmit={vi.fn()} initialValues={earlier} />,
+    );
+    const btn = getByRole('button', { name: 'Re-capture' }) as HTMLButtonElement;
+    expect(btn.className).toBe('ml-auto text-[10px] text-green-600 underline');
+    expect(btn.hasAttribute('aria-busy')).toBe(false);
+    expect(btn.disabled).toBe(false);
+    expect(queryByTestId('gps-gps-recapture')).toBeNull();
+  });
+
+  it('CAP10: geo-fence submit-time fill → Submit reads "Getting location…" (not "Submitting…") while the fix is pending', async () => {
+    const w = pendingWatch();
+    let finishSubmit!: () => void;
+    const onSubmit = vi.fn(() => new Promise<void>((r) => { finishSubmit = r; }));
+    const onSubmitSchema: VisibilityFormSchema = { ...manual, captureGpsOnSubmit: true };
+    const { container } = render(
+      <VisibilityCaptureForm schema={onSubmitSchema} onSubmit={onSubmit} preciseGps gpsWatch={w.gpsWatch} />,
+    );
+    const submitBtn = () => { const all = container.querySelectorAll('button'); return all[all.length - 1] as HTMLButtonElement; };
+    fireEvent.click(submitBtn());
+    await waitFor(() => expect(submitBtn().textContent).toMatch(/getting location…/i));
+    expect(submitBtn().textContent).not.toMatch(/submitting/i);
+    expect(submitBtn().disabled).toBe(true);
+    w.resolve({ lat: 12.9, lng: 77.5, accuracy: 10, lockMs: 100 });
+    // Fix in → the actual submit runs and the label switches to "Submitting…".
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(submitBtn().textContent).toMatch(/submitting…/i));
+    finishSubmit();
+    await waitFor(() => expect(submitBtn().textContent).toMatch(/submit capture/i));
+  });
+
+  it('CAP11: non-gated (Deoleo) submit-time fill → "Submitting…" during the fix, as before', async () => {
+    let deliver: ((p: GeolocationPosition) => void) | null = null;
+    getCurrentPosition.mockImplementation((success: (p: GeolocationPosition) => void) => { deliver = success; });
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    const onSubmitSchema: VisibilityFormSchema = { ...manual, captureGpsOnSubmit: true };
+    const { container } = render(<VisibilityCaptureForm schema={onSubmitSchema} onSubmit={onSubmit} />);
+    const submitBtn = () => { const all = container.querySelectorAll('button'); return all[all.length - 1] as HTMLButtonElement; };
+    fireEvent.click(submitBtn());
+    await waitFor(() => expect(submitBtn().textContent).toMatch(/submitting…/i));
+    expect(submitBtn().textContent).not.toMatch(/getting location/i);
+    deliver!(goodPos());
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
   });
 });
 

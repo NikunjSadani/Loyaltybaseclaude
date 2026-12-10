@@ -424,7 +424,8 @@ Detailed runbooks: [`runbooks/PROD-CUTOVER-RECORD.md`](runbooks/PROD-CUTOVER-REC
   (fix `fix/hydration-418`, shipped in release/next). Gating a redirect on such a hook before it is ready bounces users (an assumed
   GIFSY_STAFF went to `/gifsy` on hard refresh) — wait for a ready flag.
 - **Photo GPS:** two photos taken close together share ONE precise-GPS lookup; never reuse a reading older than
-  `GEO_ACQUIRE_FRESHNESS_MS` (10 s on prod; 20 s from `fix/geo-freshness-20s`, §3 — FE-only, geo-fence tenants);
+  `GEO_ACQUIRE_FRESHNESS_MS` (10 s on prod; 20 s from `fix/geo-freshness-20s`, §3 — FE-only, geo-fence tenants, where
+  accuracy wins only among readings ≤ 10 s old and a 10–20 s old one is used only if nothing newer exists);
   PERMISSION_DENIED latches, TIMEOUT / POSITION_UNAVAILABLE are transient (`fix/gps-photo-overlap`, shipped in release/next).
   Exception since `89ce4fe0` (prod `fb14bdf5`): the visibility shutter waits up to 15 s (`GEO_ACQUIRE_PHOTO_MAX_MS`) on
   precise-GPS tenants and keeps a reading taken DURING its own wait even if older than the window; readings from before the wait
