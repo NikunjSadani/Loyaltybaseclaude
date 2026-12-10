@@ -779,9 +779,15 @@ export class PointsComputeService {
       if (!quarterly || quarterly.length === 0) {
         return `No published QUARTERLY rule exists — a quarter run computes quarterly rules only. Monthly rules run in a monthly run.`;
       }
+      // Versions that ENDED before this quarter (closed by a later version, 2026-12-10 hand-over) are history, not a
+      // fixable miss — leave them out so the reason names only versions that could apply (incl. ones starting later).
+      const relevant = quarterly.filter((r) => !(r.effectiveTo && r.effectiveTo < qStart));
+      if (relevant.length === 0) {
+        return `No published quarterly rule covers ${label} — every published quarterly version ended before ${label} began.`;
+      }
       return (
         `No published quarterly rule covers ${label}. ` +
-        quarterly.map((r) => `${r.kpiCode}: ${notCoveringReason(r, qStart, qEnd)}`).join(' ')
+        relevant.map((r) => `${r.kpiCode}: ${notCoveringReason(r, qStart, qEnd)}`).join(' ')
       ).trim();
     } catch {
       return `No published quarterly rule is effective during ${label}.`;

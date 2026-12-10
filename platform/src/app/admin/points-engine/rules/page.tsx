@@ -21,7 +21,7 @@ import { useAdminSession } from '@/lib/admin-session';
 import type { PointsRuleRow, RuleStatus } from '@/lib/points-engine/types';
 import {
   StatusBadge, ruleTitle, creditFieldLabel, ruleNameIssue, duplicateRuleNameWarning, cleanRuleName,
-  RULE_NAME_PLACEHOLDER, inputCls, programCell, sortRules, type RuleSortKey, BLANK_LABEL, SUB_BLANK,
+  RULE_NAME_PLACEHOLDER, inputCls, programCell, sortRules, type RuleSortKey, BLANK_LABEL, SUB_BLANK, versionWindowLabel, versionPhase,
 } from './_components/kit';
 
 type CreditFieldLite = { id: string; name: string; isActive: boolean };
@@ -225,6 +225,12 @@ export default function PointsRulesPage() {
         </select>
       </div>
 
+      <p className="-mt-2 text-[11px] text-gray-500" data-testid="rules-versions-caption">
+        Each row is one VERSION of a rule (counts are versions). A rule can have several published versions — each pays
+        only its own dates (Active = in force today, Scheduled = starts later, Ended = an earlier version kept for the
+        months it covered).
+      </p>
+
       {notice && (
         <div className="rounded-xl border border-green-200 bg-green-50 px-4 py-2.5 text-sm text-green-700" role="status">{notice}</div>
       )}
@@ -356,7 +362,21 @@ export default function PointsRulesPage() {
                         );
                       })()}
                     </td>
-                    <td className="px-2 py-3"><StatusBadge status={r.status} /></td>
+                    <td className="px-2 py-3">
+                      <StatusBadge status={r.status} />
+                      {r.status === 'published' && (() => {
+                        const ph = versionPhase(r, rules.filter((x) => x.ruleId === r.ruleId));
+                        return (
+                          <span
+                            className={`ml-1.5 text-[10px] font-semibold ${ph.phase === 'Active' ? 'text-green-700' : ph.phase === 'Scheduled' ? 'text-sky-700' : 'text-gray-500'}`}
+                            data-testid="rule-phase"
+                            title={ph.supersededBy ? `Superseded by v${ph.supersededBy.version}` : undefined}
+                          >
+                            {ph.phase}{ph.supersededBy ? ` · then v${ph.supersededBy.version}` : ''}
+                          </span>
+                        );
+                      })()}
+                    </td>
                     <td className="px-2 py-3 text-xs font-medium text-gray-700" data-testid="rule-program">{programCell(r.program)}</td>
                     <td className="px-2 py-3 text-xs text-gray-600" data-testid="rule-subprogram">{programCell(r.programCategory)}</td>
                     <td className="px-2 py-3 text-xs text-gray-600" data-testid="rule-kpi">
@@ -365,8 +385,8 @@ export default function PointsRulesPage() {
                         <span className="ml-1.5 rounded bg-violet-100 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700">Quarterly</span>
                       )}
                     </td>
-                    <td className="px-2 py-3 text-xs text-gray-500">
-                      {fmtDate(r.effectiveFrom)} → {fmtDate(r.effectiveTo)}
+                    <td className="px-2 py-3 text-xs text-gray-500" data-testid="rule-window">
+                      {versionWindowLabel(r.effectiveFrom, r.effectiveTo)}
                     </td>
                     <td className="px-2 py-3 text-xs" data-testid="rule-output-field">
                       {creditFields ? (

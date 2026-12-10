@@ -310,12 +310,36 @@ number or out-of-list value is kept and flagged ("value not in the allowed list"
 fixes it (Input → Value starts empty, "pick a value"). The backend already accepted string literals (exact match);
 validation was NOT tightened (that would turn published rules into compute ERROR rows).
 
-**Version coverage gap.** Publishing a version ARCHIVES the overlapping published version it supersedes, and archived
-versions never resolve — so a new version starting after the prior's start leaves [prior start, new start − 1] with
-no rule. Therefore: "Edit as new version" pre-fills effective-from from the SOURCE version (was: today — owner trap
-2026-11-26, 1–25 Nov uncovered); the builder warns "Version N covered from DD-MM-YYYY; this version starts DD-MM-YYYY —
-periods in between will have no rule"; `POST /:id/publish` returns **412 `VERSION_GAP`** when such a gap starts on or
-before today (IST) unless the body says `{ confirmGap: true }` (the builder asks the author to confirm explicitly).
+**Version hand-over (owner-approved 2026-12-10, PLATFORM-WIDE — replaces the 2026-11-26 VERSION_GAP confirm).**
+Before: publishing ARCHIVED every overlapping published version, and archived versions never resolve, so a version
+starting later (e.g. v3 from 1 Dec over v2 from 1 Nov) left November with NO rule for any recompute. Now a rule may have
+SEVERAL published versions whose windows never overlap; compute resolves by date (monthly = the version in force on the
+month's 1st; quarterly = the version covering the whole quarter). `publish()` → pure `planSupersede()`
+(`api/src/points-engine/points-engine.service.ts`), applied to each overlapping published version of the same ruleId:
+
+| New version vs prior published version | Result |
+|---|---|
+| no overlap (e.g. prior already ended before the new start) | prior untouched |
+| starts AFTER the prior's start (e.g. new [1 Dec, open) over prior [1 Nov, open)) | prior **closed** to new start − 1 (30 Nov) and **stays published** — it still pays its own window |
+| starts ON/BEFORE the prior's start, and covers the prior's end | prior **archived** (fully replaced — re-runs of its months use the new version) |
+| has an end date and the prior ran past it (e.g. [1 Dec, 31 Dec] over [1 Nov, open), or [1 Oct, 15 Dec] over [1 Dec, open)) | **refused** (400) — the days after the new end would have no rule; leave "Effective to" blank or set it to the prior's end or later |
+| MONTHLY, starts mid-month while closing a prior | **refused** — runs resolve on the 1st, so the prior would still pay that month; start on a 1st |
+| QUARTERLY, starts mid-quarter while closing a prior | **refused** — the split quarter would be paid by neither; start on 1 Jan/Apr/Jul/Oct |
+
+Refusals list every reason and write nothing. Two published versions of one ruleId therefore never overlap, and publishing
+never opens a gap that was covered before. The legacy `{ confirmGap }` body is accepted and ignored (old tabs). Quarterly:
+a closed prior ends the day before a quarter start, so exactly one version covers each quarter (no double pay / skip);
+`notCoveringReason` / the empty-quarter reason name a version that ENDED before the quarter as history, not a fix.
+Cross-rule clash (another ruleId, same attachment) still uses the (now closed) windows and names `ruleId vN (window)`.
+**Archive** of a later version does NOT reopen the earlier one (never silently re-extend an old rule); the builder's
+confirm says the archived version's dates will have NO rule ("No rule" in compute, incl. re-runs of paid months) and
+that vN stays ending <date>; fix = publish a new version covering those dates.
+**Builder:** the "Heads up" box previews the hand-over / refusals before publishing; a "Versions of this rule" panel
+lists each version as "v2 · 1 Nov 2026 – 30 Nov 2026" / "v3 · from 1 Dec 2026"; an ended version says "Ended —
+superseded by vN from …"; "Edit as new version" is offered only on the LATEST published version and defaults
+effective-from to the next month's 1st (next quarter start for quarterly; never before the source's start, never today);
+the rules list shows each row's window in words + Active / Scheduled / Ended; Duplicate clears an already-passed end
+date. The client payout file's "rules in force" line shows a closed version's whole window.
 
 ### 3e. KYC gate — only KYC-approved outlets are paid (owner decision 2026-12-02, PLATFORM-WIDE, always on)
 
@@ -778,6 +802,7 @@ shows raw JSON; it renders typed cards. Disclosure levels (match the node the au
     POINTS/PAYOUT classification — warn if PAYOUT, since Wave-1 demotes those) + rounding (POINTS forces scale 0).
 - **Lifecycle:** Draft → Save (PATCH) → Publish (POST /publish; shows the supersede/overlap conflict inline) →
   a published rule is read-only with "Edit = new version". Archive with confirm. Version history list.
+  (2026-12-10: publishing a later version CLOSES the earlier one and keeps it published — see §3d "Version hand-over".)
 
 ### 14.3 Live simulator (embedded in the builder)
 A side panel: the author types achievement / target / segment values → we POST nothing; instead we reuse the

@@ -184,7 +184,7 @@ describe('PointsEngineService', () => {
       expect(res.version).toBe(2);
     });
 
-    it('supersedes a prior published version whose window OVERLAPS (archive + close effectiveTo)', async () => {
+    it('hands over from a prior published version whose window OVERLAPS (later start → prior CLOSED, kept published)', async () => {
       const draftV2 = row({ id: 'row_v2', version: 2, status: 'draft', effectiveFrom: new Date('2026-03-01T00:00:00.000Z') });
       const priorV1 = row({ id: 'row_v1', version: 1, status: 'published', effectiveFrom: new Date('2026-01-01T00:00:00.000Z'), effectiveTo: null });
       mockPrisma.pointsRule.findFirst.mockResolvedValue(draftV2);
@@ -192,12 +192,11 @@ describe('PointsEngineService', () => {
       mockPrisma.pointsRule.findMany.mockResolvedValueOnce([]).mockResolvedValueOnce([priorV1]);
       mockPrisma.pointsRule.update.mockResolvedValue(row({ id: 'row_v2', version: 2, status: 'published' }));
 
-      // v2 starts after v1 → Jan–Feb become a coverage gap (412 VERSION_GAP without confirmation; see
-      // points-rule-version-gap.spec.ts). This test is about the supersede mechanics, so it confirms the gap.
-      await service.publish(clientAdmin, 'row_v2', { confirmGap: true });
+      // v2 starts after v1 → v1 keeps paying Jan–Feb (2026-12-10 hand-over; see points-rule-version-gap.spec.ts).
+      await service.publish(clientAdmin, 'row_v2');
       const priorUpdate = mockPrisma.pointsRule.update.mock.calls.find((c) => c[0].where.id === 'row_v1');
       expect(priorUpdate).toBeDefined();
-      expect(priorUpdate![0].data.status).toBe('archived');
+      expect(priorUpdate![0].data.status).toBeUndefined(); // stays published
       // effectiveTo closed to the day before the new rule's effectiveFrom (2026-02-28).
       expect((priorUpdate![0].data.effectiveTo as Date).toISOString().slice(0, 10)).toBe('2026-02-28');
     });

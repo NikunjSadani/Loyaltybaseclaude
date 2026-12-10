@@ -96,6 +96,16 @@ const releaseCreates = (s: ReturnType<typeof setup>) =>
 afterEach(() => jest.restoreAllMocks());
 
 describe('points-payout-tracker kind (client-format PAYMENT FILE)', () => {
+  it('a rule version closed by a later version shows its whole window in "rules in force" (2026-12-10 hand-over)', async () => {
+    const s = setup();
+    s.prisma.pointsRule.findMany.mockResolvedValue([
+      { ruleId: 'r_adho', version: 3, name: 'Unnati ADHO', effectiveFrom: new Date('2026-11-01T00:00:00Z'), effectiveTo: new Date('2026-11-30T00:00:00Z') },
+    ]);
+    const { buffer } = await renderKind(POINTS_PAYOUT_TRACKER_KIND, s.ctx, params());
+    const about = readBook(buffer).sheets['About'].aoa.flat().map(String);
+    expect(about).toContain('Payouts (₹) and points are calculated by Gifsy using the programme rules in force for November 2026: Unnati ADHO v3 (1 Nov 2026 – 30 Nov 2026).');
+  });
+
   it('builds EXACTLY the chosen month; sheets = the email builder for that month; About names the month (no "current figures")', async () => {
     const s = setup();
     const { buffer, rowCount } = await renderKind(POINTS_PAYOUT_TRACKER_KIND, s.ctx, params());

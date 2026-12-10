@@ -95,9 +95,10 @@ export class PointsEngineController {
   @Post(':id/publish')
   @Roles('GIFSY_ADMIN', 'CLIENT_ADMIN')
   @RequirePermission('points_rules:write')
-  publish(@CurrentUser() user: JwtPayload, @Param('id') id: string, @Body() dto: PublishPointsRuleDto) {
-    // 412 VERSION_GAP when this version would leave already-started periods with no rule — resend with confirmGap.
-    return this.points.publish(user, id, { confirmGap: dto?.confirmGap === true });
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  publish(@CurrentUser() user: JwtPayload, @Param('id') id: string, @Body() _dto: PublishPointsRuleDto) {
+    // The body is validated (legacy `confirmGap` accepted) but no longer changes anything — see PublishPointsRuleDto.
+    return this.points.publish(user, id);
   }
 
   /** POST /v1/admin/points-rules/:id/archive — archive a rule. */

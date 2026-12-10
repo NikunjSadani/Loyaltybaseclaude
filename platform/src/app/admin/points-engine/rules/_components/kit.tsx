@@ -469,13 +469,16 @@ export function copyRuleName(name: string | null | undefined): string {
  * ruleId, so saving mints a brand-new logical rule (version 1, draft); the source rule is never touched. Deep-cloned
  * so editing the copy can never mutate the loaded source object.
  */
-export function duplicateDraft(row: PointsRuleRow): RuleConfigDraft {
+export function duplicateDraft(row: PointsRuleRow, now: Date = new Date()): RuleConfigDraft {
   const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
   const base = rowToDraft(row);
+  // A source version that has already ENDED (e.g. closed by a later version) must not hand its past end date to a
+  // new rule — the copy would be born expired. Its end date is cleared (open-ended); a live end date is kept.
+  const ended = !!base.effectiveTo && base.effectiveTo < todayIstYmd(now);
   return {
     name: copyRuleName(row.name),
     effectiveFrom: base.effectiveFrom,
-    effectiveTo: base.effectiveTo ?? null,
+    effectiveTo: ended ? null : base.effectiveTo ?? null,
     evaluationBasis: base.evaluationBasis,
     attachsTo: clone(base.attachsTo),
     output: clone(base.output),
@@ -747,31 +750,158 @@ export function sortRules(rows: PointsRuleRow[], key: RuleSortKey | null, dir: '
     .map((x) => x.r);
 }
 
-// ── Version coverage gap (owner trap 2026-11-26) ──────────────────────────────────────
+// ── Version hand-over (owner-approved 2026-12-10) ─────────────────────────────────────
+// Mirrors the backend's planSupersede (api/src/points-engine/points-engine.service.ts) so the author sees, BEFORE
+// publishing, exactly what will happen to the rule's other published versions. The backend is authoritative.
 
-/** YYYY-MM-DD → DD-MM-YYYY. */
-export function dmyFromYmd(ymd: string): string {
-  const [y, m, d] = ymd.slice(0, 10).split('-');
-  return y && m && d ? `${d}-${m}-${y}` : ymd;
+const MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+/** YYYY-MM-DD → "1 Nov 2026". */
+export function longDayYmd(ymd: string): string {
+  const [y, m, d] = ymd.slice(0, 10).split('-').map(Number);
+  return y && m && d ? `${d} ${MONTH_SHORT[m - 1]} ${y}` : ymd;
+}
+/** YYYY-MM-DD shifted by `days` (UTC calendar arithmetic). */
+function addDaysYmd(ymd: string, days: number): string {
+  const t = new Date(`${ymd.slice(0, 10)}T00:00:00.000Z`);
+  t.setUTCDate(t.getUTCDate() + days);
+  return t.toISOString().slice(0, 10);
+}
+
+/** Today's business date (Asia/Kolkata) as YYYY-MM-DD. */
+export function todayIstYmd(now: Date = new Date()): string {
+  return new Date(now.getTime() + 330 * 60 * 1000).toISOString().slice(0, 10);
 }
 
 /**
- * Warning when a new DRAFT version starts AFTER the version it will supersede: publishing archives that version, so
- * the days in between would have no rule. The superseded version = the rule's published version (else the latest
- * earlier version). Null when there is no gap.
+ * Default "Effective from" for "Edit as new version": the 1st of NEXT month (monthly) or the next FY-quarter start
+ * (quarterly) — a month/quarter boundary, so the source version keeps the months already run — but never earlier than
+ * the source version's own start (a scheduled source is then replaced, not split).
  */
-export function versionGapWarning(
-  effectiveFrom: string,
-  version: number,
-  siblings: ReadonlyArray<Pick<PointsRuleRow, 'version' | 'status' | 'effectiveFrom'>>,
-): string | null {
-  if (!effectiveFrom) return null;
-  const earlier = siblings.filter((r) => r.version < version);
-  const prior =
-    earlier.filter((r) => r.status === 'published').sort((a, b) => b.version - a.version)[0] ??
-    earlier.sort((a, b) => b.version - a.version)[0];
-  if (!prior) return null;
-  const priorFrom = prior.effectiveFrom.slice(0, 10);
-  if (effectiveFrom.slice(0, 10) <= priorFrom) return null;
-  return `Version ${prior.version} covered from ${dmyFromYmd(priorFrom)}; this version starts ${dmyFromYmd(effectiveFrom)} — periods in between will have no rule. Set Effective from back to ${dmyFromYmd(priorFrom)} unless that gap is intended.`;
+export function nextVersionStart(sourceFrom: string, quarterly: boolean, now: Date = new Date()): string {
+  const [y, m] = todayIstYmd(now).split('-').map(Number);
+  const mi = m - 1;
+  const next = quarterly
+    ? new Date(Date.UTC(y, mi - (mi % 3) + 3, 1)).toISOString().slice(0, 10)
+    : new Date(Date.UTC(y, mi + 1, 1)).toISOString().slice(0, 10);
+  const src = sourceFrom.slice(0, 10);
+  return src > next ? src : next;
+}
+
+/**
+ * Where a PUBLISHED version stands today: Active / Scheduled (starts later) / Ended (its end date passed), plus the
+ * published version that took over the day after it ended (if any).
+ */
+export function versionPhase(
+  row: VersionLike,
+  siblings: ReadonlyArray<VersionLike>,
+  now: Date = new Date(),
+): { phase: 'Active' | 'Scheduled' | 'Ended'; supersededBy: VersionLike | null } {
+  const today = todayIstYmd(now);
+  const from = row.effectiveFrom.slice(0, 10);
+  const to = row.effectiveTo ? row.effectiveTo.slice(0, 10) : null;
+  const supersededBy = to
+    ? siblings.find((s) => s.status === 'published' && s.id !== row.id && s.effectiveFrom.slice(0, 10) === addDaysYmd(to, 1)) ?? null
+    : null;
+  const phase = to && to < today ? 'Ended' : from > today ? 'Scheduled' : 'Active';
+  return { phase, supersededBy };
+}
+
+/** A version's window in plain words: "1 Nov 2026 – 30 Nov 2026" or "from 1 Dec 2026". */
+export function versionWindowLabel(effectiveFrom: string, effectiveTo: string | null | undefined): string {
+  return effectiveTo ? `${longDayYmd(effectiveFrom)} – ${longDayYmd(effectiveTo)}` : `from ${longDayYmd(effectiveFrom)}`;
+}
+
+function windowWords(from: string, to: string | null | undefined): string {
+  return to ? `from ${longDayYmd(from)} to ${longDayYmd(to)}` : `from ${longDayYmd(from)} with no end date`;
+}
+
+type VersionLike = Pick<PointsRuleRow, 'id' | 'version' | 'status' | 'effectiveFrom' | 'effectiveTo'>;
+
+/**
+ * What publishing this draft will do to the rule's other PUBLISHED versions:
+ *  - `notes`: plain-language hand-over (version N keeps its window / is replaced);
+ *  - `refusals`: shapes the server will refuse (a gap after this version ends; a quarterly version starting mid-quarter).
+ */
+export function versionHandover(
+  draft: { id?: string; effectiveFrom: string; effectiveTo: string | null; quarterly: boolean },
+  siblings: ReadonlyArray<VersionLike>,
+): { notes: string[]; refusals: string[] } {
+  const notes: string[] = [];
+  const refusals: string[] = [];
+  const nf = draft.effectiveFrom?.slice(0, 10);
+  if (!nf) return { notes, refusals };
+  const nt = draft.effectiveTo ? draft.effectiveTo.slice(0, 10) : null;
+  const priors = siblings
+    .filter((s) => s.status === 'published' && s.id !== draft.id)
+    .slice()
+    .sort((a, b) => a.version - b.version);
+  for (const p of priors) {
+    const pf = p.effectiveFrom.slice(0, 10);
+    const pt = p.effectiveTo ? p.effectiveTo.slice(0, 10) : null;
+    const overlaps = (pt === null || nf <= pt) && (nt === null || pf <= nt);
+    if (!overlaps) continue;
+    const startsLater = nf > pf;
+    if (nt && (pt === null || pt > nt)) {
+      refusals.push(
+        `Version ${p.version} runs ${windowWords(pf, pt)}, but this version ends ${longDayYmd(nt)} — after publishing, ` +
+          `${pt ? `${longDayYmd(addDaysYmd(nt, 1))} to ${longDayYmd(pt)}` : `${longDayYmd(addDaysYmd(nt, 1))} onwards`} would have no rule. ` +
+          (pt
+            ? `Set "Effective to" to ${longDayYmd(pt)} or later, or leave it blank.`
+            : `Leave "Effective to" blank (no end date); to change the rule again later, publish another version then.`),
+      );
+      continue;
+    }
+    if (startsLater) {
+      const [y, m, d] = nf.split('-').map(Number);
+      if (draft.quarterly && !(d === 1 && (m - 1) % 3 === 0)) {
+        const qm = (m - 1) - ((m - 1) % 3);
+        const thisQ = new Date(Date.UTC(y, qm, 1)).toISOString().slice(0, 10);
+        const nextQ = new Date(Date.UTC(y, qm + 3, 1)).toISOString().slice(0, 10);
+        refusals.push(
+          `Version ${p.version} is quarterly and runs ${windowWords(pf, pt)}. This version starts ${longDayYmd(nf)}, which is not the first day of a quarter — ` +
+            `the quarter starting ${longDayYmd(thisQ)} would be split and NEITHER version would pay it. Start on ${longDayYmd(nextQ)} (or ${longDayYmd(thisQ)}).`,
+        );
+        continue;
+      }
+      if (!draft.quarterly && d !== 1) {
+        const thisM = `${y}-${String(m).padStart(2, '0')}-01`;
+        const nextM = new Date(Date.UTC(y, m, 1)).toISOString().slice(0, 10);
+        refusals.push(
+          `This version starts ${longDayYmd(nf)}, in the middle of a month. A monthly run uses the version in force on the 1st, ` +
+            `so version ${p.version} would still pay all of ${MONTH_SHORT[m - 1]} ${y}. Start on ${longDayYmd(nextM)}` +
+            (thisM > pf ? ` (or ${longDayYmd(thisM)} to take over that month too).` : '.'),
+        );
+        continue;
+      }
+      const closeTo = addDaysYmd(nf, -1);
+      notes.push(
+        `When you publish, version ${p.version} stays published for ${longDayYmd(pf)} – ${longDayYmd(closeTo)} ` +
+          `(it keeps paying those dates, e.g. a recompute) and this version applies ${nt ? `${longDayYmd(nf)} – ${longDayYmd(nt)}` : `from ${longDayYmd(nf)}`}.`,
+      );
+    } else {
+      notes.push(
+        `When you publish, this version replaces version ${p.version} (${versionWindowLabel(pf, pt)}) entirely — version ${p.version} will be archived, ` +
+          `and any re-run of its months (including months already paid) will use THIS version.`,
+      );
+    }
+  }
+  return { notes, refusals };
+}
+
+/**
+ * Confirm text for archiving a PUBLISHED version: its dates will have NO rule afterwards, and the earlier version it
+ * closed is NOT reopened (owner decision 2026-12-10 — never silently re-extend an old rule).
+ */
+export function archiveVersionConfirm(row: VersionLike, siblings: ReadonlyArray<VersionLike>): string {
+  const from = row.effectiveFrom.slice(0, 10);
+  const span = row.effectiveTo ? `${longDayYmd(from)} – ${longDayYmd(row.effectiveTo)}` : `${longDayYmd(from)} onwards`;
+  const earlier = siblings.find(
+    (s) => s.status === 'published' && s.id !== row.id && s.effectiveTo && s.effectiveTo.slice(0, 10) === addDaysYmd(from, -1),
+  );
+  return (
+    `Archive version ${row.version} (${versionWindowLabel(from, row.effectiveTo)})? ${span} will then have NO rule for this rule — ` +
+    `compute shows "No rule" for those dates, including any re-run of a month already paid.` +
+    (earlier ? ` Version ${earlier.version} is NOT reopened (it stays ending ${longDayYmd(earlier.effectiveTo!)}).` : '') +
+    ` To keep paying for those dates, publish a new version that covers them.`
+  );
 }
