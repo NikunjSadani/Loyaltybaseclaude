@@ -244,7 +244,7 @@ describe('BulkAllocateCard', () => {
 
   it('after a reload the latest run shows; a STOPPED run is amber with the reason, and an already-finished run does not re-refresh balances', async () => {
     const onMoved = vi.fn();
-    api.latest.mockResolvedValue({ ok: true, data: { run: RUN({ state: 'STOPPED', stoppedReason: 'Not allocated — the background run stopped (the worker is shutting down).', notAppliedTotal: 1, notApplied: [{ rowNumber: 3, employeeCode: 'E2', employeeName: 'Bala', clubName: 'Gold', count: 3, reason: 'stopped' }] }) } });
+    api.latest.mockResolvedValue({ ok: true, data: { run: RUN({ confirmedAt: new Date(Date.now() - 2 * 3_600_000).toISOString(), state: 'STOPPED', stoppedReason: 'Not allocated — the background run stopped (the worker is shutting down).', notAppliedTotal: 1, notApplied: [{ rowNumber: 3, employeeCode: 'E2', employeeName: 'Bala', clubName: 'Gold', count: 3, reason: 'stopped' }] }) } });
     render(<BulkAllocateCard view={VIEW} onMoved={onMoved} />);
     const panel = await screen.findByTestId('bulk-run');
     expect(panel).toHaveAttribute('data-state', 'STOPPED');
@@ -252,6 +252,34 @@ describe('BulkAllocateCard', () => {
     expect(panel).toHaveTextContent(/Stopped part-way/);
     expect(panel).toHaveTextContent(/shutting down/);
     expect(onMoved).not.toHaveBeenCalled();
+  });
+
+  it('load race: a run confirmed within the last hour and already finished when the page loads refreshes the balances ONCE', async () => {
+    const onMoved = vi.fn();
+    api.latest.mockResolvedValue({ ok: true, data: { run: RUN({ state: 'DONE', rowsDone: 2, allocatedNow: 2, cardsAllocatedNow: 8 }) } });
+    render(<BulkAllocateCard view={VIEW} onMoved={onMoved} />);
+    expect(await screen.findByTestId('bulk-run')).toHaveAttribute('data-state', 'DONE');
+    await waitFor(() => expect(onMoved).toHaveBeenCalledTimes(1));
+    expect(api.run).not.toHaveBeenCalled();
+  });
+
+  it('choosing a new file collapses a FINISHED run to one "last run" line; a running run stays in full view', async () => {
+    api.latest.mockResolvedValue({ ok: true, data: { run: RUN({ state: 'DONE', rowsDone: 2, allocatedNow: 2, cardsAllocatedNow: 8 }) } });
+    const { unmount } = render(<BulkAllocateCard view={VIEW} onMoved={vi.fn()} />);
+    await screen.findByTestId('bulk-run');
+    choose(file());
+    expect(screen.queryByTestId('bulk-run')).not.toBeInTheDocument();
+    const line = screen.getByTestId('bulk-last-run');
+    expect(line).toHaveTextContent('Last bulk run (alloc.xlsx): done — 8 cards allocated. Full result on Downloads.');
+    expect(within(line).getByRole('link', { name: 'Downloads' })).toHaveAttribute('href', '/admin/downloads?from=scratch');
+    unmount();
+    api.latest.mockResolvedValue({ ok: true, data: { run: RUN() } });
+    api.run.mockResolvedValue({ ok: true, data: RUN() });
+    render(<BulkAllocateCard view={VIEW} onMoved={vi.fn()} />);
+    await screen.findByTestId('bulk-run');
+    choose(file());
+    expect(screen.getByTestId('bulk-run')).toHaveAttribute('data-state', 'RUNNING');
+    expect(screen.queryByTestId('bulk-last-run')).not.toBeInTheDocument();
   });
 
   it('S4: after a network error the latest run is looked up — a run that DID start is shown', async () => {

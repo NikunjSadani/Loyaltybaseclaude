@@ -136,7 +136,7 @@ describe('Employee Hierarchy — zonal admin panel', () => {
     // ZNM options: chain ZNMs only (a vacant one included), never the ZTMSE or other rungs.
     expect(within(select).getAllByRole('option').map((o) => o.textContent)).toEqual(['No zone', 'Z1 — Zubin', 'Z2 (vacant)']);
     await userEvent.selectOptions(select, 'Z2');
-    await userEvent.click(within(screen.getByTestId('zonal-row-ZT1')).getByRole('button', { name: 'Save' }));
+    await userEvent.click(within(screen.getByTestId('zonal-edit-row-ZT1')).getByRole('button', { name: 'Save' }));
     // Preview only — the confirm box shows the warning; nothing saved yet.
     const confirm = await screen.findByTestId('zonal-zone-confirm-ZT1');
     expect(confirm).toHaveTextContent(W);
@@ -148,6 +148,27 @@ describe('Employee Hierarchy — zonal admin panel', () => {
     expect(await screen.findByTestId('zonal-notice')).toHaveTextContent(`Zone saved. ${W}`);
   });
 
+  it('HZ4c: Change zone opens BELOW the row — the row keeps its cells (ID, name, current zone, status), so columns never shift', async () => {
+    installFetch({ enabled: true, label: 'ZTMSE', rows: [ROW] });
+    render(<HierarchyPage />);
+    const row = await screen.findByTestId('zonal-row-ZT1');
+    const before = within(row).getAllByRole('cell').length;
+    await userEvent.click(screen.getByTestId('zonal-change-zone-ZT1'));
+    expect(within(row).getAllByRole('cell')).toHaveLength(before);
+    expect(within(row).getByText('Z1 — Zubin')).toBeInTheDocument();
+    expect(within(row).getByTestId('zonal-status-ZT1')).toHaveTextContent('Zone set');
+    expect(within(row).queryByLabelText('Zone for ZT1')).toBeNull();
+    expect(screen.getByTestId('zonal-change-zone-ZT1')).toBeDisabled();
+    expect(within(row).getAllByRole('cell')[0].className).toMatch(/whitespace-nowrap/);
+    const edit = screen.getByTestId('zonal-edit-row-ZT1');
+    expect(edit.previousElementSibling).toBe(row);
+    expect(within(edit).getByRole('cell')).toHaveAttribute('colspan', '7');
+    expect(within(edit).getByLabelText('Zone for ZT1')).toBeInTheDocument();
+    await userEvent.click(within(edit).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByTestId('zonal-edit-row-ZT1')).toBeNull();
+    expect(screen.getByTestId('zonal-change-zone-ZT1')).toBeEnabled();
+  });
+
   it('HZ4b: no warning → saves straight after the preview; "Don\'t change" never saves', async () => {
     const { calls } = installFetch({ enabled: true, label: 'ZTMSE', rows: [ROW] }, (url, init) =>
       url === '/api/admin/hierarchy-config/zonal-zone' && init?.method === 'PUT'
@@ -157,7 +178,7 @@ describe('Employee Hierarchy — zonal admin panel', () => {
     render(<HierarchyPage />);
     await userEvent.click(await screen.findByTestId('zonal-change-zone-ZT1'));
     await userEvent.selectOptions(screen.getByLabelText('Zone for ZT1'), 'Z2');
-    await userEvent.click(within(screen.getByTestId('zonal-row-ZT1')).getByRole('button', { name: 'Save' }));
+    await userEvent.click(within(screen.getByTestId('zonal-edit-row-ZT1')).getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(calls.filter((c) => c.url === '/api/admin/hierarchy-config/zonal-zone')).toHaveLength(2));
     expect(screen.queryByTestId('zonal-zone-confirm-ZT1')).not.toBeInTheDocument();
     expect(await screen.findByTestId('zonal-notice')).toHaveTextContent('Zone saved.');

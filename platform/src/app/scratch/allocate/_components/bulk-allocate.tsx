@@ -32,6 +32,9 @@ const inr = (v: unknown) => Number(v ?? 0).toLocaleString('en-IN');
 const plural = (n: number, w: string) => `${inr(n)} ${w}${n === 1 ? '' : 's'}`;
 const POLL_MS = 3_000;
 const ACTIVE = (s: BulkAllocationRun['state']) => s === 'QUEUED' || s === 'RUNNING';
+/** A finished run confirmed this recently, found on page load, refreshes the balances once (load race). */
+const RECENT_RUN_MS = 60 * 60_000;
+const RUN_LABEL: Record<BulkAllocationRun['state'], string> = { QUEUED: 'waiting', RUNNING: 'running', DONE: 'done', STOPPED: 'stopped part-way', NOT_STARTED: 'nothing allocated' };
 
 function Alert({ tone, children, testId }: { tone: 'error' | 'warn'; children: React.ReactNode; testId?: string }) {
   const cls = tone === 'error' ? 'border-red-200 bg-red-50 text-red-800' : 'border-amber-300 bg-amber-50 text-amber-900';
@@ -151,6 +154,8 @@ export function BulkAllocateCard({ view, onMoved }: { view: ScratchTeamView; onM
   const [again, setAgain] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [run, setRun] = useState<BulkAllocationRun | null>(null);
+  /** A new file was chosen after a run ENDED: its full result box collapses to one "last run" line (UAT 2026-12-10). */
+  const [runCollapsed, setRunCollapsed] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   /** Campaign-switch guard: an answer for another campaign is dropped. */
   const current = useRef(campaignId);
@@ -166,6 +171,7 @@ export function BulkAllocateCard({ view, onMoved }: { view: ScratchTeamView; onM
     setPreview(null);
     setAgain(false);
     setRun(null);
+    setRunCollapsed(false);
     setError(null);
     if (inputRef.current) inputRef.current.value = '';
   }, []);
@@ -177,8 +183,13 @@ export function BulkAllocateCard({ view, onMoved }: { view: ScratchTeamView; onM
     let live = true;
     void scratchBulkAllocationApi.latest(campaignId).then((r) => {
       if (!live || current.current !== campaignId || !r.ok || !r.data.run) return;
-      notified.current = ACTIVE(r.data.run.state) ? null : r.data.run.runId; // an already-finished run is not "new"
-      setRun(r.data.run);
+      const lr = r.data.run;
+      // An old finished run is not "new" (the page's balances were loaded after it). A run confirmed within the last
+      // hour may have finished WHILE the page's balances were loading (the two requests race) — refresh once so the
+      // "Done" box never sits above pre-run figures (training-video UAT 2026-12-10).
+      const recent = Date.now() - Date.parse(lr.confirmedAt) < RECENT_RUN_MS;
+      notified.current = ACTIVE(lr.state) || recent ? null : lr.runId;
+      setRun(lr);
     });
     return () => {
       live = false;
@@ -262,7 +273,10 @@ export function BulkAllocateCard({ view, onMoved }: { view: ScratchTeamView; onM
           const l = await scratchBulkAllocationApi.latest(forCampaign);
           const lr = l.ok ? l.data.run : null;
           // A running run, or one confirmed by this very click — never an older finished run.
-          if (lr && current.current === forCampaign && (f.kind === 'RUNNING' || ACTIVE(lr.state) || Date.parse(lr.confirmedAt) >= clickedAt - 5_000)) setRun(lr);
+          if (lr && current.current === forCampaign && (f.kind === 'RUNNING' || ACTIVE(lr.state) || Date.parse(lr.confirmedAt) >= clickedAt - 5_000)) {
+            setRunCollapsed(false);
+            setRun(lr);
+          }
         }
         return;
       }
@@ -271,6 +285,7 @@ export function BulkAllocateCard({ view, onMoved }: { view: ScratchTeamView; onM
       setAgain(false);
       if (inputRef.current) inputRef.current.value = '';
       notified.current = null;
+      setRunCollapsed(false);
       setRun({
         runId: r.data.runId,
         fileName: preview.fileName,
@@ -337,6 +352,8 @@ export function BulkAllocateCard({ view, onMoved }: { view: ScratchTeamView; onM
               className="mt-1 min-h-11 w-full max-w-full text-sm file:mr-3 file:min-h-11 file:rounded-lg file:border file:border-gray-300 file:bg-white file:px-3"
               onChange={(e) => {
                 setFile(e.target.files?.[0] ?? null);
+                // A finished run's result gives way to the new file (a running run always stays in full view).
+                setRunCollapsed(true);
                 setPreview(null);
                 setAgain(false);
                 setError(null);
@@ -350,7 +367,18 @@ export function BulkAllocateCard({ view, onMoved }: { view: ScratchTeamView; onM
         </div>
 
         {error && <Alert tone="error" testId="bulk-error">{error}</Alert>}
-        {run && <RunPanel run={run} />}
+        {run && (runCollapsed && !ACTIVE(run.state) ? (
+          <p className="text-xs text-gray-600 break-words" data-testid="bulk-last-run">
+            Last bulk run ({run.fileName}): {RUN_LABEL[run.state]}
+            {run.state === 'DONE' || run.state === 'STOPPED' ? ` — ${plural(run.cardsAllocatedNow, 'card')} allocated` : ''}. Full result on{' '}
+            <Link href={ADMIN_DOWNLOADS_FROM_SCRATCH} className="underline">
+              Downloads
+            </Link>
+            .
+          </p>
+        ) : (
+          <RunPanel run={run} />
+        ))}
 
         {preview && (
           <section aria-label="Preview of the file" data-testid="bulk-preview" className="space-y-3">

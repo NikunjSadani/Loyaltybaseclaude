@@ -286,9 +286,27 @@ describe('template', () => {
     expect(wb.SheetNames).toEqual(['Allocations', 'How to fill', 'Clubs']);
     const rows = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets.Allocations, { header: 1 });
     expect(rows[0]).toEqual(HEAD);
-    expect(rows[1]).toEqual(['EXAMPLE-DELETE-ME', 'Example — delete this row', 'Gold', 10]);
+    expect(rows[1]).toEqual(['EXAMPLE-DELETE-ME', 'Example - delete this row', 'Gold', 10]);
     expect(XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets.Clubs, { header: 1 })).toEqual([['Club', 'Cards in the pool now'], ['Gold', 100], ['Silver', 100]]);
     expect(parseBulkAllocationSheet(buffer).rows).toHaveLength(1);
+  });
+
+  it('every text the template writes is plain ASCII — no "�" (U+FFFD), em dash, curly apostrophe or arrow in any viewer', async () => {
+    const { svc } = setup();
+    const { buffer } = await svc.template(ADMIN, 'camp1');
+    const wb = XLSX.read(buffer, { type: 'buffer' });
+    const help = XLSX.utils.sheet_to_json<string[]>(wb.Sheets['How to fill'], { header: 1 }).map((r) => r[0]);
+    expect(help).toHaveLength(12);
+    expect(help[1]).toBe("1. One row per person and club. Employee ID = the person's ERP / employee code in the sales team, typed exactly as on record.");
+    expect(help[2]).toBe('2. Employee name is optional - it is only checked against the record (a different name is shown as a warning).');
+    expect(help[3]).toBe(`3. Club must be one of this campaign's clubs (see the "Clubs" sheet): Gold, Silver.`);
+    expect(help[6]).toBe('6. The same person + club on two rows is refused (all such rows) - put one row with the total. Hidden or filtered rows are refused - unhide or delete them.');
+    expect(help[7]).toBe('7. Delete the example row before uploading. Upload -> check the preview -> confirm within an hour. Nothing moves until you confirm.');
+    for (const name of wb.SheetNames) {
+      for (const row of XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets[name], { header: 1 })) {
+        for (const cell of row) if (typeof cell === 'string') expect(cell).toMatch(/^[\x20-\x7e]*$/);
+      }
+    }
   });
 });
 

@@ -543,6 +543,26 @@ describe('/scratch/transactions — compact table row', () => {
     expect(line2).toHaveTextContent('Message failed');
   });
 
+  it('phone (UAT 2026-12-10): the outlet name wraps (never truncated by a long status); the opened detail is capped at the screen width, buttons wrap', async () => {
+    render(page(meOf({})));
+    const item = await screen.findByTestId('tx-SC-DIW-000001');
+    const name = within(item).getByTestId('tx-phone-outlet-SC-DIW-000001');
+    expect(name.className).not.toMatch(/\btruncate\b/);
+    expect(name.className).toMatch(/\bbreak-words\b/);
+    const statusHalf = name.nextElementSibling as HTMLElement;
+    expect(statusHalf.className).not.toMatch(/\bshrink-0\b/);
+    expect(statusHalf.className).toMatch(/max-w-\[50%\]/);
+    fireEvent.click(within(item).getByRole('button', { expanded: false }));
+    const body = within(item).getByTestId('tx-detail-body-SC-DIW-000001');
+    // A definite cap below md (viewport minus page + cell padding) so the card table scrolls INSIDE it; none on desktop.
+    expect(body.className).toMatch(/max-w-\[calc\(100vw-3\.75rem\)\]/);
+    expect(body.className).toMatch(/\bmd:max-w-none\b/);
+    expect(body).toContainElement(within(item).getByTestId('cards-scroll-SC-DIW-000001'));
+    const resend = within(item).getByRole('button', { name: 'Resend on both' });
+    expect(body).toContainElement(resend);
+    expect(resend.closest('div.flex-wrap')).not.toBeNull();
+  });
+
   it('SALES masking: the amount cell never shows a number for unscratched cards', async () => {
     listItems = [row({ cards: row().cards.map((c) => ({ ...c, revealed: false, revealedAt: null, amountPaise: null, amountHidden: true })), revealedAmountPaise: '0' })];
     render(page(meOf({})));

@@ -356,6 +356,9 @@ function Transactions({ me, campaign, picker, initial }: { me: ScratchMe; campai
 /** Columns of the compact table: expand + Date · Ref · Outlet · Rep · Club · Cards · Amount · Status, + the phone cell. */
 const ALL_COLS = 10;
 const TD = 'hidden md:table-cell px-2 py-2 align-middle';
+/** Below md the detail block may be no wider than the viewport minus the page padding (px-4 / sm:px-6), the table border
+ * and the detail cell's px-3 — a definite cap, so its contents wrap / scroll inside rather than stretching the table. */
+const DETAIL_MAX_W = 'max-w-[calc(100vw-3.75rem)] sm:max-w-[calc(100vw-4.75rem)] md:max-w-none';
 
 /** The single amber "check this" marker — reasons in the tooltip (full) and for screen readers (short). */
 function CheckMarker({ row, testId }: { row: ScratchTxRow; testId?: string }) {
@@ -479,9 +482,10 @@ function TxRow({ row, campaignId, onChanged, showClub = true }: { row: ScratchTx
         </td>
         {/* Phone (< md): two compact lines in one cell. */}
         <td className="md:hidden py-2 pr-3 pl-1 align-top" data-testid={`tx-phone-${row.ref}`}>
-          <div className="flex items-baseline justify-between gap-2">
-            <span className="min-w-0 truncate font-medium text-gray-900">{outlet}</span>
-            <span className="shrink-0 text-right text-xs">
+          {/* The outlet name WRAPS (never "Phone De…") and a long status wraps in its own half (UAT 2026-12-10). */}
+          <div className="flex items-start justify-between gap-2">
+            <span className="min-w-0 flex-1 break-words font-medium text-gray-900" data-testid={`tx-phone-outlet-${row.ref}`}>{outlet}</span>
+            <span className="min-w-0 max-w-[50%] break-words text-right text-xs">
               <span className={amountMasked ? 'text-gray-500 italic' : 'text-gray-900'}>{amount}</span>
               <span className="text-gray-500"> · {status}</span>
             </span>
@@ -512,7 +516,9 @@ function TxRow({ row, campaignId, onChanged, showClub = true }: { row: ScratchTx
       {open && (
         <tr id={detailId} data-testid={`tx-detail-${row.ref}`}>
           <td colSpan={ALL_COLS} className="border-t border-gray-100 bg-gray-50/50 px-3 py-3">
-            <div className="space-y-3">
+            {/* Phone: the detail is capped at the screen width (page padding + this cell's), so the wide card table
+                scrolls inside it instead of widening the whole list and pushing the status / Resend off-screen. */}
+            <div className={`space-y-3 ${DETAIL_MAX_W}`} data-testid={`tx-detail-body-${row.ref}`}>
               {row.flags && row.flags.length > 0 && (
                 // Same honesty as the dashboard (screen pass 2026-12-04): "self-dealing" + red only when a staff-phone /
                 // staff-UPI / shared-UPI-name rule matched; "rep has many not-in-list outlets" alone is amber "to check".

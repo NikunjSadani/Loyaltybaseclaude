@@ -304,14 +304,47 @@ export function ZonalPanel({
                   {zonal.rows.map((r: HierarchyZonalRow) => {
                     const editingZone = zoneEdit?.code === r.code;
                     return (
-                      <tr key={r.code} data-testid={`zonal-row-${r.code}`} className="border-b border-gray-50 align-top">
-                        <td className="py-2 pr-3 font-mono text-xs">{r.code}</td>
-                        <td className="py-2 pr-3">{r.status === 'VACANT' ? <span className="text-gray-400">Vacant</span> : r.name ?? '—'}</td>
-                        <td className="py-2 pr-3">{r.mobile ?? '—'}</td>
+                      <React.Fragment key={r.code}>
+                      <tr data-testid={`zonal-row-${r.code}`} className={`${editingZone ? '' : 'border-b border-gray-50 '}align-top`}>
+                        <td className="py-2 pr-3 font-mono text-xs whitespace-nowrap">{r.code}</td>
+                        <td className="py-2 pr-3 whitespace-nowrap">{r.status === 'VACANT' ? <span className="text-gray-400">Vacant</span> : r.name ?? '—'}</td>
+                        <td className="py-2 pr-3 whitespace-nowrap">{r.mobile ?? '—'}</td>
                         <td className="py-2 pr-3">
-                          {editingZone ? (
+                          {/* The current zone stays shown while it is being changed — the edit opens in its own row below,
+                              so the columns never shift (training-video UAT 2026-12-10). */}
+                          <div className="space-y-1">
+                            <div>{r.znmCode ? (r.znmName ? `${r.znmCode} — ${r.znmName}` : r.znmCode) : '—'}</div>
+                            <span className={`inline-block text-[11px] border rounded px-1.5 py-0.5 ${zoneBadgeClass(r.zoneStatus)}`}
+                              data-testid={`zonal-status-${r.code}`}>
+                              {zoneStatusText(r.zoneStatus, znmLabel)}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="py-2 pr-3 text-xs text-gray-600">
+                          {r.nsmCode ? (r.nsmName ? `${r.nsmName} (${r.nsmCode})` : r.nsmCode) : '—'}
+                        </td>
+                        <td className="py-2 pr-3 text-right tabular-nums">{r.cardsHeld}</td>
+                        <td className="py-2 whitespace-nowrap">
+                          <button type="button" data-testid={`zonal-change-zone-${r.code}`}
+                            onClick={() => setZoneEdit({ code: r.code, znm: r.znmCode ?? '' })}
+                            disabled={busy !== null || editingZone}
+                            aria-expanded={editingZone}
+                            className="px-2 py-1 rounded border border-gray-200 text-xs font-semibold text-gray-700 disabled:opacity-50">
+                            Change zone
+                          </button>
+                          <button type="button" aria-label={`Edit ${r.code}`} onClick={() => onEdit(r.code)}
+                            disabled={busy !== null || editingCode !== null}
+                            className="ml-1 p-1 rounded hover:bg-gray-100 disabled:opacity-50">
+                            {editingCode === r.code ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <SquarePen className="h-3.5 w-3.5 text-gray-500" aria-hidden="true" />}
+                          </button>
+                        </td>
+                      </tr>
+                      {editingZone && (
+                        <tr data-testid={`zonal-edit-row-${r.code}`} className="border-b border-gray-50 bg-gray-50/60">
+                          <td colSpan={7} className="px-2 py-2">
+                            <p className="mb-1 text-xs font-medium text-gray-700">New zone for {r.code}{r.name ? ` (${r.name})` : ''}</p>
                             <form
-                              className="flex gap-1 items-center"
+                              className="flex flex-wrap gap-1 items-center"
                               onSubmit={(e) => {
                                 e.preventDefault();
                                 void previewZone(r.code, zoneEdit?.znm ?? '');
@@ -328,7 +361,6 @@ export function ZonalPanel({
                               </button>
                               <button type="button" onClick={() => { setZoneEdit(null); setZoneConfirm(null); }} className="px-2 py-1 text-xs text-gray-600">Cancel</button>
                             </form>
-                          ) : null}
                           {editingZone && zoneConfirm?.code === r.code && (
                             <div role="alert" data-testid={`zonal-zone-confirm-${r.code}`} className="mt-2 space-y-2 bg-amber-50 border border-amber-200 rounded-lg px-2 py-2 text-xs text-amber-900">
                               <p className="font-semibold">Not saved yet — please check:</p>
@@ -343,36 +375,10 @@ export function ZonalPanel({
                               </div>
                             </div>
                           )}
-                          {editingZone ? null : (
-                            <div className="space-y-1">
-                              <div>{r.znmCode ? (r.znmName ? `${r.znmCode} — ${r.znmName}` : r.znmCode) : '—'}</div>
-                              <span className={`inline-block text-[11px] border rounded px-1.5 py-0.5 ${zoneBadgeClass(r.zoneStatus)}`}
-                                data-testid={`zonal-status-${r.code}`}>
-                                {zoneStatusText(r.zoneStatus, znmLabel)}
-                              </span>
-                            </div>
-                          )}
-                        </td>
-                        <td className="py-2 pr-3 text-xs text-gray-600">
-                          {r.nsmCode ? (r.nsmName ? `${r.nsmName} (${r.nsmCode})` : r.nsmCode) : '—'}
-                        </td>
-                        <td className="py-2 pr-3 text-right tabular-nums">{r.cardsHeld}</td>
-                        <td className="py-2 whitespace-nowrap">
-                          {!editingZone && (
-                            <button type="button" data-testid={`zonal-change-zone-${r.code}`}
-                              onClick={() => setZoneEdit({ code: r.code, znm: r.znmCode ?? '' })}
-                              disabled={busy !== null}
-                              className="px-2 py-1 rounded border border-gray-200 text-xs font-semibold text-gray-700 disabled:opacity-50">
-                              Change zone
-                            </button>
-                          )}
-                          <button type="button" aria-label={`Edit ${r.code}`} onClick={() => onEdit(r.code)}
-                            disabled={busy !== null || editingCode !== null}
-                            className="ml-1 p-1 rounded hover:bg-gray-100 disabled:opacity-50">
-                            {editingCode === r.code ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <SquarePen className="h-3.5 w-3.5 text-gray-500" aria-hidden="true" />}
-                          </button>
-                        </td>
-                      </tr>
+                          </td>
+                        </tr>
+                      )}
+                      </React.Fragment>
                     );
                   })}
                 </tbody>

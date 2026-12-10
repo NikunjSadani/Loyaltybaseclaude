@@ -416,22 +416,24 @@ export class ScratchBulkAllocationService {
     const clubs = await this.clubs(clientId, c.id);
     if (clubs.length === 0) throw new UnprocessableEntityException('This campaign has no clubs yet — there is nothing to allocate.');
     const pool = await this.inPool(clientId, c.id);
+    // Plain ASCII punctuation only (no em dash / curly apostrophe / arrow): the template is opened in many viewers
+    // (phone previewers, re-saved copies) and some showed these as "�" (training-video UAT 2026-12-10). Locked by a test.
     const help = [
       ['How to fill the "Allocations" sheet'],
-      ['1. One row per person and club. Employee ID = the person’s ERP / employee code in the sales team, typed exactly as on record.'],
-      ['2. Employee name is optional — it is only checked against the record (a different name is shown as a warning).'],
-      [`3. Club must be one of this campaign’s clubs (see the "Clubs" sheet): ${clubs.map((x) => x.name).join(', ')}.`],
+      ["1. One row per person and club. Employee ID = the person's ERP / employee code in the sales team, typed exactly as on record."],
+      ['2. Employee name is optional - it is only checked against the record (a different name is shown as a warning).'],
+      [`3. Club must be one of this campaign's clubs (see the "Clubs" sheet): ${clubs.map((x) => x.name).join(', ')}.`],
       [`4. Number of cards: a whole number from 1 to ${SCRATCH_MOVE_MAX.toLocaleString('en-IN')}.`],
-      ['5. You can name ANYONE live and active in the sales team — a zonal admin (e.g. a ZTMSE) too: their cards go into their own stock, to give out in their zone. The cards leave the campaign pool and pass down through every level above that person — exactly like allocating from the screen.'],
-      ['6. The same person + club on two rows is refused (all such rows) — put one row with the total. Hidden or filtered rows are refused — unhide or delete them.'],
-      ['7. Delete the example row before uploading. Upload → check the preview → confirm within an hour. Nothing moves until you confirm.'],
+      ['5. You can name ANYONE live and active in the sales team - a zonal admin (e.g. a ZTMSE) too: their cards go into their own stock, to give out in their zone. The cards leave the campaign pool and pass down through every level above that person - exactly like allocating from the screen.'],
+      ['6. The same person + club on two rows is refused (all such rows) - put one row with the total. Hidden or filtered rows are refused - unhide or delete them.'],
+      ['7. Delete the example row before uploading. Upload -> check the preview -> confirm within an hour. Nothing moves until you confirm.'],
       [`8. If a club asks for more cards than the pool has, the file cannot be confirmed until it fits. At most ${BULK_ALLOC_MAX_ROWS.toLocaleString('en-IN')} filled rows per file.`],
       ['9. The allocation runs in the background; the result (every row allocated / not allocated, with the reason) appears on Downloads.'],
       ['10. The same file uploaded again is recognised (even re-saved): rows it already allocated are skipped, never allocated twice unless you tick "Allocate this file again".'],
-      ['11. If you change the file, upload only the rows still to allocate: rows whose person and club already received cards from any bulk file are listed as a warning before you confirm — and are allocated again if you leave them in.'],
+      ['11. If you change the file, upload only the rows still to allocate: rows whose person and club already received cards from any bulk file are listed as a warning before you confirm - and are allocated again if you leave them in.'],
     ];
     const buffer = xlsxOf([
-      { name: BULK_ALLOC_SHEET, rows: [[...BULK_ALLOC_HEADERS], ['EXAMPLE-DELETE-ME', 'Example — delete this row', clubs[0].name, 10]], widths: [22, 32, 18, 18] },
+      { name: BULK_ALLOC_SHEET, rows: [[...BULK_ALLOC_HEADERS], ['EXAMPLE-DELETE-ME', 'Example - delete this row', clubs[0].name, 10]], widths: [22, 32, 18, 18] },
       { name: 'How to fill', rows: help, widths: [120] },
       { name: 'Clubs', rows: [['Club', 'Cards in the pool now'], ...clubs.map((x) => [x.name, pool.get(x.id) ?? 0])], widths: [24, 22] },
     ]);
