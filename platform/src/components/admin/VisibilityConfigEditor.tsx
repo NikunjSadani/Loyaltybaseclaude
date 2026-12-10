@@ -171,7 +171,7 @@ export function VisibilityConfigEditor() {
       setMsg({ kind: 'err', text: 'Geo-fence radius must be a positive number of metres.' }); return;
     }
     if (geoFenceNeedsGps) {
-      setMsg({ kind: 'err', text: 'Geo-fence is on but the capture form records no location. Add a GPS field (or enable "Capture GPS on submit") on the Form tab, or turn the geo-fence off.' });
+      setMsg({ kind: 'err', text: 'Geo-fence is on but the capture form records no location. On the Form tab, tick "Capture location with this photo" and "This photo must be inside the geo-fence" on a Camera field (or add a GPS field), or turn the geo-fence off.' });
       return;
     }
     setSaving(true);
@@ -376,9 +376,9 @@ export function VisibilityConfigEditor() {
             <AlertCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
             <p className="text-[11px] text-red-700">
               The geo-fence is enabled but the active capture form records <strong>no device location</strong>
-              &nbsp;— it can never be checked, so every capture would silently pass. Add a GPS field (or turn on
-              &quot;Capture GPS on submit&quot;) on the <strong>Form</strong> tab, or disable the geo-fence. Saving is
-              blocked until then.
+              &nbsp;— it can never be checked, so every capture would silently pass. On the <strong>Form</strong> tab,
+              tick &quot;Capture location with this photo&quot; and &quot;This photo must be inside the geo-fence&quot; on a
+              Camera field (or add a GPS field), or disable the geo-fence. Saving is blocked until then.
             </p>
           </div>
         )}

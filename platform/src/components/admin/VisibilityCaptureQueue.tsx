@@ -1028,10 +1028,17 @@ function CaptureReview({
               In fence = the photo&apos;s location is within the outlet&apos;s allowed radius. Outside = it was taken too far away. Unverifiable = the phone couldn&apos;t confirm where the photo was taken.
             </p>
             <div className="space-y-2">
-              {detail.geo.map((g) => (
+              {/* A GPS field carries the capture's fence verdict/distance only when the server says it was the
+                  fenced fix (legacy single-GPS forms). Any other GPS field (a separate "Geo tag" on a form whose
+                  photos carry their own location) is informational: plain label, no verdict colour, and only its
+                  OWN distance — never the photos' verdict presented as this pin's. */}
+              {detail.geo.map((g) => (g.usedForFence === false ? (
+                <GeoPin key={g.fieldId} geo={{ ...g, label: `${g.label} (not used for the geo-fence check)` }}
+                  distanceMeters={g.ownDistanceMeters ?? null} geoFenceOk={null} informational />
+              ) : (
                 <GeoPin key={g.fieldId} geo={g} distanceMeters={detail.geoFence.distanceMeters} geoFenceOk={detail.geoFence.geoFenceOk} />
-              ))}
-              {detail.geo.length === 0 && detail.geoFence.captureLat != null && detail.geoFence.captureLng != null && (
+              )))}
+              {!detail.geo.some((g) => g.usedForFence !== false) && detail.geoFence.captureLat != null && detail.geoFence.captureLng != null && (
                 <GeoPin geo={{ fieldId: 'submit', label: 'Capture location', value: { lat: detail.geoFence.captureLat, lng: detail.geoFence.captureLng, accuracy: detail.geoFence.captureAccuracy ?? undefined } }} distanceMeters={detail.geoFence.distanceMeters} geoFenceOk={detail.geoFence.geoFenceOk} />
               )}
             </div>
@@ -1232,11 +1239,12 @@ function isGps(v: unknown): v is { lat: number; lng: number; accuracy?: number }
   return !!v && typeof v === 'object' && typeof (v as { lat: unknown }).lat === 'number' && typeof (v as { lng: unknown }).lng === 'number';
 }
 
-function GeoPin({ geo, distanceMeters, geoFenceOk }: { geo: VisibilityGeoRef; distanceMeters: number | null; geoFenceOk: boolean | null }) {
+function GeoPin({ geo, distanceMeters, geoFenceOk, informational = false }: { geo: VisibilityGeoRef; distanceMeters: number | null; geoFenceOk: boolean | null; informational?: boolean }) {
   if (!isGps(geo.value)) return <p className="text-xs text-gray-600">{geo.label}: no fix captured.</p>;
   // The dot mirrors the fence verdict: green = in fence, red = outside, grey = unverifiable
   // (it used to be red unconditionally, which read as "problem" on in-fence captures).
-  const dot = geoFenceOk === true ? 'bg-green-500' : geoFenceOk === false ? 'bg-red-500' : 'bg-gray-400';
+  // An informational pin (not the fenced fix) carries NO verdict → no dot at all.
+  const dot = informational ? null : geoFenceOk === true ? 'bg-green-500' : geoFenceOk === false ? 'bg-red-500' : 'bg-gray-400';
   const cap = geo.value;
   const osm = `https://www.openstreetmap.org/?mlat=${cap.lat}&mlon=${cap.lng}#map=17/${cap.lat}/${cap.lng}`;
   const dist = distanceMeters != null
@@ -1249,7 +1257,7 @@ function GeoPin({ geo, distanceMeters, geoFenceOk }: { geo: VisibilityGeoRef; di
         <a href={osm} target="_blank" rel="noopener noreferrer" className="text-[10px] text-[var(--brand-primary)] hover:underline flex items-center gap-0.5">Map <ExternalLink className="w-2.5 h-2.5" /></a>
       </div>
       <div className="px-3 py-2 text-[11px] text-gray-600 space-y-0.5">
-        <p><span className={`inline-block w-2 h-2 rounded-full mr-1 ${dot}`} aria-hidden data-testid={`geo-pin-dot-${geo.fieldId}`} />Captured: {cap.lat.toFixed(6)}, {cap.lng.toFixed(6)}{cap.accuracy != null ? ` (±${Math.round(cap.accuracy)}m)` : ''}</p>
+        <p>{dot && <span className={`inline-block w-2 h-2 rounded-full mr-1 ${dot}`} aria-hidden data-testid={`geo-pin-dot-${geo.fieldId}`} />}Captured: {cap.lat.toFixed(6)}, {cap.lng.toFixed(6)}{cap.accuracy != null ? ` (±${Math.round(cap.accuracy)}m)` : ''}</p>
         {dist != null && <p className="text-gray-600">{dist} from the outlet&apos;s registered location</p>}
       </div>
     </div>

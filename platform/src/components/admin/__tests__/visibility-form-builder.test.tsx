@@ -144,4 +144,40 @@ describe('VISFORM — VisibilityFormBuilder', () => {
     fireEvent.click(saveBtn);
     expect(upsertForm).not.toHaveBeenCalled();
   });
+
+  it('VISFORM7: geo-fence on + NO GPS field but geotagged fence-required photos → no warning, save allowed', async () => {
+    getConfig.mockResolvedValue({ success: true, data: { geoFence: { enabled: true, radiusMeters: 50 } } });
+    upsertForm.mockResolvedValue({ success: true, data: { version: 2 } });
+    getForm.mockResolvedValue({
+      success: true,
+      data: { id: 'f', clientId: 'c', version: 1, createdAt: '', updatedAt: '',
+        formSchema: { captureGpsOnSubmit: false, fields: [
+          { id: 'w1', type: 'CAMERA', label: 'Window 1', required: true, order: 0, geotag: true, geoFenceRequired: true },
+          { id: 'w2', type: 'CAMERA', label: 'Window 2', required: false, order: 1, geotag: true, geoFenceRequired: true },
+        ] } },
+    });
+    render(<VisibilityFormBuilder />);
+
+    const saveBtn = await screen.findByRole('button', { name: /save form/i });
+    expect(screen.queryByTestId('geo-fence-no-gps-warning')).not.toBeInTheDocument();
+    expect(saveBtn).not.toBeDisabled();
+    fireEvent.click(saveBtn);
+    await waitFor(() => expect(upsertForm).toHaveBeenCalledTimes(1));
+    const saved = upsertForm.mock.calls[0][0].formSchema as VisibilityFormSchema;
+    expect(saved.fields.some((f) => f.type === 'GPS_POINT')).toBe(false);
+  });
+
+  it('VISFORM8: geo-fence on + a geotag-only photo (not fence-required) and no GPS field → still blocked', async () => {
+    getConfig.mockResolvedValue({ success: true, data: { geoFence: { enabled: true, radiusMeters: 50 } } });
+    getForm.mockResolvedValue({
+      success: true,
+      data: { id: 'f', clientId: 'c', version: 1, createdAt: '', updatedAt: '',
+        formSchema: { captureGpsOnSubmit: false, fields: [
+          { id: 'w1', type: 'CAMERA', label: 'Window 1', required: true, order: 0, geotag: true },
+        ] } },
+    });
+    render(<VisibilityFormBuilder />);
+    expect(await screen.findByTestId('geo-fence-no-gps-warning')).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /save form/i })).toBeDisabled();
+  });
 });

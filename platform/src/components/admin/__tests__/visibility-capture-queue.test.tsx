@@ -747,6 +747,50 @@ describe('VISQ — VisibilityCaptureQueue', () => {
     }
   });
 
+  it('VISQ37: a GPS field NOT used for the fence is labelled plainly, has no verdict dot, and shows only its OWN distance', async () => {
+    getCapture.mockResolvedValue({ success: true, data: { capture: {
+      ...DETAIL,
+      geo: [{ fieldId: 'gt1', label: 'Geo tag 1', value: { lat: 19.2, lng: 72.9, accuracy: 8 }, usedForFence: false, ownDistanceMeters: 2500 }],
+      // The photos' (per-photo path) verdict + distance — must NOT be shown on the Geo tag pin.
+      geoFence: { geoFenceOk: true, distanceMeters: 40, captureLat: 19.1, captureLng: 72.8, captureAccuracy: 12 },
+    } } });
+    render(<VisibilityCaptureQueue />);
+    fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+    expect(await screen.findByText('Geo tag 1 (not used for the geo-fence check)')).toBeInTheDocument();
+    expect(screen.queryByTestId('geo-pin-dot-gt1')).toBeNull();
+    expect(screen.getByText(/2\.5 km from the outlet/)).toBeInTheDocument();
+    // The capture-level location (the photos' fix) still renders as its own verdict-coloured pin.
+    expect(screen.getByText('Capture location')).toBeInTheDocument();
+    expect(screen.getByTestId('geo-pin-dot-submit').className).toMatch(/bg-green-500/);
+    expect(screen.getByText(/40 m from the outlet/)).toBeInTheDocument();
+  });
+
+  it('VISQ38: an informational GPS field with no measurable distance shows no distance line', async () => {
+    getCapture.mockResolvedValue({ success: true, data: { capture: {
+      ...DETAIL,
+      geo: [{ fieldId: 'gt1', label: 'Geo tag 1', value: { lat: 19.2, lng: 72.9 }, usedForFence: false, ownDistanceMeters: null }],
+      geoFence: { geoFenceOk: null, distanceMeters: null, captureLat: null, captureLng: null, captureAccuracy: null },
+    } } });
+    render(<VisibilityCaptureQueue />);
+    fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+    expect(await screen.findByText('Geo tag 1 (not used for the geo-fence check)')).toBeInTheDocument();
+    expect(screen.queryByText(/from the outlet's registered location/)).toBeNull();
+    expect(screen.queryByText('Capture location')).toBeNull();
+  });
+
+  it('VISQ39: a form with NO GPS field falls back to the capture-location pin (verdict + distance of the photos)', async () => {
+    getCapture.mockResolvedValue({ success: true, data: { capture: {
+      ...DETAIL,
+      geo: [],
+      geoFence: { geoFenceOk: true, distanceMeters: 35, captureLat: 19.1, captureLng: 72.8, captureAccuracy: 9 },
+    } } });
+    render(<VisibilityCaptureQueue />);
+    fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+    expect(await screen.findByText('Capture location')).toBeInTheDocument();
+    expect(screen.getByTestId('geo-pin-dot-submit').className).toMatch(/bg-green-500/);
+    expect(screen.getByText(/35 m from the outlet/)).toBeInTheDocument();
+  });
+
   it('VISQ29: Program / Sub-Program chip labels use the -700 shades (contrast)', async () => {
     getCapture.mockResolvedValue({ success: true, data: { capture: { ...DETAIL, ...PROG } } });
     render(<VisibilityCaptureQueue />);

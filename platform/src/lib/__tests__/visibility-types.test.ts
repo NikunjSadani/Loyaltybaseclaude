@@ -70,6 +70,23 @@ describe('formCapturesLocation (M4 geo-fence cross-check)', () => {
     expect(formCapturesLocation(null)).toBe(false);
     expect(formCapturesLocation(undefined)).toBe(false);
   });
+  it('true for a form with NO GPS field when a photo is geotagged + fence-required (per-photo path)', () => {
+    const tagged: VisibilityFormField = { ...cam, geotag: true, geoFenceRequired: true };
+    expect(formCapturesLocation({ captureGpsOnSubmit: false, fields: [tagged] })).toBe(true);
+    expect(formCapturesLocation({ captureGpsOnSubmit: false, fields: [cam, tagged] })).toBe(true);
+  });
+  it('false for a geotag-only photo (server takes the legacy GPS path → nothing to fence)', () => {
+    const geotagOnly: VisibilityFormField = { ...cam, geotag: true };
+    expect(formCapturesLocation({ captureGpsOnSubmit: false, fields: [geotagOnly] })).toBe(false);
+  });
+  it('false for a fence-required photo that records no location (geotag off)', () => {
+    const fenceOnly: VisibilityFormField = { ...cam, geoFenceRequired: true };
+    expect(formCapturesLocation({ captureGpsOnSubmit: false, fields: [fenceOnly] })).toBe(false);
+  });
+  it('the flags only count on a CAMERA field', () => {
+    const txt = { id: 't', type: 'TEXT', label: 'Note', required: false, order: 2, geotag: true, geoFenceRequired: true } as VisibilityFormField;
+    expect(formCapturesLocation({ captureGpsOnSubmit: false, fields: [cam, txt] })).toBe(false);
+  });
 });
 
 describe('isResubmitCapture (M3 rejected-then-late routing)', () => {

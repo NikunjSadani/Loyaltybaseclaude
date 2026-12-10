@@ -767,3 +767,45 @@ reach / scope reads; media stream grant + each missing condition + caching + sti
 current label + portal, one live region, 4xx message once without Retry, 5xx one Retry refetching once, image-failed,
 "No photo on record" / "Not in your last submission", stale answer dropped, hook) and `capture-sheet.test.tsx` VCS-P
 (requests only on the partial re-capture, failure never blocks submit).
+
+## 20. Forms without a separate GPS field — per-photo locations satisfy the geo-fence check (2026-12-10, ⚠️ PLATFORM-WIDE — owner-approved in session — `fix/form-photo-location-counts`)
+
+**Problem.** With `visibilityConfig.geoFence.enabled`, the Form builder and the Config tab refused to save unless the
+form had a GPS Location (`GPS_POINT`) field or "Capture GPS on submit" — `formCapturesLocation()` ignored photos that
+record their own location. Bajaj's photos already carry per-photo fixes (`geotag` + `geoFenceRequired`), so its "Geo tag
+1/2" fields were redundant but could not be removed.
+
+**Rule now** (`platform/src/lib/visibility-types.ts` `formCapturesLocation`, mirrors the capture service's path choice):
+a form records a fence-checkable location when it has a CAMERA field with **both** `geotag` and `geoFenceRequired`
+(per-photo path), OR `captureGpsOnSubmit`, OR a `GPS_POINT` field (legacy path). A **geotag-only** photo does NOT count:
+with no fence-required photo the server takes the legacy single-GPS path, and with no GPS field there is nothing to fence
+(non-gated tenants then refuse every capture: "A valid GPS location is required…"). A fence-required photo without
+`geotag` records no fix on most tenants, so it does not count either (the builder links the two checkboxes). The warning
+and save messages now tell the admin to tick both photo boxes (or add a GPS field). Server: `validateFormSchema` never
+required a GPS field for the fence — unchanged; `captureGpsOnSubmit` still requires a GPS field (it fills GPS fields),
+and the builder refuses that combination with "Capture GPS on submit is on but no GPS Location field exists — add one
+or turn it off."
+
+**Review screen pins** (`adminGetCapture` → `capture.geo[]`, built from the capture's OWN `formVersion` snapshot, so
+captures taken on an older form version keep their Geo tag pins from stored values): each GPS ref now carries
+`usedForFence` — true only on the legacy path (no fence-required photo) for the FIRST `GPS_POINT` (the one
+`extractCaptureGeo` fences). Any other GPS field (e.g. a Geo tag on a per-photo-fenced form) is labelled
+"<label> (not used for the geo-fence check)", has no verdict dot, and shows only `ownDistanceMeters` — its OWN distance
+to the same fence reference the per-photo badges use (`fenceDistanceMeters`; none when not measurable). The
+"Capture location" pin (captureLat/Lng + capture verdict + distance — the photos' fix) shows whenever no GPS ref is the
+fenced fix. Per-photo badges unchanged. An older API response without `usedForFence` renders exactly as before.
+
+**Consumers checked (no change needed):** submit fence (`visibility-capture.service.ts` per-photo path never reads a GPS
+field; captureLat/Lng = worst photo, or on location-gate tenants the first fresh photo fix), `visibility-location.helper.ts`
+(tagged photos count as location fields; a GPS field is never required), the capture form ON_SUBMIT fill (no GPS field →
+skipped, no wait), the sales capture sheet (`captureGeo` only), export `visibility-captures.ts` (CAMERA columns +
+capture-level location only), location-compliance report / digest / operations dashboard (captureLat/Lng + per-photo
+`geoFenceRequired`).
+
+**To do after release (Bajaj):** save a new Visibility form version without "Geo tag 1" / "Geo tag 2".
+
+**Tests.** platform `visibility-types.test.ts` (formCapturesLocation: tagged+fenced counts, geotag-only / fence-only /
+non-CAMERA do not), `visibility-form-builder.test.tsx` VISFORM7/8, `visibility-config-editor.test.tsx` VISCFG4b,
+`visibility-capture-queue.test.tsx` VISQ37–39; api `visibility-review.service.spec.ts` (usedForFence / ownDistanceMeters,
+snapshot version, two-GPS legacy form, no-GPS form), `visibility-capture.service.spec.ts` (zero-GPS form accepted on a
+non-gated tenant and on a location-gate tenant, stored fix = first photo), `visibility-form.helper.spec.ts`.

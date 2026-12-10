@@ -407,7 +407,7 @@ export function VisibilityFormBuilder() {
     const errs = validateVisibilityFormSchema(value);
     if (errs.length > 0) { setMsg({ kind: 'err', text: 'Fix the highlighted issues before saving.' }); return; }
     if (geoFenceNeedsGps) {
-      setMsg({ kind: 'err', text: 'The geo-fence is enabled for this tenant but this form records no location. Add a GPS field (or turn on "Capture GPS on submit"), or disable the geo-fence on the Config tab.' });
+      setMsg({ kind: 'err', text: 'The geo-fence is enabled for this tenant but this form records no location. Tick "Capture location with this photo" and "This photo must be inside the geo-fence" on a Camera field (or add a GPS field), or disable the geo-fence on the Config tab.' });
       return;
     }
     setSaving(true);
@@ -471,9 +471,10 @@ export function VisibilityFormBuilder() {
               <AlertCircle className="w-3.5 h-3.5 text-red-500 flex-shrink-0 mt-0.5" />
               <p className="text-xs text-red-600">
                 The geo-fence is <strong>enabled</strong> for this tenant, but this form records no device
-                location — the fence can never be checked (every capture would silently pass). Add a
-                <strong> GPS Location</strong> field, or turn on <strong>Capture GPS on submit</strong> above
-                (or disable the geo-fence on the Config tab). Saving is blocked until then.
+                location — the fence can never be checked (every capture would silently pass). On a Camera
+                field tick <strong>Capture location with this photo</strong> and <strong>This photo must be inside
+                the geo-fence</strong> (each photo then carries its own location), or add a <strong>GPS
+                Location</strong> field (or disable the geo-fence on the Config tab). Saving is blocked until then.
               </p>
             </div>
           )}

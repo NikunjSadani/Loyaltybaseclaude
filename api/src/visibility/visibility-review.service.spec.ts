@@ -196,6 +196,97 @@ describe('VisibilityReviewService', () => {
     expect(res.capture.duplicateMatches).toEqual([
       { hash: 'hashA', captureId: 'cap2', outletCode: 'OC2', windowKey: '2026-07-P1' },
     ]);
+    // Legacy single-GPS form (no fence-required photo): the GPS field IS the fenced fix.
+    expect(res.capture.geo[0]).toEqual(expect.objectContaining({ fieldId: 'geo', usedForFence: true }));
+    expect(res.capture.geo[0]).not.toHaveProperty('ownDistanceMeters');
+  });
+
+  // ── Admin detail: GPS pins on a per-photo-fenced form (Geo tag fields are informational) ──
+  describe('adminGetCapture — geo refs (usedForFence / ownDistanceMeters)', () => {
+    const baseCapture = (formValues: Record<string, unknown>) => ({
+      id: 'cap1', clientId: 't1', outletId: 'o1', status: 'SUBMITTED', formVersion: 3, formValues,
+      geoFenceOk: true, distanceMeters: 20, captureLat: 12.9, captureLng: 77.5, captureAccuracy: 8,
+      submissions: [], imageHashes: [], submittedBy: null, approvedBy: null,
+    });
+
+    it('a GPS field on a form with fence-required photos is NOT used for the fence and gets its OWN distance', async () => {
+      // Outlet reference = the partner's approved KYC board-photo geo (non-gated tenant).
+      mockPrisma.outlet.findFirst.mockResolvedValue({ partnerId: 'p1' });
+      mockPrisma.channelPartner.findFirst.mockResolvedValue({ kycSubmissions: [{ boardPhotoLat: 12.9, boardPhotoLng: 77.5 }] });
+      mockPrisma.visibilityCapture.findFirst.mockResolvedValue(baseCapture({
+        w1: { key: 'visibility-media/t1/w1.jpg', geo: { lat: 12.9001, lng: 77.5, accuracy: 5 } },
+        gt1: { lat: 12.91, lng: 77.5, accuracy: 6 },
+        gt2: { lat: 12.9, lng: 77.5 },
+      }));
+      mockPrisma.visibilityFormVersion.findUnique.mockResolvedValue({
+        formSchema: { captureGpsOnSubmit: false, fields: [
+          { id: 'w1', type: 'CAMERA', label: 'Window 1', required: true, order: 1, geotag: true, geoFenceRequired: true },
+          { id: 'gt1', type: 'GPS_POINT', label: 'Geo tag 1', required: false, order: 2 },
+          { id: 'gt2', type: 'GPS_POINT', label: 'Geo tag 2', required: false, order: 3 },
+        ] },
+      });
+      mockPrisma.visibilityImageHash.findMany.mockResolvedValue([]);
+
+      const res = await service.adminGetCapture(gifsy, 'cap1');
+      expect(mockPrisma.visibilityFormVersion.findUnique).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { clientId_version: { clientId: 't1', version: 3 } } }),
+      );
+      const [g1, g2] = res.capture.geo;
+      expect(g1).toEqual(expect.objectContaining({ fieldId: 'gt1', usedForFence: false }));
+      // ~0.01° latitude ≈ 1.11 km from the reference — its OWN distance, not the capture's 20 m.
+      expect(g1.ownDistanceMeters).toBeGreaterThan(1100);
+      expect(g1.ownDistanceMeters).toBeLessThan(1125);
+      expect(g2).toEqual(expect.objectContaining({ fieldId: 'gt2', usedForFence: false, ownDistanceMeters: 0 }));
+    });
+
+    it('no outlet reference → an informational GPS field has no distance (null)', async () => {
+      mockPrisma.visibilityCapture.findFirst.mockResolvedValue(baseCapture({ gt1: { lat: 12.91, lng: 77.5 } }));
+      mockPrisma.visibilityFormVersion.findUnique.mockResolvedValue({
+        formSchema: { captureGpsOnSubmit: false, fields: [
+          { id: 'w1', type: 'CAMERA', label: 'Window 1', required: true, order: 1, geotag: true, geoFenceRequired: true },
+          { id: 'gt1', type: 'GPS_POINT', label: 'Geo tag 1', required: false, order: 2 },
+        ] },
+      });
+      mockPrisma.visibilityImageHash.findMany.mockResolvedValue([]);
+      const res = await service.adminGetCapture(gifsy, 'cap1');
+      expect(res.capture.geo).toEqual([
+        expect.objectContaining({ fieldId: 'gt1', usedForFence: false, ownDistanceMeters: null }),
+      ]);
+    });
+
+    it('legacy form with TWO GPS fields: only the FIRST is the fenced fix', async () => {
+      mockPrisma.visibilityCapture.findFirst.mockResolvedValue(baseCapture({
+        photo: 'visibility-media/t1/x.jpg', a: { lat: 12.9, lng: 77.5 }, b: { lat: 12.9, lng: 77.5 },
+      }));
+      mockPrisma.visibilityFormVersion.findUnique.mockResolvedValue({
+        formSchema: { captureGpsOnSubmit: false, fields: [
+          { id: 'photo', type: 'CAMERA', label: 'Shelf', required: true, order: 1 },
+          { id: 'a', type: 'GPS_POINT', label: 'A', required: false, order: 2 },
+          { id: 'b', type: 'GPS_POINT', label: 'B', required: false, order: 3 },
+        ] },
+      });
+      mockPrisma.visibilityImageHash.findMany.mockResolvedValue([]);
+      const res = await service.adminGetCapture(gifsy, 'cap1');
+      expect(res.capture.geo.map((g: { fieldId: string; usedForFence: boolean }) => [g.fieldId, g.usedForFence])).toEqual([
+        ['a', true],
+        ['b', false],
+      ]);
+    });
+
+    it('a form with NO GPS field → empty geo (the FE falls back to the capture-location pin)', async () => {
+      mockPrisma.visibilityCapture.findFirst.mockResolvedValue(baseCapture({
+        w1: { key: 'visibility-media/t1/w1.jpg', geo: { lat: 12.9001, lng: 77.5, accuracy: 5 } },
+      }));
+      mockPrisma.visibilityFormVersion.findUnique.mockResolvedValue({
+        formSchema: { captureGpsOnSubmit: false, fields: [
+          { id: 'w1', type: 'CAMERA', label: 'Window 1', required: true, order: 1, geotag: true, geoFenceRequired: true },
+        ] },
+      });
+      mockPrisma.visibilityImageHash.findMany.mockResolvedValue([]);
+      const res = await service.adminGetCapture(gifsy, 'cap1');
+      expect(res.capture.geo).toEqual([]);
+      expect(res.capture.geoFence).toEqual(expect.objectContaining({ captureLat: 12.9, captureLng: 77.5, geoFenceOk: true }));
+    });
   });
 
   // ── Visibility Guide on the review detail (display only; dormant unless enabled) ──────────────
