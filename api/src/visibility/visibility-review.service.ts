@@ -15,6 +15,7 @@ import { VisibilityFormSchema } from './visibility-types';
 import {
   MEDIA_FIELD_TYPES,
   readMediaValue,
+  parseGpsPoint,
   GpsCapture,
   outletContextValues,
   readPhotoReviews,
@@ -26,10 +27,12 @@ import {
 } from './visibility-form.helper';
 import {
   classifyPhotoFence,
+  fenceDistanceMeters,
   outletMasterFencePolicy,
   PhotoFencePolicy,
   PhotoFenceStatus,
 } from './geo-fence.helper';
+import { isRealFix } from '../common/location-gate.helper';
 import {
   AdminListCapturesQueryDto,
   VISIBILITY_REJECT_REASON_CODES,
@@ -495,7 +498,7 @@ export class VisibilityReviewService {
     // review (APPROVED/REJECTED/null=pending) so the FE can render per-photo controls.
     const reviews = readPhotoReviews(capture.photoReviews);
     const media = this.extractMedia(capture.formValues, schema, fencePolicy).map((m) => ({ ...m, review: reviews[m.fieldId] ?? null }));
-    const geo = this.extractGeo(capture.formValues, schema);
+    const geo = this.extractGeo(capture.formValues, schema, fencePolicy);
 
     const dupMatches = await this.findDuplicateMatches(
       capture.clientId,
@@ -792,14 +795,47 @@ export class VisibilityReviewService {
     return { lat: Number(sub.boardPhotoLat), lng: Number(sub.boardPhotoLng) };
   }
 
+  /**
+   * GPS_POINT values of the capture's OWN form snapshot (old form versions keep their pins).
+   *
+   * `usedForFence` mirrors the capture service's path choice: the capture-level VERDICT (geoFenceOk)
+   * describes a GPS field ONLY on the legacy path — the form has no fence-required CAMERA field — and
+   * only the FIRST GPS_POINT (the one extractCaptureGeo fences). Any other GPS field (e.g. a separate
+   * "Geo tag" on a per-photo-fenced form) is informational (`usedForFence: false`), so the reviewer
+   * never sees the photos' verdict presented as this pin's.
+   *
+   * EVERY GPS ref — the fenced one included — carries `ownDistanceMeters`: its OWN distance to the
+   * same fence reference the per-photo badges use (null when the fence cannot measure it, or the
+   * value is not a real fix). The capture-level stored distance / captureLat/Lng can NOT be used for
+   * the fenced pin: on location-gate tenants the stored location is re-pointed to a representative
+   * fix (visibility-capture.service firstRealFix: a new tagged photo → the submit-time captureGeo →
+   * a GPS field), which can be a different fix from this field. The FE shows the stored location as
+   * a separate "Capture location" pin when it differs from the fenced field's value.
+   */
   private extractGeo(
     formValues: Prisma.JsonValue | null,
     schema: VisibilityFormSchema | null,
-  ): Array<{ fieldId: string; label: string; value: unknown }> {
+    fencePolicy: PhotoFencePolicy,
+  ): Array<{ fieldId: string; label: string; value: unknown; usedForFence: boolean; ownDistanceMeters: number | null }> {
     if (!formValues || typeof formValues !== 'object' || !schema) return [];
     const vals = formValues as Record<string, unknown>;
-    return (schema.fields ?? [])
+    const fields = schema.fields ?? [];
+    const perPhotoPath = fields.some((f) => f.type === 'CAMERA' && f.geoFenceRequired === true);
+    const fencedGpsId = perPhotoPath ? null : (fields.find((f) => f.type === 'GPS_POINT')?.id ?? null);
+    return fields
       .filter((f) => f.type === 'GPS_POINT' && vals[f.id] != null)
-      .map((f) => ({ fieldId: f.id, label: f.label, value: vals[f.id] }));
+      .map((f) => {
+        const value = vals[f.id];
+        const pt = parseGpsPoint(value);
+        let ownDistanceMeters: number | null = null;
+        // A 0,0 / out-of-range "no location" value is not a fix → no distance (it would read as thousands of km).
+        if (pt && isRealFix(pt)) {
+          const rawAcc = value && typeof value === 'object' ? (value as Record<string, unknown>).accuracy : undefined;
+          const geo: GpsCapture = { lat: pt.lat, lng: pt.lng };
+          if (typeof rawAcc === 'number' && Number.isFinite(rawAcc)) geo.accuracy = rawAcc;
+          ownDistanceMeters = fenceDistanceMeters(geo, fencePolicy);
+        }
+        return { fieldId: f.id, label: f.label, value, usedForFence: f.id === fencedGpsId, ownDistanceMeters };
+      });
   }
 }

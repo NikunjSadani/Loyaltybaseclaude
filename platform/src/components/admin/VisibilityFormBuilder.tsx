@@ -29,6 +29,7 @@ import {
   GPS_CAPTURE_TRIGGERS,
   OUTLET_CONTEXT_FIELD_IDS,
   formCapturesLocation,
+  fenceLocationMayBeMissing,
   type VisibilityFormFieldType,
   type VisibilityFormField,
   type VisibilityFormSchema,
@@ -401,13 +402,15 @@ export function VisibilityFormBuilder() {
   // Geo-fence on (config) but this form produces no device location → the fence can't be
   // evaluated (D10). Warn + block save so the admin can't silently disarm it from here.
   const geoFenceNeedsGps = geoFenceEnabled && !formCapturesLocation(value);
+  // Location only from photos the rep may skip (optional / conditional) and no GPS field → warn, don't block.
+  const locationMayBeMissing = !geoFenceNeedsGps && fenceLocationMayBeMissing(value);
 
   const save = async () => {
     setMsg(null);
     const errs = validateVisibilityFormSchema(value);
     if (errs.length > 0) { setMsg({ kind: 'err', text: 'Fix the highlighted issues before saving.' }); return; }
     if (geoFenceNeedsGps) {
-      setMsg({ kind: 'err', text: 'The geo-fence is enabled for this tenant but this form records no location. Add a GPS field (or turn on "Capture GPS on submit"), or disable the geo-fence on the Config tab.' });
+      setMsg({ kind: 'err', text: 'The geo-fence is enabled for this tenant but this form records no location. Tick "Capture location with this photo" and "This photo must be inside the geo-fence" on a Camera field (or add a GPS field), or disable the geo-fence on the Config tab.' });
       return;
     }
     setSaving(true);
@@ -471,9 +474,26 @@ export function VisibilityFormBuilder() {
               <AlertCircle className="w-3.5 h-3.5 text-red-500 flex-shrink-0 mt-0.5" />
               <p className="text-xs text-red-600">
                 The geo-fence is <strong>enabled</strong> for this tenant, but this form records no device
-                location — the fence can never be checked (every capture would silently pass). Add a
-                <strong> GPS Location</strong> field, or turn on <strong>Capture GPS on submit</strong> above
-                (or disable the geo-fence on the Config tab). Saving is blocked until then.
+                location — the fence can never be checked (every capture would silently pass). On a Camera
+                field tick <strong>Capture location with this photo</strong> and <strong>This photo must be inside
+                the geo-fence</strong> (each photo then carries its own location), or add a <strong>GPS
+                Location</strong> field (or disable the geo-fence on the Config tab). Saving is blocked until then.
+              </p>
+            </div>
+          )}
+
+          {/* Non-blocking: every location-carrying photo may be skipped and there is no GPS field. */}
+          {locationMayBeMissing && (
+            <div data-testid="geo-location-may-be-missing-warning" role="status"
+              className="bg-amber-50 border border-amber-200 rounded-xl p-3 flex items-start gap-1.5">
+              <AlertCircle className="w-3.5 h-3.5 text-amber-600 flex-shrink-0 mt-0.5" />
+              <p className="text-xs text-amber-800">
+                Every photo that records location (<strong>This photo must be inside the geo-fence</strong>) is
+                optional or shown only under a condition, and this form has no <strong>GPS Location</strong> field.
+                A capture submitted without those photos will have <strong>no location</strong>
+                {geoFenceEnabled ? <> and will be flagged <strong>unverifiable</strong></> : null}. Make one of those photos Required (with no &ldquo;Show only
+                when&rdquo; condition), or add a GPS Location field, if every capture must have a location. You can
+                still save as is.
               </p>
             </div>
           )}

@@ -612,11 +612,44 @@ Detail: `LOCATION-GATE.md`.
 
 **Photo-GPS overlap — `fix/gps-photo-overlap` (`0003f706`; owner-approved platform-wide 2026-11-21; shipped in
 release/next → prod `13f5c555`):** concurrent precise-GPS acquires share ONE lookup (no early settle); TIMEOUT /
-POSITION_UNAVAILABLE are transient, PERMISSION_DENIED latches; a reading > 10 s old is never returned; a second photo
+POSITION_UNAVAILABLE are transient, PERMISSION_DENIED latches; a reading older than the freshness window
+(`GEO_ACQUIRE_FRESHNESS_MS`: 10 s then, 20 s from `fix/geo-freshness-20s` below) is never returned; a second photo
 waits only the first lookup's remaining time — no added wait. **Changed by `89ce4fe0` (prod `fb14bdf5`, 2026-12-08):**
 the visibility shutter's cap is 15 s (`GEO_ACQUIRE_PHOTO_MAX_MS`, precise-GPS tenants; other callers 5 s) and a reading
-taken during the caller's own wait is kept even if > 10 s old; hidden GPS fields never block submit
-(`LOCATION-GATE.md`).
+taken during the caller's own wait is kept even if older than the window (the cap fallback); hidden GPS fields never
+block submit (`LOCATION-GATE.md`).
+
+**Freshness 20 s + 15 s manual / submit-time fix — `fix/geo-freshness-20s` (owner-approved 2026-12-10; geo-fence
+tenants only; not yet on staging/prod):** reps' phones deliver GPS readings only intermittently indoors, so the 10 s
+window discarded valid at-the-outlet readings. Now:
+- `GEO_ACQUIRE_FRESHNESS_MS` = **20 s** (`platform/src/lib/geo-acquire.ts`; matches the live Kwality app). A reading
+  whose own timestamp is ≤ 20 s old may be used; older is ignored / aged out. A rep can move a long way in 20 s (bike,
+  next shop), so the choice is **recency-aware** (`GEO_ACQUIRE_ACCURACY_WINDOW_MS` = 10 s): the most accurate reading
+  wins only among readings ≤ 10 s old that agree with the newest one (distance ≤ the two accuracy radii combined —
+  otherwise the rep moved); a 10–20 s old reading is used only when nothing newer exists (sparse indoor readings) and
+  never early-accepts over a newer one. So a precise reading from the previous shop never beats a newer local one.
+  Outlier guard (re-audit 2026-12-10): a SINGLE newest reading that disagrees with every other reading ≤ 10 s old is
+  an uncorroborated jump — the older cluster's most accurate reading is kept and nothing early-accepts until a 2nd
+  reading agrees with the jump (it then wins) or the cluster passes 10 s old (the newest then wins, so a real move
+  still resolves within 10 s). Each reading's radius in the agreement check is capped at 100 m
+  (`GEO_AGREEMENT_RADIUS_CAP_M`) so a 1,500 m cell fix does not "agree" with everything; readings with non-finite
+  lat / lng / accuracy are ignored. FE-only: the api has no such constant (its `GEO_ACQUIRE_MAX_MS` /
+  `GEO_ACQUIRE_TARGET_ACCURACY_M` in `geo-fence.helper.ts` are documentation mirrors, never read); the server's own
+  fix-age rule is `capturedAt` ≤ 60 min / ≤ 10 min future (`visibility-location.helper.ts`), unchanged.
+- The GPS field's manual **Capture location / Re-capture** and the **submit-time fill** (`ON_SUBMIT` /
+  `captureGpsOnSubmit`) wait up to **15 s** (`GEO_ACQUIRE_PHOTO_MAX_MS`) like the photo (were 5 s). With a 20 s window
+  the 15 s photo cap now sits inside the window, so the cap fallback (a reading taken during the caller's own wait,
+  kept even if older than the window) rarely matters — it still applies to any caller whose window is narrower than
+  its cap. While waiting, the geo-fence **Re-capture** button is disabled + `aria-busy` with a spinner and "Getting
+  location…", and **Submit** reads "Getting location…" (not "Submitting…") during the submit-time fill. The capture
+  sheet is keyed by outlet (`sales/visibility/page.tsx`) so no form state carries across outlets.
+- A failed Re-capture with an earlier location stored says **"Couldn't refresh your location — your earlier location is
+  kept."** (the earlier value stays); a failed first capture keeps "Could not get location. Please try again."
+- Gate = `preciseGps` (`features.outletMasterGeo`), NOT `requireLocation` — the location gate defaults ON for every
+  tenant incl. Deoleo. Deoleo / non-geo-fence tenants: no watch, the exact single `getCurrentPosition` call + copy.
+- Other consumers: the KYC board photo (`app/sales/kyc/new/page.tsx`, also geo-fence-gated) uses the 20 s window via its
+  pre-warm watch / one-shot acquire; its cap stays 5 s. `use-precise-gps.ts` only starts the watch (default options);
+  `location-gate.ts` does not use `geo-acquire` (its own `getCurrentPosition` budget, unchanged).
 
 **Rejection reason for reps (`732d3df3`, prod hotfix `46fa90da` 2026-12-07, ⚠️ platform-wide, owner-approved):** reject
 needs a reason code (note optional), but rep screens showed only the note (148/222 Bajaj rejections showed nothing).
@@ -767,3 +800,66 @@ reach / scope reads; media stream grant + each missing condition + caching + sti
 current label + portal, one live region, 4xx message once without Retry, 5xx one Retry refetching once, image-failed,
 "No photo on record" / "Not in your last submission", stale answer dropped, hook) and `capture-sheet.test.tsx` VCS-P
 (requests only on the partial re-capture, failure never blocks submit).
+
+## 20. Forms without a separate GPS field — per-photo locations satisfy the geo-fence check (2026-12-10, ⚠️ PLATFORM-WIDE — owner-approved in session — `fix/form-photo-location-counts`)
+
+**Problem.** With `visibilityConfig.geoFence.enabled`, the Form builder and the Config tab refused to save unless the
+form had a GPS Location (`GPS_POINT`) field or "Capture GPS on submit" — `formCapturesLocation()` ignored photos that
+record their own location. Bajaj's photos already carry per-photo fixes (`geotag` + `geoFenceRequired`), so its "Geo tag
+1/2" fields were redundant but could not be removed.
+
+**Rule now** (`platform/src/lib/visibility-types.ts` `formCapturesLocation`, mirrors the capture service's path choice):
+a form records a fence-checkable location when it has a CAMERA field with **both** `geotag` and `geoFenceRequired`
+(per-photo path), OR `captureGpsOnSubmit`, OR a `GPS_POINT` field (legacy path). A **geotag-only** photo does NOT count:
+with no fence-required photo the server takes the legacy single-GPS path, and with no GPS field there is nothing to fence
+(non-gated tenants then refuse every capture: "A valid GPS location is required…"). A fence-required photo without
+`geotag` records no fix on most tenants, so it does not count either (the builder links the two checkboxes). The warning
+and save messages now tell the admin to tick both photo boxes (or add a GPS field). Server: `validateFormSchema` never
+required a GPS field for the fence — unchanged; `captureGpsOnSubmit` still requires a GPS field (it fills GPS fields),
+and the builder refuses that combination with "Capture GPS on submit is on but no GPS Location field exists — add one
+or turn it off."
+
+**Review screen pins** (`adminGetCapture` → `capture.geo[]`, built from the capture's OWN `formVersion` snapshot, so
+captures taken on an older form version keep their Geo tag pins from stored values): each GPS ref now carries
+`usedForFence` — true only on the legacy path (no fence-required photo) for the FIRST `GPS_POINT` (the one
+`extractCaptureGeo` fences) — and EVERY GPS ref (the fenced one too) carries `ownDistanceMeters`: its OWN distance to
+the same fence reference the per-photo badges use (`fenceDistanceMeters`; null when not measurable or when the value is
+not a real fix — `isRealFix`, so a 0,0 "no location" value never reads as thousands of km).
+- The **fenced** GPS pin keeps the capture's verdict dot (the verdict IS from that field) but shows its OWN distance.
+  The stored capture distance / captureLat/Lng can NOT be used for it: on location-gate tenants the stored location is
+  re-pointed to a representative fix (`firstRealFix`: a new tagged photo → the submit-time `captureGeo` → a GPS field),
+  which can be a different fix from the field — e.g. a GPS form with "Capture GPS on submit" where the submit-time fix
+  differs from the field's value.
+- Any **other** GPS field (e.g. a Geo tag on a per-photo-fenced form) is labelled "<label> (not used for the geo-fence
+  check)", has no verdict dot, and shows only its own distance.
+- The **"Capture location"** pin (stored captureLat/Lng + stored distance): with no fenced GPS ref it carries the capture
+  verdict as before (the photos' fix); with a fenced GPS ref whose value differs from the stored location it renders
+  as "Capture location (saved with the capture; not used for the geo-fence check)" — its own distance, no verdict dot;
+  when they are the same fix it is not repeated. The stored columns are Prisma Decimals and arrive as JSON strings —
+  the drawer coerces them with `Number()` (previously a string lat/lng rendered "no fix captured").
+Per-photo badges unchanged. An older API response without `usedForFence` / `ownDistanceMeters` renders as before.
+
+**Builder warning (non-blocking).** When every geotagged + fence-required photo is optional or conditionally shown
+(`visibleWhen`) and the form has no GPS field (`fenceLocationMayBeMissing`), the builder shows an amber
+"may have no location" warning: a capture submitted without those photos is saved with no location (flagged
+unverifiable when the geo-fence is on). Save stays allowed.
+
+**Consumers checked (no change needed):** submit fence (`visibility-capture.service.ts` per-photo path never reads a GPS
+field; captureLat/Lng = worst photo, or on location-gate tenants the first fresh photo fix), `visibility-location.helper.ts`
+(tagged photos count as location fields; a GPS field is never required), the capture form ON_SUBMIT fill (no GPS field →
+skipped, no wait), the sales capture sheet (`captureGeo` only), export `visibility-captures.ts` (CAMERA columns +
+capture-level location only), location-compliance report / digest / operations dashboard (captureLat/Lng + per-photo
+`geoFenceRequired`).
+
+**To do after release (Bajaj):** (1) in the Form builder turn OFF "Capture GPS on submit" first (it requires a GPS
+field — the builder refuses to save it without one), then (2) delete "Geo tag 1" / "Geo tag 2" and save the new form
+version, then (3) on staging open an OLD capture in the review drawer and verify its Geo tag pins still show (they come
+from that capture's own form-version snapshot — confirm the snapshot row is present).
+
+**Tests.** platform `visibility-types.test.ts` (formCapturesLocation: tagged+fenced counts, geotag-only / fence-only /
+non-CAMERA do not; fenceLocationMayBeMissing), `visibility-form-builder.test.tsx` VISFORM7–10,
+`visibility-config-editor.test.tsx` VISCFG4b, `visibility-capture-queue.test.tsx` VISQ37–41 (VISQ40: fenced GPS field
+vs a different stored submit-time fix; VISQ41: same fix → one pin); api `visibility-review.service.spec.ts`
+(usedForFence / ownDistanceMeters incl. the fenced ref on a location-gate GPS form whose stored fix differs, 0,0 → null,
+snapshot version, two-GPS legacy form, no-GPS form), `visibility-capture.service.spec.ts` (zero-GPS form accepted on a
+non-gated tenant and on a location-gate tenant, stored fix = first photo), `visibility-form.helper.spec.ts`.

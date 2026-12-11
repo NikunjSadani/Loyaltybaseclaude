@@ -117,16 +117,42 @@ export interface VisibilityFormSchema {
 }
 
 /**
- * Whether a capture form actually PRODUCES a device location on submit (D10). The
- * geo-fence check needs a GPS fix; a form gives one either via `captureGpsOnSubmit`
- * (fills every GPS_POINT field on submit) or by having at least one GPS_POINT field.
+ * Whether a capture form actually PRODUCES a location the geo-fence can check (D10).
+ * A form gives one in either of the server's two fence paths
+ * (visibility-capture.service.ts):
+ *   • PER-PHOTO path — at least one CAMERA field with `geotag` (the photo records its own
+ *     shutter-time fix) AND `geoFenceRequired` (that fix is fence-checked). Each such photo
+ *     carries its own location, so no separate GPS field is needed.
+ *   • LEGACY path (no fence-required photo) — `captureGpsOnSubmit` (fills every GPS_POINT
+ *     field on submit) or at least one GPS_POINT field.
+ * A geotag-only photo (no `geoFenceRequired`) does NOT count: the server then takes the
+ * legacy path and, with no GPS field, has nothing to fence (and refuses every capture on
+ * tenants with an outlet reference). A `geoFenceRequired` photo without `geotag` records
+ * no fix on most tenants, so it does not count either (the builder links the two boxes).
  * Used by the admin surfaces to warn/block when geo-fence is enabled but the form
  * would silently produce no location (defeating the fence — D10).
  */
 export function formCapturesLocation(schema: VisibilityFormSchema | null | undefined): boolean {
   if (!schema) return false;
+  const fields = schema.fields ?? [];
+  if (fields.some((f) => f.type === 'CAMERA' && f.geotag === true && f.geoFenceRequired === true)) return true;
   if (schema.captureGpsOnSubmit === true) return true;
-  return (schema.fields ?? []).some((f) => f.type === 'GPS_POINT');
+  return fields.some((f) => f.type === 'GPS_POINT');
+}
+
+/**
+ * True when the form's location comes ONLY from photos that may not be taken: it has at least one
+ * geotagged + fence-required CAMERA field, EVERY such photo is optional (not `required`) or
+ * conditionally shown (`visibleWhen`), and there is no GPS_POINT field to fall back on. A capture
+ * without those photos is saved with no location (flagged unverifiable when the geo-fence is on).
+ * The builder shows a NON-blocking warning for it (the admin may intend it).
+ */
+export function fenceLocationMayBeMissing(schema: VisibilityFormSchema | null | undefined): boolean {
+  if (!schema) return false;
+  const fields = schema.fields ?? [];
+  if (fields.some((f) => f.type === 'GPS_POINT')) return false;
+  const fenced = fields.filter((f) => f.type === 'CAMERA' && f.geotag === true && f.geoFenceRequired === true);
+  return fenced.length > 0 && fenced.every((f) => f.required !== true || f.visibleWhen != null);
 }
 
 /** A captured GPS fix (a GPS_POINT field's value). */
@@ -874,6 +900,19 @@ export interface VisibilityGeoRef {
   fieldId: string;
   label: string;
   value: unknown;
+  /**
+   * Whether the capture-level fence VERDICT (geoFenceOk) describes THIS GPS field (legacy single-GPS
+   * path: the form has no fence-required photo and this is its first GPS field). `false` = an
+   * informational GPS field (e.g. a separate "Geo tag" on a per-photo-fenced form) — the reviewer
+   * must not see the photos' verdict as this pin's. Absent (older API) = treated as used.
+   */
+  usedForFence?: boolean;
+  /**
+   * This GPS field's OWN distance (m) to the fence reference; null = not measurable. Sent for every
+   * GPS field (the fenced one too — the capture's STORED distance/location may describe a different
+   * fix on location-gate tenants). Absent (older API) = fall back to the capture-level distance.
+   */
+  ownDistanceMeters?: number | null;
 }
 
 /** A submission snapshot in a capture's version history (append-only, D11). */

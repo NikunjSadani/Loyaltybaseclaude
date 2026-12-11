@@ -91,6 +91,17 @@ describe('validateFormSchema', () => {
     expect(errs.some((e) => e.includes('no GPS_POINT field'))).toBe(true);
   });
 
+  it('accepts a form with NO GPS_POINT field whose photos carry their own location (geotag + geoFenceRequired)', () => {
+    const schema = {
+      captureGpsOnSubmit: false,
+      fields: [
+        cameraField({ id: 'w1', geotag: true, geoFenceRequired: true }),
+        cameraField({ id: 'w2', order: 2, required: false, geotag: true, geoFenceRequired: true }),
+      ],
+    };
+    expect(validateFormSchema(schema)).toEqual([]);
+  });
+
   it('accepts captureGpsOnSubmit:true when a GPS_POINT field is present', () => {
     const schema = { captureGpsOnSubmit: true, fields: [cameraField(), gpsField()] };
     expect(validateFormSchema(schema)).toEqual([]);

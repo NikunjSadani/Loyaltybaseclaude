@@ -1028,12 +1028,40 @@ function CaptureReview({
               In fence = the photo&apos;s location is within the outlet&apos;s allowed radius. Outside = it was taken too far away. Unverifiable = the phone couldn&apos;t confirm where the photo was taken.
             </p>
             <div className="space-y-2">
-              {detail.geo.map((g) => (
-                <GeoPin key={g.fieldId} geo={g} distanceMeters={detail.geoFence.distanceMeters} geoFenceOk={detail.geoFence.geoFenceOk} />
-              ))}
-              {detail.geo.length === 0 && detail.geoFence.captureLat != null && detail.geoFence.captureLng != null && (
-                <GeoPin geo={{ fieldId: 'submit', label: 'Capture location', value: { lat: detail.geoFence.captureLat, lng: detail.geoFence.captureLng, accuracy: detail.geoFence.captureAccuracy ?? undefined } }} distanceMeters={detail.geoFence.distanceMeters} geoFenceOk={detail.geoFence.geoFenceOk} />
-              )}
+              {/* Each GPS pin shows its OWN distance. The capture's verdict dot goes only on the fenced fix
+                  (legacy single-GPS forms) — the verdict IS from that field. Any other GPS field (a separate "Geo
+                  tag" on a form whose photos carry their own location) is informational: plain label, no verdict
+                  colour. The STORED capture location can be a different fix from the fenced field (location-gate
+                  tenants store a representative fix: new tagged photo → submit-time fix → GPS field), so it gets
+                  its own "Capture location" pin whenever no pin already shows it. */}
+              {detail.geo.map((g) => (g.usedForFence === false ? (
+                <GeoPin key={g.fieldId} geo={{ ...g, label: `${g.label} (not used for the geo-fence check)` }}
+                  distanceMeters={g.ownDistanceMeters ?? null} geoFenceOk={null} informational />
+              ) : (
+                <GeoPin key={g.fieldId} geo={g}
+                  distanceMeters={g.ownDistanceMeters !== undefined ? g.ownDistanceMeters : detail.geoFence.distanceMeters}
+                  geoFenceOk={detail.geoFence.geoFenceOk} />
+              )))}
+              {(() => {
+                // The stored columns are Prisma Decimals → they arrive as JSON STRINGS ("12.95000000"); coerce.
+                const gf = detail.geoFence;
+                if (gf.captureLat == null || gf.captureLng == null) return null;
+                const captureLat = Number(gf.captureLat);
+                const captureLng = Number(gf.captureLng);
+                if (!Number.isFinite(captureLat) || !Number.isFinite(captureLng)) return null;
+                const captureAccuracy = gf.captureAccuracy != null && Number.isFinite(Number(gf.captureAccuracy)) ? Number(gf.captureAccuracy) : undefined;
+                const fenced = detail.geo.find((g) => g.usedForFence !== false);
+                const submitPin = { fieldId: 'submit', label: 'Capture location', value: { lat: captureLat, lng: captureLng, accuracy: captureAccuracy } };
+                // No fenced GPS field → the stored location carries the capture's verdict (as before).
+                if (!fenced) return <GeoPin geo={submitPin} distanceMeters={detail.geoFence.distanceMeters} geoFenceOk={detail.geoFence.geoFenceOk} />;
+                // The fenced field's pin already shows the stored location → nothing extra.
+                if (isGps(fenced.value) && sameFix(fenced.value, { lat: captureLat, lng: captureLng })) return null;
+                // A different fix was stored: show it with ITS distance, but no verdict dot (the verdict is the field's).
+                return (
+                  <GeoPin geo={{ ...submitPin, label: 'Capture location (saved with the capture; not used for the geo-fence check)' }}
+                    distanceMeters={detail.geoFence.distanceMeters} geoFenceOk={null} informational />
+                );
+              })()}
             </div>
           </Section>
 
@@ -1232,11 +1260,17 @@ function isGps(v: unknown): v is { lat: number; lng: number; accuracy?: number }
   return !!v && typeof v === 'object' && typeof (v as { lat: unknown }).lat === 'number' && typeof (v as { lng: unknown }).lng === 'number';
 }
 
-function GeoPin({ geo, distanceMeters, geoFenceOk }: { geo: VisibilityGeoRef; distanceMeters: number | null; geoFenceOk: boolean | null }) {
+/** Same fix within ~1 cm (the stored columns are decimals; the form value is the raw float). */
+function sameFix(a: { lat: number; lng: number }, b: { lat: number; lng: number }): boolean {
+  return Math.abs(a.lat - b.lat) < 1e-7 && Math.abs(a.lng - b.lng) < 1e-7;
+}
+
+function GeoPin({ geo, distanceMeters, geoFenceOk, informational = false }: { geo: VisibilityGeoRef; distanceMeters: number | null; geoFenceOk: boolean | null; informational?: boolean }) {
   if (!isGps(geo.value)) return <p className="text-xs text-gray-600">{geo.label}: no fix captured.</p>;
   // The dot mirrors the fence verdict: green = in fence, red = outside, grey = unverifiable
   // (it used to be red unconditionally, which read as "problem" on in-fence captures).
-  const dot = geoFenceOk === true ? 'bg-green-500' : geoFenceOk === false ? 'bg-red-500' : 'bg-gray-400';
+  // An informational pin (not the fenced fix) carries NO verdict → no dot at all.
+  const dot = informational ? null : geoFenceOk === true ? 'bg-green-500' : geoFenceOk === false ? 'bg-red-500' : 'bg-gray-400';
   const cap = geo.value;
   const osm = `https://www.openstreetmap.org/?mlat=${cap.lat}&mlon=${cap.lng}#map=17/${cap.lat}/${cap.lng}`;
   const dist = distanceMeters != null
@@ -1249,7 +1283,7 @@ function GeoPin({ geo, distanceMeters, geoFenceOk }: { geo: VisibilityGeoRef; di
         <a href={osm} target="_blank" rel="noopener noreferrer" className="text-[10px] text-[var(--brand-primary)] hover:underline flex items-center gap-0.5">Map <ExternalLink className="w-2.5 h-2.5" /></a>
       </div>
       <div className="px-3 py-2 text-[11px] text-gray-600 space-y-0.5">
-        <p><span className={`inline-block w-2 h-2 rounded-full mr-1 ${dot}`} aria-hidden data-testid={`geo-pin-dot-${geo.fieldId}`} />Captured: {cap.lat.toFixed(6)}, {cap.lng.toFixed(6)}{cap.accuracy != null ? ` (±${Math.round(cap.accuracy)}m)` : ''}</p>
+        <p>{dot && <span className={`inline-block w-2 h-2 rounded-full mr-1 ${dot}`} aria-hidden data-testid={`geo-pin-dot-${geo.fieldId}`} />}Captured: {cap.lat.toFixed(6)}, {cap.lng.toFixed(6)}{cap.accuracy != null ? ` (±${Math.round(cap.accuracy)}m)` : ''}</p>
         {dist != null && <p className="text-gray-600">{dist} from the outlet&apos;s registered location</p>}
       </div>
     </div>

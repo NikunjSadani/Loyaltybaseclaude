@@ -188,6 +188,28 @@ describe('VISCFG — VisibilityConfigEditor', () => {
     expect(setConfig).not.toHaveBeenCalled();
   });
 
+  it('VISCFG4b: geo-fence on + a form with NO GPS field but geotagged fence-required photos → no warning, save allowed', async () => {
+    getConfig.mockResolvedValue({
+      success: true,
+      data: { outletScope: ['SSS'], frequencyPerMonth: 1, allowedSalesLevels: ['SO'], geoFence: { enabled: true, radiusMeters: 50 } },
+    });
+    getForm.mockResolvedValue({
+      success: true,
+      data: { id: 'f', clientId: 'c', version: 2, createdAt: '', updatedAt: '',
+        formSchema: { captureGpsOnSubmit: false, fields: [
+          { id: 'w1', type: 'CAMERA', label: 'Window 1', required: true, order: 0, geotag: true, geoFenceRequired: true },
+        ] } },
+    });
+    render(<VisibilityConfigEditor />);
+
+    const saveBtn = await screen.findByRole('button', { name: /save configuration/i });
+    expect(screen.queryByTestId('geo-fence-no-gps-warning')).not.toBeInTheDocument();
+    expect(saveBtn).not.toBeDisabled();
+    fireEvent.click(saveBtn);
+    await waitFor(() => expect(setConfig).toHaveBeenCalledTimes(1));
+    expect(setConfig.mock.calls[0][0].geoFence).toEqual({ enabled: true, radiusMeters: 50 });
+  });
+
   it('VISCFG5: programs / subPrograms hydrate, round-trip on save, and drive the in-scope count', async () => {
     getConfig.mockResolvedValue({
       success: true,

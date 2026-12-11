@@ -243,6 +243,17 @@ describe('VisibilityCaptureService', () => {
     expect(mockPrisma.visibilityCapture.create).not.toHaveBeenCalled();
   });
 
+  it('non-gated per-photo form with ZERO GPS_POINT fields: an inside photo is accepted (no "GPS required" block)', async () => {
+    mockPrisma.visibilityForm.findUnique.mockResolvedValue({
+      clientId: 't1', version: 4,
+      formSchema: { captureGpsOnSubmit: false, fields: [{ id: 'w1', type: 'CAMERA', label: 'Window 1', required: true, order: 1, geotag: true, geoFenceRequired: true }] },
+    });
+    const fix = { lat: 12.9001, lng: 77.5, accuracy: 10 }; // ~11 m from the KYC board (12.9, 77.5), inside 50 m
+    const res = await service.submitCapture(user, { outletId: 'o1', formValues: { w1: { key: 'visibility-media/t1/w1.jpg', geo: fix } } });
+    expect(res.geoFenceOk).toBe(true);
+    expect(mockPrisma.visibilityCapture.create.mock.calls[0][0].data).toMatchObject({ captureLat: 12.9001, captureLng: 77.5, geoFenceOk: true });
+  });
+
   it('ALLOWS but FLAGS when the outlet has no reference geo (geoFenceOk null)', async () => {
     mockPrisma.channelPartner.findFirst.mockResolvedValue({ kycSubmissions: [] });
     const res = await service.submitCapture(user, { outletId: 'o1', formValues: nearFormValues });
@@ -407,6 +418,33 @@ describe('VisibilityCaptureService', () => {
         expect(res.geoFenceOk).toBeNull();
         expect(res.distanceMeters).toBeNull();
         expect(mockPrisma.visibilityCapture.create.mock.calls[0][0].data).toMatchObject({ captureLat: 12.9001, captureAccuracy: 350 });
+      });
+
+      it('GEO-TAG DROP: a form with ZERO GPS_POINT fields (only geotagged fence photos) + captureGeo → accepted; stored fix = the FIRST photo', async () => {
+        requireOn({ outletMasterGeo: true });
+        mockPrisma.outlet.findFirst.mockResolvedValue(outletWithMaster(12.9, 77.5));
+        mockPrisma.visibilityForm.findUnique.mockResolvedValue({
+          clientId: 't1', version: 5,
+          formSchema: { captureGpsOnSubmit: false, fields: [
+            { id: 'w1', type: 'CAMERA', label: 'Window 1', required: true, order: 1, geotag: true, geoFenceRequired: true },
+            { id: 'w2', type: 'CAMERA', label: 'Window 2', required: true, order: 2, geotag: true, geoFenceRequired: true },
+          ] },
+        });
+        const now = new Date().toISOString();
+        const res = await service.submitCapture(user, {
+          outletId: 'o1',
+          formValues: {
+            w1: { key: 'visibility-media/t1/w1.jpg', geo: { lat: 12.9002, lng: 77.5, accuracy: 7, capturedAt: now } },
+            w2: { key: 'visibility-media/t1/w2.jpg', geo: { lat: 12.9004, lng: 77.5, accuracy: 9, capturedAt: now } },
+          },
+          captureGeo: { lat: 12.9003, lng: 77.5, accuracy: 6, capturedAt: now },
+        } as never);
+        expect(res.geoFenceOk).toBe(true);
+        expect(res.flags).not.toContain('GEO_UNVERIFIABLE');
+        const data = mockPrisma.visibilityCapture.create.mock.calls[0][0].data;
+        expect(data).toMatchObject({ formVersion: 5, captureLat: 12.9002, captureLng: 77.5, captureAccuracy: 7, geoFenceOk: true });
+        expect(data.distanceMeters).toBeGreaterThan(0);
+        expect(data.distanceMeters).toBeLessThan(200);
       });
 
       it('ROUND 3 #3: phone clock more than 24 h off → 400 "set date and time to automatic"', async () => {

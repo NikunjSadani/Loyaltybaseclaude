@@ -567,6 +567,8 @@ function SalesVisibilityContent() {
 
       {activeOutlet && (
         <VisibilityCaptureSheet
+          // Remount per outlet: form values, GPS readings and busy states can never carry across outlets.
+          key={activeOutlet.outletId}
           outlet={activeOutlet}
           onCaptured={(outletId, next) => {
             setCaptured((prev) => ({ ...prev, [outletId]: next }));
