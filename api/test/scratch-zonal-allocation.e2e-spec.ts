@@ -383,4 +383,19 @@ d(`Scratch allocation — ZTMSE (zonal admin) × real Postgres [${MODE ?? 'skipp
     expect(await heldBy(w, 'X')).toBe(3);
     await reconcile(w);
   });
+
+  // Tight stock (6 × 3 > 10): before the key lock, a twin skipped the winner's locked cards and failed "holds only …".
+  itServer('storm: the same ZTMSE take-back request id fired 6× in parallel ⇒ ONE movement', async () => {
+    const w = await world(10);
+    await give(w, w.admin, 'T', 10);
+    await give(w, w.jwt.T, 'X', 10);
+    const k = key();
+    const outs = await Promise.all(
+      Array.from({ length: 6 }, () => settle(svc.retrieve(w.jwt.T, w.campaignId, { idempotencyKey: k, clubId: w.clubId, fromSalesUserId: w.ids.X, count: 3 }))),
+    );
+    expect(outs.filter((o) => !o.ok).map((o) => (o as { error: Error }).error.message)).toEqual([]);
+    expect(new Set(outs.map((o) => (o as { value: { allocationId: string } }).value.allocationId)).size).toBe(1);
+    expect(await heldBy(w, 'X')).toBe(7);
+    await reconcile(w);
+  });
 });

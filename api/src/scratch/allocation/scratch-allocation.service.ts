@@ -12,9 +12,10 @@
  *     their own stock to anyone in the zone (cards pass THROUGH the ZNM); takes back any unredeemed card held in the
  *     zone (removed reps included) into their own stock. Never redeems, never approves (other services).
  *   - MIS_USER: read-only (balances, team, removed holders).
- * Writes: campaign row FOR SHARE (vs the switch's FOR UPDATE) + live check (OQ-14) → cards `FOR UPDATE SKIP LOCKED`
- * → idempotency re-check after the locks → card update + ScratchAllocation + hops + AuditLog in ONE transaction;
- * P2002 on the per-user key ⇒ replay the first result. All or nothing: fewer free cards than asked ⇒ 409, nothing moves.
+ * Writes: advisory lock on the idempotency key + replay check FIRST (same-key twins serialise and replay — never an
+ * availability 409) → campaign row FOR SHARE (vs the switch's FOR UPDATE) + live check (OQ-14) → cards `FOR UPDATE SKIP
+ * LOCKED` → card update + ScratchAllocation + hops + AuditLog in ONE transaction; P2002 on the per-user key (belt and
+ * braces) ⇒ replay the first result. All or nothing: fewer free cards than asked ⇒ 409, nothing moves.
  */
 import { hidesTierFor, TIER_HIDDEN_ROLE } from '../tier-visibility';
 import {
@@ -308,13 +309,9 @@ export class ScratchAllocationService {
     try {
       return await this.prisma.$transaction(
         async (tx) => {
-          if (isBulkKey(dto.idempotencyKey)) {
-            // Bulk-allocation row key (re-audit B1): ONE movement per (campaign, key) whoever applies it — serialised
-            // per key, then replayed when it already exists (backed by a partial unique index in the database).
-            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`${campaignId}:${dto.idempotencyKey}`}, 0))`;
-            const done = await this.findReplay(tx, clientId, campaignId, user.sub, dto.idempotencyKey, want);
-            if (done) return done;
-          }
+          // Same-key twins are serialised FIRST and replayed BEFORE any card is claimed (see lockIdempotencyKey).
+          const done = await this.lockIdempotencyKey(tx, clientId, campaignId, user.sub, dto.idempotencyKey, want);
+          if (done) return done;
           await this.lockLiveCampaign(tx, clientId, campaignId);
           const club = await this.club(tx, clientId, campaignId, dto.clubId);
           const mv = await this.zoneNow(tx, clientId, user, mover, true);
@@ -344,7 +341,7 @@ export class ScratchAllocationService {
                 `(Cards being redeemed or moved by someone else at this moment are not counted; try again in a moment if that may be the case.)`,
             );
           }
-          // Idempotency re-check AFTER the card locks (a twin request may have committed meanwhile).
+          // Defensive re-check after the card locks (the key lock above already serialised same-key twins).
           const again = await this.findReplay(tx, clientId, campaignId, user.sub, dto.idempotencyKey, want);
           if (again) return again;
           const ids = claimed.map((c) => c.id);
@@ -391,6 +388,8 @@ export class ScratchAllocationService {
     try {
       return await this.prisma.$transaction(
         async (tx) => {
+          const done = await this.lockIdempotencyKey(tx, clientId, campaignId, user.sub, dto.idempotencyKey, want);
+          if (done) return done;
           await this.lockLiveCampaign(tx, clientId, campaignId);
           const club = await this.club(tx, clientId, campaignId, dto.clubId);
           const mv = await this.zoneNow(tx, clientId, user, mover, true);
@@ -529,6 +528,29 @@ export class ScratchAllocationService {
       },
     });
     return alloc;
+  }
+
+  /**
+   * The FIRST statement of every allocate / retrieve transaction (storm fix, 2026-12-10): a transaction-scoped advisory
+   * lock on the idempotency key — (campaign, actor, key) for a screen key, (campaign, key) for a campaign-wide bulk row
+   * key — then the replay check. Without it, same-key twins ran side by side: the campaign / position locks are FOR SHARE
+   * (they do not serialise two moves) and the card claim is SKIP LOCKED, so a twin skipped the winner's still-locked
+   * cards and failed the availability check ("You hold only 1 free … card") before it could see the winner's row. With
+   * it, a twin waits until the winner commits (the lock is released at commit / rollback), then — READ COMMITTED, a new
+   * statement snapshot — finds the committed movement and replays it; if the winner rolled back, the twin proceeds as
+   * the first. Lock order is always key lock → campaign row → position row → cards, so no new deadlock cycle.
+   */
+  private async lockIdempotencyKey(
+    tx: Prisma.TransactionClient,
+    clientId: string,
+    campaignId: string,
+    actorUserId: string,
+    idempotencyKey: string,
+    want: { kind: 'ALLOCATE' | 'RETRIEVE'; clubId: string; from: string | null; to: string | null; count: number },
+  ): Promise<MoveResult | null> {
+    const lockKey = isBulkKey(idempotencyKey) ? `${campaignId}:${idempotencyKey}` : `${campaignId}:${actorUserId}:${idempotencyKey}`;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
+    return this.findReplay(tx, clientId, campaignId, actorUserId, idempotencyKey, want);
   }
 
   /** Same per-user key ⇒ the first result; the key reused for a DIFFERENT request ⇒ loud 409 (never a silent replay). */

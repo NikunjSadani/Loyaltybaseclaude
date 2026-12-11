@@ -46,6 +46,12 @@ function makePrisma(campaign = LIVE) {
   return p;
 }
 
+/** Nothing moved: the only raw write allowed is the idempotency-key advisory lock taken first in the transaction. */
+function expectNoCardWrite(prisma: any) {
+  const writes = (prisma.$executeRaw as jest.Mock).mock.calls.map((c: any[]) => (c[0] as string[]).join('?'));
+  expect(writes.filter((t: string) => !t.includes('pg_advisory_xact_lock'))).toEqual([]);
+}
+
 const ALLOC = { idempotencyKey: 'key-12345678', clubId: 'club1', toSalesUserId: 'su-so', count: 2 };
 
 describe('ScratchAllocationService — access', () => {
@@ -117,7 +123,7 @@ describe('ScratchAllocationService — OQ-14 (closed campaign)', () => {
     expect(err).toBeInstanceOf(ConflictException);
     expect(err.message).toMatch(/Allocation and retrieval are closed/);
     expect(err.message).toMatch(re);
-    expect(prisma.$executeRaw).not.toHaveBeenCalled();
+    expectNoCardWrite(prisma);
     expect(prisma.$queryRaw).toHaveBeenCalledTimes(1); // only the campaign FOR SHARE read
   });
 });
@@ -399,6 +405,42 @@ describe('ScratchAllocationService — bulk-allocation row keys are campaign-wid
     expect(order.slice(0, 2)).toEqual([`lock:camp1:${KEY}`, 'campaign']);
   });
 
+  it('storm fix: a screen key takes a per-(campaign, actor, key) advisory lock FIRST, then replays a twin’s committed move BEFORE any card claim (allocate + retrieve)', async () => {
+    for (const op of ['allocate', 'retrieve'] as const) {
+      const prisma = makePrisma();
+      const order: string[] = [];
+      prisma.$executeRaw = jest.fn(async (strings: TemplateStringsArray, ...vals: any[]) => {
+        order.push(strings.join('?').includes('pg_advisory_xact_lock') ? `lock:${vals[0]}` : 'exec');
+        return 0;
+      });
+      prisma.$queryRaw = jest.fn(async () => {
+        order.push('query');
+        return [];
+      });
+      // Outside the tx the key is unused; inside (after the lock) the twin's committed movement is visible.
+      let reads = 0;
+      prisma.scratchAllocation.findUnique = jest.fn(async () => {
+        reads += 1;
+        order.push('replay-check');
+        return reads === 1
+          ? null
+          : { id: 'a1', clientId: T, kind: op === 'allocate' ? 'ALLOCATE' : 'RETRIEVE', clubId: 'club1', fromSalesUserId: op === 'allocate' ? null : 'su-so', toSalesUserId: op === 'allocate' ? 'su-so' : null, count: 2 };
+      });
+      prisma.scratchAllocation.findFirst = jest.fn(async () => ({
+        id: 'a1', kind: op === 'allocate' ? 'ALLOCATE' : 'RETRIEVE', clubId: 'club1', count: 2,
+        fromSalesUserId: op === 'allocate' ? null : 'su-so', toSalesUserId: op === 'allocate' ? 'su-so' : null, club: { name: 'Gold' }, hops: [],
+      }));
+      const svc = new ScratchAllocationService(prisma);
+      const r =
+        op === 'allocate'
+          ? await svc.allocate(u('CLIENT_ADMIN'), 'camp1', ALLOC)
+          : await svc.retrieve(u('CLIENT_ADMIN'), 'camp1', { idempotencyKey: ALLOC.idempotencyKey, clubId: 'club1', fromSalesUserId: 'su-so', count: 2 });
+      expect(r).toMatchObject({ allocationId: 'a1', replayed: true });
+      expect(order).toEqual(['replay-check', `lock:camp1:u-CLIENT_ADMIN:${ALLOC.idempotencyKey}`, 'replay-check']);
+      expect(prisma.scratchAllocation.create).not.toHaveBeenCalled();
+    }
+  });
+
   it('screens can never send a bulk- request id (reserved)', async () => {
     const { validate } = await import('class-validator');
     const { plainToInstance } = await import('class-transformer');
@@ -487,7 +529,7 @@ describe('ScratchAllocationService — ZTMSE (zonal admin, 2026-12-10)', () => {
       const err = await new ScratchAllocationService(prisma).allocate(ZT, 'camp1', { ...ALLOC, toSalesUserId: people === PEOPLE && status === 403 ? 'y' : 'xsr' }).catch((e) => e);
       expect(err.getStatus?.()).toBe(status);
       expect(err.message).toMatch(re);
-      expect(prisma.$executeRaw).not.toHaveBeenCalled();
+      expectNoCardWrite(prisma);
     }
   });
 
@@ -535,7 +577,7 @@ describe('ScratchAllocationService — ZTMSE (zonal admin, 2026-12-10)', () => {
     let err = await new ScratchAllocationService(prisma).allocate(ZT, 'camp1', { ...ALLOC, toSalesUserId: 'xsr' }).catch((e) => e);
     expect(err).toBeInstanceOf(ConflictException);
     expect(err.message).toBe('Your zone was just changed — reload and try again. Nothing was moved.');
-    expect(prisma.$executeRaw).not.toHaveBeenCalled();
+    expectNoCardWrite(prisma);
     const lock = (prisma.$queryRaw as jest.Mock).mock.calls.map((c: any[]) => (c[0] as string[]).join('?')).find((t: string) => t.includes('FROM sales_users'));
     expect(lock).toMatch(/FOR SHARE/);
     // 2) the ZNM's level changed meanwhile ⇒ ZNM_INVALID ⇒ NO_ZONE wording (never "not in your zone")
@@ -544,7 +586,7 @@ describe('ScratchAllocationService — ZTMSE (zonal admin, 2026-12-10)', () => {
     err = await new ScratchAllocationService(prisma).retrieve(ZT, 'camp1', { ...ALLOC, fromSalesUserId: 'xsr' }).catch((e) => e);
     expect(err.getStatus()).toBe(422);
     expect(err.message).toMatch(/^Your zone is not set/);
-    expect(prisma.$executeRaw).not.toHaveBeenCalled();
+    expectNoCardWrite(prisma);
     // 3) the preview re-reads too (no lock — nothing moves)
     zonalByUser.mockResolvedValueOnce(base).mockResolvedValueOnce({ ...base, znmSalesUserId: 'znm2' });
     err = await new ScratchAllocationService(zPrisma()).previewRetrieval(ZT, 'camp1', { clubId: 'club1', fromSalesUserId: 'xsr', count: 1 }).catch((e) => e);
@@ -555,16 +597,16 @@ describe('ScratchAllocationService — ZTMSE (zonal admin, 2026-12-10)', () => {
     prisma.salesUser.findFirst = jest.fn(async () => ({ id: 'zt', isActive: true })); // actor() saw it live
     err = await new ScratchAllocationService(prisma).allocate(ZT, 'camp1', { ...ALLOC, toSalesUserId: 'xsr' }).catch((e) => e);
     expect(err).toBeInstanceOf(ForbiddenException);
-    expect(prisma.$executeRaw).not.toHaveBeenCalled();
+    expectNoCardWrite(prisma);
   });
 
-  it('take back: a holder outside the zone / another ZTMSE / self is refused before any lock; removed rep in zone is allowed', async () => {
+  it('take back: a holder outside the zone / another ZTMSE / self is refused before any card is claimed; removed rep in zone is allowed', async () => {
     zone();
     for (const [from, re] of [['y', /not in your zone/], ['zt2', /not in your zone/], ['zt', /yourself/], ['nsm', /not in your zone/]] as const) {
       const prisma = zPrisma();
       const err = await new ScratchAllocationService(prisma).retrieve(ZT, 'camp1', { ...ALLOC, fromSalesUserId: from }).catch((e) => e);
       expect(err.message).toMatch(re);
-      expect(prisma.$executeRaw).not.toHaveBeenCalled();
+      expectNoCardWrite(prisma);
     }
     const prisma = zPrisma();
     // the removed rep passes the zone check and reaches the (empty) card claim → loud short-stock 409
