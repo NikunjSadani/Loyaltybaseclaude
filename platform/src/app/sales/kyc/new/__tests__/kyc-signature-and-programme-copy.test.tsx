@@ -38,6 +38,7 @@ vi.mock('@/lib/gifsy-settings', async (importOriginal) => {
 });
 
 import NewKYCPage from '../page';
+import { installPointerEvents, uninstallPointerEvents, pointer, pointerStroke } from '@/lib/__tests__/helpers/pointer-events';
 
 const LOAD = { timeout: 15_000 };
 const SIG_REQUIRED = 'Signature required to proceed.';
@@ -198,6 +199,78 @@ describe('KYC signature pad — no layout change mid-stroke (SIG-2)', { timeout:
     fireEvent.touchMove(canvas, { touches: [{ clientX: 30, clientY: 30 }] });
     fireEvent.touchCancel(canvas);
     await waitFor(() => expect(screen.queryByText(SIG_REQUIRED)).not.toBeInTheDocument());
+  });
+});
+
+// 2026-12-12 (prod, Bajaj, Android / TWA — the owner-signature pad stayed blank): the pad now draws through Pointer
+// Events attached natively. jsdom has no PointerEvent, so the cases above exercise the touch/mouse FALLBACK; these
+// install one before the page mounts and exercise the POINTER path the phones actually take.
+describe('KYC owner-signature pad — Pointer Events path', { timeout: 60_000 }, () => {
+  beforeEach(() => { installPointerEvents(); });
+  afterEach(() => { uninstallPointerEvents(); });
+
+  it('a pointer stroke signs; the gate opens only on pointerup; the page height is pinned on pointerdown', async () => {
+    install();
+    const desc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight');
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', { configurable: true, get: () => 987 });
+    try {
+      const { container } = await walkToBankStep();
+      const root = screen.getByTestId('kyc-new-root');
+      const canvas = container.querySelector('canvas') as HTMLCanvasElement;
+      expect(await screen.findByText(SIG_REQUIRED)).toBeInTheDocument();
+      expect(pointer(canvas, 'pointerdown', { pointerId: 3, clientX: 5, clientY: 5 })).toBe(false);
+      await waitFor(() => expect(root.style.minHeight).toBe('987px'));
+      pointer(canvas, 'pointermove', { pointerId: 3, clientX: 30, clientY: 30 });
+      pointer(canvas, 'pointermove', { pointerId: 3, clientX: 60, clientY: 20 });
+      expect(ctxStub.stroke).toHaveBeenCalled();
+      expect(screen.getByText(SIG_REQUIRED)).toBeInTheDocument(); // nothing below the pad moves mid-stroke
+      pointer(canvas, 'pointerup', { pointerId: 3 });
+      await waitFor(() => expect(screen.queryByText(SIG_REQUIRED)).not.toBeInTheDocument());
+    } finally {
+      if (desc) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', desc);
+    }
+  });
+
+  it('a second finger mid-stroke is ignored; pointercancel still ends the stroke as signed', async () => {
+    install();
+    const { container } = await walkToBankStep();
+    const canvas = container.querySelector('canvas') as HTMLCanvasElement;
+    pointer(canvas, 'pointerdown', { pointerId: 1, clientX: 5, clientY: 5 });
+    pointer(canvas, 'pointermove', { pointerId: 1, clientX: 30, clientY: 30 });
+    pointer(canvas, 'pointerdown', { pointerId: 2, isPrimary: false, clientX: 90, clientY: 40 });
+    pointer(canvas, 'pointerup', { pointerId: 2 });
+    expect(screen.getByText(SIG_REQUIRED)).toBeInTheDocument(); // the palm's lift did not end the stroke
+    pointer(canvas, 'pointercancel', { pointerId: 1 });
+    await waitFor(() => expect(screen.queryByText(SIG_REQUIRED)).not.toBeInTheDocument());
+  });
+
+  it('touches on the pad are preventDefault-ed and do not draw twice; Clear resets to "Signature required"', async () => {
+    install();
+    const { container } = await walkToBankStep();
+    const canvas = container.querySelector('canvas') as HTMLCanvasElement;
+    expect(fireEvent.touchStart(canvas, { touches: [{ clientX: 5, clientY: 5 }] })).toBe(false);
+    expect(fireEvent.touchMove(canvas, { touches: [{ clientX: 30, clientY: 30 }] })).toBe(false);
+    fireEvent.touchEnd(canvas);
+    expect(ctxStub.stroke).not.toHaveBeenCalled();
+    expect(screen.getByText(SIG_REQUIRED)).toBeInTheDocument();
+    pointerStroke(canvas);
+    await waitFor(() => expect(screen.queryByText(SIG_REQUIRED)).not.toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: /^clear$/i }));
+    expect(await screen.findByText(SIG_REQUIRED)).toBeInTheDocument();
+  });
+
+  it('submits the drawn signature end-to-end', async () => {
+    const posted = install();
+    const { container } = await walkToBankStep();
+    const canvas = container.querySelector('canvas') as HTMLCanvasElement;
+    pointerStroke(canvas);
+    fireEvent.click(screen.getByRole('checkbox', { name: /I agree to the/i }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /programme communications/i }));
+    const submit = await screen.findByRole('button', { name: /send otp to outlet owner/i });
+    await waitFor(() => expect(submit).not.toBeDisabled(), LOAD);
+    fireEvent.click(submit);
+    await waitFor(() => expect(posted.length).toBe(1), LOAD);
+    expect(posted[0].signatureDataUrl).toMatch(/^data:image\/png/);
   });
 });
 

@@ -36,6 +36,7 @@ import { useClientConfig } from '@/lib/platform/client-config-context';
 import { loyaltyProgrammeLabel, tradeLoyaltyProgrammeTitle } from '@/lib/programme-name';
 import { isAddressProofRequired, isSelfDeclarationRequired } from '@/lib/kyc-document-gating';
 import { SignaturePad, SignatureClearButton, type SignaturePadHandle } from '@/components/signature-pad';
+import { useSignatureCanvas } from '@/lib/use-signature-canvas';
 import { SoDeclarationView } from '@/components/so-declaration-view';
 import { getStoredUser } from '@/lib/auth-client';
 import { acquirePreciseFix } from '@/lib/geo-acquire';
@@ -700,10 +701,21 @@ export default function NewKYCPage() {
    * the FIRST segment re-rendered mid-stroke and removed the "Signature required" / "To continue"
    * hints below the pad; with the page scrolled to the bottom that shrank the page and the pad jumped
    * ~85 px under the finger, breaking the stroke. `hasSigned` now flips when the stroke ENDS. */
-  const drawingRef = useRef(false);
-  const strokeDrewRef = useRef(false);
   const [hasSigned,  setHasSigned]  = useState(false);
-  const lastPoint = useRef<{ x: number; y: number } | null>(null);
+  /* Input engine (2026-12-12, Android/TWA "pad stays blank" fix): Pointer Events attached natively + non-passive
+   * touch blocking — shared with every pad (lib/use-signature-canvas.ts). It owns drawingRef / strokeDrewRef and
+   * keeps SIG-1 scaling, SIG-2 stroke-end reporting and the second-finger/palm ignore. */
+  const { ref: signatureCanvasCallbackRef, drawingRef, strokeDrewRef } = useSignatureCanvas({
+    canvasRef: signatureCanvasRef,
+    style: { color: '#1A1A2E', width: 2, cap: 'round' },
+    onStrokeStart: () => lockPageHeight(), // SIG-2: nothing below the pad may shrink the page from here on
+    // (carried-over flag clears on stroke END — the note sits ABOVE the pad; removing it at start moved the pad)
+    onStrokeEnd: (drew) => {
+      if (!drew) return;
+      setHasSigned(true);
+      setSignatureCarriedOver(false); // drawing over it makes it the rep's own signature
+    },
+  });
   /* Signature carried over from the previous submission — drawn onto the canvas
    *  once the Bank step (where the pad mounts) renders. */
   const [pendingSignature, setPendingSignature] = useState<string | null>(null);
@@ -1298,7 +1310,7 @@ export default function NewKYCPage() {
     };
     img.src = pendingSignature;
     return () => { img.onload = null; };
-  }, [step, pendingSignature, hasSigned]);
+  }, [step, pendingSignature, hasSigned, drawingRef, strokeDrewRef]); // the two refs are stable (useSignatureCanvas)
 
   /* SIG-2 (audit): from the first touch on a signature pad until the step changes, the page may only GROW.
    * Rows below the pad ("Signature required", the "To continue" gate, the carried-over note) unmount once
@@ -1786,79 +1798,9 @@ export default function NewKYCPage() {
     doc.save('self-declaration-' + (selectedOutlet?.outletCode ?? 'template') + '.pdf');
   };
 
-  /* ── C: Signature pad handlers ── */
-  /* SIG-1: the pad is drawn at a FIXED 600×120 bitmap but stretched by CSS (`w-full`),
-   * so a raw `clientX - rect.left` lands offset from the finger at any CSS width ≠ 600.
-   * Map the pointer from CSS pixels into bitmap pixels by scaling on each axis
-   * (`canvas.width / rect.width`, `canvas.height / rect.height`). The canvas has no
-   * devicePixelRatio backing store (its width/height are fixed literals), so we scale the
-   * COORDINATES only — never also the context — mirroring the scheme-enroll signature pad
-   * (components/schemes/SchemeFormRenderer.tsx). */
-  const getSigPos = (canvas: HTMLCanvasElement, e: React.MouseEvent | React.TouchEvent) => {
-    const rect = canvas.getBoundingClientRect();
-    const scaleX = rect.width  ? canvas.width  / rect.width  : 1;
-    const scaleY = rect.height ? canvas.height / rect.height : 1;
-    if ('touches' in e && e.touches.length > 0) {
-      return {
-        x: (e.touches[0].clientX - rect.left) * scaleX,
-        y: (e.touches[0].clientY - rect.top)  * scaleY,
-      };
-    }
-    const me = e as React.MouseEvent;
-    return {
-      x: (me.clientX - rect.left) * scaleX,
-      y: (me.clientY - rect.top)  * scaleY,
-    };
-  };
-
-  const startDraw = (e: React.MouseEvent<HTMLCanvasElement> | React.TouchEvent<HTMLCanvasElement>) => {
-    e.preventDefault();
-    const canvas = signatureCanvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    // A second finger / palm while a stroke is in progress is ignored (it must not reset the stroke).
-    if (drawingRef.current || ('touches' in e && e.touches.length > 1)) return;
-    lockPageHeight(); // SIG-2: nothing below the pad may shrink the page from here on
-    drawingRef.current = true;
-    strokeDrewRef.current = false;
-    // (carried-over flag clears in endDraw — the note sits ABOVE the pad; removing it now moved the pad)
-    const pos = getSigPos(canvas, e);
-    lastPoint.current = pos;
-    ctx.beginPath();
-    ctx.moveTo(pos.x, pos.y);
-  };
-
-  const continueDraw = (e: React.MouseEvent<HTMLCanvasElement> | React.TouchEvent<HTMLCanvasElement>) => {
-    e.preventDefault();
-    if (!drawingRef.current) return;
-    const canvas = signatureCanvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    const pos = getSigPos(canvas, e);
-    ctx.lineWidth   = 2;
-    ctx.lineCap     = 'round';
-    ctx.strokeStyle = '#1A1A2E';
-    ctx.lineTo(pos.x, pos.y);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(pos.x, pos.y);
-    lastPoint.current = pos;
-    strokeDrewRef.current = true; // hasSigned flips on endDraw — never mid-stroke (SIG-2)
-  };
-
-  const endDraw = () => {
-    const drew = drawingRef.current && strokeDrewRef.current;
-    drawingRef.current = false;
-    strokeDrewRef.current = false;
-    lastPoint.current = null;
-    if (drew) {
-      setHasSigned(true);
-      setSignatureCarriedOver(false); // drawing over it makes it the rep's own signature
-    }
-  };
-
+  /* ── C: Signature pad handlers ──
+   * Drawing (SIG-1 CSS-px → 600×120 bitmap scaling, SIG-2 stroke-end "inked", palm/second-finger ignore) lives in
+   * useSignatureCanvas (lib/use-signature-canvas.ts), wired above. */
   const clearSignature = () => {
     const canvas = signatureCanvasRef.current;
     if (!canvas) return;
@@ -4066,21 +4008,13 @@ export default function NewKYCPage() {
                   </div>
                 )}
                 <canvas
-                  ref={signatureCanvasRef}
+                  ref={signatureCanvasCallbackRef}
                   width={600}
                   height={120}
                   role="img"
                   aria-label="Signature pad — draw your signature here"
                   className="w-full touch-none bg-white cursor-crosshair"
                   style={{ height: '120px' }}
-                  onMouseDown={startDraw}
-                  onMouseMove={continueDraw}
-                  onMouseUp={endDraw}
-                  onMouseLeave={endDraw}
-                  onTouchStart={startDraw}
-                  onTouchMove={continueDraw}
-                  onTouchEnd={endDraw}
-                  onTouchCancel={endDraw}
                 />
               </div>
               {!hasSigned && (

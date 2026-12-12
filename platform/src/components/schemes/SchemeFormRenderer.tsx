@@ -36,6 +36,7 @@ import {
 } from 'lucide-react';
 import { schemeApi, type EnrollInput, type EnrollResult } from '@/lib/schemes';
 import { parseUpiFromQr } from '@/lib/upi-utils';
+import { useSignatureCanvas } from '@/lib/use-signature-canvas';
 import { CameraErrorPanel } from '@/components/camera/CameraErrorPanel';
 import { classifyCameraError, hasCameraApi, markCameraUserAction, type CameraErrorKind } from '@/lib/camera-guide';
 import {
@@ -1444,7 +1445,6 @@ function UpiQrScanField({
 
 function SignatureField({ field, values, uploading, uploadError, uploadFile, req, errorFieldIds, setSignatureUnsaved }: FieldRendererProps & { req: boolean }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const drawing = useRef(false);
   const dirty = useRef(false);
   // SIG-2: hint shown when "Save signature" is tapped on an empty canvas — a no-op that
   // must NOT read as a silent success.
@@ -1452,45 +1452,22 @@ function SignatureField({ field, values, uploading, uploadError, uploadFile, req
   const key = typeof values[field.id] === 'string' ? (values[field.id] as string) : '';
   const highlight = Boolean(errorFieldIds?.has(field.id));
 
-  // H6: the canvas is drawn at a fixed bitmap size (320×120) but stretched by CSS
-  // (`w-full`). Map the pointer from CSS pixels into bitmap pixels by scaling on each
-  // axis — otherwise the ink lands offset from the cursor at any width ≠ 320px.
-  const pos = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = e.currentTarget;
-    const rect = canvas.getBoundingClientRect();
-    return {
-      x: (e.clientX - rect.left) * (canvas.width / rect.width),
-      y: (e.clientY - rect.top) * (canvas.height / rect.height),
-    };
-  };
-  const start = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    drawing.current = true;
-    const ctx = canvasRef.current?.getContext('2d');
-    if (!ctx) return;
-    const { x, y } = pos(e);
-    ctx.beginPath();
-    ctx.moveTo(x, y);
-  };
-  const move = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!drawing.current) return;
-    const ctx = canvasRef.current?.getContext('2d');
-    if (!ctx) return;
-    const { x, y } = pos(e);
-    ctx.lineTo(x, y);
-    ctx.strokeStyle = '#111';
-    ctx.lineWidth = 2;
-    ctx.stroke();
-    if (!dirty.current) {
-      // First stroke: mark the field as having drawn-but-unsaved ink so Submit blocks
-      // until it's saved (SIG-2).
-      dirty.current = true;
-      setEmptyHint(false);
-      setSignatureUnsaved?.(field.id, true);
-    }
-  };
-  const end = () => {
-    drawing.current = false;
-  };
+  // H6: the canvas is drawn at a fixed bitmap size (320×120) but stretched by CSS (`w-full`); the shared input
+  // engine (lib/use-signature-canvas.ts — Pointer Events, native non-passive listeners, primary-pointer only,
+  // second-finger/palm ignore) maps the pointer from CSS pixels into bitmap pixels on each axis.
+  const { ref: canvasCallbackRef } = useSignatureCanvas({
+    canvasRef,
+    style: { color: '#111', width: 2, continuousPath: true },
+    onFirstSegment: () => {
+      if (!dirty.current) {
+        // First stroke: mark the field as having drawn-but-unsaved ink so Submit blocks
+        // until it's saved (SIG-2).
+        dirty.current = true;
+        setEmptyHint(false);
+        setSignatureUnsaved?.(field.id, true);
+      }
+    },
+  });
   const clear = () => {
     const c = canvasRef.current;
     c?.getContext('2d')?.clearRect(0, 0, c.width, c.height);
@@ -1532,15 +1509,11 @@ function SignatureField({ field, values, uploading, uploadError, uploadFile, req
         <div className="space-y-2">
           <canvas
             id={field.id}
-            ref={canvasRef}
+            ref={canvasCallbackRef}
             width={320}
             height={120}
             aria-label={field.label}
             className="w-full border border-gray-200 rounded-xl bg-white touch-none"
-            onPointerDown={start}
-            onPointerMove={move}
-            onPointerUp={end}
-            onPointerLeave={end}
           />
           <div className="flex gap-2">
             <button
