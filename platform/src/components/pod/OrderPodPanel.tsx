@@ -33,6 +33,8 @@ import {
   type PodAudience,
 } from '@/lib/pod';
 import { formatISTDateTime } from '@/lib/ist-date';
+import { expectedIdentityHeaders } from '@/lib/page-identity';
+import { noteIdentityResponse } from '@/lib/page-identity-fetch';
 
 /** One upload attempt's outcome. `unsure` = the response was lost (the file may have landed). */
 export interface UploadOutcome {
@@ -55,6 +57,7 @@ export const xhrUploader: PodUploader = (url, file, onProgress, signal) =>
   new Promise((resolve) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', url);
+    for (const [k, v] of Object.entries(expectedIdentityHeaders())) xhr.setRequestHeader(k, v);
     xhr.withCredentials = true;
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) onProgress(Math.min(100, Math.round((e.loaded / e.total) * 100)));
@@ -66,7 +69,11 @@ export const xhrUploader: PodUploader = (url, file, onProgress, signal) =>
         return null;
       }
     };
-    xhr.onload = () => resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, json: parse() });
+    xhr.onload = () => {
+      // A stale tab's upload refused because this browser's sign-in changed → the full-screen notice (as for fetch).
+      noteIdentityResponse({ status: xhr.status, headers: { get: (n: string) => xhr.getResponseHeader(n) } }, { background: false, url });
+      resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, json: parse() });
+    };
     xhr.onerror = () => resolve({ ok: false, status: 0, json: null, networkError: true });
     xhr.onabort = () => resolve({ ok: false, status: 0, json: null, networkError: true });
     signal.addEventListener('abort', () => xhr.abort());

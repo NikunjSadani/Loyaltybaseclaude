@@ -23,6 +23,7 @@ import { EXPORT_RETENTION_DAYS } from '@/lib/exports/types';
 import { downloadPreparedFile, fetchExportList } from '@/lib/exports/download';
 import { markSeen, readSeen } from '@/lib/exports/seen';
 import { useDownloadsScope } from '@/components/exports/use-downloads-scope';
+import { isIdentityChanged } from '@/lib/page-identity';
 
 export const DOWNLOADS_POLL_MS = 10_000;
 /** Longest wait between retries after refreshes keep failing. */
@@ -312,6 +313,7 @@ export function DownloadsPanel({ tone = 'light', console: isConsole = false }: {
     if (!mounted.current) return;
     setRowBusy((b) => ({ ...b, [item.id]: false }));
     if (out.kind === 'error') {
+      if (isIdentityChanged(out)) return; // identity refusal: the full-screen notice takes over
       setRowError((e) => ({ ...e, [item.id]: out.message }));
       // Gone / expired / changed on the server → refresh so the row shows its real status.
       if (out.status === 404 || out.status === 410 || out.status === 409) void loadFirst(true);

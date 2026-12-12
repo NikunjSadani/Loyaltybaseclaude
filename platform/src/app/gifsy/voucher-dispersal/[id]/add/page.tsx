@@ -24,6 +24,7 @@ import {
 import {
   ConfirmDialog, EditCampaignDialog, ErrorPanel, LoadingBlock, StatusChip, TemplateDownloadButton,
 } from '@/components/voucher-dispersal/vd-ui';
+import { isIdentityChanged } from '@/lib/page-identity';
 
 const ACCEPT = '.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 const PAGE_SIZE = 50;
@@ -191,6 +192,7 @@ export default function AddPeoplePage() {
       await recheck(preview.batchNumber);
       return;
     }
+    if (isIdentityChanged(r)) return; // identity refusal: the full-screen notice takes over
     if (r.status === 409) { await onConflict(r.error, preview.batchNumber); return; }
     setConfirmError(r.error); // a definite refusal (e.g. over budget) — word for word; the dialog stays open
   };
@@ -204,6 +206,7 @@ export default function AddPeoplePage() {
     const r = await vdApi.discardBatch(id, n);
     inFlight.current = false;
     setBusy(false);
+    if (!r.ok && isIdentityChanged(r)) return; // identity refusal: the full-screen notice takes over
     if (!r.ok && r.status === 409) { await onConflict(r.error, n); return; }
     if (!r.ok && !isUncertainFailure(r.status)) { setConfirmError(r.error); return; }
     setDialog(null);

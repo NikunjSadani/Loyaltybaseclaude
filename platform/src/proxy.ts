@@ -100,6 +100,7 @@ const INTERNAL_REQUEST_HEADERS = [
   'x-pathname',
   'x-user-id',
   'x-user-role',
+  'x-user-client-id', // USER_CLIENT_ID_HEADER — set only from the verified token (expected-identity meta)
   'x-partner-id',
   'x-session-refreshed', // SESSION_REFRESHED_HEADER — set only by the proxy's silent refresh
   // Server-to-server headers the API trusts only with the internal secret — a browser must never be able
@@ -110,6 +111,9 @@ const INTERNAL_REQUEST_HEADERS = [
   'x-client-ua-platform',
   'x-client-ua-mobile',
 ] as const
+
+/** The verified token's clientId, forwarded to the root layout (and the backend, which ignores it). */
+export const USER_CLIENT_ID_HEADER = 'x-user-client-id'
 
 /**
  * Verify a SESSION access token (the `token` cookie). Signature pinned to HS256 (the only algorithm the API signs
@@ -553,6 +557,9 @@ function forwardAuthed(
   headers.set('authorization', `Bearer ${token}`)
   headers.set('x-user-id',   payload.sub as string) // JWT user id is the `sub` claim, not `userId`
   headers.set('x-user-role', role)
+  // ⚠️ PLATFORM-WIDE (owner-approved 2026-12-12) — expected-identity check: the verified token's tenant, for the ROOT
+  // LAYOUT to render as <meta name="session-tenant"> (lib/page-identity-meta.ts). Stripped from client input above.
+  if (typeof payload.clientId === 'string' && payload.clientId !== '') headers.set(USER_CLIENT_ID_HEADER, payload.clientId)
   if (payload.partnerId) headers.set('x-partner-id', payload.partnerId as string)
 
   // Wave 3 — inject the active-outlet selection SOLELY from the httpOnly cookie (the

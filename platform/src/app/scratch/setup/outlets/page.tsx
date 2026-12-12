@@ -48,6 +48,7 @@ import {
   outletIdLabel,
   outletListLabel,
 } from '@/lib/scratch/outlets';
+import { isIdentityChanged } from '@/lib/page-identity';
 
 type NotApplied = { rowNumber: number; outletCode: string; kind?: string; reasons: string[] };
 
@@ -542,6 +543,7 @@ export default function ScratchOutletsPage() {
     const r = await scratchOutletsApi.confirm(campaignId, preview.previewId, file);
     setBusy(null);
     if (!r.ok) {
+      if (isIdentityChanged(r)) return; // identity refusal: the full-screen notice takes over (preview kept)
       setError(r.message);
       // Stale / discarded preview: it can't be confirmed any more — make the admin preview again.
       if (r.status === 409) setPreview(null);

@@ -17,6 +17,7 @@ import { usePartnerIdentity, announceActivePartnerChanged, rememberActiveOutletD
 import { useClientConfig } from '@/lib/platform/client-config-context';
 import { appDisplayName } from '@/lib/platform/app-display-name';
 import { RequireAuth } from '@/components/auth/require-auth';
+import { SessionChangeGate } from '@/components/auth/session-changed-notice';
 import { logout, PORTAL_ROLES } from '@/lib/auth-client';
 
 /* ── Outlet switcher (Wave 3) ───────────────────────────────────────────────────
@@ -104,7 +105,54 @@ export function OutletSwitcher({
 
 /* ── Page ─────────────────────────────────────────────────────────────────────── */
 
+/**
+ * The whole partner shell (outlet / owner names, sidebar, bottom nav, the /partner/me identity read) renders INSIDE
+ * RequireAuth, so no identity is drawn — and no /partner/me read starts — until the signed-in user is stored.
+ * Meanwhile: a neutral header bar + "Loading…" (no names, no nav).
+ */
 export default function PartnerLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <RequireAuth allowedRoles={PORTAL_ROLES.partner} outline={(content) => <PartnerShellLoading>{content}</PartnerShellLoading>}>
+      {/* Another tab of this browser (often a shared phone) signed out / signed in as someone else → a plain notice
+          REPLACES shell + page. */}
+      <SessionChangeGate>
+        <PartnerShell>{children}</PartnerShell>
+      </SessionChangeGate>
+    </RequireAuth>
+  );
+}
+
+/**
+ * Neutral outline while the user is resolved (and around RequireAuth's error card): the same frame as the real shell —
+ * the desktop sidebar column (lg+), the iOS safe-area brand strip and the white header — with no names and no nav.
+ */
+function PartnerShellLoading({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="min-h-screen flex" data-testid="partner-shell-loading">
+      {/* Same width / colour as components/layout/sidebar (hidden below lg, w-60). */}
+      <aside className="hidden lg:flex flex-col w-60 shrink-0 bg-[#1A1A2E]" aria-hidden="true">
+        <div className="px-4 py-5 flex items-center gap-2">
+          <div className="w-8 h-8 rounded-lg bg-white/10" />
+          <div className="h-3 w-24 rounded bg-white/10" />
+        </div>
+      </aside>
+      <div className="flex-1 flex flex-col min-h-screen min-w-0">
+        <header className="sticky top-0 z-30" aria-hidden="true">
+          <div style={{ height: 'env(safe-area-inset-top)', backgroundColor: 'var(--brand-primary)' }} />
+          <div className="bg-white border-b border-gray-200 px-4 py-3 flex items-center gap-3">
+            <div className="w-8 h-8 rounded-lg bg-gray-100" />
+            <div className="h-3 w-32 rounded bg-gray-100" />
+          </div>
+        </header>
+        <main className="flex-1 px-4 py-5 max-w-4xl mx-auto w-full text-gray-700">
+          {children}
+        </main>
+      </div>
+    </div>
+  );
+}
+
+function PartnerShell({ children }: { children: React.ReactNode }) {
   const router       = useRouter();
   const identity     = usePartnerIdentity(); // REAL identity + presence signals (replaces demo persona/track)
   const clientConfig = useClientConfig();
@@ -238,7 +286,7 @@ export default function PartnerLayout({ children }: { children: React.ReactNode 
 
         {/* Main content */}
         <main className="flex-1 pb-24 px-4 py-5 max-w-4xl mx-auto w-full">
-          <RequireAuth allowedRoles={PORTAL_ROLES.partner}>{children}</RequireAuth>
+          {children}
           <SiteFooter />
         </main>
       </div>

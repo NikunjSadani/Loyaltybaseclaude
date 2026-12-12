@@ -47,6 +47,7 @@ import {
 } from '@/lib/scratch/approvals';
 import { ErrorBox, Loading, WithScratchCampaign } from '../_components/scratch-shared';
 import { outletListLabel } from '@/lib/scratch/outlet-id';
+import { isIdentityChanged } from '@/lib/page-identity';
 
 export default function ScratchApprovalsPage() {
   // Audit 2026-12-07 #7: a 403 from ANY approvals call (e.g. head office turned this MIS user's approve right off
@@ -546,6 +547,7 @@ function DecisionDialog({
     sending.current = false;
     setBusy(false);
     if (!r.ok) {
+      if (isIdentityChanged(r)) return; // identity refusal: the full-screen notice takes over — no conflict handling
       // A 409 (already decided / not decidable): close (Approve / Reject must not stay live) and show the reason loudly.
       if (r.status === 409) return onConflict(r.message);
       if (r.status === 403) return onForbidden(r.message);

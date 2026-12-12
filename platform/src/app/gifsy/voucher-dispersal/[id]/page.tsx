@@ -31,6 +31,7 @@ import {
 import { downloadButtonLabel, useDownloadAction } from '@/lib/exports/use-download-action';
 import { DownloadActionStatus } from '@/components/exports/download-action-status';
 import { ConfirmDialog, EditCampaignDialog, ErrorPanel, LoadingBlock, StatusChip, Tile } from '@/components/voucher-dispersal/vd-ui';
+import { isIdentityChanged, SESSION_IDENTITY_CHANGED_MESSAGE } from '@/lib/page-identity';
 
 type DialogState =
   | { kind: 'resend'; row: VdRow }
@@ -238,7 +239,10 @@ export default function VoucherCampaignDetailPage() {
   useEffect(() => { void refresh('load'); }, [refresh]);
 
   const phase = item ? pollPhase(item.campaign, Date.now(), observedCompletedAt.current) : 'off';
-  const polling = phase !== 'off';
+  // Expected-identity check: once a write from this page was refused because the browser is now signed in as someone
+  // else / in another brand, stop every automatic request (poll + nudge) — this page no longer belongs to the session.
+  const [identityStopped, setIdentityStopped] = useState(false);
+  const polling = phase !== 'off' && !identityStopped;
   useEffect(() => {
     if (!polling || hidden) return;
     const t = setTimeout(() => {
@@ -253,14 +257,20 @@ export default function VoucherCampaignDetailPage() {
   // backoff), only while live / settling and visible, never while one is still in flight.
   const nudge = shouldNudgeProcessing(phase);
   useEffect(() => {
-    if (!nudge || hidden || !id || isProcessInFlight(id)) return;
+    if (!nudge || hidden || !id || identityStopped || isProcessInFlight(id)) return;
     void vdApi.process(id, { background: true }).then((res) => { // automatic nudge → background
       if (!mounted.current) return;
+      if (!res.ok && isIdentityChanged(res)) {
+        // A background write never raises the full-screen notice (no loop) — stop nudging/polling and say why here.
+        setIdentityStopped(true);
+        setProcessNote(res.error || SESSION_IDENTITY_CHANGED_MESSAGE);
+        return;
+      }
       processFailures.current = nextProcessFailures(processFailures.current, res);
       if (res.ok) setProcessNote(null);
       else if (processFailures.current >= PROCESS_FAILURES_BEFORE_NOTE) setProcessNote(res.error);
     });
-  }, [nudge, hidden, tick, id]);
+  }, [nudge, hidden, tick, id, identityStopped]);
 
   // ── dialogs ──
   const [dialog, setDialog] = useState<DialogState>(null);

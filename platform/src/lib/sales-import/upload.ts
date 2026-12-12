@@ -10,6 +10,7 @@
  * D-2 B (direct-to-GCS resumable upload) can later replace the transport behind the same `uploadInParts()`.
  */
 import { api, authHeader } from '@/lib/api-client';
+import { isIdentityChanged, isIdentityChangedResponse } from '@/lib/page-identity';
 import {
   SALES_IMPORT_ALLOWED_EXTENSIONS,
   SALES_IMPORT_MAX_FILE_BYTES,
@@ -62,6 +63,19 @@ export class UploadStoppedError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'UploadStoppedError';
+  }
+}
+
+/**
+ * The API refused a request of this upload because the page belongs to a different sign-in / brand (expected-identity
+ * 409). A stop like UploadStoppedError: never retried, and the server is NOT asked about the import with the other
+ * session. The upload store ends it for good (no Resume — the page has to be reloaded); the API sweeps the abandoned
+ * import after 24 h.
+ */
+export class UploadIdentityChangedError extends UploadStoppedError {
+  constructor() {
+    super("This browser's sign-in changed, so the upload stopped");
+    this.name = 'UploadIdentityChangedError';
   }
 }
 
@@ -126,6 +140,7 @@ export async function postPart(importId: string, n: number, blob: Blob, signal?:
   }
   let body: { success?: boolean; data?: SalesImportPartResult; error?: string } | null = null;
   try { body = await res.json(); } catch { body = null; }
+  if (isIdentityChangedResponse(res)) throw new UploadIdentityChangedError();
   if (!res.ok || !body || body.success === false) {
     throw new SalesImportHttpError(body?.error ?? `Part ${n + 1} failed (HTTP ${res.status})`, res.status);
   }
@@ -218,6 +233,7 @@ export async function continueUpload(
   opts.guard?.();
   const done = await api.post<SalesImportSummary>(`${importPath(importId)}/complete`, {});
   if (!done.success) {
+    if (isIdentityChanged(done)) throw new UploadIdentityChangedError(); // never read the status with the other session
     const kind = classifyUploadStatus(await readImportStatus(importId));
     if (kind === 'completed') return importId; // /complete went through; only its answer was lost
     if (kind === 'gone') throw new UploadGoneError();
@@ -233,7 +249,10 @@ export async function uploadInParts(file: File, opts: UploadInPartsOptions): Pro
     filename: file.name,
     sizeBytes: file.size,
   });
-  if (!init.success) throw new SalesImportHttpError(init.error, init.status);
+  if (!init.success) {
+    if (isIdentityChanged(init)) throw new UploadIdentityChangedError();
+    throw new SalesImportHttpError(init.error, init.status);
+  }
   const { importId, partSize, partCount } = init.data;
   const session: UploadSession = { importId, partSize, partCount, confirmed: new Set() };
   opts.onCreated?.(importId, session);

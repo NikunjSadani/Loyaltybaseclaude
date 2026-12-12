@@ -20,6 +20,7 @@ import {
   reapplyChanges, trackerSummary,
   type AddPlan, type ListName, type Lists, type RemovePlan, type TrackerSaveResult, type TrackerView,
 } from '@/lib/payout-tracker-recipients';
+import { isIdentityChanged } from '@/lib/page-identity';
 
 export const UNSAVED_TRACKER_MESSAGE = 'You have unsaved changes to the daily payout-tracker email recipients. Leave without saving?';
 
@@ -380,6 +381,7 @@ export function PayoutTrackerRecipientsSection({
     savingRef.current = false;
     setSaving(false);
     if (res.success) { hydrate(res.data); setSaved(res.data); return; }
+    if (isIdentityChanged(res)) return; // identity refusal: the full-screen notice takes over (edits kept)
     if (res.status === 409) { setStale(true); return; }
     setSaveError(res.error);
   };

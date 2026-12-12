@@ -14,6 +14,7 @@ import { IdentityThrottlerGuard } from './common/guards/identity-throttler.guard
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 import { RolesGuard } from './common/guards/roles.guard';
 import { TenantGuard } from './common/guards/tenant.guard';
+import { ExpectedIdentityGuard } from './common/guards/expected-identity.guard';
 import { PermissionGuard } from './common/guards/permission.guard';
 import { ScratchOnlyGuard } from './scratch/scratch-only/scratch-only.guard';
 import { ScratchOnlyModule } from './scratch/scratch-only/scratch-only.module';
@@ -28,8 +29,14 @@ describe('AppModule global guard wiring', () => {
   const providers = (Reflect.getMetadata('providers', AppModule) ?? []) as Array<{ provide?: unknown; useClass?: unknown }>;
   const guards = providers.filter((p) => p && typeof p === 'object' && p.provide === APP_GUARD).map((p) => p.useClass);
 
-  it('APP_GUARD order is Throttler → Jwt → Roles → Tenant → ScratchOnly → Permission', () => {
-    expect(guards).toEqual([IdentityThrottlerGuard, JwtAuthGuard, RolesGuard, TenantGuard, ScratchOnlyGuard, PermissionGuard]);
+  it('APP_GUARD order is Throttler → Jwt → ExpectedIdentity → Roles → Tenant → ScratchOnly → Permission', () => {
+    expect(guards).toEqual([IdentityThrottlerGuard, JwtAuthGuard, ExpectedIdentityGuard, RolesGuard, TenantGuard, ScratchOnlyGuard, PermissionGuard]);
+  });
+
+  it('ExpectedIdentityGuard runs right after JwtAuthGuard (req.user set) and before RolesGuard (409 before a misleading 403)', () => {
+    expect(guards.indexOf(ExpectedIdentityGuard)).toBe(guards.indexOf(JwtAuthGuard) + 1);
+    expect(guards.indexOf(ExpectedIdentityGuard)).toBeLessThan(guards.indexOf(RolesGuard));
+    expect(guards.filter((g) => g === ExpectedIdentityGuard)).toHaveLength(1);
   });
 
   it('ScratchOnlyGuard runs after TenantGuard (and after JwtAuthGuard)', () => {

@@ -132,6 +132,24 @@ describe('SessionExpiryGuard — refresh outcomes', () => {
     expect(target.searchParams.get('next')).toBe('/admin/users');
   });
 
+  it('DEAD marks this tab as LEAVING before clearing the user (no "signed out in another tab" notice on the way out)', async () => {
+    const leaving = await import('@/lib/session-leaving');
+    expect(leaving.isSessionLeaving()).toBe(false);
+    mountWith({ refresh: [401], api: [401] });
+    await window.fetch('/api/wallet/me');
+    expect(leaving.isSessionLeaving()).toBe(true);
+    expect(assign).toHaveBeenCalledTimes(1);
+  });
+
+  it('DEAD also removes the outlet selection (activePartnerKey) with the user', async () => {
+    window.localStorage.setItem('user', JSON.stringify({ id: 'p1', role: 'WHOLESALER' }));
+    window.localStorage.setItem('activePartnerKey', 'p-sib');
+    mountWith({ refresh: [401], api: [401] });
+    await window.fetch('/api/wallet/me');
+    expect(window.localStorage.getItem('user')).toBeNull();
+    expect(window.localStorage.getItem('activePartnerKey')).toBeNull();
+  });
+
   it.each([503, 'network' as const, 'timeout' as const])(
     'UNAVAILABLE (%s) → caller gets a TYPED transient 503 "Connection problem" (not the raw 401), NO redirect, NO reload, banner with Retry',
     async (r) => {

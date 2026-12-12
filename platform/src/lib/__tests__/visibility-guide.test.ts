@@ -212,3 +212,10 @@ describe('pure helpers', () => {
     expect(out.has('d')).toBe(false);
   });
 });
+
+describe('isGuideConflict — expected-identity refusal is not a guide conflict', () => {
+  it('a 409 SESSION_IDENTITY_CHANGED (another sign-in) is NOT "someone else saved first"', () => {
+    expect(isGuideConflict({ success: false, error: 'x', status: 409, identityChanged: true, code: 'SESSION_IDENTITY_CHANGED' })).toBe(false);
+    expect(isGuideConflict({ success: false, error: 'x', status: 409 })).toBe(true);
+  });
+});

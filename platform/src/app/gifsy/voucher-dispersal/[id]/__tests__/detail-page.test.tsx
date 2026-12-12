@@ -24,6 +24,7 @@ vi.mock('next/link', () => ({
 vi.mock('@/lib/download', () => ({ downloadBlob: vi.fn() }));
 
 import DetailPage from '../page';
+import { __resetPageIdentityForTests } from '@/lib/page-identity';
 
 const BASE = '/api/admin/voucher-dispersal/campaigns/c1';
 const ok = (data: unknown) => ({ ok: true, status: 200, json: () => Promise.resolve({ success: true, data }) });
@@ -81,7 +82,7 @@ beforeEach(() => {
   processResponse = ok({ pass: {}, ...campaign('PROCESSING') });
   installFetch();
 });
-afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.clearAllMocks(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.clearAllMocks(); __resetPageIdentityForTests(); });
 
 describe('Voucher campaign detail', () => {
   it('shows tiles, every failure / pending with its reason, masked codes, timestamps', async () => {
@@ -384,6 +385,22 @@ describe('Voucher campaign detail — polling', () => {
     expect(processCalls()).toBe(2);
     // Settle it: the single-flight slot is shared per tab (module state) — never leak it into the next test.
     await act(async () => { releaseProcess(); });
+  });
+
+  it('/process refused for IDENTITY (another sign-in) → the nudge AND the poll stop for good, and the note says why', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    campaignQueue = [ok(campaign('PROCESSING'))];
+    // A BACKGROUND request: the fetch patch neither marks the page nor raises the notice — the nudge recognises the
+    // refusal by the API's fixed sentence (status 409).
+    processResponse = () => Promise.resolve(fail(409, 'This page belongs to a different sign-in. Reload the page to continue.'));
+    render(<DetailPage />);
+    await flush();
+    expect(processCalls()).toBe(1);
+    const polls = campaignCalls();
+    await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+    expect(processCalls()).toBe(1);
+    expect(campaignCalls()).toBe(polls);
+    expect(screen.getByTestId('vd-process-note')).toHaveTextContent('different sign-in');
   });
 
   it('/process: 4xx is ignored quietly; repeated 5xx shows a non-blocking note; success clears it', async () => {

@@ -12,10 +12,26 @@
 ─────────────────────────────────────────────────────────────────────────────── */
 
 import { BACKGROUND_HEADER, CLIENT_MEDIUM_HEADER, detectClientMedium } from '@/lib/client-medium';
+import {
+  SESSION_IDENTITY_CHANGED_CODE,
+  SESSION_IDENTITY_CHANGED_MESSAGE,
+  isIdentityChangedResponse,
+} from '@/lib/page-identity';
 
 export type ApiResponse<T> =
   | { success: true; data: T }
-  | { success: false; error: string; status?: number };
+  | {
+      success: false;
+      error: string;
+      status?: number;
+      /**
+       * Expected-identity check: the API refused this write because the page belongs to a different sign-in /
+       * brand / outlet (409 SESSION_IDENTITY_CHANGED). NOT a business conflict — a page must do nothing of its own
+       * (check `isIdentityChanged(res)` from lib/page-identity first); the shells' full-screen notice takes over.
+       */
+      identityChanged?: true;
+      code?: typeof SESSION_IDENTITY_CHANGED_CODE;
+    };
 
 /**
  * AF-6: auth is the httpOnly `token` cookie, which same-origin fetches send
@@ -93,6 +109,16 @@ async function request<T>(url: string, init: RequestInit = {}, opts: ApiRequestO
           body = null;
         }
       }
+    }
+    // Expected-identity refusal: a distinct result (flag + code), never a page's own conflict.
+    if (isIdentityChangedResponse(res)) {
+      return {
+        success: false,
+        error: body?.error ?? SESSION_IDENTITY_CHANGED_MESSAGE,
+        status: 409,
+        identityChanged: true,
+        code: SESSION_IDENTITY_CHANGED_CODE,
+      };
     }
     if (!res.ok) {
       // RBAC Option-X P6: a 403 with no explicit body error gets a clear default

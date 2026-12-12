@@ -13,6 +13,7 @@ import {
   hasTeamView,
 } from '@/lib/sales-role';
 import { RequireAuth } from '@/components/auth/require-auth';
+import { SessionChangeGate } from '@/components/auth/session-changed-notice';
 import { PORTAL_ROLES, getStoredUser } from '@/lib/auth-client';
 import {
   useScratchLanding,
@@ -43,10 +44,49 @@ const SESSION_PREFETCH = ['/sales/profile', '/sales/tasks'] as const;
 
 // Notifications hidden until P7 notification worker (#21)
 
+/**
+ * The whole sales shell (header name / employee ID, role-based bottom nav, the landing check) renders INSIDE
+ * RequireAuth, so nothing identity- or role-dependent is drawn — and no /api/sales/me or landing read starts — until
+ * the signed-in user is stored. Meanwhile: a neutral header bar + "Loading…" (no name, no nav).
+ */
 export default function SalesLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <RequireAuth allowedRoles={PORTAL_ROLES.sales} outline={(content) => <SalesShellLoading>{content}</SalesShellLoading>}>
+      {/* Another tab of this browser signed out / signed in as someone else → a plain notice REPLACES shell + page
+          (no stale name, role nav, features or landing state can survive). */}
+      <SessionChangeGate>
+        <SalesShell>{children}</SalesShell>
+      </SessionChangeGate>
+    </RequireAuth>
+  );
+}
+
+/** Neutral outline while the user is resolved: the navy header bar with no name and no nav. */
+function SalesShellLoading({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="min-h-screen flex flex-col bg-gray-50" data-testid="sales-shell-loading">
+      <header
+        className="sticky top-0 z-30 bg-[#1A1A2E] px-4 pb-3"
+        style={{ paddingTop: 'calc(env(safe-area-inset-top) + 0.75rem)' }}
+        aria-hidden="true"
+      >
+        <div className="flex items-center gap-3">
+          <div className="w-8 h-8 rounded-lg bg-white/10" />
+          <div className="h-3 w-28 rounded bg-white/10" />
+        </div>
+      </header>
+      <main className="flex-1 px-4 py-5 text-gray-700">
+        {children}
+      </main>
+    </div>
+  );
+}
+
+function SalesShell({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const clientConfig = useClientConfig();
-  const [role, setRoleState] = useState<SalesRole>('SO');
+  // Client-only (this shell mounts inside RequireAuth, after the user is stored) → the real role on the FIRST render.
+  const [role, setRoleState] = useState<SalesRole>(() => getRole());
   // REAL identity from the backend sales record (name + employee ID) — the demo
   // personas and role switcher have been retired.
   const [userName, setUserName] = useState('');
@@ -143,18 +183,16 @@ export default function SalesLayout({ children }: { children: React.ReactNode })
 
       {/* Main content */}
       <main className="flex-1 pb-20 px-4 py-5">
-        <RequireAuth allowedRoles={PORTAL_ROLES.sales}>
-          {landing.status === 'failed' ? (
-            <ScratchLandingFailed onRetry={landing.retry} detail={landing.error} />
-          ) : landing.status === 'pending' ? (
-            /* Lane B #3: no page until the landing check answers (no loyalty flash for a scratch-only user). */
-            <ScratchLandingPending />
-          ) : landing.redirectToScratch ? (
-            <ScratchRedirecting />
-          ) : (
-            <SalesFeaturesContext.Provider value={features}>{children}</SalesFeaturesContext.Provider>
-          )}
-        </RequireAuth>
+        {landing.status === 'failed' ? (
+          <ScratchLandingFailed onRetry={landing.retry} detail={landing.error} />
+        ) : landing.status === 'pending' ? (
+          /* Lane B #3: no page until the landing check answers (no loyalty flash for a scratch-only user). */
+          <ScratchLandingPending />
+        ) : landing.redirectToScratch ? (
+          <ScratchRedirecting />
+        ) : (
+          <SalesFeaturesContext.Provider value={features}>{children}</SalesFeaturesContext.Provider>
+        )}
         <SiteFooter />
       </main>
 

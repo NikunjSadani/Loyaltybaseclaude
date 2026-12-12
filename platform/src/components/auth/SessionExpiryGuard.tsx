@@ -2,6 +2,16 @@
 
 import { useEffect, useState } from 'react';
 import { loginUrlWithNext } from '@/lib/return-to';
+import { refreshSessionShared, __resetSessionRefreshForTests, type RefreshOutcome } from '@/lib/session-refresh';
+import { installPageIdentityFetch } from '@/lib/page-identity-fetch';
+import { markSessionLeaving } from '@/lib/session-leaving';
+import { ACTIVE_PARTNER_KEY } from '@/lib/partner-identity';
+
+// ⚠️ PLATFORM-WIDE (owner-approved 2026-12-12) — expected-identity check. Installed at MODULE EVALUATION (page load,
+// before any page effect fires a request): every write carries the identity the document was rendered for (the root
+// layout's server-rendered <meta> tags — lib/page-identity.ts, lib/page-identity-fetch.ts). The 409 is shown by each
+// portal shell's SessionChangeGate (components/auth/session-changed-notice.tsx).
+if (typeof window !== 'undefined') installPageIdentityFetch();
 
 /**
  * Pure decision: is this API response a SESSION expiry the guard should handle (refresh, maybe login)?
@@ -72,25 +82,16 @@ function extractUrl(input: RequestInfo | URL): string {
 //  - Any successful /api response proves the session works → banner cleared, retries cancelled.
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 
-export const SESSION_REFRESH_PATH = '/auth/session-refresh';
+// The refresh exchange itself (POST, Web Lock, cross-tab stamp, timeout) lives in lib/session-refresh.ts — shared with
+// RequireAuth so both run ONE coordinated exchange. Re-exported here so existing imports keep working.
+export { SESSION_REFRESH_PATH, REFRESH_EXCHANGE_TIMEOUT_MS, CROSS_TAB_FRESH_MS, timeoutSignal } from '@/lib/session-refresh';
 /** Backoff before each automatic refresh retry while transient (ms); the last value repeats forever. */
 export const RECONNECT_BACKOFF_MS = [2_000, 4_000, 8_000, 16_000, 30_000, 60_000];
-/**
- * Per-attempt timeout for the refresh exchange (H4 / H-A b). It must cover the WHOLE path — browser → route
- * handler → API (the Next→API leg gives up at 5 s, and the API never commits later than 4 s after it received
- * the call) — with margin, so the browser never gives up on a rotation that is still able to commit.
- */
-export const REFRESH_EXCHANGE_TIMEOUT_MS = 10_000;
 /** Body of the typed TRANSIENT error handed to callers instead of the raw 401 (session alive, unreachable). */
 export const CONNECTION_PROBLEM_MESSAGE = 'Connection problem — please retry.';
 const RECONNECT_SINCE_KEY = 'gifsy:reconnect-since'; // set by the proxy's Reconnecting page
-/** Another tab's refresh newer than this is reused instead of refreshing again (M4). */
-export const CROSS_TAB_FRESH_MS = 5_000;
-const CROSS_TAB_KEY = 'gifsy:session-refreshed-at';
 const RECONNECT_PAGE_KEY = 'gifsy:reconnect-attempt'; // set by the proxy's Reconnecting page
-const LOCK_NAME = 'gifsy-session-refresh';
-
-type Outcome = 'ok' | 'dead' | 'unavailable' | 'error';
+type Outcome = RefreshOutcome;
 export type BannerState = null | { kind: 'offline' } | { kind: 'unavailable' } | { kind: 'error' };
 
 // Module-level state: install the fetch patch once per app session; redirect at most once.
@@ -108,26 +109,8 @@ function setBanner(next: BannerState) {
   bannerListener?.(next);
 }
 
-function safeStorage(kind: 'local' | 'session'): Storage | null {
-  try {
-    return kind === 'local' ? window.localStorage : window.sessionStorage;
-  } catch {
-    return null;
-  }
-}
-
 function isOffline(): boolean {
   return typeof navigator !== 'undefined' && navigator.onLine === false;
-}
-
-/** M-3 — AbortSignal.timeout is missing on older Safari: fall back to an AbortController + timer. */
-export function timeoutSignal(ms: number): AbortSignal | undefined {
-  const AS = typeof AbortSignal !== 'undefined' ? (AbortSignal as unknown as { timeout?: (ms: number) => AbortSignal }) : undefined;
-  if (AS && typeof AS.timeout === 'function') return AS.timeout(ms);
-  if (typeof AbortController === 'undefined') return undefined;
-  const controller = new AbortController();
-  setTimeout(() => controller.abort(), ms);
-  return controller.signal;
 }
 
 /**
@@ -142,40 +125,11 @@ function transientResponse(): Response {
   });
 }
 
-/** One refresh exchange against the route handler (bounded by REFRESH_EXCHANGE_TIMEOUT_MS). */
-async function exchangeOnce(): Promise<Outcome> {
-  // M4 — another tab refreshed moments ago: the cookie jar is shared, nothing to do.
-  const stamp = Number(safeStorage('local')?.getItem(CROSS_TAB_KEY) ?? 0);
-  if (stamp && Date.now() - stamp < CROSS_TAB_FRESH_MS) return 'ok';
-  try {
-    const res = await originalFetch!(SESSION_REFRESH_PATH, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'x-session-refresh': '1' },
-      signal: timeoutSignal(REFRESH_EXCHANGE_TIMEOUT_MS),
-    });
-    if (res.status === 200) {
-      try {
-        safeStorage('local')?.setItem(CROSS_TAB_KEY, String(Date.now()));
-      } catch {
-        /* storage full / blocked — the lock still serialises */
-      }
-      return 'ok';
-    }
-    if (res.status === 401) return 'dead';
-    return res.status === 503 ? 'unavailable' : 'error';
-  } catch {
-    return 'unavailable'; // network failure / timeout — never proof the session is gone
-  }
-}
-
 /** Single-flight per tab; serialised across tabs with a Web Lock when available (M4). */
 function refreshOnce(): Promise<Outcome> {
   if (!refreshing) {
-    const locks = typeof navigator !== 'undefined' ? (navigator as Navigator & { locks?: LockManager }).locks : undefined;
-    const run = locks?.request ? locks.request(LOCK_NAME, () => exchangeOnce()) : exchangeOnce();
-    refreshing = Promise.resolve(run as Promise<Outcome>)
-      .catch(() => 'unavailable' as const)
+    // The exchange is shared with RequireAuth (lib/session-refresh): one in flight per tab, serialised across tabs.
+    refreshing = refreshSessionShared(originalFetch ?? window.fetch.bind(window))
       .then((outcome) => {
         // The outcome is handled ONCE here, however many callers were waiting on it.
         if (outcome === 'ok') onRecovered();
@@ -230,9 +184,11 @@ function onDead() {
   clearRetry();
   if (redirecting) return;
   redirecting = true;
+  markSessionLeaving(); // this tab's OWN sign-out — not "signed out in another tab" (lib/session-user-change)
   try {
     localStorage.removeItem('token');
     localStorage.removeItem('user');
+    localStorage.removeItem(ACTIVE_PARTNER_KEY); // the outlet selection belongs to the session that just ended
   } catch {
     /* storage blocked — proceed to login anyway */
   }
@@ -262,6 +218,7 @@ export function __resetSessionGuardForTests() {
   redirecting = false;
   originalFetch = null;
   refreshing = null;
+  __resetSessionRefreshForTests();
   banner = null;
   attempt = 0;
   clearRetry();
@@ -350,31 +307,35 @@ export default function SessionExpiryGuard() {
     // session, and restoring could race with in-flight requests.
   }, []);
 
-  if (!shown) return null;
-  const message =
-    shown.kind === 'offline'
+  const message = !shown
+    ? null
+    : shown.kind === 'offline'
       ? 'You are offline. You are still signed in — we will reconnect when you are back online.'
       : shown.kind === 'error'
         ? 'Something went wrong while keeping you signed in. You are still signed in.'
         : 'Connection to the server was interrupted. Reconnecting…';
   return (
-    <div
-      role="status"
-      aria-live="polite"
-      data-testid="session-reconnect-banner"
-      style={{
-        // TOP of the screen (below the safe area) so it never covers bottom navigation or a submit bar.
-        position: 'fixed', left: 16, right: 16, top: 'calc(env(safe-area-inset-top, 0px) + 8px)', zIndex: 1000,
-        maxWidth: 560, margin: '0 auto',
-        display: 'flex', gap: 12, alignItems: 'center', justifyContent: 'space-between',
-        padding: '10px 14px', borderRadius: 8, background: '#1f2937', color: '#fff', fontSize: 14,
-        boxShadow: '0 4px 12px rgba(0,0,0,0.2)',
-      }}
-    >
-      <span>{message}</span>
-      <button type="button" onClick={retrySessionNow} style={{ color: '#fff', textDecoration: 'underline', whiteSpace: 'nowrap' }}>
-        Retry now
-      </button>
-    </div>
+    <>
+      {message !== null && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="session-reconnect-banner"
+          style={{
+            // TOP of the screen (below the safe area) so it never covers bottom navigation or a submit bar.
+            position: 'fixed', left: 16, right: 16, top: 'calc(env(safe-area-inset-top, 0px) + 8px)', zIndex: 1000,
+            maxWidth: 560, margin: '0 auto',
+            display: 'flex', gap: 12, alignItems: 'center', justifyContent: 'space-between',
+            padding: '10px 14px', borderRadius: 8, background: '#1f2937', color: '#fff', fontSize: 14,
+            boxShadow: '0 4px 12px rgba(0,0,0,0.2)',
+          }}
+        >
+          <span>{message}</span>
+          <button type="button" onClick={retrySessionNow} style={{ color: '#fff', textDecoration: 'underline', whiteSpace: 'nowrap' }}>
+            Retry now
+          </button>
+        </div>
+      )}
+    </>
   );
 }

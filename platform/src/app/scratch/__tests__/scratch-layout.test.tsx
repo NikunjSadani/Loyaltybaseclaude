@@ -28,9 +28,11 @@ const apiGet = vi.fn();
 vi.mock('@/lib/api-client', () => ({ api: { get: (...a: unknown[]) => apiGet(...a) } }));
 const roleRef = { current: 'SALES_SO' };
 const allowedRolesSeen: string[][] = [];
+const outlineSeen: { current: ((c: React.ReactNode) => React.ReactNode) | undefined } = { current: undefined };
 vi.mock('@/components/auth/require-auth', () => ({
-  RequireAuth: ({ children, allowedRoles }: { children: React.ReactNode; allowedRoles?: string[] }) => {
+  RequireAuth: ({ children, allowedRoles, outline }: { children: React.ReactNode; allowedRoles?: string[]; outline?: (c: React.ReactNode) => React.ReactNode }) => {
     allowedRolesSeen.push(allowedRoles ?? []);
+    outlineSeen.current = outline;
     return <>{children}</>;
   },
 }));
@@ -391,5 +393,31 @@ describe('/scratch layout', () => {
     expect(new URLSearchParams(window.location.search).get('c')).toBe('b');
     expect(localStorage.getItem('scratch.portal.campaign')).toBe('b');
     expect(screen.getByRole('button', { name: 'Holi' })).toHaveAttribute('aria-pressed', 'true');
+  });
+});
+
+describe('/scratch layout — R5: another tab of this browser signs in as someone else', () => {
+  it('the notice REPLACES the shell + page (names the new user; "Continue as" reloads)', async () => {
+    render(page());
+    await flush();
+    expect(screen.getByTestId('page')).toBeInTheDocument();
+    act(() => {
+      roleRef.current = 'CLIENT_ADMIN'; // the stored user is now a different sign-in
+      window.dispatchEvent(new StorageEvent('storage', { key: 'user' }));
+    });
+    expect(screen.getByRole('heading', { name: 'Someone else is signed in' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Continue as Asha Rao' })).toBeInTheDocument();
+    expect(screen.queryByTestId('page')).not.toBeInTheDocument();
+  });
+});
+
+describe('/scratch layout — R6 #7: RequireAuth gets a neutral outline', () => {
+  it('the outline wraps the status with no name, role or menu', async () => {
+    render(page());
+    await flush();
+    expect(typeof outlineSeen.current).toBe('function');
+    const { container } = render(<>{outlineSeen.current!(<p>checking</p>)}</>);
+    expect(container.querySelector('[data-testid="scratch-shell-loading"]')).not.toBeNull();
+    expect(container.textContent).toBe('checking');
   });
 });

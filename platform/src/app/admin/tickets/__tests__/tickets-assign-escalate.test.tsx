@@ -739,6 +739,22 @@ describe('round 3', () => {
     expect(within(dialog).getByLabelText('Reply')).toHaveValue('my long reply');
   });
 
+  it('identity 409 (another sign-in) → no automatic reload, no "changed by someone else", typed text kept', async () => {
+    routeGet({ list: [baseTicket()] });
+    postMock.mockResolvedValue({ success: false, error: 'This page belongs to a different sign-in. Reload the page to continue.', status: 409, identityChanged: true, code: 'SESSION_IDENTITY_CHANGED' });
+    render(<AdminTicketsPage />);
+    await openFirstTicket();
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText('Reply'), { target: { value: 'my long reply' } });
+    const before = getMock.mock.calls.filter(([u]) => u === '/api/tickets/t1').length;
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Send' }));
+    await waitFor(() => expect(postMock).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 50));
+    expect(within(dialog).queryByText(/changed by someone else/)).toBeNull();
+    expect(getMock.mock.calls.filter(([u]) => u === '/api/tickets/t1').length).toBe(before);
+    expect(within(dialog).getByLabelText('Reply')).toHaveValue('my long reply');
+  });
+
   it('assignee load failure shows the failure + Retry (not "no users")', async () => {
     let failAssignees = true;
     routeGet({ list: [baseTicket()] });

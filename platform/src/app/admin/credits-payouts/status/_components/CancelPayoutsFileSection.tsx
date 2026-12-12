@@ -18,6 +18,7 @@ import {
   apiJson, blockedFromDetails, CANCEL_REASON_MAX, inr, plural,
   type CancelRow, type CancelTotals, type InvoiceToVoid,
 } from './payout-cancel-shared';
+import { isIdentityChanged } from '@/lib/page-identity';
 
 type FileOkRow = CancelRow & { rowNum: number; reason: string };
 interface FileBlockedRow { rowNum: number; entryId: string; outletId: string; reason: string; code: string }
@@ -183,6 +184,7 @@ export default function CancelPayoutsFileSection({ batchId, batchCode, fieldId, 
       onApplied?.();
       return;
     }
+    if (isIdentityChanged(r)) return; // identity refusal: nothing cancelled; the full-screen notice takes over
     const blocked = blockedFromDetails<FileBlockedRow>(r.details);
     const drift = driftFromDetails(r.details);
     if (r.status === 409 || blocked || drift) {

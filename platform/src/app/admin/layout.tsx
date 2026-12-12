@@ -51,6 +51,7 @@ import { useTodayLabel } from '@/lib/use-today-label';
 import { useAdminSession, adminRoleLabel } from '@/lib/admin-session';
 import { useOffPortalNavVisible } from '@/lib/off-portal-payments';
 import { RequireAuth } from '@/components/auth/require-auth';
+import { SessionChangeGate } from '@/components/auth/session-changed-notice';
 import { logout, PORTAL_ROLES, getStoredUser } from '@/lib/auth-client';
 import { useAssumedContext } from '@/lib/use-assumed-context';
 import { OperatorBanner } from '@/components/operator/operator-banner';
@@ -254,7 +255,56 @@ const ALL_NAV_ITEMS = [
   { href: '/admin/settings', label: 'Settings',         icon: Settings,      featureFlag: null },
 ];
 
+/**
+ * Admin portal shell. The WHOLE shell (sidebar, header, role-gated nav, feature/landing reads) renders inside
+ * RequireAuth — like the scratch portal — so nothing is drawn, and no role-dependent read starts, until the REAL
+ * signed-in user is STORED. A bookmarked /admin page opened in a fresh browser (live cookie, empty storage) shows a
+ * neutral shell outline while RequireAuth resolves the user via GET /api/auth/me, stores it and reloads the page —
+ * never a placeholder or demo identity in the header (owner-approved platform-wide fix, 2026-12-10).
+ */
 export default function AdminLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <RequireAuth allowedRoles={PORTAL_ROLES.admin} outline={(content) => <AdminShellLoading>{content}</AdminShellLoading>}>
+      {/* Another tab of this browser signed out / signed in as someone else → a plain notice REPLACES shell + page. */}
+      <SessionChangeGate>
+        <AdminShell>{children}</AdminShell>
+      </SessionChangeGate>
+    </RequireAuth>
+  );
+}
+
+/**
+ * Neutral shell OUTLINE while the signed-in user is being resolved (and around RequireAuth's error card) — same frame
+ * as the real shell (dark sidebar, white header) so a hard load doesn't flash a blank page, but no name, no role, no
+ * menu items. (The scratch-only admin page has no sidebar, but that needs the user's role + tenant flags — unknown
+ * here — so the outline always draws it.)
+ */
+function AdminShellLoading({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="flex h-screen bg-gray-50 overflow-hidden" data-testid="admin-shell-loading">
+      {/* Below md the outline drops its sidebar so the status / error card fits a 360 px screen. */}
+      <aside className="hidden md:block w-64 flex-shrink-0 bg-[#1A1A2E] print:hidden" aria-hidden="true">
+        <div className="flex items-center gap-2 px-4 py-4 border-b border-slate-700">
+          <div className="w-8 h-8 rounded-lg bg-slate-700/60" />
+          <div className="h-3 w-24 rounded bg-slate-700/60" />
+        </div>
+        <div className="px-4 py-3 space-y-3">
+          {[0, 1, 2, 3, 4, 5].map((i) => (
+            <div key={i} className="h-3 rounded bg-slate-700/40" />
+          ))}
+        </div>
+      </aside>
+      <div className="flex-1 flex flex-col min-w-0">
+        <header className="bg-white border-b border-gray-200 px-6 py-3 h-[61px] flex items-center print:hidden" aria-hidden="true">
+          <div className="h-4 w-40 rounded bg-gray-100" />
+        </header>
+        <main className="flex-1 overflow-y-auto p-4 sm:p-6 text-gray-700">{children}</main>
+      </div>
+    </div>
+  );
+}
+
+function AdminShell({ children }: { children: React.ReactNode }) {
   const pathname     = usePathname();
   const router       = useRouter();
   const clientConfig = useClientConfig();
@@ -625,25 +675,23 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
               </button>
             </div>
           )}
-          <RequireAuth allowedRoles={PORTAL_ROLES.admin}>
-            {landing.status === 'failed' ? (
-              <ScratchLandingFailed onRetry={landing.retry} detail={landing.error} />
-            ) : landing.status === 'pending' ? (
-              /* Lane B #3: no page until the landing check answers (no loyalty flash for a scratch-only user). */
-              <ScratchLandingPending />
-            ) : mustRedirectToScratch ? (
-              <ScratchRedirecting />
-            ) : (
-              /* RBAC Option-X P6: a GIFSY_STAFF landing on a route their role lacks sees a
-                 clear AccessDenied message instead of a raw 403. INERT for every other role. */
-              <>
-                {(scratchOnlyPage || mixedBackLink) && <BackToScratchCards />}
-                <ScratchOnlyAdminPageContext.Provider value={!!scratchOnlyPage}>
-                  <AdminRouteGuard>{children}</AdminRouteGuard>
-                </ScratchOnlyAdminPageContext.Provider>
-              </>
-            )}
-          </RequireAuth>
+          {landing.status === 'failed' ? (
+            <ScratchLandingFailed onRetry={landing.retry} detail={landing.error} />
+          ) : landing.status === 'pending' ? (
+            /* Lane B #3: no page until the landing check answers (no loyalty flash for a scratch-only user). */
+            <ScratchLandingPending />
+          ) : mustRedirectToScratch ? (
+            <ScratchRedirecting />
+          ) : (
+            /* RBAC Option-X P6: a GIFSY_STAFF landing on a route their role lacks sees a
+               clear AccessDenied message instead of a raw 403. INERT for every other role. */
+            <>
+              {(scratchOnlyPage || mixedBackLink) && <BackToScratchCards />}
+              <ScratchOnlyAdminPageContext.Provider value={!!scratchOnlyPage}>
+                <AdminRouteGuard>{children}</AdminRouteGuard>
+              </ScratchOnlyAdminPageContext.Provider>
+            </>
+          )}
           <SiteFooter />
         </main>
       </div>

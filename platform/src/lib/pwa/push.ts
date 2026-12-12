@@ -142,7 +142,9 @@ export async function unsubscribeFromPush(): Promise<void> {
     try {
       await fetch('/api/push/unsubscribe', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        // Automatic tear-down (part of logout, not an action of its own) → X-Background: 1. It still carries the
+        // page's expected identity, but an identity 409 on it never raises the full-screen notice mid-logout.
+        headers: { 'Content-Type': 'application/json', [BACKGROUND_HEADER]: '1' },
         body: JSON.stringify({ endpoint }),
       });
     } catch {

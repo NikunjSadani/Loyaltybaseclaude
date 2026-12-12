@@ -82,6 +82,7 @@ import {
 } from '@/lib/scratch/payments';
 import { ErrorBox, Loading, WithScratchCampaign } from '../_components/scratch-shared';
 import { outletIdLabel } from '@/lib/scratch/outlet-id';
+import { isIdentityChanged } from '@/lib/page-identity';
 
 const XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 const n = (x: number) => x.toLocaleString('en-IN');
@@ -521,6 +522,11 @@ function ImportSection({
     setImp({ step: 'applying', file: imp.file, preview: imp.preview });
     const r = await scratchPaymentsApi.confirm(campaignId, imp.file, imp.preview.fileSha256);
     if (!r.ok) {
+      if (isIdentityChanged(r)) {
+        // Identity refusal: nothing was applied; put the preview back and let the full-screen notice take over.
+        setImp({ step: 'preview', file: imp.file, preview: imp.preview });
+        return;
+      }
       if (r.message === CONFIRM_CUT_MESSAGE) {
         // We can't tell whether it was queued: start again from the upload; a running apply re-attaches from the overview.
         setImp({ step: 'idle' });
