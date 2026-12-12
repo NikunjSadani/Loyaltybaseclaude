@@ -168,10 +168,78 @@ describe('SignaturePad — Pointer Events input', () => {
     expect(handle.current!.isEmpty()).toBe(false);
   });
 
+  it('pen: the eraser (button 5 / buttons bit 32) and barrel button never draw; the tip does', () => {
+    const { canvas, onInked } = mount();
+    pointer(canvas, 'pointerdown', { pointerType: 'pen', button: 5, buttons: 32, clientX: 5, clientY: 5 });
+    pointer(canvas, 'pointermove', { pointerType: 'pen', buttons: 32, clientX: 30, clientY: 30 });
+    pointer(canvas, 'pointerup', { pointerType: 'pen' });
+    pointer(canvas, 'pointerdown', { pointerType: 'pen', button: 0, buttons: 32, clientX: 5, clientY: 5 });
+    pointer(canvas, 'pointerup', { pointerType: 'pen' });
+    pointer(canvas, 'pointerdown', { pointerType: 'pen', button: 2, buttons: 2, clientX: 5, clientY: 5 });
+    pointer(canvas, 'pointermove', { pointerType: 'pen', buttons: 2, clientX: 30, clientY: 30 });
+    pointer(canvas, 'pointerup', { pointerType: 'pen' });
+    expect(ctxStub.stroke).not.toHaveBeenCalled();
+    pointer(canvas, 'pointerdown', { pointerType: 'pen', button: 0, buttons: 1, clientX: 5, clientY: 5 });
+    pointer(canvas, 'pointermove', { pointerType: 'pen', buttons: 1, clientX: 30, clientY: 30 });
+    pointer(canvas, 'pointerup', { pointerType: 'pen' });
+    expect(ctxStub.stroke).toHaveBeenCalledTimes(1);
+    expect(onInked).toHaveBeenCalledWith(true);
+  });
+
+  it('a stroke blurs a focused text field (the tap no longer does — keyboard must close before signing)', () => {
+    const onInked = vi.fn();
+    const { container } = render(<div><input aria-label="ifsc" /><SignaturePad onInkedChange={onInked} ariaLabel="pad" /></div>);
+    const input = container.querySelector('input')!;
+    const canvas = container.querySelector('canvas')!;
+    input.focus();
+    expect(document.activeElement).toBe(input);
+    pointer(canvas, 'pointerdown', { clientX: 5, clientY: 5 });
+    expect(document.activeElement).not.toBe(input);
+  });
+
+  it('a non-text focused element (a button) is left alone; a second finger never blurs anything', () => {
+    const { container } = render(<div><button type="button">b</button><input aria-label="x" /><SignaturePad ariaLabel="pad" /></div>);
+    const button = container.querySelector('button')!;
+    const input = container.querySelector('input')!;
+    const canvas = container.querySelector('canvas')!;
+    button.focus();
+    pointer(canvas, 'pointerdown', { pointerId: 1, clientX: 5, clientY: 5 });
+    expect(document.activeElement).toBe(button);
+    input.focus();
+    pointer(canvas, 'pointerdown', { pointerId: 2, isPrimary: false, clientX: 9, clientY: 9 });
+    expect(document.activeElement).toBe(input);
+  });
+
+  it('unmounting an inked pad tells the parent "not signed" (a remount is blank)', () => {
+    const { canvas, onInked, unmount } = mount();
+    pointerStroke(canvas);
+    expect(onInked).toHaveBeenLastCalledWith(true);
+    unmount();
+    expect(onInked).toHaveBeenLastCalledWith(false);
+  });
+
+  it('unmounting a pad that was never inked reports nothing', () => {
+    const { onInked, unmount } = mount();
+    unmount();
+    expect(onInked).not.toHaveBeenCalled();
+  });
+
   it('listeners are removed on unmount', () => {
     const { canvas, unmount } = mount();
     unmount();
     pointerStroke(canvas);
     expect(ctxStub.stroke).not.toHaveBeenCalled();
+  });
+});
+
+describe('SignaturePad — touch/mouse fallback (no PointerEvent) blurs a focused field too', () => {
+  it('touchstart on the pad blurs a focused input', () => {
+    uninstallPointerEvents();
+    const { container } = render(<div><input aria-label="acct" /><SignaturePad ariaLabel="pad" /></div>);
+    const input = container.querySelector('input')!;
+    input.focus();
+    fireEvent.touchStart(container.querySelector('canvas')!, { touches: [{ clientX: 5, clientY: 5 }] });
+    expect(document.activeElement).not.toBe(input);
+    installPointerEvents(); // afterEach uninstalls
   });
 });

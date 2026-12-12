@@ -24,3 +24,20 @@ export function isSignatureCanvasBlank(canvas: HTMLCanvasElement | null | undefi
   }
   return true;
 }
+
+/**
+ * compositeSignatureOnWhite — PNG data URL of a signature pad with its strokes composited over opaque white. The pads
+ * draw near-black strokes on a TRANSPARENT canvas, so a raw export disappears on any dark background (e.g. the admin
+ * reviewer). Composited via an OFFSCREEN canvas so the live pad is never mutated (white over it would wipe the ink).
+ */
+export function compositeSignatureOnWhite(src: HTMLCanvasElement): string {
+  const flat = document.createElement('canvas');
+  flat.width = src.width;
+  flat.height = src.height;
+  const fctx = flat.getContext('2d');
+  if (!fctx) return src.toDataURL('image/png');
+  fctx.fillStyle = '#ffffff';
+  fctx.fillRect(0, 0, flat.width, flat.height);
+  fctx.drawImage(src, 0, 0);
+  return flat.toDataURL('image/png');
+}

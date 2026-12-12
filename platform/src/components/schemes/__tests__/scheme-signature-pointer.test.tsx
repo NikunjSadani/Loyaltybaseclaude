@@ -60,6 +60,16 @@ describe('Scheme SIGNATURE field — Pointer Events path', () => {
     await waitFor(() => expect(uploadMedia).toHaveBeenCalledTimes(1));
   });
 
+  it('coalesced samples extend the one path and re-stroke it ONCE per move', () => {
+    render(<SchemeFormRenderer schema={schema} context={ctx} onSubmitted={vi.fn()} />);
+    const canvas = screen.getByLabelText('Owner signature') as HTMLCanvasElement;
+    pointer(canvas, 'pointerdown', { clientX: 5, clientY: 5 });
+    pointer(canvas, 'pointermove', { clientX: 40, clientY: 40,
+      coalesced: [{ clientX: 10, clientY: 10 }, { clientX: 25, clientY: 25 }, { clientX: 40, clientY: 40 }] });
+    expect(ctxStub.lineTo).toHaveBeenCalledTimes(3);
+    expect(ctxStub.stroke).toHaveBeenCalledTimes(1);
+  });
+
   it('a second finger mid-stroke does not draw', () => {
     render(<SchemeFormRenderer schema={schema} context={ctx} onSubmitted={vi.fn()} />);
     const canvas = screen.getByLabelText('Owner signature') as HTMLCanvasElement;

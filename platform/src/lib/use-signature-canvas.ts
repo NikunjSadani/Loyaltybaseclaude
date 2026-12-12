@@ -18,6 +18,8 @@
  *    props — so `preventDefault()` is honoured and the listeners follow the canvas when a step mounts/unmounts it.
  *  - Belt and braces for older WebViews / TWA: non-passive native `touchstart`/`touchmove` listeners that ONLY call
  *    `preventDefault()` (no drawing — the pointer path draws, so nothing is drawn twice). CSS `touch-none` stays too.
+ *  - Those preventDefaults also suppress the tap's compat mousedown/click, so a focused input would no longer blur:
+ *    a stroke start blurs a focused input/textarea/select/contenteditable itself (keyboard closes before signing).
  *  - FALLBACK when `PointerEvent` is missing: the previous touch + mouse handlers (now also native + non-passive).
  *    A touch `preventDefault()` on touchstart suppresses the compatibility mouse events, so no double stroke there.
  *
@@ -72,6 +74,16 @@ export function toBitmapPoint(canvas: HTMLCanvasElement, clientX: number, client
   return { x: (clientX - rect.left) * sx, y: (clientY - rect.top) * sy };
 }
 
+/** A stroke's preventDefault (pointerdown / touchstart) suppresses the compat mousedown + click, so a focused form field
+ *  would NOT blur when the rep taps the pad: the soft keyboard stays open over the pad and its later close shifts the
+ *  viewport mid-signing (the SIG-2 jump). Blur a focused text-entry field ourselves when a stroke begins. */
+function blurFocusedField(canvas: HTMLCanvasElement) {
+  if (typeof document === 'undefined') return;
+  const a = document.activeElement;
+  if (!a || a === canvas || !(a instanceof HTMLElement)) return;
+  if (a.matches('input, textarea, select') || a.isContentEditable || a.getAttribute('contenteditable') === 'true') a.blur();
+}
+
 export function useSignatureCanvas(options: UseSignatureCanvasOptions): UseSignatureCanvasResult {
   // Latest options, read at event time — the native listeners are attached once per canvas node.
   const optsRef = useRef(options);
@@ -92,6 +104,7 @@ export function useSignatureCanvas(options: UseSignatureCanvasOptions): UseSigna
       const ctx = ctxOf();
       if (!ctx) return false;
       optsRef.current.onStrokeStart?.();
+      blurFocusedField(canvas);
       drawingRef.current = true;
       strokeDrewRef.current = false;
       const p = toBitmapPoint(canvas, clientX, clientY);
@@ -100,21 +113,26 @@ export function useSignatureCanvas(options: UseSignatureCanvasOptions): UseSigna
       return true;
     };
 
-    const segment = (clientX: number, clientY: number) => {
-      if (!drawingRef.current) return;
+    /** Draw one move's samples (several when coalesced). Segment mode strokes each sample on its own; continuous-path
+     *  mode extends the path through every sample and re-strokes it ONCE per move (not once per sample). */
+    const segment = (samples: Array<{ clientX: number; clientY: number }>) => {
+      if (!drawingRef.current || samples.length === 0) return;
       const ctx = ctxOf();
       if (!ctx) return;
       const { style } = optsRef.current;
-      const p = toBitmapPoint(canvas, clientX, clientY);
       ctx.lineWidth = style.width;
       if (style.cap) ctx.lineCap = style.cap;
       ctx.strokeStyle = style.color;
-      ctx.lineTo(p.x, p.y);
-      ctx.stroke();
-      if (!style.continuousPath) {
-        ctx.beginPath();
-        ctx.moveTo(p.x, p.y);
+      for (const s of samples) {
+        const p = toBitmapPoint(canvas, s.clientX, s.clientY);
+        ctx.lineTo(p.x, p.y);
+        if (!style.continuousPath) {
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(p.x, p.y);
+        }
       }
+      if (style.continuousPath) ctx.stroke();
       if (!strokeDrewRef.current) {
         strokeDrewRef.current = true;
         optsRef.current.onFirstSegment?.();
@@ -146,7 +164,9 @@ export function useSignatureCanvas(options: UseSignatureCanvasOptions): UseSigna
         // Second finger / palm (non-primary) or any other pointer while a stroke is active: ignore.
         if (drawingRef.current || activePointerRef.current !== null) return;
         if (!e.isPrimary) return;
-        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        // Mouse: left button only. Pen: tip contact only — the eraser (button 5 / buttons bit 32) and barrel button
+        // never draw. Touch always reports button 0.
+        if (e.button !== 0 || (e.buttons & 32) !== 0) return;
         e.preventDefault(); // no text selection / compat mouse events
         if (!begin(e.clientX, e.clientY)) return;
         activePointerRef.current = e.pointerId;
@@ -156,11 +176,7 @@ export function useSignatureCanvas(options: UseSignatureCanvasOptions): UseSigna
         if (!drawingRef.current || e.pointerId !== activePointerRef.current) return;
         e.preventDefault();
         const coalesced = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
-        if (coalesced.length > 0) {
-          for (const c of coalesced) segment(c.clientX, c.clientY);
-        } else {
-          segment(e.clientX, e.clientY);
-        }
+        segment(coalesced.length > 0 ? coalesced : [e]);
       }, nonPassive);
       const endPointer = (e: PointerEvent) => {
         if (e.pointerId !== activePointerRef.current) return;
@@ -187,7 +203,7 @@ export function useSignatureCanvas(options: UseSignatureCanvasOptions): UseSigna
       on<TouchEvent>('touchmove', (e) => {
         if (e.cancelable) e.preventDefault();
         if (!drawingRef.current || e.touches.length === 0) return;
-        segment(e.touches[0].clientX, e.touches[0].clientY);
+        segment([e.touches[0]]);
       }, nonPassive);
       on<TouchEvent>('touchend', () => finish());
       on<TouchEvent>('touchcancel', () => finish());
@@ -199,7 +215,7 @@ export function useSignatureCanvas(options: UseSignatureCanvasOptions): UseSigna
       on<MouseEvent>('mousemove', (e) => {
         if (!drawingRef.current) return;
         e.preventDefault();
-        segment(e.clientX, e.clientY);
+        segment([e]);
       });
       on<MouseEvent>('mouseup', () => finish());
       on<MouseEvent>('mouseleave', () => finish());

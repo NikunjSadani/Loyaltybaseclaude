@@ -129,7 +129,8 @@ const ctxStub = {
   beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(),
   clearRect: vi.fn(), drawImage: vi.fn(), fillRect: vi.fn(),
   // QR poll (RL7) reads a frame — return an empty image so the (mocked) decoder no-ops.
-  getImageData: vi.fn(() => ({ data: new Uint8ClampedArray(4), width: 1, height: 1 })),
+  // one opaque near-black pixel = an INKED pad (the blank-signature guard runs for every tenant since 2026-12-12)
+  getImageData: vi.fn(() => ({ data: new Uint8ClampedArray([0, 0, 0, 255]), width: 1, height: 1 })),
   fillStyle: '', lineWidth: 0, lineCap: '', strokeStyle: '',
 };
 

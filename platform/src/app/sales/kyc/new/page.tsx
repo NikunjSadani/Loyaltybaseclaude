@@ -43,7 +43,7 @@ import { acquirePreciseFix } from '@/lib/geo-acquire';
 import { usePreciseGpsPreWarm } from '@/lib/use-precise-gps';
 import { useLocationGate } from '@/lib/use-location-gate';
 import { LocationGatePanel } from '@/components/location/LocationGatePanel';
-import { isSignatureCanvasBlank } from '@/lib/signature-canvas';
+import { compositeSignatureOnWhite, isSignatureCanvasBlank } from '@/lib/signature-canvas';
 import { BOARD_FIX_MESSAGES, fixTimeProblem, isFixStale } from '@/lib/location-gate';
 import { SETTINGS_FAILED_LOCATION_NOTE, useLocationSetting } from '@/lib/use-location-setting';
 import {
@@ -702,6 +702,17 @@ export default function NewKYCPage() {
    * hints below the pad; with the page scrolled to the bottom that shrank the page and the pad jumped
    * ~85 px under the finger, breaking the stroke. `hasSigned` now flips when the stroke ENDS. */
   const [hasSigned,  setHasSigned]  = useState(false);
+  /* The owner's signature, white-composited, as of the last completed stroke / carried-over paint. The pad's canvas
+   * UNMOUNTS with the Bank step (Back to Address, the SO Declaration step, Back from OTP), so the live canvas is not a
+   * durable store: this snapshot repaints a remounted pad and is what the SO Declaration flow (which submits from the
+   * Declaration step, pad unmounted) sends. `paintedCanvasRef` = the canvas element that currently shows it. */
+  const signatureSnapshotRef = useRef<string | null>(null);
+  const paintedCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const snapshotSignature = (canvas: HTMLCanvasElement | null) => {
+    if (!canvas) return;
+    signatureSnapshotRef.current = compositeSignatureOnWhite(canvas);
+    paintedCanvasRef.current = canvas;
+  };
   /* Input engine (2026-12-12, Android/TWA "pad stays blank" fix): Pointer Events attached natively + non-passive
    * touch blocking — shared with every pad (lib/use-signature-canvas.ts). It owns drawingRef / strokeDrewRef and
    * keeps SIG-1 scaling, SIG-2 stroke-end reporting and the second-finger/palm ignore. */
@@ -712,6 +723,7 @@ export default function NewKYCPage() {
     // (carried-over flag clears on stroke END — the note sits ABOVE the pad; removing it at start moved the pad)
     onStrokeEnd: (drew) => {
       if (!drew) return;
+      snapshotSignature(signatureCanvasRef.current);
       setHasSigned(true);
       setSignatureCarriedOver(false); // drawing over it makes it the rep's own signature
     },
@@ -1157,6 +1169,7 @@ export default function NewKYCPage() {
     setBoardPhotoGeo(null); setBoardPhotoGeoError(''); setBoardPhotoGeoLoading(false); boardPhotoGeoLoadingRef.current = false; setBoardPhotoLockMs(null); setBoardPhotoGeoPrecise(false);
     setPaymentGeo(null); setPaymentGeoError(''); setPaymentGeoLoading(false); paymentGeoLoadingRef.current = false;
     setPendingSignature(null); setSignatureCarriedOver(false); setSigNoteSlot(false); setHasSigned(false);
+    signatureSnapshotRef.current = null; paintedCanvasRef.current = null;
     const canvas = signatureCanvasRef.current;
     canvas?.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
     // SO-declaration fields/signature never bleed across outlets either. The flow CHOICE also
@@ -1305,12 +1318,33 @@ export default function NewKYCPage() {
       if (drawingRef.current || strokeDrewRef.current) return;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      snapshotSignature(canvas);
       setHasSigned(true);
       setPendingSignature(null);
     };
     img.src = pendingSignature;
     return () => { img.onload = null; };
   }, [step, pendingSignature, hasSigned, drawingRef, strokeDrewRef]); // the two refs are stable (useSignatureCanvas)
+
+  /* The pad remounted blank while the owner had signed (Bank → Back → Bank, Declaration/OTP → Back): repaint the
+   * snapshot so what the rep sees — and what the blank-signature guard reads — is the signature they will submit. */
+  useEffect(() => {
+    if (step !== 'bank' || !hasSigned) return;
+    const canvas = signatureCanvasRef.current;
+    const snap = signatureSnapshotRef.current;
+    if (!canvas || !snap || paintedCanvasRef.current === canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const img = new Image();
+    img.onload = () => {
+      if (drawingRef.current || strokeDrewRef.current) return; // never paint over a stroke the rep has started
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      paintedCanvasRef.current = canvas;
+    };
+    img.src = snap;
+    return () => { img.onload = null; };
+  }, [step, hasSigned, drawingRef, strokeDrewRef]);
 
   /* SIG-2 (audit): from the first touch on a signature pad until the step changes, the page may only GROW.
    * Rows below the pad ("Signature required", the "To continue" gate, the carried-over note) unmount once
@@ -1805,6 +1839,8 @@ export default function NewKYCPage() {
     const canvas = signatureCanvasRef.current;
     if (!canvas) return;
     canvas.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
+    signatureSnapshotRef.current = null;
+    paintedCanvasRef.current = null;
     setHasSigned(false);
     setSignatureCarriedOver(false); // clearing it means the rep will re-sign fresh
   };
@@ -1850,15 +1886,22 @@ export default function NewKYCPage() {
       setSubmitError(`${govRegSubmitError} Fix it in the Basic details step before submitting.`);
       return;
     }
-    // Location gate (requireLocation tenants only): a fresh check right before submitting. On failure the wizard is
-    // replaced by the location guide (its state is kept) and nothing is sent.
-    if (locationGate.enabled) {
-      // Never send a blank consent signature: a pad marked signed whose canvas is empty is reset to "Signature required".
-      if (hasSigned && isSignatureCanvasBlank(signatureCanvasRef.current)) {
+    // Never send a blank consent signature (EVERY tenant): a pad marked signed whose mounted canvas is empty — or, with
+    // the pad unmounted (SO Declaration step), no signature snapshot — is reset to "Signature required".
+    {
+      const liveCanvas = signatureCanvasRef.current;
+      const signatureBlank = liveCanvas ? isSignatureCanvasBlank(liveCanvas) : !signatureSnapshotRef.current;
+      if (hasSigned && signatureBlank) {
         setHasSigned(false);
+        signatureSnapshotRef.current = null;
+        paintedCanvasRef.current = null;
         setSubmitError('Signature required — the signature pad is empty. Ask the outlet owner to sign again.');
         return;
       }
+    }
+    // Location gate (requireLocation tenants only): a fresh check right before submitting. On failure the wizard is
+    // replaced by the location guide (its state is kept) and nothing is sent.
+    if (locationGate.enabled) {
       // Round-3 #2: the board-photo fix stays the PHOTO's own location — never swapped for the submit-time fix. A
       // stale one is refreshed only by the rep's explicit "Retry location" (same timed acquire as the photo).
       if (!boardPhotoGeo) {
@@ -1927,29 +1970,13 @@ export default function NewKYCPage() {
       if (docs.cheque && paymentMode === 'bank') documents.push(buildDocPayload('cheque', docs.cheque));
       if (docs.selfDeclaration)documents.push(buildDocPayload('selfDeclaration',docs.selfDeclaration));
 
-      // Capture signature from canvas.
-      // The pad draws near-black strokes on a TRANSPARENT canvas, so a raw export is a
-      // transparent PNG that disappears on any dark background (e.g. the admin reviewer).
-      // Composite the strokes over an opaque white background via an OFFSCREEN canvas so
-      // the exported PNG is self-visible everywhere — without mutating the live pad
-      // (drawing white onto the on-screen canvas would wipe the visible signature).
+      // Capture the owner signature: the live pad when it is mounted (Bank step), composited over opaque white so the PNG
+      // is self-visible on any background (lib/signature-canvas.ts); otherwise — the SO Declaration flow submits from
+      // the Declaration step, where the pad is unmounted — the snapshot taken when the stroke ended.
       let signatureDataUrl: string | undefined;
       if (hasSigned) {
         const src = signatureCanvasRef.current;
-        if (src) {
-          const flat = document.createElement('canvas');
-          flat.width = src.width;
-          flat.height = src.height;
-          const fctx = flat.getContext('2d');
-          if (fctx) {
-            fctx.fillStyle = '#ffffff';
-            fctx.fillRect(0, 0, flat.width, flat.height);
-            fctx.drawImage(src, 0, 0);
-            signatureDataUrl = flat.toDataURL('image/png');
-          } else {
-            signatureDataUrl = src.toDataURL('image/png');
-          }
-        }
+        signatureDataUrl = src ? compositeSignatureOnWhite(src) : (signatureSnapshotRef.current ?? undefined);
       }
 
       // ── SO Declaration variant: upload the SO signature + build the declaration payload ──

@@ -9,9 +9,10 @@
    (first-approve) signatures in the SO Declaration KYC variant.
 ─────────────────────────────────────────────────────────────────────────────── */
 
-import { forwardRef, useImperativeHandle, useRef, useState } from 'react';
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { useSignatureCanvas } from '@/lib/use-signature-canvas';
+import { compositeSignatureOnWhite } from '@/lib/signature-canvas';
 
 export interface SignaturePadHandle {
   /** Composited-over-white PNG data URL, or null when nothing has been drawn. */
@@ -57,6 +58,15 @@ export const SignaturePad = forwardRef<SignaturePadHandle, SignaturePadProps>(fu
     onStrokeEnd: (drew) => { if (drew && !hasSignedRef.current) setInked(true); },
   });
 
+  // The ink lives only in this canvas, so it is gone once the pad unmounts (SO Declaration → Back → forward remounts
+  // it EMPTY). A parent still holding "inked = true" would then show a signed gate over a blank pad — tell it "not
+  // signed" when the pad goes away (if it was inked) so the signer is asked again.
+  const onInkedChangeRef = useRef(onInkedChange);
+  useEffect(() => { onInkedChangeRef.current = onInkedChange; });
+  useEffect(() => () => {
+    if (hasSignedRef.current) onInkedChangeRef.current?.(false);
+  }, []);
+
   useImperativeHandle(ref, () => ({
     isEmpty: () => !hasSigned,
     clear: () => {
@@ -67,17 +77,8 @@ export const SignaturePad = forwardRef<SignaturePadHandle, SignaturePadProps>(fu
     getDataUrl: () => {
       const src = canvasRef.current;
       if (!src || !hasSigned) return null;
-      // Composite the near-black strokes over opaque white so the exported PNG is
-      // self-visible everywhere (the live pad is transparent).
-      const flat = document.createElement('canvas');
-      flat.width = src.width;
-      flat.height = src.height;
-      const fctx = flat.getContext('2d');
-      if (!fctx) return src.toDataURL('image/png');
-      fctx.fillStyle = '#ffffff';
-      fctx.fillRect(0, 0, flat.width, flat.height);
-      fctx.drawImage(src, 0, 0);
-      return flat.toDataURL('image/png');
+      // Near-black strokes composited over opaque white so the exported PNG is self-visible everywhere.
+      return compositeSignatureOnWhite(src);
     },
   }), [hasSigned]);
 
