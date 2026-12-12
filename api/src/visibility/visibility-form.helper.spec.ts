@@ -25,7 +25,70 @@ import {
   gatingCameraFieldIds,
   deriveCaptureStatus,
   PhotoReviews,
+  recaptureMissingFields,
+  isUnanswered,
 } from './visibility-form.helper';
+
+describe('recaptureMissingFields (partial re-capture — fields the earlier capture has no answer for)', () => {
+  const f = (id: string, over: Partial<FormField> = {}): FormField =>
+    ({ id, type: 'TEXT', label: id, required: false, order: 1, ...over }) as FormField;
+  const captureSchema: VisibilityFormSchema = {
+    captureGpsOnSubmit: false,
+    fields: [
+      f('front', { type: 'CAMERA', required: true, order: 1 }),
+      f('shelf', { type: 'CAMERA', required: true, order: 2 }),
+      f('hasDisplay', { type: 'DROPDOWN', options: ['Yes', 'No'], order: 3 }),
+      f('blankOptional', { order: 4 }),
+      f('agreed', { type: 'TOGGLE', required: true, order: 5 }),
+    ],
+  };
+  const reviews: PhotoReviews = {
+    front: { status: 'APPROVED', reviewedAt: 'x' } as PhotoReviews[string],
+    shelf: { status: 'REJECTED', reviewedAt: 'x' } as PhotoReviews[string],
+  };
+  const prior = { front: 'k/front.jpg', shelf: 'k/shelf.jpg', hasDisplay: 'Yes', agreed: false };
+
+  it('lists added fields (incl. optional) + required blanks, in form order; never flagged/approved photos or answered fields', () => {
+    const schema: VisibilityFormSchema = {
+      captureGpsOnSubmit: false,
+      fields: [
+        ...captureSchema.fields,
+        f('newOptional', { order: 7 }),
+        f('newCount', { type: 'NUMBER', required: true, order: 6, visibleWhen: { fieldId: 'hasDisplay', op: 'eq', value: 'Yes' } }),
+        f('window', { type: 'CAMERA', required: true, order: 8, visibleWhen: { fieldId: '__subProgram__', op: 'eq', value: 'Elite' } }),
+        f('detail', { order: 9, requiredWhen: { fieldId: 'newCount', op: 'gt', value: '2' } }),
+      ],
+    };
+    const res = recaptureMissingFields(schema, prior, reviews, captureSchema);
+    expect(res.fields).toEqual([
+      { fieldId: 'newCount', addedToForm: true },
+      { fieldId: 'newOptional', addedToForm: true },
+      { fieldId: 'window', addedToForm: true },
+      { fieldId: 'detail', addedToForm: true },
+    ]);
+    // Only the FIXED earlier answer a clause keys on — never the outlet context or another listed field.
+    expect(res.clauseValues).toEqual({ hasDisplay: 'Yes' });
+  });
+
+  it('nothing added + everything answered → empty (the no-change case); TOGGLE false is an answer', () => {
+    expect(recaptureMissingFields(captureSchema, prior, reviews, captureSchema)).toEqual({ fields: [], clauseValues: {} });
+    expect(isUnanswered({ type: 'TOGGLE' }, false)).toBe(false);
+    expect(isUnanswered({ type: 'CAMERA' }, { key: '' })).toBe(true);
+  });
+
+  it('a field already on the capture form, now required but blank, is listed (not "added"); a photo clause value is never sent', () => {
+    const schema: VisibilityFormSchema = {
+      captureGpsOnSubmit: false,
+      fields: [
+        ...captureSchema.fields.filter((x) => x.id !== 'blankOptional'),
+        f('blankOptional', { order: 4, required: true, visibleWhen: { fieldId: 'front', op: 'neq', value: '' } }),
+      ],
+    };
+    const res = recaptureMissingFields(schema, prior, reviews, captureSchema);
+    expect(res.fields).toEqual([{ fieldId: 'blankOptional', addedToForm: false }]);
+    expect(res.clauseValues).toEqual({ front: '[present]' });
+  });
+});
 
 const cameraField = (over: Partial<FormField> = {}): FormField => ({
   id: 'photo',

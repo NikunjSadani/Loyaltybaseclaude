@@ -40,6 +40,15 @@ capture status APPROVED. `getSalesEligible`/report/notify must treat CHANGES_REQ
    ⚠️ ANTI-TAMPER: the server keeps approved photos from the stored capture — a resubmit payload must NOT be able
    to replace an already-APPROVED photo (ignore/!reject changes to approved fields). New `VisibilityCaptureSubmission`
    version as today.
+   **Fields with no earlier answer (owner 2026-12-12, every client):** a field ADDED to the form after the capture
+   was taken (or a required field left blank) has no answer in the merged values, so validation against the current
+   form used to 400 and the rep was stuck. `recaptureMissingFields` (visibility-form.helper) is THE single rule: an
+   unanswered current-form field that is not an approved/flagged photo AND (was added since — optional ones too — OR
+   can be required). The sales list row carries it as `recaptureMissing` (only when non-empty) and the re-take screen
+   shows those fields (note "New on this form — please fill this in." / "Not answered in your last submission…",
+   visibleWhen honoured via the fixed earlier answers in `clauseValues`; an ON_SUBMIT GPS field auto-fills). The merge
+   accepts payload values ONLY for non-approved photos + exactly those fields — never an earlier answer. The capture is
+   stored against the current form version (as every re-take already was).
 4. **Queue detail** (`extractMedia`/adminGetCapture) — return each photo's `review` state so the FE can render
    per-photo controls.
 

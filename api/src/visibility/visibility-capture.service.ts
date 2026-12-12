@@ -46,6 +46,8 @@ import {
   readPhotoReviews,
   PhotoReviews,
   applicableCameraFields,
+  recaptureMissingFields,
+  RecaptureMissingFields,
 } from './visibility-form.helper';
 import { appendReviewEvents } from './visibility-review-events';
 import { noteVisibilityPortalCapture } from './visibility-portal-go-live';
@@ -447,6 +449,13 @@ export class VisibilityCaptureService {
       user.clientId,
       captures.filter((c) => c.status === 'CHANGES_REQUESTED'),
     );
+    // Partial re-capture (owner 2026-12-12): the current-form fields a CHANGES_REQUESTED capture has no answer for
+    // (e.g. a required field added after it was taken) — the phone shows them next to the flagged photos.
+    const missingByCapture = await this.recaptureMissingFor(
+      user.clientId,
+      captures.filter((c) => c.status === 'CHANGES_REQUESTED'),
+      schemas,
+    );
 
     return {
       windowKey,
@@ -474,6 +483,8 @@ export class VisibilityCaptureService {
           photoReviews: cap?.photoReviews ?? null,
           // Why it was sent back, resolved once (words, else the code's label; flagged photos + their reasons).
           ...captureRejectionDisplay(cap, cap ? schemas.get(cap.id) : null),
+          // Only when the capture lacks answers the current form needs — otherwise no new keys (unchanged payload).
+          ...(cap && missingByCapture.get(cap.id) ? { recaptureMissing: missingByCapture.get(cap.id)! } : {}),
           windowState: this.deriveState(cap?.status ?? null, windowClosed),
           // canCapture (D8): allowed level AND in the caller's subtree (every listed
           // outlet is in-subtree, so this reduces to the level check).
@@ -817,6 +828,38 @@ export class VisibilityCaptureService {
           submissions: subs.filter((s) => s.captureId === c.id),
         }),
       );
+    }
+    return out;
+  }
+
+  /**
+   * Partial re-capture: per CHANGES_REQUESTED capture, the CURRENT-form fields it has no answer for
+   * (recaptureMissingFields — the same rule persistCapture's merge accepts answers for). Only captures with ≥1 such
+   * field get an entry. Two reads at most (the few sent-back captures' values + the current form); none when no capture
+   * is sent back. `captureSchemas` = each capture's own form (schemasForCaptures).
+   */
+  private async recaptureMissingFor(
+    clientId: string,
+    captures: Array<{ id: string; photoReviews: Prisma.JsonValue | null }>,
+    captureSchemas: Map<string, VisibilityFormSchema | null>,
+  ): Promise<Map<string, RecaptureMissingFields>> {
+    const out = new Map<string, RecaptureMissingFields>();
+    if (captures.length === 0) return out;
+    const [form, rows] = await Promise.all([
+      this.prisma.visibilityForm.findUnique({ where: { clientId }, select: { formSchema: true } }),
+      this.prisma.visibilityCapture.findMany({
+        where: { clientId, id: { in: captures.map((c) => c.id) } },
+        select: { id: true, formValues: true },
+      }),
+    ]);
+    const schema = (form?.formSchema ?? null) as unknown as VisibilityFormSchema | null;
+    if (!schema) return out;
+    const valuesById = new Map((rows ?? []).map((r) => [r.id, r.formValues]));
+    for (const c of captures) {
+      const fv = valuesById.get(c.id);
+      const prior = fv && typeof fv === 'object' && !Array.isArray(fv) ? (fv as Record<string, unknown>) : {};
+      const res = recaptureMissingFields(schema, prior, readPhotoReviews(c.photoReviews), captureSchemas.get(c.id) ?? null);
+      if (res.fields.length > 0) out.set(c.id, res);
     }
     return out;
   }
@@ -1257,6 +1300,8 @@ export class VisibilityCaptureService {
       currentVersion: number;
       formValues?: Prisma.JsonValue | null;
       photoReviews?: Prisma.JsonValue | null;
+      /** The form version the capture was taken against — tells a field ADDED since from one left blank. */
+      formVersion?: number | null;
       /** The row as read before the transaction — the resubmit's lost-update guard compares against it. */
       updatedAt?: Date | null;
     } | null,
@@ -1300,7 +1345,14 @@ export class VisibilityCaptureService {
             windowKey,
           },
         },
-        select: { id: true, status: true, formValues: true, photoReviews: true, currentVersion: true },
+        select: {
+          id: true,
+          status: true,
+          formValues: true,
+          photoReviews: true,
+          currentVersion: true,
+          formVersion: true,
+        },
       }));
 
     const isMerge = !!priorRow && priorRow.status === 'CHANGES_REQUESTED';
@@ -1310,23 +1362,49 @@ export class VisibilityCaptureService {
         : {};
     const carriedReviews: PhotoReviews = {};
     let effectiveRaw: Record<string, unknown> = cleaned;
+    // What THIS request actually contributed to the stored values (a merge ignores every other key) — the location
+    // gate and the stored representative fix judge only these. A fresh / whole-capture re-capture: the whole payload.
+    let acceptedRequest: Record<string, unknown> = cleaned;
 
     if (isMerge) {
       const priorReviews = readPhotoReviews(priorRow!.photoReviews);
-      // Start from the full prior snapshot (keeps non-photo answers stable) and overlay only
-      // the rep's new media for the non-approved photos.
+      // Fields the earlier capture has NO answer for (e.g. a required field the admin added after it was taken) — THE
+      // same rule the rep's list uses to show them (recaptureMissingFields), so the phone and the merge never drift.
+      const captureSchema =
+        typeof priorRow!.formVersion === 'number' && priorRow!.formVersion !== formVersion
+          ? (
+              await this.schemasForCaptures(user.clientId, [
+                { id: priorRow!.id, formVersion: priorRow!.formVersion },
+              ])
+            ).get(priorRow!.id) ?? null
+          : schema;
+      const missingIds = new Set(
+        recaptureMissingFields(schema, priorValues, priorReviews, captureSchema).fields.map((f) => f.fieldId),
+      );
+      const has = (k: string) => Object.prototype.hasOwnProperty.call(cleaned, k);
+      // Start from the full prior snapshot (keeps non-photo answers stable) and overlay ONLY:
+      //   (a) the rep's new media for the non-approved photos, and
+      //   (b) answers for the fields the earlier capture has no answer for (missingIds).
+      // A payload can never overwrite an earlier answer or an approved photo.
       const merged: Record<string, unknown> = { ...priorValues };
+      acceptedRequest = {};
       for (const f of schema.fields ?? []) {
-        if (f.type !== 'CAMERA') continue;
-        const pr = priorReviews[f.id];
-        if (pr && pr.status === 'APPROVED') {
-          // ANTI-TAMPER: the STORED approved photo is authoritative — a resubmit payload can
-          // never replace it. Keep the stored media value + carry its APPROVED review untouched.
-          merged[f.id] = priorValues[f.id];
-          carriedReviews[f.id] = pr;
-        } else if (Object.prototype.hasOwnProperty.call(cleaned, f.id)) {
-          // Rejected/pending photo → accept the rep's new media; its review is cleared (pending).
+        if (f.type === 'CAMERA') {
+          const pr = priorReviews[f.id];
+          if (pr && pr.status === 'APPROVED') {
+            // ANTI-TAMPER: the STORED approved photo is authoritative — a resubmit payload can
+            // never replace it. Keep the stored media value + carry its APPROVED review untouched.
+            merged[f.id] = priorValues[f.id];
+            carriedReviews[f.id] = pr;
+          } else if (has(f.id)) {
+            // Rejected/pending photo (or a photo field added since) → accept the rep's new media; review cleared (pending).
+            merged[f.id] = cleaned[f.id];
+            acceptedRequest[f.id] = cleaned[f.id];
+          }
+        } else if (missingIds.has(f.id) && has(f.id)) {
+          // (b) no earlier answer → the rep's answer now.
           merged[f.id] = cleaned[f.id];
+          acceptedRequest[f.id] = cleaned[f.id];
         }
       }
       effectiveRaw = merged;
@@ -1385,7 +1463,7 @@ export class VisibilityCaptureService {
     const locationRequired = isLocationRequiredFor(geoFeatures, user.role);
     if (locationRequired) {
       if (isPhoneClockWrong(gateInput.clientNow)) throw new BadRequestException(PHONE_CLOCK_WRONG_MESSAGE);
-      const refusal = visibilityLocationRefusal(schema, values, new Set(Object.keys(carriedReviews)), cleaned, gateInput.captureGeo, {
+      const refusal = visibilityLocationRefusal(schema, values, new Set(Object.keys(carriedReviews)), acceptedRequest, gateInput.captureGeo, {
         clientNow: gateInput.clientNow,
         evalValues: { ...effectiveRaw, ...ctx }, // the exact map validation evaluated
       });
@@ -1617,7 +1695,7 @@ export class VisibilityCaptureService {
     // distance is recomputed for that same stored fix (pin and distance always describe one fix; null without a
     // reference or when the fix's own accuracy is worse than the fence radius — the same buffer rule as the fence).
     if (locationRequired) {
-      const chosen = this.firstRealFix(schema, values, gateInput.captureGeo, cleaned, new Set(Object.keys(carriedReviews)));
+      const chosen = this.firstRealFix(schema, values, gateInput.captureGeo, acceptedRequest, new Set(Object.keys(carriedReviews)));
       if (chosen) {
         repGeo = this.photoToCaptureGeo(chosen);
         const acc = typeof chosen.accuracy === 'number' && Number.isFinite(chosen.accuracy) ? chosen.accuracy : null;

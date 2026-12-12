@@ -433,6 +433,17 @@ export function rejectedPhotoFieldIds(reviews?: VisibilityPhotoReviews | null): 
     .map(([id]) => id);
 }
 
+/**
+ * Partial re-capture: the fields a sent-back capture has no answer for (server `recaptureMissingFields`). `fields` are in
+ * form order; `addedToForm` = added to the form after the capture was taken (drives the rep's copy). `clauseValues` = the
+ * fixed earlier answers the listed fields' visibleWhen / requiredWhen clauses key on (already in clause-string form),
+ * merged under the live values so show/hide + the required marker match the server.
+ */
+export interface VisibilityRecaptureMissing {
+  fields: Array<{ fieldId: string; addedToForm: boolean }>;
+  clauseValues: Record<string, string>;
+}
+
 /** One photo flagged for re-take on a CHANGES_REQUESTED capture — resolved by the backend (display only). */
 export interface VisibilityFlaggedPhoto {
   fieldId: string;
@@ -560,6 +571,12 @@ export interface SalesEligibleOutlet {
    * reasons) vs carried forward (APPROVED). Absent for a fresh / whole-capture-rejected row.
    */
   photoReviews?: VisibilityPhotoReviews | null;
+  /**
+   * CHANGES_REQUESTED only, and only when non-empty (owner 2026-12-12): the current-form fields this capture has NO
+   * answer for (e.g. a required field an admin added after it was taken). The partial re-capture shows them next to
+   * the flagged photos; the server accepts answers for exactly these (never overwrites an earlier answer).
+   */
+  recaptureMissing?: VisibilityRecaptureMissing | null;
   /** Window-derived UI state (D7). */
   windowState: CaptureUiState;
   /** Whether THIS rep may capture (allowed level AND in-subtree). */

@@ -49,6 +49,7 @@ import {
   type VisibilityFormSchema,
   type VisibilityPhotoReview,
   type VisibilityPhotoReviews,
+  type VisibilityRecaptureMissing,
 } from '@/lib/visibility-types';
 import { acquirePreciseFix, GEO_ACQUIRE_PHOTO_MAX_MS, type PreciseWatchHandle } from '@/lib/geo-acquire';
 import { distanceFromOutletLabel } from '@/lib/geo-distance';
@@ -145,7 +146,18 @@ export interface VisibilityCaptureFormProps {
    * the full-screen viewer. Display only — never affects validation or submit; absent → the plain kept / flagged rows.
    */
   lastPhotos?: LastPhotosState | null;
+  /**
+   * PARTIAL re-capture only (owner 2026-12-12, every client): the current-form fields the sent-back capture has NO
+   * answer for (server-computed — e.g. a required field an admin added after the capture). They are shown editable next
+   * to the flagged photos (in form order, honouring visibleWhen) and sent with them; the server accepts answers for
+   * exactly these. Absent / empty → the partial form is unchanged.
+   */
+  recaptureMissing?: VisibilityRecaptureMissing | null;
 }
+
+/** Rep-facing note on a field shown in a partial re-capture because the last submission has no answer for it. */
+export const RECAPTURE_NEW_FIELD_NOTE = 'New on this form — please fill this in.';
+export const RECAPTURE_UNANSWERED_FIELD_NOTE = 'Not answered in your last submission — please fill this in.';
 
 /** The server fence's answer for one fix (see `measureFenceDistance`). */
 export interface FenceDistance {
@@ -364,6 +376,7 @@ export function VisibilityCaptureForm({
   measureFenceDistance,
   guide = null,
   lastPhotos = null,
+  recaptureMissing = null,
 }: VisibilityCaptureFormProps) {
   // Full-screen viewer over the last capture's photos (partial re-capture thumbnails); index into its photo list.
   const [viewer, setViewer] = useState<number | null>(null);
@@ -417,6 +430,22 @@ export function VisibilityCaptureForm({
   );
   const partial = partialRecapture && rejectedIds.size > 0;
 
+  // PARTIAL re-capture: the fields the last submission has no answer for (server-computed), fillable now. A flagged
+  // photo stays a flagged photo (never listed twice). fieldId → whether it was added to the form since.
+  const missingAdded = useMemo(() => {
+    const m = new Map<string, boolean>();
+    if (!partial) return m;
+    for (const f of recaptureMissing?.fields ?? []) {
+      if (f && typeof f.fieldId === 'string' && !rejectedIds.has(f.fieldId)) m.set(f.fieldId, f.addedToForm === true);
+    }
+    return m;
+  }, [partial, recaptureMissing, rejectedIds]);
+  // The fixed earlier answers those fields' clauses key on — partial mode only (never in a fresh capture).
+  const clauseValues = useMemo<Record<string, unknown>>(
+    () => (partial && missingAdded.size > 0 ? { ...(recaptureMissing?.clauseValues ?? {}) } : {}),
+    [partial, missingAdded, recaptureMissing],
+  );
+
   // Reserved outlet-context values (keyed by `__…__` id) resolved from the outlet master.
   // These are merged into the values map ONLY for clause evaluation (live show/hide +
   // required marker); they never live in `values`, so they are never submitted.
@@ -425,8 +454,12 @@ export function VisibilityCaptureForm({
     [outletContext?.subProgram],
   );
   // The map every conditional clause (visibleWhen / requiredWhen) is evaluated against:
-  // the rep-entered values plus the reserved outlet-context values.
-  const evalValues = useMemo(() => ({ ...values, ...reservedValues }), [values, reservedValues]);
+  // the rep-entered values plus the reserved outlet-context values (plus, on a partial re-capture with missing fields,
+  // the fixed earlier answers underneath — empty otherwise, so a fresh capture is unchanged).
+  const evalValues = useMemo(
+    () => ({ ...clauseValues, ...values, ...reservedValues }),
+    [clauseValues, values, reservedValues],
+  );
 
   const setValue = useCallback((id: string, value: unknown) => {
     setValues((prev) => ({ ...prev, [id]: value }));
@@ -514,22 +547,96 @@ export function VisibilityCaptureForm({
     setSubmitError(null);
     setFieldErrors([]);
 
+    // Submit-time GPS fill shared by both modes: fills every EMPTY field `toFill(vals)` returns with ONE fix. Returns
+    // the (re-read) working values, or null when the submit must stop (a photo still saving / no fix under the gate).
+    const fillSubmitGps = async (
+      start: Record<string, unknown>,
+      toFill: (vals: Record<string, unknown>) => VisibilityFormField[],
+    ): Promise<Record<string, unknown> | null> => {
+      let working = start;
+      if (!toFill(working).some((f) => working[f.id] == null)) return working;
+      // Submit stays disabled across the submit-time fix — no double-tap. Label: "Submitting…"; on
+      // geo-fence tenants (a wait of up to 15 s) "Getting location…" so the rep knows what it waits for.
+      setBusy(true);
+      if (preciseGps) setSubmitLocating(true);
+      let fix: GpsCapture | null;
+      try {
+        // Geo-fence tenants (preciseGps = features.outletMasterGeo, Bajaj): the submit-time fix waits up
+        // to GEO_ACQUIRE_PHOTO_MAX_MS (15 s) like the photo — indoors 5 s is often not enough (owner
+        // 2026-12-10). Gated on preciseGps, NOT requireLocation: the location gate defaults ON for every
+        // tenant (incl. Deoleo), and `maxMs` only means anything on the timed path anyway. Every other
+        // tenant: the exact existing call.
+        fix = await (preciseGps ? captureGps({ maxMs: GEO_ACQUIRE_PHOTO_MAX_MS }) : captureGps());
+      } finally {
+        setBusy(false);
+        if (preciseGps) setSubmitLocating(false);
+      }
+      // A photo started during that wait is still mid-capture: don't validate a half-stored form.
+      if (Object.values(capturePendingRef.current).some(Boolean)) {
+        setSubmitError('A photo is still being saved — wait for it to finish, then tap Submit again.');
+        return null;
+      }
+      // Re-read the form AFTER the await: anything stored meanwhile (e.g. a photo whose own
+      // fix landed during this wait) must count, not the snapshot taken at the tap.
+      working = { ...valuesRef.current };
+      // Visibility re-evaluated on the re-read form (an answer changed during the wait counts).
+      const gpsToFill = toFill(working);
+      if (fix) {
+        for (const f of gpsToFill) if (working[f.id] == null) working[f.id] = fix;
+      } else if (requireLocation && gpsToFill.some((f) => working[f.id] == null)) {
+        // Location gate: no fix → nothing is sent (the server would refuse it anyway).
+        setSubmitError(LOCATION_REQUIRED_SUBMIT_MESSAGE);
+        return null;
+      }
+      return working;
+    };
+    // The GPS fields a submit-time fix fills: per-field ON_SUBMIT, or every GPS field under schema.captureGpsOnSubmit.
+    const gpsOnSubmit = (list: VisibilityFormField[]) => {
+      const gps = list.filter((f) => f.type === 'GPS_POINT');
+      return schema.captureGpsOnSubmit ? gps : gps.filter((f) => (f.captureTrigger ?? 'MANUAL') === 'ON_SUBMIT');
+    };
+
     // 0) PARTIAL re-capture (CHANGES_REQUESTED): only the REJECTED CAMERA fields are
     //    re-captured + validated + submitted. Each rejected photo must carry a fresh media
-    //    key; the per-photo geotag (captured at shutter time) provides its location, so the
-    //    schema-level GPS-on-submit fill is skipped here. Everything else (approved photos,
-    //    non-camera fields) is carried forward by the server and NOT in the payload.
+    //    key; the per-photo geotag (captured at shutter time) provides its location. Everything
+    //    else (approved photos, earlier answers) is carried forward by the server and NOT in the
+    //    payload — EXCEPT the fields the last submission has no answer for (missingAdded, e.g. added
+    //    to the form since): those are filled now (an ON_SUBMIT GPS one auto-filled, as in a fresh
+    //    capture), validated like a fresh capture, and sent with the photos.
     if (partial) {
+      const missingFields = fields.filter((f) => missingAdded.has(f.id));
+      const evalOf = (vals: Record<string, unknown>) => ({ ...clauseValues, ...vals, ...reservedValues });
+      let working: Record<string, unknown> = { ...values };
+      if (missingFields.length > 0) {
+        const candidates = gpsOnSubmit(missingFields);
+        const filled = await fillSubmitGps(working, (vals) => candidates.filter((f) => isFieldVisible(f, evalOf(vals))));
+        if (!filled) return;
+        working = filled;
+      }
       const errors: string[] = [];
       const formValues: Record<string, unknown> = {};
       for (const f of fields) {
         if (f.type !== 'CAMERA' || !rejectedIds.has(f.id)) continue;
-        const media = readMediaValue(values[f.id]);
+        const media = readMediaValue(working[f.id]);
         if (!media.key) {
           errors.push(`"${f.label}" must be re-captured.`);
           continue;
         }
-        formValues[f.id] = values[f.id];
+        formValues[f.id] = working[f.id];
+      }
+      if (missingFields.length > 0) {
+        const evalMap = evalOf(working);
+        // Validate ONLY the missing fields (the rest are earlier, already-accepted answers the server keeps).
+        const { errors: missingErrors } = validateVisibilityValues(
+          { ...schema, captureGpsOnSubmit: false, fields: missingFields },
+          evalMap,
+        );
+        errors.push(...missingErrors);
+        for (const f of missingFields) {
+          if (!isFieldVisible(f, evalMap)) continue; // hidden → never sent (mirrors the validator)
+          const v = working[f.id];
+          if (v !== undefined) formValues[f.id] = v;
+        }
       }
       if (errors.length > 0) {
         setFieldErrors(errors);
@@ -554,48 +661,12 @@ export function VisibilityCaptureForm({
     //    (e.g. "Geo Tag 2" shown only for a Privilege outlet) is never filled, never submitted
     //    (step 3 drops it) and never blocks the submit when it is empty. No fix is requested at all
     //    when every visible GPS field to fill already has one (no needless wait).
-    let working: Record<string, unknown> = { ...values };
-    const allGps = fields.filter((f) => f.type === 'GPS_POINT');
-    const gpsCandidates = schema.captureGpsOnSubmit
-      ? allGps
-      : allGps.filter((f) => (f.captureTrigger ?? 'MANUAL') === 'ON_SUBMIT');
-    const visibleGpsToFill = (vals: Record<string, unknown>) =>
-      gpsCandidates.filter((f) => isFieldVisible(f, { ...vals, ...reservedValues }));
-    if (visibleGpsToFill(working).some((f) => working[f.id] == null)) {
-      // Submit stays disabled across the submit-time fix — no double-tap. Label: "Submitting…"; on
-      // geo-fence tenants (a wait of up to 15 s) "Getting location…" so the rep knows what it waits for.
-      setBusy(true);
-      if (preciseGps) setSubmitLocating(true);
-      let fix: GpsCapture | null;
-      try {
-        // Geo-fence tenants (preciseGps = features.outletMasterGeo, Bajaj): the submit-time fix waits up
-        // to GEO_ACQUIRE_PHOTO_MAX_MS (15 s) like the photo — indoors 5 s is often not enough (owner
-        // 2026-12-10). Gated on preciseGps, NOT requireLocation: the location gate defaults ON for every
-        // tenant (incl. Deoleo), and `maxMs` only means anything on the timed path anyway. Every other
-        // tenant: the exact existing call.
-        fix = await (preciseGps ? captureGps({ maxMs: GEO_ACQUIRE_PHOTO_MAX_MS }) : captureGps());
-      } finally {
-        setBusy(false);
-        if (preciseGps) setSubmitLocating(false);
-      }
-      // A photo started during that wait is still mid-capture: don't validate a half-stored form.
-      if (Object.values(capturePendingRef.current).some(Boolean)) {
-        setSubmitError('A photo is still being saved — wait for it to finish, then tap Submit again.');
-        return;
-      }
-      // Re-read the form AFTER the await: anything stored meanwhile (e.g. a photo whose own
-      // fix landed during this wait) must count, not the snapshot taken at the tap.
-      working = { ...valuesRef.current };
-      // Visibility re-evaluated on the re-read form (an answer changed during the wait counts).
-      const gpsToFill = visibleGpsToFill(working);
-      if (fix) {
-        for (const f of gpsToFill) if (working[f.id] == null) working[f.id] = fix;
-      } else if (requireLocation && gpsToFill.some((f) => working[f.id] == null)) {
-        // Location gate: no fix → nothing is sent (the server would refuse it anyway).
-        setSubmitError(LOCATION_REQUIRED_SUBMIT_MESSAGE);
-        return;
-      }
-    }
+    const gpsCandidates = gpsOnSubmit(fields);
+    const filled = await fillSubmitGps({ ...values }, (vals) =>
+      gpsCandidates.filter((f) => isFieldVisible(f, { ...vals, ...reservedValues })),
+    );
+    if (!filled) return;
+    const working: Record<string, unknown> = filled;
 
     // 2) client-side validation (mirrors the backend) — evaluated against the merged map
     //    so a conditional field keyed on an outlet attribute (e.g. a 2nd photo required
@@ -630,7 +701,7 @@ export function VisibilityCaptureForm({
     } finally {
       setBusy(false);
     }
-  }, [values, fields, schema, captureGps, onSubmit, reservedValues, partial, rejectedIds, requireLocation, preciseGps]);
+  }, [values, fields, schema, captureGps, onSubmit, reservedValues, partial, rejectedIds, requireLocation, preciseGps, missingAdded, clauseValues]);
 
   // Block submit while ANY field is still uploading (L2): an optional CAMERA photo mid-
   // upload would otherwise be silently omitted from formValues by a submit that races it.
@@ -647,6 +718,12 @@ export function VisibilityCaptureForm({
           <p className="text-xs text-amber-700">
             Some photos were flagged — re-capture only the photos marked below. Your approved
             photos are kept and don&apos;t need re-shooting.
+            {missingAdded.size > 0 && (
+              <span data-testid="partial-recapture-missing-note">
+                {' '}The form also asks for something your last submission didn&apos;t include — fill in the
+                {missingAdded.size === 1 ? ' field' : ' fields'} marked below too.
+              </span>
+            )}
           </p>
         </div>
       )}
@@ -657,8 +734,37 @@ export function VisibilityCaptureForm({
         if (!isFieldVisible(field, evalValues)) return null;
 
         // PARTIAL mode: show ONLY CAMERA fields. Rejected ones are editable (re-capture);
-        // approved/pending ones render read-only as "carried forward"; non-camera fields hide.
+        // approved/pending ones render read-only as "carried forward"; non-camera fields hide —
+        // EXCEPT a field the last submission has no answer for (missingAdded): editable, with a note why.
         if (partial) {
+          if (missingAdded.has(field.id)) {
+            const added = missingAdded.get(field.id) === true;
+            return (
+              <div key={field.id} data-testid={`recapture-missing-${field.id}`} className="space-y-1.5">
+                <div className="flex items-start gap-2 bg-blue-50 border border-blue-200 rounded-xl px-3 py-2">
+                  <AlertCircle className="h-3.5 w-3.5 text-blue-500 shrink-0 mt-0.5" aria-hidden />
+                  <p className="text-[11px] text-blue-800">
+                    {added ? RECAPTURE_NEW_FIELD_NOTE : RECAPTURE_UNANSWERED_FIELD_NOTE}
+                  </p>
+                </div>
+                <FieldRenderer
+                  field={field}
+                  values={evalValues}
+                  setValue={setValue}
+                  uploading={Boolean(uploading[field.id])}
+                  uploadFile={uploadFile}
+                  captureGps={captureGps}
+                  preciseGps={preciseGps}
+                  requireLocation={requireLocation}
+                  cameraPaused={cameraPaused}
+                  captureHold={captureHold}
+                  markCapturePending={markCapturePending}
+                  measureDistance={measuredIds.has(field.id) ? measureFenceDistance : undefined}
+                  guide={guide}
+                />
+              </div>
+            );
+          }
           if (field.type !== 'CAMERA') return null;
           if (rejectedIds.has(field.id)) {
             const rev = photoReviews?.[field.id];

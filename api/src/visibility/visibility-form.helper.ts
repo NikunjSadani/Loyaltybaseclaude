@@ -524,6 +524,96 @@ export function validateSubmittedValues(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Partial re-capture — fields the sent-back capture has NO answer for (owner 2026-12-12)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Whether a STORED value counts as "no answer" for this field (TOGGLE false is an answer; a CAMERA needs a key). */
+export function isUnanswered(field: Pick<FormField, 'type'>, v: unknown): boolean {
+  if (field.type === 'TOGGLE') return v === null || v === undefined;
+  if (field.type === 'CAMERA') return readMediaValue(v).key.length === 0;
+  return isBlank(v);
+}
+
+/** A field the rep must be offered on a partial re-capture because the earlier capture has no answer for it. */
+export interface RecaptureMissingField {
+  fieldId: string;
+  /** True when the field was NOT on the form the capture was taken against (added since) — drives the rep's copy. */
+  addedToForm: boolean;
+}
+
+export interface RecaptureMissingFields {
+  /** In CURRENT form order. */
+  fields: RecaptureMissingField[];
+  /**
+   * The FIXED values the listed fields' visibleWhen / requiredWhen clauses key on (fields the re-capture cannot change
+   * — earlier answers), as the exact strings evaluateClause compares (absent → ''). A photo / location value is never
+   * sent: it is reduced to a non-empty placeholder (present) or '' (absent). Outlet-context ids and the listed /
+   * flagged fields themselves are NOT here — the phone has those live.
+   */
+  clauseValues: Record<string, string>;
+}
+
+const PRESENT_PLACEHOLDER = '[present]';
+
+/**
+ * PARTIAL RE-CAPTURE (CHANGES_REQUESTED) — the CURRENT-form fields the earlier capture has no answer for, which the rep
+ * is shown (and the server accepts) alongside the flagged photos. THE single rule shared by the sales list (what the
+ * phone shows) and persistCapture's merge (what the payload may fill), so the two can never drift:
+ *   • the earlier value is unanswered (isUnanswered), AND
+ *   • it is not an APPROVED photo (kept, never replaceable) and not a REJECTED photo (already a flagged re-capture), AND
+ *   • it was ADDED to the form after the capture was taken (not on `captureSchema`) — new optional fields included,
+ *     the rep never had the chance to answer them — OR it can be required (`required` / `requiredWhen`): an answer the
+ *     server would otherwise refuse for. An OPTIONAL field that was already on the form and left blank stays as the rep
+ *     left it (re-opening it would widen the re-take beyond what was asked).
+ * Visibility is NOT decided here (a clause may key on another listed field the rep fills now): the phone evaluates it
+ * live with `clauseValues`, and validation decides it on the merged values at submit.
+ * `captureSchema` null/undefined (no snapshot of the capture's form) → no field counts as "added".
+ */
+export function recaptureMissingFields(
+  schema: VisibilityFormSchema | null | undefined,
+  priorValues: Record<string, unknown> | null | undefined,
+  priorReviews: PhotoReviews | null | undefined,
+  captureSchema?: VisibilityFormSchema | null,
+): RecaptureMissingFields {
+  const fields = schema?.fields ?? [];
+  const prior = priorValues ?? {};
+  const reviews = priorReviews ?? {};
+  const captureIds = captureSchema ? new Set((captureSchema.fields ?? []).map((f) => f.id)) : null;
+  const listed: Array<FormField & { addedToForm: boolean }> = [];
+  for (const f of [...fields].sort((a, b) => (a.order ?? 0) - (b.order ?? 0))) {
+    if (!isUnanswered(f, prior[f.id])) continue;
+    if (f.type === 'CAMERA' && reviews[f.id]) continue; // approved (kept) or rejected (flagged re-capture)
+    const addedToForm = !!captureIds && !captureIds.has(f.id);
+    if (!addedToForm && !f.required && !f.requiredWhen) continue;
+    listed.push({ ...f, addedToForm });
+  }
+  const live = new Set<string>([
+    ...listed.map((f) => f.id),
+    ...Object.entries(reviews).filter(([, r]) => r?.status !== 'APPROVED').map(([id]) => id),
+    ...(OUTLET_CONTEXT_FIELD_IDS as readonly string[]),
+  ]);
+  const typeOf = new Map(fields.map((f) => [f.id, f.type]));
+  const clauseValues: Record<string, string> = {};
+  for (const f of listed) {
+    for (const clause of [f.visibleWhen, f.requiredWhen]) {
+      if (!clause || live.has(clause.fieldId)) continue;
+      const raw = prior[clause.fieldId];
+      const t = typeOf.get(clause.fieldId);
+      clauseValues[clause.fieldId] =
+        raw === null || raw === undefined
+          ? ''
+          : t === 'CAMERA' || t === 'GPS_POINT' || typeof raw === 'object'
+            ? PRESENT_PLACEHOLDER
+            : String(raw);
+    }
+  }
+  return {
+    fields: listed.map((f) => ({ fieldId: f.id, addedToForm: f.addedToForm })),
+    clauseValues,
+  };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Per-photo review — CAMERA-field sets + server-authoritative derived status
 // (VISIBILITY-PER-PHOTO-APPROVAL)
 // ─────────────────────────────────────────────────────────────────────────────
