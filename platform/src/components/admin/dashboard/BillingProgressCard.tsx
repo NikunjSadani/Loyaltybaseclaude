@@ -26,7 +26,7 @@ import { BillingComparison } from './BillingComparison';
 import { AlertCircle, ChevronLeft, ChevronRight, Download, Loader2, Receipt, RefreshCw } from 'lucide-react';
 import { authHeader } from '@/lib/api-client';
 import { isInrUnit } from '@/lib/format-inr';
-import { displayPct, fmtAchieved, fmtAchievedWithUnit, fmtTarget, fmtTargetWithUnit, formatTargetPair } from '@/lib/target-display';
+import { displayPct, fmtAchieved, fmtAchievedWithUnit, fmtTarget, fmtTargetWithUnit, formatTargetPair, isTargetMet } from '@/lib/target-display';
 import { formatISTDate } from '@/lib/ist-date';
 import { type DashboardProgram, PROGRAM_URL_PARAM } from '@/lib/dashboard-program';
 import { ALL_TIME, effectiveDashboardMonth } from '@/lib/dashboard-month';
@@ -152,6 +152,23 @@ export function fmtBillingAmount(
   other?: number | null,
 ): string {
   return kind === 'target' ? fmtTargetWithUnit(value, unit, other) : fmtAchievedWithUnit(value, unit, other);
+}
+
+/**
+ * Billed + target shown TOGETHER on this card (headline totals, every bucket tile) — always at the unit's display
+ * precision (whole rupees for INR), so every tile reads alike (owner 2026-12-12: the "Achieved (100%+)" tile showed
+ * "₹1,41,77,610.05" beside whole-rupee tiles). While short: billed rounds toward zero, target rounds UP (the shared
+ * rule). Once MET both round DOWN the same way — floor is monotonic, so a met pair can never read as short (the reason
+ * the shared rule shows exact figures), without the paise decimals. No target → "—"; no sales → "No sales yet".
+ */
+export function fmtBillingPair(
+  achieved: number | null | undefined, target: number | null | undefined, unit: string | null | undefined,
+): { achieved: string; target: string } {
+  // No paired figure passed → each rounds toward zero at the unit's precision (never the exact met display).
+  if (isTargetMet(achieved, target)) {
+    return { achieved: fmtAchievedWithUnit(achieved, unit), target: fmtAchievedWithUnit(target, unit) };
+  }
+  return formatTargetPair(achieved, target, unit);
 }
 
 /** Exact-cell / tooltip / aria figure (unit in the column header) — same rules as fmtBillingAmount. */
@@ -719,6 +736,7 @@ function BillingBody({
   const behindWord = isPast ? 'missed target' : 'behind pace';
   const behindListLabel = isPast ? 'Missed target' : 'Behind pace';
   const hasPace = data.pacePct !== null && data.pacePct !== undefined && data.daysElapsed !== null && data.daysElapsed !== undefined;
+  const totalsPair = fmtBillingPair(totals.achievedSum, totals.targetSum, unit);
 
   return (
     <>
@@ -728,10 +746,10 @@ function BillingBody({
         <div className="rounded-lg bg-gray-50 border border-gray-100 px-3 py-2.5 min-w-0 sm:col-span-2">
           <p className="text-[11px] text-gray-500" data-testid="billing-totals-label">Billed vs target (outlets with a target)</p>
           <p className="text-xl font-bold text-gray-900 break-words" data-testid="billing-totals">
-            {/* A met-PAIR (round-6 #7): billed ↓ / target ↑ while short, both exact once met. */}
-            <span title={fmtBillingExact(totals.achievedSum, unit)}>{fmtBillingAmount(totals.achievedSum, unit, 'achieved', totals.targetSum)}</span>
+            {/* A PAIR (fmtBillingPair): billed ↓ / target ↑ while short, both ↓ once met — whole rupees either way. */}
+            <span title={fmtBillingExact(totals.achievedSum, unit)}>{totalsPair.achieved}</span>
             <span className="text-sm font-medium text-gray-500">
-              {' '}of <span title={fmtBillingExact(totals.targetSum, unit, 'target')}>{fmtBillingAmount(totals.targetSum, unit, 'target', totals.achievedSum)}</span>
+              {' '}of <span title={fmtBillingExact(totals.targetSum, unit, 'target')}>{totalsPair.target}</span>
               {' '}({pctOf(totals.achievedSum, totals.targetSum)})
             </span>
           </p>
@@ -812,8 +830,9 @@ function BucketButton({
   onOpen: (key: BillingListKey, label: string) => void;
   prominent?: boolean;
 }) {
-  // Target + billed as a MET PAIR (round-7 #1): exact equal figures once the bucket's total is met.
-  const pair = formatTargetPair(bucket.achievedSum, bucket.targetSum, unit);
+  // Target + billed as a PAIR, at the same whole-rupee precision as the headline (a met bucket — always
+  // "Achieved (100%+)" — rounds both down instead of showing paise decimals).
+  const pair = fmtBillingPair(bucket.achievedSum, bucket.targetSum, unit);
   const target = pair.target;
   const billed = pair.achieved;
   // Screen readers get the EXACT figures (the compact L / Cr text is for the eye). A zero-count bucket is
