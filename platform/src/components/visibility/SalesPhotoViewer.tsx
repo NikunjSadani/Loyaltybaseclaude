@@ -287,10 +287,18 @@ export function SalesPhotoLightbox({
   const photo = photos[safeIndex];
   useBodyScrollLock();
 
+  const hasPrev = safeIndex > 0;
+  const hasNext = safeIndex < count - 1;
+  const prevRef = useRef<HTMLButtonElement>(null);
+  const nextRef = useRef<HTMLButtonElement>(null);
+
+  // No wrap-around (owner 2026-12-12): the first photo has no "previous", the last has no "next" — the arrow
+  // buttons, ← / → and swipes all stop at the ends, so the viewer never jumps from the last photo back to the first.
   const go = useCallback(
     (delta: number) => {
-      if (count < 2) return;
-      onIndexChange((safeIndex + delta + count) % count);
+      const target = safeIndex + delta;
+      if (target < 0 || target > count - 1 || target === safeIndex) return;
+      onIndexChange(target);
     },
     [count, safeIndex, onIndexChange],
   );
@@ -300,6 +308,14 @@ export function SalesPhotoLightbox({
     closeRef.current?.focus();
     return () => { try { opener?.focus?.(); } catch { /* opener gone */ } };
   }, []);
+
+  // Reaching an end removes that arrow; if it had focus, keep focus inside the dialog (on the other arrow, else
+  // the close button) so ← / → and the focus trap keep working.
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root || root.contains(document.activeElement)) return;
+    (prevRef.current ?? nextRef.current ?? closeRef.current)?.focus();
+  }, [safeIndex]);
 
   if (!photo) return null;
 
@@ -371,17 +387,17 @@ export function SalesPhotoLightbox({
           testId="photo-lightbox-img"
           showSpinner
         />
-        {count > 1 && (
-          <>
-            <button type="button" onClick={() => go(-1)} aria-label="Previous photo"
-              className="absolute left-1 top-1/2 -translate-y-1/2 p-2 rounded-full bg-black/40 text-white focus:outline-none focus:ring-2 focus:ring-white">
-              <ChevronLeft className="h-6 w-6" />
-            </button>
-            <button type="button" onClick={() => go(1)} aria-label="Next photo"
-              className="absolute right-1 top-1/2 -translate-y-1/2 p-2 rounded-full bg-black/40 text-white focus:outline-none focus:ring-2 focus:ring-white">
-              <ChevronRight className="h-6 w-6" />
-            </button>
-          </>
+        {hasPrev && (
+          <button ref={prevRef} type="button" onClick={() => go(-1)} aria-label="Previous photo"
+            className="absolute left-1 top-1/2 -translate-y-1/2 p-2 rounded-full bg-black/40 text-white focus:outline-none focus:ring-2 focus:ring-white">
+            <ChevronLeft className="h-6 w-6" />
+          </button>
+        )}
+        {hasNext && (
+          <button ref={nextRef} type="button" onClick={() => go(1)} aria-label="Next photo"
+            className="absolute right-1 top-1/2 -translate-y-1/2 p-2 rounded-full bg-black/40 text-white focus:outline-none focus:ring-2 focus:ring-white">
+            <ChevronRight className="h-6 w-6" />
+          </button>
         )}
       </div>
       <div className="px-4 pt-3 space-y-1 text-white" style={{ paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))' }}>

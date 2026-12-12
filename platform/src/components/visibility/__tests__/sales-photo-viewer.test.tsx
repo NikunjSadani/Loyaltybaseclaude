@@ -11,6 +11,8 @@
  * SPV7: the viewer shows THIS photo's "Taken by" (a carried-forward photo keeps its own), a spinner while loading,
  *       a live counter, and locks page scroll while open
  * SPV8: whole-capture reject → the reason once; a closed never-reviewed window → "Not reviewed"
+ * SPV10: no wrap-around — no "Previous" on the first photo / "Next" on the last; keys + swipes stop at the ends
+ * SPV11: a single photo shows no arrows
  */
 import React from 'react';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
@@ -91,7 +93,8 @@ describe('SPV — sales photo viewer', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Next photo' }));
     expect(screen.getByTestId('photo-lightbox-counter')).toHaveTextContent('3 / 3');
-    fireEvent.keyDown(dlg, { key: 'ArrowRight' }); // wraps
+    fireEvent.keyDown(dlg, { key: 'ArrowLeft' });
+    fireEvent.keyDown(dlg, { key: 'ArrowLeft' });
     expect(screen.getByTestId('photo-lightbox-counter')).toHaveTextContent('1 / 3');
     expect(screen.getByTestId('photo-lightbox-fence')).toHaveTextContent("Location couldn't be verified");
     // One-finger swipe left → next.
@@ -188,6 +191,48 @@ describe('SPV — sales photo viewer', () => {
     render(<SalesPhotoThumbStrip data={closed} onOpen={() => {}} />);
     expect(screen.getByTestId('photo-badge-not_reviewed')).toHaveTextContent('Not reviewed');
     expect(screen.queryByTestId('photo-badge-pending')).toBeNull();
+  });
+
+  it('SPV10: no wrap — no "Previous" on the first photo, no "Next" on the last; keys/swipes stop at the ends; focus stays in the viewer', () => {
+    render(<Harness />);
+    fireEvent.click(screen.getByRole('button', { name: /Open photo: Window 1/ }));
+    const dlg = screen.getByRole('dialog');
+    const counter = () => screen.getByTestId('photo-lightbox-counter');
+    // First photo: next only.
+    expect(counter()).toHaveTextContent('1 / 3');
+    expect(screen.queryByRole('button', { name: 'Previous photo' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Next photo' })).toBeInTheDocument();
+    fireEvent.keyDown(dlg, { key: 'ArrowLeft' });
+    fireEvent.touchStart(dlg, { touches: [{ clientX: 100 }] });
+    fireEvent.touchEnd(dlg, { touches: [], changedTouches: [{ clientX: 300 }] }); // swipe right → previous
+    expect(counter()).toHaveTextContent('1 / 3');
+    // Middle photo: both arrows.
+    fireEvent.click(screen.getByRole('button', { name: 'Next photo' }));
+    expect(counter()).toHaveTextContent('2 / 3');
+    expect(screen.getByRole('button', { name: 'Previous photo' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Next photo' })).toBeInTheDocument();
+    // Last photo: previous only; focus moved off the removed "Next" button, still inside the dialog.
+    const nextBtn = screen.getByRole('button', { name: 'Next photo' });
+    nextBtn.focus();
+    fireEvent.click(nextBtn);
+    expect(counter()).toHaveTextContent('3 / 3');
+    expect(screen.queryByRole('button', { name: 'Next photo' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Previous photo' })).toBeInTheDocument();
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Previous photo' }));
+    fireEvent.keyDown(dlg, { key: 'ArrowRight' });
+    fireEvent.touchStart(dlg, { touches: [{ clientX: 300 }] });
+    fireEvent.touchEnd(dlg, { touches: [], changedTouches: [{ clientX: 100 }] }); // swipe left → next
+    expect(counter()).toHaveTextContent('3 / 3');
+  });
+
+  it('SPV11: a single photo shows no arrows', () => {
+    const one: SalesCapturePhotos = { ...DATA, photos: [DATA.photos[0]] };
+    render(<Harness data={one} />);
+    fireEvent.click(screen.getByRole('button', { name: /Open photo: Window 1/ }));
+    expect(screen.queryByRole('button', { name: 'Previous photo' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Next photo' })).toBeNull();
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'ArrowRight' });
+    expect(screen.getByTestId('photo-lightbox-counter')).toHaveTextContent('1 / 1');
   });
 
   it('SPV9: never silent — a flagged photo / whole reject with no reason says "No reason recorded"; hideCaptureReason drops the line', () => {
