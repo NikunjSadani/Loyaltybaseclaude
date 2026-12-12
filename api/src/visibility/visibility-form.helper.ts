@@ -369,6 +369,8 @@ const FALSE_TOKENS = new Set(['false', '0', 'no', 'off']);
 export interface SubmissionValidationResult {
   /** Human-readable per-field validation messages; empty = valid. */
   errors: string[];
+  /** The field id each `errors` entry is about (same order / length). */
+  errorFieldIds: string[];
   /**
    * The validated values PROJECTED to only the schema's field ids AND only the
    * fields visible under the submitted values. Hidden fields and unknown client
@@ -394,6 +396,11 @@ export function validateSubmittedValues(
   submitted: Record<string, unknown> | null | undefined,
 ): SubmissionValidationResult {
   const errors: string[] = [];
+  const errorFieldIds: string[] = [];
+  const fail = (field: FormField, message: string) => {
+    errors.push(message);
+    errorFieldIds.push(field.id);
+  };
   const projected: Record<string, unknown> = {};
   const values: Record<string, unknown> = submitted ?? {};
 
@@ -408,7 +415,7 @@ export function validateSubmittedValues(
         : isBlank(rawValue);
 
     if (isFieldRequired(field, values) && empty) {
-      errors.push(`Field "${field.label}" (${field.id}) is required.`);
+      fail(field, `Field "${field.label}" (${field.id}) is required.`);
       continue;
     }
 
@@ -418,7 +425,7 @@ export function validateSubmittedValues(
       case 'NUMBER': {
         const n = Number(String(rawValue));
         if (!isFinite(n) || isNaN(n)) {
-          errors.push(`Field "${field.label}" (${field.id}) must be a valid number.`);
+          fail(field, `Field "${field.label}" (${field.id}) must be a valid number.`);
           continue;
         }
         break;
@@ -426,7 +433,7 @@ export function validateSubmittedValues(
       case 'DATE': {
         const d = new Date(String(rawValue));
         if (isNaN(d.getTime())) {
-          errors.push(`Field "${field.label}" (${field.id}) must be a valid date.`);
+          fail(field, `Field "${field.label}" (${field.id}) must be a valid date.`);
           continue;
         }
         break;
@@ -437,7 +444,7 @@ export function validateSubmittedValues(
           TRUE_TOKENS.has(String(rawValue).toLowerCase()) ||
           FALSE_TOKENS.has(String(rawValue).toLowerCase());
         if (!ok) {
-          errors.push(`Field "${field.label}" (${field.id}) must be yes/no.`);
+          fail(field, `Field "${field.label}" (${field.id}) must be yes/no.`);
           continue;
         }
         break;
@@ -445,7 +452,7 @@ export function validateSubmittedValues(
       case 'DROPDOWN': {
         if (Array.isArray(field.options) && field.options.length > 0) {
           if (!field.options.map(String).includes(String(rawValue))) {
-            errors.push(`Field "${field.label}" (${field.id}) has an invalid selection.`);
+            fail(field, `Field "${field.label}" (${field.id}) has an invalid selection.`);
             continue;
           }
         }
@@ -461,7 +468,7 @@ export function validateSubmittedValues(
         const allowed = new Set((field.options ?? []).map(String));
         const bad = arr.find((v) => !allowed.has(v));
         if (bad !== undefined) {
-          errors.push(`Field "${field.label}" (${field.id}) contains an invalid option "${bad}".`);
+          fail(field, `Field "${field.label}" (${field.id}) contains an invalid option "${bad}".`);
           continue;
         }
         break;
@@ -471,7 +478,7 @@ export function validateSubmittedValues(
         // GPS is a 400, never a silently-empty geo (H1). A required-but-missing GPS field
         // is already caught by the `empty` check above.
         if (parseGpsPoint(rawValue) === null) {
-          errors.push(`Field "${field.label}" (${field.id}) must be a valid GPS location (lat/lng).`);
+          fail(field, `Field "${field.label}" (${field.id}) must be a valid GPS location (lat/lng).`);
           continue;
         }
         break;
@@ -483,7 +490,7 @@ export function validateSubmittedValues(
         // parseGpsPoint + the per-field accuracy cap (D2). A photo with no geo stays valid.
         const media = readMediaValue(rawValue);
         if (!media.key) {
-          errors.push(`Field "${field.label}" (${field.id}) has an invalid media reference.`);
+          fail(field, `Field "${field.label}" (${field.id}) has an invalid media reference.`);
           continue;
         }
         const rawGeo =
@@ -493,7 +500,7 @@ export function validateSubmittedValues(
         if (rawGeo !== undefined && rawGeo !== null) {
           const point = media.geo ? parseGpsPoint(media.geo) : null;
           if (!point) {
-            errors.push(
+            fail(field, 
               `Field "${field.label}" (${field.id}) has a malformed or out-of-range photo location.`,
             );
             continue;
@@ -501,7 +508,7 @@ export function validateSubmittedValues(
           if (typeof field.gpsMaxAccuracy === 'number' && field.gpsMaxAccuracy > 0) {
             const acc = Number(media.geo?.accuracy);
             if (isFinite(acc) && acc > field.gpsMaxAccuracy) {
-              errors.push(
+              fail(field, 
                 // Rep-facing: no ±accuracy figure (owner 2026-11-28 — reps read it as the distance from the outlet).
                 `Field "${field.label}" (${field.id}): the photo's location is not precise enough — move to open sky and recapture.`,
               );
@@ -520,7 +527,7 @@ export function validateSubmittedValues(
     projected[field.id] = rawValue;
   }
 
-  return { errors, values: projected };
+  return { errors, errorFieldIds, values: projected };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -563,9 +570,17 @@ export interface RecaptureMissingFields {
 
 const PRESENT_PLACEHOLDER = '[present]';
 
-/** An answered, non-photo earlier value that no longer validates for this (current) field — type / options only. */
+/** Every capture photo lives under this folder — a CAMERA value outside it is not a photo (e.g. a TEXT answer kept
+ *  after the field was re-typed to CAMERA). Mirrors the capture service's media-ownership prefix. */
+const CAPTURE_MEDIA_PREFIX = 'visibility-media/';
+
+/**
+ * An answered earlier value that no longer validates for this (current) field: type / options / photo rules (e.g. a
+ * tightened gpsMaxAccuracy) — or, for a CAMERA field, a value that is not a capture photo at all (re-typed field).
+ * Called only for values the re-take would KEEP without review (never an approved / flagged photo).
+ */
 function priorAnswerInvalid(field: FormField, v: unknown): boolean {
-  if (field.type === 'CAMERA') return false;
+  if (field.type === 'CAMERA' && !readMediaValue(v).key.startsWith(CAPTURE_MEDIA_PREFIX)) return true;
   const probe = { ...field, required: false, visibleWhen: undefined, requiredWhen: undefined } as FormField;
   return validateSubmittedValues({ captureGpsOnSubmit: false, fields: [probe] }, { [field.id]: v }).errors.length > 0;
 }
@@ -578,7 +593,10 @@ function priorAnswerInvalid(field: FormField, v: unknown): boolean {
  *   • unanswered earlier, and ADDED to the form since (not on `captureSchema`) → listed when VISIBLE;
  *   • unanswered earlier, already on that form → listed only when VISIBLE AND effectively REQUIRED (an optional field
  *     the rep left blank stays as they left it);
- *   • answered earlier but INVALID for the current field (non-photo) → listed when VISIBLE (it can only be fixed here).
+ *   • answered earlier but INVALID for the current field → listed when VISIBLE (it can only be fixed here): a non-photo
+ *     answer that no longer fits, OR a KEPT unreviewed photo that breaks a tightened photo rule (e.g. gpsMaxAccuracy)
+ *     or is not a photo at all (field re-typed to CAMERA). APPROVED photos are never re-judged (the merge exempts them
+ *     from per-photo rules — they were accepted under the form they were taken on).
  * Visible / required are evaluated exactly as validation will on the merge — `{ ...priorValues, ...ctx }` (ctx = the
  * server outlet context, e.g. `__subProgram__`) — EXCEPT a clause keyed on another candidate or a flagged photo, whose
  * value the rep sets now: such a field is listed and the phone decides it live (with `clauseValues`).

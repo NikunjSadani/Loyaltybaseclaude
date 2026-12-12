@@ -48,6 +48,7 @@ import {
   applicableCameraFields,
   recaptureMissingFields,
   RecaptureMissingFields,
+  evaluateVisibleWhen,
 } from './visibility-form.helper';
 import { appendReviewEvents } from './visibility-review-events';
 import { noteVisibilityPortalCapture } from './visibility-portal-go-live';
@@ -1377,6 +1378,11 @@ export class VisibilityCaptureService {
     // What THIS request actually contributed to the stored values (a merge ignores every other key) — the location
     // gate and the stored representative fix judge only these. A fresh / whole-capture re-capture: the whole payload.
     let acceptedRequest: Record<string, unknown> = cleaned;
+    // Re-take only (set in the merge): what the phone showed as editable + whether the form moved on since the capture.
+    let offeredFieldIds = new Set<string>();
+    let formChangedSinceCapture = false;
+    // The schema validation runs on — the form itself, except APPROVED carried photos are exempt from per-photo rules.
+    let validationSchema: VisibilityFormSchema = schema;
 
     if (isMerge) {
       const priorReviews = readPhotoReviews(priorRow!.photoReviews);
@@ -1405,8 +1411,19 @@ export class VisibilityCaptureService {
       //       decides whether it may stay empty).
       // A payload can never overwrite an earlier answer or an approved photo — and a non-photo answer that can't be
       // accepted is REFUSED in plain words (never silently dropped): the form changed since the phone loaded it.
+      // What the phone was shown as editable this re-take: the flagged photos + the listed fields. A validation error on
+      // anything else (or any error once the form version moved on) means the phone's form is stale → reopen hint.
+      offeredFieldIds = new Set<string>([
+        ...Object.entries(priorReviews).filter(([, r]) => r?.status === 'REJECTED').map(([id]) => id),
+        ...missing.keys(),
+      ]);
+      formChangedSinceCapture = typeof priorRow!.formVersion === 'number' && priorRow!.formVersion !== formVersion;
       const merged: Record<string, unknown> = { ...priorValues };
       acceptedRequest = {};
+      // NOTE (unreachable full-form case): the phone always shows the PARTIAL form for a CHANGES_REQUESTED capture —
+      // that status is only ever derived from ≥1 REJECTED photo review (deriveCaptureStatus) and the sales list always
+      // returns photoReviews, so the sheet's partial check holds. A phone therefore never sends earlier answers here; a
+      // changed one means a stale / crafted payload and is refused below rather than silently dropped.
       for (const f of schema.fields ?? []) {
         if (f.type !== 'CAMERA' && !missing.has(f.id) && has(f.id)) {
           const same = JSON.stringify(cleaned[f.id] ?? null) === JSON.stringify(priorValues[f.id] ?? null);
@@ -1415,9 +1432,6 @@ export class VisibilityCaptureService {
               `"${f.label}" can’t be changed on this re-take — the form was changed. Close and reopen this outlet to see the latest fields.`,
             );
           }
-        }
-        if (f.type !== 'CAMERA' && missing.get(f.id) === 'INVALID' && !has(f.id)) {
-          delete merged[f.id];
         }
         if (f.type === 'CAMERA') {
           const pr = priorReviews[f.id];
@@ -1437,15 +1451,41 @@ export class VisibilityCaptureService {
           acceptedRequest[f.id] = cleaned[f.id];
         }
       }
+      // An earlier answer that no longer fits (INVALID) must be answered on the phone — the phone sends the key even when
+      // the rep leaves it empty (null). Not sent at all = an old phone build that never showed it → refuse (never drop it
+      // silently), unless the field is hidden for this capture anyway (validation would drop it).
+      for (const f of schema.fields ?? []) {
+        if (missing.get(f.id) !== 'INVALID' || has(f.id)) continue;
+        if (evaluateVisibleWhen(f, { ...merged, ...ctx })) {
+          throw new BadRequestException(
+            `"${f.label}" needs a new answer — the form was changed. Close and reopen this outlet to see the latest fields.`,
+          );
+        }
+        delete merged[f.id];
+      }
       effectiveRaw = merged;
+      // APPROVED photos are authoritative: they were accepted under the form they were taken on, so a photo rule
+      // tightened since (e.g. gpsMaxAccuracy) never re-judges them. Media-ownership checks below still apply.
+      const approvedIds = new Set(Object.keys(carriedReviews));
+      if (approvedIds.size > 0) {
+        validationSchema = {
+          ...schema,
+          fields: (schema.fields ?? []).map((f) =>
+            approvedIds.has(f.id) && f.type === 'CAMERA' ? { ...f, gpsMaxAccuracy: undefined } : f,
+          ),
+        };
+      }
     }
 
-    const { errors, values } = validateSubmittedValues(schema, { ...effectiveRaw, ...ctx });
+    const { errors, errorFieldIds, values } = validateSubmittedValues(validationSchema, { ...effectiveRaw, ...ctx });
     if (errors.length > 0) {
-      // A re-take only shows the flagged photos + the fields listed when the phone loaded the outlet: a failure here
-      // means the form changed since — tell the rep what to do, not just what is wrong.
+      // Re-take only: when an error is about a field the phone did NOT show as editable (or the form changed since the
+      // capture), the phone's form is stale — tell the rep what to do. Otherwise (incl. every fresh capture, Deoleo
+      // included) the message is unchanged.
+      const stale =
+        isMerge && (formChangedSinceCapture || errorFieldIds.some((id) => !offeredFieldIds.has(id)));
       throw new BadRequestException(
-        `Form validation failed: ${errors.join(' | ')}${isMerge ? ` ${RECAPTURE_REOPEN_HINT}` : ''}`,
+        `Form validation failed: ${errors.join(' | ')}${stale ? ` ${RECAPTURE_REOPEN_HINT}` : ''}`,
       );
     }
 

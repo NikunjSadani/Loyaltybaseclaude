@@ -1410,9 +1410,15 @@ describe('VisibilityCaptureService', () => {
           Promise.resolve(args?.where?.status === 'APPROVED' ? null : p2),
         );
         mockPrisma.visibilityCapture.findUnique.mockResolvedValue(p2);
-        // Not re-answered → the stale answer is cleared, validation names it.
+        // Not sent at all (an old phone that never showed it) → refused in plain words, never dropped silently.
         await expect(
           service.resubmitCapture(user, 'cap1', { formValues: { shelf: 'visibility-media/t1/shelf-NEW.jpg', geo1, display: 'Shelf' } }),
+        ).rejects.toThrow('"Size" needs a new answer — the form was changed. Close and reopen this outlet to see the latest fields.');
+        // Sent empty (the phone showed it, the rep cleared it) → validation names it (required).
+        await expect(
+          service.resubmitCapture(user, 'cap1', {
+            formValues: { shelf: 'visibility-media/t1/shelf-NEW.jpg', geo1, display: 'Shelf', size: null },
+          }),
         ).rejects.toThrow('Field "Size" (size) is required.');
         await service.resubmitCapture(user, 'cap1', {
           formValues: { shelf: 'visibility-media/t1/shelf-NEW.jpg', geo1, display: 'Shelf', size: 'M' },
@@ -1490,6 +1496,69 @@ describe('VisibilityCaptureService', () => {
           ],
           clauseValues: {},
         });
+      });
+    });
+
+    describe('photo rules tightened after the capture (same form version → no reopen hint)', () => {
+      const geoOf = (accuracy: number) => ({ lat: 12.9001, lng: 77.5001, accuracy, capturedAt: new Date().toISOString() });
+      const strictForm = {
+        clientId: 't1',
+        version: 3,
+        formSchema: {
+          captureGpsOnSubmit: false,
+          fields: [
+            { id: 'front', type: 'CAMERA', label: 'Front', required: true, order: 1, gpsMaxAccuracy: 20 },
+            { id: 'shelf', type: 'CAMERA', label: 'Shelf', required: true, order: 2, gpsMaxAccuracy: 20 },
+            { id: 'window', type: 'CAMERA', label: 'Window', required: false, order: 3, gpsMaxAccuracy: 20 },
+          ],
+        },
+      };
+      const loosePrior = {
+        ...priorCapture,
+        photoReviews: {
+          front: { status: 'APPROVED', reviewedAt: 'x', reviewedByUserId: 'admin1' },
+          shelf: { status: 'REJECTED', reviewedAt: 'x', reviewedByUserId: 'admin1', reasonCode: 'BLURRY' },
+        },
+        formValues: {
+          front: { key: 'visibility-media/t1/front-APPROVED.jpg', geo: geoOf(45) }, // approved under the old 50 m cap
+          shelf: 'visibility-media/t1/shelf-OLD.jpg',
+          window: { key: 'visibility-media/t1/window-KEPT.jpg', geo: geoOf(45) }, // kept, unreviewed, now too imprecise
+        },
+      };
+      beforeEach(() => {
+        mockPrisma.visibilityForm.findUnique.mockResolvedValue(strictForm);
+        mockPrisma.visibilityCapture.findFirst.mockImplementation((args: { where?: { status?: string } }) =>
+          Promise.resolve(args?.where?.status === 'APPROVED' ? null : loosePrior),
+        );
+        mockPrisma.visibilityCapture.findUnique.mockResolvedValue(loosePrior);
+      });
+
+      it('an APPROVED photo is never re-judged; a kept unreviewed photo that no longer fits must be re-taken', async () => {
+        // The kept Window photo is offered (INVALID) — an old phone that does not send it is refused, never stuck silently.
+        await expect(
+          service.resubmitCapture(user, 'cap1', { formValues: { shelf: { key: 'visibility-media/t1/shelf-NEW.jpg', geo: geoOf(5) } } }),
+        ).rejects.toThrow('"Window" needs a new answer');
+        // Re-shot (or cleared, it is optional) → accepted; the approved Front stays as stored despite the tighter cap.
+        await service.resubmitCapture(user, 'cap1', {
+          formValues: {
+            shelf: { key: 'visibility-media/t1/shelf-NEW.jpg', geo: geoOf(5) },
+            window: { key: 'visibility-media/t1/window-NEW.jpg', geo: geoOf(6) },
+          },
+        });
+        const fv = mockPrisma.visibilityCapture.update.mock.calls[0][0].data.formValues;
+        expect(fv.front).toEqual(loosePrior.formValues.front);
+        expect(fv.window.key).toBe('visibility-media/t1/window-NEW.jpg');
+      });
+
+      it('a freshly re-shot flagged photo that fails its own rule keeps the ORIGINAL message (no reopen hint)', async () => {
+        const err = await service
+          .resubmitCapture(user, 'cap1', {
+            formValues: { shelf: { key: 'visibility-media/t1/shelf-NEW.jpg', geo: geoOf(40) }, window: null },
+          })
+          .catch((e: Error) => e);
+        expect((err as Error).message).toBe(
+          'Form validation failed: Field "Shelf" (shelf): the photo\'s location is not precise enough — move to open sky and recapture.',
+        );
       });
     });
 

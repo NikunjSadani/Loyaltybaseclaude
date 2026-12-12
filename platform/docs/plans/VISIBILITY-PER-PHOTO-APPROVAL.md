@@ -53,8 +53,13 @@ capture status APPROVED. `getSalesEligible`/report/notify must treat CHANGES_REQ
    "Not answered in your last submission — please fill this in." / "Your last answer no longer fits this form…"), the
    banner counts only fields on screen, an ON_SUBMIT GPS field auto-fills. The merge accepts payload values ONLY for
    non-approved photos + exactly those fields; a changed value for any other non-photo field is REFUSED ("…can't be
-   changed on this re-take — the form was changed. Close and reopen this outlet…"), and a re-take validation failure
-   adds the same reopen hint. The capture is stored against the current form version (as every re-take already was).
+   changed on this re-take — the form was changed. Close and reopen this outlet…"). A re-take validation failure adds
+   the reopen hint ONLY when an error concerns a field the phone did not show as editable or the form version moved on
+   since the capture (otherwise the message is unchanged). INVALID also covers a KEPT unreviewed photo that breaks a
+   tightened photo rule (e.g. gpsMaxAccuracy) or is not a photo (field re-typed to CAMERA) — the rep re-takes it;
+   APPROVED photos are exempt from per-photo rules on the merge (media-ownership still checked). The phone sends an
+   INVALID field left empty as null; an INVALID visible field not sent at all (old build) is refused ("…needs a new
+   answer…"). The capture is stored against the current form version (as every re-take already was).
 4. **Queue detail** (`extractMedia`/adminGetCapture) — return each photo's `review` state so the FE can render
    per-photo controls.
 

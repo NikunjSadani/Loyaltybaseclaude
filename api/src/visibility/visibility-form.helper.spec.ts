@@ -141,6 +141,31 @@ describe('recaptureMissingFields (partial re-capture — fields the earlier capt
     );
   });
 
+  it('kept photos: an unreviewed photo breaking a tightened rule, or a non-photo value in a re-typed CAMERA field, is INVALID; an APPROVED one never', () => {
+    const geo = { lat: 12.9, lng: 77.5, accuracy: 45 };
+    const schema: VisibilityFormSchema = {
+      captureGpsOnSubmit: false,
+      fields: [
+        f('front', { type: 'CAMERA', required: true, order: 1, gpsMaxAccuracy: 20 }),
+        f('shelf', { type: 'CAMERA', required: true, order: 2 }),
+        f('kept', { type: 'CAMERA', required: false, order: 3, gpsMaxAccuracy: 20 }),
+        f('retyped', { type: 'CAMERA', required: false, order: 4 }),
+        f('fine', { type: 'CAMERA', required: false, order: 5, gpsMaxAccuracy: 50 }),
+      ],
+    };
+    const p = {
+      front: { key: 'visibility-media/t1/front.jpg', geo }, // APPROVED — never re-judged
+      shelf: 'visibility-media/t1/shelf.jpg', // REJECTED — a flagged re-take, not listed
+      kept: { key: 'visibility-media/t1/kept.jpg', geo }, // unreviewed, now too imprecise
+      retyped: 'a typed answer', // was TEXT
+      fine: { key: 'visibility-media/t1/fine.jpg', geo },
+    };
+    expect(recaptureMissingFields(schema, p, reviews, schema).fields).toEqual([
+      { fieldId: 'kept', reason: 'INVALID' },
+      { fieldId: 'retyped', reason: 'INVALID' },
+    ]);
+  });
+
   it('an earlier answer that no longer fits the field (option removed) is offered as INVALID', () => {
     const schema: VisibilityFormSchema = {
       captureGpsOnSubmit: false,

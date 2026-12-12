@@ -625,6 +625,51 @@ describe('VisibilityCaptureForm — partial re-capture shows fields the last sub
     expect(screen.queryByTestId('partial-recapture-missing-note')).not.toBeInTheDocument();
   });
 
+  it('a kept photo that no longer fits is offered as a camera with photo wording; an optional unfitting answer left empty is sent as null', async () => {
+    const compressed = new Blob([new Uint8Array([9, 9])], { type: 'image/jpeg' });
+    vi.spyOn(imageCompression, 'compress').mockResolvedValue(compressed);
+    uploadSalesMedia.mockResolvedValue({ success: true, data: { key: 'visibility-media/c1/reshot.jpg' } });
+    const schema: VisibilityFormSchema = {
+      captureGpsOnSubmit: false,
+      fields: [
+        ...SCHEMA.fields.filter((f) => f.id === 'photo1' || f.id === 'photo2'),
+        { id: 'window', type: 'CAMERA', label: 'Window photo', required: false, order: 8 },
+        { id: 'size', type: 'DROPDOWN', label: 'Size', required: false, order: 9, options: ['S', 'M'] },
+        { id: 'extra', type: 'TEXT', label: 'Extra', required: false, order: 10, requiredWhen: { fieldId: 'size', op: 'eq', value: 'M' } },
+      ],
+    };
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    render(
+      <VisibilityCaptureForm
+        schema={schema}
+        photoReviews={REVIEWS}
+        partialRecapture
+        recaptureMissing={{
+          fields: [
+            { fieldId: 'window', reason: 'INVALID' },
+            { fieldId: 'size', reason: 'INVALID' },
+            { fieldId: 'extra', reason: 'UNANSWERED' },
+          ],
+          clauseValues: {},
+        }}
+        onSubmit={onSubmit}
+      />,
+    );
+    expect(screen.getByTestId('recapture-missing-window')).toHaveTextContent('Your last photo no longer fits this form — take it again or leave it out.');
+    expect(screen.getByTestId('camera-window-open')).toBeInTheDocument();
+    expect(screen.getByTestId('recapture-missing-size')).toHaveTextContent('answer again or leave it blank');
+    // UNANSWERED but NOT required right now (requiredWhen false live) → soft wording, never "please fill this in".
+    expect(screen.getByTestId('recapture-missing-extra')).toHaveTextContent('Not answered in your last submission (optional).');
+
+    await shoot('photo2');
+    await waitFor(() => expect(uploadSalesMedia).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /submit re-capture/i }));
+    });
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][0]).toEqual({ photo2: 'visibility-media/c1/reshot.jpg', window: null, size: null });
+  });
+
   it('no missing fields → the partial re-take is exactly as before (no note, payload = the re-shot photo only)', async () => {
     const compressed = new Blob([new Uint8Array([9, 9])], { type: 'image/jpeg' });
     vi.spyOn(imageCompression, 'compress').mockResolvedValue(compressed);

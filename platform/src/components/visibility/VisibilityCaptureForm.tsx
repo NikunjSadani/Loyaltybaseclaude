@@ -163,13 +163,19 @@ export interface VisibilityCaptureFormProps {
 export const RECAPTURE_NEW_FIELD_NOTE = 'New on this form — please fill this in.';
 export const RECAPTURE_NEW_OPTIONAL_FIELD_NOTE = 'New on this form (optional).';
 export const RECAPTURE_UNANSWERED_FIELD_NOTE = 'Not answered in your last submission — please fill this in.';
+export const RECAPTURE_UNANSWERED_OPTIONAL_FIELD_NOTE = 'Not answered in your last submission (optional).';
 export const RECAPTURE_INVALID_FIELD_NOTE = 'Your last answer no longer fits this form — please answer again.';
 export const RECAPTURE_INVALID_OPTIONAL_FIELD_NOTE = 'Your last answer no longer fits this form — answer again or leave it blank.';
+export const RECAPTURE_INVALID_PHOTO_NOTE = 'Your last photo no longer fits this form — please take it again.';
+export const RECAPTURE_INVALID_OPTIONAL_PHOTO_NOTE = 'Your last photo no longer fits this form — take it again or leave it out.';
 
-/** The note for one offered field, given why it is offered + whether it is required right now. */
-export function recaptureFieldNote(reason: VisibilityRecaptureReason, required: boolean): string {
-  if (reason === 'INVALID') return required ? RECAPTURE_INVALID_FIELD_NOTE : RECAPTURE_INVALID_OPTIONAL_FIELD_NOTE;
-  if (reason === 'UNANSWERED') return RECAPTURE_UNANSWERED_FIELD_NOTE;
+/** The note for one offered field: why it is offered + whether it is required right now (+ photo wording). */
+export function recaptureFieldNote(reason: VisibilityRecaptureReason, required: boolean, isPhoto = false): string {
+  if (reason === 'INVALID') {
+    if (isPhoto) return required ? RECAPTURE_INVALID_PHOTO_NOTE : RECAPTURE_INVALID_OPTIONAL_PHOTO_NOTE;
+    return required ? RECAPTURE_INVALID_FIELD_NOTE : RECAPTURE_INVALID_OPTIONAL_FIELD_NOTE;
+  }
+  if (reason === 'UNANSWERED') return required ? RECAPTURE_UNANSWERED_FIELD_NOTE : RECAPTURE_UNANSWERED_OPTIONAL_FIELD_NOTE;
   return required ? RECAPTURE_NEW_FIELD_NOTE : RECAPTURE_NEW_OPTIONAL_FIELD_NOTE;
 }
 
@@ -654,6 +660,9 @@ export function VisibilityCaptureForm({
           if (!isFieldVisible(f, evalMap)) continue; // hidden → never sent (mirrors the validator)
           const v = working[f.id];
           if (v !== undefined) formValues[f.id] = v;
+          // An earlier answer that no longer fits, left empty: send an explicit null — "the rep saw it and cleared it"
+          // (the server refuses an unsent one, which only an old phone build that never showed it would do).
+          else if (missingAdded.get(f.id) === 'INVALID') formValues[f.id] = null;
         }
       }
       if (errors.length > 0) {
@@ -771,7 +780,7 @@ export function VisibilityCaptureForm({
                 <div className="flex items-start gap-2 bg-blue-50 border border-blue-200 rounded-xl px-3 py-2">
                   <AlertCircle className="h-3.5 w-3.5 text-blue-500 shrink-0 mt-0.5" aria-hidden />
                   <p id={noteId} className="text-[11px] text-blue-800">
-                    {recaptureFieldNote(reason, isFieldRequired(field, evalValues))}
+                    {recaptureFieldNote(reason, isFieldRequired(field, evalValues), field.type === 'CAMERA')}
                   </p>
                 </div>
                 <FieldRenderer
