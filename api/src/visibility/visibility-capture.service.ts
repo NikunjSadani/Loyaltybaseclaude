@@ -101,6 +101,8 @@ export const GUIDE_IMAGE_AS_PHOTO_MESSAGE = 'That photo is a guide reference ima
 
 /** 409 text when a resubmit lost a race with a review of the same capture (lost-update guard). */
 export const CAPTURE_JUST_REVIEWED_MESSAGE = 'This visit was just reviewed — reload';
+/** Appended to a re-take refusal caused by the form changing after the phone loaded it (what the rep should do). */
+export const RECAPTURE_REOPEN_HINT = 'If you can’t see that field, the form was changed — close and reopen this outlet to see the latest fields.';
 /** Re-capture photo list refused on a tenant without photo-view levels (capture missing OR no longer re-capturable). */
 export const RECAPTURE_PHOTOS_UNAVAILABLE =
   "Your last photos aren't available — this visit can no longer be re-taken. Close and reopen to refresh.";
@@ -451,10 +453,13 @@ export class VisibilityCaptureService {
     );
     // Partial re-capture (owner 2026-12-12): the current-form fields a CHANGES_REQUESTED capture has no answer for
     // (e.g. a required field added after it was taken) — the phone shows them next to the flagged photos.
+    const outletById = new Map(outlets.map((o) => [o.id, o]));
     const missingByCapture = await this.recaptureMissingFor(
       user.clientId,
       captures.filter((c) => c.status === 'CHANGES_REQUESTED'),
       schemas,
+      // The SAME server outlet context the merge validates with (e.g. __subProgram__).
+      (c) => outletContextValues(outletById.get(c.outletId) ?? {}),
     );
 
     return {
@@ -840,8 +845,9 @@ export class VisibilityCaptureService {
    */
   private async recaptureMissingFor(
     clientId: string,
-    captures: Array<{ id: string; photoReviews: Prisma.JsonValue | null }>,
+    captures: Array<{ id: string; outletId: string; photoReviews: Prisma.JsonValue | null }>,
     captureSchemas: Map<string, VisibilityFormSchema | null>,
+    ctxOf: (c: { outletId: string }) => Record<string, unknown>,
   ): Promise<Map<string, RecaptureMissingFields>> {
     const out = new Map<string, RecaptureMissingFields>();
     if (captures.length === 0) return out;
@@ -858,7 +864,13 @@ export class VisibilityCaptureService {
     for (const c of captures) {
       const fv = valuesById.get(c.id);
       const prior = fv && typeof fv === 'object' && !Array.isArray(fv) ? (fv as Record<string, unknown>) : {};
-      const res = recaptureMissingFields(schema, prior, readPhotoReviews(c.photoReviews), captureSchemas.get(c.id) ?? null);
+      const res = recaptureMissingFields(
+        schema,
+        prior,
+        readPhotoReviews(c.photoReviews),
+        captureSchemas.get(c.id) ?? null,
+        ctxOf(c),
+      );
       if (res.fields.length > 0) out.set(c.id, res);
     }
     return out;
@@ -1378,17 +1390,35 @@ export class VisibilityCaptureService {
               ])
             ).get(priorRow!.id) ?? null
           : schema;
-      const missingIds = new Set(
-        recaptureMissingFields(schema, priorValues, priorReviews, captureSchema).fields.map((f) => f.fieldId),
+      // Evaluated with the SAME outlet context validation uses below, so "listed" and "validated" agree.
+      const missing = new Map(
+        recaptureMissingFields(schema, priorValues, priorReviews, captureSchema, ctx).fields.map((f) => [
+          f.fieldId,
+          f.reason,
+        ]),
       );
       const has = (k: string) => Object.prototype.hasOwnProperty.call(cleaned, k);
       // Start from the full prior snapshot (keeps non-photo answers stable) and overlay ONLY:
       //   (a) the rep's new media for the non-approved photos, and
-      //   (b) answers for the fields the earlier capture has no answer for (missingIds).
-      // A payload can never overwrite an earlier answer or an approved photo.
+      //   (b) answers for the listed fields (missing) — an earlier answer that no longer fits the form is replaced, or
+      //       cleared when the rep leaves it empty (the phone showed it empty with "no longer fits" — validation then
+      //       decides whether it may stay empty).
+      // A payload can never overwrite an earlier answer or an approved photo — and a non-photo answer that can't be
+      // accepted is REFUSED in plain words (never silently dropped): the form changed since the phone loaded it.
       const merged: Record<string, unknown> = { ...priorValues };
       acceptedRequest = {};
       for (const f of schema.fields ?? []) {
+        if (f.type !== 'CAMERA' && !missing.has(f.id) && has(f.id)) {
+          const same = JSON.stringify(cleaned[f.id] ?? null) === JSON.stringify(priorValues[f.id] ?? null);
+          if (!same) {
+            throw new BadRequestException(
+              `"${f.label}" can’t be changed on this re-take — the form was changed. Close and reopen this outlet to see the latest fields.`,
+            );
+          }
+        }
+        if (f.type !== 'CAMERA' && missing.get(f.id) === 'INVALID' && !has(f.id)) {
+          delete merged[f.id];
+        }
         if (f.type === 'CAMERA') {
           const pr = priorReviews[f.id];
           if (pr && pr.status === 'APPROVED') {
@@ -1401,7 +1431,7 @@ export class VisibilityCaptureService {
             merged[f.id] = cleaned[f.id];
             acceptedRequest[f.id] = cleaned[f.id];
           }
-        } else if (missingIds.has(f.id) && has(f.id)) {
+        } else if (missing.has(f.id) && has(f.id)) {
           // (b) no earlier answer → the rep's answer now.
           merged[f.id] = cleaned[f.id];
           acceptedRequest[f.id] = cleaned[f.id];
@@ -1412,7 +1442,11 @@ export class VisibilityCaptureService {
 
     const { errors, values } = validateSubmittedValues(schema, { ...effectiveRaw, ...ctx });
     if (errors.length > 0) {
-      throw new BadRequestException(`Form validation failed: ${errors.join(' | ')}`);
+      // A re-take only shows the flagged photos + the fields listed when the phone loaded the outlet: a failure here
+      // means the form changed since — tell the rep what to do, not just what is wrong.
+      throw new BadRequestException(
+        `Form validation failed: ${errors.join(' | ')}${isMerge ? ` ${RECAPTURE_REOPEN_HINT}` : ''}`,
+      );
     }
 
     // Defensive anti-tamper re-assert: an APPROVED photo always resolves to the STORED value,

@@ -434,13 +434,19 @@ export function rejectedPhotoFieldIds(reviews?: VisibilityPhotoReviews | null): 
 }
 
 /**
- * Partial re-capture: the fields a sent-back capture has no answer for (server `recaptureMissingFields`). `fields` are in
- * form order; `addedToForm` = added to the form after the capture was taken (drives the rep's copy). `clauseValues` = the
- * fixed earlier answers the listed fields' visibleWhen / requiredWhen clauses key on (already in clause-string form),
- * merged under the live values so show/hide + the required marker match the server.
+ * Why a field is offered on a partial re-capture (server `recaptureMissingFields`): ADDED to the form since the capture
+ * (may be optional) · UNANSWERED earlier and now required · INVALID — the earlier answer no longer fits the field.
+ */
+export type VisibilityRecaptureReason = 'ADDED' | 'UNANSWERED' | 'INVALID';
+
+/**
+ * Partial re-capture: the fields a sent-back capture must (or, for an optional ADDED field, may) answer now. `fields`
+ * are in form order. `clauseValues` = the fixed earlier answers the listed fields' visibleWhen / requiredWhen clauses
+ * key on (already the exact string the server compares), merged under the live values so show/hide + the required
+ * marker match the server.
  */
 export interface VisibilityRecaptureMissing {
-  fields: Array<{ fieldId: string; addedToForm: boolean }>;
+  fields: Array<{ fieldId: string; reason: VisibilityRecaptureReason }>;
   clauseValues: Record<string, string>;
 }
 

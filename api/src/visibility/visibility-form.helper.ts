@@ -534,11 +534,18 @@ export function isUnanswered(field: Pick<FormField, 'type'>, v: unknown): boolea
   return isBlank(v);
 }
 
-/** A field the rep must be offered on a partial re-capture because the earlier capture has no answer for it. */
+/**
+ * Why a field is offered on a partial re-capture:
+ *   ADDED      — not on the form the capture was taken against (added since); may be optional.
+ *   UNANSWERED — on that form, left blank, and now (effectively) required.
+ *   INVALID    — answered, but the answer no longer validates against the current field (option removed / re-typed).
+ */
+export type RecaptureMissingReason = 'ADDED' | 'UNANSWERED' | 'INVALID';
+
+/** A field the rep must be offered on a partial re-capture (see recaptureMissingFields). */
 export interface RecaptureMissingField {
   fieldId: string;
-  /** True when the field was NOT on the form the capture was taken against (added since) — drives the rep's copy. */
-  addedToForm: boolean;
+  reason: RecaptureMissingReason;
 }
 
 export interface RecaptureMissingFields {
@@ -546,55 +553,78 @@ export interface RecaptureMissingFields {
   fields: RecaptureMissingField[];
   /**
    * The FIXED values the listed fields' visibleWhen / requiredWhen clauses key on (fields the re-capture cannot change
-   * — earlier answers), as the exact strings evaluateClause compares (absent → ''). A photo / location value is never
-   * sent: it is reduced to a non-empty placeholder (present) or '' (absent). Outlet-context ids and the listed /
-   * flagged fields themselves are NOT here — the phone has those live.
+   * — earlier answers), as the EXACT string evaluateClause compares (`String(raw)`; absent → ''), so the phone and the
+   * server evaluate the same clause identically. Only a photo / location value is never sent: it becomes a non-empty
+   * placeholder (present) or '' (absent). Outlet-context ids and the listed / flagged fields are NOT here — the phone
+   * has those live.
    */
   clauseValues: Record<string, string>;
 }
 
 const PRESENT_PLACEHOLDER = '[present]';
 
+/** An answered, non-photo earlier value that no longer validates for this (current) field — type / options only. */
+function priorAnswerInvalid(field: FormField, v: unknown): boolean {
+  if (field.type === 'CAMERA') return false;
+  const probe = { ...field, required: false, visibleWhen: undefined, requiredWhen: undefined } as FormField;
+  return validateSubmittedValues({ captureGpsOnSubmit: false, fields: [probe] }, { [field.id]: v }).errors.length > 0;
+}
+
 /**
- * PARTIAL RE-CAPTURE (CHANGES_REQUESTED) — the CURRENT-form fields the earlier capture has no answer for, which the rep
- * is shown (and the server accepts) alongside the flagged photos. THE single rule shared by the sales list (what the
- * phone shows) and persistCapture's merge (what the payload may fill), so the two can never drift:
- *   • the earlier value is unanswered (isUnanswered), AND
- *   • it is not an APPROVED photo (kept, never replaceable) and not a REJECTED photo (already a flagged re-capture), AND
- *   • it was ADDED to the form after the capture was taken (not on `captureSchema`) — new optional fields included,
- *     the rep never had the chance to answer them — OR it can be required (`required` / `requiredWhen`): an answer the
- *     server would otherwise refuse for. An OPTIONAL field that was already on the form and left blank stays as the rep
- *     left it (re-opening it would widen the re-take beyond what was asked).
- * Visibility is NOT decided here (a clause may key on another listed field the rep fills now): the phone evaluates it
- * live with `clauseValues`, and validation decides it on the merged values at submit.
+ * PARTIAL RE-CAPTURE (CHANGES_REQUESTED) — the CURRENT-form fields the rep is shown (and the server accepts an answer
+ * for) alongside the flagged photos. THE single rule shared by the sales list (what the phone shows) and
+ * persistCapture's merge (what the payload may fill), so the two can never drift. Candidates (never an approved or
+ * flagged photo — those have a review):
+ *   • unanswered earlier, and ADDED to the form since (not on `captureSchema`) → listed when VISIBLE;
+ *   • unanswered earlier, already on that form → listed only when VISIBLE AND effectively REQUIRED (an optional field
+ *     the rep left blank stays as they left it);
+ *   • answered earlier but INVALID for the current field (non-photo) → listed when VISIBLE (it can only be fixed here).
+ * Visible / required are evaluated exactly as validation will on the merge — `{ ...priorValues, ...ctx }` (ctx = the
+ * server outlet context, e.g. `__subProgram__`) — EXCEPT a clause keyed on another candidate or a flagged photo, whose
+ * value the rep sets now: such a field is listed and the phone decides it live (with `clauseValues`).
  * `captureSchema` null/undefined (no snapshot of the capture's form) → no field counts as "added".
+ * Nothing added + every visible required field answered validly → `fields: []` (the row stays unchanged).
  */
 export function recaptureMissingFields(
   schema: VisibilityFormSchema | null | undefined,
   priorValues: Record<string, unknown> | null | undefined,
   priorReviews: PhotoReviews | null | undefined,
   captureSchema?: VisibilityFormSchema | null,
+  ctx: Record<string, unknown> = {},
 ): RecaptureMissingFields {
-  const fields = schema?.fields ?? [];
+  const fields = [...(schema?.fields ?? [])].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
   const prior = priorValues ?? {};
   const reviews = priorReviews ?? {};
   const captureIds = captureSchema ? new Set((captureSchema.fields ?? []).map((f) => f.id)) : null;
-  const listed: Array<FormField & { addedToForm: boolean }> = [];
-  for (const f of [...fields].sort((a, b) => (a.order ?? 0) - (b.order ?? 0))) {
-    if (!isUnanswered(f, prior[f.id])) continue;
+
+  const candidates: Array<{ f: FormField; reason: RecaptureMissingReason }> = [];
+  for (const f of fields) {
     if (f.type === 'CAMERA' && reviews[f.id]) continue; // approved (kept) or rejected (flagged re-capture)
-    const addedToForm = !!captureIds && !captureIds.has(f.id);
-    if (!addedToForm && !f.required && !f.requiredWhen) continue;
-    listed.push({ ...f, addedToForm });
+    if (isUnanswered(f, prior[f.id])) {
+      candidates.push({ f, reason: captureIds && !captureIds.has(f.id) ? 'ADDED' : 'UNANSWERED' });
+    } else if (priorAnswerInvalid(f, prior[f.id])) {
+      candidates.push({ f, reason: 'INVALID' });
+    }
   }
-  const live = new Set<string>([
-    ...listed.map((f) => f.id),
-    ...Object.entries(reviews).filter(([, r]) => r?.status !== 'APPROVED').map(([id]) => id),
-    ...(OUTLET_CONTEXT_FIELD_IDS as readonly string[]),
-  ]);
+  const flagged = Object.entries(reviews).filter(([, r]) => r?.status !== 'APPROVED').map(([id]) => id);
+  // Values the rep sets NOW (a clause keyed on one of these is decided live on the phone).
+  const setNow = new Set<string>([...candidates.map((c) => c.f.id), ...flagged]);
+  const evalMap = { ...prior, ...ctx };
+  const holds = (clause: VisibleWhen | undefined, selfId: string) =>
+    !!clause && ((clause.fieldId !== selfId && setNow.has(clause.fieldId)) || evaluateClause(clause, evalMap));
+
+  const listed = candidates.filter(({ f, reason }) => {
+    const visible = !f.visibleWhen || holds(f.visibleWhen, f.id);
+    if (!visible) return false;
+    if (reason !== 'UNANSWERED') return true;
+    return f.required === true || holds(f.requiredWhen, f.id);
+  });
+
+  const listedIds = new Set(listed.map((c) => c.f.id));
+  const live = new Set<string>([...listedIds, ...flagged, ...(OUTLET_CONTEXT_FIELD_IDS as readonly string[])]);
   const typeOf = new Map(fields.map((f) => [f.id, f.type]));
   const clauseValues: Record<string, string> = {};
-  for (const f of listed) {
+  for (const { f } of listed) {
     for (const clause of [f.visibleWhen, f.requiredWhen]) {
       if (!clause || live.has(clause.fieldId)) continue;
       const raw = prior[clause.fieldId];
@@ -602,13 +632,13 @@ export function recaptureMissingFields(
       clauseValues[clause.fieldId] =
         raw === null || raw === undefined
           ? ''
-          : t === 'CAMERA' || t === 'GPS_POINT' || typeof raw === 'object'
+          : t === 'CAMERA' || t === 'GPS_POINT'
             ? PRESENT_PLACEHOLDER
-            : String(raw);
+            : String(raw); // exactly what evaluateClause compares (a multi-select array → "a,b")
     }
   }
   return {
-    fields: listed.map((f) => ({ fieldId: f.id, addedToForm: f.addedToForm })),
+    fields: listed.map(({ f, reason }) => ({ fieldId: f.id, reason })),
     clauseValues,
   };
 }

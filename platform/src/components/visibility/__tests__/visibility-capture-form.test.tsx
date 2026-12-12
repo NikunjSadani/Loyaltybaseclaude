@@ -502,10 +502,10 @@ describe('VisibilityCaptureForm — partial re-capture shows fields the last sub
   // The server: geo1 + brand + count + why have no earlier answer; the earlier "Has display" answer was Yes.
   const MISSING = {
     fields: [
-      { fieldId: 'geo1', addedToForm: true },
-      { fieldId: 'brand', addedToForm: false },
-      { fieldId: 'count', addedToForm: true },
-      { fieldId: 'why', addedToForm: true },
+      { fieldId: 'geo1', reason: 'ADDED' as const },
+      { fieldId: 'brand', reason: 'UNANSWERED' as const },
+      { fieldId: 'count', reason: 'ADDED' as const },
+      { fieldId: 'why', reason: 'ADDED' as const },
     ],
     clauseValues: { hasDisplay: 'Yes' },
   };
@@ -524,7 +524,11 @@ describe('VisibilityCaptureForm — partial re-capture shows fields the last sub
     render(
       <VisibilityCaptureForm schema={SCHEMA} photoReviews={REVIEWS} partialRecapture recaptureMissing={MISSING} onSubmit={vi.fn()} />,
     );
-    expect(screen.getByTestId('partial-recapture-missing-note')).toHaveTextContent(/fill in the fields marked below/i);
+    // Counts only the 3 fields actually on screen ("why" is hidden) → plural.
+    expect(screen.getByTestId('partial-recapture-missing-note')).toHaveTextContent(/see the fields marked below/i);
+    // The note is linked to its field for screen readers.
+    expect(screen.getByLabelText(/Brand on display/)).toHaveAttribute('aria-describedby', 'recapture-note-brand');
+    expect(screen.getByTestId('recapture-missing-geo1')).toHaveAttribute('aria-describedby', 'recapture-note-geo1');
     // Added since → "New on this form"; already on it but required + blank → "Not answered".
     expect(screen.getByTestId('recapture-missing-geo1')).toHaveTextContent('New on this form — please fill this in.');
     expect(screen.getByTestId('recapture-missing-brand')).toHaveTextContent('Not answered in your last submission — please fill this in.');
@@ -579,6 +583,46 @@ describe('VisibilityCaptureForm — partial re-capture shows fields the last sub
     });
     // Never an earlier answer, the approved photo, a hidden field, or the fixed clause value.
     for (const k of ['photo1', 'note', 'hasDisplay', 'why']) expect(payload).not.toHaveProperty(k);
+  });
+
+  it('an OPTIONAL new field is offered softly; an answer that no longer fits says so; a hidden-only list shows no banner', () => {
+    const schema: VisibilityFormSchema = {
+      ...SCHEMA,
+      fields: [
+        ...SCHEMA.fields,
+        { id: 'comment', type: 'TEXT', label: 'Comment', required: false, order: 8 },
+        { id: 'size', type: 'DROPDOWN', label: 'Size', required: true, order: 9, options: ['S', 'M'] },
+      ],
+    };
+    const { unmount } = render(
+      <VisibilityCaptureForm
+        schema={schema}
+        photoReviews={REVIEWS}
+        partialRecapture
+        recaptureMissing={{
+          fields: [{ fieldId: 'comment', reason: 'ADDED' }, { fieldId: 'size', reason: 'INVALID' }],
+          clauseValues: {},
+        }}
+        onSubmit={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId('recapture-missing-comment')).toHaveTextContent('New on this form (optional).');
+    expect(screen.getByTestId('recapture-missing-comment')).not.toHaveTextContent(/please fill/i);
+    expect(screen.getByTestId('recapture-missing-size')).toHaveTextContent('Your last answer no longer fits this form — please answer again.');
+    unmount();
+
+    // Only a field that is hidden on this outlet → nothing on screen → no "see the fields below" banner.
+    render(
+      <VisibilityCaptureForm
+        schema={SCHEMA}
+        photoReviews={REVIEWS}
+        partialRecapture
+        recaptureMissing={{ fields: [{ fieldId: 'why', reason: 'ADDED' }], clauseValues: { hasDisplay: 'Yes' } }}
+        onSubmit={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('recapture-missing-why')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('partial-recapture-missing-note')).not.toBeInTheDocument();
   });
 
   it('no missing fields → the partial re-take is exactly as before (no note, payload = the re-shot photo only)', async () => {

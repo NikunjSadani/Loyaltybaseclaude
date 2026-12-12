@@ -48,35 +48,65 @@ describe('recaptureMissingFields (partial re-capture — fields the earlier capt
   };
   const prior = { front: 'k/front.jpg', shelf: 'k/shelf.jpg', hasDisplay: 'Yes', agreed: false };
 
-  it('lists added fields (incl. optional) + required blanks, in form order; never flagged/approved photos or answered fields', () => {
-    const schema: VisibilityFormSchema = {
-      captureGpsOnSubmit: false,
-      fields: [
-        ...captureSchema.fields,
-        f('newOptional', { order: 7 }),
-        f('newCount', { type: 'NUMBER', required: true, order: 6, visibleWhen: { fieldId: 'hasDisplay', op: 'eq', value: 'Yes' } }),
-        f('window', { type: 'CAMERA', required: true, order: 8, visibleWhen: { fieldId: '__subProgram__', op: 'eq', value: 'Elite' } }),
-        f('detail', { order: 9, requiredWhen: { fieldId: 'newCount', op: 'gt', value: '2' } }),
-      ],
-    };
-    const res = recaptureMissingFields(schema, prior, reviews, captureSchema);
+  const withNew = (...extra: FormField[]): VisibilityFormSchema => ({
+    captureGpsOnSubmit: false,
+    fields: [...captureSchema.fields, ...extra],
+  });
+
+  it('lists VISIBLE added fields (incl. optional), in form order; never flagged/approved photos or answered fields', () => {
+    const schema = withNew(
+      f('newOptional', { order: 7 }),
+      f('newCount', { type: 'NUMBER', required: true, order: 6, visibleWhen: { fieldId: 'hasDisplay', op: 'eq', value: 'Yes' } }),
+      f('window', { type: 'CAMERA', required: true, order: 8, visibleWhen: { fieldId: '__subProgram__', op: 'eq', value: 'Elite' } }),
+      f('detail', { order: 9, requiredWhen: { fieldId: 'newCount', op: 'gt', value: '2' } }),
+      f('hiddenNew', { required: true, order: 10, visibleWhen: { fieldId: 'hasDisplay', op: 'eq', value: 'No' } }),
+    );
+    const res = recaptureMissingFields(schema, prior, reviews, captureSchema, { __subProgram__: 'Elite' });
     expect(res.fields).toEqual([
-      { fieldId: 'newCount', addedToForm: true },
-      { fieldId: 'newOptional', addedToForm: true },
-      { fieldId: 'window', addedToForm: true },
-      { fieldId: 'detail', addedToForm: true },
+      { fieldId: 'newCount', reason: 'ADDED' },
+      { fieldId: 'newOptional', reason: 'ADDED' },
+      { fieldId: 'window', reason: 'ADDED' },
+      { fieldId: 'detail', reason: 'ADDED' },
     ]);
     // Only the FIXED earlier answer a clause keys on — never the outlet context or another listed field.
     expect(res.clauseValues).toEqual({ hasDisplay: 'Yes' });
+    // The outlet context decides visibility exactly as validation will (an Elite-only photo at another outlet: hidden).
+    const other = recaptureMissingFields(schema, prior, reviews, captureSchema, { __subProgram__: 'Privilege' });
+    expect(other.fields.map((x) => x.fieldId)).not.toContain('window');
   });
 
-  it('nothing added + everything answered → empty (the no-change case); TOGGLE false is an answer', () => {
+  it('nothing added + every visible required field answered → empty (the no-change case); TOGGLE false is an answer', () => {
     expect(recaptureMissingFields(captureSchema, prior, reviews, captureSchema)).toEqual({ fields: [], clauseValues: {} });
     expect(isUnanswered({ type: 'TOGGLE' }, false)).toBe(false);
     expect(isUnanswered({ type: 'CAMERA' }, { key: '' })).toBe(true);
   });
 
-  it('a field already on the capture form, now required but blank, is listed (not "added"); a photo clause value is never sent', () => {
+  it('not-added blank fields: listed only when visible AND effectively required (else the row stays unchanged)', () => {
+    const reqWhen = (value: string) => ({
+      captureGpsOnSubmit: false,
+      fields: [
+        ...captureSchema.fields.filter((x) => x.id !== 'blankOptional'),
+        f('blankOptional', { order: 4, requiredWhen: { fieldId: 'hasDisplay', op: 'eq', value } }),
+      ],
+    });
+    // requiredWhen TRUE on the earlier answer → required + blank → listed.
+    expect(recaptureMissingFields(reqWhen('Yes'), prior, reviews, captureSchema).fields).toEqual([
+      { fieldId: 'blankOptional', reason: 'UNANSWERED' },
+    ]);
+    // requiredWhen FALSE → a correctly-blank optional field → nothing (no recaptureMissing on the row).
+    expect(recaptureMissingFields(reqWhen('No'), prior, reviews, captureSchema).fields).toEqual([]);
+    // Required but HIDDEN on the earlier answers → nothing.
+    const hidden: VisibilityFormSchema = {
+      captureGpsOnSubmit: false,
+      fields: [
+        ...captureSchema.fields.filter((x) => x.id !== 'blankOptional'),
+        f('blankOptional', { order: 4, required: true, visibleWhen: { fieldId: 'hasDisplay', op: 'eq', value: 'No' } }),
+      ],
+    };
+    expect(recaptureMissingFields(hidden, prior, reviews, captureSchema).fields).toEqual([]);
+  });
+
+  it('a photo clause value is never sent (placeholder); a required blank keyed on a photo is listed', () => {
     const schema: VisibilityFormSchema = {
       captureGpsOnSubmit: false,
       fields: [
@@ -85,8 +115,40 @@ describe('recaptureMissingFields (partial re-capture — fields the earlier capt
       ],
     };
     const res = recaptureMissingFields(schema, prior, reviews, captureSchema);
-    expect(res.fields).toEqual([{ fieldId: 'blankOptional', addedToForm: false }]);
+    expect(res.fields).toEqual([{ fieldId: 'blankOptional', reason: 'UNANSWERED' }]);
     expect(res.clauseValues).toEqual({ front: '[present]' });
+  });
+
+  it('a multi-select clause value is sent EXACTLY as the server compares it (String(array)), so `contains` agrees', () => {
+    const cs: VisibilityFormSchema = {
+      captureGpsOnSubmit: false,
+      fields: [...captureSchema.fields, f('brands', { type: 'MULTI_SELECT', options: ['Almond', 'Rose'], order: 6 })],
+    };
+    const schema: VisibilityFormSchema = {
+      captureGpsOnSubmit: false,
+      fields: [
+        ...cs.fields,
+        f('roseCount', { type: 'NUMBER', required: true, order: 7, visibleWhen: { fieldId: 'brands', op: 'contains', value: 'Rose' } }),
+      ],
+    };
+    const p = { ...prior, brands: ['Almond', 'Rose'] };
+    const res = recaptureMissingFields(schema, p, reviews, cs);
+    expect(res.fields).toEqual([{ fieldId: 'roseCount', reason: 'ADDED' }]);
+    expect(res.clauseValues).toEqual({ brands: 'Almond,Rose' });
+    // The phone's evaluation on the sent string === the server's on the stored array.
+    expect(evaluateClause({ fieldId: 'brands', op: 'contains', value: 'Rose' }, res.clauseValues)).toBe(
+      evaluateClause({ fieldId: 'brands', op: 'contains', value: 'Rose' }, p),
+    );
+  });
+
+  it('an earlier answer that no longer fits the field (option removed) is offered as INVALID', () => {
+    const schema: VisibilityFormSchema = {
+      captureGpsOnSubmit: false,
+      fields: captureSchema.fields.map((x) => (x.id === 'hasDisplay' ? { ...x, options: ['Y', 'N'] } : x)),
+    };
+    expect(recaptureMissingFields(schema, prior, reviews, captureSchema).fields).toEqual([
+      { fieldId: 'hasDisplay', reason: 'INVALID' },
+    ]);
   });
 });
 

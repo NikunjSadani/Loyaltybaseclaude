@@ -42,13 +42,19 @@ capture status APPROVED. `getSalesEligible`/report/notify must treat CHANGES_REQ
    version as today.
    **Fields with no earlier answer (owner 2026-12-12, every client):** a field ADDED to the form after the capture
    was taken (or a required field left blank) has no answer in the merged values, so validation against the current
-   form used to 400 and the rep was stuck. `recaptureMissingFields` (visibility-form.helper) is THE single rule: an
-   unanswered current-form field that is not an approved/flagged photo AND (was added since — optional ones too — OR
-   can be required). The sales list row carries it as `recaptureMissing` (only when non-empty) and the re-take screen
-   shows those fields (note "New on this form — please fill this in." / "Not answered in your last submission…",
-   visibleWhen honoured via the fixed earlier answers in `clauseValues`; an ON_SUBMIT GPS field auto-fills). The merge
-   accepts payload values ONLY for non-approved photos + exactly those fields — never an earlier answer. The capture is
-   stored against the current form version (as every re-take already was).
+   form used to 400 and the rep was stuck. `recaptureMissingFields` (visibility-form.helper) is THE single rule
+   (never an approved/flagged photo), evaluated on the earlier answers + the server outlet context exactly as the
+   merge validates: ADDED since (listed when visible; optional ones too) · UNANSWERED and already on that form (listed
+   only when visible AND effectively required) · INVALID — an earlier non-photo answer that no longer fits the field
+   (listed when visible; cleared if the rep leaves it empty). A clause keyed on another offered field / flagged photo is
+   decided live on the phone. The sales list row carries it as `recaptureMissing` (only when non-empty → unchanged row
+   otherwise) with `clauseValues` = the exact `String(raw)` the server compares (photo/GPS → placeholder). The re-take
+   screen shows those fields with a note ("New on this form — please fill this in." / "New on this form (optional)." /
+   "Not answered in your last submission — please fill this in." / "Your last answer no longer fits this form…"), the
+   banner counts only fields on screen, an ON_SUBMIT GPS field auto-fills. The merge accepts payload values ONLY for
+   non-approved photos + exactly those fields; a changed value for any other non-photo field is REFUSED ("…can't be
+   changed on this re-take — the form was changed. Close and reopen this outlet…"), and a re-take validation failure
+   adds the same reopen hint. The capture is stored against the current form version (as every re-take already was).
 4. **Queue detail** (`extractMedia`/adminGetCapture) — return each photo's `review` state so the FE can render
    per-photo controls.
 

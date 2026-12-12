@@ -21,6 +21,7 @@ import {
 import { Prisma } from '@prisma/client';
 import {
   CAPTURE_JUST_REVIEWED_MESSAGE,
+  RECAPTURE_REOPEN_HINT,
   GUIDE_IMAGE_AS_PHOTO_MESSAGE,
   GUIDE_UNAVAILABLE_MESSAGE,
   VisibilityCaptureService,
@@ -1354,31 +1355,69 @@ describe('VisibilityCaptureService', () => {
         expect(data.photoReviews.front.status).toBe('APPROVED');
       });
 
-      it('still refuses (naming the field in plain words) when a new required field is left empty', async () => {
+      it('still refuses (naming the field in plain words + what to do) when a new required field is left empty', async () => {
+        const call = service.resubmitCapture(user, 'cap1', {
+          formValues: { shelf: 'visibility-media/t1/shelf-NEW.jpg', geo1 },
+        });
+        await expect(call).rejects.toThrow('Field "Display type" (display) is required.');
         await expect(
-          service.resubmitCapture(user, 'cap1', {
-            formValues: { shelf: 'visibility-media/t1/shelf-NEW.jpg', geo1 },
-          }),
-        ).rejects.toThrow('Field "Display type" (display) is required.');
+          service.resubmitCapture(user, 'cap1', { formValues: { shelf: 'visibility-media/t1/shelf-NEW.jpg', geo1 } }),
+        ).rejects.toThrow(RECAPTURE_REOPEN_HINT);
         expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
       });
 
-      it('never lets the payload overwrite an earlier answer, the approved photo, or reopen an optional field left blank', async () => {
+      it('the approved photo stays the stored one (anti-tamper); an earlier answer re-sent unchanged is fine', async () => {
         await service.resubmitCapture(user, 'cap1', {
           formValues: {
             shelf: 'visibility-media/t1/shelf-NEW.jpg',
             geo1,
             display: 'Shelf',
-            remarks: 'TAMPERED', // an earlier answer
+            remarks: 'earlier answer', // identical to the stored answer → accepted as a no-op
             front: 'visibility-media/t1/front-HACKED.jpg', // the approved photo
-            note: 'sneaked in', // optional, already on the capture's form, left blank → not re-opened
           },
         });
         const fv = mockPrisma.visibilityCapture.update.mock.calls[0][0].data.formValues;
         expect(fv.remarks).toBe('earlier answer');
         expect(fv.front).toBe('visibility-media/t1/front-APPROVED.jpg');
-        expect(fv).not.toHaveProperty('note');
         expect(fv.display).toBe('Shelf');
+      });
+
+      it.each([
+        ['an earlier answer', { remarks: 'TAMPERED' }, 'Remarks'],
+        ['an optional field left blank on the same form (not offered)', { note: 'sneaked in' }, 'Note'],
+      ])('REFUSES (never silently drops) a changed value for %s, telling the rep to reopen', async (_n, extra, label) => {
+        await expect(
+          service.resubmitCapture(user, 'cap1', {
+            formValues: { shelf: 'visibility-media/t1/shelf-NEW.jpg', geo1, display: 'Shelf', ...extra },
+          }),
+        ).rejects.toThrow(`"${label}" can’t be changed on this re-take — the form was changed. Close and reopen this outlet to see the latest fields.`);
+        expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
+      });
+
+      it('an earlier answer that no longer fits the form (option removed) is replaced by the new answer', async () => {
+        mockPrisma.visibilityForm.findUnique.mockResolvedValue({
+          ...v4Form,
+          formSchema: {
+            ...v4Form.formSchema,
+            fields: [
+              ...v4Form.formSchema.fields,
+              { id: 'size', type: 'DROPDOWN', label: 'Size', required: true, order: 8, options: ['S', 'M'] },
+            ],
+          },
+        });
+        const p2 = { ...prior, formValues: { ...prior.formValues, size: 'XL' } };
+        mockPrisma.visibilityCapture.findFirst.mockImplementation((args: { where?: { status?: string } }) =>
+          Promise.resolve(args?.where?.status === 'APPROVED' ? null : p2),
+        );
+        mockPrisma.visibilityCapture.findUnique.mockResolvedValue(p2);
+        // Not re-answered → the stale answer is cleared, validation names it.
+        await expect(
+          service.resubmitCapture(user, 'cap1', { formValues: { shelf: 'visibility-media/t1/shelf-NEW.jpg', geo1, display: 'Shelf' } }),
+        ).rejects.toThrow('Field "Size" (size) is required.');
+        await service.resubmitCapture(user, 'cap1', {
+          formValues: { shelf: 'visibility-media/t1/shelf-NEW.jpg', geo1, display: 'Shelf', size: 'M' },
+        });
+        expect(mockPrisma.visibilityCapture.update.mock.calls[0][0].data.formValues.size).toBe('M');
       });
 
       it('a photo field added since is accepted — and still goes through the media-ownership check', async () => {
@@ -1408,10 +1447,16 @@ describe('VisibilityCaptureService', () => {
         expect(Object.keys(data.photoReviews)).toEqual(['front']);
       });
 
-      it('the plain submit path (prior row found by window) applies the same merge', async () => {
+      it('the plain submit path (prior row found by window) applies the same merge + refusal', async () => {
+        await expect(
+          service.submitCapture(user, {
+            outletId: 'o1',
+            formValues: { shelf: 'visibility-media/t1/shelf-NEW.jpg', geo1, display: 'Rack', remarks: 'TAMPERED' },
+          }),
+        ).rejects.toThrow(/"Remarks" can’t be changed on this re-take/);
         const res = await service.submitCapture(user, {
           outletId: 'o1',
-          formValues: { shelf: 'visibility-media/t1/shelf-NEW.jpg', geo1, display: 'Rack', remarks: 'TAMPERED' },
+          formValues: { shelf: 'visibility-media/t1/shelf-NEW.jpg', geo1, display: 'Rack' },
         });
         expect(res.version).toBe(2);
         const fv = mockPrisma.visibilityCapture.update.mock.calls[0][0].data.formValues;
@@ -1440,8 +1485,8 @@ describe('VisibilityCaptureService', () => {
         const res = await service.getSalesEligible(user);
         expect(res.outlets[0].recaptureMissing).toEqual({
           fields: [
-            { fieldId: 'geo1', addedToForm: true },
-            { fieldId: 'display', addedToForm: true },
+            { fieldId: 'geo1', reason: 'ADDED' },
+            { fieldId: 'display', reason: 'ADDED' },
           ],
           clauseValues: {},
         });

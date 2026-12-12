@@ -389,13 +389,13 @@ export function SalesPhotoLightbox({
         />
         {hasPrev && (
           <button ref={prevRef} type="button" onClick={() => go(-1)} aria-label="Previous photo"
-            className="absolute left-1 top-1/2 -translate-y-1/2 p-2 rounded-full bg-black/40 text-white focus:outline-none focus:ring-2 focus:ring-white">
+            className="absolute left-1 top-1/2 -translate-y-1/2 p-2 rounded-full bg-black/40 text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-white">
             <ChevronLeft className="h-6 w-6" />
           </button>
         )}
         {hasNext && (
           <button ref={nextRef} type="button" onClick={() => go(1)} aria-label="Next photo"
-            className="absolute right-1 top-1/2 -translate-y-1/2 p-2 rounded-full bg-black/40 text-white focus:outline-none focus:ring-2 focus:ring-white">
+            className="absolute right-1 top-1/2 -translate-y-1/2 p-2 rounded-full bg-black/40 text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-white">
             <ChevronRight className="h-6 w-6" />
           </button>
         )}

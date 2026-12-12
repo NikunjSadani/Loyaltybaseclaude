@@ -50,6 +50,7 @@ import {
   type VisibilityPhotoReview,
   type VisibilityPhotoReviews,
   type VisibilityRecaptureMissing,
+  type VisibilityRecaptureReason,
 } from '@/lib/visibility-types';
 import { acquirePreciseFix, GEO_ACQUIRE_PHOTO_MAX_MS, type PreciseWatchHandle } from '@/lib/geo-acquire';
 import { distanceFromOutletLabel } from '@/lib/geo-distance';
@@ -155,9 +156,22 @@ export interface VisibilityCaptureFormProps {
   recaptureMissing?: VisibilityRecaptureMissing | null;
 }
 
-/** Rep-facing note on a field shown in a partial re-capture because the last submission has no answer for it. */
+/**
+ * Rep-facing note on a field shown in a partial re-capture (why it is there). "please fill this in" only when the field
+ * is required right now — an optional new field is offered softly, never as if mandatory.
+ */
 export const RECAPTURE_NEW_FIELD_NOTE = 'New on this form — please fill this in.';
+export const RECAPTURE_NEW_OPTIONAL_FIELD_NOTE = 'New on this form (optional).';
 export const RECAPTURE_UNANSWERED_FIELD_NOTE = 'Not answered in your last submission — please fill this in.';
+export const RECAPTURE_INVALID_FIELD_NOTE = 'Your last answer no longer fits this form — please answer again.';
+export const RECAPTURE_INVALID_OPTIONAL_FIELD_NOTE = 'Your last answer no longer fits this form — answer again or leave it blank.';
+
+/** The note for one offered field, given why it is offered + whether it is required right now. */
+export function recaptureFieldNote(reason: VisibilityRecaptureReason, required: boolean): string {
+  if (reason === 'INVALID') return required ? RECAPTURE_INVALID_FIELD_NOTE : RECAPTURE_INVALID_OPTIONAL_FIELD_NOTE;
+  if (reason === 'UNANSWERED') return RECAPTURE_UNANSWERED_FIELD_NOTE;
+  return required ? RECAPTURE_NEW_FIELD_NOTE : RECAPTURE_NEW_OPTIONAL_FIELD_NOTE;
+}
 
 /** The server fence's answer for one fix (see `measureFenceDistance`). */
 export interface FenceDistance {
@@ -430,13 +444,13 @@ export function VisibilityCaptureForm({
   );
   const partial = partialRecapture && rejectedIds.size > 0;
 
-  // PARTIAL re-capture: the fields the last submission has no answer for (server-computed), fillable now. A flagged
-  // photo stays a flagged photo (never listed twice). fieldId → whether it was added to the form since.
+  // PARTIAL re-capture: the fields offered now (server-computed — added since / unanswered + required / answer no longer
+  // fits), fillable here. A flagged photo stays a flagged photo (never listed twice). fieldId → why it is offered.
   const missingAdded = useMemo(() => {
-    const m = new Map<string, boolean>();
+    const m = new Map<string, VisibilityRecaptureReason>();
     if (!partial) return m;
     for (const f of recaptureMissing?.fields ?? []) {
-      if (f && typeof f.fieldId === 'string' && !rejectedIds.has(f.fieldId)) m.set(f.fieldId, f.addedToForm === true);
+      if (f && typeof f.fieldId === 'string' && !rejectedIds.has(f.fieldId)) m.set(f.fieldId, f.reason ?? 'ADDED');
     }
     return m;
   }, [partial, recaptureMissing, rejectedIds]);
@@ -460,6 +474,10 @@ export function VisibilityCaptureForm({
     () => ({ ...clauseValues, ...values, ...reservedValues }),
     [clauseValues, values, reservedValues],
   );
+  // How many offered fields are actually ON SCREEN (in this form + visible right now) — the banner counts only these.
+  const shownMissingCount = partial
+    ? fields.filter((f) => missingAdded.has(f.id) && isFieldVisible(f, evalValues)).length
+    : 0;
 
   const setValue = useCallback((id: string, value: unknown) => {
     setValues((prev) => ({ ...prev, [id]: value }));
@@ -718,10 +736,10 @@ export function VisibilityCaptureForm({
           <p className="text-xs text-amber-700">
             Some photos were flagged — re-capture only the photos marked below. Your approved
             photos are kept and don&apos;t need re-shooting.
-            {missingAdded.size > 0 && (
+            {shownMissingCount > 0 && (
               <span data-testid="partial-recapture-missing-note">
-                {' '}The form also asks for something your last submission didn&apos;t include — fill in the
-                {missingAdded.size === 1 ? ' field' : ' fields'} marked below too.
+                {' '}The form also has {shownMissingCount === 1 ? 'a question' : 'questions'} your last submission
+                didn&apos;t answer — see the {shownMissingCount === 1 ? 'field' : 'fields'} marked below.
               </span>
             )}
           </p>
@@ -738,16 +756,26 @@ export function VisibilityCaptureForm({
         // EXCEPT a field the last submission has no answer for (missingAdded): editable, with a note why.
         if (partial) {
           if (missingAdded.has(field.id)) {
-            const added = missingAdded.get(field.id) === true;
+            const reason = missingAdded.get(field.id) ?? 'ADDED';
+            const noteId = `recapture-note-${field.id}`;
             return (
-              <div key={field.id} data-testid={`recapture-missing-${field.id}`} className="space-y-1.5">
+              <div
+                key={field.id}
+                data-testid={`recapture-missing-${field.id}`}
+                // The note describes the whole field block (photo / location / choice controls) and, below, the input
+                // itself (text / number / date / dropdown).
+                role="group"
+                aria-describedby={noteId}
+                className="space-y-1.5"
+              >
                 <div className="flex items-start gap-2 bg-blue-50 border border-blue-200 rounded-xl px-3 py-2">
                   <AlertCircle className="h-3.5 w-3.5 text-blue-500 shrink-0 mt-0.5" aria-hidden />
-                  <p className="text-[11px] text-blue-800">
-                    {added ? RECAPTURE_NEW_FIELD_NOTE : RECAPTURE_UNANSWERED_FIELD_NOTE}
+                  <p id={noteId} className="text-[11px] text-blue-800">
+                    {recaptureFieldNote(reason, isFieldRequired(field, evalValues))}
                   </p>
                 </div>
                 <FieldRenderer
+                  describedBy={noteId}
                   field={field}
                   values={evalValues}
                   setValue={setValue}
@@ -933,10 +961,12 @@ interface FieldRendererProps {
   measureDistance?: (fix: GpsCapture) => Promise<FenceDistance>;
   /** Visibility Guide (display only): drives this CAMERA field's guide box (D2a). */
   guide?: GuideResolution | null;
+  /** Partial re-capture: id of the note explaining why this field is shown (aria-describedby on the input). */
+  describedBy?: string;
 }
 
 function FieldRenderer(props: FieldRendererProps) {
-  const { field, values, setValue } = props;
+  const { field, values, setValue, describedBy } = props;
   const val = values[field.id];
   const req = isFieldRequired(field, values);
 
@@ -953,6 +983,7 @@ function FieldRenderer(props: FieldRendererProps) {
           <input
             id={field.id}
             type="number"
+            aria-describedby={describedBy}
             className={inputCls}
             value={String(val ?? '')}
             placeholder={field.placeholder}
@@ -967,6 +998,7 @@ function FieldRenderer(props: FieldRendererProps) {
           <input
             id={field.id}
             type="date"
+            aria-describedby={describedBy}
             className={inputCls}
             value={String(val ?? '')}
             onChange={(e) => setValue(field.id, e.target.value)}
@@ -980,6 +1012,7 @@ function FieldRenderer(props: FieldRendererProps) {
           <textarea
             id={field.id}
             rows={3}
+            aria-describedby={describedBy}
             className={inputCls}
             value={String(val ?? '')}
             placeholder={field.placeholder}
@@ -993,6 +1026,7 @@ function FieldRenderer(props: FieldRendererProps) {
         <Labeled field={field} req={req}>
           <select
             id={field.id}
+            aria-describedby={describedBy}
             className={inputCls}
             value={String(val ?? '')}
             onChange={(e) => setValue(field.id, e.target.value)}
@@ -1059,6 +1093,7 @@ function FieldRenderer(props: FieldRendererProps) {
           <input
             id={field.id}
             type="text"
+            aria-describedby={describedBy}
             className={inputCls}
             value={String(val ?? '')}
             placeholder={field.placeholder}
