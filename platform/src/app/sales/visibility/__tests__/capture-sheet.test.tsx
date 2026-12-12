@@ -442,6 +442,24 @@ describe('VCS-P — re-capture sheet loads the last capture photos (owner 2026-1
     await waitFor(() => expect(resubmitCapture).toHaveBeenCalledWith('cap-cr', expect.anything()));
   });
 
+  it('every submit path tells the list it is now awaiting (fresh, whole re-shoot, partial re-capture) — so its counts refresh', async () => {
+    getSalesCapturePhotos.mockResolvedValue({ success: false, error: 'x' });
+    const ok = { success: true, data: { capture: {}, version: 2, geoFenceOk: null, distanceMeters: null, flags: [], duplicatePhoto: false } };
+    submitCapture.mockResolvedValue(ok);
+    resubmitCapture.mockResolvedValue(ok);
+    for (const outlet of [dueOutlet, rejectedOutlet, partialOutlet]) {
+      const onCaptured = vi.fn();
+      const { unmount } = render(<VisibilityCaptureSheet outlet={outlet} onCaptured={onCaptured} onClose={vi.fn()} />);
+      fireEvent.click(await screen.findByText('mock-submit'));
+      await screen.findByText(/capture submitted/i);
+      expect(onCaptured).toHaveBeenCalledTimes(1);
+      expect(onCaptured).toHaveBeenCalledWith('o1', 'awaiting');
+      unmount();
+    }
+    expect(submitCapture).toHaveBeenCalledTimes(1);
+    expect(resubmitCapture).toHaveBeenCalledTimes(2);
+  });
+
   it('a whole-capture REJECTED re-shoot and a fresh capture never request photos', async () => {
     const { unmount } = render(<VisibilityCaptureSheet outlet={rejectedOutlet} onCaptured={vi.fn()} onClose={vi.fn()} />);
     await screen.findByText('mock-submit');

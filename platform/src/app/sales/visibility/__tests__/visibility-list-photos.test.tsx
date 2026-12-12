@@ -7,7 +7,7 @@
  * VLP3: no photoView flag (feature off) → no chips, no Photos buttons (the list of before)
  */
 import React from 'react';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { vi, describe, it, expect, beforeEach } from 'vitest';
 import type { SalesEligibleResponse } from '@/lib/visibility-types';
 
@@ -168,6 +168,32 @@ describe('VLP — Visibility list photo view', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Finish capture' }));
     expect(await screen.findByTestId('view-photos-o1')).toBeInTheDocument();
     expect(getSalesEligible).toHaveBeenCalledTimes(2);
+  });
+
+  it('VLP8: a RE-capture (changes requested) refreshes the chip counts, the due badge and the list read-back', async () => {
+    const before = { ...BASE, photoView: true as const, levelAllowed: true,
+      outlets: [
+        row('o1', 'Due Store', { canCapture: true }),
+        row('o4', 'Retake Store', { captureId: 'c4', status: 'CHANGES_REQUESTED', currentVersion: 1, windowState: 'rejected', canCapture: true }),
+      ] as SalesEligibleResponse['outlets'] };
+    const after = { ...before,
+      outlets: [
+        row('o1', 'Due Store', { canCapture: true }),
+        row('o4', 'Retake Store', { captureId: 'c4', status: 'SUBMITTED', currentVersion: 2, windowState: 'awaiting', canCapture: true }),
+      ] as SalesEligibleResponse['outlets'] };
+    getSalesEligible.mockResolvedValueOnce({ success: true, data: before });
+    getSalesEligible.mockResolvedValue({ success: true, data: after });
+    render(<SalesVisibilityPage />);
+    await screen.findByText('Retake Store');
+    expect(screen.getByTestId('photo-chip-retake')).toHaveTextContent('Needs re-take (1)');
+    expect(screen.getByTestId('photo-chip-waiting')).toHaveTextContent('Waiting (0)');
+    expect(screen.getByTestId('visibility-due-badge')).toHaveTextContent('2 due');
+    fireEvent.click(screen.getByRole('button', { name: /^Recapture$/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Finish capture' }));
+    await waitFor(() => expect(screen.getByTestId('photo-chip-retake')).toHaveTextContent('Needs re-take (0)'));
+    expect(screen.getByTestId('photo-chip-waiting')).toHaveTextContent('Waiting (1)');
+    expect(screen.getByTestId('visibility-due-badge')).toHaveTextContent('1 due');
+    await waitFor(() => expect(getSalesEligible).toHaveBeenCalledTimes(2));
   });
 
   it('VLP7: level not listed → no chips, but View photos on the caller OWN capture only', async () => {
