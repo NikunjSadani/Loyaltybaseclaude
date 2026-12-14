@@ -123,6 +123,8 @@ const mockPrisma = {
   payoutTransaction: { findMany: jest.fn().mockResolvedValue([]), findFirst: jest.fn() },
   creditPayoutEntry: { findMany: jest.fn().mockResolvedValue([]), findFirst: jest.fn() },
   consentRecord: { create: jest.fn() },
+  // consent() cites the tenant's current programme T&C document (none by default → legacy evidence text).
+  programTermsDocument: { findFirst: jest.fn().mockResolvedValue(null) },
   kycVerificationItem: { upsert: jest.fn() },
   // slaMetrics resolves the TWO per-tenant SLA targets (field/gifsy) via findMany; the holiday
   // calendar loader (loadHolidaySet) reads the single national-holidays row via findFirst.
@@ -7379,6 +7381,39 @@ describe('KycService', () => {
           consentedAt: expect.any(Date),
         }),
       });
+    });
+
+    // ── Programme T&C (2026-12-14) ────────────────────────────────────────────
+    it('Programme T&C: no tenant document → legacy evidence (KYC_TERMS_VERSION) byte-identical', async () => {
+      mockPrisma.otpCode.findFirst.mockResolvedValueOnce({ id: 'o1', code: '111111', attempts: 0, maxAttempts: 3 });
+      mockPrisma.otpCode.update.mockResolvedValueOnce({});
+      mockPrisma.programTermsDocument.findFirst.mockResolvedValueOnce(null);
+      mockPrisma.consentRecord.create.mockResolvedValueOnce({ id: 'cr-1' });
+      await service.consent(rep, { submissionId: 's1', mobile: '9000000001', otp: '111111' });
+      const v = process.env.KYC_TERMS_VERSION ?? '1.0';
+      expect(mockPrisma.consentRecord.create.mock.calls[0][0].data).toEqual(expect.objectContaining({
+        consentText: `KYC Terms & Conditions v${v}`,
+        version: v,
+      }));
+    });
+
+    it('Programme T&C: tenant document present → records its version label + document id + sha256 (tenant-scoped lookup)', async () => {
+      mockPrisma.otpCode.findFirst.mockResolvedValueOnce({ id: 'o1', code: '111111', attempts: 0, maxAttempts: 3 });
+      mockPrisma.otpCode.update.mockResolvedValueOnce({});
+      mockPrisma.programTermsDocument.findFirst.mockResolvedValueOnce({
+        id: 'ptd-1', clientId: rep.clientId, versionLabel: 'V2', originalName: 'deoleo-terms.pdf',
+        sha256: 'abc123', fileKey: 'program-terms/x/2026-12/u-deoleo-terms.pdf', sizeBytes: 10,
+        uploadedById: 'g1', uploadedAt: new Date(),
+      });
+      mockPrisma.consentRecord.create.mockResolvedValueOnce({ id: 'cr-1' });
+      await service.consent(rep, { submissionId: 's1', mobile: '9000000001', otp: '111111' });
+      expect(mockPrisma.programTermsDocument.findFirst.mock.calls[0][0].where).toEqual({ clientId: rep.clientId });
+      const data = mockPrisma.consentRecord.create.mock.calls[0][0].data;
+      expect(data.consentType).toBe('KYC_TERMS');
+      expect(data.version).toBe('V2');
+      expect(data.consentText).toContain('V2');
+      expect(data.consentText).toContain('ptd-1');
+      expect(data.consentText).toContain('sha256 abc123');
     });
 
     it('Task 3.5: does NOT write a ConsentRecord when OTP is wrong (still returns 401)', async () => {

@@ -66,16 +66,17 @@ describe('HV-P — partner Profile entry', () => {
     expect(entry.textContent).toContain('Short videos on how to use the app');
   });
 
-  it('HV-P2: flag OFF (Deoleo) or features absent → no link; only /api/auth/me requested', async () => {
+  it('HV-P2: flag OFF (Deoleo) or features absent → no link; no help request (only /api/auth/me + the programme-terms read)', async () => {
     for (const features of [{ helpVideos: false }, undefined]) {
       setIdentity(features);
       const fetchMock = vi.fn().mockImplementation(() => json(ME));
       vi.stubGlobal('fetch', fetchMock);
       const { unmount } = render(<ProfilePage />);
-      expect(await screen.findByText('Terms & Conditions', {}, { timeout: 15_000 })).toBeInTheDocument();
+      expect(await screen.findByText('Privacy Policy', {}, { timeout: 15_000 })).toBeInTheDocument();
       expect(screen.queryByText('Help & videos')).toBeNull();
       expect(screen.queryByTestId('profile-help-videos')).toBeNull();
-      expect(fetchMock.mock.calls.map((c) => String(c[0]))).toEqual(['/api/auth/me']);
+      await waitFor(() => expect(fetchMock.mock.calls.map((c) => String(c[0]))).toHaveLength(2));
+      expect(fetchMock.mock.calls.map((c) => String(c[0])).sort()).toEqual(['/api/auth/me', '/api/program-terms']);
       unmount();
       vi.unstubAllGlobals();
     }

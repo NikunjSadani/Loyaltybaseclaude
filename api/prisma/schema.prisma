@@ -5246,6 +5246,29 @@ model HelpTopic {
   @@map("help_topics")
 }
 
+/// Programme Terms & Conditions PDF per tenant (owner request 2026-12-14). APPEND-ONLY version history: the
+/// tenant's CURRENT document is its newest row (uploadedAt desc); older rows (and their objects) are kept so a
+/// ConsentRecord that cites a version can always be matched to the exact file. A tenant with NO row behaves as
+/// before (no link, KYC consent recorded exactly as before). Bytes live in the uploads bucket under
+/// `program-terms/<slug>/…`. No FK (clientId = bare slug, repo convention). See docs/plans/PROGRAM-TERMS.md.
+model ProgramTermsDocument {
+  id           String   @id @default(cuid())
+  clientId     String
+  /// Operator-entered label shown to users + written to ConsentRecord.version (e.g. "V2"). Unique per tenant.
+  versionLabel String
+  fileKey      String
+  originalName String
+  sizeBytes    Int
+  /// Hex SHA-256 of the stored bytes — the consent evidence pins the exact document.
+  sha256       String
+  uploadedById String
+  uploadedAt   DateTime @default(now())
+
+  @@unique([clientId, versionLabel])
+  @@index([clientId, uploadedAt])
+  @@map("program_terms_documents")
+}
+
 // ============================================================
 // MODULE: SCRATCH CARDS (tenant-scoped, T)
 // ============================================================

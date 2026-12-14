@@ -220,6 +220,7 @@ import {
   nextStatusAfterFirstApprove,
   statusForApproverCode,
 } from './kyc-approval.helper';
+import { currentProgramTerms, programTermsConsentText } from '../program-terms/program-terms.service';
 import {
   descendantSalesUserIds,
   firstActiveApproverId,
@@ -5715,13 +5716,18 @@ export class KycService {
     // write a second ConsentRecord (each has its own OTP cycle so this is valid
     // auditable proof). The schema allows multiple records per submission (no
     // unique constraint on kycSubmissionId alone).
+    // Programme T&C (2026-12-14): when the tenant has an uploaded terms PDF, the evidence cites the EXACT document
+    // current at consent time (version label + document id + sha256). No document → byte-identical to before.
+    const programTerms = await currentProgramTerms(this.prisma, user.clientId);
     await this.prisma.consentRecord.create({
       data: {
         userId: user.sub,
         kycSubmissionId: submissionId,
         consentType: 'KYC_TERMS',
-        consentText: `KYC Terms & Conditions v${process.env.KYC_TERMS_VERSION ?? '1.0'}`,
-        version: process.env.KYC_TERMS_VERSION ?? '1.0',
+        consentText: programTerms
+          ? programTermsConsentText(programTerms)
+          : `KYC Terms & Conditions v${process.env.KYC_TERMS_VERSION ?? '1.0'}`,
+        version: programTerms ? programTerms.versionLabel : process.env.KYC_TERMS_VERSION ?? '1.0',
         consentedAt: verifiedAt,
         // ipAddress / deviceInfo: not available on this path — left null (DPDP §3.2)
       },

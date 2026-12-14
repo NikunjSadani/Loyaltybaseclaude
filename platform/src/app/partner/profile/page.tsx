@@ -14,6 +14,7 @@ import { maskAccountNumber } from '@/lib/utils';
 import { formatSignedPoints, negativeBalanceNote } from '@/lib/wallet-negative';
 import { KYCStatus } from '@/types';
 import { usePartnerIdentity } from '@/lib/partner-identity';
+import { useProgramTerms } from '@/lib/program-terms';
 import { api } from '@/lib/api-client';
 import { logout } from '@/lib/auth-client';
 import PwaAppSettings from '@/components/pwa/PwaAppSettings';
@@ -76,6 +77,7 @@ const orDash = (v?: string | null): string => (v && v.trim() ? v : '—');
 
 export default function ProfilePage() {
   const identity = usePartnerIdentity(); // REAL outlet type + points-presence signal (replaces demo session)
+  const programTerms = useProgramTerms(); // tenant's programme T&C PDF; null → the T&C item is hidden
 
   const [profile,     setProfile]     = useState<ProfileData | null>(null);
   const [loading,     setLoading]     = useState(true);
@@ -425,17 +427,22 @@ export default function ProfilePage() {
         </a>
       )}
 
-      {/* ── Menu links ── */}
+      {/* ── Menu links ── "Terms & Conditions" opens the tenant's programme T&C PDF in a new tab; it is HIDDEN when the
+             tenant has no document uploaded (it used to be a dead `#` link). ── */}
       {[
         ...(showVisibilityInvoices
           ? [{ label: 'Visibility Invoices', href: '/partner/invoices' }]
           : []),
-        { label: 'Terms & Conditions', href: '#' },
+        ...(programTerms
+          ? [{ label: 'Terms & Conditions', href: programTerms.url, external: true, testId: 'profile-terms-link' }]
+          : []),
         { label: 'Privacy Policy',     href: '#' },
-      ].map((link) => (
+      ].map((link: { label: string; href: string; external?: boolean; testId?: string }) => (
         <a
           key={link.label}
           href={link.href}
+          {...(link.external ? { target: '_blank', rel: 'noopener noreferrer' } : {})}
+          {...(link.testId ? { 'data-testid': link.testId } : {})}
           className="flex items-center justify-between p-4 bg-white rounded-xl border border-gray-200 text-sm text-gray-700 hover:bg-gray-50 transition-colors"
         >
           {link.label}

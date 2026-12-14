@@ -60,6 +60,7 @@ import { SalesImportModule }  from './sales-import/sales-import.module';
 import { ExportsModule }      from './exports/exports.module';
 import { VoucherDispersalModule } from './voucher-dispersal/voucher-dispersal.module';
 import { HelpModule }         from './help/help.module';
+import { ProgramTermsModule } from './program-terms/program-terms.module';
 import { ScratchModule }      from './scratch/scratch.module';
 import { ScratchOnlyModule }  from './scratch/scratch-only/scratch-only.module';
 import { ScratchOnlyGuard }   from './scratch/scratch-only/scratch-only.guard';
@@ -134,6 +135,8 @@ import { ScratchOnlyGuard }   from './scratch/scratch-only/scratch-only.guard';
     OffersModule,
     // Help & videos (per-tenant guides; dormant unless features.helpVideos) — platform/docs/plans/HELP-VIDEOS.md.
     HelpModule,
+    // Programme T&C PDF per tenant (inert until uploaded) — platform/docs/plans/PROGRAM-TERMS.md.
+    ProgramTermsModule,
     // Sales Import (DMS invoice-line file → importer-owned KPI achievements). Dormant: every route
     // 403s unless features.salesImport === true. platform/docs/plans/SALES-IMPORT-PIPELINE-PLAN.md.
     SalesImportModule,

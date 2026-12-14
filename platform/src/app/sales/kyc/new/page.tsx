@@ -17,6 +17,7 @@ import { CameraErrorPanel } from '@/components/camera/CameraErrorPanel';
 import { classifyCameraError, hasCameraApi, markCameraUserAction, type CameraErrorKind } from '@/lib/camera-guide';
 import { SearchableSelect } from '@/components/ui/searchable-select';
 import { allowedPaymentModes, type OutletPaymentType } from '@/lib/payment-type';
+import { useProgramTerms } from '@/lib/program-terms';
 import { decidePayoutRail, isPayoutFieldEditable, isRailReachable, type PayoutRailContext } from '@/lib/payout-rail';
 import { getGifsySettings } from '@/lib/gifsy-settings';
 import { isValidUpiId } from '@/lib/upi-utils';
@@ -691,6 +692,8 @@ export default function NewKYCPage() {
   const selfDeclarationRequiredEff  = selfDeclarationRequired && !isSoVariant;
 
   /* B — Consent checkboxes */
+  // The tenant's programme T&C PDF (null = none uploaded → the consent text is plain, no link).
+  const programTerms = useProgramTerms();
   const [agreedToTerms, setAgreedToTerms] = useState(false);
   const [agreedToComms, setAgreedToComms] = useState(false);
 
@@ -3951,7 +3954,9 @@ export default function NewKYCPage() {
 
               {/* KYC-H4: real, accessible checkbox controls. The WHOLE row is the tap target
                   and toggles via click / Space / Enter; screen readers announce role + state.
-                  A nested "Terms and Conditions" button stops propagation so it doesn't toggle. */}
+                  "Terms and Conditions of the Programme" is a REAL link to the tenant's T&C PDF (new tab) when one is
+                  uploaded — its click/key events stop propagation so opening it never toggles the checkbox. With no
+                  document it is plain text (never a dead button). */}
               <div
                 role="checkbox"
                 aria-checked={agreedToTerms}
@@ -3970,9 +3975,22 @@ export default function NewKYCPage() {
                 </div>
                 <span id="consent-terms-label" className="text-sm text-gray-700 leading-snug">
                   I agree to the{' '}
-                  <button type="button" className="text-[var(--brand-primary)] font-semibold hover:underline" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
-                    Terms and Conditions of the Programme
-                  </button>
+                  {programTerms ? (
+                    <a
+                      href={programTerms.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      data-testid="consent-terms-link"
+                      aria-label="Terms and Conditions of the Programme (opens the PDF in a new tab)"
+                      className="text-[var(--brand-primary)] font-semibold hover:underline"
+                      onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => e.stopPropagation()}
+                    >
+                      Terms and Conditions of the Programme
+                    </a>
+                  ) : (
+                    'Terms and Conditions of the Programme'
+                  )}
                 </span>
               </div>
 
