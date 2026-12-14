@@ -1259,6 +1259,8 @@ export class GifsyService {
           walletModule: features.walletModule,
           salesTeamApp: features.salesTeamApp,
           referralModule: features.referralModule,
+          // Scratch cards module (ON iff stored === true) — the scratch portal's client picker lists only these.
+          scratchCards: features.scratchCards === true,
         },
       };
     });

@@ -53,6 +53,7 @@ import { useScratchLanding, ScratchLandingFailed } from '@/lib/scratch-landing';
 import { filterNavByMe, ScratchMeContext, scratchRoleLabel, useLoadScratchMe } from '@/lib/scratch/me';
 import { mobileNavSplit, SCRATCH_NAV as NAV } from './scratch-nav';
 import { ScratchMoreNavContext } from './_components/scratch-more-nav';
+import { ScratchClientPicker, useUnassumedGifsy } from './_components/scratch-client-picker';
 import { ScratchCampaignSwitch, ScratchHeaderCampaignContext } from './_components/scratch-campaign-switch';
 // D24 restyle — the old app's look, scoped to the `.scratch-theme` wrapper below (see the file header).
 import './scratch-theme.css';
@@ -121,8 +122,23 @@ function ScratchShell({ children }: { children: React.ReactNode }) {
   // One shared label (lib/scratch/me.ts): an MIS user head office allowed to approve shows "MIS (view + approvals)".
   const roleLabel = scratchRoleLabel(role, me.status === 'ready' ? me.me : null);
 
+  // A Gifsy operator who has not chosen a client: scratch cards always belong to one client, so show the client picker
+  // (switch in, then reload this same page) instead of the landing read's "Unknown client: gifsy" failure card. Only
+  // when the server confirms "not assumed"; everyone else (and an assumed operator) is unchanged. A landing answer
+  // that did arrive (ready) is trusted over the picker.
+  const unassumedGifsy = useUnassumedGifsy(role);
+
   let body: React.ReactNode;
-  if (landing.status === 'failed') {
+  if (unassumedGifsy === 'yes' && landing.status !== 'ready') {
+    body = <ScratchClientPicker />;
+  } else if (unassumedGifsy === 'checking' && landing.status !== 'ready') {
+    body = (
+      <div className="px-4 py-16 text-center text-sm text-gray-500" role="status">
+        <Loader2 className="w-4 h-4 animate-spin inline mr-2" aria-hidden="true" />
+        Loading scratch cards…
+      </div>
+    );
+  } else if (landing.status === 'failed') {
     body = <ScratchLandingFailed onRetry={landing.retry} detail={landing.error} />;
   } else if (landing.status === 'pending') {
     body = (

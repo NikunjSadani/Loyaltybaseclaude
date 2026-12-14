@@ -2,9 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Building2, ChevronDown, Loader2, ArrowRight } from 'lucide-react';
-import { assumeTenant } from '@/lib/auth-client';
-import { runSessionChangeGuards } from '@/lib/session-change-guards';
-import { isStaleDeploymentError, recoverFromStaleDeployment } from '@/lib/stale-deploy';
+import { switchIntoClient } from '@/lib/switch-into-client';
 
 interface Brand {
   id?: string;
@@ -87,24 +85,17 @@ export function BrandSwitcher({ variant = 'menu' }: { variant?: Variant } = {}) 
   const pick = useCallback(async (slug: string) => {
     if (switchingRef.current) return; // ignore a second click before state flushes (L5)
     switchingRef.current = true;
-    // Something in flight in this tab (e.g. a Sales Import upload) may veto or clean up first. No guard
-    // registered (the usual case) → resolves true immediately, behaviour unchanged.
-    if (!(await runSessionChangeGuards('switch-brand'))) { switchingRef.current = false; return; }
-    setSwitching(slug);
-    setSwitchError(null);
-    try {
-      await assumeTenant(slug);
-      // Land the operator in the admin shell for the brand they just entered. (No latch reset —
-      // we navigate away on success.)
-      window.location.href = '/admin/dashboard';
-    } catch (e) {
-      // This tab may have been open across a deploy → a stale server-action id ("Failed to find
-      // Server Action"). Self-heal with a one-shot reload to the new bundle instead of showing the
-      // raw error; if recovery declines (just reloaded / storage blocked), fall through and show it.
-      if (isStaleDeploymentError(e) && recoverFromStaleDeployment()) return;
+    // Shared path (lib/switch-into-client.ts): session-change guards (something in flight in this tab, e.g. a
+    // Sales Import upload, may veto) → assume → FULL page load into the admin shell for that brand; a stale
+    // server-action id after a deploy self-heals with a one-shot reload. (No latch reset on success — we navigate.)
+    const result = await switchIntoClient(slug, '/admin/dashboard', {
+      onStart: () => { setSwitching(slug); setSwitchError(null); },
+    });
+    if (result.status === 'cancelled') { switchingRef.current = false; return; }
+    if (result.status === 'failed') {
       // Show the switch failure INLINE (keep the brand list visible) rather than replacing the
       // whole picker with a Retry that re-fetches the list — a failed ASSUME, not a failed load (L4).
-      setSwitchError(e instanceof Error ? e.message : 'Switch failed');
+      setSwitchError(result.error);
       setSwitching(null);
       switchingRef.current = false;
     }

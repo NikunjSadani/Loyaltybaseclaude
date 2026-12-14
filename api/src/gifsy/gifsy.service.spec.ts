@@ -147,7 +147,18 @@ describe('GifsyService', () => {
         walletModule: true,
         salesTeamApp: true,
         referralModule: false,
+        scratchCards: false,
       });
+    });
+
+    it('projects scratchCards true only when stored === true (scratch picker lists only these)', async () => {
+      mockPrisma.client.findMany.mockResolvedValue([
+        { id: 'pladis', internalName: 'Pladis', status: 'ACTIVE', onboardedAt: new Date('2025-01-01'), branding: {}, features: { scratchCards: true } },
+        { id: 'odd', internalName: 'Odd', status: 'ACTIVE', onboardedAt: new Date('2025-01-02'), branding: {}, features: { scratchCards: 'yes' } },
+      ]);
+      const { clients } = await service.listClients(gifsy);
+      expect(clients.find((c) => c.slug === 'pladis')!.features.scratchCards).toBe(true);
+      expect(clients.find((c) => c.slug === 'odd')!.features.scratchCards).toBe(false);
     });
   });
 
