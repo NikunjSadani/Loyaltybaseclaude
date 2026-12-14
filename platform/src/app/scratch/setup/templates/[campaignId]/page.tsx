@@ -222,7 +222,9 @@ export default function ScratchTemplatesPage() {
               <CardDescription>
                 Register every template in English (en). Variables fill {'{{1}}, {{2}}, …'} in order, from:{' '}
                 {SCRATCH_TEMPLATE_TOKENS.join(', ')}. The link goes in the message text (no button) — only the link messages may use
-                &quot;link&quot;, and they must.
+                &quot;link&quot;, and they must. &quot;totalAmount&quot; includes the ₹ sign (₹1,250.00); &quot;amountNumber&quot; is the
+                same amount without it (1,250 or 1,250.50) — use it when the template already has ₹ before the variable. Neither
+                may be in the link messages (the amount stays secret until the outlet scratches).
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-3">

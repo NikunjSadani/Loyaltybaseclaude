@@ -18,6 +18,8 @@ export const SCRATCH_TEMPLATE_TOKENS = [
   'ref',
   'endDate',
   'totalAmount',
+  // Same amount without the ₹ sign — for a template that already writes "₹{{n}}". Kept in sync with the API list.
+  'amountNumber',
   'link',
 ] as const;
 export type ScratchTemplateToken = (typeof SCRATCH_TEMPLATE_TOKENS)[number];

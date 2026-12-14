@@ -6,10 +6,11 @@ import type { ScratchMessageChannel, ScratchMessageKind, ScratchMessageStatus } 
 import { PrismaService } from '../../prisma/prisma.service';
 import { NotificationsService } from '../../notifications/notifications.service';
 import { Msg91Service } from '../../notifications/msg91.service';
-import { formatINR } from '../../common/money';
+import { formatAmountNumber, formatINR } from '../../common/money';
 import { formatDateIST } from '../../common/ist-date';
 import { scratchFlagsOf } from '../campaign-live';
 import { persistDeliveryFailures } from './scratch-delivery-status';
+import { SCRATCH_AMOUNT_TOKENS } from '../scratch.types';
 import type {
   ScratchCampaignSettings,
   ScratchTemplateToken,
@@ -79,7 +80,7 @@ const MSG = {
   smsKind: 'Not sent — only link messages go by SMS; this message has no SMS template.',
   smsPrefix: 'Not sent — the link does not start with the DLT-registered link prefix (link domain not DLT-registered).',
   secretAmount:
-    'Not sent — the link template asks for the total amount, which must stay hidden until the outlet scratches. Remove it from the template.',
+    'Not sent — the link template asks for the amount (totalAmount / amountNumber), which must stay hidden until the outlet scratches. Remove it from the template.',
   emptyVar: (t: string) => `Not sent — the template variable "${t}" has no value.`,
   stale: 'Not sent — replaced by a newer link before it went out.',
   alreadySent: 'Not sent — the amount message was already sent for this redemption (sent once only).',
@@ -381,11 +382,12 @@ export class ScratchMessengerService {
       ref: red.ref,
       endDate: formatDateIST(red.campaign.endsAt),
       totalAmount: isLink ? '' : formatINR(total),
+      amountNumber: isLink ? '' : formatAmountNumber(total),
       link: link ?? '',
     };
     const hideTier = scratchHideTierOn(client.features);
     const fill = (tokens: ScratchTemplateToken[]): { vals: string[] } | { error: string } => {
-      if (isLink && tokens.includes('totalAmount')) return { error: MSG.secretAmount };
+      if (isLink && tokens.some((t) => SCRATCH_AMOUNT_TOKENS.includes(t))) return { error: MSG.secretAmount };
       // "Hide the tier from reps and outlets" (owner 2026-12-07): never send the club name to the outlet — refused
       // loudly (FAILED with the reason) instead; campaign setup refuses the variable while the switch is ON.
       if (hideTier && tokens.includes('club')) return { error: CLUB_VARIABLE_HIDDEN_MESSAGE };

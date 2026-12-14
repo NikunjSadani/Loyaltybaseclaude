@@ -1147,6 +1147,11 @@ Value drawn and stored server-side at link-share. On the **outlet page** an amou
 response and afterwards. **SALES roles (every rung) never receive an unrevealed amount** from any endpoint or
 download; HO, Gifsy and MIS see amounts. The APPROVED message may carry the amount before the outlet scratches
 (owner, M9). The outlet can't write any amount or status (only UPI + opened + reveal).
+Message templates have two amount variables (`SCRATCH_TEMPLATE_TOKENS`): `totalAmount` ("₹1,250.00", sign included)
+and `amountNumber` (owner-approved 2026-12-14 for Pladis `credit_scratch_pladis`, whose approved text already writes
+"₹{{1}}": the same amount without the sign — Indian grouping, no decimals when whole, else 2: "1,250" / "250.50").
+Both follow the same rule: refused in the link / link-resend templates (WhatsApp and SMS) at settings save and again
+at send (`SCRATCH_AMOUNT_TOKENS`).
 
 ### 8.3 Authorisation & isolation
 - Staff: real OTP login, JWT tenant pin, `ScratchFeatureGuard`, per-route role sets, downline scoping via
