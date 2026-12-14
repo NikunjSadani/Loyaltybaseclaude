@@ -35,7 +35,7 @@ export type TrackerEmailMeta = Pick<TrackerInput, 'clientName' | 'monthLabel' | 
 
 export const DATA_NOTES_HEADING = 'Data notes';
 
-/** CLIENT notes only — ops-only notes go to the ops heads-up email, never to the client. */
+/** CLIENT notes only — ops-only notes are internal (log / run outcome / Compute page pre-check), never to the client. */
 function dataNotesOf(meta: TrackerEmailMeta): string[] {
   return clientNoteTexts(meta.notes);
 }

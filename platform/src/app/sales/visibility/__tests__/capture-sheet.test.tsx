@@ -57,10 +57,12 @@ vi.mock('@/lib/visibility', () => ({
 // Mock the shared form: a button that forwards onSubmit and surfaces a thrown error
 // inline (mirroring the real renderer's onSubmit contract).
 vi.mock('@/components/visibility/VisibilityCaptureForm', () => ({
-  VisibilityCaptureForm: ({ onSubmit, measureFenceDistance, lastPhotos }: {
+  VisibilityCaptureForm: ({ onSubmit, measureFenceDistance, lastPhotos, partialRecapture, recaptureMissing }: {
     onSubmit: (v: Record<string, unknown>) => Promise<void> | void;
     measureFenceDistance?: (fix: { lat: number; lng: number; accuracy?: number }) => Promise<unknown>;
     lastPhotos?: { kind: string; data?: { photos: Array<{ fieldId: string }> } } | null;
+    partialRecapture?: boolean;
+    recaptureMissing?: { fields: Array<{ fieldId: string }> } | null;
   }) => {
     const [err, setErr] = useState<string | null>(null);
     const [measured, setMeasured] = useState<string>('');
@@ -89,6 +91,9 @@ vi.mock('@/components/visibility/VisibilityCaptureForm', () => ({
         <p data-testid="measured">{measured}</p>
         <p data-testid="last-photos">
           {lastPhotos ? `${lastPhotos.kind}:${(lastPhotos.data?.photos ?? []).map((p) => p.fieldId).join(',')}` : 'none'}
+        </p>
+        <p data-testid="form-mode">
+          {partialRecapture ? 'partial' : 'full'}:{(recaptureMissing?.fields ?? []).map((f) => f.fieldId).join(',')}
         </p>
         {err && <p role="alert">{err}</p>}
       </div>
@@ -408,6 +413,23 @@ describe('VCS-R — why the previous capture was sent back', () => {
     expect(screen.queryByTestId('sheet-changes-requested')).not.toBeInTheDocument();
     expect(screen.queryByText(/Photo is blurry/)).not.toBeInTheDocument();
   });
+
+  it('a CHANGES_REQUESTED row (≥1 REJECTED photo — the only way the server derives that status) always opens the PARTIAL form, with the fields to answer passed through', async () => {
+    render(
+      <VisibilityCaptureSheet
+        outlet={{
+          ...dueOutlet, windowState: 'rejected', captureId: 'cap-cr', status: 'CHANGES_REQUESTED',
+          photoReviews: {
+            w1: { status: 'APPROVED', reviewedAt: 'x', reviewedByUserId: 'g' },
+            w2: { status: 'REJECTED', reasonCode: 'BLURRY', reviewedAt: 'x', reviewedByUserId: 'g' },
+          },
+          recaptureMissing: { fields: [{ fieldId: 'geo1', reason: 'ADDED' }], clauseValues: {} },
+        }}
+        onCaptured={vi.fn()} onClose={vi.fn()}
+      />,
+    );
+    expect(await screen.findByTestId('form-mode')).toHaveTextContent('partial:geo1');
+  });
 });
 
 describe('VCS-P — re-capture sheet loads the last capture photos (owner 2026-12-10, every client)', () => {
@@ -440,6 +462,24 @@ describe('VCS-P — re-capture sheet loads the last capture photos (owner 2026-1
     await waitFor(() => expect(screen.getByTestId('last-photos')).toHaveTextContent('error:'));
     fireEvent.click(screen.getByText('mock-submit'));
     await waitFor(() => expect(resubmitCapture).toHaveBeenCalledWith('cap-cr', expect.anything()));
+  });
+
+  it('every submit path tells the list it is now awaiting (fresh, whole re-shoot, partial re-capture) — so its counts refresh', async () => {
+    getSalesCapturePhotos.mockResolvedValue({ success: false, error: 'x' });
+    const ok = { success: true, data: { capture: {}, version: 2, geoFenceOk: null, distanceMeters: null, flags: [], duplicatePhoto: false } };
+    submitCapture.mockResolvedValue(ok);
+    resubmitCapture.mockResolvedValue(ok);
+    for (const outlet of [dueOutlet, rejectedOutlet, partialOutlet]) {
+      const onCaptured = vi.fn();
+      const { unmount } = render(<VisibilityCaptureSheet outlet={outlet} onCaptured={onCaptured} onClose={vi.fn()} />);
+      fireEvent.click(await screen.findByText('mock-submit'));
+      await screen.findByText(/capture submitted/i);
+      expect(onCaptured).toHaveBeenCalledTimes(1);
+      expect(onCaptured).toHaveBeenCalledWith('o1', 'awaiting');
+      unmount();
+    }
+    expect(submitCapture).toHaveBeenCalledTimes(1);
+    expect(resubmitCapture).toHaveBeenCalledTimes(2);
   });
 
   it('a whole-capture REJECTED re-shoot and a fresh capture never request photos', async () => {

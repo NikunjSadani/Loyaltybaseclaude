@@ -21,6 +21,7 @@ import {
 import { Prisma } from '@prisma/client';
 import {
   CAPTURE_JUST_REVIEWED_MESSAGE,
+  RECAPTURE_REOPEN_HINT,
   GUIDE_IMAGE_AS_PHOTO_MESSAGE,
   GUIDE_UNAVAILABLE_MESSAGE,
   VisibilityCaptureService,
@@ -49,6 +50,8 @@ const mockPrisma = {
   outlet: { findFirst: jest.fn(), findMany: jest.fn() },
   channelPartner: { findFirst: jest.fn() },
   visibilityForm: { findUnique: jest.fn() },
+  // The form a capture was taken against (partial re-capture: tells a field ADDED since from one left blank).
+  visibilityFormVersion: { findMany: jest.fn() },
   visibilityCapture: {
     findFirst: jest.fn(),
     findUnique: jest.fn(),
@@ -1250,6 +1253,11 @@ describe('VisibilityCaptureService', () => {
       });
       mockPrisma.visibilityCapture.findUnique.mockResolvedValue(priorCapture);
     });
+    // clearAllMocks keeps implementations — don't leak these list fakes into later describes.
+    afterEach(() => {
+      mockPrisma.visibilityCapture.findMany.mockReset();
+      mockPrisma.visibilityFormVersion.findMany.mockReset();
+    });
 
     it('carries the APPROVED photo forward, replaces only the rejected one, and ignores a payload that tries to replace the approved photo (anti-tamper)', async () => {
       const res = await service.resubmitCapture(user, 'cap1', {
@@ -1280,6 +1288,303 @@ describe('VisibilityCaptureService', () => {
       // front carried from the prior snapshot → both required photos present → passes validation.
       expect(res.version).toBe(2);
       expect(mockPrisma.visibilityCapture.update).toHaveBeenCalled();
+    });
+
+    // ── Fields the earlier capture has NO answer for (owner 2026-12-12 — Bajaj staging bug) ──
+    describe('a field added to the form after the capture was taken', () => {
+      // v3 = the form the capture was taken against (twoCamForm + an optional remarks field).
+      const v3Fields = [
+        ...twoCamForm.formSchema.fields,
+        { id: 'remarks', type: 'TEXT', label: 'Remarks', required: false, order: 3 },
+        { id: 'note', type: 'TEXT', label: 'Note', required: false, order: 4 },
+      ];
+      // v4 = today's form: + a required "Geo tag 1" GPS field and a required "Display type" dropdown; "legacy" removed.
+      const v4Form = {
+        clientId: 't1',
+        version: 4,
+        formSchema: {
+          captureGpsOnSubmit: false,
+          fields: [
+            ...v3Fields,
+            { id: 'geo1', type: 'GPS_POINT', label: 'Geo tag 1', required: true, order: 5, captureTrigger: 'ON_SUBMIT' },
+            { id: 'display', type: 'DROPDOWN', label: 'Display type', required: true, order: 6, options: ['Shelf', 'Rack'] },
+          ],
+        },
+      };
+      const prior = {
+        ...priorCapture,
+        formVersion: 3,
+        formValues: {
+          front: 'visibility-media/t1/front-APPROVED.jpg',
+          shelf: 'visibility-media/t1/shelf-OLD.jpg',
+          remarks: 'earlier answer',
+          legacy: 'a field since removed from the form',
+        },
+      };
+      const geo1 = { lat: 12.9001, lng: 77.5001, accuracy: 8, capturedAt: new Date().toISOString() };
+
+      beforeEach(() => {
+        mockPrisma.visibilityForm.findUnique.mockResolvedValue(v4Form);
+        mockPrisma.visibilityFormVersion.findMany.mockResolvedValue([
+          { version: 3, formSchema: { captureGpsOnSubmit: false, fields: v3Fields } },
+        ]);
+        mockPrisma.visibilityCapture.findFirst.mockImplementation((args: { where?: { status?: string } }) =>
+          Promise.resolve(args?.where?.status === 'APPROVED' ? null : prior),
+        );
+        mockPrisma.visibilityCapture.findUnique.mockResolvedValue(prior);
+      });
+
+      it('accepts the re-take once the new required fields are filled; stores them with the current form version', async () => {
+        const res = await service.resubmitCapture(user, 'cap1', {
+          formValues: { shelf: 'visibility-media/t1/shelf-NEW.jpg', geo1, display: 'Rack' },
+        });
+        expect(res.version).toBe(2);
+        const data = mockPrisma.visibilityCapture.update.mock.calls[0][0].data;
+        expect(data.formValues).toEqual({
+          front: 'visibility-media/t1/front-APPROVED.jpg',
+          shelf: 'visibility-media/t1/shelf-NEW.jpg',
+          remarks: 'earlier answer',
+          geo1,
+          display: 'Rack',
+        });
+        // The removed field is dropped (projected to the current form), as before.
+        expect(data.formValues).not.toHaveProperty('legacy');
+        // The values now satisfy the CURRENT form → stored against it (capture + version snapshot).
+        expect(data.formVersion).toBe(4);
+        expect(mockPrisma.visibilityCaptureSubmission.create.mock.calls[0][0].data.formVersion).toBe(4);
+        expect(data.photoReviews.front.status).toBe('APPROVED');
+      });
+
+      it('still refuses (naming the field in plain words + what to do) when a new required field is left empty', async () => {
+        const call = service.resubmitCapture(user, 'cap1', {
+          formValues: { shelf: 'visibility-media/t1/shelf-NEW.jpg', geo1 },
+        });
+        await expect(call).rejects.toThrow('Field "Display type" (display) is required.');
+        await expect(
+          service.resubmitCapture(user, 'cap1', { formValues: { shelf: 'visibility-media/t1/shelf-NEW.jpg', geo1 } }),
+        ).rejects.toThrow(RECAPTURE_REOPEN_HINT);
+        expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
+      });
+
+      it('the approved photo stays the stored one (anti-tamper); an earlier answer re-sent unchanged is fine', async () => {
+        await service.resubmitCapture(user, 'cap1', {
+          formValues: {
+            shelf: 'visibility-media/t1/shelf-NEW.jpg',
+            geo1,
+            display: 'Shelf',
+            remarks: 'earlier answer', // identical to the stored answer → accepted as a no-op
+            front: 'visibility-media/t1/front-HACKED.jpg', // the approved photo
+          },
+        });
+        const fv = mockPrisma.visibilityCapture.update.mock.calls[0][0].data.formValues;
+        expect(fv.remarks).toBe('earlier answer');
+        expect(fv.front).toBe('visibility-media/t1/front-APPROVED.jpg');
+        expect(fv.display).toBe('Shelf');
+      });
+
+      it.each([
+        ['an earlier answer', { remarks: 'TAMPERED' }, 'Remarks'],
+        ['an optional field left blank on the same form (not offered)', { note: 'sneaked in' }, 'Note'],
+      ])('REFUSES (never silently drops) a changed value for %s, telling the rep to reopen', async (_n, extra, label) => {
+        await expect(
+          service.resubmitCapture(user, 'cap1', {
+            formValues: { shelf: 'visibility-media/t1/shelf-NEW.jpg', geo1, display: 'Shelf', ...extra },
+          }),
+        ).rejects.toThrow(`"${label}" can’t be changed on this re-take — the form was changed. Close and reopen this outlet to see the latest fields.`);
+        expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
+      });
+
+      it('an earlier answer that no longer fits the form (option removed) is replaced by the new answer', async () => {
+        mockPrisma.visibilityForm.findUnique.mockResolvedValue({
+          ...v4Form,
+          formSchema: {
+            ...v4Form.formSchema,
+            fields: [
+              ...v4Form.formSchema.fields,
+              { id: 'size', type: 'DROPDOWN', label: 'Size', required: true, order: 8, options: ['S', 'M'] },
+            ],
+          },
+        });
+        const p2 = { ...prior, formValues: { ...prior.formValues, size: 'XL' } };
+        mockPrisma.visibilityCapture.findFirst.mockImplementation((args: { where?: { status?: string } }) =>
+          Promise.resolve(args?.where?.status === 'APPROVED' ? null : p2),
+        );
+        mockPrisma.visibilityCapture.findUnique.mockResolvedValue(p2);
+        // Not sent at all (an old phone that never showed it) → refused in plain words, never dropped silently.
+        await expect(
+          service.resubmitCapture(user, 'cap1', { formValues: { shelf: 'visibility-media/t1/shelf-NEW.jpg', geo1, display: 'Shelf' } }),
+        ).rejects.toThrow('"Size" needs a new answer — the form was changed. Close and reopen this outlet to see the latest fields.');
+        // Sent empty (the phone showed it, the rep cleared it) → validation names it (required).
+        await expect(
+          service.resubmitCapture(user, 'cap1', {
+            formValues: { shelf: 'visibility-media/t1/shelf-NEW.jpg', geo1, display: 'Shelf', size: null },
+          }),
+        ).rejects.toThrow('Field "Size" (size) is required.');
+        await service.resubmitCapture(user, 'cap1', {
+          formValues: { shelf: 'visibility-media/t1/shelf-NEW.jpg', geo1, display: 'Shelf', size: 'M' },
+        });
+        expect(mockPrisma.visibilityCapture.update.mock.calls[0][0].data.formValues.size).toBe('M');
+      });
+
+      it('a photo field added since is accepted — and still goes through the media-ownership check', async () => {
+        mockPrisma.visibilityForm.findUnique.mockResolvedValue({
+          ...v4Form,
+          formSchema: {
+            ...v4Form.formSchema,
+            fields: [
+              ...v3Fields,
+              { id: 'window', type: 'CAMERA', label: 'Window', required: true, order: 7 },
+            ],
+          },
+        });
+        await expect(
+          service.resubmitCapture(user, 'cap1', {
+            formValues: { shelf: 'visibility-media/t1/shelf-NEW.jpg', window: 'visibility-media/OTHER-TENANT/w.jpg' },
+          }),
+        ).rejects.toThrow(BadRequestException);
+        expect(mockPrisma.visibilityCapture.update).not.toHaveBeenCalled();
+
+        await service.resubmitCapture(user, 'cap1', {
+          formValues: { shelf: 'visibility-media/t1/shelf-NEW.jpg', window: 'visibility-media/t1/window.jpg' },
+        });
+        const data = mockPrisma.visibilityCapture.update.mock.calls[0][0].data;
+        expect(data.formValues.window).toBe('visibility-media/t1/window.jpg');
+        // A new photo has no review yet (pending) — only the approved one is carried.
+        expect(Object.keys(data.photoReviews)).toEqual(['front']);
+      });
+
+      it('the plain submit path (prior row found by window) applies the same merge + refusal', async () => {
+        await expect(
+          service.submitCapture(user, {
+            outletId: 'o1',
+            formValues: { shelf: 'visibility-media/t1/shelf-NEW.jpg', geo1, display: 'Rack', remarks: 'TAMPERED' },
+          }),
+        ).rejects.toThrow(/"Remarks" can’t be changed on this re-take/);
+        const res = await service.submitCapture(user, {
+          outletId: 'o1',
+          formValues: { shelf: 'visibility-media/t1/shelf-NEW.jpg', geo1, display: 'Rack' },
+        });
+        expect(res.version).toBe(2);
+        const fv = mockPrisma.visibilityCapture.update.mock.calls[0][0].data.formValues;
+        expect(fv.display).toBe('Rack');
+        expect(fv.remarks).toBe('earlier answer');
+      });
+
+      it('getSalesEligible lists the fields the sent-back capture has no answer for (form order, added vs required)', async () => {
+        mockPrisma.outlet.findMany.mockResolvedValue([
+          { id: 'o1', outletCode: 'OC1', name: 'Shop 1', zone: null, state: null, outletType: { code: 'SSS' } },
+        ]);
+        mockPrisma.visibilityCapture.findMany.mockImplementation((args: { select?: { formValues?: boolean } }) =>
+          Promise.resolve(
+            args?.select?.formValues
+              ? [{ id: 'cap1', formValues: prior.formValues }]
+              : [{
+                  outletId: 'o1', id: 'cap1', status: 'CHANGES_REQUESTED', currentVersion: 1, rejectionReason: null,
+                  formVersion: 3,
+                  photoReviews: {
+                    front: { status: 'APPROVED', reviewedAt: 'x' },
+                    shelf: { status: 'REJECTED', reviewedAt: 'x', reason: 'blurry' },
+                  },
+                }],
+          ),
+        );
+        const res = await service.getSalesEligible(user);
+        expect(res.outlets[0].recaptureMissing).toEqual({
+          fields: [
+            { fieldId: 'geo1', reason: 'ADDED' },
+            { fieldId: 'display', reason: 'ADDED' },
+          ],
+          clauseValues: {},
+        });
+      });
+    });
+
+    describe('photo rules tightened after the capture (same form version → no reopen hint)', () => {
+      const geoOf = (accuracy: number) => ({ lat: 12.9001, lng: 77.5001, accuracy, capturedAt: new Date().toISOString() });
+      const strictForm = {
+        clientId: 't1',
+        version: 3,
+        formSchema: {
+          captureGpsOnSubmit: false,
+          fields: [
+            { id: 'front', type: 'CAMERA', label: 'Front', required: true, order: 1, gpsMaxAccuracy: 20 },
+            { id: 'shelf', type: 'CAMERA', label: 'Shelf', required: true, order: 2, gpsMaxAccuracy: 20 },
+            { id: 'window', type: 'CAMERA', label: 'Window', required: false, order: 3, gpsMaxAccuracy: 20 },
+          ],
+        },
+      };
+      const loosePrior = {
+        ...priorCapture,
+        photoReviews: {
+          front: { status: 'APPROVED', reviewedAt: 'x', reviewedByUserId: 'admin1' },
+          shelf: { status: 'REJECTED', reviewedAt: 'x', reviewedByUserId: 'admin1', reasonCode: 'BLURRY' },
+        },
+        formValues: {
+          front: { key: 'visibility-media/t1/front-APPROVED.jpg', geo: geoOf(45) }, // approved under the old 50 m cap
+          shelf: 'visibility-media/t1/shelf-OLD.jpg',
+          window: { key: 'visibility-media/t1/window-KEPT.jpg', geo: geoOf(45) }, // kept, unreviewed, now too imprecise
+        },
+      };
+      beforeEach(() => {
+        mockPrisma.visibilityForm.findUnique.mockResolvedValue(strictForm);
+        mockPrisma.visibilityCapture.findFirst.mockImplementation((args: { where?: { status?: string } }) =>
+          Promise.resolve(args?.where?.status === 'APPROVED' ? null : loosePrior),
+        );
+        mockPrisma.visibilityCapture.findUnique.mockResolvedValue(loosePrior);
+      });
+
+      it('an APPROVED photo is never re-judged; a kept unreviewed photo that no longer fits must be re-taken', async () => {
+        // The kept Window photo is offered (INVALID) — an old phone that does not send it is refused, never stuck silently.
+        await expect(
+          service.resubmitCapture(user, 'cap1', { formValues: { shelf: { key: 'visibility-media/t1/shelf-NEW.jpg', geo: geoOf(5) } } }),
+        ).rejects.toThrow('"Window" needs a new answer');
+        // Re-shot (or cleared, it is optional) → accepted; the approved Front stays as stored despite the tighter cap.
+        await service.resubmitCapture(user, 'cap1', {
+          formValues: {
+            shelf: { key: 'visibility-media/t1/shelf-NEW.jpg', geo: geoOf(5) },
+            window: { key: 'visibility-media/t1/window-NEW.jpg', geo: geoOf(6) },
+          },
+        });
+        const fv = mockPrisma.visibilityCapture.update.mock.calls[0][0].data.formValues;
+        expect(fv.front).toEqual(loosePrior.formValues.front);
+        expect(fv.window.key).toBe('visibility-media/t1/window-NEW.jpg');
+      });
+
+      it('a freshly re-shot flagged photo that fails its own rule keeps the ORIGINAL message (no reopen hint)', async () => {
+        const err = await service
+          .resubmitCapture(user, 'cap1', {
+            formValues: { shelf: { key: 'visibility-media/t1/shelf-NEW.jpg', geo: geoOf(40) }, window: null },
+          })
+          .catch((e: Error) => e);
+        expect((err as Error).message).toBe(
+          'Form validation failed: Field "Shelf" (shelf): the photo\'s location is not precise enough — move to open sky and recapture.',
+        );
+      });
+    });
+
+    it('no field added → the merge is unchanged and the list row carries no recaptureMissing key', async () => {
+      // (the existing two-photo form: the prior capture answers every field)
+      const res = await service.resubmitCapture(user, 'cap1', {
+        formValues: { shelf: 'visibility-media/t1/shelf-NEW.jpg', extra: 'ignored' },
+      });
+      expect(res.version).toBe(2);
+      expect(mockPrisma.visibilityCapture.update.mock.calls[0][0].data.formValues).toEqual({
+        front: 'visibility-media/t1/front-APPROVED.jpg',
+        shelf: 'visibility-media/t1/shelf-NEW.jpg',
+      });
+
+      mockPrisma.outlet.findMany.mockResolvedValue([
+        { id: 'o1', outletCode: 'OC1', name: 'Shop 1', zone: null, state: null, outletType: { code: 'SSS' } },
+      ]);
+      mockPrisma.visibilityCapture.findMany.mockImplementation((args: { select?: { formValues?: boolean } }) =>
+        Promise.resolve(
+          args?.select?.formValues
+            ? [{ id: 'cap1', formValues: priorCapture.formValues }]
+            : [{ outletId: 'o1', id: 'cap1', status: 'CHANGES_REQUESTED', currentVersion: 1, rejectionReason: null, formVersion: 3, photoReviews: priorCapture.photoReviews }],
+        ),
+      );
+      const list = await service.getSalesEligible(user);
+      expect(list.outlets[0]).not.toHaveProperty('recaptureMissing');
     });
   });
 

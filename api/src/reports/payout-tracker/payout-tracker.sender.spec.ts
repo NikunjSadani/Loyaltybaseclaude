@@ -140,7 +140,7 @@ describe('PayoutTrackerSender.runDue', () => {
     expect((await w.sender.runDue(FRI_1005)).outcomes[0].notes).toEqual(['3 outlet codes not in the master']);
   });
 
-  it('A3: data notes → an ops heads-up email AFTER the client email (internal recipients only), never blocking it', async () => {
+  it('A3: data notes → NO ops heads-up email (owner 2026-12-14): only the client email goes; notes stay on the outcome', async () => {
     const w = makeWorld({ digest: ['ops@gifsy.in', 'x@acme.com'] });
     w.source.buildInput.mockResolvedValue({
       clientName: 'Bajaj Consumer Care',
@@ -152,29 +152,16 @@ describe('PayoutTrackerSender.runDue', () => {
     });
     const r = await w.sender.runDue(FRI_1005);
     expect(r.outcomes[0].status).toBe('sent');
-    expect(w.sendEmail).toHaveBeenCalledTimes(2);
-    expect(w.sendEmail.mock.calls[0][0].to).toEqual(['a@bajaj.com']); // the client email first
-    const heads = w.sendEmail.mock.calls[1][0];
-    expect(heads.to).toEqual(['ops@gifsy.in']);
-    expect(heads.subject).toBe('Payout tracker Bajaj Consumer Care 2026-11: 2 data note(s)');
-    // EVERYTHING goes to ops, each labelled with who else saw it.
-    expect(heads.html).toContain('[ops only] 3 outlet codes &lt;x&gt; not in the master');
-    expect(heads.html).toContain('[also shown to the client] Bonus not computed: Oct imported');
-    expect(heads).not.toHaveProperty('attachments');
-
-    // The heads-up failing never fails / un-sends the run — it is reported on the outcome.
-    const w2 = makeWorld();
-    w2.source.buildInput.mockResolvedValue({ month: '2026-11', notes: [{ audience: 'ops', text: 'n1' }, { audience: 'client', text: 'n2' }] });
-    w2.sendEmail.mockResolvedValueOnce({ skipped: false, accepted: [], rejected: [] }).mockRejectedValueOnce(new Error('relay down'));
-    const r2 = await w2.sender.runDue(FRI_1005);
-    expect(r2.outcomes[0]).toEqual(expect.objectContaining({ status: 'sent', alertError: expect.stringMatching(/relay down/) }));
-    expect(w2.runs[0].status).toBe('SENT');
-    expect(w2.sendEmail.mock.calls[1][0].subject).toBe('Payout tracker Bajaj 2026-11: 2 data note(s)');
-
-    // No notes → no heads-up.
-    const w3 = makeWorld();
-    await w3.sender.runDue(FRI_1005);
-    expect(w3.sendEmail).toHaveBeenCalledTimes(1);
+    expect(r.outcomes[0]).not.toHaveProperty('alertError');
+    // ALL notes (client + ops) are still reported on the outcome — never silent.
+    expect(r.outcomes[0].notes).toEqual(['3 outlet codes <x> not in the master', 'Bonus not computed: Oct imported']);
+    expect(w.sendEmail).toHaveBeenCalledTimes(1);
+    expect(w.sendEmail.mock.calls[0][0].to).toEqual(['a@bajaj.com']); // the client email only
+    for (const [m] of w.sendEmail.mock.calls) {
+      expect(m.to).not.toContain('ops@gifsy.in');
+      expect(m.subject).not.toMatch(/data note\(s\)/);
+    }
+    expect(w.runs[0].status).toBe('SENT');
   });
 
   it('A6: SMTP lost AFTER the message was handed over (ambiguous) → FAILED, never auto-resent, alert says it may have gone', async () => {
@@ -530,7 +517,7 @@ describe('PayoutTrackerSender — large lists sent as chunks (owner 2026-11-27: 
     expect(w.sendEmail).not.toHaveBeenCalled();
   });
 
-  it('a retry with delivered addresses keeps the month being delivered (no chooseMonth), never overwrites it, and tells ops the pack was rebuilt', async () => {
+  it('a retry with delivered addresses keeps the month being delivered (no chooseMonth), never overwrites it, and reports the pack was rebuilt on the outcome', async () => {
     const w = big();
     const ok = { skipped: false, accepted: [], rejected: [] };
     w.sendEmail.mockImplementation(async (a: { to: string[]; attachments?: unknown }) => {
@@ -549,8 +536,8 @@ describe('PayoutTrackerSender — large lists sent as chunks (owner 2026-11-27: 
     expect(w.prisma.outletSalesRecord.findFirst).toHaveBeenCalledTimes(1); // only the first run chose
     expect(r2.outcomes[0]).toEqual(expect.objectContaining({ status: 'sent', month: '2026-11', notes: [expect.stringMatching(/^note: retry rebuilt the 2026-11 pack at 2026-11-27 10:20:00\.000 IST — the 308 address\(es\) sent earlier/)] }));
     expect(w.runs[0]).toEqual(expect.objectContaining({ status: 'SENT', month: '2026-11' }));
-    const heads = w.sendEmail.mock.calls.map((c) => c[0]).find((a) => !a.attachments)!;
-    expect(heads.html).toMatch(/\[ops only\] note: retry rebuilt the 2026-11 pack/);
+    // No ops data-notes heads-up email any more (owner 2026-12-14): every email sent is a tracker chunk.
+    expect(w.sendEmail.mock.calls.map((c) => c[0]).filter((a) => !a.attachments)).toEqual([]);
 
     // A resumed run that fails again: the alert carries the rebuild note; the month is not overwritten / nulled.
     const f = big();
@@ -733,11 +720,14 @@ describe('PayoutTrackerSender.sendNow', () => {
     expect(w.runs).toEqual([expect.objectContaining({ reportKey: 'payout-tracker-manual', status: 'FAILED', error: 'email send failed: relay down' })]);
   });
 
-  it('send-now with data notes → ops heads-up after the email', async () => {
+  it('send-now with data notes → NO ops heads-up email (owner 2026-12-14); notes returned on the result', async () => {
     const w = makeWorld();
     w.source.buildInput.mockResolvedValue({ clientName: 'Bajaj Consumer Care', month: '2026-11', notes: [{ audience: 'ops', text: 'n' }] });
-    await w.sender.sendNow('bajaj', '2026-11', ['qa@gifsy.in']);
-    expect(w.sendEmail).toHaveBeenCalledTimes(2);
-    expect(w.sendEmail.mock.calls[1][0].subject).toBe('Payout tracker Bajaj Consumer Care 2026-11: 1 data note(s)');
+    const r = await w.sender.sendNow('bajaj', '2026-11', ['qa@gifsy.in']);
+    expect(w.sendEmail).toHaveBeenCalledTimes(1);
+    expect(w.sendEmail.mock.calls[0][0].to).toEqual(['qa@gifsy.in']);
+    expect(w.sendEmail.mock.calls[0][0].subject).not.toMatch(/data note\(s\)/);
+    expect(r.notes).toEqual(['n']);
+    expect(r).not.toHaveProperty('warning');
   });
 });

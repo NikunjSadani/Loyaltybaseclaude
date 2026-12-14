@@ -38,6 +38,7 @@ vi.mock('@/lib/gifsy-settings', async (importOriginal) => {
 });
 
 import NewKYCPage from '../page';
+import { installPointerEvents, uninstallPointerEvents, pointer, pointerStroke } from '@/lib/__tests__/helpers/pointer-events';
 
 const LOAD = { timeout: 15_000 };
 const SIG_REQUIRED = 'Signature required to proceed.';
@@ -113,7 +114,8 @@ const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
 const ctxStub = {
   beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(),
   clearRect: vi.fn(), drawImage: vi.fn(), fillRect: vi.fn(),
-  getImageData: vi.fn(() => ({ data: new Uint8ClampedArray(4), width: 1, height: 1 })),
+  // one opaque near-black pixel = an INKED pad (the blank-signature guard runs for every tenant since 2026-12-12)
+  getImageData: vi.fn(() => ({ data: new Uint8ClampedArray([0, 0, 0, 255]), width: 1, height: 1 })),
   fillStyle: '', lineWidth: 0, lineCap: '', strokeStyle: '',
 };
 
@@ -198,6 +200,146 @@ describe('KYC signature pad — no layout change mid-stroke (SIG-2)', { timeout:
     fireEvent.touchMove(canvas, { touches: [{ clientX: 30, clientY: 30 }] });
     fireEvent.touchCancel(canvas);
     await waitFor(() => expect(screen.queryByText(SIG_REQUIRED)).not.toBeInTheDocument());
+  });
+});
+
+// 2026-12-12 (prod, Bajaj, Android / TWA — the owner-signature pad stayed blank): the pad now draws through Pointer
+// Events attached natively. jsdom has no PointerEvent, so the cases above exercise the touch/mouse FALLBACK; these
+// install one before the page mounts and exercise the POINTER path the phones actually take.
+describe('KYC owner-signature pad — Pointer Events path', { timeout: 60_000 }, () => {
+  beforeEach(() => { installPointerEvents(); });
+  afterEach(() => { uninstallPointerEvents(); });
+
+  it('a pointer stroke signs; the gate opens only on pointerup; the page height is pinned on pointerdown', async () => {
+    install();
+    const desc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight');
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', { configurable: true, get: () => 987 });
+    try {
+      const { container } = await walkToBankStep();
+      const root = screen.getByTestId('kyc-new-root');
+      const canvas = container.querySelector('canvas') as HTMLCanvasElement;
+      expect(await screen.findByText(SIG_REQUIRED)).toBeInTheDocument();
+      expect(pointer(canvas, 'pointerdown', { pointerId: 3, clientX: 5, clientY: 5 })).toBe(false);
+      await waitFor(() => expect(root.style.minHeight).toBe('987px'));
+      pointer(canvas, 'pointermove', { pointerId: 3, clientX: 30, clientY: 30 });
+      pointer(canvas, 'pointermove', { pointerId: 3, clientX: 60, clientY: 20 });
+      expect(ctxStub.stroke).toHaveBeenCalled();
+      expect(screen.getByText(SIG_REQUIRED)).toBeInTheDocument(); // nothing below the pad moves mid-stroke
+      pointer(canvas, 'pointerup', { pointerId: 3 });
+      await waitFor(() => expect(screen.queryByText(SIG_REQUIRED)).not.toBeInTheDocument());
+    } finally {
+      if (desc) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', desc);
+    }
+  });
+
+  it('a second finger mid-stroke is ignored; pointercancel still ends the stroke as signed', async () => {
+    install();
+    const { container } = await walkToBankStep();
+    const canvas = container.querySelector('canvas') as HTMLCanvasElement;
+    pointer(canvas, 'pointerdown', { pointerId: 1, clientX: 5, clientY: 5 });
+    pointer(canvas, 'pointermove', { pointerId: 1, clientX: 30, clientY: 30 });
+    pointer(canvas, 'pointerdown', { pointerId: 2, isPrimary: false, clientX: 90, clientY: 40 });
+    pointer(canvas, 'pointerup', { pointerId: 2 });
+    expect(screen.getByText(SIG_REQUIRED)).toBeInTheDocument(); // the palm's lift did not end the stroke
+    pointer(canvas, 'pointercancel', { pointerId: 1 });
+    await waitFor(() => expect(screen.queryByText(SIG_REQUIRED)).not.toBeInTheDocument());
+  });
+
+  it('touches on the pad are preventDefault-ed and do not draw twice; Clear resets to "Signature required"', async () => {
+    install();
+    const { container } = await walkToBankStep();
+    const canvas = container.querySelector('canvas') as HTMLCanvasElement;
+    expect(fireEvent.touchStart(canvas, { touches: [{ clientX: 5, clientY: 5 }] })).toBe(false);
+    expect(fireEvent.touchMove(canvas, { touches: [{ clientX: 30, clientY: 30 }] })).toBe(false);
+    fireEvent.touchEnd(canvas);
+    expect(ctxStub.stroke).not.toHaveBeenCalled();
+    expect(screen.getByText(SIG_REQUIRED)).toBeInTheDocument();
+    pointerStroke(canvas);
+    await waitFor(() => expect(screen.queryByText(SIG_REQUIRED)).not.toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: /^clear$/i }));
+    expect(await screen.findByText(SIG_REQUIRED)).toBeInTheDocument();
+  });
+
+  it('submits the drawn signature end-to-end', async () => {
+    const posted = install();
+    const { container } = await walkToBankStep();
+    const canvas = container.querySelector('canvas') as HTMLCanvasElement;
+    pointerStroke(canvas);
+    fireEvent.click(screen.getByRole('checkbox', { name: /I agree to the/i }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /programme communications/i }));
+    const submit = await screen.findByRole('button', { name: /send otp to outlet owner/i });
+    await waitFor(() => expect(submit).not.toBeDisabled(), LOAD);
+    fireEvent.click(submit);
+    await waitFor(() => expect(posted.length).toBe(1), LOAD);
+    expect(posted[0].signatureDataUrl).toMatch(/^data:image\/png/);
+  });
+});
+
+// Audit 2026-12-12: the pad's canvas unmounts with the Bank step. (a) A remount used to come back BLANK while
+// hasSigned stayed true → a blank white PNG could be submitted as consent on tenants without the location gate (the
+// blank guard ran only for requireLocation tenants). The snapshot now repaints the remounted pad, and the blank guard
+// runs for every tenant. (b) The stroke's preventDefault suppresses the tap's blur → the stroke blurs a focused field.
+describe('KYC owner signature — remount repaint + blank guard for every tenant', { timeout: 60_000 }, () => {
+  class LoadingImage {
+    onload: (() => void) | null = null;
+    private _src = '';
+    get src() { return this._src; }
+    set src(v: string) { this._src = v; queueMicrotask(() => this.onload?.()); }
+  }
+  beforeEach(() => { installPointerEvents(); vi.stubGlobal('Image', LoadingImage); });
+  afterEach(() => { uninstallPointerEvents(); });
+
+  it('sign → Back → forward: the remounted pad is repainted, stays signed, and the signature is submitted', async () => {
+    const posted = install();
+    const { container } = await walkToBankStep();
+    const first = container.querySelector('canvas') as HTMLCanvasElement;
+    pointerStroke(first);
+    await waitFor(() => expect(screen.queryByText(SIG_REQUIRED)).not.toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: '← Back' }));
+    await screen.findByPlaceholderText('City', {}, LOAD);
+    expect(container.querySelector('canvas')).toBeNull(); // the pad unmounted with the step
+    ctxStub.drawImage.mockClear();
+    await waitFor(() => expect(screen.getByRole('button', { name: /continue/i })).not.toBeDisabled(), LOAD);
+    fireEvent.click(screen.getByRole('button', { name: /continue/i }));
+    await screen.findByText('Bank Details', {}, LOAD);
+    const second = container.querySelector('canvas') as HTMLCanvasElement;
+    expect(second).not.toBe(first);
+    // the snapshot is painted onto the NEW canvas, and the gate stays satisfied
+    await waitFor(() => expect(ctxStub.drawImage).toHaveBeenCalledWith(expect.any(LoadingImage), 0, 0, 600, 120));
+    expect(screen.queryByText(SIG_REQUIRED)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('checkbox', { name: /I agree to the/i }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /programme communications/i }));
+    const submit = await screen.findByRole('button', { name: /send otp to outlet owner/i });
+    await waitFor(() => expect(submit).not.toBeDisabled(), LOAD);
+    fireEvent.click(submit);
+    await waitFor(() => expect(posted.length).toBe(1), LOAD);
+    expect(posted[0].signatureDataUrl).toMatch(/^data:image\/png/);
+  });
+
+  it('a signed pad whose canvas reads blank is NOT submitted on a tenant without the location gate', async () => {
+    const posted = install();
+    const { container } = await walkToBankStep();
+    pointerStroke(container.querySelector('canvas') as HTMLCanvasElement);
+    await waitFor(() => expect(screen.queryByText(SIG_REQUIRED)).not.toBeInTheDocument());
+    fireEvent.click(screen.getByRole('checkbox', { name: /I agree to the/i }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /programme communications/i }));
+    const submit = await screen.findByRole('button', { name: /send otp to outlet owner/i });
+    await waitFor(() => expect(submit).not.toBeDisabled(), LOAD);
+    ctxStub.getImageData.mockReturnValueOnce({ data: new Uint8ClampedArray(4), width: 1, height: 1 }); // canvas lost its ink
+    fireEvent.click(submit);
+    expect(await screen.findByText(/the signature pad is empty/i, {}, LOAD)).toBeInTheDocument();
+    expect(screen.getByText(SIG_REQUIRED)).toBeInTheDocument();
+    expect(posted.length).toBe(0);
+  });
+
+  it('starting a stroke blurs a focused bank field (so the soft keyboard closes before signing)', async () => {
+    install();
+    const { container } = await walkToBankStep();
+    const field = screen.getAllByRole('textbox')[0];
+    field.focus();
+    expect(document.activeElement).toBe(field);
+    pointer(container.querySelector('canvas') as HTMLCanvasElement, 'pointerdown', { clientX: 5, clientY: 5 });
+    expect(document.activeElement).not.toBe(field);
   });
 });
 

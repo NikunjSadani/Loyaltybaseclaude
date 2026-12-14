@@ -20,6 +20,7 @@
  *  - BP18 (F8): colours — distinct light-grey Not started, green Achieved, blue ramp with ≥ 3:1 contrast
  *  - BP19 (F9): exact ₹ figures in each bucket's aria-label
  *  - BP20 (N3): totals % floors below 100 (never a misleading 100.0%)
+ *  - BP36 (owner 2026-12-12): whole rupees on every tile — the met "Achieved" bucket never shows paise decimals
  *  - BP27–BP31: the card follows the PAGE month (no Month select of its own); All time → the current month +
  *    MonthlyCardNote; waits for the page month; a failed month refetch shows no stale numbers
  *  - BP32–BP35 (owner 2026-12-04): Outlet type / Manager live in the PAGE filter bar (BillingScopeFilters, props in,
@@ -29,7 +30,7 @@ import React from 'react';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { vi, describe, it, expect, afterEach } from 'vitest';
 import {
-  BillingProgressCard, BillingScopeFilters, BUCKET_COLORS, EMPTY_BILLING_FILTER_OPTIONS, fmtBillingAmount, fmtBillingExact,
+  BillingProgressCard, BillingScopeFilters, BUCKET_COLORS, EMPTY_BILLING_FILTER_OPTIONS, fmtBillingAmount, fmtBillingExact, fmtBillingPair,
   monthWords, pctOf, shiftMonth, type BillingFilterOptions, type BillingProgressData,
 } from '../BillingProgressCard';
 import { BILLING_COMPARISON_URL, type BillingComparisonData } from '../BillingComparison';
@@ -225,7 +226,7 @@ describe('BillingProgressCard', () => {
     expect(ns).toHaveTextContent('120 outlets');
     expect(ns).toHaveTextContent('40% of outlets');
     expect(ns).toHaveTextContent('Target ₹12,34,567 · Billed ₹0');
-    // round-7 #1: a met bucket shows the exact pair (ACHIEVED: ₹9,50,000 billed vs ₹9,00,000 target → exact).
+    // A met bucket (ACHIEVED: ₹9,50,000 billed vs ₹9,00,000 target) — whole rupees like every tile (BP36).
     expect(await screen.findByTestId('billing-bucket-ACHIEVED')).toHaveTextContent('Target ₹9,00,000 · Billed ₹9,50,000');
     expect(ns).toHaveAttribute('aria-label', expect.stringContaining('Not started: 120 outlets'));
     // Owner 2026-12-09: approved-KYC outlets only; the excluded count is shown (never silent).
@@ -642,6 +643,38 @@ describe('BillingProgressCard', () => {
     expect(pctOf(5, 0)).toBe('—');
   });
 
+  it('BP36 (owner 2026-12-12): fractional-rupee sums show WHOLE rupees on every tile — incl. the met "Achieved" bucket and a met headline', async () => {
+    const base = payload();
+    mockFetch(() => payload({
+      totals: { targetSum: 233_569_506.4, achievedSum: 69_245_181.7 },
+      buckets: base.buckets.map((b) => {
+        if (b.key === 'ACHIEVED') return { ...b, targetSum: 14_177_610.05, achievedSum: 15_000_000.67 };
+        if (b.key === 'P80_100') return { ...b, targetSum: 900_000.25, achievedSum: 810_000.75 };
+        return b;
+      }),
+    }));
+    render(<Harness />);
+    const ach = await screen.findByTestId('billing-bucket-ACHIEVED');
+    expect(ach).toHaveTextContent('Target ₹1,41,77,610 · Billed ₹1,50,00,000');
+    expect(ach.textContent).not.toMatch(/\.\d{2}/);
+    // A short bucket keeps the shared rule: billed ↓, target ↑ — still whole rupees.
+    expect(screen.getByTestId('billing-bucket-P80_100')).toHaveTextContent('Target ₹9,00,001 · Billed ₹8,10,000');
+    // The headline is the same style (short: billed ↓ / target ↑).
+    expect(screen.getByTestId('billing-totals')).toHaveTextContent('₹6,92,45,181 of ₹23,35,69,507');
+    expect(screen.getByTestId('billing-progress-card').textContent).not.toMatch(/₹[\d,]+\.\d/);
+  });
+
+  it('BP36b: fmtBillingPair — a met pair rounds BOTH down (never reads as short, never paise); short keeps ↓ / ↑', () => {
+    expect(fmtBillingPair(15_000_000.67, 14_177_610.05, 'INR')).toEqual({ achieved: '₹1,50,00,000', target: '₹1,41,77,610' });
+    // Exactly met with paise → equal whole figures.
+    expect(fmtBillingPair(66782.04, 66782.04, 'INR')).toEqual({ achieved: '₹66,782', target: '₹66,782' });
+    expect(fmtBillingPair(65999.1, 66782.04, 'INR')).toEqual({ achieved: '₹65,999', target: '₹66,783' });
+    // Volume units keep their 1-dp precision + suffix; no target / no sales keep their words.
+    expect(fmtBillingPair(12.57, 12.51, 'cases')).toEqual({ achieved: '12.5 cases', target: '12.5 cases' });
+    expect(fmtBillingPair(5, 0, 'INR')).toEqual({ achieved: '₹5', target: '—' });
+    expect(fmtBillingPair(null, 100, 'INR')).toEqual({ achieved: 'No sales yet', target: '₹100' });
+  });
+
   it('BP8: fetch failure → error, no numbers', async () => {
     mockFetch(() => payload(), { failSummary: true });
     render(<Harness />);
@@ -694,7 +727,8 @@ describe('BillingProgressCard', () => {
     expect(fmtBillingAmount(1234.567, 'cases')).toBe('1,234.5 cases');
     expect(fmtBillingAmount(1234.51, 'cases', 'target')).toBe('1,234.6 cases');
     expect(fmtBillingExact(1234.567, 'cases')).toBe('1,234.5');
-    // round-6 #7: the headline totals are a met-PAIR — an exactly-met total shows equal exact figures.
+    // The helper keeps the shared met-pair rule when given the paired figure (exact); the CARD's pairs use
+    // fmtBillingPair instead (whole rupees, BP36b).
     expect(fmtBillingAmount(66782.04, 'INR', 'achieved', 66782.04)).toBe('₹66,782.04');
     expect(fmtBillingAmount(66782.04, 'INR', 'target', 66782.04)).toBe('₹66,782.04');
     expect(fmtBillingAmount(66782.04, 'INR', 'target', 65999.1)).toBe('₹66,783');

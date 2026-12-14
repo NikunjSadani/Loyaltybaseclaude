@@ -82,7 +82,8 @@ export interface TrackerInput {
   outlets: OutletInput[];
   /**
    * Loud data notes from the loader (see TrackerNote): `client` ones are printed on the workbook About sheet ("Data
-   * notes") and in the email ("Data notes" box); ALL of them go to ops in the heads-up email. [] = nothing to say.
+   * notes") and in the email ("Data notes" box); ALL of them are logged + returned on the run outcome and shown on the
+   * Compute page's payment-file pre-check (the daily ops heads-up email was removed, owner 2026-12-14). [] = nothing to say.
    * Never used for money-critical states — those REFUSE the run.
    */
   notes: TrackerNote[];
@@ -92,8 +93,9 @@ export interface TrackerInput {
 
 /**
  * A loud data note. `client` = a caveat the client should read (bonus not computed + why, visibility still pending) —
- * printed in the client email + workbook About sheet AND sent to ops. `ops` = internal housekeeping (no-rule / skip
- * lists, chain cycles, dropped codes, "check the rules") — ONLY in the ops heads-up email, never shown to the client.
+ * printed in the client email + workbook About sheet. `ops` = internal housekeeping (no-rule / skip lists, chain
+ * cycles, dropped codes, "check the rules") — internal only (log, run outcome, Compute page pre-check "(internal)",
+ * payment-file heads-up email), never shown to the client.
  */
 export interface TrackerNote {
   audience: 'client' | 'ops';

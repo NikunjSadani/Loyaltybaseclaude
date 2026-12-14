@@ -59,8 +59,14 @@ are always text; every string passes the formula-injection guard.
   `RLP and BSC MTD Tracker — <month>` (no red provisional line); About sheet has no Status row (keeps "Sales up to");
   attachment `<Client>-RLP-BSC-MTD-Tracker-<YYYY-MM>.xlsx`. The month-end **payment file** (§9a) is unchanged: title
   `<Client> — Payout Tracker — <month>`, About Status row ("FINAL — <month> is closed."), its own file name. Internal
-  ops / alert emails ("Bajaj payout tracker NOT sent …", "Payout tracker <client> <month>: N data note(s)") keep the
-  internal name.
+  ops / alert emails ("Bajaj payout tracker NOT sent …") keep the internal name.
+- **No daily data-notes heads-up email (owner 2026-12-14: "I do not want this email going forward"):** the internal
+  "Payout tracker <client> <month>: N data note(s)" email is REMOVED from both the scheduled send and send-now. Notes
+  remain visible: client-audience notes in the client email + workbook About sheet; ALL notes (client + ops) in the
+  API log (`warn`), on the scheduler run outcome / send-now response (`notes`), and on the Compute page's payment-file
+  pre-check ("Data notes", ops ones marked "(internal)"). No admin screen shows TenantReportRun history, so notes are
+  not stored on the run row. The separate payment-file heads-up ("Payment file <client> <month>: N data note(s)",
+  `payout-tracker.payment.ts`) is unchanged — pending a separate owner decision.
 
 ## 4. Schedule and recipients (config)
 

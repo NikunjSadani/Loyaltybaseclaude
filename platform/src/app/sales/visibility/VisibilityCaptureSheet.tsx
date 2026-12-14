@@ -505,6 +505,8 @@ export function VisibilityCaptureSheet({
                 // carrying forward the approved ones (server-authoritative).
                 photoReviews={outlet.photoReviews ?? undefined}
                 partialRecapture={isPartial}
+                // Fields the sent-back capture has no answer for (e.g. added to the form since) — shown to fill in.
+                recaptureMissing={outlet.recaptureMissing ?? null}
                 // Geo-fence tenants: timed high-accuracy per-photo GPS acquire (Bajaj only),
                 // consuming the pre-warmed watch started when the sheet opened.
                 preciseGps={preciseGps}

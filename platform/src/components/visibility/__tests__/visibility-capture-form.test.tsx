@@ -472,3 +472,220 @@ describe('VisibilityCaptureForm — submit payload', () => {
     expect(payload).not.toHaveProperty('secret');
   });
 });
+
+// Owner 2026-12-12 (Bajaj staging bug): a field ADDED to the form after the capture was taken has no answer in the
+// sent-back capture — the re-take screen must show it (with a note why) so the rep can fill it, else the server refuses.
+describe('VisibilityCaptureForm — partial re-capture shows fields the last submission has no answer for', () => {
+  const SCHEMA: VisibilityFormSchema = {
+    captureGpsOnSubmit: false,
+    fields: [
+      { id: 'photo1', type: 'CAMERA', label: 'Front photo', required: true, order: 0 },
+      { id: 'photo2', type: 'CAMERA', label: 'Shelf photo', required: true, order: 1 },
+      { id: 'note', type: 'TEXT', label: 'Note', required: false, order: 2 },
+      { id: 'hasDisplay', type: 'DROPDOWN', label: 'Has display', required: false, order: 3, options: ['Yes', 'No'] },
+      { id: 'geo1', type: 'GPS_POINT', label: 'Geo tag 1', required: true, order: 4, captureTrigger: 'ON_SUBMIT' },
+      { id: 'brand', type: 'TEXT', label: 'Brand on display', required: true, order: 5 },
+      {
+        id: 'count', type: 'NUMBER', label: 'Facings', required: true, order: 6,
+        visibleWhen: { fieldId: 'hasDisplay', op: 'eq', value: 'Yes' },
+      },
+      {
+        id: 'why', type: 'TEXT', label: 'Why no display', required: true, order: 7,
+        visibleWhen: { fieldId: 'hasDisplay', op: 'eq', value: 'No' },
+      },
+    ],
+  };
+  const REVIEWS = {
+    photo1: { status: 'APPROVED' as const, reviewedAt: 'x', reviewedByUserId: 'g1' },
+    photo2: { status: 'REJECTED' as const, reasonCode: 'BLURRY' as const, reason: 'too dark', reviewedAt: 'x', reviewedByUserId: 'g1' },
+  };
+  // The server: geo1 + brand + count + why have no earlier answer; the earlier "Has display" answer was Yes.
+  const MISSING = {
+    fields: [
+      { fieldId: 'geo1', reason: 'ADDED' as const },
+      { fieldId: 'brand', reason: 'UNANSWERED' as const },
+      { fieldId: 'count', reason: 'ADDED' as const },
+      { fieldId: 'why', reason: 'ADDED' as const },
+    ],
+    clauseValues: { hasDisplay: 'Yes' },
+  };
+  const FIX = { latitude: 12.9001, longitude: 77.5001, accuracy: 9 };
+
+  beforeEach(() => {
+    Object.defineProperty(globalThis.navigator, 'geolocation', {
+      value: {
+        getCurrentPosition: vi.fn((ok: (p: { coords: typeof FIX }) => void) => ok({ coords: FIX })),
+      },
+      configurable: true,
+    });
+  });
+
+  it('shows each missing field (form order, honest note, visibleWhen on the earlier answer); other answers stay hidden', () => {
+    render(
+      <VisibilityCaptureForm schema={SCHEMA} photoReviews={REVIEWS} partialRecapture recaptureMissing={MISSING} onSubmit={vi.fn()} />,
+    );
+    // Counts only the 3 fields actually on screen ("why" is hidden) → plural.
+    expect(screen.getByTestId('partial-recapture-missing-note')).toHaveTextContent(/see the fields marked below/i);
+    // The note is linked to its field for screen readers.
+    expect(screen.getByLabelText(/Brand on display/)).toHaveAttribute('aria-describedby', 'recapture-note-brand');
+    expect(screen.getByTestId('recapture-missing-geo1')).toHaveAttribute('aria-describedby', 'recapture-note-geo1');
+    // Added since → "New on this form"; already on it but required + blank → "Not answered".
+    expect(screen.getByTestId('recapture-missing-geo1')).toHaveTextContent('New on this form — please fill this in.');
+    expect(screen.getByTestId('recapture-missing-brand')).toHaveTextContent('Not answered in your last submission — please fill this in.');
+    // visibleWhen keyed on the earlier "Has display" = Yes → Facings shown, "Why no display" hidden.
+    expect(screen.getByTestId('recapture-missing-count')).toBeInTheDocument();
+    expect(screen.queryByTestId('recapture-missing-why')).not.toBeInTheDocument();
+    // Earlier answers stay out of the re-take; flagged + kept photos as before.
+    expect(screen.queryByText('Note')).not.toBeInTheDocument();
+    expect(screen.queryByText('Has display')).not.toBeInTheDocument();
+    expect(screen.getByTestId('camera-photo2-open')).toBeInTheDocument();
+    expect(screen.getByTestId('carried-forward-photo1')).toBeInTheDocument();
+    // Form order: flagged photo, then geo1, brand, count.
+    const order = ['camera-photo2-open', 'recapture-missing-geo1', 'recapture-missing-brand', 'recapture-missing-count']
+      .map((id) => screen.getByTestId(id));
+    for (let i = 1; i < order.length; i++) {
+      expect(order[i - 1].compareDocumentPosition(order[i]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    }
+  });
+
+  it('blocks submit naming the empty new field, then sends the re-shot photo + the new answers (ON_SUBMIT GPS auto-filled)', async () => {
+    const compressed = new Blob([new Uint8Array([9, 9])], { type: 'image/jpeg' });
+    vi.spyOn(imageCompression, 'compress').mockResolvedValue(compressed);
+    uploadSalesMedia.mockResolvedValue({ success: true, data: { key: 'visibility-media/c1/reshot.jpg' } });
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    render(
+      <VisibilityCaptureForm schema={SCHEMA} photoReviews={REVIEWS} partialRecapture recaptureMissing={MISSING} onSubmit={onSubmit} />,
+    );
+
+    await shoot('photo2');
+    await waitFor(() => expect(uploadSalesMedia).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /submit re-capture/i }));
+    });
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('"Brand on display" is required.');
+    expect(alert).toHaveTextContent('"Facings" is required.');
+    expect(alert).not.toHaveTextContent('Why no display');
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText(/Brand on display/), { target: { value: 'Almond Drops' } });
+    fireEvent.change(screen.getByLabelText(/Facings/), { target: { value: '4' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /submit re-capture/i }));
+    });
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    const payload = onSubmit.mock.calls[0][0];
+    expect(payload).toEqual({
+      photo2: 'visibility-media/c1/reshot.jpg',
+      geo1: expect.objectContaining({ lat: 12.9001, lng: 77.5001 }),
+      brand: 'Almond Drops',
+      count: '4',
+    });
+    // Never an earlier answer, the approved photo, a hidden field, or the fixed clause value.
+    for (const k of ['photo1', 'note', 'hasDisplay', 'why']) expect(payload).not.toHaveProperty(k);
+  });
+
+  it('an OPTIONAL new field is offered softly; an answer that no longer fits says so; a hidden-only list shows no banner', () => {
+    const schema: VisibilityFormSchema = {
+      ...SCHEMA,
+      fields: [
+        ...SCHEMA.fields,
+        { id: 'comment', type: 'TEXT', label: 'Comment', required: false, order: 8 },
+        { id: 'size', type: 'DROPDOWN', label: 'Size', required: true, order: 9, options: ['S', 'M'] },
+      ],
+    };
+    const { unmount } = render(
+      <VisibilityCaptureForm
+        schema={schema}
+        photoReviews={REVIEWS}
+        partialRecapture
+        recaptureMissing={{
+          fields: [{ fieldId: 'comment', reason: 'ADDED' }, { fieldId: 'size', reason: 'INVALID' }],
+          clauseValues: {},
+        }}
+        onSubmit={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId('recapture-missing-comment')).toHaveTextContent('New on this form (optional).');
+    expect(screen.getByTestId('recapture-missing-comment')).not.toHaveTextContent(/please fill/i);
+    expect(screen.getByTestId('recapture-missing-size')).toHaveTextContent('Your last answer no longer fits this form — please answer again.');
+    unmount();
+
+    // Only a field that is hidden on this outlet → nothing on screen → no "see the fields below" banner.
+    render(
+      <VisibilityCaptureForm
+        schema={SCHEMA}
+        photoReviews={REVIEWS}
+        partialRecapture
+        recaptureMissing={{ fields: [{ fieldId: 'why', reason: 'ADDED' }], clauseValues: { hasDisplay: 'Yes' } }}
+        onSubmit={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('recapture-missing-why')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('partial-recapture-missing-note')).not.toBeInTheDocument();
+  });
+
+  it('a kept photo that no longer fits is offered as a camera with photo wording; an optional unfitting answer left empty is sent as null', async () => {
+    const compressed = new Blob([new Uint8Array([9, 9])], { type: 'image/jpeg' });
+    vi.spyOn(imageCompression, 'compress').mockResolvedValue(compressed);
+    uploadSalesMedia.mockResolvedValue({ success: true, data: { key: 'visibility-media/c1/reshot.jpg' } });
+    const schema: VisibilityFormSchema = {
+      captureGpsOnSubmit: false,
+      fields: [
+        ...SCHEMA.fields.filter((f) => f.id === 'photo1' || f.id === 'photo2'),
+        { id: 'window', type: 'CAMERA', label: 'Window photo', required: false, order: 8 },
+        { id: 'size', type: 'DROPDOWN', label: 'Size', required: false, order: 9, options: ['S', 'M'] },
+        { id: 'extra', type: 'TEXT', label: 'Extra', required: false, order: 10, requiredWhen: { fieldId: 'size', op: 'eq', value: 'M' } },
+      ],
+    };
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    render(
+      <VisibilityCaptureForm
+        schema={schema}
+        photoReviews={REVIEWS}
+        partialRecapture
+        recaptureMissing={{
+          fields: [
+            { fieldId: 'window', reason: 'INVALID' },
+            { fieldId: 'size', reason: 'INVALID' },
+            { fieldId: 'extra', reason: 'UNANSWERED' },
+          ],
+          clauseValues: {},
+        }}
+        onSubmit={onSubmit}
+      />,
+    );
+    expect(screen.getByTestId('recapture-missing-window')).toHaveTextContent('Your last photo no longer fits this form — take it again or leave it out.');
+    expect(screen.getByTestId('camera-window-open')).toBeInTheDocument();
+    expect(screen.getByTestId('recapture-missing-size')).toHaveTextContent('answer again or leave it blank');
+    // UNANSWERED but NOT required right now (requiredWhen false live) → soft wording, never "please fill this in".
+    expect(screen.getByTestId('recapture-missing-extra')).toHaveTextContent('Not answered in your last submission (optional).');
+
+    await shoot('photo2');
+    await waitFor(() => expect(uploadSalesMedia).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /submit re-capture/i }));
+    });
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][0]).toEqual({ photo2: 'visibility-media/c1/reshot.jpg', window: null, size: null });
+  });
+
+  it('no missing fields → the partial re-take is exactly as before (no note, payload = the re-shot photo only)', async () => {
+    const compressed = new Blob([new Uint8Array([9, 9])], { type: 'image/jpeg' });
+    vi.spyOn(imageCompression, 'compress').mockResolvedValue(compressed);
+    uploadSalesMedia.mockResolvedValue({ success: true, data: { key: 'visibility-media/c1/reshot.jpg' } });
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    render(
+      <VisibilityCaptureForm schema={SCHEMA} photoReviews={REVIEWS} partialRecapture recaptureMissing={null} onSubmit={onSubmit} />,
+    );
+    expect(screen.queryByTestId('partial-recapture-missing-note')).not.toBeInTheDocument();
+    expect(screen.queryByText('Brand on display')).not.toBeInTheDocument();
+    await shoot('photo2');
+    await waitFor(() => expect(uploadSalesMedia).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /submit re-capture/i }));
+    });
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][0]).toEqual({ photo2: 'visibility-media/c1/reshot.jpg' });
+  });
+});
