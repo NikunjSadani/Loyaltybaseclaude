@@ -55,7 +55,7 @@ The rest stays in the pool (Privilege 12, Elite 12) so you can practise **Alloca
 
 ## 1. Gifsy — check the campaign setup (Setup)
 
-Menu **Setup** → **Scratch-card campaigns** → open **PLUAT1**.
+Gifsy console (`uat-app.gifsy.in`) → **Clients** → **Pladis India** → **Scratch-card setup** (one click: switches into Pladis and opens Setup) → open **PLUAT1**. A scratch link opened without choosing a client shows **"Choose which client to work in"** — pick Pladis India and the same page opens.
 
 | Screen | What to check |
 |---|---|
