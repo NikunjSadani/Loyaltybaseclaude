@@ -14,6 +14,7 @@ import {
   type CancelBlocked, type CancelPreview, type CancelResult, type CancelRow, type InvoiceToVoid,
 } from './payout-cancel-shared';
 import type { CancelRequest } from './PayoutEntriesTable';
+import { isIdentityChanged } from '@/lib/page-identity';
 
 interface Props {
   request: CancelRequest;
@@ -98,6 +99,7 @@ export default function CancelPayoutsDialog({ request, onClose, onDone }: Props)
       onDone(r.data);
       return;
     }
+    if (isIdentityChanged(r)) { setPhase('ready'); return; } // identity refusal: nothing cancelled; the notice takes over
     const refused = blockedFromDetails<CancelBlocked>(r.details);
     if (r.status === 409 || refused) {
       setRefusal({ message: r.error, blocked: refused ?? [] });

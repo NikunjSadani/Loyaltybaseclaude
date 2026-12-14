@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import {
@@ -9,6 +9,7 @@ import {
   ShieldCheck, UserCog, Landmark, FolderDown, Ticket, Hourglass,
 } from 'lucide-react';
 import { RequireAuth } from '@/components/auth/require-auth';
+import { SessionChangeGate } from '@/components/auth/session-changed-notice';
 import { logout, PORTAL_ROLES, getStoredUser } from '@/lib/auth-client';
 import { BrandSwitcher } from '@/components/operator/brand-switcher';
 import { OperatorBanner } from '@/components/operator/operator-banner';
@@ -53,17 +54,52 @@ function StaffLaunchpad() {
   );
 }
 
+/**
+ * The whole console shell (sidebar nav, "Platform Admin"/"Staff Console" label, brand switcher) renders INSIDE
+ * RequireAuth, so nothing role-dependent is drawn until the signed-in user is stored — a GIFSY_STAFF never sees the
+ * owner nav while the session is checked or when the check fails. Meanwhile: a neutral outline (no items, no labels).
+ */
 export default function GifsyLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <RequireAuth allowedRoles={PORTAL_ROLES.gifsy} outline={(content) => <GifsyShellLoading>{content}</GifsyShellLoading>}>
+      {/* Another tab of this browser signed out / signed in as someone else → a plain (dark) notice REPLACES shell +
+          page — the role latched below can never outlive the sign-in it was read from. */}
+      <SessionChangeGate tone="dark">
+        <GifsyShell>{children}</GifsyShell>
+      </SessionChangeGate>
+    </RequireAuth>
+  );
+}
+
+/** Neutral outline of the console while the user is resolved: no nav items, no role labels. */
+function GifsyShellLoading({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="min-h-screen flex bg-gray-950 text-white" data-testid="gifsy-shell-loading">
+      {/* Below md the outline drops its sidebar so the status / error card fits a 360 px screen. */}
+      <aside className="hidden md:block w-56 shrink-0 border-r border-white/10" aria-hidden="true">
+        <div className="px-5 py-5 flex items-center gap-2.5 border-b border-white/10">
+          <div className="w-8 h-8 rounded-lg bg-white/10" />
+          <div className="h-3 w-20 rounded bg-white/10" />
+        </div>
+        <div className="px-5 py-4 space-y-3">
+          {[0, 1, 2, 3, 4].map((i) => (
+            <div key={i} className="h-3 rounded bg-white/5" />
+          ))}
+        </div>
+      </aside>
+      <main className="flex-1 overflow-y-auto px-4 sm:px-6 py-6">
+        {children}
+      </main>
+    </div>
+  );
+}
+
+function GifsyShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
-  // Auth is an httpOnly cookie (AF-6); the NON-sensitive stored user carries the role.
-  // Resolve it client-side (with a ready gate) so a GIFSY_STAFF never briefly mounts the
-  // owner-only children before the launchpad swaps in.
-  const [role, setRole] = useState<string | null>(null);
-  const [ready, setReady] = useState(false);
-  useEffect(() => {
-    setRole(getStoredUser()?.role ?? null);
-    setReady(true);
-  }, []);
+  // Auth is an httpOnly cookie (AF-6); the NON-sensitive stored user carries the role. This shell only mounts INSIDE
+  // RequireAuth — on the client, after the user is stored (never during SSR / hydration) — so the role is read on the
+  // FIRST render: a GIFSY_STAFF never sees one frame of the owner nav or the owner-only children.
+  const [role] = useState<string | null>(() => getStoredUser()?.role ?? null);
   const isStaff = role === 'GIFSY_STAFF';
 
   // Staff get NONE of the owner-only console nav — their only action here is picking a
@@ -129,12 +165,9 @@ export default function GifsyLayout({ children }: { children: React.ReactNode })
       {/* Main content */}
       <main className="flex-1 overflow-auto bg-gray-950">
         <div className="max-w-6xl mx-auto px-6 py-6">
-          <RequireAuth allowedRoles={PORTAL_ROLES.gifsy}>
-            {/* A GIFSY_STAFF only ever sees the brand-picker launchpad in /gifsy — never
-                the owner-only console pages (which 403 for them anyway). Gate on `ready`
-                so the owner children are not transiently mounted for a staff. */}
-            {!ready ? null : isStaff ? <StaffLaunchpad /> : children}
-          </RequireAuth>
+          {/* A GIFSY_STAFF only ever sees the brand-picker launchpad in /gifsy — never
+              the owner-only console pages (which 403 for them anyway). */}
+          {isStaff ? <StaffLaunchpad /> : children}
         </div>
       </main>
       </div>

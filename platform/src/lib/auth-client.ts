@@ -16,6 +16,7 @@ import { assumeTenantAction, exitTenantAction, logoutAction } from './auth-actio
 import { unsubscribeFromPush } from './pwa/push';
 import { runSessionChangeGuards } from './session-change-guards';
 import { clearSessionCache } from './session-cache';
+import { markSessionLeaving } from './session-leaving';
 
 const USER_KEY = 'user';
 const ASSUMED_BRAND_KEY = 'assumedBrand';
@@ -70,9 +71,11 @@ export function storedUserFromAuthMe(data: {
 
 export function getStoredUser(): StoredUser | null {
   if (typeof window === 'undefined') return null;
-  const raw = localStorage.getItem(USER_KEY);
-  if (!raw) return null;
   try {
+    // Reading `localStorage` itself throws a SecurityError when the browser blocks site storage — treat that as
+    // "no stored user" (RequireAuth then shows its plain storage screen) instead of crashing the page.
+    const raw = localStorage.getItem(USER_KEY);
+    if (!raw) return null;
     return JSON.parse(raw) as StoredUser;
   } catch {
     return null;
@@ -167,13 +170,21 @@ export function getRoleHome(role?: string | null): string {
   return '/auth/login';
 }
 
-/** Clear the session (httpOnly cookies server-side + local display state) and return to login. */
-export async function logout(opts: { force?: boolean } = {}): Promise<void> {
+/**
+ * Clear the session (httpOnly cookies server-side + local display state) and return to login.
+ * Returns `{ ok: false }` (and changes NOTHING locally, no redirect) only when `requireServerSignOut` is set and the
+ * server sign-out failed — for a caller that must not pretend another user was signed out (the session-changed notice's
+ * "Sign out"). Without it, behaviour is unchanged: a failed cookie clear still clears local state and redirects.
+ */
+export async function logout(
+  opts: { force?: boolean; redirectTo?: string; requireServerSignOut?: boolean } = {},
+): Promise<{ ok: boolean; reason?: 'cancelled' | 'server' }> {
   // Something in flight in this tab (e.g. a Sales Import upload) may ask the user first and clean up with the
   // current session; "stay" cancels the logout. No guard registered (the usual case) → no prompt, unchanged.
   // `force` (session already revoked, e.g. log out of all devices): never prompt, never vetoed — clean-up is
   // best-effort and time-boxed, and the logout always completes.
-  if (!(await runSessionChangeGuards('logout', { force: opts.force }))) return;
+  // The person chose to stay (e.g. an upload still running) — not a failure.
+  if (!(await runSessionChangeGuards('logout', { force: opts.force }))) return { ok: false, reason: 'cancelled' };
   // Best-effort: drop this browser's push subscription BEFORE clearing the session
   // (the /api/push/unsubscribe call still carries the cookie here), so the next user
   // on this device never inherits the previous user's push notifications. No-ops if
@@ -187,17 +198,27 @@ export async function logout(opts: { force?: boolean } = {}): Promise<void> {
   } catch {
     /* push unsubscribe is best-effort; never block logout */
   }
+  let serverOk = true;
   try {
-    await logoutAction();
+    const res = await logoutAction();
+    serverOk = !!res?.success;
   } catch {
-    /* even if the cookie-clear call fails, still clear local state + redirect */
+    serverOk = false; // by default: still clear local state + redirect
   }
+  if (!serverOk && opts.requireServerSignOut) return { ok: false, reason: 'server' };
   clearSessionCache();
   if (typeof window !== 'undefined') {
+    // This tab's OWN sign-out: the session-change watcher must not show "you were signed out" on the way out.
+    markSessionLeaving();
     localStorage.removeItem(USER_KEY);
     localStorage.removeItem(ASSUMED_BRAND_KEY);
-    window.location.href = '/auth/login';
+    // The `active_partner_id` cookie was just cleared (logoutAction) → no outlet selection any more. Absent = signed
+    // out (lib/partner-identity.ts ACTIVE_PARTNER_KEY). Best-effort: never block the logout.
+    try { localStorage.removeItem('activePartnerKey'); } catch { /* storage blocked */ }
+    // `redirectTo` (e.g. loginUrlWithNext(...)) lets a caller come back to where it was; default: plain sign-in.
+    window.location.href = opts.redirectTo ?? '/auth/login';
   }
+  return { ok: true };
 }
 
 // ── Operator-context switcher (A2/#51) ───────────────────────────────────────

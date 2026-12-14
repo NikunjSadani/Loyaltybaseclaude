@@ -21,7 +21,7 @@ import { registerSessionChangeGuard, type SessionChangeKind, type SessionChangeO
 import { salesImportApi } from './api';
 import { sentence } from './format';
 import {
-  SalesImportHttpError, UploadAbortedError, UploadGoneError, UploadStoppedError, classifyUploadStatus, continueUpload,
+  SalesImportHttpError, UploadAbortedError, UploadGoneError, UploadIdentityChangedError, UploadStoppedError, classifyUploadStatus, continueUpload,
   readImportStatus, uploadInParts, type UploadSession,
 } from './upload';
 
@@ -89,6 +89,10 @@ export function getUploadState(): UploadState {
   return state;
 }
 
+/** Shown when the API refused the upload because this browser's sign-in changed (expected-identity 409). */
+export const IDENTITY_STOPPED_MESSAGE =
+  "This browser's sign-in changed, so the upload stopped. Reload the page, then upload the file again — the unfinished import is cleaned up automatically within 24 hours.";
+
 function failureText(err: unknown): string {
   return sentence(err instanceof Error ? err.message : 'Upload failed');
 }
@@ -135,6 +139,16 @@ async function run(work: (signal: AbortSignal) => Promise<string>) {
     set({ ...IDLE, fileName: state.fileName, phase: 'done', progress: 1, importId });
   } catch (err) {
     const id = session?.importId ?? state.importId;
+    if (err instanceof UploadIdentityChangedError) {
+      // The API refused it for identity (another sign-in / brand in another tab). The full-screen notice covers the
+      // page and a reload loses the file, so there is nothing to resume: stop for good, and never ask the server about
+      // the import with the other session (it would read as "cancelled or deleted"). The half-uploaded import is
+      // swept by the API: UPLOADING older than SALES_IMPORT_ABANDONED_UPLOAD_HOURS (24 h) → CANCELLED + purged
+      // (api sales-import-retention.service.ts), so "within 24 hours" is the honest promise.
+      forget();
+      set({ ...IDLE, error: IDENTITY_STOPPED_MESSAGE });
+      return;
+    }
     if (err instanceof UploadStoppedError) {
       // Session changed: never touch the server with the new session; the import ages out (or is deleted by hand).
       forget();

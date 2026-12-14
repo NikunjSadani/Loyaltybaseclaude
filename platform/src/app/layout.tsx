@@ -17,6 +17,7 @@ import StaleDeploymentGuard from '@/components/StaleDeploymentGuard';
 import PermissionDeniedToast from '@/components/rbac/permission-denied-toast';
 import { pwaAppName, type PwaScope } from '@/lib/pwa/manifest';
 import { appDisplayName } from '@/lib/platform/app-display-name';
+import { pageIdentityMeta, META_SESSION_USER, META_SESSION_TENANT, META_SESSION_PARTNER } from '@/lib/page-identity-meta';
 
 const inter = Inter({
   subsets: ['latin'],
@@ -64,7 +65,11 @@ export default async function RootLayout({
   // Resolve the active portal from the path (proxy injects x-pathname). PWA install
   // metadata is only emitted for the installable shells — /sales and /partner — never
   // for /admin or /gifsy (desktop-operator tools, explicitly out of PWA scope).
-  const pathname = (await headers()).get('x-pathname') ?? '';
+  const requestHeaders = await headers();
+  const pathname = requestHeaders.get('x-pathname') ?? '';
+  // ⚠️ PLATFORM-WIDE (owner-approved 2026-12-12) — expected-identity check: who this DOCUMENT was rendered for (from
+  // the proxy's verified-token headers; no cookie read, no extra dynamic API — headers() was already used here).
+  const identity = pageIdentityMeta(requestHeaders);
   const pwaScope: PwaScope | null = pathname.startsWith('/sales')
     ? 'sales'
     : pathname.startsWith('/partner')
@@ -93,6 +98,12 @@ export default async function RootLayout({
         <link rel="icon" type="image/png" sizes="192x192" href={`/icons/${config.slug}/icon-192.png`} />
         {/* PWA install meta (manifest + iOS) — only for the /sales + /partner shells */}
         {pwaScope && <PwaHead scope={pwaScope} />}
+        {/* Expected identity (lib/page-identity-meta.ts): read ONCE per document by lib/page-identity.ts and sent
+            with every write, so a save from this page after another sign-in / brand / outlet switch in another tab
+            is refused by the API (409 SESSION_IDENTITY_CHANGED). Ids only; absent on signed-out pages. */}
+        {identity && <meta name={META_SESSION_USER} content={identity.user} />}
+        {identity && <meta name={META_SESSION_TENANT} content={identity.tenant} />}
+        {identity?.partner && <meta name={META_SESSION_PARTNER} content={identity.partner} />}
       </head>
       <body
         suppressHydrationWarning

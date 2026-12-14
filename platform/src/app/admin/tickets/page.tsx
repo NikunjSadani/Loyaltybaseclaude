@@ -18,6 +18,7 @@ import {
 import { api } from '@/lib/api-client';
 import { useAdminSession } from '@/lib/admin-session';
 import { usePermissions } from '@/lib/use-permissions';
+import { isIdentityChanged } from '@/lib/page-identity';
 
 /* ─── DB ↔ local category / status / priority mappings ─────────────────────── */
 
@@ -271,6 +272,8 @@ function EscalatePanel({ ticketId, assignees, assigneesError, onRetryAssignees, 
         onDone(res.data?.cancelledRemarksFrom
           ? `Escalated. The pending request to ${res.data.cancelledRemarksFrom} was cancelled and they were notified.`
           : null);
+      } else if (isIdentityChanged(res)) {
+        /* identity refusal: the full-screen notice takes over */
       } else if (res.status === 409) {
         onConflict(res.error);
       } else {
@@ -285,7 +288,7 @@ function EscalatePanel({ ticketId, assignees, assigneesError, onRetryAssignees, 
         `/api/tickets/${ticketId}/request-client-remarks`, { clientAdminId: target, note: text.trim() },
       );
       setBusy(false);
-      if (!res.success) { if (res.status === 409) onConflict(res.error); else setError(res.error); return; }
+      if (!res.success) { if (isIdentityChanged(res)) return; if (res.status === 409) onConflict(res.error); else setError(res.error); return; }
       if (res.data?.alreadyPending) {
         onDone(`${res.data.message ?? 'A remarks request to this client admin is already pending'}. Nothing was re-sent.`);
       } else {
@@ -467,6 +470,7 @@ function TicketDetailPanel({ ticket: initial, viewerRole, viewerId, onClose, onU
   };
   /** Shared failure handling for every action: 409 → reload + explain; anything else → the error. */
   const failed = async (res: { success: false; error: string; status?: number }) => {
+    if (isIdentityChanged(res)) return; // identity refusal: the full-screen notice takes over
     if (res.status === 409) await handleConflict(res.error); else setActionError(res.error);
   };
 

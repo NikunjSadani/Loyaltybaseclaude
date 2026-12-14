@@ -3,8 +3,10 @@
 /**
  * Admin Session
  *
- * In production: role comes from the decoded JWT (set by the API auth middleware).
- * For the demo: a localStorage key lets you switch between GIFSY_ADMIN and CLIENT_ADMIN.
+ * Identity + role come from the stored JWT user (written at login, or by RequireAuth's GET /api/auth/me
+ * check — store, then full page load — when a browser has a live cookie but no stored user). Until then the session is the neutral
+ * LOADING_SESSION (no name). Local demo only: with NEXT_PUBLIC_DEMO_MODE=true in a non-production build, a
+ * localStorage key switches between demo personas (isAdminDemoEnabled).
  *
  * Multi-tenant rules:
  *  - GIFSY_ADMIN  — platform-wide; can access scheme management for any tenant
@@ -12,7 +14,7 @@
  *  - All other roles — no admin access
  */
 
-import { useState, useEffect } from 'react';
+import { useSyncExternalStore } from 'react';
 import { getStoredUser } from './auth-client';
 
 export type AdminRole = 'GIFSY_ADMIN' | 'CLIENT_ADMIN' | 'MIS_USER' | 'GIFSY_STAFF';
@@ -43,6 +45,9 @@ export interface AdminSession {
   userId:            string;
   /** Derived: true only for GIFSY_ADMIN. */
   canManageSchemes:  boolean;
+  /** true ONLY on the neutral placeholder (LOADING_SESSION): no real admin user is known yet. Absent on a real
+   *  (or explicitly enabled demo) session. Nothing should act on `role` while this is set. */
+  loading?:          true;
 }
 
 // ─── Pure access-control helpers ─────────────────────────────────────────────
@@ -93,24 +98,38 @@ const DEMO_SESSIONS: Record<AdminRole, AdminSession> = {
 
 const ADMIN_SESSION_KEY = 'admin_role_demo';
 
-// Neutral pre-hydration placeholder — carries NO demo name, so the SSR HTML and the first client
-// paint never contain a fabricated identity (#40). Identical on server and client (no hydration
-// mismatch); the real user is filled in on mount by useAdminSession's effect.
-const LOADING_SESSION: AdminSession = {
+/**
+ * The demo role switch (DEMO_SESSIONS + setDemoAdminRole) is a LOCAL-DEMO convenience only. It is used ONLY when a
+ * non-production build explicitly opts in with NEXT_PUBLIC_DEMO_MODE=true (the client twin of the proxy's server-only
+ * DEMO_MODE, which the proxy refuses in production). Everywhere else — staging, production, a plain `next dev` — a
+ * browser with no stored admin user gets the neutral LOADING_SESSION: never a demo name, never a demo persona.
+ * Read at call time (not module load) so tests can toggle it; Next inlines NEXT_PUBLIC_* at build time.
+ */
+export function isAdminDemoEnabled(): boolean {
+  return process.env.NODE_ENV !== 'production' && process.env.NEXT_PUBLIC_DEMO_MODE === 'true';
+}
+
+// Neutral placeholder used until a real admin user is stored (and on the server). It carries NO name and no user id,
+// and `loading: true` says "the user is not known yet". `role` must be an AdminRole for the type, so it holds the
+// least-surprising filler 'CLIENT_ADMIN' — but nothing may act on it: the admin shell and every admin page render
+// INSIDE <RequireAuth>, which mounts them only once the real user is stored, and useAdminSession hands a component
+// that mounts after that the real session on its very first render (useSyncExternalStore below).
+// Identical on server and client (no hydration mismatch).
+export const LOADING_SESSION: AdminSession = Object.freeze({
   role:             'CLIENT_ADMIN',
   name:             '',
   userId:           '',
   canManageSchemes: false,
-};
+  loading:          true,
+}) as AdminSession;
 
 // ─── Storage helpers ─────────────────────────────────────────────────────────
 
 export function getAdminSession(): AdminSession {
   if (typeof window === 'undefined') return LOADING_SESSION;
 
-  // REAL identity first: a logged-in admin's name + role come from the JWT user
-  // (stored at login). This replaces the demo persona ("Rahul Agarwal") so the
-  // shell header shows the actual signed-in user — never a fabricated name (#40).
+  // REAL identity: a logged-in admin's name + role come from the JWT user (stored at login, or by RequireAuth's
+  // /auth/me check before its full page load). The shell header shows the actual signed-in user — never a fabricated name (#40).
   const user = getStoredUser();
   if (user && (ADMIN_ROLES as readonly string[]).includes(user.role)) {
     const role = user.role as AdminRole;
@@ -125,40 +144,71 @@ export function getAdminSession(): AdminSession {
     };
   }
 
-  // Fallback (not logged in / non-admin role): keep the dev demo switch.
-  const stored = localStorage.getItem(ADMIN_SESSION_KEY) as AdminRole | null;
-  const role: AdminRole =
-    stored && stored in DEMO_SESSIONS ? stored : 'CLIENT_ADMIN';
+  // No stored admin user. Only an explicitly enabled local demo build gets the demo switch; everyone else gets the
+  // neutral loading session (no name, no persona) while RequireAuth resolves the real user or sends them to sign in.
+  if (!isAdminDemoEnabled()) return LOADING_SESSION;
+  let stored: AdminRole | null = null;
+  try {
+    stored = localStorage.getItem(ADMIN_SESSION_KEY) as AdminRole | null;
+  } catch {
+    stored = null;
+  }
+  const role: AdminRole = stored && stored in DEMO_SESSIONS ? stored : 'CLIENT_ADMIN';
   return {
     ...DEMO_SESSIONS[role],
     canManageSchemes: canManageSchemes(role),
   };
 }
 
+/** Demo-only role switch (see isAdminDemoEnabled). Harmless when demo mode is off: the key is then never read. */
 export function setDemoAdminRole(role: AdminRole): void {
   if (typeof window !== 'undefined') {
     localStorage.setItem(ADMIN_SESSION_KEY, role);
-    window.dispatchEvent(new Event('admin-session-change'));
+    notifyAdminSessionChanged();
   }
+}
+
+/** Tell every useAdminSession (and usePermissions) in this tab that the stored user changed. A same-tab
+ *  localStorage write fires no `storage` event, so same-tab writers (the demo switch) call this. */
+export const ADMIN_SESSION_CHANGE_EVENT = 'admin-session-change';
+export function notifyAdminSessionChanged(): void {
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event(ADMIN_SESSION_CHANGE_EVENT));
 }
 
 // ─── React hook ──────────────────────────────────────────────────────────────
 
+function subscribe(onChange: () => void): () => void {
+  window.addEventListener(ADMIN_SESSION_CHANGE_EVENT, onChange);
+  window.addEventListener('storage', onChange);
+  return () => {
+    window.removeEventListener(ADMIN_SESSION_CHANGE_EVENT, onChange);
+    window.removeEventListener('storage', onChange);
+  };
+}
+
+// useSyncExternalStore needs a referentially stable snapshot while nothing changed.
+let cachedKey: string | null = null;
+let cachedSession: AdminSession = LOADING_SESSION;
+function clientSnapshot(): AdminSession {
+  const next = getAdminSession();
+  if (next === LOADING_SESSION) return LOADING_SESSION;
+  const key = `${next.role}|${next.name}|${next.userId}|${next.canManageSchemes}`;
+  if (key !== cachedKey) {
+    cachedKey = key;
+    cachedSession = next;
+  }
+  return cachedSession;
+}
+function serverSnapshot(): AdminSession {
+  return LOADING_SESSION;
+}
+
+/**
+ * The signed-in admin's session. Server render + the hydration render use LOADING_SESSION (no hydration mismatch, no
+ * fabricated identity); a component that mounts AFTER hydration — every admin page and the admin shell, which sit
+ * inside RequireAuth — reads the stored user synchronously on its first render, so no role-dependent effect ever
+ * runs against the placeholder. Re-reads on `admin-session-change` (same tab) and `storage` (other tabs).
+ */
 export function useAdminSession(): AdminSession {
-  // Start from the neutral placeholder (no demo name) — matches the SSR output so there is no
-  // hydration mismatch and no flash of a fabricated identity; the effect swaps in the real user.
-  const [session, setSession] = useState<AdminSession>(LOADING_SESSION);
-
-  useEffect(() => {
-    setSession(getAdminSession());
-    const handler = () => setSession(getAdminSession());
-    window.addEventListener('admin-session-change', handler);
-    window.addEventListener('storage', handler);
-    return () => {
-      window.removeEventListener('admin-session-change', handler);
-      window.removeEventListener('storage', handler);
-    };
-  }, []);
-
-  return session;
+  return useSyncExternalStore(subscribe, clientSnapshot, serverSnapshot);
 }

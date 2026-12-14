@@ -23,6 +23,7 @@ vi.mock('@/lib/download', () => ({ downloadBlob: (blob: Blob, name: string) => d
 import Page from '../page';
 import { ScratchMeContext, type ScratchMe } from '@/lib/scratch/me';
 import type { ApprovalRow } from '@/lib/scratch/approvals';
+import { notePageIdentityChanged, __resetPageIdentityForTests } from '@/lib/page-identity';
 
 const campaign = { id: 'camp1', name: 'Diwali', code: 'DIW', startsAt: '', endsAt: '', liveState: 'ENDED' as const, live: false, closedReason: 'Campaign ended.', clubs: [{ id: 'club1', name: 'Gold', sortOrder: 1 }] };
 const meOf = (over: Partial<ScratchMe>): ScratchMe =>
@@ -63,7 +64,7 @@ beforeEach(() => {
   fetchMock = vi.fn();
   vi.stubGlobal('fetch', fetchMock);
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.unstubAllGlobals(); __resetPageIdentityForTests(); });
 
 const preview = {
   campaign: { id: 'camp1', code: 'DIW', name: 'Diwali' }, previewId: 'pv1', fileName: 'filled.xlsx', fileSha256: 'a'.repeat(64), rowsInFile: 4, blankRows: 0,
@@ -152,6 +153,22 @@ describe('/scratch/approvals', () => {
     expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ remark: 'not our outlet' });
     await waitFor(() => expect(fetchMock.mock.calls[2][0]).toBe('/api/scratch/campaigns/camp1/approvals?status=ALL&q=PL-AAAA2222&limit=50'));
     await waitFor(() => expect(screen.queryByTestId('card-PL-AAAA2222')).not.toBeInTheDocument()); // left the "awaiting" tab
+  });
+
+  it('identity 409 (another sign-in) → no conflict handling: the dialog stays, no row refresh, no "NOT saved" alert of its own', async () => {
+    fetchMock.mockResolvedValueOnce(json(page([row()])));
+    mount(meOf({}));
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve PL-AAAA2222' }));
+    fetchMock.mockImplementationOnce(async () => {
+      notePageIdentityChanged(); // what the global fetch patch does on a 409 carrying x-session-identity: changed
+      return json({ message: 'This page belongs to a different sign-in. Reload the page to continue.' }, false, 409);
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Approve card' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(fetchMock).toHaveBeenCalledTimes(2); // no re-read of the row
+    expect(screen.getByRole('button', { name: 'Approve card' })).toBeInTheDocument();
+    expect(screen.queryByText(/was NOT saved/)).toBeNull();
   });
 
   it('a 409 whose fresh copy cannot be loaded still closes the dialog and says so loudly (with the server reason)', async () => {

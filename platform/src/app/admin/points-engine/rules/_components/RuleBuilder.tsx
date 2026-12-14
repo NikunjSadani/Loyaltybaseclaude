@@ -38,6 +38,7 @@ import { intersectAppliesTo, isUnscoped, type AppliesTo } from '@/lib/applies-to
 import {
   FACET_NOUN, kpiScopeOf, ruleScopeOf, scopeMismatches, type KpiScopeFieldsLike, type RuleAudienceLike,
 } from '@/lib/kpi-scope-core';
+import { isIdentityChanged } from '@/lib/page-identity';
 
 /**
  * APPLIES-TO D5: mirrors the backend publish gate (points-engine.service assertKpiCodesExist), which checks ONLY the
@@ -516,6 +517,8 @@ export function RuleBuilder({ ruleId, duplicateFromId }: { ruleId: string; dupli
       setVersion(res.data.version);
       setSaved(false);
       setDirty(false);
+    } else if (isIdentityChanged(res)) {
+      /* identity refusal: the full-screen notice takes over */
     } else {
       setPublishError(
         res.status === 409

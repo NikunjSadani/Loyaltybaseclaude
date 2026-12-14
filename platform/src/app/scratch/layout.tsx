@@ -45,6 +45,7 @@ import type { NavItem } from '@/components/layout/nav-bottom';
 import { Sidebar } from '@/components/layout/sidebar';
 import { SiteFooter } from '@/components/layout/site-footer';
 import { RequireAuth } from '@/components/auth/require-auth';
+import { SessionChangeGate } from '@/components/auth/session-changed-notice';
 import { PORTAL_ROLES, getAssumedBrand, getRoleHome, getStoredUser, logout } from '@/lib/auth-client';
 import { useClientConfig } from '@/lib/platform/client-config-context';
 import { appDisplayName } from '@/lib/platform/app-display-name';
@@ -59,9 +60,30 @@ import './scratch-theme.css';
 
 export default function ScratchLayout({ children }: { children: React.ReactNode }) {
   return (
-    <RequireAuth allowedRoles={PORTAL_ROLES.scratch}>
-      <ScratchShell>{children}</ScratchShell>
+    <RequireAuth allowedRoles={PORTAL_ROLES.scratch} outline={(content) => <ScratchShellLoading>{content}</ScratchShellLoading>}>
+      {/* Another tab of this browser signed out / signed in as someone else → a plain notice REPLACES shell + page. */}
+      <SessionChangeGate>
+        <ScratchShell>{children}</ScratchShell>
+      </SessionChangeGate>
     </RequireAuth>
+  );
+}
+
+/**
+ * Neutral outline while the signed-in user is resolved (and around RequireAuth's error card): the shell's frame — a
+ * sidebar column on large screens and a plain header bar — with no names, no role and no menu items.
+ */
+function ScratchShellLoading({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="scratch-theme min-h-screen flex" data-testid="scratch-shell-loading">
+      <aside className="hidden lg:block w-60 shrink-0 bg-[#1A1A2E]" aria-hidden="true" />
+      <div className="flex-1 flex flex-col min-h-screen min-w-0">
+        <header className="bg-white border-b border-gray-200 px-4 py-3" aria-hidden="true">
+          <div className="h-3 w-32 rounded bg-gray-100" />
+        </header>
+        <main className="flex-1 overflow-y-auto px-4 sm:px-6 py-6 text-gray-700">{children}</main>
+      </div>
+    </div>
   );
 }
 

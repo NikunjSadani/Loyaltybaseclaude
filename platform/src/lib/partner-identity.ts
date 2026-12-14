@@ -17,6 +17,7 @@ import { authHeader } from '@/lib/api-client';
 import { getStoredUser, updateStoredPartnerDisplay } from '@/lib/auth-client';
 import { setActivePartner } from '@/lib/active-partner-actions';
 import { clearSessionCache } from '@/lib/session-cache';
+import { notePageOutletSwitched } from '@/lib/page-identity';
 
 /**
  * Switch the ACTIVE partner outlet (the httpOnly `active_partner_id` cookie, via the server action) AND drop every
@@ -24,9 +25,62 @@ import { clearSessionCache } from '@/lib/session-cache';
  * so the global write-clear in lib/client-medium.ts never sees it (audit fix 5). Broadcast: the cookie is shared by
  * every tab, so other tabs clear too.
  */
+/**
+ * localStorage key naming this browser's ACTIVE partner outlet (the `active_partner_id` cookie, which every tab
+ * shares): the selected ChannelPartner id, or `own` (no selection / the login's own outlet). Absent = signed out or
+ * not a partner login. Written ONLY on an explicit, successful in-tab change (switchActivePartner — the picker, the
+ * switcher, the group overview, the stale-cookie self-heal) and seeded once at the first landing after login (when
+ * the key is absent — seedActivePartnerKeyAfterLogin); removed on logout. Other tabs watch it (the shells' session-change notice): an outlet switch in
+ * another tab replaces a page that was working for the previous outlet.
+ */
+export const ACTIVE_PARTNER_KEY = 'activePartnerKey';
+/** The login's own partner id, learnt from /partner/me — so selecting the own outlet by id is written as `own`. */
+let knownOwnPartnerId: string | null = null;
+
+/** Test-only. */
+export function __resetActivePartnerKeyForTests(): void {
+  knownOwnPartnerId = null;
+}
+
+/** The key value for a selection: `own` for none or the login's own outlet, else the partner id. */
+export function activePartnerKeyValue(partnerId: string | null | undefined): string {
+  const id = typeof partnerId === 'string' ? partnerId.trim() : '';
+  return !id || id === knownOwnPartnerId ? 'own' : id;
+}
+
+/**
+ * The FIRST landing after login: logout removed the key, so it is absent — seed it ONCE from the outlet the backend
+ * resolved. Never overwrites an existing key: a slow /partner/me reply must not write an older outlet back over a
+ * newer in-tab switch (that would raise a false notice in other tabs). Only explicit switches change it afterwards.
+ */
+export function seedActivePartnerKeyAfterLogin(partnerId: string | null | undefined): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (window.localStorage.getItem(ACTIVE_PARTNER_KEY) !== null) return;
+  } catch {
+    return;
+  }
+  rememberActivePartnerKey(partnerId);
+}
+
+/** Best-effort write — a storage failure never breaks a switch. Same value → no write (no cross-tab event). */
+export function rememberActivePartnerKey(partnerId: string | null | undefined): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const value = activePartnerKeyValue(partnerId);
+    if (window.localStorage.getItem(ACTIVE_PARTNER_KEY) !== value) window.localStorage.setItem(ACTIVE_PARTNER_KEY, value);
+  } catch {
+    /* storage blocked / full — the switch itself already happened */
+  }
+}
+
 export async function switchActivePartner(partnerId: string | null): Promise<void> {
   try {
     await setActivePartner(partnerId);
+    rememberActivePartnerKey(partnerId);
+    // Expected-identity check: THIS tab's later writes are for the outlet it just chose (the picker navigates with
+    // router.push, not a full page load). Other tabs keep the outlet they were loaded for → their writes are refused.
+    notePageOutletSwitched(partnerId);
   } finally {
     clearSessionCache();
   }
@@ -293,7 +347,17 @@ export function usePartnerIdentity(): PartnerIdentity {
         // next mount/reload paints THIS outlet from the first frame (a sibling selection survives
         // reloads via the 30-day cookie; an admin rename lands here too). Only for a real partner
         // row — a resolved "no channel partner" (d null) leaves the stored user untouched.
-        if (d && typeof d === 'object') rememberDisplay(d);
+        if (d && typeof d === 'object') {
+          rememberDisplay(d);
+          // First landing after login only (key absent): seed the cross-tab key from the REAL active outlet (cookie
+          // as the backend resolved it — a stale selection reads as own). Later replies never write it.
+          const outlets = Array.isArray(d.operableOutlets) ? (d.operableOutlets as OperableOutlet[]) : [];
+          const own = outlets.find((o) => o.isOwnLogin)?.partnerId;
+          if (typeof own === 'string' && own) knownOwnPartnerId = own;
+          // A single-outlet login (≤ 1 operable outlet) can only be on its own outlet → `own`, never its raw id.
+          const onOwn = d.activeSelectorInvalid === true || outlets.length <= 1 || !d.activePartnerId || d.activePartnerId === own;
+          seedActivePartnerKeyAfterLogin(onOwn ? null : String(d.activePartnerId));
+        }
         // Settle loading regardless — a caller with no channel-partner row (d null) is a
         // resolved "no activity" state, not an eternal load.
         setIdentity((prev) => ({

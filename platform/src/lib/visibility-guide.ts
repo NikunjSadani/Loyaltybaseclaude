@@ -25,6 +25,7 @@ import {
   type GuideVersionSummary,
   type VisibilityGuideGrid,
 } from '@/lib/visibility-guide-types';
+import { isIdentityChanged } from '@/lib/page-identity';
 
 const BASE = '/api/visibility/guide';
 
@@ -168,6 +169,8 @@ export const visibilityGuideApi = {
 
 /** True when a save failed because someone else changed the guide first (HTTP 409). */
 export function isGuideConflict(res: GuideApiResponse<unknown>): boolean {
+  // An expected-identity refusal is NOT someone else saving first (lib/page-identity).
+  if (isIdentityChanged(res)) return false;
   return !res.success && (res.status === 409 || res.error === GUIDE_CONFLICT_MESSAGE);
 }
 

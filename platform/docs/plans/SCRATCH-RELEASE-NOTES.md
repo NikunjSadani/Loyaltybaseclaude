@@ -180,3 +180,42 @@ Pladis is not created there yet), so Deoleo and Bajaj behave exactly as before.
 - **Checks after the release:** migrate job applied exactly these 2 (plus any others in the range); Deoleo admin + sales and a Bajaj partner open their usual screens; Deoleo's Employee hierarchy shows no ZTMSE panel; api logs show no ScratchOnly ERROR lines.
 - **Rollback:** redeploy the previous images; leave the migrations (old code ignores the new enum value and column; no ZONAL_ADMIN users exist until the panel creates one).
 - **Staging evidence (2026-12-10):** HO enabled the level + created a ZTMSE (NSM auto-set) and gave 6 cards; the ZTMSE gave 3 into the zone, was refused outside the zone and above its stock, took 1 back; every person's counts and the pool reconcile (0 mismatches); NSM Summary rows = NSM received; ZTMSE Summary = ZNM + own; card history + login history show the ZTMSE; redeem / approvals / admin / sales APIs refused; browser login lands on scratch Home and /admin redirects back; Deoleo/Bajaj unchanged.
+
+## 6. ⚠️ PLATFORM-WIDE: ZTMSE storm-race fix + sign-in hardening (owner-approved 2026-12-11/12)
+
+**6a. ZTMSE / allocation storm race (`6c55324b`, on staging since 2026-12-11).** The same request id fired several
+times in parallel (double tap / retry) made the twins fail with "You hold only N free cards" instead of replaying —
+this pulled ZTMSE from the 2026-12-10 prod release. Fix: a per-key advisory lock + replay check is now the FIRST
+statement of allocate and retrieve (screen keys `campaign:actor:key`, bulk keys unchanged). Also closes the same
+pre-existing race for SALES/POOL allocate and retrieve (19–20/20 failing → 50/50 on real Postgres). Staging: 6
+parallel same-key gives and take-backs as the ZTMSE test login → one movement, five replays, balances unchanged.
+Minor known: same-key twins hold a DB connection while they wait (bounded by the first request, normally < 1 s).
+
+**6b. Sign-in hardening (`0b79f3a7`).** Three owner decisions:
+1. **Stale-tab saves are refused by the server.** The root layout renders `session-user / -tenant / -partner` meta
+   from proxy-verified headers; every mutating same-origin `/api` fetch (and the POD upload) sends
+   `x-expected-user / -tenant / -partner`; the global `ExpectedIdentityGuard` (after JWT) answers **409
+   `SESSION_IDENTITY_CHANGED`** ("This page belongs to a different sign-in. Reload the page to continue.") on a
+   mismatch. No headers ⇒ unchanged (scripts, OTP sign-in, `/sc/*`, webhooks); `/auth/*` and GET exempt. Partner
+   outlet compared fail-SAFE. Pages' own 409 handlers skip this 409; background writes never raise the notice.
+2. **Another tab of the SAME browser** signs out / signs in as someone else / switches Gifsy client / switches
+   partner outlet → the old tab is replaced by a full-screen notice (all six portals). Typed input in that tab is
+   lost by design. The tab's own logout / session expiry never shows it.
+3. **RequireAuth** (fixes the demo admin persona on bookmarked admin pages): no stored user → `/auth/me` (10 s) →
+   one shared refresh on 401 → store + read back → ONE full page load. Storage probe; plain error / slow / storage
+   screens. Login checks storage before sending an OTP and ends the session if it can't save it.
+
+**Checks before prod:** staging per role — two tabs sign-out / sign-in-as-other, Gifsy client switch, partner outlet
+switch, a stale save → 409 notice (also with a pop-up open), Deoleo + Bajaj normal flows unaffected. **Cloudflare:**
+keep the pending cache rule scoped to `/api/*` downloads — pages now carry the user's ids in `<meta>`, so a rule that
+cached HTML would serve one user's page to another (stuck reload loop).
+**Staging evidence (b9bb9f12, 2026-12-14):** API — no headers / matching headers → normal (400 validation);
+wrong user → 409 `mismatch:user`; wrong tenant → 409 `mismatch:tenant`; GET with a wrong header → 200; page HTML
+carries `session-user` + `session-tenant` (+ `session-partner=own` for partners). Browser (Bajaj partner, two tabs):
+tab B signs out → tab A "You've been signed out", tab B itself goes straight to sign-in (no notice); tab B signs in
+as another partner → tab A "Someone else is signed in — Demo Owner"; a save from tab A → 409 "This page belongs to a
+different sign-in"; the same save from tab B passes the check. Pladis HO: user cleared, cookie kept, bookmarked
+`/admin/hierarchy?x=1#team` → real name "Pladis Test Admin", same URL incl. `#team`, no demo name, not stuck.
+**Found on staging + fixed (`next commit`):** the Bajaj "Notifications are blocked" reminder (z 2147483645) sat on top
+of the notice and greyed it out → the notice now uses the top z-index (2147483647).
+**Rollback:** revert `0b79f3a7` (no migration).

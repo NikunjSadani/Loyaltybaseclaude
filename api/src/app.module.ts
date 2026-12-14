@@ -13,6 +13,7 @@ import { JwtAuthGuard }   from './common/guards/jwt-auth.guard';
 import { IdentityThrottlerGuard } from './common/guards/identity-throttler.guard';
 import { RolesGuard }     from './common/guards/roles.guard';
 import { TenantGuard }    from './common/guards/tenant.guard';
+import { ExpectedIdentityGuard } from './common/guards/expected-identity.guard';
 import { PermissionGuard } from './common/guards/permission.guard';
 import { RbacModule } from './common/rbac/rbac.module';
 import { TransformInterceptor } from './common/interceptors/transform.interceptor';
@@ -158,6 +159,11 @@ import { ScratchOnlyGuard }   from './scratch/scratch-only/scratch-only.guard';
     { provide: APP_GUARD, useClass: IdentityThrottlerGuard },
     // Apply JWT auth globally — use @Public() to opt out
     { provide: APP_GUARD, useClass: JwtAuthGuard },
+    // ⚠️ PLATFORM-WIDE (owner-approved 2026-12-12): a write carrying x-expected-user / x-expected-tenant (stamped by
+    // the web app with the identity the PAGE was loaded with) that no longer matches the verified token → 409
+    // SESSION_IDENTITY_CHANGED. Absent headers / reads / @Public / /auth/* are never checked. Runs right after JWT
+    // (req.user is set) and before Roles, so a stale tab of another role sees "reload", not a misleading 403.
+    { provide: APP_GUARD, useClass: ExpectedIdentityGuard },
     { provide: APP_GUARD, useClass: RolesGuard },
     // Tenant chokepoint (S5): after JWT (so req.user exists), asserts a tenant is
     // resolved on every authenticated request + stamps req.tenantId. Defense-in-depth;

@@ -46,6 +46,7 @@ import { normalizeRowsEcho } from '@/lib/upload-rows-echo';
 import { TargetUploadHistory } from '@/components/admin/target-upload-history';
 import { TargetHistoryCard } from '@/components/admin/target-history';
 import { NumericFocusNamesList, numericFocusNamesOf, type NumericFocusNamesDetails } from '@/components/admin/numeric-focus-names';
+import { isIdentityChanged } from '@/lib/page-identity';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -457,6 +458,8 @@ export default function TargetUploadPage() {
       if (!out) { applyingRef.current = false; return; }
       if (!out.ok) {
         applyingRef.current = false;
+        // Identity refusal: nothing was applied and the preview stays; the full-screen notice takes over.
+        if (isIdentityChanged(out)) return; // (finally resets busy)
         // A refused / failed attempt is recorded — show it in the history straight away.
         setHistoryKey(k => k + 1);
         if (out.status === 412 || out.status === 410) {

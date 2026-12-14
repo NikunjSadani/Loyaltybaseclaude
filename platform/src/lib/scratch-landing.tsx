@@ -136,7 +136,9 @@ export function useScratchLanding(
 
   useEffect(() => {
     const role = getStoredUser()?.role;
-    // No session in this browser: RequireAuth sends the user to sign-in; nothing to decide (menus stay hidden).
+    // No stored user yet: nothing to decide (menus stay hidden). The check runs once per mount and does NOT re-run when a
+    // user is stored later — RequireAuth relies on that: when it resolves a live cookie via /auth/me it stores the user
+    // and does a FULL page load, so this layout mounts again with the user present (or it sends the user to sign in).
     if (!role) return;
     if (exemptKey && exemptKey.split(',').includes(role)) {
       setState({ status: 'ready', scratchCards: false, scratchOnly: false, redirectToScratch: false });

@@ -223,6 +223,18 @@ describe('PayoutTrackerRecipientsSection — Gifsy console', () => {
     expect(screen.queryByRole('button', { name: 'Remove new@bajaj.com from To' })).toBeNull();
   });
 
+  it('identity 409 (another sign-in) → no stale/reload handling, no error of its own; the draft is kept', async () => {
+    await renderLoaded();
+    paste('To', 'new@bajaj.com');
+    openReview();
+    putMock.mockResolvedValue({ success: false, error: 'This page belongs to a different sign-in. Reload the page to continue.', status: 409, identityChanged: true, code: 'SESSION_IDENTITY_CHANGED' });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm and save' }));
+    await waitFor(() => expect(putMock).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Confirm and save' })).toBeEnabled());
+    expect(screen.queryByTestId('tracker-stale')).toBeNull();
+    expect(screen.queryByText(/different sign-in/)).toBeNull();
+  });
+
   it('409 → "Reload and re-apply my changes": fresh lists + my adds/removes, back to review, saves with the NEW version', async () => {
     await renderLoaded();
     paste('To', 'mine@bajaj.com');

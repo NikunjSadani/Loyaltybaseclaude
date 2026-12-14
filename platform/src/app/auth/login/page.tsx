@@ -17,10 +17,13 @@ import { clearSessionCache } from '@/lib/session-cache';
 import { isStaleDeploymentError, recoverFromStaleDeployment } from '@/lib/stale-deploy';
 import { api } from '@/lib/api-client';
 import { readNextParam, returnPathForRole } from '@/lib/return-to';
+import { probeStorage, storageProblemOf, STORAGE_MESSAGES } from '@/lib/storage-probe';
+import { logoutAction } from '@/lib/auth-actions';
 
 type Step = 'mobile' | 'otp';
 
 const RESEND_COUNTDOWN = 60;
+
 
 function getRoleDashboard(role?: string): string {
   const r = role ?? '';
@@ -62,6 +65,19 @@ export default function LoginPage() {
   const [clientId, setClientId] = useState('');
   const [otp, setOtp] = useState(['', '', '', '', '', '']);
   const [otpError, setOtpError] = useState('');
+  // This browser can't keep the signed-in user (blocked / full site storage). Its own state: editing the phone number
+  // never clears it; a successful probe (Send OTP) or a resend does. Focus moves to it when it appears.
+  const [storageError, setStorageErrorText] = useState('');
+  // Bumped every time the message is (re)shown, so pressing Send OTP again visibly re-focuses the same message.
+  const [storageErrorSeq, setStorageErrorSeq] = useState(0);
+  const setStorageError = useCallback((msg: string) => {
+    setStorageErrorText(msg);
+    if (msg) setStorageErrorSeq((n) => n + 1);
+  }, []);
+  const storageErrorRef = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    if (storageError) storageErrorRef.current?.focus();
+  }, [storageError, storageErrorSeq]);
   const [sending, setSending] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [countdown, setCountdown] = useState(0);
@@ -93,7 +109,16 @@ export default function LoginPage() {
           // that would otherwise hit a browser with a live cookie but no stored user. Mirrors exactly
           // what the post-OTP path persists (id/name/role/phone + the partner header's
           // businessName/outletName when present; never the token — AF-6).
-          localStorage.setItem('user', JSON.stringify(storedUserFromAuthMe({ ...res.data, role: res.data.role })));
+          try {
+            localStorage.setItem('user', JSON.stringify(storedUserFromAuthMe({ ...res.data, role: res.data.role })));
+          } catch (err) {
+            // Can't keep the user → the portal would bounce straight back. Say why, on the sign-in form.
+            if (!cancelled) {
+              setStorageError(STORAGE_MESSAGES[storageProblemOf(err)]);
+              setCheckingSession(false);
+            }
+            return;
+          }
           window.location.href = postLoginTarget(res.data.role);
           return; // keep the loader up while the browser navigates away
         }
@@ -133,7 +158,15 @@ export default function LoginPage() {
   const handleSendOTP = async () => {
     const err = validateMobile(mobile);
     if (err) { setMobileError(err); return; }
+    // A browser that can't keep the signed-in user can't stay signed in — say so BEFORE spending an OTP.
+    const storageProblem = probeStorage();
+    if (storageProblem) {
+      // Shown above the form on either step; editing the phone number does not clear it.
+      setStorageError(STORAGE_MESSAGES[storageProblem]);
+      return;
+    }
     setMobileError('');
+    setStorageError('');
     setSending(true);
 
     // A server action can reject at the framework level (the client→server POST
@@ -146,6 +179,7 @@ export default function LoginPage() {
         return;
       }
       toast.success('OTP sent via SMS');
+      setOtpError('');
       setStep('otp');
       setCountdown(RESEND_COUNTDOWN);
       setTimeout(() => otpRefs.current[0]?.focus(), 100);
@@ -210,14 +244,42 @@ export default function LoginPage() {
       // A fresh login is a clean session — drop any GIFSY operator assumed-tenant context
       // left over from a prior session, so a stale "working in <brand>" banner can never
       // outlive its token (the banner/token desync that showed an operator empty tenant data).
-      clearAssumedContext();
-      clearSessionCache();
-
       // AF-6: the access token is set ONLY as an httpOnly cookie by the verifyOTP server
       // action — it is NEVER written to localStorage, so a stored-XSS has no bearer token
       // to steal. We persist only the NON-sensitive user object (id/name/role/phone) for
       // client-side display + portal routing; the cookie is the credential.
-      if (result.user) localStorage.setItem('user', JSON.stringify(result.user));
+      // A browser that blocks site data throws here: say THAT (not an OTP / connection error) — the portals
+      // can't keep the user signed in without it.
+      // Housekeeping failures are not the user's problem — ignored.
+      try {
+        clearAssumedContext();
+      } catch {
+        /* ignore */
+      }
+      try {
+        clearSessionCache();
+      } catch {
+        /* ignore */
+      }
+      // ONLY a failure to save the user means "can't stay signed in" (blocked vs full). The OTP just created a live
+      // session cookie — sign it out again so nothing stays signed in on a shared phone — clear the digits and say why.
+      // (The normal resend countdown stays.)
+      if (result.user) {
+        try {
+          localStorage.setItem('user', JSON.stringify(result.user));
+        } catch (err) {
+          const msg = STORAGE_MESSAGES[storageProblemOf(err)];
+          try {
+            await logoutAction();
+          } catch {
+            /* best effort — the cookie expires on its own */
+          }
+          // Shown (and focused) once on the page — no toast as well.
+          setStorageError(msg);
+          setOtp(['', '', '', '', '', '']);
+          return;
+        }
+      }
 
       toast.success('Logged in successfully!');
       window.location.href = postLoginTarget(result.role);
@@ -232,7 +294,7 @@ export default function LoginPage() {
     } finally {
       setVerifying(false);
     }
-  }, [otp, mobile, router, toast]);
+  }, [otp, mobile, router, toast, setStorageError]);
 
   // Auto-submit when all 6 digits filled
   useEffect(() => {
@@ -243,17 +305,32 @@ export default function LoginPage() {
 
   const handleResend = async () => {
     if (countdown > 0) return;
+    // Same rule as Send OTP: a browser that can't keep the sign-in gets the message, not a code it can't use.
+    const storageProblem = probeStorage();
+    if (storageProblem) {
+      setStorageError(STORAGE_MESSAGES[storageProblem]);
+      return;
+    }
+    setStorageError('');
     setSending(true);
-    const result = await sendOTP(mobile, 'SMS');
-    setSending(false);
-    if (result.success) {
-      toast.info('OTP resent');
-      setCountdown(RESEND_COUNTDOWN);
-      setOtp(['', '', '', '', '', '']);
-      setOtpError('');
-      setTimeout(() => otpRefs.current[0]?.focus(), 100);
-    } else {
-      toast.error(result.error ?? 'Failed to resend');
+    // Same guarantee as Send OTP / Verify: a framework-level rejection must never leave `sending` stuck.
+    try {
+      const result = await sendOTP(mobile, 'SMS');
+      if (result.success) {
+        toast.info('OTP resent');
+        setCountdown(RESEND_COUNTDOWN);
+        setOtp(['', '', '', '', '', '']);
+        setOtpError('');
+        setTimeout(() => otpRefs.current[0]?.focus(), 100);
+      } else {
+        toast.error(result.error ?? 'Failed to resend');
+      }
+    } catch (e) {
+      // A tab left open across a deploy → a stale server-action id; self-heal with a one-shot reload (audit F1).
+      if (isStaleDeploymentError(e) && recoverFromStaleDeployment()) return;
+      toast.error('Could not send the OTP. Please check your connection and try again.');
+    } finally {
+      setSending(false);
     }
   };
 
@@ -279,6 +356,17 @@ export default function LoginPage() {
             : `We sent a 6-digit code to +91 ${mobile}`}
         </p>
       </div>
+
+      {storageError && (
+        <p
+          ref={storageErrorRef}
+          tabIndex={-1}
+          data-testid="login-storage-error"
+          className="mb-5 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700 outline-none"
+        >
+          {storageError}
+        </p>
+      )}
 
       {step === 'mobile' ? (
         <div className="space-y-5">
