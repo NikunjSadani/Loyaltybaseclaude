@@ -368,7 +368,8 @@ export const POINTS_PAYOUT_TRACKER_KIND: ExportKindDef<PayoutTrackerDownloadPara
       exportRequestId: ctx.requestId ?? null,
     });
     await guard.recordExport(ctx.clientId, p.period, ctx.user.sub, route);
-    // Ops heads-up with the file's data notes, like the daily email path (best-effort; never fails the file).
+    // Ops heads-up with the file's data notes (best-effort; never fails the file). The daily tracker's own notes email
+    // was removed 2026-12-14; this payment-file one is kept pending a separate owner decision.
     const notes = noteList(prep.input.notes);
     if (notes.length) {
       let msg91: Msg91Service | null = null;

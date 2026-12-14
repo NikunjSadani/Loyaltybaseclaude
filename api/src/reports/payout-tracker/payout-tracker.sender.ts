@@ -13,7 +13,8 @@
  *   key makes a second concurrent scheduler hit lose the claim, so the email can never go twice. Then:
  *     holiday + sendOnHolidays=false → SKIPPED ·
  *     month = current IST month, or the previous month when the current one has no applied sales yet →
- *     buildInput → generateTrackerPack → send (html + text + xlsx) → SENT → (data notes?) ops heads-up email.
+ *     buildInput → generateTrackerPack → send (html + text + xlsx) → SENT. Data notes are logged + returned on the outcome
+ *     (NO ops heads-up email — owner 2026-12-14).
  *   ANY failure → FAILED with the error + a loud alert email to the Gifsy ops (digest) recipients. A FAILED day is
  *   retried on the next scheduler hits up to MAX_ATTEMPTS in total (each failure alerts) — EXCEPT failures where the
  *   email may already have gone (SMTP lost after DATA, recording SENT failed, stale PENDING): those are never retried.
@@ -77,7 +78,7 @@ export interface TenantRunOutcome {
   error?: string;
   recipients?: string[];
   alertError?: string;
-  /** Data-loader notes (outlets left off / not computed) — also printed in the workbook + email, and sent to ops. */
+  /** Data-loader notes (outlets left off / not computed) — client-audience ones also printed in the workbook + email. */
   notes?: string[];
 }
 
@@ -91,11 +92,11 @@ export interface SendNowResult {
   notes: string[];
   /** The manual run row id (traceability). */
   runId: string;
-  /** Set when something AFTER the send went wrong (heads-up / run row) — the email itself went. */
+  /** Set when something AFTER the send went wrong (run row) — the email itself went. */
   warning?: string;
 }
 
-/** ALL notes (client + ops) — the ops heads-up gets everything. */
+/** ALL notes (client + ops) — logged + returned on the outcome / send-now result (no ops email). */
 function notesOf(input: TrackerInput): TrackerNote[] {
   return noteList((input as Partial<TrackerInput> | undefined)?.notes);
 }
@@ -377,7 +378,10 @@ export class PayoutTrackerSender {
       const recipients = state.delivered;
       const rejectedNote = report.rejected.length ? `relay REJECTED ${report.rejected.join(', ')}` : null;
       // A resumed SENT day carries the rebuild note on the run row + outcome (loud, never log-only).
-      if (resumeNote) notes = [...notes, { audience: 'ops', text: resumeNote } as TrackerNote];
+      if (resumeNote) {
+        notes = [...notes, { audience: 'ops', text: resumeNote } as TrackerNote];
+        this.logger.warn(`payout-tracker: ${clientId} ${resumeNote}`);
+      }
       try {
         await this.finish(runId, { status: 'SENT', ...(lockedMonth ? {} : { month }), recipients, fileName: pack.fileName, error: rejectedNote });
       } catch (e) {
@@ -395,9 +399,9 @@ export class PayoutTrackerSender {
         const a = await this.alert(name, clientId, runDate, `sent, but ${rejectedNote}`, `${name} payout tracker: some recipients NOT reached`);
         if (a) alertErrors.push(a);
       }
-      // Data notes → ops heads-up, strictly AFTER the client email (never blocks or un-sends it).
-      const h = await this.notesHeadsUp(input.clientName || name, clientId, month, notes, recipients);
-      if (h) alertErrors.push(h);
+      // Data notes: NO ops heads-up email (owner 2026-12-14). They are logged (warn, above), returned on the outcome,
+      // printed (client-audience only) in the client email + workbook About sheet, and shown (client + ops) on the
+      // Compute page's payment-file pre-check for the month.
       return {
         clientId,
         status: 'sent',
@@ -682,26 +686,6 @@ export class PayoutTrackerSender {
     }
   }
 
-  /** Ops heads-up listing the data notes of a report that WAS sent. Never throws; returns an error string on failure. */
-  private async notesHeadsUp(clientLabel: string, clientId: string, month: string, notes: TrackerNote[], sentTo: string[]): Promise<string | undefined> {
-    if (!notes.length) return undefined;
-    const label = (n: TrackerNote) => (n.audience === 'client' ? '[also shown to the client] ' : '[ops only] ');
-    try {
-      const to = await this.opsRecipients();
-      const html =
-        `<p><strong>The ${esc(clientLabel)} payout tracker for ${esc(month)} was sent</strong> (${esc(clientId)}; to ${esc(sentTo.join(', '))}) ` +
-        `with ${notes.length} data note(s). Notes marked "also shown to the client" are printed in the client email and on the workbook's About sheet; "ops only" notes are NOT shown to the client.</p>` +
-        `<ul>${notes.map((n) => `<li>${esc(label(n) + n.text)}</li>`).join('')}</ul>`;
-      const res = await this.msg91.sendEmail({ to, subject: `Payout tracker ${clientLabel} ${month}: ${notes.length} data note(s)`, html });
-      if (res.skipped) return 'data-notes heads-up not sent: SMTP not configured';
-      return undefined;
-    } catch (e) {
-      const m = (e as Error)?.message ?? String(e);
-      this.logger.error(`payout-tracker data-notes heads-up FAILED for ${clientId} ${month}: ${m}`);
-      return `data-notes heads-up not sent: ${m}`;
-    }
-  }
-
   /** Manual / test send (see header). Throws on any failure. */
   async sendNow(clientId: string, month: string, recipients?: string[], now: Date = new Date()): Promise<SendNowResult> {
     if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw new BadRequestException(`month "${month}" must be YYYY-MM`);
@@ -795,8 +779,8 @@ export class PayoutTrackerSender {
         this.logger.error(`payout-tracker send-now ${clientId}: ${w}`);
         warnings.push(w);
       }
-      const h = await this.notesHeadsUp(input.clientName || name, clientId, month, notes, sentTo);
-      if (h) warnings.push(h);
+      // Data notes: NO ops heads-up email (owner 2026-12-14) — logged + returned on the result (`notes`).
+      if (notes.length) this.logger.warn(`payout-tracker send-now: ${clientId} ${month} data notes: ${texts(notes).join(' | ')}`);
       result = {
         month,
         to: addr.to,

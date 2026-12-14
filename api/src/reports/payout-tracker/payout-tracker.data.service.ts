@@ -193,7 +193,7 @@ export class PayoutTrackerDataService {
     }
 
     const notes: TrackerNote[] = [];
-    const opsNote = (text: string) => notes.push({ audience: 'ops', text }); // housekeeping: ops heads-up only
+    const opsNote = (text: string) => notes.push({ audience: 'ops', text }); // housekeeping: internal only, never shown to the client
     const clientNote = (text: string) => notes.push({ audience: 'client', text }); // caveat the client must read
     const quarter = parseQuarter(quarterKeyForMonth(month))!;
     const isQuarterEnd = quarter.months[2] === month;

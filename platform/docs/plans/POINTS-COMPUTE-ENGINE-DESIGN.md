@@ -511,7 +511,8 @@ One payment per period. The engine has three money paths — **in-portal credit*
   Sales Import switch. The payment file's About sheet / summary name the month (no "current figures" / "this month"),
   states the rules actually used (name, version, effective date) and "Sales team (SM/ASM/SO/ISR) shows current
   assignments as of <date>"; the daily email attachment is unchanged (D2). An ops heads-up with the data notes is sent
-  like the email path. The working file opens with "Internal working file — not a payment file". Format name comes from
+  ("Payment file <client> <month>: N data note(s)"; the daily tracker's own notes heads-up was removed 2026-12-14 —
+  this one is pending a separate owner decision). The working file opens with "Internal working file — not a payment file". Format name comes from
   the server (no client name in the frontend).
 - **Closed past month — column meanings** (the tracker was built for the current month):
   - Status / About (payment file): a CLOSED month prints "FINAL — <month> is closed." (never the PROVISIONAL banner;

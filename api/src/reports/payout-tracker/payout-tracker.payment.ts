@@ -288,7 +288,7 @@ export interface TrackerPaymentCheck {
   notes: { client: string[]; ops: string[] };
 }
 
-/** Ops heads-up with the file's data notes (like the daily email path). Never throws; returns an error text on failure. */
+/** Ops heads-up with the file's data notes (the daily tracker's equivalent was removed 2026-12-14; this one kept pending owner). Never throws; returns an error text on failure. */
 export async function sendPaymentNotesHeadsUp(
   prisma: PrismaService,
   msg91: Pick<Msg91Service, 'sendEmail'>,
