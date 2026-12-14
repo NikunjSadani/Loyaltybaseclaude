@@ -18,7 +18,7 @@
  *  - BP16 (F5): behind-pace caption; past month → "missed target"; future month → empty state
  *  - BP17 (F7): phone columns (Program / Type / ASM hidden below sm), units + manager in the modal
  *  - BP18 (F8): colours — distinct light-grey Not started, green Achieved, blue ramp with ≥ 3:1 contrast
- *  - BP19 (F9): exact ₹ figures in each bucket's aria-label
+ *  - BP19 (F9): each bucket's aria-label carries the same ₹ figures the tile shows
  *  - BP20 (N3): totals % floors below 100 (never a misleading 100.0%)
  *  - BP36 (owner 2026-12-12): whole rupees on every tile — the met "Achieved" bucket never shows paise decimals
  *  - BP27–BP31: the card follows the PAGE month (no Month select of its own); All time → the current month +
@@ -27,7 +27,7 @@
  *    option lists out via onFilterOptions); no KPI → empty lists; last-known lists kept across a failed refetch
  */
 import React from 'react';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { vi, describe, it, expect, afterEach } from 'vitest';
 import {
   BillingProgressCard, BillingScopeFilters, BUCKET_COLORS, EMPTY_BILLING_FILTER_OPTIONS, fmtBillingAmount, fmtBillingExact, fmtBillingPair,
@@ -623,7 +623,7 @@ describe('BillingProgressCard', () => {
     expect(sw.getAttribute('style') ?? '').toMatch(/border/);
   });
 
-  it('BP19 (F9): each bucket aria-label carries the EXACT rupee figures', async () => {
+  it('BP19 (F9): each bucket aria-label carries the rupee figures the tile shows', async () => {
     mockFetch(() => payload());
     render(<Harness />);
     const ns = await screen.findByTestId('billing-bucket-NOT_STARTED');
@@ -657,6 +657,16 @@ describe('BillingProgressCard', () => {
     const ach = await screen.findByTestId('billing-bucket-ACHIEVED');
     expect(ach).toHaveTextContent('Target ₹1,41,77,610 · Billed ₹1,50,00,000');
     expect(ach.textContent).not.toMatch(/\.\d{2}/);
+    // Staging 2026-12-14: the met tile's screen-reader label + tooltips said ₹1,41,77,611 (target rounded UP) beside
+    // the displayed ₹1,41,77,610 — they now carry the SAME figures as the tile.
+    expect(ach).toHaveAttribute('aria-label', expect.stringContaining('target ₹1,41,77,610, billed ₹1,50,00,000'));
+    expect(ach.getAttribute('aria-label')).not.toContain('1,41,77,611');
+    expect(within(ach).getByText('₹1,41,77,610')).toHaveAttribute('title', '₹1,41,77,610');
+    expect(within(ach).getByText('₹1,50,00,000')).toHaveAttribute('title', '₹1,50,00,000');
+    // Short bucket: label = displayed (target ↑, billed ↓).
+    expect(screen.getByTestId('billing-bucket-P80_100')).toHaveAttribute(
+      'aria-label', expect.stringContaining('target ₹9,00,001, billed ₹8,10,000'),
+    );
     // A short bucket keeps the shared rule: billed ↓, target ↑ — still whole rupees.
     expect(screen.getByTestId('billing-bucket-P80_100')).toHaveTextContent('Target ₹9,00,001 · Billed ₹8,10,000');
     // The headline is the same style (short: billed ↓ / target ↑).

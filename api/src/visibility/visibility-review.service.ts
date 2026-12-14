@@ -83,6 +83,31 @@ function outletProgram(
 }
 
 /**
+ * Display labels for every stored formValues key of a capture (the reviewer's "Captured values" list).
+ * Resolution order per key: the form VERSION the values were validated against (`snapshot` = the
+ * capture's formVersion row) → the tenant's CURRENT form (`current`; only consulted for keys the
+ * snapshot lacks, e.g. a snapshot row missing on an old capture) → absent (the UI shows the raw id).
+ * Pure; display only. A blank label is treated as missing.
+ */
+export function capturedFieldLabels(
+  formValues: Prisma.JsonValue | null,
+  snapshot: VisibilityFormSchema | null,
+  current: VisibilityFormSchema | null,
+): Record<string, string> {
+  if (!formValues || typeof formValues !== 'object' || Array.isArray(formValues)) return {};
+  const labelOf = (schema: VisibilityFormSchema | null, id: string): string | null => {
+    const l = (schema?.fields ?? []).find((f) => f.id === id)?.label;
+    return typeof l === 'string' && l.trim() ? l.trim() : null;
+  };
+  const out: Record<string, string> = {};
+  for (const id of Object.keys(formValues)) {
+    const label = labelOf(snapshot, id) ?? labelOf(current, id);
+    if (label) out[id] = label;
+  }
+  return out;
+}
+
+/**
  * VisibilityReviewService — GIFSY_ADMIN review of Visibility (POSM) captures (Stream B,
  * design D12). Approve / reject-with-reason (reject re-opens the window), plus the
  * captured-data queue: list (filters) + single-capture detail (values + auth-gated media
@@ -499,6 +524,24 @@ export class VisibilityReviewService {
     const reviews = readPhotoReviews(capture.photoReviews);
     const media = this.extractMedia(capture.formValues, schema, fencePolicy).map((m) => ({ ...m, review: reviews[m.fieldId] ?? null }));
     const geo = this.extractGeo(capture.formValues, schema, fencePolicy);
+    // Labels for the "Captured values" list: the capture's own form version first; the current form is read ONLY when
+    // some stored key is missing from that snapshot (or there is no snapshot) — never an extra read otherwise.
+    let fieldLabels = capturedFieldLabels(capture.formValues, schema, null);
+    const storedKeys =
+      capture.formValues && typeof capture.formValues === 'object' && !Array.isArray(capture.formValues)
+        ? Object.keys(capture.formValues)
+        : [];
+    if (storedKeys.some((k) => !(k in fieldLabels))) {
+      const current = await this.prisma.visibilityForm.findUnique({
+        where: { clientId: capture.clientId },
+        select: { formSchema: true },
+      });
+      fieldLabels = capturedFieldLabels(
+        capture.formValues,
+        schema,
+        current ? (current.formSchema as unknown as VisibilityFormSchema) : null,
+      );
+    }
 
     const dupMatches = await this.findDuplicateMatches(
       capture.clientId,
@@ -542,6 +585,8 @@ export class VisibilityReviewService {
         photoReviews: reviews,
         media,
         geo,
+        // Additive: formValues key → label (snapshot → current form); a key absent here has no known label.
+        fieldLabels,
         geoFence: {
           geoFenceOk: capture.geoFenceOk,
           distanceMeters: capture.distanceMeters,

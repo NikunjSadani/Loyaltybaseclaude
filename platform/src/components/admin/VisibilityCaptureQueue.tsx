@@ -1071,8 +1071,13 @@ function CaptureReview({
             ) : (
               <dl className="space-y-1.5">
                 {capturedEntries.map(([k, v]) => (
-                  <div key={k} className="flex justify-between gap-3 text-xs">
-                    <dt className="text-gray-600 font-mono truncate">{k}</dt>
+                  <div key={k} className="flex justify-between gap-3 text-xs" data-testid={`captured-${k}`}>
+                    {/* Label from the capture's own form version (API fieldLabels); raw id only when no form knows it. */}
+                    {detail.fieldLabels?.[k] ? (
+                      <dt className="text-gray-600 truncate">{detail.fieldLabels[k]}</dt>
+                    ) : (
+                      <dt className="text-gray-600 font-mono truncate">{k}</dt>
+                    )}
                     <dd className="text-gray-800 font-medium text-right break-words">{formatValue(v)}</dd>
                   </div>
                 ))}

@@ -202,6 +202,56 @@ describe('VisibilityReviewService', () => {
     expect(res.capture.geo[0]).toHaveProperty('ownDistanceMeters');
   });
 
+  // ── Admin detail: "Captured values" labels (Bajaj staging: a field added to the form + answered on a re-take showed
+  // its raw id `3l2xwhc` — the detail sent no labels for non-photo / non-GPS values at all) ──
+  describe('adminGetCapture — fieldLabels', () => {
+    const capture = (formValues: Record<string, unknown>) => ({
+      id: 'cap1', clientId: 't1', outletId: 'o1', status: 'CHANGES_REQUESTED', formVersion: 12, formValues,
+      geoFenceOk: null, distanceMeters: null, captureLat: null, captureLng: null, captureAccuracy: null,
+      submissions: [], imageHashes: [], submittedBy: null, approvedBy: null,
+    });
+
+    it('labels every value from the capture\'s OWN form version; the current form is not read', async () => {
+      mockPrisma.visibilityCapture.findFirst.mockResolvedValue(
+        capture({ photo: 'visibility-media/t1/x.jpg', '3l2xwhc': 'yes', remarks: 'ok' }),
+      );
+      mockPrisma.visibilityFormVersion.findUnique.mockResolvedValue({
+        formSchema: { fields: [
+          { id: 'photo', type: 'CAMERA', label: 'Photo', required: true, order: 1 },
+          { id: 'remarks', type: 'TEXT', label: 'Remarks', required: false, order: 2 },
+          { id: '3l2xwhc', type: 'TEXT', label: 'Test new field', required: false, order: 3 },
+        ] },
+      });
+      mockPrisma.visibilityImageHash.findMany.mockResolvedValue([]);
+
+      const res = await service.adminGetCapture(gifsy, 'cap1');
+      expect(mockPrisma.visibilityFormVersion.findUnique).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { clientId_version: { clientId: 't1', version: 12 } } }),
+      );
+      expect(res.capture.fieldLabels).toEqual({ photo: 'Photo', remarks: 'Remarks', '3l2xwhc': 'Test new field' });
+      expect(mockPrisma.visibilityForm.findUnique).not.toHaveBeenCalled();
+    });
+
+    it('falls back to the CURRENT form for a key the snapshot lacks; an unknown key gets no label', async () => {
+      mockPrisma.visibilityCapture.findFirst.mockResolvedValue(capture({ remarks: 'ok', newer: 'x', ghost: 'y' }));
+      mockPrisma.visibilityFormVersion.findUnique.mockResolvedValue({
+        formSchema: { fields: [{ id: 'remarks', type: 'TEXT', label: 'Remarks (v12)', required: false, order: 1 }] },
+      });
+      // Once: clearAllMocks keeps implementations, so a persistent value would leak into later tests.
+      mockPrisma.visibilityForm.findUnique.mockResolvedValueOnce({
+        formSchema: { fields: [
+          { id: 'remarks', type: 'TEXT', label: 'Remarks (renamed later)', required: false, order: 1 },
+          { id: 'newer', type: 'TEXT', label: 'Newer field', required: false, order: 2 },
+        ] },
+      });
+      mockPrisma.visibilityImageHash.findMany.mockResolvedValue([]);
+
+      const res = await service.adminGetCapture(gifsy, 'cap1');
+      // The snapshot wins where it knows the field (the label the values were validated against).
+      expect(res.capture.fieldLabels).toEqual({ remarks: 'Remarks (v12)', newer: 'Newer field' });
+    });
+  });
+
   // ── Admin detail: GPS pins on a per-photo-fenced form (Geo tag fields are informational) ──
   describe('adminGetCapture — geo refs (usedForFence / ownDistanceMeters)', () => {
     const baseCapture = (formValues: Record<string, unknown>) => ({
@@ -379,6 +429,8 @@ describe('VisibilityReviewService', () => {
           'distanceMeters', 'captureLat', 'captureLng', 'captureAccuracy', 'submissions', 'imageHashes', 'submittedBy',
           'approvedBy', 'programName', 'programCategory', 'outletState', 'outletZone', 'imported', 'windowClosed', 'media',
           'geo', 'geoFence', 'duplicateMatches', 'reviewHistory', 'lastReview',
+          // Additive (2026-12-14, every tenant): "Captured values" labels — not guide-related.
+          'fieldLabels',
         ].sort(),
       );
       expect(mockPrisma.visibilityGuide.findUnique).toHaveBeenCalledWith({ where: { clientId: 't1' }, select: { enabled: true } });

@@ -123,6 +123,20 @@ describe('VISQ — VisibilityCaptureQueue', () => {
     expect(await screen.findByText(/Photos \(1\)/i)).toBeInTheDocument();
   });
 
+  it('VISQ2b: Captured values show the field LABEL from the API fieldLabels; a key with no label falls back to its id', async () => {
+    getCapture.mockResolvedValue({ success: true, data: { capture: {
+      ...DETAIL,
+      formValues: { '3l2xwhc': 'yes', orphan: 'kept' },
+      fieldLabels: { '3l2xwhc': 'Test new field' },
+    } } });
+    render(<VisibilityCaptureQueue />);
+    fireEvent.click(await screen.findByRole('button', { name: /review/i }));
+    const row = await screen.findByTestId('captured-3l2xwhc');
+    expect(within(row).getByText('Test new field')).toBeInTheDocument();
+    expect(within(row).queryByText('3l2xwhc')).not.toBeInTheDocument();
+    expect(within(screen.getByTestId('captured-orphan')).getByText('orphan')).toBeInTheDocument();
+  });
+
   it('VISQ3: Approve calls approveCapture', async () => {
     render(<VisibilityCaptureQueue />);
     fireEvent.click(await screen.findByRole('button', { name: /review/i }));
