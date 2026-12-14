@@ -857,6 +857,10 @@ function CardManagement({
   }
 
   const selectCls = 'min-h-11 w-full max-w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900';
+  // Search field for the shared SearchableSelect (which gives its input only `pr-16`). Left padding only — a
+  // `px-*` here would override the component's `pr-16` room for the clear/chevron icons.
+  const searchFieldCls =
+    'block min-h-11 w-full max-w-full rounded-lg border border-gray-300 bg-gray-50 pl-3 py-2 text-sm text-gray-900 placeholder:text-gray-500 transition-colors focus:bg-white focus:border-[var(--brand-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--brand-primary)]/20 disabled:cursor-not-allowed disabled:bg-gray-100 disabled:text-gray-500';
   const opBtn = (value: Op, label: string) => (
     <Button
       type="button"
@@ -965,6 +969,7 @@ function CardManagement({
               disabled={options.length === 0}
               aria-label="Employee HQ"
               testIdPrefix="employee-hq"
+              className={searchFieldCls}
             />
             {options.length === 0 && <p className="mt-1 text-xs text-gray-500">{emptyText}</p>}
             {op === 'allocate' && excluded.length > 0 && (
@@ -995,6 +1000,7 @@ function CardManagement({
                 placeholder={SEARCH_PLACEHOLDER}
                 aria-label="Retrieve from a removed user"
                 testIdPrefix="retrieve-removed"
+                className={searchFieldCls}
               />
             </div>
           )}

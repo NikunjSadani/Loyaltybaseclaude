@@ -161,7 +161,7 @@ export function SearchableSelect({
           className="absolute z-50 mt-1 max-h-60 w-full overflow-auto rounded-xl border border-gray-200 bg-white py-1 shadow-lg"
         >
           {filtered.length === 0 ? (
-            <li className="px-3 py-2 text-sm text-gray-400">No matches</li>
+            <li className="flex min-h-11 items-center px-3 py-2 text-sm text-gray-400">No matches</li>
           ) : (
             filtered.map((option, i) => {
               const selected = option === value;
@@ -174,7 +174,7 @@ export function SearchableSelect({
                   onMouseDown={(e) => { e.preventDefault(); commit(option); }}
                   onMouseEnter={() => setHighlight(i)}
                   className={cn(
-                    'flex items-center justify-between px-3 py-2 text-sm cursor-pointer select-none',
+                    'flex min-h-11 items-center justify-between px-3 py-2 text-sm cursor-pointer select-none',
                     i === highlight ? 'bg-[var(--brand-primary)]/5 text-[var(--brand-primary)]' : 'text-gray-700',
                   )}
                 >

@@ -216,6 +216,6 @@ tab B signs out → tab A "You've been signed out", tab B itself goes straight t
 as another partner → tab A "Someone else is signed in — Demo Owner"; a save from tab A → 409 "This page belongs to a
 different sign-in"; the same save from tab B passes the check. Pladis HO: user cleared, cookie kept, bookmarked
 `/admin/hierarchy?x=1#team` → real name "Pladis Test Admin", same URL incl. `#team`, no demo name, not stuck.
-**Found on staging + fixed (`next commit`):** the Bajaj "Notifications are blocked" reminder (z 2147483645) sat on top
+**Found on staging + fixed (`8cc43879`, re-verified on staging 2026-12-14 — the notice is on top with the reminder open):** the Bajaj "Notifications are blocked" reminder (z 2147483645) sat on top
 of the notice and greyed it out → the notice now uses the top z-index (2147483647).
 **Rollback:** revert `0b79f3a7` (no migration).

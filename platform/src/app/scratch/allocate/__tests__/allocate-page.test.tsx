@@ -723,6 +723,18 @@ describe('audit fixes (2026-12-07)', () => {
     fireEvent.click(screen.getByRole('button', { name: '− Retrieve Cards' }));
     expect(screen.getByTestId('retrieve-removed-input')).toHaveAttribute('placeholder', 'Search by name or ERP ID…');
   });
+
+  it('16 both search pickers render as visible, full-width, tappable fields (Pladis staging 2026-12-14)', async () => {
+    render(<ScratchAllocatePage />);
+    await ready();
+    const fieldClasses = ['w-full', 'min-h-11', 'border', 'border-gray-300', 'bg-gray-50', 'focus:bg-white', 'pl-3', 'pr-16'];
+    const hq = screen.getByTestId('employee-hq-input');
+    expect(hq).toHaveClass(...fieldClasses);
+    // pr-16 (room for clear/chevron) must survive — no px-* that tailwind-merge would let win.
+    expect(hq.className).not.toMatch(/\bpx-/);
+    fireEvent.click(screen.getByRole('button', { name: '− Retrieve Cards' }));
+    expect(screen.getByTestId('retrieve-removed-input')).toHaveClass(...fieldClasses);
+  });
 });
 
 describe('zonal admin (ZTMSE, 2026-12-10)', () => {

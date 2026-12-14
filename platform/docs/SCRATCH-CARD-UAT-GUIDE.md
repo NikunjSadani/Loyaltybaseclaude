@@ -259,7 +259,7 @@ Your Gifsy login → **Payments**.
 
 ## 14. Gifsy — the two Pladis switches
 
-Gifsy console → **Clients** → Pladis India → **Feature Flags**. Under **Scratch cards module** there are two extra switches (shown only while the scratch module is on). Only Gifsy can change them. **Both are OFF everywhere today.** Turn them on only when Pladis asks.
+Gifsy console → **Clients** → Pladis India → **Feature Flags**. Under **Scratch cards module** there are two extra switches (shown only while the scratch module is on). Only Gifsy can change them. **"Hide the tier from reps and outlets" is ON for Pladis on staging since 2026-12-14** (Pladis asked: the field rep must not know the club or the amount; SO and above see it). "Outlet beats + ISR mapping" is still OFF everywhere. On prod, turn "Hide the tier" on for Pladis at go-live.
 
 ### Hide the tier from reps and outlets
 
