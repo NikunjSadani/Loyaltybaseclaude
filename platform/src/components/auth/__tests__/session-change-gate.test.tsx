@@ -15,7 +15,7 @@ vi.mock('@/lib/auth-actions', () => ({
 }));
 vi.mock('@/lib/pwa/push', () => ({ unsubscribeFromPush: vi.fn() }));
 
-import { SessionChangeGate } from '../session-changed-notice';
+import { SessionChangeGate, NOTICE_Z_INDEX } from '../session-changed-notice';
 import { Modal } from '@/components/ui/modal';
 import { SESSION_IDENTITY_CHANGED_EVENT } from '@/lib/page-identity';
 import { assumeTenant } from '@/lib/auth-client';
@@ -435,5 +435,11 @@ describe('SessionChangeGate — final round (R6)', () => {
     act(() => { window.dispatchEvent(new Event('pageshow')); });
     expect(isSessionLeaving()).toBe(true);
     expect(screen.queryByTestId('session-changed-notice')).not.toBeInTheDocument();
+  });
+});
+
+describe('stacking (staging 2026-12-14)', () => {
+  it('the notice sits above the Bajaj notification reminder (2147483645) and the install prompt (2147483646)', () => {
+    expect(NOTICE_Z_INDEX).toBe(2147483647);
   });
 });

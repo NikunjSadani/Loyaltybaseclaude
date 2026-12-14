@@ -209,4 +209,13 @@ Minor known: same-key twins hold a DB connection while they wait (bounded by the
 switch, a stale save → 409 notice (also with a pop-up open), Deoleo + Bajaj normal flows unaffected. **Cloudflare:**
 keep the pending cache rule scoped to `/api/*` downloads — pages now carry the user's ids in `<meta>`, so a rule that
 cached HTML would serve one user's page to another (stuck reload loop).
+**Staging evidence (b9bb9f12, 2026-12-14):** API — no headers / matching headers → normal (400 validation);
+wrong user → 409 `mismatch:user`; wrong tenant → 409 `mismatch:tenant`; GET with a wrong header → 200; page HTML
+carries `session-user` + `session-tenant` (+ `session-partner=own` for partners). Browser (Bajaj partner, two tabs):
+tab B signs out → tab A "You've been signed out", tab B itself goes straight to sign-in (no notice); tab B signs in
+as another partner → tab A "Someone else is signed in — Demo Owner"; a save from tab A → 409 "This page belongs to a
+different sign-in"; the same save from tab B passes the check. Pladis HO: user cleared, cookie kept, bookmarked
+`/admin/hierarchy?x=1#team` → real name "Pladis Test Admin", same URL incl. `#team`, no demo name, not stuck.
+**Found on staging + fixed (`next commit`):** the Bajaj "Notifications are blocked" reminder (z 2147483645) sat on top
+of the notice and greyed it out → the notice now uses the top z-index (2147483647).
 **Rollback:** revert `0b79f3a7` (no migration).

@@ -36,8 +36,12 @@ interface NoticeState {
 }
 
 const BUTTON = 'inline-flex items-center justify-center min-h-11 px-5 text-sm font-medium rounded-lg';
-/** Above any app layer (Radix modals use z-50; the reconnect banner 1000). */
-const NOTICE_Z_INDEX = 2147483000;
+/**
+ * The TOP of the stacking order (max 32-bit z-index). It must beat every app layer: Radix modals (z-50), the
+ * reconnect banner (1000), the Bajaj notification reminder (2147483645) and the install prompt (2147483646) —
+ * found on staging 2026-12-14: the reminder sat on top of the "You've been signed out" notice and greyed it out.
+ */
+export const NOTICE_Z_INDEX = 2147483647;
 
 function loginHref(): string {
   return loginUrlWithNext(`${window.location.pathname}${window.location.search}`);
