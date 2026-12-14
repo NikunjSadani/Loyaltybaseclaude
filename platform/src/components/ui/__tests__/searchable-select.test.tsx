@@ -84,4 +84,14 @@ describe('SearchableSelect', () => {
     fireEvent.click(screen.getByTestId('state-select-clear'));
     expect(screen.getByTestId('state-select-input')).toHaveValue('');
   });
+
+  it('option rows (and the "No matches" row) are at least 44px tall to tap; the list still scrolls', () => {
+    render(<Harness />);
+    const input = screen.getByTestId('state-select-input');
+    fireEvent.focus(input);
+    expect(screen.getByTestId('state-select-list')).toHaveClass('max-h-60', 'overflow-auto');
+    for (const o of screen.getAllByRole('option')) expect(o).toHaveClass('min-h-11', 'flex', 'items-center');
+    fireEvent.change(input, { target: { value: 'zzz' } });
+    expect(screen.getByText('No matches')).toHaveClass('min-h-11', 'flex', 'items-center');
+  });
 });
