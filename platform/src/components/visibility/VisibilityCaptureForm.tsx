@@ -747,8 +747,12 @@ export function VisibilityCaptureForm({
             photos are kept and don&apos;t need re-shooting.
             {shownMissingCount > 0 && (
               <span data-testid="partial-recapture-missing-note">
-                {' '}The form also has {shownMissingCount === 1 ? 'a question' : 'questions'} your last submission
-                didn&apos;t answer — see the {shownMissingCount === 1 ? 'field' : 'fields'} marked below.
+                {/* One JS string, never multi-line JSX text after an {expression}: Next's SWC (16.2.6) drops the
+                    leading space of such text when it holds an entity (&apos;) → staging showed "a questionyour".
+                    vitest (esbuild) keeps the space, so a test alone could not catch it. */}
+                {shownMissingCount === 1
+                  ? " The form also has a question your last submission didn't answer — see the field marked below."
+                  : " The form also has questions your last submission didn't answer — see the fields marked below."}
               </span>
             )}
           </p>

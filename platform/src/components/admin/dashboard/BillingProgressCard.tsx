@@ -747,9 +747,10 @@ function BillingBody({
           <p className="text-[11px] text-gray-500" data-testid="billing-totals-label">Billed vs target (outlets with a target)</p>
           <p className="text-xl font-bold text-gray-900 break-words" data-testid="billing-totals">
             {/* A PAIR (fmtBillingPair): billed ↓ / target ↑ while short, both ↓ once met — whole rupees either way. */}
-            <span title={fmtBillingExact(totals.achievedSum, unit)}>{totalsPair.achieved}</span>
+            {/* Tooltips = the displayed pair figures (a met pair's target must never hover as rounded UP). */}
+            <span title={totalsPair.achieved}>{totalsPair.achieved}</span>
             <span className="text-sm font-medium text-gray-500">
-              {' '}of <span title={fmtBillingExact(totals.targetSum, unit, 'target')}>{totalsPair.target}</span>
+              {' '}of <span title={totalsPair.target}>{totalsPair.target}</span>
               {' '}({pctOf(totals.achievedSum, totals.targetSum)})
             </span>
           </p>
@@ -835,9 +836,10 @@ function BucketButton({
   const pair = fmtBillingPair(bucket.achievedSum, bucket.targetSum, unit);
   const target = pair.target;
   const billed = pair.achieved;
-  // Screen readers get the EXACT figures (the compact L / Cr text is for the eye). A zero-count bucket is
-  // disabled, so it doesn't invite "Show outlets".
-  const aria = `${bucket.label}: ${fmtInt(bucket.count)} ${plural(bucket.count, 'outlet', 'outlets')}, ${bucket.pctOfOutlets}% of outlets, target ${fmtBillingExact(bucket.targetSum, unit, 'target')}, billed ${fmtBillingExact(bucket.achievedSum, unit)}${bucket.count > 0 ? '. Show outlets' : ''}`;
+  // Screen readers + tooltips get the SAME pair figures the tile shows (staging 2026-12-14: a met tile read
+  // "Target ₹1,41,77,610" while its label said ₹1,41,77,611 — the label still rounded the target UP). A zero-count
+  // bucket is disabled, so it doesn't invite "Show outlets".
+  const aria = `${bucket.label}: ${fmtInt(bucket.count)} ${plural(bucket.count, 'outlet', 'outlets')}, ${bucket.pctOfOutlets}% of outlets, target ${target}, billed ${billed}${bucket.count > 0 ? '. Show outlets' : ''}`;
   return (
     <button
       type="button"
@@ -865,8 +867,8 @@ function BucketButton({
         {fmtInt(bucket.count)} <span className="text-xs font-medium text-gray-500">{plural(bucket.count, 'outlet', 'outlets')}</span>
       </p>
       <p className="text-[11px] text-gray-500 break-words">
-        Target <span title={fmtBillingExact(bucket.targetSum, unit, 'target')}>{target}</span>
-        {' · '}Billed <span title={fmtBillingExact(bucket.achievedSum, unit)}>{billed}</span>
+        Target <span title={target}>{target}</span>
+        {' · '}Billed <span title={billed}>{billed}</span>
       </p>
     </button>
   );

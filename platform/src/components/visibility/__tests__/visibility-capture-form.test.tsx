@@ -524,8 +524,10 @@ describe('VisibilityCaptureForm — partial re-capture shows fields the last sub
     render(
       <VisibilityCaptureForm schema={SCHEMA} photoReviews={REVIEWS} partialRecapture recaptureMissing={MISSING} onSubmit={vi.fn()} />,
     );
-    // Counts only the 3 fields actually on screen ("why" is hidden) → plural.
-    expect(screen.getByTestId('partial-recapture-missing-note')).toHaveTextContent(/see the fields marked below/i);
+    // Counts only the 3 fields actually on screen ("why" is hidden) → plural. Exact text (staging showed "questionyour").
+    expect(screen.getByTestId('partial-recapture-missing-note').textContent).toBe(
+      " The form also has questions your last submission didn't answer — see the fields marked below.",
+    );
     // The note is linked to its field for screen readers.
     expect(screen.getByLabelText(/Brand on display/)).toHaveAttribute('aria-describedby', 'recapture-note-brand');
     expect(screen.getByTestId('recapture-missing-geo1')).toHaveAttribute('aria-describedby', 'recapture-note-geo1');
@@ -546,6 +548,21 @@ describe('VisibilityCaptureForm — partial re-capture shows fields the last sub
     for (let i = 1; i < order.length; i++) {
       expect(order[i - 1].compareDocumentPosition(order[i]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     }
+  });
+
+  it('ONE missing question → the singular banner, with a space between "question" and "your" (exact text)', () => {
+    render(
+      <VisibilityCaptureForm
+        schema={SCHEMA}
+        photoReviews={REVIEWS}
+        partialRecapture
+        recaptureMissing={{ fields: [{ fieldId: 'brand', reason: 'ADDED' }], clauseValues: { hasDisplay: 'Yes' } }}
+        onSubmit={vi.fn()}
+      />,
+    );
+    const note = screen.getByTestId('partial-recapture-missing-note');
+    expect(note.textContent).toBe(" The form also has a question your last submission didn't answer — see the field marked below.");
+    expect(screen.getByTestId('partial-recapture-note').textContent).toContain('re-shooting. The form also has a question your last');
   });
 
   it('blocks submit naming the empty new field, then sends the re-shot photo + the new answers (ON_SUBMIT GPS auto-filled)', async () => {

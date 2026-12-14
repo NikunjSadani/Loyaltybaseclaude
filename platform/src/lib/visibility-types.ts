@@ -1053,6 +1053,11 @@ export interface VisibilityCaptureDetail extends VisibilityCapture {
   lastReview?: { actorName: string | null; actorUserId: string | null; at: string; action: VisibilityReviewAction } | null;
   media: VisibilityMediaRef[];
   geo: VisibilityGeoRef[];
+  /**
+   * formValues key → field label, resolved from the form version the values were validated against (then the
+   * current form). A key absent here has no known label (the UI shows the raw id). Absent on an older API.
+   */
+  fieldLabels?: Record<string, string>;
   geoFence: {
     geoFenceOk: boolean | null;
     distanceMeters: number | null;
