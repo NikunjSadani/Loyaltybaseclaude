@@ -1168,6 +1168,41 @@ describe('VisibilityCaptureService', () => {
     expect(mockPrisma.visibilityCapture.create).not.toHaveBeenCalled();
   });
 
+  // "is one of" over the outlet PROGRAMME (`__program__` ← Outlet.programName), server-derived like __subProgram__.
+  const programInForm = {
+    ...subProgramForm,
+    formSchema: {
+      ...subProgramForm.formSchema,
+      fields: subProgramForm.formSchema.fields.map((f) =>
+        f.id === 'photo2'
+          ? { ...f, requiredWhen: undefined, required: true, visibleWhen: { fieldId: '__program__', op: 'in', value: '', values: ['Privilege', 'TOT'] } }
+          : f,
+      ),
+    },
+  };
+
+  it('`__program__ in [Privilege, TOT]`: a TOT-programme outlet must send Photo 2 (server ctx from Outlet.programName)', async () => {
+    mockPrisma.visibilityForm.findUnique.mockResolvedValue(programInForm);
+    mockPrisma.outlet.findFirst.mockResolvedValue({ ...outletRow, programCategory: 'Elite', programName: 'tot' });
+    await expect(
+      service.submitCapture(user, { outletId: 'o1', formValues: { photo1: 'visibility-media/t1/a.jpg', geo: geoNear } }),
+    ).rejects.toThrow(BadRequestException);
+    expect(mockPrisma.visibilityCapture.create).not.toHaveBeenCalled();
+  });
+
+  it('`__program__ in [...]`: another programme submits one photo; a client-sent __program__ is ignored + never stored', async () => {
+    mockPrisma.visibilityForm.findUnique.mockResolvedValue(programInForm);
+    mockPrisma.outlet.findFirst.mockResolvedValue({ ...outletRow, programCategory: 'Elite', programName: 'Unnati' });
+    const res = await service.submitCapture(user, {
+      outletId: 'o1',
+      formValues: { photo1: 'visibility-media/t1/a.jpg', geo: geoNear, __program__: 'TOT' },
+    });
+    expect(res.version).toBe(1);
+    const createArg = mockPrisma.visibilityCapture.create.mock.calls[0][0].data;
+    expect('__program__' in createArg.formValues).toBe(false);
+    expect('photo2' in createArg.formValues).toBe(false);
+  });
+
   it('never persists a reserved __subProgram__ key in the stored formValues', async () => {
     mockPrisma.visibilityForm.findUnique.mockResolvedValue(subProgramForm);
     mockPrisma.outlet.findFirst.mockResolvedValue({ ...outletRow, programCategory: 'X' });

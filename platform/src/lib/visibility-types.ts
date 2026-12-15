@@ -44,8 +44,20 @@ export const MEDIA_FIELD_TYPES: ReadonlySet<VisibilityFormFieldType> =
 export const GPS_CAPTURE_TRIGGERS = ['ON_SUBMIT', 'ON_PHOTO', 'MANUAL'] as const;
 export type GpsCaptureTrigger = (typeof GPS_CAPTURE_TRIGGERS)[number];
 
-export const VISIBLE_WHEN_OPS = ['eq', 'neq', 'gt', 'lt', 'contains'] as const;
+/** Clause operators — mirror of the api copy. `in` = "is one of" over the clause's `values` (normalised match). */
+export const VISIBLE_WHEN_OPS = ['eq', 'neq', 'gt', 'lt', 'contains', 'in'] as const;
 export type VisibleWhenOp = (typeof VISIBLE_WHEN_OPS)[number];
+
+/** Max entries in an `in` clause's `values` list — mirror of the api CLAUSE_IN_MAX_VALUES. */
+export const CLAUSE_IN_MAX_VALUES = 100;
+
+/**
+ * The `in` comparison key: trimmed, internal whitespace collapsed, lower-cased. MUST stay byte-identical with the api
+ * copy (api/src/visibility/visibility-types.ts) — the phone and the server decide the same photo.
+ */
+export function normaliseClauseValue(s: string): string {
+  return s.trim().replace(/\s+/g, ' ').toLowerCase();
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Outlet-attribute condition sources (mirror of api/.../visibility-types.ts)
@@ -59,22 +71,33 @@ export type VisibleWhenOp = (typeof VISIBLE_WHEN_OPS)[number];
  * clause sources. MUST stay in sync with the api copy
  * (`api/src/visibility/visibility-types.ts`) — the SAME ids.
  *
- * Extensible at ~zero cost: `__program__`, `__outletType__` follow the same mechanism.
- * Currently exposed: `__subProgram__` (← `Outlet.programCategory`).
+ * Extensible at ~zero cost: `__outletType__` would follow the same mechanism.
+ * Currently exposed: `__subProgram__` (← `Outlet.programCategory`) and `__program__` (← `Outlet.programName`).
  */
-export const OUTLET_CONTEXT_FIELD_IDS = ['__subProgram__'] as const;
+export const OUTLET_CONTEXT_FIELD_IDS = ['__subProgram__', '__program__'] as const;
 export type OutletContextFieldId = (typeof OUTLET_CONTEXT_FIELD_IDS)[number];
 
 /** The outlet attributes exposed to conditional clauses, keyed by reserved id. */
-export function outletContextValues(o: { programCategory?: string | null }): Record<string, string> {
-  return { __subProgram__: (o.programCategory ?? '').trim() };
+export function outletContextValues(o: {
+  programCategory?: string | null;
+  programName?: string | null;
+}): Record<string, string> {
+  return {
+    __subProgram__: (o.programCategory ?? '').trim(),
+    __program__: (o.programName ?? '').trim(),
+  };
 }
 
-/** A single conditional clause: `values[fieldId] <op> value`. */
+/**
+ * A single conditional clause: `values[fieldId] <op> value`. For op `in` the list is `values` (`value` unused, '');
+ * every other op uses `value` and carries no `values` (the backend validator refuses a stray list).
+ */
 export interface VisibleWhen {
   fieldId: string;
   op: VisibleWhenOp;
   value: string;
+  /** op `in` only — the accepted values ("is one of"). */
+  values?: string[];
 }
 
 /** A single capture-form field — mirrors `FormField` in the backend visibility-types. */
@@ -442,12 +465,13 @@ export type VisibilityRecaptureReason = 'ADDED' | 'UNANSWERED' | 'INVALID';
 /**
  * Partial re-capture: the fields a sent-back capture must (or, for an optional ADDED field, may) answer now. `fields`
  * are in form order. `clauseValues` = the fixed earlier answers the listed fields' visibleWhen / requiredWhen clauses
- * key on (already the exact string the server compares), merged under the live values so show/hide + the required
- * marker match the server.
+ * key on (already the exact value the server compares — a string, or a string ARRAY for a multi-select answer so
+ * "is one of" keeps its any-element match), merged under the live values so show/hide + the required marker match
+ * the server.
  */
 export interface VisibilityRecaptureMissing {
   fields: Array<{ fieldId: string; reason: VisibilityRecaptureReason }>;
-  clauseValues: Record<string, string>;
+  clauseValues: Record<string, string | string[]>;
 }
 
 /** One photo flagged for re-take on a CHANGES_REQUESTED capture — resolved by the backend (display only). */
@@ -1092,11 +1116,14 @@ export interface VisibilityCaptureDetail extends VisibilityCapture {
 export function evaluateClause(clause: VisibleWhen, values: Record<string, unknown>): boolean {
   const raw = values[clause.fieldId];
   const rawStr = raw !== null && raw !== undefined ? String(raw) : '';
+  // `is` / `is not` on the NEW Programme (outlet) source compare normalised; every other source stays exact
+  // (saved forms keep their meaning). Mirrors the api evaluateClause.
+  const normEq = clause.fieldId === '__program__';
   switch (clause.op) {
     case 'eq':
-      return rawStr === clause.value;
+      return normEq ? normaliseClauseValue(rawStr) === normaliseClauseValue(clause.value) : rawStr === clause.value;
     case 'neq':
-      return rawStr !== clause.value;
+      return normEq ? normaliseClauseValue(rawStr) !== normaliseClauseValue(clause.value) : rawStr !== clause.value;
     case 'gt': {
       const n = Number(rawStr);
       const cv = Number(clause.value);
@@ -1109,6 +1136,20 @@ export function evaluateClause(clause: VisibleWhen, values: Record<string, unkno
     }
     case 'contains':
       return rawStr.includes(clause.value);
+    case 'in': {
+      // "is one of" — normalised (trim / collapse spaces / case-insensitive); a blank source never matches.
+      // An ARRAY source (a MULTI_SELECT answer) matches when ANY selected element is listed. Mirrors the api
+      // evaluateClause byte-for-byte.
+      if (!Array.isArray(clause.values)) return false;
+      const listed = new Set(
+        clause.values.filter((v): v is string => typeof v === 'string').map(normaliseClauseValue).filter((k) => k !== ''),
+      );
+      const candidates = Array.isArray(raw) ? raw : [raw];
+      return candidates.some((el) => {
+        const key = el !== null && el !== undefined ? normaliseClauseValue(String(el)) : '';
+        return key !== '' && listed.has(key);
+      });
+    }
     default:
       return false;
   }

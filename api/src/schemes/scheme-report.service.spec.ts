@@ -524,6 +524,30 @@ describe('SchemeReportService', () => {
       await expect(service.gifsyReport(asTenant('other', 'x'), 's1')).rejects.toBeInstanceOf(NotFoundException);
     });
 
+    // ── RBAC Option-X: GIFSY_STAFF scoping on the Gifsy report (staff is NEVER platform-wide) ──
+    it('an ASSUMED GIFSY_STAFF is pinned to the assumed tenant (scheme lookup filtered by its clientId)', async () => {
+      const staff = { sub: 'st', role: 'GIFSY_STAFF', clientId: 'bajaj', assumed: true } as any;
+      await service.gifsyReport(staff, 's1');
+      expect(mockPrisma.scheme.findFirst.mock.calls[0][0].where).toEqual({ id: 's1', clientId: 'bajaj' });
+    });
+
+    it('an UN-assumed GIFSY_STAFF is pinned to its home clientId (gifsy) → a tenant scheme 404s', async () => {
+      const staff = { sub: 'st', role: 'GIFSY_STAFF', clientId: 'gifsy' } as any;
+      mockPrisma.scheme.findFirst.mockImplementation(async ({ where }: any) =>
+        where.clientId === undefined || where.clientId === 'deoleo'
+          ? { id: 's1', code: 'SC1', name: 'Scheme 1', status: 'ACTIVE', clientId: 'deoleo' }
+          : null,
+      );
+      await expect(service.gifsyReport(staff, 's1')).rejects.toBeInstanceOf(NotFoundException);
+      expect(mockPrisma.scheme.findFirst.mock.calls[0][0].where).toEqual({ id: 's1', clientId: 'gifsy' });
+    });
+
+    it('the un-assumed OWNER stays platform-wide (no clientId filter) — unchanged', async () => {
+      const owner = { sub: 'op', role: 'GIFSY_ADMIN', clientId: 'gifsy' } as any;
+      await service.gifsyReport(owner, 's1');
+      expect(mockPrisma.scheme.findFirst.mock.calls[0][0].where).toEqual({ id: 's1' });
+    });
+
     // ── Per-tenant outlet-type display name (displayName ?? name) ──────────────
     it('renders the tenant displayName for a renamed outlet type (row + byOutletType breakdown)', async () => {
       // The scheme belongs to tenant "bajaj" — display names are scoped to the SCHEME's tenant.

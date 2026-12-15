@@ -1834,9 +1834,20 @@ export class SalesService {
         .filter((v): v is string => !!v),
     }));
 
+    // The tenant's outlet phone-uniqueness flag (the SAME `uniquenessPolicy.phone` assertPhoneAvailable is gated
+    // on), so the KYC form's client pre-check blocks only when the server would. Cached settings read; a failed
+    // read → null ("unknown") and the form shows a non-blocking warning, leaving the decision to the server.
+    let phoneUniqueness: boolean | null = null;
+    try {
+      phoneUniqueness = (await this.tenantSettings.getEffectiveSettings(user.clientId)).uniquenessPolicy.phone;
+    } catch {
+      phoneUniqueness = null;
+    }
+
     return {
       outlets: await this.buildOutlets(subtreeIds, user.clientId, { salesUserId: salesUser.id, edges }),
       members,
+      phoneUniqueness,
     };
   }
 
@@ -3135,6 +3146,14 @@ export class SalesService {
               select: {
                 id: true,
                 phone: true,
+                // `partnerPhone` below mirrors assertPhoneAvailable's partner filter (not a parent, not removed).
+                isParent: true,
+                deletedAt: true,
+                // Every owner group (Outlet.parentId) ANY of this partner's outlets sits in — assertPhoneAvailable
+                // skips a partner when ANY of its outlets is in the KYC'd outlet's group (`outlets.some.parentId`),
+                // so the KYC page's pre-check needs the same set (`partnerGroupIds` below). Same where as the server
+                // (no outlet-status filter), distinct, parentId only.
+                outlets: { where: { parentId: { not: null } }, select: { parentId: true }, distinct: ['parentId'] },
                 // Sales-assisted physical-gift redeem: seeds the editable "Recipient name".
                 ownerName: true,
                 // Prior-KYC fields — surfaced so the new-KYC wizard can pre-fill
@@ -3531,6 +3550,20 @@ export class SalesService {
             // the shared owner phone and hard-disabled the wizard for every 2nd+ outlet in a group.
             parentId: outlet.parentId ?? null,
             partnerId: partner?.id ?? null,
+            // The ENROLLED partner's own phone — the number the backend phone-uniqueness guard
+            // (KycService.assertPhoneAvailable) actually compares: a live, non-parent ChannelPartner's
+            // phone. The KYC form's client pre-check keys on THIS (never an unenrolled outlet's master
+            // phone, which the server ignores). Null when there is no such partner.
+            partnerPhone: partner && !partner.isParent && !partner.deletedAt ? partner.phone ?? null : null,
+            // The owner groups ANY of that partner's outlets belong to — the KYC pre-check skips the partner when the
+            // outlet under KYC is in one of them (server: `NOT outlets.some.parentId == ourParentId`).
+            partnerGroupIds: [
+              ...new Set(
+                (partner?.outlets ?? [])
+                  .map((po: { parentId: string | null }) => po.parentId)
+                  .filter((g: string | null): g is string => !!g),
+              ),
+            ],
             // The rep this outlet is assigned to (login-User id) — the KYC-list member
             // filter keys on this for outlets with no submission yet.
             assignedUserId: a.salesUser?.userId ?? null,

@@ -1,5 +1,8 @@
 # Visibility capture — sub-program-driven conditional photos (Design B)
 
+> **Update 2026-12-15:** a second outlet source `__program__` (← `Outlet.programName`) and the operator `in`
+> ("is one of", list in `values`) were added — see VISIBILITY-POSM-DESIGN.md §21 for the current rules.
+
 **Goal (owner, 2026-10-17):** in the Visibility (POSM) capture, one kind of Bajaj outlet must capture
 **2 photos**, another **1 photo**, with the split driven by the outlet's **Sub-Program**
 (`Outlet.programCategory`) — automatically, from the outlet master, not rep-entered.
@@ -24,11 +27,18 @@ value server-side (so a client can't spoof away a required photo); the FE merges
 
 ### Shared types (both `api/src/visibility/visibility-types.ts` and `platform/src/lib/visibility-types.ts`)
 ```ts
-export const OUTLET_CONTEXT_FIELD_IDS = ['__subProgram__'] as const; // extensible: __program__, __outletType__
+// As built (2026-12-15): `__program__` added; `__outletType__` would follow the same mechanism.
+export const OUTLET_CONTEXT_FIELD_IDS = ['__subProgram__', '__program__'] as const;
 export type OutletContextFieldId = (typeof OUTLET_CONTEXT_FIELD_IDS)[number];
 /** The outlet attributes exposed to conditional clauses, keyed by reserved id. */
-export function outletContextValues(o: { programCategory?: string | null }): Record<string, string> {
-  return { __subProgram__: (o.programCategory ?? '').trim() };
+export function outletContextValues(o: {
+  programCategory?: string | null;
+  programName?: string | null;
+}): Record<string, string> {
+  return {
+    __subProgram__: (o.programCategory ?? '').trim(),
+    __program__: (o.programName ?? '').trim(),
+  };
 }
 ```
 

@@ -134,8 +134,10 @@ describe('recaptureMissingFields (partial re-capture — fields the earlier capt
     const p = { ...prior, brands: ['Almond', 'Rose'] };
     const res = recaptureMissingFields(schema, p, reviews, cs);
     expect(res.fields).toEqual([{ fieldId: 'roseCount', reason: 'ADDED' }]);
-    expect(res.clauseValues).toEqual({ brands: 'Almond,Rose' });
-    // The phone's evaluation on the sent string === the server's on the stored array.
+    // Sent as an ARRAY (2026-12-15, so `in` keeps any-element semantics); String(it) === 'Almond,Rose' as before.
+    expect(res.clauseValues).toEqual({ brands: ['Almond', 'Rose'] });
+    expect(String(res.clauseValues.brands)).toBe('Almond,Rose');
+    // The phone's evaluation on the sent value === the server's on the stored array.
     expect(evaluateClause({ fieldId: 'brands', op: 'contains', value: 'Rose' }, res.clauseValues)).toBe(
       evaluateClause({ fieldId: 'brands', op: 'contains', value: 'Rose' }, p),
     );
@@ -363,10 +365,14 @@ describe('validateFormSchema', () => {
 });
 
 describe('outletContextValues + injected clause evaluation (Design B)', () => {
-  it('outletContextValues trims programCategory into __subProgram__ (blank when null)', () => {
-    expect(outletContextValues({ programCategory: '  GOLD  ' })).toEqual({ __subProgram__: 'GOLD' });
-    expect(outletContextValues({ programCategory: null })).toEqual({ __subProgram__: '' });
-    expect(outletContextValues({})).toEqual({ __subProgram__: '' });
+  it('outletContextValues trims programCategory → __subProgram__ and programName → __program__ (blank when null)', () => {
+    expect(outletContextValues({ programCategory: '  GOLD  ', programName: ' TOT ' })).toEqual({ __subProgram__: 'GOLD', __program__: 'TOT' });
+    expect(outletContextValues({ programCategory: null, programName: null })).toEqual({ __subProgram__: '', __program__: '' });
+    expect(outletContextValues({})).toEqual({ __subProgram__: '', __program__: '' });
+  });
+
+  it('exposes __program__ as a reserved outlet-context id', () => {
+    expect([...OUTLET_CONTEXT_FIELD_IDS]).toEqual(['__subProgram__', '__program__']);
   });
 
   it('evaluateClause toggles on an injected __subProgram__ value', () => {
@@ -401,6 +407,142 @@ describe('outletContextValues + injected clause evaluation (Design B)', () => {
     };
     expect(evaluateVisibleWhen(photo2, { __subProgram__: 'GOLD' })).toBe(true);
     expect(evaluateVisibleWhen(photo2, { __subProgram__: 'SILVER' })).toBe(false);
+  });
+});
+
+describe('"is one of" (op in) — evaluation, validation, Bajaj Photo-2 form', () => {
+  const inClause = (fieldId: string, values: string[]) => ({ fieldId, op: 'in' as const, value: '', values });
+
+  it('matches any listed value, normalised (trim / collapsed spaces / case-insensitive)', () => {
+    const c = inClause('__subProgram__', ['Privilege', 'TOT']);
+    expect(evaluateClause(c, { __subProgram__: 'Privilege' })).toBe(true);
+    expect(evaluateClause(c, { __subProgram__: 'TOT' })).toBe(true);
+    expect(evaluateClause(c, { __subProgram__: '  tot ' })).toBe(true);
+    expect(evaluateClause(inClause('x', ['Super  Star']), { x: 'super star' })).toBe(true);
+    expect(evaluateClause(c, { __subProgram__: 'Elite' })).toBe(false);
+    expect(evaluateClause(c, { __subProgram__: '' })).toBe(false); // blank never matches
+    expect(evaluateClause(c, {})).toBe(false);
+    // Malformed at runtime (no list) → false, never a throw.
+    expect(evaluateClause({ fieldId: 'x', op: 'in', value: 'a' }, { x: 'a' })).toBe(false);
+  });
+
+  it('leaves the existing ops exact (eq is NOT normalised — saved forms keep their meaning)', () => {
+    expect(evaluateClause({ fieldId: 'x', op: 'eq', value: 'TOT' }, { x: 'tot' })).toBe(false);
+    expect(evaluateClause({ fieldId: '__subProgram__', op: 'eq', value: 'TOT' }, { __subProgram__: 'tot' })).toBe(false);
+  });
+
+  it('`is` / `is not` on the NEW __program__ source compare normalised', () => {
+    expect(evaluateClause({ fieldId: '__program__', op: 'eq', value: 'TOT' }, { __program__: ' tot ' })).toBe(true);
+    expect(evaluateClause({ fieldId: '__program__', op: 'neq', value: 'TOT' }, { __program__: 'Tot' })).toBe(false);
+    expect(evaluateClause({ fieldId: '__program__', op: 'neq', value: 'TOT' }, { __program__: 'Unnati' })).toBe(true);
+  });
+
+  it('MULTI_SELECT source: `in` matches when ANY selected element is listed (2+ ticked included)', () => {
+    const c = inClause('brands', ['Rose', 'Lily']);
+    expect(evaluateClause(c, { brands: ['Tulip', 'rose'] })).toBe(true);
+    expect(evaluateClause(c, { brands: ['Rose', 'Lily'] })).toBe(true);
+    expect(evaluateClause(c, { brands: ['Tulip', 'Daisy'] })).toBe(false);
+    expect(evaluateClause(c, { brands: [] })).toBe(false);
+    expect(evaluateClause(c, { brands: [null, ''] })).toBe(false);
+  });
+
+  it('partial re-take: a multi-select clause value is carried as an ARRAY so the phone keeps any-element `in`', () => {
+    const captureSchema: VisibilityFormSchema = {
+      captureGpsOnSubmit: false,
+      fields: [
+        { id: 'brands', type: 'MULTI_SELECT', label: 'Brands', required: true, order: 1, options: ['Rose', 'Lily', 'Tulip'] },
+        cameraField({ id: 'p1', order: 2 }),
+      ],
+    };
+    const form: VisibilityFormSchema = {
+      captureGpsOnSubmit: false,
+      fields: [...captureSchema.fields, cameraField({ id: 'p2', order: 3, visibleWhen: inClause('brands', ['Lily']) })],
+    };
+    const prior = { brands: ['Rose', 'Lily'], p1: 'visibility-media/t/a.jpg' };
+    const reviews = { p1: { status: 'REJECTED', reviewedAt: 'x' } as PhotoReviews[string] } as PhotoReviews;
+    const res = recaptureMissingFields(form, prior, reviews, captureSchema);
+    expect(res.fields).toEqual([{ fieldId: 'p2', reason: 'ADDED' }]);
+    expect(res.clauseValues).toEqual({ brands: ['Rose', 'Lily'] });
+    // The phone evaluates against clauseValues exactly as the server did against the stored answer…
+    expect(evaluateClause(inClause('brands', ['Lily']), res.clauseValues)).toBe(true);
+    // …and String(array) is unchanged for the string ops.
+    expect(evaluateClause({ fieldId: 'brands', op: 'contains', value: 'Lily' }, res.clauseValues)).toBe(
+      evaluateClause({ fieldId: 'brands', op: 'contains', value: 'Lily' }, prior),
+    );
+  });
+
+  // The Bajaj case: Photo 2 visible for sub-programme Privilege OR TOT; a second form keys on the PROGRAMME.
+  const bajajForm = (clause: FormField['visibleWhen']): VisibilityFormSchema => ({
+    captureGpsOnSubmit: false,
+    fields: [
+      cameraField({ id: 'p1', label: 'Photo 1', order: 1 }),
+      cameraField({ id: 'p2', label: 'Photo 2', order: 2, visibleWhen: clause }),
+    ],
+  });
+
+  it('a Bajaj-like form (Photo 2 visibleWhen __subProgram__ in [Privilege, TOT]) validates and requires Photo 2 only there', () => {
+    const form = bajajForm(inClause('__subProgram__', ['Privilege', 'TOT']));
+    expect(validateFormSchema(form)).toEqual([]);
+    const at = (programCategory: string, programName = 'Unnati') => ({
+      p1: 'visibility-media/t/a.jpg',
+      ...outletContextValues({ programCategory, programName }),
+    });
+    expect(requiredCameraFieldIds(form, at('Privilege')).sort()).toEqual(['p1', 'p2']);
+    expect(requiredCameraFieldIds(form, at('TOT')).sort()).toEqual(['p1', 'p2']);
+    expect(requiredCameraFieldIds(form, at('Elite'))).toEqual(['p1']);
+    // Submit-time: missing Photo 2 at a TOT outlet is refused; at Elite it is not asked (and dropped if sent).
+    expect(validateSubmittedValues(form, at('TOT')).errorFieldIds).toContain('p2');
+    expect(validateSubmittedValues(form, at('Elite')).errors).toEqual([]);
+  });
+
+  it('a __program__ clause (TOT stored as the PROGRAMME) works the same way', () => {
+    const form = bajajForm(inClause('__program__', ['TOT']));
+    expect(validateFormSchema(form)).toEqual([]);
+    const ctx = (programName: string | null) => outletContextValues({ programCategory: 'Elite', programName });
+    expect(requiredCameraFieldIds(form, { p1: 'k', ...ctx('TOT') }).sort()).toEqual(['p1', 'p2']);
+    expect(requiredCameraFieldIds(form, { p1: 'k', ...ctx('Unnati') })).toEqual(['p1']);
+    expect(requiredCameraFieldIds(form, { p1: 'k', ...ctx(null) })).toEqual(['p1']);
+  });
+
+  it('partial re-capture: an added Photo 2 under an `in` clause is listed only for matching outlets', () => {
+    const captureSchema: VisibilityFormSchema = { captureGpsOnSubmit: false, fields: [cameraField({ id: 'p1', order: 1 })] };
+    const form = bajajForm(inClause('__subProgram__', ['Privilege', 'TOT']));
+    const prior = { p1: 'visibility-media/t/a.jpg' };
+    const reviews = { p1: { status: 'REJECTED', reviewedAt: 'x' } as PhotoReviews[string] } as PhotoReviews;
+    const tot = recaptureMissingFields(form, prior, reviews, captureSchema, outletContextValues({ programCategory: 'tot' }));
+    expect(tot.fields).toEqual([{ fieldId: 'p2', reason: 'ADDED' }]);
+    expect(tot.clauseValues).toEqual({}); // outlet-context sources are live on the phone, never sent
+    const elite = recaptureMissingFields(form, prior, reviews, captureSchema, outletContextValues({ programCategory: 'Elite' }));
+    expect(elite.fields).toEqual([]);
+  });
+
+  it('REJECTS malformed `in` clauses with a clear message', () => {
+    const errs = (clause: unknown) => validateFormSchema(bajajForm(clause as FormField['visibleWhen']));
+    expect(errs({ fieldId: '__subProgram__', op: 'in', value: '' })).toEqual([
+      expect.stringContaining('"is one of" needs a list of at least one value'),
+    ]);
+    expect(errs(inClause('__subProgram__', []))[0]).toContain('needs a list of at least one value');
+    expect(errs({ fieldId: '__subProgram__', op: 'in', value: '', values: 'Privilege,TOT' })[0]).toContain('needs a list');
+    expect(errs(inClause('__subProgram__', ['Privilege', '  ']))[0]).toContain('must be non-empty text');
+    expect(errs({ fieldId: '__subProgram__', op: 'in', value: '', values: ['A', 3] })[0]).toContain('must be non-empty text');
+    expect(errs(inClause('__subProgram__', ['TOT', ' tot ']))[0]).toContain('lists "tot" more than once');
+    expect(errs(inClause('__subProgram__', Array.from({ length: 101 }, (_, i) => `v${i}`)))[0]).toContain('at most 100');
+    // A stray list on another op is refused (it would otherwise be silently ignored).
+    expect(errs({ fieldId: '__subProgram__', op: 'eq', value: 'TOT', values: ['TOT'] })[0]).toContain(
+      'values is only allowed with the "is one of" (in) operator',
+    );
+    // requiredWhen is validated the same way.
+    const rw = validateFormSchema({
+      captureGpsOnSubmit: false,
+      fields: [cameraField({ id: 'p1' }), cameraField({ id: 'p2', order: 2, required: false, requiredWhen: inClause('__program__', []) })],
+    });
+    expect(rw[0]).toContain('requiredWhen "is one of" needs a list');
+  });
+
+  it('every existing clause shape still validates unchanged (no `values` key needed)', () => {
+    for (const op of ['eq', 'neq', 'gt', 'lt', 'contains'] as const) {
+      expect(validateFormSchema(bajajForm({ fieldId: '__subProgram__', op, value: 'X' }))).toEqual([]);
+    }
   });
 });
 

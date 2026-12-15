@@ -1007,7 +1007,7 @@ export class VisibilityGuideService {
     // The photos a rep at this outlet must take (no capture yet → storedValues {}), in form order.
     const photoFields = guidePhotoFields(
       form.schema,
-      outletContextValues({ programCategory: outlet.programCategory }),
+      outletContextValues({ programCategory: outlet.programCategory, programName: outlet.programName }),
       {},
     );
     const resolution = resolveExpectedPosm(data.versions, data.campaigns, outlet, month, photoFields);

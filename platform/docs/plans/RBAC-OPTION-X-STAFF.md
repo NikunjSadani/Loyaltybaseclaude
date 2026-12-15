@@ -118,6 +118,22 @@ empty field is still allowed. Full-access and vendor-portal behaviour unchanged.
 - **Sales Import open to staff** (`684f99f6`): the nav item + `/admin/sales-import` page guard admit GIFSY_STAFF; the FE route permission is `targets:read`, and every backend action checks `targets:*` (PermissionGuard, always-on for staff) + an assumed tenant. Month reopen stays GIFSY_ADMIN-only — the service's role check is the real gate (RolesGuard admits staff to the reopen route because it carries `targets:upload`).
 - **How the tenant grant is enforced (precise wording):** the grant is checked at **assume-tenant** and on every **token refresh** (authoritative, uncached), and **removing a grant revokes the staff member's live sessions**. It is **NOT** re-checked per request on every route: an assumed staff token is trusted for its tenant until it expires or is revoked. Exceptions that DO re-check per call: the Sales Import **apply worker** (per job, `hasGrantUncached`), the fund console's tenant target, and `GET /admin/settings/features` (above).
 
+## Scheme Gifsy report open to staff with `schemes:read` (owner-approved 2026-12-15, PLATFORM-WIDE — `feat/visibility-in-op`)
+- **Problem:** `GET /v1/schemes/:id/report` (`SchemeReportController.gifsyReport`, used by `/admin/schemes/[id]/report` and
+  the non-read-only enrollments view) was `@Roles('GIFSY_ADMIN')` with NO `@RequirePermission`, so RolesGuard had no fine
+  gate to defer to and a staff member (prod "Project Manager", holds `schemes:read`) always got 403.
+- **Fix:** added `@RequirePermission('schemes:read')`. RolesGuard now admits staff; PermissionGuard enforces the key
+  (always-on, fail-closed). GIFSY_ADMIN unchanged (passes RolesGuard; holds every permission under the legacy flag).
+  CLIENT_ADMIN still 403 at RolesGuard (they keep `:id/report/tenant`).
+- **Scoping (service, unchanged):** `loadAggregation` filters the scheme by `clientId` unless `platformWide(user)` — staff
+  is never platform-wide, so an ASSUMED staff reads only the assumed tenant's schemes and an UN-assumed staff (home
+  clientId `gifsy`) gets 404 for any tenant scheme.
+- **Broadcast routes stay OWNER-only** (`:id/broadcast`, `:id/broadcast/preview`, `:id/broadcasts` — no
+  `@RequirePermission`, staff 403 even with `schemes:read`).
+- Tests: `api/src/schemes/scheme-report.controller.spec.ts` (real RolesGuard + PermissionGuard: owner ok, staff with
+  `schemes:read` ok, staff without → 403, CLIENT_ADMIN 403, broadcasts staff-403) + `scheme-report.service.spec.ts`
+  (assumed staff pinned, un-assumed staff 404, owner platform-wide).
+
 ## Guardrails / traps
 - NEVER `prisma migrate dev` — hand-author the migration SQL; apply to staging/prod via the in-VPC job ([[migration-model]]).
 - The LEGACY-role enforcement flag (env `RBAC_ENFORCEMENT` + per-tenant `features.rbacEnforcement`) stays OFF — it governs sales/partner/etc., a no-op meanwhile, so P0–P3 are safe on the live path. GIFSY_STAFF enforcement, by contrast, is ALWAYS ON (fail-closed) but harmless during build because NO `GIFSY_STAFF` user exists until the owner creates the first one at go-live.
