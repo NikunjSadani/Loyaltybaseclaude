@@ -17,6 +17,7 @@ import { CameraErrorPanel } from '@/components/camera/CameraErrorPanel';
 import { classifyCameraError, hasCameraApi, markCameraUserAction, type CameraErrorKind } from '@/lib/camera-guide';
 import { SearchableSelect } from '@/components/ui/searchable-select';
 import { allowedPaymentModes, type OutletPaymentType } from '@/lib/payment-type';
+import { useOpenProgramTerms, useProgramTerms } from '@/lib/program-terms';
 import { decidePayoutRail, isPayoutFieldEditable, isRailReachable, type PayoutRailContext } from '@/lib/payout-rail';
 import { getGifsySettings } from '@/lib/gifsy-settings';
 import { isValidUpiId } from '@/lib/upi-utils';
@@ -691,7 +692,42 @@ export default function NewKYCPage() {
   const selfDeclarationRequiredEff  = selfDeclarationRequired && !isSoVariant;
 
   /* B — Consent checkboxes */
+  // The tenant's programme T&C PDF (null = none uploaded → the consent block renders exactly as before).
+  const { terms: programTerms, loaded: programTermsLoaded, reload: reloadProgramTerms } = useProgramTerms();
+  // Opening mints a fresh signed URL for the CURRENT document; if that moved on since this page loaded, re-read so the
+  // consent sends (and the label reflects) the document the owner actually opened.
+  const openTerms = useOpenProgramTerms(useCallback((openedId: string) => {
+    if (openedId && openedId !== programTerms?.id) reloadProgramTerms();
+  }, [programTerms?.id, reloadProgramTerms]));
   const [agreedToTerms, setAgreedToTerms] = useState(false);
+  // Set when the OFFERED terms document changed after the rep may have agreed (a re-read found a newer upload, or the
+  // server refused the consent with 409): the box is unticked and the owner must open + agree again — the consent then
+  // sends the new document id. Cleared by re-ticking. Never set for a tenant without a document unless a 409 says so.
+  const [termsNotice, setTermsNotice] = useState<string | null>(null);
+  const offeredTermsIdRef = useRef<string | null | undefined>(undefined);
+  const agreedToTermsRef = useRef(agreedToTerms);
+  agreedToTermsRef.current = agreedToTerms;
+  useEffect(() => {
+    if (!programTermsLoaded) return;
+    const id = programTerms?.id ?? null;
+    if (offeredTermsIdRef.current === undefined) {
+      offeredTermsIdRef.current = id;
+      // First read found a document but the rep had ALREADY ticked (before the Read button existed) → same as a
+      // change: untick + notice. No document (or not yet ticked) → nothing happens, so doc-less tenants never flash.
+      if (programTerms && agreedToTermsRef.current) {
+        setAgreedToTerms(false);
+        setTermsNotice(`The programme terms ${programTerms.versionLabel} are now available — please open and agree again.`);
+      }
+      return;
+    }
+    if (offeredTermsIdRef.current === id) return;
+    offeredTermsIdRef.current = id;
+    setAgreedToTerms(false);
+    setTermsNotice(programTerms
+      ? `The programme terms were updated to ${programTerms.versionLabel} — please open and agree again.`
+      : 'The programme terms were updated — please agree again.');
+  }, [programTermsLoaded, programTerms]);
+  useEffect(() => { if (agreedToTerms) setTermsNotice(null); }, [agreedToTerms]);
   const [agreedToComms, setAgreedToComms] = useState(false);
 
   /* C — Signature pad */
@@ -2141,6 +2177,8 @@ export default function NewKYCPage() {
           submissionId: submissionId ?? 'unknown',
           mobile:       form.mobile,
           otp:          submitOtp,
+          // Programme T&C: the document offered with the consent (omitted when none was offered → unchanged request).
+          ...(programTerms ? { programTermsId: programTerms.id } : {}),
         }),
       });
 
@@ -2149,6 +2187,13 @@ export default function NewKYCPage() {
         setStep('done');
       } else {
         const errorData = await res.json().catch(() => ({}));
+        // 409 = the programme terms changed since this page offered them: untick, re-read so the new link appears; the OTP
+        // was NOT used, so the rep can reopen the terms and verify the same code again.
+        if (res.status === 409) {
+          setAgreedToTerms(false);
+          setTermsNotice('The programme terms were updated — please open and agree again.');
+          reloadProgramTerms();
+        }
         setSubmitOtpError(errorData.error ?? 'Incorrect OTP. Please enter the correct code.');
       }
     } catch {
@@ -2580,6 +2625,32 @@ export default function NewKYCPage() {
   }
 
   /* ── D: OTP verification screen (post-submit) ── */
+  /* Programme T&C: "Read the Terms & Conditions <label> (PDF)" + fallback link + error (only when a document exists). */
+  const renderTermsRead = () => programTerms && (
+    <div className="pl-8 -mt-1 space-y-1">
+      <button
+        type="button"
+        data-testid="consent-terms-open"
+        onClick={() => void openTerms.open()}
+        disabled={openTerms.opening}
+        className="text-sm text-[var(--brand-primary)] font-semibold underline underline-offset-2 disabled:opacity-60"
+      >
+        {openTerms.opening ? 'Opening the Terms & Conditions…' : `Read the Terms & Conditions ${programTerms.versionLabel} (PDF)`}
+      </button>
+      {openTerms.fallbackUrl && (
+        <p className="text-xs text-gray-600">
+          Your browser did not open a new tab.{' '}
+          <a data-testid="consent-terms-fallback" href={openTerms.fallbackUrl} target="_blank" rel="noopener noreferrer" className="text-[var(--brand-primary)] font-semibold underline">
+            Open the PDF
+          </a>
+        </p>
+      )}
+      {openTerms.error && (
+        <p role="alert" data-testid="consent-terms-error" className="text-xs text-red-600">{openTerms.error}</p>
+      )}
+    </div>
+  );
+
   if (step === 'otp') {
     return (
       <div className="space-y-5 fade-in">
@@ -2609,6 +2680,24 @@ export default function NewKYCPage() {
               </div>
             </div>
 
+            {/* Programme T&C changed after the owner agreed (re-read / 409): open + agree again before Verify. */}
+            {termsNotice && (
+              <div data-testid="otp-terms-reagree" className="space-y-2 rounded-xl border border-amber-200 bg-amber-50 p-3">
+                <p role="status" className="text-xs font-medium text-amber-800">{termsNotice}</p>
+                {renderTermsRead()}
+                <label className="flex items-start gap-2 text-sm text-gray-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    data-testid="otp-terms-agree"
+                    className="mt-0.5 h-4 w-4"
+                    checked={agreedToTerms}
+                    onChange={(e) => setAgreedToTerms(e.target.checked)}
+                  />
+                  <span>I agree to the Terms and Conditions of the Programme</span>
+                </label>
+              </div>
+            )}
+
             {/* OTP input */}
             <div className="space-y-3">
               <label className={labelCls}>Enter 6-digit OTP *</label>
@@ -2626,7 +2715,7 @@ export default function NewKYCPage() {
                   variant="primary"
                   className="shrink-0 px-5"
                   loading={submitOtpVerifying}
-                  disabled={submitOtp.length !== 6}
+                  disabled={submitOtp.length !== 6 || termsNotice !== null}
                   onClick={handleVerifySubmitOtp}
                 >
                   Verify
@@ -3951,7 +4040,10 @@ export default function NewKYCPage() {
 
               {/* KYC-H4: real, accessible checkbox controls. The WHOLE row is the tap target
                   and toggles via click / Space / Enter; screen readers announce role + state.
-                  A nested "Terms and Conditions" button stops propagation so it doesn't toggle. */}
+                  A nested "Terms and Conditions" button stops propagation so it doesn't toggle.
+                  Programme T&C (2026-12-14): a tenant WITHOUT an uploaded document renders exactly as before. WITH one,
+                  the label text is unchanged (no nested control) and a separate "Read the Terms & Conditions (PDF)"
+                  button sits right below the row (a11y: no interactive element inside role="checkbox"). */}
               <div
                 role="checkbox"
                 aria-checked={agreedToTerms}
@@ -3970,11 +4062,21 @@ export default function NewKYCPage() {
                 </div>
                 <span id="consent-terms-label" className="text-sm text-gray-700 leading-snug">
                   I agree to the{' '}
-                  <button type="button" className="text-[var(--brand-primary)] font-semibold hover:underline" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
-                    Terms and Conditions of the Programme
-                  </button>
+                  {programTerms ? (
+                    <span className="text-[var(--brand-primary)] font-semibold">Terms and Conditions of the Programme</span>
+                  ) : (
+                    <button type="button" className="text-[var(--brand-primary)] font-semibold hover:underline" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
+                      Terms and Conditions of the Programme
+                    </button>
+                  )}
                 </span>
               </div>
+              {termsNotice && (
+                <p role="status" data-testid="consent-terms-notice" className="text-xs font-medium text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                  {termsNotice}
+                </p>
+              )}
+              {programTerms && renderTermsRead()}
 
               <div
                 role="checkbox"

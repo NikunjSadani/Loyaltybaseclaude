@@ -220,6 +220,7 @@ import {
   nextStatusAfterFirstApprove,
   statusForApproverCode,
 } from './kyc-approval.helper';
+import { assertDisplayedTermsCurrent, currentProgramTerms, programTermsConsentText } from '../program-terms/program-terms.service';
 import {
   descendantSalesUserIds,
   firstActiveApproverId,
@@ -5663,6 +5664,12 @@ export class KycService {
     const mobile = this.consentOwnerPhone(submission);
     if (!mobile || mobile !== this.phoneLast10(dto.mobile)) throw new UnauthorizedOtp('OTP not found or expired');
 
+    // Programme T&C (2026-12-14): the page sends the id of the terms document it OFFERED (none when no link was offered).
+    // It must be the tenant's CURRENT document, else 409 "terms were updated" — checked (and the row read) BEFORE the
+    // OTP is claimed, so a refusal or a DB blip here never burns the OTP. No document + nothing shown → unchanged.
+    const programTerms = await currentProgramTerms(this.prisma, user.clientId);
+    assertDisplayedTermsCurrent(programTerms, dto.programTermsId);
+
     const otpRecord = await this.prisma.otpCode.findFirst({
       where: {
         phone: mobile,
@@ -5715,13 +5722,18 @@ export class KycService {
     // write a second ConsentRecord (each has its own OTP cycle so this is valid
     // auditable proof). The schema allows multiple records per submission (no
     // unique constraint on kycSubmissionId alone).
+    // Programme T&C (2026-12-14): when the tenant has an uploaded terms PDF, the evidence cites the document that was
+    // current and OFFERED on the consent page (its id was sent and matched above: version label + document id +
+    // sha256) — not proof the owner opened it. No document → byte-identical.
     await this.prisma.consentRecord.create({
       data: {
         userId: user.sub,
         kycSubmissionId: submissionId,
         consentType: 'KYC_TERMS',
-        consentText: `KYC Terms & Conditions v${process.env.KYC_TERMS_VERSION ?? '1.0'}`,
-        version: process.env.KYC_TERMS_VERSION ?? '1.0',
+        consentText: programTerms
+          ? programTermsConsentText(programTerms)
+          : `KYC Terms & Conditions v${process.env.KYC_TERMS_VERSION ?? '1.0'}`,
+        version: programTerms ? programTerms.versionLabel : process.env.KYC_TERMS_VERSION ?? '1.0',
         consentedAt: verifiedAt,
         // ipAddress / deviceInfo: not available on this path — left null (DPDP §3.2)
       },

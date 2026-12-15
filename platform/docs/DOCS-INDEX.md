@@ -72,6 +72,7 @@ traps, how to deploy and verify. Working agreements: root [`CLAUDE.md`](../../CL
 | [`plans/REQUEST-VOLUME.md`](plans/REQUEST-VOLUME.md) | Edge request volume after the 2026-11-20 Cloudflare Workers cap outage: evidence, fix plan, trade-offs, status |
 | [`plans/SUPPORT-TICKETS.md`](plans/SUPPORT-TICKETS.md) | Support tickets: assign / escalate, client remarks email, raised-by / outlet, rollback trap |
 | [`plans/LOCATION-GATE.md`](plans/LOCATION-GATE.md) | Location gate (`requireLocation`) + Location Report |
+| [`plans/PROGRAM-TERMS.md`](plans/PROGRAM-TERMS.md) | Programme T&C PDF per tenant — Gifsy upload, KYC consent + partner profile link, consent version evidence |
 | [`plans/HELP-VIDEOS.md`](plans/HELP-VIDEOS.md) | Help & videos per tenant (`helpVideos`) — design + seed content (incl. the two "Allow camera access" guides, entries 3 / 3b, used by the camera-blocked guide) |
 | [`plans/FOCUS-FROM-TARGETS-DESIGN.md`](plans/FOCUS-FROM-TARGETS-DESIGN.md) | Per-outlet focus products read from the target file |
 | [`plans/MIGRATIONS.md`](plans/MIGRATIONS.md) | How schema migrations run on dev / staging / prod |

@@ -570,6 +570,7 @@ describe('GET /help/media (HTTP, Range)', () => {
     expect(res.headers['accept-ranges']).toBe('bytes');
     expect(res.headers['cache-control']).toMatch(/no-store/);
     expect(res.headers['x-content-type-options']).toBe('nosniff');
+    expect(res.headers['content-disposition']).toBe('inline'); // help media unchanged (no filename)
     expect((res.body as Buffer).toString()).toBe('0123456789');
   });
 

@@ -123,6 +123,8 @@ const mockPrisma = {
   payoutTransaction: { findMany: jest.fn().mockResolvedValue([]), findFirst: jest.fn() },
   creditPayoutEntry: { findMany: jest.fn().mockResolvedValue([]), findFirst: jest.fn() },
   consentRecord: { create: jest.fn() },
+  // consent() cites the tenant's current programme T&C document (none by default → legacy evidence text).
+  programTermsDocument: { findFirst: jest.fn().mockResolvedValue(null) },
   kycVerificationItem: { upsert: jest.fn() },
   // slaMetrics resolves the TWO per-tenant SLA targets (field/gifsy) via findMany; the holiday
   // calendar loader (loadHolidaySet) reads the single national-holidays row via findFirst.
@@ -7379,6 +7381,73 @@ describe('KycService', () => {
           consentedAt: expect.any(Date),
         }),
       });
+    });
+
+    // ── Programme T&C (2026-12-14) ────────────────────────────────────────────
+    it('Programme T&C: no tenant document → legacy evidence (KYC_TERMS_VERSION) byte-identical', async () => {
+      mockPrisma.otpCode.findFirst.mockResolvedValueOnce({ id: 'o1', code: '111111', attempts: 0, maxAttempts: 3 });
+      mockPrisma.otpCode.update.mockResolvedValueOnce({});
+      mockPrisma.programTermsDocument.findFirst.mockResolvedValueOnce(null);
+      mockPrisma.consentRecord.create.mockResolvedValueOnce({ id: 'cr-1' });
+      await service.consent(rep, { submissionId: 's1', mobile: '9000000001', otp: '111111' });
+      const v = process.env.KYC_TERMS_VERSION ?? '1.0';
+      expect(mockPrisma.consentRecord.create.mock.calls[0][0].data).toEqual(expect.objectContaining({
+        consentText: `KYC Terms & Conditions v${v}`,
+        version: v,
+      }));
+    });
+
+    it('Programme T&C: tenant document present → records its version label + document id + sha256 (tenant-scoped lookup)', async () => {
+      mockPrisma.otpCode.findFirst.mockResolvedValueOnce({ id: 'o1', code: '111111', attempts: 0, maxAttempts: 3 });
+      mockPrisma.otpCode.update.mockResolvedValueOnce({});
+      mockPrisma.programTermsDocument.findFirst.mockResolvedValueOnce({
+        id: 'ptd-1', clientId: rep.clientId, versionLabel: 'V2', originalName: 'deoleo-terms.pdf',
+        sha256: 'abc123', fileKey: 'program-terms/x/2026-12/u-deoleo-terms.pdf', sizeBytes: 10,
+        uploadedById: 'g1', uploadedAt: new Date(),
+      });
+      mockPrisma.consentRecord.create.mockResolvedValueOnce({ id: 'cr-1' });
+      await service.consent(rep, { submissionId: 's1', mobile: '9000000001', otp: '111111', programTermsId: 'ptd-1' });
+      expect(mockPrisma.programTermsDocument.findFirst.mock.calls[0][0].where).toEqual({ clientId: rep.clientId });
+      const data = mockPrisma.consentRecord.create.mock.calls[0][0].data;
+      expect(data.consentType).toBe('KYC_TERMS');
+      expect(data.version).toBe('V2');
+      expect(data.consentText).toContain('V2');
+      expect(data.consentText).toContain('ptd-1');
+      expect(data.consentText).toContain('sha256 abc123');
+    });
+
+    it.each([
+      ['the page showed an older document', 'ptd-OLD'],
+      ['the page showed no link but a document exists', undefined],
+      ['the page showed no link (null) but a document exists', null],
+    ])('Programme T&C: %s → 409 "terms were updated", OTP NOT looked up / claimed / consumed, no ConsentRecord', async (_n, shown) => {
+      mockPrisma.programTermsDocument.findFirst.mockResolvedValueOnce({ id: 'ptd-1', versionLabel: 'V2', originalName: 'x.pdf', sha256: 'h' });
+      const err = await service
+        .consent(rep, { submissionId: 's1', mobile: '9000000001', otp: '111111', programTermsId: shown })
+        .catch((e) => e);
+      expect(err).toBeInstanceOf(HttpException);
+      expect(err.getStatus()).toBe(409);
+      expect(err.message).toMatch(/programme terms were updated/i);
+      expect(mockPrisma.otpCode.findFirst).not.toHaveBeenCalled();
+      expect(mockPrisma.$queryRaw).not.toHaveBeenCalled(); // the atomic attempt claim
+      expect(mockPrisma.otpCode.update).not.toHaveBeenCalled();
+      expect(mockPrisma.consentRecord.create).not.toHaveBeenCalled();
+    });
+
+    it('Programme T&C: no document but the page sent an id → 409 (stale page), OTP untouched', async () => {
+      mockPrisma.programTermsDocument.findFirst.mockResolvedValueOnce(null);
+      const err = await service
+        .consent(rep, { submissionId: 's1', mobile: '9000000001', otp: '111111', programTermsId: 'ptd-gone' })
+        .catch((e) => e);
+      expect(err.getStatus()).toBe(409);
+      expect(mockPrisma.otpCode.findFirst).not.toHaveBeenCalled();
+    });
+
+    it('Programme T&C: a DB error reading the terms happens BEFORE the OTP is claimed (the OTP is not burnt)', async () => {
+      mockPrisma.programTermsDocument.findFirst.mockRejectedValueOnce(new Error('db blip'));
+      await expect(service.consent(rep, { submissionId: 's1', mobile: '9000000001', otp: '111111' })).rejects.toThrow('db blip');
+      expect(mockPrisma.otpCode.findFirst).not.toHaveBeenCalled();
+      expect(mockPrisma.$queryRaw).not.toHaveBeenCalled();
     });
 
     it('Task 3.5: does NOT write a ConsentRecord when OTP is wrong (still returns 401)', async () => {

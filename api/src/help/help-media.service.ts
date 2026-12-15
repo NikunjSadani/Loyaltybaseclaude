@@ -15,6 +15,8 @@ import {
   keyFingerprint,
   parseByteRange,
 } from './help.constants';
+import { PROGRAM_TERMS_MAX_BYTES, PROGRAM_TERMS_TOKEN_TYP } from '../program-terms/program-terms.constants';
+import { programTermsDownloadName } from '../program-terms/program-terms.service';
 
 export type HelpMediaKind = 'video' | 'poster';
 
@@ -40,6 +42,8 @@ export interface HelpMediaTarget {
   /** Full object size. */
   size: number;
   range: { start: number; end: number } | null;
+  /** Programme T&C only: header-safe download name for `Content-Disposition: inline; filename="…"`. Help media: unset. */
+  fileName?: string;
 }
 
 export interface HelpMediaStream extends HelpMediaTarget {
@@ -100,6 +104,11 @@ export class HelpMediaService {
     } catch {
       throw deny();
     }
+    // Programme T&C PDF (2026-12-14): the same tokenized route serves ONE tenant's terms document, so the link works
+    // when the access cookie has lapsed / in Safari opened from an iOS home-screen app (no proxy change needed).
+    if ((claims as { typ?: string }).typ === PROGRAM_TERMS_TOKEN_TYP) {
+      return this.inspectProgramTerms(claims as unknown as { sub?: unknown; c?: unknown }, rangeHeader);
+    }
     if (claims.typ !== HELP_MEDIA_TOKEN_TYP) throw deny();
     if (typeof claims.sub !== 'string' || typeof claims.c !== 'string' || typeof claims.h !== 'string') throw deny();
     if (claims.k !== 'video' && claims.k !== 'poster') throw deny();
@@ -130,6 +139,39 @@ export class HelpMediaService {
       size: meta.size,
       length: range ? range.end - range.start + 1 : meta.size,
       range,
+    };
+  }
+
+  /**
+   * Programme T&C token (`typ: programterms`, minted by ProgramTermsService.mintViewUrl): `sub` = document id, `c` =
+   * tenant. The row is re-read with BOTH (a token can never reach another tenant's document); rows are immutable, so
+   * the token keeps serving the exact document it was minted for. Any failure → bare 404, like help media.
+   */
+  private async inspectProgramTerms(
+    claims: { sub?: unknown; c?: unknown },
+    rangeHeader: string | undefined,
+  ): Promise<HelpMediaTarget | { unsatisfiable: true; size: number }> {
+    const deny = () => new NotFoundException();
+    if (typeof claims.sub !== 'string' || typeof claims.c !== 'string') throw deny();
+    const doc = await this.prisma.programTermsDocument.findFirst({
+      where: { id: claims.sub, clientId: claims.c },
+      select: { fileKey: true, versionLabel: true },
+    });
+    if (!doc) throw deny();
+    const client = await this.prisma.client.findFirst({ where: { id: claims.c }, select: { branding: true } });
+    const displayName = (client?.branding as { displayName?: unknown } | null | undefined)?.displayName;
+    const fileName = programTermsDownloadName(typeof displayName === 'string' ? displayName : claims.c, doc.versionLabel);
+    const meta = await this.storage.statObject(doc.fileKey);
+    if (!meta || meta.size <= 0 || meta.size > PROGRAM_TERMS_MAX_BYTES) throw deny();
+    const range = parseByteRange(rangeHeader, meta.size); // PDF viewers load progressively with ranges
+    if (range === 'unsatisfiable') return { unsatisfiable: true, size: meta.size };
+    return {
+      key: doc.fileKey,
+      contentType: 'application/pdf',
+      size: meta.size,
+      length: range ? range.end - range.start + 1 : meta.size,
+      range,
+      fileName,
     };
   }
 

@@ -201,6 +201,11 @@ export class PartnerHelpController {
  * viewer) but limited by HelpMediaLimiter: per token (requests/min + concurrent streams) and a per-IP backstop.
  * HEAD answers the same headers WITHOUT opening the object.
  */
+/** Help media: plain `inline` (unchanged). Programme T&C PDF: `inline; filename="<Client> Terms <label>.pdf"`. */
+function mediaDisposition(target: HelpMediaTarget): string {
+  return target.fileName ? `inline; filename="${target.fileName}"` : 'inline';
+}
+
 @Controller('help')
 export class HelpMediaController {
   constructor(
@@ -228,7 +233,7 @@ export class HelpMediaController {
       throw new HttpException('Range not satisfiable', HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE);
     }
     res.setHeader('Content-Type', target.contentType);
-    res.setHeader('Content-Disposition', 'inline');
+    res.setHeader('Content-Disposition', mediaDisposition(target));
     if (target.range) {
       res.status(206);
       res.setHeader('Content-Range', `bytes ${target.range.start}-${target.range.end}/${target.size}`);
@@ -281,6 +286,6 @@ export class HelpMediaController {
       release();
       throw e;
     }
-    return streamObjectResponse(res, { stream, size: target.length }, { type: target.contentType, disposition: 'inline' });
+    return streamObjectResponse(res, { stream, size: target.length }, { type: target.contentType, disposition: mediaDisposition(target) });
   }
 }

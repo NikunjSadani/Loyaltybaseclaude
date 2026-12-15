@@ -19,6 +19,7 @@ import { BehaviourFlagConfirm } from '@/components/operator/behaviour-flag-confi
 import { ScratchSetupButton } from '@/components/operator/scratch-setup-button';
 import { Modal } from '@/components/ui/modal';
 import { TicketRemarksEmailCard } from '@/components/operator/ticket-remarks-email-card';
+import { ProgramTermsSection } from '@/components/operator/program-terms-section';
 import { FundConsoleSection } from '@/components/operator/fund-console-section';
 import { NotificationTemplatesEditor, UNSAVED_NOTIFICATIONS_MESSAGE } from '@/components/operator/notification-templates-editor';
 import { useUnsavedChangesGuard } from '@/lib/use-unsaved-changes-guard';
@@ -562,6 +563,14 @@ function ClientConfigEditor({ initialConfig }: { initialConfig: ClientConfig }) 
       {isGifsyAdmin && (
         <Section icon={Bell} title="Support tickets" defaultOpen>
           <TicketRemarksEmailCard slug={config.slug} />
+        </Section>
+      )}
+
+      {/* Programme T&C PDF (GIFSY_ADMIN only; API-enforced) — opened from the sales KYC consent + partner profile.
+          Deep link: /gifsy/clients/<slug>#program-terms. */}
+      {isGifsyAdmin && (
+        <Section icon={FileText} title="Programme Terms & Conditions" id="program-terms">
+          <ProgramTermsSection slug={config.slug} clientName={config.branding.displayName} />
         </Section>
       )}
 
