@@ -140,6 +140,11 @@ Scratch tables on production are empty or near-empty, so the index builds are in
 3. Load the employee hierarchy and outlet list from Pladis's filled templates.
 4. Deploy the scratch-card edge worker and set EDGE_SECRET.
 5. Waiting on Pladis: hierarchy file, outlet list, clubs and amounts, terms and conditions, WhatsApp templates (approval takes days — urgent), approver names, logo and colours.
+6. **Added 2026-12-15 (owner decisions):**
+   - On the real campaign, set the outlet ID format to letters + digits: `[A-Za-z0-9]{3,20}` (a new campaign defaults to 5–10 digits).
+   - Set the 4 WhatsApp template names — link + link resend `scratch_link_pladis`, amount revealed `scratched`, approved `approved_scratch_pladis`, credited `credit_scratch_pladis` — and productLabel **"Pladis India"**.
+   - Turn on "Hide the tier from reps and outlets" and "One redemption per outlet per campaign".
+   - Get the OTP and SMS template IDs from Pladis (staging still uses placeholders).
 
 ### 2.8 Evidence that it is ready
 
@@ -219,3 +224,11 @@ different sign-in"; the same save from tab B passes the check. Pladis HO: user c
 **Found on staging + fixed (`8cc43879`, re-verified on staging 2026-12-14 — the notice is on top with the reminder open):** the Bajaj "Notifications are blocked" reminder (z 2147483645) sat on top
 of the notice and greyed it out → the notice now uses the top z-index (2147483647).
 **Rollback:** revert `0b79f3a7` (no migration).
+
+## 7. Also in the next release (scratch module only, on `develop` `456aaf0b`, pushed 2026-12-15)
+
+- **Amount without the ₹ sign in messages** (`3f656b0c`) — new template word `amountNumber`, for WhatsApp templates whose text already prints "₹". No database change.
+- **One redemption per outlet per campaign** (`2fa0d563`) — a per-client switch, set by Gifsy, OFF for every client until turned on; when on, an outlet (by ID, or name + beat) can be redeemed only once per campaign, and rejected redemptions still count. No database change.
+- **Gifsy admin can edit or delete an unpaid redemption** (`766ad387`) — fix a wrong mobile or outlet, or delete the redemption so its cards go back to the rep; refused once any of its cards is in a payment file. One additive migration: `20261215100000_scratch_redemption_delete_edit`. Also fixes a pre-existing race where two identical scratch taps on the outlet page could clash.
+- **Checks after the release:** the migrate job applied `20261215100000_scratch_redemption_delete_edit`; Deoleo and Bajaj unaffected (scratch is off for them).
+- **Rollback:** redeploy the previous images; leave the migration (additive — the old code ignores it).
