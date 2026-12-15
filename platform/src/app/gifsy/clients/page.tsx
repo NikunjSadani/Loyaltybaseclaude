@@ -22,7 +22,20 @@ interface ClientRow {
 type StatusFilter = 'ALL' | 'ACTIVE' | 'ONBOARDING' | 'INACTIVE';
 
 const display = (c: ClientRow) => c.displayName || c.internalName;
-const featureCount = (c: ClientRow) => Object.values(c.features ?? {}).filter(Boolean).length;
+/**
+ * The five "modules" counted as "x/5" — EXACTLY the keys the console overview counts (api gifsy.service.ts
+ * MODULE_FEATURE_KEYS). The list response also carries other flags (e.g. scratchCards, for the scratch client picker)
+ * that are NOT modules here, so count by key, never by every truthy value.
+ */
+const MODULE_FEATURE_KEYS = [
+  'visibilityInvoiceModule',
+  'kycApprovalFlow',
+  'walletModule',
+  'salesTeamApp',
+  'referralModule',
+] as const;
+const featureCount = (c: Pick<ClientRow, 'features'>) =>
+  MODULE_FEATURE_KEYS.filter((k) => !!c.features?.[k]).length;
 
 export default function GifsyClientsPage() {
   const [clients, setClients] = useState<ClientRow[]>([]);
@@ -173,7 +186,7 @@ export default function GifsyClientsPage() {
                 <td className="px-4 py-3 text-center"><StatusBadge status={s.status} /></td>
                 <td className="px-4 py-3 text-center">
                   <span className="text-xs text-white/60">{featureCount(s)}</span>
-                  <span className="text-xs text-white/25">/5</span>
+                  <span className="text-xs text-white/25">/{MODULE_FEATURE_KEYS.length}</span>
                 </td>
                 <td className="px-4 py-3 text-white/40 text-xs">
                   {s.onboardedAt ? new Date(s.onboardedAt).toISOString().slice(0, 10) : '—'}

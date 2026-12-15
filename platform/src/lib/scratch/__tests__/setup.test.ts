@@ -1,7 +1,7 @@
 // @vitest-environment node
 /// <reference types="vitest/globals" />
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { istDateOf, problemsOf, scratchSetupApi } from '../setup';
+import { SCRATCH_TEMPLATE_TOKENS, istDateOf, problemsOf, scratchSetupApi } from '../setup';
 
 function reply(status: number, body: unknown) {
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -15,6 +15,22 @@ describe('lib/scratch/setup', () => {
     expect(problemsOf({ ok: false, message: 'x', details: { problems: ['a', 'b'] } })).toEqual(['a', 'b']);
     expect(problemsOf({ ok: false, message: 'only' })).toEqual(['only']);
     expect(problemsOf({ ok: true, data: 1 })).toEqual([]);
+  });
+
+  it('template variable list matches the API (api/src/scratch/scratch.types.ts) — incl. amountNumber, totalAmount kept', () => {
+    expect([...SCRATCH_TEMPLATE_TOKENS]).toEqual([
+      'outletName',
+      'outletCode',
+      'campaignName',
+      'productLabel',
+      'club',
+      'cardCount',
+      'ref',
+      'endDate',
+      'totalAmount',
+      'amountNumber',
+      'link',
+    ]);
   });
 
   it('istDateOf gives the IST calendar day', () => {

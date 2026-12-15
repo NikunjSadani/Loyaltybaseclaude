@@ -52,3 +52,18 @@ export function toPaiseBigInt(paise: number): bigint {
 export function formatINR(paise: number | bigint): string {
   return `₹${(Number(paise) / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`;
 }
+
+/**
+ * The same amount as {@link formatINR} but WITHOUT the ₹ sign — for message templates that already write "₹" before
+ * the variable (e.g. "Amount ₹{{1}} has been credited…"). Indian digit grouping; no decimals for a whole-rupee
+ * amount, otherwise exactly 2.
+ *
+ * @example formatAmountNumber(25000) → '250'
+ * @example formatAmountNumber(25050n) → '250.50'
+ * @example formatAmountNumber(12500000) → '1,25,000'
+ */
+export function formatAmountNumber(paise: number | bigint): string {
+  const n = Number(paise);
+  const digits = n % 100 === 0 ? 0 : 2;
+  return (n / 100).toLocaleString('en-IN', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}

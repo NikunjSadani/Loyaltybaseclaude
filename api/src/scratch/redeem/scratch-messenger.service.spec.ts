@@ -175,6 +175,87 @@ describe('ScratchMessengerService', () => {
     expect(o.error).toMatch(/hidden until the outlet scratches/);
   });
 
+  describe('amountNumber — the same amount without the ₹ sign (Pladis "Amount ₹{{1}}" templates)', () => {
+    it('is refused in a link message exactly like totalAmount (WhatsApp link, link-resend and SMS), nothing sent', async () => {
+      const wa = { ...settings, whatsapp: { ...settings.whatsapp, link: { templateName: 'x', bodyVars: ['amountNumber', 'link'] } } };
+      const t1 = setup({ red: { campaign: { name: 'P', endsAt: new Date(), settings: wa } } });
+      const [o1] = await t1.svc.sendLinkMessages(['m1'], LINK);
+      expect(o1).toMatchObject({ status: 'FAILED' });
+      expect(o1.error).toMatch(/hidden until the outlet scratches/);
+      expect(t1.notifications.sendTrackedWhatsappTemplate).not.toHaveBeenCalled();
+
+      const resend = { ...settings, whatsapp: { ...settings.whatsapp, linkResend: { templateName: 'x', bodyVars: ['link', 'amountNumber'] } } };
+      const t2 = setup({ msg: { kind: 'LINK_RESEND' }, red: { campaign: { name: 'P', endsAt: new Date(), settings: resend } } });
+      const [o2] = await t2.svc.sendLinkMessages(['m1'], LINK);
+      expect(o2.status).toBe('FAILED');
+      expect(o2.error).toMatch(/hidden until the outlet scratches/);
+
+      const sms = { ...settings, sms: { link: { ...settings.sms.link, vars: { var1: 'link', var2: 'amountNumber' } } } };
+      const t3 = setup({ msg: { channel: 'SMS' }, red: { campaign: { name: 'P', endsAt: new Date(), settings: sms } } });
+      const [o3] = await t3.svc.sendLinkMessages(['m1'], LINK);
+      expect(o3.status).toBe('FAILED');
+      expect(o3.error).toMatch(/hidden until the outlet scratches/);
+      expect(t3.msg91.sendSms).not.toHaveBeenCalled();
+    });
+
+    it('amount-revealed: whole total ⇒ no decimals, no ₹ (totalAmount alongside is unchanged)', async () => {
+      const s = { ...settings, whatsapp: { ...settings.whatsapp, amountRevealed: { templateName: 'sc_amount', bodyVars: ['amountNumber', 'totalAmount'] } } };
+      const t = setup({
+        msg: { kind: 'AMOUNT_REVEALED', bodyVarsRef: { kind: 'amountRevealed' } },
+        red: {
+          campaign: { name: 'Pilot', endsAt: new Date(), settings: s },
+          cards: [
+            { amountPaise: 2500000n, approvalStatus: 'PENDING', payoutStatus: 'NONE' },
+            { amountPaise: 10000000n, approvalStatus: 'PENDING', payoutStatus: 'NONE' },
+          ],
+        },
+      });
+      const [o] = await t.svc.sendQueuedMessages(['m1']);
+      expect(o.status).toBe('SENT');
+      expect(t.notifications.sendTrackedWhatsappTemplate).toHaveBeenCalledWith(
+        expect.objectContaining({ templateName: 'sc_amount', bodyValues: ['1,25,000', '₹1,25,000.00'] }),
+      );
+    });
+
+    it('approved: the APPROVED total only, 2 decimals when not whole', async () => {
+      const s = { ...settings, whatsapp: { ...settings.whatsapp, approved: { templateName: 'sc_ok', bodyVars: ['ref', 'amountNumber'] } } };
+      const t = setup({
+        msg: { kind: 'APPROVED', bodyVarsRef: { kind: 'approved' } },
+        red: {
+          campaign: { name: 'Pilot', endsAt: new Date(), settings: s },
+          cards: [
+            { amountPaise: 25050n, approvalStatus: 'APPROVED', payoutStatus: 'NONE' },
+            { amountPaise: 5000n, approvalStatus: 'REJECTED', payoutStatus: 'NONE' },
+          ],
+        },
+      });
+      const [o] = await t.svc.sendQueuedMessages(['m1']);
+      expect(o.status).toBe('SENT');
+      expect(t.notifications.sendTrackedWhatsappTemplate).toHaveBeenCalledWith(
+        expect.objectContaining({ templateName: 'sc_ok', bodyValues: ['SC-PL25-000001', '250.50'] }),
+      );
+    });
+
+    it('credited (Pladis credit_scratch_pladis "Amount ₹{{1}} … Reference ID: {{2}}"): the PAID total, never "₹₹"', async () => {
+      const s = { ...settings, whatsapp: { ...settings.whatsapp, credited: { templateName: 'credit_scratch_pladis', bodyVars: ['amountNumber', 'ref'] } } };
+      const t = setup({
+        msg: { kind: 'CREDITED', bodyVarsRef: { kind: 'credited' } },
+        red: {
+          campaign: { name: 'Pilot', endsAt: new Date(), settings: s },
+          cards: [
+            { amountPaise: 25000n, approvalStatus: 'APPROVED', payoutStatus: 'PAID' },
+            { amountPaise: 2000n, approvalStatus: 'APPROVED', payoutStatus: 'FAILED' },
+          ],
+        },
+      });
+      const [o] = await t.svc.sendQueuedMessages(['m1']);
+      expect(o.status).toBe('SENT');
+      expect(t.notifications.sendTrackedWhatsappTemplate).toHaveBeenCalledWith(
+        expect.objectContaining({ templateName: 'credit_scratch_pladis', bodyValues: ['250', 'SC-PL25-000001'] }),
+      );
+    });
+  });
+
   it('"Hide the tier" ON: a template with the club variable is FAILED with the reason — the tier is never sent; OFF sends it', async () => {
     const s = { ...settings, whatsapp: { ...settings.whatsapp, link: { templateName: 'x', bodyVars: ['club', 'link'] } } };
     const on = setup({ features: { scratchCards: true, scratchHideTier: true }, red: { campaign: { name: 'P', endsAt: new Date(), settings: s } } });

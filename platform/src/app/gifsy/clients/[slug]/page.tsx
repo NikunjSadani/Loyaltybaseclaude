@@ -16,6 +16,7 @@ import { getToken } from '@/lib/auth-client';
 import { useCanManageHelpVideos } from '@/lib/help-videos-access';
 import { useIsGifsyAdmin } from '@/lib/use-is-gifsy-admin';
 import { BehaviourFlagConfirm } from '@/components/operator/behaviour-flag-confirm';
+import { ScratchSetupButton } from '@/components/operator/scratch-setup-button';
 import { Modal } from '@/components/ui/modal';
 import { TicketRemarksEmailCard } from '@/components/operator/ticket-remarks-email-card';
 import { ProgramTermsSection } from '@/components/operator/program-terms-section';
@@ -455,8 +456,8 @@ function ClientConfigEditor({ initialConfig }: { initialConfig: ClientConfig }) 
   return (
     <div className="space-y-6">
       {/* Breadcrumb + header */}
-      <div className="flex items-start justify-between gap-4">
-        <div>
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div className="min-w-0">
           <Link
             href="/gifsy/clients"
             className="inline-flex items-center gap-1 text-xs text-white/40 hover:text-white/70 transition-colors mb-2"
@@ -496,7 +497,14 @@ function ClientConfigEditor({ initialConfig }: { initialConfig: ClientConfig }) 
         </div>
 
         {/* Status pill + saved indicator */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center justify-end gap-2 min-w-0">
+          {/* Straight into this client's scratch-card setup (switches in like "Work in brand"). Only while the module is
+              on, and only for GIFSY_ADMIN — /scratch does not admit GIFSY_STAFF (PORTAL_ROLES.scratch), so a staff
+              user would be switched in and then bounced back to /gifsy still assumed. Blocked while the page holds
+              unsaved edits that arm the leave-page prompt (the switch would happen before that prompt). */}
+          {isGifsyAdmin && config.features.scratchCards === true && (
+            <ScratchSetupButton slug={config.slug} hasUnsavedChanges={notificationsDirty || trackerDirty} />
+          )}
           {canManageHelpVideos && (
             <Link
               href={`/gifsy/clients/${encodeURIComponent(config.slug)}/help-videos`}

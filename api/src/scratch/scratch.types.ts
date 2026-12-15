@@ -54,8 +54,13 @@ export const SCRATCH_TEMPLATE_TOKENS = [
   'ref',
   'endDate',
   'totalAmount',
+  // The same amount as `totalAmount` without the ₹ sign ("1,250" / "250.50") — for a template that already writes
+  // "₹{{n}}". Same rules as `totalAmount`: secret until revealed, so never in the link messages (D1′).
+  'amountNumber',
   'link',
 ] as const;
+/** Tokens that carry the redemption amount — refused in the link / link-resend messages (D1′, amount secret). */
+export const SCRATCH_AMOUNT_TOKENS: readonly ScratchTemplateToken[] = ['totalAmount', 'amountNumber'];
 export type ScratchTemplateToken = (typeof SCRATCH_TEMPLATE_TOKENS)[number];
 
 /** WhatsApp template kinds kept in campaign settings (D20). */

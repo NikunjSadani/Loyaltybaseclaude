@@ -253,22 +253,33 @@ function readCookie(cookieHeader: string | null, name: string): string | undefin
  * the banner can never desync from the active session (the AF-6 replacement for the
  * old client-side token-decode self-heal).
  */
-export async function getAssumedContext(): Promise<{ brandName: string | null }> {
+/**
+ * `session` (additive — existing callers read only `brandName`) says WHY: `assumed` (token verified, assumed — even if
+ * the brand's display name is empty), `unassumed-gifsy` (token verified, a GIFSY_ADMIN / GIFSY_STAFF NOT assumed —
+ * the only positive "no client chosen" answer), `not-gifsy` (verified, any other role), `none` (no token cookie) or
+ * `invalid` (token did not verify — expired, bad signature). Only `unassumed-gifsy` may drive the scratch client picker.
+ */
+export type AssumedSessionState = 'assumed' | 'unassumed-gifsy' | 'not-gifsy' | 'none' | 'invalid';
+
+export async function getAssumedContext(): Promise<{ brandName: string | null; session?: AssumedSessionState }> {
   const cookieStore = await cookies();
   const token = cookieStore.get('token')?.value;
-  if (!token) return { brandName: null };
+  if (!token) return { brandName: null, session: 'none' };
   try {
     const secret = new TextEncoder().encode(process.env.JWT_SECRET ?? '');
     const { payload } = await jwtVerify(token, secret);
-    if (payload.assumed !== true) return { brandName: null };
+    if (payload.assumed !== true) {
+      const gifsy = payload.role === 'GIFSY_ADMIN' || payload.role === 'GIFSY_STAFF';
+      return { brandName: null, session: gifsy ? 'unassumed-gifsy' : 'not-gifsy' };
+    }
     const clientId = (payload.clientId as string) ?? '';
     // §A-DOMAIN Phase 2: DB-aware display name (non-blocking cache warm; resolveClientConfig
     // overlays any non-empty DB branding over the registry, falling back to it).
     void refreshIfStale();
     const cfg = resolveClientConfig(clientId);
-    return { brandName: cfg?.branding.displayName ?? clientId ?? null };
+    return { brandName: cfg?.branding.displayName ?? clientId ?? null, session: 'assumed' };
   } catch {
-    return { brandName: null };
+    return { brandName: null, session: 'invalid' };
   }
 }
 
