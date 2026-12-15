@@ -25,9 +25,11 @@ import { BroadcastDto } from './dto/scheme-notify.dto';
  *
  * Shares the `schemes` base path with SchemesController (Nest registers routes
  * across controllers; the paths here are distinct sub-paths, no collision):
- *   - broadcast/broadcasts/report        → GIFSY_ADMIN only (D2/D29). RolesGuard
+ *   - broadcast/broadcasts               → GIFSY_ADMIN only (D2/D29). RolesGuard
  *                                           is always-on, independent of the RBAC
- *                                           master flag.
+ *                                           master flag (no @RequirePermission → staff 403).
+ *   - report                             → GIFSY_ADMIN, or GIFSY_STAFF holding
+ *                                           schemes:read (RBAC Option-X), tenant-pinned.
  *   - report/tenant + enrollments/export → tenant admin read-only (D26/D30),
  *                                           permission-gated (schemes:read/export).
  * All service methods tenant-scope by the caller's clientId.
@@ -107,9 +109,15 @@ export class SchemeReportController {
 
   // ── Reports (D26) ─────────────────────────────────────────────────────────
 
-  /** GET /v1/schemes/:id/report — full Gifsy admin report. */
+  /**
+   * GET /v1/schemes/:id/report — full Gifsy admin report.
+   * RBAC Option-X: @RequirePermission lets RolesGuard admit a GIFSY_STAFF holding `schemes:read` (PermissionGuard then
+   * enforces it, fail-closed). Scoping is the service's platformWide-aware lookup: a staff is never platform-wide, so
+   * an ASSUMED staff reads only the assumed tenant's schemes and an UN-assumed staff (home clientId 'gifsy') gets 404.
+   */
   @Get(':id/report')
   @Roles('GIFSY_ADMIN')
+  @RequirePermission('schemes:read')
   gifsyReport(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
     return this.reports.gifsyReport(user, id);
   }
