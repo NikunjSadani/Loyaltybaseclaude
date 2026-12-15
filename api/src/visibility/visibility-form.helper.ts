@@ -310,12 +310,16 @@ export function evaluateClause(
   const { fieldId, op, value: condValue } = clause;
   const raw = submittedValues[fieldId];
   const rawStr = raw !== null && raw !== undefined ? String(raw) : '';
+  // `is` / `is not` on the Programme (outlet) source compare NORMALISED (programme names vary in case/spacing
+  // across uploads). Only this NEW source — every other source keeps its original exact match (saved forms,
+  // incl. `__subProgram__` clauses, keep their meaning). Mirrored by the platform evaluateClause.
+  const normEq = fieldId === '__program__';
 
   switch (op) {
     case 'eq':
-      return rawStr === condValue;
+      return normEq ? normaliseClauseValue(rawStr) === normaliseClauseValue(condValue) : rawStr === condValue;
     case 'neq':
-      return rawStr !== condValue;
+      return normEq ? normaliseClauseValue(rawStr) !== normaliseClauseValue(condValue) : rawStr !== condValue;
     case 'gt': {
       const n = Number(rawStr);
       const cv = Number(condValue);
@@ -330,10 +334,17 @@ export function evaluateClause(
       return rawStr.includes(condValue);
     case 'in': {
       // "is one of" — normalised (trim / collapse spaces / case-insensitive); a blank source never matches.
-      // Mirrored byte-for-byte by the platform evaluateClause (the phone decides the same photo).
-      const key = normaliseClauseValue(rawStr);
-      if (key === '' || !Array.isArray(clause.values)) return false;
-      return clause.values.some((v) => typeof v === 'string' && normaliseClauseValue(v) === key);
+      // An ARRAY source (a MULTI_SELECT answer) matches when ANY selected element is listed. Mirrored
+      // byte-for-byte by the platform evaluateClause (the phone decides the same photo).
+      if (!Array.isArray(clause.values)) return false;
+      const listed = new Set(
+        clause.values.filter((v): v is string => typeof v === 'string').map(normaliseClauseValue).filter((k) => k !== ''),
+      );
+      const candidates = Array.isArray(raw) ? raw : [raw];
+      return candidates.some((el) => {
+        const key = el !== null && el !== undefined ? normaliseClauseValue(String(el)) : '';
+        return key !== '' && listed.has(key);
+      });
     }
     default:
       return false;
@@ -594,12 +605,13 @@ export interface RecaptureMissingFields {
   fields: RecaptureMissingField[];
   /**
    * The FIXED values the listed fields' visibleWhen / requiredWhen clauses key on (fields the re-capture cannot change
-   * — earlier answers), as the EXACT string evaluateClause compares (`String(raw)`; absent → ''), so the phone and the
-   * server evaluate the same clause identically. Only a photo / location value is never sent: it becomes a non-empty
+   * — earlier answers), as the EXACT value evaluateClause compares (`String(raw)`; absent → ''; a MULTI_SELECT array
+   * stays an ARRAY of strings — `String(array)` is identical for the string ops, and `in` keeps its any-element match),
+   * so the phone and the server evaluate the same clause identically. Only a photo / location value is never sent: it becomes a non-empty
    * placeholder (present) or '' (absent). Outlet-context ids and the listed / flagged fields are NOT here — the phone
    * has those live.
    */
-  clauseValues: Record<string, string>;
+  clauseValues: Record<string, string | string[]>;
 }
 
 const PRESENT_PLACEHOLDER = '[present]';
@@ -675,7 +687,7 @@ export function recaptureMissingFields(
   const listedIds = new Set(listed.map((c) => c.f.id));
   const live = new Set<string>([...listedIds, ...flagged, ...(OUTLET_CONTEXT_FIELD_IDS as readonly string[])]);
   const typeOf = new Map(fields.map((f) => [f.id, f.type]));
-  const clauseValues: Record<string, string> = {};
+  const clauseValues: Record<string, string | string[]> = {};
   for (const { f } of listed) {
     for (const clause of [f.visibleWhen, f.requiredWhen]) {
       if (!clause || live.has(clause.fieldId)) continue;
@@ -686,7 +698,11 @@ export function recaptureMissingFields(
           ? ''
           : t === 'CAMERA' || t === 'GPS_POINT'
             ? PRESENT_PLACEHOLDER
-            : String(raw); // exactly what evaluateClause compares (a multi-select array → "a,b")
+            : Array.isArray(raw)
+              // A multi-select answer stays an array (element-wise String, null → '' exactly as String(array)
+              // renders it): String(this) === String(raw) for the string ops, and `in` keeps any-element semantics.
+              ? raw.map((el) => (el === null || el === undefined ? '' : String(el)))
+              : String(raw); // exactly what evaluateClause compares
     }
   }
   return {

@@ -381,6 +381,26 @@ describe('visibility report export (visibility-captures)', () => {
     expect(rowOf('A004')('Status')).toBe('Rejected');
   });
 
+  it('"Not applicable" follows the guide rule (visible AND required): Photo 2 `requiredWhen __subProgram__ in [Privilege, TOT]`', async () => {
+    const form = {
+      captureGpsOnSubmit: false,
+      fields: [
+        { id: 'w1', type: 'CAMERA', label: 'Window 1', required: true, order: 1 },
+        { id: 'w2', type: 'CAMERA', label: 'Window 2', required: false, order: 2,
+          requiredWhen: { fieldId: '__subProgram__', op: 'in', value: '', values: ['Privilege', 'TOT'] } },
+      ],
+    };
+    const db = baseDb();
+    db.versions = [{ clientId: T, version: 3, formSchema: form }];
+    db.currentForm = form;
+    db.outlets = db.outlets.map((o) => (o.id === 'o4' ? { ...o, programCategory: 'tot' } : o));
+    const { rowOf } = await run(db);
+    // Elite outlet, no Photo 2: visible but NOT required here → not applicable (was a bare blank before).
+    expect(rowOf('A001')('Window 2 – Decision')).toBe('Not applicable');
+    // TOT outlet (case-insensitive `in`), no Photo 2: required here → a real gap, left blank.
+    expect(rowOf('A004')('Window 2 – Decision')).toBe('');
+  });
+
   it('a re-take / rejection left when the window CLOSED reads "Not approved — window closed" (and is counted on About)', async () => {
     const { rowOf, sheet } = await run(baseDb(), { month: '2026-11' }, new Date('2026-12-02T06:00:00Z'));
     expect(rowOf('A002')('Status')).toBe('Not approved — window closed');

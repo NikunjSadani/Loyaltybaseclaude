@@ -465,12 +465,13 @@ export type VisibilityRecaptureReason = 'ADDED' | 'UNANSWERED' | 'INVALID';
 /**
  * Partial re-capture: the fields a sent-back capture must (or, for an optional ADDED field, may) answer now. `fields`
  * are in form order. `clauseValues` = the fixed earlier answers the listed fields' visibleWhen / requiredWhen clauses
- * key on (already the exact string the server compares), merged under the live values so show/hide + the required
- * marker match the server.
+ * key on (already the exact value the server compares — a string, or a string ARRAY for a multi-select answer so
+ * "is one of" keeps its any-element match), merged under the live values so show/hide + the required marker match
+ * the server.
  */
 export interface VisibilityRecaptureMissing {
   fields: Array<{ fieldId: string; reason: VisibilityRecaptureReason }>;
-  clauseValues: Record<string, string>;
+  clauseValues: Record<string, string | string[]>;
 }
 
 /** One photo flagged for re-take on a CHANGES_REQUESTED capture — resolved by the backend (display only). */
@@ -1115,11 +1116,14 @@ export interface VisibilityCaptureDetail extends VisibilityCapture {
 export function evaluateClause(clause: VisibleWhen, values: Record<string, unknown>): boolean {
   const raw = values[clause.fieldId];
   const rawStr = raw !== null && raw !== undefined ? String(raw) : '';
+  // `is` / `is not` on the NEW Programme (outlet) source compare normalised; every other source stays exact
+  // (saved forms keep their meaning). Mirrors the api evaluateClause.
+  const normEq = clause.fieldId === '__program__';
   switch (clause.op) {
     case 'eq':
-      return rawStr === clause.value;
+      return normEq ? normaliseClauseValue(rawStr) === normaliseClauseValue(clause.value) : rawStr === clause.value;
     case 'neq':
-      return rawStr !== clause.value;
+      return normEq ? normaliseClauseValue(rawStr) !== normaliseClauseValue(clause.value) : rawStr !== clause.value;
     case 'gt': {
       const n = Number(rawStr);
       const cv = Number(clause.value);
@@ -1134,10 +1138,17 @@ export function evaluateClause(clause: VisibleWhen, values: Record<string, unkno
       return rawStr.includes(clause.value);
     case 'in': {
       // "is one of" — normalised (trim / collapse spaces / case-insensitive); a blank source never matches.
-      // Mirrors the api evaluateClause byte-for-byte.
-      const key = normaliseClauseValue(rawStr);
-      if (key === '' || !Array.isArray(clause.values)) return false;
-      return clause.values.some((v) => typeof v === 'string' && normaliseClauseValue(v) === key);
+      // An ARRAY source (a MULTI_SELECT answer) matches when ANY selected element is listed. Mirrors the api
+      // evaluateClause byte-for-byte.
+      if (!Array.isArray(clause.values)) return false;
+      const listed = new Set(
+        clause.values.filter((v): v is string => typeof v === 'string').map(normaliseClauseValue).filter((k) => k !== ''),
+      );
+      const candidates = Array.isArray(raw) ? raw : [raw];
+      return candidates.some((el) => {
+        const key = el !== null && el !== undefined ? normaliseClauseValue(String(el)) : '';
+        return key !== '' && listed.has(key);
+      });
     }
     default:
       return false;

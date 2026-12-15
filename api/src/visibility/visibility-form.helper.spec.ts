@@ -134,8 +134,10 @@ describe('recaptureMissingFields (partial re-capture — fields the earlier capt
     const p = { ...prior, brands: ['Almond', 'Rose'] };
     const res = recaptureMissingFields(schema, p, reviews, cs);
     expect(res.fields).toEqual([{ fieldId: 'roseCount', reason: 'ADDED' }]);
-    expect(res.clauseValues).toEqual({ brands: 'Almond,Rose' });
-    // The phone's evaluation on the sent string === the server's on the stored array.
+    // Sent as an ARRAY (2026-12-15, so `in` keeps any-element semantics); String(it) === 'Almond,Rose' as before.
+    expect(res.clauseValues).toEqual({ brands: ['Almond', 'Rose'] });
+    expect(String(res.clauseValues.brands)).toBe('Almond,Rose');
+    // The phone's evaluation on the sent value === the server's on the stored array.
     expect(evaluateClause({ fieldId: 'brands', op: 'contains', value: 'Rose' }, res.clauseValues)).toBe(
       evaluateClause({ fieldId: 'brands', op: 'contains', value: 'Rose' }, p),
     );
@@ -426,6 +428,47 @@ describe('"is one of" (op in) — evaluation, validation, Bajaj Photo-2 form', (
 
   it('leaves the existing ops exact (eq is NOT normalised — saved forms keep their meaning)', () => {
     expect(evaluateClause({ fieldId: 'x', op: 'eq', value: 'TOT' }, { x: 'tot' })).toBe(false);
+    expect(evaluateClause({ fieldId: '__subProgram__', op: 'eq', value: 'TOT' }, { __subProgram__: 'tot' })).toBe(false);
+  });
+
+  it('`is` / `is not` on the NEW __program__ source compare normalised', () => {
+    expect(evaluateClause({ fieldId: '__program__', op: 'eq', value: 'TOT' }, { __program__: ' tot ' })).toBe(true);
+    expect(evaluateClause({ fieldId: '__program__', op: 'neq', value: 'TOT' }, { __program__: 'Tot' })).toBe(false);
+    expect(evaluateClause({ fieldId: '__program__', op: 'neq', value: 'TOT' }, { __program__: 'Unnati' })).toBe(true);
+  });
+
+  it('MULTI_SELECT source: `in` matches when ANY selected element is listed (2+ ticked included)', () => {
+    const c = inClause('brands', ['Rose', 'Lily']);
+    expect(evaluateClause(c, { brands: ['Tulip', 'rose'] })).toBe(true);
+    expect(evaluateClause(c, { brands: ['Rose', 'Lily'] })).toBe(true);
+    expect(evaluateClause(c, { brands: ['Tulip', 'Daisy'] })).toBe(false);
+    expect(evaluateClause(c, { brands: [] })).toBe(false);
+    expect(evaluateClause(c, { brands: [null, ''] })).toBe(false);
+  });
+
+  it('partial re-take: a multi-select clause value is carried as an ARRAY so the phone keeps any-element `in`', () => {
+    const captureSchema: VisibilityFormSchema = {
+      captureGpsOnSubmit: false,
+      fields: [
+        { id: 'brands', type: 'MULTI_SELECT', label: 'Brands', required: true, order: 1, options: ['Rose', 'Lily', 'Tulip'] },
+        cameraField({ id: 'p1', order: 2 }),
+      ],
+    };
+    const form: VisibilityFormSchema = {
+      captureGpsOnSubmit: false,
+      fields: [...captureSchema.fields, cameraField({ id: 'p2', order: 3, visibleWhen: inClause('brands', ['Lily']) })],
+    };
+    const prior = { brands: ['Rose', 'Lily'], p1: 'visibility-media/t/a.jpg' };
+    const reviews = { p1: { status: 'REJECTED', reviewedAt: 'x' } as PhotoReviews[string] } as PhotoReviews;
+    const res = recaptureMissingFields(form, prior, reviews, captureSchema);
+    expect(res.fields).toEqual([{ fieldId: 'p2', reason: 'ADDED' }]);
+    expect(res.clauseValues).toEqual({ brands: ['Rose', 'Lily'] });
+    // The phone evaluates against clauseValues exactly as the server did against the stored answer…
+    expect(evaluateClause(inClause('brands', ['Lily']), res.clauseValues)).toBe(true);
+    // …and String(array) is unchanged for the string ops.
+    expect(evaluateClause({ fieldId: 'brands', op: 'contains', value: 'Lily' }, res.clauseValues)).toBe(
+      evaluateClause({ fieldId: 'brands', op: 'contains', value: 'Lily' }, prior),
+    );
   });
 
   // The Bajaj case: Photo 2 visible for sub-programme Privilege OR TOT; a second form keys on the PROGRAMME.

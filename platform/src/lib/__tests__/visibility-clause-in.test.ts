@@ -44,6 +44,25 @@ describe('op `in` — evaluation (parity with the api)', () => {
   it('a malformed clause (no list) is false, never a throw; eq stays exact', () => {
     expect(evaluateClause({ fieldId: 'x', op: 'in', value: 'a' }, { x: 'a' })).toBe(false);
     expect(evaluateClause({ fieldId: 'x', op: 'eq', value: 'TOT' }, { x: 'tot' })).toBe(false);
+    expect(evaluateClause({ fieldId: '__subProgram__', op: 'eq', value: 'TOT' }, { __subProgram__: 'tot' })).toBe(false);
+  });
+
+  it('`is` / `is not` on the NEW __program__ source compare normalised (parity with the api)', () => {
+    expect(evaluateClause({ fieldId: '__program__', op: 'eq', value: 'TOT' }, { __program__: ' tot ' })).toBe(true);
+    expect(evaluateClause({ fieldId: '__program__', op: 'neq', value: 'TOT' }, { __program__: 'Tot' })).toBe(false);
+    expect(evaluateClause({ fieldId: '__program__', op: 'neq', value: 'TOT' }, { __program__: 'Unnati' })).toBe(true);
+  });
+
+  // A MULTI_SELECT answer is an array (the capture form stores string[]; the re-take clauseValues carry it as one).
+  const arrayCases: Array<[unknown[], boolean]> = [
+    [['Tulip', 'rose'], true],
+    [['Rose', 'Lily'], true],
+    [['Tulip', 'Daisy'], false],
+    [[], false],
+    [[null, ''], false],
+  ];
+  it.each(arrayCases)('MULTI_SELECT %j in [Rose, Lily] → %s (any selected element)', (raw, expected) => {
+    expect(evaluateClause(inClause('brands', ['Rose', 'Lily']), { brands: raw })).toBe(expected);
   });
 
   it('normaliseClauseValue trims, collapses whitespace and lower-cases', () => {

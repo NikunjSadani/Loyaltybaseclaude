@@ -236,13 +236,29 @@ function ConditionEditor({
   // The default source when enabling: the first form field if any, else the first
   // outlet-attribute source (which always exists).
   const defaultSourceId = otherFields.length > 0 ? otherFields[0].id : OUTLET_CONTEXT_SOURCES[0].fieldId;
+  // Outlet sources (programme / sub-programme names) vary in case and spacing across uploads, and "is" is an exact
+  // match on Outlet Sub-Program — so picking an outlet source starts on the forgiving "is one of" (normalised).
+  const freshClause = (fieldId: string): VisibleWhen =>
+    RESERVED_SOURCE_IDS.has(fieldId) ? { fieldId, op: 'in', value: '', values: [] } : { fieldId, op: 'eq', value: '' };
+  // Shown after "is one of" [A, B, …] is switched to a single-value operator: only the first value was kept.
+  const [droppedNotice, setDroppedNotice] = useState<string | null>(null);
+  const changeOp = (op: VisibleWhenOp) => {
+    const kept = clause?.values ?? [];
+    if (clause?.op === 'in' && op !== 'in' && kept.length > 1) {
+      setDroppedNotice(`Only "${kept[0]}" was kept — ${kept.slice(1).map((v) => `"${v}"`).join(', ')} ${kept.length > 2 ? 'were' : 'was'} removed. Use "is one of" to match more than one value.`);
+    } else {
+      setDroppedNotice(null);
+    }
+    if (clause) onChange(withOp(clause, op));
+  };
   return (
     <div className="pt-1 border-t border-gray-100 space-y-2">
       <label className="flex items-center gap-2 cursor-pointer">
         <input type="checkbox" checked={enabled}
           onChange={(e) => {
+            setDroppedNotice(null);
             if (!e.target.checked) onChange(undefined);
-            else onChange({ fieldId: defaultSourceId, op: 'eq', value: '' });
+            else onChange(freshClause(defaultSourceId));
           }}
           className="w-3.5 h-3.5 accent-[var(--brand-primary)]" />
         <span className="text-[11px] text-gray-600 font-medium">{title}</span>
@@ -250,8 +266,17 @@ function ConditionEditor({
       {enabled && clause && (
         <div className="flex flex-wrap items-center gap-2 pl-5">
           <select value={clause.fieldId}
-            // A new source under "is one of" starts with an empty list (the old list belonged to the old source).
-            onChange={(e) => onChange(isIn ? { ...clause, fieldId: e.target.value, values: [] } : { ...clause, fieldId: e.target.value })}
+            // An OUTLET source starts on "is one of" (empty list); a new source under "is one of" starts with an empty
+            // list (the old list belonged to the old source); a form field under another operator keeps it.
+            onChange={(e) => {
+              setDroppedNotice(null);
+              const id = e.target.value;
+              onChange(
+                RESERVED_SOURCE_IDS.has(id) || isIn
+                  ? { fieldId: id, op: 'in', value: '', values: [] }
+                  : { ...clause, fieldId: id },
+              );
+            }}
             aria-label={`${title} source`}
             className="text-[10px] border border-gray-200 rounded-lg px-2 py-1.5 bg-white text-gray-700">
             <optgroup label="Outlet">
@@ -263,7 +288,7 @@ function ConditionEditor({
               </optgroup>
             )}
           </select>
-          <select value={clause.op} onChange={(e) => onChange(withOp(clause, e.target.value as VisibleWhenOp))}
+          <select value={clause.op} onChange={(e) => changeOp(e.target.value as VisibleWhenOp)}
             aria-label={`${title} operator`}
             className="text-[10px] border border-gray-200 rounded-lg px-2 py-1.5 bg-white text-gray-700">
             {OP_LABELS.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
@@ -312,6 +337,17 @@ function ConditionEditor({
               placeholder="value" className="text-[10px] border border-gray-200 rounded-lg px-2 py-1.5 w-24" />
           )}
         </div>
+      )}
+      {enabled && clause && droppedNotice && (
+        <p role="status" data-testid="condition-values-dropped"
+          className="ml-5 text-[10px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2 py-1 flex items-start gap-1">
+          <AlertCircle className="w-3 h-3 flex-shrink-0 mt-0.5" />{droppedNotice}
+        </p>
+      )}
+      {enabled && clause && isCtxSource && !isIn && !isProgram && (
+        <p className="ml-5 text-[10px] text-gray-400">
+          &ldquo;is&rdquo; matches the sub-programme exactly (same letters and case). &ldquo;is one of&rdquo; ignores case and extra spaces.
+        </p>
       )}
     </div>
   );

@@ -36,6 +36,7 @@ import { pickTenantDomain, tenantPortalLink } from '../../../tickets/ticket-link
 import { firstActiveApproverId } from '../../../sales/sales-hierarchy-access.helper';
 import {
   evaluateVisibleWhen,
+  isFieldRequired,
   outletContextValues,
   readMediaValue,
   readPhotoReviews,
@@ -606,7 +607,11 @@ async function runVisibilityCaptures(
         const f = fieldById.get(col.fieldId);
         const media = readMediaValue(values[col.fieldId]);
         if (!media.key) {
-          const applies = !!f && evaluateVisibleWhen(f, evalValues);
+          // No photo → it applies only when it is VISIBLE AND REQUIRED at this outlet — the guide's / review gate's
+          // own rule (applicableCameraFields: visible AND (required OR present)). A hidden slot, or a visible one whose
+          // requiredWhen is false here (e.g. Photo 2 `requiredWhen __subProgram__ in [Privilege, TOT]` at an Elite
+          // outlet) or a plain optional slot left empty, reads "Not applicable".
+          const applies = !!f && evaluateVisibleWhen(f, evalValues) && isFieldRequired(f, evalValues);
           photoCells.push('', ...expectedCell(col.fieldId, applies), applies ? '' : 'Not applicable', '', '', '', '');
           continue;
         }

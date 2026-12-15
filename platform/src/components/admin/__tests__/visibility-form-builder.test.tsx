@@ -124,6 +124,9 @@ describe('VISFORM — VisibilityFormBuilder', () => {
     // Enable "Required only when…" — with no other form field, it defaults to the
     // Outlet Sub-Program source.
     fireEvent.click(screen.getByText('Required only when…'));
+    // An outlet source starts on the forgiving "is one of"; switch to "is" for the exact single-value path.
+    expect((screen.getByLabelText('Required only when… operator') as HTMLSelectElement).value).toBe('in');
+    fireEvent.change(screen.getByLabelText('Required only when… operator'), { target: { value: 'eq' } });
 
     // The source dropdown offers "Outlet Sub-Program"; the value dropdown offers the
     // tenant's configured Sub-Program values (from settings.outletCategories).
@@ -163,7 +166,7 @@ describe('VISFORM — VisibilityFormBuilder', () => {
     expect(saved.fields[0].visibleWhen).toEqual({ fieldId: '__subProgram__', op: 'in', value: '', values: ['Privilege', 'Premium'] });
   });
 
-  it('VISFORM12: "Programme (outlet)" source — "is" offers live programmes; "is one of" lists them; back to "is" drops the list', async () => {
+  it('VISFORM12: picking "Programme (outlet)" starts on "is one of" (live programmes); back to "is" keeps the first value with a notice', async () => {
     upsertForm.mockResolvedValue({ success: true, data: { version: 2 } });
     render(<VisibilityFormBuilder />);
     fireEvent.click(await screen.findByRole('button', { name: /add field/i }));
@@ -172,17 +175,21 @@ describe('VISFORM — VisibilityFormBuilder', () => {
     fireEvent.click(screen.getByText('Show only when…'));
     fireEvent.change(screen.getByLabelText('Show only when… source'), { target: { value: '__program__' } });
     expect(screen.getByRole('option', { name: 'Programme (outlet)' })).toBeInTheDocument();
-    expect(screen.getByRole('option', { name: 'TOT' })).toBeInTheDocument();
-
-    fireEvent.change(screen.getByLabelText('Show only when… operator'), { target: { value: 'in' } });
+    // Steered to "is one of" — a checkbox list of the live programmes.
+    expect((screen.getByLabelText('Show only when… operator') as HTMLSelectElement).value).toBe('in');
     fireEvent.click(screen.getByLabelText('TOT'));
+    fireEvent.click(screen.getByLabelText('Unnati'));
     fireEvent.click(screen.getByRole('button', { name: /save form/i }));
     await waitFor(() => expect(upsertForm).toHaveBeenCalledTimes(1));
     expect((upsertForm.mock.calls[0][0].formSchema as VisibilityFormSchema).fields[0].visibleWhen)
-      .toEqual({ fieldId: '__program__', op: 'in', value: '', values: ['TOT'] });
+      .toEqual({ fieldId: '__program__', op: 'in', value: '', values: ['TOT', 'Unnati'] });
 
-    // Switching back to "is" keeps the first value and drops `values` (plain single-value shape).
+    // Switching back to "is" keeps the FIRST value, drops `values`, and SAYS which values were removed.
+    expect(screen.queryByTestId('condition-values-dropped')).toBeNull();
     fireEvent.change(screen.getByLabelText('Show only when… operator'), { target: { value: 'eq' } });
+    expect(screen.getByTestId('condition-values-dropped')).toHaveTextContent('Only "TOT" was kept — "Unnati" was removed.');
+    // "is" on the programme source offers the live programmes as a dropdown.
+    expect(screen.getByRole('option', { name: 'Unnati' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /save form/i }));
     await waitFor(() => expect(upsertForm).toHaveBeenCalledTimes(2));
     expect((upsertForm.mock.calls[1][0].formSchema as VisibilityFormSchema).fields[0].visibleWhen)

@@ -879,24 +879,34 @@ ONE clause `{ fieldId, op, value, values? }`.
   Anti-spoof unchanged: any client-sent `__…__` key is stripped and the server ctx (`outletContextValues`) is injected
   last; ctx keys are never stored in `formValues`.
 - **Operators:** `eq` "is", `neq` "is not", `contains`, `gt` / `lt`, and **`in` "is one of"**. The first five keep their
-  original EXACT semantics (eq is NOT case-normalised) — no saved form changes meaning.
+  original EXACT semantics — no saved form changes meaning. ⚠️ In particular **`__subProgram__` "is" stays an EXACT
+  match** (same letters and case; saved Bajaj clauses depend on it) — the builder says so under the field and steers
+  outlet sources to "is one of". The ONE exception: "is" / "is not" on the NEW `__program__` source compare
+  normalised (no saved clause used it; programme names vary in case/spacing across uploads).
 - **`in` representation:** the list lives in a separate `values: string[]`; `value` stays a string ('' by convention). So
   every old clause (no `values` key) is byte-identical and valid, and the validator is strict:
   `in` needs 1..100 non-blank strings, distinct after normalisation; any OTHER op carrying `values` is refused
   ("values is only allowed with the "is one of" (in) operator") instead of being silently ignored.
 - **`in` match:** `normaliseClauseValue` = trim + collapse internal whitespace + lower-case, on both the source value
-  (`String(raw)`, as every op) and each listed value; a blank source never matches; a malformed clause (no list) is
-  false, never a throw. Implemented identically in the api `evaluateClause` (visibility-form.helper) and the platform
-  `evaluateClause` — the phone's show/hide + required marker and the server's submit gate / partial re-take list
-  (`recaptureMissingFields`, whose `clauseValues` are the same `String(raw)` the phone compares) cannot disagree.
+  and each listed value; a blank source never matches; a malformed clause (no list) is false, never a throw. An
+  ARRAY source (a MULTI_SELECT answer) matches when ANY selected element is listed (`["Rose","Lily"]` in `[Lily]` →
+  true). Implemented identically in the api `evaluateClause` (visibility-form.helper) and the platform
+  `evaluateClause` — the phone's show/hide + required marker and the server's submit gate / partial re-take list cannot
+  disagree. `recaptureMissingFields.clauseValues` carries a multi-select answer as a string ARRAY (not `String(raw)`
+  "a,b"), so the phone's re-take evaluates exactly like the capture (`String(array)` is unchanged for the string ops).
+- **Excel export "Not applicable":** a photo slot with no photo reads "Not applicable" unless it is VISIBLE AND REQUIRED
+  at that outlet — the guide / review gate's `applicableCameraFields` rule (so Photo 2 `requiredWhen __subProgram__ in
+  [Privilege, TOT]` at an Elite outlet, or a plain optional slot left empty, is "Not applicable"; a required slot
+  left empty stays blank = a real gap).
 
 **Builder.** The operator list gains "is one of". With an outlet source it shows a checkbox list
 (`ScopeMultiSelect`) of LIVE values from `GET /admin/kpis/scope-options` (the same lists the Config tab's program
 narrowing uses) — sub-programmes also include the tenant's configured `outletCategories`; with a choice field, that
 field's options; otherwise (text/number field, or the live list empty/unavailable) a typed comma list. "Programme
-(outlet)" with "is" offers a dropdown of live programmes (free text when none). Switching to "is one of" seeds the list
-from the old value; switching back keeps the first listed value and drops `values`; changing the source under "is one of"
-clears the list.
+(outlet)" with "is" offers a dropdown of live programmes (free text when none). Enabling a condition on an outlet
+source, or picking an outlet source, starts on "is one of" (empty list). Switching to "is one of" seeds the list from
+the old value; switching back keeps the first listed value, drops `values` and shows an amber notice naming the
+removed values; changing the source under "is one of" clears the list.
 
 **Consumers traced (all go through the ONE `evaluateClause` per side + `outletContextValues`):** capture form
 reservedValues (`VisibilityCaptureForm`, now `outletContext={{ subProgram, program }}` from the sales sheet), submit /
@@ -905,7 +915,8 @@ selected `programName`), the rep list's re-take missing fields (`recaptureMissin
 the rep's guide (`getOutletGuide` → `guidePhotoFields`) and the guide preview (`visibility-guide.service.ts`), the
 phone guide notice (`guideShownFieldIds`), review drawer context + review guide fields (`visibility-review.service.ts`,
 now selecting `programName`), the location gate (`visibility-location.helper.ts`, via the capture service's evalValues),
-the Excel export (`exports/kinds/batch1/visibility-captures.ts` "Not applicable" + guide columns). The points engine,
+the Excel export (`exports/kinds/batch1/visibility-captures.ts` "Not applicable" = not (visible AND required) + guide
+columns). The points engine,
 report / metrics / sales photo views do not evaluate clauses. The Scheme enrollment form engine has its own
 `VISIBLE_WHEN_OPS` and is unchanged.
 

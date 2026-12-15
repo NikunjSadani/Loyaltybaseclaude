@@ -27,11 +27,18 @@ value server-side (so a client can't spoof away a required photo); the FE merges
 
 ### Shared types (both `api/src/visibility/visibility-types.ts` and `platform/src/lib/visibility-types.ts`)
 ```ts
-export const OUTLET_CONTEXT_FIELD_IDS = ['__subProgram__'] as const; // extensible: __program__, __outletType__
+// As built (2026-12-15): `__program__` added; `__outletType__` would follow the same mechanism.
+export const OUTLET_CONTEXT_FIELD_IDS = ['__subProgram__', '__program__'] as const;
 export type OutletContextFieldId = (typeof OUTLET_CONTEXT_FIELD_IDS)[number];
 /** The outlet attributes exposed to conditional clauses, keyed by reserved id. */
-export function outletContextValues(o: { programCategory?: string | null }): Record<string, string> {
-  return { __subProgram__: (o.programCategory ?? '').trim() };
+export function outletContextValues(o: {
+  programCategory?: string | null;
+  programName?: string | null;
+}): Record<string, string> {
+  return {
+    __subProgram__: (o.programCategory ?? '').trim(),
+    __program__: (o.programName ?? '').trim(),
+  };
 }
 ```
 

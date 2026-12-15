@@ -48,7 +48,8 @@ capture status APPROVED. `getSalesEligible`/report/notify must treat CHANGES_REQ
    only when visible AND effectively required) · INVALID — an earlier non-photo answer that no longer fits the field
    (listed when visible; cleared if the rep leaves it empty). A clause keyed on another offered field / flagged photo is
    decided live on the phone. The sales list row carries it as `recaptureMissing` (only when non-empty → unchanged row
-   otherwise) with `clauseValues` = the exact `String(raw)` the server compares (photo/GPS → placeholder). The re-take
+   otherwise) with `clauseValues` = the exact `String(raw)` the server compares (photo/GPS → placeholder; a
+   multi-select answer stays a string ARRAY since 2026-12-15 so "is one of" keeps its any-element match). The re-take
    screen shows those fields with a note ("New on this form — please fill this in." / "New on this form (optional)." /
    "Not answered in your last submission — please fill this in." / "Your last answer no longer fits this form…"), the
    banner counts only fields on screen, an ON_SUBMIT GPS field auto-fills. The merge accepts payload values ONLY for
