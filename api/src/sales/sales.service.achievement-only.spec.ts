@@ -58,7 +58,7 @@ describe('targets.helpers — sales-visible KPI rule', () => {
 describe('SalesService — achievement-only KPIs hidden on sales surfaces', () => {
   let service: SalesService;
   const cur = currentMonthKey();
-  const approved = { partner: { kycSubmissions: [{ status: 'APPROVED' }] } };
+  const approved = { partner: { clientId: 'bajaj', kycSubmissions: [{ status: 'APPROVED' }] } };
   const assignments = [
     { salesUserId: 'isr1', outlet: { id: 'o1', outletCode: 'O1', isActive: true, programName: 'RLP', programCategory: null, outletType: { code: 'SSS', name: 'Retailer' }, ...approved } },
   ];

@@ -31,6 +31,9 @@ export interface TradeComparisonBucket {
   /** The ₹ TARGET summed over the same outlet set as monthlySale (the "Target" row). */
   monthlyTarget: number;
   targetMet: TradeTargetMet;
+  /** Target on in-filter outlets that aren't KYC-approved + active — not counted, stated (2026-12-15; optional). */
+  excludedTarget?: number;
+  excludedOutlets?: number;
 }
 
 /** One selectable KPI for the card's KPI dropdown (from the response's `kpis` list). */

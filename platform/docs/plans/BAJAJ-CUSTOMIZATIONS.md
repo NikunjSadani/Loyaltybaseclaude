@@ -411,20 +411,32 @@ Open owner question: number formatting in WhatsApp (`12535` vs `12,535`).
 
 ## 17. My Team money line + "team sales vs target" population (2026-12-15; ⚠️ PLATFORM-WIDE, owner-approved — every tenant incl. Deoleo; branch `feat/team-money-line`, not pushed)
 
-**Population (owner decision 2026-12-15):** every "team sales vs target" figure counts only outlets whose latest KYC is
-**APPROVED and** `Outlet.isActive` (+ listed: not soft-deleted, not admin-PARKED). One definition, two helpers in
-`api/src/sales/sales.service.ts`: `latestKycStatusOf` (newest submission) + `isApprovedActive`.
-- **My Team** (`GET /v1/sales/team-view`): the outlets-at-target **%** AND the **₹** pair use this set
-  (`aggregateTargetMet(..., teamPopulation=true)`). Decision: the % was approved-only; it now also requires active, so
-  the % ("N of M outlets at target") and the ₹ always describe the same outlets. KYC tiles (Outlets / KYC Done / KYC
-  Pending) are unchanged.
-- **Dashboard Target Achievement card** (`GET /v1/sales/targets`, `getTargets` + its embedded trend): was isActive only →
-  now `subtreeOutletCodes().approvedActive`. Card reads "Across N KYC-approved, active outlets".
-- **NOT changed (share the old populations — owner to decide):** `GET /v1/sales/target-trend` (the separate 6-month
-  trend card with KPI/Program filters) still uses isActive only; `GET /v1/sales/trade-comparison` (RLP vs BSC card) keeps
-  the approved-only ratio + every-outlet ₹ sums; `getOutletTargets` / member outlet-targets (detail lists) list every
-  assigned outlet by design; the leaderboard, `getTeam` rollups, admin Target-vs-Sales report and Daily Ops Digest have
-  their own populations and were not touched.
+**Population (owner decisions 2026-12-15):** every sales "target vs achievement" figure counts only outlets that pass
+`isSalesTargetOutlet` (`api/src/sales/sales.service.ts`) — ONE definition, built on the CANONICAL helpers, no parallel
+tie-break: the owning partner is payable (`outletPayability` → `resolveEffectiveKycStatus` createdAt → updatedAt → id,
+`isPartnerPayable`: effective KYC APPROVED, partner active, not deleted) AND belongs to this client, AND
+`Outlet.isActive`, AND listed (not soft-deleted, not admin-PARKED). **Admin re-KYC field flags (`Outlet.reKycFlags`) do
+NOT exclude** — canonical payability ignores them, so the ₹ shown matches what gets paid. Targets on assigned outlets
+outside the population are never counted but always STATED ("₹Y target on N outlets that aren't KYC-approved and active
+isn't counted") — never a silent drop, never a silent empty card.
+
+Surfaces (all four now read the same set — each says "KYC-approved, active outlets"):
+- **My Team** (`GET /v1/sales/team-view`): the outlets-at-target % AND the ₹ pair (`aggregateTargetMet`). KYC tiles
+  (Outlets / KYC Done / KYC Pending) are population counts and unchanged (their KYC status now also comes from the
+  canonical resolver).
+- **RLP vs BSC "Trend Comparison" card** (`GET /v1/sales/trade-comparison`): ratio AND sale / target (were approved-only
+  ratio + every-outlet ₹). Buckets gain `excludedTarget` / `excludedOutlets`; the card states this month's. Net returns
+  at untargeted outlets are shown ("-₹1,500 returns no target", rounded toward zero), no longer dropped.
+- **Dashboard Target Achievement card** (`GET /v1/sales/targets`, + its embedded trend): was isActive only. Response
+  gains `excluded[]` per KPI; the card lists them and, when EVERY target is excluded, says "No targets on KYC-approved,
+  active outlets yet." instead of "No targets have been uploaded".
+- **6-month "Target vs. Achievement" trend card** (`GET /v1/sales/target-trend`, aggregate view): was isActive only.
+  (The single-OUTLET view — KYC detail page — still authorises against every assigned outlet, by design.)
+
+The opt-in flag on `aggregateTargetMet` was removed (every caller uses the population). The isActive-only `active` code
+set was removed from `subtreeOutletCodes` (no consumer left). **Not affected (separate code paths, verified by grep):**
+admin Target-vs-Sales report, Daily Ops Digest, payout tracker, points engine, exports, leaderboard, `getTeam` rollups,
+outlet detail lists (`getOutletTargets` / member outlet-targets list every assigned outlet by design).
 
 **My Team screen** (`platform/src/components/sales/team-view-screen.tsx`):
 - Per member: "Total: N of M outlets at target" + "₹X of ₹Y sales · ₹Z to go" + bar (`role=progressbar`). ₹ met while

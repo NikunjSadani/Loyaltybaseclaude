@@ -55,7 +55,7 @@ describe('SalesService — APPLIES-TO scope', () => {
   // ── team-view (D7 incl. the type-filter fix) ─────────────────────────────────────────────
   describe('getTeamView KPI list', () => {
     const edges = [{ id: 'root', reportingToId: null }, { id: 'isr1', reportingToId: 'root' }];
-    const approved = { isActive: true, partner: { kycSubmissions: [{ status: 'APPROVED' }] } };
+    const approved = { isActive: true, partner: { clientId: 'bajaj', kycSubmissions: [{ status: 'APPROVED' }] } };
     function prime(kpis: unknown[]) {
       mockPrisma.salesUser.findFirst.mockResolvedValue({
         id: 'root', user: { name: 'Root', phone: '' }, hierarchyLevel: { code: 'ASM', name: 'ASM', level: 3 },
@@ -170,8 +170,8 @@ describe('SalesService — APPLIES-TO scope', () => {
       mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'su1' });
       mockPrisma.salesUser.findMany.mockResolvedValue([{ id: 'su1', reportingToId: null }]);
       mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
-        { outlet: { outletCode: 'O1', isActive: true, partner: { kycSubmissions: [{ status: 'APPROVED' }] }, programName: 'RLP', programCategory: null, outletType: { code: 'SSS' } } },
-        { outlet: { outletCode: 'O2', isActive: true, partner: { kycSubmissions: [{ status: 'APPROVED' }] }, programName: 'BSC', programCategory: null, outletType: { code: 'SSS' } } },
+        { outlet: { outletCode: 'O1', isActive: true, partner: { clientId: 'bajaj', kycSubmissions: [{ status: 'APPROVED' }] }, programName: 'RLP', programCategory: null, outletType: { code: 'SSS' } } },
+        { outlet: { outletCode: 'O2', isActive: true, partner: { clientId: 'bajaj', kycSubmissions: [{ status: 'APPROVED' }] }, programName: 'BSC', programCategory: null, outletType: { code: 'SSS' } } },
       ]);
     }
     it('getTargets type view uses the new outletTypes arrays (KPI tagged WHOLESALER-only hidden for SSS)', async () => {
@@ -217,7 +217,7 @@ describe('SalesService — APPLIES-TO scope', () => {
       mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'su1' });
       mockPrisma.salesUser.findMany.mockResolvedValue([{ id: 'su1', reportingToId: null }]);
       mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
-        { outlet: { outletCode: 'O2', isActive: true, partner: { kycSubmissions: [{ status: 'APPROVED' }] }, programName: 'BSC', programCategory: null, outletType: { code: 'SSS' } } },
+        { outlet: { outletCode: 'O2', isActive: true, partner: { clientId: 'bajaj', kycSubmissions: [{ status: 'APPROVED' }] }, programName: 'BSC', programCategory: null, outletType: { code: 'SSS' } } },
       ]);
       mockPrisma.outletTarget.findMany.mockResolvedValue([]);
       mockPrisma.outletSalesRecord.findMany.mockResolvedValue([]);
@@ -252,7 +252,7 @@ describe('SalesService — APPLIES-TO scope', () => {
   // O1 = SSS (approved, target 100 / ach 100) · O2 = WHOLESALER (approved, stale target 100 / ach 0).
   // A legacy single-type KPI `S` (outletType 'SSS') is a REAL scope → O2's values never count.
   describe('aggregate readers exclude out-of-scope values (legacy single-type KPI = real scope)', () => {
-    const approved = { isActive: true, partner: { kycSubmissions: [{ status: 'APPROVED' }] } };
+    const approved = { isActive: true, partner: { clientId: 'bajaj', kycSubmissions: [{ status: 'APPROVED' }] } };
     const assignments = [
       { salesUserId: 'isr1', outlet: { id: 'o1', outletCode: 'O1', programName: 'RLP', programCategory: null, outletType: { code: 'SSS', name: 'Retailer' }, ...approved } },
       { salesUserId: 'isr1', outlet: { id: 'o2', outletCode: 'O2', programName: 'BSC', programCategory: null, outletType: { code: 'WHOLESALER', name: 'Wholesaler' }, ...approved } },
@@ -302,10 +302,10 @@ describe('SalesService — APPLIES-TO scope', () => {
     it('trade-comparison: monthly sale / target / target-met exclude the out-of-scope outlet', async () => {
       primeTeam(legacy);
       const res: any = await service.getTradeComparison(caller, {});
-      expect(res.buckets.current).toEqual({ monthlySale: 100, monthlySaleUntargeted: 0, monthlyTarget: 100, targetMet: { achieved: 1, withTarget: 1, pct: 100 } });
+      expect(res.buckets.current).toEqual({ monthlySale: 100, monthlySaleUntargeted: 0, monthlyTarget: 100, targetMet: { achieved: 1, withTarget: 1, pct: 100 }, excludedTarget: 0, excludedOutlets: 0 });
       primeTeam(open);
       const un: any = await service.getTradeComparison(caller, {});
-      expect(un.buckets.current).toEqual({ monthlySale: 100, monthlySaleUntargeted: 0, monthlyTarget: 200, targetMet: { achieved: 1, withTarget: 2, pct: 50 } });
+      expect(un.buckets.current).toEqual({ monthlySale: 100, monthlySaleUntargeted: 0, monthlyTarget: 200, targetMet: { achieved: 1, withTarget: 2, pct: 50 }, excludedTarget: 0, excludedOutlets: 0 });
     });
 
     function primeHero(kpis: unknown[]) {

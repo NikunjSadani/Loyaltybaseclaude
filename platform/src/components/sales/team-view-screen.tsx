@@ -48,6 +48,8 @@ import {
   teamSortOptions,
   parseTeamSort,
   anyMemberHasTarget,
+  excludedTargetText,
+  SALES_TARGET_POPULATION,
   type TeamSort,
   type TeamMoney,
   type MoneyKpi,
@@ -150,15 +152,6 @@ export function outletsAtTargetText(money: TeamMoney | null | undefined): string
 /** The display unit of a money KPI: an OUTLET_COUNT roll-up counts outlets (never ₹), like the dashboard card. */
 export function moneyUnit(kpi: { unit?: string; rollup?: string }): string {
   return kpi.rollup === 'OUTLET_COUNT' ? 'outlets' : kpi.unit ?? '';
-}
-
-/** "₹50,000 target on 2 outlets that aren't KYC-approved and active isn't counted" — never a silent drop. */
-export function excludedTargetText(money: TeamMoney | null | undefined, kpi: { unit?: string; rollup?: string }): string | null {
-  const n = money?.excludedOutlets ?? 0;
-  if (!money || !(n > 0)) return null;
-  const where = `${n} ${n === 1 ? "outlet that isn't" : "outlets that aren't"} KYC-approved and active`;
-  if (kpi.rollup === 'OUTLET_COUNT') return `${where} ${n === 1 ? "isn't" : "aren't"} counted`;
-  return `${fmtTargetWithUnit(money.excludedTarget ?? 0, kpi.unit)} target on ${where} isn't counted`;
 }
 
 /**
@@ -470,7 +463,7 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
       {data && moneyKpi && teamTotal && (teamTotal.target !== null && teamTotal.target > 0
         || teamTotal.achieved !== null || (teamTotal.excludedOutlets ?? 0) > 0) && (
         <div className="bg-white rounded-xl border border-gray-100 px-3 py-2.5" data-testid="team-total-strip">
-          <p className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">Team {moneyKpi.label} · KYC-approved, active outlets</p>
+          <p className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">Team {moneyKpi.label} · {SALES_TARGET_POPULATION}</p>
           {teamTotal.target !== null && teamTotal.target > 0
             ? <MoneyLine money={teamTotal} kpi={moneyKpi} testId="team-total" size="strip" outletsPrefix="" />
             : <NoTargetLine money={teamTotal} kpi={moneyKpi} testId="team-total" />}
@@ -484,7 +477,7 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
       {kpiBreakdown.length > 0 && (
         <details className="bg-white rounded-xl border border-gray-100 px-3 py-2" open={!!memberId} data-testid="team-kpi-breakdown">
           <summary className="text-[11px] font-semibold text-gray-600 cursor-pointer select-none">
-            {memberId ? 'Team KPIs · KYC-approved, active outlets' : 'All KPIs · team totals · KYC-approved, active outlets'}
+            {memberId ? `Team KPIs · ${SALES_TARGET_POPULATION}` : `All KPIs · team totals · ${SALES_TARGET_POPULATION}`}
           </summary>
           <ul className="mt-1.5 divide-y divide-gray-50">
             {kpiBreakdown.map(({ k, v }) => {

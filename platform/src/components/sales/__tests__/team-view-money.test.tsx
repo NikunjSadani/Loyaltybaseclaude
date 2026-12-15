@@ -271,9 +271,11 @@ describe('My Team — money line, sort, team totals', () => {
   });
 
   it('TM-M9: negative untargeted sales (returns) are shown honestly', async () => {
-    stub({ ...OVERVIEW, summary: { ...OVERVIEW.summary, total: money(300000, 900000, { untargeted: -1500, outletsWithTarget: 25, outletsAtTarget: 9 }) } });
+    // -1,500.9 → "-₹1,500": a return is rounded TOWARD zero, never shown larger than it is.
+    stub({ ...OVERVIEW, summary: { ...OVERVIEW.summary, total: money(300000, 900000, { untargeted: -1500.9, outletsWithTarget: 25, outletsAtTarget: 9 }) } });
     render(<TeamViewScreen />);
     expect(await screen.findByTestId('team-total-untargeted')).toHaveTextContent('-₹1,500 (returns) at outlets with no target');
+    expect(screen.getByTestId('team-total-untargeted')).not.toHaveTextContent('1,501');
   });
 
   it('team total with NO counted target but sales: "so far · no target set" — or the excluded note instead', async () => {

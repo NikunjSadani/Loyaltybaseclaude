@@ -33,6 +33,7 @@ import {
 import { visibilityApi } from '@/lib/visibility';
 import { summarizeVisibilityCaptures, VISIBILITY_SUMMARY_BUCKET_LABELS, type VisibilitySummaryCounts } from '@/lib/visibility-types';
 import { useClientConfig } from '@/lib/platform/client-config-context';
+import { excludedTargetText, SALES_TARGET_POPULATION } from '@/lib/sales-team';
 import { fetchTargetTrend, type TargetTrendResult } from '@/lib/sales-trend';
 import { TargetTrendChart } from '@/components/target-trend-chart';
 import { useOutletTypeLabels } from '@/lib/platform/use-outlet-type-labels';
@@ -96,6 +97,9 @@ const kpiUnitLabel = (k: SalesKpi): string => (k.rollup === 'OUTLET_COUNT' ? 'ou
 interface SalesTargets {
   period: string | null; outletCount: number;
   kpis: SalesKpi[];
+  /** Targets on assigned outlets OUTSIDE the population (not KYC-approved + active) — not counted, always stated
+   *  (2026-12-15; absent when none). OUTLET_COUNT KPIs: target = outlets. */
+  excluded?: { code: string; name: string; unit: string; rollup?: 'SUM' | 'OUTLET_COUNT'; target: number; outlets: number }[];
   /** achieved null = no sales data that month (API, round-5 #6). */
   trend: { month: string; target: number; achieved: number | null }[];
 }
@@ -164,13 +168,23 @@ function TargetSummaryCard({ targets, role }: { targets: SalesTargets; role: Sal
             </div>
           </div>
           {targets.outletCount > 0 && (
-            // Population (owner 2026-12-15, platform-wide): latest KYC approved AND active — the same set as My Team.
+            // Population (owner 2026-12-15, platform-wide): canonical KYC-approved owner + active — the same set as My Team.
             <p className="text-[11px] text-gray-400 mt-1" data-testid="target-card-population">Across {targets.outletCount} KYC-approved, active outlet{targets.outletCount === 1 ? '' : 's'}</p>
           )}
+          {/* Targets the population leaves out — stated per KPI, never a silent drop (2026-12-15). */}
+          {(targets.excluded ?? []).map((e) => {
+            const note = excludedTargetText({ excludedTarget: e.target, excludedOutlets: e.outlets }, { unit: e.unit, rollup: e.rollup });
+            return note ? (
+              <p key={e.code} className="text-[10px] text-amber-700 leading-tight mt-1" data-testid={`target-card-excluded-${e.code}`}>{e.name}: {note}</p>
+            ) : null;
+          })}
         </CardHeader>
         <CardContent className="space-y-2.5">
           {kpis.length === 0 ? (
-            <p className="text-xs text-gray-400 py-2">No targets have been uploaded for your outlets yet.</p>
+            // All targets sit on excluded outlets → say so (never a silent empty card); else nothing uploaded yet.
+            (targets.excluded?.length ?? 0) > 0
+              ? <p className="text-xs text-gray-500 py-2" data-testid="target-card-all-excluded">No targets on {SALES_TARGET_POPULATION} yet.</p>
+              : <p className="text-xs text-gray-400 py-2">No targets have been uploaded for your outlets yet.</p>
           ) : (
             <>
               {kpis.map((k) => {
@@ -920,6 +934,9 @@ export default function SalesDashboard() {
             <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-sm bg-[var(--brand-primary)]" /> Achieved</span>
           </div>
         </div>
+
+        {/* Population (owner 2026-12-15): the SAME outlets as the Target Achievement card and My Team. */}
+        <p className="text-[11px] text-gray-400 mt-1" data-testid="trend-population">{SALES_TARGET_POPULATION}</p>
 
         {/* KPI + Program filters — Bajaj only (other tenants keep the primary/all trend). */}
         {isBajaj && (

@@ -309,6 +309,26 @@ describe('TradeComparisonCard', () => {
     expect(await screen.findByText('Trend Comparison')).toBeInTheDocument();
   });
 
+  it('owner 2026-12-15: states its population; states this month\'s excluded target; shows returns (toward zero)', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/sales/team-view')) return Promise.resolve({ ok: true, json: () => Promise.resolve(TEAM_VIEW) });
+      if (url.includes('/api/sales/trade-comparison')) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ ...COMPARISON, data: { ...COMPARISON.data, buckets: {
+          current:     { ...COMPARISON.data.buckets.current, monthlySaleUntargeted: -1500.9, excludedTarget: 30000, excludedOutlets: 3 },
+          lastMonth:   COMPARISON.data.buckets.lastMonth,
+          last3Months: COMPARISON.data.buckets.last3Months,
+        } } }) });
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: {} }) });
+    });
+    render(<TradeComparisonCard outletType="SSS" />);
+    expect(await screen.findByTestId('trade-population')).toHaveTextContent('KYC-approved, active outlets');
+    expect(await screen.findByTestId('trade-excluded')).toHaveTextContent(
+      "This month: ₹30,000 target on 3 outlets that aren't KYC-approved and active isn't counted");
+    // A return is never shown larger than it is: -1,500.9 → -₹1,500.
+    expect(screen.getByTestId('trade-untargeted-current').textContent).toBe('-₹1,500 returns no target');
+  });
+
   it('TC9: renders the Achievement and Target rows with ₹ values', async () => {
     render(<TradeComparisonCard outletType="SSS" />);
     expect(await screen.findByText('Achievement')).toBeInTheDocument();

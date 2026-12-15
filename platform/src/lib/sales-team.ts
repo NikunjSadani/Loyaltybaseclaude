@@ -11,7 +11,26 @@
  */
 
 import { api, type ApiResponse } from '@/lib/api-client';
-import { isTargetMet } from '@/lib/target-display';
+import { isTargetMet, fmtTargetWithUnit } from '@/lib/target-display';
+
+/** The population every sales target-vs-achievement surface counts (owner 2026-12-15) — shown on each card. */
+export const SALES_TARGET_POPULATION = 'KYC-approved, active outlets';
+
+/**
+ * "₹50,000 target on 2 outlets that aren't KYC-approved and active isn't counted" — the one wording for a target the
+ * population leaves out (My Team, the Target Achievement card, the RLP vs BSC card). OUTLET_COUNT KPIs → outlets only.
+ * Nothing excluded → null. Never a silent drop.
+ */
+export function excludedTargetText(
+  money: { excludedTarget?: number; excludedOutlets?: number } | null | undefined,
+  kpi: { unit?: string | null; rollup?: string },
+): string | null {
+  const n = money?.excludedOutlets ?? 0;
+  if (!money || !(n > 0)) return null;
+  const where = `${n} ${n === 1 ? "outlet that isn't" : "outlets that aren't"} KYC-approved and active`;
+  if (kpi.rollup === 'OUTLET_COUNT') return `${where} ${n === 1 ? "isn't" : "aren't"} counted`;
+  return `${fmtTargetWithUnit(money.excludedTarget ?? 0, kpi.unit)} target on ${where} isn't counted`;
+}
 
 /** Sentinel KPI value selecting the all-KPI OVERVIEW mode (the default). */
 export const OVERVIEW_KPI = 'OVERVIEW';

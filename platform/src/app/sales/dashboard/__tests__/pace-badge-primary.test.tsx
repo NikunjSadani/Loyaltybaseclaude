@@ -70,6 +70,38 @@ beforeEach(() => {
 
 afterEach(() => { vi.useRealTimers(); });
 
+describe('Target Achievement card — population + excluded targets (owner 2026-12-15)', () => {
+  it('states targets on outlets that are not KYC-approved + active, per KPI', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/sales/targets')) {
+        return Promise.resolve({ json: () => Promise.resolve({ success: true, data: { ...TARGETS.data,
+          excluded: [{ code: 'MONTH', name: 'Monthly', unit: 'INR', rollup: 'SUM', target: 30000, outlets: 3 }] } }) });
+      }
+      return Promise.resolve({ json: () => Promise.resolve({ success: true, data: { submissions: [], outlets: [] } }) });
+    });
+    render(<SalesDashboardPage />);
+    expect(await screen.findByTestId('target-card-excluded-MONTH')).toHaveTextContent(
+      "Monthly: ₹30,000 target on 3 outlets that aren't KYC-approved and active isn't counted");    // The 6-month trend card below states the same population.
+    expect(screen.getByTestId('trend-population')).toHaveTextContent('KYC-approved, active outlets');
+  });
+
+  it('all targets excluded → the card says so (never a silent "no targets uploaded")', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/sales/targets')) {
+        return Promise.resolve({ json: () => Promise.resolve({ success: true, data: {
+          period: null, outletCount: 0, kpis: [], trend: [],
+          excluded: [{ code: 'MONTH', name: 'Monthly', unit: 'Litre', rollup: 'SUM', target: 150, outlets: 2 }] } }) });
+      }
+      return Promise.resolve({ json: () => Promise.resolve({ success: true, data: { submissions: [], outlets: [] } }) });
+    });
+    render(<SalesDashboardPage />);
+    expect(await screen.findByTestId('target-card-all-excluded')).toHaveTextContent('No targets on KYC-approved, active outlets yet.');
+    expect(screen.getByTestId('target-card-excluded-MONTH')).toHaveTextContent(
+      "Monthly: 150 Litre target on 2 outlets that aren't KYC-approved and active isn't counted");
+    expect(screen.queryByText('No targets have been uploaded for your outlets yet.')).not.toBeInTheDocument();
+  });
+});
+
 describe('Target Achievement pace badge — primary-metric driven', () => {
   it('shows "{remaining} {unit} to go" for the PRIMARY KPI, coloured red when behind', async () => {
     render(<SalesDashboardPage />);
