@@ -103,7 +103,11 @@ export type TrailEventType =
   | 'PAYMENT_FAILED'
   | 'PAYMENT_RETURNED'
   | 'PAYMENT_CORRECTED'
-  | 'OUTSIDE_TEAM';
+  | 'OUTSIDE_TEAM'
+  /** Gifsy admin deleted the (unpaid) redemption — the card went back to the rep (`returnedTo`). */
+  | 'REDEMPTION_DELETED'
+  /** Gifsy admin edited the redemption (mobile / outlet) — `changes` = plain lines like "Mobile 98xx… → 98xx…". */
+  | 'REDEMPTION_EDITED';
 
 /** OUTSIDE_TEAM wording: before the team got it · with the managers above the viewer · with another team. */
 export type OutsideKind = 'BEFORE' | 'MANAGERS' | 'OTHER_TEAM';
@@ -131,6 +135,10 @@ export interface TrailEvent {
   paidOn?: string | null;
   reason?: string | null;
   outsideKind?: OutsideKind;
+  /** REDEMPTION_DELETED: who the card went back to (null = not recorded). */
+  returnedTo?: { name: string } | null;
+  /** REDEMPTION_EDITED: the change lines, already in plain words from the server. */
+  changes?: string[];
 }
 
 export interface CardHistoryDetail {
@@ -160,7 +168,11 @@ export type CardActionType =
   | 'PAID'
   | 'PAYMENT_FAILED'
   | 'PAYMENT_RETURNED'
-  | 'PAYMENT_CORRECTED';
+  | 'PAYMENT_CORRECTED'
+  | 'REDEMPTION_DELETED'
+  | 'REDEMPTION_EDITED';
+/** The two Gifsy-admin redemption fixes — offered in the filter only when the server lists them in `types`. */
+export const GIFSY_FIX_ACTION_TYPES: CardActionType[] = ['REDEMPTION_DELETED', 'REDEMPTION_EDITED'];
 export const CARD_ACTION_TYPES: CardActionType[] = [
   'CREATED',
   'ALLOCATED',
@@ -188,6 +200,8 @@ export const ACTION_LABEL: Record<CardActionType, string> = {
   PAYMENT_FAILED: 'Payment failed',
   PAYMENT_RETURNED: 'Returned by the bank',
   PAYMENT_CORRECTED: 'Corrected to paid',
+  REDEMPTION_DELETED: 'Deleted by Gifsy',
+  REDEMPTION_EDITED: 'Edited by Gifsy',
 };
 export const actionLabel = (t: string): string => ACTION_LABEL[t as CardActionType] ?? t;
 
@@ -208,6 +222,8 @@ export interface CardActionRow {
   to: ActionParty;
   by: string | null;
   utr: string | null;
+  /** e.g. "Deleted by Gifsy: wrong outlet" (REDEMPTION_DELETED / REDEMPTION_EDITED); absent/null otherwise. */
+  note?: string | null;
 }
 
 export interface CardActionsPage {
@@ -387,6 +403,14 @@ export function eventText(e: TrailEvent, opts: { internal?: boolean } = {}): { t
       if (e.outsideKind === 'BEFORE') return { title: 'Before it reached your team', lines: ['What happened before it came to your team is not shown.'] };
       if (e.outsideKind === 'MANAGERS') return { title: 'Outside your team', lines: ['With the managers above you — the details are not shown.'] };
       return { title: 'Moved to another team', lines: ['What happened to the card after it left your team is not shown.'] };
+    case 'REDEMPTION_DELETED':
+      if (e.returnedTo) lines.push(`Card went back to ${e.returnedTo.name}.`);
+      if (e.ref) lines.push(`Ref ${e.ref}.`);
+      return { title: `Deleted by Gifsy: ${e.reason?.trim() || 'no reason recorded'}`, lines };
+    case 'REDEMPTION_EDITED':
+      for (const c of e.changes ?? []) lines.push(c);
+      if (e.ref) lines.push(`Ref ${e.ref}.`);
+      return { title: `Edited by Gifsy: ${e.reason?.trim() || 'no reason recorded'}`, lines };
     default:
       return { title: String((e as { type: string }).type), lines };
   }

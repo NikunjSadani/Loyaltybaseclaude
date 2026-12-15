@@ -110,7 +110,7 @@ describe('/scratch/approvals', () => {
     expect(await screen.findByText(/Card PL-AAAA2222 approved\. The outlet gets one/)).toBeInTheDocument();
     const call = fetchMock.mock.calls.find((c) => String(c[0]).endsWith('/approve'))!;
     expect(call[0]).toBe('/api/scratch/cards/c1/approve');
-    expect(JSON.parse(call[1].body)).toEqual({ remark: 'Checked in SAP' });
+    expect(JSON.parse(call[1].body)).toEqual({ redemptionId: 'r1', remark: 'Checked in SAP' });
     await waitFor(() => expect(screen.queryByTestId('card-PL-AAAA2222')).not.toBeInTheDocument());
     expect(within(screen.getByTestId('card-PL-BBBB3333')).getByText(/Approved message queued/)).toBeInTheDocument();
     expect(listCalls()).toHaveLength(1); // no reload — paging kept
@@ -150,7 +150,7 @@ describe('/scratch/approvals', () => {
     // Never claims "someone else" — the server's own reason is shown (audit 2026-12-04, M2).
     expect(alert).toHaveTextContent(/Your decision for card PL-AAAA2222 was NOT saved: Card PL-AAAA2222 was already approved by Head Office/);
     expect(alert).not.toHaveTextContent(/someone else/);
-    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ remark: 'not our outlet' });
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ redemptionId: 'r1', remark: 'not our outlet' });
     await waitFor(() => expect(fetchMock.mock.calls[2][0]).toBe('/api/scratch/campaigns/camp1/approvals?status=ALL&q=PL-AAAA2222&limit=50'));
     await waitFor(() => expect(screen.queryByTestId('card-PL-AAAA2222')).not.toBeInTheDocument()); // left the "awaiting" tab
   });
@@ -250,6 +250,37 @@ describe('/scratch/approvals', () => {
     const msg = await screen.findByText(/Card PL-AAAA2222 approved\. "Approved" WhatsApp handed to the provider/);
     expect(msg).toHaveTextContent(expected);
     if (status !== 'SENT') expect(msg).not.toHaveTextContent(/when the report arrives/);
+  });
+
+  it('approve with no remark still names the redemption the row shows', async () => {
+    fetchMock.mockResolvedValueOnce(json(page([row({ redemptionId: 'r-shown' })])));
+    mount(meOf({}));
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve PL-AAAA2222' }));
+    fetchMock.mockResolvedValueOnce(json({ card: row({ redemptionId: 'r-shown', approvalStatus: 'APPROVED' }), message: { state: 'WAITING', text: 'waiting', outcomes: [] } }));
+    fireEvent.click(screen.getByRole('button', { name: 'Approve card' }));
+    await screen.findByText(/Card PL-AAAA2222 approved/);
+    const call = fetchMock.mock.calls.find((c) => String(c[0]).endsWith('/approve'))!;
+    expect(JSON.parse(call[1].body)).toEqual({ redemptionId: 'r-shown' });
+  });
+
+  it.each(['Approve', 'Reject'] as const)('%s: a 409 "re-issued after a delete" is shown loudly and the WHOLE list reloads', async (verb) => {
+    fetchMock.mockResolvedValueOnce(json(page([row()])));
+    mount(meOf({}));
+    fireEvent.click(await screen.findByRole('button', { name: `${verb} PL-AAAA2222` }));
+    if (verb === 'Reject') fireEvent.change(screen.getByLabelText('Remark'), { target: { value: 'not our outlet' } });
+    fetchMock.mockResolvedValueOnce(json({ message: 'This card was re-issued after a delete — reload approvals.' }, false, 409));
+    fetchMock.mockResolvedValueOnce(json(page([row({ redemptionId: 'r9', ref: 'SC-DIW-000009' })])));
+    fireEvent.click(screen.getByRole('button', { name: `${verb} card` }));
+    const alert = await screen.findByText(/This card was re-issued after a delete — reload approvals\./);
+    expect(alert.closest('[role="alert"]')).not.toBeNull();
+    expect(alert).toHaveTextContent(/Your decision for card PL-AAAA2222 was NOT saved/);
+    expect(screen.queryByRole('button', { name: `${verb} card` })).not.toBeInTheDocument();
+    const decision = fetchMock.mock.calls.find((c) => String(c[0]).endsWith(verb === 'Approve' ? '/approve' : '/reject'))!;
+    expect(JSON.parse(decision[1].body).redemptionId).toBe('r1');
+    // the full list (same tab + filters) is re-read — not just the one card
+    await waitFor(() => expect(listCalls()).toHaveLength(2));
+    expect(String(listCalls()[1][0])).toBe('/api/scratch/campaigns/camp1/approvals?status=PENDING&limit=50');
+    expect(await screen.findByText(/SC-DIW-000009/)).toBeInTheDocument();
   });
 
   it('a decision is sent once even on a double click', async () => {

@@ -428,6 +428,35 @@ describe('/scratch/redeem — one screen', () => {
     expect(screen.getByLabelText('OTP')).toBeDisabled();
   });
 
+  // "One redemption per outlet per campaign" (owner 2026-12-15): the server refuses with a field error on `outlet`.
+  it('one redemption per outlet: the send-OTP / card-check refusal sits next to Outlet (wrapping, never cut off); nothing else is blamed', async () => {
+    const ONCE = 'This outlet has already been given cards in this campaign — one redemption per outlet.';
+    api.sendOtp.mockResolvedValue({ ok: false, status: 409, message: ONCE, details: { field: 'outlet' } });
+    await pickRavi();
+    fireEvent.click(screen.getByRole('button', { name: 'Send OTP' }));
+    const err = await screen.findByTestId('outlet-error');
+    expect(err).toHaveTextContent(ONCE);
+    expect(within(screen.getByTestId('outlet-chosen')).getByText(ONCE)).toBeTruthy(); // next to Outlet
+    expect(err.className).not.toMatch(/truncate|whitespace-nowrap|line-clamp|overflow-hidden/); // wraps at 360px
+    expect(screen.queryByTestId('redeem-mobile-error')).toBeNull();
+    expect(screen.queryByTestId('redeem-form-error')).toBeNull();
+    expect(screen.getByLabelText('OTP')).toBeDisabled();
+  });
+
+  it('one redemption per outlet: a card-check (quote) refusal on outlet is shown next to Outlet, not under the cases', async () => {
+    const ONCE = 'This outlet has already been given cards in this campaign — one redemption per outlet.';
+    api.quote.mockResolvedValue({ ok: false, status: 409, message: ONCE, details: { field: 'outlet' } });
+    await pickRavi();
+    fireEvent.click(screen.getByRole('button', { name: 'Send OTP' }));
+    await waitFor(() => expect(screen.getByLabelText('OTP')).toBeEnabled());
+    type('OTP', '123456');
+    type(/Cumulative cases sold/, '30');
+    await waitFor(() => expect(api.quote).toHaveBeenCalledTimes(1), { timeout: 3000 });
+    expect(await screen.findByTestId('outlet-error')).toHaveTextContent(ONCE);
+    expect(screen.queryByTestId('redeem-cases-error')).toBeNull();
+    expect(screen.queryByTestId('quote-cards')).toBeNull();
+  });
+
   it('test server: the server message in amber (no SMS sent, use the test OTP) instead of "OTP sent to"', async () => {
     api.sendOtp.mockResolvedValue({
       ok: true,

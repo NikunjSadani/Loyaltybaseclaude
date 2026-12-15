@@ -22,6 +22,7 @@
  * linkIssuedAt) never makes a row jump pages. "Days waiting" counts from the redemption; the last-sent date is beside it.
  * Reuses (never re-implements) the reports scope / filters (`where`), delivery (`deliveryOf` + receipts), zone labels.
  */
+import { LIVE_REDEMPTION } from '../redemptions-admin/redemption-admin.rules';
 import { BadRequestException, ForbiddenException, Injectable, UnprocessableEntityException } from '@nestjs/common';
 import { PassThrough } from 'node:stream';
 import { Prisma } from '@prisma/client';
@@ -299,7 +300,7 @@ export class ScratchHistoryService {
     const { scope, where } = await this.reports.where(v, campaignId, this.unclaimedFilters(q), { linkNotReached: true });
     const limit = q.limit ?? 25;
     if (q.cursor) {
-      const anchor = await this.prisma.scratchRedemption.findFirst({ where: { id: q.cursor, clientId: v.clientId, campaignId }, select: { id: true } });
+      const anchor = await this.prisma.scratchRedemption.findFirst({ where: { id: q.cursor, clientId: v.clientId, campaignId, ...LIVE_REDEMPTION }, select: { id: true } });
       if (!anchor) throw new BadRequestException('The page marker is no longer valid — reload the list.');
     }
     const [rows, total] = await Promise.all([

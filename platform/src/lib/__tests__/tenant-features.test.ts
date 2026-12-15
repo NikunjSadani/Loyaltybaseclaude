@@ -119,14 +119,17 @@ describe('normalizeFeatures', () => {
     ];
     // + scratchHideTier ("Hide the tier from reps and outlets", owner 2026-12-07) — OFF unless stored exactly true.
     // + scratchOutletMapping ("Outlet beats + ISR mapping", owner 2026-12-07) — OFF unless stored exactly true.
-    expect(Object.keys(out).sort()).toEqual([...PRE_SCRATCH_KEYS, 'scratchCards', 'scratchOnly', 'scratchHideTier', 'scratchOutletMapping'].sort());
-    expect(out).toMatchObject({ scratchCards: false, scratchOnly: false, scratchHideTier: false, scratchOutletMapping: false });
+    // + scratchOneRedemptionPerOutlet ("One redemption per outlet per campaign", owner 2026-12-15) — OFF unless stored exactly true.
+    expect(Object.keys(out).sort()).toEqual([...PRE_SCRATCH_KEYS, 'scratchCards', 'scratchOnly', 'scratchHideTier', 'scratchOutletMapping', 'scratchOneRedemptionPerOutlet'].sort());
+    expect(out).toMatchObject({ scratchCards: false, scratchOnly: false, scratchHideTier: false, scratchOutletMapping: false, scratchOneRedemptionPerOutlet: false });
+    expect(normalizeFeatures({ ...existing, scratchOneRedemptionPerOutlet: 'true' }).scratchOneRedemptionPerOutlet).toBe(false);
+    expect(normalizeFeatures({ ...existing, scratchOneRedemptionPerOutlet: true }).scratchOneRedemptionPerOutlet).toBe(true);
     expect(normalizeFeatures({ ...existing, scratchHideTier: 'true' }).scratchHideTier).toBe(false);
     expect(normalizeFeatures({ ...existing, scratchOutletMapping: 'true' }).scratchOutletMapping).toBe(false);
     expect(normalizeFeatures({ ...existing, scratchOutletMapping: true }).scratchOutletMapping).toBe(true);
     // Adding the scratch keys to the blob changes nothing else.
-    const { scratchCards: _a, scratchOnly: _b, scratchHideTier: _e, scratchOutletMapping: _g, ...rest } = normalizeFeatures({ ...existing, scratchCards: true, scratchOnly: true, scratchHideTier: true, scratchOutletMapping: true });
-    const { scratchCards: _c, scratchOnly: _d, scratchHideTier: _f, scratchOutletMapping: _h, ...restBefore } = out;
+    const { scratchCards: _a, scratchOnly: _b, scratchHideTier: _e, scratchOutletMapping: _g, scratchOneRedemptionPerOutlet: _i, ...rest } = normalizeFeatures({ ...existing, scratchCards: true, scratchOnly: true, scratchHideTier: true, scratchOutletMapping: true, scratchOneRedemptionPerOutlet: true });
+    const { scratchCards: _c, scratchOnly: _d, scratchHideTier: _f, scratchOutletMapping: _h, scratchOneRedemptionPerOutlet: _j, ...restBefore } = out;
     expect(rest).toEqual(restBefore);
     // And every existing key still reads the stored value (spot-check across module, behaviour and nested flags).
     expect(out).toMatchObject({ visibilityInvoiceModule: true, captureBankAtRedemption: true, kycGovRegistrationDoc: true });

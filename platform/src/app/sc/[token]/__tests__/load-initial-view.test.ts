@@ -37,6 +37,10 @@ describe('loadInitialView (server first paint, §7.2)', () => {
     expect(await at(resp(404, { success: false }))).toEqual({ state: 'INVALID' });
     expect(await at(resp(200, { success: true, data: { state: 'CLOSED', reason: 'ENDED', message: 'x' } }))).toMatchObject({ state: 'CLOSED' });
     expect(await at(resp(200, { success: true, data: { state: 'REPLACED' } }))).toMatchObject({ state: 'REPLACED' });
+    expect(await at(resp(200, { success: true, data: { state: 'NO_LONGER_VALID', message: 'This link is no longer valid.' } }))).toEqual({
+      state: 'NO_LONGER_VALID',
+      message: 'This link is no longer valid.',
+    });
     expect(await at(resp(502, {}))).toEqual({ state: 'NETWORK' });
     expect(await at(new Error('down'))).toEqual({ state: 'NETWORK' });
   });

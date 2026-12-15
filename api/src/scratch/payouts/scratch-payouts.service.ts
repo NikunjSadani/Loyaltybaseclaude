@@ -54,6 +54,7 @@ import { formatDateIST, istDateKey } from '../../common/ist-date';
 import { istDayStartInstant } from '../../tds/tds.helpers';
 import { isValidScratchUpi, upiKeyOf } from '../public/scratch-upi';
 import { queueCreditedMessages } from './credited-message';
+import { scratchPayoutsLockKey } from '../redemptions-admin/redemption-admin.rules';
 import { ExportsService } from '../../exports/exports.service';
 import { ExportRefusedException } from '../../exports/export-kinds';
 import { EXPORT_SELF_HEAL_AFTER_MS, EXPORT_SELF_HEAL_MIN_INTERVAL_MS, EXPORT_STALE_HEARTBEAT_MINUTES } from '../../exports/exports-engine.constants';
@@ -295,7 +296,8 @@ type CampaignRow = Prisma.ScratchCampaignGetPayload<{ select: typeof CAMPAIGN_SE
 const num = (v: unknown): number => (typeof v === 'bigint' ? Number(v) : Number(v ?? 0));
 const big = (v: unknown): bigint => (typeof v === 'bigint' ? v : BigInt(String(v ?? 0).split('.')[0] || '0'));
 const plural = (n: number, w: string) => `${n.toLocaleString('en-IN')} ${w}${n === 1 ? '' : 's'}`;
-const lockKey = (campaignId: string) => `scratch:payouts:${campaignId}`;
+/** The payouts writer lock — ONE definition, shared with Gifsy redemption edit / delete (redemptions-admin). */
+const lockKey = scratchPayoutsLockKey;
 const utrLockKey = (clientId: string) => `scratch:utr:${clientId}`;
 
 @Injectable()
@@ -2548,6 +2550,12 @@ export class ScratchPayoutsService {
       return await this.prisma.$transaction(async (tx) => {
         await this.lock(tx, campaignId);
         const c = await this.campaign(tx, clientId, campaignId);
+        // Lock order redemption(s) → outlet — the SAME order as the outlet page's UPI capture (redemption row first, then
+        // the outlet) and Gifsy redemption edit / delete, so a correction and a capture can never deadlock (audit
+        // 2026-12-15). The outlet's redemptions are locked sorted, before the outlet row.
+        await tx.$queryRaw`
+          SELECT id FROM scratch_redemptions WHERE "clientId" = ${clientId} AND "campaignId" = ${campaignId} AND "outletId" = ${outletId}
+          ORDER BY id FOR UPDATE`;
         const locked = await tx.$queryRaw<{ id: string }[]>`
           SELECT id FROM scratch_outlets WHERE id = ${outletId} AND "clientId" = ${clientId} AND "campaignId" = ${campaignId} FOR UPDATE`;
         if (!locked.length) throw new NotFoundException('Outlet not found in this campaign');

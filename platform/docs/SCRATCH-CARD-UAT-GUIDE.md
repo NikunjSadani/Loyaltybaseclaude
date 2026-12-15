@@ -1,6 +1,6 @@
 # Scratch cards — UAT walkthrough on staging (Pladis India)
 
-_Updated 2026-12-09: + Summary rates and charts, Login history (14A–14B). Earlier: staging `fc174e6b` (approver access, Card history, head office outlet list / hierarchy / Downloads, bulk allocation by Excel, resend by channel, the two Pladis switches). Screen and button names below are taken from the code, word for word._
+_Updated 2026-12-15: + Gifsy admin Edit / Delete of an unpaid redemption (14D), with the outlet's "no longer valid" page, the Card history rows, the Approvals refusal and the new refusals in 15. Earlier (2026-12-09): + Summary rates and charts, Login history (14A–14B). Earlier: staging `fc174e6b` (approver access, Card history, head office outlet list / hierarchy / Downloads, bulk allocation by Excel, resend by channel, the two Pladis switches). Screen and button names below are taken from the code, word for word._
 _Use it for your own run-through first, then to walk Pladis through their UAT._
 
 ---
@@ -130,7 +130,7 @@ When the link opens, the outlet sees:
 3. **Scratch & Win!** — "Tap any card, then scratch it with your finger to reveal your reward." → **Scratch here!** → "Congratulations! You won ₹X".
 4. Once every card is scratched: **Total amount won**, **Payout UPI ID** (masked), and "Your reward will be paid to your UPI ID after approval by the company." After payment it reads "✅ ₹X paid to your UPI ID on <date>."
 
-✅ Also try: reopen the link (it remembers what was scratched), and open an old link after a resend ("This link has been replaced").
+✅ Also try: reopen the link (it remembers what was scratched), and open an old link after a resend ("This link has been replaced"). After Gifsy deletes the redemption, or changes its mobile, the old link shows "This link is no longer valid." (14D).
 
 ---
 
@@ -157,7 +157,7 @@ Sign in as **HO (9000000310)** → **Approvals**. (An MIS user with the approve 
 2. Approve / reject card by card, with a **Remark**. **Approve** is a filled button; **Reject** is outlined in red, so they can't be confused.
 3. Or in bulk: **Approve in bulk with Excel** → download, fill in, **Upload filled Excel** → the preview shows **Rows not applied** and why, before anything is saved.
 
-✅ Expect: two people deciding the same card at once → the second gets "Your decision for card X was NOT saved: …". Every decision is recorded under the name of the person who made it.
+✅ Expect: two people deciding the same card at once → the second gets "Your decision for card X was NOT saved: …". Every decision is recorded under the name of the person who made it. A card whose redemption Gifsy deleted and that was then given out again is refused from an old screen with "This card was re-issued after a delete — reload approvals." (in red; the list reloads by itself — 14D).
 
 ---
 
@@ -337,6 +337,69 @@ zone is visible; every figure adds up for the ZNM, NSM and head office.
 
 ---
 
+## 14D. Gifsy admin — Edit / Delete an unpaid redemption
+
+**Who:** only a **Gifsy admin** who has opened Pladis India (assumed). Head office, MIS, Gifsy staff and the sales team never see these buttons, and the server refuses them too.
+
+**Where:** **Transactions** → click the redemption to open it → **Edit** or **Delete** (next to the resend buttons).
+
+**The lock:** once **any** card of the redemption is in a payment file — exported, paid, or failed after it was exported — the redemption can no longer be changed.
+- The opened row shows **"Locked — in a payment file"** instead of the two buttons.
+- If it got locked while the dialog was open, the dialog names the payment file and its date (e.g. "Locked — card(s) already in payment file PAY-PL25-3 (12 Dec 2026).") and shows only **Close**.
+- A redemption with 194R tax records is locked the same way.
+
+**The reason:** both dialogs need a **Reason (required)**, 5 to 500 characters. "Visible to the rep and their managers in card history." The button stays grey until the reason is long enough.
+
+**Both dialogs** first show a short summary: **Outlet**, **Cards** (count · club), **Outlet progress** (Link sent / Opened / UPI given / Scratching / Scratched) and **Redeemed by** (rep, date).
+
+### Delete
+
+The confirm box lists, in plain words, exactly what will happen — for example:
+- "2 cards go back to Ravi Kumar; they can be given again."
+- "The outlet already scratched and saw ₹150." (only if it scratched)
+- "Head office approved 2 cards (₹150) — these approvals are discarded." (only if approved)
+- "The outlet's UPI ID, club and mobile link are cleared." (only when this was the outlet's only redemption)
+- "The outlet is NOT sent any message; its link will just say it's no longer valid."
+- "The outlet can be given cards again." — only when it is true. With "one redemption per outlet" on and the same shop (or its twin) still holding a redemption, or with the outlet already at its card limit, this line instead says plainly why it **cannot** be given cards again.
+- **"This cannot be undone."** (in bold red)
+
+Then **Reason** → red **Delete redemption**. What happens:
+- The cards go back to the rep **unscratched** and can be given again. A card given again gets a **new** value — never the old one.
+- The outlet's cases and cards from this redemption come off its totals.
+- When this was the outlet's **only** redemption: its club, its mobile link and the UPI ID it gave on that link are cleared.
+- Messages still waiting to go to the outlet are cancelled. **No message is sent to the outlet.** Its link now shows "This link is no longer valid."
+- The outlet can be redeemed again — also when "one redemption per outlet" is on — unless the same shop still has another redemption, or the outlet is already at its card limit (the confirm says so before you delete).
+- A message that was already on its way at that moment is checked again just before sending and is normally stopped; the note says if any may still reach the outlet.
+- It **cannot be undone**. To put it back, the rep redeems again.
+- The row disappears from Transactions; the green note above the list says what happened (e.g. "Deleted SC-PLUAT1-000004 — 2 cards are back with Ravi Kumar.").
+
+### Edit
+
+What can be changed:
+- **UPI on a mobile change (owner decision, 15 Dec 2026):** if the outlet gave its UPI ID through the old link, changing the mobile **clears it** — the new number's owner is asked for their own UPI ID on the new link before scratching. Before you save, an amber note says "The UPI ID entered through the old link (ma***ed@ybl) will be cleared; the new number will be asked for UPI."; the result says it "was cleared". A UPI ID the outlet already had before this link (or one Gifsy corrected) is kept.
+- **Outlet mobile** — the same checks as at redemption (e.g. a sales user's phone is refused). Pasting "+91 98765 43210" or "098765 43210" becomes 9876543210; any other number longer than 10 digits is refused with "Enter the outlet's 10-digit mobile number." (never cut short). A **new link goes to the new number** and the old link shows "This link is no longer valid." **No link is sent** when the campaign is closed or the outlet has already scratched every card — the grey note says so: "Mobile updated. No link sent — the campaign is closed." / "…the outlet has already scratched every card." Refused when the outlet has other redemptions on that mobile.
+- **Outlet** — **Keep this outlet**, **Move to an outlet from the list** (search → pick), **Type an outlet ID (not in the list)**, or, with "Outlet beats + ISR mapping" on, **New outlet with no ID** (Outlet name + Beat). The move runs the same mapping and "once only" checks as a redemption, **for the rep who redeemed** (not for Gifsy). The cases and cards move with it. Refused when the target outlet is in another club, would go over its card cap, or has a different UPI ID.
+- **UPI ID** is not changed here: **Change UPI ID** opens **Payments → Correct an outlet's UPI ID** (the dialog shows the outlet ID to look for).
+- **Cases cannot be edited.** To fix cases, delete the redemption and redo it.
+
+If you press Save again while the new link is still being sent (or the reply was lost), the amber note says the link "is being sent — the outcome is not known yet" — check the link's delivery on the Transactions row before pressing **Send a new link**. It never claims "not sent" when that is not known.
+
+Only what you changed is sent. If the new link did not go out on every channel, an amber note names the channel and the reason (e.g. "SMS: not sent — …"); use **Send a new link** on the row.
+
+**Safe to retry:** a double click, or pressing the button again after "It may or may not have been saved", does the change **once**. If the change was not confirmed and you close the dialog, the row is re-read so it shows what really happened. If someone deleted the redemption meanwhile, you see "This redemption was already deleted …" and the row is re-read.
+
+While the change is being saved, the dialog cannot be closed (Escape or Close shows "Working… please wait").
+
+### What others see afterwards
+
+- **Outlet's link** — "This link is no longer valid." (no cards, no retry). It appears after a delete, and on the old link after a mobile change.
+- **Card history** — each card of the redemption gets a row **"Deleted by Gifsy: <reason>"** (with who it went back to) or **"Edited by Gifsy: <reason>"** (with what changed, e.g. "Mobile 98xxxxxx01 → 98xxxxxx02"). They show in the card's story and in **All actions** (filter **Deleted by Gifsy** / **Edited by Gifsy**). The deleted redemption's **"Redeemed"** step stays in the story.
+- **Approvals** — a decision on a card that was given out again after a delete is refused with "This card was re-issued after a delete — reload approvals." The list reloads by itself.
+
+✅ Try: redeem 2 cards (XSR1) → as Gifsy admin, **Edit** the mobile to your own → the new link arrives (or the grey note says why not) and the old link says "no longer valid". Then **Delete** with a reason → read every confirm line → the cards are back with XSR1, Card history shows "Deleted by Gifsy: …", and XSR1 can redeem the same outlet again. Create a payment file for another redemption → its row says "Locked — in a payment file".
+
+---
+
 ## 15. Things to try that should be refused
 
 - Rep redeems with no cards in hand → an amber note to ask the manager to allocate cards before redeeming.
@@ -348,6 +411,11 @@ zone is visible; every figure adds up for the ZNM, NSM and head office.
 - Bulk allocation file with a hidden row → that row is rejected.
 - With "Outlet beats + ISR mapping" ON: redeem an outlet mapped to another ISR → refused; add a new outlet that is already in the list → refused.
 - A Pladis user opens `/admin/...` (other than Employee hierarchy and Downloads for head office) → sent back to scratch **Home**.
+- Head office, MIS, Gifsy staff or a sales user → no **Edit** / **Delete** on Transactions (the server refuses them too). Only an assumed Gifsy admin can (14D).
+- A redemption with a card in a payment file (exported, paid, or failed after export) → the row shows "Locked — in a payment file"; no Edit / Delete.
+- After a delete: **Send a new link** / **Get link (Gifsy)** on that redemption → "This redemption was deleted by Gifsy — no new link can be sent."
+- After a delete: the rep's redeem form that was still open for that outlet (same OTP) is refused with "This redemption was deleted by Gifsy — start a new redemption."
+- After a delete and the card given out again: approving / rejecting it from an old Approvals screen → refused with "This card was re-issued after a delete — reload approvals." (14D).
 
 ---
 

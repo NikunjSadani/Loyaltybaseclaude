@@ -287,6 +287,7 @@ function makePrisma(opts: { pageIds?: string[]; inScope?: boolean; card?: any; p
     },
     client: { findUnique: jest.fn(async () => ({ features: { scratchCards: true }, status: 'ACTIVE' })) },
     auditLog: { findMany: jest.fn(async () => opts.audits ?? []) },
+    scratchRedemptionChange: { findMany: jest.fn(async () => (opts as { changes?: unknown[] }).changes ?? []) },
     scratchClub: { findMany: jest.fn(async ({ where }: any) => (where.clientId === T ? [{ id: 'club1', name: 'Gold' }] : [])) },
     $queryRaw: jest.fn(async (strings: TemplateStringsArray, ...vals: unknown[]) => {
       const sql = Prisma.sql(strings, ...vals);

@@ -19,6 +19,7 @@
  * Self-dealing FLAGS (audit 2026-11-30, risk-flags.ts): HO / Gifsy / MIS only — per row (`flags`), `flagged=true`
  * filter on the list + export, and the dashboard "Needs attention" counts. SALES never receive them (`flags: null`).
  */
+import { LIVE_REDEMPTION } from '../redemptions-admin/redemption-admin.rules';
 import { ForbiddenException, Injectable, NotFoundException, BadRequestException, UnprocessableEntityException } from '@nestjs/common';
 import { Prisma, ScratchOutletProgress, UserRole } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -383,7 +384,7 @@ export class ScratchReportsService {
     if (onlyReps && onlyReps.length === 0) return new Map();
     const [reds, staff] = await Promise.all([
       this.prisma.scratchRedemption.findMany({
-        where: { clientId, campaignId, ...(onlyReps ? { redeemedBySalesUserId: { in: onlyReps } } : {}) },
+        where: { clientId, campaignId, ...LIVE_REDEMPTION, ...(onlyReps ? { redeemedBySalesUserId: { in: onlyReps } } : {}) },
         select: {
           id: true,
           redeemedBySalesUserId: true,
@@ -423,7 +424,8 @@ export class ScratchReportsService {
     const { scope, salesUserIds } = this.scope(v, q.scope);
     // Loaded here only for the `flagged` filter; otherwise the list / export load it for their own rows (riskFor).
     const risk = v.kind !== 'SALES' && q.flagged === 'true' ? await this.riskMap(v.clientId, campaignId) : null;
-    const and: Prisma.ScratchRedemptionWhereInput[] = [{ clientId: v.clientId, campaignId }];
+    // A redemption Gifsy deleted (soft delete, redemptions-admin) is never listed, counted or exported.
+    const and: Prisma.ScratchRedemptionWhereInput[] = [{ clientId: v.clientId, campaignId, ...LIVE_REDEMPTION }];
     if (salesUserIds) and.push({ redeemedBySalesUserId: { in: salesUserIds } });
     if (q.redeemedBy) {
       if (salesUserIds && !salesUserIds.includes(q.redeemedBy)) {
@@ -482,7 +484,7 @@ export class ScratchReportsService {
         SELECT DISTINCT ON (m."redemptionId", m.channel) m."redemptionId", m.status::text AS status, m."createdAt",
           COALESCE(m."sentAt", m."createdAt") AS "sentOrCreatedAt", d.status::text AS "receiptStatus"
         FROM scratch_messages m
-        JOIN scratch_redemptions r ON r.id = m."redemptionId" AND r."clientId" = ${clientId}
+        JOIN scratch_redemptions r ON r.id = m."redemptionId" AND r."clientId" = ${clientId} AND r."deletedAt" IS NULL
         LEFT JOIN message_delivery_receipts d ON d.id = m."receiptId" AND d."clientId" = ${clientId}
         WHERE m."clientId" = ${clientId} AND m."campaignId" = ${campaignId} AND m."redemptionId" IS NOT NULL
           AND m.kind::text IN ('LINK', 'LINK_RESEND')
@@ -506,7 +508,7 @@ export class ScratchReportsService {
     const noReportCutoff = new Date(now - SCRATCH_NO_REPORT_AFTER_MS);
     const rows = await this.prisma.$queryRaw<{ id: string }[]>`
       SELECT r.id FROM scratch_redemptions r
-      WHERE r."clientId" = ${clientId} AND r."campaignId" = ${campaignId}
+      WHERE r."clientId" = ${clientId} AND r."campaignId" = ${campaignId} AND r."deletedAt" IS NULL
         -- a link Gifsy handed over by hand ("Get link") is not a delivery problem (audit 2026-12-08)
         AND NOT EXISTS (SELECT 1 FROM scratch_link_tokens h WHERE h."clientId" = ${clientId} AND h.hash = r."linkTokenHash" AND h.source = 'ROTATE')
         AND NOT EXISTS (
@@ -639,7 +641,7 @@ export class ScratchReportsService {
     const { scope, where, risk } = await this.where(v, campaignId, q);
     const limit = q.limit ?? 25;
     if (q.cursor) {
-      const anchor = await this.prisma.scratchRedemption.findFirst({ where: { id: q.cursor, clientId: v.clientId, campaignId }, select: { id: true } });
+      const anchor = await this.prisma.scratchRedemption.findFirst({ where: { id: q.cursor, clientId: v.clientId, campaignId, ...LIVE_REDEMPTION }, select: { id: true } });
       if (!anchor) throw new BadRequestException('The page marker is no longer valid — reload the list.');
     }
     const [rows, total] = await Promise.all([
@@ -722,10 +724,14 @@ export class ScratchReportsService {
     const state = campaignLiveState(c, await this.features(v.clientId));
     const clientId = v.clientId;
     const scopeIds = v.sales ? [...v.sales.team] : null;
-    const scopeSql = scopeIds ? Prisma.sql`AND r."redeemedBySalesUserId" = ANY(${scopeIds}::text[])` : Prisma.empty;
+    // Every `r` query of the dashboard skips redemptions Gifsy deleted (soft delete, redemptions-admin).
+    const scopeSql = scopeIds
+      ? Prisma.sql`AND r."deletedAt" IS NULL AND r."redeemedBySalesUserId" = ANY(${scopeIds}::text[])`
+      : Prisma.sql`AND r."deletedAt" IS NULL`;
     const redWhere: Prisma.ScratchRedemptionWhereInput = {
       clientId,
       campaignId,
+      ...LIVE_REDEMPTION,
       ...(scopeIds ? { redeemedBySalesUserId: { in: scopeIds } } : {}),
     };
 
@@ -840,7 +846,7 @@ export class ScratchReportsService {
     const [notInListRedemptions, notInListOutlets] = await Promise.all([
       this.prisma.scratchRedemption.count({ where: { ...redWhere, outlet: { inList: false } } }),
       this.prisma.scratchOutlet.count({
-        where: { clientId, campaignId, inList: false, redemptions: { some: scopeIds ? { redeemedBySalesUserId: { in: scopeIds } } : {} } },
+        where: { clientId, campaignId, inList: false, redemptions: { some: { ...LIVE_REDEMPTION, ...(scopeIds ? { redeemedBySalesUserId: { in: scopeIds } } : {}) } } },
       }),
     ]);
 
@@ -848,7 +854,7 @@ export class ScratchReportsService {
     let zones: null | { unzonedRedemptions: number; unzonedCards: number; forcedOffRatio: number; zoneLevelLabel: string } = null;
     if (!v.sales) {
       const un = await this.prisma.scratchRedemption.aggregate({
-        where: { clientId, campaignId, zoneKey: UNZONED },
+        where: { clientId, campaignId, zoneKey: UNZONED, ...LIVE_REDEMPTION },
         _count: { _all: true },
         _sum: { cardCount: true },
       });
@@ -952,7 +958,7 @@ export class ScratchReportsService {
     // Zone table — HO / Gifsy / MIS only. ONLY the zone stored on each redemption (as GET …/zones): no hierarchy walk.
     let zoneTable: null | { zoneLevelLabel: string; rows: ReturnType<typeof zoneRows> } = null;
     if (!v.sales) {
-      const draws = await this.prisma.scratchRedemption.groupBy({ by: ['zoneKey'], where: { clientId, campaignId }, _sum: { cardCount: true } });
+      const draws = await this.prisma.scratchRedemption.groupBy({ by: ['zoneKey'], where: { clientId, campaignId, ...LIVE_REDEMPTION }, _sum: { cardCount: true } });
       const redeemedByZone = new Map<string, number>();
       for (const d of draws) redeemedByZone.set(d.zoneKey, (redeemedByZone.get(d.zoneKey) ?? 0) + (d._sum.cardCount ?? 0));
       const scratchedByZone = new Map<string, number>();
@@ -1135,7 +1141,7 @@ export class ScratchReportsService {
     broken.sort((a, b) => a.person.localeCompare(b.person));
     const draws = await this.prisma.scratchRedemption.groupBy({
       by: ['zoneKey'],
-      where: { clientId: v.clientId, campaignId },
+      where: { clientId: v.clientId, campaignId, ...LIVE_REDEMPTION },
       _count: { _all: true },
       _sum: { cardCount: true },
     });

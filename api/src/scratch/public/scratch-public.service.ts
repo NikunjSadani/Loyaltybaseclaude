@@ -71,6 +71,8 @@ export const PUBLIC_MESSAGES = {
   LOCKED: 'Too many failed attempts on this link. Please contact your sales representative for help.',
   NO_UPI: 'Please confirm your UPI ID before scratching your cards.',
   BAD_REVEAL_KEY: 'This request could not be read. Please reload the page and try again.',
+  /** Gifsy deleted the redemption, or changed its mobile (a new link went to the new number) — owner 2026-12-15. */
+  NO_LONGER_VALID: 'This link is no longer valid.',
 } as const;
 
 type ClosedReason = Exclude<CampaignLiveState, 'LIVE'>;
@@ -132,6 +134,12 @@ export interface PublicReplaced {
   message: string;
 }
 
+/** The link was stopped for good by Gifsy (redemption deleted / mobile changed) — owner 2026-12-15. */
+export interface PublicNoLongerValid {
+  state: 'NO_LONGER_VALID';
+  message: string;
+}
+
 export interface RevealResult {
   card: PublicCard | null;
   revealed: PublicCard[];
@@ -161,6 +169,7 @@ const REDEMPTION_SELECT = {
   upiIdSnapshot: true,
   publicAttempts: true,
   scratchCompletedAt: true,
+  deletedAt: true,
   campaign: { select: { name: true, redemptionOn: true, startsAt: true, endsAt: true, settings: true } },
   outlet: { select: { id: true, outletCode: true, name: true, upiId: true, upiKey: true } },
   club: { select: { name: true } },
@@ -172,6 +181,7 @@ type LoadedRedemption = Prisma.ScratchRedemptionGetPayload<{ select: typeof REDE
 type Resolved =
   | { kind: 'INVALID' }
   | { kind: 'REPLACED' }
+  | { kind: 'NO_LONGER_VALID' }
   | { kind: 'FOUND'; red: LoadedRedemption; live: CampaignLiveState; hideTier: boolean };
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -205,6 +215,9 @@ function normHost(host: string | undefined | null): string {
 
 function invalid(): NotFoundException {
   return new NotFoundException({ message: PUBLIC_MESSAGES.INVALID, details: { state: 'INVALID' } });
+}
+function noLongerValid(): GoneException {
+  return new GoneException({ message: PUBLIC_MESSAGES.NO_LONGER_VALID, details: { state: 'NO_LONGER_VALID' } });
 }
 function replaced(): GoneException {
   return new GoneException({ message: PUBLIC_MESSAGES.REPLACED, details: { state: 'REPLACED' } });
@@ -293,10 +306,13 @@ export class ScratchPublicService {
     if (!red) {
       // OQ-7: only the CURRENT hash is on the redemption; every hash ever issued is in scratch_link_tokens (unique
       // index — audit 2026-11-30), so a rotated link is recognised as REPLACED (and only on its own tenant's host).
-      const old = await this.prisma.scratchLinkToken.findUnique({ where: { hash }, select: { clientId: true } });
-      return old && old.clientId === slug ? { kind: 'REPLACED' } : { kind: 'INVALID' };
+      // A link Gifsy stopped for good (redemption deleted / mobile changed — revokedAt) says "no longer valid".
+      const old = await this.prisma.scratchLinkToken.findUnique({ where: { hash }, select: { clientId: true, revokedAt: true } });
+      if (!old || old.clientId !== slug) return { kind: 'INVALID' };
+      return old.revokedAt ? { kind: 'NO_LONGER_VALID' } : { kind: 'REPLACED' };
     }
     if (red.clientId !== slug) return { kind: 'INVALID' };
+    if (red.deletedAt) return { kind: 'NO_LONGER_VALID' };
     const client = await this.prisma.client.findUnique({
       where: { id: red.clientId },
       select: { features: true, status: true },
@@ -310,16 +326,18 @@ export class ScratchPublicService {
     const r = await this.resolve(token, host, ip);
     if (r.kind === 'INVALID') throw invalid();
     if (r.kind === 'REPLACED') throw replaced();
+    if (r.kind === 'NO_LONGER_VALID') throw noLongerValid();
     if (r.live !== 'LIVE') throw closed(r.live);
     return r.red;
   }
 
   // ── GET ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-  async view(token: string, host: string | undefined | null, ip?: string | null): Promise<PublicView | PublicClosed | PublicReplaced> {
+  async view(token: string, host: string | undefined | null, ip?: string | null): Promise<PublicView | PublicClosed | PublicReplaced | PublicNoLongerValid> {
     const r = await this.resolve(token, host, ip);
     if (r.kind === 'INVALID') throw invalid();
     if (r.kind === 'REPLACED') return { state: 'REPLACED', message: PUBLIC_MESSAGES.REPLACED };
+    if (r.kind === 'NO_LONGER_VALID') return { state: 'NO_LONGER_VALID', message: PUBLIC_MESSAGES.NO_LONGER_VALID };
     const { red } = r;
     const s = settingsOf(red.campaign.settings);
     if (r.live !== 'LIVE') {
@@ -377,9 +395,9 @@ export class ScratchPublicService {
     this.takeWrite(token, SCRATCH_PUBLIC_LIMITS.OPENED_PER_TOKEN, 'op', ip);
     const red = await this.resolveLive(token, host, ip);
     const now = new Date();
-    await this.prisma.scratchRedemption.updateMany({ where: { id: red.id, firstOpenedAt: null }, data: { firstOpenedAt: now } });
+    await this.prisma.scratchRedemption.updateMany({ where: { id: red.id, firstOpenedAt: null, deletedAt: null }, data: { firstOpenedAt: now } });
     const moved = await this.prisma.scratchRedemption.updateMany({
-      where: { id: red.id, outletProgress: 'LINK_SENT' },
+      where: { id: red.id, outletProgress: 'LINK_SENT', deletedAt: null },
       data: { outletProgress: 'OPENED' },
     });
     return { progress: moved.count === 1 ? 'OPENED' : red.outletProgress };
@@ -399,7 +417,7 @@ export class ScratchPublicService {
       throw new HttpException({ message: PUBLIC_MESSAGES.LOCKED, details: { state: 'LOCKED' } }, HttpStatus.TOO_MANY_REQUESTS);
     }
     try {
-      return await this.captureUpiChecked(red, input);
+      return await this.captureUpiChecked(red, input, hashLinkToken(token));
     } catch (e) {
       if (e instanceof CountedRefusal) {
         await this.prisma.scratchRedemption.update({ where: { id: red.id }, data: { publicAttempts: { increment: 1 } } });
@@ -409,7 +427,7 @@ export class ScratchPublicService {
     }
   }
 
-  private async captureUpiChecked(red: LoadedRedemption, input: UpiCaptureInput): Promise<{ upi: PublicUpi; progress: string }> {
+  private async captureUpiChecked(red: LoadedRedemption, input: UpiCaptureInput, hash: string): Promise<{ upi: PublicUpi; progress: string }> {
     const typed = typeof input.upiId === 'string' ? input.upiId.trim() : '';
     if (input.acceptTerms !== true || input.acceptConsent !== true) {
       throw new CountedRefusal(new BadRequestException('Please accept the terms and conditions and the UPI consent to continue.'));
@@ -444,6 +462,12 @@ export class ScratchPublicService {
 
     const now = new Date();
     return this.prisma.$transaction(async (tx) => {
+      // The redemption row first (Gifsy edit / delete lock it too, then the outlet): a delete or an outlet move that
+      // committed since the link was resolved wins — the UPI is never written onto a deleted redemption / old outlet.
+      const live = await this.assertLinkStillCurrent(tx, red.id, hash, 'UPDATE');
+      if (live.outletId !== red.outlet.id) {
+        throw new ConflictException('This link changed a moment ago. Please reload the page.');
+      }
       if (outletUpi === null) {
         let won: number;
         try {
@@ -503,21 +527,22 @@ export class ScratchPublicService {
     }
 
     // A repeat of a request whose reply was lost: answer with the card THAT key revealed — never claim another.
-    let claimed = await this.claimWithKey(red.id, key);
+    const hash = hashLinkToken(token);
+    let claimed = await this.claimWithKey(red.id, key, hash);
     if (!claimed) {
       const remaining = await this.prisma.scratchCard.count({ where: { redemptionId: red.id, revealedAt: null } });
       if (remaining > 0) {
         // Another tap holds the row lock (SKIP LOCKED skipped it) — one short retry, then answer with the list.
         // With a key the lock holder may have been our OWN earlier try: claimWithKey looks the key up first.
         if (this.retryDelayMs > 0) await new Promise((res) => setTimeout(res, this.retryDelayMs));
-        claimed = await this.claimWithKey(red.id, key);
+        claimed = await this.claimWithKey(red.id, key, hash);
       }
     }
     const replay = claimed?.replay ?? false;
 
     if (claimed && !replay) {
       await this.prisma.scratchRedemption.updateMany({
-        where: { id: red.id, outletProgress: 'UPI_CAPTURED' },
+        where: { id: red.id, outletProgress: 'UPI_CAPTURED', deletedAt: null },
         data: { outletProgress: 'SCRATCHING' },
       });
     }
@@ -542,17 +567,35 @@ export class ScratchPublicService {
   }
 
   /** Key already used ⇒ its card (replay); else one claim attempt (storing the key). */
-  private async claimWithKey(redemptionId: string, key: string | null): Promise<(PublicCard & { replay: boolean }) | null> {
+  private async claimWithKey(redemptionId: string, key: string | null, hash: string): Promise<(PublicCard & { replay: boolean }) | null> {
     if (key) {
       const prior = await this.cardByKey(redemptionId, key);
       if (prior) return { ...prior, replay: true };
     }
-    return this.claimOnce(redemptionId, key);
+    return this.claimOnce(redemptionId, key, hash);
+  }
+
+  /**
+   * Under the redemption row lock (UPDATE for the UPI write, SHARE for a reveal): the link this request came in on must
+   * STILL be the redemption's link (re-audit 2026-12-15). The link was resolved before the lock — a Gifsy delete or
+   * mobile edit (or a staff resend) that committed in between must win: deleted / revoked ⇒ NO_LONGER_VALID, rotated
+   * by a resend ⇒ REPLACED — the same answers as for a link that was already stale when it was opened.
+   */
+  private async assertLinkStillCurrent(tx: Prisma.TransactionClient, redemptionId: string, hash: string, mode: 'UPDATE' | 'SHARE') {
+    if (mode === 'UPDATE') await tx.$executeRaw`SELECT 1 FROM scratch_redemptions WHERE id = ${redemptionId} FOR UPDATE`;
+    else await tx.$executeRaw`SELECT 1 FROM scratch_redemptions WHERE id = ${redemptionId} FOR SHARE`;
+    const live = await tx.scratchRedemption.findUnique({ where: { id: redemptionId }, select: { outletId: true, deletedAt: true, linkTokenHash: true } });
+    if (!live || live.deletedAt) throw noLongerValid();
+    if (live.linkTokenHash !== hash) {
+      const t = await tx.scratchLinkToken.findUnique({ where: { hash }, select: { revokedAt: true } });
+      throw t?.revokedAt ? noLongerValid() : replaced();
+    }
+    return live;
   }
 
   /** The card this redemption revealed under `key`, if any. */
-  private async cardByKey(redemptionId: string, key: string): Promise<PublicCard | null> {
-    const row = await this.prisma.scratchCard.findFirst({
+  private async cardByKey(redemptionId: string, key: string, db: Pick<Prisma.TransactionClient, 'scratchCard'> = this.prisma): Promise<PublicCard | null> {
+    const row = await db.scratchCard.findFirst({
       where: { redemptionId, revealKey: key, revealedAt: { not: null } },
       select: { slot: true, amountPaise: true },
     });
@@ -560,13 +603,34 @@ export class ScratchPublicService {
   }
 
   /**
-   * One claim attempt. With a key, a unique violation on (redemptionId, revealKey) means a concurrent request with the
-   * SAME key revealed a card first: our UPDATE is rolled back (its card stays unrevealed) and we answer with theirs.
+   * One claim attempt.
+   *
+   * WITH a key (2026-12-15 fix — real-Postgres race): same-key requests are SERIALISED by a transaction advisory lock on
+   * (redemption, key); under it the key is looked up again and only then is the next card claimed. Without the lock two
+   * same-key requests ran their UPDATEs at once: the first locked slot 1, the second SKIPPED it and took slot 2, and
+   * whichever reached the unique index (redemptionId, revealKey) FIRST won — so sometimes slot 2 was revealed under the
+   * key and slot 1 stayed hidden (cards revealed out of order). Under the lock the second request waits, then finds the
+   * first one's card. Different keys (different taps) and key-less calls are not serialised (as before).
+   * The unique index stays the backstop: a unique violation means a same-key request won first — answer with its card.
    */
-  private async claimOnce(redemptionId: string, key: string | null): Promise<(PublicCard & { replay: boolean }) | null> {
+  private async claimOnce(redemptionId: string, key: string | null, hash: string): Promise<(PublicCard & { replay: boolean }) | null> {
     try {
-      const c = await this.claimNext(redemptionId, key);
-      return c ? { ...c, replay: false } : null;
+      if (!key) {
+        return await this.prisma.$transaction(async (tx) => {
+          // The link must still be THE link under the redemption row lock (a Gifsy edit / delete committed meanwhile wins).
+          await this.assertLinkStillCurrent(tx, redemptionId, hash, 'SHARE');
+          const c = await this.claimNext(redemptionId, null, tx);
+          return c ? { ...c, replay: false } : null;
+        });
+      }
+      return await this.prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`scratch:reveal-key:${redemptionId}:${key}`}, 0))`;
+        await this.assertLinkStillCurrent(tx, redemptionId, hash, 'SHARE');
+        const prior = await this.cardByKey(redemptionId, key, tx);
+        if (prior) return { ...prior, replay: true };
+        const c = await this.claimNext(redemptionId, key, tx);
+        return c ? { ...c, replay: false } : null;
+      });
     } catch (e) {
       if (key && isUniqueViolation(e)) {
         const prior = await this.cardByKey(redemptionId, key);
@@ -576,8 +640,8 @@ export class ScratchPublicService {
     }
   }
 
-  private async claimNext(redemptionId: string, key: string | null = null): Promise<PublicCard | null> {
-    const rows = await this.prisma.$queryRaw<{ slot: number; amountPaise: bigint }[]>`
+  private async claimNext(redemptionId: string, key: string | null = null, db: Pick<Prisma.TransactionClient, '$queryRaw'> = this.prisma): Promise<PublicCard | null> {
+    const rows = await db.$queryRaw<{ slot: number; amountPaise: bigint }[]>`
       UPDATE "scratch_cards" SET "revealedAt" = NOW(), "revealKey" = ${key}, "updatedAt" = NOW()
       WHERE "id" = (
         SELECT "id" FROM "scratch_cards"
@@ -597,7 +661,7 @@ export class ScratchPublicService {
       const won = await tx.$executeRaw`
         UPDATE "scratch_redemptions"
         SET "outletProgress" = 'SCRATCHED', "scratchCompletedAt" = NOW(), "updatedAt" = NOW()
-        WHERE "id" = ${red.id} AND "scratchCompletedAt" IS NULL
+        WHERE "id" = ${red.id} AND "scratchCompletedAt" IS NULL AND "deletedAt" IS NULL
           AND NOT EXISTS (
             SELECT 1 FROM "scratch_cards" WHERE "redemptionId" = ${red.id} AND "revealedAt" IS NULL
           )`;

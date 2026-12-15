@@ -58,7 +58,12 @@ export interface PublicReplaced {
   state: 'REPLACED';
   message?: string;
 }
-export type MicrositeInitial = PublicView | PublicClosed | PublicReplaced | { state: 'INVALID' } | { state: 'NETWORK' };
+/** The redemption behind this link was deleted by Gifsy — the link is dead for good (no newer link replaces it). */
+export interface PublicNoLongerValid {
+  state: 'NO_LONGER_VALID';
+  message?: string;
+}
+export type MicrositeInitial = PublicView | PublicClosed | PublicReplaced | PublicNoLongerValid | { state: 'INVALID' } | { state: 'NETWORK' };
 
 export interface RevealResult {
   card: PublicCard | null;

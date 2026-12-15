@@ -77,7 +77,14 @@ function makePrisma(opts: { red?: any; features?: unknown; clientStatus?: string
   const red = opts.red === undefined ? redemption() : opts.red;
   const p: any = {
     scratchRedemption: {
-      findUnique: jest.fn(async ({ where }: any) => (red && where.linkTokenHash === hashLinkToken(TOKEN) ? red : null)),
+      // By link hash (resolve) or by id (the UPI write re-reads the row under its lock — Gifsy edit / delete).
+      findUnique: jest.fn(async ({ where }: any) =>
+        red && (where.linkTokenHash === hashLinkToken(TOKEN) || (where.id && where.id === red.id))
+          ? where.id
+            ? { outletId: red.outlet?.id, deletedAt: red.deletedAt ?? null, linkTokenHash: red.linkTokenHash ?? hashLinkToken(TOKEN) }
+            : red
+          : null,
+      ),
       updateMany: jest.fn(async () => ({ count: 1 })),
       update: jest.fn(async () => ({})),
     },
@@ -159,7 +166,7 @@ describe('ScratchPublicService — GET (read-only, M6)', () => {
     const v: any = await svc(p).view(TOKEN, HOST);
     expect(v.state).toBe('REPLACED');
     // Audit 2026-11-30: an INDEXED unique lookup on the link-token history — never a JSON scan of the messages.
-    expect(p.scratchLinkToken.findUnique.mock.calls[0][0]).toEqual({ where: { hash: hashLinkToken(TOKEN) }, select: { clientId: true } });
+    expect(p.scratchLinkToken.findUnique.mock.calls[0][0]).toEqual({ where: { hash: hashLinkToken(TOKEN) }, select: { clientId: true, revokedAt: true } });
     expect(p.scratchMessage.findFirst).not.toHaveBeenCalled();
   });
 
@@ -271,8 +278,8 @@ describe('ScratchPublicService — POST /opened', () => {
     const calls = p.scratchRedemption.updateMany.mock.calls.map((c: any) => c[0]);
     expect(calls).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ where: { id: 'red1', firstOpenedAt: null }, data: { firstOpenedAt: expect.any(Date) } }),
-        expect.objectContaining({ where: { id: 'red1', outletProgress: 'LINK_SENT' }, data: { outletProgress: 'OPENED' } }),
+        expect.objectContaining({ where: { id: 'red1', firstOpenedAt: null, deletedAt: null }, data: { firstOpenedAt: expect.any(Date) } }),
+        expect.objectContaining({ where: { id: 'red1', outletProgress: 'LINK_SENT', deletedAt: null }, data: { outletProgress: 'OPENED' } }),
       ]),
     );
   });
@@ -286,6 +293,65 @@ describe('ScratchPublicService — POST /opened', () => {
   it('rotated token ⇒ 410 REPLACED', async () => {
     const p = makePrisma({ red: null, replaced: true });
     expect(await stateOf(svc(p).opened(TOKEN, HOST))).toEqual({ status: 410, state: 'REPLACED' });
+  });
+});
+
+const KEY_R = 'reveal-key-stale-0001';
+
+describe('ScratchPublicService — a link Gifsy stopped (redemption deleted / mobile changed, owner 2026-12-15)', () => {
+  it('a DELETED redemption: GET ⇒ NO_LONGER_VALID ("This link is no longer valid."); every write ⇒ 410 NO_LONGER_VALID, nothing written', async () => {
+    const p = makePrisma({ red: redemption({ deletedAt: new Date() }) });
+    await expect(svc(p).view(TOKEN, HOST)).resolves.toEqual({ state: 'NO_LONGER_VALID', message: 'This link is no longer valid.' });
+    expect(await stateOf(svc(p).opened(TOKEN, HOST))).toEqual({ status: 410, state: 'NO_LONGER_VALID' });
+    expect(await stateOf(svc(p).reveal(TOKEN, HOST))).toEqual({ status: 410, state: 'NO_LONGER_VALID' });
+    expect(await stateOf(svc(p).captureUpi(TOKEN, HOST, { upiId: 'a@ybl', method: 'MANUAL', acceptTerms: true, acceptConsent: true }))).toEqual({
+      status: 410,
+      state: 'NO_LONGER_VALID',
+    });
+    expect(p.scratchRedemption.updateMany).not.toHaveBeenCalled();
+    expect(p.scratchOutlet.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('an older link revoked by Gifsy (revokedAt) ⇒ NO_LONGER_VALID, not "replaced"; on another tenant host ⇒ INVALID', async () => {
+    const p = makePrisma({ red: null });
+    p.scratchLinkToken.findUnique.mockResolvedValue({ clientId: HOST, revokedAt: new Date() });
+    await expect(svc(p).view(TOKEN, HOST)).resolves.toEqual({ state: 'NO_LONGER_VALID', message: 'This link is no longer valid.' });
+    p.scratchLinkToken.findUnique.mockResolvedValue({ clientId: 'other-tenant', revokedAt: new Date() });
+    expect(await stateOf(svc(p).view(TOKEN, HOST))).toEqual({ status: 404, state: 'INVALID' });
+  });
+
+  it('UPI: a delete that committed after the link was read wins — the UPI is never saved on the deleted redemption', async () => {
+    const red = redemption({ upiIdSnapshot: null, outlet: { id: 'out1', outletCode: '123456', name: 'S', upiId: null, upiKey: null }, outletProgress: 'OPENED' });
+    const p = makePrisma({ red });
+    p.scratchRedemption.findUnique.mockImplementation(async ({ where }: any) => (where.id ? { outletId: 'out1', deletedAt: new Date() } : red));
+    expect(await stateOf(svc(p).captureUpi(TOKEN, HOST, { upiId: 'new@ybl', method: 'MANUAL', acceptTerms: true, acceptConsent: true }))).toEqual({
+      status: 410,
+      state: 'NO_LONGER_VALID',
+    });
+    expect(p.scratchOutlet.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('a Gifsy mobile edit / resend that rotated the link AFTER it was read wins — under the row lock, UPI capture and reveal re-check the link', async () => {
+    const upiBody = { upiId: 'new@ybl', method: 'MANUAL' as const, acceptTerms: true, acceptConsent: true };
+    const fresh = () => redemption({ upiIdSnapshot: null, outlet: { id: 'out1', outletCode: '123456', name: 'S', upiId: null, upiKey: null }, outletProgress: 'OPENED' });
+    for (const [revokedAt, state] of [[new Date(), 'NO_LONGER_VALID'], [null, 'REPLACED']] as const) {
+      // Capture: resolved on the old link; under the lock the redemption now carries ANOTHER link hash.
+      const red = fresh();
+      const p = makePrisma({ red });
+      p.scratchRedemption.findUnique.mockImplementation(async ({ where }: any) => (where.id ? { outletId: 'out1', deletedAt: null, linkTokenHash: 'a-newer-link' } : red));
+      p.scratchLinkToken.findUnique.mockResolvedValue({ clientId: HOST, revokedAt });
+      expect(await stateOf(svc(p).captureUpi(TOKEN, HOST, upiBody))).toEqual({ status: 410, state });
+      expect(p.scratchOutlet.updateMany).not.toHaveBeenCalled();
+      expect(p.scratchRedemption.updateMany).not.toHaveBeenCalled();
+      // Reveal (with and without a key): nothing claimed.
+      const q = makePrisma();
+      const r0 = redemption();
+      q.scratchRedemption.findUnique.mockImplementation(async ({ where }: any) => (where.id ? { outletId: 'out1', deletedAt: null, linkTokenHash: 'a-newer-link' } : r0));
+      q.scratchLinkToken.findUnique.mockResolvedValue({ clientId: HOST, revokedAt });
+      expect(await stateOf(svc(q).reveal(TOKEN, HOST, null, KEY_R))).toEqual({ status: 410, state });
+      expect(await stateOf(svc(q).reveal(TOKEN, HOST))).toEqual({ status: 410, state });
+      expect(q.$queryRaw).not.toHaveBeenCalled();
+    }
   });
 });
 
@@ -474,9 +540,10 @@ describe('ScratchPublicService — POST /reveal', () => {
   it('the last reveal marks SCRATCHED via a conditional update and queues ONE amount-revealed message + audit', async () => {
     const p = makePrisma();
     p.$queryRaw.mockResolvedValueOnce([{ slot: 3, amountPaise: 888800n }]);
-    p.$executeRaw.mockResolvedValueOnce(1);
+    // the completion UPDATE wins (the link-check FOR SHARE lock is another $executeRaw)
+    p.$executeRaw.mockImplementation(async (...a: any[]) => (/scratchCompletedAt/.test(sqlOf(a)) ? 1 : 0));
     const out: any = await svc(p).reveal(TOKEN, HOST);
-    const sql = sqlOf(p.$executeRaw.mock.calls[0]);
+    const sql = p.$executeRaw.mock.calls.map((c: any[]) => sqlOf(c)).find((q: string) => /scratchCompletedAt/.test(q)) ?? '';
     expect(sql).toMatch(/"scratchCompletedAt" IS NULL/);
     expect(sql).toMatch(/NOT EXISTS/);
     expect(p.scratchMessage.create).toHaveBeenCalledWith({
@@ -499,7 +566,8 @@ describe('ScratchPublicService — POST /reveal', () => {
   it('amount-revealed template missing ⇒ the outbox row is NOT_CONFIGURED with a reason (loud, not silent)', async () => {
     const p = makePrisma({ red: redemption({ campaign: campaign({ settings: {} }) }) });
     p.$queryRaw.mockResolvedValueOnce([{ slot: 3, amountPaise: 888800n }]);
-    p.$executeRaw.mockResolvedValueOnce(1);
+    // the completion UPDATE wins (the link-check FOR SHARE lock is another $executeRaw)
+    p.$executeRaw.mockImplementation(async (...a: any[]) => (/scratchCompletedAt/.test(sqlOf(a)) ? 1 : 0));
     await svc(p).reveal(TOKEN, HOST);
     expect(p.scratchMessage.create.mock.calls[0][0].data).toMatchObject({
       status: 'NOT_CONFIGURED',
@@ -512,7 +580,7 @@ describe('ScratchPublicService — POST /reveal', () => {
     p.$queryRaw.mockResolvedValueOnce([{ slot: 2, amountPaise: 777700n }]);
     await svc(p).reveal(TOKEN, HOST);
     expect(p.scratchRedemption.updateMany).toHaveBeenCalledWith({
-      where: { id: 'red1', outletProgress: 'UPI_CAPTURED' },
+      where: { id: 'red1', outletProgress: 'UPI_CAPTURED', deletedAt: null },
       data: { outletProgress: 'SCRATCHING' },
     });
   });
@@ -625,7 +693,8 @@ describe('ScratchPublicService — POST /reveal with a reveal key (lost-reply re
 
   it('a concurrent same-key request won first (unique violation on our UPDATE) ⇒ answer with ITS card, no error', async () => {
     const p = makePrisma();
-    p.scratchCard.findFirst.mockResolvedValueOnce(null).mockResolvedValueOnce({ slot: 2, amountPaise: 777700n });
+    // lookups: before the claim, again under the same-key lock (both empty), then after the unique violation.
+    p.scratchCard.findFirst.mockResolvedValueOnce(null).mockResolvedValueOnce(null).mockResolvedValueOnce({ slot: 2, amountPaise: 777700n });
     p.$queryRaw.mockRejectedValueOnce(uniqueViolation());
     const out: any = await svc(p).reveal(TOKEN, HOST, null, KEY);
     expect(p.$queryRaw).toHaveBeenCalledTimes(1);
@@ -644,12 +713,56 @@ describe('ScratchPublicService — POST /reveal with a reveal key (lost-reply re
 
   it('the row lock was held by our OWN first try (SKIP LOCKED skipped it) ⇒ the retry finds the key and returns that card', async () => {
     const p = makePrisma();
-    p.scratchCard.findFirst.mockResolvedValueOnce(null).mockResolvedValueOnce({ slot: 2, amountPaise: 777700n });
+    // first try: lookup + lookup under the lock (empty), claim skipped; retry: the key is found ⇒ no second claim.
+    p.scratchCard.findFirst.mockResolvedValueOnce(null).mockResolvedValueOnce(null).mockResolvedValueOnce({ slot: 2, amountPaise: 777700n });
     p.$queryRaw.mockResolvedValueOnce([]);
     p.scratchCard.count.mockResolvedValue(1);
     const out: any = await svc(p).reveal(TOKEN, HOST, null, KEY);
     expect(p.$queryRaw).toHaveBeenCalledTimes(1); // no second claim
     expect(out.card).toEqual({ slot: 2, amountPaise: 777700 });
+  });
+});
+
+describe('ScratchPublicService — same-key reveals are serialised (real-PG race fix 2026-12-15)', () => {
+  const KEY = 'reveal-key-race-0001';
+  it('a keyed claim runs in ONE transaction: advisory lock on (redemption, key) → key looked up again → claim', async () => {
+    const p = makePrisma();
+    const order: string[] = [];
+    p.$executeRaw.mockImplementation(async (...a: any[]) => {
+      order.push(`lock:${sqlOf(a)}|${a.slice(1).join(',')}`);
+      return 0;
+    });
+    p.scratchCard.findFirst.mockImplementation(async () => {
+      order.push('lookup');
+      return null;
+    });
+    p.$queryRaw.mockImplementationOnce(async () => {
+      order.push('claim');
+      return [{ slot: 1, amountPaise: 5000n }];
+    });
+    await svc(p).reveal(TOKEN, HOST, null, KEY);
+    expect(p.$transaction).toHaveBeenCalled();
+    expect(order[0]).toBe('lookup'); // fast path outside the lock
+    expect(order[1]).toMatch(/^lock:.*pg_advisory_xact_lock/);
+    expect(order[1]).toContain(`scratch:reveal-key:red1:${KEY}`);
+    expect(order[2]).toMatch(/^lock:.*FOR SHARE/); // the redemption row: the link must still be THE link
+    expect(order.slice(3, 5)).toEqual(['lookup', 'claim']); // looked up AGAIN under the lock, then claimed
+  });
+
+  it('a second same-key request that waited on the lock finds the first one\'s card — no claim of its own', async () => {
+    const p = makePrisma();
+    p.scratchCard.findFirst.mockResolvedValueOnce(null).mockResolvedValueOnce({ slot: 1, amountPaise: 5000n });
+    const out: any = await svc(p).reveal(TOKEN, HOST, null, KEY);
+    expect(p.$queryRaw).not.toHaveBeenCalled();
+    expect(out.card).toEqual({ slot: 1, amountPaise: 5000 });
+  });
+
+  it('no key ⇒ not serialised (no transaction, no lock) — the old behaviour', async () => {
+    const p = makePrisma();
+    p.$queryRaw.mockResolvedValueOnce([{ slot: 2, amountPaise: 777700n }]);
+    await svc(p).reveal(TOKEN, HOST);
+    // (the completion check's own UPDATE still runs — but never the same-key advisory lock)
+    expect(p.$executeRaw.mock.calls.map((c: any[]) => sqlOf(c)).join(' ')).not.toMatch(/pg_advisory_xact_lock/);
   });
 });
 

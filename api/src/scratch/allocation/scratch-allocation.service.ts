@@ -17,6 +17,7 @@
  * LOCKED` → card update + ScratchAllocation + hops + AuditLog in ONE transaction; P2002 on the per-user key (belt and
  * braces) ⇒ replay the first result. All or nothing: fewer free cards than asked ⇒ 409, nothing moves.
  */
+import { LIVE_REDEMPTION } from '../redemptions-admin/redemption-admin.rules';
 import { hidesTierFor, TIER_HIDDEN_ROLE } from '../tier-visibility';
 import {
   ConflictException,
@@ -950,7 +951,8 @@ export class ScratchAllocationService {
     });
     const redRows = await this.prisma.scratchRedemption.groupBy({
       by: ['redeemedBySalesUserId', 'clubId'],
-      where: { campaignId, clientId },
+      // A deleted redemption's cards are back in the rep's hand (HELD) — never counted as redeemed too.
+      where: { campaignId, clientId, ...LIVE_REDEMPTION },
       _sum: { cardCount: true },
     });
     return computeBalances({

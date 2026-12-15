@@ -10,7 +10,7 @@
  *                                  30 % scratched → POST /reveal → the returned amount is painted (never before)
  *   done                        — congratulations with the total + payout promise; reopening a finished link shows
  *                                  an "already scratched" summary
- *   problems                    — INVALID / REPLACED / CLOSED / NETWORK screens (StatusScreen), each honest.
+ *   problems                    — INVALID / REPLACED / CLOSED / NO_LONGER_VALID / NETWORK screens (StatusScreen), each honest.
  *
  * The server reveals slots in order; the grid position the outlet tapped is purely visual. On reload the revealed
  * amounts fill the first grid positions. Every reveal answer re-syncs the grid with the server's `revealed` list (the
@@ -50,6 +50,8 @@ function problemOf(initial: MicrositeInitial): LinkProblem | null {
       return { kind: 'REPLACED', message: initial.message };
     case 'CLOSED':
       return { kind: 'CLOSED', message: initial.message };
+    case 'NO_LONGER_VALID':
+      return { kind: 'NO_LONGER_VALID', message: initial.message };
     default:
       return null;
   }
@@ -92,6 +94,7 @@ export function ScratchMicrosite({ token, initial }: { token: string; initial: M
     if (r.state === 'INVALID') setProblem({ kind: 'INVALID' });
     else if (r.state === 'REPLACED') setProblem({ kind: 'REPLACED', message: r.message });
     else if (r.state === 'CLOSED') setProblem({ kind: 'CLOSED', message: r.message });
+    else if (r.state === 'NO_LONGER_VALID') setProblem({ kind: 'NO_LONGER_VALID', message: r.message });
     else return false;
     setActive(null);
     return true;

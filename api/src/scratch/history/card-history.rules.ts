@@ -188,7 +188,11 @@ export type TrailEventType =
   /** A failed payment later corrected to paid. */
   | 'PAYMENT_CORRECTED'
   /** SALES only: one step standing for everything that happened while the card was outside their team. */
-  | 'OUTSIDE_TEAM';
+  | 'OUTSIDE_TEAM'
+  /** Gifsy deleted the redemption (redemptions-admin): the card went back to the rep — `reason`, `ref`, `returnedTo`. */
+  | 'REDEMPTION_DELETED'
+  /** Gifsy edited the redemption (mobile / outlet) — `reason`, `ref`, `changes`. */
+  | 'REDEMPTION_EDITED';
 
 /** OUTSIDE_TEAM wording: before the team got it · with the managers above the viewer · with another (sibling) team. */
 export type OutsideKind = 'BEFORE' | 'MANAGERS' | 'OTHER_TEAM';
@@ -228,6 +232,10 @@ export interface TrailEvent {
   reason?: string | null;
   /** OUTSIDE_TEAM only. */
   outsideKind?: OutsideKind;
+  /** REDEMPTION_DELETED: the rep the card went back to. */
+  returnedTo?: PersonRef | null;
+  /** REDEMPTION_EDITED: plain change lines ("Mobile 98… → 97…", "Outlet 10001 → 10002"). */
+  changes?: string[];
 }
 
 /** Tie order when two things carry the same timestamp (they happen in this order). */
@@ -247,7 +255,28 @@ const RANK: Record<TrailEventType, number> = {
   PAYMENT_RETURNED: 8,
   PAYMENT_CORRECTED: 8,
   OUTSIDE_TEAM: 9,
+  REDEMPTION_EDITED: 9,
+  REDEMPTION_DELETED: 10,
 };
+
+/**
+ * One Gifsy edit / delete of a redemption this card was in (ScratchRedemptionChange). A DELETE also carries the
+ * redemption as it was (`before`), because the card no longer points at it: its REDEEMED step is rebuilt from there.
+ */
+export interface RedemptionChangeIn {
+  at: Date;
+  kind: 'DELETE' | 'EDIT';
+  reason: string;
+  actorId: string;
+  redeemedBySalesUserId: string;
+  before: {
+    ref?: string;
+    redeemedAt?: string;
+    outlet?: { outletCode?: string; name?: string | null };
+    cards?: Array<{ id: string; amountPaise?: string | null; revealedAt?: string | Date | null }>;
+  };
+  after: { changes?: string[] };
+}
 
 /**
  * One payout state change, from the payout import's audit rows (`metadata.source` payout-import / :bank-return /
@@ -299,6 +328,8 @@ export interface TrailCardIn {
   }>;
   /** Payout history from the audit rows (empty / absent ⇒ the export memberships are used — legacy rows). */
   payoutHistory?: PayoutHistoryIn[];
+  /** Gifsy edits / deletes of redemptions this card was in (redemptions-admin), oldest first. */
+  redemptionChanges?: RedemptionChangeIn[];
 }
 
 export interface TrailContext {
@@ -452,6 +483,35 @@ export function buildTrail(card: TrailCardIn, moves: MoveIn[], ctx: TrailContext
     }
     if (card.payoutStatus === 'FAILED' && !failedShown) {
       push(ev({ type: 'PAYMENT_FAILED', at: card.updatedAt, by: ctx.actor(card.payoutUpdatedById), reason: ctx.internal ? card.payoutFailureReason : null }), outletTouch);
+    }
+  }
+
+  // Gifsy edits / deletes (owner 2026-12-15). A deleted redemption's REDEEMED step is rebuilt from its snapshot (the card
+  // no longer points at it); its later steps (scratched / approved) went with it — the delete step says so.
+  for (const ch of card.redemptionChanges ?? []) {
+    const touch: Touch = { kind: 'OUTLET', rep: ch.redeemedBySalesUserId };
+    const ref = ch.before.ref ?? '';
+    if (ch.kind === 'DELETE') {
+      const snap = ch.before.cards?.find((k) => k.id === card.id);
+      const redeemedAt = ch.before.redeemedAt ? new Date(ch.before.redeemedAt) : null;
+      if (redeemedAt && !Number.isNaN(redeemedAt.getTime())) {
+        const revealed = !!snap?.revealedAt;
+        push(
+          ev({
+            type: 'REDEEMED',
+            at: redeemedAt,
+            by: ctx.person(ch.redeemedBySalesUserId)?.name ?? null,
+            rep: ctx.person(ch.redeemedBySalesUserId),
+            outlet: { code: ch.before.outlet?.outletCode ?? '', name: ch.before.outlet?.name ?? null },
+            ref,
+            ...visibleAmount(snap?.amountPaise ? BigInt(snap.amountPaise) : null, revealed, ctx.internal),
+          }),
+          touch,
+        );
+      }
+      push(ev({ type: 'REDEMPTION_DELETED', at: ch.at, by: ctx.actor(ch.actorId), reason: ch.reason, ref, returnedTo: ctx.person(ch.redeemedBySalesUserId) }), touch);
+    } else {
+      push(ev({ type: 'REDEMPTION_EDITED', at: ch.at, by: ctx.actor(ch.actorId), reason: ch.reason, ref, changes: ch.after.changes ?? [] }), touch);
     }
   }
 

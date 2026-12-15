@@ -111,13 +111,13 @@ export class ScratchCardDecisionController {
   @HttpCode(HttpStatus.OK)
   @Roles(...SCRATCH_APPROVER_ROLES)
   approve(@CurrentUser() user: JwtPayload, @Param('cardId') cardId: string, @Body() dto: ScratchApproveDto) {
-    return this.svc.decideOne(user, cardId, 'APPROVED', dto.remark);
+    return this.svc.decideOne(user, cardId, 'APPROVED', dto.remark, dto.redemptionId);
   }
 
   @Post(':cardId/reject')
   @HttpCode(HttpStatus.OK)
   @Roles(...SCRATCH_APPROVER_ROLES)
   reject(@CurrentUser() user: JwtPayload, @Param('cardId') cardId: string, @Body() dto: ScratchRejectDto) {
-    return this.svc.decideOne(user, cardId, 'REJECTED', dto.remark);
+    return this.svc.decideOne(user, cardId, 'REJECTED', dto.remark, dto.redemptionId);
   }
 }

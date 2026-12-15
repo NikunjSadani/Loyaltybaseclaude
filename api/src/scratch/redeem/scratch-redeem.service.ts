@@ -50,6 +50,13 @@ import {
   pendingNewOutletKey,
 } from '../outlets/outlet-mapping';
 import { fieldError, fieldHttpError, type RedeemField } from './redeem-field-errors';
+import {
+  ONCE_CHECK_FAILED_MESSAGE,
+  ONE_REDEMPTION_PER_OUTLET_MESSAGE,
+  oneRedemptionNameLockKey,
+  oneRedemptionRootLockKey,
+  scratchOneRedemptionPerOutletOn,
+} from './one-redemption-per-outlet';
 import { effectiveDelivery, loadReceiptStates, persistDeliveryFailures, SCRATCH_ACCEPTED_STATUSES, ScratchReceiptState } from './scratch-delivery-status';
 import {
   centsToCases,
@@ -105,6 +112,10 @@ const ENTITLEMENT_FIELD: Record<string, RedeemField> = {
   OUTLET_CAP_REACHED: 'outlet',
   MOBILE_CAP_REACHED: 'mobile',
 };
+
+/** Redemptions Gifsy deleted (redemptions-admin, owner 2026-12-15). */
+export const RESEND_DELETED_MESSAGE = 'This redemption was deleted by Gifsy — no new link can be sent.';
+export const REDEEM_DELETED_MESSAGE = 'This redemption was deleted by Gifsy — start a new redemption.';
 
 const OTP_NOT_FOUND_MESSAGE = 'OTP not found or expired — send a new OTP.';
 const OTP_LOCKED_MESSAGE = 'OTP locked after too many wrong attempts. Send a new OTP.';
@@ -164,6 +175,8 @@ const RESULT_SELECT = {
   otpCodeId: true,
   // Only to pick the messages that carried the CURRENT link (carriesCurrentLink) — never put in the view.
   linkTokenHash: true,
+  // Replay guard only (a redemption Gifsy deleted is never replayed) — never put in the view.
+  deletedAt: true,
   outlet: { select: { id: true, outletCode: true, outletCodeKey: true, name: true, inList: true, beatName: true } },
   club: { select: { id: true, name: true } },
   messages: {
@@ -271,15 +284,22 @@ export class ScratchRedeemService {
     return c;
   }
 
-  private async liveState(db: Db, clientId: string, c: CampaignRow): Promise<CampaignLiveState> {
+  /** The client's features as the live check sees them ({} for an INACTIVE client) — ONE read. */
+  private async liveFeatures(db: Db, clientId: string): Promise<unknown> {
     const client = await db.client.findUnique({ where: { id: clientId }, select: { features: true, status: true } });
-    const features = client && client.status !== 'INACTIVE' ? client.features : {};
-    return campaignLiveState(c, features);
+    return client && client.status !== 'INACTIVE' ? client.features : {};
   }
 
-  private async assertLive(db: Db, clientId: string, c: CampaignRow): Promise<void> {
-    const s = await this.liveState(db, clientId, c);
+  private async liveState(db: Db, clientId: string, c: CampaignRow): Promise<CampaignLiveState> {
+    return campaignLiveState(c, await this.liveFeatures(db, clientId));
+  }
+
+  /** Refuses a campaign that is not live; returns the features it read (the submit transaction reuses them). */
+  private async assertLive(db: Db, clientId: string, c: CampaignRow): Promise<unknown> {
+    const features = await this.liveFeatures(db, clientId);
+    const s = campaignLiveState(c, features);
     if (s !== 'LIVE') throw fieldError(ConflictException, `${CAMPAIGN_LIVE_MESSAGES[s]} Redemption is closed.`, 'campaign');
+    return features;
   }
 
   private mobileOf(raw: string): string {
@@ -341,6 +361,82 @@ export class ScratchRedeemService {
   }
 
   /**
+   * The client's redeem switches from ONE features read (uncached — turning a switch on / off is immediate): "Outlet
+   * beats + ISR mapping" and "One redemption per outlet per campaign". Same single read as the mapping switch alone
+   * before (no extra round trip). On a DB error nothing is guessed: the once-only rule can't be checked, so the step is
+   * refused with plain words (the rep tries again) — never treated as OFF.
+   */
+  private async switchesOf(db: Db, clientId: string): Promise<{ mapping: boolean; once: boolean }> {
+    let features: unknown;
+    try {
+      features = (await db.client.findUnique({ where: { id: clientId }, select: { features: true } }))?.features;
+    } catch (e) {
+      this.logger.error(`[scratch-redeem] could not read the client switches of ${clientId}: ${String(e)}`);
+      throw fieldError(ServiceUnavailableException, ONCE_CHECK_FAILED_MESSAGE, 'outlet');
+    }
+    return { mapping: outletMappingEnabledFrom(features), once: scratchOneRedemptionPerOutletOn(features) };
+  }
+
+  /**
+   * "One redemption per outlet per campaign" (one-redemption-per-outlet.ts) — has THIS shop already been given cards in
+   * this campaign? ONE query (an EXISTS), over the whole shop:
+   *  - the target outlet(s): an existing outlet row (`outletId`), or — for a NEW no-ID outlet — every outlet of the
+   *    campaign with the same canonical name key under the same beat key or under no beat (`nameBeat`; no row cap, so a
+   *    match beyond the duplicate check's first 5 rows still counts);
+   *  - each target's "same shop" group (Gifsy "This new outlet is the same shop as X", `tdsSameAsOutletId`): the outlet
+   *    it points to, and every outlet pointing to the same shop (siblings / dependants). ONE level is the whole model:
+   *    only a no-ID outlet can be marked, and only as the same shop as an outlet WITH an ID, which itself can never be
+   *    marked (scratch-outlets.service.ts sameShop) — so there are no chains; root = tdsSameAsOutletId ?? id;
+   *  - `idTwin`: for an outlet WITH an ID, any rep-added NO-ID outlet of the campaign with exactly the same name + beat
+   *    keys (head office uploaded the shop under its ID without its "New outlet ref" — still the same shop).
+   *
+   * A redemption Gifsy deleted (soft delete, redemptions-admin) never counts (`r."deletedAt" IS NULL` — the ONE
+   * redemption row of the EXISTS, so it covers the outlet, its same-shop group and the ID twins alike): after a delete
+   * the outlet can redeem again.
+   */
+  private async onceAlreadyGiven(
+    db: Db,
+    clientId: string,
+    campaignId: string,
+    q: { outletId: string; idTwin: { nameKey: string; beatKey: string | null } | null } | { nameBeat: { nameKey: string; beatKey: string | null } },
+  ): Promise<boolean> {
+    const targets =
+      'outletId' in q
+        ? Prisma.sql`id = ${q.outletId}`
+        : Prisma.sql`"nameKey" = ${q.nameBeat.nameKey} AND ("beatKey" = ${q.nameBeat.beatKey ?? ''} OR "beatKey" IS NULL OR "beatKey" = '')`;
+    const twin =
+      'outletId' in q && q.idTwin
+        ? Prisma.sql`OR (o."outletCode" = '' AND o."nameKey" = ${q.idTwin.nameKey} AND o."beatKey" IS NOT DISTINCT FROM ${q.idTwin.beatKey})`
+        : Prisma.empty;
+    const rows = await db.$queryRaw<{ given: boolean }[]>`
+      WITH t AS (
+        SELECT id, COALESCE("tdsSameAsOutletId", id) AS root FROM scratch_outlets
+        WHERE "clientId" = ${clientId} AND "campaignId" = ${campaignId} AND ${targets}
+      )
+      SELECT EXISTS (
+        SELECT 1 FROM scratch_redemptions r JOIN scratch_outlets o ON o.id = r."outletId"
+        WHERE r."clientId" = ${clientId} AND r."campaignId" = ${campaignId} AND r."deletedAt" IS NULL
+          AND (o.id IN (SELECT id FROM t) OR o.id IN (SELECT root FROM t) OR o."tdsSameAsOutletId" IN (SELECT root FROM t) ${twin})
+      ) AS given`;
+    return rows?.[0]?.given === true;
+  }
+
+  /**
+   * Switch "One redemption per outlet per campaign" ON: an existing outlet (by outlet ID, or a no-ID outlet picked by id)
+   * whose shop was already given cards in this campaign (onceAlreadyGiven: same-shop group + no-ID name/beat twins) is
+   * refused, next to Outlet. Checked at send-OTP, quote and inside the submit transaction under the locks. A no-op for a
+   * new outlet (no row yet — its name + beat are checked in assertMappedTarget).
+   */
+  private async assertOncePerOutlet(db: Db, clientId: string, campaignId: string, outlet: OutletRow | null): Promise<void> {
+    if (!outlet) return;
+    const nameKey = outlet.outletCode ? outletTextKey(outlet.name) : null;
+    const idTwin = nameKey ? { nameKey, beatKey: outletTextKey(outlet.beatName) } : null;
+    if (await this.onceAlreadyGiven(db, clientId, campaignId, { outletId: outlet.id, idTwin })) {
+      throw fieldError(ConflictException, ONE_REDEMPTION_PER_OUTLET_MESSAGE, 'outlet');
+    }
+  }
+
+  /**
    * Switch ON: an outlet mapped to an ISR may be redeemed only by that ISR or someone above them (downline built with
    * removed reps included — outlet-mapping.ts). 403 with the owner's plain refusal. Unmapped / new ⇒ allowed.
    */
@@ -365,7 +461,17 @@ export class ScratchRedeemService {
    */
   private async assertMappedTarget(
     db: Db,
-    a: { clientId: string; campaignId: string; role: string; salesUserId: string; outlet: OutletRow | null; byId: boolean; newOutlet: { name: string; beatName: string } | null },
+    a: {
+      clientId: string;
+      campaignId: string;
+      role: string;
+      salesUserId: string;
+      outlet: OutletRow | null;
+      byId: boolean;
+      newOutlet: { name: string; beatName: string } | null;
+      /** "One redemption per outlet per campaign" ON: a name + beat match that already has a redemption ⇒ the once-only refusal. */
+      oncePerOutlet?: boolean;
+    },
   ): Promise<void> {
     if (a.byId && !a.outlet) throw fieldError(ConflictException, OUTLET_CHANGED_MESSAGE, 'outlet');
     if (!a.byId && !a.newOutlet && !a.outlet) throw fieldError(BadRequestException, PICK_FROM_SEARCH_MESSAGE, 'outlet');
@@ -387,6 +493,12 @@ export class ScratchRedeemService {
         });
         if (Array.isArray(same) && same.length) {
           for (const o of same) if (!(await mayRedeem(o))) throw fieldError(ForbiddenException, OUTLET_MAPPED_TO_ANOTHER_ISR_MESSAGE, 'newOutletName');
+          // "One redemption per outlet per campaign" ON (owner 2026-12-15): a no-ID outlet is the same outlet by name +
+          // beat — when the match was already given cards in this campaign, say so (not "pick it from the search").
+          // The EXISTS covers every name + beat match (not just the 5 read above) and each match's same-shop group.
+          if (a.oncePerOutlet === true && (await this.onceAlreadyGiven(db, a.clientId, a.campaignId, { nameBeat: { nameKey, beatKey } }))) {
+            throw fieldError(ConflictException, ONE_REDEMPTION_PER_OUTLET_MESSAGE, 'outlet');
+          }
           // 'outlet': the screen shows it next to Outlet with "Search again" (2026-12-09).
           throw fieldError(ConflictException, OUTLET_ALREADY_IN_LIST_MESSAGE, 'outlet');
         }
@@ -475,7 +587,8 @@ export class ScratchRedeemService {
   private async mobileIssued(db: Db, clientId: string, campaignId: string, mobile: string): Promise<Map<string, number>> {
     const rows = await db.scratchRedemption.groupBy({
       by: ['clubId'],
-      where: { clientId, campaignId, outletMobile: mobile },
+      // A deleted redemption's cards went back to the rep — they no longer count against this mobile's cap.
+      where: { clientId, campaignId, outletMobile: mobile, deletedAt: null },
       _sum: { cardCount: true },
     });
     return new Map(rows.map((r) => [r.clubId, r._sum.cardCount ?? 0]));
@@ -556,11 +669,13 @@ export class ScratchRedeemService {
       throw new ForbiddenException('You hold no cards for this campaign — ask your manager to allocate cards before redeeming.');
     }
     const mobile = this.mobileOf(dto.mobile);
-    const mapping = await this.mappingOn(this.prisma, clientId);
+    const { mapping, once } = await this.switchesOf(this.prisma, clientId);
     const { code, key, newOutlet, byId } = await this.targetOf(this.prisma, clientId, campaignId, dto, mapping);
-    if (mapping && newOutlet) await this.ensureKeys(clientId, campaignId);
+    // Once-only ON: the name / beat keys of no-ID outlets are read (twins), so pre-migration rows are keyed first.
+    if ((mapping && newOutlet) || once) await this.ensureKeys(clientId, campaignId);
     const outlet = await this.findOutlet(this.prisma, clientId, campaignId, key);
-    if (mapping) await this.assertMappedTarget(this.prisma, { clientId, campaignId, role: user.role, salesUserId: su.id, outlet, byId, newOutlet });
+    if (mapping) await this.assertMappedTarget(this.prisma, { clientId, campaignId, role: user.role, salesUserId: su.id, outlet, byId, newOutlet, oncePerOutlet: once });
+    if (once) await this.assertOncePerOutlet(this.prisma, clientId, campaignId, outlet);
     if (!outlet && !newOutlet) this.assertFormat(c, code);
     await this.assertBinding(this.prisma, clientId, campaignId, key, outlet, mobile);
     await this.assertNotStaffMobile(this.prisma, clientId, mobile);
@@ -769,13 +884,15 @@ export class ScratchRedeemService {
     await this.assertLive(this.prisma, clientId, c);
     const su = await this.salesUserOf(this.prisma, user, clientId);
     const mobile = this.mobileOf(dto.mobile);
-    const mapping = await this.mappingOn(this.prisma, clientId);
+    const { mapping, once } = await this.switchesOf(this.prisma, clientId);
     const { code, key, newOutlet, byId } = await this.targetOf(this.prisma, clientId, campaignId, dto, mapping);
     const cases = parseCases(dto.cumulativeCases);
     if ('error' in cases) throw fieldError(BadRequestException, cases.error, 'cases');
-    if (mapping && newOutlet) await this.ensureKeys(clientId, campaignId);
+    if ((mapping && newOutlet) || once) await this.ensureKeys(clientId, campaignId);
     const outlet = await this.findOutlet(this.prisma, clientId, campaignId, key);
-    if (mapping) await this.assertMappedTarget(this.prisma, { clientId, campaignId, role: user.role, salesUserId: su.id, outlet, byId, newOutlet });
+    if (mapping) await this.assertMappedTarget(this.prisma, { clientId, campaignId, role: user.role, salesUserId: su.id, outlet, byId, newOutlet, oncePerOutlet: once });
+    // Switch ON: an already-redeemed outlet gets the once-only refusal — never a quote (and never "NOTHING_NEW").
+    if (once) await this.assertOncePerOutlet(this.prisma, clientId, campaignId, outlet);
     if (!outlet && !newOutlet) this.assertFormat(c, code);
     await this.assertBinding(this.prisma, clientId, campaignId, key, outlet, mobile);
     await this.assertNotStaffMobile(this.prisma, clientId, mobile);
@@ -847,7 +964,7 @@ export class ScratchRedeemService {
     if (!otpRef && !otpTyped) throw fieldError(BadRequestException, OTP_ENTER_MESSAGE, 'otp');
     if (otpTyped && !OTP_FORMAT.test(otpTyped)) throw fieldError(BadRequestException, OTP_ENTER_MESSAGE, 'otp');
     const mobile = this.mobileOf(dto.mobile);
-    const mapping = await this.mappingOn(this.prisma, clientId);
+    const { mapping, once: onceAtStart } = await this.switchesOf(this.prisma, clientId);
     const { code, key, newOutlet, byId } = await this.targetOf(this.prisma, clientId, campaignId, dto, mapping);
     const cases = parseCases(dto.cumulativeCases);
     if ('error' in cases) throw fieldError(BadRequestException, cases.error, 'cases');
@@ -867,7 +984,7 @@ export class ScratchRedeemService {
       otpRef: otpTyped ? await this.otpRefOfTypedCode(row.otpCodeId, user.sub, otpTyped) : otpRef,
     });
     const hideTier = await this.tierHidden(user, clientId);
-    if (mapping && newOutlet) await this.ensureKeys(clientId, campaignId);
+    if ((mapping && newOutlet) || onceAtStart) await this.ensureKeys(clientId, campaignId);
 
     // 1. Idempotency fast path — only for the SAME request (audit 2026-11-30: a reused key for different details ⇒ 409).
     const prior = await this.findByKey(clientId, campaignId, user.sub, dto.idempotencyKey);
@@ -978,7 +1095,8 @@ export class ScratchRedeemService {
       SELECT id FROM scratch_campaigns WHERE id = ${campaignId} AND "clientId" = ${clientId} FOR SHARE`;
     if (!locked.length) throw new NotFoundException('Campaign not found');
     const c = await this.campaign(tx, clientId, campaignId);
-    await this.assertLive(tx, clientId, c);
+    // The live check's own features read (no extra round trip) — "One redemption per outlet per campaign" is read from it.
+    const once = scratchOneRedemptionPerOutletOn(await this.assertLive(tx, clientId, c));
 
     // 3. Locks in a fixed order. First the campaign's outlet-upload lock in SHARED mode (owner decision
     //    2026-12-01, option B): an outlet-list upload confirm holds it EXCLUSIVELY, so a redemption waits the
@@ -987,7 +1105,27 @@ export class ScratchRedeemService {
     //    row, and both sides take this lock before any outlet/mobile lock. Then outlet + mobile advisory locks,
     //    then the outlet row.
     await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtextextended(${'scratch:outlets-upload:' + campaignId}, 0))`;
-    for (const k of redeemLockKeys(campaignId, key, mobile)) {
+    // "One redemption per outlet per campaign" ON (owner 2026-12-15): the SHOP is locked, not just the outlet row — so two
+    // parallel redemptions of one shop under different rows wait for each other:
+    //  - its canonical name + beat (a NEW no-ID outlet's typed name + beat, or the existing row's) — "Ravi-Kirana" vs
+    //    "Ravi Kirana", and a no-ID outlet vs the same shop uploaded under an ID;
+    //  - its same-shop root (tdsSameAsOutletId ?? id) — a no-ID outlet vs the ID outlet Gifsy marked it the same shop as.
+    // Read AFTER the shared upload lock: uploads and Gifsy "same shop" hold it exclusively, so name / beat / same-shop
+    // can't change under us. All advisory keys are taken in ONE sorted order (deadlock-free).
+    const lockKeys = redeemLockKeys(campaignId, key, mobile);
+    if (once) {
+      const row = a.newOutlet
+        ? null
+        : await tx.scratchOutlet.findFirst({
+            where: { clientId, campaignId, outletCodeKey: key },
+            select: { id: true, name: true, beatName: true, tdsSameAsOutletId: true },
+          });
+      const nk = outletTextKey(a.newOutlet ? a.newOutlet.name : row?.name);
+      if (nk) lockKeys.push(oneRedemptionNameLockKey(campaignId, nk, outletTextKey(a.newOutlet ? a.newOutlet.beatName : row?.beatName)));
+      if (row) lockKeys.push(oneRedemptionRootLockKey(campaignId, row.tdsSameAsOutletId ?? row.id));
+      lockKeys.sort();
+    }
+    for (const k of lockKeys) {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${k}, 0))`;
     }
 
@@ -1037,8 +1175,11 @@ export class ScratchRedeemService {
       SELECT id FROM scratch_outlets WHERE "campaignId" = ${campaignId} AND "outletCodeKey" = ${key} FOR UPDATE`;
     let outlet = await this.findOutlet(tx, clientId, campaignId, key);
     if (a.mapping) {
-      await this.assertMappedTarget(tx, { clientId, campaignId, role: user.role, salesUserId: su.id, outlet, byId: a.byId === true, newOutlet: a.newOutlet ?? null });
+      await this.assertMappedTarget(tx, { clientId, campaignId, role: user.role, salesUserId: su.id, outlet, byId: a.byId === true, newOutlet: a.newOutlet ?? null, oncePerOutlet: once });
     }
+    // Switch ON: re-checked HERE, under the outlet + mobile locks and the outlet row lock — of two parallel redemptions
+    // for the same outlet, the second waits on the lock, then sees the first's redemption and is refused.
+    if (once) await this.assertOncePerOutlet(tx, clientId, campaignId, outlet);
     if (!outlet && !a.newOutlet) this.assertFormat(c, a.code);
     await this.assertBinding(tx, clientId, campaignId, key, outlet, mobile);
     await this.assertNotStaffMobile(tx, clientId, mobile);
@@ -1091,6 +1232,7 @@ export class ScratchRedeemService {
 
     // 10. Write: ref, redemption, cards → ISSUED, outlet, outbox, audit.
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`scratch:ref:${campaignId}`}, 0))`;
+    // Counts DELETED redemptions too, on purpose: refs stay unique (SC-<code>-<seq>) after a Gifsy soft delete.
     const seq = (await tx.scratchRedemption.count({ where: { campaignId } })) + 1;
     const now = new Date();
 
@@ -1308,6 +1450,8 @@ export class ScratchRedeemService {
 
   /** Replay only when the reused key describes the same redemption; otherwise a loud 409 (never a silent replay). */
   private async replayChecked(row: ResultRow, now: { outletCodeKey: string; mobile: string; casesCents: number; otpRef: string }, hideTier = false) {
+    // Gifsy deleted the redemption this form created (redemptions-admin) — never replay it as if it stood.
+    if (row.deletedAt) throw fieldError(ConflictException, REDEEM_DELETED_MESSAGE, null);
     const diff = idempotencyMismatch(
       { outletCodeKey: row.outlet.outletCodeKey, outletMobile: row.outletMobile, casesAfterCents: toCents(row.casesAfter), otpCodeId: row.otpCodeId },
       now,
@@ -1394,9 +1538,10 @@ export class ScratchRedeemService {
       if (!locked.length) throw new NotFoundException('Redemption not found');
       const red = await tx.scratchRedemption.findFirst({
         where: { id: redemptionId, clientId },
-        select: { id: true, campaignId: true, outletMobile: true, outletProgress: true, redeemedBySalesUserId: true, ref: true, linkSendCount: true },
+        select: { id: true, campaignId: true, outletMobile: true, outletProgress: true, redeemedBySalesUserId: true, ref: true, linkSendCount: true, deletedAt: true },
       });
       if (!red) throw new NotFoundException('Redemption not found');
+      if (red.deletedAt) throw new ConflictException(RESEND_DELETED_MESSAGE);
       if (isSales) {
         const su = await this.salesUserOf(tx, user, clientId);
         const edges = await loadSalesHierarchy(tx, clientId);
@@ -1507,7 +1652,8 @@ export class ScratchRedeemService {
     const su = await this.salesUserOf(this.prisma, user, clientId);
     const limit = q.limit ?? 25;
     const rows = await this.prisma.scratchRedemption.findMany({
-      where: { clientId, campaignId, redeemedBySalesUserId: su.id },
+      // A redemption Gifsy deleted is not the rep's any more (its cards are back in their hand).
+      where: { clientId, campaignId, redeemedBySalesUserId: su.id, deletedAt: null },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       take: limit + 1,
       ...(q.cursor ? { cursor: { id: q.cursor }, skip: 1 } : {}),

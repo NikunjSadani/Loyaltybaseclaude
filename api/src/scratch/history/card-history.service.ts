@@ -56,6 +56,7 @@ import {
   OUTSIDE_LABEL,
   PayoutHistoryIn,
   PersonRef,
+  RedemptionChangeIn,
   stageOf,
   visibleAmount,
   withManagersNow,
@@ -224,6 +225,8 @@ interface ActionSqlRow {
   seq: number | null;
   utr: string | null;
   file: string | null;
+  /** REDEMPTION_DELETED / REDEMPTION_EDITED: the Gifsy reason. */
+  note?: string | null;
 }
 
 @Injectable()
@@ -514,6 +517,22 @@ export class ScratchCardHistoryService {
       }
     }
     add(card.redemption?.redeemedBySalesUserId);
+    // Gifsy edits / deletes of redemptions this card was in (redemptions-admin; GIN index on cardIds).
+    const changeRows = await this.prisma.scratchRedemptionChange.findMany({
+      where: { clientId, campaignId, cardIds: { has: card.id } },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      select: { createdAt: true, kind: true, reason: true, actorUserId: true, redeemedBySalesUserId: true, before: true, after: true },
+    });
+    const redemptionChanges: RedemptionChangeIn[] = (Array.isArray(changeRows) ? changeRows : []).map((x) => ({
+      at: x.createdAt,
+      kind: x.kind,
+      reason: x.reason,
+      actorId: x.actorUserId,
+      redeemedBySalesUserId: x.redeemedBySalesUserId,
+      before: (x.before ?? {}) as RedemptionChangeIn['before'],
+      after: (x.after ?? {}) as RedemptionChangeIn['after'],
+    }));
+    for (const ch of redemptionChanges) add(ch.redeemedBySalesUserId);
     // Audit S1: the full payout history (the membership keeps only the latest outcome). Indexed by (entityType, entityId).
     const audits = await this.prisma.auditLog.findMany({
       where: { entityType: 'ScratchCard', entityId: card.id, metadata: { path: ['clientId'], equals: clientId } },
@@ -533,6 +552,7 @@ export class ScratchCardHistoryService {
           card.redemption?.redeemedByUserId,
           ...card.exportLines.map((l) => l.export.createdById),
           ...payoutHistory.map((h) => h.actorId),
+          ...redemptionChanges.map((h) => h.actorId),
         ],
         team,
       ),
@@ -541,7 +561,7 @@ export class ScratchCardHistoryService {
     const person = (id: string | null) => (id ? this.personRef(clientId, personById.get(id), id) : null);
     const internal = seesAmounts(v.kind);
     const above = ScratchCardHistoryService.aboveOf(v);
-    const trail = buildTrail({ ...card, payoutHistory }, moves, { internal, campaignCode: c.code, team, above, person, actor });
+    const trail = buildTrail({ ...card, payoutHistory, redemptionChanges }, moves, { internal, campaignCode: c.code, team, above, person, actor });
     return {
       campaign: { id: c.id, name: c.name, code: c.code },
       seesAmounts: internal,
@@ -622,7 +642,7 @@ export class ScratchCardHistoryService {
     if (want('CREATED') && !teamIds) {
       part(
         Prisma.sql`'CREATED'::text AS type, c.id AS "cardId", c."cardNumber" AS "cardNumber", c."clubId" AS "clubId", NULL::text AS "fromId",
-          NULL::text AS "toId", b."createdById" AS "actorId", ${NO_OUTLET}, NULL::int AS seq, NULL::text AS utr, NULL::text AS file`,
+          NULL::text AS "toId", b."createdById" AS "actorId", ${NO_OUTLET}, NULL::int AS seq, NULL::text AS utr, NULL::text AS file, NULL::text AS note`,
         Prisma.sql`b."createdAt"`,
         Prisma.sql`('C:' || c.id)::text`,
         Prisma.sql`FROM scratch_stock_batches b JOIN scratch_cards c ON c."stockBatchId" = b.id AND c."clientId" = ${T}`,
@@ -635,7 +655,7 @@ export class ScratchCardHistoryService {
       part(
         Prisma.sql`(CASE WHEN a.kind = 'ALLOCATE' THEN 'ALLOCATED' ELSE 'RETRIEVED' END)::text AS type, c.id AS "cardId", c."cardNumber" AS "cardNumber",
           c."clubId" AS "clubId", a."fromSalesUserId" AS "fromId", a."toSalesUserId" AS "toId", a."actorUserId" AS "actorId", ${NO_OUTLET},
-          NULL::int AS seq, NULL::text AS utr, NULL::text AS file`,
+          NULL::int AS seq, NULL::text AS utr, NULL::text AS file, NULL::text AS note`,
         Prisma.sql`a."createdAt"`,
         Prisma.sql`('M:' || a.id || ':' || c.id)::text`,
         Prisma.sql`FROM scratch_allocations a CROSS JOIN LATERAL unnest(a."cardIds") AS u(cid) JOIN scratch_cards c ON c.id = u.cid AND c."clientId" = ${T}`,
@@ -648,7 +668,7 @@ export class ScratchCardHistoryService {
       part(
         Prisma.sql`'REDEEMED'::text AS type, c.id AS "cardId", c."cardNumber" AS "cardNumber", c."clubId" AS "clubId",
           r."redeemedBySalesUserId" AS "fromId", NULL::text AS "toId", r."redeemedByUserId" AS "actorId", ${OUTLET},
-          NULL::int AS seq, NULL::text AS utr, NULL::text AS file`,
+          NULL::int AS seq, NULL::text AS utr, NULL::text AS file, NULL::text AS note`,
         Prisma.sql`r."createdAt"`,
         Prisma.sql`('R:' || c.id)::text`,
         Prisma.sql`FROM scratch_cards c ${RED_JOIN}`,
@@ -659,7 +679,7 @@ export class ScratchCardHistoryService {
       part(
         Prisma.sql`'SCRATCHED'::text AS type, c.id AS "cardId", c."cardNumber" AS "cardNumber", c."clubId" AS "clubId",
           r."redeemedBySalesUserId" AS "fromId", NULL::text AS "toId", NULL::text AS "actorId", ${OUTLET},
-          NULL::int AS seq, NULL::text AS utr, NULL::text AS file`,
+          NULL::int AS seq, NULL::text AS utr, NULL::text AS file, NULL::text AS note`,
         Prisma.sql`c."revealedAt"`,
         Prisma.sql`('S:' || c.id)::text`,
         Prisma.sql`FROM scratch_cards c ${RED_JOIN}`,
@@ -671,7 +691,7 @@ export class ScratchCardHistoryService {
       part(
         Prisma.sql`c."approvalStatus"::text AS type, c.id AS "cardId", c."cardNumber" AS "cardNumber", c."clubId" AS "clubId",
           r."redeemedBySalesUserId" AS "fromId", NULL::text AS "toId", c."approvedById" AS "actorId", ${OUTLET},
-          NULL::int AS seq, NULL::text AS utr, NULL::text AS file`,
+          NULL::int AS seq, NULL::text AS utr, NULL::text AS file, NULL::text AS note`,
         Prisma.sql`c."approvedAt"`,
         Prisma.sql`('D:' || c.id)::text`,
         Prisma.sql`FROM scratch_cards c ${RED_JOIN}`,
@@ -685,7 +705,7 @@ export class ScratchCardHistoryService {
       part(
         Prisma.sql`'PAYMENT_FILE'::text AS type, c.id AS "cardId", c."cardNumber" AS "cardNumber", c."clubId" AS "clubId",
           r."redeemedBySalesUserId" AS "fromId", NULL::text AS "toId", e."createdById" AS "actorId", ${OUTLET},
-          e.seq AS seq, NULL::text AS utr, NULL::text AS file`,
+          e.seq AS seq, NULL::text AS utr, NULL::text AS file, NULL::text AS note`,
         Prisma.sql`l."createdAt"`,
         Prisma.sql`('F:' || l.id)::text`,
         PAY_JOIN,
@@ -705,7 +725,7 @@ export class ScratchCardHistoryService {
           r."redeemedBySalesUserId" AS "fromId", NULL::text AS "toId", a."actorId" AS "actorId", ${OUTLET}, NULL::int AS seq,
           (CASE WHEN a.metadata->>'source' = 'payout-import:bank-return' THEN a."oldValues"->>'returnedUtr'
                 WHEN a."newValues"->>'payoutStatus' = 'PAID' THEN a."newValues"->>'utr' ELSE NULL END) AS utr,
-          a.metadata->>'exportCode' AS file`,
+          a.metadata->>'exportCode' AS file, NULL::text AS note`,
         Prisma.sql`a."createdAt"`,
         Prisma.sql`('A:' || a.id)::text`,
         Prisma.sql`FROM scratch_cards c ${RED_JOIN}
@@ -720,7 +740,7 @@ export class ScratchCardHistoryService {
         part(
           Prisma.sql`(CASE WHEN l.outcome = 'PAID' THEN 'PAID' ELSE 'PAYMENT_FAILED' END)::text AS type, c.id AS "cardId", c."cardNumber" AS "cardNumber",
             c."clubId" AS "clubId", r."redeemedBySalesUserId" AS "fromId", NULL::text AS "toId", c."payoutUpdatedById" AS "actorId", ${OUTLET},
-            e.seq AS seq, (CASE WHEN l.outcome = 'PAID' THEN l.utr ELSE NULL END) AS utr, NULL::text AS file`,
+            e.seq AS seq, (CASE WHEN l.outcome = 'PAID' THEN l.utr ELSE NULL END) AS utr, NULL::text AS file, NULL::text AS note`,
           Prisma.sql`l."outcomeAt"`,
           Prisma.sql`('O:' || l.id)::text`,
           PAY_JOIN,
@@ -729,6 +749,24 @@ export class ScratchCardHistoryService {
                               AND x.metadata->>'source' = ANY(${PAYOUT_SOURCES}::text[]))${repScope}${repPerson(Prisma.sql`c."payoutUpdatedById"`)}`,
         );
       }
+    }
+
+    // Gifsy edits / deletes of a redemption (redemptions-admin) — one row per card of the change. The outlet / ref come
+    // from the change's snapshot (a deleted redemption's cards no longer point at it). SALES: their team's reps only.
+    if (want('REDEMPTION_DELETED', 'REDEMPTION_EDITED')) {
+      const kinds = q.type === 'REDEMPTION_DELETED' ? ['DELETE'] : q.type === 'REDEMPTION_EDITED' ? ['EDIT'] : ['DELETE', 'EDIT'];
+      part(
+        Prisma.sql`(CASE WHEN g.kind = 'DELETE' THEN 'REDEMPTION_DELETED' ELSE 'REDEMPTION_EDITED' END)::text AS type, c.id AS "cardId",
+          c."cardNumber" AS "cardNumber", c."clubId" AS "clubId", g."redeemedBySalesUserId" AS "fromId", NULL::text AS "toId",
+          g."actorUserId" AS "actorId", g.before->'outlet'->>'outletCode' AS "outletCode", g.before->'outlet'->>'name' AS "outletName",
+          g.before->>'ref' AS ref, NULL::int AS seq, NULL::text AS utr, NULL::text AS file, g.reason AS note`,
+        Prisma.sql`g."createdAt"`,
+        Prisma.sql`('G:' || g.id || ':' || c.id)::text`,
+        Prisma.sql`FROM scratch_redemption_changes g CROSS JOIN LATERAL unnest(g."cardIds") AS u(cid) JOIN scratch_cards c ON c.id = u.cid AND c."clientId" = ${T}`,
+        Prisma.sql`g."clientId" = ${T} AND g."campaignId" = ${C} AND g.kind::text = ANY(${kinds}::text[]) AND ${cardF}
+          ${teamIds ? Prisma.sql`AND g."redeemedBySalesUserId" = ANY(${teamIds}::text[])` : Prisma.empty}
+          ${personIds ? Prisma.sql`AND (g."redeemedBySalesUserId" = ANY(${pIds}::text[]) OR g."actorUserId" = ANY(${aIds}::text[]))` : Prisma.empty}`,
+      );
     }
 
     const base = {
@@ -791,6 +829,13 @@ export class ScratchCardHistoryService {
           from = outlet(r);
           to = file(r);
           break;
+        case 'REDEMPTION_DELETED':
+          from = outlet(r);
+          to = party(r.fromId, false);
+          break;
+        case 'REDEMPTION_EDITED':
+          from = outlet(r);
+          break;
         default: // PAID / PAYMENT_FAILED / PAYMENT_RETURNED / PAYMENT_CORRECTED
           from = file(r);
           to = outlet(r);
@@ -806,6 +851,8 @@ export class ScratchCardHistoryService {
         by,
         /** PAID / PAYMENT_CORRECTED: the paid UTR · PAYMENT_RETURNED: the UTR the bank returned (audit N7). */
         utr: r.type === 'PAID' || r.type === 'PAYMENT_CORRECTED' || r.type === 'PAYMENT_RETURNED' ? r.utr : null,
+        /** REDEMPTION_DELETED / REDEMPTION_EDITED: "Deleted by Gifsy: <reason>" / "Edited by Gifsy: <reason>". */
+        note: r.type === 'REDEMPTION_DELETED' ? `Deleted by Gifsy: ${r.note ?? ''}` : r.type === 'REDEMPTION_EDITED' ? `Edited by Gifsy: ${r.note ?? ''}` : null,
       };
     });
     const last = pageRows[pageRows.length - 1];

@@ -128,6 +128,10 @@ export interface FeatureFlags {
   // outlet list, redemption restricted to the mapped ISR + their managers, searchable outlet picker + blank-ID new
   // outlets. Gifsy-only scratch sub-switch. Default OFF (absent = OFF). Enforced server-side (scratch/outlets/outlet-mapping.ts).
   scratchOutletMapping?: boolean;
+  // "One redemption per outlet per campaign" (owner-approved 2026-12-15, TENANT-SCOPED — Pladis): an outlet (by outlet ID,
+  // or by name + beat when it has no ID) can be given cards only once in each campaign. Gifsy-only scratch sub-switch.
+  // Default OFF (absent = OFF). Enforced server-side (api/src/scratch/redeem/one-redemption-per-outlet.ts).
+  scratchOneRedemptionPerOutlet?: boolean;
 
   // Partner app tab visibility (CLIENT_ADMIN cannot change these)
   partnerApp: {

@@ -168,8 +168,10 @@ interface DecisionIn {
 interface ApplyResult {
   /** Cards actually changed (conditional update won). */
   applied: { cardId: string; redemptionId: string; decision: ApprovalDecision; amountPaise: bigint; cardNumber: string }[];
-  /** Cards that were no longer PENDING when the update ran (someone else decided them). */
+  /** Cards that were no longer PENDING when the update ran (someone else decided them) — or re-issued (below). */
   lost: string[];
+  /** Of `lost`: cards no longer under the redemption the decision was made for (deleted by Gifsy, then given again). */
+  reissued: Set<string>;
   /** APPROVED messages queued (one per redemption that just became fully decided with ≥ 1 approval). */
   queued: { messageId: string; redemptionId: string; ref: string; approvedCards: number; approvedPaise: bigint }[];
   /** Per touched redemption: what happens next with its outlet message. */
@@ -206,6 +208,9 @@ async function xlsxBuffer(build: (xw: XlsxStreamWriter) => Promise<void>): Promi
   await ended;
   return Buffer.concat(chunks);
 }
+
+/** A decision for a card that Gifsy deleted and that was given again under another redemption (audit 2026-12-15). */
+export const CARD_REISSUED_MESSAGE = 'This card was re-issued after a delete — reload approvals.';
 
 @Injectable()
 export class ScratchApprovalsService {
@@ -471,7 +476,12 @@ export class ScratchApprovalsService {
 
   // ── POST one card ───────────────────────────────────────────────────────────────────────────────────────────────
 
-  async decideOne(user: JwtPayload, cardId: string, decision: ApprovalDecision, rawRemark: string | undefined) {
+  /**
+   * `expectedRedemptionId` = the redemption the approver was looking at (the screen sends it). A card Gifsy deleted and
+   * that was then given again is under ANOTHER redemption — an old screen's decision must never land on it (audit
+   * 2026-12-15). Internal callers may omit it (the redemption read here is used — still checked in the UPDATE).
+   */
+  async decideOne(user: JwtPayload, cardId: string, decision: ApprovalDecision, rawRemark: string | undefined, expectedRedemptionId?: string) {
     const clientId = await this.clientOf(user);
     const checked = checkDecision(decision, rawRemark ?? '');
     if ('error' in checked) throw new BadRequestException(checked.error);
@@ -483,6 +493,7 @@ export class ScratchApprovalsService {
         select: { id: true, campaignId: true, cardNumber: true, status: true, redemptionId: true, approvalStatus: true, approvedAt: true, approvedById: true },
       });
       if (!card) throw new NotFoundException('Card not found');
+      if (expectedRedemptionId !== undefined && card.redemptionId !== expectedRedemptionId) throw new ConflictException(CARD_REISSUED_MESSAGE);
       if (card.status !== 'ISSUED' || !card.redemptionId) {
         throw new ConflictException(`Card ${card.cardNumber} has not been given to an outlet yet — only cards sent to an outlet can be approved or rejected.`);
       }
@@ -491,6 +502,7 @@ export class ScratchApprovalsService {
       const r = await this.applyDecisions(tx, user, clientId, c, [{ cardId: card.id, redemptionId: card.redemptionId, decision, remark: checked.remark }], {
         source: 'single',
       });
+      if (r.reissued.size) throw new ConflictException(CARD_REISSUED_MESSAGE);
       if (r.lost.length) {
         throw new ConflictException(`Someone else decided card ${card.cardNumber} just now — reload to see their decision.`);
       }
@@ -582,19 +594,28 @@ export class ScratchApprovalsService {
     const applied: ApplyResult['applied'] = [];
     for (let i = 0; i < decisions.length; i += UPDATE_CHUNK) {
       const part = decisions.slice(i, i + UPDATE_CHUNK);
-      const values = Prisma.join(part.map((d) => Prisma.sql`(${d.cardId}::text, ${d.decision}::text, ${d.remark}::text)`));
+      const values = Prisma.join(part.map((d) => Prisma.sql`(${d.cardId}::text, ${d.decision}::text, ${d.remark}::text, ${d.redemptionId}::text)`));
       const rows = await tx.$queryRaw<{ id: string; redemptionId: string; approvalStatus: ApprovalDecision; amountPaise: bigint | null; cardNumber: string }[]>`
         UPDATE scratch_cards AS c
         SET "approvalStatus" = v.d::"ScratchApprovalStatus", "approvalRemark" = v.r, "approvedById" = ${user.sub},
             "approvedAt" = ${now}, "updatedAt" = ${now}
-        FROM (VALUES ${values}) AS v(id, d, r)
+        FROM (VALUES ${values}) AS v(id, d, r, red)
         WHERE c.id = v.id AND c."clientId" = ${clientId} AND c."campaignId" = ${c.id}
           AND c.status = 'ISSUED' AND c."approvalStatus" = 'PENDING'
+          -- The card must still be under the redemption the decision was made for (and whose row is locked above): a
+          -- card Gifsy deleted and then gave again is NEVER decided by an old screen / file (audit 2026-12-15).
+          AND c."redemptionId" = v.red
         RETURNING c.id, c."redemptionId", c."approvalStatus"::text AS "approvalStatus", c."amountPaise", c."cardNumber"`;
       for (const r of rows) applied.push({ cardId: r.id, redemptionId: r.redemptionId, decision: r.approvalStatus, amountPaise: big(r.amountPaise), cardNumber: r.cardNumber });
     }
     const won = new Set(applied.map((a) => a.cardId));
     const lost = decisions.filter((d) => !won.has(d.cardId)).map((d) => d.cardId);
+    const reissued = new Set<string>();
+    if (lost.length) {
+      const expected = new Map(decisions.map((d) => [d.cardId, d.redemptionId]));
+      const now2 = await tx.scratchCard.findMany({ where: { id: { in: lost }, clientId }, select: { id: true, redemptionId: true } });
+      for (const k of now2) if (k.redemptionId !== expected.get(k.id)) reissued.add(k.id);
+    }
     const remarkOf = new Map(decisions.map((d) => [d.cardId, d.remark]));
 
     if (applied.length) {
@@ -672,7 +693,7 @@ export class ScratchApprovalsService {
     if (touched.length) {
       await queueCreditedMessages(tx, { clientId, campaignId: c.id, settings: c.settings, redemptionIds: touched, actorUserId: user.sub, now });
     }
-    return { applied, lost, queued, redemptions };
+    return { applied, lost, reissued, queued, redemptions };
   }
 
   // ── Excel import ────────────────────────────────────────────────────────────────────────────────────────────────
@@ -898,7 +919,9 @@ export class ScratchApprovalsService {
             ref: a.ref,
             decision: a.decision,
             kind: 'REFUSED',
-            reason: `Card ${a.cardNumber} was decided by someone else while this file was being applied — reload to see that decision.`,
+            reason: r.reissued.has(a.cardId)
+              ? `${CARD_REISSUED_MESSAGE} (card ${a.cardNumber}, file row for ${a.ref})`
+              : `Card ${a.cardNumber} was decided by someone else while this file was being applied — reload to see that decision.`,
           });
         }
         parts.push({ part: i + 1, redemptions: ids.length, rows: rows.length, applied: r.applied.length, messagesQueued: r.queued.length, ok: true, error: null });

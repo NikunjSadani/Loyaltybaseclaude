@@ -92,6 +92,8 @@ export function normalizeFeatures(raw: unknown): FeatureFlags {
     scratchHideTier:         f.scratchHideTier === true,
     // Strict, default OFF: only a real boolean true turns on outlet beats + ISR mapping (owner 2026-12-07).
     scratchOutletMapping:    f.scratchOutletMapping === true,
+    // Strict, default OFF: only a real boolean true limits an outlet to one redemption per campaign (owner 2026-12-15).
+    scratchOneRedemptionPerOutlet: f.scratchOneRedemptionPerOutlet === true,
     partnerApp: {
       showSchemes:     bool(pa.showSchemes,     d.partnerApp.showSchemes),
       showInvoices:    bool(pa.showInvoices,    d.partnerApp.showInvoices),

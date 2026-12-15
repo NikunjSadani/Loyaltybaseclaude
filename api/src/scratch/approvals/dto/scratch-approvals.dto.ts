@@ -23,11 +23,15 @@ export class ScratchApprovalListQueryDto extends ScratchApprovalFiltersDto {
 
 /** POST /v1/scratch/cards/:cardId/approve */
 export class ScratchApproveDto {
+  /** The redemption the approver was looking at — a card re-issued after a Gifsy delete is refused (audit 2026-12-15). */
+  @IsString({ message: 'This page is out of date — reload approvals.' }) @MaxLength(64) redemptionId!: string;
   @IsOptional() @IsString() @MaxLength(APPROVAL_REMARK_MAX) remark?: string;
 }
 
 /** POST /v1/scratch/cards/:cardId/reject — a remark is required (checked in the service so the message is plain). */
 export class ScratchRejectDto {
+  /** The redemption the approver was looking at — a card re-issued after a Gifsy delete is refused (audit 2026-12-15). */
+  @IsString({ message: 'This page is out of date — reload approvals.' }) @MaxLength(64) redemptionId!: string;
   @IsOptional() @IsString() @MaxLength(APPROVAL_REMARK_MAX) remark?: string;
 }
 

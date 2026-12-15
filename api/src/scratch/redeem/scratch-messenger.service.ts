@@ -84,6 +84,7 @@ const MSG = {
   emptyVar: (t: string) => `Not sent — the template variable "${t}" has no value.`,
   stale: 'Not sent — replaced by a newer link before it went out.',
   alreadySent: 'Not sent — the amount message was already sent for this redemption (sent once only).',
+  redemptionDeleted: 'Not sent — the redemption was deleted by Gifsy.',
   noRedemption: 'Not sent — the message has no redemption.',
   missingLink: 'Not sent — the link was not available to the sender (it is never stored). Use Resend to issue a new link.',
   /** Q8 (owner 2026-12-03): a CREDITED message whose paid total is ₹0 at send time is never sent. */
@@ -332,6 +333,7 @@ export class ScratchMessengerService {
         cardCount: true,
         linkTokenHash: true,
         amountMessageSentAt: true,
+        deletedAt: true,
         outlet: { select: { outletCode: true, name: true } },
         club: { select: { name: true } },
         campaign: { select: { name: true, endsAt: true, settings: true } },
@@ -339,6 +341,9 @@ export class ScratchMessengerService {
       },
     });
     if (!red) return fail('FAILED', MSG.noRedemption);
+    // Gifsy deleted the redemption (redemptions-admin) — a row that was already claimed for sending when the delete ran
+    // is NOT sent: checked here, at send time, and recorded as cancelled (re-audit 2026-12-15).
+    if (red.deletedAt) return fail('FAILED', MSG.redemptionDeleted);
 
     const client = await this.prisma.client.findUnique({ where: { id: row.clientId }, select: { features: true, status: true } });
     if (!client || client.status === 'INACTIVE' || !scratchFlagsOf(client.features).scratchCards) return fail('FAILED', MSG.moduleOff);

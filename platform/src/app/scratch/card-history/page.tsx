@@ -25,6 +25,7 @@ import {
   actionLabel,
   amountText,
   CARD_ACTION_TYPES,
+  GIFSY_FIX_ACTION_TYPES,
   CARD_STAGES,
   cardHistoryApi,
   eventText,
@@ -410,6 +411,8 @@ const DOT: Partial<Record<TrailEvent['type'], string>> = {
   APPROVED: 'bg-purple-500',
   SCRATCHED: 'bg-amber-500',
   OUTSIDE_TEAM: 'bg-gray-400',
+  REDEMPTION_DELETED: 'bg-red-500',
+  REDEMPTION_EDITED: 'bg-amber-500',
 };
 
 function Trail({ data }: { data: CardHistoryDetail }) {
@@ -485,7 +488,10 @@ type FeedState = { status: 'idle' } | { status: 'loading' } | { status: 'error';
 
 function ActionsTab({ me, campaign, active, onOpenCard }: { me: ScratchMe; campaign: ScratchMeCampaign; active: boolean; onOpenCard: (c: CardRef) => void }) {
   const sales = me.kind === 'SALES';
-  const types = sales ? CARD_ACTION_TYPES.filter((t) => t !== 'CREATED') : CARD_ACTION_TYPES;
+  // The Gifsy redemption fixes (Deleted / Edited by Gifsy) are offered only once the server lists them for this viewer.
+  const [serverTypes, setServerTypes] = useState<CardActionType[] | null>(null);
+  const baseTypes = sales ? CARD_ACTION_TYPES.filter((t) => t !== 'CREATED') : CARD_ACTION_TYPES;
+  const types = [...baseTypes, ...GIFSY_FIX_ACTION_TYPES.filter((t) => serverTypes?.includes(t) && !baseTypes.includes(t))];
   const [draft, setDraft] = useState<CardActionFilters>({});
   const [filters, setFilters] = useState<CardActionFilters>({});
   const [feed, setFeed] = useState<FeedState>({ status: 'idle' });
@@ -504,6 +510,7 @@ function ActionsTab({ me, campaign, active, onOpenCard }: { me: ScratchMe; campa
     const r = await cardHistoryApi.actions(campaign.id, filters, null, req.signal);
     if (!req.isLatest()) return;
     setFeed(r.ok ? { status: 'ready', page: r.data, items: r.data.items } : { status: 'error', message: r.message });
+    if (r.ok && Array.isArray(r.data.types)) setServerTypes(r.data.types);
   }, [campaign.id, filters, begin]);
   useEffect(() => {
     if (started) void load();
@@ -641,7 +648,7 @@ function ActionsTab({ me, campaign, active, onOpenCard }: { me: ScratchMe; campa
                     {a.club && <span className="ml-2 text-xs text-gray-500 lg:ml-0 lg:block">{a.club.name}</span>}
                   </span>
                   <span>
-                    <Badge variant={a.type === 'REJECTED' || a.type === 'PAYMENT_FAILED' || a.type === 'PAYMENT_RETURNED' ? 'danger' : a.type === 'PAID' || a.type === 'PAYMENT_CORRECTED' ? 'success' : 'default'}>
+                    <Badge variant={a.type === 'REJECTED' || a.type === 'PAYMENT_FAILED' || a.type === 'PAYMENT_RETURNED' || a.type === 'REDEMPTION_DELETED' ? 'danger' : a.type === 'PAID' || a.type === 'PAYMENT_CORRECTED' ? 'success' : 'default'}>
                       {actionLabel(a.type)}
                     </Badge>
                   </span>
@@ -649,6 +656,11 @@ function ActionsTab({ me, campaign, active, onOpenCard }: { me: ScratchMe; campa
                     <span className="lg:hidden text-xs text-gray-500">From → To: </span>
                     {fromTo(a)}
                     {a.utr ? <span className="block text-xs text-gray-500">{a.type === 'PAYMENT_RETURNED' ? 'Returned UTR' : 'UTR'} {a.utr}</span> : null}
+                    {a.note ? (
+                      <span className="block text-xs text-gray-700" data-testid="action-note">
+                        {a.note}
+                      </span>
+                    ) : null}
                   </span>
                   <span className="break-words text-gray-700">
                     <span className="lg:hidden text-xs text-gray-500">By: </span>
