@@ -528,7 +528,7 @@ describe('SalesService', () => {
         id, phone, isParent: false, deletedAt: null, wallets: [], _count: { kycSubmissions: 0 }, kycSubmissions: [], ...extra,
       });
       mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
-        row('enrolled', '9000000001', p('cp1', '+91 98765 00088')),
+        row('enrolled', '9000000001', p('cp1', '+91 98765 00088', { outlets: [{ parentId: 'G' }, { parentId: 'H' }, { parentId: 'G' }] })),
         row('unenrolled', '9000000002', null),
         row('parent-partner', null, p('cp2', '9000000003', { isParent: true })),
         row('removed-partner', null, p('cp3', '9000000004', { deletedAt: new Date() })),
@@ -538,6 +538,11 @@ describe('SalesService', () => {
       const byId = Object.fromEntries(res.outlets.map((o: { id: string; partnerPhone: unknown }) => [o.id, o.partnerPhone]));
       expect(byId).toEqual({ enrolled: '+91 98765 00088', unenrolled: null, 'parent-partner': null, 'removed-partner': null });
       expect(res.phoneUniqueness).toBe(true);
+      // The partner's owner groups (any of its outlets) — the server's `outlets.some.parentId` set; [] without a partner.
+      const groups = Object.fromEntries(res.outlets.map((o: { id: string; partnerGroupIds: unknown }) => [o.id, o.partnerGroupIds]));
+      expect(groups).toEqual({ enrolled: ['G', 'H'], unenrolled: [], 'parent-partner': [], 'removed-partner': [] });
+      const partnerSelect = mockPrisma.salesUserAssignment.findMany.mock.calls[0][0].include.outlet.select.partner.select;
+      expect(partnerSelect.outlets).toEqual({ where: { parentId: { not: null } }, select: { parentId: true }, distinct: ['parentId'] });
 
       mockTenantSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: VIS_CONFIG, uniquenessPolicy: { phone: false } });
       expect((await service.getMyOutlets(caller)).phoneUniqueness).toBe(false);

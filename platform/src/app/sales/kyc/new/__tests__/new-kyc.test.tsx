@@ -311,6 +311,55 @@ describe('KYC Form — A6: server-parity phone pre-check (enrolled only · polic
   });
 });
 
+// A7 — same-group exemption at PARTNER level (server: `NOT outlets.some.parentId == ourParentId`). Partner P owns A
+// (group G) and B (ungrouped); a KYC for C in G typing P's number must pass — even though the B row is ungrouped.
+describe('KYC Form — A7: same-group exemption is partner-level (mirrors the server)', () => {
+  const outlets = [
+    { id: 'o-a', outletCode: 'OC-A', name: 'Shop A', district: 'B', type: 'SSS', kycStatus: 'APPROVED',
+      mobile: '9876500101', partnerPhone: '9876500101', parentId: 'G', partnerId: 'p-P', partnerGroupIds: ['G'] },
+    { id: 'o-b', outletCode: 'OC-B', name: 'Shop B', district: 'B', type: 'SSS', kycStatus: 'APPROVED',
+      mobile: '9876500101', partnerPhone: '9876500101', parentId: null, partnerId: 'p-P', partnerGroupIds: ['G'] },
+    { id: 'o-c', outletCode: 'OC-C', name: 'Shop C', district: 'B', type: 'SSS', kycStatus: 'NOT_STARTED',
+      mobile: '', parentId: 'G', partnerId: null },
+    // Partner Q only has an outlet in ANOTHER group H → still a conflict for C.
+    { id: 'o-q', outletCode: 'OC-Q', name: 'Shop Q', district: 'B', type: 'SSS', kycStatus: 'APPROVED',
+      mobile: '9876500202', partnerPhone: '9876500202', parentId: 'H', partnerId: 'p-Q', partnerGroupIds: ['H'] },
+  ];
+  beforeEach(() => {
+    vi.stubGlobal('fetch', vi.fn((url: string) => {
+      const u = String(url);
+      if (u.includes('/api/sales/outlets'))
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: { outlets, phoneUniqueness: true } }) });
+      if (u.includes('/api/kyc/phone-available'))
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: { available: true, conflictType: null } }) });
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: {} }) });
+    }));
+  });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  async function typeOnC(number: string) {
+    const user = userEvent.setup();
+    render(<NewKYCPage />);
+    await user.click(screen.getByTestId('outlet-dropdown-trigger'));
+    await user.click(await screen.findByTestId('outlet-option-o-c'));
+    await user.click(screen.getByRole('button', { name: /continue/i }));
+    const mobile = await screen.findByPlaceholderText('9876543210');
+    await user.clear(mobile);
+    await user.type(mobile, number);
+  }
+
+  it("A7a: the number of a partner with ANY outlet in C's group is not a conflict (even via its ungrouped outlet B)", async () => {
+    await typeOnC('9876500101');
+    await waitFor(() => expect(screen.getByTitle('Number available')).toBeInTheDocument());
+    expect(screen.queryByText('Number already in use')).toBeNull();
+  });
+
+  it("A7b: a partner whose outlets are all in ANOTHER group still conflicts", async () => {
+    await typeOnC('9876500202');
+    expect(await screen.findByText('Already registered to Shop Q (OC-Q). Each outlet must have a unique contact number.')).toBeInTheDocument();
+  });
+});
+
 describe('KYC Form — B: Terms and comms checkboxes in Step 4', () => {
   async function reachBankStep() {
     render(<NewKYCPage />);

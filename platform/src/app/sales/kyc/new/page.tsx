@@ -299,6 +299,8 @@ type RegisteredPhoneEntry = {
   name: string;
   outletCode: string;
   parentId: string | null;
+  /** Every owner group ANY of this row's partner's outlets is in (server `outlets.some.parentId`). */
+  partnerGroupIds: string[];
 };
 /** normalized 10-digit phone → EVERY rep-visible outlet carrying it (an array, so a number shared by
  *  the outlet under KYC AND another outlet still blocks, regardless of list order). */
@@ -357,6 +359,14 @@ function parseOutletsBody(body: any): { outlets: AssignedOutlet[]; phones: Regis
         name: o.name,
         outletCode: o.outletCode ?? o.id,
         parentId: o.parentId ?? null,
+        // The partner's groups (all its outlets) ∪ this row's own group — the row's outlet is one of the partner's
+        // outlets, so the union equals the server's set; an older API without the field falls back to the row's group.
+        partnerGroupIds: [
+          ...new Set<string>([
+            ...(Array.isArray(o.partnerGroupIds) ? o.partnerGroupIds.filter((g: unknown): g is string => typeof g === 'string' && !!g) : []),
+            ...(o.parentId ? [String(o.parentId)] : []),
+          ]),
+        ],
       };
       const list = phones.get(normalized);
       if (list) list.push(entry); else phones.set(normalized, [entry]);
@@ -1632,9 +1642,10 @@ export default function NewKYCPage() {
       // outlet keeps blocking regardless of list order.
       // GROUP-AWARE exemption (the same same-group rule the backend assertPhoneAvailable applies):
       // a phone shared with a SAME-GROUP sibling is NOT a conflict — an owner group legitimately
-      // shares one owner phone (one login; sibling shops reached via the picker). Only exempt when
-      // BOTH the outlet under KYC and the matched outlet carry the SAME non-null owner-group key
-      // (parentId). A phone on an outlet OUTSIDE the group still blocks. Without this the 2nd+ outlet
+      // shares one owner phone (one login; sibling shops reached via the picker). Exempt when the outlet
+      // under KYC has a non-null owner-group key (parentId) and the matched number's PARTNER has ANY outlet
+      // in that group (`partnerGroupIds`) — the server's partner-level rule. A partner with NO outlet in the
+      // group still blocks. Without this the 2nd+ outlet
       // of every group was hard-blocked at the mobile field (Continue stayed disabled regardless of docs).
       // NOTE: this is a client-side UX pre-check over the rep's OWN outlet list; the backend
       // (assertPhoneAvailable, tenant-wide + tenant-phone-policy-gated) remains the authority at submit.
@@ -1642,7 +1653,9 @@ export default function NewKYCPage() {
         const isSelf =
           (!!selectedOutlet && e.outletId === selectedOutlet.outletId) ||
           (!!selectedOutlet?.partnerId && e.partnerId === selectedOutlet.partnerId);
-        const sameGroupSibling = !!selectedOutlet?.parentId && e.parentId === selectedOutlet.parentId;
+        // Same-group exemption at PARTNER level, exactly like the server (`NOT outlets.some.parentId == ourParentId`):
+        // skip the partner when ANY of its outlets is in the KYC'd outlet's group — not only the matched row's outlet.
+        const sameGroupSibling = !!selectedOutlet?.parentId && e.partnerGroupIds.includes(selectedOutlet.parentId);
         return !isSelf && !sameGroupSibling;
       });
       if (existingOutlet && phoneUniqueness === true) {

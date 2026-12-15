@@ -963,7 +963,7 @@ async function runVisibilityCaptures(
           'What the Visibility Guide asked for in this photo in the visit\'s month, e.g. "Self Talker — ADHO"; "(or: …)" lists campaigns whose material can be photographed instead. Worked out from the outlet\'s CURRENT state, programme and sub-programme. "No guide yet …" = the guide has nothing for this outlet / month (the reason follows); "Not expected by the guide" = the guide asks for fewer photos; "Guide unavailable" = the guide could not be read when this file was made (generate it again later). Shown for reference only — it never changes a decision or a count.',
         ]] as Array<[string, string]>)
       : []),
-    ['<Photo> – Decision', 'Approved / Rejected / Pending (not reviewed yet) / Approved (earlier version) (approved before the latest re-take and kept) / Not applicable (this photo was not required for the outlet). Blank = no photo was taken.'],
+    ['<Photo> – Decision', 'Approved / Rejected / Pending (not reviewed yet) / Approved (earlier version) (approved before the latest re-take and kept) / Not applicable (this photo was not required for the outlet). Blank = a required photo is missing.'],
     ['<Photo> – Reason / Reviewed by / Reviewed on', 'The rejection reason, who decided on this photo and when.'],
     ['<Photo> – Location', 'Where this photo was taken relative to the outlet\'s geo-fence.'],
     ['', ''],

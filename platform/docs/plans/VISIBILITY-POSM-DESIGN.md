@@ -460,7 +460,8 @@ Export kind `visibility-captures` (`api/src/exports/kinds/batch1/visibility-capt
   (whole-capture reject reason, else "Re-take needed: <photo label>: <reason>; …").
   Then per CAMERA field — the union across the form versions in scope, ordered by the CURRENT form, header = the
   field's LABEL (duplicate labels get " (2)"): `<Label> – Photo` (clickable "Open photo") · `– Decision` (Approved /
-  Rejected / Pending / **Not applicable** when the field's visibleWhen hides it for the outlet / blank when not taken) ·
+  Rejected / Pending / **Not applicable** when no photo was taken and the slot is not visible-and-required for the
+  outlet / blank = a required photo is missing — since 2026-12-15, see §21) ·
   `– Reason` · `– Reviewed by` · `– Reviewed on` · `– Location`.
 - **Sheet "Review history"** — one row per submitted version per photo (`VisibilityCaptureSubmission` + its
   `photoReviews` snapshot). An older version without a snapshot reads "Not recorded". Imported captures have no
@@ -897,7 +898,7 @@ ONE clause `{ fieldId, op, value, values? }`.
 - **Excel export "Not applicable":** a photo slot with no photo reads "Not applicable" unless it is VISIBLE AND REQUIRED
   at that outlet — the guide / review gate's `applicableCameraFields` rule (so Photo 2 `requiredWhen __subProgram__ in
   [Privilege, TOT]` at an Elite outlet, or a plain optional slot left empty, is "Not applicable"; a required slot
-  left empty stays blank = a real gap).
+  left empty stays blank = a real gap). The About legend reads "Blank = a required photo is missing."
 
 **Builder.** The operator list gains "is one of". With an outlet source it shows a checkbox list
 (`ScopeMultiSelect`) of LIVE values from `GET /admin/kpis/scope-options` (the same lists the Config tab's program
@@ -919,6 +920,10 @@ the Excel export (`exports/kinds/batch1/visibility-captures.ts` "Not applicable"
 columns). The points engine,
 report / metrics / sales photo views do not evaluate clauses. The Scheme enrollment form engine has its own
 `VISIBLE_WHEN_OPS` and is unchanged.
+
+**⚠️ Rollout order:** save a form that uses "is one of" (or the Programme (outlet) source) ONLY after this release is
+live on that environment AND reps have reloaded the app — an older cached app build does not know `in` / `__program__`
+and would evaluate such a clause as false (hiding / not requiring the photo on the phone, while the server requires it).
 
 **To do after release (Bajaj, owner):** in Visibility → Form, open Photo 2 → "Show only when…" (and "Required only
 when…" if used) → choose the source (Outlet Sub-Program, or Programme (outlet) if TOT is a programme) → "is one of" →
