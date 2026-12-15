@@ -21,13 +21,20 @@ keeps its `#` "Terms & Conditions" row. Only tenants WITH a document change.
   tokenized Help-media route (already exempt from the edge session gate; **no proxy change**). The signed URL needs no
   cookie, so it also opens in Safari from an iOS home-screen app. No tab handle → an "Open the PDF" link with the signed
   URL is shown; any failure closes the blank tab and shows "Could not open the Terms & Conditions…" — never raw JSON.
+  That fallback link (KYC page + partner profile) is dropped as soon as the offered document id changes and ~14 min
+  after minting (also checked when the tab becomes visible again), so it can never open an old version or a dead
+  URL — the rep taps Read again for a fresh one.
 - **Version changes mid-KYC:** whenever the offered document id changes (a re-read finds a newer upload, or the
-  server refuses with 409), the consent box is UNTICKED and the page says "The programme terms were updated to
-  <label> — please open and agree again". On the OTP screen the same notice appears with the Read button and an
-  agree checkbox, and **Verify stays disabled until the owner agrees again** — so the same OTP can't pass on the old
-  agreement. The same applies when the FIRST read finds a document after the rep already ticked the box ("The
-  programme terms <label> are now available — please open and agree again"); with no document nothing changes. A
-  FAILED re-read keeps the last known document (never hides the link on a weak signal).
+  server refuses with 409) AND the rep had agreed (box ticked, or a change notice is already showing), the consent box
+  is UNTICKED and the page says "The programme terms were updated to <label> — please open and agree again". A rep who
+  never ticked just sees the new link — no notice. On the OTP screen the same notice appears with the Read button and
+  an agree checkbox, and **Verify stays disabled until the owner agrees again** — so the same OTP can't pass on the
+  old agreement. The same applies when the first document appears (first read, or the page was open before any
+  document existed) after the rep already ticked the box ("The programme terms <label> are now available — please
+  open and agree again"); unticked → no notice; with no document nothing changes. A FAILED re-read keeps the last
+  known document (never hides the link on a weak signal).
+- **Upload refusal copy:** any non-PDF is refused (client + server) with "Only PDF files are accepted — please upload
+  the terms as a PDF."
 - **Consent evidence:** the KYC page sends `programTermsId` (the document it offered; omitted when none) with
   `POST /v1/kyc/consent`. Before the OTP is looked up/claimed, the server reads the tenant's current document; if it
   differs from what the page offered (incl. a document exists but none was offered, or a newer one was uploaded) it

@@ -184,7 +184,9 @@ describe('ProgramTermsService.upload', () => {
     const d = makeDeps();
     const err = await d.svc.upload(gifsy, 'deoleo', file(buf as Buffer), 'V2').catch((e) => e);
     expect(err).toBeInstanceOf(BadRequestException);
-    expect(err.message).toMatch(/Only PDF/);
+    // Generic + true for every non-PDF (an image is not a "Word document").
+    expect(err.message).toBe('Only PDF files are accepted — please upload the terms as a PDF.');
+    expect(err.message).not.toMatch(/Word/);
     expect(d.storage.uploadFile).not.toHaveBeenCalled();
   });
 

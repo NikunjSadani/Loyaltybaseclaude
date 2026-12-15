@@ -698,7 +698,7 @@ export default function NewKYCPage() {
   // consent sends (and the label reflects) the document the owner actually opened.
   const openTerms = useOpenProgramTerms(useCallback((openedId: string) => {
     if (openedId && openedId !== programTerms?.id) reloadProgramTerms();
-  }, [programTerms?.id, reloadProgramTerms]));
+  }, [programTerms?.id, reloadProgramTerms]), programTerms?.id ?? null);
   const [agreedToTerms, setAgreedToTerms] = useState(false);
   // Set when the OFFERED terms document changed after the rep may have agreed (a re-read found a newer upload, or the
   // server refused the consent with 409): the box is unticked and the owner must open + agree again — the consent then
@@ -707,21 +707,27 @@ export default function NewKYCPage() {
   const offeredTermsIdRef = useRef<string | null | undefined>(undefined);
   const agreedToTermsRef = useRef(agreedToTerms);
   agreedToTermsRef.current = agreedToTerms;
+  const termsNoticeRef = useRef(termsNotice);
+  termsNoticeRef.current = termsNotice;
   useEffect(() => {
     if (!programTermsLoaded) return;
     const id = programTerms?.id ?? null;
-    if (offeredTermsIdRef.current === undefined) {
-      offeredTermsIdRef.current = id;
-      // First read found a document but the rep had ALREADY ticked (before the Read button existed) → same as a
-      // change: untick + notice. No document (or not yet ticked) → nothing happens, so doc-less tenants never flash.
-      if (programTerms && agreedToTermsRef.current) {
-        setAgreedToTerms(false);
-        setTermsNotice(`The programme terms ${programTerms.versionLabel} are now available — please open and agree again.`);
-      }
+    const previous = offeredTermsIdRef.current;
+    if (previous === id) return;
+    offeredTermsIdRef.current = id;
+    // "Agree AGAIN" only makes sense if the rep HAD agreed: the box is ticked now, or a change notice is already
+    // showing (they agreed, then a change / 409 unticked them). A rep who never ticked just sees the new link — no
+    // notice (e.g. the page was open before the first document existed, or the document changed before they agreed).
+    const hadAgreed = agreedToTermsRef.current || termsNoticeRef.current !== null;
+    if (!hadAgreed) return;
+    if (previous === undefined || previous === null) {
+      // First read, or the first document ever offered on this page, found the rep already ticked (before any Read
+      // button existed) → untick + "now available". No document → nothing, so doc-less tenants never flash.
+      if (!programTerms) return;
+      setAgreedToTerms(false);
+      setTermsNotice(`The programme terms ${programTerms.versionLabel} are now available — please open and agree again.`);
       return;
     }
-    if (offeredTermsIdRef.current === id) return;
-    offeredTermsIdRef.current = id;
     setAgreedToTerms(false);
     setTermsNotice(programTerms
       ? `The programme terms were updated to ${programTerms.versionLabel} — please open and agree again.`
