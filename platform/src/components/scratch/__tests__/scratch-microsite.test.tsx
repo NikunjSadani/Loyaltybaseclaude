@@ -250,6 +250,23 @@ describe('ScratchMicrosite — details → opened → UPI', () => {
     expect(await screen.findByRole('heading', { name: /campaign is closed/i })).toBeInTheDocument();
     expect(screen.getByText('This campaign is switched off.')).toBeInTheDocument();
   });
+
+  it('NO_LONGER_VALID (redemption deleted by Gifsy) shows the plain "no longer valid" page, no cards, no retry', () => {
+    renderSite({ state: 'NO_LONGER_VALID', message: 'This link is no longer valid.' });
+    expect(screen.getByRole('heading', { name: 'This link is no longer valid.' })).toBeInTheDocument();
+    // the server message equals the title — shown once, not twice
+    expect(screen.getAllByText('This link is no longer valid.')).toHaveLength(1);
+    expect(screen.queryByRole('button', { name: /continue|retry/i })).toBeNull();
+    expect(screen.queryByText(/₹/)).toBeNull();
+  });
+
+  it('a POST answered 410 NO_LONGER_VALID switches to the "no longer valid" page', async () => {
+    renderSite(view());
+    replies.push(fail(410, 'This link is no longer valid.', 'NO_LONGER_VALID'));
+    fireEvent.click(screen.getByRole('button', { name: /continue/i }));
+    expect(await screen.findByRole('heading', { name: 'This link is no longer valid.' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /continue/i })).toBeNull();
+  });
 });
 
 describe('ScratchMicrosite — grid, scratch, reveal, congratulations', () => {

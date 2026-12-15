@@ -267,7 +267,7 @@ describe('scope + filters', () => {
     const where = p.scratchRedemption.findMany.mock.calls[0][0].where;
     const scope = where.AND.find((w: any) => w.redeemedBySalesUserId)?.redeemedBySalesUserId.in;
     expect(new Set(scope)).toEqual(new Set(['su-A', 'su-X', 'su-R']));
-    expect(where.AND[0]).toEqual({ clientId: T, campaignId: 'camp1' });
+    expect(where.AND[0]).toEqual({ clientId: T, campaignId: 'camp1', deletedAt: null });
   });
   it('SALES scope=mine is only me; scope=all is refused', async () => {
     const p = makePrisma();
@@ -278,7 +278,7 @@ describe('scope + filters', () => {
   it('HO / MIS see the brand — no rep filter; scope=team refused', async () => {
     const p = makePrisma();
     await svcOf(p).redemptions(u('MIS_USER'), 'camp1', {});
-    expect(p.scratchRedemption.findMany.mock.calls[0][0].where.AND).toEqual([{ clientId: T, campaignId: 'camp1' }]);
+    expect(p.scratchRedemption.findMany.mock.calls[0][0].where.AND).toEqual([{ clientId: T, campaignId: 'camp1', deletedAt: null }]);
     await expect(svcOf().redemptions(u('CLIENT_ADMIN'), 'camp1', { scope: 'team' })).rejects.toBeInstanceOf(ForbiddenException);
   });
   it('a SALES user filtering on someone outside their team is refused', async () => {

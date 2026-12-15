@@ -29,6 +29,9 @@ export const CARD_ACTION_TYPES = [
   'PAYMENT_FAILED',
   'PAYMENT_RETURNED',
   'PAYMENT_CORRECTED',
+  /** Gifsy deleted / edited the redemption (redemptions-admin, owner 2026-12-15). */
+  'REDEMPTION_DELETED',
+  'REDEMPTION_EDITED',
 ] as const;
 export type CardActionType = (typeof CARD_ACTION_TYPES)[number];
 

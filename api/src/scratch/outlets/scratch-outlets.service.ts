@@ -21,6 +21,7 @@
  * shows them; the lookup refuses (no mobile) an outlet the rep may not redeem; `search` feeds the redeem dropdown with
  * ONLY the outlets the rep may redeem (mapped to them / their downline, plus unmapped ones).
  */
+import { LIVE_REDEMPTION } from '../redemptions-admin/redemption-admin.rules';
 import { randomBytes } from 'node:crypto';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma, type UserRole } from '@prisma/client';
@@ -375,7 +376,7 @@ export class ScratchOutletsService {
     const given = new Set<string>();
     for (const part of chunks(nameKeys)) {
       const twins = await db.scratchOutlet.findMany({
-        where: { clientId, campaignId, outletCode: '', nameKey: { in: part }, redemptions: { some: {} } },
+        where: { clientId, campaignId, outletCode: '', nameKey: { in: part }, redemptions: { some: { ...LIVE_REDEMPTION } } },
         select: { nameKey: true, beatKey: true },
       });
       for (const t of twins) given.add(`${t.nameKey}|${t.beatKey ?? ''}`);

@@ -11,7 +11,8 @@
  *   with its delivery report (not delivered / never sent are red, with what can be done).
  * - Approve (remark optional) / Reject (remark required) in a dialog; decisions are final. The real outcome of the
  *   outlet message is shown. The decided row (and its sibling cards' message state) is updated IN PLACE — the list and
- *   its paging are kept. "Already decided" (409) refreshes just that row.
+ *   its paging are kept. "Already decided" (409) refreshes just that row. Every decision names the redemption the row
+ *   shows (`redemptionId`); "This card was re-issued after a delete" (409) is shown loudly and the whole list reloads.
  * - Lists: only the newest request's reply is applied (a slow older one is dropped); "Show more" never shows a row twice.
  * - Works after the campaign is switched off or ended (OQ-9) — no "closed" lock on this page.
  * - Bulk: download Excel (Decision columns blank) → fill → upload → preview (counts complete; the first rows listed;
@@ -33,6 +34,7 @@ import { appendUnique, useLatestRequest } from '@/lib/scratch/paging';
 import {
   APPROVAL_STATUS_TEXT,
   approvedMessageLabel,
+  isReissuedCard,
   noDecisionText,
   scratchApprovalsApi,
   type ApprovalConfirmResult,
@@ -427,6 +429,13 @@ function Approvals({
           onConflict={(message) => {
             const row = dialog.row;
             setDialog(null);
+            // The card was re-issued after a Gifsy delete: this row (and maybe others) is stale — say so loudly and
+            // reload the whole list (the card now belongs to a different redemption).
+            if (isReissuedCard({ status: 409, message })) {
+              setOutcome({ tone: 'bad', text: `Your decision for card ${row.cardNumber} was NOT saved: ${message} The list has been reloaded.` });
+              void load();
+              return;
+            }
             void refreshRow(row, message);
           }}
           onForbidden={(message) => {
@@ -543,7 +552,7 @@ function DecisionDialog({
     sending.current = true;
     setBusy(true);
     setError(null);
-    const r = reject ? await scratchApprovalsApi.reject(row.cardId, remark) : await scratchApprovalsApi.approve(row.cardId, remark);
+    const r = reject ? await scratchApprovalsApi.reject(row.cardId, row.redemptionId, remark) : await scratchApprovalsApi.approve(row.cardId, row.redemptionId, remark);
     sending.current = false;
     setBusy(false);
     if (!r.ok) {

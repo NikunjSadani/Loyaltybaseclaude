@@ -480,7 +480,7 @@ d(`Scratch redemption × real Postgres (W5) [${MODE ?? 'skipped'}]`, () => {
    * effectiveDelivery. Since 2026-12-07 the rep's own screens carry no delivery status, so this is where §10A shows.
    */
   const staffDelivery = async (redemptionId: string): Promise<Array<[string, string, string | null]>> => {
-    const read = () => prisma.scratchMessage.findMany({ where: { redemptionId, clientId: T }, orderBy: { createdAt: 'asc' } });
+    const read = () => prisma.scratchMessage.findMany({ where: { redemptionId, clientId: T }, orderBy: [{ createdAt: 'asc' }, { channel: 'asc' }] });
     const receipts = await loadReceiptStates(prisma, T, (await read()).map((m) => m.receiptId));
     await persistDeliveryFailures(prisma, T, await read(), receipts);
     return (await read()).map((m) => {

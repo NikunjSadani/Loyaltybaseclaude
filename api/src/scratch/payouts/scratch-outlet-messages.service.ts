@@ -68,7 +68,7 @@ export class ScratchOutletMessagesService {
       SELECT l.id, l."redemptionId", l.kind, l.status, l.error, l."createdAt", l."attemptedAt", l."phoneMasked", r.ref, o."outletCode", o.name AS "outletName",
         (SELECT COUNT(*)::int FROM scratch_messages x WHERE x."redemptionId" = l."redemptionId" AND x.kind::text = l.kind AND x."clientId" = ${clientId}) AS attempts
       FROM latest l
-      JOIN scratch_redemptions r ON r.id = l."redemptionId" AND r."clientId" = ${clientId}
+      JOIN scratch_redemptions r ON r.id = l."redemptionId" AND r."clientId" = ${clientId} AND r."deletedAt" IS NULL
       JOIN scratch_outlets o ON o.id = r."outletId" AND o."clientId" = ${clientId}
       WHERE (l.status IN ('FAILED', 'NOT_CONFIGURED', 'INVALID_RECIPIENT') OR (l.status = 'QUEUED' AND l."createdAt" <= ${stuckBefore}))
         AND NOT EXISTS (SELECT 1 FROM scratch_messages s WHERE s."redemptionId" = l."redemptionId" AND s.kind::text = l.kind AND s.status = 'SENT' AND s."clientId" = ${clientId})
@@ -106,7 +106,10 @@ export class ScratchOutletMessagesService {
       if (!RESENDABLE_KINDS.includes(m.kind)) {
         throw new BadRequestException('Only the "approved" and "credited" messages are re-sent here. Use Resend on the redemption to send a new link.');
       }
-      await tx.$queryRaw`SELECT id FROM scratch_redemptions WHERE id = ${m.redemptionId} AND "clientId" = ${clientId} FOR UPDATE`;
+      const red = await tx.$queryRaw<{ deletedAt: Date | null }[]>`
+        SELECT "deletedAt" FROM scratch_redemptions WHERE id = ${m.redemptionId} AND "clientId" = ${clientId} FOR UPDATE`;
+      // A redemption Gifsy deleted (redemptions-admin) gets no more messages.
+      if (red[0]?.deletedAt) throw new ConflictException('This redemption was deleted by Gifsy — no message is sent for it.');
       const sent = await tx.scratchMessage.findFirst({
         where: { clientId, redemptionId: m.redemptionId, kind: m.kind, status: 'SENT' },
         select: { sentAt: true },

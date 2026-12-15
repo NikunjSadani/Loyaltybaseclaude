@@ -8,6 +8,7 @@ export type LinkProblem =
   | { kind: 'INVALID' }
   | { kind: 'REPLACED'; message?: string }
   | { kind: 'CLOSED'; message: string }
+  | { kind: 'NO_LONGER_VALID'; message?: string }
   | { kind: 'NETWORK' };
 
 const COPY: Record<LinkProblem['kind'], { icon: string; title: string; body: string }> = {
@@ -28,6 +29,11 @@ const COPY: Record<LinkProblem['kind'], { icon: string; title: string; body: str
     // Owner: no summary here, but never imply the outlet lost what it already won.
     body: 'Rewards you already scratched will still be processed, and paid if the company approves them.',
   },
+  NO_LONGER_VALID: {
+    icon: '🚫',
+    title: 'This link is no longer valid.',
+    body: 'If you have a question about your scratch cards, contact your sales representative.',
+  },
   NETWORK: {
     icon: '📶',
     title: "We couldn't load your scratch cards",
@@ -43,7 +49,9 @@ export function StatusScreen({ problem, onRetry, retrying }: { problem: LinkProb
       ? problem.message || 'This campaign has ended.'
       : problem.kind === 'REPLACED'
         ? problem.message || null
-        : null;
+        : problem.kind === 'NO_LONGER_VALID' && problem.message && problem.message.trim() !== c.title
+          ? problem.message
+          : null;
   return (
     <div className="mx-auto w-full max-w-md rounded-2xl bg-white/95 p-8 text-center shadow-2xl">
       <div className="mb-4 text-5xl" aria-hidden="true">

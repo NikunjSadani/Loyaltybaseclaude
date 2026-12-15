@@ -269,6 +269,13 @@ Indexes: `[campaignId, createdAt]`, `[redeemedBySalesUserId]`, `[outletId]`, `[c
 reveal-complete, approval, export, import, UPI correction, switch toggle, link rotation — written **inside** the
 same DB transaction as the change (fixes D14).
 
+### 2.3a Edit / delete of an unpaid redemption (migration `20261215100000_scratch_redemption_delete_edit`, additive)
+- `scratch_redemptions.deletedAt / deletedById / deleteReason` (nullable; index `(campaignId, deletedAt)`) — soft delete.
+- `scratch_link_tokens.revokedAt` (nullable) — a link stopped for good ⇒ NO_LONGER_VALID; new token `source` `GIFSY_EDIT`.
+- enum `ScratchRedemptionChangeKind {DELETE, EDIT}`; table `scratch_redemption_changes` (clientId, campaignId,
+  redemptionId, kind, reason, actorUserId, requestKey, payloadHash, redeemedBySalesUserId, cardIds[], before, after,
+  createdAt; UNIQUE (campaignId, actorUserId, requestKey); GIN (cardIds)) — card-history source + idempotency ledger. §5.2c.
+
 ### 2.4 Relations summary
 `ScratchCampaign 1─* ScratchClub 1─* (ScratchBand, ScratchDenomination, ScratchCard, ScratchZoneDraw)`;
 `ScratchCampaign 1─* ScratchStockBatch 1─* ScratchCard`; `ScratchCampaign 1─* ScratchOutlet 1─* ScratchRedemption
@@ -812,12 +819,108 @@ it; update `upiId/upiKey`, `upiCaptureMethod=GIFSY_CORRECTION`, correction field
 outlet's redemptions whose cards are not PAID; AuditLog (old → new, reason). PAID cards keep the UPI they were paid
 to (on the membership row).
 
+### 5.2c Gifsy edit / delete of an unpaid redemption (owner-approved 2026-12-15) — `api/src/scratch/redemptions-admin/`
+TENANT-SCOPED, money-adjacent + destructive (dual audit done 2026-12-15). Routes (ScratchFeatureGuard, `@Roles('GIFSY_ADMIN')`,
+service re-checks `assumed === true` + tenant; works after switch-off / end date like payments):
+
+| Method · path | Behaviour |
+|---|---|
+| `GET /campaigns/:cid/redemptions/:rid/manage` | what the dialogs show: redemption (ref, outlet, full mobile, cards, club, `outletProgress`, rep, `deleted`), `locked` + `lockedMessage` + `paymentFiles`, `impact` (scratched cards + ₹, approved cards + ₹, rejected, `bindingCleared`, `upiCleared`), `deletePreview.lines` (the exact confirm lines), `outletMapping`, `upiCorrection` |
+| `POST …/delete {reason, requestId}` | ONE transaction, soft delete (below) |
+| `POST …/edit {reason, requestId, mobile? , outletId? \| outletCode? \| newOutletName+newOutletBeat?}` | ONE transaction; then the new link (if any) is sent after commit |
+
+**Role matrix:** assumed GIFSY_ADMIN only. GIFSY_STAFF / un-assumed Gifsy (400 "assume a brand") / CLIENT_ADMIN / MIS /
+SALES / ZONAL_ADMIN ⇒ refused (403). Another tenant's campaign or redemption ⇒ 404 (HTTP e2e through the real guards).
+
+**When (lock rule):** only while NO card of the redemption is in a bank payment file — no card EXPORTED / PAID / FAILED,
+no UTR / paidAt, no `scratch_payout_export_cards` row ever; any 194R / off-portal trace (offPortalPaymentId,
+tdsRecordedAt, tdsVoidedAt, `scratch_tds_events`) refuses separately (194R is only written by a PAID import, which this
+never reaches — never "undone" here). Allowed after the outlet scratched and after HO approved / rejected. Message:
+"Locked — card(s) already in payment file PAY-<code>-<seq> (<IST date>). …". The Transactions row shows "Locked — in a
+payment file" instead of the buttons.
+
+**Reason** 5–500 characters, required; stored on the change row + AuditLog; shown in card history (visible to the rep
+and managers). **Idempotency:** client `requestId` (one per opened dialog), unique per (campaign, actor) on the change
+row together with a `payloadHash` — the same id + same payload ⇒ the first result (`replayed:true`); the same id with a
+different payload ⇒ 409. The replay lookup runs only after the tenant / campaign / redemption load.
+
+**Delete** (soft — `scratch_redemptions.deletedAt/deletedById/deleteReason`; a hard delete would break the ref
+sequence `SC-<code>-<count+1>`, which keeps counting deleted rows on purpose): the cards go back to the rep who gave them
+(HELD, holder = the rep, no redemption / slot, unscratched, no approval) and their drawn values go back to the pool
+(`drawnCount` + zone tallies decremented under the denomination lock — a re-given card is drawn AGAIN); the outlet is
+rebuilt from what remains (order-independent): no live redemption left ⇒ cases 0, cards 0, club + bound mobile cleared
+(+ the UPI its link gave, unless it was a Gifsy correction); else cases = the largest remaining `casesAfter`, cards = their
+sum; every link token of the redemption gets `revokedAt` (the page says NO_LONGER_VALID); QUEUED, not-yet-attempted
+messages ⇒ FAILED "deleted by Gifsy" (in-flight ones are counted and said); change row + AuditLog. **No message to the
+outlet** (owner decision pending — one hook, `outletNotice`, is the only place it would go).
+
+**Edit — mobile:** the redeem checks (format, staff-mobile refusal, one mobile per outlet incl. the uploaded mobile, the
+per-mobile card cap); refused when the outlet has OTHER live redemptions (one mobile per outlet); the outlet's bound
+mobile moves; a new link hash (source `GIFSY_EDIT`), every older one revoked; queued link messages cancelled; a
+LINK_RESEND to the new number — EXCEPT when the campaign is not live or the outlet already scratched every card
+(`linkNotSent: CAMPAIGN_CLOSED | ALL_SCRATCHED`: "Mobile updated. No link sent — …"). The reply's message is built after
+the send (never claims a send that failed); the change row first stores the link as PENDING (`linkPending`) — a replay
+during the send (or after a crash before the outcome was stored) reads the outbox rows' REAL status and says "being sent —
+not known yet; check delivery before pressing Resend" while any is still in flight, never a false "not sent" (amber on
+screen). No message to the old number (owner decision pending; same hook).
+**UPI on a mobile edit — OWNER DECISION 2026-12-15:** a mobile change CLEARS the UPI that was entered through THIS
+redemption's link (outlet `upiId / upiKey / upiCaptureMethod / upiCapturedAt` and the redemption's `upiIdSnapshot /
+upiCapturedAt`; progress UPI_CAPTURED ⇒ LINK_SENT), so the new link asks the new number's owner for UPI before
+scratching (the normal not-yet-confirmed path). "Through this link" = the same test delete uses: the outlet UPI equals the
+snapshot, was captured by the outlet (QR / MANUAL) at the very same instant as this redemption's capture. A UPI the outlet
+already had (an earlier link) or a Gifsy correction is KEPT (outlet uploads carry no UPI in this module). On a move +
+mobile change it is cleared, never moved; it comes off the old outlet only when no other live redemption of it uses it.
+Said before Save (`mobileEditUpiNotice`: "The UPI ID entered through the old link (ma***ed@ybl) will be cleared; the new
+number will be asked for UPI.") and in the result ("… was cleared …"), masked like the outlet page.
+**Edit — outlet:** by outlet id / typed ID / a new no-ID outlet (name + beat, mapping ON) — checked for the ORIGINAL
+rep exactly as at redemption (mapping reach, "mapped to another ISR", "already in the list", once-only rule over LIVE
+redemptions of the shop incl. same-shop group + ID twins, the redemption excluded), one club per outlet, the per-outlet
+cap; a new outlet is created as the redeem submit would (`createdByUserId` = the rep's login, `mappedSalesUserId` =
+`mappingForNewOutlet`); the cases delta + cards move (old outlet rebuilt as above); the UPI the outlet gave moves with
+it when the target has none, refused when the target has a different UPI. **Cases are never editable** — delete and redo.
+UPI: the existing Payments → UPI correction (§5.2b), linked from the dialog.
+
+**Locks (one order, deadlock-free):** campaign FOR SHARE → outlet-upload advisory lock SHARED → **payouts writer lock**
+`pg_advisory_xact_lock(hashtext('scratch:payouts:<cid>'))` (the SAME lock export / result import / UPI correction take
+first — so an export and a delete can never both win; "not in a payment file" is re-checked inside) → the outlet +
+mobile advisory keys of every outlet / mobile involved, plus the once-only shop keys when that switch is on (the redeem
+submit's key strings, ONE sorted order; re-verified under the lock) → the redemption row FOR UPDATE → its cards FOR UPDATE
+→ outlet row(s) FOR UPDATE → the club's denominations FOR UPDATE (draw undo). The outlet page's UPI capture and the
+Gifsy UPI correction also take redemption row(s) BEFORE the outlet row.
+
+**Stale outlet links (re-audit 2026-12-15):** the outlet page resolves the link, then — under the redemption row lock
+(FOR UPDATE for the UPI write, FOR SHARE for a reveal, keyed or not) — re-checks that the link it came in on is STILL the
+redemption's link and the redemption is not deleted; otherwise NO_LONGER_VALID (deleted / revoked by a Gifsy edit) or
+REPLACED (a staff resend). So a capture or reveal on the old link can never land after a mobile edit / delete committed.
+Same-key reveals are serialised by an advisory lock on (redemption, key) (real-PG race fix 2026-12-15 — pre-existing).
+The messenger re-checks `deletedAt` at send time and records a cancelled row instead of sending; the delete's "already on
+the way" count says those MAY still go out (if past that check).
+
+**"Can be given cards again"** is said only when true: with "one redemption per outlet" on and the shop (outlet, same-shop
+group, name + beat twin) still holding a live redemption, or the outlet's remaining cards at its club's per-outlet cap,
+the confirm and the result say why it cannot (`impact.redeemAgainBlocked`).
+
+**Approvals after a delete:** a card can be re-issued under a NEW redemption. A single decision carries the
+`redemptionId` the approver saw (required in the request body) and the approvals UPDATE matches
+`c."redemptionId" = <expected>` (single and Excel import) — a mismatch is reported as "This card was re-issued after a
+delete — reload approvals." and never decided.
+
+**Consumers that exclude deleted redemptions** (`LIVE_REDEMPTION` / `r."deletedAt" IS NULL`): reports `where()` (list,
+export, transactions, history, unclaimed), dashboard (`scopeSql`, `redWhere`, zones, not-in-list, unzoned), risk flags,
+delivery-problem ids, the rep's allocation balances, outlet messages list + Send-now, the outlet-upload twin warning, the
+redeem once-only check, the per-mobile cap, "My redemptions", Resend / Get link (refused), the redeem replay of a reused
+form (refused). Card-level consumers (approvals, payment export, card counts) need nothing — the cards are detached.
+
+**Card history:** `scratch_redemption_changes` rows (GIN on `cardIds`) give the trail steps `REDEMPTION_DELETED`
+("Deleted by Gifsy: <reason>", the card went back to <rep>; the deleted redemption's REDEEMED step is rebuilt from the
+snapshot) and `REDEMPTION_EDITED` (change lines), and All-actions feed types of the same names with a `note`.
+
 ### 5.3 Public — `ScratchPublicController` `/v1/public/scratch` — `@Public()`, `@SkipThrottle()`
 Every handler resolves `sha256(token)` → redemption → tenant, and applies `isCampaignLive` incl. the tenant's
 `scratchCards` flag (owner: module off ⇒ links stop).
 | Method · path | Behaviour |
 |---|---|
-| `GET /:token` | **read-only (M6 — link-preview crawlers must not change anything)**. Unknown ⇒ 404 `{state:'INVALID'}`; rotated ⇒ `{state:'REPLACED'}`; closed / module off ⇒ `{state:'CLOSED'}`. Returns `{clientSlug, campaign:{name, productLabel, gradient, termsUrl, payoutPromiseText, live}, outletCode, outletName, maskedMobile, club, cardCount, gridSize:6, progress, upi:{present, maskedUpi, locked}, revealed:[{slot, amountPaise}]}` — only revealed amounts |
+| `GET /:token` | **read-only (M6 — link-preview crawlers must not change anything)**. Unknown ⇒ 404 `{state:'INVALID'}`; rotated ⇒ `{state:'REPLACED'}`; **stopped by Gifsy (redemption deleted, or an older link after a Gifsy mobile change — `deletedAt` / `scratch_link_tokens.revokedAt`) ⇒ `{state:'NO_LONGER_VALID', message:'This link is no longer valid.'}`, and every POST ⇒ 410 `details.state:'NO_LONGER_VALID'`** (§5.2c); closed / module off ⇒ `{state:'CLOSED'}`. Returns `{clientSlug, campaign:{name, productLabel, gradient, termsUrl, payoutPromiseText, live}, outletCode, outletName, maskedMobile, club, cardCount, gridSize:6, progress, upi:{present, maskedUpi, locked}, revealed:[{slot, amountPaise}]}` — only revealed amounts |
 | `POST /:token/opened` | called by the page on the outlet's first explicit action ("Continue"): sets `firstOpenedAt` once and `outletProgress=OPENED` if still LINK_SENT (conditional update) |
 | `POST /:token/upi {upiId, method:'QR'\|'MANUAL', acceptTerms:true, acceptConsent:true}` | live; UPI validated with the shared backend regex (above) **and** `isValidUpiId`; outlet already has a UPI ⇒ must equal it (locked); otherwise `UPDATE scratch_outlets SET upi_id=…, upi_key=… WHERE id=$ AND upi_key IS NULL` (conditional — two tabs can't race), P2002 on the partial unique ⇒ 409 "this UPI belongs to another outlet"; sets redemption `upiIdSnapshot`, `outletProgress=UPI_CAPTURED`. Failed attempts increment `publicAttempts`; ≥ 10 ⇒ 429 for that token |
 | `POST /:token/reveal` | live; UPI present (fixes S11); `UPDATE scratch_cards SET revealed_at=now() WHERE id = (SELECT id … WHERE redemption_id=$ AND revealed_at IS NULL ORDER BY slot LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING slot, amount`; **0 rows while unrevealed cards remain (another tap holds the lock) ⇒ one short retry, then return the current revealed list** — never a 500, never two slots for one tap; none left ⇒ full revealed list (idempotent). Last slot ⇒ conditional `SCRATCHED` + amount WhatsApp guarded by `amountMessageSentAt IS NULL` |
@@ -1112,7 +1215,8 @@ API calls via `platform/src/lib/api-client.ts`; new `platform/src/lib/scratch.ts
   label from settings (D23, fixes X5).
 - Confetti: no new dependency preferred (≈ 60-line canvas burst in `components/scratch/confetti.ts`); if
   `canvas-confetti` is used it is pinned in `platform/package.json` + `@types/canvas-confetti`.
-- States: INVALID, CLOSED (incl. module switched off), REPLACED ("use the latest message"), ALREADY SCRATCHED,
+- States: INVALID, CLOSED (incl. module switched off), REPLACED ("use the latest message"), NO_LONGER_VALID ("This link
+  is no longer valid." — Gifsy deleted the redemption / changed its mobile, §5.2c), ALREADY SCRATCHED,
   network error with retry.
 
 ### 7.3 Platform-wide FE touch points (⚠️P, D25-1/D25-2 approved; each with a regression test)
@@ -1157,7 +1261,8 @@ at send (`SCRATCH_AMOUNT_TOKENS`).
 - Staff: real OTP login, JWT tenant pin, `ScratchFeatureGuard`, per-route role sets, downline scoping via
   `descendantSalesUserIds` (with `includeDeleted` **only** for retrieval scope and the removed-users tile — M3),
   service-level `clientId` filter, campaign loaded by (id, clientId).
-- Approval and payment fields written only by HO/GIFSY endpoints (D11b); UPI correction GIFSY only (M5).
+- Approval and payment fields written only by HO/GIFSY endpoints (D11b); UPI correction GIFSY only (M5); edit / delete of
+  an unpaid redemption assumed GIFSY_ADMIN only (§5.2c — not GIFSY_STAFF, HO, MIS, SALES, ZONAL_ADMIN).
 - MIS_USER: GET-only on dashboard / redemptions / reports / unclaimed / landing (OQ-10); role-matrix unit test fails
   if any non-GET scratch route admits MIS.
 - Setup GIFSY_ADMIN only (OQ-4); redeem SALES only (OQ-3); SALES Excel downloads ZNM only (D1′ scope).

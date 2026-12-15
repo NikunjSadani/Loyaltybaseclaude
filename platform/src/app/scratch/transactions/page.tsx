@@ -11,7 +11,11 @@
  * delivered" (failed / never sent / accepted by MSG91 but reported not delivered / no delivery report after 24 h — §10A). Deep links from the dashboard pre-fill them (`?delivery=problem`, `?inList=false`,
  * `?progress=…`).
  * Actions: "Send a new link" (the redeemer, their managers, HO, Gifsy — the old link stops, OQ-7); Gifsy "Get link"
- * (shown once, M6). MIS is read-only — no action buttons. Every outcome is shown, failures by channel with the reason.
+ * (shown once, M6); Gifsy ADMIN only "Edit" / "Delete" of an unpaid redemption (_components/manage-redemption.tsx —
+ * the outcome shows as a banner above the list that takes focus; then ONLY that row is re-read in place (replaced, or
+ * removed when it no longer matches — a deleted one) so the list, its "Load more" pages and the scroll position stay.
+ * A row with any card in a payment file (payout status other than "not paid") shows "Locked — in a payment file"
+ * instead of the buttons; the server refuses it anyway). MIS is read-only — no action buttons. Every outcome is shown, failures by channel with the reason.
  * Excel: HO / Gifsy / MIS, and SALES only at the ZNM / NSM levels (OQ-19) — masked exactly like the screen; built in
  * the browser with the formula-safe helpers (lib/xlsx-safe).
  * Delivery (owner 2026-12-07 — "we dont need to show whatsapp and sms delivery status to the sales team"): SALES get
@@ -29,7 +33,7 @@
  * link opened by a sales user is ignored.
  */
 
-import React, { Suspense, useCallback, useEffect, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { ChevronDown, ChevronRight, Download, Loader2 } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
@@ -64,6 +68,7 @@ import { ClosedBanner, ErrorBox, Loading, WithScratchCampaign } from '../_compon
 import { channelName, channelsOf, ResendButtons, resendConfirmText, resendConfirmTitle, resendResultLines, type ResendChoice, type ResendResult } from '../_components/resend-choice';
 import { checkMarker, deliveryAlert, rowStatus } from './row-summary';
 import { outletListLabel } from '@/lib/scratch/outlet-id';
+import { ManageRedemptionActions, type ManageOutcome } from './_components/manage-redemption';
 
 /** From after To (ISO yyyy-mm-dd compares as text) — the filter is refused with an inline error, never sent. */
 function dateRangeError(from?: string, to?: string): string | null {
@@ -97,6 +102,18 @@ type ListState = { status: 'loading' } | { status: 'error'; message: string } | 
 
 function Transactions({ me, campaign, picker, initial }: { me: ScratchMe; campaign: ScratchMeCampaign; picker: React.ReactNode; initial: ScratchTxFilters }) {
   const sales = me.kind === 'SALES';
+  // Edit / Delete an unpaid redemption: the Gifsy admin ONLY (not head office, MIS or sales) — the server re-checks.
+  const gifsyAdmin = me.role === 'GIFSY_ADMIN';
+  const [managed, setManaged] = useState<ManageOutcome | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const managedRef = useRef<HTMLDivElement>(null);
+  // After an Edit / Delete the outcome banner takes focus and is scrolled into view (also on a 360px phone).
+  useEffect(() => {
+    const el = managedRef.current;
+    if (!managed || !el) return;
+    el.focus();
+    el.scrollIntoView?.({ block: 'nearest' });
+  }, [managed]);
   // "Hide the tier from reps and outlets" (owner 2026-12-07): no Club filter / column for this caller.
   const tierHidden = me.tierHidden === true;
   // SALES never get the self-dealing filter (the API refuses it with a 403) — drop it from a deep link.
@@ -136,6 +153,27 @@ function Transactions({ me, campaign, picker, initial }: { me: ScratchMe; campai
 
   const replaceRow = (row: ScratchTxRow) =>
     setList((s) => (s.status === 'ready' ? { ...s, items: s.items.map((i) => (i.id === row.id ? row : i)) } : s));
+
+  /**
+   * Re-read ONE redemption after a Gifsy edit / delete (or a stale / unknown outcome) without reloading the list: the
+   * current filters + its ref as the search. Found → replaced in place; gone (deleted, or no longer matching the
+   * filters) → removed. The rest of the list, its extra pages and the scroll position are kept. A failure is shown.
+   */
+  const refreshRow = useCallback(
+    async (id: string, ref: string) => {
+      const r = await scratchReportsApi.redemptions(campaign.id, { ...filters, q: ref });
+      if (!r.ok) return setRefreshError(`The list could not be refreshed after the change: ${r.message} Reload the list to see the current state.`);
+      setRefreshError(null);
+      const fresh = r.data.items.find((i) => i.id === id);
+      setList((s) => {
+        if (s.status !== 'ready') return s; // a full reload is running — it brings the fresh row
+        if (fresh) return { ...s, items: s.items.map((i) => (i.id === id ? fresh : i)) };
+        if (!s.items.some((i) => i.id === id)) return s;
+        return { ...s, items: s.items.filter((i) => i.id !== id), page: { ...s.page, total: Math.max(0, s.page.total - 1) } };
+      });
+    },
+    [campaign.id, filters],
+  );
 
   const doExport = async () => {
     setExporting({ busy: true, error: null, done: null });
@@ -298,6 +336,32 @@ function Transactions({ me, campaign, picker, initial }: { me: ScratchMe; campai
         </p>
       )}
 
+      {managed && (
+        <div
+          ref={managedRef}
+          tabIndex={-1}
+          role={managed.tone === 'warning' ? 'alert' : 'status'}
+          data-testid="manage-outcome"
+          data-tone={managed.tone}
+          className={`flex scroll-mt-4 items-start gap-2 rounded-lg border px-3 py-2 text-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+            managed.tone === 'success'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+              : managed.tone === 'info'
+                ? 'border-gray-300 bg-gray-50 text-gray-900'
+                : 'border-amber-300 bg-amber-50 text-amber-900'
+          }`}
+        >
+          <div className="flex-1 space-y-0.5">
+            {managed.lines.map((l, i) => (
+              <p key={i}>{l}</p>
+            ))}
+          </div>
+          <Button type="button" size="sm" variant="ghost" className="min-h-11 sm:min-h-0" onClick={() => setManaged(null)}>
+            Dismiss
+          </Button>
+        </div>
+      )}
+      {refreshError && <ErrorBox message={refreshError} onRetry={() => { setRefreshError(null); void load(); }} />}
       {list.status === 'loading' && <Loading label="Loading redemptions…" />}
       {list.status === 'error' && <ErrorBox message={list.message} onRetry={load} />}
       {list.status === 'ready' && (
@@ -336,7 +400,22 @@ function Transactions({ me, campaign, picker, initial }: { me: ScratchMe; campai
                   </tr>
                 </thead>
                 {list.items.map((r) => (
-                  <TxRow key={r.id} row={r} campaignId={campaign.id} onChanged={replaceRow} showClub={!tierHidden} />
+                  <TxRow
+                    key={r.id}
+                    row={r}
+                    campaignId={campaign.id}
+                    onChanged={replaceRow}
+                    showClub={!tierHidden}
+                    onManaged={
+                      gifsyAdmin
+                        ? (o) => {
+                            setManaged(o);
+                            void refreshRow(r.id, r.ref);
+                          }
+                        : undefined
+                    }
+                    onStale={gifsyAdmin ? () => void refreshRow(r.id, r.ref) : undefined}
+                  />
                 ))}
               </table>
             </div>
@@ -384,7 +463,23 @@ function DeliveryAlert({ row, testId }: { row: ScratchTxRow; testId?: string }) 
   );
 }
 
-function TxRow({ row, campaignId, onChanged, showClub = true }: { row: ScratchTxRow; campaignId: string; onChanged: (r: ScratchTxRow) => void; showClub?: boolean }) {
+function TxRow({
+  row,
+  campaignId,
+  onChanged,
+  showClub = true,
+  onManaged,
+  onStale,
+}: {
+  row: ScratchTxRow;
+  campaignId: string;
+  onChanged: (r: ScratchTxRow) => void;
+  showClub?: boolean;
+  /** Set for the Gifsy admin only: shows Edit / Delete on the redemption. */
+  onManaged?: (o: ManageOutcome) => void;
+  /** Gifsy admin only: re-read this row (it may be stale). */
+  onStale?: () => void;
+}) {
   const [open, setOpen] = useState(false);
   const [confirm, setConfirm] = useState<null | { kind: 'resend'; choice: ResendChoice } | { kind: 'link' }>(null);
   const [busy, setBusy] = useState(false);
@@ -401,6 +496,9 @@ function TxRow({ row, campaignId, onChanged, showClub = true }: { row: ScratchTx
   const amountMasked = row.totalAmountPaise == null;
   const cardsText = `${row.cardCount.toLocaleString('en-IN')} card${row.cardCount === 1 ? '' : 's'}`;
   const rep = `${row.redeemedBy.name}${row.redeemedBy.removed ? ' (removed)' : ''}`;
+  // Any card in a payment file (exported, paid, or failed after export) locks Edit / Delete. No cards on the row → keep
+  // the buttons (the server still refuses a locked one, and the dialog names the file).
+  const paymentLocked = (row.cards ?? []).some((c) => (c.payoutStatus ?? 'NONE') !== 'NONE');
 
   const resend = async (choice: ResendChoice) => {
     setBusy(true);
@@ -617,6 +715,14 @@ function TxRow({ row, campaignId, onChanged, showClub = true }: { row: ScratchTx
                     Get link (Gifsy)
                   </Button>
                 )}
+                {onManaged &&
+                  (paymentLocked ? (
+                    <p className="text-xs font-medium text-amber-800" data-testid={`manage-locked-${row.ref}`}>
+                      Locked — in a payment file
+                    </p>
+                  ) : (
+                    <ManageRedemptionActions campaignId={campaignId} redemptionId={row.id} refLabel={row.ref} onDone={onManaged} onStale={onStale ?? (() => undefined)} />
+                  ))}
                 {!row.canResend && row.resendBlockedReason && <p className="text-xs text-gray-500">{row.resendBlockedReason}</p>}
               </div>
               {link && (

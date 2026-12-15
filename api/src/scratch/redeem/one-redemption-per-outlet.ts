@@ -16,9 +16,9 @@
  *  - an outlet added without an ID: its name + beat (`nameKey` / `beatKey`, the canonical `outletTextKey`);
  *  - plus Gifsy's "same shop as X" group (`tdsSameAsOutletId`, one level: a no-ID outlet → an outlet with an ID).
  *
- * ⚠️ Every redemption row counts. A future delete / soft-delete of a redemption (being designed) MUST be excluded from
- * onceAlreadyGiven and from the outlet-upload warning (scratch-outlets.service.ts warnRedeemedNoIdTwins) — after a
- * delete the outlet must be able to redeem again.
+ * A redemption Gifsy deleted (soft delete, redemptions-admin — `deletedAt`) never counts: onceAlreadyGiven and the
+ * outlet-upload warning (scratch-outlets.service.ts warnRedeemedNoIdTwins) skip it, and so does the Gifsy "move to
+ * another outlet" check (redemption-admin.service.ts onceGivenElsewhere) — after a delete the outlet can redeem again.
  */
 export const SCRATCH_ONE_REDEMPTION_PER_OUTLET_FEATURE = 'scratchOneRedemptionPerOutlet';
 

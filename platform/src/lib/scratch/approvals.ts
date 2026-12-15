@@ -2,7 +2,7 @@
  * Scratch cards — head-office approvals (WP-B1): client types + fetch helpers for
  *   /api/scratch/campaigns/:campaignId/approvals[/export.xlsx|/import|/import/not-applied.xlsx|/import/confirm]
  *   /api/scratch/campaigns/:campaignId/approvals/imports/:importId/not-applied.xlsx
- *   /api/scratch/cards/:cardId/approve|reject
+ *   /api/scratch/cards/:cardId/approve|reject   { redemptionId, remark? }
  * proxied to backend /v1/… (api/src/scratch/approvals). HO (CLIENT_ADMIN) + assumed Gifsy only. Never throws — every
  * call returns a FundResult.
  *
@@ -216,11 +216,16 @@ export const scratchApprovalsApi = {
     return signal ? call<ApprovalPage>(url, { signal }) : call<ApprovalPage>(url);
   },
 
-  approve: (cardId: string, remark: string): Promise<FundResult<DecisionResult>> =>
-    post<DecisionResult>(`/api/scratch/cards/${enc(cardId)}/approve`, remark.trim() ? { remark: remark.trim() } : {}),
+  /**
+   * `redemptionId` = the redemption the row on screen shows (required by the server): a card that was re-issued after a
+   * Gifsy delete belongs to a NEW redemption, so a decision taken on the stale row is refused (409) instead of landing on
+   * the new one.
+   */
+  approve: (cardId: string, redemptionId: string, remark: string): Promise<FundResult<DecisionResult>> =>
+    post<DecisionResult>(`/api/scratch/cards/${enc(cardId)}/approve`, remark.trim() ? { redemptionId, remark: remark.trim() } : { redemptionId }),
 
-  reject: (cardId: string, remark: string): Promise<FundResult<DecisionResult>> =>
-    post<DecisionResult>(`/api/scratch/cards/${enc(cardId)}/reject`, { remark: remark.trim() }),
+  reject: (cardId: string, redemptionId: string, remark: string): Promise<FundResult<DecisionResult>> =>
+    post<DecisionResult>(`/api/scratch/cards/${enc(cardId)}/reject`, { redemptionId, remark: remark.trim() }),
 
   /** The Excel file as a Blob + its file name (from Content-Disposition), or the server's reason. */
   exportXlsx: (campaignId: string, f: ApprovalFilters): Promise<FundResult<{ blob: Blob; fileName: string }>> =>
@@ -290,4 +295,9 @@ export function approvedMessageLabel(m: ApprovalMessage | null): { text: string;
 /** The "no decision" line — neutral (those cards are simply left as they are), never part of the red "not applied". */
 export function noDecisionText(n: number): string {
   return `${n.toLocaleString('en-IN')} row${n === 1 ? '' : 's'} had no decision (left unchanged).`;
+}
+
+/** 409 on a single decision: the card was given out again after a Gifsy delete — the row is stale. Pure. */
+export function isReissuedCard(r: { status?: number; message: string }): boolean {
+  return r.status === 409 && r.message.trim().startsWith('This card was re-issued after a delete');
 }

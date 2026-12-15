@@ -113,6 +113,21 @@ describe('ScratchMessengerService', () => {
     expect(t.finalData()).toMatchObject({ status: 'SENT', providerRequestId: 'req1', receiptId: 'rc1', error: null });
   });
 
+  it('a redemption Gifsy deleted after the row was queued / claimed ⇒ NOT sent, recorded as cancelled (checked at send time)', async () => {
+    const cases: Array<[Record<string, unknown>, (t: ReturnType<typeof setup>) => Promise<Array<{ status: string; error: string | null }>>]> = [
+      [{}, (t) => t.svc.sendLinkMessages(['m1'], LINK)],
+      [{ kind: 'APPROVED', bodyVarsRef: { kind: 'approved' } }, (t) => t.svc.sendQueuedMessages(['m1'])],
+    ];
+    for (const [msg, send] of cases) {
+      const t = setup({ msg, red: { deletedAt: new Date() } });
+      const [o] = await send(t);
+      expect(o).toMatchObject({ status: 'FAILED', error: 'Not sent — the redemption was deleted by Gifsy.' });
+      expect(t.notifications.sendTrackedWhatsappTemplate).not.toHaveBeenCalled();
+      expect(t.msg91.sendSms).not.toHaveBeenCalled();
+      expect(t.finalData()).toMatchObject({ status: 'FAILED', error: 'Not sent — the redemption was deleted by Gifsy.', sentAt: null });
+    }
+  });
+
   it('claims before sending: a row already attempted is not sent again', async () => {
     const t = setup({ msg: { status: 'QUEUED' } });
     t.prisma.scratchMessage.updateMany.mockResolvedValueOnce({ count: 0 });

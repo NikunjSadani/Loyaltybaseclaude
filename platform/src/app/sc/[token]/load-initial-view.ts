@@ -4,7 +4,7 @@ import type { MicrositeInitial } from '@/components/scratch/scratch-public-api';
  * Server-side read of GET /v1/public/scratch/:token for the first paint (design §7.2). Forwards the host's tenant
  * slug (the API enforces token-tenant = host-tenant). Never throws:
  *   - API 200 OK whose clientSlug ≠ host slug  → 'NOT_FOUND' (the page 404s)
- *   - API 200 CLOSED / REPLACED                → that state
+ *   - API 200 CLOSED / REPLACED / NO_LONGER_VALID → that state
  *   - API 404                                  → INVALID
  *   - network / 5xx / unparseable              → NETWORK (the page offers Retry through /api/public/scratch)
  */
@@ -36,6 +36,6 @@ export async function loadInitialView(
   const data = json?.data;
   if (!json?.success || !data || typeof data !== 'object') return { state: 'NETWORK' };
   if (data.state === 'OK') return data.clientSlug === slug ? data : 'NOT_FOUND';
-  if (data.state === 'CLOSED' || data.state === 'REPLACED') return data;
+  if (data.state === 'CLOSED' || data.state === 'REPLACED' || data.state === 'NO_LONGER_VALID') return data;
   return { state: 'NETWORK' };
 }

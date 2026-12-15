@@ -113,6 +113,10 @@ const ENTITLEMENT_FIELD: Record<string, RedeemField> = {
   MOBILE_CAP_REACHED: 'mobile',
 };
 
+/** Redemptions Gifsy deleted (redemptions-admin, owner 2026-12-15). */
+export const RESEND_DELETED_MESSAGE = 'This redemption was deleted by Gifsy — no new link can be sent.';
+export const REDEEM_DELETED_MESSAGE = 'This redemption was deleted by Gifsy — start a new redemption.';
+
 const OTP_NOT_FOUND_MESSAGE = 'OTP not found or expired — send a new OTP.';
 const OTP_LOCKED_MESSAGE = 'OTP locked after too many wrong attempts. Send a new OTP.';
 const wrongOtpMessage = (remaining: number) => `Wrong OTP. ${remaining} attempt(s) left.`;
@@ -171,6 +175,8 @@ const RESULT_SELECT = {
   otpCodeId: true,
   // Only to pick the messages that carried the CURRENT link (carriesCurrentLink) — never put in the view.
   linkTokenHash: true,
+  // Replay guard only (a redemption Gifsy deleted is never replayed) — never put in the view.
+  deletedAt: true,
   outlet: { select: { id: true, outletCode: true, outletCodeKey: true, name: true, inList: true, beatName: true } },
   club: { select: { id: true, name: true } },
   messages: {
@@ -384,8 +390,9 @@ export class ScratchRedeemService {
    *  - `idTwin`: for an outlet WITH an ID, any rep-added NO-ID outlet of the campaign with exactly the same name + beat
    *    keys (head office uploaded the shop under its ID without its "New outlet ref" — still the same shop).
    *
-   * ⚠️ Counts EVERY redemption row of the campaign. A future delete / soft-delete of a redemption MUST be excluded HERE
-   * (e.g. `AND r."deletedAt" IS NULL`) — after a redemption is deleted the outlet must be able to redeem again.
+   * A redemption Gifsy deleted (soft delete, redemptions-admin) never counts (`r."deletedAt" IS NULL` — the ONE
+   * redemption row of the EXISTS, so it covers the outlet, its same-shop group and the ID twins alike): after a delete
+   * the outlet can redeem again.
    */
   private async onceAlreadyGiven(
     db: Db,
@@ -408,7 +415,7 @@ export class ScratchRedeemService {
       )
       SELECT EXISTS (
         SELECT 1 FROM scratch_redemptions r JOIN scratch_outlets o ON o.id = r."outletId"
-        WHERE r."clientId" = ${clientId} AND r."campaignId" = ${campaignId}
+        WHERE r."clientId" = ${clientId} AND r."campaignId" = ${campaignId} AND r."deletedAt" IS NULL
           AND (o.id IN (SELECT id FROM t) OR o.id IN (SELECT root FROM t) OR o."tdsSameAsOutletId" IN (SELECT root FROM t) ${twin})
       ) AS given`;
     return rows?.[0]?.given === true;
@@ -580,7 +587,8 @@ export class ScratchRedeemService {
   private async mobileIssued(db: Db, clientId: string, campaignId: string, mobile: string): Promise<Map<string, number>> {
     const rows = await db.scratchRedemption.groupBy({
       by: ['clubId'],
-      where: { clientId, campaignId, outletMobile: mobile },
+      // A deleted redemption's cards went back to the rep — they no longer count against this mobile's cap.
+      where: { clientId, campaignId, outletMobile: mobile, deletedAt: null },
       _sum: { cardCount: true },
     });
     return new Map(rows.map((r) => [r.clubId, r._sum.cardCount ?? 0]));
@@ -1224,6 +1232,7 @@ export class ScratchRedeemService {
 
     // 10. Write: ref, redemption, cards → ISSUED, outlet, outbox, audit.
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`scratch:ref:${campaignId}`}, 0))`;
+    // Counts DELETED redemptions too, on purpose: refs stay unique (SC-<code>-<seq>) after a Gifsy soft delete.
     const seq = (await tx.scratchRedemption.count({ where: { campaignId } })) + 1;
     const now = new Date();
 
@@ -1441,6 +1450,8 @@ export class ScratchRedeemService {
 
   /** Replay only when the reused key describes the same redemption; otherwise a loud 409 (never a silent replay). */
   private async replayChecked(row: ResultRow, now: { outletCodeKey: string; mobile: string; casesCents: number; otpRef: string }, hideTier = false) {
+    // Gifsy deleted the redemption this form created (redemptions-admin) — never replay it as if it stood.
+    if (row.deletedAt) throw fieldError(ConflictException, REDEEM_DELETED_MESSAGE, null);
     const diff = idempotencyMismatch(
       { outletCodeKey: row.outlet.outletCodeKey, outletMobile: row.outletMobile, casesAfterCents: toCents(row.casesAfter), otpCodeId: row.otpCodeId },
       now,
@@ -1527,9 +1538,10 @@ export class ScratchRedeemService {
       if (!locked.length) throw new NotFoundException('Redemption not found');
       const red = await tx.scratchRedemption.findFirst({
         where: { id: redemptionId, clientId },
-        select: { id: true, campaignId: true, outletMobile: true, outletProgress: true, redeemedBySalesUserId: true, ref: true, linkSendCount: true },
+        select: { id: true, campaignId: true, outletMobile: true, outletProgress: true, redeemedBySalesUserId: true, ref: true, linkSendCount: true, deletedAt: true },
       });
       if (!red) throw new NotFoundException('Redemption not found');
+      if (red.deletedAt) throw new ConflictException(RESEND_DELETED_MESSAGE);
       if (isSales) {
         const su = await this.salesUserOf(tx, user, clientId);
         const edges = await loadSalesHierarchy(tx, clientId);
@@ -1640,7 +1652,8 @@ export class ScratchRedeemService {
     const su = await this.salesUserOf(this.prisma, user, clientId);
     const limit = q.limit ?? 25;
     const rows = await this.prisma.scratchRedemption.findMany({
-      where: { clientId, campaignId, redeemedBySalesUserId: su.id },
+      // A redemption Gifsy deleted is not the rep's any more (its cards are back in their hand).
+      where: { clientId, campaignId, redeemedBySalesUserId: su.id, deletedAt: null },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       take: limit + 1,
       ...(q.cursor ? { cursor: { id: q.cursor }, skip: 1 } : {}),

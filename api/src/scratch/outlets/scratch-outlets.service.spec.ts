@@ -806,7 +806,7 @@ describe('ScratchOutletsService — audit fixes 2026-12-08 (mapping switch)', ()
       expect(res.warnings[0]).toMatchObject({ outletCode: '900002' });
       expect(res.warnings[0].warnings).toContain(WARN);
       const q = prisma.scratchOutlet.findMany.mock.calls.find((c: any) => c[0].where.redemptions)[0].where;
-      expect(q).toEqual({ clientId: 'pladisindia', campaignId: 'camp1', outletCode: '', nameKey: { in: ['ravi kirana'] }, redemptions: { some: {} } });
+      expect(q).toEqual({ clientId: 'pladisindia', campaignId: 'camp1', outletCode: '', nameKey: { in: ['ravi kirana'] }, redemptions: { some: { deletedAt: null } } });
     });
 
     it('switch OFF: no warning and no twin query', async () => {

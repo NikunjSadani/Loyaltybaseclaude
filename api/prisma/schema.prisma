@@ -5783,6 +5783,12 @@ model ScratchRedemption {
   approvalNotifiedAt    DateTime?
   creditedNotifiedAt    DateTime?
   publicAttempts        Int                   @default(0)
+  /// Gifsy "Delete redemption" (owner 2026-12-15) — SOFT delete: the row stays (history, audit, the ref sequence), but
+  /// EVERY consumer that counts or lists redemptions excludes it (`deletedAt: null`). Its cards went back to the rep.
+  /// Migration 20261215100000_scratch_redemption_delete_edit.
+  deletedAt             DateTime?
+  deletedById           String?
+  deleteReason          String?
   createdAt             DateTime              @default(now())
   updatedAt             DateTime              @updatedAt
 
@@ -5800,7 +5806,45 @@ model ScratchRedemption {
   @@index([redeemedBySalesUserId])
   @@index([outletId])
   @@index([campaignId, outletProgress])
+  @@index([campaignId, deletedAt])
   @@map("scratch_redemptions")
+}
+
+enum ScratchRedemptionChangeKind {
+  DELETE
+  EDIT
+}
+
+/// Gifsy "Edit / Delete an unpaid redemption" (owner 2026-12-15): one row per change — the card-history source (the
+/// cards of a deleted redemption no longer point at it), the before/after snapshot and the idempotency ledger (a repeat
+/// of the same request key returns the first result). No FKs: same pattern as the other scratch audit tables.
+model ScratchRedemptionChange {
+  id                    String                      @id @default(cuid())
+  clientId              String
+  campaignId            String
+  redemptionId          String
+  kind                  ScratchRedemptionChangeKind
+  /// Required, 5..500 characters (same rule as the other Gifsy reasons).
+  reason                String
+  actorUserId           String
+  /// The client request id (UUID from the screen) — one change per key per actor per campaign.
+  requestKey            String
+  /// SHA-256 of the request's payload — the same request key with a DIFFERENT payload ⇒ 409, never a replay.
+  payloadHash           String
+  /// The redemption's rep — the card-history team scope.
+  redeemedBySalesUserId String
+  /// The redemption's cards at the time of the change (card-history lookup, GIN index).
+  cardIds               String[]
+  /// { ref, outlet, mobile, cards: [{ id, cardNumber, slot, amountPaise, revealedAt, approvalStatus }], … }
+  before                Json
+  after                 Json
+  createdAt             DateTime                    @default(now())
+
+  @@unique([campaignId, actorUserId, requestKey])
+  @@index([redemptionId, createdAt])
+  @@index([campaignId, createdAt])
+  @@index([cardIds], type: Gin)
+  @@map("scratch_redemption_changes")
 }
 
 /// Every outbound message attempt (also the outbox — QUEUED rows).
@@ -5849,6 +5893,9 @@ model ScratchLinkToken {
   /// REDEEM | RESEND | ROTATE | BACKFILL
   source       String
   createdById  String?
+  /// Set when the link was stopped for good (redemption deleted, or its mobile changed by Gifsy): the outlet page says
+  /// "This link is no longer valid" instead of "replaced by a newer one".
+  revokedAt    DateTime?
   createdAt    DateTime @default(now())
 
   @@index([redemptionId, createdAt])

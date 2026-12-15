@@ -60,6 +60,7 @@ let listFails = false;
 let detailFails = false;
 let detailGate: Promise<void> | null = null;
 let actions: CardActionRow[] = [];
+let actionTypes: string[] = [];
 const page = (me: ScratchMe) => (
   <ScratchMeContext.Provider value={{ status: 'ready', me, retry: () => {} }}>
     <Page />
@@ -73,10 +74,11 @@ beforeEach(() => {
   detailFails = false;
   detailGate = null;
   actions = [];
+  actionTypes = [];
   try { localStorage.clear(); } catch { /* ignore */ }
   fetchMock = vi.fn(async (url: string) => {
     if (url.includes('/card-history/actions')) {
-      return json({ campaign: detail.campaign, scope: 'all', types: [], items: actions, nextCursor: null });
+      return json({ campaign: detail.campaign, scope: 'all', types: actionTypes, items: actions, nextCursor: null });
     }
     if (/\/card-history\/[^?]+/.test(url)) {
       if (detailGate) await detailGate;
@@ -337,6 +339,61 @@ describe('/scratch/card-history — All actions tab', () => {
     fireEvent.change(within(panel).getByLabelText('To'), { target: { value: '2026-12-01' } });
     expect(within(panel).getByRole('alert')).toHaveTextContent('“From” is after “To”');
     expect(await within(panel).findByText('No card has been with you or your team yet.')).toBeInTheDocument();
+  });
+
+  it('Gifsy redemption fixes: the feed shows "Deleted / Edited by Gifsy" with the note, and the filter offers them once the server lists them', async () => {
+    actionTypes = ['ALLOCATED', 'REDEMPTION_DELETED', 'REDEMPTION_EDITED'];
+    actions = [
+      act({ key: 'D:1', type: 'REDEMPTION_DELETED', from: { kind: 'OUTLET', code: '123456', name: 'Sharma Stores', ref: 'SC-DIW-000001' }, to: { kind: 'PERSON', person: P('X', 'Ravi') }, by: 'Gifsy (Gita)', note: 'Deleted by Gifsy: wrong outlet' }),
+      act({ key: 'E:1', type: 'REDEMPTION_EDITED', by: 'Gifsy (Gita)', note: 'Edited by Gifsy: mobile typo' }),
+      act({ key: 'M:2', note: null }),
+    ];
+    render(page(meOf({ role: 'GIFSY_ADMIN', kind: 'GIFSY' })));
+    fireEvent.click(await screen.findByRole('tab', { name: 'All actions' }));
+    const rows = await screen.findAllByTestId('action-row');
+    expect(rows[0]).toHaveTextContent('Deleted by Gifsy');
+    expect(within(rows[0]).getByTestId('action-note')).toHaveTextContent('Deleted by Gifsy: wrong outlet');
+    expect(within(rows[1]).getByTestId('action-note')).toHaveTextContent('Edited by Gifsy: mobile typo');
+    expect(within(rows[2]).queryByTestId('action-note')).toBeNull();
+    const panel = screen.getByRole('tabpanel', { name: 'All actions' });
+    const options = within(within(panel).getByLabelText('Action')).getAllByRole('option').map((o) => o.textContent);
+    expect(options).toEqual(expect.arrayContaining(['Deleted by Gifsy', 'Edited by Gifsy']));
+  });
+
+  it('the filter does not offer the Gifsy fixes when the server does not list them', async () => {
+    render(page(meOf({})));
+    fireEvent.click(await screen.findByRole('tab', { name: 'All actions' }));
+    const panel = screen.getByRole('tabpanel', { name: 'All actions' });
+    await within(panel).findByText('Nothing has happened to any card in this campaign yet.');
+    const options = within(within(panel).getByLabelText('Action')).getAllByRole('option').map((o) => o.textContent);
+    expect(options).not.toContain('Deleted by Gifsy');
+  });
+});
+
+describe('card trail — Gifsy redemption fixes', () => {
+  it('REDEMPTION_DELETED and REDEMPTION_EDITED render in plain words with the reason, ref, who it went back to and the change lines', async () => {
+    detail = {
+      ...detail,
+      card: row({ stage: 'HELD', status: 'HELD', holder: P('X', 'Ravi'), outlet: null, ref: null, amountPaise: null }),
+      trail: [
+        trail[3],
+        { type: 'REDEMPTION_EDITED', at: '2026-12-01T09:00:00.000Z', dateOnly: false, by: 'Gifsy (Gita)', reason: 'mobile typo', ref: 'SC-DIW-000001', changes: ['Mobile 98xxxxxx01 → 98xxxxxx02', 'Outlet 10001 → 10002'] },
+        { type: 'REDEMPTION_DELETED', at: '2026-12-01T10:00:00.000Z', dateOnly: false, by: 'Gifsy (Gita)', reason: 'wrong outlet', ref: 'SC-DIW-000001', returnedTo: { name: 'Ravi Kumar' } },
+      ],
+    };
+    render(page(meOf({ role: 'GIFSY_ADMIN', kind: 'GIFSY' })));
+    fireEvent.click(await screen.findByTestId('card-DIW-AAAA1111'));
+    const panel = await screen.findByTestId('card-trail');
+    await waitFor(() => expect(within(panel).getAllByTestId('trail-step')).toHaveLength(3));
+    const steps = within(panel).getAllByTestId('trail-step').map((s) => s.textContent ?? '');
+    expect(steps[1]).toMatch(/Edited by Gifsy: mobile typo.*by Gifsy \(Gita\).*Mobile 98xxxxxx01 → 98xxxxxx02.*Outlet 10001 → 10002.*Ref SC-DIW-000001/);
+    expect(steps[2]).toMatch(/Deleted by Gifsy: wrong outlet.*Card went back to Ravi Kumar\..*Ref SC-DIW-000001/);
+  });
+
+  it('eventText: a deletion with no reason / no returnedTo still reads honestly', () => {
+    const t = eventText({ type: 'REDEMPTION_DELETED', at: '', dateOnly: false, by: null, reason: null, ref: 'R1', returnedTo: null });
+    expect(t.title).toBe('Deleted by Gifsy: no reason recorded');
+    expect(t.lines).toEqual(['Ref R1.']);
   });
 });
 
