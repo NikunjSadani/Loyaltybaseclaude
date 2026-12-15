@@ -103,7 +103,7 @@ describe('SalesService — APPLIES-TO scope', () => {
       const filtered: any = await service.getTeamView(caller, { outletType: 'SSS', program: 'RLP' });
       expect(filtered.kpis).toEqual(none.kpis);
       expect(filtered.filterOptions.kpis).toEqual(none.filterOptions.kpis);
-      expect(none.kpis).toEqual([{ code: 'A', label: 'KPI A' }, { code: 'B', label: 'KPI B' }]);
+      expect(none.kpis).toEqual([{ code: 'A', label: 'KPI A', unit: '' }, { code: 'B', label: 'KPI B', unit: '' }]); // unit: additive 2026-12-15
     });
 
     it('VISIBILITY pseudo-KPI honours visibility programs (den/num narrow together); empty = unchanged', async () => {

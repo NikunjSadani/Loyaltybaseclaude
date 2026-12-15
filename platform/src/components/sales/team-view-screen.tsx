@@ -11,8 +11,16 @@
  *     • SINGLE (a specific KPI chosen): the compact row scored by that one KPI's
  *       outlets-achieved %, worst-first. The 4th summary card is "Avg Target".
  * Tapping a member with a team drills into their team (filters carried in the URL); tapping a
- * leaf (ISR, no team) opens that member's outlets page. Order is rendered as returned (backend
- * sorts ascending by score / achievement).
+ * leaf (ISR, no team) opens that member's outlets page. Default order = as returned (backend
+ * sorts ascending by score / achievement); the Sort pill can reorder by the money KPI's gap.
+ *
+ * MONEY LINE (owner-approved 2026-12-15, platform-wide): under each member's name, the absolute
+ * achieved / target of `moneyKpi` (OVERVIEW → the primary "Total" KPI; SINGLE → the selected KPI) +
+ * "to go" / "✓ Achieved" + a thin progress bar; a full-width TEAM total strip under the tiles (server-
+ * aggregated over the UNIQUE outlets in scope, never a sum of the rows); a collapsible per-KPI team
+ * breakdown (open on a drill-down); and a client-side Sort pill (Lowest % = server order, default ·
+ * Most to go · Closest to target). Figures use the shared lib/target-display rules (achievement rounded
+ * down, target up, exact once met; full Indian grouping — never the chart-only compact K/L/Cr).
  *
  * Reads initial filter state from the URL query, so drilling down preserves the filters. Uses
  * useSearchParams → the page must render this inside a <Suspense> boundary.
@@ -34,7 +42,13 @@ import {
   type OverviewResponse,
   type TeamScoreStatus,
   noScoreText,
+  sortTeamMembers,
+  TEAM_SORTS,
+  type TeamSort,
+  type TeamMoney,
+  type MoneyKpi,
 } from '@/lib/sales-team';
+import { displayPct, fmtAchievedWithUnit, formatPairLine, fmtSoFar, hasDisplayedAmount, targetStatus } from '@/lib/target-display';
 
 /* ─── Filter pill (shared select styling) ─────────────────────────────────────── */
 
@@ -117,15 +131,64 @@ function MemberMeta({
   );
 }
 
+/* ─── Money line (absolute achieved / target / to go + thin bar) ─────────────────── */
+
+/**
+ * "₹40,000 of ₹1,00,000 · ₹60,000 to go" (or "· ✓ Achieved …") + a thin progress bar for one KPI pair.
+ * No target → renders NOTHING (no fabricated ₹0). No sales imported → "No sales yet · target ₹X", no bar
+ * claim. Sales at outlets without a target are stated apart, never folded in (no silent pass-through).
+ */
+export function MoneyLine({
+  money, kpi, testId, size = 'card',
+}: { money: TeamMoney | null | undefined; kpi: MoneyKpi; testId: string; size?: 'card' | 'strip' }) {
+  if (!money || money.target === null || !(money.target > 0)) return null;
+  const { unit } = kpi;
+  const pair = formatPairLine(money.achieved, money.target, unit, ' of ');
+  const st = targetStatus(money.target, money.achieved, unit);
+  const tail = st.kind === 'short' || st.kind === 'achieved' ? ` · ${st.label}` : '';
+  const pct = money.achieved === null ? 0 : displayPct(money.achieved, money.target);
+  const met = st.kind === 'achieved';
+  const text = size === 'strip' ? 'text-xs' : 'text-[11px]';
+  return (
+    <div className="mt-1.5" data-testid={testId} data-status={st.kind}>
+      <p className={`${text} leading-snug ${met ? 'text-emerald-700' : 'text-gray-700'}`}>
+        <span className="font-semibold">{pair}</span>
+        <span className={met ? 'font-semibold' : 'text-gray-500'}>{tail}</span>
+      </p>
+      {money.achieved !== null && (
+        <div
+          role="progressbar"
+          aria-label={`${kpi.label}: ${pair}${tail}`}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.min(100, pct)}
+          className="mt-1 h-1 w-full rounded-full bg-gray-100 overflow-hidden"
+        >
+          <div
+            className={`h-full rounded-full ${met ? 'bg-emerald-500' : 'bg-[var(--brand-primary)]'}`}
+            style={{ width: `${Math.min(100, pct)}%` }}
+          />
+        </div>
+      )}
+      {hasDisplayedAmount(money.untargeted, unit) && (
+        <p className="text-[10px] text-gray-400 leading-tight mt-0.5" data-testid={`${testId}-untargeted`}>
+          +{fmtAchievedWithUnit(money.untargeted, unit)} at outlets with no target
+        </p>
+      )}
+    </div>
+  );
+}
+
 /* ─── SINGLE mode: compact row (today's layout) ─────────────────────────────────── */
 
-function MemberRow({ m, href }: { m: TeamViewMember; href: string }) {
+function MemberRow({ m, href, moneyKpi }: { m: TeamViewMember; href: string; moneyKpi: MoneyKpi | null }) {
   const meta = [m.roleLabel, m.employeeCode, m.mobile].filter(Boolean).join(' · ');
   return (
     <Link href={href} className="relative flex items-center gap-3 py-3.5 px-3 hover:bg-gray-50 transition-colors active:scale-[0.99]">
       <LinkPendingHint />
       <div className="flex-1 min-w-0">
         <MemberHeader name={m.name} pct={m.achievedPct} meta={meta} status={m.achievedStatus} />
+        {moneyKpi && <MoneyLine money={m.total} kpi={moneyKpi} testId={`team-money-${m.id}`} />}
         <MemberMeta
           outlets={m.outlets}
           teamSize={m.teamSize}
@@ -143,8 +206,8 @@ function MemberRow({ m, href }: { m: TeamViewMember; href: string }) {
 /* ─── OVERVIEW mode: expanded card with an all-KPI grid ─────────────────────────── */
 
 function MemberCard({
-  m, href, kpis,
-}: { m: OverviewMember; href: string; kpis: OverviewResponse['kpis'] }) {
+  m, href, kpis, moneyKpi,
+}: { m: OverviewMember; href: string; kpis: OverviewResponse['kpis']; moneyKpi: MoneyKpi | null }) {
   const meta = [m.roleLabel, m.employeeCode, m.mobile].filter(Boolean).join(' · ');
   return (
     <Link href={href} className="relative block rounded-xl border border-gray-100 bg-white p-3 hover:bg-gray-50 transition-colors active:scale-[0.99]">
@@ -155,6 +218,7 @@ function MemberCard({
         </div>
         <ChevronRight className="h-4 w-4 text-gray-300 shrink-0" />
       </div>
+      {moneyKpi && <MoneyLine money={m.total} kpi={moneyKpi} testId={`team-money-${m.id}`} />}
 
       {kpis.length > 0 && (
         <div className="grid grid-cols-2 gap-1.5 mt-3">
@@ -188,6 +252,8 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
   const [program, setProgram] = useState<string>(() => searchParams.get('program') ?? 'ALL');
   // Default KPI selection is OVERVIEW when none is in the URL.
   const [kpi, setKpi] = useState<string>(() => searchParams.get('kpi') || OVERVIEW_KPI);
+  // Sort is in-memory only (2026-12-15); the default keeps today's server order (lowest % first).
+  const [sort, setSort] = useState<TeamSort>('LOWEST_PCT');
   const [data, setData] = useState<TeamViewResponse | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -234,6 +300,19 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
   // KPI options: Overview FIRST, then the individual KPIs (guard against a duplicate OVERVIEW).
   const kpiOptions = (data?.filterOptions.kpis ?? []).filter((k) => k.code !== OVERVIEW_KPI);
 
+  const moneyKpi: MoneyKpi | null = data?.moneyKpi ?? null;
+  // The endpoint returns EVERY direct report (no pagination) → sorting the loaded list covers the whole team.
+  const overviewMembers = data?.mode === 'OVERVIEW' ? sortTeamMembers(data.members, sort) : [];
+  const singleMembers = data?.mode === 'SINGLE' ? sortTeamMembers(data.members, sort) : [];
+  const teamTotal = data?.summary.total ?? null;
+  // Per-KPI team breakdown (OVERVIEW): every real KPI with a target or sales; VISIBILITY has no amounts.
+  const kpiBreakdown = data?.mode === 'OVERVIEW' && data.summary.kpiValues
+    ? data.kpis
+        .filter((k) => k.code !== 'VISIBILITY')
+        .map((k) => ({ k, v: data.summary.kpiValues![k.code] }))
+        .filter((x): x is { k: typeof x.k; v: TeamMoney } => !!x.v && ((x.v.target ?? 0) > 0 || x.v.achieved !== null))
+    : [];
+
   const memberHref = (m: { id: string; teamSize: number }) =>
     m.teamSize > 0
       ? `/sales/team/${m.id}${filterSuffix}`
@@ -267,6 +346,11 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
             <option value={OVERVIEW_KPI}>Overview</option>
             {kpiOptions.map((k) => <option key={k.code} value={k.code}>{k.label}</option>)}
           </Pill>
+          {moneyKpi && (
+            <Pill value={sort} onChange={(v) => setSort(v as TeamSort)} active={sort !== 'LOWEST_PCT'}>
+              {TEAM_SORTS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+            </Pill>
+          )}
         </div>
       )}
 
@@ -280,6 +364,39 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
           </div>
         ))}
       </div>
+
+      {/* Team total for the money KPI — server-aggregated over the UNIQUE outlets in scope (never a sum
+          of the member rows, which can overlap). No target → a neutral "so far" figure, or nothing. */}
+      {data && moneyKpi && teamTotal && (teamTotal.target !== null && teamTotal.target > 0 ? (
+        <div className="bg-white rounded-xl border border-gray-100 px-3 py-2.5" data-testid="team-total-strip">
+          <p className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">Team {moneyKpi.label} · target vs achieved</p>
+          <MoneyLine money={teamTotal} kpi={moneyKpi} testId="team-total" size="strip" />
+        </div>
+      ) : teamTotal.achieved !== null ? (
+        <div className="bg-white rounded-xl border border-gray-100 px-3 py-2.5" data-testid="team-total-strip">
+          <p className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">Team {moneyKpi.label}</p>
+          <p className="text-xs text-gray-700 mt-1" data-testid="team-total-no-target">{fmtSoFar(teamTotal.achieved, moneyKpi.unit)} · no target set</p>
+        </div>
+      ) : null)}
+
+      {/* Per-KPI team totals (achieved / target / to go in each KPI's unit) — open on a drill-down. */}
+      {kpiBreakdown.length > 0 && (
+        <details className="bg-white rounded-xl border border-gray-100 px-3 py-2" open={!!memberId} data-testid="team-kpi-breakdown">
+          <summary className="text-[11px] font-semibold text-gray-600 cursor-pointer select-none">
+            {memberId ? 'Team KPIs' : 'All KPIs · team totals'}
+          </summary>
+          <ul className="mt-1.5 divide-y divide-gray-50">
+            {kpiBreakdown.map(({ k, v }) => (
+              <li key={k.code} className="py-1.5" data-testid={`team-kpi-total-${k.code}`}>
+                <p className="text-[11px] text-gray-500">{k.label}</p>
+                {v.target !== null && v.target > 0
+                  ? <MoneyLine money={v} kpi={{ code: k.code, label: k.label, unit: k.unit ?? '' }} testId={`team-kpi-money-${k.code}`} />
+                  : <p className="text-[11px] text-gray-700 mt-0.5">{fmtSoFar(v.achieved, k.unit)} · no target set</p>}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
 
       {/* Member list */}
       {loading && !data ? (
@@ -295,8 +412,8 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
       ) : data.mode === 'OVERVIEW' ? (
         // OVERVIEW — expanded per-member cards with the all-KPI grid.
         <div className="space-y-2.5">
-          {data.members.map((m) => (
-            <MemberCard key={m.id} m={m} kpis={data.kpis} href={memberHref(m)} />
+          {overviewMembers.map((m) => (
+            <MemberCard key={m.id} m={m} kpis={data.kpis} href={memberHref(m)} moneyKpi={moneyKpi} />
           ))}
         </div>
       ) : (
@@ -304,8 +421,8 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
         <Card>
           <CardContent className="px-0 py-0">
             <div className="divide-y divide-gray-50">
-              {data.members.map((m) => (
-                <MemberRow key={m.id} m={m} href={memberHref(m)} />
+              {singleMembers.map((m) => (
+                <MemberRow key={m.id} m={m} href={memberHref(m)} moneyKpi={moneyKpi} />
               ))}
             </div>
           </CardContent>

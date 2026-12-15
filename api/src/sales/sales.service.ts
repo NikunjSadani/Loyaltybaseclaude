@@ -295,6 +295,31 @@ export function flooredScore(pcts: number[]): number | null {
   return pcts.every((p) => p >= 100) ? mean : Math.min(99, mean);
 }
 
+/**
+ * Team-view MONEY LINE (owner-approved 2026-12-15, platform-wide): the absolute achieved / target of
+ * one KPI over a subtree, read off the SAME aggregateTargetMet call (same maps, same deduped + type/
+ * program-filtered outlet set, same APPLIES-TO value scope) that yields the card's %. Semantics are the
+ * trade-comparison "Achievement vs Target" pair:
+ *   • target     — Σ target over the passing outlets; null when no outlet carries a target (> 0), so the
+ *                  FE never fabricates a "₹0 target".
+ *   • achieved   — Σ achievement over the TARGETED outlets (the "vs target" sale); null when no sales data
+ *                  was imported for them ("No sales yet", never a stated ₹0). With NO target anywhere it is
+ *                  the plain total over every passing outlet (a "so far" figure).
+ *   • untargeted — sales at passing outlets WITHOUT a target (kept apart from the "vs target" figure so the
+ *                  pair never mixes populations; surfaced by the FE, never silently dropped). 0 when no target.
+ * NOTE: the card's % is "share of KYC-approved targeted outlets that hit target" — a different (count) ratio
+ * over the approved subset; the money line covers every passing outlet regardless of KYC (the target applies
+ * either way). Both come from one aggregate call, so they can never drift on scope/filters/month.
+ */
+export type TeamMoney = { achieved: number | null; target: number | null; untargeted: number };
+export function teamMoneyOf(agg: ReturnType<typeof aggregateTargetMet>): TeamMoney {
+  return {
+    achieved: agg.achievedSum,
+    target: agg.targetSum > 0 ? agg.targetSum : null,
+    untargeted: agg.anyTargeted ? agg.untargetedSum : 0,
+  };
+}
+
 /** Why a team-view % is (or is not) shown (round-9 #2). */
 export type ScoreStatus = 'OK' | 'NO_TARGET' | 'NO_DATA';
 /** pct present → OK; outlets have a target but no data → NO_DATA ("No sales yet"); no target → NO_TARGET ("—"). */
@@ -700,7 +725,7 @@ export class SalesService {
     // Achievement-only KPIs never reach a sales surface (no tile / dropdown / overview score).
     const allKpiDefs = salesVisibleKpis(await this.prisma.kpiDef.findMany({
       where: { clientId: user.clientId, enabled: true },
-      select: { code: true, label: true, isPrimary: true, order: true, achievementOnly: true, ...KPI_SCOPE_SELECT },
+      select: { code: true, label: true, unit: true, isPrimary: true, order: true, achievementOnly: true, ...KPI_SCOPE_SELECT },
       orderBy: [{ order: 'asc' }, { code: 'asc' }],
     }));
     const typeF = opts.outletType && opts.outletType !== 'ALL' ? opts.outletType : null;
@@ -734,7 +759,12 @@ export class SalesService {
       (!!opts.kpi && opts.kpi !== 'OVERVIEW' && kpiDefs.some((k) => k.code === opts.kpi));
     const overview = !requestedSingle;
     const codes = kpiDefs.map((k) => k.code); // all enabled real KPI codes, in KpiDef.order
-    const kpiList = kpiDefs.map((k) => ({ code: k.code, label: k.label }));
+    // `unit` (additive, 2026-12-15) lets the FE format each KPI's absolute achieved / target / to-go.
+    const kpiList = kpiDefs.map((k) => ({ code: k.code, label: k.label, unit: k.unit ?? '' }));
+    // The KPI the MONEY LINE + team-total strip describe (additive, 2026-12-15): OVERVIEW → the PRIMARY
+    // ("Total") KPI of the filtered set; SINGLE → the selected KPI; the VISIBILITY pseudo-KPI has no amounts.
+    const moneyDef = kpiDefs.find((k) => k.code === (requestedSingle ? (requestedVisibilitySingle ? null : kpiCode) : primaryCode));
+    const moneyKpi = moneyDef ? { code: moneyDef.code, label: moneyDef.label, unit: moneyDef.unit ?? '' } : null;
 
     const filterOptions = {
       outletTypes: [] as { code: string; name: string }[],
@@ -745,7 +775,7 @@ export class SalesService {
     // Visibility is a pseudo-KPI appended AFTER the real KpiDefs in both the KPI list and the
     // filter options (enabled tenants only). The OVERVIEW `score` then averages it in naturally.
     if (visibilityEnabled) {
-      kpiList.push({ code: 'VISIBILITY', label: 'Visibility' });
+      kpiList.push({ code: 'VISIBILITY', label: 'Visibility', unit: '' });
       filterOptions.kpis.push({ code: 'VISIBILITY', label: 'Visibility' });
     }
     const emptySummary = { outlets: 0, kycDone: 0, kycPending: 0, avgTargetPct: null as number | null };
@@ -874,12 +904,15 @@ export class SalesService {
         const kpiPercents: Record<string, number | null> = {};
         // round-9 #2: why a % is null — NO_TARGET ("—") vs NO_DATA ("No sales yet").
         const kpiStatuses: Record<string, ScoreStatus> = {};
+        // Absolute achieved / target per KPI — off the SAME aggregate call as the % (2026-12-15, additive).
+        const kpiValues: Record<string, TeamMoney> = {};
         let counts: ReturnType<typeof aggregate> | null = null;
         for (const code of codes) {
           const [tMap, aMap] = kpiMaps!.get(code) ?? [EMPTY, EMPTY];
           const agg = aggregate(subtree, tMap, aMap, code);
           kpiPercents[code] = agg.pct;
           kpiStatuses[code] = scoreStatusOf(agg.pct, agg.withTarget);
+          kpiValues[code] = teamMoneyOf(agg);
           if (!counts) counts = agg; // outlets/kyc counts are identical across KPIs
         }
         if (!counts) counts = aggregate(subtree, EMPTY, EMPTY); // zero-KPI tenant
@@ -910,6 +943,9 @@ export class SalesService {
           kpiStatuses,
           score,
           scoreStatus,
+          kpiValues,
+          // The money line: the primary ("Total") KPI's absolute pair (null = no primary KPI).
+          total: moneyKpi ? kpiValues[moneyKpi.code] ?? null : null,
         };
       });
 
@@ -929,6 +965,15 @@ export class SalesService {
       const avgScoreStatus: ScoreStatus = avgScore !== null ? 'OK'
         : ovMembers.some((m) => m.scoreStatus === 'NO_DATA') ? 'NO_DATA' : 'NO_TARGET';
 
+      // TEAM totals (2026-12-15): aggregated ONCE over the root's whole deduped subtree (the same population as
+      // summary.outlets) — NOT a sum of the member rows, so an outlet shared by two branches, or held by the
+      // root itself, counts exactly once and nested managers never double count.
+      const summaryKpiValues: Record<string, TeamMoney> = {};
+      for (const code of codes) {
+        const [tMap, aMap] = kpiMaps!.get(code) ?? [EMPTY, EMPTY];
+        summaryKpiValues[code] = teamMoneyOf(aggregate(rootSubtree, tMap, aMap, code));
+      }
+
       return {
         mode: 'OVERVIEW',
         // `member` is present only on the drill-down (memberId) call, per the FE contract.
@@ -942,9 +987,12 @@ export class SalesService {
           kycPending: rootAgg.kycPending,
           avgScore,
           avgScoreStatus,
+          kpiValues: summaryKpiValues,
+          total: moneyKpi ? summaryKpiValues[moneyKpi.code] ?? null : null,
         },
         members: ovMembers,
         filterOptions,
+        moneyKpi,
       };
     }
 
@@ -1006,6 +1054,7 @@ export class SalesService {
         members: visMembers,
         filterOptions,
         kpiCode: 'VISIBILITY',
+        moneyKpi: null, // a count of approved captures — no amounts, so no money line / team-total strip
       };
     }
 
@@ -1014,6 +1063,8 @@ export class SalesService {
     const summary = {
       outlets: sum.outlets, kycDone: sum.kycDone, kycPending: sum.kycPending, avgTargetPct: sum.pct,
       avgTargetStatus: scoreStatusOf(sum.pct, sum.withTarget),
+      // Team total of the selected KPI over the root's whole deduped subtree (2026-12-15, additive).
+      total: teamMoneyOf(sum),
     };
 
     const members = directReports.map((m) => {
@@ -1033,6 +1084,8 @@ export class SalesService {
         outletsWithTarget: agg.withTarget,
         achievedPct: agg.pct,
         achievedStatus: scoreStatusOf(agg.pct, agg.withTarget),
+        // The money line for the selected KPI — the SAME aggregate call as achievedPct (2026-12-15, additive).
+        total: teamMoneyOf(agg),
       };
     });
 
@@ -1058,6 +1111,7 @@ export class SalesService {
       members,
       filterOptions,
       kpiCode,
+      moneyKpi,
     };
   }
 

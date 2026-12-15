@@ -1673,7 +1673,7 @@ describe('SalesService', () => {
       const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
       expect(res.mode).toBe('OVERVIEW');
       // kpis = ALL tenant KpiDefs, ordered by KpiDef.order.
-      expect(res.kpis).toEqual([{ code: 'A', label: 'KPI A' }, { code: 'B', label: 'KPI B' }]);
+      expect(res.kpis).toEqual([{ code: 'A', label: 'KPI A', unit: '' }, { code: 'B', label: 'KPI B', unit: '' }]); // unit: additive 2026-12-15
       // No memberId → no `member` on the root call.
       expect(res).not.toHaveProperty('member');
       expect(res.filterOptions.kpis).toEqual([{ code: 'A', label: 'KPI A' }, { code: 'B', label: 'KPI B' }]);
@@ -1743,7 +1743,7 @@ describe('SalesService', () => {
       expect(res.mode).toBe('OVERVIEW');
       expect(res.members).toEqual([]);
       expect(res.summary).toEqual({ outlets: 0, kycDone: 0, kycPending: 0, avgScore: null });
-      expect(res.kpis).toEqual([{ code: 'A', label: 'KPI A' }]);
+      expect(res.kpis).toEqual([{ code: 'A', label: 'KPI A', unit: '' }]);
     });
 
     it('SINGLE mode (explicit real kpi) still returns the old shape + a mode:SINGLE flag', async () => {
@@ -1763,6 +1763,134 @@ describe('SalesService', () => {
       mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'root' });
       mockPrisma.salesUser.findMany.mockResolvedValue(edges); // 'x' is not in the tenant edges
       await expect(service.getTeamView(caller, { memberId: 'x' })).rejects.toThrow('Forbidden');
+    });
+
+    // ── MONEY LINE + team totals (owner-approved 2026-12-15, platform-wide) ──────────────────
+    describe('money line (absolute achieved / target) + team totals', () => {
+      // root(ASM) → so1 → isr1 ; root → so2 → isr2 ; root holds O9 itself ; O5 is assigned to BOTH isr1 + isr2.
+      function primeMoney(kpis: unknown[] = [
+        { code: 'TOTAL', label: 'Total', unit: 'INR', isPrimary: true, order: 1 },
+        { code: 'LINES', label: 'Lines', unit: 'Lines', isPrimary: false, order: 2 },
+      ]) {
+        mockPrisma.salesUser.findFirst.mockResolvedValue({
+          id: 'root', user: { name: 'Root', phone: '' },
+          hierarchyLevel: { code: 'ASM', name: 'ASM', level: 3 },
+          subordinates: [sub('so1', 'SO One', 'SO1'), sub('so2', 'SO Two', 'SO2')],
+        });
+        mockPrisma.salesUser.findMany.mockResolvedValue(edges);
+        mockPrisma.kpiDef.findMany.mockResolvedValue(kpis);
+        const o = (salesUserId: string, id: string, code: string, programName: string, kyc = approved) =>
+          ({ salesUserId, outlet: { id, outletCode: code, programName, outletType: { code: 'SSS', name: 'Retailer' }, ...kyc } });
+        mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+          o('isr1', 'o1', 'O1', 'RLP'),
+          o('isr1', 'o2', 'O2', 'RLP', { partner: { kycSubmissions: [{ status: 'PENDING' }] } }), // KYC pending
+          o('isr1', 'o5', 'O5', 'RLP'),
+          o('isr2', 'o5', 'O5', 'RLP'), // the SAME outlet in a second branch
+          o('isr2', 'o3', 'O3', 'BSC'),
+          o('root', 'o9', 'O9', 'BSC'), // the root's own outlet (in no member's subtree)
+        ]);
+        mockPrisma.outletTarget.findMany.mockResolvedValue([
+          { outletCode: 'O1', targetValues: { TOTAL: 100000, LINES: 10 } },
+          { outletCode: 'O2', targetValues: { TOTAL: 50000 } },
+          { outletCode: 'O5', targetValues: { TOTAL: 20000 } },
+          { outletCode: 'O3', targetValues: { TOTAL: 30000 } },
+          { outletCode: 'O9', targetValues: { TOTAL: 5000 } },
+        ]);
+        mockPrisma.outletSalesRecord.findMany.mockResolvedValue([
+          { outletCode: 'O1', kpiValues: { TOTAL: 40000, LINES: 4 } },
+          { outletCode: 'O2', kpiValues: { TOTAL: 10000 } },
+          { outletCode: 'O5', kpiValues: { TOTAL: 25000 } },
+          { outletCode: 'O3', kpiValues: { TOTAL: 30000, LINES: 7 } }, // LINES sale with NO LINES target
+          { outletCode: 'O9', kpiValues: { TOTAL: 1000 } },
+        ]);
+      }
+      const byId = (res: any, id: string) => res.members.find((m: { id: string }) => m.id === id);
+
+      it('OVERVIEW: each member carries the primary ("Total") KPI pair, incl. KYC-pending outlets; moneyKpi names it + its unit', async () => {
+        primeMoney();
+        const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
+        expect(res.moneyKpi).toEqual({ code: 'TOTAL', label: 'Total', unit: 'INR' });
+        expect(res.kpis).toEqual([
+          { code: 'TOTAL', label: 'Total', unit: 'INR' },
+          { code: 'LINES', label: 'Lines', unit: 'Lines' },
+        ]);
+        // so1 = O1 + O2 (KYC pending still counts toward ₹) + O5.
+        expect(byId(res, 'so1').total).toEqual({ achieved: 75000, target: 170000, untargeted: 0 });
+        // so2 = O5 + O3 → met (55,000 ≥ 50,000).
+        expect(byId(res, 'so2').total).toEqual({ achieved: 55000, target: 50000, untargeted: 0 });
+        // The % is unchanged and comes off the same aggregate call (approved targeted outlets hit ÷ with target).
+        expect(byId(res, 'so1').kpiPercents.TOTAL).toBe(50); // O1 miss, O5 hit (O2 is not KYC-approved)
+      });
+
+      it('OVERVIEW: per-KPI values — a KPI with no target → target null, sales kept as the "so far" figure (never a ₹0 target)', async () => {
+        primeMoney();
+        const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
+        expect(byId(res, 'so1').kpiValues.LINES).toEqual({ achieved: 4, target: 10, untargeted: 0 });
+        expect(byId(res, 'so2').kpiValues.LINES).toEqual({ achieved: 7, target: null, untargeted: 0 });
+      });
+
+      it('TEAM total = the root\'s unique outlets (shared O5 once, root-held O9 included) — NOT the sum of member rows', async () => {
+        primeMoney();
+        const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
+        // Unique outlets O1,O2,O5,O3,O9: target 205,000 ; achieved 106,000.
+        expect(res.summary.total).toEqual({ achieved: 106000, target: 205000, untargeted: 0 });
+        const memberSum = res.members.reduce((s: number, m: any) => s + m.total.target, 0);
+        expect(memberSum).toBe(220000); // O5 in both branches — exactly the double count the team total avoids
+        expect(res.summary.kpiValues.LINES).toEqual({ achieved: 4, target: 10, untargeted: 7 });
+      });
+
+      it('nested downline: a drill-down into so1 totals so1\'s WHOLE subtree (isr1\'s outlets)', async () => {
+        primeMoney();
+        mockPrisma.salesUser.findFirst.mockResolvedValue({
+          id: 'so1', user: { name: 'SO One', phone: '' },
+          hierarchyLevel: { code: 'SO', name: 'SO', level: 2 },
+          subordinates: [{ ...sub('isr1', 'ISR One', 'I1'), _count: { subordinates: 0 } }],
+        });
+        const res: any = await service.getTeamView(caller, { memberId: 'so1', kpi: 'OVERVIEW' });
+        expect(res.summary.total).toEqual({ achieved: 75000, target: 170000, untargeted: 0 });
+        expect(byId(res, 'isr1').total).toEqual({ achieved: 75000, target: 170000, untargeted: 0 });
+      });
+
+      it('the programme filter narrows both the member pairs and the team total', async () => {
+        primeMoney();
+        const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW', program: 'BSC' });
+        expect(byId(res, 'so1').total).toEqual({ achieved: null, target: null, untargeted: 0 }); // nothing BSC → no target
+        expect(byId(res, 'so2').total).toEqual({ achieved: 30000, target: 30000, untargeted: 0 });
+        expect(res.summary.total).toEqual({ achieved: 31000, target: 35000, untargeted: 0 }); // O3 + O9
+      });
+
+      it('targets but no sales imported → achieved null ("No sales yet"), never ₹0', async () => {
+        primeMoney();
+        mockPrisma.outletSalesRecord.findMany.mockResolvedValue([]);
+        const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
+        expect(byId(res, 'so1').total).toEqual({ achieved: null, target: 170000, untargeted: 0 });
+      });
+
+      it('SINGLE mode: the selected KPI\'s pair per member + team total; moneyKpi = the selected KPI (non-INR unit)', async () => {
+        primeMoney();
+        const res: any = await service.getTeamView(caller, { kpi: 'LINES' });
+        expect(res.mode).toBe('SINGLE');
+        expect(res.moneyKpi).toEqual({ code: 'LINES', label: 'Lines', unit: 'Lines' });
+        expect(byId(res, 'so1').total).toEqual({ achieved: 4, target: 10, untargeted: 0 });
+        expect(byId(res, 'so2').total).toEqual({ achieved: 7, target: null, untargeted: 0 });
+        expect(res.summary.total).toEqual({ achieved: 4, target: 10, untargeted: 7 });
+      });
+
+      it('no enabled KPI → moneyKpi null, member total null', async () => {
+        primeMoney([]);
+        const res: any = await service.getTeamView(caller, {});
+        expect(res.moneyKpi).toBeNull();
+        expect(byId(res, 'so1').total).toBeNull();
+        expect(res.summary.total).toBeNull();
+      });
+
+      it('aggregate is one batch: no per-member target/achievement reads (set-based)', async () => {
+        primeMoney();
+        await service.getTeamView(caller, { kpi: 'OVERVIEW' });
+        expect(mockPrisma.outletTarget.findMany).toHaveBeenCalledTimes(1);
+        expect(mockPrisma.outletSalesRecord.findMany).toHaveBeenCalledTimes(1);
+        expect(mockPrisma.salesUserAssignment.findMany).toHaveBeenCalledTimes(1);
+      });
     });
 
     // ── VISIBILITY pseudo-KPI (visibility-ENABLED tenants only) ──────────────────────────────
@@ -1828,7 +1956,7 @@ describe('SalesService', () => {
         const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
         expect(res.mode).toBe('OVERVIEW');
         // VISIBILITY appended AFTER the real KpiDefs, in both kpis[] and the filter options.
-        expect(res.kpis).toEqual([{ code: 'K', label: 'KPI K' }, { code: 'VISIBILITY', label: 'Visibility' }]);
+        expect(res.kpis).toEqual([{ code: 'K', label: 'KPI K', unit: '' }, { code: 'VISIBILITY', label: 'Visibility', unit: '' }]);
         expect(res.filterOptions.kpis).toEqual([
           { code: 'K', label: 'KPI K' }, { code: 'VISIBILITY', label: 'Visibility' },
         ]);
@@ -1913,7 +2041,7 @@ describe('SalesService', () => {
         const res: any = await service.getTeamView(caller, { kpi: 'VISIBILITY' });
         // kpi=VISIBILITY on a disabled tenant → OVERVIEW (safe default), no VISIBILITY column.
         expect(res.mode).toBe('OVERVIEW');
-        expect(res.kpis).toEqual([{ code: 'A', label: 'KPI A' }, { code: 'B', label: 'KPI B' }]);
+        expect(res.kpis).toEqual([{ code: 'A', label: 'KPI A', unit: '' }, { code: 'B', label: 'KPI B', unit: '' }]);
         expect(res.filterOptions.kpis).toEqual([{ code: 'A', label: 'KPI A' }, { code: 'B', label: 'KPI B' }]);
         for (const m of res.members) expect(m.kpiPercents).not.toHaveProperty('VISIBILITY');
         // No visibility reads happen at all when the tenant is OFF.
