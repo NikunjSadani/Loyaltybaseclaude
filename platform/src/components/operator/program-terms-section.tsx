@@ -7,7 +7,7 @@ import { api } from '@/lib/api-client';
 /**
  * Gifsy console → Clients → <client> → "Programme Terms & Conditions" (owner request 2026-12-14, tenant-scoped).
  * Upload the client's programme T&C as a PDF with a version label. The newest upload is what the sales KYC consent
- * ("I agree to the Terms and Conditions of the Programme") and the partner profile link open, and its version is
+ * ("Read the Terms & Conditions (PDF)" under the consent checkbox) and the partner profile row open, and its version is
  * written into each KYC consent record. Older versions are kept (history) so past consents stay traceable.
  * GIFSY_ADMIN only (API-enforced; the page renders this section only for the owner).
  * GET/POST /api/gifsy/clients/:slug/program-terms · GET …/program-terms/:id/file (View).
@@ -54,7 +54,8 @@ export function programTermsUploadProblem(file: File | null, label: string): str
   return null;
 }
 
-export function ProgramTermsSection({ slug }: { slug: string }) {
+export function ProgramTermsSection({ slug, clientName }: { slug: string; clientName?: string }) {
+  const who = clientName?.trim() || slug;
   const [state, setState] = useState<TermsState | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [label, setLabel] = useState('');
@@ -62,6 +63,8 @@ export function ProgramTermsSection({ slug }: { slug: string }) {
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
+  // Two-step: Upload validates, then asks to confirm (it goes live immediately for every user of the client).
+  const [confirming, setConfirming] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const base = `/api/gifsy/clients/${encodeURIComponent(slug)}/program-terms`;
 
@@ -74,7 +77,22 @@ export function ProgramTermsSection({ slug }: { slug: string }) {
 
   useEffect(() => { void load(); }, [load]);
 
+  const askConfirm = () => {
+    setDone(null);
+    const problem = programTermsUploadProblem(file, label);
+    if (problem) { setError(problem); setConfirming(false); return; }
+    const clash = (state?.history ?? []).find((h) => h.versionLabel.toLowerCase() === label.trim().toLowerCase());
+    if (clash) {
+      setError(`Version "${clash.versionLabel}" already exists for this client. Use a new version label.`);
+      setConfirming(false);
+      return;
+    }
+    setError(null);
+    setConfirming(true);
+  };
+
   const upload = async () => {
+    setConfirming(false);
     setDone(null);
     const problem = programTermsUploadProblem(file, label);
     if (problem) { setError(problem); return; }
@@ -92,7 +110,7 @@ export function ProgramTermsSection({ slug }: { slug: string }) {
         return;
       }
       setState(j.data as TermsState);
-      setDone(`Version ${label.trim()} is now live for this client.`);
+      setDone(`Version ${label.trim()} is now live for ${who}.`);
       setLabel('');
       setFile(null);
       if (inputRef.current) inputRef.current.value = '';
@@ -109,9 +127,9 @@ export function ProgramTermsSection({ slug }: { slug: string }) {
   return (
     <div className="pt-2 space-y-4" data-testid="program-terms-section">
       <p className="text-xs text-white/40">
-        The PDF opened by “Terms and Conditions of the Programme” on the sales KYC page and by “Terms &amp; Conditions” on
-        the partner profile. Each KYC consent records the version that was live when the outlet owner agreed. With no
-        document, the KYC text is plain and the profile item is hidden.
+        The PDF opened by “Read the Terms &amp; Conditions (PDF)” under the sales KYC consent and by “Terms &amp;
+        Conditions” on the partner profile. Each KYC consent records the version the outlet owner was shown. With no
+        document, both screens stay exactly as they were.
       </p>
 
       {loadError && (
@@ -146,7 +164,7 @@ export function ProgramTermsSection({ slug }: { slug: string }) {
           </div>
         ) : (
           <p className="text-xs text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-lg px-3 py-2" data-testid="program-terms-none">
-            No programme terms uploaded — the KYC consent shows plain text (no link) and the partner profile hides “Terms &amp; Conditions”.
+            No programme terms uploaded — the KYC consent and partner profile “Terms &amp; Conditions” do not open any document yet.
           </p>
         )
       )}
@@ -161,7 +179,7 @@ export function ProgramTermsSection({ slug }: { slug: string }) {
               value={label}
               maxLength={LABEL_MAX}
               placeholder="e.g. V2"
-              onChange={(e) => { setLabel(e.target.value); setError(null); setDone(null); }}
+              onChange={(e) => { setLabel(e.target.value); setError(null); setDone(null); setConfirming(false); }}
               className="w-32 rounded-lg bg-white/5 border border-white/10 px-2 py-1.5 text-sm text-white placeholder:text-white/30 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
             />
           </label>
@@ -172,20 +190,37 @@ export function ProgramTermsSection({ slug }: { slug: string }) {
               type="file"
               accept="application/pdf,.pdf"
               aria-label="Terms PDF"
-              onChange={(e) => { setFile(e.target.files?.[0] ?? null); setError(null); setDone(null); }}
+              onChange={(e) => { setFile(e.target.files?.[0] ?? null); setError(null); setDone(null); setConfirming(false); }}
               className="text-xs text-white/70 file:mr-2 file:rounded-md file:border-0 file:bg-white/10 file:px-2 file:py-1 file:text-white/80"
             />
           </label>
           <button
             type="button"
-            onClick={() => void upload()}
-            disabled={uploading}
+            onClick={askConfirm}
+            disabled={uploading || confirming}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white/5 border border-white/10 text-white/80 text-xs font-medium rounded-lg hover:text-white transition-colors disabled:opacity-50"
           >
             {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
             {uploading ? 'Uploading…' : 'Upload'}
           </button>
         </div>
+        {confirming && (
+          <div role="alertdialog" aria-labelledby="program-terms-confirm-text" data-testid="program-terms-confirm" className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 space-y-2">
+            <p id="program-terms-confirm-text" className="text-xs text-amber-200">
+              Version <strong>{label.trim()}</strong> ({file?.name}) goes live <strong>immediately</strong> for all users of{' '}
+              <strong>{who}</strong>: the sales KYC consent and the partner profile will open this PDF, and every new KYC
+              consent will record this version.{current ? ` It replaces ${current.versionLabel}.` : ''} This cannot be undone (a later upload replaces it).
+            </p>
+            <div className="flex gap-2">
+              <button type="button" onClick={() => void upload()} className="px-3 py-1.5 rounded-lg bg-amber-500/20 border border-amber-500/40 text-xs font-medium text-amber-100 hover:bg-amber-500/30">
+                Yes, publish {label.trim()}
+              </button>
+              <button type="button" onClick={() => setConfirming(false)} className="px-3 py-1.5 rounded-lg border border-white/10 text-xs text-white/70 hover:text-white">
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
         {current && <p className="text-[11px] text-white/30">The new version replaces the current one for everyone immediately; earlier versions stay listed below.</p>}
         {error && <p role="alert" className="text-xs text-red-400">{error}</p>}
         {done && <p role="status" className="flex items-center gap-1.5 text-xs text-green-400"><CheckCircle className="w-3.5 h-3.5" /> {done}</p>}

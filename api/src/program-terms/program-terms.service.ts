@@ -3,9 +3,12 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
+  InternalServerErrorException,
   Logger,
   NotFoundException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { JwtService } from '@nestjs/jwt';
 import { Prisma, type ProgramTermsDocument } from '@prisma/client';
 import { createHash } from 'node:crypto';
 import type { Readable } from 'node:stream';
@@ -17,10 +20,22 @@ import {
   checkVersionLabel,
   displayFileName,
   PROGRAM_TERMS_AUDIT_ENTITY,
-  PROGRAM_TERMS_FILE_ROUTE,
+  PROGRAM_TERMS_CHANGED_MESSAGE,
   PROGRAM_TERMS_MAX_BYTES,
   PROGRAM_TERMS_PREFIX,
+  PROGRAM_TERMS_TOKEN_TTL_SEC,
+  PROGRAM_TERMS_TOKEN_TYP,
 } from './program-terms.constants';
+import { HELP_MEDIA_ROUTE } from '../help/help.constants';
+
+/** Claims of the signed view token (verified by HelpMediaService on `/api/help/media`). */
+export interface ProgramTermsTokenClaims {
+  typ: typeof PROGRAM_TERMS_TOKEN_TYP;
+  /** document id */
+  sub: string;
+  /** tenant */
+  c: string;
+}
 
 /** The subset of PrismaService this module's read helper needs (lets KycService call it with its own client). */
 type TermsReader = { programTermsDocument: { findFirst: PrismaService['programTermsDocument']['findFirst'] } };
@@ -36,6 +51,17 @@ export async function currentProgramTerms(prisma: TermsReader, clientId: string 
     orderBy: [{ uploadedAt: 'desc' }, { id: 'desc' }],
   });
   return row ?? null;
+}
+
+/**
+ * KYC consent gate: the document the page SHOWED (`displayedId`, null/undefined = no link was shown) must be the
+ * tenant's CURRENT one. Mismatch (incl. a document exists but the page showed none, or the page showed one that has
+ * since been replaced) → 409 with a plain message; the caller runs this BEFORE claiming the OTP, so it is not
+ * consumed. No document + nothing shown → passes (legacy path, unchanged).
+ */
+export function assertDisplayedTermsCurrent(current: Pick<ProgramTermsDocument, 'id'> | null, displayedId: string | null | undefined): void {
+  const shown = typeof displayedId === 'string' && displayedId !== '' ? displayedId : null;
+  if ((current?.id ?? null) !== shown) throw new ConflictException(PROGRAM_TERMS_CHANGED_MESSAGE);
 }
 
 /** Consent evidence text for a KYC consent given while `terms` was the current document. */
@@ -58,9 +84,10 @@ export interface ProgramTermsAdminView {
 
 /** Member projection — what the KYC page / partner profile need to render the link. */
 export interface ProgramTermsMemberView {
+  /** Sent back with the KYC consent so the record cites exactly the document shown. */
+  id: string;
   versionLabel: string;
   uploadedAt: Date;
-  url: string;
 }
 
 export interface ProgramTermsStream {
@@ -76,6 +103,8 @@ export class ProgramTermsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly storage: StorageService,
+    private readonly jwt: JwtService,
+    private readonly config: ConfigService,
   ) {}
 
   // ── Gifsy console (path tenant :slug) ─────────────────────────────────────────────────────────
@@ -150,8 +179,13 @@ export class ProgramTermsService {
       throw new BadRequestException('Only PDF files are accepted (phones cannot open Word documents). Save the terms as PDF and upload again.');
     }
 
-    const dup = await this.prisma.programTermsDocument.findFirst({ where: { clientId, versionLabel: label }, select: { id: true } });
-    if (dup) throw new ConflictException(`Version "${label}" already exists for this client. Use a new version label.`);
+    // Case-insensitive: "V2" and "v2" are the same version to a reader / in a consent record. (The DB unique index is
+    // case-sensitive — a racing V2/v2 pair from two admins at once is the only gap; uploads are owner-only.)
+    const dup = await this.prisma.programTermsDocument.findFirst({
+      where: { clientId, versionLabel: { equals: label, mode: 'insensitive' } },
+      select: { versionLabel: true },
+    });
+    if (dup) throw new ConflictException(`Version "${dup.versionLabel}" already exists for this client. Use a new version label.`);
 
     const originalName = displayFileName(file.originalname);
     const sha256 = createHash('sha256').update(file.buffer).digest('hex');
@@ -183,11 +217,17 @@ export class ProgramTermsService {
         });
       });
     } catch (e) {
-      await this.storage.deleteFile(key).catch((err: Error) => this.logger.warn(`program-terms: orphan ${key} not deleted: ${err.message}`));
+      // Remove the stored object again; if THAT fails, say so in the response (not log-only).
+      let warning = '';
+      await this.storage.deleteFile(key).catch((err: Error) => {
+        this.logger.warn(`program-terms: orphan ${key} not deleted: ${err.message}`);
+        warning = ` Warning: the uploaded file could not be removed from storage (${key}) — please tell the tech team.`;
+      });
       if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') {
-        throw new ConflictException(`Version "${label}" already exists for this client. Use a new version label.`);
+        throw new ConflictException(`Version "${label}" already exists for this client. Use a new version label.${warning}`);
       }
-      throw e;
+      this.logger.error(`program-terms: upload for ${clientId} failed: ${(e as Error)?.message}`);
+      throw new InternalServerErrorException(`The upload failed and nothing was saved — please try again.${warning}`);
     }
     return this.adminList(user, clientId);
   }
@@ -207,14 +247,26 @@ export class ProgramTermsService {
   async memberCurrent(user: JwtPayload): Promise<{ terms: ProgramTermsMemberView | null }> {
     const row = await currentProgramTerms(this.prisma, user?.clientId);
     if (!row) return { terms: null };
-    return { terms: { versionLabel: row.versionLabel, uploadedAt: row.uploadedAt, url: PROGRAM_TERMS_FILE_ROUTE } };
+    return { terms: { id: row.id, versionLabel: row.versionLabel, uploadedAt: row.uploadedAt } };
   }
 
-  /** GET /v1/program-terms/file — stream the caller's tenant's CURRENT document. 404 when none. */
-  async memberOpen(user: JwtPayload): Promise<ProgramTermsStream> {
+  /**
+   * POST /v1/program-terms/view-url — mint a SHORT-LIVED signed URL for the caller's tenant's CURRENT document
+   * (`/api/help/media?token=…`, the existing public tokenized media route — see PROGRAM_TERMS_TOKEN_TYP). Called on
+   * tap through the normal authenticated client, so an expired access cookie is silently refreshed first. 404 when
+   * the tenant has no document.
+   */
+  async mintViewUrl(user: JwtPayload): Promise<{ url: string; id: string; versionLabel: string; expiresInSec: number }> {
     const row = await currentProgramTerms(this.prisma, user?.clientId);
     if (!row) throw new NotFoundException('No programme terms have been published for this programme.');
-    return this.open(row);
+    const claims: ProgramTermsTokenClaims = { typ: PROGRAM_TERMS_TOKEN_TYP, sub: row.id, c: row.clientId };
+    const token = this.jwt.sign(claims, { secret: this.config.get('JWT_SECRET'), expiresIn: PROGRAM_TERMS_TOKEN_TTL_SEC });
+    return {
+      url: `${HELP_MEDIA_ROUTE}?token=${encodeURIComponent(token)}`,
+      id: row.id,
+      versionLabel: row.versionLabel,
+      expiresInSec: PROGRAM_TERMS_TOKEN_TTL_SEC,
+    };
   }
 
   private async open(row: ProgramTermsDocument): Promise<ProgramTermsStream> {

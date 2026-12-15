@@ -17,7 +17,7 @@ import { CameraErrorPanel } from '@/components/camera/CameraErrorPanel';
 import { classifyCameraError, hasCameraApi, markCameraUserAction, type CameraErrorKind } from '@/lib/camera-guide';
 import { SearchableSelect } from '@/components/ui/searchable-select';
 import { allowedPaymentModes, type OutletPaymentType } from '@/lib/payment-type';
-import { useProgramTerms } from '@/lib/program-terms';
+import { useOpenProgramTerms, useProgramTerms } from '@/lib/program-terms';
 import { decidePayoutRail, isPayoutFieldEditable, isRailReachable, type PayoutRailContext } from '@/lib/payout-rail';
 import { getGifsySettings } from '@/lib/gifsy-settings';
 import { isValidUpiId } from '@/lib/upi-utils';
@@ -692,8 +692,13 @@ export default function NewKYCPage() {
   const selfDeclarationRequiredEff  = selfDeclarationRequired && !isSoVariant;
 
   /* B — Consent checkboxes */
-  // The tenant's programme T&C PDF (null = none uploaded → the consent text is plain, no link).
-  const programTerms = useProgramTerms();
+  // The tenant's programme T&C PDF (null = none uploaded → the consent block renders exactly as before).
+  const { terms: programTerms, reload: reloadProgramTerms } = useProgramTerms();
+  // Opening mints a fresh signed URL for the CURRENT document; if that moved on since this page loaded, re-read so the
+  // consent sends (and the label reflects) the document the owner actually opened.
+  const openTerms = useOpenProgramTerms(useCallback((openedId: string) => {
+    if (openedId && openedId !== programTerms?.id) reloadProgramTerms();
+  }, [programTerms?.id, reloadProgramTerms]));
   const [agreedToTerms, setAgreedToTerms] = useState(false);
   const [agreedToComms, setAgreedToComms] = useState(false);
 
@@ -2144,6 +2149,8 @@ export default function NewKYCPage() {
           submissionId: submissionId ?? 'unknown',
           mobile:       form.mobile,
           otp:          submitOtp,
+          // Programme T&C: the document shown above the consent (omitted when none was shown → unchanged request).
+          ...(programTerms ? { programTermsId: programTerms.id } : {}),
         }),
       });
 
@@ -2152,6 +2159,9 @@ export default function NewKYCPage() {
         setStep('done');
       } else {
         const errorData = await res.json().catch(() => ({}));
+        // 409 = the programme terms changed since this page showed them: re-read so the new link appears; the OTP
+        // was NOT used, so the rep can reopen the terms and verify the same code again.
+        if (res.status === 409) reloadProgramTerms();
         setSubmitOtpError(errorData.error ?? 'Incorrect OTP. Please enter the correct code.');
       }
     } catch {
@@ -3954,9 +3964,10 @@ export default function NewKYCPage() {
 
               {/* KYC-H4: real, accessible checkbox controls. The WHOLE row is the tap target
                   and toggles via click / Space / Enter; screen readers announce role + state.
-                  "Terms and Conditions of the Programme" is a REAL link to the tenant's T&C PDF (new tab) when one is
-                  uploaded — its click/key events stop propagation so opening it never toggles the checkbox. With no
-                  document it is plain text (never a dead button). */}
+                  A nested "Terms and Conditions" button stops propagation so it doesn't toggle.
+                  Programme T&C (2026-12-14): a tenant WITHOUT an uploaded document renders exactly as before. WITH one,
+                  the label text is unchanged (no nested control) and a separate "Read the Terms & Conditions (PDF)"
+                  button sits right below the row (a11y: no interactive element inside role="checkbox"). */}
               <div
                 role="checkbox"
                 aria-checked={agreedToTerms}
@@ -3976,23 +3987,38 @@ export default function NewKYCPage() {
                 <span id="consent-terms-label" className="text-sm text-gray-700 leading-snug">
                   I agree to the{' '}
                   {programTerms ? (
-                    <a
-                      href={programTerms.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      data-testid="consent-terms-link"
-                      aria-label="Terms and Conditions of the Programme (opens the PDF in a new tab)"
-                      className="text-[var(--brand-primary)] font-semibold hover:underline"
-                      onClick={(e) => e.stopPropagation()}
-                      onKeyDown={(e) => e.stopPropagation()}
-                    >
-                      Terms and Conditions of the Programme
-                    </a>
+                    <span className="text-[var(--brand-primary)] font-semibold">Terms and Conditions of the Programme</span>
                   ) : (
-                    'Terms and Conditions of the Programme'
+                    <button type="button" className="text-[var(--brand-primary)] font-semibold hover:underline" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
+                      Terms and Conditions of the Programme
+                    </button>
                   )}
                 </span>
               </div>
+              {programTerms && (
+                <div className="pl-8 -mt-1 space-y-1">
+                  <button
+                    type="button"
+                    data-testid="consent-terms-open"
+                    onClick={() => void openTerms.open()}
+                    disabled={openTerms.opening}
+                    className="text-sm text-[var(--brand-primary)] font-semibold underline underline-offset-2 disabled:opacity-60"
+                  >
+                    {openTerms.opening ? 'Opening the Terms & Conditions…' : 'Read the Terms & Conditions (PDF)'}
+                  </button>
+                  {openTerms.fallbackUrl && (
+                    <p className="text-xs text-gray-600">
+                      Your browser did not open a new tab.{' '}
+                      <a data-testid="consent-terms-fallback" href={openTerms.fallbackUrl} target="_blank" rel="noopener noreferrer" className="text-[var(--brand-primary)] font-semibold underline">
+                        Open the PDF
+                      </a>
+                    </p>
+                  )}
+                  {openTerms.error && (
+                    <p role="alert" data-testid="consent-terms-error" className="text-xs text-red-600">{openTerms.error}</p>
+                  )}
+                </div>
+              )}
 
               <div
                 role="checkbox"

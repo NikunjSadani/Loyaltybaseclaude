@@ -373,6 +373,15 @@ export class ConsentKycDto {
   @IsString()
   @Length(6, 6, { message: 'OTP must be 6 digits' })
   otp!: string;
+
+  /**
+   * Programme T&C (2026-12-14): id of the terms document the page SHOWED with the consent checkbox; absent/null when
+   * no link was shown. Must equal the tenant's current document (else 409, OTP not consumed).
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  programTermsId?: string | null;
 }
 
 // POST /v1/kyc/consent-otp — send the outlet-owner consent OTP

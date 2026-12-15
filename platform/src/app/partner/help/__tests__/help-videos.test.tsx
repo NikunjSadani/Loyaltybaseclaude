@@ -72,7 +72,7 @@ describe('HV-P — partner Profile entry', () => {
       const fetchMock = vi.fn().mockImplementation(() => json(ME));
       vi.stubGlobal('fetch', fetchMock);
       const { unmount } = render(<ProfilePage />);
-      expect(await screen.findByText('Privacy Policy', {}, { timeout: 15_000 })).toBeInTheDocument();
+      expect(await screen.findByText('Terms & Conditions', {}, { timeout: 15_000 })).toBeInTheDocument();
       expect(screen.queryByText('Help & videos')).toBeNull();
       expect(screen.queryByTestId('profile-help-videos')).toBeNull();
       await waitFor(() => expect(fetchMock.mock.calls.map((c) => String(c[0]))).toHaveLength(2));

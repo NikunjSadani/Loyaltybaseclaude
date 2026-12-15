@@ -561,7 +561,7 @@ function ClientConfigEditor({ initialConfig }: { initialConfig: ClientConfig }) 
           Deep link: /gifsy/clients/<slug>#program-terms. */}
       {isGifsyAdmin && (
         <Section icon={FileText} title="Programme Terms & Conditions" id="program-terms">
-          <ProgramTermsSection slug={config.slug} />
+          <ProgramTermsSection slug={config.slug} clientName={config.branding.displayName} />
         </Section>
       )}
 

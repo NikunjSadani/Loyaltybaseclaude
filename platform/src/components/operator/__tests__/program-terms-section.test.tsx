@@ -4,8 +4,9 @@
  *   PTS-1 none uploaded → loud "No programme terms uploaded" note.
  *   PTS-2 current + history with View links (console route).
  *   PTS-3 client validation: missing label / non-PDF / > 10 MB → clear error, NO request.
- *   PTS-4 upload → multipart POST (file + versionLabel) → new current shown + success note.
- *   PTS-5 API refusal (409 duplicate label) → the API's message is shown; nothing changes.
+ *   PTS-4 upload → confirm step ("goes live immediately for all users of <client>", recorded in consents) →
+ *         multipart POST (file + versionLabel) → new current shown + success note. Cancel → no POST.
+ *   PTS-5 duplicate label (case-insensitive, v1 vs V1) refused before confirm; an API refusal shows the API's message.
  */
 import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
@@ -67,22 +68,31 @@ describe('ProgramTermsSection', () => {
     await screen.findByTestId('program-terms-none');
     fireEvent.change(screen.getByPlaceholderText('e.g. V2'), { target: { value: 'V1' } });
     fireEvent.change(screen.getByLabelText('Terms PDF'), { target: { files: [pdf('terms.docx')] } });
-    fireEvent.click(screen.getByRole('button', { name: /upload/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^upload$/i }));
     expect(await screen.findByRole('alert')).toHaveTextContent(/Only PDF/);
     expect(fetchMock).toHaveBeenCalledTimes(1); // the initial GET only
   });
 
-  it('PTS-4: upload → multipart POST, then the new version is current', async () => {
+  it('PTS-4: upload → confirm (live immediately for all users of the client) → multipart POST → new current', async () => {
     const fetchMock = vi.fn((_url: string, init?: RequestInit) =>
       init?.method === 'POST'
         ? json({ success: true, data: { current: V('n', 'V1'), history: [V('n', 'V1')] } }, 201)
         : json({ success: true, data: { current: null, history: [] } }));
     vi.stubGlobal('fetch', fetchMock);
-    render(<ProgramTermsSection slug="deoleo" />);
+    render(<ProgramTermsSection slug="deoleo" clientName="Deoleo" />);
     await screen.findByTestId('program-terms-none');
     fireEvent.change(screen.getByPlaceholderText('e.g. V2'), { target: { value: ' V1 ' } });
     fireEvent.change(screen.getByLabelText('Terms PDF'), { target: { files: [pdf()] } });
-    fireEvent.click(screen.getByRole('button', { name: /upload/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^upload$/i }));
+    // confirm step first — nothing sent yet
+    const confirm = await screen.findByTestId('program-terms-confirm');
+    expect(confirm).toHaveTextContent(/goes live immediately for all users of Deoleo/);
+    expect(confirm).toHaveTextContent(/every new KYC consent will record this version/);
+    expect(fetchMock.mock.calls.some((c) => c[1]?.method === 'POST')).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByTestId('program-terms-confirm')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /^upload$/i }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Yes, publish V1' }));
     expect(await screen.findByTestId('program-terms-current')).toHaveTextContent('Current: V1');
     expect(screen.getByRole('status')).toHaveTextContent('Version V1 is now live');
     const post = fetchMock.mock.calls.find((c) => c[1]?.method === 'POST')!;
@@ -92,17 +102,31 @@ describe('ProgramTermsSection', () => {
     expect((fd.get('file') as File).name).toBe('terms.pdf');
   });
 
-  it('PTS-5: API refusal → its message is shown', async () => {
+  it('PTS-5a: an existing label in another case (v1 vs V1) is refused before the confirm, no POST', async () => {
+    const fetchMock = vi.fn(() => json({ success: true, data: { current: V('a', 'V1'), history: [V('a', 'V1')] } }));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<ProgramTermsSection slug="deoleo" />);
+    await screen.findByTestId('program-terms-current');
+    fireEvent.change(screen.getByPlaceholderText('e.g. V2'), { target: { value: 'v1' } });
+    fireEvent.change(screen.getByLabelText('Terms PDF'), { target: { files: [pdf()] } });
+    fireEvent.click(screen.getByRole('button', { name: /^upload$/i }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/"V1" already exists/);
+    expect(screen.queryByTestId('program-terms-confirm')).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('PTS-5b: API refusal → its message (incl. any storage warning) is shown; current unchanged', async () => {
     vi.stubGlobal('fetch', vi.fn((_url: string, init?: RequestInit) =>
       init?.method === 'POST'
-        ? json({ success: false, error: 'Version "V1" already exists for this client. Use a new version label.' }, 409)
+        ? json({ success: false, error: 'The upload failed and nothing was saved — please try again. Warning: the uploaded file could not be removed from storage (k) — please tell the tech team.' }, 500)
         : json({ success: true, data: { current: V('a', 'V1'), history: [V('a', 'V1')] } })));
     render(<ProgramTermsSection slug="deoleo" />);
     await screen.findByTestId('program-terms-current');
-    fireEvent.change(screen.getByPlaceholderText('e.g. V2'), { target: { value: 'V1' } });
+    fireEvent.change(screen.getByPlaceholderText('e.g. V2'), { target: { value: 'V2' } });
     fireEvent.change(screen.getByLabelText('Terms PDF'), { target: { files: [pdf()] } });
-    fireEvent.click(screen.getByRole('button', { name: /upload/i }));
-    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/already exists/));
+    fireEvent.click(screen.getByRole('button', { name: /^upload$/i }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Yes, publish V2' }));
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/nothing was saved.*Warning: the uploaded file could not be removed/));
     expect(screen.getByTestId('program-terms-current')).toHaveTextContent('Current: V1');
   });
 });

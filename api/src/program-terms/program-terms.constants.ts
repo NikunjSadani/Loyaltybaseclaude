@@ -11,8 +11,18 @@ export const PROGRAM_TERMS_MAX_BYTES = 10 * MiB;
 /** Object-key folder; each tenant's documents live under `program-terms/<slug>/YYYY-MM/<uuid>-<name>.pdf`. */
 export const PROGRAM_TERMS_PREFIX = 'program-terms';
 
-/** Browser path of the member-facing stream (FE `/api/*` → backend `/v1/*` rewrite; cookie-authenticated). */
-export const PROGRAM_TERMS_FILE_ROUTE = '/api/program-terms/file';
+/**
+ * The link users actually open is a SIGNED, short-lived URL on the existing public Help-media route
+ * (`/api/help/media?token=…`, already exempt from the edge session gate — no proxy change): a plain cookie-authed
+ * `/api/*` link 401s with raw JSON once the ~60 min access cookie lapses, and iOS home-screen apps open
+ * `target=_blank` in Safari WITHOUT the app's cookies. The token names ONE document of ONE tenant.
+ */
+export const PROGRAM_TERMS_TOKEN_TYP = 'programterms';
+/** Long enough for a PDF viewer's follow-up range requests while reading; short enough to be useless if leaked. */
+export const PROGRAM_TERMS_TOKEN_TTL_SEC = 15 * 60;
+
+/** Refusal when the document the page showed is not the tenant's current one (the OTP is NOT consumed). */
+export const PROGRAM_TERMS_CHANGED_MESSAGE = 'The programme terms were updated — please reopen the terms, then verify again.';
 
 /** AuditLog.entityType for every upload. */
 export const PROGRAM_TERMS_AUDIT_ENTITY = 'ProgramTermsDocument';

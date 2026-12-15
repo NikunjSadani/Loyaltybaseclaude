@@ -1,11 +1,14 @@
-// Programme T&C — API tests: route guards, upload validation (type / size / label / duplicate / audit / orphan
-// cleanup), console list, member serving (tenant isolation from the JWT, inline PDF headers, no-store, 404 when none).
+// Programme T&C — API tests: route guards, upload validation (type / size / label / case-insensitive duplicate /
+// audit / orphan cleanup + warning), console list, member metadata + signed view URL (tenant from the JWT), the signed
+// token served by the Help-media route (inline PDF headers, no-store, tenant-bound, 404s), consent gate helper.
 // Run: npx jest src/program-terms/program-terms.spec.ts --no-coverage --maxWorkers=2
 
 import 'reflect-metadata';
 import { Readable } from 'node:stream';
 import { createHash } from 'node:crypto';
-import { BadRequestException, ConflictException, ForbiddenException, INestApplication, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, INestApplication, InternalServerErrorException, NotFoundException } from '@nestjs/common';
+import { ConfigModule, ConfigService } from '@nestjs/config';
+import { JwtService } from '@nestjs/jwt';
 import { Test } from '@nestjs/testing';
 import { Reflector } from '@nestjs/core';
 import { Prisma } from '@prisma/client';
@@ -15,8 +18,13 @@ import { ROLES_KEY } from '../common/decorators/roles.decorator';
 import { PERMISSION_KEY } from '../common/decorators/require-permission.decorator';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
 import { GifsyProgramTermsController, ProgramTermsController } from './program-terms.controller';
-import { currentProgramTerms, programTermsConsentText, ProgramTermsService } from './program-terms.service';
-import { checkVersionLabel, displayFileName, PROGRAM_TERMS_MAX_BYTES } from './program-terms.constants';
+import { assertDisplayedTermsCurrent, currentProgramTerms, programTermsConsentText, ProgramTermsService } from './program-terms.service';
+import { checkVersionLabel, displayFileName, PROGRAM_TERMS_CHANGED_MESSAGE, PROGRAM_TERMS_MAX_BYTES } from './program-terms.constants';
+import { HelpMediaController } from '../help/help.controller';
+import { HelpMediaService } from '../help/help-media.service';
+import { HelpMediaLimiter } from '../help/help-media-limiter';
+
+const SECRET = 'program-terms-test-secret';
 
 jest.setTimeout(30_000);
 
@@ -65,9 +73,14 @@ function makeDeps() {
     uploadFile: jest.fn().mockResolvedValue('url'),
     deleteFile: jest.fn().mockResolvedValue(undefined),
     openBoundedObject: jest.fn(),
+    statObject: jest.fn(),
+    openReadStream: jest.fn(),
   };
-  const svc = new ProgramTermsService(prisma as never, storage as never);
-  return { prisma, storage, tx, svc };
+  const config = { get: (k: string) => (k === 'JWT_SECRET' ? SECRET : undefined) } as unknown as ConfigService;
+  const jwt = new JwtService({ secret: SECRET });
+  const svc = new ProgramTermsService(prisma as never, storage as never, jwt, config);
+  const media = new HelpMediaService(jwt, config, prisma as never, storage as never, {} as never);
+  return { prisma, storage, tx, svc, jwt, media };
 }
 
 // ─── route metadata ──────────────────────────────────────────────────────────────
@@ -84,7 +97,7 @@ describe('guards (route metadata)', () => {
   it('member routes are authenticated (not @Public) and carry no client-supplied tenant parameter', () => {
     const p = ProgramTermsController.prototype;
     expect(r.get('isPublic', p.current)).toBeUndefined();
-    expect(r.get('isPublic', p.file)).toBeUndefined();
+    expect(r.get('isPublic', p.viewUrl)).toBeUndefined();
     expect(r.get('isPublic', ProgramTermsController)).toBeUndefined();
   });
 });
@@ -116,6 +129,18 @@ describe('helpers', () => {
     expect(await currentProgramTerms(prisma as never, '')).toBeNull();
     expect(prisma.programTermsDocument.findFirst).toHaveBeenCalledTimes(1);
   });
+  it('assertDisplayedTermsCurrent: shown id must equal the current doc id (null = nothing shown)', () => {
+    expect(() => assertDisplayedTermsCurrent(null, undefined)).not.toThrow();
+    expect(() => assertDisplayedTermsCurrent(null, null)).not.toThrow();
+    expect(() => assertDisplayedTermsCurrent({ id: 'a' }, 'a')).not.toThrow();
+    for (const [cur, shown] of [[{ id: 'a' }, undefined], [{ id: 'a' }, null], [{ id: 'b' }, 'a'], [null, 'a']] as const) {
+      let err: unknown;
+      try { assertDisplayedTermsCurrent(cur, shown); } catch (e) { err = e; }
+      expect(err).toBeInstanceOf(ConflictException);
+      expect((err as Error).message).toBe(PROGRAM_TERMS_CHANGED_MESSAGE);
+    }
+  });
+
   it('programTermsConsentText cites label, id and hash', () => {
     expect(programTermsConsentText(row({ sha256: 'ff' }))).toBe('Programme Terms & Conditions V2 (Deoleo T&C.pdf; document ptd-1; sha256 ff)');
   });
@@ -172,11 +197,15 @@ describe('ProgramTermsService.upload', () => {
     expect(d.storage.uploadFile).not.toHaveBeenCalled();
   });
 
-  it('a duplicate label for the same tenant → 409 before anything is stored', async () => {
+  it('a duplicate label for the same tenant (case-insensitive: v2 vs V2) → 409 before anything is stored', async () => {
     const d = makeDeps();
-    d.prisma.programTermsDocument.findFirst.mockResolvedValueOnce({ id: 'old' });
-    await expect(d.svc.upload(gifsy, 'deoleo', file(PDF), 'V2')).rejects.toBeInstanceOf(ConflictException);
-    expect(d.prisma.programTermsDocument.findFirst.mock.calls[0][0].where).toEqual({ clientId: 'deoleo', versionLabel: 'V2' });
+    d.prisma.programTermsDocument.findFirst.mockResolvedValueOnce({ versionLabel: 'V2' });
+    const err = await d.svc.upload(gifsy, 'deoleo', file(PDF), 'v2').catch((e) => e);
+    expect(err).toBeInstanceOf(ConflictException);
+    expect(err.message).toMatch(/"V2" already exists/);
+    expect(d.prisma.programTermsDocument.findFirst.mock.calls[0][0].where).toEqual({
+      clientId: 'deoleo', versionLabel: { equals: 'v2', mode: 'insensitive' },
+    });
     expect(d.storage.uploadFile).not.toHaveBeenCalled();
   });
 
@@ -187,6 +216,17 @@ describe('ProgramTermsService.upload', () => {
     );
     await expect(d.svc.upload(gifsy, 'deoleo', file(PDF), 'V2')).rejects.toBeInstanceOf(ConflictException);
     expect(d.storage.deleteFile).toHaveBeenCalledWith(d.storage.uploadFile.mock.calls[0][1]);
+  });
+
+  it('a failed insert whose orphan clean-up ALSO fails → the error response carries a warning (not log-only)', async () => {
+    const d = makeDeps();
+    d.tx.programTermsDocument.create.mockRejectedValueOnce(new Error('db down'));
+    d.storage.deleteFile.mockRejectedValueOnce(new Error('gcs down'));
+    const err = await d.svc.upload(gifsy, 'deoleo', file(PDF), 'V2').catch((e) => e);
+    expect(err).toBeInstanceOf(InternalServerErrorException);
+    expect(err.message).toMatch(/nothing was saved/);
+    expect(err.message).toMatch(/Warning: the uploaded file could not be removed from storage \(program-terms\/deoleo\//);
+    expect(err.message).not.toMatch(/db down/);
   });
 
   it('unknown client → 404; non-GIFSY_ADMIN (incl. GIFSY_STAFF) → 403', async () => {
@@ -212,9 +252,9 @@ describe('ProgramTermsService.upload', () => {
   });
 });
 
-// ─── member serving over HTTP ────────────────────────────────────────────────────
+// ─── member metadata + signed view URL over HTTP ──────────────────────────────────
 
-describe('GET /program-terms[/file] (HTTP)', () => {
+describe('GET /program-terms · POST /program-terms/view-url (HTTP)', () => {
   let app: INestApplication;
   let d: ReturnType<typeof makeDeps>;
   let caller: JwtPayload;
@@ -224,7 +264,6 @@ describe('GET /program-terms[/file] (HTTP)', () => {
     d = makeDeps();
     caller = deoleoRep;
     d.prisma.programTermsDocument.findFirst.mockImplementation(async ({ where }: { where: { clientId: string } }) => docs[where.clientId] ?? null);
-    d.storage.openBoundedObject.mockImplementation(async () => ({ stream: Readable.from([PDF]), size: PDF.length, contentType: 'application/pdf' }));
     const mod = await Test.createTestingModule({
       controllers: [ProgramTermsController],
       providers: [{ provide: ProgramTermsService, useValue: d.svc }],
@@ -236,10 +275,10 @@ describe('GET /program-terms[/file] (HTTP)', () => {
   });
   afterEach(async () => { await app.close(); });
 
-  it('metadata: the caller tenant with a document → version + same-origin file route', async () => {
+  it('metadata: the caller tenant with a document → id + version (no file URL)', async () => {
     const res = await request(app.getHttpServer()).get('/program-terms');
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ terms: { versionLabel: 'V2', uploadedAt: '2026-12-14T10:00:00.000Z', url: '/api/program-terms/file' } });
+    expect(res.body).toEqual({ terms: { id: 'ptd-1', versionLabel: 'V2', uploadedAt: '2026-12-14T10:00:00.000Z' } });
   });
 
   it('metadata: a tenant with NO document (Bajaj) → terms: null', async () => {
@@ -248,33 +287,88 @@ describe('GET /program-terms[/file] (HTTP)', () => {
     expect(res.body).toEqual({ terms: null });
   });
 
-  it('file: streams the PDF inline with application/pdf, private no-store, nosniff', async () => {
-    const res = await request(app.getHttpServer()).get('/program-terms/file').buffer(true).parse((r, cb) => {
-      const chunks: Buffer[] = [];
-      r.on('data', (c: Buffer) => chunks.push(c));
-      r.on('end', () => cb(null, Buffer.concat(chunks)));
-    });
+  it('view-url: mints a short-lived signed /api/help/media URL bound to the caller tenant + current document', async () => {
+    const res = await request(app.getHttpServer()).post('/program-terms/view-url');
+    expect(res.status).toBe(200);
+    expect(res.body.id).toBe('ptd-1');
+    expect(res.body.url).toMatch(/^\/api\/help\/media\?token=/);
+    const token = decodeURIComponent(res.body.url.split('token=')[1]);
+    const claims = d.jwt.verify(token, { secret: SECRET });
+    expect(claims).toEqual(expect.objectContaining({ typ: 'programterms', sub: 'ptd-1', c: 'deoleo' }));
+    expect(claims.exp - claims.iat).toBe(15 * 60);
+  });
+
+  it('view-url: tenant isolation — a Bajaj user (no document) gets 404, even with a ?clientId= hint', async () => {
+    caller = bajajPartner;
+    const res = await request(app.getHttpServer()).post('/program-terms/view-url?clientId=deoleo');
+    expect(res.status).toBe(404);
+    expect(d.prisma.programTermsDocument.findFirst.mock.calls.every(([a]: [{ where: { clientId: string } }]) => a.where.clientId === 'bajaj')).toBe(true);
+  });
+});
+
+// ─── the signed token, served by the existing public Help-media route ─────────────
+
+describe('GET /help/media?token=<programterms> (HTTP)', () => {
+  let app: INestApplication;
+  let d: ReturnType<typeof makeDeps>;
+
+  beforeEach(async () => {
+    d = makeDeps();
+    d.prisma.programTermsDocument.findFirst.mockImplementation(async ({ where }: { where: { id?: string; clientId: string } }) =>
+      where.id === 'ptd-1' && where.clientId === 'deoleo' ? { fileKey: row().fileKey } : null);
+    d.storage.statObject.mockResolvedValue({ size: PDF.length, contentType: 'application/octet-stream' });
+    d.storage.openReadStream.mockImplementation((_k: string, r?: { start: number; end: number }) =>
+      Readable.from([r ? PDF.subarray(r.start, r.end + 1) : PDF]));
+    const mod = await Test.createTestingModule({
+      imports: [ConfigModule.forRoot({ isGlobal: true, ignoreEnvFile: true })],
+      controllers: [HelpMediaController],
+      providers: [{ provide: HelpMediaService, useValue: d.media }, { provide: HelpMediaLimiter, useValue: new HelpMediaLimiter() }],
+    }).compile();
+    app = mod.createNestApplication();
+    await app.init();
+  });
+  afterEach(async () => { await app.close(); });
+
+  const sign = (claims: Record<string, unknown>, expiresIn = 900) => d.jwt.sign(claims, { secret: SECRET, expiresIn });
+  const get = (token: string) => request(app.getHttpServer()).get(`/help/media?token=${encodeURIComponent(token)}`).buffer(true).parse((r, cb) => {
+    const chunks: Buffer[] = [];
+    r.on('data', (c: Buffer) => chunks.push(c));
+    r.on('end', () => cb(null, Buffer.concat(chunks)));
+  });
+
+  it('streams the PDF inline: application/pdf, private no-store, nosniff — no session needed', async () => {
+    // mintViewUrl reads the tenant's current document first:
+    d.prisma.programTermsDocument.findFirst.mockImplementationOnce(async () => row());
+    const minted = await d.svc.mintViewUrl(deoleoRep);
+    const res = await get(decodeURIComponent(minted.url.split('token=')[1]));
     expect(res.status).toBe(200);
     expect(res.headers['content-type']).toMatch(/^application\/pdf/);
-    expect(res.headers['content-disposition']).toMatch(/^inline; filename="Deoleo T&C\.pdf"$/);
+    expect(res.headers['content-disposition']).toBe('inline');
     expect(res.headers['cache-control']).toBe('private, no-store');
     expect(res.headers['x-content-type-options']).toBe('nosniff');
     expect((res.body as Buffer).equals(PDF)).toBe(true);
-    expect(d.storage.openBoundedObject).toHaveBeenCalledWith(docs.deoleo.fileKey, PROGRAM_TERMS_MAX_BYTES);
   });
 
-  it('file: tenant isolation — a Bajaj user gets 404 (never Deoleo’s file), even with a ?clientId= hint', async () => {
-    caller = bajajPartner;
-    const res = await request(app.getHttpServer()).get('/program-terms/file?clientId=deoleo');
-    expect(res.status).toBe(404);
-    expect(d.storage.openBoundedObject).not.toHaveBeenCalled();
-    expect(d.prisma.programTermsDocument.findFirst.mock.calls.every(([a]: [{ where: { clientId: string } }]) => a.where.clientId === 'bajaj')).toBe(true);
+  it('supports Range (PDF viewers load progressively)', async () => {
+    const res = await get(sign({ typ: 'programterms', sub: 'ptd-1', c: 'deoleo' })).set('Range', 'bytes=0-3');
+    expect(res.status).toBe(206);
+    expect((res.body as Buffer).toString('latin1')).toBe('%PDF');
   });
 
-  it('file: stored object missing → 404 (loud log), never a 500 with storage detail', async () => {
-    d.storage.openBoundedObject.mockResolvedValueOnce(null);
-    const res = await request(app.getHttpServer()).get('/program-terms/file');
+  it.each([
+    ['another tenant in the token', { typ: 'programterms', sub: 'ptd-1', c: 'bajaj' }],
+    ['unknown document', { typ: 'programterms', sub: 'nope', c: 'deoleo' }],
+    ['missing claims', { typ: 'programterms' }],
+  ])('→ bare 404: %s', async (_n, claims) => {
+    const res = await get(sign(claims));
     expect(res.status).toBe(404);
-    expect(JSON.stringify(res.body)).not.toMatch(/program-terms\//);
+    expect(d.storage.openReadStream).not.toHaveBeenCalled();
+  });
+
+  it('→ 404 for an expired token, a token signed with another secret, and a stored object over the cap', async () => {
+    expect((await get(sign({ typ: 'programterms', sub: 'ptd-1', c: 'deoleo' }, -10))).status).toBe(404);
+    expect((await get(new JwtService({ secret: 'other' }).sign({ typ: 'programterms', sub: 'ptd-1', c: 'deoleo' }))).status).toBe(404);
+    d.storage.statObject.mockResolvedValueOnce({ size: PROGRAM_TERMS_MAX_BYTES + 1, contentType: 'application/pdf' });
+    expect((await get(sign({ typ: 'programterms', sub: 'ptd-1', c: 'deoleo' }))).status).toBe(404);
   });
 });

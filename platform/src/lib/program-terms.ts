@@ -1,60 +1,124 @@
 'use client';
 
 /* ─── Programme Terms & Conditions (per tenant, owner request 2026-12-14) ─────────────────────────────────────────
-   GET /api/program-terms → { terms: { versionLabel, uploadedAt, url } | null } for the SIGNED-IN user's own tenant.
-   `url` (/api/program-terms/file) streams the current PDF inline; the session cookie authenticates it, so a plain
-   `<a target="_blank">` works on the rep's phone. A tenant with no uploaded document → null → callers render no
-   link (the KYC consent text stays plain; the partner profile hides its "Terms & Conditions" item).
-   Any failure (network / 403 / older API) also → null: a missing link is the honest fallback, never a dead button.
+   GET  /api/program-terms           → { terms: { id, versionLabel, uploadedAt } | null } for the SIGNED-IN user's own
+                                        tenant. null (none uploaded / read failed) → callers render EXACTLY what they
+                                        rendered before this feature.
+   POST /api/program-terms/view-url  → { url, id, versionLabel } — a short-lived SIGNED `/api/help/media?token=…` URL,
+                                        minted ON TAP through the normal client (which silently refreshes an expired
+                                        session first). The signed URL needs no cookie, so it also opens in Safari from
+                                        an iOS home-screen app; a plain `/api/*` link would show raw 401 JSON there.
+   The shown document's `id` is sent with the KYC consent so the record cites exactly what the page showed.
    See platform/docs/plans/PROGRAM-TERMS.md.
 ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────── */
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '@/lib/api-client';
 
 export interface ProgramTerms {
+  id: string;
   versionLabel: string;
   uploadedAt: string;
-  url: string;
 }
 
-/** Only ever follow our own same-origin API route (never a server-supplied absolute / javascript: URL). */
-export function safeProgramTermsUrl(url: unknown): string | null {
-  return typeof url === 'string' && url.startsWith('/api/program-terms/') ? url : null;
+export const PROGRAM_TERMS_OPEN_ERROR = 'Could not open the Terms & Conditions. Check your connection and try again.';
+
+/** Only ever open our own signed media route (never a server-supplied absolute / javascript: URL). */
+export function safeSignedTermsUrl(url: unknown): string | null {
+  return typeof url === 'string' && url.startsWith('/api/help/media?token=') ? url : null;
 }
 
-/**
- * While a page holding the link is open, re-read every 10 minutes (only when the tab is visible). WHY: the link is
- * a top-level navigation to an `/api/*` path, which the edge proxy 401s once the ~60 m access cookie has lapsed (it
- * only silently refreshes XHRs via SessionExpiryGuard and page navigations). A rep can sit on the long KYC form
- * without any XHR for an hour; this light background read keeps the session cookie fresh so the link never opens a
- * raw 401, and also picks up a newly uploaded version.
- */
-export const PROGRAM_TERMS_REFRESH_MS = 10 * 60 * 1000;
-
-export async function fetchProgramTerms(background = false): Promise<ProgramTerms | null> {
+export async function fetchProgramTerms(): Promise<ProgramTerms | null> {
   try {
-    const res = await api.get<{ terms: ProgramTerms | null }>('/api/program-terms', background ? { background: true } : undefined);
+    const res = await api.get<{ terms: ProgramTerms | null }>('/api/program-terms');
     const t = res.success ? res.data?.terms : null;
-    const url = safeProgramTermsUrl(t?.url);
-    return t && url ? { versionLabel: String(t.versionLabel ?? ''), uploadedAt: String(t.uploadedAt ?? ''), url } : null;
+    return t && typeof t.id === 'string' && t.id
+      ? { id: t.id, versionLabel: String(t.versionLabel ?? ''), uploadedAt: String(t.uploadedAt ?? '') }
+      : null;
   } catch {
     return null;
   }
 }
 
-/** The signed-in user's programme T&C, or null (none configured / not loaded yet / failed). */
-export function useProgramTerms(): ProgramTerms | null {
+/**
+ * The signed-in user's programme T&C (null = none configured / not loaded / failed) + `reload`. Re-read when the tab
+ * becomes visible again, so a newly uploaded version shows up (and its id is what the consent sends).
+ */
+export function useProgramTerms(): { terms: ProgramTerms | null; reload: () => void } {
   const [terms, setTerms] = useState<ProgramTerms | null>(null);
-  useEffect(() => {
-    let alive = true;
-    void fetchProgramTerms().then((t) => { if (alive) setTerms(t); });
-    const timer = setInterval(() => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      // A failed background read keeps the last known value (never flips a shown link off on a blip).
-      void fetchProgramTerms(true).then((t) => { if (alive && t) setTerms(t); });
-    }, PROGRAM_TERMS_REFRESH_MS);
-    return () => { alive = false; clearInterval(timer); };
+  const alive = useRef(true);
+  const reload = useCallback(() => {
+    void fetchProgramTerms().then((t) => { if (alive.current) setTerms(t); });
   }, []);
-  return terms;
+  useEffect(() => {
+    alive.current = true;
+    reload();
+    const onVisible = () => { if (document.visibilityState === 'visible') reload(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => { alive.current = false; document.removeEventListener('visibilitychange', onVisible); };
+  }, [reload]);
+  return { terms, reload };
+}
+
+/**
+ * Open the current terms PDF in a new tab. The tab is opened SYNCHRONOUSLY inside the tap (so no popup blocker), the
+ * signed URL is minted, then the tab is pointed at it. If the browser gave no tab handle (some home-screen apps), the
+ * minted URL is returned as `fallbackUrl` for the caller to show as a tappable "Open the PDF" link. Any failure closes
+ * the blank tab and returns a clear error — never a raw JSON page.
+ */
+export async function openProgramTerms(): Promise<{ ok: true; fallbackUrl?: string; id: string } | { ok: false; error: string }> {
+  let w: Window | null = null;
+  try {
+    w = window.open('', '_blank');
+    if (w) {
+      try {
+        w.document.title = 'Terms & Conditions';
+        w.document.body.textContent = 'Opening the Terms & Conditions…';
+      } catch { /* cross-origin / closed — ignore */ }
+    }
+  } catch {
+    w = null;
+  }
+  const res = await api.post<{ url?: string; id?: string }>('/api/program-terms/view-url', {});
+  const data = res.success ? res.data : undefined;
+  const url = safeSignedTermsUrl(data?.url);
+  if (!url) {
+    try { w?.close(); } catch { /* ignore */ }
+    const error = !res.success && res.status === 404
+      ? 'The Terms & Conditions are not available right now. Please try again later.'
+      : PROGRAM_TERMS_OPEN_ERROR;
+    return { ok: false, error };
+  }
+  const id = String(data?.id ?? '');
+  if (w && !w.closed) {
+    try {
+      w.opener = null;
+      w.location.replace(url);
+      return { ok: true, id };
+    } catch { /* fall through to the tappable fallback */ }
+  }
+  return { ok: true, fallbackUrl: url, id };
+}
+
+/** UI state for a "Read the Terms & Conditions" control. `onOpened(id)` lets the page re-read if the id moved on. */
+export function useOpenProgramTerms(onOpened?: (id: string) => void) {
+  const [opening, setOpening] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [fallbackUrl, setFallbackUrl] = useState<string | null>(null);
+  const open = useCallback(async () => {
+    setError(null);
+    setFallbackUrl(null);
+    setOpening(true);
+    try {
+      const r = await openProgramTerms();
+      if (!r.ok) setError(r.error);
+      else {
+        if (r.fallbackUrl) setFallbackUrl(r.fallbackUrl);
+        onOpened?.(r.id);
+      }
+    } finally {
+      setOpening(false);
+    }
+  }, [onOpened]);
+  return { open, opening, error, fallbackUrl };
 }

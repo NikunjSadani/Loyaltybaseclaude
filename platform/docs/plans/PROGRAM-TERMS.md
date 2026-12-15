@@ -1,23 +1,35 @@
 # Programme Terms & Conditions (per tenant)
 
-Owner request 2026-12-14. Branch `feat/program-terms-link`. Shared code, **tenant-scoped in effect**: a tenant with
-no uploaded document behaves exactly as before, except that the dead "Terms and Conditions of the Programme" button
-on the sales KYC consent is now plain text and the dead `#` "Terms & Conditions" item on the partner profile is
-hidden.
+Owner request 2026-12-14 (audit round 1 applied 2026-12-15). Branch `feat/program-terms-link`. Shared code,
+**tenant-scoped in effect**: a tenant with NO uploaded document (Deoleo before its upload, Bajaj) renders EXACTLY as
+before — the KYC consent row keeps its (inert) "Terms and Conditions of the Programme" button and the partner profile
+keeps its `#` "Terms & Conditions" row. Only tenants WITH a document change.
 
 ## What it does
 
-- A Gifsy admin uploads the client's programme T&C as a **PDF** (≤ 10 MB) with a **version label** (e.g. `V2`) in
-  **Gifsy console → Clients → <client> → "Programme Terms & Conditions"** (deep link `#program-terms`). The newest
-  upload is the current document. Older versions are kept (listed under "Earlier versions", each with View).
-- **Sales KYC** (`/sales/kyc/new`, also used for re-KYC): "I agree to the **Terms and Conditions of the
-  Programme**" — the phrase is a link that opens the PDF in a new tab. Tapping the link never ticks/unticks the
-  checkbox. No document → plain text.
-- **Partner profile**: "Terms & Conditions" opens the PDF in a new tab; hidden when the tenant has no document.
-- **Consent evidence**: when the outlet owner's consent OTP is verified (`POST /v1/kyc/consent`), the
-  `ConsentRecord` (type `KYC_TERMS`) records `version` = the current version label and `consentText` =
-  `Programme Terms & Conditions <label> (<file name>; document <id>; sha256 <hash>)` — the exact document live at
-  consent time. No document → unchanged (`KYC Terms & Conditions v<KYC_TERMS_VERSION>`).
+- A Gifsy admin uploads the client's programme T&C as a **PDF** (≤ 10 MB) with a **version label** (e.g. `V2`,
+  unique per client ignoring case) in **Gifsy console → Clients → <client> → "Programme Terms & Conditions"** (deep
+  link `#program-terms`). Upload asks for confirmation ("goes live immediately for all users of <client>; every new
+  KYC consent records this version"). The newest upload is current; older versions stay listed with View.
+- **Sales KYC** (`/sales/kyc/new`, also re-KYC), tenant WITH a document: the checkbox label text is unchanged (no
+  interactive element inside `role="checkbox"`), and a separate **"Read the Terms & Conditions (PDF)"** button sits
+  right below it.
+- **Partner profile**, tenant WITH a document: the "Terms & Conditions" row becomes a button that opens the PDF.
+- **Opening the PDF:** on tap the page opens a blank tab synchronously (no popup blocker), calls
+  `POST /api/program-terms/view-url` through the normal API client (which silently refreshes an expired session),
+  and points the tab at the returned **signed, 15-minute** URL `/api/help/media?token=…` — the existing public
+  tokenized Help-media route (already exempt from the edge session gate; **no proxy change**). The signed URL needs no
+  cookie, so it also opens in Safari from an iOS home-screen app. No tab handle → an "Open the PDF" link with the signed
+  URL is shown; any failure closes the blank tab and shows "Could not open the Terms & Conditions…" — never raw JSON.
+- **Consent evidence:** the KYC page sends `programTermsId` (the document it showed; omitted when none) with
+  `POST /v1/kyc/consent`. Before the OTP is looked up/claimed, the server reads the tenant's current document; if it
+  differs from what the page showed (incl. a document exists but none was shown, or a newer one was uploaded) it
+  answers **409 "The programme terms were updated — please reopen the terms, then verify again."** and the OTP is
+  NOT consumed (the page re-reads the terms; the rep reopens them and verifies the same code). On a match the
+  `ConsentRecord` (type `KYC_TERMS`) records `version` = the label and `consentText` =
+  `Programme Terms & Conditions <label> (<file name>; document <id>; sha256 <hash>)`. No document + nothing shown →
+  unchanged (`KYC Terms & Conditions v<KYC_TERMS_VERSION>`).
+- The pages re-read `/api/program-terms` on mount and whenever the tab becomes visible (no polling).
 
 ## Storage
 
@@ -36,14 +48,13 @@ upload a corrected version with a new label.
 | `POST /v1/gifsy/clients/:slug/program-terms` | GIFSY_ADMIN (tenancy:write) | multipart `file` + `versionLabel`. PDF checked by magic bytes; 400 non-PDF / empty / too big / bad label; 409 duplicate label |
 | `GET /v1/gifsy/clients/:slug/program-terms/:id/file` | GIFSY_ADMIN (tenancy:read) | any stored version of the PATH tenant, inline |
 | `GET /v1/program-terms` | any signed-in tenant user | `{ terms: { versionLabel, uploadedAt, url } \| null }` for the caller's OWN tenant (JWT) |
-| `GET /v1/program-terms/file` | any signed-in tenant user | current PDF of the caller's OWN tenant, `application/pdf`, `inline`, `Cache-Control: private, no-store`, `nosniff`; 404 when none |
+| `POST /v1/program-terms/view-url` | any signed-in tenant user | `{ url, id, versionLabel, expiresInSec }` — signed URL (JWT `typ: programterms`, `sub` = document id, `c` = tenant, 15 min) for the caller's OWN tenant's current document; 404 when none |
+| `GET /v1/help/media?token=<programterms>` | public, token-authorised | HelpMediaService re-reads the document by id AND tenant from the token; streams `application/pdf`, `inline`, `Cache-Control: private, no-store`, `nosniff`, Range supported; any failure → bare 404; same per-token limiter as help media |
 
-Not public: the link is a same-origin `/api/...` URL authenticated by the session cookie. GIFSY_STAFF cannot manage
-it (owner-only, like Help & videos).
-
-**Session freshness:** the edge proxy 401s a top-level `/api/*` navigation once the ~60 min access cookie has lapsed
-(it only refreshes XHRs and page loads). `useProgramTerms()` (`platform/src/lib/program-terms.ts`) therefore re-reads
-`/api/program-terms` every 10 min while the tab is visible, which keeps the cookie fresh on a long KYC form.
+GIFSY_STAFF cannot manage it (owner-only, like Help & videos). Upload failures: a failed save deletes the stored file
+again; if that clean-up also fails, the error response says so (with the object key) — not log-only.
+Known gap: the DB unique index on (clientId, versionLabel) is case-sensitive; case-insensitive uniqueness is enforced
+by the service (and the console), so only two admins racing "V2"/"v2" at the same instant could slip past.
 
 ## After deploy — uploading a tenant's PDF
 

@@ -78,7 +78,8 @@ export class GifsyProgramTermsController {
 /**
  * Members — the CALLER's own tenant's current programme T&C (tenant from the JWT, never from the request), so a user
  * can only ever read their own programme's terms. Any signed-in tenant user (sales rep on the KYC page, partner on the
- * profile, client admin); NOT public — the link opens in a new tab and the session cookie authenticates it.
+ * profile, client admin). The PDF itself is opened through a short-lived SIGNED URL minted here on tap and served by
+ * the existing tokenized `/api/help/media` route (HelpMediaService) — see PROGRAM_TERMS_TOKEN_TYP.
  */
 @Controller('program-terms')
 export class ProgramTermsController {
@@ -89,8 +90,9 @@ export class ProgramTermsController {
     return this.svc.memberCurrent(user);
   }
 
-  @Get('file')
-  async file(@CurrentUser() user: JwtPayload, @Res({ passthrough: true }) res: Response): Promise<StreamableFile> {
-    return sendPdfInline(res, await this.svc.memberOpen(user));
+  @Post('view-url')
+  @HttpCode(200)
+  viewUrl(@CurrentUser() user: JwtPayload) {
+    return this.svc.mintViewUrl(user);
   }
 }

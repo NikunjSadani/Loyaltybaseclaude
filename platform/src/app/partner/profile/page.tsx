@@ -14,7 +14,7 @@ import { maskAccountNumber } from '@/lib/utils';
 import { formatSignedPoints, negativeBalanceNote } from '@/lib/wallet-negative';
 import { KYCStatus } from '@/types';
 import { usePartnerIdentity } from '@/lib/partner-identity';
-import { useProgramTerms } from '@/lib/program-terms';
+import { useOpenProgramTerms, useProgramTerms } from '@/lib/program-terms';
 import { api } from '@/lib/api-client';
 import { logout } from '@/lib/auth-client';
 import PwaAppSettings from '@/components/pwa/PwaAppSettings';
@@ -77,7 +77,9 @@ const orDash = (v?: string | null): string => (v && v.trim() ? v : '—');
 
 export default function ProfilePage() {
   const identity = usePartnerIdentity(); // REAL outlet type + points-presence signal (replaces demo session)
-  const programTerms = useProgramTerms(); // tenant's programme T&C PDF; null → the T&C item is hidden
+  // Tenant's programme T&C PDF; null → the "Terms & Conditions" row renders exactly as before.
+  const { terms: programTerms } = useProgramTerms();
+  const openTerms = useOpenProgramTerms();
 
   const [profile,     setProfile]     = useState<ProfileData | null>(null);
   const [loading,     setLoading]     = useState(true);
@@ -427,27 +429,47 @@ export default function ProfilePage() {
         </a>
       )}
 
-      {/* ── Menu links ── "Terms & Conditions" opens the tenant's programme T&C PDF in a new tab; it is HIDDEN when the
-             tenant has no document uploaded (it used to be a dead `#` link). ── */}
+      {/* ── Menu links ── Programme T&C (2026-12-14): a tenant WITH an uploaded document gets a "Terms & Conditions"
+             row that opens the PDF in a new tab (signed URL minted on tap); without one the list is exactly as before. ── */}
       {[
         ...(showVisibilityInvoices
           ? [{ label: 'Visibility Invoices', href: '/partner/invoices' }]
           : []),
-        ...(programTerms
-          ? [{ label: 'Terms & Conditions', href: programTerms.url, external: true, testId: 'profile-terms-link' }]
-          : []),
+        { label: 'Terms & Conditions', href: '#' },
         { label: 'Privacy Policy',     href: '#' },
-      ].map((link: { label: string; href: string; external?: boolean; testId?: string }) => (
+      ].map((link) => (
+        programTerms && link.label === 'Terms & Conditions' ? (
+          <div key={link.label} className="space-y-1">
+            <button
+              type="button"
+              data-testid="profile-terms-open"
+              onClick={() => void openTerms.open()}
+              disabled={openTerms.opening}
+              className="w-full flex items-center justify-between p-4 bg-white rounded-xl border border-gray-200 text-sm text-gray-700 hover:bg-gray-50 transition-colors disabled:opacity-60"
+            >
+              {openTerms.opening ? 'Opening Terms & Conditions…' : link.label}
+              <ChevronRight className="h-4 w-4 text-gray-400" />
+            </button>
+            {openTerms.fallbackUrl && (
+              <p className="px-1 text-xs text-gray-600">
+                Your browser did not open a new tab.{' '}
+                <a data-testid="profile-terms-fallback" href={openTerms.fallbackUrl} target="_blank" rel="noopener noreferrer" className="font-semibold underline">
+                  Open the PDF
+                </a>
+              </p>
+            )}
+            {openTerms.error && <p role="alert" data-testid="profile-terms-error" className="px-1 text-xs text-red-600">{openTerms.error}</p>}
+          </div>
+        ) : (
         <a
           key={link.label}
           href={link.href}
-          {...(link.external ? { target: '_blank', rel: 'noopener noreferrer' } : {})}
-          {...(link.testId ? { 'data-testid': link.testId } : {})}
           className="flex items-center justify-between p-4 bg-white rounded-xl border border-gray-200 text-sm text-gray-700 hover:bg-gray-50 transition-colors"
         >
           {link.label}
           <ChevronRight className="h-4 w-4 text-gray-400" />
         </a>
+        )
       ))}
 
       {/* ── App & Notifications (PWA install / push) ── */}
