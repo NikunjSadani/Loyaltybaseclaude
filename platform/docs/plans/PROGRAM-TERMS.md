@@ -25,7 +25,9 @@ keeps its `#` "Terms & Conditions" row. Only tenants WITH a document change.
   server refuses with 409), the consent box is UNTICKED and the page says "The programme terms were updated to
   <label> — please open and agree again". On the OTP screen the same notice appears with the Read button and an
   agree checkbox, and **Verify stays disabled until the owner agrees again** — so the same OTP can't pass on the old
-  agreement. A FAILED re-read keeps the last known document (never hides the link on a weak signal).
+  agreement. The same applies when the FIRST read finds a document after the rep already ticked the box ("The
+  programme terms <label> are now available — please open and agree again"); with no document nothing changes. A
+  FAILED re-read keeps the last known document (never hides the link on a weak signal).
 - **Consent evidence:** the KYC page sends `programTermsId` (the document it offered; omitted when none) with
   `POST /v1/kyc/consent`. Before the OTP is looked up/claimed, the server reads the tenant's current document; if it
   differs from what the page offered (incl. a document exists but none was offered, or a newer one was uploaded) it

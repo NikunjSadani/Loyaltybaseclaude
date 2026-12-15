@@ -279,4 +279,28 @@ describe('KYC consent — programme T&C', { timeout: 60_000 }, () => {
     expect(box).toHaveAttribute('aria-checked', 'true');
     expect(screen.queryByTestId('consent-terms-notice')).toBeNull();
   });
+
+  it.each([
+    ['a document → unticked + notice', DOC, true],
+    ['no document → tick kept, no notice (doc-less tenants unchanged)', null, false],
+  ])('PT-9: the FIRST terms read settles after the rep ticked: %s', async (_n, terms, expectUntick) => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => { release = r; });
+    install(terms);
+    termsReply = () => gate.then(() => ok({ success: true, data: { terms } }));
+    const box = await walkToConsent();
+    fireEvent.click(box);
+    expect(box).toHaveAttribute('aria-checked', 'true');
+    release();
+    if (expectUntick) {
+      await waitFor(() => expect(box).toHaveAttribute('aria-checked', 'false'));
+      expect(screen.getByTestId('consent-terms-notice')).toHaveTextContent('The programme terms V2 are now available — please open and agree again.');
+      expect(await screen.findByTestId('consent-terms-open')).toHaveTextContent('Read the Terms & Conditions V2 (PDF)');
+    } else {
+      await new Promise((r) => setTimeout(r, 50));
+      expect(box).toHaveAttribute('aria-checked', 'true');
+      expect(screen.queryByTestId('consent-terms-notice')).toBeNull();
+      expect(screen.queryByTestId('consent-terms-open')).toBeNull();
+    }
+  });
 });

@@ -705,10 +705,21 @@ export default function NewKYCPage() {
   // sends the new document id. Cleared by re-ticking. Never set for a tenant without a document unless a 409 says so.
   const [termsNotice, setTermsNotice] = useState<string | null>(null);
   const offeredTermsIdRef = useRef<string | null | undefined>(undefined);
+  const agreedToTermsRef = useRef(agreedToTerms);
+  agreedToTermsRef.current = agreedToTerms;
   useEffect(() => {
     if (!programTermsLoaded) return;
     const id = programTerms?.id ?? null;
-    if (offeredTermsIdRef.current === undefined) { offeredTermsIdRef.current = id; return; }
+    if (offeredTermsIdRef.current === undefined) {
+      offeredTermsIdRef.current = id;
+      // First read found a document but the rep had ALREADY ticked (before the Read button existed) → same as a
+      // change: untick + notice. No document (or not yet ticked) → nothing happens, so doc-less tenants never flash.
+      if (programTerms && agreedToTermsRef.current) {
+        setAgreedToTerms(false);
+        setTermsNotice(`The programme terms ${programTerms.versionLabel} are now available — please open and agree again.`);
+      }
+      return;
+    }
     if (offeredTermsIdRef.current === id) return;
     offeredTermsIdRef.current = id;
     setAgreedToTerms(false);
