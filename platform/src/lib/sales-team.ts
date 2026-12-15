@@ -28,15 +28,18 @@ export interface TeamViewKpi {
   label: string;
   /** KpiDef unit (INR / Lines / cases …) — additive 2026-12-15; optional for older payloads. */
   unit?: string;
+  /** OUTLET_COUNT → its money values are outlet counts (never summed amounts). */
+  rollup?: 'SUM' | 'OUTLET_COUNT';
 }
 
 /**
  * Absolute achieved / target of one KPI over a member's (or the team's) whole subtree — the MONEY LINE
  * (owner-approved 2026-12-15). Read off the SAME server aggregate as the %, over the SAME outlets — KYC-APPROVED
- * outlets in scope only (owner "Same outlets + label both"); see SalesService.teamMoneyOf.
+ * AND ACTIVE outlets in scope only (owner 2026-12-15); see SalesService.teamMoneyOf.
  *   target null      → no outlet carries a target → render nothing (never a fabricated ₹0).
  *   achieved null    → no sales imported yet → "No sales yet".
- *   untargeted       → sales at outlets WITHOUT a target (never inside `achieved`; shown apart).
+ *   untargeted       → sales (negative = net returns) at outlets WITHOUT a target (never inside `achieved`; shown apart).
+ *   excludedTarget   → target on outlets that are NOT KYC-approved + active (not counted, but always stated).
  */
 export interface TeamMoney {
   achieved: number | null;
@@ -46,6 +49,9 @@ export interface TeamMoney {
   outletsWithTarget?: number;
   /** Of those, how many hit it (null = no sales imported yet). */
   outletsAtTarget?: number | null;
+  /** Target (₹ / units; outlet count for OUTLET_COUNT) on outlets that aren't KYC-approved + active. */
+  excludedTarget?: number;
+  excludedOutlets?: number;
 }
 
 /** The KPI the money line + team-total strip describe: OVERVIEW → the primary ("Total"); SINGLE → the selected KPI. */
@@ -53,6 +59,7 @@ export interface MoneyKpi {
   code: string;
   label: string;
   unit: string;
+  rollup?: 'SUM' | 'OUTLET_COUNT';
 }
 
 export interface TeamFilterOptions {
@@ -80,8 +87,6 @@ export interface OverviewMember {
   /** Overall score across KPIs; null = nothing to score. */
   score: number | null;
   scoreStatus?: TeamScoreStatus;
-  /** Absolute achieved / target per KPI code (additive 2026-12-15). */
-  kpiValues?: Record<string, TeamMoney>;
   /** The money-line pair for `moneyKpi` (null = no primary KPI). */
   total?: TeamMoney | null;
 }
@@ -159,15 +164,21 @@ export function fetchTeamView(params: TeamViewParams): Promise<ApiResponse<TeamV
   return api.get<TeamViewResponse>(`/api/sales/team-view${q ? `?${q}` : ''}`);
 }
 
+/** Read a `sort` query value; anything unknown → the default (server order). */
+export function parseTeamSort(v: string | null | undefined): TeamSort {
+  return v === 'MOST_TO_GO' || v === 'CLOSEST' ? v : 'LOWEST_PCT';
+}
+
 /**
- * Build the `?outletType=&program=&kpi=` suffix to carry the active filters across drill-downs.
- * OVERVIEW is the default mode, so it is omitted (an absent `kpi` means OVERVIEW) to keep URLs clean.
+ * Build the `?outletType=&program=&kpi=&sort=` suffix to carry the active filters (and the sort) across
+ * drill-downs and Back. OVERVIEW / the default sort are omitted to keep URLs clean.
  */
-export function teamFilterQuery(f: { outletType?: string; program?: string; kpi?: string }): string {
+export function teamFilterQuery(f: { outletType?: string; program?: string; kpi?: string; sort?: TeamSort }): string {
   const qs = new URLSearchParams();
   if (f.outletType && f.outletType !== 'ALL') qs.set('outletType', f.outletType);
   if (f.program && f.program !== 'ALL') qs.set('program', f.program);
   if (f.kpi && f.kpi !== OVERVIEW_KPI) qs.set('kpi', f.kpi);
+  if (f.sort && f.sort !== 'LOWEST_PCT') qs.set('sort', f.sort);
   const q = qs.toString();
   return q ? `?${q}` : '';
 }
@@ -175,31 +186,51 @@ export function teamFilterQuery(f: { outletType?: string; program?: string; kpi?
 /* ─── Sort (client-side: the endpoint returns EVERY direct report — no pagination) ─────────── */
 
 /**
- * My-Team sort orders (owner-approved 2026-12-15). In-memory only, like the other filters.
- *   LOWEST_PCT — the server's order (ascending score / %, no-score last) — the DEFAULT, unchanged.
+ * My-Team sort orders (owner-approved 2026-12-15). Persisted in the URL (`sort=`) so it survives a
+ * drill-down + Back, like the other filters.
+ *   LOWEST_PCT — the server's order (ascending; no-score last) — the DEFAULT, unchanged. In OVERVIEW that
+ *                is the overall score = the average of all KPIs; in SINGLE it is the KPI's outlets-at-target %.
  *   MOST_TO_GO — biggest remaining gap first.
  *   CLOSEST    — smallest remaining gap first (nearest to converting).
- * In both money orders: short members first (by gap), then members who MET the target, then members
- * with NO target for the KPI — each of those two groups keeps the server order (stable).
+ * Money orders group: short (by gap) → ₹ total met but some targeted outlets still short (server order) →
+ * fully met (server order) → no target for the KPI (server order). A "met but outlets short" member is never
+ * shown as done — it sits right after the short members, before the fully-met ones.
  */
 export type TeamSort = 'LOWEST_PCT' | 'MOST_TO_GO' | 'CLOSEST';
-export const TEAM_SORTS: { value: TeamSort; label: string }[] = [
-  { value: 'LOWEST_PCT', label: 'Sort: Lowest %' },
-  { value: 'MOST_TO_GO', label: 'Sort: Most to go' },
-  { value: 'CLOSEST', label: 'Sort: Closest to target' },
-];
+export function teamSortOptions(mode: 'OVERVIEW' | 'SINGLE'): { value: TeamSort; label: string }[] {
+  return [
+    { value: 'LOWEST_PCT', label: mode === 'OVERVIEW' ? 'Lowest score (avg of all KPIs)' : 'Lowest % (outlets at target)' },
+    { value: 'MOST_TO_GO', label: 'Most to go' },
+    { value: 'CLOSEST', label: 'Closest to target' },
+  ];
+}
 
-/** short (gap = target − achieved, "no sales yet" = the whole target) · met · none (no target). */
-export function toGoOf(m: TeamMoney | null | undefined): { kind: 'short'; gap: number } | { kind: 'met' } | { kind: 'none' } {
+export type ToGo =
+  | { kind: 'short'; gap: number }
+  | { kind: 'metShort'; outletsShort: number }
+  | { kind: 'met' }
+  | { kind: 'none' };
+
+/** short (gap = target − achieved; "no sales yet" = the whole target) · metShort · met · none (no target). */
+export function toGoOf(m: TeamMoney | null | undefined): ToGo {
   const t = m?.target;
   if (!m || t === null || t === undefined || !(t > 0)) return { kind: 'none' };
-  if (isTargetMet(m.achieved, t)) return { kind: 'met' };
+  if (isTargetMet(m.achieved, t)) {
+    const short = m.outletsWithTarget !== undefined && m.outletsAtTarget !== null && m.outletsAtTarget !== undefined
+      ? m.outletsWithTarget - m.outletsAtTarget : 0;
+    return short > 0 ? { kind: 'metShort', outletsShort: short } : { kind: 'met' };
+  }
   return { kind: 'short', gap: Math.max(0, t - (m.achieved ?? 0)) };
+}
+
+/** True when at least one member has a target for the money KPI (else the money sorts are meaningless). */
+export function anyMemberHasTarget(members: { total?: TeamMoney | null }[]): boolean {
+  return members.some((m) => toGoOf(m.total).kind !== 'none');
 }
 
 export function sortTeamMembers<T extends { total?: TeamMoney | null }>(members: T[], sort: TeamSort): T[] {
   if (sort === 'LOWEST_PCT') return members;
-  const rank = { short: 0, met: 1, none: 2 } as const;
+  const rank = { short: 0, metShort: 1, met: 2, none: 3 } as const;
   return members
     .map((m, i) => ({ m, i, g: toGoOf(m.total) }))
     .sort((a, b) => {

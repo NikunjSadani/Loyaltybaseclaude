@@ -164,7 +164,8 @@ function TargetSummaryCard({ targets, role }: { targets: SalesTargets; role: Sal
             </div>
           </div>
           {targets.outletCount > 0 && (
-            <p className="text-[11px] text-gray-400 mt-1">Across {targets.outletCount} assigned outlet{targets.outletCount === 1 ? '' : 's'}</p>
+            // Population (owner 2026-12-15, platform-wide): latest KYC approved AND active — the same set as My Team.
+            <p className="text-[11px] text-gray-400 mt-1" data-testid="target-card-population">Across {targets.outletCount} KYC-approved, active outlet{targets.outletCount === 1 ? '' : 's'}</p>
           )}
         </CardHeader>
         <CardContent className="space-y-2.5">

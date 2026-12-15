@@ -408,3 +408,34 @@ tenant sends today (Deoleo unchanged, pinned by specs). An invalid stored overri
 prod deploy (owner): points credited → template `bajaj_loyalty_points` with variables
 [ownerName, pointsCredited, redeemableBalance, dateCredited]; payout credited → template `bajaj_payout_loyalty`.
 Open owner question: number formatting in WhatsApp (`12535` vs `12,535`).
+
+## 17. My Team money line + "team sales vs target" population (2026-12-15; ⚠️ PLATFORM-WIDE, owner-approved — every tenant incl. Deoleo; branch `feat/team-money-line`, not pushed)
+
+**Population (owner decision 2026-12-15):** every "team sales vs target" figure counts only outlets whose latest KYC is
+**APPROVED and** `Outlet.isActive` (+ listed: not soft-deleted, not admin-PARKED). One definition, two helpers in
+`api/src/sales/sales.service.ts`: `latestKycStatusOf` (newest submission) + `isApprovedActive`.
+- **My Team** (`GET /v1/sales/team-view`): the outlets-at-target **%** AND the **₹** pair use this set
+  (`aggregateTargetMet(..., teamPopulation=true)`). Decision: the % was approved-only; it now also requires active, so
+  the % ("N of M outlets at target") and the ₹ always describe the same outlets. KYC tiles (Outlets / KYC Done / KYC
+  Pending) are unchanged.
+- **Dashboard Target Achievement card** (`GET /v1/sales/targets`, `getTargets` + its embedded trend): was isActive only →
+  now `subtreeOutletCodes().approvedActive`. Card reads "Across N KYC-approved, active outlets".
+- **NOT changed (share the old populations — owner to decide):** `GET /v1/sales/target-trend` (the separate 6-month
+  trend card with KPI/Program filters) still uses isActive only; `GET /v1/sales/trade-comparison` (RLP vs BSC card) keeps
+  the approved-only ratio + every-outlet ₹ sums; `getOutletTargets` / member outlet-targets (detail lists) list every
+  assigned outlet by design; the leaderboard, `getTeam` rollups, admin Target-vs-Sales report and Daily Ops Digest have
+  their own populations and were not touched.
+
+**My Team screen** (`platform/src/components/sales/team-view-screen.tsx`):
+- Per member: "Total: N of M outlets at target" + "₹X of ₹Y sales · ₹Z to go" + bar (`role=progressbar`). ₹ met while
+  targeted outlets are short → "✓ Total met · N outlets still short" (amber, not ✓ Achieved). No sales → "Target ₹Y"
+  only (the % chip already says "No sales yet" — once per card). Targets on excluded outlets → "₹Y target on N outlets
+  that aren't KYC-approved and active isn't counted" (never "no target set"). Net returns at untargeted outlets →
+  "-₹X (returns) at outlets with no target". OUTLET_COUNT roll-up KPIs read "3 of 10 outlets · 7 outlets to go" (never a
+  summed ₹), matching `getTargets`.
+- Team strip ("Team Total · KYC-approved, active outlets") = ONE server aggregate over the root's unique outlets, + hint
+  "Each outlet counts once, including outlets held by you — so this can differ from adding up the cards below."
+- Per-KPI team totals (collapsible; open on a drill-down).
+- Sort (own row, `?sort=` in the URL — survives drill-down + Back; hidden when no member has a target): "Lowest score (avg
+  of all KPIs)" (Overview) / "Lowest % (outlets at target)" (single KPI) = server order, default · Most to go · Closest
+  to target. Money orders: short (by gap) → ₹ met but outlets short → fully met → no target.

@@ -75,6 +75,8 @@ describe('Target Achievement pace badge — primary-metric driven', () => {
     render(<SalesDashboardPage />);
     const badge = await screen.findByText(/80 Litre to go/);   // 150 - 70 = 80, primary unit
     expect(badge.textContent).toMatch(/80 Litre to go · 5 days left/);
+    // Owner 2026-12-15: the card's population is KYC-approved AND active outlets — and it says so.
+    expect(screen.getByTestId('target-card-population')).toHaveTextContent('Across 3 KYC-approved, active outlets');
     // Exactly ONE "to go" for the primary KPI on the screen (audit #2): the badge, not a second tile line.
     expect(screen.queryByTestId('sales-kpi-status-MONTH')).not.toBeInTheDocument();
     expect(screen.getAllByText(/80 Litre to go/)).toHaveLength(1);
