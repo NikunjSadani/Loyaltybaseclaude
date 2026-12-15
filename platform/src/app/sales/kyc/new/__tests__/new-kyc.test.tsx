@@ -41,9 +41,10 @@ describe('KYC Form — A: phone uniqueness on the Details step', () => {
     success: true,
     data: { outlets: [
       { id: 'o-new', outletCode: 'OC-NEW', name: 'New Store', district: 'B', type: 'SSS', kycStatus: 'NOT_STARTED' },
-      // Another of the rep's outlets already holding a contact number → client-side outlet conflict.
-      { id: 'o-taken', outletCode: 'OC-TAKEN', name: 'Taken Store', district: 'B', type: 'SSS', kycStatus: 'APPROVED', mobile: '+919876500001' },
-    ] },
+      // Another of the rep's outlets — ENROLLED (has a partner) — already holding a contact number → client-side
+      // outlet conflict (the tenant's phone-uniqueness policy is ON).
+      { id: 'o-taken', outletCode: 'OC-TAKEN', name: 'Taken Store', district: 'B', type: 'SSS', kycStatus: 'APPROVED', mobile: '+919876500001', partnerId: 'p-taken' },
+    ], phoneUniqueness: true },
   };
   const EMPLOYEE_PHONE = '9800000001';
   let fetchMock: ReturnType<typeof vi.fn>;
@@ -136,7 +137,7 @@ describe('KYC Form — A5: own-number exemption in the phone-conflict check', ()
       // Unrelated outlet with its own number.
       { id: 'o-taken', outletCode: 'OC-TAKEN', name: 'Taken Store', district: 'B', type: 'SSS', kycStatus: 'APPROVED',
         mobile: '9876500055', parentId: null, partnerId: 'p-taken' },
-    ] },
+    ], phoneUniqueness: true },
   };
   let fetchMock: ReturnType<typeof vi.fn>;
 
@@ -218,6 +219,95 @@ describe('KYC Form — A5: own-number exemption in the phone-conflict check', ()
     await user.type(mobile, '9876500055');
 
     expect(await screen.findByText('Number already in use')).toBeInTheDocument();
+  });
+});
+
+// A6 — the client pre-check MIRRORS the server (KycService.assertPhoneAvailable): only an ENROLLED partner's
+// number counts, compared on the last 10 digits, and only while the tenant's phone-uniqueness policy is ON.
+describe('KYC Form — A6: server-parity phone pre-check (enrolled only · policy-gated · last-10 digits)', () => {
+  const outlets = [
+    { id: 'o-self', outletCode: 'OC-SELF', name: 'Self Store', district: 'B', type: 'SSS', kycStatus: 'NOT_STARTED',
+      mobile: '', parentId: null, partnerId: null },
+    // Never KYC'd: its MASTER phone reserves nothing (the server ignores it).
+    { id: 'o-unenrolled', outletCode: 'OC-UN', name: 'Unenrolled Store', district: 'B', type: 'SSS', kycStatus: 'NOT_STARTED',
+      mobile: '9876500077', parentId: null, partnerId: null },
+    // Two outlets sharing ONE enrolled partner (same owner) — the partner's number is not a conflict between them.
+    { id: 'o-share1', outletCode: 'OC-S1', name: 'Share One', district: 'B', type: 'SSS', kycStatus: 'APPROVED',
+      mobile: '9876500090', partnerPhone: '9876500090', parentId: null, partnerId: 'p-share' },
+    { id: 'o-share2', outletCode: 'OC-S2', name: 'Share Two', district: 'B', type: 'SSS', kycStatus: 'NOT_STARTED',
+      mobile: '', partnerPhone: '9876500090', parentId: null, partnerId: 'p-share' },
+    // Enrolled: the server compares the PARTNER's phone (formatted "+91 …"), not the outlet master phone.
+    { id: 'o-enr', outletCode: 'OC-ENR', name: 'Enrolled Store', district: 'B', type: 'SSS', kycStatus: 'APPROVED',
+      mobile: '9876500011', partnerPhone: '+91 98765 00088', parentId: null, partnerId: 'p-enr' },
+  ];
+  let policy: boolean | undefined;
+  beforeEach(() => {
+    vi.stubGlobal('fetch', vi.fn((url: string) => {
+      const u = String(url);
+      if (u.includes('/api/sales/outlets'))
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: { outlets, ...(policy === undefined ? {} : { phoneUniqueness: policy }) } }) });
+      if (u.includes('/api/kyc/phone-available'))
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: { available: true, conflictType: null } }) });
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: {} }) });
+    }));
+  });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  async function typeOn(outletId: string, number: string) {
+    const user = userEvent.setup();
+    render(<NewKYCPage />);
+    await user.click(screen.getByTestId('outlet-dropdown-trigger'));
+    await user.click(await screen.findByTestId(`outlet-option-${outletId}`));
+    await user.click(screen.getByRole('button', { name: /continue/i }));
+    const mobile = await screen.findByPlaceholderText('9876543210');
+    await user.clear(mobile);
+    await user.type(mobile, number);
+    return mobile;
+  }
+
+  it("A6a: an UNENROLLED outlet's master phone is not a conflict (policy ON)", async () => {
+    policy = true;
+    await typeOn('o-self', '9876500077');
+    await waitFor(() => expect(screen.getByTitle('Number available')).toBeInTheDocument());
+    expect(screen.queryByText('Number already in use')).toBeNull();
+  });
+
+  it('A6b: two outlets sharing one enrolled partner → no conflict between them', async () => {
+    policy = true;
+    await typeOn('o-share2', '9876500090');
+    await waitFor(() => expect(screen.getByTitle('Number available')).toBeInTheDocument());
+    expect(screen.queryByText('Number already in use')).toBeNull();
+  });
+
+  it("A6c: an enrolled partner's phone is matched on its last 10 digits (\"+91 98765 00088\"), not the outlet master phone", async () => {
+    policy = true;
+    await typeOn('o-self', '9876500088');
+    expect(await screen.findByText('Number already in use')).toBeInTheDocument();
+    expect(screen.getByText('Already registered to Enrolled Store (OC-ENR). Each outlet must have a unique contact number.')).toBeInTheDocument();
+  });
+
+  it("A6d: the enrolled outlet's MASTER phone (not the partner's) is not a conflict", async () => {
+    policy = true;
+    await typeOn('o-self', '9876500011');
+    await waitFor(() => expect(screen.getByTitle('Number available')).toBeInTheDocument());
+  });
+
+  it('A6e: tenant phone-uniqueness OFF → a shared enrolled number never blocks', async () => {
+    policy = false;
+    const mobile = await typeOn('o-self', '9876500088');
+    await waitFor(() => expect(screen.getByTitle('Number available')).toBeInTheDocument());
+    expect(screen.queryByText('Number already in use')).toBeNull();
+    expect(screen.queryByTestId('mobile-outlet-warning')).toBeNull();
+    expect(mobile).not.toHaveAttribute('readonly');
+  });
+
+  it('A6f: policy UNKNOWN (older API) → a non-blocking warning; the field stays editable and the server decides', async () => {
+    policy = undefined;
+    const mobile = await typeOn('o-self', '9876500088');
+    expect(await screen.findByTestId('mobile-outlet-warning')).toHaveTextContent('Enrolled Store (OC-ENR)');
+    expect(screen.queryByText('Number already in use')).toBeNull();
+    await waitFor(() => expect(screen.getByTitle('Number available')).toBeInTheDocument());
+    expect(mobile).not.toHaveAttribute('readonly');
   });
 });
 

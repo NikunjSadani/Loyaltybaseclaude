@@ -518,6 +518,33 @@ describe('SalesService', () => {
       expect([...where.salesUserId.in].sort()).toEqual(['asm', 'isr1']);
     });
 
+    it('KYC phone pre-check parity: partnerPhone = a live non-parent partner\'s phone only; phoneUniqueness = the tenant policy (null on a failed read)', async () => {
+      mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'caller-su' });
+      mockPrisma.salesUser.findMany.mockResolvedValue([{ id: 'caller-su', reportingToId: null }]);
+      const row = (id: string, phone: string | null, partner: unknown) => ({
+        outlet: { id, outletCode: id, name: id, phone, city: 'C', district: 'D', state: 'S', outletType: { code: 'RETAIL' }, partner },
+      });
+      const p = (id: string, phone: string, extra: Record<string, unknown> = {}) => ({
+        id, phone, isParent: false, deletedAt: null, wallets: [], _count: { kycSubmissions: 0 }, kycSubmissions: [], ...extra,
+      });
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+        row('enrolled', '9000000001', p('cp1', '+91 98765 00088')),
+        row('unenrolled', '9000000002', null),
+        row('parent-partner', null, p('cp2', '9000000003', { isParent: true })),
+        row('removed-partner', null, p('cp3', '9000000004', { deletedAt: new Date() })),
+      ]);
+      mockTenantSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: VIS_CONFIG, uniquenessPolicy: { phone: true } });
+      const res = await service.getMyOutlets(caller);
+      const byId = Object.fromEntries(res.outlets.map((o: { id: string; partnerPhone: unknown }) => [o.id, o.partnerPhone]));
+      expect(byId).toEqual({ enrolled: '+91 98765 00088', unenrolled: null, 'parent-partner': null, 'removed-partner': null });
+      expect(res.phoneUniqueness).toBe(true);
+
+      mockTenantSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: VIS_CONFIG, uniquenessPolicy: { phone: false } });
+      expect((await service.getMyOutlets(caller)).phoneUniqueness).toBe(false);
+      mockTenantSettings.getEffectiveSettings.mockRejectedValue(new Error('settings down'));
+      expect((await service.getMyOutlets(caller)).phoneUniqueness).toBeNull();
+    });
+
     it('G1: notInterestedBlock = APPROVED (ever approved, even if the latest re-KYC was rejected) / IN_REVIEW (latest in flight) / null', async () => {
       mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'caller-su' });
       mockPrisma.salesUser.findMany.mockResolvedValue([{ id: 'caller-su', reportingToId: null }]);

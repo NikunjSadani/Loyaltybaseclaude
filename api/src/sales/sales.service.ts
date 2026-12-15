@@ -1618,9 +1618,20 @@ export class SalesService {
         .filter((v): v is string => !!v),
     }));
 
+    // The tenant's outlet phone-uniqueness flag (the SAME `uniquenessPolicy.phone` assertPhoneAvailable is gated
+    // on), so the KYC form's client pre-check blocks only when the server would. Cached settings read; a failed
+    // read → null ("unknown") and the form shows a non-blocking warning, leaving the decision to the server.
+    let phoneUniqueness: boolean | null = null;
+    try {
+      phoneUniqueness = (await this.tenantSettings.getEffectiveSettings(user.clientId)).uniquenessPolicy.phone;
+    } catch {
+      phoneUniqueness = null;
+    }
+
     return {
       outlets: await this.buildOutlets(subtreeIds, user.clientId, { salesUserId: salesUser.id, edges }),
       members,
+      phoneUniqueness,
     };
   }
 
@@ -2802,6 +2813,9 @@ export class SalesService {
               select: {
                 id: true,
                 phone: true,
+                // `partnerPhone` below mirrors assertPhoneAvailable's partner filter (not a parent, not removed).
+                isParent: true,
+                deletedAt: true,
                 // Sales-assisted physical-gift redeem: seeds the editable "Recipient name".
                 ownerName: true,
                 // Prior-KYC fields — surfaced so the new-KYC wizard can pre-fill
@@ -3198,6 +3212,11 @@ export class SalesService {
             // the shared owner phone and hard-disabled the wizard for every 2nd+ outlet in a group.
             parentId: outlet.parentId ?? null,
             partnerId: partner?.id ?? null,
+            // The ENROLLED partner's own phone — the number the backend phone-uniqueness guard
+            // (KycService.assertPhoneAvailable) actually compares: a live, non-parent ChannelPartner's
+            // phone. The KYC form's client pre-check keys on THIS (never an unenrolled outlet's master
+            // phone, which the server ignores). Null when there is no such partner.
+            partnerPhone: partner && !partner.isParent && !partner.deletedAt ? partner.phone ?? null : null,
             // The rep this outlet is assigned to (login-User id) — the KYC-list member
             // filter keys on this for outlets with no submission yet.
             assignedUserId: a.salesUser?.userId ?? null,
