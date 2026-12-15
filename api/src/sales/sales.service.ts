@@ -206,6 +206,13 @@ export function aggregateTargetMet(
    * (sums, withTarget, achieved). Omitted (every unscoped KPI) → exactly the pre-scope behaviour.
    */
   valueInScope?: (o: OutletScopeInfo) => boolean,
+  /**
+   * Team-view money line (owner 2026-12-15 "Same outlets + label both"): when true the ₹ sums
+   * (achievedSum / targetSum / untargetedSum) count ONLY KYC-APPROVED outlets — the SAME population as
+   * withTarget / achieved / pct — so the card % and the ₹ pair describe one outlet set. Omitted (the
+   * trade-comparison card) → every passing outlet, exactly as before.
+   */
+  approvedOnlySums = false,
 ) {
   const seen = new Set<string>();
   let outlets = 0,
@@ -234,7 +241,7 @@ export function aggregateTargetMet(
       // targetSum pairs the ₹ TARGET over the SAME outlet set (Achievement vs Target headline rows).
       // Owner 2026-11-27: the "vs target" sale counts ONLY outlets with a target (> 0); sales elsewhere are
       // kept apart in untargetedSum (folded back in below when NO outlet has a target — a plain total).
-      if (o.code) {
+      if (o.code && (approved || !approvedOnlySums)) {
         const t = tMap.get(o.code) ?? 0;
         targetSum += t;
         const has = aMap.has(o.code);
@@ -298,25 +305,32 @@ export function flooredScore(pcts: number[]): number | null {
 /**
  * Team-view MONEY LINE (owner-approved 2026-12-15, platform-wide): the absolute achieved / target of
  * one KPI over a subtree, read off the SAME aggregateTargetMet call (same maps, same deduped + type/
- * program-filtered outlet set, same APPLIES-TO value scope) that yields the card's %. Semantics are the
- * trade-comparison "Achievement vs Target" pair:
- *   • target     — Σ target over the passing outlets; null when no outlet carries a target (> 0), so the
- *                  FE never fabricates a "₹0 target".
- *   • achieved   — Σ achievement over the TARGETED outlets (the "vs target" sale); null when no sales data
- *                  was imported for them ("No sales yet", never a stated ₹0). With NO target anywhere it is
- *                  the plain total over every passing outlet (a "so far" figure).
- *   • untargeted — sales at passing outlets WITHOUT a target (kept apart from the "vs target" figure so the
- *                  pair never mixes populations; surfaced by the FE, never silently dropped). 0 when no target.
- * NOTE: the card's % is "share of KYC-approved targeted outlets that hit target" — a different (count) ratio
- * over the approved subset; the money line covers every passing outlet regardless of KYC (the target applies
- * either way). Both come from one aggregate call, so they can never drift on scope/filters/month.
+ * program-filtered outlet set, same APPLIES-TO value scope) that yields the card's %, with
+ * `approvedOnlySums` ON — owner 2026-12-15 "Same outlets + label both": the ₹ figures count ONLY the
+ * KYC-APPROVED outlets in scope, the SAME population as the % ("N of M outlets at target"):
+ *   • target     — Σ target over the approved passing outlets; null when none carries a target (> 0), so
+ *                  the FE never fabricates a "₹0 target".
+ *   • achieved   — Σ achievement over the approved TARGETED outlets (the "vs target" sale); null when no
+ *                  sales data was imported for them ("No sales yet", never a stated ₹0). With NO target
+ *                  anywhere it is the plain total over every approved passing outlet (a "so far" figure).
+ *   • untargeted — sales at approved passing outlets WITHOUT a target (kept apart so the pair never mixes
+ *                  populations; surfaced by the FE, never silently dropped). 0 when no target.
+ *   • outletsWithTarget / outletsAtTarget — the counts behind the card % (outletsAtTarget null = no data).
  */
-export type TeamMoney = { achieved: number | null; target: number | null; untargeted: number };
+export type TeamMoney = {
+  achieved: number | null;
+  target: number | null;
+  untargeted: number;
+  outletsWithTarget: number;
+  outletsAtTarget: number | null;
+};
 export function teamMoneyOf(agg: ReturnType<typeof aggregateTargetMet>): TeamMoney {
   return {
     achieved: agg.achievedSum,
     target: agg.targetSum > 0 ? agg.targetSum : null,
     untargeted: agg.anyTargeted ? agg.untargetedSum : 0,
+    outletsWithTarget: agg.withTarget,
+    outletsAtTarget: agg.achieved,
   };
 }
 
@@ -832,7 +846,10 @@ export class SalesService {
       tMap: Map<string, number>,
       aMap: Map<string, number>,
       code?: string | null,
-    ) => aggregateTargetMet(subtree, tMap, aMap, outletsByUser, passes, code ? valuePredByCode.get(code) : undefined);
+    ) => aggregateTargetMet(
+      subtree, tMap, aMap, outletsByUser, passes, code ? valuePredByCode.get(code) : undefined,
+      true, // money line: ₹ sums over KYC-approved outlets only = the % population (owner 2026-12-15)
+    );
 
     // ── VISIBILITY pseudo-KPI data (enabled tenants only; READ-ONLY from visibility) ──────────
     // Denominator (per subtree): outlets in visibility scope by THE single rule (visibilityUniverseWhere — the

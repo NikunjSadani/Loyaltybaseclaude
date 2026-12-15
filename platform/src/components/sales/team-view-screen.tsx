@@ -14,8 +14,9 @@
  * leaf (ISR, no team) opens that member's outlets page. Default order = as returned (backend
  * sorts ascending by score / achievement); the Sort pill can reorder by the money KPI's gap.
  *
- * MONEY LINE (owner-approved 2026-12-15, platform-wide): under each member's name, the absolute
- * achieved / target of `moneyKpi` (OVERVIEW → the primary "Total" KPI; SINGLE → the selected KPI) +
+ * MONEY LINE (owner-approved 2026-12-15, platform-wide): under each member's name, "<KPI>: N of M outlets
+ * at target" (the counts behind the KPI %) and the absolute achieved / target of `moneyKpi` — BOTH over the
+ * SAME KYC-approved outlets ("Same outlets + label both") (OVERVIEW → the primary "Total" KPI; SINGLE → the selected KPI) +
  * "to go" / "✓ Achieved" + a thin progress bar; a full-width TEAM total strip under the tiles (server-
  * aggregated over the UNIQUE outlets in scope, never a sum of the rows); a collapsible per-KPI team
  * breakdown (open on a drill-down); and a client-side Sort pill (Lowest % = server order, default ·
@@ -48,6 +49,7 @@ import {
   type TeamMoney,
   type MoneyKpi,
 } from '@/lib/sales-team';
+import { isInrUnit } from '@/lib/format-inr';
 import { displayPct, fmtAchievedWithUnit, formatPairLine, fmtSoFar, hasDisplayedAmount, targetStatus } from '@/lib/target-display';
 
 /* ─── Filter pill (shared select styling) ─────────────────────────────────────── */
@@ -116,7 +118,7 @@ function MemberMeta({
       {/* Targets but no achievement imported → neutral "No sales yet", never "0/N hit" (round-6 #6). */}
       {noSales && <span className="text-[10px] text-gray-400" data-testid="team-member-no-sales">No sales yet</span>}
       {achieved && (
-        <span className="text-[10px] text-gray-500">{achieved.hit}/{achieved.of} hit target</span>
+        <span className="text-[10px] text-gray-500">{achieved.hit} of {achieved.of} outlets at target</span>
       )}
       {outlets > 0 && (
         <span className="flex items-center gap-1 text-[10px] text-gray-500"><MapPin className="h-3 w-3" /> {outlets} outlets</span>
@@ -133,17 +135,33 @@ function MemberMeta({
 
 /* ─── Money line (absolute achieved / target / to go + thin bar) ─────────────────── */
 
+/** "3 of 10 outlets at target" (the counts behind the card %) · "10 outlets with a target" when no sales yet. */
+export function outletsAtTargetText(money: TeamMoney | null | undefined): string | null {
+  if (!money || money.outletsWithTarget === undefined || !(money.outletsWithTarget > 0)) return null;
+  const n = money.outletsWithTarget;
+  if (money.outletsAtTarget === null || money.outletsAtTarget === undefined) return `${n} ${n === 1 ? 'outlet' : 'outlets'} with a target`;
+  return `${money.outletsAtTarget} of ${n} ${n === 1 ? 'outlet' : 'outlets'} at target`;
+}
+
 /**
- * "₹40,000 of ₹1,00,000 · ₹60,000 to go" (or "· ✓ Achieved …") + a thin progress bar for one KPI pair.
- * No target → renders NOTHING (no fabricated ₹0). No sales imported → "No sales yet · target ₹X", no bar
- * claim. Sales at outlets without a target are stated apart, never folded in (no silent pass-through).
+ * "₹40,000 of ₹1,00,000 sales · ₹60,000 to go" (or "· ✓ Achieved …") + a thin progress bar for one KPI pair,
+ * optionally preceded by "<KPI>: 3 of 10 outlets at target" (owner 2026-12-15 "label both" — the % and the ₹
+ * describe the SAME KYC-approved outlets). No target → renders NOTHING (no fabricated ₹0). No sales imported →
+ * "No sales yet · target ₹X", no bar claim. Sales at outlets without a target are stated apart, never folded in.
  */
 export function MoneyLine({
-  money, kpi, testId, size = 'card',
-}: { money: TeamMoney | null | undefined; kpi: MoneyKpi; testId: string; size?: 'card' | 'strip' }) {
+  money, kpi, testId, size = 'card', outletsPrefix,
+}: {
+  money: TeamMoney | null | undefined; kpi: MoneyKpi; testId: string; size?: 'card' | 'strip';
+  /** Render the outlets-at-target line; the string is its prefix ("Total" → "Total: 3 of 10 …", "" → none). */
+  outletsPrefix?: string;
+}) {
   if (!money || money.target === null || !(money.target > 0)) return null;
   const { unit } = kpi;
-  const pair = formatPairLine(money.achieved, money.target, unit, ' of ');
+  // "sales" names the ₹ figure (owner wording); a non-₹ unit already names itself ("4 of 10 Lines").
+  const pair = formatPairLine(money.achieved, money.target, unit, ' of ')
+    + (money.achieved !== null && isInrUnit(unit) ? ' sales' : '');
+  const outletsText = outletsPrefix !== undefined ? outletsAtTargetText(money) : null;
   const st = targetStatus(money.target, money.achieved, unit);
   const tail = st.kind === 'short' || st.kind === 'achieved' ? ` · ${st.label}` : '';
   const pct = money.achieved === null ? 0 : displayPct(money.achieved, money.target);
@@ -151,6 +169,11 @@ export function MoneyLine({
   const text = size === 'strip' ? 'text-xs' : 'text-[11px]';
   return (
     <div className="mt-1.5" data-testid={testId} data-status={st.kind}>
+      {outletsText && (
+        <p className={`${text} leading-snug text-gray-500`} data-testid={`${testId}-outlets`}>
+          {outletsPrefix ? `${outletsPrefix}: ` : ''}{outletsText}
+        </p>
+      )}
       <p className={`${text} leading-snug ${met ? 'text-emerald-700' : 'text-gray-700'}`}>
         <span className="font-semibold">{pair}</span>
         <span className={met ? 'font-semibold' : 'text-gray-500'}>{tail}</span>
@@ -218,7 +241,7 @@ function MemberCard({
         </div>
         <ChevronRight className="h-4 w-4 text-gray-300 shrink-0" />
       </div>
-      {moneyKpi && <MoneyLine money={m.total} kpi={moneyKpi} testId={`team-money-${m.id}`} />}
+      {moneyKpi && <MoneyLine money={m.total} kpi={moneyKpi} testId={`team-money-${m.id}`} outletsPrefix={moneyKpi.label} />}
 
       {kpis.length > 0 && (
         <div className="grid grid-cols-2 gap-1.5 mt-3">
@@ -369,12 +392,12 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
           of the member rows, which can overlap). No target → a neutral "so far" figure, or nothing. */}
       {data && moneyKpi && teamTotal && (teamTotal.target !== null && teamTotal.target > 0 ? (
         <div className="bg-white rounded-xl border border-gray-100 px-3 py-2.5" data-testid="team-total-strip">
-          <p className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">Team {moneyKpi.label} · target vs achieved</p>
-          <MoneyLine money={teamTotal} kpi={moneyKpi} testId="team-total" size="strip" />
+          <p className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">Team {moneyKpi.label} · KYC-approved outlets</p>
+          <MoneyLine money={teamTotal} kpi={moneyKpi} testId="team-total" size="strip" outletsPrefix="" />
         </div>
       ) : teamTotal.achieved !== null ? (
         <div className="bg-white rounded-xl border border-gray-100 px-3 py-2.5" data-testid="team-total-strip">
-          <p className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">Team {moneyKpi.label}</p>
+          <p className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">Team {moneyKpi.label} · KYC-approved outlets</p>
           <p className="text-xs text-gray-700 mt-1" data-testid="team-total-no-target">{fmtSoFar(teamTotal.achieved, moneyKpi.unit)} · no target set</p>
         </div>
       ) : null)}
@@ -383,14 +406,14 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
       {kpiBreakdown.length > 0 && (
         <details className="bg-white rounded-xl border border-gray-100 px-3 py-2" open={!!memberId} data-testid="team-kpi-breakdown">
           <summary className="text-[11px] font-semibold text-gray-600 cursor-pointer select-none">
-            {memberId ? 'Team KPIs' : 'All KPIs · team totals'}
+            {memberId ? 'Team KPIs · KYC-approved outlets' : 'All KPIs · team totals · KYC-approved outlets'}
           </summary>
           <ul className="mt-1.5 divide-y divide-gray-50">
             {kpiBreakdown.map(({ k, v }) => (
               <li key={k.code} className="py-1.5" data-testid={`team-kpi-total-${k.code}`}>
                 <p className="text-[11px] text-gray-500">{k.label}</p>
                 {v.target !== null && v.target > 0
-                  ? <MoneyLine money={v} kpi={{ code: k.code, label: k.label, unit: k.unit ?? '' }} testId={`team-kpi-money-${k.code}`} />
+                  ? <MoneyLine money={v} kpi={{ code: k.code, label: k.label, unit: k.unit ?? '' }} testId={`team-kpi-money-${k.code}`} outletsPrefix="" />
                   : <p className="text-[11px] text-gray-700 mt-0.5">{fmtSoFar(v.achieved, k.unit)} · no target set</p>}
               </li>
             ))}

@@ -32,7 +32,8 @@ export interface TeamViewKpi {
 
 /**
  * Absolute achieved / target of one KPI over a member's (or the team's) whole subtree — the MONEY LINE
- * (owner-approved 2026-12-15). Read off the SAME server aggregate as the %, see SalesService.teamMoneyOf.
+ * (owner-approved 2026-12-15). Read off the SAME server aggregate as the %, over the SAME outlets — KYC-APPROVED
+ * outlets in scope only (owner "Same outlets + label both"); see SalesService.teamMoneyOf.
  *   target null      → no outlet carries a target → render nothing (never a fabricated ₹0).
  *   achieved null    → no sales imported yet → "No sales yet".
  *   untargeted       → sales at outlets WITHOUT a target (never inside `achieved`; shown apart).
@@ -41,6 +42,10 @@ export interface TeamMoney {
   achieved: number | null;
   target: number | null;
   untargeted: number;
+  /** KYC-approved outlets with a target (> 0) for the KPI — the % denominator. Optional for older payloads. */
+  outletsWithTarget?: number;
+  /** Of those, how many hit it (null = no sales imported yet). */
+  outletsAtTarget?: number | null;
 }
 
 /** The KPI the money line + team-total strip describe: OVERVIEW → the primary ("Total"); SINGLE → the selected KPI. */

@@ -1806,7 +1806,7 @@ describe('SalesService', () => {
       }
       const byId = (res: any, id: string) => res.members.find((m: { id: string }) => m.id === id);
 
-      it('OVERVIEW: each member carries the primary ("Total") KPI pair, incl. KYC-pending outlets; moneyKpi names it + its unit', async () => {
+      it('OVERVIEW: each member carries the primary ("Total") KPI pair over KYC-APPROVED outlets only (= the % population); moneyKpi names it + its unit', async () => {
         primeMoney();
         const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
         expect(res.moneyKpi).toEqual({ code: 'TOTAL', label: 'Total', unit: 'INR' });
@@ -1814,29 +1814,29 @@ describe('SalesService', () => {
           { code: 'TOTAL', label: 'Total', unit: 'INR' },
           { code: 'LINES', label: 'Lines', unit: 'Lines' },
         ]);
-        // so1 = O1 + O2 (KYC pending still counts toward ₹) + O5.
-        expect(byId(res, 'so1').total).toEqual({ achieved: 75000, target: 170000, untargeted: 0 });
+        // so1 = O1 + O5; O2 (KYC PENDING, ₹50,000 target) is excluded exactly as it is from the %.
+        expect(byId(res, 'so1').total).toEqual({ achieved: 65000, target: 120000, untargeted: 0, outletsWithTarget: 2, outletsAtTarget: 1 });
         // so2 = O5 + O3 → met (55,000 ≥ 50,000).
-        expect(byId(res, 'so2').total).toEqual({ achieved: 55000, target: 50000, untargeted: 0 });
-        // The % is unchanged and comes off the same aggregate call (approved targeted outlets hit ÷ with target).
-        expect(byId(res, 'so1').kpiPercents.TOTAL).toBe(50); // O1 miss, O5 hit (O2 is not KYC-approved)
+        expect(byId(res, 'so2').total).toEqual({ achieved: 55000, target: 50000, untargeted: 0, outletsWithTarget: 2, outletsAtTarget: 2 });
+        // The % is unchanged and equals outletsAtTarget ÷ outletsWithTarget off the same aggregate call.
+        expect(byId(res, 'so1').kpiPercents.TOTAL).toBe(50);
       });
 
       it('OVERVIEW: per-KPI values — a KPI with no target → target null, sales kept as the "so far" figure (never a ₹0 target)', async () => {
         primeMoney();
         const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
-        expect(byId(res, 'so1').kpiValues.LINES).toEqual({ achieved: 4, target: 10, untargeted: 0 });
-        expect(byId(res, 'so2').kpiValues.LINES).toEqual({ achieved: 7, target: null, untargeted: 0 });
+        expect(byId(res, 'so1').kpiValues.LINES).toEqual({ achieved: 4, target: 10, untargeted: 0, outletsWithTarget: 1, outletsAtTarget: 0 });
+        expect(byId(res, 'so2').kpiValues.LINES).toEqual({ achieved: 7, target: null, untargeted: 0, outletsWithTarget: 0, outletsAtTarget: 0 });
       });
 
-      it('TEAM total = the root\'s unique outlets (shared O5 once, root-held O9 included) — NOT the sum of member rows', async () => {
+      it('TEAM total = the root\'s unique APPROVED outlets (shared O5 once, root-held O9 included, pending O2 out) — NOT the sum of member rows', async () => {
         primeMoney();
         const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
-        // Unique outlets O1,O2,O5,O3,O9: target 205,000 ; achieved 106,000.
-        expect(res.summary.total).toEqual({ achieved: 106000, target: 205000, untargeted: 0 });
+        // Unique approved outlets O1,O5,O3,O9: target 155,000 ; achieved 96,000 ; 2 of 4 at target (O5, O3).
+        expect(res.summary.total).toEqual({ achieved: 96000, target: 155000, untargeted: 0, outletsWithTarget: 4, outletsAtTarget: 2 });
         const memberSum = res.members.reduce((s: number, m: any) => s + m.total.target, 0);
-        expect(memberSum).toBe(220000); // O5 in both branches — exactly the double count the team total avoids
-        expect(res.summary.kpiValues.LINES).toEqual({ achieved: 4, target: 10, untargeted: 7 });
+        expect(memberSum).toBe(170000); // O5 in both branches — exactly the double count the team total avoids
+        expect(res.summary.kpiValues.LINES).toEqual({ achieved: 4, target: 10, untargeted: 7, outletsWithTarget: 1, outletsAtTarget: 0 });
       });
 
       it('nested downline: a drill-down into so1 totals so1\'s WHOLE subtree (isr1\'s outlets)', async () => {
@@ -1847,23 +1847,24 @@ describe('SalesService', () => {
           subordinates: [{ ...sub('isr1', 'ISR One', 'I1'), _count: { subordinates: 0 } }],
         });
         const res: any = await service.getTeamView(caller, { memberId: 'so1', kpi: 'OVERVIEW' });
-        expect(res.summary.total).toEqual({ achieved: 75000, target: 170000, untargeted: 0 });
-        expect(byId(res, 'isr1').total).toEqual({ achieved: 75000, target: 170000, untargeted: 0 });
+        const so1Pair = { achieved: 65000, target: 120000, untargeted: 0, outletsWithTarget: 2, outletsAtTarget: 1 };
+        expect(res.summary.total).toEqual(so1Pair);
+        expect(byId(res, 'isr1').total).toEqual(so1Pair);
       });
 
       it('the programme filter narrows both the member pairs and the team total', async () => {
         primeMoney();
         const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW', program: 'BSC' });
-        expect(byId(res, 'so1').total).toEqual({ achieved: null, target: null, untargeted: 0 }); // nothing BSC → no target
-        expect(byId(res, 'so2').total).toEqual({ achieved: 30000, target: 30000, untargeted: 0 });
-        expect(res.summary.total).toEqual({ achieved: 31000, target: 35000, untargeted: 0 }); // O3 + O9
+        expect(byId(res, 'so1').total).toEqual({ achieved: null, target: null, untargeted: 0, outletsWithTarget: 0, outletsAtTarget: 0 }); // nothing BSC
+        expect(byId(res, 'so2').total).toEqual({ achieved: 30000, target: 30000, untargeted: 0, outletsWithTarget: 1, outletsAtTarget: 1 });
+        expect(res.summary.total).toEqual({ achieved: 31000, target: 35000, untargeted: 0, outletsWithTarget: 2, outletsAtTarget: 1 }); // O3 + O9
       });
 
       it('targets but no sales imported → achieved null ("No sales yet"), never ₹0', async () => {
         primeMoney();
         mockPrisma.outletSalesRecord.findMany.mockResolvedValue([]);
         const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
-        expect(byId(res, 'so1').total).toEqual({ achieved: null, target: 170000, untargeted: 0 });
+        expect(byId(res, 'so1').total).toEqual({ achieved: null, target: 120000, untargeted: 0, outletsWithTarget: 2, outletsAtTarget: null });
       });
 
       it('SINGLE mode: the selected KPI\'s pair per member + team total; moneyKpi = the selected KPI (non-INR unit)', async () => {
@@ -1871,9 +1872,9 @@ describe('SalesService', () => {
         const res: any = await service.getTeamView(caller, { kpi: 'LINES' });
         expect(res.mode).toBe('SINGLE');
         expect(res.moneyKpi).toEqual({ code: 'LINES', label: 'Lines', unit: 'Lines' });
-        expect(byId(res, 'so1').total).toEqual({ achieved: 4, target: 10, untargeted: 0 });
-        expect(byId(res, 'so2').total).toEqual({ achieved: 7, target: null, untargeted: 0 });
-        expect(res.summary.total).toEqual({ achieved: 4, target: 10, untargeted: 7 });
+        expect(byId(res, 'so1').total).toEqual({ achieved: 4, target: 10, untargeted: 0, outletsWithTarget: 1, outletsAtTarget: 0 });
+        expect(byId(res, 'so2').total).toEqual({ achieved: 7, target: null, untargeted: 0, outletsWithTarget: 0, outletsAtTarget: 0 });
+        expect(res.summary.total).toEqual({ achieved: 4, target: 10, untargeted: 7, outletsWithTarget: 1, outletsAtTarget: 0 });
       });
 
       it('no enabled KPI → moneyKpi null, member total null', async () => {
@@ -1882,6 +1883,16 @@ describe('SalesService', () => {
         expect(res.moneyKpi).toBeNull();
         expect(byId(res, 'so1').total).toBeNull();
         expect(res.summary.total).toBeNull();
+      });
+
+      it('a member whose ONLY targeted outlets are KYC-pending → no ₹ target (no money line), matching the null %', async () => {
+        primeMoney();
+        mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+          { salesUserId: 'isr1', outlet: { id: 'o2', outletCode: 'O2', programName: 'RLP', outletType: { code: 'SSS', name: 'Retailer' }, partner: { kycSubmissions: [{ status: 'PENDING' }] } } },
+        ]);
+        const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
+        expect(byId(res, 'so1').kpiPercents.TOTAL).toBeNull();
+        expect(byId(res, 'so1').total).toEqual({ achieved: null, target: null, untargeted: 0, outletsWithTarget: 0, outletsAtTarget: 0 });
       });
 
       it('aggregate is one batch: no per-member target/achievement reads (set-based)', async () => {
@@ -3833,6 +3844,18 @@ describe('aggregateTargetMet — targeted-only sale (re-audit #3)', () => {
     expect(r.achievedSum).toBeNull();
     const t = aggregateTargetMet(new Set(['u1']), new Map(), new Map(), outlets, () => true);
     expect(t.achievedSum).toBeNull();
+  });
+  it('approvedOnlySums: ₹ sums skip non-approved outlets; counts / pct unchanged; default (trade-comparison) unchanged', () => {
+    const mixed = new Map([['u1', [
+      { id: 'a', code: 'A', status: 'APPROVED', typeCode: 'SSS', program: null, subProgram: null },
+      { id: 'p', code: 'P', status: 'PENDING', typeCode: 'SSS', program: null, subProgram: null },
+    ]]]) as any;
+    const t = new Map([['A', 100], ['P', 200]]);
+    const a = new Map([['A', 120], ['P', 50]]);
+    const all = aggregateTargetMet(new Set(['u1']), t, a, mixed, () => true);
+    expect(all).toMatchObject({ targetSum: 300, achievedSum: 170, withTarget: 1, achieved: 1, pct: 100, outlets: 2 });
+    const approved = aggregateTargetMet(new Set(['u1']), t, a, mixed, () => true, undefined, true);
+    expect(approved).toMatchObject({ targetSum: 100, achievedSum: 120, withTarget: 1, achieved: 1, pct: 100, outlets: 2, kycPending: 1 });
   });
   it('no outlet has a target → the plain total, nothing apart', () => {
     const r = aggregateTargetMet(new Set(['u1']), new Map(), new Map([['A', 50], ['B', 900]]), outlets, () => true);

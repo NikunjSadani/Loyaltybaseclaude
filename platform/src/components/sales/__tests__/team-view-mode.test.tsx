@@ -114,7 +114,7 @@ describe('TeamViewScreen — OVERVIEW vs SINGLE', () => {
 
     expect(await screen.findByText('Zoe Low')).toBeInTheDocument();
     expect(await screen.findByText('40%')).toBeInTheDocument();
-    expect(await screen.findByText('2/5 hit target')).toBeInTheDocument();
+    expect(await screen.findByText('2 of 5 outlets at target')).toBeInTheDocument();
     // The all-KPI grid is absent → the only "Secondary Sales" text is the Pill <option>,
     // never a rendered grid cell (a <span>).
     const secondaryMatches = screen.queryAllByText('Secondary Sales');
@@ -124,12 +124,12 @@ describe('TeamViewScreen — OVERVIEW vs SINGLE', () => {
     expect(await screen.findByText('72%')).toBeInTheDocument();
   });
 
-  it('round-6 #6: targets but no achievement imported → "No sales yet", never "0/5 hit target"', async () => {
+  it('round-6 #6: targets but no achievement imported → "No sales yet", never "0 of 5 outlets at target"', async () => {
     currentSearch = 'kpi=PRIMARY_SALES';
     stubFetch({ ...SINGLE_PAYLOAD, members: [{ ...SINGLE_PAYLOAD.members[0], outletsAchieved: null, achievedPct: null }] });
     render(<TeamViewScreen />);
     expect(await screen.findByTestId('team-member-no-sales')).toHaveTextContent('No sales yet');
-    expect(screen.queryByText(/hit target/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/outlets at target/)).not.toBeInTheDocument();
   });
 
   it('round-9 #2: OVERVIEW — a null KPI / score / average says "No sales yet" for NO_DATA and "—" for NO_TARGET', async () => {

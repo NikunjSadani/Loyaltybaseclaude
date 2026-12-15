@@ -1,7 +1,8 @@
 /**
  * My-Team MONEY LINE + sort + team totals (owner-approved 2026-12-15, platform-wide).
  *
- * TM-M1: each member shows "achieved of target · to go" for the money KPI + an accessible progress bar.
+ * TM-M1: each member shows "<KPI>: N of M outlets at target" + "achieved of target sales · to go" for the money
+ *        KPI (both over the SAME KYC-approved outlets — owner "Same outlets + label both") + an accessible bar.
  * TM-M2: a met target reads "✓ Achieved" (never a negative "to go").
  * TM-M3: no target → no money line (no fabricated ₹0); no sales → "No sales yet · target …", no bar.
  * TM-M4: a non-INR KPI uses its unit.
@@ -46,17 +47,17 @@ const OVERVIEW = {
   summary: {
     outlets: 25, kycDone: 25, kycPending: 0, avgScore: 25,
     // The SERVER team total (unique outlets) — deliberately NOT the sum of the rows below.
-    total: { achieved: 300000, target: 900000, untargeted: 0 },
+    total: { achieved: 300000, target: 900000, untargeted: 0, outletsWithTarget: 25, outletsAtTarget: 9 },
     kpiValues: {
-      TOTAL: { achieved: 300000, target: 900000, untargeted: 0 },
+      TOTAL: { achieved: 300000, target: 900000, untargeted: 0, outletsWithTarget: 25, outletsAtTarget: 9 },
       LINES: { achieved: 42, target: null, untargeted: 0 },
     },
   },
   members: [
-    member('a', 'Asha', { achieved: 120000, target: 400000, untargeted: 0 }, 10),   // 2,80,000 to go
+    member('a', 'Asha', { achieved: 120000, target: 400000, untargeted: 0, outletsWithTarget: 10, outletsAtTarget: 3 }, 10),   // 2,80,000 to go
     member('b', 'Bala', { achieved: 95000, target: 100000, untargeted: 0 }, 20),    // 5,000 to go
     member('c', 'Chetan', { achieved: 210000, target: 200000, untargeted: 0 }, 30), // met
-    member('d', 'Divya', { achieved: null, target: 150000, untargeted: 0 }, 40),    // no sales yet → 1,50,000
+    member('d', 'Divya', { achieved: null, target: 150000, untargeted: 0, outletsWithTarget: 6, outletsAtTarget: null }, 40),    // no sales yet → 1,50,000
     member('e', 'Esha', { achieved: 5000, target: null, untargeted: 0 }, null),     // no target
   ],
   filterOptions: { outletTypes: [], programs: [], kpis: KPIS },
@@ -74,10 +75,12 @@ describe('My Team — money line, sort, team totals', () => {
     stub(OVERVIEW);
     render(<TeamViewScreen />);
     const line = await screen.findByTestId('team-money-a');
-    expect(line).toHaveTextContent('₹1,20,000 of ₹4,00,000 · ₹2,80,000 to go');
+    expect(line).toHaveTextContent('₹1,20,000 of ₹4,00,000 sales · ₹2,80,000 to go');
+    // The counts behind the Total %, over the same KYC-approved outlets.
+    expect(screen.getByTestId('team-money-a-outlets')).toHaveTextContent('Total: 3 of 10 outlets at target');
     const bar = within(line).getByRole('progressbar');
     expect(bar).toHaveAttribute('aria-valuenow', '30');
-    expect(bar).toHaveAttribute('aria-label', 'Total: ₹1,20,000 of ₹4,00,000 · ₹2,80,000 to go');
+    expect(bar).toHaveAttribute('aria-label', 'Total: ₹1,20,000 of ₹4,00,000 sales · ₹2,80,000 to go');
   });
 
   it('TM-M2: a met target reads ✓ Achieved (no negative to-go), bar capped at 100', async () => {
@@ -97,6 +100,9 @@ describe('My Team — money line, sort, team totals', () => {
     const d = screen.getByTestId('team-money-d');
     expect(d).toHaveTextContent('No sales yet · target ₹1,50,000');
     expect(within(d).queryByRole('progressbar')).not.toBeInTheDocument();
+    expect(screen.getByTestId('team-money-d-outlets')).toHaveTextContent('Total: 6 outlets with a target');
+    // An older payload without counts → no outlets line (never "undefined of …").
+    expect(screen.queryByTestId('team-money-b-outlets')).not.toBeInTheDocument();
   });
 
   it('TM-M4: a non-INR money KPI uses its unit (SINGLE mode, selected KPI)', async () => {
@@ -121,8 +127,9 @@ describe('My Team — money line, sort, team totals', () => {
     stub(OVERVIEW);
     render(<TeamViewScreen />);
     const strip = await screen.findByTestId('team-total-strip');
-    expect(strip).toHaveTextContent('Team Total');
-    expect(screen.getByTestId('team-total')).toHaveTextContent('₹3,00,000 of ₹9,00,000 · ₹6,00,000 to go');
+    expect(strip).toHaveTextContent('Team Total · KYC-approved outlets');
+    expect(screen.getByTestId('team-total-outlets')).toHaveTextContent('9 of 25 outlets at target');
+    expect(screen.getByTestId('team-total')).toHaveTextContent('₹3,00,000 of ₹9,00,000 sales · ₹6,00,000 to go');
   });
 
   it('TM-M6: sort — default = server order; Most to go / Closest to target reorder the whole list', async () => {
@@ -144,7 +151,9 @@ describe('My Team — money line, sort, team totals', () => {
     const { unmount } = render(<TeamViewScreen />);
     const det = await screen.findByTestId('team-kpi-breakdown');
     expect(det).not.toHaveAttribute('open');
-    expect(screen.getByTestId('team-kpi-money-TOTAL')).toHaveTextContent('₹3,00,000 of ₹9,00,000 · ₹6,00,000 to go');
+    expect(det).toHaveTextContent('KYC-approved outlets');
+    expect(screen.getByTestId('team-kpi-money-TOTAL')).toHaveTextContent('9 of 25 outlets at target');
+    expect(screen.getByTestId('team-kpi-money-TOTAL')).toHaveTextContent('₹3,00,000 of ₹9,00,000 sales · ₹6,00,000 to go');
     expect(screen.getByTestId('team-kpi-total-LINES')).toHaveTextContent('42 Lines so far · no target set');
     unmount();
     stub({ ...OVERVIEW, member: { id: 'so-1', name: 'SO One', roleLabel: 'SO' } });
