@@ -16,6 +16,7 @@ import {
   parseByteRange,
 } from './help.constants';
 import { PROGRAM_TERMS_MAX_BYTES, PROGRAM_TERMS_TOKEN_TYP } from '../program-terms/program-terms.constants';
+import { programTermsDownloadName } from '../program-terms/program-terms.service';
 
 export type HelpMediaKind = 'video' | 'poster';
 
@@ -41,6 +42,8 @@ export interface HelpMediaTarget {
   /** Full object size. */
   size: number;
   range: { start: number; end: number } | null;
+  /** Programme T&C only: header-safe download name for `Content-Disposition: inline; filename="…"`. Help media: unset. */
+  fileName?: string;
 }
 
 export interface HelpMediaStream extends HelpMediaTarget {
@@ -152,9 +155,12 @@ export class HelpMediaService {
     if (typeof claims.sub !== 'string' || typeof claims.c !== 'string') throw deny();
     const doc = await this.prisma.programTermsDocument.findFirst({
       where: { id: claims.sub, clientId: claims.c },
-      select: { fileKey: true },
+      select: { fileKey: true, versionLabel: true },
     });
     if (!doc) throw deny();
+    const client = await this.prisma.client.findFirst({ where: { id: claims.c }, select: { branding: true } });
+    const displayName = (client?.branding as { displayName?: unknown } | null | undefined)?.displayName;
+    const fileName = programTermsDownloadName(typeof displayName === 'string' ? displayName : claims.c, doc.versionLabel);
     const meta = await this.storage.statObject(doc.fileKey);
     if (!meta || meta.size <= 0 || meta.size > PROGRAM_TERMS_MAX_BYTES) throw deny();
     const range = parseByteRange(rangeHeader, meta.size); // PDF viewers load progressively with ranges
@@ -165,6 +171,7 @@ export class HelpMediaService {
       size: meta.size,
       length: range ? range.end - range.start + 1 : meta.size,
       range,
+      fileName,
     };
   }
 

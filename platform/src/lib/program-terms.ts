@@ -8,7 +8,7 @@
                                         minted ON TAP through the normal client (which silently refreshes an expired
                                         session first). The signed URL needs no cookie, so it also opens in Safari from
                                         an iOS home-screen app; a plain `/api/*` link would show raw 401 JSON there.
-   The shown document's `id` is sent with the KYC consent so the record cites exactly what the page showed.
+   The offered document's `id` is sent with the KYC consent so the record cites exactly what the page offered.
    See platform/docs/plans/PROGRAM-TERMS.md.
 ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────── */
 
@@ -28,27 +28,38 @@ export function safeSignedTermsUrl(url: unknown): string | null {
   return typeof url === 'string' && url.startsWith('/api/help/media?token=') ? url : null;
 }
 
-export async function fetchProgramTerms(): Promise<ProgramTerms | null> {
+/**
+ * One read. `ok: false` = the read FAILED (network / 5xx / malformed) — callers keep what they had, so a weak signal
+ * never hides a shown link (which would make the consent omit the id → a false "terms were updated" 409). `ok: true`
+ * with `terms: null` is a REAL "no document".
+ */
+export async function fetchProgramTerms(): Promise<{ ok: true; terms: ProgramTerms | null } | { ok: false }> {
   try {
     const res = await api.get<{ terms: ProgramTerms | null }>('/api/program-terms');
-    const t = res.success ? res.data?.terms : null;
-    return t && typeof t.id === 'string' && t.id
-      ? { id: t.id, versionLabel: String(t.versionLabel ?? ''), uploadedAt: String(t.uploadedAt ?? '') }
-      : null;
+    if (!res.success || !res.data || !('terms' in res.data)) return { ok: false };
+    const t = res.data.terms;
+    if (t === null) return { ok: true, terms: null };
+    if (!t || typeof t.id !== 'string' || !t.id) return { ok: false };
+    return { ok: true, terms: { id: t.id, versionLabel: String(t.versionLabel ?? ''), uploadedAt: String(t.uploadedAt ?? '') } };
   } catch {
-    return null;
+    return { ok: false };
   }
 }
 
 /**
- * The signed-in user's programme T&C (null = none configured / not loaded / failed) + `reload`. Re-read when the tab
- * becomes visible again, so a newly uploaded version shows up (and its id is what the consent sends).
+ * The signed-in user's programme T&C (null = none configured / not loaded yet) + `loaded` (a read has SUCCEEDED at
+ * least once) + `reload`. Re-read when the tab becomes visible again; a failed read keeps the last known value.
  */
-export function useProgramTerms(): { terms: ProgramTerms | null; reload: () => void } {
+export function useProgramTerms(): { terms: ProgramTerms | null; loaded: boolean; reload: () => void } {
   const [terms, setTerms] = useState<ProgramTerms | null>(null);
+  const [loaded, setLoaded] = useState(false);
   const alive = useRef(true);
   const reload = useCallback(() => {
-    void fetchProgramTerms().then((t) => { if (alive.current) setTerms(t); });
+    void fetchProgramTerms().then((r) => {
+      if (!alive.current || !r.ok) return;
+      setTerms((prev) => (prev && r.terms && prev.id === r.terms.id && prev.versionLabel === r.terms.versionLabel ? prev : r.terms));
+      setLoaded(true);
+    });
   }, []);
   useEffect(() => {
     alive.current = true;
@@ -57,7 +68,7 @@ export function useProgramTerms(): { terms: ProgramTerms | null; reload: () => v
     document.addEventListener('visibilitychange', onVisible);
     return () => { alive.current = false; document.removeEventListener('visibilitychange', onVisible); };
   }, [reload]);
-  return { terms, reload };
+  return { terms, loaded, reload };
 }
 
 /**

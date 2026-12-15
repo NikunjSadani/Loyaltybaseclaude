@@ -8,7 +8,9 @@ import { cookieToken, requestAs } from '../helpers/write';
  *   1. Loads assigned outlets via GET /api/sales/outlets.
  *   2. Uploads documents to /api/kyc/documents (GCS-backed, requires real media).
  *   3. Submits via POST /api/kyc (body: partnerName, mobile, docs array, ...).
- *   4. Verifies outlet-owner OTP via POST /api/kyc/consent.
+ *   4. Verifies outlet-owner OTP via POST /api/kyc/consent. On a tenant WITH a programme T&C document the body
+ *      must also carry `programTermsId` = the id from GET /api/program-terms (else 409 "terms were updated"); a
+ *      future round-trip test must read it first. (This spec never posts the consent — see below.)
  *
  * Driving the full happy path in a headless test is impractical because:
  *   a) Step 2 requires real file input + a live GCS bucket, which is not available in CI.

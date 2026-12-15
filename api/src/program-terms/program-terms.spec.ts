@@ -18,7 +18,7 @@ import { ROLES_KEY } from '../common/decorators/roles.decorator';
 import { PERMISSION_KEY } from '../common/decorators/require-permission.decorator';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
 import { GifsyProgramTermsController, ProgramTermsController } from './program-terms.controller';
-import { assertDisplayedTermsCurrent, currentProgramTerms, programTermsConsentText, ProgramTermsService } from './program-terms.service';
+import { assertDisplayedTermsCurrent, currentProgramTerms, programTermsConsentText, programTermsDownloadName, ProgramTermsService } from './program-terms.service';
 import { checkVersionLabel, displayFileName, PROGRAM_TERMS_CHANGED_MESSAGE, PROGRAM_TERMS_MAX_BYTES } from './program-terms.constants';
 import { HelpMediaController } from '../help/help.controller';
 import { HelpMediaService } from '../help/help-media.service';
@@ -142,7 +142,14 @@ describe('helpers', () => {
   });
 
   it('programTermsConsentText cites label, id and hash', () => {
-    expect(programTermsConsentText(row({ sha256: 'ff' }))).toBe('Programme Terms & Conditions V2 (Deoleo T&C.pdf; document ptd-1; sha256 ff)');
+    expect(programTermsConsentText(row({ sha256: 'ff' }))).toBe('Programme Terms & Conditions V2 offered at consent (Deoleo T&C.pdf; document ptd-1; sha256 ff)');
+  });
+
+  it('programTermsDownloadName is "<Client> Terms <label>.pdf", ASCII and header-safe', () => {
+    expect(programTermsDownloadName('Deoleo', 'V2')).toBe('Deoleo Terms V2.pdf');
+    expect(programTermsDownloadName('Bajaj "Consumer"/Care', 'v1.0')).toBe('Bajaj Consumer Care Terms v1.0.pdf');
+    expect(programTermsDownloadName('Café\r\n', 'V3')).toBe('Caf Terms V3.pdf');
+    expect(programTermsDownloadName('', 'V1')).toBe('Programme Terms V1.pdf');
   });
 });
 
@@ -315,7 +322,9 @@ describe('GET /help/media?token=<programterms> (HTTP)', () => {
   beforeEach(async () => {
     d = makeDeps();
     d.prisma.programTermsDocument.findFirst.mockImplementation(async ({ where }: { where: { id?: string; clientId: string } }) =>
-      where.id === 'ptd-1' && where.clientId === 'deoleo' ? { fileKey: row().fileKey } : null);
+      where.id === 'ptd-1' && where.clientId === 'deoleo' ? { fileKey: row().fileKey, versionLabel: 'V2' } : null);
+    d.prisma.client.findFirst.mockImplementation(async ({ where }: { where: { id: string } }) =>
+      where.id === 'deoleo' ? { id: 'deoleo', branding: { displayName: 'Deoleo' } } : null);
     d.storage.statObject.mockResolvedValue({ size: PDF.length, contentType: 'application/octet-stream' });
     d.storage.openReadStream.mockImplementation((_k: string, r?: { start: number; end: number }) =>
       Readable.from([r ? PDF.subarray(r.start, r.end + 1) : PDF]));
@@ -343,7 +352,8 @@ describe('GET /help/media?token=<programterms> (HTTP)', () => {
     const res = await get(decodeURIComponent(minted.url.split('token=')[1]));
     expect(res.status).toBe(200);
     expect(res.headers['content-type']).toMatch(/^application\/pdf/);
-    expect(res.headers['content-disposition']).toBe('inline');
+    // a real file name (not "media") when saved from the viewer; client display name from branding, else the slug
+    expect(res.headers['content-disposition']).toBe('inline; filename="Deoleo Terms V2.pdf"');
     expect(res.headers['cache-control']).toBe('private, no-store');
     expect(res.headers['x-content-type-options']).toBe('nosniff');
     expect((res.body as Buffer).equals(PDF)).toBe(true);

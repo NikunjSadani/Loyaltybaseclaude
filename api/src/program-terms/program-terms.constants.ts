@@ -21,7 +21,7 @@ export const PROGRAM_TERMS_TOKEN_TYP = 'programterms';
 /** Long enough for a PDF viewer's follow-up range requests while reading; short enough to be useless if leaked. */
 export const PROGRAM_TERMS_TOKEN_TTL_SEC = 15 * 60;
 
-/** Refusal when the document the page showed is not the tenant's current one (the OTP is NOT consumed). */
+/** Refusal when the document the page offered is not the tenant's current one (the OTP is NOT consumed). */
 export const PROGRAM_TERMS_CHANGED_MESSAGE = 'The programme terms were updated — please reopen the terms, then verify again.';
 
 /** AuditLog.entityType for every upload. */

@@ -375,7 +375,7 @@ export class ConsentKycDto {
   otp!: string;
 
   /**
-   * Programme T&C (2026-12-14): id of the terms document the page SHOWED with the consent checkbox; absent/null when
+   * Programme T&C (2026-12-14): id of the terms document the page OFFERED with the consent checkbox; absent/null when
    * no link was shown. Must equal the tenant's current document (else 409, OTP not consumed).
    */
   @IsOptional()

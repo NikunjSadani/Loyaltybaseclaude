@@ -54,8 +54,8 @@ export async function currentProgramTerms(prisma: TermsReader, clientId: string 
 }
 
 /**
- * KYC consent gate: the document the page SHOWED (`displayedId`, null/undefined = no link was shown) must be the
- * tenant's CURRENT one. Mismatch (incl. a document exists but the page showed none, or the page showed one that has
+ * KYC consent gate: the document the page OFFERED (`displayedId`, null/undefined = no link was offered) must be the
+ * tenant's CURRENT one. Mismatch (incl. a document exists but the page offered none, or the page offered one that has
  * since been replaced) → 409 with a plain message; the caller runs this BEFORE claiming the OTP, so it is not
  * consumed. No document + nothing shown → passes (legacy path, unchanged).
  */
@@ -64,9 +64,19 @@ export function assertDisplayedTermsCurrent(current: Pick<ProgramTermsDocument, 
   if ((current?.id ?? null) !== shown) throw new ConflictException(PROGRAM_TERMS_CHANGED_MESSAGE);
 }
 
-/** Consent evidence text for a KYC consent given while `terms` was the current document. */
+/**
+ * Consent evidence text. Wording is deliberately "offered": the server can prove which document was CURRENT and
+ * OFFERED on the consent page (the page sent its id and it matched), not that the owner opened or read it.
+ */
 export function programTermsConsentText(terms: Pick<ProgramTermsDocument, 'id' | 'versionLabel' | 'originalName' | 'sha256'>): string {
-  return `Programme Terms & Conditions ${terms.versionLabel} (${terms.originalName}; document ${terms.id}; sha256 ${terms.sha256})`;
+  return `Programme Terms & Conditions ${terms.versionLabel} offered at consent (${terms.originalName}; document ${terms.id}; sha256 ${terms.sha256})`;
+}
+
+/** Header-safe download name for the terms PDF: "<Client> Terms <label>.pdf" (ASCII, no quotes / slashes). */
+export function programTermsDownloadName(clientName: string, versionLabel: string): string {
+  const clean = (v: string) => v.replace(/[^\x20-\x7E]/g, '').replace(/["\\/:*?<>|;]/g, ' ').replace(/\s+/g, ' ').trim();
+  const name = clean(`${clean(clientName) || 'Programme'} Terms ${clean(versionLabel)}`).slice(0, 100);
+  return `${name || 'Terms'}.pdf`;
 }
 
 /** Console projection of one stored version. */
@@ -84,7 +94,7 @@ export interface ProgramTermsAdminView {
 
 /** Member projection — what the KYC page / partner profile need to render the link. */
 export interface ProgramTermsMemberView {
-  /** Sent back with the KYC consent so the record cites exactly the document shown. */
+  /** Sent back with the KYC consent so the record cites exactly the document offered. */
   id: string;
   versionLabel: string;
   uploadedAt: Date;

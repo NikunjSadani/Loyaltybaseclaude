@@ -47,13 +47,15 @@ const SUBMISSION = { success: true, data: { submission: {
 } } };
 
 const consentBodies: Array<Record<string, unknown>> = [];
+/** When set, overrides the /api/program-terms reply (later re-reads). */
+let termsReply: (() => Promise<unknown>) | null = null;
 let consentReply: () => Promise<unknown> = () => ok({ success: true, data: { verified: true } });
 const ok = (body: unknown) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
 
 function install(terms: unknown, mint: () => Promise<unknown> = () => ok({ success: true, data: { url: '/api/help/media?token=SIGNED', id: 'ptd-1', versionLabel: 'V2' } })) {
   const fetchMock = vi.fn((url: string, opts?: RequestInit) => {
     const u = String(url);
-    if (u === '/api/program-terms') return ok({ success: true, data: { terms } });
+    if (u === '/api/program-terms') return termsReply ? termsReply() : ok({ success: true, data: { terms } });
     if (u === '/api/program-terms/view-url' && opts?.method === 'POST') return mint();
     if (u === '/api/kyc' && opts?.method === 'POST') return ok({ success: true, data: { submissionId: 'S1' } });
     if (u === '/api/kyc/consent') {
@@ -98,6 +100,7 @@ beforeEach(() => {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   HTMLCanvasElement.prototype.toDataURL = vi.fn(() => 'data:image/png;base64,SIG') as any;
   consentBodies.length = 0;
+  termsReply = null;
   consentReply = () => ok({ success: true, data: { verified: true } });
   // jsdom has no navigation: swallow anchor default actions so a link click stays a pure event test.
   document.addEventListener('click', preventNav);
@@ -143,7 +146,7 @@ describe('KYC consent — programme T&C', { timeout: 60_000 }, () => {
     expect(label.textContent).toBe(`I agree to the ${TERMS_TEXT}`);
     expect(box.querySelectorAll('a, button, input, [tabindex]:not([role="checkbox"])')).toHaveLength(0);
     expect(box.contains(open)).toBe(false);
-    expect(open).toHaveTextContent('Read the Terms & Conditions (PDF)');
+    expect(open).toHaveTextContent('Read the Terms & Conditions V2 (PDF)');
 
     const w = fakeWindow();
     const openSpy = vi.spyOn(window, 'open').mockReturnValue(w as unknown as Window);
@@ -216,14 +219,64 @@ describe('KYC consent — programme T&C', { timeout: 60_000 }, () => {
     expect(consentBodies[0]).toEqual({ submissionId: 'S1', mobile: '7766554433', otp: '123456' });
   });
 
-  it('PT-6: server 409 "terms were updated" → message shown and the terms are re-read', async () => {
-    const fetchMock = install(DOC);
-    consentReply = () => Promise.resolve({ ok: false, status: 409, json: () => Promise.resolve({ success: false, error: 'The programme terms were updated — please reopen the terms, then verify again.' }) });
+  const DOC3 = { id: 'ptd-3', versionLabel: 'V3', uploadedAt: '2026-12-15T10:00:00.000Z' };
+  const becomeVisible = () => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+  };
+
+  it('PT-6: server 409 → box unticked, re-agree block on the OTP screen gates Verify; after re-agreeing the NEW id is sent', async () => {
+    install(DOC);
+    let calls = 0;
+    consentReply = () => (++calls === 1
+      ? Promise.resolve({ ok: false, status: 409, json: () => Promise.resolve({ success: false, error: 'The programme terms were updated — please reopen the terms, then verify again.' }) })
+      : ok({ success: true, data: { verified: true } }));
     const box = await walkToConsent();
     await screen.findByTestId('consent-terms-open', {}, LOAD);
-    const before = fetchMock.mock.calls.filter((c) => String(c[0]) === '/api/program-terms').length;
+    termsReply = () => ok({ success: true, data: { terms: DOC3 } }); // the re-read after the 409 finds V3
     await signSubmitAndVerify(box);
-    expect(await screen.findByText(/programme terms were updated/i, {}, LOAD)).toBeInTheDocument();
-    await waitFor(() => expect(fetchMock.mock.calls.filter((c) => String(c[0]) === '/api/program-terms').length).toBeGreaterThan(before));
+    expect(await screen.findByText(/please reopen the terms, then verify again/i, {}, LOAD)).toBeInTheDocument();
+    const block = await screen.findByTestId('otp-terms-reagree', {}, LOAD);
+    await waitFor(() => expect(block).toHaveTextContent('The programme terms were updated to V3 — please open and agree again.'));
+    expect(block).toHaveTextContent('Read the Terms & Conditions V3 (PDF)');
+    const verify = screen.getByRole('button', { name: 'Verify' });
+    expect(verify).toBeDisabled(); // the same OTP cannot pass without agreeing again
+    fireEvent.click(screen.getByTestId('otp-terms-agree'));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Verify' })).not.toBeDisabled());
+    expect(screen.queryByTestId('otp-terms-reagree')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
+    await waitFor(() => expect(consentBodies).toHaveLength(2), LOAD);
+    expect(consentBodies[1].programTermsId).toBe('ptd-3');
+  });
+
+  it('PT-7: a re-read (tab visible again) that finds a NEW document unticks the box and says so, with the label', async () => {
+    install(DOC);
+    const box = await walkToConsent();
+    await screen.findByTestId('consent-terms-open', {}, LOAD);
+    fireEvent.click(box);
+    expect(box).toHaveAttribute('aria-checked', 'true');
+    termsReply = () => ok({ success: true, data: { terms: DOC3 } });
+    becomeVisible();
+    await waitFor(() => expect(box).toHaveAttribute('aria-checked', 'false'));
+    expect(screen.getByTestId('consent-terms-notice')).toHaveTextContent('The programme terms were updated to V3 — please open and agree again.');
+    expect(screen.getByTestId('consent-terms-open')).toHaveTextContent('Read the Terms & Conditions V3 (PDF)');
+    fireEvent.click(box); // re-agreeing clears the notice
+    expect(box).toHaveAttribute('aria-checked', 'true');
+    expect(screen.queryByTestId('consent-terms-notice')).toBeNull();
+  });
+
+  it('PT-8: a FAILED re-read keeps the link and the tick (no false "updated" loop on weak signal)', async () => {
+    install(DOC);
+    const box = await walkToConsent();
+    await screen.findByTestId('consent-terms-open', {}, LOAD);
+    fireEvent.click(box);
+    termsReply = () => Promise.reject(new Error('offline'));
+    becomeVisible();
+    termsReply = () => Promise.resolve({ ok: false, status: 503, json: () => Promise.resolve({ success: false, error: 'down' }) });
+    becomeVisible();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.getByTestId('consent-terms-open')).toHaveTextContent('Read the Terms & Conditions V2 (PDF)');
+    expect(box).toHaveAttribute('aria-checked', 'true');
+    expect(screen.queryByTestId('consent-terms-notice')).toBeNull();
   });
 });
