@@ -48,7 +48,8 @@ import {
   teamSortOptions,
   parseTeamSort,
   anyMemberHasTarget,
-  excludedTargetText,
+  excludedNote,
+  excludedFromMoney,
   SALES_TARGET_POPULATION,
   type TeamSort,
   type TeamMoney,
@@ -178,7 +179,7 @@ export function MoneyLine({
 }) {
   if (!money) return null;
   const text = size === 'strip' ? 'text-xs' : 'text-[11px]';
-  const excluded = excludedTargetText(money, kpi);
+  const excluded = excludedNote(excludedFromMoney(money), kpi);
   const excludedLine = excluded && (
     <p className="text-[10px] text-amber-700 leading-tight mt-0.5" data-testid={`${testId}-excluded`}>{excluded}</p>
   );
@@ -244,12 +245,14 @@ export function MoneyLine({
  * exist on outlets that aren't KYC-approved + active (those are stated instead). Nothing at all → nothing.
  */
 function NoTargetLine({ money, kpi, testId }: { money: TeamMoney; kpi: MoneyKpi; testId: string }) {
-  const excluded = excludedTargetText(money, kpi);
+  const excluded = excludedNote(excludedFromMoney(money), kpi);
   const soFar = money.achieved !== null ? fmtSoFar(money.achieved, moneyUnit(kpi)) : null;
   if (!soFar && !excluded) return null;
+  // "no target set" only when NO target exists anywhere — never while targets sit on excluded outlets.
+  const targetsExcluded = (money.excludedOutlets ?? 0) > 0;
   return (
     <div className="mt-0.5" data-testid={`${testId}-no-target`}>
-      {soFar && <p className="text-[11px] text-gray-700">{soFar}{excluded ? '' : ' · no target set'}</p>}
+      {soFar && <p className="text-[11px] text-gray-700">{soFar}{targetsExcluded ? '' : ' · no target set'}</p>}
       {excluded && <p className="text-[10px] text-amber-700 leading-tight mt-0.5" data-testid={`${testId}-excluded`}>{excluded}</p>}
     </div>
   );
@@ -392,7 +395,8 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
         .filter((k) => k.code !== 'VISIBILITY')
         .map((k) => ({ k, v: data.summary.kpiValues![k.code] }))
         .filter((x): x is { k: typeof x.k; v: TeamMoney } =>
-          !!x.v && ((x.v.target ?? 0) > 0 || x.v.achieved !== null || (x.v.excludedOutlets ?? 0) > 0))
+          !!x.v && ((x.v.target ?? 0) > 0 || x.v.achieved !== null
+            || (x.v.excludedOutlets ?? 0) > 0 || (x.v.excludedSalesOutlets ?? 0) > 0))
     : [];
 
   const memberHref = (m: { id: string; teamSize: number }) =>
@@ -461,7 +465,7 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
           (never a sum of the member rows, which can overlap). No target → a neutral "so far" figure, a note
           about excluded targets, or nothing. */}
       {data && moneyKpi && teamTotal && (teamTotal.target !== null && teamTotal.target > 0
-        || teamTotal.achieved !== null || (teamTotal.excludedOutlets ?? 0) > 0) && (
+        || teamTotal.achieved !== null || (teamTotal.excludedOutlets ?? 0) > 0 || (teamTotal.excludedSalesOutlets ?? 0) > 0) && (
         <div className="bg-white rounded-xl border border-gray-100 px-3 py-2.5" data-testid="team-total-strip">
           <p className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">Team {moneyKpi.label} · {SALES_TARGET_POPULATION}</p>
           {teamTotal.target !== null && teamTotal.target > 0

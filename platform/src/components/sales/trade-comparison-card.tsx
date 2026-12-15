@@ -23,7 +23,7 @@ import { fetchTradeComparison, type TradeComparisonResult, type TradeComparisonB
 import { fetchTeamView } from '@/lib/sales-team';
 import { swr, peekCached, DASHBOARD_REUSE_MS, DASH_PREFIX } from '@/lib/session-cache';
 import { fmtAchievedWithUnit, formatTargetPair, hasDisplayedAmount } from '@/lib/target-display';
-import { excludedTargetText, SALES_TARGET_POPULATION } from '@/lib/sales-team';
+import { excludedNote, excludedFromMoney, SALES_TARGET_POPULATION, SALES_TARGET_POPULATION_TREND_NOTE } from '@/lib/sales-team';
 import { BreakableFigure, FIGURE_CELL_CLASS } from '@/components/ui/breakable-figure';
 
 interface MemberOption { id: string; name: string; roleLabel: string }
@@ -183,7 +183,9 @@ export function TradeComparisonCard({ outletType }: { outletType: string }) {
         </div>
 
         {/* Population (owner 2026-12-15): every figure below counts the SAME outlets as My Team. */}
-        <p className="text-[11px] text-gray-400 mt-1" data-testid="trade-population">{SALES_TARGET_POPULATION}</p>
+        <p className="text-[11px] text-gray-400 mt-1" data-testid="trade-population" title={SALES_TARGET_POPULATION_TREND_NOTE}>
+          {SALES_TARGET_POPULATION} · {SALES_TARGET_POPULATION_TREND_NOTE}
+        </p>
 
         {/* Program + team-member filters */}
         <div className="flex items-center gap-1.5 mt-2 overflow-x-auto" style={{ scrollbarWidth: 'none' }}>
@@ -278,9 +280,9 @@ export function TradeComparisonCard({ outletType }: { outletType: string }) {
         {/* Targets the population leaves out — stated for this month, never silently dropped (also when the
             card has nothing else to show). */}
         {!loading && !error && data && (() => {
-          const note = excludedTargetText(data.buckets.current, { unit: data.kpiUnit });
+          const note = excludedNote(excludedFromMoney(data.buckets.current), { unit: data.kpiUnit, rollup: data.kpiRollup });
           return note ? (
-            <p className="text-[10px] text-amber-700 leading-tight mt-2" data-testid="trade-excluded">This month: {note}</p>
+            <p className="text-[10px] text-amber-700 leading-tight mt-2" data-testid="trade-excluded">This month · {note}</p>
           ) : null;
         })()}
       </CardContent>

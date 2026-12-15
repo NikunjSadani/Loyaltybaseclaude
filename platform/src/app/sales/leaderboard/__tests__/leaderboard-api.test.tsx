@@ -81,6 +81,8 @@ describe('Sales Leaderboard — API wiring (dynamic tabs)', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(resolve(mk(0.9))));
     const { unmount } = render(<SalesLeaderboardPage />);
     expect(await screen.findByText('+0.9% to reach #1')).toBeInTheDocument();
+    // Owner 2026-12-15: the Ranks screen states its population (same rule as every sales target view).
+    expect(screen.getByTestId('leaderboard-population')).toHaveTextContent('Ranked on KYC-approved, active outlets');
     unmount();
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(resolve(mk(null))));
     render(<SalesLeaderboardPage />);

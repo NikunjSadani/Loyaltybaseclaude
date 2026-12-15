@@ -302,10 +302,10 @@ describe('SalesService — APPLIES-TO scope', () => {
     it('trade-comparison: monthly sale / target / target-met exclude the out-of-scope outlet', async () => {
       primeTeam(legacy);
       const res: any = await service.getTradeComparison(caller, {});
-      expect(res.buckets.current).toEqual({ monthlySale: 100, monthlySaleUntargeted: 0, monthlyTarget: 100, targetMet: { achieved: 1, withTarget: 1, pct: 100 }, excludedTarget: 0, excludedOutlets: 0 });
+      expect(res.buckets.current).toEqual({ monthlySale: 100, monthlySaleUntargeted: 0, monthlyTarget: 100, targetMet: { achieved: 1, withTarget: 1, pct: 100 }, excludedTarget: 0, excludedOutlets: 0, excludedSales: 0, excludedSalesOutlets: 0, excludedReasons: {} });
       primeTeam(open);
       const un: any = await service.getTradeComparison(caller, {});
-      expect(un.buckets.current).toEqual({ monthlySale: 100, monthlySaleUntargeted: 0, monthlyTarget: 200, targetMet: { achieved: 1, withTarget: 2, pct: 50 }, excludedTarget: 0, excludedOutlets: 0 });
+      expect(un.buckets.current).toEqual({ monthlySale: 100, monthlySaleUntargeted: 0, monthlyTarget: 200, targetMet: { achieved: 1, withTarget: 2, pct: 50 }, excludedTarget: 0, excludedOutlets: 0, excludedSales: 0, excludedSalesOutlets: 0, excludedReasons: {} });
     });
 
     function primeHero(kpis: unknown[]) {
@@ -346,8 +346,8 @@ describe('SalesService — APPLIES-TO scope', () => {
       mockPrisma.salesHierarchyLevel.findFirst.mockResolvedValue(null);
       mockPrisma.salesHierarchyLevel.findMany.mockResolvedValue([]);
       mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
-        { salesUserId: 'me', outlet: { outletCode: 'O1', isActive: true, programName: 'RLP', programCategory: null, outletType: { code: 'SSS' } } },
-        { salesUserId: 'me', outlet: { outletCode: 'O2', isActive: true, programName: 'BSC', programCategory: null, outletType: { code: 'SSS' } } },
+        { salesUserId: 'me', outlet: { outletCode: 'O1', isActive: true, partner: { clientId: 'bajaj', kycSubmissions: [{ status: 'APPROVED' }] }, programName: 'RLP', programCategory: null, outletType: { code: 'SSS' } } },
+        { salesUserId: 'me', outlet: { outletCode: 'O2', isActive: true, partner: { clientId: 'bajaj', kycSubmissions: [{ status: 'APPROVED' }] }, programName: 'BSC', programCategory: null, outletType: { code: 'SSS' } } },
       ]);
       mockPrisma.kpiDef.findMany.mockResolvedValue([{ code: 'P', isPrimary: true, ...unscoped, ...primary }]);
       // O1: 50/100; O2 (stale): 100/100.

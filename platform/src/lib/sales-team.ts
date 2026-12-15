@@ -11,25 +11,62 @@
  */
 
 import { api, type ApiResponse } from '@/lib/api-client';
-import { isTargetMet, fmtTargetWithUnit } from '@/lib/target-display';
+import { isTargetMet, fmtTargetWithUnit, fmtAchievedWithUnit } from '@/lib/target-display';
 
 /** The population every sales target-vs-achievement surface counts (owner 2026-12-15) — shown on each card. */
 export const SALES_TARGET_POPULATION = 'KYC-approved, active outlets';
 
+/** Trend-type views add this: history is recomputed with each outlet's CURRENT status (owner may revisit). */
+export const SALES_TARGET_POPULATION_TREND_NOTE = "based on each outlet's current KYC/active status";
+
+/** What a population leaves out, for one KPI (all optional so older payloads read as "nothing excluded"). */
+export interface ExcludedInfo {
+  /** Σ target (> 0) on excluded outlets — for an OUTLET_COUNT KPI, the outlet count. */
+  target?: number;
+  /** Outlets with a target. */
+  outlets?: number;
+  /** Σ non-zero sales (negative = net returns) on excluded outlets — amount KPIs only. */
+  sales?: number;
+  salesOutlets?: number;
+  /** { reason: outlet count } — "KYC not approved", "owner account inactive", "outlet inactive", … */
+  reasons?: Record<string, number>;
+}
+
+/** Adapter: the team-view / trade-comparison `excluded*` fields → ExcludedInfo. */
+export function excludedFromMoney(m: {
+  excludedTarget?: number; excludedOutlets?: number; excludedSales?: number; excludedSalesOutlets?: number;
+  excludedReasons?: Record<string, number>;
+} | null | undefined): ExcludedInfo {
+  return {
+    target: m?.excludedTarget, outlets: m?.excludedOutlets, sales: m?.excludedSales,
+    salesOutlets: m?.excludedSalesOutlets, reasons: m?.excludedReasons,
+  };
+}
+
 /**
- * "₹50,000 target on 2 outlets that aren't KYC-approved and active isn't counted" — the one wording for a target the
- * population leaves out (My Team, the Target Achievement card, the RLP vs BSC card). OUTLET_COUNT KPIs → outlets only.
- * Nothing excluded → null. Never a silent drop.
+ * ONE compact line for what the "KYC-approved, active outlets" population leaves out (owner 2026-12-15 — never a
+ * silent drop of a target OR of sales), grouped by reason with counts (never per outlet):
+ *   "Not counted: ₹50,000 target + ₹500 sales at 3 outlets — KYC not approved (2), outlet inactive (1)"
+ *   OUTLET_COUNT KPI → "Not counted: 3 outlets with a target — KYC not approved (3)"
+ * Generic fallback reason when the payload has none: "not KYC-approved and active". Nothing excluded → null.
  */
-export function excludedTargetText(
-  money: { excludedTarget?: number; excludedOutlets?: number } | null | undefined,
-  kpi: { unit?: string | null; rollup?: string },
-): string | null {
-  const n = money?.excludedOutlets ?? 0;
-  if (!money || !(n > 0)) return null;
-  const where = `${n} ${n === 1 ? "outlet that isn't" : "outlets that aren't"} KYC-approved and active`;
-  if (kpi.rollup === 'OUTLET_COUNT') return `${where} ${n === 1 ? "isn't" : "aren't"} counted`;
-  return `${fmtTargetWithUnit(money.excludedTarget ?? 0, kpi.unit)} target on ${where} isn't counted`;
+export function excludedNote(ex: ExcludedInfo | null | undefined, kpi: { unit?: string | null; rollup?: string | null }): string | null {
+  if (!ex) return null;
+  const isCount = kpi.rollup === 'OUTLET_COUNT';
+  const tgtOutlets = ex.outlets ?? 0;
+  const hasTarget = tgtOutlets > 0 && (ex.target ?? 0) > 0;
+  const hasSales = !isCount && (ex.salesOutlets ?? 0) > 0 && (ex.sales ?? 0) !== 0
+    && fmtAchievedWithUnit(ex.sales ?? 0, kpi.unit) !== fmtAchievedWithUnit(0, kpi.unit);
+  if (!hasTarget && !hasSales) return null;
+  const reasons = Object.entries(ex.reasons ?? {}).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const total = reasons.reduce((s, [, n]) => s + n, 0) || Math.max(tgtOutlets, ex.salesOutlets ?? 0);
+  const why = reasons.length ? reasons.map(([r, n]) => `${r} (${n})`).join(', ') : 'not KYC-approved and active';
+  const outletsWord = (n: number) => `${n} ${n === 1 ? 'outlet' : 'outlets'}`;
+  if (isCount) return `Not counted: ${outletsWord(tgtOutlets)} with a target — ${why}`;
+  const parts: string[] = [];
+  if (hasTarget) parts.push(`${fmtTargetWithUnit(ex.target ?? 0, kpi.unit)} target`);
+  if (hasSales) parts.push(`${fmtAchievedWithUnit(ex.sales ?? 0, kpi.unit)} sales`);
+  return `Not counted: ${parts.join(' + ')} at ${outletsWord(total)} — ${why}`;
 }
 
 /** Sentinel KPI value selecting the all-KPI OVERVIEW mode (the default). */
@@ -71,6 +108,10 @@ export interface TeamMoney {
   /** Target (₹ / units; outlet count for OUTLET_COUNT) on outlets that aren't KYC-approved + active. */
   excludedTarget?: number;
   excludedOutlets?: number;
+  /** Non-zero sales at those outlets (amount KPIs) + the per-reason outlet counts. */
+  excludedSales?: number;
+  excludedSalesOutlets?: number;
+  excludedReasons?: Record<string, number>;
 }
 
 /** The KPI the money line + team-total strip describe: OVERVIEW → the primary ("Total"); SINGLE → the selected KPI. */

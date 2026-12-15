@@ -3,6 +3,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { Trophy, Medal, TrendingUp, TrendingDown, Minus, Users, MapPin } from 'lucide-react';
 import { Spinner } from '@/components/ui/spinner';
+import { SALES_TARGET_POPULATION } from '@/lib/sales-team';
 
 /* ─── Types ──────────────────────────────────────────────────────────────────── */
 
@@ -130,6 +131,8 @@ export default function SalesLeaderboardPage() {
           {scopeName} peers · {myEntry?.name ?? ''}
           {loading && <span className="ml-2 text-gray-300">loading…</span>}
         </p>
+        {/* Owner 2026-12-15: ranks count the SAME outlets as every other sales target view. */}
+        <p className="text-[11px] text-gray-400 mt-0.5" data-testid="leaderboard-population">Ranked on {SALES_TARGET_POPULATION}</p>
       </div>
 
       {/* ── Scope filter pills (dynamic: caller's reporting chain, 1–3 tabs) ── */}

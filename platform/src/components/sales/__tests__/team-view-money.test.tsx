@@ -36,7 +36,7 @@ const KPIS = [
   { code: 'TOTAL', label: 'Total', unit: 'INR', rollup: 'SUM' as const },
   { code: 'LINES', label: 'Lines', unit: 'Lines', rollup: 'SUM' as const },
 ];
-const money = (achieved: number | null, target: number | null, extra: Record<string, number | null> = {}) =>
+const money = (achieved: number | null, target: number | null, extra: Record<string, unknown> = {}) =>
   ({ achieved, target, untargeted: 0, outletsWithTarget: 0, outletsAtTarget: 0, excludedTarget: 0, excludedOutlets: 0, ...extra });
 const member = (id: string, name: string, total: unknown, score: number | null) => ({
   id, name, roleLabel: 'ISR', employeeCode: id.toUpperCase(), mobile: '', teamSize: 0,
@@ -64,7 +64,8 @@ const OVERVIEW = {
     member('c', 'Chetan', money(210000, 200000, { outletsWithTarget: 4, outletsAtTarget: 4 }), 30), // fully met
     member('f', 'Farah', money(110000, 100000, { outletsWithTarget: 5, outletsAtTarget: 3 }), 35),  // ₹ met, 2 outlets short
     member('d', 'Divya', money(null, 150000, { outletsWithTarget: 6, outletsAtTarget: null }), 40), // no sales yet
-    member('e', 'Esha', money(5000, null, { excludedTarget: 50000, excludedOutlets: 2 }), null),    // no counted target
+    member('e', 'Esha', money(5000, null, { excludedTarget: 50000, excludedOutlets: 2, excludedSales: 500, excludedSalesOutlets: 1,
+      excludedReasons: { 'outlet inactive': 1, 'KYC not approved': 1 } } as never), null),                // no counted target
   ],
   filterOptions: { outletTypes: [], programs: [], kpis: KPIS },
 };
@@ -111,7 +112,8 @@ describe('My Team — money line, sort, team totals', () => {
     expect(within(d).queryByRole('progressbar')).not.toBeInTheDocument();
     expect(screen.getByTestId('team-money-d-outlets')).toHaveTextContent('Total: 6 outlets with a target');
     const e = screen.getByTestId('team-money-e');
-    expect(e).toHaveTextContent("₹50,000 target on 2 outlets that aren't KYC-approved and active isn't counted");
+    // Target AND sales at excluded outlets, one compact line, grouped by reason (never per outlet).
+    expect(e).toHaveTextContent('Not counted: ₹50,000 target + ₹500 sales at 2 outlets — KYC not approved (1), outlet inactive (1)');
     expect(e).not.toHaveTextContent('no target set');
     expect(within(e).queryByRole('progressbar')).not.toBeInTheDocument();
   });
@@ -172,7 +174,7 @@ describe('My Team — money line, sort, team totals', () => {
     expect(line).toHaveTextContent('3 of 10 outlets · 7 outlets to go');
     expect(line).not.toHaveTextContent('₹');
     expect(line).not.toHaveTextContent('sales');
-    expect(screen.getByTestId('team-total-excluded')).toHaveTextContent("2 outlets that aren't KYC-approved and active aren't counted");
+    expect(screen.getByTestId('team-total-excluded')).toHaveTextContent('Not counted: 2 outlets with a target — not KYC-approved and active');
   });
 
   it('TM-M5: the team-total strip — server total, population label, outlets line, "counts once" hint', async () => {
@@ -288,7 +290,16 @@ describe('My Team — money line, sort, team totals', () => {
     const nt = await screen.findByTestId('team-total-no-target');
     expect(nt).toHaveTextContent('₹5,000 so far');
     expect(nt).not.toHaveTextContent('no target set');
-    expect(nt).toHaveTextContent("₹70,000 target on 3 outlets that aren't KYC-approved and active isn't counted");
+    expect(nt).toHaveTextContent('Not counted: ₹70,000 target at 3 outlets — not KYC-approved and active');
+  });
+
+  it('sales-only at excluded outlets (no excluded target) are stated too — and "no target set" stays true', async () => {
+    stub({ ...OVERVIEW, summary: { ...OVERVIEW.summary, total: money(5000, null, {
+      excludedSales: 800, excludedSalesOutlets: 1, excludedReasons: { 'owner account inactive': 1 } } as never) } });
+    render(<TeamViewScreen />);
+    const nt = await screen.findByTestId('team-total-no-target');
+    expect(nt).toHaveTextContent('₹5,000 so far · no target set');
+    expect(nt).toHaveTextContent('Not counted: ₹800 sales at 1 outlet — owner account inactive (1)');
   });
 });
 

@@ -218,7 +218,7 @@ describe('SalesService — achievement-only KPIs hidden on sales surfaces', () =
       mockPrisma.salesHierarchyLevel.findFirst.mockResolvedValue(null);
       mockPrisma.salesHierarchyLevel.findMany.mockResolvedValue([]);
       mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
-        { salesUserId: 'me', outlet: { outletCode: 'O1', isActive: true, programName: 'RLP', programCategory: null, outletType: { code: 'SSS' } } },
+        { salesUserId: 'me', outlet: { outletCode: 'O1', isActive: true, partner: { clientId: 'bajaj', kycSubmissions: [{ status: 'APPROVED' }] }, programName: 'RLP', programCategory: null, outletType: { code: 'SSS' } } },
       ]);
       mockPrisma.kpiDef.findMany.mockResolvedValue(kpis);
       // 'A CASES' sorts first by code: as an unflagged fallback it would score 9/9 = 100%; SALES scores 50/100.

@@ -17,6 +17,9 @@ export interface TargetTrendResult {
   unit: string;
   rollup: 'SUM' | 'OUTLET_COUNT';
   trend: TargetTrendPoint[];
+  /** Aggregate view (2026-12-15, optional): outlets counted, and this month's targets/sales left out (with reasons). */
+  outletCount?: number;
+  excluded?: { target?: number; outlets?: number; sales?: number; salesOutlets?: number; reasons?: Record<string, number> };
 }
 
 /**
