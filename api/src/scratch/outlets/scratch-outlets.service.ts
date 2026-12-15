@@ -43,6 +43,7 @@ import {
 } from '../tds/scratch-tds-carry-over';
 import { newBlankIdOutletKey, outletKeysFor, possibleDuplicates } from './outlet-mapping';
 import { fillOutletKeys } from './outlet-keys';
+import { NO_ID_TWIN_UPLOAD_WARNING, scratchOneRedemptionPerOutletOn } from '../redeem/one-redemption-per-outlet';
 import { coversWholeTenant, isBlankIdOutlet, mayRedeemOutlet, OUTLET_MAPPED_TO_ANOTHER_ISR_MESSAGE, outletMappingEnabled, outletTextKey } from './outlet-mapping';
 import {
   buildScratchOutletTemplate,
@@ -297,6 +298,7 @@ export class ScratchOutletsService {
     const cls = classifyScratchOutletRows({ rows, existingByKey, portalByKey, mobileHolders, mapping, ...extra });
     await this.warnStaffMobiles(db, clientId, cls);
     if (mapping) await this.warnTdsMoves(db, clientId, cls);
+    if (mapping) await this.warnRedeemedNoIdTwins(db, clientId, campaignId, cls);
     return cls;
   }
 
@@ -352,6 +354,33 @@ export class ScratchOutletsService {
         `${t.rows} 194R ${t.rows === 1 ? 'row' : 'rows'} (₹${(Number(t.amountPaise) / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 })}) recorded for this new outlet in Off-portal payments will move to Outlet ID ${r.outletCode}. This financial year's rows take the PAN of a portal outlet with that ID; earlier years keep theirs.`,
       );
     }
+  }
+
+  /**
+   * "One redemption per outlet per campaign" ON (owner 2026-12-15; no-ID outlets exist only with the mapping switch):
+   * a row WITHOUT a "New outlet ref" whose name + beat (canonical keys) are exactly those of a rep-added NO-ID outlet
+   * that already has cards in this campaign is probably that shop uploaded under its ID — WARN (never block: the owner's
+   * upload flow goes on) and say how to link it. Redeem refuses that ID outlet anyway (onceAlreadyGiven's no-ID twin).
+   * Switch OFF ⇒ nothing read beyond the one features read. ⚠️ A future redemption delete must be excluded here too.
+   */
+  private async warnRedeemedNoIdTwins(db: Db, clientId: string, campaignId: string, cls: ClassifiedScratchOutletUpload): Promise<void> {
+    const client = await db.client.findUnique({ where: { id: clientId }, select: { features: true } });
+    if (!scratchOneRedemptionPerOutletOn(client?.features)) return;
+    const rows = [...cls.newRows, ...cls.updateRows, ...cls.unchangedRows]
+      .filter((r) => !r.newOutletRef && r.outletCode)
+      .map((r) => ({ r, nk: outletTextKey(r.name), bk: outletTextKey(r.beatName) }))
+      .filter((x): x is { r: ClassifiedScratchOutletRow; nk: string; bk: string | null } => !!x.nk);
+    const nameKeys = [...new Set(rows.map((x) => x.nk))];
+    if (!nameKeys.length) return;
+    const given = new Set<string>();
+    for (const part of chunks(nameKeys)) {
+      const twins = await db.scratchOutlet.findMany({
+        where: { clientId, campaignId, outletCode: '', nameKey: { in: part }, redemptions: { some: {} } },
+        select: { nameKey: true, beatKey: true },
+      });
+      for (const t of twins) given.add(`${t.nameKey}|${t.beatKey ?? ''}`);
+    }
+    for (const { r, nk, bk } of rows) if (given.has(`${nk}|${bk ?? ''}`)) r.warnings.push(NO_ID_TWIN_UPLOAD_WARNING);
   }
 
   /**

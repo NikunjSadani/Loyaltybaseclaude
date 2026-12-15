@@ -325,5 +325,33 @@ describe('Feature Flags editor (real PATCH persistence)', () => {
       await waitFor(() => expect(patchSpy).toHaveBeenCalled());
       expect(patchSpy.mock.calls[0][1]).toEqual({ features: { scratchOutletMapping: true } });
     });
+
+    it('One redemption per outlet per campaign (owner 2026-12-15): a scratch sub-switch, hidden while the module is OFF, OFF by default, PATCHes only its own key', async () => {
+      const ONCE = 'One redemption per outlet per campaign';
+      const patchSpy = vi.fn();
+      vi.stubGlobal(
+        'fetch',
+        withScratch({ scratchCards: true }, (url, init) => {
+          patchSpy(url, JSON.parse(init.body as string));
+          return { status: 200, ok: true, json: async () => ({ success: true, data: { id: '1', internalName: CONFIG.internalName, status: 'ACTIVE', features: { scratchCards: true, scratchOneRedemptionPerOutlet: true } } }) };
+        }),
+      );
+      await renderPage();
+      const sw = await screen.findByRole('switch', { name: `Enable ${ONCE}` });
+      expect(sw).toHaveAttribute('aria-checked', 'false');
+      expect(screen.getByText('An outlet (by outlet ID, or by name + beat when it has no ID) can be given cards only once in each campaign.')).toBeInTheDocument();
+      expect(screen.getByTestId('scratch-sub-switch-scratchOneRedemptionPerOutlet').className).toMatch(/ml-6/);
+      fireEvent.click(sw);
+      await waitFor(() => expect(patchSpy).toHaveBeenCalled());
+      expect(patchSpy.mock.calls[0][1]).toEqual({ features: { scratchOneRedemptionPerOutlet: true } });
+      await waitFor(() => expect(screen.getByRole('switch', { name: `Disable ${ONCE}` })).toHaveAttribute('aria-checked', 'true'));
+    });
+
+    it('One redemption per outlet per campaign: not offered while the scratch module is OFF', async () => {
+      vi.stubGlobal('fetch', mockFetch(() => ({ status: 200, ok: true, json: async () => ({ success: true, data: {} }) })));
+      await renderPage();
+      await screen.findByRole('switch', { name: 'Enable Scratch cards module' });
+      expect(screen.queryByText('One redemption per outlet per campaign')).toBeNull();
+    });
   });
 });

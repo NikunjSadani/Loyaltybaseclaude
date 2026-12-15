@@ -783,6 +783,40 @@ describe('ScratchOutletsService — audit fixes 2026-12-08 (mapping switch)', ()
     expect(res.warnings[0].warnings.join()).toMatch(/1 194R row \(₹1,500\.00\) recorded for this new outlet in Off-portal payments will move to Outlet ID 55555/);
   });
 
+  // "One redemption per outlet per campaign" (owner 2026-12-15): a WARNING (never a block) on an ID row that looks like
+  // a rep-added no-ID outlet already given cards, uploaded without its New outlet ref.
+  describe('one redemption per outlet: upload warns on a no-ID twin that already has cards', () => {
+    const WARN = "Same name and beat as a rep-added outlet that already has cards — put its New outlet ref here if it's the same shop.";
+    const twin = (features: Record<string, unknown>) => {
+      const { svc, prisma } = makeService();
+      prisma.client.findUnique = jest.fn(async () => ({ features }));
+      prisma.scratchOutlet.findMany.mockImplementation(async ({ where }: any) =>
+        where.outletCode === '' && where.redemptions ? [{ nameKey: 'ravi kirana', beatKey: 'b1' }] : [],
+      );
+      return { svc, prisma };
+    };
+    const FILE = () => xlsx([['Outlet ID', 'Outlet name', 'Beat Name'], ['900002', 'Ravi-Kirana', 'B1'], ['77777', 'Ravi Kirana', 'B2']]);
+
+    it('switch ON: the same-name + beat row is WARNED (still applied as new); a different beat is not', async () => {
+      const { svc, prisma } = twin({ scratchCards: true, scratchOutletMapping: true, scratchOneRedemptionPerOutlet: true });
+      const res: any = await svc.preview(CLIENT, 'camp1', FILE());
+      expect(res.counts.new).toBe(2);
+      expect(res.counts.rejected).toBe(0);
+      expect(res.warnings).toHaveLength(1);
+      expect(res.warnings[0]).toMatchObject({ outletCode: '900002' });
+      expect(res.warnings[0].warnings).toContain(WARN);
+      const q = prisma.scratchOutlet.findMany.mock.calls.find((c: any) => c[0].where.redemptions)[0].where;
+      expect(q).toEqual({ clientId: 'pladisindia', campaignId: 'camp1', outletCode: '', nameKey: { in: ['ravi kirana'] }, redemptions: { some: {} } });
+    });
+
+    it('switch OFF: no warning and no twin query', async () => {
+      const { svc, prisma } = twin({ scratchCards: true, scratchOutletMapping: true });
+      const res: any = await svc.preview(CLIENT, 'camp1', FILE());
+      expect(res.warnings).toHaveLength(0);
+      expect(prisma.scratchOutlet.findMany.mock.calls.some((c: any) => c[0].where.redemptions)).toBe(false);
+    });
+  });
+
   it('upload: a ref of an outlet Gifsy marked "same shop" is REJECTED (undo first)', async () => {
     const { svc, prisma } = on();
     prisma.scratchOutlet.findMany.mockImplementation(async ({ where }: any) => (where.id ? [{ ...blank, tdsSameAsOutletId: 'x1' }] : []));

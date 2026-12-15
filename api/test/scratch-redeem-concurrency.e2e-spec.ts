@@ -22,6 +22,7 @@ import { hashLinkToken } from '../src/scratch/public/link-token';
 import { ScratchPublicService } from '../src/scratch/public/scratch-public.service';
 import { SCRATCH_MAX_LINK_RESENDS_PER_DAY } from '../src/scratch/redeem/redeem.rules';
 import { effectiveDelivery, loadReceiptStates, persistDeliveryFailures } from '../src/scratch/redeem/scratch-delivery-status';
+import { newBlankIdOutletKey, outletKeysFor, pendingNewOutletKey } from '../src/scratch/outlets/outlet-mapping';
 import type { JwtPayload } from '../src/common/decorators/current-user.decorator';
 import { DisposableDb, disposableMode, serverOnly, startDisposableDb } from './support/disposable-postgres';
 
@@ -535,5 +536,133 @@ d(`Scratch redemption × real Postgres (W5) [${MODE ?? 'skipped'}]`, () => {
       if (prev === undefined) delete process.env.DELIVERY_RECEIPTS_ENABLED;
       else process.env.DELIVERY_RECEIPTS_ENABLED = prev;
     }
+  });
+
+  // ── "One redemption per outlet per campaign" (owner 2026-12-15, tenant-scoped — Pladis) ─────────────────────────
+  describe('one redemption per outlet per campaign (scratchOneRedemptionPerOutlet)', () => {
+    const ONCE_MSG = 'This outlet has already been given cards in this campaign — one redemption per outlet.';
+    const setOnce = (on: boolean) =>
+      prisma.client.update({ where: { id: T }, data: { features: on ? { scratchCards: true, scratchOneRedemptionPerOutlet: true } : { scratchCards: true } } });
+    afterEach(() => setOnce(false));
+
+    it('switch OFF (today): a second redemption for the same outlet with higher cases is allowed', async () => {
+      const m = nextMobile();
+      await submit(rep.r2, '940001', m, '10');
+      await expect(submit(rep.r2, '940001', m, '20')).resolves.toMatchObject({ replayed: false, redemption: { cardCount: 1, casesBefore: '10', casesAfter: '20' } });
+      expect(await prisma.scratchRedemption.count({ where: { campaignId, outlet: { outletCodeKey: '940001' } } })).toBe(2);
+    });
+
+    it('switch ON: a second redemption is refused at send-OTP, quote and submit (field error on outlet); nothing written', async () => {
+      const m = nextMobile();
+      await setOnce(true);
+      await submit(rep.r2, '940002', m, '10');
+      const before = await prisma.scratchRedemption.count({ where: { campaignId } });
+      const sendErr = await svc.sendOtp(rep.r2, campaignId, { outletCode: '940002', mobile: m }).catch((x) => x);
+      expect(sendErr).toBeInstanceOf(ConflictException);
+      expect(sendErr.message).toBe(ONCE_MSG);
+      expect((sendErr.getResponse() as { details: { field: string } }).details.field).toBe('outlet');
+      await expect(svc.quote(rep.r2, campaignId, { outletCode: '940002', mobile: m, cumulativeCases: '30' })).rejects.toThrow(ONCE_MSG);
+      // The same cases (would be "NOTHING_NEW" without the rule) — still the once-only refusal.
+      await expect(svc.quote(rep.r2, campaignId, { outletCode: '940002', mobile: m, cumulativeCases: '10' })).rejects.toThrow(ONCE_MSG);
+      await expect(submit(rep.r2, '940002', m, '30')).rejects.toThrow(ONCE_MSG);
+      expect(await prisma.scratchRedemption.count({ where: { campaignId } })).toBe(before);
+    });
+
+    it('switch ON: a NEW campaign can include the outlet again', async () => {
+      await setOnce(true);
+      const admin = await prisma.user.create({ data: { clientId: T, phone: `6${rid()}`, name: 'Gifsy3', role: 'GIFSY_ADMIN' } });
+      const c2 = await prisma.scratchCampaign.create({
+        data: {
+          clientId: T, code: `PX${rid().slice(0, 4)}`, name: 'Second', startsAt: new Date(Date.now() - 86_400_000), endsAt: new Date(Date.now() + 30 * 86_400_000),
+          redemptionOn: true, cardPrefix: 'PX', outletIdPattern: '\\d{5,10}', createdById: admin.id, settings,
+        },
+      });
+      const k = await prisma.scratchClub.create({ data: { clientId: T, campaignId: c2.id, name: 'Silver', sortOrder: 1, minCases: 10, capPerOutlet: 3 } });
+      await prisma.scratchBand.create({ data: { clientId: T, clubId: k.id, minCases: 10, cards: 1 } });
+      await new ScratchCardsService(prisma as unknown as PrismaService).createFromForm({ sub: admin.id, clientId: T, role: 'GIFSY_ADMIN', assumed: true } as never, c2.id, {
+        lines: [{ clubId: k.id, amountRupees: 10, count: 5 }],
+      });
+      const ids = await prisma.scratchCard.findMany({ where: { campaignId: c2.id, status: 'IN_POOL' }, take: 3, select: { id: true } });
+      await prisma.scratchCard.updateMany({ where: { id: { in: ids.map((x) => x.id) } }, data: { status: 'HELD', holderSalesUserId: su.r2, allocPath: [su.r2], allocFromPool: true } });
+
+      const m = nextMobile();
+      await submit(rep.r2, '940003', m, '10');
+      await expect(submit(rep.r2, '940003', m, '20')).rejects.toThrow(ONCE_MSG); // same campaign: refused
+      const otp = await prisma.otpCode.create({
+        data: { userId: rep.r2.sub, phone: m, code: '000000', purpose: 'SCRATCH_OUTLET', referenceId: `${c2.id}:940003`, expiresAt: new Date(Date.now() + 600_000), verifiedAt: new Date(), attempts: 1 },
+      });
+      const res = await svc.redeem(rep.r2, c2.id, { idempotencyKey: randomUUID(), outletCode: '940003', mobile: m, cumulativeCases: '10', otpRef: otp.id }, 'http://localhost:3000');
+      expect(res).toMatchObject({ replayed: false, redemption: { outletCode: '940003', cardCount: 1 } });
+    });
+
+    // ── audit 2026-12-15: the SHOP, not just the row ──
+    const setOnceMapped = () =>
+      prisma.client.update({ where: { id: T }, data: { features: { scratchCards: true, scratchOutletMapping: true, scratchOneRedemptionPerOutlet: true } } });
+    /** A rep-added NEW no-ID outlet redeemed by r2 (name + beat) — what the redeem form's "add a new outlet" does. */
+    const redeemNew = async (name: string, beat: string, mobile: string) => {
+      const otp = await prisma.otpCode.create({
+        data: { userId: rep.r2.sub, phone: mobile, code: '000000', purpose: 'SCRATCH_OUTLET', referenceId: `${campaignId}:${pendingNewOutletKey(name, beat)}`, expiresAt: new Date(Date.now() + 600_000), verifiedAt: new Date(), attempts: 1 },
+      });
+      return svc.redeem(rep.r2, campaignId, { idempotencyKey: randomUUID(), newOutletName: name, newOutletBeat: beat, mobile, cumulativeCases: '10', otpRef: otp.id }, 'http://localhost:3000');
+    };
+    const listed = (code: string, name: string, beatName: string) =>
+      prisma.scratchOutlet.create({
+        data: { clientId: T, campaignId, outletCode: code, outletCodeKey: code, name, nameSource: 'UPLOAD', inList: true, beatName, ...outletKeysFor({ name, beatName }) },
+      });
+
+    it('switch ON: "same shop" — a redeemed no-ID outlet marked "same shop as R001" ⇒ R001 is refused; the reverse direction too', async () => {
+      await setOnceMapped();
+      // O (no ID) redeemed, then Gifsy marks it the same shop as R001.
+      const r001 = await listed('510001', 'Shop One', 'B9');
+      const o = await redeemNew('Gupta General', 'B9', nextMobile());
+      expect(o.redemption).toMatchObject({ outletCode: '', noIdYet: true });
+      const oRow = await prisma.scratchRedemption.findFirstOrThrow({ where: { id: o.redemption.id }, select: { outletId: true } });
+      await prisma.scratchOutlet.update({ where: { id: oRow.outletId }, data: { tdsSameAsOutletId: r001.id } });
+      const m1 = nextMobile();
+      await expect(svc.quote(rep.r2, campaignId, { outletCode: '510001', mobile: m1, cumulativeCases: '10' })).rejects.toThrow(ONCE_MSG);
+      await expect(submit(rep.r2, '510001', m1, '10')).rejects.toThrow(ONCE_MSG);
+
+      // Reverse: R003 redeemed first; a no-ID outlet marked "same shop as R003" is refused when picked.
+      await listed('510003', 'Shop Three', 'B9');
+      await submit(rep.r2, '510003', nextMobile(), '10');
+      const r003 = await prisma.scratchOutlet.findFirstOrThrow({ where: { campaignId, outletCodeKey: '510003' } });
+      const o2 = await prisma.scratchOutlet.create({
+        data: { clientId: T, campaignId, outletCode: '', outletCodeKey: newBlankIdOutletKey(), name: 'Mehta Mart', nameSource: 'REP', inList: false, beatName: 'B8', tdsSameAsOutletId: r003.id, ...outletKeysFor({ name: 'Mehta Mart', beatName: 'B8' }) },
+      });
+      const e = await svc.sendOtp(rep.r2, campaignId, { outletId: o2.id, mobile: nextMobile() } as never).catch((x) => x);
+      expect(e).toBeInstanceOf(ConflictException);
+      expect(e.message).toBe(ONCE_MSG);
+      // A sibling (another no-ID outlet marked the same shop as R001) is refused too.
+      const sib = await prisma.scratchOutlet.create({
+        data: { clientId: T, campaignId, outletCode: '', outletCodeKey: newBlankIdOutletKey(), name: 'Gupta Gen Store', nameSource: 'REP', inList: false, beatName: 'B7', tdsSameAsOutletId: r001.id, ...outletKeysFor({ name: 'Gupta Gen Store', beatName: 'B7' }) },
+      });
+      await expect(svc.sendOtp(rep.r2, campaignId, { outletId: sib.id, mobile: nextMobile() } as never)).rejects.toThrow(ONCE_MSG);
+    });
+
+    it('switch ON: a redeemed no-ID "Ravi Kirana"/B1, then R002 "Ravi Kirana"/B1 uploaded WITHOUT its ref ⇒ R002 is refused (same beat only)', async () => {
+      await setOnceMapped();
+      await redeemNew('Ravi Kirana', 'B1', nextMobile());
+      await listed('520002', 'Ravi-Kirana', 'b1'); // canonical keys equal
+      const m = nextMobile();
+      await expect(svc.quote(rep.r2, campaignId, { outletCode: '520002', mobile: m, cumulativeCases: '10' })).rejects.toThrow(ONCE_MSG);
+      await expect(submit(rep.r2, '520002', m, '10')).rejects.toThrow(ONCE_MSG);
+      // Same name under ANOTHER beat is another shop — allowed.
+      await listed('520003', 'Ravi Kirana', 'B2');
+      await expect(submit(rep.r2, '520003', nextMobile(), '10')).resolves.toMatchObject({ replayed: false });
+    });
+
+    itServer('switch ON: a parallel double submit (two OTPs, two keys) for one outlet ⇒ ONE redemption, ONE once-only refusal', async () => {
+      await setOnce(true);
+      const m = nextMobile();
+      const [o1, o2] = [await verifiedOtp(rep.r2, m, '940004'), await verifiedOtp(rep.r2, m, '940004')];
+      const res = await Promise.allSettled([submit(rep.r2, '940004', m, '10', randomUUID(), o1), submit(rep.r2, '940004', m, '20', randomUUID(), o2)]);
+      expect(res.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+      const refused = res.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+      expect(refused).toHaveLength(1);
+      expect(refused[0].reason).toBeInstanceOf(ConflictException);
+      expect(refused[0].reason.message).toBe(ONCE_MSG);
+      expect(await prisma.scratchRedemption.count({ where: { campaignId, outlet: { outletCodeKey: '940004' } } })).toBe(1);
+      await poolInvariant();
+    });
   });
 });

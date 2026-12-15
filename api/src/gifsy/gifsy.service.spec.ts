@@ -956,6 +956,35 @@ describe('GifsyService', () => {
         }
       });
 
+      it('scratchOneRedemptionPerOutlet (owner 2026-12-15): absent ⇒ OFF; PATCH merges ONE key + echoes it; OFF again audited; non-boolean → 400', async () => {
+        const stored = { scratchCards: true, scratchHideTier: true };
+        mockTenant(stored);
+        const off = await service.updateClient(gifsy, 'acme', { status: 'ACTIVE' });
+        expect((off.features as Record<string, unknown>).scratchOneRedemptionPerOutlet).toBe(false);
+        expect(mockPrisma.client.update.mock.calls[0][0].data.features).toBeUndefined(); // never switched on by itself
+        mockPrisma.client.update.mockClear();
+        mockPrisma.auditLog.create.mockResolvedValue({});
+        const on = await service.updateClient(gifsy, 'acme', { features: { scratchOneRedemptionPerOutlet: true } });
+        expect(mockPrisma.client.update.mock.calls[0][0].data.features).toEqual({ ...stored, scratchOneRedemptionPerOutlet: true });
+        expect((on.features as Record<string, unknown>).scratchOneRedemptionPerOutlet).toBe(true);
+        expect(mockPrisma.auditLog.create).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({ entityType: 'ClientFeatures', oldValues: { scratchOneRedemptionPerOutlet: null }, newValues: { scratchOneRedemptionPerOutlet: true } }),
+          }),
+        );
+        mockTenant({ ...stored, scratchOneRedemptionPerOutlet: true });
+        mockPrisma.auditLog.create.mockClear();
+        await service.updateClient(gifsy, 'acme', { features: { scratchOneRedemptionPerOutlet: false } });
+        expect(mockPrisma.auditLog.create).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({ entityType: 'ClientFeatures', oldValues: { scratchOneRedemptionPerOutlet: true }, newValues: { scratchOneRedemptionPerOutlet: false } }),
+          }),
+        );
+        for (const v of ['true', 1, null]) {
+          await expect(service.updateClient(gifsy, 'acme', { features: { scratchOneRedemptionPerOutlet: v } } as never)).rejects.toBeInstanceOf(BadRequestException);
+        }
+      });
+
       it('scratchHideTier OFF→ON while a campaign template uses the club variable → 400 naming the campaigns; nothing written', async () => {
         mockTenant({ scratchCards: true });
         mockPrisma.scratchCampaign.findMany.mockResolvedValueOnce([
