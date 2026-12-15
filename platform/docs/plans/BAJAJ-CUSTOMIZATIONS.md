@@ -408,3 +408,57 @@ tenant sends today (Deoleo unchanged, pinned by specs). An invalid stored overri
 prod deploy (owner): points credited → template `bajaj_loyalty_points` with variables
 [ownerName, pointsCredited, redeemableBalance, dateCredited]; payout credited → template `bajaj_payout_loyalty`.
 Open owner question: number formatting in WhatsApp (`12535` vs `12,535`).
+
+## 17. My Team money line + "team sales vs target" population (2026-12-15; ⚠️ PLATFORM-WIDE, owner-approved — every tenant incl. Deoleo; branch `feat/team-money-line`, not pushed)
+
+**Population (owner decisions 2026-12-15):** every sales "target vs achievement" figure counts only outlets that pass
+`isSalesTargetOutlet` (`api/src/sales/sales.service.ts`) — ONE definition, built on the CANONICAL helpers, no parallel
+tie-break: the owning partner is payable (`outletPayability` → `resolveEffectiveKycStatus` createdAt → updatedAt → id,
+`isPartnerPayable`: effective KYC APPROVED, partner active, not deleted) AND belongs to this client, AND
+`Outlet.isActive`, AND listed (not soft-deleted, not admin-PARKED). **Admin re-KYC field flags (`Outlet.reKycFlags`) do
+NOT exclude** — canonical payability ignores them, so the ₹ shown matches what gets paid.
+
+**Never a silent drop.** For LISTED outlets outside the population (deleted / parked outlets are hidden everywhere and
+never revealed) every surface states BOTH their target and their non-zero sales in ONE compact line, grouped by reason
+(`salesTargetExclusion`: "KYC not approved", "owner account inactive", "owner account removed", "owner belongs to another
+client", "outlet inactive"; fallback "not KYC-approved and active"), counts per reason, never per outlet:
+"Not counted: ₹50,000 target + ₹500 sales at 3 outlets — KYC not approved (2), outlet inactive (1)". OUTLET_COUNT KPIs
+read "Not counted: 3 outlets with a target — …" (never amounts). FE helper: `excludedNote` (`platform/src/lib/sales-team.ts`).
+
+Surfaces (all read the same set and say so):
+- **My Team** (`GET /v1/sales/team-view`): the outlets-at-target % AND the ₹ pair (`aggregateTargetMet`). KYC tiles
+  (Outlets / KYC Done / KYC Pending) are population counts and unchanged (their KYC status now also comes from the
+  canonical resolver). Label "KYC-approved, active outlets".
+- **RLP vs BSC "Trend Comparison" card** (`GET /v1/sales/trade-comparison`): ratio AND sale / target (were approved-only
+  ratio + every-outlet ₹). Buckets gain `excludedTarget/Outlets/Sales/SalesOutlets/Reasons`; response gains `kpiRollup`;
+  the card states this month's. Net returns at untargeted outlets are shown, rounded toward zero.
+- **Dashboard Target Achievement card** (`GET /v1/sales/targets`, + its embedded trend): was isActive only. Response
+  gains `excluded[]` per KPI (`target, outlets, sales, salesOutlets, reasons`); the card lists them and, when EVERY
+  target is excluded, says "No targets on KYC-approved, active outlets yet."
+- **6-month "Target vs. Achievement" trend card** (`GET /v1/sales/target-trend`, aggregate view): was isActive only.
+  Response gains `outletCount` + this month's `excluded` for the charted KPI; when nothing is counted the card explains
+  ("Nothing to chart yet — no KYC-approved, active outlets carry this KPI.") instead of an empty chart. (The
+  single-OUTLET view — KYC detail page — still authorises against every assigned outlet, by design.)
+- **Ranks leaderboard** (`GET /v1/sales/leaderboard`): was isActive only; "Ranked on KYC-approved, active outlets".
+- `getTeam` rollup `targetValue/targetPct` (`buildTeamRollups`): NOT used by the frontend (grep) — aligned to the rule
+  rather than removed (API contract kept). `getMember` `targetPct` is the legacy constant 0 — untouched.
+
+**Trend-type views** (6-month trend, Trend Comparison) add "based on each outlet's current KYC/active status": past
+months are recomputed with TODAY's status (owner may revisit). The opt-in flag on `aggregateTargetMet` was removed (every
+caller uses the population); the isActive-only `active` code set was removed. **Not affected (separate code paths,
+verified by grep):** admin Target-vs-Sales report, Daily Ops Digest, payout tracker, points engine, exports, outlet
+detail lists (`getOutletTargets` / member outlet-targets list every assigned outlet by design).
+
+**My Team screen** (`platform/src/components/sales/team-view-screen.tsx`):
+- Per member: "Total: N of M outlets at target" + "₹X of ₹Y sales · ₹Z to go" + bar (`role=progressbar`). ₹ met while
+  targeted outlets are short → "✓ Total met · N outlets still short" (amber, not ✓ Achieved). No sales → "Target ₹Y"
+  only (the % chip already says "No sales yet" — once per card). Targets on excluded outlets → "₹Y target on N outlets
+  that aren't KYC-approved and active isn't counted" (never "no target set"). Net returns at untargeted outlets →
+  "-₹X (returns) at outlets with no target". OUTLET_COUNT roll-up KPIs read "3 of 10 outlets · 7 outlets to go" (never a
+  summed ₹), matching `getTargets`.
+- Team strip ("Team Total · KYC-approved, active outlets") = ONE server aggregate over the root's unique outlets, + hint
+  "Each outlet counts once, including outlets held by you — so this can differ from adding up the cards below."
+- Per-KPI team totals (collapsible; open on a drill-down).
+- Sort (own row, `?sort=` in the URL — survives drill-down + Back; hidden when no member has a target): "Lowest score (avg
+  of all KPIs)" (Overview) / "Lowest % (outlets at target)" (single KPI) = server order, default · Most to go · Closest
+  to target. Money orders: short (by gap) → ₹ met but outlets short → fully met → no target.

@@ -7,6 +7,8 @@
  *         POST /api/program-terms/view-url and points the tab at it; the checkbox is never toggled.
  *   PT-3  no tab handle → a tappable "Open the PDF" fallback link with the signed URL.
  *   PT-4  mint fails → the blank tab is closed and a clear message is shown (never raw JSON).
+ *   PT-10 the fallback link is cleared when the offered document changes (staging bug 2026-12-15).
+ *   PT-11/12 the "agree again" notice appears only if the rep HAD agreed (ticked, or a notice already showing).
  */
 import React from 'react';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
@@ -302,5 +304,55 @@ describe('KYC consent — programme T&C', { timeout: 60_000 }, () => {
       expect(screen.queryByTestId('consent-terms-notice')).toBeNull();
       expect(screen.queryByTestId('consent-terms-open')).toBeNull();
     }
+  });
+
+  it('PT-10: fallback link for V2 is cleared when the offered document becomes V3 (never opens the old version)', async () => {
+    install(DOC);
+    const box = await walkToConsent();
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(null);
+    fireEvent.click(await screen.findByTestId('consent-terms-open', {}, LOAD));
+    expect((await screen.findByTestId('consent-terms-fallback')).getAttribute('href')).toBe('/api/help/media?token=SIGNED');
+    fireEvent.click(box);
+    termsReply = () => ok({ success: true, data: { terms: DOC3 } });
+    becomeVisible();
+    await waitFor(() => expect(screen.getByTestId('consent-terms-notice')).toHaveTextContent('The programme terms were updated to V3 — please open and agree again.'));
+    expect(screen.queryByTestId('consent-terms-fallback')).toBeNull();
+    expect(screen.getByTestId('consent-terms-open')).toHaveTextContent('Read the Terms & Conditions V3 (PDF)');
+    openSpy.mockRestore();
+  });
+
+  it('PT-11: page open before ANY document, box NOT ticked → the first document appears with no notice, just the link', async () => {
+    install(null);
+    const box = await walkToConsent();
+    await new Promise((r) => setTimeout(r, 50)); // first read (no document) settled
+    expect(screen.queryByTestId('consent-terms-open')).toBeNull();
+    termsReply = () => ok({ success: true, data: { terms: DOC } });
+    becomeVisible();
+    expect(await screen.findByTestId('consent-terms-open', {}, LOAD)).toHaveTextContent('Read the Terms & Conditions V2 (PDF)');
+    expect(screen.queryByTestId('consent-terms-notice')).toBeNull();
+    expect(box).toHaveAttribute('aria-checked', 'false');
+  });
+
+  it('PT-11b: page open before any document, box TICKED → first document unticks with the "now available" notice', async () => {
+    install(null);
+    const box = await walkToConsent();
+    await new Promise((r) => setTimeout(r, 50));
+    fireEvent.click(box);
+    expect(box).toHaveAttribute('aria-checked', 'true');
+    termsReply = () => ok({ success: true, data: { terms: DOC } });
+    becomeVisible();
+    await waitFor(() => expect(box).toHaveAttribute('aria-checked', 'false'));
+    expect(screen.getByTestId('consent-terms-notice')).toHaveTextContent('The programme terms V2 are now available — please open and agree again.');
+  });
+
+  it('PT-12: document changes V2 → V3 while the box was never ticked → no "agree again" notice, link shows V3', async () => {
+    install(DOC);
+    const box = await walkToConsent();
+    await screen.findByTestId('consent-terms-open', {}, LOAD);
+    termsReply = () => ok({ success: true, data: { terms: DOC3 } });
+    becomeVisible();
+    await waitFor(() => expect(screen.getByTestId('consent-terms-open')).toHaveTextContent('Read the Terms & Conditions V3 (PDF)'));
+    expect(screen.queryByTestId('consent-terms-notice')).toBeNull();
+    expect(box).toHaveAttribute('aria-checked', 'false');
   });
 });

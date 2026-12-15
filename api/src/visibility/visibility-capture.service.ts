@@ -1305,6 +1305,8 @@ export class VisibilityCaptureService {
       latitude?: Prisma.Decimal | null;
       longitude?: Prisma.Decimal | null;
       programCategory?: string | null;
+      // Programme — the `__program__` outlet-context clause source.
+      programName?: string | null;
     },
     submittedRaw: Record<string, unknown> | undefined,
     existing: {

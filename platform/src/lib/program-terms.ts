@@ -111,25 +111,54 @@ export async function openProgramTerms(): Promise<{ ok: true; fallbackUrl?: stri
   return { ok: true, fallbackUrl: url, id };
 }
 
-/** UI state for a "Read the Terms & Conditions" control. `onOpened(id)` lets the page re-read if the id moved on. */
-export function useOpenProgramTerms(onOpened?: (id: string) => void) {
+/** The signed URL lives 15 min (api PROGRAM_TERMS_TOKEN_TTL_SEC); the fallback link is dropped a minute before that. */
+export const PROGRAM_TERMS_FALLBACK_MAX_AGE_MS = 14 * 60 * 1000;
+
+/**
+ * UI state for a "Read the Terms & Conditions" control. `onOpened(id)` lets the page re-read if the id moved on.
+ * `offeredId` = the document the page currently OFFERS (null = none). The "Open the PDF" fallback link is only shown
+ * while it points at that document: when the offered document changes (new upload / 409 / first load) or the signed
+ * URL is about to expire (~14 min), the link is dropped so a stale tap can never open an old version or a dead link —
+ * the rep taps "Read" again, which mints a fresh URL. Omit `offeredId` (undefined) to skip the document check.
+ */
+export function useOpenProgramTerms(onOpened?: (id: string) => void, offeredId?: string | null) {
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [fallbackUrl, setFallbackUrl] = useState<string | null>(null);
+  const [fallback, setFallback] = useState<{ url: string; id: string; mintedAt: number } | null>(null);
   const open = useCallback(async () => {
     setError(null);
-    setFallbackUrl(null);
+    setFallback(null);
     setOpening(true);
     try {
       const r = await openProgramTerms();
       if (!r.ok) setError(r.error);
       else {
-        if (r.fallbackUrl) setFallbackUrl(r.fallbackUrl);
+        if (r.fallbackUrl) setFallback({ url: r.fallbackUrl, id: r.id, mintedAt: Date.now() });
         onOpened?.(r.id);
       }
     } finally {
       setOpening(false);
     }
   }, [onOpened]);
+
+  // The offered document changed → a fallback minted for a different document is stale: drop it.
+  useEffect(() => {
+    if (offeredId === undefined) return;
+    setFallback((f) => (f && f.id !== offeredId ? null : f));
+  }, [offeredId]);
+
+  // Expiry: drop the link before the signed URL dies (timer, plus a check on return — background tabs throttle timers).
+  useEffect(() => {
+    if (!fallback) return;
+    const expired = () => Date.now() - fallback.mintedAt >= PROGRAM_TERMS_FALLBACK_MAX_AGE_MS;
+    const drop = () => setFallback((f) => (f === fallback ? null : f));
+    const t = setTimeout(drop, Math.max(0, fallback.mintedAt + PROGRAM_TERMS_FALLBACK_MAX_AGE_MS - Date.now()));
+    const onVisible = () => { if (document.visibilityState === 'visible' && expired()) drop(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => { clearTimeout(t); document.removeEventListener('visibilitychange', onVisible); };
+  }, [fallback]);
+
+  // Render-time guard too, so a stale link never shows for even one render between the change and the effect.
+  const fallbackUrl = fallback && (offeredId === undefined || fallback.id === offeredId) ? fallback.url : null;
   return { open, opening, error, fallbackUrl };
 }

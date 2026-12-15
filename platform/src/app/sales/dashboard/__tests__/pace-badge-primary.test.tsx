@@ -70,11 +70,51 @@ beforeEach(() => {
 
 afterEach(() => { vi.useRealTimers(); });
 
+describe('Target Achievement card — population + excluded targets (owner 2026-12-15)', () => {
+  it('states targets on outlets that are not KYC-approved + active, per KPI', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/sales/targets')) {
+        return Promise.resolve({ json: () => Promise.resolve({ success: true, data: { ...TARGETS.data,
+          excluded: [{ code: 'MONTH', name: 'Monthly', unit: 'INR', rollup: 'SUM', target: 30000, outlets: 3, sales: 500, salesOutlets: 1,
+            reasons: { 'KYC not approved': 2, 'outlet inactive': 1 } }] } }) });
+      }
+      return Promise.resolve({ json: () => Promise.resolve({ success: true, data: { submissions: [], outlets: [] } }) });
+    });
+    render(<SalesDashboardPage />);
+    expect(await screen.findByTestId('target-card-excluded-MONTH')).toHaveTextContent(
+      'Monthly · Not counted: ₹30,000 target + ₹500 sales at 3 outlets — KYC not approved (2), outlet inactive (1)');    // The 6-month trend card below states the same population.
+    expect(screen.getByTestId('trend-population')).toHaveTextContent(
+      "KYC-approved, active outlets · based on each outlet's current KYC/active status");
+    // …and states this month's excluded figures for the charted (primary) KPI.
+    expect(screen.getByTestId('trend-excluded')).toHaveTextContent('This month · Not counted: ₹30,000 target + ₹500 sales at 3 outlets');
+  });
+
+  it('all targets excluded → the card says so (never a silent "no targets uploaded")', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/sales/targets')) {
+        return Promise.resolve({ json: () => Promise.resolve({ success: true, data: {
+          period: null, outletCount: 0, kpis: [], trend: [],
+          excluded: [{ code: 'MONTH', name: 'Monthly', unit: 'Litre', rollup: 'SUM', target: 150, outlets: 2, reasons: { 'KYC not approved': 2 } }] } }) });
+      }
+      return Promise.resolve({ json: () => Promise.resolve({ success: true, data: { submissions: [], outlets: [] } }) });
+    });
+    render(<SalesDashboardPage />);
+    expect(await screen.findByTestId('target-card-all-excluded')).toHaveTextContent('No targets on KYC-approved, active outlets yet.');
+    expect(screen.getByTestId('target-card-excluded-MONTH')).toHaveTextContent(
+      'Monthly · Not counted: 150 Litre target at 2 outlets — KYC not approved (2)');
+    // The trend card explains instead of drawing an empty chart.
+    expect(screen.getByTestId('trend-all-excluded')).toHaveTextContent('Nothing to chart yet — no KYC-approved, active outlets carry this KPI.');
+    expect(screen.queryByText('No targets have been uploaded for your outlets yet.')).not.toBeInTheDocument();
+  });
+});
+
 describe('Target Achievement pace badge — primary-metric driven', () => {
   it('shows "{remaining} {unit} to go" for the PRIMARY KPI, coloured red when behind', async () => {
     render(<SalesDashboardPage />);
     const badge = await screen.findByText(/80 Litre to go/);   // 150 - 70 = 80, primary unit
     expect(badge.textContent).toMatch(/80 Litre to go · 5 days left/);
+    // Owner 2026-12-15: the card's population is KYC-approved AND active outlets — and it says so.
+    expect(screen.getByTestId('target-card-population')).toHaveTextContent('Across 3 KYC-approved, active outlets');
     // Exactly ONE "to go" for the primary KPI on the screen (audit #2): the badge, not a second tile line.
     expect(screen.queryByTestId('sales-kpi-status-MONTH')).not.toBeInTheDocument();
     expect(screen.getAllByText(/80 Litre to go/)).toHaveLength(1);

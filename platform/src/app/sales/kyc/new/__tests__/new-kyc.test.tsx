@@ -41,9 +41,10 @@ describe('KYC Form — A: phone uniqueness on the Details step', () => {
     success: true,
     data: { outlets: [
       { id: 'o-new', outletCode: 'OC-NEW', name: 'New Store', district: 'B', type: 'SSS', kycStatus: 'NOT_STARTED' },
-      // Another of the rep's outlets already holding a contact number → client-side outlet conflict.
-      { id: 'o-taken', outletCode: 'OC-TAKEN', name: 'Taken Store', district: 'B', type: 'SSS', kycStatus: 'APPROVED', mobile: '+919876500001' },
-    ] },
+      // Another of the rep's outlets — ENROLLED (has a partner) — already holding a contact number → client-side
+      // outlet conflict (the tenant's phone-uniqueness policy is ON).
+      { id: 'o-taken', outletCode: 'OC-TAKEN', name: 'Taken Store', district: 'B', type: 'SSS', kycStatus: 'APPROVED', mobile: '+919876500001', partnerId: 'p-taken' },
+    ], phoneUniqueness: true },
   };
   const EMPLOYEE_PHONE = '9800000001';
   let fetchMock: ReturnType<typeof vi.fn>;
@@ -105,6 +106,257 @@ describe('KYC Form — A: phone uniqueness on the Details step', () => {
     await waitFor(() => expect(screen.getByTitle('Number available')).toBeInTheDocument());
     expect(screen.queryByText('Number already in use')).toBeNull();
     expect(screen.queryByText('Employee number not allowed')).toBeNull();
+  });
+});
+
+// A5 — the outlet under KYC is in the rep's outlet list too, so its OWN registered number is in the
+// registered-phones map. Mirror the backend assertPhoneAvailable(exceptPartnerId): the outlet itself /
+// its own partner never conflicts; another outlet carrying the same number still does; the same-group
+// sibling exemption is unchanged.
+describe('KYC Form — A5: own-number exemption in the phone-conflict check', () => {
+  const OUTLETS_RESPONSE = {
+    success: true,
+    data: { outlets: [
+      // Ungrouped outlet whose master record already carries its own number.
+      { id: 'o-self', outletCode: 'OC-SELF', name: 'Self Store', district: 'B', type: 'SSS', kycStatus: 'NOT_STARTED',
+        mobile: '+919876500011', parentId: null, partnerId: null },
+      // o-dup's own number ALSO on another of the rep's outlets, listed FIRST — with a single-value map the
+      // later o-dup entry would overwrite it and the real conflict would be lost.
+      { id: 'o-dup-before', outletCode: 'OC-DUPB', name: 'Dup Before Store', district: 'B', type: 'SSS', kycStatus: 'APPROVED',
+        mobile: '9876500022', parentId: null, partnerId: 'p-dupb' },
+      { id: 'o-dup', outletCode: 'OC-DUP', name: 'Dup Store', district: 'B', type: 'SSS', kycStatus: 'NOT_STARTED',
+        mobile: '9876500022', parentId: null, partnerId: null },
+      // Enrolled outlet re-typing its own number (partner match).
+      { id: 'o-enrolled', outletCode: 'OC-ENR', name: 'Enrolled Store', district: 'B', type: 'SSS', kycStatus: 'NOT_STARTED',
+        mobile: '9876500066', parentId: null, partnerId: 'p-enr' },
+      // Owner group g1: two siblings with different numbers.
+      { id: 'o-grp-a', outletCode: 'OC-GA', name: 'Group A Store', district: 'B', type: 'SSS', kycStatus: 'NOT_STARTED',
+        mobile: '9876500033', parentId: 'g1', partnerId: null },
+      { id: 'o-grp-b', outletCode: 'OC-GB', name: 'Group B Store', district: 'B', type: 'SSS', kycStatus: 'APPROVED',
+        mobile: '9876500044', parentId: 'g1', partnerId: 'p-gb' },
+      // Unrelated outlet with its own number.
+      { id: 'o-taken', outletCode: 'OC-TAKEN', name: 'Taken Store', district: 'B', type: 'SSS', kycStatus: 'APPROVED',
+        mobile: '9876500055', parentId: null, partnerId: 'p-taken' },
+    ], phoneUniqueness: true },
+  };
+  let fetchMock: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    fetchMock = vi.fn((url: string) => {
+      const u = String(url);
+      if (u.includes('/api/sales/outlets'))
+        return Promise.resolve({ ok: true, json: () => Promise.resolve(OUTLETS_RESPONSE) });
+      if (u.includes('/api/kyc/phone-available'))
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: { available: true, conflictType: null } }) });
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: {} }) });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+  });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  async function reachDetailsStep(user: ReturnType<typeof userEvent.setup>, outletId: string) {
+    render(<NewKYCPage />);
+    await user.click(screen.getByTestId('outlet-dropdown-trigger'));
+    await user.click(await screen.findByTestId(`outlet-option-${outletId}`));
+    await user.click(screen.getByRole('button', { name: /continue/i }));
+    return screen.findByPlaceholderText('9876543210');
+  }
+
+  it("A5a: an ungrouped outlet's OWN registered number is NOT a conflict", async () => {
+    const user = userEvent.setup();
+    const mobile = await reachDetailsStep(user, 'o-self');
+    await user.type(mobile, '9876500011');
+
+    await waitFor(() => expect(screen.getByTitle('Number available')).toBeInTheDocument());
+    expect(screen.queryByText('Number already in use')).toBeNull();
+    expect(mobile).not.toHaveAttribute('readonly');
+  });
+
+  it("A5b: an enrolled outlet re-typing its OWN number (same partner) is NOT a conflict", async () => {
+    const user = userEvent.setup();
+    const mobile = await reachDetailsStep(user, 'o-enrolled');
+    await user.type(mobile, '9876500066');
+
+    await waitFor(() => expect(screen.getByTitle('Number available')).toBeInTheDocument());
+    expect(screen.queryByText('Number already in use')).toBeNull();
+  });
+
+  it('A5c: own number that ANOTHER outlet also carries still conflicts, naming the OTHER outlet', async () => {
+    const user = userEvent.setup();
+    const mobile = await reachDetailsStep(user, 'o-dup');
+    await user.type(mobile, '9876500022');
+
+    expect(await screen.findByText('Number already in use')).toBeInTheDocument();
+    expect(screen.getByText(
+      'Already registered to Dup Before Store (OC-DUPB). Each outlet must have a unique contact number.',
+    )).toBeInTheDocument();
+    expect(screen.queryByText(/Already registered to Dup Store \(OC-DUP\)/)).toBeNull();
+  });
+
+  it("A5d: a same-group sibling's number is NOT a conflict (group rule unchanged)", async () => {
+    const user = userEvent.setup();
+    const mobile = await reachDetailsStep(user, 'o-grp-a');
+    await user.type(mobile, '9876500044');
+
+    await waitFor(() => expect(screen.getByTitle('Number available')).toBeInTheDocument());
+    expect(screen.queryByText('Number already in use')).toBeNull();
+  });
+
+  it("A5e: a different (unrelated) outlet's number still conflicts", async () => {
+    const user = userEvent.setup();
+    const mobile = await reachDetailsStep(user, 'o-self');
+    await user.type(mobile, '9876500055');
+
+    expect(await screen.findByText('Number already in use')).toBeInTheDocument();
+    expect(screen.getByText(
+      'Already registered to Taken Store (OC-TAKEN). Each outlet must have a unique contact number.',
+    )).toBeInTheDocument();
+  });
+
+  it("A5f: a grouped outlet typing an UNGROUPED outlet's number still conflicts", async () => {
+    const user = userEvent.setup();
+    const mobile = await reachDetailsStep(user, 'o-grp-a');
+    await user.type(mobile, '9876500055');
+
+    expect(await screen.findByText('Number already in use')).toBeInTheDocument();
+  });
+});
+
+// A6 — the client pre-check MIRRORS the server (KycService.assertPhoneAvailable): only an ENROLLED partner's
+// number counts, compared on the last 10 digits, and only while the tenant's phone-uniqueness policy is ON.
+describe('KYC Form — A6: server-parity phone pre-check (enrolled only · policy-gated · last-10 digits)', () => {
+  const outlets = [
+    { id: 'o-self', outletCode: 'OC-SELF', name: 'Self Store', district: 'B', type: 'SSS', kycStatus: 'NOT_STARTED',
+      mobile: '', parentId: null, partnerId: null },
+    // Never KYC'd: its MASTER phone reserves nothing (the server ignores it).
+    { id: 'o-unenrolled', outletCode: 'OC-UN', name: 'Unenrolled Store', district: 'B', type: 'SSS', kycStatus: 'NOT_STARTED',
+      mobile: '9876500077', parentId: null, partnerId: null },
+    // Two outlets sharing ONE enrolled partner (same owner) — the partner's number is not a conflict between them.
+    { id: 'o-share1', outletCode: 'OC-S1', name: 'Share One', district: 'B', type: 'SSS', kycStatus: 'APPROVED',
+      mobile: '9876500090', partnerPhone: '9876500090', parentId: null, partnerId: 'p-share' },
+    { id: 'o-share2', outletCode: 'OC-S2', name: 'Share Two', district: 'B', type: 'SSS', kycStatus: 'NOT_STARTED',
+      mobile: '', partnerPhone: '9876500090', parentId: null, partnerId: 'p-share' },
+    // Enrolled: the server compares the PARTNER's phone (formatted "+91 …"), not the outlet master phone.
+    { id: 'o-enr', outletCode: 'OC-ENR', name: 'Enrolled Store', district: 'B', type: 'SSS', kycStatus: 'APPROVED',
+      mobile: '9876500011', partnerPhone: '+91 98765 00088', parentId: null, partnerId: 'p-enr' },
+  ];
+  let policy: boolean | undefined;
+  beforeEach(() => {
+    vi.stubGlobal('fetch', vi.fn((url: string) => {
+      const u = String(url);
+      if (u.includes('/api/sales/outlets'))
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: { outlets, ...(policy === undefined ? {} : { phoneUniqueness: policy }) } }) });
+      if (u.includes('/api/kyc/phone-available'))
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: { available: true, conflictType: null } }) });
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: {} }) });
+    }));
+  });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  async function typeOn(outletId: string, number: string) {
+    const user = userEvent.setup();
+    render(<NewKYCPage />);
+    await user.click(screen.getByTestId('outlet-dropdown-trigger'));
+    await user.click(await screen.findByTestId(`outlet-option-${outletId}`));
+    await user.click(screen.getByRole('button', { name: /continue/i }));
+    const mobile = await screen.findByPlaceholderText('9876543210');
+    await user.clear(mobile);
+    await user.type(mobile, number);
+    return mobile;
+  }
+
+  it("A6a: an UNENROLLED outlet's master phone is not a conflict (policy ON)", async () => {
+    policy = true;
+    await typeOn('o-self', '9876500077');
+    await waitFor(() => expect(screen.getByTitle('Number available')).toBeInTheDocument());
+    expect(screen.queryByText('Number already in use')).toBeNull();
+  });
+
+  it('A6b: two outlets sharing one enrolled partner → no conflict between them', async () => {
+    policy = true;
+    await typeOn('o-share2', '9876500090');
+    await waitFor(() => expect(screen.getByTitle('Number available')).toBeInTheDocument());
+    expect(screen.queryByText('Number already in use')).toBeNull();
+  });
+
+  it("A6c: an enrolled partner's phone is matched on its last 10 digits (\"+91 98765 00088\"), not the outlet master phone", async () => {
+    policy = true;
+    await typeOn('o-self', '9876500088');
+    expect(await screen.findByText('Number already in use')).toBeInTheDocument();
+    expect(screen.getByText('Already registered to Enrolled Store (OC-ENR). Each outlet must have a unique contact number.')).toBeInTheDocument();
+  });
+
+  it("A6d: the enrolled outlet's MASTER phone (not the partner's) is not a conflict", async () => {
+    policy = true;
+    await typeOn('o-self', '9876500011');
+    await waitFor(() => expect(screen.getByTitle('Number available')).toBeInTheDocument());
+  });
+
+  it('A6e: tenant phone-uniqueness OFF → a shared enrolled number never blocks', async () => {
+    policy = false;
+    const mobile = await typeOn('o-self', '9876500088');
+    await waitFor(() => expect(screen.getByTitle('Number available')).toBeInTheDocument());
+    expect(screen.queryByText('Number already in use')).toBeNull();
+    expect(screen.queryByTestId('mobile-outlet-warning')).toBeNull();
+    expect(mobile).not.toHaveAttribute('readonly');
+  });
+
+  it('A6f: policy UNKNOWN (older API) → a non-blocking warning; the field stays editable and the server decides', async () => {
+    policy = undefined;
+    const mobile = await typeOn('o-self', '9876500088');
+    expect(await screen.findByTestId('mobile-outlet-warning')).toHaveTextContent('Enrolled Store (OC-ENR)');
+    expect(screen.queryByText('Number already in use')).toBeNull();
+    await waitFor(() => expect(screen.getByTitle('Number available')).toBeInTheDocument());
+    expect(mobile).not.toHaveAttribute('readonly');
+  });
+});
+
+// A7 — same-group exemption at PARTNER level (server: `NOT outlets.some.parentId == ourParentId`). Partner P owns A
+// (group G) and B (ungrouped); a KYC for C in G typing P's number must pass — even though the B row is ungrouped.
+describe('KYC Form — A7: same-group exemption is partner-level (mirrors the server)', () => {
+  const outlets = [
+    { id: 'o-a', outletCode: 'OC-A', name: 'Shop A', district: 'B', type: 'SSS', kycStatus: 'APPROVED',
+      mobile: '9876500101', partnerPhone: '9876500101', parentId: 'G', partnerId: 'p-P', partnerGroupIds: ['G'] },
+    { id: 'o-b', outletCode: 'OC-B', name: 'Shop B', district: 'B', type: 'SSS', kycStatus: 'APPROVED',
+      mobile: '9876500101', partnerPhone: '9876500101', parentId: null, partnerId: 'p-P', partnerGroupIds: ['G'] },
+    { id: 'o-c', outletCode: 'OC-C', name: 'Shop C', district: 'B', type: 'SSS', kycStatus: 'NOT_STARTED',
+      mobile: '', parentId: 'G', partnerId: null },
+    // Partner Q only has an outlet in ANOTHER group H → still a conflict for C.
+    { id: 'o-q', outletCode: 'OC-Q', name: 'Shop Q', district: 'B', type: 'SSS', kycStatus: 'APPROVED',
+      mobile: '9876500202', partnerPhone: '9876500202', parentId: 'H', partnerId: 'p-Q', partnerGroupIds: ['H'] },
+  ];
+  beforeEach(() => {
+    vi.stubGlobal('fetch', vi.fn((url: string) => {
+      const u = String(url);
+      if (u.includes('/api/sales/outlets'))
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: { outlets, phoneUniqueness: true } }) });
+      if (u.includes('/api/kyc/phone-available'))
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: { available: true, conflictType: null } }) });
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: {} }) });
+    }));
+  });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  async function typeOnC(number: string) {
+    const user = userEvent.setup();
+    render(<NewKYCPage />);
+    await user.click(screen.getByTestId('outlet-dropdown-trigger'));
+    await user.click(await screen.findByTestId('outlet-option-o-c'));
+    await user.click(screen.getByRole('button', { name: /continue/i }));
+    const mobile = await screen.findByPlaceholderText('9876543210');
+    await user.clear(mobile);
+    await user.type(mobile, number);
+  }
+
+  it("A7a: the number of a partner with ANY outlet in C's group is not a conflict (even via its ungrouped outlet B)", async () => {
+    await typeOnC('9876500101');
+    await waitFor(() => expect(screen.getByTitle('Number available')).toBeInTheDocument());
+    expect(screen.queryByText('Number already in use')).toBeNull();
+  });
+
+  it("A7b: a partner whose outlets are all in ANOTHER group still conflicts", async () => {
+    await typeOnC('9876500202');
+    expect(await screen.findByText('Already registered to Shop Q (OC-Q). Each outlet must have a unique contact number.')).toBeInTheDocument();
   });
 });
 

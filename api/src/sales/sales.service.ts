@@ -44,6 +44,8 @@ import {
 } from '../common/gov-registration';
 import { hasReKycFlags, reKycTextIssues, type ReKycFlags } from '../common/rekyc-fields';
 import { loadGovRegistrationDocs } from '../kyc/gov-registration-scope';
+import { resolveEffectiveKycStatus, type KycSubmissionCandidate } from '../kyc/kyc-eligibility';
+import { outletPayability } from '../points-engine/points-compute-kyc';
 import { govRegAcceptedSubmissionWhere } from '../kyc/gov-registration-uniqueness';
 
 /** The re-entry statuses existingKyc is built for (mirrors the RE_ENTRY list in buildOutlets). */
@@ -162,6 +164,10 @@ export type OutletScopeInfo = {
   subProgram: string;
   status: string;
   isActive: boolean;
+  /** In the "team sales vs target" population (isSalesTargetOutlet) — drives every target / ₹ figure. */
+  salesEligible: boolean;
+  /** Why a LISTED outlet is out of the population (salesTargetExclusion) — null when eligible. */
+  exclusionReason?: string | null;
 };
 
 /** KYC states that are terminal (no further rep action) — drives the kycPending count. */
@@ -219,7 +225,12 @@ export function aggregateTargetMet(
     anyTargeted = false,
     hasMetData = false,
     hasTargetedSale = false,
-    hasAnySale = false;
+    hasAnySale = false,
+    excludedTargetSum = 0,
+    excludedTargetOutlets = 0,
+    excludedSalesSum = 0,
+    excludedSalesOutlets = 0;
+  const excludedReasons: Record<string, number> = {};
   for (const sid of subtree) {
     for (const o of outletsByUser.get(sid) ?? []) {
       if (seen.has(o.id)) continue;
@@ -230,11 +241,29 @@ export function aggregateTargetMet(
       if (approved) kycDone++;
       if (!TERMINAL_KYC.includes(o.status)) kycPending++;
       if (valueInScope && !valueInScope(o)) continue; // KPI not applicable here → no value
+      // "Team sales vs target" population (owner 2026-12-15, platform-wide, BOTH consumers — My Team and the
+      // RLP vs BSC trade-comparison card): the ratio (withTarget / achieved / pct) AND the sums (achievedSum /
+      // targetSum / untargetedSum) count ONLY KYC-APPROVED + ACTIVE outlets (isSalesTargetOutlet). Targets on
+      // passing outlets outside that set are reported apart (excludedTargetSum / excludedTargetOutlets) so a
+      // screen never says "no target" while targets exist. Population counts above are KYC-only, unchanged.
+      const eligible = o.salesEligible;
+      if (!eligible && o.code) {
+        // Out of the population: target AND sales are stated apart (never silently dropped), with the reason.
+        const t = tMap.get(o.code) ?? 0;
+        const a = aMap.get(o.code);
+        const hasSale = a !== undefined && Number.isFinite(a) && a !== 0;
+        if (t > 0) { excludedTargetSum += t; excludedTargetOutlets++; }
+        if (hasSale) { excludedSalesSum += a as number; excludedSalesOutlets++; }
+        if (t > 0 || hasSale) {
+          const r = o.exclusionReason ?? EXCLUSION_FALLBACK;
+          excludedReasons[r] = (excludedReasons[r] ?? 0) + 1;
+        }
+      }
       // monthly-sale sum: the KPI's achievement over every passing outlet (trade-comparison only).
       // targetSum pairs the ₹ TARGET over the SAME outlet set (Achievement vs Target headline rows).
       // Owner 2026-11-27: the "vs target" sale counts ONLY outlets with a target (> 0); sales elsewhere are
       // kept apart in untargetedSum (folded back in below when NO outlet has a target — a plain total).
-      if (o.code) {
+      if (o.code && eligible) {
         const t = tMap.get(o.code) ?? 0;
         targetSum += t;
         const has = aMap.has(o.code);
@@ -242,7 +271,7 @@ export function aggregateTargetMet(
         if (t > 0) { anyTargeted = true; achievedSum += aMap.get(o.code) ?? 0; if (has) hasTargetedSale = true; }
         else untargetedSum += aMap.get(o.code) ?? 0;
       }
-      if (approved && o.code) {
+      if (eligible && o.code) {
         const t = tMap.get(o.code) ?? 0;
         if (t > 0) {
           withTarget++;
@@ -266,7 +295,86 @@ export function aggregateTargetMet(
     pct,
     achievedSum: saleHasData ? achievedSum : (null as number | null),
     targetSum, untargetedSum, anyTargeted,
+    excludedTargetSum, excludedTargetOutlets, excludedSalesSum, excludedSalesOutlets, excludedReasons,
   };
+}
+
+/** The partner KYC facts every sales "target vs achievement" read selects (canonical resolver inputs). */
+export const SALES_TARGET_PARTNER_SELECT = {
+  partnerId: true,
+  partner: {
+    select: {
+      clientId: true,
+      isActive: true,
+      deletedAt: true,
+      kycSubmissions: { select: { status: true, createdAt: true, updatedAt: true, id: true } },
+    },
+  },
+} as const;
+
+type SalesTargetOutletFacts = {
+  isActive?: boolean | null;
+  deletedAt?: Date | null;
+  kycIntent?: string | null;
+  partner?: {
+    clientId?: string | null;
+    isActive?: boolean | null;
+    deletedAt?: Date | null;
+    kycSubmissions?: KycSubmissionCandidate[] | null;
+  } | null;
+} | null | undefined;
+
+/** The effective KYC status of an outlet's partner — the CANONICAL resolver (createdAt → updatedAt → id). */
+export function effectiveKycStatusOf(o: SalesTargetOutletFacts): string {
+  return resolveEffectiveKycStatus(o?.partner?.kycSubmissions ?? []) ?? 'NOT_STARTED';
+}
+
+/**
+ * "Team sales vs target" outlet population (owner 2026-12-15, platform-wide incl. Deoleo) — used by EVERY sales
+ * target-vs-achievement surface: My Team (% + ₹), the RLP vs BSC trade-comparison card (ratio + ₹), the dashboard
+ * Target Achievement card (getTargets) and the 6-month trend card (getTargetTrend aggregate view):
+ *   • the owning partner is PAYABLE — the canonical `outletPayability` / `isPartnerPayable` (kyc/kyc-eligibility:
+ *     effective KYC via resolveEffectiveKycStatus is APPROVED, partner active, not deleted) AND belongs to THIS client
+ *     (a partner of another client is never payable — same rule as loadOutletPayability);
+ *   • AND Outlet.isActive;
+ *   • AND listed (LISTED_OUTLET: not soft-deleted, not admin-PARKED).
+ * Admin re-KYC field flags (`Outlet.reKycFlags`) do NOT exclude — canonical payability ignores them, so the ₹ shown
+ * matches what gets paid.
+ */
+export function isSalesTargetOutlet(o: SalesTargetOutletFacts, clientId: string): boolean {
+  return salesTargetExclusion(o, clientId) === null;
+}
+
+/** Generic wording when no specific reason applies. */
+export const EXCLUSION_FALLBACK = 'not KYC-approved and active';
+
+/** True when the outlet is LISTED (not soft-deleted, not admin-PARKED) — hidden outlets are never shown or stated. */
+export function isListedOutlet(o: SalesTargetOutletFacts): boolean {
+  return !!o && o.deletedAt == null && o.kycIntent !== 'PARKED';
+}
+
+/**
+ * WHY an outlet is out of the "team sales vs target" population, in short plain words (grouped + counted by the
+ * screens): null = in the population. Reasons come from the canonical `outletPayability` (owner removed / inactive /
+ * KYC not approved) + the outlet's own state. Most actionable first: owner account → KYC → outlet inactive.
+ * A non-listed (deleted / parked) outlet → 'outlet hidden' (callers never show those — see isListedOutlet).
+ */
+export function salesTargetExclusion(o: SalesTargetOutletFacts, clientId: string): string | null {
+  if (!o || !isListedOutlet(o)) return 'outlet hidden';
+  const p = o.partner;
+  let ownerReason: string | null = null;
+  if (!p) ownerReason = 'KYC not approved';
+  else if (p.clientId !== clientId) ownerReason = 'owner belongs to another client';
+  else {
+    const pay = outletPayability({ isActive: p.isActive, deletedAt: p.deletedAt }, p.kycSubmissions ?? []);
+    if (!pay.payable) {
+      const r = pay.reason ?? '';
+      ownerReason = /removed/i.test(r) ? 'owner account removed' : /inactive/i.test(r) ? 'owner account inactive' : 'KYC not approved';
+    }
+  }
+  if (ownerReason) return ownerReason;
+  if (!o.isActive) return 'outlet inactive';
+  return null;
 }
 
 /**
@@ -293,6 +401,67 @@ export function flooredScore(pcts: number[]): number | null {
   if (!pcts.length) return null;
   const mean = Math.floor(pcts.reduce((a, b) => a + b, 0) / pcts.length);
   return pcts.every((p) => p >= 100) ? mean : Math.min(99, mean);
+}
+
+/**
+ * Team-view MONEY LINE (owner-approved 2026-12-15, platform-wide): the absolute achieved / target of
+ * one KPI over a subtree, read off the SAME aggregateTargetMet call (same maps, same deduped + type/
+ * program-filtered outlet set, same APPLIES-TO value scope) that yields the card's % — the % AND the ₹ count
+ * ONLY KYC-APPROVED + ACTIVE outlets in scope (isSalesTargetOutlet):
+ *   • target     — Σ target over those outlets; null when none carries a target (> 0) — never a "₹0 target".
+ *   • achieved   — Σ achievement over the TARGETED ones (the "vs target" sale); null when no sales data was
+ *                  imported for them ("No sales yet", never a stated ₹0). With NO target anywhere it is the
+ *                  plain total over every eligible passing outlet (a "so far" figure).
+ *   • untargeted — sales (may be NEGATIVE = net returns) at eligible outlets WITHOUT a target — kept apart,
+ *                  surfaced by the FE, never silently dropped. 0 when no target.
+ *   • outletsWithTarget / outletsAtTarget — the counts behind the card % (outletsAtTarget null = no data).
+ *   • excludedTarget / excludedOutlets — target on LISTED passing outlets that are NOT KYC-approved + active
+ *                  (not counted, but stated by the FE so it never says "no target" while targets exist).
+ *   • excludedSales / excludedSalesOutlets — non-zero sales at those outlets (stated too — never a silent drop).
+ *   • excludedReasons — { reason: outlet count } over the excluded outlets with a target or sales.
+ * OUTLET_COUNT roll-up KPIs never get a summed money pair (getTargets reads them as "X / Y outlets"): their
+ * target / achieved ARE the outlet counts and excludedTarget is the excluded outlet count.
+ */
+export type TeamMoney = {
+  achieved: number | null;
+  target: number | null;
+  untargeted: number;
+  outletsWithTarget: number;
+  outletsAtTarget: number | null;
+  excludedTarget: number;
+  excludedOutlets: number;
+  excludedSales: number;
+  excludedSalesOutlets: number;
+  excludedReasons: Record<string, number>;
+};
+export function teamMoneyOf(agg: ReturnType<typeof aggregateTargetMet>, rollup: 'SUM' | 'OUTLET_COUNT' = 'SUM'): TeamMoney {
+  const counts = {
+    outletsWithTarget: agg.withTarget,
+    outletsAtTarget: agg.achieved,
+    excludedOutlets: agg.excludedTargetOutlets,
+    excludedReasons: agg.excludedReasons,
+  };
+  if (rollup === 'OUTLET_COUNT') {
+    return {
+      achieved: agg.withTarget > 0 ? agg.achieved : null,
+      target: agg.withTarget > 0 ? agg.withTarget : null,
+      untargeted: 0,
+      excludedTarget: agg.excludedTargetOutlets,
+      // A count KPI's "sales" are outlet values, not amounts — never summed or stated as an amount.
+      excludedSales: 0,
+      excludedSalesOutlets: 0,
+      ...counts,
+    };
+  }
+  return {
+    achieved: agg.achievedSum,
+    target: agg.targetSum > 0 ? agg.targetSum : null,
+    untargeted: agg.anyTargeted ? agg.untargetedSum : 0,
+    excludedTarget: agg.excludedTargetSum,
+    excludedSales: agg.excludedSalesSum,
+    excludedSalesOutlets: agg.excludedSalesOutlets,
+    ...counts,
+  };
 }
 
 /** Why a team-view % is (or is not) shown (round-9 #2). */
@@ -556,15 +725,8 @@ export class SalesService {
             programName: true,
             programCategory: true,
             outletType: { select: { code: true } },
-            partner: {
-              select: {
-                kycSubmissions: {
-                  orderBy: { createdAt: 'desc' },
-                  take: 1,
-                  select: { status: true },
-                },
-              },
-            },
+            // Canonical KYC + owner facts — the target-% set is isSalesTargetOutlet (owner 2026-12-15).
+            partner: SALES_TARGET_PARTNER_SELECT.partner,
           },
         },
       },
@@ -593,12 +755,13 @@ export class SalesService {
     const outletsByUser = new Map<string, OutletInfo[]>();
     for (const a of assignments) {
       if (!a.outlet) continue;
-      const status = a.outlet.partner?.kycSubmissions[0]?.status ?? 'NOT_STARTED';
+      const status = effectiveKycStatusOf(a.outlet);
       const arr = outletsByUser.get(a.salesUserId) ?? [];
       arr.push({
         id: a.outlet.id,
         outletCode: a.outlet.outletCode,
-        isActive: !!a.outlet.isActive,
+        // The target-% set = the "team sales vs target" population (owner 2026-12-15; was isActive only).
+        isActive: isSalesTargetOutlet(a.outlet, clientId),
         status,
         primaryInScope: primaryInScope
           ? primaryInScope({
@@ -700,7 +863,7 @@ export class SalesService {
     // Achievement-only KPIs never reach a sales surface (no tile / dropdown / overview score).
     const allKpiDefs = salesVisibleKpis(await this.prisma.kpiDef.findMany({
       where: { clientId: user.clientId, enabled: true },
-      select: { code: true, label: true, isPrimary: true, order: true, achievementOnly: true, ...KPI_SCOPE_SELECT },
+      select: { code: true, label: true, unit: true, rollup: true, isPrimary: true, order: true, achievementOnly: true, ...KPI_SCOPE_SELECT },
       orderBy: [{ order: 'asc' }, { code: 'asc' }],
     }));
     const typeF = opts.outletType && opts.outletType !== 'ALL' ? opts.outletType : null;
@@ -734,7 +897,18 @@ export class SalesService {
       (!!opts.kpi && opts.kpi !== 'OVERVIEW' && kpiDefs.some((k) => k.code === opts.kpi));
     const overview = !requestedSingle;
     const codes = kpiDefs.map((k) => k.code); // all enabled real KPI codes, in KpiDef.order
-    const kpiList = kpiDefs.map((k) => ({ code: k.code, label: k.label }));
+    // `unit` (additive, 2026-12-15) lets the FE format each KPI's absolute achieved / target / to-go.
+    // `rollup` (additive): an OUTLET_COUNT KPI's money values are outlet counts, never summed amounts.
+    const rollupOf = (k: { rollup?: string | null }): 'SUM' | 'OUTLET_COUNT' => (k.rollup === 'OUTLET_COUNT' ? 'OUTLET_COUNT' : 'SUM');
+    const rollupByCode = new Map(kpiDefs.map((k) => [k.code, rollupOf(k)] as const));
+    const kpiList: { code: string; label: string; unit: string; rollup: 'SUM' | 'OUTLET_COUNT' }[] =
+      kpiDefs.map((k) => ({ code: k.code, label: k.label, unit: k.unit ?? '', rollup: rollupOf(k) }));
+    // The KPI the MONEY LINE + team-total strip describe (additive, 2026-12-15): OVERVIEW → the PRIMARY
+    // ("Total") KPI of the filtered set; SINGLE → the selected KPI; the VISIBILITY pseudo-KPI has no amounts.
+    const moneyDef = kpiDefs.find((k) => k.code === (requestedSingle ? (requestedVisibilitySingle ? null : kpiCode) : primaryCode));
+    const moneyKpi = moneyDef ? { code: moneyDef.code, label: moneyDef.label, unit: moneyDef.unit ?? '', rollup: rollupOf(moneyDef) } : null;
+    const moneyOf = (agg: ReturnType<typeof aggregateTargetMet>, code: string | null | undefined) =>
+      teamMoneyOf(agg, code ? rollupByCode.get(code) ?? 'SUM' : 'SUM');
 
     const filterOptions = {
       outletTypes: [] as { code: string; name: string }[],
@@ -745,7 +919,7 @@ export class SalesService {
     // Visibility is a pseudo-KPI appended AFTER the real KpiDefs in both the KPI list and the
     // filter options (enabled tenants only). The OVERVIEW `score` then averages it in naturally.
     if (visibilityEnabled) {
-      kpiList.push({ code: 'VISIBILITY', label: 'Visibility' });
+      kpiList.push({ code: 'VISIBILITY', label: 'Visibility', unit: '', rollup: 'OUTLET_COUNT' });
       filterOptions.kpis.push({ code: 'VISIBILITY', label: 'Visibility' });
     }
     const emptySummary = { outlets: 0, kycDone: 0, kycPending: 0, avgTargetPct: null as number | null };
@@ -802,7 +976,9 @@ export class SalesService {
       tMap: Map<string, number>,
       aMap: Map<string, number>,
       code?: string | null,
-    ) => aggregateTargetMet(subtree, tMap, aMap, outletsByUser, passes, code ? valuePredByCode.get(code) : undefined);
+    ) => aggregateTargetMet(
+      subtree, tMap, aMap, outletsByUser, passes, code ? valuePredByCode.get(code) : undefined,
+    ); // % AND ₹ over KYC-approved + ACTIVE outlets only (owner 2026-12-15) — inside the shared aggregate
 
     // ── VISIBILITY pseudo-KPI data (enabled tenants only; READ-ONLY from visibility) ──────────
     // Denominator (per subtree): outlets in visibility scope by THE single rule (visibilityUniverseWhere — the
@@ -874,12 +1050,15 @@ export class SalesService {
         const kpiPercents: Record<string, number | null> = {};
         // round-9 #2: why a % is null — NO_TARGET ("—") vs NO_DATA ("No sales yet").
         const kpiStatuses: Record<string, ScoreStatus> = {};
+        // The money-line pair for the primary KPI — off the SAME aggregate call as its % (2026-12-15, additive).
+        let total: TeamMoney | null = null;
         let counts: ReturnType<typeof aggregate> | null = null;
         for (const code of codes) {
           const [tMap, aMap] = kpiMaps!.get(code) ?? [EMPTY, EMPTY];
           const agg = aggregate(subtree, tMap, aMap, code);
           kpiPercents[code] = agg.pct;
           kpiStatuses[code] = scoreStatusOf(agg.pct, agg.withTarget);
+          if (moneyKpi && code === moneyKpi.code) total = moneyOf(agg, code);
           if (!counts) counts = agg; // outlets/kyc counts are identical across KPIs
         }
         if (!counts) counts = aggregate(subtree, EMPTY, EMPTY); // zero-KPI tenant
@@ -910,6 +1089,8 @@ export class SalesService {
           kpiStatuses,
           score,
           scoreStatus,
+          // The money line: the primary ("Total") KPI's absolute pair (null = no primary KPI).
+          total,
         };
       });
 
@@ -929,6 +1110,15 @@ export class SalesService {
       const avgScoreStatus: ScoreStatus = avgScore !== null ? 'OK'
         : ovMembers.some((m) => m.scoreStatus === 'NO_DATA') ? 'NO_DATA' : 'NO_TARGET';
 
+      // TEAM totals (2026-12-15): aggregated ONCE over the root's whole deduped subtree (the same population as
+      // summary.outlets) — NOT a sum of the member rows, so an outlet shared by two branches, or held by the
+      // root itself, counts exactly once and nested managers never double count.
+      const summaryKpiValues: Record<string, TeamMoney> = {};
+      for (const code of codes) {
+        const [tMap, aMap] = kpiMaps!.get(code) ?? [EMPTY, EMPTY];
+        summaryKpiValues[code] = moneyOf(aggregate(rootSubtree, tMap, aMap, code), code);
+      }
+
       return {
         mode: 'OVERVIEW',
         // `member` is present only on the drill-down (memberId) call, per the FE contract.
@@ -942,9 +1132,12 @@ export class SalesService {
           kycPending: rootAgg.kycPending,
           avgScore,
           avgScoreStatus,
+          kpiValues: summaryKpiValues,
+          total: moneyKpi ? summaryKpiValues[moneyKpi.code] ?? null : null,
         },
         members: ovMembers,
         filterOptions,
+        moneyKpi,
       };
     }
 
@@ -1006,6 +1199,7 @@ export class SalesService {
         members: visMembers,
         filterOptions,
         kpiCode: 'VISIBILITY',
+        moneyKpi: null, // a count of approved captures — no amounts, so no money line / team-total strip
       };
     }
 
@@ -1014,6 +1208,8 @@ export class SalesService {
     const summary = {
       outlets: sum.outlets, kycDone: sum.kycDone, kycPending: sum.kycPending, avgTargetPct: sum.pct,
       avgTargetStatus: scoreStatusOf(sum.pct, sum.withTarget),
+      // Team total of the selected KPI over the root's whole deduped subtree (2026-12-15, additive).
+      total: moneyOf(sum, kpiCode),
     };
 
     const members = directReports.map((m) => {
@@ -1033,6 +1229,8 @@ export class SalesService {
         outletsWithTarget: agg.withTarget,
         achievedPct: agg.pct,
         achievedStatus: scoreStatusOf(agg.pct, agg.withTarget),
+        // The money line for the selected KPI — the SAME aggregate call as achievedPct (2026-12-15, additive).
+        total: moneyOf(agg, kpiCode),
       };
     });
 
@@ -1058,6 +1256,7 @@ export class SalesService {
       members,
       filterOptions,
       kpiCode,
+      moneyKpi,
     };
   }
 
@@ -1107,7 +1306,8 @@ export class SalesService {
             programCategory: true,
             outletType: { select: { code: true, name: true } },
             partner: {
-              select: { kycSubmissions: { orderBy: { createdAt: 'desc' }, take: 1, select: { status: true } } },
+              // Canonical KYC + owner facts (isSalesTargetOutlet / effectiveKycStatusOf) — all candidates, resolved in JS.
+              select: SALES_TARGET_PARTNER_SELECT.partner.select,
             },
           },
         },
@@ -1127,8 +1327,11 @@ export class SalesService {
         typeName: o.outletType?.name ?? o.outletType?.code ?? '',
         program: o.programName ?? '',
         subProgram: o.programCategory ?? '',
-        status: o.partner?.kycSubmissions[0]?.status ?? 'NOT_STARTED',
+        status: effectiveKycStatusOf(o),
         isActive: !!o.isActive,
+        // The assignment query is already LISTED_OUTLET-filtered; isSalesTargetOutlet re-checks it harmlessly.
+        salesEligible: isSalesTargetOutlet(o, clientId),
+        exclusionReason: salesTargetExclusion(o, clientId),
       };
       if (info.typeCode) typeSet.set(info.typeCode, info.typeName);
       if (info.program) programSet.add(info.program);
@@ -1148,8 +1351,9 @@ export class SalesService {
    *   • monthlySale: the SELECTED KPI's achievement SUMMED over the in-scope outlets. The
    *     last3Months value is the AVERAGE of the three individual months' sums.
    *   • targetMet { achieved, withTarget, pct }: computed with the SAME aggregateTargetMet ratio the
-   *     team-view league table uses (KYC-approved outlets with a target>0 that hit it ÷ those with a
-   *     target). last3Months.pct is the AVERAGE of the three months' pcts (null months skipped, null
+   *     team-view league table uses (KYC-approved + ACTIVE outlets with a target>0 that hit it ÷ those
+   *     with a target). Owner 2026-12-15: monthlySale / monthlyTarget / monthlySaleUntargeted count the
+   *     SAME KYC-approved + active outlets (previously every passing outlet). last3Months.pct is the AVERAGE of the three months' pcts (null months skipped, null
    *     when all three are null); achieved/withTarget are the three-month averages (rounded detail).
    *
    * The scored KPI is `kpi` when it is a valid code in the outlet-type's applicable set (shared KPIs
@@ -1185,7 +1389,7 @@ export class SalesService {
     // Achievement-only KPIs are never selectable / scored here (nor the primary fallback).
     const kpiDefs = salesVisibleKpis(await this.prisma.kpiDef.findMany({
       where: { clientId: user.clientId, enabled: true },
-      select: { code: true, label: true, unit: true, isPrimary: true, order: true, achievementOnly: true, ...KPI_SCOPE_SELECT },
+      select: { code: true, label: true, unit: true, rollup: true, isPrimary: true, order: true, achievementOnly: true, ...KPI_SCOPE_SELECT },
       orderBy: [{ order: 'asc' }, { code: 'asc' }],
     }));
     const typeF = opts.outletType && opts.outletType !== 'ALL' ? opts.outletType : null;
@@ -1222,6 +1426,8 @@ export class SalesService {
       kpiCode: selected?.code ?? null,
       kpiName: selected?.label ?? null,
       kpiUnit: selected?.unit ?? null,
+      // Additive (2026-12-15): an OUTLET_COUNT KPI's excluded note reads in outlets, never amounts.
+      kpiRollup: (selected?.rollup === 'OUTLET_COUNT' ? 'OUTLET_COUNT' : 'SUM') as 'SUM' | 'OUTLET_COUNT',
       // The full selectable KPI list (code + label + unit) so the dropdown can render without a
       // second round-trip — present even on the empty-bucket path below.
       kpis: kpiList,
@@ -1267,13 +1473,23 @@ export class SalesService {
           strictTargeted: agg.anyTargeted ? agg.achievedSum : null,
           strictUntargeted: agg.anyTargeted ? agg.untargetedSum : (agg.achievedSum ?? 0),
           targetMet: { achieved: agg.achieved, withTarget: agg.withTarget, pct: agg.pct },
+          // Additive (2026-12-15): target on passing outlets that aren't KYC-approved + active — not counted, stated.
+          excludedTarget: agg.excludedTargetSum,
+          excludedOutlets: agg.excludedTargetOutlets,
+          excludedSales: agg.excludedSalesSum,
+          excludedSalesOutlets: agg.excludedSalesOutlets,
+          excludedReasons: agg.excludedReasons,
         };
       }),
     );
     const byMonth = new Map(perMonth.map((p) => [p.month, p]));
     const bucketOf = (m: string) => {
       const p = byMonth.get(m)!;
-      return { monthlySale: p.monthlySale, monthlySaleUntargeted: p.monthlySaleUntargeted, monthlyTarget: p.monthlyTarget, targetMet: p.targetMet };
+      return {
+        monthlySale: p.monthlySale, monthlySaleUntargeted: p.monthlySaleUntargeted, monthlyTarget: p.monthlyTarget, targetMet: p.targetMet,
+        excludedTarget: p.excludedTarget, excludedOutlets: p.excludedOutlets,
+        excludedSales: p.excludedSales, excludedSalesOutlets: p.excludedSalesOutlets, excludedReasons: p.excludedReasons,
+      };
     };
 
     // last3Months: monthlySale = mean of the 3 monthly sums; targetMet.pct = mean of the NON-NULL
@@ -1618,9 +1834,20 @@ export class SalesService {
         .filter((v): v is string => !!v),
     }));
 
+    // The tenant's outlet phone-uniqueness flag (the SAME `uniquenessPolicy.phone` assertPhoneAvailable is gated
+    // on), so the KYC form's client pre-check blocks only when the server would. Cached settings read; a failed
+    // read → null ("unknown") and the form shows a non-blocking warning, leaving the decision to the server.
+    let phoneUniqueness: boolean | null = null;
+    try {
+      phoneUniqueness = (await this.tenantSettings.getEffectiveSettings(user.clientId)).uniquenessPolicy.phone;
+    } catch {
+      phoneUniqueness = null;
+    }
+
     return {
       outlets: await this.buildOutlets(subtreeIds, user.clientId, { salesUserId: salesUser.id, edges }),
       members,
+      phoneUniqueness,
     };
   }
 
@@ -1691,11 +1918,12 @@ export class SalesService {
    *  • all    — every assigned outlet's code (incl. PENDING / not-interested). Used by
    *             the per-outlet DETAIL views (getOutletTargets) which must list all
    *             assigned outlets, even non-approved ones.
-   *  • active — codes of outlets with `isActive === true` only (approved + active:
-   *             isActive flips true only on KYC approval). Used by the KPI surfaces
-   *             (getTargets hero card + trend) so the headline % excludes non-approved
-   *             outlets, which now carry target/achievement rows after the sibling
-   *             upload-relaxation change.
+   *  • approvedActive — the "team sales vs target" population (owner 2026-12-15, platform-wide):
+   *             isSalesTargetOutlet (canonical payable owner + isActive + listed) — the SAME
+   *             outlet set My Team uses. Used by
+   *             getTargets (Target Achievement card + its embedded trend) and getTargetTrend's
+   *             aggregate view (the 6-month trend card). (The former isActive-only `active` set had
+   *             no remaining consumer and was removed.)
    *
    * `outletType` (optional) scopes BOTH sets to outlets of that `Outlet.outletType.code` — the
    * hook for the RLP/BSC toggle on the Target Achievement card + trend. When OMITTED (the default)
@@ -1706,12 +1934,18 @@ export class SalesService {
   private async subtreeOutletCodes(
     user: JwtPayload,
     outletType?: string,
-  ): Promise<{ all: string[]; active: string[]; facets: Map<string, AppliesToOutletFacets> }> {
+  ): Promise<{
+    all: string[];
+    approvedActive: string[];
+    /** LISTED outlets OUT of the population → why (salesTargetExclusion). Hidden (deleted / parked) never appear. */
+    excluded: Map<string, string>;
+    facets: Map<string, AppliesToOutletFacets>;
+  }> {
     const su = await this.prisma.salesUser.findFirst({
       where: { userId: user.sub, user: { clientId: user.clientId }, deletedAt: null },
       select: { id: true },
     });
-    if (!su) return { all: [], active: [], facets: new Map() };
+    if (!su) return { all: [], approvedActive: [], excluded: new Map(), facets: new Map() };
     // G3: deleted-aware — targets / outlet-targets / the KPI hero roll up the SAME outlets the picker lists
     // (through a deleted SO to their ISRs).
     const edges = await loadSalesHierarchy(this.prisma, user.clientId);
@@ -1723,6 +1957,11 @@ export class SalesService {
           select: {
             outletCode: true,
             isActive: true,
+            // approvedActive (2026-12-15): latest KYC + the LISTED_OUTLET facts, read in JS so `all`
+            // stays exactly as before.
+            deletedAt: true,
+            kycIntent: true,
+            partner: SALES_TARGET_PARTNER_SELECT.partner,
             // APPLIES-TO facets (per-outlet KPI scope) — inert for unscoped KPIs.
             programName: true,
             programCategory: true,
@@ -1734,14 +1973,17 @@ export class SalesService {
     // Only filter when a concrete type is requested; absent / 'ALL' → no filter (byte-identical).
     const typeF = outletType && outletType !== 'ALL' ? outletType : null;
     const all = new Set<string>();
-    const active = new Set<string>();
+    const approvedActive = new Set<string>();
+    const excluded = new Map<string, string>();
     const facets = new Map<string, AppliesToOutletFacets>();
     for (const a of assignments) {
       const code = a.outlet?.outletCode;
       if (!code) continue;
       if (typeF && a.outlet?.outletType?.code !== typeF) continue;
       all.add(code);
-      if (a.outlet?.isActive) active.add(code);
+      const why = salesTargetExclusion(a.outlet, user.clientId);
+      if (why === null) approvedActive.add(code);
+      else if (isListedOutlet(a.outlet)) excluded.set(code, why);
       if (!facets.has(code)) {
         facets.set(code, {
           outletType: a.outlet?.outletType?.code ?? null,
@@ -1750,7 +1992,52 @@ export class SalesService {
         });
       }
     }
-    return { all: [...all], active: [...active], facets };
+    for (const c of approvedActive) excluded.delete(c); // a code eligible via any assignment is counted, not excluded
+    return { all: [...all], approvedActive: [...approvedActive], excluded, facets };
+  }
+
+  /**
+   * Per-KPI summary of the targets AND sales on LISTED outlets OUTSIDE the "team sales vs target" population for
+   * one month (owner 2026-12-15: never a silent drop): Σ target (> 0) + outlets, Σ non-zero sales + outlets, and
+   * { reason: outlet count } over the outlets that carry either. `keep(outletCode, kpiCode)` applies the caller's
+   * KPI filters (hidden / type set / APPLIES-TO scope). Two batched reads (no N+1); nothing excluded → no reads.
+   */
+  private async excludedByKpi(
+    clientId: string,
+    excluded: Map<string, string>,
+    month: string,
+    keep: (outletCode: string, kpiCode: string) => boolean,
+  ): Promise<Map<string, { target: number; outlets: number; sales: number; salesOutlets: number; reasons: Record<string, number> }>> {
+    const out = new Map<string, { target: number; outlets: number; sales: number; salesOutlets: number; reasons: Record<string, number> }>();
+    if (excluded.size === 0) return out;
+    const codes = [...excluded.keys()];
+    const [tRows, aRows] = await Promise.all([
+      this.prisma.outletTarget.findMany({ where: { clientId, outletCode: { in: codes }, month }, select: { outletCode: true, targetValues: true } }),
+      this.prisma.outletSalesRecord.findMany({ where: { clientId, outletCode: { in: codes }, month }, select: { outletCode: true, kpiValues: true } }),
+    ]);
+    const tBy = new Map<string, Record<string, number>>();
+    for (const r of tRows ?? []) tBy.set(r.outletCode, { ...(tBy.get(r.outletCode) ?? {}), ...((r.targetValues ?? {}) as Record<string, number>) });
+    const aBy = new Map<string, Record<string, number>>();
+    for (const r of aRows ?? []) aBy.set(r.outletCode, { ...(aBy.get(r.outletCode) ?? {}), ...((r.kpiValues ?? {}) as Record<string, number>) });
+    for (const oc of new Set([...tBy.keys(), ...aBy.keys()])) {
+      if (!excluded.has(oc)) continue;
+      const tv = tBy.get(oc) ?? {};
+      const av = aBy.get(oc) ?? {};
+      for (const c of new Set([...kpiCodeKeys(tv), ...kpiCodeKeys(av)])) {
+        if (!keep(oc, c)) continue;
+        const t = Number(tv[c]) || 0;
+        const raw = av[c];
+        const a = raw !== undefined && raw !== null && Number.isFinite(Number(raw)) ? Number(raw) : 0;
+        if (!(t > 0) && a === 0) continue;
+        const e = out.get(c) ?? { target: 0, outlets: 0, sales: 0, salesOutlets: 0, reasons: {} };
+        if (t > 0) { e.target += t; e.outlets += 1; }
+        if (a !== 0) { e.sales += a; e.salesOutlets += 1; }
+        const why = excluded.get(oc) ?? EXCLUSION_FALLBACK;
+        e.reasons[why] = (e.reasons[why] ?? 0) + 1;
+        out.set(c, e);
+      }
+    }
+    return out;
   }
 
   /**
@@ -1762,14 +2049,15 @@ export class SalesService {
    * ownership. Also returns a 6-month trend on the PRIMARY KPI for the dashboard chart.
    */
   async getTargets(user: JwtPayload, period?: string, outletType?: string) {
-    // Hero-card KPI = APPROVED + ACTIVE outlets only (isActive:true). Non-approved
-    // outlets now carry target/achievement rows (sibling upload-relaxation), but the
-    // headline achievement % must reflect only the outlets that have actually come
-    // live — so aggregate + count over the ACTIVE set, not every assigned outlet.
+    // Hero-card KPI = the "team sales vs target" population (owner 2026-12-15, platform-wide incl. Deoleo):
+    // isSalesTargetOutlet — canonical payable owner + Outlet.isActive + listed, the SAME set as My Team
+    // (previously isActive only). Targets on the OTHER assigned outlets are not counted but are returned apart
+    // in `excluded` (per KPI) so the card states them — never a silent drop, never a silent empty card.
     // `outletType` (optional) scopes the subtree to one Outlet.outletType.code for the RLP/BSC
-    // toggle; omitted → no type filter → byte-identical to today (Deoleo unchanged).
-    const { active: outletCodes, facets } = await this.subtreeOutletCodes(user, outletType);
-    if (outletCodes.length === 0) return { period: null, outletCount: 0, kpis: [], trend: [] };
+    // toggle; omitted → no type filter.
+    // Excluded = LISTED outlets only (deleted / parked outlets are hidden everywhere — never revealed here).
+    const { approvedActive: outletCodes, excluded: excludedMap, facets } = await this.subtreeOutletCodes(user, outletType);
+    if (outletCodes.length === 0 && excludedMap.size === 0) return { period: null, outletCount: 0, kpis: [], trend: [] };
 
     // Month to report: the caller's period, else the CURRENT calendar month (owner
     // decision) — not the latest target month, which may be a future month with no
@@ -1777,9 +2065,14 @@ export class SalesService {
     const month = this.reportMonth(period);
 
     const whereBase = { clientId: user.clientId, outletCode: { in: outletCodes } };
+    const none = <T,>(): Promise<T[]> => Promise.resolve([]);
     const [targetRows, achRows, allKpiRows] = await Promise.all([
-      this.prisma.outletTarget.findMany({ where: { ...whereBase, month }, select: { outletCode: true, targetValues: true } }),
-      this.prisma.outletSalesRecord.findMany({ where: { ...whereBase, month }, select: { outletCode: true, kpiValues: true } }),
+      outletCodes.length
+        ? this.prisma.outletTarget.findMany({ where: { ...whereBase, month }, select: { outletCode: true, targetValues: true } })
+        : none<{ outletCode: string; targetValues: unknown }>(),
+      outletCodes.length
+        ? this.prisma.outletSalesRecord.findMany({ where: { ...whereBase, month }, select: { outletCode: true, kpiValues: true } })
+        : none<{ outletCode: string; kpiValues: unknown }>(),
       this.prisma.kpiDef.findMany({
         where: { clientId: user.clientId },
         select: { code: true, label: true, unit: true, isPrimary: true, order: true, rollup: true, achievementOnly: true, ...KPI_SCOPE_SELECT },
@@ -1896,7 +2189,32 @@ export class SalesService {
           this.trendScopeFilter(kpiRows, primaryKpi.code, facets))
       : [];
 
-    return { period: month, outletCount: outletCodes.length, kpis, trend };
+    // Targets + sales on LISTED outlets outside the population, per KPI (same KPI filters as the counted rows:
+    // hidden / type set / APPLIES-TO scope) — stated on the card with the reasons, never counted.
+    const excludedSummary = await this.excludedByKpi(user.clientId, excludedMap, month,
+      (oc, c) => !hiddenCodes.has(c) && (!typeF || allowedCodes.has(c)) && inScope(oc, c));
+    const excluded = [...excludedSummary.entries()].map(([code, e]) => {
+      const meta = kpiMeta.get(code);
+      const rollup: 'SUM' | 'OUTLET_COUNT' = meta?.rollup === 'OUTLET_COUNT' ? 'OUTLET_COUNT' : 'SUM';
+      return {
+        code, name: meta?.label ?? code, unit: meta?.unit ?? '', isPrimary: meta?.isPrimary ?? false, order: meta?.order ?? 0, rollup,
+        // OUTLET_COUNT KPIs read in outlets (the card's own unit for them); SUM KPIs carry the summed amounts.
+        target: rollup === 'OUTLET_COUNT' ? e.outlets : e.target,
+        outlets: e.outlets,
+        sales: rollup === 'OUTLET_COUNT' ? 0 : e.sales,
+        salesOutlets: rollup === 'OUTLET_COUNT' ? 0 : e.salesOutlets,
+        reasons: e.reasons,
+      };
+    }).sort((a, b) => a.order - b.order || Number(b.isPrimary) - Number(a.isPrimary) || a.name.localeCompare(b.name));
+
+    return {
+      period: outletCodes.length ? month : null,
+      outletCount: outletCodes.length,
+      kpis,
+      trend,
+      // Additive (2026-12-15): present only when some assigned outlet's target is NOT counted.
+      ...(excluded.length ? { excluded } : {}),
+    };
   }
 
   /**
@@ -2184,7 +2502,7 @@ export class SalesService {
     // Apply the outletType filter to the aggregate (dashboard) scope only; a single-outlet view
     // authorizes against the FULL subtree, so leave it unfiltered there (byte-identical to today).
     // (Loaded before the KPI pick — the single-outlet view needs the outlet's facets for D6.)
-    const { all, active, facets } = await this.subtreeOutletCodes(user, singleOutlet ? undefined : outletType);
+    const { all, approvedActive, excluded: excludedMap, facets } = await this.subtreeOutletCodes(user, singleOutlet ? undefined : outletType);
     let scopedKpis = kpisForScopeFilter(kpiRows, { outletType: typeF, program: progF });
     if (singleOutlet && all.includes(outlet!)) {
       // D6 single-outlet view: only the KPIs in THIS outlet's scope; the default falls back to the
@@ -2216,18 +2534,41 @@ export class SalesService {
       if (!all.includes(outlet!)) return { ...base, trend: this.emptyTrend(month) };
       outletCodes = [outlet!];
     } else {
-      // Aggregate (dashboard): approved + active outlets only — matches the hero card.
-      if (active.length === 0) return { ...base, trend: this.emptyTrend(month) };
-      outletCodes = active;
+      // Aggregate (dashboard): KYC-approved + ACTIVE + listed outlets only (owner 2026-12-15) — the SAME set as
+      // the Target Achievement card and My Team (was isActive only). The CURRENT month's targets + sales on LISTED
+      // outlets outside that set are returned apart (`excluded`, with reasons) so the card states them — and, when
+      // nothing is counted, explains why instead of an empty chart. History uses each outlet's CURRENT status.
+      const meta0 = meta;
+      const pred = kpiOutletPredicate(meta0);
+      const exSummary = await this.excludedByKpi(user.clientId, excludedMap, month, (oc, c) => {
+        if (c !== meta0.code) return false;
+        const f = facets.get(oc) ?? {};
+        if (program && f.program !== program) return false;
+        return !pred || pred(f);
+      });
+      const ex = exSummary.get(meta0.code);
+      const excludedOut = ex
+        ? {
+            excluded: rollup === 'OUTLET_COUNT'
+              ? { ...ex, target: ex.outlets, sales: 0, salesOutlets: 0 }
+              : ex,
+          }
+        : {};
+      if (approvedActive.length === 0) return { ...base, outletCount: 0, ...excludedOut, trend: this.emptyTrend(month) };
+      outletCodes = approvedActive;
       if (program) {
         // Restrict to a program when one is named (empty match → all-zero trend).
         const outlets = await this.prisma.outlet.findMany({
-          where: { clientId: user.clientId, outletCode: { in: active }, programName: program, deletedAt: null },
+          where: { clientId: user.clientId, outletCode: { in: approvedActive }, programName: program, deletedAt: null },
           select: { outletCode: true },
         });
         outletCodes = outlets.map((o) => o.outletCode);
-        if (outletCodes.length === 0) return { ...base, trend: this.emptyTrend(month) };
+        if (outletCodes.length === 0) return { ...base, outletCount: 0, ...excludedOut, trend: this.emptyTrend(month) };
       }
+      const trendAgg = await this.buildKpiTrend(
+        user.clientId, outletCodes, month, meta.code, rollup, this.trendScopeFilter(kpiRows, meta.code, facets),
+      );
+      return { ...base, outletCount: outletCodes.length, ...excludedOut, trend: trendAgg };
     }
 
     const trend = await this.buildKpiTrend(
@@ -2377,11 +2718,11 @@ export class SalesService {
     if (population.length === 0) return { tabs, selectedTabId, entries: [] };
 
     // ── 4. Load active assignments once → salesUserId → [outletCode]. ─────────
-    // KPI ranking counts APPROVED + ACTIVE outlets only (outlet.isActive:true —
-    // flips true on KYC approval). Non-approved outlets now carry target/achievement
-    // rows (sibling upload-relaxation), but the leaderboard's achievementPct / rank /
-    // activeOutlets must exclude them, so DROP non-active outlets from the per-user
-    // code map that feeds sumSubtree / pctFor / subtreeOutletCount.
+    // KPI ranking counts the "team sales vs target" population ONLY (owner 2026-12-15, platform-wide —
+    // isSalesTargetOutlet: canonical payable owner + Outlet.isActive + listed; was isActive only). Other outlets
+    // carry target/achievement rows (upload-relaxation) but the leaderboard's achievementPct / rank /
+    // activeOutlets must exclude them, so DROP them from the per-user code map that feeds sumSubtree / pctFor /
+    // subtreeOutletCount.
     const assignments = await this.prisma.salesUserAssignment.findMany({
       where: {
         salesUserId: { in: allUsers.map((u) => u.id) },
@@ -2394,6 +2735,9 @@ export class SalesService {
           select: {
             outletCode: true,
             isActive: true,
+            deletedAt: true,
+            kycIntent: true,
+            partner: SALES_TARGET_PARTNER_SELECT.partner,
             // APPLIES-TO facets — read only to skip outlets where the primary is out of scope.
             programName: true,
             programCategory: true,
@@ -2425,7 +2769,7 @@ export class SalesService {
     for (const a of assignments) {
       const code = a.outlet?.outletCode;
       if (!code) continue;
-      if (!a.outlet?.isActive) continue; // KPI set = approved+active only
+      if (!a.outlet || !isSalesTargetOutlet(a.outlet, user.clientId)) continue; // KPI set = KYC-approved + active (+ listed) only
       const arr = outletCodesByUser.get(a.salesUserId) ?? [];
       arr.push(code);
       outletCodesByUser.set(a.salesUserId, arr);
@@ -2802,6 +3146,14 @@ export class SalesService {
               select: {
                 id: true,
                 phone: true,
+                // `partnerPhone` below mirrors assertPhoneAvailable's partner filter (not a parent, not removed).
+                isParent: true,
+                deletedAt: true,
+                // Every owner group (Outlet.parentId) ANY of this partner's outlets sits in — assertPhoneAvailable
+                // skips a partner when ANY of its outlets is in the KYC'd outlet's group (`outlets.some.parentId`),
+                // so the KYC page's pre-check needs the same set (`partnerGroupIds` below). Same where as the server
+                // (no outlet-status filter), distinct, parentId only.
+                outlets: { where: { parentId: { not: null } }, select: { parentId: true }, distinct: ['parentId'] },
                 // Sales-assisted physical-gift redeem: seeds the editable "Recipient name".
                 ownerName: true,
                 // Prior-KYC fields — surfaced so the new-KYC wizard can pre-fill
@@ -3198,6 +3550,20 @@ export class SalesService {
             // the shared owner phone and hard-disabled the wizard for every 2nd+ outlet in a group.
             parentId: outlet.parentId ?? null,
             partnerId: partner?.id ?? null,
+            // The ENROLLED partner's own phone — the number the backend phone-uniqueness guard
+            // (KycService.assertPhoneAvailable) actually compares: a live, non-parent ChannelPartner's
+            // phone. The KYC form's client pre-check keys on THIS (never an unenrolled outlet's master
+            // phone, which the server ignores). Null when there is no such partner.
+            partnerPhone: partner && !partner.isParent && !partner.deletedAt ? partner.phone ?? null : null,
+            // The owner groups ANY of that partner's outlets belong to — the KYC pre-check skips the partner when the
+            // outlet under KYC is in one of them (server: `NOT outlets.some.parentId == ourParentId`).
+            partnerGroupIds: [
+              ...new Set(
+                (partner?.outlets ?? [])
+                  .map((po: { parentId: string | null }) => po.parentId)
+                  .filter((g: string | null): g is string => !!g),
+              ),
+            ],
             // The rep this outlet is assigned to (login-User id) — the KYC-list member
             // filter keys on this for outlets with no submission yet.
             assignedUserId: a.salesUser?.userId ?? null,

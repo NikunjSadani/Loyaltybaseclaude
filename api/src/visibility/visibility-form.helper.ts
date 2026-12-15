@@ -31,6 +31,8 @@ import {
   OUTLET_CONTEXT_FIELD_IDS,
   PhotoReviews,
   DerivedCaptureStatus,
+  CLAUSE_IN_MAX_VALUES,
+  normaliseClauseValue,
 } from './visibility-types';
 
 // Re-export the shared types + constants so consumers can import everything the
@@ -53,7 +55,7 @@ export type {
   PhotoReviews,
   DerivedCaptureStatus,
 } from './visibility-types';
-export { outletContextValues, readPhotoReviews } from './visibility-types';
+export { outletContextValues, readPhotoReviews, normaliseClauseValue, CLAUSE_IN_MAX_VALUES } from './visibility-types';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Structural type guards
@@ -98,7 +100,8 @@ function isObject(v: unknown): v is Record<string, unknown> {
  *     - noGallery (optional): boolean
  *     - instruction (optional, CAMERA): string
  *     - sampleImageKey (optional, CAMERA): string
- *     - visibleWhen / requiredWhen (optional): {fieldId (resolves, not self), op, value}
+ *     - visibleWhen / requiredWhen (optional): {fieldId (resolves, not self), op, value}; op `in` also needs
+ *       `values` (1..CLAUSE_IN_MAX_VALUES non-blank, distinct after normalisation); other ops must not carry `values`
  */
 export function validateFormSchema(rawSchema: unknown): string[] {
   const errors: string[] = [];
@@ -249,6 +252,30 @@ export function validateFormSchema(rawSchema: unknown): string[] {
       if (!isString(clause.value)) {
         errors.push(`${pos}: ${clauseKey}.value must be a string.`);
       }
+      // `in` ("is one of") carries its list in `values`; every other op must not (strict — a stray list on an `eq`
+      // clause would be silently ignored, so it is refused rather than saved).
+      if (clause.op === 'in') {
+        const vals = clause.values;
+        if (!Array.isArray(vals) || vals.length === 0) {
+          errors.push(`${pos} ("${label}"): ${clauseKey} "is one of" needs a list of at least one value.`);
+        } else if (vals.length > CLAUSE_IN_MAX_VALUES) {
+          errors.push(`${pos} ("${label}"): ${clauseKey} "is one of" allows at most ${CLAUSE_IN_MAX_VALUES} values.`);
+        } else if (vals.some((v) => !isString(v) || v.trim() === '')) {
+          errors.push(`${pos} ("${label}"): ${clauseKey} "is one of" values must be non-empty text.`);
+        } else {
+          const seen = new Set<string>();
+          for (const v of vals as string[]) {
+            const k = normaliseClauseValue(v);
+            if (seen.has(k)) {
+              errors.push(`${pos} ("${label}"): ${clauseKey} "is one of" lists "${v.trim()}" more than once.`);
+              break;
+            }
+            seen.add(k);
+          }
+        }
+      } else if (clause.values !== undefined) {
+        errors.push(`${pos} ("${label}"): ${clauseKey}.values is only allowed with the "is one of" (in) operator.`);
+      }
     }
   }
 
@@ -283,12 +310,16 @@ export function evaluateClause(
   const { fieldId, op, value: condValue } = clause;
   const raw = submittedValues[fieldId];
   const rawStr = raw !== null && raw !== undefined ? String(raw) : '';
+  // `is` / `is not` on the Programme (outlet) source compare NORMALISED (programme names vary in case/spacing
+  // across uploads). Only this NEW source — every other source keeps its original exact match (saved forms,
+  // incl. `__subProgram__` clauses, keep their meaning). Mirrored by the platform evaluateClause.
+  const normEq = fieldId === '__program__';
 
   switch (op) {
     case 'eq':
-      return rawStr === condValue;
+      return normEq ? normaliseClauseValue(rawStr) === normaliseClauseValue(condValue) : rawStr === condValue;
     case 'neq':
-      return rawStr !== condValue;
+      return normEq ? normaliseClauseValue(rawStr) !== normaliseClauseValue(condValue) : rawStr !== condValue;
     case 'gt': {
       const n = Number(rawStr);
       const cv = Number(condValue);
@@ -301,6 +332,20 @@ export function evaluateClause(
     }
     case 'contains':
       return rawStr.includes(condValue);
+    case 'in': {
+      // "is one of" — normalised (trim / collapse spaces / case-insensitive); a blank source never matches.
+      // An ARRAY source (a MULTI_SELECT answer) matches when ANY selected element is listed. Mirrored
+      // byte-for-byte by the platform evaluateClause (the phone decides the same photo).
+      if (!Array.isArray(clause.values)) return false;
+      const listed = new Set(
+        clause.values.filter((v): v is string => typeof v === 'string').map(normaliseClauseValue).filter((k) => k !== ''),
+      );
+      const candidates = Array.isArray(raw) ? raw : [raw];
+      return candidates.some((el) => {
+        const key = el !== null && el !== undefined ? normaliseClauseValue(String(el)) : '';
+        return key !== '' && listed.has(key);
+      });
+    }
     default:
       return false;
   }
@@ -560,12 +605,13 @@ export interface RecaptureMissingFields {
   fields: RecaptureMissingField[];
   /**
    * The FIXED values the listed fields' visibleWhen / requiredWhen clauses key on (fields the re-capture cannot change
-   * — earlier answers), as the EXACT string evaluateClause compares (`String(raw)`; absent → ''), so the phone and the
-   * server evaluate the same clause identically. Only a photo / location value is never sent: it becomes a non-empty
+   * — earlier answers), as the EXACT value evaluateClause compares (`String(raw)`; absent → ''; a MULTI_SELECT array
+   * stays an ARRAY of strings — `String(array)` is identical for the string ops, and `in` keeps its any-element match),
+   * so the phone and the server evaluate the same clause identically. Only a photo / location value is never sent: it becomes a non-empty
    * placeholder (present) or '' (absent). Outlet-context ids and the listed / flagged fields are NOT here — the phone
    * has those live.
    */
-  clauseValues: Record<string, string>;
+  clauseValues: Record<string, string | string[]>;
 }
 
 const PRESENT_PLACEHOLDER = '[present]';
@@ -641,7 +687,7 @@ export function recaptureMissingFields(
   const listedIds = new Set(listed.map((c) => c.f.id));
   const live = new Set<string>([...listedIds, ...flagged, ...(OUTLET_CONTEXT_FIELD_IDS as readonly string[])]);
   const typeOf = new Map(fields.map((f) => [f.id, f.type]));
-  const clauseValues: Record<string, string> = {};
+  const clauseValues: Record<string, string | string[]> = {};
   for (const { f } of listed) {
     for (const clause of [f.visibleWhen, f.requiredWhen]) {
       if (!clause || live.has(clause.fieldId)) continue;
@@ -652,7 +698,11 @@ export function recaptureMissingFields(
           ? ''
           : t === 'CAMERA' || t === 'GPS_POINT'
             ? PRESENT_PLACEHOLDER
-            : String(raw); // exactly what evaluateClause compares (a multi-select array → "a,b")
+            : Array.isArray(raw)
+              // A multi-select answer stays an array (element-wise String, null → '' exactly as String(array)
+              // renders it): String(this) === String(raw) for the string ops, and `in` keeps any-element semantics.
+              ? raw.map((el) => (el === null || el === undefined ? '' : String(el)))
+              : String(raw); // exactly what evaluateClause compares
     }
   }
   return {

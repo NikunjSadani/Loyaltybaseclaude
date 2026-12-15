@@ -23,6 +23,7 @@ import { fetchTradeComparison, type TradeComparisonResult, type TradeComparisonB
 import { fetchTeamView } from '@/lib/sales-team';
 import { swr, peekCached, DASHBOARD_REUSE_MS, DASH_PREFIX } from '@/lib/session-cache';
 import { fmtAchievedWithUnit, formatTargetPair, hasDisplayedAmount } from '@/lib/target-display';
+import { excludedNote, excludedFromMoney, SALES_TARGET_POPULATION, SALES_TARGET_POPULATION_TREND_NOTE } from '@/lib/sales-team';
 import { BreakableFigure, FIGURE_CELL_CLASS } from '@/components/ui/breakable-figure';
 
 interface MemberOption { id: string; name: string; roleLabel: string }
@@ -181,6 +182,11 @@ export function TradeComparisonCard({ outletType }: { outletType: string }) {
           </FilterSelect>
         </div>
 
+        {/* Population (owner 2026-12-15): every figure below counts the SAME outlets as My Team. */}
+        <p className="text-[11px] text-gray-400 mt-1" data-testid="trade-population" title={SALES_TARGET_POPULATION_TREND_NOTE}>
+          {SALES_TARGET_POPULATION} · {SALES_TARGET_POPULATION_TREND_NOTE}
+        </p>
+
         {/* Program + team-member filters */}
         <div className="flex items-center gap-1.5 mt-2 overflow-x-auto" style={{ scrollbarWidth: 'none' }}>
           <FilterSelect label="Program" value={program} onChange={setProgram} active={program !== ''}>
@@ -236,9 +242,10 @@ export function TradeComparisonCard({ outletType }: { outletType: string }) {
                   {/* Sales at outlets WITHOUT a target — never in the figure above (owner 2026-11-27). Same
                       compact style as this row, so no short / full mix in one row. */}
                   {/* Hidden only when it would DISPLAY as 0 (same rule as every "+X" line) — round-3 #6. */}
-                  {hasDisplayedAmount(data.buckets[c.key].monthlySaleUntargeted, data.kpiUnit) && (
+                  {/* Net RETURNS (negative) are shown too — never dropped (2026-12-15); rounded toward zero. */}
+                  {hasDisplayedAmount(Math.abs(data.buckets[c.key].monthlySaleUntargeted ?? 0), data.kpiUnit) && (
                     <div className="text-[9px] font-medium text-gray-500 leading-tight" data-testid={`trade-untargeted-${c.key}`}>
-                      +{fmtAchievedWithUnit(data.buckets[c.key].monthlySaleUntargeted, data.kpiUnit)} no target
+                      {(data.buckets[c.key].monthlySaleUntargeted ?? 0) > 0 ? '+' : ''}{fmtAchievedWithUnit(data.buckets[c.key].monthlySaleUntargeted, data.kpiUnit)}{(data.buckets[c.key].monthlySaleUntargeted ?? 0) < 0 ? ' returns' : ''} no target
                     </div>
                   )}
                 </div>
@@ -270,6 +277,14 @@ export function TradeComparisonCard({ outletType }: { outletType: string }) {
             </div>
           </div>
         )}
+        {/* Targets the population leaves out — stated for this month, never silently dropped (also when the
+            card has nothing else to show). */}
+        {!loading && !error && data && (() => {
+          const note = excludedNote(excludedFromMoney(data.buckets.current), { unit: data.kpiUnit, rollup: data.kpiRollup });
+          return note ? (
+            <p className="text-[10px] text-amber-700 leading-tight mt-2" data-testid="trade-excluded">This month · {note}</p>
+          ) : null;
+        })()}
       </CardContent>
     </Card>
   );

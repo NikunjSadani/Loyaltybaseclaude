@@ -33,6 +33,7 @@ import {
 import { visibilityApi } from '@/lib/visibility';
 import { summarizeVisibilityCaptures, VISIBILITY_SUMMARY_BUCKET_LABELS, type VisibilitySummaryCounts } from '@/lib/visibility-types';
 import { useClientConfig } from '@/lib/platform/client-config-context';
+import { excludedNote, SALES_TARGET_POPULATION, SALES_TARGET_POPULATION_TREND_NOTE, type ExcludedInfo } from '@/lib/sales-team';
 import { fetchTargetTrend, type TargetTrendResult } from '@/lib/sales-trend';
 import { TargetTrendChart } from '@/components/target-trend-chart';
 import { useOutletTypeLabels } from '@/lib/platform/use-outlet-type-labels';
@@ -96,6 +97,9 @@ const kpiUnitLabel = (k: SalesKpi): string => (k.rollup === 'OUTLET_COUNT' ? 'ou
 interface SalesTargets {
   period: string | null; outletCount: number;
   kpis: SalesKpi[];
+  /** Targets on assigned outlets OUTSIDE the population (not KYC-approved + active) — not counted, always stated
+   *  (2026-12-15; absent when none). OUTLET_COUNT KPIs: target = outlets. */
+  excluded?: ({ code: string; name: string; unit: string; rollup?: 'SUM' | 'OUTLET_COUNT' } & ExcludedInfo)[];
   /** achieved null = no sales data that month (API, round-5 #6). */
   trend: { month: string; target: number; achieved: number | null }[];
 }
@@ -164,12 +168,23 @@ function TargetSummaryCard({ targets, role }: { targets: SalesTargets; role: Sal
             </div>
           </div>
           {targets.outletCount > 0 && (
-            <p className="text-[11px] text-gray-400 mt-1">Across {targets.outletCount} assigned outlet{targets.outletCount === 1 ? '' : 's'}</p>
+            // Population (owner 2026-12-15, platform-wide): canonical KYC-approved owner + active — the same set as My Team.
+            <p className="text-[11px] text-gray-400 mt-1" data-testid="target-card-population">Across {targets.outletCount} KYC-approved, active outlet{targets.outletCount === 1 ? '' : 's'}</p>
           )}
+          {/* Targets the population leaves out — stated per KPI, never a silent drop (2026-12-15). */}
+          {(targets.excluded ?? []).map((e) => {
+            const note = excludedNote(e, { unit: e.unit, rollup: e.rollup });
+            return note ? (
+              <p key={e.code} className="text-[10px] text-amber-700 leading-tight mt-1" data-testid={`target-card-excluded-${e.code}`}>{e.name} · {note}</p>
+            ) : null;
+          })}
         </CardHeader>
         <CardContent className="space-y-2.5">
           {kpis.length === 0 ? (
-            <p className="text-xs text-gray-400 py-2">No targets have been uploaded for your outlets yet.</p>
+            // All targets sit on excluded outlets → say so (never a silent empty card); else nothing uploaded yet.
+            (targets.excluded?.length ?? 0) > 0
+              ? <p className="text-xs text-gray-500 py-2" data-testid="target-card-all-excluded">No targets on {SALES_TARGET_POPULATION} yet.</p>
+              : <p className="text-xs text-gray-400 py-2">No targets have been uploaded for your outlets yet.</p>
           ) : (
             <>
               {kpis.map((k) => {
@@ -798,6 +813,16 @@ export default function SalesDashboard() {
   const chartUnit  = trendData
     ? (trendData.rollup === 'OUTLET_COUNT' ? 'outlets' : trendData.unit)
     : (trendPrimaryKpi ? kpiUnitLabel(trendPrimaryKpi) : '');
+  // The current month's excluded targets/sales for the CHARTED KPI (owner 2026-12-15): from the filtered trend when
+  // one is loaded, else the card's own `excluded` entry for its primary KPI (or the first one when nothing counts).
+  const cardExcluded = salesTargets?.excluded ?? [];
+  const trendExcludedEntry = trendData
+    ? (trendData.excluded ? { ...trendData.excluded, unit: trendData.unit, rollup: trendData.rollup } : null)
+    : (trendPrimaryKpi ? cardExcluded.find((e) => e.code === trendPrimaryKpi.code) ?? null : cardExcluded[0] ?? null);
+  const trendExcludedNote = trendExcludedEntry
+    ? excludedNote(trendExcludedEntry, { unit: trendExcludedEntry.unit, rollup: trendExcludedEntry.rollup })
+    : null;
+  const trendNothingCounted = trendData ? trendData.outletCount === 0 : (salesTargets?.outletCount ?? 0) === 0;
 
   /* ── Card fragments (extracted so the toggle can reorder them without duplicating JSX) ──
      NON-toggle tenants render them in today's exact order (Target → Visibility → My Outlets →
@@ -920,6 +945,11 @@ export default function SalesDashboard() {
           </div>
         </div>
 
+        {/* Population (owner 2026-12-15): the SAME outlets as the Target Achievement card and My Team. */}
+        <p className="text-[11px] text-gray-400 mt-1" data-testid="trend-population" title={SALES_TARGET_POPULATION_TREND_NOTE}>
+          {SALES_TARGET_POPULATION} · {SALES_TARGET_POPULATION_TREND_NOTE}
+        </p>
+
         {/* KPI + Program filters — Bajaj only (other tenants keep the primary/all trend). */}
         {isBajaj && (
           <div className="flex flex-wrap items-center gap-2 mt-2">
@@ -955,7 +985,17 @@ export default function SalesDashboard() {
         </p>
       </CardHeader>
       <CardContent className="px-2 pb-3">
-        <TargetTrendChart trend={chartTrend} unit={chartUnit} />
+        {/* Nothing counted but targets/sales on excluded outlets → explain instead of an empty chart. */}
+        {trendNothingCounted && trendExcludedNote ? (
+          <p className="text-xs text-gray-500 px-2 py-4" data-testid="trend-all-excluded">
+            Nothing to chart yet — no {SALES_TARGET_POPULATION} carry this KPI.
+          </p>
+        ) : (
+          <TargetTrendChart trend={chartTrend} unit={chartUnit} />
+        )}
+        {trendExcludedNote && (
+          <p className="text-[10px] text-amber-700 leading-tight px-2 mt-1" data-testid="trend-excluded">This month · {trendExcludedNote}</p>
+        )}
       </CardContent>
     </Card>
   );

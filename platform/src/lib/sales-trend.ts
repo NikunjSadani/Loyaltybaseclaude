@@ -17,11 +17,14 @@ export interface TargetTrendResult {
   unit: string;
   rollup: 'SUM' | 'OUTLET_COUNT';
   trend: TargetTrendPoint[];
+  /** Aggregate view (2026-12-15, optional): outlets counted, and this month's targets/sales left out (with reasons). */
+  outletCount?: number;
+  excluded?: { target?: number; outlets?: number; sales?: number; salesOutlets?: number; reasons?: Record<string, number> };
 }
 
 /**
  * Fetch the 6-month trend for a KPI (omit → primary). Dashboard view: restrict to a program
- * (omit → all of the caller's active outlets), roll-up aware. Outlet-detail view: pass `outlet`
+ * (omit → all of the caller's KYC-approved, active outlets — owner 2026-12-15), roll-up aware. Outlet-detail view: pass `outlet`
  * (an outletCode) for that single outlet's raw monthly series (program ignored, always SUM).
  * Returns null on any failure so the caller can fall back.
  */

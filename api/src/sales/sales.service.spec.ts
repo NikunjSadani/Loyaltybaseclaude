@@ -8,7 +8,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import type { ExecutionContext } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
-import { SalesService, flooredScore, aggregateTargetMet, scoreStatusOf } from './sales.service';
+import { SalesService, flooredScore, aggregateTargetMet, scoreStatusOf, isSalesTargetOutlet } from './sales.service';
 import { SalesController } from './sales.controller';
 import { RolesGuard } from '../common/guards/roles.guard';
 import { ROLES_KEY } from '../common/decorators/roles.decorator';
@@ -196,7 +196,7 @@ describe('SalesService', () => {
           outlet: {
             id: 'o1', outletCode: 'O1',
             isActive: true, // APPROVED → active → in the target-% set
-            partner: { kycSubmissions: [{ status: 'APPROVED' }] },
+            partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] },
           },
         },
         {
@@ -303,7 +303,7 @@ describe('SalesService', () => {
       // A primary KPI + one assigned outlet so the primary target/achievement reads
       // actually run (they short-circuit when there is no primary KPI / no outlet).
       mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
-        { salesUserId: 'sub1', outlet: { id: 'o1', outletCode: 'O1', partner: { kycSubmissions: [{ status: 'APPROVED' }] } } },
+        { salesUserId: 'sub1', outlet: { id: 'o1', outletCode: 'O1', partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
       ]);
       mockPrisma.kpiDef.findMany.mockResolvedValue([{ code: 'SALES', isPrimary: true }]);
       mockPrisma.outletTarget.findMany.mockResolvedValue([]);
@@ -516,6 +516,38 @@ describe('SalesService', () => {
       // The outlet query reaches the ISR under the deleted SO; the deleted SO itself is not in the team.
       const where = mockPrisma.salesUserAssignment.findMany.mock.calls[0][0].where;
       expect([...where.salesUserId.in].sort()).toEqual(['asm', 'isr1']);
+    });
+
+    it('KYC phone pre-check parity: partnerPhone = a live non-parent partner\'s phone only; phoneUniqueness = the tenant policy (null on a failed read)', async () => {
+      mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'caller-su' });
+      mockPrisma.salesUser.findMany.mockResolvedValue([{ id: 'caller-su', reportingToId: null }]);
+      const row = (id: string, phone: string | null, partner: unknown) => ({
+        outlet: { id, outletCode: id, name: id, phone, city: 'C', district: 'D', state: 'S', outletType: { code: 'RETAIL' }, partner },
+      });
+      const p = (id: string, phone: string, extra: Record<string, unknown> = {}) => ({
+        id, phone, isParent: false, deletedAt: null, wallets: [], _count: { kycSubmissions: 0 }, kycSubmissions: [], ...extra,
+      });
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+        row('enrolled', '9000000001', p('cp1', '+91 98765 00088', { outlets: [{ parentId: 'G' }, { parentId: 'H' }, { parentId: 'G' }] })),
+        row('unenrolled', '9000000002', null),
+        row('parent-partner', null, p('cp2', '9000000003', { isParent: true })),
+        row('removed-partner', null, p('cp3', '9000000004', { deletedAt: new Date() })),
+      ]);
+      mockTenantSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: VIS_CONFIG, uniquenessPolicy: { phone: true } });
+      const res = await service.getMyOutlets(caller);
+      const byId = Object.fromEntries(res.outlets.map((o: { id: string; partnerPhone: unknown }) => [o.id, o.partnerPhone]));
+      expect(byId).toEqual({ enrolled: '+91 98765 00088', unenrolled: null, 'parent-partner': null, 'removed-partner': null });
+      expect(res.phoneUniqueness).toBe(true);
+      // The partner's owner groups (any of its outlets) — the server's `outlets.some.parentId` set; [] without a partner.
+      const groups = Object.fromEntries(res.outlets.map((o: { id: string; partnerGroupIds: unknown }) => [o.id, o.partnerGroupIds]));
+      expect(groups).toEqual({ enrolled: ['G', 'H'], unenrolled: [], 'parent-partner': [], 'removed-partner': [] });
+      const partnerSelect = mockPrisma.salesUserAssignment.findMany.mock.calls[0][0].include.outlet.select.partner.select;
+      expect(partnerSelect.outlets).toEqual({ where: { parentId: { not: null } }, select: { parentId: true }, distinct: ['parentId'] });
+
+      mockTenantSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: VIS_CONFIG, uniquenessPolicy: { phone: false } });
+      expect((await service.getMyOutlets(caller)).phoneUniqueness).toBe(false);
+      mockTenantSettings.getEffectiveSettings.mockRejectedValue(new Error('settings down'));
+      expect((await service.getMyOutlets(caller)).phoneUniqueness).toBeNull();
     });
 
     it('G1: notInterestedBlock = APPROVED (ever approved, even if the latest re-KYC was rejected) / IN_REVIEW (latest in flight) / null', async () => {
@@ -1252,7 +1284,7 @@ describe('SalesService', () => {
     it('sums target + achieved per KPI across the rep\'s outlets, primary first, with pace', async () => {
       mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'su1' });
       mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
-        { outlet: { outletCode: 'O1', isActive: true } }, { outlet: { outletCode: 'O2', isActive: true } },
+        { outlet: { outletCode: 'O1', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } }, { outlet: { outletCode: 'O2', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
       ]);
       mockPrisma.outletTarget.findFirst.mockResolvedValue({ month: '2026-05' });
       // current-month targets: two outlets
@@ -1294,9 +1326,9 @@ describe('SalesService', () => {
     it('OUTLET_COUNT roll-up counts outlets that met their own target (not a sum)', async () => {
       mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'su1' });
       mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
-        { outlet: { outletCode: 'O1', isActive: true } },
-        { outlet: { outletCode: 'O2', isActive: true } },
-        { outlet: { outletCode: 'O3', isActive: true } },
+        { outlet: { outletCode: 'O1', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
+        { outlet: { outletCode: 'O2', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
+        { outlet: { outletCode: 'O3', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
       ]);
       mockPrisma.outletTarget.findMany
         .mockResolvedValueOnce([
@@ -1325,9 +1357,9 @@ describe('SalesService', () => {
     it('SUM "vs target" achieved counts TARGETED outlets only; untargeted sales apart; no data → null (owner 2026-11-27)', async () => {
       mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'su1' });
       mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
-        { outlet: { outletCode: 'O1', isActive: true } },
-        { outlet: { outletCode: 'O2', isActive: true } },
-        { outlet: { outletCode: 'O3', isActive: true } },
+        { outlet: { outletCode: 'O1', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
+        { outlet: { outletCode: 'O2', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
+        { outlet: { outletCode: 'O3', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
       ]);
       mockPrisma.outletTarget.findMany
         .mockResolvedValueOnce([
@@ -1359,7 +1391,7 @@ describe('SalesService', () => {
 
     it('round-6 #6: OUTLET_COUNT KPI with targets but NO achievement imported → achieved null (not "0 met")', async () => {
       mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'su1' });
-      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([{ outlet: { outletCode: 'O1', isActive: true } }]);
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([{ outlet: { outletCode: 'O1', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } }]);
       mockPrisma.outletTarget.findMany.mockResolvedValueOnce([{ outletCode: 'O1', targetValues: { LINES: 10 } }]).mockResolvedValueOnce([]);
       mockPrisma.outletSalesRecord.findMany.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
       mockPrisma.kpiDef.findMany.mockResolvedValue([{ code: 'LINES', label: 'Lines', unit: 'Unit', isPrimary: true, order: 1, rollup: 'OUTLET_COUNT' }]);
@@ -1372,7 +1404,7 @@ describe('SalesService', () => {
       // for the current month; picking the latest TARGET month showed 0 achievement.
       const cm = currentMonthKey();
       mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'su1' });
-      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([{ outlet: { outletCode: 'O1', isActive: true } }]);
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([{ outlet: { outletCode: 'O1', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } }]);
       mockPrisma.outletTarget.findMany
         .mockResolvedValueOnce([{ targetValues: { MONTH: 100 } }]) // target for the current month
         .mockResolvedValueOnce([]);                                // trend
@@ -1402,9 +1434,9 @@ describe('SalesService', () => {
       mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'su1' });
       mockPrisma.salesUser.findMany.mockResolvedValue([{ id: 'su1', reportingToId: null }]);
       mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
-        { outlet: { outletCode: 'O1', isActive: true } },
-        { outlet: { outletCode: 'O2', isActive: true } },
-        { outlet: { outletCode: 'O3', isActive: true } },
+        { outlet: { outletCode: 'O1', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
+        { outlet: { outletCode: 'O2', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
+        { outlet: { outletCode: 'O3', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
       ]);
     });
 
@@ -1505,7 +1537,7 @@ describe('SalesService', () => {
       // A pending (isActive:false) outlet is in `all` but NOT `active`; the single-outlet trend
       // must still show its data so it matches the detail-page card's scope (not an empty chart).
       mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
-        { outlet: { outletCode: 'O1', isActive: true } },
+        { outlet: { outletCode: 'O1', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
         { outlet: { outletCode: 'O4', isActive: false } },
       ]);
       mockPrisma.kpiDef.findMany.mockResolvedValue([
@@ -1548,7 +1580,8 @@ describe('SalesService', () => {
       user: { name, phone: '' }, hierarchyLevel: { code: 'SO', name: 'SO' },
       _count: { subordinates: 1 },
     });
-    const approved = { partner: { kycSubmissions: [{ status: 'APPROVED' }] } };
+    // My Team counts KYC-approved AND active outlets (owner 2026-12-15) → fixtures are active unless stated.
+    const approved = { isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } };
 
     function primeHappy() {
       mockPrisma.salesUser.findFirst.mockResolvedValue({
@@ -1673,7 +1706,7 @@ describe('SalesService', () => {
       const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
       expect(res.mode).toBe('OVERVIEW');
       // kpis = ALL tenant KpiDefs, ordered by KpiDef.order.
-      expect(res.kpis).toEqual([{ code: 'A', label: 'KPI A' }, { code: 'B', label: 'KPI B' }]);
+      expect(res.kpis).toEqual([{ code: 'A', label: 'KPI A', unit: '', rollup: 'SUM' }, { code: 'B', label: 'KPI B', unit: '', rollup: 'SUM' }]); // unit: additive 2026-12-15
       // No memberId → no `member` on the root call.
       expect(res).not.toHaveProperty('member');
       expect(res.filterOptions.kpis).toEqual([{ code: 'A', label: 'KPI A' }, { code: 'B', label: 'KPI B' }]);
@@ -1743,7 +1776,7 @@ describe('SalesService', () => {
       expect(res.mode).toBe('OVERVIEW');
       expect(res.members).toEqual([]);
       expect(res.summary).toEqual({ outlets: 0, kycDone: 0, kycPending: 0, avgScore: null });
-      expect(res.kpis).toEqual([{ code: 'A', label: 'KPI A' }]);
+      expect(res.kpis).toEqual([{ code: 'A', label: 'KPI A', unit: '', rollup: 'SUM' }]);
     });
 
     it('SINGLE mode (explicit real kpi) still returns the old shape + a mode:SINGLE flag', async () => {
@@ -1765,6 +1798,171 @@ describe('SalesService', () => {
       await expect(service.getTeamView(caller, { memberId: 'x' })).rejects.toThrow('Forbidden');
     });
 
+    // ── MONEY LINE + team totals (owner-approved 2026-12-15, platform-wide) ──────────────────
+    // Population (owner 2026-12-15): KYC-APPROVED **and ACTIVE** outlets — for the % AND the ₹.
+    describe('money line (absolute achieved / target) + team totals', () => {
+      // root(ASM) → so1 → isr1 ; root → so2 → isr2 ; root holds O9 itself ; O5 is assigned to BOTH isr1 + isr2.
+      // O2 = KYC pending ; O6 = KYC approved but INACTIVE ; O7 = no target, net RETURNS (-2,000).
+      const pending = { partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'PENDING' }] } };
+      function primeMoney(kpis: unknown[] = [
+        { code: 'TOTAL', label: 'Total', unit: 'INR', isPrimary: true, order: 1 },
+        { code: 'LINES', label: 'Lines', unit: 'Lines', isPrimary: false, order: 2 },
+        { code: 'FB', label: 'Focus Brand', unit: 'INR', rollup: 'OUTLET_COUNT', isPrimary: false, order: 3 },
+      ]) {
+        mockPrisma.salesUser.findFirst.mockResolvedValue({
+          id: 'root', user: { name: 'Root', phone: '' },
+          hierarchyLevel: { code: 'ASM', name: 'ASM', level: 3 },
+          subordinates: [sub('so1', 'SO One', 'SO1'), sub('so2', 'SO Two', 'SO2')],
+        });
+        mockPrisma.salesUser.findMany.mockResolvedValue(edges);
+        mockPrisma.kpiDef.findMany.mockResolvedValue(kpis);
+        const o = (salesUserId: string, id: string, code: string, programName: string, kyc: object = approved) =>
+          ({ salesUserId, outlet: { id, outletCode: code, programName, outletType: { code: 'SSS', name: 'Retailer' }, ...kyc } });
+        mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+          o('isr1', 'o1', 'O1', 'RLP'),
+          o('isr1', 'o2', 'O2', 'RLP', pending),
+          o('isr1', 'o6', 'O6', 'RLP', { ...approved, isActive: false }),
+          o('isr1', 'o5', 'O5', 'RLP'),
+          o('isr2', 'o5', 'O5', 'RLP'), // the SAME outlet in a second branch
+          o('isr2', 'o3', 'O3', 'BSC'),
+          o('isr2', 'o7', 'O7', 'RLP'),
+          o('root', 'o9', 'O9', 'BSC'), // the root's own outlet (in no member's subtree)
+        ]);
+        mockPrisma.outletTarget.findMany.mockResolvedValue([
+          { outletCode: 'O1', targetValues: { TOTAL: 100000, LINES: 10, FB: 1 } },
+          { outletCode: 'O2', targetValues: { TOTAL: 50000 } },
+          { outletCode: 'O6', targetValues: { TOTAL: 8000, FB: 1 } },
+          { outletCode: 'O5', targetValues: { TOTAL: 20000 } },
+          { outletCode: 'O3', targetValues: { TOTAL: 30000, FB: 1 } },
+          { outletCode: 'O9', targetValues: { TOTAL: 5000 } },
+        ]);
+        mockPrisma.outletSalesRecord.findMany.mockResolvedValue([
+          { outletCode: 'O1', kpiValues: { TOTAL: 40000, LINES: 4, FB: 1 } },
+          { outletCode: 'O2', kpiValues: { TOTAL: 10000 } },
+          { outletCode: 'O6', kpiValues: { TOTAL: 9000, FB: 1 } },
+          { outletCode: 'O5', kpiValues: { TOTAL: 25000 } },
+          { outletCode: 'O3', kpiValues: { TOTAL: 30000, LINES: 7, FB: 0 } }, // LINES sale with NO LINES target
+          { outletCode: 'O7', kpiValues: { TOTAL: -2000 } },                   // returns at an untargeted outlet
+          { outletCode: 'O9', kpiValues: { TOTAL: 1000 } },
+        ]);
+      }
+      const byId = (res: any, id: string) => res.members.find((m: { id: string }) => m.id === id);
+      const pair = (achieved: number | null, target: number | null, extra: Record<string, unknown> = {}) =>
+        ({ achieved, target, untargeted: 0, outletsWithTarget: 0, outletsAtTarget: 0, excludedTarget: 0, excludedOutlets: 0,
+          excludedSales: 0, excludedSalesOutlets: 0, excludedReasons: {}, ...extra });
+      // so1's excluded outlets: O2 (KYC pending: ₹50,000 target, ₹10,000 sales) + O6 (approved, inactive: ₹8,000 / ₹9,000).
+      const SO1_EX = { excludedTarget: 58000, excludedOutlets: 2, excludedSales: 19000, excludedSalesOutlets: 2,
+        excludedReasons: { 'KYC not approved': 1, 'outlet inactive': 1 } };
+
+      it('OVERVIEW: member pair over KYC-approved + ACTIVE outlets only; pending + inactive targets reported apart; moneyKpi names it', async () => {
+        primeMoney();
+        const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
+        expect(res.moneyKpi).toEqual({ code: 'TOTAL', label: 'Total', unit: 'INR', rollup: 'SUM' });
+        expect(res.kpis).toEqual([
+          { code: 'TOTAL', label: 'Total', unit: 'INR', rollup: 'SUM' },
+          { code: 'LINES', label: 'Lines', unit: 'Lines', rollup: 'SUM' },
+          { code: 'FB', label: 'Focus Brand', unit: 'INR', rollup: 'OUTLET_COUNT' },
+        ]);
+        // so1 = O1 + O5 ; O2 (pending, ₹50,000) + O6 (approved but inactive, ₹8,000) are NOT counted but stated.
+        expect(byId(res, 'so1').total).toEqual(pair(65000, 120000, { outletsWithTarget: 2, outletsAtTarget: 1, ...SO1_EX }));
+        // so2 = O5 + O3 (met) ; O7's returns (-2,000) kept apart, never dropped.
+        expect(byId(res, 'so2').total).toEqual(pair(55000, 50000, { untargeted: -2000, outletsWithTarget: 2, outletsAtTarget: 2 }));
+        // The % is outletsAtTarget ÷ outletsWithTarget over the SAME set (O6 met its target but is inactive → out).
+        expect(byId(res, 'so1').kpiPercents.TOTAL).toBe(50);
+        // Per-member kpiValues are NOT sent (the UI never used them).
+        expect(byId(res, 'so1')).not.toHaveProperty('kpiValues');
+      });
+
+      it('the % ignores an approved-but-INACTIVE outlet too (same set as the ₹)', async () => {
+        primeMoney();
+        mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+          { salesUserId: 'isr1', outlet: { id: 'o6', outletCode: 'O6', programName: 'RLP', outletType: { code: 'SSS', name: 'Retailer' }, ...approved, isActive: false } },
+        ]);
+        const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
+        expect(byId(res, 'so1').kpiPercents.TOTAL).toBeNull();
+        expect(byId(res, 'so1').kycDone).toBe(1); // population counts are unchanged (KYC is approved)
+        expect(byId(res, 'so1').total).toEqual(pair(null, null, {
+          excludedTarget: 8000, excludedOutlets: 1, excludedSales: 9000, excludedSalesOutlets: 1, excludedReasons: { 'outlet inactive': 1 } }));
+      });
+
+      it('TEAM total = the root\'s unique eligible outlets (shared O5 once, root-held O9 in) — NOT the sum of rows; per-KPI incl. OUTLET_COUNT as counts', async () => {
+        primeMoney();
+        const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
+        // O1,O5,O3,O9: target 155,000 ; achieved 96,000 ; 2 of 4 at target (O5, O3) ; O7 returns apart.
+        expect(res.summary.total).toEqual(pair(96000, 155000, { untargeted: -2000, outletsWithTarget: 4, outletsAtTarget: 2, ...SO1_EX }));
+        const memberSum = res.members.reduce((s: number, m: any) => s + m.total.target, 0);
+        expect(memberSum).toBe(170000); // O5 in both branches — exactly the double count the team total avoids
+        expect(res.summary.kpiValues.LINES).toEqual(pair(4, 10, { untargeted: 7, outletsWithTarget: 1, outletsAtTarget: 0 }));
+        // OUTLET_COUNT KPI: never a summed ₹ — target/achieved ARE outlet counts (O1 met, O3 not; O6 inactive → excluded).
+        expect(res.summary.kpiValues.FB).toEqual(pair(1, 2, {
+          outletsWithTarget: 2, outletsAtTarget: 1, excludedTarget: 1, excludedOutlets: 1, excludedReasons: { 'outlet inactive': 1 } }));
+      });
+
+      it('nested downline: a drill-down into so1 totals so1\'s WHOLE subtree (isr1\'s outlets)', async () => {
+        primeMoney();
+        mockPrisma.salesUser.findFirst.mockResolvedValue({
+          id: 'so1', user: { name: 'SO One', phone: '' },
+          hierarchyLevel: { code: 'SO', name: 'SO', level: 2 },
+          subordinates: [{ ...sub('isr1', 'ISR One', 'I1'), _count: { subordinates: 0 } }],
+        });
+        const res: any = await service.getTeamView(caller, { memberId: 'so1', kpi: 'OVERVIEW' });
+        const so1Pair = pair(65000, 120000, { outletsWithTarget: 2, outletsAtTarget: 1, ...SO1_EX });
+        expect(res.summary.total).toEqual(so1Pair);
+        expect(byId(res, 'isr1').total).toEqual(so1Pair);
+      });
+
+      it('the programme filter narrows both the member pairs and the team total', async () => {
+        primeMoney();
+        const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW', program: 'BSC' });
+        expect(byId(res, 'so1').total).toEqual(pair(null, null)); // nothing BSC
+        expect(byId(res, 'so2').total).toEqual(pair(30000, 30000, { outletsWithTarget: 1, outletsAtTarget: 1 }));
+        expect(res.summary.total).toEqual(pair(31000, 35000, { outletsWithTarget: 2, outletsAtTarget: 1 })); // O3 + O9
+      });
+
+      it('targets but no sales imported → achieved null ("No sales yet"), never ₹0', async () => {
+        primeMoney();
+        mockPrisma.outletSalesRecord.findMany.mockResolvedValue([]);
+        const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
+        expect(byId(res, 'so1').total).toEqual(pair(null, 120000, { outletsWithTarget: 2, outletsAtTarget: null,
+          excludedTarget: 58000, excludedOutlets: 2, excludedReasons: { 'KYC not approved': 1, 'outlet inactive': 1 } }));
+      });
+
+      it('SINGLE mode: the selected KPI\'s pair per member + team total; moneyKpi = the selected KPI (non-INR unit)', async () => {
+        primeMoney();
+        const res: any = await service.getTeamView(caller, { kpi: 'LINES' });
+        expect(res.mode).toBe('SINGLE');
+        expect(res.moneyKpi).toEqual({ code: 'LINES', label: 'Lines', unit: 'Lines', rollup: 'SUM' });
+        expect(byId(res, 'so1').total).toEqual(pair(4, 10, { outletsWithTarget: 1, outletsAtTarget: 0 }));
+        expect(byId(res, 'so2').total).toEqual(pair(7, null));
+        expect(res.summary.total).toEqual(pair(4, 10, { untargeted: 7, outletsWithTarget: 1, outletsAtTarget: 0 }));
+      });
+
+      it('SINGLE mode on an OUTLET_COUNT KPI: counts, never a summed amount', async () => {
+        primeMoney();
+        const res: any = await service.getTeamView(caller, { kpi: 'FB' });
+        expect(res.moneyKpi).toMatchObject({ code: 'FB', rollup: 'OUTLET_COUNT' });
+        expect(byId(res, 'so1').total).toEqual(pair(1, 1, {
+          outletsWithTarget: 1, outletsAtTarget: 1, excludedTarget: 1, excludedOutlets: 1, excludedReasons: { 'outlet inactive': 1 } }));
+        expect(byId(res, 'so2').total).toEqual(pair(0, 1, { outletsWithTarget: 1, outletsAtTarget: 0 }));
+      });
+
+      it('no enabled KPI → moneyKpi null, member total null', async () => {
+        primeMoney([]);
+        const res: any = await service.getTeamView(caller, {});
+        expect(res.moneyKpi).toBeNull();
+        expect(byId(res, 'so1').total).toBeNull();
+        expect(res.summary.total).toBeNull();
+      });
+
+      it('aggregate is one batch: no per-member target/achievement reads (set-based)', async () => {
+        primeMoney();
+        await service.getTeamView(caller, { kpi: 'OVERVIEW' });
+        expect(mockPrisma.outletTarget.findMany).toHaveBeenCalledTimes(1);
+        expect(mockPrisma.outletSalesRecord.findMany).toHaveBeenCalledTimes(1);
+        expect(mockPrisma.salesUserAssignment.findMany).toHaveBeenCalledTimes(1);
+      });
+    });
+
     // ── VISIBILITY pseudo-KPI (visibility-ENABLED tenants only) ──────────────────────────────
     describe('VISIBILITY pseudo-KPI', () => {
       // Root → so1 (isr1), so2 (isr2). All outlets are SSS (∈ outletScope ['SSS']), APPROVED + active.
@@ -1782,7 +1980,7 @@ describe('SalesService', () => {
         mockPrisma.salesUser.findMany.mockResolvedValue(edges);
         mockPrisma.kpiDef.findMany.mockResolvedValue([{ code: 'K', label: 'KPI K', isPrimary: true, order: 1 }]);
         const sss = (id: string, code: string) => ({
-          id, outletCode: code, isActive: true, programName: 'Unnati',
+          id, outletCode: code, programName: 'Unnati',
           outletType: { code: 'SSS', name: 'Retailer' }, ...approved,
         });
         mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
@@ -1828,7 +2026,7 @@ describe('SalesService', () => {
         const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
         expect(res.mode).toBe('OVERVIEW');
         // VISIBILITY appended AFTER the real KpiDefs, in both kpis[] and the filter options.
-        expect(res.kpis).toEqual([{ code: 'K', label: 'KPI K' }, { code: 'VISIBILITY', label: 'Visibility' }]);
+        expect(res.kpis).toEqual([{ code: 'K', label: 'KPI K', unit: '', rollup: 'SUM' }, { code: 'VISIBILITY', label: 'Visibility', unit: '', rollup: 'OUTLET_COUNT' }]);
         expect(res.filterOptions.kpis).toEqual([
           { code: 'K', label: 'KPI K' }, { code: 'VISIBILITY', label: 'Visibility' },
         ]);
@@ -1872,8 +2070,8 @@ describe('SalesService', () => {
         primeVisibility();
         // Flip every outlet out of scope (WHOLESALER ∉ ['SSS']) → den 0 everywhere → null.
         mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
-          { salesUserId: 'isr1', outlet: { id: 'o1', outletCode: 'O1', isActive: true, programName: 'Unnati', outletType: { code: 'WHOLESALER', name: 'Wholesaler' }, ...approved } },
-          { salesUserId: 'isr2', outlet: { id: 'o3', outletCode: 'O3', isActive: true, programName: 'BSC', outletType: { code: 'WHOLESALER', name: 'Wholesaler' }, ...approved } },
+          { salesUserId: 'isr1', outlet: { id: 'o1', outletCode: 'O1', programName: 'Unnati', outletType: { code: 'WHOLESALER', name: 'Wholesaler' }, ...approved } },
+          { salesUserId: 'isr2', outlet: { id: 'o3', outletCode: 'O3', programName: 'BSC', outletType: { code: 'WHOLESALER', name: 'Wholesaler' }, ...approved } },
         ]);
         const res: any = await service.getTeamView(caller, { kpi: 'OVERVIEW' });
         const so1 = res.members.find((m: { id: string }) => m.id === 'so1')!;
@@ -1883,7 +2081,7 @@ describe('SalesService', () => {
         // SINGLE visibility mode: null den → achievedPct null.
         primeVisibility();
         mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
-          { salesUserId: 'isr1', outlet: { id: 'o1', outletCode: 'O1', isActive: true, programName: 'Unnati', outletType: { code: 'WHOLESALER', name: 'Wholesaler' }, ...approved } },
+          { salesUserId: 'isr1', outlet: { id: 'o1', outletCode: 'O1', programName: 'Unnati', outletType: { code: 'WHOLESALER', name: 'Wholesaler' }, ...approved } },
         ]);
         const single: any = await service.getTeamView(caller, { kpi: 'VISIBILITY' });
         expect(single.members[0]).toMatchObject({ id: 'so1', outletsWithTarget: 0, achievedPct: null });
@@ -1893,13 +2091,13 @@ describe('SalesService', () => {
         primeVisibility();
         mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
           // in-scope + APPROVED + active → counts (den), with an approved capture → num.
-          { salesUserId: 'isr1', outlet: { id: 'o1', outletCode: 'O1', isActive: true, programName: 'Unnati', outletType: { code: 'SSS', name: 'Retailer' }, ...approved } },
+          { salesUserId: 'isr1', outlet: { id: 'o1', outletCode: 'O1', programName: 'Unnati', outletType: { code: 'SSS', name: 'Retailer' }, ...approved } },
           // in-scope type but INACTIVE (KYC not approved yet) → excluded.
-          { salesUserId: 'isr1', outlet: { id: 'o2', outletCode: 'O2', isActive: false, programName: 'Unnati', outletType: { code: 'SSS', name: 'Retailer' }, ...approved } },
+          { salesUserId: 'isr1', outlet: { id: 'o2', outletCode: 'O2', programName: 'Unnati', outletType: { code: 'SSS', name: 'Retailer' }, ...approved, isActive: false } },
           // in-scope type, active, but PARKED → excluded (the old in-memory check missed this).
-          { salesUserId: 'isr1', outlet: { id: 'o4', outletCode: 'O4', isActive: true, kycIntent: 'PARKED', programName: 'Unnati', outletType: { code: 'SSS', name: 'Retailer' }, ...approved } },
+          { salesUserId: 'isr1', outlet: { id: 'o4', outletCode: 'O4', kycIntent: 'PARKED', programName: 'Unnati', outletType: { code: 'SSS', name: 'Retailer' }, ...approved } },
           // in-scope type, active, but DEACTIVATED → excluded (the old in-memory check missed this too).
-          { salesUserId: 'isr1', outlet: { id: 'o5', outletCode: 'O5', isActive: true, deactivatedAt: new Date('2026-01-02T00:00:00Z'), programName: 'Unnati', outletType: { code: 'SSS', name: 'Retailer' }, ...approved } },
+          { salesUserId: 'isr1', outlet: { id: 'o5', outletCode: 'O5', deactivatedAt: new Date('2026-01-02T00:00:00Z'), programName: 'Unnati', outletType: { code: 'SSS', name: 'Retailer' }, ...approved } },
         ]);
         const res: any = await service.getTeamView(caller, { kpi: 'VISIBILITY' });
         const so1 = res.members.find((m: { id: string }) => m.id === 'so1')!;
@@ -1913,7 +2111,7 @@ describe('SalesService', () => {
         const res: any = await service.getTeamView(caller, { kpi: 'VISIBILITY' });
         // kpi=VISIBILITY on a disabled tenant → OVERVIEW (safe default), no VISIBILITY column.
         expect(res.mode).toBe('OVERVIEW');
-        expect(res.kpis).toEqual([{ code: 'A', label: 'KPI A' }, { code: 'B', label: 'KPI B' }]);
+        expect(res.kpis).toEqual([{ code: 'A', label: 'KPI A', unit: '', rollup: 'SUM' }, { code: 'B', label: 'KPI B', unit: '', rollup: 'SUM' }]);
         expect(res.filterOptions.kpis).toEqual([{ code: 'A', label: 'KPI A' }, { code: 'B', label: 'KPI B' }]);
         for (const m of res.members) expect(m.kpiPercents).not.toHaveProperty('VISIBILITY');
         // No visibility reads happen at all when the tenant is OFF.
@@ -2011,7 +2209,7 @@ describe('SalesService', () => {
     // One APPROVED (isActive:true) outlet OA and one PENDING (isActive:false) outlet OP,
     // each with a target + achievement row for the current month.
     const APPROVED_AND_PENDING_ASSIGNMENTS = [
-      { outlet: { outletCode: 'OA', isActive: true } },  // approved + active
+      { outlet: { outletCode: 'OA', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },  // approved + active
       { outlet: { outletCode: 'OP', isActive: false } }, // pending → excluded from KPI
     ];
     const KPIS = [{ code: 'SALES', label: 'Sales', unit: 'Litre', isPrimary: true }];
@@ -2024,6 +2222,89 @@ describe('SalesService', () => {
       { outletCode: 'OA', kpiValues: { SALES: 70 } },
       { outletCode: 'OP', kpiValues: { SALES: 10 } },
     ];
+
+    it('owner 2026-12-15: getTargets counts ONLY canonical-payable + ACTIVE + listed outlets (re-KYC pending / parked / deleted / inactive out); excluded targets returned apart', async () => {
+      mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'su1' });
+      mockPrisma.salesUser.findMany.mockResolvedValue([{ id: 'su1', reportingToId: null }]);
+      const appr = { partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } };
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+        { outlet: { outletCode: 'OK', isActive: true, ...appr } },                                              // counted
+        { outlet: { outletCode: 'RK', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'PENDING' }] } } }, // active, latest re-KYC pending
+        { outlet: { outletCode: 'IN', isActive: false, ...appr } },                                             // approved but inactive
+        { outlet: { outletCode: 'PK', isActive: true, kycIntent: 'PARKED', ...appr } },                         // admin-parked
+        { outlet: { outletCode: 'DL', isActive: true, deletedAt: new Date('2026-12-01'), ...appr } },           // soft-deleted
+      ]);
+      mockPrisma.kpiDef.findMany.mockResolvedValue(KPIS);
+      // Faithful mock: return the target rows for whichever codes are asked for.
+      const allTargets = ['OK', 'RK', 'IN', 'PK', 'DL'].map((c) => ({ outletCode: c, targetValues: { SALES: 100 } }));
+      mockPrisma.outletTarget.findMany.mockImplementation(({ where }: any) =>
+        Promise.resolve(allTargets.filter((r) => (where.outletCode?.in ?? []).includes(r.outletCode))));
+      const allSales = [{ outletCode: 'OK', kpiValues: { SALES: 60 } }, { outletCode: 'RK', kpiValues: { SALES: 30 } }, { outletCode: 'DL', kpiValues: { SALES: 99 } }];
+      mockPrisma.outletSalesRecord.findMany.mockImplementation(({ where }: any) =>
+        Promise.resolve(allSales.filter((r) => (where.outletCode?.in ?? []).includes(r.outletCode))));
+      const res: any = await service.getTargets(caller, '2026-05');
+      expect(mockPrisma.outletTarget.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({ where: expect.objectContaining({ outletCode: { in: ['OK'] } }) }),
+      );
+      expect(res.outletCount).toBe(1);
+      expect(res.kpis[0]).toMatchObject({ code: 'SALES', target: 100, achieved: 60 });
+      // The other 4 outlets' targets are NOT counted but stated (never a silent drop).
+      // LISTED excluded outlets only: RK (re-KYC pending) + IN (inactive). PK (parked) + DL (deleted) are HIDDEN —
+      // never revealed on the card.
+      expect(res.excluded).toEqual([
+        { code: 'SALES', name: 'Sales', unit: 'Litre', isPrimary: true, order: 0, rollup: 'SUM', target: 200, outlets: 2,
+          sales: 30, salesOutlets: 1, reasons: { 'KYC not approved': 1, 'outlet inactive': 1 } },
+      ]);
+    });
+
+    it('owner 2026-12-15: ALL targets on excluded outlets → empty kpis + `excluded` (never a silent empty card)', async () => {
+      mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'su1' });
+      mockPrisma.salesUser.findMany.mockResolvedValue([{ id: 'su1', reportingToId: null }]);
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+        { outlet: { outletCode: 'RK', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'PENDING' }] } } },
+      ]);
+      mockPrisma.kpiDef.findMany.mockResolvedValue(KPIS);
+      mockPrisma.outletTarget.findMany.mockResolvedValue([{ outletCode: 'RK', targetValues: { SALES: 50 } }]);
+      mockPrisma.outletSalesRecord.findMany.mockResolvedValue([]);
+      const res: any = await service.getTargets(caller, '2026-05');
+      expect(res).toMatchObject({ outletCount: 0, kpis: [], trend: [] });
+      expect(res.excluded).toEqual([expect.objectContaining({ code: 'SALES', target: 50, outlets: 1, reasons: { 'KYC not approved': 1 } })]);
+    });
+
+    it('owner 2026-12-15: getTargetTrend (aggregate view) uses the SAME population as the card', async () => {
+      mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'su1' });
+      mockPrisma.salesUser.findMany.mockResolvedValue([{ id: 'su1', reportingToId: null }]);
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+        { outlet: { outletCode: 'OK', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
+        { outlet: { outletCode: 'RK', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'PENDING' }] } } },
+      ]);
+      mockPrisma.kpiDef.findMany.mockResolvedValue(KPIS);
+      mockPrisma.outletTarget.findMany.mockResolvedValue([]);
+      mockPrisma.outletSalesRecord.findMany.mockResolvedValue([]);
+      mockPrisma.outletTarget.findMany.mockImplementation(({ where }: any) =>
+        Promise.resolve((where.outletCode?.in ?? []).includes('RK') ? [{ outletCode: 'RK', targetValues: { SALES: 70 } }] : []));
+      const res: any = await service.getTargetTrend(caller);
+      // The chart's series reads ONLY the counted outlet; the excluded one is a separate, stated read.
+      const seriesCalls = mockPrisma.outletTarget.findMany.mock.calls.filter((c: any) => !(c[0].where.outletCode?.in ?? []).includes('RK'));
+      expect(seriesCalls.length).toBeGreaterThan(0);
+      for (const call of seriesCalls) expect(call[0].where.outletCode).toEqual({ in: ['OK'] });
+      expect(res.outletCount).toBe(1);
+      expect(res.excluded).toMatchObject({ target: 70, outlets: 1, reasons: { 'KYC not approved': 1 } });
+    });
+
+    it('owner 2026-12-15: getTargetTrend with NOTHING counted still returns the excluded summary (the card explains)', async () => {
+      mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'su1' });
+      mockPrisma.salesUser.findMany.mockResolvedValue([{ id: 'su1', reportingToId: null }]);
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+        { outlet: { outletCode: 'RK', isActive: false, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'PENDING' }] } } },
+      ]);
+      mockPrisma.kpiDef.findMany.mockResolvedValue(KPIS);
+      mockPrisma.outletTarget.findMany.mockResolvedValue([{ outletCode: 'RK', targetValues: { SALES: 70 } }]);
+      mockPrisma.outletSalesRecord.findMany.mockResolvedValue([]);
+      const res: any = await service.getTargetTrend(caller);
+      expect(res.outletCount).toBe(0);
+      expect(res.excluded).toMatchObject({ target: 70, outlets: 1, sales: 0, reasons: { 'KYC not approved': 1 } });
+    });
 
     it('(a) getTargets hero card counts ONLY the approved+active outlet', async () => {
       mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'su1' });
@@ -2064,7 +2345,7 @@ describe('SalesService', () => {
       mockPrisma.salesHierarchyLevel.findFirst.mockResolvedValue(null);
       mockPrisma.salesHierarchyLevel.findMany.mockResolvedValue([]);
       mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
-        { salesUserId: 'su-me', outlet: { outletCode: 'OA', isActive: true } },
+        { salesUserId: 'su-me', outlet: { outletCode: 'OA', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
         { salesUserId: 'su-me', outlet: { outletCode: 'OP', isActive: false } },
       ]);
       mockPrisma.kpiDef.findMany.mockResolvedValue(PRIMARY);
@@ -2082,6 +2363,27 @@ describe('SalesService', () => {
       expect(res.entries[0].activeOutlets).toBe(1);
     });
 
+    it('owner 2026-12-15: getLeaderboard drops an ACTIVE outlet whose owner KYC is a pending re-KYC (same rule as My Team)', async () => {
+      mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'su-me', userId: 'user-mgr', reportingToId: 'rm1', hierarchyLevelId: 'L1', region: 'North' });
+      mockPrisma.salesUser.findMany.mockResolvedValue([
+        { id: 'su-me', userId: 'user-mgr', reportingToId: 'rm1', hierarchyLevelId: 'L1', region: 'North', zone: null, isActive: true, user: { name: 'Me' } },
+        { id: 'rm1', userId: 'user-rm1', reportingToId: null, hierarchyLevelId: 'L2', region: 'North', zone: null, isActive: true, user: { name: 'RM One' } },
+      ]);
+      mockPrisma.salesHierarchyLevel.findFirst.mockResolvedValue(null);
+      mockPrisma.salesHierarchyLevel.findMany.mockResolvedValue([]);
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+        { salesUserId: 'su-me', outlet: { outletCode: 'OA', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
+        // isActive stays true through a re-KYC — the old isActive-only rule counted it.
+        { salesUserId: 'su-me', outlet: { outletCode: 'OP', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'RE_KYC_REQUIRED' }] } } },
+      ]);
+      mockPrisma.kpiDef.findMany.mockResolvedValue(PRIMARY);
+      mockPrisma.outletTarget.findMany.mockResolvedValueOnce(TARGETS).mockResolvedValueOnce([]);
+      mockPrisma.outletSalesRecord.findMany.mockResolvedValueOnce(ACH).mockResolvedValueOnce([]);
+      const res = await service.getLeaderboard(caller, 'rm1', '2026-06');
+      expect(res.entries[0].achievementPct).toBe(70);
+      expect(res.entries[0].activeOutlets).toBe(1);
+    });
+
     it('getLeaderboard achievementPct is FLOORED — 99.6 of 100 reads 99, never 100 (owner 2026-11-27)', async () => {
       // Inline wiring (the getLeaderboard describe's `wire` helper is out of scope here):
       // caller lookup → population/edges → ZNM level → levels → assignments → kpiDef → curr/prev reads.
@@ -2095,7 +2397,7 @@ describe('SalesService', () => {
       mockPrisma.salesHierarchyLevel.findFirst.mockResolvedValue(null);
       mockPrisma.salesHierarchyLevel.findMany.mockResolvedValue([]);
       mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
-        { salesUserId: 'su-me', outlet: { outletCode: 'OA', isActive: true } },
+        { salesUserId: 'su-me', outlet: { outletCode: 'OA', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
         { salesUserId: 'su-me', outlet: { outletCode: 'OP', isActive: false } },
       ]);
       mockPrisma.kpiDef.findMany.mockResolvedValue(PRIMARY);
@@ -2129,7 +2431,7 @@ describe('SalesService', () => {
       ]);
       // sub1 assigned OA (APPROVED/active) + OP (PENDING/inactive), both with rows.
       mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
-        { salesUserId: 'sub1', outlet: { id: 'oa', outletCode: 'OA', isActive: true, partner: { kycSubmissions: [{ status: 'APPROVED' }] } } },
+        { salesUserId: 'sub1', outlet: { id: 'oa', outletCode: 'OA', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
         { salesUserId: 'sub1', outlet: { id: 'op', outletCode: 'OP', isActive: false, partner: null } },
       ]);
       mockPrisma.kpiDef.findMany.mockResolvedValue([{ code: 'SALES', isPrimary: true }]);
@@ -2166,8 +2468,8 @@ describe('SalesService', () => {
       ]);
       // sub1 assigned OA (APPROVED/active) + OP (PENDING/inactive), both with rows.
       mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
-        { salesUserId: 'sub1', outlet: { id: 'oa', outletCode: 'OA', isActive: true, partner: { kycSubmissions: [{ status: 'APPROVED' }] } } },
-        { salesUserId: 'sub1', outlet: { id: 'ox', outletCode: 'OX', isActive: true, partner: { kycSubmissions: [{ status: 'APPROVED' }] } } },
+        { salesUserId: 'sub1', outlet: { id: 'oa', outletCode: 'OA', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
+        { salesUserId: 'sub1', outlet: { id: 'ox', outletCode: 'OX', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
       ]);
       mockPrisma.kpiDef.findMany.mockResolvedValue([{ code: 'SALES', isPrimary: true }]);
       mockPrisma.outletTarget.findMany.mockResolvedValue([{ outletCode: 'OA', targetValues: { SALES: 100 } }]);
@@ -2202,8 +2504,8 @@ describe('SalesService', () => {
       ]);
       // sub1 assigned OA (APPROVED/active) + OP (PENDING/inactive), both with rows.
       mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
-        { salesUserId: 'sub1', outlet: { id: 'oa', outletCode: 'OA', isActive: true, partner: { kycSubmissions: [{ status: 'APPROVED' }] } } },
-        { salesUserId: 'sub1', outlet: { id: 'ox', outletCode: 'OX', isActive: true, partner: { kycSubmissions: [{ status: 'APPROVED' }] } } },
+        { salesUserId: 'sub1', outlet: { id: 'oa', outletCode: 'OA', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
+        { salesUserId: 'sub1', outlet: { id: 'ox', outletCode: 'OX', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
       ]);
       mockPrisma.kpiDef.findMany.mockResolvedValue([{ code: 'SALES', isPrimary: true }]);
       mockPrisma.outletTarget.findMany.mockResolvedValue([
@@ -2479,9 +2781,9 @@ describe('SalesService', () => {
           su('rm1',   'user-rm1', null,  'RM One',  'L2'),
         ],
         assignments: [
-          { salesUserId: 'su-me', outlet: { outletCode: 'OM', isActive: true } },
-          { salesUserId: 'su-b',  outlet: { outletCode: 'OB', isActive: true } },
-          { salesUserId: 'su-c',  outlet: { outletCode: 'OC', isActive: true } },
+          { salesUserId: 'su-me', outlet: { outletCode: 'OM', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
+          { salesUserId: 'su-b',  outlet: { outletCode: 'OB', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
+          { salesUserId: 'su-c',  outlet: { outletCode: 'OC', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
         ],
         kpis: PRIMARY,
         currTargets: [
@@ -2516,10 +2818,10 @@ describe('SalesService', () => {
           su('rm1',   'user-rm1', null,  'RM One',  'L2'),
         ],
         assignments: [
-          { salesUserId: 'su-me', outlet: { outletCode: 'OM', isActive: true } },
-          { salesUserId: 'su-z',  outlet: { outletCode: 'OZ', isActive: true } },
-          { salesUserId: 'su-c',  outlet: { outletCode: 'OC', isActive: true } },
-          { salesUserId: 'su-c',  outlet: { outletCode: 'OX', isActive: true } }, // NO target
+          { salesUserId: 'su-me', outlet: { outletCode: 'OM', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
+          { salesUserId: 'su-z',  outlet: { outletCode: 'OZ', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
+          { salesUserId: 'su-c',  outlet: { outletCode: 'OC', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
+          { salesUserId: 'su-c',  outlet: { outletCode: 'OX', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } }, // NO target
         ],
         kpis: PRIMARY,
         currTargets: [
@@ -2552,7 +2854,7 @@ describe('SalesService', () => {
           su('su-me', 'user-mgr', 'rm1', 'Me',     'L1'),
           su('rm1',   'user-rm1', null,  'RM One', 'L2'),
         ],
-        assignments: [{ salesUserId: 'su-me', outlet: { outletCode: 'OM', isActive: true } }],
+        assignments: [{ salesUserId: 'su-me', outlet: { outletCode: 'OM', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } }],
         kpis: PRIMARY,
         currTargets: [], // no target rows → target sum 0
         currAch: [{ outletCode: 'OM', kpiValues: { SALES: 500 } }],
@@ -2571,8 +2873,8 @@ describe('SalesService', () => {
           su('rm1',   'user-rm1', null,  'RM One', 'L2'),
         ],
         assignments: [
-          { salesUserId: 'su-me', outlet: { outletCode: 'OM', isActive: true } },
-          { salesUserId: 'su-z',  outlet: { outletCode: 'OZ', isActive: true } },
+          { salesUserId: 'su-me', outlet: { outletCode: 'OM', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
+          { salesUserId: 'su-z',  outlet: { outletCode: 'OZ', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
         ],
         kpis: PRIMARY,
         currTargets: [
@@ -2598,8 +2900,8 @@ describe('SalesService', () => {
           su('rm1',   'user-rm1', null,  'RM One', 'L2'),
         ],
         assignments: [
-          { salesUserId: 'su-me', outlet: { outletCode: 'OM', isActive: true } },
-          { salesUserId: 'su-z',  outlet: { outletCode: 'OZ', isActive: true } },
+          { salesUserId: 'su-me', outlet: { outletCode: 'OM', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
+          { salesUserId: 'su-z',  outlet: { outletCode: 'OZ', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
         ],
         kpis: PRIMARY,
         currTargets: [{ outletCode: 'OM', targetValues: { SALES: 100 } }, { outletCode: 'OZ', targetValues: { SALES: 100 } }],
@@ -2624,8 +2926,8 @@ describe('SalesService', () => {
           su('rm1',     'user-rm1', null,  'RM One', 'L2'),
         ],
         assignments: [
-          { salesUserId: 'su-me',   outlet: { outletCode: 'OM', isActive: true } },
-          { salesUserId: 'su-peer', outlet: { outletCode: 'OP', isActive: true } },
+          { salesUserId: 'su-me',   outlet: { outletCode: 'OM', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
+          { salesUserId: 'su-peer', outlet: { outletCode: 'OP', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
         ],
         kpis: PRIMARY,
         currTargets: [
@@ -2658,7 +2960,7 @@ describe('SalesService', () => {
           su('su-me', 'user-mgr', 'rm1', 'Me',     'L1'),
           su('rm1',   'user-rm1', null,  'RM One', 'L2'),
         ],
-        assignments: [{ salesUserId: 'su-me', outlet: { outletCode: 'OM', isActive: true } }],
+        assignments: [{ salesUserId: 'su-me', outlet: { outletCode: 'OM', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } }],
         kpis: PRIMARY,
         currTargets: [{ outletCode: 'OM', targetValues: { SALES: 100 } }],
         currAch: [{ outletCode: 'OM', kpiValues: { SALES: 50 } }],
@@ -2681,8 +2983,8 @@ describe('SalesService', () => {
           su('rm1',    'user-rm1', null,    'RM One', 'L2'),
         ],
         assignments: [
-          { salesUserId: 'su-me',  outlet: { outletCode: 'OM', isActive: true } },
-          { salesUserId: 'su-sub', outlet: { outletCode: 'OS', isActive: true } },
+          { salesUserId: 'su-me',  outlet: { outletCode: 'OM', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
+          { salesUserId: 'su-sub', outlet: { outletCode: 'OS', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } } },
         ],
         kpis: PRIMARY,
         currTargets: [
@@ -2753,8 +3055,8 @@ describe('SalesService', () => {
     it('OMITTED outletType → no type filter applied (Deoleo byte-identical)', async () => {
       mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'su1' });
       mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
-        { outlet: { outletCode: 'O1', isActive: true, outletType: { code: 'SSS' } } },
-        { outlet: { outletCode: 'O2', isActive: true, outletType: { code: 'WHOLESALER' } } },
+        { outlet: { outletCode: 'O1', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] }, outletType: { code: 'SSS' } } },
+        { outlet: { outletCode: 'O2', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] }, outletType: { code: 'WHOLESALER' } } },
       ]);
       mockPrisma.outletTarget.findMany
         .mockResolvedValueOnce([
@@ -2781,8 +3083,8 @@ describe('SalesService', () => {
     it('PRESENT outletType → filters the subtree outlets to that type (scoped query + count)', async () => {
       mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'su1' });
       mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
-        { outlet: { outletCode: 'O1', isActive: true, outletType: { code: 'SSS' } } },
-        { outlet: { outletCode: 'O2', isActive: true, outletType: { code: 'WHOLESALER' } } },
+        { outlet: { outletCode: 'O1', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] }, outletType: { code: 'SSS' } } },
+        { outlet: { outletCode: 'O2', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] }, outletType: { code: 'WHOLESALER' } } },
       ]);
       // The real DB filters by outletCode IN (scoped) — mirror that: only O1 (SSS) comes back.
       mockPrisma.outletTarget.findMany
@@ -2814,7 +3116,7 @@ describe('SalesService', () => {
     function primeTypeSet() {
       mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'su1' });
       mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
-        { outlet: { outletCode: 'O1', isActive: true, outletType: { code: 'SSS' } } },
+        { outlet: { outletCode: 'O1', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] }, outletType: { code: 'SSS' } } },
       ]);
       // O1 carries data for ALL THREE KPI codes — proving the column is filtered by KPI SET, not by
       // which codes happen to appear in the data.
@@ -2859,8 +3161,8 @@ describe('SalesService', () => {
       mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'su1' });
       mockPrisma.salesUser.findMany.mockResolvedValue([{ id: 'su1', reportingToId: null }]);
       mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
-        { outlet: { outletCode: 'O1', isActive: true, outletType: { code: 'SSS' } } },
-        { outlet: { outletCode: 'O2', isActive: true, outletType: { code: 'WHOLESALER' } } },
+        { outlet: { outletCode: 'O1', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] }, outletType: { code: 'SSS' } } },
+        { outlet: { outletCode: 'O2', isActive: true, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] }, outletType: { code: 'WHOLESALER' } } },
       ]);
       mockPrisma.kpiDef.findMany.mockResolvedValue([
         { code: 'MONTH_TGT', label: 'Month Target', unit: 'cases', isPrimary: true, order: 1, rollup: 'SUM' },
@@ -2919,7 +3221,7 @@ describe('SalesService', () => {
       { id: 'so1', reportingToId: 'root' },
       { id: 'isr1', reportingToId: 'so1' },
     ];
-    const approved = { partner: { kycSubmissions: [{ status: 'APPROVED' }] } };
+    const approved = { partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'APPROVED' }] } };
 
     function primeScope(assignments: unknown[]) {
       mockPrisma.salesUser.findFirst.mockResolvedValue({
@@ -2974,6 +3276,7 @@ describe('SalesService', () => {
         monthlySaleUntargeted: 0,
         monthlyTarget: 100, // O1's RLP target (O2 is WHOLESALER → out of SSS scope)
         targetMet: { achieved: 1, withTarget: 1, pct: 100 },
+        excludedTarget: 0, excludedOutlets: 0, excludedSales: 0, excludedSalesOutlets: 0, excludedReasons: {},
       });
       // All 3 months identical → sale average matches; last3 exposes ONLY the averaged pct
       // (achieved/withTarget are null — a mean of counts would not reconcile with the averaged ratio).
@@ -3074,11 +3377,11 @@ describe('SalesService', () => {
       expect(res.buckets.last3Months.targetMet).toMatchObject({ pct: null, noData: true });
     });
 
-    it('reuses the team-view ratio (KYC-approved + target>0 only) for targetMet', async () => {
+    it('owner 2026-12-15: ratio AND sale/target count ONLY KYC-approved + active outlets (same set as My Team)', async () => {
       // A NON-approved outlet with a target must be EXCLUDED from withTarget (same as team-view).
       primeScope([
         { salesUserId: 'isr1', outlet: { id: 'o1', outletCode: 'O1', programName: 'RLP', outletType: { code: 'SSS', name: 'Retailer' }, isActive: true, ...approved } },
-        { salesUserId: 'isr1', outlet: { id: 'o2', outletCode: 'O2', programName: 'RLP', outletType: { code: 'SSS', name: 'Retailer' }, isActive: false, partner: { kycSubmissions: [{ status: 'PENDING' }] } } },
+        { salesUserId: 'isr1', outlet: { id: 'o2', outletCode: 'O2', programName: 'RLP', outletType: { code: 'SSS', name: 'Retailer' }, isActive: false, partner: { clientId: 'deoleo', kycSubmissions: [{ status: 'PENDING' }] } } },
       ]);
       mockPrisma.kpiDef.findMany.mockResolvedValue([
         { code: 'K', label: 'K', isPrimary: true, order: 1, outletType: null },
@@ -3092,9 +3395,17 @@ describe('SalesService', () => {
         { outletCode: 'O2', kpiValues: { K: 500 } }, // pending outlet: counts toward sale, NOT target-met
       ]);
       const res: any = await service.getTradeComparison(caller, {});
-      // monthlySale sums BOTH outlets (120+500=620); target-met only the approved O1 → 1/1.
-      expect(res.buckets.current.monthlySale).toBe(620);
+      // Was: sale summed BOTH outlets (620 / target 200). Now ONE population — only O1 counts.
+      expect(res.buckets.current.monthlySale).toBe(120);
+      expect(res.buckets.current.monthlyTarget).toBe(100);
       expect(res.buckets.current.targetMet).toEqual({ achieved: 1, withTarget: 1, pct: 100 });
+      // The pending outlet's target is stated apart, never silently dropped.
+      expect(res.buckets.current.excludedTarget).toBe(100);
+      expect(res.buckets.current.excludedOutlets).toBe(1);
+      // …and its SALES too (never a silent drop), with the reason.
+      expect(res.buckets.current.excludedSales).toBe(500);
+      expect(res.buckets.current.excludedSalesOutlets).toBe(1);
+      expect(res.buckets.current.excludedReasons).toEqual({ 'KYC not approved': 1 });
     });
 
     it('scores an explicit `kpi` (not the primary), defaults to primary when omitted/invalid, and returns the kpis list', async () => {
@@ -3687,8 +3998,8 @@ describe('flooredScore (team-view member / average score)', () => {
 
 describe('aggregateTargetMet — targeted-only sale (re-audit #3)', () => {
   const outlets = new Map([['u1', [
-    { id: 'a', code: 'A', status: 'APPROVED', typeCode: 'SSS', program: null, subProgram: null },
-    { id: 'b', code: 'B', status: 'APPROVED', typeCode: 'SSS', program: null, subProgram: null },
+    { id: 'a', code: 'A', status: 'APPROVED', isActive: true, salesEligible: true, typeCode: 'SSS', program: null, subProgram: null },
+    { id: 'b', code: 'B', status: 'APPROVED', isActive: true, salesEligible: true, typeCode: 'SSS', program: null, subProgram: null },
   ]]]) as any;
   it('sale counts targeted outlets only; untargeted sales come back apart', () => {
     const r = aggregateTargetMet(new Set(['u1']), new Map([['A', 100]]), new Map([['A', 50], ['B', 900]]), outlets, () => true);
@@ -3706,8 +4017,55 @@ describe('aggregateTargetMet — targeted-only sale (re-audit #3)', () => {
     const t = aggregateTargetMet(new Set(['u1']), new Map(), new Map(), outlets, () => true);
     expect(t.achievedSum).toBeNull();
   });
+  it('owner 2026-12-15: ratio AND ₹ over KYC-approved + ACTIVE outlets for EVERY caller; the rest reported apart', () => {
+    const mixed = new Map([['u1', [
+      { id: 'a', code: 'A', status: 'APPROVED', isActive: true, salesEligible: true, typeCode: 'SSS', program: null, subProgram: null },
+      { id: 'p', code: 'P', status: 'PENDING', isActive: false, salesEligible: false, typeCode: 'SSS', program: null, subProgram: null },
+      { id: 'i', code: 'I', status: 'APPROVED', isActive: false, salesEligible: false, typeCode: 'SSS', program: null, subProgram: null },
+    ]]]) as any;
+    const t = new Map([['A', 100], ['P', 200], ['I', 40]]);
+    const a = new Map([['A', 120], ['P', 50], ['I', 10]]);
+    // Before 2026-12-15 the trade-comparison read was approved-only (A hit, I short → 50%) with every-outlet sums
+    // (340 / 180). Now one population: only A counts; P (pending) + I (approved, inactive) are stated apart.
+    const team = aggregateTargetMet(new Set(['u1']), t, a, mixed, () => true);
+    expect(team).toMatchObject({
+      targetSum: 100, achievedSum: 120, withTarget: 1, achieved: 1, pct: 100, outlets: 3, kycDone: 2, kycPending: 1,
+      excludedTargetSum: 240, excludedTargetOutlets: 2,
+    });
+  });
   it('no outlet has a target → the plain total, nothing apart', () => {
     const r = aggregateTargetMet(new Set(['u1']), new Map(), new Map([['A', 50], ['B', 900]]), outlets, () => true);
     expect(r).toMatchObject({ achievedSum: 950, targetSum: 0, untargetedSum: 0, pct: null });
+  });
+});
+
+describe('isSalesTargetOutlet — the ONE "team sales vs target" population (owner 2026-12-15)', () => {
+  const t0 = new Date('2026-12-01T10:00:00Z');
+  const sub = (status: string, updatedAt: Date, id: string) => ({ status, createdAt: t0, updatedAt, id });
+  const ok = (over: Record<string, unknown> = {}, partner: Record<string, unknown> = {}) => ({
+    isActive: true, deletedAt: null, kycIntent: null,
+    partner: { clientId: 'c1', isActive: true, deletedAt: null, kycSubmissions: [sub('APPROVED', t0, 'a')], ...partner },
+    ...over,
+  });
+  it('payable owner + active + listed → in', () => {
+    expect(isSalesTargetOutlet(ok(), 'c1')).toBe(true);
+  });
+  it('canonical tie-break: same createdAt, the row touched LAST (re-KYC in place) wins → out', () => {
+    const later = new Date('2026-12-02T00:00:00Z');
+    expect(isSalesTargetOutlet(ok({}, { kycSubmissions: [sub('APPROVED', t0, 'a'), sub('RE_KYC_REQUIRED', later, 'a')] }), 'c1')).toBe(false);
+  });
+  it('owner inactive / deleted / of another client → out', () => {
+    expect(isSalesTargetOutlet(ok({}, { isActive: false }), 'c1')).toBe(false);
+    expect(isSalesTargetOutlet(ok({}, { deletedAt: t0 }), 'c1')).toBe(false);
+    expect(isSalesTargetOutlet(ok(), 'other')).toBe(false);
+  });
+  it('outlet inactive / soft-deleted / parked / no partner → out', () => {
+    expect(isSalesTargetOutlet(ok({ isActive: false }), 'c1')).toBe(false);
+    expect(isSalesTargetOutlet(ok({ deletedAt: t0 }), 'c1')).toBe(false);
+    expect(isSalesTargetOutlet(ok({ kycIntent: 'PARKED' }), 'c1')).toBe(false);
+    expect(isSalesTargetOutlet(ok({ partner: null }), 'c1')).toBe(false);
+  });
+  it('admin re-KYC field flags do NOT exclude (canonical payability ignores them — ₹ matches what is paid)', () => {
+    expect(isSalesTargetOutlet({ ...ok(), reKycFlags: { fields: ['PAN'] } } as any, 'c1')).toBe(true);
   });
 });

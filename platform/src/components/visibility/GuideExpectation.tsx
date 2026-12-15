@@ -133,7 +133,7 @@ export function unplaceableText(a: { name: string; replaceSlot: number | null },
  */
 export function guideShownFieldIds(
   schema: VisibilityFormSchema | null | undefined,
-  outlet: { programCategory?: string | null },
+  outlet: { programCategory?: string | null; programName?: string | null },
 ): string[] {
   const ctx = outletContextValues(outlet);
   const outletIds = new Set<string>(OUTLET_CONTEXT_FIELD_IDS);

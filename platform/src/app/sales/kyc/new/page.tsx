@@ -83,6 +83,10 @@ interface AssignedOutlet {
    *  check GROUP-AWARE: a phone shared with a SAME-GROUP sibling is NOT a conflict (a group shares
    *  one owner phone / one login), mirroring the backend assertPhoneAvailable. */
   parentId?: string | null;
+  /** The outlet's enrolled ChannelPartner id (null before first KYC). The phone-conflict check
+   *  EXEMPTS a number already held by this same partner — mirroring the backend
+   *  assertPhoneAvailable `exceptPartnerId` — so re-entering an outlet's OWN number never self-collides. */
+  partnerId?: string | null;
   name: string;
   beat: string;
   type: 'SSS' | 'WHOLESALER' | 'SUB_STOCKIST';
@@ -288,17 +292,30 @@ const DOC_TYPE_TO_KEY: Record<string, DocKey> = Object.fromEntries(
  *  failed read. Owner DECIDED 2026-11-28: block with Retry, for all tenants. */
 const SETTINGS_FAILURE_BLOCKS = true;
 
-type RegisteredPhones = Map<string, { name: string; outletCode: string; parentId: string | null }>;
+/** One rep-visible outlet that carries a given phone. */
+type RegisteredPhoneEntry = {
+  outletId: string;
+  partnerId: string | null;
+  name: string;
+  outletCode: string;
+  parentId: string | null;
+  /** Every owner group ANY of this row's partner's outlets is in (server `outlets.some.parentId`). */
+  partnerGroupIds: string[];
+};
+/** normalized 10-digit phone → EVERY rep-visible outlet carrying it (an array, so a number shared by
+ *  the outlet under KYC AND another outlet still blocks, regardless of list order). */
+type RegisteredPhones = Map<string, RegisteredPhoneEntry[]>;
 
 /** /api/sales/outlets body → the wizard's outlets + the registered-phones map (initial load AND the settings Retry
  *  re-read share this — moved verbatim out of the load effect). */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function parseOutletsBody(body: any): { outlets: AssignedOutlet[]; phones: RegisteredPhones } {
+function parseOutletsBody(body: any): { outlets: AssignedOutlet[]; phones: RegisteredPhones; phoneUniqueness: boolean | null } {
   const RE_ENTRY = ['RE_KYC_REQUIRED', 'REJECTED', 'RE_UPLOAD_REQUIRED', 'RESUBMISSION_REQUIRED', 'DRAFT'];
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const outlets: AssignedOutlet[] = (body.data.outlets ?? []).map((o: any) => ({
     outletId:   o.id,
     parentId:   o.parentId ?? null, // owner-group key → group-aware phone-conflict check
+    partnerId:  o.partnerId ?? null, // enrolled partner → own-number exemption in the phone-conflict check
     outletCode: o.outletCode ?? o.id, // human code for display; fall back to id if ever absent
     name:       o.name,
     beat:       o.beat || o.district || '',
@@ -324,18 +341,48 @@ function parseOutletsBody(body: any): { outlets: AssignedOutlet[]; phones: Regis
     // Approved-parent pre-fill (grouped-before-KYC child) — present only when set.
     parentPrefill:   o.parentPrefill ?? undefined,
   }));
-  // Build registered phones map from outlet mobiles for conflict detection. Carry each
-  // outlet's owner-group key (parentId) so the conflict check can EXEMPT a phone shared
-  // with a same-group sibling (a group legitimately shares one owner phone / one login).
+  // Build the registered-phones map for the client conflict pre-check — mirroring what the backend
+  // assertPhoneAvailable compares: ONLY an ENROLLED partner's phone counts (an outlet with no partner, i.e.
+  // never KYC'd, reserves nothing — its master phone is ignored by the server). `partnerPhone` is that live
+  // partner's own phone; an older API without it falls back to the row's mobile for an enrolled outlet. Carry
+  // each outlet's owner-group key (parentId) so the check can EXEMPT a same-group sibling (one owner phone).
   const phones: RegisteredPhones = new Map();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   (body.data.outlets ?? []).forEach((o: any) => {
-    if (o.mobile) {
-      const normalized = String(o.mobile).replace(/^(\+91|91)/, '');
-      phones.set(normalized, { name: o.name, outletCode: o.outletCode ?? o.id, parentId: o.parentId ?? null });
+    if (!o.partnerId) return; // not enrolled → reserves no number (server parity)
+    const raw = o.partnerPhone !== undefined ? o.partnerPhone : o.mobile;
+    const normalized = normalizePhone10(raw);
+    if (normalized.length === 10) {
+      const entry: RegisteredPhoneEntry = {
+        outletId: o.id,
+        partnerId: o.partnerId ?? null,
+        name: o.name,
+        outletCode: o.outletCode ?? o.id,
+        parentId: o.parentId ?? null,
+        // The partner's groups (all its outlets) ∪ this row's own group — the row's outlet is one of the partner's
+        // outlets, so the union equals the server's set; an older API without the field falls back to the row's group.
+        partnerGroupIds: [
+          ...new Set<string>([
+            ...(Array.isArray(o.partnerGroupIds) ? o.partnerGroupIds.filter((g: unknown): g is string => typeof g === 'string' && !!g) : []),
+            ...(o.parentId ? [String(o.parentId)] : []),
+          ]),
+        ],
+      };
+      const list = phones.get(normalized);
+      if (list) list.push(entry); else phones.set(normalized, [entry]);
     }
   });
-  return { outlets, phones };
+  // The tenant's outlet phone-uniqueness flag (server `uniquenessPolicy.phone`): true → block like the server,
+  // false → the server allows shared numbers so never block, null/absent → unknown → warn only (server decides).
+  const pu = body.data.phoneUniqueness;
+  const phoneUniqueness: boolean | null = pu === true ? true : pu === false ? false : null;
+  return { outlets, phones, phoneUniqueness };
+}
+
+/** The backend's canonical phone form (KycService.phoneLast10): digits only, then the LAST 10 digits — so
+ *  "+91 98765 43210", "919876543210" and "9876543210" all compare equal. '' when there are no digits. */
+function normalizePhone10(raw: unknown): string {
+  return String(raw ?? '').replace(/\D/g, '').slice(-10);
 }
 
 /** Statuses for which the SAME outlet's KYC is re-opened pre-filled. */
@@ -442,7 +489,11 @@ export default function NewKYCPage() {
    * while loading and only shows the "no outlets" empty state AFTER it resolves empty
    * (avoids the false "no outlets" flash on first paint). */
   const [outletsLoading, setOutletsLoading] = useState(true);
-  const [registeredPhones, setRegisteredPhones] = useState<Map<string, { name: string; outletCode: string; parentId: string | null }>>(new Map());
+  const [registeredPhones, setRegisteredPhones] = useState<RegisteredPhones>(new Map());
+  /** Tenant outlet phone-uniqueness (server policy): true block · false never block · null unknown → warn only. */
+  const [phoneUniqueness, setPhoneUniqueness] = useState<boolean | null>(null);
+  /** Non-blocking "this number is on another outlet" note when the policy is unknown (the server decides at submit). */
+  const [mobileOutletWarning, setMobileOutletWarning] = useState('');
 
   /* Not Interested flow */
   const [confirmNotInterestedId, setConfirmNotInterestedId] = useState<string | null>(null);
@@ -598,6 +649,7 @@ export default function NewKYCPage() {
           const fresh = parseOutletsBody(body);
           setAssignedOutlets(fresh.outlets);
           setRegisteredPhones(fresh.phones);
+          setPhoneUniqueness(fresh.phoneUniqueness);
           const match = fresh.outlets.find((o) => o.outletId === selectedOutlet.outletId);
           if (match) setSelectedOutlet(match);
           ok = !!match && match.existingKyc?.govRegistrationUnavailable !== true && match.existingKyc?.onFileUnavailable !== true;
@@ -698,7 +750,7 @@ export default function NewKYCPage() {
   // consent sends (and the label reflects) the document the owner actually opened.
   const openTerms = useOpenProgramTerms(useCallback((openedId: string) => {
     if (openedId && openedId !== programTerms?.id) reloadProgramTerms();
-  }, [programTerms?.id, reloadProgramTerms]));
+  }, [programTerms?.id, reloadProgramTerms]), programTerms?.id ?? null);
   const [agreedToTerms, setAgreedToTerms] = useState(false);
   // Set when the OFFERED terms document changed after the rep may have agreed (a re-read found a newer upload, or the
   // server refused the consent with 409): the box is unticked and the owner must open + agree again — the consent then
@@ -707,21 +759,27 @@ export default function NewKYCPage() {
   const offeredTermsIdRef = useRef<string | null | undefined>(undefined);
   const agreedToTermsRef = useRef(agreedToTerms);
   agreedToTermsRef.current = agreedToTerms;
+  const termsNoticeRef = useRef(termsNotice);
+  termsNoticeRef.current = termsNotice;
   useEffect(() => {
     if (!programTermsLoaded) return;
     const id = programTerms?.id ?? null;
-    if (offeredTermsIdRef.current === undefined) {
-      offeredTermsIdRef.current = id;
-      // First read found a document but the rep had ALREADY ticked (before the Read button existed) → same as a
-      // change: untick + notice. No document (or not yet ticked) → nothing happens, so doc-less tenants never flash.
-      if (programTerms && agreedToTermsRef.current) {
-        setAgreedToTerms(false);
-        setTermsNotice(`The programme terms ${programTerms.versionLabel} are now available — please open and agree again.`);
-      }
+    const previous = offeredTermsIdRef.current;
+    if (previous === id) return;
+    offeredTermsIdRef.current = id;
+    // "Agree AGAIN" only makes sense if the rep HAD agreed: the box is ticked now, or a change notice is already
+    // showing (they agreed, then a change / 409 unticked them). A rep who never ticked just sees the new link — no
+    // notice (e.g. the page was open before the first document existed, or the document changed before they agreed).
+    const hadAgreed = agreedToTermsRef.current || termsNoticeRef.current !== null;
+    if (!hadAgreed) return;
+    if (previous === undefined || previous === null) {
+      // First read, or the first document ever offered on this page, found the rep already ticked (before any Read
+      // button existed) → untick + "now available". No document → nothing, so doc-less tenants never flash.
+      if (!programTerms) return;
+      setAgreedToTerms(false);
+      setTermsNotice(`The programme terms ${programTerms.versionLabel} are now available — please open and agree again.`);
       return;
     }
-    if (offeredTermsIdRef.current === id) return;
-    offeredTermsIdRef.current = id;
     setAgreedToTerms(false);
     setTermsNotice(programTerms
       ? `The programme terms were updated to ${programTerms.versionLabel} — please open and agree again.`
@@ -793,9 +851,10 @@ export default function NewKYCPage() {
       .then((r) => r.json())
       .then((body) => {
         if (body.success) {
-          const { outlets, phones } = parseOutletsBody(body);
+          const { outlets, phones, phoneUniqueness: pu } = parseOutletsBody(body);
           setAssignedOutlets(outlets);
           setRegisteredPhones(phones);
+          setPhoneUniqueness(pu);
         }
       })
       .catch(() => {})
@@ -1163,6 +1222,7 @@ export default function NewKYCPage() {
     }));
     // Trigger mobile-conflict check for the pre-filled number
     if (k.mobile.length === 10) setMobileCheck('ok');
+    setMobileOutletWarning(''); // a warning typed against another outlet never carries over
   }, [selectedOutlet]);
 
   /* ── Pre-fill owner identity from an APPROVED parent (grouped-before-KYC child) ──
@@ -1572,27 +1632,46 @@ export default function NewKYCPage() {
     // The trigger below is already gated to a complete 10-digit number, so no debounce is
     // needed — the only cosmetic delay (a fake 400ms setTimeout) is removed for snappiness.
     const seq = ++mobileCheckSeqRef.current;
-    setMobileCheck('idle'); setMobileCheckMsg('');
+    setMobileCheck('idle'); setMobileCheckMsg(''); setMobileOutletWarning('');
 
     if (val.length === 10) {
       setMobileCheck('checking');
-      const existingOutlet = registeredPhones.get(val);
+      // MIRRORS the backend assertPhoneAvailable (the authority at submit):
+      //  • only an ENROLLED partner's number counts (parseOutletsBody keys the map on enrolled outlets'
+      //    partner phones — an un-KYC'd outlet's master phone reserves nothing);
+      //  • only when the tenant's phone-uniqueness policy is ON (`phoneUniqueness`, from /sales/outlets):
+      //    ON → block; OFF → never flag; unknown (older API / failed read) → a NON-blocking warning only.
+      // SELF exemption (mirrors the backend `exceptPartnerId`): an entry that IS the outlet under KYC
+      // (same outletId) or belongs to the SAME enrolled partner (same non-null partnerId) is not a
+      // conflict — re-entering an outlet's OWN registered number must never self-collide. Every
+      // OTHER outlet carrying the number is still considered, so a number shared with another
+      // outlet keeps blocking regardless of list order.
       // GROUP-AWARE exemption (the same same-group rule the backend assertPhoneAvailable applies):
       // a phone shared with a SAME-GROUP sibling is NOT a conflict — an owner group legitimately
-      // shares one owner phone (one login; sibling shops reached via the picker). Only exempt when
-      // BOTH the outlet under KYC and the matched outlet carry the SAME non-null owner-group key
-      // (parentId). A phone on an outlet OUTSIDE the group still blocks. Without this the 2nd+ outlet
+      // shares one owner phone (one login; sibling shops reached via the picker). Exempt when the outlet
+      // under KYC has a non-null owner-group key (parentId) and the matched number's PARTNER has ANY outlet
+      // in that group (`partnerGroupIds`) — the server's partner-level rule. A partner with NO outlet in the
+      // group still blocks. Without this the 2nd+ outlet
       // of every group was hard-blocked at the mobile field (Continue stayed disabled regardless of docs).
       // NOTE: this is a client-side UX pre-check over the rep's OWN outlet list; the backend
       // (assertPhoneAvailable, tenant-wide + tenant-phone-policy-gated) remains the authority at submit.
-      const sameGroupSibling =
-        !!existingOutlet &&
-        !!selectedOutlet?.parentId &&
-        existingOutlet.parentId === selectedOutlet.parentId;
-      if (existingOutlet && !sameGroupSibling) {
+      const existingOutlet = phoneUniqueness === false ? undefined : (registeredPhones.get(val) ?? []).find((e) => {
+        const isSelf =
+          (!!selectedOutlet && e.outletId === selectedOutlet.outletId) ||
+          (!!selectedOutlet?.partnerId && e.partnerId === selectedOutlet.partnerId);
+        // Same-group exemption at PARTNER level, exactly like the server (`NOT outlets.some.parentId == ourParentId`):
+        // skip the partner when ANY of its outlets is in the KYC'd outlet's group — not only the matched row's outlet.
+        const sameGroupSibling = !!selectedOutlet?.parentId && e.partnerGroupIds.includes(selectedOutlet.parentId);
+        return !isSelf && !sameGroupSibling;
+      });
+      if (existingOutlet && phoneUniqueness === true) {
         setMobileCheck('outlet_conflict');
         setMobileCheckMsg(`Already registered to ${existingOutlet.name} (${existingOutlet.outletCode}). Each outlet must have a unique contact number.`);
         return;
+      }
+      if (existingOutlet) {
+        // Policy unknown → say so LOUDLY but don't lock the field; the server decides at submit.
+        setMobileOutletWarning(`This number is already registered to ${existingOutlet.name} (${existingOutlet.outletCode}). If your program needs a unique number per outlet, the KYC will be refused when you submit.`);
       }
       // Real tenant-scoped employee uniqueness check (PII-free: backend returns
       // only { available, conflictType }). Fail OPEN on any network/parse error so
@@ -3390,12 +3469,21 @@ export default function NewKYCPage() {
                 )}
                 {(mobileCheck === 'outlet_conflict' || mobileCheck === 'employee_conflict') && (
                   <Button variant="outline" size="sm" className="shrink-0 text-xs text-gray-500"
-                    onClick={() => { setMobileCheck('idle'); setMobileCheckMsg(''); setForm(f => ({ ...f, mobile: '' })); }}>
+                    onClick={() => { setMobileCheck('idle'); setMobileCheckMsg(''); setMobileOutletWarning(''); setForm(f => ({ ...f, mobile: '' })); }}>
                     Clear
                   </Button>
                 )}
               </div>
 
+              {mobileOutletWarning && mobileCheck !== 'outlet_conflict' && mobileCheck !== 'employee_conflict' && (
+                <div role="status" data-testid="mobile-outlet-warning" className="mt-2 flex items-start gap-2 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2.5">
+                  <AlertCircle className="h-4 w-4 text-amber-500 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="text-xs font-semibold text-amber-700">Number may already be in use</p>
+                    <p className="text-xs text-amber-600 mt-0.5">{mobileOutletWarning}</p>
+                  </div>
+                </div>
+              )}
               {mobileCheck === 'outlet_conflict' && (
                 <div className="mt-2 flex items-start gap-2 bg-red-50 border border-red-200 rounded-xl px-3 py-2.5">
                   <AlertCircle className="h-4 w-4 text-red-500 shrink-0 mt-0.5" />

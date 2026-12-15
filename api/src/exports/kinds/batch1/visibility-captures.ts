@@ -36,6 +36,7 @@ import { pickTenantDomain, tenantPortalLink } from '../../../tickets/ticket-link
 import { firstActiveApproverId } from '../../../sales/sales-hierarchy-access.helper';
 import {
   evaluateVisibleWhen,
+  isFieldRequired,
   outletContextValues,
   readMediaValue,
   readPhotoReviews,
@@ -539,7 +540,7 @@ async function runVisibilityCaptures(
       const values = asValues(c.formValues);
       const schema = schemaByVersion.get(c.formVersion);
       const fieldById = new Map(cameraFields(schema).map((f) => [f.id, f]));
-      const evalValues = { ...values, ...outletContextValues({ programCategory: c.outlet?.programCategory }) };
+      const evalValues = { ...values, ...outletContextValues({ programCategory: c.outlet?.programCategory, programName: c.outlet?.programName }) };
       const reviews = reviewsById.get(c.id) ?? {};
       const imported = isImportedVisibilityCapture(values);
       if (imported) {
@@ -606,7 +607,11 @@ async function runVisibilityCaptures(
         const f = fieldById.get(col.fieldId);
         const media = readMediaValue(values[col.fieldId]);
         if (!media.key) {
-          const applies = !!f && evaluateVisibleWhen(f, evalValues);
+          // No photo → it applies only when it is VISIBLE AND REQUIRED at this outlet — the guide's / review gate's
+          // own rule (applicableCameraFields: visible AND (required OR present)). A hidden slot, or a visible one whose
+          // requiredWhen is false here (e.g. Photo 2 `requiredWhen __subProgram__ in [Privilege, TOT]` at an Elite
+          // outlet) or a plain optional slot left empty, reads "Not applicable".
+          const applies = !!f && evaluateVisibleWhen(f, evalValues) && isFieldRequired(f, evalValues);
           photoCells.push('', ...expectedCell(col.fieldId, applies), applies ? '' : 'Not applicable', '', '', '', '');
           continue;
         }
@@ -958,7 +963,7 @@ async function runVisibilityCaptures(
           'What the Visibility Guide asked for in this photo in the visit\'s month, e.g. "Self Talker — ADHO"; "(or: …)" lists campaigns whose material can be photographed instead. Worked out from the outlet\'s CURRENT state, programme and sub-programme. "No guide yet …" = the guide has nothing for this outlet / month (the reason follows); "Not expected by the guide" = the guide asks for fewer photos; "Guide unavailable" = the guide could not be read when this file was made (generate it again later). Shown for reference only — it never changes a decision or a count.',
         ]] as Array<[string, string]>)
       : []),
-    ['<Photo> – Decision', 'Approved / Rejected / Pending (not reviewed yet) / Approved (earlier version) (approved before the latest re-take and kept) / Not applicable (this photo was not required for the outlet). Blank = no photo was taken.'],
+    ['<Photo> – Decision', 'Approved / Rejected / Pending (not reviewed yet) / Approved (earlier version) (approved before the latest re-take and kept) / Not applicable (this photo was not required for the outlet). Blank = a required photo is missing.'],
     ['<Photo> – Reason / Reviewed by / Reviewed on', 'The rejection reason, who decided on this photo and when.'],
     ['<Photo> – Location', 'Where this photo was taken relative to the outlet\'s geo-fence.'],
     ['', ''],

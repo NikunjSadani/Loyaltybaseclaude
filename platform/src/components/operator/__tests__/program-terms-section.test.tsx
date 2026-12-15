@@ -36,6 +36,10 @@ describe('programTermsUploadProblem', () => {
     expect(programTermsUploadProblem(pdf(), 'v<2>')).toMatch(/letters, numbers/);
     expect(programTermsUploadProblem(null, 'V2')).toMatch(/Choose the PDF/);
     expect(programTermsUploadProblem(pdf('terms.docx'), 'V2')).toMatch(/Only PDF/);
+    // Generic + true for ANY non-PDF — an image is refused with the same message, which never mentions Word.
+    const png = new File(['x'], 'terms.png', { type: 'image/png' });
+    Object.defineProperty(png, 'size', { value: 10 });
+    expect(programTermsUploadProblem(png, 'V2')).toBe('Only PDF files are accepted — please upload the terms as a PDF.');
     expect(programTermsUploadProblem(pdf('t.pdf', PROGRAM_TERMS_MAX_BYTES + 1), 'V2')).toMatch(/too large/);
     expect(programTermsUploadProblem(pdf('t.pdf', 0), 'V2')).toMatch(/empty/);
     expect(programTermsUploadProblem(pdf(), 'V2')).toBeNull();

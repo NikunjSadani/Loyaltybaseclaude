@@ -49,8 +49,24 @@ export type GpsCaptureTrigger = (typeof GPS_CAPTURE_TRIGGERS)[number];
 /** Field types whose stored value is a GCS object key (media). Visibility = CAMERA only. */
 export const MEDIA_FIELD_TYPES: ReadonlySet<string> = new Set(['CAMERA']);
 
-export const VISIBLE_WHEN_OPS = ['eq', 'neq', 'gt', 'lt', 'contains'] as const;
+/**
+ * Clause operators. `in` ("is one of") matches when the source value equals ANY entry of the clause's `values`
+ * list, compared trimmed + whitespace-collapsed + case-insensitively (normaliseClauseValue) — e.g. Photo 2 shown for
+ * sub-programme Privilege OR TOT. The other ops keep their original exact semantics (no saved form changes meaning).
+ */
+export const VISIBLE_WHEN_OPS = ['eq', 'neq', 'gt', 'lt', 'contains', 'in'] as const;
 export type VisibleWhenOp = (typeof VISIBLE_WHEN_OPS)[number];
+
+/** Max entries in an `in` clause's `values` list (a sanity bound; real lists are a handful of programme names). */
+export const CLAUSE_IN_MAX_VALUES = 100;
+
+/**
+ * The `in` comparison key: trimmed, internal whitespace collapsed to one space, lower-cased. MUST stay byte-identical
+ * with the platform copy (platform/src/lib/visibility-types.ts) — the phone and the server decide the same photo.
+ */
+export function normaliseClauseValue(s: string): string {
+  return s.trim().replace(/\s+/g, ' ').toLowerCase();
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Outlet-attribute condition sources (Design B — sub-program-driven photos)
@@ -62,29 +78,39 @@ export type VisibleWhenOp = (typeof VISIBLE_WHEN_OPS)[number];
  * its Sub-Program. These are merged into the values map before clause evaluation and
  * whitelisted by `validateFormSchema` (a real field may NOT declare one of these ids).
  *
- * Extensible at ~zero cost: `__program__`, `__outletType__` follow the same mechanism.
- * Currently exposed: `__subProgram__` (← `Outlet.programCategory`).
+ * Extensible at ~zero cost: `__outletType__` would follow the same mechanism.
+ * Currently exposed: `__subProgram__` (← `Outlet.programCategory`) and `__program__` (← `Outlet.programName`).
  *
  * SECURITY: these are server-authoritative. The capture service strips any `__…__`
  * key a client sent out of the stored formValues and re-injects the SERVER-derived
  * value for evaluation only — the enforced photo requirement cannot be spoofed by a
  * crafted payload.
  */
-export const OUTLET_CONTEXT_FIELD_IDS = ['__subProgram__'] as const;
+export const OUTLET_CONTEXT_FIELD_IDS = ['__subProgram__', '__program__'] as const;
 export type OutletContextFieldId = (typeof OUTLET_CONTEXT_FIELD_IDS)[number];
 
 /** The outlet attributes exposed to conditional clauses, keyed by reserved id. */
 export function outletContextValues(o: {
   programCategory?: string | null;
+  programName?: string | null;
 }): Record<string, string> {
-  return { __subProgram__: (o.programCategory ?? '').trim() };
+  return {
+    __subProgram__: (o.programCategory ?? '').trim(),
+    __program__: (o.programName ?? '').trim(),
+  };
 }
 
-/** A single conditional clause: `submittedValues[fieldId] <op> value`. */
+/**
+ * A single conditional clause: `submittedValues[fieldId] <op> value`. For op `in` the comparison list is `values`
+ * (≥1 non-blank, distinct strings) and `value` is unused ('' by convention); every other op uses `value` and must
+ * NOT carry `values` (validateFormSchema enforces both).
+ */
 export interface VisibleWhen {
   fieldId: string;
   op: VisibleWhenOp;
   value: string;
+  /** op `in` only — the accepted values ("is one of"). */
+  values?: string[];
 }
 
 export interface FormField {

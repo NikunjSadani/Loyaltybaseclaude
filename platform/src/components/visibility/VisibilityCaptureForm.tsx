@@ -86,7 +86,7 @@ export interface VisibilityCaptureFormProps {
    * keys are stripped from the payload). The backend re-derives the authoritative value on
    * submit, so a conditional photo requirement cannot be spoofed away by the client.
    */
-  outletContext?: { subProgram?: string | null };
+  outletContext?: { subProgram?: string | null; program?: string | null };
   /**
    * Per-CAMERA-field review state of the prior capture (from the backend), keyed by field
    * id. Supplied for a CHANGES_REQUESTED re-entry so the form can show which photos were
@@ -470,8 +470,12 @@ export function VisibilityCaptureForm({
   // These are merged into the values map ONLY for clause evaluation (live show/hide +
   // required marker); they never live in `values`, so they are never submitted.
   const reservedValues = useMemo(
-    () => outletContextValues({ programCategory: outletContext?.subProgram ?? null }),
-    [outletContext?.subProgram],
+    () =>
+      outletContextValues({
+        programCategory: outletContext?.subProgram ?? null,
+        programName: outletContext?.program ?? null,
+      }),
+    [outletContext?.subProgram, outletContext?.program],
   );
   // The map every conditional clause (visibleWhen / requiredWhen) is evaluated against:
   // the rep-entered values plus the reserved outlet-context values (plus, on a partial re-capture with missing fields,
