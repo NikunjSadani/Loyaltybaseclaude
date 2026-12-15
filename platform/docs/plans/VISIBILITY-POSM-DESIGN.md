@@ -863,3 +863,58 @@ vs a different stored submit-time fix; VISQ41: same fix → one pin); api `visib
 (usedForFence / ownDistanceMeters incl. the fenced ref on a location-gate GPS form whose stored fix differs, 0,0 → null,
 snapshot version, two-GPS legacy form, no-GPS form), `visibility-capture.service.spec.ts` (zero-GPS form accepted on a
 non-gated tenant and on a location-gate tenant, stored fix = first photo), `visibility-form.helper.spec.ts`.
+
+## 21. Form conditions — "is one of" + the Programme (outlet) source (2026-12-15, ⚠️ PLATFORM-WIDE — owner-approved 2026-12-15 — `feat/visibility-in-op`)
+
+**Why.** Bajaj wants Photo 2 shown for sub-programme **Privilege OR TOT**; a single clause could only say "is Privilege".
+TOT may be stored as the outlet's **programme** (`Outlet.programName`) rather than its sub-programme, so a programme
+source was added too.
+
+**Form conditions (the rules).** A field's `visibleWhen` ("Show only when…") / `requiredWhen` ("Required only when…") is
+ONE clause `{ fieldId, op, value, values? }`.
+- **Sources:** another form field, or an outlet attribute resolved server-side from the outlet master:
+  `__subProgram__` ("Outlet Sub-Program" ← `Outlet.programCategory`) and `__program__` ("Programme (outlet)" ←
+  `Outlet.programName`). `OUTLET_CONTEXT_FIELD_IDS = ['__subProgram__', '__program__']` — the api
+  (`api/src/visibility/visibility-types.ts`) and platform (`platform/src/lib/visibility-types.ts`) copies MUST match.
+  Anti-spoof unchanged: any client-sent `__…__` key is stripped and the server ctx (`outletContextValues`) is injected
+  last; ctx keys are never stored in `formValues`.
+- **Operators:** `eq` "is", `neq` "is not", `contains`, `gt` / `lt`, and **`in` "is one of"**. The first five keep their
+  original EXACT semantics (eq is NOT case-normalised) — no saved form changes meaning.
+- **`in` representation:** the list lives in a separate `values: string[]`; `value` stays a string ('' by convention). So
+  every old clause (no `values` key) is byte-identical and valid, and the validator is strict:
+  `in` needs 1..100 non-blank strings, distinct after normalisation; any OTHER op carrying `values` is refused
+  ("values is only allowed with the "is one of" (in) operator") instead of being silently ignored.
+- **`in` match:** `normaliseClauseValue` = trim + collapse internal whitespace + lower-case, on both the source value
+  (`String(raw)`, as every op) and each listed value; a blank source never matches; a malformed clause (no list) is
+  false, never a throw. Implemented identically in the api `evaluateClause` (visibility-form.helper) and the platform
+  `evaluateClause` — the phone's show/hide + required marker and the server's submit gate / partial re-take list
+  (`recaptureMissingFields`, whose `clauseValues` are the same `String(raw)` the phone compares) cannot disagree.
+
+**Builder.** The operator list gains "is one of". With an outlet source it shows a checkbox list
+(`ScopeMultiSelect`) of LIVE values from `GET /admin/kpis/scope-options` (the same lists the Config tab's program
+narrowing uses) — sub-programmes also include the tenant's configured `outletCategories`; with a choice field, that
+field's options; otherwise (text/number field, or the live list empty/unavailable) a typed comma list. "Programme
+(outlet)" with "is" offers a dropdown of live programmes (free text when none). Switching to "is one of" seeds the list
+from the old value; switching back keeps the first listed value and drops `values`; changing the source under "is one of"
+clears the list.
+
+**Consumers traced (all go through the ONE `evaluateClause` per side + `outletContextValues`):** capture form
+reservedValues (`VisibilityCaptureForm`, now `outletContext={{ subProgram, program }}` from the sales sheet), submit /
+resubmit / partial re-take merge (`visibility-capture.service.ts` persistCapture ctx — `loadInScopeOutlet` already
+selected `programName`), the rep list's re-take missing fields (`recaptureMissingFor` ← outlet rows with `programName`),
+the rep's guide (`getOutletGuide` → `guidePhotoFields`) and the guide preview (`visibility-guide.service.ts`), the
+phone guide notice (`guideShownFieldIds`), review drawer context + review guide fields (`visibility-review.service.ts`,
+now selecting `programName`), the location gate (`visibility-location.helper.ts`, via the capture service's evalValues),
+the Excel export (`exports/kinds/batch1/visibility-captures.ts` "Not applicable" + guide columns). The points engine,
+report / metrics / sales photo views do not evaluate clauses. The Scheme enrollment form engine has its own
+`VISIBLE_WHEN_OPS` and is unchanged.
+
+**To do after release (Bajaj, owner):** in Visibility → Form, open Photo 2 → "Show only when…" (and "Required only
+when…" if used) → choose the source (Outlet Sub-Program, or Programme (outlet) if TOT is a programme) → "is one of" →
+tick Privilege + TOT → Save (new form version). Older captures keep their own form-version snapshot.
+
+**Tests.** api `visibility-form.helper.spec.ts` ("is one of" block: normalised match, eq stays exact, Bajaj
+`__subProgram__ in [Privilege, TOT]` form, `__program__` form, re-take list, every malformed `in` message, old shapes
+still valid), `visibility-capture.service.spec.ts` (`__program__ in` requires Photo 2 at a TOT-programme outlet; other
+programme submits one photo; client-sent `__program__` ignored + not stored); platform
+`visibility-clause-in.test.ts` (same case table as the api), `visibility-form-builder.test.tsx` VISFORM11–14.

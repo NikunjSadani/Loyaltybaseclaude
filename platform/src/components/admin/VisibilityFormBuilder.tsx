@@ -25,9 +25,13 @@ import {
 } from 'lucide-react';
 import { visibilityApi, mediaViewUrl } from '@/lib/visibility';
 import { useGifsySettings } from '@/lib/gifsy-settings';
+import { useScopeOptions, valueOptions } from '@/lib/kpi-scope';
+import { ScopeMultiSelect, sameScopeValue, type ScopeOption } from '@/components/admin/scope-multi-select';
 import {
   GPS_CAPTURE_TRIGGERS,
   OUTLET_CONTEXT_FIELD_IDS,
+  CLAUSE_IN_MAX_VALUES,
+  normaliseClauseValue,
   formCapturesLocation,
   fenceLocationMayBeMissing,
   type VisibilityFormFieldType,
@@ -45,6 +49,7 @@ import {
  */
 const OUTLET_CONTEXT_SOURCES: { fieldId: string; label: string }[] = [
   { fieldId: '__subProgram__', label: 'Outlet Sub-Program' },
+  { fieldId: '__program__', label: 'Programme (outlet)' },
 ];
 
 /** A reserved outlet-context id is a valid clause source (whitelisted by validation). */
@@ -127,6 +132,16 @@ export function validateVisibilityFormSchema(schema: VisibilityFormSchema): stri
       // source (`__subProgram__` etc. — mirrors the backend validateFormSchema whitelist).
       else if (!ids.has(clause.fieldId) && !RESERVED_SOURCE_IDS.has(clause.fieldId))
         errors.push(`${pos} ("${name}"): ${key} references an unknown field.`);
+      // "is one of" needs ≥1 distinct non-blank value (mirrors the backend validateFormSchema `in` rule).
+      if (clause.op === 'in') {
+        const vals = (clause.values ?? []).map((v) => v.trim()).filter(Boolean);
+        if (vals.length === 0) errors.push(`${pos} ("${name}"): ${key} "is one of" needs at least one value.`);
+        else if (vals.length > CLAUSE_IN_MAX_VALUES) errors.push(`${pos} ("${name}"): ${key} "is one of" allows at most ${CLAUSE_IN_MAX_VALUES} values.`);
+        else if (new Set(vals.map(normaliseClauseValue)).size !== vals.length)
+          errors.push(`${pos} ("${name}"): ${key} "is one of" lists the same value more than once.`);
+        else if (vals.length !== (clause.values ?? []).length)
+          errors.push(`${pos} ("${name}"): ${key} "is one of" has a blank value.`);
+      }
     }
   });
 
@@ -147,25 +162,77 @@ const OP_LABELS: { value: VisibleWhenOp; label: string }[] = [
   { value: 'contains', label: 'contains' },
   { value: 'gt', label: '>' },
   { value: 'lt', label: '<' },
+  { value: 'in', label: 'is one of' },
 ];
 
+/** Live values offered for an outlet-context source (programme / sub-programme). */
+export interface OutletContextValueLists {
+  /** `__subProgram__` "is" dropdown — the tenant's configured Sub-Program values (settings.outletCategories). */
+  subProgramValues: string[];
+  /** `__subProgram__` "is one of" — live sub-programmes (scope options) + the configured values. */
+  subProgramOptions: ScopeOption[];
+  /** `__program__` "is" / "is one of" — live programmes (scope options). */
+  programOptions: ScopeOption[];
+  /** Scope options still loading / failed (shown as the list's empty text). */
+  optionsLoading: boolean;
+  optionsError: string | null;
+}
+
+/**
+ * A free-text comma list for "is one of" on an ordinary text/number field. Keeps its own raw text so a trailing comma
+ * survives typing; commits the trimmed, non-blank entries as `values`.
+ */
+function CommaListInput({ values, onChange }: { values: string[]; onChange: (v: string[]) => void }) {
+  const [text, setText] = useState(values.join(', '));
+  return (
+    <input type="text" value={text} aria-label="Values (comma separated)"
+      onChange={(e) => {
+        setText(e.target.value);
+        onChange(e.target.value.split(',').map((s) => s.trim()).filter(Boolean));
+      }}
+      placeholder="e.g. Privilege, TOT" className="text-[10px] border border-gray-200 rounded-lg px-2 py-1.5 w-48" />
+  );
+}
+
+/** The new clause after an operator change: `in` carries `values` (seeded from the old single value); others drop it. */
+function withOp(clause: VisibleWhen, op: VisibleWhenOp): VisibleWhen {
+  if (op === 'in') {
+    if (clause.op === 'in') return clause;
+    return { fieldId: clause.fieldId, op, value: '', values: clause.value.trim() ? [clause.value.trim()] : [] };
+  }
+  // Leaving `in` → back to a single value (the first listed); staying non-`in` → unchanged shape (byte-identical).
+  if (clause.op === 'in') return { fieldId: clause.fieldId, op, value: clause.values?.[0] ?? '' };
+  return { ...clause, op };
+}
+
 function ConditionEditor({
-  title, clause, otherFields, allFields, subProgramValues, onChange,
+  title, clause, otherFields, allFields, lists, onChange,
 }: {
   title: string;
   clause: VisibleWhen | undefined;
   otherFields: VisibilityFormField[];
   allFields: VisibilityFormField[];
-  /** Tenant-configured Sub-Program values (outletCategories) offered when the source is `__subProgram__`. */
-  subProgramValues: string[];
+  lists: OutletContextValueLists;
   onChange: (c: VisibleWhen | undefined) => void;
 }) {
+  const { subProgramValues } = lists;
   const enabled = !!clause;
   const dep = clause ? allFields.find((f) => f.id === clause.fieldId) : undefined;
   // Whether the selected source is a reserved outlet-attribute (resolved from the outlet,
   // not a form field). There's always at least one such source, so a condition can be built
   // even before any other field exists.
   const isCtxSource = clause ? RESERVED_SOURCE_IDS.has(clause.fieldId) : false;
+  const isProgram = clause?.fieldId === '__program__';
+  const isIn = clause?.op === 'in';
+  const programValues = lists.programOptions.map((o) => o.value);
+  // "is one of" choices: an outlet source → its live list; a choice field → its options; else a comma list.
+  const inOptions: ScopeOption[] | null = !clause || !isIn
+    ? null
+    : isCtxSource
+      ? (isProgram ? lists.programOptions : lists.subProgramOptions)
+      : CHOICE_TYPES.has(dep?.type ?? 'TEXT')
+        ? (dep?.options ?? []).filter((o) => o.trim()).map((o) => ({ value: o, label: o }))
+        : null;
   // The default source when enabling: the first form field if any, else the first
   // outlet-attribute source (which always exists).
   const defaultSourceId = otherFields.length > 0 ? otherFields[0].id : OUTLET_CONTEXT_SOURCES[0].fieldId;
@@ -182,7 +249,10 @@ function ConditionEditor({
       </label>
       {enabled && clause && (
         <div className="flex flex-wrap items-center gap-2 pl-5">
-          <select value={clause.fieldId} onChange={(e) => onChange({ ...clause, fieldId: e.target.value })}
+          <select value={clause.fieldId}
+            // A new source under "is one of" starts with an empty list (the old list belonged to the old source).
+            onChange={(e) => onChange(isIn ? { ...clause, fieldId: e.target.value, values: [] } : { ...clause, fieldId: e.target.value })}
+            aria-label={`${title} source`}
             className="text-[10px] border border-gray-200 rounded-lg px-2 py-1.5 bg-white text-gray-700">
             <optgroup label="Outlet">
               {OUTLET_CONTEXT_SOURCES.map((s) => <option key={s.fieldId} value={s.fieldId}>{s.label}</option>)}
@@ -193,11 +263,36 @@ function ConditionEditor({
               </optgroup>
             )}
           </select>
-          <select value={clause.op} onChange={(e) => onChange({ ...clause, op: e.target.value as VisibleWhenOp })}
+          <select value={clause.op} onChange={(e) => onChange(withOp(clause, e.target.value as VisibleWhenOp))}
+            aria-label={`${title} operator`}
             className="text-[10px] border border-gray-200 rounded-lg px-2 py-1.5 bg-white text-gray-700">
             {OP_LABELS.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
           </select>
-          {isCtxSource && subProgramValues.length > 0 ? (
+          {isIn ? (
+            // A pick list when there are values to pick (or they are still loading); otherwise (no live values / the
+            // list could not load / an ordinary text field) a typed comma list, so the admin is never stuck.
+            inOptions && (inOptions.length > 0 || (isCtxSource && lists.optionsLoading)) ? (
+              <div className="w-full sm:w-64">
+                <ScopeMultiSelect label="Any of these values" options={inOptions} values={clause.values ?? []}
+                  staleSuffix="(not offered now)"
+                  emptyText={isCtxSource && lists.optionsLoading ? 'Loading…' : isCtxSource && lists.optionsError ? 'List unavailable.' : 'No values to choose from.'}
+                  onChange={(v) => onChange({ ...clause, value: '', values: v })} />
+              </div>
+            ) : (
+              <CommaListInput key={clause.fieldId} values={clause.values ?? []}
+                onChange={(v) => onChange({ ...clause, value: '', values: v })} />
+            )
+          ) : isProgram && programValues.length > 0 ? (
+            // Programme (outlet) source → offer the tenant's live programme values.
+            <select value={clause.value} onChange={(e) => onChange({ ...clause, value: e.target.value })}
+              className="text-[10px] border border-gray-200 rounded-lg px-2 py-1.5 bg-white text-gray-700">
+              <option value="">Select…</option>
+              {programValues.map((o) => <option key={o} value={o}>{o}</option>)}
+              {clause.value && !programValues.some((o) => sameScopeValue(o, clause.value)) && (
+                <option value={clause.value}>{clause.value} (not offered now)</option>
+              )}
+            </select>
+          ) : isCtxSource && !isProgram && subProgramValues.length > 0 ? (
             // Outlet Sub-Program source → offer the tenant's configured Sub-Program values.
             <select value={clause.value} onChange={(e) => onChange({ ...clause, value: e.target.value })}
               className="text-[10px] border border-gray-200 rounded-lg px-2 py-1.5 bg-white text-gray-700">
@@ -319,6 +414,22 @@ export function VisibilityFormBuilder() {
   // when a condition keys on the Outlet Sub-Program source.
   const settings = useGifsySettings();
   const subProgramValues = useMemo(() => settings.outletCategories ?? [], [settings.outletCategories]);
+  // Live programme / sub-programme values (the SAME scope options the Visibility config's program narrowing uses) —
+  // offered for "Programme (outlet)" and for "is one of" on an outlet source.
+  const scopeOpts = useScopeOptions();
+  const lists = useMemo<OutletContextValueLists>(() => {
+    const liveSubs = valueOptions(scopeOpts.data?.subPrograms ?? []);
+    const configuredOnly = subProgramValues
+      .filter((v) => v.trim() && !liveSubs.some((o) => sameScopeValue(o.value, v)))
+      .map((v) => ({ value: v, label: v }));
+    return {
+      subProgramValues,
+      subProgramOptions: [...liveSubs, ...configuredOnly],
+      programOptions: valueOptions(scopeOpts.data?.programs ?? []),
+      optionsLoading: scopeOpts.loading && !scopeOpts.data,
+      optionsError: scopeOpts.error,
+    };
+  }, [scopeOpts.data, scopeOpts.loading, scopeOpts.error, subProgramValues]);
   const [value, setValue] = useState<VisibilityFormSchema>(EMPTY_FORM);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [showPicker, setShowPicker] = useState(false);
@@ -623,11 +734,11 @@ export function VisibilityFormBuilder() {
 
                     {/* Conditional visibility + required */}
                     <ConditionEditor title="Show only when…" clause={field.visibleWhen} otherFields={otherFields} allFields={fields}
-                      subProgramValues={subProgramValues}
+                      lists={lists}
                       onChange={(c) => patch(field.id, { visibleWhen: c })} />
                     {!field.required && (
                       <ConditionEditor title="Required only when…" clause={field.requiredWhen} otherFields={otherFields} allFields={fields}
-                        subProgramValues={subProgramValues}
+                        lists={lists}
                         onChange={(c) => patch(field.id, { requiredWhen: c })} />
                     )}
                   </div>

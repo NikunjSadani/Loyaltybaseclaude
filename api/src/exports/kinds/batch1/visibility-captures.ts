@@ -539,7 +539,7 @@ async function runVisibilityCaptures(
       const values = asValues(c.formValues);
       const schema = schemaByVersion.get(c.formVersion);
       const fieldById = new Map(cameraFields(schema).map((f) => [f.id, f]));
-      const evalValues = { ...values, ...outletContextValues({ programCategory: c.outlet?.programCategory }) };
+      const evalValues = { ...values, ...outletContextValues({ programCategory: c.outlet?.programCategory, programName: c.outlet?.programName }) };
       const reviews = reviewsById.get(c.id) ?? {};
       const imported = isImportedVisibilityCapture(values);
       if (imported) {

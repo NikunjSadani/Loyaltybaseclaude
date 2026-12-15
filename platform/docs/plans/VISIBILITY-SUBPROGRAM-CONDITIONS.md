@@ -1,5 +1,8 @@
 # Visibility capture — sub-program-driven conditional photos (Design B)
 
+> **Update 2026-12-15:** a second outlet source `__program__` (← `Outlet.programName`) and the operator `in`
+> ("is one of", list in `values`) were added — see VISIBILITY-POSM-DESIGN.md §21 for the current rules.
+
 **Goal (owner, 2026-10-17):** in the Visibility (POSM) capture, one kind of Bajaj outlet must capture
 **2 photos**, another **1 photo**, with the split driven by the outlet's **Sub-Program**
 (`Outlet.programCategory`) — automatically, from the outlet master, not rep-entered.

@@ -171,7 +171,8 @@ export class VisibilityReviewService {
     const schema = await this.resolveFormSnapshot(capture.clientId, capture.formVersion);
     const outlet = await this.prisma.outlet.findFirst({
       where: { id: capture.outletId, clientId: capture.clientId },
-      select: { programCategory: true },
+      // Both outlet-context clause sources (`__subProgram__`, `__program__`).
+      select: { programCategory: true, programName: true },
     });
     const formValues =
       capture.formValues && typeof capture.formValues === 'object' && !Array.isArray(capture.formValues)
@@ -621,7 +622,7 @@ export class VisibilityReviewService {
       capture.formValues && typeof capture.formValues === 'object' && !Array.isArray(capture.formValues)
         ? (capture.formValues as Record<string, unknown>)
         : {};
-    const evalValues = { ...stored, ...outletContextValues({ programCategory: outlet?.programCategory ?? null }) };
+    const evalValues = { ...stored, ...outletContextValues({ programCategory: outlet?.programCategory ?? null, programName: outlet?.programName ?? null }) };
     // Cached per client (60 s, busted on guide writes); null = no / disabled guide → no `guide` key.
     return this.guide.resolveForOutlet(
       capture.clientId,

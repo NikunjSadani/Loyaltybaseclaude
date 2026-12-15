@@ -31,6 +31,8 @@ import {
   OUTLET_CONTEXT_FIELD_IDS,
   PhotoReviews,
   DerivedCaptureStatus,
+  CLAUSE_IN_MAX_VALUES,
+  normaliseClauseValue,
 } from './visibility-types';
 
 // Re-export the shared types + constants so consumers can import everything the
@@ -53,7 +55,7 @@ export type {
   PhotoReviews,
   DerivedCaptureStatus,
 } from './visibility-types';
-export { outletContextValues, readPhotoReviews } from './visibility-types';
+export { outletContextValues, readPhotoReviews, normaliseClauseValue, CLAUSE_IN_MAX_VALUES } from './visibility-types';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Structural type guards
@@ -98,7 +100,8 @@ function isObject(v: unknown): v is Record<string, unknown> {
  *     - noGallery (optional): boolean
  *     - instruction (optional, CAMERA): string
  *     - sampleImageKey (optional, CAMERA): string
- *     - visibleWhen / requiredWhen (optional): {fieldId (resolves, not self), op, value}
+ *     - visibleWhen / requiredWhen (optional): {fieldId (resolves, not self), op, value}; op `in` also needs
+ *       `values` (1..CLAUSE_IN_MAX_VALUES non-blank, distinct after normalisation); other ops must not carry `values`
  */
 export function validateFormSchema(rawSchema: unknown): string[] {
   const errors: string[] = [];
@@ -249,6 +252,30 @@ export function validateFormSchema(rawSchema: unknown): string[] {
       if (!isString(clause.value)) {
         errors.push(`${pos}: ${clauseKey}.value must be a string.`);
       }
+      // `in` ("is one of") carries its list in `values`; every other op must not (strict — a stray list on an `eq`
+      // clause would be silently ignored, so it is refused rather than saved).
+      if (clause.op === 'in') {
+        const vals = clause.values;
+        if (!Array.isArray(vals) || vals.length === 0) {
+          errors.push(`${pos} ("${label}"): ${clauseKey} "is one of" needs a list of at least one value.`);
+        } else if (vals.length > CLAUSE_IN_MAX_VALUES) {
+          errors.push(`${pos} ("${label}"): ${clauseKey} "is one of" allows at most ${CLAUSE_IN_MAX_VALUES} values.`);
+        } else if (vals.some((v) => !isString(v) || v.trim() === '')) {
+          errors.push(`${pos} ("${label}"): ${clauseKey} "is one of" values must be non-empty text.`);
+        } else {
+          const seen = new Set<string>();
+          for (const v of vals as string[]) {
+            const k = normaliseClauseValue(v);
+            if (seen.has(k)) {
+              errors.push(`${pos} ("${label}"): ${clauseKey} "is one of" lists "${v.trim()}" more than once.`);
+              break;
+            }
+            seen.add(k);
+          }
+        }
+      } else if (clause.values !== undefined) {
+        errors.push(`${pos} ("${label}"): ${clauseKey}.values is only allowed with the "is one of" (in) operator.`);
+      }
     }
   }
 
@@ -301,6 +328,13 @@ export function evaluateClause(
     }
     case 'contains':
       return rawStr.includes(condValue);
+    case 'in': {
+      // "is one of" — normalised (trim / collapse spaces / case-insensitive); a blank source never matches.
+      // Mirrored byte-for-byte by the platform evaluateClause (the phone decides the same photo).
+      const key = normaliseClauseValue(rawStr);
+      if (key === '' || !Array.isArray(clause.values)) return false;
+      return clause.values.some((v) => typeof v === 'string' && normaliseClauseValue(v) === key);
+    }
     default:
       return false;
   }

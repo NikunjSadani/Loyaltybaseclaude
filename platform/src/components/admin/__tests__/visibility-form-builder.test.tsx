@@ -34,6 +34,21 @@ vi.mock('@/lib/gifsy-settings', () => ({
   useGifsySettings: () => ({ outletCategories: ['Premium', 'Standard'] }),
 }));
 
+// Live programme / sub-programme values (the scope options the Visibility config uses) — deterministic, no network.
+vi.mock('@/lib/kpi-scope', () => ({
+  useScopeOptions: () => ({
+    data: {
+      outletTypes: [],
+      programs: [{ value: 'Unnati', inSettings: true }, { value: 'TOT', inSettings: true }],
+      subPrograms: [{ value: 'Privilege', inSettings: true }, { value: 'Elite', inSettings: true }],
+    },
+    loading: false,
+    error: null,
+    retry: () => {},
+  }),
+  valueOptions: (rows: Array<{ value: string }>) => rows.map((r) => ({ value: r.value, label: r.value })),
+}));
+
 import { VisibilityFormBuilder, validateVisibilityFormSchema } from '../VisibilityFormBuilder';
 import type { VisibilityFormSchema } from '@/lib/visibility-types';
 
@@ -124,6 +139,91 @@ describe('VISFORM — VisibilityFormBuilder', () => {
     await waitFor(() => expect(upsertForm).toHaveBeenCalledTimes(1));
     const saved = upsertForm.mock.calls[0][0].formSchema as VisibilityFormSchema;
     expect(saved.fields[0].requiredWhen).toEqual({ fieldId: '__subProgram__', op: 'eq', value: 'Premium' });
+  });
+
+  it('VISFORM11: "is one of" on Outlet Sub-Program → multi-select of live + configured values → saves {op:in, values}', async () => {
+    upsertForm.mockResolvedValue({ success: true, data: { version: 2 } });
+    render(<VisibilityFormBuilder />);
+    fireEvent.click(await screen.findByRole('button', { name: /add field/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Camera Rear-camera capture/i }));
+    fireEvent.change(await screen.findByPlaceholderText(/Camera label/i), { target: { value: 'Photo 2' } });
+    fireEvent.click(screen.getByText('Show only when…'));
+
+    fireEvent.change(screen.getByLabelText('Show only when… operator'), { target: { value: 'in' } });
+    // Live sub-programmes (Privilege, Elite) + the configured-only values (Premium, Standard).
+    for (const v of ['Privilege', 'Elite', 'Premium', 'Standard']) expect(screen.getByLabelText(v)).toBeInTheDocument();
+    // Empty list → the validator blocks save with a clear message.
+    expect(await screen.findByText(/"is one of" needs at least one value/)).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText('Privilege'));
+    fireEvent.click(screen.getByLabelText('Premium'));
+
+    fireEvent.click(screen.getByRole('button', { name: /save form/i }));
+    await waitFor(() => expect(upsertForm).toHaveBeenCalledTimes(1));
+    const saved = upsertForm.mock.calls[0][0].formSchema as VisibilityFormSchema;
+    expect(saved.fields[0].visibleWhen).toEqual({ fieldId: '__subProgram__', op: 'in', value: '', values: ['Privilege', 'Premium'] });
+  });
+
+  it('VISFORM12: "Programme (outlet)" source — "is" offers live programmes; "is one of" lists them; back to "is" drops the list', async () => {
+    upsertForm.mockResolvedValue({ success: true, data: { version: 2 } });
+    render(<VisibilityFormBuilder />);
+    fireEvent.click(await screen.findByRole('button', { name: /add field/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Camera Rear-camera capture/i }));
+    fireEvent.change(await screen.findByPlaceholderText(/Camera label/i), { target: { value: 'Photo 2' } });
+    fireEvent.click(screen.getByText('Show only when…'));
+    fireEvent.change(screen.getByLabelText('Show only when… source'), { target: { value: '__program__' } });
+    expect(screen.getByRole('option', { name: 'Programme (outlet)' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'TOT' })).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Show only when… operator'), { target: { value: 'in' } });
+    fireEvent.click(screen.getByLabelText('TOT'));
+    fireEvent.click(screen.getByRole('button', { name: /save form/i }));
+    await waitFor(() => expect(upsertForm).toHaveBeenCalledTimes(1));
+    expect((upsertForm.mock.calls[0][0].formSchema as VisibilityFormSchema).fields[0].visibleWhen)
+      .toEqual({ fieldId: '__program__', op: 'in', value: '', values: ['TOT'] });
+
+    // Switching back to "is" keeps the first value and drops `values` (plain single-value shape).
+    fireEvent.change(screen.getByLabelText('Show only when… operator'), { target: { value: 'eq' } });
+    fireEvent.click(screen.getByRole('button', { name: /save form/i }));
+    await waitFor(() => expect(upsertForm).toHaveBeenCalledTimes(2));
+    expect((upsertForm.mock.calls[1][0].formSchema as VisibilityFormSchema).fields[0].visibleWhen)
+      .toEqual({ fieldId: '__program__', op: 'eq', value: 'TOT' });
+  });
+
+  it('VISFORM13: "is one of" on an ordinary text field → a comma list', async () => {
+    upsertForm.mockResolvedValue({ success: true, data: { version: 2 } });
+    getForm.mockResolvedValue({
+      success: true,
+      data: { id: 'f', clientId: 'c', version: 1, createdAt: '', updatedAt: '',
+        formSchema: { captureGpsOnSubmit: false, fields: [
+          { id: 'note', type: 'TEXT', label: 'Shop kind', required: false, order: 0 },
+          { id: 'p', type: 'CAMERA', label: 'Photo', required: true, order: 1,
+            visibleWhen: { fieldId: 'note', op: 'eq', value: 'x' } },
+        ] } },
+    });
+    render(<VisibilityFormBuilder />);
+    // Expand the Photo field (2nd expand toggle) and switch its condition to "is one of".
+    await screen.findByRole('button', { name: /save form/i });
+    const photoRow = screen.getByDisplayValue('Photo').closest('div')!;
+    fireEvent.click(photoRow.querySelectorAll('button')[3]);
+    fireEvent.change(screen.getByLabelText('Show only when… operator'), { target: { value: 'in' } });
+    const list = screen.getByLabelText('Values (comma separated)') as HTMLInputElement;
+    expect(list.value).toBe('x'); // seeded from the old single value
+    fireEvent.change(list, { target: { value: 'kirana, chemist ,' } });
+    expect(list.value).toBe('kirana, chemist ,'); // raw text kept while typing
+    fireEvent.click(screen.getByRole('button', { name: /save form/i }));
+    await waitFor(() => expect(upsertForm).toHaveBeenCalledTimes(1));
+    expect((upsertForm.mock.calls[0][0].formSchema as VisibilityFormSchema).fields[1].visibleWhen)
+      .toEqual({ fieldId: 'note', op: 'in', value: '', values: ['kirana', 'chemist'] });
+  });
+
+  it('VISFORM14: validator — an existing eq clause is untouched; a bad `in` list is flagged', () => {
+    const base = { id: 'p1', type: 'CAMERA' as const, label: 'Photo 1', required: true, order: 0 };
+    const withClause = (visibleWhen: VisibilityFormSchema['fields'][number]['visibleWhen']) =>
+      validateVisibilityFormSchema({ captureGpsOnSubmit: false, fields: [base, { ...base, id: 'p2', label: 'Photo 2', visibleWhen }] });
+    expect(withClause({ fieldId: '__program__', op: 'eq', value: 'TOT' })).toEqual([]);
+    expect(withClause({ fieldId: '__program__', op: 'in', value: '', values: ['TOT', 'Privilege'] })).toEqual([]);
+    expect(withClause({ fieldId: '__program__', op: 'in', value: '', values: [] })[0]).toMatch(/needs at least one value/);
+    expect(withClause({ fieldId: '__program__', op: 'in', value: '', values: ['TOT', ' tot'] })[0]).toMatch(/more than once/);
   });
 
   it('VISFORM4: geo-fence on + a location-less form → warning + save blocked (M4)', async () => {

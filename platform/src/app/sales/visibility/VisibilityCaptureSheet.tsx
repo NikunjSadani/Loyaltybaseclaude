@@ -492,7 +492,7 @@ export function VisibilityCaptureSheet({
             ) : (
               <>
               <SalesGuideNotice result={guideLoad.result} onRetry={guideLoad.retry} updatedNote={guideLoad.updatedNote}
-                shownFieldIds={guideShownFieldIds(schema, { programCategory: outlet.programCategory })} />
+                shownFieldIds={guideShownFieldIds(schema, { programCategory: outlet.programCategory, programName: outlet.programName })} />
               <VisibilityCaptureForm
                 schema={schema}
                 mode="SALES"
@@ -500,7 +500,7 @@ export function VisibilityCaptureSheet({
                 onSubmit={handleSubmit}
                 // Outlet attributes (from the outlet master) that drive outlet-context
                 // conditional fields (e.g. a 2nd photo required for a given sub-program).
-                outletContext={{ subProgram: outlet.programCategory }}
+                outletContext={{ subProgram: outlet.programCategory, program: outlet.programName }}
                 // CHANGES_REQUESTED partial re-capture: re-shoot only the flagged photos,
                 // carrying forward the approved ones (server-authoritative).
                 photoReviews={outlet.photoReviews ?? undefined}

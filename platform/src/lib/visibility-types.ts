@@ -44,8 +44,20 @@ export const MEDIA_FIELD_TYPES: ReadonlySet<VisibilityFormFieldType> =
 export const GPS_CAPTURE_TRIGGERS = ['ON_SUBMIT', 'ON_PHOTO', 'MANUAL'] as const;
 export type GpsCaptureTrigger = (typeof GPS_CAPTURE_TRIGGERS)[number];
 
-export const VISIBLE_WHEN_OPS = ['eq', 'neq', 'gt', 'lt', 'contains'] as const;
+/** Clause operators — mirror of the api copy. `in` = "is one of" over the clause's `values` (normalised match). */
+export const VISIBLE_WHEN_OPS = ['eq', 'neq', 'gt', 'lt', 'contains', 'in'] as const;
 export type VisibleWhenOp = (typeof VISIBLE_WHEN_OPS)[number];
+
+/** Max entries in an `in` clause's `values` list — mirror of the api CLAUSE_IN_MAX_VALUES. */
+export const CLAUSE_IN_MAX_VALUES = 100;
+
+/**
+ * The `in` comparison key: trimmed, internal whitespace collapsed, lower-cased. MUST stay byte-identical with the api
+ * copy (api/src/visibility/visibility-types.ts) — the phone and the server decide the same photo.
+ */
+export function normaliseClauseValue(s: string): string {
+  return s.trim().replace(/\s+/g, ' ').toLowerCase();
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Outlet-attribute condition sources (mirror of api/.../visibility-types.ts)
@@ -59,22 +71,33 @@ export type VisibleWhenOp = (typeof VISIBLE_WHEN_OPS)[number];
  * clause sources. MUST stay in sync with the api copy
  * (`api/src/visibility/visibility-types.ts`) — the SAME ids.
  *
- * Extensible at ~zero cost: `__program__`, `__outletType__` follow the same mechanism.
- * Currently exposed: `__subProgram__` (← `Outlet.programCategory`).
+ * Extensible at ~zero cost: `__outletType__` would follow the same mechanism.
+ * Currently exposed: `__subProgram__` (← `Outlet.programCategory`) and `__program__` (← `Outlet.programName`).
  */
-export const OUTLET_CONTEXT_FIELD_IDS = ['__subProgram__'] as const;
+export const OUTLET_CONTEXT_FIELD_IDS = ['__subProgram__', '__program__'] as const;
 export type OutletContextFieldId = (typeof OUTLET_CONTEXT_FIELD_IDS)[number];
 
 /** The outlet attributes exposed to conditional clauses, keyed by reserved id. */
-export function outletContextValues(o: { programCategory?: string | null }): Record<string, string> {
-  return { __subProgram__: (o.programCategory ?? '').trim() };
+export function outletContextValues(o: {
+  programCategory?: string | null;
+  programName?: string | null;
+}): Record<string, string> {
+  return {
+    __subProgram__: (o.programCategory ?? '').trim(),
+    __program__: (o.programName ?? '').trim(),
+  };
 }
 
-/** A single conditional clause: `values[fieldId] <op> value`. */
+/**
+ * A single conditional clause: `values[fieldId] <op> value`. For op `in` the list is `values` (`value` unused, '');
+ * every other op uses `value` and carries no `values` (the backend validator refuses a stray list).
+ */
 export interface VisibleWhen {
   fieldId: string;
   op: VisibleWhenOp;
   value: string;
+  /** op `in` only — the accepted values ("is one of"). */
+  values?: string[];
 }
 
 /** A single capture-form field — mirrors `FormField` in the backend visibility-types. */
@@ -1109,6 +1132,13 @@ export function evaluateClause(clause: VisibleWhen, values: Record<string, unkno
     }
     case 'contains':
       return rawStr.includes(clause.value);
+    case 'in': {
+      // "is one of" — normalised (trim / collapse spaces / case-insensitive); a blank source never matches.
+      // Mirrors the api evaluateClause byte-for-byte.
+      const key = normaliseClauseValue(rawStr);
+      if (key === '' || !Array.isArray(clause.values)) return false;
+      return clause.values.some((v) => typeof v === 'string' && normaliseClauseValue(v) === key);
+    }
     default:
       return false;
   }
