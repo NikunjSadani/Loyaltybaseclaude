@@ -79,7 +79,7 @@ export default function ProfilePage() {
   const identity = usePartnerIdentity(); // REAL outlet type + points-presence signal (replaces demo session)
   // Tenant's programme T&C PDF; null → the "Terms & Conditions" row renders exactly as before.
   const { terms: programTerms } = useProgramTerms();
-  const openTerms = useOpenProgramTerms();
+  const openTerms = useOpenProgramTerms(undefined, programTerms?.id ?? null);
 
   const [profile,     setProfile]     = useState<ProfileData | null>(null);
   const [loading,     setLoading]     = useState(true);

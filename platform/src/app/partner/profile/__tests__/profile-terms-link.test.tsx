@@ -71,6 +71,22 @@ describe('Partner profile — Terms & Conditions row', () => {
     spy.mockRestore();
   });
 
+  it('PP-3: fallback "Open the PDF" link is dropped when a re-read finds a new document (never opens the old one)', async () => {
+    let terms: unknown = DOC;
+    install(() => json({ success: true, data: { terms } }));
+    render(<ProfilePage />);
+    const row = await screen.findByTestId('profile-terms-open', {}, { timeout: 15_000 });
+    const spy = vi.spyOn(window, 'open').mockReturnValue(null);
+    fireEvent.click(row);
+    expect((await screen.findByTestId('profile-terms-fallback')).getAttribute('href')).toBe('/api/help/media?token=SIGNED');
+    terms = { id: 'ptd-3', versionLabel: 'V3', uploadedAt: '2026-12-15T10:00:00.000Z' };
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await waitFor(() => expect(screen.queryByTestId('profile-terms-fallback')).toBeNull());
+    expect(screen.getByTestId('profile-terms-open')).toBeInTheDocument();
+    spy.mockRestore();
+  });
+
   it.each([
     ['no document', () => json({ success: true, data: { terms: null } })],
     ['the read fails (500)', () => json({ success: false, error: 'boom' }, 500)],

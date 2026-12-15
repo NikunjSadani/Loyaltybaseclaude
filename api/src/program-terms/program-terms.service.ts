@@ -186,7 +186,7 @@ export class ProgramTermsService {
     }
     const sniffed = sniffFileType(file.buffer);
     if (!sniffed || sniffed.mime !== 'application/pdf') {
-      throw new BadRequestException('Only PDF files are accepted (phones cannot open Word documents). Save the terms as PDF and upload again.');
+      throw new BadRequestException('Only PDF files are accepted — please upload the terms as a PDF.');
     }
 
     // Case-insensitive: "V2" and "v2" are the same version to a reader / in a consent record. (The DB unique index is

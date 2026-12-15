@@ -48,7 +48,7 @@ export function programTermsUploadProblem(file: File | null, label: string): str
   if (!LABEL_RE.test(l)) return 'The version label may use only letters, numbers, spaces, dot, dash and underscore.';
   if (!file) return 'Choose the PDF to upload.';
   const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
-  if (!isPdf) return 'Only PDF files are accepted (phones cannot open Word documents). Save the terms as PDF first.';
+  if (!isPdf) return 'Only PDF files are accepted — please upload the terms as a PDF.';
   if (file.size === 0) return 'The file is empty.';
   if (file.size > PROGRAM_TERMS_MAX_BYTES) return 'The PDF is too large — the limit is 10 MB.';
   return null;
