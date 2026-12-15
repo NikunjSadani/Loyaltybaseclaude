@@ -83,6 +83,10 @@ interface AssignedOutlet {
    *  check GROUP-AWARE: a phone shared with a SAME-GROUP sibling is NOT a conflict (a group shares
    *  one owner phone / one login), mirroring the backend assertPhoneAvailable. */
   parentId?: string | null;
+  /** The outlet's enrolled ChannelPartner id (null before first KYC). The phone-conflict check
+   *  EXEMPTS a number already held by this same partner — mirroring the backend
+   *  assertPhoneAvailable `exceptPartnerId` — so re-entering an outlet's OWN number never self-collides. */
+  partnerId?: string | null;
   name: string;
   beat: string;
   type: 'SSS' | 'WHOLESALER' | 'SUB_STOCKIST';
@@ -288,7 +292,17 @@ const DOC_TYPE_TO_KEY: Record<string, DocKey> = Object.fromEntries(
  *  failed read. Owner DECIDED 2026-11-28: block with Retry, for all tenants. */
 const SETTINGS_FAILURE_BLOCKS = true;
 
-type RegisteredPhones = Map<string, { name: string; outletCode: string; parentId: string | null }>;
+/** One rep-visible outlet that carries a given phone. */
+type RegisteredPhoneEntry = {
+  outletId: string;
+  partnerId: string | null;
+  name: string;
+  outletCode: string;
+  parentId: string | null;
+};
+/** normalized 10-digit phone → EVERY rep-visible outlet carrying it (an array, so a number shared by
+ *  the outlet under KYC AND another outlet still blocks, regardless of list order). */
+type RegisteredPhones = Map<string, RegisteredPhoneEntry[]>;
 
 /** /api/sales/outlets body → the wizard's outlets + the registered-phones map (initial load AND the settings Retry
  *  re-read share this — moved verbatim out of the load effect). */
@@ -299,6 +313,7 @@ function parseOutletsBody(body: any): { outlets: AssignedOutlet[]; phones: Regis
   const outlets: AssignedOutlet[] = (body.data.outlets ?? []).map((o: any) => ({
     outletId:   o.id,
     parentId:   o.parentId ?? null, // owner-group key → group-aware phone-conflict check
+    partnerId:  o.partnerId ?? null, // enrolled partner → own-number exemption in the phone-conflict check
     outletCode: o.outletCode ?? o.id, // human code for display; fall back to id if ever absent
     name:       o.name,
     beat:       o.beat || o.district || '',
@@ -332,7 +347,15 @@ function parseOutletsBody(body: any): { outlets: AssignedOutlet[]; phones: Regis
   (body.data.outlets ?? []).forEach((o: any) => {
     if (o.mobile) {
       const normalized = String(o.mobile).replace(/^(\+91|91)/, '');
-      phones.set(normalized, { name: o.name, outletCode: o.outletCode ?? o.id, parentId: o.parentId ?? null });
+      const entry: RegisteredPhoneEntry = {
+        outletId: o.id,
+        partnerId: o.partnerId ?? null,
+        name: o.name,
+        outletCode: o.outletCode ?? o.id,
+        parentId: o.parentId ?? null,
+      };
+      const list = phones.get(normalized);
+      if (list) list.push(entry); else phones.set(normalized, [entry]);
     }
   });
   return { outlets, phones };
@@ -442,7 +465,7 @@ export default function NewKYCPage() {
    * while loading and only shows the "no outlets" empty state AFTER it resolves empty
    * (avoids the false "no outlets" flash on first paint). */
   const [outletsLoading, setOutletsLoading] = useState(true);
-  const [registeredPhones, setRegisteredPhones] = useState<Map<string, { name: string; outletCode: string; parentId: string | null }>>(new Map());
+  const [registeredPhones, setRegisteredPhones] = useState<RegisteredPhones>(new Map());
 
   /* Not Interested flow */
   const [confirmNotInterestedId, setConfirmNotInterestedId] = useState<string | null>(null);
@@ -1576,7 +1599,11 @@ export default function NewKYCPage() {
 
     if (val.length === 10) {
       setMobileCheck('checking');
-      const existingOutlet = registeredPhones.get(val);
+      // SELF exemption (mirrors the backend `exceptPartnerId`): an entry that IS the outlet under KYC
+      // (same outletId) or belongs to the SAME enrolled partner (same non-null partnerId) is not a
+      // conflict — re-entering an outlet's OWN registered number must never self-collide. Every
+      // OTHER outlet carrying the number is still considered, so a number shared with another
+      // outlet keeps blocking regardless of list order.
       // GROUP-AWARE exemption (the same same-group rule the backend assertPhoneAvailable applies):
       // a phone shared with a SAME-GROUP sibling is NOT a conflict — an owner group legitimately
       // shares one owner phone (one login; sibling shops reached via the picker). Only exempt when
@@ -1585,11 +1612,14 @@ export default function NewKYCPage() {
       // of every group was hard-blocked at the mobile field (Continue stayed disabled regardless of docs).
       // NOTE: this is a client-side UX pre-check over the rep's OWN outlet list; the backend
       // (assertPhoneAvailable, tenant-wide + tenant-phone-policy-gated) remains the authority at submit.
-      const sameGroupSibling =
-        !!existingOutlet &&
-        !!selectedOutlet?.parentId &&
-        existingOutlet.parentId === selectedOutlet.parentId;
-      if (existingOutlet && !sameGroupSibling) {
+      const existingOutlet = (registeredPhones.get(val) ?? []).find((e) => {
+        const isSelf =
+          (!!selectedOutlet && e.outletId === selectedOutlet.outletId) ||
+          (!!selectedOutlet?.partnerId && e.partnerId === selectedOutlet.partnerId);
+        const sameGroupSibling = !!selectedOutlet?.parentId && e.parentId === selectedOutlet.parentId;
+        return !isSelf && !sameGroupSibling;
+      });
+      if (existingOutlet) {
         setMobileCheck('outlet_conflict');
         setMobileCheckMsg(`Already registered to ${existingOutlet.name} (${existingOutlet.outletCode}). Each outlet must have a unique contact number.`);
         return;
