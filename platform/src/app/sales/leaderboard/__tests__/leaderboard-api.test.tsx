@@ -108,7 +108,8 @@ describe('Sales Leaderboard — API wiring (dynamic tabs)', () => {
     // Bravo appears in both the podium and the list.
     const bravo = await screen.findAllByText('Bravo Rep');
     expect(bravo.length).toBeGreaterThan(0);
-    expect(await screen.findAllByText('Charlie Rep')).toHaveLength(1);
+    // The podium now shows the FULL name (owner 2026-12-16 — was first-name only) → podium + list.
+    expect(await screen.findAllByText('Charlie Rep')).toHaveLength(2);
   });
 
   it('SLB3: renders the isMe hero with the caller rank + achievement', async () => {

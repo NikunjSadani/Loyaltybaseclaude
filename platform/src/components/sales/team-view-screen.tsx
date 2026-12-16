@@ -361,17 +361,22 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
     const s = data?.summary;
     // Label follows the SELECTED view (overview unless a specific KPI is chosen) so it doesn't
     // flash "Avg Target" before data loads; the value stays guarded by the loaded data.mode.
+    // A null % renders "—" at the tile's normal size + a small caption naming why ("No sales yet") — the full
+    // phrase at text-base wrapped onto three lines in a quarter-width tile at 375 px (owner 2026-12-16).
+    const pctTile = (pct: number | null, status: TeamScoreStatus | undefined) =>
+      pct !== null ? { value: `${pct}%` } : { value: '—', caption: status === 'NO_DATA' ? noScoreText(status) : undefined };
     const fourth = !kpiActive
-      ? { label: 'Avg Score', value: data && data.mode === 'OVERVIEW'
-          ? (data.summary.avgScore !== null ? `${data.summary.avgScore}%` : noScoreText(data.summary.avgScoreStatus)) : '—' }
-      : { label: 'Avg Target', value: data && data.mode === 'SINGLE'
-          ? (data.summary.avgTargetPct !== null ? `${data.summary.avgTargetPct}%` : noScoreText(data.summary.avgTargetStatus)) : '—' };
-    return [
+      ? { label: 'Avg Score', ...(data && data.mode === 'OVERVIEW'
+          ? pctTile(data.summary.avgScore, data.summary.avgScoreStatus) : { value: '—' }) }
+      : { label: 'Avg Target', ...(data && data.mode === 'SINGLE'
+          ? pctTile(data.summary.avgTargetPct, data.summary.avgTargetStatus) : { value: '—' }) };
+    const cards: { label: string; value: string; caption?: string; icon: typeof MapPin; color: string }[] = [
       { label: 'Outlets', value: s ? String(s.outlets) : '—', icon: MapPin, color: 'text-gray-600' },
       { label: 'KYC Done', value: s ? String(s.kycDone) : '—', icon: FileCheck, color: 'text-emerald-600' },
       { label: 'KYC Pending', value: s ? String(s.kycPending) : '—', icon: AlertTriangle, color: 'text-amber-600' },
-      { label: fourth.label, value: fourth.value, icon: TrendingUp, color: 'text-[var(--brand-primary)]' },
+      { label: fourth.label, value: fourth.value, caption: 'caption' in fourth ? fourth.caption : undefined, icon: TrendingUp, color: 'text-[var(--brand-primary)]' },
     ];
+    return cards;
   }, [data, kpiActive]);
 
   const heading = memberId ? (data?.member?.name ?? 'Team') : 'My Team';
@@ -453,9 +458,10 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
       {/* Summary cards (filtered) */}
       <div className="grid grid-cols-4 gap-2">
         {summaryCards.map((c) => (
-          <div key={c.label} className="bg-white rounded-xl border border-gray-100 p-3 flex flex-col items-center gap-1">
+          <div key={c.label} className="min-w-0 bg-white rounded-xl border border-gray-100 p-3 flex flex-col items-center gap-1" data-testid={`team-tile-${c.label}`}>
             <c.icon className={`h-4 w-4 ${c.color}`} />
-            <p className={`text-base font-bold ${c.color}`}>{c.value}</p>
+            <p className={`text-base font-bold whitespace-nowrap ${c.value === '—' ? 'text-gray-400' : c.color}`} data-testid="team-tile-value">{c.value}</p>
+            {c.caption && <p className="text-[9px] text-gray-400 text-center leading-tight -mt-1" data-testid="team-tile-caption">{c.caption}</p>}
             <p className="text-[9px] text-gray-400 text-center leading-tight">{c.label}</p>
           </div>
         ))}

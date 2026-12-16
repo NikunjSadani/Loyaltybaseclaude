@@ -174,6 +174,59 @@ describe('TeamViewScreen — OVERVIEW vs SINGLE', () => {
     expect(avg.textContent).not.toContain('No sales yet');
   });
 
+  it('owner 2026-12-16 (375 px): a NO_DATA Avg Target tile is a compact "—" + small "No sales yet" caption (never the phrase at value size)', async () => {
+    currentSearch = 'kpi=PRIMARY_SALES';
+    stubFetch({ ...SINGLE_PAYLOAD, summary: { ...SINGLE_PAYLOAD.summary, avgTargetPct: null, avgTargetStatus: 'NO_DATA' } });
+    render(<TeamViewScreen />);
+    await screen.findByText('Zoe Low');
+    const tile = screen.getByTestId('team-tile-Avg Target');
+    const value = tile.querySelector('[data-testid="team-tile-value"]') as HTMLElement;
+    expect(value.textContent).toBe('—');
+    expect(value.className).toContain('whitespace-nowrap');
+    expect((tile.querySelector('[data-testid="team-tile-caption"]') as HTMLElement).textContent).toBe('No sales yet');
+  });
+
+  it('owner 2026-12-16: OVERVIEW Avg Score NO_DATA → "—" value + caption; a real % has no caption', async () => {
+    stubFetch({ ...OVERVIEW_PAYLOAD, summary: { ...OVERVIEW_PAYLOAD.summary, avgScore: null, avgScoreStatus: 'NO_DATA' } });
+    const { unmount } = render(<TeamViewScreen />);
+    await screen.findByText('Zoe Low');
+    const tile = screen.getByTestId('team-tile-Avg Score');
+    expect(tile.querySelector('[data-testid="team-tile-value"]')!.textContent).toBe('—');
+    expect(tile.querySelector('[data-testid="team-tile-caption"]')!.textContent).toBe('No sales yet');
+    unmount();
+    stubFetch(OVERVIEW_PAYLOAD);
+    render(<TeamViewScreen />);
+    await screen.findByText('55%');
+    expect(screen.getByTestId('team-tile-Avg Score').querySelector('[data-testid="team-tile-caption"]')).toBeNull();
+  });
+
+  it('owner 2026-12-16 #3: EVERY OVERVIEW card is a link — incl. a member with no score, no outlets and no KPI data', async () => {
+    stubFetch({
+      ...OVERVIEW_PAYLOAD,
+      members: [
+        ...OVERVIEW_PAYLOAD.members,
+        { id: 'm-empty', name: 'ALKESH NAGORE', roleLabel: 'ISR', employeeCode: 'E-003', mobile: null,
+          teamSize: 0, outlets: 0, kycDone: 0, kycPending: 0,
+          kpiPercents: { PRIMARY_SALES: null, SECONDARY_SALES: null },
+          kpiStatuses: { PRIMARY_SALES: 'NO_TARGET', SECONDARY_SALES: 'NO_TARGET' }, score: null, scoreStatus: 'NO_TARGET', total: null },
+        { id: 'm-mgr', name: 'Mgr NoScore', roleLabel: 'SO', employeeCode: 'E-004', mobile: null,
+          teamSize: 2, outlets: 0, kycDone: 0, kycPending: 0,
+          kpiPercents: {}, score: null, scoreStatus: 'NO_TARGET', total: null },
+      ],
+    });
+    render(<TeamViewScreen />);
+    for (const [name, href] of [
+      ['Zoe Low', '/sales/team/m-low/outlets'],
+      ['Amy High', '/sales/team/m-high/outlets'],
+      ['ALKESH NAGORE', '/sales/team/m-empty/outlets'],
+      ['Mgr NoScore', '/sales/team/m-mgr'],
+    ] as const) {
+      const link = (await screen.findByText(name)).closest('a');
+      expect(link, name).not.toBeNull();
+      expect(link!.getAttribute('href')).toBe(href);
+    }
+  });
+
   it('MV4: KPI Pill lists Overview first; default selection = Overview', async () => {
     stubFetch(OVERVIEW_PAYLOAD);
     render(<TeamViewScreen />);

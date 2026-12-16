@@ -229,11 +229,42 @@ describe('TradeComparisonCard', () => {
     render(<TradeComparisonCard outletType="SSS" />);
     expect(await screen.findByText('Current')).toBeInTheDocument();
     expect(await screen.findByText('Last month')).toBeInTheDocument();
-    expect(await screen.findByText('Last 3 months')).toBeInTheDocument();
+    expect(await screen.findByText('3-mo avg')).toBeInTheDocument();
+    expect(screen.queryByText('Last 3 months')).not.toBeInTheDocument(); // read as a 3-month TOTAL (owner 2026-12-16)
+    expect(screen.queryByTestId('trade-3mo-note')).not.toBeInTheDocument(); // older payload (no months) → no note
     // Row label is now the selected KPI's name (default = primary). It may also appear as a
     // dropdown option, so allow multiple matches.
     expect((await screen.findAllByText('Primary Sales')).length).toBeGreaterThan(0);
     expect(await screen.findByText('Width of achievement')).toBeInTheDocument();
+  });
+
+  it('owner 2026-12-16 (BSC): columns name their months; the 3-mo avg footnote says it is a per-month average incl. this month and names the month left out', async () => {
+    // Staging shape: Oct + Dec targeted, NO November target → "Last month" has no target ("—") while the
+    // 3-month column shows a figure (the average of Oct + Dec only — never a total, never Nov counted as 0).
+    const BSC = {
+      success: true,
+      data: {
+        ...COMPARISON.data,
+        buckets: {
+          current:     { month: '2026-12', monthlySale: 150000, monthlyTarget: 180000, targetMet: { achieved: 3, withTarget: 6, pct: 50 } },
+          lastMonth:   { month: '2026-11', monthlySale: null, monthlyTarget: 0, targetMet: { achieved: 0, withTarget: 0, pct: null } },
+          last3Months: { months: ['2026-10', '2026-11', '2026-12'], averagedMonths: ['2026-10', '2026-12'],
+            monthlySale: 160000, monthlyTarget: 186982, targetMet: { achieved: null, withTarget: null, pct: 55 } },
+        },
+      },
+    };
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/sales/team-view')) return Promise.resolve({ ok: true, json: () => Promise.resolve(TEAM_VIEW) });
+      if (url.includes('/api/sales/trade-comparison')) return Promise.resolve({ ok: true, json: () => Promise.resolve(BSC) });
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ success: true, data: {} }) });
+    });
+    render(<TradeComparisonCard outletType="BSC" />);
+    expect((await screen.findByTestId('trade-col-current')).textContent).toBe('CurrentDec');
+    expect(screen.getByTestId('trade-col-lastMonth').textContent).toBe('Last monthNov');
+    expect(screen.getByTestId('trade-col-last3Months').textContent).toBe('3-mo avgOct–Dec');
+    expect(screen.getByTestId('trade-3mo-note').textContent).toBe(
+      '3-mo avg = average per month over Oct–Dec (includes this month) · only Oct, Dec counted — Nov had no target with sales',
+    );
   });
 
   it('TC4: program + member filter options come from team-view', async () => {

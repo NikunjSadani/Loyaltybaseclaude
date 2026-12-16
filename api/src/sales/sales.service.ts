@@ -1349,8 +1349,10 @@ export class SalesService {
    *
    * For the caller's subtree (optionally drilled to `memberId`), narrowed by `outletType`/`program`,
    * returns three month buckets — `current`, `lastMonth`, and `last3Months` — each carrying:
-   *   • monthlySale: the SELECTED KPI's achievement SUMMED over the in-scope outlets. The
-   *     last3Months value is the AVERAGE of the three individual months' sums.
+   *   • monthlySale: the SELECTED KPI's achievement SUMMED over the in-scope outlets. The last3Months
+   *     window is [m-2, m-1, CURRENT] (it includes this month); its sale/target are a PER-MONTH AVERAGE over
+   *     `averagedMonths` only — the months with both a target and sales (else the targeted months) — never a
+   *     3-month total and never a month without a target averaged in as 0. Each bucket carries its `month`.
    *   • targetMet { achieved, withTarget, pct }: computed with the SAME aggregateTargetMet ratio the
    *     team-view league table uses (KYC-approved + ACTIVE outlets with a target>0 that hit it ÷ those
    *     with a target). Owner 2026-12-15: monthlySale / monthlyTarget / monthlySaleUntargeted count the
@@ -1487,6 +1489,8 @@ export class SalesService {
     const bucketOf = (m: string) => {
       const p = byMonth.get(m)!;
       return {
+        // Additive (2026-12-16): the YYYY-MM this bucket covers, so the card can name it ("Nov") — never guess.
+        month: m,
         monthlySale: p.monthlySale, monthlySaleUntargeted: p.monthlySaleUntargeted, monthlyTarget: p.monthlyTarget, targetMet: p.targetMet,
         excludedTarget: p.excludedTarget, excludedOutlets: p.excludedOutlets,
         excludedSales: p.excludedSales, excludedSalesOutlets: p.excludedSalesOutlets, excludedReasons: p.excludedReasons,
@@ -1502,7 +1506,14 @@ export class SalesService {
     const nonNullPcts = perMonth
       .map((p) => p.targetMet.pct)
       .filter((v): v is number => v !== null);
+    // The months whose figures feed the Achievement / Target averages below (2026-12-16, additive): months with
+    // both a target and sales; else (no sales anywhere) the TARGETED months. A month left out (e.g. no November
+    // targets uploaded) is NOT averaged in as 0 — the card states which months were used, never silently.
+    const averagedMonths = (both.length ? both : perMonth.filter((p) => p.monthlyTarget > 0)).map((p) => p.month);
     const last3Months = {
+      /** The window: [m-2, m-1, current] — INCLUDES the current month. */
+      months,
+      averagedMonths,
       // One consistent rule across the 3 months: targeted-only sale per month (untargeted apart) — never a mix
       // of targeted-only months and whole-sale months (round-3 #6).
       // round-7 #2: sale AND target averaged over the SAME months — those with both a target and sales data (the
@@ -2616,8 +2627,8 @@ export class SalesService {
     //       same-level peers per scope. ───────────────────────────────────────
     // G3: the read INCLUDES soft-deleted users (with deletedAt) so every walk below passes THROUGH a
     // resigned manager: subtree roll-ups reach the ISRs under a deleted SO, the ancestor tabs skip the
-    // deleted SO (an ISR under a deleted SO still gets their ASM's tab), and the ZNM territory proxy
-    // skips a deleted ZNM. Deleted users are never in the population, a tab, or a territory name.
+    // deleted SO (an ISR under a deleted SO still gets their ASM's tab). Deleted users are never in the
+    // population or a tab.
     const tenantUsers = await this.prisma.salesUser.findMany({
       where: { clientId: user.clientId },
       select: {
@@ -2639,27 +2650,10 @@ export class SalesService {
     const edges = everyone.map((u) => ({ id: u.id, reportingToId: u.reportingToId, deletedAt: u.deletedAt ?? null }));
     const usersById = new Map(everyone.map((u) => [u.id, u]));
 
-    // Territory proxy = the name of a candidate's nearest ancestor (inclusive) at the
-    // ZNM (Zonal Manager) level — owner decision: ZNM stands in for "zone" (SalesUser has
-    // no zone of its own). Walk up the reporting chain to the first ZNM-level node. Returns
-    // '' when there is no ZNM ancestor (e.g. an NSM above ZNM, or a tenant with no ZNM level);
-    // the caller then falls back to the rep's own region/zone. Iteration is capped at the
-    // user count to defend against a cyclic reporting chain.
-    const znmLevel = await this.prisma.salesHierarchyLevel.findFirst({
-      where: { clientId: user.clientId, code: 'ZNM' },
-      select: { id: true },
-    });
-    const znmTerritory = (startId: string): string => {
-      if (!znmLevel) return '';
-      let curId: string | null = startId;
-      for (let hops = 0; curId && hops <= everyone.length; hops++) {
-        const u = usersById.get(curId);
-        if (!u) break;
-        if (u.deletedAt == null && u.hierarchyLevelId === znmLevel.id) return u.user.name ?? '';
-        curId = u.reportingToId;
-      }
-      return '';
-    };
+    // Territory = the rep's OWN region/zone (real geography), same as My Team (getTeam / member detail).
+    // Owner 2026-12-16: the old proxy (nearest ZNM ancestor's NAME) put a manager's name under the territory
+    // pin — and since tabs became the caller's reporting chain every row in a tab shares that ZNM, so the
+    // whole board read e.g. "Sukanta Das". No region/zone → '' (the FE hides the line; never a person's name).
 
     // ── TABS: the caller's reporting chain, up to MAX_LEADERBOARD_LEVELS managers up. Each tab ranks
     //    the caller's SAME-LEVEL peers within that ancestor's sub-tree. A caller with NO manager
@@ -2865,8 +2859,7 @@ export class SalesService {
       return {
         userId: c.userId,
         name: c.user.name,
-        // ZNM ancestor name (owner's zone proxy); fall back to the rep's own region/zone.
-        territory: znmTerritory(c.id) || c.region || c.zone || '',
+        territory: c.region?.trim() || c.zone?.trim() || '',
         achievementPct: curr.pct,
         status: curr.status,
         currRatio: curr.ratio,

@@ -174,9 +174,13 @@ describe('OutletTrendComparisonCard', () => {
     expect(await screen.findByText('Achievement')).toBeInTheDocument();
 
     // Column headers
-    expect(await screen.findByText('Current')).toBeInTheDocument();
-    expect(await screen.findByText('Last month')).toBeInTheDocument();
-    expect(await screen.findByText('Last 3 months')).toBeInTheDocument();
+    // Each header names its month(s) (owner 2026-12-16); the 3-month column is a per-month AVERAGE ("3-mo avg").
+    expect((await screen.findByTestId('otc-col-current')).textContent).toBe('CurrentSep');
+    expect(screen.getByTestId('otc-col-lastMonth').textContent).toBe('Last monthAug');
+    expect(screen.getByTestId('otc-col-last3Months').textContent).toBe('3-mo avgJul–Sep');
+    expect(screen.queryByText('Last 3 months')).not.toBeInTheDocument();
+    // All three months had a target + sales → the note states the span only (nothing left out).
+    expect(screen.getByTestId('otc-3mo-note').textContent).toBe('3-mo avg = average per month over Jul–Sep (includes this month)');
     // Rows
     expect(await screen.findByText('Target')).toBeInTheDocument();
     expect(await screen.findByText('% achievement')).toBeInTheDocument();

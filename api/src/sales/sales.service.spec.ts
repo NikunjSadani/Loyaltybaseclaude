@@ -2780,23 +2780,22 @@ describe('SalesService', () => {
       expect(mockPrisma.salesUser.findMany).not.toHaveBeenCalled();
     });
 
-    it('territory = the ZNM ancestor name (zone proxy); falls back to region when no ZNM', async () => {
-      const usersWithZnm = [
+    it('territory = the rep\'s OWN region (else zone) — never a manager\'s name (owner 2026-12-16)', async () => {
+      const users = [
         su('su-me', 'user-mgr', 'znm-1', 'Me', 'L1'),
-        // The ZNM ancestor (different level — the caller's immediate manager AND the ZNM node for the walk-up).
-        su('znm-1', 'user-znm', null, 'North Zone Mgr', 'LZ', { region: null }),
+        su('su-z', 'user-z', 'znm-1', 'ZoneOnly', 'L1', { region: '  ', zone: 'East' }),
+        su('su-n', 'user-n', 'znm-1', 'Nowhere', 'L1', { region: null, zone: null }),
+        // The ZNM ancestor — its NAME must never surface as anyone's territory (the old proxy did).
+        su('znm-1', 'user-znm', null, 'Sukanta Das', 'LZ', { region: null }),
       ];
       const callerSu = { id: 'su-me', userId: 'user-mgr', reportingToId: 'znm-1', hierarchyLevelId: 'L1', region: 'North' };
-
-      // With a ZNM level configured → territory walks up to the ZNM's name.
-      wire({ caller: callerSu, users: usersWithZnm, znmLevel: { id: 'LZ' }, kpis: PRIMARY });
-      const withZnm = await service.getLeaderboard(caller, 'znm-1', '2026-06');
-      expect(withZnm.entries.find((e) => e.name === 'Me')!.territory).toBe('North Zone Mgr');
-
-      // No ZNM level → falls back to the rep's own region.
-      wire({ caller: callerSu, users: usersWithZnm, znmLevel: null, kpis: PRIMARY });
-      const noZnm = await service.getLeaderboard(caller, 'znm-1', '2026-06');
-      expect(noZnm.entries.find((e) => e.name === 'Me')!.territory).toBe('North');
+      wire({ caller: callerSu, users, znmLevel: { id: 'LZ' }, kpis: PRIMARY });
+      const res = await service.getLeaderboard(caller, 'znm-1', '2026-06');
+      const t = (n: string) => res.entries.find((e) => e.name === n)!.territory;
+      expect(t('Me')).toBe('North');
+      expect(t('ZoneOnly')).toBe('East'); // blank region → zone
+      expect(t('Nowhere')).toBe('');      // nothing → empty, NOT the ZNM's name
+      expect(res.entries.some((e) => e.territory === 'Sukanta Das')).toBe(false);
     });
 
     it('(a) ranks by achievementPct desc; (e) isMe set on the caller', async () => {
@@ -3301,6 +3300,7 @@ describe('SalesService', () => {
       expect(res.kpiCode).toBe('RLP'); // the SSS primary
       // Only O1 (SSS) is in scope → monthlySale = 120, targetMet 1/1 = 100%.
       expect(res.buckets.current).toEqual({
+        month: currentMonthKey(),
         monthlySale: 120,
         monthlySaleUntargeted: 0,
         monthlyTarget: 100, // O1's RLP target (O2 is WHOLESALER → out of SSS scope)
@@ -3310,6 +3310,8 @@ describe('SalesService', () => {
       // All 3 months identical → sale average matches; last3 exposes ONLY the averaged pct
       // (achieved/withTarget are null — a mean of counts would not reconcile with the averaged ratio).
       expect(res.buckets.last3Months).toEqual({
+        months: expect.arrayContaining([currentMonthKey()]),
+        averagedMonths: expect.any(Array),
         monthlySale: 120,
         monthlySaleUntargeted: 0,
         monthlyTarget: 100, // mean of 3 identical months
@@ -3391,6 +3393,40 @@ describe('SalesService', () => {
       expect(res.buckets.last3Months.monthlySaleUntargeted).toBe(200);
       // Not pre-rounded: exact averages reach the card's formatter.
       expect(res.buckets.current.monthlySale).toBe(120);
+    });
+
+    it('owner 2026-12-16 (BSC "Last month —" vs "Last 3 months ₹1,86,982"): window = [m-2, m-1, CURRENT]; the 3-month figures are a PER-MONTH AVERAGE over the months that have a target + sales only — a month with no target is left out (stated via averagedMonths), never averaged in as 0', async () => {
+      primeScope([
+        { salesUserId: 'isr1', outlet: { id: 'o1', outletCode: 'O1', programName: 'BSC', outletType: { code: 'BSC', name: 'Wholesale' }, isActive: true, ...approved } },
+      ]);
+      mockPrisma.kpiDef.findMany.mockResolvedValue([{ code: 'K', label: 'K', isPrimary: true, order: 1, outletType: null }]);
+      const cur = currentMonthKey();
+      const [cy, cm] = cur.split('-').map(Number);
+      const prev1 = `${cm === 1 ? cy - 1 : cy}-${String(cm === 1 ? 12 : cm - 1).padStart(2, '0')}`;
+      const pm = cm <= 2 ? cm + 10 : cm - 2;
+      const prev2 = `${cm <= 2 ? cy - 1 : cy}-${String(pm).padStart(2, '0')}`;
+      // m-2 and current targeted + sold; m-1 (last month) has NO target uploaded.
+      const tByMonth: Record<string, unknown[]> = {
+        [cur]: [{ outletCode: 'O1', targetValues: { K: 200000 } }],
+        [prev1]: [],
+        [prev2]: [{ outletCode: 'O1', targetValues: { K: 173964 } }],
+      };
+      const aByMonth: Record<string, unknown[]> = {
+        [cur]: [{ outletCode: 'O1', kpiValues: { K: 150000 } }],
+        [prev1]: [],
+        [prev2]: [{ outletCode: 'O1', kpiValues: { K: 170000 } }],
+      };
+      mockPrisma.outletTarget.findMany.mockImplementation(({ where }: any) => Promise.resolve(tByMonth[where.month] ?? []));
+      mockPrisma.outletSalesRecord.findMany.mockImplementation(({ where }: any) => Promise.resolve(aByMonth[where.month] ?? []));
+      const res: any = await service.getTradeComparison(caller, {});
+      expect(res.buckets.current.month).toBe(cur);
+      expect(res.buckets.lastMonth.month).toBe(prev1);
+      expect(res.buckets.lastMonth.monthlyTarget).toBe(0); // → the card's "—"
+      expect(res.buckets.last3Months.months).toEqual([prev2, prev1, cur]); // includes the CURRENT month
+      expect(res.buckets.last3Months.averagedMonths).toEqual([prev2, cur]); // last month left out, not counted as 0
+      // AVERAGE of the two counted months — (173964 + 200000) / 2 = 186982 — not the total (373964) nor ÷3 (124654.67).
+      expect(res.buckets.last3Months.monthlyTarget).toBe(186982);
+      expect(res.buckets.last3Months.monthlySale).toBe(160000);
     });
 
     it('round-8 #3: no month with BOTH target and data → the 3-month target = the TARGETED months\' average (never "—")', async () => {

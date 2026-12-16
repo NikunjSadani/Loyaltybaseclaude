@@ -23,6 +23,12 @@ export interface TradeTargetMet {
 }
 
 export interface TradeComparisonBucket {
+  /** current / lastMonth: the YYYY-MM covered (2026-12-16; optional for older payloads). */
+  month?: string;
+  /** last3Months only: the window [m-2, m-1, current] — it INCLUDES the current month. */
+  months?: string[];
+  /** last3Months only: the months actually averaged (with a target + sales; else the targeted months). */
+  averagedMonths?: string[];
   /** null = no sales data imported for the covered outlets ("No sales yet", round-7 #2). Exact (unrounded). */
   monthlySale: number | null;
   /** Sales at in-scope outlets WITHOUT a target for the KPI — never in monthlySale (shown apart). Optional
@@ -63,6 +69,30 @@ export interface TradeComparisonResult {
     lastMonth: TradeComparisonBucket;
     last3Months: TradeComparisonBucket;
   };
+}
+
+/** 'YYYY-MM' → 'Nov' (short month name); anything malformed → ''. */
+export function shortMonth(key: string | undefined): string {
+  const m = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(key ?? '');
+  if (!m) return '';
+  // A fixed table, not toLocaleString — en-IN renders September as "Sept" and ICU data varies by runtime.
+  return SHORT_MONTHS[Number(m[2]) - 1];
+}
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/**
+ * The "3-mo avg" footnote (owner 2026-12-16): what the column is (a PER-MONTH AVERAGE, not a total), which months
+ * the window spans (it includes this month), and — loudly — any month left out of the average. null when the
+ * payload predates the fields.
+ */
+export function threeMonthNote(b: { months?: string[]; averagedMonths?: string[] }): string | null {
+  if (!b.months || b.months.length === 0) return null;
+  const span = `${shortMonth(b.months[0])}–${shortMonth(b.months[b.months.length - 1])}`;
+  const base = `3-mo avg = average per month over ${span} (includes this month)`;
+  const used = b.averagedMonths ?? [];
+  if (used.length === 0 || used.length === b.months.length) return base;
+  const left = b.months.filter((m) => !used.includes(m)).map(shortMonth).join(', ');
+  return `${base} · only ${used.map(shortMonth).join(', ')} counted — ${left} had no target with sales`;
 }
 
 /**
