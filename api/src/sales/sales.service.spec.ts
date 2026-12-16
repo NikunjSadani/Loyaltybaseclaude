@@ -159,6 +159,33 @@ describe('SalesService', () => {
       ]);
     });
 
+    it('a VACANT position never shows its synthetic "__vacant__:<code>" login phone as a mobile (Deoleo My Team)', async () => {
+      mockPrisma.salesUser.findFirst.mockResolvedValue({
+        id: 'mgr1', employeeCode: 'E1', region: 'North', zone: null,
+        hierarchyLevel: { code: 'ASM', name: 'Area Sales Manager', level: 2 },
+        subordinates: [
+          {
+            id: 'sub1', employeeCode: 'E2', region: 'NCR', zone: null, joinedAt: new Date('2024-01-01T00:00:00.000Z'),
+            user: { name: '(vacant) E2', phone: '__vacant__:E2' },
+            hierarchyLevel: { code: 'SO', name: 'Sales Officer', level: 1 },
+            _count: { subordinates: 0 },
+          },
+        ],
+      });
+      mockPrisma.salesUser.findMany.mockResolvedValue([
+        { id: 'mgr1', reportingToId: null, userId: 'u-mgr1' },
+        { id: 'sub1', reportingToId: 'mgr1', userId: 'u-sub1' },
+      ]);
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([]);
+      mockPrisma.kpiDef.findMany.mockResolvedValue([]);
+      mockPrisma.outletTarget.findMany.mockResolvedValue([]);
+      mockPrisma.outletSalesRecord.findMany.mockResolvedValue([]);
+
+      const res = await service.getTeam(caller);
+      expect(res.members[0].mobile).toBe('');
+      expect(JSON.stringify(res)).not.toContain('__vacant__');
+    });
+
     it("rolls up each direct member's WHOLE SUBTREE (outlets/kyc/target) for the summary tiles", async () => {
       // Viewer mgr1 has one direct subordinate sub1; sub1 in turn manages sub2.
       // sub1 is assigned outlet O1 (APPROVED KYC); sub2 is assigned outlet O2

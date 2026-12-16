@@ -27,6 +27,7 @@ import {
   levelIdAboutRows,
   platformLabels,
 } from '../exports/kinds/batch2/app-installed-users.kind';
+import { displayablePhone } from '../admin-core/hierarchy-persistence';
 
 /** Session Report fixed headers (Excel). The App Installed + level-ID columns sit between Role and Last Login. */
 export const SESSION_REPORT_LEAD_HEADERS = ['S.No', 'Name', 'Mobile', 'Role'] as const;
@@ -364,7 +365,7 @@ export class ReportsService {
       return {
         userId: u.id,
         name: u.name,
-        phone: u.phone,
+        phone: displayablePhone(u.phone),
         role: u.role,
         appInstalled: appPlatforms.length > 0,
         appPlatforms,
