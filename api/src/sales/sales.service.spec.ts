@@ -859,6 +859,8 @@ describe('SalesService', () => {
       expect(existingKyc.accountHolderName).toBe('');
       expect(existingKyc.address).toBe('');
       expect(existingKyc.pincode).toBe('');
+      // No owner name on file → BLANK (the field opens), never prefilled with businessName 'Acme Stores'.
+      expect(existingKyc.partnerName).toBe('');
       // R5: no rail at all → paymentMode null.
       expect(existingKyc.paymentMode).toBeNull();
     });

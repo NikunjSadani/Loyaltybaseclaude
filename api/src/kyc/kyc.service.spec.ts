@@ -3108,6 +3108,17 @@ describe('KycService', () => {
       expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
     });
 
+    it('S1 stale list (mobile): the wizard opened Mobile (no phone on file) but a phone is NOW stored → 400, never a silent swap', async () => {
+      // Otherwise the lock pins the stored phone and the consent OTP goes there while the OTP screen shows the typed one.
+      primeReentry({ bankName: true }); // STORED_PARTNER.phone 9820100001
+      await expect(
+        service.create(so, { ...baseDto, mobile: '9123456780', reKycOpenedFields: ['mobile'] } as never),
+      ).rejects.toThrow(
+        "Mobile number is already on file for this outlet and can't be changed in this re-KYC — go back to the KYC list, reopen the outlet and submit again.",
+      );
+      expect(mockTx.kycSubmission.create).not.toHaveBeenCalled();
+    });
+
     it('Option A: owner-photo-only flags → a missing cheque is NOT opened (upload ignored), even with a bank account on file', async () => {
       primeReentry({ ownerPhoto: true }, [
         { documentType: 'GST_CERTIFICATE', fileUrl: 'u', fileKey: 'kyc/deoleo/PRIOR/gst.pdf', fileName: null, mimeType: null, fileSizeBytes: null },

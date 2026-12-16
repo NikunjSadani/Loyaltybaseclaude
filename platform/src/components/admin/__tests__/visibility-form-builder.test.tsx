@@ -248,6 +248,15 @@ describe('VISFORM — VisibilityFormBuilder', () => {
     expect(labels).toEqual(['Select…', 'Privilege', 'Elite', 'Premium', 'Standard']); // live first, then settings-only
     unmount();
 
+    // A saved SETTINGS-ONLY value ("Premium" — configured, not live) is offered → selected, NOT marked.
+    getForm.mockResolvedValue(formWith('Premium'));
+    const second = render(<VisibilityFormBuilder />);
+    sel = await openValue();
+    expect(sel.value).toBe('Premium');
+    expect(sel.selectedOptions[0].textContent).toBe('Premium');
+    expect(Array.from(sel.options).some((o) => o.textContent?.includes('not offered now'))).toBe(false);
+    second.unmount();
+
     // A saved value that is neither live nor configured is still shown — marked.
     getForm.mockResolvedValue(formWith('Gold'));
     render(<VisibilityFormBuilder />);
@@ -263,10 +272,15 @@ describe('VISFORM — VisibilityFormBuilder', () => {
     // Saved = a live value → selected as-is, unmarked.
     expect(singleValueChoices(opts, liveValues, 'Privilege', { normalised: false, loading: false }))
       .toMatchObject({ selected: 'Privilege' });
-    // Saved = the settings typo → shown + marked not live.
-    const typo = singleValueChoices(opts, liveValues, 'Privelege', { normalised: false, loading: false });
-    expect(typo.selected).toBe('Privelege');
-    expect(typo.choices.find((c) => c.value === 'Privelege')?.label).toBe('Privelege (not offered now)');
+    // Saved = a SETTINGS-ONLY value (picked from this list) → selected, NOT marked: judged against live ∪ settings.
+    const settingsOnly = singleValueChoices(opts, liveValues, 'Privelege', { normalised: false, loading: false });
+    expect(settingsOnly.selected).toBe('Privelege');
+    expect(settingsOnly.choices.find((c) => c.value === 'Privelege')?.label).toBe('Privelege');
+    expect(settingsOnly.choices.some((c) => c.label.includes('not offered now'))).toBe(false);
+    // Saved = in NEITHER live nor settings → appended + marked.
+    const gone = singleValueChoices(opts, liveValues, 'Gold', { normalised: false, loading: false });
+    expect(gone.selected).toBe('Gold');
+    expect(gone.choices.find((c) => c.value === 'Gold')?.label).toBe('Gold (not offered now)');
     // Sub-Program "is" is EXACT: a case variant is shown as itself (marked), not silently swapped to the live spelling.
     const exact = singleValueChoices(opts, liveValues, 'privilege', { normalised: false, loading: false });
     expect(exact.selected).toBe('privilege');

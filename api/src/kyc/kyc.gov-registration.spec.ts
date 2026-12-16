@@ -2656,7 +2656,8 @@ describe('SalesService existingKyc.govRegistration', () => {
       address: 'INVALID',
       pincode: 'INVALID',
     });
-    expect((res.outlets[0].existingKyc as Record<string, unknown>).partnerName).toBe('Acme'); // prefill unchanged
+    // EMPTY owner name → the prefill is BLANK (field opens via MISSING), never the business name 'Acme'.
+    expect((res.outlets[0].existingKyc as Record<string, unknown>).partnerName).toBe('');
   });
 
   it('S2: the owner-name prefill is the PINNED column (ownerName) and an EMPTY partner phone is reported MISSING', async () => {

@@ -172,7 +172,8 @@ export interface OutletContextValueLists {
   /** `__subProgram__` "is" / "is one of" — live sub-programmes (scope options) + the configured values (de-duplicated
    *  case-insensitively, live spelling preferred). */
   subProgramOptions: ScopeOption[];
-  /** The LIVE sub-programme values only (scope options) — what "(not offered now)" is judged against. */
+  /** The LIVE sub-programme values only (scope options) — with the settings values (subProgramOptions), what
+   *  "(not offered now)" is judged against. */
   liveSubProgramValues: string[];
   /** `__program__` "is" / "is one of" — live programmes (scope options). */
   programOptions: ScopeOption[];
@@ -201,9 +202,10 @@ function CommaListInput({ values, onChange }: { values: string[]; onChange: (v: 
  * The choices of a single-value ("is" / "is not" …) dropdown on an OUTLET source, and the option to show as selected.
  *   - `options`: the live outlet values (scope options) + the configured settings values, already de-duplicated
  *     case-insensitively preferring the LIVE spelling (lists.subProgramOptions / programOptions);
- *   - the SAVED value is never hidden: when no option carries it, it is appended; when it is not a live value it is
- *     marked "(not offered now)" (e.g. a saved "Privilege" while settings only list "Privelege" — staging 2026-12-16,
- *     where the dropdown held only the settings list and the saved value displayed as "Select…").
+ *   - the SAVED value is never hidden: when no option carries it, it is appended (staging 2026-12-16, where the
+ *     dropdown held only the settings list and a saved live "Privilege" displayed as "Select…"); it is marked
+ *     "(not offered now)" only when it is in NEITHER the live values NOR the settings values — a settings-only value
+ *     picked from this list is offered and never marked.
  *   - `normalised`: the source matches case-insensitively at capture time (Programme — evaluateVisibleWhen normEq), so
  *     a saved value in another case IS the live option and selects it; Sub-Program "is" is an EXACT match, so only the
  *     exact spelling selects an option (a case variant is shown as itself, marked).
@@ -219,13 +221,14 @@ export function singleValueChoices(
   if (!saved) return { choices, selected: '' };
   const same = (a: string, b: string) => (normalised ? sameScopeValue(a, b) : a === b);
   const match = choices.find((c) => c.value === saved) ?? (normalised ? choices.find((c) => same(c.value, saved)) : undefined);
-  // While the live list is still loading nothing is judged "not live" (no false marks on first paint).
-  const notLive = !loading && !liveValues.some((v) => same(v, saved));
+  // "(not offered now)" = in NEITHER the live values NOR the configured settings values (the options list is
+  // live ∪ settings): a settings-only value the admin picked from this very list is offered, never marked.
+  // While the live list is still loading nothing is judged (no false marks on first paint).
+  const notOffered = !loading && !match && !liveValues.some((v) => same(v, saved));
   if (!match) {
-    choices.push({ value: saved, label: `${saved}${notLive ? ' (not offered now)' : ''}` });
+    choices.push({ value: saved, label: `${saved}${notOffered ? ' (not offered now)' : ''}` });
     return { choices, selected: saved };
   }
-  if (notLive) match.label = `${match.value} (not offered now)`;
   return { choices, selected: match.value };
 }
 
@@ -343,7 +346,7 @@ function ConditionEditor({
             )
           ) : isCtxSource && ((isProgram ? lists.programOptions : lists.subProgramOptions).length > 0 || !!clause.value) ? (
             // Outlet source → the live values + the configured Sub-Program values + the SAVED value (never hidden;
-            // marked "(not offered now)" when not live). See singleValueChoices.
+            // marked "(not offered now)" only when neither live nor configured). See singleValueChoices.
             (() => {
               const { choices, selected } = singleValueChoices(
                 isProgram ? lists.programOptions : lists.subProgramOptions,

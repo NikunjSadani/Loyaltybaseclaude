@@ -2075,7 +2075,10 @@ export default function NewKYCPage() {
       };
 
       const reKycOpenedPayload = (): { reKycOpenedFields?: string[]; reKycOpenedDocTypes?: string[] } => {
-        const fields = (['partnerName', 'address', 'city', 'state', 'pincode'] as const).filter((k) => isMissingOnFile(k));
+        // `mobile` too: opened when the partner has NO phone on file. If one is stored meanwhile, the server must
+        // REFUSE (stale page) rather than silently pin the stored number — else the consent OTP goes to the stored
+        // phone while the OTP screen shows the typed one.
+        const fields = (['partnerName', 'mobile', 'address', 'city', 'state', 'pincode'] as const).filter((k) => isMissingOnFile(k));
         const docTypes = (Object.keys(DOC_TYPE_MAP) as DocKey[])
           .filter((k) => isMissingOnFile(k) && !!docs[k])
           .map((k) => docTypeOf(k));

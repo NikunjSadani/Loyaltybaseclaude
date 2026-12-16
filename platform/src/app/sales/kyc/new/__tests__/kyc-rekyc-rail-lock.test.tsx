@@ -80,6 +80,8 @@ interface Scenario {
   requiredPaymentType?: 'BANK' | 'UPI' | 'ANY';
   /** Response to the POST /api/kyc submit (default: 200). */
   submitResponse?: { ok: boolean; body: unknown };
+  /** Overrides merged into existingKyc. */
+  existing?: Record<string, unknown>;
 }
 
 function install(sc: Scenario) {
@@ -91,7 +93,7 @@ function install(sc: Scenario) {
         id: 'OUT1', outletCode: 'OUT-1', name: 'Verma Traders', mobile: '7766554433',
         type: 'SSS', kycStatus: 'RE_KYC_REQUIRED', kycId: 'K1',
         ...(sc.requiredPaymentType ? { requiredPaymentType: sc.requiredPaymentType } : {}),
-        existingKyc: existingKyc(sc.rail),
+        existingKyc: { ...existingKyc(sc.rail), ...(sc.existing ?? {}) },
         reKycFlags: { ...sc.flags, remarks: 'Please re-check.' },
       }] } }) });
     if (u === '/api/kyc' && opts?.method === 'POST') {
@@ -106,14 +108,15 @@ function install(sc: Scenario) {
   return posted;
 }
 
-/** Deep-link lands on Details → Continue (Address) → Continue (Bank). */
-async function walkToBankStep() {
+/** Deep-link lands on Details → Continue (Address) → Continue (Bank). `onDetails` runs on the Details step. */
+async function walkToBankStep(onDetails?: () => Promise<void> | void) {
   const utils = render(<NewKYCPage />);
   await waitFor(() =>
     expect((globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls.some((c) => String(c[0]).includes('/api/kyc/K1'))).toBe(true),
     { timeout: 15_000 },
   );
   await screen.findByTestId('rekyc-summary-banner', {}, { timeout: 15_000 });
+  if (onDetails) await onDetails();
   await waitFor(() => expect(screen.getByRole('button', { name: /continue/i })).not.toBeDisabled(), { timeout: 15_000 });
   fireEvent.click(screen.getByRole('button', { name: /continue/i }));
   await screen.findByPlaceholderText('City', {}, { timeout: 15_000 });
@@ -278,5 +281,56 @@ describe('KYC submit — server rejection shown verbatim', () => {
     expect(await screen.findByText(MSG)).toBeInTheDocument();
     // Never advanced to the OTP step.
     expect(screen.queryByText(/enter the otp/i)).not.toBeInTheDocument();
+  }, 20000);
+
+  it('RL8: mobile opened because NO phone is on file → submit declares it in reKycOpenedFields; the server stale-page refusal is shown', async () => {
+    // A phone stored meanwhile must make the server REFUSE (not silently keep the stored number while the OTP screen
+    // shows the typed one) — that refusal only fires for fields the page declares it opened.
+    const MSG = "Mobile number is already on file for this outlet and can't be changed in this re-KYC — go back to the KYC list, reopen the outlet and submit again.";
+    const posted = install({
+      rail: 'upi', flags: { upiId: true },
+      existing: { mobile: '', onFileTextIssues: { mobile: 'MISSING' } },
+      submitResponse: { ok: false, body: { success: false, error: MSG } },
+    });
+    const { container } = await walkToBankStep(async () => {
+      const mobile = screen.getByPlaceholderText('9876543210') as HTMLInputElement;
+      expect(mobile).not.toBeDisabled();
+      fireEvent.change(mobile, { target: { value: '9123456780' } });
+    });
+
+    const canvas = container.querySelector('canvas') as HTMLCanvasElement;
+    fireEvent.mouseDown(canvas, { clientX: 5, clientY: 5 });
+    fireEvent.mouseMove(canvas, { clientX: 30, clientY: 30 });
+    fireEvent.mouseUp(canvas);
+    fireEvent.click(screen.getByRole('checkbox', { name: /I agree to the/i }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /programme communications/i }));
+    const submit = await screen.findByRole('button', { name: /send otp to outlet owner/i });
+    await waitFor(() => expect(submit).not.toBeDisabled(), { timeout: 15_000 });
+    fireEvent.click(submit);
+
+    await waitFor(() => expect(posted.length).toBe(1));
+    expect(posted[0].mobile).toBe('9123456780');
+    expect(posted[0].reKycOpenedFields).toEqual(['mobile']);
+    expect(await screen.findByText(MSG)).toBeInTheDocument();
+    expect(screen.queryByText(/enter the otp/i)).not.toBeInTheDocument();
+  }, 20000);
+
+  it('RL9: a stored phone (mobile NOT opened) is never declared as opened', async () => {
+    const posted = install({
+      rail: 'upi', flags: { upiId: true },
+      submitResponse: { ok: false, body: { success: false, error: 'stop' } },
+    });
+    const { container } = await walkToBankStep();
+    const canvas = container.querySelector('canvas') as HTMLCanvasElement;
+    fireEvent.mouseDown(canvas, { clientX: 5, clientY: 5 });
+    fireEvent.mouseMove(canvas, { clientX: 30, clientY: 30 });
+    fireEvent.mouseUp(canvas);
+    fireEvent.click(screen.getByRole('checkbox', { name: /I agree to the/i }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /programme communications/i }));
+    const submit = await screen.findByRole('button', { name: /send otp to outlet owner/i });
+    await waitFor(() => expect(submit).not.toBeDisabled(), { timeout: 15_000 });
+    fireEvent.click(submit);
+    await waitFor(() => expect(posted.length).toBe(1));
+    expect(posted[0].reKycOpenedFields).toBeUndefined();
   }, 20000);
 });

@@ -3429,8 +3429,9 @@ export class SalesService {
                   // The OWNER name — the SAME column the re-KYC lock pins partnerName to (KycService.create:
                   // partnerName ← ChannelPartner.ownerName) and onFileTextIssues judges below. Prefilling
                   // businessName showed one value while the server silently kept another (imported partners
-                  // can differ; a KYC'd partner writes both from the same input). businessName = legacy fallback.
-                  partnerName: partner.ownerName?.trim() ? partner.ownerName : partner.businessName,
+                  // can differ; a KYC'd partner writes both from the same input). EMPTY owner name → blank, never
+                  // the business name: onFileTextIssues reports it MISSING so the field opens for the rep to enter.
+                  partnerName: partner.ownerName?.trim() ? partner.ownerName : '',
                   // The OWNER phone (partner) first: for a non-flagged mobile the re-KYC lock pins the
                   // submission to partner.phone and the consent OTP must go to that same number
                   // (kyc.service sendConsentOtp binds to it) — prefilling outlet.phone would lock the
