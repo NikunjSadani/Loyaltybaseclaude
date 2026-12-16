@@ -163,8 +163,9 @@ Also deferred from the same audit: the credit-upload-window FE check
 while the backend (`credits.service.ts:77`) blocks only prior-month. Cosmetic today (the page only
 uploads the previous month, and the BACKEND enforces correctly); make the FE check period-aware if
 the period selector ever allows the current month. *(2026-12-16: the upload page now has a period
-picker — last month default + up to 3 months back while the window is open, PRIOR months only
-(`platform/src/lib/credits-upload-period.ts`) — so the FE check still matches the backend.)*
+picker — last month default + up to 3 months back while the window is open, PRIOR months only, computed in IST
+(`platform/src/lib/credits-upload-period.ts`); the server caps manual uploads at the same 3 months — so the FE check
+still matches the backend. Repeat-credit tick + already-invoiced block: see UPLOAD-NEGATIVE-DEDUCTIONS-DESIGN.md.)*
 
 ---
 

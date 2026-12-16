@@ -125,6 +125,22 @@ export class UploadPreviewDto {
   @ValidateNested({ each: true })
   @Type(() => UploadPreviewLineDto)
   lines?: UploadPreviewLineDto[];
+
+  /** Credit / payout lines (amount > 0) — the REPEAT_CREDIT check (same outlet + field + period in another batch). */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(100000)
+  @ValidateNested({ each: true })
+  @Type(() => UploadPreviewLineDto)
+  creditLines?: UploadPreviewLineDto[];
+
+  /** PAYOUT lines (amount > 0) — the invoice check (outlet already has this month's live SERVICE invoice → refused). */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(100000)
+  @ValidateNested({ each: true })
+  @Type(() => UploadPreviewLineDto)
+  payoutLines?: UploadPreviewLineDto[];
 }
 
 /** POST /admin/credits/batches/:id/confirm — the preview categories the admin acknowledged (owner rule 2026-11-25). */

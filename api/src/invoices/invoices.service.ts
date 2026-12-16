@@ -25,6 +25,7 @@ import {
 import { resolveActivePartnerId } from '../common/partner-group.helper';
 import { formatINR } from '../common/money';
 import { lockInvoiceMonths } from './invoice-lock';
+import { invoiceConflictMessage, liveServiceInvoices } from './invoice-conflict';
 import {
   createInvoiceGstResolver,
   gstSourceSnapshotKeys,
@@ -577,6 +578,14 @@ export class InvoicesService {
     }
     const outletCodes = [...outletMap.keys()];
 
+    // Owner 2026-12-16: a second batch for a month whose outlet already has a LIVE SERVICE invoice is refused (never
+    // silently attached to the old invoice without updating its amounts). The confirm checks this first and refuses with
+    // the same list; this is the defence in depth — the whole confirm transaction rolls back.
+    const conflicts = await liveServiceInvoices(tx, clientId, period, outletCodes);
+    if (conflicts.length > 0) {
+      throw new ConflictException({ message: invoiceConflictMessage(period, conflicts), details: { invoiceConflicts: conflicts } });
+    }
+
     const outlets = await tx.outlet.findMany({
       where: { clientId, outletCode: { in: outletCodes } },
       select: {
@@ -615,7 +624,8 @@ export class InvoicesService {
     const invoiceDate = new Date();
 
     let generated = 0;
-    let linked = 0;
+    // Always 0 since 2026-12-16 (no re-link — a live invoice refuses the batch); kept in the result shape.
+    const linked = 0;
 
     for (const outletCode of outletCodes) {
       const info = outletMap.get(outletCode)!;
@@ -652,24 +662,17 @@ export class InvoicesService {
         continue;
       }
 
-      // Idempotency: a SERVICE invoice for this outlet+period already exists → relink only.
-      // Only a LIVE invoice counts: a VOID one (its payouts were cancelled, owner 2026-11-25) stays in history and this
-      // outlet + month gets a NEW invoice (the partial unique index allows one live invoice per outlet/month/kind).
+      // A LIVE SERVICE invoice for this outlet+period → REFUSED (owner 2026-12-16; the former silent re-link attached new
+      // payouts to the old invoice without updating its amounts). Already refused up front — this re-check is the
+      // belt-and-braces under the same lock. A VOID one (its payouts were cancelled, owner 2026-11-25) stays in history and
+      // this outlet + month gets a NEW invoice (the partial unique index allows one live invoice per outlet/month/kind).
       const existing = await tx.autoInvoice.findFirst({
         where: { clientId, outletCode, period, invoiceKind: 'SERVICE', voidedAt: null },
-        select: { id: true },
+        select: { id: true, invoiceNumber: true },
       });
       if (existing) {
-        await tx.creditPayoutEntry.updateMany({
-          where: { id: { in: info.entryIds } },
-          data: { autoInvoiceId: existing.id },
-        });
-        linked += 1;
-        // Audit C: these payouts now sit on an invoice issued without GST (frozen month, D1b) — re-flag them.
-        if (gstId.flagReason) {
-          gstFlags.push({ outletCode, reason: `Linked to this month's existing invoice issued without GST — ${gstId.flagReason}` });
-        }
-        continue;
+        const conflict = [{ outletCode, invoiceNumber: String(existing.invoiceNumber ?? existing.id) }];
+        throw new ConflictException({ message: invoiceConflictMessage(period, conflict), details: { invoiceConflicts: conflict } });
       }
 
       const gst = computeGST(info.basePaise, gstId.gstRegistrationType, gstId.gstNumber);

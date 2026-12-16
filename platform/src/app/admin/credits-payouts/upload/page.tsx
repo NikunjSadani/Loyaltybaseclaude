@@ -17,15 +17,18 @@ import Link from 'next/link';
 import { useAdminSession } from '@/lib/admin-session';
 import { generateCreditTemplate } from '@/lib/credits-payouts-template';
 import { parseCreditUpload }      from '@/lib/credits-payouts-parser';
-import { getGifsySettings }       from '@/lib/gifsy-settings';
+import { getGifsySettings, refreshGifsySettings } from '@/lib/gifsy-settings';
 import { jsonToSheetSafe }        from '@/lib/xlsx-safe';
 import { downloadBlob }           from '@/lib/download';
-import { isUploadWindowOpen, monthLabel, uploadablePeriods } from '@/lib/credits-upload-period';
+import {
+  currentFy, fyOf, isUploadWindowOpen, monthLabel, previousMonth, uploadablePeriods,
+} from '@/lib/credits-upload-period';
 import { DeductionsPanel }        from './_components/deductions-panel';
 import { InvoiceGstFlags, readInvoiceGstFlags, type InvoiceGstFlag } from '@/components/admin/invoice-gst-flags';
 import {
   ACK_ORDER,
   BeforeYouConfirm,
+  InvoiceConflictPanel,
   NotReadyPanel,
   UploadPreviewStatus,
   notReadyOutlets,
@@ -242,24 +245,53 @@ export default function CreditsPayoutsUploadPage() {
     notifyEmails:    [],
   };
 
-  const uploadWindowOpen = isUploadWindowOpen(cp.monthCutoffDay);
+  // IST "now", recomputed on every render (a tab left open across month-end / a non-IST browser still offers what the
+  // server — which reads IST — will accept).
+  const now = new Date();
+  const uploadWindowOpen = isUploadWindowOpen(cp.monthCutoffDay, now);
   // Per-tenant (Gifsy-set) switch: negative POINTS deduct from the wallet. Strict `=== true`.
   const negativeDeductions = settings.creditUploadNegativeDeductions === true;
+
+  /**
+   * The tenant's real cutoff day: the cached settings may still hold a default / stale value at first render, so the
+   * earlier months are offered only once a fresh /settings answer has been applied (failed refresh → the cached value;
+   * the server enforces the window either way). Until then only last month (the default) is shown.
+   */
+  const [settingsFresh, setSettingsFresh] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    refreshGifsySettings().catch(() => {}).finally(() => { if (alive) setSettingsFresh(true); });
+    return () => { alive = false; };
+  }, []);
 
   const [step,        setStep]        = useState<Step>('template');
   // Period picker (owner 2026-12-16): last month by default; earlier months the server still accepts (see
   // credits-upload-period). Fixed once a file is loaded — a parsed file / saved batch belongs to one month.
-  const [periodOptions]               = useState(() => uploadablePeriods(cp.monthCutoffDay));
-  const [period,      setPeriod]      = useState(periodOptions[0]);
-  const isOlderPeriod                 = period !== periodOptions[0];
+  const defaultPeriod = previousMonth(now);
+  const periodOptions = settingsFresh ? uploadablePeriods(cp.monthCutoffDay, now) : [defaultPeriod];
+  /** The month picked in the select (null = the default). Ignored when it is no longer offered. */
+  const [chosenPeriod, setChosenPeriod] = useState<string | null>(null);
+  /** The month a loaded file is being uploaded for — frozen from file load until Upload Again. */
+  const [filePeriod,   setFilePeriod]   = useState<string | null>(null);
+  const period = filePeriod ?? (chosenPeriod && periodOptions.includes(chosenPeriod) ? chosenPeriod : defaultPeriod);
+  const isOlderPeriod = period !== defaultPeriod;
+  /** The month can't change once a file is loaded (its preview / saved batch belong to that month) — Upload Again frees it. */
+  const periodLocked = filePeriod !== null;
   const [fields,      setFields]      = useState<CreditField[]>([]);
   const [outlets,     setOutlets]     = useState<TemplateOutlet[]>([]);
   const [fileName,    setFileName]    = useState('');
   const [dragging,    setDragging]    = useState(false);
   const [parsing,     setParsing]     = useState(false);
   const [parseResult, setParseResult] = useState<CreditParseResult | null>(null);
-  /** The month can't change once a file is loaded (its preview / saved batch belong to that month) — Upload Again frees it. */
-  const periodLocked = step === 'preview' || step === 'done' || parsing || !!parseResult;
+  /**
+   * The file's own month (template title row) vs the picked one: a different month is a hard block; no recognisable
+   * month (older template / hand-made) needs an explicit "this file is for <Month>" tick.
+   */
+  const parsedOk     = !!parseResult && !parseResult.headerError;
+  const fileMonth    = parsedOk ? (parseResult!.fileMonth ?? null) : null;
+  const monthMismatch = parsedOk && fileMonth !== null && fileMonth !== period;
+  const monthUnknown  = parsedOk && fileMonth === null;
+  const [monthConfirmed, setMonthConfirmed] = useState(false);
   const [confirming,  setConfirming]  = useState(false);
   const [saved,       setSaved]       = useState(false);
   const [savedBatch,  setSavedBatch]  = useState<SavedBatch | null>(null);
@@ -295,10 +327,11 @@ export default function CreditsPayoutsUploadPage() {
   const keepServerFindingsRef = useRef(false);
   const categories = useMemo(
     () => (parseResult && !parseResult.headerError
-      ? withServerRequired(presentCategories(parseResult, previewData), serverRequired, serverItems)
+      ? withServerRequired(presentCategories(parseResult, previewData, monthLabel(period)), serverRequired, serverItems)
       : []),
-    [parseResult, previewData, serverRequired, serverItems],
+    [parseResult, previewData, serverRequired, serverItems, period],
   );
+  const invoiceConflicts = previewData?.invoiceConflicts ?? [];
   const notReady = useMemo(
     () => (parseResult && previewData ? notReadyOutlets(parseResult.rows, previewData) : []),
     [parseResult, previewData],
@@ -316,7 +349,11 @@ export default function CreditsPayoutsUploadPage() {
   const SAVED_WAITS = 'This batch is saved and waiting.';
   const wallets = notReady.length !== 1 ? 'these wallets' : 'this wallet';
   const confirmBlockReason: string | null =
-    preview?.status === 'loading'
+    monthMismatch
+      ? `This file is the ${monthLabel(fileMonth!)} template but you picked ${monthLabel(period)} — pick ${monthLabel(fileMonth!).split(' ')[0]} or use the ${monthLabel(period).split(' ')[0]} template.`
+    : invoiceConflicts.length > 0
+      ? `${invoiceConflicts.length === 1 ? 'An outlet' : `${invoiceConflicts.length} outlets`} in this file already ${invoiceConflicts.length === 1 ? 'has' : 'have'} ${/^[AEIOU]/.test(monthLabel(period)) ? 'an' : 'a'} ${monthLabel(period)} invoice — remove those rows or contact Gifsy.`
+    : preview?.status === 'loading'
       ? 'Checking wallet balances… Confirm switches on when the check is done.'
       : preview?.status === 'error'
         ? saved_
@@ -332,15 +369,32 @@ export default function CreditsPayoutsUploadPage() {
               : `${notReady.length} outlet wallet${notReady.length !== 1 ? 's are' : ' is'} not prepared for deductions, so the server would refuse the whole batch (nothing credited or deducted). Ask Gifsy to prepare ${wallets}, or remove those rows and re-upload.`
             : unticked.length > 0
               ? `Tick ${unticked.length === 1 ? 'the box' : `all ${unticked.length} boxes`} under "Before you confirm" to continue.`
-              : null;
+              : monthUnknown && !monthConfirmed
+                ? `Tick "I confirm this file is for ${monthLabel(period)}" to continue — the file doesn't say which month it is for.`
+                : null;
   /**
    * U4: for a SAVED batch, "wallet not prepared" / "deductions switched off" are fixed by Gifsy elsewhere — Retry confirm
    * stays pressable (the server re-checks under the wallet lock and refuses again, loudly, if it isn't fixed yet).
    */
   const blockedByGifsyFix = saved_ && (notReady.length > 0 || (hasDeductions && !!previewData && !previewData.deductionsEnabled));
-  const retryBlocked = blockedByGifsyFix ? unticked.length > 0 : !!confirmBlockReason;
+  const retryBlocked = blockedByGifsyFix ? unticked.length > 0 || (monthUnknown && !monthConfirmed) : !!confirmBlockReason;
   /** A hard block (not just unticked boxes) — shown in red. */
   const isHardBlock = !!confirmBlockReason && !confirmBlockReason.startsWith('Tick ');
+
+  // Older-month notice — accurate to what lands where: payout entries / invoices / TDS carry the batch month; wallet
+  // points are credited (or deducted) TODAY (the passbook is dated today). Before a file is loaded both are described.
+  const okRows       = parsedOk ? parseResult!.rows.filter((r) => r.status === 'OK') : [];
+  const filePoints   = !parsedOk || okRows.some((r) => r.awardType === 'POINTS');
+  const filePayouts  = !parsedOk || okRows.some((r) => r.awardType === 'PAYOUT');
+  const pointsVerb   = hasDeductions ? 'credited or deducted' : 'credited';
+  const olderPeriodEffect =
+    filePayouts && filePoints
+      ? `Payout entries, invoices and TDS will be recorded for ${monthLabel(period)}; wallet points are ${pointsVerb} today.`
+      : filePayouts
+        ? `Payout entries, invoices and TDS will be recorded for ${monthLabel(period)}.`
+        : `The batch is recorded for ${monthLabel(period)}; wallet points are ${pointsVerb} today (the passbook shows today's date).`;
+  /** The picked month is in an earlier Indian financial year than today's (e.g. March picked in April). */
+  const olderFy = fyOf(period) !== currentFy(now);
 
   const fileInputRef    = useRef<HTMLInputElement>(null);
   const confirmErrorRef = useRef<HTMLDivElement>(null);
@@ -393,6 +447,9 @@ export default function CreditsPayoutsUploadPage() {
               priorDeductions:   Array.isArray(d.priorDeductions) ? d.priorDeductions : [],
               // Absent (older server) → every category must be acknowledged (the safe side).
               ackCategories:     Array.isArray(d.ackCategories) ? d.ackCategories : [...ACK_ORDER],
+              // 2026-12-16: repeat credits (ack) + outlets already invoiced for the month (hard block).
+              priorCredits:      Array.isArray(d.priorCredits) ? d.priorCredits : [],
+              invoiceConflicts:  Array.isArray(d.invoiceConflicts) ? d.invoiceConflicts : [],
             },
           };
         } else {
@@ -414,6 +471,7 @@ export default function CreditsPayoutsUploadPage() {
   // New file / Upload Again → every box must be ticked again.
   useEffect(() => {
     setAckLabels(new Map());
+    setMonthConfirmed(false);
     setServerRequired([]);
     setServerItems({});
     keepServerFindingsRef.current = false;
@@ -438,6 +496,8 @@ export default function CreditsPayoutsUploadPage() {
   // ─── Step 2: Upload file ────────────────────────────────────────────────────
 
   async function processFile(file: File) {
+    // The month is fixed for this file from here on (preview, save, confirm) — Upload Again frees it.
+    setFilePeriod(period);
     setFileName(file.name);
     setParsing(true);
     setParseResult(null);
@@ -585,9 +645,17 @@ export default function CreditsPayoutsUploadPage() {
       const err = serverErrorOf(body) ?? 'Failed to confirm batch';
       // confirmBatch: `Batch is already ${batch.status}` for any non-PENDING_CONFIRM batch.
       const already = /^Batch is already (\w+)/.exec(err)?.[1];
-      const details = (body as { details?: { missingAcknowledgements?: unknown; items?: unknown } }).details;
+      const details = (body as { details?: { missingAcknowledgements?: unknown; items?: unknown; invoiceConflicts?: unknown } }).details;
       const missing = details?.missingAcknowledgements;
-      if (Array.isArray(missing) && missing.length > 0) {
+      if (Array.isArray(details?.invoiceConflicts) && details.invoiceConflicts.length > 0) {
+        // Owner 2026-12-16: an outlet already has this month's invoice — this batch can never be confirmed as it is.
+        // Re-run the check so the red list shows; say plainly what to do (a corrected file without those rows).
+        setPreviewRun((n) => n + 1);
+        showConfirmError(
+          `Batch ${batch.batchCode} is saved but can't be confirmed: ${err.trim().replace(/\.+$/, '')}. ` +
+          'Upload a corrected file without these rows — this saved batch is never credited unless it is confirmed.',
+        );
+      } else if (Array.isArray(missing) && missing.length > 0) {
         // U1: the server found a category this screen hadn't acknowledged (e.g. a wallet's balance changed since the
         // check). Never a re-upload: refresh the check, keep this batch pending, let the admin tick and Retry confirm.
         const cats = missing.filter((c): c is AckCategory => (ACK_ORDER as string[]).includes(String(c)));
@@ -691,6 +759,11 @@ export default function CreditsPayoutsUploadPage() {
           'Row':    o.outletCode,
           'Detail': o.reason ?? '',
         })),
+        ...invoiceConflicts.map((c) => ({
+          'Check':  `Already has a ${monthLabel(period)} invoice — confirm refused (remove these rows)`,
+          'Row':    c.outletCode,
+          'Detail': `Invoice ${c.invoiceNumber}`,
+        })),
       ];
       if (checkRows.length > 0) {
         XLSX.utils.book_append_sheet(wb, jsonToSheetSafe(checkRows), 'Before you confirm');
@@ -723,6 +796,9 @@ export default function CreditsPayoutsUploadPage() {
     setSaved(false);
     setSavedBatch(null);
     clearPendingBatch();
+    // Back to the default month (last month) — an older month must be picked again on purpose.
+    setFilePeriod(null);
+    setChosenPeriod(null);
     if (fileInputRef.current) fileInputRef.current.value = '';
   }
 
@@ -752,7 +828,7 @@ export default function CreditsPayoutsUploadPage() {
               Period:
               <select
                 value={period}
-                onChange={(e) => setPeriod(e.target.value)}
+                onChange={(e) => setChosenPeriod(e.target.value)}
                 data-testid="credits-period-select"
                 className="text-xs font-semibold text-gray-900 border border-gray-300 rounded-md px-2 py-1 bg-white"
               >
@@ -772,16 +848,39 @@ export default function CreditsPayoutsUploadPage() {
         </div>
       </div>
 
-      {isOlderPeriod && (
-        <div
-          role="status"
-          data-testid="credits-older-period"
-          className="flex items-start gap-3 bg-amber-50 border border-amber-300 rounded-xl px-4 py-3"
-        >
-          <AlertTriangle className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" aria-hidden="true" />
-          <p className="text-sm text-amber-900">
-            You&apos;re uploading credits for <strong>{monthLabel(period)}</strong> — not last month. Credits,
-            statements, invoices and TDS will be recorded for <strong>{monthLabel(period)}</strong>.
+      {/* Live region mounted empty and filled when an older month is picked, so screen readers announce the change. */}
+      <div role="status" aria-live="polite" data-testid="credits-older-period-live">
+        {(isOlderPeriod || olderFy) && (
+          <div
+            data-testid="credits-older-period"
+            className="flex items-start gap-3 bg-amber-50 border border-amber-300 rounded-xl px-4 py-3"
+          >
+            <AlertTriangle className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" aria-hidden="true" />
+            <div className="space-y-1">
+              {isOlderPeriod && (
+                <p className="text-sm text-amber-900" data-testid="credits-older-month">
+                  You&apos;re uploading credits for <strong>{monthLabel(period)}</strong> — not last month.{' '}
+                  {olderPeriodEffect}
+                </p>
+              )}
+              {/* Also for the default month (e.g. March uploaded in April): the picked month is in last FY. */}
+              {olderFy && (
+                <p className="text-sm text-amber-900" data-testid="credits-older-fy">
+                  This month is in FY {fyOf(period)} — TDS returns for that year may already be filed.
+                </p>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {monthMismatch && (
+        <div role="alert" className="bg-red-50 border border-red-200 rounded-xl px-4 py-3 flex items-start gap-2" data-testid="credits-month-mismatch">
+          <XCircle className="w-4 h-4 text-red-600 flex-shrink-0 mt-0.5" aria-hidden="true" />
+          <p className="text-sm text-red-800">
+            This file is the <strong>{monthLabel(fileMonth!)}</strong> template but you picked{' '}
+            <strong>{monthLabel(period)}</strong> — pick {monthLabel(fileMonth!).split(' ')[0]} or use the{' '}
+            {monthLabel(period).split(' ')[0]} template. Press Upload Again to change the month.
           </p>
         </div>
       )}
@@ -938,6 +1037,8 @@ export default function CreditsPayoutsUploadPage() {
 
           <NotReadyPanel outlets={notReady} />
 
+          <InvoiceConflictPanel conflicts={invoiceConflicts} monthText={monthLabel(period)} />
+
           {parseResult.hasErrors && (
             <div className="bg-white rounded-xl border border-red-200 overflow-hidden">
               <div className="px-4 py-3 bg-red-50 border-b border-red-100">
@@ -972,6 +1073,27 @@ export default function CreditsPayoutsUploadPage() {
             disabled={saved || preview?.status === 'loading'}
           />
 
+          {/* The file doesn't say its month (older template / hand-made) → the admin confirms it explicitly. */}
+          {monthUnknown && parseResult.canProceed && (
+            <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 space-y-2" data-testid="credits-month-unknown">
+              <p className="text-xs text-amber-900">
+                This file doesn&apos;t say which month it is for (it isn&apos;t the current template). Check it is the{' '}
+                <strong>{monthLabel(period)}</strong> file before confirming.
+              </p>
+              <label htmlFor="credits-month-confirm" className="flex items-start gap-2 text-xs text-gray-900 cursor-pointer">
+                <input
+                  id="credits-month-confirm"
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={monthConfirmed}
+                  disabled={saved}
+                  onChange={(e) => setMonthConfirmed(e.target.checked)}
+                />
+                <span>I confirm this file is for {monthLabel(period)}</span>
+              </label>
+            </div>
+          )}
+
           {/* Next to the buttons (and scrolled into view) so a failed click is never invisible. */}
           {confirmError && (
             <div
@@ -1004,7 +1126,7 @@ export default function CreditsPayoutsUploadPage() {
                 className="flex items-center gap-2 px-4 py-2.5 bg-[var(--brand-primary)] text-white rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <CheckCircle className="w-4 h-4" />
-                {confirming ? 'Saving…' : `Confirm & Credit for ${monthLabel(period)}`}
+                {confirming ? 'Saving…' : `${hasDeductions ? 'Confirm' : 'Confirm & Credit'} for ${monthLabel(period)}`}
               </button>
             )}
             {/* A batch is already saved: only its confirm may be retried — never a second batch. */}

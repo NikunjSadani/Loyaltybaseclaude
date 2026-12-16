@@ -213,6 +213,12 @@ function lockKeysTaken(): string[] {
     });
 }
 
+// These specs use fixed historic periods (e.g. 2026-05): opt out of the manual-upload 3-months-back cap (owner
+// 2026-12-16), which has its own tests in credits.service.ist-dates.spec.ts.
+beforeEach(() => {
+  jest.spyOn(CreditsService.prototype as unknown as { assertWithinMonthsBack: () => void }, 'assertWithinMonthsBack').mockImplementation(() => undefined);
+});
+
 describe('CreditsService', () => {
   let service: CreditsService;
 
@@ -526,7 +532,7 @@ describe('CreditsService', () => {
       const outlets = [{ outletCode: 'O1', found: true, linked: true, walletId: 'w1', partnerId: 'p1', balance: 100, heldOpeningBalance: null, ready: true, reason: null, code: null }];
       mockWalletService.uploadDeductionReadiness.mockResolvedValueOnce(outlets);
       await expect(service.uploadPreview(admin, { outletCodes: ['O1'], period: '2026-05', lines: [] })).resolves.toEqual({
-        deductionsEnabled: false, ackCategories: ['SKIPPED', 'ROUNDED', 'NOT_APPLIED', 'BELOW_ZERO', 'REPEAT_DEDUCTION', 'OFF_PORTAL_DUPLICATE'], outlets, priorDeductions: [],
+        deductionsEnabled: false, ackCategories: ['SKIPPED', 'ROUNDED', 'NOT_APPLIED', 'BELOW_ZERO', 'REPEAT_DEDUCTION', 'REPEAT_CREDIT', 'OFF_PORTAL_DUPLICATE'], outlets, priorDeductions: [], priorCredits: [], invoiceConflicts: [],
       });
       expect(mockWalletService.uploadDeductionReadiness).toHaveBeenCalledWith('deoleo', ['O1']);
     });
@@ -3508,6 +3514,60 @@ describe('CreditsService', () => {
       });
       await service.confirmBatch(admin, 'b1');
       expect(mockInvoicesService.generateForBatch).not.toHaveBeenCalled();
+    });
+
+    // ── Owner 2026-12-16: a second batch for a month whose outlet already has a LIVE SERVICE invoice is BLOCKED ──
+    describe('second batch for an already-invoiced outlet + month (owner 2026-12-16)', () => {
+      const visRow = (o: string, extra: Record<string, unknown> = {}) =>
+        ({ rowNum: 3, outletId: o, outletName: o, fieldId: 'f-vis', fieldName: 'Visibility', amount: 10000, narration: '', awardType: 'PAYOUT', status: 'OK', ...extra });
+      const pending = (rows: unknown[]) => ({
+        id: 'b2', status: 'PENDING_CONFIRM', period: '2026-05', uploadedBy: 'admin1',
+        totalOutlets: rows.length, totalPoints: 0, totalPayoutPaise: BigInt(0), rows,
+      });
+
+      it('confirm: refused (409) naming outlet + invoice + month — no payout entry, no invoice, nothing credited', async () => {
+        mockTenantSettings.resolveTdsPolicy.mockResolvedValue({ section: 'SEC_194C', methodology: 'DEDUCT' });
+        mockPrisma.creditField.findMany.mockResolvedValue([{ id: 'f-vis' }]);
+        mockPrisma.creditBatch.findFirst.mockResolvedValue(pending([visRow('O1'), visRow('O2')]));
+        mockTx.autoInvoice.findMany.mockResolvedValueOnce([{ outletCode: 'O1', invoiceNumber: 'SB-O1-2026-05-1' }]);
+        await expect(service.confirmBatch(admin, 'b2')).rejects.toMatchObject({
+          status: 409,
+          response: {
+            message: "This outlet already has a May 2026 invoice; a second batch for that month can't be invoiced. Remove these rows or contact Gifsy: O1 (SB-O1-2026-05-1). Nothing was credited or paid.",
+            details: { invoiceConflicts: [{ outletCode: 'O1', invoiceNumber: 'SB-O1-2026-05-1' }] },
+          },
+        });
+        expect(mockTx.autoInvoice.findMany.mock.calls[0][0].where).toMatchObject({
+          clientId: 'deoleo', period: '2026-05', outletCode: { in: ['O1', 'O2'] }, invoiceKind: 'SERVICE', voidedAt: null,
+        });
+        expect(mockTx.creditPayoutEntry.createMany).not.toHaveBeenCalled();
+        expect(mockInvoicesService.generateForBatch).not.toHaveBeenCalled();
+        // The invoice-month lock was taken before the check (same lock generateForBatch takes).
+        expect(JSON.stringify(mockTx.$executeRaw.mock.calls)).toContain('INVMONTH|deoleo|2026-05');
+      });
+
+      it('createBatch: refused up front — no batch is created', async () => {
+        mockTenantSettings.resolveTdsPolicy.mockResolvedValue({ section: 'SEC_194C', methodology: 'DEDUCT' });
+        mockPrisma.creditField.findMany.mockResolvedValue([{ id: 'f-vis' }]);
+        mockPrisma.autoInvoice.findMany.mockResolvedValueOnce([{ outletCode: 'O1', invoiceNumber: 'SB-O1-2026-05-1' }]);
+        const dto = { period: '2026-05', totalOutlets: 1, totalPoints: 0, totalPayoutPaise: 10000, rows: [visRow('O1')] } as unknown as CreateBatchDto;
+        await expect(service.createBatch(admin, dto)).rejects.toMatchObject({ status: 409 });
+        expect(mockTx.creditBatch.create).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        ['a POINTS row on the visibility field (points never invoice)', 'SEC_194C', { awardType: 'POINTS', amount: 100 }],
+        ['a visibility payout of a 194R tenant (no SERVICE invoice)', 'SEC_194R', {}],
+        ['an INCENTIVE payout (benefit, never invoiced)', 'SEC_194C', { fieldId: 'f-inc' }],
+      ])('not checked: %s', async (_n, section, extra) => {
+        mockTenantSettings.resolveTdsPolicy.mockResolvedValue({ section, methodology: 'DEDUCT' });
+        mockPrisma.creditField.findMany.mockResolvedValue([{ id: 'f-vis' }]);
+        mockPrisma.autoInvoice.findMany.mockResolvedValue([{ outletCode: 'O1', invoiceNumber: 'SB-O1-2026-05-1' }]);
+        mockTx.creditBatch.create.mockResolvedValue({ id: 'b9' });
+        const dto = { period: '2026-05', totalOutlets: 1, totalPoints: 0, totalPayoutPaise: 0, rows: [visRow('O1', extra)] } as unknown as CreateBatchDto;
+        await expect(service.createBatch(admin, dto)).resolves.toBeDefined();
+        expect(mockTx.creditBatch.create).toHaveBeenCalledTimes(1);
+      });
     });
 
     it('a malformed tdsPolicy fails the confirm CLOSED before any write (resolveTdsPolicy throws)', async () => {

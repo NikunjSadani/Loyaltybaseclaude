@@ -26,6 +26,8 @@ vi.setConfig({ testTimeout: 60_000 });
 import * as XLSX from 'xlsx';
 import type { CreditField } from '@/types';
 import type { TemplateOutlet } from '@/lib/credits-payouts-template';
+import { templateTitle } from '@/lib/credits-payouts-template';
+import { previousMonth } from '@/lib/credits-upload-period';
 import { parseCreditUpload } from '@/lib/credits-payouts-parser';
 
 vi.mock('next/navigation', () => ({
@@ -53,9 +55,8 @@ import CreditsPayoutsUploadPage from '../page';
 
 /** The page uploads for the PREVIOUS calendar month — computed relative to now, never hardcoded. */
 function expectedPeriod(): string {
-  const now = new Date();
-  const prev = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-  return `${prev.getFullYear()}-${String(prev.getMonth() + 1).padStart(2, '0')}`;
+  // The page defaults to last month in IST (the server's clock) — the same helper, never a hardcoded month.
+  return previousMonth();
 }
 
 // ─── Fixture: N outlets × 7 fields, realistic id/name lengths ───────────────────────────────
@@ -87,7 +88,7 @@ function makeOutlets(n: number): TemplateOutlet[] {
 /** Template-shaped workbook: row 0 title, row 1 headers, rows 2+ data. `values` = {outletIdx: {fieldIdx: value}}. */
 function makeFile(outlets: TemplateOutlet[], values: Record<number, Record<number, number>>): File {
   const headers = ['Outlet ID', 'Outlet Name', ...FIELD_NAMES, ...FIELD_NAMES.map((n) => `${n} Narration`)];
-  const aoa: (string | number)[][] = [['Credits & Payouts'], headers];
+  const aoa: (string | number)[][] = [[templateTitle(expectedPeriod())], headers];
   outlets.forEach((o, oi) => {
     const vals = FIELD_NAMES.map((_, fi) => values[oi]?.[fi] ?? '');
     const narrs = FIELD_NAMES.map((_, fi) => (values[oi]?.[fi] !== undefined ? 'Scheme credit' : ''));
