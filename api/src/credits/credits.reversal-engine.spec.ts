@@ -1628,11 +1628,31 @@ describe('fix round — row guards (D1), undo once repaid (D2), expiry (F2 / L1)
       { key: 'O1|F|B1|1000', text: "O1 · Field: already credited 1,000 pts for May 2026 in batch B1 — check this isn't a repeat" },
       { key: 'O2|F|B2|70', text: "O2 · Field: already credited 70 pts for May 2026 in batch B2 (saved, not yet confirmed) — check this isn't a repeat" },
     ]);
+    // Money audit: a re-check AFTER B3 is saved never lists B3 as its own repeat (excludeBatchId).
+    const recheck = await h.credits.uploadPreview(adminUser, {
+      outletCodes: ['O1', 'O2'], period: '2026-05', lines: [], excludeBatchId: 'B3',
+      creditLines: [{ outletCode: 'O1', fieldId: 'F' }, { outletCode: 'O1', fieldId: 'G' }, { outletCode: 'O2', fieldId: 'F' }],
+    });
+    expect(recheck.priorCredits.map((p: Row) => p.batchId)).toEqual(['B1', 'B2']);
     // Ticked with the exact items → confirms.
     await expect(confirm(h, 'B3', ['REPEAT_CREDIT'])).resolves.toMatchObject({ pointsCredited: 3 });
     // Another month: no repeat.
     h.T.batches.push({ ...h.T.batches.find((b) => b.id === 'B1')!, id: 'B4', status: 'PENDING_CONFIRM', period: '2026-04' });
     const april = await (h.credits as any).presentAckItems(h.models, TENANT, 'B4', '2026-04', h.T.batches.find((b) => b.id === 'B4')!.rows, []);
     expect(april.REPEAT_CREDIT).toBeUndefined();
+  });
+
+  it('REPEAT_CREDIT money audit: an earlier batch holding the same outlet + field + amount TWICE gives ONE key — confirm stays possible', async () => {
+    const h = world({ outlets: { O1: 'cp1' } });
+    // A legacy / engine batch with the same row twice (the parser would refuse it, but stored rows aren't re-validated).
+    h.T.batches.push({
+      id: 'B0', batchCode: 'CB-OLD', clientId: TENANT, status: 'CONFIRMED', period: '2026-05', uploadedBy: 'x',
+      totalOutlets: 1, totalPoints: 0, totalPayoutPaise: 0n,
+      rows: [1, 2].map((i) => ({ rowNum: i, outletId: 'O1', outletName: 'O1', fieldId: 'F', fieldName: 'Field', amount: 50, narration: '', awardType: 'POINTS', status: 'OK' })),
+    });
+    push(h, 'B1', [{ outletId: 'O1', amount: 70 }]);
+    const items = await (h.credits as any).presentAckItems(h.models, TENANT, 'B1', '2026-05', h.T.batches.find((b) => b.id === 'B1')!.rows, []);
+    expect(items.REPEAT_CREDIT.map((x: Row) => x.key)).toEqual(['O1|F|B0|50']);
+    await expect(confirm(h, 'B1', ['REPEAT_CREDIT'])).resolves.toMatchObject({ pointsCredited: 1 });
   });
 });

@@ -81,9 +81,13 @@ function makeFile(title: string, outletId = 'BJ1'): File {
 
 let previewBodies: Record<string, unknown>[] = [];
 let saveBodies: { period: string }[] = [];
-let invoiceConflicts: { outletCode: string; invoiceNumber: string }[] = [];
+let invoiceConflicts: { outletCode: string; invoiceNumber: string; reason?: string }[] = [];
 let priorCredits: Record<string, unknown>[] = [];
 let confirmBodies: Record<string, unknown>[] = [];
+/** Priors the mock returns once a batch is saved (CPP11 — an old server that doesn't exclude the saved batch). */
+let afterSavePriors: Record<string, unknown>[] = [];
+/** When set, /confirm answers with this refusal instead of success. */
+let confirmRefusal: Record<string, unknown> | null = null;
 
 function installFetch() {
   previewBodies = [];
@@ -97,7 +101,7 @@ function installFetch() {
       const b = JSON.parse(String(init?.body));
       previewBodies.push(b);
       return ok({ success: true, data: {
-        deductionsEnabled: false, priorDeductions: [], priorCredits, invoiceConflicts, ackCategories: ['SKIPPED', 'ROUNDED', 'NOT_APPLIED', 'BELOW_ZERO', 'REPEAT_DEDUCTION', 'REPEAT_CREDIT', 'OFF_PORTAL_DUPLICATE'],
+        deductionsEnabled: false, priorDeductions: [], priorCredits: saveBodies.length > 0 ? [...priorCredits, ...afterSavePriors] : priorCredits, invoiceConflicts, ackCategories: ['SKIPPED', 'ROUNDED', 'NOT_APPLIED', 'BELOW_ZERO', 'REPEAT_DEDUCTION', 'REPEAT_CREDIT', 'OFF_PORTAL_DUPLICATE'],
         outlets: b.outletCodes.map((c: string) => ({ outletCode: c, found: true, linked: true, walletId: 'W', partnerId: 'P', balance: 0, heldOpeningBalance: null, ready: true, reason: null, code: null })),
       } });
     }
@@ -106,6 +110,7 @@ function installFetch() {
       return ok({ success: true, data: { id: 'b1', batchCode: 'CB-2026-10-001', totalOutlets: 1, totalPoints: 150, totalPayoutPaise: 0 } });
     }
     if (url.endsWith('/confirm')) confirmBodies.push(JSON.parse(String(init?.body)));
+    if (url.endsWith('/confirm') && confirmRefusal) return Promise.resolve({ ok: false, status: 400, json: async () => confirmRefusal } as unknown as Response);
     if (url.endsWith('/confirm')) return ok({ success: true, data: { pointsCredited: 1, pointsCreditedTotal: 150, payoutEntriesCreated: 0, skipped: [] } });
     return Promise.resolve({ ok: false, status: 404, json: async () => ({ success: false }) } as unknown as Response);
   }) as unknown as typeof fetch;
@@ -163,6 +168,8 @@ describe('CPP — page', () => {
     invoiceConflicts = [];
     priorCredits = [];
     confirmBodies = [];
+    afterSavePriors = [];
+    confirmRefusal = null;
     installFetch();
     setToday('2026-12-16T10:00:00+05:30');
   });
@@ -272,14 +279,16 @@ describe('CPP — page', () => {
   });
 
   it('CPP8: an outlet already invoiced for October → red list and Confirm off (no tick overrides it)', async () => {
-    invoiceConflicts = [{ outletCode: 'SS1', invoiceNumber: 'SB-SS1-2026-10-1' }];
+    invoiceConflicts = [{ outletCode: 'SS1', invoiceNumber: 'SB-SS1-2026-10-1', reason: 'FAILED' }];
     const { container, select } = await renderPage();
     fireEvent.change(select, { target: { value: '2026-10' } });
     await upload(container, makeFile('Credits & Payouts Data — Oct 2026', 'SS1'));
     expect(await screen.findByTestId('credits-invoice-conflicts', {}, { timeout: 15000 })).toHaveTextContent(
       "This outlet already has an October 2026 invoice; a second batch for that month can't be invoiced. Remove these rows or contact Gifsy.",
     );
-    expect(screen.getByTestId('credits-invoice-conflict')).toHaveTextContent('SS1 · invoice SB-SS1-2026-10-1');
+    expect(screen.getByTestId('credits-invoice-conflict')).toHaveTextContent(
+      'SS1 · invoice SB-SS1-2026-10-1 — its payout failed and is re-banked in the next payout file — cancel it first to re-upload',
+    );
     expect(previewBodies.at(-1)).toMatchObject({ outletCodes: [], payoutLines: [{ outletCode: 'SS1', fieldId: 'f1' }] });
     expect(screen.getByRole('button', { name: /Confirm & Credit for October 2026/ })).toBeDisabled();
     // Payout-only file → the notice names only what a payout records.
@@ -308,5 +317,22 @@ describe('CPP — page', () => {
     fireEvent.click(btn);
     await waitFor(() => expect(confirmBodies).toHaveLength(1));
     expect(confirmBodies[0]).toMatchObject({ acknowledged: ['REPEAT_CREDIT'], ackItems: { REPEAT_CREDIT: ['BJ1|f1|b0|150'] } });
+  });
+  it('CPP11 (money audit): the re-check after save sends excludeBatchId and never lists the saved batch as its own repeat', async () => {
+    // Even if the server still returned the saved batch, the screen filters it out (belt and braces).
+    afterSavePriors = [{ outletCode: 'BJ1', fieldId: 'f1', fieldName: 'Monthly Bonus', batchId: 'b1', batchCode: 'CB-2026-10-001', status: 'PENDING_CONFIRM', awardType: 'POINTS', amount: 150 }];
+    confirmRefusal = { success: false, error: 'Deductions are switched off for this client — remove the negative rows or ask Gifsy.' };
+    const { container, select } = await renderPage();
+    fireEvent.change(select, { target: { value: '2026-10' } });
+    await upload(container, makeFile('Credits & Payouts Data — Oct 2026'));
+    const btn = await screen.findByRole('button', { name: 'Confirm & Credit for October 2026' }, { timeout: 15000 });
+    await waitFor(() => expect(btn).toBeEnabled(), { timeout: 15000 });
+    expect(previewBodies[0]).not.toHaveProperty('excludeBatchId');
+    fireEvent.click(btn);
+    // Saved, confirm refused → the check re-runs with the saved batch excluded.
+    await waitFor(() => expect(previewBodies.length).toBeGreaterThan(1), { timeout: 15000 });
+    expect(previewBodies.at(-1)).toMatchObject({ excludeBatchId: 'b1', period: '2026-10' });
+    await screen.findByRole('button', { name: /Retry confirm for CB-2026-10-001/ });
+    expect(screen.queryByTestId('ack-block-REPEAT_CREDIT')).toBeNull();
   });
 });

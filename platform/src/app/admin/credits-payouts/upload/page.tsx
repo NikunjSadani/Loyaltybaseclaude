@@ -298,6 +298,10 @@ export default function CreditsPayoutsUploadPage() {
   const [confirmError, setConfirmError] = useState('');
   /** The batch this preview already SAVED — from then on only its confirm may be retried. */
   const [pendingBatch, setPendingBatch] = useState<PendingBatch | null>(null);
+  /** pendingBatch's id for the preview request (money audit 2026-12-16: the saved batch is never its own repeat). */
+  const pendingBatchIdRef = useRef<string | null>(null);
+  // Declared before the preview effect, so in a commit where both run the ref is already current.
+  useEffect(() => { pendingBatchIdRef.current = pendingBatch?.id ?? null; }, [pendingBatch]);
   /** Confirm reported the pending batch as already CONFIRMED — nothing left to retry. */
   const [alreadyConfirmed, setAlreadyConfirmed] = useState(false);
   /**
@@ -327,9 +331,9 @@ export default function CreditsPayoutsUploadPage() {
   const keepServerFindingsRef = useRef(false);
   const categories = useMemo(
     () => (parseResult && !parseResult.headerError
-      ? withServerRequired(presentCategories(parseResult, previewData, monthLabel(period)), serverRequired, serverItems)
+      ? withServerRequired(presentCategories(parseResult, previewData, monthLabel(period), pendingBatch?.id ?? null), serverRequired, serverItems)
       : []),
-    [parseResult, previewData, serverRequired, serverItems, period],
+    [parseResult, previewData, serverRequired, serverItems, period, pendingBatch?.id],
   );
   const invoiceConflicts = previewData?.invoiceConflicts ?? [];
   const notReady = useMemo(
@@ -422,7 +426,10 @@ export default function CreditsPayoutsUploadPage() {
   // needs none). Re-run by "Check again" (previewRun). Any failure is a visible hard block, never silent.
   useEffect(() => {
     const seq = ++previewSeqRef.current;
-    const req = parseResult && !parseResult.headerError ? previewRequestBody(parseResult.rows, period) : null;
+    // A re-check after save excludes the saved batch (read from a ref so saving doesn't itself re-run the check).
+    const req = parseResult && !parseResult.headerError
+      ? previewRequestBody(parseResult.rows, period, pendingBatchIdRef.current)
+      : null;
     if (!req) {
       setPreview(null);
       return;

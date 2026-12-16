@@ -68,7 +68,18 @@ export interface PriorCredit {
 }
 
 /** Owner 2026-12-16: the outlet already has this month's live SERVICE invoice — the batch is refused (no tick overrides). */
-export interface InvoiceConflict { outletCode: string; invoiceNumber: string }
+export interface InvoiceConflict {
+  outletCode: string;
+  invoiceNumber: string;
+  /** Why the existing invoice blocks (owner 2026-12-16 re-payment exception — see api invoice-conflict.ts). */
+  reason?: 'ACTIVE' | 'FAILED' | 'AMOUNT';
+}
+
+const CONFLICT_REASON: Record<NonNullable<InvoiceConflict['reason']>, string> = {
+  ACTIVE: 'a payout on it is pending or paid',
+  FAILED: 'its payout failed and is re-banked in the next payout file — cancel it first to re-upload',
+  AMOUNT: 'the re-paid amount differs from the invoice',
+};
 
 export interface UploadPreviewData {
   /** Absent on an older server → no repeat-credit list (the confirm still enforces it). */
@@ -102,8 +113,11 @@ const lineOf = (r: CreditUploadRow): Line => ({ outletCode: r.outletId, fieldId:
  *   creditLines  — every credit / payout row (amount > 0): the repeat-credit check (2026-12-16)
  *   payoutLines  — payout rows (amount > 0): the "already invoiced this month" check (2026-12-16)
  */
-export function previewRequestBody(rows: CreditUploadRow[], period: string):
-  { outletCodes: string[]; period: string; lines: Line[]; creditLines: Line[]; payoutLines: Line[] } | null {
+export function previewRequestBody(rows: CreditUploadRow[], period: string, excludeBatchId?: string | null):
+  {
+    outletCodes: string[]; period: string; lines: Line[]; creditLines: Line[];
+    payoutLines: (Line & { amountPaise: number })[]; excludeBatchId?: string;
+  } | null {
   const pts = rows.filter(isOkPointsRow);
   const credits = rows.filter((r) => r.status === 'OK' && r.amount > 0);
   const payouts = credits.filter((r) => r.awardType === 'PAYOUT');
@@ -113,7 +127,10 @@ export function previewRequestBody(rows: CreditUploadRow[], period: string):
     period,
     lines: rows.filter(isDeductionRow).map(lineOf),
     creditLines: credits.map(lineOf),
-    payoutLines: payouts.map(lineOf),
+    // amountPaise: a same-amount re-payment of a cancelled / reversed payout may link to its invoice (owner 2026-12-16).
+    payoutLines: payouts.map((r) => ({ ...lineOf(r), amountPaise: r.amount })),
+    // A re-check after this preview SAVED its batch: that batch is never its own repeat (money audit 2026-12-16).
+    ...(excludeBatchId ? { excludeBatchId } : {}),
   };
 }
 
@@ -247,7 +264,13 @@ export interface CategoryInfo {
  * Every PRESENT category, in a fixed order. Preview-based ones only once the preview answered. `required` comes from
  * the server's ackCategories; without a preview answer (a PAYOUT-only file needs none) every category is required.
  */
-export function presentCategories(pr: CreditParseResult, preview: UploadPreviewData | null, monthText = 'this month'): CategoryInfo[] {
+export function presentCategories(
+  pr: CreditParseResult,
+  preview: UploadPreviewData | null,
+  monthText = 'this month',
+  /** The batch this preview already saved — never listed as its own repeat. */
+  savedBatchId: string | null = null,
+): CategoryInfo[] {
   const ack = new Set<AckCategory>(preview ? preview.ackCategories : ACK_ORDER);
   const out: CategoryInfo[] = [];
   const push = (c: Omit<CategoryInfo, 'required'>) => out.push({ ...c, required: ack.has(c.category) });
@@ -312,7 +335,7 @@ export function presentCategories(pr: CreditParseResult, preview: UploadPreviewD
       })),
     });
   }
-  const repeatCredits = repeatCreditRows(pr.rows, preview);
+  const repeatCredits = repeatCreditRows(pr.rows, preview, savedBatchId);
   if (repeatCredits.length > 0) {
     const rowsRepeated = new Set(repeatCredits.map((x) => `${x.row.outletId}|${x.row.fieldId}`)).size;
     push({
@@ -337,12 +360,21 @@ const creditAmountText = (awardType: string, amount: number) =>
 export interface RepeatCreditRow { row: CreditUploadRow; prior: PriorCredit }
 
 /** Credit / payout rows whose outlet + field already has a credit for this month in another batch (server filters period). */
-export function repeatCreditRows(rows: CreditUploadRow[], d: UploadPreviewData): RepeatCreditRow[] {
-  const prior = d.priorCredits ?? [];
+export function repeatCreditRows(rows: CreditUploadRow[], d: UploadPreviewData, excludeBatchId?: string | null): RepeatCreditRow[] {
+  // Belt and braces: never this preview's own saved batch (the server excludes it too).
+  const prior = (d.priorCredits ?? []).filter((p) => !excludeBatchId || p.batchId !== excludeBatchId);
   if (prior.length === 0) return [];
   const out: RepeatCreditRow[] = [];
+  // One entry per ack KEY — the server keys items the same way and de-duplicates them (money audit 2026-12-16).
+  const seen = new Set<string>();
   for (const r of rows.filter((x) => x.status === 'OK' && x.amount > 0)) {
-    for (const p of prior) if (p.outletCode === r.outletId && p.fieldId === r.fieldId) out.push({ row: r, prior: p });
+    for (const p of prior) {
+      if (p.outletCode !== r.outletId || p.fieldId !== r.fieldId) continue;
+      const key = `${p.outletCode}|${p.fieldId}|${p.batchId}|${String(p.amount)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ row: r, prior: p });
+    }
   }
   return out;
 }
@@ -493,6 +525,7 @@ export function InvoiceConflictPanel({ conflicts, monthText }: { conflicts: Invo
         {conflicts.slice(0, PANEL_LIMIT).map((c) => (
           <p key={c.outletCode} className="px-4 py-2.5 text-xs text-red-700" data-testid="credits-invoice-conflict">
             <span className="font-medium">{c.outletCode}</span> · invoice {c.invoiceNumber}
+            {c.reason ? ` — ${CONFLICT_REASON[c.reason]}` : ''}
           </p>
         ))}
         {conflicts.length > PANEL_LIMIT && (

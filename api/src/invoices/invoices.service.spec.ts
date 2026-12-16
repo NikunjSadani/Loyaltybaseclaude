@@ -1032,20 +1032,53 @@ describe('InvoicesService', () => {
 
     it('owner 2026-12-16: an outlet that already has the month’s LIVE SERVICE invoice REFUSES the batch (no silent re-link)', async () => {
       mockTx.creditPayoutEntry.findMany.mockResolvedValue(visEntries);
-      mockTx.autoInvoice.findMany.mockResolvedValueOnce([{ outletCode: 'O1', invoiceNumber: 'SB-O1-2026-05-1' }]);
+      mockTx.autoInvoice.findMany.mockResolvedValueOnce([
+        { id: 'inv-1', outletCode: 'O1', invoiceNumber: 'SB-O1-2026-05-1', creditEntries: [{ status: 'PENDING', fieldId: 'f-vis', amountPaise: 500000n }] },
+      ]);
       await expect(
         service.generateForBatch(mockTx as never, { clientId: 'deoleo', period: '2026-05', batchId: 'b1', visibilityFieldIds: ['f-vis'] }),
       ).rejects.toMatchObject({
         status: 409,
         response: {
-          message: expect.stringMatching(/^This outlet already has a May 2026 invoice; a second batch for that month can't be invoiced\. Remove these rows or contact Gifsy: O1 \(SB-O1-2026-05-1\)/),
-          details: { invoiceConflicts: [{ outletCode: 'O1', invoiceNumber: 'SB-O1-2026-05-1' }] },
+          message: expect.stringMatching(/^This outlet already has a May 2026 invoice; a second batch for that month can't be invoiced\. Remove these rows or contact Gifsy: O1 \(SB-O1-2026-05-1 — a payout on it is pending or paid\)/),
+          details: { invoiceConflicts: [{ outletCode: 'O1', invoiceNumber: 'SB-O1-2026-05-1', reason: 'ACTIVE' }] },
         },
       });
       expect(mockTx.autoInvoice.findMany.mock.calls.at(-1)![0].where).toMatchObject({ outletCode: { in: ['O1'] }, invoiceKind: 'SERVICE', voidedAt: null, period: '2026-05' });
       expect(mockTx.autoInvoice.create).not.toHaveBeenCalled();
       expect(mockTx.creditPayoutEntry.updateMany).not.toHaveBeenCalled();
       expect(mockTx.gstReimbursement.create).not.toHaveBeenCalled();
+    });
+
+    // ── Owner 2026-12-16 exception: re-payment of an invoice whose payouts are all cancelled / reversed ──
+    const visEntriesF = [{ id: 'e1', outletId: 'O1', outletName: 'Test Store', fieldId: 'f-vis', amountPaise: 500000n }];
+    const liveInv = (entries: Array<{ status: string; amountPaise: bigint; fieldId?: string }>) => [{
+      id: 'inv-1', outletCode: 'O1', invoiceNumber: 'SB-O1-2026-05-1',
+      creditEntries: entries.map((e) => ({ fieldId: 'f-vis', ...e })),
+    }];
+    const gen = () => service.generateForBatch(mockTx as never, { clientId: 'deoleo', period: '2026-05', batchId: 'b2', visibilityFieldIds: ['f-vis'] });
+
+    it('re-payment: every payout on the invoice CANCELLED / REVERSED and the same amount → ALLOWED, linked to that invoice', async () => {
+      mockTx.creditPayoutEntry.findMany.mockResolvedValue(visEntriesF);
+      mockTx.autoInvoice.findMany.mockResolvedValueOnce(liveInv([{ status: 'CANCELLED', amountPaise: 300000n }, { status: 'REVERSED', amountPaise: 200000n }]));
+      await expect(gen()).resolves.toEqual({ generated: 0, linked: 1, skipped: [] });
+      expect(mockTx.creditPayoutEntry.updateMany).toHaveBeenCalledWith({ where: { id: { in: ['e1'] } }, data: { autoInvoiceId: 'inv-1' } });
+      expect(mockTx.autoInvoice.create).not.toHaveBeenCalled();
+      expect(mockTx.gstReimbursement.create).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['one payout on it still PENDING', [{ status: 'CANCELLED', amountPaise: 300000n }, { status: 'PENDING', amountPaise: 200000n }], 'ACTIVE'],
+      ['one payout on it PAID', [{ status: 'PAID', amountPaise: 500000n }], 'ACTIVE'],
+      ['its payout FAILED (re-banked in the next payout file — would pay twice)', [{ status: 'FAILED', amountPaise: 500000n }], 'FAILED'],
+      ['all cancelled but the re-paid amount differs', [{ status: 'CANCELLED', amountPaise: 400000n }], 'AMOUNT'],
+      ['all cancelled but for a different field', [{ status: 'CANCELLED', amountPaise: 500000n, fieldId: 'f-other' }], 'AMOUNT'],
+    ])('re-payment BLOCKED: %s', async (_n, entries, reason) => {
+      mockTx.creditPayoutEntry.findMany.mockResolvedValue(visEntriesF);
+      mockTx.autoInvoice.findMany.mockResolvedValueOnce(liveInv(entries));
+      await expect(gen()).rejects.toMatchObject({ status: 409, response: { details: { invoiceConflicts: [{ outletCode: 'O1', reason }] } } });
+      expect(mockTx.creditPayoutEntry.updateMany).not.toHaveBeenCalled();
+      expect(mockTx.autoInvoice.create).not.toHaveBeenCalled();
     });
 
     it('the per-outlet re-check under the lock refuses too (belt and braces) — never re-links', async () => {

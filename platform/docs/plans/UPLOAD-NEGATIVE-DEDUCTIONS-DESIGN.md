@@ -208,7 +208,13 @@ returns `priorCredits` (request `creditLines`) so the box shows before saving. N
 invoiceable payout (VISIBILITY field, frozen 194C) for an outlet that already has the month's LIVE SERVICE invoice —
 owner decision: block second batches, never re-link to the old invoice (the old re-link left the invoice's amounts
 stale). Preview `invoiceConflicts` (request `payoutLines`), createBatch and confirm (under the invoice-month lock) all
-refuse (409, `details.invoiceConflicts`); `generateForBatch` refuses too (no re-link path remains). The preview now
+refuse (409, `details.invoiceConflicts`); `generateForBatch` refuses too. **Re-payment exception (owner 2026-12-16):**
+when every payout entry on that invoice is CANCELLED or REVERSED and, per field re-paid, the new amount equals what the
+invoice covered, the batch is allowed and its entries LINK to that invoice (`api/src/invoices/invoice-conflict.ts`,
+`REPAYABLE_ENTRY_STATUSES`). FAILED entries still block (reason FAILED): GLM-2 re-banks every FAILED entry in the next
+payout file, so a re-upload would pay twice — cancel the failed payout first. A re-check after save sends
+`excludeBatchId` (the saved batch is never its own repeat); REPEAT_CREDIT keys are de-duplicated and the confirm compares
+ack keys as sets. The preview now
 also runs for PAYOUT-only files. The page also checks the file's own month (template title row) against the picked
 period (mismatch = hard block; no month = explicit "I confirm this file is for <Month>" tick), and the server caps
 manual uploads at 3 months back (`MAX_UPLOAD_MONTHS_BACK`, engine batches exempt).

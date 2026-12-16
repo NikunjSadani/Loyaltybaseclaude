@@ -2030,7 +2030,9 @@ export class CreditsService {
       period?: string;
       lines?: { outletCode: string; fieldId: string }[];
       creditLines?: { outletCode: string; fieldId: string }[];
-      payoutLines?: { outletCode: string; fieldId: string }[];
+      payoutLines?: { outletCode: string; fieldId: string; amountPaise?: number }[];
+      /** The batch this preview already SAVED (a re-check after save) — never listed as its own repeat. Tenant-scoped. */
+      excludeBatchId?: string;
     },
   ) {
     const deductionsEnabled = await this.tenantSettings.getCreditUploadNegativeDeductionsUncached(user.clientId);
@@ -2042,7 +2044,7 @@ export class CreditsService {
     // REPEAT_CREDIT (2026-12-16): the file's credit / payout lines already given for this month in another batch.
     const priorCredits =
       dto.period && (dto.creditLines?.length ?? 0) > 0
-        ? await this.priorCredits(this.prisma, user.clientId, dto.period, dto.creditLines ?? [], null)
+        ? await this.priorCredits(this.prisma, user.clientId, dto.period, dto.creditLines ?? [], dto.excludeBatchId || null)
         : [];
     // Owner 2026-12-16: payout rows whose outlet already has this month's live SERVICE invoice → the confirm is refused
     // (a hard block on the screen, no tick overrides it).
@@ -2050,7 +2052,8 @@ export class CreditsService {
       dto.period && (dto.payoutLines?.length ?? 0) > 0
         ? await this.invoiceConflictsFor(
             this.prisma, user.clientId, dto.period,
-            (dto.payoutLines ?? []).map((l) => ({ outletId: l.outletCode, fieldId: l.fieldId, awardType: 'PAYOUT', status: 'OK', amount: 1 })),
+            // amountPaise (the re-payment exception compares amounts); absent from an older screen → 1 (never equal → blocks).
+            (dto.payoutLines ?? []).map((l) => ({ outletId: l.outletCode, fieldId: l.fieldId, awardType: 'PAYOUT', status: 'OK', amount: l.amountPaise ?? 1 })),
           )
         : [];
     // The ONE place deciding which categories this client must tick (upload-ack-scope.ts) — the screen follows it.
@@ -2080,7 +2083,12 @@ export class CreditsService {
     if (invoiceable.length === 0) return [];
     const tdsPolicy = await this.tenantSettings.resolveTdsPolicy(clientId);
     if (deriveFrozenSection('VISIBILITY', tdsPolicy.section) !== 'SEC_194C') return [];
-    return liveServiceInvoices(db, clientId, period, invoiceable.map((r) => r.outletId));
+    // A same-amount re-payment of an invoice whose payouts are all cancelled / reversed is NOT a conflict (it links to
+    // that invoice at confirm — owner 2026-12-16); see invoice-conflict.ts.
+    return liveServiceInvoices(
+      db, clientId, period,
+      invoiceable.map((r) => ({ outletCode: r.outletId, fieldId: r.fieldId, amountPaise: BigInt(Math.trunc(r.amount)) })),
+    );
   }
 
   /**
@@ -2298,10 +2306,18 @@ export class CreditsService {
       if (prior.length > 0) {
         const month = monthYearIST(period);
         const amt = (awardType: string, amount: number) => (awardType === 'PAYOUT' ? `₹${fmt(amount / 100)}` : `${fmt(amount)} pts`);
-        req.REPEAT_CREDIT = prior.map((p) => ({
-          key: `${p.outletCode}|${p.fieldId}|${p.batchId}|${p.amount}`,
-          text: `${p.outletCode} · ${p.fieldName}: already ${p.awardType === 'PAYOUT' ? 'paid' : 'credited'} ${amt(p.awardType, p.amount)} for ${month} in batch ${p.batchCode}${p.status === 'PENDING_CONFIRM' ? ' (saved, not yet confirmed)' : ''} — check this isn't a repeat`,
-        }));
+        // One item per KEY (2026-12-16 money audit): an earlier batch holding the same outlet + field + amount twice must
+        // not produce a duplicate key (the screen ticks each key once).
+        const byKey = new Map<string, AckItem>();
+        for (const p of prior) {
+          const key = `${p.outletCode}|${p.fieldId}|${p.batchId}|${p.amount}`;
+          if (byKey.has(key)) continue;
+          byKey.set(key, {
+            key,
+            text: `${p.outletCode} · ${p.fieldName}: already ${p.awardType === 'PAYOUT' ? 'paid' : 'credited'} ${amt(p.awardType, p.amount)} for ${month} in batch ${p.batchCode}${p.status === 'PENDING_CONFIRM' ? ' (saved, not yet confirmed)' : ''} — check this isn't a repeat`,
+          });
+        }
+        req.REPEAT_CREDIT = [...byKey.values()];
       }
     }
     // Off-portal payments register (owner 2026-11-26, reverse order of the off-portal PAID_ON_PORTAL check): a PAYOUT row
@@ -2829,8 +2845,10 @@ export class CreditsService {
         if (c === 'SKIPPED') return false;
         const raw = ack.ackItems?.[c];
         const ticked = new Set(Array.isArray(raw) ? raw.filter((k): k is string => typeof k === 'string') : []);
-        const want = (required[c] ?? []).map((x) => x.key);
-        return ticked.size !== want.length || want.some((k) => !ticked.has(k));
+        // Compared as SETS (2026-12-16 money audit): a duplicated key in the required list must never make the count
+        // unreachable (the screen sends each key once).
+        const want = new Set((required[c] ?? []).map((x) => x.key));
+        return ticked.size !== want.size || [...want].some((k) => !ticked.has(k));
       });
       if (missing.length > 0) {
         throw new BadRequestException({

@@ -3529,12 +3529,14 @@ describe('CreditsService', () => {
         mockTenantSettings.resolveTdsPolicy.mockResolvedValue({ section: 'SEC_194C', methodology: 'DEDUCT' });
         mockPrisma.creditField.findMany.mockResolvedValue([{ id: 'f-vis' }]);
         mockPrisma.creditBatch.findFirst.mockResolvedValue(pending([visRow('O1'), visRow('O2')]));
-        mockTx.autoInvoice.findMany.mockResolvedValueOnce([{ outletCode: 'O1', invoiceNumber: 'SB-O1-2026-05-1' }]);
+        mockTx.autoInvoice.findMany.mockResolvedValueOnce([
+          { id: 'inv-1', outletCode: 'O1', invoiceNumber: 'SB-O1-2026-05-1', creditEntries: [{ status: 'PAID', fieldId: 'f-vis', amountPaise: 10000n }] },
+        ]);
         await expect(service.confirmBatch(admin, 'b2')).rejects.toMatchObject({
           status: 409,
           response: {
-            message: "This outlet already has a May 2026 invoice; a second batch for that month can't be invoiced. Remove these rows or contact Gifsy: O1 (SB-O1-2026-05-1). Nothing was credited or paid.",
-            details: { invoiceConflicts: [{ outletCode: 'O1', invoiceNumber: 'SB-O1-2026-05-1' }] },
+            message: "This outlet already has a May 2026 invoice; a second batch for that month can't be invoiced. Remove these rows or contact Gifsy: O1 (SB-O1-2026-05-1 — a payout on it is pending or paid). Nothing was credited or paid.",
+            details: { invoiceConflicts: [{ outletCode: 'O1', invoiceNumber: 'SB-O1-2026-05-1', reason: 'ACTIVE' }] },
           },
         });
         expect(mockTx.autoInvoice.findMany.mock.calls[0][0].where).toMatchObject({
@@ -3553,6 +3555,31 @@ describe('CreditsService', () => {
         const dto = { period: '2026-05', totalOutlets: 1, totalPoints: 0, totalPayoutPaise: 10000, rows: [visRow('O1')] } as unknown as CreateBatchDto;
         await expect(service.createBatch(admin, dto)).rejects.toMatchObject({ status: 409 });
         expect(mockTx.creditBatch.create).not.toHaveBeenCalled();
+      });
+
+      it('re-payment (owner 2026-12-16): the invoice’s payouts all CANCELLED / REVERSED + same amount → save + confirm proceed; amount differs → refused', async () => {
+        mockTenantSettings.resolveTdsPolicy.mockResolvedValue({ section: 'SEC_194C', methodology: 'DEDUCT' });
+        mockPrisma.creditField.findMany.mockResolvedValue([{ id: 'f-vis' }]);
+        const inv = [{ id: 'inv-1', outletCode: 'O1', invoiceNumber: 'SB-O1-2026-05-1', creditEntries: [{ status: 'CANCELLED', fieldId: 'f-vis', amountPaise: 10000n }] }];
+        mockPrisma.autoInvoice.findMany.mockResolvedValue(inv);
+        mockTx.creditBatch.create.mockResolvedValue({ id: 'b9' });
+        const dto = { period: '2026-05', totalOutlets: 1, totalPoints: 0, totalPayoutPaise: 10000, rows: [visRow('O1')] } as unknown as CreateBatchDto;
+        await expect(service.createBatch(admin, dto)).resolves.toBeDefined();
+        // Preview: no conflict for the same amount; a different amount is listed.
+        mockWalletService.uploadDeductionReadiness.mockResolvedValue([]);
+        const same = await service.uploadPreview(admin, { outletCodes: [], period: '2026-05', payoutLines: [{ outletCode: 'O1', fieldId: 'f-vis', amountPaise: 10000 }] });
+        expect(same.invoiceConflicts).toEqual([]);
+        const differs = await service.uploadPreview(admin, { outletCodes: [], period: '2026-05', payoutLines: [{ outletCode: 'O1', fieldId: 'f-vis', amountPaise: 12000 }] });
+        expect(differs.invoiceConflicts).toEqual([{ outletCode: 'O1', invoiceNumber: 'SB-O1-2026-05-1', reason: 'AMOUNT' }]);
+        // Confirm (under the lock): allowed → payout entry created and invoice-at-confirm runs (it links — invoices spec).
+        mockPrisma.creditBatch.findFirst.mockResolvedValue(pending([visRow('O1')]));
+        mockTx.autoInvoice.findMany.mockResolvedValueOnce(inv);
+        await service.confirmBatch(admin, 'b2');
+        expect(mockTx.creditPayoutEntry.createMany).toHaveBeenCalledTimes(1);
+        expect(mockInvoicesService.generateForBatch).toHaveBeenCalled();
+        // Different amount at save → refused.
+        const dto2 = { ...dto, totalPayoutPaise: 12000, rows: [visRow('O1', { amount: 12000 })] } as unknown as CreateBatchDto;
+        await expect(service.createBatch(admin, dto2)).rejects.toMatchObject({ status: 409, response: { details: { invoiceConflicts: [{ reason: 'AMOUNT' }] } } });
       });
 
       it.each([

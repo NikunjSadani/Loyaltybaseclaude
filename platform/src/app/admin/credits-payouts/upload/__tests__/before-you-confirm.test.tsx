@@ -52,12 +52,12 @@ describe('BYC — request body', () => {
     expect(previewRequestBody(rows, '2026-10')).toEqual({
       outletCodes: ['A', 'B'], period: '2026-10', lines: [{ outletCode: 'B', fieldId: 'f2' }],
       creditLines: [{ outletCode: 'A', fieldId: 'f1' }, { outletCode: 'C', fieldId: 'f1' }],
-      payoutLines: [{ outletCode: 'C', fieldId: 'f1' }],
+      payoutLines: [{ outletCode: 'C', fieldId: 'f1', amountPaise: 10000 }],
     });
     // A payout-only file is checked too now (repeat credits + already-invoiced outlets); nothing to check → null.
     expect(previewRequestBody([row({ outletId: 'P', awardType: 'PAYOUT', amount: 100 })], '2026-10')).toEqual({
       outletCodes: [], period: '2026-10', lines: [],
-      creditLines: [{ outletCode: 'P', fieldId: 'f1' }], payoutLines: [{ outletCode: 'P', fieldId: 'f1' }],
+      creditLines: [{ outletCode: 'P', fieldId: 'f1' }], payoutLines: [{ outletCode: 'P', fieldId: 'f1', amountPaise: 100 }],
     });
     expect(previewRequestBody([row({ status: 'SKIP', amount: 0 })], '2026-10')).toBeNull();
   });
@@ -80,6 +80,11 @@ describe('BYC — request body', () => {
     expect(cat.items.map((i) => i.key)).toEqual(['A|f1|b1|40', 'C|f1|b2|25000']);
     expect(cat.items[1].detail).toBe('Already paid ₹250 in batch CB-2026-10-002 (saved, not yet confirmed).');
     expect(ACK_ORDER.indexOf('REPEAT_CREDIT')).toBe(ACK_ORDER.indexOf('OFF_PORTAL_DUPLICATE') - 1);
+
+    // Money audit: a duplicated prior (same key) is listed ONCE; the preview's own saved batch is never a repeat.
+    const dup = data([outlet('A')], { priorCredits: [d.priorCredits![0], { ...d.priorCredits![0] }, { ...d.priorCredits![0], batchId: 'mine', batchCode: 'CB-MINE' }] });
+    const once = presentCategories(parse([rows[0]]), dup, 'October 2026', 'mine').find((c) => c.category === 'REPEAT_CREDIT')!;
+    expect(once.items.map((i) => i.key)).toEqual(['A|f1|b1|40']);
   });
 });
 
