@@ -397,8 +397,24 @@ describe('visibility report export (visibility-captures)', () => {
     const { rowOf } = await run(db);
     // Elite outlet, no Photo 2: visible but NOT required here → not applicable (was a bare blank before).
     expect(rowOf('A001')('Window 2 – Decision')).toBe('Not applicable');
-    // TOT outlet (case-insensitive `in`), no Photo 2: required here → a real gap, left blank.
+    // …and the Photo + Location cells say so too (one rule): a blank Photo means "required photo missing" (legend).
+    expect(rowOf('A001')('Window 2 – Photo')).toBe('Not applicable');
+    expect(rowOf('A001')('Window 2 – Location')).toBe('Not applicable');
+    expect(rowOf('A001')('Window 2 – Reason')).toBe('');
+    // TOT outlet (case-insensitive `in`), no Photo 2: required here → a real gap, left blank (Photo, Decision, Location).
     expect(rowOf('A004')('Window 2 – Decision')).toBe('');
+    expect(rowOf('A004')('Window 2 – Photo')).toBe('');
+    expect(rowOf('A004')('Window 2 – Location')).toBe('');
+  });
+
+  it('About legend: the Photo + Location rows explain "Not applicable" and that a blank Photo = required photo missing', async () => {
+    const { sheet } = await run(baseDb());
+    const about = sheet('About').map((r) => [String(r[0]), String(r[1])]);
+    const photoRow = about.find((r) => r[0] === '<Photo> – Photo');
+    const locRow = about.find((r) => r[0] === '<Photo> – Location');
+    expect(photoRow?.[1]).toContain('"Not applicable" = this photo was not required for the outlet.');
+    expect(photoRow?.[1]).toContain('Blank = a required photo is missing.');
+    expect(locRow?.[1]).toContain('"Not applicable"');
   });
 
   it('a re-take / rejection left when the window CLOSED reads "Not approved — window closed" (and is counted on About)', async () => {
