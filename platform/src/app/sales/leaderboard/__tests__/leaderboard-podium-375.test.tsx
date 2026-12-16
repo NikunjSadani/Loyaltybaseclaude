@@ -1,11 +1,14 @@
 /// <reference types="vitest/globals" />
 /**
- * Owner 2026-12-16 (Bajaj staging, 375 px): the top-3 podium cut names to "V.." / territory to "S...".
+ * Owner 2026-12-16 (Bajaj staging, 375 px): the top-3 podium cut names to "V.." and the line under each name
+ * read a zonal manager's name ("Sukanta Das") as if it were a territory.
  * LBP1: the podium shows the FULL name (not first-word only) in a wrapping, ≤2-line block — no `truncate`.
- * LBP2: a blank territory renders NO territory line / pin anywhere (never an empty pin row).
+ * LBP2: the line under each name is "Reports to: <direct manager>" on the podium, the "You" hero and the list
+ *       rows — wrapping (≤2 lines), never truncated, no map pin.
+ * LBP3: no manager / vacant → the line is hidden everywhere (never "Reports to:" with a blank or "(vacant) …").
  */
 import React from 'react';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen } from '@testing-library/react';
 import { vi, describe, it, expect, afterEach } from 'vitest';
 
 import SalesLeaderboardPage from '../page';
@@ -13,31 +16,48 @@ import SalesLeaderboardPage from '../page';
 afterEach(() => { vi.unstubAllGlobals(); });
 
 const entries = [
-  { userId: 'u-v', name: 'VIKRAM SINGH RATHORE', territory: 'Madhya Pradesh West', achievementPct: 92, activeOutlets: 12, change: 0, isMe: false },
-  { userId: 'u-s', name: 'SURESH KUMAR', territory: '', achievementPct: 78, activeOutlets: 9, change: 0, isMe: true },
-  { userId: 'u-a', name: 'ALKESH NAGORE', territory: '', achievementPct: null, status: 'NO_DATA', activeOutlets: 4, change: 0, isMe: false },
+  { userId: 'u-v', name: 'VIKRAM SINGH RATHORE', reportsTo: 'SUKANTA DAS', achievementPct: 92, activeOutlets: 12, change: 0, isMe: false },
+  { userId: 'u-s', name: 'SURESH KUMAR', reportsTo: 'RAVI KUMAR', achievementPct: 78, activeOutlets: 9, change: 0, isMe: true },
+  { userId: 'u-a', name: 'ALKESH NAGORE', reportsTo: '', achievementPct: null, status: 'NO_DATA', activeOutlets: 4, change: 0, isMe: false },
+  { userId: 'u-x', name: 'X REP', reportsTo: '(vacant) SO002', achievementPct: null, status: 'NO_TARGET', activeOutlets: 1, change: 0, isMe: false },
 ];
 const body = { success: true, data: { tabs: [{ id: 'm1', name: 'Mgr' }], selectedTabId: 'm1', entries } };
+const stub = () => vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve(body) }));
 
-describe('Sales Leaderboard — podium at 375 px', () => {
+describe('Sales Leaderboard — podium + "Reports to" at 375 px', () => {
   it('LBP1: podium name is the full name, wrapping (line-clamp-2, break-words), never truncated', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve(body) }));
+    stub();
     render(<SalesLeaderboardPage />);
     const name = await screen.findByTestId('lb-podium-name-u-v');
     expect(name.textContent).toBe('VIKRAM SINGH RATHORE');
     expect(name.className).toContain('line-clamp-2');
     expect(name.className).toContain('break-words');
     expect(name.className).not.toContain('truncate');
-    // Territory in the podium wraps too (no single-line ellipsis).
-    const terr = screen.getAllByText('Madhya Pradesh West')[0];
-    expect(terr.className).not.toContain('truncate');
   });
 
-  it('LBP2: a blank territory renders no territory text', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve(body) }));
+  it('LBP2: "Reports to: <manager>" on podium, hero and list rows — wrapping, no pin', async () => {
+    stub();
     const { container } = render(<SalesLeaderboardPage />);
-    await screen.findByTestId('lb-podium-name-u-s');
-    // Only the one rep with a territory gets a pin row in the full list (lucide icons render <svg class="lucide-map-pin">).
-    await waitFor(() => expect(container.querySelectorAll('svg.lucide-map-pin').length).toBe(1));
+    const pod = await screen.findByTestId('lb-podium-reports-to-u-v');
+    expect(pod.textContent).toBe('Reports to: SUKANTA DAS');
+    expect(pod.className).toContain('line-clamp-2');
+    expect(pod.className).not.toContain('truncate');
+    expect(screen.getByTestId('lb-hero-reports-to').textContent).toBe('Reports to: RAVI KUMAR');
+    const row = screen.getByTestId('lb-reports-to-u-s');
+    expect(row.textContent).toBe('Reports to: RAVI KUMAR');
+    expect(row.className).not.toContain('truncate');
+    expect(container.querySelectorAll('svg.lucide-map-pin').length).toBe(0);
+    expect(screen.getByText('Name · Reports to')).toBeInTheDocument();
+  });
+
+  it('LBP3: no manager / vacant → no line anywhere (never a blank "Reports to:" or a placeholder)', async () => {
+    stub();
+    render(<SalesLeaderboardPage />);
+    await screen.findByTestId('lb-podium-name-u-a');
+    expect(screen.queryByTestId('lb-podium-reports-to-u-a')).toBeNull();
+    expect(screen.queryByTestId('lb-reports-to-u-a')).toBeNull();
+    expect(screen.queryByTestId('lb-reports-to-u-x')).toBeNull();
+    expect(document.body.textContent).not.toMatch(/vacant/i);
+    expect(document.body.textContent).not.toMatch(/Reports to:\s*(Reports|$)/);
   });
 });

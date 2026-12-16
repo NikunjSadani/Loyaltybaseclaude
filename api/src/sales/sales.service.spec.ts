@@ -2780,22 +2780,39 @@ describe('SalesService', () => {
       expect(mockPrisma.salesUser.findMany).not.toHaveBeenCalled();
     });
 
-    it('territory = the rep\'s OWN region (else zone) — never a manager\'s name (owner 2026-12-16)', async () => {
+    it('reportsTo = the rep\'s DIRECT manager (owner 2026-12-16); vacant / inactive / none → \'\'; a deleted manager is walked past', async () => {
+      // ZNM → SO-A (live), SO-V (vacant placeholder), SO-I (inactive), SO-D (deleted → walks up to the ZNM).
       const users = [
-        su('su-me', 'user-mgr', 'znm-1', 'Me', 'L1'),
-        su('su-z', 'user-z', 'znm-1', 'ZoneOnly', 'L1', { region: '  ', zone: 'East' }),
-        su('su-n', 'user-n', 'znm-1', 'Nowhere', 'L1', { region: null, zone: null }),
-        // The ZNM ancestor — its NAME must never surface as anyone's territory (the old proxy did).
-        su('znm-1', 'user-znm', null, 'Sukanta Das', 'LZ', { region: null }),
+        su('znm', 'user-znm', null, 'Sukanta Das', 'LZ'),
+        su('so-a', 'user-soa', 'znm', 'Ravi Kumar', 'L2'),
+        su('so-v', 'user-sov', 'znm', '(vacant) SO002', 'L2', { user: { name: '(vacant) SO002', phone: '__vacant__:SO002', status: 'INACTIVE' } }),
+        su('so-i', 'user-soi', 'znm', 'Gone Person', 'L2', { isActive: false }),
+        su('so-d', 'user-sod', 'znm', 'Deleted SO', 'L2', { deletedAt: new Date('2026-01-01') }),
+        su('su-me', 'user-mgr', 'so-a', 'Me', 'L1'),
+        su('isr-v', 'user-v', 'so-v', 'UnderVacant', 'L1'),
+        su('isr-i', 'user-i', 'so-i', 'UnderInactive', 'L1'),
+        su('isr-d', 'user-d', 'so-d', 'UnderDeleted', 'L1'),
       ];
-      const callerSu = { id: 'su-me', userId: 'user-mgr', reportingToId: 'znm-1', hierarchyLevelId: 'L1', region: 'North' };
-      wire({ caller: callerSu, users, znmLevel: { id: 'LZ' }, kpis: PRIMARY });
-      const res = await service.getLeaderboard(caller, 'znm-1', '2026-06');
-      const t = (n: string) => res.entries.find((e) => e.name === n)!.territory;
-      expect(t('Me')).toBe('North');
-      expect(t('ZoneOnly')).toBe('East'); // blank region → zone
-      expect(t('Nowhere')).toBe('');      // nothing → empty, NOT the ZNM's name
-      expect(res.entries.some((e) => e.territory === 'Sukanta Das')).toBe(false);
+      const callerSu = { id: 'su-me', userId: 'user-mgr', reportingToId: 'so-a', hierarchyLevelId: 'L1', region: 'North' };
+      wire({ caller: callerSu, users, kpis: PRIMARY });
+      const res = await service.getLeaderboard(caller, 'znm', '2026-06');
+      const r = (n: string) => res.entries.find((e) => e.name === n)!.reportsTo;
+      expect(r('Me')).toBe('Ravi Kumar');            // the SO, not the ZNM
+      expect(r('UnderVacant')).toBe('');             // never "(vacant) SO002"
+      expect(r('UnderInactive')).toBe('');
+      expect(r('UnderDeleted')).toBe('Sukanta Das'); // G3: next live manager up
+      expect(res.entries.some((e) => /\(vacant\)/i.test(e.reportsTo))).toBe(false);
+      expect(res.entries.every((e) => !('territory' in e))).toBe(true);
+    });
+
+    it('reportsTo is \'\' for a national head (no manager)', async () => {
+      wire({
+        caller: { id: 'su-head', userId: 'user-mgr', reportingToId: null, hierarchyLevelId: 'L4', region: 'North' },
+        users: [su('su-head', 'user-mgr', null, 'Me', 'L4')],
+        kpis: PRIMARY,
+      });
+      const res = await service.getLeaderboard(caller, undefined, '2026-06');
+      expect(res.entries[0].reportsTo).toBe('');
     });
 
     it('(a) ranks by achievementPct desc; (e) isMe set on the caller', async () => {

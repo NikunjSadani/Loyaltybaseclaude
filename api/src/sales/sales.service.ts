@@ -47,7 +47,7 @@ import { loadGovRegistrationDocs } from '../kyc/gov-registration-scope';
 import { resolveEffectiveKycStatus, type KycSubmissionCandidate } from '../kyc/kyc-eligibility';
 import { outletPayability } from '../points-engine/points-compute-kyc';
 import { govRegAcceptedSubmissionWhere } from '../kyc/gov-registration-uniqueness';
-import { displayablePhone } from '../admin-core/hierarchy-persistence';
+import { displayablePhone, isVacantPlaceholderUser } from '../admin-core/hierarchy-persistence';
 
 /** The re-entry statuses existingKyc is built for (mirrors the RE_ENTRY list in buildOutlets). */
 const GOV_REG_RE_ENTRY_STATUSES: string[] = ['DRAFT', 'REJECTED', 'RE_UPLOAD_REQUIRED', 'RESUBMISSION_REQUIRED', 'RE_KYC_REQUIRED'];
@@ -121,7 +121,9 @@ export interface SalesEntry {
    *  so identically-named peers in a large cohort can't collide on a React key. Not displayed. */
   userId: string;
   name: string;
-  territory: string;
+  /** The rep's DIRECT manager's name (owner 2026-12-16) — "Reports to: <name>". '' = no manager, or the
+   *  position is vacant / inactive → the FE hides the line (never a placeholder name). Replaced `territory`. */
+  reportsTo: string;
   /** null = nothing to score (`status` NO_TARGET / NO_DATA) — rendered neutral, ranked last (round-7 #3). */
   achievementPct: number | null;
   status: LeaderboardStatus;
@@ -2640,7 +2642,8 @@ export class SalesService {
         zone: true,
         isActive: true,
         deletedAt: true,
-        user: { select: { name: true } },
+        // phone + status only to recognise a VACANT position's placeholder login (never displayed).
+        user: { select: { name: true, phone: true, status: true } },
       },
     });
     const everyone = Array.isArray(tenantUsers) ? tenantUsers : [];
@@ -2650,10 +2653,23 @@ export class SalesService {
     const edges = everyone.map((u) => ({ id: u.id, reportingToId: u.reportingToId, deletedAt: u.deletedAt ?? null }));
     const usersById = new Map(everyone.map((u) => [u.id, u]));
 
-    // Territory = the rep's OWN region/zone (real geography), same as My Team (getTeam / member detail).
-    // Owner 2026-12-16: the old proxy (nearest ZNM ancestor's NAME) put a manager's name under the territory
-    // pin — and since tabs became the caller's reporting chain every row in a tab shares that ZNM, so the
-    // whole board read e.g. "Sukanta Das". No region/zone → '' (the FE hides the line; never a person's name).
+    // "Reports to" = the rep's DIRECT manager's name (owner 2026-12-16; replaced the territory line, which showed
+    // the nearest ZNM's name — the same for every row in a tab). A soft-DELETED manager is walked past to the next
+    // live one (G3 — same as the tabs); a VACANT position (placeholder login) or an INACTIVE manager → '' (the FE
+    // hides the line — never "(vacant) CODE"); no manager → ''. Cycle-safe via `seen`.
+    const reportsToName = (startId: string): string => {
+      const seen = new Set<string>();
+      let curId: string | null = usersById.get(startId)?.reportingToId ?? null;
+      while (curId && !seen.has(curId)) {
+        seen.add(curId);
+        const m = usersById.get(curId);
+        if (!m) return '';
+        if (m.deletedAt != null) { curId = m.reportingToId; continue; }
+        if (!m.isActive || isVacantPlaceholderUser(m.user) || /^\(vacant\)/i.test(m.user.name ?? '')) return '';
+        return m.user.name?.trim() ?? '';
+      }
+      return '';
+    };
 
     // ── TABS: the caller's reporting chain, up to MAX_LEADERBOARD_LEVELS managers up. Each tab ranks
     //    the caller's SAME-LEVEL peers within that ancestor's sub-tree. A caller with NO manager
@@ -2841,7 +2857,7 @@ export class SalesService {
     type Computed = {
       userId: string;
       name: string;
-      territory: string;
+      reportsTo: string;
       achievementPct: number | null;
       status: LeaderboardStatus;
       /** Exact ratios — the SORT keys (display stays floored). */
@@ -2859,7 +2875,7 @@ export class SalesService {
       return {
         userId: c.userId,
         name: c.user.name,
-        territory: c.region?.trim() || c.zone?.trim() || '',
+        reportsTo: reportsToName(c.id),
         achievementPct: curr.pct,
         status: curr.status,
         currRatio: curr.ratio,
@@ -2916,7 +2932,7 @@ export class SalesService {
       return {
         userId: c.userId,
         name: c.name,
-        territory: c.territory,
+        reportsTo: c.reportsTo,
         achievementPct: c.achievementPct,
         status: c.status,
         activeOutlets: c.activeOutlets,

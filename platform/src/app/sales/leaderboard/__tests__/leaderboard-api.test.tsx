@@ -20,9 +20,9 @@ import SalesLeaderboardPage from '../page';
 afterEach(() => { vi.unstubAllGlobals(); });
 
 const entries = [
-  { userId: 'u-bravo',   name: 'Bravo Rep',   territory: 'North', achievementPct: 92, activeOutlets: 12, change: 1,  isMe: false },
-  { userId: 'u-anita',   name: 'Anita Rep',   territory: 'West',  achievementPct: 78, activeOutlets: 9,  change: -1, isMe: true  },
-  { userId: 'u-charlie', name: 'Charlie Rep', territory: 'South', achievementPct: 55, activeOutlets: 4,  change: 0,  isMe: false },
+  { userId: 'u-bravo',   name: 'Bravo Rep',   reportsTo: 'Mgr N', achievementPct: 92, activeOutlets: 12, change: 1,  isMe: false },
+  { userId: 'u-anita',   name: 'Anita Rep',   reportsTo: 'Mgr W', achievementPct: 78, activeOutlets: 9,  change: -1, isMe: true  },
+  { userId: 'u-charlie', name: 'Charlie Rep', reportsTo: 'Mgr S', achievementPct: 55, activeOutlets: 4,  change: 0,  isMe: false },
 ];
 
 // Three-tab reporting chain (immediate manager first).
