@@ -80,6 +80,22 @@ export function trimFloatNoise(n: number): number {
   return Number(n.toPrecision(12));
 }
 
+// ─── File month (title row) ───────────────────────────────────────────────────
+
+const MONTH_PREFIX = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+
+/**
+ * The month a file says it is for, from the template's title row ("Credits & Payouts Data — Oct 2026"; en-IN short
+ * months, incl. "Sept"; full names accepted too). 'YYYY-MM', or null when the title has no recognisable month.
+ */
+export function readTemplateMonth(title: unknown): string | null {
+  const m = /Credits\s*&\s*Payouts\s+Data\s*[—–-]\s*([A-Za-z]+)\.?\s+(\d{4})\b/.exec(String(title ?? ''));
+  if (!m) return null;
+  const idx = MONTH_PREFIX.indexOf(m[1].slice(0, 3).toLowerCase());
+  if (idx < 0) return null;
+  return `${m[2]}-${String(idx + 1).padStart(2, '0')}`;
+}
+
 // ─── Parser ───────────────────────────────────────────────────────────────────
 
 export function parseCreditUpload(
@@ -382,6 +398,7 @@ export function parseCreditUpload(
 
   return {
     headerError:   null,
+    fileMonth:     readTemplateMonth(allRows[0]?.[0]),
     rows,
     hasErrors,
     canProceed:    !hasErrors && okCount > 0,

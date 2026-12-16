@@ -17,8 +17,11 @@ import { ROUNDING_COPY, roundedAmountText, roundedRows } from './rounded-amounts
 
 // ─── Contract ────────────────────────────────────────────────────────────────
 
-export type AckCategory = 'SKIPPED' | 'ROUNDED' | 'NOT_APPLIED' | 'BELOW_ZERO' | 'REPEAT_DEDUCTION' | 'OFF_PORTAL_DUPLICATE';
-export const ACK_ORDER: AckCategory[] = ['SKIPPED', 'ROUNDED', 'NOT_APPLIED', 'BELOW_ZERO', 'REPEAT_DEDUCTION', 'OFF_PORTAL_DUPLICATE'];
+export type AckCategory =
+  | 'SKIPPED' | 'ROUNDED' | 'NOT_APPLIED' | 'BELOW_ZERO' | 'REPEAT_DEDUCTION' | 'REPEAT_CREDIT' | 'OFF_PORTAL_DUPLICATE';
+export const ACK_ORDER: AckCategory[] = [
+  'SKIPPED', 'ROUNDED', 'NOT_APPLIED', 'BELOW_ZERO', 'REPEAT_DEDUCTION', 'REPEAT_CREDIT', 'OFF_PORTAL_DUPLICATE',
+];
 
 export interface UploadPreviewOutlet {
   outletCode:         string;
@@ -51,7 +54,38 @@ export interface PriorDeduction {
   givenBack?:  number;
 }
 
+/** REPEAT_CREDIT (2026-12-16): a credit / payout of the same outlet + field + month in ANOTHER batch (confirmed or pending). */
+export interface PriorCredit {
+  outletCode: string;
+  fieldId:    string;
+  fieldName:  string;
+  batchId:    string;
+  batchCode:  string;
+  status:     string;
+  awardType:  string;
+  /** As stored: whole points, or PAISE for a PAYOUT. */
+  amount:     number;
+}
+
+/** Owner 2026-12-16: the outlet already has this month's live SERVICE invoice — the batch is refused (no tick overrides). */
+export interface InvoiceConflict {
+  outletCode: string;
+  invoiceNumber: string;
+  /** Why the existing invoice blocks (owner 2026-12-16 re-payment exception — see api invoice-conflict.ts). */
+  reason?: 'ACTIVE' | 'FAILED' | 'AMOUNT';
+}
+
+const CONFLICT_REASON: Record<NonNullable<InvoiceConflict['reason']>, string> = {
+  ACTIVE: 'a payout on it is pending or paid',
+  FAILED: 'its payout failed and is re-banked in the next payout file — cancel it first to re-upload',
+  AMOUNT: 'the re-paid amount differs from the invoice',
+};
+
 export interface UploadPreviewData {
+  /** Absent on an older server → no repeat-credit list (the confirm still enforces it). */
+  priorCredits?:     PriorCredit[];
+  /** Absent on an older server → none (the confirm still refuses). */
+  invoiceConflicts?: InvoiceConflict[];
   deductionsEnabled: boolean;
   /**
    * The categories THIS client must acknowledge (decided by the server in one place). A present category outside the
@@ -69,15 +103,34 @@ export type UploadPreviewState =
 
 const isOkPointsRow = (r: CreditUploadRow) => r.status === 'OK' && r.awardType === 'POINTS';
 
-/** The request body, or null when the file has no OK POINTS rows (a PAYOUT-only file needs no preview). */
-export function previewRequestBody(rows: CreditUploadRow[], period: string):
-  { outletCodes: string[]; period: string; lines: { outletCode: string; fieldId: string }[] } | null {
+type Line = { outletCode: string; fieldId: string };
+const lineOf = (r: CreditUploadRow): Line => ({ outletCode: r.outletId, fieldId: r.fieldId });
+
+/**
+ * The request body, or null when the file has no OK POINTS rows and no OK payout rows (nothing to check).
+ *   outletCodes  — POINTS outlets (wallet check)
+ *   lines        — deduction rows (repeat-deduction check)
+ *   creditLines  — every credit / payout row (amount > 0): the repeat-credit check (2026-12-16)
+ *   payoutLines  — payout rows (amount > 0): the "already invoiced this month" check (2026-12-16)
+ */
+export function previewRequestBody(rows: CreditUploadRow[], period: string, excludeBatchId?: string | null):
+  {
+    outletCodes: string[]; period: string; lines: Line[]; creditLines: Line[];
+    payoutLines: (Line & { amountPaise: number })[]; excludeBatchId?: string;
+  } | null {
   const pts = rows.filter(isOkPointsRow);
-  if (pts.length === 0) return null;
+  const credits = rows.filter((r) => r.status === 'OK' && r.amount > 0);
+  const payouts = credits.filter((r) => r.awardType === 'PAYOUT');
+  if (pts.length === 0 && payouts.length === 0) return null;
   return {
     outletCodes: [...new Set(pts.map((r) => r.outletId))],
     period,
-    lines: rows.filter(isDeductionRow).map((r) => ({ outletCode: r.outletId, fieldId: r.fieldId })),
+    lines: rows.filter(isDeductionRow).map(lineOf),
+    creditLines: credits.map(lineOf),
+    // amountPaise: a same-amount re-payment of a cancelled / reversed payout may link to its invoice (owner 2026-12-16).
+    payoutLines: payouts.map((r) => ({ ...lineOf(r), amountPaise: r.amount })),
+    // A re-check after this preview SAVED its batch: that batch is never its own repeat (money audit 2026-12-16).
+    ...(excludeBatchId ? { excludeBatchId } : {}),
   };
 }
 
@@ -211,7 +264,13 @@ export interface CategoryInfo {
  * Every PRESENT category, in a fixed order. Preview-based ones only once the preview answered. `required` comes from
  * the server's ackCategories; without a preview answer (a PAYOUT-only file needs none) every category is required.
  */
-export function presentCategories(pr: CreditParseResult, preview: UploadPreviewData | null): CategoryInfo[] {
+export function presentCategories(
+  pr: CreditParseResult,
+  preview: UploadPreviewData | null,
+  monthText = 'this month',
+  /** The batch this preview already saved — never listed as its own repeat. */
+  savedBatchId: string | null = null,
+): CategoryInfo[] {
   const ack = new Set<AckCategory>(preview ? preview.ackCategories : ACK_ORDER);
   const out: CategoryInfo[] = [];
   const push = (c: Omit<CategoryInfo, 'required'>) => out.push({ ...c, required: ack.has(c.category) });
@@ -276,6 +335,47 @@ export function presentCategories(pr: CreditParseResult, preview: UploadPreviewD
       })),
     });
   }
+  const repeatCredits = repeatCreditRows(pr.rows, preview, savedBatchId);
+  if (repeatCredits.length > 0) {
+    const rowsRepeated = new Set(repeatCredits.map((x) => `${x.row.outletId}|${x.row.fieldId}`)).size;
+    push({
+      category: 'REPEAT_CREDIT', count: rowsRepeated,
+      title: `${plural(rowsRepeated, 'row was', 'rows were')} already credited or paid for ${monthText} — check this isn't a repeat`,
+      description: `These outlets were already credited for the same field in ${monthText} in another batch. Confirming credits them again.`,
+      label: `I understand ${plural(rowsRepeated, 'row', 'rows')} may credit or pay ${monthText} a second time`,
+      items: repeatCredits.map(({ row, prior }) => ({
+        key: `${prior.outletCode}|${prior.fieldId}|${prior.batchId}|${String(prior.amount)}`,
+        text: `${rowRef(row)} · ${creditAmountText(row.awardType, row.amount)}`,
+        detail: `Already ${prior.awardType === 'PAYOUT' ? 'paid' : 'credited'} ${creditAmountText(prior.awardType, prior.amount)} in batch ${prior.batchCode}${prior.status === 'PENDING_CONFIRM' ? ' (saved, not yet confirmed)' : ''}.`,
+      })),
+    });
+  }
+  return out;
+}
+
+/** "150 pts" / "₹250" (PAYOUT amounts are stored in paise). */
+const creditAmountText = (awardType: string, amount: number) =>
+  awardType === 'PAYOUT' ? `₹${n(amount / 100)}` : `${n(amount)} pts`;
+
+export interface RepeatCreditRow { row: CreditUploadRow; prior: PriorCredit }
+
+/** Credit / payout rows whose outlet + field already has a credit for this month in another batch (server filters period). */
+export function repeatCreditRows(rows: CreditUploadRow[], d: UploadPreviewData, excludeBatchId?: string | null): RepeatCreditRow[] {
+  // Belt and braces: never this preview's own saved batch (the server excludes it too).
+  const prior = (d.priorCredits ?? []).filter((p) => !excludeBatchId || p.batchId !== excludeBatchId);
+  if (prior.length === 0) return [];
+  const out: RepeatCreditRow[] = [];
+  // One entry per ack KEY — the server keys items the same way and de-duplicates them (money audit 2026-12-16).
+  const seen = new Set<string>();
+  for (const r of rows.filter((x) => x.status === 'OK' && x.amount > 0)) {
+    for (const p of prior) {
+      if (p.outletCode !== r.outletId || p.fieldId !== r.fieldId) continue;
+      const key = `${p.outletCode}|${p.fieldId}|${p.batchId}|${String(p.amount)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ row: r, prior: p });
+    }
+  }
   return out;
 }
 
@@ -285,6 +385,7 @@ const SERVER_ONLY_TEXT: Record<AckCategory, string> = {
   NOT_APPLIED:      "some rows won't be applied (outlet not found or not linked)",
   BELOW_ZERO:       'some wallets will go below zero',
   REPEAT_DEDUCTION: 'some deductions may be a repeat',
+  REPEAT_CREDIT:    'some rows were already credited or paid for this month in another batch',
   // Off-portal payments register: server-only (the screen has no copy of the register) — listed from `details.items`.
   OFF_PORTAL_DUPLICATE: 'some payouts may already have been paid outside the portal (off-portal payments register)',
 };
@@ -398,6 +499,37 @@ export function NotReadyPanel({ outlets }: { outlets: UploadPreviewOutlet[] }) {
         ))}
         {outlets.length > PANEL_LIMIT && (
           <p className="px-4 py-2 text-xs text-red-700">…and {outlets.length - PANEL_LIMIT} more — see the downloaded report.</p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Owner 2026-12-16: outlets whose invoiceable payout would land on a month that already has their live SERVICE invoice.
+ * Red, no tick overrides it — the server refuses the WHOLE batch until these rows are removed.
+ */
+export function InvoiceConflictPanel({ conflicts, monthText }: { conflicts: InvoiceConflict[]; monthText: string }) {
+  if (conflicts.length === 0) return null;
+  return (
+    <div role="alert" className="bg-white rounded-xl border border-red-200 overflow-hidden" data-testid="credits-invoice-conflicts">
+      <div className="px-4 py-3 bg-red-50 border-b border-red-100">
+        <p className="text-xs font-semibold text-red-800 flex items-center gap-2">
+          <XCircle className="w-3.5 h-3.5" aria-hidden="true" />
+          {conflicts.length === 1 ? 'This outlet already has' : `These ${n(conflicts.length)} outlets already have`}{' '}
+          {/^[AEIOU]/.test(monthText) ? 'an' : 'a'} {monthText} invoice;
+          a second batch for that month can&apos;t be invoiced. Remove these rows or contact Gifsy.
+        </p>
+      </div>
+      <div className="divide-y divide-gray-100 max-h-52 overflow-y-auto">
+        {conflicts.slice(0, PANEL_LIMIT).map((c) => (
+          <p key={c.outletCode} className="px-4 py-2.5 text-xs text-red-700" data-testid="credits-invoice-conflict">
+            <span className="font-medium">{c.outletCode}</span> · invoice {c.invoiceNumber}
+            {c.reason ? ` — ${CONFLICT_REASON[c.reason]}` : ''}
+          </p>
+        ))}
+        {conflicts.length > PANEL_LIMIT && (
+          <p className="px-4 py-2 text-xs text-red-700">…and {conflicts.length - PANEL_LIMIT} more — see the downloaded report.</p>
         )}
       </div>
     </div>

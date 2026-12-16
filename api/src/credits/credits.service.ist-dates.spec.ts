@@ -64,4 +64,35 @@ describe('CreditsService — IST cutoff window + period key (FIX 2)', () => {
       ).not.toThrow();
     });
   });
+
+  // Upload-page period picker (2026-12-16): an OLDER month (2 months back) follows the same rule as last month.
+  describe('assertWithinUploadWindow — older month (period picker)', () => {
+    it('accepts a two-months-back period while the IST day ≤ cutoff (16 Dec, cutoff 28 → Oct 2026 OK)', () => {
+      jest.useFakeTimers().setSystemTime(new Date('2026-12-16T06:00:00.000Z'));
+      expect(() => (service as any).assertWithinUploadWindow('2026-10', 28)).not.toThrow();
+    });
+
+    it('manual uploads: at most 3 months back (16 Dec → Sep OK, Aug refused with a clear message); engine batches uncapped', () => {
+      jest.useFakeTimers().setSystemTime(new Date('2026-12-16T06:00:00.000Z'));
+      expect(() => (service as any).assertWithinUploadWindow('2026-09', 28, { capMonthsBack: true })).not.toThrow();
+      expect(() => (service as any).assertWithinUploadWindow('2026-08', 28, { capMonthsBack: true })).toThrow(
+        'Credits can only be uploaded for the last 3 months (2026-09 onwards) — 2026-08 is 4 months back. Nothing was created or credited.',
+      );
+      expect(() => (service as any).assertWithinUploadWindow('2026-08', 28)).not.toThrow();
+      expect(() => (service as any).assertWithinUploadWindow('2026-12', 28, { capMonthsBack: true })).not.toThrow();
+    });
+
+    it('the cap counts IST months across a year boundary (10 Jan 2027 → Oct 2026 OK, Sep 2026 refused)', () => {
+      jest.useFakeTimers().setSystemTime(new Date('2027-01-10T06:00:00.000Z'));
+      expect(() => (service as any).assertWithinUploadWindow('2026-10', 28, { capMonthsBack: true })).not.toThrow();
+      expect(() => (service as any).assertWithinUploadWindow('2026-09', 28, { capMonthsBack: true })).toThrow(/last 3 months \(2026-10 onwards\)/);
+    });
+
+    it('refuses the same older period once the IST day is past the cutoff (29 Dec, cutoff 28)', () => {
+      jest.useFakeTimers().setSystemTime(new Date('2026-12-29T06:00:00.000Z'));
+      expect(() => (service as any).assertWithinUploadWindow('2026-10', 28)).toThrow(
+        /upload window for prior-month period 2026-10 closed on day 28/,
+      );
+    });
+  });
 });

@@ -200,6 +200,24 @@ rows, a wallet not prepared, deductions switched off, the preview check failed /
 confirm body carries `{ acknowledged, skippedRows }`; the server re-derives ROUNDED, NOT_APPLIED, BELOW_ZERO and
 REPEAT_DEDUCTION and refuses (400, `missingAcknowledgements`) any not ticked; SKIPPED rows never reach the server, so they
 are recorded as reported. Programmatic batches (points engine, `sourceKind` set) have their own preview and are exempt.
+
+*(2026-12-16, period picker on the upload page — all tenants.)* New category **REPEAT_CREDIT**: a credit / payout row
+(amount > 0) whose outlet + field + period already has a credit in ANOTHER batch of the client (confirmed, partially
+reversed or still pending; manual or engine) — key `${outletCode}|${fieldId}|${priorBatchId}|${prior amount}`; the preview
+returns `priorCredits` (request `creditLines`) so the box shows before saving. New **hard block** (no tick): an
+invoiceable payout (VISIBILITY field, frozen 194C) for an outlet that already has the month's LIVE SERVICE invoice —
+owner decision: block second batches, never re-link to the old invoice (the old re-link left the invoice's amounts
+stale). Preview `invoiceConflicts` (request `payoutLines`), createBatch and confirm (under the invoice-month lock) all
+refuse (409, `details.invoiceConflicts`); `generateForBatch` refuses too. **Re-payment exception (owner 2026-12-16):**
+when every payout entry on that invoice is CANCELLED or REVERSED and, per field re-paid, the new amount equals what the
+invoice covered, the batch is allowed and its entries LINK to that invoice (`api/src/invoices/invoice-conflict.ts`,
+`REPAYABLE_ENTRY_STATUSES`). FAILED entries still block (reason FAILED): GLM-2 re-banks every FAILED entry in the next
+payout file, so a re-upload would pay twice — cancel the failed payout first. A re-check after save sends
+`excludeBatchId` (the saved batch is never its own repeat); REPEAT_CREDIT keys are de-duplicated and the confirm compares
+ack keys as sets. The preview now
+also runs for PAYOUT-only files. The page also checks the file's own month (template title row) against the picked
+period (mismatch = hard block; no month = explicit "I confirm this file is for <Month>" tick), and the server caps
+manual uploads at 3 months back (`MAX_UPLOAD_MONTHS_BACK`, engine batches exempt).
 The confirm writes one `CREDIT_BATCH_CONFIRM` audit row (same transaction): acknowledged, required counts, reported
 skipped rows, every row NOT applied with its reason. Payout Status reads it back (`getBatch.notApplied`,
 `acknowledged`) and lists "Not applied (N)" + a report sheet.

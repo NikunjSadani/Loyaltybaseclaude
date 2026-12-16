@@ -23,6 +23,8 @@ import { vi, describe, it, expect, beforeEach } from 'vitest';
 import * as XLSX from 'xlsx';
 import type { CreditField } from '@/types';
 import type { TemplateOutlet } from '@/lib/credits-payouts-template';
+import { templateTitle } from '@/lib/credits-payouts-template';
+import { previousMonth } from '@/lib/credits-upload-period';
 
 vi.setConfig({ testTimeout: 30_000 });
 
@@ -54,9 +56,8 @@ import CreditsPayoutsUploadPage from '../page';
 
 /** The page uploads for the PREVIOUS calendar month — computed relative to now, never hardcoded. */
 function expectedPeriod(): string {
-  const now = new Date();
-  const prev = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-  return `${prev.getFullYear()}-${String(prev.getMonth() + 1).padStart(2, '0')}`;
+  // The page defaults to last month in IST (the server's clock) — the same helper, never a hardcoded month.
+  return previousMonth();
 }
 
 const FIELDS: CreditField[] = ['Target Achievement', 'Display Bonus'].map((name, i) => ({
@@ -72,7 +73,7 @@ const OUTLETS: TemplateOutlet[] = [
 function makeFile(rows: (string | number)[][]): File {
   const headers = ['Outlet ID', 'Outlet Name', ...FIELDS.map((f) => f.name), ...FIELDS.map((f) => `${f.name} Narration`)];
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['Credits'], headers, ...rows]), 'Upload');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([[templateTitle(expectedPeriod())], headers, ...rows]), 'Upload');
   const buf = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
   const file = new File([buf], 'c.xlsx');
   Object.defineProperty(file, 'arrayBuffer', { value: async () => buf });
@@ -140,7 +141,7 @@ async function upload(file: File) {
   return utils;
 }
 
-const confirmBtn = () => screen.getByRole('button', { name: /Confirm & Credit/ });
+const confirmBtn = () => screen.getByRole('button', { name: /^Confirm (& Credit )?for / });
 /** Wait for the preview answer (the below-zero etc. blocks appear), then tick every box. */
 async function tickAll(expected: number) {
   await waitFor(() => expect(screen.queryByText('Checking wallet balances…')).toBeNull());
@@ -174,6 +175,8 @@ describe('UND — upload with deductions + Before you confirm', () => {
     expect(JSON.parse(previewBodies[0])).toEqual({
       outletCodes: ['BJ1', 'BJ2'], period: expectedPeriod(),
       lines: [{ outletCode: 'BJ1', fieldId: 'f1' }, { outletCode: 'BJ2', fieldId: 'f1' }],
+      // 2026-12-16: the credit rows (repeat-credit check) + payout rows (already-invoiced check).
+      creditLines: [{ outletCode: 'BJ1', fieldId: 'f0' }], payoutLines: [],
     });
 
     // Three categories present: SKIPPED, ROUNDED, BELOW_ZERO → disabled until each is ticked.
@@ -245,7 +248,7 @@ describe('UND — upload with deductions + Before you confirm', () => {
     expect(screen.queryByText('Total credited')).toBeNull();
     expect(screen.queryByTestId('credits-deductions-panel')).toBeNull();
     expect(screen.queryByTestId('credits-ok-split')).toBeNull();
-    expect(screen.queryByRole('button', { name: /Confirm & Credit/ })).toBeNull(); // errors → fix and re-upload
+    expect(screen.queryByRole('button', { name: /^Confirm (& Credit )?for / })).toBeNull(); // errors → fix and re-upload
   });
 
   it('UND5: a clean credit-only file → preview asked, no section, confirms with acknowledged []', async () => {
@@ -255,7 +258,10 @@ describe('UND — upload with deductions + Before you confirm', () => {
     await waitFor(() => expect(confirmBtn()).toBeEnabled());
     expect(screen.queryByTestId('before-you-confirm')).toBeNull();
     expect(screen.queryByTestId('credits-confirm-blocked')).toBeNull();
-    expect(JSON.parse(previewBodies[0])).toEqual({ outletCodes: ['BJ1'], period: expectedPeriod(), lines: [] });
+    expect(JSON.parse(previewBodies[0])).toEqual({
+      outletCodes: ['BJ1'], period: expectedPeriod(), lines: [],
+      creditLines: [{ outletCode: 'BJ1', fieldId: 'f0' }, { outletCode: 'BJ1', fieldId: 'f1' }], payoutLines: [],
+    });
     fireEvent.click(confirmBtn());
     await screen.findByText('Credits confirmed successfully');
     expect(JSON.parse(confirmBodies[0])).toEqual({ acknowledged: [], ackItems: {}, skippedRows: 0 });
@@ -335,7 +341,7 @@ describe('UND — upload with deductions + Before you confirm', () => {
     expect(previewBodies).toHaveLength(2);
     const retry = screen.getByRole('button', { name: 'Retry confirm for CB-1' });
     expect(retry).toBeDisabled();
-    expect(screen.queryByRole('button', { name: /Confirm & Credit/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Confirm (& Credit )?for / })).toBeNull();
 
     fireEvent.click(screen.getByLabelText('I understand 1 wallet will go below zero'));
     await waitFor(() => expect(retry).toBeEnabled());
