@@ -64,4 +64,19 @@ describe('CreditsService — IST cutoff window + period key (FIX 2)', () => {
       ).not.toThrow();
     });
   });
+
+  // Upload-page period picker (2026-12-16): an OLDER month (2 months back) follows the same rule as last month.
+  describe('assertWithinUploadWindow — older month (period picker)', () => {
+    it('accepts a two-months-back period while the IST day ≤ cutoff (16 Dec, cutoff 28 → Oct 2026 OK)', () => {
+      jest.useFakeTimers().setSystemTime(new Date('2026-12-16T06:00:00.000Z'));
+      expect(() => (service as any).assertWithinUploadWindow('2026-10', 28)).not.toThrow();
+    });
+
+    it('refuses the same older period once the IST day is past the cutoff (29 Dec, cutoff 28)', () => {
+      jest.useFakeTimers().setSystemTime(new Date('2026-12-29T06:00:00.000Z'));
+      expect(() => (service as any).assertWithinUploadWindow('2026-10', 28)).toThrow(
+        /upload window for prior-month period 2026-10 closed on day 28/,
+      );
+    });
+  });
 });

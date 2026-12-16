@@ -1829,8 +1829,9 @@ export class CreditsService {
    * `new Date().getDate() <= cutoffDay`. A batch for a PRIOR month (period strictly
    * before the current month, `YYYY-MM` string compare) may only be created/confirmed
    * while today's day-of-month is on/before `monthCutoffDay`. Current/future-month
-   * batches are unaffected (the FE only ever uploads the previous month, so the prior-
-   * month case is the one the window guards). Both the current-month key AND the
+   * batches are unaffected (the FE upload page offers only PRIOR months — last month by default, up to
+   * 3 back while the window is open, see platform lib/credits-upload-period.ts — so the prior-month
+   * case is the one the window guards; ANY prior month, not just last month, is gated). Both the current-month key AND the
    * day-of-month are read in IST wall-clock (see istParts) so a UTC server does not
    * hold the window open through the 00:00–05:30 IST tail of the cutoff day.
    */

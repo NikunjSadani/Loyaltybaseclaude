@@ -162,7 +162,9 @@ Also deferred from the same audit: the credit-upload-window FE check
 (`admin/credits-payouts/upload/page.tsx:46` `isUploadWindowOpen`) blocks any-period-after-cutoff
 while the backend (`credits.service.ts:77`) blocks only prior-month. Cosmetic today (the page only
 uploads the previous month, and the BACKEND enforces correctly); make the FE check period-aware if
-the period selector ever allows the current month.
+the period selector ever allows the current month. *(2026-12-16: the upload page now has a period
+picker — last month default + up to 3 months back while the window is open, PRIOR months only
+(`platform/src/lib/credits-upload-period.ts`) — so the FE check still matches the backend.)*
 
 ---
 

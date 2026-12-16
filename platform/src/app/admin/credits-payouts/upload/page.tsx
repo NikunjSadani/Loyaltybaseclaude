@@ -20,6 +20,7 @@ import { parseCreditUpload }      from '@/lib/credits-payouts-parser';
 import { getGifsySettings }       from '@/lib/gifsy-settings';
 import { jsonToSheetSafe }        from '@/lib/xlsx-safe';
 import { downloadBlob }           from '@/lib/download';
+import { isUploadWindowOpen, monthLabel, uploadablePeriods } from '@/lib/credits-upload-period';
 import { DeductionsPanel }        from './_components/deductions-panel';
 import { InvoiceGstFlags, readInvoiceGstFlags, type InvoiceGstFlag } from '@/components/admin/invoice-gst-flags';
 import {
@@ -43,25 +44,9 @@ import type { TemplateOutlet } from '@/lib/credits-payouts-template';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-function getPreviousMonth(): string {
-  const now = new Date();
-  const y   = now.getMonth() === 0 ? now.getFullYear() - 1 : now.getFullYear();
-  const m   = now.getMonth() === 0 ? 12 : now.getMonth();
-  return `${y}-${String(m).padStart(2, '0')}`;
-}
-
-function monthLabel(yyyyMm: string): string {
-  const [y, m] = yyyyMm.split('-').map(Number);
-  return new Date(y, m - 1, 1).toLocaleDateString('en-IN', { month: 'long', year: 'numeric' });
-}
-
 function downloadBuffer(buf: ArrayBuffer, fileName: string) {
   const blob = new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
   downloadBlob(blob, fileName);
-}
-
-function isUploadWindowOpen(cutoffDay: number): boolean {
-  return new Date().getDate() <= cutoffDay;
 }
 
 /**
@@ -262,13 +247,19 @@ export default function CreditsPayoutsUploadPage() {
   const negativeDeductions = settings.creditUploadNegativeDeductions === true;
 
   const [step,        setStep]        = useState<Step>('template');
-  const [period]                      = useState(getPreviousMonth());
+  // Period picker (owner 2026-12-16): last month by default; earlier months the server still accepts (see
+  // credits-upload-period). Fixed once a file is loaded — a parsed file / saved batch belongs to one month.
+  const [periodOptions]               = useState(() => uploadablePeriods(cp.monthCutoffDay));
+  const [period,      setPeriod]      = useState(periodOptions[0]);
+  const isOlderPeriod                 = period !== periodOptions[0];
   const [fields,      setFields]      = useState<CreditField[]>([]);
   const [outlets,     setOutlets]     = useState<TemplateOutlet[]>([]);
   const [fileName,    setFileName]    = useState('');
   const [dragging,    setDragging]    = useState(false);
   const [parsing,     setParsing]     = useState(false);
   const [parseResult, setParseResult] = useState<CreditParseResult | null>(null);
+  /** The month can't change once a file is loaded (its preview / saved batch belong to that month) — Upload Again frees it. */
+  const periodLocked = step === 'preview' || step === 'done' || parsing || !!parseResult;
   const [confirming,  setConfirming]  = useState(false);
   const [saved,       setSaved]       = useState(false);
   const [savedBatch,  setSavedBatch]  = useState<SavedBatch | null>(null);
@@ -756,9 +747,44 @@ export default function CreditsPayoutsUploadPage() {
         <Coins className="w-5 h-5 text-[var(--brand-primary)]" />
         <div>
           <h2 className="text-lg font-bold text-gray-900">Upload Credits & Payouts</h2>
-          <p className="text-xs text-gray-500">Period: <strong>{monthLabel(period)}</strong></p>
+          {periodOptions.length > 1 && !periodLocked ? (
+            <label className="text-xs text-gray-500 flex items-center gap-2 mt-0.5">
+              Period:
+              <select
+                value={period}
+                onChange={(e) => setPeriod(e.target.value)}
+                data-testid="credits-period-select"
+                className="text-xs font-semibold text-gray-900 border border-gray-300 rounded-md px-2 py-1 bg-white"
+              >
+                {periodOptions.map((p, i) => (
+                  <option key={p} value={p}>{monthLabel(p)}{i === 0 ? ' (last month)' : ''}</option>
+                ))}
+              </select>
+            </label>
+          ) : (
+            <p className="text-xs text-gray-500">
+              Period: <strong data-testid="credits-period-label">{monthLabel(period)}</strong>
+              {periodLocked && periodOptions.length > 1 && (
+                <span className="text-gray-400"> · to change the month, use Upload Again</span>
+              )}
+            </p>
+          )}
         </div>
       </div>
+
+      {isOlderPeriod && (
+        <div
+          role="status"
+          data-testid="credits-older-period"
+          className="flex items-start gap-3 bg-amber-50 border border-amber-300 rounded-xl px-4 py-3"
+        >
+          <AlertTriangle className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" aria-hidden="true" />
+          <p className="text-sm text-amber-900">
+            You&apos;re uploading credits for <strong>{monthLabel(period)}</strong> — not last month. Credits,
+            statements, invoices and TDS will be recorded for <strong>{monthLabel(period)}</strong>.
+          </p>
+        </div>
+      )}
 
       {!uploadWindowOpen && (
         <div className="flex items-start gap-3 bg-amber-50 border border-amber-200 rounded-xl px-4 py-3">
@@ -978,7 +1004,7 @@ export default function CreditsPayoutsUploadPage() {
                 className="flex items-center gap-2 px-4 py-2.5 bg-[var(--brand-primary)] text-white rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <CheckCircle className="w-4 h-4" />
-                {confirming ? 'Saving…' : 'Confirm & Credit'}
+                {confirming ? 'Saving…' : `Confirm & Credit for ${monthLabel(period)}`}
               </button>
             )}
             {/* A batch is already saved: only its confirm may be retried — never a second batch. */}
@@ -1037,6 +1063,7 @@ export default function CreditsPayoutsUploadPage() {
             </p>
             <p className="text-xs text-gray-500 mt-1">
               Batch: <code className="font-mono bg-gray-100 px-1 rounded">{savedBatch.batchCode}</code>
+              {' · '}recorded for <strong>{monthLabel(period)}</strong>
             </p>
             {/* Show what was ACTUALLY credited (from the confirm response), not just the uploaded totals. */}
             <p className="text-xs text-gray-500">
