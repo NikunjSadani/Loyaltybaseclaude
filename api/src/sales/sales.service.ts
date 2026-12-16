@@ -3425,7 +3425,11 @@ export class SalesService {
           const existingKyc =
             partner && isReEntry
               ? {
-                  partnerName: partner.businessName,
+                  // The OWNER name — the SAME column the re-KYC lock pins partnerName to (KycService.create:
+                  // partnerName ← ChannelPartner.ownerName) and onFileTextIssues judges below. Prefilling
+                  // businessName showed one value while the server silently kept another (imported partners
+                  // can differ; a KYC'd partner writes both from the same input). businessName = legacy fallback.
+                  partnerName: partner.ownerName?.trim() ? partner.ownerName : partner.businessName,
                   // The OWNER phone (partner) first: for a non-flagged mobile the re-KYC lock pins the
                   // submission to partner.phone and the consent OTP must go to that same number
                   // (kyc.service sendConsentOtp binds to it) — prefilling outlet.phone would lock the
@@ -3471,6 +3475,8 @@ export class SalesService {
                     ? {
                         onFileTextIssues: reKycTextIssues(outlet.reKycFlags as ReKycFlags, {
                           partnerName: partner.ownerName,
+                          // Pinned to ChannelPartner.phone — reported MISSING only when empty (never format-judged).
+                          mobile: partner.phone,
                           address: outlet.addressLine1,
                           city: outlet.city,
                           state: outlet.state,

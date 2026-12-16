@@ -168,7 +168,7 @@ describe('lib/rekyc-fields — nothing-on-file + Option A + payment group', () =
   it('required text: server-judged issues only (never re-judged here); mobile / GST never', () => {
     expect(isWizardFieldEditable(BANK_FLAGS, 'pincode', onFile)).toBe(true);
     expect(isWizardFieldEditable(BANK_FLAGS, 'city', onFile)).toBe(false); // valid on file per the server
-    expect(isWizardFieldEditable(BANK_FLAGS, 'mobile', onFile)).toBe(false); // the server never reports mobile
+    expect(isWizardFieldEditable(BANK_FLAGS, 'mobile', onFile)).toBe(false); // mobile not reported (server reports it only when EMPTY on file)
   });
   it('unknown on-file (older server) → strict lock; flagged → editable; no flags → everything editable', () => {
     expect(isWizardFieldEditable(BANK_FLAGS, 'ownerPhoto', { docTypes: null })).toBe(false);

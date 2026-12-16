@@ -321,6 +321,7 @@ export function reKycNotOnFileFromHistory(
 /** Rep-facing names of the re-KYC "nothing on file" text fields (stale-list refusal). */
 const REKYC_TEXT_LABELS: Record<string, string> = {
   partnerName: 'Owner / contact name',
+  mobile: 'Mobile number',
   address: 'Street address',
   city: 'City',
   state: 'State',

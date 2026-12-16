@@ -951,9 +951,17 @@ export default function NewKYCPage() {
     if (wizardKey === 'cheque') return isRailReachable('bank', railCtx);
     return true;
   };
+  /** The field-level re-KYC lock applies ONLY when something is ON FILE for this outlet — i.e. the server sent
+   *  `existingKyc` (it does whenever the outlet has a partner and re-entry is actionable). Mirrors the server, which
+   *  pins / waives unflagged fields only when `outlet.partnerId` is set (KycService.create reKycActive /
+   *  applyReKycTextLock). An outlet flagged BEFORE it was ever KYC'd (e.g. a bulk Re-KYC flag upload on a
+   *  never-KYC'd outlet) has nothing to pin: locking its unflagged fields left them BLANK + LOCKED + REQUIRED
+   *  (owner name / mobile) and the rep could not continue (staging 2026-12-16, ZZDEMO05). Such an outlet is a
+   *  first KYC: every field is editable. */
+  const reKycFieldLockApplies = !!selectedOutlet?.existingKyc;
   /** THE editability rule for a mapped field / document slot (flagged, blanket / first-time, or nothing on file). */
   const isSlotEditable = (wizardKey: string): boolean =>
-    isWizardFieldEditable(selectedOutlet?.reKycFlags, wizardKey) || isMissingOnFile(wizardKey);
+    !reKycFieldLockApplies || isWizardFieldEditable(selectedOutlet?.reKycFlags, wizardKey) || isMissingOnFile(wizardKey);
   const isFieldLocked = (wizardKey: string) => isSubmitted || !isSlotEditable(wizardKey);
   /** A LOCKED document slot whose document IS on file (server list): the server carries it forward, so the step
    *  gates never demand it here — even when its preview could not be loaded (pending:// / foreign / too large /
@@ -3147,10 +3155,17 @@ export default function NewKYCPage() {
                     .filter((l) => !(govRegNonGst && l === REKYC_FIELDS.gstNumber.label))
                     .join(', ')}.
                 </p>
-                <p className="text-xs text-amber-700 mt-0.5">
-                  Every other field is pre-filled and locked for reference —{' '}
-                  <span className="font-semibold">only the fields highlighted in amber are editable.</span>
-                </p>
+                {reKycFieldLockApplies ? (
+                  <p className="text-xs text-amber-700 mt-0.5">
+                    Every other field is pre-filled and locked for reference —{' '}
+                    <span className="font-semibold">only the fields highlighted in amber are editable.</span>
+                  </p>
+                ) : (
+                  <p className="text-xs text-amber-700 mt-0.5" data-testid="rekyc-nothing-on-file-banner">
+                    No KYC is on file for this outlet yet —{' '}
+                    <span className="font-semibold">fill in every field.</span>
+                  </p>
+                )}
               </>
             ) : (
               <>
