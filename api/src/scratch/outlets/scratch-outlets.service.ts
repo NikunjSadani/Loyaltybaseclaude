@@ -30,7 +30,7 @@ import { hidesTierFor, TIER_HIDDEN_ROLE } from '../tier-visibility';
 import type { JwtPayload } from '../../common/decorators/current-user.decorator';
 import { REPORTS_CLIENT_ID } from '../../common/report-recipients';
 import { SCRATCH_ASSUME_FIRST_MESSAGE } from '../scratch-feature.guard';
-import { SCRATCH_STAFF_ROLES, staffPhoneVariants } from '../redeem/redeem.rules';
+import { SCRATCH_STAFF_ROLES, scratchFreeOutletNameOn, staffPhoneVariants } from '../redeem/redeem.rules';
 import { loadSalesHierarchy } from '../../sales/sales-hierarchy.loader';
 import { descendantSalesUserIds } from '../../sales/sales-hierarchy-access.helper';
 import {
@@ -45,7 +45,7 @@ import {
 import { newBlankIdOutletKey, outletKeysFor, possibleDuplicates } from './outlet-mapping';
 import { fillOutletKeys } from './outlet-keys';
 import { NO_ID_TWIN_UPLOAD_WARNING, scratchOneRedemptionPerOutletOn } from '../redeem/one-redemption-per-outlet';
-import { coversWholeTenant, isBlankIdOutlet, mayRedeemOutlet, OUTLET_MAPPED_TO_ANOTHER_ISR_MESSAGE, outletMappingEnabled, outletTextKey } from './outlet-mapping';
+import { coversWholeTenant, isBlankIdOutlet, mayRedeemOutlet, OUTLET_MAPPED_TO_ANOTHER_ISR_MESSAGE, outletMappingEnabled, outletMappingEnabledFrom, outletNameKey, outletTextKey, EXACT_NAME_KEY_PREFIX } from './outlet-mapping';
 import {
   buildScratchOutletTemplate,
   checkOutletIdFormat,
@@ -234,6 +234,19 @@ export class ScratchOutletsService {
   }
 
   /**
+   * The upload's switches from ONE uncached features read: "Outlet beats + ISR mapping" and "Outlet name is free text"
+   * (owner 2026-12-16, Pladis — redeem.rules.ts). Fails closed: on a DB error both read as OFF (the strict name rule).
+   */
+  private async uploadSwitchesOf(clientId: string): Promise<{ mapping: boolean; freeName: boolean }> {
+    try {
+      const features = (await this.prisma.client.findUnique({ where: { id: clientId }, select: { features: true } }))?.features;
+      return { mapping: outletMappingEnabledFrom(features), freeName: scratchFreeOutletNameOn(features) };
+    } catch {
+      return { mapping: false, freeName: false };
+    }
+  }
+
+  /**
    * The caller's sales profile + downline (self included; REMOVED reps below included so an outlet mapped to a removed
    * ISR stays with the managers above them — outlet-mapping.ts). Tenant-scoped edge list.
    */
@@ -258,8 +271,8 @@ export class ScratchOutletsService {
   async template(user: JwtPayload, campaignId: string): Promise<{ buffer: Buffer; filename: string }> {
     const clientId = await this.setupClient(user);
     const c = await this.campaign(this.prisma, clientId, campaignId);
-    const mapping = await this.mappingOn(clientId);
-    return { buffer: buildScratchOutletTemplate(c, { mapping }), filename: `scratch-outlets-${c.code}-template.xlsx` };
+    const { mapping, freeName } = await this.uploadSwitchesOf(clientId);
+    return { buffer: buildScratchOutletTemplate(c, { mapping, freeName }), filename: `scratch-outlets-${c.code}-template.xlsx` };
   }
 
   // ── Analysis (preview + confirm; confirm re-runs it inside its transaction) ─────────────────
@@ -369,7 +382,7 @@ export class ScratchOutletsService {
     if (!scratchOneRedemptionPerOutletOn(client?.features)) return;
     const rows = [...cls.newRows, ...cls.updateRows, ...cls.unchangedRows]
       .filter((r) => !r.newOutletRef && r.outletCode)
-      .map((r) => ({ r, nk: outletTextKey(r.name), bk: outletTextKey(r.beatName) }))
+      .map((r) => ({ r, nk: outletNameKey(r.name), bk: outletTextKey(r.beatName) }))
       .filter((x): x is { r: ClassifiedScratchOutletRow; nk: string; bk: string | null } => !!x.nk);
     const nameKeys = [...new Set(rows.map((x) => x.nk))];
     if (!nameKeys.length) return;
@@ -419,9 +432,9 @@ export class ScratchOutletsService {
       .map((r) => ({ rowNumber: r.rowNumber, outletCode: r.outletCode, name: r.name, from: r.mobileChange!.from, to: r.mobileChange!.to }));
   }
 
-  private parse(file: Express.Multer.File | undefined, fmt: OutletIdFormat, mapping = false) {
+  private parse(file: Express.Multer.File | undefined, fmt: OutletIdFormat, mapping = false, freeName = false) {
     if (!file?.buffer?.length) throw new BadRequestException('Choose the outlet list (.xlsx) to upload.');
-    const parsed = parseScratchOutletFile(file.buffer, fmt, { mapping });
+    const parsed = parseScratchOutletFile(file.buffer, fmt, { mapping, freeName });
     if (parsed.fileError) throw new BadRequestException(parsed.fileError);
     return parsed;
   }
@@ -468,8 +481,8 @@ export class ScratchOutletsService {
     const clientId = await this.setupClient(user);
     const c = await this.campaign(this.prisma, clientId, campaignId);
     const fmt = this.format(c);
-    const mapping = await this.mappingOn(clientId);
-    const parsed = this.parse(file, fmt, mapping);
+    const { mapping, freeName } = await this.uploadSwitchesOf(clientId);
+    const parsed = this.parse(file, fmt, mapping, freeName);
     const cls = await this.analyse(this.prisma, clientId, campaignId, parsed.rows, mapping);
     // Every row not applied: parse rejects + shared-list-mobile rejects (owner 2026-11-30) + conflicts.
     const rejected = ScratchOutletsService.allRejected(parsed.rejected, cls.rejectedRows);
@@ -538,8 +551,8 @@ export class ScratchOutletsService {
     const clientId = await this.setupClient(user);
     const c = await this.campaign(this.prisma, clientId, campaignId);
     const fmt = this.format(c);
-    const mapping = await this.mappingOn(clientId);
-    const parsed = this.parse(file, fmt, mapping);
+    const { mapping, freeName } = await this.uploadSwitchesOf(clientId);
+    const parsed = this.parse(file, fmt, mapping, freeName);
 
     return this.prisma.$transaction(
       async (tx) => {
@@ -1161,6 +1174,7 @@ export class ScratchOutletsService {
     const q = (rawQ ?? '').trim().slice(0, SEARCH_Q_MAX);
     const limit = Math.min(Math.max(Math.trunc(Number.isFinite(rawLimit) ? (rawLimit as number) : SCRATCH_OUTLET_SEARCH_DEFAULT_LIMIT), 1), SCRATCH_OUTLET_SEARCH_MAX_LIMIT);
     const qKey = outletTextKey(q);
+    const qNameKey = outletNameKey(q);
     if (!mapping && !q) return { q, mapping, hasMore: false, exactNameMatch: false, rows: [] };
 
     const base: Prisma.ScratchOutletWhereInput = { clientId, campaignId, ...(mapping ? {} : { outletCode: { not: '' } }) };
@@ -1169,6 +1183,8 @@ export class ScratchOutletsService {
       // On the stored outlet ID, never the key (a blank-ID outlet's synthetic key must not match).
       matches.push({ outletCode: { startsWith: q, mode: 'insensitive' } });
       if (qKey) matches.push({ nameKey: { contains: qKey } });
+      // A symbols / emoji-only search (free outlet names, owner 2026-12-16) looks inside the exact-text keys.
+      else if (qNameKey?.startsWith(EXACT_NAME_KEY_PREFIX)) matches.push({ nameKey: { contains: qNameKey.slice(EXACT_NAME_KEY_PREFIX.length) } });
       matches.push({ nameKey: null, name: { contains: q, mode: 'insensitive' } });
     }
     const select = {
@@ -1226,7 +1242,7 @@ export class ScratchOutletsService {
         // Switch OFF (any rep may search the whole list): no figures or mobile hint of other reps' outlets — data
         // minimisation (owner 2026-12-09). Same keys, null values, so the reply type stays stable.
         mobileHint: mapping ? maskMobile(o.uploadMobile ?? o.boundMobile) : null,
-        exactNameMatch: !!qKey && (o.nameKey ?? outletTextKey(o.name)) === qKey,
+        exactNameMatch: !!qNameKey && (o.nameKey ?? outletNameKey(o.name)) === qNameKey,
         cumulativeCases: mapping ? o.cumulativeCases.toString() : null,
         cardsIssued: mapping ? o.cardsIssued : null,
       };

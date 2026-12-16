@@ -219,6 +219,35 @@ describe('/scratch/redeem — one screen', () => {
     expect(screen.getByTestId('result-outlet-id').closest('[aria-live]')!.textContent).not.toMatch(/no ID yet\)/);
   });
 
+  it('"Outlet name is free text" ON (owner 2026-12-16): the name box takes any symbols and up to 100 characters; OFF keeps 60', async () => {
+    api.campaigns.mockResolvedValue({ ok: true, data: { campaigns: [{ ...MAPPED, freeOutletName: true }] } });
+    outlets.search.mockImplementation(async (_c: string, q: string) => ({ ok: true, data: { q, rows: [], hasMore: false } }));
+    render(<ScratchRedeemPage />);
+    await searchFor('Sharma (Main) #2 @Gate+1');
+    fireEvent.click(await addOption());
+    const name = screen.getByLabelText('Outlet name');
+    expect(name).toHaveValue('Sharma (Main) #2 @Gate+1');
+    expect(name).toHaveAttribute('maxLength', '200'); // room to paste; the 100-character rule is checked on the cleaned name
+    type('Beat name', 'Tue Beat');
+    type(/Outlet mobile number/, '9876543210');
+    type('Outlet name', 'x'.repeat(101));
+    expect(screen.getByRole('button', { name: 'Send OTP' })).toBeDisabled();
+    type('Outlet name', `${'😀'.repeat(50)}${'y'.repeat(50)}`); // 100 characters (150 UTF-16 units)
+    expect(screen.getByRole('button', { name: 'Send OTP' })).toBeEnabled();
+    type('Outlet name', 'Sharma (Main) #2 @Gate+1');
+    fireEvent.click(screen.getByRole('button', { name: 'Send OTP' }));
+    await waitFor(() => expect(api.sendOtp).toHaveBeenCalledWith('c1', { newOutletName: 'Sharma (Main) #2 @Gate+1', newOutletBeat: 'Tue Beat', mobile: '9876543210' }));
+  });
+
+  it('"Outlet name is free text" OFF (default): the name box keeps the 60-character cap', async () => {
+    api.campaigns.mockResolvedValue({ ok: true, data: { campaigns: [MAPPED] } });
+    outlets.search.mockImplementation(async (_c: string, q: string) => ({ ok: true, data: { q, rows: [], hasMore: false } }));
+    render(<ScratchRedeemPage />);
+    await searchFor('Sharma New');
+    fireEvent.click(await addOption());
+    expect(screen.getByLabelText('Outlet name')).toHaveAttribute('maxLength', '60');
+  });
+
   it('switch ON, same name + beat already in the list: the server refusal sits next to Outlet; everything typed is kept', async () => {
     const DUP = 'An outlet with this name and beat is already in the list — pick it from the search.';
     api.campaigns.mockResolvedValue({ ok: true, data: { campaigns: [MAPPED] } });

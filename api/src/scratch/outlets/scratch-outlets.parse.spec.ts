@@ -279,3 +279,33 @@ describe('NOID- is never an Outlet ID (re-audit N7, mapping switch only)', () =>
     expect(parseScratchOutletFile(f(), NO_FORMAT).rows).toHaveLength(1);
   });
 });
+
+describe('"Outlet name is free text" (owner 2026-12-16, Pladis — opts.freeName)', () => {
+  const NAMES = ['Sharma (Main) #2 @Gate+1', 'Shop 9876543210', 'bestdeals.in', 'शर्मा किराना 😀', '=HYPERLINK("x") Stores'];
+  const file = () => xlsx([['Outlet ID', 'Outlet name'], ...NAMES.map((n, i) => [`A${i + 1}`, n]), ['A9', 'Line\nbreak\tand\u200Bzero-width'], ['A10', 'x'.repeat(101)]]);
+
+  it('switch OFF (default): the strict rule, exactly as before — every free-only name is rejected with its reason', () => {
+    const p = parseScratchOutletFile(file(), NO_FORMAT);
+    expect(p.rows.map((r) => r.outletCode)).toEqual([]);
+    expect(p.rejected).toHaveLength(NAMES.length + 2);
+    for (const r of p.rejected) expect(r.reasons.join(' ')).toMatch(/^Outlet name "/);
+  });
+
+  it('switch ON: any characters kept; line breaks / tabs / zero-width cleaned; 101 characters rejected with a clear reason', () => {
+    const p = parseScratchOutletFile(file(), NO_FORMAT, { freeName: true });
+    expect(p.rows.map((r) => r.name)).toEqual([...NAMES, 'Line break andzero-width']);
+    expect(p.rejected).toHaveLength(1);
+    expect(p.rejected[0]).toMatchObject({ rowNumber: 8, outletCode: 'A10' });
+    expect(p.rejected[0].reasons.join(' ')).toMatch(/longer than 100 characters/);
+  });
+
+  it('template help text describes the rule THIS client gets', () => {
+    const help = (opts: { freeName?: boolean }) =>
+      XLSX.utils
+        .sheet_to_json<string[]>(XLSX.read(buildScratchOutletTemplate({ outletIdPattern: null, outletIdMinLen: null, outletIdMaxLen: null }, opts)).Sheets['How to fill'], { header: 1 })
+        .find((r) => r[0] === 'Outlet name')![2];
+    expect(help({})).toMatch(/Up to 60 characters: letters, numbers, spaces and \. , & ' - \/ only/);
+    expect(help({ freeName: true })).toMatch(/Up to 100 characters — any letters, numbers or symbols\. Line breaks and tabs become a space/);
+    expect(help({ freeName: true })).not.toMatch(/web address|6\+ digits/);
+  });
+});

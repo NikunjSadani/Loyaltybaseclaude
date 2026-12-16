@@ -347,6 +347,36 @@ describe('Feature Flags editor (real PATCH persistence)', () => {
       await waitFor(() => expect(screen.getByRole('switch', { name: `Disable ${ONCE}` })).toHaveAttribute('aria-checked', 'true'));
     });
 
+    it('Outlet name is free text (owner 2026-12-16): a scratch sub-switch, OFF by default, plain help text, PATCHes only its own key', async () => {
+      const FREE = 'Outlet name is free text (no character rules)';
+      const patchSpy = vi.fn();
+      vi.stubGlobal(
+        'fetch',
+        withScratch({ scratchCards: true }, (url, init) => {
+          patchSpy(url, JSON.parse(init.body as string));
+          return { status: 200, ok: true, json: async () => ({ success: true, data: { id: '1', internalName: CONFIG.internalName, status: 'ACTIVE', features: { scratchCards: true, scratchFreeOutletName: true } } }) };
+        }),
+      );
+      await renderPage();
+      const sw = await screen.findByRole('switch', { name: `Enable ${FREE}` });
+      expect(sw).toHaveAttribute('aria-checked', 'false');
+      const help = screen.getByText(/an outlet name can contain any characters/);
+      expect(help.textContent).toMatch(/Line breaks, tabs and invisible characters are still removed/);
+      expect(help.textContent).toMatch(/Up to 100 characters\./);
+      expect(screen.getByTestId('scratch-sub-switch-scratchFreeOutletName').className).toMatch(/ml-6/);
+      fireEvent.click(sw);
+      await waitFor(() => expect(patchSpy).toHaveBeenCalled());
+      expect(patchSpy.mock.calls[0][1]).toEqual({ features: { scratchFreeOutletName: true } });
+      await waitFor(() => expect(screen.getByRole('switch', { name: `Disable ${FREE}` })).toHaveAttribute('aria-checked', 'true'));
+    });
+
+    it('Outlet name is free text: not offered while the scratch module is OFF', async () => {
+      vi.stubGlobal('fetch', mockFetch(() => ({ status: 200, ok: true, json: async () => ({ success: true, data: {} }) })));
+      await renderPage();
+      await screen.findByRole('switch', { name: 'Enable Scratch cards module' });
+      expect(screen.queryByText('Outlet name is free text (no character rules)')).toBeNull();
+    });
+
     it('One redemption per outlet per campaign: not offered while the scratch module is OFF', async () => {
       vi.stubGlobal('fetch', mockFetch(() => ({ status: 200, ok: true, json: async () => ({ success: true, data: {} }) })));
       await renderPage();

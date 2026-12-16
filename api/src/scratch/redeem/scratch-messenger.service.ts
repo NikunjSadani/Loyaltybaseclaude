@@ -18,6 +18,7 @@ import type {
   ScratchWhatsappTemplate,
 } from '../scratch.types';
 import { outletIdDisplay } from '../outlets/outlet-mapping';
+import { cleanFreeText, smsOutletName } from './redeem.rules';
 
 /**
  * ScratchMessenger (SCRATCH-CARD-MODULE-DESIGN.md §6) — TENANT-SCOPED. The ONLY place the scratch module sends
@@ -377,7 +378,10 @@ export class ScratchMessengerService {
 
     const settings: ScratchCampaignSettings = isObj(red.campaign.settings) ? (red.campaign.settings as ScratchCampaignSettings) : {};
     const values: Record<ScratchTemplateToken, string> = {
-      outletName: (red.outlet.name ?? '').trim() || outletIdDisplay(red.outlet.outletCode),
+      // cleanFreeText (owner 2026-12-16, free outlet names): never a line break, tab, invisible character or 4+ spaces in a
+      // template variable (WhatsApp refuses those). Every write path already cleans the name — this is the send-side
+      // backstop; for a strict-rule name it changes nothing (those can hold none of these characters).
+      outletName: cleanFreeText(red.outlet.name) || outletIdDisplay(red.outlet.outletCode),
       // Never an empty template variable: a no-ID outlet reads "— (new, no ID yet)".
       outletCode: outletIdDisplay(red.outlet.outletCode),
       campaignName: red.campaign.name,
@@ -433,7 +437,9 @@ export class ScratchMessengerService {
     const tokens = Object.values(sms.vars ?? {});
     const f = fill(tokens);
     if ('error' in f) return { ...fail('FAILED', f.error), templateRef: sms.dltTemplateId };
-    for (const [name, token] of Object.entries(sms.vars ?? {})) vars[name] = values[token];
+    // Owner 2026-12-16 (all scratch clients, platform-wide approved): the outlet name is cut to 27 + "..." when over 30
+    // characters in SMS only (DLT variables are ~30 characters each); WhatsApp keeps the full name.
+    for (const [name, token] of Object.entries(sms.vars ?? {})) vars[name] = token === 'outletName' ? smsOutletName(values[token]) : values[token];
     // Delivery receipt (§10A, 2026-12-01): a module-local MessageDeliveryReceipt with a fresh crqid so the shared SMS
     // DLR webhook / fallback poll can record DELIVERED / FAILED for this message (same pattern as scheme-notify).
     const receipt = await this.createSmsReceipt(row.clientId, `scratch.${WA_KIND[row.kind] ?? row.kind}`, red.outletMobile);

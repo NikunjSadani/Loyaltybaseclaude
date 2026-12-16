@@ -113,6 +113,18 @@ describe('ScratchMessengerService', () => {
     expect(t.finalData()).toMatchObject({ status: 'SENT', providerRequestId: 'req1', receiptId: 'rc1', error: null });
   });
 
+  it('free outlet names (owner 2026-12-16): the outletName variable never carries a line break, tab, invisible character or 4+ spaces (WhatsApp refuses them)', async () => {
+    const t = setup({ red: { outlet: { outletCode: '12345', name: ' Sharma (Main)\n#2\t\u200B@Gate+1     😀 ' } } });
+    await t.svc.sendLinkMessages(['m1'], LINK);
+    const [name] = (t.notifications.sendTrackedWhatsappTemplate as jest.Mock).mock.calls[0][0].bodyValues as string[];
+    expect(name).toBe('Sharma (Main) #2 @Gate+1 😀');
+    expect(name).not.toMatch(/[\n\r\t]| {4,}/);
+    // A name that is only invisible characters falls back to the outlet ID — never an empty variable.
+    const blank = setup({ red: { outlet: { outletCode: '12345', name: '\u200B\n' } } });
+    await blank.svc.sendLinkMessages(['m1'], LINK);
+    expect((blank.notifications.sendTrackedWhatsappTemplate as jest.Mock).mock.calls[0][0].bodyValues[0]).toBe('12345');
+  });
+
   it('a redemption Gifsy deleted after the row was queued / claimed ⇒ NOT sent, recorded as cancelled (checked at send time)', async () => {
     const cases: Array<[Record<string, unknown>, (t: ReturnType<typeof setup>) => Promise<Array<{ status: string; error: string | null }>>]> = [
       [{}, (t) => t.svc.sendLinkMessages(['m1'], LINK)],
@@ -290,6 +302,17 @@ describe('ScratchMessengerService', () => {
   });
 
   describe('SMS', () => {
+    it('owner 2026-12-16: the outlet name is cut to 27 + "..." in SMS only when over 30 characters; WhatsApp keeps it whole', async () => {
+      const long = 'Sharma General Stores Main Road Branch'; // 38 characters
+      const smsSettings = { ...settings, sms: { link: { ...settings.sms.link, vars: { var1: 'link', var2: 'outletName' } } } };
+      const t = setup({ msg: { channel: 'SMS' }, red: { outlet: { outletCode: '12345', name: long }, campaign: { name: 'Pilot', endsAt: new Date(Date.now() + 86_400_000), settings: smsSettings } } });
+      await t.svc.sendLinkMessages(['m1'], LINK);
+      expect(t.msg91.sendSms).toHaveBeenCalledWith('9876543210', 'dlt1', { var1: LINK, var2: 'Sharma General Stores Main ...' }, { secretValues: [LINK] });
+      const w = setup({ red: { outlet: { outletCode: '12345', name: long } } });
+      await w.svc.sendLinkMessages(['m1'], LINK);
+      expect((w.notifications.sendTrackedWhatsappTemplate as jest.Mock).mock.calls[0][0].bodyValues[0]).toBe(long);
+    });
+
     it('sends via sendSms with DLT vars (delivery tracking off ⇒ no receipt, no crqid — unchanged)', async () => {
       const t = setup({ msg: { channel: 'SMS' } });
       const [o] = await t.svc.sendLinkMessages(['m1'], LINK);

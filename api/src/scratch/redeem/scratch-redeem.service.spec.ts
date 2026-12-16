@@ -551,6 +551,32 @@ describe('ScratchRedeemService — "Outlet beats + ISR mapping" switch (owner 20
     );
   });
 
+  it('"Outlet name is free text" (owner 2026-12-16): OFF by default ⇒ the strict rule; ON for THIS client ⇒ any characters, cleaned, ≤ 100', async () => {
+    const FREE_NAME = 'Sharma (Main) #2 @Gate+1';
+    const mobile = '9876543210';
+    const FREE_ON = { ...ON, scratchFreeOutletName: true };
+    // OFF (absent from the client's features): refused exactly as before, on the name box.
+    const off = await on().svc.sendOtp(REP as never, 'c1', { newOutletName: FREE_NAME, newOutletBeat: 'Mon', mobile } as never).catch((x) => x);
+    expect(off).toBeInstanceOf(UnprocessableEntityException);
+    expect((off.getResponse() as { details: { field: string } }).details.field).toBe('newOutletName');
+    // A non-boolean value is still OFF.
+    await expect(on({ features: { ...ON, scratchFreeOutletName: 'true' } }).svc.sendOtp(REP as never, 'c1', { newOutletName: FREE_NAME, newOutletBeat: 'Mon', mobile } as never)).rejects.toBeInstanceOf(UnprocessableEntityException);
+    // ON: accepted; line breaks / invisible characters cleaned; read from the caller's own client.
+    const t = on({ features: FREE_ON });
+    await expect(t.svc.sendOtp(REP as never, 'c1', { newOutletName: '  Sharma (Main)\n#2\u200B @Gate+1 ', newOutletBeat: 'Mon', mobile } as never)).resolves.toMatchObject({ sent: true });
+    expect(t.prisma.client.findUnique).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'pladis' } }));
+    const ref = t.prisma.otpCode.create.mock.calls[0][0].data.referenceId;
+    const again = on({ features: FREE_ON });
+    await again.svc.sendOtp(REP as never, 'c1', { newOutletName: FREE_NAME, newOutletBeat: 'Mon', mobile } as never);
+    expect(again.prisma.otpCode.create.mock.calls[0][0].data.referenceId).toBe(ref); // same outlet key after cleaning
+    for (const name of ['Shop 9876543210', 'bestdeals.in', 'शर्मा किराना 😀']) {
+      await expect(on({ features: FREE_ON }).svc.sendOtp(REP as never, 'c1', { newOutletName: name, newOutletBeat: 'Mon', mobile } as never)).resolves.toMatchObject({ sent: true });
+    }
+    const long = await on({ features: FREE_ON }).svc.sendOtp(REP as never, 'c1', { newOutletName: 'x'.repeat(101), newOutletBeat: 'Mon', mobile } as never).catch((x) => x);
+    expect(long).toBeInstanceOf(UnprocessableEntityException);
+    expect((long as Error).message).toBe('The outlet name is longer than 100 characters — shorten it.');
+  });
+
   describe('submit: the new outlet is created with no ID, mapped only when an ISR creates it (owner 2026-12-08)', () => {
     const fullRedeem = (user: typeof REP, features: unknown = ON) => {
       const t = setup({ features });
@@ -600,6 +626,18 @@ describe('ScratchRedeemService — "Outlet beats + ISR mapping" switch (owner 20
       const { svc, p } = fullRedeem(SO);
       await svc.redeem(SO as never, 'c1', dto as never);
       expect(p.scratchOutlet.create.mock.calls[0][0].data).toMatchObject({ outletCode: '', mappedSalesUserId: null });
+    });
+
+    it('free outlet name ON (owner 2026-12-16): the new outlet is saved with the cleaned free name and its canonical key', async () => {
+      const { svc, p } = fullRedeem(REP, { ...ON, scratchFreeOutletName: true });
+      await svc.redeem(REP as never, 'c1', { ...dto, newOutletName: 'Sharma (Main)\t#2 @Gate+1 😀' } as never);
+      expect(p.scratchOutlet.create.mock.calls[0][0].data).toMatchObject({ name: 'Sharma (Main) #2 @Gate+1 😀', nameKey: 'sharma main 2 gate 1', nameSource: 'REP' });
+    });
+
+    it('free outlet name ON, mapping OFF: the typed optional name may hold any characters', async () => {
+      const { svc, p } = fullRedeem(REP, { scratchCards: true, scratchFreeOutletName: true });
+      await svc.redeem(REP as never, 'c1', { ...dto, newOutletName: undefined, newOutletBeat: undefined, outletCode: '123456', outletName: 'Shop 9876543210 (bestdeals.in)' } as never);
+      expect(p.scratchOutlet.create.mock.calls[0][0].data).toMatchObject({ outletCode: '123456', name: 'Shop 9876543210 (bestdeals.in)' });
     });
 
     it('switch OFF: a typed new outlet is created exactly as before (code + key, no beat / mapping fields)', async () => {
@@ -924,6 +962,14 @@ describe('ScratchRedeemService — one redemption per outlet per campaign (scrat
     expect(t.msg91.sendOtp).not.toHaveBeenCalled();
   });
 
+  it('verify-OTP: a DB error reading the switches ⇒ the same 503 "Couldn\'t check this outlet" (audit m5 — never falls back to strict / mapping off)', async () => {
+    const t = pre(ON);
+    t.prisma.client.findUnique = jest.fn().mockRejectedValue(new Error('db down'));
+    const e = await t.svc.verifyOtp(REP as never, 'c1', { outletCode: '123456', mobile: '9876543210', otp: '111111' }).catch((x) => x);
+    expect(e.getStatus()).toBe(503);
+    expect(e.message).toBe("Couldn't check this outlet — try again.");
+  });
+
   describe('no-ID outlets (with "Outlet beats + ISR mapping"): identity = name + beat', () => {
     const MAP_ON = { ...ON, scratchOutletMapping: true };
     const NEW = { newOutletName: 'Ravi  Kirana', newOutletBeat: 'andheri mon', mobile: '9876543210' };
@@ -948,6 +994,21 @@ describe('ScratchRedeemService — one redemption per outlet per campaign (scrat
       expect(targets.sql).not.toMatch(/LIMIT/i);
       expect(targets.values).toEqual(['ravi kirana', 'andheri mon']);
       await expect(mapped(MAP_ON, true).svc.quote(REP as never, 'c1', { ...NEW, cumulativeCases: '20' } as never)).rejects.toThrow(ONCE_MSG);
+    });
+
+    it('free outlet names (owner 2026-12-16, "match on the exact text"): a second "🛒" in the same beat is the same shop — refused by once-per-outlet and by "already in the list"', async () => {
+      const FREE_ON = { ...MAP_ON, scratchFreeOutletName: true };
+      const CART = { newOutletName: '🛒', newOutletBeat: 'andheri mon', mobile: '9876543210' };
+      const t = mapped(FREE_ON, true);
+      const e = await t.svc.sendOtp(REP as never, 'c1', CART as never).catch((x) => x);
+      expect(e).toBeInstanceOf(ConflictException);
+      expect(e.message).toBe(ONCE_MSG);
+      expect(onceCalls(t.prisma.$queryRaw)[0].targets.values).toEqual(['~exact~🛒', 'andheri mon']);
+      const t2 = mapped(FREE_ON, false);
+      await expect(t2.svc.sendOtp(REP as never, 'c1', CART as never)).rejects.toThrow('This outlet is already in the list — pick it from the search.');
+      expect(t2.prisma.scratchOutlet.findMany.mock.calls.find((c: any) => c[0].where.nameKey)[0].where.nameKey).toBe('~exact~🛒');
+      // A blank-looking name (Braille blank only) is no name at all.
+      await expect(mapped(FREE_ON, false).svc.sendOtp(REP as never, 'c1', { ...CART, newOutletName: '\u2800\u2800' } as never)).rejects.toThrow('Enter the outlet name.');
     });
 
     it('ON: a match with NO redemption yet keeps the existing "pick it from the search" refusal', async () => {

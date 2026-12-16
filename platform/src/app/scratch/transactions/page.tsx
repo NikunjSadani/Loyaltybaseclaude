@@ -561,7 +561,7 @@ function TxRow({
         <td className={`${TD} whitespace-nowrap text-gray-600`}>{istDateTime(row.createdAt)}</td>
         <td className={`${TD} whitespace-nowrap font-mono text-xs text-gray-600`}>{row.ref}</td>
         <td className={`${TD} max-w-[18rem]`} data-testid={`tx-outlet-${row.ref}`}>
-          <span className="block truncate text-gray-900" title={outletCell}>
+          <span className="block break-words text-gray-900" title={outletCell}>
             {outletCell}
           </span>
           <CheckMarker row={row} testId={`tx-check-${row.ref}`} />

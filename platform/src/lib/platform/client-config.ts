@@ -132,6 +132,10 @@ export interface FeatureFlags {
   // or by name + beat when it has no ID) can be given cards only once in each campaign. Gifsy-only scratch sub-switch.
   // Default OFF (absent = OFF). Enforced server-side (api/src/scratch/redeem/one-redemption-per-outlet.ts).
   scratchOneRedemptionPerOutlet?: boolean;
+  // "Outlet name is free text" (owner-approved 2026-12-16, TENANT-SCOPED — Pladis): the scratch outlet name has no
+  // character/URL/digit-run rules; line breaks + control/invisible chars are still removed; max 100 chars. Gifsy-only
+  // scratch sub-switch. Default OFF (absent = OFF). Enforced server-side (api/src/scratch/redeem/redeem.rules.ts).
+  scratchFreeOutletName?: boolean;
 
   // Partner app tab visibility (CLIENT_ADMIN cannot change these)
   partnerApp: {

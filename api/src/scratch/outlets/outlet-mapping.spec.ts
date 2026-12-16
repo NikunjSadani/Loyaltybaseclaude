@@ -21,8 +21,11 @@ import {
   outletIdDisplay,
   outletMappingEnabled,
   outletMappingEnabledFrom,
+  pendingNewOutletKey,
+  outletNameKey,
 } from './outlet-mapping';
 import { OUTLET_ID_MAX_CHARS, outletCodeKeyOf } from './scratch-outlets.parse';
+import { checkOutletName } from '../redeem/redeem.rules';
 
 // HO ← ASM ← SO1 ← ISR1, ISR2 ;  SO2 (removed) ← ISR3 ;  SO3 ← ISR4
 const edges = [
@@ -170,5 +173,66 @@ describe('canonical name keys (audit 2026-12-08)', () => {
     const out = possibleDuplicates(many); // 435 same-name pairs
     expect(out.pairs).toHaveLength(300);
     expect(out.truncated).toBe(true);
+  });
+});
+
+describe('canonical name keys with FREE outlet names (owner 2026-12-16, "Outlet name is free text")', () => {
+  const free = (s: string) => (checkOutletName(s, { free: true }) as { name: string }).name;
+
+  it('any characters give a stable key (same input ⇒ same key, every time); symbols / brackets / emoji are ignored like punctuation', () => {
+    const cases: Array<[string, string]> = [
+      ['Sharma (Main) #2 @Gate+1', 'sharma main 2 gate 1'],
+      ['[Sharma] {Main} #2 @ Gate + 1', 'sharma main 2 gate 1'],
+      ['Sharma Stores 😀🛒', 'sharma stores'],
+      ['शर्मा किराना', 'शर्मा किराना'], // Devanagari letters + vowel signs kept
+      ['ஷர்மா ஸ்டோர்ஸ்', 'ஷர்மா ஸ்டோர்ஸ்'], // Tamil
+      ['Shop 9876543210', 'shop 9876543210'],
+      ['bestdeals.in', 'bestdeals in'],
+    ];
+    for (const [name, key] of cases) {
+      expect(outletTextKey(free(name))).toBe(key);
+      expect(outletTextKey(free(name))).toBe(outletTextKey(free(name)));
+      expect(outletKeysFor({ name: free(name) })).toEqual({ nameKey: key });
+    }
+  });
+
+  it('cleaned characters never change the key: line breaks / tabs / zero-width / bidi marks typed by mistake still match the shop', () => {
+    const key = outletTextKey(free('Sharma (Main) #2'));
+    for (const v of ['Sharma\n(Main)\t#2', 'Sha\u200Brma (Main) #2', '\u202ESharma (Main) #2\u202C', '  sharma  (main)  #2  ']) expect(outletTextKey(free(v))).toBe(key);
+  });
+
+  it('owner 2026-12-16 "match on the exact text": a name of only symbols / emoji gets an exact-text key — the same text is the same shop', () => {
+    expect(outletNameKey(free('🛒'))).toBe('~exact~🛒');
+    expect(outletNameKey(free(' 🛒 '))).toBe(outletNameKey(free('🛒')));
+    expect(outletNameKey(free('★ ★'))).toBe('~exact~★★');
+    expect(outletNameKey(free('@@@'))).toBe('~exact~@@@');
+    expect(outletNameKey(free('\u2764\uFE0F'))).toBe(outletNameKey(free('\u2764'))); // variation selector ignored
+    expect(outletNameKey(free('🛒'))).not.toBe(outletNameKey(free('🛒🛒')));
+    expect(outletKeysFor({ name: free('🛒') })).toEqual({ nameKey: '~exact~🛒' });
+    // Never collides with a normal key (normal keys never hold "~").
+    expect(outletTextKey('~exact~ abc')).toBe('exact abc');
+    // Beats keep the normal key (no exact-text fallback).
+    expect(outletKeysFor({ beatName: '★' })).toEqual({ beatKey: null });
+  });
+
+  it('strict-mode keys are unchanged: every name the strict rule allows gets exactly outletTextKey (incl. null for punctuation only)', () => {
+    for (const v of ['Sharma Stores', "A & B Traders, Shop No. 4/2 - O'Neil", 'शर्मा किराना', 'Shop 12345', '...', '&', ' - / ', "'", 'x'.repeat(60)]) {
+      const strict = (checkOutletName(v, { free: false }) as { name: string | null }).name;
+      expect(outletNameKey(strict)).toBe(outletTextKey(strict));
+    }
+    expect(outletNameKey('...')).toBeNull();
+  });
+
+  it('ZWJ / ZWNJ / variation selectors kept in a free name do not change its key', () => {
+    expect(outletNameKey(free('क्\u200Dष Stores'))).toBe(outletNameKey('क्ष Stores'));
+    expect(outletNameKey(free('Sharma \u2764\uFE0F'))).toBe('sharma');
+    expect(outletNameKey(free('Sharma \u2764'))).toBe('sharma');
+  });
+
+  it('the new-outlet OTP key is stable for the same cleaned name + beat (send-OTP → verify → submit), and differs for another shop', () => {
+    const k = pendingNewOutletKey(free('Sharma (Main) #2 @Gate+1'), 'Mon');
+    expect(pendingNewOutletKey(free(' sharma (main)\n#2 @gate+1 '), 'mon')).toBe(k);
+    expect(pendingNewOutletKey(free('Sharma (Main) #3 @Gate+1'), 'Mon')).not.toBe(k);
+    expect(k).toMatch(/^~NEW~[0-9a-f]{40}$/);
   });
 });

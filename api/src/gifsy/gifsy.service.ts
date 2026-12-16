@@ -159,6 +159,8 @@ function consoleFeatures(features: Record<string, unknown>) {
     scratchOutletMapping: features.scratchOutletMapping === true,
     // "One redemption per outlet per campaign" (owner 2026-12-15, tenant-scoped — scratch/redeem/one-redemption-per-outlet.ts). ON iff true.
     scratchOneRedemptionPerOutlet: features.scratchOneRedemptionPerOutlet === true,
+    // "Outlet name is free text" (owner 2026-12-16, tenant-scoped — scratch/redeem/redeem.rules.ts checkOutletName). ON iff true.
+    scratchFreeOutletName: features.scratchFreeOutletName === true,
     // Runtime BEHAVIOUR flags (not console modules) — edited in the console's
     // "Behaviour flags" section through this same PATCH features path.
     outletMasterGeo: !!features.outletMasterGeo,
@@ -187,7 +189,7 @@ const BOOLEAN_FEATURE_KEYS = [
   'offerTiles', 'salesImport', 'outletMasterGeo', 'soDeclarationKyc', 'kycAddressProofWaiver',
   'allowPayoutWithoutPan', 'gifsyRejectFastTrack', 'requireLocation', 'wholesalerPayoutInclActivation', 'helpVideos',
   'kycGovRegistrationDoc', 'scratchCards', 'scratchOnly', 'scratchHideTier',
-  'scratchOutletMapping', 'scratchOneRedemptionPerOutlet',
+  'scratchOutletMapping', 'scratchOneRedemptionPerOutlet', 'scratchFreeOutletName',
 ] as const;
 
 /** Refusal when a PATCH/create would leave `scratchOnly` ON without the `scratchCards` module. */

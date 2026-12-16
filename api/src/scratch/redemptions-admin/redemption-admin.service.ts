@@ -54,6 +54,7 @@ import {
   OUTLET_MAPPED_TO_ANOTHER_ISR_MESSAGE,
   outletIdDisplay,
   outletKeysFor,
+  outletNameKey,
   outletMappingEnabledFrom,
   outletTextKey,
   pendingNewOutletKey,
@@ -62,6 +63,7 @@ import {
 import {
   centsToCases,
   checkOutletName,
+  scratchFreeOutletNameOn,
   maskMobile,
   normaliseOutletMobile,
   phoneHashOf,
@@ -708,7 +710,7 @@ export class ScratchRedemptionAdminService {
   /** "One redemption per outlet per campaign" shop keys of an outlet (the redeem submit's own key shapes). */
   private shopKeys(campaignId: string, o: { id: string; name: string | null; beatName: string | null; tdsSameAsOutletId: string | null }): string[] {
     const keys = [oneRedemptionRootLockKey(campaignId, o.tdsSameAsOutletId ?? o.id)];
-    const nk = outletTextKey(o.name);
+    const nk = outletNameKey(o.name);
     if (nk) keys.push(oneRedemptionNameLockKey(campaignId, nk, outletTextKey(o.beatName)));
     return keys;
   }
@@ -746,6 +748,7 @@ export class ScratchRedemptionAdminService {
     const features = (await this.prisma.client.findUnique({ where: { id: clientId }, select: { features: true } }))?.features;
     const mapping = outletMappingEnabledFrom(features);
     const once = scratchOneRedemptionPerOutletOn(features);
+    const free = scratchFreeOutletNameOn(features);
 
     let newMobile: string | null = null;
     if (typeof dto.mobile === 'string' && dto.mobile.trim()) {
@@ -753,7 +756,7 @@ export class ScratchRedemptionAdminService {
       if ('error' in m) throw adminError(BadRequestException, m.error, 'mobile');
       if (m.mobile !== pre.outletMobile) newMobile = m.mobile;
     }
-    let target = await this.targetOf(clientId, campaignId, dto, mapping);
+    let target = await this.targetOf(clientId, campaignId, dto, mapping, free);
     if (target && target.key === pre.outlet.outletCodeKey) target = null; // same outlet = no move
     if (!newMobile && !target) throw adminError(BadRequestException, NOTHING_TO_CHANGE_MESSAGE, null);
 
@@ -769,7 +772,7 @@ export class ScratchRedemptionAdminService {
       extra.push(...this.shopKeys(campaignId, pre.outlet));
       if (targetRow) extra.push(...this.shopKeys(campaignId, targetRow));
       if (target?.kind === 'NEW') {
-        const nk = outletTextKey(target.name);
+        const nk = outletNameKey(target.name);
         if (nk) extra.push(oneRedemptionNameLockKey(campaignId, nk, outletTextKey(target.beatName)));
       }
     }
@@ -1080,7 +1083,7 @@ export class ScratchRedemptionAdminService {
   }
 
   /** The edit target from the request (same inputs as the redeem form). null = no outlet change asked. */
-  private async targetOf(clientId: string, campaignId: string, dto: EditDto, mapping: boolean): Promise<Target | null> {
+  private async targetOf(clientId: string, campaignId: string, dto: EditDto, mapping: boolean, free: boolean): Promise<Target | null> {
     const id = dto.outletId?.trim();
     const code = dto.outletCode?.trim();
     const newName = dto.newOutletName?.trim();
@@ -1098,7 +1101,7 @@ export class ScratchRedemptionAdminService {
     }
     if (newName || newBeat) {
       if (!mapping) throw adminError(BadRequestException, 'A new outlet with no ID needs "Outlet beats + ISR mapping" switched on — give the outlet ID instead.', 'outlet');
-      const n = checkOutletName(newName);
+      const n = checkOutletName(newName, { free });
       if ('error' in n) throw adminError(UnprocessableEntityException, n.error, 'newOutletName');
       if (!n.name) throw adminError(BadRequestException, 'Enter the outlet name.', 'newOutletName');
       const b = checkBeatName(newBeat);
@@ -1139,7 +1142,7 @@ export class ScratchRedemptionAdminService {
     // NEW no-ID outlet (mapping ON) — the redeem submit's check (assertMappedTarget), for the ORIGINAL rep: a same name +
     // beat outlet that is mapped to an ISR this rep may not redeem ⇒ "mapped to another ISR"; otherwise "already in the
     // list — pick it from the search" (closes "add it again as new to dodge the mapping").
-    const nameKey = outletTextKey(t.name);
+    const nameKey = outletNameKey(t.name);
     const beatKey = outletTextKey(t.beatName);
     if (nameKey) {
       const same = await tx.scratchOutlet.findMany({
@@ -1231,7 +1234,7 @@ export class ScratchRedemptionAdminService {
     o: Pick<OutletRow, 'id' | 'outletCode' | 'name' | 'beatName' | 'tdsSameAsOutletId'>,
     exceptRedemptionId: string,
   ): Promise<{ id: string; outletCode: string; name: string | null } | null> {
-    const nameKey = o.outletCode ? outletTextKey(o.name) : null;
+    const nameKey = o.outletCode ? outletNameKey(o.name) : null;
     const twin = nameKey
       ? Prisma.sql`OR (x."outletCode" = '' AND x."nameKey" = ${nameKey} AND x."beatKey" IS NOT DISTINCT FROM ${outletTextKey(o.beatName)})`
       : Prisma.empty;

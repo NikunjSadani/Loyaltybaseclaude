@@ -470,7 +470,7 @@ function CardRow({ row, onDecide }: { row: ApprovalRow; onDecide: (d: 'APPROVED'
               {row.ref} · card {row.slot ?? '?'} of {row.cardCount}
             </span>
           </p>
-          <p className="text-sm text-gray-700">
+          <p className="text-sm text-gray-700 break-words">
             {row.outletCode
               ? `${row.outletName ? `${row.outletName} · ` : ''}Outlet ${row.outletCode}`
               : outletListLabel(row.outletName, null)}

@@ -144,6 +144,7 @@ Scratch tables on production are empty or near-empty, so the index builds are in
    - On the real campaign, set the outlet ID format to letters + digits: `[A-Za-z0-9]{3,20}` (a new campaign defaults to 5–10 digits).
    - Set the 4 WhatsApp template names — link + link resend `scratch_link_pladis`, amount revealed `scratched`, approved `approved_scratch_pladis`, credited `credit_scratch_pladis` — and productLabel **"Pladis India"**.
    - Turn on "Hide the tier from reps and outlets" and "One redemption per outlet per campaign".
+   - **Added 2026-12-16 (owner):** turn on "Outlet name is free text (no character rules)" (outlet names: any characters, up to 100; line breaks removed).
    - Get the OTP and SMS template IDs from Pladis (staging still uses placeholders).
 
 ### 2.8 Evidence that it is ready

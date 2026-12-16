@@ -40,6 +40,8 @@ export interface RedeemCampaign {
   tierHidden?: boolean;
   /** "Outlet beats + ISR mapping" ON (owner 2026-12-07): pick the outlet from the search list; new outlets have no ID. */
   outletMapping?: boolean;
+  /** "Outlet name is free text" ON (owner 2026-12-16, Pladis): any characters, up to 100 (present only when ON). */
+  freeOutletName?: boolean;
 }
 
 /**

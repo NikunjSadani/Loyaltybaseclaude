@@ -985,6 +985,35 @@ describe('GifsyService', () => {
         }
       });
 
+      it('scratchFreeOutletName (owner 2026-12-16): absent ⇒ OFF; PATCH merges ONE key + echoes it; OFF again audited; non-boolean → 400', async () => {
+        const stored = { scratchCards: true, scratchHideTier: true };
+        mockTenant(stored);
+        const off = await service.updateClient(gifsy, 'acme', { status: 'ACTIVE' });
+        expect((off.features as Record<string, unknown>).scratchFreeOutletName).toBe(false);
+        expect(mockPrisma.client.update.mock.calls[0][0].data.features).toBeUndefined(); // never switched on by itself
+        mockPrisma.client.update.mockClear();
+        mockPrisma.auditLog.create.mockResolvedValue({});
+        const on = await service.updateClient(gifsy, 'acme', { features: { scratchFreeOutletName: true } });
+        expect(mockPrisma.client.update.mock.calls[0][0].data.features).toEqual({ ...stored, scratchFreeOutletName: true });
+        expect((on.features as Record<string, unknown>).scratchFreeOutletName).toBe(true);
+        expect(mockPrisma.auditLog.create).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({ entityType: 'ClientFeatures', oldValues: { scratchFreeOutletName: null }, newValues: { scratchFreeOutletName: true } }),
+          }),
+        );
+        mockTenant({ ...stored, scratchFreeOutletName: true });
+        mockPrisma.auditLog.create.mockClear();
+        await service.updateClient(gifsy, 'acme', { features: { scratchFreeOutletName: false } });
+        expect(mockPrisma.auditLog.create).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({ entityType: 'ClientFeatures', oldValues: { scratchFreeOutletName: true }, newValues: { scratchFreeOutletName: false } }),
+          }),
+        );
+        for (const v of ['true', 1, null]) {
+          await expect(service.updateClient(gifsy, 'acme', { features: { scratchFreeOutletName: v } } as never)).rejects.toBeInstanceOf(BadRequestException);
+        }
+      });
+
       it('scratchHideTier OFF→ON while a campaign template uses the club variable → 400 naming the campaigns; nothing written', async () => {
         mockTenant({ scratchCards: true });
         mockPrisma.scratchCampaign.findMany.mockResolvedValueOnce([

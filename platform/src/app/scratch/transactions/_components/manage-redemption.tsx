@@ -568,7 +568,7 @@ function EditForm({ data, campaignId, redemptionId, requestId, busy, setBusy, on
 
       <fieldset className="space-y-1" aria-describedby={fieldErr.outlet ? 'manage-outlet-error' : undefined}>
         <legend className="text-sm font-medium text-gray-800">Outlet</legend>
-        <p className="text-xs text-gray-600">Now: {r.outlet.display}</p>
+        <p className="text-xs text-gray-600 break-words">Now: {r.outlet.display}</p>
         {radio('keep', 'Keep this outlet')}
         {radio('list', 'Move to an outlet from the list')}
         {choice === 'list' && (

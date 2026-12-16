@@ -65,10 +65,11 @@ const DEFAULT_FEATURES: Record<FeatureKey, boolean> = {
   scratchHideTier:         false,
   scratchOutletMapping:    false,
   scratchOneRedemptionPerOutlet: false,
+  scratchFreeOutletName: false,
 };
 
 /** Scratch sub-switches are set on the client page (shown only while the scratch module is on) — not at creation. */
-type CreateFeatureKey = Exclude<FeatureKey, 'scratchHideTier' | 'scratchOutletMapping' | 'scratchOneRedemptionPerOutlet'>;
+type CreateFeatureKey = Exclude<FeatureKey, 'scratchHideTier' | 'scratchOutletMapping' | 'scratchOneRedemptionPerOutlet' | 'scratchFreeOutletName'>;
 
 const FEATURE_META: Record<CreateFeatureKey, { label: string; description: string }> = {
   visibilityInvoiceModule:  { label: 'Invoice Module',       description: 'GST invoice generation and download for partners' },
