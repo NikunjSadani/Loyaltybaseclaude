@@ -18,6 +18,7 @@ import {
   syntheticPlaceholderPhone,
   type HierarchyEmployee,
 } from './hierarchy-persistence';
+import { displayablePhone } from './hierarchy-persistence';
 
 type ExistingUser = { phone: string; salesUser: { employeeCode: string } | null };
 
@@ -571,5 +572,14 @@ describe('mapRoleCodeToUserRole — ZONAL', () => {
     expect(['NSM', 'ZNM', 'RSM', 'ASM', 'SO', 'XSR', 'WHATEVER'].map(mapRoleCodeToUserRole)).toEqual([
       'SALES_HO', 'SALES_STATE_HEAD', 'SALES_STATE_HEAD', 'SALES_ASM', 'SALES_SO', 'SALES_ISR', 'SALES_ISR',
     ]);
+  });
+});
+
+describe('displayablePhone', () => {
+  it('blanks the synthetic vacant placeholder and null; keeps a real number', () => {
+    expect(displayablePhone('__vacant__:E123')).toBe('');
+    expect(displayablePhone(null)).toBe('');
+    expect(displayablePhone(undefined)).toBe('');
+    expect(displayablePhone('9876543210')).toBe('9876543210');
   });
 });

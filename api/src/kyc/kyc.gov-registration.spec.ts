@@ -2656,7 +2656,26 @@ describe('SalesService existingKyc.govRegistration', () => {
       address: 'INVALID',
       pincode: 'INVALID',
     });
-    expect((res.outlets[0].existingKyc as Record<string, unknown>).partnerName).toBe('Acme'); // prefill unchanged
+    // EMPTY owner name → the prefill is BLANK (field opens via MISSING), never the business name 'Acme'.
+    expect((res.outlets[0].existingKyc as Record<string, unknown>).partnerName).toBe('');
+  });
+
+  it('S2: the owner-name prefill is the PINNED column (ownerName) and an EMPTY partner phone is reported MISSING', async () => {
+    sp.client.findUnique.mockResolvedValue({ features: {} });
+    const a = flaggedAssignment(GSTIN);
+    const o = a[0].outlet as Record<string, unknown>;
+    const p = o.partner as Record<string, unknown>;
+    p.businessName = 'Acme Stores';
+    p.ownerName = 'Ravi Kumar';
+    p.phone = null;
+    o.phone = null;
+    sp.salesUserAssignment.findMany.mockResolvedValue(a);
+    sp.kycDocument.findMany.mockResolvedValue([]);
+    const res = await sales.getMyOutlets(caller);
+    const k = res.outlets[0].existingKyc as Record<string, unknown>;
+    expect(k.partnerName).toBe('Ravi Kumar'); // what the lock pins — never a different businessName
+    expect(k.mobile).toBe('');
+    expect((k.onFileTextIssues as Record<string, unknown>).mobile).toBe('MISSING');
   });
 });
 

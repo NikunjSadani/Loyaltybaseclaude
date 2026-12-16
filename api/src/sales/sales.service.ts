@@ -47,6 +47,7 @@ import { loadGovRegistrationDocs } from '../kyc/gov-registration-scope';
 import { resolveEffectiveKycStatus, type KycSubmissionCandidate } from '../kyc/kyc-eligibility';
 import { outletPayability } from '../points-engine/points-compute-kyc';
 import { govRegAcceptedSubmissionWhere } from '../kyc/gov-registration-uniqueness';
+import { displayablePhone } from '../admin-core/hierarchy-persistence';
 
 /** The re-entry statuses existingKyc is built for (mirrors the RE_ENTRY list in buildOutlets). */
 const GOV_REG_RE_ENTRY_STATUSES: string[] = ['DRAFT', 'REJECTED', 'RE_UPLOAD_REQUIRED', 'RESUBMISSION_REQUIRED', 'RE_KYC_REQUIRED'];
@@ -572,7 +573,7 @@ export class SalesService {
         id: sub.id,
         employeeCode: sub.employeeCode,
         name: sub.user.name,
-        mobile: sub.user.phone ?? '',
+        mobile: displayablePhone(sub.user.phone),
         role: sub.hierarchyLevel.code,
         roleLabel: sub.hierarchyLevel.name,
         territory: sub.region ?? sub.zone ?? '',
@@ -1080,7 +1081,7 @@ export class SalesService {
           name: m.user.name,
           roleLabel: m.hierarchyLevel.name,
           employeeCode: m.employeeCode,
-          mobile: m.user.phone ?? '',
+          mobile: displayablePhone(m.user.phone),
           outlets: counts.outlets,
           teamSize: m._count.subordinates,
           kycPending: counts.kycPending,
@@ -1164,7 +1165,7 @@ export class SalesService {
           id: m.id,
           name: m.user.name,
           employeeCode: m.employeeCode,
-          mobile: m.user.phone ?? '',
+          mobile: displayablePhone(m.user.phone),
           role: m.hierarchyLevel.code,
           roleLabel: m.hierarchyLevel.name,
           teamSize: m._count.subordinates,
@@ -1218,7 +1219,7 @@ export class SalesService {
         id: m.id,
         name: m.user.name,
         employeeCode: m.employeeCode,
-        mobile: m.user.phone ?? '',
+        mobile: displayablePhone(m.user.phone),
         role: m.hierarchyLevel.code,
         roleLabel: m.hierarchyLevel.name,
         teamSize: m._count.subordinates,
@@ -1629,7 +1630,7 @@ export class SalesService {
     return {
       immediateReportee: {
         name: reportee.user.name ?? '',
-        phone: reportee.user.phone ?? '',
+        phone: displayablePhone(reportee.user.phone),
         designation: reportee.hierarchyLevel?.name ?? null,
       },
     };
@@ -1726,7 +1727,7 @@ export class SalesService {
         roleLabel: salesUser.hierarchyLevel.name,
         territory: salesUser.region ?? salesUser.zone ?? '',
         employeeId: salesUser.employeeCode,
-        mobile: salesUser.user.phone ?? '',
+        mobile: displayablePhone(salesUser.user.phone),
         targetPct,
         kycDone,
         kycPending,
@@ -3425,7 +3426,12 @@ export class SalesService {
           const existingKyc =
             partner && isReEntry
               ? {
-                  partnerName: partner.businessName,
+                  // The OWNER name — the SAME column the re-KYC lock pins partnerName to (KycService.create:
+                  // partnerName ← ChannelPartner.ownerName) and onFileTextIssues judges below. Prefilling
+                  // businessName showed one value while the server silently kept another (imported partners
+                  // can differ; a KYC'd partner writes both from the same input). EMPTY owner name → blank, never
+                  // the business name: onFileTextIssues reports it MISSING so the field opens for the rep to enter.
+                  partnerName: partner.ownerName?.trim() ? partner.ownerName : '',
                   // The OWNER phone (partner) first: for a non-flagged mobile the re-KYC lock pins the
                   // submission to partner.phone and the consent OTP must go to that same number
                   // (kyc.service sendConsentOtp binds to it) — prefilling outlet.phone would lock the
@@ -3471,6 +3477,8 @@ export class SalesService {
                     ? {
                         onFileTextIssues: reKycTextIssues(outlet.reKycFlags as ReKycFlags, {
                           partnerName: partner.ownerName,
+                          // Pinned to ChannelPartner.phone — reported MISSING only when empty (never format-judged).
+                          mobile: partner.phone,
                           address: outlet.addressLine1,
                           city: outlet.city,
                           state: outlet.state,

@@ -184,6 +184,14 @@ export function isSyntheticPlaceholderPhone(phone: string | null | undefined): b
 }
 
 /**
+ * A login phone as it may be SHOWN / exported: the synthetic '__vacant__:<code>' placeholder (a vacant position, or
+ * the closed record of a filled one) is not a number anyone can call → '' (never rendered as a phone).
+ */
+export function displayablePhone(phone: string | null | undefined): string {
+  return !phone || isSyntheticPlaceholderPhone(phone) ? '' : phone;
+}
+
+/**
  * Name given to the OLD login row when a vacant position is filled by a new person (owner
  * decision 2026-11-24: the new person gets a brand-new login; the old row stays as a closed,
  * INACTIVE record that keeps its history — notifications, tickets, login logs, activity, installs).

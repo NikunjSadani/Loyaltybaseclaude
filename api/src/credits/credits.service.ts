@@ -37,6 +37,8 @@ export const CREDIT_BATCH_CONFIRM_ENTITY = 'CREDIT_BATCH_CONFIRM';
 export const DEDUCTION_UNDO_MARKER_KIND = 'UPLOAD_DEDUCTION_UNDO';
 import { TenantSettingsService } from '../tenant/tenant-settings.service';
 import { InvoicesService, type InvoiceGstFlag } from '../invoices/invoices.service';
+import { invoiceConflictMessage, liveServiceInvoices, type InvoiceConflict } from '../invoices/invoice-conflict';
+import { lockInvoiceMonths } from '../invoices/invoice-lock';
 import {
   createInvoiceGstResolver,
   recordInvoiceGstFlags,
@@ -392,6 +394,10 @@ interface PayoutTdsPlan {
     tenantSharePaise: bigint;
   }>;
 }
+
+/** Manual credit uploads: the oldest month allowed is this many months before the current IST month (owner 2026-12-16;
+ *  the upload page's period picker offers the same range — platform/src/lib/credits-upload-period.ts). */
+export const MAX_UPLOAD_MONTHS_BACK = 3;
 
 @Injectable()
 export class CreditsService {
@@ -1829,12 +1835,13 @@ export class CreditsService {
    * `new Date().getDate() <= cutoffDay`. A batch for a PRIOR month (period strictly
    * before the current month, `YYYY-MM` string compare) may only be created/confirmed
    * while today's day-of-month is on/before `monthCutoffDay`. Current/future-month
-   * batches are unaffected (the FE only ever uploads the previous month, so the prior-
-   * month case is the one the window guards). Both the current-month key AND the
+   * batches are unaffected (the FE upload page offers only PRIOR months — last month by default, up to
+   * 3 back while the window is open, see platform lib/credits-upload-period.ts — so the prior-month
+   * case is the one the window guards; ANY prior month, not just last month, is gated). Both the current-month key AND the
    * day-of-month are read in IST wall-clock (see istParts) so a UTC server does not
    * hold the window open through the 00:00–05:30 IST tail of the cutoff day.
    */
-  private assertWithinUploadWindow(period: string, monthCutoffDay: number): void {
+  private assertWithinUploadWindow(period: string, monthCutoffDay: number, opts: { capMonthsBack?: boolean } = {}): void {
     const { monthKey: current, day } = this.istParts();
     // Only PRIOR-month batches are gated. Same string-compare as targets isMonthLocked.
     if (period < current && day > monthCutoffDay) {
@@ -1842,6 +1849,27 @@ export class CreditsService {
         `The upload window for prior-month period ${period} closed on day ${monthCutoffDay} ` +
           `of the current month (today is day ${day}). Batches for past months ` +
           `can no longer be created or confirmed.`,
+      );
+    }
+    if (opts.capMonthsBack) this.assertWithinMonthsBack(period);
+  }
+
+  /**
+   * Manual uploads only (owner 2026-12-16, matches the upload page's period picker): a prior-month batch may be at most
+   * MAX_UPLOAD_MONTHS_BACK months before the current IST month. Points-engine batches (source set) keep their own guards
+   * and are not capped. Its own method so specs built on fixed historic periods can opt out of it explicitly.
+   */
+  private assertWithinMonthsBack(period: string): void {
+    const { monthKey: current } = this.istParts();
+    if (period >= current) return;
+    const idx = (k: string) => { const [y, m] = k.split('-').map(Number); return y * 12 + (m - 1); };
+    const back = idx(current) - idx(period);
+    if (back > MAX_UPLOAD_MONTHS_BACK) {
+      const i = idx(current) - MAX_UPLOAD_MONTHS_BACK;
+      const oldest = `${Math.floor(i / 12)}-${String((i % 12) + 1).padStart(2, '0')}`;
+      throw new BadRequestException(
+        `Credits can only be uploaded for the last ${MAX_UPLOAD_MONTHS_BACK} months (${oldest} onwards) — ` +
+          `${period} is ${back} months back. Nothing was created or credited.`,
       );
     }
   }
@@ -1995,16 +2023,111 @@ export class CreditsService {
    * deductions switch is ON, earlier CONFIRMED deductions of the same outlet + field + period (L4 — possible repeats).
    * Read-only, tenant-scoped.
    */
-  async uploadPreview(user: JwtPayload, dto: { outletCodes: string[]; period?: string; lines?: { outletCode: string; fieldId: string }[] }) {
+  async uploadPreview(
+    user: JwtPayload,
+    dto: {
+      outletCodes: string[];
+      period?: string;
+      lines?: { outletCode: string; fieldId: string }[];
+      creditLines?: { outletCode: string; fieldId: string }[];
+      payoutLines?: { outletCode: string; fieldId: string; amountPaise?: number }[];
+      /** The batch this preview already SAVED (a re-check after save) — never listed as its own repeat. Tenant-scoped. */
+      excludeBatchId?: string;
+    },
+  ) {
     const deductionsEnabled = await this.tenantSettings.getCreditUploadNegativeDeductionsUncached(user.clientId);
     const outlets = await this.walletService.uploadDeductionReadiness(user.clientId, dto.outletCodes ?? []);
     const priorDeductions =
       deductionsEnabled && dto.period && (dto.lines?.length ?? 0) > 0
         ? await this.priorDeductions(this.prisma, user.clientId, dto.period, dto.lines ?? [], null)
         : [];
+    // REPEAT_CREDIT (2026-12-16): the file's credit / payout lines already given for this month in another batch.
+    const priorCredits =
+      dto.period && (dto.creditLines?.length ?? 0) > 0
+        ? await this.priorCredits(this.prisma, user.clientId, dto.period, dto.creditLines ?? [], dto.excludeBatchId || null)
+        : [];
+    // Owner 2026-12-16: payout rows whose outlet already has this month's live SERVICE invoice → the confirm is refused
+    // (a hard block on the screen, no tick overrides it).
+    const invoiceConflicts =
+      dto.period && (dto.payoutLines?.length ?? 0) > 0
+        ? await this.invoiceConflictsFor(
+            this.prisma, user.clientId, dto.period,
+            // amountPaise (the re-payment exception compares amounts); absent from an older screen → 1 (never equal → blocks).
+            (dto.payoutLines ?? []).map((l) => ({ outletId: l.outletCode, fieldId: l.fieldId, awardType: 'PAYOUT', status: 'OK', amount: l.amountPaise ?? 1 })),
+          )
+        : [];
     // The ONE place deciding which categories this client must tick (upload-ack-scope.ts) — the screen follows it.
     const ackCategories = uploadAckScope({ deductionsEnabled }).categories;
-    return { deductionsEnabled, ackCategories, outlets, priorDeductions };
+    return { deductionsEnabled, ackCategories, outlets, priorDeductions, priorCredits, invoiceConflicts };
+  }
+
+  /**
+   * Owner 2026-12-16: the outlets of these rows that ALREADY have a live SERVICE (self-billed) invoice for the month — a
+   * second batch for that month can't be invoiced, so it is refused (preview lists them, createBatch + confirm refuse).
+   * Only rows that create an invoice count: OK PAYOUT rows (amount > 0) of a VISIBILITY field whose frozen TDS section is
+   * 194C (generateForBatch invoices exactly those). Points credits and INCENTIVE / 194R payouts never invoice.
+   */
+  private async invoiceConflictsFor(
+    db: Pick<Prisma.TransactionClient, 'autoInvoice' | 'creditField'>,
+    clientId: string,
+    period: string,
+    rows: { outletId: string; fieldId: string; awardType: string; status: string; amount: number }[],
+    knownVisibilityFieldIds?: Set<string>,
+  ): Promise<InvoiceConflict[]> {
+    const payout = rows.filter((r) => r.awardType === 'PAYOUT' && r.status === 'OK' && r.amount > 0);
+    if (payout.length === 0) return [];
+    const visIds =
+      knownVisibilityFieldIds ??
+      new Set(((await db.creditField.findMany({ where: { clientId, payoutStream: 'VISIBILITY' }, select: { id: true } })) ?? []).map((f) => f.id));
+    const invoiceable = payout.filter((r) => visIds.has(r.fieldId));
+    if (invoiceable.length === 0) return [];
+    const tdsPolicy = await this.tenantSettings.resolveTdsPolicy(clientId);
+    if (deriveFrozenSection('VISIBILITY', tdsPolicy.section) !== 'SEC_194C') return [];
+    // A same-amount re-payment of an invoice whose payouts are all cancelled / reversed is NOT a conflict (it links to
+    // that invoice at confirm — owner 2026-12-16); see invoice-conflict.ts.
+    return liveServiceInvoices(
+      db, clientId, period,
+      invoiceable.map((r) => ({ outletCode: r.outletId, fieldId: r.fieldId, amountPaise: BigInt(Math.trunc(r.amount)) })),
+    );
+  }
+
+  /**
+   * REPEAT_CREDIT (2026-12-16): credit / payout rows (amount > 0) of the same outlet + field + period in ANOTHER batch of
+   * this tenant — confirmed, partially reversed or still pending confirm (a pending batch may be confirmed any time), manual
+   * or points-engine. Read from the batches' stored rows (the rows a confirm applies). A later reversal of the earlier
+   * credit is not netted here (the item says "check", it never blocks) — over-warning, never silence.
+   */
+  private async priorCredits(
+    db: Prisma.TransactionClient,
+    clientId: string,
+    period: string,
+    lines: { outletCode: string; fieldId: string }[],
+    excludeBatchId: string | null,
+  ): Promise<Array<{ outletCode: string; fieldId: string; fieldName: string; batchId: string; batchCode: string; status: string; awardType: string; amount: number }>> {
+    const want = new Set(lines.map((l) => `${l.outletCode}|${l.fieldId}`));
+    if (want.size === 0) return [];
+    const batches =
+      (await db.creditBatch.findMany({
+        where: { clientId, period, ...(excludeBatchId ? { id: { not: excludeBatchId } } : {}) },
+        select: { id: true, batchCode: true, status: true, period: true, rows: true, createdAt: true },
+        orderBy: { createdAt: 'asc' },
+      })) ?? [];
+    const out: Array<{ outletCode: string; fieldId: string; fieldName: string; batchId: string; batchCode: string; status: string; awardType: string; amount: number }> = [];
+    for (const b of batches) {
+      // Defensive (the where already says so): never this batch, never another month.
+      if (!b || b.id === excludeBatchId || b.period !== period || !Array.isArray(b.rows)) continue;
+      for (const raw of b.rows as unknown[]) {
+        const r = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+        if (!r || r.status !== 'OK' || typeof r.amount !== 'number' || r.amount <= 0) continue;
+        const key = `${String(r.outletId)}|${String(r.fieldId)}`;
+        if (!want.has(key)) continue;
+        out.push({
+          outletCode: String(r.outletId), fieldId: String(r.fieldId), fieldName: String(r.fieldName ?? r.fieldId),
+          batchId: b.id, batchCode: b.batchCode, status: String(b.status), awardType: String(r.awardType ?? 'POINTS'), amount: r.amount,
+        });
+      }
+    }
+    return out;
   }
 
   /**
@@ -2172,6 +2295,31 @@ export class CreditsService {
         }));
       }
     }
+    // REPEAT_CREDIT (2026-12-16): a credit / payout row whose outlet + field was already credited / paid for this month
+    // in another batch of this client. Key `${outletCode}|${fieldId}|${priorBatchId}|${prior amount}` (the screen builds
+    // the same keys from the preview's priorCredits).
+    const creditRows = ok.filter((r) => r.amount > 0);
+    if (creditRows.length > 0) {
+      const prior = await this.priorCredits(
+        db, clientId, period, creditRows.map((r) => ({ outletCode: r.outletId, fieldId: r.fieldId })), batchId,
+      );
+      if (prior.length > 0) {
+        const month = monthYearIST(period);
+        const amt = (awardType: string, amount: number) => (awardType === 'PAYOUT' ? `₹${fmt(amount / 100)}` : `${fmt(amount)} pts`);
+        // One item per KEY (2026-12-16 money audit): an earlier batch holding the same outlet + field + amount twice must
+        // not produce a duplicate key (the screen ticks each key once).
+        const byKey = new Map<string, AckItem>();
+        for (const p of prior) {
+          const key = `${p.outletCode}|${p.fieldId}|${p.batchId}|${p.amount}`;
+          if (byKey.has(key)) continue;
+          byKey.set(key, {
+            key,
+            text: `${p.outletCode} · ${p.fieldName}: already ${p.awardType === 'PAYOUT' ? 'paid' : 'credited'} ${amt(p.awardType, p.amount)} for ${month} in batch ${p.batchCode}${p.status === 'PENDING_CONFIRM' ? ' (saved, not yet confirmed)' : ''} — check this isn't a repeat`,
+          });
+        }
+        req.REPEAT_CREDIT = [...byKey.values()];
+      }
+    }
     // Off-portal payments register (owner 2026-11-26, reverse order of the off-portal PAID_ON_PORTAL check): a PAYOUT row
     // whose outlet was already paid the SAME amount outside the portal for this month (or within 3 days of it).
     const payoutRows = ok.filter((r) => r.awardType === 'PAYOUT' && r.amount > 0);
@@ -2299,7 +2447,7 @@ export class CreditsService {
     const { creditsPayouts } = await this.tenantSettings.getEffectiveSettings(user.clientId);
     // NOTE: creditsPayouts.fourEyesEnabled is intentionally NOT enforced here — the
     // maker-checker approval workflow is DEFERRED to post-go-live (no UI toggle exists yet).
-    this.assertWithinUploadWindow(dto.period, creditsPayouts.monthCutoffDay);
+    this.assertWithinUploadWindow(dto.period, creditsPayouts.monthCutoffDay, { capMonthsBack: !source });
     this.assertWithinSafetyCaps(
       dto.rows,
       creditsPayouts.safetyCapPoints,
@@ -2308,6 +2456,12 @@ export class CreditsService {
     this.assertWholeUnitAmounts(dto.rows);
     // D1 (every tenant) + upload deductions (switch read only when a negative POINTS row is present).
     this.assertRowAmounts(dto.rows, await this.deductionsOnFor(user.clientId, dto.rows), creditsPayouts.safetyCapPoints);
+    // Owner 2026-12-16: a payout that would be invoiced for an outlet already holding this month's live SERVICE invoice
+    // refuses the WHOLE batch (no partial, no silent attach) — nothing is created. Re-checked at confirm under the lock.
+    const invoiceConflicts = await this.invoiceConflictsFor(this.prisma, user.clientId, dto.period, dto.rows);
+    if (invoiceConflicts.length > 0) {
+      throw new ConflictException({ message: invoiceConflictMessage(dto.period, invoiceConflicts), details: { invoiceConflicts } });
+    }
 
     // Generate the code + create UNDER a per-(clientId, period) advisory lock so concurrent
     // createBatch calls for the same tenant/period serialize into sequential codes (batchCode is
@@ -2439,7 +2593,7 @@ export class CreditsService {
     // the cutoff must not be confirmed after it has closed). fourEyesEnabled is
     // intentionally NOT enforced (deferred to post-go-live — see createBatch note).
     const { creditsPayouts } = await this.tenantSettings.getEffectiveSettings(user.clientId);
-    this.assertWithinUploadWindow(batch.period, creditsPayouts.monthCutoffDay);
+    this.assertWithinUploadWindow(batch.period, creditsPayouts.monthCutoffDay, { capMonthsBack: !batch.sourceKind });
 
     // Resolve the tenant's TDS policy ONCE (W0-B). resolveTdsPolicy is fail-closed on a
     // malformed stored value — we deliberately do NOT catch it, so a bad policy aborts the
@@ -2606,6 +2760,16 @@ export class CreditsService {
       // into a single bank-file line per outlet, so two entries become one payout
       // for their combined amount — the intended behaviour. No dedup needed here.
       if (payoutRows.length > 0) {
+        // Owner 2026-12-16: refuse (whole batch, rolled back with the claim) when an invoiceable payout's outlet already
+        // has this month's live SERVICE invoice — under the invoice-month lock, the SAME lock (and the same point in the
+        // lock order) generateForBatch takes just below, so no concurrent invoice run can slip in between.
+        if (visibilityFieldIds.size > 0) {
+          await lockInvoiceMonths(tx, user.clientId, [batch.period]);
+          const invoiceConflicts = await this.invoiceConflictsFor(tx, user.clientId, batch.period, payoutRows, visibilityFieldIds);
+          if (invoiceConflicts.length > 0) {
+            throw new ConflictException({ message: invoiceConflictMessage(batch.period, invoiceConflicts), details: { invoiceConflicts } });
+          }
+        }
         await tx.creditPayoutEntry.createMany({
           data: payoutRows.map((r) => ({
             clientId: user.clientId,
@@ -2681,8 +2845,10 @@ export class CreditsService {
         if (c === 'SKIPPED') return false;
         const raw = ack.ackItems?.[c];
         const ticked = new Set(Array.isArray(raw) ? raw.filter((k): k is string => typeof k === 'string') : []);
-        const want = (required[c] ?? []).map((x) => x.key);
-        return ticked.size !== want.length || want.some((k) => !ticked.has(k));
+        // Compared as SETS (2026-12-16 money audit): a duplicated key in the required list must never make the count
+        // unreachable (the screen sends each key once).
+        const want = new Set((required[c] ?? []).map((x) => x.key));
+        return ticked.size !== want.size || [...want].some((k) => !ticked.has(k));
       });
       if (missing.length > 0) {
         throw new BadRequestException({

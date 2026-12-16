@@ -1068,6 +1068,12 @@ export interface CreditUploadRow {
 /** Full result from parsing a Credits & Payouts upload file */
 export interface CreditParseResult {
   headerError:   string | null;
+  /**
+   * The month the file says it is for — read from the template's title row ("Credits & Payouts Data — Oct 2026"),
+   * 'YYYY-MM'; null when the title has no recognisable month (older template / hand-made file). Absent on a
+   * header-error result. The upload page blocks a mismatch with the picked period and asks for a tick when null.
+   */
+  fileMonth?:    string | null;
   rows:          CreditUploadRow[];
   hasErrors:     boolean;
   canProceed:    boolean;

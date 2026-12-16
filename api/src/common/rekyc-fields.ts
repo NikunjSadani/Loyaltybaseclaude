@@ -287,8 +287,9 @@ export function isDocSlotMissingOnFile(k: ReKycFlagKey, onFileDocTypes: Iterable
  * deadlock a field-flagged re-KYC: the field is locked (pinned to the stored value) yet the DTO / wizard
  * gate demands a valid value. Such a field is treated as editable.
  * Payout / GST / PAN fields are NOT here — their locked-empty case is already never demanded
- * (canProvide / resolveReKycPayout). Mobile is deliberately excluded: it is the owner's login identity
- * and the consent-OTP target, so it changes only when an admin flags it.
+ * (canProvide / resolveReKycPayout). Mobile is deliberately excluded from FORMAT judging: it is the owner's login
+ * identity and the consent-OTP target, so a stored number changes only when an admin flags it — but an EMPTY stored
+ * mobile is reported MISSING by reKycTextIssues (nothing to pin; else blank + locked + required).
  * SINGLE definition: the server judges it (here) and sends the result to the wizard as
  * existingKyc.onFileTextIssues (sales.service) — the wizard never re-judges. A value is valid only when the DTO rule
  * passes on BOTH the raw value (exactly what the wizard pre-fills and re-sends) and the trimmed value (no
@@ -333,6 +334,13 @@ export function reKycTextIssues(flags: ReKycFlags, stored: Record<string, unknow
     if (flagged.has(f)) continue;
     const issue = textIssueOnFile(f, stored[f]);
     if (issue) out[f] = issue;
+  }
+  // Mobile (login identity / consent-OTP target) is never re-judged for FORMAT — but when NOTHING is on file (an
+  // imported partner with no phone) pinning it would leave the wizard's mobile BLANK + LOCKED + REQUIRED and the
+  // re-KYC deadlocks. So an EMPTY stored mobile (only when the caller passes the key) opens it like the 5 fields above.
+  if (!flagged.has('mobile') && 'mobile' in stored) {
+    const m = stored.mobile;
+    if (m === null || m === undefined || String(m).trim() === '') out.mobile = 'MISSING';
   }
   return out;
 }

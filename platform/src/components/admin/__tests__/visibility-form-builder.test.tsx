@@ -49,7 +49,7 @@ vi.mock('@/lib/kpi-scope', () => ({
   valueOptions: (rows: Array<{ value: string }>) => rows.map((r) => ({ value: r.value, label: r.value })),
 }));
 
-import { VisibilityFormBuilder, validateVisibilityFormSchema } from '../VisibilityFormBuilder';
+import { VisibilityFormBuilder, validateVisibilityFormSchema, singleValueChoices } from '../VisibilityFormBuilder';
 import type { VisibilityFormSchema } from '@/lib/visibility-types';
 
 beforeEach(() => {
@@ -221,6 +221,76 @@ describe('VISFORM — VisibilityFormBuilder', () => {
     await waitFor(() => expect(upsertForm).toHaveBeenCalledTimes(1));
     expect((upsertForm.mock.calls[0][0].formSchema as VisibilityFormSchema).fields[1].visibleWhen)
       .toEqual({ fieldId: 'note', op: 'in', value: '', values: ['kirana', 'chemist'] });
+  });
+
+  it('VISFORM15: a saved Sub-Program "is" value is never shown as "Select…" — live + settings + saved, saved marked if not live', async () => {
+    const formWith = (value: string) => ({
+      success: true,
+      data: { id: 'f', clientId: 'c', version: 1, createdAt: '', updatedAt: '',
+        formSchema: { captureGpsOnSubmit: false, fields: [
+          { id: 'p', type: 'CAMERA', label: 'Photo', required: true, order: 0,
+            visibleWhen: { fieldId: '__subProgram__', op: 'eq', value } },
+        ] } },
+    });
+    const openValue = async () => {
+      await screen.findByRole('button', { name: /save form/i });
+      const row = screen.getByDisplayValue('Photo').closest('div')!;
+      fireEvent.click(row.querySelectorAll('button')[3]);
+      return screen.getByLabelText('Show only when… value') as HTMLSelectElement;
+    };
+
+    // Staging 2026-12-16: settings say "Premium"/"Standard" only; the saved value is the LIVE "Privilege".
+    getForm.mockResolvedValue(formWith('Privilege'));
+    const { unmount } = render(<VisibilityFormBuilder />);
+    let sel = await openValue();
+    expect(sel.value).toBe('Privilege');
+    const labels = Array.from(sel.options).map((o) => o.textContent);
+    expect(labels).toEqual(['Select…', 'Privilege', 'Elite', 'Premium', 'Standard']); // live first, then settings-only
+    unmount();
+
+    // A saved SETTINGS-ONLY value ("Premium" — configured, not live) is offered → selected, NOT marked.
+    getForm.mockResolvedValue(formWith('Premium'));
+    const second = render(<VisibilityFormBuilder />);
+    sel = await openValue();
+    expect(sel.value).toBe('Premium');
+    expect(sel.selectedOptions[0].textContent).toBe('Premium');
+    expect(Array.from(sel.options).some((o) => o.textContent?.includes('not offered now'))).toBe(false);
+    second.unmount();
+
+    // A saved value that is neither live nor configured is still shown — marked.
+    getForm.mockResolvedValue(formWith('Gold'));
+    render(<VisibilityFormBuilder />);
+    sel = await openValue();
+    expect(sel.value).toBe('Gold');
+    expect(sel.selectedOptions[0].textContent).toBe('Gold (not offered now)');
+  });
+
+  it('VISFORM16: singleValueChoices — case-insensitive de-dup prefers live; exact vs normalised sources; never hides the saved value', () => {
+    const live = [{ value: 'Privilege', label: 'Privilege' }, { value: 'Elite', label: 'Elite' }];
+    const opts = [...live, { value: 'Privelege', label: 'Privelege' }]; // settings typo kept (a different word)
+    const liveValues = ['Privilege', 'Elite'];
+    // Saved = a live value → selected as-is, unmarked.
+    expect(singleValueChoices(opts, liveValues, 'Privilege', { normalised: false, loading: false }))
+      .toMatchObject({ selected: 'Privilege' });
+    // Saved = a SETTINGS-ONLY value (picked from this list) → selected, NOT marked: judged against live ∪ settings.
+    const settingsOnly = singleValueChoices(opts, liveValues, 'Privelege', { normalised: false, loading: false });
+    expect(settingsOnly.selected).toBe('Privelege');
+    expect(settingsOnly.choices.find((c) => c.value === 'Privelege')?.label).toBe('Privelege');
+    expect(settingsOnly.choices.some((c) => c.label.includes('not offered now'))).toBe(false);
+    // Saved = in NEITHER live nor settings → appended + marked.
+    const gone = singleValueChoices(opts, liveValues, 'Gold', { normalised: false, loading: false });
+    expect(gone.selected).toBe('Gold');
+    expect(gone.choices.find((c) => c.value === 'Gold')?.label).toBe('Gold (not offered now)');
+    // Sub-Program "is" is EXACT: a case variant is shown as itself (marked), not silently swapped to the live spelling.
+    const exact = singleValueChoices(opts, liveValues, 'privilege', { normalised: false, loading: false });
+    expect(exact.selected).toBe('privilege');
+    expect(exact.choices.map((c) => c.label)).toContain('privilege (not offered now)');
+    // Programme matches normalised: the case variant IS the live option.
+    const norm = singleValueChoices(live, liveValues, 'privilege', { normalised: true, loading: false });
+    expect(norm.selected).toBe('Privilege');
+    expect(norm.choices).toHaveLength(2);
+    // While the live list loads nothing is marked.
+    expect(singleValueChoices([], [], 'Gold', { normalised: false, loading: true }).choices).toEqual([{ value: 'Gold', label: 'Gold' }]);
   });
 
   it('VISFORM14: validator — an existing eq clause is untouched; a bad `in` list is flagged', () => {

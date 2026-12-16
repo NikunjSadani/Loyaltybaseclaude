@@ -169,8 +169,12 @@ const OP_LABELS: { value: VisibleWhenOp; label: string }[] = [
 export interface OutletContextValueLists {
   /** `__subProgram__` "is" dropdown — the tenant's configured Sub-Program values (settings.outletCategories). */
   subProgramValues: string[];
-  /** `__subProgram__` "is one of" — live sub-programmes (scope options) + the configured values. */
+  /** `__subProgram__` "is" / "is one of" — live sub-programmes (scope options) + the configured values (de-duplicated
+   *  case-insensitively, live spelling preferred). */
   subProgramOptions: ScopeOption[];
+  /** The LIVE sub-programme values only (scope options) — with the settings values (subProgramOptions), what
+   *  "(not offered now)" is judged against. */
+  liveSubProgramValues: string[];
   /** `__program__` "is" / "is one of" — live programmes (scope options). */
   programOptions: ScopeOption[];
   /** Scope options still loading / failed (shown as the list's empty text). */
@@ -194,6 +198,40 @@ function CommaListInput({ values, onChange }: { values: string[]; onChange: (v: 
   );
 }
 
+/**
+ * The choices of a single-value ("is" / "is not" …) dropdown on an OUTLET source, and the option to show as selected.
+ *   - `options`: the live outlet values (scope options) + the configured settings values, already de-duplicated
+ *     case-insensitively preferring the LIVE spelling (lists.subProgramOptions / programOptions);
+ *   - the SAVED value is never hidden: when no option carries it, it is appended (staging 2026-12-16, where the
+ *     dropdown held only the settings list and a saved live "Privilege" displayed as "Select…"); it is marked
+ *     "(not offered now)" only when it is in NEITHER the live values NOR the settings values — a settings-only value
+ *     picked from this list is offered and never marked.
+ *   - `normalised`: the source matches case-insensitively at capture time (Programme — evaluateVisibleWhen normEq), so
+ *     a saved value in another case IS the live option and selects it; Sub-Program "is" is an EXACT match, so only the
+ *     exact spelling selects an option (a case variant is shown as itself, marked).
+ * Exported for tests.
+ */
+export function singleValueChoices(
+  options: ScopeOption[],
+  liveValues: string[],
+  saved: string,
+  { normalised, loading }: { normalised: boolean; loading: boolean },
+): { choices: { value: string; label: string }[]; selected: string } {
+  const choices = options.filter((o) => o.value.trim()).map((o) => ({ value: o.value, label: o.value }));
+  if (!saved) return { choices, selected: '' };
+  const same = (a: string, b: string) => (normalised ? sameScopeValue(a, b) : a === b);
+  const match = choices.find((c) => c.value === saved) ?? (normalised ? choices.find((c) => same(c.value, saved)) : undefined);
+  // "(not offered now)" = in NEITHER the live values NOR the configured settings values (the options list is
+  // live ∪ settings): a settings-only value the admin picked from this very list is offered, never marked.
+  // While the live list is still loading nothing is judged (no false marks on first paint).
+  const notOffered = !loading && !match && !liveValues.some((v) => same(v, saved));
+  if (!match) {
+    choices.push({ value: saved, label: `${saved}${notOffered ? ' (not offered now)' : ''}` });
+    return { choices, selected: saved };
+  }
+  return { choices, selected: match.value };
+}
+
 /** The new clause after an operator change: `in` carries `values` (seeded from the old single value); others drop it. */
 function withOp(clause: VisibleWhen, op: VisibleWhenOp): VisibleWhen {
   if (op === 'in') {
@@ -215,7 +253,6 @@ function ConditionEditor({
   lists: OutletContextValueLists;
   onChange: (c: VisibleWhen | undefined) => void;
 }) {
-  const { subProgramValues } = lists;
   const enabled = !!clause;
   const dep = clause ? allFields.find((f) => f.id === clause.fieldId) : undefined;
   // Whether the selected source is a reserved outlet-attribute (resolved from the outlet,
@@ -307,23 +344,25 @@ function ConditionEditor({
               <CommaListInput key={clause.fieldId} values={clause.values ?? []}
                 onChange={(v) => onChange({ ...clause, value: '', values: v })} />
             )
-          ) : isProgram && programValues.length > 0 ? (
-            // Programme (outlet) source → offer the tenant's live programme values.
-            <select value={clause.value} onChange={(e) => onChange({ ...clause, value: e.target.value })}
-              className="text-[10px] border border-gray-200 rounded-lg px-2 py-1.5 bg-white text-gray-700">
-              <option value="">Select…</option>
-              {programValues.map((o) => <option key={o} value={o}>{o}</option>)}
-              {clause.value && !programValues.some((o) => sameScopeValue(o, clause.value)) && (
-                <option value={clause.value}>{clause.value} (not offered now)</option>
-              )}
-            </select>
-          ) : isCtxSource && !isProgram && subProgramValues.length > 0 ? (
-            // Outlet Sub-Program source → offer the tenant's configured Sub-Program values.
-            <select value={clause.value} onChange={(e) => onChange({ ...clause, value: e.target.value })}
-              className="text-[10px] border border-gray-200 rounded-lg px-2 py-1.5 bg-white text-gray-700">
-              <option value="">Select…</option>
-              {subProgramValues.map((o) => <option key={o} value={o}>{o}</option>)}
-            </select>
+          ) : isCtxSource && ((isProgram ? lists.programOptions : lists.subProgramOptions).length > 0 || !!clause.value) ? (
+            // Outlet source → the live values + the configured Sub-Program values + the SAVED value (never hidden;
+            // marked "(not offered now)" only when neither live nor configured). See singleValueChoices.
+            (() => {
+              const { choices, selected } = singleValueChoices(
+                isProgram ? lists.programOptions : lists.subProgramOptions,
+                isProgram ? programValues : lists.liveSubProgramValues,
+                clause.value,
+                { normalised: isProgram, loading: lists.optionsLoading },
+              );
+              return (
+                <select value={selected} onChange={(e) => onChange({ ...clause, value: e.target.value })}
+                  aria-label={`${title} value`}
+                  className="text-[10px] border border-gray-200 rounded-lg px-2 py-1.5 bg-white text-gray-700">
+                  <option value="">Select…</option>
+                  {choices.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+                </select>
+              );
+            })()
           ) : !isCtxSource && CHOICE_TYPES.has(dep?.type ?? 'TEXT') ? (
             <select value={clause.value} onChange={(e) => onChange({ ...clause, value: e.target.value })}
               className="text-[10px] border border-gray-200 rounded-lg px-2 py-1.5 bg-white text-gray-700">
@@ -331,8 +370,8 @@ function ConditionEditor({
               {(dep?.options ?? []).map((o) => <option key={o} value={o}>{o}</option>)}
             </select>
           ) : (
-            // Free-text fallback (a non-choice form field, or a Sub-Program with no
-            // configured values yet).
+            // Free-text fallback (a non-choice form field, or an outlet source with no live / configured values and
+            // nothing saved yet).
             <input type="text" value={clause.value} onChange={(e) => onChange({ ...clause, value: e.target.value })}
               placeholder="value" className="text-[10px] border border-gray-200 rounded-lg px-2 py-1.5 w-24" />
           )}
@@ -461,6 +500,7 @@ export function VisibilityFormBuilder() {
     return {
       subProgramValues,
       subProgramOptions: [...liveSubs, ...configuredOnly],
+      liveSubProgramValues: liveSubs.map((o) => o.value),
       programOptions: valueOptions(scopeOpts.data?.programs ?? []),
       optionsLoading: scopeOpts.loading && !scopeOpts.data,
       optionsError: scopeOpts.error,

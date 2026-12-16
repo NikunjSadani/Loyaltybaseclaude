@@ -31,6 +31,7 @@ import {
   type LocationComplianceQueryDto,
   type LocationSort,
 } from '../dto/location-compliance.dto';
+import { displayablePhone } from '../../admin-core/hierarchy-persistence';
 
 export const LOCATION_TIMEOUT_MESSAGE =
   'The location report took too long to build. Please try again, or choose a shorter date range or narrower filters.';
@@ -365,7 +366,7 @@ export async function buildLocationReport(
     rows.push({
       userId: u.id,
       name: u.name ?? '',
-      phone: u.phone ?? '',
+      phone: displayablePhone(u.phone),
       role: u.role as string,
       regions: sortStrings(regionsBy.get(u.id) ?? []),
       kycs: num(a.kycs),

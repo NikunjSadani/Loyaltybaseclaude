@@ -217,7 +217,8 @@ export type TextIssue = 'MISSING' | 'INVALID';
  *   - `docTypes`: the document types on the previous submission — existingKyc.onFileDocTypes (the SAME submission
  *     the server carries documents forward from). Absent / null = unknown (older server) → no relaxation.
  *   - `textIssues`: existingKyc.onFileTextIssues — the unflagged REQUIRED text fields (partnerName, address, city,
- *     state, pincode) whose value on file is MISSING / INVALID, judged from exactly the columns the server pins.
+ *     state, pincode) whose value on file is MISSING / INVALID, judged from exactly the columns the server pins — plus
+ *     `mobile: 'MISSING'` when the partner has NO phone on file (a stored mobile is never format-judged).
  */
 export interface ReKycOnFile {
   docTypes?: readonly string[] | null;
@@ -299,6 +300,7 @@ export const NEWLY_CAPTURED_TAG = 'Newly captured — nothing was on file';
 /** Labels for reKycNotOnFile.fields (CreateKycDto names) and .docTypes (KYC document types). */
 export const NOT_ON_FILE_FIELD_LABELS: Readonly<Record<string, string>> = {
   partnerName: 'Owner / contact name',
+  mobile: 'Mobile number',
   address: 'Street address',
   city: 'City',
   state: 'State',

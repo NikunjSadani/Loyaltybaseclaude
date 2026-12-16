@@ -951,9 +951,17 @@ export default function NewKYCPage() {
     if (wizardKey === 'cheque') return isRailReachable('bank', railCtx);
     return true;
   };
+  /** The field-level re-KYC lock applies ONLY when something is ON FILE for this outlet — i.e. the server sent
+   *  `existingKyc` (it does whenever the outlet has a partner and re-entry is actionable). Mirrors the server, which
+   *  pins / waives unflagged fields only when `outlet.partnerId` is set (KycService.create reKycActive /
+   *  applyReKycTextLock). An outlet flagged BEFORE it was ever KYC'd (e.g. a bulk Re-KYC flag upload on a
+   *  never-KYC'd outlet) has nothing to pin: locking its unflagged fields left them BLANK + LOCKED + REQUIRED
+   *  (owner name / mobile) and the rep could not continue (staging 2026-12-16, ZZDEMO05). Such an outlet is a
+   *  first KYC: every field is editable. */
+  const reKycFieldLockApplies = !!selectedOutlet?.existingKyc;
   /** THE editability rule for a mapped field / document slot (flagged, blanket / first-time, or nothing on file). */
   const isSlotEditable = (wizardKey: string): boolean =>
-    isWizardFieldEditable(selectedOutlet?.reKycFlags, wizardKey) || isMissingOnFile(wizardKey);
+    !reKycFieldLockApplies || isWizardFieldEditable(selectedOutlet?.reKycFlags, wizardKey) || isMissingOnFile(wizardKey);
   const isFieldLocked = (wizardKey: string) => isSubmitted || !isSlotEditable(wizardKey);
   /** A LOCKED document slot whose document IS on file (server list): the server carries it forward, so the step
    *  gates never demand it here — even when its preview could not be loaded (pending:// / foreign / too large /
@@ -2067,7 +2075,10 @@ export default function NewKYCPage() {
       };
 
       const reKycOpenedPayload = (): { reKycOpenedFields?: string[]; reKycOpenedDocTypes?: string[] } => {
-        const fields = (['partnerName', 'address', 'city', 'state', 'pincode'] as const).filter((k) => isMissingOnFile(k));
+        // `mobile` too: opened when the partner has NO phone on file. If one is stored meanwhile, the server must
+        // REFUSE (stale page) rather than silently pin the stored number — else the consent OTP goes to the stored
+        // phone while the OTP screen shows the typed one.
+        const fields = (['partnerName', 'mobile', 'address', 'city', 'state', 'pincode'] as const).filter((k) => isMissingOnFile(k));
         const docTypes = (Object.keys(DOC_TYPE_MAP) as DocKey[])
           .filter((k) => isMissingOnFile(k) && !!docs[k])
           .map((k) => docTypeOf(k));
@@ -2780,10 +2791,14 @@ export default function NewKYCPage() {
             {/* OTP input */}
             <div className="space-y-3">
               <label className={labelCls}>Enter 6-digit OTP *</label>
-              <div className="flex gap-2">
+              {/* 375 px: an <input> flex item has min-width:auto = its intrinsic ~20-char size (wider still with the
+                  0.5em tracking), so it refused to shrink and pushed Verify past the card's right edge. min-w-0 + w-0
+                  let it take only the space left beside Verify; the tracking tightens on narrow screens. */}
+              <div className="flex gap-2 min-w-0" data-testid="otp-verify-row">
                 <input
                   autoFocus
-                  className="flex-1 border border-gray-200 rounded-xl px-3 py-3 text-lg text-center font-mono tracking-[0.5em] focus:outline-none focus:ring-2 focus:ring-[var(--brand-primary)]/20 focus:border-[var(--brand-primary)] bg-white"
+                  data-testid="otp-input"
+                  className="flex-1 min-w-0 w-0 border border-gray-200 rounded-xl px-3 py-3 text-lg text-center font-mono tracking-[0.3em] sm:tracking-[0.5em] focus:outline-none focus:ring-2 focus:ring-[var(--brand-primary)]/20 focus:border-[var(--brand-primary)] bg-white"
                   placeholder="· · · · · ·"
                   maxLength={6}
                   value={submitOtp}
@@ -3147,10 +3162,17 @@ export default function NewKYCPage() {
                     .filter((l) => !(govRegNonGst && l === REKYC_FIELDS.gstNumber.label))
                     .join(', ')}.
                 </p>
-                <p className="text-xs text-amber-700 mt-0.5">
-                  Every other field is pre-filled and locked for reference —{' '}
-                  <span className="font-semibold">only the fields highlighted in amber are editable.</span>
-                </p>
+                {reKycFieldLockApplies ? (
+                  <p className="text-xs text-amber-700 mt-0.5">
+                    Every other field is pre-filled and locked for reference —{' '}
+                    <span className="font-semibold">only the fields highlighted in amber are editable.</span>
+                  </p>
+                ) : (
+                  <p className="text-xs text-amber-700 mt-0.5" data-testid="rekyc-nothing-on-file-banner">
+                    No KYC is on file for this outlet yet —{' '}
+                    <span className="font-semibold">fill in every field.</span>
+                  </p>
+                )}
               </>
             ) : (
               <>

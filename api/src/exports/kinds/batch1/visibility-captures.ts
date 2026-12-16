@@ -610,9 +610,11 @@ async function runVisibilityCaptures(
           // No photo → it applies only when it is VISIBLE AND REQUIRED at this outlet — the guide's / review gate's
           // own rule (applicableCameraFields: visible AND (required OR present)). A hidden slot, or a visible one whose
           // requiredWhen is false here (e.g. Photo 2 `requiredWhen __subProgram__ in [Privilege, TOT]` at an Elite
-          // outlet) or a plain optional slot left empty, reads "Not applicable".
+          // outlet) or a plain optional slot left empty, reads "Not applicable" — in the Photo, Decision AND Location
+          // cells alike (one rule), so a blank Photo / Decision always means "a REQUIRED photo is missing" (legend).
           const applies = !!f && evaluateVisibleWhen(f, evalValues) && isFieldRequired(f, evalValues);
-          photoCells.push('', ...expectedCell(col.fieldId, applies), applies ? '' : 'Not applicable', '', '', '', '');
+          const na = applies ? '' : 'Not applicable';
+          photoCells.push(na, ...expectedCell(col.fieldId, applies), na, '', '', '', na);
           continue;
         }
         const r = reviews[col.fieldId];
@@ -956,7 +958,7 @@ async function runVisibilityCaptures(
     ['Duplicate photo', '"Yes" when the same photo was also used on another visit.'],
     ['Reviewed by / Reviewed on', 'The person who made the latest review decision on the CURRENT version of this visit, and when (blank while the latest submission is still waiting for review).'],
     ['Overall remark', 'The reviewer\'s reason when the whole visit was rejected; otherwise each rejected photo with its reason.'],
-    ['<Photo> – Photo', 'A clickable "Open photo" link (see PHOTO LINKS below).'],
+    ['<Photo> – Photo', 'A clickable "Open photo" link (see PHOTO LINKS below). "Not applicable" = this photo was not required for the outlet. Blank = a required photo is missing.'],
     ...(withGuideColumn
       ? ([[
           `<Photo> – ${VISIBILITY_EXPECTED_POSM_SUFFIX}`,
@@ -965,7 +967,7 @@ async function runVisibilityCaptures(
       : []),
     ['<Photo> – Decision', 'Approved / Rejected / Pending (not reviewed yet) / Approved (earlier version) (approved before the latest re-take and kept) / Not applicable (this photo was not required for the outlet). Blank = a required photo is missing.'],
     ['<Photo> – Reason / Reviewed by / Reviewed on', 'The rejection reason, who decided on this photo and when.'],
-    ['<Photo> – Location', 'Where this photo was taken relative to the outlet\'s geo-fence.'],
+    ['<Photo> – Location', 'Where this photo was taken relative to the outlet\'s geo-fence. "Not applicable" = this photo was not required for the outlet.'],
     ['', ''],
     ['PHOTO LINKS', `Each link opens the photo in the portal${linkHost ? ` (${linkHost})` : ''}. You must be signed in with an account that may view visibility photos; if you are not signed in, the portal asks you to sign in and then opens the photo. The link never works for anyone outside the programme.`],
     ...(picked.note ? ([['Photo link address', picked.note]] as Array<[string, string]>) : []),

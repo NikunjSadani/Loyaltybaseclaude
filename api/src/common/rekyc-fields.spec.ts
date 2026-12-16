@@ -162,13 +162,15 @@ describe('applyReKycTextLock', () => {
     expect(res.blocked).toEqual(['city']);
   });
 
-  it('nothing on file never unlocks mobile / payout / GST / PAN (not in the required-text rule)', () => {
+  it('nothing on file never unlocks payout / GST / PAN (not in the required-text rule); an EMPTY mobile opens', () => {
     const res = applyReKycTextLock(
       { ownerName: true },
       { mobile: '9111111111', gstNumber: '27ABCDE1234F1ZK', accountNumber: '999', panNumber: 'ABCDE1234F' },
       { mobile: '', gstNumber: '', accountNumber: '', panNumber: '' },
     );
-    expect(res.effective.mobile).toBe('');
+    // 2026-12-16: an EMPTY stored mobile has nothing to pin — pinning it deadlocked the wizard (blank + locked +
+    // required) and the consent OTP could never match. A STORED mobile stays pinned (see reKycTextIssues specs).
+    expect(res.effective.mobile).toBe('9111111111');
     expect(res.effective.gstNumber).toBe('');
     expect(res.effective.accountNumber).toBe('');
     expect(res.effective.panNumber).toBe('');
@@ -309,6 +311,25 @@ describe('allowedDocTypes — nothing on file (imported outlets)', () => {
       reKycTextIssues({ bankName: true, pincode: true }, { partnerName: 'A', address: '12 MG Road', city: '', state: 'MH', pincode: '' }),
     ).toEqual({ partnerName: 'INVALID', city: 'MISSING' }); // pincode flagged → not an "on file" issue
     expect(reKycTextIssues(null, { city: '' })).toEqual({});
+  });
+
+  it('reKycTextIssues: an EMPTY stored mobile is MISSING (never blank + locked + required); a stored one is never judged', () => {
+    const ok = { partnerName: 'Ravi', address: '12 MG Road', city: 'Pune', state: 'MH', pincode: '411001' };
+    expect(reKycTextIssues({ streetAddress: true }, { ...ok, mobile: null })).toEqual({ mobile: 'MISSING' });
+    expect(reKycTextIssues({ streetAddress: true }, { ...ok, mobile: '  ' })).toEqual({ mobile: 'MISSING' });
+    expect(reKycTextIssues({ streetAddress: true }, { ...ok, mobile: '+91 98' })).toEqual({}); // never format-judged
+    expect(reKycTextIssues({ mobileNumber: true }, { ...ok, mobile: null })).toEqual({}); // flagged → not "on file"
+    expect(reKycTextIssues({ streetAddress: true }, ok)).toEqual({}); // key not passed → not judged
+  });
+
+  it('applyReKycTextLock: an EMPTY stored mobile is OPENED (incoming kept), a stored one stays pinned', () => {
+    const stored = { partnerName: 'Ravi', address: '12 MG Road', city: 'Pune', state: 'MH', pincode: '411001' };
+    const opened = applyReKycTextLock({ streetAddress: true }, { mobile: '9876543210' }, { ...stored, mobile: null });
+    expect(opened.effective.mobile).toBe('9876543210');
+    expect(opened.opened).toContain('mobile');
+    const pinned = applyReKycTextLock({ streetAddress: true }, { mobile: '9876543210' }, { ...stored, mobile: '9000000001' });
+    expect(pinned.effective.mobile).toBe('9000000001');
+    expect(pinned.blocked).toContain('mobile');
   });
 
   it('isDocSlotMissingOnFile: per-slot rule', () => {

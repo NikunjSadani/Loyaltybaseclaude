@@ -10,6 +10,8 @@ import { vi, describe, it, expect, beforeEach } from 'vitest';
 import * as XLSX from 'xlsx';
 import type { CreditField } from '@/types';
 import type { TemplateOutlet } from '@/lib/credits-payouts-template';
+import { templateTitle } from '@/lib/credits-payouts-template';
+import { previousMonth } from '@/lib/credits-upload-period';
 
 vi.setConfig({ testTimeout: 30_000 });
 
@@ -40,7 +42,7 @@ const OUTLETS: TemplateOutlet[] = [{ id: 'BJ1', name: 'One', type: 'WHOLESALER' 
 function makeFile(rows: (string | number)[][]): File {
   const headers = ['Outlet ID', 'Outlet Name', ...FIELDS.map((f) => f.name), ...FIELDS.map((f) => `${f.name} Narration`)];
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['Credits'], headers, ...rows]), 'Upload');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([[templateTitle(previousMonth())], headers, ...rows]), 'Upload');
   const buf = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
   const file = new File([buf], 'c.xlsx');
   Object.defineProperty(file, 'arrayBuffer', { value: async () => buf });

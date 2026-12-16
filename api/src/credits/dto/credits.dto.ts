@@ -108,6 +108,15 @@ export class UploadPreviewLineDto {
   fieldId!: string;
 }
 
+/** One PAYOUT line of the upload preview (already-invoiced check; the amount decides the re-payment exception). */
+export class UploadPreviewPayoutLineDto extends UploadPreviewLineDto {
+  /** Integer paise, as the save would store it. */
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  amountPaise?: number;
+}
+
 /** POST /admin/credits/upload-preview — what the confirm would do to each POINTS outlet (every tenant). */
 export class UploadPreviewDto {
   @IsArray()
@@ -125,6 +134,28 @@ export class UploadPreviewDto {
   @ValidateNested({ each: true })
   @Type(() => UploadPreviewLineDto)
   lines?: UploadPreviewLineDto[];
+
+  /** Credit / payout lines (amount > 0) — the REPEAT_CREDIT check (same outlet + field + period in another batch). */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(100000)
+  @ValidateNested({ each: true })
+  @Type(() => UploadPreviewLineDto)
+  creditLines?: UploadPreviewLineDto[];
+
+  /** PAYOUT lines (amount > 0) — the invoice check (outlet already has this month's live SERVICE invoice → refused). */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(100000)
+  @ValidateNested({ each: true })
+  @Type(() => UploadPreviewPayoutLineDto)
+  payoutLines?: UploadPreviewPayoutLineDto[];
+
+  /** The batch this preview already saved (re-check after save) — excluded from its own repeat-credit list. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  excludeBatchId?: string;
 }
 
 /** POST /admin/credits/batches/:id/confirm — the preview categories the admin acknowledged (owner rule 2026-11-25). */

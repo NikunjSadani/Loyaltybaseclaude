@@ -39,6 +39,11 @@ function monthLabel(yyyyMm: string): string {
   return d.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
 }
 
+/** The template's title row (cell A1) for a 'YYYY-MM' month — the upload parser reads the month back from it. */
+export function templateTitle(month: string): string {
+  return `Credits & Payouts Data — ${monthLabel(month)}`;
+}
+
 // ─── Template generator ───────────────────────────────────────────────────────
 
 /**
@@ -70,7 +75,7 @@ export function generateCreditTemplate(
 
   // Build worksheet
   const wsData: (string | number)[][] = [
-    [`Credits & Payouts Data — ${monthLabel(month)}`],
+    [templateTitle(month)],
     headers,
     ...dataRows,
   ];
