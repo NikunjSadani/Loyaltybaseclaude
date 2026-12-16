@@ -11,6 +11,8 @@ import {
   type BroadcastChannel, type BroadcastScope, type BroadcastInput,
   type BroadcastRecipientFilter, type BroadcastResult, type SchemeBroadcastRow,
 } from '@/lib/schemes';
+import { usePermissions } from '@/lib/use-permissions';
+import { AccessDenied } from '@/components/rbac/access-denied';
 
 // Recipient-filter facet keys grouped by the scope they belong to (used to strip
 // stale cross-scope keys when the recipient scope changes).
@@ -22,13 +24,44 @@ const SALES_FILTER_KEYS: (keyof BroadcastRecipientFilter)[] = ['taggedSalesUserI
 // ─────────────────────────────────────────────────────────────────────────────
 // Scheme broadcast tool (D29) — send an ad-hoc MSG91 message to eligible outlets
 // and/or the tagged sales team, triggerable multiple times, with a send history.
-// GIFSY_ADMIN only — enforced by admin/schemes/layout.tsx (RequireAuth allowedRoles
-// GIFSY_ADMIN, which bounces any non-GIFSY admin to their own home) plus the backend
-// broadcast/enrollment endpoints; the sidebar nav is additionally hidden via gifsyOnly.
+// GIFSY_ADMIN only: the backend broadcast / preview / history endpoints are
+// @Roles('GIFSY_ADMIN') with NO staff permission that grants them. admin/schemes/layout.tsx
+// admits GIFSY_STAFF (scheme management), so a staff operator (e.g. Project Manager) reaching
+// this route gets the standard P6 <AccessDenied/> panel instead of a form whose Send 403s
+// (staging 2026-12-16). The history never reads a failed load as "No broadcasts sent yet".
 // ─────────────────────────────────────────────────────────────────────────────
+
+/** The only role the backend lets broadcast (scheme-report.controller @Roles('GIFSY_ADMIN')). */
+const BROADCAST_ROLE = 'GIFSY_ADMIN';
 
 export default function BroadcastPage({ params }: { params: Promise<{ id: string }> }) {
   const { id: schemeId } = use(params);
+  const { role } = usePermissions();
+
+  return (
+    <div className="space-y-5 fade-in max-w-3xl">
+      {/* Header */}
+      <div className="flex items-center gap-3">
+        <Link href={`/admin/schemes/${schemeId}`} className="p-2 rounded-lg hover:bg-gray-100 text-gray-500 transition-colors"><ArrowLeft className="w-4 h-4" /></Link>
+        <div>
+          <h1 className="text-lg font-bold text-gray-900 flex items-center gap-2"><Megaphone className="w-5 h-5 text-[var(--brand-primary)]" /> Broadcast</h1>
+          <p className="text-xs text-gray-500">Send a MSG91 message to this scheme&apos;s outlets and/or tagged sales team.</p>
+        </div>
+      </div>
+
+      {role === null ? (
+        // The stored user is read on mount — decide only once the role is known (no form flash for staff).
+        <div className="py-10 flex justify-center" data-testid="broadcast-role-loading"><Loader2 className="w-5 h-5 text-gray-300 animate-spin" /></div>
+      ) : role !== BROADCAST_ROLE ? (
+        <AccessDenied message="Scheme broadcasts can only be sent by a Gifsy Admin — your role can manage schemes but not broadcast. Ask a Gifsy Admin to send it." />
+      ) : (
+        <BroadcastConsole schemeId={schemeId} />
+      )}
+    </div>
+  );
+}
+
+function BroadcastConsole({ schemeId }: { schemeId: string }) {
 
   const [channel, setChannel] = useState<BroadcastChannel>('WHATSAPP');
   const [templateId, setTemplateId] = useState('');
@@ -46,11 +79,14 @@ export default function BroadcastPage({ params }: { params: Promise<{ id: string
 
   const [history, setHistory] = useState<SchemeBroadcastRow[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(true);
+  // A FAILED history read (403 / network / 5xx) is shown as such — never as an empty history.
+  const [historyError, setHistoryError] = useState<string | null>(null);
 
   const loadHistory = useCallback(async () => {
     setLoadingHistory(true);
     const res = await schemeApi.listBroadcasts(schemeId);
-    if (res.success) setHistory(res.data.broadcasts);
+    if (res.success) { setHistory(res.data.broadcasts); setHistoryError(null); }
+    else setHistoryError(res.error || 'Could not load the send history.');
     setLoadingHistory(false);
   }, [schemeId]);
 
@@ -108,16 +144,7 @@ export default function BroadcastPage({ params }: { params: Promise<{ id: string
   };
 
   return (
-    <div className="space-y-5 fade-in max-w-3xl">
-      {/* Header */}
-      <div className="flex items-center gap-3">
-        <Link href={`/admin/schemes/${schemeId}`} className="p-2 rounded-lg hover:bg-gray-100 text-gray-500 transition-colors"><ArrowLeft className="w-4 h-4" /></Link>
-        <div>
-          <h1 className="text-lg font-bold text-gray-900 flex items-center gap-2"><Megaphone className="w-5 h-5 text-[var(--brand-primary)]" /> Broadcast</h1>
-          <p className="text-xs text-gray-500">Send a MSG91 message to this scheme&apos;s outlets and/or tagged sales team.</p>
-        </div>
-      </div>
-
+    <>
       {/* Compose */}
       <div className="bg-white border border-gray-200 rounded-xl p-4 space-y-4">
         {/* Channel */}
@@ -254,6 +281,11 @@ export default function BroadcastPage({ params }: { params: Promise<{ id: string
         </div>
         {loadingHistory ? (
           <div className="py-10 flex justify-center"><Loader2 className="w-5 h-5 text-gray-300 animate-spin" /></div>
+        ) : historyError !== null ? (
+          <div role="alert" data-testid="broadcast-history-error" className="px-4 py-6 flex flex-col items-center gap-2 text-center">
+            <p className="text-xs text-red-600 flex items-center gap-1.5"><AlertCircle className="w-3.5 h-3.5" /> Couldn&apos;t load the send history: {historyError}</p>
+            <button type="button" onClick={() => void loadHistory()} className="text-xs font-medium text-[var(--brand-primary)] hover:underline">Retry</button>
+          </div>
         ) : history.length === 0 ? (
           <p className="px-4 py-8 text-center text-xs text-gray-400">No broadcasts sent yet.</p>
         ) : (
@@ -277,7 +309,7 @@ export default function BroadcastPage({ params }: { params: Promise<{ id: string
           </div>
         )}
       </div>
-    </div>
+    </>
   );
 }
 
