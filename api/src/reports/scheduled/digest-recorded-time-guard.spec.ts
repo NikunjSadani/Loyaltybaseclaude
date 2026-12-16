@@ -84,8 +84,10 @@ const CREDIT_ENTRY_SITES: Site[] = [
   },
   {
     file: 'invoices/invoices.service.ts',
-    fingerprint: /where: \{ id: \{ in: info\.entryIds \} \},\s*data: \{ autoInvoiceId: existing\.id \}/,
-    reason: 'generateForBatch: links entries created moments ago in the same confirm tx (PENDING)',
+    fingerprint: /where: \{ id: \{ in: info\.entryIds \} \},\s*data: \{ autoInvoiceId: relink\.invoiceId \}/,
+    reason:
+      'generateForBatch: re-payment relink (owner 2026-12-16) — links entries created moments ago in the same confirm tx ' +
+      '(PENDING) to the month invoice whose prior payouts were all cancelled/reversed; never a PAID entry',
   },
   {
     file: 'invoices/invoices.service.ts',
