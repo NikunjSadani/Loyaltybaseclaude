@@ -2788,10 +2788,14 @@ export default function NewKYCPage() {
             {/* OTP input */}
             <div className="space-y-3">
               <label className={labelCls}>Enter 6-digit OTP *</label>
-              <div className="flex gap-2">
+              {/* 375 px: an <input> flex item has min-width:auto = its intrinsic ~20-char size (wider still with the
+                  0.5em tracking), so it refused to shrink and pushed Verify past the card's right edge. min-w-0 + w-0
+                  let it take only the space left beside Verify; the tracking tightens on narrow screens. */}
+              <div className="flex gap-2 min-w-0" data-testid="otp-verify-row">
                 <input
                   autoFocus
-                  className="flex-1 border border-gray-200 rounded-xl px-3 py-3 text-lg text-center font-mono tracking-[0.5em] focus:outline-none focus:ring-2 focus:ring-[var(--brand-primary)]/20 focus:border-[var(--brand-primary)] bg-white"
+                  data-testid="otp-input"
+                  className="flex-1 min-w-0 w-0 border border-gray-200 rounded-xl px-3 py-3 text-lg text-center font-mono tracking-[0.3em] sm:tracking-[0.5em] focus:outline-none focus:ring-2 focus:ring-[var(--brand-primary)]/20 focus:border-[var(--brand-primary)] bg-white"
                   placeholder="· · · · · ·"
                   maxLength={6}
                   value={submitOtp}
