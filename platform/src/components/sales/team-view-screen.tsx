@@ -56,6 +56,7 @@ import {
   type MoneyKpi,
 } from '@/lib/sales-team';
 import { isInrUnit } from '@/lib/format-inr';
+import { useOutletTypeLabels } from '@/lib/platform/use-outlet-type-labels';
 import { displayPct, fmtAchievedWithUnit, fmtTargetWithUnit, formatPairLine, fmtSoFar, hasDisplayedAmount, targetStatus } from '@/lib/target-display';
 
 /* ─── Filter pill (shared select styling) ─────────────────────────────────────── */
@@ -326,6 +327,9 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
+  // Per-tenant outlet-type display names (e.g. Bajaj SSS→"RLP", WHOLESALER→"BSC"). Empty map for a
+  // tenant with no overrides ⇒ the API's global name is shown unchanged (Deoleo byte-identical).
+  const { label: outletTypeLabel } = useOutletTypeLabels();
 
   const [outletType, setOutletType] = useState<string>(() => searchParams.get('outletType') ?? 'ALL');
   const [program, setProgram] = useState<string>(() => searchParams.get('program') ?? 'ALL');
@@ -427,7 +431,7 @@ export function TeamViewScreen({ memberId }: { memberId?: string }) {
         <div className="flex items-center gap-1.5 overflow-x-auto" style={{ scrollbarWidth: 'none' }}>
           <Pill value={outletType} onChange={(v) => { setOutletType(v); syncUrl({ outletType: v }); }} active={outletType !== 'ALL'}>
             <option value="ALL">All outlet types</option>
-            {data.filterOptions.outletTypes.map((t) => <option key={t.code} value={t.code}>{t.name}</option>)}
+            {data.filterOptions.outletTypes.map((t) => <option key={t.code} value={t.code}>{outletTypeLabel(t.code, t.name)}</option>)}
           </Pill>
           <Pill value={program} onChange={(v) => { setProgram(v); syncUrl({ program: v }); }} active={program !== 'ALL'}>
             <option value="ALL">All programs</option>

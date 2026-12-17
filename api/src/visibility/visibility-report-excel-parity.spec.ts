@@ -136,6 +136,7 @@ function fakePrisma() {
     // No Visibility Guide row (D10 column absent — counts are display-independent either way).
     visibilityGuide: { findUnique: async () => null },
     client: { findUnique: async () => null },
+    outletTypeClientConfig: { findMany: async () => [] }, // per-tenant outlet-type display names (none = Deoleo)
     clientDomain: { findMany: async () => [{ domain: 'rewards.example.in', isPrimary: true }] },
     channelPartner: { findMany: async () => [] },
     salesUser: { findMany: async () => [] },

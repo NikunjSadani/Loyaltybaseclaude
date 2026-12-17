@@ -13,6 +13,7 @@
 import React from 'react';
 import { Info, X } from 'lucide-react';
 import { ALL_OUTLET_TYPES } from '@/lib/dashboard-outlet-type';
+import { useOutletTypeLabels } from '@/lib/platform/use-outlet-type-labels';
 
 export interface OutletTypeFilterProps {
   outletTypes: readonly string[] | null | undefined;
@@ -36,6 +37,8 @@ export function OutletTypeFilter({
   droppedOutletType,
   onDismissDropped,
 }: OutletTypeFilterProps) {
+  // Options/values are outlet-type CODES; show the tenant's display name (Bajaj SSS→"RLP"), else the code (Deoleo unchanged).
+  const { label: outletTypeLabel } = useOutletTypeLabels();
   const listed = outletTypes ?? [];
   // The active type is always an option (it may be missing from a failed / stale list).
   const options = value && !listed.includes(value) ? [value, ...listed] : listed;
@@ -60,7 +63,7 @@ export function OutletTypeFilter({
           >
             <option value={ALL_OUTLET_TYPES}>All outlet types</option>
             {options.map((t) => (
-              <option key={t} value={t}>{t}</option>
+              <option key={t} value={t}>{outletTypeLabel(t, t)}</option>
             ))}
           </select>
         </div>
@@ -73,7 +76,7 @@ export function OutletTypeFilter({
         >
           <Info className="w-3.5 h-3.5 mt-px shrink-0" aria-hidden="true" />
           <span className="min-w-0 break-words">
-            Outlet type “{droppedOutletType}” isn&apos;t available here — showing all outlet types.
+            Outlet type “{outletTypeLabel(droppedOutletType, droppedOutletType)}” isn&apos;t available here — showing all outlet types.
           </span>
           {onDismissDropped && (
             <button

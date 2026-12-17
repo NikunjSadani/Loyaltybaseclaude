@@ -77,6 +77,8 @@ interface World {
   days: DayRow[];
   /** program_settings newOutletCutoffDate (raw stored value); undefined = no row. */
   cutoff?: unknown;
+  /** Per-tenant outlet-type display names (code → displayName); absent = none (Deoleo). */
+  typeDisplay?: Record<string, string>;
   kyc: Kyc[];
   /** Outlet codes whose owner's CURRENT KYC is not approved (the approved-KYC gate); every other owner is approved. */
   kycNotApproved?: string[];
@@ -121,6 +123,10 @@ const onboardingReads = (prisma: { kycSubmission: { findMany: jest.Mock } }) =>
 function makePrisma(w: World) {
   const tenantOf = (r: { clientId?: string }) => r.clientId ?? T;
   return {
+    // Per-tenant outlet-type display names (none = Deoleo).
+    outletTypeClientConfig: {
+      findMany: jest.fn(async () => Object.entries(w.typeDisplay ?? {}).map(([code, displayName]) => ({ displayName, outletType: { code } }))),
+    },
     kpiDef: {
       findMany: jest.fn(async ({ where }: { where: { clientId: string } }) =>
         w.kpis
@@ -1118,6 +1124,17 @@ describe('same-store-growth export kind', () => {
       [`${monthLabel(PM)} total`, 2190.29, 100],
     ]);
     expect(sheets[1].rows[2][3]).toBe(`A live outlet active in ${monthLabel(PP)} but not in ${monthLabel(PM)}.`);
+  });
+
+  it('OTL: a tenant with outlet-type display names (Bajaj RETAIL→"RLP") gets them in the Outlet Type column + About filter', async () => {
+    const w = { ...base(), typeDisplay: { RETAIL: 'RLP' } };
+    const { sheets, out } = sink();
+    await SAME_STORE_GROWTH_KIND.run(ctx(w), SAME_STORE_GROWTH_KIND.parseParams({ month: PM, outletType: 'RETAIL' }, {} as JwtPayload), out as never);
+    const rows = Object.fromEntries(sheets[2].rows.map((r) => [r[0], r]));
+    expect(rows.A[2]).toBe('RLP');
+    expect(sheets[2].rows.some((r) => r[2] === 'RETAIL')).toBe(false);
+    const about = Object.fromEntries(sheets[0].rows.map((r) => [r[0], r[1]]));
+    expect(about['Outlet type']).toBe('RLP');
   });
 
   it('not comparable → About says why (the card’s text), no rows', async () => {

@@ -25,6 +25,7 @@ import {
 import { visibilityApi } from '@/lib/visibility';
 import { formCapturesLocation, type VisibilityConfig } from '@/lib/visibility-types';
 import { MASTER_OUTLET_TYPES } from '@/lib/platform/outlet-types';
+import { useOutletTypeLabels } from '@/lib/platform/use-outlet-type-labels';
 import { ROLE_LABELS, type SalesRole } from '@/lib/sales-role';
 import { WINDOW_STARTS } from '@/lib/visibility-window';
 import { ScopeMultiSelect } from '@/components/admin/scope-multi-select';
@@ -58,6 +59,8 @@ export function describeWindows(freq: number): string {
 }
 
 export function VisibilityConfigEditor() {
+  // Per-tenant outlet-type display names (Bajaj SSS→"RLP"); the CODE stays as secondary text on this config screen.
+  const { label: outletTypeLabel } = useOutletTypeLabels();
   const [config, setConfig] = useState<VisibilityConfig>(DEFAULT_CONFIG);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -223,8 +226,8 @@ export function VisibilityConfigEditor() {
                 className={`flex items-center gap-2 px-3 py-2 rounded-lg border cursor-pointer transition-colors ${on ? 'border-[var(--brand-primary)] bg-green-50' : 'border-gray-200 hover:border-gray-300'}`}>
                 <input type="checkbox" checked={on} onChange={() => toggleScope(t.code)}
                   aria-label={t.code} className="w-3.5 h-3.5 accent-[var(--brand-primary)]" />
-                <span className="text-xs font-medium text-gray-700">{t.name}</span>
-                {t.code !== t.name && <span className="text-[10px] font-mono text-gray-400">{t.code}</span>}
+                <span className="text-xs font-medium text-gray-700">{outletTypeLabel(t.code, t.name)}</span>
+                {t.code !== outletTypeLabel(t.code, t.name) && <span className="text-[10px] font-mono text-gray-400">{t.code}</span>}
               </label>
             );
           })}

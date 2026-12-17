@@ -21,6 +21,10 @@ vi.mock('@/lib/use-location-setting', async (importOriginal) => ({
   useLocationSetting: () => ({ lastKnown: false, gateEnabled: false, requireForForm: false, captureHold: false, settingsNote: false }),
 }));
 import type { SalesEligibleResponse } from '@/lib/visibility-types';
+// Outlet-type display labels: test double (empty map = no overrides, so every case above/below stays Deoleo-identical).
+vi.mock('@/lib/platform/use-outlet-type-labels', async () =>
+  (await import('@/lib/platform/__tests__/outlet-type-labels-test-double')).outletTypeLabelsModule);
+import { BAJAJ_OVERRIDES, resetOutletTypeOverrides, setOutletTypeOverrides } from '@/lib/platform/__tests__/outlet-type-labels-test-double';
 
 let mockSettings: { visibilityEnabled?: boolean; visibilityCaptureMode?: string } = {
   visibilityEnabled: true,
@@ -112,6 +116,7 @@ const MANAGER_RESP: SalesEligibleResponse = {
 };
 
 beforeEach(() => {
+  resetOutletTypeOverrides();
   mockSettings = { visibilityEnabled: true, visibilityCaptureMode: 'PHOTO_APPROVAL' };
   mockSettingsReady.current = true;
   getSalesEligible.mockReset();
@@ -324,5 +329,36 @@ describe('VIS-R2 — the compact reason wraps (two lines) instead of a hover-onl
     expect(photos).toHaveTextContent(`Counter: ${reason}`);
     expect(photos.className).toContain('line-clamp-2');
     expect(photos.className).not.toContain('truncate');
+  });
+});
+
+describe('VIS-OTL — the outlet line shows the tenant outlet-type label (owner 2026-12-16)', () => {
+  const typed: SalesEligibleResponse = {
+    windowKey: '2026-12-P1', window: { startDay: 1, endDay: 31 }, levelAllowed: true, members: [],
+    outlets: [
+      { outletId: 'o-s', outletCode: 'C-S', outletName: 'Sss Store', zone: null, state: null,
+        outletType: { code: 'SSS', name: 'SSS' }, captureId: null, status: null, currentVersion: null,
+        rejectionReason: null, windowState: 'due', canCapture: true },
+      { outletId: 'o-w', outletCode: 'C-W', outletName: 'Ws Store', zone: null, state: null,
+        outletType: { code: 'WHOLESALER', name: 'Wholesaler' }, captureId: null, status: null, currentVersion: null,
+        rejectionReason: null, windowState: 'due', canCapture: true },
+    ],
+  };
+
+  it('Bajaj overrides → "C-S · RLP" / "C-W · BSC"', async () => {
+    setOutletTypeOverrides(BAJAJ_OVERRIDES);
+    getSalesEligible.mockResolvedValue({ success: true, data: typed });
+    render(<SalesVisibilityPage />);
+    await screen.findByText('Sss Store');
+    expect(screen.getAllByText('C-S · RLP').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('C-W · BSC').length).toBeGreaterThan(0);
+  });
+
+  it('no overrides (Deoleo) → the global name, unchanged', async () => {
+    getSalesEligible.mockResolvedValue({ success: true, data: typed });
+    render(<SalesVisibilityPage />);
+    await screen.findByText('Sss Store');
+    expect(screen.getAllByText('C-S · SSS').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('C-W · Wholesaler').length).toBeGreaterThan(0);
   });
 });

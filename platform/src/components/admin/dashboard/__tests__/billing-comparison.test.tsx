@@ -21,6 +21,10 @@ import {
   comparisonMonthWords, deltaText, type BillingComparisonData,
 } from '../BillingComparison';
 import { istMonthKey } from '@/lib/ist-date';
+// Outlet-type display labels: test double (empty map = no overrides ⇒ every existing case stays Deoleo-identical).
+vi.mock('@/lib/platform/use-outlet-type-labels', async () =>
+  (await import('@/lib/platform/__tests__/outlet-type-labels-test-double')).outletTypeLabelsModule);
+import { BAJAJ_OVERRIDES, resetOutletTypeOverrides, setOutletTypeOverrides } from '@/lib/platform/__tests__/outlet-type-labels-test-double';
 
 // Flake rule: never below the suite's 15 s async default (RTL asyncUtilTimeout).
 const T = { timeout: 15_000 };
@@ -85,6 +89,7 @@ const calls = (fn: ReturnType<typeof vi.fn>, prefix: string) =>
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.clearAllMocks();
+  resetOutletTypeOverrides();
 });
 
 describe('helpers', () => {
@@ -323,5 +328,25 @@ describe('BillingComparison', () => {
     render(<BillingComparison month={CUR} />);
     expect(await screen.findByTestId('billing-vs-last-month', {}, T)).toHaveTextContent('vs last month (to day 31; day 30 last month):');
     expect(screen.getByTestId('billing-vs-3-month-avg')).toHaveTextContent('to day 31, or the last day of a shorter month');
+  });
+});
+
+describe('BillingComparison — slower drill-down filter line uses the tenant outlet-type label (owner 2026-12-16)', () => {
+  async function open() {
+    mockFetch(() => payload());
+    render(<BillingComparison month={CUR} program="" outletType="SSS" />);
+    fireEvent.click(await screen.findByTestId('billing-slower-than-usual', {}, T));
+    await screen.findByText('Shop 1-0', {}, T);
+  }
+
+  it('BC-OTL1 (Bajaj): "Outlet type: RLP"', async () => {
+    setOutletTypeOverrides(BAJAJ_OVERRIDES);
+    await open();
+    expect(screen.getByText(/Outlet type: RLP/)).toBeInTheDocument();
+  });
+
+  it('BC-OTL2 (no overrides): "Outlet type: SSS" (unchanged)', async () => {
+    await open();
+    expect(screen.getByText(/Outlet type: SSS/)).toBeInTheDocument();
   });
 });

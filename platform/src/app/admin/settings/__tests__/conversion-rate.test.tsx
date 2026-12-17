@@ -48,6 +48,10 @@ vi.mock('@/lib/gifsy-settings', async (importOriginal) => {
   return { ...actual, saveGifsySettings: vi.fn().mockResolvedValue(true) };
 });
 
+// Outlet-type display labels: test double (empty map = no overrides ⇒ every existing case stays Deoleo-identical).
+vi.mock('@/lib/platform/use-outlet-type-labels', async () =>
+  (await import('@/lib/platform/__tests__/outlet-type-labels-test-double')).outletTypeLabelsModule);
+import { BAJAJ_OVERRIDES, resetOutletTypeOverrides, setOutletTypeOverrides } from '@/lib/platform/__tests__/outlet-type-labels-test-double';
 import SettingsPage from '../page';
 import { saveGifsySettings } from '@/lib/gifsy-settings';
 
@@ -140,5 +144,27 @@ describe('Conversion Rate settings card', () => {
     await waitFor(() => expect(input).toHaveValue(1));
     expect(input).toBeDisabled();
     expect(screen.queryByTestId('conversion-rate-save')).not.toBeInTheDocument();
+  });
+});
+
+describe('Tier Management — class headings use the tenant outlet-type label (owner 2026-12-16)', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    vi.clearAllMocks();
+    mockRole = 'GIFSY_ADMIN';
+    resetOutletTypeOverrides();
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('no server in test')));
+  });
+
+  it('TM-OTL1 (Bajaj): "RLP" / "BSC" / "Sub-stockist"', () => {
+    setOutletTypeOverrides(BAJAJ_OVERRIDES);
+    render(<SettingsPage />);
+    for (const h of ['RLP', 'BSC', 'Sub-stockist']) expect(screen.getByRole('heading', { level: 3, name: h })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { level: 3, name: 'Wholesaler' })).toBeNull();
+  });
+
+  it('TM-OTL2 (no overrides): "SSS" / "Wholesaler" / "Sub-stockist" (unchanged)', () => {
+    render(<SettingsPage />);
+    for (const h of ['SSS', 'Wholesaler', 'Sub-stockist']) expect(screen.getByRole('heading', { level: 3, name: h })).toBeInTheDocument();
   });
 });

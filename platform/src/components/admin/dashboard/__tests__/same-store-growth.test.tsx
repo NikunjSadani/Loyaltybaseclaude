@@ -9,6 +9,10 @@ import { vi, describe, it, expect, afterEach } from 'vitest';
 import { SameStoreGrowthSection, normaliseSameStore, sharePctOf, SAME_STORE_URL, SAME_STORE_EXPORT_URL } from '../SameStoreGrowthSection';
 import { buildBridgeRows } from '../SameStoreBridgeChart';
 import { currentIstMonth } from '@/lib/visibility-report';
+// Outlet-type display labels: test double (empty map = no overrides ⇒ every existing case stays Deoleo-identical).
+vi.mock('@/lib/platform/use-outlet-type-labels', async () =>
+  (await import('@/lib/platform/__tests__/outlet-type-labels-test-double')).outletTypeLabelsModule);
+import { BAJAJ_OVERRIDES, resetOutletTypeOverrides, setOutletTypeOverrides } from '@/lib/platform/__tests__/outlet-type-labels-test-double';
 
 // recharts' ResponsiveContainer measures 0×0 in jsdom — stub it so the chart mounts quietly.
 vi.mock('recharts', async (importOriginal) => {
@@ -86,6 +90,7 @@ const calls = (fn: ReturnType<typeof vi.fn>) => fn.mock.calls.map((c) => String(
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.clearAllMocks();
+  resetOutletTypeOverrides();
 });
 
 describe('SameStoreGrowthSection', () => {
@@ -505,5 +510,39 @@ describe('SameStoreGrowthSection', () => {
     expect(screen.getByTestId('same-store-bridge-LOST-share')).toHaveTextContent('5.2% of 1–5 Dec sales');
     expect(screen.getByTestId('same-store-partial')).toHaveTextContent('(1–5 Nov 2026 vs 1–5 Dec 2026)');
     expect(screen.getByTestId('same-store-definitions')).toHaveTextContent('1–5 Nov 2026 vs 1–5 Dec 2026');
+  });
+});
+
+describe('SameStoreGrowthSection — tenant outlet-type labels (owner 2026-12-16)', () => {
+  const TYPED = {
+    ...DATA,
+    breakdown: {
+      ...DATA.breakdown,
+      outletType: [
+        { ...DATA.breakdown.outletType[0], key: 'SSS', label: 'SSS' },
+        { ...DATA.breakdown.outletType[1], key: 'WHOLESALER', label: 'WHOLESALER' },
+        { ...DATA.breakdown.outletType[1], key: '', label: 'No outlet type' },
+      ],
+    },
+  };
+
+  it('SS-OTL1 (Bajaj): breakdown rows + the "For:" filter text show RLP / BSC; "No outlet type" untouched', async () => {
+    setOutletTypeOverrides(BAJAJ_OVERRIDES);
+    mockFetch(() => okJson(TYPED));
+    render(<SameStoreGrowthSection program="" month={CUR} outletType="WHOLESALER" />);
+    const table = await screen.findByTestId('same-store-breakdown');
+    expect(within(table).getByRole('rowheader', { name: 'RLP' })).toBeInTheDocument();
+    expect(within(table).getByRole('rowheader', { name: 'BSC' })).toBeInTheDocument();
+    expect(within(table).getByRole('rowheader', { name: 'No outlet type' })).toBeInTheDocument();
+    expect(screen.getByTestId('same-store-download-for')).toHaveTextContent('Outlet type: BSC');
+  });
+
+  it('SS-OTL2 (no overrides): the API labels + raw code, unchanged', async () => {
+    mockFetch(() => okJson(TYPED));
+    render(<SameStoreGrowthSection program="" month={CUR} outletType="WHOLESALER" />);
+    const table = await screen.findByTestId('same-store-breakdown');
+    expect(within(table).getByRole('rowheader', { name: 'SSS' })).toBeInTheDocument();
+    expect(within(table).getByRole('rowheader', { name: 'WHOLESALER' })).toBeInTheDocument();
+    expect(screen.getByTestId('same-store-download-for')).toHaveTextContent('Outlet type: WHOLESALER');
   });
 });

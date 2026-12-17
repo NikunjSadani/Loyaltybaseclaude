@@ -36,6 +36,7 @@ import {
 } from '@/lib/visibility-types';
 import { useGifsySettings, useGifsySettingsReady } from '@/lib/gifsy-settings';
 import { VisibilityCaptureSheet } from './VisibilityCaptureSheet';
+import { useOutletTypeLabels } from '@/lib/platform/use-outlet-type-labels';
 
 /* ─── Window-state presentation ──────────────────────────────────────────────── */
 
@@ -131,6 +132,8 @@ function FilterPill({
 
 function SalesVisibilityContent() {
   const settings = useGifsySettings();
+  // Per-tenant outlet-type display names (e.g. Bajaj SSS→"RLP"); empty map ⇒ global name (Deoleo unchanged).
+  const { label: outletTypeLabel } = useOutletTypeLabels();
   // false only while hydrating (settings = SSR defaults) — see useGifsySettingsReady.
   const settingsReady = useGifsySettingsReady();
   const captureMode = settings.visibilityCaptureMode ?? 'PHOTO_APPROVAL';
@@ -493,7 +496,7 @@ function SalesVisibilityContent() {
                   </span>
                 </div>
                 <p className="text-xs text-gray-400 mt-0.5 truncate">
-                  {o.outletCode}{o.outletType ? ` · ${o.outletType.name}` : ''}
+                  {o.outletCode}{o.outletType ? ` · ${outletTypeLabel(o.outletType.code, o.outletType.name)}` : ''}
                 </p>
                 {rejectionNote}
               </div>
@@ -537,7 +540,7 @@ function SalesVisibilityContent() {
                     </span>
                   </div>
                   <p className="text-xs text-gray-400 mt-0.5 truncate">
-                    {o.outletCode}{o.outletType ? ` · ${o.outletType.name}` : ''}
+                    {o.outletCode}{o.outletType ? ` · ${outletTypeLabel(o.outletType.code, o.outletType.name)}` : ''}
                   </p>
                   {rejectionNote}
                 </div>

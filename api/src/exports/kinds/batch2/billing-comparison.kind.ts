@@ -11,6 +11,7 @@ import type { JwtPayload } from '../../../common/decorators/current-user.decorat
 import { istDateTimeCell, istMonthKey } from '../../../common/ist-date';
 import type { ExportKindDef, ExportRunContext } from '../../export-kinds';
 import type { XlsxStreamWriter } from '../../../common/xlsx-stream';
+import { labelForCode, loadOutletTypeDisplayNamesByCode } from '../../../common/outlet-type-display';
 import { type BillingProgressFilters, parseBillingProgressFilters } from '../../../admin-core/dashboards/billing-progress';
 import { loadBillingComparison, type BillingComparisonData } from '../../../admin-core/dashboards/billing-comparison';
 import { unitSuffix } from './billing-progress.kind';
@@ -41,6 +42,8 @@ export function comparisonStatusText(d: BillingComparisonData): string {
 
 async function run(ctx: ExportRunContext, p: BillingComparisonExportParams, out: XlsxStreamWriter): Promise<{ rowCount: number }> {
   const data = await loadBillingComparison(ctx.prisma, ctx.clientId, p, ctx.now);
+  // Per-tenant outlet-type display names (Bajaj SSS→"RLP"); empty for Deoleo ⇒ the code, unchanged.
+  const typeDisplay = await loadOutletTypeDisplayNamesByCode(ctx.prisma, ctx.clientId);
   const suffix = unitSuffix(data.kpi?.unit);
   const day = data.compareDay;
 
@@ -56,7 +59,7 @@ async function run(ctx: ExportRunContext, p: BillingComparisonExportParams, out:
     ['3-month average', data.reason ? '—' : data.threeMonthAvg.available ? 'Compared' : (data.threeMonthAvg.message ?? '3-month average not available.')],
     ['% of last month', 'This month to the day ÷ last month to the same day × 100 (79.9 = 79.9%), rounded down to 1 decimal'],
     ['Program', p.program ?? 'All programs'],
-    ['Outlet type', p.outletType ?? 'All outlet types'],
+    ['Outlet type', p.outletType ? labelForCode(typeDisplay, p.outletType, p.outletType) : 'All outlet types'],
     ['Manager', p.managerId ? (data.managerName ?? 'Unknown manager') + ' (and their team)' : 'Everyone'],
     ['Outlets counted', OVERVIEW_KYC_SCOPE_NOTE],
     [

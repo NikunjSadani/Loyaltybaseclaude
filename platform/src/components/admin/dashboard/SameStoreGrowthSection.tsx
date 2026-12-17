@@ -35,6 +35,7 @@ import { MonthlyCardNote } from './MonthPicker';
 import { type BridgeStep, SameStoreBridgeChart, fmtSignedAmount } from './SameStoreBridgeChart';
 import { DefinitionTooltip } from './DefinitionTooltip';
 import { KYC_SCOPE_LABEL } from '@/lib/overview-kyc-scope';
+import { useOutletTypeLabels } from '@/lib/platform/use-outlet-type-labels';
 
 /** Backend export kind (api/src/exports — `same-store-growth`). */
 export const SAME_STORE_EXPORT_KIND = 'same-store-growth';
@@ -425,6 +426,8 @@ export function SameStoreGrowthSection({
   const [unsupported, setUnsupported] = useState(false);
   const [dim, setDim] = useState<BreakdownDim>('outletType');
   const exportAction = useDownloadAction();
+  // The outlet-type filter is a CODE → tenant display name when overridden (Bajaj SSS→"RLP"; Deoleo unchanged).
+  const { label: outletTypeLabel } = useOutletTypeLabels();
 
   useEffect(() => {
     if (!programReady || !monthReady) return;
@@ -474,7 +477,7 @@ export function SameStoreGrowthSection({
   const unit = data?.kpi?.unit ?? 'INR';
   const forBits = [COMPARE_OPTIONS.find((o) => o.value === compare)?.label ?? compare];
   if (program) forBits.push(`Program: ${program}`);
-  if (outletType) forBits.push(`Outlet type: ${outletType}`);
+  if (outletType) forBits.push(`Outlet type: ${outletTypeLabel(outletType, outletType)}`);
   if (managerId) forBits.push(`Manager: ${managerName ?? 'selected manager'} (and team)`);
 
   const toggle = (
@@ -656,6 +659,9 @@ function SameStoreBody({
   const dimMeta = BREAKDOWN_OPTIONS.find((o) => o.value === dim) ?? BREAKDOWN_OPTIONS[0];
   const u = isInrUnit(unit) ? ' (₹)' : unit.trim() ? ` (${unit.trim()})` : '';
   const th = 'font-semibold px-3 py-2';
+  // "Outlet type" breakdown rows are keyed by CODE (label = code) → tenant display name when overridden.
+  const { label: outletTypeLabel } = useOutletTypeLabels();
+  const rowLabel = (r: SameStoreBreakdownRow) => (dim === 'outletType' && r.key ? outletTypeLabel(r.key, r.label) : r.label);
 
   return (
     <>
@@ -792,7 +798,7 @@ function SameStoreBody({
               )}
               {rows.map((r) => (
                 <tr key={r.key} className="border-t border-gray-50" data-testid="same-store-breakdown-row">
-                  <th scope="row" className="px-3 py-2 text-left font-medium text-gray-800 min-w-[7rem]">{r.label}</th>
+                  <th scope="row" className="px-3 py-2 text-left font-medium text-gray-800 min-w-[7rem]">{rowLabel(r)}</th>
                   <td className="px-3 py-2 text-right text-gray-700">{fmtInt(r.outlets)}</td>
                   <td className="px-3 py-2 text-right text-gray-600 whitespace-nowrap">{fmtAchievedWithUnit(r.previous, unit)}</td>
                   <td className="px-3 py-2 text-right font-semibold text-gray-800 whitespace-nowrap">{fmtAchievedWithUnit(r.current, unit)}</td>

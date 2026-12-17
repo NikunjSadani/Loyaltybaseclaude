@@ -82,6 +82,7 @@ import {
 } from '../../../visibility/visibility-guide.read';
 import { isGuideMonth } from '../../../visibility/visibility-guide.resolve';
 import type { ExportKindDef, ExportRunContext } from '../../export-kinds';
+import { labelForCode, loadOutletTypeDisplayNamesByCode } from '../../../common/outlet-type-display';
 import { BATCH1_PAGE_SIZE, optionalString, rawObject, utcDateKey } from './common';
 
 export interface VisibilityCapturesParams {
@@ -371,6 +372,8 @@ async function runVisibilityCaptures(
   // Portal go-live = the earliest capture with no imported (old-app) photo. Windows before it are old-app history,
   // which only holds approved visits -> no "Missed" for them (shared helper, also used by the dashboards).
   const goLive = await visibilityPortalGoLive(prisma, clientId);
+  // Per-tenant outlet-type display names (Bajaj SSS→"RLP"); empty for Deoleo ⇒ the global name, unchanged.
+  const typeDisplay = await loadOutletTypeDisplayNamesByCode(prisma, clientId);
 
   // ── Photo links: the tenant's primary portal host ──
   const domainRows = await prisma.clientDomain.findMany({ where: { clientId }, select: { domain: true, isPrimary: true } });
@@ -515,7 +518,7 @@ async function runVisibilityCaptures(
             partnerId: true,
             latitude: true,
             longitude: true,
-            outletType: { select: { name: true } },
+            outletType: { select: { code: true, name: true } },
           },
         },
       },
@@ -664,7 +667,7 @@ async function runVisibilityCaptures(
       await main.addRow([
         c.outletCode,
         c.outlet?.name ?? c.outletName,
-        c.outlet?.outletType?.name ?? '',
+        c.outlet?.outletType ? labelForCode(typeDisplay, c.outlet.outletType.code, c.outlet.outletType.name ?? '') : '',
         c.outlet?.programName ?? '',
         c.outlet?.programCategory ?? '',
         c.outlet?.city ?? '',
@@ -853,7 +856,7 @@ async function runVisibilityCaptures(
             state: true,
             programName: true,
             programCategory: true,
-            outletType: { select: { name: true } },
+            outletType: { select: { code: true, name: true } },
           },
           orderBy: [{ outletCode: 'asc' }, { id: 'asc' }],
           take: BATCH1_PAGE_SIZE,
@@ -902,7 +905,7 @@ async function runVisibilityCaptures(
           await notCaptured.addRow([
             o.outletCode,
             o.name,
-            o.outletType?.name ?? '',
+            o.outletType ? labelForCode(typeDisplay, o.outletType.code, o.outletType.name ?? '') : '',
             o.programName ?? '',
             o.programCategory ?? '',
             o.city ?? '',

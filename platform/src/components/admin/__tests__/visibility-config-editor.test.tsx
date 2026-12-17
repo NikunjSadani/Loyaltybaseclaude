@@ -39,9 +39,14 @@ const SCOPE_OPTIONS = {
   subPrograms: [{ value: 'Lite', inSettings: true }, { value: 'Legacy', inSettings: false }],
 };
 
+// Outlet-type display labels: test double (empty map = no overrides ⇒ every existing case stays Deoleo-identical).
+vi.mock('@/lib/platform/use-outlet-type-labels', async () =>
+  (await import('@/lib/platform/__tests__/outlet-type-labels-test-double')).outletTypeLabelsModule);
+import { BAJAJ_OVERRIDES, resetOutletTypeOverrides, setOutletTypeOverrides } from '@/lib/platform/__tests__/outlet-type-labels-test-double';
 import { VisibilityConfigEditor, describeWindows } from '../VisibilityConfigEditor';
 
 beforeEach(() => {
+  resetOutletTypeOverrides();
   apiGet.mockReset();
   apiGet.mockImplementation(async (url: string) => {
     if (url === '/api/admin/kpis/scope-options') return { success: true, data: SCOPE_OPTIONS };
@@ -245,5 +250,27 @@ describe('VISCFG — VisibilityConfigEditor', () => {
     fireEvent.click(screen.getByRole('button', { name: /save configuration/i }));
     await waitFor(() => expect(setConfig).toHaveBeenCalledTimes(1));
     expect(setConfig.mock.calls[0][0]).toMatchObject({ programs: [], subPrograms: [] });
+  });
+});
+
+describe('VISCFG-OTL — Outlet scope checkboxes show the tenant outlet-type label (owner 2026-12-16)', () => {
+  const cfg = { success: true, data: { outletScope: ['SSS'], frequencyPerMonth: 1, allowedSalesLevels: ['SO'], geoFence: { enabled: false, radiusMeters: 50 } } };
+  const scopeLabel = (code: string) => screen.getByLabelText(code).closest('label')!;
+
+  it('Bajaj: SSS reads "RLP" with the code as secondary text; WHOLESALER reads "BSC"', async () => {
+    setOutletTypeOverrides(BAJAJ_OVERRIDES);
+    getConfig.mockResolvedValue(cfg);
+    render(<VisibilityConfigEditor />);
+    await screen.findByLabelText('SSS');
+    expect(scopeLabel('SSS')).toHaveTextContent(/^RLPSSS$/);
+    expect(scopeLabel('WHOLESALER')).toHaveTextContent(/^BSCWHOLESALER$/);
+  });
+
+  it('no overrides: the master names, unchanged', async () => {
+    getConfig.mockResolvedValue(cfg);
+    render(<VisibilityConfigEditor />);
+    await screen.findByLabelText('SSS');
+    expect(scopeLabel('SSS')).toHaveTextContent(/^SSS$/);
+    expect(scopeLabel('WHOLESALER')).toHaveTextContent(/^WholesalerWHOLESALER$/);
   });
 });

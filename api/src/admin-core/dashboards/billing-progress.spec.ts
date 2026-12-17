@@ -53,6 +53,8 @@ interface World {
   salesUsers: Array<{ id: string; reportingToId: string | null; level: number; code: string; name: string; clientId?: string; isActive?: boolean; deletedAt?: Date | null }>;
   lastApply?: { importId: string; createdAt: Date; appliedById: string; definitionsSnapshot: unknown; clientId?: string; month: string } | null;
   monthSummaries?: unknown;
+  /** Per-tenant outlet-type display names (code → displayName); absent = none (Deoleo). */
+  typeDisplay?: Record<string, string>;
 }
 
 const T = 'bajaj';
@@ -60,6 +62,10 @@ const T = 'bajaj';
 function makePrisma(w: World) {
   const tenantOf = (r: { clientId?: string }) => r.clientId ?? T;
   return {
+    // Per-tenant outlet-type display names (none = Deoleo).
+    outletTypeClientConfig: {
+      findMany: jest.fn(async () => Object.entries(w.typeDisplay ?? {}).map(([code, displayName]) => ({ displayName, outletType: { code } }))),
+    },
     kpiDef: {
       findMany: jest.fn(async ({ where }: { where: Record<string, unknown> }) =>
         w.kpis
@@ -761,6 +767,36 @@ describe('billing-progress-outlets export kind', () => {
       'Target (₹)', 'Billed (₹)', 'Achievement %', 'Note',
     ]);
     expect(sheets[1].rows[0]).toEqual(['B', 'Outlet B', '', 'RETAIL', '', '', 100, 0, 0, '']);
+  });
+
+  it('OTL: a tenant with outlet-type display names (Bajaj RETAIL→"RLP") gets them in the Outlet Type column + About filter', async () => {
+    const prisma = makePrisma(
+      world({
+        outlets: [{ code: 'A' }, { code: 'B' }],
+        targets: [
+          { outletCode: 'A', month: PAST, targetValues: { TOTAL: 100 } },
+          { outletCode: 'B', month: PAST, targetValues: { TOTAL: 100 } },
+        ],
+        sales: [{ outletCode: 'A', month: PAST, kpiValues: { TOTAL: 100 } }],
+        typeDisplay: { RETAIL: 'RLP' },
+      }),
+    );
+    const sheets: Array<{ name: string; headers: string[]; rows: unknown[][] }> = [];
+    const out = {
+      addSheet: async (name: string, h: string[]) => {
+        const sh = { name, headers: h, rows: [] as unknown[][] };
+        sheets.push(sh);
+        return { addRow: async (r: unknown[]) => void sh.rows.push(r), rowCount: 0 };
+      },
+    };
+    const params = BILLING_PROGRESS_OUTLETS_KIND.parseParams({ bucket: 'NOT_STARTED', month: PAST, outletType: 'RETAIL' }, {} as JwtPayload);
+    await BILLING_PROGRESS_OUTLETS_KIND.run(
+      { prisma, clientId: T, now: new Date(), user: {} as JwtPayload, moduleRef: {} } as never,
+      params,
+      out as never,
+    );
+    expect(sheets[1].rows[0]).toEqual(['B', 'Outlet B', '', 'RLP', '', '', 100, 0, 0, '']);
+    expect(sheets[0].rows).toContainEqual(['Outlet type', 'RLP']);
   });
 
   it('N9 About sheet: month, KPI, filters (manager NAME), data as of, generated at (IST); non-INR units', async () => {

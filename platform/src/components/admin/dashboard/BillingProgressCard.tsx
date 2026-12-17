@@ -38,6 +38,7 @@ import { usePermissions } from '@/lib/use-permissions';
 import {
   TVS_REPORT_URL, canDownloadTargetVsSales, describeTvsFilters, isTvsBucketKey, tvsQueryString,
 } from '@/lib/target-vs-sales';
+import { useOutletTypeLabels } from '@/lib/platform/use-outlet-type-labels';
 import { kycScopeNoteText } from '@/lib/overview-kyc-scope';
 
 /** Backend: BILLING_PROGRESS_OUTLETS_KIND_ID (api/src/exports/kinds/batch2/billing-progress.kind.ts). */
@@ -352,6 +353,8 @@ export function BillingScopeFilters({
   onOutletTypeChange: (v: string) => void;
   onManagerChange: (v: string) => void;
 }) {
+  // Outlet-type options are CODES; show the tenant's display name (Bajaj SSS→"RLP"), else the code (Deoleo unchanged).
+  const { label: outletTypeLabel } = useOutletTypeLabels();
   const managerGroups = useMemo(() => {
     const groups = new Map<string, BillingManager[]>();
     for (const m of options.managers) {
@@ -379,8 +382,8 @@ export function BillingScopeFilters({
             onChange={(e) => onOutletTypeChange(e.target.value)}
           >
             <option value="">All outlet types</option>
-            {outletType && !options.outletTypes.includes(outletType) && <option value={outletType}>{outletType} (no longer listed)</option>}
-            {options.outletTypes.map((t) => <option key={t} value={t}>{t}</option>)}
+            {outletType && !options.outletTypes.includes(outletType) && <option value={outletType}>{outletTypeLabel(outletType, outletType)} (no longer listed)</option>}
+            {options.outletTypes.map((t) => <option key={t} value={t}>{outletTypeLabel(t, t)}</option>)}
           </select>
         </div>
       )}
@@ -891,6 +894,8 @@ function BillingDrillDown({
   cardRefetching?: boolean;
   onClose: () => void;
 }) {
+  // Row + filter-chip outlet types are CODES → tenant display name when overridden (Deoleo unchanged).
+  const { label: outletTypeLabel } = useOutletTypeLabels();
   const [page, setPage] = useState(1);
   const [result, setResult] = useState<BillingOutletsPage | null>(null);
   // Last known total / page size — paging keeps working after a failed page load.
@@ -943,7 +948,7 @@ function BillingDrillDown({
 
   const filterBits = [monthLabel];
   if (filters.program) filterBits.push(`Program: ${filters.program}`);
-  if (filters.outletType) filterBits.push(`Outlet type: ${filters.outletType}`);
+  if (filters.outletType) filterBits.push(`Outlet type: ${outletTypeLabel(filters.outletType, filters.outletType)}`);
   if (filters.managerId) filterBits.push(`Manager: ${managerName ?? 'selected manager'} (and team)`);
 
   const u = unitHeader(unit);
@@ -1057,7 +1062,7 @@ function BillingDrillDown({
                     <td className="px-3 py-2 text-gray-600">{r.soName ?? '—'}</td>
                     <td className={`px-3 py-2 text-gray-600 ${wide}`}>{r.asmName ?? '—'}</td>
                     <td className={`px-3 py-2 text-gray-600 ${wide}`}>{r.program ?? '—'}</td>
-                    <td className={`px-3 py-2 text-gray-600 ${wide}`}>{r.outletType ?? '—'}</td>
+                    <td className={`px-3 py-2 text-gray-600 ${wide}`}>{r.outletType ? outletTypeLabel(r.outletType, r.outletType) : '—'}</td>
                   </tr>
                 ))}
               </tbody>

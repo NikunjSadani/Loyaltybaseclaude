@@ -13,6 +13,7 @@ import type { JwtPayload } from '../../../common/decorators/current-user.decorat
 import { istDateTimeCell, istMonthKey } from '../../../common/ist-date';
 import type { ExportKindDef, ExportRunContext } from '../../export-kinds';
 import type { XlsxStreamWriter } from '../../../common/xlsx-stream';
+import { labelForCode, loadOutletTypeDisplayNamesByCode } from '../../../common/outlet-type-display';
 import {
   billingListLabel,
   monthStatusOf,
@@ -71,6 +72,8 @@ export function unitSuffix(unit: string | null | undefined): string {
 async function run(ctx: ExportRunContext, p: BillingProgressExportParams, out: XlsxStreamWriter): Promise<{ rowCount: number }> {
   const { bucket, ...filters } = p;
   const data = await loadBillingProgress(ctx.prisma, ctx.clientId, filters, ctx.now);
+  // Per-tenant outlet-type display names (Bajaj SSS→"RLP"); empty for Deoleo ⇒ the code, unchanged.
+  const typeDisplay = await loadOutletTypeDisplayNamesByCode(ctx.prisma, ctx.clientId);
   const suffix = unitSuffix(data.kpi?.unit);
   // Not-approved outlets the card would have put in THIS list (bucket-accurate — audit 2026-12-09).
   const inList = selectKycExcludedRows(data, bucket).length;
@@ -83,7 +86,7 @@ async function run(ctx: ExportRunContext, p: BillingProgressExportParams, out: X
     ['Month', monthWords(data.month)],
     ['KPI', data.kpi ? `${data.kpi.label} (${data.kpi.code})` : 'No enabled KPI'],
     ['Program', filters.program ?? 'All programs'],
-    ['Outlet type', filters.outletType ?? 'All outlet types'],
+    ['Outlet type', filters.outletType ? labelForCode(typeDisplay, filters.outletType, filters.outletType) : 'All outlet types'],
     ['Manager', filters.managerId ? (data.managerName ?? 'Unknown manager') + ' (and their team)' : 'Everyone'],
     ['Data as of', data.asOf ?? 'No sales uploaded for this month yet'],
     [
@@ -120,7 +123,7 @@ async function run(ctx: ExportRunContext, p: BillingProgressExportParams, out: X
       r.outletCode,
       r.outletName,
       r.program ?? '',
-      r.outletType ?? '',
+      r.outletType ? labelForCode(typeDisplay, r.outletType, r.outletType) : '',
       r.soName ?? '',
       r.asmName ?? '',
       r.target,

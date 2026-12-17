@@ -72,7 +72,8 @@ function mockOk(body: unknown) {
   return fn;
 }
 const urls = (fn: ReturnType<typeof vi.fn>) =>
-  fn.mock.calls.map((c) => String(c[0])).filter((u) => !u.startsWith('/api/auth/me'));
+  // /api/settings/outlet-types = the OutletTypeFilter's per-tenant display-name read (useOutletTypeLabels), not a dashboard request.
+  fn.mock.calls.map((c) => String(c[0])).filter((u) => !u.startsWith('/api/auth/me') && !u.startsWith('/api/settings/outlet-types'));
 
 afterEach(() => {
   vi.unstubAllGlobals();

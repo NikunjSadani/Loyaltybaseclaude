@@ -38,6 +38,7 @@
 import { BadRequestException } from '@nestjs/common';
 import { flooredTargetPct } from '../../../common/target-math';
 import { appliesToOutlet, kpiAppliesTo, type AppliesTo } from '../../../common/applies-to/applies-to';
+import { labelForCode, loadOutletTypeDisplayNamesByCode } from '../../../common/outlet-type-display';
 import type { JwtPayload } from '../../../common/decorators/current-user.decorator';
 import { istDateTimeCell } from '../../../common/ist-date';
 import { TargetVsSalesQueryDto } from '../../../admin-programs/dto/reports.dto';
@@ -195,6 +196,8 @@ export interface TargetVsSalesMeta {
   hierarchy: OutletHierarchyResolver;
   /** kycScope APPROVED: live outlets (in the filters / bucket) left out because their KYC is not approved (0 under ALL). */
   kycNotApproved: number;
+  /** Per-tenant outlet-type display names by CODE (Bajaj SSS→"RLP"); empty/absent ⇒ the code (Deoleo unchanged). */
+  typeDisplayByCode?: ReadonlyMap<string, string>;
 }
 
 export interface TargetVsSalesSink {
@@ -228,6 +231,7 @@ export async function runTargetVsSales(
   const bucketAppliesTo = kpiOutletPredicate(bucketKpi);
 
   const hierarchy = await loadOutletHierarchyResolver(prisma as never, clientId);
+  const typeDisplayByCode = await loadOutletTypeDisplayNamesByCode(prisma, clientId);
   const { downline, managerName } = resolveBillingManagerScope(hierarchy.salesUsers, p.managerId);
   const outletFiltered = !!(p.program || p.outletType || p.managerId);
 
@@ -248,6 +252,7 @@ export async function runTargetVsSales(
     managerName,
     hierarchy,
     kycNotApproved: 0,
+    typeDisplayByCode,
   };
   /** Longer range + bucket: the not-approved live outlets in that bucket in at least one month. */
   const kycExcludedInBucket = new Set<string>();
@@ -308,7 +313,7 @@ export async function runTargetVsSales(
         if (!outletPassesBillingFilters({ programName: o.programName ?? null, outletType: typeCode, repIds }, p, downline)) continue;
       }
       const facets = o ? { outletType: typeCode, program: o.programName ?? null, subProgram: o.programCategory ?? null } : undefined;
-      const type = o?.outletType?.code || '';
+      const type = o?.outletType?.code ? labelForCode(typeDisplayByCode, o.outletType.code, o.outletType.code) : '';
       const master = (v: string | null | undefined) => (typeof v === 'string' && v.trim() ? v.trim() : AREA_NOT_SET);
       const masterCells: XlsxCell[] = [
         master(o?.programName),
@@ -437,7 +442,7 @@ export function targetVsSalesAbout(
     ['Report', 'Target vs Sales Performance'],
     ['Period', p.fromMonth === p.toMonth ? monthWords(p.fromMonth) : `${monthWords(p.fromMonth)} – ${monthWords(p.toMonth)}`],
     ['Programme filter', p.program ?? 'All programmes'],
-    ['Outlet type filter', p.outletType ?? 'All outlet types'],
+    ['Outlet type filter', p.outletType ? labelForCode(meta.typeDisplayByCode ?? new Map(), p.outletType, p.outletType) : 'All outlet types'],
     [
       'Sales manager filter',
       p.managerId ? `${meta.managerName ?? 'Unknown or removed manager — no outlets match'}${meta.managerName ? ' (and everyone below them)' : ''}` : 'Everyone',

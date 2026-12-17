@@ -22,6 +22,10 @@ import KycDashboardPage from '../page';
 import { dashboardProgramStorageKey } from '@/lib/dashboard-program';
 import { dashboardMonthStorageKey } from '@/lib/dashboard-month';
 import { currentIstMonth, monthLabel, monthOptions } from '@/lib/visibility-report';
+// Outlet-type display labels: test double (empty map = no overrides ⇒ every existing case stays Deoleo-identical).
+vi.mock('@/lib/platform/use-outlet-type-labels', async () =>
+  (await import('@/lib/platform/__tests__/outlet-type-labels-test-double')).outletTypeLabelsModule);
+import { BAJAJ_OVERRIDES, resetOutletTypeOverrides, setOutletTypeOverrides } from '@/lib/platform/__tests__/outlet-type-labels-test-double';
 
 const CUR = currentIstMonth();
 const PREV = monthOptions(2)[1].value;
@@ -95,6 +99,7 @@ function mockFetchOk() {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.clearAllMocks();
+  resetOutletTypeOverrides();
   try { window.sessionStorage.clear(); } catch { /* ignore */ }
   window.history.replaceState(null, '', '/');
 });
@@ -157,6 +162,25 @@ describe('Admin KYC Dashboard — real data', () => {
     mockFetchOk();
     render(<KycDashboardPage />);
     expect(await screen.findByText('91.3% within SLA')).toBeInTheDocument();
+  });
+
+  it('RD4-OTL (Bajaj): the "By Outlet Type" coverage row shows the tenant label (RLP), not the code', async () => {
+    setOutletTypeOverrides(BAJAJ_OVERRIDES);
+    mockFetchOk();
+    render(<KycDashboardPage />);
+    await screen.findByText('Maharashtra');
+    fireEvent.click(screen.getByRole('tab', { name: 'By Outlet Type' }));
+    expect(await screen.findByText('RLP')).toBeInTheDocument();
+    expect(screen.getByText('400 / 500')).toBeInTheDocument();
+  });
+
+  it('RD4-OTL (no overrides): the "By Outlet Type" row keeps the code (unchanged)', async () => {
+    mockFetchOk();
+    render(<KycDashboardPage />);
+    await screen.findByText('Maharashtra');
+    fireEvent.click(screen.getByRole('tab', { name: 'By Outlet Type' }));
+    expect(await screen.findByText('400 / 500')).toBeInTheDocument();
+    expect(screen.getByText('400 / 500').closest('tr')).toHaveTextContent('SSS');
   });
 
   it('RD4: renders at least one coverageBy.state row', async () => {

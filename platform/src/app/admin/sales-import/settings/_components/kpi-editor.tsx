@@ -23,6 +23,7 @@ import { ScopeMultiSelect, sameScopeValue } from '@/components/admin/scope-multi
 import type { AppliesTo } from '@/lib/applies-to';
 import { kpiScopeOf } from '@/lib/kpi-scope-core';
 import { notIncludedCountText } from '../../_components/not-included-notice';
+import { useOutletTypeLabels } from '@/lib/platform/use-outlet-type-labels';
 
 export interface TenantKpi {
   code: string; label: string; unit: string; enabled: boolean;
@@ -170,6 +171,8 @@ export function KpiEditor({
   onCancel(): void;
   onDuplicateAsCases(d: SalesKpiDefinitionDto): void;
 }) {
+  // Per-tenant outlet-type display names (Bajaj SSS→"RLP") for the scope picker; the CODE stays as secondary text.
+  const { label: outletTypeLabel } = useOutletTypeLabels();
   const [def, setDef] = useState<SalesKpiDefinitionDto>(initial);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -433,7 +436,10 @@ export function KpiEditor({
       <div className="grid gap-4 sm:grid-cols-2">
         {segments && segments.outletTypes.length > 0 ? (
           <ScopeMultiSelect label="Only these outlet types (optional)" values={def.outletTypes}
-            options={segments.outletTypes.map((t) => ({ value: t.code, label: t.name && t.name !== t.code ? `${t.name} (${t.code})` : t.code }))}
+            options={segments.outletTypes.map((t) => {
+              const shown = outletTypeLabel(t.code, t.name || t.code);
+              return { value: t.code, label: shown !== t.code ? `${shown} (${t.code})` : t.code };
+            })}
             onChange={(v) => setDef((d) => ({ ...d, outletTypes: v }))} />
         ) : (
           <TokenInput label="Only these outlet types (optional)" values={def.outletTypes} placeholder="e.g. WHOLESALER, Enter"

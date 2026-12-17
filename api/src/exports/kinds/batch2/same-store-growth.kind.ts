@@ -14,6 +14,7 @@ import type { JwtPayload } from '../../../common/decorators/current-user.decorat
 import { istDateTimeCell, istMonthKey } from '../../../common/ist-date';
 import type { ExportKindDef, ExportRunContext } from '../../export-kinds';
 import type { XlsxStreamWriter } from '../../../common/xlsx-stream';
+import { labelForCode, loadOutletTypeDisplayNamesByCode } from '../../../common/outlet-type-display';
 import {
   dayWords,
   loadSameStoreGrowth,
@@ -41,6 +42,8 @@ export function describeSameStoreExport(p: SameStoreGrowthExportParams): string 
 
 async function run(ctx: ExportRunContext, p: SameStoreGrowthExportParams, out: XlsxStreamWriter): Promise<{ rowCount: number }> {
   const d = await loadSameStoreGrowth(ctx.prisma, ctx.clientId, p, ctx.now);
+  // Per-tenant outlet-type display names (Bajaj SSS→"RLP"); empty for Deoleo ⇒ the code, unchanged.
+  const typeDisplay = await loadOutletTypeDisplayNamesByCode(ctx.prisma, ctx.clientId);
   const suffix = unitSuffix(d.kpi?.unit);
   const cur = d.periods.current;
   const prev = d.periods.previous;
@@ -88,7 +91,7 @@ async function run(ctx: ExportRunContext, p: SameStoreGrowthExportParams, out: X
   }
   aboutRows.push(
     ['Program', p.program ?? 'All programs'],
-    ['Outlet type', p.outletType ?? 'All outlet types'],
+    ['Outlet type', p.outletType ? labelForCode(typeDisplay, p.outletType, p.outletType) : 'All outlet types'],
     ['Manager', p.managerId ? (d.managerName ?? 'Unknown manager') + ' (and their team)' : 'Everyone'],
     ['Data as of', d.asOf ?? 'No sales uploaded yet'],
     ['Generated at (IST)', istDateTimeCell(ctx.now)],
@@ -131,7 +134,7 @@ async function run(ctx: ExportRunContext, p: SameStoreGrowthExportParams, out: X
     await sheet.addRow([
       r.outletCode,
       r.outletName,
-      r.outletType ?? '',
+      r.outletType ? labelForCode(typeDisplay, r.outletType, r.outletType) : '',
       r.program ?? '',
       r.managerChain,
       r.live ? 'Live' : 'Removed',

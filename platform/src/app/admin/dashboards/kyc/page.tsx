@@ -1,4 +1,5 @@
 'use client';
+import { useOutletTypeLabels } from '@/lib/platform/use-outlet-type-labels';
 
 /* ─── Admin KYC Dashboard (REAL data) ───────────────────────────────────────────
    100% wired to GET /api/admin/dashboard/kyc (proxy → backend /v1/admin/dashboard/kyc).
@@ -306,6 +307,8 @@ export default function AdminKycDashboardPage() {
   );
 
   const coverageRows = data ? data.coverageBy[activeTab] : [];
+  // "By Outlet Type" rows are keyed by CODE → tenant display name when overridden (Deoleo unchanged).
+  const { label: outletTypeLabel } = useOutletTypeLabels();
 
   // A refetch is in flight while the dashboard is already showing (program switch) → keep the
   // dashboard rendered and show a small inline indicator, instead of blanking to a full-page spinner.
@@ -724,7 +727,7 @@ export default function AdminKycDashboardPage() {
                 )}
                 {coverageRows.map((row, i) => (
                   <tr key={row.key} className={`border-b border-gray-50 ${i % 2 === 0 ? '' : 'bg-gray-50/40'}`}>
-                    <td className="py-2.5 font-medium text-gray-800 text-xs">{row.key}</td>
+                    <td className="py-2.5 font-medium text-gray-800 text-xs">{activeTab === 'outletType' ? outletTypeLabel(row.key, row.key) : row.key}</td>
                     <td className="py-2.5 text-right text-gray-500 text-xs">
                       {fmtInt(row.approved)} / {fmtInt(row.addressable)}
                     </td>
