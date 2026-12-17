@@ -94,6 +94,8 @@ export function normalizeFeatures(raw: unknown): FeatureFlags {
     scratchOutletMapping:    f.scratchOutletMapping === true,
     // Strict, default OFF: only a real boolean true limits an outlet to one redemption per campaign (owner 2026-12-15).
     scratchOneRedemptionPerOutlet: f.scratchOneRedemptionPerOutlet === true,
+    // Strict, default OFF: only a real boolean true makes the scratch outlet name free text (owner 2026-12-16).
+    scratchFreeOutletName: f.scratchFreeOutletName === true,
     partnerApp: {
       showSchemes:     bool(pa.showSchemes,     d.partnerApp.showSchemes),
       showInvoices:    bool(pa.showInvoices,    d.partnerApp.showInvoices),

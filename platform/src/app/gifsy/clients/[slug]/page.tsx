@@ -54,6 +54,7 @@ const FEATURE_META: Record<FeatureKey, { label: string; description: string }> =
   scratchHideTier:          { label: 'Hide the tier from reps and outlets', description: 'Scratch cards: the lowest sales rung (ISR / XSR) and the outlet page never see which club / tier a card is (e.g. Classic / Privilege / Elite) — reps see one "cards in hand" total. SO and above, head office, Gifsy and MIS still see tiers. Message templates may not use the club variable while this is on.' },
   scratchOutletMapping:     { label: 'Outlet beats + ISR mapping', description: 'Scratch cards: the outlet list gets Beat ID, Beat Name and ISR ID. An outlet mapped to an ISR can get cards only from that ISR or their managers (unmapped outlets: anyone in the sales team). Reps pick the outlet from a search list, and can add a new outlet with just its name and beat — its outlet ID stays blank until head office adds it in the outlet list.' },
   scratchOneRedemptionPerOutlet: { label: 'One redemption per outlet per campaign', description: 'An outlet (by outlet ID, or by name + beat when it has no ID) can be given cards only once in each campaign.' },
+  scratchFreeOutletName:    { label: 'Outlet name is free text (no character rules)', description: 'Scratch cards: an outlet name can contain any characters (brackets, #, @, digits, web addresses, emoji, any language). Line breaks, tabs and invisible characters are still removed and extra spaces collapsed. Up to 100 characters.' },
 };
 
 /**
@@ -61,7 +62,7 @@ const FEATURE_META: Record<FeatureKey, { label: string; description: string }> =
  * module is ON — never offered to a tenant without scratch cards. Add a key here to put another scratch switch beside
  * these (each key also needs a FEATURE_META entry + the backend BOOLEAN_FEATURE_KEYS / console projection).
  */
-const SCRATCH_SUB_FEATURE_KEYS: readonly FeatureKey[] = ['scratchHideTier', 'scratchOutletMapping', 'scratchOneRedemptionPerOutlet'];
+const SCRATCH_SUB_FEATURE_KEYS: readonly FeatureKey[] = ['scratchHideTier', 'scratchOutletMapping', 'scratchOneRedemptionPerOutlet', 'scratchFreeOutletName'];
 
 const FEATURE_KEYS = Object.keys(FEATURE_META) as FeatureKey[];
 

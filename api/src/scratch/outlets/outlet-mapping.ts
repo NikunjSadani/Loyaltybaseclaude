@@ -162,10 +162,36 @@ export function outletTextKey(s: string | null | undefined): string | null {
 /** Kept for callers that want a plain string ('' for blank). */
 export const normOutletText = (s: string | null | undefined): string => outletTextKey(s) ?? '';
 
+/** Prefix of an exact-text name key — never produced by `outletTextKey` ("~" is a symbol, always stripped there). */
+export const EXACT_NAME_KEY_PREFIX = '~exact~';
+/** Every character the strict (default) outlet-name rule allows: letters, marks, digits, spaces and . , & ' - / */
+const STRICT_NAME_CHARS_ONLY = /^[\p{L}\p{M}\p{N}\s.,&'\-/]*$/u;
+
+/**
+ * THE key of an OUTLET NAME (beats keep `outletTextKey`). Owner 2026-12-16 ("match on the exact text"): the normal
+ * canonical key, ignoring invisible formatting characters (Unicode Cf — ZWJ / ZWNJ / zero-width, kept in a free name);
+ * and when that is empty for a name of only symbols / emoji (e.g. "🛒", "★★", "@@@") — possible only with the client's
+ * "Outlet name is free text" switch — an EXACT-TEXT key: NFKC, lower-cased, whitespace / Cf / variation selectors
+ * removed, prefixed `~exact~`, so a second "🛒" in the same beat is the same shop. Limited to free names by CONTENT: a
+ * name the strict rule allows (letters / digits / spaces and . , & ' - /) gets exactly the key it got before (null for
+ * punctuation only), so no strict client's stored or computed key changes.
+ */
+export function outletNameKey(s: string | null | undefined): string | null {
+  const v = (s ?? '').replace(/\p{Cf}/gu, '');
+  // A strict-rule name: exactly the key it always had.
+  if (STRICT_NAME_CHARS_ONLY.test(v)) return outletTextKey(v);
+  // A free name: the normal key (variation selectors ignored, so "❤️" = "❤") when it holds a letter or digit; otherwise
+  // (only symbols / emoji) the exact text.
+  const k = outletTextKey(v.replace(/[\uFE00-\uFE0F]/gu, ''));
+  if (k && /[\p{L}\p{N}]/u.test(k)) return k;
+  const exact = v.normalize('NFKC').toLowerCase().replace(/[\s\p{Z}\p{Cf}\uFE00-\uFE0F]+/gu, '');
+  return exact ? `${EXACT_NAME_KEY_PREFIX}${exact}` : null;
+}
+
 /** The stored keys of a name / beat write — spread into every create / update that sets name or beatName. */
 export function outletKeysFor(d: { name?: string | null; beatName?: string | null }): { nameKey?: string | null; beatKey?: string | null } {
   return {
-    ...('name' in d ? { nameKey: outletTextKey(d.name) } : {}),
+    ...('name' in d ? { nameKey: outletNameKey(d.name) } : {}),
     ...('beatName' in d ? { beatKey: outletTextKey(d.beatName) } : {}),
   };
 }
@@ -212,8 +238,8 @@ function keyMatch(a: string, b: string, ta: Set<string>, tb: Set<string>): Exclu
 
 /** PURE: name similarity of two raw names (canonical keys). */
 export function nameMatch(x: string, y: string): Exclude<DuplicatePair['why'], 'SAME_NAME_OTHER_BEAT'> | null {
-  const a = outletTextKey(x);
-  const b = outletTextKey(y);
+  const a = outletNameKey(x);
+  const b = outletNameKey(y);
   if (!a || !b) return null;
   return keyMatch(a, b, tokensOfKey(a), tokensOfKey(b));
 }
@@ -232,7 +258,7 @@ export function possibleDuplicates(outlets: DuplicateCandidate[]): {
   beatMax: number;
 } {
   const prepared = outlets
-    .map((o) => ({ o, nk: outletTextKey(o.name), bk: outletTextKey(o.beatName) }))
+    .map((o) => ({ o, nk: outletNameKey(o.name), bk: outletTextKey(o.beatName) }))
     .filter((x): x is { o: DuplicateCandidate; nk: string; bk: string | null } => !!x.nk)
     .map((x) => ({ ...x, tokens: tokensOfKey(x.nk) }));
   const outletsWithoutBeat = prepared.filter((x) => !x.bk).length;

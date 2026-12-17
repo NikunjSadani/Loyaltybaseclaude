@@ -29,6 +29,20 @@ export const OUTLET_SEARCH_DEBOUNCE_MS = 250;
 export const OUTLET_SEARCH_LIMIT = 20;
 /** Same limits the server applies (outlet name: redeem rule; beat: outlet-mapping BEAT_MAX_CHARS). */
 export const NEW_OUTLET_NAME_MAX = 60;
+/** "Outlet name is free text" switch ON (owner 2026-12-16, Pladis): any characters, up to this many (server: redeem.rules.ts). */
+export const FREE_OUTLET_NAME_MAX = 100;
+/** The input box's own cap with the free switch ON: room to paste (the server cleans spaces / invisible characters first). */
+export const FREE_OUTLET_NAME_INPUT_MAX = 200;
+/** The longest outlet name this client's rule allows. */
+export const outletNameMax = (free: boolean): number => (free ? FREE_OUTLET_NAME_MAX : NEW_OUTLET_NAME_MAX);
+const graphemesOf = (s: string): string[] => [...new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(s)].map((g) => g.segment);
+/**
+ * The outlet name's length as THIS client's server rule counts it: free switch ON ⇒ user-perceived characters (grapheme
+ * clusters — an emoji or a Hindi syllable is one); OFF ⇒ exactly as before (`.length`, the strict server's count).
+ */
+export const outletNameLength = (s: string, free: boolean): number => (free ? graphemesOf(s).length : s.length);
+/** The first `n` characters by the same count (free: never splits an emoji / syllable; strict: as before). */
+export const outletNameSlice = (s: string, n: number, free: boolean): string => (free ? graphemesOf(s).slice(0, n).join('') : s.slice(0, n));
 export const NEW_OUTLET_BEAT_MAX = 100;
 
 /**

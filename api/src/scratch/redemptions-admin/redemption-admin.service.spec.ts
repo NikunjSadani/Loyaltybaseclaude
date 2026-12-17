@@ -161,6 +161,26 @@ describe('ScratchRedemptionAdminService — refusals before anything is written'
     expect(e).toBeInstanceOf(BadRequestException);
     expect(fieldOf(e)).toBe('outlet');
   });
+  it('edit to a NEW outlet: the outlet name follows THIS client\'s "Outlet name is free text" switch (owner 2026-12-16; OFF by default)', async () => {
+    const body = { reason: 'wrong outlet', requestId: REQ, newOutletName: 'Sharma (Main)\n#2 @Gate+1', newOutletBeat: 'Mon' };
+    const off = build();
+    off.prisma.client.findUnique = jest.fn(async () => ({ features: { scratchCards: true, scratchOutletMapping: true } }));
+    const e = await off.svc.edit(gifsy, 'c1', 'r1', body).catch((x) => x);
+    expect((e as HttpException).getStatus()).toBe(422);
+    expect(fieldOf(e)).toBe('newOutletName');
+    expect(msgOf(e)).toMatch(/only letters, numbers/);
+    // ON: the name passes the check (the edit then goes on to its transaction — not reached in this unit test).
+    const on = build();
+    on.prisma.client.findUnique = jest.fn(async () => ({ features: { scratchCards: true, scratchOutletMapping: true, scratchFreeOutletName: true } }));
+    const ok = await on.svc.edit(gifsy, 'c1', 'r1', body).catch((x) => x);
+    expect(ok).not.toBeInstanceOf(HttpException);
+    expect((ok as Error).message).toBe('transaction must not be reached in this test');
+    expect(on.prisma.client.findUnique).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'T1' } }));
+    // ON, 101 characters ⇒ the clear 100-character refusal next to the name.
+    const long = await on.svc.edit(gifsy, 'c1', 'r1', { ...body, newOutletName: 'x'.repeat(101), requestId: '4f1c2a9e-0b7d-4f7e-9a51-2a0c4b9d1e77' }).catch((x) => x);
+    expect(fieldOf(long)).toBe('newOutletName');
+    expect(msgOf(long)).toBe('The outlet name is longer than 100 characters — shorten it.');
+  });
 });
 
 describe('ScratchRedemptionAdminService — idempotency (client request id)', () => {

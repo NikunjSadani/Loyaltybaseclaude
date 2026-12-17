@@ -1,6 +1,11 @@
 import {
   centsToCases,
   checkOutletName,
+  cleanFreeText,
+  FREE_OUTLET_NAME_MAX_CHARS,
+  outletNameMaxChars,
+  scratchFreeOutletNameOn,
+  smsOutletName,
   idempotencyMismatch,
   phoneKeyOf,
   SCRATCH_MAX_LINK_RESENDS_PER_DAY,
@@ -14,6 +19,9 @@ import {
   redemptionRef,
   toCents,
 } from './redeem.rules';
+
+const STRICT = { free: false } as const;
+const FREE = { free: true } as const;
 
 const silver: ClubRule = {
   id: 'silver',
@@ -149,33 +157,39 @@ describe('scratch redeem rules', () => {
 
 describe('audit 2026-11-30 — outlet name, staff phones, idempotency, caps', () => {
   it('outlet name: letters, digits, spaces, . , & \' - / only; ≤ 60 chars; trimmed + spaces collapsed', () => {
-    expect(checkOutletName('  Sharma   General Stores ')).toEqual({ name: 'Sharma General Stores' });
-    expect(checkOutletName("A & B Traders, Shop No. 4/2 - O'Neil")).toEqual({ name: "A & B Traders, Shop No. 4/2 - O'Neil" });
-    expect(checkOutletName('शर्मा किराना')).toEqual({ name: 'शर्मा किराना' }); // Indian scripts are letters
-    expect(checkOutletName('x'.repeat(60))).toEqual({ name: 'x'.repeat(60) });
-    expect(checkOutletName('x'.repeat(61))).toEqual({ error: expect.stringMatching(/60 characters/) });
+    expect(checkOutletName('  Sharma   General Stores ', STRICT)).toEqual({ name: 'Sharma General Stores' });
+    expect(checkOutletName("A & B Traders, Shop No. 4/2 - O'Neil", STRICT)).toEqual({ name: "A & B Traders, Shop No. 4/2 - O'Neil" });
+    expect(checkOutletName('शर्मा किराना', STRICT)).toEqual({ name: 'शर्मा किराना' }); // Indian scripts are letters
+    expect(checkOutletName('x'.repeat(60), STRICT)).toEqual({ name: 'x'.repeat(60) });
+    expect(checkOutletName('x'.repeat(61), STRICT)).toEqual({ error: expect.stringMatching(/60 characters/) });
     for (const bad of ['Win cash <b>now</b>', 'Shop: call me', 'Pay @ 9876', 'Shop #1', 'Get ₹500!', 'Stores (Main)']) {
-      expect(checkOutletName(bad)).toEqual({ error: expect.stringMatching(/only letters, numbers/) });
+      expect(checkOutletName(bad, STRICT)).toEqual({ error: expect.stringMatching(/only letters, numbers/) });
     }
   });
 
   it('outlet name: no links / web addresses', () => {
     for (const bad of ['Visit www.example.com', 'http//evil', 'Claim at bit.ly/x', 'shop.in offers', 'Go to paytm.me/abc', 'win-prize.online']) {
-      expect(checkOutletName(bad)).toEqual({ error: expect.stringMatching(/web address/) });
+      expect(checkOutletName(bad, STRICT)).toEqual({ error: expect.stringMatching(/web address/) });
     }
-    expect(checkOutletName('Sri Sai Stores. Main Road')).toEqual({ name: 'Sri Sai Stores. Main Road' }); // a full stop is fine
+    expect(checkOutletName('Sri Sai Stores. Main Road', STRICT)).toEqual({ name: 'Sri Sai Stores. Main Road' }); // a full stop is fine
   });
 
   it('outlet name: no runs of 6+ digits (phone / account numbers), even with spaces, dots, dashes or slashes between', () => {
-    expect(checkOutletName('Shop 12345')).toEqual({ name: 'Shop 12345' });
+    expect(checkOutletName('Shop 12345', STRICT)).toEqual({ name: 'Shop 12345' });
     for (const bad of ['Call 9876543210', 'Shop 123456', 'Ph 98765 43210', 'A/c 12-34-56', '1.2.3.4.5.6 Stores']) {
-      expect(checkOutletName(bad)).toEqual({ error: expect.stringMatching(/6 or more digits/) });
+      expect(checkOutletName(bad, STRICT)).toEqual({ error: expect.stringMatching(/6 or more digits/) });
+    }
+  });
+
+  it('outlet name (strict) still refuses every free-only shape — the switch OFF changes nothing', () => {
+    for (const s of ['Sharma (Main) #2 @Gate+1', 'Shop 9876543210', 'bestdeals.in', 'Sharma 😀', 'x'.repeat(61)]) {
+      expect('error' in checkOutletName(s, STRICT)).toBe(true);
     }
   });
 
   it('outlet name: empty after trimming ⇒ no name', () => {
-    expect(checkOutletName('   ')).toEqual({ name: null });
-    expect(checkOutletName(undefined)).toEqual({ name: null });
+    expect(checkOutletName('   ', STRICT)).toEqual({ name: null });
+    expect(checkOutletName(undefined, STRICT)).toEqual({ name: null });
   });
 
   it('staff phone variants cover the stored formats of a 10-digit number', () => {
@@ -205,5 +219,88 @@ describe('audit 2026-11-30 — outlet name, staff phones, idempotency, caps', ()
   it('caps: 5 link resends per redemption and 60 outlet OTPs per rep, per IST day', () => {
     expect(SCRATCH_MAX_LINK_RESENDS_PER_DAY).toBe(5);
     expect(SCRATCH_MAX_OTPS_PER_REP_PER_DAY).toBe(60);
+  });
+});
+
+describe('"Outlet name is free text" (owner 2026-12-16, Pladis — per-client switch)', () => {
+  it('the switch: ON only for a real boolean true; absent / anything else ⇒ OFF', () => {
+    expect(scratchFreeOutletNameOn({ scratchFreeOutletName: true })).toBe(true);
+    for (const f of [undefined, null, {}, { scratchFreeOutletName: 'true' }, { scratchFreeOutletName: 1 }, { scratchFreeOutletName: false }, 'x']) {
+      expect(scratchFreeOutletNameOn(f)).toBe(false);
+    }
+    expect(outletNameMaxChars(false)).toBe(60);
+    expect(outletNameMaxChars(true)).toBe(100);
+  });
+
+  it('accepts any characters: brackets, #, @, +, long digit runs, web addresses, emoji, Hindi', () => {
+    for (const s of ['Sharma (Main) #2 @Gate+1', 'Shop 9876543210', 'bestdeals.in', 'www.shop.com Stores', 'Sharma Stores 😀🛒', 'शर्मा किराना स्टोर', '=SUM(A1) Traders', '<b>Shop</b>']) {
+      expect(checkOutletName(s, FREE)).toEqual({ name: s });
+    }
+  });
+
+  it('removes line breaks, tabs, control and invisible characters; collapses spaces; trims', () => {
+    expect(checkOutletName('  Sharma\nGeneral\r\nStores\t#2  ', FREE)).toEqual({ name: 'Sharma General Stores #2' });
+    expect(checkOutletName('Sha\u200Brma\u2060 Stores\uFEFF\u00AD', FREE)).toEqual({ name: 'Sharma Stores' }); // zero-width space, word joiner, BOM, soft hyphen
+    expect(checkOutletName('Shop \u200E\u200Fx', FREE)).toEqual({ name: 'Shop x' }); // bidi marks
+    expect(checkOutletName('Shop \u202Eevil\u202C name\u2066x\u2069', FREE)).toEqual({ name: 'Shop evil namex' }); // bidi overrides / isolates
+    expect(checkOutletName('A\u0000B\u0007C\u2028D\u2029E\u00A0F', FREE)).toEqual({ name: 'A B C D E F' }); // Cc, line/para separators, NBSP
+    expect(checkOutletName('Sharma        Stores', FREE)).toEqual({ name: 'Sharma Stores' }); // never 4+ spaces (WhatsApp)
+    const out = checkOutletName('a\n\n\tb     c', FREE) as { name: string };
+    expect(out.name).not.toMatch(/[\n\r\t]| {2,}/);
+  });
+
+  it('empty after cleaning ⇒ no name (same as today) — blank-looking fillers count as spaces (owner 2026-12-16)', () => {
+    for (const s of ['', '   ', '\n\t\r', '\u200B\u200D\uFEFF', '\u2800', '\u2800\u2800 \u2800', '\u3164', '\u115F\u1160', '\uFFA0', '\u200D\u200C', '\uFE0F', undefined, null, 42]) {
+      expect(checkOutletName(s, FREE)).toEqual({ name: null });
+    }
+    expect(checkOutletName('Sharma\u2800\u2800Stores', FREE)).toEqual({ name: 'Sharma Stores' });
+  });
+
+  it('keeps what shapes real text (audit m1): ZWJ / ZWNJ, variation selectors, emoji tag characters', () => {
+    const family = '👨\u200D👩\u200D👧';
+    const scotland = '🏴\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}';
+    for (const s of [`Sharma ${family}`, 'क्\u200Dष Stores', 'क्\u200Cष Stores', 'Love \u2764\uFE0F', `Scot ${scotland}`]) expect(checkOutletName(s, FREE)).toEqual({ name: s });
+  });
+
+  it('≤ 100 user-perceived characters (graphemes: an emoji sequence / Hindi syllable counts once); 101 refused with a clear message', () => {
+    expect(FREE_OUTLET_NAME_MAX_CHARS).toBe(100);
+    expect(checkOutletName('x'.repeat(100), FREE)).toEqual({ name: 'x'.repeat(100) });
+    expect(checkOutletName('😀'.repeat(100), FREE)).toEqual({ name: '😀'.repeat(100) }); // 200 UTF-16 units, 100 characters
+    const family = '👨\u200D👩\u200D👧'; // ONE user-perceived character (5 code points)
+    expect(checkOutletName(family.repeat(100), FREE)).toEqual({ name: family.repeat(100) });
+    expect('error' in checkOutletName(family.repeat(101), FREE)).toBe(true);
+    expect(checkOutletName('कि'.repeat(100), FREE)).toEqual({ name: 'कि'.repeat(100) }); // 200 code points, 100 syllables
+    expect(checkOutletName('x'.repeat(101), FREE)).toEqual({ error: 'The outlet name is longer than 100 characters — shorten it.' });
+    // Counted AFTER cleaning: 100 characters plus surrounding spaces / a zero-width space is still fine.
+    expect(checkOutletName(`  ${'x'.repeat(50)}\u200B${'y'.repeat(50)}  `, FREE)).toEqual({ name: `${'x'.repeat(50)}${'y'.repeat(50)}` });
+  });
+
+  it('cleanFreeText is idempotent (every path may run it again — the send-side backstop does)', () => {
+    for (const s of ['Sharma\n(Main)\t#2', ' a \u200B b ', '😀 शर्मा']) expect(cleanFreeText(cleanFreeText(s))).toBe(cleanFreeText(s));
+  });
+});
+
+describe('smsOutletName — SMS-only shortening (owner 2026-12-16, every scratch client)', () => {
+  it('≤ 30 characters unchanged; 31 → first 27 + "..." (ASCII dots, GSM-7)', () => {
+    expect(smsOutletName('x'.repeat(30))).toBe('x'.repeat(30));
+    expect(smsOutletName('x'.repeat(31))).toBe(`${'x'.repeat(27)}...`);
+    expect(smsOutletName('x'.repeat(31))).not.toContain('…');
+    expect(smsOutletName('')).toBe('');
+  });
+  it('never splits an emoji or a grapheme at the boundary', () => {
+    const fam = '👨‍👩‍👧'; // one grapheme, several code points
+    expect(smsOutletName(`${'a'.repeat(26)}${fam}${'b'.repeat(10)}`)).toBe(`${'a'.repeat(26)}${fam}...`);
+    expect(smsOutletName('😀'.repeat(30))).toBe('😀'.repeat(30)); // 30 graphemes, 60 UTF-16 units
+    expect(smsOutletName('😀'.repeat(31))).toBe(`${'😀'.repeat(27)}...`);
+    const hi = 'कि'; // one grapheme (consonant + vowel sign)
+    expect(smsOutletName(hi.repeat(30))).toBe(hi.repeat(30));
+    expect(smsOutletName(hi.repeat(31))).toBe(`${hi.repeat(27)}...`);
+  });
+  it('a 60-character strict-mode name is shortened too', () => {
+    const strict = (checkOutletName('Sri Lakshmi Venkateswara General Stores and Traders Main Rd', STRICT) as { name: string }).name;
+    expect(strict.length).toBe(59);
+    const full60 = `${strict}.`;
+    expect((checkOutletName(full60, STRICT) as { name: string }).name).toBe(full60);
+    expect(smsOutletName(full60)).toBe(`${full60.slice(0, 27)}...`);
   });
 });

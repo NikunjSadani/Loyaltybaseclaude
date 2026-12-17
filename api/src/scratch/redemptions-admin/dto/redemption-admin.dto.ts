@@ -14,6 +14,8 @@ export class ScratchRedemptionEditDto extends ScratchRedemptionDeleteDto {
   @IsOptional() @IsString() @MaxLength(20) mobile?: string;
   @IsOptional() @IsString() @MaxLength(40) outletId?: string;
   @IsOptional() @IsString() @MaxLength(100) outletCode?: string;
-  @IsOptional() @IsString() @MaxLength(100) newOutletName?: string;
+  // Raw-input ceiling only (same as the redeem DTO): the real rule — strict ≤ 60, or ≤ 100 with the client's "Outlet name is
+  // free text" switch, counted after cleaning — is checkOutletName (redeem.rules.ts), with a clear message.
+  @IsOptional() @IsString() @MaxLength(200) newOutletName?: string;
   @IsOptional() @IsString() @MaxLength(120) newOutletBeat?: string;
 }

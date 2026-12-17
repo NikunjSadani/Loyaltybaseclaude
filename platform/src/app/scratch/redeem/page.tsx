@@ -82,7 +82,10 @@ import {
 } from "@/lib/scratch/outlet-id";
 import {
   NEW_OUTLET_BEAT_MAX,
-  NEW_OUTLET_NAME_MAX,
+  FREE_OUTLET_NAME_INPUT_MAX,
+  outletNameLength,
+  outletNameMax,
+  outletNameSlice,
   looksLikeOutletId,
   OutletSearchSelect,
   type OutletSearchSelection,
@@ -565,6 +568,10 @@ function RedeemScreen() {
   // Mapping switch ON: a picked outlet is sent by its internal id; a new one by name + beat (no ID).
   // OFF: a picked outlet by its outlet ID; a new one by the typed outlet ID.
   const mapping = campaign?.outletMapping === true;
+  // "Outlet name is free text" (owner 2026-12-16, Pladis): any characters, up to 100. Off ⇒ the 60-character rule.
+  const freeName = campaign?.freeOutletName === true;
+  const nameMax = outletNameMax(freeName);
+  const nameInputMax = freeName ? FREE_OUTLET_NAME_INPUT_MAX : nameMax;
   const isNew = pick?.kind === "new";
   const newNameT = clean(newName);
   const newBeatT = clean(newBeat);
@@ -578,7 +585,7 @@ function RedeemScreen() {
         ? mapping
           ? newNameT &&
             newBeatT &&
-            newNameT.length <= NEW_OUTLET_NAME_MAX &&
+            outletNameLength(newNameT, freeName) <= nameMax &&
             newBeatT.length <= NEW_OUTLET_BEAT_MAX
             ? { newOutletName: newNameT, newOutletBeat: newBeatT }
             : null
@@ -845,8 +852,8 @@ function RedeemScreen() {
     else if (lookupRefusal) e.outlet = lookupRefusal;
     else if (pick.kind === "new" && mapping) {
       if (!newNameT) e.newOutletName = "Enter the outlet name.";
-      else if (newNameT.length > NEW_OUTLET_NAME_MAX)
-        e.newOutletName = `The outlet name can be at most ${NEW_OUTLET_NAME_MAX} characters.`;
+      else if (outletNameLength(newNameT, freeName) > nameMax)
+        e.newOutletName = `The outlet name can be at most ${nameMax} characters.`;
       if (!newBeatT) e.newOutletBeat = "Enter the beat name.";
       else if (newBeatT.length > NEW_OUTLET_BEAT_MAX)
         e.newOutletBeat = `The beat name can be at most ${NEW_OUTLET_BEAT_MAX} characters.`;
@@ -856,8 +863,8 @@ function RedeemScreen() {
         e.outlet =
           lookup?.format.reason ??
           "This outlet ID does not match the campaign format.";
-      if (clean(newName).length > NEW_OUTLET_NAME_MAX)
-        e.newOutletName = `The outlet name can be at most ${NEW_OUTLET_NAME_MAX} characters.`;
+      if (outletNameLength(clean(newName), freeName) > nameMax)
+        e.newOutletName = `The outlet name can be at most ${nameMax} characters.`;
     }
     if (!mobileOk)
       e.mobile = mobile.trim()
@@ -1201,7 +1208,7 @@ function RedeemScreen() {
                       setTimeout(() => document.getElementById(id)?.focus(), 0);
                     if (mapping) {
                       // An ID-looking text is not a shop name (m14) — the name box starts empty then.
-                      const name = idLike ? "" : typed.slice(0, NEW_OUTLET_NAME_MAX);
+                      const name = idLike ? "" : outletNameSlice(typed, nameMax, freeName);
                       setNewName(name);
                       focusLater(name ? IDS.newBeat : IDS.newName);
                     } else if (idLike) {
@@ -1210,7 +1217,7 @@ function RedeemScreen() {
                       focusLater(IDS.newName);
                     } else {
                       // …otherwise it is the shop's name, and the outlet ID is still needed.
-                      setNewName(typed.slice(0, NEW_OUTLET_NAME_MAX));
+                      setNewName(outletNameSlice(typed, nameMax, freeName));
                       setNewCode("");
                       focusLater(IDS.newCode);
                     }
@@ -1234,7 +1241,7 @@ function RedeemScreen() {
                       id={IDS.newName}
                       label="Outlet name"
                       value={newName}
-                      maxLength={NEW_OUTLET_NAME_MAX}
+                      maxLength={nameInputMax}
                       autoComplete="off"
                       disabled={submitBusy}
                       variant={errors.newOutletName ? "error" : undefined}
@@ -1326,7 +1333,7 @@ function RedeemScreen() {
                     )}
                   </div>
                   {lookup?.nameLocked && lookup.name ? (
-                    <p className="text-sm text-gray-900">
+                    <p className="text-sm text-gray-900 break-words">
                       <Lock
                         className="w-3.5 h-3.5 inline mr-1"
                         aria-hidden="true"
@@ -1339,7 +1346,7 @@ function RedeemScreen() {
                         id={IDS.newName}
                         label="Outlet name (optional)"
                         value={newName}
-                        maxLength={NEW_OUTLET_NAME_MAX}
+                        maxLength={nameInputMax}
                         autoComplete="off"
                         disabled={submitBusy}
                         variant={errors.newOutletName ? "error" : undefined}
@@ -1761,7 +1768,7 @@ function RedeemScreen() {
         >
           <Card>
             <CardHeader>
-              <CardTitle>
+              <CardTitle className="break-words">
                 {cardsWord(result.redemption.cardCount)}
                 {result.redemption.club && !tierHidden
                   ? ` (${result.redemption.club.name})`
@@ -1853,7 +1860,7 @@ function RedeemScreen() {
                       className="py-2 text-sm flex flex-wrap items-center gap-2 justify-between"
                     >
                       <div className="min-w-0">
-                        <p className="font-medium text-gray-900">
+                        <p className="font-medium text-gray-900 break-words">
                           {r.outletName || (r.outletCode ?? "New outlet")}{" "}
                           {(r.outletName || !r.outletCode) && (
                             <span className="text-gray-500 font-normal">

@@ -15,7 +15,7 @@ import * as XLSX from 'xlsx';
 import { aoaToSheetSafe } from '../../common/xlsx';
 import { normaliseHeader, outletKeyOf, parsePhoneCell } from '../../off-portal-payments/off-portal-payments.parse';
 import { describeOutletIdFormat, outletIdSamplesOf } from '../setup/outlet-id-format';
-import { checkOutletName, OUTLET_NAME_MAX_CHARS as REDEEM_OUTLET_NAME_MAX_CHARS } from '../redeem/redeem.rules';
+import { checkOutletName, cleanFreeText, FREE_OUTLET_NAME_MAX_CHARS, OUTLET_NAME_MAX_CHARS as REDEEM_OUTLET_NAME_MAX_CHARS } from '../redeem/redeem.rules';
 import { BEAT_MAX_CHARS, ISR_CLEAR_TOKEN } from './outlet-mapping';
 
 export const SCRATCH_OUTLET_TEMPLATE_HEADERS = ['Outlet ID', 'Outlet name', 'Mobile', 'Zone'] as const;
@@ -29,7 +29,9 @@ export const OUTLET_ID_MAX_CHARS = 40;
 /**
  * Outlet names in the upload follow the SAME rule as a rep-typed name (security audit 2026-11-30 — the name is shown
  * on the outlet's own page): letters, digits, spaces and . , & ' - /, at most 60 characters, no web address, no run
- * of 6+ digits. One rule, imported from redeem (`checkOutletName`), so the two can never drift.
+ * of 6+ digits. One rule, imported from redeem (`checkOutletName`), so the two can never drift. A client with the
+ * "Outlet name is free text" switch ON (owner 2026-12-16, Pladis — `opts.freeName`) gets the free rule instead (any
+ * characters, line breaks / invisible characters removed, ≤ 100) — the same `checkOutletName` call.
  */
 export const OUTLET_NAME_MAX_CHARS = REDEEM_OUTLET_NAME_MAX_CHARS;
 export const ZONE_MAX_CHARS = 100;
@@ -57,6 +59,15 @@ const MAPPING_ALIASES: Record<MappingField, string[]> = {
 /** Options of the upload parse / template. `mapping` = the client's "Outlet beats + ISR mapping" switch. */
 export interface ScratchOutletParseOptions {
   mapping?: boolean;
+  /** The client's "Outlet name is free text" switch (redeem.rules.ts `scratchFreeOutletNameOn`). Absent ⇒ the strict rule. */
+  freeName?: boolean;
+}
+
+/** The template's "How to fill" text for the Outlet name column — the rule THIS client's switch applies. */
+export function outletNameHelpText(freeName: boolean): string {
+  return freeName
+    ? `When given, reps see this name and cannot change it. Up to ${FREE_OUTLET_NAME_MAX_CHARS} characters — any letters, numbers or symbols. Line breaks and tabs become a space and extra spaces are removed. Blank → the rep may type a name.`
+    : `When given, reps see this name and cannot change it. Up to ${OUTLET_NAME_MAX_CHARS} characters: letters, numbers, spaces and . , & ' - / only — no web address, no phone or account numbers (6+ digits in a row). Blank → the rep may type a name.`;
 }
 
 /** Upper-cased trimmed outlet code — THE case-insensitive key (D5). */
@@ -141,7 +152,7 @@ export function buildScratchOutletTemplate(fmt: OutletIdFormatSource, opts: Scra
   const help = aoaToSheetSafe([
     ['Column', 'Required?', 'What to enter'],
     ['Outlet ID', 'Yes', `The outlet's ID. Upper / lower case does not matter (abc12 = ABC12). Each ID once per file.${hint ? ` Format for this campaign: ${hint}.` : ''}`],
-    ['Outlet name', 'No', `When given, reps see this name and cannot change it. Up to ${OUTLET_NAME_MAX_CHARS} characters: letters, numbers, spaces and . , & ' - / only — no web address, no phone or account numbers (6+ digits in a row). Blank → the rep may type a name.`],
+    ['Outlet name', 'No', outletNameHelpText(opts.freeName === true)],
     ['Mobile', 'No', "10-digit mobile. When given, the outlet's OTP can ONLY go to this number. Blank on an existing outlet keeps its current mobile."],
     ['Zone', 'No', 'Reference only.'],
     ...(opts.mapping
@@ -263,8 +274,10 @@ export function parseScratchOutletFile(buf: Buffer, fmt: OutletIdFormat, opts: S
     // A numeric ID cell (e.g. 100234) must not become "100234.0" or 1.00234e5.
     const rawCode = cell(row, 'outletCode');
     const outletCode = cellText(rawCode);
-    const rawName = str(cell(row, 'name'));
-    const checkedName = checkOutletName(rawName);
+    const freeName = opts.freeName === true;
+    // Free names: line breaks / invisible characters are removed before the name is shown back in a rejection reason.
+    const rawName = freeName ? cleanFreeText(cell(row, 'name') == null ? '' : String(cell(row, 'name'))) : str(cell(row, 'name'));
+    const checkedName = checkOutletName(rawName, { free: freeName });
     const name = 'name' in checkedName ? (checkedName.name ?? '') : rawName;
     const zone = str(cell(row, 'zone'));
     if (!outletCode) reasons.push('Outlet ID is required');
@@ -277,7 +290,7 @@ export function parseScratchOutletFile(buf: Buffer, fmt: OutletIdFormat, opts: S
       const bad = checkOutletIdFormat(outletCode, fmt);
       if (bad) reasons.push(bad);
     }
-    if ('error' in checkedName) reasons.push(`Outlet name "${rawName.slice(0, 80)}": ${checkedName.error}`);
+    if ('error' in checkedName) reasons.push(`Outlet name "${freeName ? [...rawName].slice(0, 80).join('') : rawName.slice(0, 80)}": ${checkedName.error}`);
     if (zone.length > ZONE_MAX_CHARS) reasons.push(`Zone is longer than ${ZONE_MAX_CHARS} characters`);
     const phone = parsePhoneCell(cell(row, 'mobile'));
     if ('error' in phone) reasons.push(`Mobile "${str(cell(row, 'mobile'))}" is not a 10-digit mobile number`);

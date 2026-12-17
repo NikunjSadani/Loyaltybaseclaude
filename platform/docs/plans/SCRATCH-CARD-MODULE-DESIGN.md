@@ -391,6 +391,40 @@ the UI clears the OTP + quote (fixes D7).
 - `POST …/redeem/verify-otp {outletCode, mobile, otp}`: claim-before-compare (`common/otp-attempt.ts`); returns
   `{otpRef}`.
 
+### 4.3a Outlet-name rule (one checker, per-client switch — owner 2026-12-16)
+
+Every path that writes `ScratchOutlet.name` calls ONE function, `checkOutletName(raw, { free })` in
+`api/src/scratch/redeem/redeem.rules.ts`: the rep's new outlet (send-OTP / verify / quote / submit, `newOutletName`)
+and the typed optional name (`outletName`, mapping off), Gifsy's redemption edit to a new outlet
+(redemptions-admin), and the outlet Excel upload (`scratch-outlets.parse.ts`, whose "How to fill" text follows the
+same switch). `free` = the client's Gifsy-only switch `clients.features.scratchFreeOutletName` (`=== true`; absent ⇒
+OFF), read once per request / step with the other scratch switches (uncached; on a failed read every rep redeem step — send-OTP, verify, quote, submit — refuses with 503 "Couldn't
+check this outlet — try again."; the outlet upload falls back to OFF = strict).
+
+| | Switch OFF (every client by default) | Switch ON ("Outlet name is free text" — Pladis) |
+|---|---|---|
+| Characters | letters (any script) / digits / spaces and `. , & ' - /` only | any |
+| Web address, 6+ digit run | refused | allowed |
+| Cleaning | trim; inner whitespace → one space | trim; line breaks / tabs / Unicode Cc + line/para separators and blank-looking fillers (U+2800 Braille blank, U+3164 / U+115F / U+1160 / U+FFA0 Hangul fillers, U+17B4/17B5, U+180E) → one space; Unicode Cf removed (zero-width space, word joiner, BOM, soft hyphen, bidi marks / overrides / isolates) EXCEPT ZWJ / ZWNJ and emoji tag characters, which shape real text (variation selectors are marks — kept); spaces collapsed |
+| Max | 60 (UTF-16 units, unchanged; the rep form counts `.length` exactly as before) | 100 user-perceived characters (grapheme clusters, `Intl.Segmenter` — an emoji sequence / Hindi syllable is one), same count on the rep form |
+| Empty after cleaning | no name | no name — also a name with nothing visible left (only fillers / joiners / selectors) ⇒ "Enter the outlet name." |
+
+The column is unbounded `text`; DTOs cap the raw input at 200 (redeem and Gifsy edit) — the checker gives the clear
+message. The beat-name rule (`checkBeatName`) is unchanged. Downstream: name keys (`outletTextKey`, NFKC +
+punctuation/symbols ignored) are stable for any characters. NAME keys use `outletNameKey` (outlet-mapping.ts; beats keep
+`outletTextKey`): Cf (ZWJ / ZWNJ) ignored, and — owner 2026-12-16 "match on the exact text" — a free name of only
+symbols / emoji ("🛒", "★★", "@@@") gets an exact-text key `~exact~<NFKC, lower-cased, no whitespace / Cf / variation
+selectors>`, so a second "🛒" in the same beat is the same shop for "already in the list", once-per-outlet, the Gifsy
+edit, the upload twin warning and possible duplicates. The fallback is limited by CONTENT: a name the strict rule
+allows keeps exactly `outletTextKey` (null for punctuation only), so no strict client's key changes; every Excel download goes through `cellSafe`
+(`common/xlsx.ts`: `buildXlsx`, `aoaToSheetSafe`, `jsonToSheetSafe`, the streaming writer) so a name starting with
+`= + - @` is text, and the approvals / payouts imports key on card number + ref only; the messenger runs
+`cleanFreeText` on the outletName variable at send time (WhatsApp refuses newlines, tabs, 4+ spaces), and in SMS
+ONLY cuts it to 27 + `...` when over 30 characters (`smsOutletName`, all scratch clients — §6 Messaging, SMS); React renders
+the name as text everywhere (no `dangerouslySetInnerHTML` in scratch screens), and the outlet page / rep screens wrap
+long names (`break-words`). The rep form allows 100 characters when the campaigns payload carries
+`freeOutletName: true` (sent only when ON).
+
 ### 4.3 Submit — `POST …/redeem {idempotencyKey, outletCode, outletName?, mobile, otpRef, cumulativeCases}`
 Inside `prisma.$transaction(…, { isolationLevel: ReadCommitted, timeout: 15_000 })`:
 1. **Idempotency (fast path):** redemption with (campaignId, caller userId, idempotencyKey) ⇒ return it.
@@ -954,7 +988,10 @@ of other outlets, or unrevealed amounts to any SALES role.
 - **SMS:** `Msg91Service.sendSms(phone, dltTemplateId, vars)` (`msg91.service.ts:459`) **already sends to any
   10-digit number** — no user lookup — so no new sender is built (v2's "+2h non-user sender" is dropped). Wrapped in
   try/catch (it throws on provider error). The module refuses to send an SMS whose link does not start with
-  `settings.sms.link.registeredUrlPrefix` (FAILED, "link domain not DLT-registered").
+  `settings.sms.link.registeredUrlPrefix` (FAILED, "link domain not DLT-registered"). **Outlet name in SMS (owner
+  2026-12-16, every scratch client — platform-wide approved):** a DLT variable mapped to `outletName` gets
+  `smsOutletName` (redeem.rules.ts) — over 30 user-perceived characters (grapheme clusters; an emoji / Hindi syllable
+  is never split) ⇒ the first 27 + `...` (ASCII, GSM-7). WhatsApp, screens and Excel keep the full name.
 - **OTP:** `Msg91Service.sendOtp` (§4.2).
 - **Templates** from `campaign.settings` (D20), validated at save; switch-on refuses with the missing list.
 

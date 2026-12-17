@@ -43,9 +43,9 @@ import {
   PICK_FROM_SEARCH_MESSAGE,
   coversWholeTenant,
   outletKeysFor,
+  outletNameKey,
   outletTextKey,
   outletIdDisplay,
-  outletMappingEnabled,
   outletMappingEnabledFrom,
   pendingNewOutletKey,
 } from '../outlets/outlet-mapping';
@@ -62,6 +62,7 @@ import {
   centsToCases,
   checkOutletName,
   ClubRule,
+  scratchFreeOutletNameOn,
   computeEntitlement,
   idempotencyMismatch,
   SCRATCH_MAX_LINK_RESENDS_PER_DAY,
@@ -327,6 +328,7 @@ export class ScratchRedeemService {
     campaignId: string,
     dto: { outletCode?: string; outletId?: string; newOutletName?: string; newOutletBeat?: string },
     mapping: boolean,
+    free: boolean,
   ): Promise<{ code: string; key: string; newOutlet: { name: string; beatName: string } | null; byId: boolean }> {
     if (mapping && dto.outletId?.trim()) {
       const o = await db.scratchOutlet.findFirst({ where: { clientId, campaignId, id: dto.outletId.trim() }, select: { outletCode: true, outletCodeKey: true } });
@@ -334,7 +336,7 @@ export class ScratchRedeemService {
       return { code: o.outletCode, key: o.outletCodeKey, newOutlet: null, byId: true };
     }
     if (mapping && !dto.outletCode?.trim() && (dto.newOutletName?.trim() || dto.newOutletBeat?.trim())) {
-      const n = checkOutletName(dto.newOutletName);
+      const n = checkOutletName(dto.newOutletName, { free });
       if ('error' in n) throw fieldError(UnprocessableEntityException, n.error, 'newOutletName');
       if (!n.name) throw fieldError(BadRequestException, 'Enter the outlet name.', 'newOutletName');
       const b = checkBeatName(dto.newOutletBeat);
@@ -355,18 +357,13 @@ export class ScratchRedeemService {
     await this.prisma.$transaction((tx) => fillOutletKeys(tx, clientId, campaignId), { timeout: 30_000, maxWait: 10_000 });
   }
 
-  /** The client's "Outlet beats + ISR mapping" switch (uncached read; fails closed). */
-  private mappingOn(db: Db, clientId: string): Promise<boolean> {
-    return outletMappingEnabled(db, clientId);
-  }
-
   /**
    * The client's redeem switches from ONE features read (uncached — turning a switch on / off is immediate): "Outlet
    * beats + ISR mapping" and "One redemption per outlet per campaign". Same single read as the mapping switch alone
    * before (no extra round trip). On a DB error nothing is guessed: the once-only rule can't be checked, so the step is
    * refused with plain words (the rep tries again) — never treated as OFF.
    */
-  private async switchesOf(db: Db, clientId: string): Promise<{ mapping: boolean; once: boolean }> {
+  private async switchesOf(db: Db, clientId: string): Promise<{ mapping: boolean; once: boolean; free: boolean }> {
     let features: unknown;
     try {
       features = (await db.client.findUnique({ where: { id: clientId }, select: { features: true } }))?.features;
@@ -374,7 +371,7 @@ export class ScratchRedeemService {
       this.logger.error(`[scratch-redeem] could not read the client switches of ${clientId}: ${String(e)}`);
       throw fieldError(ServiceUnavailableException, ONCE_CHECK_FAILED_MESSAGE, 'outlet');
     }
-    return { mapping: outletMappingEnabledFrom(features), once: scratchOneRedemptionPerOutletOn(features) };
+    return { mapping: outletMappingEnabledFrom(features), once: scratchOneRedemptionPerOutletOn(features), free: scratchFreeOutletNameOn(features) };
   }
 
   /**
@@ -429,7 +426,7 @@ export class ScratchRedeemService {
    */
   private async assertOncePerOutlet(db: Db, clientId: string, campaignId: string, outlet: OutletRow | null): Promise<void> {
     if (!outlet) return;
-    const nameKey = outlet.outletCode ? outletTextKey(outlet.name) : null;
+    const nameKey = outlet.outletCode ? outletNameKey(outlet.name) : null;
     const idTwin = nameKey ? { nameKey, beatKey: outletTextKey(outlet.beatName) } : null;
     if (await this.onceAlreadyGiven(db, clientId, campaignId, { outletId: outlet.id, idTwin })) {
       throw fieldError(ConflictException, ONE_REDEMPTION_PER_OUTLET_MESSAGE, 'outlet');
@@ -482,7 +479,7 @@ export class ScratchRedeemService {
       return mayRedeemOutlet({ salesUserId: a.salesUserId, wholeTenant: reach.wholeTenant }, o, reach.downline);
     };
     if (a.newOutlet) {
-      const nameKey = outletTextKey(a.newOutlet.name);
+      const nameKey = outletNameKey(a.newOutlet.name);
       const beatKey = outletTextKey(a.newOutlet.beatName);
       if (nameKey) {
         // Keys of pre-migration rows were filled BEFORE this check, in their own short transaction (ensureKeys).
@@ -619,6 +616,7 @@ export class ScratchRedeemService {
     const heldBy = new Map(held.map((h) => [h.clubId, h._count._all]));
     const hideTier = hidesTierFor(user.role, features);
     const mapping = outletMappingEnabledFrom(features);
+    const freeName = scratchFreeOutletNameOn(features);
     return {
       campaigns: rows.map((c) => {
         const cardsInHand = c.clubs.reduce((n, k) => n + (heldBy.get(k.id) ?? 0), 0);
@@ -644,6 +642,8 @@ export class ScratchRedeemService {
           tierHidden: hideTier,
           // "Outlet beats + ISR mapping" ON: the form picks the outlet from the search list (present only when ON).
           ...(mapping ? { outletMapping: true as const } : {}),
+          // "Outlet name is free text" ON (owner 2026-12-16, Pladis): the form allows 100 characters, any symbols (present only when ON).
+          ...(freeName ? { freeOutletName: true as const } : {}),
           clubs: hideTier
             ? []
             : c.clubs.map((k) => ({
@@ -669,8 +669,8 @@ export class ScratchRedeemService {
       throw new ForbiddenException('You hold no cards for this campaign — ask your manager to allocate cards before redeeming.');
     }
     const mobile = this.mobileOf(dto.mobile);
-    const { mapping, once } = await this.switchesOf(this.prisma, clientId);
-    const { code, key, newOutlet, byId } = await this.targetOf(this.prisma, clientId, campaignId, dto, mapping);
+    const { mapping, once, free } = await this.switchesOf(this.prisma, clientId);
+    const { code, key, newOutlet, byId } = await this.targetOf(this.prisma, clientId, campaignId, dto, mapping, free);
     // Once-only ON: the name / beat keys of no-ID outlets are read (twins), so pre-migration rows are keyed first.
     if ((mapping && newOutlet) || once) await this.ensureKeys(clientId, campaignId);
     const outlet = await this.findOutlet(this.prisma, clientId, campaignId, key);
@@ -818,7 +818,9 @@ export class ScratchRedeemService {
     const clientId = await this.salesClient(user);
     await this.campaign(this.prisma, clientId, campaignId);
     const mobile = this.mobileOf(dto.mobile);
-    const { key } = await this.targetOf(this.prisma, clientId, campaignId, dto, await this.mappingOn(this.prisma, clientId));
+    // Same single switch read as send-OTP / quote / submit: a failed read refuses (503), never guesses strict (audit m5).
+    const { mapping, free } = await this.switchesOf(this.prisma, clientId);
+    const { key } = await this.targetOf(this.prisma, clientId, campaignId, dto, mapping, free);
     const r = await this.checkOtp(user, campaignId, key, mobile, dto.otp);
     if (!r.ok) {
       if (r.why === 'LOCKED') throw fieldHttpError(OTP_LOCKED_MESSAGE, HttpStatus.TOO_MANY_REQUESTS, 'otp');
@@ -884,8 +886,8 @@ export class ScratchRedeemService {
     await this.assertLive(this.prisma, clientId, c);
     const su = await this.salesUserOf(this.prisma, user, clientId);
     const mobile = this.mobileOf(dto.mobile);
-    const { mapping, once } = await this.switchesOf(this.prisma, clientId);
-    const { code, key, newOutlet, byId } = await this.targetOf(this.prisma, clientId, campaignId, dto, mapping);
+    const { mapping, once, free } = await this.switchesOf(this.prisma, clientId);
+    const { code, key, newOutlet, byId } = await this.targetOf(this.prisma, clientId, campaignId, dto, mapping, free);
     const cases = parseCases(dto.cumulativeCases);
     if ('error' in cases) throw fieldError(BadRequestException, cases.error, 'cases');
     if ((mapping && newOutlet) || once) await this.ensureKeys(clientId, campaignId);
@@ -964,11 +966,11 @@ export class ScratchRedeemService {
     if (!otpRef && !otpTyped) throw fieldError(BadRequestException, OTP_ENTER_MESSAGE, 'otp');
     if (otpTyped && !OTP_FORMAT.test(otpTyped)) throw fieldError(BadRequestException, OTP_ENTER_MESSAGE, 'otp');
     const mobile = this.mobileOf(dto.mobile);
-    const { mapping, once: onceAtStart } = await this.switchesOf(this.prisma, clientId);
-    const { code, key, newOutlet, byId } = await this.targetOf(this.prisma, clientId, campaignId, dto, mapping);
+    const { mapping, once: onceAtStart, free } = await this.switchesOf(this.prisma, clientId);
+    const { code, key, newOutlet, byId } = await this.targetOf(this.prisma, clientId, campaignId, dto, mapping, free);
     const cases = parseCases(dto.cumulativeCases);
     if ('error' in cases) throw fieldError(BadRequestException, cases.error, 'cases');
-    const named = checkOutletName(newOutlet ? newOutlet.name : dto.outletName);
+    const named = checkOutletName(newOutlet ? newOutlet.name : dto.outletName, { free });
     if ('error' in named) throw fieldError(UnprocessableEntityException, named.error, 'newOutletName');
     const typedName = named.name;
     // A new no-ID outlet is saved under a fresh key — the same request is recognised by the outlet's name + beat.
@@ -1120,7 +1122,7 @@ export class ScratchRedeemService {
             where: { clientId, campaignId, outletCodeKey: key },
             select: { id: true, name: true, beatName: true, tdsSameAsOutletId: true },
           });
-      const nk = outletTextKey(a.newOutlet ? a.newOutlet.name : row?.name);
+      const nk = outletNameKey(a.newOutlet ? a.newOutlet.name : row?.name);
       if (nk) lockKeys.push(oneRedemptionNameLockKey(campaignId, nk, outletTextKey(a.newOutlet ? a.newOutlet.beatName : row?.beatName)));
       if (row) lockKeys.push(oneRedemptionRootLockKey(campaignId, row.tdsSameAsOutletId ?? row.id));
       lockKeys.sort();

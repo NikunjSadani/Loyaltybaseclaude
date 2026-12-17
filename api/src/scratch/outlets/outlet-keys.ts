@@ -14,7 +14,7 @@
  * again. Tenant + campaign scoped.
  */
 import { Prisma } from '@prisma/client';
-import { outletTextKey } from './outlet-mapping';
+import { outletNameKey, outletTextKey } from './outlet-mapping';
 
 type Db = Pick<Prisma.TransactionClient, '$queryRaw' | '$executeRaw'>;
 const BATCH = 1000;
@@ -32,7 +32,7 @@ export async function fillOutletKeys(db: Db, clientId: string, campaignId: strin
       FOR UPDATE`;
     if (!Array.isArray(rows) || !rows.length) return filled;
     const ids = rows.map((r) => r.id);
-    const nks = rows.map((r) => (r.name == null ? null : (outletTextKey(r.name) ?? '')));
+    const nks = rows.map((r) => (r.name == null ? null : (outletNameKey(r.name) ?? '')));
     const bks = rows.map((r) => (r.beatName == null ? null : (outletTextKey(r.beatName) ?? '')));
     await db.$executeRaw`
       UPDATE scratch_outlets AS o SET "nameKey" = v.nk, "beatKey" = v.bk

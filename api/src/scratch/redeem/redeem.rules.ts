@@ -180,6 +180,72 @@ export const SCRATCH_MAX_LINK_RESENDS_PER_DAY = 5;
 export const SCRATCH_MAX_OTPS_PER_REP_PER_DAY = 60;
 
 export const OUTLET_NAME_MAX_CHARS = 60;
+/**
+ * "Outlet name is free text" (owner 2026-12-16, TENANT-SCOPED — Pladis): the per-client switch
+ * `clients.features.scratchFreeOutletName`, edited by Gifsy only (Gifsy console → client page). OFF / absent / any
+ * non-`true` value ⇒ the strict rule below, exactly as before. ON ⇒ no character / web-address / digit-run rule, up to
+ * {@link FREE_OUTLET_NAME_MAX_CHARS} user-perceived characters (graphemes); only what technically has to go is removed ({@link cleanFreeText}).
+ */
+export const SCRATCH_FREE_OUTLET_NAME_FEATURE = 'scratchFreeOutletName';
+export const FREE_OUTLET_NAME_MAX_CHARS = 100;
+/** The switch, read from a `clients.features` blob (strict: only a real boolean `true` turns it on). */
+export function scratchFreeOutletNameOn(features: unknown): boolean {
+  return !!features && typeof features === 'object' && (features as Record<string, unknown>)[SCRATCH_FREE_OUTLET_NAME_FEATURE] === true;
+}
+/** The longest outlet name the client's rule allows. */
+export const outletNameMaxChars = (free: boolean): number => (free ? FREE_OUTLET_NAME_MAX_CHARS : OUTLET_NAME_MAX_CHARS);
+
+/** Control characters, line / paragraph separators and every whitespace kind → one plain space. */
+const FREE_TEXT_TO_SPACE = /[\p{Cc}\p{Zl}\p{Zp}\s]+/gu;
+/**
+ * Blank-looking "fillers" that are not Unicode whitespace (owner 2026-12-16 — they count as spaces): Braille blank
+ * U+2800, Hangul fillers U+3164 / U+115F / U+1160 / U+FFA0, Khmer inherent vowels U+17B4 / U+17B5, Mongolian vowel
+ * separator U+180E.
+ */
+const FREE_TEXT_BLANK_FILLERS = /[\u2800\u3164\u115F\u1160\uFFA0\u17B4\u17B5\u180E]/gu;
+/**
+ * Invisible formatting characters (Unicode Cf) that are removed: zero-width space, word joiner, BOM, soft hyphen, bidi
+ * marks / overrides / isolates (U+200E/200F, U+202A–202E, U+2066–2069) and every other Cf — EXCEPT the ones that shape
+ * real text (audit m1): ZWNJ / ZWJ (U+200C / U+200D — emoji sequences, Indic half-forms) and emoji tag characters
+ * (U+E0020–E007F). Variation selectors (FE00–FE0F) are marks, not Cf, so they stay too.
+ */
+const FREE_TEXT_INVISIBLE = /(?![\u200C\u200D\u{E0020}-\u{E007F}])\p{Cf}/gu;
+/** Nothing visible left: only spaces, joiners, variation selectors or tag characters. */
+const FREE_TEXT_LOOKS_EMPTY = /^[\s\u200C\u200D\uFE00-\uFE0F\u{E0020}-\u{E007F}\u{E0100}-\u{E01EF}]*$/u;
+
+/**
+ * Free text made safe to store, show and send (not a content rule): line breaks, tabs, other control characters and
+ * blank-looking fillers become a space; invisible formatting characters are removed (ZWJ / ZWNJ / emoji tags kept);
+ * runs of spaces collapse to one; trimmed; a value with nothing visible left is empty. WhatsApp template variables
+ * refuse newlines, tabs and 4+ spaces in a row — none survive this.
+ */
+export function cleanFreeText(raw: unknown): string {
+  const v = (typeof raw === 'string' ? raw : '')
+    .replace(FREE_TEXT_BLANK_FILLERS, ' ')
+    .replace(FREE_TEXT_INVISIBLE, '')
+    .replace(FREE_TEXT_TO_SPACE, ' ')
+    .trim();
+  return FREE_TEXT_LOOKS_EMPTY.test(v) ? '' : v;
+}
+
+/** User-perceived characters (grapheme clusters): an emoji sequence or a Hindi syllable counts once. */
+const graphemes = (s: string): string[] => [...new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(s)].map((g) => g.segment);
+export const graphemeCount = (s: string): number => graphemes(s).length;
+
+/** SMS variable limit for the outlet name (DLT `{#var#}` practice: ≤ 30 characters each). Owner 2026-12-16. */
+export const SMS_OUTLET_NAME_MAX = 30;
+const SMS_OUTLET_NAME_KEEP = 27;
+
+/**
+ * SMS ONLY (owner 2026-12-16, every scratch client — platform-wide approved): an outlet name over 30 user-perceived
+ * characters (grapheme clusters — an emoji or a Hindi syllable is never split) is cut to its first 27 + "..." (three
+ * ASCII dots, GSM-7 safe). WhatsApp, screens and Excel keep the full name.
+ */
+export function smsOutletName(name: string): string {
+  const g = graphemes(name);
+  return g.length <= SMS_OUTLET_NAME_MAX ? name : `${g.slice(0, SMS_OUTLET_NAME_KEEP).join('')}...`;
+}
+
 /** Letters (any script, incl. combining marks), digits, spaces and . , & ' - / — nothing else. */
 const OUTLET_NAME_CHARS = /^[\p{L}\p{M}\p{N} .,&'\-/]+$/u;
 /** Web-address shapes: http(s) / www, or a word followed by a common top-level domain. */
@@ -188,10 +254,23 @@ const OUTLET_NAME_URL = /\b(?:https?|www)\b|[\p{L}\p{N}-]+\.(?:com|in|net|org|io
 const OUTLET_NAME_DIGIT_RUN = /\d(?:[ .\-/]?\d){5,}/;
 
 /**
- * A rep-typed outlet name (security audit: the name is shown on the outlet's own page and in staff screens, so it must
- * not carry a link or a phone / account number — a phishing vector). Trimmed, inner spaces collapsed; empty ⇒ no name.
+ * The ONE outlet-name check, used by every path that writes an outlet name (rep redeem new outlet + typed name, Gifsy
+ * edit, outlet Excel upload). Empty after cleaning ⇒ no name.
+ *  - `free: false` (every client by default): the strict rule (security audit: the name is shown on the outlet's own
+ *    page and in staff screens, so it must not carry a link or a phone / account number — a phishing vector). Trimmed,
+ *    inner spaces collapsed; letters / digits / spaces and . , & ' - / only; ≤ 60; no web address; no 6+ digit run.
+ *  - `free: true` (the client's "Outlet name is free text" switch is ON): any characters; {@link cleanFreeText}; ≤ 100
+ *    user-perceived characters (grapheme clusters).
  */
-export function checkOutletName(raw: unknown): { name: string | null } | { error: string } {
+export function checkOutletName(raw: unknown, opts: { free: boolean }): { name: string | null } | { error: string } {
+  if (opts.free) {
+    const free = cleanFreeText(raw);
+    if (!free) return { name: null };
+    if (graphemeCount(free) > FREE_OUTLET_NAME_MAX_CHARS) {
+      return { error: `The outlet name is longer than ${FREE_OUTLET_NAME_MAX_CHARS} characters — shorten it.` };
+    }
+    return { name: free };
+  }
   const name = (typeof raw === 'string' ? raw : '').trim().replace(/\s+/g, ' ');
   if (!name) return { name: null };
   if (name.length > OUTLET_NAME_MAX_CHARS) return { error: `The outlet name is longer than ${OUTLET_NAME_MAX_CHARS} characters — shorten it.` };

@@ -67,6 +67,7 @@ export const DEFAULT_CLIENT_CONFIG: ClientConfig = {
     scratchHideTier: false,
     scratchOutletMapping: false,
     scratchOneRedemptionPerOutlet: false,
+    scratchFreeOutletName: false,
     partnerApp: {
       showSchemes: true,
       showInvoices: false,

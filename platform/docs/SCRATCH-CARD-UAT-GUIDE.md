@@ -257,9 +257,9 @@ Your Gifsy login → **Payments**.
 
 ---
 
-## 14. Gifsy — the two Pladis switches
+## 14. Gifsy — the Pladis switches
 
-Gifsy console → **Clients** → Pladis India → **Feature Flags**. Under **Scratch cards module** there are two extra switches (shown only while the scratch module is on). Only Gifsy can change them. **"Hide the tier from reps and outlets" is ON for Pladis on staging since 2026-12-14** (Pladis asked: the field rep must not know the club or the amount; SO and above see it). "Outlet beats + ISR mapping" is still OFF everywhere. On prod, turn "Hide the tier" on for Pladis at go-live.
+Gifsy console → **Clients** → Pladis India → **Feature Flags**. Under **Scratch cards module** there are extra Pladis switches (shown only while the scratch module is on) — this section covers "Hide the tier", "Outlet beats + ISR mapping" and "Outlet name is free text" (OFF everywhere, added 2026-12-16). Only Gifsy can change them. **"Hide the tier from reps and outlets" is ON for Pladis on staging since 2026-12-14** (Pladis asked: the field rep must not know the club or the amount; SO and above see it). "Outlet beats + ISR mapping" is still OFF everywhere. On prod, turn "Hide the tier" on for Pladis at go-live.
 
 ### Hide the tier from reps and outlets
 
@@ -283,6 +283,12 @@ When ON:
 **Gifsy fixes and the 194R tax (one paragraph):** prizes won by an outlet with no ID are still recorded for 194R straight away, under a temporary reference. When the outlet gets its real ID, its 194R rows move to that ID automatically and the screen lists them under **194R rows moved to the new Outlet IDs**. If a rep added a shop that already exists, Gifsy presses **Same shop as…** on that row, types the **Outlet ID of that shop** and a **Reason**, and presses **Move to that outlet**: its 194R rows move there. If an upload gave the wrong ID, Gifsy presses **Undo wrong ID** (or **Undo same shop**), with a reason, and the rows move back. Rows from an earlier, already-closed financial year keep what was recorded; the platform never redoes TDS already worked out, and says so loudly when it finds such rows.
 
 ✅ Try (only after Gifsy turns the switch on for a test): as XSR1, search an outlet mapped to XSR2 → it is not in your list. Add a new outlet with a name + beat → redeem → it shows "— (new, no ID yet)" in the HO outlet list. Add the same name + beat again → refused.
+
+### Outlet name is free text (no character rules) — added 2026-12-16
+
+A Gifsy-only switch, OFF for every client until turned on (for Pladis). When ON, an outlet name — typed by a rep for a new outlet, given in the outlet Excel, or set by Gifsy when editing a redemption — can hold **any characters**: brackets, #, @, +, long numbers, web addresses, emoji, any language. Up to **100 characters** (60 when OFF). Line breaks, tabs and invisible characters are still removed and extra spaces are collapsed (WhatsApp refuses them in a message). The outlet Excel's "How to fill" sheet describes whichever rule the client has. When OFF, nothing changes: letters, numbers, spaces and . , & ' - / only, no web address, no 6+ digits in a row, up to 60.
+
+✅ Try (after Gifsy turns it on for the test client): add a new outlet named `Sharma (Main) #2 @Gate+1` → accepted and shown exactly like that in Redeem, Transactions and on the outlet's link page. A name of 101 characters → "The outlet name is longer than 100 characters — shorten it." Download the approvals Excel: a name starting with = + - @ shows as plain text (with a leading '), never as a formula. Turn the switch OFF → the same name is refused again.
 
 ---
 
@@ -410,6 +416,7 @@ While the change is being saved, the dialog cannot be closed (Escape or Close sh
 - MIS user or rep opens Approver access → "Head office chooses who may approve scratch cards. Your role can't change this."
 - Bulk allocation file with a hidden row → that row is rejected.
 - With "Outlet beats + ISR mapping" ON: redeem an outlet mapped to another ISR → refused; add a new outlet that is already in the list → refused.
+- With "Outlet name is free text" OFF (every client but Pladis): an outlet name with a symbol like # or @, a web address or a 6+ digit number → refused. ON: a name over 100 characters → refused.
 - A Pladis user opens `/admin/...` (other than Employee hierarchy and Downloads for head office) → sent back to scratch **Home**.
 - Head office, MIS, Gifsy staff or a sales user → no **Edit** / **Delete** on Transactions (the server refuses them too). Only an assumed Gifsy admin can (14D).
 - A redemption with a card in a payment file (exported, paid, or failed after export) → the row shows "Locked — in a payment file"; no Edit / Delete.
