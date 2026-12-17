@@ -236,7 +236,10 @@ export default function SalesLeaderboardPage() {
       <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
         {/* Table header */}
         <div className="px-4 py-2.5 border-b border-gray-100 flex items-center justify-between bg-gray-50/60">
-          <p className="text-[11px] font-semibold uppercase tracking-wide text-gray-400">Name · Reports to</p>
+          {/* "· Reports to" only when at least one row shows a manager line (audit 2026-12-16) — never a dead heading. */}
+          <p className="text-[11px] font-semibold uppercase tracking-wide text-gray-400" data-testid="lb-table-name-header">
+            {ranked.some((e) => reportsToText(e) !== null) ? 'Name · Reports to' : 'Name'}
+          </p>
           <div className="flex items-center gap-6 text-[11px] font-semibold uppercase tracking-wide text-gray-400">
             <span className="hidden sm:block">Outlets</span>
             <span>Achiev.</span>

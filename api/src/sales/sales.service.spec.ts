@@ -3329,6 +3329,7 @@ describe('SalesService', () => {
       expect(res.buckets.last3Months).toEqual({
         months: expect.arrayContaining([currentMonthKey()]),
         averagedMonths: expect.any(Array),
+        targetedMonths: expect.any(Array),
         monthlySale: 120,
         monthlySaleUntargeted: 0,
         monthlyTarget: 100, // mean of 3 identical months
@@ -3404,10 +3405,14 @@ describe('SalesService', () => {
       const res: any = await service.getTradeComparison(caller, {});
       // prev2 on its own (no target anywhere) is a plain total…
       // round-7 #2: the 3-month "vs target" sale AND target average over the SAME months (target AND data):
-      // cur + prev1 → mean(120, 90) = 105 vs mean(100, 100) = 100; untargeted mean(0, 0, 600) = 200 — never 270.
+      // cur + prev1 → mean(120, 90) = 105 vs mean(100, 100) = 100 — never 270 (600 mixed in).
       expect(res.buckets.last3Months.monthlySale).toBe(105);
       expect(res.buckets.last3Months.monthlyTarget).toBe(100);
-      expect(res.buckets.last3Months.monthlySaleUntargeted).toBe(200);
+      // Audit 2026-12-16: the "+X no target" line averages over the SAME averagedMonths (cur + prev1 → mean(0, 0) = 0),
+      // so the footnote's "only … counted" holds for the whole column. prev2 is left out and says why ("no target").
+      expect(res.buckets.last3Months.averagedMonths).toEqual([prev1, cur]);
+      expect(res.buckets.last3Months.targetedMonths).toEqual([prev1, cur]);
+      expect(res.buckets.last3Months.monthlySaleUntargeted).toBe(0);
       // Not pre-rounded: exact averages reach the card's formatter.
       expect(res.buckets.current.monthlySale).toBe(120);
     });
@@ -3444,6 +3449,40 @@ describe('SalesService', () => {
       // AVERAGE of the two counted months — (173964 + 200000) / 2 = 186982 — not the total (373964) nor ÷3 (124654.67).
       expect(res.buckets.last3Months.monthlyTarget).toBe(186982);
       expect(res.buckets.last3Months.monthlySale).toBe(160000);
+    });
+
+    it('audit 2026-12-16: "+X no target" averages over averagedMonths (untargeted sales at a COUNTED month kept; a left-out month never mixed in)', async () => {
+      primeScope([
+        { salesUserId: 'isr1', outlet: { id: 'o1', outletCode: 'O1', programName: 'RLP', outletType: { code: 'SSS', name: 'Retailer' }, isActive: true, ...approved } },
+        { salesUserId: 'isr1', outlet: { id: 'o2', outletCode: 'O2', programName: 'RLP', outletType: { code: 'SSS', name: 'Retailer' }, isActive: true, ...approved } },
+      ]);
+      mockPrisma.kpiDef.findMany.mockResolvedValue([{ code: 'K', label: 'K', isPrimary: true, order: 1, outletType: null }]);
+      const cur = currentMonthKey();
+      const [cy, cm] = cur.split('-').map(Number);
+      const prev1 = `${cm === 1 ? cy - 1 : cy}-${String(cm === 1 ? 12 : cm - 1).padStart(2, '0')}`;
+      const pm = cm <= 2 ? cm + 10 : cm - 2;
+      const prev2 = `${cm <= 2 ? cy - 1 : cy}-${String(pm).padStart(2, '0')}`;
+      // O1 targeted in prev2 + cur; O2 never targeted (its sales = "no target"). prev1: no target at all.
+      const tByMonth: Record<string, unknown[]> = {
+        [cur]: [{ outletCode: 'O1', targetValues: { K: 100 } }],
+        [prev1]: [],
+        [prev2]: [{ outletCode: 'O1', targetValues: { K: 100 } }],
+      };
+      const aByMonth: Record<string, unknown[]> = {
+        [cur]: [{ outletCode: 'O1', kpiValues: { K: 80 } }, { outletCode: 'O2', kpiValues: { K: 30 } }],
+        [prev1]: [{ outletCode: 'O1', kpiValues: { K: 900 } }, { outletCode: 'O2', kpiValues: { K: 900 } }],
+        [prev2]: [{ outletCode: 'O1', kpiValues: { K: 60 } }, { outletCode: 'O2', kpiValues: { K: 10 } }],
+      };
+      mockPrisma.outletTarget.findMany.mockImplementation(({ where }: any) => Promise.resolve(tByMonth[where.month] ?? []));
+      mockPrisma.outletSalesRecord.findMany.mockImplementation(({ where }: any) => Promise.resolve(aByMonth[where.month] ?? []));
+      const res: any = await service.getTradeComparison(caller, {});
+      const l3 = res.buckets.last3Months;
+      expect(l3.averagedMonths).toEqual([prev2, cur]);
+      expect(l3.targetedMonths).toEqual([prev2, cur]);
+      expect(l3.monthlySale).toBe(70); // mean(60, 80)
+      expect(l3.monthlyTarget).toBe(100);
+      // mean(10, 30) over the SAME two months — prev1's 1,800 (no target that month) is never averaged in.
+      expect(l3.monthlySaleUntargeted).toBe(20);
     });
 
     it('round-8 #3: no month with BOTH target and data → the 3-month target = the TARGETED months\' average (never "—")', async () => {

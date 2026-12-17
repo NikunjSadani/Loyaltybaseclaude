@@ -6,6 +6,8 @@
  * LBP2: the line under each name is "Reports to: <direct manager>" on the podium, the "You" hero and the list
  *       rows — wrapping (≤2 lines), never truncated, no map pin.
  * LBP3: no manager / vacant → the line is hidden everywhere (never "Reports to:" with a blank or "(vacant) …").
+ * LBP4 (audit 2026-12-16): the table header says "Name · Reports to" only when at least one row has a manager line;
+ *       else just "Name".
  */
 import React from 'react';
 import { render, screen } from '@testing-library/react';
@@ -59,5 +61,21 @@ describe('Sales Leaderboard — podium + "Reports to" at 375 px', () => {
     expect(screen.queryByTestId('lb-reports-to-u-x')).toBeNull();
     expect(document.body.textContent).not.toMatch(/vacant/i);
     expect(document.body.textContent).not.toMatch(/Reports to:\s*(Reports|$)/);
+  });
+
+  it('LBP4: no row has a (non-vacant) manager → the header is just "Name"', async () => {
+    const none = entries.map((e) => ({ ...e, reportsTo: e.userId === 'u-x' ? '(vacant) SO002' : '' }));
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ ...body, data: { ...body.data, entries: none } }) }));
+    render(<SalesLeaderboardPage />);
+    await screen.findByTestId('lb-podium-name-u-v');
+    expect(screen.getByTestId('lb-table-name-header').textContent).toBe('Name');
+    expect(screen.queryByText('Name · Reports to')).toBeNull();
+  });
+
+  it('LBP4b: at least one row has a manager → "Name · Reports to"', async () => {
+    stub();
+    render(<SalesLeaderboardPage />);
+    await screen.findByTestId('lb-podium-name-u-v');
+    expect(screen.getByTestId('lb-table-name-header').textContent).toBe('Name · Reports to');
   });
 });

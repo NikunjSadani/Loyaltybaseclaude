@@ -249,6 +249,7 @@ describe('TradeComparisonCard', () => {
           current:     { month: '2026-12', monthlySale: 150000, monthlyTarget: 180000, targetMet: { achieved: 3, withTarget: 6, pct: 50 } },
           lastMonth:   { month: '2026-11', monthlySale: null, monthlyTarget: 0, targetMet: { achieved: 0, withTarget: 0, pct: null } },
           last3Months: { months: ['2026-10', '2026-11', '2026-12'], averagedMonths: ['2026-10', '2026-12'],
+            targetedMonths: ['2026-10', '2026-12'],
             monthlySale: 160000, monthlyTarget: 186982, targetMet: { achieved: null, withTarget: null, pct: 55 } },
         },
       },
@@ -263,7 +264,8 @@ describe('TradeComparisonCard', () => {
     expect(screen.getByTestId('trade-col-lastMonth').textContent).toBe('Last monthNov');
     expect(screen.getByTestId('trade-col-last3Months').textContent).toBe('3-mo avgOct–Dec');
     expect(screen.getByTestId('trade-3mo-note').textContent).toBe(
-      '3-mo avg = average per month over Oct–Dec (includes this month) · only Oct, Dec counted — Nov had no target with sales',
+      // Audit 2026-12-16: the left-out month carries ITS OWN reason (Nov had no target uploaded).
+      '3-mo avg = average per month over Oct–Dec (includes this month) · only Oct, Dec counted (Nov: no target)',
     );
   });
 

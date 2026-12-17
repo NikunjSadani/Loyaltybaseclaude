@@ -161,7 +161,13 @@ export function OutletTrendComparisonCard({ outletCode }: { outletCode: string }
       current: shortMonth(t[t.length - 1]?.month),
       lastMonth: shortMonth(t[t.length - 2]?.month),
       last3Months: last3.length ? `${shortMonth(last3[0].month)}–${shortMonth(last3[last3.length - 1].month)}` : '',
-      note: threeMonthNote({ months: last3.map((p) => p.month), averagedMonths: used }),
+      note: threeMonthNote({
+        months: last3.map((p) => p.month),
+        averagedMonths: used,
+        // Per-month "left out" reason (audit 2026-12-16) + the no-sales fallback (never "counted" next to "No sales yet").
+        targetedMonths: last3.filter((p) => p.target > 0).map((p) => p.month),
+        noSales: both.length === 0,
+      }),
     };
   }, [trend]);
 

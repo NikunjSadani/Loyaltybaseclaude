@@ -61,5 +61,5 @@ caller-owned ancestor id; every query is clientId-scoped). Applied fixes from th
 ## Tests
 - Backend: tabs = ancestor chain + default selectedTabId; cohort narrows/widens per ancestor;
   national-head single tab; forged-scope → tab-1 fallback; no-caller empty; + the retained
-  territory/pct/delta/subtree/cross-tenant/inactive cases.
+  reportsTo/pct/delta/subtree/cross-tenant/inactive cases.
 - FE: dynamic tab names render; tab click refetches with that tab id; single-tab (national) renders one.

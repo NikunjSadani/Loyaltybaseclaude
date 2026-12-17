@@ -1354,7 +1354,9 @@ export class SalesService {
    *   • monthlySale: the SELECTED KPI's achievement SUMMED over the in-scope outlets. The last3Months
    *     window is [m-2, m-1, CURRENT] (it includes this month); its sale/target are a PER-MONTH AVERAGE over
    *     `averagedMonths` only — the months with both a target and sales (else the targeted months) — never a
-   *     3-month total and never a month without a target averaged in as 0. Each bucket carries its `month`.
+   *     3-month total and never a month without a target averaged in as 0. Its monthlySaleUntargeted averages over
+   *     the SAME averagedMonths (all three when none is targeted). `targetedMonths` = the window's months with a
+   *     target (the card's per-month "left out" reason). Each bucket carries its `month`.
    *   • targetMet { achieved, withTarget, pct }: computed with the SAME aggregateTargetMet ratio the
    *     team-view league table uses (KYC-approved + ACTIVE outlets with a target>0 that hit it ÷ those
    *     with a target). Owner 2026-12-15: monthlySale / monthlyTarget / monthlySaleUntargeted count the
@@ -1512,17 +1514,24 @@ export class SalesService {
     // both a target and sales; else (no sales anywhere) the TARGETED months. A month left out (e.g. no November
     // targets uploaded) is NOT averaged in as 0 — the card states which months were used, never silently.
     const averagedMonths = (both.length ? both : perMonth.filter((p) => p.monthlyTarget > 0)).map((p) => p.month);
+    // The months the "+X no target" line averages over (audit 2026-12-16): the SAME averagedMonths set, so the
+    // footnote's "only … counted" holds for every figure in the column. No targeted month at all (averagedMonths
+    // empty) → all three months, exactly as before (the column then shows only the untargeted line).
+    const untargetedMonths = averagedMonths.length ? perMonth.filter((p) => averagedMonths.includes(p.month)) : perMonth;
     const last3Months = {
       /** The window: [m-2, m-1, current] — INCLUDES the current month. */
       months,
       averagedMonths,
+      // Additive (audit 2026-12-16): the window's months that HAVE a target — lets the card say WHY a month was left
+      // out of the average ("no target" vs "no sales yet"), never a blanket reason.
+      targetedMonths: perMonth.filter((p) => p.monthlyTarget > 0).map((p) => p.month),
       // One consistent rule across the 3 months: targeted-only sale per month (untargeted apart) — never a mix
       // of targeted-only months and whole-sale months (round-3 #6).
       // round-7 #2: sale AND target averaged over the SAME months — those with both a target and sales data (the
       // outlet card's rule); none → null ("No sales yet"). EXACT averages: the card's formatter rounds them after
       // its met check (never pre-rounded here).
       monthlySale: both.length ? avg(both.map((p) => p.strictTargeted as number)) : null,
-      monthlySaleUntargeted: avg(perMonth.map((p) => p.strictUntargeted)),
+      monthlySaleUntargeted: avg(untargetedMonths.map((p) => p.strictUntargeted)),
       // No month has both a target and data → the average of the TARGETED months' targets (round-8 #3), so the
       // card shows the real target next to "No sales yet" instead of "—".
       monthlyTarget: both.length

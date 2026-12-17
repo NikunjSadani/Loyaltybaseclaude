@@ -29,6 +29,9 @@ export interface TradeComparisonBucket {
   months?: string[];
   /** last3Months only: the months actually averaged (with a target + sales; else the targeted months). */
   averagedMonths?: string[];
+  /** last3Months only: the window's months that HAVE a target (audit 2026-12-16) — the per-month "left out" reason.
+   *  Optional for older payloads. */
+  targetedMonths?: string[];
   /** null = no sales data imported for the covered outlets ("No sales yet", round-7 #2). Exact (unrounded). */
   monthlySale: number | null;
   /** Sales at in-scope outlets WITHOUT a target for the KPI — never in monthlySale (shown apart). Optional
@@ -82,17 +85,44 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 
 /**
  * The "3-mo avg" footnote (owner 2026-12-16): what the column is (a PER-MONTH AVERAGE, not a total), which months
- * the window spans (it includes this month), and — loudly — any month left out of the average. null when the
- * payload predates the fields.
+ * the window spans (it includes this month), and — loudly — any month left out of the average, WITH ITS OWN REASON
+ * (audit 2026-12-16): "no target", or — a month that has a target — "no sales yet" (the current month, early on) /
+ * "no sales" (a past month). `targetedMonths` absent (older payload) → the reason can't be told apart → the old
+ * combined wording.
+ *
+ * `noSales` (the column says "No sales yet": no month has sales against a target) → the figures are only the
+ * targeted months' TARGET average, so the note never claims months were "counted" for sales next to "No sales yet";
+ * it says which months' targets were averaged instead. Defaults to `monthlySale === null` for a trade bucket.
+ * null when the payload predates the fields.
  */
-export function threeMonthNote(b: { months?: string[]; averagedMonths?: string[] }): string | null {
+export function threeMonthNote(b: {
+  months?: string[];
+  averagedMonths?: string[];
+  targetedMonths?: string[];
+  monthlySale?: number | null;
+  noSales?: boolean;
+}): string | null {
   if (!b.months || b.months.length === 0) return null;
   const span = `${shortMonth(b.months[0])}–${shortMonth(b.months[b.months.length - 1])}`;
   const base = `3-mo avg = average per month over ${span} (includes this month)`;
   const used = b.averagedMonths ?? [];
   if (used.length === 0 || used.length === b.months.length) return base;
-  const left = b.months.filter((m) => !used.includes(m)).map(shortMonth).join(', ');
-  return `${base} · only ${used.map(shortMonth).join(', ')} counted — ${left} had no target with sales`;
+  const leftOut = b.months.filter((m) => !used.includes(m));
+  const noSales = b.noSales ?? b.monthlySale === null;
+  if (noSales) {
+    // Fallback: used = the targeted months; every left-out month simply had no target.
+    return `${base} · no sales yet — target averaged over ${used.map(shortMonth).join(', ')} (${leftOut.map(shortMonth).join(', ')}: no target)`;
+  }
+  const targeted = b.targetedMonths;
+  if (!targeted) {
+    return `${base} · only ${used.map(shortMonth).join(', ')} counted — ${leftOut.map(shortMonth).join(', ')} had no target with sales`;
+  }
+  const current = b.months[b.months.length - 1];
+  const reasons = leftOut.map((m) => {
+    const why = !targeted.includes(m) ? 'no target' : m === current ? 'no sales yet' : 'no sales';
+    return `${shortMonth(m)}: ${why}`;
+  });
+  return `${base} · only ${used.map(shortMonth).join(', ')} counted (${reasons.join('; ')})`;
 }
 
 /**

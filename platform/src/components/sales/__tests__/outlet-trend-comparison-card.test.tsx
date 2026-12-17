@@ -63,6 +63,38 @@ beforeEach(() => {
   });
 });
 
+describe('audit 2026-12-16 — the outlet card\'s 3-mo footnote gives a per-month reason', () => {
+  const withTrend = (trend: unknown[]) => fetchMock.mockImplementation((url: string) => {
+    if (url.includes('/api/sales/outlet-targets')) return mockOk(OUTLET_TARGETS);
+    if (url.includes('/api/sales/target-trend')) return mockOk({ success: true, data: { kpiCode: 'PRIMARY', kpiName: 'Primary Sales', unit: 'INR', rollup: 'SUM', trend } });
+    return mockOk({ success: true, data: {} });
+  });
+
+  it('a month with no target + the current month with a target but no sales yet → each says why', async () => {
+    withTrend([
+      { month: '2026-07', target: 100, achieved: 80 },
+      { month: '2026-08', target: 0, achieved: 50 },
+      { month: '2026-09', target: 100, achieved: null },
+    ]);
+    render(<OutletTrendComparisonCard outletCode="OUT1" />);
+    expect((await screen.findByTestId('otc-3mo-note')).textContent).toBe(
+      '3-mo avg = average per month over Jul–Sep (includes this month) · only Jul counted (Aug: no target; Sep: no sales yet)',
+    );
+  });
+
+  it('no sales against a target anywhere → no "counted" claim next to "No sales yet"', async () => {
+    withTrend([
+      { month: '2026-07', target: 100, achieved: null },
+      { month: '2026-08', target: 0, achieved: null },
+      { month: '2026-09', target: 100, achieved: null },
+    ]);
+    render(<OutletTrendComparisonCard outletCode="OUT1" />);
+    const note = (await screen.findByTestId('otc-3mo-note')).textContent;
+    expect(note).toBe('3-mo avg = average per month over Jul–Sep (includes this month) · no sales yet — target averaged over Jul, Sep (Aug: no target)');
+    expect(note).not.toContain('counted');
+  });
+});
+
 describe('round-7 #6 — OutletTrendComparisonCard cell', () => {
   it('target present + no data → "No sales yet" (not "—")', async () => {
     fetchMock.mockImplementation((url: string) => {
