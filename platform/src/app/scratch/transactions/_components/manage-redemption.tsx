@@ -44,6 +44,7 @@ import {
   type ManageRedemption,
 } from '@/lib/scratch/manage-redemption';
 import { ErrorBox, Loading } from '../../_components/scratch-shared';
+import { measureOf } from '@/lib/scratch/measure';
 import { channelName } from '../../_components/resend-choice';
 
 /** What the page shows after a successful delete / edit (the dialog itself closes). */
@@ -431,6 +432,12 @@ const MOBILE_RE = /^\d{10}$/;
 
 function EditForm({ data, campaignId, redemptionId, requestId, busy, setBusy, onClose, onFinished, onUnknown }: Parameters<typeof Body>[0]) {
   const r = data.redemption;
+  // Purchase-value campaigns (owner 2026-12-17) say "purchase value" where CASES campaigns say "cases".
+  const valueMode = measureOf(data) === 'VALUE_INR';
+  const fixLine = valueMode
+    ? 'Purchase value cannot be edited. To fix the purchase value, delete this redemption and redo it.'
+    : 'Cases cannot be edited. To fix cases, delete this redemption and redo it.';
+  const fixHint = valueMode ? 'To fix the purchase value, delete this redemption and redo it.' : 'To fix cases, delete this redemption and redo it.';
   const [mobile, setMobile] = useState(r.mobile);
   const [choice, setChoice] = useState<OutletChoice>('keep');
   const [q, setQ] = useState('');
@@ -488,7 +495,7 @@ function EditForm({ data, campaignId, redemptionId, requestId, busy, setBusy, on
     if (rb) errors.reason = rb;
     if (Object.keys(errors).length > 0) return setFieldErr(errors);
     setFieldErr({});
-    if (Object.keys(body).length === 0) return setTop('Nothing changed — change the outlet mobile or the outlet first. To fix cases, delete this redemption and redo it.');
+    if (Object.keys(body).length === 0) return setTop(`Nothing changed — change the outlet mobile or the outlet first. ${fixHint}`);
     setBusy(true);
     const res = await manageRedemptionApi.edit(campaignId, redemptionId, { ...body, reason: reason.trim(), requestId });
     setBusy(false);
@@ -705,7 +712,7 @@ function EditForm({ data, campaignId, redemptionId, requestId, busy, setBusy, on
           </Link>{' '}
           — on Payments, find outlet {upi.outletCode || '(no ID yet)'} under “Correct an outlet’s UPI ID”.
         </p>
-        <p>Cases cannot be edited. To fix cases, delete this redemption and redo it.</p>
+        <p>{fixLine}</p>
       </div>
 
       <ReasonField value={reason} onChange={setReason} error={fieldErr.reason} disabled={busy} />

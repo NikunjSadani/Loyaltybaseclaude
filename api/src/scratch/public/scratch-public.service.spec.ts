@@ -244,6 +244,8 @@ describe('ScratchPublicService — GET (read-only, M6)', () => {
       gridSize: 6,
       progress: 'SCRATCHING',
       casesBought: '14.9',
+      // The campaign measure (scratch/measure.ts): no `measure` in settings ⇒ CASES.
+      measure: 'CASES',
       upi: { present: true, maskedUpi: 'sh**@ybl', locked: true },
       revealed: [{ slot: 1, amountPaise: 5000 }],
     });

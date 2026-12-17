@@ -696,7 +696,7 @@ describe('ScratchOutletsService — "Outlet beats + ISR mapping" switch (owner 2
     expect(JSON.stringify(res)).not.toMatch(/3210|"2"/);
 
     prisma.scratchOutlet.findMany.mockClear();
-    await expect(svc.search(SALES, 'camp1', '   ')).resolves.toEqual({ q: '', mapping: false, hasMore: false, exactNameMatch: false, rows: [] });
+    await expect(svc.search(SALES, 'camp1', '   ')).resolves.toEqual({ q: '', mapping: false, measure: 'CASES', hasMore: false, exactNameMatch: false, rows: [] });
     expect(prisma.scratchOutlet.findMany).not.toHaveBeenCalled();
   });
 
@@ -902,5 +902,19 @@ describe('ScratchOutletsService — search: head of sales sees every mapped outl
     };
     await svc.search({ ...SALES, role: 'SALES_HO' }, 'camp1', '');
     expect(prisma.scratchOutlet.findMany.mock.calls[0][0].where.mappedSalesUserId).toEqual({ not: null });
+  });
+});
+
+describe('ScratchOutletsService — the campaign measure (scratch/measure.ts, owner 2026-12-17)', () => {
+  it('list / lookup / search say how cumulativeCases reads: VALUE_INR when the campaign measures ₹, CASES by default', async () => {
+    const { svc, prisma } = makeService();
+    prisma.scratchCampaign.findFirst = jest.fn(async () => ({ ...CAMPAIGN, settings: { measure: 'VALUE_INR' } }));
+    prisma.salesUser = { findFirst: jest.fn(async () => ({ id: 'su-s', isActive: true })), findMany: jest.fn(async () => []) };
+    await expect(svc.list(CLIENT, 'camp1', {})).resolves.toMatchObject({ measure: 'VALUE_INR' });
+    await expect(svc.lookup(SALES, 'camp1', '12345')).resolves.toMatchObject({ measure: 'VALUE_INR', cumulativeCases: '0' });
+    await expect(svc.search(SALES, 'camp1', '   ')).resolves.toMatchObject({ measure: 'VALUE_INR' });
+    const d = makeService();
+    await expect(d.svc.list(CLIENT, 'camp1', {})).resolves.toMatchObject({ measure: 'CASES' });
+    await expect(d.svc.lookup(SALES, 'camp1', '12345')).resolves.toMatchObject({ measure: 'CASES' });
   });
 });

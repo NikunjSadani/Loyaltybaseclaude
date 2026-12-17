@@ -30,6 +30,8 @@ export interface PublicView {
     payoutPromiseText: string | null;
     live: true;
     endsAt: string;
+    /** What the campaign measures outlets by (owner 2026-12-17) — absent = CASES. */
+    measure?: 'CASES' | 'VALUE_INR';
   };
   ref: string;
   outletCode: string;
@@ -38,6 +40,8 @@ export interface PublicView {
   /** null when the client hides the tier from outlets (owner 2026-12-07). */
   club: string | null;
   casesBought: string;
+  /** What the campaign measures outlets by — may come here or on `campaign`; absent = CASES. */
+  measure?: 'CASES' | 'VALUE_INR';
   cardCount: number;
   gridSize: number;
   progress: OutletProgress;

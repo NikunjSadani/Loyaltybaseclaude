@@ -14,6 +14,7 @@
  */
 import { call, type FundResult } from '@/lib/fund';
 import { recallCampaign, rememberPortalCampaign } from '@/lib/scratch/me';
+import { measureProblem, type ScratchMeasure } from '@/lib/scratch/measure';
 
 export interface RedeemCampaignClub {
   id: string;
@@ -42,6 +43,8 @@ export interface RedeemCampaign {
   outletMapping?: boolean;
   /** "Outlet name is free text" ON (owner 2026-12-16, Pladis): any characters, up to 100 (present only when ON). */
   freeOutletName?: boolean;
+  /** What the campaign measures outlets by (owner 2026-12-17) — absent = CASES. Use `measureOf`. */
+  measure?: ScratchMeasure;
 }
 
 /**
@@ -255,11 +258,7 @@ export function normaliseMobile(raw: string): string | null {
 
 /** null = OK; else the reason. Cases: up to 2 decimals, more than 0 (server re-checks). */
 export function casesProblem(raw: string): string | null {
-  const s = (raw ?? '').trim();
-  if (!s) return 'Enter the cumulative cases sold so far.';
-  if (!/^\d{1,8}(\.\d{1,2})?$/.test(s)) return 'Enter a number with up to 2 decimals, e.g. 14.5.';
-  if (Number(s) <= 0) return 'Cumulative cases must be more than 0.';
-  return null;
+  return measureProblem(raw, 'CASES');
 }
 
 export const CHANNEL_LABEL: Record<MessageChannel, string> = { WHATSAPP: 'WhatsApp', SMS: 'SMS' };

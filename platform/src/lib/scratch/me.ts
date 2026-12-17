@@ -35,6 +35,8 @@ export interface ScratchMeCampaign {
   clubs: { id: string; name: string; sortOrder: number; held?: number }[];
   /** SALES: every card the caller holds in this campaign, all clubs together. */
   cardsInHand?: number;
+  /** What the campaign measures outlets by (owner 2026-12-17) — absent = CASES. */
+  measure?: 'CASES' | 'VALUE_INR';
 }
 
 /**

@@ -498,3 +498,18 @@ describe('ScratchMicrosite — "Hide the tier from reps and outlets" (owner 2026
     expect(container.textContent).not.toMatch(/Gold|Club/);
   });
 });
+
+describe('ScratchMicrosite — the campaign measure (owner 2026-12-17, Pladis)', () => {
+  it('VALUE_INR ⇒ "Purchase value added" in ₹ (this redemption\'s increase); no "Cases bought"', () => {
+    renderSite(view({ measure: 'VALUE_INR', casesBought: '115000.5' } as Partial<PublicView>));
+    expect(screen.getByText('Purchase value added')).toBeInTheDocument();
+    expect(screen.getByText('₹1,15,000.50')).toBeInTheDocument();
+    expect(screen.queryByText('Cases bought')).toBeNull();
+  });
+  it('no measure (CASES) ⇒ "Cases bought" exactly as before', () => {
+    renderSite(view());
+    expect(screen.getByText('Cases bought')).toBeInTheDocument();
+    expect(screen.getByText('14.9')).toBeInTheDocument();
+    expect(screen.queryByText(/Purchase value/)).toBeNull();
+  });
+});

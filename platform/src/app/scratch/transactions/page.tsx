@@ -68,6 +68,7 @@ import { ClosedBanner, ErrorBox, Loading, WithScratchCampaign } from '../_compon
 import { channelName, channelsOf, ResendButtons, resendConfirmText, resendConfirmTitle, resendResultLines, type ResendChoice, type ResendResult } from '../_components/resend-choice';
 import { checkMarker, deliveryAlert, rowStatus } from './row-summary';
 import { outletListLabel } from '@/lib/scratch/outlet-id';
+import { formatMeasure, measureNoun, measureOf, type ScratchMeasure } from '@/lib/scratch/measure';
 import { ManageRedemptionActions, type ManageOutcome } from './_components/manage-redemption';
 
 /** From after To (ISO yyyy-mm-dd compares as text) — the filter is refused with an inline error, never sent. */
@@ -179,7 +180,7 @@ function Transactions({ me, campaign, picker, initial }: { me: ScratchMe; campai
     setExporting({ busy: true, error: null, done: null });
     const r = await scratchReportsApi.exportRows(campaign.id, filters);
     if (!r.ok) return setExporting({ busy: false, error: r.message, done: null });
-    const bytes = buildTransactionsWorkbook(r.data);
+    const bytes = buildTransactionsWorkbook(r.data, campaign.measure);
     downloadBlob(new Blob([bytes as BlobPart], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), exportFileName(r.data.campaign.code));
     const cards = r.data.items.reduce((n, i) => n + i.cards.length, 0);
     setExporting({
@@ -404,6 +405,7 @@ function Transactions({ me, campaign, picker, initial }: { me: ScratchMe; campai
                     key={r.id}
                     row={r}
                     campaignId={campaign.id}
+                    measure={measureOf(list.page.measure ?? list.page.campaign?.measure ?? campaign.measure)}
                     onChanged={replaceRow}
                     showClub={!tierHidden}
                     onManaged={
@@ -466,6 +468,7 @@ function DeliveryAlert({ row, testId }: { row: ScratchTxRow; testId?: string }) 
 function TxRow({
   row,
   campaignId,
+  measure = 'CASES',
   onChanged,
   showClub = true,
   onManaged,
@@ -473,6 +476,8 @@ function TxRow({
 }: {
   row: ScratchTxRow;
   campaignId: string;
+  /** What the campaign measures outlets by (owner 2026-12-17) — CASES unless the server says otherwise. */
+  measure?: ScratchMeasure;
   onChanged: (r: ScratchTxRow) => void;
   showClub?: boolean;
   /** Set for the Gifsy admin only: shows Edit / Delete on the redemption. */
@@ -671,7 +676,7 @@ function TxRow({
               </div>
               <div className="text-xs text-gray-600 space-y-1">
                 <p>
-                  Outlet mobile {row.outletMobile} · cases {row.casesBefore} → {row.casesAfter} · zone {zoneLabel(row.zoneKey, row.zoneLabel)} · UPI {row.upiCaptured ? 'given' : 'not given yet'} · link sent{' '}
+                  Outlet mobile {row.outletMobile} · {measureNoun(measure)} {formatMeasure(row.casesBefore, measure)} → {formatMeasure(row.casesAfter, measure)} · zone {zoneLabel(row.zoneKey, row.zoneLabel)} · UPI {row.upiCaptured ? 'given' : 'not given yet'} · link sent{' '}
                   {row.linkSendCount} time{row.linkSendCount === 1 ? '' : 's'} (latest {istDateTime(row.linkIssuedAt)})
                 </p>
                 {/* "Outlet beats + ISR mapping" ON only (owner 2026-12-08): the server sends these two fields only then. */}

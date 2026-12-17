@@ -23,6 +23,10 @@ import {
 import { CampaignForm } from '../_components/campaign-form';
 import { CampaignTabs, liveStateBadgeVariant, ProblemList, SuccessNote, WarningList } from '../_components/setup-ui';
 import { useRefreshScratchMe } from '@/lib/scratch/me';
+import { measureOf } from '@/lib/scratch/measure';
+
+/** Whether the measure can still change — the same rule the form is given. */
+const measureLockOf = (d: ScratchCampaignDetail): boolean => d.measureLocked ?? d.campaign.measureLocked ?? d.cardsExist;
 
 export default function ScratchCampaignDetailPage() {
   const params = useParams<{ campaignId: string }>();
@@ -38,12 +42,15 @@ export default function ScratchCampaignDetailPage() {
   // Name / dates / on-off changes must reach the portal pages (campaign picker, closed banner) without a reload.
   const refreshMe = useRefreshScratchMe();
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (): Promise<ScratchCampaignDetail | null> => {
     const r = await scratchSetupApi.campaign(campaignId);
     if (r.ok) {
       setDetail(r.data);
       setLoadError([]);
-    } else setLoadError(problemsOf(r));
+      return r.data;
+    }
+    setLoadError(problemsOf(r));
+    return null;
   }, [campaignId]);
 
   useEffect(() => {
@@ -59,9 +66,22 @@ export default function ScratchCampaignDetailPage() {
     setBusy(false);
     if (!r.ok) {
       setProblems(problemsOf(r));
+      // The radio must show what the SERVER has (e.g. 409 "measure locked — cards exist"): re-read the campaign and
+      // remount the form when the refused save tried to change the measure, or the server's measure / lock differs
+      // from what the form was opened with. Other refusals keep everything typed. The refusal stays on screen.
+      const fresh = await load();
+      if (
+        input.measure !== undefined ||
+        (fresh && detail && (measureOf(fresh.campaign) !== measureOf(detail.campaign) || measureLockOf(fresh) !== measureLockOf(detail)))
+      )
+        setFormKey((k) => k + 1);
       return;
     }
     setNote('Campaign saved.');
+    // Server-side warnings (e.g. the measure changed while clubs exist — their minimums are now read in the new
+    // unit) must be shown loudly, never dropped (owner rule: no silent pass-through).
+    const saved = r.data as { warnings?: unknown };
+    if (Array.isArray(saved?.warnings)) setWarnings(saved.warnings.filter((w): w is string => typeof w === 'string'));
     await Promise.all([load(), refreshMe()]);
     setFormKey((k) => k + 1);
   }
@@ -158,7 +178,10 @@ export default function ScratchCampaignDetailPage() {
           <CardDescription>Outlet-ID format now: {c.outletIdFormatText}</CardDescription>
         </CardHeader>
         <CardContent>
-          <CampaignForm key={formKey} initial={c} cardsExist={detail.cardsExist} submitLabel="Save details" busy={busy} onSubmit={save} />
+          <CampaignForm key={formKey} initial={c} cardsExist={detail.cardsExist}
+            measureLocked={measureLockOf(detail)}
+            clubCount={detail.clubs.length}
+            submitLabel="Save details" busy={busy} onSubmit={save} />
         </CardContent>
       </Card>
 

@@ -11,6 +11,7 @@
  * every row that is not applied comes back counted, the first rows listed, and the FULL list as a server-built Excel.
  */
 import { call, type FundResult } from '@/lib/fund';
+import type { ScratchMeasure } from '@/lib/scratch/measure';
 
 export type ApprovalStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
 export type ApprovalStatusFilter = ApprovalStatus | 'ALL';
@@ -76,7 +77,9 @@ export interface ApprovalSummary {
 }
 
 export interface ApprovalPage {
-  campaign: { id: string; code: string; name: string };
+  campaign: { id: string; code: string; name: string; measure?: ScratchMeasure };
+  /** What the campaign measures outlets by (owner 2026-12-17) — absent = CASES. Use `measureOf`. */
+  measure?: ScratchMeasure;
   /** null on a "Show more" page (the server does not recompute the tiles) — keep the first page's. */
   summary: ApprovalSummary | null;
   total: number;

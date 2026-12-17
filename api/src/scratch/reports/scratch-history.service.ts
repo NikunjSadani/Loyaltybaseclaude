@@ -22,6 +22,7 @@
  * linkIssuedAt) never makes a row jump pages. "Days waiting" counts from the redemption; the last-sent date is beside it.
  * Reuses (never re-implements) the reports scope / filters (`where`), delivery (`deliveryOf` + receipts), zone labels.
  */
+import { measureOf } from '../measure';
 import { LIVE_REDEMPTION } from '../redemptions-admin/redemption-admin.rules';
 import { BadRequestException, ForbiddenException, Injectable, UnprocessableEntityException } from '@nestjs/common';
 import { PassThrough } from 'node:stream';
@@ -174,7 +175,9 @@ export class ScratchHistoryService {
 
     // HO / Gifsy / MIS see the head-office-only columns; SALES (ZNM / NSM) files leave them out.
     const internal = v.kind !== 'SALES';
-    const headers = historyHeadersFor(internal, mapping);
+    // The campaign's measure (scratch/measure.ts) names the before / after columns: cases, or purchase value (₹).
+    const measure = measureOf(c.settings);
+    const headers = historyHeadersFor(internal, mapping, measure);
     const people = await this.peopleFor(v);
     const now = Date.now();
     const sink = new PassThrough();
@@ -209,7 +212,7 @@ export class ScratchHistoryService {
         const row = this.reports.toRow(r, v, state, now, null, receipts, isrLabels);
         const extras = new Map<string, CardExtra>(r.cards.map((k) => [k.id, { ...k, tds194R: tds?.get(k.id)?.text }]));
         for (const k of r.cards) if (tds?.get(k.id)?.status === 'VOIDED_OUTSIDE') voidedOutside++;
-        for (const cells of historyRows(v.clientId, this.sheetOf(v, row, zoneLabel(r.zoneKey), people), extras, { internal, mapping })) {
+        for (const cells of historyRows(v.clientId, this.sheetOf(v, row, zoneLabel(r.zoneKey), people), extras, { internal, mapping, measure })) {
           await sheet.addRow(cells);
           written++;
         }
