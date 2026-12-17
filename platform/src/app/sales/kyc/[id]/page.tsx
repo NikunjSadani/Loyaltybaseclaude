@@ -46,6 +46,7 @@ import { REMOVED_RAIL_NOTICE, asPayoutRail, isRemovalConsistent, type PayoutRail
 import { FAST_TRACK_SALES_NOTE, FAST_TRACK_SKIPPED_SUBLABEL, parseFastTrack, type KycFastTrack } from '@/lib/kyc-fast-track';
 import { govRegSubline, kycDocDisplayLabel, parseGovRegistration, type GovRegistrationView } from '@/lib/kyc-doc-label';
 import { GOV_REG_HEADING } from '@/lib/gov-registration';
+import { asPendingKyc, pendingKycSentence, type PendingKyc } from '@/components/kyc/pending-kyc-panel';
 
 /* ─── Types ──────────────────────────────────────────────────────────────────── */
 
@@ -112,6 +113,9 @@ interface KYCDetail {
   // R10: server-computed — the payout rail a re-KYC approval clears ('upi' | 'bank'), or null.
   // A rail NAME, never a value → drives a value-free notice even when the values are hidden.
   removedRail?: PayoutRail | null;
+  // A NEWER KYC of this outlet is waiting for approval (server `outletPendingKyc`) → "Edit & Resubmit" is replaced by
+  // an "Awaiting approval" notice (POST /kyc would refuse it). null/absent = none.
+  outletPendingKyc?: PendingKyc | null;
   documents: KYCDoc[];
   photos: { label: string; url: string; documentType: string }[];
   approvalHistory: ApprovalEvent[];
@@ -1501,6 +1505,7 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
           willLeaveGroup:  s.willLeaveGroup === true,
           // R10: the rail approval removes → value-free notice (shown even when values are hidden).
           removedRail:     asPayoutRail(s.removedRail),
+          outletPendingKyc: asPendingKyc(s.outletPendingKyc),
           documents:       (s.documents ?? []).map(mapDoc),
           // Store/owner photos are rendered as images; everything else lists as a doc row.
           photos:          (s.documents ?? [])
@@ -2373,7 +2378,21 @@ export default function SalesKYCDetailPage({ params }: { params: Promise<{ id: s
       {/* Edit & Resubmit — opens the pre-filled new-KYC wizard for the outlet.
           Shown for rejected / resubmission / re-KYC. The rejection remark banner
           above shows the reason first; the wizard pre-fills the prior entry. */}
-      {isReEntry && (
+      {isReEntry && kyc.outletPendingKyc && (
+        <Card className="border-amber-200" data-testid="kyc-detail-pending-newer">
+          <CardContent className="pt-4 pb-4 space-y-3">
+            <p className="text-sm text-gray-700">
+              {pendingKycSentence(kyc.outletPendingKyc)} It can&apos;t be resubmitted until that&apos;s decided.
+            </p>
+            {kyc.outletPendingKyc.kycId && (
+              <Link href={`/sales/kyc/${kyc.outletPendingKyc.kycId}`} className="block">
+                <Button variant="outline" className="w-full">View the pending submission</Button>
+              </Link>
+            )}
+          </CardContent>
+        </Card>
+      )}
+      {isReEntry && !kyc.outletPendingKyc && (
         <Card className="border-red-200">
           <CardContent className="pt-4 pb-4 space-y-3">
             <p className="text-xs text-gray-500">

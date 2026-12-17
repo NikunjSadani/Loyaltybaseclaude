@@ -83,6 +83,37 @@ describe('REKYC-SALES — sales KYC detail re-KYC banner + re-entry', () => {
     expect(await screen.findByTestId('rekyc-flagged-photo-thumb')).toBeInTheDocument();
   });
 
+  it('a NEWER KYC of this outlet is waiting for approval (outletPendingKyc) → "Awaiting" notice, NO Edit & Resubmit', async () => {
+    const sub = {
+      ...REKYC_SUBMISSION,
+      status: 'REJECTED',
+      reKycFlags: null,
+      outletPendingKyc: {
+        kycId: 'kyc-2', status: 'PENDING_ASM_APPROVAL', submittedAt: '2026-12-12T06:00:00.000Z',
+        submittedByName: 'Rep Anil', awaitingName: 'Anita Rao', awaitingRole: 'Area Sales Manager',
+      },
+    };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ success: true, data: { submission: sub } }),
+    }));
+    const params = Promise.resolve({ id: 'kyc-1' });
+    await act(async () => {
+      render(
+        <Suspense fallback={<div>Loading…</div>}>
+          <SalesKYCDetailPage params={params} />
+        </Suspense>,
+      );
+      await params;
+    });
+    const notice = await screen.findByTestId('kyc-detail-pending-newer');
+    expect(notice).toHaveTextContent(
+      "This outlet's KYC is already submitted and waiting for approval by Anita Rao (Area Sales Manager) (submitted 12 Dec 2026 by Rep Anil).",
+    );
+    expect(screen.getByRole('button', { name: /view the pending submission/i }).closest('a')).toHaveAttribute('href', '/sales/kyc/kyc-2');
+    expect(screen.queryByRole('button', { name: /edit & resubmit kyc/i })).toBeNull();
+  });
+
   it('amber-badges a flagged non-photo document row ("Needs re-capture") for the approver', async () => {
     const sub = {
       ...REKYC_SUBMISSION,

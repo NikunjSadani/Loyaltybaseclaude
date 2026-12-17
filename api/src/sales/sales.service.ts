@@ -36,6 +36,7 @@ import { resolveTenantFeatures } from '../common/tenant-features.helper';
 import { pickDeliveryDefaults } from '../partner/delivery-defaults.helper';
 import { mapBounded } from '../common/map-bounded';
 import { NOT_INTERESTED_IN_FLIGHT_STATUSES } from '../kyc/kyc-not-interested.constants';
+import { loadPendingKycs, type PendingKycInfo } from '../kyc/kyc-pending.helper';
 import {
   govRegistrationFromDocs,
   isGovRegistrationEnabled,
@@ -3404,6 +3405,28 @@ export class SalesService {
       }
     }
 
+    // Owner 2026-12-17: an outlet whose partner already has a KYC WAITING FOR APPROVAL (KYC_IN_FLIGHT_STATUSES — the
+    // exact predicate of KycService.create's duplicate guard) can't be submitted again. Surfaced per row as
+    // `pendingKyc` so the KYC wizard refuses up-front (instead of a 400 at "Send OTP"), naming who it waits on.
+    // A read failure never fails the list: enrolled rows get `pendingKycUnavailable: true` and the wizard BLOCKS with
+    // Retry (loud, like onFileUnavailable) — create() stays the authoritative backstop.
+    let pendingByPartner: Map<string, PendingKycInfo> = new Map();
+    let pendingKycUnavailable = false;
+    try {
+      pendingByPartner = await loadPendingKycs(this.prisma, {
+        clientId,
+        partnerIds: filtered.map((a) => a.outlet!.partner?.id ?? '').filter(Boolean),
+        nodes: viewer?.edges ?? (() => loadSalesHierarchy(this.prisma, clientId)),
+        multiLevel: async () => {
+          const cfg = await this.tenant.resolveClient(clientId);
+          return ((cfg.features ?? {}) as unknown as Record<string, unknown>).multiLevelApproval === true;
+        },
+      });
+    } catch (err) {
+      this.logger.warn(`pending-KYC read unavailable: ${(err as Error)?.message ?? err}`);
+      pendingKycUnavailable = true;
+    }
+
     return (
       filtered
         .map((a) => {
@@ -3638,6 +3661,15 @@ export class SalesService {
             // the paymentMode toggle + required fields. Default BANK; UPI only if tenant upiEnabled.
             requiredPaymentType: outlet.requiredPaymentType,
             existingKyc,
+            // A KYC of this outlet's owner is waiting for approval (null = none) → no new / re-KYC can start. kycId is ''
+            // unless it is the row's own latest KYC AND this caller can open it (K2) — never a dead link.
+            pendingKyc: (() => {
+              const p = partner ? pendingByPartner.get(partner.id) : undefined;
+              if (!p) return null;
+              const openable = !!latestKyc && latestKyc.id === p.kycId && !blockedVia.has(p.kycId);
+              return { ...p, kycId: openable ? p.kycId : '' };
+            })(),
+            ...(pendingKycUnavailable && partner ? { pendingKycUnavailable: true as const } : {}),
             // Owner-group pre-fill (approved parent only) — undefined when ungrouped/unapproved.
             parentPrefill,
             // Sales-assisted physical-gift redeem (PLATFORM-WIDE, owner-approved): THIS outlet's

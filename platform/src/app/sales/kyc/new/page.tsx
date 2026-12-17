@@ -54,6 +54,7 @@ import {
 import {
   GovRegistrationPicker, govRegistrationChecklist, govRegistrationFirstError, govRegistrationPayload,
 } from '@/components/kyc/gov-registration-picker';
+import { PendingKycPanel, PendingKycUnavailablePanel, asPendingKyc, type PendingKyc } from '@/components/kyc/pending-kyc-panel';
 
 import type { GeoCapture } from '@/types';
 
@@ -109,6 +110,11 @@ interface AssignedOutlet {
   /** G1 — why "Not interested" is NOT available (server-computed, mirrors the POST /kyc/not-interested refusal):
    *  APPROVED = the outlet's KYC was approved (ever); IN_REVIEW = a KYC is in flight. null/absent = allowed. */
   notInterestedBlock?: NotInterestedBlock | null;
+  /** A KYC of this outlet's owner is WAITING FOR APPROVAL (server: same predicate as POST /kyc's duplicate refusal) →
+   *  the wizard shows the "Awaiting approval" panel instead of the steps. null = none. */
+  pendingKyc?: PendingKyc | null;
+  /** The server could not read pending KYCs → the wizard BLOCKS with Retry (never a silent pass-through). */
+  pendingKycUnavailable?: boolean;
   /** Latest KYC submission id (for deep-link / reference) */
   kycId?:        string;
   /** Fields that must be re-captured; keys match form field names */
@@ -328,6 +334,8 @@ function parseOutletsBody(body: any): { outlets: AssignedOutlet[]; phones: Regis
     // G1: server-computed "Not interested" block (APPROVED / IN_REVIEW / null).
     notInterestedBlock: o.notInterestedBlock === 'APPROVED' || o.notInterestedBlock === 'IN_REVIEW'
       ? o.notInterestedBlock : null,
+    pendingKyc:   asPendingKyc(o.pendingKyc),
+    pendingKycUnavailable: o.pendingKycUnavailable === true,
     kycId:        o.kycId,
     existingKyc:  o.existingKyc ?? undefined,
     reKycFlags:   o.reKycFlags ?? undefined,
@@ -860,6 +868,30 @@ export default function NewKYCPage() {
       .catch(() => {})
       .finally(() => setOutletsLoading(false));
   }, []);
+
+  /* The server couldn't read pending KYCs (pendingKycUnavailable) → Retry re-reads the outlets list and re-selects. */
+  const [pendingRetry, setPendingRetry] = useState<'idle' | 'busy' | 'failed'>('idle');
+  const retryPendingCheck = async () => {
+    if (!selectedOutlet) return;
+    setPendingRetry('busy');
+    let ok = false;
+    try {
+      const r = await fetch('/api/sales/outlets', { cache: 'no-store' });
+      const body = await r.json().catch(() => null);
+      if (r.ok && body?.success) {
+        const fresh = parseOutletsBody(body);
+        setAssignedOutlets(fresh.outlets);
+        setRegisteredPhones(fresh.phones);
+        setPhoneUniqueness(fresh.phoneUniqueness);
+        const match = fresh.outlets.find((o) => o.outletId === selectedOutlet.outletId);
+        if (match) setSelectedOutlet(match);
+        ok = !!match && !match.pendingKycUnavailable;
+      }
+    } catch {
+      ok = false;
+    }
+    setPendingRetry(ok ? 'idle' : 'failed');
+  };
 
   /* ── Deep-link: ?outletId=<id> auto-selects that assigned outlet once loaded ── */
   useEffect(() => {
@@ -2310,12 +2342,15 @@ export default function NewKYCPage() {
    * KYC list's "Edit & Resubmit" deep-link (?outletId=), which pre-selects from the
    * full roster and bypasses this filter. */
   const STARTABLE_KYC = new Set(['NOT_STARTED', 'PENDING', 'DRAFT']);
+  // A KYC waiting for approval (pendingKyc — the server's duplicate predicate) is never startable, even when the
+  // latest row is an older DRAFT (the server would refuse the submit at "Send OTP").
   const isStartable = (o: AssignedOutlet) =>
+    !o.pendingKyc && (
     !o.rawStatus || STARTABLE_KYC.has(o.rawStatus) ||
     // A bulk / field-level re-KYC request makes even an APPROVED outlet selectable
     // (it enters locked-edit mode) — otherwise the rep couldn't correct it here. But NOT
     // while a fresh resubmission is under review (the backend blocks a duplicate submit).
-    isReKycActionable(o.reKycFlags, o.rawStatus);
+    isReKycActionable(o.reKycFlags, o.rawStatus));
   const startableOutlets = assignedOutlets.filter(
     (o) => isStartable(o) && !dismissedOutlets.has(o.outletId),
   );
@@ -3069,6 +3104,35 @@ export default function NewKYCPage() {
       </>
     );
   };
+  /* ── KYC already WAITING FOR APPROVAL (owner 2026-12-17) ──
+   * Reached via a deep-link (?outletId=, e.g. an old submission's "Edit & Resubmit") or a picker row: the server would
+   * refuse the submit at "Send OTP" (POST /kyc duplicate guard), so never open the wizard — say who it waits on. A failed
+   * server read BLOCKS with Retry. Re-entry outlets (rejected / re-upload / re-KYC / approved) have no pendingKyc. */
+  if (selectedOutlet && (selectedOutlet.pendingKyc || selectedOutlet.pendingKycUnavailable)) {
+    return (
+      <div className="space-y-5 fade-in" data-testid="kyc-new-root">
+        <div className="flex items-center gap-3">
+          <Link href="/sales/kyc" aria-label="Back to KYC list" className="p-2 rounded-lg hover:bg-gray-100 transition-colors">
+            <ArrowLeft className="h-4 w-4 text-gray-600" />
+          </Link>
+          <div className="flex-1 min-w-0">
+            <h1 className="text-lg font-bold text-gray-900">KYC</h1>
+            <p className="text-xs text-gray-500 truncate">{selectedOutlet.name}</p>
+          </div>
+        </div>
+        {selectedOutlet.pendingKyc ? (
+          <PendingKycPanel outletName={selectedOutlet.name} outletCode={selectedOutlet.outletCode} pending={selectedOutlet.pendingKyc} />
+        ) : (
+          <PendingKycUnavailablePanel
+            onRetry={() => { void retryPendingCheck(); }}
+            busy={pendingRetry === 'busy'}
+            failed={pendingRetry === 'failed'}
+          />
+        )}
+      </div>
+    );
+  }
+
   if (step === 'choose') {
     return withLocationGate(
       <div className="space-y-5 fade-in">

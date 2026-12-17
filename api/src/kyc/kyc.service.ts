@@ -49,7 +49,8 @@ import { claimOtpAttempt, markOtpUsed, whyOtpClaimRefused } from '../common/otp-
 import { sniffFileType } from '../common/file-signature';
 import { ensureOutletAccount } from '../common/reward-account.helper';
 import { isActivePhoneConflict } from '../common/phone-conflict';
-import { isReKycPending, isKycInFlight } from '../common/kyc-rekyc.helper';
+import { isReKycPending, isKycInFlight, KYC_IN_FLIGHT_STATUSES } from '../common/kyc-rekyc.helper';
+import { KYC_DUPLICATE_PENDING_MESSAGE, loadPendingKycs, type PendingKycInfo } from './kyc-pending.helper';
 import { isPartnerLoginRole } from '../partner/partner-display.helper';
 import {
   fastTrackFromHistory,
@@ -2131,7 +2132,9 @@ export class KycService {
       select: { id: true },
     });
     if (existing) {
-      throw new BadRequestException('You already have a pending KYC submission');
+      // Names the OUTLET (not the rep). The sales outlets list's `pendingKyc` uses the same predicate, so the
+      // wizard refuses up-front; this stays the authoritative backstop (kyc-pending.helper.ts).
+      throw new BadRequestException(KYC_DUPLICATE_PENDING_MESSAGE);
     }
 
     return tx.kycSubmission.create({
@@ -3287,14 +3290,8 @@ export class KycService {
     // duplicate create. DRAFT is intentionally NOT included: an un-confirmed KYC can be
     // re-opened + resubmitted (a fresh DRAFT supersedes the old one, mirroring the
     // rejected re-entry flow). Once consent routes it, the routed status blocks dups.
-    const IN_FLIGHT_STATUSES = [
-      'SUBMITTED',
-      'UNDER_REVIEW',
-      'PENDING_SO_APPROVAL',
-      'PENDING_ASM_APPROVAL',
-      'PENDING_RSM_APPROVAL',
-      'PENDING_GIFSY',
-    ] as const;
+    // ONE shared list (common/kyc-rekyc.helper) — the sales outlets list's `pendingKyc` reads the same set.
+    const IN_FLIGHT_STATUSES = KYC_IN_FLIGHT_STATUSES;
 
     // 3. All resolve-or-create + submission writes in ONE transaction so a partial
     //    failure can't orphan a User without a ChannelPartner.
@@ -4558,12 +4555,47 @@ export class KycService {
       ? await this.govRegistrationForDetail(submission, detailOutlets[0]?.parentId ?? null, masked)
       : null;
 
+    // A NEWER submission of this outlet's partner is waiting for approval (this one is NOT in flight, e.g. an old
+    // rejected one opened from a notification) → the detail page shows "Awaiting approval" instead of
+    // "Edit & Resubmit" (create() would refuse it — KYC_DUPLICATE_PENDING_MESSAGE). Same predicate + approver
+    // resolution as the sales outlets list (kyc-pending.helper). `kycId` is '' when this caller can't open it.
+    let outletPendingKyc: PendingKycInfo | null = null;
+    const pendingClientId = submission.partner?.clientId ?? null;
+    if (submission.partnerId && pendingClientId && !isKycInFlight(submission.status)) {
+      const found = await loadPendingKycs(this.prisma, {
+        clientId: pendingClientId,
+        partnerIds: [submission.partnerId],
+        excludeSubmissionId: submission.id,
+        nodes: () => loadSalesHierarchy(this.prisma, pendingClientId),
+        multiLevel: () => this.isMultiLevelApproval(pendingClientId),
+      });
+      const p = found.get(submission.partnerId) ?? null;
+      if (p) {
+        const pend = await this.prisma.kycSubmission.findFirst({
+          where: { id: p.kycId },
+          select: { userId: true, partnerId: true, outletId: true, submitterManagerChain: true },
+        });
+        let canOpen = false;
+        if (pend) {
+          try {
+            await this.assertCanViewSubmission(user, pend.userId, pend.partnerId, pend.outletId, pend.submitterManagerChain ?? []);
+            canOpen = true;
+          } catch {
+            canOpen = false;
+          }
+        }
+        outletPendingKyc = canOpen ? p : { ...p, kycId: '' };
+      }
+    }
+
     return {
       submission: {
         ...submission,
         partner,
         proposedPartner,
         removedRail,
+        // Key present ONLY when a newer KYC is pending (absent otherwise → the detail JSON is unchanged).
+        ...(outletPendingKyc ? { outletPendingKyc } : {}),
         documents,
         reKycFlags,
         parentVerified,
