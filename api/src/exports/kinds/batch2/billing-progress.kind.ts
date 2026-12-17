@@ -11,7 +11,7 @@
  */
 import type { JwtPayload } from '../../../common/decorators/current-user.decorator';
 import { istDateTimeCell, istMonthKey } from '../../../common/ist-date';
-import type { ExportKindDef, ExportRunContext } from '../../export-kinds';
+import { outletTypeSummary, withOutletTypeLabel, type ExportKindDef, type ExportRunContext } from '../../export-kinds';
 import type { XlsxStreamWriter } from '../../../common/xlsx-stream';
 import { labelForCode, loadOutletTypeDisplayNamesByCode } from '../../../common/outlet-type-display';
 import {
@@ -32,6 +32,8 @@ export const BILLING_PROGRESS_OUTLETS_KIND_ID = 'billing-progress-outlets';
 
 export interface BillingProgressExportParams extends BillingProgressFilters {
   bucket: BillingListKey;
+  /** Server-set at request time: the tenant's label for `outletType` (Downloads summary only). */
+  outletTypeLabel?: string;
 }
 
 export function parseBillingProgressExportParams(raw: unknown): BillingProgressExportParams {
@@ -47,7 +49,7 @@ export function describeBillingExport(p: BillingProgressExportParams, now: Date 
     `Billing progress — ${billingListLabel(p.bucket, status)} — ${p.month ? monthWords(p.month) : 'current month'}`,
   ];
   if (p.program) parts.push(`Program: ${p.program}`);
-  if (p.outletType) parts.push(`Outlet type: ${p.outletType}`);
+  if (p.outletType) parts.push(`Outlet type: ${outletTypeSummary(p)}`);
   if (p.managerId) parts.push('One manager’s team');
   return parts.join(' · ');
 }
@@ -141,9 +143,10 @@ export const BILLING_PROGRESS_OUTLETS_KIND: ExportKindDef<BillingProgressExportP
   label: 'Billing progress',
   // Same as GET /v1/admin/dashboard/billing-progress/outlets (AdminDashboardController).
   access: { roles: ['GIFSY_ADMIN', 'CLIENT_ADMIN', 'MIS_USER'], permission: 'reports:read' },
-  parseParams: (raw: unknown, _user: JwtPayload) => parseBillingProgressExportParams(raw),
+  parseParams: (raw: unknown, _user: JwtPayload) => withOutletTypeLabel(parseBillingProgressExportParams, raw),
   isHeavy: () => false,
   describeParams: describe,
+  labelsOutletType: true,
   fileName: (p, now) => `billing-progress-${p.bucket.toLowerCase().replace(/_/g, '-')}-${p.month ?? istMonthKey(now)}.xlsx`,
   run,
 };

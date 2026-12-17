@@ -288,7 +288,9 @@ export function TradeComparisonCard({ outletType }: { outletType: string }) {
               ))}
             </div>
             {(() => {
-              const note = threeMonthNote(data.buckets.last3Months);
+              const l3 = data.buckets.last3Months;
+              // Same condition as the "+X no target" line above — the note mentions it only when it is shown.
+              const note = threeMonthNote({ ...l3, untargetedShown: hasDisplayedAmount(Math.abs(l3.monthlySaleUntargeted ?? 0), data.kpiUnit) });
               return note ? <p className="text-[10px] text-gray-400 leading-tight" data-testid="trade-3mo-note">{note}</p> : null;
             })()}
           </div>

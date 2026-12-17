@@ -13,6 +13,8 @@ import { vi, describe, it, expect, afterEach } from 'vitest';
 import ProgramHealthPage from '../page';
 import KycDashboardPage from '../../kyc/page';
 import { currentIstMonth } from '@/lib/visibility-report';
+import { OUTLET_TYPES_URL } from '@/lib/cached-reads';
+import { invalidateCached } from '@/lib/session-cache';
 
 const M = `month=${currentIstMonth()}`;
 
@@ -239,6 +241,25 @@ describe('KYC — outlet type filter', () => {
     await screen.findByTestId('kyc-dashboard');
     fireEvent.change(await screen.findByTestId('kyc-outlet-type-filter'), { target: { value: 'WHOLESALER' } });
     expect(await screen.findByTestId('kyc-dashboard-empty')).toHaveTextContent('outlet type “WHOLESALER”');
+  });
+
+  it('KOT4b: tenant label override (Bajaj WHOLESALER → BSC) → the empty note names the LABEL, not the code', async () => {
+    mockFetch((url) => {
+      if (url.startsWith(OUTLET_TYPES_URL)) {
+        return { ok: true, json: { success: true, data: [{ code: 'WHOLESALER', label: 'BSC', name: 'Wholesaler', displayName: 'BSC' }] } };
+      }
+      return { ok: true, json: url.includes('outletType=') ? { ...KYC, universe: { addressableOutlets: 0, notInterested: 0, inactive: 0 } } : KYC };
+    });
+    try {
+      render(<KycDashboardPage />);
+      await screen.findByTestId('kyc-dashboard');
+      fireEvent.change(await screen.findByTestId('kyc-outlet-type-filter'), { target: { value: 'WHOLESALER' } });
+      const empty = await screen.findByTestId('kyc-dashboard-empty');
+      await waitFor(() => expect(empty).toHaveTextContent('outlet type “BSC”'));
+      expect(empty).not.toHaveTextContent('WHOLESALER');
+    } finally {
+      invalidateCached(OUTLET_TYPES_URL); // the success response is session-cached — never leak it into other tests
+    }
   });
 
   it('KOT5: a failed refetch clears the numbers but keeps the outlet-type options + selection', async () => {

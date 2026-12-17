@@ -63,6 +63,48 @@ export function exportRefusalMessage(e: unknown): string | null {
   return e instanceof ExportRefusedException || e instanceof ExportNothingMatchedException ? httpErrorText(e) : null;
 }
 
+/**
+ * Server-set param: the tenant's DISPLAY label for the request's `outletType` code (Bajaj SSS → "RLP"), resolved by
+ * ExportsService when the request is made (kinds with `labelsOutletType`) so the sync `describeParams` can show it on
+ * the Downloads page. Display-only: a client-sent value is always dropped (storedParams), and it is stored ONLY when
+ * the tenant's label differs from the code — a tenant with no labels (Deoleo) stores exactly what it did before.
+ */
+export const EXPORT_OUTLET_TYPE_LABEL_PARAM = 'outletTypeLabel';
+
+/** Max length kept of a stored outlet-type label (display only). */
+const OUTLET_TYPE_LABEL_MAX = 60;
+
+/** Display-safe label: string only, control characters removed, whitespace collapsed, capped; '' → undefined. */
+export function sanitizeOutletTypeLabel(v: unknown): string | undefined {
+  if (typeof v !== 'string') return undefined;
+  // eslint-disable-next-line no-control-regex
+  const s = v.replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u2028-\u202E\u2066-\u2069]/g, ' ').replace(/\s+/g, ' ').trim();
+  return s ? s.slice(0, OUTLET_TYPE_LABEL_MAX).trim() : undefined;
+}
+
+/** The stored label of a kind's raw params, as a spreadable fragment (`{}` when absent — the parsed shape is unchanged). */
+export function outletTypeLabelParam(raw: unknown): { outletTypeLabel?: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const label = sanitizeOutletTypeLabel((raw as Record<string, unknown>)[EXPORT_OUTLET_TYPE_LABEL_PARAM]);
+  return label ? { outletTypeLabel: label } : {};
+}
+
+/**
+ * A kind's parseParams for `labelsOutletType`: the report's OWN parser runs on the raw params WITHOUT the server-set
+ * label (so a strict DTO never sees it, and the report endpoint / JSON preview stay exactly as strict as before), then
+ * the stored label is added (absent → the parsed shape is unchanged).
+ */
+export function withOutletTypeLabel<P extends object>(parse: (raw: unknown) => P, raw: unknown): P & { outletTypeLabel?: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return parse(raw);
+  const { [EXPORT_OUTLET_TYPE_LABEL_PARAM]: _label, ...rest } = raw as Record<string, unknown>;
+  return { ...parse(rest), ...outletTypeLabelParam(raw) };
+}
+
+/** Downloads-summary text for an outlet-type filter: the label stored at request time, else the code (older requests). */
+export function outletTypeSummary(p: { outletType?: string | null; outletTypeLabel?: string }): string {
+  return p.outletTypeLabel ?? p.outletType ?? '';
+}
+
 export interface ExportAccess {
   /** Same roles as today's endpoint's @Roles. */
   roles: readonly string[];
@@ -83,6 +125,12 @@ export interface ExportKindDef<P = Record<string, unknown>> {
   isHeavy(params: P): boolean;
   /** Plain-English filter summary for the Downloads page. */
   describeParams(params: P): string;
+  /**
+   * Optional: true → when the request is made, the server stores the tenant's display label for `params.outletType`
+   * as `outletTypeLabel` (EXPORT_OUTLET_TYPE_LABEL_PARAM) so describeParams can show it. The kind's parseParams must
+   * accept that key (outletTypeLabelParam).
+   */
+  labelsOutletType?: boolean;
   /** e.g. `outlet-master-2026-11-13.xlsx`. */
   fileName(params: P, now: Date): string;
   /** Write the workbook to `out` (paged reads). Returns the number of data rows written (all sheets). */

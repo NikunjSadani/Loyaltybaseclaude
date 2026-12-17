@@ -435,7 +435,7 @@ export default function AdminKycDashboardPage() {
                 <p className="text-sm font-semibold text-gray-600">No outlets found for these filters.</p>
                 <p className="text-xs text-gray-400 max-w-md">
                   No addressable outlets match {programName ? <>program “{programName}” and </> : null}outlet type
-                  “{outletType}”. Pick another filter or switch back to All outlet types.
+                  “{outletTypeLabel(outletType, outletType)}”. Pick another filter or switch back to All outlet types.
                 </p>
               </>
             ) : (

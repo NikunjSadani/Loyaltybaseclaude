@@ -86,8 +86,8 @@ const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 /**
  * The "3-mo avg" footnote (owner 2026-12-16): what the column is (a PER-MONTH AVERAGE, not a total), which months
  * the window spans (it includes this month), and — loudly — any month left out of the average, WITH ITS OWN REASON
- * (audit 2026-12-16): "no target", or — a month that has a target — "no sales yet" (the current month, early on) /
- * "no sales" (a past month). `targetedMonths` absent (older payload) → the reason can't be told apart → the old
+ * (audit 2026-12-16): "no target", or — a month that has a target — "no sales against target yet" (the current
+ * month, early on) / "no sales against target" (a past month). `targetedMonths` absent (older payload) → the reason can't be told apart → the old
  * combined wording.
  *
  * `noSales` (the column says "No sales yet": no month has sales against a target) → the figures are only the
@@ -101,6 +101,10 @@ export function threeMonthNote(b: {
   targetedMonths?: string[];
   monthlySale?: number | null;
   noSales?: boolean;
+  /** The bucket's "+X no target" sales (trade card) — non-zero ⇒ the no-sales note says it is averaged likewise. */
+  monthlySaleUntargeted?: number;
+  /** Whether the card actually SHOWS the "+X no target" line (overrides the non-zero default — rounding). */
+  untargetedShown?: boolean;
 }): string | null {
   if (!b.months || b.months.length === 0) return null;
   const span = `${shortMonth(b.months[0])}–${shortMonth(b.months[b.months.length - 1])}`;
@@ -110,8 +114,11 @@ export function threeMonthNote(b: {
   const leftOut = b.months.filter((m) => !used.includes(m));
   const noSales = b.noSales ?? b.monthlySale === null;
   if (noSales) {
-    // Fallback: used = the targeted months; every left-out month simply had no target.
-    return `${base} · no sales yet — target averaged over ${used.map(shortMonth).join(', ')} (${leftOut.map(shortMonth).join(', ')}: no target)`;
+    // Fallback: used = the targeted months; every left-out month simply had no target. The "+X no target" line is
+    // averaged over the SAME months (backend `untargetedMonths` = averagedMonths) — said so when that line is shown.
+    const untargetedShown = b.untargetedShown ?? (b.monthlySaleUntargeted ?? 0) !== 0;
+    const untargetedClause = untargetedShown ? '; the "no target" sales are averaged over the same months' : '';
+    return `${base} · no sales yet — target averaged over ${used.map(shortMonth).join(', ')} (${leftOut.map(shortMonth).join(', ')}: no target)${untargetedClause}`;
   }
   const targeted = b.targetedMonths;
   if (!targeted) {
@@ -119,7 +126,8 @@ export function threeMonthNote(b: {
   }
   const current = b.months[b.months.length - 1];
   const reasons = leftOut.map((m) => {
-    const why = !targeted.includes(m) ? 'no target' : m === current ? 'no sales yet' : 'no sales';
+    // A targeted month left out had no sales AGAINST its target (sales at untargeted outlets may still exist).
+    const why = !targeted.includes(m) ? 'no target' : m === current ? 'no sales against target yet' : 'no sales against target';
     return `${shortMonth(m)}: ${why}`;
   });
   return `${base} · only ${used.map(shortMonth).join(', ')} counted (${reasons.join('; ')})`;

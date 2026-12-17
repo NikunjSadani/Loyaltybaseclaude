@@ -9,7 +9,7 @@
  */
 import type { JwtPayload } from '../../../common/decorators/current-user.decorator';
 import { istDateTimeCell, istMonthKey } from '../../../common/ist-date';
-import type { ExportKindDef, ExportRunContext } from '../../export-kinds';
+import { outletTypeSummary, withOutletTypeLabel, type ExportKindDef, type ExportRunContext } from '../../export-kinds';
 import type { XlsxStreamWriter } from '../../../common/xlsx-stream';
 import { labelForCode, loadOutletTypeDisplayNamesByCode } from '../../../common/outlet-type-display';
 import { type BillingProgressFilters, parseBillingProgressFilters } from '../../../admin-core/dashboards/billing-progress';
@@ -20,12 +20,13 @@ import { monthWords } from './kind-support';
 
 export const BILLING_COMPARISON_SLOWER_KIND_ID = 'billing-comparison-slower';
 
-export type BillingComparisonExportParams = BillingProgressFilters;
+/** `outletTypeLabel`: server-set at request time — the tenant's label for `outletType` (Downloads summary only). */
+export type BillingComparisonExportParams = BillingProgressFilters & { outletTypeLabel?: string };
 
 function describe(p: BillingComparisonExportParams): string {
   const parts = [`Billing slower than usual — ${p.month ? monthWords(p.month) : 'current month'}`];
   if (p.program) parts.push(`Program: ${p.program}`);
-  if (p.outletType) parts.push(`Outlet type: ${p.outletType}`);
+  if (p.outletType) parts.push(`Outlet type: ${outletTypeSummary(p)}`);
   if (p.managerId) parts.push('One manager’s team');
   return parts.join(' · ');
 }
@@ -94,9 +95,10 @@ export const BILLING_COMPARISON_SLOWER_KIND: ExportKindDef<BillingComparisonExpo
   label: 'Billing slower than usual',
   // Same as GET /v1/admin/dashboard/billing-progress/comparison/slower-outlets (AdminDashboardController).
   access: { roles: ['GIFSY_ADMIN', 'CLIENT_ADMIN', 'MIS_USER'], permission: 'reports:read' },
-  parseParams: (raw: unknown, _user: JwtPayload) => parseBillingProgressFilters(raw),
+  parseParams: (raw: unknown, _user: JwtPayload) => withOutletTypeLabel(parseBillingProgressFilters, raw),
   isHeavy: () => false,
   describeParams: describe,
+  labelsOutletType: true,
   fileName: (p, now) => `billing-slower-than-usual-${p.month ?? istMonthKey(now)}.xlsx`,
   run,
 };

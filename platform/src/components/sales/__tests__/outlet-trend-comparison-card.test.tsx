@@ -78,7 +78,7 @@ describe('audit 2026-12-16 — the outlet card\'s 3-mo footnote gives a per-mont
     ]);
     render(<OutletTrendComparisonCard outletCode="OUT1" />);
     expect((await screen.findByTestId('otc-3mo-note')).textContent).toBe(
-      '3-mo avg = average per month over Jul–Sep (includes this month) · only Jul counted (Aug: no target; Sep: no sales yet)',
+      '3-mo avg = average per month over Jul–Sep (includes this month) · only Jul counted (Aug: no target; Sep: no sales against target yet)',
     );
   });
 

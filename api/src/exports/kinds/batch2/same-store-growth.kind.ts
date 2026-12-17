@@ -12,7 +12,7 @@
  */
 import type { JwtPayload } from '../../../common/decorators/current-user.decorator';
 import { istDateTimeCell, istMonthKey } from '../../../common/ist-date';
-import type { ExportKindDef, ExportRunContext } from '../../export-kinds';
+import { outletTypeSummary, withOutletTypeLabel, type ExportKindDef, type ExportRunContext } from '../../export-kinds';
 import type { XlsxStreamWriter } from '../../../common/xlsx-stream';
 import { labelForCode, loadOutletTypeDisplayNamesByCode } from '../../../common/outlet-type-display';
 import {
@@ -28,14 +28,15 @@ import { monthWords } from './kind-support';
 
 export const SAME_STORE_GROWTH_KIND_ID = 'same-store-growth';
 
-export type SameStoreGrowthExportParams = SameStoreFilters;
+/** `outletTypeLabel`: server-set at request time — the tenant's label for `outletType` (Downloads summary only). */
+export type SameStoreGrowthExportParams = SameStoreFilters & { outletTypeLabel?: string };
 
 const COMPARE_WORDS = { MOM: 'Month on month', QOQ: 'Quarter on quarter', YOY: 'Year on year' } as const;
 
 export function describeSameStoreExport(p: SameStoreGrowthExportParams): string {
   const parts = [`Same-store growth — ${COMPARE_WORDS[p.compare]} — ${p.month ? monthWords(p.month) : 'current month'}`];
   if (p.program) parts.push(`Program: ${p.program}`);
-  if (p.outletType) parts.push(`Outlet type: ${p.outletType}`);
+  if (p.outletType) parts.push(`Outlet type: ${outletTypeSummary(p)}`);
   if (p.managerId) parts.push('One manager’s team');
   return parts.join(' · ');
 }
@@ -155,9 +156,10 @@ export const SAME_STORE_GROWTH_KIND: ExportKindDef<SameStoreGrowthExportParams> 
   label: 'Same-store growth',
   // Same as GET /v1/admin/dashboard/same-store-growth (AdminDashboardController).
   access: { roles: ['GIFSY_ADMIN', 'CLIENT_ADMIN', 'MIS_USER'], permission: 'reports:read' },
-  parseParams: (raw: unknown, _user: JwtPayload) => parseSameStoreFilters(raw),
+  parseParams: (raw: unknown, _user: JwtPayload) => withOutletTypeLabel((r) => parseSameStoreFilters(r), raw),
   isHeavy: () => false,
   describeParams: describeSameStoreExport,
+  labelsOutletType: true,
   fileName: (p, now) => `same-store-growth-${p.compare.toLowerCase()}-${p.month ?? istMonthKey(now)}.xlsx`,
   run,
 };
