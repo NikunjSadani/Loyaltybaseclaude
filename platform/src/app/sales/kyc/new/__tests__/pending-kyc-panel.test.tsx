@@ -30,7 +30,7 @@ import NewKYCPage from '../page';
 
 const PENDING = {
   kycId: 'k-pending', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-10T05:00:00.000Z',
-  submittedByName: 'Ishaan ISR', awaitingName: 'Sunil Kumar', awaitingRole: 'Sales Officer',
+  submittedByName: 'Ishaan ISR', awaitingName: 'Sunil Kumar', awaitingRole: 'Sales Officer', filedViaOutlet: null,
 };
 
 let OUTLETS: Array<Record<string, unknown>> = [];
@@ -39,7 +39,11 @@ const baseOutlets = () => [
     kycStatus: 'PENDING_SO_APPROVAL', kycId: 'k-pending', pendingKyc: PENDING },
   // Older DRAFT is the latest row, but a KYC is waiting (server pendingKyc) → still not startable.
   { id: 'o-draft-pending', partnerId: 'cp2', outletCode: 'OC-DP', name: 'Draft But Pending', district: 'B', type: 'SSS',
-    kycStatus: 'DRAFT', pendingKyc: { ...PENDING, kycId: '', awaitingName: null, awaitingRole: 'Gifsy KYC team' } },
+    kycStatus: 'DRAFT', pendingKyc: { ...PENDING, kycId: '', submittedByName: null, awaitingName: null, awaitingRole: 'Gifsy KYC team' } },
+  // N1/I3: filed via ANOTHER outlet of the same owner that this rep can't open → owner wording, code only, generic role.
+  { id: 'o-via', partnerId: 'cp4', outletCode: 'OC-V', name: 'Sibling Store', district: 'B', type: 'SSS',
+    kycStatus: 'PENDING_SO_APPROVAL', pendingKyc: { ...PENDING, kycId: '', submittedByName: null, awaitingName: null,
+      awaitingRole: 'SO', filedViaOutlet: { name: null, code: 'OC-OTHER' } } },
   { id: 'o-rejected', partnerId: 'cp3', outletCode: 'OC-R', name: 'Rejected Store', district: 'B', type: 'SSS',
     kycStatus: 'REJECTED', pendingKyc: null,
     existingKyc: { partnerName: 'A', mobile: '9876500001', gstNumber: '', panNumber: '', address: 'a', city: 'c', state: 's',
@@ -102,17 +106,47 @@ describe('KYC already waiting for approval → panel, never the wizard', () => {
     expect(screen.queryByTestId('kyc-pending-panel')).toBeNull();
   });
 
-  it('server could not check (pendingKycUnavailable) → BLOCKS with Retry; Retry re-reads and opens the wizard', async () => {
+  it('N1/I3: filed via another outlet of the owner, not openable → "This owner\'s KYC (filed via OC-OTHER)", generic role, no names', async () => {
+    deepLink('o-via');
+    render(<NewKYCPage />);
+    expect(await screen.findByTestId('kyc-pending-sentence')).toHaveTextContent(
+      "This owner's KYC (filed via OC-OTHER) is already submitted and waiting for approval by the SO (submitted 10 Dec 2026). Nothing to do here.",
+    );
+    expect(screen.queryByTestId('kyc-pending-view')).toBeNull();
+  });
+
+  it('I1: server could not check (pendingKycUnavailable) → amber warning, the wizard stays usable (fail OPEN)', async () => {
     OUTLETS = [{ id: 'o-free', partnerId: 'cp9', outletCode: 'OC-F', name: 'Free Store', district: 'B', type: 'SSS',
       kycStatus: 'NOT_STARTED', pendingKyc: null, pendingKycUnavailable: true }];
     deepLink('o-free');
     const user = userEvent.setup();
     render(<NewKYCPage />);
-    expect(await screen.findByTestId('kyc-pending-unavailable')).toHaveTextContent(/Couldn't check/);
-    expect(screen.queryByTestId('outlet-dropdown-trigger')).toBeNull();
+    const warn = await screen.findByTestId('kyc-pending-unavailable');
+    expect(warn).toHaveTextContent(
+      "Couldn't check whether this outlet already has a KYC waiting — you can continue; if one exists you'll be told before anything is sent.",
+    );
+    expect(warn).not.toHaveTextContent(/connection/i);
+    expect(screen.queryByTestId('kyc-pending-panel')).toBeNull();
+    // The wizard is usable: outlet pre-selected and Continue enabled.
+    expect(screen.getByTestId('outlet-dropdown-trigger')).toHaveTextContent('Free Store');
+    expect(screen.getByRole('button', { name: /continue/i })).not.toBeDisabled();
+    // Check again succeeds → the warning goes away.
     OUTLETS = [{ ...OUTLETS[0], pendingKycUnavailable: false }];
-    await user.click(screen.getByRole('button', { name: /retry/i }));
-    expect(await screen.findByTestId('outlet-dropdown-trigger')).toBeInTheDocument();
-    expect(screen.queryByTestId('kyc-pending-unavailable')).toBeNull();
+    await user.click(screen.getByRole('button', { name: /check again/i }));
+    await waitFor(() => expect(screen.queryByTestId('kyc-pending-unavailable')).toBeNull());
+  });
+
+  it('N2: Check again when the outlet is no longer in the rep\'s list → "isn\'t assigned to you any more"', async () => {
+    OUTLETS = [{ id: 'o-free', partnerId: 'cp9', outletCode: 'OC-F', name: 'Free Store', district: 'B', type: 'SSS',
+      kycStatus: 'NOT_STARTED', pendingKyc: null, pendingKycUnavailable: true }];
+    deepLink('o-free');
+    const user = userEvent.setup();
+    render(<NewKYCPage />);
+    await screen.findByTestId('kyc-pending-unavailable');
+    OUTLETS = [];
+    await user.click(screen.getByRole('button', { name: /check again/i }));
+    await waitFor(() =>
+      expect(screen.getByTestId('kyc-pending-unavailable')).toHaveTextContent("This outlet isn't assigned to you any more."),
+    );
   });
 });

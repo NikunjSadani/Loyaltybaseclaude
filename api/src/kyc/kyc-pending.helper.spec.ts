@@ -1,4 +1,7 @@
-import { loadPendingKycs, routedApproverCandidates, KYC_DUPLICATE_PENDING_MESSAGE } from './kyc-pending.helper';
+import {
+  loadPendingKycs, routedApproverCandidates, presentPendingKyc, kycDuplicatePendingMessage, KYC_DUPLICATE_PENDING_MESSAGE,
+  type PendingKycRecord,
+} from './kyc-pending.helper';
 import type { SalesHierarchyNode } from '../sales/sales-hierarchy.loader';
 
 const node = (id: string, reportingToId: string | null, extra: Partial<SalesHierarchyNode> = {}): SalesHierarchyNode => ({
@@ -28,7 +31,7 @@ function fakePrisma(rows: unknown[]) {
 
 const sub = (status: string, extra: Record<string, unknown> = {}) => ({
   id: `k-${status}`, partnerId: 'cp1', status, submittedAt: new Date('2026-12-01T00:00:00Z'), createdAt: new Date('2026-12-01T00:00:00Z'),
-  userId: 'u-isr', submitterManagerChain: [], user: { name: 'Ishaan' }, ...extra,
+  userId: 'u-isr', submitterManagerChain: [], user: { name: 'Ishaan' }, outletId: 'o1', outlet: { name: 'Store One', outletCode: 'OC1' }, ...extra,
 });
 
 describe('kyc-pending.helper', () => {
@@ -64,7 +67,8 @@ describe('kyc-pending.helper', () => {
       const m = await loadPendingKycs(prisma, { ...base, multiLevel: async () => false });
       expect(m.get('cp1')).toEqual({
         kycId: 'k-PENDING_SO_APPROVAL', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-01T00:00:00.000Z',
-        submittedByName: 'Ishaan', awaitingName: 'Sunil', awaitingRole: 'Sales Officer',
+        submittedByName: 'Ishaan', awaitingName: 'Sunil', awaitingRole: 'Sales Officer', genericRole: 'SO',
+        outletId: 'o1', outletName: 'Store One', outletCode: 'OC1',
       });
     });
 
@@ -116,11 +120,55 @@ describe('kyc-pending.helper', () => {
       expect(p2.kycSubmission.findMany).not.toHaveBeenCalled();
     });
 
-    it('excludeSubmissionId + tenant scope reach the query', async () => {
+    it('I2: EXACTLY the create() guard predicate — partnerId + in-flight statuses, NO submitter-tenant filter', async () => {
+      // A KYC filed by a Gifsy admin (User row in another client) must still be detected.
       const prisma = fakePrisma([]);
       await loadPendingKycs(prisma, { ...base, excludeSubmissionId: 'k-self', multiLevel: async () => false });
       const where = prisma.kycSubmission.findMany.mock.calls[0][0].where;
-      expect(where).toMatchObject({ id: { not: 'k-self' }, user: { clientId: 'bajaj' }, partnerId: { in: ['cp1'] } });
+      expect(where).toEqual({
+        partnerId: { in: ['cp1'] },
+        status: { in: ['SUBMITTED', 'UNDER_REVIEW', 'PENDING_SO_APPROVAL', 'PENDING_ASM_APPROVAL', 'PENDING_RSM_APPROVAL', 'PENDING_GIFSY'] },
+        id: { not: 'k-self' },
+      });
+    });
+
+    it('I2: a KYC submitted by a Gifsy admin (not in the hierarchy) → detected, waiting on the Gifsy KYC team', async () => {
+      const prisma = fakePrisma([sub('SUBMITTED', { userId: 'gifsy-admin', user: { name: 'Gifsy Ops' } })]);
+      const m = await loadPendingKycs(prisma, { ...base, multiLevel: async () => false });
+      expect(m.get('cp1')).toMatchObject({ status: 'SUBMITTED', awaitingRole: 'Gifsy KYC team', awaitingName: null });
+    });
+  });
+
+  describe('presentPendingKyc (I3 redaction, N1 filed-via)', () => {
+    const rec: PendingKycRecord = {
+      kycId: 'k1', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-01T00:00:00.000Z', submittedByName: 'Ishaan',
+      awaitingName: 'Sunil', awaitingRole: 'Sales Officer', genericRole: 'SO', outletId: 'o1', outletName: 'Store One', outletCode: 'OC1',
+    };
+    it('openable staff view → full names + link; same outlet → no filedVia', () => {
+      expect(presentPendingKyc(rec, { forOutletId: 'o1', canOpen: true, canSeeNames: true })).toEqual({
+        kycId: 'k1', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-01T00:00:00.000Z', submittedByName: 'Ishaan',
+        awaitingName: 'Sunil', awaitingRole: 'Sales Officer', filedViaOutlet: null,
+      });
+    });
+    it('caller cannot open → no link, no names, generic role ("the SO")', () => {
+      expect(presentPendingKyc(rec, { forOutletId: 'o1', canOpen: false, canSeeNames: true })).toMatchObject({
+        kycId: '', submittedByName: null, awaitingName: null, awaitingRole: 'SO',
+      });
+    });
+    it('outlet-owner login → never staff names', () => {
+      expect(presentPendingKyc(rec, { forOutletId: 'o1', canOpen: true, canSeeNames: false })).toMatchObject({
+        submittedByName: null, awaitingName: null, awaitingRole: 'SO',
+      });
+    });
+    it('N1: filed via ANOTHER outlet of the owner → filedViaOutlet (name hidden when redacted, code kept)', () => {
+      expect(presentPendingKyc(rec, { forOutletId: 'o2', canOpen: true, canSeeNames: true }).filedViaOutlet).toEqual({ name: 'Store One', code: 'OC1' });
+      expect(presentPendingKyc(rec, { forOutletId: 'o2', canOpen: false, canSeeNames: true }).filedViaOutlet).toEqual({ name: null, code: 'OC1' });
+    });
+    it('N1: the server message names the other outlet when filed via it', () => {
+      expect(kycDuplicatePendingMessage(null)).toBe(KYC_DUPLICATE_PENDING_MESSAGE);
+      expect(kycDuplicatePendingMessage('OC1')).toBe(
+        "This outlet's owner already has a KYC waiting for approval (filed via outlet OC1) — it can't be submitted again until that's decided.",
+      );
     });
   });
 });

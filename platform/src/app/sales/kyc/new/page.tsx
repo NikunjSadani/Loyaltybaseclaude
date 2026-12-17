@@ -54,7 +54,7 @@ import {
 import {
   GovRegistrationPicker, govRegistrationChecklist, govRegistrationFirstError, govRegistrationPayload,
 } from '@/components/kyc/gov-registration-picker';
-import { PendingKycPanel, PendingKycUnavailablePanel, asPendingKyc, type PendingKyc } from '@/components/kyc/pending-kyc-panel';
+import { PendingKycPanel, PendingKycUnavailableWarning, asPendingKyc, type PendingKyc } from '@/components/kyc/pending-kyc-panel';
 
 import type { GeoCapture } from '@/types';
 
@@ -113,7 +113,8 @@ interface AssignedOutlet {
   /** A KYC of this outlet's owner is WAITING FOR APPROVAL (server: same predicate as POST /kyc's duplicate refusal) →
    *  the wizard shows the "Awaiting approval" panel instead of the steps. null = none. */
   pendingKyc?: PendingKyc | null;
-  /** The server could not read pending KYCs → the wizard BLOCKS with Retry (never a silent pass-through). */
+  /** The server could not read pending KYCs → a visible amber warning; the rep may continue (I1 — fail open: POST /kyc's
+   *  duplicate guard refuses before anything is sent). Never silent. */
   pendingKycUnavailable?: boolean;
   /** Latest KYC submission id (for deep-link / reference) */
   kycId?:        string;
@@ -869,12 +870,13 @@ export default function NewKYCPage() {
       .finally(() => setOutletsLoading(false));
   }, []);
 
-  /* The server couldn't read pending KYCs (pendingKycUnavailable) → Retry re-reads the outlets list and re-selects. */
-  const [pendingRetry, setPendingRetry] = useState<'idle' | 'busy' | 'failed'>('idle');
+  /* The server couldn't read pending KYCs (pendingKycUnavailable) → "Check again" re-reads the outlets list and
+   * re-selects (a now-pending outlet then shows the Awaiting panel). N2: gone from the list → 'unassigned'. */
+  const [pendingRetry, setPendingRetry] = useState<'idle' | 'busy' | 'failed' | 'unassigned'>('idle');
   const retryPendingCheck = async () => {
     if (!selectedOutlet) return;
     setPendingRetry('busy');
-    let ok = false;
+    let next: 'idle' | 'failed' | 'unassigned' = 'failed';
     try {
       const r = await fetch('/api/sales/outlets', { cache: 'no-store' });
       const body = await r.json().catch(() => null);
@@ -885,12 +887,12 @@ export default function NewKYCPage() {
         setPhoneUniqueness(fresh.phoneUniqueness);
         const match = fresh.outlets.find((o) => o.outletId === selectedOutlet.outletId);
         if (match) setSelectedOutlet(match);
-        ok = !!match && !match.pendingKycUnavailable;
+        next = !match ? 'unassigned' : match.pendingKycUnavailable ? 'failed' : 'idle';
       }
     } catch {
-      ok = false;
+      next = 'failed';
     }
-    setPendingRetry(ok ? 'idle' : 'failed');
+    setPendingRetry(next);
   };
 
   /* ── Deep-link: ?outletId=<id> auto-selects that assigned outlet once loaded ── */
@@ -3107,8 +3109,9 @@ export default function NewKYCPage() {
   /* ── KYC already WAITING FOR APPROVAL (owner 2026-12-17) ──
    * Reached via a deep-link (?outletId=, e.g. an old submission's "Edit & Resubmit") or a picker row: the server would
    * refuse the submit at "Send OTP" (POST /kyc duplicate guard), so never open the wizard — say who it waits on. A failed
-   * server read BLOCKS with Retry. Re-entry outlets (rejected / re-upload / re-KYC / approved) have no pendingKyc. */
-  if (selectedOutlet && (selectedOutlet.pendingKyc || selectedOutlet.pendingKycUnavailable)) {
+   * server read does NOT block (I1): the amber `pendingWarning` below. Re-entry outlets (rejected / re-upload / re-KYC /
+   * approved) have no pendingKyc. */
+  if (selectedOutlet?.pendingKyc) {
     return (
       <div className="space-y-5 fade-in" data-testid="kyc-new-root">
         <div className="flex items-center gap-3">
@@ -3120,18 +3123,14 @@ export default function NewKYCPage() {
             <p className="text-xs text-gray-500 truncate">{selectedOutlet.name}</p>
           </div>
         </div>
-        {selectedOutlet.pendingKyc ? (
-          <PendingKycPanel outletName={selectedOutlet.name} outletCode={selectedOutlet.outletCode} pending={selectedOutlet.pendingKyc} />
-        ) : (
-          <PendingKycUnavailablePanel
-            onRetry={() => { void retryPendingCheck(); }}
-            busy={pendingRetry === 'busy'}
-            failed={pendingRetry === 'failed'}
-          />
-        )}
+        <PendingKycPanel outletName={selectedOutlet.name} outletCode={selectedOutlet.outletCode} pending={selectedOutlet.pendingKyc} />
       </div>
     );
   }
+  /* I1 — fail OPEN: the pending check failed server-side → visible amber warning, the rep may continue. */
+  const pendingWarning = selectedOutlet?.pendingKycUnavailable || pendingRetry === 'unassigned' ? (
+    <PendingKycUnavailableWarning onRetry={() => { void retryPendingCheck(); }} state={pendingRetry} />
+  ) : null;
 
   if (step === 'choose') {
     return withLocationGate(
@@ -3151,6 +3150,7 @@ export default function NewKYCPage() {
           </div>
         </div>
 
+        {pendingWarning}
         <Card>
           <CardContent className="pt-5 space-y-3">
             <p className="text-[11px] font-semibold uppercase tracking-wide text-[var(--brand-primary)]">Choose flow</p>
@@ -3261,6 +3261,7 @@ export default function NewKYCPage() {
       )}
 
       <StepBar />
+      {pendingWarning}
       {/* Tenant settings unreadable (not while loading): say so and hold the flow — never a silent OFF-form fallback. */}
       {featuresUnavailable && (
         <div role="alert" data-testid="kyc-settings-unavailable"

@@ -653,7 +653,7 @@ describe('SalesService', () => {
       const pk = Object.fromEntries(res.outlets.map((o: { id: string; pendingKyc: unknown }) => [o.id, o.pendingKyc]));
       expect(pk.pending).toEqual({
         kycId: 'k-pending', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-10T05:00:00.000Z',
-        submittedByName: 'Ishaan ISR', awaitingName: 'Sunil SO', awaitingRole: 'Sales Officer',
+        submittedByName: 'Ishaan ISR', awaitingName: 'Sunil SO', awaitingRole: 'Sales Officer', filedViaOutlet: null,
       });
       expect(pk.gifsy).toMatchObject({ kycId: 'k-gifsy', status: 'PENDING_GIFSY', awaitingName: null, awaitingRole: 'Gifsy KYC team' });
       // Re-entry / approved / un-enrolled outlets are unaffected.
@@ -663,8 +663,54 @@ describe('SalesService', () => {
       // The SAME predicate as KycService.create's duplicate guard, tenant-scoped.
       const where = mockPrisma.kycSubmission.findMany.mock.calls[0][0].where;
       expect(where.status.in).toEqual(['SUBMITTED', 'UNDER_REVIEW', 'PENDING_SO_APPROVAL', 'PENDING_ASM_APPROVAL', 'PENDING_RSM_APPROVAL', 'PENDING_GIFSY']);
-      expect(where.user).toEqual({ clientId: 'deoleo' });
+      // I2: no submitter-tenant filter (a Gifsy-admin-filed KYC must be found) — the partner ids are the caller's outlets.
+      expect(where.user).toBeUndefined();
       expect([...where.partnerId.in].sort()).toEqual(['cp-approved', 'cp-gifsy', 'cp-pending', 'cp-rejected']);
+    });
+
+    it('pendingKyc N1/I3: filed via ANOTHER outlet the caller cannot open → filedViaOutlet code, no link, no names', async () => {
+      const EDGES = [
+        { id: 'caller-su', reportingToId: null, userId: 'user-mgr', isActive: true, deletedAt: null },
+        { id: 'so', reportingToId: 'caller-su', userId: 'u-so', isActive: true, deletedAt: null },
+        { id: 'isr', reportingToId: 'so', userId: 'u-isr', isActive: true, deletedAt: null },
+        { id: 'far', reportingToId: null, userId: 'u-far', isActive: true, deletedAt: null },
+        { id: 'far-so', reportingToId: 'far', userId: 'u-far-so', isActive: true, deletedAt: null },
+        { id: 'far-isr', reportingToId: 'far-so', userId: 'u-far-isr', isActive: true, deletedAt: null },
+      ];
+      mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'caller-su' });
+      mockPrisma.salesUser.findMany.mockImplementation((args: { where: { id?: { in: string[] } } }) =>
+        Promise.resolve(
+          args.where.id
+            ? [{ id: 'far-so', user: { name: 'Far SO', role: 'SALES_SO' }, hierarchyLevel: { name: 'Sales Officer' } }]
+            : EDGES,
+        ),
+      );
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+        { outlet: { id: 'o-mine', outletCode: 'OC-MINE', name: 'Mine', city: 'C', district: 'D', state: 'S', outletType: { code: 'RETAIL' },
+          partner: { id: 'cp1', wallets: [], _count: { kycSubmissions: 0 },
+            kycSubmissions: [{ id: 'k-other', status: 'PENDING_SO_APPROVAL', createdAt: new Date('2026-12-10T05:00:00Z'),
+              outletId: 'o-other', userId: 'u-far-isr', submitterManagerChain: [], outlet: { outletCode: 'OC-OTHER' } }] } } },
+      ]);
+      mockPrisma.kycSubmission.findMany.mockResolvedValue([
+        { id: 'k-other', partnerId: 'cp1', status: 'PENDING_SO_APPROVAL', submittedAt: new Date('2026-12-10T05:00:00Z'),
+          createdAt: new Date('2026-12-10T05:00:00Z'), userId: 'u-far-isr', submitterManagerChain: [], user: { name: 'Far ISR' },
+          outletId: 'o-other', outlet: { name: 'Other Store', outletCode: 'OC-OTHER' } },
+      ]);
+      // Path B: the other outlet is NOT held by the caller's subtree → the caller can't open it (K2).
+      mockPrisma.salesUserAssignment.findMany.mockImplementation((args: { where: { outletId?: { in?: string[] } } }) =>
+        Promise.resolve(args.where.outletId?.in ? [] : [
+          { outlet: { id: 'o-mine', outletCode: 'OC-MINE', name: 'Mine', city: 'C', district: 'D', state: 'S', outletType: { code: 'RETAIL' },
+            partner: { id: 'cp1', wallets: [], _count: { kycSubmissions: 0 },
+              kycSubmissions: [{ id: 'k-other', status: 'PENDING_SO_APPROVAL', createdAt: new Date('2026-12-10T05:00:00Z'),
+                outletId: 'o-other', userId: 'u-far-isr', submitterManagerChain: [], outlet: { outletCode: 'OC-OTHER' } }] } } },
+        ]),
+      );
+      const res = await service.getMyOutlets(caller);
+      expect(res.outlets[0].pendingKyc).toEqual({
+        kycId: '', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-10T05:00:00.000Z',
+        submittedByName: null, awaitingName: null, awaitingRole: 'SO',
+        filedViaOutlet: { name: null, code: 'OC-OTHER' },
+      });
     });
 
     it('pendingKyc read failure never fails the list — enrolled rows are marked pendingKycUnavailable (loud)', async () => {

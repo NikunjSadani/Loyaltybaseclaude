@@ -21,6 +21,8 @@ export interface PendingKyc {
   submittedByName: string | null;
   awaitingName: string | null;
   awaitingRole: string;
+  /** N1: the pending KYC was filed via ANOTHER outlet of the same owner (name null when hidden from this caller). */
+  filedViaOutlet: { name: string | null; code: string | null } | null;
 }
 
 /** Narrow an untrusted API value to PendingKyc (null when absent / malformed). */
@@ -35,6 +37,13 @@ export function asPendingKyc(v: unknown): PendingKyc | null {
     submittedByName: typeof o.submittedByName === 'string' && o.submittedByName.trim() ? o.submittedByName : null,
     awaitingName: typeof o.awaitingName === 'string' && o.awaitingName.trim() ? o.awaitingName : null,
     awaitingRole: o.awaitingRole,
+    filedViaOutlet: (() => {
+      const f = o.filedViaOutlet as Record<string, unknown> | null | undefined;
+      if (!f || typeof f !== 'object') return null;
+      const name = typeof f.name === 'string' && f.name.trim() ? f.name : null;
+      const code = typeof f.code === 'string' && f.code.trim() ? f.code : null;
+      return name || code ? { name, code } : null;
+    })(),
   };
 }
 
@@ -56,7 +65,10 @@ export function pendingKycSentence(p: PendingKyc): string {
   const submitted = date || p.submittedByName
     ? ` (submitted${date ? ` ${date}` : ''}${p.submittedByName ? ` by ${p.submittedByName}` : ''})`
     : '';
-  return `This outlet's KYC is already submitted and waiting for approval by ${awaitingLabel(p)}${submitted}.`;
+  // N1: KYC is owner-level — when it was filed via ANOTHER outlet of the same owner, say so (never "this outlet's").
+  const via = p.filedViaOutlet ? [p.filedViaOutlet.name, p.filedViaOutlet.code].filter(Boolean).join(' · ') : '';
+  const subject = p.filedViaOutlet ? `This owner's KYC${via ? ` (filed via ${via})` : ''}` : "This outlet's KYC";
+  return `${subject} is already submitted and waiting for approval by ${awaitingLabel(p)}${submitted}.`;
 }
 
 /** Full-page panel used by /sales/kyc/new in place of the wizard. */
@@ -91,20 +103,31 @@ export function PendingKycPanel({ outletName, outletCode, pending }: { outletNam
   );
 }
 
-/** The pending-KYC read failed server-side → BLOCK with Retry (never let the rep fill a form the server may refuse). */
-export function PendingKycUnavailablePanel({ onRetry, busy, failed }: { onRetry: () => void; busy: boolean; failed: boolean }) {
+export const PENDING_UNAVAILABLE_MSG =
+  "Couldn't check whether this outlet already has a KYC waiting — you can continue; if one exists you'll be told before anything is sent.";
+export const PENDING_UNASSIGNED_MSG = "This outlet isn't assigned to you any more.";
+
+/**
+ * I1 — the server couldn't read pending KYCs (`pendingKycUnavailable`). FAIL OPEN with a visible amber warning: the rep
+ * may continue (POST /kyc's duplicate guard is the backstop and refuses before the OTP is sent). Retry re-checks;
+ * N2: if the outlet is no longer in the rep's list, say so instead of a generic failure.
+ */
+export function PendingKycUnavailableWarning(
+  { onRetry, state }: { onRetry: () => void; state: 'idle' | 'busy' | 'failed' | 'unassigned' },
+) {
   return (
-    <div role="alert" data-testid="kyc-pending-unavailable"
-      className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2.5">
-      <AlertCircle className="h-4 w-4 text-red-500 shrink-0 mt-0.5" aria-hidden />
-      <p className="flex-1 text-xs font-semibold text-red-700">
-        {failed
-          ? "Still couldn't check — check your connection and try again."
-          : "Couldn't check whether this outlet's KYC is already waiting for approval — check your connection and tap Retry."}
+    <div role="status" data-testid="kyc-pending-unavailable"
+      className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5">
+      <AlertCircle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" aria-hidden />
+      <p className="flex-1 text-xs font-semibold text-amber-800">
+        {state === 'unassigned' ? PENDING_UNASSIGNED_MSG : PENDING_UNAVAILABLE_MSG}
       </p>
-      <Button variant="outline" size="sm" className="shrink-0 text-xs" onClick={onRetry} disabled={busy} aria-busy={busy}>
-        {busy ? 'Retrying…' : 'Retry'}
-      </Button>
+      {state !== 'unassigned' && (
+        <Button variant="outline" size="sm" className="shrink-0 text-xs" onClick={onRetry}
+          disabled={state === 'busy'} aria-busy={state === 'busy'}>
+          {state === 'busy' ? 'Checking…' : 'Check again'}
+        </Button>
+      )}
     </div>
   );
 }
