@@ -36,7 +36,7 @@ import { resolveTenantFeatures } from '../common/tenant-features.helper';
 import { pickDeliveryDefaults } from '../partner/delivery-defaults.helper';
 import { mapBounded } from '../common/map-bounded';
 import { NOT_INTERESTED_IN_FLIGHT_STATUSES } from '../kyc/kyc-not-interested.constants';
-import { loadPendingKycs, type PendingKycInfo } from '../kyc/kyc-pending.helper';
+import { loadPendingKycs, presentPendingKyc, type PendingKycRecord } from '../kyc/kyc-pending.helper';
 import {
   govRegistrationFromDocs,
   isGovRegistrationEnabled,
@@ -3408,9 +3408,9 @@ export class SalesService {
     // Owner 2026-12-17: an outlet whose partner already has a KYC WAITING FOR APPROVAL (KYC_IN_FLIGHT_STATUSES — the
     // exact predicate of KycService.create's duplicate guard) can't be submitted again. Surfaced per row as
     // `pendingKyc` so the KYC wizard refuses up-front (instead of a 400 at "Send OTP"), naming who it waits on.
-    // A read failure never fails the list: enrolled rows get `pendingKycUnavailable: true` and the wizard BLOCKS with
-    // Retry (loud, like onFileUnavailable) — create() stays the authoritative backstop.
-    let pendingByPartner: Map<string, PendingKycInfo> = new Map();
+    // A read failure never fails the list (I1 — fail OPEN): enrolled rows get `pendingKycUnavailable: true`, the wizard
+    // shows a visible amber warning and lets the rep continue — create()'s duplicate guard is the authoritative backstop.
+    let pendingByPartner: Map<string, PendingKycRecord> = new Map();
     let pendingKycUnavailable = false;
     try {
       pendingByPartner = await loadPendingKycs(this.prisma, {
@@ -3661,13 +3661,14 @@ export class SalesService {
             // the paymentMode toggle + required fields. Default BANK; UPI only if tenant upiEnabled.
             requiredPaymentType: outlet.requiredPaymentType,
             existingKyc,
-            // A KYC of this outlet's owner is waiting for approval (null = none) → no new / re-KYC can start. kycId is ''
-            // unless it is the row's own latest KYC AND this caller can open it (K2) — never a dead link.
+            // A KYC of this outlet's owner is waiting for approval (null = none) → no new / re-KYC can start. Openable only
+            // when it is the row's own latest KYC AND this caller can open it (K2) — otherwise no link AND no names (I3).
+            // Filed via ANOTHER outlet of the owner → filedViaOutlet (N1). /sales/* callers are staff (names allowed).
             pendingKyc: (() => {
               const p = partner ? pendingByPartner.get(partner.id) : undefined;
               if (!p) return null;
-              const openable = !!latestKyc && latestKyc.id === p.kycId && !blockedVia.has(p.kycId);
-              return { ...p, kycId: openable ? p.kycId : '' };
+              const canOpen = !!latestKyc && latestKyc.id === p.kycId && !blockedVia.has(p.kycId);
+              return presentPendingKyc(p, { forOutletId: outlet.id, canOpen, canSeeNames: true });
             })(),
             ...(pendingKycUnavailable && partner ? { pendingKycUnavailable: true as const } : {}),
             // Owner-group pre-fill (approved parent only) — undefined when ungrouped/unapproved.

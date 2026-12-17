@@ -23,17 +23,42 @@ import type { SalesHierarchyNode } from '../sales/sales-hierarchy.loader';
 export const KYC_DUPLICATE_PENDING_MESSAGE =
   "This outlet already has a KYC waiting for approval — it can't be submitted again until that's decided.";
 
+/** N1: the pending KYC was filed via ANOTHER outlet of the same owner (KYC is owner-level). */
+export function kycDuplicatePendingMessage(filedViaOutletCode?: string | null): string {
+  if (!filedViaOutletCode) return KYC_DUPLICATE_PENDING_MESSAGE;
+  return `This outlet's owner already has a KYC waiting for approval (filed via outlet ${filedViaOutletCode}) — it can't be submitted again until that's decided.`;
+}
+
+/** The PUBLIC shape (outlets-list `pendingKyc`, detail `outletPendingKyc`) — always built via presentPendingKyc. */
 export interface PendingKycInfo {
-  /** The in-flight submission id (the caller decides whether it may link to it). */
+  /** The in-flight submission id — '' when the caller can't open it. */
   kycId: string;
   status: string;
   /** ISO timestamp — submittedAt, else createdAt. */
   submittedAt: string;
+  /** null when the caller can't open the submission / may not see staff names. */
   submittedByName: string | null;
-  /** The person it is waiting on (null = a team / nobody resolvable). */
+  /** The person it is waiting on (null = a team / nobody resolvable / redacted). */
   awaitingName: string | null;
-  /** Their designation (hierarchy level name), or the team / level label. */
+  /** Their designation (hierarchy level name), or the generic team / level label. */
   awaitingRole: string;
+  /** N1: set when it was filed via ANOTHER outlet of the same owner (name null when redacted). */
+  filedViaOutlet: { name: string | null; code: string | null } | null;
+}
+
+/** The internal (unredacted) record loadPendingKycs returns. */
+export interface PendingKycRecord {
+  kycId: string;
+  status: string;
+  submittedAt: string;
+  submittedByName: string | null;
+  awaitingName: string | null;
+  awaitingRole: string;
+  /** The generic label (team / level) — what a redacted view shows. */
+  genericRole: string;
+  outletId: string | null;
+  outletName: string | null;
+  outletCode: string | null;
 }
 
 const GIFSY_TEAM = 'Gifsy KYC team';
@@ -43,6 +68,29 @@ const LEVEL_LABEL: Record<string, string> = {
   PENDING_ASM_APPROVAL: 'ASM',
   PENDING_RSM_APPROVAL: 'RSM',
 };
+
+/**
+ * Build the public shape for ONE viewer.
+ *  - canOpen:     the caller may open the submission (else kycId '' AND no names — I3).
+ *  - canSeeNames: the caller is staff (sales / admin / MIS) — an outlet-owner login never gets staff names (I3).
+ *  - forOutletId: the outlet being viewed — a different filing outlet is reported as filedViaOutlet (N1).
+ */
+export function presentPendingKyc(
+  r: PendingKycRecord,
+  opts: { forOutletId: string | null; canOpen: boolean; canSeeNames: boolean },
+): PendingKycInfo {
+  const full = opts.canOpen && opts.canSeeNames;
+  const elsewhere = !!r.outletId && !!opts.forOutletId && r.outletId !== opts.forOutletId;
+  return {
+    kycId: opts.canOpen ? r.kycId : '',
+    status: r.status,
+    submittedAt: r.submittedAt,
+    submittedByName: full ? r.submittedByName : null,
+    awaitingName: full ? r.awaitingName : null,
+    awaitingRole: full ? r.awaitingRole : r.genericRole,
+    filedViaOutlet: elsewhere ? { name: full ? r.outletName : null, code: r.outletCode } : null,
+  };
+}
 
 type PendingReader = {
   kycSubmission: Pick<Prisma.TransactionClient['kycSubmission'], 'findMany'>;
@@ -76,8 +124,11 @@ export function routedApproverCandidates(
 }
 
 /**
- * The in-flight (pending) KYC of each given partner, with who it is waiting on. Same predicate as the
- * create() duplicate guard; tenant-scoped (submitter's clientId + the tenant's hierarchy).
+ * The in-flight (pending) KYC of each given partner, with who it is waiting on. EXACTLY the create() duplicate
+ * guard's predicate (partnerId + KYC_IN_FLIGHT_STATUSES) — no submitter-tenant filter (I2: a KYC filed by a Gifsy
+ * admin, whose User row sits in another client, must still be detected). Tenant scope comes from the CALLER: the
+ * partner ids passed in are already tenant-scoped (the caller's outlets / a tenant-filtered submission); approver
+ * names are resolved only from this tenant's hierarchy (clientId). Returns UNREDACTED records → presentPendingKyc.
  *
  * @param nodes       the tenant hierarchy incl. soft-deleted nodes (loadSalesHierarchy) — loaded lazily if absent
  * @param multiLevel  the tenant's multiLevelApproval flag (read only when a field-approval status is present)
@@ -91,8 +142,8 @@ export async function loadPendingKycs(
     nodes?: SalesHierarchyNode[] | (() => Promise<SalesHierarchyNode[]>);
     multiLevel: () => Promise<boolean>;
   },
-): Promise<Map<string, PendingKycInfo>> {
-  const out = new Map<string, PendingKycInfo>();
+): Promise<Map<string, PendingKycRecord>> {
+  const out = new Map<string, PendingKycRecord>();
   const partnerIds = [...new Set(args.partnerIds.filter(Boolean))];
   if (partnerIds.length === 0) return out;
 
@@ -101,7 +152,6 @@ export async function loadPendingKycs(
       where: {
         partnerId: { in: partnerIds },
         status: { in: [...KYC_IN_FLIGHT_STATUSES] },
-        user: { clientId: args.clientId },
         ...(args.excludeSubmissionId ? { id: { not: args.excludeSubmissionId } } : {}),
       },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
@@ -114,6 +164,8 @@ export async function loadPendingKycs(
         userId: true,
         submitterManagerChain: true,
         user: { select: { name: true } },
+        outletId: true,
+        outlet: { select: { name: true, outletCode: true } },
       },
     })) ?? [];
   const latest = new Map<string, (typeof rows)[number]>();
@@ -156,9 +208,9 @@ export async function loadPendingKycs(
 
   for (const [partnerId, r] of latest) {
     let awaitingName: string | null = null;
-    let awaitingRole = GIFSY_TEAM;
+    const genericRole = r.status in LEVEL_LABEL ? LEVEL_LABEL[r.status] : GIFSY_TEAM;
+    let awaitingRole = genericRole;
     if (r.status in LEVEL_LABEL) {
-      awaitingRole = LEVEL_LABEL[r.status];
       // The FIRST candidate the approve guard would accept (role ↔ status, like firstApprove's canFirstApprove).
       for (const id of candidatesBySubmission.get(r.id) ?? []) {
         const p = people.get(id);
@@ -176,6 +228,10 @@ export async function loadPendingKycs(
       submittedByName: r.user?.name ?? null,
       awaitingName,
       awaitingRole,
+      genericRole,
+      outletId: r.outletId ?? null,
+      outletName: r.outlet?.name ?? null,
+      outletCode: r.outlet?.outletCode ?? null,
     });
   }
   return out;

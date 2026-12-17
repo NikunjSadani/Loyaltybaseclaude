@@ -1595,6 +1595,27 @@ describe('KycService', () => {
       expect([...where.status.in].sort()).toEqual([...KYC_IN_FLIGHT_STATUSES].sort());
     });
 
+    it('N1: the pending KYC was filed via ANOTHER outlet of the same owner → the message names that outlet', async () => {
+      mockPrisma.outlet.findFirst.mockResolvedValueOnce({
+        id: 'outlet-1', clientId: 'deoleo', partnerId: 'cp-existing', outletCode: 'OUT-1',
+        outletType: { code: 'SSS' }, requiredPaymentType: 'BANK',
+      });
+      mockPrisma.channelPartner.findFirst.mockResolvedValueOnce(null);
+      mockPrisma.salesUser.findFirst.mockResolvedValueOnce(null);
+      mockPrisma.salesUser.findFirst.mockResolvedValueOnce(null);
+      mockTx.channelPartner.update.mockResolvedValueOnce({ id: 'cp-existing' });
+      mockTx.kycSubmission.findFirst.mockResolvedValueOnce({ id: 'existing', outletId: 'outlet-2', outlet: { outletCode: 'OUT-2' } });
+      await expect(
+        service.create(so, {
+          outletId: 'outlet-1', partnerName: 'Acme', mobile: '9000000000', address: 'addr1', city: 'X', state: 'Y',
+          pincode: '110011', bankName: 'HDFC', accountNumber: '50100', ifscCode: 'HDFC0001',
+          documents: [{ type: 'CANCELLED_CHEQUE', fileKey: 'kyc/deoleo/2026-12/new-cheque.pdf' }],
+        } as never),
+      ).rejects.toThrow(
+        "This outlet's owner already has a KYC waiting for approval (filed via outlet OUT-2) — it can't be submitted again until that's decided.",
+      );
+    });
+
     it('creates owner User + ChannelPartner for a partner-less outlet, links it, files under the rep', async () => {
       // assertPhoneAvailable: partner-clash null + employee-clash null → available.
       mockPrisma.channelPartner.findFirst.mockResolvedValueOnce(null);
@@ -4745,15 +4766,36 @@ describe('KycService', () => {
         .mockResolvedValueOnce({ userId: 'u-isr', partnerId: 'cp1', outletId: 'o1', submitterManagerChain: [] });
       mockPrisma.kycSubmission.findMany.mockResolvedValueOnce([
         { id: 's-new', partnerId: 'cp1', status: 'PENDING_GIFSY', submittedAt: new Date('2026-12-02T00:00:00Z'),
-          createdAt: new Date('2026-12-02T00:00:00Z'), userId: 'u-isr', submitterManagerChain: [], user: { name: 'Ishaan' } },
+          createdAt: new Date('2026-12-02T00:00:00Z'), userId: 'u-isr', submitterManagerChain: [], user: { name: 'Ishaan' },
+          outletId: 'o1', outlet: { name: 'Store One', outletCode: 'OC1' } },
       ]);
       const res = await service.getOne(gifsy, 's-old');
       expect((res.submission as Record<string, unknown>).outletPendingKyc).toEqual({
         kycId: 's-new', status: 'PENDING_GIFSY', submittedAt: '2026-12-02T00:00:00.000Z',
-        submittedByName: 'Ishaan', awaitingName: null, awaitingRole: 'Gifsy KYC team',
+        submittedByName: 'Ishaan', awaitingName: null, awaitingRole: 'Gifsy KYC team', filedViaOutlet: null,
       });
       const where = mockPrisma.kycSubmission.findMany.mock.calls[0][0].where;
-      expect(where).toMatchObject({ partnerId: { in: ['cp1'] }, id: { not: 's-old' }, user: { clientId: 'deoleo' } });
+      expect(where).toMatchObject({ partnerId: { in: ['cp1'] }, id: { not: 's-old' } });
+      expect(where.user).toBeUndefined(); // I2: same predicate as the create() guard
+    });
+
+    it('I3: an outlet-owner (partner) login gets the fact + a generic role — no staff names, no link, no hierarchy read', async () => {
+      mockPrisma.kycSubmission.findFirst.mockResolvedValueOnce({
+        id: 's-old', userId: 'user1', partnerId: 'cp1', outletId: 'o1', status: 'REJECTED',
+        partner: { id: 'cp1', clientId: 'deoleo', outlets: [] }, documents: [], statusHistory: [],
+      });
+      mockPrisma.kycSubmission.findMany.mockResolvedValueOnce([
+        { id: 's-new', partnerId: 'cp1', status: 'PENDING_SO_APPROVAL', submittedAt: new Date('2026-12-02T00:00:00Z'),
+          createdAt: new Date('2026-12-02T00:00:00Z'), userId: 'u-isr', submitterManagerChain: [], user: { name: 'Ishaan' },
+          outletId: 'o1', outlet: { name: 'Store One', outletCode: 'OC1' } },
+      ]);
+      const salesUserReads = mockPrisma.salesUser.findMany.mock.calls.length;
+      const res = await service.getOne(partner, 's-old');
+      expect((res.submission as Record<string, unknown>).outletPendingKyc).toEqual({
+        kycId: '', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-02T00:00:00.000Z',
+        submittedByName: null, awaitingName: null, awaitingRole: 'SO', filedViaOutlet: null,
+      });
+      expect(mockPrisma.salesUser.findMany.mock.calls.length).toBe(salesUserReads); // approver never resolved
     });
 
     it('outletPendingKyc: absent (key not present) when the viewed submission is itself in flight', async () => {

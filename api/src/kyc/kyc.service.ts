@@ -50,7 +50,7 @@ import { sniffFileType } from '../common/file-signature';
 import { ensureOutletAccount } from '../common/reward-account.helper';
 import { isActivePhoneConflict } from '../common/phone-conflict';
 import { isReKycPending, isKycInFlight, KYC_IN_FLIGHT_STATUSES } from '../common/kyc-rekyc.helper';
-import { KYC_DUPLICATE_PENDING_MESSAGE, loadPendingKycs, type PendingKycInfo } from './kyc-pending.helper';
+import { kycDuplicatePendingMessage, loadPendingKycs, presentPendingKyc, type PendingKycInfo } from './kyc-pending.helper';
 import { isPartnerLoginRole } from '../partner/partner-display.helper';
 import {
   fastTrackFromHistory,
@@ -2129,12 +2129,14 @@ export class KycService {
         partnerId,
         status: { in: inFlightStatuses as never },
       },
-      select: { id: true },
+      select: { id: true, outletId: true, outlet: { select: { outletCode: true } } },
     });
     if (existing) {
-      // Names the OUTLET (not the rep). The sales outlets list's `pendingKyc` uses the same predicate, so the
-      // wizard refuses up-front; this stays the authoritative backstop (kyc-pending.helper.ts).
-      throw new BadRequestException(KYC_DUPLICATE_PENDING_MESSAGE);
+      // Names the OUTLET (not the rep) — or, when it was filed via ANOTHER outlet of the same owner, says so (N1).
+      // The sales outlets list's `pendingKyc` uses the same predicate, so the wizard refuses up-front; this stays the
+      // authoritative backstop (kyc-pending.helper.ts).
+      const via = existing.outletId && existing.outletId !== outletId ? existing.outlet?.outletCode ?? null : null;
+      throw new BadRequestException(kycDuplicatePendingMessage(via));
     }
 
     return tx.kycSubmission.create({
@@ -4562,29 +4564,34 @@ export class KycService {
     let outletPendingKyc: PendingKycInfo | null = null;
     const pendingClientId = submission.partner?.clientId ?? null;
     if (submission.partnerId && pendingClientId && !isKycInFlight(submission.status)) {
+      // I3: staff names only for staff (sales / admin / MIS). An outlet-owner login gets the fact + a generic role and
+      // no link — the approver is not even resolved for them (empty hierarchy → no name lookup).
+      const canSeeNames = this.canReadTenantWide(user.role) || user.role.startsWith('SALES');
       const found = await loadPendingKycs(this.prisma, {
         clientId: pendingClientId,
         partnerIds: [submission.partnerId],
         excludeSubmissionId: submission.id,
-        nodes: () => loadSalesHierarchy(this.prisma, pendingClientId),
-        multiLevel: () => this.isMultiLevelApproval(pendingClientId),
+        nodes: canSeeNames ? () => loadSalesHierarchy(this.prisma, pendingClientId) : [],
+        multiLevel: () => (canSeeNames ? this.isMultiLevelApproval(pendingClientId) : Promise.resolve(false)),
       });
       const p = found.get(submission.partnerId) ?? null;
       if (p) {
-        const pend = await this.prisma.kycSubmission.findFirst({
-          where: { id: p.kycId },
-          select: { userId: true, partnerId: true, outletId: true, submitterManagerChain: true },
-        });
         let canOpen = false;
-        if (pend) {
-          try {
-            await this.assertCanViewSubmission(user, pend.userId, pend.partnerId, pend.outletId, pend.submitterManagerChain ?? []);
-            canOpen = true;
-          } catch {
-            canOpen = false;
+        if (canSeeNames) {
+          const pend = await this.prisma.kycSubmission.findFirst({
+            where: { id: p.kycId },
+            select: { userId: true, partnerId: true, outletId: true, submitterManagerChain: true },
+          });
+          if (pend) {
+            try {
+              await this.assertCanViewSubmission(user, pend.userId, pend.partnerId, pend.outletId, pend.submitterManagerChain ?? []);
+              canOpen = true;
+            } catch {
+              canOpen = false;
+            }
           }
         }
-        outletPendingKyc = canOpen ? p : { ...p, kycId: '' };
+        outletPendingKyc = presentPendingKyc(p, { forOutletId: submission.outletId ?? null, canOpen, canSeeNames });
       }
     }
 
