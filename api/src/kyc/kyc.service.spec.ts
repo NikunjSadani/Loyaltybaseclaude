@@ -30,6 +30,7 @@ import { TenantService } from '../tenant/tenant.service';
 import { StorageService } from '../storage/storage.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { KYC_FIELD_KEYS } from './kyc-verification.helper';
+import { KYC_IN_FLIGHT_STATUSES } from '../common/kyc-rekyc.helper';
 import {
   canFirstApprove,
   nextStatusAfterFirstApprove,
@@ -1584,9 +1585,14 @@ describe('KycService', () => {
           // new bank account on a re-KYC → a new cheque must ride along (money path), so the dup guard is reached
           documents: [{ type: 'CANCELLED_CHEQUE', fileKey: 'kyc/deoleo/2026-12/new-cheque.pdf' }],
         } as never),
-      ).rejects.toBeInstanceOf(BadRequestException);
-      // The dup guard keys on the resolved OUTLET partner, not the rep.
-      expect(mockTx.kycSubmission.findFirst.mock.calls[0][0].where.partnerId).toBe('cp-existing');
+      ).rejects.toThrow(
+        "This outlet already has a KYC waiting for approval — it can't be submitted again until that's decided.",
+      );
+      // The dup guard keys on the resolved OUTLET partner, not the rep — over the SHARED in-flight set
+      // (the same one the sales outlets list's `pendingKyc` reads).
+      const where = mockTx.kycSubmission.findFirst.mock.calls[0][0].where;
+      expect(where.partnerId).toBe('cp-existing');
+      expect([...where.status.in].sort()).toEqual([...KYC_IN_FLIGHT_STATUSES].sort());
     });
 
     it('creates owner User + ChannelPartner for a partner-less outlet, links it, files under the rep', async () => {
@@ -4730,6 +4736,35 @@ describe('KycService', () => {
   });
 
   describe('getOne', () => {
+    it('outletPendingKyc: an OLD rejected submission whose outlet now has a newer KYC waiting → surfaced (no Edit & Resubmit)', async () => {
+      mockPrisma.kycSubmission.findFirst
+        .mockResolvedValueOnce({
+          id: 's-old', userId: 'admin1', partnerId: 'cp1', outletId: 'o1', status: 'REJECTED',
+          partner: { id: 'cp1', clientId: 'deoleo', outlets: [] }, documents: [], statusHistory: [],
+        })
+        .mockResolvedValueOnce({ userId: 'u-isr', partnerId: 'cp1', outletId: 'o1', submitterManagerChain: [] });
+      mockPrisma.kycSubmission.findMany.mockResolvedValueOnce([
+        { id: 's-new', partnerId: 'cp1', status: 'PENDING_GIFSY', submittedAt: new Date('2026-12-02T00:00:00Z'),
+          createdAt: new Date('2026-12-02T00:00:00Z'), userId: 'u-isr', submitterManagerChain: [], user: { name: 'Ishaan' } },
+      ]);
+      const res = await service.getOne(gifsy, 's-old');
+      expect((res.submission as Record<string, unknown>).outletPendingKyc).toEqual({
+        kycId: 's-new', status: 'PENDING_GIFSY', submittedAt: '2026-12-02T00:00:00.000Z',
+        submittedByName: 'Ishaan', awaitingName: null, awaitingRole: 'Gifsy KYC team',
+      });
+      const where = mockPrisma.kycSubmission.findMany.mock.calls[0][0].where;
+      expect(where).toMatchObject({ partnerId: { in: ['cp1'] }, id: { not: 's-old' }, user: { clientId: 'deoleo' } });
+    });
+
+    it('outletPendingKyc: absent (key not present) when the viewed submission is itself in flight', async () => {
+      mockPrisma.kycSubmission.findFirst.mockResolvedValueOnce({
+        id: 's1', userId: 'admin1', partnerId: 'cp1', status: 'PENDING_GIFSY',
+        partner: { id: 'cp1', clientId: 'deoleo', outlets: [] }, documents: [], statusHistory: [],
+      });
+      const res = await service.getOne(gifsy, 's1');
+      expect(res.submission).not.toHaveProperty('outletPendingKyc');
+    });
+
     it('throws NotFound when outside the tenant', async () => {
       mockPrisma.kycSubmission.findFirst.mockResolvedValue(null);
       await expect(service.getOne(partner, 's1')).rejects.toBeInstanceOf(NotFoundException);

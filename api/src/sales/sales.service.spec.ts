@@ -34,7 +34,8 @@ const mockPrisma = {
   channelPartner: { findUnique: jest.fn(), findFirst: jest.fn() },
   outlet: { findFirst: jest.fn(), findMany: jest.fn() },
   // Used by resolveGroupCarryForwardDocs (group GST-cert/cheque inheritability booleans).
-  kycSubmission: { findFirst: jest.fn() },
+  // findMany: the per-row `pendingKyc` read (kyc-pending.helper) — default none in flight.
+  kycSubmission: { findFirst: jest.fn(), findMany: jest.fn() },
   // Current-window APPROVED captures for the VISIBILITY pseudo-KPI (team-view).
   visibilityCapture: { findMany: jest.fn() },
   // Visibility Guide: /sales/me's `visibilityGuideEnabled` (REAL VisibilityGuideService over this mock; default = no row).
@@ -72,6 +73,7 @@ describe('SalesService', () => {
     mockTenant.resolveVisibilityCaptureMode.mockResolvedValue('PHOTO_APPROVAL');
     mockTenantSettings.getEffectiveSettings.mockResolvedValue({ visibilityConfig: VIS_CONFIG });
     mockPrisma.visibilityCapture.findMany.mockResolvedValue([]);
+    mockPrisma.kycSubmission.findMany.mockResolvedValue([]);
     mockPrisma.visibilityGuide.findUnique.mockResolvedValue(null);
     mockPrisma.visibilityGuideVersion.findMany.mockResolvedValue([]);
     mockPrisma.visibilityGuideCampaign.findMany.mockResolvedValue([]);
@@ -610,6 +612,74 @@ describe('SalesService', () => {
       // The approved count is read in the SAME outlet query (no extra round-trip).
       const partnerSelect = mockPrisma.salesUserAssignment.findMany.mock.calls[0][0].include.outlet.select.partner.select;
       expect(partnerSelect._count).toEqual({ select: { kycSubmissions: { where: { status: 'APPROVED' } } } });
+    });
+
+    it('pendingKyc: an outlet whose partner has a KYC WAITING FOR APPROVAL names the routed approver; others null', async () => {
+      // Hierarchy: caller (ASM) ← SO ← ISR (the submitter). Single-stage tenant → the SO (first active manager) approves.
+      const EDGES = [
+        { id: 'caller-su', reportingToId: null, userId: 'user-mgr', isActive: true, deletedAt: null },
+        { id: 'so', reportingToId: 'caller-su', userId: 'u-so', isActive: true, deletedAt: null },
+        { id: 'isr', reportingToId: 'so', userId: 'u-isr', isActive: true, deletedAt: null },
+      ];
+      mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'caller-su' });
+      mockPrisma.salesUser.findMany.mockImplementation((args: { where: { id?: { in: string[] } } }) =>
+        Promise.resolve(
+          args.where.id
+            ? [{ id: 'so', user: { name: 'Sunil SO', role: 'SALES_SO' }, hierarchyLevel: { name: 'Sales Officer' } }]
+            : EDGES,
+        ),
+      );
+      const row = (id: string, partner: unknown) => ({
+        outlet: { id, outletCode: id, name: id, city: 'C', district: 'D', state: 'S', outletType: { code: 'RETAIL' }, partner },
+      });
+      const p = (pid: string, status: string, kid: string) => ({
+        id: pid, wallets: [], _count: { kycSubmissions: 0 },
+        kycSubmissions: [{ id: kid, status, createdAt: new Date('2026-12-10T05:00:00Z'), outletId: null, userId: 'u-isr', submitterManagerChain: [] }],
+      });
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+        row('pending', p('cp-pending', 'PENDING_SO_APPROVAL', 'k-pending')),
+        row('gifsy', p('cp-gifsy', 'PENDING_GIFSY', 'k-gifsy')),
+        row('rejected', p('cp-rejected', 'REJECTED', 'k-rejected')),
+        row('approved', p('cp-approved', 'APPROVED', 'k-approved')),
+        row('no-partner', null),
+      ]);
+      mockPrisma.kycSubmission.findMany.mockResolvedValue([
+        { id: 'k-pending', partnerId: 'cp-pending', status: 'PENDING_SO_APPROVAL', submittedAt: new Date('2026-12-10T05:00:00Z'),
+          createdAt: new Date('2026-12-10T05:00:00Z'), userId: 'u-isr', submitterManagerChain: [], user: { name: 'Ishaan ISR' } },
+        { id: 'k-gifsy', partnerId: 'cp-gifsy', status: 'PENDING_GIFSY', submittedAt: null,
+          createdAt: new Date('2026-12-11T05:00:00Z'), userId: 'u-isr', submitterManagerChain: [], user: { name: 'Ishaan ISR' } },
+      ]);
+      const res = await service.getMyOutlets(caller);
+      const pk = Object.fromEntries(res.outlets.map((o: { id: string; pendingKyc: unknown }) => [o.id, o.pendingKyc]));
+      expect(pk.pending).toEqual({
+        kycId: 'k-pending', status: 'PENDING_SO_APPROVAL', submittedAt: '2026-12-10T05:00:00.000Z',
+        submittedByName: 'Ishaan ISR', awaitingName: 'Sunil SO', awaitingRole: 'Sales Officer',
+      });
+      expect(pk.gifsy).toMatchObject({ kycId: 'k-gifsy', status: 'PENDING_GIFSY', awaitingName: null, awaitingRole: 'Gifsy KYC team' });
+      // Re-entry / approved / un-enrolled outlets are unaffected.
+      expect(pk.rejected).toBeNull();
+      expect(pk.approved).toBeNull();
+      expect(pk['no-partner']).toBeNull();
+      // The SAME predicate as KycService.create's duplicate guard, tenant-scoped.
+      const where = mockPrisma.kycSubmission.findMany.mock.calls[0][0].where;
+      expect(where.status.in).toEqual(['SUBMITTED', 'UNDER_REVIEW', 'PENDING_SO_APPROVAL', 'PENDING_ASM_APPROVAL', 'PENDING_RSM_APPROVAL', 'PENDING_GIFSY']);
+      expect(where.user).toEqual({ clientId: 'deoleo' });
+      expect([...where.partnerId.in].sort()).toEqual(['cp-approved', 'cp-gifsy', 'cp-pending', 'cp-rejected']);
+    });
+
+    it('pendingKyc read failure never fails the list — enrolled rows are marked pendingKycUnavailable (loud)', async () => {
+      mockPrisma.salesUser.findFirst.mockResolvedValue({ id: 'caller-su' });
+      mockPrisma.salesUser.findMany.mockResolvedValue([{ id: 'caller-su', reportingToId: null }]);
+      mockPrisma.salesUserAssignment.findMany.mockResolvedValue([
+        { outlet: { id: 'o1', outletCode: 'o1', name: 'o1', city: 'C', district: 'D', state: 'S', outletType: { code: 'RETAIL' },
+          partner: { id: 'cp1', wallets: [], _count: { kycSubmissions: 0 }, kycSubmissions: [] } } },
+        { outlet: { id: 'o2', outletCode: 'o2', name: 'o2', city: 'C', district: 'D', state: 'S', outletType: { code: 'RETAIL' }, partner: null } },
+      ]);
+      mockPrisma.kycSubmission.findMany.mockRejectedValue(new Error('db down'));
+      const res = await service.getMyOutlets(caller);
+      const byId = Object.fromEntries(res.outlets.map((o: { id: string }) => [o.id, o]));
+      expect(byId.o1).toMatchObject({ pendingKyc: null, pendingKycUnavailable: true });
+      expect(byId.o2.pendingKycUnavailable).toBeUndefined();
     });
 
     it('scopes to the caller + downline and INCLUDES partner-less (un-KYC\'d) outlets as NOT_STARTED so the rep can enrol them', async () => {
