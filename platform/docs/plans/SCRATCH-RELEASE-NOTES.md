@@ -147,7 +147,7 @@ Scratch tables on production are empty or near-empty, so the index builds are in
    - **Added 2026-12-16 (owner):** turn on "Outlet name is free text (no character rules)" (outlet names: any characters, up to 100; line breaks removed).
    - Get the OTP and SMS template IDs from Pladis (staging still uses placeholders).
 7. **Added 2026-12-17 (owner):** on the real campaign, set **Measure outlets by = Sales value (₹)** in Setup **BEFORE creating any cards** — it locks once the campaign has cards (§8). Settle with Pladis first: value incl. or excl. GST; invoice value vs MRP; whole rupees vs paise; the ₹ minimum per club and card counts per band; denomination mix per club.
-8. **Added 2026-12-18 (owner):** on the real campaign's Templates page set **Payout promise text** = "Your prize will be paid to your UPI within 7 days of approval." (shown to the outlet after scratching; per-campaign setting, no code). Already set on staging PLUAT1 + INRTST.
+8. **Added 2026-12-18 (owner):** on the real campaign's Templates page set **Payout promise text** = "Your prize will be paid to your UPI within 7 working days of approval." (matches the WhatsApp "approved" template; shown to the outlet after scratching; per-campaign setting, no code). Already set on staging PLUAT1 + INRTST.
 
 ### 2.8 Evidence that it is ready
 
