@@ -40,13 +40,13 @@ describe('measureOf', () => {
 describe('labels', () => {
   it('CASES vs VALUE_INR words', () => {
     expect(measureFieldLabel('CASES')).toBe('Cumulative cases');
-    expect(measureFieldLabel('VALUE_INR')).toBe('Total purchase value so far (₹)');
+    expect(measureFieldLabel('VALUE_INR')).toBe('Total sales value so far (₹)');
     expect(measureNoun('CASES')).toBe('cases');
-    expect(measureNoun('VALUE_INR')).toBe('purchase value');
+    expect(measureNoun('VALUE_INR')).toBe('sales value');
     expect(measureColumn('CASES')).toBe('Cases');
-    expect(measureColumn('VALUE_INR')).toBe('Purchase value (₹)');
+    expect(measureColumn('VALUE_INR')).toBe('Sales value (₹)');
     expect(measureMinLabel('CASES')).toBe('Minimum cases');
-    expect(measureMinLabel('VALUE_INR')).toBe('Minimum purchase value (₹)');
+    expect(measureMinLabel('VALUE_INR')).toBe('Minimum sales value (₹)');
   });
 });
 
@@ -101,7 +101,7 @@ describe('measureProblem', () => {
   it('VALUE_INR: badly grouped / spaced / junk values get the server\'s own words', () => {
     for (const v of ['1500,50', '1,0000', '150 00', '15000.123', 'fifteen', '₹', 'Rs.', ',000', '1,00,00'])
       expect(measureProblem(v, 'VALUE_INR')).toBe(VALUE_FORMAT_MESSAGE);
-    expect(measureProblem('', 'VALUE_INR')).toMatch(/total purchase value/);
+    expect(measureProblem('', 'VALUE_INR')).toMatch(/total sales value/);
     expect(measureProblem('0', 'VALUE_INR')).toBe(VALUE_ZERO_MESSAGE);
     expect(measureProblem('100000000', 'VALUE_INR')).toBe(VALUE_TOO_LARGE_MESSAGE); // 9 integer digits
   });
@@ -121,8 +121,8 @@ describe('parseRupees / measureInputCents / thresholds', () => {
     expect(measureInputCents(' 14.5 ', 'CASES')).toBe(1450);
   });
   it('threshold: empty refused (never sent as 0), ₹0 allowed, bad grouping refused', () => {
-    expect(rupeeThresholdProblem('')).toMatch(/Enter the minimum purchase value/);
-    expect(rupeeThresholdProblem('  ')).toMatch(/Enter the minimum purchase value/);
+    expect(rupeeThresholdProblem('')).toMatch(/Enter the minimum sales value/);
+    expect(rupeeThresholdProblem('  ')).toMatch(/Enter the minimum sales value/);
     expect(rupeeThresholdProblem('0')).toBeNull();
     expect(rupeeThresholdProblem('₹ 1,00,000')).toBeNull();
     expect(rupeeThresholdProblem('1500,50')).toBe(VALUE_FORMAT_MESSAGE);
@@ -152,14 +152,14 @@ describe('transactions Excel follows the measure', () => {
     const cases = exportSheetRows([txRow()])[0];
     const value = exportSheetRows([txRow()], false, 'VALUE_INR')[0];
     expect(cases).toHaveProperty('Cases before');
-    expect(cases).not.toHaveProperty('Purchase value before (₹)');
+    expect(cases).not.toHaveProperty('Sales value before (₹)');
     // CASES cells exactly as the server sent them; ₹ cells are real numbers (sortable / summable in Excel).
     expect(cases['Cases before']).toBe('30000');
     expect(cases['Cases after']).toBe('145000.5');
-    expect(value).toHaveProperty('Purchase value before (₹)', 30000);
-    expect(value).toHaveProperty('Purchase value after (₹)', 145000.5);
+    expect(value).toHaveProperty('Sales value before (₹)', 30000);
+    expect(value).toHaveProperty('Sales value after (₹)', 145000.5);
     expect(value).not.toHaveProperty('Cases before');
     // Same column position as the CASES file.
-    expect(Object.keys(value).indexOf('Purchase value before (₹)')).toBe(Object.keys(cases).indexOf('Cases before'));
+    expect(Object.keys(value).indexOf('Sales value before (₹)')).toBe(Object.keys(cases).indexOf('Cases before'));
   });
 });

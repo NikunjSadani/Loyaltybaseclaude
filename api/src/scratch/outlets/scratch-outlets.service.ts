@@ -847,7 +847,7 @@ export class ScratchOutletsService {
       total,
       page,
       pageSize,
-      /** How `cumulativeCases` reads (scratch/measure.ts): CASES = cases; VALUE_INR = total purchase value in ₹. */
+      /** How `cumulativeCases` reads (scratch/measure.ts): CASES = cases; VALUE_INR = total sales value in ₹. */
       measure: measureOf(campaign.settings),
       ...(mapping ? { mappingEnabled: true } : {}),
       rows: rows.map((r) => ({

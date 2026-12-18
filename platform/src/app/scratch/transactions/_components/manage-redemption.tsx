@@ -432,12 +432,12 @@ const MOBILE_RE = /^\d{10}$/;
 
 function EditForm({ data, campaignId, redemptionId, requestId, busy, setBusy, onClose, onFinished, onUnknown }: Parameters<typeof Body>[0]) {
   const r = data.redemption;
-  // Purchase-value campaigns (owner 2026-12-17) say "purchase value" where CASES campaigns say "cases".
+  // Sales-value campaigns (owner 2026-12-17) say "sales value" where CASES campaigns say "cases".
   const valueMode = measureOf(data) === 'VALUE_INR';
   const fixLine = valueMode
-    ? 'Purchase value cannot be edited. To fix the purchase value, delete this redemption and redo it.'
+    ? 'Sales value cannot be edited. To fix the sales value, delete this redemption and redo it.'
     : 'Cases cannot be edited. To fix cases, delete this redemption and redo it.';
-  const fixHint = valueMode ? 'To fix the purchase value, delete this redemption and redo it.' : 'To fix cases, delete this redemption and redo it.';
+  const fixHint = valueMode ? 'To fix the sales value, delete this redemption and redo it.' : 'To fix cases, delete this redemption and redo it.';
   const [mobile, setMobile] = useState(r.mobile);
   const [choice, setChoice] = useState<OutletChoice>('keep');
   const [q, setQ] = useState('');

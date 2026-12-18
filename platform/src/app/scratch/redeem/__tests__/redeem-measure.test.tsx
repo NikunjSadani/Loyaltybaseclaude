@@ -1,7 +1,7 @@
 /// <reference types="vitest/globals" />
 /**
  * /scratch/redeem — the campaign's measure (owner 2026-12-17, Pladis): a VALUE_INR campaign asks for the outlet's
- * total purchase value in ₹ (label, placeholder, help, "Last recorded: ₹30,000", formatted quote) and sends the typed
+ * total sales value in ₹ (label, placeholder, help, "Last recorded: ₹30,000", formatted quote) and sends the typed
  * value as the rep typed it (trimmed — the server parses it), flagging what the server would refuse with the server's own
  * words; a CASES campaign (or no `measure`) looks exactly as before.
  * Run: npx vitest run src/app/scratch/redeem/__tests__/redeem-measure.test.tsx
@@ -70,35 +70,35 @@ async function pickRavi() {
   await screen.findByText(/Registered mobile 9876543210 — the OTP must go to that number/);
 }
 
-describe('/scratch/redeem — purchase value (₹) campaign', () => {
+describe('/scratch/redeem — sales value (₹) campaign', () => {
   beforeEach(() => api.campaigns.mockResolvedValue({ ok: true, data: { campaigns: [VALUE_CAMPAIGN] } }));
 
-  it('asks for the total purchase value in ₹ (label, heading, placeholder, decimal keypad) — never "cases"', async () => {
+  it('asks for the total sales value in ₹ (label, heading, placeholder, decimal keypad) — never "cases"', async () => {
     render(<ScratchRedeemPage />);
-    const input = await screen.findByLabelText('Total purchase value so far (₹)');
+    const input = await screen.findByLabelText('Total sales value so far (₹)');
     expect(input).toHaveAttribute('inputmode', 'decimal');
     expect(input).toHaveAttribute('placeholder', 'e.g. 15000');
     expect(screen.getByTestId('cases-help')).not.toHaveTextContent(/Commas/i);
-    expect(screen.getByText('3. Purchase value')).toBeInTheDocument();
+    expect(screen.getByText('3. Sales value')).toBeInTheDocument();
     expect(screen.queryByLabelText(/Cumulative cases sold/)).toBeNull();
-    expect(screen.getByTestId('cases-help')).toHaveTextContent(/total purchase value in rupees/);
+    expect(screen.getByTestId('cases-help')).toHaveTextContent("Enter this outlet's total sales value in this campaign so far, in rupees, e.g. 15000. The cards are worked out once the outlet and mobile are filled.");
     expect(screen.getByTestId('cases-help')).not.toHaveTextContent(/cases/);
   });
 
   it('shows the previous value as "Last recorded: ₹30,000"; a typed "₹ 1,45,000.50" is sent as typed; the quote reads in ₹', async () => {
     await pickRavi();
     expect(screen.getByText(/Last recorded: ₹30,000/)).toBeInTheDocument();
-    expect(screen.getByTestId('cases-help')).toHaveTextContent(/last recorded ₹30,000, the new total must be more/);
-    fireEvent.change(screen.getByLabelText('Total purchase value so far (₹)'), { target: { value: '₹ 1,45,000.50' } });
+    expect(screen.getByTestId('cases-help')).toHaveTextContent(/e\.g\. 15000\. Last recorded ₹30,000, the new total must be more\. The cards/);
+    fireEvent.change(screen.getByLabelText('Total sales value so far (₹)'), { target: { value: '₹ 1,45,000.50' } });
     fireEvent.click(screen.getByRole('button', { name: 'Check cards' }));
     await screen.findByTestId('quote-cards');
     expect(api.quote).toHaveBeenCalledWith('c1', expect.objectContaining({ cumulativeCases: '₹ 1,45,000.50' }));
-    expect(screen.getByTestId('quote-detail')).toHaveTextContent('purchase value ₹30,000 → ₹1,45,000.50');
+    expect(screen.getByTestId('quote-detail')).toHaveTextContent('sales value ₹30,000 → ₹1,45,000.50');
   });
 
   it('a value not above the last recorded total is refused in ₹ words on Submit', async () => {
     await pickRavi();
-    fireEvent.change(screen.getByLabelText('Total purchase value so far (₹)'), { target: { value: '20,000' } });
+    fireEvent.change(screen.getByLabelText('Total sales value so far (₹)'), { target: { value: '20,000' } });
     fireEvent.click(screen.getByRole('button', { name: /Submit and send the link/ }));
     expect(await screen.findByText(/Must be more than ₹30,000 — the outlet's total so far\./)).toBeInTheDocument();
     expect(api.redeem).not.toHaveBeenCalled();
@@ -106,12 +106,12 @@ describe('/scratch/redeem — purchase value (₹) campaign', () => {
 
   it('badly grouped values are flagged at once in the server\'s words — never sent', async () => {
     await pickRavi();
-    const box = screen.getByLabelText('Total purchase value so far (₹)');
+    const box = screen.getByLabelText('Total sales value so far (₹)');
     for (const bad of ['1500,50', '1,0000', '150 00']) {
       fireEvent.change(box, { target: { value: bad } });
       fireEvent.blur(box);
       expect(await screen.findByTestId('redeem-cases-error')).toHaveTextContent(
-        'Enter the total purchase value in rupees (up to 2 decimals), e.g. 15,000.',
+        'Enter the total sales value in rupees (up to 2 decimals), e.g. 15000.',
       );
       expect(screen.getByRole('button', { name: 'Check cards' })).toBeDisabled();
     }
@@ -123,7 +123,7 @@ describe('/scratch/redeem — purchase value (₹) campaign', () => {
 
   it('"1,00,000", "100,000" and "Rs. 15000" pass; above-total is compared in paise ("1,00,000" > ₹30,000)', async () => {
     await pickRavi();
-    const box = screen.getByLabelText('Total purchase value so far (₹)');
+    const box = screen.getByLabelText('Total sales value so far (₹)');
     for (const good of ['100,000', 'Rs. 45000', '1,00,000']) {
       fireEvent.change(box, { target: { value: good } });
       fireEvent.blur(box);
@@ -136,7 +136,7 @@ describe('/scratch/redeem — purchase value (₹) campaign', () => {
 
   it('a value below the total typed with grouping ("20,000" vs ₹30,000) is not auto-checked', async () => {
     await pickRavi();
-    fireEvent.change(screen.getByLabelText('Total purchase value so far (₹)'), { target: { value: '₹ 20,000' } });
+    fireEvent.change(screen.getByLabelText('Total sales value so far (₹)'), { target: { value: '₹ 20,000' } });
     await new Promise((r) => setTimeout(r, 1200));
     expect(api.quote).not.toHaveBeenCalled();
   });

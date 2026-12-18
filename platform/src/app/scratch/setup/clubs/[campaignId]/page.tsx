@@ -159,7 +159,7 @@ function ClubEditor({ club, measure, onDone }: { club: ScratchClub; measure: Scr
         </CardTitle>
         <CardDescription>
           {measure === 'VALUE_INR'
-            ? `Outlets with a purchase value of at least ${measureAmount(club.minCases, measure)} (up to the next club) belong here.`
+            ? `Outlets with a sales value of at least ${measureAmount(club.minCases, measure)} (up to the next club) belong here.`
             : `Outlets with at least ${club.minCases} cases (up to the next club) belong here.`}
         </CardDescription>
       </CardHeader>
@@ -190,7 +190,7 @@ function ClubEditor({ club, measure, onDone }: { club: ScratchClub; measure: Scr
         <table className="w-full text-sm" aria-label={`Bands of ${club.name}`}>
           <thead>
             <tr className="text-left text-gray-500">
-              <th className="py-1 font-medium">{measure === 'VALUE_INR' ? 'From purchase value (₹)' : 'From cases'}</th>
+              <th className="py-1 font-medium">{measure === 'VALUE_INR' ? 'From sales value (₹)' : 'From cases'}</th>
               <th className="py-1 font-medium">Cards in total</th>
               <th className="py-1" />
             </tr>
@@ -202,7 +202,7 @@ function ClubEditor({ club, measure, onDone }: { club: ScratchClub; measure: Scr
               return (
                 <tr key={b.id}>
                   <td className="py-1 pr-2">
-                    <Input aria-label={measure === 'VALUE_INR' ? 'From purchase value (₹)' : 'From cases'} {...thresholdInput(measure)} value={e.minCases} onChange={(ev) => { set({ minCases: ev.target.value }); dropErr(b.id); }} error={fieldErr[b.id]} aria-invalid={fieldErr[b.id] ? true : undefined} />
+                    <Input aria-label={measure === 'VALUE_INR' ? 'From sales value (₹)' : 'From cases'} {...thresholdInput(measure)} value={e.minCases} onChange={(ev) => { set({ minCases: ev.target.value }); dropErr(b.id); }} error={fieldErr[b.id]} aria-invalid={fieldErr[b.id] ? true : undefined} />
                   </td>
                   <td className="py-1 pr-2">
                     <Input aria-label="Cards" type="number" min={1} max={6} value={e.cards} onChange={(ev) => set({ cards: ev.target.value })} />
@@ -236,7 +236,7 @@ function ClubEditor({ club, measure, onDone }: { club: ScratchClub; measure: Scr
             <tr>
               <td className="py-1 pr-2">
                 <Input
-                  aria-label={measure === 'VALUE_INR' ? 'New band from purchase value (₹)' : 'New band from cases'}
+                  aria-label={measure === 'VALUE_INR' ? 'New band from sales value (₹)' : 'New band from cases'}
                   {...thresholdInput(measure)}
                   value={newBand.minCases} onChange={(e) => { setNewBand({ ...newBand, minCases: e.target.value }); dropErr('new'); }}
                   error={fieldErr.new} aria-invalid={fieldErr.new ? true : undefined} />
@@ -389,7 +389,7 @@ export default function ScratchClubsPage() {
       <h1 className="text-xl font-semibold text-gray-900">Clubs &amp; bands{detail ? ` — ${detail.campaign.name}` : ''}</h1>
       {detail && measure === 'VALUE_INR' && (
         <p className="text-sm text-gray-600" data-testid="clubs-measure-note">
-          This campaign measures outlets by their total purchase value in rupees — every minimum below is in ₹.
+          This campaign measures outlets by their total sales value in rupees — every minimum below is in ₹.
         </p>
       )}
       <ProblemList title={detail ? "Couldn't refresh this campaign — the figures below may be out of date" : "Couldn't load this campaign"} problems={loadError} />

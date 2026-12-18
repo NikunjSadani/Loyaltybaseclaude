@@ -406,14 +406,14 @@ While the change is being saved, the dialog cannot be closed (Escape or Close sh
 
 ---
 
-## 14E. Gifsy — measure outlets by purchase value (₹) instead of cases — added 2026-12-17
+## 14E. Gifsy — measure outlets by sales value (₹) instead of cases — added 2026-12-17
 
 **Who:** Gifsy admin (setup), then a sales rep, head office and MIS. **Not yet on staging** — run this once it is pushed.
 
-**What it is:** a per-campaign setting **"Measure outlets by: Cases / Purchase value (₹)"**. In ₹ mode the clubs,
-bands and cap use the outlet's total purchase value in rupees instead of total cases. The rules are the same.
+**What it is:** a per-campaign setting **"Measure outlets by: Cases / Sales value (₹)"**. In ₹ mode the clubs,
+bands and cap use the outlet's total sales value in rupees instead of total cases. The rules are the same.
 
-1. **Set it** — on a **fresh** campaign (no cards yet), Setup → **Measure outlets by** → **Purchase value (₹)** → save.
+1. **Set it** — on a **fresh** campaign (no cards yet), Setup → **Measure outlets by** → **Sales value (₹)** → save.
 2. **Thresholds in ₹** — set club minimums and bands in rupees (e.g. Silver ₹10,000; Gold ₹50,000). The screen shows
    ₹ labels and help text; values show as ₹1,00,000 (Indian grouping).
 3. **Create and allocate cards** as usual (§2).

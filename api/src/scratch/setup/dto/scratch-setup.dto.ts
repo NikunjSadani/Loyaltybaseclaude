@@ -25,7 +25,7 @@ import { SCRATCH_MEASURES, type ScratchMeasure } from '../../measure';
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
-const MEASURE_MESSAGE = 'Measure must be CASES (cumulative cases) or VALUE_INR (total purchase value in rupees).';
+const MEASURE_MESSAGE = 'Measure must be CASES (cumulative cases) or VALUE_INR (total sales value in rupees).';
 
 /**
  * A club / band threshold. The DTO can't know the campaign's measure, so it only refuses what EVERY measure refuses,

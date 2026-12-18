@@ -1,7 +1,7 @@
 /// <reference types="vitest/globals" />
 /**
  * Scratch setup — "Measure outlets by" (owner 2026-12-17, Pladis).
- * SM1 create: Cases is the default; choosing Purchase value (₹) sends measure VALUE_INR
+ * SM1 create: Cases is the default; choosing Sales value (₹) sends measure VALUE_INR
  * SM2 edit: an unchanged measure is not sent; a change is
  * SM3 locked (cards exist): both choices disabled with the reason
  * SM4 a 409 from the server (cards exist) is shown in the server's words
@@ -75,13 +75,13 @@ const fillCreate = () => {
 };
 
 describe('campaign form — Measure outlets by', () => {
-  it('SM1 create: Cases is the default; choosing Purchase value (₹) sends VALUE_INR', () => {
+  it('SM1 create: Cases is the default; choosing Sales value (₹) sends VALUE_INR', () => {
     const onSubmit = vi.fn<(i: CampaignInput) => void>();
     render(<CampaignForm submitLabel="Create" busy={false} onSubmit={onSubmit} />);
     expect(screen.getByRole('radio', { name: 'Cases' })).toBeChecked();
-    expect(screen.getByRole('radio', { name: 'Purchase value (₹)' })).not.toBeChecked();
+    expect(screen.getByRole('radio', { name: 'Sales value (₹)' })).not.toBeChecked();
     fillCreate();
-    fireEvent.click(screen.getByRole('radio', { name: 'Purchase value (₹)' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'Sales value (₹)' }));
     expect(screen.getByText(/club minimums and bands are in ₹/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Create' }));
     expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ measure: 'VALUE_INR' }));
@@ -98,12 +98,12 @@ describe('campaign form — Measure outlets by', () => {
   it('SM2 edit: an unchanged measure is not sent; a change is', () => {
     const onSubmit = vi.fn<(i: CampaignInput) => void>();
     const { unmount } = render(<CampaignForm initial={{ ...campaign, measure: 'VALUE_INR' }} submitLabel="Save" busy={false} onSubmit={onSubmit} />);
-    expect(screen.getByRole('radio', { name: 'Purchase value (₹)' })).toBeChecked();
+    expect(screen.getByRole('radio', { name: 'Sales value (₹)' })).toBeChecked();
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     expect(onSubmit.mock.calls[0][0]).not.toHaveProperty('measure');
     unmount();
     render(<CampaignForm initial={campaign} submitLabel="Save" busy={false} onSubmit={onSubmit} />);
-    fireEvent.click(screen.getByRole('radio', { name: 'Purchase value (₹)' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'Sales value (₹)' }));
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     expect(onSubmit.mock.calls[1][0]).toHaveProperty('measure', 'VALUE_INR');
   });
@@ -111,7 +111,7 @@ describe('campaign form — Measure outlets by', () => {
   it('SM3 locked: both choices disabled with the reason', () => {
     render(<CampaignForm initial={campaign} cardsExist measureLocked submitLabel="Save" busy={false} onSubmit={vi.fn()} />);
     expect(screen.getByRole('radio', { name: 'Cases' })).toBeDisabled();
-    expect(screen.getByRole('radio', { name: 'Purchase value (₹)' })).toBeDisabled();
+    expect(screen.getByRole('radio', { name: 'Sales value (₹)' })).toBeDisabled();
     expect(screen.getByText(/Locked — cards exist in this campaign, so the measure can no longer change\./)).toBeInTheDocument();
   });
 
@@ -129,7 +129,7 @@ describe('campaign form — Measure outlets by', () => {
         : undefined,
     );
     render(<CampaignDetailPage />);
-    fireEvent.click(await screen.findByRole('radio', { name: 'Purchase value (₹)' }));
+    fireEvent.click(await screen.findByRole('radio', { name: 'Sales value (₹)' }));
     fireEvent.click(screen.getByRole('button', { name: 'Save details' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Yes, change the measure and save' }));
     expect(await screen.findByText('The measure cannot change — cards already exist in this campaign.')).toBeInTheDocument();
@@ -143,7 +143,7 @@ describe('campaign form — changing the measure over existing clubs', () => {
     const onSubmit = vi.fn<(i: CampaignInput) => void>();
     render(<CampaignForm initial={campaign} clubCount={2} submitLabel="Save" busy={false} onSubmit={onSubmit} />);
     expect(screen.queryByTestId('measure-change-warning')).toBeNull();
-    fireEvent.click(screen.getByRole('radio', { name: 'Purchase value (₹)' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'Sales value (₹)' }));
     expect(screen.getByTestId('measure-change-warning')).toHaveTextContent(
       'The 2 existing clubs keep their minimum numbers, which will then be read as rupees — check every club and band minimum after saving.',
     );
@@ -164,7 +164,7 @@ describe('campaign form — changing the measure over existing clubs', () => {
     render(<CampaignForm initial={campaign} clubCount={0} submitLabel="Save" busy={false} onSubmit={onSubmit} />);
     expect(screen.getByRole('group', { name: 'Measure outlets by' })).toBeInTheDocument();
     expect(screen.queryByRole('radiogroup')).toBeNull();
-    fireEvent.click(screen.getByRole('radio', { name: 'Purchase value (₹)' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'Sales value (₹)' }));
     expect(screen.queryByTestId('measure-change-warning')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ measure: 'VALUE_INR' }));
@@ -183,8 +183,8 @@ describe('campaign form — changing the measure over existing clubs', () => {
         : undefined,
     );
     render(<CampaignDetailPage />);
-    fireEvent.click(await screen.findByRole('radio', { name: 'Purchase value (₹)' }));
-    expect(screen.getByRole('radio', { name: 'Purchase value (₹)' })).toBeChecked();
+    fireEvent.click(await screen.findByRole('radio', { name: 'Sales value (₹)' }));
+    expect(screen.getByRole('radio', { name: 'Sales value (₹)' })).toBeChecked();
     fireEvent.click(screen.getByRole('button', { name: 'Save details' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Yes, change the measure and save' }));
     expect(await screen.findByText('The measure cannot change — cards already exist in this campaign.')).toBeInTheDocument();
@@ -202,14 +202,14 @@ describe('clubs — thresholds follow the measure', () => {
     );
     routes.push((u, i) => (u === '/api/scratch/setup/clubs/k1/bands' && i?.method === 'POST' ? ok({ club: club(), warnings: [] }) : undefined));
     render(<ClubsPage />);
-    expect(await screen.findByLabelText('Minimum purchase value (₹)', { selector: '#m-k1' })).toHaveValue('1,00,000');
-    expect(screen.getAllByLabelText('From purchase value (₹)').map((e) => (e as HTMLInputElement).value)).toEqual(['1,00,000', '2,50,000.50']);
-    expect(screen.getByLabelText('Minimum purchase value (₹)', { selector: '#nc-min' })).toHaveAttribute('inputmode', 'decimal');
-    expect(screen.getByText(/Outlets with a purchase value of at least ₹1,00,000 \(up to the next club\) belong here\./)).toBeInTheDocument();
-    expect(screen.getByRole('columnheader', { name: 'From purchase value (₹)' })).toBeInTheDocument();
+    expect(await screen.findByLabelText('Minimum sales value (₹)', { selector: '#m-k1' })).toHaveValue('1,00,000');
+    expect(screen.getAllByLabelText('From sales value (₹)').map((e) => (e as HTMLInputElement).value)).toEqual(['1,00,000', '2,50,000.50']);
+    expect(screen.getByLabelText('Minimum sales value (₹)', { selector: '#nc-min' })).toHaveAttribute('inputmode', 'decimal');
+    expect(screen.getByText(/Outlets with a sales value of at least ₹1,00,000 \(up to the next club\) belong here\./)).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: 'From sales value (₹)' })).toBeInTheDocument();
     expect(screen.getByTestId('clubs-measure-note')).toBeInTheDocument();
     expect(screen.queryByText(/cases/i)).toBeNull();
-    fireEvent.change(screen.getByLabelText('New band from purchase value (₹)'), { target: { value: '₹ 3,00,000' } });
+    fireEvent.change(screen.getByLabelText('New band from sales value (₹)'), { target: { value: '₹ 3,00,000' } });
     fireEvent.change(screen.getByLabelText('New band cards'), { target: { value: '3' } });
     fireEvent.click(screen.getByRole('button', { name: /Add band/ }));
     await waitFor(() => expect(fetchMock.mock.calls.some(([u]) => u === '/api/scratch/setup/clubs/k1/bands')).toBe(true));
@@ -224,19 +224,19 @@ describe('clubs — thresholds follow the measure', () => {
       u === '/api/scratch/setup/campaigns/c1' && !i?.method ? ok(detail({ campaign: { ...campaign, measure: 'VALUE_INR' } })) : undefined,
     );
     render(<ClubsPage />);
-    const min = await screen.findByLabelText('Minimum purchase value (₹)', { selector: '#m-k1' });
+    const min = await screen.findByLabelText('Minimum sales value (₹)', { selector: '#m-k1' });
     fireEvent.change(min, { target: { value: '1500,50' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save club' }));
-    expect(await screen.findByText('Enter the total purchase value in rupees (up to 2 decimals), e.g. 15,000.')).toBeInTheDocument();
+    expect(await screen.findByText('Enter the total sales value in rupees (up to 2 decimals), e.g. 15000.')).toBeInTheDocument();
     expect(min).toHaveAttribute('aria-invalid', 'true');
     // A band emptied → refused, never sent as 0.
-    fireEvent.change(screen.getAllByLabelText('From purchase value (₹)')[0], { target: { value: '' } });
+    fireEvent.change(screen.getAllByLabelText('From sales value (₹)')[0], { target: { value: '' } });
     fireEvent.click(screen.getAllByRole('button', { name: 'Save' })[0]);
-    expect(await screen.findByText('Enter the minimum purchase value in rupees (₹0 is allowed).')).toBeInTheDocument();
+    expect(await screen.findByText('Enter the minimum sales value in rupees (₹0 is allowed).')).toBeInTheDocument();
     // New club with no minimum → refused (the browser's `required` is bypassed by a direct submit).
     fireEvent.change(screen.getByLabelText('Name', { selector: '#nc-name' }), { target: { value: 'Gold' } });
     fireEvent.submit(screen.getByRole('form', { name: 'Add a club' }));
-    expect(await screen.findAllByText('Enter the minimum purchase value in rupees (₹0 is allowed).')).toHaveLength(2);
+    expect(await screen.findAllByText('Enter the minimum sales value in rupees (₹0 is allowed).')).toHaveLength(2);
     expect(fetchMock.mock.calls.filter(([, i]) => (i as RequestInit | undefined)?.method).length).toBe(0);
   });
 
@@ -246,7 +246,7 @@ describe('clubs — thresholds follow the measure', () => {
     );
     routes.push((u, i) => (u === '/api/scratch/setup/clubs/k1' && i?.method === 'PATCH' ? ok({ club: club(), warnings: [] }) : undefined));
     render(<ClubsPage />);
-    const min = await screen.findByLabelText('Minimum purchase value (₹)', { selector: '#m-k1' });
+    const min = await screen.findByLabelText('Minimum sales value (₹)', { selector: '#m-k1' });
     fireEvent.change(min, { target: { value: ' 0 ' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save club' }));
     await waitFor(() => expect(fetchMock.mock.calls.some(([, i]) => (i as RequestInit | undefined)?.method === 'PATCH')).toBe(true));

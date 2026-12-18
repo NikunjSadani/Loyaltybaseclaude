@@ -3,7 +3,7 @@
  * Pure functions; cases are compared as integer hundredths (Decimal(10,2)) so 14.9 vs 15 never drifts.
  *
  * Every message follows the campaign's measure (scratch/measure.ts, optional `m`, default CASES — byte-identical to the
- * historical wording): VALUE_INR says "purchase value" and shows amounts as ₹ with en-IN grouping.
+ * historical wording): VALUE_INR says "sales value" and shows amounts as ₹ with en-IN grouping.
  */
 import { formatInr, parseRupees, VALUE_TOO_LARGE_MESSAGE, type ScratchMeasure } from '../measure';
 
@@ -27,9 +27,9 @@ const amt = (h: number, m: ScratchMeasure): string => (m === 'VALUE_INR' ? forma
 /** A threshold on its own: CASES "14.50" · VALUE_INR "₹1,00,000". */
 const num = (h: number, m: ScratchMeasure): string => (m === 'VALUE_INR' ? formatInr(h) : formatCases(h));
 
-/** "Club minimum cases" · "Club minimum purchase value" (and the band's). */
+/** "Club minimum cases" · "Club minimum sales value" (and the band's). */
 export function thresholdLabel(kind: 'club' | 'band', m: ScratchMeasure = 'CASES'): string {
-  const what = m === 'VALUE_INR' ? 'purchase value' : 'cases';
+  const what = m === 'VALUE_INR' ? 'sales value' : 'cases';
   return `${kind === 'club' ? 'Club' : 'Band'} minimum ${what}`;
 }
 
@@ -101,14 +101,14 @@ export interface BandInput {
 /** Validates a club's whole band list (after any add / change / remove). Returns every problem. */
 export function validateBands(club: { minCases: CasesLike; capPerOutlet: number }, bands: BandInput[], m: ScratchMeasure = 'CASES'): string[] {
   const errors: string[] = [];
-  if (bands.length === 0) return [m === 'VALUE_INR' ? 'A club needs at least one band (purchase value → cards).' : 'A club needs at least one band (cases → cards).'];
+  if (bands.length === 0) return [m === 'VALUE_INR' ? 'A club needs at least one band (sales value → cards).' : 'A club needs at least one band (cases → cards).'];
   const sorted = [...bands]
     .map((b) => ({ h: casesToHundredths(b.minCases), cards: b.cards }))
     .sort((a, b) => a.h - b.h);
   const clubMin = casesToHundredths(club.minCases);
   if (sorted[0].h !== clubMin) {
     errors.push(
-      `The first band must start at the club's minimum ${m === 'VALUE_INR' ? 'purchase value' : 'cases'} (${num(clubMin, m)}), not ${num(sorted[0].h, m)}.`,
+      `The first band must start at the club's minimum ${m === 'VALUE_INR' ? 'sales value' : 'cases'} (${num(clubMin, m)}), not ${num(sorted[0].h, m)}.`,
     );
   }
   for (let i = 0; i < sorted.length; i++) {
@@ -150,7 +150,7 @@ export function validateClubLadder(clubs: ClubLadderInput[], m: ScratchMeasure =
     if (seenOrder.has(c.sortOrder)) errors.push(`Two clubs share sort order ${c.sortOrder}.`);
     seenOrder.add(c.sortOrder);
     const h = casesToHundredths(c.minCases);
-    if (seenMin.has(h)) errors.push(`Two clubs start at the same minimum ${m === 'VALUE_INR' ? 'purchase value' : 'cases'} (${num(h, m)}).`);
+    if (seenMin.has(h)) errors.push(`Two clubs start at the same minimum ${m === 'VALUE_INR' ? 'sales value' : 'cases'} (${num(h, m)}).`);
     seenMin.add(h);
     if (c.capPerOutlet !== undefined && (!Number.isInteger(c.capPerOutlet) || c.capPerOutlet < CLUB_CAP_MIN || c.capPerOutlet > CLUB_CAP_MAX)) {
       errors.push(`Club "${name}" cap must be between ${CLUB_CAP_MIN} and ${CLUB_CAP_MAX} cards per outlet.`);
@@ -160,7 +160,7 @@ export function validateClubLadder(clubs: ClubLadderInput[], m: ScratchMeasure =
   for (let i = 1; i < byOrder.length; i++) {
     if (casesToHundredths(byOrder[i].minCases) <= casesToHundredths(byOrder[i - 1].minCases)) {
       errors.push(
-        `Club order must follow ${m === 'VALUE_INR' ? 'purchase value' : 'cases'}: "${byOrder[i].name}" (order ${byOrder[i].sortOrder}) must start above "${byOrder[i - 1].name}" (order ${byOrder[i - 1].sortOrder}).`,
+        `Club order must follow ${m === 'VALUE_INR' ? 'sales value' : 'cases'}: "${byOrder[i].name}" (order ${byOrder[i].sortOrder}) must start above "${byOrder[i - 1].name}" (order ${byOrder[i - 1].sortOrder}).`,
       );
       break;
     }

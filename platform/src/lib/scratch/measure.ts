@@ -2,7 +2,7 @@
  * Scratch cards — what a campaign measures an outlet by (owner-approved 2026-12-17, Pladis).
  *
  *   CASES      — the outlet's cumulative cases in the campaign (the original behaviour; the default).
- *   VALUE_INR  — the outlet's total purchase value so far, in rupees.
+ *   VALUE_INR  — the outlet's total sales value so far, in rupees.
  *
  * The maths (club, bands, cap) is the same either way; only the words and number formats change. The API keeps its
  * field names (`cumulativeCases`, `casesBefore`, `casesAfter`, `minCases`) — values are decimal strings in both modes.
@@ -20,30 +20,30 @@ export function measureOf(x: ScratchMeasure | string | { measure?: string | null
 export const isValueMeasure = (m: ScratchMeasure | string | { measure?: string | null } | null | undefined): boolean =>
   measureOf(m) === 'VALUE_INR';
 
-/** Long label for the rep's input / a detail line: "Cumulative cases" · "Total purchase value so far (₹)". */
+/** Long label for the rep's input / a detail line: "Cumulative cases" · "Total sales value so far (₹)". */
 export function measureFieldLabel(m: ScratchMeasure): string {
-  return m === 'VALUE_INR' ? 'Total purchase value so far (₹)' : 'Cumulative cases';
+  return m === 'VALUE_INR' ? 'Total sales value so far (₹)' : 'Cumulative cases';
 }
 
-/** Short noun for sentences: "cases" · "purchase value". */
+/** Short noun for sentences: "cases" · "sales value". */
 export function measureNoun(m: ScratchMeasure): string {
-  return m === 'VALUE_INR' ? 'purchase value' : 'cases';
+  return m === 'VALUE_INR' ? 'sales value' : 'cases';
 }
 
-/** Table column header: "Cases" · "Purchase value (₹)". */
+/** Table column header: "Cases" · "Sales value (₹)". */
 export function measureColumn(m: ScratchMeasure): string {
-  return m === 'VALUE_INR' ? 'Purchase value (₹)' : 'Cases';
+  return m === 'VALUE_INR' ? 'Sales value (₹)' : 'Cases';
 }
 
-/** Threshold label on the clubs / bands screen: "Minimum cases" · "Minimum purchase value (₹)". */
+/** Threshold label on the clubs / bands screen: "Minimum cases" · "Minimum sales value (₹)". */
 export function measureMinLabel(m: ScratchMeasure): string {
-  return m === 'VALUE_INR' ? 'Minimum purchase value (₹)' : 'Minimum cases';
+  return m === 'VALUE_INR' ? 'Minimum sales value (₹)' : 'Minimum cases';
 }
 
 /** Choice labels for the Gifsy setup control. */
 export const MEASURE_CHOICE_LABEL: Record<ScratchMeasure, string> = {
   CASES: 'Cases',
-  VALUE_INR: 'Purchase value (₹)',
+  VALUE_INR: 'Sales value (₹)',
 };
 
 /** en-IN grouping with paise only when there are paise: `1,00,000` · `1,00,000.50`. */
@@ -76,11 +76,11 @@ export function measureAmount(value: string | number | null | undefined, m: Scra
 // Same rules, same words, so a value the server would refuse is flagged on the phone at once with the server's text.
 // The page still sends the rep's text (trimmed) — the server is the one that parses it.
 
-export const VALUE_FORMAT_MESSAGE = 'Enter the total purchase value in rupees (up to 2 decimals), e.g. 15,000.';
-export const VALUE_ZERO_MESSAGE = 'Total purchase value must be more than ₹0.';
-export const VALUE_TOO_LARGE_MESSAGE = 'Total purchase value is too large — the most allowed is ₹9,99,99,999.99.';
+export const VALUE_FORMAT_MESSAGE = 'Enter the total sales value in rupees (up to 2 decimals), e.g. 15000.';
+export const VALUE_ZERO_MESSAGE = 'Total sales value must be more than ₹0.';
+export const VALUE_TOO_LARGE_MESSAGE = 'Total sales value is too large — the most allowed is ₹9,99,99,999.99.';
 /** The rep left the ₹ box empty. */
-export const VALUE_EMPTY_MESSAGE = "Enter the outlet's total purchase value so far.";
+export const VALUE_EMPTY_MESSAGE = "Enter the outlet's total sales value so far.";
 
 /** Optional leading ₹ / Rs / Rs. / INR (any case), optional space after it. */
 const RUPEE_PREFIX = /^(?:₹|rs\.?|inr)\s*/i;
@@ -155,7 +155,7 @@ export function measureProblem(raw: string, m: ScratchMeasure): string | null {
  * value but ₹0 is allowed (a club may start at ₹0); empty is refused (never sent as 0).
  */
 export function rupeeThresholdProblem(raw: string): string | null {
-  if (!(raw ?? '').trim()) return 'Enter the minimum purchase value in rupees (₹0 is allowed).';
+  if (!(raw ?? '').trim()) return 'Enter the minimum sales value in rupees (₹0 is allowed).';
   const r = parseRupees(raw, { allowZero: true });
   return 'error' in r ? r.error : null;
 }

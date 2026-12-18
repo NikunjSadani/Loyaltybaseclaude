@@ -426,7 +426,7 @@ function RedeemScreen() {
   }, [loadCampaigns]);
 
   const campaign = page.campaign;
-  // What the campaign measures outlets by (owner 2026-12-17, Pladis): cumulative CASES (default) or the total purchase
+  // What the campaign measures outlets by (owner 2026-12-17, Pladis): cumulative CASES (default) or the total sales
   // VALUE in rupees. Only the words, formats and the typed-value clean-up change — the API fields stay the same.
   const measure = measureOf(campaign);
   const valueMode = measure === "VALUE_INR";
@@ -447,7 +447,7 @@ function RedeemScreen() {
     : casesValue;
   const casesProblemNow = (raw: string) => measureProblem(raw, measure);
   const noCardsText = valueMode
-    ? "No cards can be given for this purchase value."
+    ? "No cards can be given for this sales value."
     : "No cards can be given for these cases.";
   // "Hide the tier from reps and outlets" (owner 2026-12-07): a tier-hidden rep gets no clubs — one combined total.
   const tierHidden = campaign?.tierHidden === true;
@@ -1623,7 +1623,7 @@ function RedeemScreen() {
                 id="step-cases"
                 className="text-sm font-semibold text-gray-900"
               >
-                {valueMode ? "3. Purchase value" : "3. Cases sold"}
+                {valueMode ? "3. Sales value" : "3. Cases sold"}
               </h2>
               <div className="space-y-1">
                 <div className="flex flex-wrap gap-2 items-end">
@@ -1631,7 +1631,7 @@ function RedeemScreen() {
                     <Input
                       label={
                         valueMode
-                          ? "Total purchase value so far (₹)"
+                          ? "Total sales value so far (₹)"
                           : "Cumulative cases sold (this campaign)"
                       }
                       id={IDS.cases}
@@ -1681,12 +1681,12 @@ function RedeemScreen() {
                 >
                   {valueMode ? (
                     <>
-                      The outlet&apos;s total purchase value in rupees so far
-                      in this campaign
+                      Enter this outlet&apos;s total sales value in this
+                      campaign so far, in rupees, e.g. 15000.
                       {lookup?.exists
-                        ? ` — last recorded ${formatMeasure(lookup.cumulativeCases, measure)}, the new total must be more`
+                        ? ` Last recorded ${formatMeasure(lookup.cumulativeCases, measure)}, the new total must be more.`
                         : ""}
-                      . The cards are worked out once the outlet and mobile
+                      {" "}The cards are worked out once the outlet and mobile
                       are filled.
                     </>
                   ) : (
@@ -1763,7 +1763,7 @@ function RedeemScreen() {
                       {tierHidden
                         ? // Tier hidden (owner 2026-12-07): only the cards now + the rep's TOTAL in hand.
                           `${cardsWord(quote.cardCount ?? 0)} for this outlet now · you have ${(quote.cardsInHand ?? heldTotal).toLocaleString("en-IN")} cards in hand`
-                        : `${cardsWord(quote.cardCount ?? 0)} for this outlet now · ${valueMode ? "purchase value" : "cases"} ${formatMeasure(quote.casesBefore, measure)} → ${formatMeasure(quote.casesAfter, measure)} · earns ${quote.entitlement} in total, ${quote.alreadyIssued} already given · you have ${quote.youHold} in hand`}
+                        : `${cardsWord(quote.cardCount ?? 0)} for this outlet now · ${valueMode ? "sales value" : "cases"} ${formatMeasure(quote.casesBefore, measure)} → ${formatMeasure(quote.casesAfter, measure)} · earns ${quote.entitlement} in total, ${quote.alreadyIssued} already given · you have ${quote.youHold} in hand`}
                     </p>
                     {quote.limitedBy === "OUTLET_CAP" && (
                       <p className="text-xs">

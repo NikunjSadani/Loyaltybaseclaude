@@ -104,7 +104,7 @@ export class ScratchSetupService {
         samples: outletIdSamplesOf(c.settings),
       }),
       cardPrefix: c.cardPrefix,
-      /** CASES = cumulative cases (default) · VALUE_INR = total purchase value in rupees (scratch/measure.ts). */
+      /** CASES = cumulative cases (default) · VALUE_INR = total sales value in rupees (scratch/measure.ts). */
       measure: measureOf(c.settings),
       settings: c.settings,
       createdAt: c.createdAt.toISOString(),
@@ -344,7 +344,7 @@ export class ScratchSetupService {
           measureChanged && clubCount > 0
             ? [
                 measure === 'VALUE_INR'
-                  ? `The measure is now total purchase value (₹). The ${clubCount} existing club(s) keep their minimum numbers, which are now read as rupees (e.g. 10 cases → ₹10) — check every club and band minimum.`
+                  ? `The measure is now total sales value (₹). The ${clubCount} existing club(s) keep their minimum numbers, which are now read as rupees (e.g. 10 cases → ₹10) — check every club and band minimum.`
                   : `The measure is now cumulative cases. The ${clubCount} existing club(s) keep their minimum numbers, which are now read as cases (e.g. ₹10 → 10 cases) — check every club and band minimum.`,
               ]
             : [];
@@ -474,7 +474,7 @@ export class ScratchSetupService {
         const locked: string[] = [];
         if (name !== old.name) locked.push('name');
         if (sortOrder !== old.sortOrder) locked.push('sort order');
-        if (minCasesH !== oldMinH) locked.push(m === 'VALUE_INR' ? 'minimum purchase value' : 'minimum cases');
+        if (minCasesH !== oldMinH) locked.push(m === 'VALUE_INR' ? 'minimum sales value' : 'minimum cases');
         if (locked.length) {
           throw new ConflictException(
             `Club "${old.name}" already has cards, so its ${locked.join(', ')} cannot change. Bands and the cap can still be edited.`,

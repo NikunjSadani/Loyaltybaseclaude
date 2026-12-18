@@ -108,7 +108,7 @@ export interface PublicView {
   /** null when the client hides the tier from outlets ("Hide the tier from reps and outlets", owner 2026-12-07). */
   club: string | null;
   casesBought: string;
-  /** How `casesBought` reads (scratch/measure.ts): CASES = cases; VALUE_INR = purchase value in rupees. */
+  /** How `casesBought` reads (scratch/measure.ts): CASES = cases; VALUE_INR = sales value in rupees. */
   measure: ScratchMeasure;
   cardCount: number;
   gridSize: number;

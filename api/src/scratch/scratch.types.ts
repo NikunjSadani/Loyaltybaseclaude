@@ -101,7 +101,7 @@ export interface ScratchCampaignSettings {
   outletIdSamples?: string[];
   /**
    * What the outlet's cumulative number measures (scratch/measure.ts): absent / 'CASES' = cumulative cases (default);
-   * 'VALUE_INR' = total purchase value in rupees. SERVER-OWNED: set through the campaign's `measure` field only
+   * 'VALUE_INR' = total sales value in rupees. SERVER-OWNED: set through the campaign's `measure` field only
    * (locked once cards exist), kept on a settings save; a client copy inside `settings` is ignored.
    */
   measure?: ScratchMeasure;

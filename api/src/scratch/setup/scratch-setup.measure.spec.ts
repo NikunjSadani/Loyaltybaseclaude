@@ -199,7 +199,7 @@ describe('club / band thresholds follow the measure', () => {
     const p = makePrisma({ campaign: campaign({ settings: { measure: 'VALUE_INR' } }) });
     const e = await svc(p).createClub(user, 'c1', { name: 'Gold', sortOrder: 1, minCases: 'lots', capPerOutlet: 6, bands: [{ minCases: 1000, cards: 1 }] }).catch((x) => x);
     expect(e).toBeInstanceOf(UnprocessableEntityException);
-    expect(e.message).toMatch(/Club minimum purchase value must be an amount in rupees/);
+    expect(e.message).toMatch(/Club minimum sales value must be an amount in rupees/);
   });
 
   it('CASES club: a comma string is refused EXACTLY as before (the old IsNumber 400); a plain numeric string still works', async () => {
@@ -228,21 +228,21 @@ describe('club / band thresholds follow the measure', () => {
     expect(e.message).not.toMatch(/cases/);
   });
 
-  it('VALUE_INR club with cards: the locked-minimum refusal says "minimum purchase value"', async () => {
+  it('VALUE_INR club with cards: the locked-minimum refusal says "minimum sales value"', async () => {
     const p = makePrisma({ campaign: campaign({ settings: { measure: 'VALUE_INR' } }), clubs: [club({ hasCards: true })] });
-    await expect(svc(p).updateClub(user, 'k1', { minCases: '15,000' })).rejects.toThrow(/minimum purchase value cannot change/);
+    await expect(svc(p).updateClub(user, 'k1', { minCases: '15,000' })).rejects.toThrow(/minimum sales value cannot change/);
   });
 
   it('club-rules pure wording: CASES unchanged, VALUE_INR in ₹', () => {
     expect(thresholdLabel('club')).toBe('Club minimum cases');
-    expect(thresholdLabel('band', 'VALUE_INR')).toBe('Band minimum purchase value');
+    expect(thresholdLabel('band', 'VALUE_INR')).toBe('Band minimum sales value');
     expect(readThreshold('1,00,000', 'x', 'VALUE_INR')).toEqual({ value: 100000 });
     expect(readThreshold('1,00,000', 'x', 'CASES')).toEqual({ error: 'minCases must be a number conforming to the specified constraints', badRequest: true });
     expect(validateBands({ minCases: 10, capPerOutlet: 3 }, [{ minCases: 12, cards: 1 }])).toEqual([
       "The first band must start at the club's minimum cases (10), not 12.",
     ]);
     expect(validateBands({ minCases: 10000, capPerOutlet: 3 }, [{ minCases: 12000, cards: 1 }], 'VALUE_INR')).toEqual([
-      "The first band must start at the club's minimum purchase value (₹10,000), not ₹12,000.",
+      "The first band must start at the club's minimum sales value (₹10,000), not ₹12,000.",
     ]);
     expect(
       unreachableBandWarnings(
@@ -324,13 +324,13 @@ describe('CASES thresholds behave EXACTLY as before the measure (old @IsNumber +
 describe('VALUE_INR thresholds: empty is refused, too-large passes through', () => {
   it('empty / whitespace / symbol-only ⇒ refused with a clear message (never ₹0); a deliberate 0 / "0" stays allowed', () => {
     for (const v of ['', '   ', '₹', 'Rs', 'Rs.', 'INR', ' ₹ ', null]) {
-      expect(readThreshold(v, 'Club minimum purchase value', 'VALUE_INR')).toEqual({ error: 'Enter the club minimum purchase value in rupees, e.g. 1,00,000.' });
+      expect(readThreshold(v, 'Club minimum sales value', 'VALUE_INR')).toEqual({ error: 'Enter the club minimum sales value in rupees, e.g. 1,00,000.' });
     }
     expect(readThreshold('0', 'x', 'VALUE_INR')).toEqual({ value: 0 });
     expect(readThreshold('₹0', 'x', 'VALUE_INR')).toEqual({ value: 0 });
     expect(readThreshold(0, 'x', 'VALUE_INR')).toEqual({ value: 0 });
-    expect(readThreshold(true, 'Band minimum purchase value', 'VALUE_INR')).toEqual({
-      error: 'Band minimum purchase value must be an amount in rupees (up to 2 decimals), e.g. 1,00,000.',
+    expect(readThreshold(true, 'Band minimum sales value', 'VALUE_INR')).toEqual({
+      error: 'Band minimum sales value must be an amount in rupees (up to 2 decimals), e.g. 1,00,000.',
     });
   });
 
@@ -338,17 +338,17 @@ describe('VALUE_INR thresholds: empty is refused, too-large passes through', () 
     expect(readThreshold('₹ 1,00,00,00,000', 'x', 'VALUE_INR')).toEqual({ error: VALUE_TOO_LARGE_MESSAGE });
   });
 
-  it('service: an empty club minimum ⇒ 422 "Enter the club minimum purchase value…", nothing created', async () => {
+  it('service: an empty club minimum ⇒ 422 "Enter the club minimum sales value…", nothing created', async () => {
     const p = makePrisma({ campaign: campaign({ settings: { measure: 'VALUE_INR' } }) });
     const e = await svc(p).createClub(user, 'c1', { name: 'Gold', sortOrder: 1, minCases: '₹', capPerOutlet: 6, bands: [{ minCases: ' ', cards: 1 }] }).catch((x) => x);
     expect(e).toBeInstanceOf(UnprocessableEntityException);
     expect((e.getResponse() as any).details.problems).toEqual([
-      'Enter the club minimum purchase value in rupees, e.g. 1,00,000.',
-      'Enter the band minimum purchase value in rupees, e.g. 1,00,000.',
+      'Enter the club minimum sales value in rupees, e.g. 1,00,000.',
+      'Enter the band minimum sales value in rupees, e.g. 1,00,000.',
     ]);
     expect(p.scratchClub.create).not.toHaveBeenCalled();
     const p2 = makePrisma({ campaign: campaign({ settings: { measure: 'VALUE_INR' } }), clubs: [club()] });
     const e2 = await svc(p2).addBand(user, 'k1', { minCases: 'Rs', cards: 2 }).catch((x) => x);
-    expect(e2.message).toBe('Band not saved: Enter the band minimum purchase value in rupees, e.g. 1,00,000.');
+    expect(e2.message).toBe('Band not saved: Enter the band minimum sales value in rupees, e.g. 1,00,000.');
   });
 });

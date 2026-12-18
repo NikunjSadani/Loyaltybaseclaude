@@ -120,7 +120,7 @@ export function computeEntitlement(input: {
       code: 'CASES_DOWN',
       club: null,
       message: inr
-        ? `Total purchase value can't go down — this outlet is already at ${formatMeasure(before, m)}. Enter the total purchased so far (${formatMeasure(before, m)} or more).`
+        ? `Total sales value can't go down — this outlet is already at ${formatMeasure(before, m)}. Enter the total sales value so far (${formatMeasure(before, m)} or more).`
         : `Cumulative cases can't go down — this outlet is already at ${centsToCases(before)} cases. Enter the total sold so far (${centsToCases(before)} or more).`,
     };
   }

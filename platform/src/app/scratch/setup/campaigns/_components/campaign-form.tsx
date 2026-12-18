@@ -3,7 +3,7 @@
 /**
  * Campaign details form (create + edit) — name, code, IST dates, card prefix, per-campaign outlet-ID format (OQ-8)
  * with sample IDs the server checks the pattern against. Code + prefix are locked once cards exist.
- * "Measure outlets by" (owner 2026-12-17, Pladis): Cases (default) or Purchase value (₹) — locked once cards exist; the
+ * "Measure outlets by" (owner 2026-12-17, Pladis): Cases (default) or Sales value (₹) — locked once cards exist; the
  * server refuses a late change (409) and its message is shown by the page.
  */
 
@@ -145,7 +145,7 @@ export function CampaignForm({ initial, cardsExist = false, measureLocked, clubC
           {lockedMeasure
             ? 'Locked — cards exist in this campaign, so the measure can no longer change.'
             : measure === 'VALUE_INR'
-              ? "Reps type the outlet's total purchase value so far in rupees; club minimums and bands are in ₹."
+              ? "Reps type the outlet's total sales value so far in rupees; club minimums and bands are in ₹."
               : "Reps type the outlet's cumulative cases; club minimums and bands are in cases."}
         </p>
         {measureChangeOverClubs && (

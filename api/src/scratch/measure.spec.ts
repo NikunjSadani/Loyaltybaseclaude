@@ -54,11 +54,11 @@ describe('formatting', () => {
   });
   it('nouns and headers', () => {
     expect(measureNoun('CASES')).toBe('cumulative cases');
-    expect(measureNoun('VALUE_INR')).toBe('total purchase value');
+    expect(measureNoun('VALUE_INR')).toBe('total sales value');
     expect(measureHeader('CASES')).toBe('Cumulative cases');
-    expect(measureHeader('VALUE_INR')).toBe('Purchase value (₹)');
+    expect(measureHeader('VALUE_INR')).toBe('Sales value (₹)');
     expect(measureBeforeAfterHeaders('CASES')).toEqual(['Cases before', 'Cases after']);
-    expect(measureBeforeAfterHeaders('VALUE_INR')).toEqual(['Purchase value before (₹)', 'Purchase value after (₹)']);
+    expect(measureBeforeAfterHeaders('VALUE_INR')).toEqual(['Sales value before (₹)', 'Sales value after (₹)']);
   });
 });
 
@@ -110,7 +110,7 @@ describe('parseMeasure — VALUE_INR takes separators and a rupee prefix', () =>
   it('0 / ₹0.00 ⇒ "more than ₹0"', () => {
     expect(parseMeasure('0', 'VALUE_INR')).toEqual({ error: VALUE_ZERO_MESSAGE });
     expect(parseMeasure('₹0.00', 'VALUE_INR')).toEqual({ error: VALUE_ZERO_MESSAGE });
-    expect(VALUE_ZERO_MESSAGE).toBe('Total purchase value must be more than ₹0.');
+    expect(VALUE_ZERO_MESSAGE).toBe('Total sales value must be more than ₹0.');
   });
   it('9+ integer digits ⇒ too large (the same 8-digit limit as cases)', () => {
     expect(parseMeasure('100000000', 'VALUE_INR')).toEqual({ error: VALUE_TOO_LARGE_MESSAGE });
@@ -121,7 +121,7 @@ describe('parseMeasure — VALUE_INR takes separators and a rupee prefix', () =>
     expect(parseRupees('0')).toEqual({ error: VALUE_ZERO_MESSAGE });
   });
   it('format refusal wording', () => {
-    expect(VALUE_FORMAT_MESSAGE).toBe('Enter the total purchase value in rupees (up to 2 decimals), e.g. 15,000.');
+    expect(VALUE_FORMAT_MESSAGE).toBe('Enter the total sales value in rupees (up to 2 decimals), e.g. 15000.');
   });
 });
 
@@ -137,7 +137,7 @@ describe('computeEntitlement wording follows the measure', () => {
     expect(down).toMatchObject({
       ok: false,
       code: 'CASES_DOWN',
-      message: "Total purchase value can't go down — this outlet is already at ₹15,000. Enter the total purchased so far (₹15,000 or more).",
+      message: "Total sales value can't go down — this outlet is already at ₹15,000. Enter the total sales value so far (₹15,000 or more).",
     });
     const low = computeEntitlement({ ...base, measure: 'VALUE_INR', outlet: null, casesCents: 500_050 });
     expect(low).toMatchObject({ ok: false, code: 'BELOW_LOWEST_CLUB', message: '₹5,000.50 is below the lowest club (Silver starts at ₹10,000).' });
@@ -167,7 +167,7 @@ describe('computeEntitlement wording follows the measure', () => {
   });
 
   it('tier-hidden refusals: VALUE_INR never says "cases"; CASES unchanged', () => {
-    expect(refusalFor('BELOW_LOWEST_CLUB', 'x', true, 'VALUE_INR')).toBe('This purchase value is too low for any cards in this campaign.');
+    expect(refusalFor('BELOW_LOWEST_CLUB', 'x', true, 'VALUE_INR')).toBe('This sales value is too low for any cards in this campaign.');
     expect(refusalFor('CASES_DOWN', 'x', true, 'VALUE_INR')).not.toMatch(/cases/i);
     expect(refusalFor('NOT_ENOUGH_CARDS', '', true, 'VALUE_INR')).not.toMatch(/cases/i);
     expect(refusalFor('OUTLET_CAP_REACHED', 'x', true, 'VALUE_INR')).toBe('This outlet already has the most cards allowed.');

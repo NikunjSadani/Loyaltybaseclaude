@@ -175,7 +175,7 @@ export class ScratchHistoryService {
 
     // HO / Gifsy / MIS see the head-office-only columns; SALES (ZNM / NSM) files leave them out.
     const internal = v.kind !== 'SALES';
-    // The campaign's measure (scratch/measure.ts) names the before / after columns: cases, or purchase value (₹).
+    // The campaign's measure (scratch/measure.ts) names the before / after columns: cases, or sales value (₹).
     const measure = measureOf(c.settings);
     const headers = historyHeadersFor(internal, mapping, measure);
     const people = await this.peopleFor(v);

@@ -146,7 +146,8 @@ Scratch tables on production are empty or near-empty, so the index builds are in
    - Turn on "Hide the tier from reps and outlets" and "One redemption per outlet per campaign".
    - **Added 2026-12-16 (owner):** turn on "Outlet name is free text (no character rules)" (outlet names: any characters, up to 100; line breaks removed).
    - Get the OTP and SMS template IDs from Pladis (staging still uses placeholders).
-7. **Added 2026-12-17 (owner):** on the real campaign, set **Measure outlets by = Purchase value (₹)** in Setup **BEFORE creating any cards** — it locks once the campaign has cards (§8). Settle with Pladis first: value incl. or excl. GST; invoice value vs MRP; whole rupees vs paise; the ₹ minimum per club and card counts per band; denomination mix per club.
+7. **Added 2026-12-17 (owner):** on the real campaign, set **Measure outlets by = Sales value (₹)** in Setup **BEFORE creating any cards** — it locks once the campaign has cards (§8). Settle with Pladis first: value incl. or excl. GST; invoice value vs MRP; whole rupees vs paise; the ₹ minimum per club and card counts per band; denomination mix per club.
+8. **Added 2026-12-18 (owner):** on the real campaign's Templates page set **Payout promise text** = "Your prize will be paid to your UPI within 7 days of approval." (shown to the outlet after scratching; per-campaign setting, no code). Already set on staging PLUAT1 + INRTST.
 
 ### 2.8 Evidence that it is ready
 
@@ -235,9 +236,9 @@ of the notice and greyed it out → the notice now uses the top z-index (2147483
 - **Checks after the release:** the migrate job applied `20261215100000_scratch_redemption_delete_edit`; Deoleo and Bajaj unaffected (scratch is off for them).
 - **Rollback:** redeploy the previous images; leave the migration (additive — the old code ignores it).
 
-## 8. ⚠️ PLATFORM-WIDE: "Measure outlets by: Cases / Purchase value (₹)" per campaign (owner-approved in-session 2026-12-17; being built — not yet on staging)
+## 8. ⚠️ PLATFORM-WIDE: "Measure outlets by: Cases / Sales value (₹)" per campaign (owner-approved in-session 2026-12-17; being built — not yet on staging)
 
-- **What it does:** a per-campaign Setup choice (Gifsy). In ₹ mode clubs, bands and the cap use the outlet's total purchase value in INR instead of total cases; the rules are unchanged. Every label, error, column header, Excel header and value shows rupees (₹1,00,000); input accepts `1,00,000`, `₹ 1,00,000.50`, `Rs 15000` (≤ 2 decimals, ≤ 8 integer digits). Locked once the campaign has cards. Design §4.3b.
+- **What it does:** a per-campaign Setup choice (Gifsy). In ₹ mode clubs, bands and the cap use the outlet's total sales value in INR instead of total cases; the rules are unchanged. Every label, error, column header, Excel header and value shows rupees (₹1,00,000); input accepts `1,00,000`, `₹ 1,00,000.50`, `Rs 15000` (≤ 2 decimals, ≤ 8 integer digits). Locked once the campaign has cards. Design §4.3b.
 - **Why platform-wide:** shared scratch code (Bajaj uses it too). Default = Cases (a campaign without the setting) ⇒ Bajaj and every other campaign byte-identical. Deoleo doesn't use scratch.
 - **Database:** none — stored in the campaign `settings` JSON (`measure`); field names (`cumulativeCases`, `minCases`, …) unchanged.
 - **Checks after the release:** a Cases campaign (Bajaj / PLUAT1) shows "cases" and still refuses commas; Pladis go-live step §2.7 item 7.

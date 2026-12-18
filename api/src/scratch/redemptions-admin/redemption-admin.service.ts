@@ -405,7 +405,7 @@ export class ScratchRedemptionAdminService {
       lockedMessage: verdict.locked ? verdict.message : null,
       paymentFiles: verdict.locked ? verdict.files.map((f) => ({ code: f.code, createdAt: f.createdAt })) : [],
       outletMapping: outletMappingEnabledFrom(client?.features),
-      /** The campaign's measure (scratch/measure.ts) — how this campaign's cases / purchase-value figures read. */
+      /** The campaign's measure (scratch/measure.ts) — how this campaign's cases / sales-value figures read. */
       measure: measureOf(c.settings),
       upiCorrection: { outletId: r.outlet.id, outletCode: r.outlet.outletCode, upiId: r.outlet.upiId },
       /** Owner 2026-12-15: shown in the Edit form when the mobile is changed — null when there is no link UPI to clear. */

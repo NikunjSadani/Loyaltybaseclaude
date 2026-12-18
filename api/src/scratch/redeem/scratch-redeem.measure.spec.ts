@@ -1,7 +1,7 @@
 import { BadRequestException } from '@nestjs/common';
 import { ScratchRedeemService } from './scratch-redeem.service';
 
-/** The campaign MEASURE at redeem (scratch/measure.ts, owner 2026-12-17 — Pladis: purchase value in ₹). */
+/** The campaign MEASURE at redeem (scratch/measure.ts, owner 2026-12-17 — Pladis: sales value in ₹). */
 
 const REP = { sub: 'u-rep', role: 'SALES_SO', clientId: 'pladis', phone: '', name: 'Rep' };
 const now = Date.now();
@@ -72,14 +72,14 @@ describe('redeem — the campaign measure', () => {
   it('quote (VALUE_INR): junk ⇒ 400 next to the field, rupee wording', async () => {
     const e = await setup(INR).svc.quote(REP as never, 'c1', Q('lots')).catch((x) => x);
     expect(e).toBeInstanceOf(BadRequestException);
-    expect(e.message).toBe('Enter the total purchase value in rupees (up to 2 decimals), e.g. 15,000.');
+    expect(e.message).toBe('Enter the total sales value in rupees (up to 2 decimals), e.g. 15000.');
     expect((e.getResponse() as any).details).toMatchObject({ field: 'cases' });
   });
 
   it('quote (VALUE_INR, tier hidden for an ISR): the neutral refusal never says cases', async () => {
     const t = setup(INR, { features: { scratchCards: true, scratchHideTier: true } });
     const r = await t.svc.quote({ ...REP, role: 'SALES_ISR' } as never, 'c1', Q('5,000'));
-    expect(r).toMatchObject({ ok: false, code: 'TOO_FEW_CASES', measure: 'VALUE_INR', message: 'This purchase value is too low for any cards in this campaign.' });
+    expect(r).toMatchObject({ ok: false, code: 'TOO_FEW_CASES', measure: 'VALUE_INR', message: 'This sales value is too low for any cards in this campaign.' });
   });
 
   it('quote (CASES): a comma value is still refused with the OLD message; the cases refusal is unchanged', async () => {
@@ -92,11 +92,11 @@ describe('redeem — the campaign measure', () => {
   it('submit (VALUE_INR): the typed value is parsed in rupees before anything else', async () => {
     const e = await setup(INR).svc.redeem(REP as never, 'c1', { ...Q('1,0000'), otp: '123456', idempotencyKey: 'k1' } as never).catch((x) => x);
     expect(e).toBeInstanceOf(BadRequestException);
-    expect(e.message).toBe('Enter the total purchase value in rupees (up to 2 decimals), e.g. 15,000.');
+    expect(e.message).toBe('Enter the total sales value in rupees (up to 2 decimals), e.g. 15000.');
   });
 
   it('quote + submit (VALUE_INR): the rep\'s RAW typed text — misplaced separators refused, real groupings accepted', async () => {
-    const FORMAT = 'Enter the total purchase value in rupees (up to 2 decimals), e.g. 15,000.';
+    const FORMAT = 'Enter the total sales value in rupees (up to 2 decimals), e.g. 15000.';
     for (const bad of ['1500,50', '1,0000', '150 00']) {
       const q = await setup(INR).svc.quote(REP as never, 'c1', Q(bad)).catch((x) => x);
       expect(q).toBeInstanceOf(BadRequestException);

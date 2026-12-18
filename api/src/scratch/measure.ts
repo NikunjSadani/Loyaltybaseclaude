@@ -2,7 +2,7 @@
  * The campaign MEASURE (owner-approved 2026-12-17, TENANT-SCOPED per campaign — Pladis first).
  *
  * An outlet's club, card bands and cap are driven by ONE cumulative number the rep types. By default that number is
- * the outlet's cumulative CASES; a campaign may instead measure the outlet's total PURCHASE VALUE in rupees
+ * the outlet's cumulative CASES; a campaign may instead measure the outlet's total SALES VALUE in rupees
  * (`VALUE_INR`). The maths is the same (integer hundredths — "cents" — everywhere, DB columns `cumulativeCases`,
  * `casesBefore`, `casesAfter`, `minCases` unchanged); only the parsing of what a person types and every human-facing
  * word / header / number format follow the measure.
@@ -58,28 +58,28 @@ export function measureAmountText(cents: number, m: ScratchMeasure): string {
   return isValueInr(m) ? formatInr(cents) : `${casesText(cents)} cases`;
 }
 
-/** What the number is: "cumulative cases" · "total purchase value". */
+/** What the number is: "cumulative cases" · "total sales value". */
 export function measureNoun(m: ScratchMeasure): string {
-  return isValueInr(m) ? 'total purchase value' : 'cumulative cases';
+  return isValueInr(m) ? 'total sales value' : 'cumulative cases';
 }
 
-/** Excel / table column header: "Cumulative cases" · "Purchase value (₹)". */
+/** Excel / table column header: "Cumulative cases" · "Sales value (₹)". */
 export function measureHeader(m: ScratchMeasure): string {
-  return isValueInr(m) ? 'Purchase value (₹)' : 'Cumulative cases';
+  return isValueInr(m) ? 'Sales value (₹)' : 'Cumulative cases';
 }
 
 /** Before / after headers of a redemption row (history Excel). */
 export function measureBeforeAfterHeaders(m: ScratchMeasure): [string, string] {
-  return isValueInr(m) ? ['Purchase value before (₹)', 'Purchase value after (₹)'] : ['Cases before', 'Cases after'];
+  return isValueInr(m) ? ['Sales value before (₹)', 'Sales value after (₹)'] : ['Cases before', 'Cases after'];
 }
 
 // ── Parsing what a person types ────────────────────────────────────────────────────────────────────────────────────
 
 export const CASES_FORMAT_MESSAGE = 'Enter the cumulative cases as a number (up to 2 decimals), e.g. 14.5.';
 export const CASES_ZERO_MESSAGE = 'Cumulative cases must be more than 0.';
-export const VALUE_FORMAT_MESSAGE = 'Enter the total purchase value in rupees (up to 2 decimals), e.g. 15,000.';
-export const VALUE_ZERO_MESSAGE = 'Total purchase value must be more than ₹0.';
-export const VALUE_TOO_LARGE_MESSAGE = 'Total purchase value is too large — the most allowed is ₹9,99,99,999.99.';
+export const VALUE_FORMAT_MESSAGE = 'Enter the total sales value in rupees (up to 2 decimals), e.g. 15000.';
+export const VALUE_ZERO_MESSAGE = 'Total sales value must be more than ₹0.';
+export const VALUE_TOO_LARGE_MESSAGE = 'Total sales value is too large — the most allowed is ₹9,99,99,999.99.';
 
 /** Optional leading ₹ / Rs / Rs. / INR (any case), optional space after it. */
 const RUPEE_PREFIX = /^(?:₹|rs\.?|inr)\s*/i;

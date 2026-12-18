@@ -119,7 +119,7 @@ export default function ScratchCampaignsPage() {
                     <p className="text-sm text-gray-500">
                       {istHumanDate(c.startsAt)} to {istHumanDate(c.endsAt)} (IST) · {countOf(c.clubCount, 'club')} ·{' '}
                       {countOf(c.cardCount, 'card')}
-                      {measureOf(c) === 'VALUE_INR' ? ' · measured by purchase value (₹)' : ''}
+                      {measureOf(c) === 'VALUE_INR' ? ' · measured by sales value (₹)' : ''}
                     </p>
                   </div>
                   <div className="flex items-center gap-2">

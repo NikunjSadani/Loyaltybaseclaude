@@ -46,17 +46,17 @@ export const TIER_NEUTRAL_REFUSALS: Record<EntitlementRefusal | 'NOT_ENOUGH_CARD
 };
 
 /**
- * The same tier-neutral refusals for a campaign that measures the outlet's total PURCHASE VALUE in rupees
+ * The same tier-neutral refusals for a campaign that measures the outlet's total SALES VALUE in rupees
  * (scratch/measure.ts `VALUE_INR`) — never "cases". Codes without a cases word are the same text.
  */
 export const TIER_NEUTRAL_REFUSALS_VALUE: Record<keyof typeof TIER_NEUTRAL_REFUSALS, string> = {
   ...TIER_NEUTRAL_REFUSALS,
-  CASES_DOWN: "The purchase value can't go down from what this outlet already has — check the amount.",
-  BELOW_LOWEST_CLUB: 'This purchase value is too low for any cards in this campaign.',
-  OTHER_CLUB: "You don't have the right cards for this outlet's purchase value — ask your manager.",
-  NO_BAND: 'No cards are set up for this purchase value — ask your manager to check with Gifsy.',
-  NOTHING_NEW: 'No new cards for this purchase value yet — the outlet already has the cards it earns.',
-  NOT_ENOUGH_CARDS: "You don't have the right cards for this outlet's purchase value — ask your manager to allocate more.",
+  CASES_DOWN: "The sales value can't go down from what this outlet already has — check the amount.",
+  BELOW_LOWEST_CLUB: 'This sales value is too low for any cards in this campaign.',
+  OTHER_CLUB: "You don't have the right cards for this outlet's sales value — ask your manager.",
+  NO_BAND: 'No cards are set up for this sales value — ask your manager to check with Gifsy.',
+  NOTHING_NEW: 'No new cards for this sales value yet — the outlet already has the cards it earns.',
+  NOT_ENOUGH_CARDS: "You don't have the right cards for this outlet's sales value — ask your manager to allocate more.",
 };
 
 /**

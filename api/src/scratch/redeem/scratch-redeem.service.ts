@@ -209,7 +209,7 @@ export interface ScratchRedemptionView {
   /** Plain numbers in integer-hundredths precision ("14.5" / "100000.5") — shown in the campaign's `measure`. */
   casesBefore: string;
   casesAfter: string;
-  /** The campaign's measure (scratch/measure.ts): CASES ⇒ cases; VALUE_INR ⇒ total purchase value in rupees. */
+  /** The campaign's measure (scratch/measure.ts): CASES ⇒ cases; VALUE_INR ⇒ total sales value in rupees. */
   measure: ScratchMeasure;
   outletProgress: string;
   linkIssuedAt: Date;
@@ -638,7 +638,7 @@ export class ScratchRedeemService {
           name: c.name,
           startsAt: c.startsAt,
           endsAt: c.endsAt,
-          /** What the rep types (scratch/measure.ts): CASES = cumulative cases; VALUE_INR = total purchase value in ₹. */
+          /** What the rep types (scratch/measure.ts): CASES = cumulative cases; VALUE_INR = total sales value in ₹. */
           measure: measureOf(c.settings),
           live: state === 'LIVE',
           closedReason: state === 'LIVE' ? null : CAMPAIGN_LIVE_MESSAGES[state],
@@ -1477,9 +1477,9 @@ export class ScratchRedeemService {
     if (diff) {
       throw fieldError(
         ConflictException,
-        // A purchase-value campaign (scratch/measure.ts) names the field in its own words, never "cases".
+        // A sales-value campaign (scratch/measure.ts) names the field in its own words, never "cases".
         `This form was already submitted for redemption ${row.ref} with a different ${diff
-          .map((d) => (d === 'cases' && measureOf(row.campaign?.settings) === 'VALUE_INR' ? 'purchase value' : d))
+          .map((d) => (d === 'cases' && measureOf(row.campaign?.settings) === 'VALUE_INR' ? 'sales value' : d))
           .join(', ')}. Nothing new was saved — reload the page and start a new redemption.`,
         null,
       );

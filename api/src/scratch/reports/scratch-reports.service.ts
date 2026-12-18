@@ -711,7 +711,7 @@ export class ScratchReportsService {
     const zoneLabel = await this.zoneLabeller(v.clientId, rows.map((r) => r.zoneKey));
     const isrLabels = await this.isrLabelsFor(v.clientId, features, rows);
     return {
-      // `measure`: the casesBefore / casesAfter columns are "Cases before / after" (CASES) or "Purchase value before /
+      // `measure`: the casesBefore / casesAfter columns are "Cases before / after" (CASES) or "Sales value before /
       // after (₹)" (VALUE_INR) — scratch/measure.ts measureBeforeAfterHeaders.
       campaign: { id: c.id, name: c.name, code: c.code, measure: measureOf(c.settings) },
       scope,

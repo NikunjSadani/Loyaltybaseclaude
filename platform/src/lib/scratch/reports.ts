@@ -474,8 +474,8 @@ const inrCell = (v: string | number | null | undefined): string | number => {
 };
 
 export function exportSheetRows(items: ScratchTxRow[], mapping = false, measure: ScratchMeasure = 'CASES'): Record<string, string | number>[] {
-  // Purchase-value campaigns (owner 2026-12-17) name the two columns in rupees; CASES files are exactly as before.
-  const [beforeCol, afterCol] = measure === 'VALUE_INR' ? ['Purchase value before (₹)', 'Purchase value after (₹)'] : ['Cases before', 'Cases after'];
+  // Sales-value campaigns (owner 2026-12-17) name the two columns in rupees; CASES files are exactly as before.
+  const [beforeCol, afterCol] = measure === 'VALUE_INR' ? ['Sales value before (₹)', 'Sales value after (₹)'] : ['Cases before', 'Cases after'];
   const rows: Record<string, string | number>[] = [];
   // The flags column exists only when the server sent flags (HO / Gifsy / MIS); SALES files never carry it.
   const withFlags = items.some((r) => r.flags != null);
