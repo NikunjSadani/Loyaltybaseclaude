@@ -21,7 +21,7 @@ import {
   vacantRowReason,
   type HierarchyEmployee,
 } from './hierarchy-persistence';
-import { displayablePhone, isVacantDisplayName } from './hierarchy-persistence';
+import { displayablePhone } from './hierarchy-persistence';
 
 type ExistingUser = { phone: string; salesUser: { employeeCode: string } | null };
 
@@ -592,12 +592,14 @@ describe('displayablePhone', () => {
 // were routed to and stuck on. Such rows now get the existing vacant-position (placeholder / VACATE) treatment.
 
 describe('vacant logins — matchers', () => {
-  it('isVacantDisplayName: vacant variants yes, real names no', () => {
+  // (isVacantDisplayName itself is pinned by its own suite on fix/followup-staging-findings — same matcher.)
+  it('vacant-name variants make a login vacant; real names do not', () => {
+    const login = (name: string) => ({ name, phone: '9900000001', status: 'ACTIVE' });
     for (const n of ['Vacant', 'VACANT', 'vacant - North', '(vacant) SO002', 'VACANT_ASM', 'Vacant1', 'Vacancy', 'Position Vacant', 'post_vacant']) {
-      expect([n, isVacantDisplayName(n)]).toEqual([n, true]);
+      expect([n, isVacantLogin(login(n))]).toEqual([n, true]);
     }
-    for (const n of ['Vacanti Rao', 'Vacantha Kumar', 'Anil', '', null, undefined]) {
-      expect([n, isVacantDisplayName(n as string | null)]).toEqual([n, false]);
+    for (const n of ['Vacanti Rao', 'Vacantha Kumar', 'Anil']) {
+      expect([n, isVacantLogin(login(n))]).toEqual([n, false]);
     }
   });
 
