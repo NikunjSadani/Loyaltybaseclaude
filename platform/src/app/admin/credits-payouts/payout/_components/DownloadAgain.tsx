@@ -8,14 +8,20 @@
  * nothing (no claim, no status change, no new download; the API only records who took the copy).
  *
  * Before the copy is downloaded it shows what the copy contains and how many of its rows have since changed
- * (GET …/:id/copy-preview), so a settled file is never re-sent to the bank without checking.
+ * (GET …/:id/copy-preview), and the operator must tick a confirmation (the server enforces it):
+ *  - rows changed (or an incomplete rebuilt copy) → the file is MARKED as a COPY not to upload; tick "I understand…"
+ *    (`acknowledgeChanged=true`);
+ *  - nothing changed → the file content is the original's, but the original was very likely already handed to the
+ *    bank; tick "I've checked with finance that the original file was NOT uploaded" (`acknowledgeSent=true`).
+ * If statuses change between the preview and the download, the copy is not saved: the new counts are shown and the
+ * operator confirms again.
  */
 
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Download, AlertTriangle, Info, X } from 'lucide-react';
 import { formatInrPaise } from '@/lib/money-format';
 import { downloadBlob } from '@/lib/download';
-import { readJsonSafe, responseErrorMessage, networkErrorMessage, NOTHING_SAVED_NOTE } from '@/lib/safe-response';
+import { readJsonSafe, responseErrorMessage, networkErrorMessage } from '@/lib/safe-response';
 
 type ChangedState = 'PAID' | 'FAILED' | 'CANCELLED' | 'REVERSED' | 'MOVED' | 'MIXED';
 
@@ -28,9 +34,17 @@ export interface PayoutCopyPreview {
   totalPaise: number;
   originalTotalPaise: number;
   incomplete: boolean;
+  blocked?: boolean;
+  marked?: boolean;
+  requiredAck?: 'acknowledgeChanged' | 'acknowledgeSent';
   changed: { total: number; byState: Partial<Record<ChangedState, number>> };
   rebuildNotes: string[];
 }
+
+/** Appended to an error: reading / copying never changes anything, so nothing needs checking. */
+const NO_COPY_NOTE = 'No copy was downloaded — please try again.';
+const RECHECK_NOTE =
+  'The payout statuses changed while the copy was being prepared, so it was not saved. Check the new counts below and confirm again.';
 
 const STATE_WORDS: Record<ChangedState, string> = {
   PAID: 'marked PAID',
@@ -47,6 +61,11 @@ function isPreview(v: unknown): v is PayoutCopyPreview {
   return typeof p.downloadCode === 'string' && typeof p.rowCount === 'number' && !!p.changed && typeof p.changed === 'object';
 }
 
+/** Older API builds send no `marked` — derive it the same way the server does. */
+function isMarked(p: PayoutCopyPreview): boolean {
+  return p.marked ?? (p.changed.total > 0 || p.incomplete);
+}
+
 /** "3 rows have since been marked PAID (2) / marked FAILED (1)". */
 export function changedSummary(changed: PayoutCopyPreview['changed']): string {
   const parts = (Object.keys(STATE_WORDS) as ChangedState[])
@@ -61,130 +80,216 @@ export default function DownloadAgain({ downloadId, downloadCode }: { downloadId
   const [loading, setLoading] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [error, setError] = useState('');
+  const [recheck, setRecheck] = useState(false);
   const [preview, setPreview] = useState<PayoutCopyPreview | null>(null);
+  const [ack, setAck] = useState(false);
   const [done, setDone] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const headingRef = useRef<HTMLParagraphElement>(null);
 
   const base = `/api/admin/credits/payout-downloads/${encodeURIComponent(downloadId)}`;
+
+  // Focus: the panel heading on open (screen readers land on it), the trigger again on close.
+  useEffect(() => { if (open) headingRef.current?.focus(); }, [open]);
+
+  function close() {
+    setOpen(false);
+    requestAnimationFrame(() => triggerRef.current?.focus());
+  }
+
+  /** A fresh preview replaces the old one; any earlier confirmation no longer applies. */
+  function showPreview(p: PayoutCopyPreview) {
+    setPreview(p);
+    setAck(false);
+  }
+
+  async function loadPreview(): Promise<PayoutCopyPreview | null> {
+    try {
+      const res = await fetch(`${base}/copy-preview`);
+      const json = await readJsonSafe(res);
+      if (!res.ok || !json?.success || !isPreview(json.data)) {
+        setError(responseErrorMessage(res, json, NO_COPY_NOTE));
+        return null;
+      }
+      showPreview(json.data);
+      return json.data;
+    } catch {
+      setError(networkErrorMessage(NO_COPY_NOTE));
+      return null;
+    }
+  }
 
   async function openPanel() {
     setOpen(true);
     setLoading(true);
     setError('');
+    setRecheck(false);
     setPreview(null);
+    setAck(false);
     setDone(false);
-    try {
-      const res = await fetch(`${base}/copy-preview`);
-      const json = await readJsonSafe(res);
-      if (!res.ok || !json?.success || !isPreview(json.data)) {
-        setError(responseErrorMessage(res, json, NOTHING_SAVED_NOTE));
-        return;
-      }
-      setPreview(json.data);
-    } catch {
-      setError(networkErrorMessage(NOTHING_SAVED_NOTE));
-    } finally {
-      setLoading(false);
-    }
+    await loadPreview();
+    setLoading(false);
   }
 
   async function downloadCopy() {
-    if (!preview) return;
+    if (!preview || !ack) return;
     setDownloading(true);
     setError('');
+    setRecheck(false);
+    setDone(false);
+    const flag = isMarked(preview) ? 'acknowledgeChanged' : 'acknowledgeSent';
     try {
-      const res = await fetch(`${base}/file`);
+      const res = await fetch(`${base}/file?${flag}=true`);
       const type = res.headers?.get?.('Content-Type') ?? '';
       if (!res.ok || type.includes('application/json')) {
-        setError(responseErrorMessage(res, await readJsonSafe(res), NOTHING_SAVED_NOTE));
+        const json = await readJsonSafe(res);
+        // 409 = the state changed (or the confirmation no longer fits it): show the fresh counts, confirm again.
+        const fresh = (json as { details?: { preview?: unknown } } | null)?.details?.preview;
+        if (res.status === 409 && isPreview(fresh)) {
+          showPreview(fresh);
+          setRecheck(true);
+          return;
+        }
+        setError(responseErrorMessage(res, json, NO_COPY_NOTE));
+        return;
+      }
+      // The counts the copy was built with must match what the operator confirmed — else do not save it.
+      const header = res.headers?.get?.('X-Copy-Changed-Rows');
+      if (header != null && header !== '' && Number(header) !== preview.changed.total) {
+        await loadPreview();
+        setRecheck(true);
         return;
       }
       downloadBlob(await res.blob(), preview.fileName);
       setDone(true);
     } catch {
-      setError(networkErrorMessage(NOTHING_SAVED_NOTE));
+      setError(networkErrorMessage(NO_COPY_NOTE));
     } finally {
       setDownloading(false);
     }
   }
 
-  if (!open) {
-    return (
+  const marked = !!preview && isMarked(preview);
+  const blocked = !!preview && !!preview.blocked;
+  const canDownload = !!preview && preview.rowCount > 0 && !blocked;
+
+  return (
+    <div className="w-full flex flex-col items-end">
       <button
+        ref={triggerRef}
         type="button"
-        onClick={() => void openPanel()}
+        onClick={() => (open ? close() : void openPanel())}
+        aria-expanded={open}
         className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50"
         aria-label={`Download again ${downloadCode}`}
       >
         <Download className="w-3.5 h-3.5" />
         Download again
       </button>
-    );
-  }
 
-  const warn = !!preview && (preview.changed.total > 0 || preview.incomplete);
-  return (
-    <div
-      role="region"
-      aria-label={`Copy of ${downloadCode}`}
-      className={`w-full mt-2 rounded-lg border px-3 py-2.5 space-y-2 text-xs ${warn ? 'border-amber-300 bg-amber-50 text-amber-900' : 'border-gray-200 bg-gray-50 text-gray-700'}`}
-    >
-      <div className="flex items-start justify-between gap-2">
-        <p className="font-semibold">Copy of the original file — {downloadCode}</p>
-        <button type="button" onClick={() => setOpen(false)} aria-label="Close" className="text-gray-400 hover:text-gray-600">
-          <X className="w-3.5 h-3.5" />
-        </button>
-      </div>
-
-      {loading && <p>Checking this file…</p>}
-      {error && (
-        <p role="alert" className="flex items-start gap-1.5 text-red-700">
-          <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" /> {error}
-        </p>
-      )}
-
-      {preview && (
-        <>
-          <p>
-            {preview.rowCount} row{preview.rowCount === 1 ? '' : 's'} · {formatInrPaise(preview.totalPaise)}. Downloading a copy changes
-            nothing — no payout is claimed again and no status changes.
-          </p>
-          {warn ? (
-            <p role="alert" className="flex items-start gap-1.5 font-medium">
-              <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0 text-amber-600" />
-              <span>
-                This is a copy of the original file
-                {preview.changed.total > 0 ? ` — ${changedSummary(preview.changed)}` : ''}. Do not send it to the bank again without
-                checking.
-                {preview.incomplete &&
-                  ` This copy is INCOMPLETE: it totals ${formatInrPaise(preview.totalPaise)} but the original file was ` +
-                    `${formatInrPaise(preview.originalTotalPaise)} — some of its payouts are no longer linked to it (re-sent in a later file or reversed).`}
-              </span>
+      {open && (
+        <div
+          role="region"
+          aria-label={`Copy of ${downloadCode}`}
+          className="w-full mt-2 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 px-3 py-2.5 space-y-2 text-xs"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <p ref={headingRef} tabIndex={-1} className="font-semibold focus:outline-none">
+              Copy of the original file — {downloadCode}
             </p>
-          ) : (
-            <p>No row has changed since — every payout in it is still awaiting the bank result.</p>
-          )}
-          {preview.source === 'REBUILT' && preview.rebuildNotes.length > 0 && (
-            <ul className="space-y-0.5">
-              {preview.rebuildNotes.map((n) => (
-                <li key={n} className="flex items-start gap-1.5">
-                  <Info className="w-3.5 h-3.5 mt-0.5 shrink-0 text-gray-500" /> {n}
-                </li>
-              ))}
-            </ul>
-          )}
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={downloading}
-              onClick={() => void downloadCopy()}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[var(--brand-primary)] text-white font-medium disabled:opacity-50"
-            >
-              <Download className="w-3.5 h-3.5" />
-              {downloading ? 'Preparing…' : 'Download copy'}
+            <button type="button" onClick={close} aria-label={`Close copy of ${downloadCode}`} className="text-gray-500 hover:text-gray-700">
+              <X className="w-3.5 h-3.5" />
             </button>
-            {done && <span role="status">Copy downloaded — {preview.fileName}</span>}
           </div>
-        </>
+
+          {loading && <p>Checking this file…</p>}
+          {error && (
+            <p role="alert" className="flex items-start gap-1.5 text-red-700">
+              <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" /> {error}
+            </p>
+          )}
+          {recheck && (
+            <p role="alert" className="flex items-start gap-1.5 text-red-700 font-medium">
+              <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" /> {RECHECK_NOTE}
+            </p>
+          )}
+
+          {preview && (
+            <>
+              <p>
+                {preview.rowCount} row{preview.rowCount === 1 ? '' : 's'} · {formatInrPaise(preview.totalPaise)}. Downloading a copy changes
+                nothing — no payout is claimed again and no status changes.
+              </p>
+
+              {blocked ? (
+                <p role="alert" className="flex items-start gap-1.5 font-medium text-red-700">
+                  <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                  <span>
+                    This copy cannot be downloaded: rebuilt from the records it totals {formatInrPaise(preview.totalPaise)}, which is
+                    HIGHER than the original file ({formatInrPaise(preview.originalTotalPaise)}) — its rows are not the original ones.
+                    Contact Gifsy tech for the original file.
+                  </span>
+                </p>
+              ) : marked ? (
+                <p role="alert" className="flex items-start gap-1.5 font-medium">
+                  <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0 text-amber-600" />
+                  <span>
+                    This is a copy of the original file
+                    {preview.changed.total > 0 ? ` — ${changedSummary(preview.changed)}` : ''}. Do not send it to the bank again
+                    without checking. The file will be marked as a COPY with a &ldquo;Status now&rdquo; column, and it cannot be used to
+                    upload UTR results.
+                    {preview.incomplete &&
+                      ` This copy is INCOMPLETE: it totals ${formatInrPaise(preview.totalPaise)} but the original file was ` +
+                        `${formatInrPaise(preview.originalTotalPaise)} — some of its payouts are no longer linked to it (re-sent in a later file or reversed).`}
+                  </span>
+                </p>
+              ) : (
+                <p role="alert" className="flex items-start gap-1.5 font-medium">
+                  <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0 text-amber-600" />
+                  <span>
+                    No row has changed since — every payout in it is still awaiting the bank result. That usually means the original
+                    file was already handed to the bank. Sending this copy as well could pay these outlets twice.
+                  </span>
+                </p>
+              )}
+
+              {preview.source === 'REBUILT' && preview.rebuildNotes.length > 0 && (
+                <ul className="space-y-0.5">
+                  {preview.rebuildNotes.map((n) => (
+                    <li key={n} className="flex items-start gap-1.5">
+                      <Info className="w-3.5 h-3.5 mt-0.5 shrink-0 text-gray-500" /> {n}
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              {canDownload && (
+                <>
+                  <label className="flex items-start gap-2">
+                    <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} className="mt-0.5" />
+                    <span>
+                      {marked
+                        ? 'I understand some rows were already paid or changed — this copy must NOT be uploaded to the bank as-is.'
+                        : "I've checked with finance that the original file was NOT uploaded to the bank."}
+                    </span>
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={downloading || !ack}
+                      onClick={() => void downloadCopy()}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[var(--brand-primary)] text-white font-medium disabled:opacity-50"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      {downloading ? 'Preparing…' : 'Download copy'}
+                    </button>
+                    {done && <span role="status">Copy downloaded — {preview.fileName}</span>}
+                  </div>
+                </>
+              )}
+            </>
+          )}
+        </div>
       )}
     </div>
   );

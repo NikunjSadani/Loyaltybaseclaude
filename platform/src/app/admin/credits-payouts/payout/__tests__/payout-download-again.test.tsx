@@ -1,12 +1,16 @@
 /// <reference types="vitest/globals" />
 /**
- * Payout Download History — "Download again" (owner 2026-12-22).
+ * Payout Download History — "Download again" (owner 2026-12-22; marking decision "mark it only if rows changed").
  *
- * DA1: the button fetches the copy PREVIEW first and shows the counts before any download
- * DA2: rows that have since changed → amber "copy of the original file … do not send it to the bank again" notice
- * DA3: "Download copy" GETs …/:id/file (never POSTs a new download) and saves it as "<code> (copy).xlsx"
- * DA4: a REBUILT copy lists its notes; an INCOMPLETE copy says so with both totals
- * DA5: a failed copy shows the server's error, never a success line
+ * DA1: opening fetches the PREVIEW only, focuses the panel heading; counts + "do not send again" notice are shown
+ * DA2: rows changed → the confirm box is the "must NOT be uploaded as-is" one; download sends acknowledgeChanged=true
+ * DA3: nothing changed → still a warning (original likely already at the bank) + "checked with finance" box;
+ *      download sends acknowledgeSent=true; GET only (never a POST); saved as "<code> (copy).xlsx"
+ * DA4: rebuilt + incomplete → notes and both totals; blocked (higher total) → no Download button
+ * DA5: rowCount 0 → no Download button
+ * DA6: X-Copy-Changed-Rows differs from the preview → not saved, new counts shown, must confirm again
+ * DA7: a 409 with a fresh preview → new counts + re-confirm; other errors show the server text, never "Nothing was saved"
+ * DA8: Close is labelled with the code and returns focus to the trigger
  */
 
 import React from 'react';
@@ -21,85 +25,147 @@ import DownloadAgain, { changedSummary } from '../_components/DownloadAgain';
 
 const PREVIEW = {
   downloadId: 'd1', downloadCode: 'PD-2026-11-003', source: 'EXACT', fileName: 'payout-PD-2026-11-003 (copy).xlsx',
-  rowCount: 12, totalPaise: 1234500, originalTotalPaise: 1234500, incomplete: false,
+  rowCount: 12, totalPaise: 1234500, originalTotalPaise: 1234500, incomplete: false, blocked: false,
+  marked: true, requiredAck: 'acknowledgeChanged',
   changed: { total: 3, byState: { PAID: 2, FAILED: 1 } }, rebuildNotes: [],
 };
+const UNCHANGED = { ...PREVIEW, marked: false, requiredAck: 'acknowledgeSent', changed: { total: 0, byState: {} } };
 
 function json(body: unknown, status = 200) {
   return Promise.resolve({ ok: status < 400, status, headers: new Headers({ 'Content-Type': 'application/json' }), json: () => Promise.resolve(body) });
 }
+const xlsx = (changedRows: string) => Promise.resolve({
+  ok: true, status: 200,
+  headers: new Headers({ 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'X-Copy-Changed-Rows': changedRows }),
+  blob: () => Promise.resolve(new Blob(['xlsx'])),
+});
 
-function install(preview: unknown, file?: { ok: boolean; body?: unknown }) {
+function install(previews: unknown[], file: () => Promise<unknown> = () => xlsx('3')) {
   const calls: Array<{ url: string; method: string }> = [];
+  let i = 0;
   vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
     calls.push({ url, method: init?.method ?? 'GET' });
-    if (url.endsWith('/copy-preview')) return json({ success: true, data: preview });
-    if (url.endsWith('/file')) {
-      if (file && !file.ok) return json(file.body ?? { success: false, error: 'Nope' }, 400);
-      return Promise.resolve({
-        ok: true, status: 200,
-        headers: new Headers({ 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }),
-        blob: () => Promise.resolve(new Blob(['xlsx'])),
-      });
-    }
+    if (url.endsWith('/copy-preview')) return json({ success: true, data: previews[Math.min(i++, previews.length - 1)] });
+    if (url.includes('/file')) return file();
     return json({ success: true, data: {} });
   }));
   return calls;
 }
 
+async function openIt() {
+  await userEvent.click(screen.getByRole('button', { name: 'Download again PD-2026-11-003' }));
+}
+
 afterEach(() => { vi.unstubAllGlobals(); downloadBlob.mockReset(); });
 
 describe('Download again', () => {
-  it('DA1+DA2: shows the counts and the "do not send again" notice BEFORE downloading', async () => {
-    const calls = install(PREVIEW);
+  it('DA1+DA2: preview first (focus on heading); changed rows → "must NOT be uploaded" confirm → acknowledgeChanged', async () => {
+    const calls = install([PREVIEW]);
     render(<DownloadAgain downloadId="d1" downloadCode="PD-2026-11-003" />);
-    await userEvent.click(screen.getByRole('button', { name: 'Download again PD-2026-11-003' }));
+    await openIt();
     const alert = await screen.findByText(/This is a copy of the original file/);
     expect(alert.textContent).toContain('3 rows have since been marked PAID (2) / marked FAILED (1)');
     expect(alert.textContent).toContain('Do not send it to the bank again without checking');
     expect(screen.getByText(/12 rows · ₹12,345\.00/)).toBeInTheDocument();
-    // Only the preview was read — nothing downloaded yet.
+    expect(screen.getByText('Copy of the original file — PD-2026-11-003')).toHaveFocus();
     expect(calls.map((c) => c.url)).toEqual(['/api/admin/credits/payout-downloads/d1/copy-preview']);
-    expect(downloadBlob).not.toHaveBeenCalled();
+
+    const btn = screen.getByRole('button', { name: /Download copy/ });
+    expect(btn).toBeDisabled();
+    await userEvent.click(screen.getByRole('checkbox', { name: /must NOT be uploaded to the bank as-is/ }));
+    await userEvent.click(btn);
+    await waitFor(() => expect(downloadBlob).toHaveBeenCalledTimes(1));
+    expect(calls.at(-1)).toEqual({ url: '/api/admin/credits/payout-downloads/d1/file?acknowledgeChanged=true', method: 'GET' });
   });
 
-  it('DA3: "Download copy" GETs the file endpoint and saves it with the (copy) filename', async () => {
-    const calls = install({ ...PREVIEW, changed: { total: 0, byState: {} } });
+  it('DA3: nothing changed → warning + "checked with finance" confirm → acknowledgeSent; GET only; (copy) filename', async () => {
+    const calls = install([UNCHANGED], () => xlsx('0'));
     render(<DownloadAgain downloadId="d1" downloadCode="PD-2026-11-003" />);
-    await userEvent.click(screen.getByRole('button', { name: 'Download again PD-2026-11-003' }));
-    expect(await screen.findByText(/No row has changed since/)).toBeInTheDocument();
+    await openIt();
+    expect(await screen.findByText(/original\s+file was already handed to the bank/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('checkbox', { name: /checked with finance that the original file was NOT uploaded/ }));
     await userEvent.click(screen.getByRole('button', { name: /Download copy/ }));
     await waitFor(() => expect(downloadBlob).toHaveBeenCalledTimes(1));
     expect(downloadBlob.mock.calls[0][1]).toBe('payout-PD-2026-11-003 (copy).xlsx');
-    expect(calls.at(-1)).toEqual({ url: '/api/admin/credits/payout-downloads/d1/file', method: 'GET' });
-    // Never a POST (a POST would generate a NEW download and claim payouts).
+    expect(calls.at(-1)!.url).toBe('/api/admin/credits/payout-downloads/d1/file?acknowledgeSent=true');
     expect(calls.some((c) => c.method === 'POST')).toBe(false);
     expect(await screen.findByText(/Copy downloaded/)).toBeInTheDocument();
   });
 
-  it('DA4: a rebuilt, incomplete copy shows its notes and both totals', async () => {
-    install({
+  it('DA4: rebuilt + incomplete shows notes and both totals; a BLOCKED copy has no Download button', async () => {
+    install([{
       ...PREVIEW, source: 'REBUILT', incomplete: true, totalPaise: 1000000, originalTotalPaise: 1234500,
       changed: { total: 1, byState: { MOVED: 1 } },
       rebuildNotes: ['This file was made before exact copies were kept, so it was rebuilt from the payout records.'],
-    });
-    render(<DownloadAgain downloadId="d1" downloadCode="PD-2026-11-003" />);
-    await userEvent.click(screen.getByRole('button', { name: 'Download again PD-2026-11-003' }));
+    }]);
+    const { unmount } = render(<DownloadAgain downloadId="d1" downloadCode="PD-2026-11-003" />);
+    await openIt();
     const alert = await screen.findByText(/This copy is INCOMPLETE/);
     expect(alert.textContent).toContain('₹10,000.00');
     expect(alert.textContent).toContain('₹12,345.00');
     expect(alert.textContent).toContain('re-sent in a later file (1)');
     expect(screen.getByText(/rebuilt from the payout records/)).toBeInTheDocument();
+    unmount();
+    vi.unstubAllGlobals();
+
+    install([{ ...PREVIEW, source: 'REBUILT', incomplete: true, blocked: true, totalPaise: 2000000 }]);
+    render(<DownloadAgain downloadId="d1" downloadCode="PD-2026-11-003" />);
+    await openIt();
+    expect(await screen.findByText(/This copy cannot be downloaded/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Download copy/ })).not.toBeInTheDocument();
   });
 
-  it('DA5: a refused copy shows the server error and no success line', async () => {
-    install(PREVIEW, { ok: false, body: { success: false, error: 'PD-2026-11-003 has no bank file to copy' } });
+  it('DA5: a copy with no rows offers no Download button', async () => {
+    install([{ ...PREVIEW, rowCount: 0, totalPaise: 0 }]);
     render(<DownloadAgain downloadId="d1" downloadCode="PD-2026-11-003" />);
-    await userEvent.click(screen.getByRole('button', { name: 'Download again PD-2026-11-003' }));
-    await userEvent.click(await screen.findByRole('button', { name: /Download copy/ }));
+    await openIt();
+    await screen.findByText(/0 rows/);
+    expect(screen.queryByRole('button', { name: /Download copy/ })).not.toBeInTheDocument();
+  });
+
+  it('DA6: changed-row count differs on download → not saved; new counts; must confirm again', async () => {
+    install([UNCHANGED, PREVIEW], () => xlsx('3'));
+    render(<DownloadAgain downloadId="d1" downloadCode="PD-2026-11-003" />);
+    await openIt();
+    await userEvent.click(await screen.findByRole('checkbox', { name: /checked with finance/ }));
+    await userEvent.click(screen.getByRole('button', { name: /Download copy/ }));
+    expect(await screen.findByText(/statuses changed while the copy was being prepared/)).toBeInTheDocument();
+    expect(downloadBlob).not.toHaveBeenCalled();
+    expect(screen.getByText(/3 rows have since been/)).toBeInTheDocument();
+    // Fresh confirmation needed (now the "must NOT be uploaded" box, unticked).
+    expect(screen.getByRole('checkbox', { name: /must NOT be uploaded/ })).not.toBeChecked();
+    expect(screen.getByRole('button', { name: /Download copy/ })).toBeDisabled();
+  });
+
+  it('DA7: a 409 with a fresh preview → new counts + re-confirm; other errors show the server text (no "Nothing was saved")', async () => {
+    install([UNCHANGED], () => json({ success: false, error: 'No copy was made', details: { preview: PREVIEW } }, 409));
+    const { unmount } = render(<DownloadAgain downloadId="d1" downloadCode="PD-2026-11-003" />);
+    await openIt();
+    await userEvent.click(await screen.findByRole('checkbox', { name: /checked with finance/ }));
+    await userEvent.click(screen.getByRole('button', { name: /Download copy/ }));
+    expect(await screen.findByText(/statuses changed while the copy was being prepared/)).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: /must NOT be uploaded/ })).not.toBeChecked();
+    unmount();
+    vi.unstubAllGlobals();
+
+    install([PREVIEW], () => json({ success: false, error: 'PD-2026-11-003 has no bank file to copy' }, 400));
+    render(<DownloadAgain downloadId="d1" downloadCode="PD-2026-11-003" />);
+    await openIt();
+    await userEvent.click(await screen.findByRole('checkbox', { name: /must NOT be uploaded/ }));
+    await userEvent.click(screen.getByRole('button', { name: /Download copy/ }));
     expect(await screen.findByText(/has no bank file to copy/)).toBeInTheDocument();
+    expect(screen.queryByText(/Nothing was saved/)).not.toBeInTheDocument();
     expect(screen.queryByText(/Copy downloaded/)).not.toBeInTheDocument();
     expect(downloadBlob).not.toHaveBeenCalled();
+  });
+
+  it('DA8: Close is labelled with the code and returns focus to the trigger', async () => {
+    install([PREVIEW]);
+    render(<DownloadAgain downloadId="d1" downloadCode="PD-2026-11-003" />);
+    await openIt();
+    await userEvent.click(await screen.findByRole('button', { name: 'Close copy of PD-2026-11-003' }));
+    expect(screen.queryByRole('region', { name: /Copy of PD-2026-11-003/ })).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Download again PD-2026-11-003' })).toHaveFocus());
   });
 
   it('changedSummary: singular wording', () => {
