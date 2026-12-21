@@ -116,6 +116,17 @@ function paidPairs(rows: ComputePreviewRow[], payout: boolean): string[] {
     .map((r) => `${r.outletCode}\t${r.fieldId}`);
 }
 
+/** The run's credit amount per pair (Σ OK POINTS rows with points > 0), "<outlet>\t<fieldId>" → points. */
+function creditAmounts(rows: ComputePreviewRow[]): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const r of rows) {
+    if (r.status !== 'OK' || !r.fieldId || r.awardType === 'PAYOUT' || !((r.points ?? 0) > 0)) continue;
+    const k = `${r.outletCode}\t${r.fieldId}`;
+    out[k] = (out[k] ?? 0) + (r.points as number);
+  }
+  return out;
+}
+
 /** The run's deduction pairs (OK POINTS rows with negative points — returns exceeded sales), same format. */
 function deductionPairs(rows: ComputePreviewRow[]): string[] {
   return rows
@@ -631,7 +642,7 @@ export default function PointsComputePage() {
       payoutPaid: paidPairs(cur.preview.rows, true),
       filtered: !!(cur.applied.program || cur.applied.kpiCode),
       // Not when the client's upload deduction switch is OFF — the credit file then carries no deductions.
-      ...(cur.preview.deductions && !cur.preview.deductionsNotExportable ? { pointsDeductions: deductionPairs(cur.preview.rows) } : {}),
+      ...(cur.preview.deductions && !cur.preview.deductionsNotExportable ? { pointsDeductions: deductionPairs(cur.preview.rows), pointsCredits: creditAmounts(cur.preview.rows) } : {}),
     });
     if (res?.success) setReleases(res.data.items.length > 0 ? res.data : null);
     if (recheck && cur.preview.payoutReportFormat === 'CLIENT_TRACKER') await runCheck(cur.applied.period, cur.preview.payoutKey, true);

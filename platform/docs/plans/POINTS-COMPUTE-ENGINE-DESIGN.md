@@ -659,6 +659,23 @@ at 0" (only when present); the payout report adds held rows + "Payout Not Deduct
   published rule on load (an invalid one becomes an ERROR row), so a non-integer credit / deduction can never reach the
   credit file; negatives are additionally rounded toward zero at scale 0.
 
+**Audit of `4ae46fa1` (2026-12-21) — supersedes the follow-up rules above where they differ.**
+- **Deductions-only only when the credits did not change.** The follow-up is built only when (a) EVERY credit pair of the
+  run is in a locking release with the SAME amount (releases now record `paidAmounts`; batches use their rows; a file
+  without recorded amounts counts as unknown → refused), and (b) no deduction pair of the run was credited by a live
+  release unless the run credits that same pair with the same amount (netted). Otherwise the normal loud refusal: "<period>'s
+  credits changed since <release> (C not credited before; D was credited by … and now has only a deduction). A
+  deductions-only file is not possible … void that file (or reverse that batch in full) first; then run the period again."
+- **Own release is not "done".** The run's own `<sourceKey>#deductions` release is skipped when working out what is left,
+  so an identical re-download / a worker retry rebuilds the same file (linked, no second release).
+- **Deductions-only releases never lock credits** (in-portal or a full credit file) and are never named as holding the
+  credits. A full credit file built after one (e.g. after the earlier credit file was voided) leaves out the deductions it
+  released, under its own key `<sourceKey>#excl:<hash of the excluded pairs>`. Voiding a deductions-only file is refused
+  only when a batch DEDUCTS one of its exact pairs (a batch crediting the same outlets is not that file).
+  `POST …/releases/status` also takes `pointsCredits` (pair → credit amount) so the panel applies the same check.
+- **Returns share unknown:** when re-evaluating a formula with its returns inputs at 0 fails (e.g. ÷0), the row is held at
+  0 with "Held at 0 — returns share couldn't be worked out" (never a silent 0).
+
 Code: `points-engine.helper.ts` (evaluator), `points-compute.service.ts` (`returnsReason` / `returnsFields`, totals,
 commit), `points-compute-kyc.ts`, `points-compute-releases.ts` (`deductionsOnlyPreview`, `creditedInPortalBySameRun`,
 `DEDUCTIONS_ONLY_SUFFIX`), `points-compute-export.helper.ts` (About sheet, summary columns),

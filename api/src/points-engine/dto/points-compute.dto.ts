@@ -7,7 +7,7 @@
  * only — the rules themselves are deep-validated by validateRule() on load (see the service).
  */
 
-import { Allow, ArrayMaxSize, IsArray, IsBoolean, IsIn, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
+import { Allow, ArrayMaxSize, IsArray, IsBoolean, IsIn, IsObject, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
 import type { AwardType, RoundingSpec, RuleAttachment } from '../points-engine.types';
 
 /**
@@ -161,6 +161,11 @@ export class ReleasesStatusDto {
   @ArrayMaxSize(200_000)
   @IsString({ each: true })
   pointsDeductions?: string[];
+
+  /** The run's CREDIT amount per pair ("<outlet>\t<fieldId>" → whole points) — the deductions-only check compares them. */
+  @IsOptional()
+  @IsObject()
+  pointsCredits?: Record<string, number>;
 }
 
 /** POST /v1/admin/points-compute/payout-tracker/check — the client-format payment file pre-check for a month. */

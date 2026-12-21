@@ -1001,6 +1001,8 @@ const ACCRUAL_TYPES: ReadonlySet<string> = new Set(['rate', 'slab', 'milestone',
 export const RETURNS_HELD_REASON = 'Held at 0 — returns exceeded sales';
 /** Row reason when a returns-driven negative result is kept as a deduction (tenant opt-in, POINTS rules only). */
 export const RETURNS_DEDUCTION_REASON = 'Deduction — returns exceeded sales';
+/** Row reason when returns pushed a formula below 0 but its returns share could not be worked out (held at 0). */
+export const RETURNS_SHARE_UNKNOWN_REASON = "Held at 0 — returns share couldn't be worked out";
 
 /** Formula variables (bound input refs) a parsed expression reads. */
 function formulaVars(ast: Ast): Set<string> {
@@ -1037,6 +1039,8 @@ interface AccrualResult {
   points: number;
   /** Σ of the NEGATIVE deltas of steps that read a negative sales / returns measure (≤ 0) — audit I1. */
   returnsNeg: number;
+  /** A formula step read a negative returns measure but its returns share could not be worked out (re-evaluation failed). */
+  shareUnknown?: boolean;
 }
 
 /**
@@ -1048,6 +1052,7 @@ interface AccrualResult {
 function runAccrual(pipeline: PipelineNode[], values: BoundValues, returnsRefs: ReadonlySet<string>, trace?: TraceStep[]): AccrualResult {
   let points = 0;
   let returnsNeg = 0;
+  let shareUnknown = false;
   const isReturnsNegative = (ref: string) => returnsRefs.has(ref) && isNegativeValue(values[ref]);
   for (const node of pipeline) {
     if (!ACCRUAL_TYPES.has(node.type)) continue;
@@ -1085,13 +1090,13 @@ function runAccrual(pipeline: PipelineNode[], values: BoundValues, returnsRefs: 
           const atZero = combineFormula(before, evalAst(ast, zeroed), node.output, node.id);
           returnsNeg += Math.max(points - before, Math.min(0, points - atZero));
         } catch {
-          /* attribute nothing */
+          shareUnknown = true; // attribute nothing — the row says so (never a silent 0)
         }
       }
       trace?.push(step(node, before, points, `formula "${node.id}" (${node.output}): ${node.expr} = ${fmt(toNumLoose(result))} → ${fmt(points)}`));
     }
   }
-  return { points, returnsNeg };
+  return { points, returnsNeg, ...(shareUnknown ? { shareUnknown: true } : {}) };
 }
 
 /**
@@ -1233,6 +1238,7 @@ export function evaluateRule(rule: PointsRuleConfig, ctx: EvalContext, opts: Eva
     const accrued = runAccrual(pipeline, values, returnsRefs, trace);
     points += accrued.points;
     const returnsNeg = accrued.returnsNeg;
+    const shareUnknown = accrued.shareUnknown === true;
 
     // ── 4. Floor THEN cap (always that order) ───────────────────────────────────
     for (const node of pipeline) {
@@ -1280,6 +1286,9 @@ export function evaluateRule(rule: PointsRuleConfig, ctx: EvalContext, opts: Eva
         // Held at 0 — also a result between −1 and 0 that rounds to 0 (audit N5): still say why it is 0.
         return { status: 'OK', points: 0, trace, reason: RETURNS_HELD_REASON, negativeFromReturns: { applied: false, ...(wouldBe < 0 ? { wouldBe } : {}) } };
       }
+    } else if (shareUnknown && points < 0) {
+      // Audit nit #4: returns pushed a formula below 0 but its share could not be worked out → held at 0, said loudly.
+      return { status: 'OK', points: 0, trace, reason: RETURNS_SHARE_UNKNOWN_REASON, negativeFromReturns: { applied: false } };
     } else if (returnsNeg < 0 && trace.some((s) => s.type === 'floor' && s.pointsBefore < 0 && s.pointsAfter > s.pointsBefore)) {
       // A floor (the rule's own design) raised a returns-negative result to exactly 0 — say why the row is 0.
       if (roundNonNeg(points, rule.rounding) === 0) {

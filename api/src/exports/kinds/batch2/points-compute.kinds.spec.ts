@@ -644,10 +644,10 @@ describe('points-* export kinds', () => {
       // 1. upload switch OFF: the file carries the credit only; its release records no deduction
       const s1 = setup(preview(0, { rows: [okPts('A', 100), okPts('B', -40)], sourceKey: 'pe_off', deductionsNotExportable: true }));
       expect(readRows((await renderKind(POINTS_CREDIT_UPLOAD_KIND, s1.ctx, params())).buffer)).toEqual([['A', 100]]);
-      expect(releaseCreates(s1)[0][0].data.metadata).toEqual(expect.objectContaining({ key: 'pe_off', paid: { f0: ['A'] } }));
+      expect(releaseCreates(s1)[0][0].data.metadata).toEqual(expect.objectContaining({ key: 'pe_off', paid: { f0: ['A'] }, paidAmounts: { f0: { A: 100 } } }));
       expect(releaseCreates(s1)[0][0].data.metadata.deducted).toBeUndefined();
       // 2. switch ON, re-run (new key): the credit file is the deductions-only follow-up — B only, A not repeated
-      const off = record('r1', { route: 'creditUpload', key: 'pe_off', paid: { f0: ['A'] } });
+      const off = record('r1', { route: 'creditUpload', key: 'pe_off', paid: { f0: ['A'] }, paidAmounts: { f0: { A: 100 } } });
       const s2 = setup(preview(0, { rows: [okPts('A', 100), okPts('B', -40)], sourceKey: 'pe_on' }));
       wire(s2, [off]);
       expect(readRows((await renderKind(POINTS_CREDIT_UPLOAD_KIND, s2.ctx, params())).buffer)).toEqual([['B', -40]]);
@@ -659,6 +659,37 @@ describe('points-* export kinds', () => {
       wire(s3, [off, record('r2', { route: 'creditUpload', key: 'pe_on#deductions', paid: { f0: ['B'] }, deducted: { f0: ['B'] } })]);
       await expect(renderKind(POINTS_CREDIT_UPLOAD_KIND, s3.ctx, params())).rejects.toThrow(/^Nothing left to deduct for Jul 2026/);
       expect(releaseCreates(s3)).toHaveLength(0);
+      // 4. audit 4ae46fa1 #2: the IDENTICAL re-download / a worker retry of the deductions-only file (its own release
+      //    exists) rebuilds the same file — never "nothing left" — and records no second release
+      const s4 = setup(preview(0, { rows: [okPts('A', 100), okPts('B', -40)], sourceKey: 'pe_on' }));
+      wire(s4, [off, record('r2', { route: 'creditUpload', key: 'pe_on#deductions', paid: { f0: ['B'] }, deducted: { f0: ['B'] } })]);
+      expect(readRows((await renderKind(POINTS_CREDIT_UPLOAD_KIND, s4.ctx, params())).buffer)).toEqual([['B', -40]]);
+      expect(releaseCreates(s4)).toHaveLength(0);
+      // 5. audit 4ae46fa1 #3: F0 voided → the full file of the ON run credits A normally and leaves out B (already
+      //    deducted by the deductions-only file) under its own "#excl:" key
+      const s5 = setup(preview(0, { rows: [okPts('A', 100), okPts('B', -40)], sourceKey: 'pe_on' }));
+      wire(
+        s5,
+        [off, record('r2', { route: 'creditUpload', key: 'pe_on#deductions', paid: { f0: ['B'] }, deducted: { f0: ['B'] } })],
+        [{ entityId: 'r1', metadata: { reason: 'not used for payment' } }],
+      );
+      expect(readRows((await renderKind(POINTS_CREDIT_UPLOAD_KIND, s5.ctx, params())).buffer)).toEqual([['A', 100]]);
+      const rec5 = releaseCreates(s5)[0][0].data.metadata;
+      expect(rec5).toEqual(expect.objectContaining({ paid: { f0: ['A'] }, paidAmounts: { f0: { A: 100 } } }));
+      expect(rec5.key).toMatch(/^pe_on#excl:[0-9a-f]{16}$/);
+      expect(rec5.deducted).toBeUndefined();
+    }, XLSX_TIMEOUT);
+
+    it('audit 4ae46fa1 #1: credits changed since the earlier release (new C, D now only a deduction) → REFUSED, never a deductions-only file dropping C', async () => {
+      const s = setup(preview(0, { rows: [okPts('A', 100), okPts('C', 20), okPts('D', -5)], sourceKey: 'pe_k2' }));
+      s.prisma.creditBatch.findMany.mockResolvedValue([
+        { id: 'b1', batchCode: 'CB-2026-07-001', status: 'CONFIRMED', uploadedBy: 'u7', createdAt: new Date('2026-08-03T06:00:00Z'), sourceKey: 'pe_k1', rows: [{ outletId: 'A', fieldId: 'f0', amount: 100 }, { outletId: 'D', fieldId: 'f0', amount: 50 }] },
+      ]);
+      s.prisma.user.findMany.mockResolvedValue([{ id: 'u7', name: 'Asha', role: 'CLIENT_ADMIN' }]);
+      const err = await renderKind(POINTS_CREDIT_UPLOAD_KIND, s.ctx, params()).catch((e) => e);
+      expect(err).toBeInstanceOf(ExportRefusedException);
+      expect(err.message).toMatch(/^Jul 2026's credits changed since credit batch CB-2026-07-001 .*\(C not credited before; D was credited by credit batch CB-2026-07-001 .* and now has only a deduction\)\. A deductions-only file is not possible/);
+      expect(releaseCreates(s)).toHaveLength(0);
     }, XLSX_TIMEOUT);
 
     it('MED-2: a build that fails inside run() leaves its PENDING release alone; the worker FAILED hook voids it', async () => {

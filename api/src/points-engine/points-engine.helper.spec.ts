@@ -1293,6 +1293,14 @@ describe('returns exceeded sales — negative rate points (tenant opt-in) + "hel
     expect(og.negativeFromReturns).toBeUndefined();
   });
 
+  it('audit nit #4: a returns share that cannot be worked out (÷0 with returns at 0) is held at 0 with a visible reason', () => {
+    const f = rule({ inputs: [casesIn], pipeline: [{ type: 'formula', id: 'f1', expr: '100 / cases', output: 'add' }] });
+    const o = expectOk(evaluateRule(f, ctx({ achievements: { CASES_SOLD: -50 } }), ON));
+    expect(o.points).toBe(0);
+    expect(o.reason).toBe("Held at 0 — returns share couldn't be worked out");
+    expect(o.negativeFromReturns).toEqual({ applied: false });
+  });
+
   it('audit I2: a negative value that is NOT a Sales-Import sales / returns measure never counts (target gap, %, other KPI)', () => {
     const gapRule = rule({
       inputs: [{ ref: 'gap', source: 'target:CASES_SOLD', type: 'number', nullAs: 'zero' }],

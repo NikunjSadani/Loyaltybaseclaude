@@ -706,9 +706,10 @@ describe('returns exceeded sales — deduction rows and pay-once (owner 2026-12-
     expect(findConflicts([batch], 'creditUpload', 'pe_run', true)).toEqual([batch]); // the FULL file would credit twice
     const dedFile = prior({ id: 'r2', route: 'creditUpload', key: `pe_x${DEDUCTIONS_ONLY_SUFFIX}`, paid: new Set([P('B')]), deducted: new Set([P('B')]) });
     expect(findConflicts([batch, dedFile], 'creditUpload', K, true, new Set([P('B')]))).toEqual([dedFile]);
-    // a deductions-only file never locks an in-portal credit; it does lock a full credit file (it would re-deduct)
+    // audit 4ae46fa1 #3: a deductions-only file never locks a credit release (in-portal or a full file) — a full file
+    // built after it leaves out the deductions it released instead (releasedDeductionsExcluded)
     expect(findConflicts([dedFile], 'directCredit', 'pe_other', true)).toEqual([]);
-    expect(findConflicts([dedFile], 'creditUpload', 'pe_other', true)).toEqual([dedFile]);
+    expect(findConflicts([dedFile], 'creditUpload', 'pe_other', true)).toEqual([]);
   });
 
   it('re-audit #2: deductionFollowUp — after ANY live points release (OFF-switch credit file / confirmed batch); pending batch → none; nothing left → refusal', () => {
@@ -734,6 +735,17 @@ describe('returns exceeded sales — deduction rows and pay-once (owner 2026-12-
     expect(withDed!.refused.creditUpload).toBeUndefined();
     const noDed = await describeReleases(d as never, admin, runFactsOf(preview([pts('A', 200)], { sourceKey: 'pe_run' })));
     expect(noDed!.refused.creditUpload).toMatch(/already been paid by credit batch CB-1/);
+  });
+
+  it('audit 4ae46fa1 #3: voiding a deductions-only file is refused only when a batch DEDUCTS one of its exact pairs — not by the batch holding the credits', async () => {
+    const rec = { id: 'r9', metadata: { clientId: 'bajaj', period: '2026-11', route: 'creditUpload', key: `pe_run${DEDUCTIONS_ONLY_SUFFIX}`, paid: { cf1: ['B'] }, deducted: { cf1: ['B'] } } };
+    const credits = { id: 'b1', batchCode: 'CB-1', status: 'CONFIRMED', rows: [{ outletId: 'B', fieldId: 'cf2', amount: 300 }] };
+    const d = db({ batches: [credits] });
+    d.auditLog.findFirst.mockResolvedValueOnce(rec).mockResolvedValueOnce(null);
+    await expect(voidRelease(inTx(d), gifsy, 'r9', 'not used for payment at all')).resolves.toEqual({ voided: true });
+    const d2 = db({ batches: [credits, { id: 'b2', batchCode: 'CB-2', status: 'CONFIRMED', rows: [{ outletId: 'B', fieldId: 'cf1', amount: -50 }] }] });
+    d2.auditLog.findFirst.mockResolvedValueOnce(rec).mockResolvedValueOnce(null);
+    await expect(voidRelease(inTx(d2), gifsy, 'r9', 'not used for payment at all')).rejects.toThrow(/This file looks uploaded — batch CB-2/);
   });
 
   it('audit I3: upload switch OFF (deductionsNotExportable) → deduction pairs are not released and there is no deductions file', () => {

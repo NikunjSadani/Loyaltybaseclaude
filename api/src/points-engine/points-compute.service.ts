@@ -1172,7 +1172,16 @@ export class PointsComputeService {
    */
   releasesStatus(
     user: JwtPayload,
-    q: { period: string; sourceKey: string; payoutKey: string; pointsPaid: string[]; payoutPaid: string[]; filtered: boolean; pointsDeductions?: string[] },
+    q: {
+      period: string;
+      sourceKey: string;
+      payoutKey: string;
+      pointsPaid: string[];
+      payoutPaid: string[];
+      filtered: boolean;
+      pointsDeductions?: string[];
+      pointsCredits?: Record<string, number>;
+    },
   ): Promise<ComputeReleasesView | undefined> {
     // The exact paid pairs (not a placeholder) so the "held back for KYC … not paid, ever" lines stay in the refusal.
     const run = (pairs: string[]) => ({ paid: new Set(pairs), withheld: new Set<string>(), fieldNames: {} });
@@ -1181,7 +1190,15 @@ export class PointsComputeService {
       period: q.period,
       filtered: q.filtered,
       // The credit file releases its deduction rows too (they are part of the file).
-      points: { key: q.sourceKey, run: run([...q.pointsPaid, ...deductions]), ...(deductions.size ? { deductions } : {}) },
+      points: {
+        key: q.sourceKey,
+        run: {
+          ...run([...q.pointsPaid, ...deductions]),
+          // Credit amounts per pair (finite numbers only) — the deductions-only check compares them (audit 4ae46fa1 #1).
+          amounts: new Map(Object.entries(q.pointsCredits ?? {}).filter(([, v]) => typeof v === 'number' && Number.isFinite(v))),
+        },
+        ...(deductions.size ? { deductions } : {}),
+      },
       payout: { key: q.payoutKey, run: run(q.payoutPaid) },
     };
     return describeReleases(this.prisma, user, facts);
