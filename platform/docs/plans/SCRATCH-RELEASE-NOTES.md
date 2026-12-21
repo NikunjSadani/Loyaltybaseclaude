@@ -236,7 +236,7 @@ of the notice and greyed it out → the notice now uses the top z-index (2147483
 - **Checks after the release:** the migrate job applied `20261215100000_scratch_redemption_delete_edit`; Deoleo and Bajaj unaffected (scratch is off for them).
 - **Rollback:** redeploy the previous images; leave the migration (additive — the old code ignores it).
 
-## 8. ⚠️ PLATFORM-WIDE: "Measure outlets by: Cases / Sales value (₹)" per campaign (owner-approved in-session 2026-12-17; being built — not yet on staging)
+## 8. ⚠️ PLATFORM-WIDE: "Measure outlets by: Cases / Sales value (₹)" per campaign (owner-approved in-session 2026-12-17; on staging 2026-12-18 — `d2968ac9` + wording `78a9173c`; not yet on prod)
 
 - **What it does:** a per-campaign Setup choice (Gifsy). In ₹ mode clubs, bands and the cap use the outlet's total sales value in INR instead of total cases; the rules are unchanged. Every label, error, column header, Excel header and value shows rupees (₹1,00,000); input accepts `1,00,000`, `₹ 1,00,000.50`, `Rs 15000` (≤ 2 decimals, ≤ 8 integer digits). Locked once the campaign has cards. Design §4.3b.
 - **Why platform-wide:** shared scratch code (Bajaj uses it too). Default = Cases (a campaign without the setting) ⇒ Bajaj and every other campaign byte-identical. Deoleo doesn't use scratch.

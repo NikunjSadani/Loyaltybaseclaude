@@ -408,7 +408,7 @@ While the change is being saved, the dialog cannot be closed (Escape or Close sh
 
 ## 14E. Gifsy — measure outlets by sales value (₹) instead of cases — added 2026-12-17
 
-**Who:** Gifsy admin (setup), then a sales rep, head office and MIS. **Not yet on staging** — run this once it is pushed.
+**Who:** Gifsy admin (setup), then a sales rep, head office and MIS. **On staging since 2026-12-18.** A ready test campaign exists: **INR measure test (INRTST)** — switched off; Gifsy switches it on to test (clubs Classic ₹5,000 / Privilege ₹15,000 / Elite ₹40,000; test rep XSR Two holds 20 cards).
 
 **What it is:** a per-campaign setting **"Measure outlets by: Cases / Sales value (₹)"**. In ₹ mode the clubs,
 bands and cap use the outlet's total sales value in rupees instead of total cases. The rules are the same.
