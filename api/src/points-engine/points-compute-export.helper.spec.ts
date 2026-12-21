@@ -517,6 +517,37 @@ describe('returns exceeded sales — deduction rows in the exports (owner 2026-1
     expect(about).not.toContain('DEDUCTIONS ONLY');
   });
 
+  it('netting (audit surfaces #1): a credit + a deduction of one outlet × field → net cell, its narration, About lists it — even when the net is positive', async () => {
+    const credit = { ...ded, outletCode: 'N1', outletName: 'Net One', points: 100, returns: undefined, reason: undefined };
+    const debit = { ...ded, outletCode: 'N1', outletName: 'Net One', points: -130 };
+    const credit2 = { ...ded, outletCode: 'N2', outletName: 'Net Two', points: 100, returns: undefined, reason: undefined };
+    const debit2 = { ...ded, outletCode: 'N2', outletName: 'Net Two', points: -30 };
+    const buf = await buildCreditUploadXlsx(samplePreview({ rows: [credit, debit, credit2, debit2] }));
+    const aoa = readCreditAoa(buf);
+    const header = aoa[1].map((h) => String(h));
+    const n1 = aoa.slice(2).find((r) => r[0] === 'N1')!;
+    expect(n1[header.indexOf('Scheme Q3')]).toBe(-30);
+    expect(n1[header.indexOf('Scheme Q3 Narration')]).toBe('Net of credit +100 and deduction −130 (returns)');
+    const n2 = aoa.slice(2).find((r) => r[0] === 'N2')!;
+    expect(n2[header.indexOf('Scheme Q3')]).toBe(70); // the deduction went in but the cell is positive
+    // About is written because deduction rows went in (counted BEFORE netting) and lists both netted cells
+    const about = aboutLines(buf).join('\n');
+    expect(about).toContain('2 deduction rows went into this file');
+    expect(about).toContain('Netted cells (2) — outlet · field · credit · deduction · net in the file:');
+    expect(about).toContain('N1 · Scheme Q3 · +100 · −130 · −30');
+    expect(about).toContain('N2 · Scheme Q3 · +100 · −30 · 70');
+  });
+
+  it('audit I3: upload deduction switch OFF → the file carries the credits only; About lists every deduction as not exportable', async () => {
+    const buf = await buildCreditUploadXlsx({ ...withDeduction(), deductionsNotExportable: true });
+    const aoa = readCreditAoa(buf);
+    expect(aoa.slice(2).map((r) => r[0])).not.toContain('O9');
+    const about = aboutLines(buf).join('\n');
+    expect(about).toContain("NOT EXPORTABLE — this client's credit-upload deduction switch is OFF, so 1 deduction row (−50 pts, returns exceeded sales) are NOT in this file");
+    expect(about).toContain('Not exportable — upload switch is OFF: O9 · Scheme Q3 · −50 pts');
+    expect(about).not.toContain('Negative values are DEDUCTIONS');
+  });
+
   it('a file without deductions is unchanged: one sheet, no About', async () => {
     expect(sheetNames(await buildCreditUploadXlsx(samplePreview()))).toEqual(['Credits & Payouts']);
   });
@@ -525,7 +556,7 @@ describe('returns exceeded sales — deduction rows in the exports (owner 2026-1
     const p = { ...withDeduction(), rows: [ded], deductionsOnlyAfterBatch: { batchCode: 'CB-2026-07-001' } };
     const buf = await buildCreditUploadXlsx(p);
     expect(readCreditAoa(buf).slice(2).map((r) => r[0])).toEqual(['O9']);
-    expect(aboutLines(buf)[1]).toContain("DEDUCTIONS ONLY — this run's credits were already put in the in-portal credit batch CB-2026-07-001");
+    expect(aboutLines(buf)[1]).toContain("DEDUCTIONS ONLY — this run's credits were already put in the confirmed in-portal credit batch CB-2026-07-001");
   });
 
   it('the preview report shows the negative points + reason and splits credited / deducted / net in the Summary', async () => {

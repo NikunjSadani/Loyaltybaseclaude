@@ -181,7 +181,18 @@ export class PointsComputeService {
     const engineDisabled = !settings.pointsEngine.enabled;
     const directCreditEnabled = settings.pointsEngine.directCreditEnabled;
     // Returns exceeded sales (owner 2026-12-21, TENANT opt-in, default OFF): rate / formula POINTS rules may go negative.
-    const allowNegativeRatePoints = settings.pointsEngine.allowNegativeRatePoints === true;
+    // Audit N1: when the cached settings say ON, BOTH switches are re-read UNCACHED (so preview, commit and the export
+    // build — which all come through here — agree, and a switch turned OFF takes effect at once on every money path). A
+    // tenant whose cached setting is OFF issues no extra query (Deoleo byte-identical); turning it ON takes effect after
+    // the settings cache (≤ 5 min).
+    let allowNegativeRatePoints = false;
+    let uploadDeductionsOn = false;
+    if (settings.pointsEngine.allowNegativeRatePoints === true) {
+      [allowNegativeRatePoints, uploadDeductionsOn] = await Promise.all([
+        this.tenantSettings.getPointsEngineAllowNegativeRatePointsUncached(clientId),
+        this.tenantSettings.getCreditUploadNegativeDeductionsUncached(clientId),
+      ]);
+    }
     // Imported-months guard (audit fix 2026-11-26): months before the tenant's "points engine first live month" were
     // imported from the old system — shown as a red banner; money actions need an explicit, audited Gifsy confirmation.
     const importedMonths = importedMonthsOf(quarter ? [...quarter.months] : [period], settings.pointsEngine.firstLiveMonth ?? null);
@@ -281,6 +292,16 @@ export class PointsComputeService {
             select: { outletCode: true, targetValues: true },
           }),
     ]);
+    // Returns (audit I2): the KPI codes that are SALES / RETURNS measures — enabled Sales-Import AMOUNT / QUANTITY KPIs
+    // (net of returns). Read ONLY when some stored achievement of the run is negative (nothing can be returns-negative
+    // otherwise), so a run without negative values issues no extra query.
+    const anyNegativeAchievement = salesRows.some((r) => Object.values(normalizeValues(r.kpiValues)).some((v) => typeof v === 'number' && v < 0));
+    const returnsMeasureKpis: ReadonlySet<string> = anyNegativeAchievement ? await this.returnsMeasureKpis(clientId) : new Set<string>();
+    const evalOpts: EvaluateOptions = {
+      ...(allowNegativeRatePoints ? { allowNegativeRatePoints: true } : {}),
+      ...(returnsMeasureKpis.size > 0 ? { returnsMeasureKpis } : {}),
+    };
+
     // APPLIES-TO scope (D5) of EVERY KPI a rule could reference: the active (attached) KPIs plus every
     // KPI code present in this period's stored achievement / target values (a rule's bonus inputs —
     // kpiCode / achievement: / target: / pct: — can only ever read one of those keys). One query.
@@ -503,7 +524,7 @@ export class PointsComputeService {
             : {}),
           meta: { outletCode: outlet.outletCode, period },
         };
-        const outcome = evaluateRule(config, ctx, allowNegativeRatePoints ? { allowNegativeRatePoints: true } : {});
+        const outcome = evaluateRule(config, ctx, evalOpts);
         // Quarter rows: the credit narration names the quarter ("Consistency bonus Oct–Dec 2026") and the explanation
         // opens with the quarter + the attached KPI per month (a formula trace does not echo its inputs).
         const quarterRow =
@@ -550,7 +571,7 @@ export class PointsComputeService {
             points: outcome.points,
             // Why the rule paid 0 (opt-in gate failReason, or the missing skipRule input) — never a bare 0.
             ...(outcome.reason ? { reason: returnsReason(outcome, awardType, allowNegativeRatePoints) } : {}),
-            ...returnsFields(outcome, awardType, allowNegativeRatePoints),
+            ...returnsFields(outcome, allowNegativeRatePoints),
             explanation: `${quarterPrefix}${visPrefix}${explainTrace(outcome.trace, outcome.points)}${
               visUnavailable ? ` (visibility: ${visUnavailable})` : ''
             }`,
@@ -741,6 +762,9 @@ export class PointsComputeService {
         ? { heldAtZero: { rows: held.rows, outlets: held.outlets.size, pointsNotDeducted: held.points, payoutRupeesNotDeducted: held.rupees } }
         : {}),
       ...(allowNegativeRatePoints ? { allowNegativeRatePoints: true } : {}),
+      // Audit I3: the setting is ON but the client's credit-upload deduction switch is OFF — the deductions can't be
+      // exported or applied (left out of the credit file, its key and its release); the page warns loudly.
+      ...(allowNegativeRatePoints && !uploadDeductionsOn && deduction.rows > 0 ? { deductionsNotExportable: true } : {}),
       rows,
       engineDisabled,
       directCreditEnabled,
@@ -986,14 +1010,16 @@ export class PointsComputeService {
     const creditableRows = uploadRows.filter((r) => r.amount > 0);
     // Returns (owner 2026-12-21): direct credit NEVER deducts — deduction rows (amount < 0) are left out and named
     // loudly; they are applied only by uploading the credit-upload file.
-    const deductionRows = uploadRows.filter((r) => r.amount < 0);
+    // Counted from the preview rows (not the upload rows): when the client's upload deduction switch is OFF the
+    // deductions are not in the file either — the message then says so (audit I3).
+    const deductionRows = preview.rows.filter(isDeductionRow);
     const deductionsNotApplied =
       deductionRows.length > 0
         ? {
             rows: deductionRows.length,
-            outlets: new Set(deductionRows.map((r) => r.outletId)).size,
-            points: deductionRows.reduce((s, r) => s - r.amount, 0),
-            message: deductionsNotAppliedMessage(deductionRows.length),
+            outlets: new Set(deductionRows.map((r) => r.outletCode)).size,
+            points: deductionRows.reduce((s, r) => s - (r.points as number), 0),
+            message: deductionsNotAppliedMessage(deductionRows.length, !!preview.deductionsNotExportable),
           }
         : undefined;
     if (creditableRows.length === 0) {
@@ -1121,6 +1147,15 @@ export class PointsComputeService {
       ...(preview.quarter ? { quarter: { key: preview.quarter.key, label: preview.quarter.label } } : {}),
       ...(deductionsNotApplied ? { deductionsNotApplied } : {}),
     };
+  }
+
+  /** The tenant's SALES / RETURNS measure KPI codes (enabled Sales-Import AMOUNT / QUANTITY definitions — audit I2). */
+  async returnsMeasureKpis(clientId: string): Promise<ReadonlySet<string>> {
+    const rows = await this.prisma.salesKpiDefinition.findMany({
+      where: { clientId, enabled: true, measure: { in: ['AMOUNT', 'QUANTITY'] } },
+      select: { kpiCode: true },
+    });
+    return new Set((rows ?? []).map((r) => r.kpiCode));
   }
 
   /** Pay-a-period-once panel for the preview route: the period's earlier releases + what each path would be refused. */
@@ -1311,7 +1346,7 @@ export class PointsComputeService {
       const verrs = simulateVisibilityErrors(visibility);
       if (verrs.length > 0) return { valid: false, errors: verrs };
     }
-    const outcome = evaluateRule(config, ctx, evalOpts.allowNegativeRatePoints ? { allowNegativeRatePoints: true } : {});
+    const outcome = evaluateRule(config, ctx, evalOpts);
     const warnings = ruleWarnings(config);
     const warn = warnings.length > 0 ? { warnings } : {};
     if (visInputs.length === 0) return { valid: true, errors: [], outcome, ...warn };
@@ -1420,6 +1455,8 @@ export class PointsComputeService {
       // A PAYOUT row is report-only (its amount lives in payoutRupees, not points) and must NEVER enter
       // crediting — so exclude it explicitly here, not just via the (now undefined) points value.
       if (row.awardType === 'PAYOUT') continue;
+      // Audit I3: deductions the client's upload switch would refuse are never put in a credit file / its key.
+      if (preview.deductionsNotExportable && (row.points ?? 0) < 0) continue;
       const dto = new UploadRowDto();
       dto.rowNum = rowNum++;
       dto.outletId = row.outletCode;
@@ -1460,17 +1497,18 @@ function returnsReason(outcome: { reason?: string; negativeFromReturns?: { appli
 }
 
 /**
- * `returns` / `returnsWouldBe` for an OK row (absent when the outcome is not returns-driven — rows unchanged). The ₹
- * would-be amount of a PAYOUT row is informational for tenants that allow negative rate points only (owner item 2).
+ * `returns` / `returnsWouldBe` for an OK row (absent when the outcome is not returns-driven — rows unchanged). The
+ * would-be amount is informational for tenants that allow negative rate points only (owner item 2, audit surfaces #10).
  */
 function returnsFields(
   outcome: { negativeFromReturns?: { applied: boolean; wouldBe?: number } },
-  awardType: string | undefined,
   allowNegative: boolean,
 ): Pick<ComputePreviewRow, 'returns' | 'returnsWouldBe'> {
   const n = outcome.negativeFromReturns;
   if (!n) return {};
-  const showWouldBe = typeof n.wouldBe === 'number' && n.wouldBe < 0 && (awardType !== 'PAYOUT' || allowNegative);
+  // The would-be amount is shown only to tenants that allow negative rate points (surfaces #10) — OFF tenants see only
+  // the "Held at 0" reason.
+  const showWouldBe = typeof n.wouldBe === 'number' && n.wouldBe < 0 && allowNegative;
   return {
     returns: n.applied ? 'DEDUCTION' : 'HELD_AT_ZERO',
     ...(showWouldBe ? { returnsWouldBe: n.wouldBe } : {}),
@@ -1483,8 +1521,11 @@ export function isDeductionRow(r: ComputePreviewRow): boolean {
 }
 
 /** "N deduction rows not applied — download the credit file and upload it to deduct" (commit / page wording). */
-export function deductionsNotAppliedMessage(rows: number): string {
-  return `${rows.toLocaleString('en-IN')} deduction row${rows === 1 ? '' : 's'} not applied — download the credit file and upload it to deduct`;
+export function deductionsNotAppliedMessage(rows: number, notExportable = false): string {
+  const n = `${rows.toLocaleString('en-IN')} deduction row${rows === 1 ? '' : 's'} not applied`;
+  return notExportable
+    ? `${n} — the client's credit-upload deduction switch is OFF, so they cannot be exported or applied`
+    : `${n} — download the credit file and upload it to deduct`;
 }
 
 /**

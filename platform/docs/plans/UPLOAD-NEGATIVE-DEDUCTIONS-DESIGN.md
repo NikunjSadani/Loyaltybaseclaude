@@ -11,6 +11,8 @@
 > negative rows itself (tenant opt-in `pointsEngine.allowNegativeRatePoints` — returns exceeded sales on rate rules). Its
 > credit-upload file carries them with narration "Deduction — returns exceeded sales" and an About sheet; this upload is
 > the ONLY place they are applied (engine direct credit never deducts). See POINTS-COMPUTE-ENGINE-DESIGN.md §3h.
+> Same branch: REPEAT_DEDUCTION now also flags a deduction of the same outlet + field + period sitting in ANOTHER batch
+> still AWAITING confirmation (`priorDeductions[].pending`, confirmedAt null — "confirming both would deduct twice").
 
 ## 1. What it does
 

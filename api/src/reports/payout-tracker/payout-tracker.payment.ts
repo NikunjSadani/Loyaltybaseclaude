@@ -162,11 +162,11 @@ export async function prepareTrackerPayment(
   // (amount unknown). An outlet the engine pays nothing (every row skipped / no rule / OK 0) loses nothing by not being
   // on a sheet → not a blocker; it is listed in the ops notes instead (never silent). Held-back outlets always block
   // (they are held because of an engine error / mismatch, so their amount is unknown). Owner D1 2026-12-02 / 12-03.
-  // NON-ZERO, not "> 0" (2026-12-21): a NEGATIVE points award (engine deduction, tenant opt-in) also blocks — an outlet
-  // the file leaves off a sheet would hide its deduction, so the file would not match the engine.
+  // A NEGATIVE points award (engine deduction, tenant opt-in 2026-12-21) does NOT block: this file pays ₹ only, points
+  // (and their deductions) go through the engine's points path — such an outlet is listed with the non-earners below.
   const atRisk = new Set<string>();
   for (const r of monthly.rows) {
-    if (r.status === 'ERROR' || (r.status === 'OK' && (num(r.points) !== 0 || num(r.payoutRupees) !== 0))) atRisk.add(r.outletCode);
+    if (r.status === 'ERROR' || (r.status === 'OK' && (num(r.points) > 0 || num(r.payoutRupees) !== 0))) atRisk.add(r.outletCode);
   }
   const zeroExceptions = pack.rows.exceptions.filter((x) => !atRisk.has(x.code));
   const blockers: TrackerBlocker[] = [

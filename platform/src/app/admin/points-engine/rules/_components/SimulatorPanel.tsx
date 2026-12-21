@@ -374,7 +374,7 @@ function OutcomeView({ result, awardType }: { result: SimulateResult; awardType?
         <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-center" data-testid="sim-deduction">
           <p className="text-[10px] font-semibold uppercase tracking-wide text-red-600">Points deducted</p>
           <p className="text-3xl font-extrabold text-red-700">
-            {isPayout ? `−₹${Math.abs(Math.round(outcome.points)).toLocaleString('en-IN')}` : `−${Math.abs(outcome.points).toLocaleString()}`}
+            {isPayout ? `−₹${Math.abs(Math.round(outcome.points)).toLocaleString('en-IN')}` : `−${Math.abs(outcome.points).toLocaleString('en-IN')}`}
           </p>
           {outcome.reason && (
             <p className="mt-1 text-[11px] font-semibold text-red-700" data-testid="sim-reason">
@@ -392,7 +392,7 @@ function OutcomeView({ result, awardType }: { result: SimulateResult; awardType?
             {isPayout ? 'Payout (₹)' : 'Points awarded'}
           </p>
           <p className="text-3xl font-extrabold text-green-700">
-            {isPayout ? `₹${Math.round(outcome.points).toLocaleString('en-IN')}` : outcome.points.toLocaleString()}
+            {isPayout ? `₹${Math.round(outcome.points).toLocaleString('en-IN')}` : outcome.points.toLocaleString('en-IN')}
           </p>
           {outcome.reason && (
             <p className="mt-1 text-[11px] font-semibold text-amber-700" data-testid="sim-reason">
@@ -401,7 +401,7 @@ function OutcomeView({ result, awardType }: { result: SimulateResult; awardType?
           )}
           {outcome.negativeFromReturns && !outcome.negativeFromReturns.applied && outcome.negativeFromReturns.wouldBe != null && (
             <p className="mt-0.5 text-[11px] text-gray-500" data-testid="sim-would-be">
-              Would be {isPayout ? `−₹${Math.abs(Math.round(outcome.negativeFromReturns.wouldBe)).toLocaleString('en-IN')}` : `−${Math.abs(outcome.negativeFromReturns.wouldBe).toLocaleString()}`} — held at 0
+              Would be {isPayout ? `−₹${Math.abs(Math.round(outcome.negativeFromReturns.wouldBe)).toLocaleString('en-IN')}` : `−${Math.abs(outcome.negativeFromReturns.wouldBe).toLocaleString('en-IN')}`} — held at 0
             </p>
           )}
         </div>
@@ -466,10 +466,10 @@ function TraceLadder({ trace }: { trace: TraceStep[] }) {
               <span className="text-[11px] font-semibold tabular-nums">
                 <span className={s.delta > 0 ? 'text-green-600' : s.delta < 0 ? 'text-red-600' : 'text-gray-400'}>
                   {s.delta > 0 ? '+' : ''}
-                  {s.delta.toLocaleString()}
+                  {s.delta.toLocaleString('en-IN')}
                 </span>
                 <span className="text-gray-400"> → </span>
-                <span className="text-gray-900">{s.pointsAfter.toLocaleString()}</span>
+                <span className="text-gray-900">{s.pointsAfter.toLocaleString('en-IN')}</span>
               </span>
             </div>
             <p className="mt-1 text-[11px] leading-snug text-gray-600">{s.detail}</p>

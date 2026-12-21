@@ -312,6 +312,12 @@ export interface NegativeFromReturns {
 export interface EvaluateOptions {
   /** Tenant setting `pointsEngine.allowNegativeRatePoints` — see NegativeFromReturns. */
   allowNegativeRatePoints?: boolean;
+  /**
+   * KPI codes that are SALES / RETURNS measures (audit I2): the tenant's enabled Sales-Import AMOUNT / QUANTITY KPIs (net
+   * of returns). Only an achievement input of one of these can make a rule "returns-negative" (deduction or "Held at 0 —
+   * returns exceeded sales"). Absent / empty → no input counts (the returns logic is inert).
+   */
+  returnsMeasureKpis?: ReadonlySet<string>;
 }
 
 /** The pure evaluator's outcome for one entity × period. */

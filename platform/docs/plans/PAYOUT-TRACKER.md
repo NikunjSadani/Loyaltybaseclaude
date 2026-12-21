@@ -188,15 +188,20 @@ can give NEGATIVE points. The tracker shows exactly the engine's figure per outl
   the Reason column carries "Deduction — returns exceeded sales" (a negative bonus: "Consistency bonus −40: <reason>").
   Gifsy Approval stays 0 for an outlet whose Final Points ≤ 0. Summary sums are signed. ₹ payouts (retail sheet) never go
   negative. A held-at-0 row is an ordinary 0 with the engine reason "Held at 0 — returns exceeded sales" (every tenant).
-- **Data note (client audience — About sheet + email "Data notes"), only when deduction rows reach the report:**
-  "Negative points = sales returns exceeded sales on rate rules (N outlet(s), −Y pts). They are deducted only when the
-  credit file is uploaded — nothing is deducted automatically." (Y = Σ deduction-row magnitudes on the report; held-back
-  outlets are not counted.)
-- **Payment file:** an Exceptions-sheet outlet with a NEGATIVE engine award now blocks too ("could lose money" = any
-  non-zero award), so the file never hides a deduction. Pay-once paid pairs stay the retail ₹ payouts only (wholesale
-  points are not part of that release); the file hash covers Ws Final Points, so it follows the signed value.
+- **Data note (client audience — About sheet + email "Data notes"), only when deduction rows reach the report**
+  (audit fix 2026-12-21, plain wording, no internal jargon): "Some outlets show negative points because sales returns
+  exceeded sales this month. These are shown as calculated; any deduction is applied separately by Gifsy. N outlet(s)
+  net negative (−Y pts)" + " (M outlet(s) have a negative part)" when M > N. N / Y = outlets on the report whose Final
+  Points < 0 and Σ of those; M = outlets with any deduction part. M > 0 but N = 0 → "No outlet is net negative (M
+  outlet(s) have a negative part)." (owner to confirm that variant).
+- **Payment file:** a NEGATIVE points award on an Exceptions-sheet outlet does NOT block the ₹ payment file (points are
+  not paid by it — listed in the "earn nothing" ops note); positive points, any ₹ payout or an engine ERROR still block.
+  Pay-once paid pairs stay the retail ₹ payouts only; the file hash covers Ws Final Points, so it follows the signed value.
+- **Excel:** negative money / points cells use an Indian-grouped negative format (`MONEY_NEG`: -5 · -1,234 · -1,23,456 ·
+  -1,23,45,678) and a red font (applied only to cells < 0; others keep `MONEY`). ⚠️ Not yet opened in real Excel —
+  check one file. The ₹ sales / target cells' negative grouping (pre-existing) is unchanged.
 - The tracker's existing negative SALES display is unchanged. No deduction rows → nothing new (byte-identical).
-- Owner to confirm: the note's wording for the client ("credit file is uploaded"), Approval 0 for net-negative outlets.
+- Owner to confirm: Gifsy Approval 0 for net-negative outlets; the "No outlet is net negative" note variant.
 
 ## 10. Known traps
 

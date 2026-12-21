@@ -104,13 +104,22 @@ export interface TrackerNote {
 
 /**
  * Client note when the report carries engine DEDUCTION rows (negative points — owner 2026-12-21, tenant opt-in
- * `pointsEngine.allowNegativeRatePoints`). `points` = Σ the deduction rows' magnitudes (a positive number). Emitted by
- * the data collector ONLY when such rows reach the report — a run without them prints nothing new.
+ * `pointsEngine.allowNegativeRatePoints`). Plain, status-independent wording (no internal process words).
+ *   netNegative       = outlets ON the report whose Final Points (Ws total incl. consistency bonus) < 0;
+ *   netNegativePoints = Σ of those negative Final Points, as a magnitude (positive number);
+ *   withNegativePart  = outlets ON the report with ANY deduction part (≥ netNegative) — added only when it is larger.
+ * Emitted by the data collector ONLY when withNegativePart > 0 — a run without deductions prints nothing new.
  */
-export function deductionClientNote(outlets: number, points: number): string {
+export function deductionClientNote(netNegative: number, netNegativePoints: number, withNegativePart: number): string {
+  const n = (x: number) => x.toLocaleString('en-IN');
+  const counts =
+    netNegative > 0
+      ? `${n(netNegative)} outlet(s) net negative (−${n(netNegativePoints)} pts)`
+      : 'No outlet is net negative';
+  const parts = withNegativePart > netNegative ? ` (${n(withNegativePart)} outlet(s) have a negative part)` : '';
   return (
-    `Negative points = sales returns exceeded sales on rate rules (${outlets.toLocaleString('en-IN')} outlet(s), ` +
-    `−${points.toLocaleString('en-IN')} pts). They are deducted only when the credit file is uploaded — nothing is deducted automatically.`
+    'Some outlets show negative points because sales returns exceeded sales this month. These are shown as calculated; ' +
+    `any deduction is applied separately by Gifsy. ${counts}${parts}.`
   );
 }
 

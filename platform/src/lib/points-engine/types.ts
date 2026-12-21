@@ -291,6 +291,8 @@ export interface ComputePreview {
   heldAtZero?: { rows: number; outlets: number; pointsNotDeducted: number; payoutRupeesNotDeducted: number };
   /** True only when the tenant's allowNegativeRatePoints setting is ON. */
   allowNegativeRatePoints?: boolean;
+  /** The setting is ON but the client's credit-upload deduction switch is OFF — deductions can't be exported or applied. */
+  deductionsNotExportable?: true;
   rows: ComputePreviewRow[];
   engineDisabled: boolean;
   /** Gifsy-enabled in-portal direct crediting — lets the UI offer/hide "Credit in portal" pre-click. */
@@ -336,6 +338,8 @@ export interface ComputePreview {
     byReason: Array<{ reason: string; outlets: number }>;
     withheldPoints: number;
     withheldPayoutRupees: number;
+    /** Non-KYC outlets' deduction rows NOT applied (excluded from rows/outlets/codes/byReason above). */
+    withheldDeductionRows?: number;
     /** Magnitude of the non-KYC outlets' deductions that are NOT applied. */
     withheldDeductionPoints?: number;
   };
@@ -420,6 +424,11 @@ export interface PointsEngineSettings {
    * server keeps the stored value — the settings page sends it only when changed there.
    */
   allowNegativeRatePoints?: boolean;
+  /**
+   * READ-ONLY here: the client's credit-upload deduction switch (set elsewhere). PUT allowNegativeRatePoints:true is refused
+   * (400) while it is OFF. Never sent on PUT by this page.
+   */
+  creditUploadNegativeDeductions?: boolean;
 }
 
 /** Node-type UI metadata (label + the disclosure level, for the "Add step" menu). */

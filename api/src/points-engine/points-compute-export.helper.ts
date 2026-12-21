@@ -68,13 +68,17 @@ function fieldHeader(row: ComputePreviewRow): string {
  * Returns the number of outlet rows written.
  */
 export async function writeCreditUploadXlsx(preview: ComputePreview, out: XlsxStreamWriter): Promise<number> {
-  const okRows = preview.rows.filter(
+  const eligible = preview.rows.filter(
     (r) =>
       r.status === 'OK' &&
       typeof r.points === 'number' &&
       Number.isInteger(r.points) && // POINTS are a whole count; the parser rejects >1-decimal values
       fieldHeader(r) !== '',
   );
+  // Audit I3: deductions the client's upload switch would refuse (setting ON, upload switch OFF) are NOT written —
+  // the credit file carries the credits only; the About sheet lists them as not exportable.
+  const notExportable = preview.deductionsNotExportable ? eligible.filter((r) => (r.points as number) < 0) : [];
+  const okRows = preview.deductionsNotExportable ? eligible.filter((r) => (r.points as number) >= 0) : eligible;
 
   // Field columns: first-seen order, keyed by the resolved header (the CreditField name the parser
   // matches). Keyed by header rather than fieldId so a (missing-name) fallback can't collide.
@@ -85,8 +89,11 @@ export async function writeCreditUploadXlsx(preview: ComputePreview, out: XlsxSt
   const outletName = new Map<string, string>();
   // (outletCode → header → summed whole points).
   const cell = new Map<string, Map<string, number>>();
+  // (outletCode → header → Σ positive / Σ negative rows) — to name a cell where a credit and a deduction were netted.
+  const parts = new Map<string, Map<string, { credit: number; deduction: number }>>();
   // (outletCode → header → narration) — quarter rows only; monthly narration cells stay blank (unchanged).
   const narr = new Map<string, Map<string, string>>();
+  let deductionRowsIn = 0;
 
   for (const r of okRows) {
     const header = fieldHeader(r);
@@ -109,7 +116,15 @@ export async function writeCreditUploadXlsx(preview: ComputePreview, out: XlsxSt
       byField = new Map<string, number>();
       cell.set(r.outletCode, byField);
     }
-    byField.set(header, (byField.get(header) ?? 0) + (r.points as number));
+    const pts = r.points as number;
+    byField.set(header, (byField.get(header) ?? 0) + pts);
+    if (pts < 0) deductionRowsIn++;
+    let byFieldP = parts.get(r.outletCode);
+    if (!byFieldP) parts.set(r.outletCode, (byFieldP = new Map()));
+    const pp = byFieldP.get(header) ?? { credit: 0, deduction: 0 };
+    if (pts > 0) pp.credit += pts;
+    else if (pts < 0) pp.deduction += -pts;
+    byFieldP.set(header, pp);
     // Quarter rows carry a narration naming the quarter; the first one per (outlet × field) fills the cell.
     if (r.narration) {
       let byFieldN = narr.get(r.outletCode);
@@ -129,9 +144,11 @@ export async function writeCreditUploadXlsx(preview: ComputePreview, out: XlsxSt
 
   // Data rows: one per outlet. Value = whole points (blank when this outlet has no such field).
   // Narration cells are present but blank — the parser treats them as optional display text.
-  // Returns (owner 2026-12-21): a NEGATIVE cell (deduction — tenant opt-in) carries the narration
-  // "Deduction — returns exceeded sales" (it reaches the passbook line when the file is uploaded).
+  // Returns (owner 2026-12-21): a NEGATIVE cell carries the narration "Deduction — returns exceeded sales", or — when a
+  // credit and a deduction of the same (outlet × field) were netted into it — "Net of credit +X and deduction −Y
+  // (returns)" (it reaches the passbook line when the file is uploaded).
   const totals = { creditedCells: 0, credited: 0, deductedCells: 0, deducted: 0 };
+  const netted: NettedCell[] = [];
   for (const code of outletOrder) {
     const byField = cell.get(code) ?? new Map<string, number>();
     const row: (string | number)[] = [code, outletName.get(code) ?? code];
@@ -145,18 +162,28 @@ export async function writeCreditUploadXlsx(preview: ComputePreview, out: XlsxSt
         totals.deductedCells++;
         totals.deducted += -v;
       }
+      const pp = parts.get(code)?.get(f);
+      if (pp && pp.credit > 0 && pp.deduction > 0) netted.push({ outlet: code, field: f, credit: pp.credit, deduction: pp.deduction, net: v as number });
     }
     const byFieldN = narr.get(code);
     for (const f of fieldOrder) {
       const v = byField.get(f);
-      row.push(typeof v === 'number' && v < 0 ? (byFieldN?.get(f) ? `${DEDUCTION_NARRATION} · ${byFieldN.get(f)}` : DEDUCTION_NARRATION) : byFieldN?.get(f) ?? '');
+      const pp = parts.get(code)?.get(f);
+      const own = byFieldN?.get(f);
+      let n = own ?? '';
+      if (typeof v === 'number' && v < 0) {
+        const label = pp && pp.credit > 0 ? nettedNarration(pp.credit, pp.deduction) : DEDUCTION_NARRATION;
+        n = own ? `${label} · ${own}` : label;
+      }
+      row.push(n);
     }
     await sheet.addRow(row);
   }
-  // The About sheet is written ONLY when the file deducts (a file without deductions is byte-identical to before).
-  // It is the SECOND sheet — the credits upload reads only the first.
-  if (totals.deductedCells > 0 || preview.deductionsOnlyAfterBatch) {
-    await writeDeductionAboutSheet(preview, out, totals);
+  // The About sheet is written ONLY when a deduction row went into the file (counted BEFORE netting — audit surfaces #1)
+  // or deductions were left out (upload switch OFF); a file without deductions is byte-identical to before. It is the
+  // SECOND sheet — the credits upload reads only the first.
+  if (deductionRowsIn > 0 || notExportable.length > 0 || preview.deductionsOnlyAfterBatch) {
+    await writeDeductionAboutSheet(preview, out, totals, { deductionRowsIn, netted, notExportable });
   }
   return outletOrder.length;
 }
@@ -164,34 +191,69 @@ export async function writeCreditUploadXlsx(preview: ComputePreview, out: XlsxSt
 /** Narration of a deduction cell in the credit-upload file. */
 export const DEDUCTION_NARRATION = 'Deduction — returns exceeded sales';
 
+interface NettedCell {
+  outlet: string;
+  field: string;
+  credit: number;
+  deduction: number;
+  net: number;
+}
+
+const gIN = (n: number) => Math.round(n).toLocaleString('en-IN');
+
+/** Narration of a cell where a credit and a deduction (returns) of the same outlet × field were netted. */
+export function nettedNarration(credit: number, deduction: number): string {
+  return `Net of credit +${gIN(credit)} and deduction −${gIN(deduction)} (returns)`;
+}
+
 /**
- * "About" sheet of a credit-upload file that DEDUCTS (owner 2026-12-21): what the negative cells are, the totals
- * (credited / deducted / net, by cell), how to apply them and what the upload does when the client's deduction
- * switch is off. Plain words, one line per row.
+ * "About" sheet of a credit-upload file with deductions (owner 2026-12-21): what the negative cells are, the totals
+ * (credited / deducted / net, by cell), every netted cell, deductions left out because the client's upload switch is
+ * OFF, how to apply them and what the upload does when the switch is off. Plain words, one line per row.
  */
 async function writeDeductionAboutSheet(
   preview: ComputePreview,
   out: XlsxStreamWriter,
   t: { creditedCells: number; credited: number; deductedCells: number; deducted: number },
+  x: { deductionRowsIn: number; netted: NettedCell[]; notExportable: ComputePreview['rows'] },
 ): Promise<void> {
-  const g = (n: number) => Math.round(n).toLocaleString('en-IN');
+  const g = gIN;
   const about = await out.addSheet('About', ['About this file']);
   const lines: string[] = [];
   if (preview.deductionsOnlyAfterBatch) {
     lines.push(
-      `DEDUCTIONS ONLY — this run's credits were already put in the in-portal credit batch${
+      `DEDUCTIONS ONLY — this run's credits were already put in the confirmed in-portal credit batch${
         preview.deductionsOnlyAfterBatch.batchCode ? ` ${preview.deductionsOnlyAfterBatch.batchCode}` : ''
       }, which never deducts. This file carries only the deductions that batch left out.`,
     );
   }
-  lines.push(
-    `Negative values are DEDUCTIONS — sales returns exceeded sales on rate rules (narration "${DEDUCTION_NARRATION}").`,
-    `Credited: ${g(t.creditedCells)} cell${t.creditedCells === 1 ? '' : 's'}, +${g(t.credited)} pts · Deducted: ${g(t.deductedCells)} cell${t.deductedCells === 1 ? '' : 's'}, −${g(t.deducted)} pts · Net: ${t.credited - t.deducted < 0 ? '−' : ''}${g(Math.abs(t.credited - t.deducted))} pts.`,
-    'Rows of the same outlet and credit field are added into one cell, so a credit and a deduction on the same field show as their net value.',
-    'Nothing has been deducted yet. The points are deducted only when this file is uploaded in Credits & Payouts → Upload and the batch is confirmed.',
-    "Deductions are applied only when this client's credit-upload deduction switch is ON. If it is OFF the upload refuses the negative rows (\"Amount cannot be negative\") — remove them or ask Gifsy to turn deductions on.",
-    "A deduction can take an outlet's wallet below zero; it is then repaid from future points.",
-  );
+  if (x.notExportable.length > 0) {
+    const pts = x.notExportable.reduce((s, r) => s - (r.points as number), 0);
+    lines.push(
+      `NOT EXPORTABLE — this client's credit-upload deduction switch is OFF, so ${g(x.notExportable.length)} deduction row${
+        x.notExportable.length === 1 ? '' : 's'
+      } (−${g(pts)} pts, returns exceeded sales) are NOT in this file and cannot be applied. Ask Gifsy to turn deductions on, then re-run.`,
+    );
+    for (const r of x.notExportable) lines.push(`  Not exportable — upload switch is OFF: ${r.outletCode} · ${fieldHeader(r)} · −${g(-(r.points as number))} pts`);
+  }
+  if (x.deductionRowsIn > 0) {
+    lines.push(
+      `Negative values are DEDUCTIONS — sales returns exceeded sales on rate rules (narration "${DEDUCTION_NARRATION}"). ${g(x.deductionRowsIn)} deduction row${x.deductionRowsIn === 1 ? '' : 's'} went into this file.`,
+      `Credited: ${g(t.creditedCells)} cell${t.creditedCells === 1 ? '' : 's'}, +${g(t.credited)} pts · Deducted: ${g(t.deductedCells)} cell${t.deductedCells === 1 ? '' : 's'}, −${g(t.deducted)} pts · Net: ${t.credited - t.deducted < 0 ? '−' : ''}${g(Math.abs(t.credited - t.deducted))} pts.`,
+      'Rows of the same outlet and credit field are added into one cell, so a credit and a deduction on the same field show as their net value.',
+    );
+    if (x.netted.length > 0) {
+      lines.push(`Netted cells (${g(x.netted.length)}) — outlet · field · credit · deduction · net in the file:`);
+      for (const c of x.netted) {
+        lines.push(`  ${c.outlet} · ${c.field} · +${g(c.credit)} · −${g(c.deduction)} · ${c.net < 0 ? '−' : ''}${g(Math.abs(c.net))}`);
+      }
+    }
+    lines.push(
+      'Nothing has been deducted yet. The points are deducted only when this file is uploaded in Credits & Payouts → Upload and the batch is confirmed.',
+      "Deductions are applied only when this client's credit-upload deduction switch is ON. If it is OFF the upload refuses the negative rows (\"Amount cannot be negative\") — remove them or ask Gifsy to turn deductions on.",
+      "A deduction can take an outlet's wallet below zero; it is then repaid from future points.",
+    );
+  }
   for (const line of lines) await about.addRow([line]);
 }
 

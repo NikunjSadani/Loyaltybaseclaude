@@ -217,8 +217,14 @@ export class PointsComputeController {
   async simulate(@CurrentUser() user: JwtPayload, @Body() dto: SimulateComputeDto) {
     // The tenant's "returns can make rate points negative" setting (owner 2026-12-21) — so the simulator shows what a
     // real run would (cached read; display only, no money).
-    const s = await this.tenantSettings.getEffectiveSettings(user.clientId);
-    return this.compute.simulate(user, dto, { allowNegativeRatePoints: s.pointsEngine.allowNegativeRatePoints === true });
+    const [s, returnsMeasureKpis] = await Promise.all([
+      this.tenantSettings.getEffectiveSettings(user.clientId),
+      this.compute.returnsMeasureKpis(user.clientId),
+    ]);
+    return this.compute.simulate(user, dto, {
+      allowNegativeRatePoints: s.pointsEngine.allowNegativeRatePoints === true,
+      returnsMeasureKpis,
+    });
   }
 
   /**

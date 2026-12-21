@@ -593,7 +593,47 @@ at 0" (only when present); the payout report adds held rows + "Payout Not Deduct
   "… — deduction not applied for <period>; the rule computed −N pts (returns exceeded sales)"); summed apart as
   `kycExcluded.withheldDeductionPoints` / report column "Deductions Not Applied (KYC)" — never in "Points Not Paid".
   (**Owner to confirm** — a non-payable outlet is neither paid nor charged for the period.)
-- **Payout tracker** shows the same signed points (see PAYOUT-TRACKER.md §11).
+- **Payout tracker** shows the same signed points (see PAYOUT-TRACKER.md §10a).
+
+**Dual money audit fix round (2026-12-21) — supersedes the text above where they differ.**
+- **I2 — only real sales / returns measures count.** A "returns measure" = a NUMBER input reading the ACHIEVEMENT
+  (`kpiCode` or `achievement:<kpi>`) of a KPI that has an ENABLED Sales-Import definition with measure AMOUNT or
+  QUANTITY (`SalesKpiDefinition`; PRODUCT_COUNT, targets, `pct:`, segments, visibility and uploaded KPIs never count).
+  The compute reads those codes only when some stored achievement of the run is negative (no extra query otherwise);
+  the simulator reads them too. A tenant without Sales Import (Deoleo) therefore never sees a deduction or the "Held at
+  0 — returns exceeded sales" reason. On a gated rule the reason is shown only when the accrual steps, had the gate
+  passed, would have ended below 0 BECAUSE of returns (a formula guarded with `max(x, 0)` or a milestone that outweighs
+  the returns → plain gate reason).
+- **I1 — deduct only the returns-driven part.** `returnsNeg` = Σ the negative deltas of rate / formula steps that read a
+  negative returns measure; the deduction = `max(points, returnsNeg)` (never more negative than returns caused; an
+  unrelated negative part still clamps to 0). A single formula that mixes a returns measure and other terms counts its
+  whole negative delta (cannot be split).
+- **N5** — a result between −1 and 0 that rounds to 0 is 0 with the "Held at 0" reason (no would-be amount).
+- **#10** — `returnsWouldBe` (the grey "would be −50") is set only for tenants with the setting ON; OFF tenants see the
+  reason only.
+- **I3 — the upload switch is a precondition.** The settings PUT refuses turning the setting ON while the client's
+  `creditUploadNegativeDeductions` is OFF ("Turn on this client's credit-upload deductions first — negative points can
+  only ever be applied by uploading the credit file."); GET returns `creditUploadNegativeDeductions`; the page explains.
+  If the upload switch is turned off later, the preview carries `deductionsNotExportable: true` (red warning): the
+  deduction rows stay visible but are left out of the credit file, its `sourceKey` and its release (paid pairs), the file
+  carries the credits only and its About sheet lists each deduction as "Not exportable — upload switch is OFF"; commit's
+  `deductionsNotApplied.message` says the switch is OFF.
+- **N1 — switches read uncached on every money path.** When the cached settings say ON, previewCompute (used by the
+  preview, commit and the export build alike) re-reads `allowNegativeRatePoints` AND the upload switch UNCACHED, so all
+  three agree and a switch turned OFF takes effect at once. Cached OFF → no extra query (OFF tenants byte-identical);
+  turning ON takes effect after the settings cache (≤ 5 min).
+- **I4 — deductions-only file only after a CONFIRMED batch.** While the same-run in-portal batch is PENDING_CONFIRM the
+  credit file stays refused ("confirm it in Credits & Payouts"). The credits upload's REPEAT_DEDUCTION check now also
+  sees deduction rows in OTHER batches of the period still AWAITING confirmation (`priorDeductions` → `pending: true`,
+  "Also deducted in batch …, still awaiting confirmation — confirming both would deduct twice"; tick required). Shared
+  credits code, but only batches carrying a negative POINTS row can match (tenants without deductions see nothing new).
+- **N3** — `kycExcluded.rows / outlets / codes / byReason` count credits only; withheld deductions are
+  `withheldDeductionRows` + `withheldDeductionPoints` (the page shows them on their own line).
+- **Credit-file netting (surfaces #1).** The About sheet is written whenever ANY deduction row went into the file
+  (counted before netting) and lists every netted cell (outlet · field · credit · deduction · net); a netted negative
+  cell's narration is "Net of credit +X and deduction −Y (returns)".
+- Page copy: "Points to credit" (was "Credited points"); settings help text says a gate / floor keeps 0 but a passing
+  gate can still go negative on returns.
 
 Code: `points-engine.helper.ts` (evaluator), `points-compute.service.ts` (`returnsReason` / `returnsFields`, totals,
 commit), `points-compute-kyc.ts`, `points-compute-releases.ts` (`deductionsOnlyPreview`, `creditedInPortalBySameRun`,

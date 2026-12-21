@@ -699,6 +699,8 @@ describe('returns exceeded sales — deduction rows and pay-once (owner 2026-12-
     const batch = prior({ id: 'batch:b1', route: 'directCredit', key: 'pe_run', batchCode: 'CB-1', batchStatus: 'CONFIRMED', paid: new Set([P('A')]) });
     expect(creditedInPortalBySameRun([batch], 'pe_run')).toBe(batch);
     expect(creditedInPortalBySameRun([batch], 'pe_other')).toBeUndefined();
+    // audit I4: a batch still AWAITING confirmation does not open the deductions-only file
+    expect(creditedInPortalBySameRun([{ ...batch, batchStatus: 'PENDING_CONFIRM' }], 'pe_run')).toBeUndefined();
     expect(findConflicts([batch], 'creditUpload', `pe_run${DEDUCTIONS_ONLY_SUFFIX}`, true)).toEqual([]);
     expect(findConflicts([batch], 'creditUpload', 'pe_run', true)).toEqual([batch]); // the FULL file would credit twice
     expect(findConflicts([batch], 'creditUpload', `pe_other${DEDUCTIONS_ONLY_SUFFIX}`, true)).toEqual([batch]);
@@ -716,6 +718,18 @@ describe('returns exceeded sales — deduction rows and pay-once (owner 2026-12-
     expect(withDed!.refused.creditUpload).toBeUndefined();
     const noDed = await describeReleases(d as never, admin, runFactsOf(preview([pts('A', 200)], { sourceKey: 'pe_run' })));
     expect(noDed!.refused.creditUpload).toMatch(/already been paid by credit batch CB-1/);
+  });
+
+  it('audit I3: upload switch OFF (deductionsNotExportable) → deduction pairs are not released and there is no deductions file', () => {
+    const p = preview([pts('A', 200), pts('B', -50)], { sourceKey: 'pe_run', deductionsNotExportable: true });
+    expect([...runReleaseOf(p, 'creditUpload').paid]).toEqual([P('A')]);
+    expect(runFactsOf(p).points.deductions).toBeUndefined();
+  });
+
+  it('audit I4: describeReleases keeps the credit file refused while the same-run batch is PENDING_CONFIRM', async () => {
+    const d = db({ batches: [{ id: 'b1', batchCode: 'CB-1', status: 'PENDING_CONFIRM', uploadedBy: 'u1', createdAt: new Date(), rows: [{ outletId: 'A', fieldId: 'cf1', amount: 200 }], sourceKey: 'pe_run' }] });
+    const v = await describeReleases(d as never, admin, runFactsOf(run()));
+    expect(v!.refused.creditUpload).toMatch(/confirm it in Credits & Payouts/);
   });
 
   it('void: a credit-upload file whose DEDUCTION rows sit in a batch looks used (refused); a payout report ignores them', async () => {

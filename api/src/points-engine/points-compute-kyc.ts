@@ -160,6 +160,7 @@ export function applyKycGate(
   let withheldPoints = 0;
   let withheldPayoutRupees = 0;
   let withheldDeductionPoints = 0;
+  let withheldDeductionRows = 0;
   for (const r of rows) {
     if (r.status !== 'OK') continue;
     const p = payability.get(r.outletCode) ?? { payable: false, reason: 'KYC not approved (no KYC submitted)' };
@@ -184,14 +185,20 @@ export function applyKycGate(
     r.points = undefined;
     r.payoutRupees = undefined;
     r.explanation = undefined;
+    if (amount < 0) {
+      // Audit N3: a withheld DEDUCTION is not a "not paid" outlet — counted apart (rows + points), never in the banner's
+      // outlet / row counts or codes.
+      withheldDeductionRows++;
+      withheldDeductionPoints += -amount;
+      continue;
+    }
     withheldRows++;
     if (isPayout) withheldPayoutRupees += amount;
-    else if (amount < 0) withheldDeductionPoints += -amount;
     else withheldPoints += amount;
     codes.add(r.outletCode);
     reasonByCode.set(r.outletCode, reason);
   }
-  if (withheldRows === 0) return undefined;
+  if (withheldRows === 0 && withheldDeductionRows === 0) return undefined;
   const reasonCounts = new Map<string, number>();
   for (const reason of reasonByCode.values()) reasonCounts.set(reason, (reasonCounts.get(reason) ?? 0) + 1);
   return {
@@ -203,6 +210,6 @@ export function applyKycGate(
       .map(([reason, outlets]) => ({ reason, outlets })),
     withheldPoints,
     withheldPayoutRupees,
-    ...(withheldDeductionPoints > 0 ? { withheldDeductionPoints } : {}),
+    ...(withheldDeductionRows > 0 ? { withheldDeductionPoints, withheldDeductionRows } : {}),
   };
 }

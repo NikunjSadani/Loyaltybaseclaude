@@ -85,6 +85,7 @@ describe('PointsEngineSettingsController â€” allowNegativeRatePoints (returns â†
       getEffectiveSettings: jest.fn(),
       getPointsEngineFirstLiveMonthUncached: jest.fn(async () => null),
       getPointsEngineAllowNegativeRatePointsUncached: jest.fn(async () => true),
+      getCreditUploadNegativeDeductionsUncached: jest.fn(async () => true),
     };
     const c = new PointsEngineSettingsController(adminCore as never, ts as never);
     const r1 = await c.set(owner, { clientId: 'bajaj', enabled: true, directCreditEnabled: false });
@@ -99,12 +100,33 @@ describe('PointsEngineSettingsController â€” allowNegativeRatePoints (returns â†
     expect(adminCore.upsertSetting.mock.calls[3][1].value).toEqual({ enabled: true, directCreditEnabled: false, allowNegativeRatePoints: true });
   });
 
+  it('audit I3: turning it ON is refused while the client\'s credit-upload deductions are OFF; OFF / omitted is never refused', async () => {
+    const adminCore = { upsertSetting: jest.fn() };
+    const ts = {
+      getEffectiveSettings: jest.fn(),
+      getPointsEngineFirstLiveMonthUncached: jest.fn(async () => null),
+      getPointsEngineAllowNegativeRatePointsUncached: jest.fn(async () => true),
+      getCreditUploadNegativeDeductionsUncached: jest.fn(async () => false),
+    };
+    const c = new PointsEngineSettingsController(adminCore as never, ts as never);
+    await expect(c.set(owner, { clientId: 'bajaj', enabled: true, directCreditEnabled: false, allowNegativeRatePoints: true })).rejects.toThrow(
+      "Turn on this client's credit-upload deductions first â€” negative points can only ever be applied by uploading the credit file.",
+    );
+    expect(adminCore.upsertSetting).not.toHaveBeenCalled();
+    await c.set(owner, { clientId: 'bajaj', enabled: true, directCreditEnabled: false, allowNegativeRatePoints: false });
+    await c.set(owner, { clientId: 'bajaj', enabled: true, directCreditEnabled: false });
+    expect(adminCore.upsertSetting).toHaveBeenCalledTimes(2);
+  });
+
   it('GET returns the effective flag (false by default)', async () => {
     const ts = {
       getEffectiveSettings: jest.fn(async () => ({ pointsEngine: { enabled: true, directCreditEnabled: false, firstLiveMonth: null, allowNegativeRatePoints: false } })),
     };
     const c = new PointsEngineSettingsController({} as never, ts as never);
-    expect(await c.get({ sub: 'c', role: 'CLIENT_ADMIN', clientId: 'deoleo', phone: '', name: 'C' } as never, {})).toMatchObject({ allowNegativeRatePoints: false });
+    expect(await c.get({ sub: 'c', role: 'CLIENT_ADMIN', clientId: 'deoleo', phone: '', name: 'C' } as never, {})).toMatchObject({
+      allowNegativeRatePoints: false,
+      creditUploadNegativeDeductions: false,
+    });
     ts.getEffectiveSettings.mockResolvedValue({ pointsEngine: { enabled: true, directCreditEnabled: false, firstLiveMonth: null, allowNegativeRatePoints: true } });
     expect(await c.get({ sub: 'c', role: 'CLIENT_ADMIN', clientId: 'bajaj', phone: '', name: 'C' } as never, {})).toMatchObject({ allowNegativeRatePoints: true });
   });

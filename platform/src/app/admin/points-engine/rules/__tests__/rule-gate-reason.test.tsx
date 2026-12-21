@@ -152,4 +152,30 @@ describe('Simulator — returns exceeded sales (owner 2026-12-21)', () => {
     expect(screen.getByTestId('sim-reason').textContent).toBe('Reason: Held at 0 — returns exceeded sales');
     expect(screen.queryByTestId('sim-deduction')).not.toBeInTheDocument();
   });
+
+  it('G6: simulator numbers use the en-IN grouping (lakh) — positive, deduction and would-be', async () => {
+    simulate.mockResolvedValue({
+      success: true,
+      data: {
+        valid: true, errors: [],
+        outcome: { status: 'OK', points: -150000, trace: [], reason: 'Deduction — returns exceeded sales', negativeFromReturns: { applied: true } },
+      },
+    } as never);
+    const { unmount } = render(<SimulatorPanel draft={RATE_DRAFT} />);
+    expect((await screen.findByTestId('sim-deduction')).textContent).toMatch(/−1,50,000/);
+    unmount();
+    simulate.mockResolvedValue({
+      success: true,
+      data: {
+        valid: true, errors: [],
+        outcome: { status: 'OK', points: 0, trace: [], reason: 'Held at 0 — returns exceeded sales', negativeFromReturns: { applied: false, wouldBe: -250000 } },
+      },
+    } as never);
+    const second = render(<SimulatorPanel draft={RATE_DRAFT} />);
+    expect((await screen.findByTestId('sim-would-be')).textContent).toBe('Would be −2,50,000 — held at 0');
+    second.unmount();
+    simulate.mockResolvedValue({ success: true, data: { valid: true, errors: [], outcome: { status: 'OK', points: 1250000, trace: [] } } } as never);
+    render(<SimulatorPanel draft={RATE_DRAFT} />);
+    expect(await screen.findByText('12,50,000')).toBeInTheDocument();
+  });
 });

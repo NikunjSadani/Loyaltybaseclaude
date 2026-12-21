@@ -137,6 +137,9 @@ export default function PointsEngineSettingsPage() {
 
   if (!settings) return null;
 
+  // The client's credit-upload deduction switch (read-only here). Deny-by-default: anything but an explicit true = OFF.
+  const uploadDeductionsOff = settings.creditUploadNegativeDeductions !== true;
+
   return (
     <div className="fade-in mx-auto max-w-2xl p-6">
       <header className="mb-6">
@@ -201,16 +204,34 @@ export default function PointsEngineSettingsPage() {
             <div>
               <p className="text-sm font-semibold text-gray-900">Returns can make points negative (rate rules)</p>
               <p className="mt-0.5 text-sm text-gray-500" data-testid="negative-points-help">
-                When returns are more than sales, a rate rule can give negative points (e.g. −10 cases × 5 = −50 points).
-                Rules with a gate still give 0, and ₹ payouts never go negative. Nothing is deducted automatically —
-                &ldquo;Credit in portal&rdquo; never deducts; deductions happen only when you download the credit-upload file
-                and upload it in Credits &amp; Payouts → Upload (this client&apos;s credit-upload deduction switch must be on).
+                When returns are more than sales, a rate rule can give negative points (e.g. −10 cases × 5 = −50). If a
+                rule&apos;s gate fails, or a floor applies, it stays 0 — but a rule whose gates pass can still go negative on
+                returns. ₹ payouts never go negative. Nothing is deducted automatically — &ldquo;Credit in portal&rdquo; never
+                deducts; deductions happen only when you download the credit-upload file and upload it in Credits &amp;
+                Payouts → Upload (this client&apos;s credit-upload deduction switch must be on).
               </p>
+              {uploadDeductionsOff && !settings.allowNegativeRatePoints && (
+                <p className="mt-1.5 text-sm font-medium text-amber-700" data-testid="negative-points-needs-upload-switch">
+                  Turn on this client&apos;s credit-upload deductions first — negative points can only ever be applied by
+                  uploading the credit file.
+                </p>
+              )}
+              {uploadDeductionsOff && !!settings.allowNegativeRatePoints && (
+                <p
+                  className="mt-1.5 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-sm font-semibold text-red-700"
+                  data-testid="negative-points-upload-switch-off"
+                  role="alert"
+                >
+                  This is ON but the client&apos;s credit-upload deduction switch is OFF — deduction rows cannot be exported or
+                  applied; the credit file carries the credits only. Turn the credit-upload deductions back on, or turn this off.
+                </p>
+              )}
             </div>
           </div>
           <Toggle
             checked={!!settings.allowNegativeRatePoints}
-            disabled={!canEdit || saving}
+            // Can't be turned ON while the upload deduction switch is OFF (the server refuses it too); turning OFF is always allowed.
+            disabled={!canEdit || saving || (uploadDeductionsOff && !settings.allowNegativeRatePoints)}
             label="Returns can make points negative (rate rules)"
             onChange={(v) => {
               patch({ allowNegativeRatePoints: v });

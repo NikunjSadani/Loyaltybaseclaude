@@ -27,7 +27,8 @@
  * NEGATIVE POINTS (owner 2026-12-21, tenant opt-in `pointsEngine.allowNegativeRatePoints`): a BSC engine row with
  * `returns === 'DEDUCTION'` (read from that field, never the reason text) carries NEGATIVE points — laid out as-is
  * (signed, with its reason), so the outlet's Total / Final Points match the engine. When such rows reach the report a
- * client note says so (deductionClientNote — only applied when the credit file is uploaded). A `HELD_AT_ZERO` row is
+ * client note says so (deductionClientNote: outlets net negative on Final Points + Σ, and outlets with a negative part;
+ * plain words — any deduction is applied separately, via the engine's credit-upload file). A `HELD_AT_ZERO` row is
  * an ordinary 0 with the engine's "Held at 0 — returns exceeded sales" reason. No deduction rows → nothing new.
  *
  * Performance: one query per entity type (no per-outlet query); ~7,000 outlets.
@@ -761,16 +762,24 @@ export class PayoutTrackerDataService {
       }
     }
 
-    // Negative points (owner 2026-12-21, tenant opt-in): only when deduction rows actually reached the report.
-    const onReport = new Set(out.map((o) => o.code));
-    let dedOutlets = 0;
-    let dedPoints = 0;
-    for (const [code, amount] of deductionBy) {
-      if (!onReport.has(code) || amount >= 0) continue;
-      dedOutlets++;
-      dedPoints += -amount;
+    // Negative points (owner 2026-12-21, tenant opt-in): only when deduction rows actually reached the report. Counts =
+    // outlets whose Final Points (the Ws sheet's figure: base + FB1 + FB2 + a COMPUTED quarter-end bonus) are < 0, plus
+    // how many outlets have any negative part.
+    let withNegativePart = 0;
+    let netNegative = 0;
+    let netNegativePoints = 0;
+    for (const o of out) {
+      if (!(deductionBy.get(o.code)! < 0)) continue;
+      withNegativePart++;
+      const b = o.bsc;
+      const bonus = isQuarterEnd && o.bonusStatus === 'computed' && Number.isFinite(o.consistencyBonus) ? (o.consistencyBonus as number) : 0;
+      const finalPoints = (b?.base.amount ?? 0) + (b?.fb1.amount ?? 0) + (b?.fb2.amount ?? 0) + bonus;
+      if (finalPoints < 0) {
+        netNegative++;
+        netNegativePoints += -finalPoints;
+      }
     }
-    if (dedOutlets > 0) clientNote(deductionClientNote(dedOutlets, dedPoints));
+    if (withNegativePart > 0) clientNote(deductionClientNote(netNegative, netNegativePoints, withNegativePart));
 
     // salesAsOf = the LAST INVOICE DAY in the applied DMS file (SalesDaySet.lastDay) — not the apply time. Without a
     // day set, fall back to the apply time, labelled as such.

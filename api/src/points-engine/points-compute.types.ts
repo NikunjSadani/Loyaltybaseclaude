@@ -199,6 +199,12 @@ export interface ComputePreview {
   /** True when the tenant setting `pointsEngine.allowNegativeRatePoints` is ON (present only then). */
   allowNegativeRatePoints?: boolean;
   /**
+   * Audit I3: the setting is ON but the client's credit-upload deduction switch (`creditUploadNegativeDeductions`) is
+   * OFF, and the run has deduction rows. They stay visible but are NOT exportable: left out of the credit file (listed
+   * on its About sheet as "not exportable — upload switch is OFF"), its key and its release. Loud warning on the page.
+   */
+  deductionsNotExportable?: boolean;
+  /**
    * INTERNAL (never on a preview response): set only on the derived preview the credit-upload file is built from when
    * this same run's credits are already in an in-portal batch — the file then carries ONLY the deduction rows.
    */
@@ -288,4 +294,6 @@ export interface KycExcludedSummary {
    * never deducted (an outlet that is not paid for the period is not charged for it either). Not in withheldPoints.
    */
   withheldDeductionPoints?: number;
+  /** Deduction rows withheld (audit N3: NOT in `rows` / `outlets` / `codes` / `byReason`, which count credits only). */
+  withheldDeductionRows?: number;
 }

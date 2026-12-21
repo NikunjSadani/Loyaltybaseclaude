@@ -103,7 +103,8 @@ export function runReleaseOf(preview: ComputePreview, route: ReleaseRoute): RunR
     const amount = payout ? r.payoutRupees ?? 0 : r.points ?? 0;
     // The credit-upload FILE also releases its DEDUCTION rows (negative points, tenant opt-in 2026-12-21) — a file that
     // only deducts still locks the period (no second deduction file). In-portal credit never carries them.
-    if (r.status === 'OK' && (amount > 0 || (route === 'creditUpload' && amount < 0))) paid.add(pair);
+    // …unless the client's upload deduction switch is OFF (audit I3): then the file does not carry them.
+    if (r.status === 'OK' && (amount > 0 || (route === 'creditUpload' && amount < 0 && !preview.deductionsNotExportable))) paid.add(pair);
     else if (r.status === 'SKIP' && r.skipKind === 'KYC_NOT_APPROVED') withheld.add(pair);
     else continue;
     if (r.fieldName) fieldNames[r.fieldId] = r.fieldName;
@@ -424,14 +425,18 @@ export function findConflicts(priors: PriorRelease[], route: ReleaseRoute, key: 
 /** Suffix of a deductions-only credit file's release key: "<run sourceKey>#deductions". */
 export const DEDUCTIONS_ONLY_SUFFIX = '#deductions';
 
-/** The LIVE / PENDING in-portal credit batch of THIS very run (same sourceKey), if any. */
+/** The CONFIRMED (live, not awaiting confirmation) in-portal credit batch of THIS very run (same sourceKey), if any. */
 export function creditedInPortalBySameRun(priors: PriorRelease[], sourceKey: string): PriorRelease | undefined {
-  return priors.find((p) => p.route === 'directCredit' && (p.state === 'LIVE' || p.state === 'PENDING') && p.key === sourceKey);
+  // Audit I4: only a CONFIRMED batch (credits actually applied) — while it is pending the credit file stays refused.
+  return priors.find(
+    (p) => p.route === 'directCredit' && p.state === 'LIVE' && p.key === sourceKey && !!p.batchStatus && p.batchStatus !== 'PENDING_CONFIRM',
+  );
 }
 
 /** The run's DEDUCTION pairs (OK POINTS rows with points < 0). */
 export function deductionPairsOf(preview: ComputePreview): Set<string> {
   const out = new Set<string>();
+  if (preview.deductionsNotExportable) return out; // not exportable (upload switch OFF) → no deductions file (audit I3)
   for (const r of preview.rows) {
     if (r.status === 'OK' && r.awardType !== 'PAYOUT' && r.fieldId && typeof r.points === 'number' && r.points < 0) out.add(pairOf(r.outletCode, r.fieldId));
   }

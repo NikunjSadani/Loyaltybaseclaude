@@ -11,7 +11,7 @@
  *   GET /v1/admin/points-engine/settings?clientId=                                     (GIFSY any / tenant own)
  */
 
-import { Body, Controller, ForbiddenException, Get, Put, Query } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, Put, Query } from '@nestjs/common';
 import { AdminCoreService } from '../admin-core/admin-core.service';
 import { TenantSettingsService } from '../tenant/tenant-settings.service';
 import { UpsertSettingDto } from '../admin-core/dto/settings.dto';
@@ -22,6 +22,10 @@ import {
   GetPointsEngineSettingsQueryDto,
   SetPointsEngineSettingsDto,
 } from './dto/points-engine-settings.dto';
+
+/** Refusal when negative rate points are turned ON while the client's credit-upload deductions are OFF (audit I3). */
+export const ALLOW_NEGATIVE_NEEDS_UPLOAD_DEDUCTIONS =
+  "Turn on this client's credit-upload deductions first — negative points can only ever be applied by uploading the credit file.";
 
 @Controller('admin/points-engine/settings')
 export class PointsEngineSettingsController {
@@ -45,6 +49,8 @@ export class PointsEngineSettingsController {
       directCreditEnabled: s.pointsEngine.directCreditEnabled,
       firstLiveMonth: s.pointsEngine.firstLiveMonth ?? null,
       allowNegativeRatePoints: s.pointsEngine.allowNegativeRatePoints === true,
+      // The client's credit-upload deduction switch — negative points can only ever be applied through it (audit I3).
+      creditUploadNegativeDeductions: s.creditUploadNegativeDeductions === true,
     };
   }
 
@@ -74,6 +80,11 @@ export class PointsEngineSettingsController {
       dto.firstLiveMonth === undefined
         ? await this.tenantSettings.getPointsEngineFirstLiveMonthUncached(dto.clientId)
         : dto.firstLiveMonth;
+    // Audit I3: turning negative rate points ON needs the client's credit-upload deduction switch ON (read uncached) —
+    // the upload is the only place a deduction can ever be applied.
+    if (dto.allowNegativeRatePoints === true && !(await this.tenantSettings.getCreditUploadNegativeDeductionsUncached(dto.clientId))) {
+      throw new BadRequestException(ALLOW_NEGATIVE_NEEDS_UPLOAD_DEDUCTIONS);
+    }
     // allowNegativeRatePoints omitted → keep the stored value (same rule as firstLiveMonth). Stored only when true, so
     // every tenant that never turns it on keeps a byte-identical `pointsEngine` row.
     const allowNegativeRatePoints =
