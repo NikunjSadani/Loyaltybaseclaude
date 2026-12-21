@@ -788,6 +788,26 @@ describe('BillingProgressCard — Target vs Sales download', () => {
     );
   });
 
+  it('BP21b (staging 2026-12-21): renamed type → the "For:" line + tooltip say the tenant label; the request keeps the CODE', async () => {
+    signInAs('CLIENT_ADMIN');
+    setOutletTypeOverrides([['RETAIL', 'RLP']]);
+    try {
+      const fn = mockFetch(() => payload());
+      render(<Harness />);
+      await screen.findByTestId('billing-totals');
+      fireEvent.change(await screen.findByTestId('billing-outlet-type'), { target: { value: 'RETAIL' } });
+      const btn = await screen.findByTestId('billing-tvs-download');
+      await waitFor(() => expect(screen.getByTestId('billing-tvs-download-for')).toHaveTextContent('Outlet type: RLP'));
+      expect(screen.getByTestId('billing-tvs-download-for')).not.toHaveTextContent('RETAIL');
+      expect(btn.getAttribute('title')).toContain('Outlet type: RLP');
+      fireEvent.click(btn);
+      await waitFor(() => expect(calls(fn, '/api/admin/reports/target-vs-sales?').length).toBe(1));
+      expect(calls(fn, '/api/admin/reports/target-vs-sales?')[0]).toContain('outletType=RETAIL');
+    } finally {
+      resetOutletTypeOverrides();
+    }
+  });
+
   it('BP22: no filters → only the month is sent ("All programmes · All outlet types · Everyone")', async () => {
     signInAs('GIFSY_ADMIN');
     const fn = mockFetch(() => payload());
@@ -1073,7 +1093,7 @@ describe('BillingProgressCard — tenant outlet-type labels (owner 2026-12-16)',
     expect(ot).toHaveDisplayValue('BSC');
     const dd = screen.getByTestId('billing-drilldown');
     // The filter line is the drill-down modal's description (rendered in the modal header).
-    expect(screen.getByText(/Outlet type: BSC/)).toBeInTheDocument();
+    expect(screen.getAllByText(/Outlet type: BSC/).length).toBeGreaterThan(0);
     expect(within(dd).getAllByText('RLP').length).toBeGreaterThan(0);
     expect(within(dd).queryByText('RETAIL')).toBeNull();
   });
@@ -1082,7 +1102,7 @@ describe('BillingProgressCard — tenant outlet-type labels (owner 2026-12-16)',
     const ot = await openWithType('WHOLESALE');
     expect(ot).toHaveDisplayValue('WHOLESALE');
     const dd = screen.getByTestId('billing-drilldown');
-    expect(screen.getByText(/Outlet type: WHOLESALE/)).toBeInTheDocument();
+    expect(screen.getAllByText(/Outlet type: WHOLESALE/).length).toBeGreaterThan(0);
     expect(within(dd).getAllByText('RETAIL').length).toBeGreaterThan(0);
   });
 });
