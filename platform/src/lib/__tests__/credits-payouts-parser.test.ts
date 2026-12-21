@@ -404,6 +404,76 @@ describe('E6/E7 — typeLabel ≠ code (Bajaj regression)', () => {
   });
 });
 
+// ─── NA — a value on a Not Applicable field is never swallowed (owner 2026-12-21, platform-wide approved) ──
+describe('NA — values on a Not Applicable field', () => {
+  const OPTS = { ...DEFAULT_OPTS, fields: [FIELD_NA] };
+  const naRow = async (value: string | number, extra: Record<string, unknown> = {}) => {
+    const { parseCreditUpload } = await import('../credits-payouts-parser');
+    const result = parseCreditUpload(buildXlsx(makeHeaders([FIELD_NA]), [['WS-001', 'Anand Wholesale', value, '']]), { ...OPTS, ...extra });
+    return { result, row: result.rows.find((r) => r.outletId === 'WS-001')! };
+  };
+
+  it('NA1: switch OFF — a negative value is an ERROR naming the NA field + the value, plus "Amount cannot be negative"; blocks the file', async () => {
+    const { result, row } = await naRow(-320);
+    expect(row.status).toBe('ERROR');
+    expect(row.errors).toEqual([
+      'Field "NA Field" is set to Not Applicable (NA) for outlet type "WHOLESALER" — a value (here -320) can\'t be applied; remove it.',
+      'Amount cannot be negative (got -320).',
+    ]);
+    expect(row.originalAmount).toBe(-320);
+    expect(result.hasErrors).toBe(true);
+    expect(result.canProceed).toBe(false);
+    expect(result.summary.skipped).toBe(0);
+  });
+
+  it('NA2: switch ON — a negative value on an NA field is STILL an ERROR (never a deduction, never a skip)', async () => {
+    const { result, row } = await naRow(-320, { negativeDeductions: true });
+    expect(row.status).toBe('ERROR');
+    expect(row.errors).toEqual([
+      'Field "NA Field" is set to Not Applicable (NA) for outlet type "WHOLESALER" — a value (here -320) can\'t be applied; remove it.',
+    ]);
+    expect(row.amount).toBe(0);
+    expect(result.summary.deducted).toBe(0);
+    expect(result.canProceed).toBe(false);
+  });
+
+  it('NA3: a positive value → an explicit SKIP carrying the typed value (originalAmount + "Value N NOT applied")', async () => {
+    const { result, row } = await naRow(500);
+    expect(row.status).toBe('SKIP');
+    expect(row.originalAmount).toBe(500);
+    expect(row.skipReason).toBe(
+      'Value 500 NOT applied — Field "NA Field" is set to Not Applicable (NA) for outlet type "WHOLESALER". Configure its award type in Field Configuration to credit this outlet, or remove the value.',
+    );
+    expect(result.hasErrors).toBe(false);
+    expect(result.summary.rounded).toBe(0); // a SKIP is never counted as "rounded"
+  });
+
+  it('NA4: a decimal positive keeps its typed value; a non-numeric entry is named in the reason', async () => {
+    expect((await naRow(12.5)).row).toMatchObject({ status: 'SKIP', originalAmount: 12.5 });
+    const text = (await naRow('abc')).row;
+    expect(text.status).toBe('SKIP');
+    expect(text.originalAmount).toBeUndefined();
+    expect(text.skipReason).toMatch(/^Value "abc" NOT applied — Field "NA Field" is set to Not Applicable/);
+  });
+
+  it('NA5: zero / blank on an NA field stays a plain skip (no value to report)', async () => {
+    const zero = (await naRow('0.00')).row;
+    expect(zero.status).toBe('SKIP');
+    expect(zero.originalAmount).toBeUndefined();
+    expect(zero.skipReason).toMatch(/^Field "NA Field" is set to Not Applicable \(NA\)/);
+    expect((await naRow('')).row.skipReason).toBe('Value is blank or zero — nothing to credit for this row.');
+  });
+
+  it('NA6: unknown outlet with a negative value → the "not found" + negative errors as before (NA needs a known outlet)', async () => {
+    const { parseCreditUpload } = await import('../credits-payouts-parser');
+    const result = parseCreditUpload(buildXlsx(makeHeaders([FIELD_NA]), [['XX-999', 'Ghost', -5, '']]), OPTS);
+    const row = result.rows.find((r) => r.outletId === 'XX-999')!;
+    expect(row.status).toBe('ERROR');
+    expect(row.errors[0]).toMatch(/not found/);
+    expect(row.errors).toContain('Amount cannot be negative (got -5).');
+  });
+});
+
 // ─── F — Duplicate detection ──────────────────────────────────────────────────
 
 describe('F — Duplicate detection', () => {

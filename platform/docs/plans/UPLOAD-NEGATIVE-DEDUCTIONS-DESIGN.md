@@ -309,3 +309,21 @@ amount 0 are refused. `ALL_CLIENTS = true` (owner: every client, Deoleo included
 - **Expiry in "after" (U5):** the deduction expires due lots after the file's credits land, so after = balance + held +
   credits − min(due, max(0, balance + held + credits)) − deductions (preview `dueExpiry` is now the raw due total).
 - **Saved pending batch + hard block:** the screen says how to resolve it and retry — never "upload again".
+
+## 14. Values on a Not Applicable field (owner 2026-12-21, platform-wide approved — every client)
+
+Before: the parser's "field is Not Applicable (NA) for this outlet type" check ran BEFORE the negative check, so a
+negative value on an NA field was silently counted as one more skip, and a positive value on an NA field was a skip
+row with no value shown (buried among the blank cells). Now (`platform/src/lib/credits-payouts-parser.ts`, rule 8):
+
+- **Negative value on an NA field → ERROR, whatever the deductions switch:** *"Field "X" is set to Not Applicable (NA)
+  for outlet type "T" — a value (here −N) can't be applied; remove it."* With the switch OFF the usual *"Amount cannot
+  be negative (got −N)."* is listed too. It is never a deduction. Any error blocks the file, as before.
+- **Other non-zero value on an NA field → SKIP carrying the value:** `originalAmount` = the typed number and the reason
+  *"Value N NOT applied — Field "X" is set to Not Applicable … or remove the value."* (a non-numeric entry is named the
+  same way, quoted). In "Before you confirm" the SKIPPED list puts every value-bearing skip FIRST (so it is visible
+  within the panel limit) and adds a line *"N rows have a value on a field that is Not Applicable for the outlet type —
+  the value will NOT be applied (listed first)."* The downloaded report shows the value in "Typed Amount".
+- Zero / blank on an NA field: the plain skip, unchanged. An unknown outlet: the "not found" error, unchanged.
+- **Server:** no change — the API never resolves award types itself (it acts only on the OK rows the screen sends, whose
+  `awardType` the parser resolved; SKIP rows are not sent), so it has no NA-vs-negative ordering to mirror.
