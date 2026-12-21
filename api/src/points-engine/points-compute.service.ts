@@ -1025,7 +1025,10 @@ export class PointsComputeService {
     if (creditableRows.length === 0) {
       if (deductionsNotApplied) {
         throw new BadRequestException(
-          `This run has no points to credit — it has only deduction rows (returns exceeded sales). ${deductionsNotApplied.message}.`,
+          `This run has no points to credit — it has only ${deductionsNotApplied.rows.toLocaleString('en-IN')} deduction row${deductionsNotApplied.rows === 1 ? '' : 's'} (returns exceeded sales). ` +
+            (preview.deductionsNotExportable
+              ? "They cannot be applied while the client's credit-upload deduction switch is OFF."
+              : 'In-portal credit never deducts — download the credit file and upload it in Credits & Payouts → Upload to deduct them.'),
         );
       }
       throw new BadRequestException('This run computed 0 points for every outlet — nothing to credit.');
@@ -1520,12 +1523,12 @@ export function isDeductionRow(r: ComputePreviewRow): boolean {
   return r.status === 'OK' && r.awardType !== 'PAYOUT' && typeof r.points === 'number' && r.points < 0;
 }
 
-/** "N deduction rows not applied — download the credit file and upload it to deduct" (commit / page wording). */
+/** "N deduction rows not applied — once this batch is confirmed, download the credit file …" (commit wording). */
 export function deductionsNotAppliedMessage(rows: number, notExportable = false): string {
   const n = `${rows.toLocaleString('en-IN')} deduction row${rows === 1 ? '' : 's'} not applied`;
   return notExportable
     ? `${n} — the client's credit-upload deduction switch is OFF, so they cannot be exported or applied`
-    : `${n} — download the credit file and upload it to deduct`;
+    : `${n} — once this batch is confirmed, download the credit file (it then holds only the deductions) and upload it to deduct`;
 }
 
 /**

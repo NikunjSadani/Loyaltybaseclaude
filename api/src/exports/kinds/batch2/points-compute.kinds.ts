@@ -45,7 +45,7 @@ import {
   assertNotPaidAgain,
   confirmReleaseReady,
   assertUnfilteredRun,
-  creditedInPortalBySameRun,
+  deductionFollowUp,
   deductionPairsOf,
   deductionsOnlyPreview,
   loadPriorReleases,
@@ -188,9 +188,13 @@ function pointsKind(opts: {
         await ctx.prisma.$transaction(async (tx) => {
           await lockReleases(tx, ctx.clientId, preview.period);
           await assertStillOwnBuild(tx, ctx);
+          // Re-audit #2: the full credit file is locked by an earlier points release of the period → the DEDUCTIONS-ONLY
+          // follow-up (deduction rows no earlier release deducted; never credits), or a plain "nothing left" refusal.
           if (route === 'creditUpload' && deductionPairsOf(preview).size > 0) {
-            const batch = creditedInPortalBySameRun(await loadPriorReleases(tx, ctx.clientId, preview.period, ctx.user), preview.sourceKey);
-            if (batch) filePreview = deductionsOnlyPreview(preview, batch.batchCode);
+            const priors = await loadPriorReleases(tx, ctx.clientId, preview.period, ctx.user);
+            const fu = deductionFollowUp(priors, preview.sourceKey, deductionPairsOf(preview), preview.period);
+            if (fu && 'refusal' in fu) throw new ExportRefusedException(fu.refusal);
+            if (fu) filePreview = deductionsOnlyPreview(preview, fu.remaining, fu.after);
           }
           await assertNotPaidAgain(tx, ctx.user, filePreview, route, (m) => new ExportRefusedException(m), { lockHeld: true });
           return recordRelease(tx, ctx.user, filePreview, route, { exportRequestId: ctx.requestId ?? null });

@@ -195,7 +195,9 @@ can give NEGATIVE points. The tracker shows exactly the engine's figure per outl
   Points < 0 and Σ of those; M = outlets with any deduction part. M > 0 but N = 0 → "No outlet is net negative (M
   outlet(s) have a negative part)." (owner to confirm that variant).
 - **Payment file:** a NEGATIVE points award on an Exceptions-sheet outlet does NOT block the ₹ payment file (points are
-  not paid by it — listed in the "earn nothing" ops note); positive points, any ₹ payout or an engine ERROR still block.
+  not paid by it); such an outlet is listed in its own ops note "N outlet(s) on the Exceptions sheet have a points
+  deduction only (no ₹) … CODE (−20 pts; <reason>)", never as "earn nothing". Positive points, any ₹ payout or an engine
+  ERROR still block.
   Pay-once paid pairs stay the retail ₹ payouts only; the file hash covers Ws Final Points, so it follows the signed value.
 - **Excel:** negative money / points cells use an Indian-grouped negative format (`MONEY_NEG`: -5 · -1,234 · -1,23,456 ·
   -1,23,45,678) and a red font (applied only to cells < 0; others keep `MONEY`). ⚠️ Not yet opened in real Excel —

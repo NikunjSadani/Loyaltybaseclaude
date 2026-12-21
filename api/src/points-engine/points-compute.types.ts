@@ -205,10 +205,11 @@ export interface ComputePreview {
    */
   deductionsNotExportable?: boolean;
   /**
-   * INTERNAL (never on a preview response): set only on the derived preview the credit-upload file is built from when
-   * this same run's credits are already in an in-portal batch — the file then carries ONLY the deduction rows.
+   * INTERNAL (never on a preview response): set only on the derived preview a DEDUCTIONS-ONLY credit file is built from —
+   * the period's credits were already released (`releasedBy`, plain words); the file carries only `rows` deduction pairs
+   * no earlier release deducted (re-audit #2).
    */
-  deductionsOnlyAfterBatch?: { batchCode: string | null };
+  deductionsOnlyAfter?: { releasedBy: string[]; rows: number };
   /** Σ payoutRupees over OK PAYOUT rows (whole INR). Report-only — never credited (see payoutRupees). */
   totalPayoutRupees: number;
   rows: ComputePreviewRow[];

@@ -1277,6 +1277,22 @@ describe('returns exceeded sales — negative rate points (tenant opt-in) + "hel
     expect(expectOk(evaluateRule(offset, ctx({ achievements: { CASES_SOLD: -10 }, targets: { CASES_SOLD: 20 } }), ON)).points).toBe(-30);
   });
 
+  it('re-audit #1: inside ONE formula only the part the returns input caused is deducted (NETSALES * 0.01 - 50 → −10, not −60)', () => {
+    const ns: RuleInput = { ref: 'NETSALES', kpiCode: 'CASES_SOLD', type: 'number', nullAs: 'reject' };
+    const f = rule({ inputs: [ns], pipeline: [{ type: 'formula', id: 'f1', expr: 'NETSALES * 0.01 - 50', output: 'add' }] });
+    const o = expectOk(evaluateRule(f, ctx({ achievements: { CASES_SOLD: -1000 } }), ON));
+    expect(o.points).toBe(-10);
+    expect(o.negativeFromReturns).toEqual({ applied: true, wouldBe: -10 });
+    // OFF: held at 0, the would-be amount is the returns part
+    expect(expectOk(evaluateRule(f, ctx({ achievements: { CASES_SOLD: -1000 } }), R)).negativeFromReturns).toEqual({ applied: false, wouldBe: -10 });
+    // a max(…, 0) guard: returns cannot push it down → only the config part (−50), which clamps silently as before
+    const g = rule({ inputs: [ns], pipeline: [{ type: 'formula', id: 'f1', expr: 'max(NETSALES, 0) * 0.01 - 50', output: 'add' }] });
+    const og = expectOk(evaluateRule(g, ctx({ achievements: { CASES_SOLD: -1000 } }), ON));
+    expect(og.points).toBe(0);
+    expect(og.reason).toBeUndefined();
+    expect(og.negativeFromReturns).toBeUndefined();
+  });
+
   it('audit I2: a negative value that is NOT a Sales-Import sales / returns measure never counts (target gap, %, other KPI)', () => {
     const gapRule = rule({
       inputs: [{ ref: 'gap', source: 'target:CASES_SOLD', type: 'number', nullAs: 'zero' }],

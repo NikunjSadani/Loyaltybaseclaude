@@ -635,6 +635,30 @@ at 0" (only when present); the payout report adds held rows + "Payout Not Deduct
 - Page copy: "Points to credit" (was "Credited points"); settings help text says a gate / floor keeps 0 but a passing
   gate can still go negative on returns.
 
+**Re-audit fix round (2026-12-21) — supersedes the text above where they differ.**
+- **Formula attribution (#1).** Inside one formula only the part the negative returns inputs caused counts: the formula is
+  re-evaluated with each of them set to 0; returns share = `min(0, actual − with-returns-at-0)`, never more than the
+  step's own drop (a re-evaluation that fails attributes nothing). `NETSALES * 0.01 - 50` at NETSALES −1000 → −10 (not
+  −60); `max(NETSALES, 0) * 0.01 - 50` → no returns part (old silent clamp).
+- **Deductions-only follow-up after ANY earlier points release (#2; replaces "same-run confirmed batch").** When the full
+  credit file is locked by an earlier LIVE / PENDING points release of the period — a credit-upload file (e.g. built while
+  the upload switch was OFF) or a CONFIRMED in-portal batch — the credit file is the deductions-only file: every credit
+  row left out, only the deduction pairs NO earlier release deducted (credit-upload releases now record `deducted`
+  pairs; pair-level pay-once for deductions), key `<sourceKey>#deductions`. Nothing left → refused "Nothing left to
+  deduct for <period> — every deduction row of this run was already released by <file>…". A batch still awaiting
+  confirmation keeps the normal refusal. A deductions-only file is locked only by a release that already deducted one of
+  its pairs; it never locks an in-portal credit and does lock a later full file. About: "DEDUCTIONS ONLY — this period's
+  credits were already released by <releases>. This file carries only the N deductions … — no credits."
+  Commit wording: "N deduction rows not applied — once this batch is confirmed, download the credit file (it then holds
+  only the deductions) and upload it to deduct"; a deductions-only run: "In-portal credit never deducts — download the
+  credit file and upload it in Credits & Payouts → Upload to deduct them."
+- **Reports (#4):** "Outlets Not Paid — KYC …" excludes outlets whose only withheld rows are deductions; new column
+  "Outlets With Deductions Not Applied (KYC)" next to "Deductions Not Applied (KYC)".
+- **Decimal scale (#5) — checked, no change needed:** `validateRule` refuses `rounding.scale ≠ 0` for POINTS and PAYOUT
+  rules ("A POINTS-award rule must use rounding.scale 0 — points are a whole count"), and the compute re-validates every
+  published rule on load (an invalid one becomes an ERROR row), so a non-integer credit / deduction can never reach the
+  credit file; negatives are additionally rounded toward zero at scale 0.
+
 Code: `points-engine.helper.ts` (evaluator), `points-compute.service.ts` (`returnsReason` / `returnsFields`, totals,
 commit), `points-compute-kyc.ts`, `points-compute-releases.ts` (`deductionsOnlyPreview`, `creditedInPortalBySameRun`,
 `DEDUCTIONS_ONLY_SUFFIX`), `points-compute-export.helper.ts` (About sheet, summary columns),

@@ -182,7 +182,7 @@ export async function writeCreditUploadXlsx(preview: ComputePreview, out: XlsxSt
   // The About sheet is written ONLY when a deduction row went into the file (counted BEFORE netting — audit surfaces #1)
   // or deductions were left out (upload switch OFF); a file without deductions is byte-identical to before. It is the
   // SECOND sheet — the credits upload reads only the first.
-  if (deductionRowsIn > 0 || notExportable.length > 0 || preview.deductionsOnlyAfterBatch) {
+  if (deductionRowsIn > 0 || notExportable.length > 0 || preview.deductionsOnlyAfter) {
     await writeDeductionAboutSheet(preview, out, totals, { deductionRowsIn, netted, notExportable });
   }
   return outletOrder.length;
@@ -220,11 +220,12 @@ async function writeDeductionAboutSheet(
   const g = gIN;
   const about = await out.addSheet('About', ['About this file']);
   const lines: string[] = [];
-  if (preview.deductionsOnlyAfterBatch) {
+  if (preview.deductionsOnlyAfter) {
+    const d = preview.deductionsOnlyAfter;
     lines.push(
-      `DEDUCTIONS ONLY — this run's credits were already put in the confirmed in-portal credit batch${
-        preview.deductionsOnlyAfterBatch.batchCode ? ` ${preview.deductionsOnlyAfterBatch.batchCode}` : ''
-      }, which never deducts. This file carries only the deductions that batch left out.`,
+      `DEDUCTIONS ONLY — this period's credits were already released by ${d.releasedBy.join('; ') || 'an earlier release'}. ` +
+        `This file carries only the ${g(d.rows)} deduction${d.rows === 1 ? '' : 's'} (outlet × field) no earlier file deducted — no credits. ` +
+        'Upload it in Credits & Payouts → Upload to deduct them; it cannot be downloaded as a second deductions file for the same rows.',
     );
   }
   if (x.notExportable.length > 0) {
@@ -284,9 +285,17 @@ const KYC_EXCLUDED_COLUMN = 'Outlets Not Paid — KYC Not Approved or Owner Acco
 const KYC_POINTS_COLUMN = 'Points Not Paid (KYC)';
 const KYC_PAYOUT_COLUMN = 'Payout Not Paid (₹, KYC)';
 
-/** Distinct outlets of `rows` withheld by the KYC gate. */
+/**
+ * Distinct outlets of `rows` NOT PAID for KYC — outlets whose only withheld rows are DEDUCTIONS are not "not paid"
+ * (re-audit #4, matches the page banner); they are counted by kycDeductionOutlets.
+ */
 function kycExcludedOutlets(rows: ComputePreviewRow[]): number {
-  return new Set(rows.filter((r) => r.skipKind === 'KYC_NOT_APPROVED').map((r) => r.outletCode)).size;
+  return new Set(rows.filter((r) => r.skipKind === 'KYC_NOT_APPROVED' && (r.withheldAmount ?? 0) >= 0).map((r) => r.outletCode)).size;
+}
+
+/** Distinct outlets of `rows` with a withheld DEDUCTION (negative points never charged to a non-payable outlet). */
+function kycDeductionOutlets(rows: ComputePreviewRow[]): number {
+  return new Set(rows.filter((r) => r.skipKind === 'KYC_NOT_APPROVED' && (r.withheldAmount ?? 0) < 0).map((r) => r.outletCode)).size;
 }
 
 /** Σ what the KYC-withheld rows of `rows` would have paid (credits only — a withheld deduction is summed apart). */
@@ -306,6 +315,7 @@ export const DEDUCTION_SUMMARY_COLUMNS = {
   deductionRows: 'Deduction Rows',
   net: 'Net Points',
   kycDeductions: 'Deductions Not Applied (KYC)',
+  kycDeductionOutlets: 'Outlets With Deductions Not Applied (KYC)',
   held: 'Rows Held at 0 (returns exceeded sales)',
   payoutNotDeducted: "Payout Not Deducted (₹) — ₹ payouts can't be negative",
 } as const;
@@ -408,7 +418,12 @@ export async function writePreviewReportXlsx(preview: ComputePreview, out: XlsxS
           [DEDUCTION_SUMMARY_COLUMNS.net]: preview.deductions.netPoints,
         }
       : {}),
-    ...(kycWithheldDeductions(pointsRows) > 0 ? { [DEDUCTION_SUMMARY_COLUMNS.kycDeductions]: -kycWithheldDeductions(pointsRows) } : {}),
+    ...(kycWithheldDeductions(pointsRows) > 0
+      ? {
+          [DEDUCTION_SUMMARY_COLUMNS.kycDeductionOutlets]: kycDeductionOutlets(pointsRows),
+          [DEDUCTION_SUMMARY_COLUMNS.kycDeductions]: -kycWithheldDeductions(pointsRows),
+        }
+      : {}),
     ...(pointsRows.some((r) => r.status === 'OK' && r.returns === 'HELD_AT_ZERO')
       ? { [DEDUCTION_SUMMARY_COLUMNS.held]: pointsRows.filter((r) => r.status === 'OK' && r.returns === 'HELD_AT_ZERO').length }
       : {}),

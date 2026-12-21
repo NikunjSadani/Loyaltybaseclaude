@@ -9,7 +9,7 @@ import {
   UNFILTERED_ONLY_MESSAGE,
   assertNotPaidAgain,
   assertUnfilteredRun,
-  creditedInPortalBySameRun,
+  deductionFollowUp,
   deductionsOnlyPreview,
   describeReleases,
   findConflicts,
@@ -687,29 +687,45 @@ describe('returns exceeded sales — deduction rows and pay-once (owner 2026-12-
     expect(runReleaseOf(preview([pts('B', -50)]), 'creditUpload').paid.size).toBe(1);
   });
 
-  it('deductionsOnlyPreview: drops the credited rows, keys "<sourceKey>#deductions", names the batch', () => {
-    const d = deductionsOnlyPreview(run(), 'CB-2026-11-001');
-    expect(d.rows.map((r) => r.outletCode)).toEqual(['B']);
+  it('deductionsOnlyPreview: drops every credit row, keeps only the REMAINING deduction pairs, keys "<sourceKey>#deductions"', () => {
+    const batch = prior({ id: 'batch:b1', route: 'directCredit', key: 'pe_run', batchCode: 'CB-1', batchStatus: 'CONFIRMED', paid: new Set([P('A')]) });
+    const r = preview([pts('A', 200), pts('B', -50), pts('C', -10)], { sourceKey: 'pe_run' });
+    const d = deductionsOnlyPreview(r, new Set([P('B')]), [batch]);
+    expect(d.rows.map((x) => x.outletCode)).toEqual(['B']);
     expect(d.sourceKey).toBe(`pe_run${DEDUCTIONS_ONLY_SUFFIX}`);
-    expect(d.deductionsOnlyAfterBatch).toEqual({ batchCode: 'CB-2026-11-001' });
+    expect(d.deductionsOnlyAfter).toEqual({ releasedBy: [expect.stringContaining('credit batch CB-1')], rows: 1 });
     expect([...runReleaseOf(d, 'creditUpload').paid]).toEqual([P('B')]);
+    expect([...(runReleaseOf(d, 'creditUpload').deducted ?? [])]).toEqual([P('B')]);
   });
 
-  it('after THIS run\'s in-portal batch the deductions-only file is allowed; a full file / another run\'s file is still refused', () => {
+  it('re-audit #2: a deductions-only file is locked only by a release that already DEDUCTED one of its pairs — never by credits', () => {
     const batch = prior({ id: 'batch:b1', route: 'directCredit', key: 'pe_run', batchCode: 'CB-1', batchStatus: 'CONFIRMED', paid: new Set([P('A')]) });
-    expect(creditedInPortalBySameRun([batch], 'pe_run')).toBe(batch);
-    expect(creditedInPortalBySameRun([batch], 'pe_other')).toBeUndefined();
-    // audit I4: a batch still AWAITING confirmation does not open the deductions-only file
-    expect(creditedInPortalBySameRun([{ ...batch, batchStatus: 'PENDING_CONFIRM' }], 'pe_run')).toBeUndefined();
-    expect(findConflicts([batch], 'creditUpload', `pe_run${DEDUCTIONS_ONLY_SUFFIX}`, true)).toEqual([]);
+    const offFile = prior({ id: 'r1', route: 'creditUpload', key: 'pe_off', paid: new Set([P('A')]) }); // built with the upload switch OFF
+    const K = `pe_run${DEDUCTIONS_ONLY_SUFFIX}`;
+    expect(findConflicts([batch, offFile], 'creditUpload', K, true, new Set([P('B')]))).toEqual([]);
     expect(findConflicts([batch], 'creditUpload', 'pe_run', true)).toEqual([batch]); // the FULL file would credit twice
-    expect(findConflicts([batch], 'creditUpload', `pe_other${DEDUCTIONS_ONLY_SUFFIX}`, true)).toEqual([batch]);
-    // the deductions-only file, once released, does not lock an idempotent re-commit of the same run…
-    const dedFile = prior({ id: 'r2', route: 'creditUpload', key: `pe_run${DEDUCTIONS_ONLY_SUFFIX}`, paid: new Set([P('B')]) });
-    expect(findConflicts([batch, dedFile], 'directCredit', 'pe_run', true)).toEqual([]);
-    // …but it does lock a DIFFERENT run's in-portal credit or file
-    expect(findConflicts([batch, dedFile], 'directCredit', 'pe_other', true)).toEqual([batch, dedFile]);
+    const dedFile = prior({ id: 'r2', route: 'creditUpload', key: `pe_x${DEDUCTIONS_ONLY_SUFFIX}`, paid: new Set([P('B')]), deducted: new Set([P('B')]) });
+    expect(findConflicts([batch, dedFile], 'creditUpload', K, true, new Set([P('B')]))).toEqual([dedFile]);
+    // a deductions-only file never locks an in-portal credit; it does lock a full credit file (it would re-deduct)
+    expect(findConflicts([dedFile], 'directCredit', 'pe_other', true)).toEqual([]);
     expect(findConflicts([dedFile], 'creditUpload', 'pe_other', true)).toEqual([dedFile]);
+  });
+
+  it('re-audit #2: deductionFollowUp — after ANY live points release (OFF-switch credit file / confirmed batch); pending batch → none; nothing left → refusal', () => {
+    const offFile = prior({ id: 'r1', route: 'creditUpload', key: 'pe_off', paid: new Set([P('A')]) });
+    const fu = deductionFollowUp([offFile], 'pe_on', new Set([P('B')]), '2026-11');
+    expect(fu && 'remaining' in fu && [...fu.remaining]).toEqual([P('B')]);
+    expect(deductionFollowUp([], 'pe_on', new Set([P('B')]), '2026-11')).toBeNull();
+    const pending = prior({ id: 'batch:b', route: 'directCredit', key: 'pe_on', batchCode: 'CB-2', batchStatus: 'PENDING_CONFIRM' });
+    expect(deductionFollowUp([pending], 'pe_x', new Set([P('B')]), '2026-11')).toBeNull();
+    const dedFile = prior({ id: 'r2', route: 'creditUpload', key: `pe_on${DEDUCTIONS_ONLY_SUFFIX}`, paid: new Set([P('B')]), deducted: new Set([P('B')]) });
+    const again = deductionFollowUp([offFile, dedFile], 'pe_on2', new Set([P('B')]), '2026-11');
+    expect(again && 'refusal' in again && again.refusal).toMatch(
+      /^Nothing left to deduct for Nov 2026 — every deduction row of this run was already released by the credit-upload file prepared on/,
+    );
+    // a NEW deduction pair (data changed) is still released; the old one is not repeated
+    const more = deductionFollowUp([offFile, dedFile], 'pe_on2', new Set([P('B'), P('C')]), '2026-11');
+    expect(more && 'remaining' in more && [...more.remaining]).toEqual([P('C')]);
   });
 
   it('describeReleases: after the same run\'s batch the credit file is NOT refused when the run has deductions (refused when it has none)', async () => {

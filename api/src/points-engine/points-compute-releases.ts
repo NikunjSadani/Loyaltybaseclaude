@@ -89,6 +89,8 @@ export interface RunRelease {
   paid: Set<string>;
   withheld: Set<string>;
   fieldNames: Record<string, string>;
+  /** Credit-upload file only: the DEDUCTION pairs it releases (also in `paid`) — pair-level pay-once for deductions. */
+  deducted?: Set<string>;
 }
 
 /** Points paths (credit-upload file + in-portal credit) carry POINTS rows; the payout report carries PAYOUT rows. */
@@ -96,6 +98,7 @@ export function runReleaseOf(preview: ComputePreview, route: ReleaseRoute): RunR
   const payout = route === 'payoutReport';
   const paid = new Set<string>();
   const withheld = new Set<string>();
+  const deducted = new Set<string>();
   const fieldNames: Record<string, string> = {};
   for (const r of preview.rows) {
     if (!r.fieldId || (r.awardType === 'PAYOUT') !== payout) continue;
@@ -104,12 +107,14 @@ export function runReleaseOf(preview: ComputePreview, route: ReleaseRoute): RunR
     // The credit-upload FILE also releases its DEDUCTION rows (negative points, tenant opt-in 2026-12-21) — a file that
     // only deducts still locks the period (no second deduction file). In-portal credit never carries them.
     // …unless the client's upload deduction switch is OFF (audit I3): then the file does not carry them.
-    if (r.status === 'OK' && (amount > 0 || (route === 'creditUpload' && amount < 0 && !preview.deductionsNotExportable))) paid.add(pair);
+    const isDeduction = r.status === 'OK' && route === 'creditUpload' && amount < 0 && !preview.deductionsNotExportable;
+    if (isDeduction) deducted.add(pair);
+    if (r.status === 'OK' && (amount > 0 || isDeduction)) paid.add(pair);
     else if (r.status === 'SKIP' && r.skipKind === 'KYC_NOT_APPROVED') withheld.add(pair);
     else continue;
     if (r.fieldName) fieldNames[r.fieldId] = r.fieldName;
   }
-  return { paid, withheld, fieldNames };
+  return { paid, withheld, fieldNames, ...(deducted.size ? { deducted } : {}) };
 }
 
 /** The run's key on a path: sourceKey for the points paths, payoutKey for the payout report. */
@@ -148,6 +153,8 @@ export interface PriorRelease {
   batchStatus?: string;
   paid: Set<string>;
   withheld: Set<string>;
+  /** The DEDUCTION pairs a credit-upload file released (empty for batches / payout reports). */
+  deducted?: Set<string>;
   fieldNames: Record<string, string>;
   /** LIVE / PENDING lock the period; VOIDED / REVERSED / FAILED never do. */
   state: 'LIVE' | 'PENDING' | 'VOIDED' | 'REVERSED' | 'FAILED';
@@ -172,6 +179,8 @@ interface ReleaseMeta {
   key?: string;
   paid?: Record<string, string[]>;
   withheld?: Record<string, string[]>;
+  /** Credit-upload file: the deduction pairs it released (re-audit #2 — pair-level pay-once for deductions). */
+  deducted?: Record<string, string[]>;
   fieldNames?: Record<string, string>;
   batchId?: string;
   batchCode?: string;
@@ -360,6 +369,7 @@ export async function loadPriorReleases(db: ReleaseDb, clientId: string, period:
       byName: r.actorId ? nameOf.get(r.actorId) ?? null : null,
       paid: toPairs(m.paid),
       withheld: toPairs(m.withheld),
+      deducted: toPairs(m.deducted),
       fieldNames: m.fieldNames ?? {},
       state: voided ? 'VOIDED' : pendingState(r.id, m),
       ...(voided ? { voidReason: voidBy.get(r.id) } : {}),
@@ -404,19 +414,27 @@ export async function loadPriorReleases(db: ReleaseDb, clientId: string, period:
  * STRICT: the LIVE earlier releases of the same award class that lock the period for this release. Nothing locks a
  * release that pays nothing; the IDENTICAL release (same path + same key) is exempt.
  */
-export function findConflicts(priors: PriorRelease[], route: ReleaseRoute, key: string, paysSomething: boolean): PriorRelease[] {
+export function findConflicts(
+  priors: PriorRelease[],
+  route: ReleaseRoute,
+  key: string,
+  paysSomething: boolean,
+  /** The run's pairs on this path — used by a DEDUCTIONS-ONLY credit file (pair-level pay-once, re-audit #2). */
+  pairs?: Set<string>,
+): PriorRelease[] {
   if (!paysSomething) return [];
-  // A DEDUCTIONS-ONLY credit file (key "<sourceKey>#deductions") follows the in-portal batch of THE SAME run: that
-  // batch (key = sourceKey) does not lock it — it holds the credits, this file holds only what the batch left out.
-  const followsRun = route === 'creditUpload' && key.endsWith(DEDUCTIONS_ONLY_SUFFIX) ? key.slice(0, -DEDUCTIONS_ONLY_SUFFIX.length) : null;
+  const live = (p: PriorRelease) => (p.state === 'LIVE' || p.state === 'PENDING') && classOf(p.route) === classOf(route);
+  // A DEDUCTIONS-ONLY credit file (key "<sourceKey>#deductions") never credits: it is refused only by an earlier release
+  // that already DEDUCTED one of its pairs (each deduction is released once) — never by the credits released before it.
+  if (route === 'creditUpload' && key.endsWith(DEDUCTIONS_ONLY_SUFFIX)) {
+    return priors.filter((p) => live(p) && !(p.route === route && p.key === key) && [...(pairs ?? [])].some((x) => p.deducted?.has(x)));
+  }
   return priors.filter(
     (p) =>
-      (p.state === 'LIVE' || p.state === 'PENDING') &&
-      classOf(p.route) === classOf(route) &&
+      live(p) &&
       !(p.route === route && p.key === key) &&
-      !(followsRun !== null && p.route === 'directCredit' && p.key === followsRun) &&
-      // …and an idempotent re-commit of that same run is not locked by its own deductions-only file.
-      !(route === 'directCredit' && p.route === 'creditUpload' && p.key === `${key}${DEDUCTIONS_ONLY_SUFFIX}`),
+      // …and a deductions-only file never locks an in-portal credit (it credits nothing).
+      !(route === 'directCredit' && p.route === 'creditUpload' && p.key.endsWith(DEDUCTIONS_ONLY_SUFFIX)),
   );
 }
 
@@ -424,14 +442,6 @@ export function findConflicts(priors: PriorRelease[], route: ReleaseRoute, key: 
 
 /** Suffix of a deductions-only credit file's release key: "<run sourceKey>#deductions". */
 export const DEDUCTIONS_ONLY_SUFFIX = '#deductions';
-
-/** The CONFIRMED (live, not awaiting confirmation) in-portal credit batch of THIS very run (same sourceKey), if any. */
-export function creditedInPortalBySameRun(priors: PriorRelease[], sourceKey: string): PriorRelease | undefined {
-  // Audit I4: only a CONFIRMED batch (credits actually applied) — while it is pending the credit file stays refused.
-  return priors.find(
-    (p) => p.route === 'directCredit' && p.state === 'LIVE' && p.key === sourceKey && !!p.batchStatus && p.batchStatus !== 'PENDING_CONFIRM',
-  );
-}
 
 /** The run's DEDUCTION pairs (OK POINTS rows with points < 0). */
 export function deductionPairsOf(preview: ComputePreview): Set<string> {
@@ -444,16 +454,56 @@ export function deductionPairsOf(preview: ComputePreview): Set<string> {
 }
 
 /**
- * The credit-upload file of a run whose CREDITS were already put in an in-portal batch: only its deduction rows (every
- * OK POINTS row with points > 0 is left out — those are in the batch), released under "<sourceKey>#deductions". Pure.
+ * Re-audit #2 — the DEDUCTIONS-ONLY follow-up credit file. When the full credit file of this run is locked by earlier
+ * LIVE / PENDING points releases of the period (a credit-upload file — e.g. one built while the upload deduction switch
+ * was OFF — or a CONFIRMED in-portal batch, which never deducts), the credit file still releases the run's deduction rows
+ * that NO earlier release deducted — never credits. Returns:
+ *  - null → not a follow-up case (nothing locks the full file; or no deduction rows; or a batch still awaits
+ *    confirmation — the normal refusal then applies);
+ *  - { remaining, after } → build the deductions-only file with exactly these pairs (`after` = the locking releases);
+ *  - { refusal } → every deduction row was already released (nothing left to deduct).
  */
-export function deductionsOnlyPreview(preview: ComputePreview, batchCode?: string): ComputePreview {
+export function deductionFollowUp(
+  priors: PriorRelease[],
+  sourceKey: string,
+  deductions: Set<string>,
+  period: string,
+): { remaining: Set<string>; after: PriorRelease[] } | { refusal: string } | null {
+  const locks = findConflicts(priors, 'creditUpload', sourceKey, true);
+  if (locks.length === 0 || deductions.size === 0) return null;
+  if (locks.some((p) => p.route === 'directCredit' && p.batchStatus === 'PENDING_CONFIRM')) return null;
+  const done = new Set<string>();
+  for (const p of priors) if (p.state === 'LIVE' || p.state === 'PENDING') for (const x of p.deducted ?? []) done.add(x);
+  const remaining = new Set([...deductions].filter((x) => !done.has(x)));
+  if (remaining.size === 0) {
+    const files = priors.filter((p) => (p.state === 'LIVE' || p.state === 'PENDING') && (p.deducted?.size ?? 0) > 0);
+    return {
+      refusal:
+        `Nothing left to deduct for ${periodWords(period)} — every deduction row of this run was already released by ` +
+        `${files.map(describeRelease).join('; ') || 'an earlier credit-upload file'}. A deduction is released only once; ` +
+        'if that file was not used, a Gifsy admin can void it on the Compute page (with a reason).',
+    };
+  }
+  return { remaining, after: locks };
+}
+
+/**
+ * The deductions-only credit file (re-audit #2): every credit row is left out; only the deduction rows whose pair is in
+ * `remaining` stay. Released under "<sourceKey>#deductions". `after` = the earlier releases holding the credits. Pure.
+ */
+export function deductionsOnlyPreview(preview: ComputePreview, remaining: Set<string>, after: PriorRelease[]): ComputePreview {
+  const keep = (r: ComputePreview['rows'][number]) => {
+    if (r.status !== 'OK' || r.awardType === 'PAYOUT') return true; // non-crediting rows (never written to the file)
+    const pts = r.points ?? 0;
+    if (pts < 0) return !!r.fieldId && remaining.has(pairOf(r.outletCode, r.fieldId));
+    return false; // credits (and 0 rows) are never repeated
+  };
   return {
     ...preview,
-    rows: preview.rows.filter((r) => !(r.status === 'OK' && r.awardType !== 'PAYOUT' && (r.points ?? 0) > 0)),
+    rows: preview.rows.filter(keep),
     totalPoints: 0,
     sourceKey: `${preview.sourceKey}${DEDUCTIONS_ONLY_SUFFIX}`,
-    deductionsOnlyAfterBatch: { batchCode: batchCode ?? null },
+    deductionsOnlyAfter: { releasedBy: after.map(describeRelease), rows: remaining.size },
   };
 }
 
@@ -529,7 +579,7 @@ export async function assertNotPaidAgain(
   if (run.paid.size === 0) return; // pays nothing → nothing to lock or refuse
   const priors = await loadPriorReleases(db, user.clientId, preview.period, user);
   if (opts.lockHeld) await failStaleBuilds(db, user.clientId, priors);
-  const conflicts = findConflicts(priors, route, runKeyOf(preview, route), true);
+  const conflicts = findConflicts(priors, route, runKeyOf(preview, route), true, run.paid);
   if (conflicts.length) throw refuse(refusalMessage(conflicts, preview.period, route, run));
 }
 
@@ -650,6 +700,7 @@ export async function recordRelease(
         filter: { program: preview.filter?.program ?? null, kpiCode: preview.filter?.kpiCode ?? null },
         paid: byField(run.paid),
         withheld: byField(run.withheld),
+        ...(run.deducted?.size ? { deducted: byField(run.deducted) } : {}),
         fieldNames: run.fieldNames,
         ...(extra.batchId ? { batchId: extra.batchId } : {}),
         ...(extra.batchCode ? { batchCode: extra.batchCode } : {}),
@@ -798,13 +849,19 @@ export async function describeReleases(db: ReleaseDb, user: Pick<JwtPayload, 'cl
   const refused: ComputeReleasesView['refused'] = {};
   for (const route of ['creditUpload', 'directCredit', 'payoutReport'] as const) {
     let { key, run } = route === 'payoutReport' ? facts.payout : facts.points;
-    // The credit file after this same run's in-portal batch is the deductions-only file (its own key / paid pairs).
-    const ded = facts.points.deductions;
-    if (route === 'creditUpload' && ded?.size && creditedInPortalBySameRun(priors, key)) {
-      key = `${key}${DEDUCTIONS_ONLY_SUFFIX}`;
-      run = { ...run, paid: ded };
+    // Re-audit #2: a locked credit file may still be the DEDUCTIONS-ONLY follow-up (its own key / remaining pairs).
+    if (route === 'creditUpload') {
+      const fu = deductionFollowUp(priors, key, facts.points.deductions ?? new Set(), facts.period);
+      if (fu && 'refusal' in fu) {
+        refused.creditUpload = fu.refusal;
+        continue;
+      }
+      if (fu) {
+        key = `${key}${DEDUCTIONS_ONLY_SUFFIX}`;
+        run = { ...run, paid: fu.remaining };
+      }
     }
-    const conflicts = findConflicts(priors, route, key, run.paid.size > 0);
+    const conflicts = findConflicts(priors, route, key, run.paid.size > 0, run.paid);
     if (conflicts.length) refused[route] = refusalMessage(conflicts, facts.period, route, run);
   }
   return {

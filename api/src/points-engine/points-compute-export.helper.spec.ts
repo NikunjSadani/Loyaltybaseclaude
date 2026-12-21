@@ -553,10 +553,14 @@ describe('returns exceeded sales — deduction rows in the exports (owner 2026-1
   });
 
   it('the deductions-only file (credits already in this run\'s in-portal batch) says so', async () => {
-    const p = { ...withDeduction(), rows: [ded], deductionsOnlyAfterBatch: { batchCode: 'CB-2026-07-001' } };
+    const p = { ...withDeduction(), rows: [ded], deductionsOnlyAfter: { releasedBy: ['credit batch CB-2026-07-001 (in-portal credit, confirmed)'], rows: 1 } };
     const buf = await buildCreditUploadXlsx(p);
     expect(readCreditAoa(buf).slice(2).map((r) => r[0])).toEqual(['O9']);
-    expect(aboutLines(buf)[1]).toContain("DEDUCTIONS ONLY — this run's credits were already put in the confirmed in-portal credit batch CB-2026-07-001");
+    expect(aboutLines(buf)[1]).toBe(
+      "DEDUCTIONS ONLY — this period's credits were already released by credit batch CB-2026-07-001 (in-portal credit, confirmed). " +
+        'This file carries only the 1 deduction (outlet × field) no earlier file deducted — no credits. ' +
+        'Upload it in Credits & Payouts → Upload to deduct them; it cannot be downloaded as a second deductions file for the same rows.',
+    );
   });
 
   it('the preview report shows the negative points + reason and splits credited / deducted / net in the Summary', async () => {
@@ -591,6 +595,9 @@ describe('returns exceeded sales — deduction rows in the exports (owner 2026-1
     const s = readSheet(await buildPreviewReportXlsx(p), 'Summary')[0];
     expect(s['Points Not Paid (KYC)']).toBe(300);
     expect(s['Deductions Not Applied (KYC)']).toBe(-40);
+    // re-audit #4: K2 (deduction only) is not a "not paid" outlet; it is counted on its own
+    expect(s['Outlets Not Paid — KYC Not Approved or Owner Account Inactive']).toBe(1);
+    expect(s['Outlets With Deductions Not Applied (KYC)']).toBe(1);
   });
 
   it('the payout report names the ₹ held at 0 (informational) only when the would-be amount is carried', async () => {

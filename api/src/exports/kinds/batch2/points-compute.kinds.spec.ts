@@ -634,6 +634,33 @@ describe('points-* export kinds', () => {
       await expect(renderKind(POINTS_CREDIT_UPLOAD_KIND, s2.ctx, params())).rejects.toThrow(/credit batch CB-2026-07-001/);
     }, XLSX_TIMEOUT);
 
+    it('re-audit #2: deductions held back while the upload switch was OFF are released later by a deductions-only file — credits never repeated, a second one refused', async () => {
+      const readRows = (buf: Buffer) => {
+        const wb = XLSX.read(buf, { type: 'buffer' });
+        return (XLSX.utils.sheet_to_json<(string | number)[]>(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '' }) as (string | number)[][])
+          .slice(2)
+          .map((r) => [r[0], r[2]]);
+      };
+      // 1. upload switch OFF: the file carries the credit only; its release records no deduction
+      const s1 = setup(preview(0, { rows: [okPts('A', 100), okPts('B', -40)], sourceKey: 'pe_off', deductionsNotExportable: true }));
+      expect(readRows((await renderKind(POINTS_CREDIT_UPLOAD_KIND, s1.ctx, params())).buffer)).toEqual([['A', 100]]);
+      expect(releaseCreates(s1)[0][0].data.metadata).toEqual(expect.objectContaining({ key: 'pe_off', paid: { f0: ['A'] } }));
+      expect(releaseCreates(s1)[0][0].data.metadata.deducted).toBeUndefined();
+      // 2. switch ON, re-run (new key): the credit file is the deductions-only follow-up — B only, A not repeated
+      const off = record('r1', { route: 'creditUpload', key: 'pe_off', paid: { f0: ['A'] } });
+      const s2 = setup(preview(0, { rows: [okPts('A', 100), okPts('B', -40)], sourceKey: 'pe_on' }));
+      wire(s2, [off]);
+      expect(readRows((await renderKind(POINTS_CREDIT_UPLOAD_KIND, s2.ctx, params())).buffer)).toEqual([['B', -40]]);
+      expect(releaseCreates(s2)[0][0].data.metadata).toEqual(
+        expect.objectContaining({ route: 'creditUpload', key: 'pe_on#deductions', paid: { f0: ['B'] }, deducted: { f0: ['B'] } }),
+      );
+      // 3. any later run with the same deduction: nothing left to deduct → refused
+      const s3 = setup(preview(0, { rows: [okPts('A', 100), okPts('B', -40)], sourceKey: 'pe_on2' }));
+      wire(s3, [off, record('r2', { route: 'creditUpload', key: 'pe_on#deductions', paid: { f0: ['B'] }, deducted: { f0: ['B'] } })]);
+      await expect(renderKind(POINTS_CREDIT_UPLOAD_KIND, s3.ctx, params())).rejects.toThrow(/^Nothing left to deduct for Jul 2026/);
+      expect(releaseCreates(s3)).toHaveLength(0);
+    }, XLSX_TIMEOUT);
+
     it('MED-2: a build that fails inside run() leaves its PENDING release alone; the worker FAILED hook voids it', async () => {
       const s = setup(preview(0, { rows: [okPts('A', 100)], sourceKey: 'pe_run1' }));
       const ctx = { ...s.ctx, requestId: 'exp-3' };

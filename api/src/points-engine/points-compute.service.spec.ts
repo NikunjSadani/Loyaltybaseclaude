@@ -1441,7 +1441,8 @@ describe('PointsComputeService — returns exceeded sales (negative rate points,
     expect(dto.rows.map((r: { outletId: string; amount: number }) => [r.outletId, r.amount])).toEqual([['O1', 200]]);
     expect(dto.totalPoints).toBe(200);
     expect(res.deductionsNotApplied).toEqual({
-      rows: 1, outlets: 1, points: 20, message: '1 deduction row not applied — download the credit file and upload it to deduct',
+      rows: 1, outlets: 1, points: 20,
+      message: '1 deduction row not applied — once this batch is confirmed, download the credit file (it then holds only the deductions) and upload it to deduct',
     });
   });
 
@@ -1449,7 +1450,7 @@ describe('PointsComputeService — returns exceeded sales (negative rate points,
     wire(true);
     mockPrisma.outlet.findMany.mockResolvedValue([payable('O2')]);
     await expect(service.commitCompute(clientAdmin, { period: '2026-02' })).rejects.toThrow(
-      /only deduction rows \(returns exceeded sales\)\. 1 deduction row not applied — download the credit file and upload it to deduct/,
+      /only 1 deduction row \(returns exceeded sales\)\. In-portal credit never deducts — download the credit file and upload it in Credits & Payouts → Upload to deduct them\./,
     );
     expect(mockCredits.createBatch).not.toHaveBeenCalled();
   });

@@ -1073,7 +1073,21 @@ function runAccrual(pipeline: PipelineNode[], values: BoundValues, returnsRefs: 
       const ast = parseFormula(node.expr); // FormulaParseError → ERROR
       const result = evalAst(ast, values); // RuleSkip (÷0) → SKIP; RuleError → ERROR
       points = combineFormula(before, result, node.output, node.id);
-      if (points < before && [...formulaVars(ast)].some(isReturnsNegative)) returnsNeg += points - before;
+      // Re-audit #1: attribute to returns ONLY the part the negative returns inputs caused — re-evaluate the formula with
+      // each of them set to 0; returns share = min(0, actual − with-returns-at-0), never more than the step's own drop.
+      // (`NETSALES * 0.01 - 50` at NETSALES −1000: actual −60, at 0 −50 → returns caused −10, not −60.) A re-evaluation
+      // that fails (e.g. ÷0 at 0) attributes nothing — never over-deduct.
+      const negReturnsVars = [...formulaVars(ast)].filter(isReturnsNegative);
+      if (points < before && negReturnsVars.length > 0) {
+        try {
+          const zeroed: BoundValues = { ...values };
+          for (const v of negReturnsVars) zeroed[v] = 0;
+          const atZero = combineFormula(before, evalAst(ast, zeroed), node.output, node.id);
+          returnsNeg += Math.max(points - before, Math.min(0, points - atZero));
+        } catch {
+          /* attribute nothing */
+        }
+      }
       trace?.push(step(node, before, points, `formula "${node.id}" (${node.output}): ${node.expr} = ${fmt(toNumLoose(result))} → ${fmt(points)}`));
     }
   }

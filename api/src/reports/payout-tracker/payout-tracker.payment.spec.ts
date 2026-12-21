@@ -126,7 +126,11 @@ describe('prepareTrackerPayment', () => {
     });
     const prep = await prepareTrackerPayment(deps(), 'bajaj', '2026-11', NOW);
     expect(prep.blockers.map((b) => [b.code, b.kind])).toEqual([['T4', 'EXCEPTION']]);
-    expect(prep.notes.ops.some((n) => /1 outlet\(s\) on the Exceptions sheet earn nothing this month.*T3/.test(n))).toBe(true);
+    // Re-audit #3: a deduction-only outlet is named as such (with its deduction), never "earn nothing".
+    expect(prep.notes.ops.some((n) => /earn nothing.*T3/.test(n))).toBe(false);
+    expect(
+      prep.notes.ops.some((n) => /1 outlet\(s\) on the Exceptions sheet have a points deduction only \(no ₹\), so they do not block the payment file.*T3 \(-20 pts; /.test(n)),
+    ).toBe(true);
     expect(prep.fileTotals).toMatchObject({ wsPoints: 30, wsOutlets: 2, retailPayout: 600 });
     // The pay-once paid set is the retail ₹ payout rows only — a points deduction never enters it.
     const paid = prep.release.rows.filter((r) => r.awardType === 'PAYOUT' && r.status === 'OK').map((r) => r.outletCode).sort();
