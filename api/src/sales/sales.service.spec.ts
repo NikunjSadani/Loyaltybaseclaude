@@ -2921,6 +2921,30 @@ describe('SalesService', () => {
       expect(res.entries.every((e) => !('territory' in e))).toBe(true);
     });
 
+    it('a manager literally NAMED "Vacant" (Deoleo hierarchy rows) → reportsTo \'\' and the tab reads the level name (2026-12-21)', async () => {
+      const users = [
+        su('znm', 'user-znm', null, 'VACANT', 'LZ'),
+        su('so-a', 'user-soa', 'znm', '  Vacant  ', 'L2'),
+        su('so-b', 'user-sob', 'znm', 'Vacant - North', 'L2'),
+        su('so-c', 'user-soc', 'znm', 'Vacanti Rao', 'L2'), // a real name that merely starts with "Vacant"
+        su('su-me', 'user-mgr', 'so-a', 'Me', 'L1'),
+        su('isr-b', 'user-b', 'so-b', 'UnderNorth', 'L1'),
+        su('isr-c', 'user-c', 'so-c', 'UnderVacanti', 'L1'),
+      ];
+      wire({
+        caller: { id: 'su-me', userId: 'user-mgr', reportingToId: 'so-a', hierarchyLevelId: 'L1', region: 'North' },
+        users,
+        levels: [{ id: 'L2', name: 'SO' }, { id: 'LZ', name: 'ZNM' }],
+        kpis: PRIMARY,
+      });
+      const res = await service.getLeaderboard(caller, 'znm', '2026-06');
+      const r = (n: string) => res.entries.find((e) => e.name === n)!.reportsTo;
+      expect(r('Me')).toBe('');
+      expect(r('UnderNorth')).toBe('');
+      expect(r('UnderVacanti')).toBe('Vacanti Rao');
+      expect(res.tabs).toEqual([{ id: 'so-a', name: 'SO' }, { id: 'znm', name: 'ZNM' }]);
+    });
+
     it('reportsTo is \'\' for a national head (no manager)', async () => {
       wire({
         caller: { id: 'su-head', userId: 'user-mgr', reportingToId: null, hierarchyLevelId: 'L4', region: 'North' },

@@ -78,4 +78,36 @@ describe('Sales Leaderboard — podium + "Reports to" at 375 px', () => {
     await screen.findByTestId('lb-podium-name-u-v');
     expect(screen.getByTestId('lb-table-name-header').textContent).toBe('Name · Reports to');
   });
+
+  it('LBP5 (2026-12-21): a manager literally named "Vacant" (Deoleo) → line hidden', async () => {
+    const v = entries.map((e) => ({ ...e, reportsTo: e.userId === 'u-s' ? '  VACANT ' : e.userId === 'u-v' ? 'Vacant - North' : e.reportsTo }));
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ ...body, data: { ...body.data, entries: v } }) }));
+    render(<SalesLeaderboardPage />);
+    await screen.findByTestId('lb-podium-name-u-v');
+    expect(screen.queryByTestId('lb-hero-reports-to')).toBeNull();
+    expect(screen.queryByTestId('lb-reports-to-u-s')).toBeNull();
+    expect(screen.queryByTestId('lb-podium-reports-to-u-v')).toBeNull();
+    expect(document.body.textContent).not.toMatch(/vacant/i);
+  });
+
+  it('LBP6 (2026-12-21): hero with "No sales yet" keeps the value box small + capped so the name keeps its width', async () => {
+    const ns = entries.map((e) => (e.isMe ? { ...e, achievementPct: null, status: 'NO_DATA' } : e));
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ ...body, data: { ...body.data, entries: ns } }) }));
+    render(<SalesLeaderboardPage />);
+    const value = await screen.findByTestId('lb-hero-value');
+    expect(value.className).toContain('max-w-[6.5rem]');
+    const p = value.querySelector('p')!;
+    expect(p.textContent).toBe('No sales yet');
+    expect(p.className).toContain('text-sm');
+    expect(p.className).not.toContain('text-3xl');
+  });
+
+  it('LBP7 (2026-12-21): your own list row wraps (no truncate) and the "You" badge never splits', async () => {
+    stub();
+    render(<SalesLeaderboardPage />);
+    const name = await screen.findByTestId('lb-name-u-s');
+    expect(name.className).not.toContain('truncate');
+    expect(name.className).toContain('break-words');
+    expect(name.querySelector('span')!.className).toContain('whitespace-nowrap');
+  });
 });

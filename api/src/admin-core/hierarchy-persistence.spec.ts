@@ -18,7 +18,14 @@ import {
   syntheticPlaceholderPhone,
   type HierarchyEmployee,
 } from './hierarchy-persistence';
-import { displayablePhone } from './hierarchy-persistence';
+import { displayablePhone, isVacantDisplayName } from './hierarchy-persistence';
+
+describe('isVacantDisplayName (display-only vacancy by name, 2026-12-21)', () => {
+  it.each(['Vacant', 'VACANT', '  vacant ', '(vacant) SO002', '(Vacant)', 'Vacant - North', 'Vacant-North', 'Vacant (ASM)', 'vacant: ZN1'])(
+    '%p → vacant', (n) => expect(isVacantDisplayName(n)).toBe(true));
+  it.each(['Vacanti Rao', 'Ravi Vacant', 'Sukanta Das', '', null, undefined])(
+    '%p → not vacant', (n) => expect(isVacantDisplayName(n as string | null | undefined)).toBe(false));
+});
 
 type ExistingUser = { phone: string; salesUser: { employeeCode: string } | null };
 

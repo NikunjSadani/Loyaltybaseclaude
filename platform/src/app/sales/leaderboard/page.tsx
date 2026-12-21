@@ -70,7 +70,8 @@ function pctText(e: { achievementPct: number | null; status?: string }): string 
 /** "Reports to: <direct manager>" — null when there is no manager or the position is vacant (never a placeholder). */
 function reportsToText(e: { reportsTo?: string }): string | null {
   const n = e.reportsTo?.trim();
-  if (!n || /^\(vacant\)/i.test(n)) return null;
+  // Mirrors the API's isVacantDisplayName (belt-and-braces): "(vacant) CODE", "Vacant", "VACANT - North" → hidden.
+  if (!n || /^\(?\s*vacant\s*\)?(?:$|[\s\-–—:(/,.])/i.test(n)) return null;
   return `Reports to: ${n}`;
 }
 
@@ -183,8 +184,13 @@ export default function SalesLeaderboardPage() {
               </p>
             )}
           </div>
-          <div className="text-right flex-shrink-0">
-            <p className={`text-3xl font-black tabular-nums ${myEntry.achievementPct !== null && myEntry.achievementPct >= 100 ? 'text-emerald-300' : myEntry.achievementPct === null ? 'text-white/60' : 'text-white'}`}>
+          {/* Staging 2026-12-21 (375 px): a null value ("No sales yet") rendered at text-3xl ate the row and
+              squeezed the name box to ~20 px ("Vas.."). Non-numeric values render small + capped width so the
+              name / Reports-to keep their space whatever the value text is. */}
+          <div className="text-right flex-shrink-0 max-w-[6.5rem]" data-testid="lb-hero-value">
+            <p className={myEntry.achievementPct === null
+              ? 'text-sm font-bold leading-tight text-white/60 break-words'
+              : `text-3xl font-black tabular-nums ${myEntry.achievementPct >= 100 ? 'text-emerald-300' : 'text-white'}`}>
               {pctText(myEntry)}
             </p>
             <p className="text-[11px] text-white/40">achievement</p>
@@ -267,10 +273,10 @@ export default function SalesLeaderboardPage() {
 
               {/* Name + direct manager */}
               <div className="flex-1 min-w-0">
-                <p className={`text-sm font-semibold truncate ${entry.isMe ? 'text-[var(--brand-primary)]' : 'text-gray-900'}`}>
+                <p data-testid={`lb-name-${entry.userId}`} className={`text-sm font-semibold leading-tight break-words ${entry.isMe ? 'text-[var(--brand-primary)]' : 'text-gray-900'}`}>
                   {entry.name}
                   {entry.isMe && (
-                    <span className="ml-1.5 text-[10px] font-semibold text-emerald-600 bg-emerald-100 rounded-full px-1.5 py-0.5">You</span>
+                    <span className="ml-1.5 inline-block whitespace-nowrap text-[10px] font-semibold text-emerald-600 bg-emerald-100 rounded-full px-1.5 py-0.5">You</span>
                   )}
                 </p>
                 {reportsToText(entry) && (

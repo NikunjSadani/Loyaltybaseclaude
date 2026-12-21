@@ -48,7 +48,7 @@ import { loadGovRegistrationDocs } from '../kyc/gov-registration-scope';
 import { resolveEffectiveKycStatus, type KycSubmissionCandidate } from '../kyc/kyc-eligibility';
 import { outletPayability } from '../points-engine/points-compute-kyc';
 import { govRegAcceptedSubmissionWhere } from '../kyc/gov-registration-uniqueness';
-import { displayablePhone, isVacantPlaceholderUser } from '../admin-core/hierarchy-persistence';
+import { displayablePhone, isVacantDisplayName, isVacantPlaceholderUser } from '../admin-core/hierarchy-persistence';
 
 /** The re-entry statuses existingKyc is built for (mirrors the RE_ENTRY list in buildOutlets). */
 const GOV_REG_RE_ENTRY_STATUSES: string[] = ['DRAFT', 'REJECTED', 'RE_UPLOAD_REQUIRED', 'RESUBMISSION_REQUIRED', 'RE_KYC_REQUIRED'];
@@ -2675,7 +2675,8 @@ export class SalesService {
         const m = usersById.get(curId);
         if (!m) return '';
         if (m.deletedAt != null) { curId = m.reportingToId; continue; }
-        if (!m.isActive || isVacantPlaceholderUser(m.user) || /^\(vacant\)/i.test(m.user.name ?? '')) return '';
+        // A manager NAMED "Vacant" (Deoleo's hierarchy has real rows literally named so) is a vacancy too (2026-12-21).
+        if (!m.isActive || isVacantPlaceholderUser(m.user) || isVacantDisplayName(m.user.name)) return '';
         return m.user.name?.trim() ?? '';
       }
       return '';
@@ -2710,7 +2711,9 @@ export class SalesService {
         }
         ancestors.push({
           id: a.id,
-          name: a.user.name?.trim() || levelNameById.get(a.hierarchyLevelId) || 'Manager',
+          // A vacant ancestor's tab reads its level name ("ZNM"), never "Vacant" / "(vacant) CODE" (2026-12-21).
+          name: (isVacantDisplayName(a.user.name) || isVacantPlaceholderUser(a.user) ? '' : a.user.name?.trim())
+            || levelNameById.get(a.hierarchyLevelId) || 'Manager',
         });
         curId = a.reportingToId;
       }
